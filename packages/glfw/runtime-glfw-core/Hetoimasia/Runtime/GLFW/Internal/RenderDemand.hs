@@ -113,8 +113,7 @@
 -- removes one outright. The state therefore never holds an entry for a window
 -- whose slot has closed or that the host no longer holds.
 --
--- See @docs\/glfw.md@, \"Render demand\", for the same contract in prose, and
--- @docs\/runtime_scheduling_design.md@ P-5 for the design it implements.
+-- See @docs\/glfw.md@, \"Render demand\", for the same contract in prose.
 module Hetoimasia.Runtime.GLFW.Internal.RenderDemand
   ( -- * The state
     RenderDemand

@@ -21,7 +21,7 @@
 #
 #   bash tools/vulkan/shader-evidence.sh > transcript.txt
 #
-# It prints a transcript; docs/vulkan/shader-rebuilds-macos.md retains one.
+# It prints a transcript.
 # It opens no window, starts no session and reads no consent.
 set -euo pipefail
 
