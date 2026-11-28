@@ -3,8 +3,8 @@
 The scoped, transactional terrain service (TRA-4 of epic #636). It executes the
 pure residency model of [`hetoimasia-terrain`](../terrain/README.md#residency-and-admission)
 against real owned data: one dedicated owner thread, bounded asynchronous loading
-and eviction, atomic whole-cell removal that is written to the arena's private file and
-then commits together with its successful settlement, discovery of what removals reveal,
+and eviction, atomic whole-cell removal and conditional corner narrowing, each written to the arena's private file and
+then committed together with its successful settlement, discovery of what edits reveal,
 immutable borrowed snapshots, reload of evicted regions from the arena's store, and an
 orderly close.
 
@@ -17,7 +17,7 @@ injected through `Ports` (the parent session's admission, a supervision
 capability, a logger and a diagnostics seam). The Lua request endpoint is TRA-5;
 this package supplies a Lua-independent settlement seam it can attach to.
 
-Every removal the service acknowledges is in the arena's store, written to its private file
+Every removal and narrowing the service acknowledges is in the arena's store, written to its private file
 before the success is settled; nothing of it is kept in RAM. The store's pure model is
 [the temporary store](#the-temporary-store-tra-20) and its writer is
 [the storage backend](#the-storage-backend-tra-21).
@@ -34,6 +34,7 @@ withWorkerGroup $ \group →
     Right answer ← await svc read                            -- air, or a material and shape, with revision
     Right edit   ← removeAt svc lease tile Nothing
     Right done   ← await svc edit                            -- RemoveAnswer: changed flag, committed revision
+    Right narrow ← narrowAt svc lease tile observed mask Nothing  -- clear corners of the observed solid; the answer is a RemoveAnswer
 ```
 
 The arenas' private files go in `directory`, on a filesystem `storage` qualifies
@@ -94,9 +95,10 @@ does; nothing else of an open changes.
 The two queries are transactions and the third is a pure read; none writes anything or changes any behaviour of the service. They were added for
 TRA-5 (#641) at the manager's authorization under the owner's 2026-11-09 decision, and the owner's later decision for `inspectConfig`.
 
-* `stagedRemovalChanges service request` answers whether the removal the request has **staged** would change content: `Just True` for a
-  removal that will advance the arena's revision by one, `Just False` for a removal of air, which commits as unchanged at the revision
-  it finds, and `Nothing` for any request that has staged no removal (a read, an open or an attach, one not yet staged, one settled, or
+* `stagedRemovalChanges service request` answers whether the edit the request has **staged** would change content: `Just True` for a
+  removal that will advance the arena's revision by one and for a narrowing (staged only as a change, never `Just False`), `Just False`
+  for a removal of air, which commits as unchanged at the revision it finds, and `Nothing` for any request that has staged no edit (a
+  read, an open or an attach, one not yet staged, one settled, or
   another service's). A host's eligibility callback uses it to decide, before the commit, whether a removal needs a revision the host
   cannot publish, so that a no-op removal at that revision succeeds without a defect.
 * `serviceAdmitting service` answers whether the service is running and its parent session open. A host asks it where a permanent
@@ -157,8 +159,8 @@ A removal is staged, then committed:
    cell, all or nothing. Nothing of the transaction is reserved yet.
 2. **Read** (owner): pin one committed version of the arena's store and read the runs
    of the cell's column through the backend.
-3. **Stage** (owner, pure): remove the whole cell (a slope included) from those runs
-   and prove the cell's resident segment can be rebuilt. Nothing is published. The
+3. **Stage** (owner, pure): remove the whole cell (a slope included) from those runs, or
+   narrow it, and prove the cell's resident segment can be rebuilt. Nothing is published. The
    staged work is tagged with the incarnation and revision it was read at, and the host
    is told it is ready. (If that notification fails, nothing is staged: it is a
    provider defect.)
@@ -173,7 +175,7 @@ A removal is staged, then committed:
    host's eligibility and a supplied content precondition. If every check holds,
    publish the next committed root with its checked revisions, patch the resident
    segment holding the cell over the residency *as it is now* (that one cell becomes
-   air, every other cell stays as it was: nothing is re-derived from the runs the
+   air, or the narrowed corner solid, every other cell stays as it was: nothing is re-derived from the runs the
    removal read, which are only those around its cell), record `RemovalCommitted` with
    nothing retained, delete the request, admit again at the new revision every reader
    that lost its work to the commit, release the transaction's credits and the slot,
@@ -197,6 +199,17 @@ committed in order; it is not rejected. A supplied content precondition (the
 incarnation plus the committed revision a displayed view was built from) that
 differs from the arena's current state answers `stale_view`, even for a cell already
 air, with nothing changed.
+
+A narrowing (`narrowAt`, `narrowWith`) is staged, decided and answered as a removal is, with a removal's
+authority (any live lease of the arena, creator or attached), pressure, lifecycle and storage outcomes. It names the
+tile, the cell the caller observed (side 0, or a corner solid of a nonzero mask) and the corners to keep, a
+strict subset of the observed ones; the result keeps the observed material and is air for no corner. A pair that is no
+narrowing (air, a side identity other than 0, a corner solid of mask 0, a target that equals or adds a corner) is
+`RefusedInvalid` before anything is admitted. When the content is read, a cell that is not the observed one (a
+repeated request, a changed or removed cell, another material or family) and a precondition that does not hold settle
+`stale_view` with nothing changed. An unrelated edit that overtakes the staging makes the owner compute the narrowing
+again against the current contents: without a revision precondition it still succeeds if the observed cell is there. A
+narrowing that wins always changes the cell, and its answer is a removal's with `changed = True`.
 
 **Ordering.** Among the eligible commands of one arena the owner commits in
 admission order. A command that is not yet eligible does not hold up the others; a
@@ -313,9 +326,11 @@ transaction that pinned that version; the incarnation's immutable source (shared
 incarnation is its identity); and for each held region two parts, each `PartReady` or `PartUnavailable`
 (`PartNotHeld` for a region not held):
 
-* terrain (`regionTerrain`): the removed intervals (the air runs) of its 256 columns, clipped to its 32 levels; a run limited to a corner mask is not in it. With the
-  source they answer every cell, as `cellAt` does at the copy's content revision, and
-  `changesFromIntervals` turns them into `Changes`;
+* terrain (`regionTerrain`): the replacement runs of its 256 columns, clipped to its 32 levels, each `ReplaceAir` or `ReplaceMask`
+  with a nonzero corner mask (three bytes a run, one run for each level at the most). With the source they answer every
+  cell, as `cellAt` does at the copy's content revision (`regionCell`), and `changesFromReplacements` turns them into `Changes`. A
+  native consumer that inspects the runs handles both tags, an air run being a removed cell and a mask run a narrowed one, or reads
+  cells through `regionCell`;
 * knowledge (`regionKnowledge`): what #661 knows of every cell (`queryCell`, as `knowledgeAt` answers at
   the copy's knowledge revision) as compressed column runs; a uniform region is one class of one run.
 
@@ -350,7 +365,7 @@ revision.
 **Its charge**, from admission: a command slot and the request's record (160 bytes), like any request; a
 copied hold in the model (`Copied`: hold records on the camera's share of staging; no residency,
 protection or recency); and, in the snapshot backing bank (`configRetainedBytes`), a reservation of the
-most the result can hold (`regionSnapshotReservation`: the record, 25,872 bytes a region, and one
+most the result can hold (`regionSnapshotReservation`: the record, 42,256 bytes a region, and one
 region's build scratch, 747,520 bytes). In the settlement transaction the charge becomes the copy's
 footprint, kept until the release. The borrow counts among the borrowers service closure waits for.
 `inspectRegionalSTM` reports each borrow's reservation and footprint apart.
@@ -504,6 +519,8 @@ the stores only after the borrowers finish.
 | Stale content precondition | `StaleView` (settled), nothing changed |
 | Invalid source definition | `Definition` (settled), no name claimed |
 | Column answer over 1,024 runs | `TooLarge` (settled), never truncated |
+| A narrowing that is no narrowing: air, a side identity other than 0, a corner solid of mask 0, a target that equals or adds a corner | `RefusedInvalid` before admission |
+| A narrowing whose observed cell is not the cell now, or whose precondition is stale | `StaleView` (settled), nothing changed |
 | Column range over 8,192 levels (refused in constant time, before any region is enumerated), a name that is empty or over 256 characters, a borrow naming more regions than a hold may, coordinates outside the extent | `RefusedInvalid` before admission |
 | A regional snapshot naming no region, a region twice, a region of unsupported coordinates or more regions than a hold may | `RefusedInvalid` before admission |
 | A page a regional snapshot's build needs fails or reads back invalid | The parts that needed it `PartUnavailable` (never air, fog or the source), the arena paused for the cause as for any read, the snapshot settled; other regions unaffected |
