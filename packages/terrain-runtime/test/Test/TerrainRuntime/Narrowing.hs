@@ -238,8 +238,8 @@ spec = describe "A conditional corner edit through the live arena" $ do
       -- both are staged against the full cell, before either is eligible: the second has not seen the first's edit
       waitFor (readTVar (hostReady hostA) >>= \n → check (n >= 1))
       waitFor (readTVar (hostReady hostB) >>= \n → check (n >= 1))
-      grant hostB
-      grant hostA
+      -- both are eligible at once, so admission order alone decides
+      atomically (writeTVar (hostEligible hostA) True >> writeTVar (hostEligible hostB) True)
       settledA ← waitFor (readTVar (hostSettled hostA) >>= \s → if null s then retry else pure s)
       settledB ← waitFor (readTVar (hostSettled hostB) >>= \s → if null s then retry else pure s)
       (settledA, settledB)
@@ -259,6 +259,14 @@ spec = describe "A conditional corner edit through the live arena" $ do
       waitFor (readTVar (hostReady host) >>= \n → check (n >= 1))
       -- the same cell is narrowed first, by another request
       narrow svc lease (0, 0, 3) full 12 Nothing >>= (`shouldBe` Right (RemoveAnswer (ArenaId 0) (Revision 1) True))
+      -- a narrowing staged against a cell that is no longer the observed one, its host not yet eligible, is no unchanged edit
+      mismatched ← newHost False
+      stale ← okOf (narrowWith svc (hostEndpoint svc Nothing mismatched) lease (tileOf (0, 0, 3)) full (mask 8) Nothing)
+      waitFor (readTVar (hostReady mismatched) >>= \n → check (n >= 1))
+      atomically (stagedRemovalChanges svc stale) `shouldReturn` Just True
+      settledOf mismatched `shouldReturn` []
+      grant mismatched
+      waitFor (readTVar (hostSettled mismatched) >>= \s → if null s then retry else pure s) >>= (`shouldBe` [Failed StaleView])
       grant host
       settled ← waitFor (readTVar (hostSettled host) >>= \s → if null s then retry else pure s)
       settled `shouldBe` [Failed StaleView]

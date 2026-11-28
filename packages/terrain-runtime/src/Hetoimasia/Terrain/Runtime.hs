@@ -881,7 +881,9 @@ inspectBackedSTM svc = do
   pure (backedInvariants st adm (serviceCompileBank svc) sn)
 
 -- | Whether the edit this request has staged would change content: @Just True@ for a staged removal that will advance the
--- arena's revision by one and for a staged narrowing (which never stages as anything but a change), @Just False@ for a staged removal of air, which commits as unchanged at the revision it finds, and
+-- arena's revision by one and for every staged narrowing (never @Just False@: a narrowing found stale settles @stale_view@ at the
+-- revision it finds, which a host's check for the next revision covers, needing one at most), @Just False@ for a staged removal of
+-- air, which commits as unchanged at the revision it finds, and
 -- @Nothing@ for a request that has staged no removal (a read, an open, an attach, one not yet staged, one settled, or another
 -- service's). Read-only, and a transaction so that a host's eligibility callback can use it inside the arbitration: it decides
 -- before the commit whether a removal needs a revision the host cannot publish. It stages, admits and commits nothing.
@@ -891,7 +893,9 @@ stagedRemovalChanges svc (Request tag rid)
   | otherwise = do
       st <- readSt svc
       pure $ case Map.lookup rid (stateRequests st) of
-        Just req | StagedPhase sg <- reqPhase req, StagedEdit prepared <- stagedWork sg → Just (preparedChanged prepared)
+        Just req
+          | StagedPhase sg <- reqPhase req, StagedEdit prepared <- stagedWork sg →
+              Just (case reqCmd req of CNarrow {} → True; _ → preparedChanged prepared)
         _ → Nothing
 
 -- | Whether the service is admitting new work: it is running (not closing or closed) and its parent session is still open. Read-only,

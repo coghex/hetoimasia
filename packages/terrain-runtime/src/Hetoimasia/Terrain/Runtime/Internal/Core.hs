@@ -466,13 +466,6 @@ isAcquisition req = case reqCmd req of COpen {} → True; CAttach {} → True; C
 isEdit ∷ Req → Bool
 isEdit req = case reqCmd req of CRemove {} → True; CNarrow {} → True; _ → False
 
--- | The content precondition of a whole-cell removal or a narrowing.
-editPrecondition ∷ Cmd → Maybe Precondition
-editPrecondition = \case
-  CRemove _ precondition → precondition
-  CNarrow _ _ _ precondition → precondition
-  _ → Nothing
-
 -- | The cell a whole-cell removal or a narrowing edits, and the corners the narrowing keeps ('Nothing' for a removal).
 editTarget ∷ Cmd → Maybe (TileCoord, Maybe CornerMask)
 editTarget = \case
@@ -1550,9 +1543,10 @@ readmitSTM svc rid = do
   st <- readSt svc
   forM_ (Map.lookup rid (stateRequests st)) $ \req →
     forM_ (reqArena req >>= \aid → (,) aid <$> Map.lookup aid (stateArenas st)) $ \(aid, arena) →
-     -- an edit whose precondition the arena has moved past can only settle stale_view: nothing of it is gathered, planned or written
-     case editPrecondition (reqCmd req) of
-      Just (Precondition pa pr) | pa /= aid || pr /= arenaRevision arena → terminate svc rid (Failed StaleView)
+     -- a narrowing whose precondition the arena has moved past can only settle stale_view: nothing of it is gathered, planned or
+     -- written. (A removal keeps its turn: a cancellation may still win until its host is eligible.)
+     case reqCmd req of
+      CNarrow _ _ _ (Just (Precondition pa pr)) | pa /= aid || pr /= arenaRevision arena → terminate svc rid (Failed StaleView)
       _ → do
         when (reqModel req) (withdrawRecord svc rid req)
         case demandFor (arenaSource arena) emptyChanges (reqCmd req) of
