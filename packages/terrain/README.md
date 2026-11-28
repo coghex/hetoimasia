@@ -1114,11 +1114,11 @@ reads it had already made are reported as `reportAttemptedReads` (never above th
 limit), so the report cannot understate the provider's work. The shared compiled
 source is charged once to the arena (`envSharedBytes`), never to a candidate. The
 integration envelope is P-15's 64 MiB edit bank (48 MiB record caches, 8 MiB staging,
-8 MiB control), at most 4 MiB of RAM and 1 MiB of encoded pages per later store
+8 MiB control), at most 4,784,128 bytes of RAM and 1 MiB of encoded pages per later store
 transaction and at most 64 structural updates per batch; the model can stop below 64
 when its allowance is tighter. The exact page charges are TRA-20's
 (`hetoimasia-terrain-runtime`: a plan writes at most 256 pages and reserves at most
-4 MiB, and stops a batch earlier when that is tighter than 64 updates) and the bank
+4,784,128 bytes, and stops a batch earlier when that is tighter than 64 updates) and the bank
 enforcement is TRA-22's; a structural update stays this model's unit (one connection
 inspected), never a page or an index copy.
 
