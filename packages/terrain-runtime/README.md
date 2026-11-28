@@ -969,9 +969,11 @@ schema, not `Show`/`Read`, never read by another run.
 
 ### The indexes
 
-The version 2 pages hold every record kind the discovery model stages: an air run (`RecRun`) and
+The version 2 pages hold every record kind a removal and a narrowing stage: an air run (`RecRun`) and
 a run limited to a corner mask (`RecMaskRun`), each with its tag, and the voids of air runs, of narrowed cells
-(`CellNode`) and of source components. A mask is resolved against the source material of the level it is
+(`CellNode`) and of source components. They hold neither an exact run (`RecExactRun`) nor the cut of a source
+component (`RecSplit`, `PartNode`), which an exchange of cells stages: a write of one does not round-trip through the
+codec and the planner refuses it as malformed, and its encoding is a later slice's. A mask is resolved against the source material of the level it is
 asked at, so a run of one mask can cover levels of different materials. Adjacent runs of different tags
 are legal and a level can be a run of its own, so a column can hold one run for each level; touching runs
 with the same payload never exist. A floor lookup answers the run with its tag, and the read facts of a plan keep it.
