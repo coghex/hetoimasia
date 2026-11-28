@@ -492,7 +492,7 @@ spec = describe "Terrain narrowing" $ do
           PointCommitted _ _ → atomicModifyIORef' commits (\seen → (seen + 1, ()))
           _ → pure ()
     (_, ExceptionWithContext _ raised) ←
-      fatalWorld (counts [(LuaIntegerMaximum, 40)]) (Layout [("lua/main.lua", scriptSource ceilingScript)]) $ \world _ runtime →
+      fatalWorld (counts [(LuaIntegerMaximum, 40)]) (Layout [("lua/main.lua", scriptSource ceilingScript)]) $ \world control runtime →
         withRigProbe defaultConfig {configFirstRevision = 39} probe $ \rig →
           withFvm world runtime (presentationOver rig) $ \fvm → do
             _ ← spawn world fvm "modules-test" mainPath
@@ -501,8 +501,8 @@ spec = describe "Terrain narrowing" $ do
             printed `shouldContain` ["narrowing to the ceiling\tsuccess\ttrue\t40"]
             bounded (takeMVar staged)
             writeIORef reached True
-            -- the owner is kept running until the defect is raised at its boundary: the staged request is prepared and its defect recorded there
-            stepUntil world (pure False)
+            -- the owner is kept alive until supervision raises its failure: the staged request is prepared and its defect recorded there
+            void (awaitEnded control fvm)
     show (raised ∷ SomeException) `shouldSatisfy` Text.isInfixOf "ProviderDefect" . Text.pack
     readIORef reached `shouldReturn` True
     readIORef commits `shouldReturn` 1
