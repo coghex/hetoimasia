@@ -124,6 +124,10 @@ treeOfKey ∷ RecordKey → TreeId
 treeOfKey (KeyRun _ _) = TreeRuns
 treeOfKey (KeyLink _) = TreeLinks
 treeOfKey (KeyTodo _) = TreeTodo
+-- The membership of a replacement has no tree yet: the keys have no page encoding, a write of one never round-trips and the planner refuses it.
+treeOfKey (KeyMember _ _ _) = TreeLinks
+treeOfKey (KeyCut _ _ _) = TreeLinks
+treeOfKey (KeyPiece _ _ _ _ _) = TreeLinks
 
 tileBytes ∷ TileCoord → ByteString
 tileBytes (TileCoord x y z) = BS.concat [biased (axisValue x), biased (axisValue y), biased (axisValue z)]
@@ -154,6 +158,7 @@ nodeBytes (SrcNode key) =
     params = keyParameters key
 nodeBytes (RunNode col lo) = BS.concat [BS.singleton 1, columnBytes col, biased lo]
 nodeBytes (CellNode col lo) = BS.concat [BS.singleton 2, columnBytes col, biased lo]
+nodeBytes (ClassNode _) = BS.singleton unsupportedTag
 
 getNode ∷ ByteString → Maybe Node
 getNode bs = case BS.uncons bs of
@@ -180,6 +185,9 @@ encodeKey ∷ RecordKey → ByteString
 encodeKey (KeyRun col lo) = BS.append (columnBytes col) (biased lo)
 encodeKey (KeyLink node) = nodeBytes node
 encodeKey (KeyTodo n) = be64 n
+encodeKey (KeyMember _ _ _) = BS.singleton unsupportedTag
+encodeKey (KeyCut _ _ _) = BS.singleton unsupportedTag
+encodeKey (KeyPiece _ _ _ _ _) = BS.singleton unsupportedTag
 
 -- | The logical key a tree's key bytes name, if they are well formed.
 decodeKey ∷ TreeId → ByteString → Maybe RecordKey
@@ -200,6 +208,15 @@ encodeValue (RecMaskRun hi mask) = BS.append (BS.snoc (biased hi) runMaskTag) (B
 encodeValue (RecRoot (Root size known)) = BS.concat [BS.singleton 0, be64 size, BS.singleton (if known then 1 else 0)]
 encodeValue (RecChild node) = BS.cons 1 (nodeBytes node)
 encodeValue (RecTodo (Todo tile done)) = BS.snoc (tileBytes tile) done
+encodeValue (RecExactRun _ _) = BS.singleton unsupportedTag
+encodeValue (RecMember _ _) = BS.singleton unsupportedTag
+encodeValue RecCut = BS.singleton unsupportedTag
+encodeValue (RecPiece _) = BS.singleton unsupportedTag
+
+-- | The one byte of an encoding a kind the version 2 pages cannot hold gets: no key or value decodes it, so a write of such a
+-- record fails the round-trip check and is refused as malformed, never written as something else.
+unsupportedTag ∷ Word8
+unsupportedTag = 0xff
 
 -- | The record a value names under a key, if the value is well formed and of the
 -- kind the key requires.

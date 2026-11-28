@@ -129,6 +129,7 @@ import Hetoimasia.Terrain.Discovery
   , headerBytes
   , Integrity
   , Provider (..)
+  , RunValue (..)
   , Record (..)
   , RecordKey (..)
   , Refusal (..)
@@ -288,6 +289,8 @@ data InvalidWhy
   | RevisionArithmetic
   | TooManyUpdates !Int
   | MalformedWrite !RecordKey
+  | -- | The candidate's header holds a state the version 2 pages cannot: a replacement has been staged (a later slice stores it).
+    UnsupportedHeader
   | VersionArithmetic
   | -- | #661's operation refused the request (a capacity or an authority overflow).
     DiscoveryRefusal !Refusal
@@ -776,6 +779,7 @@ planDeltaPinned bounds cfg ident roots pins win0 cls cand = settleAt bounds fp w
   if dlUpdates cand > maxBatchUpdates then refuse (Invalid (TooManyUpdates (dlUpdates cand))) else pure ()
   expected ← maybe (refuse (Invalid RevisionArithmetic)) pure (nextAuthority base (dlTerrain cand) (dlKnowledge cand))
   if hAuthority next /= expected then refuse (Invalid InconsistentRevisions) else pure ()
+  if hNextClass next /= 0 then refuse (Invalid UnsupportedHeader) else pure ()
   version' ← maybe (refuse (Invalid VersionArithmetic)) pure (bumpWord (rVersion roots))
   -- The worst-case claim is reserved before any work, so that an edit that cannot
   -- fit is refused before it changes anything.
@@ -1432,9 +1436,12 @@ providerFor win rootFor =
         Right Nothing → Absent
         Left _ → Unavailable key
     , fetchFloorRun = \col z → case floorRun win rootFor col z of
-        Right (Just run) → Found run
+        Right (Just (lo, hi, tag)) → Found (lo, hi, RunTag tag)
         Right Nothing → Absent
         Left _ → Unavailable (KeyRun col z)
+    , fetchFloor = Unavailable
+    , fetchNext = Unavailable
+    , providerLive = False
     }
 
 -- | The provider a plan's READ phase answers from: what the window carries as read facts first (the records the committed roots
@@ -1449,9 +1456,12 @@ providerFacts win rootFor =
         Just Nothing → Absent
         Nothing → fetchRecord paged key
     , fetchFloorRun = \col z → case windowReadFloor (col, z) win of
-        Just (Just run) → Found run
+        Just (Just (lo, hi, tag)) → Found (lo, hi, RunTag tag)
         Just Nothing → Absent
         Nothing → fetchFloorRun paged col z
+    , fetchFloor = Unavailable
+    , fetchNext = Unavailable
+    , providerLive = False
     }
   where
     paged = providerFor win rootFor

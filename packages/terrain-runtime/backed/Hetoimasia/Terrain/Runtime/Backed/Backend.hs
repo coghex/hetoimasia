@@ -207,6 +207,7 @@ classifyPlanRefusal = \case
     Plan.InconsistentRevisions → defect "the planner refused a valid candidate: InconsistentRevisions"
     Plan.TooManyUpdates n → defect ("the planner refused a valid candidate: TooManyUpdates " <> show n)
     Plan.MalformedWrite key → defect ("the planner refused a valid candidate: MalformedWrite " <> show key)
+    Plan.UnsupportedHeader → defect "the planner refused a valid candidate: UnsupportedHeader"
   Capacity why → case why of
     DiskFull needed available protected → HandlePause CondCapacity (FaultFull (AllowanceExhausted needed available protected))
     TreeTooTall tree → HandlePause CondCapacity (FaultFull (TreeBeyondFormat tree))

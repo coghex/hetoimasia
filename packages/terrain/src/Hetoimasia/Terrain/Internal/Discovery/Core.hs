@@ -1305,7 +1305,7 @@ retainedRecords = Map.toAscList . rRecords
 
 -- | The provider that serves every retained record.
 retainedProvider ∷ Retained → Provider
-retainedProvider r = (recordProvider (rRecords r)) {providerLive = hIdent (rHeader r) /= 0}
+retainedProvider r = (recordProvider (rRecords r)) {providerLive = hNextClass (rHeader r) /= 0}
 
 -- | The accounted bytes of the header and the records.
 retainedBytes ∷ Retained → Int
@@ -1802,7 +1802,7 @@ primitiveFigures limits caps cap = case cap of
 -- | One step of a replacement: as many primitives as the allowance allows.
 stepReplacement ∷ Env → Header → Provider → Allowance → Preparation → Either Refusal Prepared
 stepReplacement env hdr prov allow prep0
-  | hAuthority hdr /= hAuthority (prHeader prep0) || hBytes hdr /= hBytes (prHeader prep0) || hIdent hdr /= hIdent (prHeader prep0) = Left (Corrupt BadAccounting)
+  | hAuthority hdr /= hAuthority (prHeader prep0) || hBytes hdr /= hBytes (prHeader prep0) || hNextClass hdr /= hNextClass (prHeader prep0) = Left (Corrupt BadAccounting)
   | otherwise = loop prep0 (emptyS caps) (0 ∷ Int)
   where
     limits = envLimitsField env
@@ -2032,8 +2032,8 @@ assemble env prep solved = do
       limits = envLimitsField env
       classes = fClasses (slFinal solved)
       nClasses = length classes
-  ident' ← if hIdent hdr > maxBound - fromIntegral nClasses - 1 then Left AuthorityOverflow else Right (max 1 (hIdent hdr + fromIntegral nClasses))
-  let ids = [hIdent hdr + fromIntegral k | k ← [0 .. nClasses - 1]]
+  ident' ← if hNextClass hdr > maxBound - fromIntegral nClasses - 1 then Left AuthorityOverflow else Right (max 1 (hNextClass hdr + fromIntegral nClasses))
+  let ids = [hNextClass hdr + fromIntegral k | k ← [0 .. nClasses - 1]]
       classNode k = ClassNode (ids !! k)
       -- what each class knows
       known = [classKnown fc | fc ← classes]
@@ -2113,7 +2113,7 @@ assemble env prep solved = do
           { hAuthority = authority
           , hTail = headSeq + fromIntegral (length survivors)
           , hBytes = hBytes hdr + grown
-          , hIdent = ident'
+          , hNextClass = ident'
           }
       report =
         Report

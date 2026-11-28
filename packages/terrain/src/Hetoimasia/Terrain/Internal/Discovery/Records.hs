@@ -71,7 +71,7 @@ import Hetoimasia.Terrain.Residency (ArenaId, Revision)
 -- no edit changes, so it survives every split and coalescing of the storage run
 -- that holds the cell: equal adjacent masks share a run and keep separate voids.
 --
--- A class a replacement rebuilt is a 'ClassNode': its identity is allocated by the header ('hIdent') and never reused, so no
+-- A class a replacement rebuilt is a 'ClassNode': its identity is allocated by the header ('hNextClass') and never reused, so no
 -- void, whatever position it is made at, inherits the class of one that was closed.
 data Node
   = SrcNode !ComponentKey
@@ -152,7 +152,7 @@ data Header = Header
   , hHead ∷ !Word64
   , hTail ∷ !Word64
   , hBytes ∷ !Int
-  , hIdent ∷ !Word64
+  , hNextClass ∷ !Word64
   -- ^ The next class identity a replacement may allocate: zero while no replacement has been staged, which is how an
   -- operation knows its history holds no rebuilt class and reads no membership record.
   }

@@ -21,7 +21,7 @@ import Data.Int (Int64)
 import System.Timeout (timeout)
 import Data.Word (Word64, Word8)
 import Hetoimasia.Terrain.Changes (Replacement (..))
-import Hetoimasia.Terrain.Discovery (Authority (..), Header (..), Node (..), ReadSet (..), Record (..), RecordKey (..))
+import Hetoimasia.Terrain.Discovery (Authority (..), Header (..), Node (..), ReadSet (..), Record (..), RecordKey (..), RunValue (..))
 import Hetoimasia.Terrain.Shape (mkCornerMask)
 import Hetoimasia.Terrain.Connectivity (Axis (..), mkComponentKey)
 import Hetoimasia.Terrain.Coordinate (axisFromInteger)
@@ -542,13 +542,13 @@ spec = describe "the private page codec against independent bytes" $ do
       forM_ keys $ \k → decodeValue k BS.empty `shouldBe` Nothing
     it "returns a present and an absent answer through the window as they went in (records, and the 17-byte floor answer of either tag)" $ do
       let recKey = KeyLink (srcNode 1 1 1)
-          floors = [((col, 0), Just (minBound, maxBound, ReplaceAir)), ((col, 1), Just (0, 0, ReplaceAir)), ((col, 2), Nothing), ((col, 4), Just (-3, 8, ReplaceMask (mask 1))), ((col, 5), Just (2, 3, ReplaceMask (mask 15)))]
+          floors = [((col, 0), Just (minBound, maxBound, RunTag ReplaceAir)), ((col, 1), Just (0, 0, RunTag ReplaceAir)), ((col, 2), Nothing), ((col, 4), Just (-3, 8, RunTag (ReplaceMask (mask 1)))), ((col, 5), Just (2, 3, RunTag (ReplaceMask (mask 15))))]
           w = windowCheckpoint (factsOf (Fingerprint ident0 1 [] []) [] (ReadSet [(recKey, Just r) | r ← [childRec (srcNode 2 2 2)]] [])) (emptyWindow ident0 1)
           wAbsent = windowCheckpoint (factsOf (Fingerprint ident0 1 [] []) [] (ReadSet [(recKey, Nothing)] floors)) (emptyWindow ident0 1)
       windowReadRecord recKey w `shouldBe` Just (Just (childRec (srcNode 2 2 2)))
       windowReadRecord recKey wAbsent `shouldBe` Just Nothing
       windowReadRecord (KeyLink (srcNode 9 9 9)) w `shouldBe` Nothing
-      forM_ floors $ \(q, a) → windowReadFloor q wAbsent `shouldBe` Just a
+      forM_ floors $ \(q, a) → windowReadFloor q wAbsent `shouldBe` Just (fmap (\(lo, hi, v) → (lo, hi, case v of RunTag t → t; RunExact _ → ReplaceAir)) a)
       windowReadFloor (col, 3) wAbsent `shouldBe` Nothing
   describe "the tagged runs and the narrowed cell's void of version 2" $ do
     let col = columnAt 3 (-4)

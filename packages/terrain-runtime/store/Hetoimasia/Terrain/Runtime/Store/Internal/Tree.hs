@@ -182,7 +182,7 @@ import Data.Int (Int64)
 import Data.Word (Word32, Word64)
 import Hetoimasia.Terrain.Cell (Column)
 import Hetoimasia.Terrain.Changes (Replacement (..))
-import Hetoimasia.Terrain.Discovery (ReadSet (..), Record, RecordKey (..))
+import Hetoimasia.Terrain.Discovery (ReadSet (..), Record, RecordKey (..), RunValue (..))
 import Hetoimasia.Terrain.Residency (ArenaId (..))
 import Hetoimasia.Terrain.Shape (cornerMaskValue, mkCornerMask)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format
@@ -356,7 +356,12 @@ packReads ∷ ReadSet → PackedReads
 packReads (ReadSet rs fl) =
   PackedReads
     (Map.fromList [(packKey k, maybe SBS.empty (toShort . encodeValue) v) | (k, v) ← rs])
-    (Map.fromList [(packKey (KeyRun c z), floorFact v) | ((c, z), v) ← fl])
+    (Map.fromList [(packKey (KeyRun c z), floorFact v') | ((c, z), v) ← fl, Just v' ← [tagged v]])
+  where
+    -- The store holds tagged runs only, so its provider never answers an exact one; an answer it could not hold is no fact it could replay.
+    tagged Nothing = Just Nothing
+    tagged (Just (lo, hi, RunTag tag)) = Just (Just (lo, hi, tag))
+    tagged (Just (_, _, RunExact _)) = Nothing
 
 -- | Facts made from what a plan established and read: the reads are packed here, at creation.
 factsOf ∷ Fingerprint → [Fact] → ReadSet → Facts
