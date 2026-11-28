@@ -196,7 +196,7 @@ refusals =
   , Case "six arguments" "api.terrain.narrow(A, P, E15, 14, nil, nil)" (Refused ["expected 5 values, found 6"])
   , Case "an arena that is a string" "api.terrain.narrow('main', P, E15, 14)" (Refused ["expected capability"])
   , Case "an observation that is a string" "api.terrain.narrow(A, P, 'slab', 14)" (Refused ["expected"])
-  , Case "a whole cell read as the observation" "api.terrain.narrow(A, P, {revision = 0, air = false, material = 'slab', corner_mask = 15}, 14)" (Refused ["revision"])
+  , Case "a whole cell read as the observation" "api.terrain.narrow(A, P, {revision = 0, air = false, material = 'slab', corner_mask = 15}, 14)" (Refused ["unknown field"])
   , Case "an observation with no material" "api.terrain.narrow(A, P, {corner_mask = 15}, 14)" (Refused ["material"])
   , Case "an observation with a stray field" "api.terrain.narrow(A, P, {material = 'slab', corner_mask = 15, tint = 1}, 14)" (Refused ["tint"])
   , Case "shape 1" "api.terrain.narrow(A, P, {material = 'slab', shape = 1}, 0)" (Refused ["the observed shape must be 0"])
@@ -335,6 +335,13 @@ sharedSteps =
   , Step "wait" "TEST_WAIT('native edited')" "return ''"
   , Step "lua sees native" "return api.terrain.cell(A, at(1))" "return key(v) .. ' ' .. v.revision"
   , Step "lua region" "return api.terrain.region(A, {x = 0, y = 0, z = 0})" "return v.terrain.state .. ' ' .. key(v.terrain.cells[1]) .. ',' .. key(v.terrain.cells[2]) .. ',' .. key(v.terrain.cells[3])"
+  ]
+
+-- | A script that narrows from an observation the cell no longer matches, after the example moved the arena on.
+pastCeilingSteps ∷ [Step]
+pastCeilingSteps =
+  [ Step "wait" "TEST_WAIT('advanced')" "return ''"
+  , Step "stale" "return api.terrain.narrow(A, at(0), {material = 'slab', corner_mask = 14}, 12)" "return 'ok'"
   ]
 
 -- | The cancel-wins window: the request is staged and held, cancelled, then let go.
@@ -494,9 +501,28 @@ spec = describe "Terrain narrowing" $ do
             printed `shouldContain` ["narrowing to the ceiling\tsuccess\ttrue\t40"]
             bounded (takeMVar staged)
             writeIORef reached True
+            -- the owner is kept running until the defect is raised at its boundary: the staged request is prepared and its defect recorded there
+            stepUntil world (pure False)
     show (raised ∷ SomeException) `shouldSatisfy` Text.isInfixOf "ProviderDefect" . Text.pack
     readIORef reached `shouldReturn` True
     readIORef commits `shouldReturn` 1
+
+  it "settles stale_view for an outdated observation once native edits have taken the shared arena past the revision ceiling, and fails nothing" $
+    withRigConfig defaultConfig {configFirstRevision = 39} $ \rig → do
+      let service = rgService rig
+      (_, lease, injection) ← publish rig "modules-test"
+      withWorld (counts [(LuaIntegerMaximum, 40)]) (Layout [("lua/main.lua", scriptSource (hostScript pastCeilingSteps))]) $ \world _ runtime →
+        withFvm world runtime ((presentationOver rig) {shTerrain = Just (injection, rgSession rig)}) $ \fvm → (`finally` signalRig rig "advanced") $ do
+          _ ← spawn world fvm "modules-test" mainPath
+          stepUntil world (elem "entered advanced" <$> readTVar (rgTrace rig))
+          -- two native narrowings take the arena to revision 41, one past what a Lua integer holds here
+          forM_ [1, 2] $ \x → do
+            Right narrowing ← narrowAt service lease (tileAt x 0 0) (CornerSolid (materialOf "slab") (maskOf 15)) (maskOf 12) Nothing
+            await service narrowing >>= \settled → settled `shouldSatisfy` either (const False) removeChangedFlag
+          signalRig rig "advanced"
+          untilPrinted world "done"
+          outLines world >>= (`shouldContain` ["stale\tfailure\tstale_view"])
+          nativeCell service lease 0 `shouldReturn` "slab:c15 41"
 
   it "settles storage_io for a narrowing whose write fails and for the next while the arena is paused, commits nothing, and narrows again after the retry" $ do
     faults ← newFaults

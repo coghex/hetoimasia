@@ -1472,24 +1472,35 @@ submitToService env submission found settling = do
             _ → fromMaybe False <$> representableNow
       -- Whether the revision this request will hand to Lua is one a Lua integer holds, from the arena as the service has it. A read hands
       -- the arena's revision; a removal hands the next one when it changes content and the same one when it removes air, which only the
-      -- service's staging knows ('Terrain.stagedRemovalChanges'): Nothing until it has staged the removal, when there is nothing to decide.
+      -- service's staging knows ('Terrain.stagedRemovalChanges'): Nothing until it has staged the removal, when there is nothing to decide. A
+      -- narrowing's staging says as much, and tells a stale one apart ('Terrain.stagedEditEffect').
       representableNow ∷ STM (Maybe Bool)
       representableNow = do
         let staged lease =
               readTVar (pdRequest found) >>= \case
                 Nothing → pure Nothing
-                Just request → fmap (\changes → (lease, if changes then 1 else 0)) <$> Terrain.stagedRemovalChanges (service env) request
+                Just request → fmap (\changes → Just (lease, if changes then 1 else 0)) <$> Terrain.stagedRemovalChanges (service env) request
+            -- a narrowing hands the next revision when it wins, and when the service finds it stale settles @stale_view@, which carries no
+            -- revision: there is then nothing to hold back, whatever revision the arena has reached
+            stagedNarrowing lease =
+              readTVar (pdRequest found) >>= \case
+                Nothing → pure Nothing
+                Just request →
+                  Terrain.stagedEditEffect (service env) request <&> \case
+                    Nothing → Nothing
+                    Just Terrain.StagedStale → Just Nothing
+                    Just effect → Just (Just (lease, if effect == Terrain.StagedAdvances then 1 else 0))
         needs ← case pdAsk found of
-          AskCell lease _ → pure (Just (lease, 0))
-          AskColumn lease _ _ → pure (Just (lease, 0))
-          AskSurface lease _ → pure (Just (lease, 0))
+          AskCell lease _ → pure (Just (Just (lease, 0)))
+          AskColumn lease _ _ → pure (Just (Just (lease, 0)))
+          AskSurface lease _ → pure (Just (Just (lease, 0)))
           AskRemove lease _ _ → staged lease
-          -- a narrowing hands the next revision when it wins and the one it finds when it settles stale: the service's staging says which
-          AskNarrow lease _ _ _ _ → staged lease
+          AskNarrow lease _ _ _ _ → stagedNarrowing lease
           _ → pure Nothing
         case needs of
           Nothing → pure Nothing
-          Just (lease, advance) →
+          Just Nothing → pure (Just True)
+          Just (Just (lease, advance)) →
             Terrain.inspectArenaSTM (service env) lease >>= \case
               Just view → pure (Just (not (Terrain.viewRevision view `exceeds` advance)))
               Nothing → pure (Just True)
