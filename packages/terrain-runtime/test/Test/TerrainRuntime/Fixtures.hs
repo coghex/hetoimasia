@@ -85,7 +85,6 @@ import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord, tileCoord)
 import Control.Monad (forM_, void, when)
 import Hetoimasia.Terrain.Residency (BusyReason (..), Limits, LimitsSpec (..), RequestId, Revision (..), mkLimits)
 import Hetoimasia.Terrain.Runtime
-import Hetoimasia.Terrain.Runtime.Receipt (receiptTableBytes)
 import Hetoimasia.Terrain.Runtime.Settlement
 import Hetoimasia.Terrain.Source (CellSpec (..), LayerSpec (..), PatchSpec (..), SourceSpec (..))
 import qualified Data.ByteString.Char8 as BC

@@ -27,7 +27,6 @@ import Data.Word (Word64)
 import Hetoimasia.Terrain.Coordinate (decomposeTile, mkLocalCoord)
 import Hetoimasia.Terrain.Residency
 import Hetoimasia.Terrain.Runtime
-import Hetoimasia.Terrain.Runtime.Receipt (receiptTableBytes)
 import Hetoimasia.Terrain.Runtime.Settlement
 import Test.Hspec
 import Test.TerrainRuntime.Fixtures

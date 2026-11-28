@@ -21,7 +21,6 @@ import Hetoimasia.Foundation.Worker (withWorkerGroup)
 import Hetoimasia.Runtime.Logging (withLoggingLifetime)
 import Hetoimasia.Runtime.Supervision (checkRuntime, withSupervision)
 import Hetoimasia.Terrain.Runtime
-import Hetoimasia.Terrain.Runtime.Receipt (receiptTableBytes)
 import Hetoimasia.Terrain.Runtime.Supervised (supervisedOwner)
 import Hetoimasia.Terrain.Source (SourceSpec)
 import Hetoimasia.Terrain.Runtime.Settlement
