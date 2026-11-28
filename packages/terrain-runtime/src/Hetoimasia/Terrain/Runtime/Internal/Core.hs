@@ -774,7 +774,12 @@ decide svc st rid = \case
   -- first: a retained receipt for this very request answers at once (whatever the content is now, and with the table full), the
   -- identity held for another request conflicts, and a fresh identity needs a free slot. Only a fresh identity is then admitted as
   -- a removal, under the precondition of the request's incarnation and revision.
+  -- EVERY OUTCOME OF A RECEIPTED REQUEST THAT IS KNOWN AT ADMISSION (a closed arena, a stale precondition, a paused arena) is a request with a
+  -- fixed outcome, settled in the owner's arbitration like a replay: nothing of a receipted request settles in the submitting thread
   SubReceipted lease op asked → case liveArena lease of
+    Left (ShortFailed gone) → case leaseOf svc lease st of
+      Right (lid, ls) → fixedAt lid ls Nothing (Left gone)
+      Left refused → pure (Left (ShortRefused refused))
     Left short → pure (Left short)
     -- the table decides first, on the request as the slot would hold it: a held identity answers by its own rules (a replay, a
     -- conflict, an in-flight refusal) whatever this entry could remove; only a fresh identity must also be a request the
@@ -791,9 +796,13 @@ decide svc st rid = \case
           Left why → pure (Left (ShortRefused (RefusedInvalid why)))
           Right tile → case fresh of
             Full → pure (Left (ShortRefused (RefusedBusy BusyReceipts)))
-            _ →
+            _ → do
               let precondition = Just (Precondition (requestIncarnation asked) (requestRevision asked))
-               in editCommand lease tile precondition (CRemove tile precondition)
+              admitted ← editCommand lease tile precondition (CRemove tile precondition)
+              case admitted of
+                -- a stale precondition, a paused arena or an accounting refusal that settles: fixed at admission, settled by the owner
+                Left (ShortFailed failure) → fixedAt lid ls (Just aid) (Left failure)
+                other → pure other
   -- A NARROWING is refused before admission when the pair is no narrowing (air, a side identity other than 0, a corner solid of
   -- mask 0, a target that equals or adds to the observed corners): no request, credit or reservation. A well-formed pair is
   -- admitted like a removal, and whether the cell is still the observed one is decided where the content is read.
@@ -847,11 +856,12 @@ decide svc st rid = \case
       let auth = arenaAuthority arena
           near (Revision n) = toInteger n + toInteger (pendingEdits aid st) + 1 >= toInteger (maxBound ∷ Word64)
        in near (D.authContent auth) || near (D.authKnowledge auth) || near (D.authStore auth)
-    fixed lid ls aid outcome = do
+    fixed lid ls aid = fixedAt lid ls (Just aid)
+    fixedAt lid ls aid outcome = do
       refusal ← slotRefusal True
       pure $ case refusal of
         Just why → Left (busyWhy why)
-        Nothing → Right (Insertion (CFixed outcome) (Just lid) (leaseClient ls) (Just aid) False [] Nothing)
+        Nothing → Right (Insertion (CFixed outcome) (Just lid) (leaseClient ls) aid False [] Nothing)
     -- A WHOLE-CELL REMOVAL OR A NARROWING: any live lease of the arena, creator or attached, may submit one. A stale precondition
     -- settles at once; a paused arena takes no new history: the edit settles at once with the fault its pause recorded
     -- (requirement 8), never left hanging and never repeated after recovery.

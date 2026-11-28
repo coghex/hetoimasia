@@ -529,14 +529,35 @@ spec = describe "An arena's edit receipts" $ do
         atomically (takeSTM svc handle) >>= (`shouldBe` TakeReleased)
         inspectInvariants svc >>= (`shouldBe` [])
 
-  it "records a provider defect, and lets nothing escape, when the callback that settles a failure known at admission throws" $
+  -- what is known at admission is still settled by the owner: nothing of a receipted request is delivered in the submitting thread
+  it "settles a stale receipted request in the owner's arbitration, after its gate, once, and keeps no slot" $ do
+    gate ← newDisarmedGate
+    withGatedService defaultConfig alwaysAdmitting (\case PointPreparing _ → True; _ → False) gate $ \svc → do
+      (_, lease) ← openMain svc "main"
+      solid ← cellNow svc lease solidAt
+      host ← newHost True
+      armGate gate
+      handle ← okOf (receiptedRemoveWith svc (hostEndpoint svc Nothing host) lease (op 1) (requestOf 9 [removing solidAt solid]))
+      awaitReached gate
+      -- admitted and pending, not settled at admission, with no slot reserved for it
+      settledOf host >>= (`shouldBe` [])
+      slots svc lease >>= (`shouldBe` Just (0, 0))
+      disarmGate gate
+      openGate gate
+      waitFor (readTVar (hostSettled host) >>= check . not . null)
+      settledOf host >>= (`shouldBe` [Failed StaleView])
+      -- a failure leaves no record to take
+      atomically (takeSTM svc handle) >>= (`shouldBe` TakeReleased)
+      slots svc lease >>= (`shouldBe` Just (0, 0))
+      settleChecks svc
+
+  it "records a provider defect, and leaves nothing to take, when the callback that settles a stale receipted request throws" $
     withService defaultConfig $ \svc → do
       (_, lease) ← openMain svc "main"
       solid ← cellNow svc lease solidAt
       let throwing = Endpoint {endpointReady = pure (), endpointEligible = pure True, endpointSettle = \_ → throwSTM (ErrorCall "the host's settlement failed"), endpointPrepare = Nothing}
-      -- a fresh identity whose request is stale at admission settles stale_view at once; the host's callback throws
       handle ← okOf (receiptedRemoveWith svc throwing lease (op 1) (requestOf 9 [removing solidAt solid]))
+      awaitOwnerStopped svc
       inspectDefects svc >>= \d → d `shouldSatisfy` \found → case found of ProviderDefect _ : _ → True; _ → False
-      -- no result was left to take, and no slot was kept
       atomically (takeSTM svc handle) >>= (`shouldBe` TakeReleased)
-      slots svc lease >>= (`shouldBe` Just (0, 0))
+      inspectInvariants svc >>= (`shouldBe` [])
