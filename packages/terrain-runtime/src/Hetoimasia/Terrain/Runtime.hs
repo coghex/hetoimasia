@@ -85,6 +85,10 @@ module Hetoimasia.Terrain.Runtime
   , surfaceAt
   , removeAt
   , narrowAt
+  , receiptedRemoveAt
+  , acknowledgeReceipt
+  , acknowledgeReceiptSTM
+  , inspectReceiptsSTM
   , knowledgeAt
   , KnowledgeAnswer (..)
   , growArena
@@ -255,6 +259,8 @@ import Hetoimasia.Terrain.Changes (changesBytes)
 import Hetoimasia.Terrain.Runtime.Internal.Core
 import Hetoimasia.Terrain.Shape (CornerMask)
 import Hetoimasia.Terrain.Runtime.Internal.Owner (ownerDefinition)
+import Hetoimasia.Terrain.Runtime.Internal.Receipts (slotsHeld, slotsReserved)
+import Hetoimasia.Terrain.Runtime.Receipt (Acknowledgment, OperationId, ReceiptRequest)
 import Hetoimasia.Terrain.Runtime.Internal.Snapshot
 import Hetoimasia.Terrain.Runtime.Internal.Types
 import Hetoimasia.Terrain.Runtime.Settlement
@@ -512,6 +518,25 @@ removeAt svc lease tile precondition = arrival (\case ARemoved a → Just a; _ �
 -- the incarnation, the committed content revision and @changed = True@ (a narrowing that wins always changes the cell).
 narrowAt ∷ Service → ArenaLease → TileCoord → Cell → CornerMask → Maybe Precondition → IO (Either Refused (Pending RemoveAnswer))
 narrowAt svc lease tile expected target precondition = arrival (\case ANarrowed a → Just a; _ → Nothing) (\ep → narrowWith svc ep lease tile expected target precondition)
+
+-- | FOR VERIFICATION ONLY, not the replacement API: 'receiptedRemoveWith' with the ordinary arrival box. The answer is a removal's;
+-- a retained receipt's replay is the original answer.
+receiptedRemoveAt ∷ Service → ArenaLease → OperationId → ReceiptRequest → TileCoord → IO (Either Refused (Pending RemoveAnswer))
+receiptedRemoveAt svc lease op request tile = arrival (\case ARemoved a → Just a; _ → Nothing) (\ep → receiptedRemoveWith svc ep lease op request tile)
+
+-- | Acknowledge an operation's receipt through a lease, freeing its slot ('acknowledgeReceiptSTM'). It is separate from retiring a
+-- pending request: the receipt outlives the request that produced it.
+acknowledgeReceipt ∷ Service → ArenaLease → OperationId → IO (Either Refused Acknowledgment)
+acknowledgeReceipt svc lease op = atomically (acknowledgeReceiptSTM svc lease op)
+
+-- | The slots a lease's arena table holds and the ones of them reserved and not yet settled. Read-only, for verification; nothing when
+-- the lease is no lease of this service or its arena is closed.
+inspectReceiptsSTM ∷ Service → ArenaLease → STM (Maybe (Int, Int))
+inspectReceiptsSTM svc lease = do
+  st <- readSt svc
+  pure $ case leaseOf svc lease st of
+    Right (_, ls) → (\a → (slotsHeld (arenaReceipts a), slotsReserved (arenaReceipts a))) <$> Map.lookup (leaseArena ls) (stateArenas st)
+    Left _ → Nothing
 
 -- | What is known of a cell (a Haskell seam for later consumers; no Lua schema in this slice).
 knowledgeAt ∷ Service → ArenaLease → TileCoord → IO (Either Refused (Pending KnowledgeAnswer))

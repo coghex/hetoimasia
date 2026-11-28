@@ -74,7 +74,9 @@ import qualified Hetoimasia.Terrain.Residency as R
 import Hetoimasia.Terrain.Residency (ArenaId, RequestId, Revision (..))
 import Hetoimasia.Terrain.Resident (Resident)
 import Hetoimasia.Terrain.Runtime.Internal.Core
+import Hetoimasia.Terrain.Runtime.Internal.Receipts (settleSlot)
 import Hetoimasia.Terrain.Runtime.Internal.Types
+import Hetoimasia.Terrain.Runtime.Receipt (EditReceipt (..))
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Service (PreparedGrowth, commitBackingGrowthSTM)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Admission (Grant)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format (StoreIdentity)
@@ -251,7 +253,17 @@ decide svc credit dec = do
                           -- transfer and no duplicate (requirement 6: offload needs no new authoritative write)
                           modelEvent (R.BeginHandoff aid region 0)
                           modelEvent (R.HandoffConfirmed aid region)
-                          commitStore arena [(rid, palette, resident)]
+                          -- THE RECEIPT COMMITS WITH THE EXCHANGE: the slot the request reserved is settled with the answer this
+                          -- transaction delivers, in this same write of the arena. A slot that is not this request's reservation is
+                          -- an accounting defect: nothing is written.
+                          settled ← case (reqReceipt req, answer) of
+                            (Just claim, ARemoved committed) →
+                              case settleSlot rid claim (EditReceipt (removeIncarnation committed) (removeRevision committed) (removeChangedFlag committed)) (arenaReceipts arena) of
+                                Nothing → throwSTM (DecisionDefect "a committed edit's receipt slot is not its reservation")
+                                Just table → pure arena {arenaReceipts = table}
+                            (Just _, _) → throwSTM (DecisionDefect "a receipted edit settles with an answer that is no removal's")
+                            (Nothing, _) → pure arena
+                          commitStore settled [(rid, palette, resident)]
                           modifySt svc (\s → s {stateRequests = Map.insert rid req {reqPhase = Done, reqModel = False} (stateRequests s)})
                           readmitSuperseded aid rid
                           slotDone False

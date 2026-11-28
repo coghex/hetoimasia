@@ -57,6 +57,7 @@ module Hetoimasia.Terrain.Runtime.Internal.Core
 
     -- * Settlement
   , terminate
+  , acknowledgeReceiptSTM
   , terminateWith
   , releaseReq
   , withdrawRecord
@@ -133,6 +134,8 @@ import Hetoimasia.Terrain.Runtime.Store.Internal.Admission (Admission, Grant)
 import qualified Hetoimasia.Terrain.Residency as R
 import Hetoimasia.Terrain.Residency (ArenaId (..), HoldId (..), RegionDemand, RequestId (..), Revision (..), ViewId (..))
 import Hetoimasia.Terrain.Runtime.Internal.Content
+import Hetoimasia.Terrain.Runtime.Internal.Receipts (Claim (..), Standing (..), acknowledgeSlot, releaseSlot, reserveSlot, standing)
+import Hetoimasia.Terrain.Runtime.Receipt (Acknowledgment (..), EditReceipt (..), OperationId, ReceiptEntry (..), ReceiptRequest, receiptTableBytes, requestEntries, requestIncarnation, requestRevision)
 import Hetoimasia.Terrain.Runtime.Internal.Snapshot
 import Hetoimasia.Terrain.Resident (ResidentStats (..), columnIndexBytes, discardRegion, residentStats)
 import Hetoimasia.Terrain.Segment (maxSegmentPayloadBytes)
@@ -294,6 +297,9 @@ data Submission
   | -- | A conditional narrowing: the cell the caller observed and the corners it keeps.
     SubNarrow !ArenaLease !TileCoord !Cell !CornerMask !(Maybe Precondition)
   | SubKnowledge !ArenaLease !TileCoord
+  | -- | A whole-cell removal that reserves a receipt slot for an operation: the operation, its exact request and the removed
+    -- position. For verification only (see 'Hetoimasia.Terrain.Runtime.receiptedRemoveAt').
+    SubReceipted !ArenaLease !OperationId !ReceiptRequest !TileCoord
   | -- | The creator's growth of an arena's allowance to a size in bytes.
     SubGrow !ArenaLease !Integer
   | -- | The creator's explicit retry of a paused arena.
@@ -328,6 +334,18 @@ pausedFault arena = case [record | (condition, record) ← Map.toDescList (arena
 data Short
   = ShortRefused !Refused
   | ShortFailed !Failure
+  | -- | A retained receipt answers the request at once: it is settled with the original answer, and nothing is admitted.
+    ShortReplayed !Answer
+
+-- | Why a request cannot be the receipted removal of a position, if it cannot: the removed position is one of its entries and
+-- is asked to become air, and any other entry is held (it asks for the cell it observed).
+removalRequestFault ∷ TileCoord → ReceiptRequest → Maybe Text
+removalRequestFault tile asked = case [entry | entry ← requestEntries asked, entryTile entry == tile] of
+  [] → Just "the removed position is not an entry of the request"
+  entry : _
+    | entryFinal entry /= Air → Just "the removed position must ask for air"
+    | any (\other → entryTile other /= tile && entryObserved other /= entryFinal other) (requestEntries asked) → Just "an entry other than the removed position must be held: it must ask for the cell it observed"
+    | otherwise → Nothing
 
 busyWhy ∷ R.Refusal → Short
 busyWhy refusal = case refusal of
@@ -486,10 +504,16 @@ countReqs p st = Map.size (Map.filter p (stateRequests st)) + Map.size (Map.filt
 resultRecordBytes ∷ Word64
 resultRecordBytes = 160
 
--- | Bytes the retained bank holds: outstanding snapshots' backing and untaken
--- results.
+-- | Bytes the retained bank holds: outstanding snapshots' backing, untaken
+-- results and the arenas' receipt tables.
 retainedBankUse ∷ St → Word64
-retainedBankUse st = sum (Map.elems (stateSnapshots st)) + sum (map regionalCharge (Map.elems (stateRegional st))) + resultRecordBytes * fromIntegral (retainedRecords st)
+retainedBankUse st = sum (Map.elems (stateSnapshots st)) + sum (map regionalCharge (Map.elems (stateRegional st))) + resultRecordBytes * fromIntegral (retainedRecords st) + receiptTableBytes * fromIntegral (receiptTables st)
+
+-- | The receipt tables the service holds, each charged 'receiptTableBytes' in the retained bank from the admission of the open that
+-- creates its arena until the arena closes: every live arena, every pending open and every open that ended while its task still
+-- drains. An arena that has closed and only retires holds no table.
+receiptTables ∷ St → Int
+receiptTables st = arenaUse st - Map.size (stateRetiring st)
 
 -- | The records the service itself holds for a request, each charged
 -- 'resultRecordBytes' in the retained bank from admission to take, discard or
@@ -556,7 +580,7 @@ limitRows config st =
   , LimitRow "views" (w (configMaxViews config)) (w (Map.size (stateViews st))) (sum [w (Set.size (clientViews c)) | c ← Map.elems (stateClients st)])
   , LimitRow "clients" (w (configMaxClients config)) (w (Map.size (stateClients st))) (w (length (Map.keys (stateClients st))))
   , LimitRow "command slots" slotLimit (fromIntegral (R.slotInUse model R.CommandSlot) + w (slotsHeldHere st)) (w (length [() | req ← requestsAndGhosts, reqModel req]) + sum (map slotOf requestsAndGhosts))
-  , LimitRow "retained bank" (configRetainedBytes config) (retainedBankUse st) (sum [bytes | (_, bytes) ← Map.elems (rwHolds (stateWork st))] + sum [bytes | (_, bytes) ← Map.elems (rwRegional (stateWork st))] + sum (map recordOf requestsAndGhosts))
+  , LimitRow "retained bank" (configRetainedBytes config) (retainedBankUse st) (sum [bytes | (_, bytes) ← Map.elems (rwHolds (stateWork st))] + sum [bytes | (_, bytes) ← Map.elems (rwRegional (stateWork st))] + sum (map recordOf requestsAndGhosts) + receiptHeld)
   ]
   where
     model = stateModel st
@@ -574,6 +598,9 @@ limitRows config st =
       | waitingReadmission req = 1
       | otherwise = 0
     recordOf req = if isDone req && reqModel req then 0 else resultRecordBytes
+    -- the receipt tables, enumerated from the holders: each live arena's table, and the table each pending or orphaned open is
+    -- to create
+    receiptHeld = receiptTableBytes * (w (Map.size (stateArenas st)) + w (length [() | ClaimPending _ ← Map.elems (stateNames st)]) + w (orphanOpens st))
 
 -- | Why one more request cannot be admitted for want of command slots or retained
 -- bytes, if it cannot. Every admission consults this, so no kind bypasses it.
@@ -631,14 +658,26 @@ admit svc ep sub =
               modifySt svc (\st → st {stateNextRequest = rid + 1})
               endpointSettle ep (Failed failure)
               pure (Right request)
+            Left (ShortReplayed answer) → do
+              modifySt svc (\st → st {stateNextRequest = rid + 1})
+              endpointSettle ep (Succeeded answer)
+              pure (Right request)
             Right ins → do
               -- The model may have moved while deciding: insert into the fresh state.
               st <- readSt svc
-              let req = Req (stateNextSeq st) (insCmd ins) ep (insLease ins) (insClient ins) (insArena ins) Waiting (insModel ins) (insDemand ins)
+              let claim = case sub of
+                    SubReceipted _ op asked _ → Just (Claim op asked)
+                    _ → Nothing
+                  req = Req (stateNextSeq st) (insCmd ins) ep (insLease ins) (insClient ins) (insArena ins) Waiting (insModel ins) (insDemand ins) claim
                   names = case insClaim ins of
                     Nothing → stateNames st
                     Just name → Map.insert name (ClaimPending (RequestId rid)) (stateNames st)
-              writeTVar (serviceState svc) st {stateNextRequest = rid + 1, stateNextSeq = stateNextSeq st + 1, stateRequests = Map.insert (RequestId rid) req (stateRequests st), stateNames = names, stateDispatchIdle = False}
+                  -- the slot is reserved in the transaction that admits the request: a fresh identity found a free slot in this
+                  -- same transaction, and nothing between wrote the table
+                  arenas = case (claim, insArena ins) of
+                    (Just held, Just aid) → Map.adjust (\a → a {arenaReceipts = fromMaybe (arenaReceipts a) (reserveSlot (RequestId rid) held (arenaReceipts a))}) aid (stateArenas st)
+                    _ → stateArenas st
+              writeTVar (serviceState svc) st {stateNextRequest = rid + 1, stateNextSeq = stateNextSeq st + 1, stateRequests = Map.insert (RequestId rid) req (stateRequests st), stateNames = names, stateArenas = arenas, stateDispatchIdle = False}
               pure (Right request)
 
 decide ∷ Service → St → RequestId → Submission → STM (Either Short Insertion)
@@ -650,6 +689,8 @@ decide svc st rid = \case
     when (arenaUse st >= configMaxArenas config) (Left (ShortRefused (RefusedBusy BusyArenas)))
     when (leaseUse >= configMaxLeases config) (Left (ShortRefused (RefusedBusy BusyLeases)))
     forM_ (capacityRefusal config st True) (Left . busyWhy)
+    -- the arena's whole receipt table is charged up front: an arena whose table cannot be funded is never created
+    when (retainedBankUse st + resultRecordBytes + receiptTableBytes > configRetainedBytes config) (Left (ShortRefused (RefusedBusy BusyRetained)))
     Right (Insertion (COpen name source cid store) Nothing cid Nothing False [] (Just name))
   SubOpenInvalid client err → pure $ do
     _ <- first' ShortRefused (clientOf svc client st)
@@ -722,6 +763,22 @@ decide svc st rid = \case
       where
         reservation = regionReservation (length regions)
   SubRemove lease tile precondition → editCommand lease tile precondition (CRemove tile precondition)
+  -- A RECEIPTED REMOVAL: a removal whose operation identity and exact request are held in the arena's table. The table decides
+  -- first: a retained receipt for this very request answers at once (whatever the content is now, and with the table full), the
+  -- identity held for another request conflicts, and a fresh identity needs a free slot. Only a fresh identity is then admitted as
+  -- a removal, under the precondition of the request's incarnation and revision.
+  SubReceipted lease op asked tile → case liveArena lease of
+    Left short → pure (Left short)
+    Right (_, _, _, arena)
+      | Just why ← removalRequestFault tile asked → pure (Left (ShortRefused (RefusedInvalid why)))
+      | otherwise → case standing op asked (arenaReceipts arena) of
+          Replay receipt → pure (Left (ShortReplayed (ARemoved (RemoveAnswer (receiptIncarnation receipt) (receiptRevision receipt) (receiptChanged receipt)))))
+          Conflict → pure (Left (ShortFailed IdentityConflict))
+          InFlight → pure (Left (ShortRefused (RefusedBusy BusyReceipts)))
+          Full → pure (Left (ShortRefused (RefusedBusy BusyReceipts)))
+          Fresh →
+            let precondition = Just (Precondition (requestIncarnation asked) (requestRevision asked))
+             in editCommand lease tile precondition (CRemove tile precondition)
   -- A NARROWING is refused before admission when the pair is no narrowing (air, a side identity other than 0, a corner solid of
   -- mask 0, a target that equals or adds to the observed corners): no request, credit or reservation. A well-formed pair is
   -- admitted like a removal, and whether the cell is still the observed one is decided where the content is read.
@@ -825,6 +882,11 @@ releaseReq svc rid req = do
   modifySt svc $ \st →
     st
       { stateRequests = Map.delete rid (stateRequests st)
+      -- a receipt slot the request reserved and did not settle is released with it, whatever ended it (cancellation, a stale
+      -- comparison, a lease release, a client end, a closure); a settled slot is the arena's, and stays
+      , stateArenas = case (reqReceipt req, reqArena req) of
+          (Just (Claim op _), Just aid) → Map.adjust (\a → a {arenaReceipts = releaseSlot rid op (arenaReceipts a)}) aid (stateArenas st)
+          _ → stateArenas st
       , stateSurfaceWindow = Map.delete rid (stateSurfaceWindow st)
       , stateWriteProbed = Map.delete rid (stateWriteProbed st)
       , stateNames = case reqCmd req of
@@ -1095,6 +1157,25 @@ takeRequest svc (Request tag rid)
           pure outcome
         _ → pure TakeReleased
 
+-- | Acknowledge an operation's receipt through a lease: the slot of a settled receipt in the table of the arena incarnation the lease
+-- names is freed, in this one transaction. Any live lease of that arena, creator or attached, may acknowledge any identity of its
+-- table: the identity is not tied to the lease, request or client that reserved it. A lease of another service or one released is no
+-- authority ('RefusedAuthority', nothing freed); one whose arena closed finds 'ArenaGone'. An identity the table does not hold, and one
+-- whose reservation has not settled, free nothing.
+acknowledgeReceiptSTM ∷ Service → ArenaLease → OperationId → STM (Either Refused Acknowledgment)
+acknowledgeReceiptSTM svc lease op =
+  admitting svc >>= \case
+    Left refused → pure (Left refused)
+    Right st → case leaseOf svc lease st of
+      Left refused → pure (Left refused)
+      Right (_, ls) → case Map.lookup (leaseArena ls) (stateArenas st) of
+        Just arena | leaseLive ls → do
+          let (outcome, table) = acknowledgeSlot op (arenaReceipts arena)
+          when (outcome == Acknowledged) $
+            modifySt svc (\cur → cur {stateArenas = Map.adjust (\a → a {arenaReceipts = table}) (leaseArena ls) (stateArenas cur)})
+          pure (Right outcome)
+        _ → pure (Right ArenaGone)
+
 -- | Whether the service still holds a regional borrow charged to this request: pending, staged or untaken, or its request ended while
 -- its build or its delivery was running, so that the borrow waits for the owner's safe point ('regionalRequestEnded'). A borrow its holder
 -- took is the holder's, and a borrow already released is not found. A request of another service, or one with no borrow, holds none.
@@ -1250,6 +1331,7 @@ setViewDemandSTM svc (View tag vid) lease demands =
     shortRefused refusal = case busyWhy refusal of
       ShortRefused refused → Left refused
       ShortFailed _ → Right ()
+      ShortReplayed _ → Right ()
 
 clearViewDemandSTM ∷ Service → View → STM (Either Refused ())
 clearViewDemandSTM svc (View tag vid)
@@ -1317,7 +1399,7 @@ acquireSnapshotSTM svc lease regions =
                 else do
                   outcome <- applyEvent svc (R.AcquireHold (HoldId hid) (leaseArena ls) R.Borrow regions)
                   case outcome of
-                    Left refusal → pure (Left (either id (const RefusedAuthority) (case busyWhy refusal of ShortRefused r → Left r; ShortFailed _ → Right ())))
+                    Left refusal → pure (Left (either id (const RefusedAuthority) (case busyWhy refusal of ShortRefused r → Left r; ShortFailed _ → Right (); ShortReplayed _ → Right ())))
                     Right _ → do
                       modifySt svc $ \cur →
                         cur

@@ -193,6 +193,7 @@ import qualified Hetoimasia.Terrain.Runtime.Backed.Growth as Growth
 import qualified Hetoimasia.Terrain.Runtime.Backed.Txn as Txn
 import qualified Hetoimasia.Terrain.Runtime.Backed.WriteProbe as WriteProbe
 import Hetoimasia.Terrain.Runtime.Internal.Content (Prepared)
+import Hetoimasia.Terrain.Runtime.Internal.Receipts (Claim, ReceiptTable)
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Service (Backing, StorageService, Ticket)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Admission (Admission, EditBankError, EditBankSpec, Grant)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format (PageNo, StoreIdentity)
@@ -405,6 +406,8 @@ data Failure
   = NotFound
   | ArenaClosed
   | StaleView
+  | -- | The operation identity is held for a different request (settled or not): nothing was changed.
+    IdentityConflict
   | -- | The request was overtaken by a committed edit and can no longer be admitted
     -- (its demand left the configured extent, or the retained edits are full).
     Superseded !Text
@@ -443,6 +446,10 @@ data BusyWhy
   | BusyViews
   | BusyClients
   | BusyRetained
+  | -- | The arena's receipt table has no slot for a fresh operation identity, or a request for the identity is still in
+    -- flight: a retry with the same identity and request is answered by its receipt, or finds a slot, once the
+    -- identity is acknowledged or its request ends.
+    BusyReceipts
   deriving stock (Eq, Show)
 
 -- | What a cancellation found.
@@ -787,6 +794,8 @@ data Req = Req
     reqModel ∷ !Bool
   , -- | What was demanded of the model, to detect a demand a newer revision changed.
     reqDemand ∷ ![RegionDemand]
+  , -- | The operation this request reserved a receipt slot for, if it carries one.
+    reqReceipt ∷ !(Maybe Claim)
   }
 
 -- ---------------------------------------------------------------------------
@@ -1012,6 +1021,9 @@ data Arena = Arena
   , arenaGeneration ∷ !Word64
   , arenaCreator ∷ !Word64
   , arenaLeases ∷ !(Set Word64)
+  , -- | The arena's receipt table: a fixed number of slots, charged up front, written by the transactions that admit, settle,
+    -- end and acknowledge requests; it lives and ends with the arena.
+    arenaReceipts ∷ !ReceiptTable
   }
 
 -- | The committed authority of an arena: its incarnation and its content, knowledge and

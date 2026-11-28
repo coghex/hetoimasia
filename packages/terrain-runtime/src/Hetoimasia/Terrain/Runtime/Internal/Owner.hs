@@ -65,6 +65,8 @@ import Hetoimasia.Terrain.Runtime.Internal.Backed
 import Hetoimasia.Terrain.Runtime.Internal.Content
 import Hetoimasia.Terrain.Runtime.Internal.Core
 import Hetoimasia.Terrain.Runtime.Internal.Publish
+import Hetoimasia.Terrain.Runtime.Internal.Receipts (emptyReceiptTable, settleSlot)
+import Hetoimasia.Terrain.Runtime.Receipt (EditReceipt (..))
 import Hetoimasia.Terrain.Runtime.Internal.Types
 import qualified Hetoimasia.Terrain.Runtime.Store.Internal.Admission as A
 import qualified Hetoimasia.Terrain.Runtime.Backed.Growth as Growth
@@ -1292,6 +1294,7 @@ commitStaged svc st rid req sg = case (reqCmd req, stagedWork sg) of
                         , arenaGeneration = 0
                         , arenaCreator = cid
                         , arenaLeases = Set.singleton lid
+                        , arenaReceipts = emptyReceiptTable
                         }
                 modifySt svc $ \s →
                   s
@@ -1353,11 +1356,24 @@ commitStaged svc st rid req sg = case (reqCmd req, stagedWork sg) of
     -- reservations return and the result is kept until it is taken.
     commitAir aid arena precondition
       | staleView aid arena precondition = settleFailure StaleView
-      | otherwise = do
-          withdrawRecord svc rid req
-          modifySt svc (\s → s {stateRequests = Map.insert rid req {reqPhase = Done, reqModel = False} (stateRequests s)})
-          endpointSettle ep (Succeeded (ARemoved (RemoveAnswer aid (arenaRevision arena) False)))
-          pure (CommitDone (Just aid) (Just (arenaRevision arena)))
+      | otherwise = case settledReceipt of
+          Left why → pure (CommitDefect why)
+          Right table → do
+            withdrawRecord svc rid req
+            -- an unchanged success commits its receipt in this same transaction, with the revision it found
+            modifySt svc $ \s →
+              s
+                { stateRequests = Map.insert rid req {reqPhase = Done, reqModel = False} (stateRequests s)
+                , stateArenas = maybe (stateArenas s) (\t → Map.adjust (\a → a {arenaReceipts = t}) aid (stateArenas s)) table
+                }
+            endpointSettle ep (Succeeded (ARemoved (RemoveAnswer aid (arenaRevision arena) False)))
+            pure (CommitDone (Just aid) (Just (arenaRevision arena)))
+      where
+        settledReceipt = case reqReceipt req of
+          Nothing → Right Nothing
+          Just claim → case settleSlot rid claim (EditReceipt aid (arenaRevision arena) False) (arenaReceipts arena) of
+            Nothing → Left "an unchanged removal's receipt slot is not its reservation"
+            Just table → Right (Just table)
     staleView aid arena = \case
       Just (Precondition pa pr) → pa /= aid || pr /= arenaRevision arena
       Nothing → False

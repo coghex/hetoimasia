@@ -36,6 +36,7 @@ module Hetoimasia.Terrain.Runtime.Settlement
   , surfaceWith
   , removeWith
   , narrowWith
+  , receiptedRemoveWith
   , knowledgeWith
   , regionsWith
   , growWith
@@ -58,6 +59,7 @@ import Hetoimasia.Terrain.Cell (Cell, Column, ZRange)
 import Hetoimasia.Terrain.Coordinate (RegionCoord, TileCoord)
 import Hetoimasia.Terrain.Runtime.Internal.Core
 import Hetoimasia.Terrain.Runtime.Internal.Types
+import Hetoimasia.Terrain.Runtime.Receipt (OperationId, ReceiptRequest)
 import Hetoimasia.Terrain.Shape (CornerMask)
 import Hetoimasia.Terrain.Source (SourceSpec, mkSource)
 import qualified Data.Text as Text
@@ -127,6 +129,18 @@ removeWith svc ep lease tile precondition = atomically (admit svc ep (SubRemove 
 -- precondition is stale, settles 'StaleView' with nothing changed.
 narrowWith ∷ Service → Endpoint → ArenaLease → TileCoord → Cell → CornerMask → Maybe Precondition → IO (Either Refused Request)
 narrowWith svc ep lease tile expected target precondition = atomically (admit svc ep (SubNarrow lease tile expected target precondition))
+
+-- | FOR VERIFICATION ONLY, not the replacement API: a whole-cell removal that reserves a receipt slot for an operation, so that the
+-- receipt table's settlement, replay and acknowledgment can be driven through the production service before the replacement itself
+-- exists. The request names the incarnation and content revision observed and one or two entries; the removed position is one of
+-- them and asks for air, and any other entry is held (it asks for the cell it observed) and is carried as part of the request's
+-- identity only: it is not compared with the content. The removal commits, or settles unchanged when the cell is air, and the receipt
+-- commits in the same transaction that settles the request. A retained receipt for the very request settles it at once with the
+-- original answer; the identity held for another request settles 'IdentityConflict'; a fresh identity with no free slot, or one
+-- whose request is still in flight, is refused ('BusyReceipts'); a request whose incarnation or revision is no longer current
+-- settles 'StaleView' with nothing changed and no slot kept.
+receiptedRemoveWith ∷ Service → Endpoint → ArenaLease → OperationId → ReceiptRequest → TileCoord → IO (Either Refused Request)
+receiptedRemoveWith svc ep lease op request tile = atomically (admit svc ep (SubReceipted lease op request tile))
 
 -- | What is known of a cell (#661's known solid and known void), read from the arena's store at one
 -- committed version and settled like any read: current while its content and knowledge revisions hold.

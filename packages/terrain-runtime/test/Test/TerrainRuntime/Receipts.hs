@@ -1,0 +1,301 @@
+-- | The arena's edit receipts through the production service: a fixed table per arena, charged up front, in which a
+-- committed operation's receipt is written by the transaction that settles it and answers a replay until the caller
+-- acknowledges it ('receiptedRemoveAt' stands in for the replacement the later slices publish).
+--
+-- Every race is decided by a gate or a grant, never by a delay, and every example asserts outcomes (the answer, the
+-- slots held, the revision), never the order or number of steps behind them.
+module Test.TerrainRuntime.Receipts (spec) where
+
+import Control.Concurrent.STM
+import Control.Monad (forM, forM_, void)
+import Data.Functor ((<&>))
+import Data.Maybe (fromMaybe)
+import Hetoimasia.Terrain.Cell (Cell (..))
+import Hetoimasia.Terrain.Coordinate (TileCoord, decomposeTile)
+import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..), modelRegions, regionCoord)
+import Hetoimasia.Terrain.Runtime
+import Hetoimasia.Terrain.Runtime.Receipt
+import Hetoimasia.Terrain.Runtime.Settlement
+import Test.Hspec
+import Test.TerrainRuntime.Fixtures
+
+type At = (Integer, Integer, Integer)
+
+tileOf ∷ At → TileCoord
+tileOf (x, y, z) = tile x y z
+
+-- | Soil fills every column up to level 40: a cell at level 5 is solid and one at level 50 is air.
+solidAt, airAt ∷ At
+solidAt = (0, 0, 5)
+airAt = (0, 0, 50)
+
+op ∷ Integer → OperationId
+op n = fromMaybe (error "not an operation identity") (mkOperationId n)
+
+-- | A request of the arena's first incarnation, its entries in the order given.
+requestOf ∷ Integer → [ReceiptEntry] → ReceiptRequest
+requestOf revision entries = either (error . show) id (mkReceiptRequest (ArenaId 0) (Revision (fromInteger revision)) entries)
+
+-- | The entry that removes the cell the caller observed.
+removing ∷ At → Cell → ReceiptEntry
+removing at observed = ReceiptEntry (tileOf at) observed Air
+
+-- | The entry that asks for the cell the caller observed.
+holding ∷ At → Cell → ReceiptEntry
+holding at observed = ReceiptEntry (tileOf at) observed observed
+
+cellNow ∷ Service → ArenaLease → At → IO Cell
+cellNow svc lease at = cellValue <$> readCell svc lease (tileOf at)
+
+-- | Submit the receipted removal of a position and wait for its settlement.
+removed ∷ Service → ArenaLease → Integer → ReceiptRequest → At → IO (Either Settlement RemoveAnswer)
+removed svc lease n request at = okOf (receiptedRemoveAt svc lease (op n) request (tileOf at)) >>= await svc
+
+slots ∷ Service → ArenaLease → IO (Maybe (Int, Int))
+slots svc lease = atomically (inspectReceiptsSTM svc lease)
+
+-- | The arena's content revision.
+revisionOf ∷ Service → ArenaLease → IO Revision
+revisionOf svc lease = maybe (fail "the arena is gone") (pure . viewRevision) =<< inspectArena svc lease
+
+-- | The committed answer of a first removal of 'solidAt' by an arena at revision 0.
+firstRemoval ∷ RemoveAnswer
+firstRemoval = RemoveAnswer (ArenaId 0) (Revision 1) True
+
+spec ∷ Spec
+spec = describe "An arena's edit receipts" $ do
+  it "commits a receipt with the exchange and keeps it after the request is retired and the arena is edited again" $
+    withService defaultConfig $ \svc → do
+      (_, lease) ← openMain svc "main"
+      solid ← cellNow svc lease solidAt
+      let asked = requestOf 0 [removing solidAt solid]
+      removed svc lease 1 asked solidAt >>= (`shouldBe` Right firstRemoval)
+      -- the request was taken above; its receipt is still held
+      slots svc lease >>= (`shouldBe` Just (1, 0))
+      void (removeCell' svc lease (tile 0 0 6))
+      revisionOf svc lease >>= (`shouldBe` Revision 2)
+      -- the replay answers with the original incarnation, revision and flag, though the arena has moved on and the request is stale
+      removed svc lease 1 asked solidAt >>= (`shouldBe` Right firstRemoval)
+      slots svc lease >>= (`shouldBe` Just (1, 0))
+      revisionOf svc lease >>= (`shouldBe` Revision 2)
+      settleChecks svc
+
+  it "commits an unchanged success as a receipt and replays it, with the revision it found" $
+    withService defaultConfig $ \svc → do
+      (_, lease) ← openMain svc "main"
+      void (removeCell' svc lease (tile 0 0 6))
+      let asked = requestOf 1 [removing airAt Air]
+          unchanged = RemoveAnswer (ArenaId 0) (Revision 1) False
+      removed svc lease 7 asked airAt >>= (`shouldBe` Right unchanged)
+      void (removeCell' svc lease (tile 0 0 7))
+      removed svc lease 7 asked airAt >>= (`shouldBe` Right unchanged)
+      slots svc lease >>= (`shouldBe` Just (1, 0))
+      settleChecks svc
+
+  it "treats reversed entries as the same request and a different request under the same identity as a conflict" $
+    withService defaultConfig $ \svc → do
+      (_, lease) ← openMain svc "main"
+      solid ← cellNow svc lease solidAt
+      let forward = [removing solidAt solid, holding airAt Air]
+          asked = requestOf 0 forward
+      removed svc lease 1 asked solidAt >>= (`shouldBe` Right firstRemoval)
+      removed svc lease 1 (requestOf 0 (reverse forward)) solidAt >>= (`shouldBe` Right firstRemoval)
+      let differently =
+            [ requestOf 1 forward
+            , requestOf 0 [removing solidAt solid]
+            , requestOf 0 [removing solidAt solid, holding (0, 0, 51) Air]
+            , requestOf 0 [removing solidAt Air, holding airAt Air]
+            ]
+      forM_ differently $ \other →
+        removed svc lease 1 other solidAt >>= (`shouldBe` Left (Failed IdentityConflict))
+      -- a conflict is a refusal of the later request: the original receipt stands and no slot changed
+      removed svc lease 1 asked solidAt >>= (`shouldBe` Right firstRemoval)
+      slots svc lease >>= (`shouldBe` Just (1, 0))
+      settleChecks svc
+
+  it "refuses a fresh identity when the table is full, and still replays and acknowledges" $
+    withService defaultConfig $ \svc → do
+      (_, lease) ← openMain svc "main"
+      let asked = requestOf 0 [removing airAt Air]
+          unchanged = RemoveAnswer (ArenaId 0) (Revision 0) False
+      forM_ [1 .. fromIntegral receiptSlots] $ \n → removed svc lease n asked airAt >>= (`shouldBe` Right unchanged)
+      slots svc lease >>= (`shouldBe` Just (receiptSlots, 0))
+      let extra = fromIntegral receiptSlots + 1
+      receiptedRemoveAt svc lease (op extra) asked (tileOf airAt) <&> refusedWith >>= (`shouldBe` Just (RefusedBusy BusyReceipts))
+      -- the refusal reserved nothing, and replay at capacity needs no slot
+      slots svc lease >>= (`shouldBe` Just (receiptSlots, 0))
+      removed svc lease 3 asked airAt >>= (`shouldBe` Right unchanged)
+      -- acknowledging frees exactly that slot, which a fresh identity then takes
+      acknowledgeReceipt svc lease (op 3) >>= (`shouldBe` Right Acknowledged)
+      acknowledgeReceipt svc lease (op 3) >>= (`shouldBe` Right NotRetained)
+      slots svc lease >>= (`shouldBe` Just (receiptSlots - 1, 0))
+      removed svc lease extra asked airAt >>= (`shouldBe` Right unchanged)
+      slots svc lease >>= (`shouldBe` Just (receiptSlots, 0))
+      settleChecks svc
+
+  it "gives two identical contenders one publication and one receipt" $ do
+    gate ← newDisarmedGate
+    withGatedService defaultConfig alwaysAdmitting (\case PointStaging _ → True; _ → False) gate $ \svc → do
+      (_, lease) ← openMain svc "main"
+      solid ← cellNow svc lease solidAt
+      let asked = requestOf 0 [removing solidAt solid]
+      armGate gate
+      first ← okOf (receiptedRemoveAt svc lease (op 1) asked (tileOf solidAt))
+      awaitReached gate
+      slots svc lease >>= (`shouldBe` Just (1, 1))
+      -- the second contender is refused, retryable; a different request under the identity conflicts, even unsettled
+      receiptedRemoveAt svc lease (op 1) asked (tileOf solidAt) <&> refusedWith >>= (`shouldBe` Just (RefusedBusy BusyReceipts))
+      removed svc lease 1 (requestOf 0 [removing solidAt solid, holding airAt Air]) solidAt >>= (`shouldBe` Left (Failed IdentityConflict))
+      -- acknowledging an unsettled reservation frees nothing, and the request still commits with its receipt
+      acknowledgeReceipt svc lease (op 1) >>= (`shouldBe` Right NotSettled)
+      slots svc lease >>= (`shouldBe` Just (1, 1))
+      disarmGate gate
+      openGate gate
+      await svc first >>= (`shouldBe` Right firstRemoval)
+      slots svc lease >>= (`shouldBe` Just (1, 0))
+      removed svc lease 1 asked solidAt >>= (`shouldBe` Right firstRemoval)
+      revisionOf svc lease >>= (`shouldBe` Revision 1)
+      settleChecks svc
+
+  it "releases a reservation when its request is cancelled, so the identity is fresh again" $ do
+    gate ← newDisarmedGate
+    withGatedService defaultConfig alwaysAdmitting (\case PointStaging _ → True; _ → False) gate $ \svc → do
+      (_, lease) ← openMain svc "main"
+      solid ← cellNow svc lease solidAt
+      let asked = requestOf 0 [removing solidAt solid]
+      armGate gate
+      first ← okOf (receiptedRemoveAt svc lease (op 1) asked (tileOf solidAt))
+      awaitReached gate
+      slots svc lease >>= (`shouldBe` Just (1, 1))
+      cancelPending svc first >>= (`shouldBe` CancelWon)
+      slots svc lease >>= (`shouldBe` Just (0, 0))
+      disarmGate gate
+      openGate gate
+      -- nothing was committed, and the identity takes a slot again
+      removed svc lease 1 asked solidAt >>= (`shouldBe` Right firstRemoval)
+      slots svc lease >>= (`shouldBe` Just (1, 0))
+      settleChecks svc
+
+  it "keeps no lasting slot for a request that is stale at admission or at its decision" $
+    withService defaultConfig $ \svc → do
+      (_, lease) ← openMain svc "main"
+      solid ← cellNow svc lease solidAt
+      removed svc lease 1 (requestOf 9 [removing solidAt solid]) solidAt >>= (`shouldBe` Left (Failed StaleView))
+      slots svc lease >>= (`shouldBe` Just (0, 0))
+      -- admitted at the current revision, then overtaken by another edit before its host is eligible
+      host ← newHost False
+      void (okOf (receiptedRemoveWith svc (hostEndpoint svc Nothing host) lease (op 2) (requestOf 0 [removing solidAt solid]) (tileOf solidAt)))
+      slots svc lease >>= (`shouldBe` Just (1, 1))
+      void (removeCell' svc lease (tile 0 0 6))
+      grant host
+      waitFor (readTVar (hostSettled host) >>= check . not . null)
+      settledOf host >>= (`shouldBe` [Failed StaleView])
+      slots svc lease >>= (`shouldBe` Just (0, 0))
+      cellNow svc lease solidAt >>= (`shouldBe` solid)
+      settleChecks svc
+
+  it "releases the reservation of a request whose lease is released" $ do
+    gate ← newDisarmedGate
+    withGatedService defaultConfig alwaysAdmitting (\case PointStaging _ → True; _ → False) gate $ \svc → do
+      (_, lease) ← openMain svc "main"
+      other ← okOf (registerClient svc)
+      attached ← okOf (attachArena svc other "main") >>= await svc >>= expectSuccess
+      solid ← cellNow svc lease solidAt
+      armGate gate
+      _ ← okOf (receiptedRemoveAt svc attached (op 1) (requestOf 0 [removing solidAt solid]) (tileOf solidAt))
+      awaitReached gate
+      slots svc lease >>= (`shouldBe` Just (1, 1))
+      okOf (releaseLease svc attached)
+      slots svc lease >>= (`shouldBe` Just (0, 0))
+      disarmGate gate
+      openGate gate
+      settleChecks svc
+
+  it "lets any live lease of the arena acknowledge, and nothing else" $
+    withService defaultConfig $ \svc → do
+      (_, lease) ← openMain svc "main"
+      other ← okOf (registerClient svc)
+      attached ← okOf (attachArena svc other "main") >>= await svc >>= expectSuccess
+      solid ← cellNow svc lease solidAt
+      removed svc lease 1 (requestOf 0 [removing solidAt solid]) solidAt >>= (`shouldBe` Right firstRemoval)
+      -- a released lease is no authority and frees nothing
+      okOf (releaseLease svc attached)
+      acknowledgeReceipt svc attached (op 1) >>= (`shouldBe` Left RefusedAuthority)
+      slots svc lease >>= (`shouldBe` Just (1, 0))
+      -- a lease the reserving one did not issue acknowledges all the same
+      again ← okOf (attachArena svc other "main") >>= await svc >>= expectSuccess
+      acknowledgeReceipt svc again (op 1) >>= (`shouldBe` Right Acknowledged)
+      slots svc lease >>= (`shouldBe` Just (0, 0))
+      settleChecks svc
+
+  it "never admits an invalid identity or request, and reserves nothing for one" $
+    withService defaultConfig $ \svc → do
+      (_, lease) ← openMain svc "main"
+      solid ← cellNow svc lease solidAt
+      map mkOperationId [0, -1, maxOperationId + 1] `shouldBe` [Nothing, Nothing, Nothing]
+      fmap operationIdValue (mkOperationId maxOperationId) `shouldBe` Just maxOperationId
+      mkReceiptRequest (ArenaId 0) (Revision 0) [] `shouldBe` Left RequestEmpty
+      mkReceiptRequest (ArenaId 0) (Revision 0) [removing solidAt solid, holding airAt Air, holding (0, 0, 51) Air] `shouldBe` Left RequestOversized
+      mkReceiptRequest (ArenaId 0) (Revision 0) [removing solidAt solid, holding solidAt solid] `shouldBe` Left RequestDuplicatePosition
+      let refused request at = receiptedRemoveAt svc lease (op 1) request (tileOf at)
+          invalid found = case refusedWith found of Just (RefusedInvalid _) → pure (); other → expectationFailure ("expected RefusedInvalid, got " <> show other)
+      -- the removed position is not an entry, does not ask for air, or the other entry is not held
+      refused (requestOf 0 [removing solidAt solid]) airAt >>= invalid
+      refused (requestOf 0 [ReceiptEntry (tileOf solidAt) solid solid]) solidAt >>= invalid
+      refused (requestOf 0 [removing solidAt solid, removing (0, 0, 6) solid]) solidAt >>= invalid
+      slots svc lease >>= (`shouldBe` Just (0, 0))
+      settleChecks svc
+
+  it "replays after the arena's resident detail was evicted and reloaded" $
+    withService (tightConfig (2, 1, 2) 2 4096) $ \svc → do
+      (_, lease) ← openMain svc "main"
+      let at = (0, 0, 1)
+      solid ← cellNow svc lease at
+      let asked = requestOf 0 [removing at solid]
+          (held, _) = decomposeTile (tileOf at)
+          others = [(x, y, z) | z ← [0, -32, 64], y ← [0, 16, -16], x ← [16, 32, -16, 48, -32], (x, y, z) /= (0, 0, 32)]
+          press [] = pure False
+          press (here : rest) = do
+            _ ← cellNow svc lease here
+            resident ← any ((== held) . regionCoord) . modelRegions <$> inspectModel svc
+            if resident then press rest else pure True
+      removed svc lease 1 asked at >>= (`shouldBe` Right firstRemoval)
+      press others >>= (`shouldBe` True)
+      removed svc lease 1 asked at >>= (`shouldBe` Right firstRemoval)
+      slots svc lease >>= (`shouldBe` Just (1, 0))
+      settleChecks svc
+
+  it "charges the whole table when the arena is created and returns it when the arena closes" $
+    withService defaultConfig $ \svc → do
+      let retained = fst <$> atomically (inspectRetainedChargesSTM svc)
+          retainedRow = fmap (\row → (limitRowCounted row, limitRowHeld row)) . filter ((== "retained bank") . limitRowName) <$> inspectLimits svc
+      (client, lease) ← openMain svc "main"
+      retained >>= (`shouldBe` receiptTableBytes)
+      retainedRow >>= (`shouldBe` [(receiptTableBytes, receiptTableBytes)])
+      second ← okOf (openArena svc client "second" soilOverStone) >>= await svc >>= expectSuccess
+      retained >>= (`shouldBe` 2 * receiptTableBytes)
+      -- filling a table adds nothing: it was charged in full when its arena was made
+      solid ← cellNow svc lease solidAt
+      removed svc lease 1 (requestOf 0 [removing solidAt solid]) solidAt >>= (`shouldBe` Right firstRemoval)
+      retained >>= (`shouldBe` 2 * receiptTableBytes)
+      okOf (releaseLease svc second)
+      retained >>= (`shouldBe` receiptTableBytes)
+      okOf (releaseLease svc lease)
+      waitFor (inspectRetainedChargesSTM svc >>= check . (== 0) . fst)
+      settleChecks svc
+
+  it "creates no arena whose table cannot be funded" $
+    withService defaultConfig {configRetainedBytes = receiptTableBytes + 160} $ \svc → do
+      client ← okOf (registerClient svc)
+      _ ← okOf (openArena svc client "first" soilOverStone) >>= await svc >>= expectSuccess
+      openArena svc client "second" soilOverStone <&> refusedWith >>= (`shouldBe` Just (RefusedBusy BusyRetained))
+      settleChecks svc
+
+  it "counts the table of every arena in the retained bank across opens that fail" $
+    withService defaultConfig $ \svc → do
+      client ← okOf (registerClient svc)
+      leases ← forM ["a", "b", "c"] $ \name → okOf (openArena svc client name soilOverStone) >>= await svc >>= expectSuccess
+      -- an open that fails (the name is taken) leaves no table behind
+      okOf (openArena svc client "a" soilOverStone) >>= await svc >>= (`shouldBe` Left (Failed NameInUse))
+      fst <$> atomically (inspectRetainedChargesSTM svc) >>= (`shouldBe` fromIntegral (length leases) * receiptTableBytes)
+      settleChecks svc
