@@ -6,7 +6,7 @@ Design state: `ready for issue processing`
 
 An unchecked entry awaits filing. A checked entry names its issue.
 
-- [ ] EPIC. Replace observed terrain cells together in a live arena
+- [x] EPIC. Replace observed terrain cells together in a live arena — [#777]
 - [ ] PLACE-1. Resolve exact replacement cells across source boundaries
 - [ ] PLACE-2. Preserve discovered void when terrain closes a passage
 - [ ] PLACE-3. Store and reload exact terrain and split discovery records
