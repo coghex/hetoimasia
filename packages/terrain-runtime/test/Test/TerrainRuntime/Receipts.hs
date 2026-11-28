@@ -528,3 +528,15 @@ spec = describe "An arena's edit receipts" $ do
         readTVarIO settled >>= (`shouldBe` [])
         atomically (takeSTM svc handle) >>= (`shouldBe` TakeReleased)
         inspectInvariants svc >>= (`shouldBe` [])
+
+  it "records a provider defect, and lets nothing escape, when the callback that settles a failure known at admission throws" $
+    withService defaultConfig $ \svc → do
+      (_, lease) ← openMain svc "main"
+      solid ← cellNow svc lease solidAt
+      let throwing = Endpoint {endpointReady = pure (), endpointEligible = pure True, endpointSettle = \_ → throwSTM (ErrorCall "the host's settlement failed"), endpointPrepare = Nothing}
+      -- a fresh identity whose request is stale at admission settles stale_view at once; the host's callback throws
+      handle ← okOf (receiptedRemoveWith svc throwing lease (op 1) (requestOf 9 [removing solidAt solid]))
+      inspectDefects svc >>= \d → d `shouldSatisfy` \found → case found of ProviderDefect _ : _ → True; _ → False
+      -- no result was left to take, and no slot was kept
+      atomically (takeSTM svc handle) >>= (`shouldBe` TakeReleased)
+      slots svc lease >>= (`shouldBe` Just (0, 0))

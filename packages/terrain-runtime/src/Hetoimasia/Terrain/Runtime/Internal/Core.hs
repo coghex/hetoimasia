@@ -661,9 +661,12 @@ admit svc ep sub =
           decided <- decide svc st0 (RequestId rid) sub
           case decided of
             Left (ShortRefused refused) → pure (Left refused)
+            -- An outcome known at admission (a stale precondition, a paused or closed arena) settles at once. A host callback that throws is
+            -- a provider defect here as wherever the service settles for a host: recorded, never escaping into the submitting thread.
             Left (ShortFailed failure) → do
               modifySt svc (\st → st {stateNextRequest = rid + 1})
-              endpointSettle ep (Failed failure)
+              endpointSettle ep (Failed failure) `catchSTMRestarting` \(thrown ∷ SomeException) →
+                recordDefect svc (ProviderDefect (Text.pack ("settlement callback failed: " <> show thrown)))
               pure (Right request)
             Right ins → do
               -- The model may have moved while deciding: insert into the fresh state.
