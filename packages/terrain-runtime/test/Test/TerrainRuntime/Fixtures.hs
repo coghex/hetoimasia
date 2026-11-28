@@ -284,7 +284,7 @@ tightConfig = tightConfigStaging 3
 
 -- | 'tightConfig' with a staging bank of the given multiple of its minimum.
 tightConfigStaging ∷ Integer → (Integer, Integer, Integer) → Integer → Integer → Config
-tightConfigStaging factor (ex, ey, ez) spare edit = defaultConfig {configLimits = limits, configRetainedBytes = fromInteger (stagingFor residentBank)}
+tightConfigStaging factor (ex, ey, ez) spare edit = defaultConfig {configLimits = limits, configRetainedBytes = fromInteger (stagingFor residentBank) + receiptTableBytes}
   where
     spec bytes staging =
       LimitsSpec
@@ -306,7 +306,8 @@ tightConfigStaging factor (ex, ey, ez) spare edit = defaultConfig {configLimits 
     smallest = fromMaybe (error "no resident bank satisfies the minimum budgets") (listToMaybe [r | r <- [100, 200 .. 4000000], Just _ <- [valid r 1000000]])
     stagingFor bytes = fromMaybe (error "no staging bank satisfies the minimum budgets") (listToMaybe [t | t <- [1000, 2000 .. 4000000], Just _ <- [valid bytes t]])
     residentBank = smallest + spare * 404
-    limits = fromMaybe (error "tight limits are invalid") (valid residentBank (factor * stagingFor residentBank))
+    -- the receipt table is charged in the retained bank, which the staging bank carries: both grow by it, so the rest is as it was
+    limits = fromMaybe (error "tight limits are invalid") (valid residentBank (factor * stagingFor residentBank + toInteger receiptTableBytes))
 
 -- | The smallest validated limits for a single-cell-wide extent of two levels, one
 -- region per query, two commands and no holds or camera: a resident bank that
@@ -322,7 +323,7 @@ microConfigSlots slots = microConfigWith slots 4000
 -- | The same with a given number of command slots and bytes of staging above the
 -- smallest valid bank.
 microConfigWith ∷ Int → Integer → Config
-microConfigWith slots headroom = defaultConfig {configLimits = limits, configRetainedBytes = 2000}
+microConfigWith slots headroom = defaultConfig {configLimits = limits, configRetainedBytes = 2000 + fromIntegral receiptTableBytes}
   where
     spec resident staging =
       LimitsSpec
@@ -343,7 +344,8 @@ microConfigWith slots headroom = defaultConfig {configLimits = limits, configRet
     valid resident staging = either (const Nothing) Just (mkLimits (spec resident staging))
     smallest = fromMaybe (error "no micro bank") (listToMaybe [r | r <- [100, 150 .. 100000], Just _ <- [valid r 1000000]])
     stagingFor resident = fromMaybe (error "no micro staging") (listToMaybe [t | t <- [500, 1000 .. 1000000], Just _ <- [valid resident t]])
-    limits = fromMaybe (error "micro limits are invalid") (valid (smallest + 100) (stagingFor smallest + headroom))
+    -- the receipt table is charged in the retained bank, which the staging bank carries: both grow by it, so the rest is as it was
+    limits = fromMaybe (error "micro limits are invalid") (valid (smallest + 100) (stagingFor smallest + headroom + toInteger receiptTableBytes))
 
 -- | A source from layers @(min, max, material, shape)@ and patches, for an
 -- independent expectation.

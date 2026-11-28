@@ -157,22 +157,23 @@ spec = describe "Accounting and lifetime hardening" $ do
       inspectInvariants svc >>= (`shouldBe` [])
 
   it "charges every outstanding snapshot's backing, across revisions, until it is released" $ do
-    -- A one-cell region's backing is 82 accounted bytes; an edit's untaken result 160.
+    -- A one-cell region's backing is 82 accounted bytes; an edit's untaken result 160; the arena's receipt table is charged
+    -- beside them, and the bank is sized to hold it.
     -- The bank holds three snapshots and the edits between them, not a fourth.
-    let config = (tightConfig (2, 1, 2) 2 4096) {configRetainedBytes = 325}
+    let config = (tightConfig (2, 1, 2) 2 4096) {configRetainedBytes = 325 + receiptTableBytes}
     withService config $ \svc → do
       (_, lease) <- openMain svc "main"
       let (held, _) = decomposeTile (tile 0 0 0)
           borrow k = withSnapshot svc lease [held] k
       _ <- readCell svc lease (tile 0 0 0)
       outcome <- borrow $ \first' → do
-        inspectRetained svc >>= (`shouldBe` (82, 325))
+        inspectRetained svc >>= (`shouldBe` (receiptTableBytes + 82, receiptTableBytes + 325))
         removeCell' svc lease (tile 0 0 0) >>= (`shouldSatisfy` removeChangedFlag)
         _ <- borrow $ \second → do
-          inspectRetained svc >>= (`shouldBe` (164, 325))
+          inspectRetained svc >>= (`shouldBe` (receiptTableBytes + 164, receiptTableBytes + 325))
           removeCell' svc lease (tile 1 0 0) >>= (`shouldSatisfy` removeChangedFlag)
           _ <- borrow $ \third → do
-            inspectRetained svc >>= (`shouldBe` (246, 325))
+            inspectRetained svc >>= (`shouldBe` (receiptTableBytes + 246, receiptTableBytes + 325))
             -- A fourth borrow would retain a further version beside three: refused.
             fourth <- borrow (\_ → pure ())
             fourth `shouldBe` Left (RefusedBusy BusyRetained)
@@ -181,7 +182,7 @@ spec = describe "Accounting and lifetime hardening" $ do
         pure ()
       outcome `shouldBe` Right ()
       -- Everything released: nothing is charged.
-      inspectRetained svc >>= (`shouldBe` (0, 325))
+      inspectRetained svc >>= (`shouldBe` (receiptTableBytes + 0, receiptTableBytes + 325))
       settleChecks svc
 
   it "does not return while a borrower holds a snapshot after the owner failed" $ do
@@ -335,7 +336,7 @@ spec = describe "Accounting and lifetime hardening" $ do
       Right () → expectationFailure "the supervised run ended cleanly although the owner failed"
 
   it "keeps an untaken removal result's bytes charged in the retained bank until it is taken" $
-    withService (defaultConfig {configRetainedBytes = 330}) $ \svc → do
+    withService (defaultConfig {configRetainedBytes = 330 + receiptTableBytes}) $ \svc → do
       (_, lease) <- openMain svc "main"
       hostA <- newHost True
       hostB <- newHost True
@@ -344,31 +345,31 @@ spec = describe "Accounting and lifetime hardening" $ do
       waitFor (readTVar (hostSettled hostA) >>= \x → check (not (null x)))
       waitFor (readTVar (hostSettled hostB) >>= \x → check (not (null x)))
       -- One result changed the cell, one was a no-op: both are held, 160 bytes each.
-      inspectSnapshotBytes svc >>= (`shouldBe` (320, 330))
+      inspectSnapshotBytes svc >>= (`shouldBe` (receiptTableBytes + 320, receiptTableBytes + 330))
       removeAt svc lease (tile 2 2 2) Nothing >>= \r → fmap isBusy (refusedWith r) `shouldBe` Just True
       model <- inspectModel svc
       -- The model holds nothing for them; the retained bank does.
       slotInUse model CommandSlot `shouldBe` 0
       retire svc a
-      inspectSnapshotBytes svc >>= (`shouldBe` (160, 330))
+      inspectSnapshotBytes svc >>= (`shouldBe` (receiptTableBytes + 160, receiptTableBytes + 330))
       next' <- okOf (removeAt svc lease (tile 2 2 2) Nothing)
       _ <- await svc next'
       retire svc b
-      inspectSnapshotBytes svc >>= (`shouldBe` (0, 330))
+      inspectSnapshotBytes svc >>= (`shouldBe` (receiptTableBytes + 0, receiptTableBytes + 330))
       settleChecks svc
 
   it "gives a result back, and a lease up, inside the caller's own transaction, as retire and releaseLease do" $
-    withService (defaultConfig {configRetainedBytes = 330}) $ \svc → do
+    withService (defaultConfig {configRetainedBytes = 330 + receiptTableBytes}) $ \svc → do
       (_, lease) <- openMain svc "main"
       host <- newHost True
       request <- okOf (removeWith svc (hostEndpoint svc Nothing host) lease (tile 1 1 1) Nothing)
       waitFor (readTVar (hostSettled host) >>= \x → check (not (null x)))
-      inspectSnapshotBytes svc >>= (`shouldBe` (160, 330))
+      inspectSnapshotBytes svc >>= (`shouldBe` (receiptTableBytes + 160, receiptTableBytes + 330))
       -- one transaction of the caller's: the result is retired and nothing else of the caller's is written
       flag <- newTVarIO False
       atomically (retireSTM svc request >> writeTVar flag True)
       readTVarIO flag `shouldReturn` True
-      inspectSnapshotBytes svc >>= (`shouldBe` (0, 330))
+      inspectSnapshotBytes svc >>= (`shouldBe` (receiptTableBytes + 0, receiptTableBytes + 330))
       -- the lease: released in a transaction of the caller's, idempotently, and a lease of another service is refused
       leasesBefore <- heldLeases svc
       released <- atomically (releaseArenaLeaseSTM svc lease)
@@ -379,32 +380,32 @@ spec = describe "Accounting and lifetime hardening" $ do
       settleChecks svc
 
   it "gives a result back once when the host's release retires it again, and not at all when the host's transaction is rolled back" $
-    withService (defaultConfig {configRetainedBytes = 330}) $ \svc → do
+    withService (defaultConfig {configRetainedBytes = 330 + receiptTableBytes}) $ \svc → do
       (_, lease) <- openMain svc "main"
       host <- newHost True
       request <- okOf (removeWith svc (hostEndpoint svc Nothing host) lease (tile 1 1 1) Nothing)
       waitFor (readTVar (hostSettled host) >>= \x → check (not (null x)))
-      inspectSnapshotBytes svc >>= (`shouldBe` (160, 330))
+      inspectSnapshotBytes svc >>= (`shouldBe` (receiptTableBytes + 160, receiptTableBytes + 330))
       -- the host's transaction is abandoned after the retirement: nothing is given back
       abandoned <- try (atomically (retireSTM svc request >> throwSTM (ErrorCall "the host's transaction failed")) ∷ IO ())
       abandoned `shouldBe` Left (ErrorCall "the host's transaction failed")
-      inspectSnapshotBytes svc >>= (`shouldBe` (160, 330))
+      inspectSnapshotBytes svc >>= (`shouldBe` (receiptTableBytes + 160, receiptTableBytes + 330))
       -- a release guarded as the Lua host guards one, which raises after retiring: only its own writes are undone
       caught <- atomically $
         (retireSTM svc request >> throwSTM (ErrorCall "the release failed"))
           `catchSTMRestarting` \(ErrorCall why) → pure why
       caught `shouldBe` "the release failed"
-      inspectSnapshotBytes svc >>= (`shouldBe` (160, 330))
+      inspectSnapshotBytes svc >>= (`shouldBe` (receiptTableBytes + 160, receiptTableBytes + 330))
       -- retired by two guarded releases in one transaction, as two credits of one request would: given back once
       atomically $ do
         retireSTM svc request `catchSTMRestarting` \(_ ∷ SomeException) → pure ()
         retireSTM svc request `catchSTMRestarting` \(_ ∷ SomeException) → pure ()
-      inspectSnapshotBytes svc >>= (`shouldBe` (0, 330))
+      inspectSnapshotBytes svc >>= (`shouldBe` (receiptTableBytes + 0, receiptTableBytes + 330))
       inspectInvariants svc >>= (`shouldBe` [])
       settleChecks svc
 
   it "reserves a removal's result bytes at admission, so pending removals and snapshots cannot overfill the retained bank" $
-    withService (defaultConfig {configRetainedBytes = 330}) $ \svc → do
+    withService (defaultConfig {configRetainedBytes = 330 + receiptTableBytes}) $ \svc → do
       (_, lease) <- openMain svc "main"
       -- The region is loaded first: every request reserves a record, the read included.
       _ <- readCell svc lease (tile 1 1 100)
@@ -416,7 +417,7 @@ spec = describe "Accounting and lifetime hardening" $ do
       r1 <- okOf (air (1, 1, 100) h1)
       r2 <- okOf (air (1, 1, 101) h2)
       air (1, 1, 102) h3 >>= \r → fmap isBusy (refusedWith r) `shouldBe` Just True
-      inspectSnapshotBytes svc >>= (`shouldBe` (320, 330))
+      inspectSnapshotBytes svc >>= (`shouldBe` (receiptTableBytes + 320, receiptTableBytes + 330))
       -- A snapshot cannot take space promised to them.
       let (held, _) = decomposeTile (tile 1 1 100)
       withSnapshot svc lease [held] (\_ → pure ()) >>= (`shouldBe` Left (RefusedBusy BusyRetained))
@@ -424,10 +425,10 @@ spec = describe "Accounting and lifetime hardening" $ do
       forM_ [h1, h2] grant
       forM_ [h1, h2] $ \host → waitFor (readTVar (hostSettled host) >>= \x → check (not (null x)))
       inspectInvariants svc >>= (`shouldBe` [])
-      inspectSnapshotBytes svc >>= (`shouldBe` (320, 330))
+      inspectSnapshotBytes svc >>= (`shouldBe` (receiptTableBytes + 320, receiptTableBytes + 330))
       retire svc r1
       retire svc r2
-      inspectSnapshotBytes svc >>= (`shouldBe` (0, 330))
+      inspectSnapshotBytes svc >>= (`shouldBe` (receiptTableBytes + 0, receiptTableBytes + 330))
       settleChecks svc
 
   it "charges pending opens and attaches against the command slots and the retained bank" $ do
@@ -452,13 +453,13 @@ spec = describe "Accounting and lifetime hardening" $ do
       forM_ hosts grant
       settleChecks svc
     -- And bytes: a 330-byte bank holds two records.
-    withService (defaultConfig {configRetainedBytes = 330}) $ \svc → do
+    withService (defaultConfig {configRetainedBytes = 330 + receiptTableBytes}) $ \svc → do
       (_, _) <- openMain svc "main"
       other <- okOf (registerClient svc)
       hosts <- mapM (const (newHost False)) [1 .. 5 ∷ Int]
       results <- mapM (\host → attachArenaWith svc (hostEndpoint svc Nothing host) other "main") hosts
       length [() | Right _ ← results] `shouldBe` 2
-      inspectSnapshotBytes svc >>= (`shouldBe` (320, 330))
+      inspectSnapshotBytes svc >>= (`shouldBe` (receiptTableBytes + 320, receiptTableBytes + 330))
       forM_ hosts grant
       settleChecks svc
 
@@ -562,7 +563,7 @@ spec = describe "Accounting and lifetime hardening" $ do
     -- The bank holds two records. The pending surface query holds one from admission and
     -- a removal the other, so a second removal is refused rather than admitted into
     -- room the waiting query will need.
-    withServiceUsing ((microConfigSlots 6) {configRetainedBytes = 320}) alwaysAdmitting noProbe $ \svc → do
+    withServiceUsing ((microConfigSlots 6) {configRetainedBytes = 320 + receiptTableBytes}) alwaysAdmitting noProbe $ \svc → do
       client <- okOf (registerClient svc)
       let definition = layered [(Just 0, Just 2, "soil", 0), (Just 32, Just 34, "stone", 0)] [] ∷ SourceSpec
       lease <- okOf (openArena svc client "full" definition) >>= await svc >>= expectSuccess

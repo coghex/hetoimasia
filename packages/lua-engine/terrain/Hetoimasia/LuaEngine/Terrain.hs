@@ -1134,6 +1134,7 @@ failureReply = \case
   NotFound → expected "not_found" "no arena of this name is open in this content root"
   ArenaClosed → ProviderExpected closedFailure
   StaleView → expected "stale_view" "the displayed snapshot is no longer the arena's content"
+  IdentityConflict → ProviderFailure "terrain: an operation identity conflict reached the value conversion (no Lua schema in this slice)"
   Definition err → expected "definition" ("the definition was refused: " <> Text.pack (take 400 (show err)))
   TooLarge _ → expected "too_large" "the complete answer has more than 1024 runs: narrow the range"
   SourceFailure why → expected "source_failure" (Text.take 400 why)
@@ -1684,6 +1685,7 @@ declination = \case
       Terrain.BusyViews → "views"
       Terrain.BusyClients → "clients"
       Terrain.BusyRetained → "retained results"
+      Terrain.BusyReceipts → "receipt slots"
 
 -- | THE SUCCESS OF A READ IS PREPARED OUTSIDE ANY TRANSACTION: the service evaluates this before it stages the answer, so the
 -- conversion of the answer into its Lua value and the host's judgement of that reply ('settlingPrepare') are done once, and the

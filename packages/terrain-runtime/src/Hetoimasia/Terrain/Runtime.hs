@@ -85,6 +85,14 @@ module Hetoimasia.Terrain.Runtime
   , surfaceAt
   , removeAt
   , narrowAt
+  , receiptedRemoveAt
+  , acknowledgeReceipt
+  , acknowledgeReceiptSTM
+  , inspectReceiptsSTM
+  , inspectRetiringReceiptSlotsSTM
+  , ReceiptTable
+  , receiptTableBytes
+  , inspectReceiptTableSTM
   , knowledgeAt
   , KnowledgeAnswer (..)
   , growArena
@@ -255,6 +263,8 @@ import Hetoimasia.Terrain.Changes (changesBytes)
 import Hetoimasia.Terrain.Runtime.Internal.Core
 import Hetoimasia.Terrain.Shape (CornerMask)
 import Hetoimasia.Terrain.Runtime.Internal.Owner (ownerDefinition)
+import Hetoimasia.Terrain.Runtime.Internal.Receipts (ReceiptTable, slotsHeld, slotsReserved)
+import Hetoimasia.Terrain.Runtime.Receipt (Acknowledgment, OperationId, ReceiptRequest, receiptTableBytes)
 import Hetoimasia.Terrain.Runtime.Internal.Snapshot
 import Hetoimasia.Terrain.Runtime.Internal.Types
 import Hetoimasia.Terrain.Runtime.Settlement
@@ -512,6 +522,39 @@ removeAt svc lease tile precondition = arrival (\case ARemoved a → Just a; _ �
 -- the incarnation, the committed content revision and @changed = True@ (a narrowing that wins always changes the cell).
 narrowAt ∷ Service → ArenaLease → TileCoord → Cell → CornerMask → Maybe Precondition → IO (Either Refused (Pending RemoveAnswer))
 narrowAt svc lease tile expected target precondition = arrival (\case ANarrowed a → Just a; _ → Nothing) (\ep → narrowWith svc ep lease tile expected target precondition)
+
+-- | FOR VERIFICATION ONLY, not the replacement API: 'receiptedRemoveWith' with the ordinary arrival box. The answer is a removal's;
+-- a retained receipt's replay is the original answer.
+receiptedRemoveAt ∷ Service → ArenaLease → OperationId → ReceiptRequest → IO (Either Refused (Pending RemoveAnswer))
+receiptedRemoveAt svc lease op request = arrival (\case ARemoved a → Just a; _ → Nothing) (\ep → receiptedRemoveWith svc ep lease op request)
+
+-- | Acknowledge an operation's receipt through a lease, freeing its slot ('acknowledgeReceiptSTM'). It is separate from retiring a
+-- pending request: the receipt outlives the request that produced it.
+acknowledgeReceipt ∷ Service → ArenaLease → OperationId → IO (Either Refused Acknowledgment)
+acknowledgeReceipt svc lease op = atomically (acknowledgeReceiptSTM svc lease op)
+
+-- | The slots a lease's arena table holds and the ones of them reserved and not yet settled. Read-only, for verification; nothing when
+-- the lease is no lease of this service or its arena is closed.
+inspectReceiptsSTM ∷ Service → ArenaLease → STM (Maybe (Int, Int))
+inspectReceiptsSTM svc lease = do
+  st <- readSt svc
+  pure $ case leaseOf svc lease st of
+    Right (_, ls) → (\a → (slotsHeld (arenaReceipts a), slotsReserved (arenaReceipts a))) <$> Map.lookup (leaseArena ls) (stateArenas st)
+    Left _ → Nothing
+
+-- | A lease's arena table itself, for a suite to measure what it keeps on the heap beside what it is charged. Read-only, for verification;
+-- nothing when the lease is no lease of this service or its arena is closed.
+inspectReceiptTableSTM ∷ Service → ArenaLease → STM (Maybe ReceiptTable)
+inspectReceiptTableSTM svc lease = do
+  st <- readSt svc
+  pure $ case leaseOf svc lease st of
+    Right (_, ls) → arenaReceipts <$> Map.lookup (leaseArena ls) (stateArenas st)
+    Left _ → Nothing
+
+-- | The receipt slots the arenas that have closed but still retire hold: none, since a table ends with its arena's closure. Read-only,
+-- for verification.
+inspectRetiringReceiptSlotsSTM ∷ Service → STM Int
+inspectRetiringReceiptSlotsSTM svc = sum . map (slotsHeld . arenaReceipts) . Map.elems . stateRetiring <$> readSt svc
 
 -- | What is known of a cell (a Haskell seam for later consumers; no Lua schema in this slice).
 knowledgeAt ∷ Service → ArenaLease → TileCoord → IO (Either Refused (Pending KnowledgeAnswer))
@@ -888,15 +931,20 @@ data StagedEffect
     StagedAdvances
   | -- | It commits as unchanged at the revision it finds, as a success: a removal of air.
     StagedUnchanged
-  | -- | It settles @stale_view@ at the revision it finds, a failure that carries no revision: a narrowing whose observed cell is
-    -- not the cell now.
+  | -- | It settles as a failure that carries no revision, whatever the cell is now: @stale_view@ for a narrowing whose observed cell is not
+    -- the cell now or an edit whose revision precondition the arena has moved past, and @IdentityConflict@ for an operation identity held
+    -- for another request. To a host's eligibility they are one answer: there is no revision to withhold it for.
     StagedStale
+  | -- | It delivers the original receipt of a retained operation and advances nothing: the replay of a receipted removal.
+    StagedReplay
   deriving stock (Eq, Show)
 
 -- | What the edit this request has staged will do at its commit ('StagedEffect'), or @Nothing@ for a request that has staged no edit
--- (a read, an open, an attach, one not yet staged, one settled, or another service's). Read-only, and a transaction so that a host's
--- eligibility callback can use it inside the arbitration: it decides before the commit whether an edit needs a revision the host
--- cannot publish. It stages, admits and commits nothing.
+-- (a read, an open, an attach, one not yet staged, one settled, or another service's). It is the answer of the one function the commit
+-- itself decides by ('editEffect'), applied to the arena as it is now: an edit whose precondition the arena has moved past reports
+-- 'StagedStale' because the commit will settle it stale, and a receipted request whose outcome the table fixed (a replay, an identity
+-- conflict) answers as such. Read-only, and a transaction so that a host's eligibility callback can use it inside the arbitration: it
+-- decides before the commit whether an edit needs a revision the host cannot publish. It stages, admits and commits nothing.
 stagedEditEffect ∷ Service → Request → STM (Maybe StagedEffect)
 stagedEditEffect svc (Request tag rid)
   | tag /= serviceTag svc = pure Nothing
@@ -904,11 +952,15 @@ stagedEditEffect svc (Request tag rid)
       st <- readSt svc
       pure $ case Map.lookup rid (stateRequests st) of
         Just req
-          | StagedPhase sg <- reqPhase req, StagedEdit prepared <- stagedWork sg →
-              Just $ case (reqCmd req, preparedChanged prepared) of
-                (_, True) → StagedAdvances
-                (CNarrow {}, False) → StagedStale
-                (_, False) → StagedUnchanged
+          | StagedPhase sg <- reqPhase req, Just effect <- stagedEditEffectOf st req sg →
+              Just $ case effect of
+                EditAdvances → StagedAdvances
+                EditUnchanged → StagedUnchanged
+                EditStale → StagedStale
+          | StagedPhase sg <- reqPhase req, StagedFixed <- stagedWork sg →
+              Just $ case reqCmd req of
+                CFixed (Left _) → StagedStale
+                _ → StagedReplay
         _ → Nothing
 
 -- | Whether the edit this request has staged would advance the arena's revision: @Just True@ for a staged removal that changes a cell

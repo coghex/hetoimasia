@@ -38,6 +38,7 @@ library
     hs-source-dirs: src
     exposed-modules:
         Hetoimasia.Terrain.Runtime
+        Hetoimasia.Terrain.Runtime.Receipt
         Hetoimasia.Terrain.Runtime.Settlement
         Hetoimasia.Terrain.Runtime.Storage
         Hetoimasia.Terrain.Runtime.Store
@@ -51,6 +52,7 @@ library
         Hetoimasia.Terrain.Runtime.Internal.Core
         Hetoimasia.Terrain.Runtime.Internal.Owner
         Hetoimasia.Terrain.Runtime.Internal.Publish
+        Hetoimasia.Terrain.Runtime.Internal.Receipts
         Hetoimasia.Terrain.Runtime.Internal.Snapshot
         Hetoimasia.Terrain.Runtime.Internal.Types
     build-depends:
@@ -227,6 +229,8 @@ test-suite terrain-runtime-tests
         Test.TerrainRuntime.Heap
         Test.TerrainRuntime.Pass
         Test.TerrainRuntime.Preparation
+        Test.TerrainRuntime.ReceiptFootprint
+        Test.TerrainRuntime.Receipts
         Test.TerrainRuntime.Runner
         Test.TerrainRuntime.Races
         Test.TerrainRuntime.Regional

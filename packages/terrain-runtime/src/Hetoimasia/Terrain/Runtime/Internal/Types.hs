@@ -193,6 +193,8 @@ import qualified Hetoimasia.Terrain.Runtime.Backed.Growth as Growth
 import qualified Hetoimasia.Terrain.Runtime.Backed.Txn as Txn
 import qualified Hetoimasia.Terrain.Runtime.Backed.WriteProbe as WriteProbe
 import Hetoimasia.Terrain.Runtime.Internal.Content (Prepared)
+import Hetoimasia.Terrain.Runtime.Internal.Receipts (ReceiptTable)
+import Hetoimasia.Terrain.Runtime.Receipt (OperationId)
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Service (Backing, StorageService, Ticket)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Admission (Admission, EditBankError, EditBankSpec, Grant)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format (PageNo, StoreIdentity)
@@ -405,6 +407,8 @@ data Failure
   = NotFound
   | ArenaClosed
   | StaleView
+  | -- | The operation identity is held for a different request (settled or not): nothing was changed.
+    IdentityConflict
   | -- | The request was overtaken by a committed edit and can no longer be admitted
     -- (its demand left the configured extent, or the retained edits are full).
     Superseded !Text
@@ -443,6 +447,10 @@ data BusyWhy
   | BusyViews
   | BusyClients
   | BusyRetained
+  | -- | The arena's receipt table has no slot for a fresh operation identity, or a request for the identity is still in
+    -- flight: a retry with the same identity and request is answered by its receipt, or finds a slot, once the
+    -- identity is acknowledged or its request ends.
+    BusyReceipts
   deriving stock (Eq, Show)
 
 -- | What a cancellation found.
@@ -686,6 +694,10 @@ data Cmd
     CGrow !Word64
   | -- | The creator's explicit retry of a paused arena.
     CRetry
+  | -- | A request whose outcome was fixed when it was admitted, by what the arena's receipt table held: the receipt of a retained
+    -- operation, or the conflict of an identity held for another request. It reads nothing and changes nothing; it settles through
+    -- the owner's arbitration like every other request, with its host's eligibility and the provider-defect handling of a delivery.
+    CFixed !(Either Failure Answer)
 
 -- | Prepared work, tagged with the incarnation and revision it was built for.
 data Staged = Staged
@@ -748,6 +760,8 @@ data StagedWork
     StagedEdit !Prepared
   | -- | An attach, decided in the arbitration itself.
     StagedControl
+  | -- | A request whose outcome was fixed at its admission ('CFixed'), delivered in the arbitration itself.
+    StagedFixed
   | -- | An open, decided in the arbitration itself, with its source interned into the arena's palette:
     -- computed and evaluated before it was staged, so no transaction interns.
     StagedOpen !(Either PaletteError Palette)
@@ -787,6 +801,9 @@ data Req = Req
     reqModel ∷ !Bool
   , -- | What was demanded of the model, to detect a demand a newer revision changed.
     reqDemand ∷ ![RegionDemand]
+  , -- | The operation this request reserved a receipt slot for, if it carries one. Only the identity: the exact request is held
+    -- in the arena's slot, and nothing of it stays reachable from a request that outlives its slot.
+    reqReceipt ∷ !(Maybe OperationId)
   }
 
 -- ---------------------------------------------------------------------------
@@ -1012,6 +1029,9 @@ data Arena = Arena
   , arenaGeneration ∷ !Word64
   , arenaCreator ∷ !Word64
   , arenaLeases ∷ !(Set Word64)
+  , -- | The arena's receipt table: a fixed number of slots, charged up front, written by the transactions that admit, settle,
+    -- end and acknowledge requests; it lives and ends with the arena.
+    arenaReceipts ∷ !ReceiptTable
   }
 
 -- | The committed authority of an arena: its incarnation and its content, knowledge and

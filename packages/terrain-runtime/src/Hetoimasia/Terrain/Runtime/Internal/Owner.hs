@@ -65,6 +65,8 @@ import Hetoimasia.Terrain.Runtime.Internal.Backed
 import Hetoimasia.Terrain.Runtime.Internal.Content
 import Hetoimasia.Terrain.Runtime.Internal.Core
 import Hetoimasia.Terrain.Runtime.Internal.Publish
+import Hetoimasia.Terrain.Runtime.Internal.Receipts (emptyReceiptTable, settleSlot)
+import Hetoimasia.Terrain.Runtime.Receipt (EditReceipt (..))
 import Hetoimasia.Terrain.Runtime.Internal.Types
 import qualified Hetoimasia.Terrain.Runtime.Store.Internal.Admission as A
 import qualified Hetoimasia.Terrain.Runtime.Backed.Growth as Growth
@@ -536,6 +538,7 @@ pickRequestWork svc st adm open holdReads = do
       COpen {} → not (Map.member rid (stateOpens st))
       CAttach {} → True
       CAttachFrom {} → True
+      CFixed {} → True
       CGrow {} → True
       -- a retry with its probe in flight is started work; one that must probe starts it as any read does
       CRetry → not (Map.member (GatherRequest rid) (stateGathers st)) && case reqArena req >>= \aid → (,) aid <$> Map.lookup aid (stateArenas st) of
@@ -548,6 +551,7 @@ pickRequestWork svc st adm open holdReads = do
       COpen {} → True
       CAttach {} → True
       CAttachFrom {} → True
+      CFixed {} → True
       CGrow {} → True
       CRetry → True
       CRegions {} → True
@@ -1036,6 +1040,8 @@ prepareReq svc rid = do
     COpen _ source _ store → not (Map.member rid (stateOpens st)) <$ atomically (beginOpen svc rid source store)
     CAttach {} → stage svc rid Nothing (Revision 0) StagedControl
     CAttachFrom {} → stage svc rid Nothing (Revision 0) StagedControl
+    -- an outcome fixed at admission needs no read: it is staged at once, tied to no revision, and decided in the arbitration
+    CFixed {} → stage svc rid Nothing (Revision 0) StagedFixed
     CGrow bytes → withArena req $ \(aid, arena) →
       -- the store's pure proposal against the allowance as it is now: equal is an idempotent success,
       -- smaller is storage_size_not_increased, larger takes the slot when the host is eligible
@@ -1186,7 +1192,16 @@ commitTx svc rid = do
         then pure CommitWaiting
         else do
           eligible <- endpointEligible (reqEndpoint req)
-          if eligible then commitStaged svc st rid req sg else pure CommitWaiting
+          if not eligible
+            then pure CommitWaiting
+            else do
+              -- the host's callback ran in this transaction and may have released a lease, acknowledged a receipt or closed the arena:
+              -- the commit is decided on the state as it stands now, and not at all for a request the callback ended
+              now <- readSt svc
+              open' <- sessionOpen (serviceAdmission svc)
+              case Map.lookup rid (stateRequests now) of
+                Just req' | StagedPhase sg' <- reqPhase req', not (commitWaits now open' rid req' sg') → commitStaged svc now rid req' sg'
+                _ → pure CommitWaiting
     _ → pure CommitWaiting
 
 -- | Whether the arbitration of this staged request would wait, its host's eligibility apart. The
@@ -1203,11 +1218,12 @@ commitWaits st open rid req sg
         | otherwise → maybe True (\(aid, _, _, _, _) → not (openOrderAllows st aid)) (openReady st rid)
       (CAttach {}, StagedControl) → False
       (CAttachFrom {}, StagedControl) → False
+      (CFixed {}, StagedFixed) → False
       -- a regional snapshot settles with the version it read, whatever has committed since
       (CRegions {}, StagedAnswer _) → False
       -- a removal that changes content takes the slot; one of air commits here
-      (CRemove {}, StagedEdit prepared) → preparedChanged prepared || not fresh
-      (CNarrow {}, StagedEdit prepared) → preparedChanged prepared || not fresh
+      (CRemove {}, StagedEdit _) → stagedEditEffectOf st req sg == Just EditAdvances || not fresh
+      (CNarrow {}, StagedEdit _) → stagedEditEffectOf st req sg == Just EditAdvances || not fresh
       (_, StagedAnswer _) → not fresh
       (CRetry, StagedRetry _) → not fresh
       -- a growth or a release takes the slot
@@ -1225,12 +1241,23 @@ commitStaged svc st rid req sg = case (reqCmd req, stagedWork sg) of
   (COpen name source cid _, StagedOpen prepared) → commitOpen name source cid prepared
   (CAttach name cid, StagedControl) → commitAttach name cid
   (CAttachFrom source cid, StagedControl) → commitAttachFrom source cid
-  (CRemove _ precondition, StagedEdit prepared)
-    | not (preparedChanged prepared) → withFresh $ \aid arena → commitAir aid arena precondition
-    | otherwise → pure CommitWaiting
-  -- a narrowing whose observed cell is not the cell now: stale at the revision it finds, whatever its precondition says
-  (CNarrow {}, StagedEdit prepared)
-    | not (preparedChanged prepared) → withFresh $ \_ _ → settleFailure StaleView
+  -- A FIXED OUTCOME settles here, in the arbitration, as every request does: a failure ends the request, and a receipt is kept as an
+  -- untaken result until its holder takes it (nothing was changed, so there is no record in the model to give back)
+  (CFixed (Left failure), StagedFixed) → settleFailure failure
+  (CFixed (Right answer), StagedFixed) → do
+    modifySt svc (\s → s {stateRequests = Map.insert rid req {reqPhase = Done, reqModel = False} (stateRequests s)})
+    settleAnswer answer
+    pure (CommitDone Nothing Nothing)
+  -- AN EDIT IS DISPATCHED ON ITS EFFECT, the same 'editEffect' the staged-effect query answers: one that advances the revision takes the
+  -- slot (the storage writer); one the commit will settle stale (its precondition is past, or a narrowing's observed cell is not the
+  -- cell now) settles here, in the host-granted arbitration, and never reaches storage; one that changes nothing commits unchanged
+  (cmd@(CRemove {}), StagedEdit prepared) → withFresh $ \aid arena → case editEffect cmd prepared aid arena of
+    EditAdvances → pure CommitWaiting
+    EditStale → settleFailure StaleView
+    EditUnchanged → commitAir aid arena
+  (cmd@(CNarrow {}), StagedEdit prepared) → withFresh $ \aid arena → case editEffect cmd prepared aid arena of
+    EditAdvances → pure CommitWaiting
+    _ → settleFailure StaleView
   -- THE SETTLEMENT OF A REGIONAL SNAPSHOT: in this one transaction the result becomes the service's
   -- untaken result and its charge shrinks from the admission's reservation to the exact footprint of the
   -- copied value (never less), which it keeps until its release
@@ -1292,6 +1319,7 @@ commitStaged svc st rid req sg = case (reqCmd req, stagedWork sg) of
                         , arenaGeneration = 0
                         , arenaCreator = cid
                         , arenaLeases = Set.singleton lid
+                        , arenaReceipts = emptyReceiptTable
                         }
                 modifySt svc $ \s →
                   s
@@ -1351,16 +1379,28 @@ commitStaged svc st rid req sg = case (reqCmd req, stagedWork sg) of
       pure (CommitDone Nothing Nothing)
     -- Removing air changes nothing: no history, no obligation, no revision; the
     -- reservations return and the result is kept until it is taken.
-    commitAir aid arena precondition
-      | staleView aid arena precondition = settleFailure StaleView
-      | otherwise = do
-          withdrawRecord svc rid req
-          modifySt svc (\s → s {stateRequests = Map.insert rid req {reqPhase = Done, reqModel = False} (stateRequests s)})
-          endpointSettle ep (Succeeded (ARemoved (RemoveAnswer aid (arenaRevision arena) False)))
-          pure (CommitDone (Just aid) (Just (arenaRevision arena)))
-    staleView aid arena = \case
-      Just (Precondition pa pr) → pa /= aid || pr /= arenaRevision arena
-      Nothing → False
+    commitAir aid arena = do
+         -- the table as it stands now: the host's eligibility callback ran earlier in this transaction and may have acknowledged
+         -- another operation, which a settlement of the table read before it would put back
+         current ← readSt svc
+         case settledReceipt (maybe (arenaReceipts arena) arenaReceipts (Map.lookup aid (stateArenas current))) of
+          Left why → pure (CommitDefect why)
+          Right table → do
+            withdrawRecord svc rid req
+            -- an unchanged success commits its receipt in this same transaction, with the revision it found
+            modifySt svc $ \s →
+              s
+                { stateRequests = Map.insert rid req {reqPhase = Done, reqModel = False} (stateRequests s)
+                , stateArenas = maybe (stateArenas s) (\t → Map.adjust (\a → a {arenaReceipts = t}) aid (stateArenas s)) table
+                }
+            endpointSettle ep (Succeeded (ARemoved (RemoveAnswer aid (arenaRevision arena) False)))
+            pure (CommitDone (Just aid) (Just (arenaRevision arena)))
+      where
+        settledReceipt held = case reqReceipt req of
+          Nothing → Right (Just held)
+          Just claim → case settleSlot rid claim (EditReceipt aid (arenaRevision arena) False) held of
+            Nothing → Left "an unchanged removal's receipt slot is not its reservation"
+            Just table → Right (Just table)
     -- RECOVERY IS DECIDED LIKE PUBLICATION: the conditions the probe certified, and the capacity pause
     -- when the supported next transaction fits beside the protected reserve, are cleared HERE, in the
     -- arbitration that settles the retry (its host eligible, its basis and every fault's generation
@@ -1373,7 +1413,8 @@ commitStaged svc st rid req sg = case (reqCmd req, stagedWork sg) of
       sameCommittedSTM aid st store'
       modifySt svc $ \x →
         x
-          { stateArenas = Map.insert aid arena {arenaStore = store', arenaFaults = foldr Map.delete (arenaFaults arena) cleared} (stateArenas x)
+          { -- only the store and the faults, onto the arena as it stands: the host's eligibility callback ran in this transaction
+            stateArenas = Map.adjust (\a → a {arenaStore = store', arenaFaults = foldr Map.delete (arenaFaults a) cleared}) aid (stateArenas x)
           , stateRequests = Map.insert rid req {reqPhase = Done} (stateRequests x)
           }
       when (not (null cleared)) (markFreed svc)
@@ -1600,6 +1641,7 @@ publishGrowth svc task prepared = do
       Left why → failWith svc (OwnerDefect why) []
       Right decision → do
         _ <- evaluate (decNext decision)
+        forM_ (growthRequest (slotWork task)) (probe svc . PointBeforeCommit)
         tryNonAsync (atomically (decide svc Nothing decision)) >>= \case
           Right (Committed _) → pure ()
           Right LostToEnd → pure ()
