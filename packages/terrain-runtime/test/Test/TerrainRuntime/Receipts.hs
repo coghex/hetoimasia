@@ -11,7 +11,7 @@ import Control.Monad (forM, forM_, void)
 import Data.Functor ((<&>))
 import Data.Maybe (fromMaybe)
 import Hetoimasia.Terrain.Cell (Cell (..), maxMaterialIdBytes, mkMaterialId)
-import Hetoimasia.Terrain.Shape (mkCornerMask, mkShapeId)
+import Hetoimasia.Terrain.Shape (mkShapeId)
 import Hetoimasia.Terrain.Coordinate (TileCoord, decomposeTile)
 import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..), modelRegions, regionCoord)
 import Hetoimasia.Terrain.Runtime
@@ -315,18 +315,28 @@ spec = describe "An arena's edit receipts" $ do
       cellNow svc lease (0, 0, 6) >>= (`shouldBe` solid)
       settleChecks svc
 
-  it "holds no more of a request than the slot's accounted bytes, at the longest material names" $ do
-    let named c = either (error . show) id (mkMaterialId (replicate maxMaterialIdBytes c))
-        shape = either (error . show) id (mkShapeId 0)
-        mask = either (error . show) id (mkCornerMask 15)
-        asked =
-          requestOf 0
-            [ ReceiptEntry (tileOf solidAt) (Solid (named 'a') shape) (CornerSolid (named 'b') mask)
-            , ReceiptEntry (tileOf airAt) (CornerSolid (named 'c') mask) (Solid (named 'd') shape)
-            ]
-    receiptSlotBytesFor asked `shouldBe` receiptSlotBytes
-    (receiptRequestBytes (requestOf 0 [holding airAt Air]) < receiptRequestBytes asked) `shouldBe` True
-    receiptTableBytes `shouldBe` fromIntegral receiptSlots * receiptSlotBytes
+  it "holds a request by its cells' palette indices: the longest material names take no more room, and a material the arena lacks is invalid" $
+    withService defaultConfig $ \svc → do
+      client ← okOf (registerClient svc)
+      let longA = replicate maxMaterialIdBytes 'a'
+          longB = replicate maxMaterialIdBytes 'b'
+          source = layered [(Just 0, Just 10, longA, 0), (Just 10, Just 20, longB, 0)] []
+          -- the identifiers are built here, independently of the arena's own
+          solidOf name = Solid (either (error . show) id (mkMaterialId name)) (either (error . show) id (mkShapeId 0))
+      lease ← okOf (openArena svc client "long" source) >>= await svc >>= expectSuccess
+      let retained = fst <$> atomically (inspectRetainedChargesSTM svc)
+          asked = requestOf 0 [ReceiptEntry (tileOf (0, 0, 5)) (solidOf longA) Air, holding (0, 0, 15) (solidOf longB)]
+      retained >>= (`shouldBe` receiptTableBytes)
+      removed svc lease 1 asked >>= (`shouldBe` Right firstRemoval)
+      removed svc lease 1 asked >>= (`shouldBe` Right firstRemoval)
+      -- the table was charged whole when the arena was made, and a full slot adds nothing to it
+      retained >>= (`shouldBe` receiptTableBytes)
+      -- a cell of a material the arena does not hold can never be observed or asked for here: invalid, nothing reserved
+      let unknown = requestOf 0 [ReceiptEntry (tileOf (0, 0, 15)) (solidOf (replicate maxMaterialIdBytes 'z')) Air]
+      receiptedRemoveAt svc lease (op 2) unknown <&> refusedWith >>= (\found → case found of Just (RefusedInvalid _) → pure (); other → expectationFailure ("expected RefusedInvalid, got " <> show other))
+      slots svc lease >>= (`shouldBe` Just (1, 0))
+      receiptTableBytes `shouldBe` fromIntegral receiptSlots * receiptSlotBytes
+      settleChecks svc
 
   it "keeps no receipt reachable once its arena has closed, though a borrowed snapshot keeps the retiring arena" $
     withService defaultConfig $ \svc → do

@@ -134,7 +134,7 @@ import Hetoimasia.Terrain.Runtime.Store.Internal.Admission (Admission, Grant)
 import qualified Hetoimasia.Terrain.Residency as R
 import Hetoimasia.Terrain.Residency (ArenaId (..), HoldId (..), RegionDemand, RequestId (..), Revision (..), ViewId (..))
 import Hetoimasia.Terrain.Runtime.Internal.Content
-import Hetoimasia.Terrain.Runtime.Internal.Receipts (Claim (..), Standing (..), acknowledgeSlot, emptyReceiptTable, releaseSlot, reserveSlot, standing)
+import Hetoimasia.Terrain.Runtime.Internal.Receipts (Claim (..), Standing (..), acknowledgeSlot, emptyReceiptTable, packRequest, releaseSlot, reserveSlot, standing)
 import Hetoimasia.Terrain.Runtime.Receipt (Acknowledgment (..), EditReceipt (..), OperationId, ReceiptEntry (..), ReceiptRequest, receiptTableBytes, requestEntries, requestIncarnation, requestRevision)
 import Hetoimasia.Terrain.Runtime.Internal.Snapshot
 import Hetoimasia.Terrain.Resident (ResidentStats (..), columnIndexBytes, discardRegion, residentStats)
@@ -671,8 +671,8 @@ admit svc ep sub =
             Right ins → do
               -- The model may have moved while deciding: insert into the fresh state.
               st <- readSt svc
-              let claim = case sub of
-                    SubReceipted _ op asked → Just (Claim op asked)
+              let claim = case (sub, insArena ins >>= \aid → Map.lookup aid (stateArenas st)) of
+                    (SubReceipted _ op asked, Just arena) → either (const Nothing) (Just . Claim op) (packRequest (arenaPalette arena) asked)
                     _ → Nothing
                   req = Req (stateNextSeq st) (insCmd ins) ep (insLease ins) (insClient ins) (insArena ins) Waiting (insModel ins) (insDemand ins) (fmap (\(Claim op _) → op) claim)
                   names = case insClaim ins of
@@ -777,7 +777,9 @@ decide svc st rid = \case
     Left short → pure (Left short)
     Right (_, _, _, arena) → case removalTarget asked of
       Left why → pure (Left (ShortRefused (RefusedInvalid why)))
-      Right tile → case standing op asked (arenaReceipts arena) of
+      Right tile → case packRequest (arenaPalette arena) asked of
+       Left _ → pure (Left (ShortRefused (RefusedInvalid "a request names a cell of a material the arena does not hold")))
+       Right packed → case standing op packed (arenaReceipts arena) of
           Replay receipt → pure (Left (ShortReplayed (ARemoved (RemoveAnswer (receiptIncarnation receipt) (receiptRevision receipt) (receiptChanged receipt)))))
           Conflict → pure (Left (ShortFailed IdentityConflict))
           InFlight → pure (Left (ShortRefused (RefusedBusy BusyReceipts)))

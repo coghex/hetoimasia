@@ -28,8 +28,6 @@ module Hetoimasia.Terrain.Runtime.Receipt
 
     -- * The table's bounds
   , receiptSlots
-  , receiptRequestBytes
-  , receiptSlotBytesFor
   , receiptSlotBytes
   , receiptTableBytes
   , receiptSlotParts
@@ -37,10 +35,7 @@ module Hetoimasia.Terrain.Runtime.Receipt
 
 import Data.List (sortOn)
 import Data.Word (Word64)
-import qualified Data.ByteString as BS
-import qualified Data.Text as Text
-import qualified Data.Text.Encoding as Text
-import Hetoimasia.Terrain.Cell (Cell (..), materialIdString, maxMaterialIdBytes)
+import Hetoimasia.Terrain.Cell (Cell)
 import Hetoimasia.Terrain.Coordinate (TileCoord)
 import Hetoimasia.Terrain.Residency (ArenaId, Revision)
 
@@ -140,41 +135,20 @@ data Acknowledgment
 receiptSlots ∷ Int
 receiptSlots = 8
 
--- | The accounted bytes of one cell a slot retains: its tag and mask, and its material's UTF-8 bytes.
-cellBytes ∷ Cell → Word64
-cellBytes cell = 8 + case cell of
-  Air → 0
-  Solid material _ → materialBytes material
-  CornerSolid material _ → materialBytes material
-  where
-    materialBytes = fromIntegral . BS.length . Text.encodeUtf8 . Text.pack . materialIdString
-
--- | The accounted bytes a slot retains of a request: the incarnation and revision, and each entry's position of three
--- coordinates and its two cells, material names included. A material name is at most 'maxMaterialIdBytes' bytes, so an
--- entry is at most @3 * 8 + 2 * (8 + 'maxMaterialIdBytes')@.
-receiptRequestBytes ∷ ReceiptRequest → Word64
-receiptRequestBytes (ReceiptRequest _ _ entries) = 16 + sum [3 * 8 + cellBytes (entryObserved e) + cellBytes (entryFinal e) | e ← entries]
-
--- | What one slot holds for a request: the operation identity, the request itself, the receipt (incarnation, revision,
--- changed flag) and the slot's own state (its kind and the reserving request).
-receiptSlotBytesFor ∷ ReceiptRequest → Word64
-receiptSlotBytesFor request = receiptSlotFixedBytes + receiptRequestBytes request
-
-receiptSlotFixedBytes ∷ Word64
-receiptSlotFixedBytes = 8 + 24 + 16
-
--- | The parts of one slot at their worst case, in accounted bytes: the operation identity, the request at its largest
--- (two entries whose four cells each name a material of 'maxMaterialIdBytes' bytes), the receipt and the slot's state.
+-- | The parts of one slot, in accounted bytes: the operation identity, the request (the incarnation and revision, and two
+-- entries, each a position of three coordinates and two cells held as the arena's packed palette values of 4 bytes), the
+-- receipt (incarnation, revision, changed flag) and the slot's own state (its kind and the reserving request). The slot holds
+-- a cell by its stable palette index, never by the material's name, so no request is larger than another.
 receiptSlotParts ∷ [(String, Word64)]
 receiptSlotParts =
   [ ("operation identity", 8)
   , ("request header", 16)
-  , ("request entries", fromIntegral maxReceiptEntries * (3 * 8 + 2 * (8 + fromIntegral maxMaterialIdBytes)))
+  , ("request entries", fromIntegral maxReceiptEntries * (3 * 8 + 2 * 4))
   , ("receipt", 24)
   , ("slot state", 16)
   ]
 
--- | One slot's accounted bytes at its worst case: no request retains more ('receiptSlotBytesFor').
+-- | One slot's accounted bytes.
 receiptSlotBytes ∷ Word64
 receiptSlotBytes = sum (map snd receiptSlotParts)
 

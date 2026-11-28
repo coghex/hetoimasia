@@ -7,6 +7,8 @@
 module Hetoimasia.Terrain.Runtime.Internal.Receipts
   ( ReceiptTable
   , emptyReceiptTable
+  , PackedRequest
+  , packRequest
   , Claim (..)
   , Standing (..)
   , standing
@@ -19,16 +21,30 @@ module Hetoimasia.Terrain.Runtime.Internal.Receipts
   ) where
 
 import qualified Data.Map.Strict as Map
-import Hetoimasia.Terrain.Residency (RequestId)
+import Hetoimasia.Terrain.Coordinate (TileCoord)
+import Hetoimasia.Terrain.Palette (PackedCell, Palette, PaletteError, packCell)
+import Hetoimasia.Terrain.Residency (ArenaId, RequestId, Revision)
 import Hetoimasia.Terrain.Runtime.Receipt
 
+-- | A request as a slot holds it: its cells by the arena's stable palette index (the 17-bit packed value), never by the material's
+-- name, so every request takes the same room and the caller's copy is not kept. Equality is the request's identity.
+data PackedRequest = PackedRequest !ArenaId !Revision ![(TileCoord, PackedCell, PackedCell)]
+  deriving stock (Eq)
+
+-- | Pack a request against the arena's palette. A cell of a material the arena does not hold, or one with no packed form, is
+-- an error: it can never be the observation or the result of an operation of this arena.
+packRequest ∷ Palette → ReceiptRequest → Either PaletteError PackedRequest
+packRequest palette request =
+  PackedRequest (requestIncarnation request) (requestRevision request)
+    <$> traverse (\e → (,,) (entryTile e) <$> packCell palette (entryObserved e) <*> packCell palette (entryFinal e)) (requestEntries request)
+
 -- | The operation a request was admitted for.
-data Claim = Claim !OperationId !ReceiptRequest
-  deriving stock (Eq, Show)
+data Claim = Claim !OperationId !PackedRequest
+  deriving stock (Eq)
 
 data Slot
-  = Reserved !RequestId !ReceiptRequest
-  | Settled !ReceiptRequest !EditReceipt
+  = Reserved !RequestId !PackedRequest
+  | Settled !PackedRequest !EditReceipt
 
 newtype ReceiptTable = ReceiptTable (Map.Map OperationId Slot)
 
@@ -48,7 +64,7 @@ data Standing
   | -- | The identity is held for a different request, settled or not.
     Conflict
 
-standing ∷ OperationId → ReceiptRequest → ReceiptTable → Standing
+standing ∷ OperationId → PackedRequest → ReceiptTable → Standing
 standing op request (ReceiptTable slots) = case Map.lookup op slots of
   Nothing
     | Map.size slots >= receiptSlots → Full
