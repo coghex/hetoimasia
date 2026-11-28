@@ -586,3 +586,31 @@ spec = describe "An arena's edit receipts" $ do
         readTVarIO settled >>= (`shouldBe` [if conflicting then Failed IdentityConflict else Succeeded (ARemoved firstRemoval)])
         retire svc request
         settleChecks svc
+
+  it "tells a host that withholds revision-advancing edits that an overtaken receipted request settles stale, and releases its slot" $
+    withService defaultConfig $ \svc → do
+      (_, lease) ← openMain svc "main"
+      solid ← cellNow svc lease solidAt
+      handle ← newTVarIO Nothing
+      settled ← newTVarIO []
+      -- the host grants only what the service says is stale: a request that would advance the revision is withheld
+      let endpoint =
+            Endpoint
+              { endpointReady = pure ()
+              , endpointEligible = readTVar handle >>= maybe (pure False) (\r → (== Just StagedStale) <$> stagedEditEffect svc r)
+              , endpointSettle = \s → modifyTVar' settled (s :)
+              , endpointPrepare = Nothing
+              }
+      request ← okOf (receiptedRemoveWith svc endpoint lease (op 1) (requestOf 0 [removing solidAt solid]))
+      atomically (writeTVar handle (Just request))
+      -- staged at the revision it was admitted at it would advance one, so it is withheld
+      waitFor (stagedEditEffect svc request >>= check . (== Just StagedAdvances))
+      readTVarIO settled >>= (`shouldBe` [])
+      slots svc lease >>= (`shouldBe` Just (1, 1))
+      -- another edit overtakes it: the same request now reports stale, and is granted
+      void (removeCell' svc lease (tile 0 0 6))
+      waitFor (readTVar settled >>= check . not . null)
+      readTVarIO settled >>= (`shouldBe` [Failed StaleView])
+      slots svc lease >>= (`shouldBe` Just (0, 0))
+      atomically (takeSTM svc request) >>= (`shouldBe` TakeReleased)
+      settleChecks svc

@@ -949,10 +949,16 @@ stagedEditEffect svc (Request tag rid)
   | tag /= serviceTag svc = pure Nothing
   | otherwise = do
       st <- readSt svc
+      let overtaken s req = case (reqArena req >>= \aid → (,) aid <$> Map.lookup aid (stateArenas s), reqCmd req) of
+            (Just (aid, arena), CRemove _ (Just (Precondition pa pr))) → pa /= aid || pr /= arenaRevision arena
+            (Just (aid, arena), CNarrow _ _ _ (Just (Precondition pa pr))) → pa /= aid || pr /= arenaRevision arena
+            _ → False
       pure $ case Map.lookup rid (stateRequests st) of
         Just req
           | StagedPhase sg <- reqPhase req, StagedEdit prepared <- stagedWork sg →
               Just $ case (reqCmd req, preparedChanged prepared) of
+                -- an edit whose precondition the arena has moved past settles stale_view whatever its cell is now: it advances nothing
+                _ | overtaken st req → StagedStale
                 (_, True) → StagedAdvances
                 (CNarrow {}, False) → StagedStale
                 (_, False) → StagedUnchanged
