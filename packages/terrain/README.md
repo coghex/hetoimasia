@@ -510,45 +510,80 @@ intervals met, never the levels between them, and no cell is allocated for them.
 
 ## Retained replacements
 
-`Changes` holds, per column, a sorted, disjoint set of half-open level runs, each
-tagged `ReplaceAir` or `ReplaceMask` with a nonzero corner mask. Adjacent runs
-with the same tag coalesce; an edit inside a run splits it and changes no other
-level. It is not an operation log. A mask run limits each of its levels to that
-mask of the level's own source material, so a run across a material boundary
-reads each level with its own material, and a level whose source cell is air
-stays air under any tag: a replacement never creates material. Every read of a
-cell, column range, surface or materialization resolves the same effective cell.
+`Changes` holds, per column, a sorted, disjoint set of half-open level runs. A run
+is tagged `ReplaceAir` or `ReplaceMask` with a nonzero corner mask, or it is an
+*exact* run holding one solid cell (`exactRuns`). Adjacent runs holding equal
+values coalesce, an exact run across a source boundary included; an edit inside a
+run splits it and changes no other level. It is not an operation log. A mask run
+limits each of its levels to that mask of the level's own source material, so a
+run across a material boundary reads each level with its own material, and a
+level whose source cell is air stays air under a tag. An exact run reads its own
+cell at every level it covers: a solid inside a source-air span or above the
+source's top, a material the source has at that level, a side or corner family it
+lacks. Every read of a cell, column range, surface or materialization resolves
+the same effective cell.
 
-`removeCell` removes the whole cell, whatever it held (a ramp or a narrowed cell
-included), reshapes no neighbour and gives the level the air tag. Removing air or
-a cell already removed returns `removeChanged = False` and the very value that
-was passed in.
+One rule retains an edit's final cell over the source cell of its level: no run
+when they are equal, the air tag for air, the mask tag for a corner solid of the
+source's own material at that level, and an exact run otherwise. Equal contents
+therefore have one form, and a level restored to its source cell has no run.
+
+`replaceCells limits source entries changes` is the conditional exchange. An entry
+is a tile, the cell the caller observed there and the exact final cell: air, or a
+solid of a material the source declares (`sourceMaterials`) with a side or a
+corner mask of either family. Side 0 and corner 15 are distinct observations and
+distinct final cells. The entries are a set of one or two distinct tiles; their
+order changes neither the outcome nor the result. The outcomes are:
+
+| Condition | Result |
+| --- | --- |
+| No entry, more than two, two naming one tile, a corner solid with mask 0 as an observed or final cell, a final cell naming an undeclared material | `InvalidReplacement`, decided from the request alone |
+| Some observed cell differs from the current cell in material, family or value, an observed undeclared material included | `StaleReplacement`; neither cell changes |
+| The result would hold more runs than the limit | `ReplaceTooManyRuns` |
+| Every comparison passes | `ReplaceOutcome`: both cells apply together; `replaceChanged` is false, and the result is the value passed in, when no final cell differs from its observed cell |
+
+Every refusal leaves the previous value untouched.
+
+`removeCell` removes the whole cell, whatever it held (a ramp, a narrowed or an
+exact cell included), reshapes no neighbour and gives the level the air tag over a
+solid source cell; over a source cell that is air the level holds no run. Removing
+air or a cell already removed returns `removeChanged = False` and the very value
+that was passed in.
 
 `narrowCell limits source tile expected target changes` is the conditional edit.
 The expected cell is side 0 or a corner solid with a nonzero mask; side 0 counts
 as corners 15 for the subset check alone, so side 0 and corner 15 stay different
 observations. The target must be a strict subset of the observed corners, and
 the result keeps the observed material: air for target 0, otherwise a corner
-solid (`narrowedCell` names it). A pair that is no narrowing is `InvalidNarrowing`,
-decided before the current cell is read. A well-formed pair whose expected cell
-differs from the current one in material, family or value, a removed cell and a
-repeated request included, is `StaleObservation`. A result over the limit is
-`NarrowTooManyRuns`. Every refusal leaves the previous value untouched, and a
-success always changes the cell.
+solid (`narrowedCell` names it), including an exact cell in a source-air span or
+of a material other than the source's. A pair that is no narrowing is
+`InvalidNarrowing`, decided before the current cell is read. A well-formed pair
+whose expected cell differs from the current one in material, family or value, a
+removed cell and a repeated request included, is `StaleObservation`. A result over
+the limit is `NarrowTooManyRuns`. Every refusal leaves the previous value
+untouched, and a success always changes the cell.
 
 `ChangeLimits` bounds, and `changeIntervalCount` and `changesBytes` count, the
-retained runs of either tag. `changesBytes` accounts 48 bytes per column entry,
-16 per air run and 24 per mask run. `changeIntervalBytes`, `changeColumnBytes` and
-`runsMeetingLevels` (`levels / 2 + 1`) describe an overlay of air runs only, as
-every removal-only client builds one; `replacementRunBytes` and
-`replacementRunsMeetingLevels` (one per level) bound any overlay.
+retained runs of every kind. `changesBytes` accounts 48 bytes per column entry,
+16 per air run and 24 per mask or exact run: two endpoints and one payload word
+holding the kind, a palette material index and a shape value. `changeIntervalBytes`,
+`changeColumnBytes` and `runsMeetingLevels` (`levels / 2 + 1`) describe an overlay
+of air runs only, as every removal-only client builds one; `replacementRunBytes`
+and `replacementRunsMeetingLevels` (one per level) bound any overlay.
 
-`removedIntervals` and `removedColumns` report the air runs alone, so a client
-that rebuilds changes from them with `changesFromIntervals` never reads a
-narrowed level as removed; `replacementRuns` and `replacedColumns` report both
-tags. `mergeChanges` is the symmetric, associative, idempotent union an offload
-needs, with `emptyChanges` as identity: a level replaced by both overlays keeps
-the corners both leave set (air wins, masks meet bitwise). `emptyChanges` is a
+`removedIntervals` and `removedColumns` report the air runs alone, so no level that
+reads solid is ever listed, and a client that rebuilds changes from them with
+`changesFromIntervals` never reads a narrowed or exact level as removed.
+`replacementRuns` reports the air and mask runs, `exactRuns` the exact ones, and
+`replacedColumns` every column holding a run of any kind. `changesFromReplacements`
+builds tagged runs only, so a client that rebuilds changes from `replacementRuns`
+checks `hasExactCells` first.
+
+`mergeChanges` is the union an offload needs for overlays that hold no exact run:
+symmetric, associative and idempotent, with `emptyChanges` as identity, and a level
+replaced by both overlays keeps the corners both leave set (air wins, masks meet
+bitwise). An operand that holds an exact run is refused with
+`MergeHoldsExactCells`; no union of exact cells is defined. `emptyChanges` is a
 fresh session. The revision counter, admission reservation and cancellation
 arbitration around a commit belong to the service that owns the overlay.
 
