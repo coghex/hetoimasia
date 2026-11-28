@@ -2,8 +2,9 @@
 --
 -- A column's content is the composition of three interval maps: the column's
 -- authored patches over the shared base layers give the source cell, and the
--- retained replacements then make a level air or limit it to a corner mask of
--- the source cell's own material. A level none of them covers is air. 'step'
+-- retained runs then make a level air, limit it to a corner mask of the source
+-- cell's own material, or give it an exact final cell whatever the source holds
+-- there. A level none of them covers is air. 'step'
 -- answers, for one level, a run of constant content that ends at the nearest
 -- boundary of any of the three, so a long empty, replaced or solid stretch is
 -- one step. The
@@ -15,6 +16,7 @@ module Hetoimasia.Terrain.Internal.Column
   ( ColumnView
   , columnView
   , step
+  , sourceCellIn
   , cellIn
   , runsIn
   , highestIn
@@ -31,7 +33,7 @@ import Hetoimasia.Terrain.Internal.Source
 data ColumnView = ColumnView
   { viewBase ∷ !(IntervalMap Cell)
   , viewPatches ∷ !(IntervalMap Cell)
-  , viewReplaced ∷ !(IntervalMap Replacement)
+  , viewReplaced ∷ !(IntervalMap Retained)
   }
 
 -- | The view of one column; building it reads only that column's records.
@@ -47,7 +49,9 @@ columnView source changes column =
 -- @lo <= z < hi@. Not necessarily maximal; adjacent equal runs are coalesced by
 -- the caller. A mask run is resolved against the source material of this step,
 -- and the step ends at every source boundary, so a mask run that spans a
--- material boundary reads each level with its own material.
+-- material boundary reads each level with its own material. An exact run reads
+-- its own cell at every level, so a solid in a source-air gap is found by the
+-- same steps.
 step ∷ ColumnView → Int64 → (Int64, Int64, Cell)
 step view z = (lo, hi, cell)
   where
@@ -56,16 +60,25 @@ step view z = (lo, hi, cell)
     replaced = spanAt (viewReplaced view) z
     lo = maximum [spanLo base, spanLo patch, spanLo replaced]
     hi = minimum [spanHi base, spanHi patch, spanHi replaced]
-    source = case (spanValue patch, spanValue base) of
-      (Just patched, _) → patched
-      (Nothing, Just layered) → layered
-      (Nothing, Nothing) → Air
+    source = sourceOf patch base
     cell = case spanValue replaced of
       Nothing → source
-      Just ReplaceAir → Air
-      Just (ReplaceMask mask) → case cellOccupant source of
+      Just (Tagged ReplaceAir) → Air
+      Just (Tagged (ReplaceMask mask)) → case cellOccupant source of
         Just (material, _) → cornerCell material mask
         Nothing → Air
+      Just (Exact exact) → exact
+
+-- | The source's own cell at one level, before any retained run.
+sourceCellIn ∷ ColumnView → Int64 → Cell
+sourceCellIn view z = sourceOf (spanAt (viewPatches view) z) (spanAt (viewBase view) z)
+
+-- | The source cell from the spans of its patches and base layers: a patch wins.
+sourceOf ∷ Span Cell → Span Cell → Cell
+sourceOf patch base = case (spanValue patch, spanValue base) of
+  (Just patched, _) → patched
+  (Nothing, Just layered) → layered
+  (Nothing, Nothing) → Air
 
 -- | The cell at one level.
 cellIn ∷ ColumnView → Int64 → Cell

@@ -71,6 +71,10 @@ narrowLimited limits changes z expected target = narrowCell limits fixture (tile
 must ∷ Show e ⇒ Either e a → a
 must = either (error . show) id
 
+-- | The union of two overlays that hold no exact cell.
+merge ∷ Changes → Changes → Changes
+merge a b = must (mergeChanges a b)
+
 removeAt ∷ Changes → Integer → Changes
 removeAt changes z = removeResult (must (removeCell limitless fixture (tile z) changes))
 
@@ -111,6 +115,7 @@ spec = describe "Tagged replacements" $ do
   narrowingSpec
   residentPatchSpec
   runSpec
+  tagPreservingSpec
   accountingSpec
   mergeSpec
   modelSpec
@@ -224,6 +229,20 @@ runSpec = describe "runs" $ do
           `shouldBe` (2, mustMaterial "a", cellShapeKey (corner "a" 12))
       Nothing → expectationFailure "the column holds a solid below the opened levels"
 
+-- | A level whose loaded mask is wider than its source cell, narrowed to the
+-- source's own corners, keeps its mask tag: only a level an exact run held
+-- follows the retention rule.
+tagPreservingSpec ∷ Spec
+tagPreservingSpec = describe "narrowing a loaded mask" $
+  it "keeps the narrowed tag at the source's own mask, so a later merge still meets bitwise" $ do
+    let source = mustSource (SourceSpec ["a"] [cornerLayer 0 1 "a" 3] [])
+        col0 = mustColumn 0 0
+        loaded tag = must (either (Left . show) Right (changesFromReplacements limitless [(col0, mustRange 0 1, tag)]))
+        narrowed = must (narrowCell limitless source (tile 0) (corner "a" 7) (mask 3) (loaded (ReplaceMask (mask 7))))
+    replacementRuns narrowed col0 `shouldBe` [(mustRange 0 1, ReplaceMask (mask 3))]
+    changesBytes narrowed `shouldBe` changeColumnBytes + replacementRunBytes
+    cellAt source (merge narrowed (loaded (ReplaceMask (mask 5)))) (tile 0) `shouldBe` corner "a" 1
+
 accountingSpec ∷ Spec
 accountingSpec = describe "accounting" $ do
   it "counts and charges every retained run and refuses exactly past the limit, keeping the previous value" $ do
@@ -262,19 +281,19 @@ mergeSpec = describe "merging" $ do
       c = removeAt emptyChanges 1
       d = must (narrowAt (must (narrowAt emptyChanges 2 (corner "a" 15) 14)) 3 (corner "a" 15) 3)
   it "keeps the corners both overlays leave set, air winning, so two removal sets unite" $ do
-    runsOfTag (mergeChanges a b) `shouldBe` [(1, 2, ReplaceMask (mask 8))]
-    runsOfTag (mergeChanges a (must (narrowAt emptyChanges 1 (corner "a" 15) 3))) `shouldBe` [(1, 2, ReplaceAir)]
-    runsOfTag (mergeChanges a c) `shouldBe` [(1, 2, ReplaceAir)]
-    runsOfTag (mergeChanges a d) `shouldBe` [(1, 2, ReplaceMask (mask 12)), (2, 3, ReplaceMask (mask 14)), (3, 4, ReplaceMask (mask 3))]
-    mergeChanges (removeAt emptyChanges 4) (removeAt emptyChanges 5) `shouldBe` removeAt (removeAt emptyChanges 4) 5
+    runsOfTag (merge a b) `shouldBe` [(1, 2, ReplaceMask (mask 8))]
+    runsOfTag (merge a (must (narrowAt emptyChanges 1 (corner "a" 15) 3))) `shouldBe` [(1, 2, ReplaceAir)]
+    runsOfTag (merge a c) `shouldBe` [(1, 2, ReplaceAir)]
+    runsOfTag (merge a d) `shouldBe` [(1, 2, ReplaceMask (mask 12)), (2, 3, ReplaceMask (mask 14)), (3, 4, ReplaceMask (mask 3))]
+    merge (removeAt emptyChanges 4) (removeAt emptyChanges 5) `shouldBe` removeAt (removeAt emptyChanges 4) 5
   it "is symmetric, associative, idempotent and has the empty value as identity" $ do
     forM_ [(x, y, z) | x ← [a, b, c, d], y ← [a, b, c, d], z ← [a, b, c, d]] $ \(x, y, z) → do
-      mergeChanges x y `shouldBe` mergeChanges y x
-      mergeChanges (mergeChanges x y) z `shouldBe` mergeChanges x (mergeChanges y z)
+      merge x y `shouldBe` merge y x
+      merge (merge x y) z `shouldBe` merge x (merge y z)
     forM_ [a, b, c, d] $ \x → do
-      mergeChanges x x `shouldBe` x
-      mergeChanges emptyChanges x `shouldBe` x
-      mergeChanges x emptyChanges `shouldBe` x
+      merge x x `shouldBe` x
+      merge emptyChanges x `shouldBe` x
+      merge x emptyChanges `shouldBe` x
 
 -- | One edit of a bounded column: remove a level, or narrow it to a mask.
 data Edit = RemoveLevel Integer | NarrowLevel Integer Int
@@ -324,7 +343,7 @@ modelSpec = describe "against a per-level model" $
           canonical c =
             and (zipWith (\(_, hi, p) (lo, _, q) → hi < lo || (hi == lo && p /= q)) (runs c) (drop 1 (runs c)))
           masks c = length [() | (_, _, ReplaceMask _) ← runs c]
-          merged = mergeChanges changes changes'
+          merged = merge changes changes'
           bits cell = case cell of
             CornerSolid _ m → cornerMaskValue m
             _ → 0
@@ -336,6 +355,6 @@ modelSpec = describe "against a per-level model" $
             , counterexample "merged reads" (map bits (read' merged) === zipWith (.&.) (map bits (read' changes)) (map bits (read' changes')))
             , counterexample "merged canonical" (canonical merged)
             , counterexample "merged count" (changeIntervalCount merged === length (runs merged))
-            , counterexample "merge symmetric" (merged === mergeChanges changes' changes)
+            , counterexample "merge symmetric" (merged === merge changes' changes)
             , counterexample "other" (read' changes' === cells')
             ]

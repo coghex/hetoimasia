@@ -523,10 +523,13 @@ source's top, a material the source has at that level, a side or corner family i
 lacks. Every read of a cell, column range, surface or materialization resolves
 the same effective cell.
 
-One rule retains an edit's final cell over the source cell of its level: no run
-when they are equal, the air tag for air, the mask tag for a corner solid of the
+One rule retains the final cell of `replaceCells`, and of a removal or narrowing
+of a level an exact run holds, over the source cell of its level: no run when
+they are equal, the air tag for air, the mask tag for a corner solid of the
 source's own material at that level, and an exact run otherwise. Equal contents
-therefore have one form, and a level restored to its source cell has no run.
+therefore have one form, and a level restored to its source cell has no run. A
+removal or narrowing of any other level writes its air or mask tag as it always
+has. An exact run keeps the source's own identifier for its material.
 
 `replaceCells limits source entries changes` is the conditional exchange. An entry
 is a tile, the cell the caller observed there and the exact final cell: air, or a
@@ -539,14 +542,15 @@ order changes neither the outcome nor the result. The outcomes are:
 | --- | --- |
 | No entry, more than two, two naming one tile, a corner solid with mask 0 as an observed or final cell, a final cell naming an undeclared material | `InvalidReplacement`, decided from the request alone |
 | Some observed cell differs from the current cell in material, family or value, an observed undeclared material included | `StaleReplacement`; neither cell changes |
-| The result would hold more runs than the limit | `ReplaceTooManyRuns` |
+| The result, the value passed in included, would hold more runs than the limit | `ReplaceTooManyRuns` |
 | Every comparison passes | `ReplaceOutcome`: both cells apply together; `replaceChanged` is false, and the result is the value passed in, when no final cell differs from its observed cell |
 
 Every refusal leaves the previous value untouched.
 
 `removeCell` removes the whole cell, whatever it held (a ramp, a narrowed or an
-exact cell included), reshapes no neighbour and gives the level the air tag over a
-solid source cell; over a source cell that is air the level holds no run. Removing
+exact cell included), reshapes no neighbour and gives the level the air tag, except
+that a level an exact run held over a source cell that is air holds no run.
+Removing
 air or a cell already removed returns `removeChanged = False` and the very value
 that was passed in.
 
