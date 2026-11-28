@@ -88,6 +88,7 @@ import Hetoimasia.LuaEngine.Facade
   ( TerrainCell (..)
   , TerrainColumnAsk (..)
   , TerrainDefinition (..)
+  , TerrainExpected (..)
   , TerrainInjection (..)
   , TerrainRegion (..)
   , TerrainLayer (..)
@@ -144,7 +145,7 @@ import Hetoimasia.Scripting.Lua.Provider
   )
 import Hetoimasia.Scripting.Lua.Registration (ArgumentCheck, Binding, RequestContext, capabilityType)
 import Hetoimasia.Scripting.Lua.Value (Schema (SNil), Value (..), capability)
-import Hetoimasia.Terrain.Cell (Cell (..), Column, IntervalError, MaterialId, ZRange, materialIdString, maxMaterialIdBytes, mkColumn, mkZRange, zRangeHi, zRangeLo)
+import Hetoimasia.Terrain.Cell (Cell (..), Column, IntervalError, MaterialId, ZRange, materialIdString, maxMaterialIdBytes, mkColumn, mkMaterialId, mkZRange, zRangeHi, zRangeLo)
 import Hetoimasia.Terrain.Changes (ChangeLimits (..), changesFromReplacements)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord, axisValue, composeTile, decomposeTile, localX, localY, localZ, mkLocalCoord, regionLevels, tileCoord)
 import Hetoimasia.Terrain.Discovery (CellKnowledge (..), SolidKnowledge (..), VoidKnowledge (..), regionKnowledgeAt)
@@ -208,6 +209,7 @@ import Hetoimasia.Terrain.Runtime.Settlement
   , cellWith
   , columnWith
   , growWith
+  , narrowWith
   , openArenaWithOptions
   , removeWith
   , retryWith
@@ -218,7 +220,7 @@ import Hetoimasia.Terrain.Runtime.Settlement
   , surfaceWith
   , takeSTM
   )
-import Hetoimasia.Terrain.Shape (CornerMask, ShapeId, ShapeKey, cornerMaskValue, keyCorner, keySide, shapeIdValue)
+import Hetoimasia.Terrain.Shape (CornerMask, ShapeId, ShapeKey, cornerMaskValue, keyCorner, keySide, mkCornerMask, mkShapeId, shapeIdValue)
 import Hetoimasia.Terrain.Source (CellSpec (..), LayerSpec (..), PatchSpec (..), SourceLimits (..), SourceSpec (..), defaultSourceLimits)
 import Hetoimasia.Terrain.Runtime.Store (StoreSpec (..), allowanceUnitBytes, minAllowanceBytes, mkStoreConfig)
 
@@ -402,7 +404,7 @@ terrainCodes =
   ]
 
 -- | The expected codes of one terrain endpoint (by its name): the seven of TRA-5 for the calls that had them, and the storage codes
--- the service's own classification ("Hetoimasia.Terrain.Runtime.Backed.Backend") can settle that command with. An open meets a
+-- the service's own classification ("Hetoimasia.Terrain.Runtime.Backed.Backend") can settle that command with. A narrowing meets a removal's. An open meets a
 -- complex source, an unsupported or unreservable file and an I/O failure of its open; a read meets the I/O and integrity failures of
 -- the pages it reads; a removal meets every pause (and settles at once with it while the arena holds); a growth meets its
 -- reservation's refusals, an I/O failure (its allocation, or the release of an earlier extra) and a smaller size; a retry meets the
@@ -412,7 +414,7 @@ terrainCodesFor ∷ Text → [Text]
 terrainCodesFor name
   | name == openName = base <> ["source_complexity", "storage_unsupported", "reservation_failed", "storage_io"]
   | name `elem` [attachName, attachHostName] = base
-  | name == removeName = base <> ["storage_full", "storage_io", "storage_integrity"]
+  | name `elem` [removeName, narrowName] = base <> ["storage_full", "storage_io", "storage_integrity"]
   | name `elem` [cellName, columnName, surfaceName] = base <> ["storage_io", "storage_integrity"]
   | name == statusName = ["arena_closed"]
   | name == growName = ["arena_closed", "storage_unsupported", "reservation_failed", "storage_io", "storage_size_not_increased"]
@@ -522,6 +524,8 @@ data Ask
   | AskColumn !ArenaLease !Column !ZRange
   | AskSurface !ArenaLease !Column
   | AskRemove !ArenaLease !TileCoord !(Maybe Precondition)
+  | -- | The observed solid and the target corners of a conditional edit: the tile, the expected cell and the target mask.
+    AskNarrow !ArenaLease !TileCoord !Cell !CornerMask !(Maybe Precondition)
   | -- | A status: no work of the service, a coherent read of its own state, settled at the hand-off.
     AskStatus !ArenaLease
   | AskGrow !ArenaLease !Integer
@@ -681,6 +685,20 @@ services env =
         case precondition of
           Left why → pure (TerrainRefused why)
           Right found → startOr cell (\tile → start env context removeName removeAsk (AskRemove lease tile found))
+    , tsNarrowCheck = \identity key cell observed target pick owner values →
+        firstRefusal
+          [ pure (either Just (const Nothing) (narrowingOf observed target))
+          , pickCheck env identity pick
+          , leaseCheck env identity key narrowAsk owner values
+          , answerCheck env terrainRemoveValueSchema LargestRemove owner values
+          , pure (either Just (extentRefusal env . cellPlaces) (tileOf cell))
+          ]
+    , tsNarrowStart = \identity key cell observed target pick context → withArena env key $ \lease → do
+        precondition ← pickPrecondition env identity pick
+        case (precondition, narrowingOf observed target) of
+          (Left why, _) → pure (TerrainRefused why)
+          (_, Left why) → pure (TerrainRefused why)
+          (Right found, Right (expected, corners)) → startOr cell (\tile → start env context narrowName narrowAsk (AskNarrow lease tile expected corners found))
     , tsStatusCheck = \identity key owner values →
         firstRefusal
           [ leaseCheck env identity key statusAsk owner values
@@ -734,6 +752,7 @@ services env =
       , endpoint env columnName terrainColumnValueSchema
       , endpoint env surfaceName terrainSurfaceValueSchema
       , endpoint env removeName terrainRemoveValueSchema
+      , endpoint env narrowName terrainRemoveValueSchema
       , endpoint env statusName terrainStatusValueSchema
       , endpoint env growName terrainGrowValueSchema
       , endpoint env retryName terrainRetryValueSchema
@@ -745,7 +764,7 @@ services env =
       AlreadyReleased → "already_released"
 
 -- | The endpoint names of the requests.
-openName, attachName, attachHostName, cellName, columnName, surfaceName, removeName, statusName, growName, retryName, regionName ∷ Text
+openName, attachName, attachHostName, cellName, columnName, surfaceName, removeName, narrowName, statusName, growName, retryName, regionName ∷ Text
 openName = "terrain_open"
 attachName = "terrain_attach"
 attachHostName = terrainHostAttachEndpoint
@@ -753,6 +772,7 @@ cellName = "terrain_cell"
 columnName = "terrain_column"
 surfaceName = "terrain_surface"
 removeName = "terrain_remove"
+narrowName = "terrain_narrow"
 statusName = "terrain_status"
 growName = "terrain_grow_storage"
 retryName = "terrain_retry_storage"
@@ -829,12 +849,13 @@ drainRetired env = atomically (pruneClaims (names (envFacade env)) >> pruneFaile
 -- The asks ------------------------------------------------------------------------------------------------------
 
 -- | Each request's ask, declaring exactly the expected codes its endpoint can settle with ('terrainCodesFor').
-openAsk, attachAsk, attachHostAsk, readAsk, removeAsk, statusAsk, growAsk, retryAsk, regionAsk ∷ M1Ask
+openAsk, attachAsk, attachHostAsk, readAsk, removeAsk, narrowAsk, statusAsk, growAsk, retryAsk, regionAsk ∷ M1Ask
 openAsk = leaseAsk "terrain open" (terrainCodesFor openName)
 attachAsk = leaseAsk "terrain attach" (terrainCodesFor attachName)
 attachHostAsk = leaseAsk "terrain host attach" (terrainCodesFor attachHostName)
 readAsk = (m1Ask OptionalRequest "terrain read") {askCodes = terrainCodesFor cellName}
 removeAsk = (m1Ask OptionalRequest "terrain removal") {askCodes = terrainCodesFor removeName}
+narrowAsk = (m1Ask OptionalRequest "terrain narrowing") {askCodes = terrainCodesFor narrowName}
 statusAsk = (m1Ask OptionalRequest "terrain status") {askCodes = terrainCodesFor statusName}
 growAsk = (m1Ask OptionalRequest "terrain storage growth") {askCodes = terrainCodesFor growName}
 retryAsk = (m1Ask OptionalRequest "terrain storage retry") {askCodes = terrainCodesFor retryName}
@@ -1060,6 +1081,21 @@ pickPrecondition env identity = \case
       _ → Left "the pick is not a live pick authority of this instance"
 
 -- Conversions ----------------------------------------------------------------------------------------------------
+
+-- | The native observation and target of a narrowing, from what the facade decoded: the expected cell keeps side @0@ and corner @15@
+-- apart, and the target is a mask whose zero the service resolves to air. A material that cannot be a terrain material identifier
+-- (the facade checks only its length) is refused for good, as the native constructor refuses it.
+narrowingOf ∷ TerrainExpected → Int64 → Either Text (Cell, CornerMask)
+narrowingOf (TerrainExpected material shape) target = do
+  identifier ← either (const (Left "the observed material is not a terrain material identifier")) Right (mkMaterialId (Text.unpack material))
+  expected ← case shape of
+    ShapeSide side → Solid identifier <$> shapeOf side
+    ShapeCorner corners → CornerSolid identifier <$> maskOf corners
+  corners ← maskOf target
+  Right (expected, corners)
+  where
+    shapeOf found = either (const (Left "the observed shape is not a shape identity")) Right (mkShapeId (fromIntegral found))
+    maskOf found = either (const (Left "a corner mask is not 0 .. 15")) Right (mkCornerMask (fromIntegral found))
 
 sourceSpec ∷ TerrainDefinition → SourceSpec
 sourceSpec definition =
@@ -1439,14 +1475,17 @@ submitToService env submission found settling = do
       -- service's staging knows ('Terrain.stagedRemovalChanges'): Nothing until it has staged the removal, when there is nothing to decide.
       representableNow ∷ STM (Maybe Bool)
       representableNow = do
+        let staged lease =
+              readTVar (pdRequest found) >>= \case
+                Nothing → pure Nothing
+                Just request → fmap (\changes → (lease, if changes then 1 else 0)) <$> Terrain.stagedRemovalChanges (service env) request
         needs ← case pdAsk found of
           AskCell lease _ → pure (Just (lease, 0))
           AskColumn lease _ _ → pure (Just (lease, 0))
           AskSurface lease _ → pure (Just (lease, 0))
-          AskRemove lease _ _ →
-            readTVar (pdRequest found) >>= \case
-              Nothing → pure Nothing
-              Just request → fmap (\changes → (lease, if changes then 1 else 0)) <$> Terrain.stagedRemovalChanges (service env) request
+          AskRemove lease _ _ → staged lease
+          -- a narrowing hands the next revision when it wins and the one it finds when it settles stale: the service's staging says which
+          AskNarrow lease _ _ _ _ → staged lease
           _ → pure Nothing
         case needs of
           Nothing → pure Nothing
@@ -1484,6 +1523,7 @@ submitToService env submission found settling = do
         AskColumn lease column range → columnWith (service env) ep lease column range
         AskSurface lease column → surfaceWith (service env) ep lease column
         AskRemove lease tile precondition → removeWith (service env) ep lease tile precondition
+        AskNarrow lease tile expected target precondition → narrowWith (service env) ep lease tile expected target precondition
         AskGrow lease bytes → growWith (service env) ep lease bytes
         AskRetry lease → retryWith (service env) ep lease
         AskRegion lease region → regionsWith (service env) ep lease [region]
@@ -1595,6 +1635,7 @@ worstReply env = \case
   AskColumn _ _ range → Just (largestReply env (LargestColumn (fromIntegral (toInteger (zRangeHi range) - toInteger (zRangeLo range)))))
   AskSurface {} → Just (largestReply env LargestSurface)
   AskRemove {} → Just (largestReply env LargestRemove)
+  AskNarrow {} → Just (largestReply env LargestRemove)
   AskStatus {} → Just (largestReply env LargestStatus)
   AskGrow {} → Just (largestReply env LargestGrow)
   AskRetry {} → Just (largestReply env LargestRetry)

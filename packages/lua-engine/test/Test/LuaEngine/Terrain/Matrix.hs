@@ -549,13 +549,14 @@ spec = describe "Terrain matrices" $ do
         other → expectationFailure (show fault <> " was not an expected failure: " <> take 80 (show other))
     -- each endpoint declares the storage codes the service can settle it with, and only those
     let storage = filter (`notElem` take 7 terrainCodes) . terrainCodesFor
-    map (\e → (e, storage e)) ["terrain_open", "terrain_attach", "terrain_cell", "terrain_column", "terrain_surface", "terrain_remove", "terrain_status", "terrain_grow_storage", "terrain_retry_storage"]
+    map (\e → (e, storage e)) ["terrain_open", "terrain_attach", "terrain_cell", "terrain_column", "terrain_surface", "terrain_remove", "terrain_narrow", "terrain_status", "terrain_grow_storage", "terrain_retry_storage"]
       `shouldBe` [ ("terrain_open", ["source_complexity", "storage_unsupported", "reservation_failed", "storage_io"])
                  , ("terrain_attach", [])
                  , ("terrain_cell", ["storage_io", "storage_integrity"])
                  , ("terrain_column", ["storage_io", "storage_integrity"])
                  , ("terrain_surface", ["storage_io", "storage_integrity"])
                  , ("terrain_remove", ["storage_full", "storage_io", "storage_integrity"])
+                 , ("terrain_narrow", ["storage_full", "storage_io", "storage_integrity"])
                  , ("terrain_status", [])
                  , ("terrain_grow_storage", ["storage_unsupported", "reservation_failed", "storage_io", "storage_size_not_increased"])
                  , ("terrain_retry_storage", ["storage_io"])

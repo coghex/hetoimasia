@@ -1,6 +1,6 @@
 {-# LANGUAGE OverloadedStrings #-}
 
--- | @api.terrain.open@, @attach@, @cell@, @column@, @surface@, @remove@, @status@, @grow_storage@, @retry_storage@, @region@
+-- | @api.terrain.open@, @attach@, @cell@, @column@, @surface@, @remove@, @narrow@, @status@, @grow_storage@, @retry_storage@, @region@
 -- and @release@: the terrain calls of the M1 facade (TRA-5, TRA-23), bound over the terrain operations a composition injects
 -- ('TerrainServices').
 --
@@ -22,7 +22,9 @@
 -- sparse list, a metatable, a cycle, a function, a value of the wrong type or of the float subtype, an invalid UTF-8 string, an
 -- arena name that is empty or over 128 characters, a material identifier that is empty or over 64 bytes, a cell coordinate outside
 -- @[-2^62, 2^62 - 1]@, a lower interval endpoint outside it, an upper endpoint above @2^62@, a shape or a corner mask outside @0..15@,
--- a layer or patch value that supplies both a @shape@ and a @corner_mask@ or neither, a @corner_mask@ without a @material@, an air patch
+-- a layer or patch value that supplies both a @shape@ and a @corner_mask@ or neither, a narrowing's observed solid that does the same or
+-- whose @shape@ is not @0@ or whose @corner_mask@ is not @1..15@, a narrowing's target mask outside @0..15@, equal to the observed corners
+-- or setting a corner they do not (side @0@ counts as all four), a @corner_mask@ without a @material@, an air patch
 -- value that carries a @material@, @shape@ or @corner_mask@, an open's
 -- options that are not @nil@ or a record of at most @storage_bytes@, an allowance (@storage_bytes@, @grow_storage@'s @new_bytes@)
 -- below 64 MiB or not a whole number of MiB, and a copy over the bounds of 'argumentLimits'. What is left to the terrain validator, and is the expected @definition@ failure when it
@@ -43,6 +45,7 @@ module Hetoimasia.LuaEngine.Facade.Terrain
   ) where
 
 import qualified Data.ByteString as ByteString
+import Data.Bits (complement, (.&.))
 import Data.Int (Int64)
 import Data.Text (Text)
 import qualified Data.Text as Text
@@ -77,6 +80,7 @@ terrainHandleTypes facade =
       , terrainColumnRequestType
       , terrainSurfaceRequestType
       , terrainRemoveRequestType
+      , terrainNarrowRequestType
       , terrainStatusRequestType
       , terrainGrowRequestType
       , terrainRetryRequestType
@@ -122,6 +126,11 @@ regionSchema = SRecord [("x", SInteger), ("y", SInteger), ("z", SInteger)]
 cellSchema = SRecord [("x", SInteger), ("y", SInteger), ("z", SInteger)]
 columnSchema = SRecord [("x", SInteger), ("y", SInteger), ("z_min", SInteger), ("z_max", SInteger)]
 surfaceSchema = SRecord [("x", SInteger), ("y", SInteger)]
+
+-- | The solid a narrowing's caller observed: its material and exactly one of the two discriminators. A cell read's value carries more
+-- fields (@revision@, @air@) and is refused like any record with a field its schema lacks.
+expectedSchema ∷ Schema
+expectedSchema = SRecord [("material", SText), ("shape", SOptional SInteger), ("corner_mask", SOptional SInteger)]
 
 -- The decode -------------------------------------------------------------------------------------------
 
@@ -284,6 +293,32 @@ decodeCell = \case
     Right (TerrainCell x y z)
   _ → Left "a cell must be a table with x, y and z"
 
+-- | A narrowing's observed solid and its target mask. The solid is side @0@ or a corner mask @1..15@ of a material; the target is
+-- @0..15@ and a strict subset of the observed high corners, side @0@ standing for all four. Every failure is a permanent fact of the
+-- call, decided before any service is asked.
+decodeNarrowing ∷ Value → Value → Either Text (TerrainExpected, Int64)
+decodeNarrowing expected target = do
+  (observed, corners) ← case expected of
+    VRecord fields → do
+      material ← requiredField "material" fields >>= materialId "the observed material"
+      case (optionalField "shape" fields, optionalField "corner_mask" fields) of
+        (Just _, Just _) → Left "the observed solid supplies both a shape and a corner_mask: a solid names one family"
+        (Just found, Nothing) → do
+          side ← integer "the observed shape" found
+          if side == 0 then Right (TerrainExpected material (ShapeSide 0), 15) else Left "the observed shape must be 0: only a full side solid can be narrowed"
+        (Nothing, Just found) → do
+          mask ← integer "the observed corner_mask" found
+          if mask >= 1 && mask <= 15 then Right (TerrainExpected material (ShapeCorner mask), mask) else Left "the observed corner_mask must be 1 .. 15"
+        (Nothing, Nothing) → Left "the observed solid needs a shape or a corner_mask"
+    _ → Left "the observed solid must be a table with a material and a shape or a corner_mask"
+  wanted ← cornerMask "the target mask" target
+  if wanted .&. complement corners /= 0
+    then Left "the target mask sets a corner the observed solid does not have"
+    else
+      if wanted == corners
+        then Left "the target mask equals the observed corners: a narrowing clears at least one"
+        else Right (observed, wanted)
+
 -- | A column request: the column and a valid half-open range of levels.
 decodeColumn ∷ Value → Either Text TerrainColumnAsk
 decodeColumn = \case
@@ -345,6 +380,8 @@ terrainBindings facade services =
       asynchronousNativeRequestIn "terrain_surface" [arena, surfaceSchema] (m1StartSchemas terrainSurfaceRequestType) surfaceAct
   , withArgumentCheck removeCheck $
       asynchronousNativeRequestIn "terrain_remove" [arena, cellSchema, SOptional (SCapability terrainPickType)] (m1StartSchemas terrainRemoveRequestType) removeAct
+  , withArgumentCheck narrowCheck $
+      asynchronousNativeRequestIn "terrain_narrow" [arena, cellSchema, expectedSchema, SInteger, SOptional (SCapability terrainPickType)] (m1StartSchemas terrainNarrowRequestType) narrowAct
   , withArgumentCheck statusCheck $
       asynchronousNativeRequestIn "terrain_status" [arena] (m1StartSchemas terrainStatusRequestType) statusAct
   , withArgumentCheck growCheck $
@@ -470,6 +507,20 @@ terrainBindings facade services =
       _ → Left "an arena, a cell and an optional pick are required"
     removeCheck = checked "a terrain removal" removeTarget $ \caller (key, cell, pick) → tsRemoveCheck services (identityOf caller) key cell pick
     removeAct = starting "a terrain removal" terrainRemoveRequestType removeTarget $ \caller (key, cell, pick) → tsRemoveStart services (identityOf caller) key cell pick
+
+    -- narrow ---------------------------------------------------------------------------------------------
+    narrowTarget = \case
+      [VCapability handle, cell, expected, target, pick] → do
+        found ← decodeCell cell
+        (observed, wanted) ← decodeNarrowing expected target
+        authority ← case pick of
+          VNil → Right Nothing
+          VCapability token → Right (Just (capabilityKey token))
+          _ → Left "the pick must be a pick authority"
+        Right (capabilityKey handle, found, observed, wanted, authority)
+      _ → Left "an arena, a cell, the observed solid, a target mask and an optional pick are required"
+    narrowCheck = checked "a terrain narrowing" narrowTarget $ \caller (key, cell, observed, wanted, pick) → tsNarrowCheck services (identityOf caller) key cell observed wanted pick
+    narrowAct = starting "a terrain narrowing" terrainNarrowRequestType narrowTarget $ \caller (key, cell, observed, wanted, pick) → tsNarrowStart services (identityOf caller) key cell observed wanted pick
 
     -- status, grow_storage and retry_storage ------------------------------------------------------------------
     arenaTarget = \case
