@@ -18,8 +18,11 @@ import Hetoimasia.Terrain.Residency (ArenaId (..), LimitsSpec (..), Revision (..
 import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Runtime.Receipt
 import Hetoimasia.Terrain.Runtime.Settlement
+import Hetoimasia.Terrain.Runtime.Storage.Internal.Native (NativeOp (..))
+import Hetoimasia.Terrain.Runtime.Storage.Internal.Types (Errno (..))
 import Test.Hspec
 import Test.TerrainRuntime.Fixtures
+import qualified Test.TerrainRuntime.Storage.Harness as H
 
 type At = (Integer, Integer, Integer)
 
@@ -37,6 +40,10 @@ op n = fromMaybe (error "not an operation identity") (mkOperationId n)
 -- | A request of the arena's first incarnation, its entries in the order given.
 requestOf ∷ Integer → [ReceiptEntry] → ReceiptRequest
 requestOf revision entries = either (error . show) id (mkReceiptRequest (ArenaId 0) (Revision (fromInteger revision)) entries)
+
+-- | A solid of a material no arena of these tests holds, well formed all the same.
+unknownSolid ∷ Cell
+unknownSolid = Solid (either (error . show) id (mkMaterialId "granite")) (either (error . show) id (mkShapeId 0))
 
 -- | The entry that removes the cell the caller observed.
 removing ∷ At → Cell → ReceiptEntry
@@ -101,6 +108,10 @@ spec = describe "An arena's edit receipts" $ do
       let forward = [removing solidAt solid, holding airAt Air]
           asked = requestOf 0 forward
       removed svc lease 1 asked >>= (`shouldBe` Right firstRemoval)
+      -- the held identity is checked before anything that reads the request's cells: a changed observed material the arena does not hold is a
+      -- well-formed mismatch, a conflict, not invalid input; the original slot survives it
+      removed svc lease 1 (requestOf 0 [ReceiptEntry (tileOf solidAt) unknownSolid Air, holding airAt Air]) >>= (`shouldBe` Left (Failed IdentityConflict))
+      removed svc lease 1 asked >>= (`shouldBe` Right firstRemoval)
       removed svc lease 1 (requestOf 0 (reverse forward)) >>= (`shouldBe` Right firstRemoval)
       let differently =
             [ requestOf 1 forward
@@ -150,7 +161,7 @@ spec = describe "An arena's edit receipts" $ do
       -- the second contender is refused, retryable; a different request under the identity conflicts, even unsettled
       receiptedRemoveAt svc lease (op 1) asked  <&> refusedWith >>= (`shouldBe` Just (RefusedBusy BusyReceipts))
       -- (a conflict is an ordinary request: the owner settles it, so it is awaited once the owner is released)
-      conflicts ← forM [requestOf 0 [removing solidAt solid, holding airAt Air], requestOf 0 [ReceiptEntry (tileOf solidAt) solid solid]] $ \other →
+      conflicts ← forM [requestOf 0 [removing solidAt solid, holding airAt Air], requestOf 0 [ReceiptEntry (tileOf solidAt) solid solid], requestOf 0 [ReceiptEntry (tileOf solidAt) unknownSolid Air]] $ \other →
         okOf (receiptedRemoveAt svc lease (op 1) other)
       -- acknowledging an unsettled reservation frees nothing, and the request still commits with its receipt
       acknowledgeReceipt svc lease (op 1) >>= (`shouldBe` Right NotSettled)
@@ -645,3 +656,25 @@ spec = describe "An arena's edit receipts" $ do
         readTVarIO settled >>= (`shouldBe` [delivered])
         retire svc request
         settleChecks svc
+
+  it "settles an overtaken edit stale without reaching storage: a writer that fails pauses nothing, and only that edit is stale" $ do
+    storage ← H.newProbe
+    withServiceSeam quiet defaultConfig alwaysAdmitting noProbe (H.seamFor storage) $ \svc → do
+      (_, lease) ← openMain svc "main"
+      solid ← cellNow svc lease solidAt
+      host ← newHost False
+      -- admitted at the current revision, staged, and withheld by its host
+      overtaken ← okOf (receiptedRemoveWith svc (hostEndpoint svc Nothing host) lease (op 1) (requestOf 0 [removing solidAt solid]))
+      waitFor (readTVar (hostReady host) >>= check . (>= 1))
+      -- another edit overtakes it: its target is still solid, so it would change the cell if the revision were right
+      void (removeCell' svc lease (tile 0 0 6))
+      -- from here the storage writer fails: an edit that reached it would pause the arena and settle with the failure
+      H.addRule storage 1 (\case OpWriteAt {} → True; _ → False) (H.FailWith (Errno 5))
+      waitFor (stagedEditEffect svc overtaken >>= check . (== Just StagedStale))
+      grant host
+      waitFor (readTVar (hostSettled host) >>= check . not . null)
+      settledOf host >>= (`shouldBe` [Failed StaleView])
+      arenaStatus svc lease >>= expectRight >>= \st → statusStorage st `shouldBe` StorageReady
+      cellNow svc lease solidAt >>= (`shouldBe` solid)
+      slots svc lease >>= (`shouldBe` Just (0, 0))
+      void (okOf (receiptedRemoveAt svc lease (op 9) (requestOf 1 [removing airAt Air])) >>= await svc)

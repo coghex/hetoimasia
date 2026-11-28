@@ -1222,8 +1222,8 @@ commitWaits st open rid req sg
       -- a regional snapshot settles with the version it read, whatever has committed since
       (CRegions {}, StagedAnswer _) → False
       -- a removal that changes content takes the slot; one of air commits here
-      (CRemove {}, StagedEdit prepared) → preparedChanged prepared || not fresh
-      (CNarrow {}, StagedEdit prepared) → preparedChanged prepared || not fresh
+      (CRemove {}, StagedEdit _) → stagedEditEffectOf st req sg == Just EditAdvances || not fresh
+      (CNarrow {}, StagedEdit _) → stagedEditEffectOf st req sg == Just EditAdvances || not fresh
       (_, StagedAnswer _) → not fresh
       (CRetry, StagedRetry _) → not fresh
       -- a growth or a release takes the slot
@@ -1248,14 +1248,16 @@ commitStaged svc st rid req sg = case (reqCmd req, stagedWork sg) of
     modifySt svc (\s → s {stateRequests = Map.insert rid req {reqPhase = Done, reqModel = False} (stateRequests s)})
     settleAnswer answer
     pure (CommitDone Nothing Nothing)
-  (cmd@(CRemove {}), StagedEdit prepared)
-    | not (preparedChanged prepared) → withFresh $ \aid arena → case editEffect cmd prepared aid arena of
-        EditStale → settleFailure StaleView
-        _ → commitAir aid arena
-    | otherwise → pure CommitWaiting
-  -- a narrowing whose observed cell is not the cell now: stale at the revision it finds, whatever its precondition says
-  (CNarrow {}, StagedEdit prepared)
-    | not (preparedChanged prepared) → withFresh $ \_ _ → settleFailure StaleView
+  -- AN EDIT IS DISPATCHED ON ITS EFFECT, the same 'editEffect' the staged-effect query answers: one that advances the revision takes the
+  -- slot (the storage writer); one the commit will settle stale (its precondition is past, or a narrowing's observed cell is not the
+  -- cell now) settles here, in the host-granted arbitration, and never reaches storage; one that changes nothing commits unchanged
+  (cmd@(CRemove {}), StagedEdit prepared) → withFresh $ \aid arena → case editEffect cmd prepared aid arena of
+    EditAdvances → pure CommitWaiting
+    EditStale → settleFailure StaleView
+    EditUnchanged → commitAir aid arena
+  (cmd@(CNarrow {}), StagedEdit prepared) → withFresh $ \aid arena → case editEffect cmd prepared aid arena of
+    EditAdvances → pure CommitWaiting
+    _ → settleFailure StaleView
   -- THE SETTLEMENT OF A REGIONAL SNAPSHOT: in this one transaction the result becomes the service's
   -- untaken result and its charge shrinks from the admission's reservation to the exact footprint of the
   -- copied value (never less), which it keeps until its release

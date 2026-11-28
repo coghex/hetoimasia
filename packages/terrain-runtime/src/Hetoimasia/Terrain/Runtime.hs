@@ -951,12 +951,11 @@ stagedEditEffect svc (Request tag rid)
       st <- readSt svc
       pure $ case Map.lookup rid (stateRequests st) of
         Just req
-          | StagedPhase sg <- reqPhase req, StagedEdit prepared <- stagedWork sg →
-              let current = reqArena req >>= \aid → (,) aid <$> Map.lookup aid (stateArenas st)
-               in Just $ case maybe (if preparedChanged prepared then EditAdvances else EditUnchanged) (\(aid, arena) → editEffect (reqCmd req) prepared aid arena) current of
-                    EditAdvances → StagedAdvances
-                    EditUnchanged → StagedUnchanged
-                    EditStale → StagedStale
+          | StagedPhase sg <- reqPhase req, Just effect <- stagedEditEffectOf st req sg →
+              Just $ case effect of
+                EditAdvances → StagedAdvances
+                EditUnchanged → StagedUnchanged
+                EditStale → StagedStale
           | StagedPhase sg <- reqPhase req, StagedFixed <- stagedWork sg →
               Just $ case reqCmd req of
                 CFixed (Left _) → StagedStale

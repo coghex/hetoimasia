@@ -112,7 +112,6 @@ import Hetoimasia.Terrain.Runtime.Backed.Txn (Done (..), Io (..), Progress (..))
 import qualified Hetoimasia.Terrain.Runtime.Backed.Txn as Txn
 import qualified Hetoimasia.Terrain.Runtime.Backed.WriteProbe as WriteProbe
 import Hetoimasia.Terrain.Palette (Palette, PaletteError, emptyPalette, internSourceMaterials)
-import Hetoimasia.Terrain.Runtime.Internal.Content (Prepared (..))
 import Hetoimasia.Terrain.Runtime.Internal.Core
 import Hetoimasia.Terrain.Shape (CornerMask)
 import Hetoimasia.Terrain.Runtime.Internal.Types hiding (OwnerPhase (..))
@@ -898,8 +897,9 @@ contenders st = do
       (cmd, StagedPhase sg, Just (aid, arena))
         | Just (tile, narrowing) ← editTarget cmd
         , Map.lookup aid firstPending `elem` [Nothing, Just rid]
-        , StagedEdit prepared ← stagedWork sg
-        , preparedChanged prepared
+        -- only an edit whose effect is to advance the revision contends for the writer: one the commit will settle stale (its precondition
+        -- is past) or unchanged never reaches storage, so no storage failure can reach it
+        , stagedEditEffectOf st req sg == Just EditAdvances
         , stagedRevision sg == arenaRevision arena
         , null (conditions (arenaStore arena))
         , not (needsMaintenance aid) → do

@@ -51,6 +51,7 @@ module Hetoimasia.Terrain.Runtime.Internal.Core
   , EditEffect (..)
   , preconditionStale
   , editEffect
+  , stagedEditEffectOf
   , isDone
   , editTarget
 
@@ -137,7 +138,7 @@ import Hetoimasia.Terrain.Runtime.Store.Internal.Admission (Admission, Grant)
 import qualified Hetoimasia.Terrain.Residency as R
 import Hetoimasia.Terrain.Residency (ArenaId (..), HoldId (..), RegionDemand, RequestId (..), Revision (..), ViewId (..))
 import Hetoimasia.Terrain.Runtime.Internal.Content
-import Hetoimasia.Terrain.Runtime.Internal.Receipts (Claim (..), Standing (..), acknowledgeSlot, emptyReceiptTable, packRequest, releaseSlot, reserveSlot, standing)
+import Hetoimasia.Terrain.Runtime.Internal.Receipts (Claim (..), Standing (..), acknowledgeSlot, emptyReceiptTable, packRequest, releaseSlot, reserveSlot, standingOf)
 import Hetoimasia.Terrain.Runtime.Receipt (Acknowledgment (..), EditReceipt (..), OperationId, ReceiptEntry (..), ReceiptRequest, receiptTableBytes, requestEntries, requestIncarnation, requestRevision)
 import Hetoimasia.Terrain.Runtime.Internal.Snapshot
 import Hetoimasia.Terrain.Resident (ResidentStats (..), columnIndexBytes, discardRegion, residentStats)
@@ -519,6 +520,16 @@ editEffect cmd prepared aid arena
       CNarrow _ _ _ p → p
       _ → Nothing
 
+-- | The effect of the edit a request has staged, on the arena as it stands: what the commit will do with it. Nothing when it has staged no
+-- edit (or its arena is gone). The owner's dispatch of every staged edit and the staged-effect query both read it here.
+stagedEditEffectOf ∷ St → Req → Staged → Maybe EditEffect
+stagedEditEffectOf st req sg = case stagedWork sg of
+  StagedEdit prepared → do
+    aid ← stagedArena sg
+    arena ← Map.lookup aid (stateArenas st)
+    Just (editEffect (reqCmd req) prepared aid arena)
+  _ → Nothing
+
 -- | The cell a whole-cell removal or a narrowing edits, and the corners the narrowing keeps ('Nothing' for a removal).
 editTarget ∷ Cmd → Maybe (TileCoord, Maybe CornerMask)
 editTarget = \case
@@ -810,12 +821,13 @@ decide svc st rid = \case
   -- a committed receipt, an identity conflict) is an ordinary request with a fixed outcome, settled in the owner's arbitration.
   SubReceipted lease op asked → case liveArena lease of
     Left short → pure (Left short)
-    -- the table decides first, on the request as the slot would hold it: a held identity answers by its own rules (a replay, a
-    -- conflict, an in-flight refusal) whatever this entry could remove; only a fresh identity must also be a request the
-    -- stand-in removal can carry out
-    Right (lid, ls, aid, arena) → case packRequest (arenaPalette arena) asked of
-      Left _ → pure (Left (ShortRefused (RefusedInvalid "a request names a cell of a material the arena does not hold")))
-      Right packed → case standing op packed (arenaReceipts arena) of
+    -- THE HELD IDENTITY IS CHECKED FIRST, before anything that inspects the request's cells: a held identity answers by its own rules (a
+    -- replay, a conflict, an in-flight refusal) whatever this entry could remove, and a request that cannot be packed (a material the arena
+    -- does not hold, a cell with no packed form) is a different request than any held one, so it conflicts rather than being refused as
+    -- invalid. Only a free identity must also be a request the arena can hold and the stand-in removal can carry out.
+    Right (lid, ls, aid, arena) → case standingOf op (packRequest (arenaPalette arena) asked) (arenaReceipts arena) of
+      Nothing → pure (Left (ShortRefused (RefusedInvalid "a request names a cell of a material the arena does not hold")))
+      Just held → case held of
         -- A REPLAY OR A CONFLICT IS AN ORDINARY REQUEST whose outcome the table fixed at admission: it takes a command slot and a record as
         -- any request does, and settles through the owner's arbitration, with its host's eligibility, delivery and defect handling
         Replay receipt → fixed lid ls aid (Right (ARemoved (RemoveAnswer (receiptIncarnation receipt) (receiptRevision receipt) (receiptChanged receipt))))

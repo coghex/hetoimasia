@@ -12,6 +12,7 @@ module Hetoimasia.Terrain.Runtime.Internal.Receipts
   , Claim (..)
   , Standing (..)
   , standing
+  , standingOf
   , reserveSlot
   , settleSlot
   , releaseSlot
@@ -89,6 +90,16 @@ data Standing
     InFlight
   | -- | The identity is held for a different request, settled or not.
     Conflict
+
+-- | The same for a request that may not pack (a cell of a material the arena does not hold, or with no packed form). The held identity is
+-- checked first, on the request as the caller gave it: a request that cannot be packed can never equal a held one, so for a held identity
+-- it is a different request, a 'Conflict', and no packing failure preempts that. Only a free identity with a request that cannot be packed
+-- is invalid input ('Nothing'): nothing is held to compare it with, and nothing could be reserved for it.
+standingOf ∷ OperationId → Either PaletteError PackedRequest → ReceiptTable → Maybe Standing
+standingOf op packed table@(ReceiptTable slots) = case (Map.member op slots, packed) of
+  (True, Left _) → Just Conflict
+  (_, Right request) → Just (standing op request table)
+  (False, Left _) → Nothing
 
 standing ∷ OperationId → PackedRequest → ReceiptTable → Standing
 standing op request (ReceiptTable slots) = case Map.lookup op slots of
