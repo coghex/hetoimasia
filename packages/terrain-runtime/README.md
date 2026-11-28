@@ -98,9 +98,10 @@ TRA-5 (#641) at the manager's authorization under the owner's 2026-11-09 decisio
 * `stagedEditEffect service request` answers what the edit the request has **staged** will do at its commit: `StagedAdvances` (a removal
   of a cell, or a narrowing that wins: the arena's revision advances by one), `StagedUnchanged` (a removal of air, which commits as
   unchanged at the revision it finds), `StagedStale` (a narrowing whose observed cell is not the cell now: it settles `stale_view` at the
-  revision it finds, which carries none), and `Nothing` for any request that has staged no edit (a read, an open or an attach, one not yet
-  staged, one settled, or another service's). `stagedRemovalChanges` is its coarse view: `Just True` for `StagedAdvances`, `Just False` for
-  the other two. A host's eligibility callback uses it to decide, before the commit, whether an edit needs a revision the host cannot
+  revision it finds, which carries none), `StagedReplay` (a receipted request answered by a retained receipt: it advances nothing) and
+  `StagedConflict` (an operation identity held for another request: it settles `IdentityConflict`, which carries no revision), and
+  `Nothing` for any request that has staged no edit (a read, an open or an attach, one not yet staged, one settled, or another service's). `stagedRemovalChanges` is its coarse view: `Just True` for `StagedAdvances`, `Just False` for
+  the others. A host's eligibility callback uses it to decide, before the commit, whether an edit needs a revision the host cannot
   publish, so that an edit that settles at the revision it finds, a failure included, is not withheld for one.
 * `serviceAdmitting service` answers whether the service is running and its parent session open. A host asks it where a permanent
   refusal is decided, before it reserves anything of its own. It is a precheck only: every admission asks the same question again,
