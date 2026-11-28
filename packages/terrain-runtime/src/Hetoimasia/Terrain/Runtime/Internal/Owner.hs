@@ -538,6 +538,7 @@ pickRequestWork svc st adm open holdReads = do
       COpen {} → not (Map.member rid (stateOpens st))
       CAttach {} → True
       CAttachFrom {} → True
+      CFixed {} → True
       CGrow {} → True
       -- a retry with its probe in flight is started work; one that must probe starts it as any read does
       CRetry → not (Map.member (GatherRequest rid) (stateGathers st)) && case reqArena req >>= \aid → (,) aid <$> Map.lookup aid (stateArenas st) of
@@ -550,6 +551,7 @@ pickRequestWork svc st adm open holdReads = do
       COpen {} → True
       CAttach {} → True
       CAttachFrom {} → True
+      CFixed {} → True
       CGrow {} → True
       CRetry → True
       CRegions {} → True
@@ -1038,6 +1040,8 @@ prepareReq svc rid = do
     COpen _ source _ store → not (Map.member rid (stateOpens st)) <$ atomically (beginOpen svc rid source store)
     CAttach {} → stage svc rid Nothing (Revision 0) StagedControl
     CAttachFrom {} → stage svc rid Nothing (Revision 0) StagedControl
+    -- an outcome fixed at admission needs no read: it is staged at once, tied to no revision, and decided in the arbitration
+    CFixed {} → stage svc rid Nothing (Revision 0) StagedFixed
     CGrow bytes → withArena req $ \(aid, arena) →
       -- the store's pure proposal against the allowance as it is now: equal is an idempotent success,
       -- smaller is storage_size_not_increased, larger takes the slot when the host is eligible
@@ -1214,6 +1218,7 @@ commitWaits st open rid req sg
         | otherwise → maybe True (\(aid, _, _, _, _) → not (openOrderAllows st aid)) (openReady st rid)
       (CAttach {}, StagedControl) → False
       (CAttachFrom {}, StagedControl) → False
+      (CFixed {}, StagedFixed) → False
       -- a regional snapshot settles with the version it read, whatever has committed since
       (CRegions {}, StagedAnswer _) → False
       -- a removal that changes content takes the slot; one of air commits here
@@ -1236,6 +1241,13 @@ commitStaged svc st rid req sg = case (reqCmd req, stagedWork sg) of
   (COpen name source cid _, StagedOpen prepared) → commitOpen name source cid prepared
   (CAttach name cid, StagedControl) → commitAttach name cid
   (CAttachFrom source cid, StagedControl) → commitAttachFrom source cid
+  -- A FIXED OUTCOME settles here, in the arbitration, as every request does: a failure ends the request, and a receipt is kept as an
+  -- untaken result until its holder takes it (nothing was changed, so there is no record in the model to give back)
+  (CFixed (Left failure), StagedFixed) → settleFailure failure
+  (CFixed (Right answer), StagedFixed) → do
+    modifySt svc (\s → s {stateRequests = Map.insert rid req {reqPhase = Done, reqModel = False} (stateRequests s)})
+    settleAnswer answer
+    pure (CommitDone Nothing Nothing)
   (CRemove _ precondition, StagedEdit prepared)
     | not (preparedChanged prepared) → withFresh $ \aid arena → commitAir aid arena precondition
     | otherwise → pure CommitWaiting

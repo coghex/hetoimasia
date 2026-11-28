@@ -149,14 +149,16 @@ spec = describe "An arena's edit receipts" $ do
       slots svc lease >>= (`shouldBe` Just (1, 1))
       -- the second contender is refused, retryable; a different request under the identity conflicts, even unsettled
       receiptedRemoveAt svc lease (op 1) asked  <&> refusedWith >>= (`shouldBe` Just (RefusedBusy BusyReceipts))
-      removed svc lease 1 (requestOf 0 [removing solidAt solid, holding airAt Air]) >>= (`shouldBe` Left (Failed IdentityConflict))
-      removed svc lease 1 (requestOf 0 [ReceiptEntry (tileOf solidAt) solid solid]) >>= (`shouldBe` Left (Failed IdentityConflict))
+      -- (a conflict is an ordinary request: the owner settles it, so it is awaited once the owner is released)
+      conflicts ← forM [requestOf 0 [removing solidAt solid, holding airAt Air], requestOf 0 [ReceiptEntry (tileOf solidAt) solid solid]] $ \other →
+        okOf (receiptedRemoveAt svc lease (op 1) other)
       -- acknowledging an unsettled reservation frees nothing, and the request still commits with its receipt
       acknowledgeReceipt svc lease (op 1) >>= (`shouldBe` Right NotSettled)
       slots svc lease >>= (`shouldBe` Just (1, 1))
       disarmGate gate
       openGate gate
       await svc first >>= (`shouldBe` Right firstRemoval)
+      forM_ conflicts $ \conflict → await svc conflict >>= (`shouldBe` Left (Failed IdentityConflict))
       slots svc lease >>= (`shouldBe` Just (1, 0))
       removed svc lease 1 asked >>= (`shouldBe` Right firstRemoval)
       revisionOf svc lease >>= (`shouldBe` Revision 1)
@@ -459,19 +461,70 @@ spec = describe "An arena's edit receipts" $ do
         -- the lease's release cancelled the request in the grant's own transaction, and nothing was committed after it
         waitFor (backedAtRestSTM svc >>= check)
         readTVarIO settled >>= (`shouldBe` [Cancelled])
-        retire svc handle
+        -- nothing was recreated for the holder to take: the cancelled request is gone, not retired away after the fact
+        atomically (takeSTM svc handle) >>= (`shouldBe` TakeReleased)
         inspectDefects svc >>= (`shouldBe` [])
         settleChecks svc
 
-  it "records a provider defect, and lets nothing escape, when the callback that settles a replay throws" $
+  it "holds a replay until its host is eligible and delivers the original receipt once when it is granted" $
     withService defaultConfig $ \svc → do
       (_, lease) ← openMain svc "main"
       solid ← cellNow svc lease solidAt
       let asked = requestOf 0 [removing solidAt solid]
       removed svc lease 1 asked >>= (`shouldBe` Right firstRemoval)
-      let throwing = Endpoint {endpointReady = pure (), endpointEligible = pure True, endpointSettle = \_ → throwSTM (ErrorCall "the host's settlement failed"), endpointPrepare = Nothing}
-      replayed ← okOf (receiptedRemoveWith svc throwing lease (op 1) asked)
-      inspectDefects svc >>= (`shouldSatisfy` \found → case found of ProviderDefect _ : _ → True; _ → False)
-      -- the result stays for its holder, who takes it once
+      host ← newHost False
+      replayed ← okOf (receiptedRemoveWith svc (hostEndpoint svc Nothing host) lease (op 1) asked)
+      -- staged and ready, but not delivered: the host has not granted it, so it is still pending and cancellation wins
+      waitFor (readTVar (hostReady host) >>= check . (>= 1))
+      settledOf host >>= (`shouldBe` [])
+      grant host
+      waitFor (readTVar (hostSettled host) >>= check . not . null)
+      settledOf host >>= (`shouldBe` [Succeeded (ARemoved firstRemoval)])
       atomically (takeSTM svc replayed) >>= (`shouldBe` Taken)
+      settledOf host >>= (`shouldBe` [Succeeded (ARemoved firstRemoval)])
       slots svc lease >>= (`shouldBe` Just (1, 0))
+      settleChecks svc
+
+  it "withdraws a replay that was cancelled before its host granted it, and keeps the receipt" $
+    withService defaultConfig $ \svc → do
+      (_, lease) ← openMain svc "main"
+      solid ← cellNow svc lease solidAt
+      let asked = requestOf 0 [removing solidAt solid]
+      removed svc lease 1 asked >>= (`shouldBe` Right firstRemoval)
+      host ← newHost False
+      replayed ← okOf (receiptedRemoveWith svc (hostEndpoint svc Nothing host) lease (op 1) asked)
+      cancel svc replayed >>= (`shouldBe` CancelWon)
+      settledOf host >>= (`shouldBe` [Cancelled])
+      atomically (takeSTM svc replayed) >>= (`shouldBe` TakeReleased)
+      slots svc lease >>= (`shouldBe` Just (1, 0))
+      settleChecks svc
+
+  -- a host whose settlement callback throws is a provider defect wherever the service settles for it: the owner ends, the request is released
+  -- without a second call into the host, and the failed delivery leaves nothing to take
+  forM_ [("a replay", False), ("an identity conflict", True)] $ \(label, conflicting) →
+    it ("ends the owner and leaves nothing to take when the callback that settles " <> label <> " throws") $
+      withService defaultConfig $ \svc → do
+        (_, lease) ← openMain svc "main"
+        solid ← cellNow svc lease solidAt
+        let asked = requestOf 0 [removing solidAt solid]
+        removed svc lease 1 asked >>= (`shouldBe` Right firstRemoval)
+        settled ← newTVarIO []
+        let throwing =
+              Endpoint
+                { endpointReady = pure ()
+                , endpointEligible = pure True
+                , endpointSettle = \s → case s of
+                    Succeeded _ → throwSTM (ErrorCall "the host's settlement failed")
+                    Failed IdentityConflict → throwSTM (ErrorCall "the host's settlement failed")
+                    other → modifyTVar' settled (other :)
+                , endpointPrepare = Nothing
+                }
+            again = if conflicting then requestOf 0 [removing solidAt solid, holding airAt Air] else asked
+        handle ← okOf (receiptedRemoveWith svc throwing lease (op 1) again)
+        awaitOwnerStopped svc
+        inspectDefects svc >>= \d → d `shouldSatisfy` \found → case found of ProviderDefect _ : _ → True; _ → False
+        -- the callback was made once and failed: the request ended without a second call into the host, and the failed delivery left no
+        -- result to take
+        readTVarIO settled >>= (`shouldBe` [])
+        atomically (takeSTM svc handle) >>= (`shouldBe` TakeReleased)
+        inspectInvariants svc >>= (`shouldBe` [])

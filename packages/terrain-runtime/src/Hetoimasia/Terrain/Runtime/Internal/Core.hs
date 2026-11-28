@@ -334,8 +334,6 @@ pausedFault arena = case [record | (condition, record) ← Map.toDescList (arena
 data Short
   = ShortRefused !Refused
   | ShortFailed !Failure
-  | -- | A retained receipt answers the request at once: it is settled with the original answer, and nothing is admitted.
-    ShortReplayed !Answer !Insertion
 
 -- | The position a request removes, decided by the request alone so that a request and its reversal remove the same cell: the one
 -- entry that asks for a change, which must ask for air, with every other entry held (asking for the cell it observed); a request
@@ -411,6 +409,7 @@ commandRanges limits source surfaceWindow = \case
   CAttachFrom {} → []
   CGrow {} → []
   CRetry → []
+  CFixed {} → []
 
 -- | The most runs a read of these ranges keeps, by its kind: what its ranges can hold ('rangeKeep'), so
 -- the cap never cuts a read short. A cell one, a removal three (its level and the two beside it), a column
@@ -533,7 +532,7 @@ retainedRecords = countReqs (\req → not (isDone req && reqModel req))
 -- | Command slots the service holds for requests the model has no record of: a
 -- settled result not yet taken, and a pending open or attach.
 slotsHeldHere ∷ St → Int
-slotsHeldHere st = retainedResults st + pendingAcquisitions st + countReqs waitingReadmission st + countReqs (\req → (isCreatorCommand req || isRegionalReq req) && not (isDone req)) st
+slotsHeldHere st = retainedResults st + pendingAcquisitions st + countReqs waitingReadmission st + countReqs (\req → (isCreatorCommand req || isRegionalReq req || isFixedReq req) && not (isDone req)) st
 
 -- | Opens and attaches admitted and not yet settled. A settled one holds no
 -- acquisition: it either made its arena and lease (and left the table) or failed
@@ -600,6 +599,7 @@ limitRows config st =
       | isDone req = if reqModel req then 0 else 1
       | isAcquisition req = 1
       | isCreatorCommand req = 1
+      | isFixedReq req = 1
       | isRegionalReq req = 1
       | waitingReadmission req = 1
       | otherwise = 0
@@ -632,6 +632,7 @@ waitingReadmission req = case (reqCmd req, reqPhase req) of
   (CAttachFrom {}, _) → False
   (CGrow {}, _) → False
   (CRetry, _) → False
+  (CFixed {}, _) → False
   -- a regional snapshot is never admitted again: its slot is counted once, as a pending regional request
   -- ('slotsHeldHere'), from its admission to its settlement
   (CRegions {}, _) → False
@@ -664,22 +665,12 @@ admit svc ep sub =
               modifySt svc (\st → st {stateNextRequest = rid + 1})
               endpointSettle ep (Failed failure)
               pure (Right request)
-            -- A REPLAY IS SETTLED LIKE THE ORIGINAL: the request is a settled result whose holder takes it (or retires it) as it would the
-            -- removal's, charged as any untaken result until then
-            Left (ShortReplayed answer ins) → do
-              st <- readSt svc
-              let req = Req (stateNextSeq st) (insCmd ins) ep (insLease ins) (insClient ins) (insArena ins) Done False [] Nothing
-              writeTVar (serviceState svc) st {stateNextRequest = rid + 1, stateNextSeq = stateNextSeq st + 1, stateRequests = Map.insert (RequestId rid) req (stateRequests st), stateDispatchIdle = False}
-              -- a host callback that throws is a provider defect, as everywhere the service settles a request outside its owner: it is
-              -- recorded and the result stays for its holder, and the failure never escapes into the submitting thread
-              endpointSettle ep (Succeeded answer) `catchSTMRestarting` \(failure ∷ SomeException) →
-                recordDefect svc (ProviderDefect (Text.pack ("settlement callback failed: " <> show failure)))
-              pure (Right request)
             Right ins → do
               -- The model may have moved while deciding: insert into the fresh state.
               st <- readSt svc
-              let claim = case (sub, insArena ins >>= \aid → Map.lookup aid (stateArenas st)) of
-                    (SubReceipted _ op asked, Just arena) → either (const Nothing) (Just . Claim op) (packRequest (arenaPalette arena) asked)
+              -- only the removal of a fresh identity reserves a slot: a replay or a conflict is a request with a fixed outcome
+              let claim = case (sub, insCmd ins, insArena ins >>= \aid → Map.lookup aid (stateArenas st)) of
+                    (SubReceipted _ op asked, CRemove {}, Just arena) → either (const Nothing) (Just . Claim op) (packRequest (arenaPalette arena) asked)
                     _ → Nothing
                   req = Req (stateNextSeq st) (insCmd ins) ep (insLease ins) (insClient ins) (insArena ins) Waiting (insModel ins) (insDemand ins) (fmap (\(Claim op _) → op) claim)
                   names = case insClaim ins of
@@ -788,13 +779,10 @@ decide svc st rid = \case
     Right (lid, ls, aid, arena) → case packRequest (arenaPalette arena) asked of
       Left _ → pure (Left (ShortRefused (RefusedInvalid "a request names a cell of a material the arena does not hold")))
       Right packed → case standing op packed (arenaReceipts arena) of
-        Replay receipt → do
-          refusal ← slotRefusal True
-          pure $ case (refusal, requestEntries asked) of
-            (Just why, _) → Left (busyWhy why)
-            (Nothing, entry : _) → Left (ShortReplayed (ARemoved (RemoveAnswer (receiptIncarnation receipt) (receiptRevision receipt) (receiptChanged receipt))) (Insertion (CRemove (entryTile entry) Nothing) (Just lid) (leaseClient ls) (Just aid) False [] Nothing))
-            (Nothing, []) → Left (ShortFailed (HostFailure "a retained request has no entry"))
-        Conflict → pure (Left (ShortFailed IdentityConflict))
+        -- A REPLAY OR A CONFLICT IS AN ORDINARY REQUEST whose outcome the table fixed at admission: it takes a command slot and a record as
+        -- any request does, and settles through the owner's arbitration, with its host's eligibility, delivery and defect handling
+        Replay receipt → fixed lid ls aid (Right (ARemoved (RemoveAnswer (receiptIncarnation receipt) (receiptRevision receipt) (receiptChanged receipt))))
+        Conflict → fixed lid ls aid (Left IdentityConflict)
         InFlight → pure (Left (ShortRefused (RefusedBusy BusyReceipts)))
         fresh → case removalTarget asked of
           Left why → pure (Left (ShortRefused (RefusedInvalid why)))
@@ -856,6 +844,11 @@ decide svc st rid = \case
       let auth = arenaAuthority arena
           near (Revision n) = toInteger n + toInteger (pendingEdits aid st) + 1 >= toInteger (maxBound ∷ Word64)
        in near (D.authContent auth) || near (D.authKnowledge auth) || near (D.authStore auth)
+    fixed lid ls aid outcome = do
+      refusal ← slotRefusal True
+      pure $ case refusal of
+        Just why → Left (busyWhy why)
+        Nothing → Right (Insertion (CFixed outcome) (Just lid) (leaseClient ls) (Just aid) False [] Nothing)
     -- A WHOLE-CELL REMOVAL OR A NARROWING: any live lease of the arena, creator or attached, may submit one. A stale precondition
     -- settles at once; a paused arena takes no new history: the edit settles at once with the fault its pause recorded
     -- (requirement 8), never left hanging and never repeated after recovery.
@@ -990,6 +983,10 @@ releaseAllOrphansSTM svc = do
 -- its snapshot's exact footprint.
 regionalCharge ∷ RegionalRec → Word64
 regionalCharge rec = fromMaybe (regionalReserved rec) (regionalFootprint rec)
+
+-- | A request whose outcome was fixed at admission (a receipt's replay or conflict): it holds its command slot until it settles.
+isFixedReq ∷ Req → Bool
+isFixedReq req = case reqCmd req of CFixed {} → True; _ → False
 
 -- | A regional snapshot's request.
 isRegionalReq ∷ Req → Bool
@@ -1357,7 +1354,6 @@ setViewDemandSTM svc (View tag vid) lease demands =
     shortRefused refusal = case busyWhy refusal of
       ShortRefused refused → Left refused
       ShortFailed _ → Right ()
-      ShortReplayed _ _ → Right ()
 
 clearViewDemandSTM ∷ Service → View → STM (Either Refused ())
 clearViewDemandSTM svc (View tag vid)
@@ -1425,7 +1421,7 @@ acquireSnapshotSTM svc lease regions =
                 else do
                   outcome <- applyEvent svc (R.AcquireHold (HoldId hid) (leaseArena ls) R.Borrow regions)
                   case outcome of
-                    Left refusal → pure (Left (either id (const RefusedAuthority) (case busyWhy refusal of ShortRefused r → Left r; ShortFailed _ → Right (); ShortReplayed _ _ → Right ())))
+                    Left refusal → pure (Left (either id (const RefusedAuthority) (case busyWhy refusal of ShortRefused r → Left r; ShortFailed _ → Right ())))
                     Right _ → do
                       modifySt svc $ \cur →
                         cur

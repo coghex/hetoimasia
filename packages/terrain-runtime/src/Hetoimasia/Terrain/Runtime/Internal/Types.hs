@@ -694,6 +694,10 @@ data Cmd
     CGrow !Word64
   | -- | The creator's explicit retry of a paused arena.
     CRetry
+  | -- | A request whose outcome was fixed when it was admitted, by what the arena's receipt table held: the receipt of a retained
+    -- operation, or the conflict of an identity held for another request. It reads nothing and changes nothing; it settles through
+    -- the owner's arbitration like every other request, with its host's eligibility and the provider-defect handling of a delivery.
+    CFixed !(Either Failure Answer)
 
 -- | Prepared work, tagged with the incarnation and revision it was built for.
 data Staged = Staged
@@ -756,6 +760,8 @@ data StagedWork
     StagedEdit !Prepared
   | -- | An attach, decided in the arbitration itself.
     StagedControl
+  | -- | A request whose outcome was fixed at its admission ('CFixed'), delivered in the arbitration itself.
+    StagedFixed
   | -- | An open, decided in the arbitration itself, with its source interned into the arena's palette:
     -- computed and evaluated before it was staged, so no transaction interns.
     StagedOpen !(Either PaletteError Palette)
