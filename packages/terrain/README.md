@@ -814,11 +814,12 @@ identity or auxiliary heap index.
 | --- | --- | --- |
 | `KeyRun column lo` | `RecRun hi` | an air run `[lo, hi)` of one column |
 | `KeyRun column lo` | `RecMaskRun hi mask` | a run of cells each limited to a nonzero corner mask of its own source material |
-| `KeyRun column lo` | `RecExactRun hi cell` | a run of cells that each hold the exact solid `cell` (never air; a corner solid's mask is nonzero) |
+| `KeyRun column lo` | `RecGenRun hi generation value` | a run an exchange made: an air or mask tag, or an exact solid cell (never air; a corner solid's mask is nonzero), with the obligation `generation` it was staged at |
 | `KeyLink node` | `RecRoot (Root size known)` | a union-find root: members and whether the class is known |
 | `KeyLink node` | `RecChild parent` | a member pointing toward its root |
 | `KeyLink (SrcNode key)` | `RecSplit generation cuts` | the source component was cut at `cuts` (ascending, at most `maxSplitCuts`) by the exchange staged at obligation `generation` |
 | `KeyTodo sequence` | `RecTodo (Todo tile done)` | one edit's unfinished connections |
+| `KeyEdge atom tile` | `RecEdge` | an edited void with a cell at `tile` was joined to the source component `atom`: the join is kept under the component, which the compiled source cannot list |
 
 Runs of a column are disjoint, and two that touch carry different payloads: equal
 neighbours coalesce, so an edit splits, shrinks or merges runs exactly as the
@@ -828,8 +829,10 @@ A `Node` is a source component (`SrcNode`, a canonical `ComponentKey` with its
 row, column and level parameters), an air run (`RunNode`, named by the lowest
 level it had when the node was made) or the void of one narrowed cell
 (`CellNode`, named by its column and level) or one part of a source component that a closure cut
-(`PartNode generation lowestCell`). A void is named by its position, so a position that holds a
-void again after a closure resolves to the node it had, with the class that node was left in. A cell's node is named by the level
+(`PartNode generation lowestCell`). A void a removal or a narrowing makes is named by its position. A void an exchange
+makes is named by its generation as well (`GenNode generation column level`), so a void made again at a closed position is a
+new node and inherits nothing from the class of the one that was closed: a removal or a narrowing that would make a void under a
+name that has a record is staged by the exchange. A cell's node is named by the level
 no edit changes, so equal adjacent masks share a storage run and keep separate
 voids, and a split or coalescing of the run never renames one. A narrowed cell has
 at most one void. A node with no `KeyLink` record is an implicit singleton root: a
@@ -919,17 +922,24 @@ connectivity depends on the class of the void it closes.
 
 | Class of the void | Outcome |
 | --- | --- |
-| Known | The class stays one known class. Connectivity inside a known class cannot add knowledge, so a part cut off stays known and nothing is split. A piece of a cut air run, and a cell that closes and keeps a void, join the class so they keep what was known. |
-| Unknown, the void alone | The void is cut into the parts the geometry makes, each a class of its own that is unknown until discovery reaches it. An air run is cut into its pieces. A source component records its cut cells (`RecSplit`) and its parts are the connected sets of its lattice boxes, each box cut by the grid its cut cells make, named by their lowest cell. |
-| Unknown, joined to other nodes | `CutRefused node`: the forest keeps no record of which connections made its joins, so it cannot tell which side of the cut each node is on. Nothing is staged. |
+| Known | The class is known, so a part cut off stays known whatever it was joined to. A source component is cut into parts that are each a known class of their own (its record, which may have been a join, is replaced by its cut cells, and what was joined through it ends in its first part, which is known); a piece of a cut air run joins the class. A cell that closes and keeps a void keeps the knowledge only where its new void shares volume with the old (some point of the top face is open in both); otherwise its void is its own. |
+| Unknown, the void alone | The void is cut into the parts the geometry makes, each a class of its own that is unknown until discovery reaches it. An air run is cut into its pieces. A source component records its cut cells (`RecSplit`) and its parts are the connected sets of its lattice boxes (a box whose levels connect only through a shaft is cut along that axis at every cut cell), each box cut by the grid its cut cells make, named by their lowest cell. |
+| Unknown, joined to other nodes | The class is **dissolved**: every member is found from the cut (an edited void by the faces of its cells, a source component by the edited voids joined to it, `KeyEdge`; a node whose class is another is not a member), each is made a class of its own, and the faces of the edited voids among them are inspected again by new obligations, against the cells as they are after the exchange. The connections that are still there join what they joined as the work drains, and a connection the closure cut never does. While that work is pending the class is under-reported, never over-reported. |
 
 The work of a cut is its pieces: the boxes of the component and a constant for each cut cell, never its cells or its
 extent (a tunnel a billion levels long is one box, cut into two), plus the class lookups of `exchangeRootLookups`.
-Every record read, record staged and piece is charged through the one `charge` function before the work. A component that
+Every record read, record staged and piece is charged through the one `charge` function before the work: the boxes of the class
+before any range is built, the pieces once counted, and a refusal for scratch names the bytes the pieces needed (`exchangeSplitPieceBytes` each, which
+depends on the component and so is not part of `worstExchangeScratch`). A component that
 would hold more than `maxSplitCuts` cut cells is `CapacityBlocked CapacityCuts`. A restored cell leaves its component's
 list and the parts it joined are joined. Reads, writes, bytes and scratch are bounded by `worstExchangeReads`,
 `worstExchangeWrites`, `worstExchangeBytes` and `worstExchangeScratch`; a request over an allowance is `CapacityBlocked`, a
 missing record suspends it, and both leave the retained value, its authority and every obligation unchanged.
+
+A join of a source component to an edited void is written with the join itself (`KeyEdge`, read first so a join already there is written no
+more than once), so the worst figures of an edit rise by one write for each union: `worstEdgeWrites` 4, `worstEditWrites` 9 and `worstNarrowWrites` 10,
+and by one read for the edge, `worstEdgeReads` 133, `worstEditReads` 198 and `worstNarrowReads` 199. The provider answers the cells joined to a
+component with `fetchEdges`; a read set carries them (`readEdges`).
 
 Connectivity is never over-reported. An obligation staged before a closure is inspected against the cells it finds, so an older
 inspection cannot cross the closure; a connection the closure cut is never joined, and a connection an opening makes is
@@ -1071,16 +1081,17 @@ pending state. An `Allowance` can only tighten them per call.
 | Field | Range | Default |
 | --- | --- | --- |
 | batch updates | 1 to 64 | 64 |
-| inspected records | `worstNarrowReads` (198) to 2^24 | 64 × `worstEdgeReads` |
-| delta records | `worstNarrowWrites` (8) to 2^24 | 64 × `worstEdgeWrites` |
+| inspected records | `worstNarrowReads` (199) to 2^24 | 64 × `worstEdgeReads` |
+| delta records | `worstNarrowWrites` (10) to 2^24 | 64 × `worstEdgeWrites` |
 | delta bytes | `minimumDeltaBytes` to 2^40 | 1 MiB |
 | scratch bytes | `minimumScratchBytes` to 2^40 | 4 MiB |
 | unfinished obligations | 1 to 2^32 | 65,536 |
 | retained bytes | `minimumRetainedBytes` to 2^40 | 48 MiB |
 | boundary page | 6 to 2^16 boxes and faces (the scratch must cover the lookup of the class, `findReadsBound` records, and a page: `boundaryQueryScratch`) | 1,024 |
 
-`worstEditReads` (197) and `worstEditWrites` (7) stay the true bounds of a removal in a history
-of removals alone, with `worstEdgeReads` (132) and `worstEdgeWrites` (3) for one inspection. An
+`worstEditReads` (198) and `worstEditWrites` (9) stay the true bounds of a removal in a history
+of removals alone, with `worstEdgeReads` (133) and `worstEdgeWrites` (4) for one inspection: each union
+of a source component with an edited void also reads and writes the record of the join (`KeyEdge`). An
 edit in a history that holds narrowed cells reads one more floor lookup, the run below a cell
 that starts its run, and writes one more run record, so its bounds are the two figures
 above and the minimums of the byte fields follow them. An exchange of two cells has its own figures,
