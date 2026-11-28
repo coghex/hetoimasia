@@ -44,6 +44,7 @@ import qualified Test.TerrainRuntime.Opacity as Opacity
 import qualified Test.TerrainRuntime.Oracle as Oracle
 import qualified Test.TerrainRuntime.Races as Races
 import qualified Test.TerrainRuntime.Preparation as Preparation
+import qualified Test.TerrainRuntime.ReceiptFootprint as ReceiptFootprint
 import qualified Test.TerrainRuntime.Receipts as Receipts
 import qualified Test.TerrainRuntime.Regional as Regional
 import qualified Test.TerrainRuntime.Revalidation as Revalidation
@@ -114,6 +115,7 @@ entries =
   , Entry "Offload" (Concurrent "the service across repeated eviction and reload") Offload.spec
   , Entry "Narrowing" (Concurrent "conditional corner edits through the owner, ordered by gates and grants, and across eviction") Narrowing.spec
   , Entry "Receipts" (Concurrent "the arena's receipt table through the owner: settlement, replay and acknowledgment, ordered by gates and grants") Receipts.spec
+  , Entry "ReceiptFootprint" (Alone "measures the heap a full table keeps, which is valid on one capability only") ReceiptFootprint.spec
   , Entry "Revalidation" (Concurrent "staged work revalidated by the owner after a committed edit") Revalidation.spec
   , Entry "Preparation" (Concurrent "an open's palette and an answer's settlement prepared on the owner before staging, and the arbitration's races around it, ordered by eligibility and gates") Preparation.spec
   , Entry "Opacity" (Alone "compiles an external client with ghc; measures and races nothing") Opacity.spec

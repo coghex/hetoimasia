@@ -90,6 +90,8 @@ module Hetoimasia.Terrain.Runtime
   , acknowledgeReceiptSTM
   , inspectReceiptsSTM
   , inspectRetiringReceiptSlotsSTM
+  , ReceiptTable
+  , inspectReceiptTableSTM
   , knowledgeAt
   , KnowledgeAnswer (..)
   , growArena
@@ -260,7 +262,7 @@ import Hetoimasia.Terrain.Changes (changesBytes)
 import Hetoimasia.Terrain.Runtime.Internal.Core
 import Hetoimasia.Terrain.Shape (CornerMask)
 import Hetoimasia.Terrain.Runtime.Internal.Owner (ownerDefinition)
-import Hetoimasia.Terrain.Runtime.Internal.Receipts (slotsHeld, slotsReserved)
+import Hetoimasia.Terrain.Runtime.Internal.Receipts (ReceiptTable, slotsHeld, slotsReserved)
 import Hetoimasia.Terrain.Runtime.Receipt (Acknowledgment, OperationId, ReceiptRequest)
 import Hetoimasia.Terrain.Runtime.Internal.Snapshot
 import Hetoimasia.Terrain.Runtime.Internal.Types
@@ -537,6 +539,15 @@ inspectReceiptsSTM svc lease = do
   st <- readSt svc
   pure $ case leaseOf svc lease st of
     Right (_, ls) → (\a → (slotsHeld (arenaReceipts a), slotsReserved (arenaReceipts a))) <$> Map.lookup (leaseArena ls) (stateArenas st)
+    Left _ → Nothing
+
+-- | A lease's arena table itself, for a suite to measure what it keeps on the heap beside what it is charged. Read-only, for verification;
+-- nothing when the lease is no lease of this service or its arena is closed.
+inspectReceiptTableSTM ∷ Service → ArenaLease → STM (Maybe ReceiptTable)
+inspectReceiptTableSTM svc lease = do
+  st <- readSt svc
+  pure $ case leaseOf svc lease st of
+    Right (_, ls) → arenaReceipts <$> Map.lookup (leaseArena ls) (stateArenas st)
     Left _ → Nothing
 
 -- | The receipt slots the arenas that have closed but still retire hold: none, since a table ends with its arena's closure. Read-only,

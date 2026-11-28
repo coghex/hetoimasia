@@ -775,18 +775,22 @@ decide svc st rid = \case
   -- a removal, under the precondition of the request's incarnation and revision.
   SubReceipted lease op asked → case liveArena lease of
     Left short → pure (Left short)
-    Right (_, _, _, arena) → case removalTarget asked of
-      Left why → pure (Left (ShortRefused (RefusedInvalid why)))
-      Right tile → case packRequest (arenaPalette arena) asked of
-       Left _ → pure (Left (ShortRefused (RefusedInvalid "a request names a cell of a material the arena does not hold")))
-       Right packed → case standing op packed (arenaReceipts arena) of
-          Replay receipt → pure (Left (ShortReplayed (ARemoved (RemoveAnswer (receiptIncarnation receipt) (receiptRevision receipt) (receiptChanged receipt)))))
-          Conflict → pure (Left (ShortFailed IdentityConflict))
-          InFlight → pure (Left (ShortRefused (RefusedBusy BusyReceipts)))
-          Full → pure (Left (ShortRefused (RefusedBusy BusyReceipts)))
-          Fresh →
-            let precondition = Just (Precondition (requestIncarnation asked) (requestRevision asked))
-             in editCommand lease tile precondition (CRemove tile precondition)
+    -- the table decides first, on the request as the slot would hold it: a held identity answers by its own rules (a replay, a
+    -- conflict, an in-flight refusal) whatever this entry could remove; only a fresh identity must also be a request the
+    -- stand-in removal can carry out
+    Right (_, _, _, arena) → case packRequest (arenaPalette arena) asked of
+      Left _ → pure (Left (ShortRefused (RefusedInvalid "a request names a cell of a material the arena does not hold")))
+      Right packed → case standing op packed (arenaReceipts arena) of
+        Replay receipt → pure (Left (ShortReplayed (ARemoved (RemoveAnswer (receiptIncarnation receipt) (receiptRevision receipt) (receiptChanged receipt)))))
+        Conflict → pure (Left (ShortFailed IdentityConflict))
+        InFlight → pure (Left (ShortRefused (RefusedBusy BusyReceipts)))
+        fresh → case removalTarget asked of
+          Left why → pure (Left (ShortRefused (RefusedInvalid why)))
+          Right tile → case fresh of
+            Full → pure (Left (ShortRefused (RefusedBusy BusyReceipts)))
+            _ →
+              let precondition = Just (Precondition (requestIncarnation asked) (requestRevision asked))
+               in editCommand lease tile precondition (CRemove tile precondition)
   -- A NARROWING is refused before admission when the pair is no narrowing (air, a side identity other than 0, a corner solid of
   -- mask 0, a target that equals or adds to the observed corners): no request, credit or reservation. A well-formed pair is
   -- admitted like a removal, and whether the cell is still the observed one is decided where the content is read.

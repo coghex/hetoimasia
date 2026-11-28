@@ -135,18 +135,22 @@ data Acknowledgment
 receiptSlots ∷ Int
 receiptSlots = 8
 
--- | The parts of one slot, in accounted bytes: the operation identity, the request (the incarnation and revision, and two
--- entries, each a position of three coordinates and two cells held as the arena's packed palette values of 4 bytes), the
--- receipt (incarnation, revision, changed flag) and the slot's own state (its kind and the reserving request). The slot holds
--- a cell by its stable palette index, never by the material's name, so no request is larger than another.
+-- | The parts of one slot, in accounted bytes: the heap words each closure of a slot occupies in its fixed layout, at 8 bytes a
+-- word. A slot is one node of the arena's map, its key, the slot itself (a settled slot is the larger: the request, the receipt's
+-- incarnation, revision and flag), the request (incarnation, revision, the entries) and its entries, each a position of three
+-- coordinates and two cells held as the arena's packed palette values. No cell is kept by the material's name, so no request is
+-- larger than another. The suite measures a full table of distinct two-entry requests and requires the charge to cover it.
 receiptSlotParts ∷ [(String, Word64)]
 receiptSlotParts =
-  [ ("operation identity", 8)
-  , ("request header", 16)
-  , ("request entries", fromIntegral maxReceiptEntries * (3 * 8 + 2 * 4))
-  , ("receipt", 24)
-  , ("slot state", 16)
+  [ ("map node", 6 * word)
+  , ("operation identity", 2 * word)
+  , ("slot", 5 * word)
+  , ("request", 4 * word)
+  , ("request entries", 3 * word)
+  , ("entry", fromIntegral maxReceiptEntries * 6 * word)
   ]
+  where
+    word = 8
 
 -- | One slot's accounted bytes.
 receiptSlotBytes ∷ Word64

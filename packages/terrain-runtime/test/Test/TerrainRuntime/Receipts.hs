@@ -109,6 +109,8 @@ spec = describe "An arena's edit receipts" $ do
             ]
       forM_ differently $ \other →
         removed svc lease 1 other >>= (`shouldBe` Left (Failed IdentityConflict))
+      -- a different request under a held identity is a conflict even when it is not one the stand-in removal could carry out
+      removed svc lease 1 (requestOf 0 [ReceiptEntry (tileOf solidAt) solid solid, holding airAt Air]) >>= (`shouldBe` Left (Failed IdentityConflict))
       -- a conflict is a refusal of the later request: the original receipt stands and no slot changed
       removed svc lease 1 asked >>= (`shouldBe` Right firstRemoval)
       slots svc lease >>= (`shouldBe` Just (1, 0))
@@ -147,6 +149,7 @@ spec = describe "An arena's edit receipts" $ do
       -- the second contender is refused, retryable; a different request under the identity conflicts, even unsettled
       receiptedRemoveAt svc lease (op 1) asked  <&> refusedWith >>= (`shouldBe` Just (RefusedBusy BusyReceipts))
       removed svc lease 1 (requestOf 0 [removing solidAt solid, holding airAt Air]) >>= (`shouldBe` Left (Failed IdentityConflict))
+      removed svc lease 1 (requestOf 0 [ReceiptEntry (tileOf solidAt) solid solid]) >>= (`shouldBe` Left (Failed IdentityConflict))
       -- acknowledging an unsettled reservation frees nothing, and the request still commits with its receipt
       acknowledgeReceipt svc lease (op 1) >>= (`shouldBe` Right NotSettled)
       slots svc lease >>= (`shouldBe` Just (1, 1))
