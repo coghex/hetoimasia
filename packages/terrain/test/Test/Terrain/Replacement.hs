@@ -220,6 +220,11 @@ pairSpec = describe "a pair of cells" $ do
     let held = placeAll emptyChanges [(30, side "c" 1)]
     replaceCells limitless fixture [entry 20 Air Air, entry 0 (side "a" 0) (side "a" 0)] held `shouldBe` Right (ReplaceOutcome False held)
     replaceChanged (must (replaceCells limitless fixture [entry 20 Air Air, one {replaceTile = tile 21}] held)) `shouldBe` True
+  it "bounds an unchanged success by the limit like any other result" $ do
+    let held = placeAll emptyChanges [(30, side "c" 1)]
+        noOp = [entry 20 Air Air]
+    replaceCells (ChangeLimits 1) fixture noOp held `shouldBe` Right (ReplaceOutcome False held)
+    replaceCells (ChangeLimits 0) fixture noOp held `shouldBe` Left (ReplaceTooManyRuns 0)
   it "reports a change when only one of the two cells differs, applying that one" $ do
     let result = must (replaceCells limitless fixture [entry 20 Air Air, two] emptyChanges)
     replaceChanged result `shouldBe` True
@@ -235,6 +240,16 @@ refusalSpec = describe "refusals" $ do
     refused [one, entry 21 Air Air, entry 22 Air Air] `shouldBe` Left InvalidReplacement
     refused [one, entry 20 Air (side "c" 4)] `shouldBe` Left InvalidReplacement
     refused [entry 20 (side "a" 7) (side "c" 3), entry 20 (side "a" 9) (side "c" 4)] `shouldBe` Left InvalidReplacement
+  it "refuses a request of three or more entries without traversing it" $ do
+    let three = [one, entry 21 Air Air, entry 22 Air Air]
+    replaceCells limitless fixture (take 3 three ++ error "the tail is never read") held `shouldBe` Left InvalidReplacement
+    replaceCells limitless fixture (cycle three) held `shouldBe` Left InvalidReplacement
+  it "treats an observed material the overlay holds but the source does not declare as stale" $ do
+    let withoutC = mustSource (SourceSpec ["a", "b"] [layer 0 2 "a" 0, cornerLayer 2 4 "a" 15, layer 40 41 "b" 15] [])
+        placed = placeAll emptyChanges [(20, side "c" 3)]
+    cellAt withoutC placed (tile 20) `shouldBe` side "c" 3
+    replaceCells limitless withoutC [entry 20 (side "c" 3) Air] placed `shouldBe` Left StaleReplacement
+    replaceCells limitless fixture [entry 20 (side "c" 3) Air] placed `shouldSatisfy` either (const False) replaceChanged
   it "refuses a corner solid with mask 0 as an observed or a final cell, and an undeclared final material" $ do
     refused [entry 20 (corner "a" 0) (side "c" 3)] `shouldBe` Left InvalidReplacement
     refused [entry 20 Air (corner "a" 0)] `shouldBe` Left InvalidReplacement

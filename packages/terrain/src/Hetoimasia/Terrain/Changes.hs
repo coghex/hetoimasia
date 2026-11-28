@@ -94,7 +94,9 @@ module Hetoimasia.Terrain.Changes
 import Control.Monad (guard)
 import Data.Bits (complement, (.&.))
 import Data.Int (Int64)
+import Data.List (find)
 import qualified Data.Map.Strict as Map
+import Data.Maybe (isNothing)
 import Hetoimasia.Terrain.Cell
 import Hetoimasia.Terrain.Coordinate
 import Hetoimasia.Terrain.Internal.Cell (ZRange (..))
@@ -209,15 +211,15 @@ data RemoveOutcome = RemoveOutcome
 
 -- | Remove the cell at a tile. Removing air, or a cell already removed, reports
 -- @changed = False@ and records nothing. Otherwise the cell's level takes the
--- air tag over a solid source cell, splitting a run it sits inside and
--- coalescing with a neighbouring air run, and holds no run over a source cell
--- that is air (a removed exact cell). A result that would exceed the limit is
--- refused and nothing is recorded.
+-- air tag, splitting a run it sits inside and coalescing with a neighbouring
+-- air run; a level that an exact run held over a source cell that is air holds
+-- no run afterwards. A result that would exceed the limit is refused and nothing
+-- is recorded.
 removeCell ∷ ChangeLimits → Source → TileCoord → Changes → Either ChangeError RemoveOutcome
 removeCell limits source (TileCoord x y z) changes = case occupiedKey of
   Nothing → Right (RemoveOutcome False changes)
   Just _ →
-    let updated = assignRange column level (level + 1) (const (retainFinal (sourceCellIn view level) Air)) changes
+    let updated = assignRange column level (level + 1) (retainEdit (sourceCellIn view level) Air) changes
      in if changeRuns updated > limitRemovedIntervals limits
           then Left (TooManyRemovedIntervals (limitRemovedIntervals limits))
           else Right (RemoveOutcome True updated)
@@ -266,23 +268,39 @@ narrowedCell expected target = do
 -- observation still holds. An invalid pair is refused first, then a current
 -- cell that is not the expected one, then a result over the limit; each leaves
 -- the previous value untouched. A success always changes the cell: its level
--- takes the target, keeping the observed material in every read: the air tag
--- for 0 over a solid source cell, a mask tag when the source cell of the level
--- has that material, and an exact run when it has another or none (a cell in a
--- source-air gap). Splits a run it sits inside and coalesces with equal
--- neighbours.
+-- takes the target as an air tag for 0 and a mask tag otherwise, keeping the
+-- observed material in every read; a level that an exact run held follows the
+-- retention rule instead, so it holds an exact run again when the source cell
+-- of the level has another material or none (a cell in a source-air gap), and
+-- no run when the result is the source cell. Splits a run it sits inside and
+-- coalesces with equal neighbours.
 narrowCell ∷ ChangeLimits → Source → TileCoord → Cell → CornerMask → Changes → Either NarrowError Changes
 narrowCell limits source (TileCoord x y z) expected target changes = case narrowedCell expected target of
   Nothing → Left InvalidNarrowing
-  Just final
-    | cellIn view level /= expected → Left StaleObservation
-    | changeRuns (updated final) > limitRemovedIntervals limits → Left (NarrowTooManyRuns (limitRemovedIntervals limits))
-    | otherwise → Right (updated final)
+  Just _
+    | current /= expected → Left StaleObservation
+    | Just final ← narrowedCell current target →
+        let updated = assignRange column level (level + 1) (retainEdit (sourceCellIn view level) final) changes
+         in if changeRuns updated > limitRemovedIntervals limits
+              then Left (NarrowTooManyRuns (limitRemovedIntervals limits))
+              else Right updated
+    | otherwise → Left InvalidNarrowing
   where
     column = Column x y
     level = axisValue z
     view = columnView source changes column
-    updated final = assignRange column level (level + 1) (const (retainFinal (sourceCellIn view level) final)) changes
+    -- The overlay's own cell, so an exact run keeps the identifier it already
+    -- holds instead of the caller's copy.
+    current = cellIn view level
+
+-- | The rewrite of a removal or a narrowing: a level that an exact run holds
+-- follows the retention rule ('retainFinal'); any other level takes the air tag
+-- or the mask tag of its final cell, as it always has.
+retainEdit ∷ Cell → Cell → Maybe Retained → Rewrite
+retainEdit source final (Just (Exact _)) = retainFinal source final
+retainEdit _ final _ = case final of
+  CornerSolid _ mask → Set (Tagged (ReplaceMask mask))
+  _ → Set (Tagged ReplaceAir)
 
 -- | One observed position and the cell it is to hold: the tile, the cell the
 -- caller observed there and the exact final cell.
@@ -326,37 +344,55 @@ data ReplaceOutcome = ReplaceOutcome
 -- a set: their order changes neither the outcome nor the result. An invalid
 -- request is refused first, then a stale observation, then a result over the
 -- limit; each leaves the previous value untouched, and a refusal never applies
--- one entry alone. A final cell equal to its observed cell changes nothing; a
--- final cell equal to the source cell of its level leaves no run there.
+-- one entry alone. A final cell equal to its observed cell changes nothing, and
+-- the value passed in is then the result, which the limit still bounds; a final
+-- cell equal to the source cell of its level leaves no run there. An exact run
+-- keeps the source's own identifier for its material.
 replaceCells ∷ ChangeLimits → Source → [CellReplacement] → Changes → Either ReplaceError ReplaceOutcome
-replaceCells limits source entries changes
-  | invalid = Left InvalidReplacement
-  | any stale entries = Left StaleReplacement
-  | null changing = Right (ReplaceOutcome False changes)
-  | changeRuns updated > limitRemovedIntervals limits = Left (ReplaceTooManyRuns (limitRemovedIntervals limits))
-  | otherwise = Right (ReplaceOutcome True updated)
+replaceCells limits source entries changes = case (shaped, traverse own entries) of
+  (True, Just resolved)
+    | not (any malformed resolved) → decide resolved
+  _ → Left InvalidReplacement
   where
-    tiles = map replaceTile entries
-    invalid =
-      null entries
-        || length entries > 2
-        || (case tiles of [a, b] → a == b; _ → False)
-        || any (\e → malformed (replaceObserved e) || malformed (replaceFinal e) || undeclared (replaceFinal e)) entries
-    malformed (CornerSolid _ mask) = cornerMaskValue mask == 0
-    malformed _ = False
-    undeclared cell = maybe False ((`notElem` sourceMaterialList source) . fst) (cellOccupant cell)
+    -- One entry, or two naming distinct tiles. Reads at most three list cells,
+    -- so a long or endless request is refused without being traversed.
+    shaped = case entries of
+      [_] → True
+      [a, b] → replaceTile a /= replaceTile b
+      _ → False
+    malformed e = unsolid (replaceObserved e) || unsolid (replaceFinal e)
+    unsolid (CornerSolid _ mask) = cornerMaskValue mask == 0
+    unsolid _ = False
 
-    -- Every observation is read against the value passed in, never against a
-    -- partly applied one, so the entries are a set.
+    -- The final cell with the source's own identifier for its material, so an
+    -- exact run retains a reference the source owns, never the caller's copy.
+    -- 'Nothing' when the source does not declare the material.
+    own e = (\final → e {replaceFinal = final}) <$> ownCell (replaceFinal e)
+    ownCell cell = case cell of
+      Air → Just Air
+      Solid material shape → (`Solid` shape) <$> declared material
+      CornerSolid material mask → (`CornerSolid` mask) <$> declared material
+    declared material = find (== material) (sourceMaterialList source)
+
+    decide resolved
+      | any stale resolved = Left StaleReplacement
+      | changeRuns updated > limitRemovedIntervals limits = Left (ReplaceTooManyRuns (limitRemovedIntervals limits))
+      | otherwise = Right (ReplaceOutcome (not (null changing)) updated)
+      where
+        -- Every observation is read against the value passed in, never against
+        -- a partly applied one, so the entries are a set. An observed material
+        -- the source does not declare is stale whatever the overlay holds.
+        stale e =
+          let TileCoord _ _ z = replaceTile e
+           in cellIn (viewOf (replaceTile e)) (axisValue z) /= replaceObserved e
+                || isNothing (ownCell (replaceObserved e))
+        changing = filter (\e → replaceFinal e /= replaceObserved e) resolved
+        updated = foldl' apply changes changing
+        apply acc e =
+          let tile@(TileCoord x y z) = replaceTile e
+              level = axisValue z
+           in assignRange (Column x y) level (level + 1) (const (retainFinal (sourceCellIn (viewOf tile) level) (replaceFinal e))) acc
     viewOf (TileCoord x y _) = columnView source changes (Column x y)
-    stale e = let TileCoord _ _ z = replaceTile e in cellIn (viewOf (replaceTile e)) (axisValue z) /= replaceObserved e
-
-    changing = filter (\e → replaceFinal e /= replaceObserved e) entries
-    updated = foldl' apply changes changing
-    apply acc e =
-      let tile@(TileCoord x y z) = replaceTile e
-          level = axisValue z
-       in assignRange (Column x y) level (level + 1) (const (retainFinal (sourceCellIn (viewOf tile) level) (replaceFinal e))) acc
 
 -- | Canonical changes from removed intervals, as an offload or reload hands them
 -- back: overlapping and touching inputs are merged, whatever their order. A

@@ -115,6 +115,7 @@ spec = describe "Tagged replacements" $ do
   narrowingSpec
   residentPatchSpec
   runSpec
+  tagPreservingSpec
   accountingSpec
   mergeSpec
   modelSpec
@@ -227,6 +228,20 @@ runSpec = describe "runs" $ do
         (toInteger (axisValue (occupiedLevel o)), occupiedMaterial o, Just (occupiedShape o))
           `shouldBe` (2, mustMaterial "a", cellShapeKey (corner "a" 12))
       Nothing → expectationFailure "the column holds a solid below the opened levels"
+
+-- | A level whose loaded mask is wider than its source cell, narrowed to the
+-- source's own corners, keeps its mask tag: only a level an exact run held
+-- follows the retention rule.
+tagPreservingSpec ∷ Spec
+tagPreservingSpec = describe "narrowing a loaded mask" $
+  it "keeps the narrowed tag at the source's own mask, so a later merge still meets bitwise" $ do
+    let source = mustSource (SourceSpec ["a"] [cornerLayer 0 1 "a" 3] [])
+        col0 = mustColumn 0 0
+        loaded tag = must (either (Left . show) Right (changesFromReplacements limitless [(col0, mustRange 0 1, tag)]))
+        narrowed = must (narrowCell limitless source (tile 0) (corner "a" 7) (mask 3) (loaded (ReplaceMask (mask 7))))
+    replacementRuns narrowed col0 `shouldBe` [(mustRange 0 1, ReplaceMask (mask 3))]
+    changesBytes narrowed `shouldBe` changeColumnBytes + replacementRunBytes
+    cellAt source (merge narrowed (loaded (ReplaceMask (mask 5)))) (tile 0) `shouldBe` corner "a" 1
 
 accountingSpec ∷ Spec
 accountingSpec = describe "accounting" $ do
