@@ -22,9 +22,7 @@ import qualified Data.Text as Text
 import Data.Word (Word64)
 import Hetoimasia.LuaEngine.Profile (Count (Count), CountLimit (CopiedValueElements, LuaIntegerMaximum, SceneSprites), Profile, ProfileSpec (specCounts), fixedM1Profile, profileSpec, validateProfile)
 import Hetoimasia.LuaEngine.Terrain (TerrainHooks (hookAdmitted), noTerrainHooks, terrainCodesFor)
-import Data.Maybe (fromMaybe)
-import Hetoimasia.Terrain.Cell (Cell (..), materialIdString)
-import Hetoimasia.Terrain.Changes (narrowedCell)
+import Hetoimasia.Terrain.Cell (Cell (..), cellOccupant, cornerCell, materialIdString)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord, composeTile, mkLocalCoord, tileCoord)
 import qualified Hetoimasia.Terrain.Discovery as D
 import Hetoimasia.Terrain.Residency (LimitsSpec (..), Revision (..), mkLimits)
@@ -318,7 +316,7 @@ narrowSpec =
         preEdit ← atWait rig go "quiet" $ withNative rig $ \svc lease → digestOfRegion svc lease (RegionCoord 0 0 0)
         narrowed ← atWait rig go "narrowed" $ withNative rig $ \svc lease → do
           observed ← cellValue <$> settledNative svc (cellAt svc lease here)
-          let firstCell = fromMaybe (error "not a narrowing") (narrowedCell observed (mask 14))
+          let firstCell = maybe (error "not a solid") (\(material, _) → cornerCell material (mask 14)) (cellOccupant observed)
           void (settledNative svc (narrowAt svc lease here observed (mask 14) Nothing))
           void (settledNative svc (narrowAt svc lease here firstCell (mask 8) Nothing))
           digestOfRegion svc lease (RegionCoord 0 0 0)
