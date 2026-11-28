@@ -257,7 +257,7 @@ noDelay = Delay Set.empty Set.empty
 -- | A provider that withholds the delayed records and serves the rest.
 delayedProvider ∷ Delay → Provider → Provider
 delayedProvider d p =
-  Provider
+  p
     { fetchRecord = \k → if Set.member k (delayKeys d) then Unavailable k else fetchRecord p k
     , fetchFloorRun = \c z →
         if Set.member c (delayColumns d)
@@ -271,7 +271,7 @@ delayedProvider d p =
 -- model's own accounting.
 countingProvider ∷ IORef Int → Provider → Provider
 countingProvider ref p =
-  Provider
+  p
     { fetchRecord = \k → tick ref (fetchRecord p k)
     , fetchFloorRun = \c z → tick ref (fetchFloorRun p c z)
     }
@@ -286,7 +286,7 @@ tick ref x = unsafePerformIO (modifyIORef' ref (+ 1) >> pure x)
 -- that finds none needs the column's marker (see 'windowMarker').
 windowProvider ∷ [RecordKey] → Provider → Provider
 windowProvider window p =
-  Provider
+  p
     { fetchRecord = \k → if k `elem` window then fetchRecord p k else Unavailable k
     , fetchFloorRun = \c z → case fetchFloorRun p c z of
         Found run@(lo, _, _) | KeyRun c lo `elem` window → Found run

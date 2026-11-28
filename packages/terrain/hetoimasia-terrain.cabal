@@ -68,6 +68,7 @@ library
         Hetoimasia.Terrain.Internal.Corner
         Hetoimasia.Terrain.Internal.Discovery.Core
         Hetoimasia.Terrain.Internal.Discovery.Limits
+        Hetoimasia.Terrain.Internal.Discovery.Rebuild
         Hetoimasia.Terrain.Internal.Discovery.Records
         Hetoimasia.Terrain.Internal.Discovery.Region
         Hetoimasia.Terrain.Internal.Interval
@@ -106,6 +107,7 @@ test-suite terrain-tests
         Test.Terrain.Discovery
         Test.Terrain.DiscoveryHarness
         Test.Terrain.DiscoveryNarrowing
+        Test.Terrain.DiscoveryReplacement
         Test.Terrain.DiscoveryRegion
         Test.Terrain.Fixtures
         Test.Terrain.Geometry

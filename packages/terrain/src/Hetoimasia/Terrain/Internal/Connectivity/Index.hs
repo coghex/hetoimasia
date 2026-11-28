@@ -65,6 +65,8 @@ module Hetoimasia.Terrain.Internal.Connectivity.Index
   , componentOf
   , isExterior
   , componentRanges
+  , componentRangesRetained
+  , componentBoxCount
   , componentRelations
   , componentBoundary
   , componentBoundaryPage
@@ -406,6 +408,20 @@ componentRanges ∷ Connectivity → ComponentKey → Maybe [CellRange]
 componentRanges c key = do
   (_, nodes) ← resolve c key
   pure (mapMaybe (memberRange c key) nodes)
+
+-- | The ranges of a component like 'componentRanges', each with the axes along which its cells do not connect to one another
+-- although the range spans more than one cell on them (bit 0 X, 1 Y, 2 Z): a range of stacked cells whose level parameter a joining
+-- shaft removed is such a range, its levels connecting only through the shaft.
+componentRangesRetained ∷ Connectivity → ComponentKey → Maybe [(CellRange, Word8)]
+componentRangesRetained c key = do
+  (_, nodes) ← resolve c key
+  pure (mapMaybe (\node → (\r → (r, nodeRetain node)) <$> memberRange c key node) nodes)
+
+-- | How many boxes the component's class holds: read from the class's member list, with no range built.
+componentBoxCount ∷ Connectivity → ComponentKey → Maybe Int
+componentBoxCount c key = do
+  (nid, _) ← canonicalRep c key
+  length <$> IntMap.lookup nid (cMembers c)
 
 -- | Whether a tile is a cell of the component.
 componentContains ∷ Connectivity → ComponentKey → TileCoord → Bool

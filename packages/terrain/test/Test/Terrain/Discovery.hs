@@ -1291,13 +1291,12 @@ boundarySpecs = describe "bounded boundary queries" $ do
 -- drops the pages it fetched, and answers the replayed operation from it.
 factsProvider ∷ ReadSet → Provider
 factsProvider (ReadSet rs fl) =
-  Provider
-    { fetchRecord = \k → maybe (Unavailable k) (maybe Absent Found) (lookup k rs)
-    , fetchFloorRun = \c z → case lookup (c, z) fl of
-        Just (Just run) → Found run
-        Just Nothing → Absent
-        Nothing → Unavailable (KeyRun c z)
-    }
+  unorderedProvider (\k → maybe (Unavailable k) (maybe Absent Found) (lookup k rs)) answerFloor
+  where
+    answerFloor c z = case lookup (c, z) fl of
+      Just (Just run) → Found run
+      Just Nothing → Absent
+      Nothing → Unavailable (KeyRun c z)
 
 readSetSpecs ∷ Spec
 readSetSpecs = describe "the read set: what the provider answered, never what the operation staged" $ do

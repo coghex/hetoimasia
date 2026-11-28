@@ -1,0 +1,497 @@
+-- | Replacing cells: the pure model rebuilds the empty space a closure touched from the terrain, keeps the void that was known
+-- known on every side, and answers what is known of every cell and which cells are one space as an independent flood does.
+--
+-- The oracle shares nothing with the model's records. It applies the same replacements to the terrain overlay of the
+-- replacement contract, reads every cell of a bounded window from it, joins two cells' voids where their exact openings
+-- overlap over positive area, and floods cell by cell from the cells that were known before and the open sky. The cells it
+-- calls known are the connected spaces a known cell or the sky reaches now, and the spaces it finds are the classes a drained
+-- model must hold.
+module Test.Terrain.DiscoveryReplacement (spec) where
+
+import qualified Data.Map.Strict as Map
+import Data.Set (Set)
+import qualified Data.Set as Set
+import Hetoimasia.Terrain.Cell (Cell (..), cellShapeKey)
+import Hetoimasia.Terrain.Changes
+import Hetoimasia.Terrain.Discovery
+import Hetoimasia.Terrain.Geometry (FaceKind (..))
+import Hetoimasia.Terrain.Opening (airOpenings, cellComponents, connectCells, keyOpenings, openingArea, openingContains, portalOpening, portalsOn)
+import Hetoimasia.Terrain.Query (cellAt)
+import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..))
+import Hetoimasia.Terrain.Source (CellSpec (..), LayerSpec (..), PatchSpec (..), Source, SourceSpec (..))
+import Test.Hspec
+import Test.Terrain.ConnectivityOracle (Cell3, Window (..), inWindow, windowCells)
+import Test.Terrain.DiscoveryHarness (Scene (..), caveRow, groundScene, innerCells, newRig, rigEnv)
+import Test.Terrain.Model (cellOf, mustSource, mustTile, topEnd)
+
+-- ---------------------------------------------------------------------------
+-- Worlds
+
+data World = World
+  { wScene ∷ Scene
+  , wSource ∷ Source
+  , wEnv ∷ Env
+  }
+
+worldOf ∷ Scene → World
+worldOf scene = World scene (mustSource (sceneSpec scene)) (rigEnv (newRig defaultDiscoveryLimits scene))
+
+-- | Stone below level 4 over 9 x 5 columns from level -2 to level 6, with the given patches.
+world ∷ [PatchSpec] → World
+world patches = worldOf (groundScene "exchange" 4 (0, 9) (0, 5) 6 patches)
+
+-- | A world whose source is the given one and whose window the oracle never reads.
+bareWorld ∷ SourceSpec → World
+bareWorld spec' = worldOf (Scene "bare" spec' (Window (0, 5) (0, 5) (-2, 7)) (Just 4))
+
+stone, slab ∷ Cell
+stone = cellOf "stone" 0
+slab = cellOf "slab" 0
+
+air ∷ Cell
+air = Air
+
+fresh ∷ Retained
+fresh = newRetained (ArenaId 1)
+
+allowance ∷ Env → Allowance
+allowance = allowanceOf . envLimits
+
+applied ∷ Candidate → Retained → Retained
+applied candidate = either (error . show) id . applyCandidate candidate
+
+-- ---------------------------------------------------------------------------
+-- Driving the model
+
+exchangeOn ∷ World → Retained → [(Cell3, Cell)] → Either Refusal ExchangeOutcome
+exchangeOn w ret entries =
+  stageReplacement (wEnv w) (retainedHeader ret) (retainedProvider ret) (allowance (wEnv w)) [(mustTile x y z, c) | ((x, y, z), c) ← entries]
+
+-- | Exchange cells and apply the staged candidate.
+exchange ∷ World → Retained → [(Cell3, Cell)] → (Retained, Candidate)
+exchange w ret entries = case exchangeOn w ret entries of
+  Right (ExchangeStaged candidate) → (applied candidate ret, candidate)
+  other → error ("exchange " <> show (map fst entries) <> ": " <> show other)
+
+exchanged ∷ World → Retained → [(Cell3, Cell)] → Retained
+exchanged w ret = fst . exchange w ret
+
+-- | Remove a whole cell and apply the staged candidate.
+removeAt ∷ World → Retained → Cell3 → Retained
+removeAt w ret (x, y, z) = case stageRemoval (wEnv w) (retainedHeader ret) (retainedProvider ret) (allowance (wEnv w)) (mustTile x y z) of
+  Right (Staged candidate) → applied candidate ret
+  other → error ("remove " <> show (x, y, z) <> ": " <> show other)
+
+-- | One discovery batch, or 'Nothing' when no obligation is unfinished.
+batch ∷ World → Retained → Maybe Retained
+batch w ret = case stepDiscovery (wEnv w) (retainedHeader ret) (retainedProvider ret) (allowance (wEnv w)) of
+  Right (Progress candidate _) → Just (applied candidate ret)
+  Right Idle → Nothing
+  other → error ("step: " <> show other)
+
+drain ∷ World → Retained → Retained
+drain w ret = maybe ret (drain w) (batch w ret)
+
+knowledgeAt ∷ World → Retained → Cell3 → CellKnowledge
+knowledgeAt w ret (x, y, z) = case observedValue (queryCell (wEnv w) (retainedProvider ret) (mustTile x y z)) of
+  Right k → k
+  Left e → error (show e)
+
+voidAt ∷ World → Retained → Cell3 → VoidKnowledge
+voidAt w ret = cellVoid . knowledgeAt w ret
+
+solidAt ∷ World → Retained → Cell3 → SolidKnowledge
+solidAt w ret = cellSolid . knowledgeAt w ret
+
+contentAt ∷ World → Retained → Cell3 → Cell
+contentAt w ret (x, y, z) = case observedValue (queryContent (wEnv w) (retainedProvider ret) (mustTile x y z)) of
+  Right c → c
+  Left e → error (show e)
+
+authorityOf ∷ Retained → Authority
+authorityOf = hAuthority . retainedHeader
+
+-- ---------------------------------------------------------------------------
+-- The oracle
+
+limitless ∷ ChangeLimits
+limitless = ChangeLimits 1000000
+
+-- | What the oracle holds: the overlay after the edits, and the void cells known after them.
+data Hist = Hist
+  { histChanges ∷ Changes
+  , histKnown ∷ Set Cell3
+  }
+
+-- | The cells whose void is known: those in a connected space that holds a previously known cell that still
+-- has a void, or that the open sky reaches.
+knownFlood ∷ World → Changes → Set Cell3 → Set Cell3
+knownFlood w changes previous = go Set.empty seeds
+  where
+    scene = wScene w
+    window = sceneWindow scene
+    source = wSource w
+    cellOf' (x, y, z) = cellAt source changes (mustTile x y z)
+    openingsAt c = maybe airOpenings keyOpenings (cellShapeKey (cellOf' c))
+    hasVoid c = not (null (cellComponents (openingsAt c)))
+    -- two cells of air are open over the whole of every face between them; any other pair is decided by the exact openings
+    joined a@(ax, ay, az) b@(bx, by, bz)
+      | cellOf' a == Air && cellOf' b == Air = True
+      | otherwise = not (null (connectCells (mustTile ax ay az) (openingsAt a) (mustTile bx by bz) (openingsAt b)))
+    topOpen c = any ((> 0) . openingArea . portalOpening) (portalsOn TopFace (openingsAt c))
+    seeds = [c | c@(_, _, z) ← windowCells window, hasVoid c, Set.member c previous || maybe False (z >=) (sceneSky scene) || (z == topEnd - 1 && topOpen c)]
+    neighbours (x, y, z) = [n | n ← [(x + 1, y, z), (x - 1, y, z), (x, y + 1, z), (x, y - 1, z), (x, y, z + 1), (x, y, z - 1)], inWindow window n, hasVoid n]
+    go seen [] = seen
+    go seen (c : rest)
+      | Set.member c seen = go seen rest
+      | otherwise = go (Set.insert c seen) ([n | n ← neighbours c, joined c n] <> rest)
+
+-- | The previously known void cells whose void survives an edit: a cell that kept its content, or whose new void shares volume
+-- with the old (some point of the top face is open in both). A cell whose void was filled or replaced by one that shares none is
+-- not a known cell any more.
+survivors ∷ World → Changes → Changes → Set Cell3 → Set Cell3
+survivors w oldChanges newChanges = Set.filter keep
+  where
+    source = wSource w
+    keep (x, y, z) =
+      let tile = mustTile x y z
+          old = cellAt source oldChanges tile
+          new = cellAt source newChanges tile
+       in old == new || topOverlap old new
+    openingsOf cell = maybe airOpenings keyOpenings (cellShapeKey cell)
+    topOverlap a b =
+      or
+        [ any (\p → openingContains (portalOpening p) pt) (portalsOn TopFace (openingsOf a)) && any (\p → openingContains (portalOpening p) pt) (portalsOn TopFace (openingsOf b))
+        | i ← [0 .. 31 ∷ Int]
+        , j ← [0 .. 31 ∷ Int]
+        , let pt = ((2 * fromIntegral i + 1) / 64, (2 * fromIntegral j + 1) / 64)
+        ]
+
+start ∷ World → Hist
+start w = Hist emptyChanges (knownFlood w emptyChanges Set.empty)
+
+-- | The oracle's step for an exchange: the overlay's own conditional exchange, then the flood.
+histExchange ∷ World → Hist → [(Cell3, Cell)] → Hist
+histExchange w (Hist changes known) entries = Hist changes' (knownFlood w changes' (survivors w changes changes' known))
+  where
+    source = wSource w
+    changes' = replaceResult (either (error . show) id (replaceCells limitless source [CellReplacement tile (cellAt source changes tile) final | ((x, y, z), final) ← entries, let tile = mustTile x y z] changes))
+
+histRemove ∷ World → Hist → Cell3 → Hist
+histRemove w (Hist changes known) (x, y, z) = Hist changes' (knownFlood w changes' (survivors w changes changes' known))
+  where
+    changes' = either (error . show) removeResult (removeCell limitless (wSource w) (mustTile x y z) changes)
+
+-- | The connected spaces of the oracle's terrain over the whole window, by the flood alone: each void cell with the space it is in.
+spacesOf ∷ World → Changes → Map.Map Cell3 Int
+spacesOf w changes = go Map.empty 0 cells
+  where
+    scene = wScene w
+    window = sceneWindow scene
+    source = wSource w
+    cells = windowCells window
+    cellOf' (x, y, z) = cellAt source changes (mustTile x y z)
+    openingsAt c = maybe airOpenings keyOpenings (cellShapeKey (cellOf' c))
+    hasVoid c = not (null (cellComponents (openingsAt c)))
+    joined a@(ax, ay, az) b@(bx, by, bz)
+      | cellOf' a == Air && cellOf' b == Air = True
+      | otherwise = not (null (connectCells (mustTile ax ay az) (openingsAt a) (mustTile bx by bz) (openingsAt b)))
+    neighbours (x, y, z) = [n | n ← [(x + 1, y, z), (x - 1, y, z), (x, y + 1, z), (x, y - 1, z), (x, y, z + 1), (x, y, z - 1)], inWindow window n, hasVoid n]
+    go seen _ [] = seen
+    go seen k (c : rest)
+      | not (hasVoid c) || Map.member c seen = go seen k rest
+      | otherwise = go (flood seen k [c]) (k + 1) rest
+    flood seen _ [] = seen
+    flood seen k (c : rest)
+      | Map.member c seen = flood seen k rest
+      | otherwise = flood (Map.insert c k seen) k ([n | n ← neighbours c, joined c n] <> rest)
+
+-- | The cells whose model class and flood space disagree: the cells are grouped by both and the groupings compared.
+spaceMismatches ∷ World → Retained → Hist → [String]
+spaceMismatches w ret hist =
+  [ "classes differ: model " <> show (map fst grouped) <> " oracle " <> show (map snd grouped)
+  | grouped ← [[(classOf w ret c, spaces Map.! c) | c ← cells]]
+  , not (agree grouped)
+  ]
+  where
+    spaces = spacesOf w (histChanges hist)
+    cells = [c | c ← Map.keys spaces, c `elem` innerCells (wScene w)]
+    agree pairs = and [(a == b) == (x == y) | (a, x) ← pairs, (b, y) ← pairs]
+
+-- | The root node of the class of the void of a cell.
+classOf ∷ World → Retained → Cell3 → Maybe Node
+classOf w ret (x, y, z) = case observedValue (queryClass (wEnv w) (retainedProvider ret) (mustTile x y z) 0) of
+  Right n → n
+  Left e → error (show e)
+
+-- | Every inner cell whose content or void knowledge differs from the oracle's.
+mismatches ∷ World → Retained → Hist → [String]
+mismatches w ret hist =
+  concat
+    [ [show c <> ": content " <> show got <> ", oracle " <> show want | got /= want]
+        <> [show c <> ": void " <> show (voidAt w ret c) <> ", oracle known " <> show (Set.member c known) | (voidAt w ret c == VoidKnown) /= Set.member c known]
+    | c@(x, y, z) ← innerCells (wScene w)
+    , let got = contentAt w ret c
+          want = cellAt (wSource w) (histChanges hist) (mustTile x y z)
+          known = histKnown hist
+    ]
+    <> (if pendingObligations (retainedHeader ret) == 0 then spaceMismatches w ret hist else [])
+
+-- | The scripted history: each step an exchange or a removal, applied to the model and the oracle together, the
+-- model drained after every step.
+data Step' = Swap [(Cell3, Cell)] | Remove Cell3
+  deriving stock (Eq, Show)
+
+play ∷ World → [Step'] → (Retained, Hist)
+play w = foldl step (fresh, start w)
+  where
+    step (ret, hist) (Swap entries) = case exchangeOn w ret entries of
+      Right (ExchangeStaged c) → (drain w (applied c ret), histExchange w hist entries)
+      Right ExchangeUnchanged → (ret, hist)
+      other → error ("exchange " <> show (map fst entries) <> ": " <> show other)
+    step (ret, hist) (Remove cell@(x, y, z)) = case stageRemoval (wEnv w) (retainedHeader ret) (retainedProvider ret) (allowance (wEnv w)) (mustTile x y z) of
+      Right (Staged c) → (drain w (applied c ret), histRemove w hist cell)
+      Right NoChange → (ret, hist)
+      other → error ("remove " <> show cell <> ": " <> show other)
+
+-- ---------------------------------------------------------------------------
+-- Worlds of the examples
+
+-- | A sealed row of air from x = 1 to 7 at y = 2, level 0, that the open sky reaches through a shaft above its
+-- first cell: every cell of it is known from the start.
+openRow ∷ World
+openRow = world (caveRow 2 0 1 7 <> [PatchSpec 1 2 1 4 shaft])
+
+-- | The same row with the passage at x = 4 left stone: a known chamber to the west and a sealed one to the east.
+gapRow ∷ World
+gapRow = world (caveRow 2 0 1 3 <> caveRow 2 0 5 7 <> [PatchSpec 1 2 1 4 shaft])
+
+-- | A sealed row from x = 1 to 7 and, beside its first cell, a shaft from the sky that stops one cell short of it.
+sealedRow ∷ World
+sealedRow = world (caveRow 2 0 1 7 <> [PatchSpec 1 3 1 4 shaft])
+
+-- | Solid rock with a shaft that the open sky reaches, ending above (5, 1, 2).
+rock ∷ World
+rock = world [PatchSpec 5 1 3 4 shaft]
+
+shaft ∷ CellSpec
+shaft = SpecAir
+
+-- ---------------------------------------------------------------------------
+-- The examples
+
+spec ∷ Spec
+spec = describe "Replacing cells" $ do
+  closureSpec
+  severedSpec
+  splitSpec
+  editedSpec
+  pairSpec
+  boundarySpec
+  exposureSpec
+  revisionSpec
+  boundedSpec
+  historySpec
+
+closureSpec ∷ Spec
+closureSpec = describe "a closed passage between known chambers" $ do
+  let w = openRow
+      (closed, candidate) = exchange w fresh [((4, 2, 0), stone)]
+      hist = histExchange w (start w) [((4, 2, 0), stone)]
+  it "keeps both chambers known and agrees with the oracle at once: the rebuild completes discovery where it was made" $ do
+    mismatches w closed hist `shouldBe` []
+    [voidAt w closed c | c ← [(2, 2, 0), (3, 2, 0), (5, 2, 0), (6, 2, 0)]] `shouldBe` replicate 4 VoidKnown
+    voidAt w closed (4, 2, 0) `shouldBe` NoVoidHere
+    pendingObligations (retainedHeader closed) `shouldBe` 0
+  it "makes the two chambers two classes" $ do
+    classOf w closed (3, 2, 0) `shouldNotBe` classOf w closed (5, 2, 0)
+  it "advances content once and neither knowledge nor anything else a closure does not change" $ do
+    (candidateTerrain candidate, candidateKnowledge candidate) `shouldBe` (True, False)
+    authContent (authorityOf closed) `shouldBe` Revision 1
+  it "reopens the passage: the restored cell is known space again and the chambers are one class" $ do
+    let (reopened, again) = exchange w closed [((4, 2, 0), air)]
+    candidateTerrain again `shouldBe` True
+    mismatches w reopened (histExchange w hist [((4, 2, 0), air)]) `shouldBe` []
+    voidAt w reopened (4, 2, 0) `shouldBe` VoidKnown
+    classOf w reopened (3, 2, 0) `shouldBe` classOf w reopened (5, 2, 0)
+
+severedSpec ∷ Spec
+severedSpec = describe "a passage closed while its discovery is pending" $ do
+  let w = gapRow
+      opened = removeAt w fresh (4, 2, 0)
+      closed = exchanged w opened [((4, 2, 0), stone)]
+  it "consumes the obligation the closure covers: the sealed chamber stays unknown and no work is left" $ do
+    pendingObligations (retainedHeader opened) `shouldBe` 1
+    pendingObligations (retainedHeader closed) `shouldBe` 0
+    mismatches w closed (start w) `shouldBe` []
+    voidAt w closed (6, 2, 0) `shouldBe` VoidUnknown
+    voidAt w closed (2, 2, 0) `shouldBe` VoidKnown
+  it "discovers the sealed chamber when the passage is opened again and its work is done" $ do
+    let reopened = drain w (removeAt w closed (4, 2, 0))
+    mismatches w reopened (histRemove w (start w) (4, 2, 0)) `shouldBe` []
+    voidAt w reopened (6, 2, 0) `shouldBe` VoidKnown
+
+splitSpec ∷ Spec
+splitSpec = describe "an unknown source component cut in two" $ do
+  let w = sealedRow
+      cut = (4, 2, 0)
+      (closed, candidate) = exchange w fresh [(cut, stone)]
+      hist0 = histExchange w (start w) [(cut, stone)]
+      join' = removeAt w closed (1, 3, 0)
+      hist1 = histRemove w hist0 (1, 3, 0)
+  it "leaves both parts unknown, in two classes" $ do
+    (candidateTerrain candidate, candidateKnowledge candidate) `shouldBe` (True, False)
+    mismatches w closed hist0 `shouldBe` []
+    [voidAt w closed c | c ← [(2, 2, 0), (6, 2, 0)]] `shouldBe` [VoidUnknown, VoidUnknown]
+    classOf w closed (2, 2, 0) `shouldNotBe` classOf w closed (6, 2, 0)
+  it "discovers the part that is joined to known space and not the other" $ do
+    let done = drain w join'
+    mismatches w done hist1 `shouldBe` []
+    [voidAt w done (x, 2, 0) | x ← [1, 2, 3]] `shouldBe` replicate 3 VoidKnown
+    [voidAt w done (x, 2, 0) | x ← [5, 6, 7]] `shouldBe` replicate 3 VoidUnknown
+  it "joins the parts again when the cell is restored, and finds the whole component known" $ do
+    let done = drain w join'
+        restored = exchanged w done [(cut, air)]
+    mismatches w restored (histExchange w hist1 [(cut, air)]) `shouldBe` []
+    [voidAt w restored (x, 2, 0) | x ← [1 .. 7]] `shouldBe` replicate 7 VoidKnown
+
+editedSpec ∷ Spec
+editedSpec = describe "an edited void cut in two" $ do
+  let w = rock
+      carve = [Remove (4, 1, z) | z ← [-1, 0, 1, 2]]
+      (carved, hist0) = play w carve
+      cut = (4, 1, 0)
+      closed = exchanged w carved [(cut, stone)]
+      hist1 = histExchange w hist0 [(cut, stone)]
+      opened = drain w (removeAt w closed (5, 1, 2))
+      hist2 = histRemove w hist1 (5, 1, 2)
+  it "starts as one sealed unknown run" $ do
+    mismatches w carved hist0 `shouldBe` []
+    [voidAt w carved (4, 1, z) | z ← [-1, 0, 1, 2]] `shouldBe` replicate 4 VoidUnknown
+  it "leaves two unknown pieces after the cut" $ do
+    mismatches w closed hist1 `shouldBe` []
+    classOf w closed (4, 1, -1) `shouldNotBe` classOf w closed (4, 1, 1)
+  it "discovers the piece the opening reaches and not the other" $ do
+    mismatches w opened hist2 `shouldBe` []
+    [voidAt w opened (4, 1, z) | z ← [1, 2]] `shouldBe` [VoidKnown, VoidKnown]
+    voidAt w opened (4, 1, -1) `shouldBe` VoidUnknown
+  it "keeps both pieces of a known run known when it is cut" $ do
+    let (known, histK) = play w (carve <> [Remove (5, 1, 2)])
+        cutK = exchanged w known [(cut, stone)]
+    mismatches w cutK (histExchange w histK [(cut, stone)]) `shouldBe` []
+    [voidAt w cutK (4, 1, z) | z ← [-1, 1, 2]] `shouldBe` replicate 3 VoidKnown
+    classOf w cutK (4, 1, -1) `shouldNotBe` classOf w cutK (4, 1, 1)
+
+pairSpec ∷ Spec
+pairSpec = describe "two cells exchanged together" $ do
+  let w = openRow
+  it "gives the same candidate in either order" $ do
+    let a = ((3, 2, 0), stone)
+        b = ((4, 2, 0), stone)
+    exchangeOn w fresh [a, b] `shouldBe` exchangeOn w fresh [b, a]
+  it "resolves a face the two cells share from their final cells" $ do
+    let settled = exchanged w fresh [((3, 2, 0), stone), ((4, 2, 0), stone)]
+    mismatches w settled (histExchange w (start w) [((3, 2, 0), stone), ((4, 2, 0), stone)]) `shouldBe` []
+  it "closes one cell and opens its neighbour as one candidate" $ do
+    let w' = sealedRow
+        pair = [((4, 2, 0), stone), ((4, 3, 0), air)]
+        settled = exchanged w' fresh pair
+    mismatches w' settled (histExchange w' (start w') pair) `shouldBe` []
+    voidAt w' settled (4, 3, 0) `shouldBe` VoidUnknown
+  it "refuses a request that names a tile twice, names none or names three" $ do
+    exchangeOn w fresh [((3, 2, 0), stone), ((3, 2, 0), slab)] `shouldBe` Right ExchangeInvalid
+    exchangeOn w fresh [] `shouldBe` Right ExchangeInvalid
+    exchangeOn w fresh [((3, 2, 0), stone), ((4, 2, 0), stone), ((5, 2, 0), stone)] `shouldBe` Right ExchangeInvalid
+
+boundarySpec ∷ Spec
+boundarySpec = describe "the upper boundary" $ do
+  let edge = bareWorld (SourceSpec ["stone"] [LayerSpec Nothing Nothing "stone" 0] [])
+      top = topEnd - 1
+  it "reaches the exterior through an open top and not through a sealed one" $ do
+    let opened = exchanged edge fresh [((0, 0, top), air)]
+        sealed = exchanged edge fresh [((0, 0, top - 2), air)]
+    voidAt edge opened (0, 0, top) `shouldBe` VoidKnown
+    voidAt edge sealed (0, 0, top - 2) `shouldBe` VoidUnknown
+
+exposureSpec ∷ Spec
+exposureSpec = describe "the solid that borders a closed cell" $ do
+  let w = world [PatchSpec 3 2 (-2) 4 shaft]
+      closedCell = (3, 2, 0)
+      settled = exchanged w fresh [(closedCell, stone)]
+  it "is known against a known void, and unknown once the only void that exposed it is filled" $ do
+    solidAt w fresh (4, 2, 0) `shouldBe` SolidKnown
+    solidAt w settled (4, 2, 0) `shouldBe` SolidUnknown
+  it "stays known where another known void still exposes it" $ do
+    solidAt w settled (4, 2, 1) `shouldBe` SolidKnown
+  it "keeps a part cut off from the sky known, in a class of its own" $ do
+    let hist = histExchange w (start w) [((3, 2, 1), stone)]
+        cutOff = exchanged w fresh [((3, 2, 1), stone)]
+    mismatches w cutOff hist `shouldBe` []
+    [voidAt w cutOff (3, 2, z) | z ← [-2, 0, 2]] `shouldBe` replicate 3 VoidKnown
+    classOf w cutOff (3, 2, -2) `shouldNotBe` classOf w cutOff (3, 2, 2)
+
+revisionSpec ∷ Spec
+revisionSpec = describe "the revision rule" $ do
+  let w = openRow
+  it "changes nothing, and advances nothing, when every final cell is the cell the model holds" $ do
+    exchangeOn w fresh [((4, 2, 0), air)] `shouldBe` Right ExchangeUnchanged
+    let closed = exchanged w fresh [((4, 2, 0), stone)]
+    exchangeOn w closed [((4, 2, 0), stone)] `shouldBe` Right ExchangeUnchanged
+  it "advances content once for a change of material alone and no knowledge" $ do
+    let closed = exchanged w fresh [((4, 2, 0), stone)]
+        (next, candidate) = exchange w closed [((4, 2, 0), slab)]
+    (candidateTerrain candidate, candidateKnowledge candidate) `shouldBe` (True, False)
+    authContent (authorityOf next) `shouldBe` Revision 2
+    voidAt w next (6, 2, 0) `shouldBe` VoidKnown
+  it "advances knowledge when void becomes known that was not" $ do
+    let g = gapRow
+        (_, opening) = exchange g fresh [((4, 2, 0), air)]
+    (candidateTerrain opening, candidateKnowledge opening) `shouldBe` (True, True)
+
+boundedSpec ∷ Spec
+boundedSpec = describe "a cut through space of huge extent" $ do
+  let reads' depth = snd (stageReplacementTraced (wEnv w) (retainedHeader fresh) (retainedProvider fresh) (allowance (wEnv w)) [(mustTile 2 2 (negate (depth `div` 2)), stone)])
+        where
+          w = longShaft depth
+      closed depth = exchanged (longShaft depth) fresh [((2, 2, negate (depth `div` 2)), stone)]
+  it "is charged the same whatever the extent" $ do
+    reads' 1000000000000 `shouldBe` reads' 1000
+  it "gives the part under the joined end the knowledge of the end and the rest none" $ do
+    let w = longShaft 1000000000000
+        done = drain w (removeAt w (closed 1000000000000) (2, 3, -3))
+    voidAt w done (2, 2, -3) `shouldBe` VoidKnown
+    voidAt w done (2, 2, negate 500000000000 + 1) `shouldBe` VoidKnown
+    voidAt w done (2, 2, negate 500000000000 - 1) `shouldBe` VoidUnknown
+    voidAt w done (2, 2, negate 1000000000000) `shouldBe` VoidUnknown
+
+-- | A sealed shaft of the given depth and one from the sky beside its top.
+longShaft ∷ Integer → World
+longShaft depth =
+  bareWorld
+    ( SourceSpec
+        ["stone", "slab"]
+        [LayerSpec Nothing (Just 4) "stone" 0]
+        [PatchSpec 2 2 (negate depth) (-2) shaft, PatchSpec 2 3 (-2) 4 shaft]
+    )
+
+-- | Every history of up to three steps over a small alphabet of closures, restorations and joins, played against the oracle:
+-- after the last step the model, drained, holds what the oracle's flood holds, whatever the order.
+historySpec ∷ Spec
+historySpec = describe "every short history" $ do
+  let sealedAlphabet = [Swap [((x, 2, 0), c)] | x ← [3, 4], c ← [stone, air]] <> [Remove (1, 3, 0), Remove (2, 3, 0)]
+      histories alphabet = concat [sequence (replicate n alphabet) | n ← [1 .. 3]]
+  it "keeps a sealed row's knowledge and classes equal to the flood's" $ do
+    let w = sealedRow
+        failures = [(h, m) | h ← histories sealedAlphabet, let (ret, hist) = play w h, let m = mismatches w (drain w ret) hist, not (null m)]
+    take 3 failures `shouldBe` []
+  it "keeps a carved shaft's knowledge and classes equal to the flood's" $ do
+    let w = rock
+        alphabet = [Remove (4, 1, z) | z ← [-1, 0, 1, 2]] <> [Swap [((4, 1, z), c)] | z ← [0, 1], c ← [stone, air]] <> [Remove (5, 1, 2)]
+        failures = [(h, m) | h ← histories alphabet, let (ret, hist) = play w h, let m = mismatches w (drain w ret) hist, not (null m)]
+    take 3 failures `shouldBe` []
+  it "keeps an open row's knowledge and classes equal to the flood's" $ do
+    let w = openRow
+        alphabet = [Swap [((x, 2, 0), c)] | x ← [3, 4], c ← [stone, air]] <> [Remove (4, 3, 0)]
+        failures = [(h, m) | h ← histories alphabet, let (ret, hist) = play w h, let m = mismatches w (drain w ret) hist, not (null m)]
+    take 3 failures `shouldBe` []
+

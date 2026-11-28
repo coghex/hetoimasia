@@ -19,6 +19,18 @@
 -- run and the void of a narrowed cell are unknown. Absent therefore means /confirmed/ unknown, which is a
 -- different fact from a record the provider has not supplied ('Unavailable').
 --
+-- A replacement of cells keeps the same records and adds three more, so that the classes it rebuilt from terrain are
+-- found by position and replay needs only the records and the immutable source:
+--
+-- @
+-- 'KeyRun' column lo       -> 'RecExactRun' hi c  a run of one exact cell: material and shape, whatever the source holds
+-- 'KeyMember' column i lo  -> 'RecMember' hi n    the void @i@ of the cells of @[lo, hi)@ of one column is in class @n@
+-- 'KeyCut' component axis at -> 'RecCut'          the grid of the source component is cut at this coordinate of the axis
+-- 'KeyPiece' component z y x i -> 'RecPiece' n    void @i@ of the piece of the component whose lowest cell is @(x, y, z)@ is in class @n@
+-- @
+--
+-- A class an exchange rebuilt is a 'ClassNode', named by an identity the header allocates and never reuses.
+--
 -- State, ownership and lifetime: none. Pure, immutable values.
 module Hetoimasia.Terrain.Internal.Discovery.Records
   ( Node (..)
@@ -27,11 +39,13 @@ module Hetoimasia.Terrain.Internal.Discovery.Records
   , Root (..)
   , Todo (..)
   , edgeCount
+  , RunValue (..)
   , Authority (..)
   , Header (..)
   , pendingObligations
   , Fetch (..)
   , Provider (..)
+  , unorderedProvider
   , keyBytes
   , recordBytes
   , entryBytes
@@ -41,6 +55,7 @@ module Hetoimasia.Terrain.Internal.Discovery.Records
 
 import Data.Int (Int64)
 import Data.Word (Word64, Word8)
+import Hetoimasia.Terrain.Cell (Cell)
 import Hetoimasia.Terrain.Changes (Replacement)
 import Hetoimasia.Terrain.Coordinate (TileCoord)
 import Hetoimasia.Terrain.Internal.Cell (Column)
@@ -55,10 +70,14 @@ import Hetoimasia.Terrain.Residency (ArenaId, Revision)
 -- extend or merge runs. A narrowed cell's node is named by its own level, which
 -- no edit changes, so it survives every split and coalescing of the storage run
 -- that holds the cell: equal adjacent masks share a run and keep separate voids.
+--
+-- A class a replacement rebuilt is a 'ClassNode': its identity is allocated by the header ('hIdent') and never reused, so no
+-- void, whatever position it is made at, inherits the class of one that was closed.
 data Node
   = SrcNode !ComponentKey
   | RunNode !Column !Int64
   | CellNode !Column !Int64
+  | ClassNode !Word64
   deriving stock (Eq, Ord, Show)
 
 -- | The ordered key of a retained record. Runs of one column are adjacent and
@@ -67,6 +86,13 @@ data RecordKey
   = KeyRun !Column !Int64
   | KeyLink !Node
   | KeyTodo !Word64
+  | -- | The class of a void of a run's cells: the column, the void's index in its cell and the lower level of the piece, so
+    -- the piece that holds a level is one floor lookup.
+    KeyMember !Column !Int !Int64
+  | -- | A cut of the grid of one source component: the component, the axis (0 X, 1 Y, 2 Z) and the coordinate.
+    KeyCut !ComponentKey !Word8 !Int64
+  | -- | A piece of the grid of one source component, by its lowest cell in (z, y, x) order and the void index.
+    KeyPiece !ComponentKey !Int64 !Int64 !Int64 !Int
   deriving stock (Eq, Ord, Show)
 
 -- | A union-find root: the members it holds and whether the class is known.
@@ -97,9 +123,13 @@ edgeCount = 7
 data Record
   = RecRun !Int64
   | RecMaskRun !Int64 !CornerMask
+  | RecExactRun !Int64 !Cell
   | RecRoot !Root
   | RecChild !Node
   | RecTodo !Todo
+  | RecMember !Int64 !Node
+  | RecCut
+  | RecPiece !Node
   deriving stock (Eq, Show)
 
 -- | The authority every candidate is bound to: the arena incarnation and the
@@ -122,6 +152,9 @@ data Header = Header
   , hHead ∷ !Word64
   , hTail ∷ !Word64
   , hBytes ∷ !Int
+  , hIdent ∷ !Word64
+  -- ^ The next class identity a replacement may allocate: zero while no replacement has been staged, which is how an
+  -- operation knows its history holds no rebuilt class and reads no membership record.
   }
   deriving stock (Eq, Show)
 
@@ -141,10 +174,31 @@ data Fetch a
 -- | The bounded window through which an operation reads retained records.
 -- 'fetchFloorRun' answers the run of a column with the greatest lower end at or
 -- below a level (a floor lookup): its two ends and what it does to its levels.
+--
+-- 'fetchFloor' and 'fetchNext' are the ordered reads of a replacement: the record with the greatest key at or below a key and
+-- the record with the least key above it, 'Absent' when there is none. The records an ordinary removal, narrowing or discovery
+-- step reads are the exact ones and the floor of a run, as before.
 data Provider = Provider
   { fetchRecord ∷ RecordKey → Fetch Record
-  , fetchFloorRun ∷ Column → Int64 → Fetch (Int64, Int64, Replacement)
+  , fetchFloorRun ∷ Column → Int64 → Fetch (Int64, Int64, RunValue)
+  , fetchFloor ∷ RecordKey → Fetch (RecordKey, Record)
+  , fetchNext ∷ RecordKey → Fetch (RecordKey, Record)
+  , providerLive ∷ !Bool
+  -- ^ Whether the retained value holds a replacement: only then does an operation read the membership records, so a history with
+  -- no replacement reads exactly the records it always did.
   }
+
+-- | What a run does to its levels, as a provider answers a floor lookup: a source-relative tag (air, or a corner mask of
+-- the level's own material), or one exact cell in every level.
+data RunValue
+  = RunTag !Replacement
+  | RunExact !Cell
+  deriving stock (Eq, Show)
+
+-- | A provider of the records an ordinary removal, narrowing or discovery step reads and of no replacement: every ordered read it is
+-- asked is a record it has not supplied.
+unorderedProvider ∷ (RecordKey → Fetch Record) → (Column → Int64 → Fetch (Int64, Int64, RunValue)) → Provider
+unorderedProvider record floorRun' = Provider record floorRun' Unavailable Unavailable False
 
 -- | The accounted bytes of a node key: a source component key holds a tile and
 -- three optional parameters, a run a column and a level.
@@ -152,6 +206,7 @@ nodeKeyBytes ∷ Node → Int
 nodeKeyBytes (SrcNode _) = 96
 nodeKeyBytes (RunNode _ _) = 40
 nodeKeyBytes (CellNode _ _) = 40
+nodeKeyBytes (ClassNode _) = 16
 
 -- | The container overhead of one retained entry.
 entryOverheadBytes ∷ Int
@@ -162,6 +217,9 @@ keyBytes ∷ RecordKey → Int
 keyBytes (KeyRun _ _) = 32
 keyBytes (KeyLink node) = 8 + nodeKeyBytes node
 keyBytes (KeyTodo _) = 16
+keyBytes (KeyMember _ _ _) = 40
+keyBytes (KeyCut _ _ _) = 8 + 96 + 16
+keyBytes (KeyPiece _ _ _ _ _) = 8 + 96 + 32
 
 -- | The accounted bytes of a record's value.
 recordBytes ∷ Record → Int
@@ -170,6 +228,10 @@ recordBytes (RecMaskRun _ _) = 16
 recordBytes (RecRoot _) = 16
 recordBytes (RecChild node) = 8 + nodeKeyBytes node
 recordBytes (RecTodo _) = 40
+recordBytes (RecExactRun _ _) = 24
+recordBytes (RecMember _ node) = 8 + nodeKeyBytes node
+recordBytes RecCut = 0
+recordBytes (RecPiece node) = nodeKeyBytes node
 
 -- | The accounted bytes of one entry: key, value and container overhead. At most
 -- 'Hetoimasia.Terrain.Internal.Discovery.Limits.maxRecordBytes'.

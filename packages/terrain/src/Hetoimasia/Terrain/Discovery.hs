@@ -235,6 +235,8 @@ module Hetoimasia.Terrain.Discovery
   , pendingObligations
   , Fetch (..)
   , Provider (..)
+  , RunValue (..)
+  , unorderedProvider
   , recordProvider
   , entryBytes
 
@@ -267,6 +269,18 @@ module Hetoimasia.Terrain.Discovery
   , stepDiscoveryTraced
   , ReadSet (..)
 
+    -- * Replacing cells
+  , ExchangeOutcome (..)
+  , Preparation
+  , Prepared (..)
+  , beginReplacement
+  , stepReplacement
+  , stageReplacement
+  , stageReplacementTraced
+  , preparationReads
+  , queryContent
+  , queryClass
+
     -- * Retained state
   , Retained
   , newRetained
@@ -276,6 +290,7 @@ module Hetoimasia.Terrain.Discovery
   , retainedBytes
   , retainedRemovals
   , retainedReplacements
+  , retainedExactRuns
   , retainedFromRecords
   , ApplyError (..)
   , applyCandidate
