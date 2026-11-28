@@ -14,7 +14,7 @@ import Data.Maybe (fromMaybe)
 import Hetoimasia.Terrain.Cell (Cell (..), maxMaterialIdBytes, mkMaterialId)
 import Hetoimasia.Terrain.Shape (mkShapeId)
 import Hetoimasia.Terrain.Coordinate (TileCoord, decomposeTile)
-import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..), modelRegions, regionCoord)
+import Hetoimasia.Terrain.Residency (ArenaId (..), LimitsSpec (..), Revision (..), modelRegions, regionCoord)
 import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Runtime.Receipt
 import Hetoimasia.Terrain.Runtime.Settlement
@@ -529,35 +529,32 @@ spec = describe "An arena's edit receipts" $ do
         atomically (takeSTM svc handle) >>= (`shouldBe` TakeReleased)
         inspectInvariants svc >>= (`shouldBe` [])
 
-  -- what is known at admission is still settled by the owner: nothing of a receipted request is delivered in the submitting thread
-  it "settles a stale receipted request in the owner's arbitration, after its gate, once, and keeps no slot" $ do
-    gate ← newDisarmedGate
-    withGatedService defaultConfig alwaysAdmitting (\case PointPreparing _ → True; _ → False) gate $ \svc → do
+  -- what the arena decides at admission from its own state settles at admission, whatever the host or the command pool says
+  it "delivers a stale receipted request's failure when the submission returns, with its host withholding eligibility and the command pool full" $
+    withService (configWith (\limits → limits {specQueuedCommands = 2})) $ \svc → do
       (_, lease) ← openMain svc "main"
       solid ← cellNow svc lease solidAt
-      host ← newHost True
-      armGate gate
+      -- two reads pending behind hosts that are not eligible fill the pool: another request is refused as busy
+      holders ← forM [tile 0 0 0, tile 1 0 0] $ \at → do
+        host ← newHost False
+        void (okOf (cellWith svc (hostEndpoint svc Nothing host) lease at))
+        pure host
+      cellAt svc lease (tile 2 0 0) <&> refusedWith >>= (\found → case found of Just (RefusedBusy _) → pure (); other → expectationFailure ("the pool is not full: " <> show other))
+      host ← newHost False
       handle ← okOf (receiptedRemoveWith svc (hostEndpoint svc Nothing host) lease (op 1) (requestOf 9 [removing solidAt solid]))
-      awaitReached gate
-      -- admitted and pending, not settled at admission, with no slot reserved for it
-      settledOf host >>= (`shouldBe` [])
-      slots svc lease >>= (`shouldBe` Just (0, 0))
-      disarmGate gate
-      openGate gate
-      waitFor (readTVar (hostSettled host) >>= check . not . null)
+      -- delivered already, though the host would never grant it and no command slot was free
       settledOf host >>= (`shouldBe` [Failed StaleView])
-      -- a failure leaves no record to take
       atomically (takeSTM svc handle) >>= (`shouldBe` TakeReleased)
       slots svc lease >>= (`shouldBe` Just (0, 0))
-      settleChecks svc
+      forM_ holders grant
 
   it "records a provider defect, and leaves nothing to take, when the callback that settles a stale receipted request throws" $
     withService defaultConfig $ \svc → do
       (_, lease) ← openMain svc "main"
       solid ← cellNow svc lease solidAt
       let throwing = Endpoint {endpointReady = pure (), endpointEligible = pure True, endpointSettle = \_ → throwSTM (ErrorCall "the host's settlement failed"), endpointPrepare = Nothing}
+      -- the failure is decided and delivered at admission; the callback throws, which is recorded and never escapes into the submitter
       handle ← okOf (receiptedRemoveWith svc throwing lease (op 1) (requestOf 9 [removing solidAt solid]))
-      awaitOwnerStopped svc
       inspectDefects svc >>= \d → d `shouldSatisfy` \found → case found of ProviderDefect _ : _ → True; _ → False
       atomically (takeSTM svc handle) >>= (`shouldBe` TakeReleased)
-      inspectInvariants svc >>= (`shouldBe` [])
+      slots svc lease >>= (`shouldBe` Just (0, 0))
