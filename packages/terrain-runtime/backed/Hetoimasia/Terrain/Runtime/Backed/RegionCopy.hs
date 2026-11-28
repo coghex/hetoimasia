@@ -6,10 +6,12 @@
 -- incarnation's immutable source (shared, never copied: an incarnation's source never changes, so
 -- the incarnation is its identity) and, for each held region, two independent parts:
 --
--- * /terrain/: the removed intervals of the region's 256 columns, clipped to its 32 levels. With the
---   source they answer every cell (a removed cell is air, every other cell is the source's), and a
---   consumer turns them into 'Hetoimasia.Terrain.Changes.Changes' with
---   'Hetoimasia.Terrain.Changes.changesFromIntervals'. A pristine region holds none.
+-- * /terrain/: the replacement runs of the region's 256 columns, clipped to its 32 levels, each tagged
+--   air or with the nonzero corner mask its levels keep. With the source they answer every cell (a
+--   level in an air run is air, a level in a mask run is the source's cell limited to that mask, every
+--   other cell is the source's), and a consumer turns them into 'Hetoimasia.Terrain.Changes.Changes'
+--   with 'Hetoimasia.Terrain.Changes.changesFromReplacements' or reads one cell with 'regionCell'.
+--   A pristine region holds none.
 -- * /knowledge/: what #661's discovery model knows of every cell ('D.queryCell'), as the compressed
 --   column runs of 'D.RegionKnowledge': a region whose answer is uniform is one class of one run.
 --
@@ -19,7 +21,7 @@
 --
 -- Both parts are kept packed in one short byte string each, so what a snapshot holds is accounted
 -- object by object ('snapshotFootprint', an upper bound of its heap) and grows with the region's
--- intervals and knowledge runs, never with its 8,192 cells.
+-- runs and knowledge runs, never with its 8,192 cells.
 --
 -- State, ownership and lifetime: none here; the value is immutable. The service owns a snapshot's
 -- charge and its release (see "Hetoimasia.Terrain.Runtime").
@@ -65,6 +67,7 @@ module Hetoimasia.Terrain.Runtime.Backed.RegionCopy
   , regionReservation
   ) where
 
+import Control.Monad (guard)
 import Data.Bits (shiftL, shiftR, (.&.))
 import Data.ByteString.Short (ShortByteString)
 import qualified Data.ByteString.Short as SBS
@@ -73,12 +76,13 @@ import Data.List (sortOn)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Word (Word64, Word8)
-import Hetoimasia.Terrain.Cell (Cell (..), Column (..), ZRange, mkZRange, zRangeHi, zRangeLo)
-import Hetoimasia.Terrain.Changes (Replacement (..), changeColumnBytes, emptyChanges, replacementRunBytes, replacementRunsMeetingLevels)
+import Hetoimasia.Terrain.Cell (Cell, Column (..), ZRange, mkZRange)
+import Hetoimasia.Terrain.Changes (ChangeLimits (..), Replacement (..), changeColumnBytes, changesFromReplacements, replacementRunBytes, replacementRunsMeetingLevels)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord (..), axisFromInteger, axisValue, decomposeTile)
 import qualified Hetoimasia.Terrain.Discovery as D
 import Hetoimasia.Terrain.Query (cellAt)
 import Hetoimasia.Terrain.Residency (ArenaId, Revision)
+import Hetoimasia.Terrain.Shape (cornerMaskValue, mkCornerMask)
 import Hetoimasia.Terrain.Runtime.Backed.Gather (GatherRun)
 import Hetoimasia.Terrain.Source (Source)
 
@@ -142,11 +146,16 @@ regionSnapshotSource = rsSource
 regionSnapshotRegions ∷ RegionSnapshot → [RegionCoord]
 regionSnapshotRegions = Map.keys . rsRegions
 
--- | A held region's removed intervals, @[lo, hi)@ in absolute levels, clipped to its 32 levels.
-regionTerrain ∷ RegionSnapshot → RegionCoord → RegionPart [(Column, ZRange)]
+-- | A held region's replacement runs, @[lo, hi)@ in absolute levels, clipped to its 32 levels, each tagged
+-- 'ReplaceAir' or 'ReplaceMask' with a nonzero corner mask (the tagged runs of the arena's store, as
+-- 'Hetoimasia.Terrain.Changes.replacementRuns' reports them). A client that inspects runs handles both
+-- tags, or reads a cell with 'regionCell'; a run of the air tag alone is what a removal-only history holds.
+regionTerrain ∷ RegionSnapshot → RegionCoord → RegionPart [(Column, ZRange, Replacement)]
 regionTerrain snapshot region = case Map.lookup region (rsRegions snapshot) of
   Nothing → PartNotHeld
-  Just copy → maybe PartUnavailable (PartReady . unpackTerrain region) (rcTerrain copy)
+  Just copy → case rcTerrain copy of
+    Nothing → PartUnavailable
+    Just packed → maybe PartUnavailable PartReady (unpackTerrain region packed)
 
 -- | A held region's knowledge.
 regionKnowledge ∷ RegionSnapshot → RegionCoord → RegionPart D.RegionKnowledge
@@ -156,17 +165,16 @@ regionKnowledge snapshot region = case Map.lookup region (rsRegions snapshot) of
     Nothing → PartUnavailable
     Just packed → maybe PartUnavailable PartReady (unpackKnowledge region packed)
 
--- | What a cell holds as of the snapshot: air where it was removed, the source's cell otherwise.
+-- | What a cell holds as of the snapshot: the source's cell with the replacement run its level lies in
+-- applied (air for an air run, the cell limited to its mask for a mask run), as 'cellAt' answers at the
+-- copy's content revision.
 regionCell ∷ RegionSnapshot → TileCoord → RegionPart Cell
-regionCell snapshot tile@(TileCoord x y z) = case regionTerrain snapshot (fst (decomposeTile tile)) of
+regionCell snapshot tile@(TileCoord x y _) = case regionTerrain snapshot (fst (decomposeTile tile)) of
   PartNotHeld → PartNotHeld
   PartUnavailable → PartUnavailable
-  PartReady intervals
-    | or [lo <= level && level < hi | (Column cx cy, range) ← intervals, cx == x, cy == y, let (lo, hi) = zBounds range] → PartReady Air
-    | otherwise → PartReady (cellAt (rsSource snapshot) emptyChanges tile)
-  where
-    level = toInteger (axisValue z)
-    zBounds range = (zRangeLo range, zRangeHi range)
+  PartReady runs → case changesFromReplacements (ChangeLimits maxBound) [run | run@(Column cx cy, _, _) ← runs, cx == x, cy == y] of
+    Right changes → PartReady (cellAt (rsSource snapshot) changes tile)
+    Left _ → PartUnavailable
 
 -- | What is known of a cell as of the snapshot.
 regionCellKnowledge ∷ RegionSnapshot → TileCoord → RegionPart D.CellKnowledge
@@ -193,48 +201,56 @@ workPerLevelEvaluations (RegionWork _ _ _ _ _ n) = n
 -- ---------------------------------------------------------------------------
 -- Packing
 
--- | Pack a region's removed runs (the air runs of its own columns, @[lo, hi)@, as read over its levels
--- and one beyond) clipped to its 32 levels: for each column with an interval, ascending by its local
--- index @y * 16 + x@, the index, the count and each interval's ends relative to the region's floor. The
--- part is the removed-interval form: a run limited to a corner mask is not in it (its levels are
--- occupied, and a copy's tagged replacements are a later change of the part's form).
+-- | Pack a region's replacement runs (the runs of its own columns, @[lo, hi)@, as read over its levels
+-- and one beyond) clipped to its 32 levels: for each column with a run, ascending by its local index
+-- @y * 16 + x@, the index, the count and each run's ends relative to the region's floor and its tag (0
+-- for air, otherwise the corner mask, 1 to 15). A column holds at most 32 runs, one for each level.
 packTerrain ∷ RegionCoord → [GatherRun] → ShortByteString
 packTerrain region runs =
   SBS.pack . concat $
-    [ fromIntegral index : fromIntegral (length intervals) : concat [[fromIntegral (lo - z0), fromIntegral (hi - z0)] | (lo, hi) ← intervals]
-    | (index, intervals) ← Map.toAscList byColumn
-    , not (null intervals)
+    [ fromIntegral index : fromIntegral (length column) : concat [[fromIntegral (lo - z0), fromIntegral (hi - z0), tagByte tag] | (lo, hi, tag) ← column]
+    | (index, column) ← Map.toAscList byColumn
+    , not (null column)
     ]
   where
     (x0, y0, z0) = origin region
     byColumn =
-      Map.map (sortOn fst) . Map.fromListWith (<>) $
-        [ (localIndex, [(max z0 lo, min (z0 + 32) hi)])
-        | (Column x y, lo, hi, ReplaceAir) ← runs
+      Map.map (sortOn (\(lo, _, _) → lo)) . Map.fromListWith (<>) $
+        [ (localIndex, [(max z0 lo, min (z0 + 32) hi, tag)])
+        | (Column x y, lo, hi, tag) ← runs
         , let cx = axisValue x - x0
               cy = axisValue y - y0
               localIndex = cy * 16 + cx
         , cx >= 0 && cx < 16 && cy >= 0 && cy < 16
         , hi > z0 && lo < z0 + 32
         ]
+    tagByte = \case
+      ReplaceAir → 0
+      ReplaceMask mask → fromIntegral (cornerMaskValue mask)
 
--- | The removed intervals a packed terrain part holds, in absolute levels.
-unpackTerrain ∷ RegionCoord → ShortByteString → [(Column, ZRange)]
+-- | The replacement runs a packed terrain part holds, in absolute levels; 'Nothing' for bytes that do not
+-- describe a region's runs (a truncated column, a tag outside 0 to 15 or an end outside the region).
+unpackTerrain ∷ RegionCoord → ShortByteString → Maybe [(Column, ZRange, Replacement)]
 unpackTerrain region packed = go (SBS.unpack packed)
   where
     (x0, y0, z0) = origin region
-    go (index : count : rest) =
-      let (ends, more) = splitAt (2 * fromIntegral count) rest
+    go [] = Just []
+    go (index : count : rest) = do
+      let (body, more) = splitAt (3 * fromIntegral count) rest
           (cy, cx) = fromIntegral index `divMod` 16
-       in [ (column, range)
-          | Just column ← [columnOf (x0 + cx) (y0 + cy)]
-          , (lo, hi) ← pairs ends
-          , Right range ← [mkZRange (toInteger (z0 + fromIntegral lo)) (toInteger (z0 + fromIntegral hi))]
-          ]
-            <> go more
-    go _ = []
-    pairs (a : b : rest) = (a, b) : pairs rest
-    pairs _ = []
+      guard (length body == 3 * fromIntegral count)
+      column ← columnOf (x0 + cx) (y0 + cy)
+      here ← traverse (run column) (triples body)
+      (here <>) <$> go more
+    go _ = Nothing
+    run column (lo, hi, tag) = do
+      range ← either (const Nothing) Just (mkZRange (toInteger (z0 + fromIntegral lo)) (toInteger (z0 + fromIntegral hi)))
+      replacement ← case tag of
+        0 → Just ReplaceAir
+        mask → ReplaceMask <$> either (const Nothing) Just (mkCornerMask (fromIntegral mask))
+      pure (column, range, replacement)
+    triples (a : b : c : rest) = (a, b, c) : triples rest
+    triples _ = []
 
 -- | Pack a region's knowledge: the number of classes (two bytes), then each class's run count and each
 -- run's first level relative to the region's floor and its knowledge's code, then (only when there is
@@ -329,12 +345,11 @@ regionEntryBytes = objectBytes 5 + objectBytes 3 + objectBytes 3 + 2 * objectByt
 shortBytes ∷ Int → Word64
 shortBytes n = objectBytes 1 + objectBytes 1 + wordBytes * ((fromIntegral n + 7) `div` 8)
 
--- | The most one held region can hold: its entry, a terrain part of 256 columns each with the most
--- intervals 32 levels can hold (16: air runs are coalesced, so two are a level apart, whatever mask runs lie
--- between them), and a
+-- | The most one held region can hold: its entry, a terrain part of 256 columns each with the most runs
+-- 32 levels can hold (32: runs of different tags may alternate at every level), three bytes each, and a
 -- knowledge part of 256 distinct classes each of 32 runs with the column map.
 worstRegionBytes ∷ Word64
-worstRegionBytes = regionEntryBytes + shortBytes (256 * (2 + 2 * 16)) + shortBytes (2 + 256 * (1 + 2 * 32) + 256)
+worstRegionBytes = regionEntryBytes + shortBytes (256 * (2 + 3 * 32)) + shortBytes (2 + 256 * (1 + 2 * 32) + 256)
 
 -- | What one region's build keeps while it runs, at the package's accounted figures: the replacement runs
 -- its two reads keep and the same runs indexed for its plan (320 columns over 34 levels each, a run a level

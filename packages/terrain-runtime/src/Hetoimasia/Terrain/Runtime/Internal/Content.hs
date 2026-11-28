@@ -17,6 +17,7 @@ module Hetoimasia.Terrain.Runtime.Internal.Content
     -- * Removal
   , Prepared (..)
   , prepareRemoval
+  , prepareNarrowing
   , rebuildCell
 
     -- * Snapshots
@@ -32,10 +33,11 @@ import Data.Word (Word64)
 import Hetoimasia.Terrain.Cell
 import Hetoimasia.Terrain.Changes
 import Hetoimasia.Terrain.Coordinate
-import Hetoimasia.Terrain.Palette (Palette)
+import Hetoimasia.Terrain.Palette (Palette, internCell)
 import Hetoimasia.Terrain.Residency
 import Hetoimasia.Terrain.Resident
 import Hetoimasia.Terrain.Segment (segmentMetadataBytes, segmentPayloadBytes)
+import Hetoimasia.Terrain.Shape (CornerMask, cornerMaskValue)
 import Hetoimasia.Terrain.Source (Source)
 
 -- | The levels of one vertical region.
@@ -147,17 +149,46 @@ prepareRemoval limits source changes tile = do
           , preparedRetained = if after > before then fromIntegral (after - before) else 0
           }
 
--- | THE RESIDENT DETAIL OF A REMOVED CELL IS PATCHED, NEVER RE-DERIVED: the segment holding the cell
--- keeps every other cell as it was and the cell becomes air ('removeResidentCell'), over the residency
--- as it is now. A re-derivation would rebuild the whole segment from the runs the removal read, which
--- are only those around its cell. Measures what the patched segment accounts beyond the old one (a
--- removal adds no material: the palette is unchanged). Bounded (one segment) and pure.
-rebuildCell ∷ Palette → Resident → TileCoord → Either String (Palette, Resident, Word64)
-rebuildCell palette resident tile = do
+-- | Narrow a cell the caller observed, from source plus changes: 'Nothing' when the current cell is not the observed one (a
+-- duplicate, a changed or a removed cell: the request settles stale). A pair that is no narrowing or a result over the run limit
+-- is a typed refusal; nothing partial is built. A success always changes the cell.
+prepareNarrowing ∷ ChangeLimits → Source → Changes → TileCoord → Cell → CornerMask → Either String (Maybe Prepared)
+prepareNarrowing limits source changes tile expected target = case narrowCell limits source tile expected target changes of
+  Left StaleObservation → Right Nothing
+  Left refusal → Left (show refusal)
+  Right changes' → do
+    let TileCoord x y z = tile
+        column = Column x y
+        level = toInteger (axisValue z)
+        tag = if cornerMaskValue target == 0 then ReplaceAir else ReplaceMask target
+    range ← either (Left . show) Right (mkZRange level (level + 1))
+    working ← either (Left . show) Right (changesFromReplacements limits [(column, range, tag)])
+    let before = changesBytes changes
+        after = changesBytes changes'
+    Right
+      ( Just
+          Prepared
+            { preparedChanged = True
+            , preparedChanges = changes'
+            , preparedWorking = working
+            , preparedRetained = if after > before then fromIntegral (after - before) else 0
+            }
+      )
+
+-- | THE RESIDENT DETAIL OF AN EDITED CELL IS PATCHED, NEVER RE-DERIVED: the segment holding the cell
+-- keeps every other cell as it was and the cell becomes the one the edit left (air for a removal, the
+-- corner solid of a narrowing: 'replaceResidentCell'), over the residency as it is now. A re-derivation
+-- would rebuild the whole segment from the runs the edit read, which are only those around its cell.
+-- Measures what the patched segment accounts beyond the old one (an edit adds no material: the
+-- palette holds the cell's material already, and interning it changes nothing). Bounded (one segment)
+-- and pure.
+rebuildCell ∷ Palette → Resident → TileCoord → Cell → Either String (Palette, Resident, Word64)
+rebuildCell palette0 resident tile cell = do
   let TileCoord x y z = tile
       column = Column x y
       bytesOf r = let (_, payload, metadata) = columnsSegmentStats r [column] in payload + metadata
-  resident' ← either (Left . show) Right (removeResidentCell resident column (axisValue z))
+  (packed, palette) ← either (Left . show) Right (internCell cell palette0)
+  resident' ← either (Left . show) Right (replaceResidentCell resident column (axisValue z) packed)
   let before = bytesOf resident
       after = bytesOf resident'
   Right (palette, resident', if after > before then after - before else 0)

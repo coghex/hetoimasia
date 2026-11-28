@@ -114,6 +114,7 @@ import qualified Hetoimasia.Terrain.Runtime.Backed.WriteProbe as WriteProbe
 import Hetoimasia.Terrain.Palette (Palette, PaletteError, emptyPalette, internSourceMaterials)
 import Hetoimasia.Terrain.Runtime.Internal.Content (Prepared (..))
 import Hetoimasia.Terrain.Runtime.Internal.Core
+import Hetoimasia.Terrain.Shape (CornerMask)
 import Hetoimasia.Terrain.Runtime.Internal.Types hiding (OwnerPhase (..))
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Service
   ( Backing
@@ -141,7 +142,7 @@ import Hetoimasia.Terrain.Runtime.Store.Internal.Admission (Admission)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format (PageNo, StoreIdentity (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Model (ActiveView (..), Condition (..), GrowthProposal, Store, activeView, storeConfig, TxnId, conditions, oldestPin, pauseFor, storeFromRoots, storeHeader, storeRoots, storeVersion)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan (Plan, RamCharge (..))
-import Hetoimasia.Terrain.Runtime.Store.Internal.Protocol (discoveryPlanner, maintenancePlanner, removalPlanner)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Protocol (discoveryPlanner, maintenancePlanner, narrowingPlanner, removalPlanner)
 import Hetoimasia.Terrain.Runtime.Store.Internal.State (Roots (..), StoreConfig, emptyRoots, maxReaders, readStepPages, windowPageBytes)
 import Hetoimasia.Terrain.Source (Source)
 
@@ -332,10 +333,7 @@ pauseArena svc aid condition fault = do
       IoRead → Just FaultRead
       IoWrite → Just FaultWrite
       _ → Nothing
-    isPendingRemoval req = case (reqCmd req, reqPhase req) of
-      (CRemove {}, Done) → False
-      (CRemove {}, _) → True
-      _ → False
+    isPendingRemoval req = isEdit req && not (isDone req)
 
 -- ---------------------------------------------------------------------------
 -- Opening
@@ -810,7 +808,8 @@ stepGatherTask svc key deliver = do
 
 -- | Who may take the session's slot.
 data Contender
-  = ContendRemoval !RequestId !ArenaId !TileCoord
+  = -- | A whole-cell removal, or (with the corners it keeps) a narrowing.
+    ContendRemoval !RequestId !ArenaId !TileCoord !(Maybe CornerMask)
   | ContendGrowth !RequestId !ArenaId !GrowthProposal
   | ContendRelease !RequestId !ArenaId
   | ContendDiscovery !ArenaId
@@ -869,8 +868,8 @@ contenders st = do
       | otherwise → [e, i]
   where
     needsMaintenance aid = Set.member aid (stateNeedsMaintenance st)
-    waitingRemoval (_, req) = case (reqCmd req, reqPhase req, reqArena req >>= \aid → Map.lookup aid (stateArenas st)) of
-      (CRemove {}, phase, Just arena)
+    waitingRemoval (_, req) = case (isEdit req, reqPhase req, reqArena req >>= \aid → Map.lookup aid (stateArenas st)) of
+      (True, phase, Just arena)
         | notDone phase
         , null (conditions (arenaStore arena))
         , maybe True (not . needsMaintenance) (reqArena req) →
@@ -892,18 +891,20 @@ contenders st = do
       CColumn {} → True
       CSurface {} → True
       CRemove {} → True
+      CNarrow {} → True
       CKnowledge {} → True
       _ → False
     eligibleRemoval firstPending (rid, req) = case (reqCmd req, reqPhase req, reqArena req >>= \aid → (,) aid <$> Map.lookup aid (stateArenas st)) of
-      (CRemove tile _, StagedPhase sg, Just (aid, arena))
-        | Map.lookup aid firstPending `elem` [Nothing, Just rid]
-        , StagedRemoval prepared ← stagedWork sg
+      (cmd, StagedPhase sg, Just (aid, arena))
+        | Just (tile, narrowing) ← editTarget cmd
+        , Map.lookup aid firstPending `elem` [Nothing, Just rid]
+        , StagedEdit prepared ← stagedWork sg
         , preparedChanged prepared
         , stagedRevision sg == arenaRevision arena
         , null (conditions (arenaStore arena))
         , not (needsMaintenance aid) → do
             eligible ← endpointEligible (reqEndpoint req)
-            pure [ContendRemoval rid aid tile | eligible]
+            pure [ContendRemoval rid aid tile narrowing | eligible]
       -- growth is admissible while paused: it is how a capacity pause is cleared (it changes no content)
       (CGrow _, StagedPhase sg, Just (aid, arena))
         | StagedGrowth proposal ← stagedWork sg
@@ -965,7 +966,8 @@ grantSlot svc contender = do
     ContendRelease rid aid → live aid $ \arena → do
       writeTVar (serviceState svc) st {stateSlot = Just (SlotTask aid (SlotRelease rid) (SlotGrow Growth.startRelease) Nothing WakeNow False (basisOf arena))}
       pure True
-    ContendRemoval rid aid tile → live aid $ \arena → txn aid arena (SlotRemoval rid) (removalPlanner (arenaEnv arena) (arenaStore arena) tile)
+    ContendRemoval rid aid tile Nothing → live aid $ \arena → txn aid arena (SlotRemoval rid) (removalPlanner (arenaEnv arena) (arenaStore arena) tile)
+    ContendRemoval rid aid tile (Just target) → live aid $ \arena → txn aid arena (SlotRemoval rid) (narrowingPlanner (arenaEnv arena) (arenaStore arena) tile target)
     ContendDiscovery aid → live aid $ \arena → txn aid arena SlotDiscovery (discoveryPlanner (arenaEnv arena) (arenaStore arena))
     ContendReclaim aid → live aid $ \arena → txn aid arena SlotReclaim (maintenancePlanner (arenaStore arena))
     -- a write probe is a transaction: its worst-case credits are reserved like any other's

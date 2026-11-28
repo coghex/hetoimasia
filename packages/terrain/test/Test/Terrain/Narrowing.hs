@@ -109,6 +109,7 @@ runsOfTag changes = [(toInteger (zRangeLo r), toInteger (zRangeHi r), p) | (r, p
 spec ∷ Spec
 spec = describe "Tagged replacements" $ do
   narrowingSpec
+  residentPatchSpec
   runSpec
   accountingSpec
   mergeSpec
@@ -161,6 +162,24 @@ narrowingSpec = describe "conditional narrowing" $ do
 -- | Narrow levels 2, 3 and 4 (material @a@, @a@, @b@) to corners 12: one run.
 crossRun ∷ Changes
 crossRun = foldl (\changes (z, m) → must (narrowAt changes z (corner m 15) 12)) emptyChanges [(2, "a"), (3, "a"), (4, "b")]
+
+residentPatchSpec ∷ Spec
+residentPatchSpec = describe "the resident patch of an edited cell" $
+  it "sets the one resident cell to a corner solid or air, leaves every other level as it was, and ignores a level no segment holds" $ do
+    let palette = must (internSourceMaterials fixture emptyPalette)
+        column' = mustColumn 0 0
+        resident0 = snd (must (materialize 8192 fixture emptyChanges palette emptyResident column' (mustRange 0 6)))
+        read' res z = must (residentCell palette res (tile z))
+        patched cell z res = case internCell cell palette of
+          Right (packed, _) → must (replaceResidentCell res column' (fromInteger z) packed)
+          Left failure → error (show failure)
+        narrowedOnce = patched (corner "a" 14) 2 resident0
+        gone = patched Air 2 narrowedOnce
+    [read' narrowedOnce z | z ← [0 .. 5]] `shouldBe` [Just (base z) | z ← [0, 1]] <> [Just (corner "a" 14)] <> [Just (base z) | z ← [3 .. 5]]
+    read' gone 2 `shouldBe` Just Air
+    [read' gone z | z ← [0, 1, 3, 4, 5]] `shouldBe` [Just (base z) | z ← [0, 1, 3, 4, 5]]
+    -- a level no segment holds stays unmaterialized, not air
+    read' (patched Air 9 resident0) 9 `shouldBe` Nothing
 
 runSpec ∷ Spec
 runSpec = describe "runs" $ do

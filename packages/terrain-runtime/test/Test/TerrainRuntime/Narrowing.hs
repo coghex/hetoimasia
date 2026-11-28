@@ -1,0 +1,382 @@
+-- | The conditional corner edit through the live arena ('narrowAt', 'narrowWith'): what a narrowing
+-- publishes and refuses, how it settles against another edit, a cancellation and a storage failure,
+-- and that every read of the arena (a cell, a column, a surface, a resident snapshot, a regional
+-- copy, knowledge and a reload after eviction) answers the one committed cell at its revision.
+--
+-- Every example decides its race by a gate or a grant, never by a delay, and asserts the outcome
+-- (the cell, the revision, the settlement), never the order or number of steps behind it.
+module Test.TerrainRuntime.Narrowing (spec) where
+
+import Control.Concurrent.STM
+import Control.Monad (foldM, forM_, void)
+import qualified Data.ByteString.Short as SBS
+import Data.Maybe (fromMaybe)
+import Data.Word (Word64)
+import Hetoimasia.Terrain.Cell (Cell (..), Column, cellOccupant)
+import Hetoimasia.Terrain.Changes (Replacement (..), narrowedCell)
+import Hetoimasia.Terrain.Coordinate (TileCoord, decomposeTile)
+import qualified Hetoimasia.Terrain.Discovery as D
+import Hetoimasia.Terrain.Query (Occupied (..), Run (..))
+import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..), modelRegions, regionCoord)
+import Hetoimasia.Terrain.Runtime
+import Hetoimasia.Terrain.Runtime.Backed.RegionCopy (packTerrain, regionEntryBytes, shortBytes, unpackTerrain, worstRegionBytes)
+import Hetoimasia.Terrain.Runtime.Settlement
+import Hetoimasia.Terrain.Runtime.Storage.Internal.Native (NativeOp (..))
+import Hetoimasia.Terrain.Shape (CornerMask, mkCornerMask)
+import Hetoimasia.Terrain.Source (CellSpec (..), PatchSpec (..), SourceSpec)
+import Test.Hspec
+import Test.TerrainRuntime.Fixtures
+import qualified Test.TerrainRuntime.Storage.Harness as H
+
+-- | Column (0, 0) is stone up to level 5, its surface; (1, 0, 0) is a corner-family full solid and (2, 0, 0) a slope;
+-- column (3, 0) is stone up to level 31 and soil from 32, a material boundary on a region seam.
+narrowSource ∷ SourceSpec
+narrowSource =
+  layered
+    [(Nothing, Just 32, "stone", 0), (Just 32, Just 40, "soil", 0)]
+    [ PatchSpec 0 0 6 40 SpecAir
+    , PatchSpec 1 0 0 1 (SpecCorner "stone" 15)
+    , PatchSpec 2 0 0 1 (SpecSolid "stone" 5)
+    ]
+
+type At = (Integer, Integer, Integer)
+
+tileOf ∷ At → TileCoord
+tileOf (x, y, z) = tile x y z
+
+mask ∷ Int → CornerMask
+mask = either (error . show) id . mkCornerMask
+
+-- | The cell a narrowing of an observed cell leaves.
+left ∷ Cell → Int → Cell
+left observed target = fromMaybe (error "not a narrowing") (narrowedCell observed (mask target))
+
+cellNow ∷ Service → ArenaLease → At → IO Cell
+cellNow svc lease at = cellValue <$> readCell svc lease (tileOf at)
+
+narrow ∷ Service → ArenaLease → At → Cell → Int → Maybe Precondition → IO (Either Settlement RemoveAnswer)
+narrow svc lease at observed target precondition = okOf (narrowAt svc lease (tileOf at) observed (mask target) precondition) >>= await svc
+
+-- | The surface of a column.
+topOf ∷ Service → ArenaLease → Column → IO (Maybe Occupied)
+topOf svc lease c = surfaceTop <$> (okOf (surfaceAt svc lease c) >>= await svc >>= expectSuccess)
+
+-- | Wait until discovery and reclamation have drained and the owner's backed work is at rest, so a read of the content and of
+-- the knowledge are of one pair of revisions.
+quiet' ∷ Service → ArenaLease → IO ()
+quiet' svc lease = waitFor $ do
+  arenaStatusSTM svc lease >>= \case
+    Right st → check (statusDiscovery st == DiscoveryIdle && statusPendingReclaimBytes st == 0)
+    Left _ → retry
+  backedAtRestSTM svc >>= check
+
+-- | Everything a client can read of one cell and of the region holding it, at one version.
+data Seen = Seen
+  { seenCell ∷ (Revision, Cell)
+  , seenColumn ∷ [Cell]
+  , seenResident ∷ SnapshotCell
+  , seenRegional ∷ (Revision, RegionPart Cell)
+  , seenRegionalKnowledge ∷ (Revision, RegionPart D.CellKnowledge)
+  , seenKnowledge ∷ (Revision, D.CellKnowledge)
+  }
+
+views ∷ Service → ArenaLease → At → IO Seen
+views svc lease at@(x, y, z) = do
+  quiet' svc lease
+  let here = tileOf at
+      (held, _) = decomposeTile here
+  found ← readCell svc lease here
+  runs ← okOf (columnAt svc lease (column x y) (range z (z + 1))) >>= await svc >>= expectSuccess
+  resident ← withSnapshot svc lease [held] (\snapshot → pure (snapshotCell snapshot here)) >>= either (fail . show) pure
+  knowledge ← okOf (knowledgeAt svc lease here) >>= await svc >>= expectSuccess
+  regional ← withRegionSnapshot svc lease [held] (\case
+    Right snapshot → pure (regionSnapshotContentRevision snapshot, regionCell snapshot here, regionSnapshotKnowledgeRevision snapshot, regionCellKnowledge snapshot here)
+    Left settlement → fail (show settlement)) >>= either (fail . show) pure
+  let (content, regionalCell, knowledgeRev, regionalKnowledge) = regional
+  pure
+    Seen
+      { seenCell = (cellRevision found, cellValue found)
+      , seenColumn = [cell | Run _ cell ← columnAnswerRuns runs]
+      , seenResident = resident
+      , seenRegional = (content, regionalCell)
+      , seenRegionalKnowledge = (knowledgeRev, regionalKnowledge)
+      , seenKnowledge = (knowledgeRevision knowledge, knowledgeValue knowledge)
+      }
+
+-- | Every read answers the cell at the content revision, and the regional knowledge is the direct knowledge at the same knowledge revision.
+agree ∷ Seen → Word64 → Cell → Expectation
+agree found revision expected = do
+  seenCell found `shouldBe` (Revision revision, expected)
+  seenColumn found `shouldBe` [expected]
+  seenResident found `shouldBe` Known expected
+  seenRegional found `shouldBe` (Revision revision, PartReady expected)
+  seenRegionalKnowledge found `shouldBe` (fst (seenKnowledge found), PartReady (snd (seenKnowledge found)))
+
+spec ∷ Spec
+spec = describe "A conditional corner edit through the live arena" $ do
+  it "takes a full cell to air in four accepted edits, each answered by every read at its revision" $
+    withService defaultConfig $ \svc → do
+      (_, lease) ← openMain' svc
+      full ← cellNow svc lease (0, 0, 5)
+      cellMaterial full `shouldBe` Just ("stone", 0)
+      topBefore ← topOf svc lease (column 0 0)
+      level ← maybe (fail "no surface") (pure . occupiedLevel) topBefore
+      agreeAll ← views svc lease (0, 0, 5)
+      agree agreeAll 0 full
+      let step (revision, observed) target = do
+            answer ← narrow svc lease (0, 0, 5) observed target Nothing >>= expectSuccess
+            answer `shouldBe` RemoveAnswer (ArenaId 0) (Revision (revision + 1)) True
+            let now = left observed target
+            found ← views svc lease (0, 0, 5)
+            agree found (revision + 1) now
+            -- the surface follows the cell: the narrowed cell is still the column's top, and the air one is not
+            top ← topOf svc lease (column 0 0)
+            case cellOccupant now of
+              Just (material, key) → top `shouldBe` Just (Occupied level material key)
+              Nothing → fmap occupiedLevel top `shouldNotBe` Just level
+            pure (revision + 1, now)
+      (revision, final) ← foldM step (0, full) [14, 12, 8, 0]
+      (revision, final) `shouldBe` (4, Air)
+      settleChecks svc
+
+  it "narrows an intermediate corner cell in its own family and a cell across a material boundary, leaving every neighbour alone" $
+    withService defaultConfig $ \svc → do
+      (_, lease) ← openMain' svc
+      corner ← cellNow svc lease (1, 0, 0)
+      boundary ← cellNow svc lease (3, 0, 32)
+      below ← cellNow svc lease (3, 0, 31)
+      side ← cellNow svc lease (0, 0, 4)
+      cellMaterial boundary `shouldBe` Just ("soil", 0)
+      narrow svc lease (1, 0, 0) corner 7 Nothing >>= (`shouldBe` Right (RemoveAnswer (ArenaId 0) (Revision 1) True))
+      agreeCorner ← views svc lease (1, 0, 0)
+      agree agreeCorner 1 (left corner 7)
+      -- an intermediate mask narrows again, to another intermediate mask
+      narrow svc lease (1, 0, 0) (left corner 7) 3 Nothing >>= (`shouldBe` Right (RemoveAnswer (ArenaId 0) (Revision 2) True))
+      narrow svc lease (3, 0, 32) boundary 14 Nothing >>= (`shouldBe` Right (RemoveAnswer (ArenaId 0) (Revision 3) True))
+      agreeBoundary ← views svc lease (3, 0, 32)
+      agree agreeBoundary 3 (left boundary 14)
+      -- the stone beside the soil across the seam, and the other columns, keep what they held
+      views svc lease (3, 0, 31) >>= \found → agree found 3 below
+      views svc lease (0, 0, 4) >>= \found → agree found 3 side
+      views svc lease (1, 0, 0) >>= \found → agree found 3 (left (left corner 7) 3)
+      settleChecks svc
+
+  it "settles a duplicate, a changed observation and a stale pick as stale_view, and refuses what is no narrowing" $
+    withService defaultConfig $ \svc → do
+      (_, lease) ← openMain' svc
+      full ← cellNow svc lease (0, 0, 3)
+      soil ← cellNow svc lease (3, 0, 32)
+      corner ← cellNow svc lease (1, 0, 0)
+      slope ← cellNow svc lease (2, 0, 0)
+      first' ← narrow svc lease (0, 0, 3) full 14 Nothing >>= expectSuccess
+      first' `shouldBe` RemoveAnswer (ArenaId 0) (Revision 1) True
+      -- the same request again, the cell as it was, another material and another family are no longer the cell
+      narrow svc lease (0, 0, 3) full 14 Nothing >>= (`shouldBe` Left (Failed StaleView))
+      narrow svc lease (0, 0, 3) full 12 Nothing >>= (`shouldBe` Left (Failed StaleView))
+      narrow svc lease (0, 0, 4) soil 14 Nothing >>= (`shouldBe` Left (Failed StaleView))
+      narrow svc lease (0, 0, 4) corner 7 Nothing >>= (`shouldBe` Left (Failed StaleView))
+      -- a pick built from an earlier revision, or from another incarnation, is stale; the current one narrows
+      narrow svc lease (0, 0, 4) full 14 (Just (Precondition (ArenaId 0) (Revision 0))) >>= (`shouldBe` Left (Failed StaleView))
+      narrow svc lease (0, 0, 4) full 14 (Just (Precondition (ArenaId 9) (Revision 1))) >>= (`shouldBe` Left (Failed StaleView))
+      unchanged ← views svc lease (0, 0, 4)
+      agree unchanged 1 full
+      narrow svc lease (0, 0, 4) full 14 (Just (Precondition (ArenaId 0) (Revision 1))) >>= (`shouldBe` Right (RemoveAnswer (ArenaId 0) (Revision 2) True))
+      -- what is no narrowing is refused before anything is admitted: air, a side identity other than 0, a corner solid of
+      -- mask 0, a target that equals the observed corners and one that adds a corner
+      let material = maybe (error "not solid") fst (cellOccupant full)
+          refused observed target = refusedWith <$> narrowAt svc lease (tileOf (0, 0, 2)) observed (mask target) Nothing
+      forM_ [(Air, 14), (slope, 14), (CornerSolid material (mask 0), 14), (full, 15), (left full 12, 12), (left full 12, 14)] $ \(observed, target) →
+        refused observed target >>= (`shouldSatisfy` \r → case r of Just (RefusedInvalid _) → True; _ → False)
+      -- any live lease of the arena may narrow, an attached one included
+      other ← okOf (registerClient svc)
+      attached ← okOf (attachArena svc other "main") >>= await svc >>= expectSuccess
+      narrow svc attached (0, 0, 2) full 8 Nothing >>= (`shouldBe` Right (RemoveAnswer (ArenaId 0) (Revision 3) True))
+      -- the refusals and the stale settlements changed nothing
+      final ← views svc lease (0, 0, 2)
+      agree final 3 (left full 8)
+      settleChecks svc
+
+  forM_ [("without a revision guard", False), ("with a revision guard", True)] $ \(label, guarded') →
+    it ("recomputes a narrowing an unrelated edit overtook " <> label) $
+      withService defaultConfig $ \svc → do
+        (_, lease) ← openMain' svc
+        full ← cellNow svc lease (0, 0, 3)
+        host ← newHost False
+        let pick = if guarded' then Just (Precondition (ArenaId 0) (Revision 0)) else Nothing
+        request ← okOf (narrowWith svc (hostEndpoint svc Nothing host) lease (tileOf (0, 0, 3)) full (mask 14) pick)
+        waitFor (readTVar (hostReady host) >>= \n → check (n >= 1))
+        -- staged as a change, and not yet published
+        atomically (stagedRemovalChanges svc request) `shouldReturn` Just True
+        removed ← removeCell' svc lease (tile 5 5 5)
+        removeRevision removed `shouldBe` Revision 1
+        grant host
+        settled ← waitFor (readTVar (hostSettled host) >>= \s → if null s then retry else pure s)
+        if guarded'
+          then do
+            settled `shouldBe` [Failed StaleView]
+            found ← views svc lease (0, 0, 3)
+            agree found 1 full
+          else do
+            settled `shouldBe` [Succeeded (ANarrowed (RemoveAnswer (ArenaId 0) (Revision 2) True))]
+            found ← views svc lease (0, 0, 3)
+            agree found 2 (left full 14)
+        settleChecks svc
+
+  it "settles stale_view for a narrowing whose cell an earlier edit changed while it waited" $
+    withService defaultConfig $ \svc → do
+      (_, lease) ← openMain' svc
+      full ← cellNow svc lease (0, 0, 3)
+      host ← newHost False
+      _ ← okOf (narrowWith svc (hostEndpoint svc Nothing host) lease (tileOf (0, 0, 3)) full (mask 14) Nothing)
+      waitFor (readTVar (hostReady host) >>= \n → check (n >= 1))
+      -- the same cell is narrowed first, by another request
+      narrow svc lease (0, 0, 3) full 12 Nothing >>= (`shouldBe` Right (RemoveAnswer (ArenaId 0) (Revision 1) True))
+      grant host
+      settled ← waitFor (readTVar (hostSettled host) >>= \s → if null s then retry else pure s)
+      settled `shouldBe` [Failed StaleView]
+      found ← views svc lease (0, 0, 3)
+      agree found 1 (left full 12)
+      settleChecks svc
+
+  describe "cancellation against publication" $ do
+    it "leaves the cell and the revision when the cancellation wins before the commit" $ do
+      gate ← newDisarmedGate
+      withGatedService defaultConfig alwaysAdmitting (\p → case p of PointBeforeCommit _ → True; _ → False) gate $ \svc → do
+        (_, lease) ← openMain' svc
+        full ← cellNow svc lease (0, 0, 3)
+        armGate gate
+        host ← newHost True
+        request ← okOf (narrowWith svc (hostEndpoint svc (Just lease) host) lease (tileOf (0, 0, 3)) full (mask 14) Nothing)
+        awaitReached gate
+        cancel svc request >>= (`shouldBe` CancelWon)
+        openGate gate
+        settledOf host `shouldReturn` [Cancelled]
+        found ← views svc lease (0, 0, 3)
+        agree found 0 full
+        settleChecks svc
+
+    it "answers already settled, and the edit stands, when the commit wins" $ do
+      gate ← newDisarmedGate
+      withGatedService defaultConfig alwaysAdmitting (\p → case p of PointCommitted _ _ → True; _ → False) gate $ \svc → do
+        (_, lease) ← openMain' svc
+        full ← cellNow svc lease (0, 0, 3)
+        armGate gate
+        host ← newHost True
+        request ← okOf (narrowWith svc (hostEndpoint svc (Just lease) host) lease (tileOf (0, 0, 3)) full (mask 14) Nothing)
+        awaitReached gate
+        cancel svc request >>= (`shouldBe` AlreadySettled)
+        openGate gate
+        settledOf host `shouldReturn` [Succeeded (ANarrowed (RemoveAnswer (ArenaId 0) (Revision 1) True))]
+        found ← views svc lease (0, 0, 3)
+        agree found 1 (left full 14)
+        settleChecks svc
+
+  it "holds a resident snapshot and a taken regional copy on the cell they were taken at, while fresh reads answer the narrowed one" $
+    withService defaultConfig $ \svc → do
+      (_, lease) ← openMain' svc
+      full ← cellNow svc lease (0, 0, 3)
+      let here = tileOf (0, 0, 3)
+          (held, _) = decomposeTile here
+      quiet' svc lease
+      outcome ← withRegionSnapshot svc lease [held] $ \case
+        Left settlement → fail (show settlement)
+        Right oldRegional → withSnapshot svc lease [held] $ \oldResident → do
+          narrow svc lease (0, 0, 3) full 14 Nothing >>= (`shouldBe` Right (RemoveAnswer (ArenaId 0) (Revision 1) True))
+          regionSnapshotContentRevision oldRegional `shouldBe` Revision 0
+          regionCell oldRegional here `shouldBe` PartReady full
+          snapshotCell oldResident here `shouldBe` Known full
+          fresh ← views svc lease (0, 0, 3)
+          agree fresh 1 (left full 14)
+      either (\refused → fail (show refused)) (either (\refused → fail (show refused)) pure) outcome
+      settleChecks svc
+
+  it "answers the narrowed cell after repeated eviction and reload from the arena's store" $
+    withService (tightConfig (2, 1, 2) 2 4096) $ \svc → do
+      (_, lease) ← openMain' svc
+      corner ← cellNow svc lease (1, 0, 0)
+      full ← cellNow svc lease (0, 0, 1)
+      narrow svc lease (1, 0, 0) corner 7 Nothing >>= (`shouldBe` Right (RemoveAnswer (ArenaId 0) (Revision 1) True))
+      narrow svc lease (0, 0, 1) full 14 Nothing >>= (`shouldBe` Right (RemoveAnswer (ArenaId 0) (Revision 2) True))
+      let (held, _) = decomposeTile (tileOf (0, 0, 1))
+          others = [(x, y, z) | z ← [0, -32, 64], y ← [0, 16, -16], x ← [16, 32, -16, 48, -32], (x, y, z) /= (0, 0, 32)]
+          press [] = pure False
+          press (at : rest) = do
+            _ ← cellNow svc lease at
+            resident ← any ((== held) . regionCoord) . modelRegions <$> inspectModel svc
+            if resident then press rest else pure True
+          check' = do
+            c ← readCell svc lease (tile 1 0 0)
+            f ← readCell svc lease (tile 0 0 1)
+            (cellValue c, cellValue f, cellRevision c, cellRevision f) `shouldBe` (left corner 7, left full 14, Revision 2, Revision 2)
+      forM_ [1 ∷ Int, 2] $ \_ → do
+        evicted ← press others
+        evicted `shouldBe` True
+        check'
+      settleChecks svc
+
+  it "leaves the old version observable when the staging read fails" $ do
+    probe ← H.newProbe
+    withServiceSeam quiet defaultConfig alwaysAdmitting noProbe (H.seamFor probe) $ \svc → do
+      (_, lease) ← openMain' svc
+      full ← cellNow svc lease (0, 0, 3)
+      other ← cellNow svc lease (0, 0, 4)
+      -- history in the store, so the next staging reads a page; that read comes back short
+      narrow svc lease (0, 0, 4) other 14 Nothing >>= (`shouldBe` Right (RemoveAnswer (ArenaId 0) (Revision 1) True))
+      H.addRule probe 1 (\case OpReadAt {} → True; _ → False) H.ZeroBytes
+      narrow svc lease (0, 0, 3) full 14 Nothing >>= (`shouldSatisfy` \case Left (Failed (StorageFailed (FaultIntegrity _))) → True; _ → False)
+      -- the committed version is what every read still says: the failed edit left no trace of itself
+      kept ← cellNow svc lease (0, 0, 3)
+      kept `shouldBe` full
+      cellNow svc lease (0, 0, 4) >>= (`shouldBe` left other 14)
+      view ← inspectArena svc lease >>= maybe (fail "arena vanished") pure
+      viewRevision view `shouldBe` Revision 1
+      settleChecks svc
+
+  it "gives a regional copy the tagged runs of the arena's replacements" $
+    withService defaultConfig $ \svc → do
+      (_, lease) ← openMain' svc
+      corner ← cellNow svc lease (1, 0, 0)
+      full ← cellNow svc lease (0, 0, 3)
+      void (narrow svc lease (1, 0, 0) corner 7 Nothing)
+      void (narrow svc lease (0, 0, 3) full 0 Nothing)
+      removed ← removeCell' svc lease (tile 2 0 1)
+      removeRevision removed `shouldBe` Revision 3
+      quiet' svc lease
+      let (held, _) = decomposeTile (tile 0 0 0)
+      withRegionSnapshot svc lease [held] (\case
+        Left settlement → fail (show settlement)
+        Right snapshot →
+          regionTerrain snapshot held
+            `shouldBe` PartReady
+              [ (column 0 0, range 3 4, ReplaceAir)
+              , (column 1 0, range 0 1, ReplaceMask (mask 7))
+              , (column 2 0, range 1 2, ReplaceAir)
+              ]) >>= either (\refused → fail (show refused)) pure
+      settleChecks svc
+
+  describe "the packed terrain of a region" $ do
+    it "round-trips runs of both tags, one for every level of a column, in any order" $ do
+      let held = region 0 0 0
+          alternating = [(column 3 4, toInteger z, toInteger z + 1, if even z then ReplaceAir else ReplaceMask (mask 8)) | z ← [0 .. 31 ∷ Int]]
+          shaft = [(column 0 0, 4, 9, ReplaceMask (mask 14))]
+          packed = packTerrain held [(c, fromInteger lo, fromInteger hi, tag) | (c, lo, hi, tag) ← reverse (alternating <> shaft)]
+      -- a column's runs ascend, and the columns follow in the order of their place in the region
+      fmap (\found → [(c, tag) | (c, _, tag) ← found]) (unpackTerrain held packed)
+        `shouldBe` Just [(c, tag) | (c, _, _, tag) ← shaft <> alternating]
+      unpackTerrain held (SBS.pack [0, 1, 0, 1, 16]) `shouldBe` Nothing
+      unpackTerrain held (SBS.pack [0, 2, 0, 1, 1]) `shouldBe` Nothing
+
+    it "is bounded by what a snapshot reserves for a region, at one run for every level of every column" $ do
+      let held = region 0 0 0
+          worst = [(column x y, toInteger z, toInteger z + 1, if even z then ReplaceAir else ReplaceMask (mask 8)) | x ← [0 .. 15], y ← [0 .. 15], z ← [0 .. 31 ∷ Int]]
+          packed = packTerrain held [(c, fromInteger lo, fromInteger hi, tag) | (c, lo, hi, tag) ← worst]
+          knowledgeWorst = shortBytes (2 + 256 * (1 + 2 * 32) + 256)
+      fmap length (unpackTerrain held packed) `shouldBe` Just (256 * 32)
+      regionEntryBytes + shortBytes (SBS.length packed) + knowledgeWorst `shouldSatisfy` (<= worstRegionBytes)
+
+-- | A client with a named arena over 'narrowSource'.
+openMain' ∷ Service → IO (Client, ArenaLease)
+openMain' svc = do
+  client ← okOf (registerClient svc)
+  lease ← okOf (openArena svc client "main" narrowSource) >>= await svc >>= expectSuccess
+  pure (client, lease)

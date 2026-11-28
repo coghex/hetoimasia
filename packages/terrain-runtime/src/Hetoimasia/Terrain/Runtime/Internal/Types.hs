@@ -163,6 +163,7 @@ import Hetoimasia.Terrain.Cell
 import Hetoimasia.Terrain.Coordinate (RegionCoord, TileCoord)
 import Hetoimasia.Terrain.Palette (Palette, PaletteError)
 import Hetoimasia.Terrain.Query (Occupied, QueryError, QueryLimits, Run)
+import Hetoimasia.Terrain.Shape (CornerMask)
 import Hetoimasia.Terrain.Residency
   ( ArenaId (..)
   , Coverage
@@ -316,6 +317,8 @@ data Answer
   | AColumn !ColumnAnswer
   | ASurface !SurfaceAnswer
   | ARemoved !RemoveAnswer
+  | -- | A conditional corner edit: the same answer as a removal's (incarnation, committed content revision, changed).
+    ANarrowed !RemoveAnswer
   | -- | The creator's growth: the allowance now committed, and whether it changed (an
     -- equal size succeeds idempotently with nothing changed).
     AGrown !GrowAnswer
@@ -389,7 +392,7 @@ data SurfaceAnswer = SurfaceAnswer
   }
   deriving stock (Eq, Show)
 
--- | A removal: whether anything changed and the committed content revision.
+-- | A removal's or a narrowing's: whether anything changed and the committed content revision (a narrowing always changes).
 data RemoveAnswer = RemoveAnswer
   { removeIncarnation ∷ !ArenaId
   , removeRevision ∷ !Revision
@@ -673,6 +676,8 @@ data Cmd
   | CColumn !Column !ZRange
   | CSurface !Column
   | CRemove !TileCoord !(Maybe Precondition)
+  | -- | A conditional narrowing: the cell the caller observed, the corners it keeps, and its precondition.
+    CNarrow !TileCoord !Cell !CornerMask !(Maybe Precondition)
   | -- | What is known of a cell.
     CKnowledge !TileCoord
   | -- | A regional snapshot of these regions, charged to this hold from admission to release.
@@ -739,7 +744,8 @@ creatorFresh arena sg = maybe True (basisFresh arena) (stagedBasis sg)
 
 data StagedWork
   = StagedAnswer !Answer
-  | StagedRemoval !Prepared
+  | -- | The staged content change of a whole-cell removal or of a narrowing.
+    StagedEdit !Prepared
   | -- | An attach, decided in the arbitration itself.
     StagedControl
   | -- | An open, decided in the arbitration itself, with its source interned into the arena's palette:
