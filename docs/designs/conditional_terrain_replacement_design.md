@@ -11,8 +11,8 @@ An unchecked entry awaits filing. A checked entry names its issue.
 - [x] PLACE-2. Preserve discovered void when terrain closes a passage — [#779]
 - [x] PLACE-3. Store and reload exact terrain and split discovery records — [#780]
 - [x] PLACE-4. Bound and acknowledge arena edit receipts — [#781]
-- [ ] PLACE-5. Publish conditional cell replacements in one settlement
-- [ ] PLACE-6. Expose replacement and receipt acknowledgment to Lua
+- [x] PLACE-5. Publish conditional cell replacements in one settlement — [#782]
+- [x] PLACE-6. Expose replacement and receipt acknowledgment to Lua — [#783]
 
 ## Epic contract
 
