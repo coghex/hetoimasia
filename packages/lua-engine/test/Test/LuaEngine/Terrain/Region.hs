@@ -27,6 +27,7 @@ import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord, composeTile, 
 import qualified Hetoimasia.Terrain.Discovery as D
 import Hetoimasia.Terrain.Residency (LimitsSpec (..), Revision (..), mkLimits)
 import Hetoimasia.Terrain.Runtime
+import Hetoimasia.Terrain.Runtime.Receipt (receiptTableBytes)
 import Hetoimasia.Terrain.Runtime.Testing (NativeOp (OpReadAt))
 import Hetoimasia.Terrain.Shape (cornerMaskValue, mkCornerMask, shapeIdValue)
 import Hetoimasia.Terrain.Source (CellSpec (..), LayerSpec (..), PatchSpec (..), SourceSpec (..))
@@ -735,7 +736,7 @@ balanceSpec =
 windowSpec ∷ Spec
 windowSpec =
   forM_ [("its copy is made and the answer is not staged", \case PointPrepared _ → True; _ → False), ("its answer is staged and not offered to the arbitration", \case PointBeforeCommit _ → True; _ → False)] $ \(window, selects) →
-    forM_ [("cancels the request", "print('cancel', api.request.cancel(self.r))"), ("releases the arena", "print('release', api.terrain.release(self.arena))")] $ \(action, act) →
+    forM_ [("cancels the request", "print('cancel', api.request.cancel(self.r))", False), ("releases the arena", "print('release', api.terrain.release(self.arena))", True)] $ \(action, act, closes) →
       it ("settles once and gives every charge back when the script " <> action <> " while " <> window) $ do
         gate ← newGate
         disarmGate gate
@@ -780,7 +781,8 @@ windowSpec =
             [line | line ← printed, "taken\t" `Text.isPrefixOf` line] `shouldSatisfy` \taken → length taken == 1 && taken /= ["taken\tsuccess"]
             -- a borrow whose request ended while its copy was made is released at the owner's safe point: wait for that release, then read
             bounded (atomically (inspectRegionalSTM svc >>= check . null))
-            balancedAt svc baseline
+            -- releasing the creator's lease closes the arena, which returns its receipt table's charge with it; a cancellation leaves the arena open
+            balancedAt svc (if closes then baseline - receiptTableBytes else baseline)
 
 -- | A copy staged at the revision ceiling settles with its pinned revisions after the arena has moved past it: the revisions that count
 -- are the snapshot's, never the live arena's.

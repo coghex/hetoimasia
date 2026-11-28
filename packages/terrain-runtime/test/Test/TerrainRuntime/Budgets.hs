@@ -13,6 +13,7 @@ import Hetoimasia.Terrain.Cell (Cell (..))
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), decomposeTile, mkLocalCoord)
 import Hetoimasia.Terrain.Residency
 import Hetoimasia.Terrain.Runtime
+import Hetoimasia.Terrain.Runtime.Receipt (receiptTableBytes)
 import Test.Hspec
 import Test.Support.Bounded (bounded)
 import Test.Support.Owned (withOwnedThread)
@@ -34,7 +35,7 @@ resident m = fromIntegral (length (modelRegions m))
 -- and a camera cap of 64 regions. The explicit request guarantee (the minimum budgets)
 -- holds at these figures; the camera demand has no capacity guarantee.
 overBudget ∷ Config
-overBudget = defaultConfig {configLimits = limits, configRetainedBytes = 2000}
+overBudget = defaultConfig {configLimits = limits, configRetainedBytes = 2000 + fromIntegral receiptTableBytes}
   where
     spec' bytes staging =
       LimitsSpec
@@ -55,7 +56,8 @@ overBudget = defaultConfig {configLimits = limits, configRetainedBytes = 2000}
     valid bytes staging = either (const Nothing) Just (mkLimits (spec' bytes staging))
     smallest = fromMaybe (error "no resident bank") (listToMaybe [r | r ← [100, 150 .. 200000], Just _ ← [valid r 1000000]])
     stagingFor bytes = fromMaybe (error "no staging bank") (listToMaybe [s | s ← [500, 1000 .. 2000000], Just _ ← [valid bytes s]])
-    limits = fromMaybe (error "over-budget limits are invalid") (valid (smallest + 700) (stagingFor smallest + 40000))
+    -- the receipt table is charged in the retained bank, which the staging bank carries: both grow by it, so the rest is as it was
+    limits = fromMaybe (error "over-budget limits are invalid") (valid (smallest + 700) (stagingFor smallest + 40000 + toInteger receiptTableBytes))
 
 spec ∷ Spec
 spec = describe "Budgets against real owned data" $ do

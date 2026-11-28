@@ -193,7 +193,8 @@ import qualified Hetoimasia.Terrain.Runtime.Backed.Growth as Growth
 import qualified Hetoimasia.Terrain.Runtime.Backed.Txn as Txn
 import qualified Hetoimasia.Terrain.Runtime.Backed.WriteProbe as WriteProbe
 import Hetoimasia.Terrain.Runtime.Internal.Content (Prepared)
-import Hetoimasia.Terrain.Runtime.Internal.Receipts (Claim, ReceiptTable)
+import Hetoimasia.Terrain.Runtime.Internal.Receipts (ReceiptTable)
+import Hetoimasia.Terrain.Runtime.Receipt (OperationId)
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Service (Backing, StorageService, Ticket)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Admission (Admission, EditBankError, EditBankSpec, Grant)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format (PageNo, StoreIdentity)
@@ -794,8 +795,9 @@ data Req = Req
     reqModel ∷ !Bool
   , -- | What was demanded of the model, to detect a demand a newer revision changed.
     reqDemand ∷ ![RegionDemand]
-  , -- | The operation this request reserved a receipt slot for, if it carries one.
-    reqReceipt ∷ !(Maybe Claim)
+  , -- | The operation this request reserved a receipt slot for, if it carries one. Only the identity: the exact request is held
+    -- in the arena's slot, and nothing of it stays reachable from a request that outlives its slot.
+    reqReceipt ∷ !(Maybe OperationId)
   }
 
 -- ---------------------------------------------------------------------------

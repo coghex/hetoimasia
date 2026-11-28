@@ -134,7 +134,7 @@ import Hetoimasia.Terrain.Runtime.Store.Internal.Admission (Admission, Grant)
 import qualified Hetoimasia.Terrain.Residency as R
 import Hetoimasia.Terrain.Residency (ArenaId (..), HoldId (..), RegionDemand, RequestId (..), Revision (..), ViewId (..))
 import Hetoimasia.Terrain.Runtime.Internal.Content
-import Hetoimasia.Terrain.Runtime.Internal.Receipts (Claim (..), Standing (..), acknowledgeSlot, releaseSlot, reserveSlot, standing)
+import Hetoimasia.Terrain.Runtime.Internal.Receipts (Claim (..), Standing (..), acknowledgeSlot, emptyReceiptTable, releaseSlot, reserveSlot, standing)
 import Hetoimasia.Terrain.Runtime.Receipt (Acknowledgment (..), EditReceipt (..), OperationId, ReceiptEntry (..), ReceiptRequest, receiptTableBytes, requestEntries, requestIncarnation, requestRevision)
 import Hetoimasia.Terrain.Runtime.Internal.Snapshot
 import Hetoimasia.Terrain.Resident (ResidentStats (..), columnIndexBytes, discardRegion, residentStats)
@@ -297,9 +297,9 @@ data Submission
   | -- | A conditional narrowing: the cell the caller observed and the corners it keeps.
     SubNarrow !ArenaLease !TileCoord !Cell !CornerMask !(Maybe Precondition)
   | SubKnowledge !ArenaLease !TileCoord
-  | -- | A whole-cell removal that reserves a receipt slot for an operation: the operation, its exact request and the removed
-    -- position. For verification only (see 'Hetoimasia.Terrain.Runtime.receiptedRemoveAt').
-    SubReceipted !ArenaLease !OperationId !ReceiptRequest !TileCoord
+  | -- | A whole-cell removal that reserves a receipt slot for an operation: the operation and its exact request, which
+    -- names the removed position ('removalTarget'). For verification only (see 'Hetoimasia.Terrain.Runtime.receiptedRemoveAt').
+    SubReceipted !ArenaLease !OperationId !ReceiptRequest
   | -- | The creator's growth of an arena's allowance to a size in bytes.
     SubGrow !ArenaLease !Integer
   | -- | The creator's explicit retry of a paused arena.
@@ -337,15 +337,21 @@ data Short
   | -- | A retained receipt answers the request at once: it is settled with the original answer, and nothing is admitted.
     ShortReplayed !Answer
 
--- | Why a request cannot be the receipted removal of a position, if it cannot: the removed position is one of its entries and
--- is asked to become air, and any other entry is held (it asks for the cell it observed).
-removalRequestFault ∷ TileCoord → ReceiptRequest → Maybe Text
-removalRequestFault tile asked = case [entry | entry ← requestEntries asked, entryTile entry == tile] of
-  [] → Just "the removed position is not an entry of the request"
-  entry : _
-    | entryFinal entry /= Air → Just "the removed position must ask for air"
-    | any (\other → entryTile other /= tile && entryObserved other /= entryFinal other) (requestEntries asked) → Just "an entry other than the removed position must be held: it must ask for the cell it observed"
-    | otherwise → Nothing
+-- | The position a request removes, decided by the request alone so that a request and its reversal remove the same cell: the one
+-- entry that asks for a change, which must ask for air, with every other entry held (asking for the cell it observed); a request
+-- in which every entry is held removes the first of its entries by position, which must ask for air. Anything else is no
+-- receipted removal.
+removalTarget ∷ ReceiptRequest → Either Text TileCoord
+removalTarget asked = case [entry | entry ← requestEntries asked, entryObserved entry /= entryFinal entry] of
+  [] → fromEntry (requestEntries asked)
+  [entry] → fromEntry [entry]
+  _ → Left "a receipted removal changes one cell: at most one entry may ask for a change"
+  where
+    fromEntry = \case
+      entry : _
+        | entryFinal entry == Air → Right (entryTile entry)
+        | otherwise → Left "the removed position must ask for air"
+      [] → Left "a request has an entry"
 
 busyWhy ∷ R.Refusal → Short
 busyWhy refusal = case refusal of
@@ -666,9 +672,9 @@ admit svc ep sub =
               -- The model may have moved while deciding: insert into the fresh state.
               st <- readSt svc
               let claim = case sub of
-                    SubReceipted _ op asked _ → Just (Claim op asked)
+                    SubReceipted _ op asked → Just (Claim op asked)
                     _ → Nothing
-                  req = Req (stateNextSeq st) (insCmd ins) ep (insLease ins) (insClient ins) (insArena ins) Waiting (insModel ins) (insDemand ins) claim
+                  req = Req (stateNextSeq st) (insCmd ins) ep (insLease ins) (insClient ins) (insArena ins) Waiting (insModel ins) (insDemand ins) (fmap (\(Claim op _) → op) claim)
                   names = case insClaim ins of
                     Nothing → stateNames st
                     Just name → Map.insert name (ClaimPending (RequestId rid)) (stateNames st)
@@ -767,11 +773,11 @@ decide svc st rid = \case
   -- first: a retained receipt for this very request answers at once (whatever the content is now, and with the table full), the
   -- identity held for another request conflicts, and a fresh identity needs a free slot. Only a fresh identity is then admitted as
   -- a removal, under the precondition of the request's incarnation and revision.
-  SubReceipted lease op asked tile → case liveArena lease of
+  SubReceipted lease op asked → case liveArena lease of
     Left short → pure (Left short)
-    Right (_, _, _, arena)
-      | Just why ← removalRequestFault tile asked → pure (Left (ShortRefused (RefusedInvalid why)))
-      | otherwise → case standing op asked (arenaReceipts arena) of
+    Right (_, _, _, arena) → case removalTarget asked of
+      Left why → pure (Left (ShortRefused (RefusedInvalid why)))
+      Right tile → case standing op asked (arenaReceipts arena) of
           Replay receipt → pure (Left (ShortReplayed (ARemoved (RemoveAnswer (receiptIncarnation receipt) (receiptRevision receipt) (receiptChanged receipt)))))
           Conflict → pure (Left (ShortFailed IdentityConflict))
           InFlight → pure (Left (ShortRefused (RefusedBusy BusyReceipts)))
@@ -885,7 +891,7 @@ releaseReq svc rid req = do
       -- a receipt slot the request reserved and did not settle is released with it, whatever ended it (cancellation, a stale
       -- comparison, a lease release, a client end, a closure); a settled slot is the arena's, and stays
       , stateArenas = case (reqReceipt req, reqArena req) of
-          (Just (Claim op _), Just aid) → Map.adjust (\a → a {arenaReceipts = releaseSlot rid op (arenaReceipts a)}) aid (stateArenas st)
+          (Just op, Just aid) → Map.adjust (\a → a {arenaReceipts = releaseSlot rid op (arenaReceipts a)}) aid (stateArenas st)
           _ → stateArenas st
       , stateSurfaceWindow = Map.delete rid (stateSurfaceWindow st)
       , stateWriteProbed = Map.delete rid (stateWriteProbed st)
@@ -1211,7 +1217,9 @@ closeArena svc aid = do
       cur
         { stateArenas = Map.delete aid (stateArenas cur)
         , stateClosing = Map.insert aid (Closing' (arenaStore arena) (arenaBacking arena)) (stateClosing cur)
-        , stateRetiring = Map.insert aid arena (stateRetiring cur)
+        -- the table ends with its arena's closure, whatever keeps the retiring record: its charge is returned at once, so nothing of it
+        -- may stay reachable
+        , stateRetiring = Map.insert aid arena {arenaReceipts = emptyReceiptTable} (stateRetiring cur)
         , stateNames = case Map.lookup (arenaName arena) (stateNames cur) of
             Just (ClaimLive claimed) | claimed == aid → Map.delete (arenaName arena) (stateNames cur)
             _ → stateNames cur

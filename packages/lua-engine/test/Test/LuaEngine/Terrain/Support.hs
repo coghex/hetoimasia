@@ -54,6 +54,7 @@ import Control.Concurrent.MVar (MVar, newEmptyMVar, takeMVar, tryPutMVar)
 import qualified Data.ByteString.Char8 as BC
 import Data.ByteString (ByteString)
 import Hetoimasia.Foundation.Worker (WorkerGroup)
+import Hetoimasia.Terrain.Runtime.Receipt (receiptTableBytes)
 import Hetoimasia.Terrain.Runtime.Storage (StorageConfig, filesystemOf, minHeadroomBytes, mkStorageConfig)
 import Hetoimasia.Terrain.Runtime.Store (StoreSpec (..), defaultStoreSpec, minAllowanceBytes)
 import System.IO.Temp (withSystemTempDirectory)
@@ -292,7 +293,7 @@ stepsScript definition prelude list =
 -- | The service configuration of the offload examples: validated limits whose resident bank holds only a few regions of a small extent, so
 -- that touching more of them evicts what was resident and later reads reload it from the source and the retained removals.
 tightRigConfig ∷ Config
-tightRigConfig = defaultConfig {configLimits = limits, configRetainedBytes = fromInteger (stagingFor residentBank)}
+tightRigConfig = defaultConfig {configLimits = limits, configRetainedBytes = fromInteger (stagingFor residentBank) + receiptTableBytes}
   where
     spare = 2
     edit = 4096
@@ -316,7 +317,8 @@ tightRigConfig = defaultConfig {configLimits = limits, configRetainedBytes = fro
     smallest = fromMaybe (error "no resident bank satisfies the minimum budgets") (listToMaybe [r | r ← [100, 200 .. 4000000], Just _ ← [valid r 1000000]])
     stagingFor bytes = fromMaybe (error "no staging bank satisfies the minimum budgets") (listToMaybe [t | t ← [1000, 2000 .. 4000000], Just _ ← [valid bytes t]])
     residentBank = smallest + spare * 400
-    limits = fromMaybe (error "tight limits are invalid") (valid residentBank (3 * stagingFor residentBank))
+    -- the receipt table is charged in the retained bank, which the staging bank carries: both grow by it, so the rest is as it was
+    limits = fromMaybe (error "tight limits are invalid") (valid residentBank (3 * stagingFor residentBank + toInteger receiptTableBytes))
 
 -- Gates -----------------------------------------------------------------------------------------------------
 

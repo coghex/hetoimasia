@@ -66,10 +66,11 @@ reserveSlot rid (Claim op request) table@(ReceiptTable slots) = case standing op
   Fresh → Just (ReceiptTable (Map.insert op (Reserved rid request) slots))
   _ → Nothing
 
--- | Settle the slot the request reserved with its receipt. Nothing when the slot is not that request's reservation.
-settleSlot ∷ RequestId → Claim → EditReceipt → ReceiptTable → Maybe ReceiptTable
-settleSlot rid (Claim op request) receipt (ReceiptTable slots) = case Map.lookup op slots of
-  Just (Reserved holder held) | holder == rid, held == request → Just (ReceiptTable (Map.insert op (Settled held receipt) slots))
+-- | Settle the slot the request reserved with its receipt. Nothing when the slot is not that request's reservation. The exact
+-- request lives only in the slot: a request names its slot by its operation identity and its own identity.
+settleSlot ∷ RequestId → OperationId → EditReceipt → ReceiptTable → Maybe ReceiptTable
+settleSlot rid op receipt (ReceiptTable slots) = case Map.lookup op slots of
+  Just (Reserved holder held) | holder == rid → Just (ReceiptTable (Map.insert op (Settled held receipt) slots))
   _ → Nothing
 
 -- | Release a reservation the request holds. A slot another request reserved, or one already settled, is left alone.
