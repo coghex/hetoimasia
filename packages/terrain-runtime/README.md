@@ -246,8 +246,8 @@ An `OperationId` is an integer from 1 to 9,223,372,036,854,775,807, so it round-
 | Condition | Outcome |
 | --- | --- |
 | Fresh identity, a free slot | A slot is reserved at admission; the commit that settles the request writes the receipt in the same transaction |
-| A settled identity with the same request | The original receipt, at once, whatever the content is now, and with the table full |
-| An identity held for a different request, settled or not | `IdentityConflict` (settled), nothing changed |
+| A settled identity with the same request | The original receipt, whatever the content is now and with the table full, from an ordinary request whose outcome the table fixed at admission: it takes a command slot and a record, settles in the owner's arbitration (its host's eligibility, a cancellation before delivery, a failed callback as a provider defect) and is taken like any result |
+| An identity held for a different request, settled or not | `IdentityConflict`, settled the same way, nothing changed |
 | An identity whose identical request is still in flight | `RefusedBusy BusyReceipts`; a retry replays its receipt, or finds the identity fresh if that request failed |
 | Fresh identity, no free slot | `RefusedBusy BusyReceipts`, nothing reserved; retryable after an acknowledgment |
 | Cancellation, a stale comparison, lease release, client end, arena or service closure, the parent session's end, a storage pause that settles the request | The reservation is released with the request, at the safe point at the latest; no receipt exists |
