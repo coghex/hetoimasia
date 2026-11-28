@@ -224,6 +224,8 @@ module Hetoimasia.Terrain.Runtime
   , inspectArena
   , inspectArenaSTM
   , stagedRemovalChanges
+  , stagedEditEffect
+  , StagedEffect (..)
   , serviceAdmitting
   , ArenaView (..)
   ) where
@@ -880,23 +882,40 @@ inspectBackedSTM svc = do
   sn <- Storage.snapshotOf (serviceStorage svc)
   pure (backedInvariants st adm (serviceCompileBank svc) sn)
 
--- | Whether the edit this request has staged would change content: @Just True@ for a staged removal that will advance the
--- arena's revision by one and for every staged narrowing (never @Just False@: a narrowing found stale settles @stale_view@ at the
--- revision it finds, which a host's check for the next revision covers, needing one at most), @Just False@ for a staged removal of
--- air, which commits as unchanged at the revision it finds, and
--- @Nothing@ for a request that has staged no removal (a read, an open, an attach, one not yet staged, one settled, or another
--- service's). Read-only, and a transaction so that a host's eligibility callback can use it inside the arbitration: it decides
--- before the commit whether a removal needs a revision the host cannot publish. It stages, admits and commits nothing.
-stagedRemovalChanges ∷ Service → Request → STM (Maybe Bool)
-stagedRemovalChanges svc (Request tag rid)
+-- | What a staged edit will do at its commit.
+data StagedEffect
+  = -- | It advances the arena's content revision by one (a removal of a cell, or a narrowing that wins).
+    StagedAdvances
+  | -- | It commits as unchanged at the revision it finds, as a success: a removal of air.
+    StagedUnchanged
+  | -- | It settles @stale_view@ at the revision it finds, a failure that carries no revision: a narrowing whose observed cell is
+    -- not the cell now.
+    StagedStale
+  deriving stock (Eq, Show)
+
+-- | What the edit this request has staged will do at its commit ('StagedEffect'), or @Nothing@ for a request that has staged no edit
+-- (a read, an open, an attach, one not yet staged, one settled, or another service's). Read-only, and a transaction so that a host's
+-- eligibility callback can use it inside the arbitration: it decides before the commit whether an edit needs a revision the host
+-- cannot publish. It stages, admits and commits nothing.
+stagedEditEffect ∷ Service → Request → STM (Maybe StagedEffect)
+stagedEditEffect svc (Request tag rid)
   | tag /= serviceTag svc = pure Nothing
   | otherwise = do
       st <- readSt svc
       pure $ case Map.lookup rid (stateRequests st) of
         Just req
           | StagedPhase sg <- reqPhase req, StagedEdit prepared <- stagedWork sg →
-              Just (case reqCmd req of CNarrow {} → True; _ → preparedChanged prepared)
+              Just $ case (reqCmd req, preparedChanged prepared) of
+                (_, True) → StagedAdvances
+                (CNarrow {}, False) → StagedStale
+                (_, False) → StagedUnchanged
         _ → Nothing
+
+-- | Whether the edit this request has staged would advance the arena's revision: @Just True@ for a staged removal that changes a cell
+-- and for a narrowing that wins, @Just False@ for an edit that settles at the revision it finds (a removal of air, a narrowing found
+-- stale: 'stagedEditEffect' tells them apart), and @Nothing@ for a request that has staged no edit.
+stagedRemovalChanges ∷ Service → Request → STM (Maybe Bool)
+stagedRemovalChanges svc request = fmap (== StagedAdvances) <$> stagedEditEffect svc request
 
 -- | Whether the service is admitting new work: it is running (not closing or closed) and its parent session is still open. Read-only,
 -- and a transaction, so that a host can ask it where a permanent refusal is decided, before it reserves anything of its own; it is

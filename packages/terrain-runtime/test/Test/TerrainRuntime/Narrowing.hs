@@ -207,6 +207,7 @@ spec = describe "A conditional corner edit through the live arena" $ do
         request ← okOf (narrowWith svc (hostEndpoint svc Nothing host) lease (tileOf (0, 0, 3)) full (mask 14) pick)
         waitFor (readTVar (hostReady host) >>= \n → check (n >= 1))
         -- staged as a change, and not yet published
+        atomically (stagedEditEffect svc request) `shouldReturn` Just StagedAdvances
         atomically (stagedRemovalChanges svc request) `shouldReturn` Just True
         removed ← removeCell' svc lease (tile 5 5 5)
         removeRevision removed `shouldBe` Revision 1
@@ -259,11 +260,12 @@ spec = describe "A conditional corner edit through the live arena" $ do
       waitFor (readTVar (hostReady host) >>= \n → check (n >= 1))
       -- the same cell is narrowed first, by another request
       narrow svc lease (0, 0, 3) full 12 Nothing >>= (`shouldBe` Right (RemoveAnswer (ArenaId 0) (Revision 1) True))
-      -- a narrowing staged against a cell that is no longer the observed one, its host not yet eligible, is no unchanged edit
+      -- a narrowing staged against a cell that is no longer the observed one, its host not yet eligible, is stale: neither a change
+      -- nor the unchanged success of a removal of air
       mismatched ← newHost False
       stale ← okOf (narrowWith svc (hostEndpoint svc Nothing mismatched) lease (tileOf (0, 0, 3)) full (mask 8) Nothing)
       waitFor (readTVar (hostReady mismatched) >>= \n → check (n >= 1))
-      atomically (stagedRemovalChanges svc stale) `shouldReturn` Just True
+      atomically (stagedEditEffect svc stale) `shouldReturn` Just StagedStale
       settledOf mismatched `shouldReturn` []
       grant mismatched
       waitFor (readTVar (hostSettled mismatched) >>= \s → if null s then retry else pure s) >>= (`shouldBe` [Failed StaleView])
@@ -272,6 +274,41 @@ spec = describe "A conditional corner edit through the live arena" $ do
       settled `shouldBe` [Failed StaleView]
       found ← views svc lease (0, 0, 3)
       agree found 1 (left full 12)
+      settleChecks svc
+
+  it "lets a host that cannot publish the next revision still receive stale_view for a duplicate, and withholds a genuine change" $
+    withService defaultConfig $ \svc → do
+      (_, lease) ← openMain' svc
+      full ← cellNow svc lease (0, 0, 3)
+      narrow svc lease (0, 0, 3) full 14 Nothing >>= (`shouldBe` Right (RemoveAnswer (ArenaId 0) (Revision 1) True))
+      -- the host's largest representable revision is 1: it grants an edit that advances the arena only while revision 2 would fit
+      let ceiling' = 1 ∷ Integer
+          ceilingHost = do
+            host ← newHost False
+            requestVar ← newTVarIO Nothing
+            let eligible = readTVar requestVar >>= \case
+                  Nothing → pure False
+                  Just request → stagedEditEffect svc request >>= \case
+                    Just StagedAdvances → pure (2 <= ceiling')
+                    Just _ → pure True
+                    Nothing → pure False
+            pure (host, requestVar, (hostEndpoint svc Nothing host) {endpointEligible = eligible})
+      (duplicateHost, duplicateVar, duplicateEndpoint) ← ceilingHost
+      (changeHost, changeVar, changeEndpoint) ← ceilingHost
+      duplicate ← okOf (narrowWith svc duplicateEndpoint lease (tileOf (0, 0, 3)) full (mask 14) Nothing)
+      atomically (writeTVar duplicateVar (Just duplicate))
+      genuine ← okOf (narrowWith svc changeEndpoint lease (tileOf (0, 0, 3)) (left full 14) (mask 12) Nothing)
+      atomically (writeTVar changeVar (Just genuine))
+      -- the duplicate settles stale_view with no revision to publish
+      waitFor (readTVar (hostSettled duplicateHost) >>= \s → if null s then retry else pure s) >>= (`shouldBe` [Failed StaleView])
+      -- the change needs revision 2 and is withheld: it is neither committed nor settled, and a cancellation still wins
+      waitFor (readTVar (hostReady changeHost) >>= \n → check (n >= 1))
+      atomically (stagedEditEffect svc genuine) `shouldReturn` Just StagedAdvances
+      settledOf changeHost `shouldReturn` []
+      cancel svc genuine >>= (`shouldBe` CancelWon)
+      settledOf changeHost `shouldReturn` [Cancelled]
+      found ← views svc lease (0, 0, 3)
+      agree found 1 (left full 14)
       settleChecks svc
 
   describe "cancellation against publication" $ do
