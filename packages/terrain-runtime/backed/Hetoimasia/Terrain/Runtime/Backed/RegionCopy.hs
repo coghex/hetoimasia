@@ -229,7 +229,7 @@ packTerrain region runs =
       ReplaceMask mask → fromIntegral (cornerMaskValue mask)
 
 -- | The replacement runs a packed terrain part holds, in absolute levels; 'Nothing' for bytes that do not
--- describe a region's runs (a truncated column, a tag outside 0 to 15 or an end outside the region).
+-- describe a region's runs (a truncated column, a tag outside 0 to 15, or a run that is empty or ends outside the region's 32 levels).
 unpackTerrain ∷ RegionCoord → ShortByteString → Maybe [(Column, ZRange, Replacement)]
 unpackTerrain region packed = go (SBS.unpack packed)
   where
@@ -244,6 +244,7 @@ unpackTerrain region packed = go (SBS.unpack packed)
       (here <>) <$> go more
     go _ = Nothing
     run column (lo, hi, tag) = do
+      guard (lo < hi && hi <= 32)
       range ← either (const Nothing) Just (mkZRange (toInteger (z0 + fromIntegral lo)) (toInteger (z0 + fromIntegral hi)))
       replacement ← case tag of
         0 → Just ReplaceAir

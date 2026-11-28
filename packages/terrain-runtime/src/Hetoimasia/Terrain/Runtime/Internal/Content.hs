@@ -149,12 +149,13 @@ prepareRemoval limits source changes tile = do
           , preparedRetained = if after > before then fromIntegral (after - before) else 0
           }
 
--- | Narrow a cell the caller observed, from source plus changes: 'Nothing' when the current cell is not the observed one (a
--- duplicate, a changed or a removed cell: the request settles stale). A pair that is no narrowing or a result over the run limit
--- is a typed refusal; nothing partial is built. A success always changes the cell.
-prepareNarrowing ∷ ChangeLimits → Source → Changes → TileCoord → Cell → CornerMask → Either String (Maybe Prepared)
+-- | Narrow a cell the caller observed, from source plus changes. When the current cell is not the observed one (a duplicate, a
+-- changed or a removed cell) nothing changes ('preparedChanged' is false): the arbitration settles that request stale at the
+-- revision it finds, in admission order, as a removal of air commits unchanged. A pair that is no narrowing or a result over the
+-- run limit is a typed refusal; nothing partial is built. A success always changes the cell.
+prepareNarrowing ∷ ChangeLimits → Source → Changes → TileCoord → Cell → CornerMask → Either String Prepared
 prepareNarrowing limits source changes tile expected target = case narrowCell limits source tile expected target changes of
-  Left StaleObservation → Right Nothing
+  Left StaleObservation → Right (Prepared False changes emptyChanges 0)
   Left refusal → Left (show refusal)
   Right changes' → do
     let TileCoord x y z = tile
@@ -166,14 +167,12 @@ prepareNarrowing limits source changes tile expected target = case narrowCell li
     let before = changesBytes changes
         after = changesBytes changes'
     Right
-      ( Just
-          Prepared
-            { preparedChanged = True
-            , preparedChanges = changes'
-            , preparedWorking = working
-            , preparedRetained = if after > before then fromIntegral (after - before) else 0
-            }
-      )
+      Prepared
+        { preparedChanged = True
+        , preparedChanges = changes'
+        , preparedWorking = working
+        , preparedRetained = if after > before then fromIntegral (after - before) else 0
+        }
 
 -- | THE RESIDENT DETAIL OF AN EDITED CELL IS PATCHED, NEVER RE-DERIVED: the segment holding the cell
 -- keeps every other cell as it was and the cell becomes the one the edit left (air for a removal, the

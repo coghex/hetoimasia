@@ -466,6 +466,13 @@ isAcquisition req = case reqCmd req of COpen {} → True; CAttach {} → True; C
 isEdit ∷ Req → Bool
 isEdit req = case reqCmd req of CRemove {} → True; CNarrow {} → True; _ → False
 
+-- | The content precondition of a whole-cell removal or a narrowing.
+editPrecondition ∷ Cmd → Maybe Precondition
+editPrecondition = \case
+  CRemove _ precondition → precondition
+  CNarrow _ _ _ precondition → precondition
+  _ → Nothing
+
 -- | The cell a whole-cell removal or a narrowing edits, and the corners the narrowing keeps ('Nothing' for a removal).
 editTarget ∷ Cmd → Maybe (TileCoord, Maybe CornerMask)
 editTarget = \case
@@ -1542,38 +1549,42 @@ readmitSTM ∷ Service → RequestId → STM ()
 readmitSTM svc rid = do
   st <- readSt svc
   forM_ (Map.lookup rid (stateRequests st)) $ \req →
-    forM_ (reqArena req >>= \aid → (,) aid <$> Map.lookup aid (stateArenas st)) $ \(aid, arena) → do
-      when (reqModel req) (withdrawRecord svc rid req)
-      case demandFor (arenaSource arena) emptyChanges (reqCmd req) of
-        Left why → terminate svc rid (Failed (SourceFailure (Text.pack why)))
-        Right demands → do
-          let demands' = case reqCmd req of
-                -- a surface keeps the demand its gather found; a fresh gather corrects it
-                CSurface {} → if null (reqDemand req) then demands else reqDemand req
-                _ → demands
-              event = case reqCmd req of
-                CRemove tile _ → R.SubmitRemoval rid aid (arenaRevision arena) tile
-                CNarrow tile _ _ _ → R.SubmitRemoval rid aid (arenaRevision arena) tile
-                _ → R.SubmitQuery rid aid (arenaRevision arena) demands'
-          outcome <- applyEvent svc event
-          let admitted = either (const False) (const True) outcome
-          modifySt svc $ \s →
-            s {stateRequests = Map.insert rid req {reqModel = admitted, reqDemand = demands', reqPhase = Waiting} (stateRequests s)}
-          -- Every refusal is either temporary pressure, which keeps the request
-          -- waiting (charged) to be admitted again, or permanent, which ends it
-          -- with a typed failure; nothing can wait on a refusal that will not clear.
-          case outcome of
-            Right _ → pure ()
-            Left refusal → case refusal of
-              R.Busy _ → pure ()
-              R.RetainedEditsExhausted {} → do
-                recordDefect svc (AccountingDefect "the model's edit reservation refused a removal: it is sized never to")
-                terminate svc rid (Failed (HostFailure "the model's edit reservation refused a removal"))
-              R.Invalid reason → terminate svc rid (Failed (Superseded (Text.pack ("no longer admissible: " <> show reason))))
-              R.Stale _ → terminate svc rid (Failed ArenaClosed)
-              R.ContractFailure why → do
-                recordDefect svc (AccountingDefect (Text.pack (show why)))
-                terminate svc rid (Failed (HostFailure (Text.pack ("resubmission: " <> show why))))
+    forM_ (reqArena req >>= \aid → (,) aid <$> Map.lookup aid (stateArenas st)) $ \(aid, arena) →
+     -- an edit whose precondition the arena has moved past can only settle stale_view: nothing of it is gathered, planned or written
+     case editPrecondition (reqCmd req) of
+      Just (Precondition pa pr) | pa /= aid || pr /= arenaRevision arena → terminate svc rid (Failed StaleView)
+      _ → do
+        when (reqModel req) (withdrawRecord svc rid req)
+        case demandFor (arenaSource arena) emptyChanges (reqCmd req) of
+          Left why → terminate svc rid (Failed (SourceFailure (Text.pack why)))
+          Right demands → do
+            let demands' = case reqCmd req of
+                  -- a surface keeps the demand its gather found; a fresh gather corrects it
+                  CSurface {} → if null (reqDemand req) then demands else reqDemand req
+                  _ → demands
+                event = case reqCmd req of
+                  CRemove tile _ → R.SubmitRemoval rid aid (arenaRevision arena) tile
+                  CNarrow tile _ _ _ → R.SubmitRemoval rid aid (arenaRevision arena) tile
+                  _ → R.SubmitQuery rid aid (arenaRevision arena) demands'
+            outcome <- applyEvent svc event
+            let admitted = either (const False) (const True) outcome
+            modifySt svc $ \s →
+              s {stateRequests = Map.insert rid req {reqModel = admitted, reqDemand = demands', reqPhase = Waiting} (stateRequests s)}
+            -- Every refusal is either temporary pressure, which keeps the request
+            -- waiting (charged) to be admitted again, or permanent, which ends it
+            -- with a typed failure; nothing can wait on a refusal that will not clear.
+            case outcome of
+              Right _ → pure ()
+              Left refusal → case refusal of
+                R.Busy _ → pure ()
+                R.RetainedEditsExhausted {} → do
+                  recordDefect svc (AccountingDefect "the model's edit reservation refused a removal: it is sized never to")
+                  terminate svc rid (Failed (HostFailure "the model's edit reservation refused a removal"))
+                R.Invalid reason → terminate svc rid (Failed (Superseded (Text.pack ("no longer admissible: " <> show reason))))
+                R.Stale _ → terminate svc rid (Failed ArenaClosed)
+                R.ContractFailure why → do
+                  recordDefect svc (AccountingDefect (Text.pack (show why)))
+                  terminate svc rid (Failed (HostFailure (Text.pack ("resubmission: " <> show why))))
 
 -- | Give a grant back: its staging and control, and its cache entries (unpinned, then dropped).
 releaseCredit ∷ Grant → Admission → Admission

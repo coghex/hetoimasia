@@ -935,15 +935,15 @@ stageFromRuns svc rid runs revision = do
                 Just (Left failure) → atomically (terminate svc rid (Failed (HostFailure (Text.pack ("preparation failed: " <> show failure)))))
                 Just (Right (Left why)) → atomically (terminate svc rid (Failed (HostFailure (Text.pack ("preparation refused: " <> why)))))
                 Just (Right (Right prepared)) → void $ stage svc rid (Just aid) revision (StagedEdit prepared)
-            -- A NARROWING is staged from the cell as the runs it read leave it: when that is not the cell the caller observed
-            -- (a repeated request, a changed or removed cell) the request settles stale_view with nothing changed.
+            -- A NARROWING is staged from the cell as the runs it read leave it. When that is not the cell the caller observed it
+            -- stages as no change, and settles stale_view in the arbitration, in admission order, once every earlier edit of the
+            -- arena has committed (it is staged again against the revision they leave).
             CNarrow tile expected target _ →
               running svc rid (tryNonAsync (probe svc (PointStaging rid) >> evaluate (prepareNarrowing (changeLimitsOf config) (arenaSource arena) changes tile expected target))) >>= \case
                 Nothing → pure ()
                 Just (Left failure) → atomically (terminate svc rid (Failed (HostFailure (Text.pack ("preparation failed: " <> show failure)))))
                 Just (Right (Left why)) → atomically (terminate svc rid (Failed (HostFailure (Text.pack ("preparation refused: " <> why)))))
-                Just (Right (Right Nothing)) → atomically (terminate svc rid (Failed StaleView))
-                Just (Right (Right (Just prepared))) → void $ stage svc rid (Just aid) revision (StagedEdit prepared)
+                Just (Right (Right prepared)) → void $ stage svc rid (Just aid) revision (StagedEdit prepared)
             -- A SURFACE IS ANSWERED ONLY ON WHAT WAS READ: the highest solid cell is found inside the window
             -- the gather read (nothing above it is occupied: 'surfaceKnown'), or THE WINDOW MOVES DOWN: the
             -- next read is a window twice as deep, at most 'limitRangeLevels', and keeps nothing of this one.
@@ -1228,6 +1228,9 @@ commitStaged svc st rid req sg = case (reqCmd req, stagedWork sg) of
   (CRemove _ precondition, StagedEdit prepared)
     | not (preparedChanged prepared) → withFresh $ \aid arena → commitAir aid arena precondition
     | otherwise → pure CommitWaiting
+  -- a narrowing whose observed cell is not the cell now: stale at the revision it finds, whatever its precondition says
+  (CNarrow {}, StagedEdit prepared)
+    | not (preparedChanged prepared) → withFresh $ \_ _ → settleFailure StaleView
   -- THE SETTLEMENT OF A REGIONAL SNAPSHOT: in this one transaction the result becomes the service's
   -- untaken result and its charge shrinks from the admission's reservation to the exact footprint of the
   -- copied value (never less), which it keeps until its release

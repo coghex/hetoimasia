@@ -8,7 +8,7 @@
 module Test.TerrainRuntime.Narrowing (spec) where
 
 import Control.Concurrent.STM
-import Control.Monad (foldM, forM_, void)
+import Control.Monad (foldM, forM_, void, when)
 import qualified Data.ByteString.Short as SBS
 import Data.Maybe (fromMaybe)
 import Data.Word (Word64)
@@ -57,9 +57,9 @@ cellNow svc lease at = cellValue <$> readCell svc lease (tileOf at)
 narrow ∷ Service → ArenaLease → At → Cell → Int → Maybe Precondition → IO (Either Settlement RemoveAnswer)
 narrow svc lease at observed target precondition = okOf (narrowAt svc lease (tileOf at) observed (mask target) precondition) >>= await svc
 
--- | The surface of a column.
-topOf ∷ Service → ArenaLease → Column → IO (Maybe Occupied)
-topOf svc lease c = surfaceTop <$> (okOf (surfaceAt svc lease c) >>= await svc >>= expectSuccess)
+-- | The surface of a column, at its revision.
+topOf ∷ Service → ArenaLease → Column → IO (Revision, Maybe Occupied)
+topOf svc lease c = (\answer → (surfaceRevision answer, surfaceTop answer)) <$> (okOf (surfaceAt svc lease c) >>= await svc >>= expectSuccess)
 
 -- | Wait until discovery and reclamation have drained and the owner's backed work is at rest, so a read of the content and of
 -- the knowledge are of one pair of revisions.
@@ -73,8 +73,8 @@ quiet' svc lease = waitFor $ do
 -- | Everything a client can read of one cell and of the region holding it, at one version.
 data Seen = Seen
   { seenCell ∷ (Revision, Cell)
-  , seenColumn ∷ [Cell]
-  , seenResident ∷ SnapshotCell
+  , seenColumn ∷ (Revision, [Cell])
+  , seenResident ∷ (Revision, SnapshotCell)
   , seenRegional ∷ (Revision, RegionPart Cell)
   , seenRegionalKnowledge ∷ (Revision, RegionPart D.CellKnowledge)
   , seenKnowledge ∷ (Revision, D.CellKnowledge)
@@ -87,7 +87,7 @@ views svc lease at@(x, y, z) = do
       (held, _) = decomposeTile here
   found ← readCell svc lease here
   runs ← okOf (columnAt svc lease (column x y) (range z (z + 1))) >>= await svc >>= expectSuccess
-  resident ← withSnapshot svc lease [held] (\snapshot → pure (snapshotCell snapshot here)) >>= either (fail . show) pure
+  resident ← withSnapshot svc lease [held] (\snapshot → pure (snapshotRevision snapshot, snapshotCell snapshot here)) >>= either (fail . show) pure
   knowledge ← okOf (knowledgeAt svc lease here) >>= await svc >>= expectSuccess
   regional ← withRegionSnapshot svc lease [held] (\case
     Right snapshot → pure (regionSnapshotContentRevision snapshot, regionCell snapshot here, regionSnapshotKnowledgeRevision snapshot, regionCellKnowledge snapshot here)
@@ -96,7 +96,7 @@ views svc lease at@(x, y, z) = do
   pure
     Seen
       { seenCell = (cellRevision found, cellValue found)
-      , seenColumn = [cell | Run _ cell ← columnAnswerRuns runs]
+      , seenColumn = (columnRevision runs, [cell | Run _ cell ← columnAnswerRuns runs])
       , seenResident = resident
       , seenRegional = (content, regionalCell)
       , seenRegionalKnowledge = (knowledgeRev, regionalKnowledge)
@@ -107,8 +107,8 @@ views svc lease at@(x, y, z) = do
 agree ∷ Seen → Word64 → Cell → Expectation
 agree found revision expected = do
   seenCell found `shouldBe` (Revision revision, expected)
-  seenColumn found `shouldBe` [expected]
-  seenResident found `shouldBe` Known expected
+  seenColumn found `shouldBe` (Revision revision, [expected])
+  seenResident found `shouldBe` (Revision revision, Known expected)
   seenRegional found `shouldBe` (Revision revision, PartReady expected)
   seenRegionalKnowledge found `shouldBe` (fst (seenKnowledge found), PartReady (snd (seenKnowledge found)))
 
@@ -119,7 +119,7 @@ spec = describe "A conditional corner edit through the live arena" $ do
       (_, lease) ← openMain' svc
       full ← cellNow svc lease (0, 0, 5)
       cellMaterial full `shouldBe` Just ("stone", 0)
-      topBefore ← topOf svc lease (column 0 0)
+      (_, topBefore) ← topOf svc lease (column 0 0)
       level ← maybe (fail "no surface") (pure . occupiedLevel) topBefore
       agreeAll ← views svc lease (0, 0, 5)
       agree agreeAll 0 full
@@ -130,7 +130,8 @@ spec = describe "A conditional corner edit through the live arena" $ do
             found ← views svc lease (0, 0, 5)
             agree found (revision + 1) now
             -- the surface follows the cell: the narrowed cell is still the column's top, and the air one is not
-            top ← topOf svc lease (column 0 0)
+            (surfaceRev, top) ← topOf svc lease (column 0 0)
+            surfaceRev `shouldBe` Revision (revision + 1)
             case cellOccupant now of
               Just (material, key) → top `shouldBe` Just (Occupied level material key)
               Nothing → fmap occupiedLevel top `shouldNotBe` Just level
@@ -209,6 +210,10 @@ spec = describe "A conditional corner edit through the live arena" $ do
         atomically (stagedRemovalChanges svc request) `shouldReturn` Just True
         removed ← removeCell' svc lease (tile 5 5 5)
         removeRevision removed `shouldBe` Revision 1
+        -- a guard the arena has moved past settles when the overtaking edit commits: the host is not yet eligible, so nothing of the
+        -- narrowing can have been planned or written
+        when guarded' $
+          waitFor (readTVar (hostSettled host) >>= \s → if null s then retry else pure s) >>= (`shouldBe` [Failed StaleView])
         grant host
         settled ← waitFor (readTVar (hostSettled host) >>= \s → if null s then retry else pure s)
         if guarded'
@@ -221,6 +226,29 @@ spec = describe "A conditional corner edit through the live arena" $ do
             found ← views svc lease (0, 0, 3)
             agree found 2 (left full 14)
         settleChecks svc
+
+  it "commits two narrowings of one cell in admission order, the second observing what the first leaves, though both were prepared before the first published" $
+    withService defaultConfig $ \svc → do
+      (_, lease) ← openMain' svc
+      full ← cellNow svc lease (0, 0, 3)
+      hostA ← newHost False
+      hostB ← newHost False
+      _ ← okOf (narrowWith svc (hostEndpoint svc Nothing hostA) lease (tileOf (0, 0, 3)) full (mask 14) Nothing)
+      _ ← okOf (narrowWith svc (hostEndpoint svc Nothing hostB) lease (tileOf (0, 0, 3)) (left full 14) (mask 12) Nothing)
+      -- both are staged against the full cell, before either is eligible: the second has not seen the first's edit
+      waitFor (readTVar (hostReady hostA) >>= \n → check (n >= 1))
+      waitFor (readTVar (hostReady hostB) >>= \n → check (n >= 1))
+      grant hostB
+      grant hostA
+      settledA ← waitFor (readTVar (hostSettled hostA) >>= \s → if null s then retry else pure s)
+      settledB ← waitFor (readTVar (hostSettled hostB) >>= \s → if null s then retry else pure s)
+      (settledA, settledB)
+        `shouldBe` ( [Succeeded (ANarrowed (RemoveAnswer (ArenaId 0) (Revision 1) True))]
+                   , [Succeeded (ANarrowed (RemoveAnswer (ArenaId 0) (Revision 2) True))]
+                   )
+      found ← views svc lease (0, 0, 3)
+      agree found 2 (left (left full 14) 12)
+      settleChecks svc
 
   it "settles stale_view for a narrowing whose cell an earlier edit changed while it waited" $
     withService defaultConfig $ \svc → do
@@ -308,6 +336,9 @@ spec = describe "A conditional corner edit through the live arena" $ do
             c ← readCell svc lease (tile 1 0 0)
             f ← readCell svc lease (tile 0 0 1)
             (cellValue c, cellValue f, cellRevision c, cellRevision f) `shouldBe` (left corner 7, left full 14, Revision 2, Revision 2)
+            -- the reloaded resident detail itself, not only the answers read from the store's runs
+            resident ← withSnapshot svc lease [held] (\snapshot → pure (snapshotRevision snapshot, snapshotCell snapshot (tile 1 0 0), snapshotCell snapshot (tile 0 0 1)))
+            resident `shouldBe` Right (Revision 2, Known (left corner 7), Known (left full 14))
       forM_ [1 ∷ Int, 2] $ \_ → do
         evicted ← press others
         evicted `shouldBe` True
@@ -322,6 +353,8 @@ spec = describe "A conditional corner edit through the live arena" $ do
       other ← cellNow svc lease (0, 0, 4)
       -- history in the store, so the next staging reads a page; that read comes back short
       narrow svc lease (0, 0, 4) other 14 Nothing >>= (`shouldBe` Right (RemoveAnswer (ArenaId 0) (Revision 1) True))
+      -- the setup's own discovery and reclamation have drained, so the fault is met by the target's staging read alone
+      quiet' svc lease
       H.addRule probe 1 (\case OpReadAt {} → True; _ → False) H.ZeroBytes
       narrow svc lease (0, 0, 3) full 14 Nothing >>= (`shouldSatisfy` \case Left (Failed (StorageFailed (FaultIntegrity _))) → True; _ → False)
       -- the committed version is what every read still says: the failed edit left no trace of itself
@@ -365,6 +398,10 @@ spec = describe "A conditional corner edit through the live arena" $ do
         `shouldBe` Just [(c, tag) | (c, _, _, tag) ← shaft <> alternating]
       unpackTerrain held (SBS.pack [0, 1, 0, 1, 16]) `shouldBe` Nothing
       unpackTerrain held (SBS.pack [0, 2, 0, 1, 1]) `shouldBe` Nothing
+      -- a run that is empty, or ends beyond the region's 32 levels, is not a region's
+      unpackTerrain held (SBS.pack [0, 1, 5, 5, 0]) `shouldBe` Nothing
+      unpackTerrain held (SBS.pack [0, 1, 31, 33, 0]) `shouldBe` Nothing
+      fmap length (unpackTerrain held (SBS.pack [0, 1, 31, 32, 0])) `shouldBe` Just 1
 
     it "is bounded by what a snapshot reserves for a region, at one run for every level of every column" $ do
       let held = region 0 0 0
