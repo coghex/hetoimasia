@@ -95,13 +95,13 @@ does; nothing else of an open changes.
 The two queries are transactions and the third is a pure read; none writes anything or changes any behaviour of the service. They were added for
 TRA-5 (#641) at the manager's authorization under the owner's 2026-11-09 decision, and the owner's later decision for `inspectConfig`.
 
-* `stagedRemovalChanges service request` answers whether the edit the request has **staged** would change content: `Just True` for a
-  removal or a narrowing that will advance the arena's revision by one, `Just False` for a removal of air, which commits as unchanged at
-  the revision it finds, and for a narrowing whose observed cell is not the cell now, which settles `stale_view` at the revision it finds,
-  and `Nothing` for any request that has staged no edit (a
-  read, an open or an attach, one not yet staged, one settled, or
-  another service's). A host's eligibility callback uses it to decide, before the commit, whether a removal needs a revision the host
-  cannot publish, so that a no-op removal at that revision succeeds without a defect.
+* `stagedEditEffect service request` answers what the edit the request has **staged** will do at its commit: `StagedAdvances` (a removal
+  of a cell, or a narrowing that wins: the arena's revision advances by one), `StagedUnchanged` (a removal of air, which commits as
+  unchanged at the revision it finds), `StagedStale` (a narrowing whose observed cell is not the cell now: it settles `stale_view` at the
+  revision it finds, which carries none), and `Nothing` for any request that has staged no edit (a read, an open or an attach, one not yet
+  staged, one settled, or another service's). `stagedRemovalChanges` is its coarse view: `Just True` for `StagedAdvances`, `Just False` for
+  the other two. A host's eligibility callback uses it to decide, before the commit, whether an edit needs a revision the host cannot
+  publish, so that an edit that settles at the revision it finds, a failure included, is not withheld for one.
 * `serviceAdmitting service` answers whether the service is running and its parent session open. A host asks it where a permanent
   refusal is decided, before it reserves anything of its own. It is a precheck only: every admission asks the same question again,
   atomically with its own effect (`RefusedClosed`), so a service that closes between the host's check and the hand-off still refuses it
@@ -208,7 +208,7 @@ strict subset of the observed ones; the result keeps the observed material and i
 narrowing (air, a side identity other than 0, a corner solid of mask 0, a target that equals or adds a corner) is
 `RefusedInvalid` before anything is admitted. A cell that is not the observed one when the narrowing's turn comes (a
 repeated request, a changed or removed cell, another material or family), after every earlier edit of the arena has committed,
-and a precondition that does not hold settle `stale_view` with nothing changed; an edit whose precondition the arena has moved
+and a precondition that does not hold settle `stale_view` with nothing changed; a narrowing whose precondition the arena has moved
 past settles before anything of it is read, planned or written. An unrelated edit that overtakes the staging makes the owner compute the narrowing
 again against the current contents: without a revision precondition it still succeeds if the observed cell is there. A
 narrowing that wins always changes the cell, and its answer is a removal's with `changed = True`.
