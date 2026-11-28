@@ -555,6 +555,8 @@ spec = describe "An arena's edit receipts" $ do
       let throwing = Endpoint {endpointReady = pure (), endpointEligible = pure True, endpointSettle = \_ → throwSTM (ErrorCall "the host's settlement failed"), endpointPrepare = Nothing}
       -- the failure is decided and delivered at admission; the callback throws, which is recorded and never escapes into the submitter
       handle ← okOf (receiptedRemoveWith svc throwing lease (op 1) (requestOf 9 [removing solidAt solid]))
+      -- the recorded defect ends the owner, which closes the arena: wait for that, then check only what holds either way (that a live
+      -- arena keeps no slot for a stale request is the example above)
+      awaitOwnerStopped svc
       inspectDefects svc >>= \d → d `shouldSatisfy` \found → case found of ProviderDefect _ : _ → True; _ → False
       atomically (takeSTM svc handle) >>= (`shouldBe` TakeReleased)
-      slots svc lease >>= (`shouldBe` Just (0, 0))
