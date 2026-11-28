@@ -48,6 +48,9 @@ module Hetoimasia.Terrain.Runtime.Internal.Core
   , surfaceKnown
   , pendingEdits
   , isEdit
+  , EditEffect (..)
+  , preconditionStale
+  , editEffect
   , isDone
   , editTarget
 
@@ -489,6 +492,33 @@ isAcquisition req = case reqCmd req of COpen {} → True; CAttach {} → True; C
 isEdit ∷ Req → Bool
 isEdit req = case reqCmd req of CRemove {} → True; CNarrow {} → True; _ → False
 
+-- | Whether an arena has moved past a precondition (another incarnation, or a content revision other than the one the caller displayed):
+-- the one test every place that settles or admits an edit applies, at admission, at the decision and in the staged-effect query.
+preconditionStale ∷ ArenaId → Arena → Maybe Precondition → Bool
+preconditionStale aid arena = \case
+  Just (Precondition pa pr) → pa /= aid || pr /= arenaRevision arena
+  Nothing → False
+
+-- | What a staged edit does at its commit, on the arena as it is now. THE ONE FUNCTION the commit decides by and the staged-effect query
+-- answers by (the publication decision and the arbitration of an unchanged success branch on it, and the query maps it one to one), so a
+-- host's view of an edit cannot differ from what publication will do: an edit whose precondition the arena has moved past settles
+-- @stale_view@ whatever its cell is now; otherwise one that changes the cell advances the revision; a narrowing that changes nothing is
+-- stale (its observed cell is not the cell now); any other edit changes nothing and commits unchanged.
+data EditEffect = EditAdvances | EditUnchanged | EditStale
+  deriving stock (Eq, Show)
+
+editEffect ∷ Cmd → Prepared → ArenaId → Arena → EditEffect
+editEffect cmd prepared aid arena
+  | preconditionStale aid arena (precondition cmd) = EditStale
+  | preparedChanged prepared = EditAdvances
+  | CNarrow {} ← cmd = EditStale
+  | otherwise = EditUnchanged
+  where
+    precondition = \case
+      CRemove _ p → p
+      CNarrow _ _ _ p → p
+      _ → Nothing
+
 -- | The cell a whole-cell removal or a narrowing edits, and the corners the narrowing keeps ('Nothing' for a removal).
 editTarget ∷ Cmd → Maybe (TileCoord, Maybe CornerMask)
 editTarget = \case
@@ -842,9 +872,7 @@ decide svc st rid = \case
         else case Map.lookup (leaseArena ls) (stateArenas st) of
           Nothing → Left (ShortFailed ArenaClosed)
           Just arena → Right (lid, ls, leaseArena ls, arena)
-    stale aid arena = \case
-      Just (Precondition pa pr) → pa /= aid || pr /= arenaRevision arena
-      Nothing → False
+    stale = preconditionStale
     -- each pending removal can advance the content, knowledge and store revisions by one: a removal
     -- that could need the last value of any of them is refused before any work
     revisionExhausted aid arena =

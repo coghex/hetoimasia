@@ -930,41 +930,36 @@ data StagedEffect
     StagedAdvances
   | -- | It commits as unchanged at the revision it finds, as a success: a removal of air.
     StagedUnchanged
-  | -- | It settles @stale_view@ at the revision it finds, a failure that carries no revision: a narrowing whose observed cell is
-    -- not the cell now.
+  | -- | It settles as a failure that carries no revision, whatever the cell is now: @stale_view@ for a narrowing whose observed cell is not
+    -- the cell now or an edit whose revision precondition the arena has moved past, and @IdentityConflict@ for an operation identity held
+    -- for another request. To a host's eligibility they are one answer: there is no revision to withhold it for.
     StagedStale
   | -- | It delivers the original receipt of a retained operation and advances nothing: the replay of a receipted removal.
     StagedReplay
-  | -- | It settles @IdentityConflict@, a failure that carries no revision: an operation identity held for another request.
-    StagedConflict
   deriving stock (Eq, Show)
 
 -- | What the edit this request has staged will do at its commit ('StagedEffect'), or @Nothing@ for a request that has staged no edit
--- (a read, an open, an attach, one not yet staged, one settled, or another service's). A receipted request whose outcome the table fixed
--- (a replay, an identity conflict) answers as such: it advances no revision, so a host need not withhold it for one. Read-only, and a transaction so that a host's
--- eligibility callback can use it inside the arbitration: it decides before the commit whether an edit needs a revision the host
--- cannot publish. It stages, admits and commits nothing.
+-- (a read, an open, an attach, one not yet staged, one settled, or another service's). It is the answer of the one function the commit
+-- itself decides by ('editEffect'), applied to the arena as it is now: an edit whose precondition the arena has moved past reports
+-- 'StagedStale' because the commit will settle it stale, and a receipted request whose outcome the table fixed (a replay, an identity
+-- conflict) answers as such. Read-only, and a transaction so that a host's eligibility callback can use it inside the arbitration: it
+-- decides before the commit whether an edit needs a revision the host cannot publish. It stages, admits and commits nothing.
 stagedEditEffect ∷ Service → Request → STM (Maybe StagedEffect)
 stagedEditEffect svc (Request tag rid)
   | tag /= serviceTag svc = pure Nothing
   | otherwise = do
       st <- readSt svc
-      let overtaken s req = case (reqArena req >>= \aid → (,) aid <$> Map.lookup aid (stateArenas s), reqCmd req) of
-            (Just (aid, arena), CRemove _ (Just (Precondition pa pr))) → pa /= aid || pr /= arenaRevision arena
-            (Just (aid, arena), CNarrow _ _ _ (Just (Precondition pa pr))) → pa /= aid || pr /= arenaRevision arena
-            _ → False
       pure $ case Map.lookup rid (stateRequests st) of
         Just req
           | StagedPhase sg <- reqPhase req, StagedEdit prepared <- stagedWork sg →
-              Just $ case (reqCmd req, preparedChanged prepared) of
-                -- an edit whose precondition the arena has moved past settles stale_view whatever its cell is now: it advances nothing
-                _ | overtaken st req → StagedStale
-                (_, True) → StagedAdvances
-                (CNarrow {}, False) → StagedStale
-                (_, False) → StagedUnchanged
+              let current = reqArena req >>= \aid → (,) aid <$> Map.lookup aid (stateArenas st)
+               in Just $ case maybe (if preparedChanged prepared then EditAdvances else EditUnchanged) (\(aid, arena) → editEffect (reqCmd req) prepared aid arena) current of
+                    EditAdvances → StagedAdvances
+                    EditUnchanged → StagedUnchanged
+                    EditStale → StagedStale
           | StagedPhase sg <- reqPhase req, StagedFixed <- stagedWork sg →
               Just $ case reqCmd req of
-                CFixed (Left _) → StagedConflict
+                CFixed (Left _) → StagedStale
                 _ → StagedReplay
         _ → Nothing
 

@@ -246,7 +246,7 @@ decide svc credit dec = do
                         Nothing → pure LostToEnd
                         Just (now, req, cur)
                           | not (stagedCurrent req cur) → pure StagingMoved
-                          | staleView precondition aid cur → do
+                          | editIsStale req precondition cur → do
                               -- the precondition no longer holds: the removal settles stale_view with nothing
                               -- changed; the transaction is the holder's to abort (it publishes nothing)
                               terminateWith False svc rid (Failed StaleView)
@@ -344,9 +344,10 @@ decide svc credit dec = do
           { stateSlot = Nothing
           , stateExplicitRun = if internal then 0 else stateExplicitRun s + 1
           }
-    staleView precondition aid arena = case precondition of
-      Just (Precondition pa pr) → pa /= aid || pr /= arenaRevision arena
-      Nothing → False
+    -- the edit is stale on the arena as it is now, decided by the one function the staged-effect query answers by
+    editIsStale req precondition arena = case reqPhase req of
+      StagedPhase sg | StagedEdit prepared <- stagedWork sg → editEffect (reqCmd req) prepared (decArena dec) arena == EditStale
+      _ → preconditionStale (decArena dec) arena precondition
     stagedCurrent req arena = case reqPhase req of
       StagedPhase sg → stagedRevision sg == arenaRevision arena
       Waiting → False

@@ -1248,8 +1248,10 @@ commitStaged svc st rid req sg = case (reqCmd req, stagedWork sg) of
     modifySt svc (\s → s {stateRequests = Map.insert rid req {reqPhase = Done, reqModel = False} (stateRequests s)})
     settleAnswer answer
     pure (CommitDone Nothing Nothing)
-  (CRemove _ precondition, StagedEdit prepared)
-    | not (preparedChanged prepared) → withFresh $ \aid arena → commitAir aid arena precondition
+  (cmd@(CRemove {}), StagedEdit prepared)
+    | not (preparedChanged prepared) → withFresh $ \aid arena → case editEffect cmd prepared aid arena of
+        EditStale → settleFailure StaleView
+        _ → commitAir aid arena
     | otherwise → pure CommitWaiting
   -- a narrowing whose observed cell is not the cell now: stale at the revision it finds, whatever its precondition says
   (CNarrow {}, StagedEdit prepared)
@@ -1375,9 +1377,7 @@ commitStaged svc st rid req sg = case (reqCmd req, stagedWork sg) of
       pure (CommitDone Nothing Nothing)
     -- Removing air changes nothing: no history, no obligation, no revision; the
     -- reservations return and the result is kept until it is taken.
-    commitAir aid arena precondition
-      | staleView aid arena precondition = settleFailure StaleView
-      | otherwise = do
+    commitAir aid arena = do
          -- the table as it stands now: the host's eligibility callback ran earlier in this transaction and may have acknowledged
          -- another operation, which a settlement of the table read before it would put back
          current ← readSt svc
@@ -1399,9 +1399,6 @@ commitStaged svc st rid req sg = case (reqCmd req, stagedWork sg) of
           Just claim → case settleSlot rid claim (EditReceipt aid (arenaRevision arena) False) held of
             Nothing → Left "an unchanged removal's receipt slot is not its reservation"
             Just table → Right (Just table)
-    staleView aid arena = \case
-      Just (Precondition pa pr) → pa /= aid || pr /= arenaRevision arena
-      Nothing → False
     -- RECOVERY IS DECIDED LIKE PUBLICATION: the conditions the probe certified, and the capacity pause
     -- when the supported next transaction fits beside the protected reserve, are cleared HERE, in the
     -- arbitration that settles the retry (its host eligible, its basis and every fault's generation

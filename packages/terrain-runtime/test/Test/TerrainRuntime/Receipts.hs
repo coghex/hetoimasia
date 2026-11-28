@@ -563,7 +563,7 @@ spec = describe "An arena's edit receipts" $ do
 
   -- a host whose eligibility depends on the staged-effect query (it withholds what would advance a revision it cannot publish) must
   -- see a replay and a conflict, which advance none, or it waits for them forever
-  forM_ [("a replay", False, StagedReplay), ("an identity conflict", True, StagedConflict)] $ \(label, conflicting, effect) →
+  forM_ [("a replay", False, StagedReplay), ("an identity conflict", True, StagedStale)] $ \(label, conflicting, effect) →
     it ("tells a host that withholds revision-advancing edits that " <> label <> " advances none, so it can grant it") $
       withService defaultConfig $ \svc → do
         (_, lease) ← openMain svc "main"
@@ -614,3 +614,34 @@ spec = describe "An arena's edit receipts" $ do
       slots svc lease >>= (`shouldBe` Just (0, 0))
       atomically (takeSTM svc request) >>= (`shouldBe` TakeReleased)
       settleChecks svc
+
+  -- the effect a host sees at its grant is what the delivery then is: the query and the commit decide by one function (an edit overtaken while
+  -- pending is the example above; one stale already at admission settles then, and no host is asked)
+  forM_
+    [ ("a removal that changes a cell", \cell → requestOf 1 [removing (0, 0, 6) cell], StagedAdvances, Succeeded (ARemoved (RemoveAnswer (ArenaId 0) (Revision 2) True)))
+    , ("a removal of air", \_ → requestOf 1 [removing airAt Air], StagedUnchanged, Succeeded (ARemoved (RemoveAnswer (ArenaId 0) (Revision 1) False)))
+    ] $ \(label, build, effect, delivered) →
+    it ("delivers what the staged-effect query told the host, for " <> label) $
+      withService defaultConfig $ \svc → do
+        (_, lease) ← openMain svc "main"
+        solid ← cellNow svc lease solidAt
+        other ← cellNow svc lease (0, 0, 6)
+        -- revision 1 after one removal: a request at revision 0 is overtaken, one at revision 1 is current
+        removed svc lease 1 (requestOf 0 [removing solidAt solid]) >>= (`shouldBe` Right firstRemoval)
+        handle ← newTVarIO Nothing
+        seen ← newTVarIO Nothing
+        settled ← newTVarIO []
+        let endpoint =
+              Endpoint
+                { endpointReady = pure ()
+                , endpointEligible = readTVar handle >>= maybe (pure False) (\r → stagedEditEffect svc r >>= \e → writeTVar seen e >> pure (e /= Nothing))
+                , endpointSettle = \s → modifyTVar' settled (s :)
+                , endpointPrepare = Nothing
+                }
+        request ← okOf (receiptedRemoveWith svc endpoint lease (op 2) (build other))
+        atomically (writeTVar handle (Just request))
+        waitFor (readTVar settled >>= check . not . null)
+        readTVarIO seen >>= (`shouldBe` Just effect)
+        readTVarIO settled >>= (`shouldBe` [delivered])
+        retire svc request
+        settleChecks svc

@@ -1490,7 +1490,6 @@ submitToService env submission found settling = do
                   Terrain.stagedEditEffect (service env) request <&> \case
                     Nothing → Nothing
                     Just Terrain.StagedStale → Just Nothing
-                    Just Terrain.StagedConflict → Just Nothing
                     Just effect → Just (Just (lease, if effect == Terrain.StagedAdvances then 1 else 0))
         needs ← case pdAsk found of
           AskCell lease _ → pure (Just (Just (lease, 0)))
