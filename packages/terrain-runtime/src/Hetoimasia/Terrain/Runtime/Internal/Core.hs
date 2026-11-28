@@ -335,7 +335,7 @@ data Short
   = ShortRefused !Refused
   | ShortFailed !Failure
   | -- | A retained receipt answers the request at once: it is settled with the original answer, and nothing is admitted.
-    ShortReplayed !Answer
+    ShortReplayed !Answer !Insertion
 
 -- | The position a request removes, decided by the request alone so that a request and its reversal remove the same cell: the one
 -- entry that asks for a change, which must ask for air, with every other entry held (asking for the cell it observed); a request
@@ -664,8 +664,12 @@ admit svc ep sub =
               modifySt svc (\st → st {stateNextRequest = rid + 1})
               endpointSettle ep (Failed failure)
               pure (Right request)
-            Left (ShortReplayed answer) → do
-              modifySt svc (\st → st {stateNextRequest = rid + 1})
+            -- A REPLAY IS SETTLED LIKE THE ORIGINAL: the request is a settled result whose holder takes it (or retires it) as it would the
+            -- removal's, charged as any untaken result until then
+            Left (ShortReplayed answer ins) → do
+              st <- readSt svc
+              let req = Req (stateNextSeq st) (insCmd ins) ep (insLease ins) (insClient ins) (insArena ins) Done False [] Nothing
+              writeTVar (serviceState svc) st {stateNextRequest = rid + 1, stateNextSeq = stateNextSeq st + 1, stateRequests = Map.insert (RequestId rid) req (stateRequests st), stateDispatchIdle = False}
               endpointSettle ep (Succeeded answer)
               pure (Right request)
             Right ins → do
@@ -778,10 +782,15 @@ decide svc st rid = \case
     -- the table decides first, on the request as the slot would hold it: a held identity answers by its own rules (a replay, a
     -- conflict, an in-flight refusal) whatever this entry could remove; only a fresh identity must also be a request the
     -- stand-in removal can carry out
-    Right (_, _, _, arena) → case packRequest (arenaPalette arena) asked of
+    Right (lid, ls, aid, arena) → case packRequest (arenaPalette arena) asked of
       Left _ → pure (Left (ShortRefused (RefusedInvalid "a request names a cell of a material the arena does not hold")))
       Right packed → case standing op packed (arenaReceipts arena) of
-        Replay receipt → pure (Left (ShortReplayed (ARemoved (RemoveAnswer (receiptIncarnation receipt) (receiptRevision receipt) (receiptChanged receipt)))))
+        Replay receipt → do
+          refusal ← slotRefusal True
+          pure $ case (refusal, requestEntries asked) of
+            (Just why, _) → Left (busyWhy why)
+            (Nothing, entry : _) → Left (ShortReplayed (ARemoved (RemoveAnswer (receiptIncarnation receipt) (receiptRevision receipt) (receiptChanged receipt))) (Insertion (CRemove (entryTile entry) Nothing) (Just lid) (leaseClient ls) (Just aid) False [] Nothing))
+            (Nothing, []) → Left (ShortFailed (HostFailure "a retained request has no entry"))
         Conflict → pure (Left (ShortFailed IdentityConflict))
         InFlight → pure (Left (ShortRefused (RefusedBusy BusyReceipts)))
         fresh → case removalTarget asked of
@@ -1345,7 +1354,7 @@ setViewDemandSTM svc (View tag vid) lease demands =
     shortRefused refusal = case busyWhy refusal of
       ShortRefused refused → Left refused
       ShortFailed _ → Right ()
-      ShortReplayed _ → Right ()
+      ShortReplayed _ _ → Right ()
 
 clearViewDemandSTM ∷ Service → View → STM (Either Refused ())
 clearViewDemandSTM svc (View tag vid)
@@ -1413,7 +1422,7 @@ acquireSnapshotSTM svc lease regions =
                 else do
                   outcome <- applyEvent svc (R.AcquireHold (HoldId hid) (leaseArena ls) R.Borrow regions)
                   case outcome of
-                    Left refusal → pure (Left (either id (const RefusedAuthority) (case busyWhy refusal of ShortRefused r → Left r; ShortFailed _ → Right (); ShortReplayed _ → Right ())))
+                    Left refusal → pure (Left (either id (const RefusedAuthority) (case busyWhy refusal of ShortRefused r → Left r; ShortFailed _ → Right (); ShortReplayed _ _ → Right ())))
                     Right _ → do
                       modifySt svc $ \cur →
                         cur

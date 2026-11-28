@@ -1356,7 +1356,11 @@ commitStaged svc st rid req sg = case (reqCmd req, stagedWork sg) of
     -- reservations return and the result is kept until it is taken.
     commitAir aid arena precondition
       | staleView aid arena precondition = settleFailure StaleView
-      | otherwise = case settledReceipt of
+      | otherwise = do
+         -- the table as it stands now: the host's eligibility callback ran earlier in this transaction and may have acknowledged
+         -- another operation, which a settlement of the table read before it would put back
+         current ← readSt svc
+         case settledReceipt (maybe (arenaReceipts arena) arenaReceipts (Map.lookup aid (stateArenas current))) of
           Left why → pure (CommitDefect why)
           Right table → do
             withdrawRecord svc rid req
@@ -1369,9 +1373,9 @@ commitStaged svc st rid req sg = case (reqCmd req, stagedWork sg) of
             endpointSettle ep (Succeeded (ARemoved (RemoveAnswer aid (arenaRevision arena) False)))
             pure (CommitDone (Just aid) (Just (arenaRevision arena)))
       where
-        settledReceipt = case reqReceipt req of
-          Nothing → Right Nothing
-          Just claim → case settleSlot rid claim (EditReceipt aid (arenaRevision arena) False) (arenaReceipts arena) of
+        settledReceipt held = case reqReceipt req of
+          Nothing → Right (Just held)
+          Just claim → case settleSlot rid claim (EditReceipt aid (arenaRevision arena) False) held of
             Nothing → Left "an unchanged removal's receipt slot is not its reservation"
             Just table → Right (Just table)
     staleView aid arena = \case

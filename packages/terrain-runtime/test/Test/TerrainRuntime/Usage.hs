@@ -80,6 +80,7 @@ import Hetoimasia.Terrain.Runtime
   , runningPreparation
   , runningViews
   )
+import Hetoimasia.Terrain.Runtime.Receipt (receiptTableBytes)
 import Hetoimasia.Terrain.Segment (maxSegmentLevels)
 
 -- | The unit prices the design states for records the service keeps (P-5 and the #639
@@ -341,10 +342,14 @@ disagreements h c =
     expectLoadSlots = sumW (map hjSlots (heldJobs h))
     expectBorrows = fromIntegral (heldBorrows h) ∷ Word64
     -- The retained bank: the backing of every snapshot handed out and still borrowed (live or
-    -- retiring incarnations alike: a hold ends only when its borrower releases it), and one record
-    -- for each request the service holds except a settled read whose record the model charges.
+    -- retiring incarnations alike: a hold ends only when its borrower releases it), one record
+    -- for each request the service holds except a settled read whose record the model charges, and
+    -- the receipt table of every live arena (a retiring arena keeps none).
     backingHeld = sumW [bytes | (_, _, bytes) ← heldHolds h]
-    expectRetained = backingHeld + resultRecord * len [() | r ← heldRequests h, not (hrSettled r && hrModelRecord r)]
+    expectRetained =
+      backingHeld
+        + resultRecord * len [() | r ← heldRequests h, not (hrSettled r && hrModelRecord r)]
+        + receiptTableBytes * len [() | a ← heldArenas h, not (haRetiring a)]
     -- ===== END EXPECTED SIDE =====
     modelGrowth = sumW [g | (_, _, g) ← cRequests c]
     modelRegionBytes = Map.fromList [((crArena r, crRegion r), (crBytes r, crEvicting r)) | r ← cRegions c]
@@ -389,7 +394,7 @@ disagreements h c =
       , ("snapshot holds", cBorrows c, expectBorrows, Exact)
       , ("view pin slots (the service never pins a view's revision)", cViewPins c, 0, Exact)
       ]
-        <> [ ("retained bank (outstanding snapshots' backing and the request records)", used, expectRetained, AtLeast)
+        <> [ ("retained bank (outstanding snapshots' backing, the request records and the live arenas' receipt tables)", used, expectRetained, AtLeast)
            | Just (used, _) ← [cRetained c]
            ]
     -- Every accepted job is charged, in its own amounts, for as long as the model holds it: a

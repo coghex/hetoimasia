@@ -7,7 +7,7 @@
 module Test.TerrainRuntime.Receipts (spec) where
 
 import Control.Concurrent.STM
-import Control.Monad (forM, forM_, void)
+import Control.Monad (forM, forM_, void, when)
 import Data.Functor ((<&>))
 import Data.Maybe (fromMaybe)
 import Hetoimasia.Terrain.Cell (Cell (..), maxMaterialIdBytes, mkMaterialId)
@@ -354,4 +354,49 @@ spec = describe "An arena's edit receipts" $ do
         waitFor (inspectRetainedChargesSTM svc >>= \(use, borrowed) → check (use == sum (map snd borrowed)))
         atomically (inspectRetiringReceiptSlotsSTM svc) >>= (`shouldBe` 0)
       outcome `shouldBe` Right ()
+      settleChecks svc
+
+  forM_ [("a changed commit", True), ("an unchanged success", False)] $ \(label, changing) →
+    it ("settles against the table as the host's callbacks left it: an acknowledgment made while the host grants another operation stays made, for " <> label) $ do
+      gate ← newDisarmedGate
+      withGatedService defaultConfig alwaysAdmitting (\case PointBeforeCommit _ → True; _ → False) gate $ \svc → do
+        (_, lease) ← openMain svc "main"
+        solid ← cellNow svc lease solidAt
+        removed svc lease 1 (requestOf 0 [removing solidAt solid]) >>= (`shouldBe` Right firstRemoval)
+        armed ← newTVarIO False
+        box ← newEmptyTMVarIO
+        -- the host acknowledges the first operation inside the very transaction that decides the second
+        let endpoint =
+              Endpoint
+                { endpointReady = pure ()
+                , endpointEligible = readTVar armed >>= \on → when on (void (acknowledgeReceiptSTM svc lease (op 1))) >> pure True
+                , endpointSettle = void . tryPutTMVar box
+                , endpointPrepare = Nothing
+                }
+            second = if changing then requestOf 1 [removing (0, 0, 6) solid] else requestOf 1 [removing airAt Air]
+        armGate gate
+        handle ← okOf (receiptedRemoveWith svc endpoint lease (op 2) second)
+        awaitReached gate
+        atomically (writeTVar armed True)
+        disarmGate gate
+        openGate gate
+        settlement ← waitFor (readTMVar box)
+        settlement `shouldBe` Succeeded (ARemoved (RemoveAnswer (ArenaId 0) (Revision (if changing then 2 else 1)) changing))
+        retire svc handle
+        -- the acknowledgment was not undone by the commit, and the second operation holds its own slot
+        acknowledgeReceipt svc lease (op 1) >>= (`shouldBe` Right NotRetained)
+        slots svc lease >>= (`shouldBe` Just (1, 0))
+        settleChecks svc
+
+  it "answers a replay with a settled request its holder takes once, as the original removal's, with the table full" $
+    withService defaultConfig $ \svc → do
+      (_, lease) ← openMain svc "main"
+      let asked = requestOf 0 [removing airAt Air]
+      forM_ [1 .. fromIntegral receiptSlots] $ \n → removed svc lease n asked >>= (`shouldBe` Right (RemoveAnswer (ArenaId 0) (Revision 0) False))
+      (endpoint, box) ← arrivalEndpoint
+      replayed ← okOf (receiptedRemoveWith svc endpoint lease (op 3) asked)
+      atomically (readTMVar box) >>= (`shouldBe` Succeeded (ARemoved (RemoveAnswer (ArenaId 0) (Revision 0) False)))
+      atomically (takeSTM svc replayed) >>= (`shouldBe` Taken)
+      atomically (takeSTM svc replayed) >>= (`shouldBe` TakeReleased)
+      slots svc lease >>= (`shouldBe` Just (receiptSlots, 0))
       settleChecks svc

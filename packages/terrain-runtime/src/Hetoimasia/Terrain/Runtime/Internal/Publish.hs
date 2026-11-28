@@ -256,13 +256,17 @@ decide svc credit dec = do
                           -- THE RECEIPT COMMITS WITH THE EXCHANGE: the slot the request reserved is settled with the answer this
                           -- transaction delivers, in this same write of the arena. A slot that is not this request's reservation is
                           -- an accounting defect: nothing is written.
+                          -- The table is read now, not taken from before the host's eligibility callback: that callback runs in this very
+                          -- transaction and may acknowledge another operation, and settling a stale table would put it back.
+                          current ← readSt svc
+                          let tableNow = maybe (arenaReceipts arena) arenaReceipts (Map.lookup aid (stateArenas current))
                           settled ← case (reqReceipt req, answer) of
                             (Just claim, ARemoved committed) →
-                              case settleSlot rid claim (EditReceipt (removeIncarnation committed) (removeRevision committed) (removeChangedFlag committed)) (arenaReceipts arena) of
+                              case settleSlot rid claim (EditReceipt (removeIncarnation committed) (removeRevision committed) (removeChangedFlag committed)) tableNow of
                                 Nothing → throwSTM (DecisionDefect "a committed edit's receipt slot is not its reservation")
                                 Just table → pure arena {arenaReceipts = table}
                             (Just _, _) → throwSTM (DecisionDefect "a receipted edit settles with an answer that is no removal's")
-                            (Nothing, _) → pure arena
+                            (Nothing, _) → pure arena {arenaReceipts = tableNow}
                           commitStore settled [(rid, palette, resident)]
                           modifySt svc (\s → s {stateRequests = Map.insert rid req {reqPhase = Done, reqModel = False} (stateRequests s)})
                           readmitSuperseded aid rid

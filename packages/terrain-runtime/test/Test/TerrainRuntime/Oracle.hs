@@ -27,6 +27,7 @@ import Data.Word (Word64)
 import Hetoimasia.Terrain.Coordinate (decomposeTile, mkLocalCoord)
 import Hetoimasia.Terrain.Residency
 import Hetoimasia.Terrain.Runtime
+import Hetoimasia.Terrain.Runtime.Receipt (receiptTableBytes)
 import Hetoimasia.Terrain.Runtime.Settlement
 import Test.Hspec
 import Test.TerrainRuntime.Fixtures
@@ -304,6 +305,20 @@ spec = describe "The accounting oracle and its controls" $ do
         mentions "retained bank" foundShort `shouldBe` True
         -- and a bank that forgot the snapshot altogether
         mentions "charges nothing" (disagreements held charged {cRetained = fmap (\(total, _) → (total - 82, [])) (cRetained charged)}) `shouldBe` True
+    it "fails the comparison when only the bank's total is one byte short, whatever each snapshot is charged" $
+      withBorrow $ \svc _ → do
+        (_, held, charged) <- look svc
+        let found = disagreements held charged {cRetained = fmap (\(total, per) → (total - 1, per)) (cRetained charged)}
+        mentions "the live arenas' receipt tables" found `shouldBe` True
+        -- the one disagreement is the aggregate's: no snapshot's own charge was touched
+        mentions "backing:" found `shouldBe` False
+        length found `shouldBe` 1
+    it "includes a live arena's receipt table in the bank it expects, beside the borrow's backing" $
+      withBorrow $ \svc _ → do
+        (_, held, charged) <- look svc
+        fmap fst (cRetained charged) `shouldBe` Just (82 + receiptTableBytes)
+        -- a total that omits the table is short by exactly it
+        mentions "receipt tables" (disagreements held charged {cRetained = fmap (\(_, per) → (82, per)) (cRetained charged)}) `shouldBe` True
     it "is still recorded and compared after the arena is closed, while the borrower keeps it retiring" $
       withBorrow $ \svc lease → do
         releaseLease svc lease >>= (`shouldBe` Right ())
