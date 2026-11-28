@@ -132,6 +132,7 @@ values.
 | The session's one mutating transaction (`stateSlot`) and the pinned reads (`stateGathers`) | The owner | Inspection | The owner | One transaction per session; the configured readers per arena | The slot's edit-bank credits are reserved at its grant and released by its decision, or by its abort once its job has drained; a read's pin and credit go in the transaction that removes it |
 | Compile account | The owner | Inspection | The owner | Every other arena's per-arena bound plus one compilation's peak | An open's peak is charged before its first quantum; an arena keeps its share until its retirement completes |
 | Accounting model (`Model`) | Port transactions (admission, cancel, release, close, holds, views) and the owner (job events, victims, commit) | The owner and inspection | Any, one transaction at a time | The three banks and three slots of #639 | Every credit is derived from the model's records, so none is freed twice |
+| Receipt table (`arenaReceipts`): eight slots, each an operation identity, its exact request and, once settled, its receipt | The port reserves a slot in the transaction that admits a fresh identity, releases it in the transaction that ends the request without a commit, and frees it at an acknowledgment; the committing transaction (the publication decision, or the arbitration of an unchanged success) settles it | Admission (replay, conflict), acknowledgment, inspection | Any | Eight slots of 176 accounted bytes, 1,408 bytes per arena, charged in the retained bank when the arena's open is admitted | A reserved slot ends with its request; a settled one stays through the request's retirement, later edits and eviction until acknowledged or the arena closes, which releases the table and its charge |
 | Request table (`Req`) | The port inserts; whoever finds a request in the table removes and settles it | The owner, the port | Any | 256 accepted commands (model) | Removed in the transaction that settles it; a settled read stays until its result is taken |
 | Staged work (answer or prepared removal), tagged with incarnation and revision | The owner | The commit transaction | The owner | One per request | Published only if the arena still has the tagged revision; otherwise recomputed, never relabeled |
 | Leases, clients, names | The port | The port, the owner | Any | 64 leases, four arenas | Released by `releaseLease`, `endClient`, arena closure or service closure; names freed at arena closure or when a pending open ends |
@@ -235,6 +236,28 @@ transaction needs first goes ahead of every choice). Reads of other arenas, load
 while a write is outstanding. Pending opens and
 attaches order among themselves the same way. An attach is decided in its own
 commit against the names that have settled, so a pending open is invisible to it.
+
+## Edit receipts
+
+A committed operation's receipt outlives the request that produced it, so a reply that is lost stays recoverable until the caller acknowledges the operation. Each arena owns one table of `receiptSlots` (8) slots; a slot holds an operation identity, the exact request and the receipt (incarnation, committed content revision, changed flag). The vocabulary is `Hetoimasia.Terrain.Runtime.Receipt`; the table is private.
+
+An `OperationId` is an integer from 1 to 9,223,372,036,854,775,807, so it round-trips through a Lua integer; zero, a negative integer and larger values cannot be built. A `ReceiptRequest` is the incarnation and content revision observed and one or two entries at distinct positions, each with its observed and final cell. Entry order is ignored; side 0 and corner 15 are different observations. The lease and the host endpoint are no part of it.
+
+| Condition | Outcome |
+| --- | --- |
+| Fresh identity, a free slot | A slot is reserved at admission; the commit that settles the request writes the receipt in the same transaction |
+| A settled identity with the same request | The original receipt, at once, whatever the content is now, and with the table full |
+| An identity held for a different request, settled or not | `IdentityConflict` (settled), nothing changed |
+| An identity whose identical request is still in flight | `RefusedBusy BusyReceipts`; a retry replays its receipt, or finds the identity fresh if that request failed |
+| Fresh identity, no free slot | `RefusedBusy BusyReceipts`, nothing reserved; retryable after an acknowledgment |
+| Cancellation, a stale comparison, lease release, client end, arena or service closure, the parent session's end, a storage pause that settles the request | The reservation is released with the request, at the safe point at the latest; no receipt exists |
+| Request retirement, regional eviction, later edits | The receipt is kept |
+
+`acknowledgeReceipt` takes a lease and an identity and acts on the table of the arena incarnation that lease names. Any live lease of the arena may acknowledge any identity of its table; the identity is not tied to the lease that reserved it. A lease of another service or one that was released is `RefusedAuthority` and frees nothing; a lease whose arena closed finds `ArenaGone`. A retained receipt is freed (`Acknowledged`); an identity the table does not hold, including one already acknowledged, changes nothing (`NotRetained`); a reservation that has not settled is never freed (`NotSettled`), so no request commits without its receipt. After an acknowledgment the identity is fresh.
+
+The table is charged whole in the retained bank when the open that creates its arena is admitted, and returned when the arena closes; an arena whose table cannot be funded is not created (`RefusedBusy BusyRetained`), and no later fresh identity can fail for table memory, only for a free slot. `inspectLimits` counts the tables beside an enumeration of the arenas and pending opens that hold them.
+
+`receiptedRemoveAt` is a verification-only entry: a whole-cell removal that carries an operation identity and a request in which the removed position is an entry asking for air and the other entry, if any, is held (asks for the cell it observed). The held entry is part of the request's identity and is not compared with the content. It is not the replacement API.
 
 ## Offload and reload
 
@@ -519,6 +542,7 @@ the stores only after the borrowers finish.
 | Source lease of an attach-from-lease that is another service's, or a live lease that is not an owner lease | `RefusedAuthority` |
 | Arena incarnation closed, through a well-formed lease | `ArenaClosed` (settled), no work admitted |
 | Stale content precondition | `StaleView` (settled), nothing changed |
+| An operation identity held for a different request; a fresh identity with no free receipt slot, or an identical request still in flight; a receipted removal that is no removal of one of its entries | `IdentityConflict` (settled); `RefusedBusy BusyReceipts`; `RefusedInvalid` (see [Edit receipts](#edit-receipts)) |
 | Invalid source definition | `Definition` (settled), no name claimed |
 | Column answer over 1,024 runs | `TooLarge` (settled), never truncated |
 | A narrowing that is no narrowing: air, a side identity other than 0, a corner solid of mask 0, a target that equals or adds a corner | `RefusedInvalid` before admission |
@@ -580,7 +604,7 @@ requires the two to agree and the count never to exceed the limit.
 | Views (eight) | open views, until closed or their client ends | `Map.size stateViews` |
 | Clients (256) | registered clients, until `endClient` | `Map.size stateClients` |
 | Command slots | the model's accepted commands; untaken results; pending opens and attaches; pending regional snapshots; reads and removals waiting to be admitted again; every ghost (a request withdrawn while its preparation runs) | `slotsHeldHere` with the model |
-| Retained bank | outstanding snapshots' backing; regional snapshots' reservations, then footprints, to their release; one result record per request, from admission to take, including ghosts | `retainedBankUse` |
+| Retained bank | outstanding snapshots' backing; regional snapshots' reservations, then footprints, to their release; one result record per request, from admission to take, including ghosts; each receipt table (1,408 bytes), from the admission of its arena's open to the arena's closure | `retainedBankUse` |
 | Resident, edit and staging banks, holds, jobs | the residency model's own accounting, whose records (live or retiring arenas, ghosts, running preparations) stay charged until released at the owner's safe point | the model's `chargeCheck` and invariants |
 
 The enumeration reads the model's arenas, each client's lease and view sets, and the
