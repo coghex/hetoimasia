@@ -17,6 +17,7 @@ import qualified Test.Terrain.Opacity as Opacity
 import qualified Test.Terrain.Opening as Opening
 import qualified Test.Terrain.Query as Query
 import qualified Test.Terrain.Reference as Reference
+import qualified Test.Terrain.Replacement as Replacement
 import qualified Test.Terrain.Resident as Resident
 import qualified Test.Terrain.Residency as Residency
 import qualified Test.Terrain.ResidencyCycle as ResidencyCycle
@@ -39,6 +40,7 @@ spec = describe "Terrain" $ do
   Segment.spec
   Query.spec
   Narrowing.spec
+  Replacement.spec
   Connectivity.spec
   ConnectivityBounds.spec
   Discovery.spec
