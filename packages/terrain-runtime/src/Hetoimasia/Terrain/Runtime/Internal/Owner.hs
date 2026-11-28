@@ -1188,7 +1188,16 @@ commitTx svc rid = do
         then pure CommitWaiting
         else do
           eligible <- endpointEligible (reqEndpoint req)
-          if eligible then commitStaged svc st rid req sg else pure CommitWaiting
+          if not eligible
+            then pure CommitWaiting
+            else do
+              -- the host's callback ran in this transaction and may have released a lease, acknowledged a receipt or closed the arena:
+              -- the commit is decided on the state as it stands now, and not at all for a request the callback ended
+              now <- readSt svc
+              open' <- sessionOpen (serviceAdmission svc)
+              case Map.lookup rid (stateRequests now) of
+                Just req' | StagedPhase sg' <- reqPhase req', not (commitWaits now open' rid req' sg') → commitStaged svc now rid req' sg'
+                _ → pure CommitWaiting
     _ → pure CommitWaiting
 
 -- | Whether the arbitration of this staged request would wait, its host's eligibility apart. The
@@ -1393,7 +1402,8 @@ commitStaged svc st rid req sg = case (reqCmd req, stagedWork sg) of
       sameCommittedSTM aid st store'
       modifySt svc $ \x →
         x
-          { stateArenas = Map.insert aid arena {arenaStore = store', arenaFaults = foldr Map.delete (arenaFaults arena) cleared} (stateArenas x)
+          { -- only the store and the faults, onto the arena as it stands: the host's eligibility callback ran in this transaction
+            stateArenas = Map.adjust (\a → a {arenaStore = store', arenaFaults = foldr Map.delete (arenaFaults a) cleared}) aid (stateArenas x)
           , stateRequests = Map.insert rid req {reqPhase = Done} (stateRequests x)
           }
       when (not (null cleared)) (markFreed svc)
@@ -1620,6 +1630,7 @@ publishGrowth svc task prepared = do
       Left why → failWith svc (OwnerDefect why) []
       Right decision → do
         _ <- evaluate (decNext decision)
+        forM_ (growthRequest (slotWork task)) (probe svc . PointBeforeCommit)
         tryNonAsync (atomically (decide svc Nothing decision)) >>= \case
           Right (Committed _) → pure ()
           Right LostToEnd → pure ()

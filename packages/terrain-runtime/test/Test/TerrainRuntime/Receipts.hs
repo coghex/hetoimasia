@@ -7,6 +7,7 @@
 module Test.TerrainRuntime.Receipts (spec) where
 
 import Control.Concurrent.STM
+import Control.Exception (ErrorCall (..))
 import Control.Monad (forM, forM_, void, when)
 import Data.Functor ((<&>))
 import Data.Maybe (fromMaybe)
@@ -400,3 +401,77 @@ spec = describe "An arena's edit receipts" $ do
       atomically (takeSTM svc replayed) >>= (`shouldBe` TakeReleased)
       slots svc lease >>= (`shouldBe` Just (receiptSlots, 0))
       settleChecks svc
+
+  -- the host's own eligibility callback runs inside the transaction that decides: what it does there is the state the decision
+  -- must then be made on
+  forM_ [("a creator's growth", \svc ep lease → growWith svc ep lease (toInteger (192 * 1024 * 1024 ∷ Integer))), ("a creator's retry", \svc ep lease → retryWith svc ep lease)] $ \(label, submit) →
+    it ("keeps an acknowledgment the host makes while it grants " <> label) $ do
+      gate ← newDisarmedGate
+      withGatedService defaultConfig alwaysAdmitting (\case PointBeforeCommit _ → True; _ → False) gate $ \svc → do
+        (_, lease) ← openMain svc "main"
+        solid ← cellNow svc lease solidAt
+        removed svc lease 1 (requestOf 0 [removing solidAt solid]) >>= (`shouldBe` Right firstRemoval)
+        armed ← newTVarIO False
+        settled ← newTVarIO []
+        let endpoint =
+              Endpoint
+                { endpointReady = pure ()
+                , endpointEligible = readTVar armed >>= \on → when on (void (acknowledgeReceiptSTM svc lease (op 1))) >> pure True
+                , endpointSettle = \s → modifyTVar' settled (s :)
+                , endpointPrepare = Nothing
+                }
+        armGate gate
+        handle ← okOf (submit svc endpoint lease)
+        awaitReached gate
+        atomically (writeTVar armed True)
+        disarmGate gate
+        openGate gate
+        waitFor (readTVar settled >>= check . not . null)
+        retire svc handle
+        -- the commit did not put the acknowledged receipt back
+        acknowledgeReceipt svc lease (op 1) >>= (`shouldBe` Right NotRetained)
+        slots svc lease >>= (`shouldBe` Just (0, 0))
+        settleChecks svc
+
+  forM_ [("a changed commit", True), ("an unchanged success", False)] $ \(label, changing) →
+    it ("settles an edit once when the host releases the arena's last lease while it grants it, for " <> label) $ do
+      gate ← newDisarmedGate
+      withGatedService defaultConfig alwaysAdmitting (\case PointBeforeCommit _ → True; _ → False) gate $ \svc → do
+        (_, lease) ← openMain svc "main"
+        solid ← cellNow svc lease solidAt
+        armed ← newTVarIO False
+        settled ← newTVarIO []
+        let endpoint =
+              Endpoint
+                { endpointReady = pure ()
+                , endpointEligible = readTVar armed >>= \on → when on (void (releaseArenaLeaseSTM svc lease)) >> pure True
+                , endpointSettle = \s → modifyTVar' settled (s :)
+                , endpointPrepare = Nothing
+                }
+            asked = if changing then requestOf 0 [removing solidAt solid] else requestOf 0 [removing airAt Air]
+        armGate gate
+        handle ← okOf (receiptedRemoveWith svc endpoint lease (op 1) asked)
+        awaitReached gate
+        atomically (writeTVar armed True)
+        disarmGate gate
+        openGate gate
+        waitFor (readTVar settled >>= check . not . null)
+        -- the lease's release cancelled the request in the grant's own transaction, and nothing was committed after it
+        waitFor (backedAtRestSTM svc >>= check)
+        readTVarIO settled >>= (`shouldBe` [Cancelled])
+        retire svc handle
+        inspectDefects svc >>= (`shouldBe` [])
+        settleChecks svc
+
+  it "records a provider defect, and lets nothing escape, when the callback that settles a replay throws" $
+    withService defaultConfig $ \svc → do
+      (_, lease) ← openMain svc "main"
+      solid ← cellNow svc lease solidAt
+      let asked = requestOf 0 [removing solidAt solid]
+      removed svc lease 1 asked >>= (`shouldBe` Right firstRemoval)
+      let throwing = Endpoint {endpointReady = pure (), endpointEligible = pure True, endpointSettle = \_ → throwSTM (ErrorCall "the host's settlement failed"), endpointPrepare = Nothing}
+      replayed ← okOf (receiptedRemoveWith svc throwing lease (op 1) asked)
+      inspectDefects svc >>= (`shouldSatisfy` \found → case found of ProviderDefect _ : _ → True; _ → False)
+      -- the result stays for its holder, who takes it once
+      atomically (takeSTM svc replayed) >>= (`shouldBe` Taken)
+      slots svc lease >>= (`shouldBe` Just (1, 0))

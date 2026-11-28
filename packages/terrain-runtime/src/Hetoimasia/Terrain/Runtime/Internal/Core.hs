@@ -670,7 +670,10 @@ admit svc ep sub =
               st <- readSt svc
               let req = Req (stateNextSeq st) (insCmd ins) ep (insLease ins) (insClient ins) (insArena ins) Done False [] Nothing
               writeTVar (serviceState svc) st {stateNextRequest = rid + 1, stateNextSeq = stateNextSeq st + 1, stateRequests = Map.insert (RequestId rid) req (stateRequests st), stateDispatchIdle = False}
-              endpointSettle ep (Succeeded answer)
+              -- a host callback that throws is a provider defect, as everywhere the service settles a request outside its owner: it is
+              -- recorded and the result stays for its holder, and the failure never escapes into the submitting thread
+              endpointSettle ep (Succeeded answer) `catchSTMRestarting` \(failure ∷ SomeException) →
+                recordDefect svc (ProviderDefect (Text.pack ("settlement callback failed: " <> show failure)))
               pure (Right request)
             Right ins → do
               -- The model may have moved while deciding: insert into the fresh state.

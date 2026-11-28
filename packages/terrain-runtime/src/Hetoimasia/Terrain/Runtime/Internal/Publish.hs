@@ -62,6 +62,7 @@ import Control.Concurrent.STM
 import Control.Exception (Exception)
 import Control.Monad (forM_, unless, when)
 import Data.List (sortOn)
+import Data.Maybe (fromMaybe)
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import Data.Text (Text)
@@ -222,7 +223,7 @@ decide svc credit dec = do
           pure PausedFirst
       | otherwise → case decFor dec of
           ForBatch → do
-            commitStore arena []
+            commitStore Nothing []
             -- a published maintenance transaction is the prerequisite its arena's other work waited for
             when (fmap slotWork (stateSlot st) == Just SlotReclaim) $
               modifySt svc (\s → s {stateNeedsMaintenance = Set.delete aid (stateNeedsMaintenance s)})
@@ -231,86 +232,110 @@ decide svc credit dec = do
             pure (Committed (decAuthority dec))
           ForEdit rid tile precondition answer generation palette resident growth → case Map.lookup rid (stateRequests st) of
             Nothing → pure LostToEnd
-            Just req
-              | not (stagedCurrent req arena) → pure StagingMoved
+            Just asked
+              | not (stagedCurrent asked arena) → pure StagingMoved
               | otherwise → do
-                  eligible ← endpointEligible (reqEndpoint req)
+                  eligible ← endpointEligible (reqEndpoint asked)
                   if not eligible
                     then pure NotEligible
                     else
-                      if staleView precondition aid arena
-                        then do
-                          -- the precondition no longer holds: the removal settles stale_view with nothing
-                          -- changed; the transaction is the holder's to abort (it publishes nothing)
-                          terminateWith False svc rid (Failed StaleView)
-                          pure LostToEnd
-                        else do
-                          let (region, _) = decomposeTile tile
-                          unless (regionGeneration st aid region == Just generation) $
-                            throwSTM (DecisionDefect "the cell's region changed between the rebuild and the decision")
-                          modelEvent (R.RemovalCommitted rid (D.authContent (decAuthority dec)) 0 growth)
-                          -- the commit is backed already: the region's detail is a cache again at once, with no
-                          -- transfer and no duplicate (requirement 6: offload needs no new authoritative write)
-                          modelEvent (R.BeginHandoff aid region 0)
-                          modelEvent (R.HandoffConfirmed aid region)
-                          -- THE RECEIPT COMMITS WITH THE EXCHANGE: the slot the request reserved is settled with the answer this
-                          -- transaction delivers, in this same write of the arena. A slot that is not this request's reservation is
-                          -- an accounting defect: nothing is written.
-                          -- The table is read now, not taken from before the host's eligibility callback: that callback runs in this very
-                          -- transaction and may acknowledge another operation, and settling a stale table would put it back.
-                          current ← readSt svc
-                          let tableNow = maybe (arenaReceipts arena) arenaReceipts (Map.lookup aid (stateArenas current))
-                          settled ← case (reqReceipt req, answer) of
-                            (Just claim, ARemoved committed) →
-                              case settleSlot rid claim (EditReceipt (removeIncarnation committed) (removeRevision committed) (removeChangedFlag committed)) tableNow of
-                                Nothing → throwSTM (DecisionDefect "a committed edit's receipt slot is not its reservation")
-                                Just table → pure arena {arenaReceipts = table}
-                            (Just _, _) → throwSTM (DecisionDefect "a receipted edit settles with an answer that is no removal's")
-                            (Nothing, _) → pure arena {arenaReceipts = tableNow}
-                          commitStore settled [(rid, palette, resident)]
-                          modifySt svc (\s → s {stateRequests = Map.insert rid req {reqPhase = Done, reqModel = False} (stateRequests s)})
-                          readmitSuperseded aid rid
-                          slotDone False
-                          markFreed svc
-                          endpointSettle (reqEndpoint req) (Succeeded answer)
-                          pure (Committed (decAuthority dec))
+                      -- THE HOST'S CALLBACK RAN IN THIS TRANSACTION and may have released the lease, ended the client, acknowledged a
+                      -- receipt or closed the arena: everything below is decided on the state as it stands now, never on what was
+                      -- read before the callback
+                      afterGrant rid >>= \case
+                        Nothing → pure LostToEnd
+                        Just (now, req, cur)
+                          | not (stagedCurrent req cur) → pure StagingMoved
+                          | staleView precondition aid cur → do
+                              -- the precondition no longer holds: the removal settles stale_view with nothing
+                              -- changed; the transaction is the holder's to abort (it publishes nothing)
+                              terminateWith False svc rid (Failed StaleView)
+                              pure LostToEnd
+                          | otherwise → do
+                              let (region, _) = decomposeTile tile
+                              unless (regionGeneration now aid region == Just generation) $
+                                throwSTM (DecisionDefect "the cell's region changed between the rebuild and the decision")
+                              modelEvent (R.RemovalCommitted rid (D.authContent (decAuthority dec)) 0 growth)
+                              -- the commit is backed already: the region's detail is a cache again at once, with no
+                              -- transfer and no duplicate (requirement 6: offload needs no new authoritative write)
+                              modelEvent (R.BeginHandoff aid region 0)
+                              modelEvent (R.HandoffConfirmed aid region)
+                              -- THE RECEIPT COMMITS WITH THE EXCHANGE: the slot the request reserved is settled with the answer this
+                              -- transaction delivers, in this same write of the arena. A slot that is not this request's reservation is
+                              -- an accounting defect: nothing is written.
+                              receipts ← case (reqReceipt req, answer) of
+                                (Just claim, ARemoved committed) →
+                                  case settleSlot rid claim (EditReceipt (removeIncarnation committed) (removeRevision committed) (removeChangedFlag committed)) (arenaReceipts cur) of
+                                    Nothing → throwSTM (DecisionDefect "a committed edit's receipt slot is not its reservation")
+                                    Just table → pure (Just table)
+                                (Just _, _) → throwSTM (DecisionDefect "a receipted edit settles with an answer that is no removal's")
+                                (Nothing, _) → pure Nothing
+                              commitStore receipts [(rid, palette, resident)]
+                              modifySt svc (\s → s {stateRequests = Map.insert rid req {reqPhase = Done, reqModel = False} (stateRequests s)})
+                              readmitSuperseded aid rid
+                              slotDone False
+                              markFreed svc
+                              endpointSettle (reqEndpoint req) (Succeeded answer)
+                              pure (Committed (decAuthority dec))
           ForGrowth rid prepared answer → case Map.lookup rid (stateRequests st) of
             Nothing → pure LostToEnd
-            Just req → do
-              eligible ← endpointEligible (reqEndpoint req)
+            Just asked → do
+              eligible ← endpointEligible (reqEndpoint asked)
               if not eligible
                 then pure NotEligible
-                else do
-                  commitBackingGrowthSTM (serviceStorage svc) (arenaBacking arena) prepared >>= \case
-                    Left failure → throwSTM (DecisionDefect (Text.pack ("the backend refused the cap of a prepared growth: " <> show failure)))
-                    Right () → pure ()
-                  commitStore arena []
-                  releaseReq svc rid req
-                  slotDone False
-                  markFreed svc
-                  endpointSettle (reqEndpoint req) (Succeeded (AGrown answer))
-                  pure (Committed (decAuthority dec))
+                else
+                  afterGrant rid >>= \case
+                    Nothing → pure LostToEnd
+                    Just (_, req, cur) → do
+                      commitBackingGrowthSTM (serviceStorage svc) (arenaBacking cur) prepared >>= \case
+                        Left failure → throwSTM (DecisionDefect (Text.pack ("the backend refused the cap of a prepared growth: " <> show failure)))
+                        Right () → pure ()
+                      commitStore Nothing []
+                      releaseReq svc rid req
+                      slotDone False
+                      markFreed svc
+                      endpointSettle (reqEndpoint req) (Succeeded (AGrown answer))
+                      pure (Committed (decAuthority dec))
   where
     modelEvent event =
       applyEvent svc event >>= \case
         Left refusal → throwSTM (DecisionDefect (Text.pack ("the accounting model refused " <> show event <> ": " <> show refusal)))
         Right _ → pure ()
     -- the new store, and for a removal the rebuilt detail, in one write; a fault record is kept only
-    -- while its condition still pauses the new store (a growth's commit clears capacity)
-    commitStore arena rebuilt =
+    -- while its condition still pauses the new store (a growth's commit clears capacity). Only the fields a publication owns are
+    -- written, onto the arena as it stands: a host callback that ran in this transaction may have changed another (its receipts), and
+    -- a whole arena captured before it would put that back.
+    commitStore receipts rebuilt =
       modifySt svc $ \s →
         s
           { stateArenas =
-              Map.insert
-                (decArena dec)
-                ( ( case rebuilt of
-                      [(_, palette, resident)] → arena {arenaStore = decNext dec, arenaPalette = palette, arenaResident = resident, arenaGeneration = bumpGeneration (arenaGeneration arena)}
-                      _ → arena {arenaStore = decNext dec}
-                  )
-                    {arenaFaults = Map.filterWithKey (\c _ → c `elem` conditions (decNext dec)) (arenaFaults arena)}
+              Map.adjust
+                ( \cur →
+                    ( case rebuilt of
+                        [(_, palette, resident)] → cur {arenaStore = decNext dec, arenaPalette = palette, arenaResident = resident, arenaGeneration = bumpGeneration (arenaGeneration cur)}
+                        _ → cur {arenaStore = decNext dec}
+                    )
+                      { arenaFaults = Map.filterWithKey (\c _ → c `elem` conditions (decNext dec)) (arenaFaults cur)
+                      , arenaReceipts = fromMaybe (arenaReceipts cur) receipts
+                      }
                 )
+                (decArena dec)
                 (stateArenas s)
           }
+    -- what is still there after a host callback of this transaction: the state, the request and the arena, with the store the
+    -- publication was prepared for (the callback may have settled the request, released a lease or closed the arena)
+    afterGrant rid = do
+      now ← readSt svc
+      open' ← sessionOpen (serviceAdmission svc)
+      pure $ case (Map.lookup rid (stateRequests now), Map.lookup (decArena dec) (stateArenas now)) of
+        (Just req, Just cur)
+          | statePhase now == Running
+          , open'
+          , storeIdentity (arenaStore cur) == decIdentity dec
+          , storeVersion (arenaStore cur) == decBase dec
+          , fmap avId (activeView (arenaStore cur)) == decTxn dec →
+              Just (now, req, cur)
+        _ → Nothing
     -- the slot ends with the publication, and its credits return in the same transaction
     slotDone internal = do
       forM_ credit $ \g → modifyTVar' (serviceEditBank svc) (releaseCredit g)
