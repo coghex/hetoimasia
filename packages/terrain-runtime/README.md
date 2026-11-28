@@ -208,7 +208,7 @@ strict subset of the observed ones; the result keeps the observed material and i
 narrowing (air, a side identity other than 0, a corner solid of mask 0, a target that equals or adds a corner) is
 `RefusedInvalid` before anything is admitted. A cell that is not the observed one when the narrowing's turn comes (a
 repeated request, a changed or removed cell, another material or family), after every earlier edit of the arena has committed,
-and a precondition that does not hold settle `stale_view` with nothing changed; an edit whose precondition the arena has moved
+and a precondition that does not hold settle `stale_view` with nothing changed; a narrowing whose precondition the arena has moved
 past settles before anything of it is read, planned or written. An unrelated edit that overtakes the staging makes the owner compute the narrowing
 again against the current contents: without a revision precondition it still succeeds if the observed cell is there. A
 narrowing that wins always changes the cell, and its answer is a removal's with `changed = True`.
