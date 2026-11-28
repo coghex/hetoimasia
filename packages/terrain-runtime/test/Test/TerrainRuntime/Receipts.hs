@@ -668,9 +668,11 @@ spec = describe "An arena's edit receipts" $ do
       waitFor (readTVar (hostReady host) >>= check . (>= 1))
       -- another edit overtakes it: its target is still solid, so it would change the cell if the revision were right
       void (removeCell' svc lease (tile 0 0 6))
+      -- the request, still withheld, is staged stale, and the owner's own work for the overtaking edit (discovery, reclamation) has drained, so
+      -- that no write but one this request caused can meet the fault
+      waitFor ((&&) <$> ((== Just StagedStale) <$> stagedEditEffect svc overtaken) <*> backedQuiescentSTM svc >>= check)
       -- from here the storage writer fails: an edit that reached it would pause the arena and settle with the failure
       H.addRule storage 1 (\case OpWriteAt {} → True; _ → False) (H.FailWith (Errno 5))
-      waitFor (stagedEditEffect svc overtaken >>= check . (== Just StagedStale))
       grant host
       waitFor (readTVar (hostSettled host) >>= check . not . null)
       settledOf host >>= (`shouldBe` [Failed StaleView])
