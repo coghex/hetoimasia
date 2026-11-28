@@ -560,3 +560,29 @@ spec = describe "An arena's edit receipts" $ do
       awaitOwnerStopped svc
       inspectDefects svc >>= \d → d `shouldSatisfy` \found → case found of ProviderDefect _ : _ → True; _ → False
       atomically (takeSTM svc handle) >>= (`shouldBe` TakeReleased)
+
+  -- a host whose eligibility depends on the staged-effect query (it withholds what would advance a revision it cannot publish) must
+  -- see a replay and a conflict, which advance none, or it waits for them forever
+  forM_ [("a replay", False, StagedReplay), ("an identity conflict", True, StagedConflict)] $ \(label, conflicting, effect) →
+    it ("tells a host that withholds revision-advancing edits that " <> label <> " advances none, so it can grant it") $
+      withService defaultConfig $ \svc → do
+        (_, lease) ← openMain svc "main"
+        solid ← cellNow svc lease solidAt
+        let asked = requestOf 0 [removing solidAt solid]
+            again = if conflicting then requestOf 0 [removing solidAt solid, holding airAt Air] else asked
+        removed svc lease 1 asked >>= (`shouldBe` Right firstRemoval)
+        handle ← newTVarIO Nothing
+        settled ← newTVarIO []
+        let endpoint =
+              Endpoint
+                { endpointReady = pure ()
+                , endpointEligible = readTVar handle >>= maybe (pure False) (\r → (== Just effect) <$> stagedEditEffect svc r)
+                , endpointSettle = \s → modifyTVar' settled (s :)
+                , endpointPrepare = Nothing
+                }
+        request ← okOf (receiptedRemoveWith svc endpoint lease (op 1) again)
+        atomically (writeTVar handle (Just request))
+        waitFor (readTVar settled >>= check . not . null)
+        readTVarIO settled >>= (`shouldBe` [if conflicting then Failed IdentityConflict else Succeeded (ARemoved firstRemoval)])
+        retire svc request
+        settleChecks svc

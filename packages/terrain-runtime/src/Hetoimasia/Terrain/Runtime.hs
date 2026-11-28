@@ -933,10 +933,15 @@ data StagedEffect
   | -- | It settles @stale_view@ at the revision it finds, a failure that carries no revision: a narrowing whose observed cell is
     -- not the cell now.
     StagedStale
+  | -- | It delivers the original receipt of a retained operation and advances nothing: the replay of a receipted removal.
+    StagedReplay
+  | -- | It settles @IdentityConflict@, a failure that carries no revision: an operation identity held for another request.
+    StagedConflict
   deriving stock (Eq, Show)
 
 -- | What the edit this request has staged will do at its commit ('StagedEffect'), or @Nothing@ for a request that has staged no edit
--- (a read, an open, an attach, one not yet staged, one settled, or another service's). Read-only, and a transaction so that a host's
+-- (a read, an open, an attach, one not yet staged, one settled, or another service's). A receipted request whose outcome the table fixed
+-- (a replay, an identity conflict) answers as such: it advances no revision, so a host need not withhold it for one. Read-only, and a transaction so that a host's
 -- eligibility callback can use it inside the arbitration: it decides before the commit whether an edit needs a revision the host
 -- cannot publish. It stages, admits and commits nothing.
 stagedEditEffect ∷ Service → Request → STM (Maybe StagedEffect)
@@ -951,6 +956,10 @@ stagedEditEffect svc (Request tag rid)
                 (_, True) → StagedAdvances
                 (CNarrow {}, False) → StagedStale
                 (_, False) → StagedUnchanged
+          | StagedPhase sg <- reqPhase req, StagedFixed <- stagedWork sg →
+              Just $ case reqCmd req of
+                CFixed (Left _) → StagedConflict
+                _ → StagedReplay
         _ → Nothing
 
 -- | Whether the edit this request has staged would advance the arena's revision: @Just True@ for a staged removal that changes a cell
