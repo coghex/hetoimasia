@@ -198,3 +198,4 @@ packages, whose READMEs are the contracts.
 | Path under `docs/designs/` | Conclusion | Last present at |
 | --- | --- | --- |
 | `corner_terrain_solids_design.md` | Epic #752: corner-defined terrain solids (corner masks NW=1, NE=2, SE=4, SW=8 beside the 16 side keys), decisions D-1 to D-5 and slices COR-1 to COR-5 (#753 geometry, #754 portals, #755 packed family, #756 source, discovery and reads, #757 Lua authoring), all merged by 2026-11-26. The terrain, terrain-runtime, terrain-render-2d and lua-engine READMEs are the contracts | `92dcf371` |
+| `live_corner_mutation_design.md` | Epic #767: live corner narrowing (`narrowAt`/`narrowWith` with an exact observed cell, target corner mask and optional precondition; a v2 session-private tagged replacement overlay; tagged `regionTerrain` runs; the `stagedEditEffect` host query), slices NARROW-1 to NARROW-5 (#768-#772), all merged by 2026-11-28. The terrain-runtime and lua-engine READMEs are the contracts | `0fdeec59` |
