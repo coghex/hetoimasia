@@ -116,8 +116,8 @@ engineChunk graphics input terrain limit = Text.encodeUtf8 (Text.unlines (prelud
       | input = ["    input = { poll = guard(input_poll), acknowledgeReset = guard(input_acknowledge_reset) },"]
       | otherwise = []
     -- The terrain layout (TRA-5, TRA-23): present only when the composition injected terrain, and then the same in either role.
-    -- Every call but the optional options of @open@ and the optional pick of @remove@ takes exactly its declared arguments and
-    -- passes them unchanged, so the host's arity is the call's; @open@ and @remove@ pass an omitted last argument as an explicit
+    -- Every call but the optional options of @open@ and the optional pick of @remove@ and @narrow@ takes exactly its declared arguments and
+    -- passes them unchanged, so the host's arity is the call's; @open@, @remove@ and @narrow@ pass an omitted last argument as an explicit
     -- nil, which is how the host counts it.
     terrainLocals ∷ [Text]
     terrainLocals
@@ -125,11 +125,13 @@ engineChunk graphics input terrain limit = Text.encodeUtf8 (Text.unlines (prelud
           [ "local terrain_open, terrain_attach, terrain_cell, terrain_column = E.terrain_open, E.terrain_attach, E.terrain_cell, E.terrain_column"
           , "local terrain_attach_host = E.terrain_attach_host"
           , "local terrain_surface, terrain_remove, terrain_release = E.terrain_surface, E.terrain_remove, E.terrain_release"
+          , "local terrain_narrow = E.terrain_narrow"
           , "local terrain_arena_ops = { ready = E.ready_terrain_arena, take = E.take_terrain_arena, cancel = E.cancel_terrain_arena, wait = E.wait_terrain_arena }"
           , "local terrain_cell_ops = { ready = E.ready_terrain_cell, take = E.take_terrain_cell, cancel = E.cancel_terrain_cell, wait = E.wait_terrain_cell }"
           , "local terrain_column_ops = { ready = E.ready_terrain_column, take = E.take_terrain_column, cancel = E.cancel_terrain_column, wait = E.wait_terrain_column }"
           , "local terrain_surface_ops = { ready = E.ready_terrain_surface, take = E.take_terrain_surface, cancel = E.cancel_terrain_surface, wait = E.wait_terrain_surface }"
           , "local terrain_remove_ops = { ready = E.ready_terrain_remove, take = E.take_terrain_remove, cancel = E.cancel_terrain_remove, wait = E.wait_terrain_remove }"
+          , "local terrain_narrow_ops = { ready = E.ready_terrain_narrow, take = E.take_terrain_narrow, cancel = E.cancel_terrain_narrow, wait = E.wait_terrain_narrow }"
           , "local terrain_status, terrain_grow_storage, terrain_retry_storage = E.terrain_status, E.terrain_grow_storage, E.terrain_retry_storage"
           , "local terrain_status_ops = { ready = E.ready_terrain_status, take = E.take_terrain_status, cancel = E.cancel_terrain_status, wait = E.wait_terrain_status }"
           , "local terrain_grow_ops = { ready = E.ready_terrain_grow, take = E.take_terrain_grow, cancel = E.cancel_terrain_grow, wait = E.wait_terrain_grow }"
@@ -159,6 +161,13 @@ engineChunk graphics input terrain limit = Text.encodeUtf8 (Text.unlines (prelud
           , "        local request, refusal"
           , "        if select('#', ...) == 2 then request, refusal = terrain_remove((...), (select(2, ...)), nil) else request, refusal = terrain_remove(...) end"
           , "        if request ~= nil then kinds[request] = terrain_remove_ops end"
+          , "        return request, refusal"
+          , "      end,"
+          , "      narrow = function(...)"
+          , "        check(id)"
+          , "        local request, refusal"
+          , "        if select('#', ...) == 4 then request, refusal = terrain_narrow((...), (select(2, ...)), (select(3, ...)), (select(4, ...)), nil) else request, refusal = terrain_narrow(...) end"
+          , "        if request ~= nil then kinds[request] = terrain_narrow_ops end"
           , "        return request, refusal"
           , "      end,"
           , "      status = starter1(terrain_status, terrain_status_ops),"

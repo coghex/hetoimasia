@@ -38,6 +38,7 @@ import qualified Test.LuaEngine.Terrain.Limits as Limits
 import qualified Test.LuaEngine.Terrain.Matrix as Matrix
 import qualified Test.LuaEngine.Terrain.Model as Model
 import qualified Test.LuaEngine.Terrain.Names as Names
+import qualified Test.LuaEngine.Terrain.Narrowing as Narrowing
 import qualified Test.LuaEngine.Terrain.Ownership as Ownership
 import qualified Test.LuaEngine.Terrain.Picks as Picks
 import qualified Test.LuaEngine.Terrain.Pump as Pump
@@ -67,6 +68,7 @@ entries =
   , Entry "Domain" rig Domain.spec
   , Entry "Ownership" rig Ownership.spec
   , Entry "Names" rig Names.spec
+  , Entry "Narrowing" (rig <> ", the conditional corner edit through the stock facade, with its windows held by gates and the storage seam") Narrowing.spec
   , Entry "HostPublished" (rig <> ", an arena the host published, with its windows held by gates and hooks") HostPublished.spec
   , Entry "Races" (rig <> ", ordered by gates") Races.spec
   , Entry "Limits" rig Limits.spec

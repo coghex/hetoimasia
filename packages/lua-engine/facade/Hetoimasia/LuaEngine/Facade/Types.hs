@@ -70,6 +70,7 @@ module Hetoimasia.LuaEngine.Facade.Types
   , TerrainPatch (..)
   , TerrainPatchValue (..)
   , TerrainShape (..)
+  , TerrainExpected (..)
   , terrainArenaType
   , terrainPickType
   , terrainArenaRequestType
@@ -77,6 +78,7 @@ module Hetoimasia.LuaEngine.Facade.Types
   , terrainColumnRequestType
   , terrainSurfaceRequestType
   , terrainRemoveRequestType
+  , terrainNarrowRequestType
   , terrainStatusRequestType
   , terrainGrowRequestType
   , terrainRetryRequestType
@@ -497,6 +499,10 @@ terrainColumnRequestType = "terrain_column_request"
 terrainSurfaceRequestType = "terrain_surface_request"
 terrainRemoveRequestType = "terrain_remove_request"
 
+-- | The request handle type of a narrowing (@api.terrain.narrow@). Its value is a removal's.
+terrainNarrowRequestType ∷ Text
+terrainNarrowRequestType = "terrain_narrow_request"
+
 -- | The request handle types of the storage calls (TRA-23): @api.terrain.status@, @grow_storage@ and @retry_storage@.
 terrainStatusRequestType, terrainGrowRequestType, terrainRetryRequestType ∷ Text
 terrainStatusRequestType = "terrain_status_request"
@@ -683,6 +689,13 @@ data TerrainShape
   | ShapeCorner !Int64
   deriving (Eq, Show)
 
+-- | The solid @api.terrain.narrow@'s caller observed: its material and exactly one shape selection, as the facade decoded them. The
+-- decode has checked the material's length, that the selection is side @0@ ('ShapeSide' 0) or a corner mask @1..15@ ('ShapeCorner'),
+-- and that the target mask is a strict subset of the observed high corners (side @0@ counts as all four, and stays a different
+-- observation from corner mask @15@). Whether the material is a valid terrain identifier is the service's permanent fact.
+data TerrainExpected = TerrainExpected !Text !TerrainShape
+  deriving (Eq, Show)
+
 -- | A bounded per-column override of the base.
 data TerrainPatch = TerrainPatch
   { tpX ∷ !Int64
@@ -773,6 +786,11 @@ data TerrainServices = TerrainServices
   , tsRemoveCheck ∷ Text → Word64 → TerrainCell → Maybe Word64 → ArgumentCheck
   -- ^ Instance, arena handle key, cell, the optional pick authority's key.
   , tsRemoveStart ∷ Text → Word64 → TerrainCell → Maybe Word64 → RequestContext → IO TerrainStart
+  , tsNarrowCheck ∷ Text → Word64 → TerrainCell → TerrainExpected → Int64 → Maybe Word64 → ArgumentCheck
+  -- ^ Instance, arena handle key, cell, the observed solid, the target mask (a strict subset of the observed corners, which the facade
+  -- has checked) and the optional pick authority's key: whether the narrowing is refused for good, as removal's check is, and also for
+  -- an observed material that cannot be a terrain material identifier.
+  , tsNarrowStart ∷ Text → Word64 → TerrainCell → TerrainExpected → Int64 → Maybe Word64 → RequestContext → IO TerrainStart
   , tsStatusCheck ∷ Text → Word64 → ArgumentCheck
   -- ^ Instance, arena handle key: whether the status is refused (the handle is not one of the caller's own live leases, creator or
   -- attachment). Nothing is reserved.
