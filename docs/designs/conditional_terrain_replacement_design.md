@@ -6,11 +6,11 @@ Design state: `ready for issue processing`
 
 An unchecked entry awaits filing. A checked entry names its issue.
 
-- [ ] EPIC. Replace observed terrain cells together in a live arena
-- [ ] PLACE-1. Resolve exact replacement cells across source boundaries
-- [ ] PLACE-2. Preserve discovered void when terrain closes a passage
-- [ ] PLACE-3. Store and reload exact terrain and split discovery records
-- [ ] PLACE-4. Bound and acknowledge arena edit receipts
+- [x] EPIC. Replace observed terrain cells together in a live arena — [#777]
+- [x] PLACE-1. Resolve exact replacement cells across source boundaries — [#778]
+- [x] PLACE-2. Preserve discovered void when terrain closes a passage — [#779]
+- [x] PLACE-3. Store and reload exact terrain and split discovery records — [#780]
+- [x] PLACE-4. Bound and acknowledge arena edit receipts — [#781]
 - [ ] PLACE-5. Publish conditional cell replacements in one settlement
 - [ ] PLACE-6. Expose replacement and receipt acknowledgment to Lua
 
