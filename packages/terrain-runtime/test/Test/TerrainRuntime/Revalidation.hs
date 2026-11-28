@@ -92,6 +92,19 @@ spec = describe "Superseded work and ordering" $ do
       removed `shouldBe` RemoveAnswer (removeIncarnation first') (Revision 2) True
       settleChecks svc
 
+  it "lets a cancellation win over a guarded removal an unrelated edit made stale, until its host is eligible" $
+    withService defaultConfig $ \svc → do
+      (_, lease) <- openMain svc "main"
+      host <- newHost False
+      request <- okOf (removeWith svc (hostEndpoint svc Nothing host) lease (tile 3 4 5) (Just (Precondition (ArenaId 0) (Revision 0))))
+      waitFor (readTVar (hostReady host) >>= \n → check (n >= 1))
+      -- an unrelated edit advances the revision the removal's precondition names; the removal is not settled by it
+      _ <- removeCell' svc lease (tile 1 1 1)
+      settledOf host `shouldReturn` []
+      cancel svc request >>= (`shouldBe` CancelWon)
+      settledOf host `shouldReturn` [Cancelled]
+      settleChecks svc
+
   it "re-prepares an edit that another edit overtook and commits both in admission order" $
     withService defaultConfig $ \svc → do
       (_, lease) <- openMain svc "main"

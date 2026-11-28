@@ -38,6 +38,7 @@ import qualified Test.TerrainRuntime.Interleaving as Interleaving
 import qualified Test.TerrainRuntime.HostPublished as HostPublished
 import qualified Test.TerrainRuntime.Lifecycle as Lifecycle
 import qualified Test.TerrainRuntime.Limits as Limits
+import qualified Test.TerrainRuntime.Narrowing as Narrowing
 import qualified Test.TerrainRuntime.Offload as Offload
 import qualified Test.TerrainRuntime.Opacity as Opacity
 import qualified Test.TerrainRuntime.Oracle as Oracle
@@ -110,6 +111,7 @@ entries =
   , Entry "Races" (Concurrent "cancellation and closure against the owner, ordered by gates") Races.spec
   , Entry "Budgets" (Concurrent "concurrent admissions and credits on owned threads") Budgets.spec
   , Entry "Offload" (Concurrent "the service across repeated eviction and reload") Offload.spec
+  , Entry "Narrowing" (Concurrent "conditional corner edits through the owner, ordered by gates and grants, and across eviction") Narrowing.spec
   , Entry "Revalidation" (Concurrent "staged work revalidated by the owner after a committed edit") Revalidation.spec
   , Entry "Preparation" (Concurrent "an open's palette and an answer's settlement prepared on the owner before staging, and the arbitration's races around it, ordered by eligibility and gates") Preparation.spec
   , Entry "Opacity" (Alone "compiles an external client with ghc; measures and races nothing") Opacity.spec

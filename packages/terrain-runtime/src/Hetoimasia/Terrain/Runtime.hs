@@ -84,6 +84,7 @@ module Hetoimasia.Terrain.Runtime
   , columnAt
   , surfaceAt
   , removeAt
+  , narrowAt
   , knowledgeAt
   , KnowledgeAnswer (..)
   , growArena
@@ -223,6 +224,8 @@ module Hetoimasia.Terrain.Runtime
   , inspectArena
   , inspectArenaSTM
   , stagedRemovalChanges
+  , stagedEditEffect
+  , StagedEffect (..)
   , serviceAdmitting
   , ArenaView (..)
   ) where
@@ -237,7 +240,7 @@ import Data.Unique (newUnique)
 import Hetoimasia.Foundation.Log (Logger)
 import Hetoimasia.Foundation.Resource (withResource)
 import Hetoimasia.Foundation.Worker (StartOutcome (..), WorkerGroup, awaitCompletion, requestStop, startWorker)
-import Hetoimasia.Terrain.Cell (Column (..), ZRange)
+import Hetoimasia.Terrain.Cell (Cell, Column (..), ZRange)
 import qualified Data.Set as Set
 import Hetoimasia.Terrain.Coordinate (RegionCoord, TileCoord (..), decomposeTile)
 import Hetoimasia.Terrain.Query (defaultQueryLimits)
@@ -250,6 +253,7 @@ import Hetoimasia.Terrain.Segment (segmentMetadataBytes, segmentPayloadBytes, se
 import Hetoimasia.Terrain.Runtime.Internal.Content (Prepared (..))
 import Hetoimasia.Terrain.Changes (changesBytes)
 import Hetoimasia.Terrain.Runtime.Internal.Core
+import Hetoimasia.Terrain.Shape (CornerMask)
 import Hetoimasia.Terrain.Runtime.Internal.Owner (ownerDefinition)
 import Hetoimasia.Terrain.Runtime.Internal.Snapshot
 import Hetoimasia.Terrain.Runtime.Internal.Types
@@ -503,6 +507,11 @@ surfaceAt svc lease column = arrival (\case ASurface a → Just a; _ → Nothing
 
 removeAt ∷ Service → ArenaLease → TileCoord → Maybe Precondition → IO (Either Refused (Pending RemoveAnswer))
 removeAt svc lease tile precondition = arrival (\case ARemoved a → Just a; _ → Nothing) (\ep → removeWith svc ep lease tile precondition)
+
+-- | Narrow the solid the caller observed at a tile to a strict subset of its high corners ('narrowWith'). The answer is a removal's:
+-- the incarnation, the committed content revision and @changed = True@ (a narrowing that wins always changes the cell).
+narrowAt ∷ Service → ArenaLease → TileCoord → Cell → CornerMask → Maybe Precondition → IO (Either Refused (Pending RemoveAnswer))
+narrowAt svc lease tile expected target precondition = arrival (\case ANarrowed a → Just a; _ → Nothing) (\ep → narrowWith svc ep lease tile expected target precondition)
 
 -- | What is known of a cell (a Haskell seam for later consumers; no Lua schema in this slice).
 knowledgeAt ∷ Service → ArenaLease → TileCoord → IO (Either Refused (Pending KnowledgeAnswer))
@@ -793,7 +802,7 @@ inspectStagedOverlaySTM svc = do
     [ (rid, changesBytes (preparedChanges prepared) + changesBytes (preparedWorking prepared))
     | (rid, req) ← Map.toList (stateRequests st)
     , StagedPhase sg ← [reqPhase req]
-    , StagedRemoval prepared ← [stagedWork sg]
+    , StagedEdit prepared ← [stagedWork sg]
     ]
 
 -- | How many jobs the storage service holds (queued, running, or finished and not yet taken).
@@ -873,19 +882,40 @@ inspectBackedSTM svc = do
   sn <- Storage.snapshotOf (serviceStorage svc)
   pure (backedInvariants st adm (serviceCompileBank svc) sn)
 
--- | Whether the removal this request has staged would change content: @Just True@ for a staged removal that will advance the
--- arena's revision by one, @Just False@ for a staged removal of air, which commits as unchanged at the revision it finds, and
--- @Nothing@ for a request that has staged no removal (a read, an open, an attach, one not yet staged, one settled, or another
--- service's). Read-only, and a transaction so that a host's eligibility callback can use it inside the arbitration: it decides
--- before the commit whether a removal needs a revision the host cannot publish. It stages, admits and commits nothing.
-stagedRemovalChanges ∷ Service → Request → STM (Maybe Bool)
-stagedRemovalChanges svc (Request tag rid)
+-- | What a staged edit will do at its commit.
+data StagedEffect
+  = -- | It advances the arena's content revision by one (a removal of a cell, or a narrowing that wins).
+    StagedAdvances
+  | -- | It commits as unchanged at the revision it finds, as a success: a removal of air.
+    StagedUnchanged
+  | -- | It settles @stale_view@ at the revision it finds, a failure that carries no revision: a narrowing whose observed cell is
+    -- not the cell now.
+    StagedStale
+  deriving stock (Eq, Show)
+
+-- | What the edit this request has staged will do at its commit ('StagedEffect'), or @Nothing@ for a request that has staged no edit
+-- (a read, an open, an attach, one not yet staged, one settled, or another service's). Read-only, and a transaction so that a host's
+-- eligibility callback can use it inside the arbitration: it decides before the commit whether an edit needs a revision the host
+-- cannot publish. It stages, admits and commits nothing.
+stagedEditEffect ∷ Service → Request → STM (Maybe StagedEffect)
+stagedEditEffect svc (Request tag rid)
   | tag /= serviceTag svc = pure Nothing
   | otherwise = do
       st <- readSt svc
       pure $ case Map.lookup rid (stateRequests st) of
-        Just req | StagedPhase sg <- reqPhase req, StagedRemoval prepared <- stagedWork sg → Just (preparedChanged prepared)
+        Just req
+          | StagedPhase sg <- reqPhase req, StagedEdit prepared <- stagedWork sg →
+              Just $ case (reqCmd req, preparedChanged prepared) of
+                (_, True) → StagedAdvances
+                (CNarrow {}, False) → StagedStale
+                (_, False) → StagedUnchanged
         _ → Nothing
+
+-- | Whether the edit this request has staged would advance the arena's revision: @Just True@ for a staged removal that changes a cell
+-- and for a narrowing that wins, @Just False@ for an edit that settles at the revision it finds (a removal of air, a narrowing found
+-- stale: 'stagedEditEffect' tells them apart), and @Nothing@ for a request that has staged no edit.
+stagedRemovalChanges ∷ Service → Request → STM (Maybe Bool)
+stagedRemovalChanges svc request = fmap (== StagedAdvances) <$> stagedEditEffect svc request
 
 -- | Whether the service is admitting new work: it is running (not closing or closed) and its parent session is still open. Read-only,
 -- and a transaction, so that a host can ask it where a permanent refusal is decided, before it reserves anything of its own; it is
@@ -973,7 +1003,7 @@ inspectCensusSTM svc = do
       requestRows ghost reqs =
         [ RequestCensus
             (Set.size (Set.fromList (map R.demandRegion (reqDemand req))))
-            (case reqCmd req of CRemove {} → True; _ → False)
+            (isEdit req)
             (reqModel req)
             (case reqPhase req of Done → True; _ → False)
             ghost

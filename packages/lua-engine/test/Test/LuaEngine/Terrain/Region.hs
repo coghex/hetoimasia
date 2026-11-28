@@ -22,13 +22,13 @@ import qualified Data.Text as Text
 import Data.Word (Word64)
 import Hetoimasia.LuaEngine.Profile (Count (Count), CountLimit (CopiedValueElements, LuaIntegerMaximum, SceneSprites), Profile, ProfileSpec (specCounts), fixedM1Profile, profileSpec, validateProfile)
 import Hetoimasia.LuaEngine.Terrain (TerrainHooks (hookAdmitted), noTerrainHooks, terrainCodesFor)
-import Hetoimasia.Terrain.Cell (Cell (..), materialIdString)
+import Hetoimasia.Terrain.Cell (Cell (..), cellOccupant, cornerCell, materialIdString)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord, composeTile, mkLocalCoord, tileCoord)
 import qualified Hetoimasia.Terrain.Discovery as D
 import Hetoimasia.Terrain.Residency (LimitsSpec (..), Revision (..), mkLimits)
 import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Runtime.Testing (NativeOp (OpReadAt))
-import Hetoimasia.Terrain.Shape (cornerMaskValue, shapeIdValue)
+import Hetoimasia.Terrain.Shape (cornerMaskValue, mkCornerMask, shapeIdValue)
 import Hetoimasia.Terrain.Source (CellSpec (..), LayerSpec (..), PatchSpec (..), SourceSpec (..))
 import Test.Hspec
 import Test.LuaEngine.Facade.Support
@@ -86,6 +86,10 @@ withNative rig body = do
       body svc lease
     )
     `finally` endClient svc client
+
+-- | A native request, admitted and settled with success.
+settledNative ∷ Service → IO (Either Refused (Pending a)) → IO a
+settledNative svc admit = admit >>= either (fail . show) pure >>= await svc >>= either (fail . show) pure
 
 -- | The native digest of one region, read through a borrow released before it returns.
 digestOfRegion ∷ Service → ArenaLease → RegionCoord → IO Text
@@ -239,6 +243,7 @@ finished world = do
 spec ∷ Spec
 spec = describe "Lua regional read" $ do
   copySpec
+  narrowSpec
   cornerSpec
   unavailableSpec
   limitsSpec
@@ -286,6 +291,41 @@ copySpec =
           edited `shouldNotBe` origin
           -- the ramp is a known solid over an unknown void in what Lua read, as it is in the native snapshots
           [origin, edited] `shouldSatisfy` all ("known/unknown" `Text.isInfixOf`)
+
+-- | A conditional corner edit made natively on the service a Lua instance shares (its Lua submission is another slice), read back by
+-- Lua: the cell and the region it copies answer the corner solid the edit left, equal to the native regional snapshot at the same
+-- revisions, and the region copy before the edit is the one the earlier version made.
+narrowSpec ∷ Spec
+narrowSpec =
+  it "reads a native conditional corner edit back as the corner solid it left, on a cell read and a region copy equal to the native snapshot" $
+    withRig $ \rig → do
+      let steps =
+            stepsScript
+              "SHAPED"
+              (reportPrelude <> shapedPrelude)
+              [ quietStep "quiet"
+              , readStep "region before" "R0"
+              , quietStep "narrowed"
+              , readStep "region narrowed" "R0"
+              , Step "cell narrowed" "return api.terrain.cell(A, R0)" "return tkey(v)"
+              ]
+          here = either (error . show) id (tileCoord 0 0 0)
+          mask n = either (error . show) id (mkCornerMask n)
+      withScript rig fixedM1Profile presentationOver steps $ \world _ → do
+        let go = stepUntil world
+        preEdit ← atWait rig go "quiet" $ withNative rig $ \svc lease → digestOfRegion svc lease (RegionCoord 0 0 0)
+        narrowed ← atWait rig go "narrowed" $ withNative rig $ \svc lease → do
+          observed ← cellValue <$> settledNative svc (cellAt svc lease here)
+          let firstCell = maybe (error "not a solid") (\(material, _) → cornerCell material (mask 14)) (cellOccupant observed)
+          void (settledNative svc (narrowAt svc lease here observed (mask 14) Nothing))
+          void (settledNative svc (narrowAt svc lease here firstCell (mask 8) Nothing))
+          digestOfRegion svc lease (RegionCoord 0 0 0)
+        printed ← go (elem "done" <$> outLinesSTM world) >> outLines world
+        printed `shouldContain` [readLine "region before" preEdit]
+        printed `shouldContain` [readLine "region narrowed" narrowed]
+        printed `shouldContain` ["cell narrowed\tsuccess\tstone:c8"]
+        narrowed `shouldNotBe` preEdit
+        narrowed `shouldSatisfy` ("stone:c8" `Text.isInfixOf`)
 
 -- | Side and corner solids authored from Haskell (the Lua input form is another slice): a corner slope, a side slope, a corner full block,
 -- a side full block and an authored corner zero side by side at level 5, and a stack at (3, 6) that alternates side and corner full blocks.

@@ -5,6 +5,8 @@ module Test.TerrainRuntime.Closure (spec) where
 import Control.Concurrent.STM
 import Control.Monad (forM, forM_)
 import Data.Text (pack)
+import Hetoimasia.Terrain.Cell (Cell (..), cellOccupant)
+import Hetoimasia.Terrain.Shape (mkCornerMask)
 import Hetoimasia.Terrain.Residency
 import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Runtime.Settlement
@@ -308,8 +310,8 @@ spec = describe "Closure and authority" $ do
         modelAfter `shouldBe` modelBefore
         inspectInvariants svc >>= (`shouldBe` [])
 
-  describe "inspecting a staged removal" $
-    it "tells a host before the commit whether the removal changes content, and nothing for any other request" $ do
+  describe "inspecting a staged edit" $
+    it "tells a host before the commit what the edit will do, by both queries on the same request, and nothing for any other request" $ do
       gate <- newDisarmedGate
       withGatedService defaultConfig alwaysAdmitting (\p → case p of PointBeforeCommit _ → True; _ → False) gate $ \svc → do
         (_, lease) <- openMain svc "main"
@@ -320,11 +322,30 @@ spec = describe "Closure and authority" $ do
         armGate gate
         solid <- okOf (removeWith svc ep lease (tile x y z) Nothing)
         awaitReached gate
-        atomically (stagedRemovalChanges svc solid) `shouldReturn` Just True
+        staged svc solid (Just StagedAdvances) (Just True)
         openGate gate
         awaitSettled host 1
         -- once settled it stages nothing
-        atomically (stagedRemovalChanges svc solid) `shouldReturn` Nothing
+        staged svc solid Nothing Nothing
+        -- a narrowing that wins advances the revision, and one whose observed cell is not the cell now settles stale, which needs none
+        let (nx, ny, nz) = (1, 1, 1)
+        full <- cellValue <$> readCell svc lease (tile nx ny nz)
+        let material = maybe (error "not solid") fst (cellOccupant full)
+            mask = either (error . show) id . mkCornerMask
+        winning <- newHost False
+        wrong <- newHost False
+        advancing <- okOf (narrowWith svc (hostEndpoint svc Nothing winning) lease (tile nx ny nz) full (mask 14) Nothing)
+        mismatched <- okOf (narrowWith svc (hostEndpoint svc Nothing wrong) lease (tile nx ny nz) (CornerSolid material (mask 15)) (mask 7) Nothing)
+        bounded (atomically (readTVar (hostReady winning) >>= check . (>= 1)))
+        bounded (atomically (readTVar (hostReady wrong) >>= check . (>= 1)))
+        staged svc advancing (Just StagedAdvances) (Just True)
+        staged svc mismatched (Just StagedStale) (Just False)
+        grant winning
+        grant wrong
+        awaitSettled winning 1
+        awaitSettled wrong 1
+        staged svc advancing Nothing Nothing
+        staged svc mismatched Nothing Nothing
         -- a removal of air commits as unchanged, and says so before the commit
         gate2 <- newDisarmedGate
         withGatedService defaultConfig alwaysAdmitting (\p → case p of PointBeforeCommit _ → True; _ → False) gate2 $ \svc2 → do
@@ -334,9 +355,9 @@ spec = describe "Closure and authority" $ do
           armGate gate2
           air <- okOf (removeWith svc2 ep2 lease2 (tile 0 0 100) Nothing)
           awaitReached gate2
-          atomically (stagedRemovalChanges svc2 air) `shouldReturn` Just False
+          staged svc2 air (Just StagedUnchanged) (Just False)
           -- another service's request, and the request of this service asked of the other, are nothing to it
-          atomically (stagedRemovalChanges svc2 solid) `shouldReturn` Nothing
+          staged svc2 solid Nothing Nothing
           openGate gate2
           awaitSettled host2 1
         -- a read stages an answer, never a removal
@@ -347,11 +368,15 @@ spec = describe "Closure and authority" $ do
           armGate gate3
           readReq <- okOf (cellWith svc3 (hostEndpoint svc3 Nothing host3) lease3 (tile x y z))
           awaitReached gate3
-          atomically (stagedRemovalChanges svc3 readReq) `shouldReturn` Nothing
+          staged svc3 readReq Nothing Nothing
           openGate gate3
           awaitSettled host3 1
         inspectInvariants svc >>= (`shouldBe` [])
   where
     isBusy = \case RefusedBusy _ → True; _ → False
+    -- both queries, asked of the same request
+    staged svc request effect changes = do
+      atomically (stagedEditEffect svc request) `shouldReturn` effect
+      atomically (stagedRemovalChanges svc request) `shouldReturn` changes
     -- Until the host has been told this many terminal outcomes.
     awaitSettled host n = bounded (atomically (readTVar (hostSettled host) >>= \seen → check (length seen >= n)))

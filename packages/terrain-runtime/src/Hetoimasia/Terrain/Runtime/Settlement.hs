@@ -35,6 +35,7 @@ module Hetoimasia.Terrain.Runtime.Settlement
   , columnWith
   , surfaceWith
   , removeWith
+  , narrowWith
   , knowledgeWith
   , regionsWith
   , growWith
@@ -53,10 +54,11 @@ module Hetoimasia.Terrain.Runtime.Settlement
 import Control.Concurrent.STM
 import Control.Monad (void)
 import Data.Text (Text)
-import Hetoimasia.Terrain.Cell (Column, ZRange)
+import Hetoimasia.Terrain.Cell (Cell, Column, ZRange)
 import Hetoimasia.Terrain.Coordinate (RegionCoord, TileCoord)
 import Hetoimasia.Terrain.Runtime.Internal.Core
 import Hetoimasia.Terrain.Runtime.Internal.Types
+import Hetoimasia.Terrain.Shape (CornerMask)
 import Hetoimasia.Terrain.Source (SourceSpec, mkSource)
 import qualified Data.Text as Text
 import Hetoimasia.Terrain.Runtime.Store.Internal.State (StoreConfig, StoreSpec (..), mkStoreConfig)
@@ -117,6 +119,14 @@ surfaceWith svc ep lease column = atomically (admit svc ep (SubSurface lease col
 
 removeWith ∷ Service → Endpoint → ArenaLease → TileCoord → Maybe Precondition → IO (Either Refused Request)
 removeWith svc ep lease tile precondition = atomically (admit svc ep (SubRemove lease tile precondition))
+
+-- | The conditional corner edit: clear corners of the solid the caller observed at a tile, while that cell is still current. Any live
+-- lease of the arena, creator or attached, may submit it, with the authority and lifecycle outcomes of 'removeWith'. A pair that is no
+-- narrowing (air, a side identity other than 0, a corner solid of mask 0, a target that equals or adds to the observed corners) is
+-- refused ('RefusedInvalid') before anything is admitted; a well-formed pair whose cell is no longer the observed one, or whose
+-- precondition is stale, settles 'StaleView' with nothing changed.
+narrowWith ∷ Service → Endpoint → ArenaLease → TileCoord → Cell → CornerMask → Maybe Precondition → IO (Either Refused Request)
+narrowWith svc ep lease tile expected target precondition = atomically (admit svc ep (SubNarrow lease tile expected target precondition))
 
 -- | What is known of a cell (#661's known solid and known void), read from the arena's store at one
 -- committed version and settled like any read: current while its content and knowledge revisions hold.

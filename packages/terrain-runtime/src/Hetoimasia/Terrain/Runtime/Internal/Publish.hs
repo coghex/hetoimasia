@@ -1,7 +1,7 @@
 -- | THE ONE PUBLICATION DECISION of the backed terrain owner (TRA-22, requirement 3).
 --
 -- Every new committed root of every arena becomes authoritative here and nowhere else: a
--- removal with its connection obligation, a discovery batch, a reclamation step and a
+-- removal or narrowing with its connection obligation, a discovery batch, a reclamation step and a
 -- creator's growth all pass 'decide'. It is ONE transaction that rechecks what the
 -- publication assumes and, when every check holds, writes the forced new state, retires
 -- the transaction's slot and its credits and delivers the request's result, all at once.
@@ -16,7 +16,7 @@
 -- (the pure 'publish' of the eligible transaction), the next authority and its checked
 -- revision increments (requirement 6: content advances exactly when terrain changed,
 -- knowledge exactly when knowledge changed, the store on every commit; none wraps), the
--- removal's answer and the cell's rebuilt resident segment, and a growth's answer. Any of
+-- edit's answer and the cell's rebuilt resident segment, and a growth's answer. Any of
 -- that which fails is refused there, as a defect, before anything is decided.
 --
 -- == What the decision does, in order
@@ -30,8 +30,8 @@
 --    this one.
 -- 4. For a request: it is still in the table, and its staging is still current.
 -- 5. For a request: the host's 'endpointEligible'.
--- 6. For a removal: its content precondition still holds (@stale_view@).
--- 7. For a removal: the cell's region is still resident with the generation the rebuild
+-- 6. For a removal or a narrowing: its content precondition still holds (@stale_view@).
+-- 7. For a removal or a narrowing: the cell's region is still resident with the generation the rebuild
 --    was computed over.
 --
 -- Then the writes, none of which can fail on a state the checks admitted: the accounting
@@ -111,10 +111,10 @@ data Decision = Decision
 
 -- | What the publication is for, with what it delivers.
 data DecisionFor
-  = -- | A removal with its obligation: the request, the cell and its precondition, the
-    -- answer, the region's generation the rebuild was computed over, and the rebuild
+  = -- | A whole-cell removal or a narrowing with its obligation: the request, the cell and its precondition, the
+    -- answer it settles with, the region's generation the rebuild was computed over, and the rebuild
     -- (palette, resident detail, the bytes the rebuilt segment grew).
-    ForRemoval !RequestId !TileCoord !(Maybe Precondition) !RemoveAnswer !Word64 !Palette !Resident !Word64
+    ForEdit !RequestId !TileCoord !(Maybe Precondition) !Answer !Word64 !Palette !Resident !Word64
   | -- | A discovery batch or a reclamation step: no request, no settlement.
     ForBatch
   | -- | A creator's growth: the backend's prepared extra range is committed with the
@@ -227,7 +227,7 @@ decide svc credit dec = do
             slotDone True
             markFreed svc
             pure (Committed (decAuthority dec))
-          ForRemoval rid tile precondition answer generation palette resident growth → case Map.lookup rid (stateRequests st) of
+          ForEdit rid tile precondition answer generation palette resident growth → case Map.lookup rid (stateRequests st) of
             Nothing → pure LostToEnd
             Just req
               | not (stagedCurrent req arena) → pure StagingMoved
@@ -256,7 +256,7 @@ decide svc credit dec = do
                           readmitSuperseded aid rid
                           slotDone False
                           markFreed svc
-                          endpointSettle (reqEndpoint req) (Succeeded (ARemoved answer))
+                          endpointSettle (reqEndpoint req) (Succeeded answer)
                           pure (Committed (decAuthority dec))
           ForGrowth rid prepared answer → case Map.lookup rid (stateRequests st) of
             Nothing → pure LostToEnd
@@ -320,7 +320,7 @@ decide svc credit dec = do
             , r /= rid
             , reqArena q == Just aid
             , case reqPhase q of Done → False; _ → True
-            , case reqCmd q of CRemove {} → True; CCell {} → True; CColumn {} → True; CSurface {} → True; CKnowledge {} → True; _ → False
+            , case reqCmd q of CRemove {} → True; CNarrow {} → True; CCell {} → True; CColumn {} → True; CSurface {} → True; CKnowledge {} → True; _ → False
             ]
       forM_ others (readmitSTM svc)
     regionGeneration st aid region =

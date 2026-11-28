@@ -145,7 +145,7 @@ import Hetoimasia.Scripting.Lua.Provider
 import Hetoimasia.Scripting.Lua.Registration (ArgumentCheck, Binding, RequestContext, capabilityType)
 import Hetoimasia.Scripting.Lua.Value (Schema (SNil), Value (..), capability)
 import Hetoimasia.Terrain.Cell (Cell (..), Column, IntervalError, MaterialId, ZRange, materialIdString, maxMaterialIdBytes, mkColumn, mkZRange, zRangeHi, zRangeLo)
-import Hetoimasia.Terrain.Changes (ChangeLimits (..), changesFromIntervals)
+import Hetoimasia.Terrain.Changes (ChangeLimits (..), changesFromReplacements)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord, axisValue, composeTile, decomposeTile, localX, localY, localZ, mkLocalCoord, regionLevels, tileCoord)
 import Hetoimasia.Terrain.Discovery (CellKnowledge (..), SolidKnowledge (..), VoidKnowledge (..), regionKnowledgeAt)
 import Hetoimasia.Terrain.Query (Occupied (..), QueryLimits (..), Run (..), cellAt, defaultQueryLimits)
@@ -1269,7 +1269,8 @@ answerReply ceiling' = \case
           ]
             <> keyField shape
         )
-  ARemoved answer → withRevision (removeRevision answer) $ \revision → VRecord [("changed", VBoolean (removeChangedFlag answer)), ("revision", VInteger revision)]
+  ARemoved answer → editReply answer
+  ANarrowed answer → editReply answer
   AOpened _ → ProviderFailure "terrain: a lease answer reached the value conversion"
   AGrown _ → ProviderFailure "terrain: a growth answer reached the value conversion without its arena's status"
   ARetried _ → ProviderFailure "terrain: a retry answer reached the value conversion without its arena's status"
@@ -1280,6 +1281,8 @@ answerReply ceiling' = \case
     withRevision revision build = case revisionOf ceiling' revision of
       Just found → ProviderResult (build found)
       Nothing → ProviderFailure "terrain: a content revision is not a Lua integer"
+    -- a removal's and a narrowing's answers have one shape: whether the cell changed and the committed content revision
+    editReply answer = withRevision (removeRevision answer) $ \revision → VRecord [("changed", VBoolean (removeChangedFlag answer)), ("revision", VInteger revision)]
 
 -- | A regional snapshot as the reply the host takes: a fresh record of the two revisions it was labelled with and its two parts, each
 -- ready with the dense cells of the region in the order @1 + x + 16 * y + 256 * z@, or unavailable. Nothing in it names the snapshot: every
@@ -1294,8 +1297,8 @@ regionReply ceiling' snapshot = maybe (ProviderFailure "terrain: a regional snap
   knowledge ← revisionOf ceiling' (regionSnapshotKnowledgeRevision snapshot)
   tiles ← traverse (\(x, y, z) → either (const Nothing) Just (mkLocalCoord x y z >>= composeTile region)) locals
   terrain ← case regionTerrain snapshot region of
-    PartReady intervals → do
-      changes ← either (const Nothing) Just (changesFromIntervals (ChangeLimits maxBound) intervals)
+    PartReady runs → do
+      changes ← either (const Nothing) Just (changesFromReplacements (ChangeLimits maxBound) runs)
       Just (readyPart [VRecord (cellFields (cellAt (regionSnapshotSource snapshot) changes tile)) | tile ← tiles])
     PartUnavailable → Just unavailablePart
     PartNotHeld → Nothing
@@ -1695,6 +1698,7 @@ settleInto env link = \case
     ceiling' = tvIntegerCeiling (envVm env)
     isRemoved = \case
       ARemoved _ → True
+      ANarrowed _ → True
       _ → False
     -- A growth's or a retry's success, with the arena's storage state as its commit left it: the service settles it last in the
     -- transaction that commits it, so the status read here is the committed one. A reply the host rejects would abandon that commit:
