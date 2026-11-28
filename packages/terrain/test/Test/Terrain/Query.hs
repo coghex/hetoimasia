@@ -24,6 +24,10 @@ remove source changes (x, y, z) = either (error . show) id (removeCell limitless
 mustChanges ∷ [(Column, ZRange)] → Changes
 mustChanges = either (error . show) id . changesFromIntervals limitless
 
+-- | The union of two overlays that hold no exact cell.
+merge ∷ Changes → Changes → Changes
+merge a b = either (error . show) id (mergeChanges a b)
+
 removeAll ∷ Source → [(Integer, Integer, Integer)] → Changes
 removeAll source = foldl (\acc t → removeResult (remove source acc t)) emptyChanges
 
@@ -220,11 +224,11 @@ removalSpec = describe "removals" $ do
         a = removeAll source [(0, 0, 0), (0, 0, -1), (3, 3, 0)]
         b = removeAll source [(0, 0, -2), (4, 4, -9)]
         c = removeAll source [(0, 0, -3), (3, 3, 0)]
-    mergeChanges emptyChanges a `shouldBe` a
-    mergeChanges a b `shouldBe` mergeChanges b a
-    mergeChanges (mergeChanges a b) c `shouldBe` mergeChanges a (mergeChanges b c)
-    mergeChanges a b `shouldBe` removeAll source [(0, 0, 0), (0, 0, -1), (3, 3, 0), (0, 0, -2), (4, 4, -9)]
-    removedIntervals (mergeChanges a b) (mustColumn 0 0) `shouldBe` [mustRange (-2) 1]
+    merge emptyChanges a `shouldBe` a
+    merge a b `shouldBe` merge b a
+    merge (merge a b) c `shouldBe` merge a (merge b c)
+    merge a b `shouldBe` removeAll source [(0, 0, 0), (0, 0, -1), (3, 3, 0), (0, 0, -2), (4, 4, -9)]
+    removedIntervals (merge a b) (mustColumn 0 0) `shouldBe` [mustRange (-2) 1]
   it "restores canonical changes from overlapping, touching and unordered intervals" $ do
     let col = mustColumn 1 1
         restored = mustChanges [(col, mustRange 10 20), (col, mustRange 0 5), (col, mustRange 5 12), (col, mustRange 30 31)]
