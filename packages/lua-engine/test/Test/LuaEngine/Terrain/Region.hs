@@ -27,7 +27,6 @@ import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord, composeTile, 
 import qualified Hetoimasia.Terrain.Discovery as D
 import Hetoimasia.Terrain.Residency (LimitsSpec (..), Revision (..), mkLimits)
 import Hetoimasia.Terrain.Runtime
-import Hetoimasia.Terrain.Runtime.Receipt (receiptTableBytes)
 import Hetoimasia.Terrain.Runtime.Testing (NativeOp (OpReadAt))
 import Hetoimasia.Terrain.Shape (cornerMaskValue, mkCornerMask, shapeIdValue)
 import Hetoimasia.Terrain.Source (CellSpec (..), LayerSpec (..), PatchSpec (..), SourceSpec (..))

@@ -91,6 +91,7 @@ module Hetoimasia.Terrain.Runtime
   , inspectReceiptsSTM
   , inspectRetiringReceiptSlotsSTM
   , ReceiptTable
+  , receiptTableBytes
   , inspectReceiptTableSTM
   , knowledgeAt
   , KnowledgeAnswer (..)
@@ -263,7 +264,7 @@ import Hetoimasia.Terrain.Runtime.Internal.Core
 import Hetoimasia.Terrain.Shape (CornerMask)
 import Hetoimasia.Terrain.Runtime.Internal.Owner (ownerDefinition)
 import Hetoimasia.Terrain.Runtime.Internal.Receipts (ReceiptTable, slotsHeld, slotsReserved)
-import Hetoimasia.Terrain.Runtime.Receipt (Acknowledgment, OperationId, ReceiptRequest)
+import Hetoimasia.Terrain.Runtime.Receipt (Acknowledgment, OperationId, ReceiptRequest, receiptTableBytes)
 import Hetoimasia.Terrain.Runtime.Internal.Snapshot
 import Hetoimasia.Terrain.Runtime.Internal.Types
 import Hetoimasia.Terrain.Runtime.Settlement
