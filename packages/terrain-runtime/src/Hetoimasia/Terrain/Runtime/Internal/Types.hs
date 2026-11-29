@@ -1117,12 +1117,12 @@ data OpenPhase
   | -- | Compiling, at most one quantum per step; the account holds the peak (the charge).
     OpenCompiling !C.Preparation !Word64
   | -- | Compiled; the reservation job is to be submitted. The incarnation and store identity are
-    -- allocated, and the compilation's peak is still held. A submission refused for the storage
+    -- allocated (the identity holds the arena's palette, interned from the source, as prepared here), and the compilation's peak is still held. A submission refused for the storage
     -- service's temporary pressure waits here (its wake) for that service's capacity to change.
-    OpenSubmitting !ArenaId !StoreIdentity !D.Env !Word64 !Word64 !Wake
+    OpenSubmitting !ArenaId !StoreIdentity !(Either PaletteError Palette) !D.Env !Word64 !Word64 !Wake
   | -- | Compiled; the reservation job runs. The incarnation and store identity were
     -- allocated for it (they are never reused), and the account holds the arena's share.
-    OpenReserving !ArenaId !StoreIdentity !D.Env !Word64 !Ticket !Wake
+    OpenReserving !ArenaId !StoreIdentity !(Either PaletteError Palette) !D.Env !Word64 !Ticket !Wake
   | -- | Reserved: the file and the store are ready, and the open waits for its publication
     -- (the host's eligibility and the order of opens).
     OpenPublishable !ArenaId !D.Env !Word64 !Backing !Store

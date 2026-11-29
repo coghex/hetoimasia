@@ -30,6 +30,7 @@ module Hetoimasia.Terrain.Runtime.Backed.Gather
   , startGather
   , startGatherWith
   , startGatherCapped
+  , startGatherFloored
   , gatherOnPin
   , gatherWindow
   , stepGather
@@ -58,8 +59,7 @@ import Data.Word (Word64)
 import qualified Data.ByteString as BS
 import qualified Data.Text as Text
 import Hetoimasia.Terrain.Cell (Column)
-import Hetoimasia.Terrain.Changes (Replacement (..))
-import Hetoimasia.Terrain.Discovery (Record (..), RecordKey (..))
+import Hetoimasia.Terrain.Discovery (RecordKey (..), RunBody, RunValue (..), recordRun)
 import Hetoimasia.Terrain.Runtime.Backed.Backend
 import Hetoimasia.Terrain.Runtime.Backed.Fault
 import Hetoimasia.Terrain.Runtime.Backed.Txn (Io (..))
@@ -99,8 +99,12 @@ import Hetoimasia.Terrain.Runtime.Store.Internal.State (StoreConfig, cfgTotalPag
 import Hetoimasia.Terrain.Runtime.Store.Internal.Protocol (Supply (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Tree (Window, windowInsert, windowSize)
 
--- | One replacement run of a column: its levels @[lo, hi)@ and what it does to each of them.
-type GatherRun = (Column, Int64, Int64, Replacement)
+-- | One run of a column as the store holds it: its levels @[lo, hi)@ and what it does to them (air, a corner mask of the
+-- source's own cell, one exact cell, or nothing but naming the void of levels that read the source). The void a run names is
+-- not carried: a reader of cells and the plan of a region's knowledge need where the runs are and what they make, and the
+-- node of a void is read from the store by the query that needs it. A consumer of cells reads
+-- 'Hetoimasia.Terrain.Discovery.bodyRetained' of the body.
+type GatherRun = (Column, Int64, Int64, RunBody)
 
 -- | The pages one reader may pin: its window never holds more.
 gatherPinLimit ∷ Int
@@ -140,6 +144,9 @@ data Gather = Gather
   , gRefused ∷ !(Map PageNo Condition)
   -- ^ Pages a regional build already failed to read, with the cause it recorded: a step that needs
   -- one answers 'HandlePausedFor' that cause instead of reading it again. Empty for every other read.
+  , gFloored ∷ !Bool
+  -- ^ Whether each range also keeps the run at or below its lower end when that run ends before it: the nearest run
+  -- below the range, which a surface read steps down to. 'startGatherFloored'.
   }
 
 -- | The window the gather holds, in pages (for the bound's example and the evidence).
@@ -202,10 +209,19 @@ startGatherWith pin = startGatherCapped pin maxBound
 -- cap is what the ranges read can hold, so it never cuts an answer short: a step that would keep more is
 -- a defect ('GFailed', 'HandleDefect'), never a truncation.
 startGatherCapped ∷ Int → Int → Store → [(Column, Int64, Int64)] → Either GatherRefusal (Store, Gather)
-startGatherCapped pin cap store columns = case acquireReader store of
+startGatherCapped = startGatherWhere False
+
+-- | 'startGatherCapped' that also keeps, for each range, the run at or below its lower end when it ends before the range:
+-- the nearest run below it. A surface read steps down to it across a gap no run covers, and a range placed above every
+-- run keeps the column's last run. The cap counts it: one more for each range.
+startGatherFloored ∷ Int → Int → Store → [(Column, Int64, Int64)] → Either GatherRefusal (Store, Gather)
+startGatherFloored = startGatherWhere True
+
+startGatherWhere ∷ Bool → Int → Int → Store → [(Column, Int64, Int64)] → Either GatherRefusal (Store, Gather)
+startGatherWhere floored pin cap store columns = case acquireReader store of
   Left refusal → Left (NoPin refusal)
   Right (token, pinned) → case (readerWindow pinned token, readerVersion pinned token) of
-    (Right window, Right version) → Right (pinned, Gather token window columns Nothing pin maxRangeRecords 0 0 [] cap 0 columns Nothing version False Map.empty)
+    (Right window, Right version) → Right (pinned, Gather token window columns Nothing pin maxRangeRecords 0 0 [] cap 0 columns Nothing version False Map.empty floored)
     _ → Left PinRefused
 
 -- | A gather on a pin its caller already holds and keeps (a regional build's one committed version):
@@ -214,7 +230,7 @@ startGatherCapped pin cap store columns = case acquireReader store of
 -- takes the window back with 'gatherWindow' for its next read on the same pin. Its window may pin the
 -- pages it is given (the reader's whole credit, 'gatherPinLimit', in production): what it keeps is charged to its caller's reservation, as a load's is.
 gatherOnPin ∷ Int → ReaderToken → Word64 → Window → Map PageNo Condition → Int → [(Column, Int64, Int64)] → Gather
-gatherOnPin pin token version window refused cap columns = Gather token window columns Nothing pin maxRangeRecords 0 0 [] cap 0 columns Nothing version False refused
+gatherOnPin pin token version window refused cap columns = Gather token window columns Nothing pin maxRangeRecords 0 0 [] cap 0 columns Nothing version False refused False
 
 -- | The window the gather reads through, for the next read on the same pin.
 gatherWindow ∷ Gather → Window
@@ -272,8 +288,10 @@ stepGather io closing store g = case gFetch g of
                       -- the first key of a later column ends the column, read or not
                       below = \case (KeyRun col _, _) → columnKey col < columnKey column; _ → False
                       fromOurs = dropWhile below records
-                      column' = [(col, lo, hi, tag) | (KeyRun col lo, rec) ← takeWhile ours fromOurs, Just (hi, tag) ← [runOf rec]]
-                      mine = [run | run@(_, lo, hi, _) ← column', hi > from, lo < to]
+                      column' = [(col, lo, hi, body) | (KeyRun col lo, rec) ← takeWhile ours fromOurs, Just (hi, RunValue body _) ← [recordRun rec]]
+                      -- the nearest run below the range, when the gather is floored and this is the column's first read
+                      nearest = [run | gFloored g, Nothing ← [gStart g], run@(_, lo, hi, _) ← take 1 column', lo <= from, hi <= from]
+                      mine = nearest <> [run | run@(_, lo, hi, _) ← column', hi > from, lo < to]
                       -- the column ends at the first record of another column after it, at a run past its range,
                       -- or when the tree ends
                       ended = length column' < length fromOurs || any (\(_, lo, _, _) → lo >= to) column' || length records < gLimit g
@@ -307,15 +325,10 @@ stepGather io closing store g = case gFetch g of
                         Left failure → pure (g, GFailed (classifyFailure closing JkRead failure))
                         Right ticket → pure (g {gFetch = Just (page, ticket)}, GBlocked (awaitTicket (ioService io) ticket))
                 ReadCorrupt why → pure (g, GFailed (corrupt why))
-                ReadUnsupported → pure (g, GFailed (HandleDefect "a gather asked for a key the store's format cannot hold"))
                 ReadStale → pure (g, GFailed (HandleDefect "a reader's own pin was stale"))
                 ReadWrongWindow why → pure (g, GFailed (HandleDefect (Text.pack ("a reader's window was refused: " <> show why))))
   where
     restart x = either (const x) (\w → x {gWindow = w}) (readerWindow store (gToken x))
-    runOf = \case
-      RecRun hi → Just (hi, ReplaceAir)
-      RecMaskRun hi mask → Just (hi, ReplaceMask mask)
-      _ → Nothing
     -- a column's place in the runs tree's key order: the leading bytes of its keys
     columnKey col = BS.take 16 (encodeKey (KeyRun col 0))
     corrupt ∷ IntegrityWhy → Handling

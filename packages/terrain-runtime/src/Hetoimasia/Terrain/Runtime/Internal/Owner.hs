@@ -45,7 +45,7 @@ import Hetoimasia.Foundation.Log (Component, logError, logInfo, unsafeComponent)
 import Hetoimasia.Foundation.Resource (Scoped, composeCleanup)
 import Hetoimasia.Foundation.Worker (StopToken, WorkerDefinition, stopRequested, workerDefinition)
 import Hetoimasia.Terrain.Cell (Cell (..), Column (..))
-import Hetoimasia.Terrain.Changes (narrowedCell)
+import Hetoimasia.Terrain.Changes (emptyChanges, narrowedCell)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), axisValue, decomposeTile, regionLevels)
 import qualified Hetoimasia.Terrain.Query as Q
 import qualified Hetoimasia.Terrain.Discovery as D
@@ -366,10 +366,10 @@ backedTasks st = [t | Just t ← tasks]
         | stateCompiling st == Nothing → Just (Left (WOpen rid))
         | otherwise → Nothing
       OpenCompiling {} → Just (Left (WOpen rid))
-      OpenSubmitting _ _ _ _ _ wake
+      OpenSubmitting _ _ _ _ _ _ wake
         | not (alive rid) → Just (Left (WOpen rid))
         | otherwise → wakeOr wake (WOpen rid)
-      OpenReserving _ _ _ _ _ wake
+      OpenReserving _ _ _ _ _ _ wake
         | not (alive rid) → Just (Left (WOpen rid))
         | otherwise → wakeOr wake (WOpen rid)
       OpenPublishable {}
@@ -865,7 +865,7 @@ delivered svc key gathered = (case key of GatherRequest rid → probe svc (Point
     st <- atomically (readSt svc)
     forM_ (Map.lookup rid (stateRequests st)) $ \req → case (reqCmd req, reqArena req >>= \aid → (,) aid <$> Map.lookup aid (stateArenas st)) of
       (CRegions _ hid, Just (aid, arena)) → do
-        let snapshot = RegionSnapshot aid content knowledge generation (arenaSource arena) (Map.fromList copies)
+        let snapshot = RegionSnapshot aid content knowledge generation (arenaSource arena) (arenaPalette arena) (Map.fromList copies)
         footprint <- evaluate (snapshotFootprint snapshot)
         case Map.lookup hid (stateRegional st) of
           Just rec
@@ -921,12 +921,15 @@ stageFromRuns svc rid runs revision = do
       -- runs read at a version the arena has moved past are read again
       when (arenaRevision arena == revision) $ do
        let source = arenaSource arena
+           -- a surface starts with a read that finds the column's last run, and then reads windows from the level above which
+           -- nothing is occupied (see below)
+           probing = Map.notMember rid (stateSurfaceWindow st)
            window = case reqCmd req of
-             CSurface column → surfaceWindow st source column
+             CSurface column → surfaceWindow st column
              _ → Nothing
            -- a surface knows too that no cell above its window is occupied
            known = case (reqCmd req, window) of
-             (CSurface column, Just (_, hi)) → surfaceKnown source column hi runs
+             (CSurface column, Just (_, hi)) | not probing → surfaceKnown source column hi runs
              _ → runs
        case changesOfRuns config known of
           Left why → atomically (terminate svc rid (Failed (HostFailure ("the removed runs a read gathered are not valid changes: " <> why))))
@@ -948,26 +951,40 @@ stageFromRuns svc rid runs revision = do
                 Just (Left failure) → atomically (terminate svc rid (Failed (HostFailure (Text.pack ("preparation failed: " <> show failure)))))
                 Just (Right (Left why)) → atomically (terminate svc rid (Failed (HostFailure (Text.pack ("preparation refused: " <> why)))))
                 Just (Right (Right prepared)) → void $ stage svc rid (Just aid) revision (StagedEdit prepared)
-            -- A SURFACE IS ANSWERED ONLY ON WHAT WAS READ: the highest solid cell is found inside the window
-            -- the gather read (nothing above it is occupied: 'surfaceKnown'), or THE WINDOW MOVES DOWN: the
-            -- next read is a window twice as deep, at most 'limitRangeLevels', and keeps nothing of this one.
-            -- IT ENDS AT THE NEXT POSSIBLE OCCUPIED LEVEL: 'found' is then the source's highest occupied cell
-            -- below the window (cells below what was read look untouched), so every level from found + 1 up to
-            -- the window's floor is unoccupied in the source, and a change only removes: the next window ends
-            -- at found + 1 (or at the floor, if nearer), and the removals at 'found' are read by it (a run
-            -- reaching up from below is found again by its floor). So the reads grow with the removed
-            -- occupied cells met, never with the width of an empty gap.
+            -- A SURFACE IS ANSWERED ONLY ON WHAT WAS READ. Its first read finds the column's last run: every level above
+            -- that run's end and above the source's top reads the source, which is air there, so the highest occupied cell
+            -- is below the higher of the two. Windows are then read downward from it. The highest solid cell is found inside
+            -- the window the gather read (nothing above it is occupied: 'surfaceKnown'), or THE WINDOW MOVES DOWN: the next
+            -- read is a window twice as deep, at most 'limitRangeLevels', and keeps nothing of this one. IT STEPS OVER A GAP
+            -- NO RUN COVERS to the next level that can be occupied: the source's highest occupied cell below the window or
+            -- the end of the nearest run below it, whichever is higher (the gather keeps that run, 'startGatherFloored'). A
+            -- run reaching into the window from below starts the next window at its own start, so the run below IT is the one
+            -- the next read finds. A level between them is a source level no run changes, so it is occupied only if the
+            -- source says so. So the reads grow with the runs and the source's occupied cells met, never with the width of an
+            -- empty gap.
             CSurface column
-              | Just (lo, _) ← window
-              , Just found ← Q.highestOccupied source changes column
-              , axisValue (Q.occupiedLevel found) < lo →
+              | probing
+              , Just top ← maximumOf (maybe [] (\t → [axisValue (Q.occupiedLevel t) + 1]) (Q.highestOccupied source emptyChanges column) <> [hi | (_, _, hi, _) ← runs]) →
                   -- only for a request still live: one cancelled or ended meanwhile keeps nothing
-                  atomically $ modifySt svc $ \s → case (Map.lookup rid (stateRequests s), surfaceWindow s source column) of
+                  atomically $ modifySt svc $ \s → case Map.lookup rid (stateRequests s) of
+                    Just q | (case reqPhase q of Done → False; _ → True) →
+                      let first = min surfaceWindowLevels (max 1 (fromIntegral (Q.limitRangeLevels (configQueryLimits config))))
+                       in s
+                            { stateSurfaceWindow = Map.insert rid (top - first, top) (stateSurfaceWindow s)
+                            , stateRequests = Map.adjust (\q' → q' {reqPhase = Waiting}) rid (stateRequests s)
+                            }
+                    _ → s
+              | not probing
+              , Just (lo, _) ← window
+              , let foundLevel = axisValue . Q.occupiedLevel <$> Q.highestOccupied source changes column
+              , maybe True (< lo) foundLevel
+              , Just top ← maximumOf (maybe [] (\f → [f + 1]) foundLevel <> maybe [] (\(rlo, rhi) → [if rhi <= lo then rhi else rlo]) (floorRunAt lo runs)) →
+                  atomically $ modifySt svc $ \s → case (Map.lookup rid (stateRequests s), surfaceWindow s column) of
                     (Just q, Just (lo', hi')) | (case reqPhase q of Done → False; _ → True) →
                       let deeper = max 1 (min (fromIntegral (Q.limitRangeLevels (configQueryLimits config))) (2 * (hi' - lo')))
-                          top = min lo' (axisValue (Q.occupiedLevel found) + 1)
+                          top' = min lo' top
                        in s
-                            { stateSurfaceWindow = Map.insert rid (top - deeper, top) (stateSurfaceWindow s)
+                            { stateSurfaceWindow = Map.insert rid (top' - deeper, top') (stateSurfaceWindow s)
                             , stateRequests = Map.adjust (\q' → q' {reqPhase = Waiting}) rid (stateRequests s)
                             }
                     _ → s
@@ -985,9 +1002,14 @@ stageFromRuns svc rid runs revision = do
   where
     config = serviceConfig svc
     -- the levels a surface read reads now: [lo, hi)
-    surfaceWindow s source column = case commandRanges (configQueryLimits config) source (Map.lookup rid (stateSurfaceWindow s)) (CSurface column) of
+    surfaceWindow s column = case commandRanges (Map.lookup rid (stateSurfaceWindow s)) (CSurface column) of
       [(_, lo, hi)] → Just (lo, hi)
       _ → Nothing
+    maximumOf xs = if null xs then Nothing else Just (maximum xs)
+    -- the run with the greatest start at or below a level: the one the gather kept as the nearest below its window
+    floorRunAt level runs' = case [(rlo, rhi) | (_, rlo, rhi, _) ← runs', rlo <= level] of
+      [] → Nothing
+      candidates → Just (maximum candidates)
 
 -- | Run one request's preparation under its credits (R1). From here to the safe point at its end,
 -- nothing the request holds is released, whoever cancels it, releases its lease or closes its arena
@@ -1080,9 +1102,9 @@ prepareReq svc rid = do
                     _ → started aid (ReadPages pages certifiable basis)
     CKnowledge tile → maybe (pure False) (\aid → started aid (ReadKnowledge tile)) (reqArena req)
     CRegions regions _ → maybe (pure False) (\aid → started aid (ReadRegions regions)) (reqArena req)
-    cmd → withArena req $ \(aid, arena) →
-      let ranges = commandRanges (configQueryLimits (serviceConfig svc)) (arenaSource arena) (Map.lookup rid (stateSurfaceWindow st)) cmd
-       in started aid (ReadRuns ranges (keepCap ranges cmd))
+    cmd → withArena req $ \(aid, _) →
+      let ranges = commandRanges (Map.lookup rid (stateSurfaceWindow st)) cmd
+       in started aid ((case cmd of CSurface {} → ReadSurface; _ → ReadRuns) ranges (keepCap ranges cmd))
 
 -- | Publish staged work and tell the host it is ready. Work whose arena has moved
 -- on since it was computed is dropped; the owner computes it again. A readiness

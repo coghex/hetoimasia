@@ -51,6 +51,7 @@
 module Hetoimasia.Terrain.Changes
   ( Changes
   , Replacement (..)
+  , Retained (..)
   , emptyChanges
   , removedIntervals
   , removedColumns
@@ -91,6 +92,7 @@ module Hetoimasia.Terrain.Changes
   , mergeChanges
   , changesFromIntervals
   , changesFromReplacements
+  , changesFromRuns
   ) where
 
 import Control.Monad (guard)
@@ -436,6 +438,20 @@ changesFromReplacements limits runs
     -- a mask of zero limits every corner away: it is air
     canonical (ReplaceMask m) | cornerMaskValue m == 0 = ReplaceAir
     canonical tag = tag
+
+-- | Canonical changes from retained runs of every kind, tagged or exact, as a reload of a store's runs hands them
+-- back: a later run replaces what an earlier one set at the same levels, touching runs of one value coalesce
+-- whatever the order, and a mask of zero is air. A result with more runs than the limit is refused. No cell of a
+-- run is visited. 'changesFromReplacements' is this function over tagged runs alone.
+changesFromRuns ∷ ChangeLimits → [(Column, ZRange, Retained)] → Either ChangeError Changes
+changesFromRuns limits runs
+  | changeRuns changes > limitRemovedIntervals limits =
+      Left (TooManyRemovedIntervals (limitRemovedIntervals limits))
+  | otherwise = Right changes
+  where
+    changes = foldl' (\acc (column, ZRange lo hi, run) → assignRange column lo hi (const (Set (canonical run))) acc) emptyChanges runs
+    canonical (Tagged (ReplaceMask m)) | cornerMaskValue m == 0 = Tagged ReplaceAir
+    canonical run = run
 
 -- | Why two overlays were not merged.
 data MergeError

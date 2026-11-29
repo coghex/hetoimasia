@@ -146,7 +146,7 @@ import Hetoimasia.Scripting.Lua.Provider
 import Hetoimasia.Scripting.Lua.Registration (ArgumentCheck, Binding, RequestContext, capabilityType)
 import Hetoimasia.Scripting.Lua.Value (Schema (SNil), Value (..), capability)
 import Hetoimasia.Terrain.Cell (Cell (..), Column, IntervalError, MaterialId, ZRange, materialIdString, maxMaterialIdBytes, mkColumn, mkMaterialId, mkZRange, zRangeHi, zRangeLo)
-import Hetoimasia.Terrain.Changes (ChangeLimits (..), changesFromReplacements)
+import Hetoimasia.Terrain.Changes (ChangeLimits (..), changesFromRuns)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord, axisValue, composeTile, decomposeTile, localX, localY, localZ, mkLocalCoord, regionLevels, tileCoord)
 import Hetoimasia.Terrain.Discovery (CellKnowledge (..), SolidKnowledge (..), VoidKnowledge (..), regionKnowledgeAt)
 import Hetoimasia.Terrain.Query (Occupied (..), QueryLimits (..), Run (..), cellAt, defaultQueryLimits)
@@ -1335,7 +1335,7 @@ regionReply ceiling' snapshot = maybe (ProviderFailure "terrain: a regional snap
   tiles ← traverse (\(x, y, z) → either (const Nothing) Just (mkLocalCoord x y z >>= composeTile region)) locals
   terrain ← case regionTerrain snapshot region of
     PartReady runs → do
-      changes ← either (const Nothing) Just (changesFromReplacements (ChangeLimits maxBound) runs)
+      changes ← either (const Nothing) Just (changesFromRuns (ChangeLimits maxBound) runs)
       Just (readyPart [VRecord (cellFields (cellAt (regionSnapshotSource snapshot) changes tile)) | tile ← tiles])
     PartUnavailable → Just unavailablePart
     PartNotHeld → Nothing

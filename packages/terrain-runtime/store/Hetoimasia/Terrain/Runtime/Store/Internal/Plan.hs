@@ -120,7 +120,6 @@ import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import Data.Word (Word16, Word32, Word64)
 import Hetoimasia.Terrain.Cell (Column)
-import Hetoimasia.Terrain.Changes (Replacement (..))
 import Hetoimasia.Terrain.Discovery
   ( Authority (..)
   , Candidate
@@ -139,9 +138,11 @@ import Hetoimasia.Terrain.Discovery
   , candidateReport
   , candidateTerrain
   , candidateWrites
+  , RunValue
   , maxBatchUpdates
-  , plainRun
+  , recordRun
   )
+import Hetoimasia.Terrain.Palette (Palette)
 import Hetoimasia.Terrain.Residency (Revision (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format
 import Hetoimasia.Terrain.Runtime.Store.Internal.Page
@@ -424,7 +425,6 @@ phase e m = case runMKeep m e of
   (Left (Over n), _) → Left (OutRefuse (Capacity (OverlayExceeded n)))
   (Left (MemoOver n), _) → Left (OutRefuse (Capacity (TxnRamExceeded n)))
   (Left (Invariant t), _) → Left (OutRefuse (Integrity (BrokenInvariant t)))
-  (Left Unsupported, _) → Left (OutRefuse (Invalid UnsupportedRecordKind))
   (Right r, e') → Right (r, e')
 
 refuse ∷ PlanRefusal → P a
@@ -776,9 +776,10 @@ planDeltaPinned bounds cfg ident roots pins win0 cls cand = settleAt bounds fp w
   let base = dlBase cand
       hdr = rHeader roots
       next = dlNext cand
+  let palette = siPalette ident
   if authArena base /= siArena ident then refuse (Invalid ForeignArena) else pure ()
   if base /= hAuthority hdr then refuse (Stale (StaleAuthority base (hAuthority hdr))) else pure ()
-  if hReplaced next || any (not . storableDelta) (dlWrites cand) then refuse (Invalid UnsupportedRecordKind) else pure ()
+  if any (not . storableDelta palette) (dlWrites cand) then refuse (Invalid UnsupportedRecordKind) else pure ()
   if dlUpdates cand > maxBatchUpdates then refuse (Invalid (TooManyUpdates (dlUpdates cand))) else pure ()
   expected ← maybe (refuse (Invalid RevisionArithmetic)) pure (nextAuthority base (dlTerrain cand) (dlKnowledge cand))
   if hAuthority next /= expected then refuse (Invalid InconsistentRevisions) else pure ()
@@ -789,11 +790,11 @@ planDeltaPinned bounds cfg ident roots pins win0 cls cand = settleAt bounds fp w
   if cls == Ordinary && freePool cfg roots < worstClaim + reservePages
     then refuse (Capacity (DiskFull worstClaim (freePool cfg roots) reservePages))
     else pure ()
-  writes ← canonicalWrites (dlWrites cand)
+  writes ← canonicalWrites palette (dlWrites cand)
   -- The record trees.
   let edit0 = planEdit bounds overlayBudgetRecord win
       roots0 = (fmap Disk (rRuns roots), fmap Disk (rLinks roots), fmap Disk (rTodo roots))
-  (rootsRec, edit1) ← applyWrites edit0 roots0 writes
+  (rootsRec, edit1) ← applyWrites palette edit0 roots0 writes
   let (rr, rl, rt) = rootsRec
       d = freshCount edit1 [rr, rl, rt]
       replacedRec = Set.toAscList (editReplaced edit1)
@@ -968,7 +969,6 @@ finishPlan ident cls kind base next' cand pages measure expected version' =
 assign ∷ StoreIdentity → Edit → [Maybe Ref] → [PageNo] → P ([(PageNo, ByteString)], [Maybe PageNo], [PageNo])
 assign ident e roots supply = case assignPages (encodePage ident) e roots supply of
   Left (Invariant t) → refuse (Integrity (BrokenInvariant t))
-  Left Unsupported → refuse (Invalid UnsupportedRecordKind)
   Left (Bad err p) → refuse (Integrity (BadPage err p))
   Left _ → refuse (Integrity CorruptCounters)
   Right r → Right r
@@ -1035,35 +1035,36 @@ nextAuthority (Authority arena (Revision c) (Revision k) (Revision s)) terrain k
   Just (Authority arena (Revision c') (Revision k') (Revision s'))
 
 -- | Whether this format can hold one write of a delta.
-storableDelta ∷ (RecordKey, Maybe Record) → Bool
-storableDelta (k, mr) = storableKey k && maybe True storableRecord mr
+storableDelta ∷ Palette → (RecordKey, Maybe Record) → Bool
+storableDelta palette (_, mr) = maybe True (storableRecord palette) mr
 
 -- | The writes of a candidate in key order, the last write of a key winning, each
 -- checked to be a record its key can hold.
-canonicalWrites ∷ [(RecordKey, Maybe Record)] → P [(RecordKey, Maybe Record)]
-canonicalWrites ws = do
+canonicalWrites ∷ Palette → [(RecordKey, Maybe Record)] → P [(RecordKey, Maybe Record)]
+canonicalWrites palette ws = do
   let m = Map.fromList ws
   mapM_ check (Map.toList m)
   Right (Map.toAscList m)
   where
-    -- A write the version 1 pages cannot represent (a mask run, the void of a narrowed cell) never round-trips through the
-    -- codec, and is refused here, never written as something else.
+    -- A write the pages cannot represent (an exact cell the palette does not assign) never round-trips through the codec, and
+    -- is refused here, never written as something else.
     check (k, mr) = do
       case decodeKey (treeOfKey k) (encodeKey k) of
         Just k' | k' == k → Right ()
         _ → refuse (Invalid (MalformedWrite k))
       case mr of
-        Just r → case decodeValue k (encodeValue r) of
+        Just r → case decodeValue palette k (encodeValue palette r) of
           Just r' | r' == r → Right ()
           _ → refuse (Invalid (MalformedWrite k))
         Nothing → Right ()
 
 applyWrites
-  ∷ Edit
+  ∷ Palette
+  → Edit
   → (Maybe Ref, Maybe Ref, Maybe Ref)
   → [(RecordKey, Maybe Record)]
   → P ((Maybe Ref, Maybe Ref, Maybe Ref), Edit)
-applyWrites edit roots0 = go roots0 edit
+applyWrites palette edit roots0 = go roots0 edit
   where
     go roots e [] = Right (roots, e)
     go (rr, rl, rt) e ((key, mrec) : rest) = do
@@ -1074,7 +1075,7 @@ applyWrites edit roots0 = go roots0 edit
             TreeLinks → rl
             _ → rt
       (root', e') ← phase e $ case mrec of
-        Just r → insertKey tree root kb (encodeValue r)
+        Just r → insertKey tree root kb (encodeValue palette r)
         Nothing → deleteKey tree root kb
       let roots' = case tree of
             TreeRuns → (root', rl, rt)
@@ -1384,29 +1385,26 @@ reclaimWith bounds cfg ident roots pins oldest win0 = case reclaimM of
 -- | One lookup of a logical record through a window of the committed or pinned
 -- roots: the record, a confirmed absence, or the page it needs.
 lookupRecord ∷ Window → (TreeId → Maybe PageNo) → RecordKey → Either Stop (Maybe Record)
-lookupRecord win rootFor key
-  | not (storableKey key) = Left Unsupported
-  | otherwise = do
+lookupRecord win rootFor key = do
   let tree = treeOfKey key
   (mv, _) ← runM (lookupKey tree (fmap Disk (rootFor tree)) (encodeKey key)) (newEdit 0 win)
   case mv of
     Nothing → Right Nothing
-    Just v → case decodeValue key v of
+    Just v → case decodeValue (windowPalette win) key v of
       Just r → Right (Just r)
       Nothing → Left (Bad MalformedValue (PageNo 0))
 
 -- | The replacement run of a column with the greatest lower end at or below a level: its two ends and what it does to its
 -- levels.
-floorRun ∷ Window → (TreeId → Maybe PageNo) → Column → Int64 → Either Stop (Maybe (Int64, Int64, Replacement))
+floorRun ∷ Window → (TreeId → Maybe PageNo) → Column → Int64 → Either Stop (Maybe (Int64, Int64, RunValue))
 floorRun win rootFor col z = do
   (r, _) ← runM (floorKey TreeRuns (fmap Disk (rootFor TreeRuns)) (encodeKey (KeyRun col z))) (newEdit 0 win)
   case r of
     Nothing → Right Nothing
     Just (k, v) → case decodeKey TreeRuns k of
-      Just key@(KeyRun c lo) | c == col → case decodeValue key v of
-        Just (RecRun hi) → Right (Just (lo, hi, ReplaceAir))
-        Just (RecMaskRun hi mask) → Right (Just (lo, hi, ReplaceMask mask))
-        _ → Left (Bad MalformedValue (PageNo 0))
+      Just key@(KeyRun c lo) | c == col → case decodeValue (windowPalette win) key v >>= recordRun of
+        Just (hi, run) → Right (Just (lo, hi, run))
+        Nothing → Left (Bad MalformedValue (PageNo 0))
       Just _ → Right Nothing
       Nothing → Left (Bad MalformedKey (PageNo 0))
 
@@ -1416,17 +1414,9 @@ floorRun win rootFor col z = do
 data RangeStart = RangeFrom !RecordKey | RangeAfter !RecordKey | RangeFloor !RecordKey
   deriving stock (Eq, Show)
 
--- | The key a start names.
-startKey ∷ RangeStart → RecordKey
-startKey (RangeFrom k) = k
-startKey (RangeAfter k) = k
-startKey (RangeFloor k) = k
-
 -- | Up to @limit@ records of one tree in key order from a start.
 rangeRecords ∷ Window → (TreeId → Maybe PageNo) → TreeId → RangeStart → Int → Either Stop [(RecordKey, Record)]
-rangeRecords win rootFor tree start limit
-  | not (storableKey (startKey start)) = Left Unsupported
-  | otherwise = do
+rangeRecords win rootFor tree start limit = do
   (strict, from) ← case start of
     RangeFrom k → pure (False, encodeKey k)
     RangeAfter k → pure (True, encodeKey k)
@@ -1438,7 +1428,7 @@ rangeRecords win rootFor tree start limit
   where
     decodeEntry (k, v) = case decodeKey tree k of
       Nothing → Left (Bad MalformedKey (PageNo 0))
-      Just key → case decodeValue key v of
+      Just key → case decodeValue (windowPalette win) key v of
         Nothing → Left (Bad MalformedValue (PageNo 0))
         Just r → Right (key, r)
 
@@ -1453,7 +1443,7 @@ providerFor win rootFor =
         Right Nothing → Absent
         Left _ → Unavailable key
     , fetchFloorRun = \col z → case floorRun win rootFor col z of
-        Right (Just (lo, hi, tag)) → Found (lo, hi, plainRun tag)
+        Right (Just found) → Found found
         Right Nothing → Absent
         Left _ → Unavailable (KeyRun col z)
     }
@@ -1470,7 +1460,7 @@ providerFacts win rootFor =
         Just Nothing → Absent
         Nothing → fetchRecord paged key
     , fetchFloorRun = \col z → case windowReadFloor (col, z) win of
-        Just (Just (lo, hi, tag)) → Found (lo, hi, plainRun tag)
+        Just (Just found) → Found found
         Just Nothing → Absent
         Nothing → fetchFloorRun paged col z
     }
@@ -1487,8 +1477,6 @@ missingPage win rootFor key = case [stop' | Left stop' ← attempts] of
   (Bad err p : _) → Left (BadPage err p)
   (TooTall t : _) → Left (BrokenInvariant t)
   (Invariant t : _) → Left (BrokenInvariant t)
-  -- nothing to fetch: the key is one the format cannot hold, and its callers refuse it before they wait for a page
-  (Unsupported : _) → Right Nothing
   (Over _ : _) → Left CorruptCounters
   -- a read never memoises (only an edit's lookups do): no memo budget is ever passed here
   (MemoOver _ : _) → Left CorruptCounters

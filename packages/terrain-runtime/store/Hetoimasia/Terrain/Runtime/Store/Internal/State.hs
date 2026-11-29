@@ -130,7 +130,7 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.State
   ) where
 
 import Data.Word (Word32, Word64)
-import Hetoimasia.Terrain.Discovery (Authority (..), Header (..), headerBytes, maxBatchUpdates, worstEdgeWrites, worstEditReads, worstEditWrites, worstNarrowReads, worstNarrowWrites)
+import Hetoimasia.Terrain.Discovery (Authority (..), Header (..), headerBytes, maxBatchUpdates, worstEdgeWrites, worstEditReads, worstEditWrites, worstNarrowReads, worstNarrowWrites, worstPlaceReads, worstPlaceWrites)
 import Hetoimasia.Terrain.Residency (ArenaId, Revision (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format
 import Hetoimasia.Terrain.Runtime.Store.Internal.Page (maxPackedPayloadBytes, overlayNodeBytes)
@@ -407,15 +407,17 @@ maxRetireInternals = levels (ceilDiv leaves minChildren)
 workOneProbeBytes ∷ Int → Int → Int
 workOneProbeBytes hr hf = (3 * hr + 3 * hf + 2 + maxSpillPages) * probeBytes
 
--- | The most record writes one explicit edit stages: a removal's 'worstEditWrites' (7) or, in a history that holds narrowed cells,
--- a narrowing's or a removal's 'worstNarrowWrites' (8: a run split in three or two coalesced, two unions and the obligation). The
--- ONE figure every explicit-edit bound below is counted from.
+-- | The most record writes one explicit edit stages: a removal's 'worstEditWrites' (7), in a history that holds narrowed cells a
+-- narrowing's or a removal's 'worstNarrowWrites' (8: a run split in three or two coalesced, two unions and the obligation), or a
+-- certified replacement of two cells, 'worstPlaceWrites' (8: three run records and one obligation for each). The ONE figure every
+-- explicit-edit bound below is counted from.
 maxEditWrites ∷ Int
-maxEditWrites = max worstEditWrites worstNarrowWrites
+maxEditWrites = maximum [worstEditWrites, worstNarrowWrites, worstPlaceWrites]
 
--- | The most records one explicit edit reads: 'worstNarrowReads' (198), which also bounds a removal.
+-- | The most records one explicit edit reads: 'worstNarrowReads' (198), which also bounds a removal and a replacement
+-- ('worstPlaceReads', 196).
 maxEditReads ∷ Int
-maxEditReads = max worstEditReads worstNarrowReads
+maxEditReads = maximum [worstEditReads, worstNarrowReads, worstPlaceReads]
 
 -- | The pages a standalone explicit edit (a removal or a narrowing) holds at once. It cannot shrink (it is atomic): its edit is
 -- held whole. At most 'maxEditWrites' writes (8) each read a path of @hrec@ pages and replace at most as many;

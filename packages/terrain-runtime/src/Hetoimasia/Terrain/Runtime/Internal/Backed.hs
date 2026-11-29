@@ -92,7 +92,7 @@ import Data.Maybe (isJust)
 import qualified Data.Text as Text
 import Data.Word (Word64)
 import Hetoimasia.Terrain.Cell (Column (..), mkZRange)
-import Hetoimasia.Terrain.Changes (ChangeLimits (..), Changes, changeColumnBytes, changesFromReplacements, replacementRunBytes)
+import Hetoimasia.Terrain.Changes (ChangeLimits (..), Changes, changeColumnBytes, changesFromRuns, replacementRunBytes)
 import qualified Hetoimasia.Terrain.Query as Q
 import Hetoimasia.Terrain.Segment (decodedCellBytes, maxSegmentLevels, maxSegmentPayloadBytes)
 import qualified Hetoimasia.Terrain.Connectivity as C
@@ -273,15 +273,18 @@ putStore aid store st =
     , stateClosing = Map.adjust (\c → c {closingStore = store}) aid (stateClosing st)
     }
 
--- | The replacements a gather read, air or a corner mask, as the pure terrain model's changes.
+-- | The runs a gather read, air, a corner mask or an exact cell, as the pure terrain model's changes. A run that only names a void
+-- changes no cell and is left out.
 changesOfRuns ∷ Config → [GatherRun] → Either Text Changes
 changesOfRuns _ runs = do
-  replacements ← traverse replacement runs
+  retained ← traverse retainedRun runs
   -- the read was funded for exactly these runs (its cap held at every step), and coalescing never adds one:
   -- the bound is theirs, not the edit staging's
-  either (Left . Text.pack . show) Right (changesFromReplacements (ChangeLimits (length runs)) replacements)
+  either (Left . Text.pack . show) Right (changesFromRuns (ChangeLimits (length runs)) (concat retained))
   where
-    replacement (column, lo, hi, tag) = either (Left . Text.pack . show) (\r → Right (column, r, tag)) (mkZRange (toInteger lo) (toInteger hi))
+    retainedRun (column, lo, hi, body) = case D.bodyRetained body of
+      Nothing → Right []
+      Just kept → either (Left . Text.pack . show) (\r → Right [(column, r, kept)]) (mkZRange (toInteger lo) (toInteger hi))
 
 -- ---------------------------------------------------------------------------
 -- Pause
@@ -354,11 +357,11 @@ openOrderAllows st aid =
     ]
   where
     openArenaOf = \case
-      OpenReserving a _ _ _ _ _ → Just a
+      OpenReserving a _ _ _ _ _ _ → Just a
       OpenPublishable a _ _ _ _ → Just a
       OpenQueued → Nothing
       OpenCompiling {} → Nothing
-      OpenSubmitting a _ _ _ _ _ → Just a
+      OpenSubmitting a _ _ _ _ _ _ → Just a
       OpenUnwinding {} → Nothing
 
 -- | An open whose file is reserved and whose store is ready, waiting for its publication: what
@@ -493,13 +496,18 @@ stepOpen svc ops rid = do
                   -- what the arena would keep (its connectivity and every structure derived from it) passes
                   -- the per-arena bound of the compile account: the expected source_complexity, naming it
                   atomically (dropOpen svc rid held >> terminate svc rid (Failed (StorageFailed (FaultComplexity "compiled arena (connectivity and member index)" shared (perArenaShared limits)))))
-                else atomically $ do
-                  s ← readSt svc
-                  let aid = ArenaId (stateNextArena s)
-                      ident = StoreIdentity aid (stateNextSource s)
-                  writeTVar (serviceState svc) s {stateNextArena = stateNextArena s + 1, stateNextSource = stateNextSource s + 1}
-                  setPhase task (OpenSubmitting aid ident env shared held WakeNow)
-    OpenSubmitting aid ident env shared held _
+                else do
+                  -- the arena's palette is interned here, before its identity is made, and fully evaluated: the store's pages
+                  -- name an exact cell by its index. A source whose materials do not fit a palette is prepared as that
+                  -- refusal, which the open's arbitration settles; the identity then holds no material.
+                  prepared ← preparePalette svc (openSource task)
+                  atomically $ do
+                    s ← readSt svc
+                    let aid = ArenaId (stateNextArena s)
+                        ident = StoreIdentity aid (stateNextSource s) (either (const emptyPalette) id prepared)
+                    writeTVar (serviceState svc) s {stateNextArena = stateNextArena s + 1, stateNextSource = stateNextSource s + 1}
+                    setPhase task (OpenSubmitting aid ident prepared env shared held WakeNow)
+    OpenSubmitting aid ident prepared env shared held _
       | not alive → atomically (dropOpen svc rid held)
       | otherwise →
           submitOpen (serviceStorage svc) ExplicitWork (OpenSpec (serviceDirectory svc) ident (openStore task)) >>= \case
@@ -509,13 +517,13 @@ stepOpen svc ops rid = do
               HandleRetryLater _ → atomically $ do
                 notePressure svc
                 mark ← pressureMark svc
-                setPhase task (OpenSubmitting aid ident env shared held (WakeOn (pressureChanged svc mark)))
+                setPhase task (OpenSubmitting aid ident prepared env shared held (WakeOn (pressureChanged svc mark)))
               handling → finish held handling
             Right ticket → atomically $ do
               modifySt svc $ \s →
                 s {stateCompiling = if stateCompiling s == Just rid then Nothing else stateCompiling s, stateCompileUse = stateCompileUse s - held + shared}
-              setPhase task (OpenReserving aid ident env shared ticket (WakeOn (awaitTicket (serviceStorage svc) ticket)))
-    OpenReserving aid ident env shared ticket _
+              setPhase task (OpenReserving aid ident prepared env shared ticket (WakeOn (awaitTicket (serviceStorage svc) ticket)))
+    OpenReserving aid ident prepared env shared ticket _
       | not alive → do
           _ ← cancelTicket (serviceStorage svc) ticket
           atomically (setPhase task (OpenUnwinding shared (Just ticket) (WakeOn (awaitTicket (serviceStorage svc) ticket))))
@@ -525,12 +533,10 @@ stepOpen svc ops rid = do
             withOutcome (serviceStorage svc) ticket (\outcome → evaluate $! reactTo OwnerRunning JkOpen outcome) >>= \case
               Just (GotBacking backing _) → do
                 store ← evaluate (initialStore config aid ident (openStore task))
-                -- the arena's palette is interned here, before the open is staged: its commit only installs it
-                palette ← preparePalette svc (openSource task)
                 atomically (setPhase task (OpenPublishable aid env shared backing store))
                 probePoint (serviceProbe svc) (PointPrepared rid)
-                -- the open is staged: the host is told, and its commit installs the arena
-                opsStage ops rid Nothing (Revision (configFirstRevision config)) (StagedOpen palette)
+                -- the open is staged: the host is told, and its commit installs the arena and the palette its store was made for
+                opsStage ops rid Nothing (Revision (configFirstRevision config)) (StagedOpen prepared)
               Just (GotFailure handling _) → finish shared handling
               Just (GotCancelled _) → finish shared (classifyUnaskedCancel OwnerRunning)
               Just (GotMismatch why) → failOpen shared why
@@ -627,6 +633,8 @@ canStartGather cap st adm aid =
 data ReadWhat
   = -- | The columns' runs over their ranges, keeping at most this many (a load: 'maxBound').
     ReadRuns ![(Column, Int64, Int64)] !Int
+  | -- | a surface's window, which also keeps the nearest run below it
+    ReadSurface ![(Column, Int64, Int64)] !Int
   | ReadKnowledge !TileCoord
   | -- | a retry's probe, with the allowance and growth state its preparation read
     ReadPages ![(PageNo, ReadMode)] ![Condition] !CreatorBasis
@@ -651,6 +659,7 @@ startGatherFor svc key aid what = do
   where
     begin arena = case what of
       ReadRuns columns cap → fmap RunsRead <$> startGatherCapped (keptPinLimit cap (length columns)) cap (arenaStore arena) columns
+      ReadSurface columns cap → fmap RunsRead <$> startGatherFloored (keptPinLimit cap (length columns)) cap (arenaStore arena) columns
       ReadKnowledge tile → fmap KnowledgeRead <$> startQuery (arenaStore arena) (\provider → D.queryCell (arenaEnv arena) provider tile)
       ReadPages pages conds basis → Right (arenaStore arena, ProbeRead (startProbe pages) conds basis)
       -- ONE ROOT: the build's pin, and the revisions and the generation its snapshot is labelled with, are
@@ -1184,8 +1193,8 @@ backedInvariants st adm compileBank sn =
     openHeld = \case
       OpenQueued → 0
       OpenCompiling _ n → n
-      OpenSubmitting _ _ _ _ n _ → n
-      OpenReserving _ _ _ n _ _ → n
+      OpenSubmitting _ _ _ _ _ n _ → n
+      OpenReserving _ _ _ _ n _ _ → n
       OpenPublishable _ _ n _ _ → n
       OpenUnwinding n _ _ → n
     wanted = Map.size (stateArenas st) + length [() | (rid, t) ← Map.toList (stateOpens st), isPublishable (openPhase t), live rid]

@@ -69,9 +69,9 @@ import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BC
 import Data.Word (Word32, Word64, Word8)
-import Hetoimasia.Terrain.Discovery (Record (..), RecordKey (..))
+import Hetoimasia.Terrain.Discovery (RecordKey (..), recordRun)
+import Hetoimasia.Terrain.Palette (Palette)
 import Hetoimasia.Terrain.Residency (ArenaId (..))
-import Hetoimasia.Terrain.Shape (cornerMaskValue)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Crc32c (crc32c)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format
 import Hetoimasia.Terrain.Runtime.Store.Internal.Records
@@ -231,7 +231,7 @@ decodePage ident total expected bs
           if level /= 0 || tree /= TreeRetire then Left (BadLevel level) else Right ()
           uncurry List <$> listEntries no count payload
       let page = Page tree level no body
-      validateBody tree total page
+      validateBody (siPalette ident) tree total page
       Right page
   where
     stored = getLe32 bs pageChecksumOffset
@@ -355,11 +355,11 @@ validateSeparator tree k = case tree of
 
 -- | The structure inside a decoded page: ordering and the checks that need only
 -- the page itself.
-validateBody ∷ TreeId → Word64 → Page → Either PageError ()
-validateBody tree total (Page _ _ _ body) = case body of
+validateBody ∷ Palette → TreeId → Word64 → Page → Either PageError ()
+validateBody palette tree total (Page _ _ _ body) = case body of
   Leaf es → do
     increasing (map fst es)
-    mapM_ (uncurry (validateEntry tree total)) es
+    mapM_ (uncurry (validateEntry palette tree total)) es
     adjacent tree es
   Inner es → do
     increasing (map fst es)
@@ -374,12 +374,13 @@ validateBody tree total (Page _ _ _ body) = case body of
     pairs f es = case es of
       (a : b : rest) → f a b >> pairs f (b : rest)
       _ → Right ()
-    -- Runs of one column are disjoint, and two that touch carry different payloads: equal ones are coalesced.
+    -- Runs of one column are disjoint, and two that touch carry different values, the cell payload and the node rule
+    -- together: runs that agree in both are coalesced.
     runOk (ka, va) (kb, vb) = do
       ka' ← maybe (Left MalformedKey) Right (decodeKey TreeRuns ka)
       kb' ← maybe (Left MalformedKey) Right (decodeKey TreeRuns kb)
-      va' ← maybe (Left MalformedValue) Right (decodeValue ka' va)
-      vb' ← maybe (Left MalformedValue) Right (decodeValue kb' vb)
+      va' ← maybe (Left MalformedValue) Right (decodeValue palette ka' va)
+      vb' ← maybe (Left MalformedValue) Right (decodeValue palette kb' vb)
       case (ka', kb') of
         (KeyRun ca _, KeyRun cb lo2)
           | ca == cb
@@ -387,10 +388,7 @@ validateBody tree total (Page _ _ _ body) = case body of
           , Just (_, pb) ← runPayload vb' →
               if lo2 < hi || (lo2 == hi && pa == pb) then Left KeyOrder else Right ()
         _ → Right ()
-    runPayload = \case
-      RecRun hi → Just (hi, Nothing)
-      RecMaskRun hi mask → Just (hi, Just (cornerMaskValue mask))
-      _ → Nothing
+    runPayload = recordRun
     -- Free extents are disjoint and coalesced: a gap separates neighbours.
     freeOk (ka, va) (kb, _) = case (decodeFree total ka va, BS.length kb == 8) of
       (Just (s, l), True) | getBe64 kb 0 <= s + l → Left KeyOrder

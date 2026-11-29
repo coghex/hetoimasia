@@ -33,6 +33,8 @@ module Hetoimasia.Terrain.Internal.Discovery.Records
   , runRecord
   , recordRun
   , plainFloor
+  , runRetained
+  , bodyRetained
   , RecordKey (..)
   , Record (..)
   , Root (..)
@@ -52,7 +54,7 @@ module Hetoimasia.Terrain.Internal.Discovery.Records
 
 import Data.Int (Int64)
 import Data.Word (Word64, Word8)
-import Hetoimasia.Terrain.Changes (Replacement (..))
+import Hetoimasia.Terrain.Changes (Replacement (..), Retained (..))
 import Hetoimasia.Terrain.Coordinate (TileCoord)
 import Hetoimasia.Terrain.Internal.Cell (Cell, Column)
 import Hetoimasia.Terrain.Internal.Connectivity.Index (ComponentKey)
@@ -110,6 +112,19 @@ plainFloor ∷ RunValue → Maybe Replacement
 plainFloor (RunValue BodyAir Nothing) = Just ReplaceAir
 plainFloor (RunValue (BodyMask mask) Nothing) = Just (ReplaceMask mask)
 plainFloor _ = Nothing
+
+-- | What a run does to the cell values of its levels, as the overlay of "Hetoimasia.Terrain.Changes" retains it: air, a mask or
+-- an exact cell. A run that only names the void of a level that reads its source cell changes no cell, so it has none.
+runRetained ∷ RunValue → Maybe Retained
+runRetained = bodyRetained . rvBody
+
+-- | 'runRetained' of a run's body alone.
+bodyRetained ∷ RunBody → Maybe Retained
+bodyRetained body = case body of
+  BodyAir → Just (Tagged ReplaceAir)
+  BodyMask mask → Just (Tagged (ReplaceMask mask))
+  BodyExact cell → Just (Exact cell)
+  BodySource → Nothing
 
 -- | The ordered key of a retained record. Runs of one column are adjacent and
 -- sorted by their lower end, so the run at or below a level is one floor lookup.

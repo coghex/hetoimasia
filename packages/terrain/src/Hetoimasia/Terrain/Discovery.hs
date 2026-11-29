@@ -264,6 +264,8 @@ module Hetoimasia.Terrain.Discovery
   , RunValue (..)
   , plainRun
   , plainFloor
+  , runRetained
+  , bodyRetained
   , runRecord
   , recordRun
   , RecordKey (..)

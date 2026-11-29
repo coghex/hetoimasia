@@ -61,7 +61,7 @@ import qualified Data.Map.Strict as Map
 import qualified Data.Text as Text
 import Data.Word (Word64)
 import Hetoimasia.Terrain.Cell (Column)
-import Hetoimasia.Terrain.Changes (Replacement (..), replacementRunsMeetingLevels)
+import Hetoimasia.Terrain.Changes (replacementRunsMeetingLevels)
 import Hetoimasia.Terrain.Coordinate (RegionCoord, TileCoord)
 import qualified Hetoimasia.Terrain.Discovery as D
 import Hetoimasia.Terrain.Runtime.Backed.Backend (Closing, Handling (..))
@@ -70,8 +70,8 @@ import Hetoimasia.Terrain.Runtime.Backed.Query (QProgress (..), Query, cancelQue
 import Hetoimasia.Terrain.Runtime.Backed.RegionCopy (RegionCopy (..), RegionWork (..), packKnowledge, packTerrain)
 import Hetoimasia.Terrain.Runtime.Backed.Txn (Io)
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Types (BusyReason)
-import Hetoimasia.Terrain.Runtime.Store.Internal.Format (PageNo)
-import Hetoimasia.Terrain.Runtime.Store.Internal.Model (Condition (..), ReaderToken, Store, acquireReader, readerVersion, readerWindow, releaseReader)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Format (PageNo, StoreIdentity (..))
+import Hetoimasia.Terrain.Runtime.Store.Internal.Model (Condition (..), ReaderToken, Store, acquireReader, readerVersion, readerWindow, releaseReader, storeIdentity)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Tree (Window)
 
 -- | A regional build's continuation.
@@ -100,7 +100,7 @@ data Unit
     HaloRuns !RegionCoord ![GatherRun] !Gather
   | -- | A region's knowledge: its packed terrain, its plan, the tiles still to evaluate, the answers so
     -- far (newest first) and the evaluation in progress or the window the next one starts from.
-    Evaluate !RegionCoord !ShortByteString !Int !Int !D.KnowledgePlan ![TileCoord] ![D.CellKnowledge] !Step
+    Evaluate !RegionCoord !(Maybe ShortByteString) !Int !Int !D.KnowledgePlan ![TileCoord] ![D.CellKnowledge] !Step
 
 -- | Where a region's evaluation is: between two evaluations (holding the window the next starts from), or
 -- in one (whose query owns the window).
@@ -208,15 +208,15 @@ stepOnce io closing store b = case bUnit b of
       GMore → pure (b {bUnit = HaloRuns region own g'}, BMore)
       GBlocked wait → pure (b {bUnit = HaloRuns region own g'}, BBlocked wait)
       GDone halo →
-        let plan = D.planRegionKnowledge (bEnv b) region (runsByColumn (own <> halo))
+        let plan = D.planRegionKnowledgeOf (bEnv b) region (runsByColumn (own <> halo))
             columns = 256 + length (D.regionHaloColumns region)
-            terrain = packTerrain region own
+            terrain = packTerrain palette region own
          in terrain `seq`
               pure
                 ( b {bUnit = Evaluate region terrain columns (length own + length halo) plan (D.planTiles plan) [] (Idle (gatherWindow g'))}
                 , BMore
                 )
-      GFailed handling → failed handling (gatherFetching g) (gatherWindow g') (RegionCopy (Just (packTerrain region own)) Nothing (RegionWork (256 + length (D.regionHaloColumns region)) (length own) 0 0 0 0)) region (\w → HaloRuns region own (haloGather w region))
+      GFailed handling → failed handling (gatherFetching g) (gatherWindow g') (RegionCopy (packTerrain palette region own) Nothing (RegionWork (256 + length (D.regionHaloColumns region)) (length own) 0 0 0 0)) region (\w → HaloRuns region own (haloGather w region))
       GDrained → pure (b {bUnit = Between}, BDrained)
   Evaluate region terrain columns runs plan tiles answers step → case step of
     Idle window → case tiles of
@@ -225,7 +225,7 @@ stepOnce io closing store b = case bUnit b of
         -- THE REGION'S END: its copy is evaluated in full before it is kept, and the window, the plan and
         -- the answers are dropped with the unit
         Just rk → do
-          copy ← evaluate (settledCopy (RegionCopy (Just terrain) (Just (packKnowledge rk)) (workOf columns runs plan)))
+          copy ← evaluate (settledCopy (RegionCopy terrain (Just (packKnowledge rk)) (workOf columns runs plan)))
           pure (b {bUnit = Between, bDone = (region, copy) : bDone b}, BMore)
       tile : _ → pure (b {bUnit = Evaluate region terrain columns runs plan tiles answers (Running (evaluation window tile))}, BMore)
     Running q → do
@@ -237,9 +237,10 @@ stepOnce io closing store b = case bUnit b of
         QDone known → pure (b {bUnit = Evaluate region terrain columns runs plan (drop 1 tiles) (known : answers) (Idle (queryWindow q'))}, BMore)
         QFailed handling →
           let restart w = continue (maybe (Idle w) (Running . evaluation w) (take1 tiles))
-           in failed handling (queryFetching q) (queryWindow q') (RegionCopy (Just terrain) Nothing (workOf columns runs plan)) region restart
+           in failed handling (queryFetching q) (queryWindow q') (RegionCopy terrain Nothing (workOf columns runs plan)) region restart
         QDrained → pure (b {bUnit = Between}, BDrained)
   where
+    palette = siPalette (storeIdentity store)
     -- what a read of these columns can keep: the runs the region's levels and one beyond each end hold
     keep columns = columns * replacementRunsMeetingLevels (34 ∷ Int)
     haloGather window region = let cols = ranged region (D.regionHaloColumns region) in gatherOnPin (bPin b) (bToken b) (bVersion b) window (bRefused b) (keep (length cols)) cols
@@ -297,6 +298,6 @@ ownGatherOf b window region =
       cols = [(c, lo, hi) | c ← D.regionColumns region]
    in gatherOnPin (bPin b) (bToken b) (bVersion b) window (bRefused b) (length cols * replacementRunsMeetingLevels (34 ∷ Int)) cols
 
--- | The runs of each column, air or mask, for a plan.
-runsByColumn ∷ [GatherRun] → Map Column [(Int64, Int64, Replacement)]
-runsByColumn runs = Map.map reverse (Map.fromListWith (<>) [(c, [(lo, hi, tag)]) | (c, lo, hi, tag) ← runs])
+-- | The runs of each column, of every kind, for a plan.
+runsByColumn ∷ [GatherRun] → Map Column [(Int64, Int64, D.RunValue)]
+runsByColumn runs = Map.map reverse (Map.fromListWith (<>) [(c, [(lo, hi, D.RunValue body Nothing)]) | (c, lo, hi, body) ← runs])
