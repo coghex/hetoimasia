@@ -812,6 +812,11 @@ reviewSpec = describe "states a review reached" $ do
         classNode = case [n | (_, RecMember _ n) ← records] of n : _ → n; [] → ClassNode 0
         rs = Map.toList (Map.fromList ((KeyMember (columnOf 4 2) 0 0, RecMember 1 classNode) : records))
     retainedFromRecords (h {hBytes = sum [entryBytes k r | (k, r) ← rs]}) rs `shouldSatisfy` either (const True) (const False)
+  it "reports the reads and the peak scratch of the step that finishes a replacement" $ do
+    let w = sealedRow
+        (_, cand) = exchange w fresh [((4, 2, 0), stone)]
+        report = candidateReport cand
+    (reportReads report > 0, reportAttemptedReads report >= reportReads report, reportScratchBytes report > 0) `shouldBe` (True, True, True)
   it "keeps a level known after the opening that made it known is sealed, and when the end of its mask run is filled" $ do
     let w = rock
         steps = [Narrow (4, 1, z) (maskOf 11) | z ← [0, 1, 2]] <> [Remove (5, 1, 2), Swap [((5, 1, 2), stone)], Swap [((4, 1, 0), stone)]]

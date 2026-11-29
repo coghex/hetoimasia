@@ -453,6 +453,10 @@ stopWith x = M (\_ _ s → Left (failure x s))
 failure ∷ Stop → S → Failure
 failure x s = Failure x (sReads s) (sPeak s) (readSetOf s) (answersOf s)
 
+-- | The reads and the peak scratch of the step so far, which a finishing step reports with those of its earlier steps.
+stepStats ∷ M (Int, Int)
+stepStats = M (\_ _ s → Right ((sReads s, sPeak s), s))
+
 corrupt ∷ Integrity → M a
 corrupt = stopWith . StopCorrupt
 
@@ -2182,7 +2186,21 @@ advance env prep = case prPhase prep of
       case next' of
         Right cur' → continueWith prep {prAssemble = Just cur'}
         Left (Left refusal) → pure (Left (Left refusal))
-        Left (Right candidate) → finishWith (PreparedStaged candidate)
+        Left (Right candidate) → do
+          -- the finishing step's own reads and peak scratch join those of the steps before it
+          (stepReads, stepPeak) ← stepStats
+          let r = cReport candidate
+          finishWith
+            ( PreparedStaged
+                candidate
+                  { cReport =
+                      r
+                        { reportReads = reportReads r + stepReads
+                        , reportAttemptedReads = reportAttemptedReads r + stepReads
+                        , reportScratchBytes = max (reportScratchBytes r) stepPeak
+                        }
+                  }
+            )
   where
     isMembership k = case k of
       KeyMember _ _ _ → True
