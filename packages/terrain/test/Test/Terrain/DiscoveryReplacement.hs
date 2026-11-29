@@ -767,7 +767,7 @@ reviewSpec = describe "states a review reached" $ do
   it "restores a cell between three filled neighbours as an unknown void of its own" $ do
     let (ret, hist) = play openRow [Swap [((3, 2, 0), stone)], Swap [((5, 2, 0), stone)], Swap [((4, 2, 0), stone)], Remove (4, 2, 0)]
     voidAt openRow ret (4, 2, 0) `shouldBe` VoidUnknown
-    spaceMismatches openRow ret hist `shouldBe` []
+    mismatches openRow ret hist `shouldBe` []
     pendingObligations (retainedHeader ret) `shouldBe` 0
     replays ret
   it "keeps a pending inspection and an unknown void when only the material of a narrowed cell changes" $ do
@@ -870,6 +870,21 @@ reviewSpec = describe "states a review reached" $ do
           other → error (show other)
     scratch big {allowReads = 1, allowWrites = 1} `shouldSatisfy` (> 0)
     scratch big {allowReads = 1, allowWrites = 1} `shouldSatisfy` (>= scratch big)
+  it "makes a mask-11 void over a sealed known mask-14 cavity a new unknown space, not a survivor of the cavity" $ do
+    let w = world (caveRow 2 0 1 3 <> [PatchSpec 1 2 1 4 shaft, PatchSpec 4 2 0 1 (SpecCorner "stone" 14)])
+        (ret, hist) = play w [Swap [((3, 2, 0), stone)], Swap [((4, 2, 0), cornerOf stone 11)]]
+    voidAt w (fst (play w [Swap [((3, 2, 0), stone)]])) (4, 2, 0) `shouldBe` VoidKnown
+    mismatches w ret hist `shouldBe` []
+    voidAt w ret (4, 2, 0) `shouldBe` VoidUnknown
+    replays ret
+  it "lists the void of a restored one-cell source cavity as a part of its component" $ do
+    let edge = bareWorld (SourceSpec ["stone"] [LayerSpec Nothing Nothing "stone" 0] [PatchSpec 0 0 (topEnd - 1) topEnd shaft])
+        key = maybe (error "no component") id (keyAt (compiled (sceneSpec (wScene edge))) (0, 0, topEnd - 1))
+        (ret, hist) = play edge [Swap [((0, 0, topEnd - 1), stone)], Remove (0, 0, topEnd - 1)]
+    voidAt edge ret (0, 0, topEnd - 1) `shouldBe` VoidKnown
+    observedValue (queryComponentKnown (wEnv edge) (retainedProvider ret) key) `shouldBe` Right True
+    fmap length (observedValue (queryComponentParts (wEnv edge) (retainedProvider ret) key)) `shouldBe` Right 1
+    mismatches edge ret hist `shouldBe` []
   it "keeps a level known after the opening that made it known is sealed, and when the end of its mask run is filled" $ do
     let w = rock
         steps = [Narrow (4, 1, z) (maskOf 11) | z ← [0, 1, 2]] <> [Remove (5, 1, 2), Swap [((5, 1, 2), stone)], Swap [((4, 1, 0), stone)]]

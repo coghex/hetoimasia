@@ -139,6 +139,10 @@ import Hetoimasia.Terrain.Internal.Connectivity.Index
   , Stats (..)
   , VoidLookup (..)
   , componentBoundaryPage
+  , componentRangesRetained
+  , rangeXHi
+  , rangeYHi
+  , rangeZHi
   , memberIndex
   , isExterior
   , lookupVoid
@@ -715,6 +719,21 @@ pieceOf key (TileCoord x y z) idx = do
         _ → Nothing
     _ → pure Nothing
 
+-- | Whether a component's grid cuts a tile as a cell of its own: a cut at the cell's lower faces, and its upper faces a cut or the end
+-- of a box of the component (the grid keeps its cuts by their lower coordinate).
+gridCellOf ∷ Env → ComponentKey → TileCoord → M Bool
+gridCellOf env key (TileCoord x y z) = do
+  lower ← and <$> mapM present [(0, axisValue x), (1, axisValue y), (2, axisValue z)]
+  if not lower
+    then pure False
+    else and <$> mapM upper [(0, axisValue x + 1, rangeXHi), (1, axisValue y + 1, rangeYHi), (2, axisValue z + 1, rangeZHi)]
+  where
+    present (a, c) = isJust <$> getRec (KeyCut key a c)
+    boxes = maybe [] (map fst) (componentRangesRetained (envConn env) key)
+    upper (a, c, hiOf) = do
+      cut ← present (a, c)
+      pure (cut || any (\r → toInteger (hiOf r) == toInteger c) boxes)
+
 -- | The node a class names at a tile: an ordinary class is its own node, and a family class (whose instances are classes of their own)
 -- names the instance that holds the tile, by its coordinates on the axes of the family.
 resolveFamily ∷ TileCoord → Node → M Node
@@ -1101,9 +1120,18 @@ stageEdit work decide env hdr prov allow tile@(TileCoord ax ay az) =
           live ← askLive
           let finalOpens = final == Air || not (null (cellComponents (cellOpenings final)))
               heldVoidBefore = effective == Air || not (null (cellComponents (cellOpenings effective)))
-              -- a void made again where a rebuild left rock is a void no rebuilt piece names: the cell is kept as a run of its own,
-              -- with the class and the membership a run has, instead of reading as the source component's void
-              keepAsRun = live && finalOpens && not heldVoidBefore
+              restoredBlock = live && finalOpens && not heldVoidBefore && (case retainFinal source final of ChR.Set _ → False; _ → True)
+          -- a source cell made open again where a rebuild left rock is a cell of its component's grid when the grid cuts it as a cell of
+          -- its own: its void is then a piece of that component, which the whole-component readers find
+          gridKey ←
+            if restoredBlock
+              then case lookupVoid (envConn env) tile 0 of
+                InComponent key → (\ok → if ok then Just key else Nothing) <$> gridCellOf env key tile
+                _ → pure Nothing
+              else pure Nothing
+          let -- otherwise it is kept as a run of its own, with the class and the membership a run has, instead of reading as the
+              -- source component's void
+              keepAsRun = restoredBlock && isNothing gridKey
               payload = case retainFinal source final of
                 ChR.Set (Ch.Tagged tag) → Just (RunTag tag)
                 ChR.Set (Ch.Exact exact) → Just (RunExact exact)
@@ -1153,7 +1181,7 @@ stageEdit work decide env hdr prov allow tile@(TileCoord ax ay az) =
               then case lookupVoid (envConn env) tile 0 of
                 InComponent key → do
                   piece ← if live then pieceOf key tile 0 else pure Nothing
-                  maybe (pure (SrcNode key)) (resolveFamily tile) piece
+                  maybe (pure (if isJust gridKey then defaultTarget else SrcNode key)) (resolveFamily tile) piece
                 _ → pure defaultTarget
               else pure defaultTarget
           -- An air run that lost its key joins the run that takes its place.
@@ -1208,7 +1236,7 @@ stageEdit work decide env hdr prov allow tile@(TileCoord ax ay az) =
           -- In a history that holds a replacement a void made again where one was closed is a class of its own, never the
           -- position's name: a void that joined nothing is given a fresh identity and the membership that finds it.
           isolated ←
-            if live && hasVoid && not restored
+            if live && hasVoid && (not restored || isJust gridKey)
               then (\(root, ro) → root == target && rootSize ro == 1) <$> findRoot target
               else pure False
           fresh1 ← case (isolated, allocateClasses hdr 1) of
@@ -1220,7 +1248,9 @@ stageEdit work decide env hdr prov allow tile@(TileCoord ax ay az) =
               let classNode = ClassNode (maybe 0 fst fresh1)
                   (mlo, mhi) = if isAir then head' [(lo, hi) | (lo, hi, _) ← news, lo <= z, z < hi] (z, z + 1) else (z, z + 1)
               putRec (KeyLink classNode) (RecRoot (Root 1 False))
-              putRec (KeyMember col 0 mlo) (RecMember mhi classNode)
+              case gridKey of
+                Just key → putRec (KeyPiece key (axisValue az) (axisValue ay) (axisValue ax) 0) (RecPiece classNode)
+                Nothing → putRec (KeyMember col 0 mlo) (RecMember mhi classNode)
             else pure ()
           let flips = concatMap fst (merged <> held)
               joins = sum (map snd (merged <> held))

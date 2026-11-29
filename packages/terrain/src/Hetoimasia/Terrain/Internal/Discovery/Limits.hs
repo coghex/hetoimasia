@@ -114,9 +114,10 @@ liveNodeReads ∷ Int
 liveNodeReads = 5
 
 -- | What an edit reads more in a history that holds a replacement: the classes of the runs it joins (at most three), of the cell's
--- own old void and, for a void it makes, whether it joined anything, and the piece of cells it splits.
+-- own old void and, for a void it makes, whether it joined anything, the piece of cells it splits and the six cuts that say whether
+-- a restored source cell is a cell of its component's grid.
 liveEditReads ∷ Int
-liveEditReads = 3 + liveNodeReads + 1 + findReadsBound
+liveEditReads = 3 + liveNodeReads + 1 + 6 + findReadsBound
 
 -- | What an edit writes more there: the two pieces of a member record it splits and the class and membership of a void it makes
 -- where none was.

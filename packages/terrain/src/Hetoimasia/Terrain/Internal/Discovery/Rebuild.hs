@@ -34,6 +34,7 @@ module Hetoimasia.Terrain.Internal.Discovery.Rebuild
   , contentVoidCount
   , topPieces
   , overlapArea
+  , voidsOverlap
   , areaOf
   , heightGain
 
@@ -184,17 +185,34 @@ heightGain old oldKnown final = any lower centroids
       Right (Just h) → Just h
       Right Nothing → Just 0
       Left _ → Nothing
-    centroids =
-      [ ((cx + ax + bx) / 3, (cy + ay + by) / 3)
-      | i ← [0, 1 ∷ Integer]
-      , j ← [0, 1 ∷ Integer]
-      , let x0 = fromIntegral i / 2
-            y0 = fromIntegral j / 2
-            cx = x0 + 1 / 4
-            cy = y0 + 1 / 4
-            corners = [(x0, y0), (x0 + 1 / 2, y0), (x0 + 1 / 2, y0 + 1 / 2), (x0, y0 + 1 / 2)]
-      , ((ax, ay), (bx, by)) ← zip corners (drop 1 corners <> take 1 corners)
-      ]
+    centroids = footprintCentroids
+
+-- | The centroids of the sixteen triangles the two diagonals of every quarter of a footprint cut.
+footprintCentroids ∷ [(Rational, Rational)]
+footprintCentroids =
+  [ ((cx + ax + bx) / 3, (cy + ay + by) / 3)
+  | i ← [0, 1 ∷ Integer]
+  , j ← [0, 1 ∷ Integer]
+  , let x0 = fromIntegral i / 2
+        y0 = fromIntegral j / 2
+        cx = x0 + 1 / 4
+        cy = y0 + 1 / 4
+        corners = [(x0, y0), (x0 + 1 / 2, y0), (x0 + 1 / 2, y0 + 1 / 2), (x0, y0 + 1 / 2)]
+  , ((ax, ay), (bx, by)) ← zip corners (drop 1 corners <> take 1 corners)
+  ]
+
+-- | Whether the voids of two cells share positive volume: each is the space above a surface, so they share some where both surfaces
+-- are below the top of the cell over a positive area.
+voidsOverlap ∷ Maybe ShapeKey → Maybe ShapeKey → Bool
+voidsOverlap a b = any both footprintCentroids
+  where
+    height key x y = case surfaceHeight key x y of
+      Right (Just h) → Just h
+      Right Nothing → Just 0
+      Left _ → Nothing
+    both (x, y) = case (height a x y, height b x y) of
+      (Just ha, Just hb) → max ha hb < 1
+      _ → False
 
 -- | The area two regions share: each a union of convex pieces, clipped piece by piece.
 overlapArea ∷ [[(Rational, Rational)]] → [[(Rational, Rational)]] → Rational
@@ -664,8 +682,11 @@ solveFinalW pc source conn old ov domainSrc oldRuns oldCuts changed = do
     underSource c _ =
       let (x, y, z) = gcLo c
        in case tileAt x y z of
-            Just t → [MemberPiece key (x, y, z) j | j ← [0 .. length (cellComponents (contentOpenings (ContentSource (cellAt source emptyChanges t)))) - 1], InComponent key ← [lookupVoid conn t j], Set.member (key, pc key t j) domainSrc]
-            Nothing → []
+            Just t
+              -- only the volume the final cell leaves open of the source's void survives: a void that shares none is a new space
+              | voidsOverlap (cellShapeKey (cellAt source emptyChanges t)) (cellShapeKey (contentCell (contentAt source ov t))) →
+                  [MemberPiece key (x, y, z) j | j ← [0 .. length (cellComponents (contentOpenings (ContentSource (cellAt source emptyChanges t)))) - 1], InComponent key ← [lookupVoid conn t j], Set.member (key, pc key t j) domainSrc]
+            _ → []
     -- the classes in the order of their lowest cell: a unit each
     orderClass acc (root, a) = Map.insert (caKey a) (root, a) acc
     -- one class, its members coalesced: a unit for each
