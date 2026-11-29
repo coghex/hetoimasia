@@ -474,6 +474,10 @@ boundedSpec = describe "a cut through space of huge extent" $ do
       closed depth = exchanged (longShaft depth) fresh [((2, 2, negate (depth `div` 2)), stone)]
   it "is charged the same whatever the extent" $ do
     reads' 1000000000000 `shouldBe` reads' 1000
+    let figures depth = case exchangeOn (longShaft depth) fresh [((2, 2, negate (depth `div` 2)), stone)] of
+          Right (ExchangeStaged c) → (reportWrites (candidateReport c), reportUpdates (candidateReport c), length (candidateWrites c))
+          other → error (show other)
+    figures 1000000000000 `shouldBe` figures 1000
   it "gives the part under the joined end the knowledge of the end and the rest none" $ do
     let w = longShaft 1000000000000
         done = drain w (removeAt w (closed 1000000000000) (2, 3, -3))
@@ -563,6 +567,14 @@ stepsSpec = describe "private steps" $ do
   it "complete to the same candidate whatever the size of a step" $ do
     candidateWrites (candidateOf small) `shouldBe` candidateWrites (candidateOf big)
     candidateNext (candidateOf small) `shouldBe` candidateNext (candidateOf big)
+  it "complete a many-piece cut to the same candidate whatever the size of a step" $ do
+    let r = rampWorld
+        pair = [(mustTile 3 2 5, stone), (mustTile 3 2 9, stone)]
+        run allow = case stageReplacement (wEnv r) (retainedHeader fresh) (retainedProvider fresh) allow pair of
+          Right (ExchangeStaged c) → c
+          other → error (show other)
+    candidateWrites (run small) `shouldBe` candidateWrites (run big)
+    candidateNext (run small) `shouldBe` candidateNext (run big)
   it "report the figures an unfundable first primitive needed, and stage nothing" $ do
     case stageReplacement (wEnv w) (retainedHeader fresh) (retainedProvider fresh) big {allowReads = 0} entries of
       Left (CapacityBlocked CapacityReads needed available) → (needed > 0, available) `shouldBe` (True, 0)
