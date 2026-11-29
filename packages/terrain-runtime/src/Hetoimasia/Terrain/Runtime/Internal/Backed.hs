@@ -140,7 +140,7 @@ import Hetoimasia.Terrain.Runtime.Storage.Internal.Types (IoFailure (..), IoOp (
 import qualified Hetoimasia.Terrain.Runtime.Store.Internal.Admission as A
 import Hetoimasia.Terrain.Runtime.Store.Internal.Admission (Admission)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format (PageNo, StoreIdentity (..))
-import Hetoimasia.Terrain.Runtime.Store.Internal.Model (ActiveView (..), Condition (..), GrowthProposal, Store, activeView, storeConfig, TxnId, conditions, oldestPin, pauseFor, storeFromRoots, storeHeader, storeRoots, storeVersion)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Model (ActiveView (..), Condition (..), GrowthProposal, Store, activeView, storeConfig, TxnId, conditions, maxRangeRecords, oldestPin, pauseFor, storeFromRoots, storeHeader, storeRoots, storeVersion)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan (Plan, RamCharge (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Protocol (discoveryPlanner, maintenancePlanner, narrowingPlanner, removalPlanner)
 import Hetoimasia.Terrain.Runtime.Store.Internal.State (Roots (..), StoreConfig, emptyRoots, maxReaders, readStepPages, windowPageBytes)
@@ -668,9 +668,26 @@ keptPinLimit cap columns
   | cap == maxBound = gatherPinLimit
   | otherwise = (fromIntegral A.readerPinnedCacheBytes - keptRunsBytes cap columns) `div` windowPageBytes
 
--- | The bytes @cap@ runs of @columns@ columns hold, at most.
+-- | The bytes @cap@ runs of @columns@ columns hold, at most, as a gather keeps them (one rule, for the pin limit and the query limits alike): the 24 bytes of
+-- each run and the 48 of each column, the chunks the runs are held in (one for each batch of at most 'maxRangeRecords' records and each column opens one more:
+-- a list cell and an array header, 'keptChunkBytes', each) and the one batch being packed.
 keptRunsBytes ∷ Int → Int → Int
-keptRunsBytes cap columns = cap * replacementRunBytes + columns * changeColumnBytes
+keptRunsBytes cap columns = fromInteger (keptRunsBytesI (toInteger cap) (toInteger columns))
+
+-- | 'keptRunsBytes' in 'Integer': the public range limit is never multiplied in a fixed width.
+keptRunsBytesI ∷ Integer → Integer → Integer
+keptRunsBytesI cap columns =
+  cap * toInteger replacementRunBytes
+    + columns * toInteger changeColumnBytes
+    + (ceilDiv cap batch + columns) * keptChunkBytes
+    + batch * toInteger replacementRunBytes
+  where
+    batch = toInteger maxRangeRecords
+    ceilDiv a d = (a + d - 1) `div` d
+
+-- | A chunk of packed runs: its cell in the column's list (24 bytes) and its array's header and size (24).
+keptChunkBytes ∷ Integer
+keptChunkBytes = 48
 
 -- | The query limits leave every read kind the pages one read step needs beside what it keeps: the
 -- worst kind (a column query, or a surface's window, over the range limit: 'rangeKeep' of it, and for a surface the nearest run below
@@ -682,7 +699,7 @@ queryKeepChecked config
   where
     -- in 'Integer': the public range limit is never multiplied in a fixed width, and the load's
     -- unbounded cap is not this check's
-    kept = (max 0 (toInteger (Q.limitRangeLevels (configQueryLimits config))) + 1) * toInteger replacementRunBytes + toInteger changeColumnBytes
+    kept = keptRunsBytesI (max 0 (toInteger (Q.limitRangeLevels (configQueryLimits config))) + 1) 1
     allowed = toInteger A.readerPinnedCacheBytes - toInteger readStepPages * toInteger windowPageBytes
 
 -- | One step of a pinned read. When it ends, its pin and credit are released in the transaction

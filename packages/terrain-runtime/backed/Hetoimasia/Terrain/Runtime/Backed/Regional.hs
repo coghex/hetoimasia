@@ -54,12 +54,10 @@ module Hetoimasia.Terrain.Runtime.Backed.Regional
 
 import Control.Concurrent.STM (STM)
 import Control.Exception (evaluate)
-import Data.ByteString.Short (ShortByteString)
 import Data.Int (Int64)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import qualified Data.Text as Text
-import qualified Data.ByteString.Short as SBS
 import Data.Word (Word64)
 import Hetoimasia.Terrain.Cell (Column)
 import Hetoimasia.Terrain.Changes (replacementRunsMeetingLevels)
@@ -68,7 +66,7 @@ import qualified Hetoimasia.Terrain.Discovery as D
 import Hetoimasia.Terrain.Runtime.Backed.Backend (Closing, Handling (..))
 import Hetoimasia.Terrain.Runtime.Backed.Gather (GProgress (..), Gather, GatherRefusal (..), GatherRun, cancelGather, gatherFetching, gatherOnPin, gatherPinLimit, gatherWindow, stepGather)
 import Hetoimasia.Terrain.Runtime.Backed.Query (QProgress (..), Query, cancelQuery, queryFetching, queryOnPin, queryWindow, stepQuery)
-import Hetoimasia.Terrain.Runtime.Backed.RegionCopy (RegionCopy (..), RegionWork (..), packKnowledge, packTerrain)
+import Hetoimasia.Terrain.Runtime.Backed.RegionCopy (PackedTerrain, RegionCopy (..), RegionWork (..), packKnowledge, packedTerrain, terrainBytes)
 import Hetoimasia.Terrain.Runtime.Backed.Txn (Io)
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Types (BusyReason)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format (PageNo, StoreIdentity (..))
@@ -101,7 +99,7 @@ data Unit
     HaloRuns !RegionCoord ![GatherRun] !Gather
   | -- | A region's knowledge: its packed terrain, its plan, the tiles still to evaluate, the answers so
     -- far (newest first) and the evaluation in progress or the window the next one starts from.
-    Evaluate !RegionCoord !(Maybe ShortByteString) !Int !Int !D.KnowledgePlan ![TileCoord] ![D.CellKnowledge] !Step
+    Evaluate !RegionCoord !PackedTerrain !Int !Int !D.KnowledgePlan ![TileCoord] ![D.CellKnowledge] !Step
 
 -- | Where a region's evaluation is: between two evaluations (holding the window the next starts from), or
 -- in one (whose query owns the window).
@@ -211,15 +209,14 @@ stepOnce io closing store b = case bUnit b of
       GDone halo →
         let plan = D.planRegionKnowledgeOf (bEnv b) region (runsByColumn (own <> halo))
             columns = 256 + length (D.regionHaloColumns region)
-            terrain = packTerrain palette region own
-         -- the packed bytes are forced, not only the Just that holds them: the state that waits on the knowledge reads keeps the bytes and none of the
-         -- encoding lists behind them
-         in maybe () (\bytes → SBS.length bytes `seq` ()) terrain `seq`
+            terrain = packedTerrain palette region own
+         -- the terrain is strict by type ('PackedTerrain'): the state that waits on the knowledge reads keeps the bytes and nothing behind them
+         in terrain `seq`
               pure
                 ( b {bUnit = Evaluate region terrain columns (length own + length halo) plan (D.planTiles plan) [] (Idle (gatherWindow g'))}
                 , BMore
                 )
-      GFailed handling → failed handling (gatherFetching g) (gatherWindow g') (RegionCopy (packTerrain palette region own) Nothing (RegionWork (256 + length (D.regionHaloColumns region)) (length own) 0 0 0 0)) region (\w → HaloRuns region own (haloGather w region))
+      GFailed handling → failed handling (gatherFetching g) (gatherWindow g') (RegionCopy (terrainBytes (packedTerrain palette region own)) Nothing (RegionWork (256 + length (D.regionHaloColumns region)) (length own) 0 0 0 0)) region (\w → HaloRuns region own (haloGather w region))
       GDrained → pure (b {bUnit = Between}, BDrained)
   Evaluate region terrain columns runs plan tiles answers step → case step of
     Idle window → case tiles of
@@ -228,7 +225,7 @@ stepOnce io closing store b = case bUnit b of
         -- THE REGION'S END: its copy is evaluated in full before it is kept, and the window, the plan and
         -- the answers are dropped with the unit
         Just rk → do
-          copy ← evaluate (settledCopy (RegionCopy terrain (Just (packKnowledge rk)) (workOf columns runs plan)))
+          copy ← evaluate (settledCopy (RegionCopy (terrainBytes terrain) (Just (packKnowledge rk)) (workOf columns runs plan)))
           pure (b {bUnit = Between, bDone = (region, copy) : bDone b}, BMore)
       tile : _ → pure (b {bUnit = Evaluate region terrain columns runs plan tiles answers (Running (evaluation window tile))}, BMore)
     Running q → do
@@ -240,7 +237,7 @@ stepOnce io closing store b = case bUnit b of
         QDone known → pure (b {bUnit = Evaluate region terrain columns runs plan (drop 1 tiles) (known : answers) (Idle (queryWindow q'))}, BMore)
         QFailed handling →
           let restart w = continue (maybe (Idle w) (Running . evaluation w) (take1 tiles))
-           in failed handling (queryFetching q) (queryWindow q') (RegionCopy terrain Nothing (workOf columns runs plan)) region restart
+           in failed handling (queryFetching q) (queryWindow q') (RegionCopy (terrainBytes terrain) Nothing (workOf columns runs plan)) region restart
         QDrained → pure (b {bUnit = Between}, BDrained)
   where
     palette = siPalette (storeIdentity store)

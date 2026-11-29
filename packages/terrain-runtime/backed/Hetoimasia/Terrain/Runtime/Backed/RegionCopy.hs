@@ -54,6 +54,9 @@ module Hetoimasia.Terrain.Runtime.Backed.RegionCopy
 
     -- * Packing
   , packTerrain
+  , PackedTerrain (..)
+  , packedTerrain
+  , terrainBytes
   , unpackTerrain
   , terrainRunBytes
   , gatheredRunBytes
@@ -238,6 +241,22 @@ packTerrain palette region runs = do
       Exact cell → case packCell palette cell of
         Right packed | cell /= Air → let w = packedBits packed in Just [exactTag, fromIntegral (w `shiftR` 16), fromIntegral (w `shiftR` 8), fromIntegral w]
         _ → Nothing
+
+-- | A region's terrain part as a build holds it between its reads: strict by type. 'TerrainPacked' holds the bytes as a strict field, so a value of
+-- this type exists only with its bytes evaluated, and no encoding list or suspended computation hangs behind it.
+data PackedTerrain = TerrainUnavailable | TerrainPacked !ShortByteString
+
+-- | 'packTerrain' as the strict type: the bytes are evaluated when the constructor is.
+packedTerrain ∷ Palette → RegionCoord → [GatherRun] → PackedTerrain
+packedTerrain palette region runs = case packTerrain palette region runs of
+  Nothing → TerrainUnavailable
+  Just bytes → TerrainPacked bytes
+
+-- | The part a copy holds.
+terrainBytes ∷ PackedTerrain → Maybe ShortByteString
+terrainBytes = \case
+  TerrainUnavailable → Nothing
+  TerrainPacked bytes → Just bytes
 
 -- | The tag byte of an exact run in a packed terrain part: past every mask.
 exactTag ∷ Word8

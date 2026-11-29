@@ -77,12 +77,8 @@ surfaceCursorAt revision = \case
 -- | The runs a gather read, air, a corner mask or an exact cell, as the pure terrain model's changes. A run that only names a void changes
 -- no cell and is left out.
 changesOfGathered ∷ [GatherRun] → Either Text Changes
-changesOfGathered runs = do
-  retained ← traverse retainedRun runs
-  -- the read was funded for exactly these runs (its cap held at every step), and coalescing never adds one:
-  -- the bound is theirs, not the edit staging's
-  either (Left . Text.pack . show) Right (changesFromRuns (ChangeLimits (length runs)) (concat retained))
+changesOfGathered runs = either (Left . Text.pack . show) Right (changesFromRuns (ChangeLimits maxBound) kept)
   where
-    retainedRun (column, lo, hi, body) = case bodyRetained body of
-      Nothing → Right []
-      Just kept → either (Left . Text.pack . show) (\r → Right [(column, r, kept)]) (mkZRange (toInteger lo) (toInteger hi))
+    -- one pass over the runs, as they are decoded: no length and no second walk. The count was held to the gather's cap at every step it kept runs (a gather
+    -- that would keep more fails), and coalescing never adds a run, so the limit here would only repeat it.
+    kept = [(column, range, run) | (column, lo, hi, body) ← runs, Just run ← [bodyRetained body], let range = either (error . show) id (mkZRange (toInteger lo) (toInteger hi))]
