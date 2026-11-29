@@ -35,6 +35,10 @@ import Test.Hspec
 import Test.Support.Bounded (bounded)
 import Test.TerrainRuntime.Fixtures
 
+-- | The range of a surface's first read: the topmost level, whose floor lookup finds the column's last run.
+firstRead ∷ Num a ⇒ [(a, a)]
+firstRead = [(4611686018427387903, 4611686018427387904)]
+
 spec ∷ Spec
 spec = describe "What a request keeps of a column" $ do
   it "keeps at most one run for a cell, at most three for a removal, and a staged removal's overlay within its part, in a column of sixty runs" $ do
@@ -113,12 +117,13 @@ spec = describe "What a request keeps of a column" $ do
       answer ← okOf (surfaceAt svc lease (column 4 4)) >>= bounded . await svc >>= expectSuccess
       fmap (axisValue . occupiedLevel) (surfaceTop answer) `shouldBe` Just 6
       read' ← reverse <$> readTVarIO windows
-      -- the windows slid down 8 levels at a time, and each kept at most the 8 runs 8 levels can hold (the
+      -- the first read is the probe for the column's last run (its floor lookup at the topmost level); the windows then slid down 8 levels at a time, and each kept at most the 8 runs 8 levels can hold (the
       -- answer's demand, at 6, differs from the one admitted, at the source's top: the request is admitted
       -- again and reads the same windows once more)
-      nub [levels | (_, _, _, _, levels) ← read'] `shouldBe` [[(39, 47)], [(31, 39)], [(23, 31)], [(15, 23)], [(7, 15)], [(-1, 7)]]
-      [kept | (_, _, kept, _, _) ← read'] `shouldSatisfy` all (<= 8)
-      [cap | (_, _, _, cap, _) ← read'] `shouldSatisfy` all (== 8)
+      nub [levels | (_, _, _, _, levels) ← read'] `shouldBe` [firstRead, [(39, 47)], [(31, 39)], [(23, 31)], [(15, 23)], [(7, 15)], [(-1, 7)]]
+      -- each window keeps what its 8 levels can hold and the nearest run below it, the first read the run of its one level and the last run
+      [kept | (_, _, kept, _, _) ← read'] `shouldSatisfy` all (<= 9)
+      [cap | (_, _, _, cap, _) ← read'] `shouldSatisfy` all (`elem` [2, 9])
       mapM_ (\(_, pin, _, cap, levels) → contained pin cap (length levels)) read'
 
   -- stone at level 0 of every column, and in column (4, 4) solid patches far above it, removed: the
@@ -138,13 +143,13 @@ spec = describe "What a request keeps of a column" $ do
         far = 10 ^ (12 ∷ Int)
     -- a gap of a thousand levels: the window holding the removed patch, then the one ending at 0 + 1
     (near, nearWindows) ← readsFor [1000]
-    (near, nearWindows) `shouldBe` (Just 0, [[(969, 1001)], [(-63, 1)]])
+    (near, nearWindows) `shouldBe` (Just 0, [firstRead, [(969, 1001)], [(-63, 1)]])
     -- a gap of 10^12 levels: as many reads
     (atFar, farWindows) ← readsFor [far]
     (atFar, length farWindows) `shouldBe` (Just 0, length nearWindows)
     -- the gap ends at a removed cell (100): the next window lands on it and goes on below
     (below, windows) ← readsFor [100, far]
-    (below, windows) `shouldBe` (Just 0, [[(fromInteger far + 1 - 32, fromInteger far + 1)], [(37, 101)], [(-127, 1)]])
+    (below, windows) `shouldBe` (Just 0, [firstRead, [(fromInteger far + 1 - 32, fromInteger far + 1)], [(37, 101)], [(-127, 1)]])
 
   -- column (3, 4) resident over two vertical regions, one segment each: two removals in the first, a
   -- third in the second

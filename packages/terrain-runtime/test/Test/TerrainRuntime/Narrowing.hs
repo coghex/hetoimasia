@@ -466,8 +466,8 @@ spec = describe "A conditional corner edit through the live arena" $ do
           worst = [(column x y, toInteger z, toInteger z + 1, kinds z) | x ← [0 .. 15], y ← [0 .. 15], z ← [0 .. 31 ∷ Int]]
           packed = fromMaybe (error "a worst-case region packs") (packTerrain pal held [(c, fromInteger lo, fromInteger hi, body) | (c, lo, hi, body) ← worst])
           knowledgeWorst = shortBytes (2 + 256 * (1 + 2 * 32) + 256)
-      -- the runs that change a cell: every level of every column but the air ones, an exact cell at its widest
-      fmap length (unpackTerrain pal held packed) `shouldBe` Just (256 * 24)
+      -- a run for every level of every column: an exact cell, a mask or air
+      fmap length (unpackTerrain pal held packed) `shouldBe` Just (256 * 32)
       regionEntryBytes + shortBytes (SBS.length packed) + knowledgeWorst `shouldSatisfy` (<= worstRegionBytes)
       -- and the widest part, every level an exact cell, is what the reservation counts
       let widest = [(column x y, toInteger z, toInteger z + 1, D.BodyExact slab) | x ← [0 .. 15], y ← [0 .. 15], z ← [0 .. 31 ∷ Int]]

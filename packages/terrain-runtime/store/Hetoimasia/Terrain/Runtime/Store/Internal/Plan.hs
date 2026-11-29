@@ -138,6 +138,7 @@ import Hetoimasia.Terrain.Discovery
   , candidateReport
   , candidateTerrain
   , candidateWrites
+  , certificateScratchBytes
   , RunValue
   , maxBatchUpdates
   , recordRun
@@ -1124,13 +1125,16 @@ chargeFor bounds windowN windowB overlayB written writes replaced supplyN factsB
   where
     ram = ramFor windowN windowB overlayB written writes replaced supplyN factsB
 
+-- | The RAM a plan of the given window, overlay, pages, writes, replaced pages, supply and read facts reserves. The scratch term holds,
+-- beside the page sets and the lists, the buffers of a certified replacement's two floods ('certificateScratchBytes'): a term of EVERY
+-- plan's charge, so the worst charge, the minimum edit's and the accounts the admission sizes from it all hold it by construction.
 ramFor ∷ Int → Int → Int → Int → Int → Int → Int → Int → RamCharge
 ramFor windowN windowB overlayB written writes replaced supplyN factsB =
   RamCharge
     { ramIoBuffers = written * writtenPageBytes
     , ramDecodedCopies = windowB + overlayB
     , ramKeys = writes * writeRetainedBytes
-    , ramScratch = replaced * pageSetElemBytes + supplyN * pageListCellBytes + 4096 + (2 * hotNodes + 1) * hotNodeBytes
+    , ramScratch = replaced * pageSetElemBytes + supplyN * pageListCellBytes + 4096 + certificateScratchBytes + (2 * hotNodes + 1) * hotNodeBytes
     , ramPagePins = windowN * 16
     , ramRootControl = rootRecordBytes + activeRecordBytes + headerBytes
     , ramContinuation = 1024 + windowN * 8 + factsB

@@ -13,8 +13,10 @@ import Hetoimasia.Terrain.Changes (CellReplacement (..), ChangeLimits (..), Chan
 import Hetoimasia.Terrain.Coordinate (TileCoord, tileCoord)
 import Hetoimasia.Terrain.Discovery
 import Hetoimasia.Terrain.Query (cellAt)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Format (maxLevel, maxTxnPages, probeBytes, worstUpdatePages)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Model
-import Hetoimasia.Terrain.Runtime.Store.Internal.State (cfgUsablePages)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Plan (Bounds (..), CapacityWhy (..), Measure (..), PlanRefusal (..), Plan (..), Planned (..), ramTotal, standardBounds)
+import Hetoimasia.Terrain.Runtime.Store.Internal.State (bookkeepingReserve, cfgUsablePages, maxEditReads, maxEditWrites, maxWindowBytes, txnRamLimit, windowPageBytes)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Tree (Window, windowInsert)
 import Hetoimasia.Terrain.Shape (CornerMask, mkCornerMask, mkShapeId)
 import Hetoimasia.Terrain.Source (Source, defaultSourceLimits, mkSource)
@@ -86,7 +88,12 @@ through h tok f = either (const (Left "stale reader")) go (readerWindow (hStore 
       other → Left (show other)
 
 spec ∷ Spec
-spec = describe "certified replacements through the page-resident store" $ do
+spec = do
+  pairSpec
+  boundsSpec
+
+pairSpec ∷ Spec
+pairSpec = describe "certified replacements through the page-resident store" $ do
   let yardRun = newRun smallSpec yard 64
       yardSource = sourceOf yard
       pile = tile 16 2 4
@@ -167,3 +174,41 @@ spec = describe "certified replacements through the page-resident store" $ do
   where
     columnOf ∷ Integer → Integer → Column
     columnOf x y = either (error . show) id (mkColumn x y)
+
+-- | The bounds of the joint edit, derived from the one figure every explicit edit counts from, and the ceilings they must rest under.
+boundsSpec ∷ Spec
+boundsSpec = describe "the joint edit's bounds, counted from the one explicit-edit figure" $ do
+  let w = maxEditWrites
+      pagesWritten = (17 * w + 69)
+      windowNeed = (30 * w + 65) * windowPageBytes + pagesWritten * probeBytes
+  it "is eight writes and 198 read facts for every explicit edit, the certified pair's 196 inside them, and 205 pages and a 1,360,320 B window" $ do
+    (worstPlaceWrites, worstPlaceReads) `shouldBe` (8, 196)
+    (maxEditWrites, maxEditReads) `shouldBe` (8, 198)
+    (worstPlaceWrites <= maxEditWrites, worstPlaceReads <= maxEditReads) `shouldBe` (True, True)
+    -- one definition of a tree update's pages: the formula's 17 pages a write is its two levels and a root, counted at the tallest tree
+    (pagesWritten, w * worstUpdatePages (maxLevel + 1) + 1 + bookkeepingReserve) `shouldBe` (205, 205)
+    minimumRemovalPages `shouldBe` pagesWritten
+    (windowNeed, pagesWritten <= maxTxnPages) `shouldBe` (1360320, True)
+  it "rests under the approved ceilings: the pages, the window bytes and the RAM stay at the values they have and each is the smallest 64 KiB step that holds its account" $ do
+    -- the delivered values, none raised
+    (maxTxnPages, maxWindowBytes, txnRamLimit) `shouldBe` (256, 1376256, 4194304)
+    (maxTxnPages <= 256, maxWindowBytes <= 1638400, txnRamLimit <= 4784128) `shouldBe` (True, True, True)
+    -- the window holds the account, and the step below it fails
+    (windowNeed <= maxWindowBytes, maxWindowBytes - 64 * 1024 < windowNeed) `shouldBe` (True, True)
+    -- the RAM of the minimum explicit edit, the certificate's buffers among its scratch, holds, and the step below it fails
+    (minimumRemovalRam <= txnRamLimit, txnRamLimit - 64 * 1024 < minimumRemovalRam) `shouldBe` (True, True)
+  it "completes the pair under a RAM bound forced to its own charge and is refused one byte below it, with the store as it was" $ do
+    let run = newRun smallSpec yard 64
+        source = sourceOf yard
+        entries = [entry source emptyChanges (tile 15 2 3) (stoneCorner 7), entry source emptyChanges (tile 16 2 4) stone]
+        h = runH run
+        env = runEnv run
+        plan bounds = placeUnplanned h (\win → planReplacementWith bounds env (hStore h) win entries)
+    first ← must (plan standardBounds)
+    ceiling' ← case first of
+      PlacedBy (Planned p) → pure (ramTotal (mRam (plMeasure p)))
+      other → expectationFailure ("not planned: " <> show other) >> fail "not planned"
+    must (plan standardBounds {bdRamBytes = ceiling'}) >>= \case
+      PlacedBy (Planned _) → pure ()
+      other → expectationFailure ("not planned at the ceiling: " <> show other)
+    must (plan standardBounds {bdRamBytes = ceiling' - 1}) `shouldReturn` PlacedBy (Refused (Capacity (TxnRamExceeded ceiling')))
