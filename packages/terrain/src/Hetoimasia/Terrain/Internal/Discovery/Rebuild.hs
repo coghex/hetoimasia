@@ -35,6 +35,7 @@ module Hetoimasia.Terrain.Internal.Discovery.Rebuild
   , topPieces
   , overlapArea
   , areaOf
+  , heightGain
 
     -- * The domain
   , Coarse (..)
@@ -63,17 +64,20 @@ import Data.Word (Word8)
 import Hetoimasia.Terrain.Cell (Cell (..), Column (..), cellOccupant, cellShapeKey, cornerCell)
 import Hetoimasia.Terrain.Changes (Replacement (..), emptyChanges)
 import Hetoimasia.Terrain.Coordinate (TileCoord (..), axisFromInteger, axisValue, tileCoord)
-import Hetoimasia.Terrain.Geometry (FaceKind (..))
+import Hetoimasia.Terrain.Geometry (FaceKind (..), surfaceHeight)
 import Hetoimasia.Terrain.Internal.Cell (topExclusive)
 import Hetoimasia.Terrain.Internal.Connectivity.Index
-  ( CellRange (..)
+  ( Axis (..)
+  , CellRange (..)
   , ComponentKey
   , Connectivity (..)
   , VoidLookup (..)
   , componentRangesRetained
+  , keyParameters
   , lookupVoid
   )
 import Hetoimasia.Terrain.Internal.Discovery.Records (RunValue (..))
+import Hetoimasia.Terrain.Shape (ShapeKey)
 import Hetoimasia.Terrain.Internal.Source (Source)
 import Hetoimasia.Terrain.Opening
   ( CellOpenings
@@ -159,6 +163,34 @@ areaOf = sum . map polygonArea
 polygonArea ∷ [(Rational, Rational)] → Rational
 polygonArea ps = abs (sum [x1 * y2 - x2 * y1 | ((x1, y1), (x2, y2)) ← zip ps (drop 1 ps <> take 1 ps)]) / 2
 
+-- | Whether a void that was known in a cell is outdone by the void that replaces it: the final cell is open over positive volume
+-- the known void did not cover. A void is the space above the surface of its cell, so that is a surface that is lower somewhere over
+-- a positive area. The surfaces are piecewise planar with every fold on a line of the footprint's halves and diagonals, so each
+-- of the sixteen triangles that the two diagonals of every quarter of the footprint cut has one plane, and its centroid decides it.
+-- A void that was not known covers nothing, and a cell with no void has its surface at the top.
+heightGain ∷ Maybe ShapeKey → Bool → Maybe ShapeKey → Bool
+heightGain old oldKnown final = any lower centroids
+  where
+    lower p@(x, y) = case (heightOf final x y, oldHeight x y) of
+      (Just hf, Just ho) → hf < ho
+      _ → const False p
+    oldHeight x y = if oldKnown then heightOf old x y else Just 1
+    heightOf key x y = case surfaceHeight key x y of
+      Right (Just h) → Just h
+      Right Nothing → Just 0
+      Left _ → Nothing
+    centroids =
+      [ ((cx + ax + bx) / 3, (cy + ay + by) / 3)
+      | i ← [0, 1 ∷ Integer]
+      , j ← [0, 1 ∷ Integer]
+      , let x0 = fromIntegral i / 2
+            y0 = fromIntegral j / 2
+            cx = x0 + 1 / 4
+            cy = y0 + 1 / 4
+            corners = [(x0, y0), (x0 + 1 / 2, y0), (x0 + 1 / 2, y0 + 1 / 2), (x0, y0 + 1 / 2)]
+      , ((ax, ay), (bx, by)) ← zip corners (drop 1 corners <> take 1 corners)
+      ]
+
 -- | The area two regions share: each a union of convex pieces, clipped piece by piece.
 overlapArea ∷ [[(Rational, Rational)]] → [[(Rational, Rational)]] → Rational
 overlapArea as bs = sum [polygonArea (clip a b) | a ← as, b ← bs]
@@ -222,9 +254,10 @@ runEdges source conn ov col@(Column cx cy) lo hi =
   , let ncol = Column nx ny
         bounds = [b | Just runs ← [Map.lookup ncol ov], (l, (h, _)) ← Map.toAscList runs, b ← [l, h], b > lo, b < hi]
         cuts = sort (nub ([lo, hi] <> bounds <> latticeZCuts conn lo hi))
-  , (s, _) ← zip cuts (drop 1 cuts)
-  , Just a ← [tileAt (toInteger (axisValue cx)) (toInteger (axisValue cy)) (toInteger s)]
-  , Just b ← [tileAt (toInteger (axisValue nx)) (toInteger (axisValue ny)) (toInteger s)]
+  , (s, e) ← zip cuts (drop 1 cuts)
+  , level ← levelsOf ncol s e
+  , Just a ← [tileAt (toInteger (axisValue cx)) (toInteger (axisValue cy)) (toInteger level)]
+  , Just b ← [tileAt (toInteger (axisValue nx)) (toInteger (axisValue ny)) (toInteger level)]
   , connects a b
   , other ← coarseAt source conn ov b
   ]
@@ -239,6 +272,14 @@ runEdges source conn ov col@(Column cx cy) lo hi =
        ]
   where
     connects a b = not (null (connectCells a (contentOpenings (contentAt source ov a)) b (contentOpenings (contentAt source ov b))))
+    -- inside a segment the content is uniform; a source component that keeps the level as a parameter is a different component at
+    -- every level of it, so those levels are each an attachment (a family that stays parameterised is the one place a level costs)
+    levelsOf (Column ncx ncy) s e = case tileAt (toInteger (axisValue ncx)) (toInteger (axisValue ncy)) (toInteger s) of
+      Just t
+        | ContentSource _ ← contentAt source ov t
+        , InComponent key ← lookupVoid conn t 0
+        , any ((== AxisZ) . fst) (keyParameters key) → [s .. e - 1]
+      _ → [s]
 
 -- | The undirected edges of the coarse graph of an overlay: every run with what lies beside, above and below it.
 domainEdges ∷ Source → Connectivity → Overlay → Map Coarse (Set Coarse)
@@ -259,16 +300,21 @@ findDomain ∷ Source → Connectivity → Overlay → Overlay → [TileCoord] �
 findDomain source conn ov finalOv changed = go seeds Set.empty
   where
     edges = domainEdges source conn ov
-    -- what each changed cell and its neighbours hold now, and what the changed cells are to hold: a source cell the edit restores
-    -- belongs to a component the old geometry never reached through it
+    -- the old spaces of the changed cells, what they are to hold, the source cells under them (a source component whose cell an
+    -- edit overrode and a later one fills has no cell left, and is rebuilt to say so), and the old space of every neighbour the final
+    -- cell connects to over positive area: a neighbour across a sealed face is not affected
     seeds =
       nub
         ( concat
-            [ coarseAt source conn ov nb
+            [ coarseAt source conn ov t <> coarseAt source conn finalOv t <> coarseAt source conn Map.empty t
+              <> [ n
+                 | face ← cellFaces
+                 , Right nb ← [neighbourTile face t]
+                 , not (null (connectCells t (contentOpenings (contentAt source finalOv t)) nb (contentOpenings (contentAt source finalOv nb))))
+                 , n ← coarseAt source conn ov nb
+                 ]
             | t ← changed
-            , nb ← t : [n | face ← cellFaces, Right n ← [neighbourTile face t]]
             ]
-            <> concat [coarseAt source conn finalOv t | t ← changed]
         )
     go [] seen = seen
     go (n : rest) seen
@@ -537,16 +583,20 @@ solveFinal source conn ov srcKeys runKeys oldCuts changed =
       concat
         [ case IntMap.lookup root (ufFamily uf) of
             Nothing → [(minKey members, members, Nothing, Set.member root skyRoots)]
-            Just (m, ext) → [(k, members, Just off, Set.member root skyRoots && False) | (off, k) ← familyOffsets m ext members]
+            Just (m, _) → [(k, members, Just off, False) | (k, off) ← familyOffsets m members]
         | (root, members) ← Map.toList rootsOf
         ]
     minKey members = minimum [(z, y, x) | (c, _) ← members, let (x, y, z) = gcLo c]
-    familyOffsets m ((x0, x1), (y0, y1), (z0, z1)) members =
-      [ ((z0 + oz, y0 + oy, x0 + ox), (ox, oy, oz))
-      | oz ← if testBit m 2 then [0 .. z1 - z0 - 1] else [0]
+    -- the instances of a family, each with its offset from the lowest cell of every member and the key it is ordered by
+    familyOffsets m members =
+      [ ((kz + oz, ky + oy, kx + ox), (ox, oy, oz))
+      | (c, _) ← take 1 members
+      , let (x0, y0, z0) = gcLo c
+            (x1, y1, z1) = gcHi c
+            (kz, ky, kx) = minKey members
+      , oz ← if testBit m 2 then [0 .. z1 - z0 - 1] else [0]
       , oy ← if testBit m 1 then [0 .. y1 - y0 - 1] else [0]
       , ox ← if testBit m 0 then [0 .. x1 - x0 - 1] else [0]
-      , let _ = members
       ]
     ordered = sortOn (\(k, _, _, _) → k) classList
     classes = [mkClass members off sky | (_, members, off, sky) ← ordered]

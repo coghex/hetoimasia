@@ -116,10 +116,10 @@ import Data.IntSet (IntSet)
 import Data.List (nub)
 import qualified Data.Map.Strict as Map
 import Data.Map.Strict (Map)
-import Data.Maybe (fromMaybe, isJust)
+import Data.Maybe (fromMaybe, isJust, isNothing)
 import Data.Word (Word64, Word8)
 import Control.Monad (forM_, join, unless)
-import Data.List (sortOn)
+import Data.List (find, sortOn)
 import Hetoimasia.Terrain.Cell (Cell (..), Column (..), ZRange, cellOccupant, cellShapeKey, cornerCell, mkZRange)
 import Hetoimasia.Terrain.Changes (Replacement (..), narrowedCell)
 import qualified Hetoimasia.Terrain.Internal.Changes as Ch
@@ -149,10 +149,10 @@ import Hetoimasia.Terrain.Internal.Discovery.Rebuild
   , FinalClass (..)
   , Member (..)
   , Overlay
-  , areaOf
   , contentAt
   , contentOpenings
   , findDomain
+  , heightGain
   , overlapArea
   , runAt
   , solveFinal
@@ -470,7 +470,7 @@ getOrdered above key = M $ \_ p s → case Map.lookup (above, key) (sOrdered s) 
   Nothing → case charge ChargeRead s of
     Left cap → Left (failure (StopCapacity cap) s)
     Right s1 → case (if above then fetchNext p key else fetchFloor p key) of
-      Found r → Right (Just r, s1 {sOrdered = Map.insert (above, key) (Just r) (sOrdered s1)})
+      Found r@(k, record) → Right (Just r, s1 {sOrdered = Map.insert (above, key) (Just r) (sOrdered s1), sCache = Map.insert k (Just record) (sCache s1)})
       Absent → Right (Nothing, s1 {sOrdered = Map.insert (above, key) Nothing (sOrdered s1)})
       Unavailable k → Left (failure (StopMissing k) s1)
 
@@ -617,7 +617,9 @@ occupiedNow (NowSource cell) = isJust (cellShapeKey cell)
 -- | The node of one void of a tile's current content. A narrowed cell has at
 -- most one void, so it has the one node named by its own level.
 nodeOf ∷ Env → TileCoord → CellNow → Int → Maybe Node
-nodeOf _ (TileCoord x y _) (NowRemoved lo) _ = Just (RunNode (Column x y) lo)
+nodeOf _ (TileCoord x y _) (NowRemoved lo) index
+  | index == 0 = Just (RunNode (Column x y) lo)
+  | otherwise = Nothing
 nodeOf _ (TileCoord x y z) now@(NowNarrowed _) index
   | index == 0 && not (null (cellComponents (openingsOf now))) = Just (CellNode (Column x y) (axisValue z))
   | otherwise = Nothing
@@ -695,7 +697,7 @@ inspectEdge tile slot = do
   env ← askEnv
   me ← cellNow tile
   case me of
-    NowSource _ → corrupt (ObligationNotEdited tile)
+    NowSource cell | null (cellComponents (cellOpenings cell)) → corrupt (ObligationNotEdited tile)
     _ → pure ()
   let ours = openingsOf me
       face = cellFaces !! (slot - 1)
@@ -993,7 +995,7 @@ stageEdit work decide env hdr prov allow tile@(TileCoord ax ay az) =
     Left (Failure (StopCorrupt i) _ _ rs) → (Left (Corrupt i), rs)
     Left (Failure StopOverflow _ _ rs) → (Left AuthorityOverflow, rs)
     Right (Nothing, s) → (Right EditNothing, readSetOf s)
-    Right (Just (flips, joins), s) → (finish s flips joins, readSetOf s)
+    Right (Just (flips, joins, fresh), s) → (finish s flips joins fresh, readSetOf s)
   where
     limits = envLimitsField env
     caps = capsOf limits allow hdr
@@ -1003,7 +1005,7 @@ stageEdit work decide env hdr prov allow tile@(TileCoord ax ay az) =
     col = Column ax ay
     z = axisValue az
     tailSeq = hTail hdr
-    editM ∷ M (Maybe ([Node], Int))
+    editM ∷ M (Maybe ([Node], Int, Bool))
     editM = do
       here ← floorRun col z
       let cover = case here of
@@ -1052,12 +1054,22 @@ stageEdit work decide env hdr prov allow tile@(TileCoord ax ay az) =
           forM_ olds $ \(lo, _, _) → unless (lo `elem` newLos) (delRec (KeyRun col lo))
           forM_ news $ \run@(lo, hi, q) → unless (run `elem` olds) (putRec (KeyRun col lo) (runRecord hi q))
           putRec (KeyTodo tailSeq) (RecTodo (Todo tile 1))
+          live ← askLive
           let newCell = final
               hasVoid = isAir || not (null (cellComponents (cellOpenings newCell)))
-              target = if isAir then RunNode col runKey else CellNode col z
+              defaultTarget = if isAir then RunNode col runKey else CellNode col z
+              restored = isAir && isNothing payload
               absorbed = [lo | (lo, _, RunTag ReplaceAir) ← olds, lo `notElem` newLos]
-          -- An air run that lost its key joins the run that took its place.
-          live ← askLive
+          -- A level restored to its source air is the source component's void again, in the piece that holds the cell.
+          target ←
+            if restored
+              then case lookupVoid (envConn env) tile 0 of
+                InComponent key → do
+                  piece ← if live then pieceOf key tile 0 else pure Nothing
+                  pure (fromMaybe (SrcNode key) piece)
+                _ → pure defaultTarget
+              else pure defaultTarget
+          -- An air run that lost its key joins the run that takes its place.
           -- In a history that holds a replacement, an air run may belong to a class it rebuilt, so the run the cell joins is
           -- resolved from its membership, whichever of the old runs kept its key.
           runNodes ←
@@ -1085,7 +1097,12 @@ stageEdit work decide env hdr prov allow tile@(TileCoord ax ay az) =
                   | isAir → do
                       member ← if live then memberOfRun col 0 z else pure Nothing
                       (: []) . joinFlips <$> unionNodes target (fromMaybe (CellNode col z) member)
-                  | otherwise → pure []
+                  | otherwise → do
+                      -- the narrowed cell's void contains the void the cell held, whose class a replacement may have rebuilt
+                      member ← if live then memberOfRun col 0 z else pure Nothing
+                      case member of
+                        Just m → (: []) . joinFlips <$> unionNodes target m
+                        Nothing → pure []
           -- A piece of cells that held the level is left whole on either side of it.
           if live && not (null [() | Just _ ← [cover]])
             then do
@@ -1096,6 +1113,19 @@ stageEdit work decide env hdr prov allow tile@(TileCoord ax ay az) =
                   if mlo < z then putRec (KeyMember col 0 mlo) (RecMember z node) else pure ()
                   if z + 1 < mhi then putRec (KeyMember col 0 (z + 1)) (RecMember mhi node) else pure ()
                 _ → pure ()
+            else pure ()
+          -- In a history that holds a replacement a void made again where one was closed is a class of its own, never the
+          -- position's name: a void that joined nothing is given a fresh identity and the membership that finds it.
+          isolated ←
+            if live && hasVoid && not restored
+              then (\(root, ro) → root == target && rootSize ro == 1) <$> findRoot target
+              else pure False
+          if isolated
+            then do
+              let classNode = ClassNode (hNextClass hdr)
+                  (mlo, mhi) = if isAir then head' [(lo, hi) | (lo, hi, _) ← news, lo <= z, z < hi] (z, z + 1) else (z, z + 1)
+              putRec (KeyLink classNode) (RecRoot (Root 1 False))
+              putRec (KeyMember col 0 mlo) (RecMember mhi classNode)
             else pure ()
           let flips = concatMap fst (merged <> held)
               joins = sum (map snd (merged <> held))
@@ -1110,10 +1140,11 @@ stageEdit work decide env hdr prov allow tile@(TileCoord ax ay az) =
               else do
                 (root, ro) ← findRoot target
                 pure [root | rootKnown ro, root `notElem` flips]
-          pure (Just (flips <> gained, joins))
+          pure (Just (flips <> gained, joins, isolated))
+    head' xs d = case xs of x : _ → x; [] → d
     joinFlips AlreadyJoined = ([], 0)
     joinFlips (Joined ns) = (ns, 1)
-    finish s flips joins = do
+    finish s flips joins fresh = do
       authority ← nextAuthority (hAuthority hdr) True flips
       let (writes, grown) = settleWrites s
           next =
@@ -1121,6 +1152,7 @@ stageEdit work decide env hdr prov allow tile@(TileCoord ax ay az) =
               { hAuthority = authority
               , hTail = tailSeq + 1
               , hBytes = hBytes hdr + grown
+              , hNextClass = if fresh then hNextClass hdr + 1 else hNextClass hdr
               }
           report =
             Report
@@ -1266,6 +1298,11 @@ inspectHead hdr = do
   let seqNo = hHead hdr
   r ← getRec (KeyTodo seqNo)
   case r of
+    -- an obligation a replacement consumed keeps its sequence, so a number once issued names the same work or its end: it only
+    -- waits for the head to reach it
+    Just (RecTodo (Todo _ 0)) → do
+      delRec (KeyTodo seqNo)
+      pure (hdr {hHead = seqNo + 1}, True, EdgeResult EdgeNone [])
     Just (RecTodo (Todo tile done)) | done >= 1 && done < edgeCount → do
       result ← inspectEdge tile (fromIntegral done)
       if done + 1 == edgeCount
@@ -1330,7 +1367,7 @@ recordProvider m =
         _ → Absent
     , fetchFloor = \k → maybe Absent Found (Map.lookupLE k m)
     , fetchNext = \k → maybe Absent Found (Map.lookupGT k m)
-    , providerLive = False
+    , providerLive = isJust (Map.lookupGT (KeyTodo maxBound) m)
     }
 
 -- | The retained air runs as validated intervals, for the existing removal-based
@@ -1407,7 +1444,7 @@ retainedFromRecords h entries = do
       (KeyLink _, RecRoot (Root size _)) | size >= 1 → Right ()
       (KeyLink node, RecChild parent) | parent /= node → Right ()
       (KeyRun _ lo, RecExactRun hi cell) | lo >= bottomLevel && lo < hi && hi <= topExclusive && validPayload (RunExact cell) → Right ()
-      (KeyTodo _, RecTodo (Todo _ done)) | done >= 1 && done < edgeCount → Right ()
+      (KeyTodo _, RecTodo (Todo _ done)) | done < edgeCount → Right ()
       (KeyMember _ _ lo, RecMember hi (ClassNode _)) | lo >= bottomLevel && lo < hi && hi <= topExclusive → Right ()
       (KeyCut _ axis _, RecCut) | axis < 3 → Right ()
       (KeyPiece {}, RecPiece (ClassNode _)) → Right ()
@@ -1429,7 +1466,18 @@ retainedFromRecords h entries = do
       let members = [(col, i, lo, hi) | (KeyMember col i lo, RecMember hi _) ← Map.toAscList m]
           overlap = [KeyMember c2 i2 l2 | ((c1, i1, _, h1), (c2, i2, l2, _)) ← zip members (drop 1 members), c1 == c2 && i1 == i2 && l2 < h1]
           offGrid = [k | (k@(KeyPiece key z y x _), _) ← Map.toList m, not (all (\(a, c) → Map.member (KeyCut key a c) m) [(0, x), (1, y), (2, z)])]
-       in case overlap <> offGrid of
+          -- a member lies over cells of a run of its column (a void is index 0 there), so replay cannot name a class for a position
+          -- that holds no void
+          runsOf col = [(lo, hi) | (KeyRun c lo, record) ← Map.toAscList m, c == col, Just (hi, _) ← [runPayload record]]
+          covered col a b = go a (runsOf col)
+            where
+              go cur rs
+                | cur >= b = True
+                | otherwise = case [hi | (lo, hi) ← rs, lo <= cur, cur < hi] of
+                    hi : _ → go hi rs
+                    [] → False
+          orphan = [KeyMember col i lo | (col, i, lo, hi) ← members, i /= 0 || not (covered col lo hi)]
+       in case overlap <> offGrid <> orphan of
             k : _ → Left (MalformedRecord k)
             [] → Right ()
     runsOk m =
@@ -1720,6 +1768,7 @@ queryObligation env hdr prov seqNo
       r ← getRec (KeyTodo seqNo)
       case r of
         Just (RecTodo (Todo _ done))
+          | done == 0 → pure (Just Expanded)
           | done == 1 → pure (Just Unseen)
           | otherwise → pure (Just Pending)
         Nothing → corrupt (MissingObligation seqNo)
@@ -1837,15 +1886,20 @@ beginReplacement env hdr entries = case canonical of
   where
     source = envSource env
     key (TileCoord x y z) = (axisValue z, axisValue y, axisValue x)
-    sorted = sortOn (key . fst) entries
-    declared material = material `elem` sourceMaterialList source
-    valid cell = case cell of
-      Air → True
-      Solid material _ → declared material
-      CornerSolid material mask → declared material && cornerMaskValue mask /= 0
-    canonical = case sorted of
-      [a] | valid (snd a) → Just [a]
-      [a, b] | fst a /= fst b && valid (snd a) && valid (snd b) → Just [a, b]
+    -- the source's own identifier of a material, so a retained cell never holds a caller's copy; nothing for one it does not declare
+    own cell = case cell of
+      Air → Just Air
+      Solid material shape → (`Solid` shape) <$> declared material
+      CornerSolid material mask → if cornerMaskValue mask /= 0 then (`CornerSolid` mask) <$> declared material else Nothing
+    declared material = find (== material) (sourceMaterialList source)
+    -- one entry or two, decided from the first three list cells, so a long or endless request is refused without being traversed
+    canonical = case entries of
+      [(t, c)] → (\c' → [(t, c')]) <$> own c
+      [(t1, c1), (t2, c2)]
+        | t1 /= t2 → do
+            c1' ← own c1
+            c2' ← own c2
+            pure (sortOn (key . fst) [(t1, c1'), (t2, c2')])
       _ → Nothing
 
 -- | Run a replacement to its end with the same allowance for every step: the candidate, or why there is none. A step that
@@ -1861,7 +1915,6 @@ stageReplacementTraced env hdr prov allow entries = case beginReplacement env hd
   _ → (Right ExchangeInvalid, 0)
   where
     go p n
-      | n > 10000000 = (Right ExchangeInvalid, preparationReads p)
       | otherwise = case stepReplacement env hdr prov allow p of
           Left refusal → (Left refusal, preparationReads p)
           Right PreparedInvalid → (Right ExchangeInvalid, preparationReads p)
@@ -2141,9 +2194,11 @@ assemble env prep solved = do
       cellGain t i = case Map.lookup (t, i) (prKnown prep) of
         Just wasKnown → not wasKnown
         Nothing →
-          let final' = topPieces (finalOpenings t) i
-              covered = sum [overlapArea final' (topPieces (oldOpeningsAt t) j) | (j, True) ← Map.findWithDefault [] t (prChangedOld prep)]
-           in areaOf final' - covered > 0
+          let oldKnown = or [k | (_, k) ← Map.findWithDefault [] t (prChangedOld prep)]
+              keyOf' cell = cellShapeKey cell
+              oldCell = case [old | (t', old, _) ← slChanged solved, t' == t] of o : _ → o; [] → Air
+              finalCell = case [new | (t', _, new) ← slChanged solved, t' == t] of n : _ → n; [] → Air
+           in heightGain (keyOf' oldCell) oldKnown (keyOf' finalCell)
       -- the writes
       fOverlay = slFinalOverlay solved
       changedCols = Set.toList (Set.fromList [Column x y | (TileCoord x y _, _, _) ← slChanged solved])
@@ -2168,16 +2223,17 @@ assemble env prep solved = do
         MemberRun col lo hi i → [(KeyMember col i lo, Just (RecMember hi node))]
       cutWrites = [(KeyCut key (fromIntegral a) (fromInteger c), Just RecCut) | (key, cs) ← Map.toList (fCuts (slFinal solved)), (a, c) ← cs]
       -- the obligations: those the domain covers are consumed; the rest keep their order from the oldest on
+      consumedTodo (_, Todo _ d) | d == 0 = True
       consumedTodo (_, Todo t _) = case contentAt (envSource env) fOverlay t of
         ContentSource _ → True
         _ → case t of TileCoord x y z → maybe False (\(lo, _, _) → (Column x y, lo) `elem` slFinalRuns solved) (runAt fOverlay (Column x y) (axisValue z))
-      survivors = [td | td ← prTodos prep, not (consumedTodo td)]
+      -- the obligations: those the domain covers are consumed. A consumed obligation keeps its sequence (a marker the head passes), so the
+      -- numbers already issued keep their meaning; the markers at the head are dropped at once
+      leading = length (takeWhile consumedTodo (prTodos prep))
       headSeq = hHead hdr
       todoWrites =
-        [ (KeyTodo (headSeq + fromIntegral n), Just (RecTodo td))
-        | (n, (_, td)) ← zip [0 ∷ Int ..] survivors
-        ]
-          <> [(KeyTodo sq, Nothing) | hTail hdr > headSeq + fromIntegral (length survivors), sq ← [headSeq + fromIntegral (length survivors) .. hTail hdr - 1]]
+        [(KeyTodo sq, Nothing) | (sq, _) ← take leading (prTodos prep)]
+          <> [(KeyTodo sq, Just (RecTodo (Todo t 0))) | td@(sq, Todo t _) ← drop leading (prTodos prep), consumedTodo td]
       overlay = Map.fromList (runWrites <> deadWrites <> todoWrites <> cutWrites <> classWrites)
       oldRecord k = case k of
         KeyRun col lo → Map.lookup col (prOverlay prep) >>= Map.lookup lo >>= \(hi, v) → Just (runRecord hi v)
@@ -2196,7 +2252,7 @@ assemble env prep solved = do
   let next' =
         hdr
           { hAuthority = authority
-          , hTail = headSeq + fromIntegral (length survivors)
+          , hHead = headSeq + fromIntegral leading
           , hBytes = hBytes hdr + grown
           , hNextClass = ident'
           }
