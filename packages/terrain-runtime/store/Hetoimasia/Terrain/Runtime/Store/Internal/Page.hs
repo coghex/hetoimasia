@@ -39,8 +39,8 @@
 -- exactly at the stated end and that the padding is zero, strictly increasing
 -- keys, every child and list reference inside the page space and never the page
 -- itself, and the structure of each leaf entry (a well-formed key and value of the
--- tree's own category), the runs of a column (disjoint; two that touch carry different payloads, air or a mask, since equal
--- ones are coalesced) and the free extents (disjoint and coalesced). A format version other than 2, version 1 included,
+-- tree's own category), the runs of a column (disjoint; two that touch carry different values, the cell they make and the void they
+-- name together, since runs that agree in both are coalesced) and the free extents (disjoint and coalesced). A format version other than 3, versions 1 and 2 included,
 -- is refused: there is no reader of an older one.
 -- A page with a recomputed valid checksum but a malformed structure is refused by
 -- the same checks. Nothing partial is returned.

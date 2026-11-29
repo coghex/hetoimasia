@@ -292,8 +292,8 @@ data InvalidWhy
   | TooManyUpdates !Int
   | MalformedWrite !RecordKey
   | VersionArithmetic
-  | -- | The candidate holds something this format cannot encode: a record, a node or a header that only
-    -- a replacement makes. Nothing was planned.
+  | -- | The candidate holds a record this arena's pages cannot encode: an exact cell of a material the arena's palette does not
+    -- assign, or air. Nothing was planned.
     UnsupportedRecordKind
   | -- | #661's operation refused the request (a capacity or an authority overflow).
     DiscoveryRefusal !Refusal
