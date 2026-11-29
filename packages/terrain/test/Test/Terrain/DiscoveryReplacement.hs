@@ -1065,8 +1065,15 @@ integritySpecs = describe "obligations and the facts a replacement reads" $ do
                   }
             )
         tight = rigEnv (newRig smallest (worldScene w))
-    case stageRemovalTraced tight (retainedHeader ret) (retainedProvider ret) (allowanceOf smallest) (mustTile 3 3 2) of
-      (Right (Staged c), _) → reportReads (candidateReport c) `shouldSatisfy` (<= worstNarrowReads)
+        -- the floor beyond the upper neighbour is not one the removal may need: the provider has not supplied it
+        withheld = (retainedProvider ret) {fetchFloorRun = \c z → if c == col && z == 4 then Unavailable (KeyRun c z) else fetchFloorRun (retainedProvider ret) c z}
+    case stageRemovalTraced tight (retainedHeader ret) withheld (allowanceOf smallest) (mustTile 3 3 2) of
+      (Right (Staged c), _) → do
+        reportReads (candidateReport c) `shouldSatisfy` (<= worstNarrowReads)
+        -- and the three voids are one class once it is applied
+        let joined = applied c ret
+            classOf c' = nodeClass w joined (RunNode c' 1000)
+        map classOf chainCols `shouldSatisfy` (\cs → all (== head' cs) cs)
       other → expectationFailure (show other)
   it "names the retained bytes a request needs on top of a nearly full base" $ do
     let w = field
@@ -1155,3 +1162,8 @@ integritySpecs = describe "obligations and the facts a replacement reads" $ do
               , specBoundaryFaces = 1024
               }
         )
+
+-- | The first of a nonempty list, or a node that no list names.
+head' ∷ [Node] → Node
+head' (x : _) = x
+head' [] = RunNode (columnAt' 0 0) 0
