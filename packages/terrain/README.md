@@ -940,9 +940,9 @@ each piece). `retainedFromRecords` validates all of it: a class is a node the he
 root; members of one void never overlap; a piece lies on cuts of its grid. Replay needs only the records and the immutable source. A whole-source
 query answers for a cut component by one rule: `queryComponentParts key` lists the classes of its surviving parts in the order of
 their lowest cell (the component's own class when nothing touched it, none when no cell is left); `queryNodeClass (SrcNode key)` names the
-first; `queryComponentKnown` is true when there is a part and every part is known; and `queryKnownBoundary` describes the compiled boxes
-when every part is known and answers nothing otherwise (the boundary of a part that is known beside one that is not is read cell by
-cell with `queryCell`). `planRegionKnowledgeOf` plans a region of such a history cell by cell, so a region's answer equals `queryCell` at
+first; `queryComponentKnown` is true when there is a part and every part is known; and `queryKnownBoundary` describes the compiled boxes of a
+component no replacement has cut or rebuilt, and nothing of one that has (the boundary of such a component is read cell by cell with
+`queryCell`). `planRegionKnowledgeOf` plans a region of such a history cell by cell, so a region's answer equals `queryCell` at
 every cell.
 
 **Obligations and renewal.** An obligation a replacement consumes keeps its sequence: it becomes a record `Todo tile 0` that the head
@@ -966,7 +966,7 @@ attachment, a grid cell, a face, a node, a class, a member, a write. A step does
 whose cost is more than the allowance can ever give is the refusal, naming that cost. A provider read inside a unit is one read: the
 answers a step had been given when it ended are kept in the preparation, and the unit goes on from them, a read at a time, so a step of one record
 completes a unit that needs several. Every provider read and every working record is charged through the one `charge` function before it
-is made; the working records of a preparation and the candidate it ends with are not limited by one allowance's write or delta figures,
+is made, and a step holds, as scratch from its start, the answers it carries and the working records of the steps before it; the working records of a preparation and the candidate it ends with are not limited by one allowance's write or delta figures,
 but each step's reads, working writes and scratch are. `stageReplacementTraced` and `stepReplacementTraced` return every answer the
 provider gave (`Trace`: the exact records, the floors and the ordered reads, the completed prefix of a step that ended early included).
 Two spans of a shaft that differ by orders of magnitude cost the same.
@@ -1009,8 +1009,8 @@ never reads as completion.
 Exposed boundary knowledge is derived, not copied per chunk. `queryCell` resolves a
 solid from exact contact geometry: a known void whose portal lies over the cell's
 solid face section by positive area, the cell's own known void, or the sky above the
-top level. `queryKnownBoundary` returns a known source component's compressed
-boundary faces one bounded **page** at a time (at most six per box of its class, never an
+top level. `queryKnownBoundary` returns the compressed
+boundary faces of a known source component that no replacement has touched one bounded **page** at a time (at most six per box of its class, never an
 enumeration of tiles): a page scans at most `limitBoundaryFaces` boxes of the class and returns
 at most as many faces, possibly none when the boxes it scans lie inside the class, with the
 box identity where the next page resumes; the cursor is that identity, resumed by a seek in an ordered
@@ -1124,7 +1124,7 @@ that holds none reads exactly the records it always read. In a history that hold
 each void it names from its membership (at most four more reads a void: three cuts and a piece, or one member), and an edit
 that splits a piece of cells rewrites at most two member records; a configuration valid for today's figures that cannot fund such an
 operation gets `CapacityBlocked` with the resource and the figure it needs, never an indefinite pending state: `liveNodeReads` (5) for each
-void it names, `liveEditReads`, `liveEditWrites` and `liveEdgeReads` for an edit and an inspection. A replacement has no fixed figure: its steps
+void it names, `liveEditReads` (which includes the six cuts that say whether a restored source cell is a cell of its component's grid), `liveEditWrites` and `liveEdgeReads` for an edit and an inspection. A replacement has no fixed figure: its steps
 are bounded by the allowance each is given, and what it needs to begin one (a read, a working record, the scratch of a read) is what
 a step that cannot begin names.
 
