@@ -1402,7 +1402,12 @@ lookupRecord win hdr rootFor key = do
   case mv of
     Nothing → Right Nothing
     Just v → case decodeValue (windowPalette win) key v of
-      Just r | recordAllowed hdr key r → Right (Just r)
+      Just r | recordAllowed hdr key r → do
+        -- a run is read beside what surrounds it, as a floor read of it is
+        case (key, recordRun r) of
+          (KeyRun c lo, Just (hi, run)) → surroundsHold win hdr rootFor c (lo, hi, run)
+          _ → Right ()
+        Right (Just r)
       _ → Left (Contradiction tree)
 
 -- | Whether a record read from the pages is one the header's history can hold, as 'Hetoimasia.Terrain.Discovery.retainedFromRecords' states

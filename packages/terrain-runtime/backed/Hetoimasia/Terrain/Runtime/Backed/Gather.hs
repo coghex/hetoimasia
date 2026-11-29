@@ -54,7 +54,7 @@ module Hetoimasia.Terrain.Runtime.Backed.Gather
 
 import Control.Concurrent.STM (STM, atomically)
 import Data.Int (Int64)
-import Data.Maybe (fromMaybe, isJust, isNothing)
+import Data.Maybe (fromMaybe, isNothing)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Bits (shiftL, shiftR, (.&.), (.|.))
@@ -283,7 +283,7 @@ stepGather io closing store g = case gFetch g of
   Nothing
     | gDraining g → pure (g, GDrained)
     | otherwise → case gColumns g of
-        [] → pure (g, maybe (GFailed (HandleDefect "a kept run did not unpack")) GDone (unpackGathered (windowPalette (gWindow g)) (gRuns g)))
+        [] → pure (g, GDone (unpackGathered (windowPalette (gWindow g)) (gRuns g)))
         (column, from, to) : rest →
           -- A COLUMN IS READ ONLY OVER THE LEVELS ITS REQUEST NEEDS: from the run at or below the range's
           -- floor (a run that began below it may reach into it), up to the first run that starts at or past
@@ -429,15 +429,19 @@ packGathered palette lo hi body = (\payload → SBS.pack (be64 (fromIntegral lo)
         (_, Left _) → Nothing
       BodySource → Just (3 `shiftL` 56)
 
--- | The runs of every column, in column order and in level order within a column, from their packed bytes, or 'Nothing' if any does not unpack. Every
--- record is checked here, one after another and dropped at once; the list that is returned is then decoded as it is consumed, so a consumer that folds
--- over it holds the packed bytes and one run at a time, and not a list of boxed runs.
-unpackGathered ∷ Palette → [(Column, [ShortByteString])] → Maybe [GatherRun]
-unpackGathered palette kept
-  | all (\(_, chunks) → all (\chunk → all (isJust . unpackRun) (chunksOf 24 (SBS.unpack chunk))) chunks) kept = Just (concatMap column (reverse kept))
-  | otherwise = Nothing
+-- | The runs of every column, in the order the columns were read and in level order within a column, from their packed bytes, decoded as the list is consumed, so
+-- a consumer that folds over it holds the packed bytes and one run at a time, and not a list of boxed runs. Every record was packed here from a run that has a
+-- packed form ('packGathered' answers 'Nothing' for one that has none, and 'keepRuns' then fails the gather), so one that does not unpack is a defect of this
+-- module, and not a result of the store: nothing is checked again in one owner step.
+unpackGathered ∷ Palette → [(Column, [ShortByteString])] → [GatherRun]
+unpackGathered palette kept = concatMap column (reverse kept)
   where
-    column (col, chunks) = [(col, lo, hi, body) | chunk ← reverse chunks, record ← chunksOf 24 (SBS.unpack chunk), Just (lo, hi, body) ← [unpackRun record]]
+    column (col, chunks) =
+      [ (col, lo, hi, body)
+      | chunk ← reverse chunks
+      , record ← chunksOf 24 (SBS.unpack chunk)
+      , let (lo, hi, body) = fromMaybe (error "a gathered run does not unpack: it was packed by this module") (unpackRun record)
+      ]
     chunksOf n xs = case splitAt n xs of
       ([], _) → []
       (now, later) → now : chunksOf n later

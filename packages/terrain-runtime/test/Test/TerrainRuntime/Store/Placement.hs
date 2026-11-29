@@ -314,11 +314,13 @@ integritySpec = describe "records that break the rules of their history" $ do
     -- before any replacement the two are one run left unjoined, however the read reaches the second
     h ← commitWith False (newH smallSpec ident) airs
     readTree h (\s tok w → readerFloorRun s tok w col 1) >>= (`shouldSatisfy` refusedRead)
+    readTree h (\s tok w → readerLookup s tok w (KeyRun col 1)) >>= (`shouldSatisfy` refusedRead)
     readTree h (\s tok w → readerRange s tok w TreeRuns (Plan.RangeFrom (KeyRun col 1)) 1) >>= (`shouldSatisfy` refusedRead)
     readTree h (\s tok w → readerRange s tok w TreeRuns (Plan.RangeFloor (KeyRun col 1)) 4) >>= (`shouldSatisfy` refusedRead)
     -- after one, they name two voids, which is valid
     h2 ← commitWith True (newH smallSpec ident) airs
     readTree h2 (\s tok w → readerFloorRun s tok w col 1) >>= (`shouldSatisfy` either (const False) (const True))
+    readTree h2 (\s tok w → readerLookup s tok w (KeyRun col 1)) >>= (`shouldBe` Right (Just (RecRun 2)))
     readTree h2 (\s tok w → readerRange s tok w TreeRuns (Plan.RangeFrom (KeyRun col 1)) 1) >>= (`shouldSatisfy` either (const False) (const True))
   it "reads no replacement-only record before the header records a replacement" $ do
     h ← commitWith False (newH smallSpec ident) [(KeyRun col 5, Just (stoneRun 6))]
