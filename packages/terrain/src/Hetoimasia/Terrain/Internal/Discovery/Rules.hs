@@ -7,6 +7,7 @@ module Hetoimasia.Terrain.Internal.Discovery.Rules
   ( allocateClasses
   , classRoot
   , pieceClassOf
+  , pieceNodeOf
   ) where
 
 import qualified Data.Map.Strict as Map
@@ -43,19 +44,25 @@ classRoot links start = case go (maxLinkChain + 1) start of
           Just (RecChild q) → go (n - 1) q
           _ → node
 
--- | The class of the piece of a rebuilt source component's grid that holds void @i@ of a cell, from the scanned membership and links.
-pieceClassOf ∷ Map RecordKey Record → Map RecordKey Record → ComponentKey → TileCoord → Int → Maybe Word64
-pieceClassOf links members key (TileCoord x y z) i = do
+-- | The node of the piece of a rebuilt source component's grid that holds void @i@ of a cell, from the scanned membership.
+pieceNodeOf ∷ Map RecordKey Record → ComponentKey → TileCoord → Int → Maybe Node
+pieceNodeOf members key (TileCoord x y z) i = do
   cx ← cutOf 0 (axisValue x)
   cy ← cutOf 1 (axisValue y)
   cz ← cutOf 2 (axisValue z)
   case Map.lookup (KeyPiece key cz cy cx i) members of
-    Just (RecPiece node) → Just (classRoot links node)
-    -- a cell of the component that has no piece (a source cell an edit restored) is in the class the component's root was joined to
-    _ → case Map.lookup (KeyLink (SrcNode key)) links of
-      Just (RecChild q@(ClassNode _)) → Just (classRoot links q)
-      _ → Nothing
+    Just (RecPiece node) → Just node
+    _ → Nothing
   where
     cutOf a v = case Map.lookupLE (KeyCut key a v) members of
       Just (KeyCut k a' c, RecCut) | k == key && a' == a → Just c
       _ → Nothing
+
+-- | The class of the piece of a rebuilt source component's grid that holds void @i@ of a cell, from the scanned membership and links.
+pieceClassOf ∷ Map RecordKey Record → Map RecordKey Record → ComponentKey → TileCoord → Int → Maybe Word64
+pieceClassOf links members key tile i = case pieceNodeOf members key tile i of
+  Just node → Just (classRoot links node)
+  -- a cell of the component that has no piece (a source cell an edit restored) is in the class the component's root was joined to
+  Nothing → case Map.lookup (KeyLink (SrcNode key)) links of
+    Just (RecChild q@(ClassNode _)) → Just (classRoot links q)
+    _ → Nothing

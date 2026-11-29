@@ -885,6 +885,24 @@ reviewSpec = describe "states a review reached" $ do
     observedValue (queryComponentKnown (wEnv edge) (retainedProvider ret) key) `shouldBe` Right True
     fmap length (observedValue (queryComponentParts (wEnv edge) (retainedProvider ret) key)) `shouldBe` Right 1
     mismatches edge ret hist `shouldBe` []
+  it "keeps an untouched shaft's levels in one class when a cut is added beside it" $ do
+    let w = world (caveRow 2 0 1 4 <> [PatchSpec 1 2 1 4 shaft, PatchSpec 4 2 1 4 shaft])
+        (ret, hist) = play w [Swap [((2, 2, 0), stone)], Swap [((4, 2, 2), stone)]]
+        westClasses = [classOf w ret (1, 2, z) | z ← [0 .. 3]]
+    length (Set.toList (Set.fromList westClasses)) `shouldBe` 1
+    mismatches w ret hist `shouldBe` []
+    replays ret
+  it "keeps a known source ramp known and replayable through a change of its material and back" $ do
+    let edge = bareWorld (SourceSpec ["stone", "slab"] [LayerSpec Nothing Nothing "stone" 0] [PatchSpec 0 0 (topEnd - 1) topEnd (SpecSolid "stone" 1)])
+        c = (0, 0, topEnd - 1)
+        (ret, hist) = play edge [Swap [(c, cellOf "slab" 1)]]
+        (full, hist2) = play edge [Swap [(c, stone)], Swap [(c, cellOf "slab" 1)], Swap [(c, cellOf "stone" 1)]]
+    voidAt edge ret c `shouldBe` VoidKnown
+    pendingObligations (retainedHeader ret) `shouldBe` 0
+    mismatches edge ret hist `shouldBe` []
+    voidAt edge full c `shouldBe` VoidKnown
+    mismatches edge full hist2 `shouldBe` []
+    replays full
   it "keeps a level known after the opening that made it known is sealed, and when the end of its mask run is filled" $ do
     let w = rock
         steps = [Narrow (4, 1, z) (maskOf 11) | z ← [0, 1, 2]] <> [Remove (5, 1, 2), Swap [((5, 1, 2), stone)], Swap [((4, 1, 0), stone)]]

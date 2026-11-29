@@ -140,15 +140,18 @@ import Hetoimasia.Terrain.Internal.Connectivity.Index
   , VoidLookup (..)
   , componentBoundaryPage
   , componentRangesRetained
+  , rangeXLo
   , rangeXHi
+  , rangeYLo
   , rangeYHi
+  , rangeZLo
   , rangeZHi
   , memberIndex
   , isExterior
   , lookupVoid
   )
 import Hetoimasia.Terrain.Internal.Discovery.Limits
-import Hetoimasia.Terrain.Internal.Discovery.Rules (allocateClasses, classRoot, pieceClassOf)
+import Hetoimasia.Terrain.Internal.Discovery.Rules (allocateClasses, classRoot, pieceClassOf, pieceNodeOf)
 import Hetoimasia.Terrain.Internal.Discovery.Records
 import Hetoimasia.Terrain.Internal.Source (Source, sourceMaterialList)
 import Hetoimasia.Terrain.Internal.Discovery.Rebuild
@@ -1573,6 +1576,8 @@ retainedFromRecords h entries = do
       (KeyRun _ lo, RecExactRun hi cell) | lo >= bottomLevel && lo < hi && hi <= topExclusive && validPayload (RunExact cell) → Right ()
       (KeyTodo _, RecTodo (Todo _ done)) | done < edgeCount → Right ()
       (KeyMember _ _ lo, RecMember hi (ClassNode _)) | lo >= bottomLevel && lo < hi && hi <= topExclusive → Right ()
+      -- a run that replaced a cell of a source component keeps the component's own space as its class
+      (KeyMember _ _ lo, RecMember hi (SrcNode _)) | lo >= bottomLevel && lo < hi && hi <= topExclusive → Right ()
       (KeyCut _ axis _, RecCut) | axis < 3 → Right ()
       (KeyPiece {}, RecPiece (ClassNode _)) → Right ()
       (KeyLink (ClassNode _), RecFamily mask _) | mask >= 1 && mask <= 7 → Right ()
@@ -2436,8 +2441,64 @@ assembleW env prep solved = do
                     _ → False
           deadLinks = foldW (const 1) (\acc (k, _) → case k of KeyLink node | isDead node → (k, Nothing) : acc; _ → acc) [] (Map.toAscList (prAllLinks prep))
       deadList ← deadLinks
-      w1 ← foldW (const 1) put Map.empty (runUnits <> deadUnits <> deadList <> cutUnits <> todoUnits)
-      w2 ← foldW (const 1) (\m unit → classWrite m unit) w1 (concat [ClassLinkUnit (classNode k) fc kn : [ClassMemberUnit (classNode k) member | member ← fcMembers fc] | (k, fc, (kn, _)) ← classUnits])
+      -- a change of material alone keeps the void of a cell: the class it was in follows it across the change between the source's cell
+      -- and a run of the retained overlay
+      let oldOverlay = prOverlay prep
+          voidy cell = cellShapeKey cell /= Nothing
+          sameVoid = [(t, old, new) | (t, old, new) ← slChanged solved, voidy new, cellShapeKey old == cellShapeKey new]
+          isSrc ov t = case contentAt source ov t of ContentSource _ → True; _ → False
+          memberAdds =
+            [ (KeyMember (Column x y) 0 (axisValue z), Just (RecMember (axisValue z + 1) node))
+            | (t@(TileCoord x y z), _, _) ← sameVoid
+            , isSrc oldOverlay t
+            , not (isSrc fOverlay t)
+            , InComponent key ← [lookupVoid (envConn env) t 0]
+            , let node = fromMaybe (SrcNode key) (pieceNodeOf (prMembers prep) key t 0)
+            ]
+          memberCuts =
+            concat
+              [ case Map.lookupLE (KeyMember col 0 lvl) (prMembers prep) of
+                  Just (KeyMember c 0 mlo, RecMember mhi node) | c == col && mlo <= lvl && lvl < mhi →
+                    [(KeyMember col 0 mlo, Nothing)]
+                      <> [(KeyMember col 0 mlo, Just (RecMember lvl node)) | mlo < lvl]
+                      <> [(KeyMember col 0 (lvl + 1), Just (RecMember mhi node)) | lvl + 1 < mhi]
+                  _ → []
+              | (t@(TileCoord x y z), _, _) ← sameVoid
+              , not (isSrc oldOverlay t)
+              , isSrc fOverlay t
+              , let col = Column x y
+                    lvl = axisValue z
+              ]
+      w1 ← foldW (const 1) put Map.empty (runUnits <> deadUnits <> deadList <> cutUnits <> todoUnits <> memberAdds <> memberCuts)
+      w2a ← foldW (const 1) (\m unit → classWrite m unit) w1 (concat [ClassLinkUnit (classNode k) fc kn : [ClassMemberUnit (classNode k) member | member ← fcMembers fc] | (k, fc, (kn, _)) ← classUnits])
+      -- a cut the final grid added to a component that keeps pieces of other classes divides the cells those pieces name: each
+      -- piece the cut crosses is named again at the lowest cell of every part, so a tile is found in its piece whichever cut it lies by
+      let oldCutsOf key a = Set.fromList [c | (KeyCut k' a' c, RecCut) ← Map.toList (prMembers prep), k' == key, a' == a]
+          finalCutsOf key a = Set.fromList [c | (key', cs) ← Map.toList (fCuts (slFinal solved)), key' == key, (a', c) ← cs, a' == a]
+          newCutsOf key a = Set.toAscList (Set.map toInteger (finalCutsOf key a) `Set.difference` Set.map toInteger (oldCutsOf key a))
+          touchedKeys = Set.fromList [key | (key, _) ← Set.toList (slSrcPairs solved)]
+          retainedPieces = [(k, node) | (k@(KeyPiece key _ _ _ _), RecPiece node) ← Map.toAscList (prMembers prep), Set.member key touchedKeys, not (Map.member k dissolved)]
+          subPieces (KeyPiece key pz py px i, node) =
+            let boxesOf = maybe [] (map fst) (componentRangesRetained (envConn env) key)
+                at = (toInteger px, toInteger py, toInteger pz)
+                containing = [r | r ← boxesOf, rangeXLo r <= toInteger px, toInteger px < rangeXHi r, rangeYLo r <= toInteger py, toInteger py < rangeYHi r, rangeZLo r <= toInteger pz, toInteger pz < rangeZHi r]
+                hiOf a c boxHi = minimum (boxHi : [toInteger n | n ← Set.toList (oldCutsOf key a), toInteger n > c])
+                starts a c hi = c : [n | n ← newCutsOf key a, c < n, n < hi]
+             in case containing of
+                  r : _ →
+                    let (x0, y0, z0) = at
+                        xs = starts 0 x0 (hiOf 0 x0 (rangeXHi r))
+                        ys = starts 1 y0 (hiOf 1 y0 (rangeYHi r))
+                        zs = starts 2 z0 (hiOf 2 z0 (rangeZHi r))
+                     in [ (KeyPiece key (fromInteger zz) (fromInteger yy) (fromInteger xx) i, Just (RecPiece node))
+                        | zz ← zs
+                        , yy ← ys
+                        , xx ← xs
+                        , (xx, yy, zz) /= at
+                        ]
+                  [] → []
+          subPieces _ = []
+      w2 ← foldW (\us → 1 + length us) (\m us → foldl' put m us) w2a (map subPieces retainedPieces)
       -- the writes that change something, and what they add to the retained bytes
       let oldRecord k = case k of
             KeyRun col lo → Map.lookup col (prOverlay prep) >>= Map.lookup lo >>= \(hi, v) → Just (runRecord hi v)
