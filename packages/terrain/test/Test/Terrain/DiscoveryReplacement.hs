@@ -14,6 +14,7 @@ import qualified Data.Set as Set
 import Hetoimasia.Terrain.Cell (Cell (..), Column, cellShapeKey, mkColumn)
 import Hetoimasia.Terrain.Changes
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..))
+import Data.IORef (newIORef, readIORef, writeIORef)
 import Hetoimasia.Terrain.Discovery
 import Hetoimasia.Terrain.Geometry (FaceKind (..))
 import Hetoimasia.Terrain.Opening (airOpenings, cellComponents, connectCells, keyOpenings, openingArea, openingContains, portalOpening, portalsOn)
@@ -24,7 +25,7 @@ import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..))
 import Hetoimasia.Terrain.Source (CellSpec (..), LayerSpec (..), PatchSpec (..), Source, SourceSpec (..))
 import Test.Hspec
 import Test.Terrain.ConnectivityOracle (Cell3, Window (..), inWindow, windowCells)
-import Test.Terrain.DiscoveryHarness (Scene (..), caveRow, groundScene, innerCells, newRig, rigEnv)
+import Test.Terrain.DiscoveryHarness (Scene (..), caveRow, countingProvider, groundScene, innerCells, newRig, rigEnv)
 import Test.Terrain.Model (cellOf, mustSource, mustTile, topEnd)
 
 -- ---------------------------------------------------------------------------
@@ -477,7 +478,7 @@ revisionSpec = describe "the revision rule" $ do
 
 boundedSpec ∷ Spec
 boundedSpec = describe "a cut through space of huge extent" $ do
-  let reads' depth = snd (stageReplacementTraced (wEnv w) (retainedHeader fresh) (retainedProvider fresh) (allowance (wEnv w)) [(mustTile 2 2 (negate (depth `div` 2)), stone)])
+  let reads' depth = let t = snd (stageReplacementTraced (wEnv w) (retainedHeader fresh) (retainedProvider fresh) (allowance (wEnv w)) [(mustTile 2 2 (negate (depth `div` 2)), stone)]) in (length (traceRecords t), length (traceFloors t), length (traceOrdered t))
         where
           w = longShaft depth
       closed depth = exchanged (longShaft depth) fresh [((2, 2, negate (depth `div` 2)), stone)]
@@ -746,6 +747,35 @@ reviewSpec = describe "states a review reached" $ do
         steps = [Remove (3, 2, z) | z ← [0 .. 19]] <> [Swap [((3, 2, 8), stone)]]
         (ret, hist) = play w steps
     mismatches w ret hist `shouldBe` []
+  it "keeps the levels a shaft no longer joins as classes of their own, one family record whatever the extent" $ do
+    let w = rampWorld
+        steps = [Swap [((3, 2, z), stone), ((3, 2, z + 1), stone)] | z ← [2, 4 .. 12]]
+        (ret, hist) = play w steps
+    mismatches w ret hist `shouldBe` []
+    replays ret
+  it "tells every answer the provider gave a step, whatever its size, as an independent count of its requests does" $ do
+    let w = sealedRow
+    calls ← newIORef (0 ∷ Int)
+    let counted = countingProvider calls (retainedProvider fresh)
+        run allow = stageReplacementTraced (wEnv w) (retainedHeader fresh) counted allow [(mustTile 4 2 0, stone)]
+    (outcome, t) ← pure (run (allowance (wEnv w)))
+    outcome `shouldSatisfy` (\o → case o of Right (ExchangeStaged _) → True; _ → False)
+    n ← readIORef calls
+    -- the counting provider counts the exact and floor requests; the ordered ones are the rest of the trace
+    n `shouldBe` length (traceRecords t) + length (traceFloors t)
+    writeIORef calls 0
+    (outcome', t') ← pure (run ((allowance (wEnv w)) {allowReads = 3, allowWrites = 5}))
+    outcome' `shouldSatisfy` (\o → case o of Right (ExchangeStaged _) → True; _ → False)
+    n' ← readIORef calls
+    n' `shouldBe` length (traceRecords t') + length (traceFloors t')
+  it "names the figures a live history needs, above those of one with no replacement" $ do
+    let w = rock
+        live = fst (play w [Swap [((7, 3, 0), stone)], Swap [((7, 3, 0), air)]])
+        tiny = (allowance (wEnv w)) {allowReads = 1}
+        figure ret = case stageRemoval (wEnv w) (retainedHeader ret) (retainedProvider ret) tiny (mustTile 4 1 2) of
+          Left (CapacityBlocked CapacityReads needed _) → needed
+          other → error (show other)
+    figure live - figure fresh `shouldBe` liveEditReads
   it "gives a void made again at a closed position a new identity in a history that holds a replacement" $ do
     let w = rock
         live = fst (play w [Swap [((7, 3, 0), stone)], Swap [((7, 3, 0), air)]])

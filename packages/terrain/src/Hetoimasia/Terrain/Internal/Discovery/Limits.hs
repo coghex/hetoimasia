@@ -39,6 +39,10 @@ module Hetoimasia.Terrain.Internal.Discovery.Limits
   , worstEditWrites
   , worstNarrowReads
   , worstNarrowWrites
+  , liveNodeReads
+  , liveEditReads
+  , liveEditWrites
+  , liveEdgeReads
   , maxRecordBytes
   , headerBytes
   , worstEdgeBytes
@@ -102,6 +106,26 @@ worstNarrowReads = 3 + 3 * findReadsBound
 -- new obligation. A history of removals alone stays within 'worstEditWrites'.
 worstNarrowWrites ∷ Int
 worstNarrowWrites = 3 + 4 + 1
+
+-- | The most records resolving the class of one void reads in a history that holds a replacement: the three cuts of a source component's
+-- grid and its piece, or a run's member, and the link that says whether the class is a family. A history that holds none reads none of
+-- them.
+liveNodeReads ∷ Int
+liveNodeReads = 5
+
+-- | What an edit reads more in a history that holds a replacement: the classes of the runs it joins (at most three), of the cell's
+-- own old void and, for a void it makes, whether it joined anything, and the piece of cells it splits.
+liveEditReads ∷ Int
+liveEditReads = 3 + liveNodeReads + 1 + findReadsBound
+
+-- | What an edit writes more there: the two pieces of a member record it splits and the class and membership of a void it makes
+-- where none was.
+liveEditWrites ∷ Int
+liveEditWrites = 5
+
+-- | What one inspection reads more there: the classes of the two sides of each connection a face makes (a cell has at most one void).
+liveEdgeReads ∷ Int
+liveEdgeReads = 2 * liveNodeReads
 
 -- | A conservative accounted size of the largest single record entry: the key,
 -- the value and the container overhead.

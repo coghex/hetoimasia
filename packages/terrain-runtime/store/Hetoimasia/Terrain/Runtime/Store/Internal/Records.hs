@@ -159,6 +159,7 @@ nodeBytes (SrcNode key) =
 nodeBytes (RunNode col lo) = BS.concat [BS.singleton 1, columnBytes col, biased lo]
 nodeBytes (CellNode col lo) = BS.concat [BS.singleton 2, columnBytes col, biased lo]
 nodeBytes (ClassNode _) = BS.singleton unsupportedTag
+nodeBytes (FamNode _ _ _ _) = BS.singleton unsupportedTag
 
 getNode ∷ ByteString → Maybe Node
 getNode bs = case BS.uncons bs of
@@ -212,6 +213,7 @@ encodeValue (RecExactRun _ _) = BS.singleton unsupportedTag
 encodeValue (RecMember _ _) = BS.singleton unsupportedTag
 encodeValue RecCut = BS.singleton unsupportedTag
 encodeValue (RecPiece _) = BS.singleton unsupportedTag
+encodeValue (RecFamily _ _) = BS.singleton unsupportedTag
 
 -- | The one byte of an encoding a kind the version 2 pages cannot hold gets: no key or value decodes it, so a write of such a
 -- record fails the round-trip check and is refused as malformed, never written as something else.

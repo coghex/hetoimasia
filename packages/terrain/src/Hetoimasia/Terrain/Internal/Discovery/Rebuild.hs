@@ -37,16 +37,21 @@ module Hetoimasia.Terrain.Internal.Discovery.Rebuild
   , areaOf
   , heightGain
 
+    -- * Paid work
+  , Steps (..)
+  , pay
+  , foldW
+  , foldWM
+
     -- * The domain
   , Coarse (..)
-  , domainEdges
-  , findDomain
+  , findDomainW
 
     -- * The final partition
   , Member (..)
   , FinalClass (..)
   , Final (..)
-  , solveFinal
+  , solveFinalW
   ) where
 
 import Control.Monad (guard)
@@ -54,10 +59,9 @@ import Data.Bits (testBit, (.|.))
 import Data.Int (Int64)
 import qualified Data.IntMap.Strict as IntMap
 import Data.IntMap.Strict (IntMap)
-import Data.List (nub, sort, sortOn)
+import Data.List (nub, sort)
 import qualified Data.Map.Strict as Map
 import Data.Map.Strict (Map)
-import Data.Maybe (fromMaybe, isJust, mapMaybe)
 import qualified Data.Set as Set
 import Data.Set (Set)
 import Data.Word (Word8)
@@ -214,6 +218,44 @@ overlapArea as bs = sum [polygonArea (clip a b) | a ← as, b ← bs]
     side (x1, y1) (x2, y2) (px, py) = (x2 - x1) * (py - y1) - (y2 - y1) * (px - x1)
 
 -- ---------------------------------------------------------------------------
+-- Steps that is paid for as it goes
+
+-- | A computation that says what its next unit costs before it does the unit. 'Pay' is the cost of the unit that follows, and the
+-- unit is a lazy value: nothing of it is computed until a caller has paid, so a caller that can afford one unit at a time computes
+-- one unit at a time. The structure of a phase is its list of units; nothing is walked that is not paid for.
+data Steps a = Done a | Pay !Int (Steps a)
+
+instance Functor Steps where
+  fmap f (Done a) = Done (f a)
+  fmap f (Pay n w) = Pay n (fmap f w)
+
+instance Applicative Steps where
+  pure = Done
+  wf <*> wa = wf >>= \f → fmap f wa
+
+instance Monad Steps where
+  Done a >>= k = k a
+  Pay n w >>= k = Pay n (w >>= k)
+
+-- | Pay for the unit that follows.
+pay ∷ Int → Steps ()
+pay n = Pay (max 1 n) (Done ())
+
+-- | A strict left fold over a list consumed lazily, paying @cost x@ before each item.
+foldW ∷ (a → Int) → (b → a → b) → b → [a] → Steps b
+foldW cost f = go
+  where
+    go !acc [] = Done acc
+    go !acc (x : xs) = Pay (max 1 (cost x)) (let acc' = f acc x in acc' `seq` go acc' xs)
+
+-- | The same fold where the step is itself work.
+foldWM ∷ (b → a → Steps b) → b → [a] → Steps b
+foldWM f = go
+  where
+    go !acc [] = Done acc
+    go !acc (x : xs) = f acc x >>= \acc' → acc' `seq` go acc' xs
+
+-- ---------------------------------------------------------------------------
 -- The domain
 
 -- | A coarse node of the old geometry: a source component or one whole run of the overlay.
@@ -242,84 +284,90 @@ coarseAt source conn ov tile@(TileCoord x y z) = case contentAt source ov tile o
 latticeZCuts ∷ Connectivity → Int64 → Int64 → [Int64]
 latticeZCuts conn lo hi = Set.toAscList (fst (Set.split hi (snd (Set.split lo (cZCuts conn)))))
 
--- | The edges of the coarse graph that one run of the overlay makes: its side neighbours over every level of the run, cut
--- wherever the neighbouring column changes content, and the cells above and below it. An edge is found by the portals of the
--- two cells at one level of the segment, which are the same at every level of it.
-runEdges ∷ Source → Connectivity → Overlay → Column → Int64 → Int64 → [(Coarse, Coarse)]
-runEdges source conn ov col@(Column cx cy) lo hi =
-  [ (CoarseRun col lo, other)
-  | (dx, dy) ← [(1, 0), (-1, 0), (0, 1), (0, -1)]
-  , Right nx ← [axisFromInteger (toInteger (axisValue cx) + dx)]
-  , Right ny ← [axisFromInteger (toInteger (axisValue cy) + dy)]
-  , let ncol = Column nx ny
-        bounds = [b | Just runs ← [Map.lookup ncol ov], (l, (h, _)) ← Map.toAscList runs, b ← [l, h], b > lo, b < hi]
-        cuts = sort (nub ([lo, hi] <> bounds <> latticeZCuts conn lo hi))
-  , (s, e) ← zip cuts (drop 1 cuts)
-  , level ← levelsOf ncol s e
-  , Just a ← [tileAt (toInteger (axisValue cx)) (toInteger (axisValue cy)) (toInteger level)]
-  , Just b ← [tileAt (toInteger (axisValue nx)) (toInteger (axisValue ny)) (toInteger level)]
-  , connects a b
-  , other ← coarseAt source conn ov b
-  ]
-    <> [ (CoarseRun col lo, other)
-       | (z0, z1) ← [(hi - 1, hi), (lo, lo - 1)]
-       , z1 /= lo - 1 || lo > minBound
-       , Just a ← [tileAt (toInteger (axisValue cx)) (toInteger (axisValue cy)) (toInteger z0)]
-       , z1 < topExclusive
-       , Just b ← [tileAt (toInteger (axisValue cx)) (toInteger (axisValue cy)) (toInteger z1)]
-       , connects a b
-       , other ← coarseAt source conn ov b
-       ]
+-- | One unit of the edges a run makes: the edges, and what finding them costs. The cost of a segment is one unit, and one more for
+-- each level of it when the neighbour keeps the level as a parameter (each level is a component of its own, so each is an
+-- attachment).
+type EdgeUnit = (Int, [(Coarse, Coarse)])
+
+-- | The units of the edges of one run of the overlay: its side neighbours over every level of the run, cut wherever the neighbouring
+-- column changes content, and the cells above and below it. An edge is found by the portals of the two cells at one level of the
+-- segment, which are the same at every level of it.
+runUnits ∷ Source → Connectivity → Overlay → Column → Int64 → Int64 → [EdgeUnit]
+runUnits source conn ov col@(Column cx cy) lo hi = sides <> verticals
   where
+    here = CoarseRun col lo
+    sides =
+      [ (1, edges)
+      | (dx, dy) ← [(1, 0), (-1, 0), (0, 1), (0, -1)]
+      , Right nx ← [axisFromInteger (toInteger (axisValue cx) + dx)]
+      , Right ny ← [axisFromInteger (toInteger (axisValue cy) + dy)]
+      , let ncol = Column nx ny
+            bounds = case Map.lookup ncol ov of
+              Nothing → []
+              Just runs → [b | (l, (h, _)) ← Map.toAscList (snd (Map.split (lo - 1) (fst (Map.split hi runs)))), b ← [l, h], b > lo, b < hi]
+            cuts = sort (nub ([lo, hi] <> bounds <> latticeZCuts conn lo hi))
+      , (s, e) ← zip cuts (drop 1 cuts)
+      , level ← levelsOf nx ny s e
+      , let edges =
+              [ (here, other)
+              | Just a ← [tileAt (toInteger (axisValue cx)) (toInteger (axisValue cy)) (toInteger level)]
+              , Just b ← [tileAt (toInteger (axisValue nx)) (toInteger (axisValue ny)) (toInteger level)]
+              , connects a b
+              , other ← coarseAt source conn ov b
+              ]
+      ]
+    verticals =
+      [ (1, edges)
+      | (z0, z1) ← [(hi - 1, hi), (lo, lo - 1)]
+      , z1 < topExclusive && z1 > minBound
+      , let edges =
+              [ (here, other)
+              | Just a ← [tileAt (toInteger (axisValue cx)) (toInteger (axisValue cy)) (toInteger z0)]
+              , Just b ← [tileAt (toInteger (axisValue cx)) (toInteger (axisValue cy)) (toInteger z1)]
+              , connects a b
+              , other ← coarseAt source conn ov b
+              ]
+      ]
     connects a b = not (null (connectCells a (contentOpenings (contentAt source ov a)) b (contentOpenings (contentAt source ov b))))
     -- inside a segment the content is uniform; a source component that keeps the level as a parameter is a different component at
-    -- every level of it, so those levels are each an attachment (a family that stays parameterised is the one place a level costs)
-    levelsOf (Column ncx ncy) s e = case tileAt (toInteger (axisValue ncx)) (toInteger (axisValue ncy)) (toInteger s) of
+    -- every level of it
+    levelsOf nx ny s e = case tileAt (toInteger (axisValue nx)) (toInteger (axisValue ny)) (toInteger s) of
       Just t
         | ContentSource _ ← contentAt source ov t
         , InComponent key ← lookupVoid conn t 0
         , any ((== AxisZ) . fst) (keyParameters key) → [s .. e - 1]
       _ → [s]
 
--- | The undirected edges of the coarse graph of an overlay: every run with what lies beside, above and below it.
-domainEdges ∷ Source → Connectivity → Overlay → Map Coarse (Set Coarse)
-domainEdges source conn ov =
-  Map.fromListWith
-    Set.union
-    ( concat
-        [ [(a, Set.singleton b), (b, Set.singleton a)]
-        | (col, lo, hi, _) ← overlayRuns ov
-        , (a, b) ← runEdges source conn ov col lo hi
-        ]
-    )
-
--- | The coarse nodes of the old geometry that a set of changed tiles reaches: the voids of each tile and of its six
--- neighbours, and everything connected to them. Nodes are taken whole, so this holds every old space a changed cell touched or
--- sits beside, and every space those are connected to.
-findDomain ∷ Source → Connectivity → Overlay → Overlay → [TileCoord] → Set Coarse
-findDomain source conn ov finalOv changed = go seeds Set.empty
+-- | The undirected edges of the coarse graph of an overlay, run by run.
+domainEdgesW ∷ Source → Connectivity → Overlay → Steps (Map Coarse (Set Coarse))
+domainEdgesW source conn ov = foldW fst add Map.empty units
   where
-    edges = domainEdges source conn ov
-    -- the old spaces of the changed cells, what they are to hold, the source cells under them (a source component whose cell an
-    -- edit overrode and a later one fills has no cell left, and is rebuilt to say so), and the old space of every neighbour the final
-    -- cell connects to over positive area: a neighbour across a sealed face is not affected
-    seeds =
-      nub
-        ( concat
-            [ coarseAt source conn ov t <> coarseAt source conn finalOv t <> coarseAt source conn Map.empty t
-              <> [ n
-                 | face ← cellFaces
-                 , Right nb ← [neighbourTile face t]
-                 , not (null (connectCells t (contentOpenings (contentAt source finalOv t)) nb (contentOpenings (contentAt source finalOv nb))))
-                 , n ← coarseAt source conn ov nb
-                 ]
-            | t ← changed
-            ]
-        )
-    go [] seen = seen
-    go (n : rest) seen
-      | Set.member n seen = go rest seen
-      | otherwise = go (Set.toList (Map.findWithDefault Set.empty n edges) <> rest) (Set.insert n seen)
+    units = concat [runUnits source conn ov col lo hi | (col, lo, hi, _) ← overlayRuns ov]
+    add m (_, es) = foldl' (\acc (a, b) → Map.insertWith Set.union a (Set.singleton b) (Map.insertWith Set.union b (Set.singleton a) acc)) m es
+
+-- | The coarse nodes of the old geometry that a set of changed tiles reaches: the old spaces of the changed cells, what they are to
+-- hold, the source cells under them, the old space of every neighbour the final cell connects to over positive area, and everything
+-- those are connected to. Nodes are taken whole, so this holds every old space a changed cell touched, and every space those are
+-- connected to.
+findDomainW ∷ Source → Connectivity → Overlay → Overlay → [TileCoord] → Steps (Set Coarse)
+findDomainW source conn ov finalOv changed = do
+  edges ← domainEdgesW source conn ov
+  -- the seeds, a unit for each changed cell and each of its faces
+  seeds ← foldW (const 1) addSeed [] ([Left t | t ← changed] <> [Right (t, face) | t ← changed, face ← cellFaces])
+  -- the walk: a unit for each node taken off the frontier, so a node with many neighbours costs what they are
+  let go [] seen = Done seen
+      go (n : rest) seen
+        | Set.member n seen = Pay 1 (go rest seen)
+        | otherwise = Pay 1 (go (Set.toList (Map.findWithDefault Set.empty n edges) <> rest) (Set.insert n seen))
+  go (reverse seeds) Set.empty
+  where
+    -- the old spaces of the changed cell, what it is to hold and the source cell under it; and the old space of every neighbour the
+    -- final cell connects to over positive area (a neighbour across a sealed face is not affected)
+    addSeed acc (Left t) = reverse (nub (coarseAt source conn ov t <> coarseAt source conn finalOv t <> coarseAt source conn Map.empty t)) <> acc
+    addSeed acc (Right (t, face)) = case neighbourTile face t of
+      Right nb
+        | not (null (connectCells t (contentOpenings (contentAt source finalOv t)) nb (contentOpenings (contentAt source finalOv nb)))) → reverse (coarseAt source conn ov nb) <> acc
+      _ → acc
 
 -- ---------------------------------------------------------------------------
 -- The final partition
@@ -341,6 +389,8 @@ data FinalClass = FinalClass
   -- ^ Whether a cell of the class opens, over positive area, through the upper boundary of the world.
   , fcSize ∷ !Int
   -- ^ The pieces the class holds.
+  , fcFamily ∷ !Word8
+  -- ^ The axes (bit 0 X, 1 Y, 2 Z) along which its instances are classes of their own: zero for an ordinary class.
   }
   deriving stock (Eq, Show)
 
@@ -350,8 +400,8 @@ data Final = Final
   -- ^ The classes in the order of their lowest cell in (z, y, x), the identity order.
   , fCuts ∷ !(Map ComponentKey [(Word8, Integer)])
   -- ^ For every source component of the domain whose pieces are named, the cuts of its grid: the axis and the coordinate.
-  , fUnits ∷ !Int
-  -- ^ The grid cells and edges the work took: what a step is charged.
+  , fDomainRuns ∷ !(Set (Column, Int64))
+  -- ^ The runs of the final overlay that lie over the old runs of the domain and at the changed cells.
   }
   deriving stock (Eq, Show)
 
@@ -375,113 +425,139 @@ data GCell = GCell
 nodeId ∷ GCell → Int → Int
 nodeId c i = gcId c * 8 + i
 
--- | The rebuilt partition of the final terrain of a domain.
+-- | The cuts of the three axes.
+data Cuts = Cuts !(Set Integer) !(Set Integer) !(Set Integer)
+
+cutsOn ∷ Int → Cuts → Set Integer
+cutsOn a (Cuts x y z) = case a of
+  0 → x
+  1 → y
+  _ → z
+
+addCuts ∷ Int → [Integer] → Cuts → Cuts
+addCuts a vs (Cuts x y z) = case a of
+  0 → Cuts (foldl' (flip Set.insert) x vs) y z
+  1 → Cuts x (foldl' (flip Set.insert) y vs) z
+  _ → Cuts x y (foldl' (flip Set.insert) z vs)
+
+-- | The rebuilt partition of the final terrain of a domain, as paid work.
 --
--- The domain is given as the source components it holds and the runs of the /final/ overlay in it (named by column and lower
--- level), with the cuts the components were left with before, so that old knowledge boundaries stay boundaries.
-solveFinal ∷ Source → Connectivity → Overlay → [ComponentKey] → [(Column, Int64)] → Map ComponentKey [(Word8, Integer)] → [TileCoord] → Final
-solveFinal source conn ov srcKeys runKeys oldCuts changed =
-  Final
-    { fClasses = classes
-    , fCuts = cutsOut
-    , fUnits = length cells + 3 * length cells
-    }
+-- The domain is given as the source components it holds and the runs of the /old/ overlay in it (named by column and lower level),
+-- with the cuts the components were left with before, so that old knowledge boundaries stay boundaries. Every unit is paid for before
+-- it is done: a box, a run, a segment of a run, a grid cell, a face, a node, a class, a member.
+solveFinalW ∷ Source → Connectivity → Overlay → Overlay → [ComponentKey] → [(Column, Int64)] → Map ComponentKey [(Word8, Integer)] → [TileCoord] → Steps Final
+solveFinalW source conn old ov srcKeys oldRuns oldCuts changed = do
+  -- the boxes of the source components of the domain, and the cuts they make
+  (boxes, cuts0) ← foldW (const 1) addBox ([], Cuts Set.empty Set.empty Set.empty) srcBoxUnits
+  let srcSet = Set.fromList srcKeys
+  -- the final runs that lie over the old runs of the domain, and those at the changed cells, a unit for each run and each cut of the lattice inside it
+  (runs1, cuts1) ← foldW (const 1) addRunTask (Map.empty, cuts0) domainRunTasks
+  -- every final run that cuts a source box of the domain: an edit inside a component, void or solid, a unit for each segment of each run
+  (runs2, cuts2) ← foldW (const 1) (addHole srcSet) (runs1, cuts1) holeTasks
+  -- the cuts of the lattice inside the runs that are holes, a unit for each
+  cutsH ← foldW (const 1) (\cs c → addCuts 2 [toInteger c] cs) cuts2 [c | ((col, lo), (hi, _)) ← Map.toAscList runs2, not (Map.member (col, lo) runs1), c ← latticeZCuts conn lo hi]
+  -- the changed cells and the cuts the components had before, a unit for each
+  cuts3 ← foldW (const 1) (\cs t → let (x, y, z) = coords t in addCuts 0 [x, x + 1] (addCuts 1 [y, y + 1] (addCuts 2 [z, z + 1] cs))) cutsH changed
+  cuts4 ← foldW (const 1) (\cs (key, a, v) → if Set.member key srcSet then addCuts (fromIntegral a) [v] cs else cs) cuts3 [(key, a, v) | (key, acs) ← Map.toList oldCuts, (a, v) ← acs]
+  let cutX = Set.toAscList (cutsOn 0 cuts4)
+      cutY = Set.toAscList (cutsOn 1 cuts4)
+      cutZ = Set.toAscList (cutsOn 2 cuts4)
+      insertIx m (x, i) = Map.insert x i m
+  -- the index of each axis's cuts, a unit for each cut
+  ixX ← foldW (const 1) insertIx Map.empty (zip cutX [0 ∷ Int ..])
+  ixY ← foldW (const 1) insertIx Map.empty (zip cutY [0 ∷ Int ..])
+  ixZ ← foldW (const 1) insertIx Map.empty (zip cutZ [0 ∷ Int ..])
+  let inside xs lo hi = takeWhile (< hi) (dropWhile (< lo) xs)
+      intervalsIn xs lo hi = let bs = lo : inside xs (lo + 1) hi <> [hi] in zip bs (drop 1 bs)
+      srcCellUnits =
+        [ (OwnSource key, (xa, ya, za), (xb, yb, zb), m)
+        | (key, r, m) ← boxes
+        , (za, zb) ← intervalsIn cutZ (rangeZLo r) (rangeZHi r)
+        , (ya, yb) ← intervalsIn cutY (rangeYLo r) (rangeYHi r)
+        , (xa, xb) ← intervalsIn cutX (rangeXLo r) (rangeXHi r)
+        ]
+      runCellUnits =
+        [ (OwnRun col lo, (x, y, za), (x + 1, y + 1, zb), 0 ∷ Word8)
+        | ((col@(Column cx cy), lo), (hi, _)) ← Map.toAscList runs2
+        , let x = toInteger (axisValue cx)
+              y = toInteger (axisValue cy)
+        , (za, zb) ← intervalsIn cutZ (toInteger lo) (toInteger hi)
+        ]
+  -- the grid cells, one unit each
+  (cellMap, cellList, _) ← foldW (const 1) (addCell ixX ixY ixZ) (Map.empty, [], 0 ∷ Int) (srcCellUnits <> runCellUnits)
+  let cells = reverse cellList
+  -- the nodes and their families
+  uf0 ← foldW (const 1) addNode (UF IntMap.empty IntMap.empty IntMap.empty) [(c, ()) | c ← cells]
+  -- the connections: every cell with the cell beside it on each axis, and with itself where it spans more than one tile
+  uf ← foldW (const 1) (unionAt cellMap ixX ixY ixZ) uf0 [(c, a) | c ← cells, a ← [0, 1, 2 ∷ Int]]
+  -- the classes, one unit a node
+  let nodes = [(c, i) | c ← cells, i ← gcVoids c]
+  accs ← foldW (const 1) (collect uf) Map.empty nodes
+  -- the final classes, in the order of their lowest cell
+  ordered ← foldW (const 1) orderClass Map.empty (Map.toList accs)
+  classes ← foldWM (\acc (_, ra) → (\fc → fc : acc) <$> finishClass uf ra) [] (Map.toDescList ordered)
+  -- the cuts of the grid of each component whose pieces are named, a unit for each
+  cutsOut ← foldW (const 1) addOutCut Map.empty [(key, ax) | (key, r, _) ← boxes, ax ← outCutsOf cutX cutY cutZ r]
+  pure Final {fClasses = classes, fCuts = Map.map Set.toAscList cutsOut, fDomainRuns = Set.fromList (map fst (Map.toList runs1))}
   where
-    -- the boxes of the source components of the domain
-    srcBoxes ∷ [(ComponentKey, CellRange, Word8)]
-    srcBoxes = [(key, r, m) | key ← srcKeys, Just boxes ← [componentRangesRetained conn key], (r, m) ← boxes]
-    -- the final runs of the domain, with their ends
-    domainRuns = [(col, lo, hi, v) | (col, lo) ← runKeys, Just (lo', hi, v) ← [runLookup col lo], lo' == lo]
-    runLookup col lo = do
-      runs ← Map.lookup col ov
-      (hi, v) ← Map.lookup lo runs
-      pure (lo, hi, v)
-    -- every final run that cuts a source box of the domain: an edit inside a component, void or solid
-    holeRuns =
-      [ (col, lo, hi, v)
-      | (col@(Column cx cy), lo, hi, v) ← overlayRuns ov
-      , let x = toInteger (axisValue cx)
-            y = toInteger (axisValue cy)
-      , any (\(_, r, _) → x >= rangeXLo r && x < rangeXHi r && y >= rangeYLo r && y < rangeYHi r && toInteger hi > rangeZLo r && toInteger lo < rangeZHi r) srcBoxes
-      ]
-    allRuns = Map.elems (Map.fromList [((c, l), (c, l, h, v)) | (c, l, h, v) ← domainRuns <> holeRuns])
-    changedCoords = [(toInteger (axisValue x), toInteger (axisValue y), toInteger (axisValue z)) | TileCoord x y z ← changed]
-    -- the cuts of each axis
-    cutsFor axis =
-      Set.toAscList . Set.fromList $
-        concat
-          [ [lo, hi]
-          | (_, r, _) ← srcBoxes
-          , let (lo, hi) = axisRange axis r
-          ]
-          <> concat
-            [ [lo', hi']
-            | (Column cx cy, lo, hi, _) ← allRuns
-            , let (lo', hi') = case axis of
-                    0 → (toInteger (axisValue cx), toInteger (axisValue cx) + 1)
-                    1 → (toInteger (axisValue cy), toInteger (axisValue cy) + 1)
-                    _ → (toInteger lo, toInteger hi)
-            ]
-          <> concat [[c, c + 1] | t ← changedCoords, let c = coordOf axis t]
-          <> [c | (_, cs) ← Map.toList oldCuts, (a, c) ← cs, fromIntegral a == axis]
-          <> perLevelCuts axis
-    coordOf axis (x, y, z) = case axis of
-      0 → x
-      1 → y
-      _ → z
+    coords (TileCoord x y z) = (toInteger (axisValue x), toInteger (axisValue y), toInteger (axisValue z))
+    srcBoxUnits = [(key, r, m) | key ← srcKeys, Just bs ← [componentRangesRetained conn key], (r, m) ← bs]
     axisRange axis r = case axis of
       0 → (rangeXLo r, rangeXHi r)
       1 → (rangeYLo r, rangeYHi r)
       _ → (rangeZLo r, rangeZHi r)
-    -- a run that holds edited cells, other than air, has a void of its own at every level
-    perLevelCuts axis
-      | axis == (2 ∷ Int) =
-          concat [[toInteger l .. toInteger h] | (_, l, h, v) ← allRuns, isCellRun v]
-      | otherwise = []
+    addBox (bs, cs) (key, r, m) =
+      let ends a = let (lo, hi) = axisRange a r in [lo, hi] <> (if testBit m a && hi - lo > 1 then [lo + 1, hi - 1] else [])
+          cs' = addCuts 0 (ends 0) (addCuts 1 (ends 1) (addCuts 2 (ends 2) cs))
+       in ((key, r, m) : bs, cs')
+    -- the final runs over the old runs of the domain and at the changed cells, and the cuts of the lattice inside each: a unit apiece
+    domainRunTasks =
+      concat
+        [ concat [DRun col flo fhi v : [DCut c | c ← latticeZCuts conn flo fhi] | (flo, fhi, v) ← overlapping col lo hi]
+        | (col, lo, hi) ← [(col, lo, maybe (lo + 1) fst (Map.lookup col old >>= Map.lookup lo)) | (col, lo) ← oldRuns] <> [(Column x y, axisValue z, axisValue z + 1) | TileCoord x y z ← changed]
+        ]
+    overlapping col lo hi = case Map.lookup col ov of
+      Nothing → []
+      Just fruns → [(flo, fhi, v) | (flo, (fhi, v)) ← Map.toAscList (maybe id (\(l, r) → Map.insert l r) (Map.lookupLE lo fruns) (snd (Map.split (lo - 1) (fst (Map.split hi fruns))))), fhi > lo, flo < hi]
+    addRunTask (rs, cs) task = case task of
+      DRun col@(Column cx cy) flo fhi v → (Map.insert (col, flo) (fhi, v) rs, runCuts (toInteger (axisValue cx)) (toInteger (axisValue cy)) flo fhi v cs)
+      DCut c → (rs, addCuts 2 [toInteger c] cs)
+    -- a run is a hole when one of its levels is a cell of a source component of the domain: a unit for each segment of each run
+    holeTasks = [(col, lo, hi, v, s) | (col, lo, hi, v) ← overlayRuns ov, s ← lo : latticeZCuts conn lo hi]
+    addHole srcSet (rs, cs) (col@(Column cx cy), lo, hi, v, s)
+      | Map.member (col, lo) rs = (rs, cs)
+      | inDomain = (Map.insert (col, lo) (hi, v) rs, runCuts (toInteger (axisValue cx)) (toInteger (axisValue cy)) lo hi v cs)
+      | otherwise = (rs, cs)
+      where
+        inDomain = case tileAt (toInteger (axisValue cx)) (toInteger (axisValue cy)) (toInteger s) of
+          Just t → any (\k → Set.member k srcSet) [key | i ← [0 .. length (cellComponents (contentOpenings (ContentSource (cellAt source emptyChanges t)))) - 1], InComponent key ← [lookupVoid conn t i]]
+          Nothing → False
+    -- the cuts a run makes: its column, its ends and, for a run of cells with a void of their own, the first and last level (a family
+    -- along z keeps only those two levels meeting what lies beyond the run). The cuts of the lattice inside it are tasks of their own.
+    runCuts x y lo hi v cs =
+      addCuts 0 [x, x + 1] $
+        addCuts 1 [y, y + 1] $
+          addCuts 2 ([toInteger lo, toInteger hi] <> (if isCellRun v && hi - lo > 1 then [toInteger lo + 1, toInteger hi - 1] else [])) cs
     isCellRun (RunTag ReplaceAir) = False
     isCellRun _ = True
-    -- the cuts that a family along an axis needs: the first and the last level stand alone, because only they meet what
-    -- lies beyond the box on that axis
-    familyAxisCuts axis =
-      concat
-        [ [lo + 1, hi - 1]
-        | (_, r, m) ← srcBoxes
-        , testBit m axis
-        , let (lo, hi) = axisRange axis r
-        , hi - lo > 1
-        ]
-    cutLists = [Set.toAscList (Set.fromList (cutsFor a <> familyAxisCuts a)) | a ← [0, 1, 2]]
-    cutX = cutLists !! 0
-    cutY = cutLists !! 1
-    cutZ = cutLists !! 2
-    index xs = Map.fromList (zip xs [0 ∷ Int ..])
-    ixX = index cutX
-    ixY = index cutY
-    ixZ = index cutZ
-    inside xs lo hi = takeWhile (< hi) (dropWhile (< lo) xs)
-    intervalsIn xs lo hi = let bs = lo : inside xs (lo + 1) hi <> [hi] in zip bs (drop 1 bs)
-    -- the grid cells of the source boxes
-    srcCells ∷ [(Owner, Cell3, Cell3, Word8)]
-    srcCells =
-      [ (OwnSource key, (xa, ya, za), (xb, yb, zb), m)
-      | (key, r, m) ← srcBoxes
-      , (za, zb) ← intervalsIn cutZ (rangeZLo r) (rangeZHi r)
-      , (ya, yb) ← intervalsIn cutY (rangeYLo r) (rangeYHi r)
-      , (xa, xb) ← intervalsIn cutX (rangeXLo r) (rangeXHi r)
-      ]
-    -- the grid cells of the runs
-    runCells ∷ [(Owner, Cell3, Cell3, Word8)]
-    runCells =
-      [ (OwnRun col lo, (x, y, za), (x + 1, y + 1, zb), 0)
-      | (col@(Column cx cy), lo, hi, v) ← domainRuns
-      , let x = toInteger (axisValue cx)
-            y = toInteger (axisValue cy)
-      , (za, zb) ← intervalsIn cutZ (toInteger lo) (toInteger hi)
-      , let _ = v
-      ]
-    cells ∷ [GCell]
-    cells = zipWith mk [0 ..] (mapMaybe usable (srcCells <> runCells))
-    usable (owner, lo@(x, y, z), hi, m) = do
+    bit' a = (2 ∷ Word8) ^ a
+    spans a (x0, y0, z0) (x1, y1, z1) = case a of
+      0 → x1 - x0 > 1
+      1 → y1 - y0 > 1
+      _ → z1 - z0 > 1
+    familyAxes owner lo hi m content = case owner of
+      OwnSource _ → foldl' (.|.) 0 [bit' a | a ← [0, 1, 2 ∷ Int], testBit m a, spans a lo hi]
+      OwnRun _ _ → case content of
+        ContentCell _ | spans (2 ∷ Int) lo hi → bit' (2 ∷ Int)
+        _ → 0
+    addCell ixX ixY ixZ (cm, acc, n) (owner, lo@(x, y, z), hi, m) = case usable owner lo m of
+      Nothing → (cm, acc, n)
+      Just (content, voids) →
+        let c = GCell n owner lo hi content voids (familyAxes owner lo hi m content)
+         in (Map.insert (ixX Map.! x, ixY Map.! y, ixZ Map.! z) c cm, c : acc, n + 1)
+      where
+        _unused = (hi, y)
+    usable owner (x, y, z) _ = do
       tile ← tileAt x y z
       let content = contentAt source ov tile
           voids = case (owner, content) of
@@ -490,51 +566,8 @@ solveFinal source conn ov srcKeys runKeys oldCuts changed =
             (OwnRun _ _, ContentCell _) → [0 .. contentVoidCount content - 1]
             _ → []
       guard (not (null voids))
-      pure (owner, lo, hi, m, content, voids)
-    mk n (owner, lo, hi, m, content, voids) = GCell n owner lo hi content voids (familyAxes owner lo hi m)
-    familyAxes owner lo hi m = case owner of
-      OwnSource _ → foldl' (.|.) 0 [bit' a | a ← [0, 1, 2 ∷ Int], testBit m a, spans a lo hi]
-      OwnRun _ _ → 0
-    bit' a = (2 :: Word8) ^ a
-    spans a (x0, y0, z0) (x1, y1, z1) = case a of
-      0 → x1 - x0 > 1
-      1 → y1 - y0 > 1
-      _ → z1 - z0 > 1
-    cellMap ∷ Map (Int, Int, Int) GCell
-    cellMap = Map.fromList [(gridIndex c, c) | c ← cells]
-    gridIndex c =
-      let (x, y, z) = gcLo c
-       in (ixX Map.! x, ixY Map.! y, ixZ Map.! z)
-    -- the edges: for every cell and axis, the cell beside it on the high side
-    edges ∷ [((GCell, Int), (GCell, Int))]
-    edges = concat [cellEdges c a | c ← cells, a ← [0, 1, 2 ∷ Int]]
-    cellEdges c a =
-      [ ((c, i), (d, j))
-      | Just d ← [Map.lookup (step (gridIndex c) a) cellMap]
-      , Just ta ← [tileAtHi c a]
-      , Just tb ← [tileAtLo d a]
-      , conn' ← connectCells ta (contentOpenings (gcContent c)) tb (contentOpenings (gcContent d))
-      , let i = componentRefIndex (connectionFrom conn')
-            j = componentRefIndex (connectionTo conn')
-      , i `elem` gcVoids c
-      , j `elem` gcVoids d
-      ]
-        <> [ ((c, i), (c, j))
-           | spans a (gcLo c) (gcHi c)
-           , Just ta ← [tileAtLo c a]
-           , Just tb ← [tileAtSecond c a]
-           , conn' ← connectCells ta (contentOpenings (gcContent c)) tb (contentOpenings (gcContent c))
-           , let i = componentRefIndex (connectionFrom conn')
-                 j = componentRefIndex (connectionTo conn')
-           , i /= j
-           , i `elem` gcVoids c
-           , j `elem` gcVoids c
-           ]
-    step (i, j, k) a = case a of
-      0 → (i + 1, j, k)
-      1 → (i, j + 1, k)
-      _ → (i, j, k + 1)
-    tileAtLo c a = let (x, y, z) = gcLo c in case a of _ → tileAt x y z
+      pure (content, voids)
+    tileAtLo c = let (x, y, z) = gcLo c in tileAt x y z
     tileAtHi c a =
       let (x, y, z) = gcLo c
           (x1, y1, z1) = gcHi c
@@ -548,104 +581,102 @@ solveFinal source conn ov srcKeys runKeys oldCuts changed =
             0 → tileAt (x + 1) y z
             1 → tileAt x (y + 1) z
             _ → tileAt x y (z + 1)
-    -- the nodes, and a node's union-find
-    nodes = [(c, i) | c ← cells, i ← gcVoids c]
     selfConnected c i a =
       or
         [ componentRefIndex (connectionFrom k) == i && componentRefIndex (connectionTo k) == i
         | spans a (gcLo c) (gcHi c)
-        , Just ta ← [tileAtLo c a]
+        , Just ta ← [tileAtLo c]
         , Just tb ← [tileAtSecond c a]
         , k ← connectCells ta (contentOpenings (gcContent c)) tb (contentOpenings (gcContent c))
         ]
-    -- the family of a node: the axes its levels are separate along
     familyOf c i = foldl' (.|.) 0 [bit' a | a ← [0, 1, 2 ∷ Int], testBit (gcFamily c) a, not (selfConnected c i a)]
-    -- the extent of a family on the axes it is a family along, and nothing on the others
     extentOf m c =
       let (x0, y0, z0) = gcLo c
           (x1, y1, z1) = gcHi c
           on a r = if testBit m a then r else (0, 0)
        in (on 0 (x0, x1), on 1 (y0, y1), on 2 (z0, z1))
-    uf0 = UF (IntMap.fromList [(nodeId c i, nodeId c i) | (c, i) ← nodes]) (IntMap.fromList [(nodeId c i, 1) | (c, i) ← nodes]) (IntMap.fromList [(nodeId c i, (m, extentOf m c)) | (c, i) ← nodes, let m = familyOf c i, m /= 0])
-    uf = foldl' (\u ((a, i), (b, j)) → union u (nodeId a i) (nodeId b j)) uf0 edges
-    -- the sky: a cell at the top of the world with a portal of positive area on its upper face
-    skyNodes =
-      [ nodeId c i
-      | (c, i) ← nodes
-      , let (_, _, z1) = gcHi c
-      , z1 == toInteger topExclusive
-      , any (\p → portalComponent p == i && openingArea (portalOpening p) > 0) (portalsOn TopFace (contentOpenings (gcContent c)))
-      ]
-    skyRoots = Set.fromList [find uf n | n ← skyNodes]
-    -- classes: roots, then family roots expanded level by level
-    rootsOf = Map.fromListWith (<>) [(find uf (nodeId c i), [(c, i)]) | (c, i) ← nodes]
-    classList =
-      concat
-        [ case IntMap.lookup root (ufFamily uf) of
-            Nothing → [(minKey members, members, Nothing, Set.member root skyRoots)]
-            Just (m, _) → [(k, members, Just off, False) | (k, off) ← familyOffsets m members]
-        | (root, members) ← Map.toList rootsOf
-        ]
-    minKey members = minimum [(z, y, x) | (c, _) ← members, let (x, y, z) = gcLo c]
-    -- the instances of a family, each with its offset from the lowest cell of every member and the key it is ordered by
-    familyOffsets m members =
-      [ ((kz + oz, ky + oy, kx + ox), (ox, oy, oz))
-      | (c, _) ← take 1 members
-      , let (x0, y0, z0) = gcLo c
-            (x1, y1, z1) = gcHi c
-            (kz, ky, kx) = minKey members
-      , oz ← if testBit m 2 then [0 .. z1 - z0 - 1] else [0]
-      , oy ← if testBit m 1 then [0 .. y1 - y0 - 1] else [0]
-      , ox ← if testBit m 0 then [0 .. x1 - x0 - 1] else [0]
-      ]
-    ordered = sortOn (\(k, _, _, _) → k) classList
-    classes = [mkClass members off sky | (_, members, off, sky) ← ordered]
-    mkClass members off sky =
-      FinalClass
-        { fcMembers = coalesceRuns (concat [memberOf c i off | (c, i) ← members])
-        , fcCells = [cell | (c, i) ← members, Just cell ← [cellTile c i off]]
-        , fcSky = sky
-        , fcSize = length members
-        }
-    cellTile c i off =
+    addNode uf (c, _) = foldl' (\u i → let n = nodeId c i; m = familyOf c i in u {ufParent = IntMap.insert n n (ufParent u), ufSize = IntMap.insert n 1 (ufSize u), ufFamily = if m /= 0 then IntMap.insert n (m, extentOf m c) (ufFamily u) else ufFamily u}) uf (gcVoids c)
+    stepIx (i, j, k) a = case a of
+      0 → (i + 1, j, k)
+      1 → (i, j + 1, k)
+      _ → (i, j, k + 1)
+    unionAt cellMap ixX ixY ixZ uf (c, a) =
       let (x, y, z) = gcLo c
-          (ox, oy, oz) = fromMaybe (0, 0, 0) off
-       in (\t → (t, i)) <$> tileAt (x + ox) (y + oy) (z + oz)
-    memberOf c i off =
-      let (x, y, z) = gcLo c
-          (x1, y1, z1) = gcHi c
-          (ox, oy, oz) = fromMaybe (0, 0, 0) off
-       in case gcOwner c of
-            OwnSource key → [MemberPiece key (x + ox, y + oy, z + oz) i]
-            OwnRun col _ → [MemberRun col (fromInteger (z + oz)) (fromInteger (z + oz + (if isJust off then 1 else z1 - z))) i | let _ = (x1, y1)]
-    coalesceRuns ms = go (sort ms)
-      where
-        go (MemberRun c1 l1 h1 i1 : MemberRun c2 l2 h2 i2 : rest)
-          | c1 == c2 && i1 == i2 && h1 == l2 = go (MemberRun c1 l1 h2 i1 : rest)
-        go (m : rest) = m : go rest
-        go [] = []
-    cutsOut =
-      Map.map (Set.toAscList . Set.fromList) $
-        Map.fromListWith
-          (<>)
-          ( [ (key, [(fromIntegral a, c) | a ← [0, 1, 2 ∷ Int], c ← cutsAlong a lo hi])
-            | (key, r, _) ← srcBoxes
-            , let lo = (rangeXLo r, rangeYLo r, rangeZLo r)
-                  hi = (rangeXHi r, rangeYHi r, rangeZHi r)
+          here = (ixX Map.! x, ixY Map.! y, ixZ Map.! z)
+          across =
+            [ (nodeId c i, nodeId d j)
+            | Just d ← [Map.lookup (stepIx here a) cellMap]
+            , Just ta ← [tileAtHi c a]
+            , Just tb ← [tileAtLo d]
+            , k ← connectCells ta (contentOpenings (gcContent c)) tb (contentOpenings (gcContent d))
+            , let i = componentRefIndex (connectionFrom k)
+                  j = componentRefIndex (connectionTo k)
+            , i `elem` gcVoids c
+            , j `elem` gcVoids d
             ]
-              <> [ (key, [(fromIntegral a, c) | a ← [0, 1, 2 ∷ Int], testBit m a, c ← [coordOf a lo .. coordOf a hi]])
-                 | (_, members, Just _, _) ← classList
-                 , (c', _) ← members
-                 , OwnSource key ← [gcOwner c']
-                 , let lo = gcLo c'
-                       hi = gcHi c'
-                       m = gcFamily c'
-                 ]
-          )
-    cutsAlong a (xl, yl, zl) (xh, yh, zh) = case a of
-      0 → xl : inside cutX xl xh
-      1 → yl : inside cutY yl yh
-      _ → zl : inside cutZ zl zh
+          within =
+            [ (nodeId c i, nodeId c j)
+            | spans a (gcLo c) (gcHi c)
+            , Just ta ← [tileAtLo c]
+            , Just tb ← [tileAtSecond c a]
+            , k ← connectCells ta (contentOpenings (gcContent c)) tb (contentOpenings (gcContent c))
+            , let i = componentRefIndex (connectionFrom k)
+                  j = componentRefIndex (connectionTo k)
+            , i /= j
+            , i `elem` gcVoids c
+            , j `elem` gcVoids c
+            ]
+       in foldl' (\u (p, q) → union u p q) uf (across <> within)
+    -- one node taken into its class: the class's lowest cell in (z, y, x) (the order of identities), its pieces and the sky: a cell at the
+    -- top of the world with a portal of positive area on its upper face
+    collect uf acc (c, i) =
+      let root = find uf (nodeId c i)
+          (x, y, z) = gcLo c
+          (_, _, z1) = gcHi c
+          sky = z1 == toInteger topExclusive && any (\p → portalComponent p == i && openingArea (portalOpening p) > 0) (portalsOn TopFace (contentOpenings (gcContent c)))
+          cellsOf = [(t, i) | Just t ← [tileAtLo c]]
+          part = ClassAcc (z, y, x) (Set.singleton (memberOf c i)) cellsOf 1 sky
+       in Map.insertWith mergeAcc root part acc
+    mergeAcc (ClassAcc k1 m1 c1 n1 s1) (ClassAcc k2 m2 c2 n2 s2) = ClassAcc (min k1 k2) (Set.union m1 m2) (c1 <> c2) (n1 + n2) (s1 || s2)
+    memberOf c i =
+      let (x, y, z) = gcLo c
+          (_, _, z1) = gcHi c
+       in case gcOwner c of
+            OwnSource key → MemberPiece key (x, y, z) i
+            OwnRun col _ → MemberRun col (fromInteger z) (fromInteger z1) i
+    -- the classes in the order of their lowest cell: a unit each
+    orderClass acc (root, a) = Map.insert (caKey a) (root, a) acc
+    -- one class, its members coalesced: a unit for each
+    finishClass uf (root, a) = do
+      ms ← foldW (const 1) coalesceStep [] (Set.toAscList (caMembers a))
+      let fam = maybe 0 fst (IntMap.lookup root (ufFamily uf))
+      pure
+        FinalClass
+          { fcMembers = reverse ms
+          , fcCells = caCells a
+          , fcSky = caSky a && fam == 0
+          , fcSize = caSize a
+          , fcFamily = fam
+          }
+    coalesceStep acc m = case (acc, m) of
+      (MemberRun c1 l1 h1 i1 : rest, MemberRun c2 l2 h2 i2) | c1 == c2 && i1 == i2 && h1 == l2 → MemberRun c1 l1 h2 i1 : rest
+      _ → m : acc
+    outCutsOf cutX cutY cutZ r =
+      let inside xs lo hi = takeWhile (< hi) (dropWhile (< lo) xs)
+       in [(0 ∷ Word8, rangeXLo r)] <> [(0, c) | c ← inside cutX (rangeXLo r) (rangeXHi r)] <> [(1, rangeYLo r)] <> [(1, c) | c ← inside cutY (rangeYLo r) (rangeYHi r)] <> [(2, rangeZLo r)] <> [(2, c) | c ← inside cutZ (rangeZLo r) (rangeZHi r)]
+    addOutCut m (key, ax) = Map.insertWith Set.union key (Set.singleton ax) m
+
+-- | One unit of the runs a domain's final terrain holds: a run, or a cut of the lattice inside one.
+data DTask = DRun !Column !Int64 !Int64 !RunValue | DCut !Int64
+
+-- | A class while its nodes are taken in: the lowest cell it holds, its pieces, one tile of each, how many there are and whether it reaches the sky.
+data ClassAcc = ClassAcc
+  { caKey ∷ !(Integer, Integer, Integer)
+  , caMembers ∷ !(Set Member)
+  , caCells ∷ ![(TileCoord, Int)]
+  , caSize ∷ !Int
+  , caSky ∷ !Bool
+  }
 
 -- ---------------------------------------------------------------------------
 -- Union-find with families

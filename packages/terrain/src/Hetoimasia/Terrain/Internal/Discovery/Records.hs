@@ -78,6 +78,9 @@ data Node
   | RunNode !Column !Int64
   | CellNode !Column !Int64
   | ClassNode !Word64
+  | -- | One instance of a rebuilt /family/: levels (or rows) that are classes of their own, named by the family's class and the
+    -- coordinates of the instance on the axes the family spans (zero on the others). A family is one record whatever its extent.
+    FamNode !Word64 !Int64 !Int64 !Int64
   deriving stock (Eq, Ord, Show)
 
 -- | The ordered key of a retained record. Runs of one column are adjacent and
@@ -130,6 +133,9 @@ data Record
   | RecMember !Int64 !Node
   | RecCut
   | RecPiece !Node
+  | -- | The link of a rebuilt class that is a family: the axes (bit 0 X, 1 Y, 2 Z) along which its instances are separate classes,
+    -- and whether an instance is known until a record says otherwise.
+    RecFamily !Word8 !Bool
   deriving stock (Eq, Show)
 
 -- | The authority every candidate is bound to: the arena incarnation and the
@@ -207,6 +213,7 @@ nodeKeyBytes (SrcNode _) = 96
 nodeKeyBytes (RunNode _ _) = 40
 nodeKeyBytes (CellNode _ _) = 40
 nodeKeyBytes (ClassNode _) = 16
+nodeKeyBytes (FamNode _ _ _ _) = 40
 
 -- | The container overhead of one retained entry.
 entryOverheadBytes ∷ Int
@@ -232,6 +239,7 @@ recordBytes (RecExactRun _ _) = 24
 recordBytes (RecMember _ node) = 8 + nodeKeyBytes node
 recordBytes RecCut = 0
 recordBytes (RecPiece node) = nodeKeyBytes node
+recordBytes (RecFamily _ _) = 8
 
 -- | The accounted bytes of one entry: key, value and container overhead. At most
 -- 'Hetoimasia.Terrain.Internal.Discovery.Limits.maxRecordBytes'.

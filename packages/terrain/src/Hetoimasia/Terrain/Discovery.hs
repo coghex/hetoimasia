@@ -208,6 +208,10 @@ module Hetoimasia.Terrain.Discovery
     -- * Worst-case costs
   , maxLinkChain
   , worstEdgeReads
+  , liveNodeReads
+  , liveEditReads
+  , liveEditWrites
+  , liveEdgeReads
   , worstEdgeWrites
   , worstEditReads
   , worstEditWrites
@@ -284,6 +288,8 @@ module Hetoimasia.Terrain.Discovery
   , stepReplacement
   , stageReplacement
   , stageReplacementTraced
+  , stepReplacementTraced
+  , Trace (..)
   , preparationReads
   , queryContent
   , queryClass
