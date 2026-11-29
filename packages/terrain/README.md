@@ -821,6 +821,7 @@ has). There is no closure, pointer identity or auxiliary heap index.
 | `KeyMember column i lo` | `RecMember hi class` | void `i` of the cells `[lo, hi)` of a column is in a class a replacement rebuilt |
 | `KeyCut component axis at` | `RecCut` | the grid of a source component that a replacement rebuilt is cut at this coordinate of the axis |
 | `KeyPiece component z y x i` | `RecPiece class` | void `i` of the piece of that grid whose lowest cell is `(x, y, z)` is in a class a replacement rebuilt |
+| `KeyLink (ClassNode id)` | `RecFamily axes known` | the class is a family: its instances along those axes are classes of their own, each known as `known` says until its link says otherwise |
 
 Runs of a column are disjoint, and two that touch carry different payloads: equal
 neighbours coalesce, so an edit splits, shrinks or merges runs exactly as the
@@ -914,8 +915,11 @@ joins that once made it. The domain is every old space a changed cell touched or
 the spaces the changed cells are to hold, and the old geometry's connections between them, so a distant bypass is inside it
 however far it runs. Its final terrain is cut into a grid, the compiled lattice's boxes refined at every box end, run end and changed
 cell, and the grid's cells are joined across every face whose openings connect over positive area. The classes are the connected sets.
-A box whose cells do not connect along an axis it spans (stacked closed ramps, a level parameter a shaft removed) is a family along
-that axis: its levels are separate until something joins them, and a family joined to a cell that spans its levels is one class.
+A box (or a run of edited cells) whose cells do not connect along an axis it spans (stacked closed ramps, a level parameter a shaft
+removed) is a family along that axis: its levels are separate until something joins them, and a family joined to a cell that spans its
+levels is one class. A family that stays separate is one class record, `RecFamily`, whatever its extent: its instances are the nodes
+`FamNode class x y z` (the coordinates on the axes of the family), each an unknown or known singleton by the family's default until a
+link says otherwise; no level is enumerated.
 Each class takes a fresh identity (`ClassNode`) and is **known exactly when it reaches the open sky or shares positive volume with
 space that was known before**: a cell that keeps a void keeps the knowledge of the old void only where the new void and the old one
 open over a common part of the cell, and a class cut off from known space stays unknown. Filled volume has no void, and a solid
@@ -940,6 +944,12 @@ when every part is known and answers nothing otherwise (the boundary of a part t
 cell with `queryCell`). `planRegionKnowledgeOf` plans a region of such a history cell by cell, so a region's answer equals `queryCell` at
 every cell.
 
+**Obligations and renewal.** An obligation a replacement consumes keeps its sequence: it becomes a record `Todo tile 0` that the head
+passes (a marker at the head is dropped at once), so a sequence number once issued names the same work or its end
+(`queryObligation` answers `Expanded`), and the next edit takes the next sequence. In a history that holds a replacement a void that an ordinary
+removal or narrowing makes and that joins nothing is given a fresh class and its membership, so no void is named by a position
+that once held another.
+
 **Private steps.** The work can be large (the space around a filled cell can be the whole sky), so it is prepared in steps of a
 bounded allowance each and only a complete preparation is a candidate. `beginReplacement` validates the request and returns a
 `Preparation`; `stepReplacement` performs as many primitives as one allowance affords and returns `PreparedProgress` with the
@@ -947,13 +957,18 @@ preparation to go on from, `PreparedSuspended` on a record the provider has not 
 `PreparedStaged` with the complete candidate, or a typed refusal when it cannot make even its first primitive, naming the figure that
 primitive needs and the figure it had; dropping a preparation leaves the base, its revisions and its obligations as they were.
 `stageReplacement` runs the steps with one allowance each. The phases are the resolution of the current cells, the ordered reads of every
-run and of every membership record (`fetchNext`), the pure work of the domain and the final grid (charged afterwards, one working record
-a unit, in the units of its structure: boxes, runs and grid cells, never levels), the reads of what the old classes of the final cells
-knew, the reads of the links the domain dissolves and of the unfinished obligations, and the assembly of the candidate. Every provider
-read and every working record is charged through the one `charge` function before it is made; the working records of a preparation and the
-candidate it ends with are not limited by one allowance's write or delta figures, but each step's reads, working writes and scratch are,
-and between steps the preparation is plain data a caller keeps. The only state that grows with the cut is the working data; what a step
-holds live does not. Two spans of a shaft that differ by orders of magnitude cost the same.
+run and of every membership record (`fetchNext`), the work of the domain and the final grid, the reads of what the old classes of the final
+cells knew, the reads of the links the domain dissolves and of the unfinished obligations, and the assembly of the candidate. One mechanism
+pays for all of it: the work of a phase is a walk of paid units (`Steps`: `Pay n` the cost of the unit that follows, then the unit, a lazy
+value that is computed only after it is paid), and a unit is one thing: a box, a run, a segment of a run, a level of a parameterised
+attachment, a grid cell, a face, a node, a class, a member, a write. A step does the units its allowance affords and no more; a unit
+whose cost is more than the allowance can ever give is the refusal, naming that cost. A provider read inside a unit is one read: the
+answers a step had been given when it ended are kept in the preparation, and the unit goes on from them, a read at a time, so a step of one record
+completes a unit that needs several. Every provider read and every working record is charged through the one `charge` function before it
+is made; the working records of a preparation and the candidate it ends with are not limited by one allowance's write or delta figures,
+but each step's reads, working writes and scratch are. `stageReplacementTraced` and `stepReplacementTraced` return every answer the
+provider gave (`Trace`: the exact records, the floors and the ordered reads, the completed prefix of a step that ended early included).
+Two spans of a shaft that differ by orders of magnitude cost the same.
 
 ### The read set of an operation
 
@@ -1107,7 +1122,8 @@ above and the minimums of the byte fields follow them. These figures do not chan
 that holds none reads exactly the records it always read. In a history that holds one an operation also resolves the class of
 each void it names from its membership (at most four more reads a void: three cuts and a piece, or one member), and an edit
 that splits a piece of cells rewrites at most two member records; a configuration valid for today's figures that cannot fund such an
-operation gets `CapacityBlocked` with the resource, never an indefinite pending state. A replacement has no fixed figure: its steps
+operation gets `CapacityBlocked` with the resource and the figure it needs, never an indefinite pending state: `liveNodeReads` (5) for each
+void it names, `liveEditReads`, `liveEditWrites` and `liveEdgeReads` for an edit and an inspection. A replacement has no fixed figure: its steps
 are bounded by the allowance each is given, and what it needs to begin one (a read, a working record, the scratch of a read) is what
 a step that cannot begin names.
 

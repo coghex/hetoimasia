@@ -972,7 +972,7 @@ schema, not `Show`/`Read`, never read by another run.
 The version 2 pages hold every record kind a removal and a narrowing stage: an air run (`RecRun`) and
 a run limited to a corner mask (`RecMaskRun`), each with its tag, and the voids of air runs, of narrowed cells
 (`CellNode`) and of source components. They hold none of what a replacement of cells stages: an exact run
-(`RecExactRun`), a class it rebuilt (`ClassNode`) or the membership that finds one by position (`RecMember`, `RecCut`, `RecPiece`). A
+(`RecExactRun`), a class it rebuilt (`ClassNode`, and `FamNode` and `RecFamily` for a family of them) or the membership that finds one by position (`RecMember`, `RecCut`, `RecPiece`). A
 write of one does not round-trip through the codec and the planner refuses it as malformed, and a candidate whose header has allocated
 a class (`hNextClass`) is refused as `UnsupportedHeader`: their encoding is a later slice's. The provider the store builds answers
 the ordered reads of a replacement (`fetchFloor`, `fetchNext`) as records it has not supplied, never as absent. A mask is resolved against the source material of the level it is
