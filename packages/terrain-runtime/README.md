@@ -288,10 +288,10 @@ version committed between two windows starts the read over from its first read. 
 source's top included, so neither the source nor "a change only removes" bounds the column. Its reads grow with the runs and the
 source's occupied cells it meets, never with the width of an empty gap. A read keeps at most what its levels can hold, a run for each
 (replacement runs are disjoint and adjacent runs may differ in value, so values can alternate at every level): it never cuts an answer
-short, and keeping more is a defect. A gather holds the runs it has read as the 24 bytes a kept run is charged (two ends and a payload word, by column), never as boxed runs. Its window pins only what the reader's pin credit (112 pages)
+short, and keeping more is a defect. A gather holds the runs it has read as the 24 bytes a kept run is charged (two ends and a payload word), in chunks of packed bytes (one per batch of at most 256 records, each column opening one), never as boxed runs, and decodes them as its consumer folds over them, so a consumer holds one run at a time; the delivered result is the receiving request's own staging, and the pin credit covers the gather while it reads. Its window pins only what the reader's pin credit (112 pages)
 leaves beside those runs, so the two never pass the one credit, and construction refuses query limits
 whose widest read would leave fewer than the 43 pages one read step needs (at most two landings, each a root-to-leaf path and the path of the neighbouring subtree on each side, the root shared; `ConfigQueryKeep`:
-a surface's window keeps one run more than its levels, the nearest run below it: `limitRangeLevels` at most 12,325, which keeps `(12,325 + 1) × 24 + 48` = 295,872 bytes and leaves exactly the 43 pages; the default 8,192 keeps 196,680 bytes and leaves 283,576). A staged removal's overlay is one of the four parts of its
+a surface's window keeps one run more than its levels, the nearest run below it: `limitRangeLevels` at most 11,973, which keeps 295,872 bytes (24 a run, 48 a column, 48 a chunk, and the 6,144 of the batch being packed) and leaves exactly the 43 pages; the default 8,192 keeps 204,456 bytes and leaves 275,800). A staged removal's overlay is one of the four parts of its
 576-byte staging reservation (the decoded segment 128, its rebuilt copy 68, the overlay 216, the
 settlement's record 160), which construction checks against the constant (`ConfigRemovalStaging`).
 
