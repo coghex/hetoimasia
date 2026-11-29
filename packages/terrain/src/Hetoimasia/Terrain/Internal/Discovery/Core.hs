@@ -102,7 +102,7 @@ module Hetoimasia.Terrain.Internal.Discovery.Core
 import Control.Monad (ap, foldM)
 import Control.Monad.ST (ST)
 import Data.Array.ST (STUArray, newArray, readArray, runSTUArray, writeArray)
-import Data.Array.Unboxed (Array, UArray, accumArray, elems, listArray, (!))
+import Data.Array.Unboxed (Array, UArray, accumArray, elems, listArray, (!), (//))
 import Data.Int (Int64)
 import Data.IntMap.Strict (IntMap)
 import Data.IntSet (IntSet)
@@ -122,7 +122,7 @@ import Hetoimasia.Terrain.Internal.Changes (Rewrite (..), retainFinal)
 import Hetoimasia.Terrain.Internal.Cell (bottomLevel, topExclusive)
 import Hetoimasia.Terrain.Changes (emptyChanges)
 import Hetoimasia.Terrain.Internal.Shape (CornerMask, ShapeKey, allShapeKeys, cornerMaskValue, resolveCorner)
-import Hetoimasia.Terrain.Coordinate (TileCoord (..), axisValue, tileCoord, translateTile)
+import Hetoimasia.Terrain.Coordinate (TileCoord (..), axisValue, translateTile)
 import Hetoimasia.Terrain.Internal.Connectivity.Index
   ( BoundaryFace
   , ComponentKey
@@ -1021,23 +1021,17 @@ stageEdit work decide env hdr prov allow tile@(TileCoord ax ay az) =
             Nothing → pure here
             Just (lo, _, _) | lo == z && z > bottomLevel → floorRun col (z - 1)
             _ → pure Nothing
-          -- After a replacement two touching air runs can name different voids, so the run the removal absorbs
-          -- may touch another that already names the node the new run takes: that one is absorbed too.
-          beyond ← case [hiA | Just (lo, hiA, RunValue BodyAir _) ← [above], lo == z + 1] of
-            hiA : _ | hReplaced hdr && payload == ReplaceAir && hiA < topExclusive → floorRun col hiA
-            _ → pure Nothing
           let belowRun = [run | Just run@(_, hi, _) ← [below], hi == z]
               aboveRun = [run | Just run@(lo, _, _) ← [above], lo == z + 1]
-              -- a void that survives keeps its node once a replacement has been made; before one, the run takes the
-              -- name its key implies and joins the void the cell held
               airBelow = [airNode col lo run | (lo, _, run@(RunValue BodyAir _)) ← belowRun]
-              airTarget = case oldNode of
-                Just held | hReplaced hdr → held
-                _ → case [airNode col lo run | (lo, _, run@(RunValue BodyAir _)) ← belowRun] of
-                  n : _ → n
-                  [] → fromMaybe (RunNode col z) born
-              beyondRun = [run | Just run@(lo, _, rv@(RunValue BodyAir _)) ← [beyond], lo `elem` [hi | (_, hi, _) ← aboveRun], airNode col lo rv == airTarget]
-              olds = belowRun <> maybe [] pure cover <> aboveRun <> beyondRun
+              -- once a replacement has been made a surviving void keeps its node and a void with none to keep is born now,
+              -- whatever air lies beside it; before, the run takes the name its key implies and joins the void the cell held
+              airTarget
+                | hReplaced hdr = fromMaybe (fromMaybe (RunNode col z) born) oldNode
+                | otherwise = case airBelow of
+                    n : _ → n
+                    [] → RunNode col z
+              olds = belowRun <> maybe [] pure cover <> aboveRun
               final = case payload of
                 ReplaceAir → Air
                 ReplaceMask mask → maybe Air (\(material, _) → cornerCell material mask) (cellOccupant effective)
@@ -1274,10 +1268,6 @@ placeM env hdr entries = do
 -- ---------------------------------------------------------------------------
 -- The local detour test
 
--- | The cells a replacement may change, with their 3 × 3 × 3 neighbourhoods clipped to the world.
-neighbourhood ∷ TileCoord → [TileCoord]
-neighbourhood tile = [t | dx ← [-1, 0, 1], dy ← [-1, 0, 1], dz ← [-1, 0, 1], Right t ← [translateTile dx dy dz tile]]
-
 -- | The shape keys of the catalog and a cell's tag among them: air is 0.
 shapeTable ∷ Array Int (Maybe ShapeKey)
 shapeTable = listArray (0, length allShapeKeys) (Nothing : map Just allShapeKeys)
@@ -1291,37 +1281,39 @@ shapeTag cell = case [i | (i, key) ← zip [0 ..] (elems shapeTable), key == cel
   i : _ → i
   [] → 0
 
--- | The packed rows of a window: one row for each of its at most 54 cells in ascending tile order, holding the three
--- coordinates (24 bytes), the shape tag of the cell before and of the cell after (one byte each) and, while it is
--- flooded, a one-byte component label and stack slot. Rows are found by a binary search on the coordinates, so no index
--- is kept and no tile or cell is held beyond the read that made it. That is what 'certificateScratchBytes' charges: 64
--- bytes a row, and 512 for the marks of the components.
+-- | The rows of a window: the cells of at most two boxes of 3 x 3 x 3 around the entries, 27 rows to a box. A row holds
+-- no tile: the tile of a row is its box's centre and the offset its number gives, a row that falls outside the world or
+-- inside an earlier box is not valid, and rows are found by arithmetic on the offsets, with no index and no list. What a
+-- row keeps is a validity bit and the shape tag of the cell before and of the cell after (a byte each), and, while it is
+-- flooded, a one-byte component label and stack slot. That is what 'certificateScratchBytes' charges: 64 bytes a row, and
+-- 512 for the marks of the components and the boxes.
 data Rows = Rows
-  { rowCount ∷ !Int
-  , rowX ∷ !(UArray Int Int64)
-  , rowY ∷ !(UArray Int Int64)
-  , rowZ ∷ !(UArray Int Int64)
+  { rowCentres ∷ ![TileCoord]
+  , rowCount ∷ !Int
+  , rowValid ∷ !(UArray Int Bool)
   , rowOld ∷ !(UArray Int Word8)
   , rowFinal ∷ !(UArray Int Word8)
   }
 
--- | The tile of a row.
-rowTile ∷ Rows → Int → Maybe TileCoord
-rowTile rows i = either (const Nothing) Just (tileCoord (toInteger (rowX rows ! i)) (toInteger (rowY rows ! i)) (toInteger (rowZ rows ! i)))
+-- | The offset of a row in its box.
+rowOffset ∷ Int → (Int64, Int64, Int64)
+rowOffset r = let k = r `mod` 27 in (fromIntegral (k `mod` 3) - 1, fromIntegral ((k `div` 3) `mod` 3) - 1, fromIntegral (k `div` 9) - 1)
 
--- | The row of a tile, if it is in the window.
-rowOf ∷ Rows → TileCoord → Maybe Int
-rowOf rows (TileCoord x y z) = go 0 (rowCount rows - 1)
-  where
-    key = (axisValue x, axisValue y, axisValue z)
-    go lo hi
-      | lo > hi = Nothing
-      | otherwise =
-          let mid = (lo + hi) `div` 2
-           in case compare key (rowX rows ! mid, rowY rows ! mid, rowZ rows ! mid) of
-                EQ → Just mid
-                LT → go lo (mid - 1)
-                GT → go (mid + 1) hi
+-- | The tile of a row, if the box has a cell there.
+rowTile ∷ [TileCoord] → Int → Maybe TileCoord
+rowTile centres r = case drop (r `div` 27) centres of
+  c : _ → let (dx, dy, dz) = rowOffset r in either (const Nothing) Just (translateTile dx dy dz c)
+  [] → Nothing
+
+-- | The row of a tile in the first box that holds it.
+rowOf ∷ [TileCoord] → TileCoord → Maybe Int
+rowOf centres (TileCoord x y z) = case [27 * b + 9 * fromIntegral (dz + 1) + 3 * fromIntegral (dy + 1) + fromIntegral (dx + 1) | (b, TileCoord cx cy cz) ← zip [0 ..] centres, let dx = axisValue x - axisValue cx, let dy = axisValue y - axisValue cy, let dz = axisValue z - axisValue cz, abs dx <= 1, abs dy <= 1, abs dz <= 1] of
+  r : _ → Just r
+  [] → Nothing
+
+-- | The rows of a window of these boxes that are cells of the world and not already in an earlier box.
+validRows ∷ [TileCoord] → UArray Int Bool
+validRows centres = listArray (0, max 0 (27 * length centres - 1)) [maybe False (\t → rowOf centres t == Just r) (rowTile centres r) | r ← [0 .. 27 * length centres - 1]]
 
 -- | Flood the voids of one side of the window: the component of every row (-1 for a row with no void) and which
 -- components reach the sky. A cell of the catalog has at most one void, so a row is one vertex, and two are joined
@@ -1332,14 +1324,15 @@ flood ∷ Rows → UArray Int Word8 → (UArray Int Int8, UArray Int Bool)
 flood rows tags = (labels, sky)
   where
     n = rowCount rows
+    centres = rowCentres rows
     openingsAt i = openingsTable ! fromIntegral (tags ! i)
-    hasVoid i = not (null (cellComponents (openingsAt i)))
-    joined i j = case (rowTile rows i, rowTile rows j) of
+    hasVoid i = rowValid rows ! i && not (null (cellComponents (openingsAt i)))
+    joined i j = case (rowTile centres i, rowTile centres j) of
       (Just ti, Just tj) → not (null (connectCells ti (openingsAt i) tj (openingsAt j)))
       _ → False
-    around i = case rowTile rows i of
+    around i = case rowTile centres i of
       Nothing → []
-      Just t → [j | face ← cellFaces, Right m ← [neighbourTile face t], Just j ← [rowOf rows m], hasVoid j]
+      Just t → [j | face ← cellFaces, Right m ← [neighbourTile face t], Just j ← [rowOf centres m], hasVoid j]
     labels = runSTUArray $ do
       marks ← newArray (0, max 0 (n - 1)) (-1) ∷ ST s (STUArray s Int Int8)
       stack ← newArray (0, max 0 (n - 1)) 0 ∷ ST s (STUArray s Int Word8)
@@ -1378,7 +1371,7 @@ flood rows tags = (labels, sky)
         [ (fromIntegral (labels ! i), True)
         | i ← [0 .. n - 1]
         , labels ! i >= 0
-        , Just t ← [rowTile rows i]
+        , Just t ← [rowTile centres i]
         , Left _ ← [neighbourTile TopFace t]
         , p ← portalsOn TopFace (openingsAt i)
         , openingArea (portalOpening p) > 0
@@ -1387,27 +1380,25 @@ flood rows tags = (labels, sky)
 -- | The detour test over the window of a request: each old connected void that keeps positive volume in
 -- the final terrain must keep all of it in one final connected void, which reaches the sky when the old one did.
 -- The window is that of every entry of the request, a matched unchanged one included; only the changed
--- cells are overridden.
+-- cells are overridden. The cells are read one row at a time into the packed tags.
 certify ∷ [TileCoord] → [Change] → M Bool
 certify entryTiles changes = do
   spend (ChargeOutput certificateScratchBytes)
-  let window = Set.toAscList (Set.fromList (concatMap neighbourhood entryTiles))
+  let centres = Set.toAscList (Set.fromList entryTiles)
+      n = 27 * length centres
+      valid = validRows centres
       byTile = [(replaceTile (chEntry c), c) | c ← changes]
-      n = length window
-      packed pick = listArray (0, n - 1) (map pick window)
-  olds ← mapM (\t → maybe (nowCell <$> cellNow t) (pure . nowCell . chNow) (lookup t byTile)) window
-  let rows =
-        Rows
-          { rowCount = n
-          , rowX = packed (\(TileCoord x _ _) → axisValue x)
-          , rowY = packed (\(TileCoord _ y _) → axisValue y)
-          , rowZ = packed (\(TileCoord _ _ z) → axisValue z)
-          , rowOld = listArray (0, n - 1) (map shapeTag olds)
-          , rowFinal = listArray (0, n - 1) [shapeTag (maybe old (replaceFinal . chEntry) (lookup t byTile)) | (t, old) ← zip window olds]
-          }
-      changed = [i | (i, t) ← zip [0 ..] window, isJust (lookup t byTile)]
-      (before, skyBefore) = flood rows (rowOld rows)
-      (after, skyAfter) = flood rows (rowFinal rows)
+      readRow tags r = case rowTile centres r of
+        Just t | valid ! r → do
+          cell ← maybe (nowCell <$> cellNow t) (pure . nowCell . chNow) (lookup t byTile)
+          pure (tags // [(r, shapeTag cell)])
+        _ → pure tags
+  oldTags ← foldM readRow (listArray (0, max 0 (n - 1)) (replicate n 0)) [0 .. n - 1]
+  let finalTags = oldTags // [(r, shapeTag (replaceFinal (chEntry c))) | (t, c) ← byTile, Just r ← [rowOf centres t]]
+      rows = Rows {rowCentres = centres, rowCount = n, rowValid = valid, rowOld = oldTags, rowFinal = finalTags}
+      changed = [r | (t, _) ← byTile, Just r ← [rowOf centres t]]
+      (before, skyBefore) = flood rows oldTags
+      (after, skyAfter) = flood rows finalTags
       keyAt tags i = shapeTable ! fromIntegral (tags ! i)
       -- the final void that shares positive volume with an old void, by the old void's component: -1 for none, -2 for two
       kept =
@@ -1419,7 +1410,7 @@ certify entryTiles changes = do
           | i ← [0 .. n - 1]
           , before ! i >= 0
           , after ! i >= 0
-          , i `notElem` changed || voidsOverlap (keyAt (rowOld rows) i) (keyAt (rowFinal rows) i)
+          , i `notElem` changed || voidsOverlap (keyAt oldTags i) (keyAt finalTags i)
           ] ∷ UArray Int Int8
       sound o = let f = kept ! o in f /= -2 && (f == -1 || not (skyBefore ! o) || skyAfter ! fromIntegral f)
   pure (all sound [0 .. n - 1])

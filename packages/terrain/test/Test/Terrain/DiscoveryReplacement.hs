@@ -690,7 +690,7 @@ historySpecs = describe "a history of ordinary edits and replacements" $ do
     -- ordinary edits join the fragments again, and the history stays equal to the overlay's
     st3 ← history w (carve (column <> beside) <> [Step 40, Place [((2, 3, 1), stoneFull), ((2, 3, 2), stoneFull)], Remove (2, 3, 2), Remove (2, 3, 1), Step 40])
     -- the voids opened again keep their own runs, joined to the one they bridge in the forest
-    runsOf' (stateRetained st3) col `shouldBe` [(0, 2), (2, 3), (3, 4)]
+    runsOf' (stateRetained st3) col `shouldBe` [(0, 1), (1, 2), (2, 3), (3, 4)]
     regionMismatches w (stateRetained st3) (RegionCoord 0 0 0) `shouldBe` []
   it "does not let a void opened again at a filled position read the record of the old void" $ do
     let w = field
@@ -723,12 +723,12 @@ historySpecs = describe "a history of ordinary edits and replacements" $ do
     [recordRun record | (KeyRun c 5, record) ← retainedRecords ret, c == columnAt' 3 3] `shouldBe` [Just (6, RunValue BodySource (Just (BornNode (Revision 2) tile)))]
     cellVoid (knowledgeOf w ret (3, 3, 5)) `shouldBe` VoidUnknown
     cellVoid (knowledgeOf w (drain (worldEnv w) ret) (3, 3, 5)) `shouldBe` VoidKnown
-  it "merges the touching runs that name one void, and keeps apart those that name different ones, when an ordinary removal bridges them" $ do
+  it "gives a void opened with none to keep a birth of its own, beside air that names another" $ do
     let w = field
         col = columnAt' 2 3
         carved = carve ([(2, 3, z) | z ← [3, 2, 1, 0]] <> [(3, 3, z) | z ← [3, 2, 1, 0]]) <> [Step 40]
     st ← history w (carved <> [Place [((2, 3, 1), stoneFull), ((2, 3, 2), stoneFull)], Place [((2, 3, 2), Air)], Remove (2, 3, 1)])
-    [(lo, hi) | (KeyRun c lo, record) ← retainedRecords (stateRetained st), c == col, Just (hi, _) ← [recordRun record]] `shouldBe` [(0, 2), (2, 3), (3, 4)]
+    [(lo, hi) | (KeyRun c lo, record) ← retainedRecords (stateRetained st), c == col, Just (hi, _) ← [recordRun record]] `shouldBe` [(0, 1), (1, 2), (2, 3), (3, 4)]
   it "joins nothing the removal does not absorb: a restored level leaves the runs above it under their own nodes" $ do
     let w = ramps
         col = columnAt' 3 3
@@ -746,6 +746,12 @@ historySpecs = describe "a history of ordinary edits and replacements" $ do
     [recordRun record | (KeyRun c 2, record) ← retainedRecords ret, c == columnAt' 3 3] `shouldBe` [Just (3, RunValue BodyAir (Just (BornNode (Revision 1) tile)))]
     [k | (k@(KeyLink _), _) ← retainedRecords ret] `shouldBe` []
     cellVoid (knowledgeOf w ret (3, 3, 2)) `shouldBe` VoidUnknown
+  it "does not give a reopened cell the void of the air run below it" $ do
+    let w = field
+        col = columnAt' 3 3
+    st ← history w [Remove (3, 3, 3), Remove (3, 3, 2), Remove (4, 3, 3), Remove (4, 3, 2), Step 8, Place [((3, 3, 3), stoneFull)], Remove (3, 3, 3)]
+    [(lo, recordRun record) | (KeyRun c lo, record) ← retainedRecords (stateRetained st), c == col]
+      `shouldBe` [(2, Just (3, RunValue BodyAir Nothing)), (3, Just (4, RunValue BodyAir (Just (BornNode (Revision 6) (mustTile 3 3 3)))))]
   it "keeps the origin of a void that survives an ordinary removal beside an air run that names another" $ do
     let w = field
         col = columnAt' 3 3
@@ -1026,6 +1032,39 @@ integritySpecs = describe "obligations and the facts a replacement reads" $ do
         facts trace `shouldSatisfy` (<= worstPlaceReads)
         -- the same trace with the run records the floor answers derive would be over the ceiling
         facts trace + length (readFloors trace) `shouldSatisfy` (> worstPlaceReads)
+      other → expectationFailure (show other)
+  it "removes a cell between two air runs of other voids within the smallest allowance, with the three longest chains walked" $ do
+    let w = field
+        col = columnAt' 3 3
+        chain c = [(KeyLink (RunNode c (1000 + i)), if i == 64 then RecRoot (Root 70 False) else RecChild (RunNode c (1001 + i))) | i ← [0 .. 64]]
+        chainCols = [columnAt' 5 5, columnAt' 6 6, columnAt' 7 7]
+        runs =
+          [ (KeyRun col 4, RecRunWith 5 (RunValue BodyAir (Just (RunNode (columnAt' 5 5) 1000))))
+          , (KeyRun col 5, RecRunWith 6 (RunValue (BodyExact (side "stone" 1)) (Just (RunNode (columnAt' 6 6) 1000))))
+          , (KeyRun col 6, RecRunWith 7 (RunValue BodyAir (Just (RunNode (columnAt' 7 7) 1000))))
+          ]
+        records = runs <> concatMap chain chainCols
+        header = (retainedHeader fresh) {hReplaced = True, hAuthority = (hAuthority (retainedHeader fresh)) {authContent = Revision 10}, hBytes = sum [entryBytes k r | (k, r) ← records]}
+        ret = either (error . show) id (retainedFromRecords header records)
+        smallest =
+          either
+            (error . show)
+            id
+            ( mkDiscoveryLimits
+                DiscoverySpec
+                  { specBatchUpdates = 1
+                  , specInspectedRecords = toInteger worstNarrowReads
+                  , specDeltaRecords = toInteger worstNarrowWrites
+                  , specDeltaBytes = toInteger minimumDeltaBytes
+                  , specScratchBytes = toInteger minimumScratchBytes
+                  , specPendingObligations = 1
+                  , specRetainedBytes = 50331648
+                  , specBoundaryFaces = toInteger minimumBoundaryFaces
+                  }
+            )
+        tight = rigEnv (newRig smallest (worldScene w))
+    case stageRemoval tight (retainedHeader ret) (retainedProvider ret) (allowanceOf smallest) (mustTile 3 3 5) of
+      Right (Staged c) → reportReads (candidateReport c) `shouldSatisfy` (<= worstNarrowReads)
       other → expectationFailure (show other)
   it "refuses a state that names a void born by an edit that has not happened" $ do
     let born r = BornNode (Revision (r ∷ Word64)) (mustTile 3 3 2)

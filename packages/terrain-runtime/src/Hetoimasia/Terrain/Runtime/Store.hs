@@ -163,6 +163,7 @@ module Hetoimasia.Terrain.Runtime.Store
   , WindowRefusal (..)
   , providerAt
   , missingAt
+  , MissingRefusal (..)
   , freePool
   , availablePages
 

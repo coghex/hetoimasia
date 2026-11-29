@@ -86,6 +86,7 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Model
   , storeWindow
   , providerAt
   , missingAt
+  , MissingRefusal (..)
 
     -- * The transaction
   , TxnId
@@ -457,9 +458,16 @@ storeWindow s = windowTrust (rootTrust (sRoots s)) (emptyWindow (sIdent s) (rVer
 providerAt ∷ Store → Window → Either WindowRefusal Provider
 providerAt s win = maybe (Right (providerFor (below s win) (committedRoot s))) Left (windowRefusal (sIdent s) (rVersion (sRoots s)) win)
 
+-- | Why a committed-store lookup of a missing record cannot say what to fetch: the window is not this store's, or the key is
+-- one the format cannot hold (no page can hold it, and the store is not at fault).
+data MissingRefusal = MissingWindow !WindowRefusal | MissingUnsupported
+  deriving stock (Eq, Show)
+
 -- | Why a record is unavailable: the page to fetch, or an integrity failure.
-missingAt ∷ Store → Window → RecordKey → Either WindowRefusal (Either IntegrityWhy (Maybe PageNo))
-missingAt s win key = maybe (Right (missingPage (below s win) (committedRoot s) key)) Left (windowRefusal (sIdent s) (rVersion (sRoots s)) win)
+missingAt ∷ Store → Window → RecordKey → Either MissingRefusal (Either IntegrityWhy (Maybe PageNo))
+missingAt s win key
+  | not (storableKey key) = Left MissingUnsupported
+  | otherwise = maybe (Right (missingPage (below s win) (committedRoot s) key)) (Left . MissingWindow) (windowRefusal (sIdent s) (rVersion (sRoots s)) win)
 
 -- | Plan the removal of one whole cell with its minimum connection obligation, as
 -- one candidate. Removing air or an already removed cell is 'NoWork'.
@@ -539,15 +547,14 @@ checkpointReads bounds fp win rs
 
 -- | A read phase that needs a page: the page when the window can take it, else a checkpoint of what was read.
 suspendedReads ∷ Bounds → Store → Fingerprint → Window → ReadSet → RecordKey → Planned
-suspendedReads bounds s fp win rs key
-  | not (storableKey key) = Refused (Invalid UnsupportedRecordKind)
-  | otherwise = case missingAt s win key of
+suspendedReads bounds s fp win rs key = case missingAt s win key of
+  Left MissingUnsupported → Refused (Invalid UnsupportedRecordKind)
   Right (Right (Just p))
     | windowFull bounds win → checkpointReads bounds fp win rs
     | otherwise → Pending p
   Right (Right Nothing) → Refused (Integrity CorruptCounters)
   Right (Left why) → Refused (Integrity why)
-  Left _ → Refused (Stale ForeignWindow)
+  Left (MissingWindow _) → Refused (Stale ForeignWindow)
 
 -- | The end of a read phase: more read pages than the residue a promised bound leaves for the edit hand what was read on as facts,
 -- so the edit starts from an empty window; otherwise the edit goes on.
