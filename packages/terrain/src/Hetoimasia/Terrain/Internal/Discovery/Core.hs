@@ -2071,7 +2071,7 @@ solve env prep =
     tiles = [t | (t, _, _) ← changed]
     oldOverlay = prOverlay prep
     finalOverlay = foldl' (\ov (t, _, new) → overlayAssign source ov t new) oldOverlay changed
-    domain = findDomain source conn oldOverlay tiles
+    domain = findDomain source conn oldOverlay finalOverlay tiles
     srcKeys = [k | CoarseSource k ← Set.toAscList domain]
     oldRuns = [(c, l) | CoarseRun c l ← Set.toAscList domain]
     -- the final runs that lie over the levels of the old runs of the domain, and those at the changed cells

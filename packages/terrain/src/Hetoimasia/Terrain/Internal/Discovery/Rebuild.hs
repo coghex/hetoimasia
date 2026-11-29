@@ -255,10 +255,12 @@ domainEdges source conn ov =
 -- | The coarse nodes of the old geometry that a set of changed tiles reaches: the voids of each tile and of its six
 -- neighbours, and everything connected to them. Nodes are taken whole, so this holds every old space a changed cell touched or
 -- sits beside, and every space those are connected to.
-findDomain ∷ Source → Connectivity → Overlay → [TileCoord] → Set Coarse
-findDomain source conn ov changed = go seeds Set.empty
+findDomain ∷ Source → Connectivity → Overlay → Overlay → [TileCoord] → Set Coarse
+findDomain source conn ov finalOv changed = go seeds Set.empty
   where
     edges = domainEdges source conn ov
+    -- what each changed cell and its neighbours hold now, and what the changed cells are to hold: a source cell the edit restores
+    -- belongs to a component the old geometry never reached through it
     seeds =
       nub
         ( concat
@@ -266,6 +268,7 @@ findDomain source conn ov changed = go seeds Set.empty
             | t ← changed
             , nb ← t : [n | face ← cellFaces, Right n ← [neighbourTile face t]]
             ]
+            <> concat [coarseAt source conn finalOv t | t ← changed]
         )
     go [] seen = seen
     go (n : rest) seen
