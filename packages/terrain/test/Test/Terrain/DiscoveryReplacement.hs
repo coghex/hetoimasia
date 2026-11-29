@@ -903,6 +903,33 @@ reviewSpec = describe "states a review reached" $ do
     voidAt edge full c `shouldBe` VoidKnown
     mismatches edge full hist2 `shouldBe` []
     replays full
+  it "keeps the one known level of a narrowed run known when the run is cut elsewhere" $ do
+    let w = rock
+        narrowAll = [Narrow (4, 1, z) (maskOf 11) | z ← [0 .. 8]]
+        (sealed, hist1) = play w (narrowAll <> [Swap [((5, 1, 4), stone)]])
+        (ret, hist) = play w (narrowAll <> [Swap [((5, 1, 4), stone)], Swap [((4, 1, 8), stone)]])
+    voidAt w sealed (4, 1, 4) `shouldBe` VoidKnown
+    mismatches w sealed hist1 `shouldBe` []
+    voidAt w ret (4, 1, 4) `shouldBe` VoidKnown
+    mismatches w ret hist `shouldBe` []
+  it "keeps the unfinished work of a level of a narrowed run that does not open into the level that was restored" $ do
+    let w = rock
+        both = foldl (\r z → case stageNarrowing (wEnv w) (retainedHeader r) (retainedProvider r) (allowance (wEnv w)) (mustTile 4 1 z) (maskOf 11) of Right (NarrowStaged c) → applied c r; other → error (show other)) fresh [0, 1]
+        restored = exchanged w both [((4, 1, 1), stone)]
+        state ret n = observedValue (queryObligation (wEnv w) (retainedHeader ret) (retainedProvider ret) n)
+    state both 0 `shouldBe` Right (Just Unseen)
+    state restored 0 `shouldBe` Right (Just Unseen)
+  it "describes no boundary for a component a replacement cut, whether its parts are known or not" $ do
+    let w = sealedRow
+        key = maybe (error "no component") id (keyAt (compiled (sceneSpec (wScene w))) (1, 2, 0))
+        boundary ret = observedValue (queryKnownBoundary (wEnv w) (retainedProvider ret) key 0)
+        (cutKnown, _) = play w [Swap [((4, 2, 0), stone)]]
+        (cutOne, _) = play w [Swap [((4, 2, 0), stone)], Swap [((1, 3, 0), stone)]]
+    let open' = openRow
+        openKey = maybe (error "no component") id (keyAt (compiled (sceneSpec (wScene open'))) (1, 2, 0))
+    observedValue (queryKnownBoundary (wEnv open') (retainedProvider fresh) openKey 0) `shouldSatisfy` either (const False) (maybe False (const True))
+    boundary cutKnown `shouldBe` Right Nothing
+    boundary cutOne `shouldBe` Right Nothing
   it "keeps a level known after the opening that made it known is sealed, and when the end of its mask run is filled" $ do
     let w = rock
         steps = [Narrow (4, 1, z) (maskOf 11) | z ← [0, 1, 2]] <> [Remove (5, 1, 2), Swap [((5, 1, 2), stone)], Swap [((4, 1, 0), stone)]]

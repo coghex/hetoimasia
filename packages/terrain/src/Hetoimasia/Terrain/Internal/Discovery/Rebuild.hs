@@ -475,8 +475,8 @@ addCuts a vs (Cuts x y z) = case a of
 -- The domain is given as the source components it holds and the runs of the /old/ overlay in it (named by column and lower level),
 -- with the cuts the components were left with before, so that old knowledge boundaries stay boundaries. Every unit is paid for before
 -- it is done: a box, a run, a segment of a run, a grid cell, a face, a node, a class, a member.
-solveFinalW ∷ PieceClass → Source → Connectivity → Overlay → Overlay → Set (ComponentKey, Maybe Word64) → [(Column, Int64)] → Map ComponentKey [(Word8, Integer)] → [TileCoord] → Steps Final
-solveFinalW pc source conn old ov domainSrc oldRuns oldCuts changed = do
+solveFinalW ∷ PieceClass → Source → Connectivity → Overlay → Overlay → Set (ComponentKey, Maybe Word64) → [(Column, Int64)] → Map ComponentKey [(Word8, Integer)] → [TileCoord] → [TileCoord] → Steps Final
+solveFinalW pc source conn old ov domainSrc oldRuns oldCuts changed knowledgeLevels = do
   -- the boxes of the source components of the domain, and the cuts they make
   (boxes, cuts0) ← foldW (const 1) addBox ([], Cuts Set.empty Set.empty Set.empty) srcBoxUnits
   let srcSet = Set.map fst domainSrc
@@ -487,7 +487,7 @@ solveFinalW pc source conn old ov domainSrc oldRuns oldCuts changed = do
   -- the cuts of the lattice inside the runs that are holes, a unit for each
   cutsH ← foldW (const 1) (\cs c → addCuts 2 [toInteger c] cs) cuts2 [c | ((col, lo), (hi, _)) ← Map.toAscList runs2, not (Map.member (col, lo) runs1), c ← latticeZCuts conn lo hi]
   -- the changed cells and the cuts the components had before, a unit for each
-  cuts3 ← foldW (const 1) (\cs t → let (x, y, z) = coords t in addCuts 0 [x, x + 1] (addCuts 1 [y, y + 1] (addCuts 2 [z, z + 1] cs))) cutsH changed
+  cuts3 ← foldW (const 1) (\cs t → let (x, y, z) = coords t in addCuts 0 [x, x + 1] (addCuts 1 [y, y + 1] (addCuts 2 [z, z + 1] cs))) cutsH (changed <> knowledgeLevels)
   cuts4 ← foldW (const 1) (\cs (key, a, v) → if Set.member key srcSet then addCuts (fromIntegral a) [v] cs else cs) cuts3 [(key, a, v) | (key, acs) ← Map.toList oldCuts, (a, v) ← acs]
   let cutXS = cutsOn 0 cuts4
       cutYS = cutsOn 1 cuts4

@@ -8,6 +8,7 @@ module Hetoimasia.Terrain.Internal.Discovery.Rules
   , classRoot
   , pieceClassOf
   , pieceNodeOf
+  , rootKnownIn
   ) where
 
 import qualified Data.Map.Strict as Map
@@ -66,3 +67,15 @@ pieceClassOf links members key tile i = case pieceNodeOf members key tile i of
   Nothing → case Map.lookup (KeyLink (SrcNode key)) links of
     Just (RecChild q@(ClassNode _)) → Just (classRoot links q)
     _ → Nothing
+
+-- | Whether the chain of a node ends in a root that is known: a node with no link is an implicit root and is not counted here.
+rootKnownIn ∷ Map RecordKey Record → Node → Bool
+rootKnownIn links = go (maxLinkChain + 1)
+  where
+    go ∷ Int → Node → Bool
+    go n node
+      | n <= 0 = False
+      | otherwise = case Map.lookup (KeyLink node) links of
+          Just (RecRoot root) → rootKnown root
+          Just (RecChild q) → go (n - 1) q
+          _ → False

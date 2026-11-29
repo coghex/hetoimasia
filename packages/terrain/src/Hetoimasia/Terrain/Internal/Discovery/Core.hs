@@ -151,7 +151,7 @@ import Hetoimasia.Terrain.Internal.Connectivity.Index
   , lookupVoid
   )
 import Hetoimasia.Terrain.Internal.Discovery.Limits
-import Hetoimasia.Terrain.Internal.Discovery.Rules (allocateClasses, classRoot, pieceClassOf, pieceNodeOf)
+import Hetoimasia.Terrain.Internal.Discovery.Rules (allocateClasses, classRoot, pieceClassOf, pieceNodeOf, rootKnownIn)
 import Hetoimasia.Terrain.Internal.Discovery.Records
 import Hetoimasia.Terrain.Internal.Source (Source, sourceMaterialList)
 import Hetoimasia.Terrain.Internal.Discovery.Rebuild
@@ -1767,7 +1767,7 @@ data BoundaryPage = BoundaryPage
   deriving stock (Eq, Show)
 
 -- | The compressed exposed boundary of a source component, when the component is
--- known, one bounded page at a time from a box identity (start at 0; each page names
+-- known and no replacement has cut or rebuilt it (a touched component has no description: its boundary is read cell by cell), one bounded page at a time from a box identity (start at 0; each page names
 -- where the next resumes): at most six
 -- faces per box of the class, each a rectangle of cells with what lies across,
 -- never an enumeration of exposed tiles. The page's accounted bytes are charged
@@ -1778,9 +1778,9 @@ data BoundaryPage = BoundaryPage
 queryKnownBoundary ∷ Env → Provider → ComponentKey → Int → Observed (Maybe BoundaryPage)
 queryKnownBoundary env prov key from = runQuery env prov $ do
   touched ← componentTouched key
-  -- a component a replacement cut is described when every part of it is known (the boundary is that of its compiled boxes); the
-  -- boundary of the known parts of one that has an unknown part is read cell by cell with 'queryCell'
-  known ← if touched then (\ps → not (null ps) && and ps) <$> (componentParts key >>= mapM nodeKnown) else nodeKnown (SrcNode key)
+  -- the description is of the immutable source's compiled boxes: a component a replacement cut or rebuilt is no longer that source's
+  -- boundary, so it has no description and its boundary is read cell by cell with 'queryCell'
+  known ← if touched then pure False else nodeKnown (SrcNode key)
   if not known
     then pure Nothing
     else do
@@ -2309,7 +2309,9 @@ solveW env prep = do
       srcKeys = Set.toAscList (Set.map fst pairs)
       oldRuns = [(c, l) | CoarseRun c l ← Set.toAscList domain]
       oldCuts = Map.fromListWith (<>) [(key, [(a, toInteger c)]) | (KeyCut key a c, _) ← Map.toList (prMembers prep), Set.member key (Set.fromList srcKeys)]
-  final ← solveFinalW pieceClass source conn oldOverlay finalOverlay pairs oldRuns oldCuts tiles
+  let runRanges = Map.fromListWith (<>) [(c, [(l, h)]) | (c, l) ← oldRuns, Just (h, _) ← [Map.lookup c oldOverlay >>= Map.lookup l]]
+      levelsInDomain = [t | t@(TileCoord x y z) ← knowledgeLevels, any (\(l, h) → axisValue z >= l && axisValue z < h) (Map.findWithDefault [] (Column x y) runRanges)]
+  final ← solveFinalW pieceClass source conn oldOverlay finalOverlay pairs oldRuns oldCuts tiles levelsInDomain
   pure
     Solved
       { slChanged = changed
@@ -2329,6 +2331,15 @@ solveW env prep = do
     oldOverlay = prOverlay prep
     finalOverlay = foldl' (\ov (t, _, new) → overlayAssign source ov t new) oldOverlay changed
     pieceClass = pieceClassOf (prAllLinks prep) (prMembers prep)
+    -- the levels of an old run that are known on their own (a run's levels are separate voids, each with a knowledge of its own): the
+    -- grid is cut at them, so a representative of a part never speaks for a level it differs from
+    knowledgeLevels =
+      [ t
+      | (KeyLink node@(CellNode (Column x y) z), _) ← Map.toList (prAllLinks prep)
+      , rootKnownIn (prAllLinks prep) node
+      , Just t ← [tileCoordOf x y z]
+      ]
+    tileCoordOf x y z = either (const Nothing) Just (tileCoord (toInteger (axisValue x)) (toInteger (axisValue y)) (toInteger z))
 
 -- | Give one level the final cell, by the retention rule, splitting and coalescing the runs it sits in.
 overlayAssign ∷ Source → Overlay → TileCoord → Cell → Overlay
@@ -2411,7 +2422,18 @@ assembleW env prep solved = do
           consumed (_, Todo _ d) | d == 0 = True
           consumed (_, Todo t _) = case contentAt source fOverlay t of
             ContentSource cell → settledSource t cell
-            _ → case t of TileCoord x y z → any (\(lo, hi) → axisValue z >= lo && axisValue z < hi) (Map.findWithDefault [] (Column x y) (slDomainRuns solved))
+            _ → case t of
+              TileCoord x y z →
+                any (\(lo, hi) → axisValue z >= lo && axisValue z < hi) (Map.findWithDefault [] (Column x y) (slDomainRuns solved))
+                  -- the levels of an old run that do not open into one another are separate voids: only a level that changed is settled by
+                  -- the change, the others keep their unfinished work (the ordinary discovery does it against the rebuilt classes)
+                  && (Set.member t changedTiles || levelsOpenIntoEachOther t)
+          changedTiles = Set.fromList [t | (t, _, _) ← slChanged solved]
+          levelsOpenIntoEachOther t@(TileCoord x y z) =
+            let content = contentAt source (prOverlay prep) t
+             in case tileCoord (toInteger (axisValue x)) (toInteger (axisValue y)) (toInteger (axisValue z) + 1) of
+                  Right up → not (null (connectCells t (contentOpenings content) up (contentOpenings content)))
+                  Left _ → True
           todos = prTodos prep
           todoMap = Map.fromList todos
           leading = length (takeWhile consumed todos)
