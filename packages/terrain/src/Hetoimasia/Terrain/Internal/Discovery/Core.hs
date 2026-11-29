@@ -144,6 +144,7 @@ import Hetoimasia.Terrain.Internal.Connectivity.Index
   , lookupVoid
   )
 import Hetoimasia.Terrain.Internal.Discovery.Limits
+import Hetoimasia.Terrain.Internal.Discovery.Rules (allocateClasses, classRoot, pieceClassOf)
 import Hetoimasia.Terrain.Internal.Discovery.Records
 import Hetoimasia.Terrain.Internal.Source (Source, sourceMaterialList)
 import Hetoimasia.Terrain.Internal.Discovery.Rebuild
@@ -1173,10 +1174,13 @@ stageEdit work decide env hdr prov allow tile@(TileCoord ax ay az) =
             if live && hasVoid && not restored
               then (\(root, ro) → root == target && rootSize ro == 1) <$> findRoot target
               else pure False
-          if isolated && hNextClass hdr == maxBound then stopWith StopOverflow else pure ()
+          fresh1 ← case (isolated, allocateClasses hdr 1) of
+            (True, Nothing) → stopWith StopOverflow
+            (True, Just a) → pure (Just a)
+            _ → pure Nothing
           if isolated
             then do
-              let classNode = ClassNode (hNextClass hdr)
+              let classNode = ClassNode (maybe 0 fst fresh1)
                   (mlo, mhi) = if isAir then head' [(lo, hi) | (lo, hi, _) ← news, lo <= z, z < hi] (z, z + 1) else (z, z + 1)
               putRec (KeyLink classNode) (RecRoot (Root 1 False))
               putRec (KeyMember col 0 mlo) (RecMember mhi classNode)
@@ -1206,7 +1210,7 @@ stageEdit work decide env hdr prov allow tile@(TileCoord ax ay az) =
               { hAuthority = authority
               , hTail = tailSeq + 1
               , hBytes = hBytes hdr + grown
-              , hNextClass = if fresh then hNextClass hdr + 1 else hNextClass hdr
+              , hNextClass = if fresh then maybe (hNextClass hdr) snd (allocateClasses hdr 1) else hNextClass hdr
               }
           report =
             Report
@@ -2199,41 +2203,6 @@ dissolvedMembers solved prep = Map.filterWithKey inDomain (prMembers prep)
     pieceKeys = Map.fromListWith (<>) [(key, [classRoot (prAllLinks prep) node]) | (KeyPiece key _ _ _ _, RecPiece node) ← Map.toList (prMembers prep)]
     fully = Set.fromList [key | (key, cs) ← Map.toList pieceKeys, all (\c → Set.member (key, Just c) pairs) cs]
 
--- | The class a node belongs to as far as the forest has merged rebuilt classes: the identity of the root of its chain while the chain
--- stays in rebuilt classes, the label itself otherwise (a class joined to a run or a source component keeps its own space).
-classRoot ∷ Map RecordKey Record → Node → Word64
-classRoot links start = case go (maxLinkChain + 1) start of
-  ClassNode c → c
-  FamNode c _ _ _ → c
-  _ → labelOf start
-  where
-    labelOf (ClassNode c) = c
-    labelOf (FamNode c _ _ _) = c
-    labelOf _ = 0
-    go ∷ Int → Node → Node
-    go n node
-      | n <= 0 = node
-      | otherwise = case Map.lookup (KeyLink node) links of
-          Just (RecChild q) → go (n - 1) q
-          _ → node
-
--- | The class of the piece of a rebuilt source component's grid that holds void @i@ of a cell, from the scanned membership.
-pieceClassOf ∷ Map RecordKey Record → Map RecordKey Record → ComponentKey → TileCoord → Int → Maybe Word64
-pieceClassOf links members key (TileCoord x y z) i = do
-  cx ← cutOf 0 (axisValue x)
-  cy ← cutOf 1 (axisValue y)
-  cz ← cutOf 2 (axisValue z)
-  case Map.lookup (KeyPiece key cz cy cx i) members of
-    Just (RecPiece node) → Just (classRoot links node)
-    -- a cell of the component that has no piece (a source cell an edit restored) is in the class the component's root was joined to
-    _ → case Map.lookup (KeyLink (SrcNode key)) links of
-      Just (RecChild q@(ClassNode _)) → Just (classRoot links q)
-      _ → Nothing
-  where
-    cutOf a v = case Map.lookupLE (KeyCut key a v) members of
-      Just (KeyCut k a' c, RecCut) | k == key && a' == a → Just c
-      _ → Nothing
-
 -- | The pure work of a preparation, as paid work: the domain in the old geometry, the final overlay and the final partition.
 solveW ∷ Env → Preparation → Steps Solved
 solveW env prep = do
@@ -2295,9 +2264,9 @@ assembleW env prep solved = do
       nClasses = length classes
       source = envSource env
       fOverlay = slFinalOverlay solved
-  case (if hNextClass hdr > maxBound - fromIntegral nClasses then Nothing else Just (max 1 (hNextClass hdr + fromIntegral nClasses))) of
+  case allocateClasses hdr (fromIntegral nClasses) of
     Nothing → pure (Left AuthorityOverflow)
-    Just ident' → do
+    Just (firstClass, ident') → do
       let finalOpenings t = contentOpenings (contentAt source fOverlay t)
           oldCellAt t = case [old | (t', old, _) ← slChanged solved, t' == t] of o : _ → o; [] → Air
           finalCellAt t = case [new | (t', _, new) ← slChanged solved, t' == t] of n : _ → n; [] → Air
@@ -2320,7 +2289,7 @@ assembleW env prep solved = do
       perCell ← foldW (const 1) (\m (k, cell@(t, i)) → Map.adjust (\(kn, g) → (kn || cellKnown cell, g || cellGain t i)) k m) base [(k, cell) | (k, fc) ← zip [0 ∷ Int ..] classes, cell ← fcCells fc]
       let known = [(kn, kn && g) | (_, (kn, g)) ← Map.toAscList perCell]
           gained = any snd known
-          classNode k = ClassNode (hNextClass hdr + fromIntegral k)
+          classNode k = ClassNode (firstClass + fromIntegral k)
       -- the writes: the run rewrite, what is dissolved, the new classes with their members and cuts, the obligations
       let changedCols = Set.toList (Set.fromList [Column x y | (TileCoord x y _, _, _) ← slChanged solved])
           runUnits =

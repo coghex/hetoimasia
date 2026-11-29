@@ -71,6 +71,7 @@ library
         Hetoimasia.Terrain.Internal.Discovery.Rebuild
         Hetoimasia.Terrain.Internal.Discovery.Records
         Hetoimasia.Terrain.Internal.Discovery.Region
+        Hetoimasia.Terrain.Internal.Discovery.Rules
         Hetoimasia.Terrain.Internal.Interval
         Hetoimasia.Terrain.Internal.Packed
         Hetoimasia.Terrain.Internal.Polygon

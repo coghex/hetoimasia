@@ -779,7 +779,7 @@ planDeltaPinned bounds cfg ident roots pins win0 cls cand = settleAt bounds fp w
   if dlUpdates cand > maxBatchUpdates then refuse (Invalid (TooManyUpdates (dlUpdates cand))) else pure ()
   expected ← maybe (refuse (Invalid RevisionArithmetic)) pure (nextAuthority base (dlTerrain cand) (dlKnowledge cand))
   if hAuthority next /= expected then refuse (Invalid InconsistentRevisions) else pure ()
-  if hNextClass next /= 0 then refuse (Invalid UnsupportedHeader) else pure ()
+  if hNextClass next /= 0 || hDone next /= 0 then refuse (Invalid UnsupportedHeader) else pure ()
   version' ← maybe (refuse (Invalid VersionArithmetic)) pure (bumpWord (rVersion roots))
   -- The worst-case claim is reserved before any work, so that an edit that cannot
   -- fit is refused before it changes anything.
