@@ -1169,23 +1169,18 @@ stageReplacement env hdr prov allow entries = fst (stageReplacementTraced env hd
 stageReplacementTraced ∷ Env → Header → Provider → Allowance → [CellReplacement] → (Either Refusal PlaceOutcome, ReadSet)
 stageReplacementTraced env hdr prov allow entries = case resolveReplacements (envSource env) entries of
   Nothing → (Right PlaceInvalid, noReads)
-  Just resolved → case runM (placeM env hdr (sortOn replaceTile resolved)) env prov (emptyS caps) of
-    Left (Failure (StopCapacity CapacityRetainedBytes) _ _ rs) → (Left (CapacityBlocked CapacityRetainedBytes (retainedNeeded resolved) (capRetained caps)), placeFacts rs)
+  Just resolved → case runM (placeM env hdr (sortOn replaceTile resolved)) env prov (emptyS caps {capRetained = maxBound}) of
     Left (Failure (StopCapacity cap) _ _ rs) → (Left (uncurry (CapacityBlocked cap) (figures cap)), placeFacts rs)
     Left (Failure (StopMissing k) _ _ rs) → (Right (PlaceSuspended k), placeFacts rs)
     Left (Failure (StopCorrupt i) _ _ rs) → (Left (Corrupt i), placeFacts rs)
     Left (Failure StopOverflow _ _ rs) → (Left AuthorityOverflow, placeFacts rs)
     Right (Left (Decided outcome), s) → (Right outcome, placeReadSet s)
     Right (Left (NeedsObligations n), s) → (Left (CapacityBlocked CapacityObligations (fromIntegral (pendingObligations hdr) + n) (limitPendingObligations limits)), placeReadSet s)
-    Right (Right placed, s) → (finishPlace hdr s placed, placeReadSet s)
+    Right (Right placed, s) → (finishPlace caps hdr s placed, placeReadSet s)
   where
     limits = envLimitsField env
     caps = capsOf limits allow hdr
     figures cap = capacityFigures WorkReplacement limits caps cap
-    -- the retained bytes the whole request would need: the base and what staging it adds, found by staging it without the cap
-    retainedNeeded resolved = case runM (placeM env hdr (sortOn replaceTile resolved)) env prov (emptyS caps {capRetained = maxBound}) of
-      Right (_, s) → capBase caps + snd (settleWrites s)
-      Left _ → minimumRetainedBytes
 
 -- | What a replacement read from the provider, as facts to replay it from: the floor answers and the
 -- records it reached through the forest. The run record a floor answer names is derived from that answer
@@ -1215,8 +1210,13 @@ data Placed = Placed
   , placedPoints ∷ !Int
   }
 
-finishPlace ∷ Header → S → Placed → Either Refusal PlaceOutcome
-finishPlace hdr s placed = do
+-- | The candidate of a staged replacement. The retained bytes are checked here, against the whole joint delta and not
+-- after each write: a request may insert one run and delete another that together leave the total as it was, and the
+-- bytes it needs are the base and the net growth.
+finishPlace ∷ Caps → Header → S → Placed → Either Refusal PlaceOutcome
+finishPlace caps hdr s placed
+  | capBase caps + snd (settleWrites s) > capRetained caps = Left (CapacityBlocked CapacityRetainedBytes (capBase caps + snd (settleWrites s)) (capRetained caps))
+  | otherwise = do
   authority ← nextAuthority (hAuthority hdr) True (placedKnown placed)
   let (writes, grown) = settleWrites s
       next =

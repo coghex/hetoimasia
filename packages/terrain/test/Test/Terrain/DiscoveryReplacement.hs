@@ -1098,6 +1098,37 @@ integritySpecs = describe "obligations and the facts a replacement reads" $ do
     headerBytes + hBytes header `shouldBe` 2064
     stageReplacement tight (retainedHeader ret) (retainedProvider ret) (allowanceOf smallest) [entry w (3, 3, 3) Air]
       `shouldBe` Left (CapacityBlocked CapacityRetainedBytes 2320 minimumRetainedBytes)
+    -- with the writes spent too, the refusal names the resource that stopped it
+    stageReplacement tight (retainedHeader ret) (retainedProvider ret) ((allowanceOf smallest) {allowWrites = 1}) [entry w (3, 3, 3) Air]
+      `shouldBe` Left (CapacityBlocked CapacityWrites worstPlaceWrites 1)
+  it "stages an exchange that moves an override from one column to another when the base fills the retained bytes" $ do
+    let w = field
+        smallest =
+          either
+            (error . show)
+            id
+            ( mkDiscoveryLimits
+                DiscoverySpec
+                  { specBatchUpdates = 1
+                  , specInspectedRecords = 100000
+                  , specDeltaRecords = 100000
+                  , specDeltaBytes = 1048576
+                  , specScratchBytes = 4194304
+                  , specPendingObligations = 65536
+                  , specRetainedBytes = toInteger minimumRetainedBytes
+                  , specBoundaryFaces = 1024
+                  }
+            )
+        tight = rigEnv (newRig smallest (worldScene w))
+        -- 22 plain runs and one exact override fill the header and the retained bytes exactly
+        records = [(KeyRun (columnAt' i 9) 0, RecRun 1) | i ← [0 .. 21]] <> [(KeyRun (columnAt' 4 3) 3, RecRunWith 4 (RunValue (BodyExact slabFull) Nothing))]
+        header = (retainedHeader fresh) {hReplaced = True, hBytes = sum [entryBytes k r | (k, r) ← records]}
+        ret = either (error . show) id (retainedFromRecords header records)
+        request = [entryFrom w ret (3, 3, 3) slabFull, entryFrom w ret (4, 3, 3) stoneFull]
+    headerBytes + hBytes header `shouldBe` minimumRetainedBytes
+    forM_ (orders request) $ \order → case stageReplacement tight (retainedHeader ret) (retainedProvider ret) (allowanceOf smallest) order of
+      Right (PlaceStaged c) → retainedBytes (applied c ret) `shouldBe` minimumRetainedBytes
+      other → expectationFailure (show other)
   it "refuses a state that names a void born by an edit that has not happened" $ do
     let born r = BornNode (Revision (r ∷ Word64)) (mustTile 3 3 2)
         auth = hAuthority (retainedHeader fresh)
