@@ -9,7 +9,7 @@ An unchecked entry awaits filing. A checked entry names its issue.
 - [x] EPIC. Replace observed terrain cells together in a live arena — [#777]
 - [x] PLACE-1. Resolve exact replacement cells across source boundaries — [#778]
 - [x] PLACE-4. Bound and acknowledge arena edit receipts — [#781]
-- [ ] PLACE-7. Stage locally certified replacements
+- [x] PLACE-7. Stage locally certified replacements — [#788]
 - [x] PLACE-3. Store and reload exact terrain for Part 1 — [#780, amendment pending]
 - [x] PLACE-5. Publish conditional cell replacements in one settlement — [#782]
 - [x] PLACE-6. Expose replacement and receipt acknowledgment to Lua — [#783]
