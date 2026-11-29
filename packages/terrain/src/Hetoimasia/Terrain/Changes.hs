@@ -51,7 +51,7 @@
 module Hetoimasia.Terrain.Changes
   ( Changes
   , Replacement (..)
-  , Retained (..)
+  , ChangeRun (..)
   , emptyChanges
   , removedIntervals
   , removedColumns
@@ -300,7 +300,7 @@ narrowCell limits source (TileCoord x y z) expected target changes = case narrow
 -- | The rewrite of a removal or a narrowing: a level that an exact run holds
 -- follows the retention rule ('retainFinal'); any other level takes the air tag
 -- or the mask tag of its final cell, as it always has.
-retainEdit ∷ Cell → Cell → Maybe Retained → Rewrite
+retainEdit ∷ Cell → Cell → Maybe ChangeRun → Rewrite
 retainEdit source final (Just (Exact _)) = retainFinal source final
 retainEdit _ final _ = case final of
   CornerSolid _ mask → Set (Tagged (ReplaceMask mask))
@@ -443,7 +443,7 @@ changesFromReplacements limits runs
 -- back: a later run replaces what an earlier one set at the same levels, touching runs of one value coalesce
 -- whatever the order, and a mask of zero is air. A result with more runs than the limit is refused. No cell of a
 -- run is visited. 'changesFromReplacements' is this function over tagged runs alone.
-changesFromRuns ∷ ChangeLimits → [(Column, ZRange, Retained)] → Either ChangeError Changes
+changesFromRuns ∷ ChangeLimits → [(Column, ZRange, ChangeRun)] → Either ChangeError Changes
 changesFromRuns limits runs
   | changeRuns changes > limitRemovedIntervals limits =
       Left (TooManyRemovedIntervals (limitRemovedIntervals limits))

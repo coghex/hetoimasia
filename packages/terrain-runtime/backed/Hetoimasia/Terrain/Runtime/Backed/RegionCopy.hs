@@ -80,7 +80,7 @@ import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Word (Word64, Word8)
 import Hetoimasia.Terrain.Cell (Cell (..), Column (..), ZRange, mkZRange)
-import Hetoimasia.Terrain.Changes (ChangeLimits (..), Replacement (..), Retained (..), changeColumnBytes, changesFromRuns, replacementRunsMeetingLevels)
+import Hetoimasia.Terrain.Changes (ChangeLimits (..), ChangeRun (..), Replacement (..), changeColumnBytes, changesFromRuns, replacementRunsMeetingLevels)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord (..), axisFromInteger, axisValue, decomposeTile)
 import qualified Hetoimasia.Terrain.Discovery as D
 import Hetoimasia.Terrain.Discovery (bodyRetained)
@@ -153,10 +153,10 @@ regionSnapshotRegions ∷ RegionSnapshot → [RegionCoord]
 regionSnapshotRegions = Map.keys . rsRegions
 
 -- | A held region's replacement runs, @[lo, hi)@ in absolute levels, clipped to its 32 levels: each is air, a nonzero
--- corner mask of the source's own cell, or one exact solid cell ('Retained'), as the arena's store holds them. A client that
+-- corner mask of the source's own cell, or one exact solid cell ('ChangeRun'), as the arena's store holds them. A client that
 -- inspects runs handles every kind, or reads a cell with 'regionCell'; a run of the air tag alone is what a removal-only
 -- history holds.
-regionTerrain ∷ RegionSnapshot → RegionCoord → RegionPart [(Column, ZRange, Retained)]
+regionTerrain ∷ RegionSnapshot → RegionCoord → RegionPart [(Column, ZRange, ChangeRun)]
 regionTerrain snapshot region = case Map.lookup region (rsRegions snapshot) of
   Nothing → PartNotHeld
   Just copy → case rcTerrain copy of
@@ -250,7 +250,7 @@ terrainRunBytes = 6
 -- | The replacement runs a packed terrain part holds, in absolute levels; 'Nothing' for bytes that do not
 -- describe a region's runs (a truncated column or run, a tag that is neither a mask, air nor an exact cell, an exact cell that is
 -- not a canonical solid of a material the palette assigns, or a run that is empty or ends outside the region's 32 levels).
-unpackTerrain ∷ Palette → RegionCoord → ShortByteString → Maybe [(Column, ZRange, Retained)]
+unpackTerrain ∷ Palette → RegionCoord → ShortByteString → Maybe [(Column, ZRange, ChangeRun)]
 unpackTerrain palette region packed = go (SBS.unpack packed)
   where
     (x0, y0, z0) = origin region

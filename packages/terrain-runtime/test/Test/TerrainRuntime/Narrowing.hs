@@ -13,7 +13,7 @@ import qualified Data.ByteString.Short as SBS
 import Data.Maybe (fromMaybe)
 import Data.Word (Word64)
 import Hetoimasia.Terrain.Cell (Cell (..), Column, cellOccupant, mkMaterialId)
-import Hetoimasia.Terrain.Changes (Replacement (..), Retained (..), narrowedCell)
+import Hetoimasia.Terrain.Changes (ChangeRun (..), Replacement (..), narrowedCell)
 import Hetoimasia.Terrain.Coordinate (TileCoord, decomposeTile)
 import qualified Hetoimasia.Terrain.Discovery as D
 import Hetoimasia.Terrain.Palette (emptyPalette, internMaterial)

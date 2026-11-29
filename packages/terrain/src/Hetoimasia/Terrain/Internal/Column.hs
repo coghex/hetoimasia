@@ -33,7 +33,7 @@ import Hetoimasia.Terrain.Internal.Source
 data ColumnView = ColumnView
   { viewBase ∷ !(IntervalMap Cell)
   , viewPatches ∷ !(IntervalMap Cell)
-  , viewReplaced ∷ !(IntervalMap Retained)
+  , viewReplaced ∷ !(IntervalMap ChangeRun)
   }
 
 -- | The view of one column; building it reads only that column's records.

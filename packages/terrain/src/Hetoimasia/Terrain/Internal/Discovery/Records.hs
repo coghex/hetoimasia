@@ -54,7 +54,7 @@ module Hetoimasia.Terrain.Internal.Discovery.Records
 
 import Data.Int (Int64)
 import Data.Word (Word64, Word8)
-import Hetoimasia.Terrain.Changes (Replacement (..), Retained (..))
+import Hetoimasia.Terrain.Changes (ChangeRun (..), Replacement (..))
 import Hetoimasia.Terrain.Coordinate (TileCoord)
 import Hetoimasia.Terrain.Internal.Cell (Cell, Column)
 import Hetoimasia.Terrain.Internal.Connectivity.Index (ComponentKey)
@@ -115,11 +115,11 @@ plainFloor _ = Nothing
 
 -- | What a run does to the cell values of its levels, as the overlay of "Hetoimasia.Terrain.Changes" retains it: air, a mask or
 -- an exact cell. A run that only names the void of a level that reads its source cell changes no cell, so it has none.
-runRetained ∷ RunValue → Maybe Retained
+runRetained ∷ RunValue → Maybe ChangeRun
 runRetained = bodyRetained . rvBody
 
 -- | 'runRetained' of a run's body alone.
-bodyRetained ∷ RunBody → Maybe Retained
+bodyRetained ∷ RunBody → Maybe ChangeRun
 bodyRetained body = case body of
   BodyAir → Just (Tagged ReplaceAir)
   BodyMask mask → Just (Tagged (ReplaceMask mask))

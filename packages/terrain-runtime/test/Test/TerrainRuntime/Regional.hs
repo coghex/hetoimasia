@@ -21,7 +21,7 @@ import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Word (Word64)
 import Hetoimasia.Terrain.Cell (Column (..))
-import Hetoimasia.Terrain.Changes (ChangeLimits (..), Replacement (..), Retained (..), changesFromRuns)
+import Hetoimasia.Terrain.Changes (ChangeLimits (..), ChangeRun (..), Replacement (..), changesFromRuns)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), axisValue)
 import qualified Hetoimasia.Terrain.Discovery as D
 import qualified Hetoimasia.Terrain.Query as Q

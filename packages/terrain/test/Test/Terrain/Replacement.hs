@@ -316,6 +316,20 @@ accountingSpec = describe "accounting" $ do
     changesBytes removed `shouldBe` changeColumnBytes + changeIntervalBytes
     hasExactCells removed `shouldBe` False
     (replacementRunBytes, replacementRunsMeetingLevels (7 ∷ Int)) `shouldBe` (24, 7)
+  it "rebuilds the same overlay from the runs it reports, tagged and exact together, in any order, and refuses more runs than a limit allows" $ do
+    let built = placeAll (placeAll emptyChanges [(2, corner "a" 12), (3, corner "a" 12), (0, Air)]) [(z, if even z then side "c" 3 else corner "c" 3) | z ← [10 .. 17]]
+        column = mustColumn 0 0
+        runsOf changes = [(column, range, Tagged tag) | (range, tag) ← replacementRuns changes column] <> [(column, range, Exact cell) | (range, cell) ← exactRuns changes column]
+        limitFor n = ChangeLimits n
+    changesFromRuns limitless (runsOf built) `shouldBe` Right built
+    changesFromRuns limitless (reverse (runsOf built)) `shouldBe` Right built
+    -- a mask of zero is air, touching runs of one value coalesce, a later run replaces an earlier one at the same levels
+    fmap (\c → replacementRuns c column) (changesFromRuns limitless [(column, mustRange 4 6, Tagged (ReplaceMask (mask 0)))]) `shouldBe` Right [(mustRange 4 6, ReplaceAir)]
+    fmap (\c → exactRuns c column) (changesFromRuns limitless [(column, mustRange 20 22, Exact (side "c" 3)), (column, mustRange 22 24, Exact (side "c" 3))]) `shouldBe` Right [(mustRange 20 24, side "c" 3)]
+    fmap (\c → exactRuns c column) (changesFromRuns limitless [(column, mustRange 20 24, Exact (side "c" 3)), (column, mustRange 22 23, Exact (corner "c" 3))])
+      `shouldBe` Right [(mustRange 20 22, side "c" 3), (mustRange 22 23, corner "c" 3), (mustRange 23 24, side "c" 3)]
+    changesFromRuns (limitFor (changeIntervalCount built - 1)) (runsOf built) `shouldBe` Left (TooManyRemovedIntervals (changeIntervalCount built - 1))
+    fmap changeIntervalCount (changesFromRuns (limitFor (changeIntervalCount built)) (runsOf built)) `shouldBe` Right (changeIntervalCount built)
   it "bounds the runs of an overlay of alternating exact cells by one per level" $ do
     let alternating = placeAll emptyChanges [(z, if even z then side "c" 3 else corner "c" 3) | z ← [10 .. 17]]
     changeIntervalCount alternating `shouldBe` 8

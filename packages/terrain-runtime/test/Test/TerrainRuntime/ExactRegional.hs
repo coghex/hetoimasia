@@ -13,7 +13,7 @@ import Control.Monad (foldM, forM_)
 import qualified Data.Map.Strict as Map
 import Data.Int (Int64)
 import Hetoimasia.Terrain.Cell (Cell (..), Column, mkColumn, mkMaterialId)
-import Hetoimasia.Terrain.Changes (CellReplacement (..), ChangeLimits (..), Changes, Retained (..), changesFromRuns)
+import Hetoimasia.Terrain.Changes (CellReplacement (..), ChangeLimits (..), Changes, ChangeRun (..), changesFromRuns)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord, axisValue, decomposeTile, tileCoord)
 import qualified Hetoimasia.Terrain.Discovery as D
 import qualified Hetoimasia.Terrain.Query as Q
