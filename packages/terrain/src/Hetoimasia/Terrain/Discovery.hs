@@ -10,11 +10,18 @@
 -- = Three separate meanings
 --
 -- * /Terrain/ is what a cell holds: the immutable "Hetoimasia.Terrain.Source"
---   plus the replacements this model retains: removed cells and cells narrowed
---   to a corner mask. Both only enlarge empty space (clearing corner bits never
---   raises a surface), so a source component stays a connected subset of the
---   larger space after any edit. Placement, reshaping and any change that could
---   split a space are outside this contract.
+--   plus the replacements this model retains: removed cells, cells narrowed
+--   to a corner mask and cells replaced by exact cells. A removal or a narrowing only
+--   enlarges empty space (clearing corner bits never raises a surface), so it joins
+--   classes and never cuts one. A replacement ('stageReplacement') can fill space and so
+--   cut a class, and the space it touched is worked out again from the terrain
+--   ("Hetoimasia.Terrain.Internal.Discovery.Rebuild"): every old space a changed
+--   cell touched, everything those are connected to and the cells the edit makes,
+--   cut into a grid and joined across every face that connects, each class a
+--   fresh identity ('ClassNode') that is known when it reaches the sky or shares
+--   volume with space that was known. The work is prepared in private steps of a
+--   bounded allowance ('beginReplacement', 'stepReplacement'); only a complete
+--   preparation is a candidate.
 --
 -- * /Residency/ ("Hetoimasia.Terrain.Residency", "Hetoimasia.Terrain.Resident")
 --   is which detail is materialized. Loading, eviction, camera motion and cutaway
