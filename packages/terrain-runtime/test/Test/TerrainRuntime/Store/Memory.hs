@@ -34,6 +34,7 @@ import Hetoimasia.Terrain.Changes (Replacement (..))
 import Hetoimasia.Terrain.Connectivity (Axis (..), ComponentKey, keyParameters, mkComponentKey)
 import Hetoimasia.Terrain.Coordinate (AxisCoord, axisFromInteger)
 import Hetoimasia.Terrain.Discovery (Authority (..), Header (..), Node (..), ReadSet (..), Record (..), RecordKey (..), Root (..), RunValue, Todo (..), headerBytes, maxBatchUpdates, plainRun, worstEdgeReads)
+import Hetoimasia.Terrain.Palette (emptyPalette)
 import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..))
 import Hetoimasia.Terrain.Shape (CornerMask, cornerMaskValue, mkCornerMask)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format
@@ -158,12 +159,12 @@ validPairs =
   [ (kn <> " with " <> rn, kf, rf)
   | (kn, kf) ← keyKinds
   , (rn, rf) ← recordKinds
-  , decodeValue (kf 1) (encodeValue (rf 1)) == Just (rf 1)
+  , decodeValue emptyPalette (kf 1) (encodeValue emptyPalette (rf 1)) == Just (rf 1)
   ]
 
 -- | Forces every field of a key and a record (the encoders read all of them).
 recordWeight ∷ (RecordKey, Maybe Record) → Int
-recordWeight (k, v) = BS.length (encodeKey k) + maybe 0 (BS.length . encodeValue) v
+recordWeight (k, v) = BS.length (encodeKey k) + maybe 0 (BS.length . encodeValue emptyPalette) v
 
 -- ---------------------------------------------------------------------------
 -- The densest valid pages, from the encoders
@@ -172,10 +173,10 @@ spec ∷ Spec
 spec = describe "the accounted-bytes constants against what is retained (forced live heap, every variant of the largest valid instance)" $ do
   let total = 10000000
       -- endless supplies of VALID entries of each tree, ascending: the same encoders a store writes with
-      runsSupply = [(encodeKey (runKey 0 0 (100 * toInteger i)), encodeValue (runRec (100 * toInteger i + 3))) | i ← [1 ∷ Int ..]]
-      linksSrcSupply = [(encodeKey (linkKey (srcNode (toInteger i) 1 1)), encodeValue (rootRec (fromIntegral i) True)) | i ← [1 ∷ Int ..]]
-      linksChildSupply = [(encodeKey (linkKey (srcNode (toInteger i) 1 1)), encodeValue (childRec (srcNode 3 (toInteger i) 1))) | i ← [1 ∷ Int ..]]
-      todoSupply = [(encodeKey (todoKey (fromIntegral i)), encodeValue (todoRec 1 2 3 1)) | i ← [1 ∷ Int ..]]
+      runsSupply = [(encodeKey (runKey 0 0 (100 * toInteger i)), encodeValue emptyPalette (runRec (100 * toInteger i + 3))) | i ← [1 ∷ Int ..]]
+      linksSrcSupply = [(encodeKey (linkKey (srcNode (toInteger i) 1 1)), encodeValue emptyPalette (rootRec (fromIntegral i) True)) | i ← [1 ∷ Int ..]]
+      linksChildSupply = [(encodeKey (linkKey (srcNode (toInteger i) 1 1)), encodeValue emptyPalette (childRec (srcNode 3 (toInteger i) 1))) | i ← [1 ∷ Int ..]]
+      todoSupply = [(encodeKey (todoKey (fromIntegral i)), encodeValue emptyPalette (todoRec 1 2 3 1)) | i ← [1 ∷ Int ..]]
       freeSupply = [(be64 (fromIntegral (2 * i)), be64 1) | i ← [1 ∷ Int ..]]
       retireEntrySupply = [encodeRetire (fromIntegral i) (Retire (PageNo 7) 3 1) | i ← [1 ∷ Int ..]]
       retirePageSupply = [(retiredKey (PageNo (fromIntegral i)), be64 5) | i ← [1 ∷ Int ..]]
@@ -222,7 +223,7 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
       [ do
           v ← retainedPer nFacts (ints nFacts) id (\is → pure (windowCheckpoint (factsOf (Fingerprint ident0 1 [] []) [] (ReadSet [(kf i, Just (rf i)) | i ← is] [])) (emptyWindow ident0 1))) (\w → evaluate (windowReadFactCount w))
           -- each variant against ITS OWN charge: its key and value lengths and the fixed entry overhead
-          pure (Variant nm v (Just (BS.length (encodeKey (kf 1)) + BS.length (encodeValue (rf 1)) + readFactOverheadBytes)))
+          pure (Variant nm v (Just (BS.length (encodeKey (kf 1)) + BS.length (encodeValue emptyPalette (rf 1)) + readFactOverheadBytes)))
       | (nm, kf, rf) ← validPairs
       ]
         <> [ do
@@ -356,7 +357,7 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
     mFacts ← lazily "Memory.mFacts" $ sequence
       [ do
           v ← retainedPer nFacts (ints nFacts) id (\is → pure (factsOf (Fingerprint ident0 1 [] []) [] (ReadSet [(KeyLink (SrcNode (compKey 3 i)), Just (RecChild (SrcNode (compKey 3 (i + 7))))) | i ← is] []))) (\fx → evaluate (factsRetainedBytes fx))
-          pure (Variant "N packed read facts, the largest kind (a source key and a source child)" v (Just (BS.length (encodeKey (KeyLink (SrcNode (compKey 3 1)))) + BS.length (encodeValue (RecChild (SrcNode (compKey 3 8)))) + readFactOverheadBytes)))
+          pure (Variant "N packed read facts, the largest kind (a source key and a source child)" v (Just (BS.length (encodeKey (KeyLink (SrcNode (compKey 3 1)))) + BS.length (encodeValue emptyPalette (RecChild (SrcNode (compKey 3 8)))) + readFactOverheadBytes)))
       , do
           v ← retainedPer 20000 (ints 20000) id (\is → pure (factsOf (Fingerprint ident0 1 [] []) [FactGone (fromInteger (big i)) (PageNo (fromInteger (big (i + 1)))) | i ← is] (ReadSet [] []))) (\fx → evaluate (factsRetainedBytes fx))
           pure (Variant "N proof facts, a list (the largest constructor)" v (Just factBytes))

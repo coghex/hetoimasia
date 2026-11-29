@@ -17,6 +17,7 @@ import Data.List (sortOn)
 import qualified Data.Map.Strict as Map
 import Data.Word (Word64)
 import Hetoimasia.Terrain.Discovery (Node (..), Record, RecordKey (..))
+import Hetoimasia.Terrain.Palette (emptyPalette)
 import Hetoimasia.Terrain.Residency (ArenaId (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format
 import Hetoimasia.Terrain.Runtime.Store.Internal.Model
@@ -54,7 +55,7 @@ deepStore perLeaf counts = (h, ref, counts)
     leafKey l i = runKey (toInteger l) 0 (100 * toInteger i)
     recOf i = runRec (100 * toInteger i + 3)
     leaves = sum counts
-    leafPage l = Page TreeRuns 0 (PageNo (fromIntegral l)) (Leaf [(encodeKey (leafKey l i), encodeValue (recOf i)) | i ← [1 .. perLeaf]])
+    leafPage l = Page TreeRuns 0 (PageNo (fromIntegral l)) (Leaf [(encodeKey (leafKey l i), encodeValue emptyPalette (recOf i)) | i ← [1 .. perLeaf]])
     crcOf pg = getLe32' (either (error . show) id (encodePage ident0 pg)) 4092
     childOf pg = Child (pgNo pg) (crcOf pg)
     starts = scanl (+) 0 counts
@@ -391,7 +392,7 @@ overfullFixture = (h, ref, victim, bodyBytes (pgBody rootPage), srcE, runE)
     srcK j = linkKey (srcNode (toInteger (j `mod` 60)) (toInteger (j `div` 60)) 0)
     runK j = linkKey (RunNode (columnAt (toInteger j) 0) 0)
     val = rootRec 3 False
-    entryOf k = (encodeKey k, encodeValue val)
+    entryOf k = (encodeKey k, encodeValue emptyPalette val)
     srcKs = sortOn encodeKey [srcK j | j ← [0 .. 4999 ∷ Int]]
     runKs = sortOn encodeKey [runK j | j ← [0 .. 99 ∷ Int]]
     srcE = innerKeyBytes (encodeKey (srcK (0 ∷ Int)))

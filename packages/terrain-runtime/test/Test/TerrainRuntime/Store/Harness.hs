@@ -75,6 +75,7 @@ import Hetoimasia.Terrain.Discovery
   , Root (..)
   , Todo (..)
   )
+import Hetoimasia.Terrain.Palette (emptyPalette)
 import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..))
 import Hetoimasia.Terrain.Runtime.Store.Admission (Credit (..), transactionCredits, worstTransactionCharge)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format
@@ -112,7 +113,7 @@ ident0 ∷ StoreIdentity
 ident0 = identOf 1 7
 
 identOf ∷ Word64 → Word64 → StoreIdentity
-identOf a s = StoreIdentity (ArenaId a) s
+identOf a s = StoreIdentity (ArenaId a) s emptyPalette
 
 -- | The default 64 MiB specification with a given overhead, so a test reaches a
 -- small usable page space through a checked configuration.
@@ -362,7 +363,6 @@ readAll h tok = concat <$> mapM one [(TreeRuns, minRun), (TreeLinks, minLink), (
         Nothing → Left ("page " <> show p <> " missing")
         Just bs → either (Left . show) (\w' → loop w' tree start acc) (windowInsert total p bs w)
       ReadCorrupt e → Left (show e)
-      ReadUnsupported → Left "unsupported key"
       ReadStale → Left "stale reader"
       ReadWrongWindow w' → Left ("wrong window " <> show w')
 

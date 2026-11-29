@@ -21,6 +21,12 @@ module Test.TerrainRuntime.Store.Scenes
   , newRun
   , removeCell
   , narrowCell
+  , Placement (..)
+  , placeCells
+  , placeUnplanned
+  , identFor
+  , yard
+  , rooms
   , batchStep
   , batchStepWith
   , drain
@@ -29,14 +35,19 @@ module Test.TerrainRuntime.Store.Scenes
   ) where
 
 import Control.Monad (foldM)
+import qualified Data.ByteString as BS
 import Hetoimasia.Terrain.Connectivity (defaultConnectivityLimits, prepareConnectivity)
+import Hetoimasia.Terrain.Changes (CellReplacement)
 import Hetoimasia.Terrain.Coordinate (TileCoord)
+import Hetoimasia.Terrain.Palette (emptyPalette, internSourceMaterials)
 import Hetoimasia.Terrain.Shape (CornerMask)
 import Hetoimasia.Terrain.Discovery
 import Hetoimasia.Terrain.Source (CellSpec (..), LayerSpec (..), PatchSpec (..), SourceSpec (..), defaultSourceLimits, mkSource)
 import Hetoimasia.Terrain.Residency (ArenaId (..))
+import Hetoimasia.Terrain.Runtime.Store.Internal.Format (StoreIdentity (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Model
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan
+import qualified Hetoimasia.Terrain.Runtime.Store.Internal.Plan as Plan
 import Hetoimasia.Terrain.Runtime.Store.Internal.State (StoreSpec, cfgUsablePages)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Tree
 import Test.TerrainRuntime.Store.Harness
@@ -128,7 +139,16 @@ data Run = Run
 -- | A fresh store and reference for a scene, with the batch size of its
 -- environment.
 newRun ∷ StoreSpec → Scene → Integer → Run
-newRun spec scene batch = Run (newH spec ident0) (newRetained (ArenaId 1)) scene batch (envFor (limitsWith batch) scene) []
+newRun spec scene batch = Run (newH spec (identFor scene)) (newRetained (ArenaId 1)) scene batch (envFor (limitsWith batch) scene) []
+
+-- | The identity of a scene's store: its arena and source numbers and the palette of the scene's own materials, interned in authored order
+-- as an arena interns its source.
+identFor ∷ Scene → StoreIdentity
+identFor scene = case mkSource defaultSourceLimits (sceneSpec scene) of
+  Left e → error ("source refused: " <> show e)
+  Right src → case internSourceMaterials src emptyPalette of
+    Left e → error ("palette refused: " <> show e)
+    Right palette → ident0 {siPalette = palette}
 
 -- | Remove one cell through the store's planner and apply the reference candidate.
 removeCell ∷ Run → TileCoord → Either String Run
@@ -229,3 +249,70 @@ compareKnowledge run tiles = foldM one () tiles
       let expected = observedValue (queryCell env (retainedProvider (runRef run)) t)
       actual ← knowledgeThrough (runH run) (\p → queryCell env p t)
       if expected == Right actual then Right () else Left ("knowledge differs at " <> show t <> ": " <> show (expected, actual))
+
+-- | Stone below level 4 and open sky above it: a flat yard where a pile can stand anywhere.
+yard ∷ Scene
+yard = Scene "yard" (SourceSpec ["stone", "slab"] [LayerSpec Nothing (Just 4) "stone" 0] [])
+
+-- | Two rooms of one level at level 2, x 1 to 4 and x 6 to 9, over y 1 to 13, joined through the wall at x 5 by the doorways given by
+-- their y. Everything else is stone, up to the top of the world.
+rooms ∷ [Integer] → Scene
+rooms doors = Scene "rooms" (SourceSpec ["stone", "slab"] [LayerSpec Nothing Nothing "stone" 0] ([PatchSpec x y 2 3 SpecAir | x ← [1 .. 4] <> [6 .. 9], y ← [1 .. 13]] <> [PatchSpec 5 y 2 3 SpecAir | y ← doors]))
+
+-- | What a request to replace observed cells came to, on the reference and on the store alike.
+data Placement
+  = -- | Both staged it and the store committed what the reference applied: the new run.
+    Placed Run
+  | -- | Both refused it as 'MaySeal': the store's committed roots and records are as they were.
+    MaySealed
+  | -- | Neither had anything to do (the request changes no cell).
+    Unchanged
+  | -- | The request is not one the source can hold, or an observed cell is stale: both said so and nothing was planned.
+    NotPlanned
+
+instance Show Placement where
+  show = \case
+    Placed _ → "Placed"
+    MaySealed → "MaySealed"
+    Unchanged → "Unchanged"
+    NotPlanned → "NotPlanned"
+
+-- | Plan a replacement through a window filled page by page from the disk, continuing a plan that outgrows its window through a fresh
+-- window that keeps what it established, as a caller of the public API does.
+placeUnplanned ∷ H → (Window → Placed) → Either String Placed
+placeUnplanned h f = go (storeWindow (hStore h)) (0 ∷ Int)
+  where
+    total = cfgUsablePages (hCfg h)
+    go w n
+      | n > 40000 = Left "planning did not settle: too many pending pages"
+      | otherwise = case f w of
+          PlacedBy (Plan.Pending p) → case diskRead (hDisk h) p of
+            Nothing → Left ("pending page not on disk: " <> show p)
+            Just bs → either (\e → Left ("page " <> show p <> " refused: " <> show e)) (\w' → go w' (n + 1)) (windowInsert total p bs w)
+          PlacedBy (Plan.PendingProbes ps) → go (foldl (\w' p → windowProbe total p (maybe BS.empty id (diskRead (hDisk h) p)) w') w ps) (n + 1)
+          PlacedBy (Plan.Checkpoint fs) → go (windowCheckpoint fs w) (n + 1)
+          other → Right other
+
+-- | Replace observed cells through the store's planner and apply the reference candidate. After a committed exchange the store's records,
+-- read back from its pages, and its header must equal the reference's; after a refusal they must be as they were.
+placeCells ∷ Run → [CellReplacement] → Either String Placement
+placeCells run entries = do
+  let h = runH run
+      env = runEnv run
+      refOutcome = stageReplacement env (retainedHeader (runRef run)) (retainedProvider (runRef run)) (allowanceOf (envLimits env)) entries
+  placed ← placeUnplanned h (\w → planReplacement env (hStore h) w entries)
+  before ← storeRecords h
+  case (refOutcome, placed) of
+    (Right MaySeal, PlacedMaySeal) → MaySealed <$ (compareRecords before h >> compareRecords (retainedRecords (runRef run)) h)
+    (Right PlaceUnchanged, PlacedBy NoWork) → Right Unchanged
+    (Right PlaceStale, PlacedStale) → Right NotPlanned
+    (Right PlaceInvalid, PlacedInvalid) → Right NotPlanned
+    (Right (PlaceStaged cand), PlacedBy (Planned plan)) → do
+      ref' ← either (Left . ("reference apply: " <>) . show) Right (applyCandidate cand (runRef run))
+      h' ← commitPlan h plan
+      let run' = run {runH = h', runRef = ref', runPlans = plan : runPlans run}
+      compareRecords (retainedRecords ref') h'
+      if storeHeader (hStore h') == retainedHeader ref' then Right () else Left ("headers differ: " <> show (storeHeader (hStore h'), retainedHeader ref'))
+      checkH h'
+      Right (Placed run')
+    other → Left ("reference and store disagree: " <> show other)

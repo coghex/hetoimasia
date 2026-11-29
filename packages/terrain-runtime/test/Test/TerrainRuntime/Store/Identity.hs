@@ -63,19 +63,14 @@ spec = describe "windows, tokens and accounting bound to their store" $ do
     readerLookup sB tok w999 (runKey 0 0 1) `shouldBe` ReadWrongWindow (WindowOfAnotherVersion 999 1)
     either Just (const Nothing) (readerProviderFor sB tok wA) `shouldBe` Just (PinWindow WindowOfAnotherStore)
     either Just (const Nothing) (readerMissing sB tok w999 (runKey 0 0 1)) `shouldBe` Just (PinWindow (WindowOfAnotherVersion 999 1))
-    -- a key the format cannot hold is its own refusal on a healthy store, neither a missing page nor a corrupt one
+    -- a void born by a replacement is a key like any other: absent on a healthy store, never refused
     let born = KeyLink (BornNode (Revision 3) (tileAt 1 2 3))
-    either Just (const Nothing) (readerMissing sB tok wB born) `shouldBe` Just PinUnsupported
-    readerLookup sB tok wB born `shouldBe` ReadUnsupported
-    readerRange sB tok wB TreeLinks (RangeFrom born) 10 `shouldBe` ReadUnsupported
-    -- the committed store's provider and its missing-page lookup say the same, for a key it cannot hold and for one it can
-    let storeB = hStore hB
-        supported = KeyLink (RunNode (columnAt 3 (-4)) 7)
+        storeB = hStore hB
+    readerLookup sB tok wB born `shouldBe` Read Nothing
+    readerRange sB tok wB TreeLinks (RangeFrom born) 10 `shouldBe` Read []
     prov ← must (either (Left . show) Right (providerAt storeB wB))
-    fetchRecord prov born `shouldSatisfy` (\r → case r of Unavailable _ → True; _ → False)
-    missingAt storeB wB born `shouldBe` Left MissingUnsupported
-    fetchRecord prov supported `shouldBe` Absent
-    missingAt storeB wB supported `shouldBe` Right (Right Nothing)
+    fetchRecord prov born `shouldBe` Absent
+    missingAt storeB wB born `shouldBe` Right (Right Nothing)
     either Just (const Nothing) (providerAt (hStore hB) wA) `shouldBe` Just WindowOfAnotherStore
     either Just (const Nothing) (providerAt (hStore hB) w999) `shouldBe` Just (WindowOfAnotherVersion 999 1)
     -- a plan refuses them before reading a page

@@ -1,4 +1,4 @@
--- | Tagged replacements through the page-resident store: the version 2 runs, the narrowed cell's void and the planner that splits and
+-- | Tagged replacements through the page-resident store: the tagged runs, the narrowed cell's void and the planner that splits and
 -- coalesces them, each step planned by the production planner against pages read back from the disk and compared with the plain
 -- reference ('Retained') that applies the very candidate the pure model produced.
 --
@@ -101,7 +101,7 @@ cellsOf ∷ Source → Changes → [Integer] → [String]
 cellsOf src changes zs = [show (cellAt src changes (at z)) | z ← zs]
 
 spec ∷ Spec
-spec = describe "tagged replacements through the page-resident store (version 2)" $ do
+spec = describe "tagged replacements through the page-resident store (version 3)" $ do
   it "splits the run an edit lands in, keeps a long run whole and coalesces matching neighbours, as the pure model does" $ do
     r1 ← must (narrowAll start [(z, 12) | z ← [0 .. 19]])
     must (storedRuns r1) `shouldReturn` [(0, 20, ReplaceMask (mask 12))]
@@ -121,9 +121,9 @@ spec = describe "tagged replacements through the page-resident store (version 2)
     r1 ← must (narrowAll start ([(z, 12) | z ← [0 .. 19]] <> [(10, 8)]))
     (tok, s1) ← must (either (Left . show) Right (acquireReader (hStore (runH r1))))
     let h = (runH r1) {hStore = s1}
-    through h tok (\w → readerFloorRun (hStore h) tok w col 15) `shouldBe` Right (Just (11, 20, ReplaceMask (mask 12)))
-    through h tok (\w → readerFloorRun (hStore h) tok w col 5) `shouldBe` Right (Just (0, 10, ReplaceMask (mask 12)))
-    through h tok (\w → readerFloorRun (hStore h) tok w col 10) `shouldBe` Right (Just (10, 11, ReplaceMask (mask 8)))
+    through h tok (\w → readerFloorRun (hStore h) tok w col 15) `shouldBe` Right (Just (11, 20, RunValue (BodyMask (mask 12)) Nothing))
+    through h tok (\w → readerFloorRun (hStore h) tok w col 5) `shouldBe` Right (Just (0, 10, RunValue (BodyMask (mask 12)) Nothing))
+    through h tok (\w → readerFloorRun (hStore h) tok w col 10) `shouldBe` Right (Just (10, 11, RunValue (BodyMask (mask 8)) Nothing))
     ranged ← must (through h tok (\w → readerRange (hStore h) tok w TreeRuns (RangeFloor (runKey 0 0 4)) 8))
     [(k, r) | (k@(KeyRun _ lo), r) ← ranged, lo <= 4] `shouldBe` [(runKey 0 0 0, RecMaskRun 10 (mask 12))]
     map fst ranged `shouldBe` [runKey 0 0 0, runKey 0 0 10, runKey 0 0 11]

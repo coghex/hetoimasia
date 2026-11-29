@@ -20,8 +20,7 @@ import qualified Data.Map.Strict as Map
 import Data.Maybe (isJust)
 import Hetoimasia.Terrain.Coordinate (TileCoord)
 import Hetoimasia.Terrain.Cell (Column)
-import Hetoimasia.Terrain.Changes (Replacement (..))
-import Hetoimasia.Terrain.Discovery (Record (..), RecordKey (..), Retained, allowanceOf, applyCandidate, envLimits, newRetained, retainedHeader, retainedProvider, retainedRecords, stageRemoval)
+import Hetoimasia.Terrain.Discovery (Record (..), RecordKey (..), Retained, RunBody (..), allowanceOf, applyCandidate, envLimits, newRetained, retainedHeader, retainedProvider, retainedRecords, stageRemoval)
 import qualified Hetoimasia.Terrain.Discovery as D
 import Hetoimasia.Terrain.Residency (ArenaId (..))
 import Hetoimasia.Terrain.Shape (CornerMask, mkCornerMask)
@@ -139,8 +138,8 @@ refRuns ref columns = [(c, lo, hi, tag) | c ← columns, (KeyRun c' lo, rec) ←
   where
     retainedRecordMap = Map.fromList . retainedRecords
     tagged = \case
-      RecRun hi → Just (hi, ReplaceAir)
-      RecMaskRun hi m → Just (hi, ReplaceMask m)
+      RecRun hi → Just (hi, BodyAir)
+      RecMaskRun hi m → Just (hi, BodyMask m)
       _ → Nothing
 
 -- | The reference's records after the same removal: #661's own retained model, applied to the
@@ -239,7 +238,7 @@ spec = describe "the owner's transaction runner, through the production storage 
       (_, gathered, _) ← gatherRuns io gatherPinLimit store [column]
       gathered `shouldBe` Right (refRuns ref [column])
       fmap (map (\(_, lo, hi, tag) → (lo, hi, tag))) gathered
-        `shouldBe` Right [(3, 4, ReplaceMask (mask 12)), (4, 5, ReplaceAir), (5, 6, ReplaceMask (mask 8)), (6, 8, ReplaceMask (mask 12))]
+        `shouldBe` Right [(3, 4, BodyMask (mask 12)), (4, 5, BodyAir), (5, 6, BodyMask (mask 8)), (6, 8, BodyMask (mask 12))]
   it "appends no history for a removal that changes nothing (air)" $
     withArena $ \_ io store → do
       out ← removeAndPublish io store (tileAt 2 2 9)
@@ -385,13 +384,13 @@ spec = describe "the owner's transaction runner, through the production storage 
         absent `shouldBe` Right []
         -- the later column's own read takes the same first batch from the same floor
         (later, laterPages) ← pagesOf [columnAt 100 2]
-        later `shouldBe` Right [(columnAt 100 2, 3, 4, ReplaceAir)]
+        later `shouldBe` Right [(columnAt 100 2, 3, 4, BodyAir)]
         (absentPages, laterPages) `shouldSatisfy` \(a, b) → a > 0 && a <= b
         -- a read step needs the tree's path and the leaves beside the target (the height and two pages): a window of exactly
         -- that answers, in a tree of the height this history builds
         h ← fileAsH env io store
         (_, atBoundary, _) ← gatherRuns io (heightOf h TreeRuns + 2) store [columnAt 100 2]
-        atBoundary `shouldBe` Right [(columnAt 100 2, 3, 4, ReplaceAir)]
+        atBoundary `shouldBe` Right [(columnAt 100 2, 3, 4, BodyAir)]
   where
     isRight' = either (const False) (const True)
     isWrite op = case op of OpWriteAt _ _ → True; _ → False

@@ -21,7 +21,7 @@ import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Word (Word64)
 import Hetoimasia.Terrain.Cell (Column (..))
-import Hetoimasia.Terrain.Changes (ChangeLimits (..), Replacement (..), changesFromReplacements)
+import Hetoimasia.Terrain.Changes (ChangeLimits (..), Replacement (..), Retained (..), changesFromRuns)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), axisValue)
 import qualified Hetoimasia.Terrain.Discovery as D
 import qualified Hetoimasia.Terrain.Query as Q
@@ -477,7 +477,7 @@ convertibilitySpec =
           replacements = [run | r ← held', PartReady runs ← [regionTerrain snapshot r], run ← runs]
           summaries = Map.fromList [(r, summaryOf rk) | r ← held', PartReady rk ← [regionKnowledge snapshot r]]
       readiness `shouldBe` [(r, True) | r ← sort regions]
-      case changesFromReplacements (ChangeLimits maxBound) replacements of
+      case changesFromRuns (ChangeLimits maxBound) replacements of
         Left failure → expectationFailure (show failure)
         Right changes →
           take 10
@@ -546,7 +546,7 @@ compressionSpec = describe "compression" $ do
       -- runs and everyone else's one) and the column map (268 bytes: 304)
       regionSnapshotFootprint snapshot `shouldBe` 128 + 200 + 40 + 304
       regionSnapshotFootprint snapshot - regionSnapshotFootprint (regionBorrowSnapshot pristine) `shouldBe` 272
-      regionTerrain snapshot below `shouldBe` PartReady [(column 88 88, range (-16) (-15), ReplaceAir)]
+      regionTerrain snapshot below `shouldBe` PartReady [(column 88 88, range (-16) (-15), Tagged ReplaceAir)]
       fmap (length . D.regionKnowledgeClasses) (regionKnowledge snapshot below) `shouldBe` PartReady 2
       -- the removed column and its four side neighbours are classes of their own (three pieces, seven
       -- evaluations each), every other column one class of three
