@@ -15,7 +15,7 @@ An unchecked entry awaits filing. A checked entry names its issue.
 - [x] PLACE-6. Expose replacement and receipt acknowledgment to Lua — [#783]
 - [x] PLACE-2. Preserve discovered void when terrain closes a passage — [#779, parked]
 - [x] PLACE-8. Store and resume a closure from private records — [#789]
-- [ ] PLACE-9. Settle sealing placements through the existing replacement API
+- [x] PLACE-9. Settle sealing placements through the existing replacement API — [#790]
 
 ## Epic contract
 
