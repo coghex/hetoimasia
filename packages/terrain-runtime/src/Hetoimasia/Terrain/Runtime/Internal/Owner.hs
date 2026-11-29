@@ -55,7 +55,7 @@ import Hetoimasia.Terrain.Residency (ArenaId (..), RequestId (..), Revision (..)
 import Hetoimasia.Terrain.Resident (Resident, discardRegion, emptyResident)
 import Hetoimasia.Terrain.Runtime.Backed.Backend (Handling (..))
 import Hetoimasia.Terrain.Runtime.Backed.Txn (Done (..), runDraining, runTicket)
-import Hetoimasia.Terrain.Runtime.Backed.Gather (GatherRun, gatherDraining)
+import Hetoimasia.Terrain.Runtime.Backed.Gather (PackedRuns, gatherDraining, packedRunCount)
 import Hetoimasia.Terrain.Runtime.Backed.Surface (surfaceCursorAt, surfaceKnown, surfaceProbeTop, surfaceStepDown)
 import Hetoimasia.Terrain.Runtime.Backed.Query (queryDraining)
 import Hetoimasia.Terrain.Runtime.Backed.Probe (probeDraining)
@@ -851,7 +851,7 @@ delivered svc key gathered = (case key of GatherRequest rid → probe svc (Point
         forgetLoad svc jid
         markFreed svc
     GatherRequest _ → pure ()
-  (GatherRequest rid, GatheredRuns runs revision (peak, pin, cap, asked)) → probe svc (PointGatherWindow rid peak pin (length runs) cap [(lo, hi) | (_, lo, hi) ← asked]) >> probe svc (PointGatheredRuns rid (length runs)) >> stageFromRuns svc rid runs revision
+  (GatherRequest rid, GatheredRuns runs revision (peak, pin, cap, asked)) → probe svc (PointGatherWindow rid peak pin (packedRunCount runs) cap [(lo, hi) | (_, lo, hi) ← asked]) >> probe svc (PointGatheredRuns rid (packedRunCount runs)) >> stageFromRuns svc rid runs revision
   (GatherRequest rid, GatheredFailed handling) → handleRequest svc rid handling
   (GatherRequest rid, GatheredKnowledge known content knowledge) → do
     st <- atomically (readSt svc)
@@ -885,7 +885,7 @@ delivered svc key gathered = (case key of GatherRequest rid → probe svc (Point
     case Map.lookup jid (stateLoadJobs st) of
       Nothing → pure ()
       Just (aid, region, cover) → do
-        probe svc (PointLoadGathered aid region (length runs) (fromIntegral (R.coverageColumns cover)))
+        probe svc (PointLoadGathered aid region (packedRunCount runs) (fromIntegral (R.coverageColumns cover)))
         -- The runs are those of the version the gather pinned. A commit since then changed only
         -- the columns of its own cell, and the model cancels a job of that cell's region (its
         -- result is then discarded by 'finishJob'); a job of any other region read columns no
@@ -893,7 +893,7 @@ delivered svc key gathered = (case key of GatherRequest rid → probe svc (Point
         result <- case Map.lookup aid (stateArenas st) of
           Just arena →
             evaluate $ do
-              changes <- either (Left . Text.unpack) Right (changesOfRuns (serviceConfig svc) runs)
+              changes <- either (Left . Text.unpack) Right (changesOfRuns (serviceConfig svc) [] runs)
               runJob (arenaSource arena) changes (arenaPalette arena) (arenaResident arena) region cover
           Nothing → pure (Left "arena closed while its load ran")
         _ <- pure revision
@@ -914,7 +914,7 @@ delivered svc key gathered = (case key of GatherRequest rid → probe svc (Point
       other → failWith svc (OwnerDefect (Text.pack ("a load's read ended unexpectedly: " <> show other))) []
 
 -- | A request's runs were read: compute its staging from the source and those runs, and stage it.
-stageFromRuns ∷ Service → RequestId → [GatherRun] → Revision → IO ()
+stageFromRuns ∷ Service → RequestId → PackedRuns → Revision → IO ()
 stageFromRuns svc rid runs revision = do
   st <- atomically (readSt svc)
   forM_ (Map.lookup rid (stateRequests st)) $ \req →
@@ -931,9 +931,10 @@ stageFromRuns svc rid runs revision = do
              _ → Nothing
            -- a surface knows too that no cell above its window is occupied
            known = case (reqCmd req, window) of
-             (CSurface column, Just (_, hi)) | not probing → surfaceKnown source column hi runs
-             _ → runs
-       case changesOfRuns config known of
+             (CSurface column, Just (_, hi)) | not probing → surfaceKnown source column hi
+             _ → []
+       -- the runs are folded one at a time from their packed bytes (each use decodes afresh, so no list of them is held between the uses below)
+       case changesOfRuns config known runs of
           Left why → atomically (terminate svc rid (Failed (HostFailure ("the removed runs a read gathered are not valid changes: " <> why))))
           -- The preparation runs under the request's credits (R1): from here to its safe point nothing the
           -- request holds is released, whoever cancels it or closes its arena meanwhile.

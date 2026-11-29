@@ -64,7 +64,7 @@ import Hetoimasia.Terrain.Changes (replacementRunsMeetingLevels)
 import Hetoimasia.Terrain.Coordinate (RegionCoord, TileCoord)
 import qualified Hetoimasia.Terrain.Discovery as D
 import Hetoimasia.Terrain.Runtime.Backed.Backend (Closing, Handling (..))
-import Hetoimasia.Terrain.Runtime.Backed.Gather (GProgress (..), Gather, GatherRefusal (..), GatherRun, cancelGather, gatherFetching, gatherOnPin, gatherPinLimit, gatherWindow, stepGather)
+import Hetoimasia.Terrain.Runtime.Backed.Gather (GProgress (..), Gather, GatherRefusal (..), GatherRun, PackedRuns, packedRunCount, packedRunList, cancelGather, gatherFetching, gatherOnPin, gatherPinLimit, gatherWindow, stepGather)
 import Hetoimasia.Terrain.Runtime.Backed.Query (QProgress (..), Query, cancelQuery, queryFetching, queryOnPin, queryWindow, stepQuery)
 import Hetoimasia.Terrain.Runtime.Backed.RegionCopy (PackedTerrain, RegionCopy (..), RegionWork (..), packKnowledge, packedTerrain, terrainBytes)
 import Hetoimasia.Terrain.Runtime.Backed.Txn (Io)
@@ -96,7 +96,7 @@ data Unit
   | -- | A region's own columns.
     OwnRuns !RegionCoord !Gather
   | -- | The columns beside a region, with its own columns' runs.
-    HaloRuns !RegionCoord ![GatherRun] !Gather
+    HaloRuns !RegionCoord !PackedRuns !Gather
   | -- | A region's knowledge: its packed terrain, its plan, the tiles still to evaluate, the answers so
     -- far (newest first) and the evaluation in progress or the window the next one starts from.
     Evaluate !RegionCoord !PackedTerrain !Int !Int !D.KnowledgePlan ![TileCoord] ![D.CellKnowledge] !Step
@@ -207,16 +207,16 @@ stepOnce io closing store b = case bUnit b of
       GMore → pure (b {bUnit = HaloRuns region own g'}, BMore)
       GBlocked wait → pure (b {bUnit = HaloRuns region own g'}, BBlocked wait)
       GDone halo →
-        let plan = D.planRegionKnowledgeOf (bEnv b) region (runsByColumn (own <> halo))
+        let plan = D.planRegionKnowledgeOf (bEnv b) region (runsByColumn (packedRunList own <> packedRunList halo))
             columns = 256 + length (D.regionHaloColumns region)
-            terrain = packedTerrain palette region own
+            terrain = packedTerrain palette region (packedRunList own)
          -- the terrain is strict by type ('PackedTerrain'): the state that waits on the knowledge reads keeps the bytes and nothing behind them
          in terrain `seq`
               pure
-                ( b {bUnit = Evaluate region terrain columns (length own + length halo) plan (D.planTiles plan) [] (Idle (gatherWindow g'))}
+                ( b {bUnit = Evaluate region terrain columns (packedRunCount own + packedRunCount halo) plan (D.planTiles plan) [] (Idle (gatherWindow g'))}
                 , BMore
                 )
-      GFailed handling → failed handling (gatherFetching g) (gatherWindow g') (RegionCopy (terrainBytes (packedTerrain palette region own)) Nothing (RegionWork (256 + length (D.regionHaloColumns region)) (length own) 0 0 0 0)) region (\w → HaloRuns region own (haloGather w region))
+      GFailed handling → failed handling (gatherFetching g) (gatherWindow g') (RegionCopy (terrainBytes (packedTerrain palette region (packedRunList own))) Nothing (RegionWork (256 + length (D.regionHaloColumns region)) (packedRunCount own) 0 0 0 0)) region (\w → HaloRuns region own (haloGather w region))
       GDrained → pure (b {bUnit = Between}, BDrained)
   Evaluate region terrain columns runs plan tiles answers step → case step of
     Idle window → case tiles of

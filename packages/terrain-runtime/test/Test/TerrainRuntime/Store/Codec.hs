@@ -671,7 +671,10 @@ spec = describe "the private page codec against independent bytes" $ do
       encodeValue pal (RecRunWith 9 (RunValue (BodyExact stoneSide) (Just (RunNode col 0)))) `shouldBe` BS.concat [bias 9, BS.singleton 2, cellBytes, encodeKey (KeyLink (RunNode col 0))]
       encodeValue pal (RecRunWith 9 (RunValue BodySource Nothing)) `shouldBe` BS.append (bias 9) (BS.singleton 3)
     it "writes a born void as the tag 3, its revision and its cell, and orders it after every other node" $ do
-      encodeKey (KeyLink born) `shouldBe` BS.concat [BS.singleton 3, be64' 3, BS.concat [bias 1, bias 2, bias 3]]
+      encodeKey (KeyLink born) `shouldBe` BS.concat [BS.singleton 3, be64' 3, BS.concat [bias 1, bias 2, bias 3], BS.replicate 19 0]
+      -- padded to a source node's width, so link keys have two lengths only, and the padding is zero
+      BS.length (encodeKey (KeyLink born)) `shouldBe` BS.length (encodeKey (KeyLink srcFull))
+      decodeKey TreeLinks (BS.snoc (BS.init (encodeKey (KeyLink born))) 1) `shouldBe` Nothing
       decodeKey TreeLinks (encodeKey (KeyLink born)) `shouldBe` Just (KeyLink born)
       forM_ [RunNode col 9, CellNode col 9, srcNodeWith] $ \other → (encodeKey (KeyLink other) < encodeKey (KeyLink born)) `shouldBe` True
       (encodeKey (KeyLink (BornNode (Revision 3) (tileAt 1 2 3))) < encodeKey (KeyLink (BornNode (Revision 4) (tileAt 0 0 0)))) `shouldBe` True

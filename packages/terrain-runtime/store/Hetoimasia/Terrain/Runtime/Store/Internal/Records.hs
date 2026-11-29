@@ -15,7 +15,7 @@
 -- TreeLinks   key  0 tile(24) 3 * (present(1) coord(8))  52   -- SrcNode
 --                  1 x(8) y(8) lo(8)                      25   -- RunNode
 --                  2 x(8) y(8) lo(8)                      25   -- CellNode
---                  3 revision(8) tile(24)                 33   -- BornNode
+--                  3 revision(8) tile(24) zeros(19)       52   -- BornNode, padded to a SrcNode's width: link keys have two lengths, 25 and 52
 --             val  0 size(8) known(1)                    10   -- RecRoot
 --                  1 node-key                         26..53   -- RecChild
 -- TreeTodo    key  sequence(8)                            8
@@ -173,7 +173,7 @@ nodeBytes (SrcNode key) =
     params = keyParameters key
 nodeBytes (RunNode col lo) = BS.concat [BS.singleton 1, columnBytes col, biased lo]
 nodeBytes (CellNode col lo) = BS.concat [BS.singleton 2, columnBytes col, biased lo]
-nodeBytes (BornNode (Revision born) tile) = BS.concat [BS.singleton 3, be64 born, tileBytes tile]
+nodeBytes (BornNode (Revision born) tile) = BS.concat [BS.singleton 3, be64 born, tileBytes tile, BS.replicate 19 0]
 
 getNode ∷ ByteString → Maybe Node
 getNode bs = case BS.uncons bs of
@@ -186,7 +186,7 @@ getNode bs = case BS.uncons bs of
     let lo = getBiased bs 17
     -- a run's or a cell's level lies in the supported coordinate range, like a run's own
     if toInteger lo >= levelMin && toInteger lo < levelMaxExclusive then Just ((if tag == 1 then RunNode else CellNode) col lo) else Nothing
-  Just (3, _) | BS.length bs == 33 → BornNode (Revision (getBe64 bs 1)) <$> getTile bs 9
+  Just (3, _) | BS.length bs == 52, BS.all (== 0) (BS.drop 33 bs) → BornNode (Revision (getBe64 bs 1)) <$> getTile bs 9
   _ → Nothing
   where
     optionalAt off axis = case BS.index bs off of

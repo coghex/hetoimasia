@@ -15,6 +15,7 @@ import Control.Monad (forM, forM_, replicateM_, void, when)
 import Hetoimasia.Terrain.Coordinate (decomposeTile, mkLocalCoord)
 import Hetoimasia.Terrain.Query (QueryLimits (..), defaultQueryLimits)
 import Hetoimasia.Terrain.Cell (Cell (..))
+import Hetoimasia.Terrain.Changes (gatheredOverheadBytes)
 import Hetoimasia.Terrain.Residency (ArenaId (..), RegionDemand (..), RegionInfo (..), Revision (..), coverageTile, modelRegions)
 import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Runtime.Settlement
@@ -220,11 +221,11 @@ spec = describe "The backed terrain service" $ do
   -- more, the nearest run below it, inside the reader's pin credit (112 pages of 4,288 bytes, 480,256): what it keeps must leave the 43 pages one read
   -- step needs (two landings, each the path to a leaf, at most 8 pages, and the extreme paths of the neighbouring subtrees either side, at most 7 each;
   -- the root is shared). A gather keeps its runs in chunks of packed bytes, so what it keeps is the 24 bytes of each run, the 48 of a column, 48 for each
-  -- chunk (one for each batch of at most 256 records, and one more for the column) and the batch being packed, 256 runs of 24. The default 8,192 levels
+  -- chunk (at most 64 runs of one column, and one more for the column) and the one chunk being packed, at most 16,384 bytes. The default 8,192 levels
   -- keep far less than the credit holds beside a read step.
   it "refuses at construction query limits under which a read keeps more runs than its pin credit holds beside one read step's pages, and accepts the largest that leaves them" $ do
     let config n = defaultConfig {configQueryLimits = defaultQueryLimits {limitRangeLevels = n}}
-        keptBy n = (n + 1) * 24 + 48 + ((n + 1 + 255) `div` 256 + 1) * 48 + 256 * 24 ∷ Integer
+        keptBy n = (n + 1) * 24 + 48 + gatheredOverheadBytes (n + 1) 1 ∷ Integer
         allowed = fromIntegral A.readerPinnedCacheBytes - 43 * 4288 ∷ Integer
         pagesLeft n = (fromIntegral A.readerPinnedCacheBytes - keptBy (toInteger n)) `div` (4288 ∷ Integer)
         largest = last (takeWhile (\n → keptBy n <= allowed) [8192 ..]) ∷ Integer

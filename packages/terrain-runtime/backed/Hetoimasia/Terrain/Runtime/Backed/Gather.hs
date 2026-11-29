@@ -27,6 +27,12 @@
 module Hetoimasia.Terrain.Runtime.Backed.Gather
   ( Gather
   , GatherRun
+  , PackedRuns (..)
+  , packedRunList
+  , packedRunCount
+  , packedRunsOf
+  , keepRuns
+  , chunkRuns
   , GatherRefusal (..)
   , startGather
   , startGatherWith
@@ -59,11 +65,14 @@ import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Bits (shiftL, shiftR, (.&.), (.|.))
 import qualified Data.ByteString as BS
+import qualified Data.ByteString.Builder as BB
+import qualified Data.ByteString.Lazy as BL
 import Data.ByteString.Short (ShortByteString)
 import qualified Data.ByteString.Short as SBS
-import Data.Word (Word64, Word8)
+import Data.Word (Word64)
 import qualified Data.Text as Text
 import Hetoimasia.Terrain.Cell (Cell (..), Column)
+import Hetoimasia.Terrain.Changes (gatheredChunkRuns)
 import Hetoimasia.Terrain.Discovery (RecordKey (..), RunBody (..), RunValue (..), recordRun)
 import Hetoimasia.Terrain.Palette (Palette, mkPackedBits, packCell, packedBits, unpackCell)
 import Hetoimasia.Terrain.Shape (cornerMaskValue, mkCornerMask)
@@ -189,7 +198,7 @@ data GProgress
   | -- | Wait for this (one read job), then 'stepGather' again.
     GBlocked !(STM ())
   | -- | Every run of every column, ascending by column and level. The pin is still held: 'endGather'.
-    GDone ![GatherRun]
+    GDone !PackedRuns
   | -- | The read ended with the decision for its cause. The pin is still held: 'endGather'.
     GFailed !Handling
   | -- | The gather was cancelled and its read job has drained: nothing of the backend is held for it. The
@@ -283,7 +292,7 @@ stepGather io closing store g = case gFetch g of
   Nothing
     | gDraining g → pure (g, GDrained)
     | otherwise → case gColumns g of
-        [] → pure (g, GDone (unpackGathered (windowPalette (gWindow g)) (gRuns g)))
+        [] → pure (g, GDone (PackedRuns (windowPalette (gWindow g)) (gRuns g)))
         (column, from, to) : rest →
           -- A COLUMN IS READ ONLY OVER THE LEVELS ITS REQUEST NEEDS: from the run at or below the range's
           -- floor (a run that began below it may reach into it), up to the first run that starts at or past
@@ -397,28 +406,87 @@ supplied closing cfg page window outcome = case reactTo closing JkRead outcome o
   where
     mismatch = Left (HandleDefect "a read job answered with another kind of outcome")
 
--- | Keep gathered runs beside those already kept: the runs of one batch (one column's, from one read) become one chunk of packed bytes, 24 a run (two ends and a
--- payload word), put before the chunks that column already holds, or opening the next column. What a gather holds while it reads is those bytes and not the
--- boxed tuples of a list, and appending copies only the batch, never what was kept. 'Nothing' for a run that has no packed form.
-keepRuns ∷ Palette → [GatherRun] → [(Column, [ShortByteString])] → Maybe [(Column, [ShortByteString])]
-keepRuns palette runs kept = do
-  packed ← traverse (\(col, lo, hi, body) → (,) col <$> packGathered palette lo hi body) runs
-  -- the chunk is evaluated here: a thunk in the list would keep the batch's separate runs alive behind it
-  Just (foldl' (\acc (col, bytes) → add col bytes acc) kept (groupByColumn packed))
-  where
-    groupByColumn = foldr (\(col, bytes) groups → case groups of
-      (c, bs) : rest | c == col → (c, bytes : bs) : rest
-      _ → (col, [bytes]) : groups) []
-    add col bytes acc =
-      let !chunk = SBS.concat bytes
-       in case acc of
-            (c, chunks) : rest | c == col → (c, chunk : chunks) : rest
-            _ → (col, [chunk]) : acc
+-- | The runs of a finished gather, as the bytes it kept them in: 24 a run (two ends and a payload word whose top byte is the kind: 0 air, 1 a mask, 2 an exact
+-- cell, 3 a run that only names a void, and whose low bits are the mask or the arena palette's packed cell), in chunks of at most 'chunkRuns' runs of one
+-- column. It is a value a consumer reads as many times as it needs, each read decoding afresh and holding no list: 'packedRunList' is consumed by ONE fold,
+-- and two folds are two decodings, never one retained list.
+data PackedRuns = PackedRuns !Palette ![(Column, [ShortByteString])]
 
--- | One gathered run as 24 bytes: its lower and upper ends and one payload word, whose top byte is the kind (0 air, 1 a mask, 2 an exact cell, 3 a
--- run that only names a void) and whose low bits are the mask or the arena palette's packed cell.
-packGathered ∷ Palette → Int64 → Int64 → RunBody → Maybe ShortByteString
-packGathered palette lo hi body = (\payload → SBS.pack (be64 (fromIntegral lo) <> be64 (fromIntegral hi) <> be64 payload)) <$> payloadOf
+-- | The runs of every column, in the order the columns were read and in level order within a column, decoded as the list is consumed. Every record was packed
+-- by 'keepRuns' from a run that has a packed form (it fails the gather otherwise), so one that does not unpack is a defect of this module and not a result of
+-- the store: nothing is checked again in one owner step.
+packedRunList ∷ PackedRuns → [GatherRun]
+packedRunList (PackedRuns palette kept) = concatMap column (reverse kept)
+  where
+    column (col, chunks) =
+      [ (col, lo, hi, body)
+      | chunk ← reverse chunks
+      , n ← [0 .. SBS.length chunk `div` 24 - 1]
+      , let (lo, hi, body) = fromMaybe (error "a gathered run does not unpack: it was packed by this module") (unpackRun chunk (24 * n))
+      ]
+    unpackRun chunk off =
+      let payload = wordAt chunk (off + 16)
+          kind = payload `shiftR` 56
+          low = payload .&. 0x00FFFFFFFFFFFFFF
+          !lo = fromIntegral (wordAt chunk off) ∷ Int64
+          !hi = fromIntegral (wordAt chunk (off + 8)) ∷ Int64
+       in (\ !body → (lo, hi, body)) <$> case kind of
+            0 → Just BodyAir
+            1 → BodyMask <$> either (const Nothing) Just (mkCornerMask (fromIntegral low))
+            2 → do
+              packed ← either (const Nothing) Just (mkPackedBits (fromIntegral low))
+              cell ← either (const Nothing) Just (unpackCell palette packed)
+              if cell == Air then Nothing else Just (BodyExact cell)
+            3 → Just BodySource
+            _ → Nothing
+    wordAt chunk off = foldl' (\acc i → (acc `shiftL` 8) .|. fromIntegral (SBS.index chunk (off + i))) (0 ∷ Word64) [0 .. 7]
+
+-- | How many runs there are, from the sizes of the chunks.
+packedRunCount ∷ PackedRuns → Int
+packedRunCount (PackedRuns _ kept) = sum [SBS.length chunk `div` 24 | (_, chunks) ← kept, chunk ← chunks]
+
+-- | A value of runs from a list of them, for a caller with no gather (a test, a fixture): 'Nothing' for a run that has no packed form.
+packedRunsOf ∷ Palette → [GatherRun] → Maybe PackedRuns
+packedRunsOf palette runs = PackedRuns palette <$> keepRuns palette runs []
+
+-- | A chunk holds at most this many runs of one column: 1,536 bytes ('gatheredChunkRuns', which the accounting of a gather's chunks is made from).
+chunkRuns ∷ Int
+chunkRuns = gatheredChunkRuns
+
+-- | Keep gathered runs beside those already kept: they are packed 24 bytes a run into chunks of at most 'chunkRuns' runs of one column. A column's newest
+-- chunk takes the next runs until it is full (a copy of at most one chunk), so a column of @n@ runs holds at most @ceiling (n / chunkRuns)@ chunks whatever
+-- size the batches are, and appending never copies what was kept before the newest chunk. A chunk is built from at most 'chunkRuns' runs at once (through a
+-- builder, whose buffer is the chunk's own size), so nothing but one chunk's bytes is in flight beside the batch the read decoded. 'Nothing' for a run that
+-- has no packed form.
+keepRuns ∷ Palette → [GatherRun] → [(Column, [ShortByteString])] → Maybe [(Column, [ShortByteString])]
+keepRuns palette runs kept = foldl' (\acc (col, group) → acc >>= \k → appendColumn col group k) (Just kept) (byColumn runs)
+  where
+    byColumn = foldr (\(col, lo, hi, body) groups → case groups of
+      (c, g) : rest | c == col → (c, (lo, hi, body) : g) : rest
+      _ → (col, [(lo, hi, body)]) : groups) []
+    appendColumn col group acc = do
+      triples ← traverse (\(lo, hi, body) → runWords palette lo hi body) group
+      let (head', older) = case acc of
+            (c, chunk : chunks) : rest | c == col → (Just chunk, (chunks, rest))
+            (c, []) : rest | c == col → (Nothing, ([], rest))
+            _ → (Nothing, ([], acc))
+          room = maybe 0 (\chunk → chunkRuns - SBS.length chunk `div` 24) head'
+          (fill, later) = splitAt room triples
+          !filled = case head' of
+            Just chunk | not (null fill) → chunk <> packTriples fill
+            Just chunk → chunk
+            Nothing → SBS.empty
+          fresh = [packTriples t | t ← chunksOf chunkRuns later]
+          (kept', rest') = older
+          opened = foldl' (\cs !c → c : cs) (if SBS.null filled then kept' else filled : kept') fresh
+      Just ((col, opened) : rest')
+    chunksOf n xs = case splitAt n xs of
+      ([], _) → []
+      (now, rest) → now : chunksOf n rest
+
+-- | One run's three words: its lower and upper ends and its kind and payload.
+runWords ∷ Palette → Int64 → Int64 → RunBody → Maybe (Word64, Word64, Word64)
+runWords palette lo hi body = (\payload → (fromIntegral lo, fromIntegral hi, payload)) <$> payloadOf
   where
     payloadOf = case body of
       BodyAir → Just 0
@@ -429,44 +497,7 @@ packGathered palette lo hi body = (\payload → SBS.pack (be64 (fromIntegral lo)
         (_, Left _) → Nothing
       BodySource → Just (3 `shiftL` 56)
 
--- | The runs of every column, in the order the columns were read and in level order within a column, from their packed bytes, decoded as the list is consumed, so
--- a consumer that folds over it holds the packed bytes and one run at a time, and not a list of boxed runs. Every record was packed here from a run that has a
--- packed form ('packGathered' answers 'Nothing' for one that has none, and 'keepRuns' then fails the gather), so one that does not unpack is a defect of this
--- module, and not a result of the store: nothing is checked again in one owner step.
-unpackGathered ∷ Palette → [(Column, [ShortByteString])] → [GatherRun]
-unpackGathered palette kept = concatMap column (reverse kept)
-  where
-    column (col, chunks) =
-      [ (col, lo, hi, body)
-      | chunk ← reverse chunks
-      , record ← chunksOf 24 (SBS.unpack chunk)
-      , let (lo, hi, body) = fromMaybe (error "a gathered run does not unpack: it was packed by this module") (unpackRun record)
-      ]
-    chunksOf n xs = case splitAt n xs of
-      ([], _) → []
-      (now, later) → now : chunksOf n later
-    unpackRun chunk
-      | length chunk /= 24 = Nothing
-      | otherwise =
-          let (a, rest) = splitAt 8 chunk
-              (b, c) = splitAt 8 rest
-              payload = word64 c
-              kind = payload `shiftR` 56
-              low = payload .&. 0x00FFFFFFFFFFFFFF
-              !lo = fromIntegral (word64 a) ∷ Int64
-              !hi = fromIntegral (word64 b) ∷ Int64
-           in (\ !body → (lo, hi, body)) <$> case kind of
-                0 → Just BodyAir
-                1 → BodyMask <$> either (const Nothing) Just (mkCornerMask (fromIntegral low))
-                2 → do
-                  packed ← either (const Nothing) Just (mkPackedBits (fromIntegral low))
-                  cell ← either (const Nothing) Just (unpackCell palette packed)
-                  if cell == Air then Nothing else Just (BodyExact cell)
-                3 → Just BodySource
-                _ → Nothing
+-- | The bytes of up to 'chunkRuns' runs, evaluated.
+packTriples ∷ [(Word64, Word64, Word64)] → ShortByteString
+packTriples triples = SBS.toShort (BL.toStrict (BB.toLazyByteString (foldMap (\(a, b, c) → BB.word64BE a <> BB.word64BE b <> BB.word64BE c) triples)))
 
-be64 ∷ Word64 → [Word8]
-be64 w = [fromIntegral (w `shiftR` s) | s ← [56, 48 .. 0]]
-
-word64 ∷ [Word8] → Word64
-word64 = foldl (\acc b → (acc `shiftL` 8) .|. fromIntegral b) 0

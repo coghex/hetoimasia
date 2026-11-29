@@ -67,6 +67,8 @@ module Hetoimasia.Terrain.Changes
   , runsMeetingLevels
   , replacementRunBytes
   , replacementRunsMeetingLevels
+  , gatheredChunkRuns
+  , gatheredOverheadBytes
 
     -- * Removal
   , ChangeLimits (..)
@@ -181,6 +183,20 @@ replacementRunsMeetingLevels = max 0
 -- map header and a pointer.
 changeColumnBytes ∷ Int
 changeColumnBytes = 48
+
+-- | The runs of one chunk of a gather's packed runs: a gather keeps the runs it reads as 'replacementRunBytes' each, in chunks of at most this many runs of
+-- one column (1,536 bytes), so a column of @n@ runs is held in at most @ceiling (n / 64)@ chunks.
+gatheredChunkRuns ∷ Int
+gatheredChunkRuns = 64
+
+-- | What a gather holds beyond the 'replacementRunBytes' of each run and the 'changeColumnBytes' of each column it keeps (one rule, for the pin credit of a
+-- read and the scratch of a load): each chunk, its cell in the column's list and its array's header (48 bytes), at most @ceiling (runs / 'gatheredChunkRuns')@
+-- of them and one more for each column, and the one chunk being packed at a time, at most 16,384 bytes (up to 64 runs as triples, 104 bytes each, the
+-- builder's buffer, and the chunk's bytes strict and short, and the chunk it is appended to). An accounting figure, not a heap measurement.
+gatheredOverheadBytes ∷ Integral a ⇒ a → a → a
+gatheredOverheadBytes runs columns = (ceilDiv (max 0 runs) (fromIntegral gatheredChunkRuns) + max 0 columns) * 48 + 16384
+  where
+    ceilDiv a d = (a + d - 1) `div` d
 
 -- | The conservative accounted size of the retained changes: each column's
 -- entry, each air run at 'changeIntervalBytes' and each mask or exact run at

@@ -13,10 +13,11 @@ module Test.TerrainRuntime.Store.Rebalance (spec, fullSpec) where
 
 import Control.Monad (foldM, forM_, when)
 import qualified Data.ByteString as BS
-import Data.List (sortOn)
+import Data.List (nub, sort, sortOn)
 import qualified Data.Map.Strict as Map
 import Data.Word (Word64)
 import Hetoimasia.Terrain.Discovery (Node (..), Record, RecordKey (..))
+import Hetoimasia.Terrain.Residency (Revision (..))
 import Hetoimasia.Terrain.Palette (emptyPalette)
 import Hetoimasia.Terrain.Residency (ArenaId (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format
@@ -306,6 +307,10 @@ specAdversarial depth = describe "adversarial histories over both key kinds, at 
     rootAfter ← must (rootBytesOf h1)
     rootAfter `shouldBe` rootBytes + (srcE - runE)
     (rootAfter <= pagePayloadBytes) `shouldBe` True
+  it "TRIPWIRE: every link key is 25 or 52 bytes (a born key is padded to a source key's width), so a repack of the links tree can only meet the two lengths the over-full analysis covers" $ do
+    let col = columnAt 3 (-4)
+        keys = [srcNode 1 2 3, RunNode col 0, CellNode col 4, BornNode (Revision 3) (tileAt 1 2 3)]
+    sort (nub [BS.length (encodeKey (KeyLink k)) | k ← keys]) `shouldBe` [25, 52]
   it "TRIPWIRE: no count of Src children and one Run child puts a parent within one separator difference of full, so the over-full case cannot be built from this format's key sizes; if it ever can, build it" $ do
     let (_, _, _, _, srcE, runE) = overfullFixture
     [x | x ← [1 .. 200 ∷ Int], let t = x * srcE + runE, t <= pagePayloadBytes, t + (srcE - runE) > pagePayloadBytes] `shouldBe` []

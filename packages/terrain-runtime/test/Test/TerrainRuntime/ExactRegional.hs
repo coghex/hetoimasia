@@ -23,12 +23,13 @@ import Hetoimasia.Terrain.Shape (mkCornerMask, mkShapeId)
 import Hetoimasia.Terrain.Source (Source, defaultSourceLimits, mkSource)
 import Hetoimasia.Terrain.Runtime.Backed.Backend (Closing (..))
 import Hetoimasia.Terrain.Runtime.Backed.RegionCopy (RegionCopy (..), unpackKnowledge, unpackTerrain)
-import Hetoimasia.Terrain.Runtime.Backed.Gather (GProgress (..), gatherPinLimit, startGatherFloored, stepGather)
+import Hetoimasia.Terrain.Runtime.Backed.Gather (GProgress (..), PackedRuns (..), chunkRuns, gatherPinLimit, keepRuns, packedRunCount, packedRunList, startGatherFloored, stepGather)
 import Hetoimasia.Terrain.Runtime.Backed.Gather (gatherWindow)
 import Hetoimasia.Terrain.Runtime.Backed.Regional (BProgress (..), startBuild, stepBuild)
 import Hetoimasia.Terrain.Runtime.Backed.Surface (changesOfGathered, surfaceCursorAt, surfaceKnown, surfaceProbe, surfaceProbeTop, surfaceStepDown)
 import Hetoimasia.Terrain.Runtime.Backed.Txn (Io (..))
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Types (WorkClass (..))
+import qualified Data.ByteString.Short as SBS
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format (StoreIdentity (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Model (Store, storeHeader)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan (Delta (..))
@@ -103,7 +104,7 @@ versionsWith env look = do
   pure (ident, seen)
 
 -- | The runs a floored gather reads over some ranges of a version.
-gatherRuns ∷ Io → Store → [(Column, Int64, Int64)] → IO [(Column, Int64, Int64, D.RunBody)]
+gatherRuns ∷ Io → Store → [(Column, Int64, Int64)] → IO PackedRuns
 gatherRuns io store ranges = do
   (pinned, g0) ← either (fail . show) pure (startGatherFloored gatherPinLimit (length ranges * 64 + length ranges) store ranges)
   let loop g = do
@@ -127,7 +128,7 @@ surfaceThrough io store column = start
         Just top → slide (top - levels, top)
     slide (lo, hi) = do
       runs ← gatherRuns io store [(column, lo, hi)]
-      changes ← either (fail . show) pure (changesOfGathered (surfaceKnown source column hi runs))
+      changes ← either (fail . show) pure (changesOfGathered (surfaceKnown source column hi) runs)
       case surfaceStepDown source column changes lo runs of
         Nothing → pure (answer changes)
         Just top → let top' = min lo top in slide (top' - 2 * (hi - lo), top')
@@ -139,6 +140,7 @@ spec = do
   runtimeSpec
   surfaceSpec
   densitySpec
+  chunkSpec
 
 -- | The columns a surface is read of: the pile beside its narrowed support, the alternating column, the two exact cells either side of the
 -- boundary between two regions vertically, an empty column and a column the history never touches.
@@ -250,9 +252,34 @@ densitySpec = describe "a gather of a dense exact column" $
                     GDone runs → pure runs
                     other → fail ("a gather ended unexpectedly: " <> show (const () <$> Just other))
             runs ← loop g0
-            length runs `shouldBe` n
+            packedRunCount runs `shouldBe` n
             (,) <$> readIORef peak <*> pure (gatherWindow g0 `seq` ())
       (fewBytes, _) ← peakOf few 600
       (manyBytes, _) ← peakOf many 1200
       -- 600 more runs hold at most what they are charged, 24 bytes each, and a little more for the container; a boxed list of runs holds over 100 each
       (manyBytes - fewBytes) `shouldSatisfy` (<= 600 * 32)
+
+-- | The chunks a gather keeps a column in, at every size its batches may have (a read of 256 records, or fewer after the gather halved its limit): a column of
+-- @n@ runs is held in at most @ceiling (n / chunkRuns)@ chunks of at most 'chunkRuns' runs whatever the batch size, so what a gather is charged for its chunks
+-- does not depend on how it was read, and the runs come back in order, none lost or repeated.
+chunkSpec ∷ Spec
+chunkSpec = describe "the chunks a gather keeps its runs in" $
+  it "hold a column of n runs in at most ceiling (n / chunkRuns) chunks of at most chunkRuns runs, at every batch size, and return every run in order" $ do
+    let pal = siPalette (Scenes.identFor Scenes.yard)
+        columns = [either (error . show) id (mkColumn x 1) | x ← [1 .. 3]]
+        cellAtLevel ∷ Int → Cell
+        cellAtLevel z = if even z then stone else slab
+        n = 300 ∷ Int
+        runsOf column = [(column, fromIntegral z, fromIntegral z + 1, D.BodyExact (cellAtLevel z)) | z ← [0 .. n - 1]]
+        batchesOf size xs = case splitAt size xs of ([], _) → []; (now, later) → now : batchesOf size later
+        gatherAt size = foldM (\acc batch → maybe (Left ("a run has no packed form" ∷ String)) Right (keepRuns pal batch acc)) [] (concatMap (batchesOf size . runsOf) columns)
+    forM_ [1, 7, 63, 64, 65, 100, 255, 256] $ \size → do
+      kept ← either fail pure (gatherAt size)
+      let packed = PackedRuns pal kept
+      -- every run is there, in order, whatever the batches were
+      packedRunList packed `shouldBe` concatMap runsOf columns
+      packedRunCount packed `shouldBe` length columns * n
+      forM_ kept $ \(_, chunks) → do
+        -- at most ceiling (n / 64) chunks for a column, none above 64 runs (1,536 bytes), and none empty
+        length chunks `shouldSatisfy` (<= (n + chunkRuns - 1) `div` chunkRuns)
+        map SBS.length chunks `shouldSatisfy` all (\bytes → bytes > 0 && bytes <= 24 * chunkRuns)

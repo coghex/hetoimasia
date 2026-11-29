@@ -92,7 +92,7 @@ import Data.Maybe (isJust)
 import qualified Data.Text as Text
 import Data.Word (Word64)
 import Hetoimasia.Terrain.Cell (Column (..))
-import Hetoimasia.Terrain.Changes (ChangeLimits (..), Changes, changeColumnBytes, replacementRunBytes)
+import Hetoimasia.Terrain.Changes (ChangeLimits (..), Changes, changeColumnBytes, gatheredOverheadBytes, replacementRunBytes)
 import qualified Hetoimasia.Terrain.Query as Q
 import Hetoimasia.Terrain.Segment (decodedCellBytes, maxSegmentLevels, maxSegmentPayloadBytes)
 import qualified Hetoimasia.Terrain.Connectivity as C
@@ -140,7 +140,7 @@ import Hetoimasia.Terrain.Runtime.Storage.Internal.Types (IoFailure (..), IoOp (
 import qualified Hetoimasia.Terrain.Runtime.Store.Internal.Admission as A
 import Hetoimasia.Terrain.Runtime.Store.Internal.Admission (Admission)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format (PageNo, StoreIdentity (..))
-import Hetoimasia.Terrain.Runtime.Store.Internal.Model (ActiveView (..), Condition (..), GrowthProposal, Store, activeView, storeConfig, TxnId, conditions, maxRangeRecords, oldestPin, pauseFor, storeFromRoots, storeHeader, storeRoots, storeVersion)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Model (ActiveView (..), Condition (..), GrowthProposal, Store, activeView, storeConfig, TxnId, conditions, oldestPin, pauseFor, storeFromRoots, storeHeader, storeRoots, storeVersion)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan (Plan, RamCharge (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Protocol (discoveryPlanner, maintenancePlanner, narrowingPlanner, removalPlanner)
 import Hetoimasia.Terrain.Runtime.Store.Internal.State (Roots (..), StoreConfig, emptyRoots, maxReaders, readStepPages, windowPageBytes)
@@ -275,7 +275,7 @@ putStore aid store st =
     }
 
 -- | The runs a gather read as the pure terrain model's changes ('changesOfGathered').
-changesOfRuns ∷ Config → [GatherRun] → Either Text Changes
+changesOfRuns ∷ Config → [GatherRun] → PackedRuns → Either Text Changes
 changesOfRuns _ = changesOfGathered
 
 -- ---------------------------------------------------------------------------
@@ -599,7 +599,7 @@ initialStore config aid ident cfg =
 data Gathered
   = -- | Every run of the columns, read from one committed version, with that version's
     -- content revision.
-    GatheredRuns ![GatherRun] !Revision !(Int, Int, Int, [(Column, Int64, Int64)])
+    GatheredRuns !PackedRuns !Revision !(Int, Int, Int, [(Column, Int64, Int64)])
   | -- | What is known of the cell, read from one committed version, with its content and knowledge revisions.
     GatheredKnowledge !D.CellKnowledge !Revision !Revision
   | -- | A retry's probe: the conditions it was for, and whether every recorded page read back as it must.
@@ -669,25 +669,13 @@ keptPinLimit cap columns
   | otherwise = (fromIntegral A.readerPinnedCacheBytes - keptRunsBytes cap columns) `div` windowPageBytes
 
 -- | The bytes @cap@ runs of @columns@ columns hold, at most, as a gather keeps them (one rule, for the pin limit and the query limits alike): the 24 bytes of
--- each run and the 48 of each column, the chunks the runs are held in (one for each batch of at most 'maxRangeRecords' records and each column opens one more:
--- a list cell and an array header, 'keptChunkBytes', each) and the one batch being packed.
+-- each run and the 48 of each column, and what a gather holds beyond them ('gatheredOverheadBytes': its chunks and the one it is packing).
 keptRunsBytes ∷ Int → Int → Int
 keptRunsBytes cap columns = fromInteger (keptRunsBytesI (toInteger cap) (toInteger columns))
 
 -- | 'keptRunsBytes' in 'Integer': the public range limit is never multiplied in a fixed width.
 keptRunsBytesI ∷ Integer → Integer → Integer
-keptRunsBytesI cap columns =
-  cap * toInteger replacementRunBytes
-    + columns * toInteger changeColumnBytes
-    + (ceilDiv cap batch + columns) * keptChunkBytes
-    + batch * toInteger replacementRunBytes
-  where
-    batch = toInteger maxRangeRecords
-    ceilDiv a d = (a + d - 1) `div` d
-
--- | A chunk of packed runs: its cell in the column's list (24 bytes) and its array's header and size (24).
-keptChunkBytes ∷ Integer
-keptChunkBytes = 48
+keptRunsBytesI cap columns = cap * toInteger replacementRunBytes + columns * toInteger changeColumnBytes + gatheredOverheadBytes cap columns
 
 -- | The query limits leave every read kind the pages one read step needs beside what it keeps: the
 -- worst kind (a column query, or a surface's window, over the range limit: 'rangeKeep' of it, and for a surface the nearest run below
