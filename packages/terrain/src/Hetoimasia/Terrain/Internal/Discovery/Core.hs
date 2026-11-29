@@ -1070,9 +1070,16 @@ stageEdit work decide env hdr prov allow tile@(TileCoord ax ay az) =
       case decide effective of
         Nothing → pure Nothing
         Just final → do
-          let payload = case retainFinal source final of
+          live ← askLive
+          let finalOpens = final == Air || not (null (cellComponents (cellOpenings final)))
+              heldVoidBefore = effective == Air || not (null (cellComponents (cellOpenings effective)))
+              -- a void made again where a rebuild left rock is a void no rebuilt piece names: the cell is kept as a run of its own,
+              -- with the class and the membership a run has, instead of reading as the source component's void
+              keepAsRun = live && finalOpens && not heldVoidBefore
+              payload = case retainFinal source final of
                 ChR.Set (Ch.Tagged tag) → Just (RunTag tag)
                 ChR.Set (Ch.Exact exact) → Just (RunExact exact)
+                _ | keepAsRun → Just (if final == Air then RunTag ReplaceAir else RunExact final)
                 _ → Nothing
               isAir = final == Air
           -- A real change: the frontier must have room and the sequence must
@@ -1104,10 +1111,12 @@ stageEdit work decide env hdr prov allow tile@(TileCoord ax ay az) =
           forM_ olds $ \(lo, _, _) → unless (lo `elem` newLos) (delRec (KeyRun col lo))
           forM_ news $ \run@(lo, hi, q) → unless (run `elem` olds) (putRec (KeyRun col lo) (runRecord hi q))
           putRec (KeyTodo tailSeq) (RecTodo (Todo tile 1))
-          live ← askLive
           let newCell = final
               hasVoid = isAir || not (null (cellComponents (cellOpenings newCell)))
               defaultTarget = if isAir then RunNode col runKey else CellNode col z
+              -- whether the cell held a void before the change: a full block (the cell of an exact run, or source rock) held none, and
+              -- the void a removal makes of it joins nothing it held
+              oldHasVoid = heldVoidBefore
               restored = hasVoid && isNothing payload
               absorbed = [lo | (lo, _, RunTag ReplaceAir) ← olds, lo `notElem` newLos]
           -- A level restored to its source air is the source component's void again, in the piece that holds the cell.
@@ -1135,7 +1144,7 @@ stageEdit work decide env hdr prov allow tile@(TileCoord ax ay az) =
           -- was never edited held its source void; a narrowed one holds a void of
           -- its own, which an air replacement now contains.
           held ←
-            if not hasVoid
+            if not hasVoid || (live && not oldHasVoid)
               then pure []
               else case cover of
                 Nothing → case lookupVoid (envConn env) tile 0 of
@@ -1401,7 +1410,7 @@ retainedRecords = Map.toAscList . rRecords
 
 -- | The provider that serves every retained record.
 retainedProvider ∷ Retained → Provider
-retainedProvider r = (recordProvider (rRecords r)) {providerLive = hNextClass (rHeader r) /= 0}
+retainedProvider r = recordProvider (rHeader r) (rRecords r)
 
 -- | The accounted bytes of the header and the records.
 retainedBytes ∷ Retained → Int
@@ -1415,9 +1424,10 @@ runPayload (RecExactRun hi cell) = Just (hi, RunExact cell)
 runPayload _ = Nothing
 
 -- | A provider over a map of records: exact lookups and a floor lookup over
--- the runs of a column.
-recordProvider ∷ Map RecordKey Record → Provider
-recordProvider m =
+-- the runs of a column. Whether the history holds a replacement is the header's, never the records': a history whose last rebuilt
+-- class was closed again holds no membership record and is still live.
+recordProvider ∷ Header → Map RecordKey Record → Provider
+recordProvider hdr m =
   Provider
     { fetchRecord = \k → maybe Absent Found (Map.lookup k m)
     , fetchFloorRun = \col z → case Map.lookupLE (KeyRun col z) m of
@@ -1425,7 +1435,7 @@ recordProvider m =
         _ → Absent
     , fetchFloor = \k → maybe Absent Found (Map.lookupLE k m)
     , fetchNext = \k → maybe Absent Found (Map.lookupGT k m)
-    , providerLive = isJust (Map.lookupGT (KeyTodo maxBound) m)
+    , providerLive = hNextClass hdr /= 0
     }
 
 -- | The retained air runs as validated intervals, for the existing removal-based
@@ -1529,7 +1539,11 @@ retainedFromRecords h entries = do
           offGrid = [k | (k@(KeyPiece key z y x _), _) ← Map.toList m, not (all (\(a, c) → Map.member (KeyCut key a c) m) [(0, x), (1, y), (2, z)])]
           -- a member lies over cells of a run of its column (a void is index 0 there), so replay cannot name a class for a position
           -- that holds no void
-          runsOf col = [(lo, hi) | (KeyRun c lo, record) ← Map.toAscList m, c == col, Just (hi, _) ← [runPayload record]]
+          -- and only over cells of a run that holds a void: an exact full block holds none
+          runsOf col = [(lo, hi) | (KeyRun c lo, record) ← Map.toAscList m, c == col, Just (hi, payload) ← [runPayload record], holdsVoid payload]
+          holdsVoid payload = case payload of
+            RunTag _ → True
+            RunExact cell → cell == Air || not (null (cellComponents (cellOpenings cell)))
           covered col a b = go a (runsOf col)
             where
               go cur rs
@@ -2227,7 +2241,8 @@ solveW env prep = do
     source = envSource env
     conn = envConn env
     changed = [(t, old, new) | ((t, new), (_, old)) ← zip (prEntries prep) (prCurrent prep), old /= new]
-    tiles = [t | (t, _, _) ← changed]
+    -- a change of material alone leaves the void of the cell exactly as it was: no space, class or knowledge is affected by it
+    tiles = [t | (t, old, new) ← changed, cellShapeKey old /= cellShapeKey new]
     oldOverlay = prOverlay prep
     finalOverlay = foldl' (\ov (t, _, new) → overlayAssign source ov t new) oldOverlay changed
     pieceClass = pieceClassOf (prAllLinks prep) (prMembers prep)

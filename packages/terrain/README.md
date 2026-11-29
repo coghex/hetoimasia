@@ -807,8 +807,9 @@ raw-edited.
 
 All retained state is plain-data records under an ordered key and a small
 resident header (`Header`: the authority, the oldest unfinished and next
-obligation sequence, the accounted bytes and `hNextClass`, the next class identity a replacement may allocate, zero until one
-has). There is no closure, pointer identity or auxiliary heap index.
+obligation sequence, the accounted bytes, `hDone`, the sequences between head and tail whose obligation a replacement consumed
+(a consumed marker is finished work, not pending work), and `hNextClass`, the next class identity a replacement may allocate,
+zero until one has). There is no closure, pointer identity or auxiliary heap index.
 
 | Key | Record | Meaning |
 | --- | --- | --- |
@@ -957,8 +958,8 @@ preparation to go on from, `PreparedSuspended` on a record the provider has not 
 `PreparedStaged` with the complete candidate, or a typed refusal when it cannot make even its first primitive, naming the figure that
 primitive needs and the figure it had; dropping a preparation leaves the base, its revisions and its obligations as they were.
 `stageReplacement` runs the steps with one allowance each. The phases are the resolution of the current cells, the ordered reads of every
-run and of every membership record (`fetchNext`), the work of the domain and the final grid, the reads of what the old classes of the final
-cells knew, the reads of the links the domain dissolves and of the unfinished obligations, and the assembly of the candidate. One mechanism
+run, of every link and of every membership record (`fetchNext`), the work of the domain and the final grid, the reads of what the old classes of the final
+cells knew, the reads of the unfinished obligations (the links that chain into a dissolved space are retired from the scan), and the assembly of the candidate. One mechanism
 pays for all of it: the work of a phase is a walk of paid units (`Steps`: `Pay n` the cost of the unit that follows, then the unit, a lazy
 value that is computed only after it is paid), and a unit is one thing: a box, a run, a segment of a run, a level of a parameterised
 attachment, a grid cell, a face, a node, a class, a member, a write. A step does the units its allowance affords and no more; a unit

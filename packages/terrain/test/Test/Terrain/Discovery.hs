@@ -18,7 +18,6 @@ import Data.Word (Word64)
 import GHC.Stats (RTSStats (allocated_bytes), getRTSStats, getRTSStatsEnabled)
 import System.Mem (performMajorGC)
 import Data.Maybe (fromMaybe)
-import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import Hetoimasia.Terrain.Cell (Column (..), mkColumn)
 import Hetoimasia.Terrain.Connectivity (BoundaryFace, ComponentKey, componentBoundary, componentOf, defaultConnectivityLimits, keyOrigin, keyParameters, mkComponentKey)
@@ -1400,7 +1399,7 @@ aliasSpecs ∷ Spec
 aliasSpecs = describe "a rebuilt component key with a noncanonical origin" $ do
   let scene = Scene "wholly air" (SourceSpec ["stone", "slab"] [] []) (Window (0, 4) (0, 4) (0, 4)) Nothing
       rig = newRig (limitsWith 64) scene
-      provider = recordProvider Map.empty
+      provider = retainedProvider (newRetained (ArenaId 1))
       canonical = componentOf (fst (mustCompile defaultConnectivityLimits (sceneSpec scene))) (mustTile 0 0 0)
       nudge key = do
         let origin = keyOrigin key

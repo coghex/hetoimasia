@@ -764,6 +764,54 @@ cornerOf cell m = case cell of
 
 reviewSpec ∷ Spec
 reviewSpec = describe "states a review reached" $ do
+  it "restores a cell between three filled neighbours as an unknown void of its own" $ do
+    let (ret, hist) = play openRow [Swap [((3, 2, 0), stone)], Swap [((5, 2, 0), stone)], Swap [((4, 2, 0), stone)], Remove (4, 2, 0)]
+    voidAt openRow ret (4, 2, 0) `shouldBe` VoidUnknown
+    spaceMismatches openRow ret hist `shouldBe` []
+    pendingObligations (retainedHeader ret) `shouldBe` 0
+    replays ret
+  it "keeps a pending inspection and an unknown void when only the material of a narrowed cell changes" $ do
+    let edge = bareWorld (SourceSpec ["stone", "slab"] [LayerSpec Nothing Nothing "stone" 0] [])
+        c = (0, 0, topEnd - 1)
+        narrowed = case stageNarrowing (wEnv edge) (retainedHeader fresh) (retainedProvider fresh) (allowance (wEnv edge)) (mustTile 0 0 (topEnd - 1)) (maskOf 7) of
+          Right (NarrowStaged cand) → applied cand fresh
+          other → error (show other)
+        swapped = exchanged edge narrowed [(c, cornerOf slab 7)]
+    voidAt edge swapped c `shouldBe` voidAt edge narrowed c
+    pendingObligations (retainedHeader swapped) `shouldBe` pendingObligations (retainedHeader narrowed)
+  it "gives a renewed void of a retained full block a class of its own" $ do
+    let w = rock
+        c = (4, 1, 0)
+        once = removeAt w fresh c
+        again = removeAt w (exchanged w once [(c, slab)]) c
+    classOf w again c `shouldNotBe` classOf w once c
+    replays again
+  it "stages the same edit through the record map and through the retained value once the last rebuilt class is closed again" $ do
+    let w = rock
+        opened = exchanged w fresh [((4, 1, 0), air)]
+        closed = exchanged w opened [((4, 1, 0), cornerOf stone 15)]
+        viaMap = recordProvider (retainedHeader closed) (Map.fromList (retainedRecords closed))
+        stageVia p = case stageRemoval (wEnv w) (retainedHeader closed) p (allowance (wEnv w)) (mustTile 2 1 0) of
+          Right (Staged cand) → retainedRecords (applied cand closed)
+          other → error (show other)
+    stageVia viaMap `shouldBe` stageVia (retainedProvider closed)
+  it "refuses a class allocation past the last identity and takes the last one" $ do
+    let w = rock
+        header' n = (retainedHeader fresh) {hNextClass = n}
+        at n = either (error . show) id (retainedFromRecords (header' n) [])
+        atMax = at maxBound
+        isStaged = \r → case r of Right (Staged _) → True; _ → False
+    isStaged (stageRemoval (wEnv w) (retainedHeader atMax) (retainedProvider atMax) (allowance (wEnv w)) (mustTile 4 1 0)) `shouldBe` False
+    let almost = at (maxBound - 1)
+    isStaged (stageRemoval (wEnv w) (retainedHeader almost) (retainedProvider almost) (allowance (wEnv w)) (mustTile 4 1 0)) `shouldBe` True
+  it "refuses a membership over a full block, with the bytes right" $ do
+    let w = sealedRow
+        cut = exchanged w fresh [((4, 2, 0), stone)]
+        h = retainedHeader cut
+        records = retainedRecords cut
+        classNode = case [n | (_, RecMember _ n) ← records] of n : _ → n; [] → ClassNode 0
+        rs = Map.toList (Map.fromList ((KeyMember (columnOf 4 2) 0 0, RecMember 1 classNode) : records))
+    retainedFromRecords (h {hBytes = sum [entryBytes k r | (k, r) ← rs]}) rs `shouldSatisfy` either (const True) (const False)
   it "keeps a level known after the opening that made it known is sealed, and when the end of its mask run is filled" $ do
     let w = rock
         steps = [Narrow (4, 1, z) (maskOf 11) | z ← [0, 1, 2]] <> [Remove (5, 1, 2), Swap [((5, 1, 2), stone)], Swap [((4, 1, 0), stone)]]
@@ -913,7 +961,7 @@ reviewSpec = describe "states a review reached" $ do
   it "answers the same through both providers and refuses a void index the cell lacks" $ do
     let w = sealedRow
         cut = exchanged w fresh [((4, 2, 0), stone)]
-        viaRecords = recordProvider (Map.fromList (retainedRecords cut))
+        viaRecords = recordProvider (retainedHeader cut) (Map.fromList (retainedRecords cut))
         classVia p c = observedValue (queryClass (wEnv w) p (mustTile 2 2 0) c)
     classVia viaRecords 0 `shouldBe` classVia (retainedProvider cut) 0
     [classVia (retainedProvider cut) i | i ← [1, -1]] `shouldBe` [Right Nothing, Right Nothing]
