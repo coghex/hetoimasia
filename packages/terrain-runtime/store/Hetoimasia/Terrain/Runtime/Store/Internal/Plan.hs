@@ -351,6 +351,8 @@ shrinkable _ = False
 data IntegrityWhy
   = BadPage !PageError !PageNo
   | BrokenInvariant !TreeId
+  | -- | Records of a tree contradict the history that holds them or one another, across pages: no page is named.
+    RecordsContradict !TreeId
   | CorruptCounters
   | DoubleFree !PageNo
   | -- | A retirement entry names a page a committed or pinned tree still reaches, a list
@@ -429,6 +431,7 @@ phase e m = case runMKeep m e of
   (Left (Over n), _) → Left (OutRefuse (Capacity (OverlayExceeded n)))
   (Left (MemoOver n), _) → Left (OutRefuse (Capacity (TxnRamExceeded n)))
   (Left (Invariant t), _) → Left (OutRefuse (Integrity (BrokenInvariant t)))
+  (Left (Contradiction t), _) → Left (OutRefuse (Integrity (RecordsContradict t)))
   (Right r, e') → Right (r, e')
 
 refuse ∷ PlanRefusal → P a
@@ -973,6 +976,7 @@ finishPlan ident cls kind base next' cand pages measure expected version' =
 assign ∷ StoreIdentity → Edit → [Maybe Ref] → [PageNo] → P ([(PageNo, ByteString)], [Maybe PageNo], [PageNo])
 assign ident e roots supply = case assignPages (encodePage ident) e roots supply of
   Left (Invariant t) → refuse (Integrity (BrokenInvariant t))
+  Left (Contradiction t) → refuse (Integrity (RecordsContradict t))
   Left (Bad err p) → refuse (Integrity (BadPage err p))
   Left _ → refuse (Integrity CorruptCounters)
   Right r → Right r
@@ -1399,7 +1403,7 @@ lookupRecord win hdr rootFor key = do
     Nothing → Right Nothing
     Just v → case decodeValue (windowPalette win) key v of
       Just r | recordAllowed hdr key r → Right (Just r)
-      _ → Left (Bad MalformedValue (PageNo 0))
+      _ → Left (Contradiction tree)
 
 -- | Whether a record read from the pages is one the header's history can hold, as 'Hetoimasia.Terrain.Discovery.retainedFromRecords' states
 -- it: a run that is an exact cell, only names a void or names a node, and a void born by a replacement, exist only once the header records
@@ -1423,50 +1427,75 @@ recordAllowed hdr key record = keyOk && recordOk
 -- run left unjoined, are an integrity failure at the read that meets them, never an answer.
 floorRun ∷ Window → Header → (TreeId → Maybe PageNo) → Column → Int64 → Either Stop (Maybe (Int64, Int64, RunValue))
 floorRun win hdr rootFor col z = do
-  -- the lookup and the boundary of its leaf are one action, so the pages of the descent are parsed once for both
-  ((r, boundary), _) ← runM (floorWithBoundary (fmap Disk (rootFor TreeRuns)) (encodeKey (KeyRun col z))) (newEdit 0 win)
+  -- the lookup and the check of what surrounds its run are one action, so the pages of the descent are parsed once for both
+  ((r, around), _) ← runM (floorAround (fmap Disk (rootFor TreeRuns)) (encodeKey (KeyRun col z))) (newEdit 0 win)
   case r of
     Nothing → Right Nothing
     Just (k, v) → case decodeKey TreeRuns k of
       Just key@(KeyRun c lo) | c == col → case decodeValue (windowPalette win) key v of
         Just record | recordAllowed hdr key record, Just (hi, run) ← recordRun record → do
-          boundaryFits win hdr boundary
+          surroundsFit win hdr c (lo, hi, run) around
           Right (Just (lo, hi, run))
-        _ → Left (Bad MalformedValue (PageNo 0))
+        _ → Left (Contradiction TreeRuns)
       Just _ → Right Nothing
-      Nothing → Left (Bad MalformedKey (PageNo 0))
+      Nothing → Left (Contradiction TreeRuns)
   where
-    floorWithBoundary root key = do
-      found ← floorKey TreeRuns root key
-      boundary ← case found of
-        Just (k, _) → leafBoundary TreeRuns root k
-        Nothing → pure (Nothing, Nothing)
-      pure (found, boundary)
+    floorAround root key = do
+      -- the landing's neighbours are checked first, as a floor lookup always does; the one descent that follows finds the run and what surrounds it, unless the
+      -- floor is the last run of the leaf before (the lookup lies below the first run of its leaf), which is read the long way
+      validateLanding TreeRuns root key 0
+      single ← floorSurrounded TreeRuns root key
+      case single of
+        Just (found, Surround prior first before) → pure (found, (before, first, prior))
+        Nothing → do
+          found ← floorDescentOf root key
+          around ← maybe (pure (Nothing, Nothing, Nothing)) (aroundM root . fst) found
+          pure (found, around)
+    floorDescentOf root key = maybe (pure Nothing) (\r → floorKeyUnchecked TreeRuns (Just r) key) root
 
--- | The boundary of a leaf holds: the last run of the leaf before it, which may reach far past the runs between, ends at or before the first run of
--- this leaf starts and is not one with it. A leaf is checked by itself when it is decoded and not against its neighbours, so this is where a boundary
--- between leaves is, whichever run of the leaf a read found.
+-- | What surrounds the run an entry holds, read as far as the descent that found it has already loaded: the last run of the leaf before its leaf and the
+-- first run of its leaf (the boundary between two leaves) and the run just before it (which may be in its leaf or the one before).
+aroundM ∷ Maybe Ref → ByteString → M (Maybe (ByteString, ByteString), Maybe (ByteString, ByteString), Maybe (ByteString, ByteString))
+aroundM root k = do
+  (before, first) ← leafBoundary TreeRuns root k
+  prior ← case decodeKey TreeRuns k of
+    Just (KeyRun c lo) | toInteger lo > levelMin → floorKeyUnchecked TreeRuns root (encodeKey (KeyRun c (lo - 1)))
+    _ → pure Nothing
+  pure (before, first, prior)
+
+-- | The surroundings of a run keep to the rule of the header: the last run of the leaf before its leaf, which may reach far past the runs between, ends at or
+-- before the first run of its leaf starts and is not one with it; and the run just before it, which a leaf check has already held to the runs of its own leaf only
+-- when they share one, leaves it room. A leaf is checked by itself when it is decoded and not against its neighbours.
+surroundsFit ∷ Window → Header → Column → (Int64, Int64, RunValue) → (Maybe (ByteString, ByteString), Maybe (ByteString, ByteString), Maybe (ByteString, ByteString)) → Either Stop ()
+surroundsFit win hdr col run (before, first, prior) = do
+  boundaryFits win hdr (before, first)
+  priorRun ← traverse (decodeRun win hdr) prior
+  case priorRun of
+    Just (pc, p) | pc == col, not (runsFit hdr col [p, run]) → Left (Contradiction TreeRuns)
+    _ → Right ()
+
+-- | The boundary of a leaf holds: the last run of the leaf before it ends at or before the first run of this leaf starts and is not one with it.
 boundaryFits ∷ Window → Header → (Maybe (ByteString, ByteString), Maybe (ByteString, ByteString)) → Either Stop ()
 boundaryFits win hdr (before, first) = do
   prior ← traverse (decodeRun win hdr) before
   firstRun ← traverse (decodeRun win hdr) first
   case (prior, firstRun) of
-    (Just (pc, p), Just (fc, f)) | pc == fc, not (runsFit hdr pc [p, f]) → Left (Bad KeyOrder (PageNo 0))
+    (Just (pc, p), Just (fc, f)) | pc == fc, not (runsFit hdr pc [p, f]) → Left (Contradiction TreeRuns)
     _ → Right ()
 
--- | 'boundaryFits' of the leaf a key leads to.
-boundaryHolds ∷ Window → Header → (TreeId → Maybe PageNo) → Column → Int64 → Either Stop ()
-boundaryHolds win hdr rootFor col lo = do
-  (boundary, _) ← runM (leafBoundary TreeRuns (fmap Disk (rootFor TreeRuns)) (encodeKey (KeyRun col lo))) (newEdit 0 win)
-  boundaryFits win hdr boundary
+-- | 'surroundsFit' of a run read in a range.
+surroundsHold ∷ Window → Header → (TreeId → Maybe PageNo) → Column → (Int64, Int64, RunValue) → Either Stop ()
+surroundsHold win hdr rootFor col run@(lo, _, _) = do
+  (around, _) ← runM (aroundM (fmap Disk (rootFor TreeRuns)) (encodeKey (KeyRun col lo))) (newEdit 0 win)
+  surroundsFit win hdr col run around
 
 -- | The run an entry of the runs tree holds, with its column.
 decodeRun ∷ Window → Header → (ByteString, ByteString) → Either Stop (Column, (Int64, Int64, RunValue))
 decodeRun win hdr (k, v) = case decodeKey TreeRuns k of
   Just key@(KeyRun c lo) → case decodeValue (windowPalette win) key v of
     Just record | recordAllowed hdr key record, Just (hi, run) ← recordRun record → Right (c, (lo, hi, run))
-    _ → Left (Bad MalformedValue (PageNo 0))
-  _ → Left (Bad MalformedKey (PageNo 0))
+    _ → Left (Contradiction TreeRuns)
+  _ → Left (Contradiction TreeRuns)
 
 -- | Whether consecutive runs of one column keep to the rule of the header: each ends at or before the next starts, and two that touch are not
 -- one run left unjoined ('touchingRunsJoin').
@@ -1498,9 +1527,9 @@ rangeRecords win hdr rootFor tree start limit = do
     else do
       let readRuns = [(col, (lo, hi, run)) | (KeyRun col lo, record) ← records, Just (hi, run) ← [recordRun record]]
           sameColumn = [(c, [r | (c', r) ← readRuns, c' == c]) | c ← nubColumns (map fst readRuns)]
-      if all (\(c, rs) → runsFit hdr c rs) sameColumn then Right () else Left (Bad KeyOrder (PageNo 0))
+      if all (\(c, rs) → runsFit hdr c rs) sameColumn then Right () else Left (Contradiction TreeRuns)
       case readRuns of
-        (col, (lo, _, _)) : _ → boundaryHolds win hdr rootFor col lo
+        (col, first) : _ → surroundsHold win hdr rootFor col first
         [] → Right ()
       Right records
   where
@@ -1509,7 +1538,7 @@ rangeRecords win hdr rootFor tree start limit = do
       Nothing → Left (Bad MalformedKey (PageNo 0))
       Just key → case decodeValue (windowPalette win) key v of
         Just r | recordAllowed hdr key r → Right (key, r)
-        _ → Left (Bad MalformedValue (PageNo 0))
+        _ → Left (Contradiction tree)
 
 -- | The provider #661's operations read through: a record the window cannot
 -- supply is 'Unavailable', never absent. A page that contradicts its place in the
@@ -1556,6 +1585,7 @@ missingPage win hdr rootFor key = case [stop' | Left stop' ← attempts] of
   (Bad err p : _) → Left (BadPage err p)
   (TooTall t : _) → Left (BrokenInvariant t)
   (Invariant t : _) → Left (BrokenInvariant t)
+  (Contradiction t : _) → Left (RecordsContradict t)
   (Over _ : _) → Left CorruptCounters
   -- a read never memoises (only an edit's lookups do): no memo budget is ever passed here
   (MemoOver _ : _) → Left CorruptCounters

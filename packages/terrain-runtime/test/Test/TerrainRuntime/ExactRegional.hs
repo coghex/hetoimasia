@@ -11,6 +11,7 @@ module Test.TerrainRuntime.ExactRegional (spec) where
 import Control.Concurrent.STM (atomically)
 import Control.Monad (foldM, forM, forM_)
 import Data.IORef (modifyIORef', newIORef, readIORef)
+import qualified Data.Map.Strict as Map
 import Data.Int (Int64)
 import Hetoimasia.Terrain.Cell (Cell (..), Column, mkColumn, mkMaterialId)
 import Hetoimasia.Terrain.Residency (Revision (..))
@@ -139,6 +140,7 @@ spec = do
   runtimeSpec
   surfaceSpec
   densitySpec
+  retentionSpec
 
 -- | The columns a surface is read of: the pile beside its narrowed support, the alternating column, the two exact cells either side of the
 -- boundary between two regions vertically, an empty column and a column the history never touches.
@@ -256,3 +258,58 @@ densitySpec = describe "a gather of a dense exact column" $
       (manyBytes, _) ← peakOf many 1200
       -- 600 more runs hold at most what they are charged, 24 bytes each, and a little more for the container; a boxed list of runs holds over 100 each
       (manyBytes - fewBytes) `shouldSatisfy` (<= 600 * 32)
+
+-- | A dense exact region (an exact cell at every level of sixteen columns) built while its knowledge is read: at every wait the build keeps its packed
+-- terrain as evaluated bytes and none of the lists it was encoded from, and the knowledge plan it waits with is there to be seen.
+retentionSpec ∷ Spec
+retentionSpec = describe "a regional build of a dense exact region" $
+  it "holds its packed terrain evaluated at every quantum of the knowledge reads, and none of the encoding lists" $
+    H.withEnv $ \env → do
+      let ident = Scenes.identFor Scenes.yard
+          h0 = newH smallSpec ident
+          denv = Scenes.envFor (Scenes.limitsWith 64) Scenes.yard
+          columns = [either (error . show) id (mkColumn x y) | x ← [0 .. 3], y ← [0 .. 3]]
+          cellAtLevel ∷ Int → Cell
+          cellAtLevel z = if even z then stone else slab
+          records = [(D.KeyRun column (fromIntegral z), Just (D.RecRunWith (fromIntegral z + 1) (D.RunValue (D.BodyExact (cellAtLevel z)) Nothing))) | column ← columns, z ← [0 .. 31]]
+      backing ← H.openBacking env ident (hCfg h0)
+      let io = Io (H.envSvc env) backing ExplicitWork
+          commit (h, store) chunk = do
+            let hdr = storeHeader (hStore h)
+                D.Authority a (Revision c) k (Revision st) = D.hAuthority hdr
+                next = hdr {D.hAuthority = D.Authority a (Revision (c + 1)) k (Revision (st + 1)), D.hReplaced = True}
+            plan ← case fillPlan h (Delta (D.hAuthority hdr) next True False 1 chunk) Plan.Ordinary of
+              Right (Plan.Planned p) → pure p
+              Right other → fail ("not planned: " <> show other)
+              Left why → fail why
+            txn ← H.runTxn env backing store plan
+            store' ← H.finishPublish txn
+            h' ← either fail (pure . fst) (runPlanned h (Plan.Planned plan))
+            pure (h', store')
+          chunked xs = case splitAt 60 xs of ([], _) → []; (now, later) → now : chunked later
+      (_, store) ← foldM commit (h0, hStore h0) (chunked records)
+      (pinned, b0) ← either (fail . show) pure (startBuild store denv [RegionCoord 0 0 0])
+      samples ← newIORef []
+      let go b = do
+            (b', p) ← stepBuild io OwnerRunning pinned b
+            -- looked at after every quantum: whatever the build waits on, or does next, it holds the same state between them
+            r ← retainedBy ["Env", "CellKnowledge", "Span", "Own", "Node", "Column", "I64#", "I#", "Palette", "Window", "VPage", "Source", "SBS"] ["W8#", "KnowledgePlan"] b'
+            modifyIORef' samples ((Map.findWithDefault 0 "W8#" (retConstructors r), Map.findWithDefault 0 "KnowledgePlan" (retConstructors r)) :)
+            case p of
+              BMore → go b'
+              BNoted _ → go b'
+              BBlocked wait → atomically wait >> go b'
+              BDone copies → pure copies
+              BPressed busy → fail ("pressed " <> show busy)
+              BFailed handling → fail ("failed " <> show handling)
+              BDrained → fail "drained"
+      copies ← go b0
+      seen ← readIORef samples
+      -- no encoding list is held: the lists the terrain of this region is encoded from hold more than 3,000 Word8 boxes (sixteen columns of 32 runs of up to six
+      -- bytes and a header), and the build holds a few dozen of its own at most
+      map fst seen `shouldSatisfy` all (< 500)
+      -- and some were taken while the build evaluated knowledge, with its plan: the region's own gathers are long done by then
+      map snd seen `shouldSatisfy` any (> 0)
+      case copies of
+        [(_, copy)] → rcTerrain copy `shouldSatisfy` maybe False (\bytes → not (null (show bytes)))
+        other → expectationFailure ("one region was built: " <> show (length other))

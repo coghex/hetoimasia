@@ -307,7 +307,19 @@ integritySpec = describe "records that break the rules of their history" $ do
         (tok, s) ← must (either (Left . show) Right (acquireReader (hStore h)))
         let h' = h {hStore = s}
         pure (through h' tok (f s tok))
-      refusedRead r = either (const True) (const False) r
+      -- refused as a contradiction of the records, never as a fault of a page the records do not name
+      refusedRead r = either (isInfixOf "RecordsContradict") (const False) r
+  it "applies the header's rule to touching air runs of one leaf: joined by every ordinary edit, two voids after a replacement" $ do
+    let airs = [(KeyRun col 0, Just (RecRun 1)), (KeyRun col 1, Just (RecRun 2))]
+    -- before any replacement the two are one run left unjoined, however the read reaches the second
+    h ← commitWith False (newH smallSpec ident) airs
+    readTree h (\s tok w → readerFloorRun s tok w col 1) >>= (`shouldSatisfy` refusedRead)
+    readTree h (\s tok w → readerRange s tok w TreeRuns (Plan.RangeFrom (KeyRun col 1)) 1) >>= (`shouldSatisfy` refusedRead)
+    readTree h (\s tok w → readerRange s tok w TreeRuns (Plan.RangeFloor (KeyRun col 1)) 4) >>= (`shouldSatisfy` refusedRead)
+    -- after one, they name two voids, which is valid
+    h2 ← commitWith True (newH smallSpec ident) airs
+    readTree h2 (\s tok w → readerFloorRun s tok w col 1) >>= (`shouldSatisfy` either (const False) (const True))
+    readTree h2 (\s tok w → readerRange s tok w TreeRuns (Plan.RangeFrom (KeyRun col 1)) 1) >>= (`shouldSatisfy` either (const False) (const True))
   it "reads no replacement-only record before the header records a replacement" $ do
     h ← commitWith False (newH smallSpec ident) [(KeyRun col 5, Just (stoneRun 6))]
     readTree h (\s tok w → readerFloorRun s tok w col 5) >>= (`shouldSatisfy` refusedRead)

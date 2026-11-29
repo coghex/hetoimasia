@@ -141,7 +141,11 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Tree
   , lookupKeyWith
   , livePageAt
   , floorKey
+  , floorKeyUnchecked
   , leafBoundary
+  , floorSurrounded
+  , validateLanding
+  , Surround (..)
   , floorKeyWith
   , ceilKey
   , ceilKeyWith
@@ -610,6 +614,9 @@ data Stop
     TooTall !TreeId
   | -- | An internal invariant of the tree code failed (never a caller's fault).
     Invariant !TreeId
+  | -- | Records of a tree contradict the history that holds them or one another (a record the header's history cannot hold, runs that overlap
+    -- across a boundary between leaves): no one page is at fault, so none is named.
+    Contradiction !TreeId
   | -- | The overlay of new pages would hold more bytes than a plan may: the figure.
     Over !Int
   | -- | The memos a plan holds would pass what its RAM is charged for: the figure.
@@ -1074,6 +1081,12 @@ floorKeyWith ∷ Bool → TreeId → Maybe Ref → ByteString → M (Maybe (Byte
 floorKeyWith _ _ Nothing _ = pure Nothing
 floorKeyWith memo tree (Just root) k = validateLandingWith memo tree (Just root) k 0 >> floorDescent tree root k
 
+-- | 'floorKey' without the check of the landing's neighbouring subtrees, for a read that made it for a key beside this one (the entry before an entry it
+-- found): the pages of that check hold this descent's path. Every page is still checked against the bounds its parent gives it.
+floorKeyUnchecked ∷ TreeId → Maybe Ref → ByteString → M (Maybe (ByteString, ByteString))
+floorKeyUnchecked _ Nothing _ = pure Nothing
+floorKeyUnchecked tree (Just root) k = floorDescent tree root k
+
 -- | The descent of a floor lookup: to the leaf the key leads to, and into the extreme leaf of the neighbour before it when that leaf holds no
 -- entry at or below the key.
 floorDescent ∷ TreeId → Ref → ByteString → M (Maybe (ByteString, ByteString))
@@ -1113,6 +1126,39 @@ lastMaybe xs = Just (last xs)
 headMaybe ∷ [a] → Maybe a
 headMaybe [] = Nothing
 headMaybe (x : _) = Just x
+
+-- | What surrounds the entry a floor lookup found, read in the same descent: the entry just before it in its leaf, the first entry of its leaf and the last
+-- entry of the leaf before it (each 'Nothing' where there is none). The last of the leaf before is the one entry that a descent has not already read.
+data Surround = Surround
+  { surPrior ∷ !(Maybe (ByteString, ByteString))
+  , surFirst ∷ !(Maybe (ByteString, ByteString))
+  , surBefore ∷ !(Maybe (ByteString, ByteString))
+  }
+
+-- | A floor lookup and what surrounds its entry in ONE descent. When the leaf the key leads to holds no entry at or below it (the floor is the last entry of the
+-- leaf before), 'Nothing': the caller reads that case the long way. A lookup is made after its landing's neighbouring subtrees were checked ('validateLanding'),
+-- whose pages this descent finds in the window.
+floorSurrounded ∷ TreeId → Maybe Ref → ByteString → M (Maybe (Maybe (ByteString, ByteString), Surround))
+floorSurrounded _ Nothing _ = pure (Just (Nothing, Surround Nothing Nothing Nothing))
+floorSurrounded tree (Just root) k = go root Nothing Nothing Nothing Nothing
+  where
+    go ref lo hi lvl left = do
+      n ← loadChecked tree lo hi lvl ref
+      case nBody n of
+        NLeaf es → case takeWhile ((<= k) . fst) es of
+          [] → pure Nothing
+          atOrBelow → do
+            before ← maybe (pure Nothing) (\(r, plo, phi, plvl) → extremeEntry tree False r plo phi plvl) left
+            let found = last atOrBelow
+                prior = case reverse atOrBelow of
+                  _ : p : _ → Just p
+                  _ → Nothing
+            pure (Just (Just found, Surround prior (headMaybe es) before))
+        NInner es → do
+          let i = maybe 0 id (chooseChild k es)
+              (lo', hi') = childBounds lo hi es i
+              left' = if i > 0 then let (plo, phi) = childBounds lo hi es (i - 1) in Just (snd (es !! (i - 1)), plo, phi, Just (nLevel n - 1)) else left
+          go (snd (es !! i)) lo' hi' (Just (nLevel n - 1)) left'
 
 -- | The two entries that meet at the boundary between the leaf a key leads to and the leaf before it: the last entry of the leaf before it
 -- ('Nothing' for the first leaf of the tree) and the first entry of the leaf the key leads to. For a read that has checked the landing's

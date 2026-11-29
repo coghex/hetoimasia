@@ -54,7 +54,7 @@ module Hetoimasia.Terrain.Runtime.Backed.Gather
 
 import Control.Concurrent.STM (STM, atomically)
 import Data.Int (Int64)
-import Data.Maybe (fromMaybe, isNothing)
+import Data.Maybe (fromMaybe, isJust, isNothing)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Bits (shiftL, shiftR, (.&.), (.|.))
@@ -134,8 +134,10 @@ data Gather = Gather
   -- ^ Times in a row the window filled before the call could finish.
   , gPeak ∷ !Int
   -- ^ The most pages the window held when a ranged read answered.
-  , gRuns ∷ !(Map Column ShortByteString)
-  -- ^ Runs found, by column, each run as the 24 bytes a kept run is charged ('packGathered'): its two ends and one payload word.
+  , gRuns ∷ ![(Column, [ShortByteString])]
+  -- ^ Runs found, by column in the order the columns were read, the column in progress first, each run as the 24 bytes a kept run is charged ('packGathered'): its two
+  -- ends and one payload word. A column holds the chunks of its batches, newest first, each at most one read's records, so a batch is appended without copying
+  -- what the column already holds.
   , gCap ∷ !Int
   -- ^ The most runs the gather may keep: what the ranges it reads can hold ('maxBound' for a load).
   -- Keeping more is a defect, checked at every step.
@@ -228,7 +230,7 @@ startGatherWhere ∷ Bool → Int → Int → Store → [(Column, Int64, Int64)]
 startGatherWhere floored pin cap store columns = case acquireReader store of
   Left refusal → Left (NoPin refusal)
   Right (token, pinned) → case (readerWindow pinned token, readerVersion pinned token) of
-    (Right window, Right version) → Right (pinned, Gather token window columns Nothing pin maxRangeRecords 0 0 Map.empty cap 0 columns Nothing version False Map.empty floored)
+    (Right window, Right version) → Right (pinned, Gather token window columns Nothing pin maxRangeRecords 0 0 [] cap 0 columns Nothing version False Map.empty floored)
     _ → Left PinRefused
 
 -- | A gather on a pin its caller already holds and keeps (a regional build's one committed version):
@@ -237,7 +239,7 @@ startGatherWhere floored pin cap store columns = case acquireReader store of
 -- takes the window back with 'gatherWindow' for its next read on the same pin. Its window may pin the
 -- pages it is given (the reader's whole credit, 'gatherPinLimit', in production): what it keeps is charged to its caller's reservation, as a load's is.
 gatherOnPin ∷ Int → ReaderToken → Word64 → Window → Map PageNo Condition → Int → [(Column, Int64, Int64)] → Gather
-gatherOnPin pin token version window refused cap columns = Gather token window columns Nothing pin maxRangeRecords 0 0 Map.empty cap 0 columns Nothing version False refused False
+gatherOnPin pin token version window refused cap columns = Gather token window columns Nothing pin maxRangeRecords 0 0 [] cap 0 columns Nothing version False refused False
 
 -- | The window the gather reads through, for the next read on the same pin.
 gatherWindow ∷ Gather → Window
@@ -395,13 +397,23 @@ supplied closing cfg page window outcome = case reactTo closing JkRead outcome o
   where
     mismatch = Left (HandleDefect "a read job answered with another kind of outcome")
 
--- | Keep gathered runs beside those already kept: each column's runs are appended to its bytes, so what a gather holds while it reads is the 24
--- bytes a run is charged (two ends and a payload word) and not the boxed tuples of a list. 'Nothing' for a run that has no packed form.
-keepRuns ∷ Palette → [GatherRun] → Map Column ShortByteString → Maybe (Map Column ShortByteString)
+-- | Keep gathered runs beside those already kept: the runs of one batch (one column's, from one read) become one chunk of packed bytes, 24 a run (two ends and a
+-- payload word), put before the chunks that column already holds, or opening the next column. What a gather holds while it reads is those bytes and not the
+-- boxed tuples of a list, and appending copies only the batch, never what was kept. 'Nothing' for a run that has no packed form.
+keepRuns ∷ Palette → [GatherRun] → [(Column, [ShortByteString])] → Maybe [(Column, [ShortByteString])]
 keepRuns palette runs kept = do
   packed ← traverse (\(col, lo, hi, body) → (,) col <$> packGathered palette lo hi body) runs
-  let byColumn = Map.fromListWith (\new old → old <> new) [(col, [bytes]) | (col, bytes) ← packed]
-  Just (Map.foldlWithKey' (\acc col chunks → Map.insertWith (\new old → SBS.append old new) col (SBS.concat chunks) acc) kept byColumn)
+  -- the chunk is evaluated here: a thunk in the list would keep the batch's separate runs alive behind it
+  Just (foldl' (\acc (col, bytes) → add col bytes acc) kept (groupByColumn packed))
+  where
+    groupByColumn = foldr (\(col, bytes) groups → case groups of
+      (c, bs) : rest | c == col → (c, bytes : bs) : rest
+      _ → (col, [bytes]) : groups) []
+    add col bytes acc =
+      let !chunk = SBS.concat bytes
+       in case acc of
+            (c, chunks) : rest | c == col → (c, chunk : chunks) : rest
+            _ → (col, [chunk]) : acc
 
 -- | One gathered run as 24 bytes: its lower and upper ends and one payload word, whose top byte is the kind (0 air, 1 a mask, 2 an exact cell, 3 a
 -- run that only names a void) and whose low bits are the mask or the arena palette's packed cell.
@@ -417,11 +429,15 @@ packGathered palette lo hi body = (\payload → SBS.pack (be64 (fromIntegral lo)
         (_, Left _) → Nothing
       BodySource → Just (3 `shiftL` 56)
 
--- | The runs of every column, in column order and in level order within a column, from their packed bytes.
-unpackGathered ∷ Palette → Map Column ShortByteString → Maybe [GatherRun]
-unpackGathered palette kept = concat <$> traverse one (Map.toAscList kept)
+-- | The runs of every column, in column order and in level order within a column, from their packed bytes, or 'Nothing' if any does not unpack. Every
+-- record is checked here, one after another and dropped at once; the list that is returned is then decoded as it is consumed, so a consumer that folds
+-- over it holds the packed bytes and one run at a time, and not a list of boxed runs.
+unpackGathered ∷ Palette → [(Column, [ShortByteString])] → Maybe [GatherRun]
+unpackGathered palette kept
+  | all (\(_, chunks) → all (\chunk → all (isJust . unpackRun) (chunksOf 24 (SBS.unpack chunk))) chunks) kept = Just (concatMap column (reverse kept))
+  | otherwise = Nothing
   where
-    one (col, bytes) = traverse (\chunk → (\(lo, hi, body) → (col, lo, hi, body)) <$> unpackRun chunk) (chunksOf 24 (SBS.unpack bytes))
+    column (col, chunks) = [(col, lo, hi, body) | chunk ← reverse chunks, record ← chunksOf 24 (SBS.unpack chunk), Just (lo, hi, body) ← [unpackRun record]]
     chunksOf n xs = case splitAt n xs of
       ([], _) → []
       (now, later) → now : chunksOf n later

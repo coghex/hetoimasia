@@ -927,6 +927,7 @@ readOutcome (Right a) = Read a
 readOutcome (Left (Need p)) = ReadNeeds p
 readOutcome (Left (Bad err p)) = ReadCorrupt (BadPage err p)
 readOutcome (Left (TooTall t)) = ReadCorrupt (BrokenInvariant t)
+readOutcome (Left (Contradiction t)) = ReadCorrupt (RecordsContradict t)
 readOutcome (Left (Invariant t)) = ReadCorrupt (BrokenInvariant t)
 readOutcome (Left (Over _)) = ReadCorrupt CorruptCounters
 readOutcome (Left (MemoOver _)) = ReadCorrupt CorruptCounters
