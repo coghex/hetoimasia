@@ -307,6 +307,7 @@ module Hetoimasia.Terrain.Discovery
   , BoundaryPage (..)
   , queryKnownBoundary
   , queryNodeClass
+  , queryComponentParts
   , ObligationState (..)
   , queryObligation
 
@@ -316,6 +317,7 @@ module Hetoimasia.Terrain.Discovery
   , regionReadLevels
   , KnowledgePlan
   , planRegionKnowledge
+  , planRegionKnowledgeOf
   , planRegion
   , planTiles
   , planClasses

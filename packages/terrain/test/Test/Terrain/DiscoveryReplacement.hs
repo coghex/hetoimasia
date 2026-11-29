@@ -13,6 +13,7 @@ import Data.Set (Set)
 import qualified Data.Set as Set
 import Hetoimasia.Terrain.Cell (Cell (..), cellShapeKey)
 import Hetoimasia.Terrain.Changes
+import Hetoimasia.Terrain.Coordinate (RegionCoord (..))
 import Hetoimasia.Terrain.Discovery
 import Hetoimasia.Terrain.Geometry (FaceKind (..))
 import Hetoimasia.Terrain.Opening (airOpenings, cellComponents, connectCells, keyOpenings, openingArea, openingContains, portalOpening, portalsOn)
@@ -291,6 +292,7 @@ spec = describe "Replacing cells" $ do
   exposureSpec
   revisionSpec
   boundedSpec
+  regionSpec
   historySpec
 
 closureSpec ∷ Spec
@@ -463,6 +465,42 @@ boundedSpec = describe "a cut through space of huge extent" $ do
     voidAt w done (2, 2, negate 500000000000 + 1) `shouldBe` VoidKnown
     voidAt w done (2, 2, negate 500000000000 - 1) `shouldBe` VoidUnknown
     voidAt w done (2, 2, negate 1000000000000) `shouldBe` VoidUnknown
+
+regionSpec ∷ Spec
+regionSpec = describe "a region's knowledge" $ do
+  let w = sealedRow
+      cut = exchanged w fresh [((4, 2, 0), stone)]
+      done = removeAt w cut (1, 3, 0)
+      (carved, _) = play rock [Remove (4, 1, 1), Remove (4, 1, 2), Swap [((4, 1, 2), slab)]]
+  it "equals the answer of every cell, with a cut component and with exact runs" $ do
+    regionMismatches w cut (RegionCoord 0 0 0) `shouldBe` []
+    regionMismatches w done (RegionCoord 0 0 0) `shouldBe` []
+    regionMismatches rock carved (RegionCoord 0 0 0) `shouldBe` []
+
+-- | Every cell of a region whose compressed answer differs from 'queryCell'.
+regionMismatches ∷ World → Retained → RegionCoord → [String]
+regionMismatches w ret region@(RegionCoord rx ry rz) = case assembled of
+  Nothing → ["the plan's answers do not assemble"]
+  Just rk →
+    [ show (x, y, z) <> ": region " <> show got <> ", queryCell " <> show want
+    | x ← [16 * toInteger rx .. 16 * toInteger rx + 15]
+    , y ← [16 * toInteger ry .. 16 * toInteger ry + 15]
+    , z ← [32 * toInteger rz .. 32 * toInteger rz + 31]
+    , let tile = mustTile x y z
+          got = regionKnowledgeAt rk tile
+          want = either (const Nothing) Just (observedValue (queryCell (wEnv w) provider tile))
+    , got /= want || got == Nothing
+    ]
+  where
+    provider = retainedProvider ret
+    runs = Map.fromListWith (flip (<>)) [(col, [(lo, hi, v)]) | (KeyRun col lo, record) ← retainedRecords ret, Just (hi, v) ← [valueOf record]]
+    valueOf (RecRun hi) = Just (hi, RunTag ReplaceAir)
+    valueOf (RecMaskRun hi m) = Just (hi, RunTag (ReplaceMask m))
+    valueOf (RecExactRun hi c) = Just (hi, RunExact c)
+    valueOf _ = Nothing
+    plan = planRegionKnowledgeOf (wEnv w) region (providerLive provider) runs
+    answers = [either (error . show) id (observedValue (queryCell (wEnv w) provider tile)) | tile ← planTiles plan]
+    assembled = assembleRegionKnowledge plan answers
 
 -- | A sealed shaft of the given depth and one from the sky beside its top.
 longShaft ∷ Integer → World

@@ -103,6 +103,7 @@ module Hetoimasia.Terrain.Internal.Discovery.Core
   , BoundaryPage (..)
   , queryKnownBoundary
   , queryNodeClass
+  , queryComponentParts
   , ObligationState (..)
   , queryObligation
   ) where
@@ -1394,6 +1395,8 @@ retainedFromRecords h entries = do
   mapM_ kindOk (Map.toList m)
   runsOk m
   mapM_ (chainOk m) [k | (KeyLink k, RecChild _) ← Map.toList m]
+  classesOk m
+  membersOk m
   todosOk m
   if hBytes h /= sum [entryBytes k r | (k, r) ← Map.toList m] then Left BadAccounting else pure ()
   pure (Retained h m)
@@ -1405,7 +1408,30 @@ retainedFromRecords h entries = do
       (KeyLink node, RecChild parent) | parent /= node → Right ()
       (KeyRun _ lo, RecExactRun hi cell) | lo >= bottomLevel && lo < hi && hi <= topExclusive && validPayload (RunExact cell) → Right ()
       (KeyTodo _, RecTodo (Todo _ done)) | done >= 1 && done < edgeCount → Right ()
+      (KeyMember _ _ lo, RecMember hi (ClassNode _)) | lo >= bottomLevel && lo < hi && hi <= topExclusive → Right ()
+      (KeyCut _ axis _, RecCut) | axis < 3 → Right ()
+      (KeyPiece {}, RecPiece (ClassNode _)) → Right ()
       _ → Left (MalformedRecord k)
+    -- a rebuilt class is a node the header has allocated, whose chain ends at a stored root; with no class allocated there is
+    -- no class and no membership at all
+    classRefs m =
+      Set.toList . Set.fromList $
+        [c | (KeyLink (ClassNode c), _) ← Map.toList m]
+          <> [c | (_, RecChild (ClassNode c)) ← Map.toList m]
+          <> [c | (_, RecMember _ (ClassNode c)) ← Map.toList m]
+          <> [c | (_, RecPiece (ClassNode c)) ← Map.toList m]
+    classesOk m =
+      case [c | c ← classRefs m, c >= hNextClass h] of
+        c : _ → Left (MalformedRecord (KeyLink (ClassNode c)))
+        [] → mapM_ (\c → chainOk m (ClassNode c)) (classRefs m)
+    -- membership: pieces of a run never overlap and a piece of a component's grid lies on cuts of that grid
+    membersOk m =
+      let members = [(col, i, lo, hi) | (KeyMember col i lo, RecMember hi _) ← Map.toAscList m]
+          overlap = [KeyMember c2 i2 l2 | ((c1, i1, _, h1), (c2, i2, l2, _)) ← zip members (drop 1 members), c1 == c2 && i1 == i2 && l2 < h1]
+          offGrid = [k | (k@(KeyPiece key z y x _), _) ← Map.toList m, not (all (\(a, c) → Map.member (KeyCut key a c) m) [(0, x), (1, y), (2, z)])]
+       in case overlap <> offGrid of
+            k : _ → Left (MalformedRecord k)
+            [] → Right ()
     runsOk m =
       let runs = [(col, lo, hi, payload) | (KeyRun col lo, record) ← Map.toAscList m, Just (hi, payload) ← [runPayload record]]
           bad = [KeyRun c2 l2 | ((c1, _, h1, p1), (c2, l2, _, p2)) ← zip runs (drop 1 runs), c1 == c2, l2 < h1 || (l2 == h1 && p1 == p2)]
@@ -1454,9 +1480,58 @@ runQuery env prov m = case runM m env prov (emptyS caps) of
 nodeKnown ∷ Node → M Bool
 nodeKnown node = rootKnown . snd <$> findRoot node
 
--- | The root of a node's class, for comparing classes.
+-- | The surviving parts of a source component, by the class of each, in the order of their lowest cell: empty for a component
+-- that no replacement touched (it is its own one part, by the node of its key) and for one with no cell left. A part is named by
+-- the root of its class, so two parts that the model has joined are one.
+componentParts ∷ ComponentKey → M [Node]
+componentParts key = do
+  live ← askLive
+  if not live
+    then pure []
+    else do
+      first ← getOrdered True (KeyPiece key minBound minBound minBound (negate 1))
+      go first []
+  where
+    go r acc = case r of
+      Just (k@(KeyPiece key' _ _ _ _), RecPiece node) | key' == key → do
+        (root, _) ← findRoot node
+        next' ← getOrdered True k
+        go next' (if root `elem` acc then acc else acc <> [root])
+      _ → pure acc
+
+-- | Whether a source component has any membership record: the replacement cut or rebuilt it.
+componentTouched ∷ ComponentKey → M Bool
+componentTouched key = do
+  live ← askLive
+  if not live
+    then pure False
+    else do
+      r ← getOrdered True (KeyCut key 0 minBound)
+      pure (case r of Just (KeyCut key' _ _, _) | key' == key → True; _ → False)
+
+-- | The root of a node's class, for comparing classes. A source component that a replacement cut has several: its answer is the
+-- class of its first part (the one with the lowest cell), and a component with none left answers its own node.
 queryNodeClass ∷ Env → Provider → Node → Observed Node
-queryNodeClass env prov node = runQuery env prov (fst <$> findRoot node)
+queryNodeClass env prov node = runQuery env prov $ case node of
+  SrcNode key → do
+    touched ← componentTouched key
+    if touched
+      then do
+        parts ← componentParts key
+        case parts of
+          p : _ → pure p
+          [] → pure node
+      else fst <$> findRoot node
+  _ → fst <$> findRoot node
+
+-- | The classes of the parts of a source component, in the order of their lowest cell; the component's own class when no
+-- replacement touched it, none when it has no cell left.
+queryComponentParts ∷ Env → Provider → ComponentKey → Observed [Node]
+queryComponentParts env prov key = runQuery env prov $ do
+  touched ← componentTouched key
+  if touched
+    then componentParts key
+    else (\(r, _) → [r]) <$> findRoot (SrcNode key)
 
 -- | Whether a tile is currently air by removal. A narrowed cell still holds solid
 -- and is not removed.
@@ -1469,7 +1544,14 @@ queryRemoved env prov tile = runQuery env prov $ do
 -- source is known exactly when its class holds an exterior component or has
 -- been joined to known space.
 queryComponentKnown ∷ Env → Provider → ComponentKey → Observed Bool
-queryComponentKnown env prov key = runQuery env prov (nodeKnown (SrcNode key))
+queryComponentKnown env prov key = runQuery env prov $ do
+  touched ← componentTouched key
+  if touched
+    then do
+      parts ← componentParts key
+      known ← mapM nodeKnown parts
+      pure (not (null known) && and known)
+    else nodeKnown (SrcNode key)
 
 -- | One page of a known component's compressed boundary. The description is
 -- paged so that neither the traversal nor the output is unbounded: a page holds
@@ -1498,7 +1580,10 @@ data BoundaryPage = BoundaryPage
 -- 'queryCell'. The whole description is the pages in order.
 queryKnownBoundary ∷ Env → Provider → ComponentKey → Int → Observed (Maybe BoundaryPage)
 queryKnownBoundary env prov key from = runQuery env prov $ do
-  known ← nodeKnown (SrcNode key)
+  touched ← componentTouched key
+  -- a component a replacement cut is described when every part of it is known (the boundary is that of its compiled boxes); the
+  -- boundary of the known parts of one that has an unknown part is read cell by cell with 'queryCell'
+  known ← if touched then (\ps → not (null ps) && and ps) <$> (componentParts key >>= mapM nodeKnown) else nodeKnown (SrcNode key)
   if not known
     then pure Nothing
     else do
