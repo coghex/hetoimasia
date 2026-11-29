@@ -1169,6 +1169,7 @@ stageReplacementTraced ∷ Env → Header → Provider → Allowance → [CellRe
 stageReplacementTraced env hdr prov allow entries = case resolveReplacements (envSource env) entries of
   Nothing → (Right PlaceInvalid, noReads)
   Just resolved → case runM (placeM env hdr (sortOn replaceTile resolved)) env prov (emptyS caps) of
+    Left (Failure (StopCapacity CapacityRetainedBytes) _ _ rs) → (Left (CapacityBlocked CapacityRetainedBytes (retainedNeeded resolved) (capRetained caps)), placeFacts rs)
     Left (Failure (StopCapacity cap) _ _ rs) → (Left (uncurry (CapacityBlocked cap) (figures cap)), placeFacts rs)
     Left (Failure (StopMissing k) _ _ rs) → (Right (PlaceSuspended k), placeFacts rs)
     Left (Failure (StopCorrupt i) _ _ rs) → (Left (Corrupt i), placeFacts rs)
@@ -1180,6 +1181,10 @@ stageReplacementTraced env hdr prov allow entries = case resolveReplacements (en
     limits = envLimitsField env
     caps = capsOf limits allow hdr
     figures cap = capacityFigures WorkReplacement limits caps cap
+    -- the retained bytes the whole request would need: the base and what staging it adds, found by staging it without the cap
+    retainedNeeded resolved = case runM (placeM env hdr (sortOn replaceTile resolved)) env prov (emptyS caps {capRetained = maxBound}) of
+      Right (_, s) → capBase caps + snd (settleWrites s)
+      Left _ → minimumRetainedBytes
 
 -- | What a replacement read from the provider, as facts to replay it from: the floor answers and the
 -- records it reached through the forest. The run record a floor answer names is derived from that answer
@@ -1391,7 +1396,8 @@ certify entryTiles changes = do
       readRow tags r = case rowTile centres r of
         Just t | valid ! r → do
           cell ← maybe (nowCell <$> cellNow t) (pure . nowCell . chNow) (lookup t byTile)
-          pure (tags // [(r, shapeTag cell)])
+          -- reduced to its packed tag before the next row is read, so no update waits behind another
+          pure $! tags // [(r, shapeTag cell)]
         _ → pure tags
   oldTags ← foldM readRow (listArray (0, max 0 (n - 1)) (replicate n 0)) [0 .. n - 1]
   let finalTags = oldTags // [(r, shapeTag (replaceFinal (chEntry c))) | (t, c) ← byTile, Just r ← [rowOf centres t]]

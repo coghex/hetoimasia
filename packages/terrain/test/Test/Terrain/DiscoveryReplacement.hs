@@ -1036,12 +1036,14 @@ integritySpecs = describe "obligations and the facts a replacement reads" $ do
   it "removes a cell between two air runs of other voids within the smallest allowance, with the three longest chains walked" $ do
     let w = field
         col = columnAt' 3 3
-        chain c = [(KeyLink (RunNode c (1000 + i)), if i == 64 then RecRoot (Root 70 False) else RecChild (RunNode c (1001 + i))) | i ← [0 .. 64]]
+        -- long chains of the kind union by size builds (a root of 2^62 members is 62 hops away), which one more join lengthens by one
+        chain c = [(KeyLink (RunNode c (1000 + i)), if i == 62 then RecRoot (Root (2 ^ (62 ∷ Int)) False) else RecChild (RunNode c (1001 + i))) | i ← [0 .. 62]]
         chainCols = [columnAt' 5 5, columnAt' 6 6, columnAt' 7 7]
+        -- the ramp lies over source stone, so removing it opens a void that joins both neighbours' voids
         runs =
-          [ (KeyRun col 4, RecRunWith 5 (RunValue BodyAir (Just (RunNode (columnAt' 5 5) 1000))))
-          , (KeyRun col 5, RecRunWith 6 (RunValue (BodyExact (side "stone" 1)) (Just (RunNode (columnAt' 6 6) 1000))))
-          , (KeyRun col 6, RecRunWith 7 (RunValue BodyAir (Just (RunNode (columnAt' 7 7) 1000))))
+          [ (KeyRun col 1, RecRunWith 2 (RunValue BodyAir (Just (RunNode (columnAt' 5 5) 1000))))
+          , (KeyRun col 2, RecRunWith 3 (RunValue (BodyExact (side "stone" 1)) (Just (RunNode (columnAt' 6 6) 1000))))
+          , (KeyRun col 3, RecRunWith 4 (RunValue BodyAir (Just (RunNode (columnAt' 7 7) 1000))))
           ]
         records = runs <> concatMap chain chainCols
         header = (retainedHeader fresh) {hReplaced = True, hAuthority = (hAuthority (retainedHeader fresh)) {authContent = Revision 10}, hBytes = sum [entryBytes k r | (k, r) ← records]}
@@ -1063,9 +1065,39 @@ integritySpecs = describe "obligations and the facts a replacement reads" $ do
                   }
             )
         tight = rigEnv (newRig smallest (worldScene w))
-    case stageRemoval tight (retainedHeader ret) (retainedProvider ret) (allowanceOf smallest) (mustTile 3 3 5) of
-      Right (Staged c) → reportReads (candidateReport c) `shouldSatisfy` (<= worstNarrowReads)
+    case stageRemovalTraced tight (retainedHeader ret) (retainedProvider ret) (allowanceOf smallest) (mustTile 3 3 2) of
+      (Right (Staged c), ReadSet rs fl) → do
+        reportReads (candidateReport c) `shouldSatisfy` (<= worstNarrowReads)
+        -- all three chains were walked to their roots, beside the three floors
+        length [() | (KeyLink _, _) ← rs] `shouldBe` 189
+        length fl `shouldBe` 3
       other → expectationFailure (show other)
+  it "names the retained bytes a request needs on top of a nearly full base" $ do
+    let w = field
+        smallest =
+          either
+            (error . show)
+            id
+            ( mkDiscoveryLimits
+                DiscoverySpec
+                  { specBatchUpdates = 1
+                  , specInspectedRecords = 100000
+                  , specDeltaRecords = 100000
+                  , specDeltaBytes = 1048576
+                  , specScratchBytes = 4194304
+                  , specPendingObligations = 65536
+                  , specRetainedBytes = toInteger minimumRetainedBytes
+                  , specBoundaryFaces = 1024
+                  }
+            )
+        tight = rigEnv (newRig smallest (worldScene w))
+        records = [(KeyRun (columnAt' i 9) 0, RecRun 1) | i ← [0 .. 21]]
+        header = (retainedHeader fresh) {hBytes = sum [entryBytes k r | (k, r) ← records]}
+        ret = either (error . show) id (retainedFromRecords header records)
+    -- 22 runs and the header hold 2,064 bytes; a void opened with a run that names it and an obligation add 256
+    headerBytes + hBytes header `shouldBe` 2064
+    stageReplacement tight (retainedHeader ret) (retainedProvider ret) (allowanceOf smallest) [entry w (3, 3, 3) Air]
+      `shouldBe` Left (CapacityBlocked CapacityRetainedBytes 2320 minimumRetainedBytes)
   it "refuses a state that names a void born by an edit that has not happened" $ do
     let born r = BornNode (Revision (r ∷ Word64)) (mustTile 3 3 2)
         auth = hAuthority (retainedHeader fresh)
