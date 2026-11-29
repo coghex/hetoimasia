@@ -1,4 +1,4 @@
--- | Exact volume relations between the solids and voids of two cells in one position.
+-- | Exact volume relations between the solids and voids of two cells in one position, by their shape keys.
 --
 -- The solid of every catalog cell is the region @0 <= z <= H(x, y)@ over the unit footprint, and
 -- its void is the region above it ('Hetoimasia.Terrain.Geometry.surfaceHeight'; air has height
@@ -22,14 +22,14 @@ module Hetoimasia.Terrain.Internal.Discovery.Volume
   ) where
 
 import Hetoimasia.Terrain.Geometry (surfaceHeight)
-import Hetoimasia.Terrain.Internal.Cell (Cell, cellShapeKey)
+import Hetoimasia.Terrain.Shape (ShapeKey)
 
 -- | A footprint point.
 type P = (Rational, Rational)
 
 -- | The height of a cell's surface at a footprint point of the unit square: zero for air.
-heightAt ∷ Cell → P → Rational
-heightAt cell (x, y) = case surfaceHeight (cellShapeKey cell) x y of
+heightAt ∷ Maybe ShapeKey → P → Rational
+heightAt key (x, y) = case surfaceHeight key x y of
   Right (Just h) → h
   _ → 0
 
@@ -41,12 +41,12 @@ sectors = [(centre, a, b) | (a, b) ← zip ring (drop 1 ring <> take 1 ring)]
     ring = [(0, 0), (1 / 2, 0), (1, 0), (1, 1 / 2), (1, 1), (1 / 2, 1), (0, 1), (0, 1 / 2)]
 
 -- | The heights of a cell at the three vertices of a triangle.
-vertexHeights ∷ Cell → (P, P, P) → (Rational, Rational, Rational)
-vertexHeights cell (a, b, c) = (heightAt cell a, heightAt cell b, heightAt cell c)
+vertexHeights ∷ Maybe ShapeKey → (P, P, P) → (Rational, Rational, Rational)
+vertexHeights key (a, b, c) = (heightAt key a, heightAt key b, heightAt key c)
 
 -- | Whether the solid of the second cell has positive volume inside the void of the first: the
 -- second cell's surface lies above the first's over a region of positive area.
-solidAdded ∷ Cell → Cell → Bool
+solidAdded ∷ Maybe ShapeKey → Maybe ShapeKey → Bool
 solidAdded old final = any exceeds sectors
   where
     exceeds sector =
@@ -56,12 +56,12 @@ solidAdded old final = any exceeds sectors
 
 -- | Whether the void of the second cell has positive volume outside the void of the first: its
 -- surface lies below the first's over a region of positive area.
-voidAdded ∷ Cell → Cell → Bool
+voidAdded ∷ Maybe ShapeKey → Maybe ShapeKey → Bool
 voidAdded old final = solidAdded final old
 
 -- | Whether the voids of two cells share positive volume: both surfaces lie below the top of the
 -- cell over a common region of positive area.
-voidsOverlap ∷ Cell → Cell → Bool
+voidsOverlap ∷ Maybe ShapeKey → Maybe ShapeKey → Bool
 voidsOverlap one two = any common sectors
   where
     common sector =

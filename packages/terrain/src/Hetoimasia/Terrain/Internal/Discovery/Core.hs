@@ -102,7 +102,7 @@ module Hetoimasia.Terrain.Internal.Discovery.Core
 import Control.Monad (ap, foldM)
 import Control.Monad.ST (ST)
 import Data.Array.ST (STUArray, newArray, readArray, runSTUArray, writeArray)
-import Data.Array.Unboxed (Array, UArray, accumArray, listArray, (!))
+import Data.Array.Unboxed (Array, UArray, accumArray, elems, listArray, (!))
 import Data.Int (Int64)
 import Data.IntMap.Strict (IntMap)
 import Data.IntSet (IntSet)
@@ -111,7 +111,8 @@ import Data.List (nub)
 import qualified Data.Map.Strict as Map
 import Data.Map.Strict (Map)
 import Data.Maybe (fromMaybe, isJust, isNothing)
-import Data.Word (Word64)
+import Data.Int (Int8)
+import Data.Word (Word64, Word8)
 import Control.Monad (forM, forM_, join, unless)
 import Data.List (sort, sortOn)
 import Hetoimasia.Terrain.Cell (Cell (..), Column (..), ZRange, cellOccupant, cellShapeKey, cornerCell, mkZRange)
@@ -120,8 +121,8 @@ import qualified Hetoimasia.Terrain.Internal.Changes as Retention
 import Hetoimasia.Terrain.Internal.Changes (Rewrite (..), retainFinal)
 import Hetoimasia.Terrain.Internal.Cell (bottomLevel, topExclusive)
 import Hetoimasia.Terrain.Changes (emptyChanges)
-import Hetoimasia.Terrain.Internal.Shape (CornerMask, cornerMaskValue, resolveCorner)
-import Hetoimasia.Terrain.Coordinate (TileCoord (..), axisValue, translateTile)
+import Hetoimasia.Terrain.Internal.Shape (CornerMask, ShapeKey, allShapeKeys, cornerMaskValue, resolveCorner)
+import Hetoimasia.Terrain.Coordinate (TileCoord (..), axisValue, tileCoord, translateTile)
 import Hetoimasia.Terrain.Internal.Connectivity.Index
   ( BoundaryFace
   , ComponentKey
@@ -595,7 +596,7 @@ nodeOf env tile@(TileCoord x y z) now index = case nowRun now of
     BodyAir → single (fromMaybe (RunNode col lo) origin)
     BodyMask _ → single (fromMaybe (CellNode col (axisValue z)) origin)
     BodyExact _ → single (fromMaybe (CellNode col (axisValue z)) origin)
-    BodySource → maybe sourceNode (\o → if index == 0 then Just o else sourceNode) origin
+    BodySource → maybe sourceNode (\o → if index == 0 && not (null (cellComponents (openingsOf now))) then Just o else sourceNode) origin
   where
     col = Column x y
     single node
@@ -934,19 +935,19 @@ airNode col lo run = case runPiece col lo run of
 -- | Merge neighbouring pieces that touch, in ascending order. Air merges with air, whatever node each
 -- names: the caller joins their classes. Any other run merges with an equal one that names no node,
 -- since each of its levels has its own void. With an anchor, the level an ordinary edit made, air merges only across it;
--- without one (a replacement, which stages no join) it merges only with air of the same node.
-coalescePieces ∷ Maybe (Int64, Int64) → [(Int64, Int64, Piece)] → [(Int64, Int64, Piece)]
-coalescePieces anchor = go
+-- with @sameNode@ it merges only with air of the same node.
+coalescePieces ∷ Maybe (Int64, Int64) → Bool → [(Int64, Int64, Piece)] → [(Int64, Int64, Piece)]
+coalescePieces anchor sameNode = go
   where
     go ((a, b, p) : (c, d, q) : rest)
       | b == c && mergeable (a, b) p (c, d) q = go ((a, d, p) : rest)
     go (piece : rest) = piece : go rest
     go [] = []
-    -- an ordinary edit joins the air it touches and nothing else, so air merges with air only across the
-    -- level the edit made; a replacement joins nothing, so air merges only with air of the same node
-    mergeable x (PieceAir m) y (PieceAir n) = case anchor of
-      Just level → meets level x || meets level y
-      Nothing → m == n
+    -- an ordinary edit joins the air it touches and nothing else, so air merges with air only across the level the
+    -- edit made; once a replacement has been made (and for a replacement, which stages no join) it merges only with
+    -- air of the same node, so a void that survives keeps the run that names it
+    mergeable x (PieceAir m) y (PieceAir n) =
+      maybe True (\level → meets level x || meets level y) anchor && (not sameNode || m == n)
     mergeable _ (PieceRun r) _ (PieceRun t) = r == t && isNothing (rvOrigin r)
     mergeable _ _ _ _ = False
     meets (lo, hi) (a, b) = a < hi && lo < b
@@ -1029,11 +1030,12 @@ stageEdit work decide env hdr prov allow tile@(TileCoord ax ay az) =
               aboveRun = [run | Just run@(lo, _, _) ← [above], lo == z + 1]
               -- a void that survives keeps its node once a replacement has been made; before one, the run takes the
               -- name its key implies and joins the void the cell held
-              airTarget = case [airNode col lo run | (lo, _, run@(RunValue BodyAir _)) ← belowRun] of
-                n : _ → n
-                [] → case oldNode of
-                  Just held | hReplaced hdr → held
-                  _ → fromMaybe (RunNode col z) born
+              airBelow = [airNode col lo run | (lo, _, run@(RunValue BodyAir _)) ← belowRun]
+              airTarget = case oldNode of
+                Just held | hReplaced hdr → held
+                _ → case [airNode col lo run | (lo, _, run@(RunValue BodyAir _)) ← belowRun] of
+                  n : _ → n
+                  [] → fromMaybe (RunNode col z) born
               beyondRun = [run | Just run@(lo, _, rv@(RunValue BodyAir _)) ← [beyond], lo `elem` [hi | (_, hi, _) ← aboveRun], airNode col lo rv == airTarget]
               olds = belowRun <> maybe [] pure cover <> aboveRun <> beyondRun
               final = case payload of
@@ -1053,7 +1055,7 @@ stageEdit work decide env hdr prov allow tile@(TileCoord ax ay az) =
               (target, here', joined) = case body of
                 Just BodyAir →
                   let node = airTarget
-                   in (Just node, Just (PieceAir node), [n | n ← airAbove <> maybe [] pure oldNode, n /= node])
+                   in (Just node, Just (PieceAir node), [n | n ← airBelow <> airAbove <> maybe [] pure oldNode, n /= node])
                 Just other
                   | hasVoid →
                       let keeps = isJust cover || hReplaced hdr
@@ -1083,7 +1085,7 @@ stageEdit work decide env hdr prov allow tile@(TileCoord ax ay az) =
                       <> [(z, z + 1, p) | Just p ← [here']]
                       <> [(max lo (z + 1), hi, runPiece col lo q) | (lo, hi, q) ← olds, hi > z + 1]
                   )
-              news = [(lo, hi, pieceRun col lo piece) | (lo, hi, piece) ← coalescePieces (Just (z, z + 1)) pieces]
+              news = [(lo, hi, pieceRun col lo piece) | (lo, hi, piece) ← coalescePieces (Just (z, z + 1)) (hReplaced hdr) pieces]
               newLos = [lo | (lo, _, _) ← news]
           forM_ olds $ \(lo, _, _) → unless (lo `elem` newLos) (delRec (KeyRun col lo))
           forM_ news $ \run@(lo, hi, q) → unless (run `elem` olds) (putRec (KeyRun col lo) (runRecord hi q))
@@ -1258,7 +1260,7 @@ placeM env hdr entries = do
         then pure (Left (Decided PlaceUnchanged))
         else do
           certified ←
-            if any (\c → solidAdded (nowCell (chNow c)) (replaceFinal (chEntry c))) changes
+            if any (\c → solidAdded (cellShapeKey (nowCell (chNow c))) (cellShapeKey (replaceFinal (chEntry c)))) changes
               then certify (map replaceTile entries) changes
               else pure True
           let needed = length [() | c ← changes, cellShapeKey (nowCell (chNow c)) /= cellShapeKey (replaceFinal (chEntry c))]
@@ -1276,26 +1278,47 @@ placeM env hdr entries = do
 neighbourhood ∷ TileCoord → [TileCoord]
 neighbourhood tile = [t | dx ← [-1, 0, 1], dy ← [-1, 0, 1], dz ← [-1, 0, 1], Right t ← [translateTile dx dy dz tile]]
 
--- | The packed rows of a window: one row for each of its at most 54 cells in ascending tile order, holding the tile, the
--- cell before and the cell after, and a label for the void of each. Rows are found by a binary search on the tiles, so
--- no index is kept. This is what 'certificateScratchBytes' charges: 64 bytes a row (three pointers, two labels, a
--- stack slot and the marks) and 512 for the component marks.
+-- | The shape keys of the catalog and a cell's tag among them: air is 0.
+shapeTable ∷ Array Int (Maybe ShapeKey)
+shapeTable = listArray (0, length allShapeKeys) (Nothing : map Just allShapeKeys)
+
+-- | The openings of each tag, shared by every request.
+openingsTable ∷ Array Int CellOpenings
+openingsTable = fmap (maybe airOpenings keyOpenings) shapeTable
+
+shapeTag ∷ Cell → Word8
+shapeTag cell = case [i | (i, key) ← zip [0 ..] (elems shapeTable), key == cellShapeKey cell] of
+  i : _ → i
+  [] → 0
+
+-- | The packed rows of a window: one row for each of its at most 54 cells in ascending tile order, holding the three
+-- coordinates (24 bytes), the shape tag of the cell before and of the cell after (one byte each) and, while it is
+-- flooded, a one-byte component label and stack slot. Rows are found by a binary search on the coordinates, so no index
+-- is kept and no tile or cell is held beyond the read that made it. That is what 'certificateScratchBytes' charges: 64
+-- bytes a row, and 512 for the marks of the components.
 data Rows = Rows
   { rowCount ∷ !Int
-  , rowTiles ∷ !(Array Int TileCoord)
-  , rowOld ∷ !(Array Int Cell)
-  , rowFinal ∷ !(Array Int Cell)
+  , rowX ∷ !(UArray Int Int64)
+  , rowY ∷ !(UArray Int Int64)
+  , rowZ ∷ !(UArray Int Int64)
+  , rowOld ∷ !(UArray Int Word8)
+  , rowFinal ∷ !(UArray Int Word8)
   }
+
+-- | The tile of a row.
+rowTile ∷ Rows → Int → Maybe TileCoord
+rowTile rows i = either (const Nothing) Just (tileCoord (toInteger (rowX rows ! i)) (toInteger (rowY rows ! i)) (toInteger (rowZ rows ! i)))
 
 -- | The row of a tile, if it is in the window.
 rowOf ∷ Rows → TileCoord → Maybe Int
-rowOf rows tile = go 0 (rowCount rows - 1)
+rowOf rows (TileCoord x y z) = go 0 (rowCount rows - 1)
   where
+    key = (axisValue x, axisValue y, axisValue z)
     go lo hi
       | lo > hi = Nothing
       | otherwise =
           let mid = (lo + hi) `div` 2
-           in case compare tile (rowTiles rows ! mid) of
+           in case compare key (rowX rows ! mid, rowY rows ! mid, rowZ rows ! mid) of
                 EQ → Just mid
                 LT → go lo (mid - 1)
                 GT → go (mid + 1) hi
@@ -1305,18 +1328,21 @@ rowOf rows tile = go 0 (rowCount rows - 1)
 -- across a face exactly when their portals overlap over positive area ('connectCells'). A void reaches the sky when
 -- its cell is the top level of the world and open above; separate openings never join through the sky. The stack holds
 -- a row once, since a row is labelled when it is pushed.
-flood ∷ Rows → (Rows → Array Int Cell) → (UArray Int Int, UArray Int Bool)
-flood rows side = (labels, sky)
+flood ∷ Rows → UArray Int Word8 → (UArray Int Int8, UArray Int Bool)
+flood rows tags = (labels, sky)
   where
     n = rowCount rows
-    cells = side rows
-    openings = fmap cellOpenings cells
-    hasVoid i = not (null (cellComponents (openings ! i)))
-    joined i j = not (null (connectCells (rowTiles rows ! i) (openings ! i) (rowTiles rows ! j) (openings ! j)))
-    around i = [j | face ← cellFaces, Right t ← [neighbourTile face (rowTiles rows ! i)], Just j ← [rowOf rows t], hasVoid j]
+    openingsAt i = openingsTable ! fromIntegral (tags ! i)
+    hasVoid i = not (null (cellComponents (openingsAt i)))
+    joined i j = case (rowTile rows i, rowTile rows j) of
+      (Just ti, Just tj) → not (null (connectCells ti (openingsAt i) tj (openingsAt j)))
+      _ → False
+    around i = case rowTile rows i of
+      Nothing → []
+      Just t → [j | face ← cellFaces, Right m ← [neighbourTile face t], Just j ← [rowOf rows m], hasVoid j]
     labels = runSTUArray $ do
-      marks ← newArray (0, max 0 (n - 1)) (-1) ∷ ST s (STUArray s Int Int)
-      stack ← newArray (0, max 0 (n - 1)) 0 ∷ ST s (STUArray s Int Int)
+      marks ← newArray (0, max 0 (n - 1)) (-1) ∷ ST s (STUArray s Int Int8)
+      stack ← newArray (0, max 0 (n - 1)) 0 ∷ ST s (STUArray s Int Word8)
       let visit next i
             | i >= n = pure ()
             | otherwise = do
@@ -1325,12 +1351,12 @@ flood rows side = (labels, sky)
                   then visit next (i + 1)
                   else do
                     writeArray marks i next
-                    writeArray stack 0 i
+                    writeArray stack 0 (fromIntegral i)
                     drain next 1
                     visit (next + 1) (i + 1)
-          drain _ 0 = pure ()
+          drain _ (0 ∷ Int) = pure ()
           drain next top = do
-            i ← readArray stack (top - 1)
+            i ← fromIntegral <$> readArray stack (top - 1)
             top' ← foldM (push next i) (top - 1) (around i)
             drain next top'
           push next i top j = do
@@ -1340,7 +1366,7 @@ flood rows side = (labels, sky)
               then pure top
               else do
                 writeArray marks j next
-                writeArray stack top j
+                writeArray stack top (fromIntegral j)
                 pure (top + 1)
       visit 0 0
       pure marks
@@ -1349,11 +1375,12 @@ flood rows side = (labels, sky)
         (\_ b → b)
         False
         (0, max 0 (n - 1))
-        [ (labels ! i, True)
+        [ (fromIntegral (labels ! i), True)
         | i ← [0 .. n - 1]
         , labels ! i >= 0
-        , Left _ ← [neighbourTile TopFace (rowTiles rows ! i)]
-        , p ← portalsOn TopFace (openings ! i)
+        , Just t ← [rowTile rows i]
+        , Left _ ← [neighbourTile TopFace t]
+        , p ← portalsOn TopFace (openingsAt i)
         , openingArea (portalOpening p) > 0
         ]
 
@@ -1367,29 +1394,34 @@ certify entryTiles changes = do
   let window = Set.toAscList (Set.fromList (concatMap neighbourhood entryTiles))
       byTile = [(replaceTile (chEntry c), c) | c ← changes]
       n = length window
+      packed pick = listArray (0, n - 1) (map pick window)
   olds ← mapM (\t → maybe (nowCell <$> cellNow t) (pure . nowCell . chNow) (lookup t byTile)) window
   let rows =
         Rows
           { rowCount = n
-          , rowTiles = listArray (0, n - 1) window
-          , rowOld = listArray (0, n - 1) olds
-          , rowFinal = listArray (0, n - 1) [maybe old (replaceFinal . chEntry) (lookup t byTile) | (t, old) ← zip window olds]
+          , rowX = packed (\(TileCoord x _ _) → axisValue x)
+          , rowY = packed (\(TileCoord _ y _) → axisValue y)
+          , rowZ = packed (\(TileCoord _ _ z) → axisValue z)
+          , rowOld = listArray (0, n - 1) (map shapeTag olds)
+          , rowFinal = listArray (0, n - 1) [shapeTag (maybe old (replaceFinal . chEntry) (lookup t byTile)) | (t, old) ← zip window olds]
           }
-      (before, skyBefore) = flood rows rowOld
-      (after, skyAfter) = flood rows rowFinal
+      changed = [i | (i, t) ← zip [0 ..] window, isJust (lookup t byTile)]
+      (before, skyBefore) = flood rows (rowOld rows)
+      (after, skyAfter) = flood rows (rowFinal rows)
+      keyAt tags i = shapeTable ! fromIntegral (tags ! i)
       -- the final void that shares positive volume with an old void, by the old void's component: -1 for none, -2 for two
       kept =
         accumArray
           (\held f → if held == -1 || held == f then f else -2)
           (-1)
           (0, max 0 (n - 1))
-          [ (before ! i, after ! i)
+          [ (fromIntegral (before ! i), after ! i)
           | i ← [0 .. n - 1]
           , before ! i >= 0
           , after ! i >= 0
-          , isNothing (lookup (rowTiles rows ! i) byTile) || voidsOverlap (rowOld rows ! i) (rowFinal rows ! i)
-          ] ∷ UArray Int Int
-      sound o = let f = kept ! o in f /= -2 && (f == -1 || not (skyBefore ! o) || skyAfter ! f)
+          , i `notElem` changed || voidsOverlap (keyAt (rowOld rows) i) (keyAt (rowFinal rows) i)
+          ] ∷ UArray Int Int8
+      sound o = let f = kept ! o in f /= -2 && (f == -1 || not (skyBefore ! o) || skyAfter ! fromIntegral f)
   pure (all sound [0 .. n - 1])
 
 -- ---------------------------------------------------------------------------
@@ -1440,10 +1472,10 @@ levelOf env born (Change e now) = Level tile piece gain oldNode
     oldNode = nodeOf env tile now 0
     hasVoid = not (null (cellComponents (cellOpenings final)))
     kept = case oldNode of
-      Just held | voidsOverlap old final → Just held
+      Just held | voidsOverlap (cellShapeKey old) (cellShapeKey final) → Just held
       _ → Nothing
     node = if hasVoid then Just (fromMaybe (BornNode born tile) kept) else Nothing
-    gain = isJust kept && voidAdded old final
+    gain = isJust kept && voidAdded (cellShapeKey old) (cellShapeKey final)
     sourceNode = case lookupVoid (envConn env) tile 0 of
       InComponent key → Just (SrcNode key)
       _ → Nothing
@@ -1477,7 +1509,7 @@ editColumn col levels = do
           go from (z : rest) = [(from, z) | from < z] <> go (z + 1) rest
       fresh = [(axisValue z, axisValue z + 1, p) | l ← levels, Just p ← [lvPiece l], let TileCoord _ _ z = lvTile l]
       pieces = sortOn (\(lo, _, _) → lo) (concatMap cut olds <> fresh)
-      news = [(lo, hi, pieceRun col lo piece) | (lo, hi, piece) ← coalescePieces Nothing pieces]
+      news = [(lo, hi, pieceRun col lo piece) | (lo, hi, piece) ← coalescePieces Nothing True pieces]
       newLos = [lo | (lo, _, _) ← news]
   forM_ olds $ \(lo, _, _) → unless (lo `elem` newLos) (delRec (KeyRun col lo))
   forM_ news $ \run@(lo, hi, q) → unless (run `elem` olds) (putRec (KeyRun col lo) (runRecord hi q))

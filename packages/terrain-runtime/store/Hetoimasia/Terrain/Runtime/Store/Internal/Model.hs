@@ -925,7 +925,7 @@ maxRangeRecords ∷ Int
 maxRangeRecords = 256
 
 -- | Why a pinned provider or lookup could not be made.
-data PinRefusal = PinStale | PinWindow !WindowRefusal
+data PinRefusal = PinStale | PinWindow !WindowRefusal | PinUnsupported
   deriving stock (Eq, Show)
 
 -- | The provider over a pinned version.
@@ -938,6 +938,8 @@ readerProviderFor s tok win = do
 readerMissing ∷ Store → ReaderToken → Window → RecordKey → Either PinRefusal (Either IntegrityWhy (Maybe PageNo))
 readerMissing s tok win key = do
   p ← either (const (Left PinStale)) Right (pinsOf s tok)
+  -- a key the format cannot hold has no page to wait for and is no failure of the store: its own refusal
+  if not (storableKey key) then Left PinUnsupported else Right ()
   maybe (Right (missingPage (pinView p win) (rootsOfPins p) key)) (Left . PinWindow) (windowRefusal (sIdent s) (pinVersion p) win)
 
 -- ---------------------------------------------------------------------------
