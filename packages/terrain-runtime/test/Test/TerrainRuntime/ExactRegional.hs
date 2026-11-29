@@ -9,10 +9,10 @@
 module Test.TerrainRuntime.ExactRegional (spec) where
 
 import Control.Concurrent.STM (atomically)
-import Control.Monad (foldM, forM_)
-import qualified Data.Map.Strict as Map
+import Control.Monad (foldM, forM, forM_)
 import Data.Int (Int64)
 import Hetoimasia.Terrain.Cell (Cell (..), Column, mkColumn, mkMaterialId)
+import Hetoimasia.Terrain.Residency (Revision (..))
 import Hetoimasia.Terrain.Changes (CellReplacement (..), ChangeLimits (..), Changes, ChangeRun (..), changesFromRuns)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord, axisValue, decomposeTile, tileCoord)
 import qualified Hetoimasia.Terrain.Discovery as D
@@ -24,15 +24,14 @@ import Hetoimasia.Terrain.Runtime.Backed.Backend (Closing (..))
 import Hetoimasia.Terrain.Runtime.Backed.RegionCopy (RegionCopy (..), unpackKnowledge, unpackTerrain)
 import Hetoimasia.Terrain.Runtime.Backed.Gather (GProgress (..), gatherPinLimit, startGatherFloored, stepGather)
 import Hetoimasia.Terrain.Runtime.Backed.Regional (BProgress (..), startBuild, stepBuild)
-import Hetoimasia.Terrain.Runtime.Backed.Surface (changesOfGathered, surfaceKnown, surfaceProbe, surfaceProbeTop, surfaceStepDown)
+import Hetoimasia.Terrain.Runtime.Backed.Surface (changesOfGathered, surfaceCursorAt, surfaceKnown, surfaceProbe, surfaceProbeTop, surfaceStepDown)
 import Hetoimasia.Terrain.Runtime.Backed.Txn (Io (..))
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Types (WorkClass (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format (StoreIdentity (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Model (Store)
-import Hetoimasia.Terrain.Runtime.Store.Internal.Plan (Planned (..), TxClass (..))
 import Test.Hspec
 import qualified Test.TerrainRuntime.Storage.Harness as H
-import Test.TerrainRuntime.Store.Harness (H (..), deltaFor, fillPlan, newH, runPlanned, smallSpec)
+import Test.TerrainRuntime.Store.Harness (H (..), newH, smallSpec)
 import qualified Test.TerrainRuntime.Store.Scenes as Scenes
 
 tile ∷ Integer → Integer → Integer → TileCoord
@@ -53,9 +52,10 @@ overlayOf ref = either (error . show) id (changesFromRuns (ChangeLimits maxBound
     exact = [(c, z, Exact cell) | (c, z, cell) ← D.retainedExactRuns ref]
     tagged = [(c, z, Tagged r) | (c, z, r) ← D.retainedReplacements ref]
 
--- | The tiles of the window: both sides of the region boundaries at x 15 and 16 and at level 32, around the cells the history edits.
+-- | The tiles of the window: both sides of the region boundaries at x 15 and 16 and at level 32, around the cells the history edits, and the
+-- columns of the alternating payloads and of the two exact cells that meet at level 32.
 window ∷ [TileCoord]
-window = [tile x y z | x ← [14 .. 17], y ← [1 .. 4], z ← [2 .. 6] <> [30 .. 34]]
+window = [tile x y z | x ← [14 .. 17], y ← [1 .. 4], z ← [2 .. 6] <> [30 .. 34]] <> [tile 3 3 z | z ← [2 .. 8]] <> [tile 4 4 z | z ← [29 .. 34]]
 
 -- | A history of final cells, a stage each, each stage a committed version: a pile that fills one cell beside its narrowed source across
 -- a region boundary, alternating payloads up one column, and two exact cells in another column on either side of the level where two
@@ -70,41 +70,32 @@ stages =
   , [(tile 4 4 32, stone)]
   ]
 
--- | The stores of a history, one for each stage: the file's versions, each a store a reader can pin, and the pure runs they were written from.
-versions ∷ H.Env → IO (StoreIdentity, Io, [(Scenes.Run, Store)])
-versions env = do
+-- | A history through the file: the pure runs of each stage, placed by the production planner, and the planner's own plans (the records, the
+-- header with its replacement flag and the revisions) written through the storage service one after another. The function is applied to each
+-- version as it is committed, with the next commit still to come, so what it returns was read while later versions did not yet exist and is
+-- held across them.
+versionsWith ∷ H.Env → (StoreIdentity → Io → Scenes.Run → Store → IO a) → IO (StoreIdentity, [(Scenes.Run, a)])
+versionsWith env look = do
   let ident = Scenes.identFor Scenes.yard
       h0 = newH smallSpec ident
   backing ← H.openBacking env ident (hCfg h0)
   let io = Io (H.envSvc env) backing ExplicitWork
-      -- the pure history: a run after every stage, each placed by the production planner and checked against the reference
       stage (run, done) entries = do
         let observed = [CellReplacement t (cellAt source (overlayOf (Scenes.runRef run)) t) final | (t, final) ← entries]
         placed ← either fail pure (Scenes.placeCells run observed)
         case placed of
           Scenes.Placed run' → pure (run', done <> [run'])
           other → fail ("a stage was not placed: " <> show other)
-  (_, runs) ← foldM stage (Scenes.newRun smallSpec Scenes.yard 64, []) stages
-  -- the records of each stage written as one delta over the one before
-  let commit (h, store, olds) run = do
-        let new = Map.fromList (D.retainedRecords (Scenes.runRef run))
-            writes = [(k, Just r) | (k, r) ← Map.toList new, Map.lookup k olds /= Just r] <> [(k, Nothing) | k ← Map.keys (Map.difference olds new)]
-        (h', store') ← foldM write (h, store) (chunks writes)
-        pure (h', store', new)
-      write (h, store) records = do
-        plan ← case fillPlan h (deltaFor (hStore h) True False 1 records) Ordinary of
-          Right (Planned p) → pure p
-          Right other → fail ("the records were not planned: " <> show other)
-          Left why → fail ("the records were not planned: " <> why)
+  (lastRun, runs) ← foldM stage (Scenes.newRun smallSpec Scenes.yard 64, []) stages
+  let plans = reverse (Scenes.runPlans lastRun)
+  length plans `shouldBe` length runs
+  let commit (store, seen) (run, plan) = do
         txn ← H.runTxn env backing store plan
         store' ← H.finishPublish txn
-        h' ← either fail (pure . fst) (runPlanned h (Planned plan))
-        pure (h', store')
-      chunks xs = case splitAt 64 xs of
-        ([], _) → []
-        (now, later) → now : chunks later
-  (_, stores) ← foldM (\(acc, ss) run → (\acc'@(_, s, _) → (acc', ss <> [s])) <$> commit acc run) ((h0, hStore h0, Map.empty), []) runs
-  pure (ident, io, zip runs stores)
+        seen' ← look ident io run store'
+        pure (store', seen <> [(run, seen')])
+  (_, seen) ← foldM commit (hStore h0, []) (zip runs plans)
+  pure (ident, seen)
 
 -- | The runs a floored gather reads over some ranges of a version.
 gatherRuns ∷ Io → Store → [(Column, Int64, Int64)] → IO [(Column, Int64, Int64, D.RunBody)]
@@ -143,36 +134,42 @@ spec = do
   runtimeSpec
   surfaceSpec
 
--- | The surface and the column of a version, read by windows over the exact runs, equal the pure query's: a solid above the source's top, a
--- solid in a source-air gap, restored cells and an empty column.
+-- | The columns a surface is read of: the pile beside its narrowed support, the alternating column, the two exact cells either side of the
+-- boundary between two regions vertically, an empty column and a column the history never touches.
+surfaceColumns ∷ [(Integer, Integer)]
+surfaceColumns = [(16, 2), (15, 2), (3, 3), (4, 4), (7, 7), (14, 1)]
+
+-- | The surface of a column of each version, read by windows over the exact runs as the service reads it, equals the pure query's.
 surfaceSpec ∷ Spec
-surfaceSpec = describe "a surface read over a store that holds exact runs" $
+surfaceSpec = describe "a surface read over a store that holds exact runs" $ do
+  it "goes on with a window only at the content revision its predecessor was read at, and starts over at any other" $ do
+    surfaceCursorAt (Revision 3) (Just (Revision 3, (8, 16))) `shouldBe` Just (8, 16)
+    surfaceCursorAt (Revision 4) (Just (Revision 3, (8, 16))) `shouldBe` Nothing
+    surfaceCursorAt (Revision 3) Nothing `shouldBe` Nothing
   it "finds the highest occupied cell of a column as the pure query does, for every committed version" $
     H.withEnv $ \env → do
-      (_, io, versionsHere) ← versions env
-      forM_ (zip [1 ∷ Int ..] versionsHere) $ \(n, (run, store)) → do
-        let changes = overlayOf (Scenes.runRef run)
-        forM_ [(16, 2), (15, 2), (3, 3), (4, 4), (7, 7), (14, 1)] $ \(x, y) → do
+      (_, seen) ← versionsWith env $ \_ io _ store →
+        forM surfaceColumns $ \(x, y) → do
           let column = either (error . show) id (mkColumn x y)
-          read' ← surfaceThrough io store column
+          (,) (x, y) <$> surfaceThrough io store column
+      forM_ (zip [1 ∷ Int ..] seen) $ \(n, (run, reads')) → do
+        let changes = overlayOf (Scenes.runRef run)
+        forM_ reads' $ \((x, y), read') → do
+          let column = either (error . show) id (mkColumn x y)
           (n, x, y, read') `shouldBe` (n, x, y, axisValue . Q.occupiedLevel <$> Q.highestOccupied source changes column)
 
 runtimeSpec ∷ Spec
 runtimeSpec = describe "a regional build over a store that holds exact runs" $
   it "copies the terrain and the knowledge the pure model answers, for every committed version, across the boundaries between regions" $
     H.withEnv $ \env → do
-      (ident, io, versionsHere) ← versions env
+      let denv = Scenes.envFor (Scenes.limitsWith 64) Scenes.yard
+          regions = [RegionCoord x 0 z | x ← [0, 1], z ← [0, 1]]
+      -- each version is copied as it is committed; the copies, completed, are held across every later commit and judged at the end
+      (ident, seen) ← versionsWith env (\_ io _ store → buildOver io store denv regions)
       let pal = siPalette ident
-          denv = Scenes.envFor (Scenes.limitsWith 64) Scenes.yard
-          runs = map fst versionsHere
-          stores = map snd versionsHere
-      length stores `shouldBe` length runs
-      -- every version, read through a build that pinned it, answers as the reference at that stage does
-      forM_ (zip3 [1 ∷ Int ..] runs stores) $ \(n, run, store) → do
+      forM_ (zip [1 ∷ Int ..] seen) $ \(n, (run, copies)) → do
         let ref = Scenes.runRef run
             changes = overlayOf ref
-            regions = [RegionCoord x 0 z | x ← [0, 1], z ← [0, 1]]
-        copies ← buildOver io store denv regions
         length copies `shouldBe` length regions
         forM_ copies $ \(region, copy) → do
           terrain ← maybe (fail ("stage " <> show n <> ": no terrain part")) pure (rcTerrain copy)
@@ -185,7 +182,7 @@ runtimeSpec = describe "a regional build over a store that holds exact runs" $
             (n, t, cellAt source mine t) `shouldBe` (n, t, cellAt source changes t)
             (n, t, D.regionKnowledgeAt rk t) `shouldBe` (n, t, either (const Nothing) Just (D.observedValue (D.queryCell denv (D.retainedProvider ref) t)))
       -- the versions differ: the last holds records the first does not
-      map (length . D.retainedRecords . Scenes.runRef) runs `shouldSatisfy` (\sizes → and (zipWith (<=) sizes (drop 1 sizes)) && take 1 sizes /= take 1 (reverse sizes))
+      map (length . D.retainedRecords . Scenes.runRef . fst) seen `shouldSatisfy` (\sizes → and (zipWith (<=) sizes (drop 1 sizes)) && take 1 sizes /= take 1 (reverse sizes))
   where
     buildOver io store denv regions = do
       (pinned, b) ← either (fail . show) pure (startBuild store denv regions)

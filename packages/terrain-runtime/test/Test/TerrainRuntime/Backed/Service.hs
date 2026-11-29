@@ -216,19 +216,22 @@ spec = describe "The backed terrain service" $ do
       other → expectationFailure ("expected the edit bank refused one byte short, got " <> either show (const "acceptance") other)
     withService (config need) (\_ → pure ())
 
-  -- A column query, or a surface's window, of at most the range limit keeps at most what that many
-  -- levels can hold (a run for each level: runs of different tags alternate), inside the reader's pin
-  -- credit (112 pages of 4,288 bytes, 480,256): what it keeps must leave the 43 pages one read step needs (two landings,
-  -- each the path to a leaf, at most 8 pages, and the extreme paths of the neighbouring subtrees either side, at most 7 each; the
-  -- root is shared). At 12,326 levels it keeps 12,326 x 24 + 48 = 295,872 and leaves 184,384, 43 pages exactly; at 12,327 it
-  -- would keep 295,896 where at most 480,256 - 43 x 4,288 = 295,872 may be kept. The default 8,192 levels keep 196,656 and
-  -- leave 283,600.
+  -- A column query keeps at most what its levels can hold (a run for each level: runs of different values alternate), and a surface's
+  -- window one run more, the nearest run below it, inside the reader's pin credit (112 pages of 4,288 bytes, 480,256): what it keeps
+  -- must leave the 43 pages one read step needs (two landings, each the path to a leaf, at most 8 pages, and the extreme paths of the
+  -- neighbouring subtrees either side, at most 7 each; the root is shared). At 12,325 levels a surface keeps (12,325 + 1) x 24 + 48 =
+  -- 295,872 and leaves 184,384, 43 pages exactly; at 12,326 it would keep 295,896 where at most 480,256 - 43 x 4,288 = 295,872 may be
+  -- kept. The default 8,192 levels keep 196,680 and leave 283,576.
   it "refuses at construction query limits under which a read keeps more runs than its pin credit holds beside one read step's pages, and accepts the largest that leaves them" $ do
     let config n = defaultConfig {configQueryLimits = defaultQueryLimits {limitRangeLevels = n}}
-    try (withService (config 12327) (\_ → pure ())) >>= \case
+        -- the pages a floored surface read of n levels leaves for its reader, from the credit, the runs it keeps and the page's cost
+        pagesLeft n = (fromIntegral A.readerPinnedCacheBytes - ((n + 1) * 24 + 48)) `div` (4288 ∷ Integer)
+    try (withService (config 12326) (\_ → pure ())) >>= \case
       Left (ConfigQueryKeep kept allowed) → (kept, allowed) `shouldBe` (295896, 295872)
       other → expectationFailure ("expected the query limits refused, got " <> either show (const "acceptance") other)
-    withService (config 12326) (\_ → pure ())
+    withService (config 12325) (\_ → pure ())
+    -- the accepted limit leaves the one read step its 43 pages and the next would leave 42
+    (pagesLeft 12325, pagesLeft 12326) `shouldBe` (43, 42)
     -- the public default is accepted whole, and its widest read still returns a complete answer
     withService defaultConfig (\_ → pure ())
     -- a range limit whose byte figure wraps a fixed-width product, and the largest representable one, are refused by their true size

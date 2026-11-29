@@ -459,7 +459,7 @@ storeWindow s = windowTrust (rootTrust (sRoots s)) (emptyWindow (sIdent s) (rVer
 -- window cannot supply is 'Unavailable', never absent. A window of another store or
 -- version is refused, never read.
 providerAt ∷ Store → Window → Either WindowRefusal Provider
-providerAt s win = maybe (Right (providerFor (below s win) (committedRoot s))) Left (windowRefusal (sIdent s) (rVersion (sRoots s)) win)
+providerAt s win = maybe (Right (providerFor (below s win) (rHeader (sRoots s)) (committedRoot s))) Left (windowRefusal (sIdent s) (rVersion (sRoots s)) win)
 
 -- | Why a committed-store lookup of a missing record cannot say what to fetch: the window is not this store's, or the key is
 data MissingRefusal = MissingWindow !WindowRefusal
@@ -468,7 +468,7 @@ data MissingRefusal = MissingWindow !WindowRefusal
 -- | Why a record is unavailable: the page to fetch, or an integrity failure.
 missingAt ∷ Store → Window → RecordKey → Either MissingRefusal (Either IntegrityWhy (Maybe PageNo))
 missingAt s win key =
-  maybe (Right (missingPage (below s win) (committedRoot s) key)) (Left . MissingWindow) (windowRefusal (sIdent s) (rVersion (sRoots s)) win)
+  maybe (Right (missingPage (below s win) (rHeader (sRoots s)) (committedRoot s) key)) (Left . MissingWindow) (windowRefusal (sIdent s) (rVersion (sRoots s)) win)
 
 -- | Plan the removal of one whole cell with its minimum connection obligation, as
 -- one candidate. Removing air or an already removed cell is 'NoWork'.
@@ -556,7 +556,7 @@ readPhase ∷ Store → Window → (Fingerprint, Window, Provider)
 readPhase s win0 =
   let fp = fingerprintOf (sIdent s) (sRoots s) (pinnedRoots s)
       win = windowFactsFor fp win0
-   in (fp, win, providerFacts (below s win) (committedRoot s))
+   in (fp, win, providerFacts (below s win) (rHeader (sRoots s)) (committedRoot s))
 
 -- | How many of the records a read phase resolved the window does not carry as facts yet.
 newReadFacts ∷ Window → ReadSet → Int
@@ -636,7 +636,7 @@ withWindow ∷ Store → Window → (Provider → Planned) → Planned
 withWindow s win f = case windowRefusal (sIdent s) (rVersion (sRoots s)) win of
   Just WindowOfAnotherStore → Refused (Stale ForeignWindow)
   Just (WindowOfAnotherVersion a b) → Refused (Stale (StaleWindow a b))
-  Nothing → f (providerFor (below s win) (committedRoot s))
+  Nothing → f (providerFor (below s win) (rHeader (sRoots s)) (committedRoot s))
 
 refusalOf ∷ Refusal → PlanRefusal
 refusalOf = refusalToPlan
@@ -874,7 +874,7 @@ acquireReader s
   | Map.size (sReaders s) >= maxReaders = Left (TooManyReaders maxReaders)
   | otherwise =
       let r = sRoots s
-          pins = Pins (rVersion r) (rRuns r) (rLinks r) (rTodo r) (rRootCrcs r) (rHw r)
+          pins = Pins (rVersion r) (rRuns r) (rLinks r) (rTodo r) (rRootCrcs r) (rHw r) (rHeader r)
           n = sNextReader s
        in Right (ReaderToken (sIdent s) n (rVersion r), s {sReaders = Map.insert n pins (sReaders s), sNextReader = n + 1})
 
@@ -942,16 +942,16 @@ withPins s tok win f = case pinsOf s tok of
 
 -- | The pinned record for a key.
 readerLookup ∷ Store → ReaderToken → Window → RecordKey → ReadOutcome (Maybe Record)
-readerLookup s tok win key = withPins s tok win (\p → lookupRecord (pinView p win) (rootsOfPins p) key)
+readerLookup s tok win key = withPins s tok win (\p → lookupRecord (pinView p win) (pinHeader p) (rootsOfPins p) key)
 
 -- | The pinned replacement run of a column at or below a level: its two ends and what it does to its levels.
 readerFloorRun ∷ Store → ReaderToken → Window → Column → Int64 → ReadOutcome (Maybe (Int64, Int64, RunValue))
-readerFloorRun s tok win col z = withPins s tok win (\p → floorRun (pinView p win) (rootsOfPins p) col z)
+readerFloorRun s tok win col z = withPins s tok win (\p → floorRun (pinView p win) (pinHeader p) (rootsOfPins p) col z)
 
 -- | A bounded ordered read of one record tree from a start (a key, or strictly after
 -- one): at most 'maxRangeRecords' records, each costing one bounded successor lookup.
 readerRange ∷ Store → ReaderToken → Window → TreeId → RangeStart → Int → ReadOutcome [(RecordKey, Record)]
-readerRange s tok win tree start limit = withPins s tok win (\p → rangeRecords (pinView p win) (rootsOfPins p) tree start (min limit maxRangeRecords))
+readerRange s tok win tree start limit = withPins s tok win (\p → rangeRecords (pinView p win) (pinHeader p) (rootsOfPins p) tree start (min limit maxRangeRecords))
 
 -- | The most records one ranged read returns.
 maxRangeRecords ∷ Int
@@ -965,13 +965,13 @@ data PinRefusal = PinStale | PinWindow !WindowRefusal
 readerProviderFor ∷ Store → ReaderToken → Window → Either PinRefusal Provider
 readerProviderFor s tok win = do
   p ← either (const (Left PinStale)) Right (pinsOf s tok)
-  maybe (Right (providerFor (pinView p win) (rootsOfPins p))) (Left . PinWindow) (windowRefusal (sIdent s) (pinVersion p) win)
+  maybe (Right (providerFor (pinView p win) (pinHeader p) (rootsOfPins p))) (Left . PinWindow) (windowRefusal (sIdent s) (pinVersion p) win)
 
 -- | Why a pinned record is unavailable: the page to fetch, or an integrity failure.
 readerMissing ∷ Store → ReaderToken → Window → RecordKey → Either PinRefusal (Either IntegrityWhy (Maybe PageNo))
 readerMissing s tok win key = do
   p ← either (const (Left PinStale)) Right (pinsOf s tok)
-  maybe (Right (missingPage (pinView p win) (rootsOfPins p) key)) (Left . PinWindow) (windowRefusal (sIdent s) (pinVersion p) win)
+  maybe (Right (missingPage (pinView p win) (pinHeader p) (rootsOfPins p) key)) (Left . PinWindow) (windowRefusal (sIdent s) (pinVersion p) win)
 
 -- ---------------------------------------------------------------------------
 -- Growth

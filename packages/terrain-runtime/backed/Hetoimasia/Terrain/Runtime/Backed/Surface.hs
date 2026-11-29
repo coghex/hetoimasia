@@ -11,6 +11,7 @@ module Hetoimasia.Terrain.Runtime.Backed.Surface
   , surfaceProbeTop
   , surfaceStepDown
   , surfaceKnown
+  , surfaceCursorAt
   , changesOfGathered
   ) where
 
@@ -21,6 +22,7 @@ import Hetoimasia.Terrain.Cell (Column, mkZRange)
 import Hetoimasia.Terrain.Changes (ChangeLimits (..), Changes, changesFromRuns, emptyChanges)
 import Hetoimasia.Terrain.Coordinate (axisValue)
 import Hetoimasia.Terrain.Discovery (RunBody (..), bodyRetained)
+import Hetoimasia.Terrain.Residency (Revision)
 import qualified Hetoimasia.Terrain.Query as Q
 import Hetoimasia.Terrain.Runtime.Backed.Gather (GatherRun)
 import Hetoimasia.Terrain.Source (Source)
@@ -63,6 +65,14 @@ surfaceKnown ∷ Source → Column → Int64 → [GatherRun] → [GatherRun]
 surfaceKnown source column hi runs = case Q.highestOccupied source emptyChanges column of
   Just top | t ← axisValue (Q.occupiedLevel top) + 1, hi < t → (column, hi, t, BodyAir) : runs
   _ → runs
+
+-- | The window a surface read goes on with, from the one its predecessor made and the content revision that predecessor was read at: the window
+-- is read now only at that same revision. At another (a version committed between two windows, which can place a solid above the saved
+-- window) the read starts over from its first read.
+surfaceCursorAt ∷ Revision → Maybe (Revision, (Int64, Int64)) → Maybe (Int64, Int64)
+surfaceCursorAt revision = \case
+  Just (made, window) | made == revision → Just window
+  _ → Nothing
 
 -- | The runs a gather read, air, a corner mask or an exact cell, as the pure terrain model's changes. A run that only names a void changes
 -- no cell and is left out.

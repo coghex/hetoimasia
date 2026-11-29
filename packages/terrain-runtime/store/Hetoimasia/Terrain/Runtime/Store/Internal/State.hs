@@ -262,10 +262,11 @@ txnRamLimit = 4 * 1024 * 1024
 maxReaders ∷ Int
 maxReaders = 16
 
--- | The accounted bytes of one reader pin record: the pinned roots, their checksum list and the used space. MEASURED at 369 bytes, held to 512
--- (the 256 reasoned before counted the fields, not the list cells and boxes).
+-- | The accounted bytes of one reader pin record: the pinned roots, their checksum list, the used space and the discovery header of the pinned
+-- version, which a reader checks the records it reads against. MEASURED at 553 bytes, held to 640 (the 256 reasoned before counted the fields,
+-- not the list cells and boxes).
 readerRecordBytes ∷ Int
-readerRecordBytes = 512
+readerRecordBytes = 640
 
 -- | What one cell of a list of page numbers retains: the cons cell and the boxed number. MEASURED (the suite's @Memory@ regression
 -- forces a list and reads the live heap: 40 bytes, held to 48), not reasoned from the 8 bytes of the number.
@@ -758,5 +759,7 @@ data Pins = Pins
   , pinCrcs ∷ [(TreeId, Word32)]
   , pinHw ∷ !Word64
   -- ^ The used page space of the pinned version: no pinned tree reaches a page at or past it.
+  , pinHeader ∷ !Header
+  -- ^ The discovery header of the pinned version: what its records are checked against when a reader reads them.
   }
   deriving stock (Eq, Show)

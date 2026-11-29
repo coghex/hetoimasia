@@ -450,7 +450,10 @@ changesFromRuns limits runs
   | otherwise = Right changes
   where
     changes = foldl' (\acc (column, ZRange lo hi, run) → assignRange column lo hi (const (Set (canonical run))) acc) emptyChanges runs
+    -- a mask of zero limits every corner away, and an exact cell with none is no solid: both are air, as an edit retains them
     canonical (Tagged (ReplaceMask m)) | cornerMaskValue m == 0 = Tagged ReplaceAir
+    canonical (Exact Air) = Tagged ReplaceAir
+    canonical (Exact (CornerSolid _ m)) | cornerMaskValue m == 0 = Tagged ReplaceAir
     canonical run = run
 
 -- | Why two overlays were not merged.

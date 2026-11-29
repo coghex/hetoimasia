@@ -8,21 +8,26 @@
 module Test.TerrainRuntime.Store.Placement (spec) where
 
 import Control.Monad (foldM, forM_)
+import Data.Word (Word64)
 import Hetoimasia.Terrain.Cell (Cell (..), Column, mkColumn, mkMaterialId, mkZRange)
-import Hetoimasia.Terrain.Changes (CellReplacement (..), ChangeLimits (..), Changes, ReplaceOutcome (..), changesFromRuns, emptyChanges, narrowedCell, replaceCells)
+import Hetoimasia.Terrain.Residency (Revision (..))
+import Hetoimasia.Terrain.Changes (CellReplacement (..), ChangeLimits (..), ChangeRun (..), Changes, ReplaceOutcome (..), changesFromRuns, emptyChanges, narrowedCell, replaceCells)
 import Hetoimasia.Terrain.Coordinate (TileCoord, tileCoord)
 import Hetoimasia.Terrain.Discovery
 import Hetoimasia.Terrain.Query (cellAt)
-import Hetoimasia.Terrain.Runtime.Store.Internal.Format (maxLevel, maxTxnPages, probeBytes, worstUpdatePages)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Format (PageNo (..), TreeId (..), StoreIdentity (..), maxLevel, maxTxnPages, probeBytes, worstUpdatePages)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Model
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan (Bounds (..), CapacityWhy (..), Measure (..), PlanRefusal (..), Plan (..), Planned (..), ramTotal, standardBounds)
-import Hetoimasia.Terrain.Runtime.Store.Internal.State (bookkeepingReserve, cfgUsablePages, maxEditReads, maxEditWrites, maxWindowBytes, txnRamLimit, windowPageBytes)
+import Hetoimasia.Terrain.Runtime.Store.Internal.State (Roots (..), bookkeepingReserve, cfgUsablePages, maxClaimPages, maxEditReads, maxEditWrites, maxRetiredPages, maxWindowBytes, reservePages, txnRamLimit, windowPageBytes)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Tree (Window, windowInsert)
 import Hetoimasia.Terrain.Shape (CornerMask, mkCornerMask, mkShapeId)
 import Hetoimasia.Terrain.Source (Source, defaultSourceLimits, mkSource)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Plan (Delta (..))
+import Hetoimasia.Terrain.Runtime.Store.Internal.Records (decodeKey)
+import qualified Hetoimasia.Terrain.Runtime.Store.Internal.Plan as Plan
 import Test.Hspec
 import Test.TerrainRuntime.Store.Harness
-import Test.TerrainRuntime.Store.Reference (diskRead)
+import Test.TerrainRuntime.Store.Reference (RefBody (..), RefPage (..), diskRead, parsePage)
 import Test.TerrainRuntime.Store.Scenes
 
 must ∷ Either String a → IO a
@@ -90,6 +95,7 @@ through h tok f = either (const (Left "stale reader")) go (readerWindow (hStore 
 spec ∷ Spec
 spec = do
   pairSpec
+  integritySpec
   boundsSpec
 
 pairSpec ∷ Spec
@@ -134,6 +140,17 @@ pairSpec = describe "certified replacements through the page-resident store" $ d
     forM_ levels $ \z → cellAt yardSource changes (tile 16 2 z) `shouldBe` cellAtLevel z
     -- one run for every level that differs from its neighbour: nothing coalesced that carries another cell
     length [() | (KeyRun c _, r) ← either (const []) id (allRecords (runH run)), c == columnOf 16 2, Just _ ← [recordRun r]] `shouldSatisfy` (>= 6)
+  it "keeps two adjacent partial fills of one known void as two runs, and reloads them" $ do
+    -- each retains the void it fills, so each covers one level: the model keeps them apart and so must the pages, with pending discovery
+    run1 ← placed yardRun [entry yardSource emptyChanges (tile 3 3 4) (stoneCorner 7)]
+    changes1 ← must (storeChanges run1)
+    run2 ← placed run1 [entry yardSource changes1 (tile 3 3 5) (stoneCorner 7)]
+    changes2 ← must (storeChanges run2)
+    cellsIn yardSource changes2 [tile 3 3 4, tile 3 3 5] `shouldBe` [stoneCorner 7, stoneCorner 7]
+    pendingObligations (retainedHeader (runRef run2)) `shouldSatisfy` (> 0)
+    must (compareRecords (retainedRecords (runRef run2)) (runH run2))
+    (run3, _) ← must (drain run2)
+    must (compareKnowledge run3 [tile 3 3 4, tile 3 3 5, tile 3 3 6])
   it "refuses the same exchange at the sole doorway with both cells, the root and the pending work as they were" $ do
     let roomsScene = rooms [3]
         roomsSource = sourceOf roomsScene
@@ -175,6 +192,17 @@ pairSpec = describe "certified replacements through the page-resident store" $ d
     columnOf ∷ Integer → Integer → Column
     columnOf x y = either (error . show) id (mkColumn x y)
 
+-- | The overlay a reference's runs make: exact cells and tagged runs together.
+overlayOfRef ∷ Retained → Changes
+overlayOfRef ref = either (error . show) id (changesFromRuns (ChangeLimits maxBound) (exact <> tagged))
+  where
+    exact = [(c, z, Exact cell) | (c, z, cell) ← retainedExactRuns ref]
+    tagged = [(c, z, Tagged r) | (c, z, r) ← retainedReplacements ref]
+
+-- | The retired pages the committed roots hold.
+storeRetired ∷ Run → Word64
+storeRetired = rRetiredPages . storeRoots . hStore . runH
+
 -- | The bounds of the joint edit, derived from the one figure every explicit edit counts from, and the ceilings they must rest under.
 boundsSpec ∷ Spec
 boundsSpec = describe "the joint edit's bounds, counted from the one explicit-edit figure" $ do
@@ -197,6 +225,43 @@ boundsSpec = describe "the joint edit's bounds, counted from the one explicit-ed
     (windowNeed <= maxWindowBytes, maxWindowBytes - 64 * 1024 < windowNeed) `shouldBe` (True, True)
     -- the RAM of the minimum explicit edit, the certificate's buffers among its scratch, holds, and the step below it fails
     (minimumRemovalRam <= txnRamLimit, txnRamLimit - 64 * 1024 < minimumRemovalRam) `shouldBe` (True, True)
+  it "refuses with the typed disk-allowance and retirement-backlog results, each leaving the committed root, the pending work and a pinned reader's answers as they were" $ do
+    let entriesAt run z = let changes = overlayOfRef (runRef run) in [entry (sourceOf yard) changes (tile 15 2 z) (stoneCorner 7), entry (sourceOf yard) changes (tile 16 2 (z + 1)) stone]
+        -- a pair that fills the cell above a new support, one level up from the last
+        first = \run → entriesAt run 3
+        second = \run → [entry (sourceOf yard) (overlayOfRef (runRef run)) (tile 3 3 4) stone]
+        column = either (error . show) id (mkColumn 16 2)
+        answersOf run = do
+          (tok, store) ← must (either (Left . show) Right (acquireReader (hStore (runH run))))
+          let h = (runH run) {hStore = store}
+          pure (through h tok (\win → readerFloorRun store tok win column 4), (storeVersion store, storeHeader store))
+        refusedWith expected run entries = do
+          pinnedBefore ← answersOf run
+          outcome ← must (placeUnplanned (runH run) (\win → planReplacementWith standardBounds (runEnv run) (hStore (runH run)) win entries))
+          outcome `shouldSatisfy` expected
+          -- nothing was claimed and nothing changed: the root, the pending work and what a reader of the version reads
+          pinnedAfter ← answersOf run
+          pinnedAfter `shouldBe` pinnedBefore
+          pendingObligations (storeHeader (hStore (runH run))) `shouldSatisfy` (> 0)
+        isDiskFull = \case PlacedBy (Refused (Capacity (DiskFull {}))) → True; _ → False
+        isBacklog = \case PlacedBy (Refused (Capacity (RetirementBacklog {}))) → True; _ → False
+    -- an allowance that holds the supported minimum edit and no more: the first pair fits, the claim of the next does not
+    let need = toInteger reservePages + toInteger maxClaimPages + 1
+        tight = specOf (64 * 1024 * 1024) (Just (64 * 1024 * 1024 - need * 4096))
+        r0 = newRun tight yard 64
+    run1 ← placed r0 (first r0)
+    refusedWith isDiskFull run1 (second run1)
+    -- a pinned version that holds retired pages past the bound waits for a release and a reclamation: the version is the same, the answers too
+    let roomy = specOf (1024 * 1024 * 1024) Nothing
+        q0 = newRun roomy yard 64
+    (_, pinnedStore) ← must (either (Left . show) Right (acquireReader (hStore (runH q0))))
+    q1 ← placed q0 {runH = (runH q0) {hStore = pinnedStore}} (first q0)
+    q2 ← placed q1 (second q1)
+    storeRetired q2 `shouldSatisfy` (> 0)
+    let forged = modifyRoots (\r → r {rRetiredPages = toInteger' maxRetiredPages, rHw = rHw r + (toInteger' maxRetiredPages - rRetiredPages r)})
+        toInteger' = fromIntegral
+        q3 = q2 {runH = (runH q2) {hStore = forged (hStore (runH q2))}}
+    refusedWith isBacklog q3 [entry (sourceOf yard) (overlayOfRef (runRef q3)) (tile 3 3 5) stone]
   it "completes the pair under a RAM bound forced to its own charge and is refused one byte below it, with the store as it was" $ do
     let run = newRun smallSpec yard 64
         source = sourceOf yard
@@ -212,3 +277,65 @@ boundsSpec = describe "the joint edit's bounds, counted from the one explicit-ed
       PlacedBy (Planned _) → pure ()
       other → expectationFailure ("not planned at the ceiling: " <> show other)
     must (plan standardBounds {bdRamBytes = ceiling' - 1}) `shouldReturn` PlacedBy (Refused (Capacity (TxnRamExceeded ceiling')))
+
+-- | What the pages answer when a record or a boundary between leaves breaks the rules of the history that holds it: an integrity result at the read
+-- that meets it, never a cell, a void or the pristine source.
+integritySpec ∷ Spec
+integritySpec = describe "records that break the rules of their history" $ do
+  let ident = identFor yard
+      col = either (error . show) id (mkColumn 3 3)
+      stoneRun hi = RecRunWith hi (RunValue (BodyExact stone) Nothing)
+      born n = BornNode (Revision n) (tile 1 2 3)
+      commitWith replaced h writes = do
+        let hdr = storeHeader (hStore h)
+            Authority a (Revision c) k (Revision st) = hAuthority hdr
+            next = hdr {hAuthority = Authority a (Revision (c + 1)) k (Revision (st + 1)), hReplaced = replaced}
+            delta = Delta (hAuthority hdr) next True False 1 writes
+        plan ← must (fillPlan h delta Plan.Ordinary >>= \case Plan.Planned p → Right p; other → Left ("not planned: " <> show other))
+        must (commitPlan h plan)
+      readTree h f = do
+        (tok, s) ← must (either (Left . show) Right (acquireReader (hStore h)))
+        let h' = h {hStore = s}
+        pure (through h' tok (f s tok))
+      refusedRead r = either (const True) (const False) r
+  it "reads no replacement-only record before the header records a replacement" $ do
+    h ← commitWith False (newH smallSpec ident) [(KeyRun col 5, Just (stoneRun 6))]
+    readTree h (\s tok w → readerFloorRun s tok w col 5) >>= (`shouldSatisfy` refusedRead)
+    h2 ← commitWith True (newH smallSpec ident) [(KeyRun col 5, Just (stoneRun 6))]
+    readTree h2 (\s tok w → readerFloorRun s tok w col 5) >>= (`shouldSatisfy` either (const False) (const True))
+  it "reads no void born after the version that holds it: in a run's origin, a link's key or a child's value" $ do
+    -- the first version holds content revision 1: a void born at 2 is born later than it
+    let future = born 2
+        past = born 1
+        withBorn v = RecRunWith 6 (RunValue (BodyExact stone) (Just v))
+    forM_ [(KeyRun col 5, Just (withBorn future)), (KeyLink future, Just (RecRoot (Root 1 True))), (KeyLink (RunNode col 0), Just (RecChild future))] $ \(k, r) → do
+      h ← commitWith True (newH smallSpec ident) [(k, r)]
+      readTree h (\s tok w → readerRange s tok w (treeOfKeyFor k) (Plan.RangeFrom k) 4) >>= (`shouldSatisfy` refusedRead)
+      readTree h (\s tok w → readerLookup s tok w k) >>= (`shouldSatisfy` refusedRead)
+    -- a void born in the version's own revision or before it is read
+    forM_ [(KeyRun col 5, Just (withBorn past)), (KeyLink past, Just (RecRoot (Root 1 True)))] $ \(k, r) → do
+      h ← commitWith True (newH smallSpec ident) [(k, r)]
+      readTree h (\s tok w → readerLookup s tok w k) >>= (`shouldSatisfy` either (const False) (const True))
+  it "refuses runs that overlap across a boundary between two leaves, at the floor read and the range read that meet them" $ do
+    -- two hundred plain runs in one column fill two leaves; the last run of the first leaf then reaches past the first run of the second
+    let runLo i = 10 * i ∷ Integer
+        fillers = [(KeyRun col (fromInteger (runLo i)), Just (RecRun (fromInteger (runLo i) + 5))) | i ← [0 .. 199]]
+        chunks xs = case splitAt 60 xs of ([], _) → []; (now, later) → now : chunks later
+    h1 ← foldM (commitWith True) (newH smallSpec ident) (chunks fillers)
+    root ← maybe (fail "no runs tree") (\(PageNo p) → pure p) (committedRoot (hStore h1) TreeRuns)
+    page ← maybe (fail "no root page") pure (diskRead (hDisk h1) (PageNo root)) >>= \bs → must (parsePage 1 (siSource (hIdent h1)) bs)
+    sepLo ← case rpBody page of
+      RefInner ((_, _, _) : (k, _, _) : _) → case decodeKey TreeRuns k of
+        Just (KeyRun _ lo) → pure lo
+        _ → fail "the separator is not a run key"
+      _ → fail "the runs tree has no second leaf"
+    -- a sound tree reads sound: the floor read at the start of the second leaf and the range across the boundary
+    readTree h1 (\s tok w → readerFloorRun s tok w col sepLo) >>= (`shouldSatisfy` either (const False) (const True))
+    readTree h1 (\s tok w → readerRange s tok w TreeRuns (Plan.RangeFloor (KeyRun col (sepLo - 1))) 4) >>= (`shouldSatisfy` either (const False) (const True))
+    -- the run before the boundary is rewritten to cover the first run after it
+    h2 ← commitWith True h1 [(KeyRun col (sepLo - 10), Just (stoneRun (sepLo + 3)))]
+    readTree h2 (\s tok w → readerFloorRun s tok w col (sepLo + 1)) >>= (`shouldSatisfy` refusedRead)
+    readTree h2 (\s tok w → readerRange s tok w TreeRuns (Plan.RangeFloor (KeyRun col (sepLo - 1))) 4) >>= (`shouldSatisfy` refusedRead)
+    readTree h2 (\s tok w → readerRange s tok w TreeRuns (Plan.RangeFrom (KeyRun col sepLo)) 4) >>= (`shouldSatisfy` refusedRead)
+  where
+    treeOfKeyFor = \case KeyRun _ _ → TreeRuns; KeyLink _ → TreeLinks; KeyTodo _ → TreeTodo

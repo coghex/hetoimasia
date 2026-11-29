@@ -86,7 +86,7 @@ import Data.Word (Word16, Word32, Word64, Word8)
 import Hetoimasia.Terrain.Cell (Cell (..), Column (..), mkColumn)
 import Hetoimasia.Terrain.Connectivity (Axis (..), keyOrigin, keyParameters, mkComponentKey)
 import Hetoimasia.Terrain.Coordinate (AxisCoord, TileCoord (..), axisFromInteger, axisValue, tileCoord)
-import Hetoimasia.Terrain.Discovery (Node (..), Record (..), RecordKey (..), Root (..), RunBody (..), RunValue (..), Todo (..), edgeCount, runRecord)
+import Hetoimasia.Terrain.Discovery (Node (..), Record (..), RecordKey (..), Root (..), RunBody (..), RunValue (..), Todo (..), edgeCount, runRecord, validRun)
 import Hetoimasia.Terrain.Palette (Palette, mkPackedBits, packCell, packedBits, unpackCell)
 import Hetoimasia.Terrain.Residency (Revision (..))
 import Hetoimasia.Terrain.Shape (cornerMaskValue, mkCornerMask)
@@ -267,7 +267,9 @@ decodeValue palette (KeyRun _ lo) bs
           | tag == runSourceTag → Just (BodySource, BS.drop 9 bs)
         _ → Nothing
       origin ← if BS.null rest then Just Nothing else Just <$> getNode rest
-      Just (runRecord hi (RunValue body origin))
+      -- a run a record can hold: a mask is nonzero, an exact cell a solid; a run that names a node covers one level unless it is air, and a run that
+      -- only names a node does name one
+      if validRun lo hi (RunValue body origin) then Just (runRecord hi (RunValue body origin)) else Nothing
 decodeValue _ (KeyLink node) bs = case BS.uncons bs of
   Just (0, rest)
     | BS.length rest == 9

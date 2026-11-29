@@ -69,7 +69,7 @@ import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BC
 import Data.Word (Word32, Word64, Word8)
-import Hetoimasia.Terrain.Discovery (RecordKey (..), recordRun)
+import Hetoimasia.Terrain.Discovery (RecordKey (..), recordRun, touchingRunsJoin)
 import Hetoimasia.Terrain.Palette (Palette)
 import Hetoimasia.Terrain.Residency (ArenaId (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Crc32c (crc32c)
@@ -382,13 +382,12 @@ validateBody palette tree total (Page _ _ _ body) = case body of
       va' ← maybe (Left MalformedValue) Right (decodeValue palette ka' va)
       vb' ← maybe (Left MalformedValue) Right (decodeValue palette kb' vb)
       case (ka', kb') of
-        (KeyRun ca _, KeyRun cb lo2)
+        (KeyRun ca lo1, KeyRun cb lo2)
           | ca == cb
-          , Just (hi, pa) ← runPayload va'
-          , Just (_, pb) ← runPayload vb' →
-              if lo2 < hi || (lo2 == hi && pa == pb) then Left KeyOrder else Right ()
+          , Just (hi, ra) ← recordRun va'
+          , Just (_, rb) ← recordRun vb' →
+              if lo2 < hi || (lo2 == hi && touchingRunsJoin True ca lo1 ra lo2 rb) then Left KeyOrder else Right ()
         _ → Right ()
-    runPayload = recordRun
     -- Free extents are disjoint and coalesced: a gap separates neighbours.
     freeOk (ka, va) (kb, _) = case (decodeFree total ka va, BS.length kb == 8) of
       (Just (s, l), True) | getBe64 kb 0 <= s + l → Left KeyOrder

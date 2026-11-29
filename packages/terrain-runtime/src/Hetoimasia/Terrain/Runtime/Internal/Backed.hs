@@ -673,8 +673,8 @@ keptRunsBytes ∷ Int → Int → Int
 keptRunsBytes cap columns = cap * replacementRunBytes + columns * changeColumnBytes
 
 -- | The query limits leave every read kind the pages one read step needs beside what it keeps: the
--- worst kind (a column query, or a surface's window, over the range limit: 'rangeKeep' of it) is
--- refused at construction otherwise.
+-- worst kind (a column query, or a surface's window, over the range limit: 'rangeKeep' of it, and for a surface the nearest run below
+-- the window, one run more) is refused at construction otherwise.
 queryKeepChecked ∷ Config → Either ConfigError ()
 queryKeepChecked config
   | kept > allowed = Left (ConfigQueryKeep kept allowed)
@@ -682,7 +682,7 @@ queryKeepChecked config
   where
     -- in 'Integer': the public range limit is never multiplied in a fixed width, and the load's
     -- unbounded cap is not this check's
-    kept = max 0 (toInteger (Q.limitRangeLevels (configQueryLimits config))) * toInteger replacementRunBytes + toInteger changeColumnBytes
+    kept = (max 0 (toInteger (Q.limitRangeLevels (configQueryLimits config))) + 1) * toInteger replacementRunBytes + toInteger changeColumnBytes
     allowed = toInteger A.readerPinnedCacheBytes - toInteger readStepPages * toInteger windowPageBytes
 
 -- | One step of a pinned read. When it ends, its pin and credit are released in the transaction

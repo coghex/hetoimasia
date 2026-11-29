@@ -319,7 +319,7 @@ storeRecords h = concat <$> mapM one [(TreeRuns, minRun), (TreeLinks, minLink), 
          in if length rs < 256 then Right acc' else loop w tree (RangeAfter lastKey) acc'
     minRun = KeyRun (columnAt (-(2 ^ (62 ∷ Int))) (-(2 ^ (62 ∷ Int)))) minBound
     minLink = KeyLink (srcNode (-(2 ^ (62 ∷ Int))) (-(2 ^ (62 ∷ Int))) (-(2 ^ (62 ∷ Int))))
-    rangeRecordsAt st w tree start = rangeRecords w (committedRoot st) tree start 256
+    rangeRecordsAt st w tree start = rangeRecords w (storeHeader st) (committedRoot st) tree start 256
 
 allRecords ∷ H → Either String [(RecordKey, Record)]
 allRecords = storeRecords

@@ -1355,9 +1355,9 @@ data St = St
     -- page it probed took the write. Written by the owner when the probe ends; read (and only while the
     -- basis still holds) when the retry is prepared again; deleted when the retry finishes.
     stateWriteProbed ∷ !(Map RequestId (CreatorBasis, Bool))
-  , -- | A surface read's window, @[lo, hi)@, once the levels it had read held no occupied cell (the
-    -- next read is the window below). Written and deleted by the owner's staging of the read.
-    stateSurfaceWindow ∷ !(Map RequestId (Int64, Int64))
+  , -- | A surface read's window, @[lo, hi)@, with the content revision its predecessor was read at, once the levels it had read held no
+    -- occupied cell (the next read is the window below, and starts over at another revision). Written and deleted by the owner's staging of the read.
+    stateSurfaceWindow ∷ !(Map RequestId (Revision, (Int64, Int64)))
   , -- | The fault epoch: moved by every failure a pause adds to its record ('faultGeneration').
     -- Written by the owner only; never reset.
     stateFaultEpoch ∷ !Word64

@@ -36,7 +36,7 @@ import Data.Int (Int64)
 import Data.List (sortOn)
 import qualified Data.Map.Strict as Map
 import Data.IORef (newIORef, readIORef, writeIORef)
-import Data.Maybe (catMaybes, fromMaybe, isJust, listToMaybe)
+import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing, listToMaybe)
 import qualified Data.Sequence as Seq
 import qualified Data.Set as Set
 import Data.Text (Text)
@@ -56,7 +56,7 @@ import Hetoimasia.Terrain.Resident (Resident, discardRegion, emptyResident)
 import Hetoimasia.Terrain.Runtime.Backed.Backend (Handling (..))
 import Hetoimasia.Terrain.Runtime.Backed.Txn (Done (..), runDraining, runTicket)
 import Hetoimasia.Terrain.Runtime.Backed.Gather (GatherRun, gatherDraining)
-import Hetoimasia.Terrain.Runtime.Backed.Surface (surfaceKnown, surfaceProbeTop, surfaceStepDown)
+import Hetoimasia.Terrain.Runtime.Backed.Surface (surfaceCursorAt, surfaceKnown, surfaceProbeTop, surfaceStepDown)
 import Hetoimasia.Terrain.Runtime.Backed.Query (queryDraining)
 import Hetoimasia.Terrain.Runtime.Backed.Probe (probeDraining)
 import Hetoimasia.Terrain.Runtime.Backed.Growth (growthDraining)
@@ -924,7 +924,8 @@ stageFromRuns svc rid runs revision = do
        let source = arenaSource arena
            -- a surface starts with a read that finds the column's last run, and then reads windows from the level above which
            -- nothing is occupied (see below)
-           probing = Map.notMember rid (stateSurfaceWindow st)
+           -- a window belongs to the content revision its predecessor was read at: a version committed since starts the read over
+           probing = isNothing (surfaceCursor st rid revision)
            window = case reqCmd req of
              CSurface column → surfaceWindow st column
              _ → Nothing
@@ -971,7 +972,7 @@ stageFromRuns svc rid runs revision = do
                     Just q | (case reqPhase q of Done → False; _ → True) →
                       let first = min surfaceWindowLevels (max 1 (fromIntegral (Q.limitRangeLevels (configQueryLimits config))))
                        in s
-                            { stateSurfaceWindow = Map.insert rid (top - first, top) (stateSurfaceWindow s)
+                            { stateSurfaceWindow = Map.insert rid (revision, (top - first, top)) (stateSurfaceWindow s)
                             , stateRequests = Map.adjust (\q' → q' {reqPhase = Waiting}) rid (stateRequests s)
                             }
                     _ → s
@@ -983,7 +984,7 @@ stageFromRuns svc rid runs revision = do
                       let deeper = max 1 (min (fromIntegral (Q.limitRangeLevels (configQueryLimits config))) (2 * (hi' - lo')))
                           top' = min lo' top
                        in s
-                            { stateSurfaceWindow = Map.insert rid (top' - deeper, top') (stateSurfaceWindow s)
+                            { stateSurfaceWindow = Map.insert rid (revision, (top' - deeper, top')) (stateSurfaceWindow s)
                             , stateRequests = Map.adjust (\q' → q' {reqPhase = Waiting}) rid (stateRequests s)
                             }
                     _ → s
@@ -1001,10 +1002,14 @@ stageFromRuns svc rid runs revision = do
   where
     config = serviceConfig svc
     -- the levels a surface read reads now: [lo, hi)
-    surfaceWindow s column = case commandRanges (Map.lookup rid (stateSurfaceWindow s)) (CSurface column) of
+    surfaceWindow s column = case commandRanges (surfaceCursor s rid revision) (CSurface column) of
       [(_, lo, hi)] → Just (lo, hi)
       _ → Nothing
 
+
+-- | The window a surface read goes on with ('surfaceCursorAt'): the revision a window was made at is the one its predecessor was read at.
+surfaceCursor ∷ St → RequestId → Revision → Maybe (Int64, Int64)
+surfaceCursor st rid revision = surfaceCursorAt revision (Map.lookup rid (stateSurfaceWindow st))
 
 -- | Run one request's preparation under its credits (R1). From here to the safe point at its end,
 -- nothing the request holds is released, whoever cancels it, releases its lease or closes its arena
@@ -1097,8 +1102,8 @@ prepareReq svc rid = do
                     _ → started aid (ReadPages pages certifiable basis)
     CKnowledge tile → maybe (pure False) (\aid → started aid (ReadKnowledge tile)) (reqArena req)
     CRegions regions _ → maybe (pure False) (\aid → started aid (ReadRegions regions)) (reqArena req)
-    cmd → withArena req $ \(aid, _) →
-      let ranges = commandRanges (Map.lookup rid (stateSurfaceWindow st)) cmd
+    cmd → withArena req $ \(aid, arena) →
+      let ranges = commandRanges (surfaceCursor st rid (arenaRevision arena)) cmd
        in started aid ((case cmd of CSurface {} → ReadSurface; _ → ReadRuns) ranges (keepCap ranges cmd))
 
 -- | Publish staged work and tell the host it is ready. Work whose arena has moved

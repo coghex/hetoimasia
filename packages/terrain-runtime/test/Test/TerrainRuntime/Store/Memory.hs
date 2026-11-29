@@ -253,6 +253,19 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
                v ← retainedPer nFacts (ints nFacts) id (\is → pure (windowCheckpoint (factsOf (Fingerprint memIdent 1 [] []) [] (ReadSet [] [((columnAt (big i) (big (i + 1)), fromInteger (big (i + 2))), if odd i then Just (floorRunAnswer i) else Nothing) | i ← is])) (emptyWindow memIdent 1))) (\w → evaluate (windowReadFactCount w))
                pure (Variant "floor answer (17 bytes, an air or a mask run) or absent" v (Just (BS.length (encodeKey (runKey 1 1 1)) + 17 + readFactOverheadBytes)))
            , do
+               -- the widest floor answer: one level of an exact cell that names a source node, held in BOTH maps as a plan holds it (the record the
+               -- answer was read from and the floor answer, which repeats its value after its lower end), the material the palette's own
+               let widest i = (RunValue (BodyExact memCell) (Just (SrcNode (compKey 3 (i + 9)))))
+                   column' i = columnAt (big i) (big (i + 1))
+                   lowEnd i = fromInteger (big (i + 2)) ∷ Int64
+                   record i = RecRunWith (lowEnd i + 1) (widest i)
+                   facts is = ReadSet [(KeyRun (column' i) (lowEnd i), Just (record i)) | i ← is] [((column' i, lowEnd i), Just (lowEnd i, lowEnd i + 1, widest i)) | i ← is]
+               v ← retainedPer nFacts (ints nFacts) id (\is → pure (windowCheckpoint (factsOf (Fingerprint memIdent 1 [] []) [] (facts is)) (emptyWindow memIdent 1))) (\w → evaluate (windowReadFactCount w))
+               let keyBytes' = BS.length (encodeKey (runKey 1 1 1))
+                   recordBytes' = BS.length (encodeValue memPalette (record 1))
+               -- charged beside each other: the record fact and the floor fact (a lower end and the same encoded value)
+               pure (Variant "an exact floor answer with the widest origin, through both maps (a 72-byte floor value)" v (Just ((keyBytes' + recordBytes' + readFactOverheadBytes) + (keyBytes' + 8 + recordBytes' + readFactOverheadBytes))))
+           , do
                v ← retainedPer nFacts (ints nFacts) id (\is → pure (Map.fromList [(toShort (BS.append (be64 (fromIntegral i)) (BS.pack [fromIntegral (i + j) | j ← [1 .. maxKeyBytes - 8]])), toShort (BS.pack [fromIntegral (i + j + 3) | j ← [1 .. maxValueBytes]])) | i ← is])) (\m → evaluate (Map.size m))
                pure (Variant "the bound: a 64-byte key with a 64-byte value (not reachable by a valid record)" v (Just (maxKeyBytes + maxValueBytes + readFactOverheadBytes)))
            ]
@@ -574,6 +587,7 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
         , pinTodo = if full then Just (PageNo (fromInteger (big (i + 3)))) else Nothing
         , pinCrcs = if full then [(t, fromInteger (big (i + k))) | (k, t) ← zip [4 ..] [TreeRuns, TreeLinks, TreeTodo]] else []
         , pinHw = fromInteger (big (i + 8))
+        , pinHeader = Header (Authority (ArenaId (fromInteger (big i))) (Revision (fromInteger (big (i + 1)))) (Revision (fromInteger (big (i + 2)))) (Revision (fromInteger (big (i + 3))))) (fromInteger (big (i + 4))) (fromInteger (big (i + 5))) (fromInteger (big (i + 6))) True
         }
     parsedNodeOf tree inner sup = either (error . show) id (parsedNode (Page tree (if inner then 1 else 0) (PageNo 1) (denseBodyOf tree inner sup)))
 

@@ -330,6 +330,13 @@ accountingSpec = describe "accounting" $ do
       `shouldBe` Right [(mustRange 20 22, side "c" 3), (mustRange 22 23, corner "c" 3), (mustRange 23 24, side "c" 3)]
     changesFromRuns (limitFor (changeIntervalCount built - 1)) (runsOf built) `shouldBe` Left (TooManyRemovedIntervals (changeIntervalCount built - 1))
     fmap changeIntervalCount (changesFromRuns (limitFor (changeIntervalCount built)) (runsOf built)) `shouldBe` Right (changeIntervalCount built)
+  it "retains an exact air cell and an exact corner solid of mask zero as air, so no run holds a cell the public contract excludes, and an overlay of them merges" $ do
+    let column = mustColumn 0 0
+        zero = CornerSolid (mustMaterial "c") (mask 0)
+        airOnly = changesFromRuns limitless [(column, mustRange 4 6, Exact Air), (column, mustRange 8 9, Exact zero)]
+    fmap (\c → (replacementRuns c column, exactRuns c column, hasExactCells c)) airOnly `shouldBe` Right ([(mustRange 4 6, ReplaceAir), (mustRange 8 9, ReplaceAir)], [], False)
+    fmap (\c → cellAt fixture c (tile 8)) airOnly `shouldBe` Right Air
+    either (const False) (\c → either (const False) (const True) (mergeChanges c emptyChanges)) airOnly `shouldBe` True
   it "bounds the runs of an overlay of alternating exact cells by one per level" $ do
     let alternating = placeAll emptyChanges [(z, if even z then side "c" 3 else corner "c" 3) | z ← [10 .. 17]]
     changeIntervalCount alternating `shouldBe` 8

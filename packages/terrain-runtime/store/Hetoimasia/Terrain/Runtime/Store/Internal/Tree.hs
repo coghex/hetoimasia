@@ -141,6 +141,7 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Tree
   , lookupKeyWith
   , livePageAt
   , floorKey
+  , floorKeyUnchecked
   , floorKeyWith
   , ceilKey
   , ceilKeyWith
@@ -1071,7 +1072,19 @@ floorKey = floorKeyWith False
 -- | 'floorKey' of an edit ('lookupKeyWith').
 floorKeyWith ∷ Bool → TreeId → Maybe Ref → ByteString → M (Maybe (ByteString, ByteString))
 floorKeyWith _ _ Nothing _ = pure Nothing
-floorKeyWith memo tree (Just root) k = validateLandingWith memo tree (Just root) k 0 >> go root Nothing Nothing Nothing
+floorKeyWith memo tree (Just root) k = validateLandingWith memo tree (Just root) k 0 >> floorDescent tree root k
+
+-- | 'floorKey' without the check of the landing's neighbouring subtrees, for a read that made it for a key beside this one (the entry before
+-- an entry it found: the pages of that check hold this descent's path, so it loads none of its own). The descent still checks every page
+-- against the bounds its parent gives it.
+floorKeyUnchecked ∷ TreeId → Maybe Ref → ByteString → M (Maybe (ByteString, ByteString))
+floorKeyUnchecked _ Nothing _ = pure Nothing
+floorKeyUnchecked tree (Just root) k = floorDescent tree root k
+
+-- | The descent of a floor lookup: to the leaf the key leads to, and into the extreme leaf of the neighbour before it when that leaf holds no
+-- entry at or below the key.
+floorDescent ∷ TreeId → Ref → ByteString → M (Maybe (ByteString, ByteString))
+floorDescent tree root k = go root Nothing Nothing Nothing
   where
     go ref lo hi lvl = do
       n ← loadChecked tree lo hi lvl ref

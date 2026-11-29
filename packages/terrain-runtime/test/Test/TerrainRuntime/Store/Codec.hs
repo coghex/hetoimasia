@@ -242,7 +242,8 @@ spec = describe "the private page codec against independent bytes" $ do
       let k2 = BS.concat [bias 0, bias 0, bias 20]
       dec (leaf 0 [(k2, airV 25), (key, val)]) `shouldBe` Left KeyOrder
       dec (leaf 0 [(key, val), (key, val)]) `shouldBe` Left KeyOrder
-      dec (leaf 0 [(key, airV 20), (k2, airV 25)]) `shouldBe` Left KeyOrder
+      -- touching air runs are legal on the page (two voids after a replacement); the reader checks them against the header
+      either (const False) (const True) (dec (leaf 0 [(key, airV 20), (k2, airV 25)])) `shouldBe` True
       either (const False) (const True) (dec (leaf 0 [(key, airV 19), (k2, airV 25)])) `shouldBe` True
       -- links
       let src = BS.concat [BS.singleton 0, bias 1, bias 2, bias 3, BS.replicate 27 0]
@@ -579,12 +580,12 @@ spec = describe "the private page codec against independent bytes" $ do
       bad (BS.append (maskV 9 3) (BS.pack [0]))
       bad (maskV 5 3)
       bad (maskV (2 ^ (62 ∷ Int) + 1) 3)
-    it "accepts touching runs of different payloads and refuses touching runs of the same one, whichever tag" $ do
+    it "accepts touching runs of different payloads and refuses touching masks of the same one" $ do
       accepted (dec 0 [(key, airV 20), (k2, maskV 25 5)]) `shouldBe` True
       accepted (dec 0 [(key, maskV 20 5), (k2, airV 25)]) `shouldBe` True
       accepted (dec 0 [(key, maskV 20 5), (k2, maskV 25 6)]) `shouldBe` True
       dec 0 [(key, maskV 20 5), (k2, maskV 25 5)] `shouldBe` Left KeyOrder
-      dec 0 [(key, airV 20), (k2, airV 25)] `shouldBe` Left KeyOrder
+      accepted (dec 0 [(key, airV 20), (k2, airV 25)]) `shouldBe` True
       -- a gap between equal payloads is legal, and an overlap is refused whatever the payloads
       accepted (dec 0 [(key, maskV 19 5), (k2, maskV 25 5)]) `shouldBe` True
       dec 0 [(key, maskV 21 5), (k2, maskV 25 6)] `shouldBe` Left KeyOrder
@@ -647,7 +648,9 @@ spec = describe "the private page codec against independent bytes" $ do
         srcFull = srcNodeWith
         origins = [Nothing, Just (RunNode col 0), Just (CellNode col 4), Just born, Just srcFull]
         bodies = [BodyAir, BodyMask (mask 12), BodyExact stoneSide, BodyExact slabCorner, BodySource]
-        runsOf = [RecRunWith 9 (RunValue body origin) | body ← bodies, origin ← origins, not (plain body origin)]
+        -- a run that names a node covers one level unless it is air, and a run that only names a node does name one
+        runsOf = [RecRunWith (hiOf body origin) (RunValue body origin) | body ← bodies, origin ← origins, not (plain body origin), body /= BodySource || origin /= Nothing]
+        hiOf body origin = if body == BodyAir || origin == Nothing then 9 else 6
         plain body origin = origin == Nothing && (body == BodyAir || body == BodyMask (mask 12))
         key = runKey 3 (-4) 5
         identPal = StoreIdentity (ArenaId 1) 7 pal
@@ -692,19 +695,32 @@ spec = describe "the private page codec against independent bytes" $ do
       bad (maskV 9 16)
       bad (BS.snoc (airV 9) 7)
       bad (BS.append (airV 9) (BS.take 20 (encodeKey (KeyLink (RunNode col 0)))))
-    it "coalesces touching runs only when the cell and the void they name both agree" $ do
+      -- a run the model cannot hold: only a node names a void and it names one, a run that names a node covers one level unless it is air
+      bad (BS.append (bias 6) (BS.singleton 3))
+      bad (BS.concat [bias 9, BS.singleton 3, encodeKey (KeyLink (RunNode col 0))])
+      bad (BS.concat [bias 9, BS.pack [1, 12], encodeKey (KeyLink (RunNode col 0))])
+      bad (encodeValue pal (RecRunWith 9 (RunValue (BodyExact stoneSide) (Just born))))
+      decodeValue pal key (encodeValue pal (RecRunWith 9 (RunValue BodyAir (Just born)))) `shouldBe` Just (RecRunWith 9 (RunValue BodyAir (Just born)))
+    it "joins touching runs only where the model does: runs of one value that name no void, and air runs that name one void" $ do
       let leaf rs = buildPage 1 7 0 1 0 0 (length rs) (leafPayload [(BS.concat [bias 3, bias (-4), bias lo], encodeValue pal r) | (lo, r) ← rs])
           decPal = decodePage identPal total (PageNo 0)
           exactAt hi o = RecRunWith hi (RunValue (BodyExact stoneSide) o)
+          airAt hi o = RecRunWith hi (RunValue BodyAir (Just o))
           accepted' = either (const False) (const True)
-      -- one cell, two voids: valid, they are different runs
-      accepted' (decPal (leaf [(5, exactAt 6 (Just (RunNode col 0))), (6, exactAt 8 (Just (CellNode col 6)))])) `shouldBe` True
-      accepted' (decPal (leaf [(5, exactAt 6 Nothing), (6, exactAt 8 (Just (CellNode col 6)))])) `shouldBe` True
-      -- one cell and one void: uncoalesced
-      decPal (leaf [(5, exactAt 6 (Just (RunNode col 0))), (6, exactAt 8 (Just (RunNode col 0)))]) `shouldBe` Left KeyOrder
-      decPal (leaf [(5, exactAt 6 Nothing), (6, exactAt 8 Nothing)]) `shouldBe` Left KeyOrder
-      -- two cells, no void: valid
+          void = RunNode col 0
+      -- two cells, or one cell and two voids: different runs, valid
+      accepted' (decPal (leaf [(5, exactAt 6 (Just void)), (6, exactAt 7 (Just (CellNode col 6)))])) `shouldBe` True
+      accepted' (decPal (leaf [(5, exactAt 6 Nothing), (6, exactAt 7 (Just (CellNode col 6)))])) `shouldBe` True
       accepted' (decPal (leaf [(5, exactAt 6 Nothing), (6, RecRunWith 8 (RunValue (BodyExact slabCorner) Nothing))])) `shouldBe` True
+      -- two partial fills of one known void: each covers one level, so they stay two runs and are valid (the model keeps them apart)
+      accepted' (decPal (leaf [(5, exactAt 6 (Just void)), (6, exactAt 7 (Just void))])) `shouldBe` True
+      -- one cell and no void: one run left unjoined
+      decPal (leaf [(5, exactAt 6 Nothing), (6, exactAt 8 Nothing)]) `shouldBe` Left KeyOrder
+      -- two air runs that name one void are one run, and two that name different voids are not
+      decPal (leaf [(5, airAt 6 void), (6, airAt 8 void)]) `shouldBe` Left KeyOrder
+      accepted' (decPal (leaf [(5, airAt 6 void), (6, airAt 8 (CellNode col 6))])) `shouldBe` True
+      -- overlapping runs are refused whatever they hold
+      decPal (leaf [(5, exactAt 7 Nothing), (6, RecRunWith 8 (RunValue (BodyExact slabCorner) Nothing))]) `shouldBe` Left KeyOrder
       -- a page that names an index the arena's palette does not assign is a malformed value, whatever its checksum says
       decodePage ident0 total (PageNo 0) (leaf [(5, exactAt 6 Nothing)]) `shouldBe` Left MalformedValue
     it "refuses a write of an exact cell the palette does not assign, with a typed result and nothing written" $ do
@@ -716,7 +732,7 @@ spec = describe "the private page codec against independent bytes" $ do
           go writes = planDelta cfg identPal roots0 (uncheckedWindow identPal 0) Ordinary (Delta (hAuthority hdr0) hdr0 {hAuthority = next, hReplaced = True} True False 1 writes)
           refused p = p `shouldSatisfy` (\x → case x of Refused (Invalid UnsupportedRecordKind) → True; _ → False)
           planned p = p `shouldSatisfy` (\x → case x of Planned _ → True; _ → False)
-      planned (go [(KeyRun col 5, Just (RecRunWith 9 (RunValue (BodyExact stoneSide) (Just born))))])
+      planned (go [(KeyRun col 5, Just (RecRunWith 6 (RunValue (BodyExact stoneSide) (Just born))))])
       planned (go [(KeyLink born, Just (RecRoot (Root 1 True)))])
       refused (go [(KeyRun col 5, Just (RecRunWith 9 (RunValue (BodyExact (Solid (material "ice") (side 3))) Nothing)))])
     it "returns a present and an absent floor answer of every kind through the window as they went in" $ do
