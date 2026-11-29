@@ -46,6 +46,7 @@ module Hetoimasia.Terrain.Internal.Discovery.Region
     -- * The plan
   , KnowledgePlan
   , planRegionKnowledge
+  , planRegionKnowledgeOf
   , planRegion
   , planTiles
   , planClasses
@@ -77,6 +78,7 @@ import Hetoimasia.Terrain.Changes (Replacement (..))
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord (..), axisFromInteger, axisMaxValue, axisMinValue, axisValue, columnSize, regionLevels)
 import Hetoimasia.Terrain.Internal.Connectivity.Index (Connectivity (..), Node (..), cutIndex, latticeSize)
 import Hetoimasia.Terrain.Internal.Discovery.Core (CellKnowledge (..), Env, SolidKnowledge (..), VoidKnowledge (..), envConnectivity)
+import Hetoimasia.Terrain.Internal.Discovery.Records (RunBody (..), RunValue (..), plainRun)
 
 -- ---------------------------------------------------------------------------
 -- What a plan reads
@@ -158,7 +160,13 @@ data Signature
 -- columns beside it hold over 'regionReadLevels' (a column absent from the map holds none). The runs
 -- must be those of the committed version the answers will be evaluated against.
 planRegionKnowledge ∷ Env → RegionCoord → Map Column [(Int64, Int64, Replacement)] → KnowledgePlan
-planRegionKnowledge env region runs = KnowledgePlan region classOf (map plan representatives)
+planRegionKnowledge env region = planRegionKnowledgeOf env region . fmap (map (\(lo, hi, tag) → (lo, hi, plainRun tag)))
+
+-- | 'planRegionKnowledge' over runs of every kind: air, a mask, an exact cell, or a level that reads
+-- its source cell and names its void. Inside any run but air each level has its own void, so its
+-- levels are evaluated one by one.
+planRegionKnowledgeOf ∷ Env → RegionCoord → Map Column [(Int64, Int64, RunValue)] → KnowledgePlan
+planRegionKnowledgeOf env region runs = KnowledgePlan region classOf (map plan representatives)
   where
     conn = envConnectivity env
     (nx, ny, _) = latticeSize conn
@@ -207,10 +215,10 @@ planRegionKnowledge env region runs = KnowledgePlan region classOf (map plan rep
         breaks = dedup (sort ([z0, z1] <> cuts <> runEnds))
         boxes = boxesOf x y
         -- A piece lies inside or outside each run, whose ends are breaks. Equal masks of
-        -- adjacent levels share a run and keep separate voids, so inside a mask run, in
-        -- this column or beside it, the answer can differ from level to level.
+        -- adjacent levels share a run and keep separate voids, as do the levels of an exact run, so
+        -- inside any run but air, in this column or beside it, the answer can differ from level to level.
         inMask a b = case sig of
-          Own {} → or [True | col ← fiveOf x y, (lo, hi, ReplaceMask _) ← runsOf col, toInteger lo <= a, b <= toInteger hi]
+          Own {} → or [True | col ← fiveOf x y, (lo, hi, RunValue body _) ← runsOf col, body /= BodyAir, toInteger lo <= a, b <= toInteger hi]
           Shared {} → False
         piece (a, b) =
           let levelParam = case zk a of

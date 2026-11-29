@@ -517,6 +517,7 @@ newReadFacts win (ReadSet rs fl) =
 -- 'TxnRamExceeded' (a discovery batch halves its work; a removal reads too few for it to happen).
 checkpointReads ∷ Bounds → Fingerprint → Window → ReadSet → Planned
 checkpointReads bounds fp win rs
+  | any (maybe False (\(_, _, run) → isNothing (Discovery.plainFloor run)) . snd) (readFloors rs) = Refused (Invalid UnsupportedRecordKind)
   | fresh == 0 = Refused (Capacity (if windowSize win + 1 > bdWindowPages bounds then WindowExceeded (windowSize win) else WindowBytesExceeded (windowBytes win)))
   | windowReadFactBytes win + freshBytes > maxReadFactBytes = Refused (Capacity (TxnRamExceeded (windowReadFactBytes win + freshBytes)))
   | otherwise = Checkpoint (Facts fp [] packed)

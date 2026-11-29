@@ -182,7 +182,7 @@ import Data.Int (Int64)
 import Data.Word (Word32, Word64)
 import Hetoimasia.Terrain.Cell (Column)
 import Hetoimasia.Terrain.Changes (Replacement (..))
-import Hetoimasia.Terrain.Discovery (ReadSet (..), Record, RecordKey (..))
+import Hetoimasia.Terrain.Discovery (ReadSet (..), Record, RecordKey (..), RunValue, plainFloor)
 import Hetoimasia.Terrain.Residency (ArenaId (..))
 import Hetoimasia.Terrain.Shape (cornerMaskValue, mkCornerMask)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format
@@ -502,9 +502,13 @@ packKey = toShort . encodeKey
 
 -- | The packed fact of a floor answer: the empty value for none, else the run's two ends and its payload byte (0 for air, the
 -- mask for a mask run, which is never 0).
-floorFact ∷ Maybe (Int64, Int64, Replacement) → ShortByteString
+--
+-- A run this format cannot hold (see 'Hetoimasia.Terrain.Runtime.Store.Internal.Records.storableRecord') is a single reserved
+-- byte, which 'unpackRun' rejects: the window then does not know the answer and reads the pages, never an absent one. The
+-- planner refuses such a read set before it packs it.
+floorFact ∷ Maybe (Int64, Int64, RunValue) → ShortByteString
 floorFact Nothing = SBS.empty
-floorFact (Just (lo, hi, tag)) = packRun (lo, hi, tag)
+floorFact (Just (lo, hi, run)) = maybe (SBS.singleton 0xFF) (\tag → packRun (lo, hi, tag)) (plainFloor run)
 
 packRun ∷ (Int64, Int64, Replacement) → ShortByteString
 packRun (lo, hi, tag) = toShort (BS.concat [be64 (fromIntegral lo), be64 (fromIntegral hi), BS.singleton (payloadByte tag)])

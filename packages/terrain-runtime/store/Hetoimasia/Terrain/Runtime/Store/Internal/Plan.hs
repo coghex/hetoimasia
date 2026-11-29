@@ -140,6 +140,7 @@ import Hetoimasia.Terrain.Discovery
   , candidateTerrain
   , candidateWrites
   , maxBatchUpdates
+  , plainRun
   )
 import Hetoimasia.Terrain.Residency (Revision (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format
@@ -289,6 +290,9 @@ data InvalidWhy
   | TooManyUpdates !Int
   | MalformedWrite !RecordKey
   | VersionArithmetic
+  | -- | The candidate holds something this format cannot encode: a record, a node or a header that only
+    -- a replacement makes. Nothing was planned.
+    UnsupportedRecordKind
   | -- | #661's operation refused the request (a capacity or an authority overflow).
     DiscoveryRefusal !Refusal
   deriving stock (Eq, Show)
@@ -773,6 +777,7 @@ planDeltaPinned bounds cfg ident roots pins win0 cls cand = settleAt bounds fp w
       next = dlNext cand
   if authArena base /= siArena ident then refuse (Invalid ForeignArena) else pure ()
   if base /= hAuthority hdr then refuse (Stale (StaleAuthority base (hAuthority hdr))) else pure ()
+  if hReplaced next || any (not . storableDelta) (dlWrites cand) then refuse (Invalid UnsupportedRecordKind) else pure ()
   if dlUpdates cand > maxBatchUpdates then refuse (Invalid (TooManyUpdates (dlUpdates cand))) else pure ()
   expected ← maybe (refuse (Invalid RevisionArithmetic)) pure (nextAuthority base (dlTerrain cand) (dlKnowledge cand))
   if hAuthority next /= expected then refuse (Invalid InconsistentRevisions) else pure ()
@@ -1026,6 +1031,10 @@ nextAuthority (Authority arena (Revision c) (Revision k) (Revision s)) terrain k
   k' ← if knowledge then bumpWord k else Just k
   s' ← bumpWord s
   Just (Authority arena (Revision c') (Revision k') (Revision s'))
+
+-- | Whether this format can hold one write of a delta.
+storableDelta ∷ (RecordKey, Maybe Record) → Bool
+storableDelta (k, mr) = storableKey k && maybe True storableRecord mr
 
 -- | The writes of a candidate in key order, the last write of a key winning, each
 -- checked to be a record its key can hold.
@@ -1432,7 +1441,7 @@ providerFor win rootFor =
         Right Nothing → Absent
         Left _ → Unavailable key
     , fetchFloorRun = \col z → case floorRun win rootFor col z of
-        Right (Just run) → Found run
+        Right (Just (lo, hi, tag)) → Found (lo, hi, plainRun tag)
         Right Nothing → Absent
         Left _ → Unavailable (KeyRun col z)
     }
@@ -1449,7 +1458,7 @@ providerFacts win rootFor =
         Just Nothing → Absent
         Nothing → fetchRecord paged key
     , fetchFloorRun = \col z → case windowReadFloor (col, z) win of
-        Just (Just run) → Found run
+        Just (Just (lo, hi, tag)) → Found (lo, hi, plainRun tag)
         Just Nothing → Absent
         Nothing → fetchFloorRun paged col z
     }

@@ -37,6 +37,8 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Records
   ( treeOfKey
   , encodeKey
   , encodeValue
+  , storableRecord
+  , storableKey
   , decodeKey
   , decodeValue
   , validateEntry
@@ -154,6 +156,10 @@ nodeBytes (SrcNode key) =
     params = keyParameters key
 nodeBytes (RunNode col lo) = BS.concat [BS.singleton 1, columnBytes col, biased lo]
 nodeBytes (CellNode col lo) = BS.concat [BS.singleton 2, columnBytes col, biased lo]
+-- A void born by a replacement has no encoding in this format: 'storableKey' and 'storableRecord' name it, and
+-- the planner refuses it before anything is encoded. The reserved tag is one no reader accepts, so a node that
+-- reached the codec anyway reads back as malformed, never as another node.
+nodeBytes (BornNode _ _) = BS.singleton unsupportedTag
 
 getNode ∷ ByteString → Maybe Node
 getNode bs = case BS.uncons bs of
@@ -200,6 +206,29 @@ encodeValue (RecMaskRun hi mask) = BS.append (BS.snoc (biased hi) runMaskTag) (B
 encodeValue (RecRoot (Root size known)) = BS.concat [BS.singleton 0, be64 size, BS.singleton (if known then 1 else 0)]
 encodeValue (RecChild node) = BS.cons 1 (nodeBytes node)
 encodeValue (RecTodo (Todo tile done)) = BS.snoc (tileBytes tile) done
+-- A run that is an exact cell or that names its node has no encoding in this format (see 'nodeBytes').
+encodeValue (RecRunWith _ _) = BS.singleton unsupportedTag
+
+-- | The tag of a value or node this format cannot hold.
+unsupportedTag ∷ Word8
+unsupportedTag = 0xFF
+
+-- | Whether this format can hold a node: a node born by a replacement is not one.
+storableNode ∷ Node → Bool
+storableNode (BornNode _ _) = False
+storableNode _ = True
+
+-- | Whether this format can hold a key.
+storableKey ∷ RecordKey → Bool
+storableKey (KeyLink node) = storableNode node
+storableKey _ = True
+
+-- | Whether this format can hold a record: the kinds the first format defines. A run that is an exact
+-- cell or names its node, and any record that names a node born by a replacement, are not among them.
+storableRecord ∷ Record → Bool
+storableRecord (RecRunWith _ _) = False
+storableRecord (RecChild node) = storableNode node
+storableRecord _ = True
 
 -- | The record a value names under a key, if the value is well formed and of the
 -- kind the key requires.
