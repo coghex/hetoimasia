@@ -34,7 +34,7 @@ import Hetoimasia.Terrain.Changes (Replacement (..))
 import Hetoimasia.Terrain.Connectivity (Axis (..), ComponentKey, keyParameters, mkComponentKey)
 import Hetoimasia.Terrain.Coordinate (AxisCoord, axisFromInteger)
 import Hetoimasia.Terrain.Discovery (Authority (..), Header (..), Node (..), ReadSet (..), Record (..), RecordKey (..), Root (..), RunBody (..), RunValue (..), Todo (..), headerBytes, maxBatchUpdates, plainRun, worstEdgeReads)
-import Hetoimasia.Terrain.Cell (Cell (..), mkMaterialId)
+import Hetoimasia.Terrain.Cell (Cell (..), MaterialId, mkMaterialId)
 import Hetoimasia.Terrain.Palette (Palette, emptyPalette, internMaterial)
 import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..))
 import Hetoimasia.Terrain.Shape (CornerMask, cornerMaskValue, mkCornerMask)
@@ -125,15 +125,21 @@ maskOf i = either (error . show) id (mkCornerMask (1 + i `mod` 15))
 -- of a store made for it.
 memPalette ∷ Palette
 memPalette = either (error . show) snd (internMaterial memMaterial emptyPalette)
-  where
-    memMaterial = either (error . show) id (mkMaterialId "stone")
 
 memIdent ∷ StoreIdentity
 memIdent = ident0 {siPalette = memPalette}
 
--- | The cell of the widest exact run: a corner solid, which no side value is wider than.
+-- | The material of the arena's palette, which every decoded cell shares: a decoded run holds the palette's own identifier, never a copy.
+memMaterial ∷ MaterialId
+memMaterial = either (error . show) id (mkMaterialId "stone")
+
+-- | A decoded exact cell of its own (a corner solid, which no side value is wider than), as a read of the pages builds one, sharing the palette's material.
+cellOf ∷ Int → Cell
+cellOf i = CornerSolid memMaterial (maskOf i)
+
+-- | The cell of the widest exact run without a number of its own.
 memCell ∷ Cell
-memCell = CornerSolid (either (error . show) id (mkMaterialId "stone")) (maskOf 3)
+memCell = cellOf 3
 
 -- | A floor answer of either tag, at the largest ends: a run of at least one level (@lo < hi@), as the core accepts one.
 -- | A floor answer as the provider gives it.
@@ -170,8 +176,9 @@ recordKinds =
        , ("child, cell node", \i → RecChild (cellNode (i + 7)))
        , ("child, born node", \i → RecChild (bornNode (i + 7)))
        , ("exact run", \i → RecRunWith (fromInteger (big i)) (RunValue (BodyExact memCell) Nothing))
-       , ("exact run naming a source node, 3 parameters", \i → RecRunWith (fromInteger (big i)) (RunValue (BodyExact memCell) (Just (SrcNode (compKey 3 (i + 9))))))
-       , ("source run naming a born void", \i → RecRunWith (fromInteger (big i)) (RunValue BodySource (Just (bornNode (i + 9)))))
+       -- a run that names a node covers one level, which is the extent of the key these pairs are made under ('runKey' of the same number)
+       , ("exact run naming a source node, 3 parameters", \i → RecRunWith (fromInteger (big (i + 2)) + 1) (RunValue (BodyExact (cellOf i)) (Just (SrcNode (compKey 3 (i + 9))))))
+       , ("source run naming a born void", \i → RecRunWith (fromInteger (big (i + 2)) + 1) (RunValue BodySource (Just (bornNode (i + 9)))))
        , ("todo", \i → RecTodo (Todo (tileAt (big i) (big (i + 1)) (big (i + 2))) 6))
        ]
 
@@ -415,6 +422,12 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
            | (nm, payload) ← [("an air run", const ReplaceAir), ("a mask run", ReplaceMask . maskOf)]
            ]
         <> [ do
+               -- the widest floor answer a plan holds: one level of an exact cell that names a source node, in the floor map and as its record, each with its
+               -- list, every entry with a cell of its own and the palette's material shared
+               v ← retainedPer 3000 (ints 3000) id (\is → pure (floorReadsOfExact is)) (evaluate . floorReadWeightExact)
+               pure (Variant "floor query that found an exact cell naming a source node (both maps, each with its list)" v Nothing)
+           ]
+        <> [ do
                v ← retainedPer 3000 (ints 3000) id (\is → pure (let m = Map.fromList [((columnAt (big i) (big (i + 1)), fromInteger (big (i + 2)) ∷ Int64), Nothing ∷ Maybe (Int64, Int64, Replacement)) | i ← is] in (m, Map.toAscList m))) (\(m, l) → evaluate (Map.size m + length l))
                pure (Variant "floor query with no run below the level (the absent answer, measured apart)" v Nothing)
            ]
@@ -436,7 +449,7 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
       , Row "overlay page (packed payload + what holds it)" "a leaf packs to its page payload; an internal page packs each entry one byte larger, so the shortest separator gives the most entries" Nothing overlayPageWorstBytes mOverlay
       , Row "written page (the plan's list entry: cons, tuple, page number, pinned buffer)" "a 4,096-byte pinned buffer whatever the page says; tree leaf, internal and list page measured" Nothing writtenPageBytes mWritten
       , Row "a Facts value (the caller's continuation: fingerprint, proof facts as a list, packed read facts)" "N packed reads at the largest kind, N proof facts of the largest constructor, the worst fingerprint (16 pinned versions of 3 roots)" Nothing (packedFactBytes (toShort (BS.replicate 52 0)) (toShort (BS.replicate 53 0))) mFacts
-      , Row "typed read in flight (record + map entry + list cell, #661's read set during a read phase)" "a source-node key and a source-node child with all three optional coordinates populated, held in the core's map and in the list it is handed over as" (Just "source-node key, 3 parameters with child, source node, 3 parameters") typedReadBytes mTypedRead
+      , Row "typed read in flight (record + map entry + list cell, #661's read set during a read phase)" "a floor answer that found one level of an exact cell naming a source node with all three optional coordinates populated, in the floor map and as its record, each in its list (a cell of its own for every entry, the palette's material shared)" (Just "floor query that found an exact cell naming a source node (both maps, each with its list)") typedReadBytes mTypedRead
       , Row "discovery header record" "an authority and three counters, all at their largest" Nothing headerBytes [Variant "header" mHeader Nothing]
       ]
   it "TABLE: every accounted constant, its largest valid instance and why, every variant measured against the accounted figure" $ do
@@ -524,6 +537,17 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
           floors = Map.fromList [((col, hi - 1), Just run) | (col, run@(_, hi, _)) ← runs]
           cache = Map.fromList [(KeyRun col lo, Just (floorRecord run)) | (col, run@(lo, _, _)) ← runs]
        in (floors, cache, Map.toAscList floors, Map.toAscList cache)
+    floorReadsOfExact is =
+      let widest i = RunValue (BodyExact (cellOf i)) (Just (SrcNode (compKey 3 (i + 9))))
+          lowEnd i = fromInteger (big (i + 2)) ∷ Int64
+          runs = [(columnAt (big i) (big (i + 2)), (lowEnd i, lowEnd i + 1, widest i), i) | i ← is]
+          floors = Map.fromList [((col, hi - 1), Just run) | (col, run@(_, hi, _), _) ← runs]
+          cache = Map.fromList [(KeyRun col lo, Just (RecRunWith hi value)) | (col, (lo, hi, value), _) ← runs]
+       in (floors, cache, Map.toAscList floors, Map.toAscList cache)
+    floorReadWeightExact (floors, cache, floorList, cacheList) =
+      Map.size floors + Map.size cache + length floorList + length cacheList
+        + sum [fromIntegral lo + fromIntegral hi + BS.length (encodeValue memPalette (RecRunWith hi value)) | (_, Just (lo, hi, value)) ← floorList]
+        + sum (map recordWeight cacheList)
     -- forces every field the lookup holds: the ends, the mask (a lazy field would measure as a thunk), the run record's bytes
     floorReadWeight (floors, cache, floorList, cacheList) =
       Map.size floors + Map.size cache + length floorList + length cacheList

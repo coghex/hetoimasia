@@ -1419,40 +1419,54 @@ recordAllowed hdr key record = keyOk && recordOk
       _ → True
 
 -- | The replacement run of a column with the greatest lower end at or below a level: its two ends and what it does to its
--- levels. A run is read beside the run before it (in the leaf before its own when it starts a leaf): runs that overlap, or that touch and
--- are one run left unjoined, are an integrity failure at the read that meets them, never an answer. A leaf is checked by itself when it is
--- decoded and not against its neighbours, so this is where a boundary between leaves is.
+-- levels. The boundary between its leaf and the leaf before it is read with it ('boundaryHolds'): runs that overlap there, or that touch and are one
+-- run left unjoined, are an integrity failure at the read that meets them, never an answer.
 floorRun ∷ Window → Header → (TreeId → Maybe PageNo) → Column → Int64 → Either Stop (Maybe (Int64, Int64, RunValue))
 floorRun win hdr rootFor col z = do
-  found ← floorRunRaw floorKey win hdr rootFor col z
-  case found of
-    Nothing → Right Nothing
-    Just run → checkedBefore win hdr rootFor col run
-
--- | 'floorRun' without the check of the run before it, by the given floor lookup.
-floorRunRaw ∷ (TreeId → Maybe Ref → ByteString → M (Maybe (ByteString, ByteString))) → Window → Header → (TreeId → Maybe PageNo) → Column → Int64 → Either Stop (Maybe (Int64, Int64, RunValue))
-floorRunRaw lookupFloor win hdr rootFor col z = do
-  (r, _) ← runM (lookupFloor TreeRuns (fmap Disk (rootFor TreeRuns)) (encodeKey (KeyRun col z))) (newEdit 0 win)
+  -- the lookup and the boundary of its leaf are one action, so the pages of the descent are parsed once for both
+  ((r, boundary), _) ← runM (floorWithBoundary (fmap Disk (rootFor TreeRuns)) (encodeKey (KeyRun col z))) (newEdit 0 win)
   case r of
     Nothing → Right Nothing
     Just (k, v) → case decodeKey TreeRuns k of
       Just key@(KeyRun c lo) | c == col → case decodeValue (windowPalette win) key v of
-        Just record | recordAllowed hdr key record, Just (hi, run) ← recordRun record → Right (Just (lo, hi, run))
+        Just record | recordAllowed hdr key record, Just (hi, run) ← recordRun record → do
+          boundaryFits win hdr boundary
+          Right (Just (lo, hi, run))
         _ → Left (Bad MalformedValue (PageNo 0))
       Just _ → Right Nothing
       Nothing → Left (Bad MalformedKey (PageNo 0))
+  where
+    floorWithBoundary root key = do
+      found ← floorKey TreeRuns root key
+      boundary ← case found of
+        Just (k, _) → leafBoundary TreeRuns root k
+        Nothing → pure (Nothing, Nothing)
+      pure (found, boundary)
 
--- | A run, returned if the run before it in its column leaves it room (it ends at or before this one starts) and is not one with it.
-checkedBefore ∷ Window → Header → (TreeId → Maybe PageNo) → Column → (Int64, Int64, RunValue) → Either Stop (Maybe (Int64, Int64, RunValue))
-checkedBefore win hdr rootFor col run@(lo, _, _)
-  | toInteger lo <= levelMin = Right (Just run)
-  | otherwise = do
-      -- the check of the neighbours that found this run loaded the pages of this descent: it is made without one of its own, so a read holds no page
-      -- more than the two landings it always made
-      before ← floorRunRaw floorKeyUnchecked win hdr rootFor col (lo - 1)
-      case before of
-        Just prior | not (runsFit hdr col [prior, run]) → Left (Bad KeyOrder (PageNo 0))
-        _ → Right (Just run)
+-- | The boundary of a leaf holds: the last run of the leaf before it, which may reach far past the runs between, ends at or before the first run of
+-- this leaf starts and is not one with it. A leaf is checked by itself when it is decoded and not against its neighbours, so this is where a boundary
+-- between leaves is, whichever run of the leaf a read found.
+boundaryFits ∷ Window → Header → (Maybe (ByteString, ByteString), Maybe (ByteString, ByteString)) → Either Stop ()
+boundaryFits win hdr (before, first) = do
+  prior ← traverse (decodeRun win hdr) before
+  firstRun ← traverse (decodeRun win hdr) first
+  case (prior, firstRun) of
+    (Just (pc, p), Just (fc, f)) | pc == fc, not (runsFit hdr pc [p, f]) → Left (Bad KeyOrder (PageNo 0))
+    _ → Right ()
+
+-- | 'boundaryFits' of the leaf a key leads to.
+boundaryHolds ∷ Window → Header → (TreeId → Maybe PageNo) → Column → Int64 → Either Stop ()
+boundaryHolds win hdr rootFor col lo = do
+  (boundary, _) ← runM (leafBoundary TreeRuns (fmap Disk (rootFor TreeRuns)) (encodeKey (KeyRun col lo))) (newEdit 0 win)
+  boundaryFits win hdr boundary
+
+-- | The run an entry of the runs tree holds, with its column.
+decodeRun ∷ Window → Header → (ByteString, ByteString) → Either Stop (Column, (Int64, Int64, RunValue))
+decodeRun win hdr (k, v) = case decodeKey TreeRuns k of
+  Just key@(KeyRun c lo) → case decodeValue (windowPalette win) key v of
+    Just record | recordAllowed hdr key record, Just (hi, run) ← recordRun record → Right (c, (lo, hi, run))
+    _ → Left (Bad MalformedValue (PageNo 0))
+  _ → Left (Bad MalformedKey (PageNo 0))
 
 -- | Whether consecutive runs of one column keep to the rule of the header: each ends at or before the next starts, and two that touch are not
 -- one run left unjoined ('touchingRunsJoin').
@@ -1486,7 +1500,7 @@ rangeRecords win hdr rootFor tree start limit = do
           sameColumn = [(c, [r | (c', r) ← readRuns, c' == c]) | c ← nubColumns (map fst readRuns)]
       if all (\(c, rs) → runsFit hdr c rs) sameColumn then Right () else Left (Bad KeyOrder (PageNo 0))
       case readRuns of
-        (col, first) : _ → () <$ checkedBefore win hdr rootFor col first
+        (col, (lo, _, _)) : _ → boundaryHolds win hdr rootFor col lo
         [] → Right ()
       Right records
   where

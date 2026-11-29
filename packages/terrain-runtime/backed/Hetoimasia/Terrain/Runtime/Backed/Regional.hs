@@ -59,6 +59,7 @@ import Data.Int (Int64)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import qualified Data.Text as Text
+import qualified Data.ByteString.Short as SBS
 import Data.Word (Word64)
 import Hetoimasia.Terrain.Cell (Column)
 import Hetoimasia.Terrain.Changes (replacementRunsMeetingLevels)
@@ -211,7 +212,9 @@ stepOnce io closing store b = case bUnit b of
         let plan = D.planRegionKnowledgeOf (bEnv b) region (runsByColumn (own <> halo))
             columns = 256 + length (D.regionHaloColumns region)
             terrain = packTerrain palette region own
-         in terrain `seq`
+         -- the packed bytes are forced, not only the Just that holds them: the state that waits on the knowledge reads keeps the bytes and none of the
+         -- encoding lists behind them
+         in maybe () (\bytes → SBS.length bytes `seq` ()) terrain `seq`
               pure
                 ( b {bUnit = Evaluate region terrain columns (length own + length halo) plan (D.planTiles plan) [] (Idle (gatherWindow g'))}
                 , BMore

@@ -501,11 +501,11 @@ maxReadFactBytes = 1024 * 1024
 writtenPageBytes ∷ Int
 writtenPageBytes = 4288
 
--- | What one typed read of a discovery or removal retains while the read phase runs: the record read (a key and a record as Haskell
--- values, the largest a source-node key and a source-node child with all three optional coordinates populated), the map the core
--- keeps it in and the ascending list it is handed over as, alive together. MEASURED (the suite's @Memory@ regression); held with margin.
+-- | What one typed read of a discovery or removal retains while the read phase runs: the record read (a key and a record as Haskell values, the
+-- largest a floor answer that found one level of an exact cell naming a source node, in the floor map and as its record), the map the core keeps it in and
+-- the ascending list it is handed over as, alive together. MEASURED (the suite's @Memory@ regression): 672 bytes, held to 704.
 typedReadBytes ∷ Int
-typedReadBytes = 576
+typedReadBytes = 704
 
 -- | The fixed RAM beside the typed reads, the window and the facts of a read phase: the control records and the scratch floor.
 readPhaseFixedBytes ∷ Int

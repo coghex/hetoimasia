@@ -1023,7 +1023,7 @@ retentionSpec = describe "what a regional build retains" $ do
         -- coordinates)
         n ← atomicModifyIORef' waits (\w → (w + 1, w))
         when (n `mod` 40 == 0) $ do
-          r ← retainedBy ["Env", "CellKnowledge", "Span", "Own", "Node", "Column", "I64#", "I#", "Palette"] ["VPage"] now
+          r ← retainedBy ["Env", "CellKnowledge", "Span", "Own", "Node", "Column", "I64#", "I#", "Palette", "SBS"] ["VPage"] now
           modifyIORef' counts (Map.findWithDefault 0 "VPage" (retConstructors r) :)
       _ ← pure (endBuild pinned b')
       copied ← either fail pure done

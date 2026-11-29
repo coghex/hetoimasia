@@ -510,7 +510,9 @@ findRoot start = go start (0 ∷ Int)
       | otherwise = do
           r ← getRec (KeyLink node)
           case r of
-            Nothing → (,) node <$> implicitRoot node
+            -- only the node asked for may be an implicit root: a child names a stored root, as 'retainedFromRecords' requires
+            Nothing | depth == 0 → (,) node <$> implicitRoot node
+            Nothing → corrupt (MalformedRecord (KeyLink node))
             Just (RecRoot root) → pure (node, root)
             Just (RecChild parent) → go parent (depth + 1)
             Just _ → corrupt (MalformedRecord (KeyLink node))

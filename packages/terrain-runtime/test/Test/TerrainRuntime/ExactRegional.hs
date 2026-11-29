@@ -10,6 +10,7 @@ module Test.TerrainRuntime.ExactRegional (spec) where
 
 import Control.Concurrent.STM (atomically)
 import Control.Monad (foldM, forM, forM_)
+import Data.IORef (modifyIORef', newIORef, readIORef)
 import Data.Int (Int64)
 import Hetoimasia.Terrain.Cell (Cell (..), Column, mkColumn, mkMaterialId)
 import Hetoimasia.Terrain.Residency (Revision (..))
@@ -23,15 +24,19 @@ import Hetoimasia.Terrain.Source (Source, defaultSourceLimits, mkSource)
 import Hetoimasia.Terrain.Runtime.Backed.Backend (Closing (..))
 import Hetoimasia.Terrain.Runtime.Backed.RegionCopy (RegionCopy (..), unpackKnowledge, unpackTerrain)
 import Hetoimasia.Terrain.Runtime.Backed.Gather (GProgress (..), gatherPinLimit, startGatherFloored, stepGather)
+import Hetoimasia.Terrain.Runtime.Backed.Gather (gatherWindow)
 import Hetoimasia.Terrain.Runtime.Backed.Regional (BProgress (..), startBuild, stepBuild)
 import Hetoimasia.Terrain.Runtime.Backed.Surface (changesOfGathered, surfaceCursorAt, surfaceKnown, surfaceProbe, surfaceProbeTop, surfaceStepDown)
 import Hetoimasia.Terrain.Runtime.Backed.Txn (Io (..))
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Types (WorkClass (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format (StoreIdentity (..))
-import Hetoimasia.Terrain.Runtime.Store.Internal.Model (Store)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Model (Store, storeHeader)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Plan (Delta (..))
+import qualified Hetoimasia.Terrain.Runtime.Store.Internal.Plan as Plan
+import Test.TerrainRuntime.Heap (Retained (..), retainedBy)
 import Test.Hspec
 import qualified Test.TerrainRuntime.Storage.Harness as H
-import Test.TerrainRuntime.Store.Harness (H (..), newH, smallSpec)
+import Test.TerrainRuntime.Store.Harness (H (..), fillPlan, newH, runPlanned, smallSpec)
 import qualified Test.TerrainRuntime.Store.Scenes as Scenes
 
 tile ∷ Integer → Integer → Integer → TileCoord
@@ -133,6 +138,7 @@ spec ∷ Spec
 spec = do
   runtimeSpec
   surfaceSpec
+  densitySpec
 
 -- | The columns a surface is read of: the pile beside its narrowed support, the alternating column, the two exact cells either side of the
 -- boundary between two regions vertically, an empty column and a column the history never touches.
@@ -197,3 +203,56 @@ runtimeSpec = describe "a regional build over a store that holds exact runs" $
               BFailed handling → fail ("failed " <> show handling)
               BDrained → fail "drained"
       go b
+
+-- | Two columns of exact cells, one run for every level (alternating cells, so no two coalesce), one of 600 levels and one of 1,200, each gathered at its
+-- cap: past the records the last read holds (at most 256, whatever the column), what a gather holds while it reads grows by the 24 bytes a kept run
+-- is charged, never by the boxed runs of a list.
+densitySpec ∷ Spec
+densitySpec = describe "a gather of a dense exact column" $
+  it "keeps its runs at the charged layout while it reads, and returns every one" $
+    H.withEnv $ \env → do
+      let ident = Scenes.identFor Scenes.yard
+          h0 = newH smallSpec ident
+          few = either (error . show) id (mkColumn 5 5)
+          many = either (error . show) id (mkColumn 6 6)
+          cellAtLevel ∷ Int → Cell
+          cellAtLevel z = if even z then stone else slab
+          recordsOf ∷ Column → Int → [(D.RecordKey, Maybe D.Record)]
+          recordsOf column n = [(D.KeyRun column (fromIntegral z), Just (D.RecRunWith (fromIntegral z + 1) (D.RunValue (D.BodyExact (cellAtLevel z)) Nothing))) | z ← [0 .. n - 1]]
+          records = recordsOf few 600 <> recordsOf many 1200
+      backing ← H.openBacking env ident (hCfg h0)
+      let io = Io (H.envSvc env) backing ExplicitWork
+          commit (h, store) chunk = do
+            let hdr = storeHeader (hStore h)
+                D.Authority a (Revision c) k (Revision st) = D.hAuthority hdr
+                next = hdr {D.hAuthority = D.Authority a (Revision (c + 1)) k (Revision (st + 1)), D.hReplaced = True}
+            plan ← case fillPlan h (Delta (D.hAuthority hdr) next True False 1 chunk) Plan.Ordinary of
+              Right (Plan.Planned p) → pure p
+              Right other → fail ("not planned: " <> show other)
+              Left why → fail why
+            txn ← H.runTxn env backing store plan
+            store' ← H.finishPublish txn
+            h' ← either fail (pure . fst) (runPlanned h (Plan.Planned plan))
+            pure (h', store')
+          chunked xs = case splitAt 60 xs of ([], _) → []; (now, later) → now : chunked later
+      (_, store) ← foldM commit (h0, hStore h0) (chunked records)
+      let peakOf column n = do
+            (pinned, g0) ← either (fail . show) pure (startGatherFloored gatherPinLimit (n + 2) store [(column, 0, fromIntegral n)])
+            peak ← newIORef (0 ∷ Int)
+            let loop g = do
+                  (g', p) ← stepGather io OwnerRunning pinned g
+                  -- the gather's runs, without the window it reads through (its pages are the credit's other half)
+                  r ← retainedBy ["Palette", "Window", "VPage", "Probe", "Store", "Source"] [] g'
+                  modifyIORef' peak (max (retBytes r))
+                  case p of
+                    GMore → loop g'
+                    GBlocked wait → atomically wait >> loop g'
+                    GDone runs → pure runs
+                    other → fail ("a gather ended unexpectedly: " <> show (const () <$> Just other))
+            runs ← loop g0
+            length runs `shouldBe` n
+            (,) <$> readIORef peak <*> pure (gatherWindow g0 `seq` ())
+      (fewBytes, _) ← peakOf few 600
+      (manyBytes, _) ← peakOf many 1200
+      -- 600 more runs hold at most what they are charged, 24 bytes each, and a little more for the container; a boxed list of runs holds over 100 each
+      (manyBytes - fewBytes) `shouldSatisfy` (<= 600 * 32)

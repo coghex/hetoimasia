@@ -1,3 +1,4 @@
+{-# LANGUAGE BangPatterns #-}
 -- | Reading the replacement runs (air or a corner mask) of some columns from a pinned committed version of the store,
 -- through the storage backend, as a resumable state machine.
 --
@@ -53,13 +54,19 @@ module Hetoimasia.Terrain.Runtime.Backed.Gather
 
 import Control.Concurrent.STM (STM, atomically)
 import Data.Int (Int64)
+import Data.Maybe (fromMaybe, isNothing)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
-import Data.Word (Word64)
+import Data.Bits (shiftL, shiftR, (.&.), (.|.))
 import qualified Data.ByteString as BS
+import Data.ByteString.Short (ShortByteString)
+import qualified Data.ByteString.Short as SBS
+import Data.Word (Word64, Word8)
 import qualified Data.Text as Text
-import Hetoimasia.Terrain.Cell (Column)
-import Hetoimasia.Terrain.Discovery (RecordKey (..), RunBody, RunValue (..), recordRun)
+import Hetoimasia.Terrain.Cell (Cell (..), Column)
+import Hetoimasia.Terrain.Discovery (RecordKey (..), RunBody (..), RunValue (..), recordRun)
+import Hetoimasia.Terrain.Palette (Palette, mkPackedBits, packCell, packedBits, unpackCell)
+import Hetoimasia.Terrain.Shape (cornerMaskValue, mkCornerMask)
 import Hetoimasia.Terrain.Runtime.Backed.Backend
 import Hetoimasia.Terrain.Runtime.Backed.Fault
 import Hetoimasia.Terrain.Runtime.Backed.Txn (Io (..))
@@ -97,7 +104,7 @@ import Hetoimasia.Terrain.Runtime.Store.Internal.Plan (IntegrityWhy, RangeStart 
 import Hetoimasia.Terrain.Runtime.Store.Internal.Records (encodeKey)
 import Hetoimasia.Terrain.Runtime.Store.Internal.State (StoreConfig, cfgTotalPages, windowPageBytes)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Protocol (Supply (..))
-import Hetoimasia.Terrain.Runtime.Store.Internal.Tree (Window, windowInsert, windowSize)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Tree (Window, windowInsert, windowPalette, windowSize)
 
 -- | One run of a column as the store holds it: its levels @[lo, hi)@ and what it does to them (air, a corner mask of the
 -- source's own cell, one exact cell, or nothing but naming the void of levels that read the source). The void a run names is
@@ -127,8 +134,8 @@ data Gather = Gather
   -- ^ Times in a row the window filled before the call could finish.
   , gPeak ∷ !Int
   -- ^ The most pages the window held when a ranged read answered.
-  , gRuns ∷ ![GatherRun]
-  -- ^ Runs found, newest first.
+  , gRuns ∷ !(Map Column ShortByteString)
+  -- ^ Runs found, by column, each run as the 24 bytes a kept run is charged ('packGathered'): its two ends and one payload word.
   , gCap ∷ !Int
   -- ^ The most runs the gather may keep: what the ranges it reads can hold ('maxBound' for a load).
   -- Keeping more is a defect, checked at every step.
@@ -221,7 +228,7 @@ startGatherWhere ∷ Bool → Int → Int → Store → [(Column, Int64, Int64)]
 startGatherWhere floored pin cap store columns = case acquireReader store of
   Left refusal → Left (NoPin refusal)
   Right (token, pinned) → case (readerWindow pinned token, readerVersion pinned token) of
-    (Right window, Right version) → Right (pinned, Gather token window columns Nothing pin maxRangeRecords 0 0 [] cap 0 columns Nothing version False Map.empty floored)
+    (Right window, Right version) → Right (pinned, Gather token window columns Nothing pin maxRangeRecords 0 0 Map.empty cap 0 columns Nothing version False Map.empty floored)
     _ → Left PinRefused
 
 -- | A gather on a pin its caller already holds and keeps (a regional build's one committed version):
@@ -230,7 +237,7 @@ startGatherWhere floored pin cap store columns = case acquireReader store of
 -- takes the window back with 'gatherWindow' for its next read on the same pin. Its window may pin the
 -- pages it is given (the reader's whole credit, 'gatherPinLimit', in production): what it keeps is charged to its caller's reservation, as a load's is.
 gatherOnPin ∷ Int → ReaderToken → Word64 → Window → Map PageNo Condition → Int → [(Column, Int64, Int64)] → Gather
-gatherOnPin pin token version window refused cap columns = Gather token window columns Nothing pin maxRangeRecords 0 0 [] cap 0 columns Nothing version False refused False
+gatherOnPin pin token version window refused cap columns = Gather token window columns Nothing pin maxRangeRecords 0 0 Map.empty cap 0 columns Nothing version False refused False
 
 -- | The window the gather reads through, for the next read on the same pin.
 gatherWindow ∷ Gather → Window
@@ -274,7 +281,7 @@ stepGather io closing store g = case gFetch g of
   Nothing
     | gDraining g → pure (g, GDrained)
     | otherwise → case gColumns g of
-        [] → pure (g, GDone (reverse (gRuns g)))
+        [] → pure (g, maybe (GFailed (HandleDefect "a kept run did not unpack")) GDone (unpackGathered (windowPalette (gWindow g)) (gRuns g)))
         (column, from, to) : rest →
           -- A COLUMN IS READ ONLY OVER THE LEVELS ITS REQUEST NEEDS: from the run at or below the range's
           -- floor (a run that began below it may reach into it), up to the first run that starts at or past
@@ -298,11 +305,14 @@ stepGather io closing store g = case gFetch g of
                       next = case reverse records of
                         (key, _) : _ → Just (RangeAfter key)
                         [] → Nothing
-                      g' = g {gRuns = reverse mine <> gRuns g, gKept = gKept g + length mine, gStrikes = 0, gPeak = max (gPeak g) (windowSize (gWindow g))}
+                      runsKept = keepRuns (windowPalette (gWindow g)) mine (gRuns g)
+                      g' = g {gRuns = fromMaybe (gRuns g) runsKept, gKept = gKept g + length mine, gStrikes = 0, gPeak = max (gPeak g) (windowSize (gWindow g))}
                    in pure $
                         -- WHAT IS KEPT NEVER PASSES THE CAP, at any step: the cap is what the ranges can hold
                         -- (disjoint runs, at least a level each), so passing it is a defect
-                        if gKept g' > gCap g
+                        if isNothing runsKept
+                          then (g, GFailed (HandleDefect "a run named a cell the arena's palette cannot pack"))
+                        else if gKept g' > gCap g
                           then (g, GFailed (HandleDefect (Text.pack ("a read kept " <> show (gKept g') <> " runs, more than the " <> show (gCap g) <> " its ranges can hold"))))
                           else
                             if ended
@@ -384,3 +394,59 @@ supplied closing cfg page window outcome = case reactTo closing JkRead outcome o
   GotMismatch why → Left (HandleDefect why)
   where
     mismatch = Left (HandleDefect "a read job answered with another kind of outcome")
+
+-- | Keep gathered runs beside those already kept: each column's runs are appended to its bytes, so what a gather holds while it reads is the 24
+-- bytes a run is charged (two ends and a payload word) and not the boxed tuples of a list. 'Nothing' for a run that has no packed form.
+keepRuns ∷ Palette → [GatherRun] → Map Column ShortByteString → Maybe (Map Column ShortByteString)
+keepRuns palette runs kept = do
+  packed ← traverse (\(col, lo, hi, body) → (,) col <$> packGathered palette lo hi body) runs
+  let byColumn = Map.fromListWith (\new old → old <> new) [(col, [bytes]) | (col, bytes) ← packed]
+  Just (Map.foldlWithKey' (\acc col chunks → Map.insertWith (\new old → SBS.append old new) col (SBS.concat chunks) acc) kept byColumn)
+
+-- | One gathered run as 24 bytes: its lower and upper ends and one payload word, whose top byte is the kind (0 air, 1 a mask, 2 an exact cell, 3 a
+-- run that only names a void) and whose low bits are the mask or the arena palette's packed cell.
+packGathered ∷ Palette → Int64 → Int64 → RunBody → Maybe ShortByteString
+packGathered palette lo hi body = (\payload → SBS.pack (be64 (fromIntegral lo) <> be64 (fromIntegral hi) <> be64 payload)) <$> payloadOf
+  where
+    payloadOf = case body of
+      BodyAir → Just 0
+      BodyMask mask → Just ((1 `shiftL` 56) .|. fromIntegral (cornerMaskValue mask))
+      BodyExact cell → case (cell, packCell palette cell) of
+        (Air, _) → Nothing
+        (_, Right packed) → Just ((2 `shiftL` 56) .|. fromIntegral (packedBits packed))
+        (_, Left _) → Nothing
+      BodySource → Just (3 `shiftL` 56)
+
+-- | The runs of every column, in column order and in level order within a column, from their packed bytes.
+unpackGathered ∷ Palette → Map Column ShortByteString → Maybe [GatherRun]
+unpackGathered palette kept = concat <$> traverse one (Map.toAscList kept)
+  where
+    one (col, bytes) = traverse (\chunk → (\(lo, hi, body) → (col, lo, hi, body)) <$> unpackRun chunk) (chunksOf 24 (SBS.unpack bytes))
+    chunksOf n xs = case splitAt n xs of
+      ([], _) → []
+      (now, later) → now : chunksOf n later
+    unpackRun chunk
+      | length chunk /= 24 = Nothing
+      | otherwise =
+          let (a, rest) = splitAt 8 chunk
+              (b, c) = splitAt 8 rest
+              payload = word64 c
+              kind = payload `shiftR` 56
+              low = payload .&. 0x00FFFFFFFFFFFFFF
+              !lo = fromIntegral (word64 a) ∷ Int64
+              !hi = fromIntegral (word64 b) ∷ Int64
+           in (\ !body → (lo, hi, body)) <$> case kind of
+                0 → Just BodyAir
+                1 → BodyMask <$> either (const Nothing) Just (mkCornerMask (fromIntegral low))
+                2 → do
+                  packed ← either (const Nothing) Just (mkPackedBits (fromIntegral low))
+                  cell ← either (const Nothing) Just (unpackCell palette packed)
+                  if cell == Air then Nothing else Just (BodyExact cell)
+                3 → Just BodySource
+                _ → Nothing
+
+be64 ∷ Word64 → [Word8]
+be64 w = [fromIntegral (w `shiftR` s) | s ← [56, 48 .. 0]]
+
+word64 ∷ [Word8] → Word64
+word64 = foldl (\acc b → (acc `shiftL` 8) .|. fromIntegral b) 0

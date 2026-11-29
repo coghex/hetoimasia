@@ -141,7 +141,7 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Tree
   , lookupKeyWith
   , livePageAt
   , floorKey
-  , floorKeyUnchecked
+  , leafBoundary
   , floorKeyWith
   , ceilKey
   , ceilKeyWith
@@ -1074,13 +1074,6 @@ floorKeyWith ∷ Bool → TreeId → Maybe Ref → ByteString → M (Maybe (Byte
 floorKeyWith _ _ Nothing _ = pure Nothing
 floorKeyWith memo tree (Just root) k = validateLandingWith memo tree (Just root) k 0 >> floorDescent tree root k
 
--- | 'floorKey' without the check of the landing's neighbouring subtrees, for a read that made it for a key beside this one (the entry before
--- an entry it found: the pages of that check hold this descent's path, so it loads none of its own). The descent still checks every page
--- against the bounds its parent gives it.
-floorKeyUnchecked ∷ TreeId → Maybe Ref → ByteString → M (Maybe (ByteString, ByteString))
-floorKeyUnchecked _ Nothing _ = pure Nothing
-floorKeyUnchecked tree (Just root) k = floorDescent tree root k
-
 -- | The descent of a floor lookup: to the leaf the key leads to, and into the extreme leaf of the neighbour before it when that leaf holds no
 -- entry at or below the key.
 floorDescent ∷ TreeId → Ref → ByteString → M (Maybe (ByteString, ByteString))
@@ -1099,20 +1092,47 @@ floorDescent tree root k = go root Nothing Nothing Nothing
               Nothing
                 | i > 0 →
                     let (plo, phi) = childBounds lo hi es (i - 1)
-                     in extreme False (snd (es !! (i - 1))) plo phi (Just (nLevel n - 1))
+                     in extremeEntry tree False (snd (es !! (i - 1))) plo phi (Just (nLevel n - 1))
                 | otherwise → pure Nothing
-    extreme leftmost ref lo hi lvl = do
+
+-- | The first (or last) entry of the subtree a reference names, read through its bounds.
+extremeEntry ∷ TreeId → Bool → Ref → Maybe ByteString → Maybe ByteString → Maybe Int → M (Maybe (ByteString, ByteString))
+extremeEntry tree leftmost ref lo hi lvl = do
+  n ← loadChecked tree lo hi lvl ref
+  case nBody n of
+    NLeaf es → pure (if leftmost then headMaybe es else lastMaybe es)
+    NInner es →
+      let i = if leftmost then 0 else length es - 1
+          (lo', hi') = childBounds lo hi es i
+       in extremeEntry tree leftmost (snd (es !! i)) lo' hi' (Just (nLevel n - 1))
+
+lastMaybe ∷ [a] → Maybe a
+lastMaybe [] = Nothing
+lastMaybe xs = Just (last xs)
+
+headMaybe ∷ [a] → Maybe a
+headMaybe [] = Nothing
+headMaybe (x : _) = Just x
+
+-- | The two entries that meet at the boundary between the leaf a key leads to and the leaf before it: the last entry of the leaf before it
+-- ('Nothing' for the first leaf of the tree) and the first entry of the leaf the key leads to. For a read that has checked the landing's
+-- neighbouring subtrees for a key in this leaf: the pages of that check hold this descent's path and that leaf, so it loads none of its own. Every
+-- page is still checked against the bounds its parent gives it.
+leafBoundary ∷ TreeId → Maybe Ref → ByteString → M (Maybe (ByteString, ByteString), Maybe (ByteString, ByteString))
+leafBoundary _ Nothing _ = pure (Nothing, Nothing)
+leafBoundary tree (Just root) k = go root Nothing Nothing Nothing Nothing
+  where
+    go ref lo hi lvl left = do
       n ← loadChecked tree lo hi lvl ref
       case nBody n of
-        NLeaf es → pure (if leftmost then headMaybe es else lastMaybe es)
-        NInner es →
-          let i = if leftmost then 0 else length es - 1
+        NLeaf es → do
+          before ← maybe (pure Nothing) (\(r, plo, phi, plvl) → extremeEntry tree False r plo phi plvl) left
+          pure (before, headMaybe es)
+        NInner es → do
+          let i = maybe 0 id (chooseChild k es)
               (lo', hi') = childBounds lo hi es i
-           in extreme leftmost (snd (es !! i)) lo' hi' (Just (nLevel n - 1))
-    lastMaybe [] = Nothing
-    lastMaybe xs = Just (last xs)
-    headMaybe [] = Nothing
-    headMaybe (x : _) = Just x
+              left' = if i > 0 then let (plo, phi) = childBounds lo hi es (i - 1) in Just (snd (es !! (i - 1)), plo, phi, Just (nLevel n - 1)) else left
+          go (snd (es !! i)) lo' hi' (Just (nLevel n - 1)) left'
 
 -- | The least entry whose key is at least (or, when strict, greater than) the key.
 ceilKey ∷ TreeId → Bool → Maybe Ref → ByteString → M (Maybe (ByteString, ByteString))

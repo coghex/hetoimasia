@@ -8,6 +8,7 @@
 module Test.TerrainRuntime.Store.Placement (spec) where
 
 import Control.Monad (foldM, forM_)
+import Data.List (isInfixOf)
 import Data.Word (Word64)
 import Hetoimasia.Terrain.Cell (Cell (..), Column, mkColumn, mkMaterialId, mkZRange)
 import Hetoimasia.Terrain.Residency (Revision (..))
@@ -103,6 +104,8 @@ pairSpec = describe "certified replacements through the page-resident store" $ d
   let yardRun = newRun smallSpec yard 64
       yardSource = sourceOf yard
       pile = tile 16 2 4
+      columnAt' x y = either (error . show) id (mkColumn x y)
+      exactRunsAt ref c = [r | (c', r, _) ← retainedExactRuns ref, c' == c]
       support = tile 15 2 3
       request changes = [entry yardSource changes support (stoneCorner 7), entry yardSource changes pile stone]
   it "stores a pile that reaches one full cell across a region boundary, and the stored cells equal the pure overlay's" $ do
@@ -118,17 +121,25 @@ pairSpec = describe "certified replacements through the page-resident store" $ d
     pendingAfterPair `shouldSatisfy` (> 0)
     -- eviction: every read below starts from an empty window over the disk
     must (compareRecords (retainedRecords (runRef run1)) (runH run1))
-    -- one removal that reopens the filled cell, then one narrowing in a column that holds an exact run
-    run2 ← must (removeCell run1 pile)
+    -- one narrowing of a source cell in a column that holds the pile's exact run
+    changes1 ← must (storeChanges run1)
+    cellAt yardSource changes1 pile `shouldBe` stone
+    exactRunsAt (runRef run1) (columnAt' 16 2) `shouldSatisfy` (not . null)
+    run2 ← must (narrowCell run1 (tile 16 2 3) (mask 12))
+    must (compareRecords (retainedRecords (runRef run2)) (runH run2))
     changes2 ← must (storeChanges run2)
-    cellAt yardSource changes2 pile `shouldBe` Air
-    run3 ← must (narrowCell run2 (tile 16 2 3) (mask 12))
+    Just narrowed ← pure (narrowedCell (cellAt yardSource changes1 (tile 16 2 3)) (mask 12))
+    cellAt yardSource changes2 (tile 16 2 3) `shouldBe` narrowed
+    cellAt yardSource changes2 pile `shouldBe` stone
+    -- then the removal that reopens the filled cell
+    run3 ← must (removeCell run2 pile)
+    must (compareRecords (retainedRecords (runRef run3)) (runH run3))
     changes3 ← must (storeChanges run3)
-    Just narrowed ← pure (narrowedCell (cellAt yardSource changes2 (tile 16 2 3)) (mask 12))
+    cellAt yardSource changes3 pile `shouldBe` Air
     cellAt yardSource changes3 (tile 16 2 3) `shouldBe` narrowed
     -- the pending discovery drains to the model's own knowledge
     (run4, _) ← must (drain run3)
-    must (compareKnowledge run4 [pile, support, tile 15 2 4, tile 16 2 5])
+    must (compareKnowledge run4 [pile, support, tile 15 2 4, tile 16 2 5, tile 16 2 3])
   it "stores alternating exact payloads at every level of a column, one placement after another" $ do
     let levels = [4 .. 9]
         cellAtLevel z = if even z then stone else slab
@@ -226,23 +237,22 @@ boundsSpec = describe "the joint edit's bounds, counted from the one explicit-ed
     -- the RAM of the minimum explicit edit, the certificate's buffers among its scratch, holds, and the step below it fails
     (minimumRemovalRam <= txnRamLimit, txnRamLimit - 64 * 1024 < minimumRemovalRam) `shouldBe` (True, True)
   it "refuses with the typed disk-allowance and retirement-backlog results, each leaving the committed root, the pending work and a pinned reader's answers as they were" $ do
-    let entriesAt run z = let changes = overlayOfRef (runRef run) in [entry (sourceOf yard) changes (tile 15 2 z) (stoneCorner 7), entry (sourceOf yard) changes (tile 16 2 (z + 1)) stone]
-        -- a pair that fills the cell above a new support, one level up from the last
-        first = \run → entriesAt run 3
-        second = \run → [entry (sourceOf yard) (overlayOfRef (runRef run)) (tile 3 3 4) stone]
+    let first run = let changes = overlayOfRef (runRef run) in [entry (sourceOf yard) changes (tile 15 2 3) (stoneCorner 7), entry (sourceOf yard) changes (tile 16 2 4) stone]
+        -- a second pair, of two changed cells again, in another place
+        second run = let changes = overlayOfRef (runRef run) in [entry (sourceOf yard) changes (tile 3 3 4) stone, entry (sourceOf yard) changes (tile 4 3 4) stone]
         column = either (error . show) id (mkColumn 16 2)
-        answersOf run = do
-          (tok, store) ← must (either (Left . show) Right (acquireReader (hStore (runH run))))
-          let h = (runH run) {hStore = store}
-          pure (through h tok (\win → readerFloorRun store tok win column 4), (storeVersion store, storeHeader store))
         refusedWith expected run entries = do
-          pinnedBefore ← answersOf run
-          outcome ← must (placeUnplanned (runH run) (\win → planReplacementWith standardBounds (runEnv run) (hStore (runH run)) win entries))
+          -- the reader is pinned in the store the planner plans against, and every answer is read through that one token
+          (tok, store) ← must (either (Left . show) Right (acquireReader (hStore (runH run))))
+          let pinned = (runH run) {hStore = store}
+              answer = through pinned tok (\win → readerFloorRun store tok win column 4)
+              state = (storeVersion store, storeHeader store)
+          answer `shouldSatisfy` (\r → case r of Right (Just (4, 5, RunValue (BodyExact _) _)) → True; _ → False)
+          outcome ← must (placeUnplanned pinned (\win → planReplacementWith standardBounds (runEnv run) store win entries))
           outcome `shouldSatisfy` expected
-          -- nothing was claimed and nothing changed: the root, the pending work and what a reader of the version reads
-          pinnedAfter ← answersOf run
-          pinnedAfter `shouldBe` pinnedBefore
-          pendingObligations (storeHeader (hStore (runH run))) `shouldSatisfy` (> 0)
+          -- nothing was claimed and nothing changed: the root, the pending work, and what the reader of the version reads through its token
+          (through pinned tok (\win → readerFloorRun store tok win column 4), (storeVersion store, storeHeader store)) `shouldBe` (answer, state)
+          pendingObligations (storeHeader store) `shouldSatisfy` (> 0)
         isDiskFull = \case PlacedBy (Refused (Capacity (DiskFull {}))) → True; _ → False
         isBacklog = \case PlacedBy (Refused (Capacity (RetirementBacklog {}))) → True; _ → False
     -- an allowance that holds the supported minimum edit and no more: the first pair fits, the claim of the next does not
@@ -258,10 +268,10 @@ boundsSpec = describe "the joint edit's bounds, counted from the one explicit-ed
     q1 ← placed q0 {runH = (runH q0) {hStore = pinnedStore}} (first q0)
     q2 ← placed q1 (second q1)
     storeRetired q2 `shouldSatisfy` (> 0)
-    let forged = modifyRoots (\r → r {rRetiredPages = toInteger' maxRetiredPages, rHw = rHw r + (toInteger' maxRetiredPages - rRetiredPages r)})
-        toInteger' = fromIntegral
+    let forged = modifyRoots (\r → r {rRetiredPages = fromIntegral maxRetiredPages, rHw = rHw r + (fromIntegral maxRetiredPages - rRetiredPages r)})
         q3 = q2 {runH = (runH q2) {hStore = forged (hStore (runH q2))}}
-    refusedWith isBacklog q3 [entry (sourceOf yard) (overlayOfRef (runRef q3)) (tile 3 3 5) stone]
+        third = let changes = overlayOfRef (runRef q3) in [entry (sourceOf yard) changes (tile 5 3 4) stone, entry (sourceOf yard) changes (tile 6 3 4) stone]
+    refusedWith isBacklog q3 third
   it "completes the pair under a RAM bound forced to its own charge and is refused one byte below it, with the store as it was" $ do
     let run = newRun smallSpec yard 64
         source = sourceOf yard
@@ -316,6 +326,17 @@ integritySpec = describe "records that break the rules of their history" $ do
     forM_ [(KeyRun col 5, Just (withBorn past)), (KeyLink past, Just (RecRoot (Root 1 True)))] $ \(k, r) → do
       h ← commitWith True (newH smallSpec ident) [(k, r)]
       readTree h (\s tok w → readerLookup s tok w k) >>= (`shouldSatisfy` either (const False) (const True))
+  it "follows a child to a stored root only: a child whose parent has no record is an integrity result at the read, not an unknown void" $ do
+    let env = envFor (limitsWith 64) yard
+        parent = born 1
+        child = RunNode col 0
+    -- the parent is born in the version's own revision, so the node is allowed, and it has no root record
+    h ← commitWith True (newH smallSpec ident) [(KeyLink child, Just (RecChild parent))]
+    knowledgeThrough h (\prov → queryNodeClass env prov child) `shouldSatisfy` either (isInfixOf "MalformedRecord") (const False)
+    -- a node with no record at all is the implicit root of its own class, and a stored root is found
+    knowledgeThrough h (\prov → queryNodeClass env prov (RunNode col 9)) `shouldBe` Right (RunNode col 9)
+    h2 ← commitWith True h [(KeyLink parent, Just (RecRoot (Root 2 False)))]
+    knowledgeThrough h2 (\prov → queryNodeClass env prov child) `shouldBe` Right parent
   it "refuses runs that overlap across a boundary between two leaves, at the floor read and the range read that meet them" $ do
     -- two hundred plain runs in one column fill two leaves; the last run of the first leaf then reaches past the first run of the second
     let runLo i = 10 * i ∷ Integer
@@ -332,10 +353,12 @@ integritySpec = describe "records that break the rules of their history" $ do
     -- a sound tree reads sound: the floor read at the start of the second leaf and the range across the boundary
     readTree h1 (\s tok w → readerFloorRun s tok w col sepLo) >>= (`shouldSatisfy` either (const False) (const True))
     readTree h1 (\s tok w → readerRange s tok w TreeRuns (Plan.RangeFloor (KeyRun col (sepLo - 1))) 4) >>= (`shouldSatisfy` either (const False) (const True))
-    -- the run before the boundary is rewritten to cover the first run after it
-    h2 ← commitWith True h1 [(KeyRun col (sepLo - 10), Just (stoneRun (sepLo + 3)))]
-    readTree h2 (\s tok w → readerFloorRun s tok w col (sepLo + 1)) >>= (`shouldSatisfy` refusedRead)
-    readTree h2 (\s tok w → readerRange s tok w TreeRuns (Plan.RangeFloor (KeyRun col (sepLo - 1))) 4) >>= (`shouldSatisfy` refusedRead)
+    -- the run before the boundary is rewritten to reach past the first runs after it: the floor read of a LATER run of the second leaf, whose
+    -- immediate neighbour is sound, and the range from it, still meet the overlap at the boundary
+    h2 ← commitWith True h1 [(KeyRun col (sepLo - 10), Just (stoneRun (sepLo + 100)))]
+    forM_ [sepLo + 1, sepLo + 25] $ \z → do
+      readTree h2 (\s tok w → readerFloorRun s tok w col z) >>= (`shouldSatisfy` refusedRead)
+      readTree h2 (\s tok w → readerRange s tok w TreeRuns (Plan.RangeFloor (KeyRun col z)) 4) >>= (`shouldSatisfy` refusedRead)
     readTree h2 (\s tok w → readerRange s tok w TreeRuns (Plan.RangeFrom (KeyRun col sepLo)) 4) >>= (`shouldSatisfy` refusedRead)
   where
     treeOfKeyFor = \case KeyRun _ _ → TreeRuns; KeyLink _ → TreeLinks; KeyTodo _ → TreeTodo
