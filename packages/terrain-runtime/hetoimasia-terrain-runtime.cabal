@@ -145,6 +145,7 @@ library backed
         Hetoimasia.Terrain.Runtime.Backed.Probe
         Hetoimasia.Terrain.Runtime.Backed.Query
         Hetoimasia.Terrain.Runtime.Backed.RegionCopy
+        Hetoimasia.Terrain.Runtime.Backed.Surface
         Hetoimasia.Terrain.Runtime.Backed.Regional
         Hetoimasia.Terrain.Runtime.Backed.Txn
         Hetoimasia.Terrain.Runtime.Backed.WriteProbe

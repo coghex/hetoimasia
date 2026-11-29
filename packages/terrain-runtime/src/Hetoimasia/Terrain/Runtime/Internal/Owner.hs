@@ -45,8 +45,8 @@ import Hetoimasia.Foundation.Log (Component, logError, logInfo, unsafeComponent)
 import Hetoimasia.Foundation.Resource (Scoped, composeCleanup)
 import Hetoimasia.Foundation.Worker (StopToken, WorkerDefinition, stopRequested, workerDefinition)
 import Hetoimasia.Terrain.Cell (Cell (..), Column (..))
-import Hetoimasia.Terrain.Changes (emptyChanges, narrowedCell)
-import Hetoimasia.Terrain.Coordinate (RegionCoord (..), axisValue, decomposeTile, regionLevels)
+import Hetoimasia.Terrain.Changes (narrowedCell)
+import Hetoimasia.Terrain.Coordinate (RegionCoord (..), decomposeTile, regionLevels)
 import qualified Hetoimasia.Terrain.Query as Q
 import qualified Hetoimasia.Terrain.Discovery as D
 import Hetoimasia.Terrain.Palette (Palette)
@@ -56,6 +56,7 @@ import Hetoimasia.Terrain.Resident (Resident, discardRegion, emptyResident)
 import Hetoimasia.Terrain.Runtime.Backed.Backend (Handling (..))
 import Hetoimasia.Terrain.Runtime.Backed.Txn (Done (..), runDraining, runTicket)
 import Hetoimasia.Terrain.Runtime.Backed.Gather (GatherRun, gatherDraining)
+import Hetoimasia.Terrain.Runtime.Backed.Surface (surfaceKnown, surfaceProbeTop, surfaceStepDown)
 import Hetoimasia.Terrain.Runtime.Backed.Query (queryDraining)
 import Hetoimasia.Terrain.Runtime.Backed.Probe (probeDraining)
 import Hetoimasia.Terrain.Runtime.Backed.Growth (growthDraining)
@@ -964,7 +965,7 @@ stageFromRuns svc rid runs revision = do
             -- empty gap.
             CSurface column
               | probing
-              , Just top ← maximumOf (maybe [] (\t → [axisValue (Q.occupiedLevel t) + 1]) (Q.highestOccupied source emptyChanges column) <> [hi | (_, _, hi, _) ← runs]) →
+              , Just top ← surfaceProbeTop source column runs →
                   -- only for a request still live: one cancelled or ended meanwhile keeps nothing
                   atomically $ modifySt svc $ \s → case Map.lookup rid (stateRequests s) of
                     Just q | (case reqPhase q of Done → False; _ → True) →
@@ -976,9 +977,7 @@ stageFromRuns svc rid runs revision = do
                     _ → s
               | not probing
               , Just (lo, _) ← window
-              , let foundLevel = axisValue . Q.occupiedLevel <$> Q.highestOccupied source changes column
-              , maybe True (< lo) foundLevel
-              , Just top ← maximumOf (maybe [] (\f → [f + 1]) foundLevel <> maybe [] (\(rlo, rhi) → [if rhi <= lo then rhi else rlo]) (floorRunAt lo runs)) →
+              , Just top ← surfaceStepDown source column changes lo runs →
                   atomically $ modifySt svc $ \s → case (Map.lookup rid (stateRequests s), surfaceWindow s column) of
                     (Just q, Just (lo', hi')) | (case reqPhase q of Done → False; _ → True) →
                       let deeper = max 1 (min (fromIntegral (Q.limitRangeLevels (configQueryLimits config))) (2 * (hi' - lo')))
@@ -1005,11 +1004,7 @@ stageFromRuns svc rid runs revision = do
     surfaceWindow s column = case commandRanges (Map.lookup rid (stateSurfaceWindow s)) (CSurface column) of
       [(_, lo, hi)] → Just (lo, hi)
       _ → Nothing
-    maximumOf xs = if null xs then Nothing else Just (maximum xs)
-    -- the run with the greatest start at or below a level: the one the gather kept as the nearest below its window
-    floorRunAt level runs' = case [(rlo, rhi) | (_, rlo, rhi, _) ← runs', rlo <= level] of
-      [] → Nothing
-      candidates → Just (maximum candidates)
+
 
 -- | Run one request's preparation under its credits (R1). From here to the safe point at its end,
 -- nothing the request holds is released, whoever cancels it, releases its lease or closes its arena

@@ -91,8 +91,8 @@ import Data.Text (Text)
 import Data.Maybe (isJust)
 import qualified Data.Text as Text
 import Data.Word (Word64)
-import Hetoimasia.Terrain.Cell (Column (..), mkZRange)
-import Hetoimasia.Terrain.Changes (ChangeLimits (..), Changes, changeColumnBytes, changesFromRuns, replacementRunBytes)
+import Hetoimasia.Terrain.Cell (Column (..))
+import Hetoimasia.Terrain.Changes (ChangeLimits (..), Changes, changeColumnBytes, replacementRunBytes)
 import qualified Hetoimasia.Terrain.Query as Q
 import Hetoimasia.Terrain.Segment (decodedCellBytes, maxSegmentLevels, maxSegmentPayloadBytes)
 import qualified Hetoimasia.Terrain.Connectivity as C
@@ -103,6 +103,7 @@ import Hetoimasia.Terrain.Residency (ArenaId (..), RequestId, Revision (..))
 import Hetoimasia.Terrain.Runtime.Backed.Backend
 import Hetoimasia.Terrain.Runtime.Backed.Fault
 import Hetoimasia.Terrain.Runtime.Backed.Gather
+import Hetoimasia.Terrain.Runtime.Backed.Surface (changesOfGathered)
 import Hetoimasia.Terrain.Runtime.Backed.Query
 import Hetoimasia.Terrain.Runtime.Backed.Probe
 import Hetoimasia.Terrain.Runtime.Backed.RegionCopy (RegionCopy)
@@ -273,18 +274,9 @@ putStore aid store st =
     , stateClosing = Map.adjust (\c → c {closingStore = store}) aid (stateClosing st)
     }
 
--- | The runs a gather read, air, a corner mask or an exact cell, as the pure terrain model's changes. A run that only names a void
--- changes no cell and is left out.
+-- | The runs a gather read as the pure terrain model's changes ('changesOfGathered').
 changesOfRuns ∷ Config → [GatherRun] → Either Text Changes
-changesOfRuns _ runs = do
-  retained ← traverse retainedRun runs
-  -- the read was funded for exactly these runs (its cap held at every step), and coalescing never adds one:
-  -- the bound is theirs, not the edit staging's
-  either (Left . Text.pack . show) Right (changesFromRuns (ChangeLimits (length runs)) (concat retained))
-  where
-    retainedRun (column, lo, hi, body) = case D.bodyRetained body of
-      Nothing → Right []
-      Just kept → either (Left . Text.pack . show) (\r → Right [(column, r, kept)]) (mkZRange (toInteger lo) (toInteger hi))
+changesOfRuns _ = changesOfGathered
 
 -- ---------------------------------------------------------------------------
 -- Pause

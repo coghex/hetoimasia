@@ -11,19 +11,24 @@ module Test.TerrainRuntime.ExactRegional (spec) where
 import Control.Concurrent.STM (atomically)
 import Control.Monad (foldM, forM_)
 import qualified Data.Map.Strict as Map
-import Hetoimasia.Terrain.Cell (Cell (..), mkMaterialId)
+import Data.Int (Int64)
+import Hetoimasia.Terrain.Cell (Cell (..), Column, mkColumn, mkMaterialId)
 import Hetoimasia.Terrain.Changes (CellReplacement (..), ChangeLimits (..), Changes, Retained (..), changesFromRuns)
-import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord, decomposeTile, tileCoord)
+import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord, axisValue, decomposeTile, tileCoord)
 import qualified Hetoimasia.Terrain.Discovery as D
+import qualified Hetoimasia.Terrain.Query as Q
 import Hetoimasia.Terrain.Query (cellAt)
 import Hetoimasia.Terrain.Shape (mkCornerMask, mkShapeId)
 import Hetoimasia.Terrain.Source (Source, defaultSourceLimits, mkSource)
 import Hetoimasia.Terrain.Runtime.Backed.Backend (Closing (..))
 import Hetoimasia.Terrain.Runtime.Backed.RegionCopy (RegionCopy (..), unpackKnowledge, unpackTerrain)
+import Hetoimasia.Terrain.Runtime.Backed.Gather (GProgress (..), gatherPinLimit, startGatherFloored, stepGather)
 import Hetoimasia.Terrain.Runtime.Backed.Regional (BProgress (..), startBuild, stepBuild)
+import Hetoimasia.Terrain.Runtime.Backed.Surface (changesOfGathered, surfaceKnown, surfaceProbe, surfaceProbeTop, surfaceStepDown)
 import Hetoimasia.Terrain.Runtime.Backed.Txn (Io (..))
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Types (WorkClass (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format (StoreIdentity (..))
+import Hetoimasia.Terrain.Runtime.Store.Internal.Model (Store)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan (Planned (..), TxClass (..))
 import Test.Hspec
 import qualified Test.TerrainRuntime.Storage.Harness as H
@@ -65,43 +70,102 @@ stages =
   , [(tile 4 4 32, stone)]
   ]
 
+-- | The stores of a history, one for each stage: the file's versions, each a store a reader can pin, and the pure runs they were written from.
+versions ∷ H.Env → IO (StoreIdentity, Io, [(Scenes.Run, Store)])
+versions env = do
+  let ident = Scenes.identFor Scenes.yard
+      h0 = newH smallSpec ident
+  backing ← H.openBacking env ident (hCfg h0)
+  let io = Io (H.envSvc env) backing ExplicitWork
+      -- the pure history: a run after every stage, each placed by the production planner and checked against the reference
+      stage (run, done) entries = do
+        let observed = [CellReplacement t (cellAt source (overlayOf (Scenes.runRef run)) t) final | (t, final) ← entries]
+        placed ← either fail pure (Scenes.placeCells run observed)
+        case placed of
+          Scenes.Placed run' → pure (run', done <> [run'])
+          other → fail ("a stage was not placed: " <> show other)
+  (_, runs) ← foldM stage (Scenes.newRun smallSpec Scenes.yard 64, []) stages
+  -- the records of each stage written as one delta over the one before
+  let commit (h, store, olds) run = do
+        let new = Map.fromList (D.retainedRecords (Scenes.runRef run))
+            writes = [(k, Just r) | (k, r) ← Map.toList new, Map.lookup k olds /= Just r] <> [(k, Nothing) | k ← Map.keys (Map.difference olds new)]
+        (h', store') ← foldM write (h, store) (chunks writes)
+        pure (h', store', new)
+      write (h, store) records = do
+        plan ← case fillPlan h (deltaFor (hStore h) True False 1 records) Ordinary of
+          Right (Planned p) → pure p
+          Right other → fail ("the records were not planned: " <> show other)
+          Left why → fail ("the records were not planned: " <> why)
+        txn ← H.runTxn env backing store plan
+        store' ← H.finishPublish txn
+        h' ← either fail (pure . fst) (runPlanned h (Planned plan))
+        pure (h', store')
+      chunks xs = case splitAt 64 xs of
+        ([], _) → []
+        (now, later) → now : chunks later
+  (_, stores) ← foldM (\(acc, ss) run → (\acc'@(_, s, _) → (acc', ss <> [s])) <$> commit acc run) ((h0, hStore h0, Map.empty), []) runs
+  pure (ident, io, zip runs stores)
+
+-- | The runs a floored gather reads over some ranges of a version.
+gatherRuns ∷ Io → Store → [(Column, Int64, Int64)] → IO [(Column, Int64, Int64, D.RunBody)]
+gatherRuns io store ranges = do
+  (pinned, g0) ← either (fail . show) pure (startGatherFloored gatherPinLimit (length ranges * 64 + length ranges) store ranges)
+  let loop g = do
+        (g', p) ← stepGather io OwnerRunning pinned g
+        case p of
+          GMore → loop g'
+          GBlocked wait → atomically wait >> loop g'
+          GDone runs → pure runs
+          other → fail ("a gather ended unexpectedly: " <> show (const () <$> Just other))
+  loop g0
+
+-- | A surface read through a version as the service reads it: the first read finds where the windows start, and each window steps down.
+surfaceThrough ∷ Io → Store → Column → IO (Maybe Int64)
+surfaceThrough io store column = start
+  where
+    levels = 8
+    start = do
+      runs ← gatherRuns io store [(column, fst surfaceProbe, snd surfaceProbe)]
+      case surfaceProbeTop source column runs of
+        Nothing → pure (answer emptyOverlay)
+        Just top → slide (top - levels, top)
+    slide (lo, hi) = do
+      runs ← gatherRuns io store [(column, lo, hi)]
+      changes ← either (fail . show) pure (changesOfGathered (surfaceKnown source column hi runs))
+      case surfaceStepDown source column changes lo runs of
+        Nothing → pure (answer changes)
+        Just top → let top' = min lo top in slide (top' - 2 * (hi - lo), top')
+    answer changes = axisValue . Q.occupiedLevel <$> Q.highestOccupied source changes column
+    emptyOverlay = either (error . show) id (changesFromRuns (ChangeLimits maxBound) [])
+
 spec ∷ Spec
-spec = describe "a regional build over a store that holds exact runs" $
+spec = do
+  runtimeSpec
+  surfaceSpec
+
+-- | The surface and the column of a version, read by windows over the exact runs, equal the pure query's: a solid above the source's top, a
+-- solid in a source-air gap, restored cells and an empty column.
+surfaceSpec ∷ Spec
+surfaceSpec = describe "a surface read over a store that holds exact runs" $
+  it "finds the highest occupied cell of a column as the pure query does, for every committed version" $
+    H.withEnv $ \env → do
+      (_, io, versionsHere) ← versions env
+      forM_ (zip [1 ∷ Int ..] versionsHere) $ \(n, (run, store)) → do
+        let changes = overlayOf (Scenes.runRef run)
+        forM_ [(16, 2), (15, 2), (3, 3), (4, 4), (7, 7), (14, 1)] $ \(x, y) → do
+          let column = either (error . show) id (mkColumn x y)
+          read' ← surfaceThrough io store column
+          (n, x, y, read') `shouldBe` (n, x, y, axisValue . Q.occupiedLevel <$> Q.highestOccupied source changes column)
+
+runtimeSpec ∷ Spec
+runtimeSpec = describe "a regional build over a store that holds exact runs" $
   it "copies the terrain and the knowledge the pure model answers, for every committed version, across the boundaries between regions" $
     H.withEnv $ \env → do
-      let ident = Scenes.identFor Scenes.yard
-          pal = siPalette ident
-          h0 = newH smallSpec ident
+      (ident, io, versionsHere) ← versions env
+      let pal = siPalette ident
           denv = Scenes.envFor (Scenes.limitsWith 64) Scenes.yard
-      backing ← H.openBacking env ident (hCfg h0)
-      let io = Io (H.envSvc env) backing ExplicitWork
-          -- the pure history: a run after every stage, each placed by the production planner and checked against the reference
-          stage (run, done) entries = do
-            let observed = [CellReplacement t (cellAt source (overlayOf (Scenes.runRef run)) t) final | (t, final) ← entries]
-            placed ← either fail pure (Scenes.placeCells run observed)
-            case placed of
-              Scenes.Placed run' → pure (run', done <> [run'])
-              other → fail ("a stage was not placed: " <> show other)
-      (_, runs) ← foldM stage (Scenes.newRun smallSpec Scenes.yard 64, []) stages
-      -- the file's versions: the records of each stage written as one delta over the one before, each a store a reader can pin
-      let commit (h, store, olds) run = do
-            let new = Map.fromList (D.retainedRecords (Scenes.runRef run))
-                writes = [(k, Just r) | (k, r) ← Map.toList new, Map.lookup k olds /= Just r] <> [(k, Nothing) | k ← Map.keys (Map.difference olds new)]
-            (h', store') ← foldM write (h, store) (chunks writes)
-            pure (h', store', new)
-          write (h, store) records = do
-            plan ← case fillPlan h (deltaFor (hStore h) True False 1 records) Ordinary of
-              Right (Planned p) → pure p
-              Right other → fail ("the records were not planned: " <> show other)
-              Left why → fail ("the records were not planned: " <> why)
-            txn ← H.runTxn env backing store plan
-            store' ← H.finishPublish txn
-            h' ← either fail (pure . fst) (runPlanned h (Planned plan))
-            pure (h', store')
-          chunks xs = case splitAt 64 xs of
-            ([], _) → []
-            (now, later) → now : chunks later
-      (_, stores) ← foldM (\(acc, ss) run → (\acc'@(_, s, _) → (acc', ss <> [s])) <$> commit acc run) ((h0, hStore h0, Map.empty), []) runs
+          runs = map fst versionsHere
+          stores = map snd versionsHere
       length stores `shouldBe` length runs
       -- every version, read through a build that pinned it, answers as the reference at that stage does
       forM_ (zip3 [1 ∷ Int ..] runs stores) $ \(n, run, store) → do
