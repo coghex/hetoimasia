@@ -665,7 +665,7 @@ spec = describe "the private page codec against independent bytes" $ do
           col = columnAt 3 (-4)
           born = KeyLink (BornNode (Revision 3) (tileAt 1 2 3))
           other = KeyLink (BornNode (Revision 4) (tileAt 1 2 3))
-          refusedStop r = case r of Left (Bad UnsupportedRecordKey _) → True; _ → False
+          refusedStop r = case r of Left Unsupported → True; _ → False
       lookupRecord win (const Nothing) born `shouldSatisfy` (refusedStop . fmap (const ()))
       lookupRecord win (const Nothing) other `shouldSatisfy` (refusedStop . fmap (const ()))
       forM_ [RangeFrom born, RangeAfter born, RangeFloor born] $ \start →
@@ -682,6 +682,12 @@ spec = describe "the private page codec against independent bytes" $ do
             ]
       forM_ unsupported $ \rs → unstorableReads rs `shouldBe` True
       unstorableReads (ReadSet [(KeyLink (RunNode col 7), Just (RecChild (RunNode col 8)))] [((col, 5), Just (0, 9, plainRun ReplaceAir))]) `shouldBe` False
+      -- the checkpoint boundary refuses each, packing nothing: a record-only read set with an absent key included
+      let fp = Fingerprint ident0 1 [] []
+      forM_ unsupported $ \rs →
+        checkpointReads standardBounds fp (emptyWindow ident0 1) rs `shouldBe` Refused (Invalid UnsupportedRecordKind)
+      -- and no read answers it as the store's failure
+      readOutcome (Left Unsupported ∷ Either Stop ()) `shouldBe` ReadUnsupported
     it "never encodes as another record: the reserved value reads back as malformed under every key" $ do
       let col = columnAt 3 (-4)
           born = BornNode (Revision 3) (tileAt 1 2 3)

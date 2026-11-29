@@ -126,6 +126,8 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Model
   , maxRangeRecords
   , readerLookup
   , unstorableReads
+  , checkpointReads
+  , readOutcome
   , readerFloorRun
   , readerRange
   , PinRefusal (..)
@@ -537,7 +539,9 @@ checkpointReads bounds fp win rs
 
 -- | A read phase that needs a page: the page when the window can take it, else a checkpoint of what was read.
 suspendedReads ∷ Bounds → Store → Fingerprint → Window → ReadSet → RecordKey → Planned
-suspendedReads bounds s fp win rs key = case missingAt s win key of
+suspendedReads bounds s fp win rs key
+  | not (storableKey key) = Refused (Invalid UnsupportedRecordKind)
+  | otherwise = case missingAt s win key of
   Right (Right (Just p))
     | windowFull bounds win → checkpointReads bounds fp win rs
     | otherwise → Pending p
@@ -875,6 +879,9 @@ data ReadOutcome a
   | -- | A page contradicts its place in the tree: an integrity failure, never an
     -- empty or absent answer.
     ReadCorrupt !IntegrityWhy
+  | -- | The key is one this format cannot hold (a void born by a replacement): neither an answer nor a failure of the
+    -- store, and never an absent one.
+    ReadUnsupported
   | -- | The token is not a live pin of this store.
     ReadStale
   | -- | The window was made for another store or another version than the pin's.
@@ -887,6 +894,7 @@ readOutcome (Left (Need p)) = ReadNeeds p
 readOutcome (Left (Bad err p)) = ReadCorrupt (BadPage err p)
 readOutcome (Left (TooTall t)) = ReadCorrupt (BrokenInvariant t)
 readOutcome (Left (Invariant t)) = ReadCorrupt (BrokenInvariant t)
+readOutcome (Left Unsupported) = ReadUnsupported
 readOutcome (Left (Over _)) = ReadCorrupt CorruptCounters
 readOutcome (Left (MemoOver _)) = ReadCorrupt CorruptCounters
 

@@ -16,6 +16,7 @@ import Control.Monad (forM_, unless)
 import qualified Data.Map.Lazy as Lazy
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe, isJust)
+import Data.Word (Word64)
 import Data.Set (Set)
 import qualified Data.Set as Set
 import Hetoimasia.Terrain.Cell (Cell (..), Column (..), MaterialId, cellShapeKey)
@@ -79,6 +80,17 @@ rooms doors = worldOf (Scene "rooms" built (Window (0, 11) (0, 15) (0, 5)) Nothi
         ["stone", "slab"]
         [LayerSpec Nothing Nothing "stone" 0]
         ([PatchSpec x y 2 3 SpecAir | x ← [1 .. 4] <> [6 .. 9], y ← [1 .. 13]] <> [PatchSpec 5 y 2 3 SpecAir | y ← doors])
+
+-- | Stone below level 4 with open sky above, a column of air at (4, 3), and at (3, 3): a ramp at level 0, air at level 1,
+-- stone at level 2 and a ramp at level 3, all of one known source space through the column beside it.
+ramps ∷ World
+ramps = worldOf (Scene "ramps" built (Window (1, 7) (1, 6) (-1, 7)) (Just 4))
+  where
+    built =
+      SourceSpec
+        ["stone", "slab"]
+        [LayerSpec Nothing (Just 4) "stone" 0]
+        [PatchSpec 4 3 0 4 SpecAir, PatchSpec 3 3 0 1 (SpecSolid "stone" 1), PatchSpec 3 3 1 2 SpecAir, PatchSpec 3 3 3 4 (SpecSolid "stone" 1)]
 
 -- | The cell a scene's pairs are taken around: the pile and the doorways.
 focusOf ∷ World → Cell3
@@ -716,6 +728,23 @@ historySpecs = describe "a history of ordinary edits and replacements" $ do
         carved = carve ([(2, 3, z) | z ← [3, 2, 1, 0]] <> [(3, 3, z) | z ← [3, 2, 1, 0]]) <> [Step 40]
     st ← history w (carved <> [Place [((2, 3, 1), stoneFull), ((2, 3, 2), stoneFull)], Place [((2, 3, 2), Air)], Remove (2, 3, 1)])
     [(lo, hi) | (KeyRun c lo, record) ← retainedRecords (stateRetained st), c == col, Just (hi, _) ← [recordRun record]] `shouldBe` [(0, 4)]
+  it "joins nothing the removal does not absorb: a restored level leaves the runs above it under their own nodes" $ do
+    let w = ramps
+        col = columnAt' 3 3
+    st ← history w [Place [((3, 3, 0), Air), ((3, 3, 3), Air)], Place [((3, 3, 2), Air)], Place [((3, 3, 1), stoneFull)], Remove (3, 3, 1)]
+    let ret = stateRetained st
+    -- level 3 keeps the known source space it held, before discovery runs and after the records replay
+    cellVoid (knowledgeOf w ret (3, 3, 3)) `shouldBe` VoidKnown
+    cellVoid (knowledgeOf w ret (3, 3, 2)) `shouldBe` VoidUnknown
+    length [() | (KeyRun c _, _) ← retainedRecords ret, c == col] `shouldSatisfy` (>= 3)
+  it "keeps the node of a void that survives an ordinary removal after a replacement, and adds no link for it" $ do
+    let w = field
+        tile = mustTile 3 3 2
+    st ← history w [Place [((3, 3, 2), corner "stone" 7)], Remove (3, 3, 2)]
+    let ret = stateRetained st
+    [recordRun record | (KeyRun c 2, record) ← retainedRecords ret, c == columnAt' 3 3] `shouldBe` [Just (3, RunValue BodyAir (Just (BornNode (Revision 1) tile)))]
+    [k | (k@(KeyLink _), _) ← retainedRecords ret] `shouldBe` []
+    cellVoid (knowledgeOf w ret (3, 3, 2)) `shouldBe` VoidUnknown
   it "projects runs that differ only in the void they name as the overlay's single run" $ do
     let w = field
     _ ← history w [Place [((3, 3, 2), Air), ((3, 3, 3), Air)]]
@@ -941,21 +970,49 @@ integritySpecs = describe "obligations and the facts a replacement reads" $ do
     case step (retained True) of
       Right (Progress _ _) → pure ()
       other → expectationFailure (show other)
-  it "lists no more facts than the ceiling when two voids of known classes in chains of the longest length are widened" $ do
+  it "lists no more facts than the ceiling, on success and on a late suspension, when two known voids in the longest chains are reshaped" $ do
     let w = field
         columns = [columnAt' 2 3, columnAt' 4 3]
-        chain col k = [(KeyLink (RunNode col (1000 + i)), if i == 64 then RecRoot (Root 70 True) else RecChild (RunNode col (1001 + i))) | i ← [0 .. 64]] <> [(KeyRun col 5, RecRunWith 6 (RunValue (BodyExact (corner "stone" 7)) (Just (RunNode col 1000))) ) | k == (0 ∷ Int)]
-        records = concat [chain col 0 | col ← columns]
+        -- a cell that rises above another's surface while it gains void elsewhere and keeps volume with it
+        (old, new) = case [(x, y) | x ← catalog, x /= Air, cellHasVoid x, y ← catalog, y /= x, oracleSolidAdded x y, or (zipWith (<) (heightsOf y) (heightsOf x)), oracleVoidsShare x y] of
+          pair : _ → pair
+          [] → error "no reshape in the catalog"
+        chain col = [(KeyLink (RunNode col (1000 + i)), if i == 64 then RecRoot (Root 70 True) else RecChild (RunNode col (1001 + i))) | i ← [0 .. 64]]
+        runRecordOf col = (KeyRun col 5, RecRunWith 6 (RunValue (BodyExact old) (Just (RunNode col 1000))))
+        records = concat [runRecordOf col : chain col | col ← columns]
         header = (retainedHeader fresh) {hReplaced = True, hBytes = sum [entryBytes k r | (k, r) ← records]}
         ret = either (error . show) id (retainedFromRecords header records)
-        request = [entryFrom w ret (2, 3, 5) Air, entryFrom w ret (4, 3, 5) Air]
-    case stageReplacementTraced (worldEnv w) (retainedHeader ret) (retainedProvider ret) (allowance (worldEnv w)) request of
-      (Right (PlaceStaged c), ReadSet rs fl) → do
-        length rs + length fl `shouldSatisfy` (<= worstPlaceReads)
+        request = [entryFrom w ret (2, 3, 5) new, entryFrom w ret (4, 3, 5) new]
+        run provider = stageReplacementTraced (worldEnv w) (retainedHeader ret) provider (allowance (worldEnv w)) request
+        facts (ReadSet rs fl) = length rs + length fl
+    case run (retainedProvider ret) of
+      (Right (PlaceStaged c), trace) → do
+        facts trace `shouldSatisfy` (<= worstPlaceReads)
         reportReads (candidateReport c) `shouldSatisfy` (<= worstPlaceReads)
-        -- both chains were walked to their roots
-        length [() | (KeyLink _, _) ← rs] `shouldBe` 130
+        -- both chains were walked to their roots, and the flood ran
+        length [() | (KeyLink _, _) ← readRecords trace] `shouldBe` 130
       other → expectationFailure (show other)
+    -- the second chain is withheld after 89 answered link reads
+    let withheld = KeyLink (RunNode (columnAt' 4 3) 1024)
+        provider = (retainedProvider ret) {fetchRecord = \k → if k == withheld then Unavailable k else fetchRecord (retainedProvider ret) k}
+    case run provider of
+      (Right (PlaceSuspended key), trace) → do
+        key `shouldBe` withheld
+        facts trace `shouldSatisfy` (<= worstPlaceReads)
+      other → expectationFailure (show other)
+  it "refuses a state that names a void born by an edit that has not happened" $ do
+    let born r = BornNode (Revision (r ∷ Word64)) (mustTile 3 3 2)
+        auth = hAuthority (retainedHeader fresh)
+        replayed record =
+          let records = [record]
+              header = (retainedHeader fresh) {hReplaced = True, hAuthority = auth {authContent = Revision 10}, hBytes = sum [entryBytes k v | (k, v) ← records]}
+           in retainedFromRecords header records
+        col = columnAt' 3 3
+        refused = (\x → case x of Left (MalformedRecord _) → True; _ → False)
+    replayed (KeyLink (born 11), RecRoot (Root 1 True)) `shouldSatisfy` refused
+    replayed (KeyLink (RunNode col 7), RecChild (born 11)) `shouldSatisfy` refused
+    replayed (KeyRun col 2, RecRunWith 3 (RunValue BodyAir (Just (born 11)))) `shouldSatisfy` refused
+    replayed (KeyLink (born 10), RecRoot (Root 1 True)) `shouldSatisfy` (either (const False) (const True))
   where
     limitedFrontier =
       either

@@ -614,6 +614,8 @@ data Stop
     TooTall !TreeId
   | -- | An internal invariant of the tree code failed (never a caller's fault).
     Invariant !TreeId
+  | -- | A key this format cannot hold was asked for: not a failure of the store, and never an absent answer.
+    Unsupported
   | -- | The overlay of new pages would hold more bytes than a plan may: the figure.
     Over !Int
   | -- | The memos a plan holds would pass what its RAM is charged for: the figure.

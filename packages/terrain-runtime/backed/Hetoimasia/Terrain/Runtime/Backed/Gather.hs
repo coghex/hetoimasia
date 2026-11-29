@@ -307,6 +307,7 @@ stepGather io closing store g = case gFetch g of
                         Left failure → pure (g, GFailed (classifyFailure closing JkRead failure))
                         Right ticket → pure (g {gFetch = Just (page, ticket)}, GBlocked (awaitTicket (ioService io) ticket))
                 ReadCorrupt why → pure (g, GFailed (corrupt why))
+                ReadUnsupported → pure (g, GFailed (HandleDefect "a gather asked for a key the store's format cannot hold"))
                 ReadStale → pure (g, GFailed (HandleDefect "a reader's own pin was stale"))
                 ReadWrongWindow why → pure (g, GFailed (HandleDefect (Text.pack ("a reader's window was refused: " <> show why))))
   where

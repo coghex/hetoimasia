@@ -362,6 +362,7 @@ readAll h tok = concat <$> mapM one [(TreeRuns, minRun), (TreeLinks, minLink), (
         Nothing → Left ("page " <> show p <> " missing")
         Just bs → either (Left . show) (\w' → loop w' tree start acc) (windowInsert total p bs w)
       ReadCorrupt e → Left (show e)
+      ReadUnsupported → Left "unsupported key"
       ReadStale → Left "stale reader"
       ReadWrongWindow w' → Left ("wrong window " <> show w')
 

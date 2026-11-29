@@ -424,6 +424,7 @@ phase e m = case runMKeep m e of
   (Left (Over n), _) → Left (OutRefuse (Capacity (OverlayExceeded n)))
   (Left (MemoOver n), _) → Left (OutRefuse (Capacity (TxnRamExceeded n)))
   (Left (Invariant t), _) → Left (OutRefuse (Integrity (BrokenInvariant t)))
+  (Left Unsupported, _) → Left (OutRefuse (Invalid UnsupportedRecordKind))
   (Right r, e') → Right (r, e')
 
 refuse ∷ PlanRefusal → P a
@@ -967,6 +968,7 @@ finishPlan ident cls kind base next' cand pages measure expected version' =
 assign ∷ StoreIdentity → Edit → [Maybe Ref] → [PageNo] → P ([(PageNo, ByteString)], [Maybe PageNo], [PageNo])
 assign ident e roots supply = case assignPages (encodePage ident) e roots supply of
   Left (Invariant t) → refuse (Integrity (BrokenInvariant t))
+  Left Unsupported → refuse (Invalid UnsupportedRecordKind)
   Left (Bad err p) → refuse (Integrity (BadPage err p))
   Left _ → refuse (Integrity CorruptCounters)
   Right r → Right r
@@ -1383,7 +1385,7 @@ reclaimWith bounds cfg ident roots pins oldest win0 = case reclaimM of
 -- roots: the record, a confirmed absence, or the page it needs.
 lookupRecord ∷ Window → (TreeId → Maybe PageNo) → RecordKey → Either Stop (Maybe Record)
 lookupRecord win rootFor key
-  | not (storableKey key) = Left (Bad UnsupportedRecordKey (PageNo 0))
+  | not (storableKey key) = Left Unsupported
   | otherwise = do
   let tree = treeOfKey key
   (mv, _) ← runM (lookupKey tree (fmap Disk (rootFor tree)) (encodeKey key)) (newEdit 0 win)
@@ -1423,7 +1425,7 @@ startKey (RangeFloor k) = k
 -- | Up to @limit@ records of one tree in key order from a start.
 rangeRecords ∷ Window → (TreeId → Maybe PageNo) → TreeId → RangeStart → Int → Either Stop [(RecordKey, Record)]
 rangeRecords win rootFor tree start limit
-  | not (storableKey (startKey start)) = Left (Bad UnsupportedRecordKey (PageNo 0))
+  | not (storableKey (startKey start)) = Left Unsupported
   | otherwise = do
   (strict, from) ← case start of
     RangeFrom k → pure (False, encodeKey k)
@@ -1485,6 +1487,8 @@ missingPage win rootFor key = case [stop' | Left stop' ← attempts] of
   (Bad err p : _) → Left (BadPage err p)
   (TooTall t : _) → Left (BrokenInvariant t)
   (Invariant t : _) → Left (BrokenInvariant t)
+  -- nothing to fetch: the key is one the format cannot hold, and its callers refuse it before they wait for a page
+  (Unsupported : _) → Right Nothing
   (Over _ : _) → Left CorruptCounters
   -- a read never memoises (only an edit's lookups do): no memo budget is ever passed here
   (MemoOver _ : _) → Left CorruptCounters
