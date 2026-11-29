@@ -278,13 +278,15 @@ ever replaced with source, air or fog.
 A request's pinned read reads only the levels it needs, from the run at or below their floor (the
 store reader's `RangeFloor`), never a column's whole history: a cell its level; a removal its level
 and the two beside it (the runs it coalesces with); a column query its range; a surface one window at
-a time, first the 32 levels down from the source's top (`limitRangeLevels` when smaller), then, while the
-levels read hold no occupied cell, the window ending at the next level the source occupies below
-them (every level between is empty in the source, and a change only removes), twice as deep and at
-most `limitRangeLevels`, keeping nothing of the one above (no cell above it is occupied, and since a
-source never changes and a change only removes, that stays true): its reads grow with the removed
-occupied cells it meets, never with the width of an empty gap. A read keeps at most what its levels can hold, a run for each
-(replacement runs are disjoint and adjacent runs may differ in tag, so tags can alternate at every level): it never cuts an answer
+a time: first the topmost level alone, whose floor lookup finds the column's last run (every level above that run's end and above the
+source's top reads the source, which is air there), then windows down from the higher of the two, the first 32 levels deep
+(`limitRangeLevels` when smaller), and while a window holds no occupied cell, the window ending at the next level that can be occupied
+below it: the source's highest occupied cell below it, or the end of the nearest run below it (the read keeps that run, one more a
+window), or the start of a run that reaches into it from below. Each is twice as deep as the last and at most `limitRangeLevels`, and
+keeps nothing of the one above (no cell above it is occupied at the pinned version). A run can hold a solid in source air, above the
+source's top included, so neither the source nor "a change only removes" bounds the column. Its reads grow with the runs and the
+source's occupied cells it meets, never with the width of an empty gap. A read keeps at most what its levels can hold, a run for each
+(replacement runs are disjoint and adjacent runs may differ in value, so values can alternate at every level): it never cuts an answer
 short, and keeping more is a defect. Its window pins only what the reader's pin credit (112 pages)
 leaves beside those runs, so the two never pass the one credit, and construction refuses query limits
 whose widest read would leave fewer than the 43 pages one read step needs (at most two landings, each a root-to-leaf path and the path of the neighbouring subtree on each side, the root shared; `ConfigQueryKeep`:
@@ -354,11 +356,13 @@ transaction that pinned that version; the incarnation's immutable source (shared
 incarnation is its identity); and for each held region two parts, each `PartReady` or `PartUnavailable`
 (`PartNotHeld` for a region not held):
 
-* terrain (`regionTerrain`): the replacement runs of its 256 columns, clipped to its 32 levels, each `ReplaceAir` or `ReplaceMask`
-  with a nonzero corner mask (three bytes a run, one run for each level at the most). With the source they answer every
-  cell, as `cellAt` does at the copy's content revision (`regionCell`), and `changesFromReplacements` turns them into `Changes`. A
-  native consumer that inspects the runs handles both tags, an air run being a removed cell and a mask run a narrowed one, or reads
-  cells through `regionCell`;
+* terrain (`regionTerrain`): the replacement runs of its 256 columns, clipped to its 32 levels, each air, a nonzero corner mask of
+  the source's own cell, or one exact solid cell (`Retained`): the two ends and a tag byte, and for an exact cell the three bytes of
+  the arena's palette (six bytes a run at the most, one run for each level at the most). A run that only names a void changes no
+  cell and is not copied. The palette is the incarnation's own, shared by every snapshot as the source is. With the source the runs
+  answer every cell, as `cellAt` does at the copy's content revision (`regionCell`), and `changesFromRuns` turns them into
+  `Changes`. A native consumer that inspects the runs handles every kind, an air run being a removed cell, a mask run a narrowed
+  one and an exact run a placed or replaced one, or reads cells through `regionCell`;
 * knowledge (`regionKnowledge`): what #661 knows of every cell (`queryCell`, as `knowledgeAt` answers at
   the copy's knowledge revision) as compressed column runs; a uniform region is one class of one run.
 
@@ -393,8 +397,10 @@ revision.
 **Its charge**, from admission: a command slot and the request's record (160 bytes), like any request; a
 copied hold in the model (`Copied`: hold records on the camera's share of staging; no residency,
 protection or recency); and, in the snapshot backing bank (`configRetainedBytes`), a reservation of the
-most the result can hold (`regionSnapshotReservation`: the record, 42,256 bytes a region, and one
-region's build scratch, 747,520 bytes). In the settlement transaction the charge becomes the copy's
+most the result can hold (`regionSnapshotReservation`: the record, `worstRegionBytes` a region and one
+region's build scratch, `buildScratchBytes`). A region at its worst is its 200-byte entry, a terrain part of 256 columns of `2 + 6 × 32` bytes and a knowledge part of 256 classes of 32 runs
+with the column map: 66,832 bytes. The scratch is 320 columns of 34 levels, a gathered run a level at `gatheredRunBytes` (256: the run in the list its read keeps and in the map of its plan)
+with the column's entry, the plan's pieces (256 classes of 34 at 16) and the evaluated tiles (8,192 at 48): 3,333,120 bytes. In the settlement transaction the charge becomes the copy's
 footprint, kept until the release. The borrow counts among the borrowers service closure waits for.
 `inspectRegionalSTM` reports each borrow's reservation and footprint apart.
 
@@ -920,8 +926,8 @@ names it, then a strictly increasing run of eight-byte page numbers (at most 505
 
 | Tree | Key | Value |
 | --- | --- | --- |
-| runs | column x(8) y(8), lower level(8): 24 | upper level(8) and the payload tag: `0` for air (9), or `1` and a mask(1), 1 to 15, for a run limited to that corner mask (10) |
-| links | `0` tile(24) and three optional parameters `present(1) coord(8)` (52), `1` column(16) level(8) (25) for an air run's void, or `2` column(16) level(8) (25) for a narrowed cell's void | `0` size(8) known(1), or `1` parent node key |
+| runs | column x(8) y(8), lower level(8): 24 | upper level(8), a tag naming what the run does to its levels, the tag's payload and, when the levels keep a void the key does not imply, that void's node key; at most 64 bytes. Tag `0` air (9 bytes), `1` and a mask(1), 1 to 15 (10), `2` and the palette's packed cell(3): one exact solid, `3` nothing, the run only names the void |
+| links | `0` tile(24) and three optional parameters `present(1) coord(8)` (52), `1` column(16) level(8) (25) for an air run's void, `2` column(16) level(8) (25) for a narrowed cell's void, or `3` revision(8) tile(24) (33) for a void born by a replacement | `0` size(8) known(1), or `1` parent node key |
 | todo | sequence(8) | tile(24) done(1), `done` in 1 to 6 |
 | free | start page(8) | length(8), at least 1 |
 | retire | `0x00` and the version that replaced the pages(8), or `0xFF` and a retired page number(8): both 9 bytes | list page(8) count(2) done(2), `done` below `count`; or the version of the entry that owns the page(8) |
@@ -935,6 +941,7 @@ encoders, never typed here). One key length per tree, except links; the kinds of
 | links | source node | 52 | `0x00` |
 | links | run node | 25 | `0x01` |
 | links | cell node | 25 | `0x02` |
+| links | born node | 33 | `0x03` |
 | todo | sequence | 8 | the number's own first byte |
 | free | extent | 8 | the number's own first byte |
 | retire | entry (version) | 9 | `0x00` |
@@ -958,7 +965,7 @@ it indexes** (a record tree's key decodes; a free extent's key is a page number;
 an entry's tag and version or a retired page's tag and number: a separator no decoder accepts would make a
 descent skip records that exist and answer that they are absent), and the structure of each leaf entry (a
 well-formed key and value of the tree's own category: coordinates in range,
-`lo < hi` inside the level limits (a link's run-node level too, in a key and in a parent value), a class size of at least 1, runs of one column disjoint and, when they touch, of different payloads (an air run and each mask are distinct, a zero, larger or unknown mask or tag is a malformed value, and touching equal payloads are uncoalesced and refused) and free
+`lo < hi` inside the level limits (a link's run-node level too, in a key and in a parent value), a class size of at least 1, runs of one column disjoint and, when they touch, of different values, the cell they make and the void they name together (an air run, each mask and each exact cell are distinct; a zero, larger or unknown mask or tag, an exact cell that is not a canonical solid of a material the arena's palette assigns, and a node key that does not decode are malformed values, and touching runs that agree in both are uncoalesced and refused) and free
 extents already coalesced). A **valid checksum never rescues a malformed page**: the
 same structure checks refuse a re-sealed page. A refusal is an explicit
 `PageError`; it is never an empty index, absent history, air or the pristine source.
@@ -969,22 +976,33 @@ schema, not `Show`/`Read`, never read by another run.
 
 ### The indexes
 
-The version 2 pages hold every record kind a removal and a narrowing stage: an air run (`RecRun`) and
-a run limited to a corner mask (`RecMaskRun`), each with its tag, and the voids of air runs, of narrowed cells
-(`CellNode`) and of source components. They hold none of what a replacement of cells stages: a run that is an exact cell
-or names its node (`RecRunWith`), a void born by a replacement (`BornNode`) or a header that records one (`hReplaced`). A
-candidate that holds one is refused as `UnsupportedRecordKind` before anything is encoded, and so is a read set that holds
-one; a lookup or a range that starts at a key of such a kind is refused as an integrity result, never answered as absent; a value of such a kind that reached the codec anyway encodes as a reserved value that reads back as malformed, never
-as another record. A mask is resolved against the source material of the level it is
-asked at, so a run of one mask can cover levels of different materials. Adjacent runs of different tags
-are legal and a level can be a run of its own, so a column can hold one run for each level; touching runs
-with the same payload never exist. A floor lookup answers the run with its tag, and the read facts of a plan keep it.
+The version 3 pages hold every record kind an edit stages: an air run (`RecRun`), a run limited to a corner mask (`RecMaskRun`) and any other run
+(`RecRunWith`: one exact solid cell, or only the void its levels keep, with the node of the void when the key does not imply it), and
+the voids of air runs, of narrowed cells (`CellNode`), of source components and of voids born by a replacement (`BornNode`, named by the
+content revision of the edit that opened it and its cell). The arena's palette gives an exact cell its index: it is part of the store's
+identity, interned from the immutable source when the arena opens and never changed, so a decoder checks every index against it. A candidate
+that holds an exact cell of a material the palette does not assign, or air as an exact cell, is refused as `UnsupportedRecordKind` before anything
+is encoded; a value that reached the codec anyway encodes as a reserved value that reads back as malformed, never as another record. A
+format version other than 3 is refused: there is no reader of version 2 and no migration; the file lives for one arena session. A mask is
+resolved against the source material of the level it is asked at, so a run of one mask can cover levels of different materials. Adjacent runs
+of different values are legal and a level can be a run of its own, so a column can hold one run for each level; touching runs with the
+same cell and the same void never exist. A floor lookup answers the run with its value, and the read facts of a plan keep it (the run's lower end and
+its encoded value, at most 72 bytes).
+
+`planReplacement` plans the replacement of one or two observed cells by their exact final cells as one candidate, in one transaction, so one
+committed version carries the pair and no pinned reader sees half of it. It resolves both entries against one committed version, decides the local
+detour test and answers `PlacedMaySeal` for a matched request that adds solid and fails it: nothing was planned, no page was claimed, the root, the
+pending work and the cells are as they were, and the answer is distinct from `NoWork` (a request that changes no cell), from `PlacedStale` and
+`PlacedInvalid`, and from every capacity, window, page and integrity result of the ordinary plans, which it shares. Its read set and writes are the
+explicit edit's, counted from `maxEditWrites` and `maxEditReads`. The certificate's buffers, 3,968 bytes (`certificateScratchBytes`), are a term of the scratch of
+every plan's charge, so the worst charge and the accounts sized from it hold them by construction.
 
 `planNarrowing` plans one corner-mask narrowing with its obligation as one candidate: the run holding the cell is
 split, or the cell joins the neighbour that carries its payload (across a leaf boundary too), and the void the cell
 held is joined to the new one. A pair that is not a narrowing is `NoWork`. Every explicit edit is proved
-against `maxEditWrites` (8) and `maxEditReads` (198) for every tree height 1 to 8 and every number of pinned readers:
-205 pages written of 256, 308 window pages of 320.
+against `maxEditWrites` (8) and `maxEditReads` (198), a certified pair's 8 writes and 196 read facts among them, for every tree height 1 to 8 and every
+number of pinned readers: 205 pages written of 256 (`17w + 69` at `w` = 8), 308 window pages of 320, a window need of 1,360,320 bytes (`(30w + 65)` pages at `windowPageBytes` and
+`17w + 69` probes at `probeBytes`) within the 1,376,256 the window may hold, the smallest 64 KiB multiple that holds it (the step below, 1,310,720, would not).
 
 Five B+trees share one generic implementation over the page window: the three record
 categories of #661 (`KeyRun`, `KeyLink`, `KeyTodo`), the **free** tree of free page
@@ -1052,7 +1070,7 @@ loose pages, so the allocator's own updates need no fixed point and never overwr
 committed page. The supply is checked as it is read: a loose page or free extent outside
 the used page space, a free extent overlapping the one before it, or any page that would be
 handed out twice is corruption (an `Integrity` refusal), never an allocation. It writes at most **256 pages (1 MiB), index, allocator and
-retirement pages included**; reserves at most **4 MiB of RAM**; reads through a window of at
+retirement pages included**; reserves at most **4 MiB of RAM** (4,194,304 bytes: the smallest 64 KiB step that holds the minimum edit); reads through a window of at
 most **1.3125 MiB of validated page buffers** (320 pages at the measured page cost: the whole pages of the worst explicit edit, a tagged edit of eight record writes, at the tallest trees, 304 (a record write reads and replaces its path and a sibling a level, `2 * height - 1` pages, each indexed as retired) with one proof of one root, its 205 ownership probes and the read residue; the owner's approved figure); and a discovery batch performs at most **64 structural
 updates**, where a structural update is #661's: one connection inspected, at most one
 pair of classes joined, and the obligation's progress. The batch keeps its
@@ -1329,7 +1347,7 @@ edit bound is **308** pages and a discovery unit's **228**. (3) The sum of every
 **5,729,408** bytes with the read facts at their ceiling (io 1,097,728, decoded 2,762,752, keys 122,880, scratch 613,376, pins 8,192,
 root and control 70,784, continuation 1,053,696) and 4,680,832 without them, above the 4 MiB limit. The one gate is `chargeFor`, which
 refuses (`TxnRamExceeded`) a plan whose own total is past the limit. The promised extremes are each planned and fit: the minimum
-edit needs **4,182,500** bytes and a discovery unit **3,389,792** of 4,194,304 (11 KB of headroom for the edit).
+edit needs **4,188,436** bytes and a discovery unit **3,415,920** of 4,194,304 (5,868 bytes of headroom for the edit, which holds the certificate's 3,968; the step below, 4,128,768, would not hold it).
 
 ### Edit-bank admission
 
