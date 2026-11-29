@@ -8,11 +8,14 @@ An unchecked entry awaits filing. A checked entry names its issue.
 
 - [x] EPIC. Replace observed terrain cells together in a live arena — [#777]
 - [x] PLACE-1. Resolve exact replacement cells across source boundaries — [#778]
-- [x] PLACE-2. Preserve discovered void when terrain closes a passage — [#779]
-- [x] PLACE-3. Store and reload exact terrain and split discovery records — [#780]
 - [x] PLACE-4. Bound and acknowledge arena edit receipts — [#781]
+- [ ] PLACE-7. Stage locally certified replacements
+- [x] PLACE-3. Store and reload exact terrain for Part 1 — [#780, amendment pending]
 - [x] PLACE-5. Publish conditional cell replacements in one settlement — [#782]
 - [x] PLACE-6. Expose replacement and receipt acknowledgment to Lua — [#783]
+- [x] PLACE-2. Preserve discovered void when terrain closes a passage — [#779, parked]
+- [ ] PLACE-8. Store and resume a closure from private records
+- [ ] PLACE-9. Settle sealing placements through the existing replacement API
 
 ## Epic contract
 
@@ -52,7 +55,8 @@ Haskell `replaceAt` and its host endpoint form `replaceWith` take a lease, opera
 | Retained ID with the same request, including reordered positions | Original receipt, even if current content differs |
 | Retained ID with different input | Identity conflict |
 | Fresh ID with a stale incarnation, revision or observed cell | Stale, with neither cell changed |
-| All comparisons pass | One receipt. Content advances if either cell changed |
+| Fresh, matched Part 1 request that fails the local detour test | `MaySeal`. Both cells and all receipts stay intact. |
+| All comparisons pass and the placement is admitted | One receipt. Content advances if either cell changed |
 | No free slot for a fresh ID | Capacity refusal, retryable after acknowledgment |
 | Cancellation, closure, authority, storage or host failure wins before publication | Applicable failure with prior terrain and committed receipts intact |
 | Success wins before cancellation or reply loss | Both final cells and their receipt are committed |
@@ -65,7 +69,7 @@ A regional copy pins terrain and knowledge at one committed version and preserve
 
 ## Delivery plan
 
-The [closure amendment](#connectivity-after-a-closure) specifies the remaining work in PLACE-2, PLACE-3 and PLACE-5.
+The original slices and the [signed closure amendment](#connectivity-after-a-closure) are below. The [two-part delivery plan](#placement-in-two-parts) supersedes their issue order and assigns the remaining work.
 
 ### PLACE-1. Resolve exact replacement cells across source boundaries
 
@@ -136,4 +140,59 @@ The owner delegated Q-4 through Q-6 to the Hetoimasia manager, who signed off A,
 | PLACE-5, #782, after #780 and merged #781 | Retain the public contract. Add the multi-step preparation to cancellation, stale-base restaging and atomic root/receipt settlement. Verify a held snapshot across private checkpoints and the final switch. |
 | PLACE-6, #783, after #782 | Existing scope and dependency suffice. Lua observes the same settlement, replay and acknowledgment as native callers. |
 
-The existing issues cover the remaining work. Compare small histories with an independent cell flood and exact old/final volume overlap. Include a distant bypass, both known and unknown tunnel halves, a formerly edited source ramp, an untouched run suffix, a closed then re-carved singleton, a partial fill and a disjoint reshape. A complete provider and adequate backing must stage every valid changed request. Compare identities by their partition, knowledge revisions, exposure and pending work before and after reload. Scale the same cases to a long shaft and a many-piece cut to exercise private continuation and accounting. Each applicable headless selection runs once.
+For Part 2, compare small histories with an independent cell flood and exact old/final volume overlap. Include a distant bypass, both known and unknown tunnel halves, a formerly edited source ramp, an untouched run suffix, a closed then re-carved singleton, a partial fill and a disjoint reshape. A complete provider and adequate backing must stage every valid changed request. Compare identities by their partition, knowledge revisions, exposure and pending work before and after reload. Scale the same cases to a long shaft and a many-piece cut to exercise private continuation and accounting. Each applicable headless selection runs once.
+
+## Placement in two parts
+
+**D-7. Ship non-sealing placement first.** Part 1 delivers the native and Lua exchange for placements the engine can prove leave spaces connected. Part 2 adds sealing with explored-space preservation. D-4 through D-6 govern Part 2. The [parked branch and solver handoff](https://github.com/coghex/hetoimasia/pull/787#issuecomment-7258852607) are the starting point for Part 2.
+
+### Widdershins’ first playtest (042)
+
+Part 1 serves this playtest. Spoil piles grow beside the acolyte on flat, known support. Until a pile fills, only the source corner changes and the game records fractional credit. When the pile fills, its destination changes from air to one full solid cell. Widdershins expects this exchange to succeed in an open yard and accepts a conservative refusal in a sole doorway or one-cell-wide tunnel. It has no measured sealing rate yet. The native endpoint is enough to start integration at PLACE-5.
+
+The signed one- or two-cell contract covers both cases. A fresh request must match the arena incarnation, content revision and exact observed cells. When a pile fills, the source edit and full destination settle together, including across a region boundary. The game can replay the same operation ID and acknowledges its receipt after durably recording the credits.
+
+### D-8. Use the local detour rule (resolves Q-7)
+
+The owner chose option A on 2026-11-29 in the manager pane, relayed in `#het-ws-place` message `wes7zfhx87q32g27jhj7476yxa`. Part 1 accepts a detour visible within one cell of the request and returns `MaySeal` when it cannot certify one.
+
+A freestanding wall block or a floor tile over solid ground usually leaves a route around it. Plugging a one-cell-wide tunnel between two chambers fails. So does closing one of two doorways when the other doorway lies outside the inspected area. A partial ramp can pass even in a narrow passage if its remaining openings still connect both sides. Closing the last opening to the sky over surviving void also fails.
+
+**Non-sealing test.** A source-only narrowing or removal that only adds void always passes the non-sealing check. Every old path still exists. For a request that adds solid, pin one version and take the union of the two clipped 3 × 3 × 3 neighbourhoods (one for a single entry). Resolve the whole request in that window twice, before and after both entries. Its graph has one vertex per connected cell void, at most one per cell in the supported catalog. Join across a face only for positive-area intersection of opposite portal polygons. Edge or point contact cannot carry a path. Mark top-world openings as reaching sky. Each opening marks its own component.
+
+For each old connected component in the window, mark every final vertex sharing positive **volume** with it in the same cell. All its marks must lie in one final component. If the old component reached sky and has marks, that final component must also reach sky within the window. An old void filled completely with no surviving volume has no marks. Evaluate partial masks from exact catalog geometry, including reshapes that add and remove solid. Apply the same rule to a pair sharing a face. Two independent checks against the old terrain could each count a doorway the other entry closes.
+
+Every old path through the changed cells enters or leaves the window through unchanged cells, or ends at surviving volume inside. Those endpoints are marks of the same old window component. The test supplies a final path between them. Outside segments are unchanged. Splicing the paths proves the claim for the whole arena, including nonresident regions. A distant detour can only make this test overly conservative.
+
+On a fresh, matched request that fails the test, return the distinct typed result `MaySeal` (Lua `may_seal`). Stale observations and storage failures retain their own outcomes. Neither entry stages. Terrain, knowledge, obligations, revisions and retained receipts keep their old values, and any fresh reservation is released with settlement. Missing input uses the ordinary fetch/integrity path. A retained identical request still replays before comparison or this test. Widdershins credits nothing for a refused exchange and can try another neighbour or pause.
+
+### Knowledge and replay
+
+Both points resolve against the same base. A surviving void keeps its old forest node, including a known singleton. A newly opened void with no positive-volume overlap starts with a fresh implicit unknown node. Use the non-wrapping content revision and canonical entry position to name its birth. A full solid has no void. Advance knowledge once for positive newly known volume. A partial fill or a material change alone gives no gain. A widening of a known ramp can gain volume even with the same top opening. Keep ordinary queued discovery for new face connections and sky. Each inspection uses current geometry, including when an older obligation now sees solid or restored source. Outstanding work elsewhere keeps its identity and progress.
+
+The Part 1 replay format extends the existing terrain run value with the exact palette cell and, where needed, its forest-node origin. Old run fragments retain their original air node or per-level mask rule. Coalesce only when both cell payload and node rule agree. Drop an override at source equality only if implicit lookup also gives the right node. Ordinary removal and narrowing after replacement use the same origin rule, including on reopening a filled cell. These are run values, forest links and face obligations under the committed header. There is no component rebuild, spatial membership index, cut or piece record, or private preparation state in Part 1. Point, regional and reload readers must resolve the same node and derive exposure from the final face geometry.
+
+### One ordinary transaction
+
+Budget the **joint final edit of at most two points**. Replacing a level changes at most three run keys (split one run in three, or coalesce through both neighbours). Compute one diff per column so a shared run cannot regain a fragment removed by the other entry. At most one new face obligation per changed point and no eager face unions give at most **eight record writes**. The header travels with the roots and the receipt slot is already charged. Discovery joins use their existing later transactions.
+
+The certificate takes at most 54 cell lookups and 162 internal neighbour pairs per graph. The immutable catalog supplies portal and volume relations. At most two old roots need knowledge lookups (65 reads each). Four flanking run probes and up to eight old-key confirmations bring the total to **196 read facts**, within 198. Neither arena size nor run height enters this count. At height eight, the signed store rule gives `17w + 69` pages written and `(30w + 65) × 4,288 + (17w + 69) × 256` window bytes. At eight writes this is **205 pages and 1,360,320 B**, within 256 pages and 1,638,400 B.
+
+Use the signed upper charge at ten writes and 198 facts, **4,750,300 B** including the full window. For both geometries, packed cell tags, portal masks and component labels fit in 54 fixed 64-byte rows (3,456 B). A queue of 54 byte indices and per-component mark and sky arrays fit in another 512 B. Reuse that scratch during the two floods. The 32,768 B allowance covers these buffers together with new codec/control state and live copies. The resulting ceiling is **4,783,068 B**, within 4,784,128 B. These are design bounds. PLACE-3 must substantiate value widths, simultaneous buffers, populated pins and admission at the supported configuration. Existing same-version read checkpoints can fetch data for one transaction. A failure to fit must return to the manager with the shortfall.
+
+### Issue order
+
+| Order | Independently mergeable result |
+| --- | --- |
+| Already merged | PLACE-1 (#778) supplies exact geometry. PLACE-4 (#781) supplies the receipt table. |
+| Part 1 · PLACE-7, new, after #778 | Deliver the pure certificate, exact runs, ordinary discovery and logical replay. The old store continues to serve its ordinary edits. |
+| Part 1 · PLACE-3, amend #780, after PLACE-7 | Version exact runs, store planning and regional readers together. Prove the ordinary transaction and reload bounds. Move private builder and closure codec work to PLACE-8. |
+| Part 1 · PLACE-5, amend #782, after #780 and #781 | Publish the certified pair and receipt atomically. Compare again after stale restaging. Deliver typed refusal, cancellation, held snapshots and application recovery. Move multi-step settlement to PLACE-9. |
+| Part 1 · PLACE-6, amend #783, after #782 | Expose the same success, refusal, replay and acknowledgment to Lua. Retain native/Lua parity across eviction. |
+| Part 2 · PLACE-2, retain #779 and PR #787 | Reconcile the parked pure model at `5427f83c` with PLACE-7 and fix the open partition, membership, query and structural-cost findings. Preserve the Part 1 fast path. |
+| Part 2 · PLACE-8, new, after #779 and #780 | Store and resume the D-5 preparation from addressable records after discarding its heap state. Deliver D-6 validation, accounting, pins and reclamation. |
+| Part 2 · PLACE-9, new, after PLACE-8 and #782/#783 | Enable sealing on the existing native/Lua request. Publish the rebuilt roots, knowledge and receipt in one settlement and exercise cancellation across private checkpoints. |
+
+**Playtest acceptance.** In an open flat yard, first narrow or remove the source for fractional-only output. Then let a pile reach one full cell across a region boundary. The source change and full destination commit together. Replaying the ID returns the original receipt and the game records the credit once before acknowledgment. Put the same exchange in the sole open doorway between two spaces. It returns `MaySeal`, leaves the source corner, destination, discovery and receipts intact, and earns zero credit.
+
+**Acceptance.** Compare actual outcomes with an independent finite flood for both request orders, including a paired doorway, a remote bypass, face contact of zero area and a partial fill of a known ramp. Carry histories through eviction, reload and ordinary edits. Check a known size-one root, a filled then re-carved singleton, an untouched suffix, stacked ramps with distinct voids, a joint restoration in one run, pending work and old/fresh exposure at each face. A refusal preserves the whole base and all receipts. The Part 2 oracle also checks exact class sets including empty, and current boundaries split wherever their neighbours differ. Run each selected headless check once. [Review rounds 2–7 and handoff](https://github.com/coghex/hetoimasia/pull/787#issuecomment-7246487427)
