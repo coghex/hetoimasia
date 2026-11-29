@@ -817,6 +817,37 @@ reviewSpec = describe "states a review reached" $ do
         (_, cand) = exchange w fresh [((4, 2, 0), stone)]
         report = candidateReport cand
     (reportReads report > 0, reportAttemptedReads report >= reportReads report, reportScratchBytes report > 0) `shouldBe` (True, True, True)
+  it "reports a consumed marker the head passes as no second retirement" $ do
+    let w2 = rock
+        isolated = removeAt w2 fresh (7, 3, 0)
+        both = removeAt w2 isolated (4, 1, 2)
+        second = exchanged w2 both [((4, 1, 2), stone)]
+        retiredBy ret = case stepDiscovery (wEnv w2) (retainedHeader ret) (retainedProvider ret) (allowance (wEnv w2)) of
+          Right (Progress c _) → reportRetired (candidateReport c) + retiredBy (applied c ret)
+          _ → 0
+    retiredBy second `shouldBe` fromIntegral (pendingObligations (retainedHeader second))
+  it "counts every deletion of a candidate in its payload" $ do
+    let w = rock
+        (opened, _) = exchange w fresh [((4, 1, 0), cornerOf stone 1)]
+        (_, closing) = exchange w opened [((4, 1, 0), stone)]
+    reportDeltaBytes (candidateReport closing) `shouldSatisfy` (>= 128 + 3 * 48)
+  it "refuses a membership over a tagged full block and a chain that ends in a family template" $ do
+    let w = sealedRow
+        cut = exchanged w fresh [((4, 2, 0), stone)]
+        h = retainedHeader cut
+        records = retainedRecords cut
+        classNode = case [n | (_, RecMember _ n) ← records] of n : _ → n; [] → ClassNode 0
+        forge h' extra = let rs = Map.toList (Map.fromList (extra <> records)) in retainedFromRecords (h' {hBytes = sum [entryBytes k r | (k, r) ← rs]}) rs
+        col = columnOf 6 2
+    forge h [(KeyRun col 0, RecMaskRun 1 (maskOf 15)), (KeyMember col 0 0, RecMember 1 classNode)] `shouldSatisfy` either (const True) (const False)
+    forge h [(KeyRun col 0, RecMaskRun 1 (maskOf 7)), (KeyMember col 0 0, RecMember 1 classNode)] `shouldSatisfy` either (const False) (const True)
+    forge (h {hNextClass = hNextClass h + 2})
+      [ (KeyRun col 0, RecRun 1)
+      , (KeyMember col 0 0, RecMember 1 (ClassNode (hNextClass h)))
+      , (KeyLink (ClassNode (hNextClass h)), RecChild (ClassNode (hNextClass h + 1)))
+      , (KeyLink (ClassNode (hNextClass h + 1)), RecFamily 4 False)
+      ]
+      `shouldSatisfy` either (const True) (const False)
   it "keeps a level known after the opening that made it known is sealed, and when the end of its mask run is filled" $ do
     let w = rock
         steps = [Narrow (4, 1, z) (maskOf 11) | z ← [0, 1, 2]] <> [Remove (5, 1, 2), Swap [((5, 1, 2), stone)], Swap [((4, 1, 0), stone)]]

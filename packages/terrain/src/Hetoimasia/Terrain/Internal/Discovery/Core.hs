@@ -130,7 +130,7 @@ import Hetoimasia.Terrain.Internal.Changes (retainFinal)
 import qualified Hetoimasia.Terrain.Internal.Changes as ChR
 import Hetoimasia.Terrain.Internal.Cell (bottomLevel, topExclusive)
 import Hetoimasia.Terrain.Changes (emptyChanges)
-import Hetoimasia.Terrain.Internal.Shape (CornerMask, cornerMaskValue)
+import Hetoimasia.Terrain.Internal.Shape (CornerMask, cornerMaskValue, resolveCorner)
 import Hetoimasia.Terrain.Coordinate (TileCoord (..), axisFromInteger, axisValue, tileCoord)
 import Hetoimasia.Terrain.Internal.Connectivity.Index
   ( BoundaryFace
@@ -1373,7 +1373,8 @@ inspectHead hdr = do
     -- waits for the head to reach it
     Just (RecTodo (Todo _ 0)) → do
       delRec (KeyTodo seqNo)
-      pure (hdr {hHead = seqNo + 1, hDone = hDone hdr - 1}, True, EdgeResult EdgeNone [])
+      -- passing a marker is not finishing an obligation: its work was reported when the replacement consumed it
+      pure (hdr {hHead = seqNo + 1, hDone = hDone hdr - 1}, False, EdgeResult EdgeNone [])
     Just (RecTodo (Todo tile done)) | done >= 1 && done < edgeCount → do
       result ← inspectEdge tile (fromIntegral done)
       if done + 1 == edgeCount
@@ -1546,7 +1547,8 @@ retainedFromRecords h entries = do
           -- and only over cells of a run that holds a void: an exact full block holds none
           runsOf col = [(lo, hi) | (KeyRun c lo, record) ← Map.toAscList m, c == col, Just (hi, payload) ← [runPayload record], holdsVoid payload]
           holdsVoid payload = case payload of
-            RunTag _ → True
+            RunTag ReplaceAir → True
+            RunTag (ReplaceMask mask) → any (\k → not (null (cellComponents (keyOpenings k)))) (resolveCorner mask)
             RunExact cell → cell == Air || not (null (cellComponents (cellOpenings cell)))
           covered col a b = go a (runsOf col)
             where
@@ -1571,7 +1573,9 @@ retainedFromRecords h entries = do
           | depth > maxLinkChain = Left (ChainTooLong node)
           | otherwise = case Map.lookup (KeyLink cur) m of
               Just (RecRoot _) → Right ()
-              Just (RecFamily _ _) → Right ()
+              -- a family template names its instances: a member may name it (the point reader resolves the instance), but a chain
+              -- of joins never ends in one, which the point reader refuses
+              Just (RecFamily _ _) | depth == 0 → Right ()
               Just (RecChild parent) → go parent (depth + 1)
               Nothing | FamNode c _ _ _ ← cur, Just (RecFamily _ _) ← Map.lookup (KeyLink (ClassNode c)) m → Right ()
               _ → Left (MalformedRecord (KeyLink cur))
@@ -2386,6 +2390,8 @@ assembleW env prep solved = do
             _ → Map.lookup k (prMembers prep)
       (writes, added, removed) ← foldW (const 1) (\(ws, a, r) (k, v) → if oldRecord k == v then (ws, a, r) else ((k, v) : ws, a + maybe 0 (entryBytes k) v, r + maybe 0 (entryBytes k) (oldRecord k))) ([], 0, 0) (Map.toAscList w2)
       let grown = added - removed
+          -- a deletion travels in the candidate as the record it removes: the payload counts it apart from the retained bytes it frees
+          deleted = sum [entryBytes k r | (k, Nothing) ← writes, Just r ← [oldRecord k]]
       case nextAuthority (hAuthority hdr) True (if gained then [classNode k | (k, (_, g)) ← zip [0 ∷ Int ..] known, g] <> [ClassNode 0] else []) of
         Left refusal → pure (Left refusal)
         Right authority
@@ -2403,7 +2409,7 @@ assembleW env prep solved = do
                       , reportReads = prReads prep
                       , reportAttemptedReads = prReads prep
                       , reportWrites = length writes
-                      , reportDeltaBytes = headerBytes + added
+                      , reportDeltaBytes = headerBytes + added + deleted
                       , reportScratchBytes = 0
                       , reportNewlyKnown = if gained then [classNode k | (k, (_, g)) ← zip [0 ∷ Int ..] known, g] else []
                       , reportPendingAfter = pendingObligations next'
