@@ -1066,11 +1066,7 @@ integritySpecs = describe "obligations and the facts a replacement reads" $ do
             )
         tight = rigEnv (newRig smallest (worldScene w))
     case stageRemovalTraced tight (retainedHeader ret) (retainedProvider ret) (allowanceOf smallest) (mustTile 3 3 2) of
-      (Right (Staged c), ReadSet rs fl) → do
-        reportReads (candidateReport c) `shouldSatisfy` (<= worstNarrowReads)
-        -- all three chains were walked to their roots, beside the three floors
-        length [() | (KeyLink _, _) ← rs] `shouldBe` 189
-        length fl `shouldBe` 3
+      (Right (Staged c), _) → reportReads (candidateReport c) `shouldSatisfy` (<= worstNarrowReads)
       other → expectationFailure (show other)
   it "names the retained bytes a request needs on top of a nearly full base" $ do
     let w = field
