@@ -774,8 +774,8 @@ service, a file backend or a persistent-save promise.
   retains, in the tagged form of [retained replacements](#retained-replacements).
   A removal or a narrowing only enlarges empty space (clearing corner bits never
   raises a cell's surface), so a source component stays a connected subset of the
-  larger space after either. A [replacement](#replacing-cells) can fill
-  space and so cut a component or an edited void, which is worked out again from the terrain.
+  larger space after either. A [replacement](#replacing-cells) can add solid, and is accepted
+  only when a local detour test shows the space it touches stays connected.
   `retainedReplacements` reads every retained tagged run, air or mask, in the tagged form
   of `Changes`; `retainedExactRuns` reads the exact ones; `retainedRemovals` returns the air runs alone for the consumers
   that read every interval as air, and a mask run is in none of them. A `Changes`
@@ -803,43 +803,57 @@ with the source's structure. Every other component
 starts unknown and a sealed space stays unknown whatever is queried, resident or
 raw-edited.
 
-### Records, the forest and removed runs
+### Records, the forest and runs
 
 All retained state is plain-data records under an ordered key and a small
 resident header (`Header`: the authority, the oldest unfinished and next
-obligation sequence, the accounted bytes, `hDone`, the sequences between head and tail whose obligation a replacement consumed
-(a consumed marker is finished work, not pending work), and `hNextClass`, the next class identity a replacement may allocate,
-zero until one has). There is no closure, pointer identity or auxiliary heap index.
+obligation sequence, the accounted bytes, and `hReplaced`, which the first
+replacement sets and nothing clears). There is no closure, pointer identity or
+auxiliary heap index.
 
 | Key | Record | Meaning |
 | --- | --- | --- |
-| `KeyRun column lo` | `RecRun hi` | an air run `[lo, hi)` of one column |
-| `KeyRun column lo` | `RecMaskRun hi mask` | a run of cells each limited to a nonzero corner mask of its own source material |
-| `KeyRun column lo` | `RecExactRun hi cell` | a run of one exact cell, whatever the source holds there: a solid, never air, with a nonzero mask for a corner solid |
+| `KeyRun column lo` | `RecRun hi` | an air run `[lo, hi)` of one column that names no node |
+| `KeyRun column lo` | `RecMaskRun hi mask` | a run of cells each limited to a nonzero corner mask of its own source material, naming no node |
+| `KeyRun column lo` | `RecRunWith hi run` | any other run |
 | `KeyLink node` | `RecRoot (Root size known)` | a union-find root: members and whether the class is known |
 | `KeyLink node` | `RecChild parent` | a member pointing toward its root |
 | `KeyTodo sequence` | `RecTodo (Todo tile done)` | one edit's unfinished connections |
-| `KeyMember column i lo` | `RecMember hi class` | void `i` of the cells `[lo, hi)` of a column is in a class a replacement rebuilt |
-| `KeyCut component axis at` | `RecCut` | the grid of a source component that a replacement rebuilt is cut at this coordinate of the axis |
-| `KeyPiece component z y x i` | `RecPiece class` | void `i` of the piece of that grid whose lowest cell is `(x, y, z)` is in a class a replacement rebuilt |
-| `KeyLink (ClassNode id)` | `RecFamily axes known` | the class is a family: its instances along those axes are classes of their own, each known as `known` says until its link says otherwise |
 
-Runs of a column are disjoint, and two that touch carry different payloads: equal
-neighbours coalesce, so an edit splits, shrinks or merges runs exactly as the
-overlay of `Changes` does.
+A `RunValue` is a body and, when the void of its levels is not the one its key
+implies, the node that void keeps. The body is `BodyAir`, `BodyMask mask`,
+`BodyExact cell` (the cell of every level, whatever the source holds there: a
+solid, never air, with a nonzero mask for a corner solid) or `BodySource` (every
+level reads its source cell, and the run exists only to name its void). The node
+a key implies is `RunNode column lo` for an air run, `CellNode column level` for
+any other level and the source component for a level that reads its source cell;
+`runRecord` gives equal runs one form. A run that names a node covers one level,
+except an air run, whose levels are one void.
+
+Runs of a column are disjoint, and two that touch could not be one run: air with
+air that is one void (in a history that holds no replacement, any two, since every
+ordinary edit joins them), or equal runs that name no node, each of whose levels
+has a void of its own. An edit splits, shrinks or merges runs as the overlay of
+`Changes` does.
 
 A `Node` is a source component (`SrcNode`, a canonical `ComponentKey` with its
 row, column and level parameters), an air run (`RunNode`, named by the lowest
-level it had when the node was made) or the void of one narrowed cell
-(`CellNode`, named by its column and level) or a class a replacement rebuilt (`ClassNode`, named by an identity the header allocates
-and never reuses). A void a removal or a narrowing makes is named by its position, and a position whose void was closed holds no
-record of it (a replacement deletes every record of the classes it dissolves), so a void made again there is a new, unknown class. A cell's node is named by the level
-no edit changes, so equal adjacent masks share a storage run and keep separate
-voids, and a split or coalescing of the run never renames one. A narrowed cell has
-at most one void. A node with no `KeyLink` record is an implicit singleton root: a
-source component is known exactly when the compiled source calls it exterior, an
-air run and a narrowed cell's void are unknown. **Absent is confirmed unknown**,
-which is a different fact from a record the provider has not supplied (below).
+level it had when the node was made), the void of one narrowed or exact cell
+(`CellNode`, named by its column and level) or a void a replacement named by its
+birth (`BornNode`: the content revision of the edit that opened it and its cell,
+which never wrap, so no two voids share one). A void that survives a replacement
+keeps the node it had, in whatever run now holds it. A void with no old void to
+keep is named by its birth, and so is one an ordinary removal or narrowing opens
+with none to join once a replacement has been made, because a void can die and
+its position be opened again, and the void opened there must not read the record
+of the old one. A cell's node is named by the level no edit changes, so equal
+adjacent masks share a storage run and keep separate voids, and a split or
+coalescing of the run never renames one. A cell has at most one void. A node with
+no `KeyLink` record is an implicit singleton root: a source component is known
+exactly when the compiled source calls it exterior, an air run, a narrowed cell's
+void and a void born by a replacement are unknown. **Absent is confirmed
+unknown**, which is a different fact from a record the provider has not supplied
+(below).
 
 Joining two classes writes a child pointer and rewrites the larger class's root;
 the new root is known when either was. Joining a known class to an unknown one
@@ -902,83 +916,79 @@ class.
 
 ### Replacing cells
 
-`stageReplacement env header provider allowance [(tile, final)]` gives one cell, or two cells of distinct tiles, their exact final
-cells as one candidate (a final cell is air, or a solid of a material the source declares, of either shape family; side 0 and
-corner 15 are distinct). The entries are a set, resolved in tile order. Each current cell is resolved from the source and the model's
-own records (`queryContent`), never from a caller's copy. A request that names no tile, a tile twice, more than two tiles, a
-material the source does not declare or a corner solid of mask 0 is `ExchangeInvalid`, before any record is read; one whose final
-cells all equal their current cells is `ExchangeUnchanged` (no record, obligation or revision); a request that changes a cell advances
-content once. A final cell is retained as `Changes` retains it: no run when it equals the source cell, an air or mask run, or an exact
-run.
+`stageReplacement env header provider allowance entries` gives one cell, or two
+cells of distinct tiles, their exact final cells as one candidate. An entry
+(`CellReplacement`) is a tile, the cell the caller observed there and the final
+cell: air, or a solid of a material the source declares, of either shape family
+(side 0 and corner 15 are distinct). The entries are a set: both are resolved
+against one base, in tile order, whatever order the request names them, and each
+current cell is resolved from the source and the model's own records
+(`queryResolvedCell`), never from a caller's copy.
 
-**The rule.** Whatever the request changes, the empty space it touched is worked out again from the terrain, never by undoing the
-joins that once made it. The domain is every old space a changed cell touched or sits beside and everything those are connected to,
-the spaces the changed cells are to hold, and the old geometry's connections between them, so a distant bypass is inside it
-however far it runs. An air run is one node of the old geometry; the levels of a run of cells that keep a solid of their own (a narrowed
-or exact cell) are voids of their own, so each is a node, joined only through the portals it has: a level that no portal joins to the
-edit is outside the domain and keeps its knowledge and its unfinished work. Its final terrain is cut into a grid, the compiled lattice's boxes refined at every box end, run end and changed
-cell, and the grid's cells are joined across every face whose openings connect over positive area. The classes are the connected sets.
-A box (or a run of edited cells) whose cells do not connect along an axis it spans (stacked closed ramps, a level parameter a shaft
-removed) is a family along that axis: its levels are separate until something joins them, and a family joined to a cell that spans its
-levels is one class. A family that stays separate is one class record, `RecFamily`, whatever its extent: its instances are the nodes
-`FamNode class x y z` (the coordinates on the axes of the family), each an unknown or known singleton by the family's default until a
-link says otherwise; no level is enumerated.
-Each class takes a fresh identity (`ClassNode`) and is **known exactly when it reaches the open sky or shares positive volume with
-space that was known before**: a cell that keeps a void keeps the knowledge of the old void only where the new void and the old one
-open over a common part of the cell, and a class cut off from known space stays unknown. Filled volume has no void, and a solid
-whose only exposing void was filled is no longer exposed: both follow from the geometry the queries read. Knowledge advances once, when
-the final known volume holds positive volume that was not known before; a change of material alone, a partial fill and a closure
-that only cuts known space advance content alone.
+| Outcome | When |
+| --- | --- |
+| `PlaceInvalid` | the request has no entry, more than two, a tile twice, a corner solid of mask 0 or a final cell of a material the source does not declare; decided from the request and the source alone, before any record is read |
+| `PlaceStale` | an observed cell differs from the cell resolved at its tile |
+| `PlaceUnchanged` | every final cell equals its resolved cell: no candidate, obligation or revision |
+| `MaySeal` | the request adds solid and the detour test fails; nothing is staged |
+| `PlaceStaged` | the complete candidate |
+| `PlaceSuspended` | a record the provider has not supplied; nothing is read as air or solid |
 
-Discovery completes inside the domain at publication: the obligations the domain covers are consumed (the queue stays one record per
-sequence from the oldest, the later ones renumbered), the ones outside it are kept, and every face a later inspection resumes at is read
-against the cells it finds then. Two cells of a request that share a face connect from their final cells and never from one replaced
-alone. A removal, a narrowing or a discovery step in a history that holds a replacement resolves the class of every void it names from
-the membership records (`nodeOfM`); in a history that holds none it reads exactly the records it always read.
+An allowance too small is the typed `CapacityBlocked` with the resource and the
+figure it needs.
 
-**Membership.** A class a replacement rebuilt is found by position: the void of a run's cells by `KeyMember`, and the void of a source
-component by the piece of the component's grid that holds the cell (`KeyCut` marks the cuts of the grid, `KeyPiece` the class of
-each piece). `retainedFromRecords` validates all of it: a class is a node the header has allocated, whose chain ends at a stored
-root; members of one void never overlap; a piece lies on cuts of its grid. Replay needs only the records and the immutable source. A whole-source
-query answers for a cut component by one rule: `queryComponentParts key` lists the classes of its surviving parts in the order of
-their lowest cell (the component's own class when nothing touched it, none when no cell is left); `queryNodeClass (SrcNode key)` names the
-first; `queryComponentKnown` is true when there is a part and every part is known; and `queryKnownBoundary` pages a known component's
-boundary from a `BoundaryCursor` (`boundaryStart`): by compiled box for a component no replacement has touched, and for one that has by
-the pieces of its grid that are known now, a piece being the cells from its lowest cell to the next cut or the end of its box. A face of
-a piece lies against what the cell across its first tile holds (a full block, or the void of another class); a face between two cells of
-one class is none. `planRegionKnowledgeOf` plans a region of such a history cell by cell, so a region's answer equals `queryCell` at
-every cell.
+**The detour test.** A request adds solid when the final cell of a changed tile
+has positive volume inside the void of the cell it replaces. Volumes are exact:
+every catalog surface is affine on each of the eight triangles that the
+footprint's diagonals and medians cut, so a difference of heights is decided from
+the heights at the triangle's vertices, and two voids share volume when the
+clipped triangle keeps positive area. A request that adds no solid (a source
+removal or narrowing, a change of material) is not tested, since every old path
+still exists. Otherwise the window is the union of the clipped 3 × 3 × 3
+neighbourhoods of the changed cells. The voids of the window before and after the
+request are flooded, two joined across a face only where their portals overlap
+over positive area (edge and point contact joins nothing), and a void reaches the
+sky when its cell is the top level of the world and open above; separate
+openings never join through the sky. For each old component, every final void
+that shares positive volume with it in the same cell must lie in one final
+component, which must reach the sky when the old component did. An old void
+filled completely has no mark. Every old path through a changed cell enters or
+leaves the window through unchanged cells or ends in surviving volume, so a final
+path between the marks of one old component keeps the whole space connected,
+nonresident regions included. The test is conservative: a detour that leaves the
+window is not seen. Two entries are judged together, so a doorway one closes
+cannot count as the other's detour.
 
-**Obligations and renewal.** An obligation a replacement consumes keeps its sequence: it becomes a record `Todo tile 0` that the head
-passes (a marker at the head is dropped at once), so a sequence number once issued names the same work or its end
-(`queryObligation` answers `Expanded`), and the next edit takes the next sequence. In a history that holds a replacement a void that an ordinary
-removal or narrowing makes and that joins nothing is given a fresh class and its membership, so no void is named by a position
-that once held another.
+**Identity and knowledge.** A void that survives keeps its node, a singleton
+included, so what was known stays known. A void opened with no void to keep starts
+unknown under a `BornNode`, and a full solid has no void. Knowledge advances once,
+when the final void of a cell whose old void was known has positive volume outside
+it; a partial fill and a change of material give no gain. Faces are not joined at
+staging. Each changed tile whose shape changes gets one obligation, inspected
+later against the cells current then, so an obligation whose cell has since been
+filled, restored to its source cell or narrowed joins only what it finds there (a
+cell with no void joins nothing). Exposure follows from the final geometry and
+the known voids, as `queryCell` derives it.
 
-**Private steps.** The work can be large (the space around a filled cell can be the whole sky), so it is prepared in steps of a
-bounded allowance each and only a complete preparation is a candidate. `beginReplacement` validates the request and returns a
-`Preparation`; `stepReplacement` performs as many primitives as one allowance affords and returns `PreparedProgress` with the
-preparation to go on from, `PreparedSuspended` on a record the provider has not supplied (the preparation waits and keeps what it had),
-`PreparedStaged` with the complete candidate, or a typed refusal when it cannot make even its first primitive, naming the figure that
-primitive needs and the figure it had; dropping a preparation leaves the base, its revisions and its obligations as they were.
-`stageReplacement` runs the steps with one allowance each. The phases are the resolution of the current cells, the ordered reads of every
-run, of every link and of every membership record (`fetchNext`), the work of the domain and the final grid, the reads of what the old classes of the final
-cells knew, the reads of the unfinished obligations (the links that chain into a dissolved space are retired from the scan), and the assembly of the candidate. One mechanism
-pays for all of it: the work of a phase is a walk of paid units (`Steps`: `Pay n` the cost of the unit that follows, then the unit, a lazy
-value that is computed only after it is paid), and a unit is one thing: a box, a run, a segment of a run, a level of a parameterised
-attachment, a grid cell, a face, a node, a class, a member, a write. A step does the units its allowance affords and no more; a unit
-whose cost is more than the allowance can ever give is the refusal, naming that cost. A provider read inside a unit is one read: the
-answers a step had been given when it ended are kept in the preparation, and the unit goes on from them, a read at a time, so a step of one record
-completes a unit that needs several. Every provider read and every working record is charged through the one `charge` function before it
-is made. The working state of a preparation (the scanned records, the frontier, the indexes and the partial output) is held in charged
-private working records, not in scratch: each is charged as a write of the step that makes it, goes to the preparation's private backing and is held there, and
-a step holds as scratch only the answers it carries for the primitive it is in and what it makes itself, released when it ends. The backing is
-reserved from the store's capacity until the preparation commits or is dropped, and a backing that does not fit is the capacity refusal
-naming the bytes needed and the capacity. Each step's reads, working writes and scratch are bounded by its own allowance whatever the size of
-the cut, and the candidate a preparation ends with is not limited by one allowance's write or delta figures. In this package the backing is held with the
-preparation in memory; a store backing is the store's. `stageReplacementTraced` and `stepReplacementTraced` return every answer the
-provider gave (`Trace`: the exact records, the floors and the ordered reads, the completed prefix of a step that ended early included).
-Two spans of a shaft that differ by orders of magnitude cost the same.
+**Runs.** A final cell is retained as `Changes` retains it: no run when it equals
+the source cell, an air or mask run, or an exact run. A level that equals its
+source cell holds a `BodySource` run exactly when its void is not the source
+component's. A run split by a replaced level keeps its node in both parts, and two
+touching runs merge only when body and node agree, so a replacement joins nothing.
+`retainedRemovals`, `retainedReplacements` and `retainedExactRuns` list what a
+level holds as `Changes` does, and a run that only names a node is in none of
+them.
+
+**Cost.** Staging reads at most `placeCellReads` (54) cells, two root lookups of
+up to `findReadsBound` (65) records, and the four flanking runs and eight run
+records that the cell reads already hold (`worstPlaceReads`, 196), and writes at
+most three run records and one obligation for each changed tile
+(`worstPlaceWrites`, 8). Neither the size of the arena nor the height of a run
+enters either figure. The two floods reuse `certificateScratchBytes`. All of it is
+charged before it is made, so the smallest valid configuration holds a
+replacement. The store of the first format refuses a candidate that holds a
+`RecRunWith` record, a `BornNode` or a header that records a replacement (see
+[the indexes](../terrain-runtime/README.md#the-indexes)).
 
 ### The read set of an operation
 
@@ -1019,7 +1029,7 @@ Exposed boundary knowledge is derived, not copied per chunk. `queryCell` resolve
 solid from exact contact geometry: a known void whose portal lies over the cell's
 solid face section by positive area, the cell's own known void, or the sky above the
 top level. `queryKnownBoundary` returns the compressed
-boundary faces of a known source component that no replacement has touched one bounded **page** at a time (at most six per box of its class, never an
+boundary faces of a known source component one bounded **page** at a time (at most six per box of its class, never an
 enumeration of tiles): a page scans at most `limitBoundaryFaces` boxes of the class and returns
 at most as many faces, possibly none when the boxes it scans lie inside the class, with the
 box identity where the next page resumes; the cursor is that identity, resumed by a seek in an ordered
@@ -1027,7 +1037,7 @@ member index built once with the environment (charged once, 32 bytes a node, in 
 a late page never walks the boxes before it and `pageVisited` stays within the limit on every page.
 The page's bytes are charged before it is built, validation requires the scratch to cover the class
 lookup as well as the page (no accepted configuration refuses every query), and the pages together are
-the whole description (in box-identity order). A removal's effect on a boundary is read cell by cell. A chunk reloaded later resolves
+the whole description (in box-identity order). The effect of an edit on a boundary is read cell by cell. A chunk reloaded later resolves
 the same answers from the retained records alone.
 
 ### Regions
@@ -1038,10 +1048,8 @@ addition: no semantics, record, codec or obligation changes.
 
 * `planRegionKnowledge env region runs` takes the runs, air or mask, of the region's 256 columns and the 64
   columns beside it (`regionColumns`, `regionHaloColumns`) over its levels and one beyond each end
-  (`regionReadLevels`), read by the caller from one committed version. It reads no record. `planRegionKnowledgeOf env region live runs`
-  takes runs of any kind, exact ones included (each cell of one has a void of its own, as in a mask run), and `live`, whether the
-  retained value holds a replacement: then every column is a class of its own and every level a tile to evaluate, because a
-  replacement's pieces end where no run does.
+  (`regionReadLevels`), read by the caller from one committed version. It reads no record. `planRegionKnowledgeOf env region runs`
+  takes runs of any kind, exact and origin-only ones included (each level of a run but air has a void of its own, as in a mask run).
 * The plan partitions the columns into **classes** whose inputs are identical (the same lattice
   intervals for the column and its four side neighbours, no run in any of the five, and the
   column's coordinate wherever a box there keeps it as a component parameter; a column with an edit
@@ -1051,8 +1059,7 @@ addition: no semantics, record, codec or obligation changes.
   its last cell. A box whose components keep the level as a parameter (stacked non-flat cells, a
   component per level), and a piece inside a mask or exact run in the column or beside it (equal masks
   of adjacent levels share a run and keep separate voids), is evaluated at every level of the piece,
-  counted apart (`planPerLevelTiles`). The parts of one cut box can differ, so a column that is or is beside a box of a
-  cut component is a class of its own evaluated at every level: the assembled answer equals `queryCell` at every cell.
+  counted apart (`planPerLevelTiles`). The assembled answer equals `queryCell` at every cell.
 * The caller evaluates `queryCell` at `planTiles`, in order, against the same committed version;
   `assembleRegionKnowledge` coalesces each class's runs and keeps one copy of each distinct column
   (`RegionKnowledge`: its classes, each a run list covering the region's 32 levels, and the class of
@@ -1086,8 +1093,8 @@ authority from it): *content* advances exactly when a candidate changes terrain 
 applied removal, narrowing or replacement that changes a cell, once for the whole replacement); *knowledge* advances
 exactly when a candidate makes known space that was not known (a class becomes known, or a cell joins a known
 class: an extended or bridged run, a known old void) and the revision never goes backwards, though what is known
-of a cell can end (filled volume has no void, and a solid that loses its exposing void is no longer exposed). A closure
-that only fills or cuts known space advances content and not knowledge, and a change of material alone advances content
+of a cell can end (filled volume has no void, and a solid that loses its exposing void is no longer exposed). A replacement
+that only fills known space advances content and not knowledge, and a change of material alone advances content
 and nothing else; *store* advances on every candidate
 (obligation progress and unions that change no knowledge). A reader that keyed a derived
 result (a fog plan, a picked cell) by the knowledge revision it read is stale as soon as the
@@ -1116,8 +1123,8 @@ pending state. An `Allowance` can only tighten them per call.
 | Field | Range | Default |
 | --- | --- | --- |
 | batch updates | 1 to 64 | 64 |
-| inspected records | `worstNarrowReads` (199) to 2^24 | 64 × `worstEdgeReads` |
-| delta records | `worstNarrowWrites` (10) to 2^24 | 64 × `worstEdgeWrites` |
+| inspected records | `worstNarrowReads` (198) to 2^24 | 64 × `worstEdgeReads` |
+| delta records | `worstNarrowWrites` (8) to 2^24 | 64 × `worstEdgeWrites` |
 | delta bytes | `minimumDeltaBytes` to 2^40 | 1 MiB |
 | scratch bytes | `minimumScratchBytes` to 2^40 | 4 MiB |
 | unfinished obligations | 1 to 2^32 | 65,536 |
@@ -1129,13 +1136,9 @@ of removals alone, with `worstEdgeReads` (132) and `worstEdgeWrites` (3) for one
 edit in a history that holds narrowed cells reads one more floor lookup, the run below a cell
 that starts its run, and writes one more run record, so its bounds are the two figures
 above and the minimums of the byte fields follow them. These figures do not change when no replacement has been made, and a history
-that holds none reads exactly the records it always read. In a history that holds one an operation also resolves the class of
-each void it names from its membership (at most four more reads a void: three cuts and a piece, or one member), and an edit
-that splits a piece of cells rewrites at most two member records; a configuration valid for today's figures that cannot fund such an
-operation gets `CapacityBlocked` with the resource and the figure it needs, never an indefinite pending state: `liveNodeReads` (5) for each
-void it names, `liveEditReads` (which includes the six cuts that say whether a restored source cell is a cell of its component's grid), `liveEditWrites` and `liveEdgeReads` for an edit and an inspection. A replacement has no fixed figure: its steps
-are bounded by the allowance each is given, and what it needs to begin one (a read, a working record, the scratch of a read) is what
-a step that cannot begin names.
+that holds none reads exactly the records it always read. A replacement of two
+cells stays within them: `worstPlaceReads` (196) and `worstPlaceWrites` (8), and
+the scratch it holds (`worstPlaceScratch`) is within `minimumScratchBytes`.
 
 Bytes and counts are conservative accounted figures (keys, aliases, obligations,
 container overhead and scratch; a deletion is charged as the largest record of its
@@ -1827,17 +1830,13 @@ rebuilds the retained value from its records after every applied candidate and c
 logical result (runs, removals, remaining work, knowledge) with the uninterrupted run. A
 client compiled outside the package shows the discovery state unforgeable.
 
-The replacement examples (`Test.Terrain.DiscoveryReplacement`) apply the same replacements to the
-tagged overlay of `Changes` and flood a bounded window from the cells that were known before and the open
-sky, so the oracle holds what a drained model must: every connected space a known cell or the sky
-reaches, and which cells are one space. They close a passage between known chambers, close one while its discovery is pending, cut an
-unknown source component and an unknown edited run and join one part to known space, restore a cut cell, replace two cells
-that share a face, reach the upper boundary, fill the only void that exposed a solid, cost the same through a shaft a billion
-levels long as through one a thousand long, finish the same candidate whatever the size of a step, report the figures an unfundable
-first primitive needed, rebuild from records, refuse forged records, make a void again where one was closed, compare a region's compressed
-answer with `queryCell`, and play every history of up to three steps over small alphabets of closures, restorations, joins and
-narrowings, over a sealed row, a carved shaft, an open row and a shaft through stacked ramps, against the oracle (the model's classes,
-once drained, are the oracle's spaces).
+The replacement examples (`Test.Terrain.DiscoveryReplacement`) judge the model against an oracle that
+applies the same edits to the tagged overlay of `Changes`, floods an explicit finite window of cells joined
+where their exact openings overlap over positive area, and decides volume by sampling the surface heights of
+a 32 × 32 grid of footprint points, where the model decides it exactly. Every request is compared in both
+orders, and after every operation of a history each cell, each run the `Changes`-facing readers list, the
+replay of the records and, once the obligations are finished, the void and the solid known are compared with
+the overlay and the oracle.
 
 ## Consumers
 
