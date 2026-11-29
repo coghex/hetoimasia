@@ -288,7 +288,7 @@ version committed between two windows starts the read over from its first read. 
 source's top included, so neither the source nor "a change only removes" bounds the column. Its reads grow with the runs and the
 source's occupied cells it meets, never with the width of an empty gap. A read keeps at most what its levels can hold, a run for each
 (replacement runs are disjoint and adjacent runs may differ in value, so values can alternate at every level): it never cuts an answer
-short, and keeping more is a defect. Its window pins only what the reader's pin credit (112 pages)
+short, and keeping more is a defect. A gather holds the runs it has read as the 24 bytes a kept run is charged (two ends and a payload word, by column), never as boxed runs. Its window pins only what the reader's pin credit (112 pages)
 leaves beside those runs, so the two never pass the one credit, and construction refuses query limits
 whose widest read would leave fewer than the 43 pages one read step needs (at most two landings, each a root-to-leaf path and the path of the neighbouring subtree on each side, the root shared; `ConfigQueryKeep`:
 a surface's window keeps one run more than its levels, the nearest run below it: `limitRangeLevels` at most 12,325, which keeps `(12,325 + 1) × 24 + 48` = 295,872 bytes and leaves exactly the 43 pages; the default 8,192 keeps 196,680 bytes and leaves 283,576). A staged removal's overlay is one of the four parts of its
@@ -971,8 +971,8 @@ extents already coalesced). A **valid checksum never rescues a malformed page**:
 same structure checks refuse a re-sealed page. A refusal is an explicit
 `PageError`; it is never an empty index, absent history, air or the pristine source. A page is checked alone: the records a read returns are
 checked as well against the header of the version it reads and beside their neighbours. A run that is an exact cell, only names a void or names a node, and a void born by a
-replacement, exist only once the header records a replacement, and a void is born no later than that version's content revision. The run before a run the read
-found is read beside it (a boundary between leaves included, by a descent that loads no page the check of the neighbours did not), and runs of one column that overlap, or touch as one run left unjoined
+replacement, exist only once the header records a replacement, and a void is born no later than that version's content revision. The boundary between the leaf a run lies in and the leaf before it is read with it (the last run before the boundary against the first run after it,
+whichever run the read found; the descent loads no page the check of the neighbours did not), and runs of one column that overlap, or touch as one run left unjoined
 (two air runs that name one void, or, in a history before any replacement, any two air runs), are an integrity result at that read (`ReadCorrupt`), never a cell or the source.
 Page numbers convert to file offsets only through `pageFileOffset` and
 `rangeFileEnd`, which check the page space, the allowance and the native signed
@@ -1312,7 +1312,7 @@ maximum; the thin ones are named in the table.
 | `overlayNodeBytes` | a leaf packs to its page payload; an internal page packs each entry one byte larger (the tag of its reference), so the shortest separator (`minKeyBytes`, 8) gives the most entries: 4,232 bytes packed | leaf and internal page of the free, retirement and runs trees | 4,478 (for its own 4,552) | payload + 320; the worst 4,564 | **74 B (2%)** |
 | `writtenPageBytes` | a plan's page list holds a cons cell, a tuple, a page number and a pinned buffer around each 4,096 bytes | tree leaf, tree internal, retirement list at its cap | 4,245 | 4,288 | **43 B (thin)** |
 | a `Facts` value | N packed read facts at the largest kind, N proof facts of the largest constructor (a LIST there, not the window's set), the worst fingerprint | reads 224 B each (own charge 233); proof facts 48 B each (80); one fingerprint with 5 root checksums and 16 pinned versions of 3 roots 7,285 B (`fingerprintBytes` 8,192) | a Facts of 4,096 reads and 1,088 proof facts: 1,011,808 | 1,049,600 (`factsRetainedBytes`) | 37,792 B |
-| `typedReadBytes` | the same source key and child, as #661's core holds a read: the record, its map entry and the ascending list it is handed over as | the 32 pairings and a floor query (212) | 512 | 576 | 64 B |
+| `typedReadBytes` | a floor answer that found one level of an exact cell naming a source node, as #661's core holds a read: in the floor map and as its record, each in its ascending list, a cell of its own for every entry and the palette's material shared | the pairings of a key and a record and the floor queries | 672 | 704 | 32 B |
 | `headerBytes` | an authority and three counters, all at their largest | one | 105 | 128 | 23 B |
 
 The read facts at their ceiling (4,096 of the largest kind) retain 946,336 of `maxReadFactBytes` (1,048,576). The terms of the charge
