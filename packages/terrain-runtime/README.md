@@ -283,14 +283,15 @@ source's top reads the source, which is air there), then windows down from the h
 (`limitRangeLevels` when smaller), and while a window holds no occupied cell, the window ending at the next level that can be occupied
 below it: the source's highest occupied cell below it, or the end of the nearest run below it (the read keeps that run, one more a
 window), or the start of a run that reaches into it from below. Each is twice as deep as the last and at most `limitRangeLevels`, and
-keeps nothing of the one above (no cell above it is occupied at the pinned version). A run can hold a solid in source air, above the
+keeps nothing of the one above (no cell above it is occupied at the pinned version). A window is read only at the content revision its predecessor was read at: a
+version committed between two windows starts the read over from its first read. A run can hold a solid in source air, above the
 source's top included, so neither the source nor "a change only removes" bounds the column. Its reads grow with the runs and the
 source's occupied cells it meets, never with the width of an empty gap. A read keeps at most what its levels can hold, a run for each
 (replacement runs are disjoint and adjacent runs may differ in value, so values can alternate at every level): it never cuts an answer
 short, and keeping more is a defect. Its window pins only what the reader's pin credit (112 pages)
 leaves beside those runs, so the two never pass the one credit, and construction refuses query limits
 whose widest read would leave fewer than the 43 pages one read step needs (at most two landings, each a root-to-leaf path and the path of the neighbouring subtree on each side, the root shared; `ConfigQueryKeep`:
-`limitRangeLevels` at most 12,326; the default 8,192 keeps 196,656 bytes and leaves 283,600). A staged removal's overlay is one of the four parts of its
+a surface's window keeps one run more than its levels, the nearest run below it: `limitRangeLevels` at most 12,325, which keeps `(12,325 + 1) × 24 + 48` = 295,872 bytes and leaves exactly the 43 pages; the default 8,192 keeps 196,680 bytes and leaves 283,576). A staged removal's overlay is one of the four parts of its
 576-byte staging reservation (the decoded segment 128, its rebuilt copy 68, the overlay 216, the
 settlement's record 160), which construction checks against the constant (`ConfigRemovalStaging`).
 
@@ -965,10 +966,14 @@ it indexes** (a record tree's key decodes; a free extent's key is a page number;
 an entry's tag and version or a retired page's tag and number: a separator no decoder accepts would make a
 descent skip records that exist and answer that they are absent), and the structure of each leaf entry (a
 well-formed key and value of the tree's own category: coordinates in range,
-`lo < hi` inside the level limits (a link's run-node level too, in a key and in a parent value), a class size of at least 1, runs of one column disjoint and, when they touch, of different values, the cell they make and the void they name together (an air run, each mask and each exact cell are distinct; a zero, larger or unknown mask or tag, an exact cell that is not a canonical solid of a material the arena's palette assigns, and a node key that does not decode are malformed values, and touching runs that agree in both are uncoalesced and refused) and free
+`lo < hi` inside the level limits (a link's run-node level too, in a key and in a parent value), a class size of at least 1, runs of one column disjoint and, when they touch, of different values, the cell they make and the void they name together (an air run, each mask and each exact cell are distinct; a zero, larger or unknown mask or tag, an exact cell that is not a canonical solid of a material the arena's palette assigns, and a node key that does not decode are malformed values, a run that names a node covers one level unless it is air, a run that only names a node names one, and touching runs of one value that name no void, or touching air runs that name one void, are uncoalesced and refused) and free
 extents already coalesced). A **valid checksum never rescues a malformed page**: the
 same structure checks refuse a re-sealed page. A refusal is an explicit
-`PageError`; it is never an empty index, absent history, air or the pristine source.
+`PageError`; it is never an empty index, absent history, air or the pristine source. A page is checked alone: the records a read returns are
+checked as well against the header of the version it reads and beside their neighbours. A run that is an exact cell, only names a void or names a node, and a void born by a
+replacement, exist only once the header records a replacement, and a void is born no later than that version's content revision. The run before a run the read
+found is read beside it (a boundary between leaves included, by a descent that loads no page the check of the neighbours did not), and runs of one column that overlap, or touch as one run left unjoined
+(two air runs that name one void, or, in a history before any replacement, any two air runs), are an integrity result at that read (`ReadCorrupt`), never a cell or the source.
 Page numbers convert to file offsets only through `pageFileOffset` and
 `rangeFileEnd`, which check the page space, the allowance and the native signed
 offset limit with no wrapping. This is an internal session format: not a game-save
@@ -1300,7 +1305,7 @@ maximum; the thin ones are named in the table.
 | `pageListCellBytes` | a cons cell and a boxed number | list of page numbers | 40 | 48 | 8 B |
 | `pageSetElemBytes` | a set node, the boxed number and the pointers | set of page numbers (the replaced pages of an edit) | 56 | 64 | 8 B |
 | `rootRecordBytes` | every root present, the header at its largest, five checksums, the loose list at its cap of 1,024 distinct pages | with and without roots, with and without the loose list | 41,746 | 49,664 (512 + 1,024 cells) | 7,918 B |
-| `readerRecordBytes` | all three pinned roots and three checksums | with and without | 481 | 512 | 31 B |
+| `readerRecordBytes` | all three pinned roots, three checksums and the pinned version's header | with and without | 553 | 640 | 87 B |
 | `writeRetainedBytes` | a source-node key and a source-node child, each with ALL THREE optional coordinates populated, held three times at once (the candidate's list, the planner's map, its canonical list) | every one of the 32 pairings of a key kind and a record kind the planner accepts | 560 (272 with no optional coordinate) | 640 | 80 B |
 | `hotNodeBytes` | the densest valid page of any tree: the free tree's 8 + 8 byte extents give 225 entries (a leaf, 25,300 B); the largest is a free or todo INTERNAL page of 192 entries (8-byte separators, boxed references) | the densest leaf and internal page of every tree and kind | 26,212 | 32,768 | 6,556 B |
 | `pageStateEntryBytes` | every state is nullary: one cost | the four states | 64 | 80 | 16 B |
