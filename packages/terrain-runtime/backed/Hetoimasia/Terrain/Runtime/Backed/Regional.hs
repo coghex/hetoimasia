@@ -200,6 +200,7 @@ stepOnce io closing store b = case bUnit b of
       -- the gather's window passes to the next read; the gather is dropped with its runs
       GDone own → pure (b {bUnit = HaloRuns region own (haloGather (gatherWindow g') region)}, BMore)
       GFailed handling → failed handling (gatherFetching g) (gatherWindow g') (RegionCopy Nothing Nothing (RegionWork 256 0 0 0 0 0)) region (\w → OwnRuns region (ownGatherOf b w region))
+      GChanges {} → pure (b, BFailed (HandleDefect "a region's own read built an overlay"))
       GDrained → pure (b {bUnit = Between}, BDrained)
   HaloRuns region own g → do
     (g', p) ← stepGather io closing store g
@@ -217,6 +218,7 @@ stepOnce io closing store b = case bUnit b of
                 , BMore
                 )
       GFailed handling → failed handling (gatherFetching g) (gatherWindow g') (RegionCopy (terrainBytes (packedTerrain palette region (packedRunList own))) Nothing (RegionWork (256 + length (D.regionHaloColumns region)) (packedRunCount own) 0 0 0 0)) region (\w → HaloRuns region own (haloGather w region))
+      GChanges {} → pure (b, BFailed (HandleDefect "a region's halo read built an overlay"))
       GDrained → pure (b {bUnit = Between}, BDrained)
   Evaluate region terrain columns runs plan tiles answers step → case step of
     Idle window → case tiles of

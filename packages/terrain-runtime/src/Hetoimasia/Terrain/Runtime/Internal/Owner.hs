@@ -759,7 +759,7 @@ dispatchJob svc = do
     started <- case planned of
       Left why → pure (Left why)
       Right columns → do
-        ok <- atomically (startGatherFor svc (GatherJob jid) aid (ReadRuns columns maxBound))
+        ok <- atomically (startGatherFor svc (GatherJob jid) aid (ReadLoad columns))
         pure (if ok then Right () else Left "the arena of a dispatched load closed, or no pin was available")
     forM_ (either Just (const Nothing) started) $ \why → do
       defect <- atomically (forgetLoad svc jid >> finishJob svc jid (Left (SourceFailure (Text.pack why))))
@@ -777,7 +777,7 @@ regatherJob svc jid = do
     started <- case realPieces region cover of
       Left why → pure (Left why)
       Right pieces → do
-        ok <- atomically (startGatherFor svc (GatherJob jid) aid (ReadRuns (regionRanges (extentLevels (serviceConfig svc)) region [c | (c, _) ← pieces]) maxBound))
+        ok <- atomically (startGatherFor svc (GatherJob jid) aid (ReadLoad (regionRanges (extentLevels (serviceConfig svc)) region [c | (c, _) ← pieces])))
         pure (if ok then Right () else Left "the arena of a dispatched load closed, or no pin was available")
     forM_ (either Just (const Nothing) started) $ \why → do
       defect <- atomically (forgetLoad svc jid >> finishJob svc jid (Left (SourceFailure (Text.pack why))))
@@ -857,6 +857,8 @@ delivered svc key gathered = (case key of GatherRequest rid → probe svc (Point
     st <- atomically (readSt svc)
     forM_ (Map.lookup rid (stateRequests st) >>= reqArena) $ \aid →
       void $ stageWith svc rid (Just aid) content knowledge Nothing (StagedAnswer (AKnowledge (KnowledgeAnswer aid content knowledge known)))
+  (GatherRequest rid, GatheredChanges {}) → failWith svc (OwnerDefect (Text.pack ("a request's read answered a load's overlay: " <> show rid))) []
+  (GatherJob jid, GatheredRuns {}) → failWith svc (OwnerDefect (Text.pack ("a load job's read kept packed runs: " <> show jid))) []
   (GatherJob jid, GatheredKnowledge {}) → failWith svc (OwnerDefect (Text.pack ("a load job's read answered knowledge: " <> show jid))) []
   -- A REGIONAL SNAPSHOT'S BUILD HAS DRAINED its pin (released in the transaction that removed it): the
   -- copied value, fully evaluated so it keeps no page, window or reader alive, is staged labelled with
@@ -880,21 +882,19 @@ delivered svc key gathered = (case key of GatherRequest rid → probe svc (Point
   (GatherJob jid, GatheredRegions {}) → failWith svc (OwnerDefect (Text.pack ("a load job's read answered a regional snapshot: " <> show jid))) []
   (GatherJob jid, GatheredProbe {}) → failWith svc (OwnerDefect (Text.pack ("a load job's read answered a probe: " <> show jid))) []
   (GatherRequest rid, GatheredProbe probed passed basis) → finishRetry svc rid (if passed then probed else []) basis
-  (GatherJob jid, GatheredRuns runs revision _) → do
+  (GatherJob jid, GatheredChanges changes count revision) → do
     st <- atomically (readSt svc)
     case Map.lookup jid (stateLoadJobs st) of
       Nothing → pure ()
       Just (aid, region, cover) → do
-        probe svc (PointLoadGathered aid region (packedRunCount runs) (fromIntegral (R.coverageColumns cover)))
+        probe svc (PointLoadGathered aid region count (fromIntegral (R.coverageColumns cover)))
         -- The runs are those of the version the gather pinned. A commit since then changed only
         -- the columns of its own cell, and the model cancels a job of that cell's region (its
         -- result is then discarded by 'finishJob'); a job of any other region read columns no
         -- commit changed, which the model's restamp says too.
         result <- case Map.lookup aid (stateArenas st) of
           Just arena →
-            evaluate $ do
-              changes <- either (Left . Text.unpack) Right (changesOfRuns (serviceConfig svc) [] runs)
-              runJob (arenaSource arena) changes (arenaPalette arena) (arenaResident arena) region cover
+            evaluate (runJob (arenaSource arena) changes (arenaPalette arena) (arenaResident arena) region cover)
           Nothing → pure (Left "arena closed while its load ran")
         _ <- pure revision
         defect <- atomically (finishJob svc jid (either (Left . SourceFailure . Text.pack) Right result))

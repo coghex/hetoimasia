@@ -600,6 +600,8 @@ data Gathered
   = -- | Every run of the columns, read from one committed version, with that version's
     -- content revision.
     GatheredRuns !PackedRuns !Revision !(Int, Int, Int, [(Column, Int64, Int64)])
+  | -- | A load's read: the overlay of the runs of the columns, how many runs they were, and the content revision of the version they were read from.
+    GatheredChanges !Changes !Int !Revision
   | -- | What is known of the cell, read from one committed version, with its content and knowledge revisions.
     GatheredKnowledge !D.CellKnowledge !Revision !Revision
   | -- | A retry's probe: the conditions it was for, and whether every recorded page read back as it must.
@@ -623,8 +625,10 @@ canStartGather cap st adm aid =
 -- credit, no pin. False when nothing was started.
 -- | What a pinned read reads.
 data ReadWhat
-  = -- | The columns' runs over their ranges, keeping at most this many (a load: 'maxBound').
+  = -- | The columns' runs over their ranges, keeping at most this many.
     ReadRuns ![(Column, Int64, Int64)] !Int
+  | -- | a load's read of these columns over their ranges: it keeps the overlay of their runs as it reads, and no runs
+    ReadLoad ![(Column, Int64, Int64)]
   | -- | a surface's window, which also keeps the nearest run below it
     ReadSurface ![(Column, Int64, Int64)] !Int
   | ReadKnowledge !TileCoord
@@ -651,6 +655,7 @@ startGatherFor svc key aid what = do
   where
     begin arena = case what of
       ReadRuns columns cap → fmap RunsRead <$> startGatherCapped (keptPinLimit cap (length columns)) cap (arenaStore arena) columns
+      ReadLoad columns → fmap RunsRead <$> startGatherChanges (arenaStore arena) columns
       ReadSurface columns cap → fmap RunsRead <$> startGatherFloored (keptPinLimit cap (length columns)) cap (arenaStore arena) columns
       ReadKnowledge tile → fmap KnowledgeRead <$> startQuery (arenaStore arena) (\provider → D.queryCell (arenaEnv arena) provider tile)
       ReadPages pages conds basis → Right (arenaStore arena, ProbeRead (startProbe pages) conds basis)
@@ -661,7 +666,7 @@ startGatherFor svc key aid what = do
 -- | WHAT A READ KEEPS IS CONTAINED IN ITS PIN CREDIT: a gather that may keep @cap@ runs of @columns@
 -- columns pins at most the reader's pin credit less those runs' bytes (by "Hetoimasia.Terrain.Changes"'s
 -- tagged-run figures), in window pages, so its pinned pages and its kept runs never pass the one credit it holds
--- for its whole life. A load ('maxBound') keeps its runs in the scratch its job reserves: it pins the
+-- for its whole life. A load ('maxBound') keeps the overlay of its runs in the scratch its job reserves: it pins the
 -- whole credit.
 keptPinLimit ∷ Int → Int → Int
 keptPinLimit cap columns
@@ -712,6 +717,7 @@ stepGatherTask svc key deliver = do
             , case p of
                 GMore → Left WakeNow
                 GBlocked wait → Left (WakeOn wait)
+                GChanges changes count → Right (GatheredChanges changes count (gatherRevision task))
                 GDone runs → Right (GatheredRuns runs (gatherRevision task) (gatherPeakWindow g', gatherPin g', gatherCap g', gatherAsked g'))
                 GFailed handling → Right (GatheredFailed handling)
                 GDrained → Right GatheredNothing

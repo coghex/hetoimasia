@@ -23,7 +23,7 @@ import Hetoimasia.Terrain.Shape (mkCornerMask, mkShapeId)
 import Hetoimasia.Terrain.Source (Source, defaultSourceLimits, mkSource)
 import Hetoimasia.Terrain.Runtime.Backed.Backend (Closing (..))
 import Hetoimasia.Terrain.Runtime.Backed.RegionCopy (RegionCopy (..), unpackKnowledge, unpackTerrain)
-import Hetoimasia.Terrain.Runtime.Backed.Gather (GProgress (..), PackedRuns (..), chunkRuns, gatherPinLimit, keepRuns, packedRunCount, packedRunList, startGatherFloored, stepGather)
+import Hetoimasia.Terrain.Runtime.Backed.Gather (GProgress (..), PackedRuns (..), chunkRuns, gatherPinLimit, keepRuns, packedRunCount, packedRunList, startGatherChanges, startGatherFloored, stepGather)
 import Hetoimasia.Terrain.Runtime.Backed.Gather (gatherWindow)
 import Hetoimasia.Terrain.Runtime.Backed.Regional (BProgress (..), startBuild, stepBuild)
 import Hetoimasia.Terrain.Runtime.Backed.Surface (changesOfGathered, surfaceCursorAt, surfaceKnown, surfaceProbe, surfaceProbeTop, surfaceStepDown)
@@ -105,14 +105,31 @@ versionsWith env look = do
 
 -- | The runs a floored gather reads over some ranges of a version.
 gatherRuns ∷ Io → Store → [(Column, Int64, Int64)] → IO PackedRuns
-gatherRuns io store ranges = do
-  (pinned, g0) ← either (fail . show) pure (startGatherFloored gatherPinLimit (length ranges * 64 + length ranges) store ranges)
+gatherRuns io store ranges = gatherRunsCapped (length ranges * 64 + length ranges) io store ranges
+
+-- | 'gatherRuns' keeping at most @cap@ runs.
+gatherRunsCapped ∷ Int → Io → Store → [(Column, Int64, Int64)] → IO PackedRuns
+gatherRunsCapped cap io store ranges = do
+  (pinned, g0) ← either (fail . show) pure (startGatherFloored gatherPinLimit cap store ranges)
   let loop g = do
         (g', p) ← stepGather io OwnerRunning pinned g
         case p of
           GMore → loop g'
           GBlocked wait → atomically wait >> loop g'
           GDone runs → pure runs
+          other → fail ("a gather ended unexpectedly: " <> show (const () <$> Just other))
+  loop g0
+
+-- | The overlay a load's gather builds as it reads, and the runs it read.
+gatherOverlay ∷ Io → Store → [(Column, Int64, Int64)] → IO (Changes, Int)
+gatherOverlay io store ranges = do
+  (pinned, g0) ← either (fail . show) pure (startGatherChanges store ranges)
+  let loop g = do
+        (g', p) ← stepGather io OwnerRunning pinned g
+        case p of
+          GMore → loop g'
+          GBlocked wait → atomically wait >> loop g'
+          GChanges changes count → pure (changes, count)
           other → fail ("a gather ended unexpectedly: " <> show (const () <$> Just other))
   loop g0
 
@@ -258,6 +275,12 @@ densitySpec = describe "a gather of a dense exact column" $
       (manyBytes, _) ← peakOf many 1200
       -- 600 more runs hold at most what they are charged, 24 bytes each, and a little more for the container; a boxed list of runs holds over 100 each
       (manyBytes - fewBytes) `shouldSatisfy` (<= 600 * 32)
+      -- a load's gather reads the same stream and keeps no runs: the overlay it builds as it reads is the one the packed runs make, from the same count
+      let ranges = [(few, 0, 600), (many, 0, 1200)]
+      (overlay, count) ← gatherOverlay io store ranges
+      packed ← gatherRunsCapped 2000 io store ranges
+      count `shouldBe` packedRunCount packed
+      either (fail . show) pure (changesOfGathered [] packed) >>= (overlay `shouldBe`)
 
 -- | The chunks a gather keeps a column in, at every size its batches may have (a read of 256 records, or fewer after the gather halved its limit): a column of
 -- @n@ runs is held in at most @ceiling (n / chunkRuns)@ chunks of at most 'chunkRuns' runs whatever the batch size, so what a gather is charged for its chunks

@@ -125,6 +125,7 @@ gatherRuns io pin store0 columns = case startGatherWith pin store0 [(c, minBound
             GMore → loop g'
             GBlocked wait → atomically wait >> loop g'
             GDone runs → pure (g', Right (packedRunList runs))
+            GChanges {} → pure (g', Left (HandleDefect "a gather built an overlay"))
             GFailed handling → pure (g', Left handling)
             GDrained → pure (g', Left HandleClosing)
     (g, result) ← loop g0

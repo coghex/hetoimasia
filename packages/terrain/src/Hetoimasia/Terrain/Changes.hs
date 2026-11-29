@@ -67,6 +67,7 @@ module Hetoimasia.Terrain.Changes
   , runsMeetingLevels
   , replacementRunBytes
   , replacementRunsMeetingLevels
+  , addChangeRuns
   , gatheredChunkRuns
   , gatheredOverheadBytes
 
@@ -465,8 +466,14 @@ changesFromRuns limits runs
       Left (TooManyRemovedIntervals (limitRemovedIntervals limits))
   | otherwise = Right changes
   where
-    changes = foldl' (\acc (column, ZRange lo hi, run) → assignRange column lo hi (const (Set (canonical run))) acc) emptyChanges runs
-    -- a mask of zero limits every corner away, and an exact cell with none is no solid: both are air, as an edit retains them
+    changes = addChangeRuns emptyChanges runs
+
+-- | The overlay with these runs added to it, in order, as 'changesFromRuns' adds them to an empty one: a caller that reads its runs a batch at a time adds
+-- each batch as it arrives and keeps no list of the runs. A mask of zero limits every corner away, and an exact cell with none is no solid: both are air, as an
+-- edit retains them.
+addChangeRuns ∷ Changes → [(Column, ZRange, ChangeRun)] → Changes
+addChangeRuns = foldl' (\acc (column, ZRange lo hi, run) → assignRange column lo hi (const (Set (canonical run))) acc)
+  where
     canonical (Tagged (ReplaceMask m)) | cornerMaskValue m == 0 = Tagged ReplaceAir
     canonical (Exact Air) = Tagged ReplaceAir
     canonical (Exact (CornerSolid _ m)) | cornerMaskValue m == 0 = Tagged ReplaceAir

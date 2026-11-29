@@ -38,6 +38,7 @@ module Hetoimasia.Terrain.Runtime.Backed.Gather
   , startGatherWith
   , startGatherCapped
   , startGatherFloored
+  , startGatherChanges
   , gatherOnPin
   , gatherWindow
   , stepGather
@@ -71,9 +72,9 @@ import Data.ByteString.Short (ShortByteString)
 import qualified Data.ByteString.Short as SBS
 import Data.Word (Word64)
 import qualified Data.Text as Text
-import Hetoimasia.Terrain.Cell (Cell (..), Column)
-import Hetoimasia.Terrain.Changes (gatheredChunkRuns)
-import Hetoimasia.Terrain.Discovery (RecordKey (..), RunBody (..), RunValue (..), recordRun)
+import Hetoimasia.Terrain.Cell (Cell (..), Column, mkZRange)
+import Hetoimasia.Terrain.Changes (Changes, addChangeRuns, emptyChanges, gatheredChunkRuns)
+import Hetoimasia.Terrain.Discovery (RecordKey (..), RunBody (..), RunValue (..), bodyRetained, recordRun)
 import Hetoimasia.Terrain.Palette (Palette, mkPackedBits, packCell, packedBits, unpackCell)
 import Hetoimasia.Terrain.Shape (cornerMaskValue, mkCornerMask)
 import Hetoimasia.Terrain.Runtime.Backed.Backend
@@ -147,6 +148,9 @@ data Gather = Gather
   -- ^ Runs found, by column in the order the columns were read, the column in progress first, each run as the 24 bytes a kept run is charged ('packGathered'): its two
   -- ends and one payload word. A column holds the chunks of its batches, newest first, each at most one read's records, so a batch is appended without copying
   -- what the column already holds.
+  , gChanges ∷ !(Maybe Changes)
+  -- ^ 'Just' the overlay of the runs read so far, for a gather that keeps no runs but their overlay (a load: 'startGatherChanges'); 'Nothing' for one that keeps them
+  -- packed ('gRuns'). Both are fed by the same stream of batches, and only one of them retains it.
   , gCap ∷ !Int
   -- ^ The most runs the gather may keep: what the ranges it reads can hold ('maxBound' for a load).
   -- Keeping more is a defect, checked at every step.
@@ -199,6 +203,8 @@ data GProgress
     GBlocked !(STM ())
   | -- | Every run of every column, ascending by column and level. The pin is still held: 'endGather'.
     GDone !PackedRuns
+  | -- | A gather that built the overlay of its runs as it read ('startGatherChanges'), and how many runs it read. The pin is still held: 'endGather'.
+    GChanges !Changes !Int
   | -- | The read ended with the decision for its cause. The pin is still held: 'endGather'.
     GFailed !Handling
   | -- | The gather was cancelled and its read job has drained: nothing of the backend is held for it. The
@@ -235,11 +241,16 @@ startGatherCapped = startGatherWhere False
 startGatherFloored ∷ Int → Int → Store → [(Column, Int64, Int64)] → Either GatherRefusal (Store, Gather)
 startGatherFloored = startGatherWhere True
 
+-- | A gather for a load: it keeps no runs, only the overlay they make, built as each batch is read, so it holds what the load's scratch is reserved for (the
+-- tagged-run figures of the overlay) and nothing else. It pins the reader's whole credit and has no cap.
+startGatherChanges ∷ Store → [(Column, Int64, Int64)] → Either GatherRefusal (Store, Gather)
+startGatherChanges store columns = (\(s, g) → (s, g {gChanges = Just emptyChanges})) <$> startGatherWhere False gatherPinLimit maxBound store columns
+
 startGatherWhere ∷ Bool → Int → Int → Store → [(Column, Int64, Int64)] → Either GatherRefusal (Store, Gather)
 startGatherWhere floored pin cap store columns = case acquireReader store of
   Left refusal → Left (NoPin refusal)
   Right (token, pinned) → case (readerWindow pinned token, readerVersion pinned token) of
-    (Right window, Right version) → Right (pinned, Gather token window columns Nothing pin maxRangeRecords 0 0 [] cap 0 columns Nothing version False Map.empty floored)
+    (Right window, Right version) → Right (pinned, Gather token window columns Nothing pin maxRangeRecords 0 0 [] Nothing cap 0 columns Nothing version False Map.empty floored)
     _ → Left PinRefused
 
 -- | A gather on a pin its caller already holds and keeps (a regional build's one committed version):
@@ -248,7 +259,7 @@ startGatherWhere floored pin cap store columns = case acquireReader store of
 -- takes the window back with 'gatherWindow' for its next read on the same pin. Its window may pin the
 -- pages it is given (the reader's whole credit, 'gatherPinLimit', in production): what it keeps is charged to its caller's reservation, as a load's is.
 gatherOnPin ∷ Int → ReaderToken → Word64 → Window → Map PageNo Condition → Int → [(Column, Int64, Int64)] → Gather
-gatherOnPin pin token version window refused cap columns = Gather token window columns Nothing pin maxRangeRecords 0 0 [] cap 0 columns Nothing version False refused False
+gatherOnPin pin token version window refused cap columns = Gather token window columns Nothing pin maxRangeRecords 0 0 [] Nothing cap 0 columns Nothing version False refused False
 
 -- | The window the gather reads through, for the next read on the same pin.
 gatherWindow ∷ Gather → Window
@@ -292,7 +303,7 @@ stepGather io closing store g = case gFetch g of
   Nothing
     | gDraining g → pure (g, GDrained)
     | otherwise → case gColumns g of
-        [] → pure (g, GDone (PackedRuns (windowPalette (gWindow g)) (gRuns g)))
+        [] → pure (g, maybe (GDone (PackedRuns (windowPalette (gWindow g)) (gRuns g))) (\changes → GChanges changes (gKept g)) (gChanges g))
         (column, from, to) : rest →
           -- A COLUMN IS READ ONLY OVER THE LEVELS ITS REQUEST NEEDS: from the run at or below the range's
           -- floor (a run that began below it may reach into it), up to the first run that starts at or past
@@ -316,8 +327,11 @@ stepGather io closing store g = case gFetch g of
                       next = case reverse records of
                         (key, _) : _ → Just (RangeAfter key)
                         [] → Nothing
-                      runsKept = keepRuns (windowPalette (gWindow g)) mine (gRuns g)
-                      g' = g {gRuns = fromMaybe (gRuns g) runsKept, gKept = gKept g + length mine, gStrikes = 0, gPeak = max (gPeak g) (windowSize (gWindow g))}
+                      -- the batch goes to the sink the gather has: packed chunks, or the overlay a load builds (a run that only names a void changes no cell)
+                      runsKept = case gChanges g of
+                        Nothing → (\kept → (kept, Nothing)) <$> keepRuns (windowPalette (gWindow g)) mine (gRuns g)
+                        Just changes → Just (gRuns g, Just (addChangeRuns changes [(col, range, run) | (col, lo, hi, body) ← mine, Just run ← [bodyRetained body], let range = either (error . show) id (mkZRange (toInteger lo) (toInteger hi))]))
+                      g' = g {gRuns = maybe (gRuns g) fst runsKept, gChanges = maybe (gChanges g) (\(_, c) → c) runsKept, gKept = gKept g + length mine, gStrikes = 0, gPeak = max (gPeak g) (windowSize (gWindow g))}
                    in pure $
                         -- WHAT IS KEPT NEVER PASSES THE CAP, at any step: the cap is what the ranges can hold
                         -- (disjoint runs, at least a level each), so passing it is a defect
