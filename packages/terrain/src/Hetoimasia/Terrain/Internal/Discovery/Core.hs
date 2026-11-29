@@ -101,8 +101,9 @@ module Hetoimasia.Terrain.Internal.Discovery.Core
 
 import Control.Monad (ap, foldM)
 import Control.Monad.ST (ST)
+import Data.Bits (shiftL, (.&.), (.>>.), (.|.))
 import Data.Array.ST (STUArray, newArray, readArray, runSTUArray, writeArray)
-import Data.Array.Unboxed (Array, UArray, accumArray, elems, listArray, (!), (//))
+import Data.Array.Unboxed (Array, UArray, accumArray, elems, listArray, (!))
 import Data.Int (Int64)
 import Data.IntMap.Strict (IntMap)
 import Data.IntSet (IntSet)
@@ -1316,9 +1317,46 @@ rowOf centres (TileCoord x y z) = case [27 * b + 9 * fromIntegral (dz + 1) + 3 *
   r : _ → Just r
   [] → Nothing
 
--- | The rows of a window of these boxes that are cells of the world and not already in an earlier box.
+-- | The rows of a window of these boxes that are cells of the world and not already in an earlier box, built in place: one mutable
+-- unboxed array, written once and frozen once.
 validRows ∷ [TileCoord] → UArray Int Bool
-validRows centres = listArray (0, max 0 (27 * length centres - 1)) [maybe False (\t → rowOf centres t == Just r) (rowTile centres r) | r ← [0 .. 27 * length centres - 1]]
+validRows centres = runSTUArray $ do
+  let n = 27 * length centres
+  valid ← newArray (0, max 0 (n - 1)) False
+  forM_ [0 .. n - 1] $ \r → case rowTile centres r of
+    Just t | rowOf centres t == Just r → writeArray valid r True
+    _ → pure ()
+  pure valid
+
+-- | The shape tags of the rows read so far, six bits to a row and ten rows to a word. The cells are read in 'M', which holds no
+-- mutable array, so each is reduced to a tag in these strict words as it is read, and nothing else is kept of it.
+data Tags = Tags !Word64 !Word64 !Word64 !Word64 !Word64 !Word64
+
+noTags ∷ Tags
+noTags = Tags 0 0 0 0 0 0
+
+-- | Put the tag of a row, which holds none yet.
+putTag ∷ Int → Word8 → Tags → Tags
+putTag r t (Tags a b c d e f) = case r `div` 10 of
+  0 → Tags (set a) b c d e f
+  1 → Tags a (set b) c d e f
+  2 → Tags a b (set c) d e f
+  3 → Tags a b c (set d) e f
+  4 → Tags a b c d (set e) f
+  _ → Tags a b c d e (set f)
+  where
+    set w = w .|. (fromIntegral t `shiftL` (6 * (r `mod` 10)))
+
+getTag ∷ Tags → Int → Word8
+getTag (Tags a b c d e f) r = fromIntegral ((word .>>. (6 * (r `mod` 10))) .&. 63)
+  where
+    word = case r `div` 10 of
+      0 → a
+      1 → b
+      2 → c
+      3 → d
+      4 → e
+      _ → f
 
 -- | Flood the voids of one side of the window: the component of every row (-1 for a row with no void) and which
 -- components reach the sky. A cell of the catalog has at most one void, so a row is one vertex, and two are joined
@@ -1385,7 +1423,11 @@ flood rows tags = (labels, sky)
 -- | The detour test over the window of a request: each old connected void that keeps positive volume in
 -- the final terrain must keep all of it in one final connected void, which reaches the sky when the old one did.
 -- The window is that of every entry of the request, a matched unchanged one included; only the changed
--- cells are overridden. The cells are read one row at a time into the packed tags.
+-- cells are overridden.
+--
+-- /Layout is the bound./ A row is a validity bit and a shape tag of the cell before and of the cell after; the tags
+-- are accumulated in six strict words while the cells are read, and each set of rows is one mutable unboxed array,
+-- written in place and frozen once, so no immutable update, list or lazy accumulator of the window is ever retained.
 certify ∷ [TileCoord] → [Change] → M Bool
 certify entryTiles changes = do
   spend (ChargeOutput certificateScratchBytes)
@@ -1396,11 +1438,18 @@ certify entryTiles changes = do
       readRow tags r = case rowTile centres r of
         Just t | valid ! r → do
           cell ← maybe (nowCell <$> cellNow t) (pure . nowCell . chNow) (lookup t byTile)
-          -- reduced to its packed tag before the next row is read, so no update waits behind another
-          pure $! tags // [(r, shapeTag cell)]
+          pure $! putTag r (shapeTag cell) tags
         _ → pure tags
-  oldTags ← foldM readRow (listArray (0, max 0 (n - 1)) (replicate n 0)) [0 .. n - 1]
-  let finalTags = oldTags // [(r, shapeTag (replaceFinal (chEntry c))) | (t, c) ← byTile, Just r ← [rowOf centres t]]
+  packed ← foldM readRow noTags [0 .. n - 1]
+  let oldTags = runSTUArray $ do
+        tags ← newArray (0, max 0 (n - 1)) 0
+        forM_ [0 .. n - 1] $ \r → writeArray tags r (getTag packed r)
+        pure tags
+      finalTags = runSTUArray $ do
+        tags ← newArray (0, max 0 (n - 1)) 0
+        forM_ [0 .. n - 1] $ \r → writeArray tags r (oldTags ! r)
+        forM_ byTile $ \(t, c) → forM_ (rowOf centres t) $ \r → writeArray tags r (shapeTag (replaceFinal (chEntry c)))
+        pure tags
       rows = Rows {rowCentres = centres, rowCount = n, rowValid = valid, rowOld = oldTags, rowFinal = finalTags}
       changed = [r | (t, _) ← byTile, Just r ← [rowOf centres t]]
       (before, skyBefore) = flood rows oldTags
