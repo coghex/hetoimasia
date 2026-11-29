@@ -891,12 +891,12 @@ reviewSpec = describe "states a review reached" $ do
         big = allowance (wEnv w)
     fst (run big {allowReads = 50, allowWrites = 50}) `shouldBe` snd (run big {allowReads = 50, allowWrites = 50})
     fst (run big {allowReads = 1, allowWrites = 1}) `shouldBe` snd (run big {allowReads = 1, allowWrites = 1})
-    -- the private work a preparation holds across its steps is scratch of every step that holds it
+    -- the private working records go to the backing and are charged as writes of the step that wrote them: a step's scratch is its own
     let scratch allow = case stageReplacement (wEnv w) (retainedHeader fresh) (retainedProvider fresh) allow [(mustTile 4 2 0, stone)] of
           Right (ExchangeStaged c) → reportScratchBytes (candidateReport c)
           other → error (show other)
     scratch big {allowReads = 1, allowWrites = 1} `shouldSatisfy` (> 0)
-    scratch big {allowReads = 1, allowWrites = 1} `shouldSatisfy` (>= scratch big)
+    scratch big {allowReads = 1, allowWrites = 1} `shouldSatisfy` (<= scratch big)
   it "makes a mask-11 void over a sealed known mask-14 cavity a new unknown space, not a survivor of the cavity" $ do
     let w = world (caveRow 2 0 1 3 <> [PatchSpec 1 2 1 4 shaft, PatchSpec 4 2 0 1 (SpecCorner "stone" 14)])
         (ret, hist) = play w [Swap [((3, 2, 0), stone)], Swap [((4, 2, 0), cornerOf stone 11)]]
@@ -1183,11 +1183,19 @@ reviewSpec = describe "states a review reached" $ do
         (ret, hist) = play w [Narrow (4, 2, 1) (maskOf 11), Narrow (4, 2, 2) (maskOf 11), Swap [((5, 2, 1), stone)], Swap [((4, 2, 1), air)]]
     mismatches w ret hist `shouldBe` []
     replays ret
-  it "reports the scratch a refused primitive needed, above what the step could hold" $ do
+  it "completes a cut whose working state far exceeds a step's scratch, in steps whose scratch stays within their allowance" $ do
+    let w = rampWorld
+        pair = [(mustTile 3 2 5, stone), (mustTile 3 2 9, stone)]
+        tight = (allowance (wEnv w)) {allowScratchBytes = 4096, allowWrites = 4, allowReads = 16}
+        outcome = stageReplacementTraced (wEnv w) (retainedHeader fresh) (retainedProvider fresh) tight pair
+    case fst outcome of
+      Right (ExchangeStaged c) → reportScratchBytes (candidateReport c) `shouldSatisfy` (<= 4096)
+      other → expectationFailure (show other)
+  it "refuses a preparation whose private backing does not fit the store's capacity, and names the figures" $ do
     let w = sealedRow
-        tight = (allowance (wEnv w)) {allowScratchBytes = 4096}
-    case stageReplacement (wEnv w) (retainedHeader fresh) (retainedProvider fresh) tight [(mustTile 4 2 0, stone)] of
-      Left (CapacityBlocked CapacityScratchBytes needed available) → needed `shouldSatisfy` (> available)
+        nearlyFull = (retainedHeader fresh) {hBytes = limitRetainedBytes (envLimits (wEnv w)) - 4000}
+    case stageReplacement (wEnv w) nearlyFull (retainedProvider fresh) (allowance (wEnv w)) [(mustTile 4 2 0, stone)] of
+      Left (CapacityBlocked CapacityRetainedBytes needed available) → (needed, available) `shouldSatisfy` (\(n, a) → n > a)
       other → expectationFailure (show other)
   it "restores two levels of one member to their sources in one request" $ do
     let w = rampWorld
