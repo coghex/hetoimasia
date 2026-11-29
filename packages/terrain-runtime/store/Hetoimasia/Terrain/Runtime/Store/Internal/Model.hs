@@ -125,6 +125,7 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Model
   , ReadOutcome (..)
   , maxRangeRecords
   , readerLookup
+  , unstorableReads
   , readerFloorRun
   , readerRange
   , PinRefusal (..)
@@ -195,6 +196,7 @@ import Hetoimasia.Terrain.Discovery
 import Data.Int (Int64)
 import qualified Hetoimasia.Terrain.Discovery as Discovery
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format
+import Hetoimasia.Terrain.Runtime.Store.Internal.Records (storableKey, storableRecord)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan
 import Hetoimasia.Terrain.Runtime.Store.Internal.State
 import Hetoimasia.Terrain.Runtime.Store.Internal.Tree
@@ -512,12 +514,19 @@ newReadFacts ∷ Window → ReadSet → Int
 newReadFacts win (ReadSet rs fl) =
   length [() | (k, _) ← rs, isNothing (windowReadRecord k win)] + length [() | (q, _) ← fl, isNothing (windowReadFloor q win)]
 
+-- | Whether a read set holds a key or a record this format cannot hold: it is refused before it is packed, since an
+-- unsupported key would encode to the reserved bytes and answer for every other one.
+unstorableReads ∷ ReadSet → Bool
+unstorableReads (ReadSet rs fl) =
+  any (\(k, v) → not (storableKey k) || maybe False (not . storableRecord) v) rs
+    || any (maybe False (\(_, _, run) → isNothing (Discovery.plainFloor run)) . snd) fl
+
 -- | A read phase's checkpoint: every record it resolved, as facts the next window carries. With no new fact it is the typed window
 -- result (the window cannot hold one read, so no retry helps); with more facts than the plan's RAM may hold it is the shrinkable
 -- 'TxnRamExceeded' (a discovery batch halves its work; a removal reads too few for it to happen).
 checkpointReads ∷ Bounds → Fingerprint → Window → ReadSet → Planned
 checkpointReads bounds fp win rs
-  | any (maybe False (\(_, _, run) → isNothing (Discovery.plainFloor run)) . snd) (readFloors rs) = Refused (Invalid UnsupportedRecordKind)
+  | unstorableReads rs = Refused (Invalid UnsupportedRecordKind)
   | fresh == 0 = Refused (Capacity (if windowSize win + 1 > bdWindowPages bounds then WindowExceeded (windowSize win) else WindowBytesExceeded (windowBytes win)))
   | windowReadFactBytes win + freshBytes > maxReadFactBytes = Refused (Capacity (TxnRamExceeded (windowReadFactBytes win + freshBytes)))
   | otherwise = Checkpoint (Facts fp [] packed)

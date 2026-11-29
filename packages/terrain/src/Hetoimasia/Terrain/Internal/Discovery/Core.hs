@@ -212,6 +212,8 @@ data Integrity
     ConnectionWithoutComponent !TileCoord
   | -- | The provider answered with a run that does not satisfy the floor query.
     BadFloor !Column !Int64
+  | -- | An obligation whose cell holds no edit, in a history that holds no replacement.
+    ObligationNotEdited !TileCoord
   | -- | A byte or size total that does not match the records.
     BadAccounting
   deriving stock (Eq, Show)
@@ -618,12 +620,16 @@ data EdgeResult = EdgeResult
 -- the two cells hold now, or marks the class known when the face is the upper
 -- boundary of the world and the cell is open there. An edge or point contact, the
 -- X and Y limits and the lower boundary open nothing. Slot 0, the cell's own old
--- void, is joined when the edit is staged. The cell is read as it is now: after a
--- restoration or a fill it may hold no void, and then the face joins nothing.
-inspectEdge ∷ TileCoord → Int → M EdgeResult
-inspectEdge tile slot = do
+-- void, is joined when the edit is staged. The cell is read as it is now: after a replacement
+-- a restoration or a fill may leave it holding no void, and then the face joins nothing.
+inspectEdge ∷ Header → TileCoord → Int → M EdgeResult
+inspectEdge hdr tile slot = do
   env ← askEnv
   me ← cellNow tile
+  -- before a replacement every cell an obligation names holds an edit
+  case nowRun me of
+    Nothing | not (hReplaced hdr) → corrupt (ObligationNotEdited tile)
+    _ → pure ()
   let ours = openingsOf me
       face = cellFaces !! (slot - 1)
   case neighbourTile face tile of
@@ -1007,9 +1013,18 @@ stageEdit work decide env hdr prov allow tile@(TileCoord ax ay az) =
             Nothing → pure here
             Just (lo, _, _) | lo == z && z > bottomLevel → floorRun col (z - 1)
             _ → pure Nothing
+          -- After a replacement two touching air runs can name different voids, so the run the removal absorbs
+          -- may touch another that already names the node the new run takes: that one is absorbed too.
+          beyond ← case [hiA | Just (lo, hiA, RunValue BodyAir _) ← [above], lo == z + 1] of
+            hiA : _ | hReplaced hdr && payload == ReplaceAir && hiA < topExclusive → floorRun col hiA
+            _ → pure Nothing
           let belowRun = [run | Just run@(_, hi, _) ← [below], hi == z]
               aboveRun = [run | Just run@(lo, _, _) ← [above], lo == z + 1]
-              olds = belowRun <> maybe [] pure cover <> aboveRun
+              airTarget = case [airNode col lo run | (lo, _, run@(RunValue BodyAir _)) ← belowRun] of
+                n : _ → n
+                [] → fromMaybe (RunNode col z) born
+              beyondRun = [run | Just run@(lo, _, rv@(RunValue BodyAir _)) ← [beyond], lo `elem` [hi | (_, hi, _) ← aboveRun], airNode col lo rv == airTarget]
+              olds = belowRun <> maybe [] pure cover <> aboveRun <> beyondRun
               final = case payload of
                 ReplaceAir → Air
                 ReplaceMask mask → maybe Air (\(material, _) → cornerCell material mask) (cellOccupant effective)
@@ -1020,16 +1035,13 @@ stageEdit work decide env hdr prov allow tile@(TileCoord ax ay az) =
               sourceNode = case lookupVoid (envConn env) tile 0 of
                 InComponent key → Just (SrcNode key)
                 _ → Nothing
-              airBelow = [airNode col lo run | (lo, _, run@(RunValue BodyAir _)) ← belowRun]
               airAbove = [airNode col lo run | (lo, _, run@(RunValue BodyAir _)) ← aboveRun]
               named node = if node == CellNode col z then Nothing else Just node
               -- The node of the new cell's void, the stretch the new level makes (none when the level
               -- reads its source cell) and the voids joined to it, in the order they are joined.
               (target, here', joined) = case body of
                 Just BodyAir →
-                  let node = case airBelow of
-                        n : _ → n
-                        [] → fromMaybe (RunNode col z) born
+                  let node = airTarget
                    in (Just node, Just (PieceAir node), [n | n ← airAbove <> maybe [] pure oldNode, n /= node])
                 Just other
                   | hasVoid →
@@ -1043,7 +1055,12 @@ stageEdit work decide env hdr prov allow tile@(TileCoord ax ay az) =
                   | otherwise → (Nothing, Just (PieceRun (RunValue other Nothing)), [])
                 Nothing
                   | not hasVoid → (Nothing, Nothing, [])
-                  | Just x ← oldNode → (sourceNode, Nothing, [x | Just x /= sourceNode])
+                  -- the void the cell held survives under its node: the level reads its source cell, so it holds a run
+                  -- to name that node unless the source component is the node
+                  | Just x ← oldNode →
+                      if Just x == sourceNode
+                        then (sourceNode, Nothing, [])
+                        else (Just x, Just (PieceRun (RunValue BodySource (Just x))), [])
                   | otherwise →
                       let node = fromMaybe (CellNode col z) born
                        in (Just node, Just (PieceRun (RunValue BodySource (Just node))), [])
@@ -1052,7 +1069,7 @@ stageEdit work decide env hdr prov allow tile@(TileCoord ax ay az) =
                   (\(lo, _, _) → lo)
                   ( [(lo, min hi z, runPiece col lo q) | (lo, hi, q) ← olds, lo < z]
                       <> [(z, z + 1, p) | Just p ← [here']]
-                      <> [(z + 1, hi, runPiece col lo q) | (lo, hi, q) ← olds, hi > z + 1]
+                      <> [(max lo (z + 1), hi, runPiece col lo q) | (lo, hi, q) ← olds, hi > z + 1]
                   )
               news = [(lo, hi, pieceRun col lo piece) | (lo, hi, piece) ← coalescePieces False pieces]
               newLos = [lo | (lo, _, _) ← news]
@@ -1148,13 +1165,29 @@ stageReplacementTraced env hdr prov allow entries = case resolveReplacements (en
     Left (Failure (StopMissing k) _ _ rs) → (Right (PlaceSuspended k), rs)
     Left (Failure (StopCorrupt i) _ _ rs) → (Left (Corrupt i), rs)
     Left (Failure StopOverflow _ _ rs) → (Left AuthorityOverflow, rs)
-    Right (Left outcome, s) → (Right outcome, readSetOf s)
-    Right (Right placed, s) → (finishPlace hdr s placed, readSetOf s)
+    Right (Left (Decided outcome), s) → (Right outcome, placeReadSet s)
+    Right (Left (NeedsObligations n), s) → (Left (CapacityBlocked CapacityObligations (fromIntegral (pendingObligations hdr) + n) (limitPendingObligations limits)), placeReadSet s)
+    Right (Right placed, s) → (finishPlace hdr s placed, placeReadSet s)
   where
     limits = envLimitsField env
     caps = capsOf limits allow hdr
-    figures CapacityObligations = (fromIntegral (pendingObligations hdr) + 2, limitPendingObligations limits)
     figures cap = capacityFigures WorkReplacement limits caps cap
+
+-- | What a replacement read from the provider, as facts to replay it from: the floor answers and the
+-- records it reached through the forest. The run record a floor answer names is derived from that answer
+-- and is not a fact of its own, so it is not listed twice.
+placeReadSet ∷ S → ReadSet
+placeReadSet s = rs {readRecords = [kv | kv@(k, _) ← readRecords rs, not (isRunKey k)]}
+  where
+    rs = readSetOf s
+    isRunKey (KeyRun _ _) = True
+    isRunKey _ = False
+
+-- | Why a request stops before it stages anything.
+data Early
+  = Decided !PlaceOutcome
+  | -- | The frontier has room for fewer obligations than the request makes: how many it makes.
+    NeedsObligations !Int
 
 -- | What a staged replacement changed: the nodes of the classes it made known, the obligations it
 -- allocated and the number of points it changed.
@@ -1196,23 +1229,29 @@ data Change = Change
   , chNow ∷ !CellNow
   }
 
-placeM ∷ Env → Header → [CellReplacement] → M (Either PlaceOutcome Placed)
+placeM ∷ Env → Header → [CellReplacement] → M (Either Early Placed)
 placeM env hdr entries = do
   nows ← mapM (cellNow . replaceTile) entries
   let source = envSource env
       pairs = zip entries nows
       changes = [Change e now | (e, now) ← pairs, replaceFinal e /= nowCell now]
   if any (\(e, now) → observationStale source e (nowCell now)) pairs
-    then pure (Left PlaceStale)
+    then pure (Left (Decided PlaceStale))
     else
       if null changes
-        then pure (Left PlaceUnchanged)
+        then pure (Left (Decided PlaceUnchanged))
         else do
           certified ←
             if any (\c → solidAdded (nowCell (chNow c)) (replaceFinal (chEntry c))) changes
-              then certify changes
+              then certify (map replaceTile entries) changes
               else pure True
-          if not certified then pure (Left MaySeal) else Right <$> stagePlacement env hdr changes
+          let needed = length [() | c ← changes, cellShapeKey (nowCell (chNow c)) /= cellShapeKey (replaceFinal (chEntry c))]
+          if not certified
+            then pure (Left (Decided MaySeal))
+            else
+              if pendingObligations hdr + fromIntegral needed > fromIntegral (limitPendingObligations (envLimitsField env))
+                then pure (Left (NeedsObligations needed))
+                else Right <$> stagePlacement env hdr changes
 
 -- ---------------------------------------------------------------------------
 -- The local detour test
@@ -1221,55 +1260,65 @@ placeM env hdr entries = do
 neighbourhood ∷ TileCoord → [TileCoord]
 neighbourhood tile = [t | dx ← [-1, 0, 1], dy ← [-1, 0, 1], dz ← [-1, 0, 1], Right t ← [translateTile dx dy dz tile]]
 
--- | A flood graph of one terrain over the window: the component label of every void and the
+-- | A flood of one terrain over the window: the component label of every cell with a void and the
 -- components that reach the sky.
 data Flood = Flood
-  { floodLabel ∷ !(Map (TileCoord, Int) Int)
+  { floodLabel ∷ !(Map TileCoord Int)
   , floodSky ∷ !IntSet
   }
 
--- | Flood the voids of the window cells. Two voids are joined across a face exactly when their
--- portals overlap over positive area ('connectCells'). A void reaches the sky when its cell is the top of
--- the world and its top portal has positive area; separate openings never join through the sky.
+-- | Flood the voids of the window cells. A cell of the catalog has at most one void, so a cell is one
+-- vertex, and two are joined across a face exactly when their portals overlap over positive area
+-- ('connectCells'). A void reaches the sky when its cell is the top level of the world and open above;
+-- separate openings never join through the sky. The state is one row for each of the at most 54 cells of
+-- the window (its openings, its label), a stack that holds a cell once and the marks of the components,
+-- which is what 'certificateScratchBytes' charges: no adjacency is kept, each face is looked at when its
+-- cell is.
 flood ∷ [TileCoord] → (TileCoord → Cell) → Flood
 flood window cellOf = Flood labels sky
   where
-    openings = Map.fromList [(t, cellOpenings (cellOf t)) | t ← window]
-    vertices = [(t, componentIndex c) | (t, o) ← Map.toList openings, c ← cellComponents o]
-    edges =
-      [ ((t, componentRefIndex (connectionFrom c)), (n, componentRefIndex (connectionTo c)))
-      | (t, o) ← Map.toList openings
-      , face ← cellFaces
-      , Right n ← [neighbourTile face t]
-      , Just no ← [Map.lookup n openings]
-      , c ← connectCells t o n no
-      ]
-    adjacent = Map.fromListWith (<>) (concat [[(a, [b]), (b, [a])] | (a, b) ← edges])
-    labels = foldl' label Map.empty vertices
-    label acc v
-      | Map.member v acc = acc
-      | otherwise = grow (nextLabel acc) [v] acc
-    nextLabel acc = if Map.null acc then 0 else 1 + maximum (Map.elems acc)
+    rows = Map.fromList [(t, cellOpenings (cellOf t)) | t ← window]
+    voidAt t = maybe False (not . null . cellComponents) (Map.lookup t rows)
+    voids = [t | t ← window, voidAt t]
+    joinedTo t = case Map.lookup t rows of
+      Nothing → []
+      Just o →
+        [ n
+        | face ← cellFaces
+        , Right n ← [neighbourTile face t]
+        , Just no ← [Map.lookup n rows]
+        , not (null (connectCells t o n no))
+        ]
+    labels = foldl' label Map.empty voids
+    label acc t
+      | Map.member t acc = acc
+      | otherwise = grow (nextLabel acc) [t] (Map.insert t (nextLabel acc) acc)
+    nextLabel acc = Map.size (Map.fromList [(l, ()) | l ← Map.elems acc])
+    -- a cell is marked when it is pushed, so the stack never holds one twice
     grow _ [] acc = acc
-    grow n (v : rest) acc
-      | Map.member v acc = grow n rest acc
-      | otherwise = grow n (Map.findWithDefault [] v adjacent <> rest) (Map.insert v n acc)
+    grow n (t : rest) acc =
+      let fresh = [m | m ← joinedTo t, Map.notMember m acc]
+          acc' = foldl' (\a m → Map.insert m n a) acc fresh
+       in grow n (nub fresh <> rest) acc'
     sky =
       IntSet.fromList
         [ l
-        | (t, o) ← Map.toList openings
+        | t ← voids
         , Left _ ← [neighbourTile TopFace t]
+        , Just o ← [Map.lookup t rows]
         , p ← portalsOn TopFace o
         , openingArea (portalOpening p) > 0
-        , Just l ← [Map.lookup (t, portalComponent p) labels]
+        , Just l ← [Map.lookup t labels]
         ]
 
 -- | The detour test over the window of a request: each old connected void that keeps positive volume in
 -- the final terrain must keep all of it in one final connected void, which reaches the sky when the old one did.
-certify ∷ [Change] → M Bool
-certify changes = do
+-- The window is that of every entry of the request, a matched unchanged one included; only the changed
+-- cells are overridden.
+certify ∷ [TileCoord] → [Change] → M Bool
+certify entryTiles changes = do
   spend (ChargeOutput certificateScratchBytes)
-  let window = Set.toList (Set.fromList (concatMap (neighbourhood . replaceTile . chEntry) changes))
+  let window = Set.toList (Set.fromList (concatMap neighbourhood entryTiles))
       byTile = Map.fromList [(replaceTile (chEntry c), c) | c ← changes]
   olds ← mapM (\t → maybe (nowCell <$> cellNow t) (pure . nowCell . chNow) (Map.lookup t byTile)) window
   let oldCell = Map.fromList (zip window olds)
@@ -1280,8 +1329,8 @@ certify changes = do
       kept = Map.fromListWith IntSet.union
         [ (o, IntSet.singleton f)
         | t ← window
-        , Just o ← [Map.lookup (t, 0) (floodLabel before)]
-        , Just f ← [Map.lookup (t, 0) (floodLabel after)]
+        , Just o ← [Map.lookup t (floodLabel before)]
+        , Just f ← [Map.lookup t (floodLabel after)]
         , Map.notMember t byTile || voidsOverlap (oldCell Map.! t) (finalCell t)
         ]
       sound (o, fs) =
@@ -1304,14 +1353,10 @@ data Level = Level
 
 stagePlacement ∷ Env → Header → [Change] → M Placed
 stagePlacement env hdr changes = do
-  let limits = envLimitsField env
-      points = length changes
+  let points = length changes
       obligations = [c | c ← changes, cellShapeKey (nowCell (chNow c)) /= cellShapeKey (replaceFinal (chEntry c))]
       count = length obligations
       tailSeq = hTail hdr
-  if pendingObligations hdr + fromIntegral count > fromIntegral (limitPendingObligations limits)
-    then stopWith (StopCapacity CapacityObligations)
-    else pure ()
   if tailSeq > maxBound - fromIntegral count then stopWith StopOverflow else pure ()
   born ← nextContent hdr
   let levels = map (levelOf env born) changes
@@ -1367,7 +1412,7 @@ editColumn col levels = do
   let zs = sort [axisValue z | l ← levels, let TileCoord _ _ z = lvTile l]
       zlo = minimum zs
       zhi = maximum zs
-      wanted = Set.toList (Set.fromList (concat [[z - 1, z, z + 1] | z ← zs, z - 1 >= bottomLevel, z + 1 < topExclusive] <> zs))
+      wanted = Set.toList (Set.fromList [z' | z ← zs, z' ← [z - 1, z, z + 1], z' >= bottomLevel, z' < topExclusive])
   floors ← mapM (floorRun col) wanted
   let olds = nub [run | Just run@(lo, hi, _) ← floors, lo <= zhi + 1, hi >= zlo]
       cut (lo, hi, run) = [(a, b, runPiece col lo run) | (a, b) ← segments lo hi]
@@ -1505,7 +1550,7 @@ inspectHead hdr = do
   r ← getRec (KeyTodo seqNo)
   case r of
     Just (RecTodo (Todo tile done)) | done >= 1 && done < edgeCount → do
-      result ← inspectEdge tile (fromIntegral done)
+      result ← inspectEdge hdr tile (fromIntegral done)
       if done + 1 == edgeCount
         then do
           delRec (KeyTodo seqNo)
@@ -1561,40 +1606,39 @@ recordProvider m =
         _ → Absent
     }
 
+-- | The retained runs of one kind as the overlay lists them: ascending, with the runs of one column that
+-- touch and hold equal values merged, since two runs that differ only in the void they name are one run of
+-- the cells they hold.
+projected ∷ Eq p ⇒ Retained → (RunValue → Maybe p) → [(Column, ZRange, p)]
+projected r pick =
+  [ (col, range, p)
+  | (col, lo, hi, p) ← merge [(col, lo, hi, p) | (KeyRun col lo, record) ← Map.toAscList (rRecords r), Just (hi, run) ← [recordRun record], Just p ← [pick run]]
+  , Right range ← [mkZRange (toInteger lo) (toInteger hi)]
+  ]
+  where
+    merge ((c1, a, b, p) : (c2, c, d, q) : rest)
+      | c1 == c2 && b == c && p == q = merge ((c1, a, d, p) : rest)
+    merge (x : rest) = x : merge rest
+    merge [] = []
+
 -- | The retained air runs as validated intervals, for the existing removal-based
 -- consumers ('Hetoimasia.Terrain.Changes.changesFromIntervals'). A run that
 -- limits its levels to a corner mask is not removed and is in none of them: a
 -- consumer reading these intervals reads every one as air. A run's origin is not part of what
--- a level holds, so an air run that names its node is listed like any other.
+-- a level holds, so air runs that name different voids and touch are one interval.
 retainedRemovals ∷ Retained → [(Column, ZRange)]
-retainedRemovals r =
-  [ (col, range)
-  | (KeyRun col lo, record) ← Map.toAscList (rRecords r)
-  , Just (hi, RunValue BodyAir _) ← [recordRun record]
-  , Right range ← [mkZRange (toInteger lo) (toInteger hi)]
-  ]
+retainedRemovals r = [(col, range) | (col, range, ()) ← projected r (\run → case rvBody run of BodyAir → Just (); _ → Nothing)]
 
 -- | Every retained air or mask run in ascending order of column and level: the tagged form of
 -- "Hetoimasia.Terrain.Changes". An exact run is not listed here (see 'retainedExactRuns'), and a run that
 -- exists only to name the void of a level that reads its source cell is in neither list.
 retainedReplacements ∷ Retained → [(Column, ZRange, Replacement)]
-retainedReplacements r =
-  [ (col, range, tag)
-  | (KeyRun col lo, record) ← Map.toAscList (rRecords r)
-  , Just (hi, RunValue body _) ← [recordRun record]
-  , Just tag ← [case body of BodyAir → Just ReplaceAir; BodyMask mask → Just (ReplaceMask mask); _ → Nothing]
-  , Right range ← [mkZRange (toInteger lo) (toInteger hi)]
-  ]
+retainedReplacements r = projected r (\run → case rvBody run of BodyAir → Just ReplaceAir; BodyMask mask → Just (ReplaceMask mask); _ → Nothing)
 
 -- | Every retained exact run in ascending order of column and level: the cell every level of the run
 -- holds, whatever the source holds there.
 retainedExactRuns ∷ Retained → [(Column, ZRange, Cell)]
-retainedExactRuns r =
-  [ (col, range, cell)
-  | (KeyRun col lo, record) ← Map.toAscList (rRecords r)
-  , Just (hi, RunValue (BodyExact cell) _) ← [recordRun record]
-  , Right range ← [mkZRange (toInteger lo) (toInteger hi)]
-  ]
+retainedExactRuns r = projected r (\run → case rvBody run of BodyExact cell → Just cell; _ → Nothing)
 
 -- | Why a candidate was not applied. The retained value is unchanged.
 data ApplyError

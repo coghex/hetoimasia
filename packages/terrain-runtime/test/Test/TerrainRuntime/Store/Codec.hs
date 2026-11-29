@@ -20,8 +20,9 @@ import Control.Exception (evaluate)
 import Data.Int (Int64)
 import System.Timeout (timeout)
 import Data.Word (Word64, Word8)
+import Hetoimasia.Terrain.Cell (Cell (..))
 import Hetoimasia.Terrain.Changes (Replacement (..))
-import Hetoimasia.Terrain.Discovery (Authority (..), Header (..), Node (..), ReadSet (..), Record (..), RecordKey (..), Root (..), RunBody (..), RunValue (..), plainRun)
+import Hetoimasia.Terrain.Discovery (Authority (..), Fetch (..), Header (..), Node (..), ReadSet (..), Record (..), RecordKey (..), Root (..), RunBody (..), RunValue (..), plainRun, Provider (..))
 import Hetoimasia.Terrain.Shape (mkCornerMask)
 import Hetoimasia.Terrain.Connectivity (Axis (..), mkComponentKey)
 import Hetoimasia.Terrain.Coordinate (axisFromInteger)
@@ -659,6 +660,28 @@ spec = describe "the private page codec against independent bytes" $ do
       refused (go hdr0 (plain <> [(KeyLink (RunNode col 7), Just (RecChild born))]))
       -- and a deletion of such a key is refused too: nothing of the kind is held to delete
       refused (go hdr0 (plain <> [(KeyLink born, Nothing)]))
+    it "is never answered as absent: a lookup, a range and a provider refuse a key the format cannot hold, and a read set that holds one is refused before it is packed" $ do
+      let win = uncheckedWindow ident0 0
+          col = columnAt 3 (-4)
+          born = KeyLink (BornNode (Revision 3) (tileAt 1 2 3))
+          other = KeyLink (BornNode (Revision 4) (tileAt 1 2 3))
+          refusedStop r = case r of Left (Bad UnsupportedRecordKey _) → True; _ → False
+      lookupRecord win (const Nothing) born `shouldSatisfy` (refusedStop . fmap (const ()))
+      lookupRecord win (const Nothing) other `shouldSatisfy` (refusedStop . fmap (const ()))
+      forM_ [RangeFrom born, RangeAfter born, RangeFloor born] $ \start →
+        rangeRecords win (const Nothing) TreeLinks start 4 `shouldSatisfy` (refusedStop . fmap (const ()))
+      fetchRecord (providerFor win (const Nothing)) born `shouldSatisfy` (\r → case r of Unavailable _ → True; _ → False)
+      -- a key it can hold is still absent on an empty store
+      fetchRecord (providerFor win (const Nothing)) (KeyLink (RunNode col 7)) `shouldBe` Absent
+      let unsupported =
+            [ ReadSet [(born, Nothing)] []
+            , ReadSet [(other, Nothing), (born, Nothing)] []
+            , ReadSet [(KeyLink (RunNode col 7), Just (RecChild (BornNode (Revision 3) (tileAt 1 2 3))))] []
+            , ReadSet [(KeyRun col 5, Just (RecRunWith 9 (RunValue BodyAir (Just (RunNode col 0)))))] []
+            , ReadSet [] [((col, 5), Just (0, 9, RunValue (BodyExact Air) Nothing))]
+            ]
+      forM_ unsupported $ \rs → unstorableReads rs `shouldBe` True
+      unstorableReads (ReadSet [(KeyLink (RunNode col 7), Just (RecChild (RunNode col 8)))] [((col, 5), Just (0, 9, plainRun ReplaceAir))]) `shouldBe` False
     it "never encodes as another record: the reserved value reads back as malformed under every key" $ do
       let col = columnAt 3 (-4)
           born = BornNode (Revision 3) (tileAt 1 2 3)

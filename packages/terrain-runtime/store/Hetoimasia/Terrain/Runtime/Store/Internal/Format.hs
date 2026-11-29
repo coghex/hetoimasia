@@ -246,6 +246,8 @@ data PageError
   | ValueLength !Int
   | KeyOrder
   | MalformedKey
+  | -- | A key this format cannot hold was asked for (a void born by a replacement): never answered as absent.
+    UnsupportedRecordKey
   | MalformedValue
   | BadReference !PageNo
   | Overflow

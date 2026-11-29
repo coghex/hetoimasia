@@ -1382,7 +1382,9 @@ reclaimWith bounds cfg ident roots pins oldest win0 = case reclaimM of
 -- | One lookup of a logical record through a window of the committed or pinned
 -- roots: the record, a confirmed absence, or the page it needs.
 lookupRecord ∷ Window → (TreeId → Maybe PageNo) → RecordKey → Either Stop (Maybe Record)
-lookupRecord win rootFor key = do
+lookupRecord win rootFor key
+  | not (storableKey key) = Left (Bad UnsupportedRecordKey (PageNo 0))
+  | otherwise = do
   let tree = treeOfKey key
   (mv, _) ← runM (lookupKey tree (fmap Disk (rootFor tree)) (encodeKey key)) (newEdit 0 win)
   case mv of
@@ -1412,9 +1414,17 @@ floorRun win rootFor col z = do
 data RangeStart = RangeFrom !RecordKey | RangeAfter !RecordKey | RangeFloor !RecordKey
   deriving stock (Eq, Show)
 
+-- | The key a start names.
+startKey ∷ RangeStart → RecordKey
+startKey (RangeFrom k) = k
+startKey (RangeAfter k) = k
+startKey (RangeFloor k) = k
+
 -- | Up to @limit@ records of one tree in key order from a start.
 rangeRecords ∷ Window → (TreeId → Maybe PageNo) → TreeId → RangeStart → Int → Either Stop [(RecordKey, Record)]
-rangeRecords win rootFor tree start limit = do
+rangeRecords win rootFor tree start limit
+  | not (storableKey (startKey start)) = Left (Bad UnsupportedRecordKey (PageNo 0))
+  | otherwise = do
   (strict, from) ← case start of
     RangeFrom k → pure (False, encodeKey k)
     RangeAfter k → pure (True, encodeKey k)
