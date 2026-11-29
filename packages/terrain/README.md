@@ -945,7 +945,7 @@ the heights at the triangle's vertices, and two voids share volume when the
 clipped triangle keeps positive area. A request that adds no solid (a source
 removal or narrowing, a change of material) is not tested, since every old path
 still exists. Otherwise the window is the union of the clipped 3 × 3 × 3
-neighbourhoods of the changed cells. The voids of the window before and after the
+neighbourhoods of the entries, one that changes nothing included. The voids of the window before and after the
 request are flooded, two joined across a face only where their portals overlap
 over positive area (edge and point contact joins nothing), and a void reaches the
 sky when its cell is the top level of the world and open above; separate
@@ -965,9 +965,10 @@ unknown under a `BornNode`, and a full solid has no void. Knowledge advances onc
 when the final void of a cell whose old void was known has positive volume outside
 it; a partial fill and a change of material give no gain. Faces are not joined at
 staging. Each changed tile whose shape changes gets one obligation, inspected
-later against the cells current then, so an obligation whose cell has since been
-filled, restored to its source cell or narrowed joins only what it finds there (a
-cell with no void joins nothing). Exposure follows from the final geometry and
+later against the cells current then, so after the first replacement an obligation
+whose cell has since been filled, restored to its source cell or narrowed joins only
+what it finds there (a cell with no void joins nothing); before one, an obligation
+whose cell holds no edit is corrupt. Exposure follows from the final geometry and
 the known voids, as `queryCell` derives it.
 
 **Runs.** A final cell is retained as `Changes` retains it: no run when it equals
@@ -976,7 +977,8 @@ source cell holds a `BodySource` run exactly when its void is not the source
 component's. A run split by a replaced level keeps its node in both parts, and two
 touching runs merge only when body and node agree, so a replacement joins nothing.
 `retainedRemovals`, `retainedReplacements` and `retainedExactRuns` list what a
-level holds as `Changes` does, and a run that only names a node is in none of
+level holds as `Changes` does: touching runs of equal value that differ only in the
+void they name are one interval, and a run that only names a node is in none of
 them.
 
 **Cost.** Staging reads at most `placeCellReads` (54) cells, two root lookups of
@@ -984,7 +986,8 @@ up to `findReadsBound` (65) records, and the four flanking runs and eight run
 records that the cell reads already hold (`worstPlaceReads`, 196), and writes at
 most three run records and one obligation for each changed tile
 (`worstPlaceWrites`, 8). Neither the size of the arena nor the height of a run
-enters either figure. The two floods reuse `certificateScratchBytes`. All of it is
+enters either figure. The facts of a trace (`ReadSet`) are the floor answers and the
+records reached through the forest, each once. The two floods reuse `certificateScratchBytes`. All of it is
 charged before it is made, so the smallest valid configuration holds a
 replacement. The store of the first format refuses a candidate that holds a
 `RecRunWith` record, a `BornNode` or a header that records a replacement (see
