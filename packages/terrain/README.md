@@ -914,7 +914,9 @@ run.
 **The rule.** Whatever the request changes, the empty space it touched is worked out again from the terrain, never by undoing the
 joins that once made it. The domain is every old space a changed cell touched or sits beside and everything those are connected to,
 the spaces the changed cells are to hold, and the old geometry's connections between them, so a distant bypass is inside it
-however far it runs. Its final terrain is cut into a grid, the compiled lattice's boxes refined at every box end, run end and changed
+however far it runs. An air run is one node of the old geometry; the levels of a run of cells that keep a solid of their own (a narrowed
+or exact cell) are voids of their own, so each is a node, joined only through the portals it has: a level that no portal joins to the
+edit is outside the domain and keeps its knowledge and its unfinished work. Its final terrain is cut into a grid, the compiled lattice's boxes refined at every box end, run end and changed
 cell, and the grid's cells are joined across every face whose openings connect over positive area. The classes are the connected sets.
 A box (or a run of edited cells) whose cells do not connect along an axis it spans (stacked closed ramps, a level parameter a shaft
 removed) is a family along that axis: its levels are separate until something joins them, and a family joined to a cell that spans its
@@ -940,9 +942,11 @@ each piece). `retainedFromRecords` validates all of it: a class is a node the he
 root; members of one void never overlap; a piece lies on cuts of its grid. Replay needs only the records and the immutable source. A whole-source
 query answers for a cut component by one rule: `queryComponentParts key` lists the classes of its surviving parts in the order of
 their lowest cell (the component's own class when nothing touched it, none when no cell is left); `queryNodeClass (SrcNode key)` names the
-first; `queryComponentKnown` is true when there is a part and every part is known; and `queryKnownBoundary` describes the compiled boxes of a
-component no replacement has cut or rebuilt, and nothing of one that has (the boundary of such a component is read cell by cell with
-`queryCell`). `planRegionKnowledgeOf` plans a region of such a history cell by cell, so a region's answer equals `queryCell` at
+first; `queryComponentKnown` is true when there is a part and every part is known; and `queryKnownBoundary` pages a known component's
+boundary from a `BoundaryCursor` (`boundaryStart`): by compiled box for a component no replacement has touched, and for one that has by
+the pieces of its grid that are known now, a piece being the cells from its lowest cell to the next cut or the end of its box. A face of
+a piece lies against what the cell across its first tile holds (a full block, or the void of another class); a face between two cells of
+one class is none. `planRegionKnowledgeOf` plans a region of such a history cell by cell, so a region's answer equals `queryCell` at
 every cell.
 
 **Obligations and renewal.** An obligation a replacement consumes keeps its sequence: it becomes a record `Todo tile 0` that the head
@@ -966,8 +970,13 @@ attachment, a grid cell, a face, a node, a class, a member, a write. A step does
 whose cost is more than the allowance can ever give is the refusal, naming that cost. A provider read inside a unit is one read: the
 answers a step had been given when it ended are kept in the preparation, and the unit goes on from them, a read at a time, so a step of one record
 completes a unit that needs several. Every provider read and every working record is charged through the one `charge` function before it
-is made, and a step holds, as scratch from its start, the answers it carries and the working records of the steps before it; the working records of a preparation and the candidate it ends with are not limited by one allowance's write or delta figures,
-but each step's reads, working writes and scratch are. `stageReplacementTraced` and `stepReplacementTraced` return every answer the
+is made. The working state of a preparation (the scanned records, the frontier, the indexes and the partial output) is held in charged
+private working records, not in scratch: each is charged as a write of the step that makes it, goes to the preparation's private backing and is held there, and
+a step holds as scratch only the answers it carries for the primitive it is in and what it makes itself, released when it ends. The backing is
+reserved from the store's capacity until the preparation commits or is dropped, and a backing that does not fit is the capacity refusal
+naming the bytes needed and the capacity. Each step's reads, working writes and scratch are bounded by its own allowance whatever the size of
+the cut, and the candidate a preparation ends with is not limited by one allowance's write or delta figures. In this package the backing is held with the
+preparation in memory; a store backing is the store's. `stageReplacementTraced` and `stepReplacementTraced` return every answer the
 provider gave (`Trace`: the exact records, the floors and the ordered reads, the completed prefix of a step that ended early included).
 Two spans of a shaft that differ by orders of magnitude cost the same.
 
