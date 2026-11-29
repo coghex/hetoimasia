@@ -318,6 +318,8 @@ module Hetoimasia.Terrain.Discovery
   , queryRemoved
   , queryComponentKnown
   , BoundaryPage (..)
+  , BoundaryCursor (..)
+  , boundaryStart
   , queryKnownBoundary
   , queryNodeClass
   , queryComponentParts

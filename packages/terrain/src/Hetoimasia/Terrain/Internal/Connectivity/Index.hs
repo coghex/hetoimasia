@@ -70,6 +70,8 @@ module Hetoimasia.Terrain.Internal.Connectivity.Index
   , componentRelations
   , componentBoundary
   , componentBoundaryPage
+  , slab
+  , shiftSlab
   , memberIndex
   , componentContains
   , portalRelations
