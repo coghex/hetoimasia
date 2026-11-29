@@ -848,6 +848,28 @@ reviewSpec = describe "states a review reached" $ do
       , (KeyLink (ClassNode (hNextClass h + 1)), RecFamily 4 False)
       ]
       `shouldSatisfy` either (const True) (const False)
+  it "traces the calls the provider was asked, and not the records its floor answers filled in" $ do
+    let w = rock
+        narrowed = case stageNarrowing (wEnv w) (retainedHeader fresh) (retainedProvider fresh) (allowance (wEnv w)) (mustTile 4 1 0) (maskOf 7) of
+          Right (NarrowStaged c) → applied c fresh
+          other → error (show other)
+        (_, tr) = stageReplacementTraced (wEnv w) (retainedHeader narrowed) (retainedProvider narrowed) (allowance (wEnv w)) [(mustTile 4 1 0, cornerOf stone 7)]
+    [k | (k@(KeyRun _ _), _) ← traceRecords tr] `shouldBe` []
+    length (traceFloors tr) `shouldSatisfy` (>= 1)
+  it "reports the reads of a replacement the same whatever the size of its steps" $ do
+    let w = sealedRow
+        run allow = case stageReplacementTraced (wEnv w) (retainedHeader fresh) (retainedProvider fresh) allow [(mustTile 4 2 0, stone)] of
+          (Right (ExchangeStaged c), tr) → (reportReads (candidateReport c), length (traceRecords tr) + length (traceFloors tr) + length (traceOrdered tr))
+          other → error (show other)
+        big = allowance (wEnv w)
+    fst (run big {allowReads = 50, allowWrites = 50}) `shouldBe` snd (run big {allowReads = 50, allowWrites = 50})
+    fst (run big {allowReads = 1, allowWrites = 1}) `shouldBe` snd (run big {allowReads = 1, allowWrites = 1})
+    -- the private work a preparation holds across its steps is scratch of every step that holds it
+    let scratch allow = case stageReplacement (wEnv w) (retainedHeader fresh) (retainedProvider fresh) allow [(mustTile 4 2 0, stone)] of
+          Right (ExchangeStaged c) → reportScratchBytes (candidateReport c)
+          other → error (show other)
+    scratch big {allowReads = 1, allowWrites = 1} `shouldSatisfy` (> 0)
+    scratch big {allowReads = 1, allowWrites = 1} `shouldSatisfy` (>= scratch big)
   it "keeps a level known after the opening that made it known is sealed, and when the end of its mask run is filled" $ do
     let w = rock
         steps = [Narrow (4, 1, z) (maskOf 11) | z ← [0, 1, 2]] <> [Remove (5, 1, 2), Swap [((5, 1, 2), stone)], Swap [((4, 1, 0), stone)]]

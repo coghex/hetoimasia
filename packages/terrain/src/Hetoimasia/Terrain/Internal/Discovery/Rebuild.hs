@@ -315,7 +315,7 @@ runUnits pc source conn ov col@(Column cx cy) lo hi = sides <> verticals
                   <> [h | Just (l, (h, _)) ← [Map.lookupLE lo runs], l < lo, h > lo, h < hi]
             cuts = Set.toAscList (Set.fromList ([lo, hi] <> bounds <> latticeZCuts conn lo hi))
       , (s, e) ← zip cuts (drop 1 cuts)
-      , level ← levelsOf nx ny s e
+      , level ← levelsOf cx cy nx ny s e
       , let edges =
               [ (here, other)
               | Just a ← [tileAt (toInteger (axisValue cx)) (toInteger (axisValue cy)) (toInteger level)]
@@ -339,11 +339,15 @@ runUnits pc source conn ov col@(Column cx cy) lo hi = sides <> verticals
     connects a b = not (null (connectCells a (contentOpenings (contentAt source ov a)) b (contentOpenings (contentAt source ov b))))
     -- inside a segment the content is uniform; a source component that keeps the level as a parameter is a different component at
     -- every level of it
-    levelsOf nx ny s e = case tileAt (toInteger (axisValue nx)) (toInteger (axisValue ny)) (toInteger s) of
+    -- the openings are the same at every level of the segment, so a segment with no portal across the side attaches at no level, and its
+    -- levels are not expanded
+    levelsOf ax ay nx ny s e = case tileAt (toInteger (axisValue nx)) (toInteger (axisValue ny)) (toInteger s) of
       Just t
         | ContentSource _ ← contentAt source ov t
         , InComponent key ← lookupVoid conn t 0
-        , any ((== AxisZ) . fst) (keyParameters key) → [s .. e - 1]
+        , any ((== AxisZ) . fst) (keyParameters key)
+        , Just a ← tileAt (toInteger (axisValue ax)) (toInteger (axisValue ay)) (toInteger s)
+        , connects a t → [s .. e - 1]
       _ → [s]
 
 -- | The undirected edges of the coarse graph of an overlay, run by run.
@@ -467,29 +471,31 @@ solveFinalW pc source conn old ov domainSrc oldRuns oldCuts changed = do
   -- the changed cells and the cuts the components had before, a unit for each
   cuts3 ← foldW (const 1) (\cs t → let (x, y, z) = coords t in addCuts 0 [x, x + 1] (addCuts 1 [y, y + 1] (addCuts 2 [z, z + 1] cs))) cutsH changed
   cuts4 ← foldW (const 1) (\cs (key, a, v) → if Set.member key srcSet then addCuts (fromIntegral a) [v] cs else cs) cuts3 [(key, a, v) | (key, acs) ← Map.toList oldCuts, (a, v) ← acs]
-  let cutX = Set.toAscList (cutsOn 0 cuts4)
-      cutY = Set.toAscList (cutsOn 1 cuts4)
-      cutZ = Set.toAscList (cutsOn 2 cuts4)
+  let cutXS = cutsOn 0 cuts4
+      cutYS = cutsOn 1 cuts4
+      cutZS = cutsOn 2 cuts4
+      cutX = Set.toAscList cutXS
+      cutY = Set.toAscList cutYS
+      cutZ = Set.toAscList cutZS
       insertIx m (x, i) = Map.insert x i m
   -- the index of each axis's cuts, a unit for each cut
   ixX ← foldW (const 1) insertIx Map.empty (zip cutX [0 ∷ Int ..])
   ixY ← foldW (const 1) insertIx Map.empty (zip cutY [0 ∷ Int ..])
   ixZ ← foldW (const 1) insertIx Map.empty (zip cutZ [0 ∷ Int ..])
-  let inside xs lo hi = takeWhile (< hi) (dropWhile (< lo) xs)
-      intervalsIn xs lo hi = let bs = lo : inside xs (lo + 1) hi <> [hi] in zip bs (drop 1 bs)
+  let intervalsIn xs lo hi = let bs = lo : insideS xs (lo + 1) hi <> [hi] in zip bs (drop 1 bs)
       srcCellUnits =
         [ (OwnSource key, (xa, ya, za), (xb, yb, zb), m)
         | (key, r, m) ← boxes
-        , (za, zb) ← intervalsIn cutZ (rangeZLo r) (rangeZHi r)
-        , (ya, yb) ← intervalsIn cutY (rangeYLo r) (rangeYHi r)
-        , (xa, xb) ← intervalsIn cutX (rangeXLo r) (rangeXHi r)
+        , (za, zb) ← intervalsIn cutZS (rangeZLo r) (rangeZHi r)
+        , (ya, yb) ← intervalsIn cutYS (rangeYLo r) (rangeYHi r)
+        , (xa, xb) ← intervalsIn cutXS (rangeXLo r) (rangeXHi r)
         ]
       runCellUnits =
         [ (OwnRun col lo, (x, y, za), (x + 1, y + 1, zb), 0 ∷ Word8)
         | ((col@(Column cx cy), lo), (hi, _)) ← Map.toAscList runs2
         , let x = toInteger (axisValue cx)
               y = toInteger (axisValue cy)
-        , (za, zb) ← intervalsIn cutZ (toInteger lo) (toInteger hi)
+        , (za, zb) ← intervalsIn cutZS (toInteger lo) (toInteger hi)
         ]
   -- the grid cells, one unit each
   (cellMap, cellList, _) ← foldW (const 1) (addCell ixX ixY ixZ) (Map.empty, [], 0 ∷ Int) (srcCellUnits <> runCellUnits)
@@ -505,7 +511,7 @@ solveFinalW pc source conn old ov domainSrc oldRuns oldCuts changed = do
   ordered ← foldW (const 1) orderClass Map.empty (Map.toList accs)
   classes ← foldWM (\acc (_, ra) → (\fc → fc : acc) <$> finishClass uf ra) [] (Map.toDescList ordered)
   -- the cuts of the grid of each component whose pieces are named, a unit for each
-  cutsOut ← foldW (const 1) addOutCut Map.empty [(key, ax) | (key, r, _) ← boxes, ax ← outCutsOf cutX cutY cutZ r]
+  cutsOut ← foldW (const 1) addOutCut Map.empty [(key, ax) | (key, r, _) ← boxes, ax ← outCutsOf cutXS cutYS cutZS r]
   pure Final {fClasses = classes, fCuts = Map.map Set.toAscList cutsOut, fDomainRuns = Map.fromListWith (<>) [(col, [(lo, hi)]) | ((col, lo), (hi, _)) ← Map.toList runs1]}
   where
     coords (TileCoord x y z) = (toInteger (axisValue x), toInteger (axisValue y), toInteger (axisValue z))
@@ -678,8 +684,9 @@ solveFinalW pc source conn old ov domainSrc oldRuns oldCuts changed = do
       (MemberRun c1 l1 h1 i1 : rest, MemberRun c2 l2 h2 i2) | c1 == c2 && i1 == i2 && h1 == l2 → MemberRun c1 l1 h2 i1 : rest
       _ → m : acc
     outCutsOf cutX cutY cutZ r =
-      let inside xs lo hi = takeWhile (< hi) (dropWhile (< lo) xs)
-       in [(0 ∷ Word8, rangeXLo r)] <> [(0, c) | c ← inside cutX (rangeXLo r) (rangeXHi r)] <> [(1, rangeYLo r)] <> [(1, c) | c ← inside cutY (rangeYLo r) (rangeYHi r)] <> [(2, rangeZLo r)] <> [(2, c) | c ← inside cutZ (rangeZLo r) (rangeZHi r)]
+      [(0 ∷ Word8, rangeXLo r)] <> [(0, c) | c ← insideS cutX (rangeXLo r) (rangeXHi r)] <> [(1, rangeYLo r)] <> [(1, c) | c ← insideS cutY (rangeYLo r) (rangeYHi r)] <> [(2, rangeZLo r)] <> [(2, c) | c ← insideS cutZ (rangeZLo r) (rangeZHi r)]
+    -- the cuts in [lo, hi): a seek into the ordered set, then the entries of the interval alone
+    insideS set lo hi = Set.toAscList (fst (Set.split hi (snd (Set.split (lo - 1) set))))
     addOutCut m (key, ax) = Map.insertWith Set.union key (Set.singleton ax) m
 
 -- | One unit of the runs a domain's final terrain holds: a run, or a cut of the lattice inside one.

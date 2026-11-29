@@ -324,18 +324,28 @@ data Answers = Answers
   { ansRecords ∷ !(Map RecordKey (Maybe Record))
   , ansFloors ∷ !(Map (Column, Int64) (Maybe (Int64, Int64, RunValue)))
   , ansOrdered ∷ !(Map (Bool, RecordKey) (Maybe (RecordKey, Record)))
+  , ansDerived ∷ !(Set.Set RecordKey)
+  -- ^ The records of 'ansRecords' that a floor or an ordered answer gave, which no provider call returned on its own.
+  , ansWork ∷ !Int
+  -- ^ The private working records the preparation holds, which every later step holds again before it advances.
   }
   deriving stock (Eq, Show)
 
 noAnswers ∷ Answers
-noAnswers = Answers Map.empty Map.empty Map.empty
+noAnswers = Answers Map.empty Map.empty Map.empty Set.empty 0
 
 answersOf ∷ S → Answers
-answersOf s = Answers (sCache s) (sFloor s) (sOrdered s)
+answersOf s = Answers (sCache s) (sFloor s) (sOrdered s) (sDerived s) (sWorkBefore s + sWorking s)
 
 -- | A state that has already been given some answers: reading one again costs nothing.
 seededS ∷ Caps → Answers → S
-seededS caps (Answers recs floors ordered) = (emptyS caps) {sCache = recs, sFloor = floors, sOrdered = ordered}
+seededS caps (Answers recs floors ordered derived work) =
+  let held = (Map.size recs + Map.size floors + Map.size ordered) * maxRecordBytes + work * workUnitBytes
+   in (emptyS caps) {sCache = recs, sFloor = floors, sOrdered = ordered, sDerived = derived, sWorkBefore = work, sScratch = held, sPeak = held}
+
+-- | The accounted bytes of one private working record of a preparation: the cursor's frontier entry, index entry or partial output.
+workUnitBytes ∷ Int
+workUnitBytes = 48
 
 -- | The resources one operation may use, each already the smaller of the
 -- validated limit and the caller's allowance.
@@ -358,6 +368,10 @@ data S = S
   , sFloor ∷ !(Map (Column, Int64) (Maybe (Int64, Int64, RunValue)))
   , sOrdered ∷ !(Map (Bool, RecordKey) (Maybe (RecordKey, Record)))
   -- ^ The answers of the ordered reads ('fetchFloor' at @False@, 'fetchNext' at @True@).
+  , sDerived ∷ !(Set.Set RecordKey)
+  -- ^ The keys of 'sCache' that a floor or an ordered answer filled in, which the provider was never asked for.
+  , sWorkBefore ∷ !Int
+  -- ^ The private working records the earlier steps of the preparation left, which this step holds from its start.
   , sWorking ∷ !Int
   -- ^ The private working records a replacement's preparation has written: charged against the same write allowance, and
   -- never part of a candidate.
@@ -372,7 +386,7 @@ data S = S
   }
 
 emptyS ∷ Caps → S
-emptyS = S Map.empty Map.empty Map.empty Map.empty 0 0 0 0 0
+emptyS = S Map.empty Map.empty Map.empty Map.empty Set.empty 0 0 0 0 0 0
 
 -- | The accounted candidate payload so far: the header and the staged entries.
 payloadNow ∷ S → Int
@@ -413,7 +427,7 @@ charge ∷ Charge → S → Either Capacity S
 charge what s = case what of
   ChargeRead → settle s {sReads = sReads s + 1, sScratch = sScratch s + maxRecordBytes}
   ChargeOutput n → settle s {sScratch = sScratch s + n}
-  ChargeWorking n → settle s {sWorking = sWorking s + n}
+  ChargeWorking n → settle s {sWorking = sWorking s + n, sScratch = sScratch s + n * workUnitBytes}
   ChargeWrite key value →
     let old = Map.lookup key (sOverlay s)
         before = maybe 0 (overlayCost s key) old
@@ -498,7 +512,16 @@ getOrdered above key = M $ \_ p s → case Map.lookup (above, key) (sOrdered s) 
   Nothing → case charge ChargeRead s of
     Left cap → Left (failure (StopCapacity cap) s)
     Right s1 → case (if above then fetchNext p key else fetchFloor p key) of
-      Found r@(k, record) → Right (Just r, s1 {sOrdered = Map.insert (above, key) (Just r) (sOrdered s1), sCache = Map.insert k (Just record) (sCache s1)})
+      Found r@(k, record) →
+        let new = not (Map.member k (sCache s1))
+         in Right
+              ( Just r
+              , s1
+                  { sOrdered = Map.insert (above, key) (Just r) (sOrdered s1)
+                  , sCache = Map.insert k (Just record) (sCache s1)
+                  , sDerived = if new then Set.insert k (sDerived s1) else sDerived s1
+                  }
+              )
       Absent → Right (Nothing, s1 {sOrdered = Map.insert (above, key) Nothing (sOrdered s1)})
       Unavailable k → Left (failure (StopMissing k) s1)
 
@@ -522,6 +545,7 @@ floorRun col z = M $ \_ p s → case Map.lookup (col, z) (sFloor s) of
               , s1
                   { sFloor = Map.insert (col, z) (Just run) (sFloor s1)
                   , sCache = Map.insert (KeyRun col lo) (Just (runRecord hi payload)) (sCache s1)
+                  , sDerived = if Map.member (KeyRun col lo) (sCache s1) then sDerived s1 else Set.insert (KeyRun col lo) (sDerived s1)
                   }
               )
         | otherwise → Left (failure (StopCorrupt (BadFloor col z)) s1)
@@ -1936,6 +1960,8 @@ data Preparation = Preparation
   , prAnswers ∷ !Answers
   -- ^ The answers the primitive in flight had been given when its step ended: it goes on from them, a read at a time.
   , prReads ∷ !Int
+  , prPeak ∷ !Int
+  -- ^ The greatest scratch any step of the preparation reached.
   }
   deriving stock (Eq, Show)
 
@@ -1991,7 +2017,7 @@ instance Monoid Trace where
   mempty = Trace [] [] []
 
 traceOf ∷ Answers → Trace
-traceOf (Answers r f o) = Trace (Map.toAscList r) (Map.toAscList f) (Map.toAscList o)
+traceOf (Answers r f o d _) = Trace [(k, v) | (k, v) ← Map.toAscList r, not (Set.member k d)] (Map.toAscList f) (Map.toAscList o)
 
 -- | Begin a replacement of one or two cells. The entries are a set, resolved in tile order; a request with no entry, with more
 -- than two, with one tile twice, with a corner solid of mask 0 or with a material the source does not declare is 'PreparedInvalid'
@@ -1999,7 +2025,7 @@ traceOf (Answers r f o) = Trace (Map.toAscList r) (Map.toAscList f) (Map.toAscLi
 beginReplacement ∷ Env → Header → [(TileCoord, Cell)] → Prepared
 beginReplacement env hdr entries = case canonical of
   Nothing → PreparedInvalid
-  Just es → PreparedProgress (Preparation hdr es (PhResolve 0) [] Map.empty Map.empty Nothing Nothing [] Map.empty Map.empty Map.empty [] Nothing noAnswers 0)
+  Just es → PreparedProgress (Preparation hdr es (PhResolve 0) [] Map.empty Map.empty Nothing Nothing [] Map.empty Map.empty Map.empty [] Nothing noAnswers 0 0)
   where
     source = envSource env
     key (TileCoord x y z) = (axisValue z, axisValue y, axisValue x)
@@ -2072,19 +2098,19 @@ stepReplacementTraced env hdr prov allow prep0
   where
     limits = envLimitsField env
     caps = capsOf limits allow hdr
-    count (Answers a b c) = Map.size a + Map.size b + Map.size c
+    count (Answers a b c _ _) = Map.size a + Map.size b + Map.size c
     -- what a finished primitive leaves behind: its answers are no longer held, and the next primitive starts with none
-    released st = st {sCache = Map.empty, sFloor = Map.empty, sOrdered = Map.empty, sScratch = 0}
+    released st = st {sCache = Map.empty, sFloor = Map.empty, sOrdered = Map.empty, sDerived = Set.empty, sScratch = (sWorkBefore st + sWorking st) * workUnitBytes}
     -- what the provider gave in this step: the answers a primitive carried over from an earlier step were counted there
-    given (Answers a b c) (Answers a' b' c') = traceOf (Answers (Map.difference a a') (Map.difference b b') (Map.difference c c'))
+    given (Answers a b c d _) (Answers a' b' c' _ _) = traceOf (Answers (Map.difference a a') (Map.difference b b') (Map.difference c c') d 0)
     loop prep s seed n tr = case runM (advance env prep) env prov s of
       Right (Left outcome, s') → (outcome, tr <> given (answersOf s') seed)
       Right (Right prep', s') → loop prep' (released s') noAnswers (n + 1 ∷ Int) (tr <> given (answersOf s') seed)
-      Left (Failure (StopMissing k) r _ _ ans) → (Right (PreparedSuspended k prep {prAnswers = ans, prReads = prReads prep0 + r}), tr <> given ans seed)
-      Left (Failure (StopCapacity cap) r _ _ ans)
+      Left (Failure (StopMissing k) r pk _ ans) → (Right (PreparedSuspended k prep {prAnswers = ans, prReads = prReads prep0 + r, prPeak = max (prPeak prep0) pk}), tr <> given ans seed)
+      Left (Failure (StopCapacity cap) r pk _ ans)
         -- a step that completed no primitive and gained no answer could not make its first: the refusal names what that needed
         | n == 0 && count ans <= count (prAnswers prep0) → (Left (uncurry (CapacityBlocked cap) (primitiveFigures limits caps prep cap)), tr)
-        | otherwise → (Right (PreparedProgress prep {prAnswers = ans, prReads = prReads prep0 + r}), tr <> given ans seed)
+        | otherwise → (Right (PreparedProgress prep {prAnswers = ans, prReads = prReads prep0 + r, prPeak = max (prPeak prep0) pk}), tr <> given ans seed)
       Left (Failure (StopCorrupt i) _ _ _ _) → (Left (Corrupt i), tr)
       Left (Failure StopOverflow _ _ _ _) → (Left AuthorityOverflow, tr)
 
@@ -2199,9 +2225,9 @@ advance env prep = case prPhase prep of
                 candidate
                   { cReport =
                       r
-                        { reportReads = reportReads r + stepReads
-                        , reportAttemptedReads = reportAttemptedReads r + stepReads
-                        , reportScratchBytes = max (reportScratchBytes r) stepPeak
+                        { reportReads = prReads prep + stepReads
+                        , reportAttemptedReads = prReads prep + stepReads
+                        , reportScratchBytes = max (prPeak prep) stepPeak
                         }
                   }
             )
@@ -2406,8 +2432,8 @@ assembleW env prep solved = do
                       { reportUpdates = nClasses
                       , reportJoins = 0
                       , reportRetired = length [() | td@(_, Todo _ d) ← todos, d /= 0, consumed td]
-                      , reportReads = prReads prep
-                      , reportAttemptedReads = prReads prep
+                      , reportReads = 0
+                      , reportAttemptedReads = 0
                       , reportWrites = length writes
                       , reportDeltaBytes = headerBytes + added + deleted
                       , reportScratchBytes = 0
