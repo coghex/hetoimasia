@@ -974,7 +974,7 @@ a run limited to a corner mask (`RecMaskRun`), each with its tag, and the voids 
 (`CellNode`) and of source components. They hold none of what a replacement of cells stages: a run that is an exact cell
 or names its node (`RecRunWith`), a void born by a replacement (`BornNode`) or a header that records one (`hReplaced`). A
 candidate that holds one is refused as `UnsupportedRecordKind` before anything is encoded, and so is a read set that holds
-one; a value of such a kind that reached the codec anyway encodes as a reserved value that reads back as malformed, never
+one; a lookup or a range that starts at a key of such a kind is refused as an integrity result, never answered as absent; a value of such a kind that reached the codec anyway encodes as a reserved value that reads back as malformed, never
 as another record. A mask is resolved against the source material of the level it is
 asked at, so a run of one mask can cover levels of different materials. Adjacent runs of different tags
 are legal and a level can be a run of its own, so a column can hold one run for each level; touching runs
