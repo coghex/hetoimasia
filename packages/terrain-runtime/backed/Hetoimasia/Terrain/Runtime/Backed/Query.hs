@@ -48,6 +48,7 @@ import Hetoimasia.Terrain.Runtime.Storage.Internal.Service
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format (PageNo)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Model
   ( Condition (..)
+  , PinRefusal (PinUnsupported)
   , ReaderToken
   , Store
   , acquireReader
@@ -142,6 +143,7 @@ stepQuery io closing store q = case qFetch q of
           Left (ReadLimit n) → pure (q, QFailed (HandleDefect (Text.pack ("a query passed its read limit: " <> show n))))
           Left (QueryCapacity c) → pure (q, QFailed (HandleDefect (Text.pack ("a query passed its capacity: " <> show c))))
           Left (MissingRecord key) → case readerMissing store (qToken q) (qWindow q) key of
+            Left PinUnsupported → pure (q, QFailed (HandleDefect "a query asked for a key the store's format cannot hold"))
             Left why → pure (q, QFailed (HandleDefect (Text.pack ("a query's own pin was refused: " <> show why))))
             Right (Left why) → pure (q, QFailed (HandlePause CondIntegrity (FaultIntegrity (FromStore why))))
             Right (Right Nothing) → pure (q, QFailed (HandleDefect "a record was missing with no page to read"))

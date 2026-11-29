@@ -12,8 +12,8 @@ module Test.TerrainRuntime.Store.Identity (spec) where
 
 import Control.Monad (forM_)
 import Data.Word (Word64)
-import Hetoimasia.Terrain.Discovery (Header (..), RecordKey (..))
-import Hetoimasia.Terrain.Residency (ArenaId (..))
+import Hetoimasia.Terrain.Discovery (Fetch (..), Header (..), Node (..), Provider (..), RecordKey (..))
+import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format
 import Hetoimasia.Terrain.Runtime.Store.Internal.Model
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan
@@ -63,6 +63,19 @@ spec = describe "windows, tokens and accounting bound to their store" $ do
     readerLookup sB tok w999 (runKey 0 0 1) `shouldBe` ReadWrongWindow (WindowOfAnotherVersion 999 1)
     either Just (const Nothing) (readerProviderFor sB tok wA) `shouldBe` Just (PinWindow WindowOfAnotherStore)
     either Just (const Nothing) (readerMissing sB tok w999 (runKey 0 0 1)) `shouldBe` Just (PinWindow (WindowOfAnotherVersion 999 1))
+    -- a key the format cannot hold is its own refusal on a healthy store, neither a missing page nor a corrupt one
+    let born = KeyLink (BornNode (Revision 3) (tileAt 1 2 3))
+    either Just (const Nothing) (readerMissing sB tok wB born) `shouldBe` Just PinUnsupported
+    readerLookup sB tok wB born `shouldBe` ReadUnsupported
+    readerRange sB tok wB TreeLinks (RangeFrom born) 10 `shouldBe` ReadUnsupported
+    -- the committed store's provider and its missing-page lookup say the same, for a key it cannot hold and for one it can
+    let storeB = hStore hB
+        supported = KeyLink (RunNode (columnAt 3 (-4)) 7)
+    prov ← must (either (Left . show) Right (providerAt storeB wB))
+    fetchRecord prov born `shouldSatisfy` (\r → case r of Unavailable _ → True; _ → False)
+    missingAt storeB wB born `shouldBe` Left MissingUnsupported
+    fetchRecord prov supported `shouldBe` Absent
+    missingAt storeB wB supported `shouldBe` Right (Right Nothing)
     either Just (const Nothing) (providerAt (hStore hB) wA) `shouldBe` Just WindowOfAnotherStore
     either Just (const Nothing) (providerAt (hStore hB) w999) `shouldBe` Just (WindowOfAnotherVersion 999 1)
     -- a plan refuses them before reading a page

@@ -140,6 +140,7 @@ import Hetoimasia.Terrain.Discovery
   , candidateTerrain
   , candidateWrites
   , maxBatchUpdates
+  , plainRun
   )
 import Hetoimasia.Terrain.Residency (Revision (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format
@@ -289,6 +290,9 @@ data InvalidWhy
   | TooManyUpdates !Int
   | MalformedWrite !RecordKey
   | VersionArithmetic
+  | -- | The candidate holds something this format cannot encode: a record, a node or a header that only
+    -- a replacement makes. Nothing was planned.
+    UnsupportedRecordKind
   | -- | #661's operation refused the request (a capacity or an authority overflow).
     DiscoveryRefusal !Refusal
   deriving stock (Eq, Show)
@@ -420,6 +424,7 @@ phase e m = case runMKeep m e of
   (Left (Over n), _) → Left (OutRefuse (Capacity (OverlayExceeded n)))
   (Left (MemoOver n), _) → Left (OutRefuse (Capacity (TxnRamExceeded n)))
   (Left (Invariant t), _) → Left (OutRefuse (Integrity (BrokenInvariant t)))
+  (Left Unsupported, _) → Left (OutRefuse (Invalid UnsupportedRecordKind))
   (Right r, e') → Right (r, e')
 
 refuse ∷ PlanRefusal → P a
@@ -773,6 +778,7 @@ planDeltaPinned bounds cfg ident roots pins win0 cls cand = settleAt bounds fp w
       next = dlNext cand
   if authArena base /= siArena ident then refuse (Invalid ForeignArena) else pure ()
   if base /= hAuthority hdr then refuse (Stale (StaleAuthority base (hAuthority hdr))) else pure ()
+  if hReplaced next || any (not . storableDelta) (dlWrites cand) then refuse (Invalid UnsupportedRecordKind) else pure ()
   if dlUpdates cand > maxBatchUpdates then refuse (Invalid (TooManyUpdates (dlUpdates cand))) else pure ()
   expected ← maybe (refuse (Invalid RevisionArithmetic)) pure (nextAuthority base (dlTerrain cand) (dlKnowledge cand))
   if hAuthority next /= expected then refuse (Invalid InconsistentRevisions) else pure ()
@@ -962,6 +968,7 @@ finishPlan ident cls kind base next' cand pages measure expected version' =
 assign ∷ StoreIdentity → Edit → [Maybe Ref] → [PageNo] → P ([(PageNo, ByteString)], [Maybe PageNo], [PageNo])
 assign ident e roots supply = case assignPages (encodePage ident) e roots supply of
   Left (Invariant t) → refuse (Integrity (BrokenInvariant t))
+  Left Unsupported → refuse (Invalid UnsupportedRecordKind)
   Left (Bad err p) → refuse (Integrity (BadPage err p))
   Left _ → refuse (Integrity CorruptCounters)
   Right r → Right r
@@ -1026,6 +1033,10 @@ nextAuthority (Authority arena (Revision c) (Revision k) (Revision s)) terrain k
   k' ← if knowledge then bumpWord k else Just k
   s' ← bumpWord s
   Just (Authority arena (Revision c') (Revision k') (Revision s'))
+
+-- | Whether this format can hold one write of a delta.
+storableDelta ∷ (RecordKey, Maybe Record) → Bool
+storableDelta (k, mr) = storableKey k && maybe True storableRecord mr
 
 -- | The writes of a candidate in key order, the last write of a key winning, each
 -- checked to be a record its key can hold.
@@ -1373,7 +1384,9 @@ reclaimWith bounds cfg ident roots pins oldest win0 = case reclaimM of
 -- | One lookup of a logical record through a window of the committed or pinned
 -- roots: the record, a confirmed absence, or the page it needs.
 lookupRecord ∷ Window → (TreeId → Maybe PageNo) → RecordKey → Either Stop (Maybe Record)
-lookupRecord win rootFor key = do
+lookupRecord win rootFor key
+  | not (storableKey key) = Left Unsupported
+  | otherwise = do
   let tree = treeOfKey key
   (mv, _) ← runM (lookupKey tree (fmap Disk (rootFor tree)) (encodeKey key)) (newEdit 0 win)
   case mv of
@@ -1403,9 +1416,17 @@ floorRun win rootFor col z = do
 data RangeStart = RangeFrom !RecordKey | RangeAfter !RecordKey | RangeFloor !RecordKey
   deriving stock (Eq, Show)
 
+-- | The key a start names.
+startKey ∷ RangeStart → RecordKey
+startKey (RangeFrom k) = k
+startKey (RangeAfter k) = k
+startKey (RangeFloor k) = k
+
 -- | Up to @limit@ records of one tree in key order from a start.
 rangeRecords ∷ Window → (TreeId → Maybe PageNo) → TreeId → RangeStart → Int → Either Stop [(RecordKey, Record)]
-rangeRecords win rootFor tree start limit = do
+rangeRecords win rootFor tree start limit
+  | not (storableKey (startKey start)) = Left Unsupported
+  | otherwise = do
   (strict, from) ← case start of
     RangeFrom k → pure (False, encodeKey k)
     RangeAfter k → pure (True, encodeKey k)
@@ -1432,7 +1453,7 @@ providerFor win rootFor =
         Right Nothing → Absent
         Left _ → Unavailable key
     , fetchFloorRun = \col z → case floorRun win rootFor col z of
-        Right (Just run) → Found run
+        Right (Just (lo, hi, tag)) → Found (lo, hi, plainRun tag)
         Right Nothing → Absent
         Left _ → Unavailable (KeyRun col z)
     }
@@ -1449,7 +1470,7 @@ providerFacts win rootFor =
         Just Nothing → Absent
         Nothing → fetchRecord paged key
     , fetchFloorRun = \col z → case windowReadFloor (col, z) win of
-        Just (Just run) → Found run
+        Just (Just (lo, hi, tag)) → Found (lo, hi, plainRun tag)
         Just Nothing → Absent
         Nothing → fetchFloorRun paged col z
     }
@@ -1466,6 +1487,8 @@ missingPage win rootFor key = case [stop' | Left stop' ← attempts] of
   (Bad err p : _) → Left (BadPage err p)
   (TooTall t : _) → Left (BrokenInvariant t)
   (Invariant t : _) → Left (BrokenInvariant t)
+  -- nothing to fetch: the key is one the format cannot hold, and its callers refuse it before they wait for a page
+  (Unsupported : _) → Right Nothing
   (Over _ : _) → Left CorruptCounters
   -- a read never memoises (only an edit's lookups do): no memo budget is ever passed here
   (MemoOver _ : _) → Left CorruptCounters

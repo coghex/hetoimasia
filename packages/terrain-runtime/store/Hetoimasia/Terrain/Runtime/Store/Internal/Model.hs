@@ -86,6 +86,7 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Model
   , storeWindow
   , providerAt
   , missingAt
+  , MissingRefusal (..)
 
     -- * The transaction
   , TxnId
@@ -125,6 +126,9 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Model
   , ReadOutcome (..)
   , maxRangeRecords
   , readerLookup
+  , unstorableReads
+  , checkpointReads
+  , readOutcome
   , readerFloorRun
   , readerRange
   , PinRefusal (..)
@@ -195,6 +199,7 @@ import Hetoimasia.Terrain.Discovery
 import Data.Int (Int64)
 import qualified Hetoimasia.Terrain.Discovery as Discovery
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format
+import Hetoimasia.Terrain.Runtime.Store.Internal.Records (storableKey, storableRecord)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan
 import Hetoimasia.Terrain.Runtime.Store.Internal.State
 import Hetoimasia.Terrain.Runtime.Store.Internal.Tree
@@ -453,9 +458,16 @@ storeWindow s = windowTrust (rootTrust (sRoots s)) (emptyWindow (sIdent s) (rVer
 providerAt ∷ Store → Window → Either WindowRefusal Provider
 providerAt s win = maybe (Right (providerFor (below s win) (committedRoot s))) Left (windowRefusal (sIdent s) (rVersion (sRoots s)) win)
 
+-- | Why a committed-store lookup of a missing record cannot say what to fetch: the window is not this store's, or the key is
+-- one the format cannot hold (no page can hold it, and the store is not at fault).
+data MissingRefusal = MissingWindow !WindowRefusal | MissingUnsupported
+  deriving stock (Eq, Show)
+
 -- | Why a record is unavailable: the page to fetch, or an integrity failure.
-missingAt ∷ Store → Window → RecordKey → Either WindowRefusal (Either IntegrityWhy (Maybe PageNo))
-missingAt s win key = maybe (Right (missingPage (below s win) (committedRoot s) key)) Left (windowRefusal (sIdent s) (rVersion (sRoots s)) win)
+missingAt ∷ Store → Window → RecordKey → Either MissingRefusal (Either IntegrityWhy (Maybe PageNo))
+missingAt s win key
+  | not (storableKey key) = Left MissingUnsupported
+  | otherwise = maybe (Right (missingPage (below s win) (committedRoot s) key)) (Left . MissingWindow) (windowRefusal (sIdent s) (rVersion (sRoots s)) win)
 
 -- | Plan the removal of one whole cell with its minimum connection obligation, as
 -- one candidate. Removing air or an already removed cell is 'NoWork'.
@@ -512,11 +524,19 @@ newReadFacts ∷ Window → ReadSet → Int
 newReadFacts win (ReadSet rs fl) =
   length [() | (k, _) ← rs, isNothing (windowReadRecord k win)] + length [() | (q, _) ← fl, isNothing (windowReadFloor q win)]
 
+-- | Whether a read set holds a key or a record this format cannot hold: it is refused before it is packed, since an
+-- unsupported key would encode to the reserved bytes and answer for every other one.
+unstorableReads ∷ ReadSet → Bool
+unstorableReads (ReadSet rs fl) =
+  any (\(k, v) → not (storableKey k) || maybe False (not . storableRecord) v) rs
+    || any (maybe False (\(_, _, run) → isNothing (Discovery.plainFloor run)) . snd) fl
+
 -- | A read phase's checkpoint: every record it resolved, as facts the next window carries. With no new fact it is the typed window
 -- result (the window cannot hold one read, so no retry helps); with more facts than the plan's RAM may hold it is the shrinkable
 -- 'TxnRamExceeded' (a discovery batch halves its work; a removal reads too few for it to happen).
 checkpointReads ∷ Bounds → Fingerprint → Window → ReadSet → Planned
 checkpointReads bounds fp win rs
+  | unstorableReads rs = Refused (Invalid UnsupportedRecordKind)
   | fresh == 0 = Refused (Capacity (if windowSize win + 1 > bdWindowPages bounds then WindowExceeded (windowSize win) else WindowBytesExceeded (windowBytes win)))
   | windowReadFactBytes win + freshBytes > maxReadFactBytes = Refused (Capacity (TxnRamExceeded (windowReadFactBytes win + freshBytes)))
   | otherwise = Checkpoint (Facts fp [] packed)
@@ -528,12 +548,13 @@ checkpointReads bounds fp win rs
 -- | A read phase that needs a page: the page when the window can take it, else a checkpoint of what was read.
 suspendedReads ∷ Bounds → Store → Fingerprint → Window → ReadSet → RecordKey → Planned
 suspendedReads bounds s fp win rs key = case missingAt s win key of
+  Left MissingUnsupported → Refused (Invalid UnsupportedRecordKind)
   Right (Right (Just p))
     | windowFull bounds win → checkpointReads bounds fp win rs
     | otherwise → Pending p
   Right (Right Nothing) → Refused (Integrity CorruptCounters)
   Right (Left why) → Refused (Integrity why)
-  Left _ → Refused (Stale ForeignWindow)
+  Left (MissingWindow _) → Refused (Stale ForeignWindow)
 
 -- | The end of a read phase: more read pages than the residue a promised bound leaves for the edit hand what was read on as facts,
 -- so the edit starts from an empty window; otherwise the edit goes on.
@@ -865,6 +886,9 @@ data ReadOutcome a
   | -- | A page contradicts its place in the tree: an integrity failure, never an
     -- empty or absent answer.
     ReadCorrupt !IntegrityWhy
+  | -- | The key is one this format cannot hold (a void born by a replacement): neither an answer nor a failure of the
+    -- store, and never an absent one.
+    ReadUnsupported
   | -- | The token is not a live pin of this store.
     ReadStale
   | -- | The window was made for another store or another version than the pin's.
@@ -877,6 +901,7 @@ readOutcome (Left (Need p)) = ReadNeeds p
 readOutcome (Left (Bad err p)) = ReadCorrupt (BadPage err p)
 readOutcome (Left (TooTall t)) = ReadCorrupt (BrokenInvariant t)
 readOutcome (Left (Invariant t)) = ReadCorrupt (BrokenInvariant t)
+readOutcome (Left Unsupported) = ReadUnsupported
 readOutcome (Left (Over _)) = ReadCorrupt CorruptCounters
 readOutcome (Left (MemoOver _)) = ReadCorrupt CorruptCounters
 
@@ -907,7 +932,7 @@ maxRangeRecords ∷ Int
 maxRangeRecords = 256
 
 -- | Why a pinned provider or lookup could not be made.
-data PinRefusal = PinStale | PinWindow !WindowRefusal
+data PinRefusal = PinStale | PinWindow !WindowRefusal | PinUnsupported
   deriving stock (Eq, Show)
 
 -- | The provider over a pinned version.
@@ -920,6 +945,8 @@ readerProviderFor s tok win = do
 readerMissing ∷ Store → ReaderToken → Window → RecordKey → Either PinRefusal (Either IntegrityWhy (Maybe PageNo))
 readerMissing s tok win key = do
   p ← either (const (Left PinStale)) Right (pinsOf s tok)
+  -- a key the format cannot hold has no page to wait for and is no failure of the store: its own refusal
+  if not (storableKey key) then Left PinUnsupported else Right ()
   maybe (Right (missingPage (pinView p win) (rootsOfPins p) key)) (Left . PinWindow) (windowRefusal (sIdent s) (pinVersion p) win)
 
 -- ---------------------------------------------------------------------------

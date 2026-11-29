@@ -20,8 +20,9 @@ import Control.Exception (evaluate)
 import Data.Int (Int64)
 import System.Timeout (timeout)
 import Data.Word (Word64, Word8)
+import Hetoimasia.Terrain.Cell (Cell (..))
 import Hetoimasia.Terrain.Changes (Replacement (..))
-import Hetoimasia.Terrain.Discovery (Authority (..), Header (..), Node (..), ReadSet (..), Record (..), RecordKey (..))
+import Hetoimasia.Terrain.Discovery (Authority (..), Fetch (..), Header (..), Node (..), ReadSet (..), Record (..), RecordKey (..), Root (..), RunBody (..), RunValue (..), plainRun, Provider (..))
 import Hetoimasia.Terrain.Shape (mkCornerMask)
 import Hetoimasia.Terrain.Connectivity (Axis (..), mkComponentKey)
 import Hetoimasia.Terrain.Coordinate (axisFromInteger)
@@ -32,7 +33,7 @@ import Hetoimasia.Terrain.Runtime.Store.Internal.Page
 import Hetoimasia.Terrain.Runtime.Store.Internal.Model
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan
 import Hetoimasia.Terrain.Runtime.Store.Internal.State
-import Hetoimasia.Terrain.Runtime.Store.Internal.Records (decodeKey, decodeValue, encodeKey, encodeValue, levelMaxExclusive, levelMin)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Records (decodeKey, decodeValue, encodeKey, encodeValue, levelMaxExclusive, levelMin, storableKey, storableRecord)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Tree
 import Test.Hspec
 import Test.TerrainRuntime.Store.Harness
@@ -543,8 +544,9 @@ spec = describe "the private page codec against independent bytes" $ do
     it "returns a present and an absent answer through the window as they went in (records, and the 17-byte floor answer of either tag)" $ do
       let recKey = KeyLink (srcNode 1 1 1)
           floors = [((col, 0), Just (minBound, maxBound, ReplaceAir)), ((col, 1), Just (0, 0, ReplaceAir)), ((col, 2), Nothing), ((col, 4), Just (-3, 8, ReplaceMask (mask 1))), ((col, 5), Just (2, 3, ReplaceMask (mask 15)))]
+          answered = [(q, fmap (\(lo, hi, tag) → (lo, hi, plainRun tag)) a) | (q, a) ← floors]
           w = windowCheckpoint (factsOf (Fingerprint ident0 1 [] []) [] (ReadSet [(recKey, Just r) | r ← [childRec (srcNode 2 2 2)]] [])) (emptyWindow ident0 1)
-          wAbsent = windowCheckpoint (factsOf (Fingerprint ident0 1 [] []) [] (ReadSet [(recKey, Nothing)] floors)) (emptyWindow ident0 1)
+          wAbsent = windowCheckpoint (factsOf (Fingerprint ident0 1 [] []) [] (ReadSet [(recKey, Nothing)] answered)) (emptyWindow ident0 1)
       windowReadRecord recKey w `shouldBe` Just (Just (childRec (srcNode 2 2 2)))
       windowReadRecord recKey wAbsent `shouldBe` Just Nothing
       windowReadRecord (KeyLink (srcNode 9 9 9)) w `shouldBe` Nothing
@@ -636,6 +638,66 @@ spec = describe "the private page codec against independent bytes" $ do
       is' (Stale (StaleWindow 3 0)) (planDelta cfg ident0 roots0 (uncheckedWindow ident0 3) Ordinary (Delta (hAuthority hdr0) hdr0 True False 1 w))
       _ ← pure (Map.empty ∷ Map.Map Int Int)
       pure ()
+  describe "what only a replacement makes" $ do
+    it "is refused with a typed result: a header that records one, an exact or origin-bearing run and a void born by one" $ do
+      let cfg = either (error . show) id (mkStoreConfig smallSpec)
+          roots0 = storeRoots (hStore (newH smallSpec ident0))
+          hdr0 = rHeader roots0
+          Authority a c0 k0 st0 = hAuthority hdr0
+          next = Authority a (Revision (let Revision n = c0 in n + 1)) k0 (Revision (let Revision n = st0 in n + 1))
+          go header writes = planDelta cfg ident0 roots0 (uncheckedWindow ident0 0) Ordinary (Delta (hAuthority hdr0) header {hAuthority = next} True False 1 writes)
+          refused p = p `shouldSatisfy` (\x → case x of Refused (Invalid UnsupportedRecordKind) → True; _ → False)
+          born = BornNode (Revision 3) (tileAt 1 2 3)
+          origin = RunValue BodyAir (Just (RunNode col 0))
+          col = columnAt 3 (-4)
+          plain = [(runKey 0 0 1, Just (runRec 3))]
+      -- the same delta, with nothing a replacement makes, plans
+      go hdr0 plain `shouldSatisfy` (\x → case x of Planned _ → True; _ → False)
+      refused (go hdr0 {hReplaced = True} plain)
+      refused (go hdr0 (plain <> [(KeyRun col 5, Just (RecRunWith 9 origin))]))
+      refused (go hdr0 (plain <> [(KeyRun col 5, Just (RecRunWith 6 (RunValue BodySource (Just born))))]))
+      refused (go hdr0 (plain <> [(KeyLink born, Just (RecRoot (Root 1 True)))]))
+      refused (go hdr0 (plain <> [(KeyLink (RunNode col 7), Just (RecChild born))]))
+      -- and a deletion of such a key is refused too: nothing of the kind is held to delete
+      refused (go hdr0 (plain <> [(KeyLink born, Nothing)]))
+    it "is never answered as absent: a lookup, a range and a provider refuse a key the format cannot hold, and a read set that holds one is refused before it is packed" $ do
+      let win = uncheckedWindow ident0 0
+          col = columnAt 3 (-4)
+          born = KeyLink (BornNode (Revision 3) (tileAt 1 2 3))
+          other = KeyLink (BornNode (Revision 4) (tileAt 1 2 3))
+          refusedStop r = case r of Left Unsupported → True; _ → False
+      lookupRecord win (const Nothing) born `shouldSatisfy` (refusedStop . fmap (const ()))
+      lookupRecord win (const Nothing) other `shouldSatisfy` (refusedStop . fmap (const ()))
+      forM_ [RangeFrom born, RangeAfter born, RangeFloor born] $ \start →
+        rangeRecords win (const Nothing) TreeLinks start 4 `shouldSatisfy` (refusedStop . fmap (const ()))
+      fetchRecord (providerFor win (const Nothing)) born `shouldSatisfy` (\r → case r of Unavailable _ → True; _ → False)
+      -- a key it can hold is still absent on an empty store
+      fetchRecord (providerFor win (const Nothing)) (KeyLink (RunNode col 7)) `shouldBe` Absent
+      let unsupported =
+            [ ReadSet [(born, Nothing)] []
+            , ReadSet [(other, Nothing), (born, Nothing)] []
+            , ReadSet [(KeyLink (RunNode col 7), Just (RecChild (BornNode (Revision 3) (tileAt 1 2 3))))] []
+            , ReadSet [(KeyRun col 5, Just (RecRunWith 9 (RunValue BodyAir (Just (RunNode col 0)))))] []
+            , ReadSet [] [((col, 5), Just (0, 9, RunValue (BodyExact Air) Nothing))]
+            ]
+      forM_ unsupported $ \rs → unstorableReads rs `shouldBe` True
+      unstorableReads (ReadSet [(KeyLink (RunNode col 7), Just (RecChild (RunNode col 8)))] [((col, 5), Just (0, 9, plainRun ReplaceAir))]) `shouldBe` False
+      -- the checkpoint boundary refuses each, packing nothing: a record-only read set with an absent key included
+      let fp = Fingerprint ident0 1 [] []
+      forM_ unsupported $ \rs →
+        checkpointReads standardBounds fp (emptyWindow ident0 1) rs `shouldBe` Refused (Invalid UnsupportedRecordKind)
+      -- and no read answers it as the store's failure
+      readOutcome (Left Unsupported ∷ Either Stop ()) `shouldBe` ReadUnsupported
+    it "never encodes as another record: the reserved value reads back as malformed under every key" $ do
+      let col = columnAt 3 (-4)
+          born = BornNode (Revision 3) (tileAt 1 2 3)
+      forM_ [RecRunWith 9 (RunValue BodyAir (Just (RunNode col 0))), RecRunWith 6 (RunValue BodySource (Just born))] $ \r →
+        decodeValue (KeyRun col 5) (encodeValue r) `shouldBe` Nothing
+      decodeValue (KeyLink (RunNode col 7)) (encodeValue (RecChild born)) `shouldBe` Nothing
+      forM_ [RecRunWith 9 (RunValue BodyAir Nothing)] $ \r → storableRecord r `shouldBe` False
+      storableRecord (RecChild born) `shouldBe` False
+      storableKey (KeyLink born) `shouldBe` False
+      storableRecord (RecRun 4) `shouldBe` True
   where
     srcNodeWith = SrcNode (maybe (error "key") id (mkComponentKey (tileAt 1 2 3) [(AxisX, ax (-7)), (AxisZ, ax 10)]))
     ax = either (error . show) id . axisFromInteger

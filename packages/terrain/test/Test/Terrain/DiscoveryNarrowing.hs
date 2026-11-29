@@ -644,7 +644,7 @@ accountingSpec = describe "the bytes of an edit" $ do
       other → expectationFailure (show other)
   it "refuses a floor answer that names mask zero, when staging and when querying" $ do
     let col = columnOf 2 2
-        broken = Provider {fetchRecord = const Absent, fetchFloorRun = \_ _ → Found (0, 4, ReplaceMask (mask 0))}
+        broken = Provider {fetchRecord = const Absent, fetchFloorRun = \_ _ → Found (0, 4, plainRun (ReplaceMask (mask 0)))}
     case stageNarrowing env (retainedHeader fresh) broken (allowance env) (mustTile 2 2 3) (mask 1) of
       Left (Corrupt (BadFloor c _)) → c `shouldBe` col
       other → expectationFailure (show other)
@@ -660,7 +660,7 @@ accountingSpec = describe "the bytes of an edit" $ do
           Left (Corrupt (BadFloor c _)) → c `shouldBe` col
           other → expectationFailure (show run <> ": " <> show other)
       )
-      [(0, top + 1, ReplaceMask (mask 5)), (negate top - 1, 4, ReplaceMask (mask 5)), (0, top + 1, ReplaceAir)]
+      [(0, top + 1, plainRun (ReplaceMask (mask 5))), (negate top - 1, 4, plainRun (ReplaceMask (mask 5))), (0, top + 1, plainRun ReplaceAir)]
 
 limitSpec ∷ Spec
 limitSpec = describe "the figures of an edit" $ do

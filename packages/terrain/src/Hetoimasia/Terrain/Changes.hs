@@ -83,6 +83,8 @@ module Hetoimasia.Terrain.Changes
   , ReplaceError (..)
   , ReplaceOutcome (..)
   , replaceCells
+  , resolveReplacements
+  , observationStale
 
     -- * Merging and restoring
   , MergeError (..)
@@ -349,10 +351,37 @@ data ReplaceOutcome = ReplaceOutcome
 -- cell equal to the source cell of its level leaves no run there. An exact run
 -- keeps the source's own identifier for its material.
 replaceCells ∷ ChangeLimits → Source → [CellReplacement] → Changes → Either ReplaceError ReplaceOutcome
-replaceCells limits source entries changes = case (shaped, traverse own entries) of
-  (True, Just resolved)
-    | not (any malformed resolved) → decide resolved
-  _ → Left InvalidReplacement
+replaceCells limits source entries changes = case resolveReplacements source entries of
+  Nothing → Left InvalidReplacement
+  Just resolved → decide resolved
+  where
+    decide resolved
+      | any stale resolved = Left StaleReplacement
+      | changeRuns updated > limitRemovedIntervals limits = Left (ReplaceTooManyRuns (limitRemovedIntervals limits))
+      | otherwise = Right (ReplaceOutcome (not (null changing)) updated)
+      where
+        -- Every observation is read against the value passed in, never against
+        -- a partly applied one, so the entries are a set.
+        stale e =
+          let TileCoord _ _ z = replaceTile e
+           in observationStale source e (cellIn (viewOf (replaceTile e)) (axisValue z))
+        changing = filter (\e → replaceFinal e /= replaceObserved e) resolved
+        updated = foldl' apply changes changing
+        apply acc e =
+          let tile@(TileCoord x y z) = replaceTile e
+              level = axisValue z
+           in assignRange (Column x y) level (level + 1) (const (retainFinal (sourceCellIn (viewOf tile) level) (replaceFinal e))) acc
+    viewOf (TileCoord x y _) = columnView source changes (Column x y)
+
+-- | The entries of a request, each final cell naming the source's own identifier for its material,
+-- or 'Nothing' when the request is malformed: no entry, more than two, two entries naming one tile, a
+-- corner solid with mask 0 as an observed or a final cell, or a final cell naming a material the
+-- source does not declare. Decided from the request and the source's declared materials alone,
+-- before any current cell is read. The one rule 'replaceCells' and the discovery model share.
+resolveReplacements ∷ Source → [CellReplacement] → Maybe [CellReplacement]
+resolveReplacements source entries = case (shaped, traverse own entries) of
+  (True, Just resolved) | not (any malformed resolved) → Just resolved
+  _ → Nothing
   where
     -- One entry, or two naming distinct tiles. Reads at most three list cells,
     -- so a long or endless request is refused without being traversed.
@@ -363,36 +392,23 @@ replaceCells limits source entries changes = case (shaped, traverse own entries)
     malformed e = unsolid (replaceObserved e) || unsolid (replaceFinal e)
     unsolid (CornerSolid _ mask) = cornerMaskValue mask == 0
     unsolid _ = False
+    -- The final cell with the source's own identifier for its material, so an exact run retains a
+    -- reference the source owns, never the caller's copy.
+    own e = (\final → e {replaceFinal = final}) <$> ownCell source (replaceFinal e)
 
-    -- The final cell with the source's own identifier for its material, so an
-    -- exact run retains a reference the source owns, never the caller's copy.
-    -- 'Nothing' when the source does not declare the material.
-    own e = (\final → e {replaceFinal = final}) <$> ownCell (replaceFinal e)
-    ownCell cell = case cell of
-      Air → Just Air
-      Solid material shape → (`Solid` shape) <$> declared material
-      CornerSolid material mask → (`CornerSolid` mask) <$> declared material
+-- | The source's own copy of a cell: 'Nothing' when it names a material the source does not declare.
+ownCell ∷ Source → Cell → Maybe Cell
+ownCell source cell = case cell of
+  Air → Just Air
+  Solid material shape → (`Solid` shape) <$> declared material
+  CornerSolid material mask → (`CornerSolid` mask) <$> declared material
+  where
     declared material = find (== material) (sourceMaterialList source)
 
-    decide resolved
-      | any stale resolved = Left StaleReplacement
-      | changeRuns updated > limitRemovedIntervals limits = Left (ReplaceTooManyRuns (limitRemovedIntervals limits))
-      | otherwise = Right (ReplaceOutcome (not (null changing)) updated)
-      where
-        -- Every observation is read against the value passed in, never against
-        -- a partly applied one, so the entries are a set. An observed material
-        -- the source does not declare is stale whatever the overlay holds.
-        stale e =
-          let TileCoord _ _ z = replaceTile e
-           in cellIn (viewOf (replaceTile e)) (axisValue z) /= replaceObserved e
-                || isNothing (ownCell (replaceObserved e))
-        changing = filter (\e → replaceFinal e /= replaceObserved e) resolved
-        updated = foldl' apply changes changing
-        apply acc e =
-          let tile@(TileCoord x y z) = replaceTile e
-              level = axisValue z
-           in assignRange (Column x y) level (level + 1) (const (retainFinal (sourceCellIn (viewOf tile) level) (replaceFinal e))) acc
-    viewOf (TileCoord x y _) = columnView source changes (Column x y)
+-- | Whether an entry's observation is stale against the cell now at its tile: the cell differs in
+-- material, family or value, or the observed cell names a material the source does not declare.
+observationStale ∷ Source → CellReplacement → Cell → Bool
+observationStale source e current = current /= replaceObserved e || isNothing (ownCell source (replaceObserved e))
 
 -- | Canonical changes from removed intervals, as an offload or reload hands them
 -- back: overlapping and touching inputs are merged, whatever their order. A
