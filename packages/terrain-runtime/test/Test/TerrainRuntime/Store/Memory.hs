@@ -537,7 +537,7 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
             , rRootCrcs = if full then [(t, fromInteger (big (i + k))) | (k, t) ← zip [10 ..] [TreeRuns, TreeLinks, TreeTodo, TreeFree, TreeRetire]] else []
             }
     rootsWeight r = fromIntegral (rVersion r) + sum [fromIntegral q | PageNo q ← rLoose r] + sum [fromIntegral c | (_, c) ← rRootCrcs r] + length [() | Just _ ← [rRuns r, rLinks r, rTodo r, rFree r, rRetire r]] + hBytes (rHeader r) + fromIntegral (hHead (rHeader r))
-    headerOf i = Header (Authority (ArenaId (fromInteger (big i))) (Revision (fromInteger (big (i + 1)))) (Revision (fromInteger (big (i + 2)))) (Revision (fromInteger (big (i + 3))))) (fromInteger (big (i + 4))) (fromInteger (big (i + 5))) (fromInteger (big (i + 6))) 0
+    headerOf i = Header (Authority (ArenaId (fromInteger (big i))) (Revision (fromInteger (big (i + 1)))) (Revision (fromInteger (big (i + 2)))) (Revision (fromInteger (big (i + 3))))) (fromInteger (big (i + 4))) (fromInteger (big (i + 5))) (fromInteger (big (i + 6))) 0 0
     pinRecord full i =
       Pins
         { pinVersion = fromInteger (big i)

@@ -45,6 +45,7 @@ module Hetoimasia.Terrain.Internal.Discovery.Rebuild
 
     -- * The domain
   , Coarse (..)
+  , PieceClass
   , findDomainW
 
     -- * The final partition
@@ -59,12 +60,12 @@ import Data.Bits (testBit, (.|.))
 import Data.Int (Int64)
 import qualified Data.IntMap.Strict as IntMap
 import Data.IntMap.Strict (IntMap)
-import Data.List (nub, sort)
+import Data.List (nub)
 import qualified Data.Map.Strict as Map
 import Data.Map.Strict (Map)
 import qualified Data.Set as Set
 import Data.Set (Set)
-import Data.Word (Word8)
+import Data.Word (Word64, Word8)
 import Hetoimasia.Terrain.Cell (Cell (..), Column (..), cellOccupant, cellShapeKey, cornerCell)
 import Hetoimasia.Terrain.Changes (Replacement (..), emptyChanges)
 import Hetoimasia.Terrain.Coordinate (TileCoord (..), axisFromInteger, axisValue, tileCoord)
@@ -260,7 +261,7 @@ foldWM f = go
 
 -- | A coarse node of the old geometry: a source component or one whole run of the overlay.
 data Coarse
-  = CoarseSource !ComponentKey
+  = CoarseSource !ComponentKey !(Maybe Word64)
   | CoarseRun !Column !Int64
   deriving stock (Eq, Ord, Show)
 
@@ -268,17 +269,21 @@ tileAt ∷ Integer → Integer → Integer → Maybe TileCoord
 tileAt x y z = either (const Nothing) Just (tileCoord x y z)
 
 -- | The coarse nodes whose void a tile holds.
-coarseAt ∷ Source → Connectivity → Overlay → TileCoord → [Coarse]
-coarseAt source conn ov tile@(TileCoord x y z) = case contentAt source ov tile of
+coarseAt ∷ PieceClass → Source → Connectivity → Overlay → TileCoord → [Coarse]
+coarseAt pc source conn ov tile@(TileCoord x y z) = case contentAt source ov tile of
   ContentAir → runNode
   ContentCell cell → [n | contentVoidCount (ContentCell cell) > 0, n ← runNode]
   ContentSource cell →
-    [ CoarseSource key
+    [ CoarseSource key (pc key tile index)
     | index ← [0 .. length (cellComponents (contentOpenings (ContentSource cell))) - 1]
     , InComponent key ← [lookupVoid conn tile index]
     ]
   where
     runNode = [CoarseRun (Column x y) lo | Just (lo, _, _) ← [runAt ov (Column x y) (axisValue z)]]
+
+-- | The class a replacement gave the piece of a source component's grid that holds a void of a cell, when the component has been
+-- rebuilt and the cell has a piece: the identity of the space it was left in.
+type PieceClass = ComponentKey → TileCoord → Int → Maybe Word64
 
 -- | The z cuts of the lattice inside an open interval.
 latticeZCuts ∷ Connectivity → Int64 → Int64 → [Int64]
@@ -292,8 +297,8 @@ type EdgeUnit = (Int, [(Coarse, Coarse)])
 -- | The units of the edges of one run of the overlay: its side neighbours over every level of the run, cut wherever the neighbouring
 -- column changes content, and the cells above and below it. An edge is found by the portals of the two cells at one level of the
 -- segment, which are the same at every level of it.
-runUnits ∷ Source → Connectivity → Overlay → Column → Int64 → Int64 → [EdgeUnit]
-runUnits source conn ov col@(Column cx cy) lo hi = sides <> verticals
+runUnits ∷ PieceClass → Source → Connectivity → Overlay → Column → Int64 → Int64 → [EdgeUnit]
+runUnits pc source conn ov col@(Column cx cy) lo hi = sides <> verticals
   where
     here = CoarseRun col lo
     sides =
@@ -304,8 +309,11 @@ runUnits source conn ov col@(Column cx cy) lo hi = sides <> verticals
       , let ncol = Column nx ny
             bounds = case Map.lookup ncol ov of
               Nothing → []
-              Just runs → [b | (l, (h, _)) ← Map.toAscList (snd (Map.split (lo - 1) (fst (Map.split hi runs)))), b ← [l, h], b > lo, b < hi]
-            cuts = sort (nub ([lo, hi] <> bounds <> latticeZCuts conn lo hi))
+              Just runs →
+                -- the runs that start inside the interval, and the end of the run that starts below it and ends inside it
+                [b | (l, (h, _)) ← Map.toAscList (snd (Map.split (lo - 1) (fst (Map.split hi runs)))), b ← [l, h], b > lo, b < hi]
+                  <> [h | Just (l, (h, _)) ← [Map.lookupLE lo runs], l < lo, h > lo, h < hi]
+            cuts = Set.toAscList (Set.fromList ([lo, hi] <> bounds <> latticeZCuts conn lo hi))
       , (s, e) ← zip cuts (drop 1 cuts)
       , level ← levelsOf nx ny s e
       , let edges =
@@ -313,7 +321,7 @@ runUnits source conn ov col@(Column cx cy) lo hi = sides <> verticals
               | Just a ← [tileAt (toInteger (axisValue cx)) (toInteger (axisValue cy)) (toInteger level)]
               , Just b ← [tileAt (toInteger (axisValue nx)) (toInteger (axisValue ny)) (toInteger level)]
               , connects a b
-              , other ← coarseAt source conn ov b
+              , other ← coarseAt pc source conn ov b
               ]
       ]
     verticals =
@@ -325,7 +333,7 @@ runUnits source conn ov col@(Column cx cy) lo hi = sides <> verticals
               | Just a ← [tileAt (toInteger (axisValue cx)) (toInteger (axisValue cy)) (toInteger z0)]
               , Just b ← [tileAt (toInteger (axisValue cx)) (toInteger (axisValue cy)) (toInteger z1)]
               , connects a b
-              , other ← coarseAt source conn ov b
+              , other ← coarseAt pc source conn ov b
               ]
       ]
     connects a b = not (null (connectCells a (contentOpenings (contentAt source ov a)) b (contentOpenings (contentAt source ov b))))
@@ -339,19 +347,19 @@ runUnits source conn ov col@(Column cx cy) lo hi = sides <> verticals
       _ → [s]
 
 -- | The undirected edges of the coarse graph of an overlay, run by run.
-domainEdgesW ∷ Source → Connectivity → Overlay → Steps (Map Coarse (Set Coarse))
-domainEdgesW source conn ov = foldW fst add Map.empty units
+domainEdgesW ∷ PieceClass → Source → Connectivity → Overlay → Steps (Map Coarse (Set Coarse))
+domainEdgesW pc source conn ov = foldW fst add Map.empty units
   where
-    units = concat [runUnits source conn ov col lo hi | (col, lo, hi, _) ← overlayRuns ov]
+    units = concat [runUnits pc source conn ov col lo hi | (col, lo, hi, _) ← overlayRuns ov]
     add m (_, es) = foldl' (\acc (a, b) → Map.insertWith Set.union a (Set.singleton b) (Map.insertWith Set.union b (Set.singleton a) acc)) m es
 
 -- | The coarse nodes of the old geometry that a set of changed tiles reaches: the old spaces of the changed cells, what they are to
 -- hold, the source cells under them, the old space of every neighbour the final cell connects to over positive area, and everything
 -- those are connected to. Nodes are taken whole, so this holds every old space a changed cell touched, and every space those are
 -- connected to.
-findDomainW ∷ Source → Connectivity → Overlay → Overlay → [TileCoord] → Steps (Set Coarse)
-findDomainW source conn ov finalOv changed = do
-  edges ← domainEdgesW source conn ov
+findDomainW ∷ PieceClass → Source → Connectivity → Overlay → Overlay → [TileCoord] → Steps (Set Coarse)
+findDomainW pc source conn ov finalOv changed = do
+  edges ← domainEdgesW pc source conn ov
   -- the seeds, a unit for each changed cell and each of its faces
   seeds ← foldW (const 1) addSeed [] ([Left t | t ← changed] <> [Right (t, face) | t ← changed, face ← cellFaces])
   -- the walk: a unit for each node taken off the frontier, so a node with many neighbours costs what they are
@@ -363,10 +371,10 @@ findDomainW source conn ov finalOv changed = do
   where
     -- the old spaces of the changed cell, what it is to hold and the source cell under it; and the old space of every neighbour the
     -- final cell connects to over positive area (a neighbour across a sealed face is not affected)
-    addSeed acc (Left t) = reverse (nub (coarseAt source conn ov t <> coarseAt source conn finalOv t <> coarseAt source conn Map.empty t)) <> acc
+    addSeed acc (Left t) = reverse (nub (coarseAt pc source conn ov t <> coarseAt pc source conn finalOv t <> coarseAt pc source conn Map.empty t)) <> acc
     addSeed acc (Right (t, face)) = case neighbourTile face t of
       Right nb
-        | not (null (connectCells t (contentOpenings (contentAt source finalOv t)) nb (contentOpenings (contentAt source finalOv nb)))) → reverse (coarseAt source conn ov nb) <> acc
+        | not (null (connectCells t (contentOpenings (contentAt source finalOv t)) nb (contentOpenings (contentAt source finalOv nb)))) → reverse (coarseAt pc source conn ov nb) <> acc
       _ → acc
 
 -- ---------------------------------------------------------------------------
@@ -400,8 +408,8 @@ data Final = Final
   -- ^ The classes in the order of their lowest cell in (z, y, x), the identity order.
   , fCuts ∷ !(Map ComponentKey [(Word8, Integer)])
   -- ^ For every source component of the domain whose pieces are named, the cuts of its grid: the axis and the coordinate.
-  , fDomainRuns ∷ !(Set (Column, Int64))
-  -- ^ The runs of the final overlay that lie over the old runs of the domain and at the changed cells.
+  , fDomainRuns ∷ !(Map Column [(Int64, Int64)])
+  -- ^ The levels of each column that lie over the old runs of the domain and at the changed cells.
   }
   deriving stock (Eq, Show)
 
@@ -445,11 +453,11 @@ addCuts a vs (Cuts x y z) = case a of
 -- The domain is given as the source components it holds and the runs of the /old/ overlay in it (named by column and lower level),
 -- with the cuts the components were left with before, so that old knowledge boundaries stay boundaries. Every unit is paid for before
 -- it is done: a box, a run, a segment of a run, a grid cell, a face, a node, a class, a member.
-solveFinalW ∷ Source → Connectivity → Overlay → Overlay → [ComponentKey] → [(Column, Int64)] → Map ComponentKey [(Word8, Integer)] → [TileCoord] → Steps Final
-solveFinalW source conn old ov srcKeys oldRuns oldCuts changed = do
+solveFinalW ∷ PieceClass → Source → Connectivity → Overlay → Overlay → Set (ComponentKey, Maybe Word64) → [(Column, Int64)] → Map ComponentKey [(Word8, Integer)] → [TileCoord] → Steps Final
+solveFinalW pc source conn old ov domainSrc oldRuns oldCuts changed = do
   -- the boxes of the source components of the domain, and the cuts they make
   (boxes, cuts0) ← foldW (const 1) addBox ([], Cuts Set.empty Set.empty Set.empty) srcBoxUnits
-  let srcSet = Set.fromList srcKeys
+  let srcSet = Set.map fst domainSrc
   -- the final runs that lie over the old runs of the domain, and those at the changed cells, a unit for each run and each cut of the lattice inside it
   (runs1, cuts1) ← foldW (const 1) addRunTask (Map.empty, cuts0) domainRunTasks
   -- every final run that cuts a source box of the domain: an edit inside a component, void or solid, a unit for each segment of each run
@@ -498,9 +506,10 @@ solveFinalW source conn old ov srcKeys oldRuns oldCuts changed = do
   classes ← foldWM (\acc (_, ra) → (\fc → fc : acc) <$> finishClass uf ra) [] (Map.toDescList ordered)
   -- the cuts of the grid of each component whose pieces are named, a unit for each
   cutsOut ← foldW (const 1) addOutCut Map.empty [(key, ax) | (key, r, _) ← boxes, ax ← outCutsOf cutX cutY cutZ r]
-  pure Final {fClasses = classes, fCuts = Map.map Set.toAscList cutsOut, fDomainRuns = Set.fromList (map fst (Map.toList runs1))}
+  pure Final {fClasses = classes, fCuts = Map.map Set.toAscList cutsOut, fDomainRuns = Map.fromListWith (<>) [(col, [(lo, hi)]) | ((col, lo), (hi, _)) ← Map.toList runs1]}
   where
     coords (TileCoord x y z) = (toInteger (axisValue x), toInteger (axisValue y), toInteger (axisValue z))
+    srcKeys = Set.toAscList (Set.map fst domainSrc)
     srcBoxUnits = [(key, r, m) | key ← srcKeys, Just bs ← [componentRangesRetained conn key], (r, m) ← bs]
     axisRange axis r = case axis of
       0 → (rangeXLo r, rangeXHi r)
@@ -513,7 +522,7 @@ solveFinalW source conn old ov srcKeys oldRuns oldCuts changed = do
     -- the final runs over the old runs of the domain and at the changed cells, and the cuts of the lattice inside each: a unit apiece
     domainRunTasks =
       concat
-        [ concat [DRun col flo fhi v : [DCut c | c ← latticeZCuts conn flo fhi] | (flo, fhi, v) ← overlapping col lo hi]
+        [ concat [DRun col flo' fhi' v : [DCut c | c ← latticeZCuts conn flo' fhi'] | (flo, fhi, v) ← overlapping col lo hi, let flo' = max flo lo, let fhi' = min fhi hi]
         | (col, lo, hi) ← [(col, lo, maybe (lo + 1) fst (Map.lookup col old >>= Map.lookup lo)) | (col, lo) ← oldRuns] <> [(Column x y, axisValue z, axisValue z + 1) | TileCoord x y z ← changed]
         ]
     overlapping col lo hi = case Map.lookup col ov of
@@ -523,14 +532,15 @@ solveFinalW source conn old ov srcKeys oldRuns oldCuts changed = do
       DRun col@(Column cx cy) flo fhi v → (Map.insert (col, flo) (fhi, v) rs, runCuts (toInteger (axisValue cx)) (toInteger (axisValue cy)) flo fhi v cs)
       DCut c → (rs, addCuts 2 [toInteger c] cs)
     -- a run is a hole when one of its levels is a cell of a source component of the domain: a unit for each segment of each run
-    holeTasks = [(col, lo, hi, v, s) | (col, lo, hi, v) ← overlayRuns ov, s ← lo : latticeZCuts conn lo hi]
-    addHole srcSet (rs, cs) (col@(Column cx cy), lo, hi, v, s)
-      | Map.member (col, lo) rs = (rs, cs)
-      | inDomain = (Map.insert (col, lo) (hi, v) rs, runCuts (toInteger (axisValue cx)) (toInteger (axisValue cy)) lo hi v cs)
+    holeTasks = [(col, lo, hi, v, s, e) | (col, lo, hi, v) ← overlayRuns ov, let ss = lo : latticeZCuts conn lo hi, (s, e) ← zip ss (drop 1 ss <> [hi])]
+    -- only the levels of the run that are cells of a source component of the domain are a hole of it
+    addHole _ (rs, cs) (col@(Column cx cy), _, _, v, s, e)
+      | Map.member (col, s) rs = (rs, cs)
+      | inDomain = (Map.insert (col, s) (e, v) rs, runCuts (toInteger (axisValue cx)) (toInteger (axisValue cy)) s e v cs)
       | otherwise = (rs, cs)
       where
         inDomain = case tileAt (toInteger (axisValue cx)) (toInteger (axisValue cy)) (toInteger s) of
-          Just t → any (\k → Set.member k srcSet) [key | i ← [0 .. length (cellComponents (contentOpenings (ContentSource (cellAt source emptyChanges t)))) - 1], InComponent key ← [lookupVoid conn t i]]
+          Just t → any (\(k, i) → Set.member (k, pc k t i) domainSrc) [(key, i) | i ← [0 .. length (cellComponents (contentOpenings (ContentSource (cellAt source emptyChanges t)))) - 1], InComponent key ← [lookupVoid conn t i]]
           Nothing → False
     -- the cuts a run makes: its column, its ends and, for a run of cells with a void of their own, the first and last level (a family
     -- along z keeps only those two levels meeting what lies beyond the run). The cuts of the lattice inside it are tasks of their own.
@@ -561,7 +571,7 @@ solveFinalW source conn old ov srcKeys oldRuns oldCuts changed = do
       tile ← tileAt x y z
       let content = contentAt source ov tile
           voids = case (owner, content) of
-            (OwnSource key, ContentSource _) → [i | i ← [0 .. contentVoidCount content - 1], lookupVoid conn tile i == InComponent key]
+            (OwnSource key, ContentSource _) → [i | i ← [0 .. contentVoidCount content - 1], lookupVoid conn tile i == InComponent key, Set.member (key, pc key tile i) domainSrc]
             (OwnRun _ _, ContentAir) → [0]
             (OwnRun _ _, ContentCell _) → [0 .. contentVoidCount content - 1]
             _ → []
@@ -635,15 +645,21 @@ solveFinalW source conn old ov srcKeys oldRuns oldCuts changed = do
           (_, _, z1) = gcHi c
           sky = z1 == toInteger topExclusive && any (\p → portalComponent p == i && openingArea (portalOpening p) > 0) (portalsOn TopFace (contentOpenings (gcContent c)))
           cellsOf = [(t, i) | Just t ← [tileAtLo c]]
-          part = ClassAcc (z, y, x) (Set.singleton (memberOf c i)) cellsOf 1 sky
+          part = ClassAcc (z, y, x) (Set.fromList (memberOf c i)) cellsOf 1 sky
        in Map.insertWith mergeAcc root part acc
     mergeAcc (ClassAcc k1 m1 c1 n1 s1) (ClassAcc k2 m2 c2 n2 s2) = ClassAcc (min k1 k2) (Set.union m1 m2) (c1 <> c2) (n1 + n2) (s1 || s2)
     memberOf c i =
       let (x, y, z) = gcLo c
           (_, _, z1) = gcHi c
        in case gcOwner c of
-            OwnSource key → MemberPiece key (x, y, z) i
-            OwnRun col _ → MemberRun col (fromInteger z) (fromInteger z1) i
+            OwnSource key → [MemberPiece key (x, y, z) i]
+            OwnRun col _ → MemberRun col (fromInteger z) (fromInteger z1) i : underSource c i
+    -- an edited cell over a cell of a source component of the domain is a surviving part of that component too
+    underSource c _ =
+      let (x, y, z) = gcLo c
+       in case tileAt x y z of
+            Just t → [MemberPiece key (x, y, z) j | j ← [0 .. length (cellComponents (contentOpenings (ContentSource (cellAt source emptyChanges t)))) - 1], InComponent key ← [lookupVoid conn t j], Set.member (key, pc key t j) domainSrc]
+            Nothing → []
     -- the classes in the order of their lowest cell: a unit each
     orderClass acc (root, a) = Map.insert (caKey a) (root, a) acc
     -- one class, its members coalesced: a unit for each

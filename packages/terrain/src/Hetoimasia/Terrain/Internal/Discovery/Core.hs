@@ -128,11 +128,10 @@ import Hetoimasia.Terrain.Changes (Replacement (..), narrowedCell)
 import qualified Hetoimasia.Terrain.Internal.Changes as Ch
 import Hetoimasia.Terrain.Internal.Changes (retainFinal)
 import qualified Hetoimasia.Terrain.Internal.Changes as ChR
-import Data.Set (Set)
 import Hetoimasia.Terrain.Internal.Cell (bottomLevel, topExclusive)
 import Hetoimasia.Terrain.Changes (emptyChanges)
 import Hetoimasia.Terrain.Internal.Shape (CornerMask, cornerMaskValue)
-import Hetoimasia.Terrain.Coordinate (TileCoord (..), axisFromInteger, axisValue)
+import Hetoimasia.Terrain.Coordinate (TileCoord (..), axisFromInteger, axisValue, tileCoord)
 import Hetoimasia.Terrain.Internal.Connectivity.Index
   ( BoundaryFace
   , ComponentKey
@@ -161,7 +160,6 @@ import Hetoimasia.Terrain.Internal.Discovery.Rebuild
   , foldW
   , heightGain
   , overlapArea
-  , runAt
   , solveFinalW
   , topPieces
   )
@@ -1109,7 +1107,7 @@ stageEdit work decide env hdr prov allow tile@(TileCoord ax ay az) =
           let newCell = final
               hasVoid = isAir || not (null (cellComponents (cellOpenings newCell)))
               defaultTarget = if isAir then RunNode col runKey else CellNode col z
-              restored = isAir && isNothing payload
+              restored = hasVoid && isNothing payload
               absorbed = [lo | (lo, _, RunTag ReplaceAir) ← olds, lo `notElem` newLos]
           -- A level restored to its source air is the source component's void again, in the piece that holds the cell.
           target ←
@@ -1175,6 +1173,7 @@ stageEdit work decide env hdr prov allow tile@(TileCoord ax ay az) =
             if live && hasVoid && not restored
               then (\(root, ro) → root == target && rootSize ro == 1) <$> findRoot target
               else pure False
+          if isolated && hNextClass hdr == maxBound then stopWith StopOverflow else pure ()
           if isolated
             then do
               let classNode = ClassNode (hNextClass hdr)
@@ -1357,7 +1356,7 @@ inspectHead hdr = do
     -- waits for the head to reach it
     Just (RecTodo (Todo _ 0)) → do
       delRec (KeyTodo seqNo)
-      pure (hdr {hHead = seqNo + 1}, True, EdgeResult EdgeNone [])
+      pure (hdr {hHead = seqNo + 1, hDone = hDone hdr - 1}, True, EdgeResult EdgeNone [])
     Just (RecTodo (Todo tile done)) | done >= 1 && done < edgeCount → do
       result ← inspectEdge tile (fromIntegral done)
       if done + 1 == edgeCount
@@ -1386,7 +1385,7 @@ data Retained = Retained
 -- zero.
 newRetained ∷ ArenaId → Retained
 newRetained arena =
-  Retained (Header (Authority arena (Revision 0) (Revision 0) (Revision 0)) 0 0 0 0) Map.empty
+  Retained (Header (Authority arena (Revision 0) (Revision 0) (Revision 0)) 0 0 0 0 0) Map.empty
 
 -- | The control header.
 retainedHeader ∷ Retained → Header
@@ -1557,7 +1556,8 @@ retainedFromRecords h entries = do
     todosOk m =
       let present = [s | (KeyTodo s, _) ← Map.toAscList m]
           expected = if hTail h == hHead h then [] else [hHead h .. hTail h - 1]
-       in if hTail h < hHead h || present /= expected
+          markers = fromIntegral (length [() | (KeyTodo _, RecTodo (Todo _ 0)) ← Map.toAscList m]) ∷ Word64
+       in if hTail h < hHead h || present /= expected || markers /= hDone h || hDone h > hTail h - hHead h
             then Left (MissingObligation (hHead h))
             else Right ()
 
@@ -1601,8 +1601,12 @@ componentParts key = do
       go first []
   where
     go r acc = case r of
-      Just (k@(KeyPiece key' _ _ _ _), RecPiece node) | key' == key → do
-        (root, _) ← findRoot node
+      Just (k@(KeyPiece key' pz py px _), RecPiece node) | key' == key → do
+        -- a family names the instance that holds the cell
+        named ← case tileCoord (toInteger px) (toInteger py) (toInteger pz) of
+          Right t → resolveFamily t node
+          Left _ → pure node
+        (root, _) ← findRoot named
         next' ← getOrdered True k
         go next' (if root `elem` acc then acc else acc <> [root])
       _ → pure acc
@@ -1862,8 +1866,8 @@ data Phase
     PhSolve
   | -- | Reading what the old classes of the final cells knew.
     PhKnow
-  | -- | Reading the links of the old classes the domain dissolves.
-    PhLinks
+  | -- | Reading every link of the forest: the last key read.
+    PhScanLinks !(Maybe RecordKey)
   | -- | Reading the unfinished obligations: the next sequence.
     PhTodos !Word64
   | -- | Making the candidate, a paid unit at a time.
@@ -1879,15 +1883,6 @@ instance Show (Cursor a) where
 
 instance Eq (Cursor a) where
   _ == _ = True
-
--- | A link of an old class that the domain dissolves.
-data LinkWork
-  = LinkExact !RecordKey
-  | -- | The aliases of a run: whether they are cells' voids, the column, the levels and the level read last.
-    LinkAliases !Bool !Column !Int64 !Int64 !Int64
-  | -- | The per-instance links of a family class: its identity and the key read last.
-    LinkFamily !Word64 !(Maybe RecordKey)
-  deriving stock (Eq, Show)
 
 -- | A cell whose old knowledge a preparation reads.
 data KnowTarget = KnowUnchanged !TileCoord !Int | KnowChanged !TileCoord
@@ -1908,8 +1903,7 @@ data Preparation = Preparation
   , prKnowQueue ∷ ![KnowTarget]
   , prKnown ∷ !(Map (TileCoord, Int) Bool)
   , prChangedOld ∷ !(Map TileCoord [(Int, Bool)])
-  , prLinks ∷ ![LinkWork]
-  , prDead ∷ !(Map RecordKey Record)
+  , prAllLinks ∷ !(Map RecordKey Record)
   , prTodos ∷ ![(Word64, Todo)]
   -- ^ The unfinished obligations read so far, newest first.
   , prAssemble ∷ !(Maybe (Cursor (Either Refusal Candidate)))
@@ -1925,8 +1919,9 @@ data Solved = Solved
   -- ^ The cells that change: tile, the cell it holds now, the cell it is to hold.
   , slFinalOverlay ∷ !Overlay
   , slSources ∷ ![ComponentKey]
+  , slSrcPairs ∷ !(Set.Set (ComponentKey, Maybe Word64))
   , slOldRuns ∷ ![(Column, Int64)]
-  , slDomainRuns ∷ !(Set (Column, Int64))
+  , slDomainRuns ∷ !(Map Column [(Int64, Int64)])
   , slFinal ∷ !Final
   }
   deriving stock (Eq, Show)
@@ -1978,7 +1973,7 @@ traceOf (Answers r f o) = Trace (Map.toAscList r) (Map.toAscList f) (Map.toAscLi
 beginReplacement ∷ Env → Header → [(TileCoord, Cell)] → Prepared
 beginReplacement env hdr entries = case canonical of
   Nothing → PreparedInvalid
-  Just es → PreparedProgress (Preparation hdr es (PhResolve 0) [] Map.empty Map.empty Nothing Nothing [] Map.empty Map.empty [] Map.empty [] Nothing noAnswers 0)
+  Just es → PreparedProgress (Preparation hdr es (PhResolve 0) [] Map.empty Map.empty Nothing Nothing [] Map.empty Map.empty Map.empty [] Nothing noAnswers 0)
   where
     source = envSource env
     key (TileCoord x y z) = (axisValue z, axisValue y, axisValue x)
@@ -2109,6 +2104,13 @@ advance env prep = case prPhase prep of
       Just (k@(KeyRun col lo), record) | Just (hi, v) ← runPayload record → do
         spend (ChargeWorking 1)
         continueWith prep {prOverlay = Map.insertWith Map.union col (Map.singleton lo (hi, v)) (prOverlay prep), prPhase = PhScanRuns (Just k)}
+      _ → continueWith prep {prPhase = PhScanLinks cursor}
+  PhScanLinks cursor → do
+    r ← getOrdered True (fromMaybe (KeyRun minColumn minBound) cursor)
+    case r of
+      Just (k@(KeyLink _), record) → do
+        spend (ChargeWorking 1)
+        continueWith prep {prAllLinks = Map.insert k record (prAllLinks prep), prPhase = PhScanLinks (Just k)}
       _ → continueWith prep {prPhase = PhScanMembers Nothing}
   PhScanMembers cursor → do
     r ← getOrdered True (fromMaybe (KeyTodo maxBound) cursor)
@@ -2133,7 +2135,7 @@ advance env prep = case prPhase prep of
               }
   PhKnow → case (prSolved prep, prKnowQueue prep) of
     (Nothing, _) → corrupt BadAccounting
-    (Just solved, []) → continueWith prep {prLinks = linkWork solved prep, prPhase = PhLinks}
+    (Just _, []) → continueWith prep {prPhase = PhTodos (hHead (prHeader prep))}
     (Just _, KnowUnchanged tile idx : rest) → do
       now ← cellNow tile
       found ← nodeOfM env tile now idx
@@ -2145,28 +2147,6 @@ advance env prep = case prPhase prep of
       olds ← mapM (\j → do found ← nodeOfM env tile now j; known ← maybe (pure False) nodeKnown found; pure (j, known)) [0 .. length (cellComponents (openingsOf now)) - 1]
       spend (ChargeWorking 1)
       continueWith prep {prChangedOld = Map.insert tile olds (prChangedOld prep), prKnowQueue = rest}
-  PhLinks → case prLinks prep of
-    [] → continueWith prep {prPhase = PhTodos (hHead (prHeader prep))}
-    (LinkExact k : rest) → do
-      r ← getRec k
-      spend (ChargeWorking 1)
-      continueWith prep {prLinks = rest, prDead = maybe id (Map.insert k) r (prDead prep)}
-    (LinkAliases cell col lo hi cur : rest) → do
-      let start = if cell then KeyLink (CellNode col cur) else KeyLink (RunNode col cur)
-      r ← getOrdered True start
-      spend (ChargeWorking 1)
-      case r of
-        Just (k@(KeyLink node), record)
-          | Just (c, l) ← aliasOf node
-          , c == col && l >= lo && l < hi && cell == isCellNode node →
-              continueWith prep {prLinks = LinkAliases cell col lo hi l : rest, prDead = Map.insert k record (prDead prep)}
-        _ → continueWith prep {prLinks = rest}
-    (LinkFamily ident cursor : rest) → do
-      r ← getOrdered True (fromMaybe (KeyLink (FamNode ident minBound minBound minBound)) cursor)
-      spend (ChargeWorking 1)
-      case r of
-        Just (k@(KeyLink (FamNode i _ _ _)), record) | i == ident → continueWith prep {prLinks = LinkFamily ident (Just k) : rest, prDead = Map.insert k record (prDead prep)}
-        _ → continueWith prep {prLinks = rest}
   PhTodos sq
     | sq >= hTail (prHeader prep) → continueWith prep {prPhase = PhAssemble, prTodos = reverse (prTodos prep), prAssemble = (\s → Cursor (assembleW env prep {prTodos = reverse (prTodos prep)} s)) <$> prSolved prep}
     | otherwise → do
@@ -2191,11 +2171,6 @@ advance env prep = case prPhase prep of
       KeyCut _ _ _ → True
       KeyPiece _ _ _ _ _ → True
       _ → False
-    aliasOf node = case node of
-      RunNode c l → Just (c, l)
-      CellNode c l → Just (c, l)
-      _ → Nothing
-    isCellNode node = case node of CellNode _ _ → True; _ → False
     minColumn = Column minAxis minAxis
     minAxis = either (error "axis") id (axisFromInteger (negate (2 ^ (62 ∷ Int))))
 
@@ -2207,51 +2182,74 @@ knowTargets solved =
   where
     changedSet = Set.fromList [t | (t, _, _) ← slChanged solved]
 
--- | The links the domain dissolves: its source components' roots, the classes the old membership of the domain names (and the
--- instances of the families among them) and the aliases of its runs.
-linkWork ∷ Solved → Preparation → [LinkWork]
-linkWork solved prep =
-  [LinkExact (KeyLink (SrcNode key)) | key ← slSources solved]
-    <> [LinkExact (KeyLink node) | node ← Set.toAscList classes]
-    <> [LinkFamily c Nothing | ClassNode c ← Set.toAscList classes]
-    <> concat
-      [ [LinkAliases False col lo hi (lo - 1), LinkAliases True col lo hi (lo - 1)]
-      | (col, lo) ← slOldRuns solved
-      , Just (hi, _) ← [Map.lookup col (prOverlay prep) >>= Map.lookup lo]
-      ]
-  where
-    classes = Set.fromList [node | (_, record) ← Map.toList (dissolvedMembers solved prep), Just node ← [recordClass record]]
-    recordClass r = case r of
-      RecMember _ node → Just node
-      RecPiece node → Just node
-      _ → Nothing
-
 -- | The membership records that lie in the domain: every piece and cut of its source components and every member of its runs.
 dissolvedMembers ∷ Solved → Preparation → Map RecordKey Record
 dissolvedMembers solved prep = Map.filterWithKey inDomain (prMembers prep)
   where
-    srcs = Set.fromList (slSources solved)
+    pairs = slSrcPairs solved
     runRanges = Map.fromListWith (<>) [(col, [(lo, hi)]) | (col, lo) ← slOldRuns solved, Just (hi, _) ← [Map.lookup col (prOverlay prep) >>= Map.lookup lo]]
-    inDomain k _ = case k of
-      KeyCut key _ _ → Set.member key srcs
-      KeyPiece key _ _ _ _ → Set.member key srcs
+    inDomain k record = case k of
+      KeyPiece key _ _ _ _ → case record of
+        RecPiece node → Set.member (key, Just (classRoot (prAllLinks prep) node)) pairs
+        _ → False
       KeyMember col _ lo → any (\(a, b) → lo >= a && lo < b) (Map.findWithDefault [] col runRanges)
+      -- the grid of a component is dissolved with its last piece: while a piece outside the domain survives, its cuts stay
+      KeyCut key _ _ → Set.member key fully
       _ → False
+    pieceKeys = Map.fromListWith (<>) [(key, [classRoot (prAllLinks prep) node]) | (KeyPiece key _ _ _ _, RecPiece node) ← Map.toList (prMembers prep)]
+    fully = Set.fromList [key | (key, cs) ← Map.toList pieceKeys, all (\c → Set.member (key, Just c) pairs) cs]
+
+-- | The class a node belongs to as far as the forest has merged rebuilt classes: the identity of the root of its chain while the chain
+-- stays in rebuilt classes, the label itself otherwise (a class joined to a run or a source component keeps its own space).
+classRoot ∷ Map RecordKey Record → Node → Word64
+classRoot links start = case go (maxLinkChain + 1) start of
+  ClassNode c → c
+  FamNode c _ _ _ → c
+  _ → labelOf start
+  where
+    labelOf (ClassNode c) = c
+    labelOf (FamNode c _ _ _) = c
+    labelOf _ = 0
+    go ∷ Int → Node → Node
+    go n node
+      | n <= 0 = node
+      | otherwise = case Map.lookup (KeyLink node) links of
+          Just (RecChild q) → go (n - 1) q
+          _ → node
+
+-- | The class of the piece of a rebuilt source component's grid that holds void @i@ of a cell, from the scanned membership.
+pieceClassOf ∷ Map RecordKey Record → Map RecordKey Record → ComponentKey → TileCoord → Int → Maybe Word64
+pieceClassOf links members key (TileCoord x y z) i = do
+  cx ← cutOf 0 (axisValue x)
+  cy ← cutOf 1 (axisValue y)
+  cz ← cutOf 2 (axisValue z)
+  case Map.lookup (KeyPiece key cz cy cx i) members of
+    Just (RecPiece node) → Just (classRoot links node)
+    -- a cell of the component that has no piece (a source cell an edit restored) is in the class the component's root was joined to
+    _ → case Map.lookup (KeyLink (SrcNode key)) links of
+      Just (RecChild q@(ClassNode _)) → Just (classRoot links q)
+      _ → Nothing
+  where
+    cutOf a v = case Map.lookupLE (KeyCut key a v) members of
+      Just (KeyCut k a' c, RecCut) | k == key && a' == a → Just c
+      _ → Nothing
 
 -- | The pure work of a preparation, as paid work: the domain in the old geometry, the final overlay and the final partition.
 solveW ∷ Env → Preparation → Steps Solved
 solveW env prep = do
   _ ← foldW (const 1) (\_ _ → ()) () changed
-  domain ← findDomainW source conn oldOverlay finalOverlay tiles
-  let srcKeys = [k | CoarseSource k ← Set.toAscList domain]
+  domain ← findDomainW pieceClass source conn oldOverlay finalOverlay tiles
+  let pairs = Set.fromList [(k, c) | CoarseSource k c ← Set.toAscList domain]
+      srcKeys = Set.toAscList (Set.map fst pairs)
       oldRuns = [(c, l) | CoarseRun c l ← Set.toAscList domain]
       oldCuts = Map.fromListWith (<>) [(key, [(a, toInteger c)]) | (KeyCut key a c, _) ← Map.toList (prMembers prep), Set.member key (Set.fromList srcKeys)]
-  final ← solveFinalW source conn oldOverlay finalOverlay srcKeys oldRuns oldCuts tiles
+  final ← solveFinalW pieceClass source conn oldOverlay finalOverlay pairs oldRuns oldCuts tiles
   pure
     Solved
       { slChanged = changed
       , slFinalOverlay = finalOverlay
       , slSources = srcKeys
+      , slSrcPairs = pairs
       , slOldRuns = oldRuns
       , slDomainRuns = fDomainRuns final
       , slFinal = final
@@ -2263,6 +2261,7 @@ solveW env prep = do
     tiles = [t | (t, _, _) ← changed]
     oldOverlay = prOverlay prep
     finalOverlay = foldl' (\ov (t, _, new) → overlayAssign source ov t new) oldOverlay changed
+    pieceClass = pieceClassOf (prAllLinks prep) (prMembers prep)
 
 -- | Give one level the final cell, by the retention rule, splitting and coalescing the runs it sits in.
 overlayAssign ∷ Source → Overlay → TileCoord → Cell → Overlay
@@ -2296,7 +2295,7 @@ assembleW env prep solved = do
       nClasses = length classes
       source = envSource env
       fOverlay = slFinalOverlay solved
-  case (if hNextClass hdr > maxBound - fromIntegral nClasses - 1 then Nothing else Just (max 1 (hNextClass hdr + fromIntegral nClasses))) of
+  case (if hNextClass hdr > maxBound - fromIntegral nClasses then Nothing else Just (max 1 (hNextClass hdr + fromIntegral nClasses))) of
     Nothing → pure (Left AuthorityOverflow)
     Just ident' → do
       let finalOpenings t = contentOpenings (contentAt source fOverlay t)
@@ -2336,13 +2335,16 @@ assembleW env prep solved = do
                  , Map.lookup lo (Map.findWithDefault Map.empty col (prOverlay prep)) /= Just (hi, v)
                  ]
           dissolved = dissolvedMembers solved prep
-          deadUnits = [(k, Nothing) | k ← Map.keys dissolved] <> [(k, Nothing) | k ← Map.keys (prDead prep)]
+          deadUnits = [(k, Nothing) | k ← Map.keys dissolved]
           cutUnits = [(KeyCut key (fromIntegral a) (fromInteger c), Just RecCut) | (key, cs) ← Map.toList (fCuts (slFinal solved)), (a, c) ← cs]
           classUnits = zip3 [0 ∷ Int ..] classes known
+          settledSource t cell = case cellComponents (maybe airOpenings keyOpenings (cellShapeKey cell)) of
+            [] → True
+            comps → or [Set.member (key, pieceClassOf (prAllLinks prep) (prMembers prep) key t j) (slSrcPairs solved) | j ← [0 .. length comps - 1], InComponent key ← [lookupVoid (envConn env) t j]]
           consumed (_, Todo _ d) | d == 0 = True
           consumed (_, Todo t _) = case contentAt source fOverlay t of
-            ContentSource _ → True
-            _ → case t of TileCoord x y z → maybe False (\(lo, _, _) → Set.member (Column x y, lo) (slDomainRuns solved)) (runAt fOverlay (Column x y) (axisValue z))
+            ContentSource cell → settledSource t cell
+            _ → case t of TileCoord x y z → any (\(lo, hi) → axisValue z >= lo && axisValue z < hi) (Map.findWithDefault [] (Column x y) (slDomainRuns solved))
           todos = prTodos prep
           todoMap = Map.fromList todos
           leading = length (takeWhile consumed todos)
@@ -2350,13 +2352,35 @@ assembleW env prep solved = do
             [(KeyTodo sq, Nothing) | (sq, _) ← take leading todos]
               <> [(KeyTodo sq, Just (RecTodo (Todo t 0))) | td@(sq, Todo t _) ← drop leading todos, consumed td]
           put m (k, v) = Map.insert k v m
-      w1 ← foldW (const 1) put Map.empty (runUnits <> deadUnits <> cutUnits <> todoUnits)
+      -- the links of every node whose chain ends in a space the domain dissolves: its source components' roots, the runs it holds, the
+      -- classes its membership named (and their family instances)
+      let srcRoots = Set.fromList [k | (k, Nothing) ← Set.toList (slSrcPairs solved)]
+          classIds = Set.fromList [classRoot (prAllLinks prep) n | n ← [n' | RecMember _ n' ← Map.elems dissolved] <> [n' | RecPiece n' ← Map.elems dissolved]]
+          runRanges = Map.fromListWith (<>) [(col, [(lo, hi)]) | (col, lo) ← slOldRuns solved, Just (hi, _) ← [Map.lookup col (prOverlay prep) >>= Map.lookup lo]]
+          inRun col lo = any (\(a, b) → lo >= a && lo < b) (Map.findWithDefault [] col runRanges)
+          deadRoot node = case node of
+            SrcNode k → Set.member k srcRoots
+            RunNode col lo → inRun col lo
+            CellNode col lo → inRun col lo
+            ClassNode c → Set.member c classIds
+            FamNode c _ _ _ → Set.member c classIds
+          isDead node = go (maxLinkChain + 1) node
+            where
+              go n x
+                | deadRoot x = True
+                | n <= 0 = False
+                | otherwise = case Map.lookup (KeyLink x) (prAllLinks prep) of
+                    Just (RecChild q) → go (n - 1) q
+                    _ → False
+          deadLinks = foldW (const 1) (\acc (k, _) → case k of KeyLink node | isDead node → (k, Nothing) : acc; _ → acc) [] (Map.toAscList (prAllLinks prep))
+      deadList ← deadLinks
+      w1 ← foldW (const 1) put Map.empty (runUnits <> deadUnits <> deadList <> cutUnits <> todoUnits)
       w2 ← foldW (const 1) (\m unit → classWrite m unit) w1 (concat [ClassLinkUnit (classNode k) fc kn : [ClassMemberUnit (classNode k) member | member ← fcMembers fc] | (k, fc, (kn, _)) ← classUnits])
       -- the writes that change something, and what they add to the retained bytes
       let oldRecord k = case k of
             KeyRun col lo → Map.lookup col (prOverlay prep) >>= Map.lookup lo >>= \(hi, v) → Just (runRecord hi v)
             KeyTodo sq → RecTodo <$> Map.lookup sq todoMap
-            KeyLink _ → Map.lookup k (prDead prep)
+            KeyLink _ → Map.lookup k (prAllLinks prep)
             _ → Map.lookup k (prMembers prep)
       (writes, added, removed) ← foldW (const 1) (\(ws, a, r) (k, v) → if oldRecord k == v then (ws, a, r) else ((k, v) : ws, a + maybe 0 (entryBytes k) v, r + maybe 0 (entryBytes k) (oldRecord k))) ([], 0, 0) (Map.toAscList w2)
       let grown = added - removed
@@ -2365,12 +2389,15 @@ assembleW env prep solved = do
         Right authority
           | headerBytes + hBytes hdr + grown > limitRetainedBytes limits → pure (Left (CapacityBlocked CapacityRetainedBytes (headerBytes + hBytes hdr + grown) (limitRetainedBytes limits)))
           | otherwise → do
-              let next' = hdr {hAuthority = authority, hHead = hHead hdr + fromIntegral leading, hBytes = hBytes hdr + grown, hNextClass = ident'}
+              let existingLeading = length [() | (_, Todo _ 0) ← take leading todos]
+                  newMarkers = length [() | td@(_, Todo _ d) ← drop leading todos, d /= 0, consumed td]
+                  done' = hDone hdr - fromIntegral existingLeading + fromIntegral newMarkers
+                  next' = hdr {hAuthority = authority, hHead = hHead hdr + fromIntegral leading, hBytes = hBytes hdr + grown, hNextClass = ident', hDone = done'}
                   report =
                     Report
                       { reportUpdates = nClasses
                       , reportJoins = 0
-                      , reportRetired = length (filter consumed todos)
+                      , reportRetired = length [() | td@(_, Todo _ d) ← todos, d /= 0, consumed td]
                       , reportReads = prReads prep
                       , reportAttemptedReads = prReads prep
                       , reportWrites = length writes

@@ -158,6 +158,9 @@ data Header = Header
   , hHead ∷ !Word64
   , hTail ∷ !Word64
   , hBytes ∷ !Int
+  , hDone ∷ !Word64
+  -- ^ The obligations between the head and the tail that a replacement consumed (markers the head has not reached yet): sequences
+  -- that were issued and whose work is finished, which are not unfinished work.
   , hNextClass ∷ !Word64
   -- ^ The next class identity a replacement may allocate: zero while no replacement has been staged, which is how an
   -- operation knows its history holds no rebuilt class and reads no membership record.
@@ -166,7 +169,7 @@ data Header = Header
 
 -- | The unfinished obligations.
 pendingObligations ∷ Header → Word64
-pendingObligations h = hTail h - hHead h
+pendingObligations h = hTail h - hHead h - hDone h
 
 -- | The answer to a record request: the record, a confirmed absence, or a
 -- record the provider has not supplied. A missing record is never read as
