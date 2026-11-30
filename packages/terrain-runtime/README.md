@@ -288,10 +288,10 @@ version committed between two windows starts the read over from its first read. 
 source's top included, so neither the source nor "a change only removes" bounds the column. Its reads grow with the runs and the
 source's occupied cells it meets, never with the width of an empty gap. A read keeps at most what its levels can hold, a run for each
 (replacement runs are disjoint and adjacent runs may differ in value, so values can alternate at every level): it never cuts an answer
-short, and keeping more is a defect. A gather holds the runs it has read as the 24 bytes a kept run is charged (two ends and a payload word), in chunks of packed bytes (at most 64 runs of one column each, whatever the batch sizes), never as boxed runs, and a consumer reads them by folds that each decode afresh, so none holds a list of them; the delivered result is the receiving request's own staging, and the pin credit covers the gather while it reads. Its window pins only what the reader's pin credit (112 pages)
+short, and keeping more is a defect. A gather holds the runs it has read as the 24 bytes a kept run is charged (two ends and a payload word), in chunks of packed bytes (at most 64 runs of one column each, whatever the batch sizes), never as boxed runs, and a consumer reads them by folds that each decode afresh, so none holds a list of them. The credit is held until the delivery ends, so it covers the gather while it reads and the runs with the overlay built from them while they are delivered. A load's gather keeps no runs, only the overlay it builds as it reads (forced after every batch, in the job's scratch), and pins the credit less its step in flight (102 pages). Its window pins only what the reader's pin credit (112 pages)
 leaves beside those runs, so the two never pass the one credit, and construction refuses query limits
 whose widest read would leave fewer than the 43 pages one read step needs (at most two landings, each a root-to-leaf path and the path of the neighbouring subtree on each side, the root shared; `ConfigQueryKeep`:
-a surface's window keeps one run more than its levels, the nearest run below it: `limitRangeLevels` at most 11,286, which keeps 295,864 bytes (24 a run, 48 a column, 48 a chunk and one more chunk for the column, and the 16,384 at most of the chunk being packed) and leaves the 43 pages; the default 8,192 keeps 219,304 bytes and leaves 260,952). A staged removal's overlay is one of the four parts of its
+a surface's window keeps one run more than its levels, the nearest run below it: `limitRangeLevels` at most 9,844, which keeps 284,728 bytes while it reads (24 a run, 48 a column, 48 a chunk and one more chunk for the column, and the 40,960 of the step in flight) and leaves 45 pages, and holds 480,224 of the credit's 480,256 through its delivery (the packed runs and the overlay built from them, and the run a fold decodes); the default 8,192 keeps 243,880 bytes (55 pages) and holds 399,728 through delivery). A staged removal's overlay is one of the four parts of its
 576-byte staging reservation (the decoded segment 128, its rebuilt copy 68, the overlay 216, the
 settlement's record 160), which construction checks against the constant (`ConfigRemovalStaging`).
 
@@ -940,9 +940,9 @@ encoders, never typed here). One key length per tree, except links; the kinds of
 | --- | --- | --- | --- |
 | runs | run | 24 | `0x80` |
 | links | source node | 52 | `0x00` |
-| links | run node | 25 | `0x01` |
-| links | cell node | 25 | `0x02` |
-| links | born node | 52 (padded to a source node's width, so link keys have two lengths) | `0x03` |
+| links | run node | 52 (padded with zeros) | `0x01` |
+| links | cell node | 52 (padded with zeros) | `0x02` |
+| links | born node | 52 | `0x03` |
 | todo | sequence | 8 | the number's own first byte |
 | free | extent | 8 | the number's own first byte |
 | retire | entry (version) | 9 | `0x00` |
@@ -1030,7 +1030,7 @@ every allowance below 36 GiB can never reach it. One update costs at most
 `2 * 8 + 1 = 17` new pages at that height (a copy of the path, a split at every level
 and a new root). The bounds of a window and of a plan (`workOneWindowPages`, `removalWindowPages`, `maxRetireInternals`,
 `looseGrowthUnit`) count a deletion's pages as rewrite-only: they assume a deletion never splits a node. That holds for
-this format's key sizes: every tree has ONE key length, except the links tree (52 and 25 bytes). The retirement tree HAD two, 8 bytes
+this format's key sizes: every tree has ONE key length (the links tree's keys are all 52 bytes: a run, cell or born node key is padded with zeros to a source node's width, so a repack installs a separator of the length it replaces). The retirement tree HAD two, 8 bytes
 for an entry and 9 for a retired page, until round 19 (a parent of 18 entries and 167 page children filled 4,052 of 4,052 bytes, and a
 deletion split it); its keys are now all 9 bytes, tagged by kind (the key table above), so a parent cannot sit
 within a separator difference of full. A tripwire test per tree (`Rebalance`, every tree including both kinds of the retirement
