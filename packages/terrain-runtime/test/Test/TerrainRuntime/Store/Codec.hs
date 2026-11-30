@@ -146,7 +146,7 @@ spec = describe "the private page codec against independent bytes" $ do
           d = deltaFor (hStore h0) True False 1 ws
       Right (Planned plan) ← pure (fillPlan h0 d Ordinary)
       let srcBytes = BS.concat [BS.singleton 0, bias 1, bias 2, bias 3, BS.pack [1], bias (-7), BS.replicate 9 0, BS.pack [1], bias 10]
-          runNode = BS.concat [BS.singleton 1, bias 3, bias (-4), bias 5]
+          runNode = BS.concat [BS.singleton 1, bias 3, bias (-4), bias 5, BS.replicate 27 0]
           linkLeaf = leafPayload (sort [(srcBytes, BS.concat [BS.singleton 0, be64' 5, BS.singleton 1]), (runNode, BS.cons 1 srcBytes)])
           todoLeaf = leafPayload [(be64' 77, BS.concat [bias 1, bias 2, bias 3, BS.singleton 4])]
           expected =
@@ -167,14 +167,14 @@ spec = describe "the private page codec against independent bytes" $ do
         map snd (sort [(encodeKey k, k) | k ← ks]) `shouldBe` sort ks
   describe "boundary-sized valid encodings" $ do
     it "fills a page to exactly its payload and refuses one byte more" $ do
-      let entry k = (BS.concat [BS.singleton 1, bias 0, bias 0, bias (fromIntegral k)], BS.concat [BS.singleton 0, be64' 1, BS.singleton 0])
+      let entry k = (BS.concat [BS.singleton 1, bias 0, bias 0, bias (fromIntegral k), BS.replicate 27 0], BS.concat [BS.singleton 0, be64' 1, BS.singleton 0])
           mk n = [entry (i ∷ Int) | i ← [1 .. n]]
           fits n = encodePage ident0 (Page TreeLinks 0 (PageNo 0) (Leaf (mk n)))
-          perEntry = 2 + 25 + 10
-      -- 108 entries of 37 bytes take 3,996 of the 4,052 payload bytes; one longer entry fills the rest
+          perEntry = 2 + 52 + 10
+      -- 62 entries of 64 bytes take 3,968 of the 4,052 payload bytes; one longer entry fills the rest
       let n = 4052 `div` perEntry - 1
       either (const False) (const True) (fits n) `shouldBe` True
-      let full = mk n ++ [(BS.concat [BS.singleton 1, bias 0, bias 0, bias 99999], BS.replicate (4052 - n * perEntry - 2 - 25) 0xAB)]
+      let full = mk n ++ [(BS.concat [BS.singleton 1, bias 0, bias 0, bias 99999, BS.replicate 27 0], BS.replicate (4052 - n * perEntry - 2 - 52) 0xAB)]
       bodyBytes (Leaf full) `shouldBe` 4052
       either (const False) (const True) (encodePage ident0 (Page TreeLinks 0 (PageNo 0) (Leaf (sortOn' full)))) `shouldBe` True
       encodePage ident0 (Page TreeLinks 0 (PageNo 0) (Leaf (full ++ [(BS.pack [9], BS.empty)]))) `shouldBe` Left (EntryTooLarge 4055)
@@ -374,7 +374,7 @@ spec = describe "the private page codec against independent bytes" $ do
           sepL = runKeyBytes 1000
           sepR = runKeyBytes 5000
           -- a runs parent whose child is a leaf of the links tree
-          linksLeaf = buildPage 1 7 6 1 1 0 1 (leafPayload [(BS.concat [BS.singleton 1, bias 0, bias 0, bias 1000], BS.concat [BS.singleton 0, be64' 1, BS.singleton 0])])
+          linksLeaf = buildPage 1 7 6 1 1 0 1 (leafPayload [(BS.concat [BS.singleton 1, bias 0, bias 0, bias 1000, BS.replicate 27 0], BS.concat [BS.singleton 0, be64' 1, BS.singleton 0])])
           wOther = add (add (uncheckedWindow ident0 0) 5 (inner 5 [(sepL, (6, linksLeaf))])) 6 linksLeaf
       case runM (lookupKey TreeRuns (Just (Disk (PageNo 5))) sepL) (newEdit 0 wOther) of
         Left (Bad KindMismatch (PageNo 6)) → pure ()
@@ -564,7 +564,7 @@ spec = describe "the private page codec against independent bytes" $ do
           decodeValue emptyPalette (runKey 3 (-4) 0) (encodeValue emptyPalette (RecMaskRun hi (mask m))) `shouldBe` Just (RecMaskRun hi (mask m))
       encodeValue emptyPalette (RecRun 7) `shouldBe` airV 7
     it "round-trips the void of a narrowed cell, as a key and as a child, in the documented bytes" $ do
-      encodeKey (KeyLink (CellNode col 5)) `shouldBe` BS.concat [BS.singleton 2, bias 3, bias (-4), bias 5]
+      encodeKey (KeyLink (CellNode col 5)) `shouldBe` BS.concat [BS.singleton 2, bias 3, bias (-4), bias 5, BS.replicate 27 0]
       decodeKey TreeLinks (encodeKey (KeyLink (CellNode col 5))) `shouldBe` Just (KeyLink (CellNode col 5))
       decodeValue emptyPalette (KeyLink (RunNode col 0)) (encodeValue emptyPalette (RecChild (CellNode col 0))) `shouldBe` Just (RecChild (CellNode col 0))
       decodeValue emptyPalette (KeyLink (CellNode col 0)) (encodeValue emptyPalette (RecChild (CellNode col 0))) `shouldBe` Nothing

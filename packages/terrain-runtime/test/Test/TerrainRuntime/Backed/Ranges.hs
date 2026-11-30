@@ -41,6 +41,27 @@ firstRead = [(4611686018427387903, 4611686018427387904)]
 
 spec ∷ Spec
 spec = describe "What a request keeps of a column" $ do
+  it "holds the pin credit of a read through the delivery of its runs and gives it back when the delivery ends" $ do
+    atDelivery <- newTVarIO []
+    svcRef <- newTVarIO Nothing
+    let probe = Probe $ \case
+          -- the owner is about to deliver a request's runs: the read's pin is released, its credit is not
+          PointGathered _ → readTVarIO svcRef >>= mapM_ (\svc → atomically (inspectEditBankSTM svc) >>= \l → atomically (modifyTVar' atDelivery (A.lgCachePinned l :)))
+          _ → pure ()
+    withServiceUsing defaultConfig alwaysAdmitting probe $ \svc → do
+      atomically (writeTVar svcRef (Just svc))
+      (_, lease) ← openMain svc "main"
+      mapM_ (\z → removeCell' svc lease (tile 5 5 z)) [-100, -98 .. 18]
+      atomically (writeTVar atDelivery [])
+      baseline ← A.lgCachePinned <$> atomically (inspectEditBankSTM svc)
+      _ ← bounded (readCell svc lease (tile 5 5 (-99)))
+      held ← readTVarIO atDelivery
+      held `shouldSatisfy` (\xs → not (null xs))
+      -- the read's credit is held at the delivery: what the cache holds pinned is above what it held before the read (released before the delivery, it would equal it)
+      held `shouldSatisfy` all (> baseline)
+      -- and none is held once the delivery has ended
+      -- (the credit is released as the delivery returns, a moment after the answer is staged: waited for, not slept for)
+      waitFor (inspectEditBankSTM svc >>= \l → check (A.lgCachePinned l == baseline))
   it "keeps at most one run for a cell, at most three for a removal, and a staged removal's overlay within its part, in a column of sixty runs" $ do
     gathered ← newTVarIO Map.empty
     windows ← newTVarIO []

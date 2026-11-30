@@ -55,6 +55,7 @@ module Hetoimasia.Terrain.Runtime.Backed.Gather
   , gatherPin
   , gatherFetching
   , gatherPinLimit
+  , loadPinLimit
   , lostTicket
   , supplied
   ) where
@@ -73,7 +74,7 @@ import qualified Data.ByteString.Short as SBS
 import Data.Word (Word64)
 import qualified Data.Text as Text
 import Hetoimasia.Terrain.Cell (Cell (..), Column, mkZRange)
-import Hetoimasia.Terrain.Changes (Changes, addChangeRuns, emptyChanges, gatheredChunkRuns)
+import Hetoimasia.Terrain.Changes (Changes, addChangeRuns, emptyChanges, gatheredChunkRuns, gatheredStepBytes)
 import Hetoimasia.Terrain.Discovery (RecordKey (..), RunBody (..), RunValue (..), bodyRetained, recordRun)
 import Hetoimasia.Terrain.Palette (Palette, mkPackedBits, packCell, packedBits, unpackCell)
 import Hetoimasia.Terrain.Shape (cornerMaskValue, mkCornerMask)
@@ -126,6 +127,10 @@ type GatherRun = (Column, Int64, Int64, RunBody)
 -- | The pages one reader may pin: its window never holds more.
 gatherPinLimit ∷ Int
 gatherPinLimit = fromIntegral (readerPinnedCacheBytes `div` fromIntegral windowPageBytes)
+
+-- | The pages a load's gather may pin: the reader's credit less the step in flight ('gatheredStepBytes').
+loadPinLimit ∷ Int
+loadPinLimit = fromIntegral ((readerPinnedCacheBytes - gatheredStepBytes) `div` fromIntegral windowPageBytes)
 
 -- | A reader's pinned continuation.
 data Gather = Gather
@@ -242,9 +247,9 @@ startGatherFloored ∷ Int → Int → Store → [(Column, Int64, Int64)] → Ei
 startGatherFloored = startGatherWhere True
 
 -- | A gather for a load: it keeps no runs, only the overlay they make, built as each batch is read, so it holds what the load's scratch is reserved for (the
--- tagged-run figures of the overlay) and nothing else. It pins the reader's whole credit and has no cap.
+-- tagged-run figures of the overlay) and nothing else. It pins the reader's credit less the step in flight ('loadPinLimit') and has no cap.
 startGatherChanges ∷ Store → [(Column, Int64, Int64)] → Either GatherRefusal (Store, Gather)
-startGatherChanges store columns = (\(s, g) → (s, g {gChanges = Just emptyChanges})) <$> startGatherWhere False gatherPinLimit maxBound store columns
+startGatherChanges store columns = (\(s, g) → (s, g {gChanges = Just emptyChanges})) <$> startGatherWhere False loadPinLimit maxBound store columns
 
 startGatherWhere ∷ Bool → Int → Int → Store → [(Column, Int64, Int64)] → Either GatherRefusal (Store, Gather)
 startGatherWhere floored pin cap store columns = case acquireReader store of
@@ -330,7 +335,8 @@ stepGather io closing store g = case gFetch g of
                       -- the batch goes to the sink the gather has: packed chunks, or the overlay a load builds (a run that only names a void changes no cell)
                       runsKept = case gChanges g of
                         Nothing → (\kept → (kept, Nothing)) <$> keepRuns (windowPalette (gWindow g)) mine (gRuns g)
-                        Just changes → Just (gRuns g, Just (addChangeRuns changes [(col, range, run) | (col, lo, hi, body) ← mine, Just run ← [bodyRetained body], let range = either (error . show) id (mkZRange (toInteger lo) (toInteger hi))]))
+                        -- the overlay is evaluated here, so the batch and the previous overlay are not held behind a suspended update
+                        Just changes → let !updated = addChangeRuns changes [(col, range, run) | (col, lo, hi, body) ← mine, Just run ← [bodyRetained body], let range = either (error . show) id (mkZRange (toInteger lo) (toInteger hi))] in Just (gRuns g, Just updated)
                       g' = g {gRuns = maybe (gRuns g) fst runsKept, gChanges = maybe (gChanges g) (\(_, c) → c) runsKept, gKept = gKept g + length mine, gStrikes = 0, gPeak = max (gPeak g) (windowSize (gWindow g))}
                    in pure $
                         -- WHAT IS KEPT NEVER PASSES THE CAP, at any step: the cap is what the ranges can hold
@@ -479,21 +485,24 @@ keepRuns palette runs kept = foldl' (\acc (col, group) → acc >>= \k → append
       (c, g) : rest | c == col → (c, (lo, hi, body) : g) : rest
       _ → (col, [(lo, hi, body)]) : groups) []
     appendColumn col group acc = do
-      triples ← traverse (\(lo, hi, body) → runWords palette lo hi body) group
-      let (head', older) = case acc of
+      let (head', (kept', rest')) = case acc of
             (c, chunk : chunks) : rest | c == col → (Just chunk, (chunks, rest))
             (c, []) : rest | c == col → (Nothing, ([], rest))
             _ → (Nothing, ([], acc))
           room = maybe 0 (\chunk → chunkRuns - SBS.length chunk `div` 24) head'
-          (fill, later) = splitAt room triples
-          !filled = case head' of
-            Just chunk | not (null fill) → chunk <> packTriples fill
-            Just chunk → chunk
-            Nothing → SBS.empty
-          fresh = [packTriples t | t ← chunksOf chunkRuns later]
-          (kept', rest') = older
-          opened = foldl' (\cs !c → c : cs) (if SBS.null filled then kept' else filled : kept') fresh
+          (fillRuns, later) = splitAt room group
+      -- one bounded group at a time: at most 'chunkRuns' runs are ever turned into words at once, and each chunk is evaluated before the next is begun
+      filled ← case head' of
+        Just chunk | not (null fillRuns) → (\packed → let !joined = chunk <> packed in joined) <$> packGroup fillRuns
+        Just chunk → Just chunk
+        Nothing → Just SBS.empty
+      fresh ← traverse packGroup (chunksOf chunkRuns later)
+      let !opened = foldl' (\cs !c → c : cs) (if SBS.null filled then kept' else filled : kept') fresh
       Just ((col, opened) : rest')
+    packGroup g = do
+      triples ← traverse (\(lo, hi, body) → runWords palette lo hi body) g
+      let !chunk = packTriples triples
+      Just chunk
     chunksOf n xs = case splitAt n xs of
       ([], _) → []
       (now, rest) → now : chunksOf n rest

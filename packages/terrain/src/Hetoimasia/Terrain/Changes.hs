@@ -70,6 +70,8 @@ module Hetoimasia.Terrain.Changes
   , addChangeRuns
   , gatheredChunkRuns
   , gatheredOverheadBytes
+  , gatheredStepBytes
+  , gatheredFoldBytes
 
     -- * Removal
   , ChangeLimits (..)
@@ -190,12 +192,23 @@ changeColumnBytes = 48
 gatheredChunkRuns ∷ Int
 gatheredChunkRuns = 64
 
--- | What a gather holds beyond the 'replacementRunBytes' of each run and the 'changeColumnBytes' of each column it keeps (one rule, for the pin credit of a
--- read and the scratch of a load): each chunk, its cell in the column's list and its array's header (48 bytes), at most @ceiling (runs / 'gatheredChunkRuns')@
--- of them and one more for each column, and the one chunk being packed at a time, at most 16,384 bytes (up to 64 runs as triples, 104 bytes each, the
--- builder's buffer, and the chunk's bytes strict and short, and the chunk it is appended to). An accounting figure, not a heap measurement.
+-- | What one step of a gather holds in flight beside what it keeps (one rule, for a read's pin credit and a load's): the batch the read decoded, at most 256 runs
+-- as list cells and four-tuples with two boxed ends (96 bytes each: 24,576), one group of at most 'gatheredChunkRuns' runs as triples while it is packed or
+-- added to an overlay (104 bytes each: 6,656), and the builder's buffer (4,096) with the chunk's bytes strict, short and appended (3 × 1,536): 39,936 bytes, kept
+-- at 40,960. It is live from the step's read to its end and held by nothing after. An accounting figure, not a heap measurement.
+gatheredStepBytes ∷ Integral a ⇒ a
+gatheredStepBytes = 40960
+
+-- | What a consumer of delivered runs holds beside them while it folds over them: one decoded run (a list cell, a four-tuple and two boxed ends, 96 bytes)
+-- and the one air run a surface read adds above its window (32). An accounting figure, not a heap measurement.
+gatheredFoldBytes ∷ Integral a ⇒ a
+gatheredFoldBytes = 128
+
+-- | What a gather that keeps its runs packed holds beyond the 'replacementRunBytes' of each run and the 'changeColumnBytes' of each column it keeps: each
+-- chunk, its cell in the column's list and its array's header (48 bytes), at most @ceiling (runs / 'gatheredChunkRuns')@ of them and one more for each column,
+-- and the step in flight ('gatheredStepBytes'). An accounting figure, not a heap measurement.
 gatheredOverheadBytes ∷ Integral a ⇒ a → a → a
-gatheredOverheadBytes runs columns = (ceilDiv (max 0 runs) (fromIntegral gatheredChunkRuns) + max 0 columns) * 48 + 16384
+gatheredOverheadBytes runs columns = (ceilDiv (max 0 runs) (fromIntegral gatheredChunkRuns) + max 0 columns) * 48 + gatheredStepBytes
   where
     ceilDiv a d = (a + d - 1) `div` d
 

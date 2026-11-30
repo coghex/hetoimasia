@@ -82,7 +82,7 @@ module Hetoimasia.Terrain.Runtime.Internal.Backed
 
 import Control.Concurrent.STM
 import Control.Exception (Exception, evaluate, finally, uninterruptibleMask_)
-import Control.Monad (foldM, forM_, void, when)
+import Control.Monad (foldM, forM_, unless, void, when)
 import Data.Int (Int64)
 import Data.List (sortOn)
 import qualified Data.Map.Strict as Map
@@ -92,7 +92,7 @@ import Data.Maybe (isJust)
 import qualified Data.Text as Text
 import Data.Word (Word64)
 import Hetoimasia.Terrain.Cell (Column (..))
-import Hetoimasia.Terrain.Changes (ChangeLimits (..), Changes, changeColumnBytes, gatheredOverheadBytes, replacementRunBytes)
+import Hetoimasia.Terrain.Changes (ChangeLimits (..), Changes, changeColumnBytes, gatheredFoldBytes, gatheredOverheadBytes, gatheredStepBytes, replacementRunBytes)
 import qualified Hetoimasia.Terrain.Query as Q
 import Hetoimasia.Terrain.Segment (decodedCellBytes, maxSegmentLevels, maxSegmentPayloadBytes)
 import qualified Hetoimasia.Terrain.Connectivity as C
@@ -670,7 +670,7 @@ startGatherFor svc key aid what = do
 -- whole credit.
 keptPinLimit ∷ Int → Int → Int
 keptPinLimit cap columns
-  | cap == maxBound = gatherPinLimit
+  | cap == maxBound = loadPinLimit
   | otherwise = (fromIntegral A.readerPinnedCacheBytes - keptRunsBytes cap columns) `div` windowPageBytes
 
 -- | The bytes @cap@ runs of @columns@ columns hold, at most, as a gather keeps them (one rule, for the pin limit and the query limits alike): the 24 bytes of
@@ -682,17 +682,28 @@ keptRunsBytes cap columns = fromInteger (keptRunsBytesI (toInteger cap) (toInteg
 keptRunsBytesI ∷ Integer → Integer → Integer
 keptRunsBytesI cap columns = cap * toInteger replacementRunBytes + columns * toInteger changeColumnBytes + gatheredOverheadBytes cap columns
 
--- | The query limits leave every read kind the pages one read step needs beside what it keeps: the
+-- | What the runs hold from the last step's end to the end of their delivery: the packed runs and the overlay built from them, both at the tagged-run figures
+-- (the chunks beside the packed runs, no step in flight) and the run a fold decodes beside them. The credit is held through the delivery, so this is what it must cover.
+deliveryBytesI ∷ Integer → Integer → Integer
+deliveryBytesI cap columns =
+  cap * toInteger replacementRunBytes + columns * toInteger changeColumnBytes + gatheredOverheadBytes cap columns - gatheredStepBytes
+    + cap * toInteger replacementRunBytes + columns * toInteger changeColumnBytes
+    + gatheredFoldBytes
+
+-- | The query limits leave every read kind the pages one read step needs beside what it keeps, and what it holds through its delivery fits the credit: the
 -- worst kind (a column query, or a surface's window, over the range limit: 'rangeKeep' of it, and for a surface the nearest run below
 -- the window, one run more) is refused at construction otherwise.
 queryKeepChecked ∷ Config → Either ConfigError ()
 queryKeepChecked config
   | kept > allowed = Left (ConfigQueryKeep kept allowed)
+  | delivered > toInteger A.readerPinnedCacheBytes = Left (ConfigQueryKeep delivered (toInteger A.readerPinnedCacheBytes))
   | otherwise = Right ()
   where
     -- in 'Integer': the public range limit is never multiplied in a fixed width, and the load's
     -- unbounded cap is not this check's
-    kept = keptRunsBytesI (max 0 (toInteger (Q.limitRangeLevels (configQueryLimits config))) + 1) 1
+    runs = max 0 (toInteger (Q.limitRangeLevels (configQueryLimits config))) + 1
+    kept = keptRunsBytesI runs 1
+    delivered = deliveryBytesI runs 1
     allowed = toInteger A.readerPinnedCacheBytes - toInteger readStepPages * toInteger windowPageBytes
 
 -- | One step of a pinned read. When it ends, its pin and credit are released in the transaction
@@ -779,7 +790,11 @@ stepGatherTask svc key deliver = do
           -- a build's copies stay the request's until their delivery ends: the owner still holds and computes
           -- with them while it builds the snapshot, so a request that ends meanwhile leaves its borrow charged
           -- until then
-          let delivering = case (key, result) of
+          let holdsGrant = case result of
+                GatheredRuns {} → True
+                GatheredChanges {} → True
+                _ → False
+              delivering = case (key, result) of
                 (GatherRequest rid, GatheredRegions {}) → Just rid
                 _ → Nothing
           atomically $ do
@@ -787,7 +802,9 @@ stepGatherTask svc key deliver = do
             forM_ (storeOfArena s aid) $ \(current, _) → do
               sameCommittedSTM aid s (release' current run)
               writeTVar (serviceState svc) (putStore aid (release' current run) s) {stateGathers = Map.delete key (stateGathers s)}
-            modifyTVar' (serviceEditBank svc) (releaseCredit (gatherGrant task))
+            -- the runs a read kept are delivered under the credit it held (their delivery holds them packed and as an overlay, which the credit is checked to
+            -- cover): it is released when the delivery ends. Any other result releases it now.
+            unless holdsGrant (modifyTVar' (serviceEditBank svc) (releaseCredit (gatherGrant task)))
             -- a regional borrow whose request ended while this build ran is released now it has drained, or
             -- once its delivery ends
             case (key, delivering) of
@@ -795,7 +812,7 @@ stepGatherTask svc key deliver = do
               (GatherRequest rid, Nothing) → releaseOrphanedSTM svc rid
               (GatherJob _, Nothing) → pure ()
             markFreed svc
-          deliver result `finally` forM_ delivering (\rid → atomically (endDelivery rid))
+          deliver result `finally` (forM_ delivering (\rid → atomically (endDelivery rid)) >> when holdsGrant (atomically (modifyTVar' (serviceEditBank svc) (releaseCredit (gatherGrant task)) >> markFreed svc)))
   where
     endDelivery rid = do
       modifySt svc (\s → s {stateDelivering = Set.delete rid (stateDelivering s)})
