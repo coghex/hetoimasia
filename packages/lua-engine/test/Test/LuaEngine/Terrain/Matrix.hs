@@ -18,6 +18,7 @@ import Hetoimasia.LuaEngine.Profile (CountLimit (CopiedValueDepth, RequestsPerIn
 import Hetoimasia.LuaEngine.Terrain (issuePick, terrainCodes, terrainCodesFor, terrainFailureReply)
 import Hetoimasia.Scripting.Lua.Admission (ExpectedFailure (expectedCode))
 import Hetoimasia.Scripting.Lua.Provider (ProviderReply (..))
+import Hetoimasia.Terrain.Discovery (Capacity (CapacityObligations))
 import Hetoimasia.Terrain.Query (QueryError (TooManyRuns), QueryLimits (..), defaultQueryLimits)
 import Hetoimasia.Terrain.Residency (ArenaId (..), LimitsSpec (..), Revision (..), mkLimits)
 import Hetoimasia.Terrain.Runtime (Config (..), Failure (..), FullWhy (..), StorageFault (..), Point (PointCaptured), Precondition (..), Probe (..), censusRequests, closeService, defaultConfig, inspectCensusSTM)
@@ -534,7 +535,7 @@ spec = describe "Terrain matrices" $ do
           printed `shouldContain` ["alive\tfailure\tnot_found"]
 
   it "maps every failure the service can settle to a code the host declared, source_failure included, or to the host's own defect" $ do
-    forM_ [NotFound, ArenaClosed, StaleView, Definition (TooManyMaterials 4095), TooLarge (TooManyRuns 1024), SourceFailure "a region could not be read", NameInUse] $ \failure →
+    forM_ [NotFound, ArenaClosed, StaleView, Definition (TooManyMaterials 4095), TooLarge (TooManyRuns 1024), SourceFailure "a region could not be read", NameInUse, AtCapacity CapacityObligations 2 1] $ \failure →
       case terrainFailureReply failure of
         ProviderExpected found → expectedCode found `shouldSatisfy` (`elem` terrainCodes)
         other → expectationFailure (show failure <> " was not an expected failure: " <> take 80 (show other))
@@ -555,15 +556,15 @@ spec = describe "Terrain matrices" $ do
                  , ("terrain_cell", ["storage_io", "storage_integrity"])
                  , ("terrain_column", ["storage_io", "storage_integrity"])
                  , ("terrain_surface", ["storage_io", "storage_integrity"])
-                 , ("terrain_remove", ["storage_full", "storage_io", "storage_integrity"])
-                 , ("terrain_narrow", ["storage_full", "storage_io", "storage_integrity"])
+                 , ("terrain_remove", ["storage_full", "storage_io", "storage_integrity", "edit_capacity"])
+                 , ("terrain_narrow", ["storage_full", "storage_io", "storage_integrity", "edit_capacity"])
                  , ("terrain_status", [])
                  , ("terrain_grow_storage", ["storage_unsupported", "reservation_failed", "storage_io", "storage_size_not_increased"])
                  , ("terrain_retry_storage", ["storage_io"])
                  ]
-    -- the fourteen codes are exactly the seven the failures above map to and the seven storage codes
+    -- the fifteen codes are exactly the eight the failures above map to and the seven storage codes
     terrainCodes
-      `shouldMatchList` [ "not_found", "arena_closed", "stale_view", "definition", "source_failure", "too_large", "name_in_use"
+      `shouldMatchList` [ "not_found", "arena_closed", "stale_view", "definition", "source_failure", "too_large", "name_in_use", "edit_capacity"
                         , "source_complexity", "storage_unsupported", "reservation_failed", "storage_full", "storage_io", "storage_integrity", "storage_size_not_increased"
                         ]
     -- what the service never declared to a script is the host's defect, never a code

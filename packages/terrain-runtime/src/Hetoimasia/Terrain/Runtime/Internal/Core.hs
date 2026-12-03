@@ -1039,11 +1039,7 @@ decide svc st rid = \case
         | otherwise → do
             outcome <- case recordRefusal config st (recordBytesOf cmd) of
               Just refusal → pure (Left refusal)
-              -- two cells can need two obligations at once: under limits that hold one, the planner could only refuse them
-              Nothing
-                | CReplace request ← cmd, length (packedTiles request) > 1, D.limitPendingObligations (configDiscovery config) < 2 →
-                    pure (Left (R.Invalid (R.EditTooLarge (length (packedTiles request)) 1)))
-                | otherwise → applyEvent svc (event aid (arenaRevision arena))
+              Nothing → applyEvent svc (event aid (arenaRevision arena))
             pure $ case outcome of
               Left refusal → Left (busyWhy refusal)
               Right _ → Right (Insertion cmd (Just lid) (leaseClient ls) (Just aid) True demands Nothing)

@@ -52,6 +52,7 @@ data Expect
   | EReplan
   | EWait
   | EClosing
+  | ECapacity
   | EExhausted
   | EDefect
   deriving stock (Eq, Show)
@@ -66,6 +67,7 @@ expectOf = \case
   HandleReplan → EReplan
   HandleWaitReclaim _ _ → EWait
   HandleClosing → EClosing
+  HandleCapacity {} → ECapacity
   HandleExhausted → EExhausted
   HandleDefect _ → EDefect
 
@@ -241,6 +243,9 @@ spec = describe "table (B): every outcome of the storage backend and the store p
     -- except a revision, the version or #661's authority reaching its last value: exhaustion, never a wrap
     map (expectOf . classifyPlanRefusal . P.Invalid) [P.RevisionArithmetic, P.VersionArithmetic, P.DiscoveryRefusal D.AuthorityOverflow]
       `shouldBe` replicate 3 EExhausted
+    -- a discovery limit the change does not fit is capacity, never a defect
+    map (expectOf . classifyPlanRefusal . P.Invalid . P.DiscoveryRefusal) [D.CapacityBlocked D.CapacityObligations 2 1, D.CapacityBlocked D.CapacityRetainedBytes 2 1]
+      `shouldBe` replicate 2 ECapacity
   it "decides every refusal to admit a planned transaction" $
     mapM_
       (\(label, refusal, expected) → (label, expectOf (classifyAdmitRefusal refusal)) `shouldBe` (label, expected))

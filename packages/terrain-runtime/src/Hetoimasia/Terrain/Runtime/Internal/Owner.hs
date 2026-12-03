@@ -1646,6 +1646,9 @@ slotOver svc task done = do
     (_, Drained) → pure ()
     (_, Remake) → pure ()
     (_, MaintenanceFirst) → needsMaintenance
+    -- internal work that does not fit stays pending, offered again when the committed version moves
+    (SlotDiscovery, Aborted HandleCapacity {}) → markIdle False
+    (SlotReclaim, Aborted HandleCapacity {}) → markIdle True
     (_, Aborted handling) → aborted aid (slotWork task) handling
     (SlotRemoval rid, NothingToDo) →
       -- the store says the cell is air: the removal is staged again from what the store holds now
@@ -1686,6 +1689,10 @@ slotOver svc task done = do
       HandleReplan → pure ()
       HandleWaitReclaim _ _ → atomically (modifySt svc (\s → s {stateNeedsMaintenance = Set.insert aid (stateNeedsMaintenance s)}))
       HandleClosing → pure ()
+      -- the edit does not fit what the arena can hold pending: it alone settles, with nothing written (internal work
+      -- refused so stays pending, above)
+      HandleCapacity capacity needed available →
+        forM_ (removalOf work) $ \rid → atomically (terminate svc rid (Failed (AtCapacity capacity needed available)))
       -- a revision or the store's version would wrap: the arena takes no further history. A removal
       -- that passed admission settles as superseded; internal work of the arena stops (it is offered
       -- again only when the committed version moves, which it can no longer do)

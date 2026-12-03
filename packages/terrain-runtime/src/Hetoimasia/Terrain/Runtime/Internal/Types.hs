@@ -429,6 +429,9 @@ data Failure
   | StaleView
   | -- | The operation identity is held for a different request (settled or not): nothing was changed.
     IdentityConflict
+  | -- | What the edit would leave pending does not fit a discovery limit: the resource, the figure needed and the figure
+    -- available. Nothing was changed or kept, and the same edit can be asked again.
+    AtCapacity !D.Capacity !Int !Int
   | -- | The replacement adds solid and the local detour test cannot show that the space around it stays connected: neither
     -- cell was changed and nothing was kept. It says nothing about staleness or storage.
     MaySeal

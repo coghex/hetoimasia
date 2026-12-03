@@ -579,6 +579,7 @@ stepOpen svc ops rid = do
       HandleReplan → failOpen held "an open answered replan"
       HandleWaitReclaim _ _ → failOpen held "an open answered reclamation"
       HandleExhausted → failOpen held "an open answered an exhausted revision"
+      HandleCapacity {} → failOpen held "an open was refused for pending-work capacity"
 
 -- | End an open's task: its compile charge and the session's compilation return.
 dropOpen ∷ Service → RequestId → Word64 → STM ()
