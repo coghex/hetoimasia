@@ -96,10 +96,12 @@ The two queries are transactions and the third is a pure read; none writes anyth
 TRA-5 (#641) at the manager's authorization under the owner's 2026-11-09 decision, and the owner's later decision for `inspectConfig`.
 
 * `stagedEditEffect service request` answers what the edit the request has **staged** will do at its commit, by the one function the commit
-  itself decides by (`editEffect`, applied to the arena as it is now): `StagedAdvances` (a removal of a cell, or a narrowing that wins: the
-  arena's revision advances by one), `StagedUnchanged` (a removal of air, which commits as unchanged at the revision it finds),
+  itself decides by (`editEffect`, applied to the arena as it is now): `StagedAdvances` (a removal of a cell, a narrowing that wins, or a
+  replacement that changes a cell and may be placed: the arena's revision advances by one), `StagedUnchanged` (a removal of air, or a
+  replacement asking for what its cells hold, which commits as unchanged at the revision it finds),
   `StagedStale` (the commit settles a failure that carries no revision: `stale_view` for a narrowing whose observed cell is not the cell now
-  or an edit whose revision precondition the arena has moved past, and `IdentityConflict` for an operation identity held for another
+  or a replacement whose observed cells are not the cells now, or an edit whose revision precondition the arena has moved past,
+  `MaySeal` for a replacement the detour test refuses, and `IdentityConflict` for an operation identity held for another
   request; to a host's eligibility they are one answer, since there is no revision to withhold it for), `StagedReplay` (a receipted request
   answered by a retained receipt: it advances nothing), and `Nothing` for any request that has staged no edit (a read, an open or an
   attach, one not yet staged, one settled, or another service's). `stagedRemovalChanges` is its coarse view: `Just True` for
@@ -137,7 +139,7 @@ values.
 | Accounting model (`Model`) | Port transactions (admission, cancel, release, close, holds, views) and the owner (job events, victims, commit) | The owner and inspection | Any, one transaction at a time | The three banks and three slots of #639 | Every credit is derived from the model's records, so none is freed twice |
 | Receipt table (`arenaReceipts`): eight slots, each an operation identity, its exact request and, once settled, its receipt | The port reserves a slot in the transaction that admits a fresh identity, releases it in the transaction that ends the request without a commit, and frees it at an acknowledgment; the committing transaction (the publication decision, or the arbitration of an unchanged success) settles it | Admission (replay, conflict), acknowledgment, inspection | Any | Eight slots of 256 accounted bytes (the heap words of a slot's map node, key, slot, request and two entries, in fixed layout; the suite measures a full table against it), 2,048 bytes per arena, charged in the retained bank when the arena's open is admitted | A reserved slot ends with its request; a settled one stays through the request's retirement, later edits and eviction until acknowledged or the arena closes, which empties the table (a retiring arena keeps none of it) and returns its charge; the exact request lives only in the slot, its cells held by the arena's stable palette index and never by the material's name |
 | Request table (`Req`) | The port inserts; whoever finds a request in the table removes and settles it | The owner, the port | Any | 256 accepted commands (model) | Removed in the transaction that settles it; a settled read stays until its result is taken |
-| Staged work (answer or prepared removal), tagged with incarnation and revision | The owner | The commit transaction | The owner | One per request | Published only if the arena still has the tagged revision; otherwise recomputed, never relabeled |
+| Staged work (answer, prepared edit or a replacement's verdict), tagged with incarnation and revision | The owner | The commit transaction | The owner | One per request | Published only if the arena still has the tagged revision; otherwise recomputed, never relabeled |
 | Leases, clients, names | The port | The port, the owner | Any | 64 leases, four arenas | Released by `releaseLease`, `endClient`, arena closure or service closure; names freed at arena closure or when a pending open ends |
 | View demand registrations | The port | The owner (`Service` quantum) | Any | Eight views; latest-value descriptions | Cleared by `closeView`, `endClient`, arena or service closure |
 | Snapshot holds and the borrower count | The port acquires and releases | The owner (for closure) | Any | `specHoldRegions` per hold | Released on every exit of `withSnapshot`; closure waits for the count to reach zero |
@@ -190,7 +192,7 @@ A removal is staged, then committed:
 
 Every record the service itself holds for a request is charged **from admission** to
 take, discard or cancellation, in the retained bank (160 accounted bytes each, a
-one-region command record): a removal's (pending, then its settled result, a no-op's
+one-region command record; a two-cell replacement's is a two-region one, 192): a removal's (pending, then its settled result, a no-op's
 included, until the holder takes it with `await`, or `retire` for a host) and a pending
 open's or attach's. A settled result the model no longer records, and a pending open
 or attach, also hold a command slot. Admission of any of them is busy once the slots
@@ -244,7 +246,7 @@ commit against the names that have settled, so a pending open is invisible to it
 
 A committed operation's receipt outlives the request that produced it, so a reply that is lost stays recoverable until the caller acknowledges the operation. Each arena owns one table of `receiptSlots` (8) slots; a slot holds an operation identity, the exact request and the receipt (incarnation, committed content revision, changed flag). The vocabulary is `Hetoimasia.Terrain.Runtime.Receipt`; the table is private.
 
-An `OperationId` is an integer from 1 to 9,223,372,036,854,775,807, so it round-trips through a Lua integer; zero, a negative integer and larger values cannot be built. A `ReceiptRequest` is the incarnation and content revision observed and one or two entries at distinct positions, each with its observed and final cell. Entry order is ignored; side 0 and corner 15 are different observations. A cell naming a material the arena's palette does not hold, or with no packed form, is `RefusedInvalid` for a free identity; for a held identity the identity is checked first, on the request as given, and such a request is a different one, an `IdentityConflict`. The lease and the host endpoint are no part of it.
+An `OperationId` is an integer from 1 to 9,223,372,036,854,775,807, so it round-trips through a Lua integer; zero, a negative integer and larger values cannot be built. A `ReceiptRequest` is the incarnation and content revision observed and one or two entries at distinct positions, each with its observed and final cell. Entry order is ignored; side 0 and corner 15 are different observations. For a free identity, a corner solid of mask 0 as an observed or a final cell, or a final cell of a material the source does not declare, is `RefusedInvalid`; an observed cell of a material the source does not declare is no cell of the arena, so it settles `StaleView`. For a held identity the identity is checked first, on the request as given, and such a request is a different one, an `IdentityConflict`. The lease and the host endpoint are no part of it.
 
 | Condition | Outcome |
 | --- | --- |
@@ -260,7 +262,21 @@ An `OperationId` is an integer from 1 to 9,223,372,036,854,775,807, so it round-
 
 The table is charged whole in the retained bank when the open that creates its arena is admitted, and returned when the arena closes; an arena whose table cannot be funded is not created (`RefusedBusy BusyRetained`), and no later fresh identity can fail for table memory, only for a free slot. `inspectLimits` counts the tables beside an enumeration of the arenas and pending opens that hold them.
 
-`receiptedRemoveAt` is a verification-only entry: a whole-cell removal that carries an operation identity and a request, and the request alone decides the removed position: the one entry that asks for a change, which must ask for air, with every other entry held (it asks for the cell it observed); when every entry is held, the first by position, which must ask for air. A held entry is part of the request's identity and is not compared with the content. It is not the replacement API.
+## Conditional replacement
+
+`replaceAt` (`replaceWith` for a host) takes any live lease of the arena, an `OperationId` and a `ReceiptRequest`, and changes each entry's cell from the observed one to the final one, which may add solid. It is staged, ordered, decided and answered under a removal's lifecycle, pressure and storage rules, with both cells in one decision: one content revision if either cell changes (none, with `replacedChanged = False`, if the pair asks for what both hold), one resident patch per region, the discovery the changes start, the receipt and the success settlement. `ReplaceAnswer` is the operation, the incarnation, the committed content revision and the changed flag. The two cells may lie in two regions, whose demand is admitted all or nothing.
+
+| Checked, in this order | Outcome if it fails |
+| --- | --- |
+| The receipt table | Replay, `IdentityConflict` or `RefusedBusy BusyReceipts` as under [Edit receipts](#edit-receipts) |
+| The request is well formed, for a free identity | `RefusedInvalid`, nothing retained |
+| A receipt slot is free | `RefusedBusy BusyReceipts`, nothing reserved |
+| The incarnation, the content revision and every observed cell | `StaleView`, nothing changed |
+| The [detour test](../terrain/README.md#replacing-cells), when a cell adds solid | `MaySeal`, neither cell staged |
+
+`MaySeal` and `StaleView` release the reservation, so the identity is fresh again, and change no cell, knowledge, revision or receipt. A request that only adds void always passes the detour test. The outcome is decided on the arena as at settlement: a replacement whose revision the arena has moved past settles `StaleView`, whatever was staged for it and without a host's grant; a publication that leaves the content revision alone (discovery, reclamation) leaves it to commit once or settle `MaySeal`. A limits profile whose explicit reserve cannot hold two cells ([validated limits](../terrain/README.md#validated-limits)) refuses a two-cell replacement.
+
+**Application recovery.** Choose one operation identity per logical operation and, before asking, record under it the cells (observed and final) and what the operation is worth. On success record the credit under the identity, then acknowledge. If the reply is lost, ask again with the same identity and request: the original receipt answers, whatever has changed since. The store and the receipt table end with the arena, and the engine keeps no journal across sessions: to rebuild, replay the application's own log against the new incarnation, naming its incarnation and revision with the logged cells, and credit an identity only if it is not credited already. A failed comparison earns nothing.
 
 ## Offload and reload
 
@@ -290,9 +306,10 @@ source's occupied cells it meets, never with the width of an empty gap. A read k
 (replacement runs are disjoint and adjacent runs may differ in value, so values can alternate at every level): it never cuts an answer
 short, and keeping more is a defect. Every gather but a load's holds the runs it has read as the 24 bytes a kept run is charged (two ends and a payload word), in chunks of packed bytes (at most 64 runs of one column each, whatever the batch sizes), never as boxed runs, and a consumer reads them by folds that each decode afresh, so none holds a list of them. A step folds its records one at a time (at most one decoded, and one group of at most 64 runs waiting to be packed or added), and what it holds in flight is charged at 57,344 bytes. The credit is held until the delivery ends, so it covers the gather while it reads and what is delivered from it: for a column read the packed runs with the overlay built from them (24 bytes a run and 48 a column), and for a surface the packed runs alone, since a surface builds no overlay (its highest solid cell is folded from the packed runs and the source). The B-tree nodes a reader call parses on its way are not part of the reader credit. A load's gather keeps no runs, only the overlay it builds as it reads (forced after every batch, in the job's scratch), and pins the credit less its step in flight (98 pages). Its window pins only what the reader's pin credit (112 pages)
 leaves beside those runs, so the two never pass the one credit, and construction refuses query limits
-under which a surface's read would leave fewer than the 43 pages one read step needs (at most two landings, each a root-to-leaf path and the path of the neighbouring subtree on each side, the root shared), or a column read would hold more than the credit through its delivery (`ConfigQueryKeep`: a surface's window keeps one run more than its levels, the nearest run below it, and a column builds the overlay a surface does not). `limitRangeLevels` is at most 9,631: a surface read at it keeps 295,856 bytes (24 a run, 48 a column, 48 a chunk and one more chunk for the column, and the step in flight), leaving the 43 pages, and holds 238,640 through its delivery; a column read at it holds 469,808 of the credit's 480,256 through delivery. At the default 8,192 a surface keeps 260,264 (51 pages) and holds 203,048, and a column holds 399,632. A staged removal's overlay is one of the four parts of its
-576-byte staging reservation (the decoded segment 128, its rebuilt copy 68, the overlay 216, the
-settlement's record 160), which construction checks against the constant (`ConfigRemovalStaging`).
+under which a surface's read would leave fewer than the 43 pages one read step needs (at most two landings, each a root-to-leaf path and the path of the neighbouring subtree on each side, the root shared), or a column read would hold more than the credit through its delivery (`ConfigQueryKeep`: a surface's window keeps one run more than its levels, the nearest run below it, and a column builds the overlay a surface does not). `limitRangeLevels` is at most 9,631: a surface read at it keeps 295,856 bytes (24 a run, 48 a column, 48 a chunk and one more chunk for the column, and the step in flight), leaving the 43 pages, and holds 238,640 through its delivery; a column read at it holds 469,808 of the credit's 480,256 through delivery. At the default 8,192 a surface keeps 260,264 (51 pages) and holds 203,048, and a column holds 399,632. Each cell a staged edit writes reserves 576 bytes of staging (the decoded segment 128, its rebuilt copy 68,
+the overlay 216, the settlement's record), and a two-cell replacement twice that; construction checks the parts of one and of two
+cells against it (`ConfigRemovalStaging`). A replacement reads, around each of its cells, the nine columns of the detour test from the
+level below to two above.
 
 `arenaStatus` answers the arena's storage (ready, or paused with its cause), its reserved,
 used, pending-reclaim and pending-reserved bytes, discovery (idle, pending with its items,
@@ -551,11 +568,13 @@ the stores only after the borrowers finish.
 | Source lease of an attach-from-lease that is another service's, or a live lease that is not an owner lease | `RefusedAuthority` |
 | Arena incarnation closed, through a well-formed lease | `ArenaClosed` (settled), no work admitted |
 | Stale content precondition | `StaleView` (settled), nothing changed |
-| An operation identity held for a different request; a fresh identity with no free receipt slot, or an identical request still in flight; a receipted removal that is no removal of one of its entries | `IdentityConflict` (settled); `RefusedBusy BusyReceipts`; `RefusedInvalid` (see [Edit receipts](#edit-receipts)) |
+| An operation identity held for a different request; a fresh identity with no free receipt slot, or an identical request still in flight | `IdentityConflict` (settled); `RefusedBusy BusyReceipts` (see [Edit receipts](#edit-receipts)) |
 | Invalid source definition | `Definition` (settled), no name claimed |
 | Column answer over 1,024 runs | `TooLarge` (settled), never truncated |
 | A narrowing that is no narrowing: air, a side identity other than 0, a corner solid of mask 0, a target that equals or adds a corner | `RefusedInvalid` before admission |
-| A narrowing whose observed cell is not the cell now, or whose precondition is stale | `StaleView` (settled), nothing changed |
+| A narrowing or replacement whose observed cell is not the cell now, or whose precondition is stale | `StaleView` (settled), nothing changed |
+| A replacement that is no replacement: a corner solid of mask 0, or a final cell of a material the source does not declare | `RefusedInvalid` before admission |
+| A replacement that adds solid where it could sever a way through | `MaySeal` (settled), nothing changed (see [Conditional replacement](#conditional-replacement)) |
 | Column range over 8,192 levels (refused in constant time, before any region is enumerated), a name that is empty or over 256 characters, a borrow naming more regions than a hold may, coordinates outside the extent | `RefusedInvalid` before admission |
 | A regional snapshot naming no region, a region twice, a region of unsupported coordinates or more regions than a hold may | `RefusedInvalid` before admission |
 | A page a regional snapshot's build needs fails or reads back invalid | The parts that needed it `PartUnavailable` (never air, fog or the source), the arena paused for the cause as for any read, the snapshot settled; other regions unaffected |
@@ -636,7 +655,7 @@ count against the entities that hold it (retiring arenas included).
 
 | Item | Admitted by | Held in | Released by | Exercised by |
 | --- | --- | --- | --- | --- |
-| Reservation (command slot, record, interest, staging and growth credits) | `SubmitQuery` / `SubmitRemoval` in the admission transaction | The model's request record | `Withdraw` on settlement, cancellation, closure or a read being taken; `RemovalCommitted` at a commit | Races, Closure ("returns every credit"), Offload |
+| Reservation (command slot, record, interest, staging and growth credits) | `SubmitQuery` / `SubmitRemoval` / `SubmitReplacement` in the admission transaction | The model's request record | `Withdraw` on settlement, cancellation, closure or a read being taken; `RemovalCommitted` or `ReplacementCommitted` at a commit | Races, Closure ("returns every credit"), Offload |
 | Transaction (the slot and its edit-bank credits; the store's claim) | The grant; the store's admission of its plan | `stateSlot`, the store's active transaction | The decision, or an abort once its job has returned | the backed ending-path sweeps |
 | Pinned read (a pin and its credit) | A gather's start | `stateGathers`, the store's pin | The transaction that removes the gather, once its read has returned | the backed ending-path sweeps |
 | Pending open (arena slot, lease slot, name claim) | `admit` | The request table and the name map | Commit (becomes an arena, a lease and a live name) or termination (cancel, client end, closure, session end) | Closure ("pending open"), Races |
@@ -706,8 +725,8 @@ transaction of the model event it mirrors, and no production decision reads it:
   region's 32 levels, 32 runs of 24 and a column entry of 48 for one cell: 82 and 1,200) together with the load-job slot (1 from its
   dispatch, 0 while it waits: a waiting job holds only a promise, so it contributes no expectation). The
   owner marks a job it runs and ends it with its report, so a model that forgets a running job is seen;
-* the **preparation** the owner is running (a removal's resident growth, 66 bytes, staging, 576, and
-  edit record, 72, and the command record it reads under), from its start to the owner's safe point;
+* the **preparation** the owner is running (for each cell an edit writes, its resident growth, 66 bytes, staging, 576, and
+  edit record, 72; and the command record it reads under), from its start to the owner's safe point;
 * each outstanding **borrow**, the regions the snapshot handed out covers and the **accounted bytes it backs**
   (its payload, segment metadata and column index entries, measured on the snapshot value at hand-out, never
   read from the retained-bank ledger), until its borrower releases it, whether its arena is live or closed and

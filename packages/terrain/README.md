@@ -964,7 +964,8 @@ leaves the window through unchanged cells or ends in surviving volume, so a fina
 path between the marks of one old component keeps the whole space connected,
 nonresident regions included. The test is conservative: a detour that leaves the
 window is not seen. Two entries are judged together, so a doorway one closes
-cannot count as the other's detour.
+cannot count as the other's detour. `replacementSeals` answers the same test over a
+cell function, for a caller that holds the cells and no store.
 
 **Identity and knowledge.** A void that survives keeps its node, a singleton
 included, so what was known stays known. A void opened with no void to keep starts
@@ -1415,6 +1416,10 @@ exact integer arithmetic):
 | Edit | one cell edit's retained growth, 72 (a split inside a run of another tag is two new runs of 24; the first edit of a column is one run and its 48-byte entry) |
 | Load jobs | one: a slot is taken at dispatch |
 
+These minimums are those of one edited cell. An edit may also write two cells, in one region or two (`SubmitReplacement`): each cell
+reserves a removal's figures, and two cells are admitted only under limits whose edit bank and explicit reserve hold both
+(`limitEditCells`), whatever the query cap; other limits answer `Invalid (EditTooLarge ...)`. `defaultLimits` holds two.
+
 `defaultLimits` is the approved initial CPU profile, sized for a normal laptop
 (hundreds of megabytes), and satisfies them:
 
@@ -1489,7 +1494,7 @@ shared index's growth) and whose segments and payload are what it stored there; 
 larger figure than reserved, or arithmetic that does not fit 64 bits, is a contract
 failure, never silent growth or a retroactive busy. A removal's commit reports the
 growth of the rebuilt segment the same way (`RemovalCommitted`'s last argument,
-at most the 66 reserved); the removal's growth is funded like a job's and the commit
+at most the 66 reserved for each cell; `ReplacementCommitted` reports it for each region of its cells); the removal's growth is funded like a job's and the commit
 is refused (`EditNotFunded`) while it still waits for a victim's release.
 
 ### Admission
@@ -1543,9 +1548,10 @@ dropped.
 
 ### Content revisions
 
-A request names the arena's current revision or is stale. Revisions change only at
-`RemovalCommitted`, and a removal changes exactly one region. Work for other regions
-carries over; queued work for the changed region is dropped, running work is
+A request names the arena's current revision or is stale. Revisions change only at an
+edit's commit: `RemovalCommitted`, which changes exactly one region, or `ReplacementCommitted`, which changes the one or
+two regions of its cells together. Work for other regions
+carries over; queued work for a changed region is dropped, running work is
 superseded: it becomes cancelling, so its result is discarded and the owner's
 completion or acknowledgement releases its slot, scratch and reservation. The owners
 whose demand lost work are reported with the queued jobs that were dropped and the
