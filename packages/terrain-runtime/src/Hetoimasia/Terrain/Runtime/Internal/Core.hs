@@ -38,6 +38,7 @@ module Hetoimasia.Terrain.Runtime.Internal.Core
   , admitting
   , admit
   , readAnswer
+  , surfaceAnswer
   , demandFor
   , commandRanges
   , resultRecordBytes
@@ -373,12 +374,7 @@ demandFor ∷ Source → Changes → Cmd → Either String [RegionDemand]
 demandFor source changes cmd = case cmd of
   CCell tile → Right [tileDemand tile]
   CColumn column range → columnDemands column range
-  CSurface column →
-    let top = Q.highestOccupied source changes column
-        level = maybe 0 (toInteger . axisValue . Q.occupiedLevel) top
-     in do
-          tile <- either (Left . show) Right (tileCoord (toInteger (axisValue (columnX column))) (toInteger (axisValue (columnY column))) level)
-          Right [tileDemand tile]
+  CSurface column → demandAt column (Q.highestOccupied source changes column)
   CRemove tile _ → Right [tileDemand tile]
   CNarrow tile _ _ _ → Right [tileDemand tile]
   CKnowledge tile → Right [tileDemand tile]
@@ -452,10 +448,20 @@ readAnswer config aid rev source changes cmd = case cmd of
     Right runs → do
       demands <- either (Left . SourceFailure . Text.pack) Right (columnDemands column range)
       Right (AColumn (ColumnAnswer aid rev runs), demands)
-  CSurface column → do
-    demands <- either (Left . SourceFailure . Text.pack) Right (demandFor source changes cmd)
-    Right (ASurface (SurfaceAnswer aid rev (Q.highestOccupied source changes column)), demands)
+  CSurface column → surfaceAnswer aid rev column (Q.highestOccupied source changes column)
   _ → Left (HostFailure "not a read")
+
+-- | A surface's answer from the highest solid cell its read found, with the demand it needs resident ('demandAt').
+surfaceAnswer ∷ ArenaId → Revision → Column → Maybe Q.Occupied → Either Failure (Answer, [RegionDemand])
+surfaceAnswer aid rev column found = do
+  demands <- either (Left . SourceFailure . Text.pack) Right (demandAt column found)
+  Right (ASurface (SurfaceAnswer aid rev found), demands)
+
+-- | The demand of a surface: the cell holding the column's highest solid cell (level 0 for a column with none).
+demandAt ∷ Column → Maybe Q.Occupied → Either String [RegionDemand]
+demandAt column found = do
+  tile <- either (Left . show) Right (tileCoord (toInteger (axisValue (columnX column))) (toInteger (axisValue (columnY column))) (maybe 0 (toInteger . axisValue . Q.occupiedLevel) found))
+  Right [tileDemand tile]
 
 -- | Where an admitted command goes in the request table.
 data Insertion = Insertion

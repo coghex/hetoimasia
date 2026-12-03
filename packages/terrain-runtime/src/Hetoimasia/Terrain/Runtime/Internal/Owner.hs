@@ -46,7 +46,7 @@ import Hetoimasia.Foundation.Resource (Scoped, composeCleanup)
 import Hetoimasia.Foundation.Worker (StopToken, WorkerDefinition, stopRequested, workerDefinition)
 import Hetoimasia.Terrain.Cell (Cell (..), Column (..))
 import Hetoimasia.Terrain.Changes (narrowedCell)
-import Hetoimasia.Terrain.Coordinate (RegionCoord (..), decomposeTile, regionLevels)
+import Hetoimasia.Terrain.Coordinate (axisValue, RegionCoord (..), decomposeTile, regionLevels)
 import qualified Hetoimasia.Terrain.Query as Q
 import qualified Hetoimasia.Terrain.Discovery as D
 import Hetoimasia.Terrain.Palette (Palette)
@@ -56,7 +56,7 @@ import Hetoimasia.Terrain.Resident (Resident, discardRegion, emptyResident)
 import Hetoimasia.Terrain.Runtime.Backed.Backend (Handling (..))
 import Hetoimasia.Terrain.Runtime.Backed.Txn (Done (..), runDraining, runTicket)
 import Hetoimasia.Terrain.Runtime.Backed.Gather (PackedRuns, gatherDraining, packedRunCount)
-import Hetoimasia.Terrain.Runtime.Backed.Surface (surfaceCursorAt, surfaceKnown, surfaceProbeTop, surfaceStepDown)
+import Hetoimasia.Terrain.Runtime.Backed.Surface (surfaceCursorAt, surfaceHighest, surfaceProbeTop, surfaceStepDown)
 import Hetoimasia.Terrain.Runtime.Backed.Query (queryDraining)
 import Hetoimasia.Terrain.Runtime.Backed.Probe (probeDraining)
 import Hetoimasia.Terrain.Runtime.Backed.Growth (growthDraining)
@@ -177,6 +177,7 @@ retireBackedSTM svc = do
       , stateCompiling = Nothing
       , stateLoadJobs = Map.empty
       , stateDelivering = Set.empty
+      , stateDeliveryGrants = 0
       }
   -- the builds and deliveries are forgotten: a regional borrow whose request ended while either ran is
   -- released
@@ -926,19 +927,54 @@ stageFromRuns svc rid runs revision = do
            -- nothing is occupied (see below)
            -- a window belongs to the content revision its predecessor was read at: a version committed since starts the read over
            probing = isNothing (surfaceCursor st rid revision)
-           window = case reqCmd req of
-             CSurface column → surfaceWindow st column
-             _ → Nothing
-           -- a surface knows too that no cell above its window is occupied
-           known = case (reqCmd req, window) of
-             (CSurface column, Just (_, hi)) | not probing → surfaceKnown source column hi
-             _ → []
+           window = surfaceWindow st
        -- the runs are folded one at a time from their packed bytes (each use decodes afresh, so no list of them is held between the uses below)
-       case changesOfRuns config known runs of
+       case reqCmd req of
+        -- A SURFACE IS ANSWERED ONLY ON WHAT WAS READ. Its first read finds the column's last run: every level above
+        -- that run's end and above the source's top reads the source, which is air there, so the highest occupied cell
+        -- is below the higher of the two. Windows are then read downward from it. The highest solid cell is found inside
+        -- the window the gather read (nothing above it is occupied), or THE WINDOW MOVES DOWN: the next
+        -- read is a window twice as deep, at most 'limitRangeLevels', and keeps nothing of this one. IT STEPS OVER A GAP
+        -- NO RUN COVERS to the next level that can be occupied: the source's highest occupied cell below the window or
+        -- the end of the nearest run below it, whichever is higher (the gather keeps that run, 'startGatherFloored'). A
+        -- run reaching into the window from below starts the next window at its own start, so the run below IT is the one
+        -- the next read finds. A level between them is a source level no run changes, so it is occupied only if the
+        -- source says so. So the reads grow with the runs and the source's occupied cells met, never with the width of an
+        -- empty gap. It builds no overlay: the highest cell is folded from the packed runs and the source ('surfaceHighest').
+        CSurface column
+          | probing
+          , Just top ← surfaceProbeTop source column runs →
+              -- only for a request still live: one cancelled or ended meanwhile keeps nothing
+              atomically $ modifySt svc $ \s → case Map.lookup rid (stateRequests s) of
+                Just q | (case reqPhase q of Done → False; _ → True) →
+                  let first = min surfaceWindowLevels (max 1 (fromIntegral (Q.limitRangeLevels (configQueryLimits config))))
+                   in s
+                        { stateSurfaceWindow = Map.insert rid (revision, (top - first, top)) (stateSurfaceWindow s)
+                        , stateRequests = Map.adjust (\q' → q' {reqPhase = Waiting}) rid (stateRequests s)
+                        }
+                _ → s
+          | otherwise →
+              let ceiling' = if probing then Nothing else snd <$> window column
+                  found = surfaceHighest source column ceiling' runs
+               in case window column of
+                    Just (lo, _)
+                      | not probing
+                      , Just top ← surfaceStepDown (axisValue . Q.occupiedLevel <$> found) lo runs →
+                          atomically $ modifySt svc $ \s → case (Map.lookup rid (stateRequests s), surfaceWindow s column) of
+                            (Just q, Just (lo', hi')) | (case reqPhase q of Done → False; _ → True) →
+                              let deeper = max 1 (min (fromIntegral (Q.limitRangeLevels (configQueryLimits config))) (2 * (hi' - lo')))
+                                  top' = min lo' top
+                               in s
+                                    { stateSurfaceWindow = Map.insert rid (revision, (top' - deeper, top')) (stateSurfaceWindow s)
+                                    , stateRequests = Map.adjust (\q' → q' {reqPhase = Waiting}) rid (stateRequests s)
+                                    }
+                            _ → s
+                    _ → answer req aid (surfaceAnswer aid revision column found)
+        cmd → case changesOfRuns config runs of
           Left why → atomically (terminate svc rid (Failed (HostFailure ("the removed runs a read gathered are not valid changes: " <> why))))
           -- The preparation runs under the request's credits (R1): from here to its safe point nothing the
           -- request holds is released, whoever cancels it or closes its arena meanwhile.
-          Right changes → case reqCmd req of
+          Right changes → case cmd of
             CRemove tile _ →
               running svc rid (tryNonAsync (probe svc (PointStaging rid) >> evaluate (prepareRemoval (changeLimitsOf config) (arenaSource arena) changes tile))) >>= \case
                 Nothing → pure ()
@@ -954,54 +990,21 @@ stageFromRuns svc rid runs revision = do
                 Just (Left failure) → atomically (terminate svc rid (Failed (HostFailure (Text.pack ("preparation failed: " <> show failure)))))
                 Just (Right (Left why)) → atomically (terminate svc rid (Failed (HostFailure (Text.pack ("preparation refused: " <> why)))))
                 Just (Right (Right prepared)) → void $ stage svc rid (Just aid) revision (StagedEdit prepared)
-            -- A SURFACE IS ANSWERED ONLY ON WHAT WAS READ. Its first read finds the column's last run: every level above
-            -- that run's end and above the source's top reads the source, which is air there, so the highest occupied cell
-            -- is below the higher of the two. Windows are then read downward from it. The highest solid cell is found inside
-            -- the window the gather read (nothing above it is occupied: 'surfaceKnown'), or THE WINDOW MOVES DOWN: the next
-            -- read is a window twice as deep, at most 'limitRangeLevels', and keeps nothing of this one. IT STEPS OVER A GAP
-            -- NO RUN COVERS to the next level that can be occupied: the source's highest occupied cell below the window or
-            -- the end of the nearest run below it, whichever is higher (the gather keeps that run, 'startGatherFloored'). A
-            -- run reaching into the window from below starts the next window at its own start, so the run below IT is the one
-            -- the next read finds. A level between them is a source level no run changes, so it is occupied only if the
-            -- source says so. So the reads grow with the runs and the source's occupied cells met, never with the width of an
-            -- empty gap.
-            CSurface column
-              | probing
-              , Just top ← surfaceProbeTop source column runs →
-                  -- only for a request still live: one cancelled or ended meanwhile keeps nothing
-                  atomically $ modifySt svc $ \s → case Map.lookup rid (stateRequests s) of
-                    Just q | (case reqPhase q of Done → False; _ → True) →
-                      let first = min surfaceWindowLevels (max 1 (fromIntegral (Q.limitRangeLevels (configQueryLimits config))))
-                       in s
-                            { stateSurfaceWindow = Map.insert rid (revision, (top - first, top)) (stateSurfaceWindow s)
-                            , stateRequests = Map.adjust (\q' → q' {reqPhase = Waiting}) rid (stateRequests s)
-                            }
-                    _ → s
-              | not probing
-              , Just (lo, _) ← window
-              , Just top ← surfaceStepDown source column changes lo runs →
-                  atomically $ modifySt svc $ \s → case (Map.lookup rid (stateRequests s), surfaceWindow s column) of
-                    (Just q, Just (lo', hi')) | (case reqPhase q of Done → False; _ → True) →
-                      let deeper = max 1 (min (fromIntegral (Q.limitRangeLevels (configQueryLimits config))) (2 * (hi' - lo')))
-                          top' = min lo' top
-                       in s
-                            { stateSurfaceWindow = Map.insert rid (revision, (top' - deeper, top')) (stateSurfaceWindow s)
-                            , stateRequests = Map.adjust (\q' → q' {reqPhase = Waiting}) rid (stateRequests s)
-                            }
-                    _ → s
-            cmd →
-              running svc rid (atomically (modifySt svc (\s → s {stateSurfaceWindow = Map.delete rid (stateSurfaceWindow s)})) >> probe svc (PointCaptured rid aid revision) >> evaluate (readAnswer config aid revision source changes cmd)) >>= \case
-                Nothing → pure ()
-                Just (Left failure) → atomically (terminate svc rid (Failed failure))
-                Just (Right (answer, demands))
-                  -- the demand this answer needs differs from the one admitted (a surface whose top the
-                  -- removals lowered): the request is admitted again with the demand its gather found
-                  | demands /= reqDemand req → atomically $ do
-                      modifySt svc (\s → s {stateRequests = Map.adjust (\q → q {reqDemand = demands}) rid (stateRequests s)})
-                      readmitSTM svc rid
-                  | otherwise → void $ stage svc rid (Just aid) revision (StagedAnswer answer)
+            _ → answer req aid (readAnswer config aid revision (arenaSource arena) changes cmd)
   where
     config = serviceConfig svc
+    -- publish a read's answer, computed under the request's credits (the surface window it kept is dropped with it)
+    answer req aid work =
+      running svc rid (atomically (modifySt svc (\s → s {stateSurfaceWindow = Map.delete rid (stateSurfaceWindow s)})) >> probe svc (PointCaptured rid aid revision) >> evaluate work) >>= \case
+        Nothing → pure ()
+        Just (Left failure) → atomically (terminate svc rid (Failed failure))
+        Just (Right (result, demands))
+          -- the demand this answer needs differs from the one admitted (a surface whose top the
+          -- removals lowered): the request is admitted again with the demand its gather found
+          | demands /= reqDemand req → atomically $ do
+              modifySt svc (\s → s {stateRequests = Map.adjust (\q → q {reqDemand = demands}) rid (stateRequests s)})
+              readmitSTM svc rid
+          | otherwise → void $ stage svc rid (Just aid) revision (StagedAnswer result)
     -- the levels a surface read reads now: [lo, hi)
     surfaceWindow s column = case commandRanges (surfaceCursor s rid revision) (CSurface column) of
       [(_, lo, hi)] → Just (lo, hi)

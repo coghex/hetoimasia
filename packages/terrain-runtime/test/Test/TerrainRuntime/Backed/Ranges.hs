@@ -43,10 +43,15 @@ spec ∷ Spec
 spec = describe "What a request keeps of a column" $ do
   it "holds the pin credit of a read through the delivery of its runs and gives it back when the delivery ends" $ do
     atDelivery <- newTVarIO []
+    troubles <- newTVarIO []
     svcRef <- newTVarIO Nothing
     let probe = Probe $ \case
           -- the owner is about to deliver a request's runs: the read's pin is released, its credit is not
-          PointGathered _ → readTVarIO svcRef >>= mapM_ (\svc → atomically (inspectEditBankSTM svc) >>= \l → atomically (modifyTVar' atDelivery (A.lgCachePinned l :)))
+          PointGathered _ → readTVarIO svcRef >>= mapM_ (\svc → do
+            l ← atomically (inspectEditBankSTM svc)
+            -- the service's own invariants hold with the credit held and no gather left: it is a delivery's, not a leak
+            found ← inspectBacked svc
+            atomically (modifyTVar' atDelivery (A.lgCachePinned l :) >> modifyTVar' troubles (found :)))
           _ → pure ()
     withServiceUsing defaultConfig alwaysAdmitting probe $ \svc → do
       atomically (writeTVar svcRef (Just svc))
@@ -62,6 +67,8 @@ spec = describe "What a request keeps of a column" $ do
       -- and none is held once the delivery has ended
       -- (the credit is released as the delivery returns, a moment after the answer is staged: waited for, not slept for)
       waitFor (inspectEditBankSTM svc >>= \l → check (A.lgCachePinned l == baseline))
+      readTVarIO troubles >>= (`shouldSatisfy` all null)
+      inspectBacked svc >>= (`shouldBe` [])
   it "keeps at most one run for a cell, at most three for a removal, and a staged removal's overlay within its part, in a column of sixty runs" $ do
     gathered ← newTVarIO Map.empty
     windows ← newTVarIO []

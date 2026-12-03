@@ -337,11 +337,35 @@ accountingSpec = describe "accounting" $ do
     fmap (\c → (replacementRuns c column, exactRuns c column, hasExactCells c)) airOnly `shouldBe` Right ([(mustRange 4 6, ReplaceAir), (mustRange 8 9, ReplaceAir)], [], False)
     fmap (\c → cellAt fixture c (tile 8)) airOnly `shouldBe` Right Air
     either (const False) (\c → either (const False) (const True) (mergeChanges c emptyChanges)) airOnly `shouldBe` True
+  it "answers the highest solid cell from a list of ascending runs exactly as from the overlay those runs make, over the source and under a ceiling of known air" $
+    property $ forAll runSet $ \runs → forAll (chooseInteger (-3, 45)) $ \top →
+      let column = mustColumn 0 0
+          overlayOf rs = either (error . show) id (changesFromRuns limitless rs)
+          listed = [(fromInteger (zRangeLo r), fromInteger (zRangeHi r), run) | (_, r, run) ← runs]
+          -- under a ceiling, the levels at or above it that no run covers are air: the overlay says so with air runs added first
+          airAbove = [(column, mustRange top 60, Tagged ReplaceAir)]
+       in (highestOccupiedOf fixture column Nothing listed, highestOccupiedOf fixture column (Just (fromInteger top)) listed)
+            === (highestOccupied fixture (overlayOf runs) column, highestOccupied fixture (overlayOf (airAbove <> runs)) column)
   it "bounds the runs of an overlay of alternating exact cells by one per level" $ do
     let alternating = placeAll emptyChanges [(z, if even z then side "c" 3 else corner "c" 3) | z ← [10 .. 17]]
     changeIntervalCount alternating `shouldBe` 8
     changeIntervalCount alternating `shouldSatisfy` (<= replacementRunsMeetingLevels (8 ∷ Int))
     changesBytes alternating `shouldBe` changeColumnBytes + 8 * replacementRunBytes
+
+-- | Ascending, disjoint runs of one column around the fixture's levels: any run a store may hold (air, a corner mask of the source's cell, an exact cell),
+-- with gaps between some.
+runSet ∷ Gen [(Column, ZRange, ChangeRun)]
+runSet = go (-4)
+  where
+    go from
+      | from >= 44 = pure []
+      | otherwise = do
+          gap ← chooseInteger (0, 7)
+          len ← chooseInteger (1, 6)
+          run ← elements [Tagged ReplaceAir, Tagged (ReplaceMask (mask 0)), Tagged (ReplaceMask (mask 5)), Tagged (ReplaceMask (mask 15)), Exact (side "c" 3), Exact (corner "c" 9), Exact Air]
+          let lo = from + gap
+          stop ← frequency [(1, pure True), (6, pure False)]
+          if stop then pure [] else ((mustColumn 0 0, mustRange lo (lo + len), run) :) <$> go (lo + len)
 
 -- | One edit of a bounded column: the final cell of a level.
 data Edit = Edit Integer Cell

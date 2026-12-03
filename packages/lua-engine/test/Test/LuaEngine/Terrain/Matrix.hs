@@ -882,9 +882,9 @@ spec = describe "Terrain matrices" $ do
 
   it "refuses at composition a service configured above 256 KiB of definition, and above 8,192 levels of range, so that no larger definition or range can be accepted" $ do
     refusesComposition defaultConfig {configSourceLimits = defaultSourceLimits {limitDefinitionBytes = 512 * 1024}} "limitDefinitionBytes"
-    -- (past 12,326 levels the service itself refuses the configuration: a read of that range would keep
-    -- more runs than its pin credit holds beside one read step)
-    refusesComposition defaultConfig {configQueryLimits = defaultQueryLimits {limitRangeLevels = 12288}} "limitRangeLevels"
+    -- (past 9,844 levels the service itself refuses the configuration: a read of that range would hold
+    -- more than its pin credit)
+    refusesComposition defaultConfig {configQueryLimits = defaultQueryLimits {limitRangeLevels = 9000}} "limitRangeLevels"
 
   it "enforces a service's smaller definition limit through Lua: a definition within 256 KiB but over the service's limit is a definition failure" $
     withRigConfig defaultConfig {configSourceLimits = defaultSourceLimits {limitDefinitionBytes = 128 * 1024}} $ \rig →

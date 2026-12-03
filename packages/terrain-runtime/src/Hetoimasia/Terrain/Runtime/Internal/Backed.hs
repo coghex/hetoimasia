@@ -82,7 +82,7 @@ module Hetoimasia.Terrain.Runtime.Internal.Backed
 
 import Control.Concurrent.STM
 import Control.Exception (Exception, evaluate, finally, uninterruptibleMask_)
-import Control.Monad (foldM, forM_, unless, void, when)
+import Control.Monad (foldM, forM_, void, when)
 import Data.Int (Int64)
 import Data.List (sortOn)
 import qualified Data.Map.Strict as Map
@@ -275,7 +275,7 @@ putStore aid store st =
     }
 
 -- | The runs a gather read as the pure terrain model's changes ('changesOfGathered').
-changesOfRuns ∷ Config → [GatherRun] → PackedRuns → Either Text Changes
+changesOfRuns ∷ Config → PackedRuns → Either Text Changes
 changesOfRuns _ = changesOfGathered
 
 -- ---------------------------------------------------------------------------
@@ -804,7 +804,9 @@ stepGatherTask svc key deliver = do
               writeTVar (serviceState svc) (putStore aid (release' current run) s) {stateGathers = Map.delete key (stateGathers s)}
             -- the runs a read kept are delivered under the credit it held (their delivery holds them packed and as an overlay, which the credit is checked to
             -- cover): it is released when the delivery ends. Any other result releases it now.
-            unless holdsGrant (modifyTVar' (serviceEditBank svc) (releaseCredit (gatherGrant task)))
+            if holdsGrant
+              then modifySt svc (\s' → s' {stateDeliveryGrants = stateDeliveryGrants s' + 1})
+              else modifyTVar' (serviceEditBank svc) (releaseCredit (gatherGrant task))
             -- a regional borrow whose request ended while this build ran is released now it has drained, or
             -- once its delivery ends
             case (key, delivering) of
@@ -812,7 +814,7 @@ stepGatherTask svc key deliver = do
               (GatherRequest rid, Nothing) → releaseOrphanedSTM svc rid
               (GatherJob _, Nothing) → pure ()
             markFreed svc
-          deliver result `finally` (forM_ delivering (\rid → atomically (endDelivery rid)) >> when holdsGrant (atomically (modifyTVar' (serviceEditBank svc) (releaseCredit (gatherGrant task)) >> markFreed svc)))
+          deliver result `finally` (forM_ delivering (\rid → atomically (endDelivery rid)) >> when holdsGrant (atomically (modifySt svc (\s' → s' {stateDeliveryGrants = stateDeliveryGrants s' - 1}) >> modifyTVar' (serviceEditBank svc) (releaseCredit (gatherGrant task)) >> markFreed svc)))
   where
     endDelivery rid = do
       modifySt svc (\s → s {stateDelivering = Set.delete rid (stateDelivering s)})
@@ -1233,4 +1235,5 @@ backedInvariants st adm compileBank sn =
     storageControl =
       fromIntegral (backings + snClosingCharged sn + length (snHeld sn) + length (snOpening sn)) * backingRecordBytes
         + fromIntegral (snEvidence sn) * keptEntryBytes
-    idle = Map.null (stateGathers st) && maybe True (const False) (stateSlot st) && Map.null (stateOpens st)
+    -- a read whose runs are being delivered still holds its credit, though its gather is gone
+    idle = Map.null (stateGathers st) && stateDeliveryGrants st == 0 && maybe True (const False) (stateSlot st) && Map.null (stateOpens st)

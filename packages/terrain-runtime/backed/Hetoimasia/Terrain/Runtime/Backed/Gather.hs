@@ -479,11 +479,14 @@ chunkRuns = gatheredChunkRuns
 -- builder, whose buffer is the chunk's own size), so nothing but one chunk's bytes is in flight beside the batch the read decoded. 'Nothing' for a run that
 -- has no packed form.
 keepRuns ∷ Palette → [GatherRun] → [(Column, [ShortByteString])] → Maybe [(Column, [ShortByteString])]
-keepRuns palette runs kept = foldl' (\acc (col, group) → acc >>= \k → appendColumn col group k) (Just kept) (byColumn runs)
+keepRuns palette runs kept = go runs kept
   where
-    byColumn = foldr (\(col, lo, hi, body) groups → case groups of
-      (c, g) : rest | c == col → (c, (lo, hi, body) : g) : rest
-      _ → (col, [(lo, hi, body)]) : groups) []
+    -- the batch is taken one column's run of it at a time, and each of those 'chunkRuns' runs at a time: a group's words are made, packed and dropped before the
+    -- next group's, and no list of the batch's words exists
+    go [] acc = Just acc
+    go rs@((col, _, _, _) : _) acc =
+      let (mine, others) = span (\(c, _, _, _) → c == col) rs
+       in appendColumn col [(lo, hi, body) | (_, lo, hi, body) ← mine] acc >>= go others
     appendColumn col group acc = do
       let (head', (kept', rest')) = case acc of
             (c, chunk : chunks) : rest | c == col → (Just chunk, (chunks, rest))
@@ -491,21 +494,19 @@ keepRuns palette runs kept = foldl' (\acc (col, group) → acc >>= \k → append
             _ → (Nothing, ([], acc))
           room = maybe 0 (\chunk → chunkRuns - SBS.length chunk `div` 24) head'
           (fillRuns, later) = splitAt room group
-      -- one bounded group at a time: at most 'chunkRuns' runs are ever turned into words at once, and each chunk is evaluated before the next is begun
       filled ← case head' of
         Just chunk | not (null fillRuns) → (\packed → let !joined = chunk <> packed in joined) <$> packGroup fillRuns
         Just chunk → Just chunk
         Nothing → Just SBS.empty
-      fresh ← traverse packGroup (chunksOf chunkRuns later)
-      let !opened = foldl' (\cs !c → c : cs) (if SBS.null filled then kept' else filled : kept') fresh
+      -- the chunks of the rest are made one at a time, each forced before the next group is taken
+      opened ← packRest (if SBS.null filled then kept' else filled : kept') later
       Just ((col, opened) : rest')
+    packRest !cs [] = Just cs
+    packRest !cs g = let (now, later) = splitAt chunkRuns g in packGroup now >>= \ !chunk → packRest (chunk : cs) later
     packGroup g = do
       triples ← traverse (\(lo, hi, body) → runWords palette lo hi body) g
       let !chunk = packTriples triples
       Just chunk
-    chunksOf n xs = case splitAt n xs of
-      ([], _) → []
-      (now, rest) → now : chunksOf n rest
 
 -- | One run's three words: its lower and upper ends and its kind and payload.
 runWords ∷ Palette → Int64 → Int64 → RunBody → Maybe (Word64, Word64, Word64)

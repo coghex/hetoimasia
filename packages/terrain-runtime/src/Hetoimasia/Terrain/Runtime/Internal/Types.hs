@@ -1286,6 +1286,9 @@ data St = St
     -- thread only; read by whatever ends the request (cancellation, retirement, a client's end, a
     -- closure), which leaves the borrow to the owner while it is here. Emptied when the owner ends.
     stateDelivering ∷ !(Set RequestId)
+  , -- | The pin credits of reads whose runs are being delivered: a read's credit is held until its delivery ends, after the gather itself is gone. Owner thread
+    -- only; every one is released by the 'finally' that ends its delivery. Emptied when the owner ends.
+    stateDeliveryGrants ∷ !Int
   , -- | Something that may free capacity happened since the last retry pass.
     stateFreed ∷ !Bool
   , -- | A dispatch found nothing to run since the last time capacity freed.
@@ -1396,6 +1399,7 @@ initialState config limits =
     , stateSnapshots = Map.empty
     , stateRegional = Map.empty
     , stateDelivering = Set.empty
+    , stateDeliveryGrants = 0
     , stateFreed = False
     , stateDispatchIdle = False
     , stateDefects = []

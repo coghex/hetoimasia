@@ -26,7 +26,7 @@ import Hetoimasia.Terrain.Runtime.Backed.RegionCopy (RegionCopy (..), unpackKnow
 import Hetoimasia.Terrain.Runtime.Backed.Gather (GProgress (..), PackedRuns (..), chunkRuns, gatherPinLimit, keepRuns, packedRunCount, packedRunList, startGatherChanges, startGatherFloored, stepGather)
 import Hetoimasia.Terrain.Runtime.Backed.Gather (gatherWindow)
 import Hetoimasia.Terrain.Runtime.Backed.Regional (BProgress (..), startBuild, stepBuild)
-import Hetoimasia.Terrain.Runtime.Backed.Surface (changesOfGathered, surfaceCursorAt, surfaceKnown, surfaceProbe, surfaceProbeTop, surfaceStepDown)
+import Hetoimasia.Terrain.Runtime.Backed.Surface (changesOfGathered, surfaceCursorAt, surfaceHighest, surfaceProbe, surfaceProbeTop, surfaceStepDown)
 import Hetoimasia.Terrain.Runtime.Backed.Txn (Io (..))
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Types (WorkClass (..))
 import qualified Data.ByteString.Short as SBS
@@ -141,16 +141,15 @@ surfaceThrough io store column = start
     start = do
       runs ← gatherRuns io store [(column, fst surfaceProbe, snd surfaceProbe)]
       case surfaceProbeTop source column runs of
-        Nothing → pure (answer emptyOverlay)
+        Nothing → pure (level (surfaceHighest source column Nothing runs))
         Just top → slide (top - levels, top)
     slide (lo, hi) = do
       runs ← gatherRuns io store [(column, lo, hi)]
-      changes ← either (fail . show) pure (changesOfGathered (surfaceKnown source column hi) runs)
-      case surfaceStepDown source column changes lo runs of
-        Nothing → pure (answer changes)
+      let found = level (surfaceHighest source column (Just hi) runs)
+      case surfaceStepDown found lo runs of
+        Nothing → pure found
         Just top → let top' = min lo top in slide (top' - 2 * (hi - lo), top')
-    answer changes = axisValue . Q.occupiedLevel <$> Q.highestOccupied source changes column
-    emptyOverlay = either (error . show) id (changesFromRuns (ChangeLimits maxBound) [])
+    level = fmap (axisValue . Q.occupiedLevel)
 
 spec ∷ Spec
 spec = do
@@ -280,7 +279,7 @@ densitySpec = describe "a gather of a dense exact column" $
       (overlay, count) ← gatherOverlay io store ranges
       packed ← gatherRunsCapped 2000 io store ranges
       count `shouldBe` packedRunCount packed
-      either (fail . show) pure (changesOfGathered [] packed) >>= (overlay `shouldBe`)
+      either (fail . show) pure (changesOfGathered packed) >>= (overlay `shouldBe`)
 
 -- | The chunks a gather keeps a column in, at every size its batches may have (a read of 256 records, or fewer after the gather halved its limit): a column of
 -- @n@ runs is held in at most @ceiling (n / chunkRuns)@ chunks of at most 'chunkRuns' runs whatever the batch size, so what a gather is charged for its chunks
