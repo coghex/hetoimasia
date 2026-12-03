@@ -1087,8 +1087,9 @@ segments that can be one record are.
 
 **The grid.** Terrain can differ only at the lattice cuts, the ends of runs and
 the changed cells, and the name of a void only at the ends of areas and the
-coordinates forest nodes name. The work cuts every axis at each of these, and one
-level to each side of the first kind, so no level is ever enumerated. The record
+coordinates a node names, written by a forest record or a run. The work cuts every
+axis at each of these, and one level to each side of the first kind, so no level is
+ever enumerated. The record
 boundaries are looked up as needed: `fetchBound` answers the least of a kind on an
 axis at or above a coordinate, or the greatest at or below it.
 
