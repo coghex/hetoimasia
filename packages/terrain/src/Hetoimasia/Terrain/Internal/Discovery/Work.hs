@@ -47,6 +47,8 @@ data WorkKey
     WorkQueue !Word64
   | -- | The tally of a class, by its lowest box.
     WorkClass !BoxKey
+  | -- | The link records of a surviving class counted so far, by its root.
+    WorkCount !Node
   | -- | A forest root whose class the closure replaces.
     WorkDissolved !Node
   | -- | A class that gained known void, by its lowest box.
@@ -63,6 +65,7 @@ data WorkRecord
     WorkMember !(Maybe BoxKey)
   | WorkWaiting !BoxKey
   | WorkCounted !Tally
+  | WorkNumber !Word64
   | WorkWrites !(Maybe Record)
   deriving stock (Eq, Show)
 
@@ -110,6 +113,8 @@ data Phase
     Todos !Word64
   | -- | Deleting the links of dissolved classes after this key.
     Links !(Maybe RecordKey)
+  | -- | Comparing each surviving class's root with the records counted for it, from after this root.
+    Counts !(Maybe Node)
   | -- | Every output is written: the candidate is read from the private records.
     Complete
   deriving stock (Eq, Show)
@@ -134,7 +139,9 @@ data Progress = Progress
   , progressGained ∷ !Int
   -- ^ The classes that gained known void.
   , progressDigest ∷ !Word64
-  -- ^ The sum of the hashes of every output and gaining class.
+  -- ^ The sum of the hashes of every output.
+  , progressGainDigest ∷ !Word64
+  -- ^ The sum of the hashes of every gaining class.
   , progressConsumed ∷ !Word64
   -- ^ Obligations the closure finishes.
   , progressGains ∷ !Bool
@@ -184,6 +191,7 @@ workKeyBytes key = case key of
   WorkBox _ → 32
   WorkQueue _ → 16
   WorkClass _ → 32
+  WorkCount node → 8 + nodeKeyBytes node
   WorkDissolved node → 8 + nodeKeyBytes node
   WorkGain _ → 32
   WorkOutput k → 8 + keyBytes k
@@ -199,7 +207,8 @@ workBytes ∷ WorkKey → WorkRecord → Int
 workBytes key record = entryOverheadBytes + workKeyBytes key + value
   where
     value = case record of
-      WorkState _ → 200
+      WorkState _ → 208
+      WorkNumber _ → 8
       WorkMark → 8
       WorkMember _ → 32
       WorkWaiting _ → 32

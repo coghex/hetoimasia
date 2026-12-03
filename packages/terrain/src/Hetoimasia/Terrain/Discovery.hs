@@ -105,8 +105,9 @@
 --
 -- A history that holds a closure ('hRebuilt') resolves a tile no run covers through the area that
 -- holds it ('fetchArea') before its source component. There one rule bounds the forest: no chain is
--- longer than 'maxClosureChain' and a root counts at least 2^hops of each chain beneath it. Replay
--- and every join keep it, and a closure over a history that breaks it is refused ('ChainTooLong').
+-- longer than 'maxClosureChain', and a root counts at least 2^hops of each chain beneath it and no
+-- more members than its class has records. Replay keeps it, every join does by construction, and a
+-- closure over a history whose surviving links break it is refused.
 -- So removal, narrowing, certified replacement and discovery keep their figures in every closure
 -- history that is accepted: each void they name costs at most that one lookup and 63 records of a
 -- chain and its root.
@@ -356,6 +357,8 @@ module Hetoimasia.Terrain.Discovery
   , ClosureMissing (..)
   , ClosureUnfinished (..)
   , closureHeader
+  , ClosureTaken (..)
+  , closureStart
   , closureOutput
   , closureCandidate
   , beginClosure

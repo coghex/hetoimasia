@@ -30,9 +30,10 @@
 --
 -- The finished candidate stays in the private records: its outputs and the control record that
 -- counts them and holds a digest of them. 'closureHeader' reads the next header from the control
--- record and 'closureOutput' one write at a time from any position; 'closureCandidate' reads it
--- whole, and one whose outputs are not those the digest was made of makes no candidate. A store
--- publishes by switching to what it holds.
+-- record and 'closureOutput' one write at a time, carrying the count and digest of what was taken,
+-- which it compares with the control record's before it answers that none is left;
+-- 'closureCandidate' reads it whole the same way. A store publishes by switching to what it holds,
+-- once it has been told there is no more.
 --
 -- State, ownership and lifetime: none. Every function is pure; the private records are the
 -- caller's.
@@ -42,6 +43,8 @@ module Hetoimasia.Terrain.Internal.Discovery.Closure
   , ClosureMissing (..)
   , ClosureUnfinished (..)
   , closureHeader
+  , ClosureTaken (..)
+  , closureStart
   , closureOutput
   , closureCandidate
   , beginClosure
@@ -146,14 +149,34 @@ nextHeader hdr progress = do
       , hConsumed = hConsumed hdr + progressConsumed progress
       }
 
--- | The first write of a finished candidate after a key, or the first of all: one lookup, so a
--- publisher holds one write at a time and resumes from the last key it took. 'Nothing' after the
--- last. It does not check the set of writes; 'closureCandidate' does.
-closureOutput ∷ WorkProvider → Maybe RecordKey → Either ClosureUnfinished (Maybe (RecordKey, Maybe Record))
-closureOutput work after = case workAbove work (maybe belowOutputs WorkOutput after) of
-  WorkFound (WorkOutput key, WorkWrites value) → Right (Just (key, value))
-  WorkUnavailable k → Left (ClosureUnsupplied k)
-  _ → Right Nothing
+-- | What a publisher has taken of a finished candidate: the key of its last write, how many it
+-- took and the sum of their hashes. Plain data, which a publisher may keep to resume.
+data ClosureTaken = ClosureTaken
+  { takenAfter ∷ !(Maybe RecordKey)
+  , takenWrites ∷ !Int
+  , takenDigest ∷ !Word64
+  }
+  deriving stock (Eq, Show)
+
+-- | Nothing taken yet.
+closureStart ∷ ClosureTaken
+closureStart = ClosureTaken Nothing 0 0
+
+-- | The next write of a finished candidate and what has then been taken, one lookup at a time.
+-- 'Nothing' once none is left and what was taken is what the control record counts and digests:
+-- only then are the writes the candidate's. A missing or substituted output is
+-- 'ClosureIncomplete'.
+closureOutput ∷ Header → WorkProvider → ClosureTaken → Either ClosureUnfinished (Maybe ((RecordKey, Maybe Record), ClosureTaken))
+closureOutput hdr work (ClosureTaken after number digest) =
+  case workAbove work (maybe belowOutputs WorkOutput after) of
+    WorkFound (WorkOutput key, WorkWrites value) →
+      Right (Just ((key, value), ClosureTaken (Just key) (number + 1) (digest + writeDigest key value)))
+    WorkUnavailable k → Left (ClosureUnsupplied k)
+    _ → do
+      progress ← completed hdr work
+      if number == progressWrites progress && digest == progressDigest progress
+        then Right Nothing
+        else Left ClosureIncomplete
 
 -- | Above every gaining class and below every output.
 belowOutputs ∷ WorkKey
@@ -168,11 +191,10 @@ closureCandidate hdr work = do
   progress ← completed hdr work
   next ← nextHeader hdr progress
   gained ← gains (WorkGain (BoxKey minBound minBound minBound)) []
-  writes ← outputs Nothing []
-  let digest = sum (map gainDigest gained) + sum (map (uncurry writeDigest) writes)
   when
-    (length writes /= progressWrites progress || length gained /= progressGained progress || digest /= progressDigest progress)
+    (length gained /= progressGained progress || sum (map gainDigest gained) /= progressGainDigest progress)
     (Left ClosureIncomplete)
+  writes ← outputs closureStart []
   let report =
         Report
           { reportUpdates = progressChanged progress
@@ -192,13 +214,13 @@ closureCandidate hdr work = do
       WorkFound (key@(WorkGain anchor), _) → gains key (anchor : acc)
       WorkUnavailable k → Left (ClosureUnsupplied k)
       _ → Right (reverse acc)
-    outputs after acc =
-      closureOutput work after >>= \case
-        Just write@(key, _) → outputs (Just key) (write : acc)
+    outputs taken acc =
+      closureOutput hdr work taken >>= \case
+        Just (write, further) → outputs further (write : acc)
         Nothing → Right (reverse acc)
 
 -- | The digest of one write and of one gaining class: a hash of what is written. The control
--- record holds their sum, which binds a finished preparation to exactly its outputs.
+-- record holds their sums, which bind a finished preparation to exactly its outputs.
 writeDigest ∷ RecordKey → Maybe Record → Word64
 writeDigest key value = hashed (show (key, value))
 
@@ -231,7 +253,7 @@ beginClosureTraced env hdr prov allow entries = case stageReplacementTraced env 
       -- no revision a finished closure surely advances may wrap; knowledge is checked once it is
       -- known to advance
       mapM_ (bumped . ($ base)) [authContent, authStore]
-      let empty = Progress base (sortOn replaceTile resolved) (Seed 0 0 0) 0 0 0 0 0 0 0 0 False
+      let empty = Progress base (sortOn replaceTile resolved) (Seed 0 0 0) 0 0 0 0 0 0 0 0 0 False
           size = workBytes WorkProgress (WorkState empty)
           record = WorkState empty {progressBytes = size}
           retained = headerBytes + hBytes hdr + size
@@ -540,7 +562,7 @@ perform env hdr phase = case phase of
             -- the knowledge revision it will advance must not wrap
             when (authKnowledge (hAuthority hdr) == Revision maxBound) (lift (stopWith StopOverflow))
             wput (WorkGain anchor) (Just WorkMark)
-            modify (\p → p {progressGained = progressGained p + 1, progressDigest = progressDigest p + gainDigest anchor})
+            modify (\p → p {progressGained = progressGained p + 1, progressGainDigest = progressGainDigest p + gainDigest anchor})
           _ → pure ()
         next (Scan (Just anchor))
     | otherwise → label env anchor head' tail' slot
@@ -606,18 +628,32 @@ perform env hdr phase = case phase of
     lift (nextRecord (Just (fromMaybe lastRun cursor))) >>= \case
       Just (key@(KeyLink node), _) → do
         (root, held, hops) ← lift (walkToRoot node)
-        -- a history with a closure bounds its chains: one that already breaks the bound is not
-        -- rebuilt, and stays as readable as it was
-        when (hops > maxClosureChain || toInteger (rootSize held) < 2 ^ hops) (lift (corrupt (ChainTooLong node)))
         dissolved ← wget (WorkDissolved root)
-        when (isJust dissolved) (emit key Nothing)
+        if isJust dissolved
+          then emit key Nothing
+          else do
+            -- a link that survives into a history with a closure must keep that history's bound:
+            -- a history that breaks it is not rebuilt, and stays as readable as it was
+            when (hops > maxClosureChain || toInteger (rootSize held) < 2 ^ hops) (lift (corrupt (ChainTooLong node)))
+            wget (WorkCount root) >>= \case
+              Just (WorkNumber n) → wput (WorkCount root) (Just (WorkNumber (n + 1)))
+              _ → wput (WorkCount root) (Just (WorkNumber 1))
         next (Links (Just key))
       _ → do
         progress ← progressNow
         let retained = headerBytes + hBytes hdr + progressGrown progress
         -- the whole change, measured once
         when (retained > limitRetainedBytes (envLimits env)) (lift (stopWith (StopCapacity CapacityRetainedBytes retained)))
-        next Complete
+        next (Counts Nothing)
+  Counts cursor → do
+    -- below every count: the key before the first is a class tally's greatest
+    let from = maybe (WorkClass (BoxKey maxBound maxBound maxBound)) WorkCount cursor
+    lift (privateAbove from) >>= \case
+      Just (WorkCount root, WorkNumber counted) → do
+        (_, held) ← lift (findRoot root)
+        when (rootSize held > counted) (lift (corrupt (OversizedClass root)))
+        next (Counts (Just root))
+      _ → next Complete
   Complete → pure ()
   where
     next phase' = modify (\p → p {progressPhase = phase'})
@@ -883,13 +919,19 @@ stretchValue env hdr tile@(TileCoord x y _) held = do
           pure (Just (named body node))
     (Nothing, Just (runLow, _, run@(RunValue body _))) → do
       now ← heldAt tile
+      -- a run names a void only at a level it covers and where that level has one
+      let naming = isJust (nowRun now) && hasVoid (nowCell now)
       case labelled of
         Just (Just anchor)
-          | isJust (nowRun now) →
+          | naming →
               if body == BodySource
                 then pure Nothing
                 else Just . named body . Just <$> className hdr anchor
-        _ → pure (Just (runPiece (Column x y) runLow run))
+        _
+          | naming || body == BodyAir → pure (Just (runPiece (Column x y) runLow run))
+          -- no name is kept where it names nothing; a run that only named goes
+          | body == BodySource → pure Nothing
+          | otherwise → pure (Just (PieceRun (RunValue body Nothing)))
     (Nothing, Nothing) → pure Nothing
   where
     named BodyAir (Just node) = PieceAir node

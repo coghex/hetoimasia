@@ -74,9 +74,9 @@ findReadsBound ∷ Int
 findReadsBound = maxLinkChain + 1
 
 -- | The most hops a chain takes in a history that holds a closure. There a root also counts at
--- least two to the power of the hops of every chain beneath it, as union by size builds it, and a
--- join that would count 2^63 members is refused, so no chain can grow past this. It keeps one
--- inspection that looks up two areas within 'worstEdgeReads': two floor lookups, two areas and two
+-- least two to the power of the hops of every chain beneath it and no more members than its class
+-- has records, as union by size builds it, so a join keeps both and no chain can grow past this
+-- (it would take 2^63 records). It keeps one inspection that looks up two areas within 'worstEdgeReads': two floor lookups, two areas and two
 -- chains of this length and their roots.
 maxClosureChain ∷ Int
 maxClosureChain = 62

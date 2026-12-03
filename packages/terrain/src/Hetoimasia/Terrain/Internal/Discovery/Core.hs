@@ -282,6 +282,8 @@ data Integrity
     RetiredNode !Node
   | -- | A boundary cursor that names no position of the component asked about.
     BadCursor
+  | -- | In a history with a closure, a root counting more members than its class has records.
+    OversizedClass !Node
   | -- | A byte or size total that does not match the records.
     BadAccounting
   deriving stock (Eq, Show)
@@ -739,10 +741,6 @@ unionNodes a b = do
       let aWins = rootSize roa > rootSize rob || (rootSize roa == rootSize rob && ra < rb)
           (win, wr, lose, lr) = if aWins then (ra, roa, rb, rob) else (rb, rob, ra, roa)
           known = rootKnown wr || rootKnown lr
-      -- in a history with a closure a root counts at least 2^hops of every chain beneath it,
-      -- so fewer than 2^63 members keeps every chain, walked here or not, within 'maxClosureChain'
-      rebuilt ← askRebuilt
-      when (rebuilt && toInteger (rootSize wr) + toInteger (rootSize lr) >= 2 ^ (maxClosureChain + 1)) (corrupt (ChainTooLong a))
       size ← if rootSize wr > maxBound - rootSize lr then stopWith (StopCorrupt BadAccounting) else pure (rootSize wr + rootSize lr)
       putRec (KeyLink lose) (RecChild win)
       putRec (KeyLink win) (RecRoot (Root size known))
@@ -2079,6 +2077,7 @@ retainedFromRecords h entries = do
   areasOk m
   liveOk m
   mapM_ (chainOk m) [k | (KeyLink k, RecChild _) ← Map.toList m]
+  if hRebuilt h then sizesOk m else Right ()
   mapM_ (stillKnown m) [k | (KeyLink k@(RebuiltNode _ _ True), _) ← Map.toList m]
   todosOk m
   if hRebuilt h && not (hReplaced h) then Left BadAccounting else pure ()
@@ -2136,6 +2135,16 @@ retainedFromRecords h entries = do
           Just (RecRoot (Root _ True)) → Right ()
           _ → Left (MalformedRecord (KeyLink node))
     -- a history with a closure bounds its chains more tightly: 'maxClosureChain'
+    -- a root counts no more members than its class has records: with 2^hops no larger than its
+    -- size ('chainOk'), no join of accepted classes can make a chain longer than the bound
+    sizesOk m =
+      let rootOf node = case Map.lookup (KeyLink node) m of
+            Just (RecChild parent) → rootOf parent
+            _ → node
+          held = Map.fromListWith (+) [(rootOf node, 1 ∷ Word64) | (KeyLink node, _) ← Map.toList m]
+       in case [root | (KeyLink root, RecRoot (Root size _)) ← Map.toList m, size > Map.findWithDefault 0 root held] of
+            root : _ → Left (OversizedClass root)
+            [] → Right ()
     chainOk m node = go node (0 ∷ Int)
       where
         limit = if hRebuilt h then maxClosureChain else maxLinkChain
@@ -2216,9 +2225,9 @@ classHasVoid root = do
         Just (key, record) → do
           here ← case (key, record) of
             (KeyRun (Column x y) lo, _)
-              | Just (_, RunValue _ (Just name)) ← recordRun record
+              | Just (hi, RunValue _ (Just name)) ← recordRun record
               , Set.member name names →
-                  heldAs name (TileCoord x y (AxisCoord lo))
+                  anyBox (columnRange x y lo hi) (heldAs name . boxTile)
             (KeyArea lowest, RecArea (x1, y1, z1) name)
               | Set.member name names →
                   let TileCoord x y z = lowest
@@ -2226,6 +2235,12 @@ classHasVoid root = do
                    in anyBox (CellRange (from x) (toInteger x1) (from y) (toInteger y1) (from z) (toInteger z1)) (heldAs name . boxTile)
             _ → pure False
           if here then pure True else writtenIn names (Just key)
+
+-- | The cells of one column from one level to another.
+columnRange ∷ AxisCoord → AxisCoord → Int64 → Int64 → CellRange
+columnRange x y lo hi = CellRange (from x) (from x + 1) (from y) (from y + 1) (toInteger lo) (toInteger hi)
+  where
+    from = toInteger . axisValue
 
 heldAs ∷ Node → TileCoord → M Bool
 heldAs name tile = do
@@ -2239,8 +2254,8 @@ implicitlyHeld name = case name of
   RunNode column@(Column x y) _ → do
     let inColumn after =
           nextRecord (Just after) >>= \case
-            Just (key@(KeyRun other lo), _) | other == column → do
-              here ← heldAs name (TileCoord x y (AxisCoord lo))
+            Just (key@(KeyRun other lo), record) | other == column, Just (hi, _) ← recordRun record → do
+              here ← anyBox (columnRange x y lo hi) (heldAs name . boxTile)
               if here then pure True else inColumn key
             _ → pure False
     inColumn (KeyRun column minBound)
