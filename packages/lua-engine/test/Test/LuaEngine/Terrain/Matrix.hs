@@ -535,7 +535,7 @@ spec = describe "Terrain matrices" $ do
           printed `shouldContain` ["alive\tfailure\tnot_found"]
 
   it "maps every failure the service can settle to a code the host declared, source_failure included, or to the host's own defect" $ do
-    forM_ [NotFound, ArenaClosed, StaleView, Definition (TooManyMaterials 4095), TooLarge (TooManyRuns 1024), SourceFailure "a region could not be read", NameInUse, AtCapacity CapacityObligations] $ \failure →
+    forM_ [NotFound, ArenaClosed, StaleView, Definition (TooManyMaterials 4095), TooLarge (TooManyRuns 1024), SourceFailure "a region could not be read", NameInUse, AtCapacity CapacityObligations, MaySeal, IdentityConflict] $ \failure →
       case terrainFailureReply failure of
         ProviderExpected found → expectedCode found `shouldSatisfy` (`elem` terrainCodes)
         other → expectationFailure (show failure <> " was not an expected failure: " <> take 80 (show other))
@@ -550,7 +550,7 @@ spec = describe "Terrain matrices" $ do
         other → expectationFailure (show fault <> " was not an expected failure: " <> take 80 (show other))
     -- each endpoint declares the storage codes the service can settle it with, and only those
     let storage = filter (`notElem` take 7 terrainCodes) . terrainCodesFor
-    map (\e → (e, storage e)) ["terrain_open", "terrain_attach", "terrain_cell", "terrain_column", "terrain_surface", "terrain_remove", "terrain_narrow", "terrain_status", "terrain_grow_storage", "terrain_retry_storage"]
+    map (\e → (e, storage e)) ["terrain_open", "terrain_attach", "terrain_cell", "terrain_column", "terrain_surface", "terrain_remove", "terrain_narrow", "terrain_replace", "terrain_incarnation", "terrain_status", "terrain_grow_storage", "terrain_retry_storage"]
       `shouldBe` [ ("terrain_open", ["source_complexity", "storage_unsupported", "reservation_failed", "storage_io"])
                  , ("terrain_attach", [])
                  , ("terrain_cell", ["storage_io", "storage_integrity"])
@@ -558,13 +558,15 @@ spec = describe "Terrain matrices" $ do
                  , ("terrain_surface", ["storage_io", "storage_integrity"])
                  , ("terrain_remove", ["storage_full", "storage_io", "storage_integrity", "edit_capacity"])
                  , ("terrain_narrow", ["storage_full", "storage_io", "storage_integrity", "edit_capacity"])
+                 , ("terrain_replace", ["storage_full", "storage_io", "storage_integrity", "edit_capacity", "may_seal", "identity_conflict", "receipt_capacity"])
+                 , ("terrain_incarnation", [])
                  , ("terrain_status", [])
                  , ("terrain_grow_storage", ["storage_unsupported", "reservation_failed", "storage_io", "storage_size_not_increased"])
                  , ("terrain_retry_storage", ["storage_io"])
                  ]
-    -- the fifteen codes are exactly the eight the failures above map to and the seven storage codes
+    -- the eighteen codes are exactly the ten the failures above map to, the seven storage codes and a full receipt table's
     terrainCodes
-      `shouldMatchList` [ "not_found", "arena_closed", "stale_view", "definition", "source_failure", "too_large", "name_in_use", "edit_capacity"
+      `shouldMatchList` [ "not_found", "arena_closed", "stale_view", "definition", "source_failure", "too_large", "name_in_use", "edit_capacity", "may_seal", "identity_conflict", "receipt_capacity"
                         , "source_complexity", "storage_unsupported", "reservation_failed", "storage_full", "storage_io", "storage_integrity", "storage_size_not_increased"
                         ]
     -- what the service never declared to a script is the host's defect, never a code

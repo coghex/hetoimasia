@@ -44,6 +44,7 @@ import qualified Test.LuaEngine.Terrain.Picks as Picks
 import qualified Test.LuaEngine.Terrain.Pump as Pump
 import qualified Test.LuaEngine.Terrain.Races as Races
 import qualified Test.LuaEngine.Terrain.Region as Region
+import qualified Test.LuaEngine.Terrain.Replacement as Replacement
 import qualified Test.LuaEngine.Terrain.Storage as Storage
 import qualified Test.LuaEngine.Terrain.StorageFaults as StorageFaults
 import qualified Test.LuaEngine.Terrain.Validation as Validation
@@ -69,6 +70,7 @@ entries =
   , Entry "Ownership" rig Ownership.spec
   , Entry "Names" rig Names.spec
   , Entry "Narrowing" (rig <> ", the conditional corner edit through the stock facade, with its windows held by gates and the storage seam") Narrowing.spec
+  , Entry "Replacement" (rig <> ", the conditional replacement and its receipts through the stock facade beside a native client, with its windows held by gates and the storage seam") Replacement.spec
   , Entry "HostPublished" (rig <> ", an arena the host published, with its windows held by gates and hooks") HostPublished.spec
   , Entry "Races" (rig <> ", ordered by gates") Races.spec
   , Entry "Limits" rig Limits.spec

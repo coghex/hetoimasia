@@ -1,0 +1,623 @@
+{-# LANGUAGE OverloadedStrings #-}
+
+-- | @api.terrain.replace@, @incarnation@ and @acknowledge@: conditional replacement through the stock facade, over an arena the
+-- host published, beside a native client of the same arena.
+--
+-- Every example runs real Lua instances over the production service. What an example asserts is an outcome: what a settlement
+-- carries, what both clients read back, what the receipt table holds and what an application that records before it
+-- acknowledges has credited. The windows (a request in flight, a cancellation, the ceiling) are held by gates and seams.
+module Test.LuaEngine.Terrain.Replacement (spec) where
+
+import Control.Concurrent.STM (atomically, readTVar, retry)
+import Control.Exception (ExceptionWithContext (ExceptionWithContext), SomeException, finally)
+import Control.Monad (forM, forM_, void)
+import qualified Data.ByteString.Char8 as BC
+import Data.Text (Text)
+import qualified Data.Text as Text
+import Hetoimasia.Content.Identity (rootKey)
+import Hetoimasia.LuaEngine.Profile (CountLimit (LuaIntegerMaximum), fixedM1Profile)
+import Hetoimasia.LuaEngine.Terrain
+import Hetoimasia.Terrain.Cell (Cell (..), materialIdString, mkMaterialId)
+import Hetoimasia.Terrain.Coordinate (RegionCoord (..), tileCoord)
+import qualified Hetoimasia.Terrain.Discovery as D
+import Hetoimasia.Terrain.Residency (ArenaId (..), RegionInfo (..), Revision (..), modelRegions)
+import Hetoimasia.Terrain.Runtime
+import Hetoimasia.Terrain.Runtime.Receipt
+import Hetoimasia.Terrain.Shape (cornerMaskValue, mkCornerMask, mkShapeId, shapeIdValue)
+import Hetoimasia.Terrain.Source (CellSpec (..), LayerSpec (..), PatchSpec (..), SourceSpec (..))
+import Test.Hspec
+import Test.LuaEngine.Facade.Support
+import Test.LuaEngine.Request.Profiles (counts)
+import Test.LuaEngine.Terrain.Seam
+import Test.LuaEngine.Terrain.Support
+import Test.Support.Bounded (bounded)
+
+-- The scenes -------------------------------------------------------------------------------------------------
+
+-- | Stone below level -3 and soil from -3 up to the open yard at level 1.
+yardSpec ∷ SourceSpec
+yardSpec =
+  SourceSpec
+    { specMaterials = ["soil", "stone"]
+    , specLayers =
+        [ LayerSpec {layerMin = Nothing, layerMax = Just (-3), layerMaterial = "stone", layerShape = 0}
+        , LayerSpec {layerMin = Just (-3), layerMax = Just 1, layerMaterial = "soil", layerShape = 0}
+        ]
+    , specPatches = []
+    }
+
+-- | The same ground with a pit two cells deep at x = 16: its upper cell is the only way into the cell below.
+doorwaySpec ∷ SourceSpec
+doorwaySpec = yardSpec {specPatches = [PatchSpec 16 0 (-1) 1 SpecAir]}
+
+-- | What every script of these examples shares: the values of a replacement, an entry, a request, the text of a receipt and of a
+-- cell, and the application's ledger, which records an operation's credit once.
+replacementPrelude ∷ [Text]
+replacementPrelude =
+  [ "local AIR = {air = true}"
+  , "local SOIL = {material = 'soil', shape = 0}"
+  , "local function entry(x, z, observed, final) return {x = x, y = 0, z = z, observed = observed, final = final} end"
+  , "local function asking(op, revision, cells) return {operation = op, incarnation = V.inc.incarnation, revision = revision, cells = cells} end"
+  , "local function rtext(v) return v.operation .. ' ' .. v.incarnation .. ' ' .. v.revision .. ' ' .. tostring(v.changed) end"
+  , "local function key(v) if v.air then return 'air' end if v.corner_mask then return v.material .. ':c' .. v.corner_mask end return v.material .. ':' .. v.shape end"
+  , "local CREDIT, TOTAL = {}, 0"
+  , "local function credit(v) if not CREDIT[v.operation] then CREDIT[v.operation] = true TOTAL = TOTAL + 10 end return rtext(v) end"
+  -- the two cells of both regions the pairs touch, as a regional read has them: terrain and knowledge, by their dense index
+  , "local function region(v, i) local t, k = v.terrain.cells[i], v.knowledge.cells[i] return key(t) .. '/' .. k.solid .. '/' .. k.void end"
+  ]
+
+-- | A script that attaches to the host's arena, reads its incarnation as @V.inc@, and then runs each step, printing what each
+-- settles under its label, and @done@. A step that returns nothing is not waited for.
+hostScript ∷ [Step] → Script
+hostScript list =
+  script
+    { scPrelude =
+        terrainPrelude
+          <> ["local V = {}"]
+          <> replacementPrelude
+          <> ["local STEPS = {"]
+          <> [ "  { " <> Text.pack (show (Text.unpack (stLabel step))) <> ", function(A, api) " <> stStart step <> " end, function(v) " <> stShow step <> " end },"
+             | step ← Step "inc" "return api.terrain.incarnation(A)" "return tostring(v.incarnation)" : list
+             ]
+          <> ["}", "local label, show, i = nil, nil, 0"]
+    , scInit = ["self.s = 0", "self.q = api.terrain.attach_host()"]
+    , scUpdate =
+        [ "if self.s == 0 then"
+        , "  local t = settle(api, self.q)"
+        , "  if t then"
+        , "    self.q = nil"
+        , "    if t.status == 'success' then self.arena = t.value self.s = 1 else print('attach', t.status) print('done') self.s = 2 end"
+        , "  end"
+        , "elseif self.s == 1 then"
+        , "  if self.q then"
+        , "    local t = settle(api, self.q)"
+        , "    if t then"
+        , "      if t.status == 'success' then V[label] = t.value print(label, t.status, show(t.value)) else print(label, t.status, t.error and t.error.code) end"
+        , "      self.q = nil"
+        , "    end"
+        , "  end"
+        , "  if not self.q then"
+        , "    i = i + 1"
+        , "    local step = STEPS[i]"
+        , "    if step then label = step[1] show = step[3] self.q = step[2](self.arena, api)"
+        , "    else print('done') self.s = 2 end"
+        , "  end"
+        , "end"
+        ]
+    }
+
+-- | A step that asks for a replacement and records its credit when it succeeds.
+replacing ∷ Text → Text → Step
+replacing label request = Step label ("return api.terrain.replace(A, " <> request <> ")") "return credit(v)"
+
+-- | A step that only prints, under its label, what the expression answers now.
+now ∷ Text → Text → Step
+now label expression = Step label ("print(" <> Text.pack (show (Text.unpack label)) <> ", " <> expression <> ") return nil") "return ''"
+
+-- | A step that holds the script until the example signals this name.
+hold ∷ Text → Step
+hold name = Step name ("TEST_WAIT(" <> Text.pack (show (Text.unpack name)) <> ") return nil") "return ''"
+
+cellStep ∷ Text → Integer → Integer → Step
+cellStep label x z = Step label ("return api.terrain.cell(A, {x = " <> number x <> ", y = 0, z = " <> number z <> "})") "return key(v) .. ' ' .. v.revision"
+
+number ∷ Integer → Text
+number = Text.pack . show
+
+-- The host and its native client ------------------------------------------------------------------------------
+
+-- | The host opens an arena under a name of its own and publishes it to this content root.
+publish ∷ Rig → SourceSpec → IO (ArenaLease, TerrainInjection)
+publish rig source = do
+  let service = rgService rig
+  Right client ← registerClient service
+  Right opening ← openArena service client "host/native" source
+  Right lease ← await service opening
+  key ← either (\refused → fail ("root key refused: " <> show refused)) pure (rootKey (BC.pack "modules-test"))
+  injection ← terrainInjectionWithArena (rgFacade rig) key lease >>= either (\refused → fail ("the publication was refused: " <> show refused)) pure
+  pure (lease, injection)
+
+-- | A published arena and one instance of its root running these steps, for the body: given the host's lease and the world.
+withShared ∷ Rig → SourceSpec → [Step] → [Text] → (ArenaLease → World → IO a) → IO a
+withShared rig source steps held body = do
+  (lease, injection) ← publish rig source
+  withWorld fixedM1Profile (Layout [("lua/main.lua", scriptSource (hostScript steps))]) $ \world _ runtime →
+    withFvm world runtime ((presentationOver rig) {shTerrain = Just (injection, rgSession rig)}) $ \fvm →
+      (`finally` mapM_ (signalRig rig) held) $ do
+        _ ← spawn world fvm "modules-test" mainPath
+        body lease world
+
+finished ∷ World → IO [Text]
+finished world = do
+  untilPrinted world "done"
+  outLines world
+
+-- | Wait until the script is held at this name's wait.
+entered ∷ Rig → World → Text → IO ()
+entered rig world name = stepUntil world (elem ("entered " <> name) <$> readTVar (rgTrace rig))
+
+soil ∷ Cell
+soil = Solid (either (error . show) id (mkMaterialId "soil")) (either (error . show) id (mkShapeId 0))
+
+-- | The soil corner solid of mask 15: every corner high, and still not the side solid.
+fullCorners ∷ Cell
+fullCorners = CornerSolid (either (error . show) id (mkMaterialId "soil")) (either (error . show) id (mkCornerMask 15))
+
+-- | An entry of a native request: where, what was observed and what is asked.
+type Edit = (Integer, Integer, Cell, Cell)
+
+requestAt ∷ Integer → [Edit] → ReceiptRequest
+requestAt revision edits =
+  either (error . show) id $
+    mkReceiptRequest (ArenaId 0) (Revision (fromIntegral revision)) [ReceiptEntry (either (error . show) id (tileCoord x 0 z)) observed final | (x, z, observed, final) ← edits]
+
+operation ∷ Integer → OperationId
+operation n = maybe (error "not an operation identity") id (mkOperationId n)
+
+-- | The native client's replacement through the host's lease: the receipt as @(operation, incarnation, revision, changed)@, or
+-- how it failed.
+nativeReplace ∷ Service → ArenaLease → Integer → ReceiptRequest → IO (Either String (Integer, ArenaId, Revision, Bool))
+nativeReplace service lease n request =
+  replaceAt service lease (operation n) request >>= \case
+    Left refused → pure (Left (show refused))
+    Right asked →
+      await service asked >>= \case
+        Left failed → pure (Left (show failed))
+        Right answer → pure (Right (operationIdValue (replacedOperation answer), replacedIncarnation answer, replacedRevision answer, replacedChanged answer))
+
+nativeCell ∷ Service → ArenaLease → Integer → Integer → IO Text
+nativeCell service lease x z = do
+  asked ← cellAt service lease (either (error . show) id (tileCoord x 0 z)) >>= either (fail . show) pure
+  answer ← await service asked >>= either (fail . show) pure
+  pure $ case cellValue answer of
+    Air → "air"
+    Solid material shape → Text.pack (materialIdString material) <> ":" <> number (toInteger (shapeIdValue shape))
+    CornerSolid material corners → Text.pack (materialIdString material) <> ":c" <> number (toInteger (cornerMaskValue corners))
+
+nativeRemove ∷ Service → ArenaLease → Integer → Integer → IO ()
+nativeRemove service lease x z = do
+  asked ← removeAt service lease (either (error . show) id (tileCoord x 0 z)) Nothing >>= either (fail . show) pure
+  await service asked >>= either (fail . show) (const (pure ()))
+
+nativeAcknowledge ∷ Service → ArenaLease → Integer → IO Acknowledgment
+nativeAcknowledge service lease n = acknowledgeReceipt service lease (operation n) >>= either (fail . show) pure
+
+-- | The receipt slots held and, of them, reserved.
+slots ∷ Service → ArenaLease → IO (Maybe (Int, Int))
+slots service lease = atomically (inspectReceiptsSTM service lease)
+
+-- | Discovery limits holding one unfinished obligation: a pair with two shape changes could never be admitted.
+oneObligation ∷ D.DiscoveryLimits
+oneObligation = either (error . show) id (D.mkDiscoveryLimits (D.DiscoverySpec 64 100000 100000 1048576 4194304 1 50331648 1024))
+
+-- The yard and the doorway -------------------------------------------------------------------------------------
+
+yardPair ∷ Text
+yardPair = "asking(101, 0, {entry(15, 0, SOIL, AIR), entry(16, 1, AIR, SOIL)})"
+
+yardPairNative ∷ [Edit]
+yardPairNative = [(16, 1, Air, soil), (15, 0, soil, Air)]
+
+yardSteps ∷ [Step]
+yardSteps =
+  [ -- the reply of the pair is lost: the script discards it once it has settled, and credits nothing
+    Step "sent" ("V.sent = api.terrain.replace(A, " <> yardPair <> ") TEST_AWAIT_SETTLED() return nil") "return ''"
+  , now "discarded" "api.request.cancel(V.sent)"
+  , -- a removal and a narrowing of a source alone add only void
+    replacing "source removal" "asking(102, 1, {entry(14, 0, SOIL, AIR)})"
+  , replacing "source narrowing" "asking(103, 2, {entry(13, 0, SOIL, {material = 'soil', corner_mask = 14})})"
+  , hold "native replayed"
+  , -- the script replays what the native client asked for, its own entries reversed, after later edits
+    replacing "lua replays native" "asking(201, 4, {entry(17, 1, AIR, SOIL), entry(12, 0, SOIL, AIR)})"
+  , replacing "again" "asking(201, 4, {entry(12, 0, SOIL, AIR), entry(17, 1, AIR, SOIL)})"
+  , now "credited" "TOTAL"
+  , now "ack native" "api.terrain.acknowledge(A, 201)"
+  , now "ack again" "api.terrain.acknowledge(A, 201)"
+  , now "ack never held" "api.terrain.acknowledge(A, 999)"
+  , cellStep "source" 15 0
+  , cellStep "yard" 16 1
+  , cellStep "narrowed" 13 0
+  , Step "west" "return api.terrain.region(A, {x = 0, y = 0, z = 0})" "return region(v, 16)"
+  , Step "east" "return api.terrain.region(A, {x = 1, y = 0, z = 0})" "return region(v, 257)"
+  ]
+
+-- | The doorway's readings, before and after: both cells with what is known of them, and the arena's two revisions.
+doorwayReadings ∷ Text → [Step]
+doorwayReadings when' =
+  [ Step (when' <> " west") "return api.terrain.region(A, {x = 0, y = 0, z = 0})" "return region(v, 16)"
+  , Step (when' <> " east") "return api.terrain.region(A, {x = 1, y = 0, z = 0})" "return region(v, 1)"
+  , Step (when' <> " status") "return api.terrain.status(A)" "return v.content_revision .. ' ' .. v.knowledge_revision"
+  ]
+
+doorwaySteps ∷ [Step]
+doorwaySteps =
+  -- a receipt retained before the refusal: it asks for what the cell holds, so it advances nothing
+  [replacing "kept" "asking(4, 0, {entry(14, 0, SOIL, SOIL)})"]
+    <> doorwayReadings "before"
+    <> [replacing "sealing" "asking(5, 0, {entry(15, 0, SOIL, AIR), entry(16, 0, AIR, SOIL)})"]
+    <> doorwayReadings "after"
+    <> [ replacing "kept replayed" "asking(4, 0, {entry(14, 0, SOIL, SOIL)})"
+       , now "credited" "TOTAL"
+       , now "ack refused" "api.terrain.acknowledge(A, 5)"
+       , hold "native refused"
+       , -- the refusal kept nothing: its identity is free for what the game asks next
+         replacing "source only" "asking(5, 0, {entry(15, 0, SOIL, AIR)})"
+       ]
+
+-- Staleness, identities and tags ----------------------------------------------------------------------------
+
+staleSteps ∷ [Step]
+staleSteps =
+  [ replacing "stale destination" "asking(1, 0, {entry(15, 0, SOIL, AIR), entry(16, 1, SOIL, AIR)})"
+  , replacing "stale revision" "asking(1, 7, {entry(15, 0, SOIL, AIR)})"
+  , replacing "stale incarnation" "{operation = 1, incarnation = V.inc.incarnation + 1, revision = 0, cells = {entry(15, 0, SOIL, AIR)}}"
+  , replacing "corner 15 is not side 0" "asking(1, 0, {entry(15, 0, {material = 'soil', corner_mask = 15}, AIR)})"
+  , Step "stale pick" "return api.terrain.replace(A, {operation = 1, cells = {entry(15, 0, SOIL, AIR)}}, TEST_PICK(2))" "return credit(v)"
+  , cellStep "source kept" 15 0
+  , cellStep "yard kept" 16 1
+  , Step "picked" "return api.terrain.replace(A, {operation = math.maxinteger, cells = {entry(15, 0, SOIL, {material = 'soil', corner_mask = 15})}}, TEST_PICK(1))" "return credit(v)"
+  , cellStep "corner" 15 0
+  , replacing "back to side" "asking(2, 1, {entry(15, 0, {material = 'soil', corner_mask = 15}, SOIL)})"
+  , cellStep "side" 15 0
+  , replacing "conflict" "asking(2, 2, {entry(15, 0, SOIL, AIR)})"
+  , -- the retry with the pick is the identical request, whatever has been edited since
+    Step "picked again" "return api.terrain.replace(A, {operation = math.maxinteger, cells = {entry(15, 0, SOIL, {material = 'soil', corner_mask = 15})}}, TEST_PICK(1))" "return credit(v)"
+  , now "credited" "TOTAL"
+  ]
+
+refusals ∷ [Case]
+refusals =
+  [ Case "no arguments" "api.terrain.replace()" (Refused ["expected 3 values, found 0"])
+  , Case "four arguments" "api.terrain.replace(A, R(), nil, nil)" (Refused ["expected 3 values, found 4"])
+  , Case "operation zero" "api.terrain.replace(A, R({operation = 0}))" (Refused ["at least 1"])
+  , Case "operation negative" "api.terrain.replace(A, R({operation = -1}))" (Refused ["at least 1"])
+  , Case "operation a float" "api.terrain.replace(A, R({operation = 1.0}))" (Refused ["a float where an integer is declared"])
+  , Case "a negative revision" "api.terrain.replace(A, R({revision = -1}))" (Refused ["revision must not be negative"])
+  , Case "no incarnation" "api.terrain.replace(A, {operation = 1, revision = 0, cells = {E}})" (Refused ["or a pick"])
+  , Case "a pick and an observation" "api.terrain.replace(A, R(), TEST_PICK(1))" (Refused ["leave both out"])
+  , Case "no cells" "api.terrain.replace(A, R({cells = {}}))" (Refused ["one or two cells"])
+  , Case "three cells" "api.terrain.replace(A, R({cells = {E, entry(1, 0, SOIL, AIR), entry(2, 0, SOIL, AIR)}}))" (Refused ["one or two cells"])
+  , Case "one cell twice" "api.terrain.replace(A, R({cells = {E, E}}))" (Refused ["names one cell twice"])
+  , Case "an unknown field" "api.terrain.replace(A, R({tint = 1}))" (Refused ["tint"])
+  , Case "no final" "api.terrain.replace(A, R({cells = {{x = 0, y = 0, z = 0, observed = SOIL}}}))" (Refused ["final"])
+  , Case "both discriminators" "api.terrain.replace(A, R({cells = {entry(0, 0, {material = 'soil', shape = 0, corner_mask = 15}, AIR)}}))" (Refused ["both a shape and a corner_mask"])
+  , Case "air with a material" "api.terrain.replace(A, R({cells = {entry(0, 0, SOIL, {air = true, material = 'soil'})}}))" (Refused ["that is air carries no material"])
+  , Case "an undeclared material" "api.terrain.replace(A, R({cells = {entry(0, 0, SOIL, {material = 'ghost', shape = 0})}}))" (Refused ["material the arena does not hold"])
+  , Case "a corner solid of mask 0" "api.terrain.replace(A, R({cells = {entry(0, 0, SOIL, {material = 'soil', corner_mask = 0})}}))" (Refused ["a solid with no corner"])
+  , Case "a material with a control character" "api.terrain.replace(A, R({cells = {entry(0, 0, SOIL, {material = 'a\\1b', shape = 0})}}))" (Refused ["not a terrain material identifier"])
+  , Case "a cell outside the range" "api.terrain.replace(A, R({cells = {entry(1 << 62, 0, SOIL, AIR)}}))" (Refused ["outside the supported range"])
+  , Case "a forged pick" "api.terrain.replace(A, {operation = 1, cells = {E}}, TEST_PICK(99))" (Refused ["a terrain_pick handle that has ended"])
+  , Case "another instance's pick" "api.terrain.replace(A, {operation = 1, cells = {E}}, TEST_PICK(2))" (Refused ["belongs to another instance"])
+  , Case "acknowledge zero" "api.terrain.acknowledge(A, 0)" (Refused ["at least 1"])
+  , Case "acknowledge a float" "api.terrain.acknowledge(A, 1.0)" (Refused ["a float where an integer is declared"])
+  , Case "acknowledge a string arena" "api.terrain.acknowledge('main', 1)" (Refused ["expected capability"])
+  , Case "acknowledge nothing" "api.terrain.acknowledge(A)" (Refused ["expected 2 values, found 1"])
+  , Case "an incarnation of no arena" "api.terrain.incarnation('main')" (Refused ["expected capability"])
+  ]
+
+refusalScript ∷ Script
+refusalScript =
+  script
+    { scPrelude =
+        terrainPrelude
+          <> ["local V = {}"]
+          <> replacementPrelude
+          <> [ "local A"
+             , "local E = entry(0, 0, SOIL, AIR)"
+             , "local function R(changes) local r = {operation = 1, incarnation = 0, revision = 0, cells = {E}} for k, v in pairs(changes or {}) do r[k] = v end return r end"
+             ]
+    , scInit = ["self.open = api.terrain.open('main', DEF)"]
+    , scUpdate =
+        [ "if not self.ran then"
+        , "  local t = settle(api, self.open)"
+        , "  if t then"
+        , "    self.ran = true"
+        , "    A = t.value"
+        ]
+          <> map (("    " <>) . caseLua) refusals
+          <> [ "    print('done')"
+             , "  end"
+             , "end"
+             ]
+    }
+
+-- The table ---------------------------------------------------------------------------------------------------
+
+-- | A request that asks for what the cell holds: it commits unchanged and keeps a receipt.
+keeping ∷ Integer → Text
+keeping n = "asking(" <> number n <> ", 0, {entry(0, 0, SOIL, SOIL)})"
+
+tableSteps ∷ [Step]
+tableSteps =
+  [replacing ("kept " <> number n) (keeping n) | n ← [1 .. 8]]
+    <> [ replacing "full" (keeping 9)
+       , replacing "replay while full" (keeping 1)
+       , replacing "conflict while full" "asking(1, 0, {entry(1, 0, SOIL, SOIL)})"
+       , hold "native acknowledged"
+       , replacing "freed by native" (keeping 9)
+       , now "ack lua" "api.terrain.acknowledge(A, 9)"
+       , replacing "slot reused" (keeping 10)
+       , hold "closed"
+       , now "ack closed" "api.terrain.acknowledge(A, 3)"
+       , replacing "replace closed" (keeping 11)
+       , Step "incarnation closed" "return api.terrain.incarnation(A)" "return 'ok'"
+       , Step "released" "api.terrain.release(A) print('ack released', pcall(api.terrain.acknowledge, A, 3)) return nil" "return ''"
+       ]
+
+-- | A replacement held in flight: acknowledged and repeated while it is, then cancelled.
+flightSteps ∷ [Step]
+flightSteps =
+  [ Step "sent" ("V.sent = api.terrain.replace(A, " <> flightPair <> ") TEST_WAIT('in flight') return nil") "return ''"
+  , now "ack in flight" "api.terrain.acknowledge(A, 7)"
+  , replacing "identical in flight" flightPair
+  , now "cancel" "api.request.cancel(V.sent)"
+  , now "take" "api.request.take(V.sent).status"
+  , hold "released"
+  , cellStep "source after" 15 0
+  , cellStep "yard after" 16 1
+  , now "ack after" "api.terrain.acknowledge(A, 7)"
+  , replacing "asked again" flightPair
+  ]
+  where
+    flightPair = "asking(7, 0, {entry(15, 0, SOIL, AIR), entry(16, 1, AIR, SOIL)})"
+
+-- | Through the creator's own lease, which alone may retry: the first arena of a fresh service is incarnation 0.
+storageSteps ∷ [Step]
+storageSteps =
+  [ Step "io" ("TEST_WAIT('io') return api.terrain.replace(A, " <> pair <> ")") "return credit(v)"
+  , cellStep "unchanged" 15 0
+  , Step "retry" "return api.terrain.retry_storage(A)" "return v.storage.state"
+  , replacing "again" pair
+  , now "credited" "TOTAL"
+  ]
+  where
+    pair = "{operation = 2, incarnation = 0, revision = 0, cells = {entry(15, 0, SOIL, AIR), entry(16, 1, AIR, SOIL)}}"
+
+ceilingScript ∷ Script
+ceilingScript =
+  script
+    { scPrelude =
+        terrainPrelude
+          <> ["local V = {}"]
+          <> replacementPrelude
+          <> [ "local FIRST = {operation = 1, incarnation = 0, revision = 39, cells = {entry(15, 0, SOIL, AIR)}}"
+             , "local SAME = {operation = 2, incarnation = 0, revision = 40, cells = {entry(14, 0, SOIL, SOIL)}}"
+             , "local PAST = {operation = 3, incarnation = 0, revision = 40, cells = {entry(14, 0, SOIL, AIR)}}"
+             , "local ASKS = {FIRST, SAME, FIRST, PAST}"
+             ]
+    , scInit = ["self.s = 0", "self.q = api.terrain.attach_host()"]
+    , scUpdate =
+        [ "if self.s == 0 then"
+        , "  local t = settle(api, self.q)"
+        , "  if t then"
+        , "    self.arena = t.value self.s = 1 self.n = 1"
+        , "    try('above the ceiling', function() return api.terrain.replace(self.arena, {operation = 41, incarnation = 0, revision = 39, cells = FIRST.cells}) end)"
+        , "    self.r = api.terrain.replace(self.arena, ASKS[1])"
+        , "  end"
+        , "elseif self.s == 1 then"
+        , "  local r = settle(api, self.r)"
+        , "  if r then"
+        , "    print('answer ' .. self.n, r.status, rtext(r.value))"
+        , "    self.n = self.n + 1"
+        , "    self.r = api.terrain.replace(self.arena, ASKS[self.n])"
+        , "    if self.n == 4 then print('issued') self.s = 2 end"
+        , "  end"
+        , "end"
+        ]
+    }
+
+-- The offload ---------------------------------------------------------------------------------------------------
+
+-- | Cells inside the extent (two by one by two) the tight limits load: a source in region 0 and its destination above the ground
+-- of region 1, with enough other regions read afterwards that both are evicted.
+offloadSteps ∷ [Step]
+offloadSteps =
+  [ replacing "moved" offloadPair
+  ]
+    <> [cellStep ("elsewhere " <> number n) (16 * n) 0 | n ← [2 .. 19]]
+    <> [ hold "evicted"
+       , cellStep "source reloaded" 1 0
+       , cellStep "yard reloaded" 16 1
+       , replacing "replayed" offloadPair
+       ]
+  where
+    offloadPair = "asking(1, 0, {entry(1, 0, SOIL, AIR), entry(16, 1, AIR, SOIL)})"
+
+spec ∷ Spec
+spec = describe "Terrain replacement" $ do
+  it "settles an open-yard pair across regions and source-only edits, replays a lost reply from the other client with its entries reversed, and credits and acknowledges once" $
+    withRig $ \rig → do
+      let service = rgService rig
+      withShared rig yardSpec yardSteps ["native replayed"] $ \lease world → do
+        entered rig world "native replayed"
+        -- the script's lost pair, replayed natively after its two later edits and one more of the host's
+        nativeRemove service lease 11 0
+        nativeReplace service lease 101 (requestAt 0 yardPairNative) `shouldReturn` Right (101, ArenaId 0, Revision 1, True)
+        nativeAcknowledge service lease 101 `shouldReturn` Acknowledged
+        nativeAcknowledge service lease 101 `shouldReturn` NotRetained
+        -- and the other way round: the host asks, its reply is lost, and another edit follows
+        nativeReplace service lease 201 (requestAt 4 [(12, 0, soil, Air), (17, 1, Air, soil)]) `shouldReturn` Right (201, ArenaId 0, Revision 5, True)
+        nativeRemove service lease 10 0
+        signalRig rig "native replayed"
+        printed ← finished world
+        printed `shouldContain` ["inc\tsuccess\t0"]
+        printed `shouldContain` ["discarded\talready_settled"]
+        printed `shouldContain` ["source removal\tsuccess\t102 0 2 true", "source narrowing\tsuccess\t103 0 3 true"]
+        printed `shouldContain` ["lua replays native\tsuccess\t201 0 5 true", "again\tsuccess\t201 0 5 true"]
+        -- the script's ledger holds its two source edits and the replayed pair, each once; the pair whose reply it lost it never recorded
+        printed `shouldContain` ["credited\t30", "ack native\tacknowledged", "ack again\tnot_retained", "ack never held\tnot_retained"]
+        printed `shouldSatisfy` any ("west\tsuccess\tair/" `Text.isPrefixOf`)
+        printed `shouldSatisfy` any ("east\tsuccess\tsoil:0/" `Text.isPrefixOf`)
+        slots service lease `shouldReturn` Just (2, 0)
+        printed `shouldContain` ["source\tsuccess\tair 6", "yard\tsuccess\tsoil:0 6", "narrowed\tsuccess\tsoil:c14 6"]
+        nativeCell service lease 15 0 `shouldReturn` "air"
+        nativeCell service lease 16 1 `shouldReturn` "soil:0"
+        nativeCell service lease 13 0 `shouldReturn` "soil:c14"
+
+  it "refuses the exchange into a sole doorway as may_seal, as the native client is refused it, leaving both cells, what is known of them and the receipts" $
+    withRig $ \rig → do
+      let service = rgService rig
+      withShared rig doorwaySpec doorwaySteps ["native refused"] $ \lease world → do
+        entered rig world "native refused"
+        nativeReplace service lease 6 (requestAt 0 [(15, 0, soil, Air), (16, 0, Air, soil)]) `shouldReturn` Left "Failed MaySeal"
+        nativeCell service lease 15 0 `shouldReturn` "soil:0"
+        nativeCell service lease 16 0 `shouldReturn` "air"
+        slots service lease `shouldReturn` Just (1, 0)
+        signalRig rig "native refused"
+        printed ← finished world
+        printed `shouldContain` ["sealing\tfailure\tmay_seal"]
+        let readings label = [Text.drop (Text.length label) line | line ← printed, label `Text.isPrefixOf` line]
+        forM_ ["west", "east", "status"] $ \what → do
+          readings ("before " <> what <> "\t") `shouldSatisfy` ((== 1) . length)
+          readings ("after " <> what <> "\t") `shouldBe` readings ("before " <> what <> "\t")
+        -- the refused pair earned nothing: the ledger holds the receipt kept before it, once
+        forM_ ["kept replayed\tsuccess\t4 0 0 false", "credited\t10", "ack refused\tnot_retained", "source only\tsuccess\t5 0 1 true"] $ \line →
+          printed `shouldContain` [line]
+        nativeCell service lease 16 0 `shouldReturn` "air"
+        slots service lease `shouldReturn` Just (2, 0)
+
+  it "settles stale_view for a stale cell, revision, incarnation or pick with neither cell changed, keeps air, side 0 and corner 15 apart, and keeps identities exact" $
+    withRig $ \rig → do
+      let service = rgService rig
+      _ ← issuePick (rgPicks rig) "inst-1" (Precondition (ArenaId 0) (Revision 0))
+      _ ← issuePick (rgPicks rig) "inst-1" (Precondition (ArenaId 0) (Revision 5))
+      withShared rig yardSpec staleSteps [] $ \lease world → do
+        printed ← finished world
+        forM_ ["stale destination", "stale revision", "stale incarnation", "corner 15 is not side 0", "stale pick"] $ \label →
+          printed `shouldContain` [label <> "\tfailure\tstale_view"]
+        printed `shouldContain` ["source kept\tsuccess\tsoil:0 0", "yard kept\tsuccess\tair 0"]
+        printed `shouldContain` ["picked\tsuccess\t9223372036854775807 0 1 true", "corner\tsuccess\tsoil:c15 1"]
+        printed `shouldContain` ["back to side\tsuccess\t2 0 2 true", "side\tsuccess\tsoil:0 2"]
+        printed `shouldContain` ["conflict\tfailure\tidentity_conflict"]
+        printed `shouldContain` ["picked again\tsuccess\t9223372036854775807 0 1 true", "credited\t20"]
+        -- the native client names the pick's observation to be the identical request
+        nativeReplace service lease 9223372036854775807 (requestAt 0 [(15, 0, soil, fullCorners)])
+          `shouldReturn` Right (9223372036854775807, ArenaId 0, Revision 1, True)
+        nativeAcknowledge service lease 9223372036854775807 `shouldReturn` Acknowledged
+
+  it "refuses every malformed or invalid replacement and acknowledgment as an ordinary error that keeps nothing" $
+    withRig $ \rig → do
+      _ ← issuePick (rgPicks rig) "inst-1" (Precondition (ArenaId 0) (Revision 0))
+      _ ← issuePick (rgPicks rig) "inst-2" (Precondition (ArenaId 0) (Revision 0))
+      withWorld fixedM1Profile (Layout [("lua/main.lua", scriptSource refusalScript)]) $ \world _ runtime →
+        withFvm world runtime (presentationOver rig) $ \fvm → do
+          _ ← spawn world fvm "modules-test" mainPath
+          printed ← finished world
+          checkCases refusals printed
+          observeCell rig (arenaName rig "modules-test" "main") (0, 0, 0) `shouldReturn` (0, Just "soil")
+
+  it "refuses a pair with more shape changes than the discovery limits hold as an ordinary error naming EditTooLarge, and commits one that fits" $
+    withRigConfig defaultConfig {configDiscovery = oneObligation} $ \rig → do
+      let steps =
+            [ now "too large" "pcall(api.terrain.replace, A, asking(1, 0, {entry(15, 0, SOIL, AIR), entry(14, 0, SOIL, AIR)}))"
+            , replacing "one change" "asking(1, 0, {entry(15, 0, SOIL, AIR), entry(14, 0, SOIL, SOIL)})"
+            ]
+      withShared rig yardSpec steps [] $ \_ world → do
+        printed ← finished world
+        printed `shouldSatisfy` any (\line → "too large\tfalse\t" `Text.isPrefixOf` line && "EditTooLarge" `Text.isInfixOf` line)
+        printed `shouldContain` ["one change\tsuccess\t1 0 1 true"]
+
+  it "answers a full table with receipt_capacity while retained receipts replay, frees a slot by either client's acknowledgment, and reads a closed arena as closed" $
+    withRig $ \rig → do
+      let service = rgService rig
+      withShared rig yardSpec tableSteps ["native acknowledged", "closed"] $ \lease world → do
+        entered rig world "native acknowledged"
+        slots service lease `shouldReturn` Just (8, 0)
+        nativeAcknowledge service lease 2 `shouldReturn` Acknowledged
+        signalRig rig "native acknowledged"
+        entered rig world "closed"
+        -- the creator's last owner lease closes the arena under the script's attachment
+        void (releaseLease service lease)
+        signalRig rig "closed"
+        printed ← finished world
+        forM_ [1 .. 8] $ \n → printed `shouldContain` ["kept " <> number n <> "\tsuccess\t" <> number n <> " 0 0 false"]
+        printed `shouldContain` ["full\tfailure\treceipt_capacity", "replay while full\tsuccess\t1 0 0 false", "conflict while full\tfailure\tidentity_conflict"]
+        printed `shouldContain` ["freed by native\tsuccess\t9 0 0 false", "ack lua\tacknowledged", "slot reused\tsuccess\t10 0 0 false"]
+        printed `shouldContain` ["ack closed\tarena_closed", "replace closed\tfailure\tarena_closed", "incarnation closed\tfailure\tarena_closed"]
+        -- a released handle is no handle at all
+        printed `shouldSatisfy` any ("ack released\tfalse\t" `Text.isPrefixOf`)
+
+  it "answers not_settled and receipt_capacity for an operation in flight, and a cancellation that wins keeps neither cell nor receipt" $ do
+    gate ← newGate
+    withRigProbe defaultConfigForRaces (gatedProbe (\p → case p of PointStaging _ → True; _ → False) gate) $ \rig → do
+      let service = rgService rig
+      withShared rig yardSpec flightSteps ["in flight", "released"] $ \lease world → (`finally` openGate gate) $ do
+        entered rig world "in flight"
+        awaitReached gate
+        signalRig rig "in flight"
+        entered rig world "released"
+        openGate gate
+        -- the reservation ends with the cancelled request, at the owner's safe point at the latest
+        bounded . atomically $ inspectReceiptsSTM service lease >>= \held → if held == Just (0, 0) then pure () else retry
+        signalRig rig "released"
+        printed ← finished world
+        printed `shouldContain` ["ack in flight\tnot_settled"]
+        printed `shouldContain` ["identical in flight\tfailure\treceipt_capacity"]
+        printed `shouldContain` ["cancel\tcancelled", "take\tcancelled"]
+        printed `shouldContain` ["source after\tsuccess\tsoil:0 0", "yard after\tsuccess\tair 0", "ack after\tnot_retained", "asked again\tsuccess\t7 0 1 true"]
+
+  it "settles storage_io for a replacement whose write fails, changes neither cell and keeps no receipt, and commits it after the retry" $ do
+    faults ← newFaults
+    withRigPort defaultConfig noProbe noTerrainHooks (seamPort faults) $ \rig → do
+      withWorld fixedM1Profile (Layout [("lua/main.lua", scriptSource (stepsScript "DEF" replacementPrelude storageSteps))]) $ \world _ runtime →
+        withFvm world runtime (presentationOver rig) $ \fvm → (`finally` signalRig rig "io") $ do
+          _ ← spawn world fvm "modules-test" mainPath
+          entered rig world "io"
+          addRule faults 1 isWrite (FailWith 5)
+          signalRig rig "io"
+          printed ← finished world
+          printed `shouldContain` ["io\tfailure\tstorage_io", "unchanged\tsuccess\tsoil:0 0", "retry\tsuccess\tready", "again\tsuccess\t2 0 1 true", "credited\t10"]
+
+  it "commits a replacement that reaches the revision ceiling, answers an unchanged one and a replay there, and settles one that would pass it as the host's defect with nothing committed" $ do
+    (_, ExceptionWithContext _ raised) ←
+      fatalWorld (counts [(LuaIntegerMaximum, 40)]) (Layout [("lua/main.lua", scriptSource ceilingScript)]) $ \world control runtime →
+        withRigConfig defaultConfig {configFirstRevision = 39} $ \rig → do
+          let service = rgService rig
+          (lease, injection) ← publish rig yardSpec
+          withFvm world runtime ((presentationOver rig) {shTerrain = Just (injection, rgSession rig)}) $ \fvm → do
+            _ ← spawn world fvm "modules-test" mainPath
+            untilPrinted world "issued"
+            printed ← outLines world
+            printed `shouldSatisfy` any ("above the ceiling => false ; " `Text.isPrefixOf`)
+            printed `shouldContain` ["answer 1\tsuccess\t1 0 40 true", "answer 2\tsuccess\t2 0 40 false", "answer 3\tsuccess\t1 0 40 true"]
+            void (awaitEnded control fvm)
+            -- the host's own lease keeps the arena: the replacement that would have passed the ceiling changed nothing
+            nativeCell service lease 14 0 `shouldReturn` "soil:0"
+            (fmap viewRevision <$> inspectArena service lease) `shouldReturn` Just (Revision 40)
+    show (raised ∷ SomeException) `shouldSatisfy` Text.isInfixOf "ProviderDefect" . Text.pack
+
+  it "reads the same final cells natively and in Lua, and replays the retained receipt, after the regions of a replacement are evicted and loaded again" $
+    withRigConfig tightRigConfig $ \rig → do
+      let service = rgService rig
+      withShared rig yardSpec offloadSteps ["evicted"] $ \lease world → do
+        entered rig world "evicted"
+        -- the reads of other regions have evicted both of the replacement's
+        resident ← map regionCoord . modelRegions <$> inspectModel service
+        filter (`elem` resident) [RegionCoord 0 0 0, RegionCoord 1 0 0] `shouldBe` []
+        signalRig rig "evicted"
+        printed ← finished world
+        forM_ ["moved\tsuccess\t1 0 1 true", "source reloaded\tsuccess\tair 1", "yard reloaded\tsuccess\tsoil:0 1", "replayed\tsuccess\t1 0 1 true"] $ \line →
+          printed `shouldContain` [line]
+        cells ← forM [(1, 0), (16, 1)] $ \(x, z) → nativeCell service lease x z
+        cells `shouldBe` ["air", "soil:0"]
+        nativeReplace service lease 1 (requestAt 0 [(16, 1, Air, soil), (1, 0, soil, Air)]) `shouldReturn` Right (1, ArenaId 0, Revision 1, True)

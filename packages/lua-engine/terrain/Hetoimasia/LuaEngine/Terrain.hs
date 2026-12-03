@@ -88,9 +88,11 @@ import Hetoimasia.LuaEngine.Facade
   ( TerrainCell (..)
   , TerrainColumnAsk (..)
   , TerrainDefinition (..)
+  , TerrainChange (..)
   , TerrainExpected (..)
   , TerrainInjection (..)
   , TerrainRegion (..)
+  , TerrainReplacement (..)
   , TerrainLayer (..)
   , TerrainPatch (..)
   , TerrainPatchValue (..)
@@ -105,6 +107,8 @@ import Hetoimasia.LuaEngine.Facade
   , terrainRegionCells
   , terrainRegionValueSchema
   , terrainRemoveValueSchema
+  , terrainReplaceValueSchema
+  , terrainIncarnationValueSchema
   , terrainRetryValueSchema
   , terrainGrowValueSchema
   , terrainStatusValueSchema
@@ -150,7 +154,7 @@ import Hetoimasia.Terrain.Changes (ChangeLimits (..), changesFromRuns)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord, axisValue, composeTile, decomposeTile, localX, localY, localZ, mkLocalCoord, regionLevels, tileCoord)
 import Hetoimasia.Terrain.Discovery (CellKnowledge (..), SolidKnowledge (..), VoidKnowledge (..), regionKnowledgeAt)
 import Hetoimasia.Terrain.Query (Occupied (..), QueryLimits (..), Run (..), cellAt, defaultQueryLimits)
-import Hetoimasia.Terrain.Residency (Revision (..), limitExtent, limitHoldRegions, limitQueryRegions)
+import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..), limitExtent, limitHoldRegions, limitQueryRegions)
 import Hetoimasia.LuaEngine.Terrain.Internal.Arbitration
   ( ArbitrationHooks (..)
   , Claim (..)
@@ -165,6 +169,7 @@ import Hetoimasia.Terrain.Runtime
   ( Answer (..)
   , ArenaLease
   , ArenaStatus (..)
+  , ArenaView (..)
   , Condition (..)
   , DiscoveryState (..)
   , GrowAnswer (..)
@@ -178,6 +183,7 @@ import Hetoimasia.Terrain.Runtime
   , Failure (..)
   , Precondition (..)
   , RemoveAnswer (..)
+  , ReplaceAnswer (..)
   , Refused (..)
   , RegionBorrow
   , RegionPart (..)
@@ -186,6 +192,7 @@ import Hetoimasia.Terrain.Runtime
   , Service
   , Settlement (..)
   , SurfaceAnswer (..)
+  , acknowledgeReceipt
   , endClient
   , inspectConfig
   , regionBorrowSnapshot
@@ -199,6 +206,7 @@ import Hetoimasia.Terrain.Runtime
   , releaseRegionBorrowSTM
   )
 import qualified Hetoimasia.Terrain.Runtime as Terrain
+import Hetoimasia.Terrain.Runtime.Receipt (Acknowledgment (..), OperationId, ReceiptEntry (..), ReceiptRequest, mkOperationId, mkReceiptRequest, operationIdValue)
 import Hetoimasia.Terrain.Runtime.Settlement
   ( Endpoint (..)
   , PreparedSettlement (..)
@@ -212,6 +220,7 @@ import Hetoimasia.Terrain.Runtime.Settlement
   , narrowWith
   , openArenaWithOptions
   , removeWith
+  , replaceWith
   , retryWith
   , borrowHeldSTM
   , releaseArenaLeaseSTM
@@ -383,7 +392,7 @@ newtype SettlementRejected = SettlementRejected Text
 instance Exception SettlementRejected
 
 -- | The expected failure codes the terrain requests supply (D-19, the manager's two authorizations, TRA-23's seven storage
--- codes and the edit capacity code): the only codes a terrain reply may carry. Any other outcome of the service is a defect of the host. Each endpoint declares
+-- codes, the edit capacity code and a replacement's three): the only codes a terrain reply may carry. Any other outcome of the service is a defect of the host. Each endpoint declares
 -- the subset it can settle with ('terrainCodesFor').
 terrainCodes ∷ [Text]
 terrainCodes =
@@ -402,20 +411,26 @@ terrainCodes =
   , "storage_integrity"
   , "storage_size_not_increased"
   , "edit_capacity"
+  , "may_seal"
+  , "identity_conflict"
+  , "receipt_capacity"
   ]
 
 -- | The expected codes of one terrain endpoint (by its name): the seven of TRA-5 for the calls that had them, and the storage codes
 -- the service's own classification ("Hetoimasia.Terrain.Runtime.Backed.Backend") can settle that command with. A narrowing meets a removal's. An open meets a
 -- complex source, an unsupported or unreservable file and an I/O failure of its open; a read meets the I/O and integrity failures of
--- the pages it reads; a removal meets every pause (and settles at once with it while the arena holds) and the pending-work limits; a growth meets its
+-- the pages it reads; a removal meets every pause (and settles at once with it while the arena holds) and the pending-work limits; a replacement
+-- meets a removal's, the refusal of the detour test, a conflicting operation identity and a receipt table with no slot; a growth meets its
 -- reservation's refusals, an I/O failure (its allocation, or the release of an earlier extra) and a smaller size; a retry meets the
 -- I/O failure of an extra's release (its probes' failures are recorded as pauses, never its settlement). An attach meets none, and a
--- status, which the adapter settles itself, only its arena's closure, and a regional read the same. A storage code an endpoint does not declare is a defect there.
+-- status and an incarnation read, which the adapter settles itself, only their arena's closure, and a regional read the same. A storage code an endpoint does not declare is a defect there.
 terrainCodesFor ∷ Text → [Text]
 terrainCodesFor name
   | name == openName = base <> ["source_complexity", "storage_unsupported", "reservation_failed", "storage_io"]
   | name `elem` [attachName, attachHostName] = base
   | name `elem` [removeName, narrowName] = base <> ["storage_full", "storage_io", "storage_integrity", "edit_capacity"]
+  | name == replaceName = base <> ["storage_full", "storage_io", "storage_integrity", "edit_capacity", "may_seal", "identity_conflict", "receipt_capacity"]
+  | name == incarnationName = ["arena_closed"]
   | name `elem` [cellName, columnName, surfaceName] = base <> ["storage_io", "storage_integrity"]
   | name == statusName = ["arena_closed"]
   | name == growName = ["arena_closed", "storage_unsupported", "reservation_failed", "storage_io", "storage_size_not_increased"]
@@ -527,6 +542,10 @@ data Ask
   | AskRemove !ArenaLease !TileCoord !(Maybe Precondition)
   | -- | The observed solid and the target corners of a conditional edit: the tile, the expected cell and the target mask.
     AskNarrow !ArenaLease !TileCoord !Cell !CornerMask !(Maybe Precondition)
+  | -- | A conditional replacement: the operation and the exact request its receipt answers.
+    AskReplace !ArenaLease !OperationId !ReceiptRequest
+  | -- | The arena's incarnation: no work of the service, settled at the hand-off like a status.
+    AskIncarnation !ArenaLease
   | -- | A status: no work of the service, a coherent read of its own state, settled at the hand-off.
     AskStatus !ArenaLease
   | AskGrow !ArenaLease !Integer
@@ -700,6 +719,28 @@ services env =
           (Left why, _) → pure (TerrainRefused why)
           (_, Left why) → pure (TerrainRefused why)
           (Right found, Right (expected, corners)) → startOr cell (\tile → start env context narrowName narrowAsk (AskNarrow lease tile expected corners found))
+    , tsReplaceCheck = \identity key replacement pick owner values →
+        firstRefusal
+          [ pure (either Just (const Nothing) (entriesOf replacement))
+          , pure (operationRefusal env (trOperation replacement))
+          , pickCheck env identity pick
+          , leaseCheck env identity key replaceAsk owner values
+          , answerCheck env terrainReplaceValueSchema LargestReplace owner values
+          , pure (either Just (extentRefusal env . concatMap (cellPlaces . entryTile)) (entriesOf replacement))
+          ]
+    , tsReplaceStart = \identity key replacement pick context → withArena env key $ \lease → do
+        precondition ← pickPrecondition env identity pick
+        case precondition >>= (`replacementOf` replacement) of
+          Left why → pure (TerrainRefused why)
+          Right (operation, request) → start env context replaceName replaceAsk (AskReplace lease operation request)
+    , tsIncarnationCheck = \identity key owner values →
+        firstRefusal
+          [ leaseCheck env identity key incarnationAsk owner values
+          , m1ReplyCheck (tvRequests (envVm env)) incarnationAsk terrainIncarnationValueSchema (largestReply env LargestIncarnation) owner values
+          ]
+    , tsIncarnationStart = \_ key context → withArena env key $ \lease → start env context incarnationName incarnationAsk (AskIncarnation lease)
+    , tsAcknowledgeCheck = acknowledgeCheck env
+    , tsAcknowledge = acknowledge env
     , tsStatusCheck = \identity key owner values →
         firstRefusal
           [ leaseCheck env identity key statusAsk owner values
@@ -754,6 +795,8 @@ services env =
       , endpoint env surfaceName terrainSurfaceValueSchema
       , endpoint env removeName terrainRemoveValueSchema
       , endpoint env narrowName terrainRemoveValueSchema
+      , endpoint env replaceName terrainReplaceValueSchema
+      , endpoint env incarnationName terrainIncarnationValueSchema
       , endpoint env statusName terrainStatusValueSchema
       , endpoint env growName terrainGrowValueSchema
       , endpoint env retryName terrainRetryValueSchema
@@ -765,7 +808,7 @@ services env =
       AlreadyReleased → "already_released"
 
 -- | The endpoint names of the requests.
-openName, attachName, attachHostName, cellName, columnName, surfaceName, removeName, narrowName, statusName, growName, retryName, regionName ∷ Text
+openName, attachName, attachHostName, cellName, columnName, surfaceName, removeName, narrowName, replaceName, incarnationName, statusName, growName, retryName, regionName ∷ Text
 openName = "terrain_open"
 attachName = "terrain_attach"
 attachHostName = terrainHostAttachEndpoint
@@ -774,6 +817,8 @@ columnName = "terrain_column"
 surfaceName = "terrain_surface"
 removeName = "terrain_remove"
 narrowName = "terrain_narrow"
+replaceName = "terrain_replace"
+incarnationName = "terrain_incarnation"
 statusName = "terrain_status"
 growName = "terrain_grow_storage"
 retryName = "terrain_retry_storage"
@@ -850,13 +895,15 @@ drainRetired env = atomically (pruneClaims (names (envFacade env)) >> pruneFaile
 -- The asks ------------------------------------------------------------------------------------------------------
 
 -- | Each request's ask, declaring exactly the expected codes its endpoint can settle with ('terrainCodesFor').
-openAsk, attachAsk, attachHostAsk, readAsk, removeAsk, narrowAsk, statusAsk, growAsk, retryAsk, regionAsk ∷ M1Ask
+openAsk, attachAsk, attachHostAsk, readAsk, removeAsk, narrowAsk, replaceAsk, incarnationAsk, statusAsk, growAsk, retryAsk, regionAsk ∷ M1Ask
 openAsk = leaseAsk "terrain open" (terrainCodesFor openName)
 attachAsk = leaseAsk "terrain attach" (terrainCodesFor attachName)
 attachHostAsk = leaseAsk "terrain host attach" (terrainCodesFor attachHostName)
 readAsk = (m1Ask OptionalRequest "terrain read") {askCodes = terrainCodesFor cellName}
 removeAsk = (m1Ask OptionalRequest "terrain removal") {askCodes = terrainCodesFor removeName}
 narrowAsk = (m1Ask OptionalRequest "terrain narrowing") {askCodes = terrainCodesFor narrowName}
+replaceAsk = (m1Ask OptionalRequest "terrain replacement") {askCodes = terrainCodesFor replaceName}
+incarnationAsk = (m1Ask OptionalRequest "terrain incarnation read") {askCodes = terrainCodesFor incarnationName}
 statusAsk = (m1Ask OptionalRequest "terrain status") {askCodes = terrainCodesFor statusName}
 growAsk = (m1Ask OptionalRequest "terrain storage growth") {askCodes = terrainCodesFor growName}
 retryAsk = (m1Ask OptionalRequest "terrain storage retry") {askCodes = terrainCodesFor retryName}
@@ -876,7 +923,7 @@ firstRefusal = \case
   decide : more → decide >>= maybe (firstRefusal more) (pure . Just)
 
 -- | The shape of the largest answer a call can have.
-data Largest = LargestCell | LargestColumn !Int | LargestSurface | LargestRemove | LargestStatus | LargestGrow | LargestRetry | LargestRegion
+data Largest = LargestCell | LargestColumn !Int | LargestSurface | LargestRemove | LargestReplace | LargestIncarnation | LargestStatus | LargestGrow | LargestRetry | LargestRegion
 
 -- | The levels a column ask spans.
 levelsOf ∷ TerrainColumnAsk → Int
@@ -1098,6 +1145,76 @@ narrowingOf (TerrainExpected material shape) target = do
     shapeOf found = either (const (Left "the observed shape is not a shape identity")) Right (mkShapeId (fromIntegral found))
     maskOf found = either (const (Left "a corner mask is not 0 .. 15")) Right (mkCornerMask (fromIntegral found))
 
+-- | The native cell of an observed or final value: air, a side solid or a corner solid, each kept as the family it names. Whether the
+-- arena declares the material, and whether a corner mask of @0@ is a solid, are the service's to say.
+cellOfValue ∷ TerrainPatchValue → Either Text Cell
+cellOfValue = \case
+  PatchAir → Right Air
+  PatchSolid material shape → do
+    identifier ← either (const (Left "a material is not a terrain material identifier")) Right (mkMaterialId (Text.unpack material))
+    case shape of
+      ShapeSide side → Solid identifier <$> either (const (Left "a shape is not a shape identity")) Right (mkShapeId (fromIntegral side))
+      ShapeCorner corners → CornerSolid identifier <$> either (const (Left "a corner mask is not 0 .. 15")) Right (mkCornerMask (fromIntegral corners))
+
+entriesOf ∷ TerrainReplacement → Either Text [ReceiptEntry]
+entriesOf = traverse entry . trChanges
+  where
+    entry (TerrainChange cell observed final) = ReceiptEntry <$> tileOf cell <*> cellOfValue observed <*> cellOfValue final
+
+-- | The operation and the exact request of a replacement: its observation is the record's or the pick's, never both.
+replacementOf ∷ Maybe Precondition → TerrainReplacement → Either Text (OperationId, ReceiptRequest)
+replacementOf picked replacement = do
+  operation ← maybe (Left "the operation identity must be at least 1") Right (mkOperationId (toInteger (trOperation replacement)))
+  (incarnation, revision) ← case (picked, trObserved replacement) of
+    (Just (Precondition incarnation revision), Nothing) → Right (incarnation, revision)
+    (Nothing, Just (incarnation, revision)) → Right (ArenaId (fromIntegral incarnation), Revision (fromIntegral revision))
+    _ → Left "a replacement takes its observation from the record or from the pick"
+  entries ← entriesOf replacement
+  request ← either (\why → Left (Text.pack (show why))) Right (mkReceiptRequest incarnation revision entries)
+  Right (operation, request)
+
+-- | Whether an operation identity could never be handed back to this VM's scripts.
+operationRefusal ∷ Env → Int64 → Maybe Text
+operationRefusal env operation
+  | toInteger operation > toInteger (tvIntegerCeiling (envVm env)) = Just "the operation identity is above the largest integer this VM hands a script"
+  | otherwise = Nothing
+
+-- Acknowledging -------------------------------------------------------------------------------------------------
+
+-- | Whether an acknowledgment through this handle is refused for good, as a status check's handle is. No bank is asked: an
+-- acknowledgment is no request.
+acknowledgeCheck ∷ Env → Text → Word64 → IO (Maybe Text)
+acknowledgeCheck env identity key = do
+  mine ← ownedBy env identity key
+  if not mine
+    then pure (Just "the arena belongs to another instance")
+    else
+      withLeaseOr
+        (tvLeases (envVm env))
+        key
+        (\why → pure (Just why))
+        ( \(_ ∷ TerrainResource) → do
+            admitting ← atomically (Terrain.serviceAdmitting (service env))
+            pure (if admitting then Nothing else Just "the terrain service is closed")
+        )
+
+-- | Free an operation's receipt through this lease, in the service's own one transaction.
+acknowledge ∷ Env → Word64 → Word64 → IO (Either Text Text)
+acknowledge env key operation =
+  withLeaseOr (tvLeases (envVm env)) key (\why → pure (Left why)) $ \resource →
+    case (resourceLease resource, mkOperationId (toInteger operation)) of
+      (Nothing, _) → pure (Left "the lease has ended")
+      (_, Nothing) → pure (Left "the operation identity must be at least 1")
+      (Just lease, Just found) →
+        acknowledgeReceipt (service env) lease found <&> \case
+          Right Acknowledged → Right "acknowledged"
+          Right NotRetained → Right "not_retained"
+          Right NotSettled → Right "not_settled"
+          Right ArenaGone → Right "arena_closed"
+          Left RefusedClosed → Left "the terrain service is closed"
+          Left RefusedAuthority → Left "the arena handle is not this service's authority"
+          Left other → Left (Text.take 200 ("the acknowledgment was refused: " <> Text.pack (show other)))
+
 sourceSpec ∷ TerrainDefinition → SourceSpec
 sourceSpec definition =
   SourceSpec
@@ -1135,8 +1252,8 @@ failureReply = \case
   NotFound → expected "not_found" "no arena of this name is open in this content root"
   ArenaClosed → ProviderExpected closedFailure
   StaleView → expected "stale_view" "the displayed snapshot is no longer the arena's content"
-  IdentityConflict → ProviderFailure "terrain: an operation identity conflict reached the value conversion (no Lua schema in this slice)"
-  MaySeal → ProviderFailure "terrain: a refused replacement reached the value conversion (no Lua schema in this slice)"
+  IdentityConflict → expected "identity_conflict" "the operation identity is held for a different request: nothing changed"
+  MaySeal → expected "may_seal" "the replacement may seal a way through: neither cell changed"
   AtCapacity {} → expected "edit_capacity" "the arena cannot hold what this edit would leave pending: nothing changed, ask again later"
   Definition err → expected "definition" ("the definition was refused: " <> Text.pack (take 400 (show err)))
   TooLarge _ → expected "too_large" "the complete answer has more than 1024 runs: narrow the range"
@@ -1259,6 +1376,23 @@ retryReply _ retried status = maybe (ProviderFailure "terrain: a retry's storage
 closedFailure ∷ ExpectedFailure
 closedFailure = ExpectedFailure "arena_closed" "the arena has closed" Nothing Nothing
 
+-- | The failure of a replacement the receipt table has no slot for: the table is full, or the identical request is still in flight.
+-- The service does not tell the two apart, and neither is the transient pressure that answers @busy@.
+receiptCapacityFailure ∷ ExpectedFailure
+receiptCapacityFailure = ExpectedFailure "receipt_capacity" "no receipt slot is free for this operation: acknowledge one, or the same request is still in flight" Nothing Nothing
+
+-- | A replacement's receipt as the reply the host takes.
+replaceReply ∷ Word64 → ReplaceAnswer → ProviderReply
+replaceReply ceiling' answer = maybe (ProviderFailure "terrain: a receipt's figures are not Lua integers") ProviderResult $ do
+  operation ← figureOf ceiling' (fromInteger (operationIdValue (replacedOperation answer)))
+  incarnation ← incarnationValue ceiling' (replacedIncarnation answer)
+  revision ← revisionOf ceiling' (replacedRevision answer)
+  Just (VRecord [("operation", operation), ("incarnation", incarnation), ("revision", VInteger revision), ("changed", VBoolean (replacedChanged answer))])
+
+-- | An incarnation as a Lua integer, when it is one.
+incarnationValue ∷ Word64 → ArenaId → Maybe Value
+incarnationValue ceiling' (ArenaId w) = figureOf ceiling' w
+
 -- | A revision as a Lua integer, when it is one.
 revisionOf ∷ Word64 → Revision → Maybe Int64
 revisionOf ceiling' (Revision w)
@@ -1311,7 +1445,7 @@ answerReply ceiling' = \case
         )
   ARemoved answer → editReply answer
   ANarrowed answer → editReply answer
-  AReplaced _ → ProviderFailure "terrain: a replacement answer reached the value conversion (no Lua schema in this slice)"
+  AReplaced answer → replaceReply ceiling' answer
   AOpened _ → ProviderFailure "terrain: a lease answer reached the value conversion"
   AGrown _ → ProviderFailure "terrain: a growth answer reached the value conversion without its arena's status"
   ARetried _ → ProviderFailure "terrain: a retry answer reached the value conversion without its arena's status"
@@ -1404,6 +1538,7 @@ submit env submission = mask_ $ do
       throwIO (DeclinedRefused "the VM's copied-value limits cannot carry the answer of this call: narrow the range")
   case pdAsk found of
     AskStatus lease → submitStatus env settling lease
+    AskIncarnation lease → submitIncarnation env settling lease
     AskAttachHost Nothing → submitNotFound env settling
     _ → submitToService env submission found settling
 
@@ -1422,6 +1557,22 @@ submitStatus env settling lease = do
             -- the lease is this adapter's own, so its only refusal is that its arena has ended
             Left RefusedAuthority → ProviderExpected closedFailure
             Left other → ProviderFailure ("terrain: a status was refused: " <> Text.take 200 (Text.pack (show other)))
+    void (settlingSettle settling reply)
+  pure ProviderWork {workCancel = pure (), workRetirement = pure ProviderComplete}
+
+-- | The arena's incarnation, read and settled at the hand-off as a status is. A lease whose arena has closed since the check settles
+-- @arena_closed@.
+submitIncarnation ∷ Env → Settling → ArenaLease → IO ProviderWork
+submitIncarnation env settling lease = do
+  atomically $ do
+    reply ←
+      Terrain.inspectArenaSTM (service env) lease <&> \case
+        Nothing → ProviderExpected closedFailure
+        Just view →
+          maybe
+            (ProviderFailure "terrain: an incarnation is not a Lua integer")
+            (\found → ProviderResult (VRecord [("incarnation", found)]))
+            (incarnationValue (tvIntegerCeiling (envVm env)) (viewIncarnation view))
     void (settlingSettle settling reply)
   pure ProviderWork {workCancel = pure (), workRetirement = pure ProviderComplete}
 
@@ -1478,16 +1629,18 @@ submitToService env submission found settling = do
       -- Whether the revision this request will hand to Lua is one a Lua integer holds, from the arena as the service has it. A read hands
       -- the arena's revision; a removal hands the next one when it changes content and the same one when it removes air, which only the
       -- service's staging knows ('Terrain.stagedRemovalChanges'): Nothing until it has staged the removal, when there is nothing to decide. A
-      -- narrowing's staging says as much, and tells a stale one apart ('Terrain.stagedEditEffect').
+      -- narrowing's and a replacement's staging say as much, and tell apart an outcome that hands no revision ('Terrain.stagedEditEffect').
+      -- A replacement hands its arena's incarnation too, and a replay hands the original receipt, whose revision is at most the arena's.
       representableNow ∷ STM (Maybe Bool)
       representableNow = do
         let staged lease =
               readTVar (pdRequest found) >>= \case
                 Nothing → pure Nothing
                 Just request → fmap (\changes → Just (lease, if changes then 1 else 0)) <$> Terrain.stagedRemovalChanges (service env) request
-            -- a narrowing hands the next revision when it wins, and when the service finds it stale settles @stale_view@, which carries no
-            -- revision: there is then nothing to hold back, whatever revision the arena has reached
-            stagedNarrowing lease =
+            -- a narrowing or a replacement hands the next revision when it changes a cell, and when the service finds it will fail
+            -- (@stale_view@, @may_seal@, @identity_conflict@) settles with no revision: there is then nothing to hold back, whatever
+            -- revision the arena has reached
+            stagedConditional lease =
               readTVar (pdRequest found) >>= \case
                 Nothing → pure Nothing
                 Just request →
@@ -1500,15 +1653,19 @@ submitToService env submission found settling = do
           AskColumn lease _ _ → pure (Just (Just (lease, 0)))
           AskSurface lease _ → pure (Just (Just (lease, 0)))
           AskRemove lease _ _ → staged lease
-          AskNarrow lease _ _ _ _ → stagedNarrowing lease
+          AskNarrow lease _ _ _ _ → stagedConditional lease
+          AskReplace lease _ _ → stagedConditional lease
           _ → pure Nothing
         case needs of
           Nothing → pure Nothing
           Just Nothing → pure (Just True)
           Just (Just (lease, advance)) →
             Terrain.inspectArenaSTM (service env) lease >>= \case
-              Just view → pure (Just (not (Terrain.viewRevision view `exceeds` advance)))
+              Just view → pure (Just (not (viewRevision view `exceeds` advance) && incarnationFits view))
               Nothing → pure (Just True)
+      incarnationFits view = case pdAsk found of
+        AskReplace {} → isJust (incarnationValue (tvIntegerCeiling (envVm env)) (viewIncarnation view))
+        _ → True
       exceeds (Revision w) advance = w > min (tvIntegerCeiling (envVm env)) (fromIntegral (maxBound ∷ Int64)) - advance
       -- A revision that cannot be handed to Lua is the host's defect, and it is recorded where it is first known: when the service stages
       -- the request (its readiness, a transaction that commits, which the owner's choosing of work is not), or, for a request staged before
@@ -1540,11 +1697,13 @@ submitToService env submission found settling = do
         AskSurface lease column → surfaceWith (service env) ep lease column
         AskRemove lease tile precondition → removeWith (service env) ep lease tile precondition
         AskNarrow lease tile expected target precondition → narrowWith (service env) ep lease tile expected target precondition
+        AskReplace lease operation request → replaceWith (service env) ep lease operation request
         AskGrow lease bytes → growWith (service env) ep lease bytes
         AskRetry lease → retryWith (service env) ep lease
         AskRegion lease region → regionsWith (service env) ep lease [region]
         -- settled at the hand-off ('submitStatus'), never the service's
         AskStatus _ → throwIO (TerrainCompositionRefused "a status reached the service's admission")
+        AskIncarnation _ → throwIO (TerrainCompositionRefused "an incarnation read reached the service's admission")
       -- What follows the service's admission of a request: the host's record of it, and for an open the claim of its name, which is found
       -- stale if the host settles the open as cancelled before the service is told.
       afterAdmission request = do
@@ -1574,6 +1733,12 @@ submitToService env submission found settling = do
       -- handed to the service, which has no claim to find.
       atomically (settlingSettle settling (failureReply NameInUse) >> writeTVar (lkTerminal link) True)
       pure ProviderWork {workCancel = pure (), workRetirement = pure ProviderComplete}
+    -- A receipt table with no slot for the operation is no transient pressure: it settles with its own code, and the service holds
+    -- nothing of it.
+    Just (Left (RefusedBusy Terrain.BusyReceipts))
+      | AskReplace {} ← pdAsk found → do
+          atomically (settlingSettle settling (ProviderExpected receiptCapacityFailure) >> writeTVar (lkTerminal link) True)
+          pure ProviderWork {workCancel = pure (), workRetirement = pure ProviderComplete}
     Just (Left refused) → throwIO (declination refused)
     Just (Right request) →
       pure
@@ -1598,6 +1763,8 @@ largestReply env = \case
      in ProviderResult (VRecord [("revision", greatest), ("runs", VList (replicate runs (VRecord ([("z_min", greatest), ("z_max", greatest)] <> solid))))])
   LargestSurface → ProviderResult (VRecord [("revision", greatest), ("occupied", VBoolean True), ("z", greatest), ("material", longest), widestShapeField])
   LargestRemove → ProviderResult (VRecord [("changed", VBoolean True), ("revision", greatest)])
+  LargestReplace → ProviderResult (VRecord [("operation", greatest), ("incarnation", greatest), ("revision", greatest), ("changed", VBoolean True)])
+  LargestIncarnation → ProviderResult (VRecord [("incarnation", greatest)])
   LargestStatus →
     ProviderResult
       ( VRecord
@@ -1652,6 +1819,8 @@ worstReply env = \case
   AskSurface {} → Just (largestReply env LargestSurface)
   AskRemove {} → Just (largestReply env LargestRemove)
   AskNarrow {} → Just (largestReply env LargestRemove)
+  AskReplace {} → Just (largestReply env LargestReplace)
+  AskIncarnation {} → Just (largestReply env LargestIncarnation)
   AskStatus {} → Just (largestReply env LargestStatus)
   AskGrow {} → Just (largestReply env LargestGrow)
   AskRetry {} → Just (largestReply env LargestRetry)
@@ -1757,6 +1926,7 @@ settleInto env link = \case
     isRemoved = \case
       ARemoved _ → True
       ANarrowed _ → True
+      AReplaced _ → True
       _ → False
     -- A growth's or a retry's success, with the arena's storage state as its commit left it: the service settles it last in the
     -- transaction that commits it, so the status read here is the committed one. A reply the host rejects would abandon that commit:
