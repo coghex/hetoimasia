@@ -22,10 +22,10 @@ import System.Timeout (timeout)
 import Data.Word (Word64, Word8)
 import Data.Bits (shiftR)
 import Hetoimasia.Terrain.Cell (Cell (..), mkMaterialId)
-import Hetoimasia.Terrain.Discovery (Authority (..), Header (..), Node (..), ReadSet (..), Record (..), RecordKey (..), Root (..), RunBody (..), RunValue (..))
+import Hetoimasia.Terrain.Discovery (Authority (..), Header (..), Node (..), ReadSet (..), Record (..), RecordKey (..), Root (..), RunBody (..), RunValue (..), runRecord)
 import Hetoimasia.Terrain.Shape (mkCornerMask, mkShapeId)
 import Hetoimasia.Terrain.Connectivity (Axis (..), mkComponentKey)
-import Hetoimasia.Terrain.Coordinate (axisFromInteger)
+import Hetoimasia.Terrain.Coordinate (TileCoord (..), axisFromInteger)
 import Hetoimasia.Terrain.Palette (emptyPalette, internMaterial, packCell, packedBits)
 import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Crc32c (crc32c)
@@ -34,7 +34,7 @@ import Hetoimasia.Terrain.Runtime.Store.Internal.Page
 import Hetoimasia.Terrain.Runtime.Store.Internal.Model
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan
 import Hetoimasia.Terrain.Runtime.Store.Internal.State
-import Hetoimasia.Terrain.Runtime.Store.Internal.Records (decodeKey, decodeValue, encodeKey, encodeValue, levelMaxExclusive, levelMin, storableRecord)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Records (decodeKey, decodeValue, encodeKey, encodeValue, levelMaxExclusive, levelMin, storableRecord, treeOfKey)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Tree
 import Test.Hspec
 import Test.TerrainRuntime.Store.Harness
@@ -526,6 +526,22 @@ spec = describe "the private page codec against independent bytes" $ do
       case runM (deleteKey TreeRuns (Just (Disk (PageNo 3))) (runKeyBytes 1000)) (newEdit 1000000 w) of
         Left (Bad KeyOrder (PageNo 2)) → pure ()
         other → expectationFailure ("a malformed sibling was merged: " <> either show (const "a plan was produced") other)
+  describe "what a closure writes" $ do
+    it "has no encoding: an area, a name a closure gave and a finished obligation never read back" $ do
+      let col = columnAt 3 (-4)
+          rebuilt = RebuiltNode (Revision 1) (TileCoord (axis 0) (axis 0) (axis 0)) 0 True
+          axis = either (error . show) id . axisFromInteger
+          storable (key, record) =
+            decodeKey (treeOfKey key) (encodeKey key) == Just key
+              && decodeValue emptyPalette key (encodeValue emptyPalette record) == Just record
+          closure =
+            [ (KeyArea (TileCoord (axis 0) (axis 0) (axis 0)), RecArea (1, 1, 1) rebuilt)
+            , (KeyLink rebuilt, rootRec 1 True)
+            , (KeyLink (CellNode col 0), RecChild rebuilt)
+            , (runKey 0 0 1, runRecord 2 (RunValue BodyAir (Just rebuilt)))
+            , (KeyTodo 0, todoRec 0 0 0 0)
+            ]
+      filter storable closure `shouldBe` []
   describe "a present record never encodes to an empty value (an absent read fact IS the empty packed value)" $ do
     -- A window holds a read fact packed: the encoded key and value, and an ABSENT answer (no such record, no such run) as the EMPTY
     -- value. That is only sound while no present record encodes to nothing, so this is pinned over every Record constructor at its
