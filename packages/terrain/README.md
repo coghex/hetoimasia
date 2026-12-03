@@ -862,11 +862,11 @@ revision, the lowest tile of the class in (z, y, x) order and whether the class
 was known. It writes that class's root record, and a later closure that replaces
 the class deletes it. In a history that holds a closure `queryNodeClass` answers a
 name only while some void belongs to the name's class, and refuses it otherwise
-(`RetiredNode`): it then answers only against a version that held it. Each name of
-the class is looked for exactly where its key can hold a void: a `CellNode` or
-`BornNode` at its tile, a `RunNode` in its column's runs, a `SrcNode` in its
-component's cells and a closure's name in the areas and runs that hold it. A tile
-no run covers has the void of the area that holds it, and of its source
+(`RetiredNode`): it then answers only against a version that held it. A name of the
+class holds a void implicitly only where its key says (a `CellNode` at its tile, a
+`RunNode` in its column, a `SrcNode` in its component's cells), and explicitly in
+any run or area that writes it; each of those is looked in, so the read limit bounds
+the query. A tile no run covers has the void of the area that holds it, and of its source
 component when none does. A cell's node is named by the level no edit changes, so equal
 adjacent masks share a storage run and keep separate voids, and a split or
 coalescing of the run never renames one. A cell has at most one void. A node with
@@ -875,6 +875,12 @@ exactly when the compiled source calls it exterior, an air run, a narrowed cell'
 void and a void born by a replacement are unknown. **Absent is confirmed
 unknown**, which is a different fact from a record the provider has not supplied
 (below).
+
+A history that holds a closure bounds its forest by one rule: no chain is longer
+than `maxClosureChain` (62) links, and a root counts at least 2^hops members of
+each chain beneath it, as union by size builds it. Replay refuses anything else, a
+join that would count 2^63 members is refused, and a closure over a history that
+breaks the rule is refused (`ChainTooLong`), leaving it as readable as it was.
 
 Joining two classes writes a child pointer and rewrites the larger class's root;
 the new root is known when either was. Joining a known class to an unknown one
@@ -1023,18 +1029,22 @@ request to that entry. Every other answer is returned as it is
 (`ClosureDecided`), with no private record; `MaySeal` starts a preparation.
 `stepClosure env header provider private allowance` then does as much as the
 allowance affords, until the candidate is complete in the private records.
-`closureCandidate header private` reads it from there, with nothing but those
-records and the pinned header, so a preparation interrupted at any point continues
-or is read from them. It reads every record of the candidate, as applying one does,
-and is no step's charge; a store publishes by switching to what it holds.
-`stageClosure` runs the whole preparation over records in memory.
+It is read from there with nothing but those records and the pinned header, so a
+preparation interrupted at any point continues or is read from them.
+`closureHeader header private` gives the next header from the control record, and
+`closureOutput private after` the next write after a key, one lookup at a time, so
+a publisher holds one write and resumes from the last key it took.
+`closureCandidate header private` reads the whole candidate, as applying one does,
+and checks the writes against the digest the control record holds. None of these is
+a step's charge; a store publishes by switching to what it holds. `stageClosure`
+runs the whole preparation over records in memory.
 
 | `closureCandidate` answers | When |
 | --- | --- |
 | the candidate | the preparation is finished and every record it counts is there |
 | `ClosureNotFinished` | units are left, or there is no preparation |
 | `ClosureStale` | the header is not the pinned one |
-| `ClosureIncomplete` | an output or a gaining class the control record counts is missing |
+| `ClosureIncomplete` | the outputs and gaining classes are not those the control record counts and digests |
 | `ClosureUnsupplied` | a private record was not supplied |
 
 | Step result | Meaning |
@@ -1096,14 +1106,13 @@ rebuilds all of it. The levels and cells a box spans never enter the cost.
 
 **Ordinary operations after a closure.** Removal, narrowing, certified
 replacement and discovery resolve a void no run covers through one point lookup
-(`fetchArea`, one read) before its component. Union by size builds no chain longer
-than 63 links, so each void named costs at most `findReadsBound` (65) reads, the
-lookup included (a record set holding a chain of the `maxLinkChain` (64) links
-replay accepts would cost one more): removal and narrowing read at most 196 records
-(`worstNarrowReads` 198), a certified replacement at most 184
-(`worstPlaceReads` 196) and one inspection at most 132 (`worstEdgeReads`). Their
-writes are unchanged: no ordinary operation writes an area. A history with no
-closure is never asked for one.
+(`fetchArea`, one read) before its component, and its chains have at most 62 links
+(see [records](#records-the-forest-and-runs)), so in every accepted history that
+holds a closure removal and narrowing read at most 192 records
+(`worstNarrowReads` 198), a certified replacement at most 182
+(`worstPlaceReads` 196) and one inspection at most 130, 131 with its obligation
+record (`worstEdgeReads` 132). Their writes are unchanged: no ordinary operation
+writes an area. A history with no closure is never asked for one.
 
 The store holds no closure: it refuses an area, a closure's name, a finished
 obligation and a header that says its history holds one.
@@ -1221,7 +1230,7 @@ after checking that they are a legitimate state (kinds match their keys, a run l
 inside the supported range `[-2^62, 2^62]`, a mask is nonzero, an exact run holds a solid, a name
 is one the header's history can have made, after the first content revision and no later than
 the header's, a closure's name held by a run or an area has its record, a chain ends
-at a stored root, a class a closure made known ends at a known one, areas lie inside the supported range and never overlap, the finished
+at a stored root within the history's bound, a class a closure made known ends at a known one, areas lie inside the supported range and never overlap, the finished
 obligations are those the header counts, and runs of a column are disjoint and no two that
 touch could be one, so discovery and the existing `Changes` consumers cannot disagree about a
 restored run); resuming from those records alone gives the same knowledge and the same
