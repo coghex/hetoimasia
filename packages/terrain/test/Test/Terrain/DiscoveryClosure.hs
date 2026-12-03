@@ -1245,25 +1245,16 @@ spec = describe "DiscoveryClosure" $ do
         `shouldSatisfy` elem (Right (Just Expanded))
 
   describe "a run rewrite beside many other columns" $
-    it "asks no more of the run for what other columns' ends cut" $ do
+    it "takes no more than its share of work for what other columns' ends cut" $ do
       let w = sealedWorld "long" (Window (0, 40) (0, 8) (0, 5)) (caveRow 2 2 1 7)
-          -- air runs in columns of their own, each starting at its own level and ending at one
-          apart n = foldl (\ret i → foldl (\r z → dig w (10 + i, 6, z) r) ret [100 + i .. 140]) fresh [0 .. n - 1]
-          asked n = unsafePerformIO $ do
-            reads' ← newIORef 0
-            let ret = drain w (apart n)
-                provider = countingProvider reads' (retainedProvider ret)
-                header = retainedHeader ret
-                go backing = case stepClosure (worldEnv w) header provider (backingProvider backing) (full w) of
-                  Right (ClosureAdvanced writes) → go (applyWork writes backing)
-                  Right ClosureFinished → pure ()
-                  other → error (show other)
-            case beginClosure (worldEnv w) header provider (full w) (entriesFor w ret [((4, 2, 2), rock)]) of
-              Right (ClosureBegun writes) → go (applyWork writes emptyBacking)
-              other → error (show other)
-            readIORef reads'
-          {-# NOINLINE asked #-}
-      asked 24 `shouldSatisfy` (< 6 * asked 6)
+          -- air runs in columns of their own, each starting at its own level and all ending at one
+          apart n = foldl (\ret i → foldl (\r z → dig w (8 + i, 6, z) r) ret [100 + i .. 140]) fresh [0 .. n - 1]
+          steps n = snd (resumed w (drain w (apart n)) [((4, 2, 2), rock)] small)
+          -- what the columns add to the work of the cut alone
+          added n = steps n - steps 0
+      added 8 `shouldSatisfy` (> 0)
+      -- four times the columns: work that grows with their square would be some sixteen times
+      added 32 `shouldSatisfy` (< 8 * added 8)
 
   describe "identities that no void holds" $ do
     it "are refused for a source component a closure divided and for a class later fills consume" $ do
