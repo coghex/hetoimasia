@@ -66,12 +66,14 @@ tileBounds (TileCoord x y z) =
   [(Content, axis, v) | (axis, c) ← [(AxisX, x), (AxisY, y), (AxisZ, z)], v ← [axisValue c, axisValue c + 1]]
 
 -- | The boundaries a retained record makes: the ends of a run or an area, and the coordinates a
--- forest record's node names. An obligation makes none.
+-- node names, written by a forest record or by a run. An obligation makes none.
 recordBounds ∷ RecordKey → Record → [Bound]
 recordBounds key record = case (key, record) of
   (KeyRun (Column x y) lo, _)
-    | Just (hi, _) ← recordRun record →
+    | Just (hi, RunValue _ origin) ← recordRun record →
         [(Content, axis, v) | (axis, v) ← [(AxisX, axisValue x), (AxisX, axisValue x + 1), (AxisY, axisValue y), (AxisY, axisValue y + 1), (AxisZ, lo), (AxisZ, hi)]]
+          -- the name a run writes may be one another level holds without any record there
+          <> maybe [] nodeBounds origin
   (KeyArea (TileCoord x y z), RecArea (x1, y1, z1) _) →
     [(Name, axis, v) | (axis, v) ← [(AxisX, axisValue x), (AxisX, x1), (AxisY, axisValue y), (AxisY, y1), (AxisZ, axisValue z), (AxisZ, z1)]]
   (KeyLink node, _) → nodeBounds node

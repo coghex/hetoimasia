@@ -2441,7 +2441,8 @@ survivingParts settles key = do
         if maybe False settles here
           then pure acc'
           else do
-            each ← ownLevels . nowRun <$> cellNow (boxTile box)
+            -- a box holds one content: if nothing of its lowest level survives, none of it does
+            each ← (isJust here &&) . ownLevels . nowRun <$> cellNow (boxTile box)
             if each then levels box upper (keyAlong AxisZ box + 1) acc' onwards else onwards acc'
       -- a mask or exact run that names nothing gives each level a class of its own, and a box
       -- can span many of them; each is found and charged

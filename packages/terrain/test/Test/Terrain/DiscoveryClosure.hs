@@ -1123,18 +1123,22 @@ spec = describe "DiscoveryClosure" $ do
 
   describe "a component after certified replacements" $
     it "reports what survives: nothing once filled, and the new class once reopened" $ do
-      let w = sealedWorld "pocket" (Window (0, 5) (0, 5) (0, 5)) [PatchSpec 2 2 2 3 SpecAir]
-          key = componentAt w (2, 2, 2)
+      let level = topEnd - 1
+          w = sealedWorld "open pocket" (Window (0, 5) (0, 5) (topEnd - 3, topEnd)) [PatchSpec 2 2 level topEnd SpecAir]
+          key = componentAt w (2, 2, level)
           partsOf ret = observedValue (queryComponentParts (worldEnv w) (retainedProvider ret) key)
-          filled = case certified w fresh [((2, 2, 2), rock)] of
+          knownOf ret = observedValue (queryComponentKnown (worldEnv w) (retainedProvider ret) key)
+          facesOf ret = fmap (fmap (length . pageFaces)) (observedValue (queryKnownBoundary (worldEnv w) (retainedProvider ret) key boundaryStart))
+          filled = case certified w fresh [((2, 2, level), rock)] of
             Right (PlaceStaged c) → applied c fresh
             other → error ("fill: " <> show other)
-          reopened = drain w (dig w (2, 2, 2) filled)
+          reopened = drain w (dig w (2, 2, level) filled)
+      knownOf fresh `shouldBe` Right True
+      facesOf fresh `shouldBe` Right (Just 6)
       partsOf filled `shouldBe` Right []
-      observedValue (queryComponentKnown (worldEnv w) (retainedProvider filled) key) `shouldBe` Right False
-      fmap (fmap pageFaces) (observedValue (queryKnownBoundary (worldEnv w) (retainedProvider filled) key boundaryStart))
-        `shouldBe` Right (Just [])
-      case classOf w reopened (2, 2, 2) of
+      knownOf filled `shouldBe` Right False
+      facesOf filled `shouldBe` Right (Just 0)
+      case classOf w reopened (2, 2, level) of
         Just node → partsOf reopened `shouldBe` Right [node]
         Nothing → expectationFailure "the reopened cell has no class"
 
@@ -1169,6 +1173,13 @@ spec = describe "DiscoveryClosure" $ do
           case closed w ret [((4, 2, 2), rock)] of
             Left (Corrupt (RetiredNode _)) → pure ()
             other → expectationFailure (show other)
+
+  describe "a component under a long run in which nothing survives" $
+    it "is passed over box by box, not level by level" $ do
+      let w = sealedWorld "long shaft" (Window (0, 5) (0, 5) (0, 5)) [PatchSpec 2 2 1 10001 SpecAir]
+          records = [(KeyRun (mustColumn 2 2) 1, RecRunWith 10001 (RunValue (BodyExact rock) Nothing))]
+          ret = either (error . show) id (retainedFromRecords (forgedHeader False records) {hReplaced = True} records)
+      observedValue (queryComponentParts (worldEnv w) (retainedProvider ret) (componentAt w (2, 2, 5))) `shouldBe` Right []
 
   describe "identities that no void holds" $ do
     it "are refused for a source component a closure divided and for a class later fills consume" $ do
@@ -1360,6 +1371,15 @@ spec = describe "DiscoveryClosure" $ do
           apart = SrcNode (componentAt w (3, 5, 2))
           joined = [(KeyLink apart, RecChild tunnelSource), (KeyLink tunnelSource, RecRoot (Root 2 True))]
       case closed w (either (error . show) id (retainedFromRecords (forgedHeader False joined) joined)) cut of
+        Left (Corrupt (RetiredNode _)) → pure ()
+        other → expectationFailure (show other)
+      -- a cell's name written in the tunnel, held by a level deep inside a mask run apart
+      let distant = CellNode (mustColumn 3 5) 17
+          inside =
+            [ (KeyRun (mustColumn 3 2) 2, RecRunWith 3 (RunValue BodySource (Just distant)))
+            , (KeyRun (mustColumn 3 5) 10, RecMaskRun 31 (mask 7))
+            ]
+      case closed w (either (error . show) id (retainedFromRecords (forgedHeader False inside) inside)) cut of
         Left (Corrupt (RetiredNode _)) → pure ()
         other → expectationFailure (show other)
       -- the same component, a root with no record, named by a run in the tunnel
