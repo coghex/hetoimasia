@@ -317,29 +317,31 @@ spec = describe "An arena's edit receipts" $ do
       waitFor (inspectRetainedChargesSTM svc >>= check . (== 0) . fst)
       settleChecks svc
 
-  forM_ [(160, False), (192, True)] $ \(spare, fits) →
-    it ("admits a replacement only where its replay would be admitted too, with " <> show spare <> " bytes free beside the arena's table") $
-      withService defaultConfig {configRetainedBytes = receiptTableBytes + spare} $ \svc → do
-        (_, lease) ← openMain svc "main"
-        let asked = either (error . show) id (mkReceiptRequest (ArenaId 0) (Revision 0) [ReceiptEntry (tile 0 0 50) Air Air])
-            identity = fromMaybe (error "identity") (mkOperationId 1)
-            replace = replaceAt svc lease identity asked
-        if fits
-          then do
-            committed ← okOf replace >>= await svc >>= expectSuccess
-            replayed ← okOf replace >>= await svc >>= expectSuccess
-            replayed `shouldBe` committed
-          else do
-            (refusedWith <$> replace) >>= (`shouldSatisfy` \case Just (RefusedBusy _) → True; _ → False)
-            atomically (inspectReceiptsSTM svc lease) >>= (`shouldBe` Just (0, 0))
-        settleChecks svc
-
-  it "creates no arena whose table cannot be funded" $
+  it "creates no arena whose table cannot be funded with a replacement's record to spare" $ do
     withService defaultConfig {configRetainedBytes = receiptTableBytes + 160} $ \svc → do
+      client ← okOf (registerClient svc)
+      openArena svc client "first" soilOverStone <&> refusedWith >>= (`shouldBe` Just (RefusedBusy BusyRetained))
+      settleChecks svc
+    withService defaultConfig {configRetainedBytes = receiptTableBytes + 192} $ \svc → do
       client ← okOf (registerClient svc)
       _ ← okOf (openArena svc client "first" soilOverStone) >>= await svc >>= expectSuccess
       openArena svc client "second" soilOverStone <&> refusedWith >>= (`shouldBe` Just (RefusedBusy BusyRetained))
       settleChecks svc
+
+  forM_ [(160, False), (192, True)] $ \(spare, second) →
+    it ("keeps a committed receipt replayable whether or not a second arena opens, with " <> show spare <> " bytes spare beside two tables") $
+      withService defaultConfig {configRetainedBytes = 2 * receiptTableBytes + spare} $ \svc → do
+        (client, lease) ← openMain svc "main"
+        let asked = either (error . show) id (mkReceiptRequest (ArenaId 0) (Revision 0) [ReceiptEntry (tile 0 0 50) Air Air])
+            identity = fromMaybe (error "identity") (mkOperationId 1)
+            replace = replaceAt svc lease identity asked
+        committed ← okOf replace >>= await svc >>= expectSuccess
+        if second
+          then void (okOf (openArena svc client "second" soilOverStone) >>= await svc >>= expectSuccess)
+          else openArena svc client "second" soilOverStone <&> refusedWith >>= (`shouldBe` Just (RefusedBusy BusyRetained))
+        replayed ← okOf replace >>= await svc >>= expectSuccess
+        replayed `shouldBe` committed
+        settleChecks svc
 
   it "counts the table of every arena in the retained bank across opens that fail" $
     withService defaultConfig $ \svc → do

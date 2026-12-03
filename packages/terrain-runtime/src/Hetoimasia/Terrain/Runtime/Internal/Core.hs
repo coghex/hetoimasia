@@ -850,8 +850,10 @@ decide svc st rid = \case
     when (arenaUse st >= configMaxArenas config) (Left (ShortRefused (RefusedBusy BusyArenas)))
     when (leaseUse >= configMaxLeases config) (Left (ShortRefused (RefusedBusy BusyLeases)))
     forM_ (capacityRefusal config st True) (Left . busyWhy)
-    -- the arena's whole receipt table is charged up front: an arena whose table cannot be funded is never created
-    when (retainedBankUse st + resultRecordBytes + receiptTableBytes > configRetainedBytes config) (Left (ShortRefused (RefusedBusy BusyRetained)))
+    -- The arena's whole receipt table is charged up front: an arena whose table cannot be funded is never created. A table stays
+    -- until its arena closes, so it must also leave a replacement record's room beside every table: a receipt then stays
+    -- replayable once the requests and borrows that hold the rest of the bank are gone.
+    when (retainedBankUse st + replacementRecordBytes + receiptTableBytes > configRetainedBytes config) (Left (ShortRefused (RefusedBusy BusyRetained)))
     Right (Insertion (COpen name source cid store) Nothing cid Nothing False [] (Just name))
   SubOpenInvalid client err → pure $ do
     _ <- first' ShortRefused (clientOf svc client st)

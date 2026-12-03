@@ -69,6 +69,7 @@ module Hetoimasia.Terrain.Runtime.Internal.Types
   , isCreatorCommand
   , StagedWork (..)
   , recordBytesOf
+  , replacementRecordBytes
   , ReqPhase (..)
   , Req (..)
 
@@ -740,15 +741,17 @@ data Cmd
 -- in every state, its replay and its identity conflict), so that whatever the bank admits to commit it can admit to replay.
 recordBytesOf ∷ Cmd → Word64
 recordBytesOf = \case
-  CReplace {} → replacement
-  CSettledReplace → replacement
-  COvertaken → replacement
-  CReplayed {} → replacement
-  CConflicted → replacement
-  CAnswered → replacement
+  CReplace {} → replacementRecordBytes
+  CSettledReplace → replacementRecordBytes
+  COvertaken → replacementRecordBytes
+  CReplayed {} → replacementRecordBytes
+  CConflicted → replacementRecordBytes
+  CAnswered → replacementRecordBytes
   _ → commandRecordBytes 1
-  where
-    replacement = commandRecordBytes 2
+
+-- | The record of a request about a replacement, the largest a replay needs.
+replacementRecordBytes ∷ Word64
+replacementRecordBytes = commandRecordBytes 2
 
 -- | Prepared work, tagged with the incarnation and revision it was built for.
 data Staged = Staged

@@ -83,6 +83,7 @@ import Hetoimasia.Terrain.Runtime
   , runningJobs
   , runningPreparation
   , runningViews
+  , runningRegional
   )
 import Hetoimasia.Terrain.Runtime.Receipt (receiptTableBytes)
 import Hetoimasia.Terrain.Segment (maxSegmentLevels)
@@ -180,6 +181,8 @@ data Held = Held
     heldViews ∷ [(ViewId, Word64)]
   , -- | Opens holding a receipt table for an arena not made yet.
     heldOpenings ∷ Int
+  , -- | The accounted bytes of each regional snapshot: its reservation, then its footprint.
+    heldRegional ∷ [Word64]
   }
 
 -- | The service's own census as plain data.
@@ -194,6 +197,7 @@ heldOf census =
     , heldHolds = runningHolds running
     , heldViews = runningViews running
     , heldOpenings = censusOpenings census
+    , heldRegional = [bytes | (_, _, bytes) ← runningRegional running]
     }
   where
     running = censusRunning census
@@ -369,6 +373,7 @@ disagreements h c =
     backingHeld = sumW [bytes | (_, _, bytes) ← heldHolds h]
     expectRetained =
       backingHeld
+        + sumW (heldRegional h)
         + sumW [recordPrice (hrRecord r) | r ← heldRequests h, not (hrSettled r && hrModelRecord r)]
         + receiptTableBytes * (len [() | a ← heldArenas h, not (haRetiring a)] + fromIntegral (heldOpenings h))
     -- ===== END EXPECTED SIDE =====
