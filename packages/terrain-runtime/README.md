@@ -104,7 +104,7 @@ TRA-5 (#641) at the manager's authorization under the owner's 2026-11-09 decisio
   `MaySeal` for a replacement the detour test refuses, and `IdentityConflict` for an operation identity held for another
   request; to a host's eligibility they are one answer, since there is no revision to withhold it for), `StagedReplay` (a receipted request
   answered by a retained receipt: it advances nothing), and `Nothing` for any request that has staged no edit (a read, an open or an
-  attach, one not yet staged, one settled, or another service's). `stagedRemovalChanges` is its coarse view: `Just True` for
+  attach, one not yet staged, a replacement whose cells are being compared again after a store publication, one settled, or another service's). `stagedRemovalChanges` is its coarse view: `Just True` for
   `StagedAdvances`, `Just False` for the others. A host's eligibility callback uses it to decide, before the commit, whether an edit needs
   a revision the host cannot publish, so that an edit that settles at the revision it finds, a failure included, is not withheld for one.
 * `serviceAdmitting service` answers whether the service is running and its parent session open. A host asks it where a permanent
@@ -274,7 +274,7 @@ The table is charged whole in the retained bank when the open that creates its a
 | The incarnation, the content revision and every observed cell | `StaleView`, nothing changed |
 | The [detour test](../terrain/README.md#replacing-cells), when a cell adds solid | `MaySeal`, neither cell staged |
 
-`MaySeal` and `StaleView` release the reservation, so the identity is fresh again, and change no cell, knowledge, revision or receipt. A request that only adds void always passes the detour test. The outcome is decided on the arena as at settlement: a replacement whose revision the arena has moved past is staged again and settles `StaleView` when its host grants it; a publication that leaves the content revision alone (discovery, reclamation) also has it compared and checked again, and it commits once or settles `MaySeal`. A limits profile whose explicit reserve cannot hold two cells ([validated limits](../terrain/README.md#validated-limits)) refuses a two-cell replacement.
+`MaySeal` and `StaleView` release the reservation, so the identity is fresh again, and change no cell, knowledge, revision or receipt. A request that only adds void always passes the detour test. The outcome is decided on the arena as at settlement: a replacement whose revision the arena has moved past gives back its reservations and reads nothing more (a read in progress is cancelled, and a storage pause does not end it), is staged again and settles `StaleView` when its host grants it; a publication that leaves the content revision alone (discovery, reclamation) also has it compared and checked again, and it commits once or settles `MaySeal`. A limits profile whose explicit reserve cannot hold two cells ([validated limits](../terrain/README.md#validated-limits)) refuses a two-cell replacement.
 
 **Application recovery.** Choose one operation identity per logical operation and, before asking, record under it the cells (observed and final) and what the operation is worth. On success record the credit under the identity, then acknowledge. If the reply is lost, ask again with the same identity and request: the original receipt answers, whatever has changed since. The store and the receipt table end with the arena, and the engine keeps no journal across sessions: to rebuild, replay the application's own log against the new incarnation, naming its incarnation and revision with the logged cells, and credit an identity only if it is not credited already. A failed comparison earns nothing.
 
@@ -641,7 +641,7 @@ silent over-admission.
 
 Identities (clients, leases, requests, the admission sequence, arenas, views, holds) and
 content revisions are checked 64-bit counters; the residency generation saturates. The last value is never issued, and an admission that would
-need it is refused before any work (`RefusedExhausted`).
+need it is refused before any work (`RefusedExhausted`); a replacement whose final cells are all its observed ones needs no further content revision.
 
 ## Invariants, traced from admission to release
 
