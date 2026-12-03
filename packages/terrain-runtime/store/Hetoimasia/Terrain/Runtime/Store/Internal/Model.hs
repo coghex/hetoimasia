@@ -561,7 +561,7 @@ readPhase s win0 =
 
 -- | How many of the records a read phase resolved the window does not carry as facts yet.
 newReadFacts ∷ Window → ReadSet → Int
-newReadFacts win (ReadSet rs fl) =
+newReadFacts win (ReadSet rs fl _ _) =
   length [() | (k, _) ← rs, isNothing (windowReadRecord k win)] + length [() | (q, _) ← fl, isNothing (windowReadFloor q win)]
 
 -- | A read phase's checkpoint: every record it resolved, as facts the next window carries. With no new fact it is the typed window

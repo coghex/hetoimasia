@@ -44,7 +44,7 @@ import Data.Int (Int64)
 import Data.List (find, sortOn)
 import Data.Word (Word64)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (isJust)
+import Data.Maybe (fromMaybe, isJust)
 import Hetoimasia.Terrain.Cell (Cell (..), Column (..), cellShapeKey)
 import Hetoimasia.Terrain.Changes (CellReplacement (..), emptyChanges, resolveReplacements)
 import Hetoimasia.Terrain.Coordinate (TileCoord (..), axisValue)
@@ -153,25 +153,30 @@ stepClosureTraced env hdr prov0 work allow = case runM readProgress env prov sta
     stop done s (Failure why _ _ rs) = case why of
       StopCapacity capacity
         | done → (Right (ClosureAdvanced (written s)), readSetOf s)
-        | otherwise → (Left (needed capacity), rs)
+        | otherwise → (needed capacity, rs)
       StopMissing k → (Right (ClosureSuspended (MissingTerrain k) (written s)), rs)
       StopWork k → (Right (ClosureSuspended (MissingPrivate k) (written s)), rs)
       StopCorrupt integrity → (Left (Corrupt integrity), rs)
       StopOverflow → (Left AuthorityOverflow, rs)
-    -- what the first unit needs: it is run again with nothing capped and measured
+    -- What the first unit needs: it is run again with nothing capped, and every figure read from
+    -- the state it ends in. One that then waits for a record is suspended, since what it needs is
+    -- not yet known.
     needed capacity =
-      let open = Caps maxBound maxBound maxBound maxBound maxBound (headerBytes + hBytes hdr)
-          unlimited = (emptyS open) {sBacking = work}
-       in case runM (unit env hdr {- every figure is read from the state it ends in -}) env prov unlimited of
-            Right (_, s) → case capacity of
+      let uncapped = Caps maxBound maxBound maxBound maxBound maxBound (headerBytes + hBytes hdr)
+       in case runM (unit env hdr) env prov (emptyS uncapped) {sBacking = work} of
+            Right (_, s) → Left $ case capacity of
               CapacityReads → CapacityBlocked capacity (sReads s) (capReads caps)
               CapacityWrites → CapacityBlocked capacity (Map.size (sWork s)) (capWrites caps)
               CapacityDeltaBytes → CapacityBlocked capacity (headerBytes + sWorkCost s) (capDelta caps)
               CapacityScratchBytes → CapacityBlocked capacity (sPeak s) (capScratch caps)
               CapacityRetainedBytes → CapacityBlocked capacity (retainedNeed s) (capRetained caps)
-              CapacityObligations → CapacityBlocked capacity 0 (limitPendingObligations limits)
-            Left (Failure (StopMissing _) _ _ _) → CapacityBlocked capacity 0 0
-            Left _ → Corrupt BadAccounting
+              CapacityObligations → CapacityBlocked capacity (limitPendingObligations limits + 1) (limitPendingObligations limits)
+            Left (Failure why _ _ _) → case why of
+              StopMissing k → Right (ClosureSuspended (MissingTerrain k) [])
+              StopWork k → Right (ClosureSuspended (MissingPrivate k) [])
+              StopCorrupt integrity → Left (Corrupt integrity)
+              StopOverflow → Left AuthorityOverflow
+              StopCapacity other → Left (CapacityBlocked other maxBound maxBound)
     retainedNeed s = case Map.lookup WorkProgress (sWork s) of
       Just (Just (WorkState p)) → headerBytes + hBytes hdr + progressBytes p
       _ → headerBytes + hBytes hdr
@@ -196,7 +201,9 @@ stageClosure env hdr prov allow entries = beginClosure env hdr prov allow entrie
       _ → Left (Corrupt BadAccounting)
 
 -- | The candidate of a finished preparation: its outputs read whole from the private records, which
--- is no step's charge; the candidate is checked against the retained limit.
+-- is no step's charge; the candidate is checked against the retained limit. Its report counts the
+-- changed entries, the obligations finished and the writes; the reads were charged to the steps,
+-- and 'candidateKnowledge' says whether knowledge advances.
 finish ∷ Env → Header → Progress → WorkProvider → Either Refusal ClosureStep
 finish env hdr progress work
   | retained > limitRetainedBytes (envLimits env) = Left (CapacityBlocked CapacityRetainedBytes retained (limitRetainedBytes (envLimits env)))
@@ -360,7 +367,7 @@ member key = wget (WorkBox key) >>= \case
 -- | The next domain box after one, in key order.
 nextMember ∷ Maybe BoxKey → U (Maybe (BoxKey, Maybe BoxKey))
 nextMember cursor = do
-  found ← lift (privateAbove (WorkBox (maybe (BoxKey minBound minBound minBound) id cursor)))
+  found ← lift (privateAbove (WorkBox (fromMaybe (BoxKey minBound minBound minBound) cursor)))
   pure $ case found of
     Just (WorkBox key, WorkMember anchor) → Just (key, anchor)
     _ → Nothing
@@ -447,7 +454,7 @@ perform env hdr phase = case phase of
         next (Scan (Just anchor))
     | otherwise → label env anchor head' tail' slot
   OldAreas cursor →
-    lift (nextRecord (Just (maybe (KeyTodo maxBound) id cursor))) >>= \case
+    lift (nextRecord (Just (fromMaybe (KeyTodo maxBound) cursor))) >>= \case
       Nothing → next (NewAreas Nothing Nothing)
       Just (KeyArea lowest, RecArea upper node) → next (ProbeArea (Area lowest upper node) (boxKeyOf lowest))
       Just (key, _) → lift (corrupt (MalformedRecord key))
@@ -498,7 +505,7 @@ perform env hdr phase = case phase of
           _ → lift (corrupt (MissingObligation sequence'))
         next (Todos (sequence' + 1))
   Links cursor →
-    lift (nextRecord (Just (maybe lastRun id cursor))) >>= \case
+    lift (nextRecord (Just (fromMaybe lastRun cursor))) >>= \case
       Just (key@(KeyLink node), _) → do
         (root, _) ← lift (findRoot node)
         dissolved ← wget (WorkDissolved root)

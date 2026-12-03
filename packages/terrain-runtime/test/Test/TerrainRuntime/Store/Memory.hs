@@ -246,13 +246,13 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
     -- answer (17 bytes, of either tag), an absent answer (empty); and the bound itself: a 64-byte key with a 64-byte value, which no valid record reaches
     mFact ← lazily "Memory.mFact" $ sequence $
       [ do
-          v ← retainedPer nFacts (ints nFacts) id (\is → pure (windowCheckpoint (factsOf (Fingerprint memIdent 1 [] []) [] (ReadSet [(kf i, Just (rf i)) | i ← is] [])) (emptyWindow memIdent 1))) (\w → evaluate (windowReadFactCount w))
+          v ← retainedPer nFacts (ints nFacts) id (\is → pure (windowCheckpoint (factsOf (Fingerprint memIdent 1 [] []) [] (ReadSet [(kf i, Just (rf i)) | i ← is] [] [] [])) (emptyWindow memIdent 1))) (\w → evaluate (windowReadFactCount w))
           -- each variant against ITS OWN charge: its key and value lengths and the fixed entry overhead
           pure (Variant nm v (Just (BS.length (encodeKey (kf 1)) + BS.length (encodeValue memPalette (rf 1)) + readFactOverheadBytes)))
       | (nm, kf, rf) ← validPairs
       ]
         <> [ do
-               v ← retainedPer nFacts (ints nFacts) id (\is → pure (windowCheckpoint (factsOf (Fingerprint memIdent 1 [] []) [] (ReadSet [] [((columnAt (big i) (big (i + 1)), fromInteger (big (i + 2))), if odd i then Just (floorRunAnswer i) else Nothing) | i ← is])) (emptyWindow memIdent 1))) (\w → evaluate (windowReadFactCount w))
+               v ← retainedPer nFacts (ints nFacts) id (\is → pure (windowCheckpoint (factsOf (Fingerprint memIdent 1 [] []) [] (ReadSet [] [((columnAt (big i) (big (i + 1)), fromInteger (big (i + 2))), if odd i then Just (floorRunAnswer i) else Nothing) | i ← is] [] [])) (emptyWindow memIdent 1))) (\w → evaluate (windowReadFactCount w))
                pure (Variant "floor answer (17 bytes, an air or a mask run) or absent" v (Just (BS.length (encodeKey (runKey 1 1 1)) + 17 + readFactOverheadBytes)))
            , do
                -- the widest floor answer: one level of an exact cell that names a source node, held in BOTH maps as a plan holds it (the record the
@@ -261,7 +261,7 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
                    column' i = columnAt (big i) (big (i + 1))
                    lowEnd i = fromInteger (big (i + 2)) ∷ Int64
                    record i = RecRunWith (lowEnd i + 1) (widest i)
-                   facts is = ReadSet [(KeyRun (column' i) (lowEnd i), Just (record i)) | i ← is] [((column' i, lowEnd i), Just (lowEnd i, lowEnd i + 1, widest i)) | i ← is]
+                   facts is = ReadSet [(KeyRun (column' i) (lowEnd i), Just (record i)) | i ← is] [((column' i, lowEnd i), Just (lowEnd i, lowEnd i + 1, widest i)) | i ← is] [] []
                v ← retainedPer nFacts (ints nFacts) id (\is → pure (windowCheckpoint (factsOf (Fingerprint memIdent 1 [] []) [] (facts is)) (emptyWindow memIdent 1))) (\w → evaluate (windowReadFactCount w))
                let keyBytes' = BS.length (encodeKey (runKey 1 1 1))
                    recordBytes' = BS.length (encodeValue memPalette (record 1))
@@ -394,10 +394,10 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
     -- is in it; the proof facts are a LIST there (not the window's Set); the fingerprint holds the roots and the pinned versions
     mFacts ← lazily "Memory.mFacts" $ sequence
       [ do
-          v ← retainedPer nFacts (ints nFacts) id (\is → pure (factsOf (Fingerprint memIdent 1 [] []) [] (ReadSet [(KeyLink (SrcNode (compKey 3 i)), Just (RecChild (SrcNode (compKey 3 (i + 7))))) | i ← is] []))) (\fx → evaluate (factsRetainedBytes fx))
+          v ← retainedPer nFacts (ints nFacts) id (\is → pure (factsOf (Fingerprint memIdent 1 [] []) [] (ReadSet [(KeyLink (SrcNode (compKey 3 i)), Just (RecChild (SrcNode (compKey 3 (i + 7))))) | i ← is] [] [] []))) (\fx → evaluate (factsRetainedBytes fx))
           pure (Variant "N packed read facts, the largest kind (a source key and a source child)" v (Just (BS.length (encodeKey (KeyLink (SrcNode (compKey 3 1)))) + BS.length (encodeValue memPalette (RecChild (SrcNode (compKey 3 8)))) + readFactOverheadBytes)))
       , do
-          v ← retainedPer 20000 (ints 20000) id (\is → pure (factsOf (Fingerprint memIdent 1 [] []) [FactGone (fromInteger (big i)) (PageNo (fromInteger (big (i + 1)))) | i ← is] (ReadSet [] []))) (\fx → evaluate (factsRetainedBytes fx))
+          v ← retainedPer 20000 (ints 20000) id (\is → pure (factsOf (Fingerprint memIdent 1 [] []) [FactGone (fromInteger (big i)) (PageNo (fromInteger (big (i + 1)))) | i ← is] (ReadSet [] [] [] []))) (\fx → evaluate (factsRetainedBytes fx))
           pure (Variant "N proof facts, a list (the largest constructor)" v (Just factBytes))
       , do
           v ← retainedPer 200 (ints 200) id (\is → pure [Fingerprint ident0 (fromInteger (big i)) [(PageNo (fromInteger (big (i + k))), fromInteger (big (i + k))) | k ← [1 .. 5]] [(fromInteger (big (i + 10 * q)), [(PageNo (fromInteger (big (i + q + k))), fromInteger (big (i + q + k))) | k ← [1 .. 3]]) | q ← [1 .. maxReaders]] | i ← is]) (\fs → evaluate (sum [fromIntegral ver + length rs + sum [length ps | (_, ps) ← pins] | Fingerprint _ ver rs pins ← fs]))
@@ -512,13 +512,13 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
       other → expectationFailure ("expected one typed-read row, found " <> show (length other))
   it "a Facts value of N read facts and N proof facts retains no more than factsRetainedBytes says (measured on one value, accounted on another)" $ do
     let fingerprintOf salt = Fingerprint ident0 (fromInteger (big salt)) [(PageNo (fromInteger (big (salt + k))), fromInteger (big (salt + k))) | k ← [1 .. 5]] [(fromInteger (big (salt + 10 * q)), [(PageNo (fromInteger (big (salt + q + k))), fromInteger (big (salt + q + k))) | k ← [1 .. 3]]) | q ← [1 .. maxReaders]]
-        mkFacts salt = factsOf (fingerprintOf salt) [FactGone (fromInteger (big (i + salt))) (PageNo (fromInteger (big (i + salt + 1)))) | i ← [1 .. maxProofFacts]] (ReadSet [(KeyLink (SrcNode (compKey 3 (i + salt))), Just (RecChild (SrcNode (compKey 3 (i + salt + 7))))) | i ← ints nFacts] [])
+        mkFacts salt = factsOf (fingerprintOf salt) [FactGone (fromInteger (big (i + salt))) (PageNo (fromInteger (big (i + salt + 1)))) | i ← [1 .. maxProofFacts]] (ReadSet [(KeyLink (SrcNode (compKey 3 (i + salt))), Just (RecChild (SrcNode (compKey 3 (i + salt + 7))))) | i ← ints nFacts] [] [] [])
     measured ← retainedPer 1 [()] (const 0) (\_ → pure (mkFacts 1)) (\fx → evaluate (factsRetainedBytes fx))
     let accounted = factsRetainedBytes (mkFacts 100000)
     printLine ("MEMORY a Facts value of " <> show nFacts <> " read facts and " <> show maxProofFacts <> " proof facts: retains " <> show (round measured ∷ Int) <> " B, accounted " <> show accounted <> " B")
     (measured <= fromIntegral accounted, accounted <= maxReadFactBytes + maxProofFacts * factBytes + fingerprintBytes) `shouldBe` (True, True)
   it "the read facts at their ceiling retain no more than the ceiling: N of them, near maxReadFactBytes, in total" $ do
-    mTotal ← lazily "Memory.mTotal" (retainedPer 1 [()] (const 0) (\_ → pure (windowCheckpoint (factsOf (Fingerprint memIdent 1 [] []) [] (ReadSet [(KeyLink (SrcNode (compKey 3 i)), Just (RecChild (SrcNode (compKey 3 (i + 7))))) | i ← ints nFacts] [])) (emptyWindow memIdent 1))) (\w → evaluate (windowReadFactCount w)))
+    mTotal ← lazily "Memory.mTotal" (retainedPer 1 [()] (const 0) (\_ → pure (windowCheckpoint (factsOf (Fingerprint memIdent 1 [] []) [] (ReadSet [(KeyLink (SrcNode (compKey 3 i)), Just (RecChild (SrcNode (compKey 3 (i + 7))))) | i ← ints nFacts] [] [] [])) (emptyWindow memIdent 1))) (\w → evaluate (windowReadFactCount w)))
     printLine ("MEMORY read facts at the ceiling: " <> show nFacts <> " facts retain " <> show (round mTotal ∷ Int) <> " B of " <> show maxReadFactBytes)
     (mTotal <= fromIntegral maxReadFactBytes) `shouldBe` True
     unless (nFacts > 0) (expectationFailure "no facts")
@@ -594,7 +594,7 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
             , rRootCrcs = if full then [(t, fromInteger (big (i + k))) | (k, t) ← zip [10 ..] [TreeRuns, TreeLinks, TreeTodo, TreeFree, TreeRetire]] else []
             }
     rootsWeight r = fromIntegral (rVersion r) + sum [fromIntegral q | PageNo q ← rLoose r] + sum [fromIntegral c | (_, c) ← rRootCrcs r] + length [() | Just _ ← [rRuns r, rLinks r, rTodo r, rFree r, rRetire r]] + hBytes (rHeader r) + fromIntegral (hHead (rHeader r))
-    headerOf i = Header (Authority (ArenaId (fromInteger (big i))) (Revision (fromInteger (big (i + 1)))) (Revision (fromInteger (big (i + 2)))) (Revision (fromInteger (big (i + 3))))) (fromInteger (big (i + 4))) (fromInteger (big (i + 5))) (fromInteger (big (i + 6))) False
+    headerOf i = Header (Authority (ArenaId (fromInteger (big i))) (Revision (fromInteger (big (i + 1)))) (Revision (fromInteger (big (i + 2)))) (Revision (fromInteger (big (i + 3))))) (fromInteger (big (i + 4))) (fromInteger (big (i + 5))) (fromInteger (big (i + 6))) False False (fromInteger (big (i + 7)))
     pinRecord full i =
       Pins
         { pinVersion = fromInteger (big i)
@@ -603,7 +603,7 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
         , pinTodo = if full then Just (PageNo (fromInteger (big (i + 3)))) else Nothing
         , pinCrcs = if full then [(t, fromInteger (big (i + k))) | (k, t) ← zip [4 ..] [TreeRuns, TreeLinks, TreeTodo]] else []
         , pinHw = fromInteger (big (i + 8))
-        , pinHeader = Header (Authority (ArenaId (fromInteger (big i))) (Revision (fromInteger (big (i + 1)))) (Revision (fromInteger (big (i + 2)))) (Revision (fromInteger (big (i + 3))))) (fromInteger (big (i + 4))) (fromInteger (big (i + 5))) (fromInteger (big (i + 6))) True
+        , pinHeader = Header (Authority (ArenaId (fromInteger (big i))) (Revision (fromInteger (big (i + 1)))) (Revision (fromInteger (big (i + 2)))) (Revision (fromInteger (big (i + 3))))) (fromInteger (big (i + 4))) (fromInteger (big (i + 5))) (fromInteger (big (i + 6))) True True (fromInteger (big (i + 7)))
         }
     parsedNodeOf tree inner sup = either (error . show) id (parsedNode (Page tree (if inner then 1 else 0) (PageNo 1) (denseBodyOf tree inner sup)))
 

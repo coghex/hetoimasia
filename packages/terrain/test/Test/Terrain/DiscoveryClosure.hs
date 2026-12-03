@@ -597,6 +597,79 @@ spec = describe "DiscoveryClosure" $ do
         shouldAgree w (change w cells (change w pair (initial w))) back
         replayed back `shouldBe` back
 
+  describe "restored faces and reshapes" $ do
+    it "finishes pending discovery through a face the closure restores" $ do
+      let w = tunnel
+          queued = dig w (2, 3, 2) fresh
+          cells = [((2, 3, 2), rock), ((4, 2, 2), rock)]
+          cut = seal w cells queued
+          truth = change w cells (change w [((2, 3, 2), Air)] (initial w))
+      unfinished queued `shouldBe` 1
+      unfinished cut `shouldBe` 0
+      shouldAgree w truth cut
+      shouldAgree w truth (replayed cut)
+
+    it "gains nothing for a reshape that shares no volume with the known void it replaces, at once and after replay" $ do
+      -- the two three-corner shapes leave their void at different corners
+      let w = buriedRooms
+          explored = [Dig (2, 5, 3), Dig (2, 5, 2)]
+          low = CornerSolid stone (mask 14)
+          other = CornerSolid stone (mask 11)
+      share low other `shouldBe` False
+      let steps = explored <> [Replace [((3, 5, 1), low)], Replace [((3, 5, 1), other), ((4, 2, 1), rock)], Replace [((4, 8, 1), rock)]]
+      history w steps `shouldBe` []
+
+    it "writes the records of a restored and a filled cell together, in either order" $ do
+      let w = stacked
+          filled = seal w [((4, 2, 3), rock)] fresh
+          pair = [((4, 2, 3), Air), ((4, 2, 4), rock)]
+          truth = change w pair (change w [((4, 2, 3), rock)] (initial w))
+      closed w filled pair `shouldBe` closed w filled (reverse pair)
+      let both = put w pair filled
+      shouldAgree w truth (drain w both)
+      replayed both `shouldBe` both
+
+  describe "figures in a rebuilt history" $ do
+    it "stages a closure and every Part 1 operation under the smallest limits those figures allow" $ do
+      let smallest =
+            must . mkDiscoveryLimits $
+              DiscoverySpec
+                { specBatchUpdates = 1
+                , specInspectedRecords = toInteger worstNarrowReads
+                , specDeltaRecords = toInteger worstNarrowWrites
+                , specDeltaBytes = toInteger minimumDeltaBytes
+                , specScratchBytes = toInteger minimumScratchBytes
+                , specPendingObligations = 16
+                , specRetainedBytes = 8 * 1024 * 1024
+                , specBoundaryFaces = toInteger minimumBoundaryFaces
+                }
+          w = tunnel {worldEnv = mkEnv smallest (worldSource tunnel) (worldConn tunnel)}
+          cut = seal w [((4, 2, 2), rock)] fresh
+          after' = drain w (put w [((4, 2, 2), ramp)] (narrow w (2, 2, 2) 3 (dig w (6, 3, 2) cut)))
+      hRebuilt (retainedHeader after') `shouldBe` True
+      unfinished after' `shouldBe` 0
+      replayed after' `shouldBe` after'
+
+    it "refuses a preparation whose private records do not fit, and leaves the base as it was" $ do
+      let tight =
+            must . mkDiscoveryLimits $
+              DiscoverySpec
+                { specBatchUpdates = 1
+                , specInspectedRecords = toInteger worstNarrowReads
+                , specDeltaRecords = toInteger worstNarrowWrites
+                , specDeltaBytes = toInteger minimumDeltaBytes
+                , specScratchBytes = toInteger minimumScratchBytes
+                , specPendingObligations = 16
+                , specRetainedBytes = toInteger minimumRetainedBytes
+                , specBoundaryFaces = toInteger minimumBoundaryFaces
+                }
+          w = tunnel {worldEnv = mkEnv tight (worldSource tunnel) (worldConn tunnel)}
+      case closed w fresh [((4, 2, 2), rock)] of
+        Left (CapacityBlocked CapacityRetainedBytes needed available) → do
+          available `shouldBe` minimumRetainedBytes
+          needed `shouldSatisfy` (> available)
+        other → expectationFailure (show other)
+
   describe "whole-source readers" $ do
     it "report exactly the surviving classes, none included, their knowledge and their boundary" $ do
       let w = rooms

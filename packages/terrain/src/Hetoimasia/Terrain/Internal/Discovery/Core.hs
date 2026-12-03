@@ -2150,7 +2150,9 @@ queryResolvedCell env prov tile = runQuery env prov (nowCell <$> cellNow tile)
 
 -- | Whether a source component's class is known. A component of the compiled
 -- source is known exactly when its class holds an exterior component or has
--- been joined to known space.
+-- been joined to known space. In a rebuilt history it is known when its
+-- surviving void has at least one class ('queryComponentParts') and every one is
+-- known.
 queryComponentKnown ∷ Env → Provider → ComponentKey → Observed Bool
 queryComponentKnown env prov key = runQuery env prov $
   if providerRebuilt prov
@@ -2244,7 +2246,8 @@ data BoundaryPage = BoundaryPage
 -- through the same function as every read and write, before the page is built; a
 -- limit too small for a page is refused ('QueryCapacity'). It describes the
 -- immutable source; a removal's effect on a boundary is read cell by cell with
--- 'queryCell'. The whole description is the pages in order.
+-- 'queryCell'. The whole description is the pages in order. A rebuilt history
+-- answers from its current terrain instead ('rebuiltBoundary').
 queryKnownBoundary ∷ Env → Provider → ComponentKey → Int → Observed (Maybe BoundaryPage)
 queryKnownBoundary env prov key from
   | providerRebuilt prov = runQuery env prov (rebuiltBoundary key (max 0 from))

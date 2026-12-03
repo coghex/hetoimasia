@@ -545,8 +545,8 @@ spec = describe "the private page codec against independent bytes" $ do
       forM_ keys $ \k → decodeValue emptyPalette k BS.empty `shouldBe` Nothing
     it "returns a present and an absent record through the window as it went in" $ do
       let recKey = KeyLink (srcNode 1 1 1)
-          w = windowCheckpoint (factsOf (Fingerprint ident0 1 [] []) [] (ReadSet [(recKey, Just r) | r ← [childRec (srcNode 2 2 2)]] [])) (emptyWindow ident0 1)
-          wAbsent = windowCheckpoint (factsOf (Fingerprint ident0 1 [] []) [] (ReadSet [(recKey, Nothing)] [])) (emptyWindow ident0 1)
+          w = windowCheckpoint (factsOf (Fingerprint ident0 1 [] []) [] (ReadSet [(recKey, Just r) | r ← [childRec (srcNode 2 2 2)]] [] [] [])) (emptyWindow ident0 1)
+          wAbsent = windowCheckpoint (factsOf (Fingerprint ident0 1 [] []) [] (ReadSet [(recKey, Nothing)] [] [] [])) (emptyWindow ident0 1)
       windowReadRecord recKey w `shouldBe` Just (Just (childRec (srcNode 2 2 2)))
       windowReadRecord recKey wAbsent `shouldBe` Just Nothing
       windowReadRecord (KeyLink (srcNode 9 9 9)) w `shouldBe` Nothing
@@ -748,7 +748,7 @@ spec = describe "the private page codec against independent bytes" $ do
             , ((col, 5), Just (2, 3, RunValue (BodyExact slabCorner) (Just srcFull)))
             , ((col, 6), Just (2, 3, RunValue BodySource (Just born)))
             ]
-          facts = factsOf (Fingerprint identPal 1 [] []) [] (ReadSet [(recKey, Nothing)] floors)
+          facts = factsOf (Fingerprint identPal 1 [] []) [] (ReadSet [(recKey, Nothing)] floors [] [])
           wAbsent = windowCheckpoint facts (emptyWindow identPal 1)
           wOther = windowCheckpoint facts (emptyWindow ident0 1)
       forM_ floors $ \(q, a) → windowReadFloor q wAbsent `shouldBe` Just a

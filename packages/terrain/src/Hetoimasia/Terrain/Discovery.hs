@@ -108,6 +108,14 @@
 -- and discovery keep their figures there: each void they name costs at most that one lookup and a
 -- chain of at most 63 links and its root, within the 'maxLinkChain' + 1 reads already counted.
 --
+-- There the whole-component readers answer from the current terrain: 'queryComponentParts' gives
+-- the classes of the cells of the component whose void still shares volume with the source's,
+-- 'queryComponentKnown' holds when there is at least one and all are known, and
+-- 'queryKnownBoundary' pages the faces of the known ones, split wherever what lies across differs,
+-- from a position counted in grid boxes. They read every record. A region of such a history is
+-- planned by 'planRegionKnowledgeCells', cell by cell. A history with no closure keeps the
+-- component's one class and the compiled boundary.
+--
 -- = Removal and its obligation
 --
 -- 'stageRemoval' produces one complete candidate delta: the canonical removal
@@ -415,44 +423,19 @@ module Hetoimasia.Terrain.Discovery
   ) where
 
 import Hetoimasia.Terrain.Internal.Discovery.Closure
-import Hetoimasia.Terrain.Internal.Discovery.Core hiding
-  ( CellNow (..)
-  , Caps (..)
-  , Charge (..)
-  , Env (..)
-  , Failure (..)
-  , M (..)
-  , S (..)
-  , Stop (..)
-  , askEnv
-  , bump
-  , capsOf
-  , cellNow
-  , cellOpenings
-  , cellUnder
-  , corrupt
-  , emptyS
-  , findRoot
-  , floorRun
-  , getRec
-  , nextRecord
-  , noReads
-  , nodeOf
-  , openingsOf
-  , pieceRun
-  , privateAbove
-  , privateAtMost
-  , privateGet
-  , privatePut
-  , readSetOf
-  , retainedBody
-  , runM
-  , runPiece
-  , spend
-  , stopWith
-  )
-import Hetoimasia.Terrain.Internal.Discovery.Core (Env)
+import Hetoimasia.Terrain.Internal.Discovery.Core
 import Hetoimasia.Terrain.Internal.Discovery.Work
+  ( Backing
+  , WorkFetch (..)
+  , WorkKey (..)
+  , WorkProvider (..)
+  , WorkRecord
+  , WorkWrite
+  , applyWork
+  , backingProvider
+  , emptyBacking
+  , workBytes
+  )
 import Hetoimasia.Terrain.Internal.Discovery.Limits
 import Hetoimasia.Terrain.Internal.Discovery.Records
 import Hetoimasia.Terrain.Internal.Discovery.Region
