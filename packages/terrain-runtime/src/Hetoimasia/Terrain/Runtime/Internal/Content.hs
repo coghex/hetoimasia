@@ -19,6 +19,11 @@ module Hetoimasia.Terrain.Runtime.Internal.Content
   , prepareRemoval
   , prepareNarrowing
   , rebuildCell
+  , chargeEdit
+
+    -- * Replacement
+  , ReplaceVerdict (..)
+  , judgeReplacement
 
     -- * Snapshots
   , restrictResident
@@ -33,6 +38,8 @@ import Data.Word (Word64)
 import Hetoimasia.Terrain.Cell
 import Hetoimasia.Terrain.Changes
 import Hetoimasia.Terrain.Coordinate
+import Hetoimasia.Terrain.Discovery (replacementSeals)
+import qualified Hetoimasia.Terrain.Query as Q
 import Hetoimasia.Terrain.Palette (Palette, internCell)
 import Hetoimasia.Terrain.Residency
 import Hetoimasia.Terrain.Resident
@@ -174,23 +181,53 @@ prepareNarrowing limits source changes tile expected target = case narrowCell li
         , preparedRetained = if after > before then fromIntegral (after - before) else 0
         }
 
+-- | What a replacement is over the cells as they were read. It is decided in this order: an observation that differs,
+-- then no change, then the detour test.
+data ReplaceVerdict
+  = -- | An observed cell is not the cell now.
+    ReplaceStale
+  | -- | Every final cell equals the cell now.
+    ReplaceUnchanged
+  | -- | It changes a cell and the detour test refuses the solid it adds.
+    ReplaceSeals
+  | -- | It changes a cell and may proceed.
+    ReplaceAdvances
+  deriving stock (Eq, Show)
+
+-- | Judge resolved entries over source plus changes. The changes hold the runs of the columns around every entry, at the
+-- levels the detour test reads. Total and pure: nothing of the changes is kept by the verdict.
+judgeReplacement ∷ Source → Changes → [CellReplacement] → ReplaceVerdict
+judgeReplacement source changes entries
+  | any (\e → observationStale source e (cellOf (replaceTile e))) entries = ReplaceStale
+  | all (\e → replaceFinal e == cellOf (replaceTile e)) entries = ReplaceUnchanged
+  | replacementSeals cellOf entries = ReplaceSeals
+  | otherwise = ReplaceAdvances
+  where
+    cellOf = Q.cellAt source changes
+
 -- | THE RESIDENT DETAIL OF AN EDITED CELL IS PATCHED, NEVER RE-DERIVED: the segment holding the cell
 -- keeps every other cell as it was and the cell becomes the one the edit left (air for a removal, the
 -- corner solid of a narrowing: 'replaceResidentCell'), over the residency as it is now. A re-derivation
 -- would rebuild the whole segment from the runs the edit read, which are only those around its cell.
--- Measures what the patched segment accounts beyond the old one (an edit adds no material: the
--- palette holds the cell's material already, and interning it changes nothing). Bounded (one segment)
--- and pure.
-rebuildCell ∷ Palette → Resident → TileCoord → Cell → Either String (Palette, Resident, Word64)
+-- An edit adds no material: the palette holds the cell's material already, and interning it changes
+-- nothing. Measures the accounted bytes of that one segment before and after, which is all the edit changes. Bounded and pure.
+rebuildCell ∷ Palette → Resident → TileCoord → Cell → Either String (Palette, Resident, Word64, Word64)
 rebuildCell palette0 resident tile cell = do
   let TileCoord x y z = tile
       column = Column x y
-      bytesOf r = let (_, payload, metadata) = columnsSegmentStats r [column] in payload + metadata
+      bytesOf r = maybe 0 (\s → fromIntegral (segmentPayloadBytes s + segmentMetadataBytes s)) (residentSegmentAt r column (axisValue z))
   (packed, palette) ← either (Left . show) Right (internCell cell palette0)
   resident' ← either (Left . show) Right (replaceResidentCell resident column (axisValue z) packed)
-  let before = bytesOf resident
-      after = bytesOf resident'
-  Right (palette, resident', if after > before then after - before else 0)
+  Right (palette, resident', bytesOf resident, bytesOf resident')
+
+-- | What an edit that took a region's detail from @was@ to @now@ accounted bytes adds to the region's charge, and the room its
+-- charge then has beyond the detail. A region's charge is never lowered: what an edit shrinks is credited, and a later growth
+-- spends the credit first, so a cell changed back and forth accumulates nothing. The charge added is never more than the
+-- edit grew the region.
+chargeEdit ∷ Word64 → Word64 → Word64 → (Word64, Word64)
+chargeEdit credit was now
+  | now >= was = let grown = now - was; spent = min grown credit in (grown - spent, credit - spent)
+  | otherwise = (0, credit + (was - now))
 
 -- | Keep only the resident detail inside the given regions. The result shares no
 -- unaccounted detail with the original: a snapshot built from it holds exactly

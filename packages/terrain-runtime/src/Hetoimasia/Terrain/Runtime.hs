@@ -62,6 +62,7 @@ module Hetoimasia.Terrain.Runtime
   , ColumnAnswer (..)
   , SurfaceAnswer (..)
   , RemoveAnswer (..)
+  , ReplaceAnswer (..)
   , GrowAnswer (..)
   , RetryAnswer (..)
   , StorageFault (..)
@@ -85,7 +86,7 @@ module Hetoimasia.Terrain.Runtime
   , surfaceAt
   , removeAt
   , narrowAt
-  , receiptedRemoveAt
+  , replaceAt
   , acknowledgeReceipt
   , acknowledgeReceiptSTM
   , inspectReceiptsSTM
@@ -93,6 +94,9 @@ module Hetoimasia.Terrain.Runtime
   , ReceiptTable
   , receiptTableBytes
   , inspectReceiptTableSTM
+  , Cmd
+  , Req
+  , inspectRequestSTM
   , knowledgeAt
   , KnowledgeAnswer (..)
   , growArena
@@ -203,6 +207,10 @@ module Hetoimasia.Terrain.Runtime
   , RequestCensus
   , censusRegions
   , censusRemoval
+  , censusCells
+  , censusKind
+  , censusOpenings
+  , RecordKind (..)
   , censusModelRecord
   , censusSettled
   , censusGhost
@@ -266,7 +274,7 @@ import Hetoimasia.Terrain.Changes (changesBytes)
 import Hetoimasia.Terrain.Runtime.Internal.Core
 import Hetoimasia.Terrain.Shape (CornerMask)
 import Hetoimasia.Terrain.Runtime.Internal.Owner (ownerDefinition)
-import Hetoimasia.Terrain.Runtime.Internal.Receipts (ReceiptTable, slotsHeld, slotsReserved)
+import Hetoimasia.Terrain.Runtime.Internal.Receipts (ReceiptTable, packedTiles, slotsHeld, slotsReserved)
 import Hetoimasia.Terrain.Runtime.Receipt (Acknowledgment, OperationId, ReceiptRequest, receiptTableBytes)
 import Hetoimasia.Terrain.Runtime.Internal.Snapshot
 import Hetoimasia.Terrain.Runtime.Internal.Types
@@ -526,10 +534,11 @@ removeAt svc lease tile precondition = arrival (\case ARemoved a → Just a; _ �
 narrowAt ∷ Service → ArenaLease → TileCoord → Cell → CornerMask → Maybe Precondition → IO (Either Refused (Pending RemoveAnswer))
 narrowAt svc lease tile expected target precondition = arrival (\case ANarrowed a → Just a; _ → Nothing) (\ep → narrowWith svc ep lease tile expected target precondition)
 
--- | FOR VERIFICATION ONLY, not the replacement API: 'receiptedRemoveWith' with the ordinary arrival box. The answer is a removal's;
--- a retained receipt's replay is the original answer.
-receiptedRemoveAt ∷ Service → ArenaLease → OperationId → ReceiptRequest → IO (Either Refused (Pending RemoveAnswer))
-receiptedRemoveAt svc lease op request = arrival (\case ARemoved a → Just a; _ → Nothing) (\ep → receiptedRemoveWith svc ep lease op request)
+-- | Replace one or two observed cells under an operation identity ('replaceWith') with the ordinary arrival box. The answer
+-- names the operation, the incarnation, the committed content revision and whether terrain changed; a retained receipt's
+-- replay is the original answer.
+replaceAt ∷ Service → ArenaLease → OperationId → ReceiptRequest → IO (Either Refused (Pending ReplaceAnswer))
+replaceAt svc lease op request = arrival (\case AReplaced a → Just a; _ → Nothing) (\ep → replaceWith svc ep lease op request)
 
 -- | Acknowledge an operation's receipt through a lease, freeing its slot ('acknowledgeReceiptSTM'). It is separate from retiring a
 -- pending request: the receipt outlives the request that produced it.
@@ -553,6 +562,14 @@ inspectReceiptTableSTM svc lease = do
   pure $ case leaseOf svc lease st of
     Right (_, ls) → arenaReceipts <$> Map.lookup (leaseArena ls) (stateArenas st)
     Left _ → Nothing
+
+-- | The command a request's record holds, and the whole record, for a suite to measure what they keep on the heap beside what
+-- they are charged. Read-only, for verification, and opaque outside the package; nothing when the request is not one of this
+-- service's table.
+inspectRequestSTM ∷ Service → Request → STM (Maybe (Cmd, Req))
+inspectRequestSTM svc (Request tag rid)
+  | tag /= serviceTag svc = pure Nothing
+  | otherwise = fmap (\req → (reqCmd req, req)) . Map.lookup rid . stateRequests <$> readSt svc
 
 -- | The receipt slots the arenas that have closed but still retire hold: none, since a table ends with its arena's closure. Read-only,
 -- for verification.
@@ -943,22 +960,22 @@ inspectBackedAssumingSTM grants svc = do
 
 -- | What a staged edit will do at its commit.
 data StagedEffect
-  = -- | It advances the arena's content revision by one (a removal of a cell, or a narrowing that wins).
+  = -- | It advances the arena's content revision by one (a removal of a cell, a narrowing that wins, or a replacement that changes a cell).
     StagedAdvances
-  | -- | It commits as unchanged at the revision it finds, as a success: a removal of air.
+  | -- | It commits as unchanged at the revision it finds, as a success: a removal of air, a replacement whose cells are final already.
     StagedUnchanged
   | -- | It settles as a failure that carries no revision, whatever the cell is now: @stale_view@ for a narrowing whose observed cell is not
-    -- the cell now or an edit whose revision precondition the arena has moved past, and @IdentityConflict@ for an operation identity held
-    -- for another request. To a host's eligibility they are one answer: there is no revision to withhold it for.
+    -- the cell now, a replacement whose observation differs or an edit whose revision precondition the arena has moved past, @MaySeal@
+    -- for a replacement the detour test refuses, and @IdentityConflict@ for an operation identity held for another request. To a host's eligibility they are one answer: there is no revision to withhold it for.
     StagedStale
-  | -- | It delivers the original receipt of a retained operation and advances nothing: the replay of a receipted removal.
+  | -- | It delivers the original receipt of a retained operation and advances nothing: the replay of a replacement.
     StagedReplay
   deriving stock (Eq, Show)
 
 -- | What the edit this request has staged will do at its commit ('StagedEffect'), or @Nothing@ for a request that has staged no edit
 -- (a read, an open, an attach, one not yet staged, one settled, or another service's). It is the answer of the one function the commit
 -- itself decides by ('editEffect'), applied to the arena as it is now: an edit whose precondition the arena has moved past reports
--- 'StagedStale' because the commit will settle it stale, and a receipted request whose outcome the table fixed (a replay, an identity
+-- 'StagedStale' because the commit will settle it stale, and a replacement whose outcome the table fixed (a replay, an identity
 -- conflict) answers as such. Read-only, and a transaction so that a host's eligibility callback can use it inside the arbitration: it
 -- decides before the commit whether an edit needs a revision the host cannot publish. It stages, admits and commits nothing.
 stagedEditEffect ∷ Service → Request → STM (Maybe StagedEffect)
@@ -968,15 +985,13 @@ stagedEditEffect svc (Request tag rid)
       st <- readSt svc
       pure $ case Map.lookup rid (stateRequests st) of
         Just req
+          | Announced <- reqPhase req → Just (case reqCmd req of CReplayed {} → StagedReplay; _ → StagedStale)
           | StagedPhase sg <- reqPhase req, Just effect <- stagedEditEffectOf st req sg →
               Just $ case effect of
                 EditAdvances → StagedAdvances
                 EditUnchanged → StagedUnchanged
                 EditStale → StagedStale
-          | StagedPhase sg <- reqPhase req, StagedFixed <- stagedWork sg →
-              Just $ case reqCmd req of
-                CFixed (Left _) → StagedStale
-                _ → StagedReplay
+                EditSeals → StagedStale
         _ → Nothing
 
 -- | Whether the edit this request has staged would advance the arena's revision: @Just True@ for a staged removal that changes a cell
@@ -1013,7 +1028,8 @@ inspectReadmissionWaits svc = atomically (inspectReadmissionWaitsSTM svc)
 inspectReadmissionWaitsSTM ∷ Service → STM Int
 inspectReadmissionWaitsSTM svc = do
   st <- readSt svc
-  pure (Map.size (Map.filter waitingReadmission (stateRequests st)))
+  -- an overtaken replacement holds its slot like one, and is never admitted again
+  pure (Map.size (Map.filter (\req → waitingReadmission req && not (isOvertaken (reqCmd req))) (stateRequests st)))
 
 -- | The accounted bytes the retained bank holds (outstanding snapshots' backing and
 -- untaken removal results), and the bank.
@@ -1075,6 +1091,8 @@ inspectCensusSTM svc = do
             (reqModel req)
             (case reqPhase req of Done → True; _ → False)
             ghost
+            (case reqCmd req of CRemove {} → 1; CNarrow {} → 1; CReplace request → length (packedTiles request); _ → 0)
+            (case reqCmd req of CReplace {} → RecordReplacement; CSettledReplace → RecordReplacement; COvertaken → RecordReplacement; CReplayed {} → RecordReplay; CConflicted → RecordConflict; CAnswered → RecordDelivered; _ → RecordOther)
         | req ← Map.elems reqs
         ]
   pure
@@ -1083,6 +1101,7 @@ inspectCensusSTM svc = do
         (requestRows False (stateRequests st) <> requestRows True (stateGhosts st))
         (Map.size (stateSnapshots st))
         (stateWork st)
+        (length [() | ClaimPending _ ← Map.elems (stateNames st)] + orphanOpens st)
     )
 
 -- | The retained bank's charge as the service accounts it: the total, and the bytes charged for

@@ -151,6 +151,14 @@ drainDemand = go (60 ∷ Int)
     running m = [JobCompleted (jobId j) (honestCost m j) | j ← modelJobs m, jobPhase j == JobRunningPhase]
     queued m = [Dispatch | any ((== JobQueued) . jobPhase) (modelJobs m)]
 
+-- | Dispatch and complete every job the model holds.
+loadAll ∷ Model → IO Model
+loadAll m = case [j | j ← modelJobs m, jobPhase j == JobRunningPhase] of
+  j : _ → stepOk m (JobCompleted (jobId j) (honestCost m j)) >>= loadAll . fst
+  []
+    | any ((== JobQueued) . jobPhase) (modelJobs m) → stepOk m Dispatch >>= loadAll . fst
+    | otherwise → pure m
+
 -- | Remove a cell and take the edit through its commit; returns the new model
 -- and revision.
 removeCellAt ∷ Model → ArenaId → Revision → Integer → TileCoord → IO (Model, Revision)
@@ -1723,11 +1731,67 @@ editSpec = describe "retained edits" $ do
     m4 ← loadCell m0 1 (reg 5 0 0) (cell 0 0 0) >>= \m → withdraw m 1
     m5 ← loadCell m4 2 (reg 6 0 0) (cell 0 0 0) >>= \m → withdraw m 2
     (m6, waiting) ← stepOk m5 (SubmitRemoval (RequestId 3) a1 rev0 (tileAt 0 0 0))
+    map requestRemovalCell (modelRequests m6) `shouldBe` [Just (cell 0 0 0)]
     admissionDeferred (admission waiting) `shouldBe` 80 + 66
     ledgersOf m6 `shouldBe` Ledgers (676, 324) (0, 72) (224, 332 + 576)
     -- The job waits; the removal cannot commit before its growth is funded.
     map requestResidentDeferred (modelRequests m6) `shouldBe` [66]
     stepRefused m6 (RemovalCommitted (RequestId 3) (Revision 1) 72 0) `shouldReturn` ContractFailure (EditNotFunded (RequestId 3))
+  it "admits a replacement across two regions as one request and commits both at one revision" $ do
+    m0 ← opened defaultLimits
+    (m1, accepted) ← stepOk m0 (SubmitReplacement (RequestId 1) a1 rev0 [tileAt 15 0 0, tileAt 16 0 0])
+    sort (map snd (admissionJobs (admission accepted))) `shouldBe` [reg 0 0 0, reg 1 0 0]
+    [sort (requestRegions r) | r ← modelRequests m1] `shouldBe` [[reg 0 0 0, reg 1 0 0]]
+    [sort (map fst (requestEditCells r)) | r ← modelRequests m1] `shouldBe` [[reg 0 0 0, reg 1 0 0]]
+    map requestRemovalCell (modelRequests m1) `shouldBe` [Nothing]
+    m2 ← loadAll m1
+    -- the commit names exactly the regions the request was accepted for
+    stepRefused m2 (ReplacementCommitted (RequestId 1) (Revision 1) 0 [(reg 0 0 0, 0)])
+      `shouldReturn` ContractFailure (EditRegionsMismatch (RequestId 1))
+    stepRefused m2 (RemovalCommitted (RequestId 1) (Revision 1) 0 0)
+      `shouldReturn` ContractFailure (EditRegionsMismatch (RequestId 1))
+    -- growth is summed exactly: two reports whose Word64 sum would wrap to zero are refused, and the model is as it was
+    stepRefused m2 (ReplacementCommitted (RequestId 1) (Revision 1) 0 [(reg 0 0 0, maxBound), (reg 1 0 0, 1)])
+      >>= (`shouldSatisfy` \case
+        ContractFailure (ResidentGrowthExceedsReservation _ reported) → reported == maxBound
+        _ → False)
+    (m3, committed) ← stepOk m2 (ReplacementCommitted (RequestId 1) (Revision 1) 0 [(reg 1 0 0, 0), (reg 0 0 0, 0)])
+    reportDecision committed `shouldSatisfy` \case
+      Committed (Revision 1) _ [] [] [] → True
+      _ → False
+    sort [(regionCoord r, regionDirty r) | r ← modelRegions m3] `shouldBe` [(reg 0 0 0, True), (reg 1 0 0, True)]
+    [arenaRevision a | a ← modelArenas m3] `shouldBe` [Revision 1]
+    modelRequests m3 `shouldBe` []
+  it "names an owner once whose work a replacement's commit drops in both its regions, with both jobs" $ do
+    m0 ← opened defaultLimits
+    (m1, _) ← stepOk m0 (SubmitReplacement (RequestId 1) a1 rev0 [tileAt 15 0 0, tileAt 16 0 0])
+    m2 ← loadAll m1
+    (m3, waiting) ← stepOk m2 (SubmitQuery (RequestId 2) a1 rev0 [demand (reg 0 0 0) (cell 0 0 1), demand (reg 1 0 0) (cell 0 0 1)])
+    let queued = sort (map fst (admissionJobs (admission waiting)))
+    length queued `shouldBe` 2
+    (_, committed) ← stepOk m3 (ReplacementCommitted (RequestId 1) (Revision 1) 0 [(reg 0 0 0, 0), (reg 1 0 0, 0)])
+    case reportDecision committed of
+      Committed (Revision 1) _ owners dropped [] → (owners, sort dropped) `shouldBe` ([OwnerRequest (RequestId 2)], queued)
+      other → expectationFailure (show other)
+  it "reserves nothing for a replacement it cannot admit whole, and returns every reservation of one withdrawn" $ do
+    -- the edit bank holds one two-cell edit and not a second
+    let limits = either (error . show) id (mkLimits baseSpec {specExtentX = 16, specExtentY = 16, specExtentZ = 32, specEditBytes = 216, specStagingBytes = 4194304, specResidentBytes = 4194304, specLoadJobs = 8, specQueuedCommands = 8})
+    m0 ← opened limits
+    (m1, _) ← stepOk m0 (SubmitReplacement (RequestId 1) a1 rev0 [tileAt 0 0 0, tileAt 16 0 0])
+    refusal ← stepRefused m1 (SubmitReplacement (RequestId 2) a1 rev0 [tileAt 32 0 0, tileAt 48 0 0])
+    refusal `shouldSatisfy` \case
+      Busy (BankFull EditBank _ _ _) → True
+      _ → False
+    m2 ← withdraw m1 1
+    modelRequests m2 `shouldBe` []
+    (_, again) ← stepOk m2 (SubmitReplacement (RequestId 2) a1 rev0 [tileAt 32 0 0, tileAt 48 0 0])
+    length (jobsOf again) `shouldBe` 2
+  it "admits one-cell edits only under limits whose explicit reserve does not hold two cells" $ do
+    m0 ← opened tiny
+    stepRefused m0 (SubmitReplacement (RequestId 1) a1 rev0 [tileAt 0 0 0, tileAt 16 0 0])
+      `shouldReturn` Invalid (EditTooLarge 2 1)
+    _ ← stepOk m0 (SubmitReplacement (RequestId 1) a1 rev0 [tileAt 0 0 0])
+    pure ()
   it "counts a removal's growth in the minimum resident budget: 552 refuses the configuration, 553 admits" $ do
     -- With one region per request the removal is the largest resident request: the
     -- region may already hold 339, the cell's job reserves 148 more (a column and a

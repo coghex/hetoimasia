@@ -27,6 +27,7 @@ module Hetoimasia.Terrain.Internal.Residency.Limits
   , limitQueryRegions
   , limitExtent
   , limitExplicitStagingBytes
+  , limitEditCells
   , limitCameraRegionStagingBytes
   , limitExplicitResidentBytes
   , limitHoldRegions
@@ -162,6 +163,8 @@ data Limits = Limits
   , lExplicitResident ∷ !Word64
   , lHold ∷ !Word64
   , lCamera ∷ !Word64
+  , -- | The most cells one edit may write under these limits: two when the explicit reserve holds a two-cell edit.
+    lEditCells ∷ !Word64
   }
   deriving stock (Eq, Show)
 
@@ -191,7 +194,7 @@ mkLimits spec = do
   hold ← checkNonNegative FieldHoldRegions limitCeiling (specHoldRegions spec)
   camera ← checkNonNegative FieldCameraRegions limitCeiling (specCameraRegions spec)
   mapM_ (atLeast spec) allBanks
-  pure (Limits resident edit staging jobs commands pins aging query (fromInteger ex, fromInteger ey, fromInteger ez) (fromInteger (explicitMinimumBytes spec StagingBank)) (fromInteger (explicitMinimumBytes spec ResidentBank)) hold camera)
+  pure (Limits resident edit staging jobs commands pins aging query (fromInteger ex, fromInteger ey, fromInteger ez) (fromInteger (explicitMinimumBytes spec StagingBank)) (fromInteger (explicitMinimumBytes spec ResidentBank)) hold camera (if holdsTwoCells spec edit then 2 else 1))
   where
     check field top n
       | n <= 0 = Left (LimitNotPositive field n)
@@ -333,9 +336,30 @@ defaultLimits =
     , lExplicitResident = 185336064
     , lHold = 256
     , lCamera = 16384
+    , lEditCells = 2
     }
   where
     mib = 1024 * 1024
+
+-- | Whether limits of this specification admit an edit of two cells in two regions: the edit bank holds the retained
+-- growth of both, and the explicit reserve ('explicitMinimumBytes', which camera work and holds never touch) holds each
+-- region with its cell's growth, and the command record with each cell's staging, interest and load. The minimum budgets
+-- themselves are those of one cell: smaller limits stay valid and admit one-cell edits only.
+holdsTwoCells ∷ LimitsSpec → Word64 → Bool
+holdsTwoCells spec edit =
+  toInteger edit >= 2 * toInteger removalRetainedBytes
+    && explicitMinimumBytes spec ResidentBank >= 2 * (regionStoredBytes x y z + toInteger (regionColumnReserveBytes + regionSegmentReserveBytes) + toInteger removalResidentGrowthBytes)
+    && explicitMinimumBytes spec StagingBank
+      >= toInteger (commandRecordBytes 2)
+        + 2 * (toInteger removalStagingBytes + toInteger interestRecordBytes + 256 + toInteger (cellsScratchBytes (fromInteger (min z (toInteger maxSegmentLevels)))) + toInteger (loadRunsBytes (fromInteger z) 1))
+  where
+    x = specExtentX spec
+    y = specExtentY spec
+    z = specExtentZ spec
+
+-- | The most cells one edit may write ('holdsTwoCells').
+limitEditCells ∷ Limits → Word64
+limitEditCells = lEditCells
 
 limitBytes ∷ Limits → Bank → Word64
 limitBytes l ResidentBank = lResident l

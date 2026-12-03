@@ -50,6 +50,7 @@ import Test.Hspec hiding (after, before, pending)
 import Test.Support.Bounded (bounded)
 import Test.Support.Owned (withOwnedThread)
 import Test.TerrainRuntime.Fixtures
+import Test.TerrainRuntime.Usage (usageSTM)
 import qualified Test.TerrainRuntime.Storage.Harness as H
 import Test.TerrainRuntime.Store.Harness (H (..), deltaFor, fillPlan, runKey, runPlanned, runRec, smallSpec)
 import qualified Test.TerrainRuntime.Store.Scenes as Scenes
@@ -588,6 +589,7 @@ chargeSpec =
       (use, _, rows, _) ← accountsOf svc
       use `shouldBe` base + regionSnapshotReservation 1 + 160
       [(counted, held') | (name, counted, held') ← rows, name == "retained bank"] `shouldBe` [(use, use)]
+      atomically (usageSTM svc) >>= (`shouldBe` [])
       disarmGate gate
       openGate gate
       borrow ← await svc pending >>= expectSuccess >>= keep taken
@@ -596,6 +598,8 @@ chargeSpec =
       [(regionalChargeReserved c, regionalChargeFootprint c, regionalChargeTaken c) | c ← afterTake] `shouldBe` [(regionSnapshotReservation 1, Just footprint, True)]
       (use', _, _, _) ← accountsOf svc
       use' `shouldBe` base + footprint
+      -- and the independent accounting comparison agrees while the completed copy is held
+      atomically (usageSTM svc) >>= (`shouldBe` [])
       releaseRegionBorrow svc borrow
       (released, regional, _, holds) ← accountsOf svc
       (released, regional, holds) `shouldBe` (base, [], 0)

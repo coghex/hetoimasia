@@ -382,8 +382,8 @@ newtype SettlementRejected = SettlementRejected Text
 
 instance Exception SettlementRejected
 
--- | The expected failure codes the terrain requests supply (D-19, the manager's two authorizations, and TRA-23's seven storage
--- codes): the only codes a terrain reply may carry. Any other outcome of the service is a defect of the host. Each endpoint declares
+-- | The expected failure codes the terrain requests supply (D-19, the manager's two authorizations, TRA-23's seven storage
+-- codes and the edit capacity code): the only codes a terrain reply may carry. Any other outcome of the service is a defect of the host. Each endpoint declares
 -- the subset it can settle with ('terrainCodesFor').
 terrainCodes ∷ [Text]
 terrainCodes =
@@ -401,12 +401,13 @@ terrainCodes =
   , "storage_io"
   , "storage_integrity"
   , "storage_size_not_increased"
+  , "edit_capacity"
   ]
 
 -- | The expected codes of one terrain endpoint (by its name): the seven of TRA-5 for the calls that had them, and the storage codes
 -- the service's own classification ("Hetoimasia.Terrain.Runtime.Backed.Backend") can settle that command with. A narrowing meets a removal's. An open meets a
 -- complex source, an unsupported or unreservable file and an I/O failure of its open; a read meets the I/O and integrity failures of
--- the pages it reads; a removal meets every pause (and settles at once with it while the arena holds); a growth meets its
+-- the pages it reads; a removal meets every pause (and settles at once with it while the arena holds) and the pending-work limits; a growth meets its
 -- reservation's refusals, an I/O failure (its allocation, or the release of an earlier extra) and a smaller size; a retry meets the
 -- I/O failure of an extra's release (its probes' failures are recorded as pauses, never its settlement). An attach meets none, and a
 -- status, which the adapter settles itself, only its arena's closure, and a regional read the same. A storage code an endpoint does not declare is a defect there.
@@ -414,7 +415,7 @@ terrainCodesFor ∷ Text → [Text]
 terrainCodesFor name
   | name == openName = base <> ["source_complexity", "storage_unsupported", "reservation_failed", "storage_io"]
   | name `elem` [attachName, attachHostName] = base
-  | name `elem` [removeName, narrowName] = base <> ["storage_full", "storage_io", "storage_integrity"]
+  | name `elem` [removeName, narrowName] = base <> ["storage_full", "storage_io", "storage_integrity", "edit_capacity"]
   | name `elem` [cellName, columnName, surfaceName] = base <> ["storage_io", "storage_integrity"]
   | name == statusName = ["arena_closed"]
   | name == growName = ["arena_closed", "storage_unsupported", "reservation_failed", "storage_io", "storage_size_not_increased"]
@@ -1135,6 +1136,8 @@ failureReply = \case
   ArenaClosed → ProviderExpected closedFailure
   StaleView → expected "stale_view" "the displayed snapshot is no longer the arena's content"
   IdentityConflict → ProviderFailure "terrain: an operation identity conflict reached the value conversion (no Lua schema in this slice)"
+  MaySeal → ProviderFailure "terrain: a refused replacement reached the value conversion (no Lua schema in this slice)"
+  AtCapacity {} → expected "edit_capacity" "the arena cannot hold what this edit would leave pending: nothing changed, ask again later"
   Definition err → expected "definition" ("the definition was refused: " <> Text.pack (take 400 (show err)))
   TooLarge _ → expected "too_large" "the complete answer has more than 1024 runs: narrow the range"
   SourceFailure why → expected "source_failure" (Text.take 400 why)
@@ -1308,6 +1311,7 @@ answerReply ceiling' = \case
         )
   ARemoved answer → editReply answer
   ANarrowed answer → editReply answer
+  AReplaced _ → ProviderFailure "terrain: a replacement answer reached the value conversion (no Lua schema in this slice)"
   AOpened _ → ProviderFailure "terrain: a lease answer reached the value conversion"
   AGrown _ → ProviderFailure "terrain: a growth answer reached the value conversion without its arena's status"
   ARetried _ → ProviderFailure "terrain: a retry answer reached the value conversion without its arena's status"

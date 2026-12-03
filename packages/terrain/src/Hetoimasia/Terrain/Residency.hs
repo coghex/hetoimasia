@@ -87,9 +87,14 @@
 --
 -- A request names the arena's current content revision or is stale; the model
 -- never merges work across incarnations or revisions. Revisions change only at
--- 'RemovalCommitted', and a committed removal changes exactly one region (a
--- removal reshapes no neighbour). Work for every other region of the arena
--- carries over to the new revision; queued work for the changed region is
+-- 'RemovalCommitted' and 'ReplacementCommitted'. A committed removal changes
+-- exactly one region (a removal reshapes no neighbour); a replacement changes the
+-- one or two regions its cells lie in, together, at one revision. Both are
+-- admitted for all of their regions or for none. 'SubmitReplacement' reserves a
+-- removal's figures for each cell, and two cells are admitted only under limits
+-- whose edit bank and explicit reserve hold both ('limitEditCells'), whatever
+-- the query cap; other limits refuse them ('EditTooLarge'). Work for every
+-- other region of the arena carries over to the new revision; queued work for a changed region is
 -- dropped, running work for it is marked stale and its result is discarded, and
 -- the owners whose demand lost work are reported so that a camera demand can be
 -- re-admitted by the next 'Service' and an explicit caller can resubmit.
@@ -146,6 +151,7 @@ module Hetoimasia.Terrain.Residency
   , limitQueryRegions
   , limitExtent
   , limitExplicitStagingBytes
+  , limitEditCells
   , limitCameraRegionStagingBytes
   , limitExplicitResidentBytes
   , limitHoldRegions

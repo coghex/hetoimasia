@@ -309,6 +309,7 @@ module Hetoimasia.Terrain.Discovery
   , PlaceOutcome (..)
   , stageReplacement
   , stageReplacementTraced
+  , replacementSeals
   , Halt (..)
   , Step (..)
   , stepDiscovery

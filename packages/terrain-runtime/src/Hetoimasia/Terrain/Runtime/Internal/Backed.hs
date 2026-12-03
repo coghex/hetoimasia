@@ -46,6 +46,7 @@ module Hetoimasia.Terrain.Runtime.Internal.Backed
   , CommittedMovedOutsideDecision (..)
   , editBankChecked
   , removalStagingParts
+  , editStagingParts
   , removalStagingChecked
   , queryKeepChecked
   , keptPinLimit
@@ -82,7 +83,7 @@ module Hetoimasia.Terrain.Runtime.Internal.Backed
 
 import Control.Concurrent.STM
 import Control.Exception (Exception, evaluate, finally, uninterruptibleMask_)
-import Control.Monad (foldM, forM_, void, when)
+import Control.Monad (foldM, forM_, unless, void, when)
 import Data.Int (Int64)
 import Data.List (sortOn)
 import qualified Data.Map.Strict as Map
@@ -114,7 +115,7 @@ import qualified Hetoimasia.Terrain.Runtime.Backed.Txn as Txn
 import qualified Hetoimasia.Terrain.Runtime.Backed.WriteProbe as WriteProbe
 import Hetoimasia.Terrain.Palette (Palette, PaletteError, emptyPalette, internSourceMaterials)
 import Hetoimasia.Terrain.Runtime.Internal.Core
-import Hetoimasia.Terrain.Shape (CornerMask)
+import Hetoimasia.Terrain.Runtime.Receipt (maxReceiptEntries)
 import Hetoimasia.Terrain.Runtime.Internal.Types hiding (OwnerPhase (..))
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Service
   ( Backing
@@ -142,7 +143,7 @@ import Hetoimasia.Terrain.Runtime.Store.Internal.Admission (Admission)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format (PageNo, StoreIdentity (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Model (ActiveView (..), Condition (..), GrowthProposal, Store, activeView, storeConfig, TxnId, conditions, oldestPin, pauseFor, storeFromRoots, storeHeader, storeRoots, storeVersion)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan (Plan, RamCharge (..))
-import Hetoimasia.Terrain.Runtime.Store.Internal.Protocol (discoveryPlanner, maintenancePlanner, narrowingPlanner, removalPlanner)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Protocol (discoveryPlanner, maintenancePlanner, narrowingPlanner, removalPlanner, replacementPlanner)
 import Hetoimasia.Terrain.Runtime.Store.Internal.State (Roots (..), StoreConfig, emptyRoots, maxReaders, readStepPages, windowPageBytes)
 import Hetoimasia.Terrain.Source (Source)
 
@@ -175,11 +176,17 @@ gathersPerArena config = fromInteger (min (toInteger maxReaders) (A.ebsReadersPe
 -- read over the cell and its two neighbours, at most four runs of one column, and the working
 -- run, one, each at the tagged run's figure 'replacementRunBytes') and the result settlement (a settled result's record).
 removalStagingParts ∷ [(Text, Integer)]
-removalStagingParts =
-  [ ("decoded segment", decoded)
-  , ("rebuilt copy", rebuilt)
-  , ("staged overlay", column + 4 * interval + column + interval)
-  , ("result settlement", toInteger resultRecordBytes)
+removalStagingParts = editStagingParts 1
+
+-- | The same for an edit of this many cells, which reserves that many removals' staging: a segment, its copy and an overlay
+-- for each cell, and one result record. A replacement keeps no overlay (only its verdict), and the runs it reads and the
+-- detour test's scratch are held under its read's credit, so the figure covers it.
+editStagingParts ∷ Integer → [(Text, Integer)]
+editStagingParts cells =
+  [ ("decoded segment", cells * decoded)
+  , ("rebuilt copy", cells * rebuilt)
+  , ("staged overlay", cells * (column + 4 * interval + column + interval))
+  , ("result settlement", toInteger (R.commandRecordBytes (fromInteger cells)))
   ]
   where
     decoded = toInteger decodedCellBytes * toInteger maxSegmentLevels
@@ -187,14 +194,14 @@ removalStagingParts =
     column = toInteger changeColumnBytes
     interval = toInteger replacementRunBytes
 
--- | The parts of a removal's staging fit the staging it reserves: refused at construction otherwise,
+-- | The parts of an edit's staging, of one cell or two, fit the staging it reserves: refused at construction otherwise,
 -- so the constant cannot drift below what it holds.
 removalStagingChecked ∷ Either ConfigError ()
-removalStagingChecked
-  | need > toInteger R.removalStagingBytes = Left (ConfigRemovalStaging need (toInteger R.removalStagingBytes))
-  | otherwise = Right ()
-  where
-    need = sum (map snd removalStagingParts)
+removalStagingChecked =
+  forM_ [1 .. toInteger maxReceiptEntries] $ \cells → do
+    let need = sum (map snd (editStagingParts cells))
+        reserved = cells * toInteger R.removalStagingBytes
+    unless (need <= reserved) (Left (ConfigRemovalStaging need reserved))
 
 editBankChecked ∷ A.EditBankSpec → Either ConfigError ()
 editBankChecked spec
@@ -327,7 +334,8 @@ pauseArena svc aid condition fault = do
       IoRead → Just FaultRead
       IoWrite → Just FaultWrite
       _ → Nothing
-    isPendingRemoval req = isEdit req && not (isDone req)
+    -- an overtaken replacement needs no storage: its stale outcome stands through a pause
+    isPendingRemoval req = isEdit req && not (isDone req) && not (isOvertaken (reqCmd req))
 
 -- ---------------------------------------------------------------------------
 -- Opening
@@ -571,6 +579,7 @@ stepOpen svc ops rid = do
       HandleReplan → failOpen held "an open answered replan"
       HandleWaitReclaim _ _ → failOpen held "an open answered reclamation"
       HandleExhausted → failOpen held "an open answered an exhausted revision"
+      HandleCapacity {} → failOpen held "an open was refused for pending-work capacity"
 
 -- | End an open's task: its compile charge and the session's compilation return.
 dropOpen ∷ Service → RequestId → Word64 → STM ()
@@ -599,7 +608,7 @@ initialStore config aid ident cfg =
 data Gathered
   = -- | Every run of the columns, read from one committed version, with that version's
     -- content revision.
-    GatheredRuns !PackedRuns !Revision !(Int, Int, Int, [(Column, Int64, Int64)])
+    GatheredRuns !PackedRuns !Revision !(Int, Int, Int, [(Column, Int64, Int64)]) !Word64
   | -- | A load's read: the overlay of the runs of the columns, how many runs they were, and the content revision of the version they were read from.
     GatheredChanges !Changes !Int !Revision
   | -- | What is known of the cell, read from one committed version, with its content and knowledge revisions.
@@ -649,7 +658,7 @@ startGatherFor svc key aid what = do
       , Right (store', run) ← begin arena → do
           sameCommittedSTM aid st store'
           writeTVar (serviceEditBank svc) adm'
-          writeTVar (serviceState svc) (putStore aid store' st) {stateGathers = Map.insert key (GatherTask aid run grant (arenaRevision arena) (D.authKnowledge (arenaAuthority arena)) (arenaGeneration arena) WakeNow) (stateGathers st)}
+          writeTVar (serviceState svc) (putStore aid store' st) {stateGathers = Map.insert key (GatherTask aid run grant (arenaRevision arena) (D.authKnowledge (arenaAuthority arena)) (arenaGeneration arena) (storeVersion (arenaStore arena)) WakeNow) (stateGathers st)}
           pure True
     _ → pure False
   where
@@ -731,7 +740,7 @@ stepGatherTask svc key deliver = do
                 GMore → Left WakeNow
                 GBlocked wait → Left (WakeOn wait)
                 GChanges changes count → Right (GatheredChanges changes count (gatherRevision task))
-                GDone runs → Right (GatheredRuns runs (gatherRevision task) (gatherPeakWindow g', gatherPin g', gatherCap g', gatherAsked g'))
+                GDone runs → Right (GatheredRuns runs (gatherRevision task) (gatherPeakWindow g', gatherPin g', gatherCap g', gatherAsked g') (gatherStore task))
                 GFailed handling → Right (GatheredFailed handling)
                 GDrained → Right GatheredNothing
             )
@@ -832,7 +841,7 @@ stepGatherTask svc key deliver = do
       RegionalRead b → endBuild current b
       ProbeRead {} → current
     ownerAlive st = case key of
-      GatherRequest rid → Map.member rid (stateRequests st)
+      GatherRequest rid → requestReads st rid
       GatherJob jid → any (\j → R.jobId j == jid && R.jobPhase j == R.JobRunningPhase) (R.modelJobs (stateModel st))
 
 -- ---------------------------------------------------------------------------
@@ -840,8 +849,8 @@ stepGatherTask svc key deliver = do
 
 -- | Who may take the session's slot.
 data Contender
-  = -- | A whole-cell removal, or (with the corners it keeps) a narrowing.
-    ContendRemoval !RequestId !ArenaId !TileCoord !(Maybe CornerMask)
+  = -- | An edit: a whole-cell removal, a narrowing or a replacement.
+    ContendRemoval !RequestId !ArenaId !EditTarget
   | ContendGrowth !RequestId !ArenaId !GrowthProposal
   | ContendRelease !RequestId !ArenaId
   | ContendDiscovery !ArenaId
@@ -924,20 +933,24 @@ contenders st = do
       CSurface {} → True
       CRemove {} → True
       CNarrow {} → True
+      CReplace {} → True
+      COvertaken → True
       CKnowledge {} → True
       _ → False
     eligibleRemoval firstPending (rid, req) = case (reqCmd req, reqPhase req, reqArena req >>= \aid → (,) aid <$> Map.lookup aid (stateArenas st)) of
       (cmd, StagedPhase sg, Just (aid, arena))
-        | Just (tile, narrowing) ← editTarget cmd
+        | Just target ← editTarget (arenaPalette arena) cmd
         , Map.lookup aid firstPending `elem` [Nothing, Just rid]
         -- only an edit whose effect is to advance the revision contends for the writer: one the commit will settle stale (its precondition
         -- is past) or unchanged never reaches storage, so no storage failure can reach it
         , stagedEditEffectOf st req sg == Just EditAdvances
         , stagedRevision sg == arenaRevision arena
+        -- nor does one judged at a store version since replaced: it is staged again first
+        , not (storeMoved arena (stagedWork sg))
         , null (conditions (arenaStore arena))
         , not (needsMaintenance aid) → do
             eligible ← endpointEligible (reqEndpoint req)
-            pure [ContendRemoval rid aid tile narrowing | eligible]
+            pure [ContendRemoval rid aid target | eligible]
       -- growth is admissible while paused: it is how a capacity pause is cleared (it changes no content)
       (CGrow _, StagedPhase sg, Just (aid, arena))
         | StagedGrowth proposal ← stagedWork sg
@@ -999,8 +1012,10 @@ grantSlot svc contender = do
     ContendRelease rid aid → live aid $ \arena → do
       writeTVar (serviceState svc) st {stateSlot = Just (SlotTask aid (SlotRelease rid) (SlotGrow Growth.startRelease) Nothing WakeNow False (basisOf arena))}
       pure True
-    ContendRemoval rid aid tile Nothing → live aid $ \arena → txn aid arena (SlotRemoval rid) (removalPlanner (arenaEnv arena) (arenaStore arena) tile)
-    ContendRemoval rid aid tile (Just target) → live aid $ \arena → txn aid arena (SlotRemoval rid) (narrowingPlanner (arenaEnv arena) (arenaStore arena) tile target)
+    ContendRemoval rid aid target → live aid $ \arena → txn aid arena (SlotRemoval rid) $ case target of
+      TargetRemove tile → removalPlanner (arenaEnv arena) (arenaStore arena) tile
+      TargetNarrow tile mask → narrowingPlanner (arenaEnv arena) (arenaStore arena) tile mask
+      TargetReplace entries → replacementPlanner (arenaEnv arena) (arenaStore arena) entries
     ContendDiscovery aid → live aid $ \arena → txn aid arena SlotDiscovery (discoveryPlanner (arenaEnv arena) (arenaStore arena))
     ContendReclaim aid → live aid $ \arena → txn aid arena SlotReclaim (maintenancePlanner (arenaStore arena))
     -- a write probe is a transaction: its worst-case credits are reserved like any other's

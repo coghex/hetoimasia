@@ -35,6 +35,7 @@ module Hetoimasia.Terrain.Runtime.Internal.Types
   , ColumnAnswer (..)
   , SurfaceAnswer (..)
   , RemoveAnswer (..)
+  , ReplaceAnswer (..)
   , RegionBorrow (..)
   , Failure (..)
   , Refused (..)
@@ -67,6 +68,8 @@ module Hetoimasia.Terrain.Runtime.Internal.Types
   , creatorFresh
   , isCreatorCommand
   , StagedWork (..)
+  , recordBytesOf
+  , replacementRecordBytes
   , ReqPhase (..)
   , Req (..)
 
@@ -108,6 +111,10 @@ module Hetoimasia.Terrain.Runtime.Internal.Types
   , censusRetainedBytes
   , censusRegions
   , censusRemoval
+  , censusCells
+  , censusKind
+  , censusOpenings
+  , RecordKind (..)
   , censusModelRecord
   , censusSettled
   , censusGhost
@@ -168,6 +175,7 @@ import Hetoimasia.Terrain.Residency
   ( ArenaId (..)
   , Coverage
   , BusyReason
+  , commandRecordBytes
   , HoldId
   , JobId
   , LimitError
@@ -192,8 +200,8 @@ import qualified Hetoimasia.Terrain.Runtime.Backed.Query as Query
 import qualified Hetoimasia.Terrain.Runtime.Backed.Growth as Growth
 import qualified Hetoimasia.Terrain.Runtime.Backed.Txn as Txn
 import qualified Hetoimasia.Terrain.Runtime.Backed.WriteProbe as WriteProbe
-import Hetoimasia.Terrain.Runtime.Internal.Content (Prepared)
-import Hetoimasia.Terrain.Runtime.Internal.Receipts (ReceiptTable)
+import Hetoimasia.Terrain.Runtime.Internal.Content (Prepared, ReplaceVerdict)
+import Hetoimasia.Terrain.Runtime.Internal.Receipts (PackedRequest, ReceiptTable)
 import Hetoimasia.Terrain.Runtime.Receipt (OperationId)
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Service (Backing, StorageService, Ticket)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Admission (Admission, EditBankError, EditBankSpec, Grant)
@@ -321,6 +329,8 @@ data Answer
   | ARemoved !RemoveAnswer
   | -- | A conditional corner edit: the same answer as a removal's (incarnation, committed content revision, changed).
     ANarrowed !RemoveAnswer
+  | -- | A replacement of one or two observed cells, or the replay of its retained receipt.
+    AReplaced !ReplaceAnswer
   | -- | The creator's growth: the allowance now committed, and whether it changed (an
     -- equal size succeeds idempotently with nothing changed).
     AGrown !GrowAnswer
@@ -402,6 +412,16 @@ data RemoveAnswer = RemoveAnswer
   }
   deriving stock (Eq, Show)
 
+-- | A replacement's: the operation it answers, the incarnation, the content revision the deciding transaction committed
+-- (the arena's own when nothing changed) and whether it changed terrain. A replay delivers the original one.
+data ReplaceAnswer = ReplaceAnswer
+  { replacedOperation ∷ !OperationId
+  , replacedIncarnation ∷ !ArenaId
+  , replacedRevision ∷ !Revision
+  , replacedChanged ∷ !Bool
+  }
+  deriving stock (Eq, Show)
+
 -- | The expected domain failures, with bounded attribution.
 data Failure
   = NotFound
@@ -409,6 +429,12 @@ data Failure
   | StaleView
   | -- | The operation identity is held for a different request (settled or not): nothing was changed.
     IdentityConflict
+  | -- | What the edit would leave pending does not fit what is left of a discovery limit, named by its resource. Nothing was
+    -- changed or kept, and the same edit can be asked again.
+    AtCapacity !D.Capacity
+  | -- | The replacement adds solid and the local detour test cannot show that the space around it stays connected: neither
+    -- cell was changed and nothing was kept. It says nothing about staleness or storage.
+    MaySeal
   | -- | The request was overtaken by a committed edit and can no longer be admitted
     -- (its demand left the configured extent, or the retained edits are full).
     Superseded !Text
@@ -686,6 +712,19 @@ data Cmd
   | CRemove !TileCoord !(Maybe Precondition)
   | -- | A conditional narrowing: the cell the caller observed, the corners it keeps, and its precondition.
     CNarrow !TileCoord !Cell !CornerMask !(Maybe Precondition)
+  | -- | A replacement of one or two observed cells, as its receipt slot holds the request: the incarnation and revision the
+    -- caller observed (its precondition) and the entries in the order of their positions. Its operation identity is the
+    -- request's ('reqReceipt').
+    CReplace !PackedRequest
+  | -- | A replacement that has settled with its answer and waits to be taken. Nothing of the request's entries or demand is
+    -- kept, and the constructor allocates nothing, so the whole record the service holds fits its charge.
+    CSettledReplace
+  | -- | A replacement a content commit overtook ('overtakeSTM'): it can only settle @stale_view@. Nothing of its entries, demand
+    -- or reservations is kept (its receipt slot, reserved under its request, is released with it), and the constructor
+    -- allocates nothing.
+    COvertaken
+  | -- | A replayed answer that has been delivered and waits to be taken: the answer was its host's.
+    CAnswered
   | -- | What is known of a cell.
     CKnowledge !TileCoord
   | -- | A regional snapshot of these regions, charged to this hold from admission to release.
@@ -694,10 +733,28 @@ data Cmd
     CGrow !Word64
   | -- | The creator's explicit retry of a paused arena.
     CRetry
-  | -- | A request whose outcome was fixed when it was admitted, by what the arena's receipt table held: the receipt of a retained
-    -- operation, or the conflict of an identity held for another request. It reads nothing and changes nothing; it settles through
-    -- the owner's arbitration like every other request, with its host's eligibility and the provider-defect handling of a delivery.
-    CFixed !(Either Failure Answer)
+  | -- | A replay of a receipt, fixed at its admission: the receipt's four fields and nothing else, so the record the service
+    -- holds fits its charge while it waits for its host.
+    CReplayed !OperationId !ArenaId !Revision !Bool
+  | -- | An identity conflict, fixed at its admission.
+    CConflicted
+
+-- | The accounted bytes the service's own record of a request holds, charged to the retained bank until it is taken, discarded
+-- or cancelled: a one-region command record, and the two-region one for every request about a replacement (of one cell or two,
+-- in every state, its replay and its identity conflict), so that whatever the bank admits to commit it can admit to replay.
+recordBytesOf ∷ Cmd → Word64
+recordBytesOf = \case
+  CReplace {} → replacementRecordBytes
+  CSettledReplace → replacementRecordBytes
+  COvertaken → replacementRecordBytes
+  CReplayed {} → replacementRecordBytes
+  CConflicted → replacementRecordBytes
+  CAnswered → replacementRecordBytes
+  _ → commandRecordBytes 1
+
+-- | The record of a request about a replacement, the largest a replay needs.
+replacementRecordBytes ∷ Word64
+replacementRecordBytes = commandRecordBytes 2
 
 -- | Prepared work, tagged with the incarnation and revision it was built for.
 data Staged = Staged
@@ -758,10 +815,11 @@ data StagedWork
   = StagedAnswer !Answer
   | -- | The staged content change of a whole-cell removal or of a narrowing.
     StagedEdit !Prepared
+  | -- | What a replacement found when its cells were read: the verdict, and the store version they were read at. A version published
+    -- since, whether it changed content or not, stages the replacement again.
+    StagedReplacement !ReplaceVerdict !Word64
   | -- | An attach, decided in the arbitration itself.
     StagedControl
-  | -- | A request whose outcome was fixed at its admission ('CFixed'), delivered in the arbitration itself.
-    StagedFixed
   | -- | An open, decided in the arbitration itself, with its source interned into the arena's palette:
     -- computed and evaluated before it was staged, so no transaction interns.
     StagedOpen !(Either PaletteError Palette)
@@ -785,6 +843,10 @@ data StagedWork
 data ReqPhase
   = Waiting
   | StagedPhase !Staged
+  | -- | The host of a request whose command already decides its outcome (a replay, an identity conflict, an overtaken
+    -- replacement) has been told that outcome is ready: nothing is staged for it, and the arbitration settles it whatever
+    -- has been published since.
+    Announced
   | -- | Settled, but its accepted result stays charged until retired.
     Done
 
@@ -956,42 +1018,59 @@ censusRetainedBytes (ArenaCensus _ _ _ n) = n
 -- | One request as the service holds it: the regions it demands, whether it is a
 -- removal, whether the model still holds its record and credits, whether it has
 -- settled (its result waiting to be taken), and whether it was withdrawn behind a
--- running preparation and is still charged.
-data RequestCensus = RequestCensus !Int !Bool !Bool !Bool !Bool
+-- running preparation and is still charged; and the cells an edit writes (none
+-- for any other request, and for a replacement that has given its entries up), and
+-- the kind of its record.
+data RequestCensus = RequestCensus !Int !Bool !Bool !Bool !Bool !Int !RecordKind
+  deriving stock (Eq, Show)
+
+-- | What kind of record the service holds for a request: about a replacement (pending, overtaken or settled), a receipt's
+-- replay or an identity conflict still waiting, a delivered replay not yet taken, or any other.
+data RecordKind = RecordOther | RecordReplacement | RecordReplay | RecordConflict | RecordDelivered
   deriving stock (Eq, Show)
 
 censusRegions ∷ RequestCensus → Int
-censusRegions (RequestCensus n _ _ _ _) = n
+censusRegions (RequestCensus n _ _ _ _ _ _) = n
 
 censusRemoval ∷ RequestCensus → Bool
-censusRemoval (RequestCensus _ r _ _ _) = r
+censusRemoval (RequestCensus _ r _ _ _ _ _) = r
 
 censusModelRecord ∷ RequestCensus → Bool
-censusModelRecord (RequestCensus _ _ m _ _) = m
+censusModelRecord (RequestCensus _ _ m _ _ _ _) = m
 
 censusSettled ∷ RequestCensus → Bool
-censusSettled (RequestCensus _ _ _ s _) = s
+censusSettled (RequestCensus _ _ _ s _ _ _) = s
 
 censusGhost ∷ RequestCensus → Bool
-censusGhost (RequestCensus _ _ _ _ g) = g
+censusGhost (RequestCensus _ _ _ _ g _ _) = g
+
+censusCells ∷ RequestCensus → Int
+censusCells (RequestCensus _ _ _ _ _ c _) = c
+
+censusKind ∷ RequestCensus → RecordKind
+censusKind (RequestCensus _ _ _ _ _ _ k) = k
 
 -- | What the service itself holds, read from its own data structures and not from
 -- the accounting model: its arenas (live, and retiring while a borrowed snapshot or an
--- unfinished release keeps one), its requests, the number of outstanding snapshots and
--- the record of the work its owner is running.
-data Census = Census ![ArenaCensus] ![RequestCensus] !Int !RunningWork
+-- unfinished release keeps one), its requests, the number of outstanding snapshots, the
+-- record of the work its owner is running, and the opens that hold a receipt table for an
+-- arena not made yet (pending, or ended while their task still drains).
+data Census = Census ![ArenaCensus] ![RequestCensus] !Int !RunningWork !Int
 
 censusArenas ∷ Census → [ArenaCensus]
-censusArenas (Census a _ _ _) = a
+censusArenas (Census a _ _ _ _) = a
 
 censusRequests ∷ Census → [RequestCensus]
-censusRequests (Census _ r _ _) = r
+censusRequests (Census _ r _ _ _) = r
 
 censusBorrows ∷ Census → Int
-censusBorrows (Census _ _ b _) = b
+censusBorrows (Census _ _ b _ _) = b
 
 censusRunning ∷ Census → RunningWork
-censusRunning (Census _ _ _ w) = w
+censusRunning (Census _ _ _ w _) = w
+
+censusOpenings ∷ Census → Int
+censusOpenings (Census _ _ _ _ n) = n
 
 -- ---------------------------------------------------------------------------
 -- State
@@ -1011,6 +1090,9 @@ data Arena = Arena
   , arenaSource ∷ !Source
   , arenaPalette ∷ !Palette
   , arenaResident ∷ !Resident
+  , -- | For each resident region edits have shrunk, the bytes its model charge has beyond its detail ('chargeEdit'): written
+    -- by the publication decision of an edit, dropped with the region's detail.
+    arenaShrunk ∷ !(Map RegionCoord Word64)
   , -- | The committed store: roots, header (the authority), reader pins, the one
     -- active transaction's claim and the pause conditions. Written by the owner only:
     -- by the publication decision, by a gather's pin and release, by an admission or
@@ -1149,6 +1231,8 @@ data GatherTask = GatherTask
   , gatherKnowledge ∷ !Revision
   , -- | The arena's residency generation, read in the transaction that took the pin.
     gatherGeneration ∷ !Word64
+  , -- | The arena's store version when the pin was taken.
+    gatherStore ∷ !Word64
   , gatherWake ∷ !Wake
   }
 

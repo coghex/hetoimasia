@@ -232,6 +232,7 @@ test-suite terrain-runtime-tests
         Test.TerrainRuntime.Preparation
         Test.TerrainRuntime.ReceiptFootprint
         Test.TerrainRuntime.Receipts
+        Test.TerrainRuntime.Replacements
         Test.TerrainRuntime.Runner
         Test.TerrainRuntime.Races
         Test.TerrainRuntime.Regional
