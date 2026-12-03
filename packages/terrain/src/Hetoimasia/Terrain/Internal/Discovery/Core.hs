@@ -2479,11 +2479,12 @@ data BoundaryPage = BoundaryPage
   }
   deriving stock (Eq, Show)
 
--- | Where a boundary page begins: a box identity of the compiled component, or, in a rebuilt
--- history, a box identity, the lowest corner (z, y, x) of a grid box in it and a face of that box.
+-- | Where a boundary page begins: a box identity of the compiled component, or, after a
+-- replacement, the component it was made for, a box identity of it, the lowest corner (z, y, x)
+-- of a grid box in it and a face of that box.
 data BoundaryCursor
   = BoundaryBox !Int
-  | BoundaryAt !Int !Int64 !Int64 !Int64 !Int
+  | BoundaryAt !ComponentKey !Int !Int64 !Int64 !Int64 !Int
   deriving stock (Eq, Ord, Show)
 
 -- | The first page of any boundary.
@@ -2535,11 +2536,10 @@ rebuiltBoundary key from = do
   start ← case from of
     BoundaryBox 0 → pure (SearchFrom 0)
     BoundaryBox _ → corrupt BadCursor
-    BoundaryAt index z y x face
-      -- a search resumes after a box of this component
-      | face == searching
-      , index == 0 || fmap fst (memberFrom (index - 1)) == Just (index - 1) →
-          pure (SearchFrom index)
+    BoundaryAt made index z y x face
+      -- components can share box identities, so a cursor serves the one it was made for
+      | made /= key → corrupt BadCursor
+      | face == searching → pure (SearchFrom index)
       | face >= 0
       , face < length directions
       , Just (found, Just range) ← memberFrom index
@@ -2556,8 +2556,8 @@ rebuiltBoundary key from = do
           pure (AtFace index range (BoxKey z y x) face)
       | otherwise → corrupt BadCursor
   let cursorAt position = case position of
-        SearchFrom index → BoundaryAt index 0 0 0 searching
-        AtFace index _ (BoxKey z y x) face → BoundaryAt index z y x face
+        SearchFrom index → BoundaryAt key index 0 0 0 searching
+        AtFace index _ (BoxKey z y x) face → BoundaryAt key index z y x face
       -- the faces made so far and their count
       page started visited count acc position = do
         let done next = pure (BoundaryPage (reverse acc) next visited)
@@ -2779,9 +2779,10 @@ queryObligation env hdr prov seqNo
   | otherwise = runQuery env prov $ do
       r ← getRec (KeyTodo seqNo)
       case r of
+        -- what 'inspectHead' accepts: a zero marker only where a closure has finished one
         Just (RecTodo (Todo _ done))
-          | done == 0 → pure (Just Expanded)
+          | done == 0 && hRebuilt hdr && hConsumed hdr > 0 → pure (Just Expanded)
           | done == 1 → pure (Just Unseen)
-          | otherwise → pure (Just Pending)
+          | done > 1 && done < edgeCount → pure (Just Pending)
         Nothing → corrupt (MissingObligation seqNo)
         Just _ → corrupt (MalformedRecord (KeyTodo seqNo))

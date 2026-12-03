@@ -44,6 +44,8 @@ data WorkKey
   = WorkProgress
   | -- | A box of the domain.
     WorkBox !BoxKey
+  | -- | The levels at which domain boxes start in one column, by x, y and level.
+    WorkColumn !Int64 !Int64 !Int64
   | -- | A box still to be walked or labelled, by its position in the queue.
     WorkQueue !Word64
   | -- | The tally of a class, by its lowest box.
@@ -199,6 +201,7 @@ workKeyBytes ∷ WorkKey → Int
 workKeyBytes key = case key of
   WorkProgress → 8
   WorkBox _ → 32
+  WorkColumn {} → 32
   WorkQueue _ → 16
   WorkClass _ → 32
   WorkCount node → 8 + nodeKeyBytes node

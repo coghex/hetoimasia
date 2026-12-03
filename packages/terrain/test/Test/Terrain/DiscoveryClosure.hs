@@ -1222,6 +1222,49 @@ spec = describe "DiscoveryClosure" $ do
           ret = either (error . show) id (retainedFromRecords (forgedHeader False records) {hReplaced = True} records)
       observedValue (queryComponentParts (worldEnv w) (retainedProvider ret) (componentAt w (2, 2, 5))) `shouldBe` Right []
 
+  describe "an obligation's marker" $
+    it "is finished only where a closure finished it" $ do
+      let w = tunnel
+          waiting = dig w (7, 3, 2) fresh
+          header = retainedHeader waiting
+          provider = retainedProvider waiting
+          seqNo = hHead header
+          zeroed =
+            provider
+              { fetchRecord = \key → case fetchRecord provider key of
+                  Found (RecTodo (Todo tile _)) → Found (RecTodo (Todo tile 0))
+                  answer → answer
+              }
+      observedValue (queryObligation (worldEnv w) header zeroed seqNo)
+        `shouldBe` Left (Inconsistent (MalformedRecord (KeyTodo seqNo)))
+      -- the filled cell's own obligation is finished by the closure
+      let cut = put w [((4, 2, 2), rock)] (dig w (4, 3, 2) fresh)
+          queue = retainedHeader cut
+      hConsumed queue `shouldSatisfy` (> 0)
+      [observedValue (queryObligation (worldEnv w) queue (retainedProvider cut) n) | n ← [hHead queue .. hTail queue - 1]]
+        `shouldSatisfy` elem (Right (Just Expanded))
+
+  describe "a run rewrite beside many other columns" $
+    it "asks no more of the run for what other columns' ends cut" $ do
+      let w = sealedWorld "long" (Window (0, 40) (0, 8) (0, 5)) (caveRow 2 2 1 7)
+          -- air runs in columns of their own, each starting at its own level and ending at one
+          apart n = foldl (\ret i → foldl (\r z → dig w (10 + i, 6, z) r) ret [100 + i .. 140]) fresh [0 .. n - 1]
+          asked n = unsafePerformIO $ do
+            reads' ← newIORef 0
+            let ret = drain w (apart n)
+                provider = countingProvider reads' (retainedProvider ret)
+                header = retainedHeader ret
+                go backing = case stepClosure (worldEnv w) header provider (backingProvider backing) (full w) of
+                  Right (ClosureAdvanced writes) → go (applyWork writes backing)
+                  Right ClosureFinished → pure ()
+                  other → error (show other)
+            case beginClosure (worldEnv w) header provider (full w) (entriesFor w ret [((4, 2, 2), rock)]) of
+              Right (ClosureBegun writes) → go (applyWork writes emptyBacking)
+              other → error (show other)
+            readIORef reads'
+          {-# NOINLINE asked #-}
+      asked 24 `shouldSatisfy` (< 6 * asked 6)
+
   describe "identities that no void holds" $ do
     it "are refused for a source component a closure divided and for a class later fills consume" $ do
       let w = tunnel
@@ -1265,6 +1308,27 @@ spec = describe "DiscoveryClosure" $ do
         Right (Just page) | Just cursor ← pageNext page → do
           -- a position of a rebuilt history is none in one with no closure
           observedValue (queryKnownBoundary env (retainedProvider fresh) key cursor) `shouldBe` Left (Inconsistent BadCursor)
+        result → expectationFailure (show (const () <$> result))
+
+    it "refuse the cursor of another row of the same family" $ do
+      let family =
+            worldOf $
+              Scene
+                "ramp family"
+                (SourceSpec ["stone", "slab"] [LayerSpec Nothing (Just 0) "stone" 0, LayerSpec (Just 0) (Just 300) "slab" 1] [])
+                (Window (-1, 5) (-1, 5) (95, 105))
+                Nothing
+          few =
+            must . mkDiscoveryLimits $
+              DiscoverySpec 1 (toInteger worstNarrowReads) (toInteger worstNarrowWrites) (toInteger minimumDeltaBytes) (toInteger minimumScratchBytes) 16 (8 * 1024 * 1024) (toInteger minimumBoundaryFaces)
+          env = mkEnv few (worldSource family) (worldConn family)
+          row = componentAt family (1, 1, 100)
+          other = componentAt family (1, 1, 200)
+          ret = put family [((1, 1, 200), rock)] fresh
+      row `shouldNotBe` other
+      case observedValue (queryKnownBoundary env (retainedProvider ret) row boundaryStart) of
+        Right (Just page) | Just cursor ← pageNext page →
+          observedValue (queryKnownBoundary env (retainedProvider ret) other cursor) `shouldBe` Left (Inconsistent BadCursor)
         result → expectationFailure (show (const () <$> result))
 
     it "refuse another component's cursor, whether it names a face or a search" $ do

@@ -62,6 +62,7 @@ import Data.Int (Int64)
 import Data.List (find, sortOn)
 import Data.Word (Word64)
 import qualified Data.Map.Strict as Map
+import qualified Data.Set as Set
 import Data.Maybe (fromMaybe, isJust)
 import Hetoimasia.Terrain.Cell (Cell (..), Column (..), cellShapeKey)
 import Hetoimasia.Terrain.Changes (CellReplacement (..), emptyChanges, resolveReplacements)
@@ -69,7 +70,7 @@ import Hetoimasia.Terrain.Coordinate (TileCoord (..), axisValue)
 import Hetoimasia.Terrain.Geometry (FaceKind (..))
 import Hetoimasia.Terrain.Internal.Cell (bottomLevel, topExclusive)
 import Hetoimasia.Terrain.Internal.Changes (retainFinal)
-import Hetoimasia.Terrain.Internal.Connectivity.Index (Axis (..), componentMemberFrom)
+import Hetoimasia.Terrain.Internal.Connectivity.Index (Axis (..), Connectivity (..), componentMemberFrom)
 import Hetoimasia.Terrain.Internal.Coordinate (AxisCoord (..))
 import Hetoimasia.Terrain.Internal.Discovery.Core hiding (Step (..))
 import Hetoimasia.Terrain.Internal.Discovery.Grid
@@ -504,6 +505,8 @@ admit key tail' = member key >>= \case
   Just _ → pure tail'
   Nothing → do
     wput (WorkBox key) (Just (WorkMember Nothing))
+    let TileCoord x y z = boxTile key
+    wput (WorkColumn (axisValue x) (axisValue y) (axisValue z)) (Just WorkMark)
     wput (WorkQueue tail') (Just (WorkWaiting key))
     pure (tail' + 1)
 
@@ -915,7 +918,7 @@ runs env hdr position open = stretchFrom position >>= \case
   Just (Stretch column@(Column x y) low held) → do
     let tile = TileCoord x y (AxisCoord low)
     high ← case held of
-      Just (_, hi, _) → min hi <$> nextAlong env AxisZ low
+      Just (_, hi, _) → stretchEnd env column low hi
       Nothing → pure (low + 1)
     value ← stretchValue env hdr tile held
     open' ← case (open, value) of
@@ -935,6 +938,39 @@ runs env hdr position open = stretchFrom position >>= \case
     mergeable (PieceAir a) (PieceAir b) = a == b
     mergeable (PieceRun r) (PieceRun t) = r == t && rvBody r /= BodySource && maybe True rebuiltName (rvOrigin r)
     mergeable _ _ = False
+
+-- | Where a stretch of a run that starts at a level ends. Inside the domain, at the end of its
+-- grid box. Outside it the cuts other columns make do not matter, so that the work does not grow
+-- with them: only where the domain starts again in this column, where the source's own content
+-- can change, and, for a run whose levels are named one by one, at a level a forest record or a
+-- dissolved root names. A column that holds a run is one box wide, so its domain boxes are
+-- recorded under it.
+stretchEnd ∷ Env → Column → Int64 → Int64 → U Int64
+stretchEnd env column@(Column x y) low hi = do
+  let (cx, cy) = (axisValue x, axisValue y)
+  box ← lift (privateAbove (WorkColumn cx cy (low - 1)))
+  let boxAt = case box of
+        Just (WorkColumn bx by z, _) | bx == cx, by == cy → Just z
+        _ → Nothing
+  if boxAt == Just low
+    then min hi <$> nextAlong env AxisZ low
+    else do
+      linked ← lift (nextRecord (Just (KeyLink (CellNode column low))))
+      dissolved ← lift (privateAbove (WorkDissolved (CellNode column low)))
+      let own node = case node of
+            CellNode other z | other == column → Just z
+            _ → Nothing
+          cuts' =
+            [ boxAt
+            , Set.lookupGT low (cZCuts (envConnectivity env))
+            , case linked of
+                Just (KeyLink node, _) → own node
+                _ → Nothing
+            , case dissolved of
+                Just (WorkDissolved node, _) → own node
+                _ → Nothing
+            ]
+      pure (minimum (hi : [z | Just z ← cuts', z > low]))
 
 -- | What a stretch holds once the closure is published, or nothing when it holds no run: THE one
 -- rule for a run's membership. A changed cell takes the retention rule's body under its final
