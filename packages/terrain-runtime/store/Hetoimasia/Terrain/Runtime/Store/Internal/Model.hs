@@ -77,6 +77,9 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Model
   , planRemovalWith
   , planNarrowing
   , planNarrowingWith
+  , Placed (..)
+  , planReplacement
+  , planReplacementWith
   , planDiscovery
   , planDiscoveryWith
   , planMaintenanceWith
@@ -126,11 +129,11 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Model
   , ReadOutcome (..)
   , maxRangeRecords
   , readerLookup
-  , unstorableReads
   , checkpointReads
   , readOutcome
   , readerFloorRun
   , readerRange
+  , readerRangeFold
   , PinRefusal (..)
   , readerProviderFor
   , readerMissing
@@ -169,7 +172,7 @@ import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Word (Word64)
 import Hetoimasia.Terrain.Cell (Column)
-import Hetoimasia.Terrain.Changes (Replacement)
+import Hetoimasia.Terrain.Changes (CellReplacement)
 import Hetoimasia.Terrain.Coordinate (TileCoord)
 import Hetoimasia.Terrain.Shape (CornerMask)
 import Hetoimasia.Terrain.Discovery
@@ -182,6 +185,7 @@ import Hetoimasia.Terrain.Discovery
   , Provider
   , ReadSet (..)
   , Record
+  , RunValue
   , RecordKey (..)
   , Refusal
   , Report (..)
@@ -192,6 +196,7 @@ import Hetoimasia.Terrain.Discovery
   , envLimits
   , stageNarrowingTraced
   , stageRemovalTraced
+  , stageReplacementTraced
   , stepDiscoveryTraced
   , worstEdgeReads
   , worstEdgeWrites
@@ -199,7 +204,6 @@ import Hetoimasia.Terrain.Discovery
 import Data.Int (Int64)
 import qualified Hetoimasia.Terrain.Discovery as Discovery
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format
-import Hetoimasia.Terrain.Runtime.Store.Internal.Records (storableKey, storableRecord)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan
 import Hetoimasia.Terrain.Runtime.Store.Internal.State
 import Hetoimasia.Terrain.Runtime.Store.Internal.Tree
@@ -456,18 +460,16 @@ storeWindow s = windowTrust (rootTrust (sRoots s)) (emptyWindow (sIdent s) (rVer
 -- window cannot supply is 'Unavailable', never absent. A window of another store or
 -- version is refused, never read.
 providerAt ∷ Store → Window → Either WindowRefusal Provider
-providerAt s win = maybe (Right (providerFor (below s win) (committedRoot s))) Left (windowRefusal (sIdent s) (rVersion (sRoots s)) win)
+providerAt s win = maybe (Right (providerFor (below s win) (rHeader (sRoots s)) (committedRoot s))) Left (windowRefusal (sIdent s) (rVersion (sRoots s)) win)
 
 -- | Why a committed-store lookup of a missing record cannot say what to fetch: the window is not this store's, or the key is
--- one the format cannot hold (no page can hold it, and the store is not at fault).
-data MissingRefusal = MissingWindow !WindowRefusal | MissingUnsupported
+data MissingRefusal = MissingWindow !WindowRefusal
   deriving stock (Eq, Show)
 
 -- | Why a record is unavailable: the page to fetch, or an integrity failure.
 missingAt ∷ Store → Window → RecordKey → Either MissingRefusal (Either IntegrityWhy (Maybe PageNo))
-missingAt s win key
-  | not (storableKey key) = Left MissingUnsupported
-  | otherwise = maybe (Right (missingPage (below s win) (committedRoot s) key)) (Left . MissingWindow) (windowRefusal (sIdent s) (rVersion (sRoots s)) win)
+missingAt s win key =
+  maybe (Right (missingPage (below s win) (rHeader (sRoots s)) (committedRoot s) key)) (Left . MissingWindow) (windowRefusal (sIdent s) (rVersion (sRoots s)) win)
 
 -- | Plan the removal of one whole cell with its minimum connection obligation, as
 -- one candidate. Removing air or an already removed cell is 'NoWork'.
@@ -511,44 +513,73 @@ planNarrowingWith bounds env s win0 tile target = withWindow s win0 $ \_ →
         (Right (NarrowSuspended key), rs) → suspendedReads bounds s fp win rs key
         (Right (NarrowStaged cand), rs) → settleReads bounds fp win rs (planEditWith bounds s win cand)
 
+-- | The result of planning a replacement of one or two observed cells: the planner's own results, and the ordinary 'Planned' of
+-- the transaction that commits it.
+data Placed
+  = -- | A fresh, matched request that adds solid and fails the local detour test ('Discovery.MaySeal'). Nothing was
+    -- planned, no page was claimed and the committed root is as it was. Distinct from 'NoWork', which a request that
+    -- changes no cell gets, and from every refusal.
+    PlacedMaySeal
+  | -- | An observed cell is not the cell the committed records resolve: nothing was planned.
+    PlacedStale
+  | -- | The request is malformed (a cell the source cannot hold, a duplicate position, an empty request): nothing was planned.
+    PlacedInvalid
+  | -- | Everything else, as every planner reports it: a plan, no work (the request changes nothing), a page to fetch, a
+    -- checkpoint, or a typed refusal (capacity, integrity, stale window).
+    PlacedBy !Planned
+  deriving stock (Eq, Show)
+
+-- | Plan the replacement of one or two observed cells by their exact final cells as ONE candidate: both entries are
+-- resolved against the same committed version, the certificate decides whether the exchange may proceed, and one transaction
+-- writes every run and obligation of both points, so one version carries the pair. Its read phase and its bounds are the
+-- removal's ('planRemovalWith') over the same figures ('maxEditWrites', 'maxEditReads').
+planReplacement ∷ Env → Store → Window → [CellReplacement] → Placed
+planReplacement = planReplacementWith standardBounds
+
+-- | 'planReplacement' under given bounds.
+planReplacementWith ∷ Bounds → Env → Store → Window → [CellReplacement] → Placed
+planReplacementWith bounds env s win0 entries = case withWindow s win0 (const NoWork) of
+  NoWork →
+    let (fp, win, prov) = readPhase s win0
+     in case stageReplacementTraced env (rHeader (sRoots s)) prov (readCapped bounds (editAllowance env)) entries of
+          (Left refusal, _) → PlacedBy (Refused (refusalOf refusal))
+          (Right Discovery.PlaceInvalid, _) → PlacedInvalid
+          (Right Discovery.PlaceStale, _) → PlacedStale
+          (Right Discovery.PlaceUnchanged, _) → PlacedBy NoWork
+          (Right Discovery.MaySeal, _) → PlacedMaySeal
+          (Right (Discovery.PlaceSuspended key), rs) → PlacedBy (suspendedReads bounds s fp win rs key)
+          (Right (Discovery.PlaceStaged cand), rs) → PlacedBy (settleReads bounds fp win rs (planEditWith bounds s win cand))
+  refused → PlacedBy refused
+
 -- | The window as the read phase of a plan sees it (its read facts kept only for this very state), its fingerprint, and the
 -- provider over it: the facts first, then the pages.
 readPhase ∷ Store → Window → (Fingerprint, Window, Provider)
 readPhase s win0 =
   let fp = fingerprintOf (sIdent s) (sRoots s) (pinnedRoots s)
       win = windowFactsFor fp win0
-   in (fp, win, providerFacts (below s win) (committedRoot s))
+   in (fp, win, providerFacts (below s win) (rHeader (sRoots s)) (committedRoot s))
 
 -- | How many of the records a read phase resolved the window does not carry as facts yet.
 newReadFacts ∷ Window → ReadSet → Int
 newReadFacts win (ReadSet rs fl) =
   length [() | (k, _) ← rs, isNothing (windowReadRecord k win)] + length [() | (q, _) ← fl, isNothing (windowReadFloor q win)]
 
--- | Whether a read set holds a key or a record this format cannot hold: it is refused before it is packed, since an
--- unsupported key would encode to the reserved bytes and answer for every other one.
-unstorableReads ∷ ReadSet → Bool
-unstorableReads (ReadSet rs fl) =
-  any (\(k, v) → not (storableKey k) || maybe False (not . storableRecord) v) rs
-    || any (maybe False (\(_, _, run) → isNothing (Discovery.plainFloor run)) . snd) fl
-
 -- | A read phase's checkpoint: every record it resolved, as facts the next window carries. With no new fact it is the typed window
 -- result (the window cannot hold one read, so no retry helps); with more facts than the plan's RAM may hold it is the shrinkable
 -- 'TxnRamExceeded' (a discovery batch halves its work; a removal reads too few for it to happen).
 checkpointReads ∷ Bounds → Fingerprint → Window → ReadSet → Planned
 checkpointReads bounds fp win rs
-  | unstorableReads rs = Refused (Invalid UnsupportedRecordKind)
   | fresh == 0 = Refused (Capacity (if windowSize win + 1 > bdWindowPages bounds then WindowExceeded (windowSize win) else WindowBytesExceeded (windowBytes win)))
   | windowReadFactBytes win + freshBytes > maxReadFactBytes = Refused (Capacity (TxnRamExceeded (windowReadFactBytes win + freshBytes)))
   | otherwise = Checkpoint (Facts fp [] packed)
   where
     -- packed HERE, at creation: nothing typed leaves the planner, and the ceiling counts the bytes the facts hold
-    packed = packReads rs
+    packed = packReads (windowPalette win) rs
     (fresh, freshBytes) = packedReadsFresh packed win
 
 -- | A read phase that needs a page: the page when the window can take it, else a checkpoint of what was read.
 suspendedReads ∷ Bounds → Store → Fingerprint → Window → ReadSet → RecordKey → Planned
 suspendedReads bounds s fp win rs key = case missingAt s win key of
-  Left MissingUnsupported → Refused (Invalid UnsupportedRecordKind)
   Right (Right (Just p))
     | windowFull bounds win → checkpointReads bounds fp win rs
     | otherwise → Pending p
@@ -606,7 +637,7 @@ withWindow ∷ Store → Window → (Provider → Planned) → Planned
 withWindow s win f = case windowRefusal (sIdent s) (rVersion (sRoots s)) win of
   Just WindowOfAnotherStore → Refused (Stale ForeignWindow)
   Just (WindowOfAnotherVersion a b) → Refused (Stale (StaleWindow a b))
-  Nothing → f (providerFor (below s win) (committedRoot s))
+  Nothing → f (providerFor (below s win) (rHeader (sRoots s)) (committedRoot s))
 
 refusalOf ∷ Refusal → PlanRefusal
 refusalOf = refusalToPlan
@@ -844,7 +875,7 @@ acquireReader s
   | Map.size (sReaders s) >= maxReaders = Left (TooManyReaders maxReaders)
   | otherwise =
       let r = sRoots s
-          pins = Pins (rVersion r) (rRuns r) (rLinks r) (rTodo r) (rRootCrcs r) (rHw r)
+          pins = Pins (rVersion r) (rRuns r) (rLinks r) (rTodo r) (rRootCrcs r) (rHw r) (rHeader r)
           n = sNextReader s
        in Right (ReaderToken (sIdent s) n (rVersion r), s {sReaders = Map.insert n pins (sReaders s), sNextReader = n + 1})
 
@@ -886,9 +917,6 @@ data ReadOutcome a
   | -- | A page contradicts its place in the tree: an integrity failure, never an
     -- empty or absent answer.
     ReadCorrupt !IntegrityWhy
-  | -- | The key is one this format cannot hold (a void born by a replacement): neither an answer nor a failure of the
-    -- store, and never an absent one.
-    ReadUnsupported
   | -- | The token is not a live pin of this store.
     ReadStale
   | -- | The window was made for another store or another version than the pin's.
@@ -900,8 +928,8 @@ readOutcome (Right a) = Read a
 readOutcome (Left (Need p)) = ReadNeeds p
 readOutcome (Left (Bad err p)) = ReadCorrupt (BadPage err p)
 readOutcome (Left (TooTall t)) = ReadCorrupt (BrokenInvariant t)
+readOutcome (Left (Contradiction t)) = ReadCorrupt (RecordsContradict t)
 readOutcome (Left (Invariant t)) = ReadCorrupt (BrokenInvariant t)
-readOutcome (Left Unsupported) = ReadUnsupported
 readOutcome (Left (Over _)) = ReadCorrupt CorruptCounters
 readOutcome (Left (MemoOver _)) = ReadCorrupt CorruptCounters
 
@@ -916,38 +944,40 @@ withPins s tok win f = case pinsOf s tok of
 
 -- | The pinned record for a key.
 readerLookup ∷ Store → ReaderToken → Window → RecordKey → ReadOutcome (Maybe Record)
-readerLookup s tok win key = withPins s tok win (\p → lookupRecord (pinView p win) (rootsOfPins p) key)
+readerLookup s tok win key = withPins s tok win (\p → lookupRecord (pinView p win) (pinHeader p) (rootsOfPins p) key)
 
--- | The pinned replacement run of a column at or below a level: its two ends and its payload.
-readerFloorRun ∷ Store → ReaderToken → Window → Column → Int64 → ReadOutcome (Maybe (Int64, Int64, Replacement))
-readerFloorRun s tok win col z = withPins s tok win (\p → floorRun (pinView p win) (rootsOfPins p) col z)
+-- | The pinned replacement run of a column at or below a level: its two ends and what it does to its levels.
+readerFloorRun ∷ Store → ReaderToken → Window → Column → Int64 → ReadOutcome (Maybe (Int64, Int64, RunValue))
+readerFloorRun s tok win col z = withPins s tok win (\p → floorRun (pinView p win) (pinHeader p) (rootsOfPins p) col z)
 
 -- | A bounded ordered read of one record tree from a start (a key, or strictly after
 -- one): at most 'maxRangeRecords' records, each costing one bounded successor lookup.
 readerRange ∷ Store → ReaderToken → Window → TreeId → RangeStart → Int → ReadOutcome [(RecordKey, Record)]
-readerRange s tok win tree start limit = withPins s tok win (\p → rangeRecords (pinView p win) (rootsOfPins p) tree start (min limit maxRangeRecords))
+readerRange s tok win tree start limit = withPins s tok win (\p → rangeRecords (pinView p win) (pinHeader p) (rootsOfPins p) tree start (min limit maxRangeRecords))
+
+-- | 'readerRange' as a strict fold over the records ('rangeFold'): no list of decoded records is made.
+readerRangeFold ∷ Store → ReaderToken → Window → TreeId → RangeStart → Int → (a → RecordKey → Record → a) → a → ReadOutcome a
+readerRangeFold s tok win tree start limit step initial = withPins s tok win (\p → rangeFold (pinView p win) (pinHeader p) (rootsOfPins p) tree start (min limit maxRangeRecords) step initial)
 
 -- | The most records one ranged read returns.
 maxRangeRecords ∷ Int
 maxRangeRecords = 256
 
 -- | Why a pinned provider or lookup could not be made.
-data PinRefusal = PinStale | PinWindow !WindowRefusal | PinUnsupported
+data PinRefusal = PinStale | PinWindow !WindowRefusal
   deriving stock (Eq, Show)
 
 -- | The provider over a pinned version.
 readerProviderFor ∷ Store → ReaderToken → Window → Either PinRefusal Provider
 readerProviderFor s tok win = do
   p ← either (const (Left PinStale)) Right (pinsOf s tok)
-  maybe (Right (providerFor (pinView p win) (rootsOfPins p))) (Left . PinWindow) (windowRefusal (sIdent s) (pinVersion p) win)
+  maybe (Right (providerFor (pinView p win) (pinHeader p) (rootsOfPins p))) (Left . PinWindow) (windowRefusal (sIdent s) (pinVersion p) win)
 
 -- | Why a pinned record is unavailable: the page to fetch, or an integrity failure.
 readerMissing ∷ Store → ReaderToken → Window → RecordKey → Either PinRefusal (Either IntegrityWhy (Maybe PageNo))
 readerMissing s tok win key = do
   p ← either (const (Left PinStale)) Right (pinsOf s tok)
-  -- a key the format cannot hold has no page to wait for and is no failure of the store: its own refusal
-  if not (storableKey key) then Left PinUnsupported else Right ()
-  maybe (Right (missingPage (pinView p win) (rootsOfPins p) key)) (Left . PinWindow) (windowRefusal (sIdent s) (pinVersion p) win)
+  maybe (Right (missingPage (pinView p win) (pinHeader p) (rootsOfPins p) key)) (Left . PinWindow) (windowRefusal (sIdent s) (pinVersion p) win)
 
 -- ---------------------------------------------------------------------------
 -- Growth

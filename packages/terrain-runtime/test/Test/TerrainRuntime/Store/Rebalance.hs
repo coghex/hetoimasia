@@ -13,14 +13,16 @@ module Test.TerrainRuntime.Store.Rebalance (spec, fullSpec) where
 
 import Control.Monad (foldM, forM_, when)
 import qualified Data.ByteString as BS
-import Data.List (sortOn)
+import Data.List (nub, sortOn)
 import qualified Data.Map.Strict as Map
 import Data.Word (Word64)
 import Hetoimasia.Terrain.Discovery (Node (..), Record, RecordKey (..))
+import Hetoimasia.Terrain.Residency (Revision (..))
+import Hetoimasia.Terrain.Palette (emptyPalette)
 import Hetoimasia.Terrain.Residency (ArenaId (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format
 import Hetoimasia.Terrain.Runtime.Store.Internal.Model
-import Hetoimasia.Terrain.Runtime.Store.Internal.Page (Body (..), Child (..), Page (..), bodyBytes, encodePage, innerKeyBytes)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Page (Body (..), Child (..), Page (..), encodePage, innerKeyBytes)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan
 import Hetoimasia.Terrain.Runtime.Store.Internal.Records (Retire (..), encodeKey, encodeRetire, encodeValue, retiredKey)
 import Hetoimasia.Terrain.Runtime.Store.Internal.State
@@ -54,7 +56,7 @@ deepStore perLeaf counts = (h, ref, counts)
     leafKey l i = runKey (toInteger l) 0 (100 * toInteger i)
     recOf i = runRec (100 * toInteger i + 3)
     leaves = sum counts
-    leafPage l = Page TreeRuns 0 (PageNo (fromIntegral l)) (Leaf [(encodeKey (leafKey l i), encodeValue (recOf i)) | i ← [1 .. perLeaf]])
+    leafPage l = Page TreeRuns 0 (PageNo (fromIntegral l)) (Leaf [(encodeKey (leafKey l i), encodeValue emptyPalette (recOf i)) | i ← [1 .. perLeaf]])
     crcOf pg = getLe32' (either (error . show) id (encodePage ident0 pg)) 4092
     childOf pg = Child (pgNo pg) (crcOf pg)
     starts = scanl (+) 0 counts
@@ -292,22 +294,10 @@ specAdversarial depth = describe "adversarial histories over both key kinds, at 
     rows ← must (mapM (history nSrc nRun) (atDepth depth [1] [1, 2]))
     printLine ("ADVERSARIAL three levels: (height at start, at end, commits) per seed " <> show rows <> "; commits " <> show (sum [c | (_, _, c) ← rows]))
     [r | r@(h0, _, _) ← rows, h0 /= 3] `shouldBe` []
-  it "a deletion's repack installs a longer separator (52 bytes for 25) in the parent: the pair is the full Src leaf and the LAST, minimum Run leaf" $ do
-    -- the round-15 candidate. rebalanceChild pairs an under-full child with its RIGHT sibling when it has one, so a longer separator
-    -- needs the under-full Run leaf to be the last child: the pair is then (full Src leaf, Run leaf), the repack splits it at its middle,
-    -- inside the Src leaf, and the parent's entry for the Run leaf now holds a 52-byte Src key where a 25-byte Run key was.
-    let (h, ref, victim, rootBytes, srcE, runE) = overfullFixture
-    must (checkH h)
-    h1 ← must (commitWrites h [(victim, Nothing)])
-    must (checkH h1)
-    must (compareRecords (Map.toList (Map.delete victim ref)) h1)
-    -- the parent grew by exactly the difference of the two separators, and still fits
-    rootAfter ← must (rootBytesOf h1)
-    rootAfter `shouldBe` rootBytes + (srcE - runE)
-    (rootAfter <= pagePayloadBytes) `shouldBe` True
-  it "TRIPWIRE: no count of Src children and one Run child puts a parent within one separator difference of full, so the over-full case cannot be built from this format's key sizes; if it ever can, build it" $ do
-    let (_, _, _, _, srcE, runE) = overfullFixture
-    [x | x ← [1 .. 200 ∷ Int], let t = x * srcE + runE, t <= pagePayloadBytes, t + (srcE - runE) > pagePayloadBytes] `shouldBe` []
+  it "TRIPWIRE: every link key is 52 bytes, of every kind, so a repack of the links tree installs a separator of the length it replaces and a parent cannot grow on a deletion" $ do
+    let col = columnAt 3 (-4)
+        keys = [srcNode 1 2 3, RunNode col 0, CellNode col 4, BornNode (Revision 3) (tileAt 1 2 3)]
+    nub [BS.length (encodeKey (KeyLink k)) | k ← keys] `shouldBe` [52]
   it "collapses a root whose only two children a replacement-triggered repack merged, then keeps shrinking replacements legal (the round-15 sequence)" $ do
     -- 52 RunNode link records with long values make a root over two leaves; deleting both ends thins the leaves; shorter values then
     -- replace the rest in key order. A replacement can merge the root's two children: the root has one child then, and the write's
@@ -382,66 +372,6 @@ specAdversarial depth = describe "adversarial histories over both key kinds, at 
     (kind2, halves) ← outcome 120
     kind2 `shouldBe` "two"
     all (\b → b <= pagePayloadBytes && not (underFull False b)) halves `shouldBe` True
-
--- | A links tree of two levels whose root holds Src leaves and, LAST, a Run leaf at the minimum fill, the parent as full as the key
--- sizes allow: the store, its records, the Run leaf's first key, the parent's bytes, and the sizes of a Src and of a Run separator.
-overfullFixture ∷ (H, Map.Map RecordKey Record, RecordKey, Int, Int, Int)
-overfullFixture = (h, ref, victim, bodyBytes (pgBody rootPage), srcE, runE)
-  where
-    srcK j = linkKey (srcNode (toInteger (j `mod` 60)) (toInteger (j `div` 60)) 0)
-    runK j = linkKey (RunNode (columnAt (toInteger j) 0) 0)
-    val = rootRec 3 False
-    entryOf k = (encodeKey k, encodeValue val)
-    srcKs = sortOn encodeKey [srcK j | j ← [0 .. 4999 ∷ Int]]
-    runKs = sortOn encodeKey [runK j | j ← [0 .. 99 ∷ Int]]
-    srcE = innerKeyBytes (encodeKey (srcK (0 ∷ Int)))
-    runE = innerKeyBytes (encodeKey (runK (0 ∷ Int)))
-    leafBytes es = bodyBytes (Leaf es)
-    takeFull ks = go [] ks
-      where
-        go acc (k : rest) | leafBytes (map entryOf (acc ++ [k])) <= pagePayloadBytes = go (acc ++ [k]) rest
-        go acc _ = acc
-    bKs = case [take n runKs | n ← [1 .. length runKs], not (underFull False (leafBytes (map entryOf (take n runKs))))] of
-      (x : _) → x
-      [] → []
-    -- the most Src children (the last of them a full leaf) that leave room for the one Run child
-    nSrc = last [x | x ← [1 .. 200 ∷ Int], x * srcE + runE <= pagePayloadBytes]
-    chunk n xs = if null xs then [] else take n xs : chunk n (drop n xs)
-    others = take (nSrc - 1) (chunk 20 srcKs)
-    fullA = takeFull (drop (20 * (nSrc - 1)) srcKs)
-    groups = [map entryOf ks | ks ← others] ++ [map entryOf fullA, map entryOf bKs]
-    leafPage l es = Page TreeLinks 0 (PageNo (fromIntegral (l ∷ Int))) (Leaf es)
-    crcOf pg = getLe32' (either (error . show) id (encodePage ident0 pg)) 4092
-    leafPages = zipWith leafPage [0 ..] groups
-    sepOf es = case es of
-      ((k, _) : _) → k
-      [] → BS.empty
-    rootPage = Page TreeLinks 1 (PageNo (fromIntegral (length groups))) (Inner [(sepOf es, Child (pgNo pg) (crcOf pg)) | (es, pg) ← zip groups leafPages])
-    h0 = newH smallSpec ident0
-    pages = leafPages ++ [rootPage]
-    disk = foldl (\dk pg → diskWrite (pgNo pg) (either (error . show) id (encodePage ident0 pg)) dk) (hDisk h0) pages
-    total = fromIntegral (length pages) ∷ Word64
-    roots0 = storeRoots (hStore h0)
-    roots = roots0 {rVersion = 1, rLinks = Just (pgNo rootPage), rHw = total, rLivePages = total, rRootCrcs = [(TreeLinks, crcOf rootPage)]}
-    h = h0 {hStore = storeFromRoots (hCfg h0) ident0 roots, hDisk = disk}
-    ref = Map.fromList [(k, val) | k ← concat others ++ fullA ++ bKs]
-    victim = case bKs of
-      (k : _) → k
-      [] → srcK (0 ∷ Int)
-
--- | The payload bytes of the links root a store publishes, read from its disk by the reference parser.
-rootBytesOf ∷ H → Either String Int
-rootBytesOf h = case rLinks (storeRoots (hStore h)) of
-  Nothing → Left "no links root"
-  Just (PageNo p) → case diskRead (hDisk h) (PageNo p) of
-    Nothing → Left "the links root is not readable"
-    Just bs → do
-      pg ← parsePage a (siSource (hIdent h)) bs
-      case rpBody pg of
-        RefInner es → Right (sum [1 + BS.length k + 12 | (k, _, _) ← es])
-        _ → Left "the links root is not an inner page"
-  where
-    ArenaId a = siArena (hIdent h)
 
 -- ---------------------------------------------------------------------------
 -- The tree level: every key size the tree accepts, not only the two the format uses today

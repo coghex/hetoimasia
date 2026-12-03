@@ -104,6 +104,7 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Tree
   , windowSize
   , windowVersion
   , windowIdentity
+  , windowPalette
   , windowBytes
   , windowPageOverhead
   , windowPageNumbers
@@ -140,6 +141,11 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Tree
   , lookupKeyWith
   , livePageAt
   , floorKey
+  , floorKeyUnchecked
+  , leafBoundary
+  , floorSurrounded
+  , validateLanding
+  , Surround (..)
   , floorKeyWith
   , ceilKey
   , ceilKeyWith
@@ -181,10 +187,9 @@ import qualified Data.Set as Set
 import Data.Int (Int64)
 import Data.Word (Word32, Word64)
 import Hetoimasia.Terrain.Cell (Column)
-import Hetoimasia.Terrain.Changes (Replacement (..))
-import Hetoimasia.Terrain.Discovery (ReadSet (..), Record, RecordKey (..), RunValue, plainFloor)
+import Hetoimasia.Terrain.Discovery (ReadSet (..), Record, RecordKey (..), RunValue, recordRun, runRecord)
+import Hetoimasia.Terrain.Palette (Palette, emptyPalette)
 import Hetoimasia.Terrain.Residency (ArenaId (..))
-import Hetoimasia.Terrain.Shape (cornerMaskValue, mkCornerMask)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format
 import Hetoimasia.Terrain.Runtime.Store.Internal.Page
 import Hetoimasia.Terrain.Runtime.Store.Internal.Records (be64, decodeValue, encodeKey, encodeValue, getBe64, getLe32)
@@ -352,15 +357,15 @@ noReadFacts ∷ PackedReads
 noReadFacts = PackedReads Map.empty Map.empty
 
 -- | Pack what a plan read: the ONLY place the typed records of a read set are turned into facts.
-packReads ∷ ReadSet → PackedReads
-packReads (ReadSet rs fl) =
+packReads ∷ Palette → ReadSet → PackedReads
+packReads palette (ReadSet rs fl) =
   PackedReads
-    (Map.fromList [(packKey k, maybe SBS.empty (toShort . encodeValue) v) | (k, v) ← rs])
-    (Map.fromList [(packKey (KeyRun c z), floorFact v) | ((c, z), v) ← fl])
+    (Map.fromList [(packKey k, maybe SBS.empty (toShort . encodeValue palette) v) | (k, v) ← rs])
+    (Map.fromList [(packKey (KeyRun c z), floorFact palette v) | ((c, z), v) ← fl])
 
 -- | Facts made from what a plan established and read: the reads are packed here, at creation.
 factsOf ∷ Fingerprint → [Fact] → ReadSet → Facts
-factsOf fp fs rs = Facts fp fs (packReads rs)
+factsOf fp@(Fingerprint ident _ _ _) fs rs = Facts fp fs (packReads (siPalette ident) rs)
 
 -- | The accounted bytes of one packed read fact: its key and value bytes and the entry around them ('readFactOverheadBytes').
 packedFactBytes ∷ ShortByteString → ShortByteString → Int
@@ -468,17 +473,17 @@ windowReadRecord k w = case Map.lookup (packKey k) (wReadRecords w) of
   Nothing → Nothing
   Just v
     | SBS.null v → Just Nothing
-    | otherwise → case decodeValue k (fromShort v) of
+    | otherwise → case decodeValue (windowPalette w) k (fromShort v) of
         Nothing → Nothing
         Just r → Just (Just r)
 
 -- | The same for a floor-run query.
-windowReadFloor ∷ (Column, Int64) → Window → Maybe (Maybe (Int64, Int64, Replacement))
+windowReadFloor ∷ (Column, Int64) → Window → Maybe (Maybe (Int64, Int64, RunValue))
 windowReadFloor (c, z) w = case Map.lookup (packKey (KeyRun c z)) (wReadFloors w) of
   Nothing → Nothing
   Just v
     | SBS.null v → Just Nothing
-    | otherwise → Just <$> unpackRun v
+    | otherwise → Just <$> unpackRun (windowPalette w) c v
 
 -- | How many record and floor facts the window carries.
 windowReadFactCount ∷ Window → Int
@@ -500,33 +505,24 @@ windowReadFactBytes w = sum [SBS.length k + SBS.length v + readFactOverheadBytes
 packKey ∷ RecordKey → ShortByteString
 packKey = toShort . encodeKey
 
--- | The packed fact of a floor answer: the empty value for none, else the run's two ends and its payload byte (0 for air, the
--- mask for a mask run, which is never 0).
---
--- A run this format cannot hold (see 'Hetoimasia.Terrain.Runtime.Store.Internal.Records.storableRecord') is a single reserved
--- byte, which 'unpackRun' rejects: the window then does not know the answer and reads the pages, never an absent one. The
--- planner refuses such a read set before it packs it.
-floorFact ∷ Maybe (Int64, Int64, RunValue) → ShortByteString
-floorFact Nothing = SBS.empty
-floorFact (Just (lo, hi, run)) = maybe (SBS.singleton 0xFF) (\tag → packRun (lo, hi, tag)) (plainFloor run)
+-- | The packed fact of a floor answer: the empty value for none, else the run's lower end and its encoded value (the upper end, the
+-- tag, the payload and the node it names), which is at least 17 bytes. The value is decoded again with the palette the window
+-- was made for ('unpackRun'), so a fact is only ever read as the run it was made from.
+floorFact ∷ Palette → Maybe (Int64, Int64, RunValue) → ShortByteString
+floorFact _ Nothing = SBS.empty
+floorFact palette (Just (lo, hi, run)) = toShort (BS.append (be64 (fromIntegral lo)) (encodeValue palette (runRecord hi run)))
 
-packRun ∷ (Int64, Int64, Replacement) → ShortByteString
-packRun (lo, hi, tag) = toShort (BS.concat [be64 (fromIntegral lo), be64 (fromIntegral hi), BS.singleton (payloadByte tag)])
-  where
-    payloadByte ReplaceAir = 0
-    payloadByte (ReplaceMask mask) = fromIntegral (cornerMaskValue mask)
-
--- | The run a packed floor answer holds, if its bytes are well formed.
-unpackRun ∷ ShortByteString → Maybe (Int64, Int64, Replacement)
-unpackRun v
-  | BS.length b /= 17 = Nothing
-  | BS.index b 16 == 0 = Just (lo, hi, ReplaceAir)
-  | Right mask ← mkCornerMask (fromIntegral (BS.index b 16)) = Just (lo, hi, ReplaceMask mask)
-  | otherwise = Nothing
+-- | The run a packed floor answer holds, if its bytes are well formed: the value is validated as a stored run is.
+unpackRun ∷ Palette → Column → ShortByteString → Maybe (Int64, Int64, RunValue)
+unpackRun palette c v
+  | BS.length b < 17 = Nothing
+  | otherwise = do
+      record ← decodeValue palette (KeyRun c lo) (BS.drop 8 b)
+      (hi, run) ← recordRun record
+      Just (lo, hi, run)
   where
     b = fromShort v
     lo = fromIntegral (getBe64 b 0)
-    hi = fromIntegral (getBe64 b 8)
 
 -- | The version the window was filled for.
 windowVersion ∷ Window → Word64
@@ -535,6 +531,10 @@ windowVersion = wVersion
 -- | The store the window was made for.
 windowIdentity ∷ Window → StoreIdentity
 windowIdentity = wIdent
+
+-- | The palette of the arena the window was made for: what an exact cell's index names.
+windowPalette ∷ Window → Palette
+windowPalette = siPalette . wIdent
 
 -- | The accounted bytes a window holds: each page's 4 KiB buffer and the map entry
 -- and headers around it ('windowPageOverhead').
@@ -614,8 +614,9 @@ data Stop
     TooTall !TreeId
   | -- | An internal invariant of the tree code failed (never a caller's fault).
     Invariant !TreeId
-  | -- | A key this format cannot hold was asked for: not a failure of the store, and never an absent answer.
-    Unsupported
+  | -- | Records of a tree contradict the history that holds them or one another (a record the header's history cannot hold, runs that overlap
+    -- across a boundary between leaves): no one page is at fault, so none is named.
+    Contradiction !TreeId
   | -- | The overlay of new pages would hold more bytes than a plan may: the figure.
     Over !Int
   | -- | The memos a plan holds would pass what its RAM is charged for: the figure.
@@ -1078,7 +1079,18 @@ floorKey = floorKeyWith False
 -- | 'floorKey' of an edit ('lookupKeyWith').
 floorKeyWith ∷ Bool → TreeId → Maybe Ref → ByteString → M (Maybe (ByteString, ByteString))
 floorKeyWith _ _ Nothing _ = pure Nothing
-floorKeyWith memo tree (Just root) k = validateLandingWith memo tree (Just root) k 0 >> go root Nothing Nothing Nothing
+floorKeyWith memo tree (Just root) k = validateLandingWith memo tree (Just root) k 0 >> floorDescent tree root k
+
+-- | 'floorKey' without the check of the landing's neighbouring subtrees, for a read that made it for a key beside this one (the entry before an entry it
+-- found): the pages of that check hold this descent's path. Every page is still checked against the bounds its parent gives it.
+floorKeyUnchecked ∷ TreeId → Maybe Ref → ByteString → M (Maybe (ByteString, ByteString))
+floorKeyUnchecked _ Nothing _ = pure Nothing
+floorKeyUnchecked tree (Just root) k = floorDescent tree root k
+
+-- | The descent of a floor lookup: to the leaf the key leads to, and into the extreme leaf of the neighbour before it when that leaf holds no
+-- entry at or below the key.
+floorDescent ∷ TreeId → Ref → ByteString → M (Maybe (ByteString, ByteString))
+floorDescent tree root k = go root Nothing Nothing Nothing
   where
     go ref lo hi lvl = do
       n ← loadChecked tree lo hi lvl ref
@@ -1093,20 +1105,80 @@ floorKeyWith memo tree (Just root) k = validateLandingWith memo tree (Just root)
               Nothing
                 | i > 0 →
                     let (plo, phi) = childBounds lo hi es (i - 1)
-                     in extreme False (snd (es !! (i - 1))) plo phi (Just (nLevel n - 1))
+                     in extremeEntry tree False (snd (es !! (i - 1))) plo phi (Just (nLevel n - 1))
                 | otherwise → pure Nothing
-    extreme leftmost ref lo hi lvl = do
+
+-- | The first (or last) entry of the subtree a reference names, read through its bounds.
+extremeEntry ∷ TreeId → Bool → Ref → Maybe ByteString → Maybe ByteString → Maybe Int → M (Maybe (ByteString, ByteString))
+extremeEntry tree leftmost ref lo hi lvl = do
+  n ← loadChecked tree lo hi lvl ref
+  case nBody n of
+    NLeaf es → pure (if leftmost then headMaybe es else lastMaybe es)
+    NInner es →
+      let i = if leftmost then 0 else length es - 1
+          (lo', hi') = childBounds lo hi es i
+       in extremeEntry tree leftmost (snd (es !! i)) lo' hi' (Just (nLevel n - 1))
+
+lastMaybe ∷ [a] → Maybe a
+lastMaybe [] = Nothing
+lastMaybe xs = Just (last xs)
+
+headMaybe ∷ [a] → Maybe a
+headMaybe [] = Nothing
+headMaybe (x : _) = Just x
+
+-- | What surrounds the entry a floor lookup found, read in the same descent: the entry just before it in its leaf, the first entry of its leaf and the last
+-- entry of the leaf before it (each 'Nothing' where there is none). The last of the leaf before is the one entry that a descent has not already read.
+data Surround = Surround
+  { surPrior ∷ !(Maybe (ByteString, ByteString))
+  , surFirst ∷ !(Maybe (ByteString, ByteString))
+  , surBefore ∷ !(Maybe (ByteString, ByteString))
+  }
+
+-- | A floor lookup and what surrounds its entry in ONE descent. When the leaf the key leads to holds no entry at or below it (the floor is the last entry of the
+-- leaf before), 'Nothing': the caller reads that case the long way. A lookup is made after its landing's neighbouring subtrees were checked ('validateLanding'),
+-- whose pages this descent finds in the window.
+floorSurrounded ∷ TreeId → Maybe Ref → ByteString → M (Maybe (Maybe (ByteString, ByteString), Surround))
+floorSurrounded _ Nothing _ = pure (Just (Nothing, Surround Nothing Nothing Nothing))
+floorSurrounded tree (Just root) k = go root Nothing Nothing Nothing Nothing
+  where
+    go ref lo hi lvl left = do
       n ← loadChecked tree lo hi lvl ref
       case nBody n of
-        NLeaf es → pure (if leftmost then headMaybe es else lastMaybe es)
-        NInner es →
-          let i = if leftmost then 0 else length es - 1
+        NLeaf es → case takeWhile ((<= k) . fst) es of
+          [] → pure Nothing
+          atOrBelow → do
+            before ← maybe (pure Nothing) (\(r, plo, phi, plvl) → extremeEntry tree False r plo phi plvl) left
+            let found = last atOrBelow
+                prior = case reverse atOrBelow of
+                  _ : p : _ → Just p
+                  _ → Nothing
+            pure (Just (Just found, Surround prior (headMaybe es) before))
+        NInner es → do
+          let i = maybe 0 id (chooseChild k es)
               (lo', hi') = childBounds lo hi es i
-           in extreme leftmost (snd (es !! i)) lo' hi' (Just (nLevel n - 1))
-    lastMaybe [] = Nothing
-    lastMaybe xs = Just (last xs)
-    headMaybe [] = Nothing
-    headMaybe (x : _) = Just x
+              left' = if i > 0 then let (plo, phi) = childBounds lo hi es (i - 1) in Just (snd (es !! (i - 1)), plo, phi, Just (nLevel n - 1)) else left
+          go (snd (es !! i)) lo' hi' (Just (nLevel n - 1)) left'
+
+-- | The two entries that meet at the boundary between the leaf a key leads to and the leaf before it: the last entry of the leaf before it
+-- ('Nothing' for the first leaf of the tree) and the first entry of the leaf the key leads to. For a read that has checked the landing's
+-- neighbouring subtrees for a key in this leaf: the pages of that check hold this descent's path and that leaf, so it loads none of its own. Every
+-- page is still checked against the bounds its parent gives it.
+leafBoundary ∷ TreeId → Maybe Ref → ByteString → M (Maybe (ByteString, ByteString), Maybe (ByteString, ByteString))
+leafBoundary _ Nothing _ = pure (Nothing, Nothing)
+leafBoundary tree (Just root) k = go root Nothing Nothing Nothing Nothing
+  where
+    go ref lo hi lvl left = do
+      n ← loadChecked tree lo hi lvl ref
+      case nBody n of
+        NLeaf es → do
+          before ← maybe (pure Nothing) (\(r, plo, phi, plvl) → extremeEntry tree False r plo phi plvl) left
+          pure (before, headMaybe es)
+        NInner es → do
+          let i = maybe 0 id (chooseChild k es)
+              (lo', hi') = childBounds lo hi es i
+              left' = if i > 0 then let (plo, phi) = childBounds lo hi es (i - 1) in Just (snd (es !! (i - 1)), plo, phi, Just (nLevel n - 1)) else left
+          go (snd (es !! i)) lo' hi' (Just (nLevel n - 1)) left'
 
 -- | The least entry whose key is at least (or, when strict, greater than) the key.
 ceilKey ∷ TreeId → Bool → Maybe Ref → ByteString → M (Maybe (ByteString, ByteString))
@@ -1385,7 +1457,7 @@ deleteKey tree root@(Just r0) k = do
 -- | What the shared exit of a write does with an inner node of @n@ children whose separators are the given keys: @\"none\"@
 -- (emptied, dropped), @\"one\"@ (fits a page, rewritten) or @\"two\"@ plus the payload bytes of the two halves (split).
 exitProbe ∷ [ByteString] → Either Stop (String, [Int])
-exitProbe seps = fst <$> runM act (newEdit maxBound (emptyWindow (StoreIdentity (ArenaId 1) 7) 0))
+exitProbe seps = fst <$> runM act (newEdit maxBound (emptyWindow (StoreIdentity (ArenaId 1) 7 emptyPalette) 0))
   where
     body = NInner [(k, Fresh 0) | k ← seps]
     act = do
@@ -1632,7 +1704,7 @@ shapeViolations tree (Just root) = go True Nothing Nothing Nothing root
 -- | What the exit shared by insertion and deletion answers for a root that split into two nodes at the given level: the level of the
 -- new root it makes, or the typed refusal ('TooTall') when that level is past 'maxLevel'.
 exitRootProbe ∷ Int → Either Stop Int
-exitRootProbe level = fst <$> runM act (newEdit maxBound (emptyWindow (StoreIdentity (ArenaId 1) 7) 0))
+exitRootProbe level = fst <$> runM act (newEdit maxBound (emptyWindow (StoreIdentity (ArenaId 1) 7 emptyPalette) 0))
   where
     body = if level == 0 then NLeaf [(BS.singleton 1, BS.empty)] else NInner [(BS.singleton 1, Fresh 0)]
     act = do

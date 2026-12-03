@@ -20,6 +20,7 @@ import Data.Word (Word64)
 import GHC.Conc (getAllocationCounter)
 import GHC.Stats (RTSStats (..), GCDetails (..), getRTSStats, getRTSStatsEnabled)
 import Hetoimasia.Terrain.Discovery (Record, RecordKey (..), maxBatchUpdates)
+import Hetoimasia.Terrain.Palette (emptyPalette)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format
 import Hetoimasia.Terrain.Runtime.Store.Internal.Model
 import Hetoimasia.Terrain.Runtime.Store.Internal.Page (Body (..), Child (..), Page (..), encodePage)
@@ -191,7 +192,7 @@ spec = describe "transaction bounds, exactly and one past, and work independent 
     let cfg = either (error . show) id (mkStoreConfig smallSpec)
         roots = storeRoots (hStore (newH smallSpec ident0))
         total = cfgUsablePages cfg
-        leaf n = Page TreeRuns 0 (PageNo n) (Leaf [(encodeKey (runKey 0 0 (10 * toInteger n)), encodeValue (runRec (10 * toInteger n + 3)))])
+        leaf n = Page TreeRuns 0 (PageNo n) (Leaf [(encodeKey (runKey 0 0 (10 * toInteger n)), encodeValue emptyPalette (runRec (10 * toInteger n + 3)))])
         windowOf m = foldl (\w n → either (error . show) id (windowInsert total (PageNo n) (either (error . show) id (encodePage ident0 (leaf n))) w)) (uncheckedWindow ident0 0) [1 .. m]
         d = deltaFor (hStore (newH smallSpec ident0)) True False 1 [(runKey 0 0 1, Just (runRec 3))]
         run m = planDelta cfg ident0 roots (windowOf m) Ordinary d
@@ -217,7 +218,7 @@ spec = describe "transaction bounds, exactly and one past, and work independent 
     enabled `shouldBe` True
     let cfg = either (error . show) id (mkStoreConfig smallSpec)
         total = cfgUsablePages cfg
-        dense n = Page TreeRuns 0 (PageNo n) (Leaf [(encodeKey (runKey 0 (toInteger n) (100 * i)), encodeValue (runRec (100 * i + 3))) | i ← [1 .. 115]])
+        dense n = Page TreeRuns 0 (PageNo n) (Leaf [(encodeKey (runKey 0 (toInteger n) (100 * i)), encodeValue emptyPalette (runRec (100 * i + 3))) | i ← [1 .. 115]])
         build = foldl (\w n → either (error . show) id (windowInsert total (PageNo n) (either (error . show) id (encodePage ident0 (dense n))) w)) (uncheckedWindow ident0 0) [1 .. 310]
     liveBefore ← liveBytes
     w ← evaluate (let w' = build in windowBytes w' `seq` w')
@@ -234,7 +235,7 @@ spec = describe "transaction bounds, exactly and one past, and work independent 
         -- hand-built tree of full leaves: pages 0 .. leaves-1, two internal pages, one root
         leafKey ∷ Int → Int → RecordKey
         leafKey l i = runKey (toInteger l) 0 (100 * toInteger i)
-        leafPage l = Page TreeRuns 0 (PageNo (fromIntegral l)) (Leaf [(encodeKey (leafKey l i), encodeValue (runRec (100 * toInteger i + 3))) | i ← [1 .. perLeaf]])
+        leafPage l = Page TreeRuns 0 (PageNo (fromIntegral l)) (Leaf [(encodeKey (leafKey l i), encodeValue emptyPalette (runRec (100 * toInteger i + 3))) | i ← [1 .. perLeaf]])
         -- an internal entry records the checksum its child page carries
         childOf ∷ Page → Child
         childOf pg = Child (pgNo pg) (getLe32' (either (error . show) id (encodePage ident0 pg)) 4092)
@@ -463,7 +464,7 @@ spec = describe "transaction bounds, exactly and one past, and work independent 
     let cfg = either (error . show) id (mkStoreConfig smallSpec)
         total = cfgUsablePages cfg
         roots = storeRoots (hStore (newH smallSpec ident0))
-        leaf n = Page TreeRuns 0 (PageNo n) (Leaf [(encodeKey (runKey 0 0 (10 * toInteger n)), encodeValue (runRec (10 * toInteger n + 3)))])
+        leaf n = Page TreeRuns 0 (PageNo n) (Leaf [(encodeKey (runKey 0 0 (10 * toInteger n)), encodeValue emptyPalette (runRec (10 * toInteger n + 3)))])
         -- each buffer is a slice of one large read, the shape that keeps the whole read alive
         bigRead ∷ Word64 → BS.ByteString
         bigRead n = BS.concat [either (error . show) id (encodePage ident0 (leaf i)) | i ← [1 .. n]]

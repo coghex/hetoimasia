@@ -12,14 +12,15 @@ import Control.Monad (foldM, forM_, void, when)
 import qualified Data.ByteString.Short as SBS
 import Data.Maybe (fromMaybe)
 import Data.Word (Word64)
-import Hetoimasia.Terrain.Cell (Cell (..), Column, cellOccupant)
-import Hetoimasia.Terrain.Changes (Replacement (..), narrowedCell)
+import Hetoimasia.Terrain.Cell (Cell (..), Column, cellOccupant, mkMaterialId)
+import Hetoimasia.Terrain.Changes (ChangeRun (..), Replacement (..), narrowedCell)
 import Hetoimasia.Terrain.Coordinate (TileCoord, decomposeTile)
 import qualified Hetoimasia.Terrain.Discovery as D
+import Hetoimasia.Terrain.Palette (emptyPalette, internMaterial)
 import Hetoimasia.Terrain.Query (Occupied (..), Run (..))
 import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..), modelRegions, regionCoord)
 import Hetoimasia.Terrain.Runtime
-import Hetoimasia.Terrain.Runtime.Backed.RegionCopy (packTerrain, regionEntryBytes, shortBytes, unpackTerrain, worstRegionBytes)
+import Hetoimasia.Terrain.Runtime.Backed.RegionCopy (packTerrain, regionEntryBytes, shortBytes, terrainRunBytes, unpackTerrain, worstRegionBytes)
 import Hetoimasia.Terrain.Runtime.Settlement
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Native (NativeOp (..))
 import Hetoimasia.Terrain.Shape (CornerMask, mkCornerMask)
@@ -426,35 +427,53 @@ spec = describe "A conditional corner edit through the live arena" $ do
         Right snapshot →
           regionTerrain snapshot held
             `shouldBe` PartReady
-              [ (column 0 0, range 3 4, ReplaceAir)
-              , (column 1 0, range 0 1, ReplaceMask (mask 7))
-              , (column 2 0, range 1 2, ReplaceAir)
+              [ (column 0 0, range 3 4, Tagged ReplaceAir)
+              , (column 1 0, range 0 1, Tagged (ReplaceMask (mask 7)))
+              , (column 2 0, range 1 2, Tagged ReplaceAir)
               ]) >>= either (\refused → fail (show refused)) pure
       settleChecks svc
 
   describe "the packed terrain of a region" $ do
-    it "round-trips runs of both tags, one for every level of a column, in any order" $ do
+    let pal = either (error . show) snd (internMaterial (either (error . show) id (mkMaterialId "slab")) emptyPalette)
+        slab = CornerSolid (either (error . show) id (mkMaterialId "slab")) (mask 9)
+        kinds z = if even z then D.BodyExact slab else if z `mod` 4 == 1 then D.BodyAir else D.BodyMask (mask 8)
+    it "round-trips runs of every kind, one for every level of a column, in any order" $ do
       let held = region 0 0 0
-          alternating = [(column 3 4, toInteger z, toInteger z + 1, if even z then ReplaceAir else ReplaceMask (mask 8)) | z ← [0 .. 31 ∷ Int]]
-          shaft = [(column 0 0, 4, 9, ReplaceMask (mask 14))]
-          packed = packTerrain held [(c, fromInteger lo, fromInteger hi, tag) | (c, lo, hi, tag) ← reverse (alternating <> shaft)]
+          alternating = [(column 3 4, toInteger z, toInteger z + 1, kinds z) | z ← [0 .. 31 ∷ Int]]
+          shaft = [(column 0 0, 4, 9, D.BodyMask (mask 14))]
+          retained body = fromMaybe (error "a run that changes a cell") (D.bodyRetained body)
+          packed = packTerrain pal held [(c, fromInteger lo, fromInteger hi, body) | (c, lo, hi, body) ← reverse (alternating <> shaft)]
       -- a column's runs ascend, and the columns follow in the order of their place in the region
-      fmap (\found → [(c, tag) | (c, _, tag) ← found]) (unpackTerrain held packed)
-        `shouldBe` Just [(c, tag) | (c, _, _, tag) ← shaft <> alternating]
-      unpackTerrain held (SBS.pack [0, 1, 0, 1, 16]) `shouldBe` Nothing
-      unpackTerrain held (SBS.pack [0, 2, 0, 1, 1]) `shouldBe` Nothing
+      fmap (fmap (\found → [(c, tag) | (c, _, tag) ← found]) . unpackTerrain pal held) packed
+        `shouldBe` Just (Just [(c, retained body) | (c, _, _, body) ← shaft <> alternating])
+      -- a run that only names a void changes no cell and is not packed
+      fmap (fmap length . unpackTerrain pal held) (packTerrain pal held [(column 1 1, 2, 5, D.BodySource)]) `shouldBe` Just (Just 0)
+      -- a tag past an exact cell, a cell the palette does not assign, air as a cell, a truncated cell
+      unpackTerrain pal held (SBS.pack [0, 1, 0, 1, 17]) `shouldBe` Nothing
+      unpackTerrain pal held (SBS.pack [0, 2, 0, 1, 1]) `shouldBe` Nothing
+      unpackTerrain pal held (SBS.pack [0, 1, 0, 1, 16, 0x00, 0x30, 0x10]) `shouldBe` Nothing
+      unpackTerrain pal held (SBS.pack [0, 1, 0, 1, 16, 0x00, 0x00, 0x00]) `shouldBe` Nothing
+      unpackTerrain pal held (SBS.pack [0, 1, 0, 1, 16, 0x00, 0x00]) `shouldBe` Nothing
       -- a run that is empty, or ends beyond the region's 32 levels, is not a region's
-      unpackTerrain held (SBS.pack [0, 1, 5, 5, 0]) `shouldBe` Nothing
-      unpackTerrain held (SBS.pack [0, 1, 31, 33, 0]) `shouldBe` Nothing
-      fmap length (unpackTerrain held (SBS.pack [0, 1, 31, 32, 0])) `shouldBe` Just 1
-
+      unpackTerrain pal held (SBS.pack [0, 1, 5, 5, 0]) `shouldBe` Nothing
+      unpackTerrain pal held (SBS.pack [0, 1, 31, 33, 0]) `shouldBe` Nothing
+      fmap length (unpackTerrain pal held (SBS.pack [0, 1, 31, 32, 0])) `shouldBe` Just 1
+    it "has no packed form for an exact cell of a material the palette does not assign" $ do
+      let iceCell = CornerSolid (either (error . show) id (mkMaterialId "ice")) (mask 9)
+      packTerrain pal (region 0 0 0) [(column 0 0, 0, 1, D.BodyExact iceCell)] `shouldBe` Nothing
     it "is bounded by what a snapshot reserves for a region, at one run for every level of every column" $ do
       let held = region 0 0 0
-          worst = [(column x y, toInteger z, toInteger z + 1, if even z then ReplaceAir else ReplaceMask (mask 8)) | x ← [0 .. 15], y ← [0 .. 15], z ← [0 .. 31 ∷ Int]]
-          packed = packTerrain held [(c, fromInteger lo, fromInteger hi, tag) | (c, lo, hi, tag) ← worst]
+          worst = [(column x y, toInteger z, toInteger z + 1, kinds z) | x ← [0 .. 15], y ← [0 .. 15], z ← [0 .. 31 ∷ Int]]
+          packed = fromMaybe (error "a worst-case region packs") (packTerrain pal held [(c, fromInteger lo, fromInteger hi, body) | (c, lo, hi, body) ← worst])
           knowledgeWorst = shortBytes (2 + 256 * (1 + 2 * 32) + 256)
-      fmap length (unpackTerrain held packed) `shouldBe` Just (256 * 32)
+      -- a run for every level of every column: an exact cell, a mask or air
+      fmap length (unpackTerrain pal held packed) `shouldBe` Just (256 * 32)
       regionEntryBytes + shortBytes (SBS.length packed) + knowledgeWorst `shouldSatisfy` (<= worstRegionBytes)
+      -- and the widest part, every level an exact cell, is what the reservation counts
+      let widest = [(column x y, toInteger z, toInteger z + 1, D.BodyExact slab) | x ← [0 .. 15], y ← [0 .. 15], z ← [0 .. 31 ∷ Int]]
+          packedWidest = fromMaybe (error "a widest region packs") (packTerrain pal held [(c, fromInteger lo, fromInteger hi, body) | (c, lo, hi, body) ← widest])
+      SBS.length packedWidest `shouldBe` 256 * (2 + terrainRunBytes * 32)
+      regionEntryBytes + shortBytes (SBS.length packedWidest) + knowledgeWorst `shouldBe` worstRegionBytes
 
 -- | A client with a named arena over 'narrowSource'.
 openMain' ∷ Service → IO (Client, ArenaLease)

@@ -1,3 +1,4 @@
+{-# LANGUAGE BangPatterns #-}
 -- | Reading the replacement runs (air or a corner mask) of some columns from a pinned committed version of the store,
 -- through the storage backend, as a resumable state machine.
 --
@@ -26,10 +27,18 @@
 module Hetoimasia.Terrain.Runtime.Backed.Gather
   ( Gather
   , GatherRun
+  , PackedRuns (..)
+  , packedRunList
+  , packedRunCount
+  , packedRunsOf
+  , keepRuns
+  , chunkRuns
   , GatherRefusal (..)
   , startGather
   , startGatherWith
   , startGatherCapped
+  , startGatherFloored
+  , startGatherChanges
   , gatherOnPin
   , gatherWindow
   , stepGather
@@ -46,20 +55,29 @@ module Hetoimasia.Terrain.Runtime.Backed.Gather
   , gatherPin
   , gatherFetching
   , gatherPinLimit
+  , loadPinLimit
   , lostTicket
   , supplied
   ) where
 
 import Control.Concurrent.STM (STM, atomically)
 import Data.Int (Int64)
+import Data.Maybe (fromMaybe, isNothing)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
-import Data.Word (Word64)
+import Data.Bits (shiftL, shiftR, (.&.), (.|.))
 import qualified Data.ByteString as BS
+import qualified Data.ByteString.Builder as BB
+import qualified Data.ByteString.Lazy as BL
+import Data.ByteString.Short (ShortByteString)
+import qualified Data.ByteString.Short as SBS
+import Data.Word (Word64)
 import qualified Data.Text as Text
-import Hetoimasia.Terrain.Cell (Column)
-import Hetoimasia.Terrain.Changes (Replacement (..))
-import Hetoimasia.Terrain.Discovery (Record (..), RecordKey (..))
+import Hetoimasia.Terrain.Cell (Cell (..), Column, mkZRange)
+import Hetoimasia.Terrain.Changes (Changes, addChangeRuns, emptyChanges, gatheredChunkRuns, gatheredStepBytes)
+import Hetoimasia.Terrain.Discovery (RecordKey (..), RunBody (..), RunValue (..), bodyRetained, recordRun)
+import Hetoimasia.Terrain.Palette (Palette, mkPackedBits, packCell, packedBits, unpackCell)
+import Hetoimasia.Terrain.Shape (cornerMaskValue, mkCornerMask)
 import Hetoimasia.Terrain.Runtime.Backed.Backend
 import Hetoimasia.Terrain.Runtime.Backed.Fault
 import Hetoimasia.Terrain.Runtime.Backed.Txn (Io (..))
@@ -87,7 +105,7 @@ import Hetoimasia.Terrain.Runtime.Store.Internal.Model
   , Store
   , acquireReader
   , maxRangeRecords
-  , readerRange
+  , readerRangeFold
   , readerVersion
   , readerWindow
   , releaseReader
@@ -97,14 +115,22 @@ import Hetoimasia.Terrain.Runtime.Store.Internal.Plan (IntegrityWhy, RangeStart 
 import Hetoimasia.Terrain.Runtime.Store.Internal.Records (encodeKey)
 import Hetoimasia.Terrain.Runtime.Store.Internal.State (StoreConfig, cfgTotalPages, windowPageBytes)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Protocol (Supply (..))
-import Hetoimasia.Terrain.Runtime.Store.Internal.Tree (Window, windowInsert, windowSize)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Tree (Window, windowInsert, windowPalette, windowSize)
 
--- | One replacement run of a column: its levels @[lo, hi)@ and what it does to each of them.
-type GatherRun = (Column, Int64, Int64, Replacement)
+-- | One run of a column as the store holds it: its levels @[lo, hi)@ and what it does to them (air, a corner mask of the
+-- source's own cell, one exact cell, or nothing but naming the void of levels that read the source). The void a run names is
+-- not carried: a reader of cells and the plan of a region's knowledge need where the runs are and what they make, and the
+-- node of a void is read from the store by the query that needs it. A consumer of cells reads
+-- 'Hetoimasia.Terrain.Discovery.bodyRetained' of the body.
+type GatherRun = (Column, Int64, Int64, RunBody)
 
 -- | The pages one reader may pin: its window never holds more.
 gatherPinLimit ∷ Int
 gatherPinLimit = fromIntegral (readerPinnedCacheBytes `div` fromIntegral windowPageBytes)
+
+-- | The pages a load's gather may pin: the reader's credit less the step in flight ('gatheredStepBytes').
+loadPinLimit ∷ Int
+loadPinLimit = fromIntegral ((readerPinnedCacheBytes - gatheredStepBytes) `div` fromIntegral windowPageBytes)
 
 -- | A reader's pinned continuation.
 data Gather = Gather
@@ -123,8 +149,13 @@ data Gather = Gather
   -- ^ Times in a row the window filled before the call could finish.
   , gPeak ∷ !Int
   -- ^ The most pages the window held when a ranged read answered.
-  , gRuns ∷ ![GatherRun]
-  -- ^ Runs found, newest first.
+  , gRuns ∷ ![(Column, [ShortByteString])]
+  -- ^ Runs found, by column in the order the columns were read, the column in progress first, each run as the 24 bytes a kept run is charged ('packGathered'): its two
+  -- ends and one payload word. A column holds the chunks of its batches, newest first, each at most one read's records, so a batch is appended without copying
+  -- what the column already holds.
+  , gChanges ∷ !(Maybe Changes)
+  -- ^ 'Just' the overlay of the runs read so far, for a gather that keeps no runs but their overlay (a load: 'startGatherChanges'); 'Nothing' for one that keeps them
+  -- packed ('gRuns'). Both are fed by the same stream of batches, and only one of them retains it.
   , gCap ∷ !Int
   -- ^ The most runs the gather may keep: what the ranges it reads can hold ('maxBound' for a load).
   -- Keeping more is a defect, checked at every step.
@@ -140,6 +171,9 @@ data Gather = Gather
   , gRefused ∷ !(Map PageNo Condition)
   -- ^ Pages a regional build already failed to read, with the cause it recorded: a step that needs
   -- one answers 'HandlePausedFor' that cause instead of reading it again. Empty for every other read.
+  , gFloored ∷ !Bool
+  -- ^ Whether each range also keeps the run at or below its lower end when that run ends before it: the nearest run
+  -- below the range, which a surface read steps down to. 'startGatherFloored'.
   }
 
 -- | The window the gather holds, in pages (for the bound's example and the evidence).
@@ -173,7 +207,9 @@ data GProgress
   | -- | Wait for this (one read job), then 'stepGather' again.
     GBlocked !(STM ())
   | -- | Every run of every column, ascending by column and level. The pin is still held: 'endGather'.
-    GDone ![GatherRun]
+    GDone !PackedRuns
+  | -- | A gather that built the overlay of its runs as it read ('startGatherChanges'), and how many runs it read. The pin is still held: 'endGather'.
+    GChanges !Changes !Int
   | -- | The read ended with the decision for its cause. The pin is still held: 'endGather'.
     GFailed !Handling
   | -- | The gather was cancelled and its read job has drained: nothing of the backend is held for it. The
@@ -202,10 +238,24 @@ startGatherWith pin = startGatherCapped pin maxBound
 -- cap is what the ranges read can hold, so it never cuts an answer short: a step that would keep more is
 -- a defect ('GFailed', 'HandleDefect'), never a truncation.
 startGatherCapped ∷ Int → Int → Store → [(Column, Int64, Int64)] → Either GatherRefusal (Store, Gather)
-startGatherCapped pin cap store columns = case acquireReader store of
+startGatherCapped = startGatherWhere False
+
+-- | 'startGatherCapped' that also keeps, for each range, the run at or below its lower end when it ends before the range:
+-- the nearest run below it. A surface read steps down to it across a gap no run covers, and a range placed above every
+-- run keeps the column's last run. The cap counts it: one more for each range.
+startGatherFloored ∷ Int → Int → Store → [(Column, Int64, Int64)] → Either GatherRefusal (Store, Gather)
+startGatherFloored = startGatherWhere True
+
+-- | A gather for a load: it keeps no runs, only the overlay they make, built as each batch is read, so it holds what the load's scratch is reserved for (the
+-- tagged-run figures of the overlay) and nothing else. It pins the reader's credit less the step in flight ('loadPinLimit') and has no cap.
+startGatherChanges ∷ Store → [(Column, Int64, Int64)] → Either GatherRefusal (Store, Gather)
+startGatherChanges store columns = (\(s, g) → (s, g {gChanges = Just emptyChanges})) <$> startGatherWhere False loadPinLimit maxBound store columns
+
+startGatherWhere ∷ Bool → Int → Int → Store → [(Column, Int64, Int64)] → Either GatherRefusal (Store, Gather)
+startGatherWhere floored pin cap store columns = case acquireReader store of
   Left refusal → Left (NoPin refusal)
   Right (token, pinned) → case (readerWindow pinned token, readerVersion pinned token) of
-    (Right window, Right version) → Right (pinned, Gather token window columns Nothing pin maxRangeRecords 0 0 [] cap 0 columns Nothing version False Map.empty)
+    (Right window, Right version) → Right (pinned, Gather token window columns Nothing pin maxRangeRecords 0 0 [] Nothing cap 0 columns Nothing version False Map.empty floored)
     _ → Left PinRefused
 
 -- | A gather on a pin its caller already holds and keeps (a regional build's one committed version):
@@ -214,7 +264,7 @@ startGatherCapped pin cap store columns = case acquireReader store of
 -- takes the window back with 'gatherWindow' for its next read on the same pin. Its window may pin the
 -- pages it is given (the reader's whole credit, 'gatherPinLimit', in production): what it keeps is charged to its caller's reservation, as a load's is.
 gatherOnPin ∷ Int → ReaderToken → Word64 → Window → Map PageNo Condition → Int → [(Column, Int64, Int64)] → Gather
-gatherOnPin pin token version window refused cap columns = Gather token window columns Nothing pin maxRangeRecords 0 0 [] cap 0 columns Nothing version False refused
+gatherOnPin pin token version window refused cap columns = Gather token window columns Nothing pin maxRangeRecords 0 0 [] Nothing cap 0 columns Nothing version False refused False
 
 -- | The window the gather reads through, for the next read on the same pin.
 gatherWindow ∷ Gather → Window
@@ -237,6 +287,30 @@ gatherInFlight = maybe False (const True) . gFetch
 gatherVersion ∷ Gather → Word64
 gatherVersion = gVersion
 
+-- | What a step's fold over its records holds between two records. Every field is strict, so a record is not held once it has passed.
+data Stepped = Stepped
+  { stSeen ∷ !Int
+  -- ^ Records read.
+  , stPhase ∷ !Phase
+  , stEnded ∷ !Bool
+  -- ^ A record after the column, or a run past its range, has passed.
+  , stGroup ∷ ![(Int64, Int64, RunBody)]
+  -- ^ Runs to keep that are not packed yet, newest first, at most 'chunkRuns'.
+  , stGroupSize ∷ !Int
+  , stRuns ∷ ![(Column, [ShortByteString])]
+  , stChanges ∷ !(Maybe Changes)
+  , stKept ∷ !Int
+  -- ^ Runs this step kept.
+  , stRanged ∷ !Bool
+  -- ^ A run of the column has passed.
+  , stUnpacked ∷ !Bool
+  -- ^ A run had no packed form.
+  , stLast ∷ !(Maybe RecordKey)
+  }
+
+-- | Where a step's read is against its column: before its records, among them, or past them.
+data Phase = Before | Within | After
+
 -- | Take ONE step: take a finished read's outcome, or make one ranged read of the store (which may ask for
 -- one page). The owner calls it masked. A step is bounded by one ranged read: at most 'maxRangeRecords'
 -- records through a window of at most the gather's pinned pages.
@@ -258,38 +332,30 @@ stepGather io closing store g = case gFetch g of
   Nothing
     | gDraining g → pure (g, GDrained)
     | otherwise → case gColumns g of
-        [] → pure (g, GDone (reverse (gRuns g)))
+        [] → pure (g, maybe (GDone (PackedRuns (windowPalette (gWindow g)) (gRuns g))) (\changes → GChanges changes (gKept g)) (gChanges g))
         (column, from, to) : rest →
           -- A COLUMN IS READ ONLY OVER THE LEVELS ITS REQUEST NEEDS: from the run at or below the range's
           -- floor (a run that began below it may reach into it), up to the first run that starts at or past
           -- its top; only the runs that meet the range are kept
           let start = maybe (RangeFloor (KeyRun column from)) id (gStart g)
-           in case readerRange store (gToken g) (gWindow g) TreeRuns start (gLimit g) of
-                Read records →
-                  let ours = \case (KeyRun col _, _) → col == column; _ → False
-                      -- the floor may land on an earlier column's last run: it is passed over. ONLY keys
-                      -- below the column are (the tree orders keys by their bytes, the column's first):
-                      -- the first key of a later column ends the column, read or not
-                      below = \case (KeyRun col _, _) → columnKey col < columnKey column; _ → False
-                      fromOurs = dropWhile below records
-                      column' = [(col, lo, hi, tag) | (KeyRun col lo, rec) ← takeWhile ours fromOurs, Just (hi, tag) ← [runOf rec]]
-                      mine = [run | run@(_, lo, hi, _) ← column', hi > from, lo < to]
+           in case readerRangeFold store (gToken g) (gWindow g) TreeRuns start (gLimit g) (absorb column from to) (steppedFrom g) of
+                Read stepped →
+                  let done = flush column stepped
                       -- the column ends at the first record of another column after it, at a run past its range,
                       -- or when the tree ends
-                      ended = length column' < length fromOurs || any (\(_, lo, _, _) → lo >= to) column' || length records < gLimit g
-                      next = case reverse records of
-                        (key, _) : _ → Just (RangeAfter key)
-                        [] → Nothing
-                      g' = g {gRuns = reverse mine <> gRuns g, gKept = gKept g + length mine, gStrikes = 0, gPeak = max (gPeak g) (windowSize (gWindow g))}
+                      ended = stEnded done || stSeen done < gLimit g
+                      g' = g {gRuns = stRuns done, gChanges = stChanges done, gKept = gKept g + stKept done, gStrikes = 0, gPeak = max (gPeak g) (windowSize (gWindow g))}
                    in pure $
                         -- WHAT IS KEPT NEVER PASSES THE CAP, at any step: the cap is what the ranges can hold
                         -- (disjoint runs, at least a level each), so passing it is a defect
-                        if gKept g' > gCap g
+                        if stUnpacked done
+                          then (g, GFailed (HandleDefect "a run named a cell the arena's palette cannot pack"))
+                        else if gKept g' > gCap g
                           then (g, GFailed (HandleDefect (Text.pack ("a read kept " <> show (gKept g') <> " runs, more than the " <> show (gCap g) <> " its ranges can hold"))))
                           else
                             if ended
                               then (g' {gColumns = rest, gStart = Nothing, gLimit = maxRangeRecords}, GMore)
-                              else (g' {gStart = next}, GMore)
+                              else (g' {gStart = RangeAfter <$> stLast done}, GMore)
                 ReadNeeds page
                   | Just cause ← Map.lookup page (gRefused g) → pure (g, GFailed (HandlePausedFor cause))
                   | windowSize (gWindow g) >= gPin g →
@@ -307,15 +373,45 @@ stepGather io closing store g = case gFetch g of
                         Left failure → pure (g, GFailed (classifyFailure closing JkRead failure))
                         Right ticket → pure (g {gFetch = Just (page, ticket)}, GBlocked (awaitTicket (ioService io) ticket))
                 ReadCorrupt why → pure (g, GFailed (corrupt why))
-                ReadUnsupported → pure (g, GFailed (HandleDefect "a gather asked for a key the store's format cannot hold"))
                 ReadStale → pure (g, GFailed (HandleDefect "a reader's own pin was stale"))
                 ReadWrongWindow why → pure (g, GFailed (HandleDefect (Text.pack ("a reader's window was refused: " <> show why))))
   where
+    palette = windowPalette (gWindow g)
+    steppedFrom x = Stepped 0 Before False [] 0 (gRuns x) (gChanges x) 0 False False Nothing
+    -- one record of a step's read, folded: nothing of it is held once it has passed, but its levels and body while its group of at most 'chunkRuns' fills.
+    -- The floor may land on an earlier column's last run: it is passed over. ONLY keys below the column are (the tree orders keys by their bytes, the
+    -- column's first): the first key of a later column ends the column, read or not
+    absorb column from to st key record =
+      let seen = st {stSeen = stSeen st + 1, stLast = Just key}
+       in case (stPhase st, key) of
+            (Before, KeyRun col _) | columnKey col < columnKey column → seen
+            (After, _) → seen {stEnded = True}
+            (_, KeyRun col lo)
+              | col == column
+              , Just (hi, RunValue body _) ← recordRun record →
+                  let -- the nearest run below the range, when the gather is floored and this is the column's first read
+                      nearest = gFloored g && isNothing (gStart g) && not (stRanged seen) && lo <= from && hi <= from
+                      within = seen {stPhase = Within, stRanged = True, stEnded = stEnded seen || lo >= to}
+                   in if nearest || (hi > from && lo < to) then emit column within lo hi body else within
+            _ → seen {stPhase = After, stEnded = True}
+    emit column st !lo !hi !body =
+      let !item = (lo, hi, body)
+          grown = st {stGroup = item : stGroup st, stGroupSize = stGroupSize st + 1, stKept = stKept st + 1}
+       in if stGroupSize grown >= chunkRuns then flush column grown else grown
+    -- the group goes to the sink the gather has: packed chunks, or the overlay a load builds (a run that only names a void changes no cell), evaluated here
+    flush column st
+      | stGroupSize st == 0 = st
+      | otherwise =
+          let runs = [(column, lo, hi, body) | (lo, hi, body) ← reverse (stGroup st)]
+              emptied = st {stGroup = [], stGroupSize = 0}
+           in case stChanges st of
+                Nothing → case keepRuns palette runs (stRuns st) of
+                  Just kept → emptied {stRuns = kept}
+                  Nothing → emptied {stUnpacked = True}
+                Just changes →
+                  let !updated = addChangeRuns changes [(col, range, run) | (col, lo, hi, body) ← runs, Just run ← [bodyRetained body], let range = either (error . show) id (mkZRange (toInteger lo) (toInteger hi))]
+                   in emptied {stChanges = Just updated}
     restart x = either (const x) (\w → x {gWindow = w}) (readerWindow store (gToken x))
-    runOf = \case
-      RecRun hi → Just (hi, ReplaceAir)
-      RecMaskRun hi mask → Just (hi, ReplaceMask mask)
-      _ → Nothing
     -- a column's place in the runs tree's key order: the leading bytes of its keys
     columnKey col = BS.take 16 (encodeKey (KeyRun col 0))
     corrupt ∷ IntegrityWhy → Handling
@@ -371,3 +467,103 @@ supplied closing cfg page window outcome = case reactTo closing JkRead outcome o
   GotMismatch why → Left (HandleDefect why)
   where
     mismatch = Left (HandleDefect "a read job answered with another kind of outcome")
+
+-- | The runs of a finished gather, as the bytes it kept them in: 24 a run (two ends and a payload word whose top byte is the kind: 0 air, 1 a mask, 2 an exact
+-- cell, 3 a run that only names a void, and whose low bits are the mask or the arena palette's packed cell), in chunks of at most 'chunkRuns' runs of one
+-- column. It is a value a consumer reads as many times as it needs, each read decoding afresh and holding no list: 'packedRunList' is consumed by ONE fold,
+-- and two folds are two decodings, never one retained list.
+data PackedRuns = PackedRuns !Palette ![(Column, [ShortByteString])]
+
+-- | The runs of every column, in the order the columns were read and in level order within a column, decoded as the list is consumed. Every record was packed
+-- by 'keepRuns' from a run that has a packed form (it fails the gather otherwise), so one that does not unpack is a defect of this module and not a result of
+-- the store: nothing is checked again in one owner step.
+packedRunList ∷ PackedRuns → [GatherRun]
+packedRunList (PackedRuns palette kept) = concatMap column (reverse kept)
+  where
+    column (col, chunks) =
+      [ (col, lo, hi, body)
+      | chunk ← reverse chunks
+      , n ← [0 .. SBS.length chunk `div` 24 - 1]
+      , let (lo, hi, body) = fromMaybe (error "a gathered run does not unpack: it was packed by this module") (unpackRun chunk (24 * n))
+      ]
+    unpackRun chunk off =
+      let payload = wordAt chunk (off + 16)
+          kind = payload `shiftR` 56
+          low = payload .&. 0x00FFFFFFFFFFFFFF
+          !lo = fromIntegral (wordAt chunk off) ∷ Int64
+          !hi = fromIntegral (wordAt chunk (off + 8)) ∷ Int64
+       in (\ !body → (lo, hi, body)) <$> case kind of
+            0 → Just BodyAir
+            1 → BodyMask <$> either (const Nothing) Just (mkCornerMask (fromIntegral low))
+            2 → do
+              packed ← either (const Nothing) Just (mkPackedBits (fromIntegral low))
+              cell ← either (const Nothing) Just (unpackCell palette packed)
+              if cell == Air then Nothing else Just (BodyExact cell)
+            3 → Just BodySource
+            _ → Nothing
+    wordAt chunk off = foldl' (\acc i → (acc `shiftL` 8) .|. fromIntegral (SBS.index chunk (off + i))) (0 ∷ Word64) [0 .. 7]
+
+-- | How many runs there are, from the sizes of the chunks.
+packedRunCount ∷ PackedRuns → Int
+packedRunCount (PackedRuns _ kept) = sum [SBS.length chunk `div` 24 | (_, chunks) ← kept, chunk ← chunks]
+
+-- | A value of runs from a list of them, for a caller with no gather (a test, a fixture): 'Nothing' for a run that has no packed form.
+packedRunsOf ∷ Palette → [GatherRun] → Maybe PackedRuns
+packedRunsOf palette runs = PackedRuns palette <$> keepRuns palette runs []
+
+-- | A chunk holds at most this many runs of one column: 1,536 bytes ('gatheredChunkRuns', which the accounting of a gather's chunks is made from).
+chunkRuns ∷ Int
+chunkRuns = gatheredChunkRuns
+
+-- | Keep gathered runs beside those already kept: they are packed 24 bytes a run into chunks of at most 'chunkRuns' runs of one column. A column's newest
+-- chunk takes the next runs until it is full (a copy of at most one chunk), so a column of @n@ runs holds at most @ceiling (n / chunkRuns)@ chunks whatever
+-- size the batches are, and appending never copies what was kept before the newest chunk. A chunk is built from at most 'chunkRuns' runs at once (through a
+-- builder, whose buffer is the chunk's own size), so nothing but one chunk's bytes is in flight beside the batch the read decoded. 'Nothing' for a run that
+-- has no packed form.
+keepRuns ∷ Palette → [GatherRun] → [(Column, [ShortByteString])] → Maybe [(Column, [ShortByteString])]
+keepRuns palette runs kept = go runs kept
+  where
+    -- the batch is taken one column's run of it at a time, and each of those 'chunkRuns' runs at a time: a group's words are made, packed and dropped before the
+    -- next group's, and no list of the batch's words exists
+    go [] acc = Just acc
+    go rs@((col, _, _, _) : _) acc =
+      let (mine, others) = span (\(c, _, _, _) → c == col) rs
+       in appendColumn col [(lo, hi, body) | (_, lo, hi, body) ← mine] acc >>= go others
+    appendColumn col group acc = do
+      let (head', (kept', rest')) = case acc of
+            (c, chunk : chunks) : rest | c == col → (Just chunk, (chunks, rest))
+            (c, []) : rest | c == col → (Nothing, ([], rest))
+            _ → (Nothing, ([], acc))
+          room = maybe 0 (\chunk → chunkRuns - SBS.length chunk `div` 24) head'
+          (fillRuns, later) = splitAt room group
+      filled ← case head' of
+        Just chunk | not (null fillRuns) → (\packed → let !joined = chunk <> packed in joined) <$> packGroup fillRuns
+        Just chunk → Just chunk
+        Nothing → Just SBS.empty
+      -- the chunks of the rest are made one at a time, each forced before the next group is taken
+      opened ← packRest (if SBS.null filled then kept' else filled : kept') later
+      Just ((col, opened) : rest')
+    packRest !cs [] = Just cs
+    packRest !cs g = let (now, later) = splitAt chunkRuns g in packGroup now >>= \ !chunk → packRest (chunk : cs) later
+    packGroup g = do
+      triples ← traverse (\(lo, hi, body) → runWords palette lo hi body) g
+      let !chunk = packTriples triples
+      Just chunk
+
+-- | One run's three words: its lower and upper ends and its kind and payload.
+runWords ∷ Palette → Int64 → Int64 → RunBody → Maybe (Word64, Word64, Word64)
+runWords palette lo hi body = (\payload → (fromIntegral lo, fromIntegral hi, payload)) <$> payloadOf
+  where
+    payloadOf = case body of
+      BodyAir → Just 0
+      BodyMask mask → Just ((1 `shiftL` 56) .|. fromIntegral (cornerMaskValue mask))
+      BodyExact cell → case (cell, packCell palette cell) of
+        (Air, _) → Nothing
+        (_, Right packed) → Just ((2 `shiftL` 56) .|. fromIntegral (packedBits packed))
+        (_, Left _) → Nothing
+      BodySource → Just (3 `shiftL` 56)
+
+-- | The bytes of up to 'chunkRuns' runs, evaluated.
+packTriples ∷ [(Word64, Word64, Word64)] → ShortByteString
+packTriples triples = SBS.toShort (BL.toStrict (BB.toLazyByteString (foldMap (\(a, b, c) → BB.word64BE a <> BB.word64BE b <> BB.word64BE c) triples)))
+

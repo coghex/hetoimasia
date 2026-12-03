@@ -38,16 +38,19 @@ module Hetoimasia.Terrain.Query
   , cellAt
   , columnRuns
   , highestOccupied
+  , highestOccupiedOf
   ) where
 
+import Control.Applicative ((<|>))
+import Data.Int (Int64)
 import Hetoimasia.Terrain.Cell
-import Hetoimasia.Terrain.Changes (Changes)
+import Hetoimasia.Terrain.Changes (ChangeRun (..), Changes, Replacement (..), emptyChanges)
 import Hetoimasia.Terrain.Coordinate
-import Hetoimasia.Terrain.Internal.Cell (ZRange (..))
+import Hetoimasia.Terrain.Internal.Cell (ZRange (..), bottomLevel, topExclusive)
 import Hetoimasia.Terrain.Internal.Column
 import Hetoimasia.Terrain.Internal.Coordinate (AxisCoord (..))
 import Hetoimasia.Terrain.Internal.Source (Source)
-import Hetoimasia.Terrain.Shape (ShapeKey)
+import Hetoimasia.Terrain.Shape (ShapeKey, cornerMaskValue)
 
 -- | The caller's bounds on a range answer.
 data QueryLimits = QueryLimits
@@ -104,6 +107,40 @@ columnRuns limits source changes column range@(ZRange lo hi)
     -- runs pulls at most one more than the limit before it stops.
     bound = max 0 (limitReturnedRuns limits)
     runs = runsIn (columnView source changes column) lo hi
+
+-- | 'highestOccupied' of a column whose retained runs are given as a list instead of an overlay: checked ranges ('mkZRange'), ascending and disjoint (as a store holds them), each
+-- consumed once, holding the answer so far and nothing of the runs, so a reader that keeps its runs packed builds no map to ask this. Levels at or above
+-- @Just ceiling@ that no run covers are air (a caller that has already read them as holding nothing); 'Nothing' reads the source at every level, which is
+-- 'highestOccupied' of the overlay these runs make.
+highestOccupiedOf ∷ Source → Column → Maybe Int64 → [(ZRange, ChangeRun)] → Maybe Occupied
+highestOccupiedOf source column ceilingMay = go bottomLevel Nothing
+  where
+    ceiling' = maybe topExclusive (min topExclusive) ceilingMay
+    view = columnView source emptyChanges column
+    -- @from@ is the level above every run seen, @found@ the highest solid cell below it
+    go ∷ Int64 → Maybe (Int64, Cell) → [(ZRange, ChangeRun)] → Maybe Occupied
+    go !from !found [] = occupied (highestBetween view from ceiling' <|> found)
+    go !from !found ((ZRange lo hi, run) : rest) =
+      let start = max from lo
+          !gap = highestBetween view from (min start ceiling')
+          !inside = if hi > start then within start hi run else Nothing
+       in go (max from hi) (inside <|> gap <|> found) rest
+    within lo hi = \case
+      Tagged ReplaceAir → Nothing
+      Tagged (ReplaceMask mask)
+        | cornerMaskValue mask == 0 → Nothing
+        | otherwise → do
+            (level, under) ← highestBetween view lo hi
+            (material, _) ← cellOccupant under
+            Just (level, cornerCell material mask)
+      Exact exact → case exact of
+        Air → Nothing
+        CornerSolid _ mask | cornerMaskValue mask == 0 → Nothing
+        _ → Just (hi - 1, exact)
+    occupied found = do
+      (level, cell) ← found
+      (material, key) ← cellOccupant cell
+      Just (Occupied (AxisCoord level) material key)
 
 -- | The highest solid cell of a column, or 'Nothing' for an empty column.
 highestOccupied ∷ Source → Changes → Column → Maybe Occupied

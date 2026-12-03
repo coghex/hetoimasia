@@ -184,15 +184,14 @@ data EditBankError
     CacheBelowNeed !Integer !Integer
   deriving stock (Eq, Show)
 
--- | The pages one reader may pin and the replacement runs it may keep, as cache bytes: 112 decoded pages. A ranged read may
--- keep a run for each level of its range (runs of different tags alternate), so the credit holds the widest range the service
--- accepts (12,288 levels of 24-byte runs and the column's entry, 294,960 bytes: 'readerKeptPages', 69) beside the pages one
--- read step holds ('readStepPages': 43, two landings of a path and two neighbouring paths each, the root shared). The default
--- range of 8,192 levels keeps 196,656 bytes and leaves 283,600.
+-- | The pages one reader may pin and the runs it may keep, as cache bytes: 112 decoded pages. A read keeps its runs packed beside the pages one read step
+-- holds ('readStepPages': 43, two landings of a path and two neighbouring paths each, the root shared) and what the step has in flight, and the service
+-- holds its query limits to this credit at construction: the default range of 8,192 levels fits with room, and the largest accepted is 9,631 levels.
+-- 'readerKeptPages' (69) is the credit beside the step's pages. The B-tree nodes a reader call parses are not part of it.
 readerPinnedCacheBytes ∷ Word64
 readerPinnedCacheBytes = fromIntegral ((readerKeptPages + readStepPages) * windowPageBytes)
 
--- | The pages the runs of the widest range the service accepts take in a reader's credit (294,960 bytes, rounded up).
+-- | The pages of a reader's credit beside the ones a read step holds: what a read keeps and has in flight.
 readerKeptPages ∷ Int
 readerKeptPages = 69
 

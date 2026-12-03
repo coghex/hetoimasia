@@ -58,6 +58,8 @@ module Hetoimasia.Terrain.Internal.Discovery.Core
   , PlaceOutcome (..)
   , stageReplacement
   , stageReplacementTraced
+  , validRun
+  , touchingRunsJoin
   , NarrowOutcome (..)
   , stageNarrowing
   , stageNarrowingTraced
@@ -438,6 +440,15 @@ validRun lo hi (RunValue body origin) = case body of
   where
     single = isNothing origin || hi == lo + 1
 
+-- | Whether two runs of one column that touch (the first from @l1@, the second from @l2@) are one run that was never joined: two air runs that
+-- name one void (or, before any replacement, any two air runs, which every ordinary edit joins), or two runs of one value that name none. A run
+-- that names a node covers one level unless it is air, so two such runs are never joined. The flag is whether the header records a replacement.
+touchingRunsJoin ∷ Bool → Column → Int64 → RunValue → Int64 → RunValue → Bool
+touchingRunsJoin replaced col l1 r1 l2 r2 = case (runPiece col l1 r1, runPiece col l2 r2) of
+  (PieceAir a, PieceAir b) → not replaced || a == b
+  (PieceRun a, PieceRun b) → a == b && isNothing (rvOrigin a)
+  _ → False
+
 -- | The run of a column with the greatest lower end at or below a level: its
 -- two ends and what it does to its levels. Floor answers ignore staged writes:
 -- no operation stages a run before it has read every run it depends on.
@@ -499,7 +510,9 @@ findRoot start = go start (0 ∷ Int)
       | otherwise = do
           r ← getRec (KeyLink node)
           case r of
-            Nothing → (,) node <$> implicitRoot node
+            -- only the node asked for may be an implicit root: a child names a stored root, as 'retainedFromRecords' requires
+            Nothing | depth == 0 → (,) node <$> implicitRoot node
+            Nothing → corrupt (MalformedRecord (KeyLink node))
             Just (RecRoot root) → pure (node, root)
             Just (RecChild parent) → go parent (depth + 1)
             Just _ → corrupt (MalformedRecord (KeyLink node))
@@ -1834,10 +1847,7 @@ retainedFromRecords h entries = do
             (k : _) → Left (MalformedRecord k)
             [] → Right ()
     -- touching air runs are joined by every ordinary edit; only a replacement leaves two that name different voids
-    coalescible col l1 r1 l2 r2 = case (runPiece col l1 r1, runPiece col l2 r2) of
-      (PieceAir a, PieceAir b) → not (hReplaced h) || a == b
-      (PieceRun a, PieceRun b) → a == b && isNothing (rvOrigin a)
-      _ → False
+    coalescible = touchingRunsJoin (hReplaced h)
     chainOk m node = go node (0 ∷ Int)
       where
         go cur depth

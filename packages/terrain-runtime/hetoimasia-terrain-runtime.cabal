@@ -145,6 +145,7 @@ library backed
         Hetoimasia.Terrain.Runtime.Backed.Probe
         Hetoimasia.Terrain.Runtime.Backed.Query
         Hetoimasia.Terrain.Runtime.Backed.RegionCopy
+        Hetoimasia.Terrain.Runtime.Backed.Surface
         Hetoimasia.Terrain.Runtime.Backed.Regional
         Hetoimasia.Terrain.Runtime.Backed.Txn
         Hetoimasia.Terrain.Runtime.Backed.WriteProbe
@@ -261,6 +262,8 @@ test-suite terrain-runtime-tests
         Test.TerrainRuntime.Store.Readers
         Test.TerrainRuntime.Store.Reference
         Test.TerrainRuntime.Store.Replay
+        Test.TerrainRuntime.Store.Placement
+        Test.TerrainRuntime.ExactRegional
         Test.TerrainRuntime.Store.Tagged
         Test.TerrainRuntime.Store.Scenes
         Test.TerrainRuntime.Store.Trees

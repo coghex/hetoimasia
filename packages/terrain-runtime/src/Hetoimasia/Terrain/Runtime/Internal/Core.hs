@@ -38,6 +38,7 @@ module Hetoimasia.Terrain.Runtime.Internal.Core
   , admitting
   , admit
   , readAnswer
+  , surfaceAnswer
   , demandFor
   , commandRanges
   , resultRecordBytes
@@ -45,7 +46,6 @@ module Hetoimasia.Terrain.Runtime.Internal.Core
   , keepCap
   , rangeKeep
   , extentLevels
-  , surfaceKnown
   , pendingEdits
   , isEdit
   , EditEffect (..)
@@ -127,7 +127,7 @@ import qualified Data.Text as Text
 import Data.Word (Word64)
 import Hetoimasia.Foundation.Failure (catchSTMRestarting)
 import Hetoimasia.Terrain.Cell
-import Hetoimasia.Terrain.Changes (Changes, Replacement (..), changeColumnBytes, emptyChanges, narrowedCell, replacementRunBytes, replacementRunsMeetingLevels)
+import Hetoimasia.Terrain.Changes (Changes, changeColumnBytes, emptyChanges, narrowedCell, replacementRunBytes, replacementRunsMeetingLevels)
 import Hetoimasia.Terrain.Shape (CornerMask)
 import Hetoimasia.Terrain.Coordinate
 import qualified Hetoimasia.Terrain.Connectivity as C
@@ -145,7 +145,7 @@ import Hetoimasia.Terrain.Resident (ResidentStats (..), columnIndexBytes, discar
 import Hetoimasia.Terrain.Segment (maxSegmentPayloadBytes)
 import Hetoimasia.Terrain.Runtime.Internal.Types
 import Hetoimasia.Terrain.Runtime.Backed.Fault (StorageFault)
-import Hetoimasia.Terrain.Runtime.Backed.Gather (GatherRun)
+import Hetoimasia.Terrain.Runtime.Backed.Surface (surfaceProbe)
 import Hetoimasia.Terrain.Runtime.Backed.RegionCopy (regionReservation)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Model (Condition (..), GrowthDecision (..), conditions, proposeGrowth)
 import Hetoimasia.Terrain.Runtime.Store.Internal.State (StoreConfig)
@@ -374,12 +374,7 @@ demandFor ∷ Source → Changes → Cmd → Either String [RegionDemand]
 demandFor source changes cmd = case cmd of
   CCell tile → Right [tileDemand tile]
   CColumn column range → columnDemands column range
-  CSurface column →
-    let top = Q.highestOccupied source changes column
-        level = maybe 0 (toInteger . axisValue . Q.occupiedLevel) top
-     in do
-          tile <- either (Left . show) Right (tileCoord (toInteger (axisValue (columnX column))) (toInteger (axisValue (columnY column))) level)
-          Right [tileDemand tile]
+  CSurface column → demandAt column (Q.highestOccupied source changes column)
   CRemove tile _ → Right [tileDemand tile]
   CNarrow tile _ _ _ → Right [tileDemand tile]
   CKnowledge tile → Right [tileDemand tile]
@@ -393,17 +388,11 @@ demandFor source changes cmd = case cmd of
 -- 'limitRangeLevels' levels, first the 'surfaceWindowLevels' below the source's top, then, while the
 -- levels read hold no occupied cell, the window below the last one (see 'stageFromRuns'); nothing for a
 -- column whose source is empty. The others read no column.
-commandRanges ∷ Q.QueryLimits → Source → Maybe (Int64, Int64) → Cmd → [(Column, Int64, Int64)]
-commandRanges limits source surfaceWindow = \case
+commandRanges ∷ Maybe (Int64, Int64) → Cmd → [(Column, Int64, Int64)]
+commandRanges surfaceWindow = \case
   CCell (TileCoord x y z) → [(Column x y, axisValue z, axisValue z + 1)]
   CColumn column range → [(column, fromInteger (zRangeLo range), fromInteger (zRangeHi range))]
-  CSurface column → case Q.highestOccupied source emptyChanges column of
-    Nothing → []
-    Just top →
-      let t = axisValue (Q.occupiedLevel top)
-          first = min surfaceWindowLevels (max 1 (fromIntegral (Q.limitRangeLevels limits)))
-          (lo, hi) = fromMaybe (t + 1 - first, t + 1) surfaceWindow
-       in [(column, lo, hi)]
+  CSurface column → [(column, lo, hi)] where (lo, hi) = fromMaybe surfaceProbe surfaceWindow
   CRemove (TileCoord x y z) _ → [(Column x y, axisValue z - 1, axisValue z + 2)]
   CNarrow (TileCoord x y z) _ _ _ → [(Column x y, axisValue z - 1, axisValue z + 2)]
   CKnowledge _ → []
@@ -427,7 +416,8 @@ keepCap ranges = \case
   CRemove {} → held
   CNarrow {} → held
   CColumn {} → held
-  CSurface {} → held
+  -- a surface read also keeps the nearest run below its window: one more
+  CSurface {} → held + length ranges
   _ → maxBound
   where
     held = sum [rangeKeep lo hi | (_, lo, hi) ← ranges]
@@ -442,16 +432,6 @@ rangeKeep lo hi = fromIntegral (replacementRunsMeetingLevels (hi - lo))
 -- reads of every column it touches.
 extentLevels ∷ Integral a ⇒ Config → a
 extentLevels config = let (_, _, z) = R.limitExtent (configLimits config) in fromIntegral z
-
--- | What a surface's read knows of its column: the runs its window @[lo, hi)@ read, and, above the
--- window up to the source's top, that no cell is occupied (every window above it was read and held
--- none). That stays true at any later revision: a source never changes and a change only removes. The
--- levels above are given as one removed interval, so the highest occupied cell of the result is the
--- surface's answer when it lies in the window.
-surfaceKnown ∷ Source → Column → Int64 → [GatherRun] → [GatherRun]
-surfaceKnown source column hi runs = case Q.highestOccupied source emptyChanges column of
-  Just top | t ← axisValue (Q.occupiedLevel top) + 1, hi < t → (column, hi, t, ReplaceAir) : runs
-  _ → runs
 
 -- | The first window a surface reads, down from its source's top: one region's height.
 surfaceWindowLevels ∷ Int64
@@ -468,10 +448,20 @@ readAnswer config aid rev source changes cmd = case cmd of
     Right runs → do
       demands <- either (Left . SourceFailure . Text.pack) Right (columnDemands column range)
       Right (AColumn (ColumnAnswer aid rev runs), demands)
-  CSurface column → do
-    demands <- either (Left . SourceFailure . Text.pack) Right (demandFor source changes cmd)
-    Right (ASurface (SurfaceAnswer aid rev (Q.highestOccupied source changes column)), demands)
+  CSurface column → surfaceAnswer aid rev column (Q.highestOccupied source changes column)
   _ → Left (HostFailure "not a read")
+
+-- | A surface's answer from the highest solid cell its read found, with the demand it needs resident ('demandAt').
+surfaceAnswer ∷ ArenaId → Revision → Column → Maybe Q.Occupied → Either Failure (Answer, [RegionDemand])
+surfaceAnswer aid rev column found = do
+  demands <- either (Left . SourceFailure . Text.pack) Right (demandAt column found)
+  Right (ASurface (SurfaceAnswer aid rev found), demands)
+
+-- | The demand of a surface: the cell holding the column's highest solid cell (level 0 for a column with none).
+demandAt ∷ Column → Maybe Q.Occupied → Either String [RegionDemand]
+demandAt column found = do
+  tile <- either (Left . show) Right (tileCoord (toInteger (axisValue (columnX column))) (toInteger (axisValue (columnY column))) (maybe 0 (toInteger . axisValue . Q.occupiedLevel) found))
+  Right [tileDemand tile]
 
 -- | Where an admitted command goes in the request table.
 data Insertion = Insertion

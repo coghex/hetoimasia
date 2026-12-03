@@ -21,7 +21,7 @@ import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Word (Word64)
 import Hetoimasia.Terrain.Cell (Column (..))
-import Hetoimasia.Terrain.Changes (ChangeLimits (..), Replacement (..), changesFromReplacements)
+import Hetoimasia.Terrain.Changes (ChangeLimits (..), ChangeRun (..), Replacement (..), changesFromRuns)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), axisValue)
 import qualified Hetoimasia.Terrain.Discovery as D
 import qualified Hetoimasia.Terrain.Query as Q
@@ -477,7 +477,7 @@ convertibilitySpec =
           replacements = [run | r ← held', PartReady runs ← [regionTerrain snapshot r], run ← runs]
           summaries = Map.fromList [(r, summaryOf rk) | r ← held', PartReady rk ← [regionKnowledge snapshot r]]
       readiness `shouldBe` [(r, True) | r ← sort regions]
-      case changesFromReplacements (ChangeLimits maxBound) replacements of
+      case changesFromRuns (ChangeLimits maxBound) replacements of
         Left failure → expectationFailure (show failure)
         Right changes →
           take 10
@@ -546,7 +546,7 @@ compressionSpec = describe "compression" $ do
       -- runs and everyone else's one) and the column map (268 bytes: 304)
       regionSnapshotFootprint snapshot `shouldBe` 128 + 200 + 40 + 304
       regionSnapshotFootprint snapshot - regionSnapshotFootprint (regionBorrowSnapshot pristine) `shouldBe` 272
-      regionTerrain snapshot below `shouldBe` PartReady [(column 88 88, range (-16) (-15), ReplaceAir)]
+      regionTerrain snapshot below `shouldBe` PartReady [(column 88 88, range (-16) (-15), Tagged ReplaceAir)]
       fmap (length . D.regionKnowledgeClasses) (regionKnowledge snapshot below) `shouldBe` PartReady 2
       -- the removed column and its four side neighbours are classes of their own (three pieces, seven
       -- evaluations each), every other column one class of three
@@ -1000,7 +1000,7 @@ retentionSpec = describe "what a regional build retains" $ do
       rows ← forM [("one region" ∷ String, one), ("sixteen regions", many), ("a worn region", worst)] $ \(label, borrow) → do
         -- the evaluated value as delivered, walked whole but for the incarnation's shared source
         snapshot ← evaluate (regionBorrowSnapshot borrow)
-        retained ← retainedBy ["Source"] [] snapshot
+        retained ← retainedBy ["Source", "Palette"] [] snapshot
         pure (label, retThunks retained, fromIntegral (retBytes retained), regionSnapshotFootprint snapshot, regionSnapshotReservation (length (regionSnapshotRegions snapshot)))
       -- (label, thunks, bytes retained, footprint, reservation)
       rows `shouldSatisfy` all (\(_, thunks, measured, charged, reserved) → thunks == 0 && measured <= charged && charged <= reserved)
@@ -1023,7 +1023,7 @@ retentionSpec = describe "what a regional build retains" $ do
         -- coordinates)
         n ← atomicModifyIORef' waits (\w → (w + 1, w))
         when (n `mod` 40 == 0) $ do
-          r ← retainedBy ["Env", "CellKnowledge", "Span", "Own", "Node", "Column", "I64#", "I#"] ["VPage"] now
+          r ← retainedBy ["Env", "CellKnowledge", "Span", "Own", "Node", "Column", "I64#", "I#", "Palette", "SBS", "TerrainPacked"] ["VPage"] now
           modifyIORef' counts (Map.findWithDefault 0 "VPage" (retConstructors r) :)
       _ ← pure (endBuild pinned b')
       copied ← either fail pure done

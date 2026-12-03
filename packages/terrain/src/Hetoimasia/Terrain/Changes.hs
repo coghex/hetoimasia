@@ -51,6 +51,7 @@
 module Hetoimasia.Terrain.Changes
   ( Changes
   , Replacement (..)
+  , ChangeRun (..)
   , emptyChanges
   , removedIntervals
   , removedColumns
@@ -66,6 +67,11 @@ module Hetoimasia.Terrain.Changes
   , runsMeetingLevels
   , replacementRunBytes
   , replacementRunsMeetingLevels
+  , addChangeRuns
+  , gatheredChunkRuns
+  , gatheredOverheadBytes
+  , gatheredStepBytes
+  , gatheredFoldBytes
 
     -- * Removal
   , ChangeLimits (..)
@@ -91,6 +97,7 @@ module Hetoimasia.Terrain.Changes
   , mergeChanges
   , changesFromIntervals
   , changesFromReplacements
+  , changesFromRuns
   ) where
 
 import Control.Monad (guard)
@@ -179,6 +186,33 @@ replacementRunsMeetingLevels = max 0
 -- map header and a pointer.
 changeColumnBytes ∷ Int
 changeColumnBytes = 48
+
+-- | The runs of one chunk of a gather's packed runs: a gather keeps the runs it reads as 'replacementRunBytes' each, in chunks of at most this many runs of
+-- one column (1,536 bytes), so a column of @n@ runs is held in at most @ceiling (n / 64)@ chunks.
+gatheredChunkRuns ∷ Int
+gatheredChunkRuns = 64
+
+-- | What one step of a gather holds in flight beside what it keeps (one rule, for a read's pin credit and a load's). A step folds its records one at a time,
+-- so it holds: the read's entries still encoded, at most 257 of them (256 and the one past the last that is checked against it) as list cells and pairs of byte strings (128 bytes each: 32,896); the one record
+-- decoded at a time, with the widest origin it can name (1,024); one group of at most 'gatheredChunkRuns' runs waiting to be packed or added to an overlay
+-- (96 bytes each: 6,144), the same runs as triples while they are packed (104 bytes each: 6,656), and the builder's buffer (4,096) with the chunk's bytes
+-- strict, short and appended (3 × 1,536): 55,424 bytes, kept at 57,344. It is live from the step's read to its end and held by nothing after. An
+-- accounting figure, not a heap measurement.
+gatheredStepBytes ∷ Integral a ⇒ a
+gatheredStepBytes = 57344
+
+-- | What a consumer of delivered runs holds beside them while it folds over them: one decoded run (a list cell, a four-tuple and two boxed ends, 96 bytes)
+-- and the one air run a surface read adds above its window (32). An accounting figure, not a heap measurement.
+gatheredFoldBytes ∷ Integral a ⇒ a
+gatheredFoldBytes = 128
+
+-- | What a gather that keeps its runs packed holds beyond the 'replacementRunBytes' of each run and the 'changeColumnBytes' of each column it keeps: each
+-- chunk, its cell in the column's list and its array's header (48 bytes), at most @ceiling (runs / 'gatheredChunkRuns')@ of them and one more for each column,
+-- and the step in flight ('gatheredStepBytes'). An accounting figure, not a heap measurement.
+gatheredOverheadBytes ∷ Integral a ⇒ a → a → a
+gatheredOverheadBytes runs columns = (ceilDiv (max 0 runs) (fromIntegral gatheredChunkRuns) + max 0 columns) * 48 + gatheredStepBytes
+  where
+    ceilDiv a d = (a + d - 1) `div` d
 
 -- | The conservative accounted size of the retained changes: each column's
 -- entry, each air run at 'changeIntervalBytes' and each mask or exact run at
@@ -298,7 +332,7 @@ narrowCell limits source (TileCoord x y z) expected target changes = case narrow
 -- | The rewrite of a removal or a narrowing: a level that an exact run holds
 -- follows the retention rule ('retainFinal'); any other level takes the air tag
 -- or the mask tag of its final cell, as it always has.
-retainEdit ∷ Cell → Cell → Maybe Retained → Rewrite
+retainEdit ∷ Cell → Cell → Maybe ChangeRun → Rewrite
 retainEdit source final (Just (Exact _)) = retainFinal source final
 retainEdit _ final _ = case final of
   CornerSolid _ mask → Set (Tagged (ReplaceMask mask))
@@ -436,6 +470,29 @@ changesFromReplacements limits runs
     -- a mask of zero limits every corner away: it is air
     canonical (ReplaceMask m) | cornerMaskValue m == 0 = ReplaceAir
     canonical tag = tag
+
+-- | Canonical changes from retained runs of every kind, tagged or exact, as a reload of a store's runs hands them
+-- back: a later run replaces what an earlier one set at the same levels, touching runs of one value coalesce
+-- whatever the order, and a mask of zero is air. A result with more runs than the limit is refused. No cell of a
+-- run is visited. 'changesFromReplacements' is this function over tagged runs alone.
+changesFromRuns ∷ ChangeLimits → [(Column, ZRange, ChangeRun)] → Either ChangeError Changes
+changesFromRuns limits runs
+  | changeRuns changes > limitRemovedIntervals limits =
+      Left (TooManyRemovedIntervals (limitRemovedIntervals limits))
+  | otherwise = Right changes
+  where
+    changes = addChangeRuns emptyChanges runs
+
+-- | The overlay with these runs added to it, in order, as 'changesFromRuns' adds them to an empty one: a caller that reads its runs a batch at a time adds
+-- each batch as it arrives and keeps no list of the runs. A mask of zero limits every corner away, and an exact cell with none is no solid: both are air, as an
+-- edit retains them.
+addChangeRuns ∷ Changes → [(Column, ZRange, ChangeRun)] → Changes
+addChangeRuns = foldl' (\acc (column, ZRange lo hi, run) → assignRange column lo hi (const (Set (canonical run))) acc)
+  where
+    canonical (Tagged (ReplaceMask m)) | cornerMaskValue m == 0 = Tagged ReplaceAir
+    canonical (Exact Air) = Tagged ReplaceAir
+    canonical (Exact (CornerSolid _ m)) | cornerMaskValue m == 0 = Tagged ReplaceAir
+    canonical run = run
 
 -- | Why two overlays were not merged.
 data MergeError

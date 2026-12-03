@@ -20,12 +20,13 @@ import Control.Exception (evaluate)
 import Data.Int (Int64)
 import System.Timeout (timeout)
 import Data.Word (Word64, Word8)
-import Hetoimasia.Terrain.Cell (Cell (..))
-import Hetoimasia.Terrain.Changes (Replacement (..))
-import Hetoimasia.Terrain.Discovery (Authority (..), Fetch (..), Header (..), Node (..), ReadSet (..), Record (..), RecordKey (..), Root (..), RunBody (..), RunValue (..), plainRun, Provider (..))
-import Hetoimasia.Terrain.Shape (mkCornerMask)
+import Data.Bits (shiftR)
+import Hetoimasia.Terrain.Cell (Cell (..), mkMaterialId)
+import Hetoimasia.Terrain.Discovery (Authority (..), Header (..), Node (..), ReadSet (..), Record (..), RecordKey (..), Root (..), RunBody (..), RunValue (..))
+import Hetoimasia.Terrain.Shape (mkCornerMask, mkShapeId)
 import Hetoimasia.Terrain.Connectivity (Axis (..), mkComponentKey)
 import Hetoimasia.Terrain.Coordinate (axisFromInteger)
+import Hetoimasia.Terrain.Palette (emptyPalette, internMaterial, packCell, packedBits)
 import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Crc32c (crc32c)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format
@@ -33,7 +34,7 @@ import Hetoimasia.Terrain.Runtime.Store.Internal.Page
 import Hetoimasia.Terrain.Runtime.Store.Internal.Model
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan
 import Hetoimasia.Terrain.Runtime.Store.Internal.State
-import Hetoimasia.Terrain.Runtime.Store.Internal.Records (decodeKey, decodeValue, encodeKey, encodeValue, levelMaxExclusive, levelMin, storableKey, storableRecord)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Records (decodeKey, decodeValue, encodeKey, encodeValue, levelMaxExclusive, levelMin, storableRecord)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Tree
 import Test.Hspec
 import Test.TerrainRuntime.Store.Harness
@@ -58,7 +59,7 @@ buildPage arena source no kind tree level count payload =
       header =
         BS.concat
           [ BC.pack "HTRP"
-          , le16' 2
+          , le16' 3
           , BS.pack [kind, tree]
           , le64' arena
           , le64' source
@@ -122,7 +123,7 @@ spec = describe "the private page codec against independent bytes" $ do
       BS.length runPage `shouldBe` 4096
       -- header fields at their documented offsets
       BS.take 4 runPage `shouldBe` BC.pack "HTRP"
-      getLe16' runPage 4 `shouldBe` 2
+      getLe16' runPage 4 `shouldBe` 3
       (BS.index runPage 6, BS.index runPage 7, BS.index runPage 32) `shouldBe` (1, 0, 0)
       (getLe64' runPage 8, getLe64' runPage 16, getLe64' runPage 24) `shouldBe` (1, 7, 0)
       (getLe16' runPage 34, getLe16' runPage 36) `shouldBe` (1, 40 + 2 + 24 + 9)
@@ -145,7 +146,7 @@ spec = describe "the private page codec against independent bytes" $ do
           d = deltaFor (hStore h0) True False 1 ws
       Right (Planned plan) ← pure (fillPlan h0 d Ordinary)
       let srcBytes = BS.concat [BS.singleton 0, bias 1, bias 2, bias 3, BS.pack [1], bias (-7), BS.replicate 9 0, BS.pack [1], bias 10]
-          runNode = BS.concat [BS.singleton 1, bias 3, bias (-4), bias 5]
+          runNode = BS.concat [BS.singleton 1, bias 3, bias (-4), bias 5, BS.replicate 27 0]
           linkLeaf = leafPayload (sort [(srcBytes, BS.concat [BS.singleton 0, be64' 5, BS.singleton 1]), (runNode, BS.cons 1 srcBytes)])
           todoLeaf = leafPayload [(be64' 77, BS.concat [bias 1, bias 2, bias 3, BS.singleton 4])]
           expected =
@@ -166,14 +167,14 @@ spec = describe "the private page codec against independent bytes" $ do
         map snd (sort [(encodeKey k, k) | k ← ks]) `shouldBe` sort ks
   describe "boundary-sized valid encodings" $ do
     it "fills a page to exactly its payload and refuses one byte more" $ do
-      let entry k = (BS.concat [BS.singleton 1, bias 0, bias 0, bias (fromIntegral k)], BS.concat [BS.singleton 0, be64' 1, BS.singleton 0])
+      let entry k = (BS.concat [BS.singleton 1, bias 0, bias 0, bias (fromIntegral k), BS.replicate 27 0], BS.concat [BS.singleton 0, be64' 1, BS.singleton 0])
           mk n = [entry (i ∷ Int) | i ← [1 .. n]]
           fits n = encodePage ident0 (Page TreeLinks 0 (PageNo 0) (Leaf (mk n)))
-          perEntry = 2 + 25 + 10
-      -- 108 entries of 37 bytes take 3,996 of the 4,052 payload bytes; one longer entry fills the rest
+          perEntry = 2 + 52 + 10
+      -- 62 entries of 64 bytes take 3,968 of the 4,052 payload bytes; one longer entry fills the rest
       let n = 4052 `div` perEntry - 1
       either (const False) (const True) (fits n) `shouldBe` True
-      let full = mk n ++ [(BS.concat [BS.singleton 1, bias 0, bias 0, bias 99999], BS.replicate (4052 - n * perEntry - 2 - 25) 0xAB)]
+      let full = mk n ++ [(BS.concat [BS.singleton 1, bias 0, bias 0, bias 99999, BS.replicate 27 0], BS.replicate (4052 - n * perEntry - 2 - 52) 0xAB)]
       bodyBytes (Leaf full) `shouldBe` 4052
       either (const False) (const True) (encodePage ident0 (Page TreeLinks 0 (PageNo 0) (Leaf (sortOn' full)))) `shouldBe` True
       encodePage ident0 (Page TreeLinks 0 (PageNo 0) (Leaf (full ++ [(BS.pack [9], BS.empty)]))) `shouldBe` Left (EntryTooLarge 4055)
@@ -204,8 +205,8 @@ spec = describe "the private page codec against independent bytes" $ do
       let check ∷ String → ByteString → PageError → Expectation
           check name bs e = (name, decode (reseal bs)) `shouldBe` (name, Left e)
       check "magic" (mutate 0 (+ 1) runPage) BadMagic
-      -- version 2 replaces version 1 for every page: the old version and an unknown one are refused, with no reader of either
-      forM_ [0, 1, 3, 65535] $ \v → check ("version " <> show v) (setBytes 4 (le16' v) runPage) (UnsupportedVersion v)
+      -- version 3 replaces version 2 for every page: the old version and an unknown one are refused, with no reader of either
+      forM_ [0, 1, 2, 4, 65535] $ \v → check ("version " <> show v) (setBytes 4 (le16' v) runPage) (UnsupportedVersion v)
       check "kind" (mutate 6 (const 9) runPage) (UnsupportedKind 9)
       check "kind zero" (mutate 6 (const 0) runPage) (UnsupportedKind 0)
       check "tree" (mutate 7 (const 9) runPage) (UnsupportedTree 9)
@@ -241,7 +242,8 @@ spec = describe "the private page codec against independent bytes" $ do
       let k2 = BS.concat [bias 0, bias 0, bias 20]
       dec (leaf 0 [(k2, airV 25), (key, val)]) `shouldBe` Left KeyOrder
       dec (leaf 0 [(key, val), (key, val)]) `shouldBe` Left KeyOrder
-      dec (leaf 0 [(key, airV 20), (k2, airV 25)]) `shouldBe` Left KeyOrder
+      -- touching air runs are legal on the page (two voids after a replacement); the reader checks them against the header
+      either (const False) (const True) (dec (leaf 0 [(key, airV 20), (k2, airV 25)])) `shouldBe` True
       either (const False) (const True) (dec (leaf 0 [(key, airV 19), (k2, airV 25)])) `shouldBe` True
       -- links
       let src = BS.concat [BS.singleton 0, bias 1, bias 2, bias 3, BS.replicate 27 0]
@@ -372,7 +374,7 @@ spec = describe "the private page codec against independent bytes" $ do
           sepL = runKeyBytes 1000
           sepR = runKeyBytes 5000
           -- a runs parent whose child is a leaf of the links tree
-          linksLeaf = buildPage 1 7 6 1 1 0 1 (leafPayload [(BS.concat [BS.singleton 1, bias 0, bias 0, bias 1000], BS.concat [BS.singleton 0, be64' 1, BS.singleton 0])])
+          linksLeaf = buildPage 1 7 6 1 1 0 1 (leafPayload [(BS.concat [BS.singleton 1, bias 0, bias 0, bias 1000, BS.replicate 27 0], BS.concat [BS.singleton 0, be64' 1, BS.singleton 0])])
           wOther = add (add (uncheckedWindow ident0 0) 5 (inner 5 [(sepL, (6, linksLeaf))])) 6 linksLeaf
       case runM (lookupKey TreeRuns (Just (Disk (PageNo 5))) sepL) (newEdit 0 wOther) of
         Left (Bad KindMismatch (PageNo 6)) → pure ()
@@ -497,10 +499,10 @@ spec = describe "the private page codec against independent bytes" $ do
       forM_ bad $ \lo → do
         decodeKey TreeLinks (encodeKey (KeyLink (RunNode col lo))) `shouldBe` Nothing
         decodeKey TreeRuns (encodeKey (runKey 3 (-4) (toInteger lo))) `shouldBe` Nothing
-        decodeValue (KeyLink srcNodeWith) (encodeValue (RecChild (RunNode col lo))) `shouldBe` Nothing
+        decodeValue emptyPalette (KeyLink srcNodeWith) (encodeValue emptyPalette (RecChild (RunNode col lo))) `shouldBe` Nothing
       forM_ good $ \lo → do
         decodeKey TreeLinks (encodeKey (KeyLink (RunNode col lo))) `shouldBe` Just (KeyLink (RunNode col lo))
-        decodeValue (KeyLink srcNodeWith) (encodeValue (RecChild (RunNode col lo))) `shouldBe` Just (RecChild (RunNode col lo))
+        decodeValue emptyPalette (KeyLink srcNodeWith) (encodeValue emptyPalette (RecChild (RunNode col lo))) `shouldBe` Just (RecChild (RunNode col lo))
       levelMin `shouldBe` negate (2 ^ (62 ∷ Int))
       levelMaxExclusive `shouldBe` 2 ^ (62 ∷ Int)
 
@@ -539,20 +541,16 @@ spec = describe "the private page codec against independent bytes" $ do
             <> [todoRec x y z d | (x, y, z) ← [(0, 0, 0), (-5, 7, 300)], d ← [0, 1, 255]]
         keys = [runKey 0 0 1, runKey 3 (-4) 0] <> map KeyLink nodes <> [KeyTodo 0, KeyTodo maxBound]
     it "encodes every constructor, at its edges, to at least one byte, and the empty value decodes under no key" $ do
-      forM_ records $ \r → (r, BS.null (encodeValue r)) `shouldBe` (r, False)
-      forM_ keys $ \k → decodeValue k BS.empty `shouldBe` Nothing
-    it "returns a present and an absent answer through the window as they went in (records, and the 17-byte floor answer of either tag)" $ do
+      forM_ records $ \r → (r, BS.null (encodeValue emptyPalette r)) `shouldBe` (r, False)
+      forM_ keys $ \k → decodeValue emptyPalette k BS.empty `shouldBe` Nothing
+    it "returns a present and an absent record through the window as it went in" $ do
       let recKey = KeyLink (srcNode 1 1 1)
-          floors = [((col, 0), Just (minBound, maxBound, ReplaceAir)), ((col, 1), Just (0, 0, ReplaceAir)), ((col, 2), Nothing), ((col, 4), Just (-3, 8, ReplaceMask (mask 1))), ((col, 5), Just (2, 3, ReplaceMask (mask 15)))]
-          answered = [(q, fmap (\(lo, hi, tag) → (lo, hi, plainRun tag)) a) | (q, a) ← floors]
           w = windowCheckpoint (factsOf (Fingerprint ident0 1 [] []) [] (ReadSet [(recKey, Just r) | r ← [childRec (srcNode 2 2 2)]] [])) (emptyWindow ident0 1)
-          wAbsent = windowCheckpoint (factsOf (Fingerprint ident0 1 [] []) [] (ReadSet [(recKey, Nothing)] answered)) (emptyWindow ident0 1)
+          wAbsent = windowCheckpoint (factsOf (Fingerprint ident0 1 [] []) [] (ReadSet [(recKey, Nothing)] [])) (emptyWindow ident0 1)
       windowReadRecord recKey w `shouldBe` Just (Just (childRec (srcNode 2 2 2)))
       windowReadRecord recKey wAbsent `shouldBe` Just Nothing
       windowReadRecord (KeyLink (srcNode 9 9 9)) w `shouldBe` Nothing
-      forM_ floors $ \(q, a) → windowReadFloor q wAbsent `shouldBe` Just a
-      windowReadFloor (col, 3) wAbsent `shouldBe` Nothing
-  describe "the tagged runs and the narrowed cell's void of version 2" $ do
+  describe "the tagged runs and the narrowed cell's void of the first formats" $ do
     let col = columnAt 3 (-4)
         mask n = either (error . show) id (mkCornerMask n)
         key = BS.concat [bias 0, bias 0, bias 5]
@@ -562,14 +560,14 @@ spec = describe "the private page codec against independent bytes" $ do
     it "writes a mask run in the documented bytes (upper end, the tag 1, the mask) and reads every mask back" $ do
       forM_ [1 .. 15] $ \m →
         forM_ [7, 2 ^ (62 ∷ Int)] $ \hi → do
-          encodeValue (RecMaskRun hi (mask m)) `shouldBe` BS.append (bias (toInteger hi)) (BS.pack [1, fromIntegral m])
-          decodeValue (runKey 3 (-4) 0) (encodeValue (RecMaskRun hi (mask m))) `shouldBe` Just (RecMaskRun hi (mask m))
-      encodeValue (RecRun 7) `shouldBe` airV 7
+          encodeValue emptyPalette (RecMaskRun hi (mask m)) `shouldBe` BS.append (bias (toInteger hi)) (BS.pack [1, fromIntegral m])
+          decodeValue emptyPalette (runKey 3 (-4) 0) (encodeValue emptyPalette (RecMaskRun hi (mask m))) `shouldBe` Just (RecMaskRun hi (mask m))
+      encodeValue emptyPalette (RecRun 7) `shouldBe` airV 7
     it "round-trips the void of a narrowed cell, as a key and as a child, in the documented bytes" $ do
-      encodeKey (KeyLink (CellNode col 5)) `shouldBe` BS.concat [BS.singleton 2, bias 3, bias (-4), bias 5]
+      encodeKey (KeyLink (CellNode col 5)) `shouldBe` BS.concat [BS.singleton 2, bias 3, bias (-4), bias 5, BS.replicate 27 0]
       decodeKey TreeLinks (encodeKey (KeyLink (CellNode col 5))) `shouldBe` Just (KeyLink (CellNode col 5))
-      decodeValue (KeyLink (RunNode col 0)) (encodeValue (RecChild (CellNode col 0))) `shouldBe` Just (RecChild (CellNode col 0))
-      decodeValue (KeyLink (CellNode col 0)) (encodeValue (RecChild (CellNode col 0))) `shouldBe` Nothing
+      decodeValue emptyPalette (KeyLink (RunNode col 0)) (encodeValue emptyPalette (RecChild (CellNode col 0))) `shouldBe` Just (RecChild (CellNode col 0))
+      decodeValue emptyPalette (KeyLink (CellNode col 0)) (encodeValue emptyPalette (RecChild (CellNode col 0))) `shouldBe` Nothing
     it "refuses a malformed payload: a zero or out-of-range mask, an unknown tag, a missing or surplus byte" $ do
       let bad v = dec 0 [(key, v)] `shouldBe` Left MalformedValue
       bad (maskV 9 0)
@@ -582,12 +580,12 @@ spec = describe "the private page codec against independent bytes" $ do
       bad (BS.append (maskV 9 3) (BS.pack [0]))
       bad (maskV 5 3)
       bad (maskV (2 ^ (62 ∷ Int) + 1) 3)
-    it "accepts touching runs of different payloads and refuses touching runs of the same one, whichever tag" $ do
+    it "accepts touching runs of different payloads and refuses touching masks of the same one" $ do
       accepted (dec 0 [(key, airV 20), (k2, maskV 25 5)]) `shouldBe` True
       accepted (dec 0 [(key, maskV 20 5), (k2, airV 25)]) `shouldBe` True
       accepted (dec 0 [(key, maskV 20 5), (k2, maskV 25 6)]) `shouldBe` True
       dec 0 [(key, maskV 20 5), (k2, maskV 25 5)] `shouldBe` Left KeyOrder
-      dec 0 [(key, airV 20), (k2, airV 25)] `shouldBe` Left KeyOrder
+      accepted (dec 0 [(key, airV 20), (k2, airV 25)]) `shouldBe` True
       -- a gap between equal payloads is legal, and an overlap is refused whatever the payloads
       accepted (dec 0 [(key, maskV 19 5), (k2, maskV 25 5)]) `shouldBe` True
       dec 0 [(key, maskV 21 5), (k2, maskV 25 6)] `shouldBe` Left KeyOrder
@@ -638,66 +636,125 @@ spec = describe "the private page codec against independent bytes" $ do
       is' (Stale (StaleWindow 3 0)) (planDelta cfg ident0 roots0 (uncheckedWindow ident0 3) Ordinary (Delta (hAuthority hdr0) hdr0 True False 1 w))
       _ ← pure (Map.empty ∷ Map.Map Int Int)
       pure ()
-  describe "what only a replacement makes" $ do
-    it "is refused with a typed result: a header that records one, an exact or origin-bearing run and a void born by one" $ do
+  describe "exact runs and the voids a replacement names (version 3)" $ do
+    let col = columnAt 3 (-4)
+        material n = either (error . show) id (mkMaterialId n)
+        pal = either (error . show) snd (internMaterial (material "slab") . snd =<< internMaterial (material "stone") emptyPalette)
+        side n = either (error . show) id (mkShapeId n)
+        mask n = either (error . show) id (mkCornerMask n)
+        stoneSide = Solid (material "stone") (side 3)
+        slabCorner = CornerSolid (material "slab") (mask 9)
+        born = BornNode (Revision 3) (tileAt 1 2 3)
+        srcFull = srcNodeWith
+        origins = [Nothing, Just (RunNode col 0), Just (CellNode col 4), Just born, Just srcFull]
+        bodies = [BodyAir, BodyMask (mask 12), BodyExact stoneSide, BodyExact slabCorner, BodySource]
+        -- a run that names a node covers one level unless it is air, and a run that only names a node does name one
+        runsOf = [RecRunWith (hiOf body origin) (RunValue body origin) | body ← bodies, origin ← origins, not (plain body origin), body /= BodySource || origin /= Nothing]
+        hiOf body origin = if body == BodyAir || origin == Nothing then 9 else 6
+        plain body origin = origin == Nothing && (body == BodyAir || body == BodyMask (mask 12))
+        key = runKey 3 (-4) 5
+        identPal = StoreIdentity (ArenaId 1) 7 pal
+    it "round-trips every body with every origin, in at most the 64 bytes a value may hold, and the plain runs keep their documented bytes" $ do
+      forM_ runsOf $ \r → do
+        let bytes = encodeValue pal r
+        (r, BS.length bytes <= maxValueBytes) `shouldBe` (r, True)
+        (r, decodeValue pal key bytes) `shouldBe` (r, Just r)
+        (r, storableRecord pal r) `shouldBe` (r, True)
+      -- the widest value has no spare byte: an exact cell that names a source component
+      BS.length (encodeValue pal (RecRunWith 9 (RunValue (BodyExact slabCorner) (Just srcFull)))) `shouldBe` maxValueBytes
+      encodeValue pal (RecRun 7) `shouldBe` airV 7
+      encodeValue pal (RecMaskRun 7 (mask 12)) `shouldBe` maskV 7 12
+    it "writes an exact cell as the tag 2 and the palette's three bytes, and the void a run names after it" $ do
+      let packed = either (error . show) packedBits (packCell pal stoneSide)
+          cellBytes = BS.pack [fromIntegral (packed `shiftR` 16), fromIntegral (packed `shiftR` 8), fromIntegral packed]
+      encodeValue pal (RecRunWith 9 (RunValue (BodyExact stoneSide) Nothing)) `shouldBe` BS.concat [bias 9, BS.singleton 2, cellBytes]
+      encodeValue pal (RecRunWith 9 (RunValue (BodyExact stoneSide) (Just (RunNode col 0)))) `shouldBe` BS.concat [bias 9, BS.singleton 2, cellBytes, encodeKey (KeyLink (RunNode col 0))]
+      encodeValue pal (RecRunWith 9 (RunValue BodySource Nothing)) `shouldBe` BS.append (bias 9) (BS.singleton 3)
+    it "writes a born void as the tag 3, its revision and its cell, and orders it after every other node" $ do
+      encodeKey (KeyLink born) `shouldBe` BS.concat [BS.singleton 3, be64' 3, BS.concat [bias 1, bias 2, bias 3], BS.replicate 19 0]
+      -- padded to a source node's width, so link keys have two lengths only, and the padding is zero
+      BS.length (encodeKey (KeyLink born)) `shouldBe` BS.length (encodeKey (KeyLink srcFull))
+      decodeKey TreeLinks (BS.snoc (BS.init (encodeKey (KeyLink born))) 1) `shouldBe` Nothing
+      decodeKey TreeLinks (encodeKey (KeyLink born)) `shouldBe` Just (KeyLink born)
+      forM_ [RunNode col 9, CellNode col 9, srcNodeWith] $ \other → (encodeKey (KeyLink other) < encodeKey (KeyLink born)) `shouldBe` True
+      (encodeKey (KeyLink (BornNode (Revision 3) (tileAt 1 2 3))) < encodeKey (KeyLink (BornNode (Revision 4) (tileAt 0 0 0)))) `shouldBe` True
+      decodeValue pal (KeyLink (RunNode col 7)) (encodeValue pal (RecChild born)) `shouldBe` Just (RecChild born)
+    it "refuses what no run holds: a cell of a material the palette does not assign, air, a bare tag, a malformed cell or origin" $ do
+      let other = Solid (material "ice") (side 3)
+          exact c = RecRunWith 9 (RunValue (BodyExact c) Nothing)
+          bad v = decodeValue pal key v `shouldBe` Nothing
+      storableRecord pal (exact other) `shouldBe` False
+      storableRecord pal (exact Air) `shouldBe` False
+      decodeValue pal key (encodeValue pal (exact other)) `shouldBe` Nothing
+      -- an index the palette does not assign, a non-canonical air, a corner of mask zero, bits above the corner tag
+      bad (BS.concat [bias 9, BS.pack [2, 0, 0x01, 0x30]])
+      bad (BS.concat [bias 9, BS.pack [2, 0, 0, 0]])
+      bad (BS.concat [bias 9, BS.pack [2, 0x01, 0x00, 0x00]])
+      bad (BS.concat [bias 9, BS.pack [2, 0x02, 0x00, 0x10]])
+      -- a tag past the last, a missing cell, a mask of zero or past 15, a surplus byte that is not a node, a truncated node
+      bad (BS.concat [bias 9, BS.singleton 4])
+      bad (BS.concat [bias 9, BS.pack [2, 0, 0]])
+      bad (maskV 9 0)
+      bad (maskV 9 16)
+      bad (BS.snoc (airV 9) 7)
+      bad (BS.append (airV 9) (BS.take 20 (encodeKey (KeyLink (RunNode col 0)))))
+      -- a run the model cannot hold: only a node names a void and it names one, a run that names a node covers one level unless it is air
+      bad (BS.append (bias 6) (BS.singleton 3))
+      bad (BS.concat [bias 9, BS.singleton 3, encodeKey (KeyLink (RunNode col 0))])
+      bad (BS.concat [bias 9, BS.pack [1, 12], encodeKey (KeyLink (RunNode col 0))])
+      bad (encodeValue pal (RecRunWith 9 (RunValue (BodyExact stoneSide) (Just born))))
+      decodeValue pal key (encodeValue pal (RecRunWith 9 (RunValue BodyAir (Just born)))) `shouldBe` Just (RecRunWith 9 (RunValue BodyAir (Just born)))
+    it "joins touching runs only where the model does: runs of one value that name no void, and air runs that name one void" $ do
+      let leaf rs = buildPage 1 7 0 1 0 0 (length rs) (leafPayload [(BS.concat [bias 3, bias (-4), bias lo], encodeValue pal r) | (lo, r) ← rs])
+          decPal = decodePage identPal total (PageNo 0)
+          exactAt hi o = RecRunWith hi (RunValue (BodyExact stoneSide) o)
+          airAt hi o = RecRunWith hi (RunValue BodyAir (Just o))
+          accepted' = either (const False) (const True)
+          void = RunNode col 0
+      -- two cells, or one cell and two voids: different runs, valid
+      accepted' (decPal (leaf [(5, exactAt 6 (Just void)), (6, exactAt 7 (Just (CellNode col 6)))])) `shouldBe` True
+      accepted' (decPal (leaf [(5, exactAt 6 Nothing), (6, exactAt 7 (Just (CellNode col 6)))])) `shouldBe` True
+      accepted' (decPal (leaf [(5, exactAt 6 Nothing), (6, RecRunWith 8 (RunValue (BodyExact slabCorner) Nothing))])) `shouldBe` True
+      -- two partial fills of one known void: each covers one level, so they stay two runs and are valid (the model keeps them apart)
+      accepted' (decPal (leaf [(5, exactAt 6 (Just void)), (6, exactAt 7 (Just void))])) `shouldBe` True
+      -- one cell and no void: one run left unjoined
+      decPal (leaf [(5, exactAt 6 Nothing), (6, exactAt 8 Nothing)]) `shouldBe` Left KeyOrder
+      -- two air runs that name one void are one run, and two that name different voids are not
+      decPal (leaf [(5, airAt 6 void), (6, airAt 8 void)]) `shouldBe` Left KeyOrder
+      accepted' (decPal (leaf [(5, airAt 6 void), (6, airAt 8 (CellNode col 6))])) `shouldBe` True
+      -- overlapping runs are refused whatever they hold
+      decPal (leaf [(5, exactAt 7 Nothing), (6, RecRunWith 8 (RunValue (BodyExact slabCorner) Nothing))]) `shouldBe` Left KeyOrder
+      -- a page that names an index the arena's palette does not assign is a malformed value, whatever its checksum says
+      decodePage ident0 total (PageNo 0) (leaf [(5, exactAt 6 Nothing)]) `shouldBe` Left MalformedValue
+    it "refuses a write of an exact cell the palette does not assign, with a typed result and nothing written" $ do
       let cfg = either (error . show) id (mkStoreConfig smallSpec)
-          roots0 = storeRoots (hStore (newH smallSpec ident0))
+          roots0 = storeRoots (hStore (newH smallSpec identPal))
           hdr0 = rHeader roots0
           Authority a c0 k0 st0 = hAuthority hdr0
           next = Authority a (Revision (let Revision n = c0 in n + 1)) k0 (Revision (let Revision n = st0 in n + 1))
-          go header writes = planDelta cfg ident0 roots0 (uncheckedWindow ident0 0) Ordinary (Delta (hAuthority hdr0) header {hAuthority = next} True False 1 writes)
+          go writes = planDelta cfg identPal roots0 (uncheckedWindow identPal 0) Ordinary (Delta (hAuthority hdr0) hdr0 {hAuthority = next, hReplaced = True} True False 1 writes)
           refused p = p `shouldSatisfy` (\x → case x of Refused (Invalid UnsupportedRecordKind) → True; _ → False)
-          born = BornNode (Revision 3) (tileAt 1 2 3)
-          origin = RunValue BodyAir (Just (RunNode col 0))
-          col = columnAt 3 (-4)
-          plain = [(runKey 0 0 1, Just (runRec 3))]
-      -- the same delta, with nothing a replacement makes, plans
-      go hdr0 plain `shouldSatisfy` (\x → case x of Planned _ → True; _ → False)
-      refused (go hdr0 {hReplaced = True} plain)
-      refused (go hdr0 (plain <> [(KeyRun col 5, Just (RecRunWith 9 origin))]))
-      refused (go hdr0 (plain <> [(KeyRun col 5, Just (RecRunWith 6 (RunValue BodySource (Just born))))]))
-      refused (go hdr0 (plain <> [(KeyLink born, Just (RecRoot (Root 1 True)))]))
-      refused (go hdr0 (plain <> [(KeyLink (RunNode col 7), Just (RecChild born))]))
-      -- and a deletion of such a key is refused too: nothing of the kind is held to delete
-      refused (go hdr0 (plain <> [(KeyLink born, Nothing)]))
-    it "is never answered as absent: a lookup, a range and a provider refuse a key the format cannot hold, and a read set that holds one is refused before it is packed" $ do
-      let win = uncheckedWindow ident0 0
-          col = columnAt 3 (-4)
-          born = KeyLink (BornNode (Revision 3) (tileAt 1 2 3))
-          other = KeyLink (BornNode (Revision 4) (tileAt 1 2 3))
-          refusedStop r = case r of Left Unsupported → True; _ → False
-      lookupRecord win (const Nothing) born `shouldSatisfy` (refusedStop . fmap (const ()))
-      lookupRecord win (const Nothing) other `shouldSatisfy` (refusedStop . fmap (const ()))
-      forM_ [RangeFrom born, RangeAfter born, RangeFloor born] $ \start →
-        rangeRecords win (const Nothing) TreeLinks start 4 `shouldSatisfy` (refusedStop . fmap (const ()))
-      fetchRecord (providerFor win (const Nothing)) born `shouldSatisfy` (\r → case r of Unavailable _ → True; _ → False)
-      -- a key it can hold is still absent on an empty store
-      fetchRecord (providerFor win (const Nothing)) (KeyLink (RunNode col 7)) `shouldBe` Absent
-      let unsupported =
-            [ ReadSet [(born, Nothing)] []
-            , ReadSet [(other, Nothing), (born, Nothing)] []
-            , ReadSet [(KeyLink (RunNode col 7), Just (RecChild (BornNode (Revision 3) (tileAt 1 2 3))))] []
-            , ReadSet [(KeyRun col 5, Just (RecRunWith 9 (RunValue BodyAir (Just (RunNode col 0)))))] []
-            , ReadSet [] [((col, 5), Just (0, 9, RunValue (BodyExact Air) Nothing))]
+          planned p = p `shouldSatisfy` (\x → case x of Planned _ → True; _ → False)
+      planned (go [(KeyRun col 5, Just (RecRunWith 6 (RunValue (BodyExact stoneSide) (Just born))))])
+      planned (go [(KeyLink born, Just (RecRoot (Root 1 True)))])
+      refused (go [(KeyRun col 5, Just (RecRunWith 9 (RunValue (BodyExact (Solid (material "ice") (side 3))) Nothing)))])
+    it "returns a present and an absent floor answer of every kind through the window as they went in" $ do
+      let recKey = KeyLink (srcNode 1 1 1)
+          floors =
+            [ ((col, 0), Just (fromInteger levelMin, fromInteger levelMaxExclusive, RunValue BodyAir Nothing))
+            , ((col, 1), Just (0, 1, RunValue (BodyExact stoneSide) (Just (RunNode col 0))))
+            , ((col, 2), Nothing)
+            , ((col, 4), Just (-3, 8, RunValue (BodyMask (mask 1)) Nothing))
+            , ((col, 5), Just (2, 3, RunValue (BodyExact slabCorner) (Just srcFull)))
+            , ((col, 6), Just (2, 3, RunValue BodySource (Just born)))
             ]
-      forM_ unsupported $ \rs → unstorableReads rs `shouldBe` True
-      unstorableReads (ReadSet [(KeyLink (RunNode col 7), Just (RecChild (RunNode col 8)))] [((col, 5), Just (0, 9, plainRun ReplaceAir))]) `shouldBe` False
-      -- the checkpoint boundary refuses each, packing nothing: a record-only read set with an absent key included
-      let fp = Fingerprint ident0 1 [] []
-      forM_ unsupported $ \rs →
-        checkpointReads standardBounds fp (emptyWindow ident0 1) rs `shouldBe` Refused (Invalid UnsupportedRecordKind)
-      -- and no read answers it as the store's failure
-      readOutcome (Left Unsupported ∷ Either Stop ()) `shouldBe` ReadUnsupported
-    it "never encodes as another record: the reserved value reads back as malformed under every key" $ do
-      let col = columnAt 3 (-4)
-          born = BornNode (Revision 3) (tileAt 1 2 3)
-      forM_ [RecRunWith 9 (RunValue BodyAir (Just (RunNode col 0))), RecRunWith 6 (RunValue BodySource (Just born))] $ \r →
-        decodeValue (KeyRun col 5) (encodeValue r) `shouldBe` Nothing
-      decodeValue (KeyLink (RunNode col 7)) (encodeValue (RecChild born)) `shouldBe` Nothing
-      forM_ [RecRunWith 9 (RunValue BodyAir Nothing)] $ \r → storableRecord r `shouldBe` False
-      storableRecord (RecChild born) `shouldBe` False
-      storableKey (KeyLink born) `shouldBe` False
-      storableRecord (RecRun 4) `shouldBe` True
+          facts = factsOf (Fingerprint identPal 1 [] []) [] (ReadSet [(recKey, Nothing)] floors)
+          wAbsent = windowCheckpoint facts (emptyWindow identPal 1)
+          wOther = windowCheckpoint facts (emptyWindow ident0 1)
+      forM_ floors $ \(q, a) → windowReadFloor q wAbsent `shouldBe` Just a
+      windowReadFloor (col, 3) wAbsent `shouldBe` Nothing
+      -- a window made for another palette does not know an answer it cannot read back
+      windowReadFloor (col, 1) wOther `shouldBe` Nothing
   where
     srcNodeWith = SrcNode (maybe (error "key") id (mkComponentKey (tileAt 1 2 3) [(AxisX, ax (-7)), (AxisZ, ax 10)]))
     ax = either (error . show) id . axisFromInteger

@@ -130,7 +130,7 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.State
   ) where
 
 import Data.Word (Word32, Word64)
-import Hetoimasia.Terrain.Discovery (Authority (..), Header (..), headerBytes, maxBatchUpdates, worstEdgeWrites, worstEditReads, worstEditWrites, worstNarrowReads, worstNarrowWrites)
+import Hetoimasia.Terrain.Discovery (Authority (..), Header (..), headerBytes, maxBatchUpdates, worstEdgeWrites, worstEditReads, worstEditWrites, worstNarrowReads, worstNarrowWrites, worstPlaceReads, worstPlaceWrites)
 import Hetoimasia.Terrain.Residency (ArenaId, Revision (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format
 import Hetoimasia.Terrain.Runtime.Store.Internal.Page (maxPackedPayloadBytes, overlayNodeBytes)
@@ -262,10 +262,11 @@ txnRamLimit = 4 * 1024 * 1024
 maxReaders ∷ Int
 maxReaders = 16
 
--- | The accounted bytes of one reader pin record: the pinned roots, their checksum list and the used space. MEASURED at 369 bytes, held to 512
--- (the 256 reasoned before counted the fields, not the list cells and boxes).
+-- | The accounted bytes of one reader pin record: the pinned roots, their checksum list, the used space and the discovery header of the pinned
+-- version, which a reader checks the records it reads against. MEASURED at 553 bytes, held to 640 (the 256 reasoned before counted the fields,
+-- not the list cells and boxes).
 readerRecordBytes ∷ Int
-readerRecordBytes = 512
+readerRecordBytes = 640
 
 -- | What one cell of a list of page numbers retains: the cons cell and the boxed number. MEASURED (the suite's @Memory@ regression
 -- forces a list and reads the live heap: 40 bytes, held to 48), not reasoned from the 8 bytes of the number.
@@ -407,15 +408,17 @@ maxRetireInternals = levels (ceilDiv leaves minChildren)
 workOneProbeBytes ∷ Int → Int → Int
 workOneProbeBytes hr hf = (3 * hr + 3 * hf + 2 + maxSpillPages) * probeBytes
 
--- | The most record writes one explicit edit stages: a removal's 'worstEditWrites' (7) or, in a history that holds narrowed cells,
--- a narrowing's or a removal's 'worstNarrowWrites' (8: a run split in three or two coalesced, two unions and the obligation). The
--- ONE figure every explicit-edit bound below is counted from.
+-- | The most record writes one explicit edit stages: a removal's 'worstEditWrites' (7), in a history that holds narrowed cells a
+-- narrowing's or a removal's 'worstNarrowWrites' (8: a run split in three or two coalesced, two unions and the obligation), or a
+-- certified replacement of two cells, 'worstPlaceWrites' (8: three run records and one obligation for each). The ONE figure every
+-- explicit-edit bound below is counted from.
 maxEditWrites ∷ Int
-maxEditWrites = max worstEditWrites worstNarrowWrites
+maxEditWrites = maximum [worstEditWrites, worstNarrowWrites, worstPlaceWrites]
 
--- | The most records one explicit edit reads: 'worstNarrowReads' (198), which also bounds a removal.
+-- | The most records one explicit edit reads: 'worstNarrowReads' (198), which also bounds a removal and a replacement
+-- ('worstPlaceReads', 196).
 maxEditReads ∷ Int
-maxEditReads = max worstEditReads worstNarrowReads
+maxEditReads = maximum [worstEditReads, worstNarrowReads, worstPlaceReads]
 
 -- | The pages a standalone explicit edit (a removal or a narrowing) holds at once. It cannot shrink (it is atomic): its edit is
 -- held whole. At most 'maxEditWrites' writes (8) each read a path of @hrec@ pages and replace at most as many;
@@ -498,11 +501,11 @@ maxReadFactBytes = 1024 * 1024
 writtenPageBytes ∷ Int
 writtenPageBytes = 4288
 
--- | What one typed read of a discovery or removal retains while the read phase runs: the record read (a key and a record as Haskell
--- values, the largest a source-node key and a source-node child with all three optional coordinates populated), the map the core
--- keeps it in and the ascending list it is handed over as, alive together. MEASURED (the suite's @Memory@ regression); held with margin.
+-- | What one typed read of a discovery or removal retains while the read phase runs: the record read (a key and a record as Haskell values, the
+-- largest a floor answer that found one level of an exact cell naming a source node, in the floor map and as its record), the map the core keeps it in and
+-- the ascending list it is handed over as, alive together. MEASURED (the suite's @Memory@ regression): 672 bytes, held to 704.
 typedReadBytes ∷ Int
-typedReadBytes = 576
+typedReadBytes = 704
 
 -- | The fixed RAM beside the typed reads, the window and the facts of a read phase: the control records and the scratch floor.
 readPhaseFixedBytes ∷ Int
@@ -756,5 +759,7 @@ data Pins = Pins
   , pinCrcs ∷ [(TreeId, Word32)]
   , pinHw ∷ !Word64
   -- ^ The used page space of the pinned version: no pinned tree reaches a page at or past it.
+  , pinHeader ∷ !Header
+  -- ^ The discovery header of the pinned version: what its records are checked against when a reader reads them.
   }
   deriving stock (Eq, Show)

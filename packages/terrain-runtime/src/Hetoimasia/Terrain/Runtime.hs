@@ -163,6 +163,7 @@ module Hetoimasia.Terrain.Runtime
     -- * Inspection
   , inspectInvariants
   , inspectBacked
+  , inspectBackedAssumingSTM
   , inspectCompileSTM
   , backedAtRestSTM
   , backedQuiescentSTM
@@ -172,6 +173,7 @@ module Hetoimasia.Terrain.Runtime
   , inspectMaintenanceFirstSTM
   , inspectPendingExtraSTM
   , inspectStagedOverlaySTM
+  , inspectSurfaceWindowsSTM
   , inspectModel
   , inspectModelSTM
   , inspectDefects
@@ -241,6 +243,7 @@ module Hetoimasia.Terrain.Runtime
 import Control.Concurrent.STM
 import Control.Exception (Exception, ExceptionWithContext, SomeException, mask, rethrowIO, throwIO, try, tryWithContext)
 import Control.Monad (void, when)
+import Data.Int (Int64)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (isNothing)
 import Data.Text (Text)
@@ -835,6 +838,10 @@ inspectPendingExtraSTM svc (ArenaLease tag lid)
 inspectMaintenanceFirstSTM ∷ Service → STM Int
 inspectMaintenanceFirstSTM svc = Set.size . stateNeedsMaintenance <$> readSt svc
 
+-- | The windows the surface reads in progress go on with, as the owner stores them (not copied, so a suite can walk what they retain). Read-only.
+inspectSurfaceWindowsSTM ∷ Service → STM (Map.Map R.RequestId (Revision, (Int64, Int64)))
+inspectSurfaceWindowsSTM svc = stateSurfaceWindow <$> readSt svc
+
 -- | Each staged removal's overlay: what its preparation keeps until it commits or settles (its
 -- changes and its working interval), in bytes by the figures of "Hetoimasia.Terrain.Changes".
 -- Read-only, for verification.
@@ -863,7 +870,7 @@ inspectStoragePressedSTM svc = do
     Nothing → pure False
     Just mark → (== mark) <$> pressureMark svc
 
--- | Whether the owner's backed work is at rest: no open, pinned read, mutating transaction or
+-- | Whether the owner's backed work is at rest: no open, pinned read, read whose delivery still holds its credit, mutating transaction or
 -- closing file of the owner's, no job of the storage service, and every row of 'inspectBacked'
 -- holds (so the edit bank holds only the storage service's own records). Read-only, for
 -- verification: a test waits on it instead of on a figure of the bank.
@@ -873,7 +880,7 @@ backedAtRestSTM svc = do
   sn <- Storage.snapshotOf (serviceStorage svc)
   problems <- inspectBackedSTM svc
   pure $
-    Map.null (stateOpens st) && Map.null (stateGathers st) && isNothing (stateSlot st) && Map.null (stateClosing st)
+    Map.null (stateOpens st) && Map.null (stateGathers st) && stateDeliveryGrants st == 0 && isNothing (stateSlot st) && Map.null (stateClosing st)
       && null (Storage.snJobs sn)
       && null problems
 
@@ -924,6 +931,15 @@ inspectBackedSTM svc = do
   adm <- readTVar (serviceEditBank svc)
   sn <- Storage.snapshotOf (serviceStorage svc)
   pure (backedInvariants st adm (serviceCompileBank svc) sn)
+
+-- | 'inspectBackedSTM' as it would answer if this many deliveries held a read's credit: for a suite to show the bank check tells a held credit from a
+-- missing or an extra one. Read-only.
+inspectBackedAssumingSTM ∷ Int → Service → STM [String]
+inspectBackedAssumingSTM grants svc = do
+  st <- readSt svc
+  adm <- readTVar (serviceEditBank svc)
+  sn <- Storage.snapshotOf (serviceStorage svc)
+  pure (backedInvariants st {stateDeliveryGrants = grants} adm (serviceCompileBank svc) sn)
 
 -- | What a staged edit will do at its commit.
 data StagedEffect

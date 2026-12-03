@@ -1117,12 +1117,12 @@ data OpenPhase
   | -- | Compiling, at most one quantum per step; the account holds the peak (the charge).
     OpenCompiling !C.Preparation !Word64
   | -- | Compiled; the reservation job is to be submitted. The incarnation and store identity are
-    -- allocated, and the compilation's peak is still held. A submission refused for the storage
+    -- allocated (the identity holds the arena's palette, interned from the source, as prepared here), and the compilation's peak is still held. A submission refused for the storage
     -- service's temporary pressure waits here (its wake) for that service's capacity to change.
-    OpenSubmitting !ArenaId !StoreIdentity !D.Env !Word64 !Word64 !Wake
+    OpenSubmitting !ArenaId !StoreIdentity !(Either PaletteError Palette) !D.Env !Word64 !Word64 !Wake
   | -- | Compiled; the reservation job runs. The incarnation and store identity were
     -- allocated for it (they are never reused), and the account holds the arena's share.
-    OpenReserving !ArenaId !StoreIdentity !D.Env !Word64 !Ticket !Wake
+    OpenReserving !ArenaId !StoreIdentity !(Either PaletteError Palette) !D.Env !Word64 !Ticket !Wake
   | -- | Reserved: the file and the store are ready, and the open waits for its publication
     -- (the host's eligibility and the order of opens).
     OpenPublishable !ArenaId !D.Env !Word64 !Backing !Store
@@ -1286,6 +1286,9 @@ data St = St
     -- thread only; read by whatever ends the request (cancellation, retirement, a client's end, a
     -- closure), which leaves the borrow to the owner while it is here. Emptied when the owner ends.
     stateDelivering ∷ !(Set RequestId)
+  , -- | The pin credits of reads whose runs are being delivered: a read's credit is held until its delivery ends, after the gather itself is gone. Owner thread
+    -- only; every one is released by the 'finally' that ends its delivery. Emptied when the owner ends.
+    stateDeliveryGrants ∷ !Int
   , -- | Something that may free capacity happened since the last retry pass.
     stateFreed ∷ !Bool
   , -- | A dispatch found nothing to run since the last time capacity freed.
@@ -1355,9 +1358,9 @@ data St = St
     -- page it probed took the write. Written by the owner when the probe ends; read (and only while the
     -- basis still holds) when the retry is prepared again; deleted when the retry finishes.
     stateWriteProbed ∷ !(Map RequestId (CreatorBasis, Bool))
-  , -- | A surface read's window, @[lo, hi)@, once the levels it had read held no occupied cell (the
-    -- next read is the window below). Written and deleted by the owner's staging of the read.
-    stateSurfaceWindow ∷ !(Map RequestId (Int64, Int64))
+  , -- | A surface read's window, @[lo, hi)@, with the content revision its predecessor was read at, once the levels it had read held no
+    -- occupied cell (the next read is the window below, and starts over at another revision). Written and deleted by the owner's staging of the read.
+    stateSurfaceWindow ∷ !(Map RequestId (Revision, (Int64, Int64)))
   , -- | The fault epoch: moved by every failure a pause adds to its record ('faultGeneration').
     -- Written by the owner only; never reset.
     stateFaultEpoch ∷ !Word64
@@ -1396,6 +1399,7 @@ initialState config limits =
     , stateSnapshots = Map.empty
     , stateRegional = Map.empty
     , stateDelivering = Set.empty
+    , stateDeliveryGrants = 0
     , stateFreed = False
     , stateDispatchIdle = False
     , stateDefects = []

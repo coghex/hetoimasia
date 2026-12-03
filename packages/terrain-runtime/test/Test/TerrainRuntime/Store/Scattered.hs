@@ -29,6 +29,7 @@ import Test.TerrainRuntime.Output (printLine)
 import Test.Hspec
 import Test.TerrainRuntime.Store.Depth (Depth (..), atDepth)
 import Test.TerrainRuntime.Store.Harness
+import Hetoimasia.Terrain.Palette (emptyPalette)
 import Hetoimasia.Terrain.Residency (ArenaId (..))
 import Test.TerrainRuntime.Store.Reference
 
@@ -88,7 +89,7 @@ scatteredWithTall ∷ Bool → Bool → Maybe (Int, Bool) → Bool → (H, [Reco
 scatteredWithTall tall frag fin noTail = (h, firstKeys, ref)
   where
     -- the links tree: the records sorted by their encoded keys, 40 to a leaf
-    recs = sortOn fst [(encodeKey k, (k, encodeValue a, a)) | i ← [0 .. leavesN * perLeaf - 1], let (k, a, _) = linkOf i]
+    recs = sortOn fst [(encodeKey k, (k, encodeValue emptyPalette a, a)) | i ← [0 .. leavesN * perLeaf - 1], let (k, a, _) = linkOf i]
     leafRecs = chunk perLeaf recs
     ref = Map.fromList [(k, a) | (_, (k, _, a)) ← recs]
     firstKeys = [k | ((_, (k, _, _)) : _) ← leafRecs]
@@ -575,7 +576,7 @@ specFingerprint = describe "round 13: the facts a window carries are trusted onl
         proof = FactUnreachable (PageNo 9)
         key = firstKeys !! 0
         readSet = ReadSet [(key, Nothing)] []
-        carrying = windowCheckpoint (Facts fp [memo, proof] (packReads readSet)) (limitWork 64 (storeWindow (hStore h0)))
+        carrying = windowCheckpoint (Facts fp [memo, proof] (packReads emptyPalette readSet)) (limitWork 64 (storeWindow (hStore h0)))
         held w = (windowMemoBytes w, windowKnows proof w, windowReadFactCount w, windowWork w)
     held carrying `shouldBe` (factBytesOf memo, True, 1, 64)
     -- a reduction: nothing is carried but the reduced limit
