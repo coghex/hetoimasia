@@ -8,12 +8,14 @@ module Test.TerrainRuntime.Receipts (spec) where
 
 import Control.Concurrent.STM
 import Control.Exception (ErrorCall (..))
-import Control.Monad (forM, forM_, void, when)
+import Control.Monad (forM, forM_, unless, void, when)
 import Data.Functor ((<&>))
 import Data.Maybe (fromMaybe)
+import qualified Data.Text as Text
 import Hetoimasia.Terrain.Cell (Cell (..), MaterialId, maxMaterialIdBytes, mkMaterialId)
 import Hetoimasia.Terrain.Shape (mkCornerMask, mkShapeId)
 import Hetoimasia.Terrain.Coordinate (TileCoord, decomposeTile)
+import Hetoimasia.Terrain.Discovery (DiscoverySpec (..), mkDiscoveryLimits)
 import Hetoimasia.Terrain.Residency (ArenaId (..), LimitsSpec (..), Revision (..), modelRegions, regionCoord)
 import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Runtime.Receipt
@@ -317,31 +319,67 @@ spec = describe "An arena's edit receipts" $ do
       waitFor (inspectRetainedChargesSTM svc >>= check . (== 0) . fst)
       settleChecks svc
 
-  it "creates no arena whose table cannot be funded with a replacement's record to spare" $ do
+  it "creates no arena whose table cannot be funded, and at the least bank that opens one an ordinary edit works" $
     withService defaultConfig {configRetainedBytes = receiptTableBytes + 160} $ \svc → do
-      client ← okOf (registerClient svc)
-      openArena svc client "first" soilOverStone <&> refusedWith >>= (`shouldBe` Just (RefusedBusy BusyRetained))
-      settleChecks svc
-    withService defaultConfig {configRetainedBytes = receiptTableBytes + 192} $ \svc → do
-      client ← okOf (registerClient svc)
-      _ ← okOf (openArena svc client "first" soilOverStone) >>= await svc >>= expectSuccess
+      (client, lease) ← openMain svc "main"
       openArena svc client "second" soilOverStone <&> refusedWith >>= (`shouldBe` Just (RefusedBusy BusyRetained))
+      void (removeCell' svc lease (tile 0 0 5))
       settleChecks svc
 
+  forM_ [(160, False), (192, True)] $ \(spare, fits) →
+    it ("admits a replacement only where its replay would be admitted too, with " <> show spare <> " bytes free beside the arena's table") $
+      withService defaultConfig {configRetainedBytes = receiptTableBytes + spare} $ \svc → do
+        (_, lease) ← openMain svc "main"
+        let asked = either (error . show) id (mkReceiptRequest (ArenaId 0) (Revision 0) [ReceiptEntry (tile 0 0 50) Air Air])
+            identity = fromMaybe (error "identity") (mkOperationId 1)
+            replace = replaceAt svc lease identity asked
+        if fits
+          then do
+            committed ← okOf replace >>= await svc >>= expectSuccess
+            replayed ← okOf replace >>= await svc >>= expectSuccess
+            replayed `shouldBe` committed
+          else do
+            (refusedWith <$> replace) >>= (`shouldSatisfy` \case Just (RefusedBusy _) → True; _ → False)
+            atomically (inspectReceiptsSTM svc lease) >>= (`shouldBe` Just (0, 0))
+        settleChecks svc
+
   forM_ [(160, False), (192, True)] $ \(spare, second) →
-    it ("keeps a committed receipt replayable whether or not a second arena opens, with " <> show spare <> " bytes spare beside two tables") $
+    it ("opens a second arena beside a held receipt only with its replay's room spare, with " <> show spare <> " bytes beside two tables") $
       withService defaultConfig {configRetainedBytes = 2 * receiptTableBytes + spare} $ \svc → do
         (client, lease) ← openMain svc "main"
         let asked = either (error . show) id (mkReceiptRequest (ArenaId 0) (Revision 0) [ReceiptEntry (tile 0 0 50) Air Air])
             identity = fromMaybe (error "identity") (mkOperationId 1)
             replace = replaceAt svc lease identity asked
+            another = openArena svc client "second" soilOverStone
         committed ← okOf replace >>= await svc >>= expectSuccess
         if second
-          then void (okOf (openArena svc client "second" soilOverStone) >>= await svc >>= expectSuccess)
-          else openArena svc client "second" soilOverStone <&> refusedWith >>= (`shouldBe` Just (RefusedBusy BusyRetained))
+          then void (okOf another >>= await svc >>= expectSuccess)
+          else another <&> refusedWith >>= (`shouldBe` Just (RefusedBusy BusyRetained))
         replayed ← okOf replace >>= await svc >>= expectSuccess
         replayed `shouldBe` committed
+        -- with the receipt acknowledged there is nothing to keep replayable, and 160 spare opens the arena as before
+        acknowledgeReceipt svc lease identity >>= (`shouldBe` Right Acknowledged)
+        unless second (void (okOf another >>= await svc >>= expectSuccess))
         settleChecks svc
+
+  it "admits two cells only under discovery limits that hold two obligations at once, and one cell under any" $ do
+    let narrow = either (error . show) id (mkDiscoveryLimits (DiscoverySpec 1 100000 100000 1048576 4194304 1 50331648 1024))
+    withService defaultConfig {configDiscovery = narrow} $ \svc → do
+      (_, lease) ← openMain svc "main"
+      upper ← cellValue <$> readCell svc lease (tile 0 0 5)
+      lower ← cellValue <$> readCell svc lease (tile 3 0 5)
+      let asked entries = either (error . show) id (mkReceiptRequest (ArenaId 0) (Revision 0) entries)
+          identity = fromMaybe (error "identity") (mkOperationId 1)
+          pair = asked [ReceiptEntry (tile 0 0 5) upper Air, ReceiptEntry (tile 3 0 5) lower Air]
+      (refusedWith <$> replaceAt svc lease identity pair)
+        >>= (`shouldSatisfy` \case Just (RefusedInvalid why) → "EditTooLarge 2 1" `Text.isInfixOf` why; _ → False)
+      atomically (inspectReceiptsSTM svc lease) >>= (`shouldBe` Just (0, 0))
+      mapM (fmap cellValue . readCell svc lease) [tile 0 0 5, tile 3 0 5] >>= (`shouldBe` [upper, lower])
+      (cellRevision <$> readCell svc lease (tile 0 0 5)) >>= (`shouldBe` Revision 0)
+      -- the same identity is fresh, and one cell commits
+      single ← okOf (replaceAt svc lease identity (asked [ReceiptEntry (tile 0 0 5) upper Air])) >>= await svc >>= expectSuccess
+      single `shouldBe` ReplaceAnswer identity (ArenaId 0) (Revision 1) True
+      settleChecks svc
 
   it "counts the table of every arena in the retained bank across opens that fail" $
     withService defaultConfig $ \svc → do

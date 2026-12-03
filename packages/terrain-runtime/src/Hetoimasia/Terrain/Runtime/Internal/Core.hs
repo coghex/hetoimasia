@@ -148,7 +148,7 @@ import Hetoimasia.Terrain.Runtime.Store.Internal.Admission (Admission, Grant)
 import qualified Hetoimasia.Terrain.Residency as R
 import Hetoimasia.Terrain.Residency (ArenaId (..), HoldId (..), RegionDemand, RequestId (..), Revision (..), ViewId (..))
 import Hetoimasia.Terrain.Runtime.Internal.Content
-import Hetoimasia.Terrain.Runtime.Internal.Receipts (Claim (..), Standing (..), acknowledgeSlot, emptyReceiptTable, packRequest, packedPrecondition, packedReplacements, packedTiles, releaseHeld, releaseSlot, reserveSlot, standingOf, PackedRequest, packedUnchanging)
+import Hetoimasia.Terrain.Runtime.Internal.Receipts (Claim (..), Standing (..), acknowledgeSlot, emptyReceiptTable, packRequest, packedPrecondition, packedReplacements, packedTiles, releaseHeld, releaseSlot, reserveSlot, slotsHeld, standingOf, PackedRequest, packedUnchanging)
 import Hetoimasia.Terrain.Runtime.Receipt (Acknowledgment (..), EditReceipt (..), OperationId, ReceiptEntry (..), ReceiptRequest, maxReceiptEntries, receiptTableBytes, requestEntries)
 import Hetoimasia.Terrain.Runtime.Internal.Snapshot
 import Hetoimasia.Terrain.Resident (ResidentStats (..), columnIndexBytes, discardRegion, residentStats)
@@ -851,9 +851,13 @@ decide svc st rid = \case
     when (leaseUse >= configMaxLeases config) (Left (ShortRefused (RefusedBusy BusyLeases)))
     forM_ (capacityRefusal config st True) (Left . busyWhy)
     -- The arena's whole receipt table is charged up front: an arena whose table cannot be funded is never created. A table stays
-    -- until its arena closes, so it must also leave a replacement record's room beside every table: a receipt then stays
-    -- replayable once the requests and borrows that hold the rest of the bank are gone.
-    when (retainedBankUse st + replacementRecordBytes + receiptTableBytes > configRetainedBytes config) (Left (ShortRefused (RefusedBusy BusyRetained)))
+    -- until its arena closes, so while any table holds a receipt or a reservation the open must also leave a replacement
+    -- record's room beside every table, its own included: the receipt then stays replayable once the requests and borrows that
+    -- hold the rest of the bank are gone. A reservation is made only with that room free (its replacement's record).
+    let spare
+          | any ((> 0) . slotsHeld . arenaReceipts) (Map.elems (stateArenas st)) = replacementRecordBytes
+          | otherwise = resultRecordBytes
+    when (retainedBankUse st + spare + receiptTableBytes > configRetainedBytes config) (Left (ShortRefused (RefusedBusy BusyRetained)))
     Right (Insertion (COpen name source cid store) Nothing cid Nothing False [] (Just name))
   SubOpenInvalid client err → pure $ do
     _ <- first' ShortRefused (clientOf svc client st)
@@ -1035,7 +1039,11 @@ decide svc st rid = \case
         | otherwise → do
             outcome <- case recordRefusal config st (recordBytesOf cmd) of
               Just refusal → pure (Left refusal)
-              Nothing → applyEvent svc (event aid (arenaRevision arena))
+              -- two cells can need two obligations at once: under limits that hold one, the planner could only refuse them
+              Nothing
+                | CReplace request ← cmd, length (packedTiles request) > 1, D.limitPendingObligations (configDiscovery config) < 2 →
+                    pure (Left (R.Invalid (R.EditTooLarge (length (packedTiles request)) 1)))
+                | otherwise → applyEvent svc (event aid (arenaRevision arena))
             pure $ case outcome of
               Left refusal → Left (busyWhy refusal)
               Right _ → Right (Insertion cmd (Just lid) (leaseClient ls) (Just aid) True demands Nothing)
