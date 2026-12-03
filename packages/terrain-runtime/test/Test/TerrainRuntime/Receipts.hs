@@ -11,6 +11,7 @@ import Control.Exception (ErrorCall (..))
 import Control.Monad (forM, forM_, join, unless, void, when)
 import Data.Functor ((<&>))
 import Data.Maybe (fromMaybe)
+import qualified Data.Text as Text
 import Hetoimasia.Terrain.Cell (Cell (..), MaterialId, maxMaterialIdBytes, mkMaterialId)
 import Hetoimasia.Terrain.Shape (mkCornerMask, mkShapeId)
 import Hetoimasia.Terrain.Coordinate (TileCoord, decomposeTile)
@@ -370,9 +371,9 @@ spec = describe "An arena's edit receipts" $ do
           identity n = fromMaybe (error "identity") (mkOperationId n)
           cells = mapM (fmap cellValue . readCell svc lease) [tile 0 0 5, tile 3 0 5]
           revisionNow = cellRevision <$> readCell svc lease (tile 0 0 5)
-      -- two removals need two
-      both ← okOf (replaceAt svc lease (identity 1) (asked 0 [ReceiptEntry (tile 0 0 5) upper Air, ReceiptEntry (tile 3 0 5) lower Air])) >>= await svc
-      both `shouldSatisfy` \case Left (Failed (AtCapacity CapacityObligations 2 1)) → True; _ → False
+      -- two removals need two, which the limit never holds: refused at admission
+      (refusedWith <$> replaceAt svc lease (identity 1) (asked 0 [ReceiptEntry (tile 0 0 5) upper Air, ReceiptEntry (tile 3 0 5) lower Air]))
+        >>= (`shouldSatisfy` \case Just (RefusedInvalid why) → "EditTooLarge 2 1" `Text.isInfixOf` why; _ → False)
       atomically (inspectReceiptsSTM svc lease) >>= (`shouldBe` Just (0, 0))
       cells >>= (`shouldBe` [upper, lower])
       revisionNow >>= (`shouldBe` Revision 0)
@@ -384,6 +385,12 @@ spec = describe "An arena's edit receipts" $ do
       -- a pair that removes one cell and holds the other needs one; the refused identity is fresh
       one ← okOf (replaceAt svc lease (identity 1) (asked 0 [ReceiptEntry (tile 0 0 5) upper Air, ReceiptEntry (tile 3 0 5) lower lower])) >>= await svc >>= expectSuccess
       one `shouldBe` ReplaceAnswer (identity 1) (ArenaId 0) (Revision 1) True
+      -- a pair that changes two materials and no shape needs none either
+      stone ← cellValue <$> readCell svc lease (tile 0 0 (-5))
+      soil ← mapM (fmap cellValue . readCell svc lease) [tile 6 0 5, tile 9 0 5]
+      let swap = asked 1 (zipWith (\at cell → ReceiptEntry at cell stone) [tile 6 0 5, tile 9 0 5] soil)
+      swapped ← okOf (replaceAt svc lease (identity 3) swap) >>= await svc >>= expectSuccess
+      swapped `shouldBe` ReplaceAnswer (identity 3) (ArenaId 0) (Revision 2) True
       settleChecks svc
 
   forM_ ["removal", "narrowing", "pair of removals"] $ \kind →
@@ -416,7 +423,7 @@ spec = describe "An arena's edit receipts" $ do
             _ → replaceWith svc endpoint lease identity (pair 1)
         void (removeCell' svc lease (tile 0 0 5))
         waitFor (readTVar (hostSettled second) >>= check . not . null)
-        settledOf second >>= (`shouldSatisfy` \case [Failed (AtCapacity CapacityObligations _ _)] → True; _ → False)
+        settledOf second >>= (`shouldSatisfy` \case [Failed (AtCapacity CapacityObligations)] → True; _ → False)
         cells >>= (`shouldBe` was)
         (cellRevision <$> readCell svc lease (tile 3 0 5)) >>= (`shouldBe` Revision 1)
         atomically (inspectReceiptsSTM svc lease) >>= (`shouldBe` Just (0, 0))
@@ -426,6 +433,26 @@ spec = describe "An arena's edit receipts" $ do
           "narrowing" → (okOf (narrowAt svc lease (tile 3 0 5) low slightly Nothing) >>= await svc >>= expectSuccess) >>= (`shouldSatisfy` removeChangedFlag)
           _ → (okOf (replaceAt svc lease identity (pair 1)) >>= await svc >>= expectSuccess) >>= (`shouldSatisfy` replacedChanged)
         settleChecks svc
+
+  it "gives discovery its turn while removals refused for capacity are still queued, so later ones commit" $
+    -- a batch large enough that one discovery turn clears a removal's obligation
+    withService defaultConfig {configDiscovery = either (error . show) id (mkDiscoveryLimits (DiscoverySpec 64 100000 100000 1048576 4194304 1 50331648 1024))} $ \svc → do
+      (_, lease) ← openMain svc "main"
+      hosts ← forM [0, 3 .. 33] $ \x → do
+        host ← newHost False
+        _ ← okOf (removeWith svc (hostEndpoint svc Nothing host) lease (tile x 0 5) Nothing)
+        pure host
+      forM_ hosts $ \host → waitFor (readTVar (hostReady host) >>= \n → check (n >= 1))
+      -- all eligible at once: explicit work waits from here until the last has settled
+      atomically (forM_ hosts $ \host → writeTVar (hostEligible host) True)
+      forM_ hosts $ \host → waitFor (readTVar (hostSettled host) >>= check . not . null)
+      settled ← mapM settledOf hosts
+      let committed = [() | [Succeeded (ARemoved _)] ← settled]
+          refused = [() | [Failed (AtCapacity CapacityObligations)] ← settled]
+      length committed + length refused `shouldBe` length hosts
+      -- the first fits an empty queue; another can commit only after discovery has had the writer
+      length committed `shouldSatisfy` (> 1)
+      settleChecks svc
 
   it "settles an edit that does not fit the retained-byte limit, changes nothing, and keeps serving" $
     withService defaultConfig {configDiscovery = discoveryOf 65536 (toInteger minimumRetainedBytes)} $ \svc → do
@@ -442,7 +469,7 @@ spec = describe "An arena's edit receipts" $ do
                 if x >= 512 then fail "the retained limit was never reached" else turn (x + 1) (revision + 1)
               Left refused → pure (refused, at, revision)
       (refused, at, revision) ← turn (0 ∷ Integer) 0
-      refused `shouldSatisfy` \case Failed (AtCapacity CapacityRetainedBytes _ _) → True; _ → False
+      refused `shouldSatisfy` \case Failed (AtCapacity CapacityRetainedBytes) → True; _ → False
       atomically (inspectReceiptsSTM svc lease) >>= (`shouldBe` Just (0, 0))
       kept ← readCell svc lease at
       (cellValue kept, cellRevision kept) `shouldBe` (soil, Revision revision)

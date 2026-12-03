@@ -951,6 +951,8 @@ decide svc st rid = \case
           invalid = Left (ShortRefused (RefusedInvalid "a replacement names a solid with no corner or a material the arena does not hold"))
           full = Left (ShortRefused (RefusedBusy BusyReceipts))
           packed = packRequest (arenaPalette arena) asked
+          shapeChanges = length [() | e ← requestEntries asked, cellShapeKey (entryObserved e) /= cellShapeKey (entryFinal e)]
+          obligationLimit = D.limitPendingObligations (configDiscovery config)
        in case standingOf op packed (arenaReceipts arena) of
             -- a free identity whose request cannot be packed names a cell the arena cannot hold, observed or final: invalid input,
             -- before any room or comparison
@@ -963,11 +965,14 @@ decide svc st rid = \case
               Conflict → fixed lid ls aid CConflicted
               InFlight → pure full
               fresh → case (resolved, packed) of
-                (Just _, Right request) → case fresh of
-                  Full → pure full
-                  _ →
-                    let tiles = packedTiles request
-                     in admitEdit lease (Just (replacePrecondition request)) (CReplace request) (editDemands tiles) (\here revision → R.SubmitReplacement rid here revision tiles)
+                (Just _, Right request)
+                  -- each cell whose shape changes needs a pending obligation: more of them than the limit holds can never fit
+                  | shapeChanges > obligationLimit → pure (Left (busyWhy (R.Invalid (R.EditTooLarge shapeChanges (fromIntegral obligationLimit)))))
+                  | otherwise → case fresh of
+                      Full → pure full
+                      _ →
+                        let tiles = packedTiles request
+                         in admitEdit lease (Just (replacePrecondition request)) (CReplace request) (editDemands tiles) (\here revision → R.SubmitReplacement rid here revision tiles)
                 _ → pure invalid
   -- A NARROWING is refused before admission when the pair is no narrowing (air, a side identity other than 0, a corner solid of
   -- mask 0, a target that equals or adds to the observed corners): no request, credit or reservation. A well-formed pair is

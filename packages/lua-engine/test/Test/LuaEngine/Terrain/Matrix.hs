@@ -535,7 +535,7 @@ spec = describe "Terrain matrices" $ do
           printed `shouldContain` ["alive\tfailure\tnot_found"]
 
   it "maps every failure the service can settle to a code the host declared, source_failure included, or to the host's own defect" $ do
-    forM_ [NotFound, ArenaClosed, StaleView, Definition (TooManyMaterials 4095), TooLarge (TooManyRuns 1024), SourceFailure "a region could not be read", NameInUse, AtCapacity CapacityObligations 2 1] $ \failure →
+    forM_ [NotFound, ArenaClosed, StaleView, Definition (TooManyMaterials 4095), TooLarge (TooManyRuns 1024), SourceFailure "a region could not be read", NameInUse, AtCapacity CapacityObligations] $ \failure →
       case terrainFailureReply failure of
         ProviderExpected found → expectedCode found `shouldSatisfy` (`elem` terrainCodes)
         other → expectationFailure (show failure <> " was not an expected failure: " <> take 80 (show other))

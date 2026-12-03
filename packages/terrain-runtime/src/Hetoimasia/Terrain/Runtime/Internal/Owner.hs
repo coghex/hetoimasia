@@ -1690,9 +1690,12 @@ slotOver svc task done = do
       HandleWaitReclaim _ _ → atomically (modifySt svc (\s → s {stateNeedsMaintenance = Set.insert aid (stateNeedsMaintenance s)}))
       HandleClosing → pure ()
       -- the edit does not fit what the arena can hold pending: it alone settles, with nothing written (internal work
-      -- refused so stays pending, above)
-      HandleCapacity capacity needed available →
-        forM_ (removalOf work) $ \rid → atomically (terminate svc rid (Failed (AtCapacity capacity needed available)))
+      -- refused so stays pending, above). Its grant counts toward internal work's turn, so edits queued behind it cannot
+      -- keep the discovery that makes room from the writer
+      HandleCapacity capacity →
+        forM_ (removalOf work) $ \rid → atomically $ do
+          modifySt svc (\s → s {stateExplicitRun = stateExplicitRun s + 1})
+          terminate svc rid (Failed (AtCapacity capacity))
       -- a revision or the store's version would wrap: the arena takes no further history. A removal
       -- that passed admission settles as superseded; internal work of the arena stops (it is offered
       -- again only when the committed version moves, which it can no longer do)
