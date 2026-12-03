@@ -858,18 +858,16 @@ keep is named by its birth, and so is one an ordinary removal or narrowing opens
 with none to join once a replacement has been made, because a void can die and
 its position be opened again, and the void opened there must not read the record
 of the old one. A closure names each class it rebuilds `RebuiltNode`: its content
-revision, the lowest tile of the class in (z, y, x) order, the axes along which
-each coordinate is a class of its own, and whether the class was known. With axes
-it names a family, which only a run or an area holds, and `instanceAt` gives a
-tile's member; a member with no record is a root with the family's knowledge.
-A tile no run covers has the void of the area that holds it, and of its source
+revision, the lowest tile of the class in (z, y, x) order and whether the class
+was known. It writes that class's root record, and a later closure that replaces
+the class deletes it: a name with no record is retired and answers only against
+the version that held it (`RetiredNode`). A tile no run covers has the void of the area that holds it, and of its source
 component when none does. A cell's node is named by the level no edit changes, so equal
 adjacent masks share a storage run and keep separate voids, and a split or
 coalescing of the run never renames one. A cell has at most one void. A node with
 no `KeyLink` record is an implicit singleton root: a source component is known
 exactly when the compiled source calls it exterior, an air run, a narrowed cell's
-void and a void born by a replacement are unknown, and a closure's class is what
-its name says. **Absent is confirmed
+void and a void born by a replacement are unknown. **Absent is confirmed
 unknown**, which is a different fact from a record the provider has not supplied
 (below).
 
@@ -1019,16 +1017,18 @@ off from the sky. `beginClosure env header provider allowance entries` puts a
 request to that entry. Every other answer is returned as it is
 (`ClosureDecided`), with no private record; `MaySeal` starts a preparation.
 `stepClosure env header provider private allowance` then does as much as the
-allowance affords and returns the private records to apply, until it returns one
-candidate. `stageClosure` runs the whole preparation over records in memory.
+allowance affords, until every write of the candidate has been handed over.
+`closureCandidate` makes the candidate of the finished preparation's writes, in
+the order handed over, and `stageClosure` runs the whole preparation over records
+in memory.
 
 | Step result | Meaning |
 | --- | --- |
-| `ClosureAdvanced writes` | apply the writes and step again |
-| `ClosureStaged candidate` | finished; apply it as any candidate |
-| `ClosureSuspended missing writes` | a terrain or private record was not supplied; apply the writes and step again once it is |
+| `ClosureAdvanced candidateWrites privateWrites` | keep the candidate writes (none until publication), apply the private ones and step again |
+| `ClosureFinished end` | every write is handed over: `closureCandidate end writes` |
+| `ClosureSuspended missing candidateWrites privateWrites` | a terrain or private record was not supplied; keep and apply as above, and step again once it is |
 | `ClosureOutdated` | the header is not the pinned authority; discard the preparation |
-| `CapacityBlocked` | one unit does not fit the allowance (the figure it needs), or the private records and the candidate do not fit the retained limit |
+| `CapacityBlocked` | the first unit does not fit the allowance (the resource, the figure its rejected charge would reach, the figure available), or the private records or the candidate do not fit the retained limit |
 
 **What is rebuilt.** The changed cells, the neighbours their final cells connect
 to, and every old void any of these belongs to, followed through edited and
@@ -1040,30 +1040,36 @@ Content advances once, and knowledge once exactly when a known class holds void
 that was not known. Obligations of rebuilt cells are finished; others keep their
 sequence. The links of the replaced classes are deleted.
 
+No rebuilt class is a family of voids that differ only in a coordinate: the domain
+reaches a box wider than a tile along an axis only through a connection along that
+axis.
+
 **Membership.** One rule writes it, from the old records, both final cells and
 the domain together. A source box of the domain gets an area naming its class; a
 run segment of the domain names its class itself, and a run that only named a
 source void goes; whatever an old area or run held outside the domain is written
-again unchanged. Boxes and run segments that can be one record are.
+again unchanged, and nothing of an area whose class is replaced. Boxes and run
+segments that can be one record are.
 
 **The grid.** Terrain can differ only at the lattice cuts, the ends of runs and
 the changed cells, and the name of a void only at the ends of areas and the
 coordinates forest nodes name. The work cuts every axis at each of these, and one
-level to each side of the first kind. A box of that grid holds one content under
-one name; one wider than a tile along an axis its void does not connect along is
-a family along that axis, so no level is ever enumerated.
+level to each side of the first kind, so no level is ever enumerated. The record
+boundaries are looked up as needed: `fetchBound` answers the least of a kind on an
+axis at or above a coordinate, or the greatest at or below it.
 
 **Private records.** Everything a preparation needs to continue is in records a
-`WorkProvider` serves by key: a record, the record of the least key above one and
-that of the greatest at or below one. It resumes from the immutable source, the
+`WorkProvider` serves by key: a record, and the record of the least key above one.
+It resumes from the immutable source, the
 pinned base and those records. No query, plan, operation or replay of the base
 reads them, and the header's bytes leave them out; dropping them discards the
 preparation and leaves the base, its revisions and obligations as they were. A
 step is a sequence of units, each atomic: one record, one changed cell, one face
-of one box, one box of an area, one stretch of a run, one obligation or one link.
-An allowance bounds a step's reads, writes, written bytes and scratch, private
-records included. The private records and the candidate are not bounded by one
-allowance; beside the base they are bounded by the retained limit.
+of one box, one box of an area, one stretch of a run, one obligation, one link or
+one write handed over. An allowance bounds a step's reads, writes, written bytes
+and scratch, private records and handed-over writes included; nothing is read or
+written that was not charged first. The private records and the candidate are not
+bounded by one allowance; beside the base they are bounded by the retained limit.
 
 **Cost.** For `S` records and lattice boxes and `B` grid boxes of the domain, the
 units and private records are `O(S + B)`, each found by ordered lookups. `B` is a
@@ -1080,14 +1086,14 @@ lookup included: removal and narrowing read at most 196 records
 writes are unchanged: no ordinary operation writes an area. A history with no
 closure is never asked for one.
 
-The store holds no closure: it refuses an area, a closure's name and a finished
-obligation as writes it cannot encode.
+The store holds no closure: it refuses an area, a closure's name, a finished
+obligation and a header that says its history holds one.
 
 ### The read set of an operation
 
 `stageRemovalTraced` and `stepDiscoveryTraced` are `stageRemoval` and `stepDiscovery` that also return a `ReadSet`: the
 records and the floor-run answers the provider gave the operation, in key order, exactly as the provider gave them, with the
-point and ordered lookups a history with a closure makes (`readAreas`, `readNexts`). They
+point, ordered and boundary lookups a history with a closure makes (`readAreas`, `readNexts`, `readBounds`). They
 are **additive**: the two original functions are `fst` of them and their results are unchanged (checked on every state
 of a drain and on removals). A read set holds only #661's own logical types and never a value the operation staged (a
 staged write lives in the overlay, which the set does not read). For a suspended operation it holds the records
@@ -1126,7 +1132,7 @@ top level. `queryKnownBoundary` returns the compressed
 boundary faces of a known source component one bounded **page** at a time (at most six per box of its class, never an
 enumeration of tiles): a page scans at most `limitBoundaryFaces` boxes of the class and returns
 at most as many faces, possibly none when the boxes it scans lie inside the class, with the
-box identity where the next page resumes; the cursor is that identity, resumed by a seek in an ordered
+`BoundaryCursor` where the next page resumes (`boundaryStart` is the first): the box identity, resumed by a seek in an ordered
 member index built once with the environment (charged once, 32 bytes a node, in `envSharedBytes`), so
 a late page never walks the boxes before it and `pageVisited` stays within the limit on every page.
 The page's bytes are charged before it is built, validation requires the scratch to cover the class
@@ -1137,10 +1143,12 @@ the same answers from the retained records alone.
 In a history that holds a closure a source component can be several classes, or
 none. `queryComponentParts` gives the classes of the cells of the component whose
 void still shares volume with the source's, and `queryComponentKnown` holds when
-there is at least one and all are known. `queryKnownBoundary` lists the faces of
-the known ones whose far side is not itself one, each as wide as one grid box on
-both sides, so what lies across is the same over all of it; its page position
-counts grid boxes. These three read every record, so the read limit bounds them.
+there is at least one and all are known. `queryKnownBoundary` lists each face of
+a known one across which its void does not continue into its own class, each as
+wide as one grid box on both sides, so what lies across is the same over all of
+it. A page resumes from a grid position, looks up only what its boxes need and
+ends early rather than overflow a resource. The other two walk every grid box of
+the component, so the read limit bounds them.
 `queryCellClass` gives the class of the void one tile holds.
 
 ### Regions
@@ -1179,9 +1187,9 @@ region, never with its 8,192 cells otherwise. State, ownership and lifetime: non
 
 An operation reads through a `Provider`, a bounded window, never the whole history:
 an exact record lookup, a floor lookup of the run, with its payload, at or below a level, the
-area that holds a tile (`fetchArea`) and the record of the least key above one (`fetchNext`).
-`providerRebuilt` tells a query whether the history holds a closure; an operation takes that
-from its header. A
+area that holds a tile (`fetchArea`), the record of the least key above one (`fetchNext`) and
+a boundary lookup (`fetchBound`). `providerRebuilt` tells a query whether the history holds a
+closure; an operation takes that from its header, and `recordProvider` is given the header. A
 record the provider answers `Unavailable` suspends the operation with its obligation
 intact (`EditSuspended`, `Stalled`, `HaltSuspended`, `MissingRecord`). It is never
 read as absent, as air, as newly forgotten fog or as proof that no connection exists,
@@ -1189,7 +1197,8 @@ and pristine source state is never regenerated in place of a record the model wa
 given. `retainedFromRecords` rebuilds a `Retained` value from a header and its records
 after checking that they are a legitimate state (kinds match their keys, a run lies
 inside the supported range `[-2^62, 2^62]`, a mask is nonzero, an exact run holds a solid, a name
-is one the header's history can have made, by no later than its content revision, a chain ends
+is one the header's history can have made, after the first content revision and no later than
+the header's, a closure's name held by a run or an area has its record, a chain ends
 at a stored root, areas lie inside the supported range and never overlap, the finished
 obligations are those the header counts, and runs of a column are disjoint and no two that
 touch could be one, so discovery and the existing `Changes` consumers cannot disagree about a
