@@ -2324,17 +2324,22 @@ queryResolvedCell env prov tile = runQuery env prov (nowCell <$> cellNow tile)
 
 -- | Whether a source component's class is known. A component of the compiled
 -- source is known exactly when its class holds an exterior component or has
--- been joined to known space. In a rebuilt history it is known when its
--- surviving void has at least one class ('queryComponentParts') and every one is
--- known.
+-- been joined to known space. After a replacement, certified or not, it is known
+-- when its surviving void has at least one class ('queryComponentParts') and every
+-- one is known.
 queryComponentKnown ∷ Env → Provider → ComponentKey → Observed Bool
 queryComponentKnown env prov key = runQuery env prov $
-  if providerRebuilt prov
+  if answersFromTerrain prov
     then do
       -- the first unknown part settles the answer
       parts ← survivingParts (not . partKnown) key
       pure (not (null parts) && all partKnown parts)
     else nodeKnown (SrcNode key)
+
+-- | Whether a whole-component reader walks what survives: a replacement, certified or not, can
+-- consume a void or give a reopened one a new class, so the compiled source no longer says.
+answersFromTerrain ∷ Provider → Bool
+answersFromTerrain prov = providerRebuilt prov || providerReplaced prov
 
 -- | The classes of a source component's surviving void: of every cell of the component whose
 -- current void shares positive volume with its source void. None when nothing survives. It walks
@@ -2343,7 +2348,7 @@ queryComponentKnown env prov key = runQuery env prov $
 -- replacement can consume a void or give a reopened one a new class.
 queryComponentParts ∷ Env → Provider → ComponentKey → Observed [Node]
 queryComponentParts env prov key = runQuery env prov $
-  if providerRebuilt prov || providerReplaced prov
+  if answersFromTerrain prov
     then do
       parts ← survivingParts (const False) key
       pure (Set.toAscList (Set.fromList (map partRoot parts)))
@@ -2426,9 +2431,26 @@ survivingParts settles key = do
         here ← partAt box upper
         spend (ChargeOutput (maybe 0 (const boundaryFaceBytes) here))
         let acc' = maybe acc (: acc) here
+            onwards further = maybe (members (found + 1) further) (\next → boxes found range next further) (followingBox range box upper)
         if maybe False settles here
           then pure acc'
-          else maybe (members (found + 1) acc') (\next → boxes found range next acc') (followingBox range box upper)
+          else do
+            each ← ownLevels . nowRun <$> cellNow (boxTile box)
+            if each then levels box upper (keyAlong AxisZ box + 1) acc' onwards else onwards acc'
+      -- a mask or exact run that names nothing gives each level a class of its own, and a box
+      -- can span many of them; each is found and charged
+      levels box upper@(_, _, high) level acc onwards
+        | level >= high = onwards acc
+        | otherwise =
+            partAt (setAlong AxisZ level box) upper >>= \case
+              Just part → do
+                spend (ChargeOutput boundaryFaceBytes)
+                if settles part then pure (part : acc) else levels box upper (level + 1) (part : acc) onwards
+              Nothing → levels box upper (level + 1) acc onwards
+      ownLevels = \case
+        Just (_, RunValue (BodyMask _) Nothing) → True
+        Just (_, RunValue (BodyExact _) Nothing) → True
+        _ → False
   members 0 []
 
 -- | One page of a known component's compressed boundary. The description is
@@ -2466,11 +2488,11 @@ boundaryStart = BoundaryBox 0
 -- through the same function as every read and write, before the page is built; a
 -- limit too small for a page is refused ('QueryCapacity'). It describes the
 -- immutable source; a removal's effect on a boundary is read cell by cell with
--- 'queryCell'. The whole description is the pages in order. A rebuilt history
--- answers from its current terrain instead ('rebuiltBoundary').
+-- 'queryCell'. The whole description is the pages in order. After a replacement
+-- it answers from the current terrain instead ('rebuiltBoundary').
 queryKnownBoundary ∷ Env → Provider → ComponentKey → BoundaryCursor → Observed (Maybe BoundaryPage)
 queryKnownBoundary env prov key from
-  | providerRebuilt prov = runQuery env prov (Just <$> rebuiltBoundary key from)
+  | answersFromTerrain prov = runQuery env prov (Just <$> rebuiltBoundary key from)
 queryKnownBoundary env prov key cursor = runQuery env prov $ do
   from ← case cursor of
     BoundaryBox n → pure (max 0 n)

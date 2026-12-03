@@ -1131,9 +1131,25 @@ spec = describe "DiscoveryClosure" $ do
             other → error ("fill: " <> show other)
           reopened = drain w (dig w (2, 2, 2) filled)
       partsOf filled `shouldBe` Right []
+      observedValue (queryComponentKnown (worldEnv w) (retainedProvider filled) key) `shouldBe` Right False
+      fmap (fmap pageFaces) (observedValue (queryKnownBoundary (worldEnv w) (retainedProvider filled) key boundaryStart))
+        `shouldBe` Right (Just [])
       case classOf w reopened (2, 2, 2) of
         Just node → partsOf reopened `shouldBe` Right [node]
         Nothing → expectationFailure "the reopened cell has no class"
+
+  describe "a component under a run whose levels are voids of their own" $
+    it "reports the class of every level, as a point query does" $ do
+      let w = sealedWorld "ramps" (Window (0, 5) (0, 5) (0, 12)) [PatchSpec 2 2 1 11 (SpecSolid "stone" 1), PatchSpec 3 2 1 11 SpecAir]
+          records = [(KeyRun (mustColumn 2 2) 1, RecMaskRun 11 (mask 7))]
+          ret = either (error . show) id (retainedFromRecords (forgedHeader False records) {hReplaced = True} records)
+          key = componentAt w (3, 2, 5)
+      case observedValue (queryComponentParts (worldEnv w) (retainedProvider ret) key) of
+        Right found → forM_ [1 .. 10] $ \z → do
+          let own = CellNode (mustColumn 2 2) (fromInteger z)
+          classOf w ret (2, 2, z) `shouldBe` Just own
+          found `shouldSatisfy` elem own
+        other → expectationFailure (show other)
 
   describe "identities that no void holds" $ do
     it "are refused for a source component a closure divided and for a class later fills consume" $ do
@@ -1325,6 +1341,11 @@ spec = describe "DiscoveryClosure" $ do
           apart = SrcNode (componentAt w (3, 5, 2))
           joined = [(KeyLink apart, RecChild tunnelSource), (KeyLink tunnelSource, RecRoot (Root 2 True))]
       case closed w (either (error . show) id (retainedFromRecords (forgedHeader False joined) joined)) cut of
+        Left (Corrupt (RetiredNode _)) → pure ()
+        other → expectationFailure (show other)
+      -- the same component, a root with no record, named by a run in the tunnel
+      let written = [(KeyRun (mustColumn 3 2) 2, RecRunWith 3 (RunValue BodySource (Just apart)))]
+      case closed w (either (error . show) id (retainedFromRecords (forgedHeader False written) written)) cut of
         Left (Corrupt (RetiredNode _)) → pure ()
         other → expectationFailure (show other)
 

@@ -115,11 +115,14 @@ data Phase
     Runs !(Maybe (Column, Int64)) !(Maybe Open)
   | -- | Finishing the obligations from this sequence on.
     Todos !Word64
+  | -- | Looking at the dissolved roots after this one for a source component that has no record.
+    Roots !(Maybe Node)
   | -- | Deleting the links of dissolved classes after this key.
     Links !(Maybe RecordKey)
-  | -- | Looking through the source component a deleted link names for a void it still names
-    -- outside the domain: the link's key, the member of the component and the box in it.
-    SourceCheck !RecordKey !Int !(Maybe BoxKey)
+  | -- | Looking through a dissolved source component for a void it still names outside the
+    -- domain: its name, the link cursor to resume ('Nothing' for a root with no record, whose
+    -- walk resumes at the dissolved roots), the member of the component and the box in it.
+    SourceCheck !Node !(Maybe RecordKey) !Int !(Maybe BoxKey)
   | -- | Comparing each surviving class's root with the records counted for it, from after this root.
     Counts !(Maybe Node)
   | -- | Every output is written: the candidate is read from the private records.

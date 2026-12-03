@@ -588,17 +588,26 @@ perform env hdr phase = case phase of
     -- a void outside the domain must not still be named by a class that goes
     outsideNames cursor (areaNode area)
     nextInside env (boxKeyOf (areaLower area)) (areaUpper area) cursor >>= next . maybe (OldAreas (Just (KeyArea (areaLower area)))) (DeadArea area)
-  SourceCheck key found box → case key of
-    KeyLink (SrcNode source) → case componentMemberFrom (envConn env) (envMembers env) source found of
-      Nothing → next (Links (Just key))
-      Just (at, Nothing) → next (SourceCheck key (at + 1) Nothing)
+  -- a root with no record is not met among the links
+  Roots cursor →
+    lift (privateAbove (maybe (WorkClass (BoxKey maxBound maxBound maxBound)) WorkDissolved cursor)) >>= \case
+      Just (WorkDissolved node, _) → do
+        stored ← lift (getRec (KeyLink node))
+        case (node, stored) of
+          (SrcNode _, Nothing) → next (SourceCheck node Nothing 0 Nothing)
+          _ → next (Roots (Just node))
+      _ → next (Links Nothing)
+  SourceCheck name resume found box → case name of
+    SrcNode source → case componentMemberFrom (envConn env) (envMembers env) source found of
+      Nothing → next (maybe (Roots (Just name)) (Links . Just) resume)
+      Just (at, Nothing) → next (SourceCheck name resume (at + 1) Nothing)
       Just (at, Just range) → case box of
-        Nothing → next (SourceCheck key at (Just (rangeLowest range)))
+        Nothing → next (SourceCheck name resume at (Just (rangeLowest range)))
         Just cursor → do
-          outsideNames cursor (SrcNode source)
+          outsideNames cursor name
           nextInside env (rangeLowest range) (rangeUpper range) cursor >>= next . \case
-            Just further → SourceCheck key at (Just further)
-            Nothing → SourceCheck key (at + 1) Nothing
+            Just further → SourceCheck name resume at (Just further)
+            Nothing → SourceCheck name resume (at + 1) Nothing
     _ → lift (corrupt BadAccounting)
   ProbeArea area cursor → member cursor >>= \case
     -- the domain reaches into it: its record goes, and what lies outside the domain is written again
@@ -634,7 +643,7 @@ perform env hdr phase = case phase of
         _ → next (NewAreas (Just key) open)
   Runs position open → runs env hdr position open
   Todos sequence'
-    | sequence' >= hTail hdr → next (Links Nothing)
+    | sequence' >= hTail hdr → next (Roots Nothing)
     | otherwise → do
         lift (getRec (KeyTodo sequence')) >>= \case
           Just (RecTodo (Todo tile done))
@@ -657,7 +666,7 @@ perform env hdr phase = case phase of
             -- a run or area outside the domain is looked at where it is rewritten; a source
             -- component's name also holds voids no record writes
             case node of
-              SrcNode _ → next (SourceCheck key 0 Nothing)
+              SrcNode _ → next (SourceCheck node (Just key) 0 Nothing)
               _ → next (Links (Just key))
           else do
             -- a link that survives into a history with a closure must keep that history's bound:
