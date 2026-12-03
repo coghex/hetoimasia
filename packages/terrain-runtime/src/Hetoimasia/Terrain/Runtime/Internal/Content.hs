@@ -19,6 +19,7 @@ module Hetoimasia.Terrain.Runtime.Internal.Content
   , prepareRemoval
   , prepareNarrowing
   , rebuildCell
+  , regionFootprint
 
     -- * Replacement
   , ReplaceVerdict (..)
@@ -42,7 +43,7 @@ import qualified Hetoimasia.Terrain.Query as Q
 import Hetoimasia.Terrain.Palette (Palette, internCell)
 import Hetoimasia.Terrain.Residency
 import Hetoimasia.Terrain.Resident
-import Hetoimasia.Terrain.Segment (segmentMetadataBytes, segmentPayloadBytes)
+import Hetoimasia.Terrain.Segment (segmentMetadataBytes, segmentPayloadBytes, segmentStart)
 import Hetoimasia.Terrain.Shape (CornerMask, cornerMaskValue)
 import Hetoimasia.Terrain.Source (Source)
 
@@ -208,19 +209,26 @@ judgeReplacement source changes entries
 -- keeps every other cell as it was and the cell becomes the one the edit left (air for a removal, the
 -- corner solid of a narrowing: 'replaceResidentCell'), over the residency as it is now. A re-derivation
 -- would rebuild the whole segment from the runs the edit read, which are only those around its cell.
--- Measures what the patched segment accounts beyond the old one (an edit adds no material: the
--- palette holds the cell's material already, and interning it changes nothing). Bounded (one segment)
--- and pure.
-rebuildCell ∷ Palette → Resident → TileCoord → Cell → Either String (Palette, Resident, Word64)
+-- An edit adds no material: the palette holds the cell's material already, and interning it changes
+-- nothing. Bounded (one segment) and pure.
+rebuildCell ∷ Palette → Resident → TileCoord → Cell → Either String (Palette, Resident)
 rebuildCell palette0 resident tile cell = do
   let TileCoord x y z = tile
-      column = Column x y
-      bytesOf r = let (_, payload, metadata) = columnsSegmentStats r [column] in payload + metadata
   (packed, palette) ← either (Left . show) Right (internCell cell palette0)
-  resident' ← either (Left . show) Right (replaceResidentCell resident column (axisValue z) packed)
-  let before = bytesOf resident
-      after = bytesOf resident'
-  Right (palette, resident', if after > before then after - before else 0)
+  resident' ← either (Left . show) Right (replaceResidentCell resident (Column x y) (axisValue z) packed)
+  Right (palette, resident')
+
+-- | The bytes a region's resident detail occupies, counted as the residency model charges a region: its
+-- metadata, an index entry for each column of its coverage, and each segment it holds there. Bounded by
+-- one region.
+regionFootprint ∷ Resident → RegionCoord → Coverage → Either String Word64
+regionFootprint resident region@(RegionCoord _ _ rz) cover = do
+  pieces ← realPieces region cover
+  let columns = Set.toList (Set.fromList (map fst pieces))
+      bottom = toInteger rz * regionLevelsInteger
+      here segment = let at = toInteger (axisValue (segmentStart segment)) in at >= bottom && at < bottom + regionLevelsInteger
+      segments = [segment | c ← columns, segment ← residentSegments resident c, here segment]
+  Right (regionMetadataBytes + fromIntegral (length columns * columnIndexBytes + sum [segmentPayloadBytes s + segmentMetadataBytes s | s ← segments]))
 
 -- | Keep only the resident detail inside the given regions. The result shares no
 -- unaccounted detail with the original: a snapshot built from it holds exactly

@@ -410,6 +410,8 @@ data EditReservation = EditReservation
   , erRevision ∷ !Revision
   , erRetained ∷ !Word64
   , erStaging ∷ !Word64
+  , -- | Whether a removal was submitted, rather than a replacement.
+    erRemoval ∷ !Bool
   }
   deriving stock (Eq, Show)
 
@@ -640,13 +642,19 @@ data RequestInfo = RequestInfo
   , -- | The edit's resident growth reserved now and still waiting for victims.
     requestResidentActive ∷ !Word64
   , requestResidentDeferred ∷ !Word64
+  , -- | The cell a removal is for; none for a replacement or a query.
+    requestRemovalCell ∷ !(Maybe Coverage)
   , -- | The regions an edit changes, each with the cells it writes there; none for a query.
     requestEditCells ∷ ![(RegionCoord, Coverage)]
   }
   deriving stock (Eq, Show)
 
 modelRequests ∷ Model → [RequestInfo]
-modelRequests m = [RequestInfo r (rqArena x) (rqRegions x) (isJust (rqEdit x)) (rqActive x) (rqDeferred x) (maybe [] erParts (rqEdit x)) | (r, x) ← Map.toAscList (mRequests m)]
+modelRequests m = [RequestInfo r (rqArena x) (rqRegions x) (isJust (rqEdit x)) (rqActive x) (rqDeferred x) (removalCell x) (maybe [] erParts (rqEdit x)) | (r, x) ← Map.toAscList (mRequests m)]
+  where
+    removalCell x = case rqEdit x of
+      Just EditReservation {erRemoval = True, erParts = [(_, cover)]} → Just cover
+      _ → Nothing
 
 modelHolds ∷ Model → [(HoldId, ArenaId, HoldKind, [RegionCoord])]
 modelHolds m = [(h, hdArena x, hdKind x, hdRegions x) | (h, x) ← Map.toAscList (mHolds m)]
@@ -709,10 +717,10 @@ run m = \case
                 }
             (m2, gone, cancelling) = pruneJobs (foldl' (flip withdrawOwner) m1 owners)
         Right (m2, ArenaRetirement gone cancelling)
-  SubmitQuery rid a rev demands → submit m rid a rev demands []
-  SubmitRemoval rid a rev tile → submit m rid a rev (cellDemands [tile]) [tile]
+  SubmitQuery rid a rev demands → submit m rid a rev demands [] False
+  SubmitRemoval rid a rev tile → submit m rid a rev (cellDemands [tile]) [tile] True
   SubmitReplacement rid a rev tiles
-    | wellShaped → submit m rid a rev (cellDemands tiles) tiles
+    | wellShaped → submit m rid a rev (cellDemands tiles) tiles False
     | otherwise → Left (Invalid EmptyDemand)
     where
       wellShaped = case tiles of
@@ -1100,9 +1108,9 @@ cellDemands tiles =
   ]
 
 -- | Accept a request for these demands; the tiles are the cells an edit writes, none for a query. An edit
--- reserves a removal's figures for each cell.
-submit ∷ Model → RequestId → ArenaId → Revision → [RegionDemand] → [TileCoord] → Run
-submit m rid a rev demands tiles = do
+-- reserves a removal's figures for each cell, and is marked when it was submitted as a removal.
+submit ∷ Model → RequestId → ArenaId → Revision → [RegionDemand] → [TileCoord] → Bool → Run
+submit m rid a rev demands tiles removal = do
   if Map.member rid (mRequests m) then Left (Invalid (DuplicateRequest rid)) else Right ()
   arena ← liveArena m a
   if arRevision arena /= rev then Left (Stale (RevisionMismatch (arRevision arena) rev)) else Right ()
@@ -1118,7 +1126,7 @@ submit m rid a rev demands tiles = do
   let (m1, admission, funding) = applyPlan m a (OwnerRequest rid) plan
       reservation
         | null tiles = Nothing
-        | otherwise = Just (EditReservation [(demandRegion d, demandCoverage d) | d ← demands] rev (cells * removalRetainedBytes) (cells * removalStagingBytes))
+        | otherwise = Just (EditReservation [(demandRegion d, demandCoverage d) | d ← demands] rev (cells * removalRetainedBytes) (cells * removalStagingBytes) removal)
       (active, deferred, awaiting) = fromMaybe (0, 0, Map.empty) funding
       request = Request a (map demandRegion demands) recordBytes reservation active deferred awaiting
   Right (m1 {mRequests = Map.insert rid request (mRequests m1)}, Accepted admission)
@@ -1375,14 +1383,15 @@ commitEdit m rid newRev actual reported = do
     RegionGrowth given
       | sort (map fst given) == sort (map fst parts) → Right (Map.fromList given)
     _ → Left (ContractFailure (EditRegionsMismatch rid))
-  let growth = sum (Map.elems growths)
+  -- summed exactly: the reports are the caller's, and a wrapped total would pass the reservation check below
+  let growth = sum (map toInteger (Map.elems growths))
   arena ← liveArena m a
   if arRevision arena /= erRevision reservation then Left (Stale (RevisionMismatch (arRevision arena) (erRevision reservation))) else Right ()
   if newRev <= arRevision arena then Left (ContractFailure (RevisionNotAdvancing (arRevision arena) newRev)) else Right ()
   if actual > erRetained reservation then Left (ContractFailure (CommitExceedsReservation (erRetained reservation) actual)) else Right ()
   -- The rebuilt segments' growth must have been funded, not merely promised.
   if rqDeferred request > 0 then Left (ContractFailure (EditNotFunded rid)) else Right ()
-  if growth > rqActive request then Left (ContractFailure (ResidentGrowthExceedsReservation (rqActive request) growth)) else Right ()
+  if growth > toInteger (rqActive request) then Left (ContractFailure (ResidentGrowthExceedsReservation (rqActive request) (fromInteger (min growth (toInteger (maxBound ∷ Word64)))))) else Right ()
   targets ← forM parts $ \(region, cover) → case Map.lookup (a, region) (mTargets m) of
     Just t@Target {tgResident = Just r}
       | not (rsEvicting r) && coverageSubset cover (rsCoverage r) → Right (region, t)

@@ -788,8 +788,9 @@ data StagedWork
   = StagedAnswer !Answer
   | -- | The staged content change of a whole-cell removal or of a narrowing.
     StagedEdit !Prepared
-  | -- | What a replacement found when its cells were read: only the verdict is kept.
-    StagedReplacement !ReplaceVerdict
+  | -- | What a replacement found when its cells were read: the verdict, and the store version they were read at. A version published
+    -- since, whether it changed content or not, stages the replacement again.
+    StagedReplacement !ReplaceVerdict !Word64
   | -- | An attach, decided in the arbitration itself.
     StagedControl
   | -- | A request whose outcome was fixed at its admission ('CFixed'), delivered in the arbitration itself.
@@ -1181,6 +1182,8 @@ data GatherTask = GatherTask
   , gatherKnowledge ∷ !Revision
   , -- | The arena's residency generation, read in the transaction that took the pin.
     gatherGeneration ∷ !Word64
+  , -- | The arena's store version when the pin was taken.
+    gatherStore ∷ !Word64
   , gatherWake ∷ !Wake
   }
 

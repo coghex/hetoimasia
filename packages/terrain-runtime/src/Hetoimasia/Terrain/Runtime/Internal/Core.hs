@@ -140,8 +140,8 @@ import Hetoimasia.Terrain.Runtime.Store.Internal.Admission (Admission, Grant)
 import qualified Hetoimasia.Terrain.Residency as R
 import Hetoimasia.Terrain.Residency (ArenaId (..), HoldId (..), RegionDemand, RequestId (..), Revision (..), ViewId (..))
 import Hetoimasia.Terrain.Runtime.Internal.Content
-import Hetoimasia.Terrain.Runtime.Internal.Receipts (Claim (..), Standing (..), acknowledgeSlot, emptyReceiptTable, packRequest, releaseSlot, reserveSlot, slotsHeld, standingOf)
-import Hetoimasia.Terrain.Runtime.Receipt (Acknowledgment (..), EditReceipt (..), OperationId, ReceiptEntry (..), ReceiptRequest, maxReceiptEntries, receiptSlots, receiptTableBytes, requestEntries, requestIncarnation, requestRevision)
+import Hetoimasia.Terrain.Runtime.Internal.Receipts (Claim (..), Standing (..), acknowledgeSlot, emptyReceiptTable, packRequest, releaseSlot, reserveSlot, standingOf)
+import Hetoimasia.Terrain.Runtime.Receipt (Acknowledgment (..), EditReceipt (..), OperationId, ReceiptEntry (..), ReceiptRequest, maxReceiptEntries, receiptTableBytes, requestEntries, requestIncarnation, requestRevision)
 import Hetoimasia.Terrain.Runtime.Internal.Snapshot
 import Hetoimasia.Terrain.Resident (ResidentStats (..), columnIndexBytes, discardRegion, residentStats)
 import Hetoimasia.Terrain.Segment (maxSegmentPayloadBytes)
@@ -513,7 +513,7 @@ data EditEffect = EditAdvances | EditUnchanged | EditStale | EditSeals
 editEffect ∷ Cmd → StagedWork → ArenaId → Arena → Maybe EditEffect
 editEffect cmd work aid arena = case work of
   StagedEdit prepared → Just (unlessStale (removalEffect prepared))
-  StagedReplacement verdict → Just (unlessStale (replacementEffect verdict))
+  StagedReplacement verdict _ → Just (unlessStale (replacementEffect verdict))
   _ → Nothing
   where
     unlessStale effect = if preconditionStale aid arena precondition then EditStale else effect
@@ -853,16 +853,12 @@ decide svc st rid = \case
             resolveReplacements
               (arenaSource arena)
               [CellReplacement (entryTile e) (entryObserved e) (entryFinal e) | e ← requestEntries asked]
-          invalid = Left (ShortRefused (RefusedInvalid "a replacement names a solid with no corner or a final material the arena does not hold"))
+          invalid = Left (ShortRefused (RefusedInvalid "a replacement names a solid with no corner or a material the arena does not hold"))
           full = Left (ShortRefused (RefusedBusy BusyReceipts))
        in case standingOf op (packRequest (arenaPalette arena) asked) (arenaReceipts arena) of
-            -- a free identity whose request is valid and cannot be packed observed a material the arena does not hold: no cell
-            -- matches it, so it is stale, after the room check as every comparison is
-            Nothing → pure $ case resolved of
-              Nothing → invalid
-              Just _
-                | slotsHeld (arenaReceipts arena) >= receiptSlots → full
-                | otherwise → Left (ShortFailed StaleView)
+            -- a free identity whose request cannot be packed names a cell the arena cannot hold, observed or final: invalid input,
+            -- before any room or comparison
+            Nothing → pure invalid
             Just held → case held of
               -- A REPLAY OR A CONFLICT IS AN ORDINARY REQUEST whose outcome the table fixed at admission: it takes a command slot and a
               -- record as any request does, and settles through the owner's arbitration, with its host's eligibility, delivery and
@@ -1738,11 +1734,10 @@ readmitSTM svc rid = do
   forM_ (Map.lookup rid (stateRequests st)) $ \req →
     forM_ (reqArena req >>= \aid → (,) aid <$> Map.lookup aid (stateArenas st)) $ \(aid, arena) →
      -- a narrowing whose precondition the arena has moved past can only settle stale_view: nothing of it is gathered, planned or
-     -- written. (A removal keeps its turn: a cancellation may still win until its host is eligible.)
+     -- written. (A removal or a replacement keeps its turn: a cancellation
+     -- may still win until its host is eligible.)
      case reqCmd req of
       CNarrow _ _ _ (Just (Precondition pa pr)) | pa /= aid || pr /= arenaRevision arena → terminate svc rid (Failed StaleView)
-      -- a replacement likewise: its precondition is the request's own
-      CReplace _ precondition | preconditionStale aid arena (Just precondition) → terminate svc rid (Failed StaleView)
       _ → do
         when (reqModel req) (withdrawRecord svc rid req)
         case demandFor (arenaSource arena) emptyChanges (reqCmd req) of

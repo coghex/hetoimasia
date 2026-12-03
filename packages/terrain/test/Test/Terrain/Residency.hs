@@ -1731,6 +1731,7 @@ editSpec = describe "retained edits" $ do
     m4 ← loadCell m0 1 (reg 5 0 0) (cell 0 0 0) >>= \m → withdraw m 1
     m5 ← loadCell m4 2 (reg 6 0 0) (cell 0 0 0) >>= \m → withdraw m 2
     (m6, waiting) ← stepOk m5 (SubmitRemoval (RequestId 3) a1 rev0 (tileAt 0 0 0))
+    map requestRemovalCell (modelRequests m6) `shouldBe` [Just (cell 0 0 0)]
     admissionDeferred (admission waiting) `shouldBe` 80 + 66
     ledgersOf m6 `shouldBe` Ledgers (676, 324) (0, 72) (224, 332 + 576)
     -- The job waits; the removal cannot commit before its growth is funded.
@@ -1742,12 +1743,18 @@ editSpec = describe "retained edits" $ do
     sort (map snd (admissionJobs (admission accepted))) `shouldBe` [reg 0 0 0, reg 1 0 0]
     [sort (requestRegions r) | r ← modelRequests m1] `shouldBe` [[reg 0 0 0, reg 1 0 0]]
     [sort (map fst (requestEditCells r)) | r ← modelRequests m1] `shouldBe` [[reg 0 0 0, reg 1 0 0]]
+    map requestRemovalCell (modelRequests m1) `shouldBe` [Nothing]
     m2 ← loadAll m1
     -- the commit names exactly the regions the request was accepted for
     stepRefused m2 (ReplacementCommitted (RequestId 1) (Revision 1) 0 [(reg 0 0 0, 0)])
       `shouldReturn` ContractFailure (EditRegionsMismatch (RequestId 1))
     stepRefused m2 (RemovalCommitted (RequestId 1) (Revision 1) 0 0)
       `shouldReturn` ContractFailure (EditRegionsMismatch (RequestId 1))
+    -- growth is summed exactly: two reports whose Word64 sum would wrap to zero are refused, and the model is as it was
+    stepRefused m2 (ReplacementCommitted (RequestId 1) (Revision 1) 0 [(reg 0 0 0, maxBound), (reg 1 0 0, 1)])
+      >>= (`shouldSatisfy` \case
+        ContractFailure (ResidentGrowthExceedsReservation _ reported) → reported == maxBound
+        _ → False)
     (m3, committed) ← stepOk m2 (ReplacementCommitted (RequestId 1) (Revision 1) 0 [(reg 1 0 0, 0), (reg 0 0 0, 0)])
     reportDecision committed `shouldSatisfy` \case
       Committed (Revision 1) _ [] [] [] → True

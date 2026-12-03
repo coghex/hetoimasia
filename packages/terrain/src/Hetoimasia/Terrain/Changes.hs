@@ -105,7 +105,7 @@ import Data.Bits (complement, (.&.))
 import Data.Int (Int64)
 import Data.List (find)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (isNothing)
+import Data.Maybe (fromMaybe, isNothing)
 import Hetoimasia.Terrain.Cell
 import Hetoimasia.Terrain.Coordinate
 import Hetoimasia.Terrain.Internal.Cell (ZRange (..))
@@ -407,7 +407,8 @@ replaceCells limits source entries changes = case resolveReplacements source ent
            in assignRange (Column x y) level (level + 1) (const (retainFinal (sourceCellIn (viewOf tile) level) (replaceFinal e))) acc
     viewOf (TileCoord x y _) = columnView source changes (Column x y)
 
--- | The entries of a request, each final cell naming the source's own identifier for its material,
+-- | The entries of a request, each cell naming the source's own identifier for its material (an observed
+-- cell of a material the source does not declare is left as it is, and is stale),
 -- or 'Nothing' when the request is malformed: no entry, more than two, two entries naming one tile, a
 -- corner solid with mask 0 as an observed or a final cell, or a final cell naming a material the
 -- source does not declare. Decided from the request and the source's declared materials alone,
@@ -426,9 +427,9 @@ resolveReplacements source entries = case (shaped, traverse own entries) of
     malformed e = unsolid (replaceObserved e) || unsolid (replaceFinal e)
     unsolid (CornerSolid _ mask) = cornerMaskValue mask == 0
     unsolid _ = False
-    -- The final cell with the source's own identifier for its material, so an exact run retains a
-    -- reference the source owns, never the caller's copy.
-    own e = (\final → e {replaceFinal = final}) <$> ownCell source (replaceFinal e)
+    -- Both cells with the source's own identifier for their material, so an exact run, and a command held
+    -- until its settlement, retain references the source owns, never the caller's copies.
+    own e = (\final → e {replaceObserved = fromMaybe (replaceObserved e) (ownCell source (replaceObserved e)), replaceFinal = final}) <$> ownCell source (replaceFinal e)
 
 -- | The source's own copy of a cell: 'Nothing' when it names a material the source does not declare.
 ownCell ∷ Source → Cell → Maybe Cell

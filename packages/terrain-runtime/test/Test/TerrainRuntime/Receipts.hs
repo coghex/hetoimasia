@@ -144,6 +144,8 @@ spec = describe "An arena's edit receipts" $ do
       slots svc lease >>= (`shouldBe` Just (receiptSlots, 0))
       let extra = fromIntegral receiptSlots + 1
       replaceAt svc lease (op extra) asked  <&> refusedWith >>= (`shouldBe` Just (RefusedBusy BusyReceipts))
+      -- and before the room check: a cell the arena cannot pack is invalid with the table full
+      replaceAt svc lease (op extra) (requestOf 0 [removing airAt unknownSolid]) <&> refusedWith >>= (`shouldSatisfy` \case Just (RefusedInvalid _) → True; _ → False)
       -- the refusal reserved nothing, and replay at capacity needs no slot
       slots svc lease >>= (`shouldBe` Just (receiptSlots, 0))
       replaced svc lease 3 asked >>= (`shouldBe` Right (unchanged 3))
@@ -209,9 +211,12 @@ spec = describe "An arena's edit receipts" $ do
       slots svc lease >>= (`shouldBe` Just (0, 0))
       -- admitted at the current revision, then overtaken by another edit before its host is eligible
       host ← newHost False
-      void (okOf (replaceWith svc (hostEndpoint svc Nothing host) lease (op 2) (requestOf 0 [removing solidAt solid]) ))
+      overtaken ← okOf (replaceWith svc (hostEndpoint svc Nothing host) lease (op 2) (requestOf 0 [removing solidAt solid]) )
       slots svc lease >>= (`shouldBe` Just (1, 1))
       void (removeCell' svc lease (tile 0 0 6))
+      -- it is staged as stale and waits for its host: nothing is delivered before the grant
+      waitFor (stagedEditEffect svc overtaken >>= check . (== Just StagedStale))
+      settledOf host >>= (`shouldBe` [])
       grant host
       waitFor (readTVar (hostSettled host) >>= check . not . null)
       settledOf host >>= (`shouldBe` [Failed StaleView])
@@ -264,11 +269,13 @@ spec = describe "An arena's edit receipts" $ do
       mkReceiptRequest (ArenaId 0) (Revision 0) [removing solidAt solid, holding solidAt solid] `shouldBe` Left RequestDuplicatePosition
       let refused request = replaceAt svc lease (op 1) request
           invalid found = case refusedWith found of Just (RefusedInvalid _) → pure (); other → expectationFailure ("expected RefusedInvalid, got " <> show other)
-      -- a corner solid with no solid corner, observed or final, and a final material the arena does not declare
+      -- a corner solid with no solid corner, observed or final, and a material the arena does not declare, observed or final
       let hollow = CornerSolid (materialOf "soil") (either (error . show) id (mkCornerMask 0))
       refused (requestOf 0 [ReceiptEntry (tileOf airAt) Air hollow]) >>= invalid
       refused (requestOf 0 [removing solidAt hollow]) >>= invalid
       refused (requestOf 0 [removing solidAt solid, ReceiptEntry (tileOf airAt) Air unknownSolid]) >>= invalid
+      -- invalid input comes before the comparisons: so it is for a request of a revision the arena is not at
+      refused (requestOf 9 [removing solidAt unknownSolid]) >>= invalid
       slots svc lease >>= (`shouldBe` Just (0, 0))
       settleChecks svc
 
@@ -342,11 +349,10 @@ spec = describe "An arena's edit receipts" $ do
       replaced svc lease 1 asked >>= (`shouldBe` Right firstRemoval)
       -- the table was charged whole when the arena was made, and a full slot adds nothing to it
       retained >>= (`shouldBe` receiptTableBytes)
-      -- a material the arena does not hold can never be asked for (invalid), and can never be what a cell holds (stale): neither
-      -- reserves anything
+      -- a material the arena does not hold is invalid, asked for or observed, and reserves nothing
       let unheld = solidOf (replicate maxMaterialIdBytes 'z')
       replaceAt svc lease (op 2) (requestOf 1 [ReceiptEntry (tileOf (0, 0, 15)) (solidOf longB) unheld]) <&> refusedWith >>= (\found → case found of Just (RefusedInvalid _) → pure (); other → expectationFailure ("expected RefusedInvalid, got " <> show other))
-      replaced svc lease 2 (requestOf 1 [ReceiptEntry (tileOf (0, 0, 15)) unheld Air]) >>= (`shouldBe` Left (Failed StaleView))
+      replaceAt svc lease (op 2) (requestOf 1 [ReceiptEntry (tileOf (0, 0, 15)) unheld Air]) <&> refusedWith >>= (`shouldSatisfy` \case Just (RefusedInvalid _) → True; _ → False)
       slots svc lease >>= (`shouldBe` Just (1, 0))
       receiptTableBytes `shouldBe` fromIntegral receiptSlots * receiptSlotBytes
       settleChecks svc
@@ -662,17 +668,20 @@ spec = describe "An arena's edit receipts" $ do
       -- admitted at the current revision, staged, and withheld by its host
       overtaken ← okOf (replaceWith svc (hostEndpoint svc Nothing host) lease (op 1) (requestOf 0 [removing solidAt solid]))
       waitFor (readTVar (hostReady host) >>= check . (>= 1))
-      -- another edit overtakes it: its target is still solid, so it would change the cell if the revision were right. Its own
-      -- precondition can no longer hold, so it settles stale with the host still withholding
+      -- another edit overtakes it: its target is still solid, so it would change the cell if the revision were right. It is staged
+      -- again as stale and still waits for its host
       void (removeCell' svc lease (tile 0 0 6))
-      waitFor (readTVar (hostSettled host) >>= check . not . null)
-      settledOf host >>= (`shouldBe` [Failed StaleView])
-      atomically (takeSTM svc overtaken) >>= (`shouldBe` TakeReleased)
+      waitFor (stagedEditEffect svc overtaken >>= check . (== Just StagedStale))
+      settledOf host >>= (`shouldBe` [])
       -- the owner's own work for the overtaking edit (discovery, reclamation) has drained, so that no write but one a request
       -- below caused can meet the fault
       waitFor (backedQuiescentSTM svc >>= check)
       -- from here the storage writer fails: an edit that reached it would pause the arena and settle with the failure
       H.addRule storage 1 (\case OpWriteAt {} → True; _ → False) (H.FailWith (Errno 5))
+      grant host
+      waitFor (readTVar (hostSettled host) >>= check . not . null)
+      settledOf host >>= (`shouldBe` [Failed StaleView])
+      atomically (takeSTM svc overtaken) >>= (`shouldBe` TakeReleased)
       -- current precondition, wrong observed cell: staged stale, and stale when its host grants it
       other ← newHost False
       mismatched ← okOf (replaceWith svc (hostEndpoint svc Nothing other) lease (op 2) (requestOf 1 [removing airAt solid]))

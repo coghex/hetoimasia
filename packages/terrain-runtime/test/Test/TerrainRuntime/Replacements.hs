@@ -6,6 +6,7 @@
 module Test.TerrainRuntime.Replacements (spec) where
 
 import Control.Concurrent.STM
+import Control.Exception (finally)
 import Control.Monad (forM, forM_, void, when)
 import Data.List (nub)
 import qualified Data.Map.Strict as Map
@@ -15,7 +16,7 @@ import Hetoimasia.Terrain.Cell (Cell (..), mkMaterialId)
 import Hetoimasia.Terrain.Coordinate (TileCoord, axisValue, decomposeTile)
 import qualified Hetoimasia.Terrain.Discovery as D
 import Hetoimasia.Terrain.Query (Occupied (..), Run (..))
-import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..), modelRegions, regionCoord)
+import Hetoimasia.Terrain.Residency (ArenaId (..), LimitsSpec (..), Revision (..), modelRegions, regionBytes, regionCoord)
 import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Runtime.Receipt
 import Hetoimasia.Terrain.Runtime.Settlement
@@ -272,6 +273,9 @@ spec = describe "A conditional replacement through the live arena" $ do
         request ← okOf (replaceWith svc (hostEndpoint svc Nothing host) lease (op 1) (asking 2 edits))
         waitFor (stagedEditEffect svc request >>= check . (== Just staged))
         void (removeCell' svc lease (tile 0 0 39))
+        -- staged again as stale, it waits for its host
+        waitFor (stagedEditEffect svc request >>= check . (== Just StagedStale))
+        settledOf host >>= (`shouldBe` [])
         grant host
         waitFor (readTVar (hostSettled host) >>= check . not . null)
         settledOf host >>= (`shouldBe` [Failed StaleView])
@@ -280,8 +284,10 @@ spec = describe "A conditional replacement through the live arena" $ do
         revisionOf svc lease >>= (`shouldBe` Revision 3)
         settleChecks svc
 
-  it "commits once a staged pair whose arena published knowledge alone before it was granted, and joins the gallery it opens" $
-    withService defaultConfig $ \svc → do
+  it "stages again a pair whose arena published knowledge alone before it was granted, commits it once and joins the gallery it opens" $ do
+    storage ← H.newProbe
+    gate ← newDisarmedGate
+    withServiceSeam quiet defaultConfig alwaysAdmitting (gatedProbe (\case PointDiscoveryGranted _ → True; _ → False) gate) (H.seamFor storage) $ \svc → flip finally (openGate gate) $ do
       lease ← openWith svc gallerySource
       let far = (24, 0, 36)
           beside = (21, 0, 37)
@@ -290,19 +296,50 @@ spec = describe "A conditional replacement through the live arena" $ do
       was ← views svc lease [far, beside]
       map D.cellVoid (take 1 (snd (seenKnowledge was))) `shouldBe` [D.VoidUnknown]
       map D.cellSolid (drop 1 (snd (seenKnowledge was))) `shouldBe` [D.SolidUnknown]
+      armGate gate
       -- the source removal opens the gallery; the destination is in the open yard
       replaced svc lease 1 (asking 2 [(floor', soil, Air), (yard, Air, soil)]) >>= (`shouldBe` Right (answer 1 3 True))
-      -- discovery of the gallery now publishes knowledge, and no content, while the next pair waits for its grant
-      host ← newHost False
-      waiting ← okOf (replaceWith svc (hostEndpoint svc Nothing host) lease (op 2) (asking 3 [(source, soil, Air), ((17, 0, 40), Air, soil)]))
-      waitFor (stagedEditEffect svc waiting >>= check . (== Just StagedAdvances))
-      waitFor (arenaStatusSTM svc lease >>= \st → check (either (const False) ((== DiscoveryIdle) . statusDiscovery) st))
-      grant host
-      waitFor (readTVar (hostSettled host) >>= check . not . null)
-      settledOf host >>= (`shouldBe` [Succeeded (AReplaced (answer 2 4 True))])
+      -- discovery of the gallery has the slot and has published nothing: its first write is held at the storage
+      awaitReached gate
+      writes ← H.addGate storage (\case OpWriteAt {} → True; _ → False)
+      flip finally (H.openGate writes) $ do
+        disarmGate gate
+        openGate gate
+        H.awaitReached writes 1
+        host ← newHost False
+        waiting ← okOf (replaceWith svc (hostEndpoint svc Nothing host) lease (op 2) (asking 3 [(source, soil, Air), ((17, 0, 40), Air, soil)]))
+        waitFor (readTVar (hostReady host) >>= check . (>= 1))
+        -- discovery now publishes knowledge, and no content, after the pair was staged: it is compared and checked again
+        H.openGate writes
+        waitFor (readTVar (hostReady host) >>= check . (>= 2))
+        revisionOf svc lease >>= (`shouldBe` Revision 3)
+        settledOf host >>= (`shouldBe` [])
+        waitFor (stagedEditEffect svc waiting >>= check . (== Just StagedAdvances))
+        grant host
+        waitFor (readTVar (hostSettled host) >>= check . not . null)
+        settledOf host >>= (`shouldBe` [Succeeded (AReplaced (answer 2 4 True))])
       now ← views svc lease [far, beside]
       map D.cellVoid (take 1 (snd (seenKnowledge now))) `shouldBe` [D.VoidKnown]
       map D.cellSolid (drop 1 (snd (seenKnowledge now))) `shouldBe` [D.SolidKnown]
+      settleChecks svc
+
+  it "charges a region no more for a cell changed back and forth: what one replacement shrinks the next fills" $
+    withService (configWith (\limits → limits {specExtentX = 1, specExtentY = 1, specExtentZ = 1})) $ \svc → do
+      (_, lease) ← openMain svc "main"
+      let at = (0, 0, 0)
+          charged = map regionBytes . modelRegions <$> inspectModel svc
+      full ← cellNow svc lease at
+      cornered ← case full of
+        Solid material _ → pure (CornerSolid material (either (error . show) id (mkCornerMask 15)))
+        other → fail ("not a solid: " <> show other)
+      let flipTo n (observed, final) = replaced svc lease n (asking (fromIntegral n - 1) [(at, observed, final)]) >>= (`shouldBe` Right (answer n (fromIntegral n) True))
+      flipTo 1 (full, cornered)
+      expanded ← charged
+      flipTo 2 (cornered, full)
+      charged >>= (`shouldBe` expanded)
+      forM_ [(3, (full, cornered)), (4, (cornered, full)), (5, (full, cornered)), (6, (cornered, full)), (7, (full, cornered))] (uncurry flipTo)
+      charged >>= (`shouldBe` expanded)
+      cellNow svc lease at >>= (`shouldBe` cornered)
       settleChecks svc
 
   it "publishes neither cell when cancellation wins, and keeps a success that won, which replays after a later edit whatever the entry order" $ do

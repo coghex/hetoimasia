@@ -606,7 +606,7 @@ initialStore config aid ident cfg =
 data Gathered
   = -- | Every run of the columns, read from one committed version, with that version's
     -- content revision.
-    GatheredRuns !PackedRuns !Revision !(Int, Int, Int, [(Column, Int64, Int64)])
+    GatheredRuns !PackedRuns !Revision !(Int, Int, Int, [(Column, Int64, Int64)]) !Word64
   | -- | A load's read: the overlay of the runs of the columns, how many runs they were, and the content revision of the version they were read from.
     GatheredChanges !Changes !Int !Revision
   | -- | What is known of the cell, read from one committed version, with its content and knowledge revisions.
@@ -656,7 +656,7 @@ startGatherFor svc key aid what = do
       , Right (store', run) ← begin arena → do
           sameCommittedSTM aid st store'
           writeTVar (serviceEditBank svc) adm'
-          writeTVar (serviceState svc) (putStore aid store' st) {stateGathers = Map.insert key (GatherTask aid run grant (arenaRevision arena) (D.authKnowledge (arenaAuthority arena)) (arenaGeneration arena) WakeNow) (stateGathers st)}
+          writeTVar (serviceState svc) (putStore aid store' st) {stateGathers = Map.insert key (GatherTask aid run grant (arenaRevision arena) (D.authKnowledge (arenaAuthority arena)) (arenaGeneration arena) (storeVersion (arenaStore arena)) WakeNow) (stateGathers st)}
           pure True
     _ → pure False
   where
@@ -738,7 +738,7 @@ stepGatherTask svc key deliver = do
                 GMore → Left WakeNow
                 GBlocked wait → Left (WakeOn wait)
                 GChanges changes count → Right (GatheredChanges changes count (gatherRevision task))
-                GDone runs → Right (GatheredRuns runs (gatherRevision task) (gatherPeakWindow g', gatherPin g', gatherCap g', gatherAsked g'))
+                GDone runs → Right (GatheredRuns runs (gatherRevision task) (gatherPeakWindow g', gatherPin g', gatherCap g', gatherAsked g') (gatherStore task))
                 GFailed handling → Right (GatheredFailed handling)
                 GDrained → Right GatheredNothing
             )
