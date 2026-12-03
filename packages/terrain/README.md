@@ -502,6 +502,8 @@ whether or not any cell is resident and does not depend on request order.
   the run count is decided by pulling at most one run past the limit.
 - `highestOccupied` answers the highest solid cell with its material and tagged
   `ShapeKey` (`occupiedShape`), or `Nothing` for an empty column.
+- `highestOccupiedOf` is the same answer from a list of ascending, disjoint runs instead of an overlay, holding no run once passed; with `Just` a level,
+  levels at or above it that no run covers are air, and with `Nothing` the source is read at every level.
 
 Every query steps from one interval boundary to the next across the source's
 layers, the column's patches and its replacement runs, so a long stretch of air,
