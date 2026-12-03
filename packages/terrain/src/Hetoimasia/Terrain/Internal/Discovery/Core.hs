@@ -117,6 +117,7 @@ module Hetoimasia.Terrain.Internal.Discovery.Core
   , openingsOf
   , cellOpenings
   , nodeOf
+  , namesAt
   , findRoot
   , walkToRoot
   , retainedBody
@@ -2249,7 +2250,12 @@ columnRange x y lo hi = CellRange (from x) (from x + 1) (from y) (from y + 1) (t
 heldAs ∷ Node → TileCoord → M Bool
 heldAs name tile = do
   now ← cellNow tile
-  (== Just name) <$> nodeOf tile now 0
+  elem name <$> namesAt tile now
+
+-- | The names a tile's voids are held under: what both liveness ('classHasVoid') and a closure's
+-- retirement ask of a tile.
+namesAt ∷ TileCoord → CellNow → M [Node]
+namesAt tile now = catMaybes <$> mapM (nodeOf tile now) [0 .. length (cellComponents (openingsOf now)) - 1]
 
 -- | Whether a void is named so without a record writing the name.
 implicitlyHeld ∷ Node → M Bool

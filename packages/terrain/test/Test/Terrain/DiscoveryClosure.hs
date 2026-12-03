@@ -1151,6 +1151,25 @@ spec = describe "DiscoveryClosure" $ do
           found `shouldSatisfy` elem own
         other → expectationFailure (show other)
 
+  describe "retirement, whatever kind of name" $
+    forM_
+      [ ("a source component's", \w → SrcNode (componentAt w (3, 2, 2)))
+      , ("a run's", \_ → RunNode (mustColumn 3 2) 2)
+      , ("a cell's", \_ → CellNode (mustColumn 3 2) 2)
+      , ("a birth", \_ → BornNode (Revision 1) (tileOf (3, 2, 2)))
+      , ("a closure's", \_ → RebuiltNode (Revision 1) (tileOf (1, 2, 2)) True)
+      ]
+      $ \(kind, nameIn) →
+        it ("refuses to delete " <> kind <> " name while a void outside the rebuild is held under it") $ do
+          let w = worldOf (Scene "apart" (SourceSpec ["stone", "slab"] [LayerSpec Nothing Nothing "stone" 0] (caveRow 2 2 1 7 <> [PatchSpec 3 5 2 3 SpecAir])) (Window (0, 9) (0, 7) (0, 5)) Nothing)
+              name = nameIn w
+              written y = (KeyRun (mustColumn 3 y) 2, RecRunWith 3 (RunValue BodyAir (Just name)))
+              records = [(KeyLink name, RecRoot (Root 1 True)), written 2, written 5]
+              ret = either (error . show) id (retainedFromRecords (forgedHeader True records) records)
+          case closed w ret [((4, 2, 2), rock)] of
+            Left (Corrupt (RetiredNode _)) → pure ()
+            other → expectationFailure (show other)
+
   describe "identities that no void holds" $ do
     it "are refused for a source component a closure divided and for a class later fills consume" $ do
       let w = tunnel

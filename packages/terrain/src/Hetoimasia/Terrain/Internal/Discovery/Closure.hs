@@ -585,8 +585,7 @@ perform env hdr phase = case phase of
           else next (ProbeArea (Area lowest upper node) (boxKeyOf lowest))
       Just (key, _) → lift (corrupt (MalformedRecord key))
   DeadArea area cursor → do
-    -- a void outside the domain must not still be named by a class that goes
-    outsideNames cursor (areaNode area)
+    retiresNothing env (boxTile cursor)
     nextInside env (boxKeyOf (areaLower area)) (areaUpper area) cursor >>= next . maybe (OldAreas (Just (KeyArea (areaLower area)))) (DeadArea area)
   -- a root with no record is not met among the links
   Roots cursor →
@@ -604,7 +603,7 @@ perform env hdr phase = case phase of
       Just (at, Just range) → case box of
         Nothing → next (SourceCheck name resume at (Just (rangeLowest range)))
         Just cursor → do
-          outsideNames cursor name
+          retiresNothing env (boxTile cursor)
           nextInside env (rangeLowest range) (rangeUpper range) cursor >>= next . \case
             Just further → SourceCheck name resume at (Just further)
             Nothing → SourceCheck name resume (at + 1) Nothing
@@ -966,31 +965,27 @@ stretchValue env hdr tile@(TileCoord x y _) held = do
                 else Just . named body . Just <$> className hdr anchor
         _
           | naming || body == BodyAir → do
-              -- the name it holds, written or implied by where it is
-              lift (nodeOf tile now 0) >>= mapM_ keptName
+              retiresNothing env tile
               pure (Just (runPiece (Column x y) runLow run))
           -- no name is kept where it names nothing; a run that only named goes
-          | body == BodySource → pure Nothing
-          | otherwise → pure (Just (PieceRun (RunValue body Nothing)))
+          | body == BodySource → retiresNothing env tile >> pure Nothing
+          | otherwise → retiresNothing env tile >> pure (Just (PieceRun (RunValue body Nothing)))
     (Nothing, Nothing) → pure Nothing
   where
     named BodyAir (Just node) = PieceAir node
     named body node = PieceRun (RunValue body node)
 
 
--- | A void outside the domain keeps its name only if its class does: a class that is replaced and
--- still names such a void, written or implied, was not one space, and the closure is refused.
-keptName ∷ Node → U ()
-keptName name = do
-  goes ← replaced name
-  when goes (lift (corrupt (RetiredNode name)))
-
--- | Refuse when a box outside the domain holds a void under a name that goes.
-outsideNames ∷ BoxKey → Node → U ()
-outsideNames box name = member box >>= \case
+-- | THE retirement rule, which every site that deletes a link, a run's name or an area asks: no
+-- void outside the rebuilt domain may be held, written or implied, under a name whose class the
+-- closure replaces. Such a class was not one space, and the closure is refused. A domain tile is
+-- renamed by the rebuild and asks nothing.
+retiresNothing ∷ Env → TileCoord → U ()
+retiresNothing env tile = boxHolding env tile >>= member >>= \case
   Just _ → pure ()
   Nothing → do
-    let tile = boxTile box
     now ← heldAt tile
-    held ← lift (nodeOf tile now 0)
-    when (held == Just name && hasVoid (nowCell now)) (lift (corrupt (RetiredNode name)))
+    names ← lift (namesAt tile now)
+    forM_ names $ \name → do
+      goes ← replaced name
+      when goes (lift (corrupt (RetiredNode name)))
