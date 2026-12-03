@@ -260,7 +260,7 @@ An `OperationId` is an integer from 1 to 9,223,372,036,854,775,807, so it round-
 
 `acknowledgeReceipt` takes a lease and an identity and acts on the table of the arena incarnation that lease names. Any live lease of the arena may acknowledge any identity of its table; the identity is not tied to the lease that reserved it. A lease of another service or one that was released is `RefusedAuthority` and frees nothing; a lease whose arena closed finds `ArenaGone`. A retained receipt is freed (`Acknowledged`); an identity the table does not hold, including one already acknowledged, changes nothing (`NotRetained`); a reservation that has not settled is never freed (`NotSettled`), so no request commits without its receipt. After an acknowledgment the identity is fresh.
 
-The table is charged whole in the retained bank when the open that creates its arena is admitted, and returned when the arena closes; an arena whose table cannot be funded is not created (`RefusedBusy BusyRetained`), and no later fresh identity can fail for table memory, only for a free slot. `inspectLimits` counts the tables beside an enumeration of the arenas and pending opens that hold them.
+The table is charged whole in the retained bank when the open that creates its arena is admitted, and returned when the arena closes; an arena whose table cannot be funded with a replacement record's 192 bytes still spare beside every table is not created (`RefusedBusy BusyRetained`), and no later fresh identity can fail for table memory, only for a free slot. `inspectLimits` counts the tables beside an enumeration of the arenas and pending opens that hold them.
 
 ## Conditional replacement
 
