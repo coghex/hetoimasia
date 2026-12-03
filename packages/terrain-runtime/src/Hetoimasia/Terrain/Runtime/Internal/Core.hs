@@ -37,6 +37,7 @@ module Hetoimasia.Terrain.Runtime.Internal.Core
   , releaseCredit
   , admitting
   , admit
+  , replacementRefusalSTM
   , readAnswer
   , surfaceAnswer
   , demandFor
@@ -127,6 +128,7 @@ import Control.Concurrent.STM
 import Control.Exception (SomeException)
 import Control.Monad (forM_, unless, when, void)
 import qualified Data.Map.Strict as Map
+import Data.Functor ((<&>))
 import Data.Int (Int64)
 import Data.Maybe (fromMaybe, isJust, isNothing)
 import qualified Data.Sequence as Seq
@@ -800,49 +802,68 @@ pendingEdits aid st = countReqs (\req → isEdit req && not (isDone req) && reqA
             verdict == ReplaceStale || verdict == ReplaceSeals
       _ → False
 
+-- | The state a submission is decided against, or the refusal every submission meets.
+admissible ∷ Service → STM (Either Refused St)
+admissible svc =
+  admitting svc <&> (>>= \st → if stateNextRequest st == maxBound || stateNextSeq st == maxBound then Left RefusedExhausted else Right st)
+
+-- | The refusal 'replaceWith' would answer this replacement with now, or 'Nothing' for one it would admit, whatever it
+-- would then settle as. It is admission's own decision with the model's step not kept: it reserves and writes nothing,
+-- holds no identity and no slot, and decides nothing for a later submission.
+replacementRefusalSTM ∷ Service → ArenaLease → OperationId → ReceiptRequest → STM (Maybe Refused)
+replacementRefusalSTM svc lease op asked =
+  admissible svc >>= \case
+    Left refused → pure (Just refused)
+    Right st →
+      decide preview svc st (RequestId (stateNextRequest st)) (SubReplace lease op asked) <&> \case
+        Left (ShortRefused refused) → Just refused
+        _ → Nothing
+  where
+    preview event = readSt svc <&> \st → snd (R.step (stateModel st) event)
+
 -- | Admit a command, or refuse it. A refusal creates no request, no work and no
 -- reservation. A command whose outcome is already known (a name in use, a
 -- closed arena) is admitted as a request that is settled at once.
 admit ∷ Service → Endpoint → Submission → STM (Either Refused Request)
 admit svc ep sub =
-  admitting svc >>= \case
+  admissible svc >>= \case
     Left refused → pure (Left refused)
-    Right st0
-      | stateNextRequest st0 == maxBound || stateNextSeq st0 == maxBound → pure (Left RefusedExhausted)
-      | otherwise → do
-          let rid = stateNextRequest st0
-              request = Request (serviceTag svc) (RequestId rid)
-          decided <- decide svc st0 (RequestId rid) sub
-          case decided of
-            Left (ShortRefused refused) → pure (Left refused)
-            -- An outcome known at admission (a stale precondition, a paused or closed arena) settles at once. A host callback that throws is
-            -- a provider defect here as wherever the service settles for a host: recorded, never escaping into the submitting thread.
-            Left (ShortFailed failure) → do
-              modifySt svc (\st → st {stateNextRequest = rid + 1})
-              endpointSettle ep (Failed failure) `catchSTMRestarting` \(thrown ∷ SomeException) →
-                recordDefect svc (ProviderDefect (Text.pack ("settlement callback failed: " <> show thrown)))
-              pure (Right request)
-            Right ins → do
-              -- The model may have moved while deciding: insert into the fresh state.
-              st <- readSt svc
-              -- only the replacement of a fresh identity reserves a slot: a replay or a conflict is a request with a fixed outcome
-              let claim = case (sub, insCmd ins, insArena ins >>= \aid → Map.lookup aid (stateArenas st)) of
-                    (SubReplace _ op _, CReplace held, Just _) → Just (Claim op held)
-                    _ → Nothing
-                  req = Req (stateNextSeq st) (insCmd ins) ep (insLease ins) (insClient ins) (insArena ins) Waiting (insModel ins) (insDemand ins) (fmap (\(Claim op _) → op) claim)
-                  names = case insClaim ins of
-                    Nothing → stateNames st
-                    Just name → Map.insert name (ClaimPending (RequestId rid)) (stateNames st)
-                  -- the slot is reserved in the transaction that admits the request: a fresh identity found a free slot in this
-                  -- same transaction, and nothing between wrote the table
-                  arenas = case (claim, insArena ins) of
-                    (Just held, Just aid) → Map.adjust (\a → a {arenaReceipts = fromMaybe (arenaReceipts a) (reserveSlot (RequestId rid) held (arenaReceipts a))}) aid (stateArenas st)
-                    _ → stateArenas st
-              writeTVar (serviceState svc) st {stateNextRequest = rid + 1, stateNextSeq = stateNextSeq st + 1, stateRequests = Map.insert (RequestId rid) req (stateRequests st), stateNames = names, stateArenas = arenas, stateDispatchIdle = False}
-              pure (Right request)
+    Right st0 → do
+      let rid = stateNextRequest st0
+          request = Request (serviceTag svc) (RequestId rid)
+      decided <- decide (applyEvent svc) svc st0 (RequestId rid) sub
+      case decided of
+        Left (ShortRefused refused) → pure (Left refused)
+        -- An outcome known at admission (a stale precondition, a paused or closed arena) settles at once. A host callback that throws is
+        -- a provider defect here as wherever the service settles for a host: recorded, never escaping into the submitting thread.
+        Left (ShortFailed failure) → do
+          modifySt svc (\st → st {stateNextRequest = rid + 1})
+          endpointSettle ep (Failed failure) `catchSTMRestarting` \(thrown ∷ SomeException) →
+            recordDefect svc (ProviderDefect (Text.pack ("settlement callback failed: " <> show thrown)))
+          pure (Right request)
+        Right ins → do
+          -- The model may have moved while deciding: insert into the fresh state.
+          st <- readSt svc
+          -- only the replacement of a fresh identity reserves a slot: a replay or a conflict is a request with a fixed outcome
+          let claim = case (sub, insCmd ins, insArena ins >>= \aid → Map.lookup aid (stateArenas st)) of
+                (SubReplace _ op _, CReplace held, Just _) → Just (Claim op held)
+                _ → Nothing
+              req = Req (stateNextSeq st) (insCmd ins) ep (insLease ins) (insClient ins) (insArena ins) Waiting (insModel ins) (insDemand ins) (fmap (\(Claim op _) → op) claim)
+              names = case insClaim ins of
+                Nothing → stateNames st
+                Just name → Map.insert name (ClaimPending (RequestId rid)) (stateNames st)
+              -- the slot is reserved in the transaction that admits the request: a fresh identity found a free slot in this
+              -- same transaction, and nothing between wrote the table
+              arenas = case (claim, insArena ins) of
+                (Just held, Just aid) → Map.adjust (\a → a {arenaReceipts = fromMaybe (arenaReceipts a) (reserveSlot (RequestId rid) held (arenaReceipts a))}) aid (stateArenas st)
+                _ → stateArenas st
+          writeTVar (serviceState svc) st {stateNextRequest = rid + 1, stateNextSeq = stateNextSeq st + 1, stateRequests = Map.insert (RequestId rid) req (stateRequests st), stateNames = names, stateArenas = arenas, stateDispatchIdle = False}
+          pure (Right request)
 
-decide ∷ Service → St → RequestId → Submission → STM (Either Short Insertion)
-decide svc st rid = \case
+-- | What 'admit' decides of a submission. An edit's model event is applied by @editStep@: 'applyEvent', or for
+-- 'replacementRefusalSTM' a step that is not kept, so that the one decision serves both and writes nothing there.
+decide ∷ (R.Event → STM (Either R.Refusal R.Report)) → Service → St → RequestId → Submission → STM (Either Short Insertion)
+decide editStep svc st rid = \case
   SubOpen client name source store → pure $ do
     cid <- first' ShortRefused (clientOf svc client st)
     checkName name
@@ -1044,7 +1065,7 @@ decide svc st rid = \case
         | otherwise → do
             outcome <- case recordRefusal config st (recordBytesOf cmd) of
               Just refusal → pure (Left refusal)
-              Nothing → applyEvent svc (event aid (arenaRevision arena))
+              Nothing → editStep (event aid (arenaRevision arena))
             pure $ case outcome of
               Left refusal → Left (busyWhy refusal)
               Right _ → Right (Insertion cmd (Just lid) (leaseClient ls) (Just aid) True demands Nothing)

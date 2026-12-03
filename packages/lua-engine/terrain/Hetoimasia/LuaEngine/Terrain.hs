@@ -74,7 +74,7 @@ import Data.Int (Int64)
 import Data.List (sortOn)
 import qualified Data.Map.Strict as Map
 import Data.Map.Strict (Map)
-import Data.Maybe (fromMaybe, isJust, isNothing)
+import Data.Maybe (fromMaybe, isJust)
 import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Text (Text)
@@ -149,11 +149,10 @@ import Hetoimasia.Scripting.Lua.Provider
   )
 import Hetoimasia.Scripting.Lua.Registration (ArgumentCheck, Binding, RequestContext, capabilityType)
 import Hetoimasia.Scripting.Lua.Value (Schema (SNil), Value (..), capability)
-import Hetoimasia.Terrain.Cell (Cell (..), Column, IntervalError, MaterialId, ZRange, cellShapeKey, materialIdString, maxMaterialIdBytes, mkColumn, mkMaterialId, mkZRange, zRangeHi, zRangeLo)
+import Hetoimasia.Terrain.Cell (Cell (..), Column, IntervalError, MaterialId, ZRange, materialIdString, maxMaterialIdBytes, mkColumn, mkMaterialId, mkZRange, zRangeHi, zRangeLo)
 import Hetoimasia.Terrain.Changes (ChangeLimits (..), changesFromRuns)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord, axisValue, composeTile, decomposeTile, localX, localY, localZ, mkLocalCoord, regionLevels, tileCoord)
-import Hetoimasia.Terrain.Discovery (CellKnowledge (..), SolidKnowledge (..), VoidKnowledge (..), limitPendingObligations, regionKnowledgeAt)
-import Hetoimasia.Terrain.Palette (paletteIndex)
+import Hetoimasia.Terrain.Discovery (CellKnowledge (..), SolidKnowledge (..), VoidKnowledge (..), regionKnowledgeAt)
 import Hetoimasia.Terrain.Query (Occupied (..), QueryLimits (..), Run (..), cellAt, defaultQueryLimits)
 import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..), limitExtent, limitHoldRegions, limitQueryRegions)
 import Hetoimasia.LuaEngine.Terrain.Internal.Arbitration
@@ -180,7 +179,7 @@ import Hetoimasia.Terrain.Runtime
   , CellAnswer (..)
   , Client
   , ColumnAnswer (..)
-  , Config (configDiscovery, configLimits, configMaxLeases, configQueryLimits, configSourceLimits, configStore)
+  , Config (configLimits, configMaxLeases, configQueryLimits, configSourceLimits, configStore)
   , Failure (..)
   , Precondition (..)
   , RemoveAnswer (..)
@@ -207,7 +206,7 @@ import Hetoimasia.Terrain.Runtime
   , releaseRegionBorrowSTM
   )
 import qualified Hetoimasia.Terrain.Runtime as Terrain
-import Hetoimasia.Terrain.Runtime.Receipt (Acknowledgment (..), OperationId, ReceiptEntry (..), ReceiptRequest, mkOperationId, mkReceiptRequest, operationIdValue, requestEntries)
+import Hetoimasia.Terrain.Runtime.Receipt (Acknowledgment (..), OperationId, ReceiptEntry (..), ReceiptRequest, mkOperationId, mkReceiptRequest, operationIdValue)
 import Hetoimasia.Terrain.Runtime.Settlement
   ( Endpoint (..)
   , PreparedSettlement (..)
@@ -222,7 +221,7 @@ import Hetoimasia.Terrain.Runtime.Settlement
   , openArenaWithOptions
   , removeWith
   , replaceWith
-  , retire
+  , replacementRefusalSTM
   , retryWith
   , borrowHeldSTM
   , releaseArenaLeaseSTM
@@ -732,7 +731,6 @@ services env =
           , pickCheck env identity pick
           , leaseCheck env identity key replaceAsk owner values
           , answerCheck env terrainReplaceValueSchema LargestReplace owner values
-          , pure (either Just (extentRefusal env . concatMap (cellPlaces . entryTile)) (entriesOf replacement))
           , replacementRefusal env identity key replacement pick
           ]
     , tsReplaceStart = \identity key replacement pick context → withArena env key $ \lease → do
@@ -1229,47 +1227,22 @@ acknowledge env key operation =
                 Left RefusedAuthority → Left "the arena handle is not this service's authority"
                 Left other → Left (Text.take 200 ("the acknowledgment was refused: " <> Text.pack (show other)))
 
--- Permanent refusals of a replacement ---------------------------------------------------------------------------
+-- Permanent refusals of a replacement -------------------------------------------------------------------------
 
--- | The refusals of a replacement that its cells alone decide, before any of the host's banks: a replacement that would be invalid
--- for a free identity (a corner solid of mask @0@, a material the arena does not hold, more shape changes than the discovery limits
--- hold). A held identity answers by its own rules first, which only the service knows, so such a request, and no other, is put to
--- the service at the check, through an endpoint that is never eligible: nothing can commit, and what the service admits (a conflict)
--- is given straight back.
+-- | The refusal the service would answer this replacement with for good, if it would, so that a full request bank never
+-- answers busy for it. The service says which and in what order: nothing is admitted, and the hand-off decides again.
 replacementRefusal ∷ Env → Text → Word64 → TerrainReplacement → Maybe Word64 → IO (Maybe Text)
 replacementRefusal env identity key replacement pick = do
   precondition ← pickPrecondition env identity pick
   case precondition >>= (`replacementOf` replacement) of
     Left why → pure (Just why)
     Right (operation, request) →
-      withLeaseOr (tvLeases (envVm env)) key (pure . Just) $ \resource →
-        maybe (pure Nothing) (\lease → invalidReplacement env lease operation request) (resourceLease resource)
-
-invalidReplacement ∷ Env → ArenaLease → OperationId → ReceiptRequest → IO (Maybe Text)
-invalidReplacement env lease operation request = do
-  view ← atomically (Terrain.inspectArenaSTM (service env) lease)
-  if not (maybe False (suspect . viewPalette) view)
-    then pure Nothing
-    else
-      mask_ $
-        replaceWith (service env) unwanted lease operation request >>= \case
-          Left (RefusedInvalid why) → pure (Just (Text.take 200 why))
-          Left _ → pure Nothing
-          Right asked → do
-            void (cancel (service env) asked)
-            retire (service env) asked
-            pure Nothing
-  where
-    entries = requestEntries request
-    suspect palette =
-      any (unheld palette) (concatMap (\e → [entryObserved e, entryFinal e]) entries)
-        || length (filter changesShape entries) > limitPendingObligations (configDiscovery (tfConfig (envFacade env)))
-    unheld palette = \case
-      Air → False
-      Solid material _ → isNothing (paletteIndex palette material)
-      CornerSolid material corners → cornerMaskValue corners == 0 || isNothing (paletteIndex palette material)
-    changesShape e = cellShapeKey (entryObserved e) /= cellShapeKey (entryFinal e)
-    unwanted = Endpoint {endpointReady = pure (), endpointEligible = pure False, endpointSettle = \_ → pure (), endpointPrepare = Nothing}
+      withLeaseOr (tvLeases (envVm env)) key (pure . Just) $ \resource → case resourceLease resource of
+        Nothing → pure (Just "the lease has ended")
+        Just lease →
+          atomically (replacementRefusalSTM (service env) lease operation request) <&> (>>= \refused → case declination refused of
+            DeclinedRefused why → Just why
+            DeclinedBusy _ → Nothing)
 
 sourceSpec ∷ TerrainDefinition → SourceSpec
 sourceSpec definition =

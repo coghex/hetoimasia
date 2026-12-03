@@ -37,6 +37,7 @@ module Hetoimasia.Terrain.Runtime.Settlement
   , removeWith
   , narrowWith
   , replaceWith
+  , replacementRefusalSTM
   , knowledgeWith
   , regionsWith
   , growWith

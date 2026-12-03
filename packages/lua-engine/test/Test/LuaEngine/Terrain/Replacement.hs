@@ -702,6 +702,7 @@ spec = describe "Terrain replacement" $ do
                   <> asked "unheld material" "asking(3, 0, {entry(15, 0, SOIL, {material = 'ghost', shape = 0})})"
                   <> asked "no corner" "asking(4, 0, {entry(15, 0, SOIL, {material = 'soil', corner_mask = 0})})"
                   <> busy "held" ("asking(5, 0, " <> two <> ")")
+                  <> busy "held unheld material" "asking(5, 0, {entry(15, 0, SOIL, {material = 'ghost', shape = 0})})"
                   <> "return nil"
               )
               "return ''"
@@ -717,7 +718,23 @@ spec = describe "Terrain replacement" $ do
           refused "no corner" "no corner"
           -- a held identity is no permanent refusal: its conflict is an ordinary request, which the full bank has no place for
           printed `shouldContain` ["held\tbusy"]
+          printed `shouldContain` ["held unheld material\tbusy"]
           slots service lease `shouldReturn` Just (1, 0)
+
+  it "answers a held identity asked for a cell outside the extent with identity_conflict, and refuses a free one as an ordinary error" $
+    withRigConfig tightRigConfig $ \rig → do
+      let service = rgService rig
+          outside = "{entry(2, 0, SOIL, AIR)}"
+          steps =
+            [ replacing "kept" "asking(5, 0, {entry(1, 0, SOIL, SOIL)})"
+            , replacing "held outside" ("asking(5, 0, " <> outside <> ")")
+            , now "free outside" ("pcall(api.terrain.replace, A, asking(6, 0, " <> outside <> "))")
+            ]
+      withShared rig yardSpec steps [] $ \lease world → do
+        printed ← finished world
+        printed `shouldContain` ["held outside\tfailure\tidentity_conflict"]
+        printed `shouldSatisfy` any (\line → "free outside\tfalse\t" `Text.isPrefixOf` line)
+        slots service lease `shouldReturn` Just (1, 0)
 
   it "reads the same final cells natively and in Lua, and replays the retained receipt, after the regions of a replacement are evicted and loaded again" $
     withRigConfig tightRigConfig $ \rig → do
