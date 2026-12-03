@@ -1415,7 +1415,8 @@ patch value needs `material` and one of them, and an air patch value carries non
 
 **Expected failures** are `not_found`, `arena_closed`, `stale_view`, `definition`, `source_failure`, `too_large` and `name_in_use`, and
 the storage codes `source_complexity`, `storage_unsupported`, `reservation_failed`, `storage_full`, `storage_io`, `storage_integrity` and
-`storage_size_not_increased`. Each request declares only the storage codes the service's classification of its command can settle it
+`storage_size_not_increased`, and `edit_capacity` (a removal or narrowing whose change the arena cannot hold: nothing changed, and the
+script may ask again). Each request declares only the storage codes the service's classification of its command can settle it
 with (`terrainCodesFor`); one it does not declare is a defect there:
 
 | Request | Storage codes it declares |
@@ -1423,7 +1424,7 @@ with (`terrainCodesFor`); one it does not declare is a defect there:
 | open | `source_complexity`, `storage_unsupported`, `reservation_failed`, `storage_io` |
 | attach, attach_host | none |
 | cell, column, surface | `storage_io`, `storage_integrity` |
-| remove, narrow | `storage_full`, `storage_io`, `storage_integrity` |
+| remove, narrow | `storage_full`, `storage_io`, `storage_integrity`, and `edit_capacity` |
 | status | none (its only expected failure is `arena_closed`) |
 | grow_storage | `storage_unsupported`, `reservation_failed`, `storage_io`, `storage_size_not_increased` (and `arena_closed`) |
 | retry_storage | `storage_io`, an earlier extra's failed release (and `arena_closed`) |
