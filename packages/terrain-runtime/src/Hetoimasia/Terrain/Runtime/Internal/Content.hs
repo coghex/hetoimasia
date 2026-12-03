@@ -19,7 +19,7 @@ module Hetoimasia.Terrain.Runtime.Internal.Content
   , prepareRemoval
   , prepareNarrowing
   , rebuildCell
-  , regionFootprint
+  , chargeEdit
 
     -- * Replacement
   , ReplaceVerdict (..)
@@ -43,7 +43,7 @@ import qualified Hetoimasia.Terrain.Query as Q
 import Hetoimasia.Terrain.Palette (Palette, internCell)
 import Hetoimasia.Terrain.Residency
 import Hetoimasia.Terrain.Resident
-import Hetoimasia.Terrain.Segment (segmentMetadataBytes, segmentPayloadBytes, segmentStart)
+import Hetoimasia.Terrain.Segment (segmentMetadataBytes, segmentPayloadBytes)
 import Hetoimasia.Terrain.Shape (CornerMask, cornerMaskValue)
 import Hetoimasia.Terrain.Source (Source)
 
@@ -210,25 +210,24 @@ judgeReplacement source changes entries
 -- corner solid of a narrowing: 'replaceResidentCell'), over the residency as it is now. A re-derivation
 -- would rebuild the whole segment from the runs the edit read, which are only those around its cell.
 -- An edit adds no material: the palette holds the cell's material already, and interning it changes
--- nothing. Bounded (one segment) and pure.
-rebuildCell ∷ Palette → Resident → TileCoord → Cell → Either String (Palette, Resident)
+-- nothing. Measures the column's accounted bytes before and after. Bounded and pure.
+rebuildCell ∷ Palette → Resident → TileCoord → Cell → Either String (Palette, Resident, Word64, Word64)
 rebuildCell palette0 resident tile cell = do
   let TileCoord x y z = tile
+      column = Column x y
+      bytesOf r = let (_, payload, metadata) = columnsSegmentStats r [column] in payload + metadata
   (packed, palette) ← either (Left . show) Right (internCell cell palette0)
-  resident' ← either (Left . show) Right (replaceResidentCell resident (Column x y) (axisValue z) packed)
-  Right (palette, resident')
+  resident' ← either (Left . show) Right (replaceResidentCell resident column (axisValue z) packed)
+  Right (palette, resident', bytesOf resident, bytesOf resident')
 
--- | The bytes a region's resident detail occupies, counted as the residency model charges a region: its
--- metadata, an index entry for each column of its coverage, and each segment it holds there. Bounded by
--- one region.
-regionFootprint ∷ Resident → RegionCoord → Coverage → Either String Word64
-regionFootprint resident region@(RegionCoord _ _ rz) cover = do
-  pieces ← realPieces region cover
-  let columns = Set.toList (Set.fromList (map fst pieces))
-      bottom = toInteger rz * regionLevelsInteger
-      here segment = let at = toInteger (axisValue (segmentStart segment)) in at >= bottom && at < bottom + regionLevelsInteger
-      segments = [segment | c ← columns, segment ← residentSegments resident c, here segment]
-  Right (regionMetadataBytes + fromIntegral (length columns * columnIndexBytes + sum [segmentPayloadBytes s + segmentMetadataBytes s | s ← segments]))
+-- | What an edit that took a region's detail from @was@ to @now@ accounted bytes adds to the region's charge, and the room its
+-- charge then has beyond the detail. A region's charge is never lowered: what an edit shrinks is credited, and a later growth
+-- spends the credit first, so a cell changed back and forth accumulates nothing. The charge added is never more than the
+-- edit grew the region.
+chargeEdit ∷ Word64 → Word64 → Word64 → (Word64, Word64)
+chargeEdit credit was now
+  | now >= was = let grown = now - was; spent = min grown credit in (grown - spent, credit - spent)
+  | otherwise = (0, credit + (was - now))
 
 -- | Keep only the resident detail inside the given regions. The result shares no
 -- unaccounted detail with the original: a snapshot built from it holds exactly

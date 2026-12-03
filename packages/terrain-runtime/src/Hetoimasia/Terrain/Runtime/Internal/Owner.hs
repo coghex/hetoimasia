@@ -67,7 +67,7 @@ import Hetoimasia.Terrain.Runtime.Internal.Backed
 import Hetoimasia.Terrain.Runtime.Internal.Content
 import Hetoimasia.Terrain.Runtime.Internal.Core
 import Hetoimasia.Terrain.Runtime.Internal.Publish
-import Hetoimasia.Terrain.Runtime.Internal.Receipts (emptyReceiptTable, settleSlot)
+import Hetoimasia.Terrain.Runtime.Internal.Receipts (emptyReceiptTable, packedReplacements, settleSlot)
 import Hetoimasia.Terrain.Runtime.Receipt (EditReceipt (..))
 import Hetoimasia.Terrain.Runtime.Internal.Types
 import qualified Hetoimasia.Terrain.Runtime.Store.Internal.Admission as A
@@ -483,7 +483,7 @@ grantable st adm = do
 retryUseful ∷ St → Bool
 retryUseful st =
   any (not . null . R.viewPending) (R.modelViews (stateModel st))
-    || any needsResubmit (Map.elems (stateRequests st))
+    || any (needsResubmit st) (Map.elems (stateRequests st))
 
 isDataCmd ∷ Cmd → Bool
 isDataCmd = \case
@@ -496,8 +496,8 @@ isDataCmd = \case
   CKnowledge {} → True
   _ → False
 
-needsResubmit ∷ Req → Bool
-needsResubmit req = isDataCmd (reqCmd req) && waitingReadmission req
+needsResubmit ∷ St → Req → Bool
+needsResubmit st req = isDataCmd (reqCmd req) && waitingReadmission req && not (overtaken st req)
 
 -- | Work for the request table: stage whatever has its data (a read or a removal starts its
 -- gather; an open its preparation), then commit the next eligible command of each arena in
@@ -539,6 +539,7 @@ pickRequestWork svc st adm open holdReads = do
     -- an open has one preparation task; a read or a removal one gather at a time, started only
     -- when its arena has a pin to spare and the edit bank its credit
     notStarted rid req = case reqCmd req of
+      CReplace {} | overtaken st req → True
       COpen {} → not (Map.member rid (stateOpens st))
       CAttach {} → True
       CAttachFrom {} → True
@@ -552,6 +553,7 @@ pickRequestWork svc st adm open holdReads = do
         _ → True
       _ → not holdReads && not (Map.member (GatherRequest rid) (stateGathers st)) && maybe False (canStartGather (gathersPerArena (serviceConfig svc)) st adm) (reqArena req)
     satisfied rid req = case reqCmd req of
+      CReplace {} | overtaken st req → True
       COpen {} → True
       CAttach {} → True
       CAttachFrom {} → True
@@ -726,7 +728,7 @@ releaseVictim svc key@(aid, region) = do
     void (applyEvent svc (R.VictimReleased aid region))
     markFreed svc
   where
-    discard a = a {arenaResident = discardRegion region (arenaResident a), arenaGeneration = bumpGeneration (arenaGeneration a)}
+    discard a = a {arenaResident = discardRegion region (arenaResident a), arenaShrunk = Map.delete region (arenaShrunk a), arenaGeneration = bumpGeneration (arenaGeneration a)}
 
 -- ---------------------------------------------------------------------------
 -- Load jobs
@@ -999,8 +1001,8 @@ stageFromRuns svc rid runs revision readAt = do
                 Just (Right (Right prepared)) → void $ stage svc rid (Just aid) revision (StagedEdit prepared)
             -- A REPLACEMENT is judged on the cells as the runs it read leave them, and only the verdict is kept: the
             -- arbitration settles one that is stale, unchanged or refused, and the slot plans one that advances
-            CReplace entries _ →
-              running svc rid (tryNonAsync (probe svc (PointStaging rid) >> evaluate (judgeReplacement (arenaSource arena) changes entries))) >>= \case
+            CReplace request →
+              running svc rid (tryNonAsync (probe svc (PointStaging rid) >> evaluate (judgeReplacement (arenaSource arena) changes (packedReplacements (arenaPalette arena) request)))) >>= \case
                 Nothing → pure ()
                 Just (Left failure) → atomically (terminate svc rid (Failed (HostFailure (Text.pack ("preparation failed: " <> show failure)))))
                 Just (Right verdict) → void $ stage svc rid (Just aid) revision (StagedReplacement verdict readAt)
@@ -1082,6 +1084,9 @@ prepareReq svc rid = do
     CAttachFrom {} → stage svc rid Nothing (Revision 0) StagedControl
     -- an outcome fixed at admission needs no read: it is staged at once, tied to no revision, and decided in the arbitration
     CFixed {} → stage svc rid Nothing (Revision 0) StagedFixed
+    -- an overtaken replacement's outcome is known: it is staged without a read, and decided in the arbitration
+    CReplace {} | overtaken st req → withArena req $ \(aid, arena) →
+      stage svc rid (Just aid) (arenaRevision arena) (StagedReplacement ReplaceStale (storeVersion (arenaStore arena)))
     CGrow bytes → withArena req $ \(aid, arena) →
       -- the store's pure proposal against the allowance as it is now: equal is an idempotent success,
       -- smaller is storage_size_not_increased, larger takes the slot when the host is eligible
@@ -1189,13 +1194,6 @@ stageWith svc rid aid rev knowledge basis work0 =
             -- unstaged and cannot commit. The caller treats it as a provider defect.
             endpointReady (reqEndpoint req)
           pure (fresh && pending)
-
--- | Whether a replacement's cells were read at a store version that is no longer the arena's: a version published since, content or
--- not, has it compared and checked again. No other staged work is bound to the store version.
-storeMoved ∷ Arena → StagedWork → Bool
-storeMoved arena = \case
-  StagedReplacement _ readAt → storeVersion (arenaStore arena) /= readAt
-  _ → False
 
 -- | Offer staged work to the arbitration.
 commitReq ∷ Service → RequestId → IO Bool
@@ -1356,6 +1354,7 @@ commitStaged svc st rid req sg = case (reqCmd req, stagedWork sg) of
                         , arenaSource = source
                         , arenaPalette = palette
                         , arenaResident = emptyResident
+                        , arenaShrunk = Map.empty
                         , arenaStore = store
                         , arenaBacking = backing
                         , arenaEnv = env
@@ -1483,7 +1482,7 @@ retryPass svc = atomically $ do
   void (applyEvent svc R.Service)
   modifySt svc (\st → st {stateDispatchIdle = False})
   st <- readSt svc
-  forM_ [rid | (rid, req) <- sortOn (reqSeq . snd) (Map.toList (stateRequests st)), needsResubmit req] (readmitSTM svc)
+  forM_ [rid | (rid, req) <- sortOn (reqSeq . snd) (Map.toList (stateRequests st)), needsResubmit st req] (readmitSTM svc)
 
 -- ---------------------------------------------------------------------------
 -- The slot
@@ -1517,34 +1516,28 @@ publishSlot svc task tid plan = do
         SlotWriteProbe _ → failWith svc (OwnerDefect "a write probe reached a store transaction's publication") []
         SlotRemoval rid → case Map.lookup rid (stateRequests st) of
           Just req
-            | Just (precondition, cells, settled) <- editOf req
+            | Just (precondition, cells, settled) <- editOf st req
             , StagedPhase sg <- reqPhase req
             , isJust (stagedEditEffectOf st req sg) → do
                 let newContent = D.authContent (effAuthority (plEffects plan))
                     regions = Set.toList (Set.fromList [fst (decomposeTile tile) | (tile, _) <- cells])
-                    patch (palette, resident) (tile, left) = rebuildCell palette resident tile left
-                    -- A REGION'S CHARGE ONLY RISES: an edit adds what its patched region occupies beyond the charge, and never
-                    -- more than the edit itself grew the region. So what one edit shrinks is room a later one fills, however often
-                    -- a cell is changed back and forth.
-                    growthOf patched info = do
-                      let region = R.regionCoord info
-                          footprint resident = regionFootprint resident region (R.regionCoverage info)
-                      was <- footprint (arenaResident arena)
-                      now <- footprint patched
-                      let beyond a b = if a > b then a - b else 0
-                      Right (min (now `beyond` was) (now `beyond` R.regionBytes info))
+                    -- the cells are patched in one at a time; each region's accounted bytes before and after are summed
+                    patch (palette, resident, sizes) (tile, left) = do
+                      (palette', resident', was, now) <- rebuildCell palette resident tile left
+                      Right (palette', resident', Map.insertWith (\(a, b) (c, d) -> (a + c, b + d)) (fst (decomposeTile tile)) (was, now) sizes)
                 unless (effTerrain (plEffects plan)) $
                   failWith svc (OwnerDefect "an edit staged as a change planned no change of terrain") []
-                rebuilt <- evaluate (foldM patch (arenaPalette arena, arenaResident arena) cells)
-                case (rebuilt, traverse (regionOf st aid) regions) of
-                  (Right (palette, resident), Just infos) → do
+                rebuilt <- evaluate (foldM patch (arenaPalette arena, arenaResident arena, Map.empty) cells)
+                case (rebuilt, traverse (\region -> (,) region <$> regionGenerationOf st aid region) regions) of
+                  (Right (palette, resident, sizes), Just generations) → do
                     _ <- evaluate palette
                     _ <- evaluate resident
-                    edited <- forM infos $ \info -> case growthOf resident info of
-                      Left why → failWith svc (OwnerDefect (Text.pack ("an edited region could not be measured: " <> why))) []
-                      Right bytes → do
-                        growth <- evaluate bytes
-                        pure (EditedRegion (R.regionCoord info) (R.regionGeneration info) growth)
+                    edited <- forM generations $ \(region, g) -> do
+                      let (was, now) = Map.findWithDefault (0, 0) region sizes
+                          (growth, shrunk) = chargeEdit (Map.findWithDefault 0 region (arenaShrunk arena)) was now
+                      charged <- evaluate growth
+                      credit <- evaluate shrunk
+                      pure (EditedRegion region g charged credit)
                     pure (Just (ForEdit rid precondition (settled newContent) edited palette resident))
                   (Left why, _) → failWith svc (OwnerDefect (Text.pack ("an edited cell's segment could not be rebuilt: " <> why))) []
                   (_, Nothing) → failWith svc (OwnerDefect "an edit's region is not resident at its decision") []
@@ -1575,13 +1568,13 @@ publishSlot svc task tid plan = do
   where
     -- the precondition, the cells an edit leaves and the answer at the revision it commits, of a whole-cell removal, a
     -- narrowing or a replacement
-    editOf req = case reqCmd req of
+    editOf st req = case reqCmd req of
       CRemove tile precondition → Just (precondition, [(tile, Air)], \rev → ARemoved (RemoveAnswer (slotArena task) rev True))
       CNarrow tile expected target precondition →
         (\left → (precondition, [(tile, left)], \rev → ANarrowed (RemoveAnswer (slotArena task) rev True))) <$> narrowedCell expected target
-      CReplace entries precondition →
-        (\op → (Just precondition, [(replaceTile e, replaceFinal e) | e <- entries], \rev → AReplaced (ReplaceAnswer op (slotArena task) rev True)))
-          <$> reqReceipt req
+      CReplace request →
+        (\op arena → (Just (replacePrecondition request), [(replaceTile e, replaceFinal e) | e <- packedReplacements (arenaPalette arena) request], \rev → AReplaced (ReplaceAnswer op (slotArena task) rev True)))
+          <$> reqReceipt req <*> Map.lookup (slotArena task) (stateArenas st)
       _ → Nothing
     removalOf = \case
       SlotRemoval rid → Just rid
@@ -1595,9 +1588,9 @@ publishSlot svc task tid plan = do
     yieldSlot restage = atomically $ do
       modifySt svc (\s → s {stateSlot = fmap (\t → t {slotYield = True}) (stateSlot s)})
       forM_ restage $ \rid → modifySt svc (\s → s {stateRequests = Map.adjust (\q → q {reqPhase = Waiting}) rid (stateRequests s)})
-    regionOf st aid region =
-      case [r | r ← R.modelRegions (stateModel st), R.regionArena r == aid, R.regionCoord r == region] of
-        info : _ → Just info
+    regionGenerationOf st aid region =
+      case [R.regionGeneration r | r ← R.modelRegions (stateModel st), R.regionArena r == aid, R.regionCoord r == region] of
+        g : _ → Just g
         [] → Nothing
 
 -- | The slot's transaction ended without publishing (its slot and credits are already

@@ -9,6 +9,9 @@ module Hetoimasia.Terrain.Runtime.Internal.Receipts
   , emptyReceiptTable
   , PackedRequest
   , packRequest
+  , packedPrecondition
+  , packedTiles
+  , packedReplacements
   , Claim (..)
   , Standing (..)
   , standing
@@ -24,8 +27,9 @@ module Hetoimasia.Terrain.Runtime.Internal.Receipts
 import Data.Int (Int64)
 import qualified Data.Map.Strict as Map
 import Data.Word (Word32, Word64)
-import Hetoimasia.Terrain.Coordinate (TileCoord (..), axisValue)
-import Hetoimasia.Terrain.Palette (PackedCell, Palette, PaletteError, packCell, packedBits)
+import Hetoimasia.Terrain.Changes (CellReplacement (..))
+import Hetoimasia.Terrain.Coordinate (TileCoord (..), axisValue, tileCoord)
+import Hetoimasia.Terrain.Palette (PackedCell, Palette, PaletteError, mkPackedBits, packCell, packedBits, unpackCell)
 import Hetoimasia.Terrain.Residency (ArenaId (..), RequestId (..), Revision (..))
 import Hetoimasia.Terrain.Runtime.Receipt
 
@@ -63,6 +67,32 @@ packRequest palette request = do
       pure (PackedEntry (axisValue x) (axisValue y) (axisValue z) (bits observed) (bits final))
     bits ∷ PackedCell → Word32
     bits = packedBits
+
+-- A packed request is also what a replacement's command holds: it keeps nothing of the caller's, and the record's charge covers it.
+
+-- | The incarnation and content revision a request observed.
+packedPrecondition ∷ PackedRequest → (ArenaId, Revision)
+packedPrecondition (PackedRequest aid rev _) = (ArenaId aid, Revision rev)
+
+packedEntryList ∷ PackedRequest → [PackedEntry]
+packedEntryList (PackedRequest _ _ entries) = case entries of
+  OneEntry a → [a]
+  TwoEntries a b → [a, b]
+
+-- | The positions a request names, in order.
+packedTiles ∷ PackedRequest → [TileCoord]
+packedTiles = map entryAt . packedEntryList
+
+entryAt ∷ PackedEntry → TileCoord
+entryAt (PackedEntry x y z _ _) = either (error . show) id (tileCoord (toInteger x) (toInteger y) (toInteger z))
+
+-- | A request's cells again, with the materials the arena holds. The palette is the arena's the request was packed against,
+-- whose indices are stable, so every index it holds is found.
+packedReplacements ∷ Palette → PackedRequest → [CellReplacement]
+packedReplacements palette = map entry . packedEntryList
+  where
+    entry e@(PackedEntry _ _ _ observed final) = CellReplacement (entryAt e) (cell observed) (cell final)
+    cell bits = either (error . show) id (mkPackedBits bits >>= unpackCell palette)
 
 -- | The operation a request was admitted for.
 data Claim = Claim !OperationId !PackedRequest

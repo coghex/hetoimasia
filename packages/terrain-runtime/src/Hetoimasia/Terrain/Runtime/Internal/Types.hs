@@ -110,6 +110,7 @@ module Hetoimasia.Terrain.Runtime.Internal.Types
   , censusRetainedBytes
   , censusRegions
   , censusRemoval
+  , censusCells
   , censusModelRecord
   , censusSettled
   , censusGhost
@@ -162,7 +163,6 @@ import Data.Word (Word64)
 import Hetoimasia.Foundation.Log (Logger)
 import Hetoimasia.Foundation.Worker (WorkerDefinition)
 import Hetoimasia.Terrain.Cell
-import Hetoimasia.Terrain.Changes (CellReplacement)
 import Hetoimasia.Terrain.Coordinate (RegionCoord, TileCoord)
 import Hetoimasia.Terrain.Palette (Palette, PaletteError)
 import Hetoimasia.Terrain.Query (Occupied, QueryError, QueryLimits, Run)
@@ -197,7 +197,7 @@ import qualified Hetoimasia.Terrain.Runtime.Backed.Growth as Growth
 import qualified Hetoimasia.Terrain.Runtime.Backed.Txn as Txn
 import qualified Hetoimasia.Terrain.Runtime.Backed.WriteProbe as WriteProbe
 import Hetoimasia.Terrain.Runtime.Internal.Content (Prepared, ReplaceVerdict)
-import Hetoimasia.Terrain.Runtime.Internal.Receipts (ReceiptTable)
+import Hetoimasia.Terrain.Runtime.Internal.Receipts (PackedRequest, ReceiptTable, packedTiles)
 import Hetoimasia.Terrain.Runtime.Receipt (OperationId)
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Service (Backing, StorageService, Ticket)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Admission (Admission, EditBankError, EditBankSpec, Grant)
@@ -705,10 +705,10 @@ data Cmd
   | CRemove !TileCoord !(Maybe Precondition)
   | -- | A conditional narrowing: the cell the caller observed, the corners it keeps, and its precondition.
     CNarrow !TileCoord !Cell !CornerMask !(Maybe Precondition)
-  | -- | A replacement of one or two observed cells, in the order of their positions, with the source's own materials in
-    -- the final cells, under the precondition of the incarnation and revision the caller observed. Its operation identity
-    -- is the request's ('reqReceipt').
-    CReplace ![CellReplacement] !Precondition
+  | -- | A replacement of one or two observed cells, as its receipt slot holds the request: the incarnation and revision the
+    -- caller observed (its precondition) and the entries in the order of their positions. Its operation identity is the
+    -- request's ('reqReceipt').
+    CReplace !PackedRequest
   | -- | What is known of a cell.
     CKnowledge !TileCoord
   | -- | A regional snapshot of these regions, charged to this hold from admission to release.
@@ -726,7 +726,7 @@ data Cmd
 -- or cancelled: a one-region command record, and for a replacement the command record of one region for each of its cells.
 recordBytesOf ∷ Cmd → Word64
 recordBytesOf = \case
-  CReplace entries _ → commandRecordBytes (fromIntegral (length entries))
+  CReplace request → commandRecordBytes (fromIntegral (length (packedTiles request)))
   _ → commandRecordBytes 1
 
 -- | Prepared work, tagged with the incarnation and revision it was built for.
@@ -989,24 +989,28 @@ censusRetainedBytes (ArenaCensus _ _ _ n) = n
 -- | One request as the service holds it: the regions it demands, whether it is a
 -- removal, whether the model still holds its record and credits, whether it has
 -- settled (its result waiting to be taken), and whether it was withdrawn behind a
--- running preparation and is still charged.
-data RequestCensus = RequestCensus !Int !Bool !Bool !Bool !Bool
+-- running preparation and is still charged; and the cells an edit writes (none
+-- for any other request).
+data RequestCensus = RequestCensus !Int !Bool !Bool !Bool !Bool !Int
   deriving stock (Eq, Show)
 
 censusRegions ∷ RequestCensus → Int
-censusRegions (RequestCensus n _ _ _ _) = n
+censusRegions (RequestCensus n _ _ _ _ _) = n
 
 censusRemoval ∷ RequestCensus → Bool
-censusRemoval (RequestCensus _ r _ _ _) = r
+censusRemoval (RequestCensus _ r _ _ _ _) = r
 
 censusModelRecord ∷ RequestCensus → Bool
-censusModelRecord (RequestCensus _ _ m _ _) = m
+censusModelRecord (RequestCensus _ _ m _ _ _) = m
 
 censusSettled ∷ RequestCensus → Bool
-censusSettled (RequestCensus _ _ _ s _) = s
+censusSettled (RequestCensus _ _ _ s _ _) = s
 
 censusGhost ∷ RequestCensus → Bool
-censusGhost (RequestCensus _ _ _ _ g) = g
+censusGhost (RequestCensus _ _ _ _ g _) = g
+
+censusCells ∷ RequestCensus → Int
+censusCells (RequestCensus _ _ _ _ _ c) = c
 
 -- | What the service itself holds, read from its own data structures and not from
 -- the accounting model: its arenas (live, and retiring while a borrowed snapshot or an
@@ -1044,6 +1048,9 @@ data Arena = Arena
   , arenaSource ∷ !Source
   , arenaPalette ∷ !Palette
   , arenaResident ∷ !Resident
+  , -- | For each resident region edits have shrunk, the bytes its model charge has beyond its detail ('chargeEdit'): written
+    -- by the publication decision of an edit, dropped with the region's detail.
+    arenaShrunk ∷ !(Map RegionCoord Word64)
   , -- | The committed store: roots, header (the authority), reader pins, the one
     -- active transaction's claim and the pause conditions. Written by the owner only:
     -- by the publication decision, by a gather's pin and release, by an admission or

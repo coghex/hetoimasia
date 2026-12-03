@@ -94,6 +94,8 @@ module Hetoimasia.Terrain.Runtime
   , ReceiptTable
   , receiptTableBytes
   , inspectReceiptTableSTM
+  , Cmd
+  , inspectCommandSTM
   , knowledgeAt
   , KnowledgeAnswer (..)
   , growArena
@@ -204,6 +206,7 @@ module Hetoimasia.Terrain.Runtime
   , RequestCensus
   , censusRegions
   , censusRemoval
+  , censusCells
   , censusModelRecord
   , censusSettled
   , censusGhost
@@ -267,7 +270,7 @@ import Hetoimasia.Terrain.Changes (changesBytes)
 import Hetoimasia.Terrain.Runtime.Internal.Core
 import Hetoimasia.Terrain.Shape (CornerMask)
 import Hetoimasia.Terrain.Runtime.Internal.Owner (ownerDefinition)
-import Hetoimasia.Terrain.Runtime.Internal.Receipts (ReceiptTable, slotsHeld, slotsReserved)
+import Hetoimasia.Terrain.Runtime.Internal.Receipts (ReceiptTable, packedTiles, slotsHeld, slotsReserved)
 import Hetoimasia.Terrain.Runtime.Receipt (Acknowledgment, OperationId, ReceiptRequest, receiptTableBytes)
 import Hetoimasia.Terrain.Runtime.Internal.Snapshot
 import Hetoimasia.Terrain.Runtime.Internal.Types
@@ -555,6 +558,13 @@ inspectReceiptTableSTM svc lease = do
   pure $ case leaseOf svc lease st of
     Right (_, ls) → arenaReceipts <$> Map.lookup (leaseArena ls) (stateArenas st)
     Left _ → Nothing
+
+-- | The command a request's record holds, for a suite to measure what it keeps on the heap beside what it is charged.
+-- Read-only, for verification; nothing when the request is not one of this service's table.
+inspectCommandSTM ∷ Service → Request → STM (Maybe Cmd)
+inspectCommandSTM svc (Request tag rid)
+  | tag /= serviceTag svc = pure Nothing
+  | otherwise = fmap reqCmd . Map.lookup rid . stateRequests <$> readSt svc
 
 -- | The receipt slots the arenas that have closed but still retire hold: none, since a table ends with its arena's closure. Read-only,
 -- for verification.
@@ -1078,6 +1088,7 @@ inspectCensusSTM svc = do
             (reqModel req)
             (case reqPhase req of Done → True; _ → False)
             ghost
+            (case reqCmd req of CRemove {} → 1; CNarrow {} → 1; CReplace request → length (packedTiles request); _ → 0)
         | req ← Map.elems reqs
         ]
   pure

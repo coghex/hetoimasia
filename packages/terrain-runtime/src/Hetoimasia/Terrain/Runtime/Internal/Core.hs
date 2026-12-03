@@ -105,6 +105,9 @@ module Hetoimasia.Terrain.Runtime.Internal.Core
   , limitRows
   , bumpGeneration
   , waitingReadmission
+  , replacePrecondition
+  , overtaken
+  , storeMoved
   , retainedBankUse
   , retireInFlightSTM
   , modelLimitsFor
@@ -130,6 +133,7 @@ import Data.Word (Word64)
 import Hetoimasia.Foundation.Failure (catchSTMRestarting)
 import Hetoimasia.Terrain.Cell
 import Hetoimasia.Terrain.Changes (CellReplacement (..), Changes, changeColumnBytes, emptyChanges, narrowedCell, replacementRunBytes, replacementRunsMeetingLevels, resolveReplacements)
+import Hetoimasia.Terrain.Palette (Palette)
 import Hetoimasia.Terrain.Shape (CornerMask)
 import Hetoimasia.Terrain.Coordinate
 import qualified Hetoimasia.Terrain.Connectivity as C
@@ -140,8 +144,8 @@ import Hetoimasia.Terrain.Runtime.Store.Internal.Admission (Admission, Grant)
 import qualified Hetoimasia.Terrain.Residency as R
 import Hetoimasia.Terrain.Residency (ArenaId (..), HoldId (..), RegionDemand, RequestId (..), Revision (..), ViewId (..))
 import Hetoimasia.Terrain.Runtime.Internal.Content
-import Hetoimasia.Terrain.Runtime.Internal.Receipts (Claim (..), Standing (..), acknowledgeSlot, emptyReceiptTable, packRequest, releaseSlot, reserveSlot, standingOf)
-import Hetoimasia.Terrain.Runtime.Receipt (Acknowledgment (..), EditReceipt (..), OperationId, ReceiptEntry (..), ReceiptRequest, maxReceiptEntries, receiptTableBytes, requestEntries, requestIncarnation, requestRevision)
+import Hetoimasia.Terrain.Runtime.Internal.Receipts (Claim (..), Standing (..), acknowledgeSlot, emptyReceiptTable, packRequest, packedPrecondition, packedReplacements, packedTiles, releaseSlot, reserveSlot, standingOf, PackedRequest)
+import Hetoimasia.Terrain.Runtime.Receipt (Acknowledgment (..), EditReceipt (..), OperationId, ReceiptEntry (..), ReceiptRequest, maxReceiptEntries, receiptTableBytes, requestEntries)
 import Hetoimasia.Terrain.Runtime.Internal.Snapshot
 import Hetoimasia.Terrain.Resident (ResidentStats (..), columnIndexBytes, discardRegion, residentStats)
 import Hetoimasia.Terrain.Segment (maxSegmentPayloadBytes)
@@ -149,7 +153,7 @@ import Hetoimasia.Terrain.Runtime.Internal.Types
 import Hetoimasia.Terrain.Runtime.Backed.Fault (StorageFault)
 import Hetoimasia.Terrain.Runtime.Backed.Surface (surfaceProbe)
 import Hetoimasia.Terrain.Runtime.Backed.RegionCopy (regionReservation)
-import Hetoimasia.Terrain.Runtime.Store.Internal.Model (Condition (..), GrowthDecision (..), conditions, proposeGrowth)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Model (Condition (..), GrowthDecision (..), conditions, proposeGrowth, storeVersion)
 import Hetoimasia.Terrain.Runtime.Store.Internal.State (StoreConfig)
 import Hetoimasia.Terrain.Source (Source, SourceError)
 
@@ -363,7 +367,7 @@ demandFor source changes cmd = case cmd of
   CSurface column → demandAt column (Q.highestOccupied source changes column)
   CRemove tile _ → Right [tileDemand tile]
   CNarrow tile _ _ _ → Right [tileDemand tile]
-  CReplace entries _ → Right (editDemands (map replaceTile entries))
+  CReplace request → Right (editDemands (packedTiles request))
   CKnowledge tile → Right [tileDemand tile]
   _ → Left "not a data command"
 
@@ -382,7 +386,7 @@ commandRanges surfaceWindow = \case
   CSurface column → [(column, lo, hi)] where (lo, hi) = fromMaybe surfaceProbe surfaceWindow
   CRemove (TileCoord x y z) _ → [(Column x y, axisValue z - 1, axisValue z + 2)]
   CNarrow (TileCoord x y z) _ _ _ → [(Column x y, axisValue z - 1, axisValue z + 2)]
-  CReplace entries _ → replacementRanges (map replaceTile entries)
+  CReplace request → replacementRanges (packedTiles request)
   CKnowledge _ → []
   CRegions {} → []
   COpen {} → []
@@ -529,7 +533,7 @@ editEffect cmd work aid arena = case work of
     precondition = case cmd of
       CRemove _ p → p
       CNarrow _ _ _ p → p
-      CReplace _ p → Just p
+      CReplace request → Just (replacePrecondition request)
       _ → Nothing
 
 -- | The effect of the edit a request has staged, on the arena as it stands: what the commit will do with it. Nothing when it has staged no
@@ -548,11 +552,11 @@ data EditTarget
   | TargetReplace ![CellReplacement]
   deriving stock (Eq, Show)
 
-editTarget ∷ Cmd → Maybe EditTarget
-editTarget = \case
+editTarget ∷ Palette → Cmd → Maybe EditTarget
+editTarget palette = \case
   CRemove tile _ → Just (TargetRemove tile)
   CNarrow tile _ target _ → Just (TargetNarrow tile target)
-  CReplace entries _ → Just (TargetReplace entries)
+  CReplace request → Just (TargetReplace (packedReplacements palette request))
   _ → Nothing
 
 isDone ∷ Req → Bool
@@ -701,7 +705,28 @@ waitingReadmission req = case (reqCmd req, reqPhase req) of
   -- a regional snapshot is never admitted again: its slot is counted once, as a pending regional request
   -- ('slotsHeldHere'), from its admission to its settlement
   (CRegions {}, _) → False
+  -- an overtaken replacement stays here with its stale outcome staged
+  (CReplace {}, StagedPhase _) → not (reqModel req)
   (_, Waiting) → not (reqModel req)
+  _ → False
+
+-- | The precondition of a replacement: the incarnation and revision its request observed.
+replacePrecondition ∷ PackedRequest → Precondition
+replacePrecondition = uncurry Precondition . packedPrecondition
+
+-- | Whether a request is a replacement whose precondition its arena has moved past. Its outcome is fixed: it needs no
+-- reservation, read or storage, only its host's grant.
+overtaken ∷ St → Req → Bool
+overtaken st req = case (reqCmd req, reqArena req >>= \aid → (,) aid <$> Map.lookup aid (stateArenas st)) of
+  (CReplace request, Just (aid, arena)) → preconditionStale aid arena (Just (replacePrecondition request))
+  _ → False
+
+-- | Whether a replacement's cells were read at a store version that is no longer the arena's: a version published since,
+-- content or not, has it compared and checked again. A stale verdict stands whatever is published, and no other staged
+-- work is bound to the store version.
+storeMoved ∷ Arena → StagedWork → Bool
+storeMoved arena = \case
+  StagedReplacement verdict readAt → verdict /= ReplaceStale && storeVersion (arenaStore arena) /= readAt
   _ → False
 
 -- | Settled results the model no longer records but their holder has not taken.
@@ -738,7 +763,7 @@ admit svc ep sub =
               st <- readSt svc
               -- only the replacement of a fresh identity reserves a slot: a replay or a conflict is a request with a fixed outcome
               let claim = case (sub, insCmd ins, insArena ins >>= \aid → Map.lookup aid (stateArenas st)) of
-                    (SubReplace _ op asked, CReplace {}, Just arena) → either (const Nothing) (Just . Claim op) (packRequest (arenaPalette arena) asked)
+                    (SubReplace _ op _, CReplace held, Just _) → Just (Claim op held)
                     _ → Nothing
                   req = Req (stateNextSeq st) (insCmd ins) ep (insLease ins) (insClient ins) (insArena ins) Waiting (insModel ins) (insDemand ins) (fmap (\(Claim op _) → op) claim)
                   names = case insClaim ins of
@@ -855,7 +880,8 @@ decide svc st rid = \case
               [CellReplacement (entryTile e) (entryObserved e) (entryFinal e) | e ← requestEntries asked]
           invalid = Left (ShortRefused (RefusedInvalid "a replacement names a solid with no corner or a material the arena does not hold"))
           full = Left (ShortRefused (RefusedBusy BusyReceipts))
-       in case standingOf op (packRequest (arenaPalette arena) asked) (arenaReceipts arena) of
+          packed = packRequest (arenaPalette arena) asked
+       in case standingOf op packed (arenaReceipts arena) of
             -- a free identity whose request cannot be packed names a cell the arena cannot hold, observed or final: invalid input,
             -- before any room or comparison
             Nothing → pure invalid
@@ -866,15 +892,13 @@ decide svc st rid = \case
               Replay receipt → fixed lid ls aid (Right (AReplaced (ReplaceAnswer op (receiptIncarnation receipt) (receiptRevision receipt) (receiptChanged receipt))))
               Conflict → fixed lid ls aid (Left IdentityConflict)
               InFlight → pure full
-              fresh → case resolved of
-                Nothing → pure invalid
-                Just entries → case fresh of
+              fresh → case (resolved, packed) of
+                (Just _, Right request) → case fresh of
                   Full → pure full
                   _ →
-                    let precondition = Precondition (requestIncarnation asked) (requestRevision asked)
-                        tiles = map replaceTile entries
-                        cmd = CReplace entries precondition
-                     in admitEdit lease (Just precondition) cmd (editDemands tiles) (\here revision → R.SubmitReplacement rid here revision tiles)
+                    let tiles = packedTiles request
+                     in admitEdit lease (Just (replacePrecondition request)) (CReplace request) (editDemands tiles) (\here revision → R.SubmitReplacement rid here revision tiles)
+                _ → pure invalid
   -- A NARROWING is refused before admission when the pair is no narrowing (air, a side identity other than 0, a corner solid of
   -- mask 0, a target that equals or adds to the observed corners): no request, credit or reservation. A well-formed pair is
   -- admitted like a removal, and whether the cell is still the observed one is decided where the content is read.
@@ -1105,7 +1129,7 @@ preparationWorkOf ∷ RequestId → Req → PreparationWork
 preparationWorkOf rid req = case reqCmd req of
   CRemove {} → editWork 1
   CNarrow {} → editWork 1
-  CReplace entries _ → editWork (fromIntegral (length entries))
+  CReplace request → editWork (fromIntegral (length (packedTiles request)))
   _ → PreparationWork rid (reqArena req) False recordBytes 0 0 0
   where
     editWork cells = PreparationWork rid (reqArena req) True recordBytes (cells * (fromIntegral maxSegmentPayloadBytes - 2)) (cells * R.removalStagingBytes) (cells * R.removalRetainedBytes)
@@ -1722,7 +1746,7 @@ retireInFlightSTM svc = do
   modifySt svc (\cur → cur {stateWork = (stateWork cur) {rwJobs = Map.filterWithKey (\jid _ → Set.member jid liveJobs) (rwJobs (stateWork cur))}})
   markFreed svc
   where
-    discardOf region a = a {arenaResident = discardRegion region (arenaResident a), arenaGeneration = bumpGeneration (arenaGeneration a)}
+    discardOf region a = a {arenaResident = discardRegion region (arenaResident a), arenaShrunk = Map.delete region (arenaShrunk a), arenaGeneration = bumpGeneration (arenaGeneration a)}
 
 -- | Admit a request's demand to the model again, at the arena's current revision: the
 -- request's record is withdrawn and a fresh one made in the same transaction. If the model
@@ -1738,6 +1762,11 @@ readmitSTM svc rid = do
      -- may still win until its host is eligible.)
      case reqCmd req of
       CNarrow _ _ _ (Just (Precondition pa pr)) | pa /= aid || pr /= arenaRevision arena → terminate svc rid (Failed StaleView)
+      -- an overtaken replacement can only settle stale_view too, but through its host's arbitration: its reservations return,
+      -- nothing of it is read again, and the owner stages the outcome ('overtaken')
+      CReplace request | preconditionStale aid arena (Just (replacePrecondition request)) → do
+        when (reqModel req) (withdrawRecord svc rid req)
+        modifySt svc $ \s → s {stateRequests = Map.insert rid req {reqModel = False, reqDemand = [], reqPhase = Waiting} (stateRequests s)}
       _ → do
         when (reqModel req) (withdrawRecord svc rid req)
         case demandFor (arenaSource arena) emptyChanges (reqCmd req) of
@@ -1750,7 +1779,7 @@ readmitSTM svc rid = do
                 event = case reqCmd req of
                   CRemove tile _ → R.SubmitRemoval rid aid (arenaRevision arena) tile
                   CNarrow tile _ _ _ → R.SubmitRemoval rid aid (arenaRevision arena) tile
-                  CReplace entries _ → R.SubmitReplacement rid aid (arenaRevision arena) (map replaceTile entries)
+                  CReplace request → R.SubmitReplacement rid aid (arenaRevision arena) (packedTiles request)
                   _ → R.SubmitQuery rid aid (arenaRevision arena) demands'
             outcome <- applyEvent svc event
             let admitted = either (const False) (const True) outcome

@@ -936,12 +936,14 @@ contenders st = do
       _ → False
     eligibleRemoval firstPending (rid, req) = case (reqCmd req, reqPhase req, reqArena req >>= \aid → (,) aid <$> Map.lookup aid (stateArenas st)) of
       (cmd, StagedPhase sg, Just (aid, arena))
-        | Just target ← editTarget cmd
+        | Just target ← editTarget (arenaPalette arena) cmd
         , Map.lookup aid firstPending `elem` [Nothing, Just rid]
         -- only an edit whose effect is to advance the revision contends for the writer: one the commit will settle stale (its precondition
         -- is past) or unchanged never reaches storage, so no storage failure can reach it
         , stagedEditEffectOf st req sg == Just EditAdvances
         , stagedRevision sg == arenaRevision arena
+        -- nor does one judged at a store version since replaced: it is staged again first
+        , not (storeMoved arena (stagedWork sg))
         , null (conditions (arenaStore arena))
         , not (needsMaintenance aid) → do
             eligible ← endpointEligible (reqEndpoint req)

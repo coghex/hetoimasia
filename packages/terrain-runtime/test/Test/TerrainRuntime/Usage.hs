@@ -55,6 +55,7 @@ import Hetoimasia.Terrain.Runtime
   , censusRegionBytes
   , censusRegions
   , censusRemoval
+  , censusCells
   , censusRequests
   , censusRetainedBytes
   , censusRetiring
@@ -121,6 +122,8 @@ data HeldArena = HeldArena
 data HeldRequest = HeldRequest
   { hrRegions ∷ Int
   , hrRemoval ∷ Bool
+  , -- | The cells an edit writes.
+    hrCells ∷ Int
   , hrModelRecord ∷ Bool
   , -- | Settled, its result waiting to be taken.
     hrSettled ∷ Bool
@@ -168,7 +171,7 @@ heldOf ∷ Census → Held
 heldOf census =
   Held
     { heldArenas = [HeldArena (censusArena a) (censusRetiring a) (censusRegionBytes a) (censusRetainedBytes a) | a ← censusArenas census]
-    , heldRequests = [HeldRequest (censusRegions r) (censusRemoval r) (censusModelRecord r) (censusSettled r) | r ← censusRequests census]
+    , heldRequests = [HeldRequest (censusRegions r) (censusRemoval r) (censusCells r) (censusModelRecord r) (censusSettled r) | r ← censusRequests census]
     , heldBorrows = censusBorrows census
     , heldJobs = [HeldJob (jobWorkJob j) (jobWorkArena j) (jobWorkRegion j) (jobWorkGrantedResident j) (jobWorkGrantedScratch j) (jobWorkResident j) (jobWorkScratch j) (jobWorkSlots j) | j ← runningJobs running]
     , heldPreparation = (\p → HeldPreparation (preparationRequest p) (preparationRemoval p) (preparationResident p)) <$> runningPreparation running
@@ -315,7 +318,8 @@ disagreements h c =
     -- between this marker and the END marker; see the pull request body)
     -- What the service's requests hold in the model: one record each, and a removal's reservations.
     held' = [r | r ← heldRequests h, hrModelRecord r]
-    removals = len [() | r ← held', hrRemoval r]
+    -- every cell an edit writes reserves a removal's figures
+    removals = sumW [fromIntegral (hrCells r) | r ← held', hrRemoval r]
     -- The jobs the owner runs hold at least what the coverage they load needs.
     jobsResident = sumW (map hjResident (heldJobs h))
     jobsScratch = sumW (map hjScratch (heldJobs h))
@@ -348,7 +352,8 @@ disagreements h c =
     backingHeld = sumW [bytes | (_, _, bytes) ← heldHolds h]
     expectRetained =
       backingHeld
-        + resultRecord * len [() | r ← heldRequests h, not (hrSettled r && hrModelRecord r)]
+        -- (a replacement's record is that of one region for each of its cells)
+        + sumW [if hrCells r > 1 then commandRecord (fromIntegral (hrCells r)) else resultRecord | r ← heldRequests h, not (hrSettled r && hrModelRecord r)]
         + receiptTableBytes * len [() | a ← heldArenas h, not (haRetiring a)]
     -- ===== END EXPECTED SIDE =====
     modelGrowth = sumW [g | (_, _, g) ← cRequests c]

@@ -11,12 +11,13 @@ import Hetoimasia.Terrain.Cell (Cell (..))
 import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..))
 import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Runtime.Receipt
+import Hetoimasia.Terrain.Runtime.Settlement
 import Test.Hspec
 import Test.TerrainRuntime.Fixtures
 import Test.TerrainRuntime.Heap (Retained (..), retainedBy)
 
 spec ∷ Spec
-spec = describe "An arena's full receipt table, measured" $
+spec = describe "An arena's full receipt table, measured" $ do
   it "keeps no more on the heap than the table is charged, with distinct two-entry requests in every slot" $
     withService defaultConfig $ \svc → do
       (_, lease) ← openMain svc "main"
@@ -34,4 +35,27 @@ spec = describe "An arena's full receipt table, measured" $
       measured ← retainedBy [] [] table
       retThunks measured `shouldBe` 0
       fromIntegral (retBytes measured) `shouldSatisfy` (<= receiptTableBytes)
+      settleChecks svc
+
+  it "keeps no more on the heap for a replacement's command than its record is charged, pending and settled" $
+    withService defaultConfig $ \svc → do
+      (_, lease) ← openMain svc "main"
+      solid ← cellValue <$> readCell svc lease (tile 0 0 5)
+      held ← cellValue <$> readCell svc lease (tile 0 0 50)
+      let entries = [ReceiptEntry (tile 0 0 5) solid Air, ReceiptEntry (tile 0 0 50) held held]
+          asked = either (error . show) id (mkReceiptRequest (ArenaId 0) (Revision 0) entries)
+          identity = fromMaybe (error "identity") (mkOperationId 1)
+          measure request = do
+            command ← atomically (inspectCommandSTM svc request) >>= maybe (fail "no command") evaluate
+            measured ← retainedBy [] [] command
+            retThunks measured `shouldBe` 0
+            -- the record of a two-cell command: that of one region for each cell
+            retBytes measured `shouldSatisfy` (<= 192)
+      host ← newHost False
+      request ← okOf (replaceWith svc (hostEndpoint svc Nothing host) lease identity asked)
+      measure request
+      grant host
+      waitFor (readTVar (hostSettled host) >>= check . not . null)
+      measure request
+      retire svc request
       settleChecks svc

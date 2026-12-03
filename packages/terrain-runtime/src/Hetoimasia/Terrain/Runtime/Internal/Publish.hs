@@ -124,8 +124,9 @@ data DecisionFor
     -- store's cap and the request's answer.
     ForGrowth !RequestId !PreparedGrowth !GrowAnswer
 
--- | One region an edit changes: the generation its rebuild was computed over and the bytes the rebuilt detail grew.
-data EditedRegion = EditedRegion !RegionCoord !Word64 !Word64
+-- | One region an edit changes: the generation its rebuild was computed over, the bytes the edit adds to the region's
+-- charge and the room the charge then has beyond the detail ('chargeEdit').
+data EditedRegion = EditedRegion !RegionCoord !Word64 !Word64 !Word64
 
 -- | How a decision ended. Only 'Committed' wrote anything.
 data Verdict
@@ -255,18 +256,18 @@ decide svc credit dec = do
                               terminateWith False svc rid (Failed StaleView)
                               pure LostToEnd
                           | otherwise → do
-                              forM_ edited $ \(EditedRegion region generation _) →
+                              forM_ edited $ \(EditedRegion region generation _ _) →
                                 unless (regionGeneration now aid region == Just generation) $
                                   throwSTM (DecisionDefect "an edited region changed between the rebuild and the decision")
                               let content = D.authContent (decAuthority dec)
                               -- every region of the edit changes at the one revision
                               case (reqCmd req, edited) of
-                                (CReplace {}, _) → modelEvent (R.ReplacementCommitted rid content 0 [(region, growth) | EditedRegion region _ growth ← edited])
-                                (_, [EditedRegion _ _ growth]) → modelEvent (R.RemovalCommitted rid content 0 growth)
+                                (CReplace {}, _) → modelEvent (R.ReplacementCommitted rid content 0 [(region, growth) | EditedRegion region _ growth _ ← edited])
+                                (_, [EditedRegion _ _ growth _]) → modelEvent (R.RemovalCommitted rid content 0 growth)
                                 _ → throwSTM (DecisionDefect "a removal or a narrowing changes one region")
                               -- the commit is backed already: each region's detail is a cache again at once, with no
                               -- transfer and no duplicate (requirement 6: offload needs no new authoritative write)
-                              forM_ edited $ \(EditedRegion region _ _) → do
+                              forM_ edited $ \(EditedRegion region _ _ _) → do
                                 modelEvent (R.BeginHandoff aid region 0)
                                 modelEvent (R.HandoffConfirmed aid region)
                               -- THE RECEIPT COMMITS WITH THE EXCHANGE: the slot the request reserved is settled with the answer this
@@ -279,7 +280,7 @@ decide svc credit dec = do
                                     Just table → pure (Just table)
                                 (Just _, _) → throwSTM (DecisionDefect "a receipted edit settles with an answer that is no replacement's")
                                 (Nothing, _) → pure Nothing
-                              commitStore receipts [(rid, palette, resident)]
+                              commitStore receipts [(edited, palette, resident)]
                               modifySt svc (\s → s {stateRequests = Map.insert rid req {reqPhase = Done, reqModel = False} (stateRequests s)})
                               readmitSuperseded aid rid
                               slotDone False
@@ -310,6 +311,7 @@ decide svc credit dec = do
       applyEvent svc event >>= \case
         Left refusal → throwSTM (DecisionDefect (Text.pack ("the accounting model refused " <> show event <> ": " <> show refusal)))
         Right _ → pure ()
+    shrinkage rooms (EditedRegion region _ _ room) = if room == 0 then Map.delete region rooms else Map.insert region room rooms
     -- the new store, and for a removal the rebuilt detail, in one write; a fault record is kept only
     -- while its condition still pauses the new store (a growth's commit clears capacity). Only the fields a publication owns are
     -- written, onto the arena as it stands: a host callback that ran in this transaction may have changed another (its receipts), and
@@ -321,7 +323,7 @@ decide svc credit dec = do
               Map.adjust
                 ( \cur →
                     ( case rebuilt of
-                        [(_, palette, resident)] → cur {arenaStore = decNext dec, arenaPalette = palette, arenaResident = resident, arenaGeneration = bumpGeneration (arenaGeneration cur)}
+                        [(edited, palette, resident)] → cur {arenaStore = decNext dec, arenaPalette = palette, arenaResident = resident, arenaShrunk = foldl' shrinkage (arenaShrunk cur) edited, arenaGeneration = bumpGeneration (arenaGeneration cur)}
                         _ → cur {arenaStore = decNext dec}
                     )
                       { arenaFaults = Map.filterWithKey (\c _ → c `elem` conditions (decNext dec)) (arenaFaults cur)
@@ -358,7 +360,7 @@ decide svc credit dec = do
       StagedPhase sg | Just effect <- editEffect (reqCmd req) (stagedWork sg) (decArena dec) arena → effect == EditStale
       _ → preconditionStale (decArena dec) arena precondition
     stagedCurrent req arena = case reqPhase req of
-      StagedPhase sg → stagedRevision sg == arenaRevision arena
+      StagedPhase sg → stagedRevision sg == arenaRevision arena && not (storeMoved arena (stagedWork sg))
       Waiting → False
       Done → False
     -- every other pending removal of the arena, and every read that lost its staging to the
