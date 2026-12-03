@@ -483,7 +483,7 @@ grantable st adm = do
 retryUseful ∷ St → Bool
 retryUseful st =
   any (not . null . R.viewPending) (R.modelViews (stateModel st))
-    || any (needsResubmit st) (Map.elems (stateRequests st))
+    || any needsResubmit (Map.elems (stateRequests st))
 
 isDataCmd ∷ Cmd → Bool
 isDataCmd = \case
@@ -493,11 +493,13 @@ isDataCmd = \case
   CRemove {} → True
   CNarrow {} → True
   CReplace {} → True
+  COvertakenOne → True
+  COvertakenPair → True
   CKnowledge {} → True
   _ → False
 
-needsResubmit ∷ St → Req → Bool
-needsResubmit st req = isDataCmd (reqCmd req) && waitingReadmission req && not (overtaken st req)
+needsResubmit ∷ Req → Bool
+needsResubmit req = isDataCmd (reqCmd req) && waitingReadmission req && not (isOvertaken (reqCmd req))
 
 -- | Work for the request table: stage whatever has its data (a read or a removal starts its
 -- gather; an open its preparation), then commit the next eligible command of each arena in
@@ -522,6 +524,7 @@ pickRequestWork svc st adm open holdReads = do
     needsPrepare (rid, req) = not (behindSlot req) && not (behindGrowth req) && case reqPhase req of
       Waiting → satisfied rid req && notStarted rid req
       StagedPhase sg → stale sg && notStarted rid req
+      StaleStaged → False
       Done → False
     -- while the slot runs a removal, a data request of its arena admitted after it is not prepared:
     -- it could not commit before that removal (per-arena admission order), and what it would stage
@@ -539,7 +542,8 @@ pickRequestWork svc st adm open holdReads = do
     -- an open has one preparation task; a read or a removal one gather at a time, started only
     -- when its arena has a pin to spare and the edit bank its credit
     notStarted rid req = case reqCmd req of
-      CReplace {} | overtaken st req → True
+      COvertakenOne → True
+      COvertakenPair → True
       COpen {} → not (Map.member rid (stateOpens st))
       CAttach {} → True
       CAttachFrom {} → True
@@ -553,7 +557,8 @@ pickRequestWork svc st adm open holdReads = do
         _ → True
       _ → not holdReads && not (Map.member (GatherRequest rid) (stateGathers st)) && maybe False (canStartGather (gathersPerArena (serviceConfig svc)) st adm) (reqArena req)
     satisfied rid req = case reqCmd req of
-      CReplace {} | overtaken st req → True
+      COvertakenOne → True
+      COvertakenPair → True
       COpen {} → True
       CAttach {} → True
       CAttachFrom {} → True
@@ -586,6 +591,7 @@ pickRequestWork svc st adm open holdReads = do
         else pure $ case reqPhase req of
           -- a commit is offered only when its arbitration would decide something
           StagedPhase sg | not (commitWaits st open rid req sg) → Just (reqSeq req, rid)
+          StaleStaged | statePhase st == Running, open → Just (reqSeq req, rid)
           _ → Nothing
 
 -- ---------------------------------------------------------------------------
@@ -1084,9 +1090,9 @@ prepareReq svc rid = do
     CAttachFrom {} → stage svc rid Nothing (Revision 0) StagedControl
     -- an outcome fixed at admission needs no read: it is staged at once, tied to no revision, and decided in the arbitration
     CFixed {} → stage svc rid Nothing (Revision 0) StagedFixed
-    -- an overtaken replacement's outcome is known: it is staged without a read, and decided in the arbitration
-    CReplace {} | overtaken st req → withArena req $ \(aid, arena) →
-      stage svc rid (Just aid) (arenaRevision arena) StagedOvertaken
+    -- an overtaken replacement's outcome is known: its host is told it is ready, with nothing read or staged for it
+    COvertakenOne → stageStale svc rid
+    COvertakenPair → stageStale svc rid
     CGrow bytes → withArena req $ \(aid, arena) →
       -- the store's pure proposal against the allowance as it is now: equal is an idempotent success,
       -- smaller is storage_size_not_increased, larger takes the slot when the host is eligible
@@ -1128,6 +1134,23 @@ prepareReq svc rid = do
     cmd → withArena req $ \(aid, arena) →
       let ranges = commandRanges (surfaceCursor st rid (arenaRevision arena)) cmd
        in started aid ((case cmd of CSurface {} → ReadSurface; _ → ReadRuns) ranges (keepCap ranges cmd))
+
+-- | Tell an overtaken replacement's host that its stale outcome is ready. A readiness callback that fails is a provider
+-- defect, as for any staged work ('stage').
+stageStale ∷ Service → RequestId → IO Bool
+stageStale svc rid =
+  tryNonAsync (atomically announce) >>= \case
+    Right told → pure told
+    Left failure → failWith svc (ProviderDefect (Text.pack ("readiness callback failed: " <> show failure))) [("request", Text.pack (show rid))]
+  where
+    announce = do
+      st ← readSt svc
+      case Map.lookup rid (stateRequests st) of
+        Just req | Waiting ← reqPhase req, isOvertaken (reqCmd req) → do
+          modifySt svc (\s → s {stateRequests = Map.insert rid req {reqPhase = StaleStaged} (stateRequests s)})
+          endpointReady (reqEndpoint req)
+          pure True
+        _ → pure False
 
 -- | Publish staged work and tell the host it is ready. Work whose arena has moved
 -- on since it was computed is dropped; the owner computes it again. A readiness
@@ -1247,6 +1270,19 @@ commitTx svc rid = do
               case Map.lookup rid (stateRequests now) of
                 Just req' | StagedPhase sg' <- reqPhase req', not (commitWaits now open' rid req' sg') → commitStaged svc now rid req' sg'
                 _ → pure CommitWaiting
+    Just req | StaleStaged <- reqPhase req, statePhase st == Running, open → do
+      eligible <- endpointEligible (reqEndpoint req)
+      if not eligible
+        then pure CommitWaiting
+        else do
+          -- the host's callback ran in this transaction: only a request it left in the table, in a session still open, settles here
+          now <- readSt svc
+          open' <- sessionOpen (serviceAdmission svc)
+          if Map.member rid (stateRequests now) && statePhase now == Running && open'
+            then do
+              terminateWith False svc rid (Failed StaleView)
+              pure (CommitDone Nothing Nothing)
+            else pure CommitWaiting
     _ → pure CommitWaiting
 
 -- | Whether the arbitration of this staged request would wait, its host's eligibility apart. The
@@ -1270,7 +1306,6 @@ commitWaits st open rid req sg
       (CRemove {}, StagedEdit _) → stagedEditEffectOf st req sg == Just EditAdvances || not fresh
       (CNarrow {}, StagedEdit _) → stagedEditEffectOf st req sg == Just EditAdvances || not fresh
       (CReplace {}, StagedReplacement _ _) → stagedEditEffectOf st req sg == Just EditAdvances || not fresh
-      (CReplace {}, StagedOvertaken) → not fresh
       (_, StagedAnswer _) → not fresh
       (CRetry, StagedRetry _) → not fresh
       -- a growth or a release takes the slot
@@ -1292,7 +1327,8 @@ commitStaged svc st rid req sg = case (reqCmd req, stagedWork sg) of
   -- untaken result until its holder takes it (nothing was changed, so there is no record in the model to give back)
   (CFixed (Left failure), StagedFixed) → settleFailure failure
   (CFixed (Right answer), StagedFixed) → do
-    modifySt svc (\s → s {stateRequests = Map.insert rid req {reqPhase = Done, reqModel = False} (stateRequests s)})
+    -- the answer is the host's once delivered: the untaken record keeps none of it
+    modifySt svc (\s → s {stateRequests = Map.insert rid req {reqCmd = CAnswered, reqPhase = Done, reqModel = False} (stateRequests s)})
     settleAnswer answer
     pure (CommitDone Nothing Nothing)
   -- AN EDIT IS DISPATCHED ON ITS EFFECT, the same 'editEffect' the staged-effect query answers: one that advances the revision takes the
@@ -1302,7 +1338,6 @@ commitStaged svc st rid req sg = case (reqCmd req, stagedWork sg) of
   (CRemove {}, StagedEdit _) → commitEdit
   (CNarrow {}, StagedEdit _) → commitEdit
   (CReplace {}, StagedReplacement _ _) → commitEdit
-  (CReplace {}, StagedOvertaken) → commitEdit
   -- THE SETTLEMENT OF A REGIONAL SNAPSHOT: in this one transaction the result becomes the service's
   -- untaken result and its charge shrinks from the admission's reservation to the exact footprint of the
   -- copied value (never less), which it keeps until its release
@@ -1484,7 +1519,7 @@ retryPass svc = atomically $ do
   void (applyEvent svc R.Service)
   modifySt svc (\st → st {stateDispatchIdle = False})
   st <- readSt svc
-  forM_ [rid | (rid, req) <- sortOn (reqSeq . snd) (Map.toList (stateRequests st)), needsResubmit st req] (readmitSTM svc)
+  forM_ [rid | (rid, req) <- sortOn (reqSeq . snd) (Map.toList (stateRequests st)), needsResubmit req] (readmitSTM svc)
 
 -- ---------------------------------------------------------------------------
 -- The slot

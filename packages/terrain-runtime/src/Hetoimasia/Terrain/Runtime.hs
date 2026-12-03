@@ -982,6 +982,7 @@ stagedEditEffect svc (Request tag rid)
       st <- readSt svc
       pure $ case Map.lookup rid (stateRequests st) of
         Just req
+          | StaleStaged <- reqPhase req → Just StagedStale
           | StagedPhase sg <- reqPhase req, Just effect <- stagedEditEffectOf st req sg →
               Just $ case effect of
                 EditAdvances → StagedAdvances
@@ -1090,7 +1091,7 @@ inspectCensusSTM svc = do
             (reqModel req)
             (case reqPhase req of Done → True; _ → False)
             ghost
-            (case reqCmd req of CRemove {} → 1; CNarrow {} → 1; CReplace request → length (packedTiles request); CSettledOne → 1; CSettledPair → 2; _ → 0)
+            (case reqCmd req of CRemove {} → 1; CNarrow {} → 1; CReplace request → length (packedTiles request); CSettledOne → 1; CSettledPair → 2; COvertakenOne → 1; COvertakenPair → 2; _ → 0)
         | req ← Map.elems reqs
         ]
   pure

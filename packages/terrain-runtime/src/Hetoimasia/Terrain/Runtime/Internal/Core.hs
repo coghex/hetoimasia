@@ -106,7 +106,7 @@ module Hetoimasia.Terrain.Runtime.Internal.Core
   , bumpGeneration
   , waitingReadmission
   , replacePrecondition
-  , overtaken
+  , isOvertaken
   , storeMoved
   , requestReads
   , settledEdit
@@ -146,7 +146,7 @@ import Hetoimasia.Terrain.Runtime.Store.Internal.Admission (Admission, Grant)
 import qualified Hetoimasia.Terrain.Residency as R
 import Hetoimasia.Terrain.Residency (ArenaId (..), HoldId (..), RegionDemand, RequestId (..), Revision (..), ViewId (..))
 import Hetoimasia.Terrain.Runtime.Internal.Content
-import Hetoimasia.Terrain.Runtime.Internal.Receipts (Claim (..), Standing (..), acknowledgeSlot, emptyReceiptTable, packRequest, packedPrecondition, packedReplacements, packedTiles, releaseSlot, reserveSlot, standingOf, PackedRequest, packedUnchanging)
+import Hetoimasia.Terrain.Runtime.Internal.Receipts (Claim (..), Standing (..), acknowledgeSlot, emptyReceiptTable, packRequest, packedPrecondition, packedReplacements, packedTiles, releaseHeld, releaseSlot, reserveSlot, standingOf, PackedRequest, packedUnchanging)
 import Hetoimasia.Terrain.Runtime.Receipt (Acknowledgment (..), EditReceipt (..), OperationId, ReceiptEntry (..), ReceiptRequest, maxReceiptEntries, receiptTableBytes, requestEntries)
 import Hetoimasia.Terrain.Runtime.Internal.Snapshot
 import Hetoimasia.Terrain.Resident (ResidentStats (..), columnIndexBytes, discardRegion, residentStats)
@@ -391,6 +391,9 @@ commandRanges surfaceWindow = \case
   CReplace request → replacementRanges (packedTiles request)
   CSettledOne → []
   CSettledPair → []
+  COvertakenOne → []
+  COvertakenPair → []
+  CAnswered → []
   CKnowledge _ → []
   CRegions {} → []
   COpen {} → []
@@ -500,7 +503,7 @@ isAcquisition ∷ Req → Bool
 isAcquisition req = case reqCmd req of COpen {} → True; CAttach {} → True; CAttachFrom {} → True; _ → False
 
 isEdit ∷ Req → Bool
-isEdit req = case reqCmd req of CRemove {} → True; CNarrow {} → True; CReplace {} → True; CSettledOne → True; CSettledPair → True; _ → False
+isEdit req = case reqCmd req of CRemove {} → True; CNarrow {} → True; CReplace {} → True; CSettledOne → True; CSettledPair → True; COvertakenOne → True; COvertakenPair → True; _ → False
 
 -- | Whether an arena has moved past a precondition (another incarnation, or a content revision other than the one the caller displayed):
 -- the one test every place that settles or admits an edit applies, at admission, at the decision and in the staged-effect query.
@@ -522,7 +525,6 @@ editEffect ∷ Cmd → StagedWork → ArenaId → Arena → Maybe EditEffect
 editEffect cmd work aid arena = case work of
   StagedEdit prepared → Just (unlessStale (removalEffect prepared))
   StagedReplacement verdict _ → Just (unlessStale (replacementEffect verdict))
-  StagedOvertaken → Just EditStale
   _ → Nothing
   where
     unlessStale effect = if preconditionStale aid arena precondition then EditStale else effect
@@ -710,8 +712,8 @@ waitingReadmission req = case (reqCmd req, reqPhase req) of
   -- a regional snapshot is never admitted again: its slot is counted once, as a pending regional request
   -- ('slotsHeldHere'), from its admission to its settlement
   (CRegions {}, _) → False
-  -- an overtaken replacement stays here with its stale outcome staged
-  (CReplace {}, StagedPhase _) → not (reqModel req)
+  -- an overtaken replacement waits for its host with nothing in the model
+  (_, StaleStaged) → True
   (_, Waiting) → not (reqModel req)
   _ → False
 
@@ -719,11 +721,12 @@ waitingReadmission req = case (reqCmd req, reqPhase req) of
 replacePrecondition ∷ PackedRequest → Precondition
 replacePrecondition = uncurry Precondition . packedPrecondition
 
--- | Whether a request is a replacement whose precondition its arena has moved past. Its outcome is fixed: it needs no
+-- | Whether a command is a replacement a content commit has overtaken ('overtakeSTM'). Its outcome is fixed: it needs no
 -- reservation, read or storage, only its host's grant.
-overtaken ∷ St → Req → Bool
-overtaken st req = case (reqCmd req, reqArena req >>= \aid → (,) aid <$> Map.lookup aid (stateArenas st)) of
-  (CReplace request, Just (aid, arena)) → preconditionStale aid arena (Just (replacePrecondition request))
+isOvertaken ∷ Cmd → Bool
+isOvertaken = \case
+  COvertakenOne → True
+  COvertakenPair → True
   _ → False
 
 -- | Whether a replacement's cells were read at a store version that is no longer the arena's: a version published since,
@@ -737,15 +740,18 @@ storeMoved arena = \case
 -- | Whether a request still wants what it reads: it is in the table and is no overtaken replacement. A gather for a request that
 -- does not is cancelled and drained, and its outcome, failed or not, is discarded: the one test the gathers ask.
 requestReads ∷ St → RequestId → Bool
-requestReads st rid = maybe False (not . overtaken st) (Map.lookup rid (stateRequests st))
+requestReads st rid = maybe False (not . isOvertaken . reqCmd) (Map.lookup rid (stateRequests st))
 
 -- | THE ONE TRANSITION INTO OVERTAKEN: a content commit has passed a pending replacement's precondition. Its model record, with every
--- reservation, and its demand are given back, and it waits for the owner to stage 'StagedOvertaken' for its host. Its gather, if
--- one is running, is cancelled because 'requestReads' no longer holds.
-overtakeSTM ∷ Service → RequestId → Req → STM ()
-overtakeSTM svc rid req = do
+-- reservation, its demand, entries and operation identity are given up (the receipt slot stays reserved under the request), and it
+-- waits for the owner to tell its host the stale outcome is ready ('StaleStaged'). Its gather, if one is running, is cancelled
+-- because 'requestReads' no longer holds.
+overtakeSTM ∷ Service → RequestId → Req → PackedRequest → STM ()
+overtakeSTM svc rid req request = do
   when (reqModel req) (withdrawRecord svc rid req)
-  modifySt svc $ \s → s {stateRequests = Map.insert rid req {reqModel = False, reqDemand = [], reqPhase = Waiting} (stateRequests s)}
+  modifySt svc $ \s → s {stateRequests = Map.insert rid req {reqCmd = cmd, reqModel = False, reqDemand = [], reqReceipt = Nothing, reqPhase = Waiting} (stateRequests s)}
+  where
+    cmd = if length (packedTiles request) == 1 then COvertakenOne else COvertakenPair
 
 -- | The record of an edit that has just settled with its answer, as the service keeps it until it is taken: no model record, no
 -- demand and, of a replacement, neither entries nor operation identity (its receipt slot is the arena's now, and nothing of the
@@ -778,7 +784,7 @@ retainedResults = countReqs (\req → isDone req && not (reqModel req))
 pendingEdits ∷ ArenaId → St → Int
 pendingEdits aid st = countReqs (\req → isEdit req && not (isDone req) && reqArena req == Just aid && mayAdvance req) st
   where
-    mayAdvance req = not (neverAdvances (reqCmd req) || overtaken st req || judgedAgainst req)
+    mayAdvance req = not (neverAdvances (reqCmd req) || isOvertaken (reqCmd req) || judgedAgainst req)
     judgedAgainst req = case reqPhase req of
       StagedPhase sg
         | StagedReplacement verdict _ ← stagedWork sg
@@ -1062,6 +1068,7 @@ releaseReq svc rid req = do
       -- comparison, a lease release, a client end, a closure); a settled slot is the arena's, and stays
       , stateArenas = case (reqReceipt req, reqArena req) of
           (Just op, Just aid) → Map.adjust (\a → a {arenaReceipts = releaseSlot rid op (arenaReceipts a)}) aid (stateArenas st)
+          (Nothing, Just aid) | isOvertaken (reqCmd req) → Map.adjust (\a → a {arenaReceipts = releaseHeld rid (arenaReceipts a)}) aid (stateArenas st)
           _ → stateArenas st
       , stateSurfaceWindow = Map.delete rid (stateSurfaceWindow st)
       , stateWriteProbed = Map.delete rid (stateWriteProbed st)
@@ -1815,7 +1822,9 @@ readmitSTM svc rid = do
       CNarrow _ _ _ (Just (Precondition pa pr)) | pa /= aid || pr /= arenaRevision arena → terminate svc rid (Failed StaleView)
       -- an overtaken replacement can only settle stale_view too, but through its host's arbitration: its reservations return,
       -- nothing of it is read again, and the owner stages the outcome ('overtaken')
-      CReplace request | preconditionStale aid arena (Just (replacePrecondition request)) → overtakeSTM svc rid req
+      CReplace request | preconditionStale aid arena (Just (replacePrecondition request)) → overtakeSTM svc rid req request
+      -- already overtaken: later commits change nothing of it
+      cmd | isOvertaken cmd → pure ()
       _ → do
         when (reqModel req) (withdrawRecord svc rid req)
         case demandFor (arenaSource arena) emptyChanges (reqCmd req) of

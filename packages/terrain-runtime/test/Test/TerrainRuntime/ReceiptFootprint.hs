@@ -62,6 +62,54 @@ spec = describe "An arena's full receipt table, measured" $ do
       acknowledgeReceipt svc lease identity >>= (`shouldBe` Right Acknowledged)
       -- the receipt table no longer holds the entries: the whole record is the service's alone. The host's endpoint is not
       -- counted, nor the constructors every record shares
-      record request >>= \(_, whole) → evaluate whole >>= measure ["Endpoint", "Done", "False", "[]", "Nothing", "CSettledOne", "CSettledPair"]
+      record request >>= \(_, whole) → evaluate whole >>= measure shared
       retire svc request
       settleChecks svc
+
+  forM_ [("a pair", True), ("one cell", False)] $ \(label, pair) →
+   it ("keeps no more on the heap for an overtaken replacement's record than it is charged while its host withholds the grant, for " <> label) $
+    withService defaultConfig $ \svc → do
+      (_, lease) ← openMain svc "main"
+      solid ← cellValue <$> readCell svc lease (tile 0 0 5)
+      held ← cellValue <$> readCell svc lease (tile 0 0 50)
+      let entries = ReceiptEntry (tile 0 0 5) solid Air : [ReceiptEntry (tile 0 0 50) held held | pair]
+          asked = either (error . show) id (mkReceiptRequest (ArenaId 0) (Revision 0) entries)
+          identity = fromMaybe (error "identity") (mkOperationId 1)
+      host ← newHost False
+      request ← okOf (replaceWith svc (hostEndpoint svc Nothing host) lease identity asked)
+      void (removeCell' svc lease (tile 0 0 6))
+      waitFor (stagedEditEffect svc request >>= check . (== Just StagedStale))
+      measureWhole svc request (if pair then 192 else 160)
+      grant host
+      waitFor (readTVar (hostSettled host) >>= check . not . null)
+      settledOf host >>= (`shouldBe` [Failed StaleView])
+      atomically (inspectReceiptsSTM svc lease) >>= (`shouldBe` Just (0, 0))
+      settleChecks svc
+
+  it "keeps no more on the heap for a replay delivered and not yet taken than it is charged, its receipt acknowledged" $
+    withService defaultConfig $ \svc → do
+      (_, lease) ← openMain svc "main"
+      held ← cellValue <$> readCell svc lease (tile 0 0 50)
+      let asked = either (error . show) id (mkReceiptRequest (ArenaId 0) (Revision 0) [ReceiptEntry (tile 0 0 50) held held])
+          identity = fromMaybe (error "identity") (mkOperationId 1)
+      okOf (replaceAt svc lease identity asked) >>= await svc >>= void . expectSuccess
+      host ← newHost False
+      replay ← okOf (replaceWith svc (hostEndpoint svc Nothing host) lease identity asked)
+      acknowledgeReceipt svc lease identity >>= (`shouldBe` Right Acknowledged)
+      grant host
+      waitFor (readTVar (hostSettled host) >>= check . not . null)
+      measureWhole svc replay 160
+      retire svc replay
+      settleChecks svc
+
+-- | The constructors every record shares, which are not counted, nor is the host's endpoint.
+shared ∷ [String]
+shared = ["Endpoint", "Done", "StaleStaged", "False", "[]", "Nothing", "CSettledOne", "CSettledPair", "COvertakenOne", "COvertakenPair", "CAnswered"]
+
+-- | The service's whole record of a request is within what it is charged.
+measureWhole ∷ Service → Request → Int → IO ()
+measureWhole svc request charged = do
+  (_, whole) ← atomically (inspectRequestSTM svc request) >>= maybe (fail "no request") pure
+  measured ← evaluate whole >>= retainedBy shared []
+  retThunks measured `shouldBe` 0
+  retBytes measured `shouldSatisfy` (<= charged)

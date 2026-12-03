@@ -20,6 +20,7 @@ module Hetoimasia.Terrain.Runtime.Internal.Receipts
   , reserveSlot
   , settleSlot
   , releaseSlot
+  , releaseHeld
   , acknowledgeSlot
   , slotsHeld
   , slotsReserved
@@ -166,6 +167,14 @@ releaseSlot ∷ RequestId → OperationId → ReceiptTable → ReceiptTable
 releaseSlot (RequestId rid) op (ReceiptTable slots) = case Map.lookup op slots of
   Just (Reserved holder _) | holder == rid → ReceiptTable (Map.delete op slots)
   _ → ReceiptTable slots
+
+-- | Release whatever reservation a request holds, for a request that no longer keeps its operation identity.
+releaseHeld ∷ RequestId → ReceiptTable → ReceiptTable
+releaseHeld (RequestId rid) (ReceiptTable slots) = ReceiptTable (Map.filter held slots)
+  where
+    held = \case
+      Reserved holder _ → holder /= rid
+      Settled {} → True
 
 -- | Free the slot of a settled receipt. A reservation is never freed, and an identity the table does not hold changes
 -- nothing.

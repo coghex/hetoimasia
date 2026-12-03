@@ -362,6 +362,7 @@ decide svc credit dec = do
     stagedCurrent req arena = case reqPhase req of
       StagedPhase sg → stagedRevision sg == arenaRevision arena && not (storeMoved arena (stagedWork sg))
       Waiting → False
+      StaleStaged → False
       Done → False
     -- every other pending removal of the arena, and every read that lost its staging to the
     -- commit, is admitted again at the new revision (as the baseline commit did)

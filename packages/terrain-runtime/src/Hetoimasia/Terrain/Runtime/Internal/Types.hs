@@ -714,6 +714,13 @@ data Cmd
     -- constructor allocates, so the whole record the service holds fits that charge.
     CSettledOne
   | CSettledPair
+  | -- | A replacement of one cell, or of two, that a content commit overtook ('overtakeSTM'): it can only settle @stale_view@.
+    -- Nothing of its entries, demand or reservations is kept (its receipt slot, reserved under its request, is released with
+    -- it), and neither constructor allocates.
+    COvertakenOne
+  | COvertakenPair
+  | -- | A replayed answer that has been delivered and waits to be taken: the answer was its host's.
+    CAnswered
   | -- | What is known of a cell.
     CKnowledge !TileCoord
   | -- | A regional snapshot of these regions, charged to this hold from admission to release.
@@ -734,6 +741,8 @@ recordBytesOf = \case
   CReplace request → commandRecordBytes (fromIntegral (length (packedTiles request)))
   CSettledOne → commandRecordBytes 1
   CSettledPair → commandRecordBytes 2
+  COvertakenOne → commandRecordBytes 1
+  COvertakenPair → commandRecordBytes 2
   _ → commandRecordBytes 1
 
 -- | Prepared work, tagged with the incarnation and revision it was built for.
@@ -798,9 +807,6 @@ data StagedWork
   | -- | What a replacement found when its cells were read: the verdict, and the store version they were read at. A version published
     -- since, whether it changed content or not, stages the replacement again.
     StagedReplacement !ReplaceVerdict !Word64
-  | -- | A replacement whose arena's content revision has passed its precondition: stale by the revision alone, with nothing read,
-    -- whatever the store publishes.
-    StagedOvertaken
   | -- | An attach, decided in the arbitration itself.
     StagedControl
   | -- | A request whose outcome was fixed at its admission ('CFixed'), delivered in the arbitration itself.
@@ -828,6 +834,9 @@ data StagedWork
 data ReqPhase
   = Waiting
   | StagedPhase !Staged
+  | -- | An overtaken replacement whose host has been told its stale outcome is ready: nothing is staged for it, and the
+    -- arbitration settles it whatever has been published since.
+    StaleStaged
   | -- | Settled, but its accepted result stays charged until retired.
     Done
 

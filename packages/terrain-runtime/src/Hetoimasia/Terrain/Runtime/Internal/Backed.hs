@@ -323,7 +323,7 @@ pauseArena svc aid condition fault = do
               (stateArenas s)
         , stateFaultEpoch = if added then epoch else stateFaultEpoch s
         }
-    forM_ [rid | (rid, req) ← Map.toList (stateRequests st), reqArena req == Just aid, isPendingRemoval st req] $ \rid →
+    forM_ [rid | (rid, req) ← Map.toList (stateRequests st), reqArena req == Just aid, isPendingRemoval req] $ \rid →
       terminate svc rid (Failed (StorageFailed fault))
   where
     -- what failed where: an I/O failure names its operation, an integrity failure is a read
@@ -335,7 +335,7 @@ pauseArena svc aid condition fault = do
       IoWrite → Just FaultWrite
       _ → Nothing
     -- an overtaken replacement needs no storage: its stale outcome stands through a pause
-    isPendingRemoval st req = isEdit req && not (isDone req) && not (overtaken st req)
+    isPendingRemoval req = isEdit req && not (isDone req) && not (isOvertaken (reqCmd req))
 
 -- ---------------------------------------------------------------------------
 -- Opening
@@ -933,6 +933,8 @@ contenders st = do
       CRemove {} → True
       CNarrow {} → True
       CReplace {} → True
+      COvertakenOne → True
+      COvertakenPair → True
       CKnowledge {} → True
       _ → False
     eligibleRemoval firstPending (rid, req) = case (reqCmd req, reqPhase req, reqArena req >>= \aid → (,) aid <$> Map.lookup aid (stateArenas st)) of
