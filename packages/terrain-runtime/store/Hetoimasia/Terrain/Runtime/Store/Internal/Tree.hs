@@ -359,7 +359,7 @@ noReadFacts = PackedReads Map.empty Map.empty
 -- | Pack what a plan read: the ONLY place the typed records of a read set are turned into facts.
 packReads ∷ Palette → ReadSet → PackedReads
 -- the store's histories hold no closure, so its reads hold no point or ordered lookup
-packReads palette (ReadSet rs fl _ _) =
+packReads palette (ReadSet rs fl _ _ _) =
   PackedReads
     (Map.fromList [(packKey k, maybe SBS.empty (toShort . encodeValue palette) v) | (k, v) ← rs])
     (Map.fromList [(packKey (KeyRun c z), floorFact palette v) | ((c, z), v) ← fl])

@@ -31,18 +31,15 @@ module Hetoimasia.Terrain.Internal.Discovery.Work
 import Data.Int (Int64)
 import qualified Data.Map.Strict as Map
 import Data.Map.Strict (Map)
-import Data.Word (Word64, Word8)
+import Data.Word (Word64)
 import Hetoimasia.Terrain.Cell (Column)
 import Hetoimasia.Terrain.Changes (CellReplacement)
-import Hetoimasia.Terrain.Internal.Connectivity.Index (Axis)
-import Hetoimasia.Terrain.Internal.Discovery.Grid (BoxKey, Kind)
+import Hetoimasia.Terrain.Internal.Discovery.Grid (BoxKey)
 import Hetoimasia.Terrain.Internal.Discovery.Records
 
 -- | The ordered key of a private record. The records of one kind are adjacent and sorted.
 data WorkKey
   = WorkProgress
-  | -- | A boundary the records or the changed cells name.
-    WorkCut !Kind !Axis !Int64
   | -- | A box of the domain.
     WorkBox !BoxKey
   | -- | A box still to be walked or labelled, by its position in the queue.
@@ -57,7 +54,7 @@ data WorkKey
 
 data WorkRecord
   = WorkState !Progress
-  | -- | A boundary or a dissolved root: the key is the whole of it.
+  | -- | A dissolved root: the key is the whole of it.
     WorkMark
   | -- | A domain box and, once labelled, the lowest box of its class.
     WorkMember !(Maybe BoxKey)
@@ -81,19 +78,13 @@ data Tally = Tally
   -- ^ Whether a box reaches the sky or shares volume with known void.
   , tallyGains ∷ !Bool
   -- ^ Whether a box holds void outside what was known.
-  , tallyAxes ∷ !Word8
-  -- ^ The axes along which every box is a family.
   }
   deriving stock (Eq, Show)
 
 -- | Where a preparation is. Each phase holds only a cursor, so its size does not grow with the
 -- terrain.
 data Phase
-  = -- | Recording the boundaries of the changed cell with this index.
-    CutEntries !Int
-  | -- | Recording the boundaries of the base records after this key.
-    CutRecords !(Maybe RecordKey)
-  | -- | Starting the domain at a changed cell: its index, then itself or one of its six faces,
+  = -- | Starting the domain at a changed cell: its index, then itself or one of its six faces,
     -- and the queue's tail.
     Seed !Int !Int !Word64
   | -- | Walking the old void from the queue: its head, its tail and the face.
@@ -116,8 +107,8 @@ data Phase
     Todos !Word64
   | -- | Deleting the links of dissolved classes after this key.
     Links !(Maybe RecordKey)
-  | -- | Every output is written.
-    Complete
+  | -- | Handing over the candidate's writes: the outputs after this key.
+    Publish !(Maybe RecordKey)
   deriving stock (Eq, Show)
 
 -- | The control record of a preparation.
@@ -131,6 +122,12 @@ data Progress = Progress
   -- ^ The accounted bytes of every private record, this one included.
   , progressGrown ∷ !Int
   -- ^ The change in retained bytes the outputs make.
+  , progressDelta ∷ !Int
+  -- ^ The accounted bytes of the outputs: each written entry, and each deleted one as it was.
+  , progressWrites ∷ !Int
+  -- ^ How many outputs there are.
+  , progressChanged ∷ !Int
+  -- ^ The entries that change their cell.
   , progressConsumed ∷ !Word64
   -- ^ Obligations the closure finishes.
   , progressGains ∷ !Bool
@@ -145,12 +142,10 @@ data WorkFetch a
   | WorkUnavailable !WorkKey
   deriving stock (Eq, Show)
 
--- | Serves the private records by key: one record, the record of the least key above a key,
--- and that of the greatest at or below it.
+-- | Serves the private records by key: one record, and the record of the least key above a key.
 data WorkProvider = WorkProvider
   { workRecord ∷ WorkKey → WorkFetch WorkRecord
   , workAbove ∷ WorkKey → WorkFetch (WorkKey, WorkRecord)
-  , workAtMost ∷ WorkKey → WorkFetch (WorkKey, WorkRecord)
   }
 
 -- | A write of a private record; 'Nothing' deletes.
@@ -173,14 +168,12 @@ backingProvider m =
   WorkProvider
     { workRecord = \k → maybe WorkAbsent WorkFound (Map.lookup k m)
     , workAbove = \k → maybe WorkAbsent WorkFound (Map.lookupGT k m)
-    , workAtMost = \k → maybe WorkAbsent WorkFound (Map.lookupLE k m)
     }
 
 -- | The accounted bytes of a private key.
 workKeyBytes ∷ WorkKey → Int
 workKeyBytes key = case key of
   WorkProgress → 8
-  WorkCut _ _ _ → 16
   WorkBox _ → 32
   WorkQueue _ → 16
   WorkClass _ → 32
@@ -193,7 +186,7 @@ workBytes ∷ WorkKey → WorkRecord → Int
 workBytes key record = entryOverheadBytes + workKeyBytes key + value
   where
     value = case record of
-      WorkState _ → 192
+      WorkState _ → 184
       WorkMark → 8
       WorkMember _ → 32
       WorkWaiting _ → 32

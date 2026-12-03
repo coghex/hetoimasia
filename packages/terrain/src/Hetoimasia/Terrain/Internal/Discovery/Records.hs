@@ -32,8 +32,8 @@
 -- State, ownership and lifetime: none. Pure, immutable values.
 module Hetoimasia.Terrain.Internal.Discovery.Records
   ( Node (..)
-  , instanceAt
   , rebuiltName
+  , Boundary (..)
   , Area (..)
   , RunBody (..)
   , RunValue (..)
@@ -60,13 +60,12 @@ module Hetoimasia.Terrain.Internal.Discovery.Records
   , entryOverheadBytes
   ) where
 
-import Data.Bits ((.&.))
 import Data.Int (Int64)
 import Data.Word (Word64, Word8)
 import Hetoimasia.Terrain.Changes (ChangeRun (..), Replacement (..))
 import Hetoimasia.Terrain.Coordinate (TileCoord (..))
 import Hetoimasia.Terrain.Internal.Cell (Cell, Column)
-import Hetoimasia.Terrain.Internal.Connectivity.Index (ComponentKey)
+import Hetoimasia.Terrain.Internal.Connectivity.Index (Axis, ComponentKey)
 import Hetoimasia.Terrain.Internal.Shape (CornerMask)
 import Hetoimasia.Terrain.Residency (ArenaId, Revision)
 
@@ -84,27 +83,23 @@ import Hetoimasia.Terrain.Residency (ArenaId, Revision)
 -- at a position a replacement once filled never reads the forest record of the old void.
 --
 -- A closure names every class it rebuilds 'RebuiltNode': the content revision of the closure, the
--- lowest tile of the class in @(z, y, x)@ order, the axes (bit 0 X, 1 Y, 2 Z) along which each
--- coordinate is a class of its own, and whether the class was known when it was built. With axes it
--- is a family that only a run or an area holds; 'instanceAt' gives the member a tile has, whose
--- axes are zero, which is what the forest holds. A member with no record is a root with the
--- family's knowledge.
+-- lowest tile of the class in @(z, y, x)@ order and whether the class was known when it was built.
+-- Every such class has a forest record from the closure that made it, until a later closure
+-- replaces the class and deletes it: a name with no record is a retired one. No rebuilt class is a
+-- family of voids that differ only in a coordinate: a closure reaches a box more than a tile wide
+-- along an axis only through a connection along that axis, which joins all of it.
 data Node
   = SrcNode !ComponentKey
   | RunNode !Column !Int64
   | CellNode !Column !Int64
   | BornNode !Revision !TileCoord
-  | RebuiltNode !Revision !TileCoord !Word8 !Bool
+  | RebuiltNode !Revision !TileCoord !Bool
   deriving stock (Eq, Ord, Show)
 
--- | The node a tile has under a name a run or an area holds: a family's member at the tile, and
--- any other node itself.
-instanceAt ∷ TileCoord → Node → Node
-instanceAt (TileCoord x y z) (RebuiltNode rev (TileCoord bx by bz) axes known)
-  | axes /= 0 = RebuiltNode rev (TileCoord (pick 1 x bx) (pick 2 y by) (pick 4 z bz)) 0 known
-  where
-    pick bit own base = if axes .&. bit /= 0 then own else base
-instanceAt _ node = node
+-- | What a boundary of a history's terrain separates: terrain itself, or only the names of voids
+-- (see "Hetoimasia.Terrain.Internal.Discovery.Grid").
+data Boundary = Content | Name
+  deriving stock (Eq, Ord, Show)
 
 -- | Whether a node is a name a closure gave: a run under such a name may cover any number of levels.
 rebuiltName ∷ Node → Bool
@@ -260,8 +255,10 @@ data Fetch a
 -- | The bounded window through which an operation reads retained records.
 -- 'fetchFloorRun' answers the run of a column with the greatest lower end at or
 -- below a level (a floor lookup): its two ends and the 'RunValue' it holds.
--- 'fetchArea' answers the area that holds a tile (a point lookup, one read), and 'fetchNext' the
--- record with the least key above a key, or the least of all. 'providerRebuilt' says whether the
+-- 'fetchArea' answers the area that holds a tile (a point lookup, one read), 'fetchNext' the
+-- record with the least key above a key, or the least of all, and 'fetchBound' the least
+-- boundary of a kind on an axis at or above a coordinate (or, downwards, the greatest at or below
+-- it) among those the records name. 'providerRebuilt' says whether the
 -- history holds a closure: an operation given a header takes it from that header, so only a query
 -- depends on it. A history with none is never asked for an area.
 data Provider = Provider
@@ -269,6 +266,7 @@ data Provider = Provider
   , fetchFloorRun ∷ Column → Int64 → Fetch (Int64, Int64, RunValue)
   , fetchArea ∷ TileCoord → Fetch Area
   , fetchNext ∷ Maybe RecordKey → Fetch (RecordKey, Record)
+  , fetchBound ∷ Boundary → Axis → Bool → Int64 → Fetch Int64
   , providerRebuilt ∷ !Bool
   }
 

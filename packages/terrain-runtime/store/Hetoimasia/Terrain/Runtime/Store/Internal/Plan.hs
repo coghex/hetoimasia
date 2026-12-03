@@ -787,7 +787,8 @@ planDeltaPinned bounds cfg ident roots pins win0 cls cand = settleAt bounds fp w
   let palette = siPalette ident
   if authArena base /= siArena ident then refuse (Invalid ForeignArena) else pure ()
   if base /= hAuthority hdr then refuse (Stale (StaleAuthority base (hAuthority hdr))) else pure ()
-  if any (not . storableDelta palette) (dlWrites cand) then refuse (Invalid UnsupportedRecordKind) else pure ()
+  -- no page holds a closure's records, nor a header that says its history holds one
+  if hRebuilt next || hConsumed next /= 0 || any (not . storableDelta palette) (dlWrites cand) then refuse (Invalid UnsupportedRecordKind) else pure ()
   if dlUpdates cand > maxBatchUpdates then refuse (Invalid (TooManyUpdates (dlUpdates cand))) else pure ()
   expected ← maybe (refuse (Invalid RevisionArithmetic)) pure (nextAuthority base (dlTerrain cand) (dlKnowledge cand))
   if hAuthority next /= expected then refuse (Invalid InconsistentRevisions) else pure ()
@@ -1599,6 +1600,7 @@ providerFor win hdr rootFor =
     -- this format holds no area and no ordered enumeration: what it cannot supply is never absent
     , fetchArea = Unavailable . KeyArea
     , fetchNext = Unavailable . fromMaybe (KeyTodo 0)
+    , fetchBound = \_ _ _ _ → Unavailable (KeyTodo 0)
     , providerRebuilt = hRebuilt hdr
     }
 

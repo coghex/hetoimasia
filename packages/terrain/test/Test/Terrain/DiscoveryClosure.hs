@@ -8,6 +8,7 @@
 -- heights, where the model decides it exactly.
 module Test.Terrain.DiscoveryClosure (spec) where
 
+import Control.Exception (evaluate)
 import Control.Monad (forM_)
 import Data.IORef (modifyIORef', newIORef, readIORef)
 import qualified Data.Map.Strict as Map
@@ -21,17 +22,18 @@ import qualified Hetoimasia.Terrain.Connectivity as Connectivity
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord)
 import Hetoimasia.Terrain.Discovery
 import Hetoimasia.Terrain.Geometry (FaceKind (..), surfaceHeight)
-import Hetoimasia.Terrain.Opening (cellComponents, connectCells, keyOpenings, airOpenings, CellOpenings, openingArea, portalOpening, portalsOn)
+import Hetoimasia.Terrain.Opening (cellComponents, connectCells, connectionArea, keyOpenings, airOpenings, CellOpenings, openingArea, portalOpening, portalsOn)
 import Hetoimasia.Terrain.Query (cellAt)
 import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..))
 import Hetoimasia.Terrain.Shape (CornerMask, Side (..), mkCornerMask)
 import Hetoimasia.Terrain.Source (CellSpec (..), LayerSpec (..), PatchSpec (..), Source, SourceSpec (..))
 import System.IO.Unsafe (unsafePerformIO)
+import System.Mem (getAllocationCounter)
 import Test.Hspec
 import Test.Terrain.ConnectivityOracle (Cell3, Window (..))
 import Test.Terrain.ConnectivityFixtures (compiledWith)
 import Test.Terrain.DiscoveryHarness (Rig (..), Scene (..), caveRow, countingProvider, groundScene, newRig)
-import Test.Terrain.Model (cellOf, mustColumn, mustSource, mustTile)
+import Test.Terrain.Model (cellOf, mustColumn, mustSource, mustTile, topEnd)
 
 -- ---------------------------------------------------------------------------
 -- Worlds
@@ -94,6 +96,16 @@ openStack =
   worldOf . groundScene "open stack" 4 (0, 8) (0, 5) 5 $
     [PatchSpec 3 2 0 3 (SpecSolid "stone" 1), PatchSpec 4 2 0 4 SpecAir]
 
+-- | Rock to the top of the world, with a shaft of four cells open at the top.
+skyShaft ∷ World
+skyShaft = sealedWorld "sky shaft" (Window (0, 5) (0, 5) (topEnd - 5, topEnd)) [PatchSpec 2 2 (topEnd - 4) topEnd SpecAir]
+
+-- | Rock to the top of the world: one opening at the top, at x 2, over a passage to x 5.
+lastOpening ∷ World
+lastOpening =
+  sealedWorld "last opening" (Window (0, 8) (1, 6) (topEnd - 4, topEnd)) $
+    PatchSpec 2 3 (topEnd - 2) topEnd SpecAir : [PatchSpec x 3 (topEnd - 2) (topEnd - 1) SpecAir | x ← [3, 4, 5]]
+
 mask ∷ Int → CornerMask
 mask = either (error . show) id . mkCornerMask
 
@@ -137,7 +149,7 @@ windowCellsOf w =
 innerOf ∷ World → [Cell3]
 innerOf w =
   let Window (x0, x1) (y0, y1) (z0, z1) = sceneWindow (worldScene w)
-   in [c | c@(x, y, z) ← windowCellsOf w, x > x0, x < x1 - 1, y > y0, y < y1 - 1, z > z0, z < z1 - 1]
+   in [c | c@(x, y, z) ← windowCellsOf w, x > x0, x < x1 - 1, y > y0, y < y1 - 1, z > z0, z < z1 - 1 || z1 == topEnd]
 
 beside ∷ Cell3 → [Cell3]
 beside (x, y, z) = [(x - 1, y, z), (x + 1, y, z), (x, y - 1, z), (x, y + 1, z), (x, y, z - 1), (x, y, z + 1)]
@@ -160,10 +172,12 @@ spaces w truth = go (Set.fromList [c | c ← windowCellsOf w, voided (cellNowAt 
       let next = [n | n ← beside c, Set.member n open, not (Set.member n seen), meet w truth c n]
        in flood open (foldr Set.insert seen next) (next <> rest)
 
-sky ∷ World → Set Cell3 → Bool
-sky w space = case sceneSky (worldScene w) of
+sky ∷ World → Truth → Set Cell3 → Bool
+sky w truth space = case sceneSky (worldScene w) of
   Just level → any (\(_, _, z) → z >= level) space
-  Nothing → False
+  Nothing → any (\c@(_, _, z) → z == topEnd - 1 && any open (portalsOn TopFace (openingsOfCell (cellNowAt w truth c)))) space
+  where
+    open p = openingArea (portalOpening p) > 0
 
 -- | Whether two cells' voids share positive volume: both surfaces are below the top of the cell at
 -- some point of a fine grid of the footprint.
@@ -183,14 +197,14 @@ height cell (x, y) = case surfaceHeight (cellShapeKey cell) x y of
 initial ∷ World → Truth
 initial w =
   let blank = Truth Map.empty Set.empty
-   in blank {truthKnown = Set.unions (filter (sky w) (spaces w blank))}
+   in blank {truthKnown = Set.unions (filter (sky w blank) (spaces w blank))}
 
 -- | The truth after a change of cells: knowledge carried over by volume and sky.
 change ∷ World → [(Cell3, Cell)] → Truth → Truth
 change w cells truth =
   let next = truth {truthEdits = foldr (uncurry Map.insert) (truthEdits truth) cells}
       kept c = Set.member c (truthKnown truth) && share (cellNowAt w truth c) (cellNowAt w next c)
-   in next {truthKnown = Set.unions [s | s ← spaces w next, sky w s || any kept s]}
+   in next {truthKnown = Set.unions [s | s ← spaces w next, sky w next s || any kept s]}
 
 -- ---------------------------------------------------------------------------
 -- Driving the model
@@ -281,15 +295,22 @@ differences w truth ret = cells <> exposure <> split <> joined
               | otherwise = VoidUnknown
       , known w ret c /= expected
       ]
-    exposedTruth c =
-      or
-        [ Set.member n (truthKnown truth) && any (\p → openingArea (portalOpening p) > 0) (portalsOn face (openingsOfCell (cellNowAt w truth n)))
-        | (n, face) ← zip (beside c) [WallFace East, WallFace West, WallFace South, WallFace North, TopFace, BottomFace]
-        ]
+    -- a solid is exposed by its own known void, by a known void lying over part of one of its
+    -- faces that its own void does not meet, or by the sky above the top of the world
+    exposedTruth c@(_, _, z) =
+      (voided (cellNowAt w truth c) && Set.member c (truthKnown truth))
+        || (z == topEnd - 1 && sum [openingArea (portalOpening p) | p ← portalsOn TopFace (openingsOfCell (cellNowAt w truth c))] < 1)
+        || or
+          [ over - met > 0
+          | (n, face) ← zip (beside c) [WallFace East, WallFace West, WallFace South, WallFace North, TopFace, BottomFace]
+          , Set.member n (truthKnown truth)
+          , let over = sum [openingArea (portalOpening p) | p ← portalsOn face (openingsOfCell (cellNowAt w truth n))]
+                met = sum [connectionArea link | link ← connectCells (tileOf c) (openingsOfCell (cellNowAt w truth c)) (tileOf n) (openingsOfCell (cellNowAt w truth n))]
+          ]
     exposure =
       [ "solid at " <> show c <> ": " <> show (solid w ret c)
       | c ← inner
-      , cellNowAt w truth c == rock
+      , cellNowAt w truth c /= Air
       , (solid w ret c == SolidKnown) /= exposedTruth c
       ]
     truthSpaces = spaces w truth
@@ -361,7 +382,7 @@ sources w truth ret
         [ key
         | c ← innerOf w
         , InComponent key ← [lookupVoid (worldConn w) (tileOf c) 0]
-        , Connectivity.isExterior (worldConn w) key == Just False
+        , sceneSky (worldScene w) == Nothing || Connectivity.isExterior (worldConn w) key == Just False
         ]
     wrong key =
       let held = survivors w truth key
@@ -416,12 +437,16 @@ resumed w ret cells allow =
     Right (ClosureBegun writes) → go 0 (Map.toList (applyWork writes emptyBacking))
     other → error ("not begun: " <> show other)
   where
-    go steps held =
+    go steps held = from steps [] held
+    from steps handed held =
       let again = replayed ret
           backing = Map.fromList held
        in case stepClosure (worldEnv w) (retainedHeader again) (retainedProvider again) (backingProvider backing) allow of
-            Right (ClosureAdvanced writes) → go (steps + 1) (Map.toList (applyWork writes backing))
-            Right (ClosureStaged candidate) → (candidate, steps)
+            Right (ClosureAdvanced published writes)
+              | length published + length writes <= allowWrites allow →
+                  from (steps + 1) (handed <> published) (Map.toList (applyWork writes backing))
+              | otherwise → error ("a step wrote past its allowance: " <> show (length published, length writes))
+            Right (ClosureFinished end) → (closureCandidate end handed, steps)
             other → error ("step: " <> show other)
 
 small ∷ Allowance
@@ -437,12 +462,12 @@ shaftCost depth = unsafePerformIO $ do
       env = worldEnv w
       header = retainedHeader fresh
       entries = entriesFor w fresh [((2, 2, 0), rock)]
-      go backing written = case stepClosure env header provider (backingProvider backing) (full w) of
-        Right (ClosureAdvanced writes) → go (applyWork writes backing) (written + length writes)
-        Right (ClosureStaged c) → pure (written, applied c fresh)
+      go backing handed written = case stepClosure env header provider (backingProvider backing) (full w) of
+        Right (ClosureAdvanced published writes) → go (applyWork writes backing) (handed <> published) (written + length writes)
+        Right (ClosureFinished end) → pure (written, applied (closureCandidate end handed) fresh)
         other → error (show other)
   (written, finished) ← case beginClosure env header provider (full w) entries of
-    Right (ClosureBegun writes) → go (applyWork writes emptyBacking) (length writes)
+    Right (ClosureBegun writes) → go (applyWork writes emptyBacking) [] (length writes)
     other → error (show other)
   asked ← readIORef reads'
   modifyIORef' reads' id
@@ -680,7 +705,7 @@ spec = describe "DiscoveryClosure" $ do
       parts w split key `shouldBe` expectedParts w truth split key
       Set.size (parts w split key) `shouldBe` 2
       observedValue (queryComponentKnown (worldEnv w) (retainedProvider split) key) `shouldBe` Right False
-      observedValue (queryKnownBoundary (worldEnv w) (retainedProvider split) key 0) `shouldBe` Right Nothing
+      boundaryCellsOf w split key `shouldBe` Set.empty
       -- a component whose every void was filled has no survivor
       let pocket = sealedWorld "pocket" (Window (0, 8) (0, 6) (0, 5)) (caveRow 2 2 1 3 <> [PatchSpec 5 2 2 3 SpecAir])
           emptied = put pocket [((5, 2, 2), rock)] (seal pocket [((2, 2, 2), rock)] fresh)
@@ -695,7 +720,7 @@ spec = describe "DiscoveryClosure" $ do
           cut = put w [((4, 2, 2), rock)] (drain w shown)
           key = componentAt w (2, 2, 2)
       -- nothing of a sealed unknown space is known, so it lists nothing
-      observedValue (queryKnownBoundary (worldEnv w) (retainedProvider cut) key 0) `shouldBe` Right Nothing
+      boundaryCellsOf w cut key `shouldBe` Set.empty
       -- a buried tunnel, a space of its own in the source, reached by digging down to it
       let buried = worldOf (groundScene "buried" 4 (0, 9) (0, 6) 5 (caveRow 2 1 1 7))
           steps = [Dig (2, 2, 3), Dig (2, 2, 2), Replace [((4, 2, 1), rock)], Dig (6, 3, 1)]
@@ -738,18 +763,18 @@ spec = describe "DiscoveryClosure" $ do
                                   other → other}
           env = worldEnv w
           header = retainedHeader ret
-          go supplied seen backing = case stepClosure env header (if supplied then provider else withheld) (backingProvider backing) (full w) of
-            Right (ClosureSuspended (MissingTerrain key) writes)
+          go supplied handed backing = case stepClosure env header (if supplied then provider else withheld) (backingProvider backing) (full w) of
+            Right (ClosureSuspended (MissingTerrain key) published writes)
               | not supplied → do
                   key `shouldBe` held
-                  go True True (applyWork writes backing)
-            Right (ClosureAdvanced writes) → go supplied seen (applyWork writes backing)
-            Right (ClosureStaged candidate) → do
-              seen `shouldBe` True
-              Right (PlaceStaged candidate) `shouldBe` closed w ret cells
+                  go True (handed <> published) (applyWork writes backing)
+            Right (ClosureAdvanced published writes) → go supplied (handed <> published) (applyWork writes backing)
+            Right (ClosureFinished end) → do
+              supplied `shouldBe` True
+              Right (PlaceStaged (closureCandidate end handed)) `shouldBe` closed w ret cells
             other → expectationFailure (show other)
       case beginClosure env header provider (full w) (entriesFor w ret cells) of
-        Right (ClosureBegun writes) → go False False (applyWork writes emptyBacking)
+        Right (ClosureBegun writes) → go False [] (applyWork writes emptyBacking)
         other → expectationFailure (show other)
 
     it "refuses a step that cannot do one unit with what that unit needs, leaving the base as it was" $ do
@@ -768,13 +793,24 @@ spec = describe "DiscoveryClosure" $ do
             , (CapacityDeltaBytes, \n → (full w) {allowDeltaBytes = n})
             , (CapacityScratchBytes, \n → (full w) {allowScratchBytes = n})
             ]
-            $ \(capacity, allowing) → case step (allowing 0) of
-              Left (CapacityBlocked refused needed 0) → do
-                refused `shouldBe` capacity
-                needed `shouldSatisfy` (> 0)
-                step (allowing needed) `shouldSatisfy` advanced
-                step (allowing (needed - 1)) `shouldSatisfy` blocked capacity
-              other → expectationFailure (show capacity <> ": " <> show other)
+            $ \(capacity, allowing) → do
+              -- granting each reported figure in turn reaches a step that advances, and one less
+              -- than a figure is refused with that figure again
+              let reach given = case step (allowing given) of
+                    Left (CapacityBlocked refused needed available) → do
+                      (refused, available) `shouldBe` (capacity, given)
+                      needed `shouldSatisfy` (> given)
+                      case step (allowing (needed - 1)) of
+                        Left (CapacityBlocked _ again _) → again `shouldBe` needed
+                        other → expectationFailure (show capacity <> " one short: " <> show other)
+                      reach needed
+                    Right (ClosureAdvanced _ _) → given `shouldSatisfy` (> 0)
+                    other → expectationFailure (show capacity <> ": " <> show other)
+              reach 0
+          -- with no read allowed, nothing is asked of either provider
+          let untouched = WorkProvider (error "asked") (error "asked")
+          stepClosure env header provider untouched (full w) {allowReads = 0}
+            `shouldBe` Left (CapacityBlocked CapacityReads 1 0)
         other → expectationFailure (show other)
       retainedHeader fresh `shouldBe` header
 
@@ -800,7 +836,154 @@ spec = describe "DiscoveryClosure" $ do
       history buriedRooms (steps <> [Replace [((3, 5, 1), CornerSolid stone (mask 7))], Narrow (3, 5, 1) 3]) `shouldBe` []
       history buriedRooms (steps <> [Replace [((3, 5, 1), rock)], Dig (3, 5, 1)]) `shouldBe` []
 
+  describe "boundaries between and within classes" $ do
+    it "list both faces where two known classes of one component meet, and none where one class continues" $ do
+      let w = skyShaft
+          steps = [Replace [((2, 2, topEnd - 2), ramp)]]
+      history w steps `shouldBe` []
+      let (ret, truth) = run w steps
+          key = componentAt w (2, 2, topEnd - 1)
+      Set.size (parts w ret key) `shouldBe` 2
+      boundaryCellsOf w ret key `shouldBe` expectedBoundary w truth key
+
+    it "page a rebuilt component under the smallest limits, from the first page to the last" $ do
+      let smallest =
+            must . mkDiscoveryLimits $
+              DiscoverySpec
+                { specBatchUpdates = 1
+                , specInspectedRecords = toInteger worstNarrowReads
+                , specDeltaRecords = toInteger worstNarrowWrites
+                , specDeltaBytes = toInteger minimumDeltaBytes
+                , specScratchBytes = toInteger minimumScratchBytes
+                , specPendingObligations = 16
+                , specRetainedBytes = 8 * 1024 * 1024
+                , specBoundaryFaces = toInteger minimumBoundaryFaces
+                }
+          w = shaftWorld
+          env = mkEnv smallest (worldSource w) (worldConn w)
+          cut = seal w [((2, 2, 2), rock)] fresh
+          provider = retainedProvider cut
+          key = componentAt w (2, 2, 1)
+          pages from seen = case observedValue (queryKnownBoundary env provider key from) of
+            Right (Just page) → do
+              length (pageFaces page) `shouldSatisfy` (<= minimumBoundaryFaces)
+              let total = seen + length (pageFaces page)
+              case pageNext page of
+                Nothing → pure total
+                Just next → do
+                  next `shouldSatisfy` (> from)
+                  pages next total
+            other → expectationFailure (show (const () <$> other)) >> pure seen
+      faces' ← pages boundaryStart (0 ∷ Int)
+      faces' `shouldSatisfy` (> 0)
+
+  describe "the last opening to the sky" $ do
+    it "leaves the surviving void known as one class, at once and after replay" $ do
+      let w = lastOpening
+          cells = [((2, 3, topEnd - 1), rock)]
+          cut = seal w cells fresh
+          truth = change w cells (initial w)
+      shouldAgree w truth cut
+      shouldAgree w truth (replayed cut)
+      known w cut (4, 3, topEnd - 2) `shouldBe` VoidKnown
+      classOf w cut (2, 3, topEnd - 2) `shouldBe` classOf w cut (5, 3, topEnd - 2)
+
+  describe "identities" $ do
+    it "answer a replaced class only against the version that held it" $ do
+      let w = tunnel
+          one = seal w [((4, 2, 2), rock)] fresh
+          two = seal w [((2, 2, 2), rock)] one
+      case classOf w one (3, 2, 2) of
+        Just old → do
+          observedValue (queryNodeClass (worldEnv w) (retainedProvider one) old) `shouldBe` Right old
+          observedValue (queryNodeClass (worldEnv w) (retainedProvider two) old) `shouldBe` Left (Inconsistent (RetiredNode old))
+        Nothing → expectationFailure "the tunnel has no class"
+
+    it "keep no record of a void the closure filled" $ do
+      let w = sealedWorld "capped" (Window (0, 9) (0, 5) (topEnd - 4, topEnd)) (caveRow 2 (topEnd - 3) 1 5)
+          pit = (7, 2, topEnd - 1)
+          narrowed = drain w (narrow w pit 7 fresh)
+          links ret = length [() | (KeyLink _, RecRoot _) ← retainedRecords ret]
+          cells = [(pit, rock), ((3, 2, topEnd - 3), rock)]
+          cut = put w cells narrowed
+      links narrowed `shouldBe` 1
+      -- the two halves of the tunnel have a record each, and the filled void none
+      links cut `shouldBe` 2
+      case beginClosure (worldEnv w) (retainedHeader narrowed) (retainedProvider narrowed) (full w) (entriesFor w narrowed cells) of
+        Right (ClosureBegun _) → pure ()
+        other → expectationFailure (show other)
+
+  describe "a candidate's report" $ do
+    it "counts the changed cells alone, and a deleted record at the size it had" $ do
+      let w = tunnel
+          dug = drain w (dig w (6, 3, 2) fresh)
+          cells = [((4, 2, 2), rock), ((6, 2, 2), Air)]
+          held = Map.fromList (retainedRecords dug)
+      case closed w dug cells of
+        Right (PlaceStaged c) → do
+          reportUpdates (candidateReport c) `shouldBe` 1
+          let size (key, written) = maybe (maybe 0 (entryBytes key) (Map.lookup key held)) (entryBytes key) written
+          [() | (_, Nothing) ← candidateWrites c] `shouldSatisfy` (not . null)
+          reportDeltaBytes (candidateReport c) `shouldBe` headerBytes + sum (map size (candidateWrites c))
+          reportWrites (candidateReport c) `shouldBe` length (candidateWrites c)
+        other → expectationFailure (show other)
+
+  describe "area lookups" $ do
+    it "answer as a scan does and do not grow with the number of areas" $ do
+      let node = RebuiltNode (Revision 1) (tileOf (0, 0, 0)) False
+          header = (retainedHeader fresh) {hRebuilt = True}
+          -- columns of two-wide areas, every third tile of x left out
+          provider n = recordProvider header (Map.fromList [(KeyArea (tileOf (3 * i, j, 0)), RecArea (fromInteger (3 * i + 2), fromInteger (j + 1), 4) node) | i ← [0 .. n - 1], j ← [0 .. 3]])
+          holds p c = case fetchArea p (tileOf c) of
+            Found _ → True
+            _ → False
+          probes = [(x, y, z) | x ← [0 .. 40], y ← [0 .. 4], z ← [0, 3, 4]]
+      forM_ probes $ \c@(x, y, z) → holds (provider 14) c `shouldBe` (x `mod` 3 < 2 && y < 4 && z < 4)
+      let measure n = do
+            let p = provider n
+                probe = forM_ [1 .. 2000 ∷ Integer] $ \k → evaluate (holds p (3 * (k `mod` n), k `mod` 4, 1))
+            -- the index is built as it is first walked
+            probe
+            first' ← getAllocationCounter
+            probe
+            last' ← getAllocationCounter
+            pure (fromIntegral (first' - last') ∷ Integer)
+      few ← measure 100
+      many ← measure 20000
+      many `shouldSatisfy` (< 4 * few)
+
+  describe "regions across an edge" $ do
+    it "assemble the cell answers of every region a closure reaches" $ do
+      let w = worldOf (groundScene "edge" 4 (11, 21) (0, 5) 5 (PatchSpec 13 2 1 4 SpecAir : caveRow 2 1 14 18))
+          cut = seal w [((16, 2, 1), rock)] fresh
+          provider = retainedProvider cut
+          ask tile = must (observedValue (queryCell (worldEnv w) provider tile))
+      forM_ [0, 1] $ \rx → do
+        let plan = planRegionKnowledgeCells (RegionCoord rx 0 0)
+        case assembleRegionKnowledge plan (map ask (planTiles plan)) of
+          Nothing → expectationFailure "the plan's answers did not assemble"
+          Just compressed →
+            [c | x ← [16 * toInteger rx .. 16 * toInteger rx + 15], y ← [0 .. 15], z ← [0 .. 31], let c = (x, y, z), regionKnowledgeAt compressed (tileOf c) /= Just (ask (tileOf c))]
+              `shouldBe` []
+
   describe "replay" $ do
+    it "refuses a name no closure could have given" $ do
+      let w = tunnel
+          cut = seal w [((4, 2, 2), rock)] fresh
+          zeroed = \case
+            RebuiltNode _ tile held → RebuiltNode (Revision 0) tile held
+            other → other
+          forge (key, record) = case (key, record) of
+            (KeyArea _, RecArea hi node) → (key, RecArea hi (zeroed node))
+            _ → (key, record)
+      case retainedFromRecords (retainedHeader cut) (map forge (retainedRecords cut)) of
+        Left (MalformedRecord _) → pure ()
+        other → expectationFailure (show other)
+      -- a name with no record is a replaced one
+      case retainedFromRecords (retainedHeader cut) [(k, r) | (k, r) ← retainedRecords cut, not (isLink k)] of
+        Left _ → pure ()
+        Right _ → expectationFailure "areas naming no record replayed"
+
     it "refuses an area outside the supported coordinates" $ do
       let w = tunnel
           cut = seal w [((4, 2, 2), rock)] fresh
@@ -882,13 +1065,9 @@ spec = describe "DiscoveryClosure" $ do
         2
         `shouldBe` []
 
-advanced ∷ Either Refusal ClosureStep → Bool
-advanced (Right (ClosureAdvanced _)) = True
-advanced _ = False
-
-blocked ∷ Capacity → Either Refusal ClosureStep → Bool
-blocked capacity (Left (CapacityBlocked refused _ _)) = refused == capacity
-blocked _ _ = False
+isLink ∷ RecordKey → Bool
+isLink (KeyLink _) = True
+isLink _ = False
 
 componentAt ∷ World → Cell3 → ComponentKey
 componentAt w c = case lookupVoid (worldConn w) (tileOf c) 0 of
@@ -917,9 +1096,10 @@ faces = [WallFace West, WallFace East, WallFace North, WallFace South, BottomFac
 
 -- | Every face of a cell the boundary pages list, with whether what lies across is solid.
 boundaryCellsOf ∷ World → Retained → ComponentKey → Set (Cell3, Int, Bool)
-boundaryCellsOf w ret key = go 0
+boundaryCellsOf w ret key = go boundaryStart
   where
-    go from = case must (observedValue (queryKnownBoundary (worldEnv w) (retainedProvider ret) key from)) of
+    provider = retainedProvider ret
+    go from = case must (observedValue (queryKnownBoundary (worldEnv w) provider key from)) of
       Nothing → Set.empty
       Just page → Set.union (Set.fromList (concatMap expand (pageFaces page))) (maybe Set.empty go (pageNext page))
     expand (Connectivity.BoundaryFace range face across) =
@@ -936,10 +1116,13 @@ boundaryCellsOf w ret key = go 0
 expectedBoundary ∷ World → Truth → ComponentKey → Set (Cell3, Int, Bool)
 expectedBoundary w truth key =
   Set.fromList
-    [ (c, index, not (voided (cellNowAt w truth n)))
+    [ (c, index, inWorld n && not (voided (cellNowAt w truth n)))
     | c ← held
     , (index, n) ← zip [0 ..] (beside c)
-    , n `notElem` held
+    -- a face is listed unless the void continues across it into the same space
+    , not (inWorld n && any (\space → Set.member c space && Set.member n space) truthSpaces && meet w truth c n)
     ]
   where
+    truthSpaces = spaces w truth
+    inWorld (_, _, z) = z < topEnd
     held = [c | c ← survivors w truth key, Set.member c (truthKnown truth)]

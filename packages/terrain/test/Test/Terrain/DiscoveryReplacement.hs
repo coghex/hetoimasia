@@ -1013,7 +1013,7 @@ integritySpecs = describe "obligations and the facts a replacement reads" $ do
         ret = either (error . show) id (retainedFromRecords header records)
         request = [entryFrom w ret c new | c ← centres]
         run provider = stageReplacementTraced (worldEnv w) (retainedHeader ret) provider (allowance (worldEnv w)) request
-        facts (ReadSet rs fl _ _) = length rs + length fl
+        facts (ReadSet rs fl _ _ _) = length rs + length fl
     length window `shouldBe` 54
     case run (retainedProvider ret) of
       (Right (PlaceStaged c), trace) → do

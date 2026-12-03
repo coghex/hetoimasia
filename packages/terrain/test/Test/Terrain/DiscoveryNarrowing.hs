@@ -644,7 +644,7 @@ accountingSpec = describe "the bytes of an edit" $ do
       other → expectationFailure (show other)
   it "refuses a floor answer that names mask zero, when staging and when querying" $ do
     let col = columnOf 2 2
-        broken = (recordProvider mempty) {fetchFloorRun = \_ _ → Found (0, 4, plainRun (ReplaceMask (mask 0)))}
+        broken = (recordProvider (retainedHeader fresh) mempty) {fetchFloorRun = \_ _ → Found (0, 4, plainRun (ReplaceMask (mask 0)))}
     case stageNarrowing env (retainedHeader fresh) broken (allowance env) (mustTile 2 2 3) (mask 1) of
       Left (Corrupt (BadFloor c _)) → c `shouldBe` col
       other → expectationFailure (show other)
@@ -654,7 +654,7 @@ accountingSpec = describe "the bytes of an edit" $ do
   it "refuses a floor answer outside the supported levels, so a staged run can always be restored" $ do
     let col = columnOf 2 2
         top = fromInteger topEnd
-        outside run = (recordProvider mempty) {fetchFloorRun = \_ _ → Found run}
+        outside run = (recordProvider (retainedHeader fresh) mempty) {fetchFloorRun = \_ _ → Found run}
     mapM_
       ( \run → case stageNarrowing env (retainedHeader fresh) (outside run) (allowance env) (mustTile 2 2 1) (mask 1) of
           Left (Corrupt (BadFloor c _)) → c `shouldBe` col

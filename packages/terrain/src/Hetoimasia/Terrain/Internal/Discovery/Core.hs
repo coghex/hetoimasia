@@ -101,9 +101,10 @@ module Hetoimasia.Terrain.Internal.Discovery.Core
   , spend
   , getRec
   , nextRecord
+  , findBound
+  , attempt
   , privateGet
   , privateAbove
-  , privateAtMost
   , privatePut
   , noReads
   , readSetOf
@@ -132,6 +133,8 @@ module Hetoimasia.Terrain.Internal.Discovery.Core
   , queryComponentKnown
   , queryComponentParts
   , BoundaryPage (..)
+  , BoundaryCursor (..)
+  , boundaryStart
   , queryKnownBoundary
   , queryNodeClass
   , queryCellClass
@@ -181,6 +184,7 @@ import Hetoimasia.Terrain.Internal.Connectivity.Index
   , isExterior
   , lookupVoid
   )
+import Hetoimasia.Terrain.Internal.Discovery.Areas
 import Hetoimasia.Terrain.Internal.Discovery.Grid
 import Hetoimasia.Terrain.Internal.Discovery.Limits
 import Hetoimasia.Terrain.Internal.Discovery.Records
@@ -269,6 +273,11 @@ data Integrity
     ObligationNotEdited !TileCoord
   | -- | The provider answered with an area that does not hold the tile asked for, or is no area.
     BadArea !TileCoord
+  | -- | A boundary lookup answered on the wrong side of the coordinate asked about.
+    BadBound !Int64
+  | -- | A name a closure gave that no record holds any more: it answers only against the version
+    -- that held it.
+    RetiredNode !Node
   | -- | A byte or size total that does not match the records.
     BadAccounting
   deriving stock (Eq, Show)
@@ -318,7 +327,8 @@ data Observed a = Observed
 data Stop
   = StopMissing !RecordKey
   | StopCorrupt !Integrity
-  | StopCapacity !Capacity
+  | -- | The resource and the figure the rejected charge would have reached.
+    StopCapacity !Capacity !Int
   | -- | A sequence or revision that would wrap.
     StopOverflow
   | -- | A private record of a preparation the provider has not supplied.
@@ -340,16 +350,18 @@ data ReadSet = ReadSet
   , readAreas ∷ ![(TileCoord, Maybe Area)]
   -- ^ The point lookups of areas; none in a history with no closure.
   , readNexts ∷ ![(Maybe RecordKey, Maybe (RecordKey, Record))]
-  -- ^ The ordered lookups; only a closure and a rebuilt history's whole-source readers make them.
+  -- ^ The ordered lookups; only a closure makes them.
+  , readBounds ∷ ![((Boundary, Axis, Bool, Int64), Maybe Int64)]
+  -- ^ The boundary lookups; only a closure and a rebuilt history's whole-source readers make them.
   }
   deriving stock (Eq, Show)
 
 -- | The answers an operation's state has read from the provider.
 readSetOf ∷ S → ReadSet
-readSetOf s = ReadSet (Map.toAscList (sCache s)) (Map.toAscList (sFloor s)) (Map.toAscList (sAreas s)) (Map.toAscList (sNext s))
+readSetOf s = ReadSet (Map.toAscList (sCache s)) (Map.toAscList (sFloor s)) (Map.toAscList (sAreas s)) (Map.toAscList (sNext s)) (Map.toAscList (sBounds s))
 
 noReads ∷ ReadSet
-noReads = ReadSet [] [] [] []
+noReads = ReadSet [] [] [] [] []
 
 -- | The resources one operation may use, each already the smaller of the
 -- validated limit and the caller's allowance.
@@ -372,13 +384,13 @@ data S = S
   , sFloor ∷ !(Map (Column, Int64) (Maybe (Int64, Int64, RunValue)))
   , sAreas ∷ !(Map TileCoord (Maybe Area))
   , sNext ∷ !(Map (Maybe RecordKey) (Maybe (RecordKey, Record)))
+  , sBounds ∷ !(Map (Boundary, Axis, Bool, Int64) (Maybe Int64))
   , sBacking ∷ WorkProvider
   -- ^ The private records a closure preparation reads; empty for every other operation.
   , sWork ∷ !(Map WorkKey (Maybe WorkRecord))
   -- ^ The private records this operation writes.
   , sWorkCache ∷ !(Map WorkKey (Maybe WorkRecord))
   , sWorkAbove ∷ !(Map WorkKey (Maybe (WorkKey, WorkRecord)))
-  , sWorkBelow ∷ !(Map WorkKey (Maybe (WorkKey, WorkRecord)))
   , sWorkCost ∷ !Int
   , sReads ∷ !Int
   , sCost ∷ !Int
@@ -391,23 +403,25 @@ data S = S
   }
 
 emptyS ∷ Caps → S
-emptyS = S Map.empty Map.empty Map.empty Map.empty Map.empty (backingProvider emptyBacking) Map.empty Map.empty Map.empty Map.empty 0 0 0 0 0
+emptyS = S Map.empty Map.empty Map.empty Map.empty Map.empty Map.empty (backingProvider emptyBacking) Map.empty Map.empty Map.empty 0 0 0 0 0
 
 -- | The accounted candidate payload so far: the header and the staged entries.
 payloadNow ∷ S → Int
 payloadNow s = headerBytes + sCost s + sWorkCost s
 
--- | The first resource the staged state overflows, if any.
-overCap ∷ S → Maybe Capacity
+-- | The first resource the staged state overflows, if any, and the figure it would reach.
+overCap ∷ S → Maybe (Capacity, Int)
 overCap s
-  | sReads s > capReads caps = Just CapacityReads
-  | Map.size (sOverlay s) + Map.size (sWork s) > capWrites caps = Just CapacityWrites
-  | payloadNow s > capDelta caps = Just CapacityDeltaBytes
-  | sScratch s > capScratch caps = Just CapacityScratchBytes
-  | capBase caps + snd (settleWrites s) > capRetained caps = Just CapacityRetainedBytes
+  | sReads s > capReads caps = Just (CapacityReads, sReads s)
+  | written > capWrites caps = Just (CapacityWrites, written)
+  | payloadNow s > capDelta caps = Just (CapacityDeltaBytes, payloadNow s)
+  | sScratch s > capScratch caps = Just (CapacityScratchBytes, sScratch s)
+  | retained > capRetained caps = Just (CapacityRetainedBytes, retained)
   | otherwise = Nothing
   where
     caps = sCaps s
+    written = Map.size (sOverlay s) + Map.size (sWork s)
+    retained = capBase caps + snd (settleWrites s)
 
 overlayCost ∷ S → RecordKey → Maybe Record → Int
 overlayCost s k = maybe (tombstoneBytes s k) (entryBytes k)
@@ -425,13 +439,17 @@ data Charge
     ChargeOutput !Int
   | -- | A write or deletion of a private record of a preparation.
     ChargePrivate !WorkKey !(Maybe WorkRecord)
+  | -- | One of a finished candidate's writes, handed over at a size already known.
+    ChargePublish !RecordKey !(Maybe Record) !Int
 
--- | Apply a charge, or name the resource it would overflow. The state is
+-- | Apply a charge, or name the resource it would overflow and the figure it would reach. The state is
 -- returned unchanged on refusal, and the peak includes only charges made.
-charge ∷ Charge → S → Either Capacity S
+charge ∷ Charge → S → Either (Capacity, Int) S
 charge what s = case what of
   ChargeRead → settle s {sReads = sReads s + 1, sScratch = sScratch s + maxRecordBytes}
   ChargeOutput n → settle s {sScratch = sScratch s + n}
+  ChargePublish key value size →
+    settle s {sOverlay = Map.insert key value (sOverlay s), sCost = sCost s + size, sScratch = sScratch s + size}
   ChargePrivate key value →
     let size = maybe 64 (workBytes key)
         before = maybe 0 size (Map.lookup key (sWork s))
@@ -454,7 +472,7 @@ charge what s = case what of
             }
   where
     settle s' = case overCap s' of
-      Just cap → Left cap
+      Just over → Left over
       Nothing → Right s' {sPeak = max (sPeak s') (sScratch s')}
 
 newtype M a = M (Env → Provider → S → Either Failure (a, S))
@@ -487,7 +505,7 @@ corrupt = stopWith . StopCorrupt
 -- | Charge, as a step of the monad.
 spend ∷ Charge → M ()
 spend what = M $ \_ _ s → case charge what s of
-  Left cap → Left (failure (StopCapacity cap) s)
+  Left (cap, needed) → Left (failure (StopCapacity cap needed) s)
   Right s' → Right ((), s')
 
 -- | Read a retained record: the staged writes first, then what was already
@@ -499,7 +517,7 @@ getRec key = M $ \_ p s → case Map.lookup key (sOverlay s) of
   Nothing → case Map.lookup key (sCache s) of
     Just r → Right (r, s)
     Nothing → case charge ChargeRead s of
-      Left cap → Left (failure (StopCapacity cap) s)
+      Left (cap, needed) → Left (failure (StopCapacity cap needed) s)
       Right s1 → case fetchRecord p key of
         Found r → Right (Just r, s1 {sCache = Map.insert key (Just r) (sCache s1)})
         Absent → Right (Nothing, s1 {sCache = Map.insert key Nothing (sCache s1)})
@@ -510,26 +528,42 @@ findArea ∷ TileCoord → M (Maybe Area)
 findArea tile = M $ \_ p s → case Map.lookup tile (sAreas s) of
   Just r → Right (r, s)
   Nothing → case charge ChargeRead s of
-    Left cap → Left (failure (StopCapacity cap) s)
+    Left (cap, needed) → Left (failure (StopCapacity cap needed) s)
     Right s1 → case fetchArea p tile of
       Found area
-        | areaHolds area tile → Right (Just area, s1 {sAreas = Map.insert tile (Just area) (sAreas s1)})
+        | rebuiltName (areaNode area) && areaHolds area tile → Right (Just area, s1 {sAreas = Map.insert tile (Just area) (sAreas s1)})
         | otherwise → Left (failure (StopCorrupt (BadArea tile)) s1)
       Absent → Right (Nothing, s1 {sAreas = Map.insert tile Nothing (sAreas s1)})
       Unavailable k → Left (failure (StopMissing k) s1)
 
-areaHolds ∷ Area → TileCoord → Bool
-areaHolds (Area (TileCoord x y z) (x1, y1, z1) node) (TileCoord a b c) =
-  rebuiltName node && within x x1 a && within y y1 b && within z z1 c
+-- | The least boundary at or above a coordinate, or the greatest at or below it: one lookup.
+findBound ∷ Boundary → Axis → Bool → Int64 → M (Maybe Int64)
+findBound kind axis up v = M $ \_ p s → case Map.lookup query (sBounds s) of
+  Just r → Right (r, s)
+  Nothing → case charge ChargeRead s of
+    Left (cap, needed) → Left (failure (StopCapacity cap needed) s)
+    Right s1 → case fetchBound p kind axis up v of
+      Found c
+        | (if up then c >= v else c <= v) → Right (Just c, s1 {sBounds = Map.insert query (Just c) (sBounds s1)})
+        | otherwise → Left (failure (StopCorrupt (BadBound c)) s1)
+      Absent → Right (Nothing, s1 {sBounds = Map.insert query Nothing (sBounds s1)})
+      Unavailable k → Left (failure (StopMissing k) s1)
   where
-    within lo hi v = axisValue lo <= axisValue v && axisValue v < hi
+    query = (kind, axis, up, v)
+
+-- | Run something that may not fit: 'Nothing', with the state as it was, when a resource stops it.
+attempt ∷ M a → M (Maybe a)
+attempt (M f) = M $ \env p s → case f env p s of
+  Right (a, s') → Right (Just a, s')
+  Left (Failure (StopCapacity _ _) _ _ _) → Right (Nothing, s)
+  Left other → Left other
 
 -- | The record of the least key above a key: one read, ignoring staged writes.
 nextRecord ∷ Maybe RecordKey → M (Maybe (RecordKey, Record))
 nextRecord after = M $ \_ p s → case Map.lookup after (sNext s) of
   Just r → Right (r, s)
   Nothing → case charge ChargeRead s of
-    Left cap → Left (failure (StopCapacity cap) s)
+    Left (cap, needed) → Left (failure (StopCapacity cap needed) s)
     Right s1 → case fetchNext p after of
       Found (k, r)
         | maybe True (< k) after → Right (Just (k, r), s1 {sNext = Map.insert after (Just (k, r)) (sNext s1)})
@@ -544,41 +578,40 @@ privateGet key = M $ \_ _ s → case Map.lookup key (sWork s) of
   Nothing → case Map.lookup key (sWorkCache s) of
     Just r → Right (r, s)
     Nothing → case charge ChargeRead s of
-      Left cap → Left (failure (StopCapacity cap) s)
+      Left (cap, needed) → Left (failure (StopCapacity cap needed) s)
       Right s1 → case workRecord (sBacking s1) key of
         WorkFound r → Right (Just r, s1 {sWorkCache = Map.insert key (Just r) (sWorkCache s1)})
         WorkAbsent → Right (Nothing, s1 {sWorkCache = Map.insert key Nothing (sWorkCache s1)})
         WorkUnavailable k → Left (failure (StopWork k) s1)
 
--- | The private record of the least key above one, and of the greatest at or below one,
--- merged with the records this operation writes. The kinds searched this way are never deleted.
+-- | The private record of the least key above one: of the provider's, the first this operation has
+-- not deleted, and of those it writes, the first that is a record.
 privateAbove ∷ WorkKey → M (Maybe (WorkKey, WorkRecord))
-privateAbove = privateSearch True
-
-privateAtMost ∷ WorkKey → M (Maybe (WorkKey, WorkRecord))
-privateAtMost = privateSearch False
-
-privateSearch ∷ Bool → WorkKey → M (Maybe (WorkKey, WorkRecord))
-privateSearch up key = M $ \_ _ s →
-  let cache = if up then sWorkAbove s else sWorkBelow s
-      merged s' provided =
-        let written = if up then Map.lookupGT key (sWork s') else Map.lookupLE key (sWork s')
-            best (Just (k, Just r)) (Just (k', r'))
-              | (if up then k <= k' else k >= k') = Just (k, r)
-              | otherwise = Just (k', r')
-            best (Just (k, Just r)) Nothing = Just (k, r)
-            best _ other = other
-         in Right (best written provided, s')
-   in case Map.lookup key cache of
-        Just r → merged s r
-        Nothing → case charge ChargeRead s of
-          Left cap → Left (failure (StopCapacity cap) s)
-          Right s1 →
-            let keep r = if up then s1 {sWorkAbove = Map.insert key r (sWorkAbove s1)} else s1 {sWorkBelow = Map.insert key r (sWorkBelow s1)}
-             in case (if up then workAbove else workAtMost) (sBacking s1) key of
-                  WorkFound found → merged (keep (Just found)) (Just found)
-                  WorkAbsent → merged (keep Nothing) Nothing
-                  WorkUnavailable k → Left (failure (StopWork k) s1)
+privateAbove key = do
+  provided ← supplied key
+  M $ \_ _ s →
+    let written from = case Map.lookupGT from (sWork s) of
+          Just (k, Just r) → Just (k, r)
+          Just (k, Nothing) → written k
+          Nothing → Nothing
+        first (Just one) (Just two) = Just (if fst one <= fst two then one else two)
+        first one two = maybe two Just one
+     in Right (first (written key) provided, s)
+  where
+    supplied from = M $ \e p s → case Map.lookup from (sWorkAbove s) of
+      Just r → kept r e p s
+      Nothing → case charge ChargeRead s of
+        Left (cap, needed) → Left (failure (StopCapacity cap needed) s)
+        Right s1 →
+          let remember r = kept r e p s1 {sWorkAbove = Map.insert from r (sWorkAbove s1)}
+           in case workAbove (sBacking s1) from of
+                WorkFound found → remember (Just found)
+                WorkAbsent → remember Nothing
+                WorkUnavailable k → Left (failure (StopWork k) s1)
+    -- one this operation has written or deleted is not the provider's to answer
+    kept found e p s = case found of
+      Just (k, _) | Map.member k (sWork s) → let M next = supplied k in next e p s
+      other → Right (other, s)
 
 -- | Write or delete a private record, refused before it is made when it would overflow.
 privatePut ∷ WorkKey → Maybe WorkRecord → M ()
@@ -615,7 +648,7 @@ floorRun ∷ Column → Int64 → M (Maybe (Int64, Int64, RunValue))
 floorRun col z = M $ \_ p s → case Map.lookup (col, z) (sFloor s) of
   Just r → Right (r, s)
   Nothing → case charge ChargeRead s of
-    Left cap → Left (failure (StopCapacity cap) s)
+    Left (cap, needed) → Left (failure (StopCapacity cap needed) s)
     Right s1 → case fetchFloorRun p col z of
       Found run@(lo, hi, payload)
         | lo <= z && lo < hi && lo >= bottomLevel && hi <= topExclusive && validRun lo hi payload →
@@ -658,7 +691,8 @@ implicitRoot node = case node of
   RunNode _ _ → pure (Root 1 False)
   CellNode _ _ → pure (Root 1 False)
   BornNode _ _ → pure (Root 1 False)
-  RebuiltNode _ _ _ known → pure (Root 1 known)
+  -- a class a closure made always has a record, so one with none has been replaced
+  RebuiltNode {} → corrupt (RetiredNode node)
 
 -- | The root of a node's class and the root's value. Reads at most
 -- 'findReadsBound' records.
@@ -771,11 +805,11 @@ nodeOf ∷ TileCoord → CellNow → Int → M (Maybe Node)
 nodeOf tile@(TileCoord x y z) now index = case nowRun now of
   Nothing → sourceNodeOf tile index
   Just (lo, RunValue body origin) → case body of
-    BodyAir → pure (single (maybe (RunNode col lo) (instanceAt tile) origin))
-    BodyMask _ → pure (single (maybe (CellNode col (axisValue z)) (instanceAt tile) origin))
-    BodyExact _ → pure (single (maybe (CellNode col (axisValue z)) (instanceAt tile) origin))
+    BodyAir → pure (single (fromMaybe (RunNode col lo) origin))
+    BodyMask _ → pure (single (fromMaybe (CellNode col (axisValue z)) origin))
+    BodyExact _ → pure (single (fromMaybe (CellNode col (axisValue z)) origin))
     BodySource → case origin of
-      Just o | index == 0 && hasVoid → pure (Just (instanceAt tile o))
+      Just o | index == 0 && hasVoid → pure (Just o)
       _ → sourceNodeOf tile index
   where
     col = Column x y
@@ -793,7 +827,7 @@ sourceNodeOf tile index = do
     InComponent key → do
       rebuilt ← askRebuilt
       area ← if rebuilt then findArea tile else pure Nothing
-      pure (Just (maybe (SrcNode key) (instanceAt tile . areaNode) area))
+      pure (Just (maybe (SrcNode key) areaNode area))
     _ → pure Nothing
 
 -- ---------------------------------------------------------------------------
@@ -1164,7 +1198,7 @@ nextContent hdr = case bump (authContent (hAuthority hdr)) of
 stageEdit ∷ Work → (Cell → Maybe Replacement) → Env → Header → Provider → Allowance → TileCoord → (Either Refusal EditOutcome, ReadSet)
 stageEdit work decide env hdr prov0 allow tile@(TileCoord ax ay az) =
   case runM editM env prov (emptyS caps) of
-    Left (Failure (StopCapacity cap) _ _ rs) → (Left (uncurry (CapacityBlocked cap) (editFigures cap)), rs)
+    Left (Failure (StopCapacity cap _) _ _ rs) → (Left (uncurry (CapacityBlocked cap) (editFigures cap)), rs)
     Left (Failure (StopMissing k) _ _ rs) → (Right (EditWaits k), rs)
     Left (Failure (StopCorrupt i) _ _ rs) → (Left (Corrupt i), rs)
     Left (Failure StopOverflow _ _ rs) → (Left AuthorityOverflow, rs)
@@ -1195,7 +1229,7 @@ stageEdit work decide env hdr prov0 allow tile@(TileCoord ax ay az) =
           -- A real change: the frontier must have room and the sequence must
           -- not wrap, before anything is read or staged for it.
           if pendingObligations hdr >= fromIntegral (limitPendingObligations limits)
-            then stopWith (StopCapacity CapacityObligations)
+            then stopWith (StopCapacity CapacityObligations 0)
             else pure ()
           if tailSeq == maxBound then stopWith StopOverflow else pure ()
           born ← if hReplaced hdr then (\rev → Just (BornNode rev tile)) <$> nextContent hdr else pure Nothing
@@ -1353,7 +1387,7 @@ stageReplacementTraced ∷ Env → Header → Provider → Allowance → [CellRe
 stageReplacementTraced env hdr prov0 allow entries = case resolveReplacements (envSource env) entries of
   Nothing → (Right PlaceInvalid, noReads)
   Just resolved → case runM (placeM env hdr (sortOn replaceTile resolved)) env prov (emptyS caps {capRetained = maxBound}) of
-    Left (Failure (StopCapacity cap) _ _ rs) → (Left (uncurry (CapacityBlocked cap) (figures cap)), placeFacts rs)
+    Left (Failure (StopCapacity cap _) _ _ rs) → (Left (uncurry (CapacityBlocked cap) (figures cap)), placeFacts rs)
     Left (Failure (StopMissing k) _ _ rs) → (Right (PlaceSuspended k), placeFacts rs)
     Left (Failure (StopCorrupt i) _ _ rs) → (Left (Corrupt i), placeFacts rs)
     Left (Failure StopOverflow _ _ rs) → (Left AuthorityOverflow, placeFacts rs)
@@ -1832,8 +1866,8 @@ stepDiscoveryTraced env hdr0 prov0 allow
       | accUpdates acc >= batch = conclude acc HaltBatchFull noReads
       | hHead (accHeader acc) == hTail (accHeader acc) = conclude acc HaltDrained noReads
       | otherwise = case runM (inspectHead (accHeader acc)) env prov (accS acc) of
-          Left (Failure (StopMissing k) n peak rs) → conclude (attempt n peak acc) (HaltSuspended k) rs
-          Left (Failure (StopCapacity cap) n peak _) → conclude (attempt n peak acc) (HaltCapacity cap) noReads
+          Left (Failure (StopMissing k) n peak rs) → conclude (counted n peak acc) (HaltSuspended k) rs
+          Left (Failure (StopCapacity cap _) n peak _) → conclude (counted n peak acc) (HaltCapacity cap) noReads
           Left (Failure (StopCorrupt i) _ _ _) → (Left (Corrupt i), noReads)
           Left (Failure StopOverflow _ _ _) → (Left AuthorityOverflow, noReads)
           Left (Failure (StopWork _) _ _ _) → (Left (Corrupt BadAccounting), noReads)
@@ -1849,7 +1883,7 @@ stepDiscoveryTraced env hdr0 prov0 allow
                 , accAttempted = sReads s'
                 , accPeak = max (accPeak acc) (sPeak s')
                 }
-    attempt n peak acc = acc {accAttempted = max n (accAttempted acc), accPeak = max peak (accPeak acc)}
+    counted n peak acc = acc {accAttempted = max n (accAttempted acc), accPeak = max peak (accPeak acc)}
     conclude acc halt failed
       | accUpdates acc == 0 = case halt of
           HaltSuspended k → (Right (Stalled k), failed)
@@ -1933,33 +1967,32 @@ retainedRecords = Map.toAscList . rRecords
 
 -- | The provider that serves every retained record.
 retainedProvider ∷ Retained → Provider
-retainedProvider r = (recordProvider (rRecords r)) {providerRebuilt = hRebuilt (rHeader r)}
+retainedProvider r = recordProvider (rHeader r) (rRecords r)
 
 -- | The accounted bytes of the header and the records.
 retainedBytes ∷ Retained → Int
 retainedBytes r = headerBytes + hBytes (rHeader r)
 
--- | A provider over a map of records: exact lookups, a floor lookup over
--- the runs of a column, the area that holds a tile and the next record. It calls its history
--- rebuilt when the map holds an area; 'retainedProvider' takes that from the header instead.
-recordProvider ∷ Map RecordKey Record → Provider
-recordProvider m =
+-- | A provider over a header's map of records: exact lookups, a floor lookup over the runs of a
+-- column, the area that holds a tile, the next record and the boundaries the records name. The
+-- header says whether the history holds a closure; the records alone cannot. The area and
+-- boundary indexes are built when first asked.
+recordProvider ∷ Header → Map RecordKey Record → Provider
+recordProvider header m =
   Provider
     { fetchRecord = \k → maybe Absent Found (Map.lookup k m)
     , fetchFloorRun = \col z → case Map.lookupLE (KeyRun col z) m of
         Just (KeyRun c lo, record) | c == col, Just (hi, run) ← recordRun record → Found (lo, hi, run)
         _ → Absent
-    , fetchArea = \tile → case [a | a ← areas, areaHolds a tile] of
-        a : _ → Found a
-        [] → Absent
+    , fetchArea = \tile → maybe Absent Found (areaAt areas tile)
     , fetchNext = \after → maybe Absent Found (maybe (Map.lookupMin m) (`Map.lookupGT` m) after)
-    -- areas have the greatest keys, so this reads the end of the map and nothing else
-    , providerRebuilt = case Map.lookupMax m of
-        Just (KeyArea _, _) → True
-        _ → False
+    , fetchBound = \kind axis up v →
+        maybe Absent Found (Map.lookup (kind, axis) bounds >>= (if up then Set.lookupGE else Set.lookupLE) v)
+    , providerRebuilt = hRebuilt header
     }
   where
-    areas = [Area lo hi node | (KeyArea lo, RecArea hi node) ← Map.toAscList (snd (Map.split (KeyTodo maxBound) m))]
+    areas = areaIndex [Area lo hi node | (KeyArea lo, RecArea hi node) ← Map.toAscList (snd (Map.split (KeyTodo maxBound) m))]
+    bounds = Map.fromListWith Set.union [((kind, axis), Set.singleton v) | (k, r) ← Map.toList m, (kind, axis, v) ← recordBounds k r]
 
 -- | The retained runs of one kind as the overlay lists them: ascending, with the runs of one column that
 -- touch and hold equal values merged, since two runs that differ only in the void they name are one run of
@@ -2029,6 +2062,7 @@ retainedFromRecords h entries = do
   mapM_ kindOk (Map.toList m)
   runsOk m
   areasOk m
+  liveOk m
   mapM_ (chainOk m) [k | (KeyLink k, RecChild _) ← Map.toList m]
   todosOk m
   if hRebuilt h && not (hReplaced h) then Left BadAccounting else pure ()
@@ -2047,13 +2081,21 @@ retainedFromRecords h entries = do
     runAllowed run = (hReplaced h || isJust (plainFloor run)) && maybe True nodeAllowed (rvOrigin run)
     -- a void is born by an edit that has happened: no later than the header's content revision
     nodeAllowed node = case node of
-      BornNode born _ → hReplaced h && born <= authContent (hAuthority h)
-      RebuiltNode born _ axes _ → hRebuilt h && born <= authContent (hAuthority h) && axes < 8
+      BornNode born _ → hReplaced h && generation born
+      RebuiltNode born _ _ → hRebuilt h && generation born
       _ → True
-    -- the forest holds members, never families
-    forestAllowed node = nodeAllowed node && case node of
-      RebuiltNode _ _ axes _ → axes == 0
-      _ → True
+    -- every void is opened by an edit, which advances the content revision first
+    generation born = born > Revision 0 && born <= authContent (hAuthority h)
+    forestAllowed = nodeAllowed
+    -- a name a closure gave, held by a run or an area, has the record that keeps it live
+    liveOk m =
+      let named =
+            [(k, node) | (k@(KeyArea _), RecArea _ node) ← Map.toList m]
+              <> [(k, node) | (k@(KeyRun _ _), r) ← Map.toList m, Just (_, RunValue _ (Just node)) ← [recordRun r]]
+          dead node = rebuiltName node && not (Map.member (KeyLink node) m)
+       in case [k | (k, node) ← named, dead node] of
+            k : _ → Left (MalformedRecord k)
+            [] → Right ()
     areaBounds (TileCoord x y z) (x1, y1, z1) = and [axisValue lo < hi && hi <= topExclusive | (lo, hi) ← [(x, x1), (y, y1), (z, z1)]]
     areasOk m =
       let areas = [(lo, hi) | (KeyArea lo, RecArea hi _) ← Map.toAscList m]
@@ -2101,8 +2143,8 @@ runQuery env prov m = case runM m env prov (emptyS caps) of
   Right (a, s) → Observed (Right a) (sReads s)
   Left (Failure (StopMissing k) n _ _) → Observed (Left (MissingRecord k)) n
   Left (Failure (StopCorrupt i) n _ _) → Observed (Left (Inconsistent i)) n
-  Left (Failure (StopCapacity CapacityReads) n _ _) → Observed (Left (ReadLimit (capReads caps))) n
-  Left (Failure (StopCapacity cap) n _ _) → Observed (Left (QueryCapacity cap)) n
+  Left (Failure (StopCapacity CapacityReads _) n _ _) → Observed (Left (ReadLimit (capReads caps))) n
+  Left (Failure (StopCapacity cap _) n _ _) → Observed (Left (QueryCapacity cap)) n
   Left (Failure StopOverflow n _ _) → Observed (Left (Inconsistent BadAccounting)) n
   Left (Failure (StopWork _) n _ _) → Observed (Left (Inconsistent BadAccounting)) n
   where
@@ -2157,70 +2199,93 @@ queryComponentKnown ∷ Env → Provider → ComponentKey → Observed Bool
 queryComponentKnown env prov key = runQuery env prov $
   if providerRebuilt prov
     then do
-      parts ← survivingBoxes key . snd =<< recordCuts
+      parts ← survivingBoxes key
       pure (not (null parts) && all partKnown parts)
     else nodeKnown (SrcNode key)
 
 -- | The classes of a source component's surviving void: of every cell of the component whose
--- current void shares positive volume with its source void. None when nothing survives. It reads
--- every retained record, so it is bounded by the query's read limit.
+-- current void shares positive volume with its source void. None when nothing survives. It walks
+-- every grid box of the component, so it is bounded by the query's read limit.
 queryComponentParts ∷ Env → Provider → ComponentKey → Observed [Node]
 queryComponentParts env prov key = runQuery env prov $ do
-  parts ← survivingBoxes key . snd =<< recordCuts
+  parts ← survivingBoxes key
   pure (Set.toAscList (Set.fromList (map partRoot parts)))
 
 -- | One box of a component's surviving void: its lowest corner, its upper end on each axis, the
 -- root of its class and whether that is known.
-data Part = Part
-  { partKey ∷ !BoxKey
-  , partUpper ∷ !(Int64, Int64, Int64)
-  , partRoot ∷ !Node
-  , partKnown ∷ !Bool
-  }
+data Part = Part !BoxKey !(Int64, Int64, Int64) !Node !Bool
 
--- | The boundaries the retained records name, read in key order, and the lookups over them.
-recordCuts ∷ M (Map (Kind, Axis) (Set.Set Int64), Bounds M)
-recordCuts = go Nothing Map.empty
-  where
-    go after sets = nextRecord after >>= \case
-      Nothing →
-        pure
-          ( sets
-          , Bounds
-              (\kind axis v → pure (Map.lookup (kind, axis) sets >>= Set.lookupGE v))
-              (\kind axis v → pure (Map.lookup (kind, axis) sets >>= Set.lookupLE v))
-          )
-      Just (key, record) → do
-        let bounds = recordBounds key record
-        spend (ChargeOutput (16 * length bounds))
-        go (Just key) (foldl' (\m (kind, axis, v) → Map.insertWith Set.union (kind, axis) (Set.singleton v) m) sets bounds)
+partRoot ∷ Part → Node
+partRoot (Part _ _ root _) = root
 
-survivingBoxes ∷ ComponentKey → Bounds M → M [Part]
-survivingBoxes key bounds = do
+partKnown ∷ Part → Bool
+partKnown (Part _ _ _ known) = known
+
+-- | The boundaries of a history, each looked up as it is needed.
+providerBounds ∷ Bounds M
+providerBounds = Bounds (\kind axis v → findBound kind axis True v) (\kind axis v → findBound kind axis False v)
+
+componentBoxes ∷ ComponentKey → M [CellRange]
+componentBoxes key = do
   env ← askEnv
-  ranges ← maybe (corrupt (UnknownComponent key)) pure (componentRanges (envConn env) key)
-  let cuts axis lo hi
-        | lo >= hi = pure []
-        | otherwise = do
-            next ← nextCut (envConn env) bounds axis lo
-            ((lo, min hi next) :) <$> cuts axis next hi
-  fmap (sortOn partKey . concat . concat . concat . concat) . forM ranges $ \r → do
-    zs ← cuts AxisZ (fromInteger (rangeZLo r)) (fromInteger (rangeZHi r))
-    ys ← cuts AxisY (fromInteger (rangeYLo r)) (fromInteger (rangeYHi r))
-    xs ← cuts AxisX (fromInteger (rangeXLo r)) (fromInteger (rangeXHi r))
-    forM zs $ \(z0, z1) → forM ys $ \(y0, y1) → forM xs $ \(x0, x1) → do
-      let box = BoxKey z0 y0 x0
-          tile = boxTile box
-          source = cellShapeKey (cellAt (envSource env) emptyChanges tile)
-      now ← cellNow tile
-      if voidsOverlap source (cellShapeKey (nowCell now))
-        then nodeOf tile now 0 >>= \case
-          Nothing → pure []
-          Just node → do
-            (root, ro) ← findRoot node
-            spend (ChargeOutput boundaryFaceBytes)
-            pure [Part box (x1, y1, z1) root (rootKnown ro)]
-        else pure []
+  maybe (corrupt (UnknownComponent key)) pure (componentRanges (envConn env) key)
+
+onAxis ∷ Axis → (a, a, a) → a
+onAxis AxisX (x, _, _) = x
+onAxis AxisY (_, y, _) = y
+onAxis AxisZ (_, _, z) = z
+
+rangeLowest ∷ CellRange → BoxKey
+rangeLowest r = BoxKey (fromInteger (rangeZLo r)) (fromInteger (rangeYLo r)) (fromInteger (rangeXLo r))
+
+rangeUpper ∷ CellRange → (Int64, Int64, Int64)
+rangeUpper r = (fromInteger (rangeXHi r), fromInteger (rangeYHi r), fromInteger (rangeZHi r))
+
+-- | The upper end of the grid box at a position inside a component's range.
+boxUpper ∷ CellRange → BoxKey → M (Int64, Int64, Int64)
+boxUpper range key = do
+  env ← askEnv
+  let upper axis = min (onAxis axis (rangeUpper range)) <$> nextCut (envConn env) providerBounds axis (keyAlong axis key)
+  (,,) <$> upper AxisX <*> upper AxisY <*> upper AxisZ
+
+-- | The box after one inside a range, in the order x, then y, then z.
+followingBox ∷ CellRange → BoxKey → (Int64, Int64, Int64) → Maybe BoxKey
+followingBox range key (x1, y1, z1)
+  | x1 < xEnd = Just (setAlong AxisX x1 key)
+  | y1 < yEnd = Just (setAlong AxisY y1 (setAlong AxisX (keyAlong AxisX lowest) key))
+  | z1 < zEnd = Just (setAlong AxisZ z1 (setAlong AxisY (keyAlong AxisY lowest) (setAlong AxisX (keyAlong AxisX lowest) key)))
+  | otherwise = Nothing
+  where
+    (xEnd, yEnd, zEnd) = rangeUpper range
+    lowest = rangeLowest range
+
+-- | The part a box of a component holds, when its current void shares volume with the source's.
+partAt ∷ BoxKey → (Int64, Int64, Int64) → M (Maybe Part)
+partAt box upper = do
+  env ← askEnv
+  let tile = boxTile box
+      source = cellShapeKey (cellAt (envSource env) emptyChanges tile)
+  now ← cellNow tile
+  if voidsOverlap source (cellShapeKey (nowCell now))
+    then
+      nodeOf tile now 0 >>= \case
+        Nothing → pure Nothing
+        Just node → do
+          (root, ro) ← findRoot node
+          pure (Just (Part box upper root (rootKnown ro)))
+    else pure Nothing
+
+survivingBoxes ∷ ComponentKey → M [Part]
+survivingBoxes key = do
+  ranges ← componentBoxes key
+  concat <$> forM ranges (\range → walk range (rangeLowest range))
+  where
+    walk range box = do
+      upper ← boxUpper range box
+      here ← partAt box upper
+      spend (ChargeOutput (maybe 0 (const boundaryFaceBytes) here))
+      rest ← maybe (pure []) (walk range) (followingBox range box upper)
+      pure (maybe rest (: rest) here)
 
 -- | One page of a known component's compressed boundary. The description is
 -- paged so that neither the traversal nor the output is unbounded: a page holds
@@ -2230,16 +2295,27 @@ survivingBoxes key bounds = do
 -- begins.
 data BoundaryPage = BoundaryPage
   { pageFaces ∷ [BoundaryFace]
-  , pageNext ∷ !(Maybe Int)
-  -- ^ The identity of the box the next page resumes at.
+  , pageNext ∷ !(Maybe BoundaryCursor)
+  -- ^ Where the next page begins.
   , pageVisited ∷ !Int
   -- ^ The member entries this page visited. Never above the limit: resuming
   -- seeks in an ordered set and walks nothing before the page.
   }
   deriving stock (Eq, Show)
 
+-- | Where a boundary page begins: a box identity of the compiled component, or, in a rebuilt
+-- history, a range of the component and the lowest corner of a grid box in it.
+data BoundaryCursor
+  = BoundaryBox !Int
+  | BoundaryAt !Int !Int64 !Int64 !Int64
+  deriving stock (Eq, Ord, Show)
+
+-- | The first page of any boundary.
+boundaryStart ∷ BoundaryCursor
+boundaryStart = BoundaryBox 0
+
 -- | The compressed exposed boundary of a source component, when the component is
--- known, one bounded page at a time from a box identity (start at 0; each page names
+-- known, one bounded page at a time (start at 'boundaryStart'; each page names
 -- where the next resumes): at most six
 -- faces per box of the class, each a rectangle of cells with what lies across,
 -- never an enumeration of exposed tiles. The page's accounted bytes are charged
@@ -2248,81 +2324,124 @@ data BoundaryPage = BoundaryPage
 -- immutable source; a removal's effect on a boundary is read cell by cell with
 -- 'queryCell'. The whole description is the pages in order. A rebuilt history
 -- answers from its current terrain instead ('rebuiltBoundary').
-queryKnownBoundary ∷ Env → Provider → ComponentKey → Int → Observed (Maybe BoundaryPage)
+queryKnownBoundary ∷ Env → Provider → ComponentKey → BoundaryCursor → Observed (Maybe BoundaryPage)
 queryKnownBoundary env prov key from
-  | providerRebuilt prov = runQuery env prov (rebuiltBoundary key (max 0 from))
-queryKnownBoundary env prov key from = runQuery env prov $ do
+  | providerRebuilt prov = runQuery env prov (Just <$> rebuiltBoundary key from)
+queryKnownBoundary env prov key cursor = runQuery env prov $ do
+  let from = case cursor of
+        BoundaryBox n → max 0 n
+        BoundaryAt {} → 0
   known ← nodeKnown (SrcNode key)
   if not known
     then pure Nothing
     else do
       let limit = limitBoundaryFaces (envLimitsField env)
       spend (ChargeOutput (boundaryPageBytes limit))
-      case componentBoundaryPage (envConn env) (envMembers env) key (max 0 from) limit of
+      case componentBoundaryPage (envConn env) (envMembers env) key from limit of
         Nothing → corrupt (UnknownComponent key)
-        Just (faces, next, visited) → pure (Just (BoundaryPage faces next visited))
+        Just (faces, next, visited) → pure (Just (BoundaryPage faces (BoundaryBox <$> next) visited))
 
 -- | A page of the boundary of a rebuilt history: the faces of the known surviving boxes of the
--- component, from the box at a position of them. A face is listed when the box across it is not
--- itself a known surviving box of the component, and each is as wide as one box on each side, so
--- what lies across it is the same over all of it.
-rebuiltBoundary ∷ ComponentKey → Int → M (Maybe BoundaryPage)
+-- component, from a position among its grid boxes. A face of a box is listed unless the box's void
+-- continues across it into the same class, and each is as wide as one box on each side, so what
+-- lies across it is the same over all of it. A page visits at most the face limit's boxes and
+-- looks up only what those boxes need; it ends early rather than overflow a resource.
+rebuiltBoundary ∷ ComponentKey → BoundaryCursor → M BoundaryPage
 rebuiltBoundary key from = do
   env ← askEnv
-  (_, bounds) ← recordCuts
-  parts ← filter partKnown <$> survivingBoxes key bounds
-  if null parts
-    then pure Nothing
-    else do
-      let limit = limitBoundaryFaces (envLimitsField env)
-          members = Set.fromList (map partKey parts)
-          conn = envConn env
-          faces part = fmap catMaybes . forM directions $ \(axis, up) → do
-            let lowest = partKey part
-                (x1, y1, z1) = partUpper part
-                upper AxisX = x1
-                upper AxisY = y1
-                upper AxisZ = z1
-                span' a = (toInteger (keyAlong a lowest), toInteger (upper a))
-                rangeWith (lo, hi) =
-                  let pick a = if a == axis then (toInteger lo, toInteger hi) else span' a
-                      (xa, xb) = pick AxisX
-                      (ya, yb) = pick AxisY
-                      (za, zb) = pick AxisZ
-                   in CellRange xa xb ya yb za zb
-                layer = if up then (upper axis - 1, upper axis) else (keyAlong axis lowest, keyAlong axis lowest + 1)
-                face = rangeWith layer
-                kind = case (axis, up) of
-                  (AxisX, False) → WallFace West
-                  (AxisX, True) → WallFace East
-                  (AxisY, False) → WallFace North
-                  (AxisY, True) → WallFace South
-                  (AxisZ, False) → BottomFace
-                  (AxisZ, True) → TopFace
-                beyond = if up then upper axis else keyAlong axis lowest - 1
+  ranges ← componentBoxes key
+  let limit = limitBoundaryFaces (envLimitsField env)
+      start index = case drop index ranges of
+        range : _ → Just (index, range, rangeLowest range)
+        [] → Nothing
+      resumed = case from of
+        BoundaryAt index z y x
+          | range : _ ← drop (max 0 index) ranges → Just (max 0 index, range, BoxKey z y x)
+        BoundaryAt {} → Nothing
+        BoundaryBox _ → start 0
+      cursorAt (index, _, BoxKey z y x) = BoundaryAt index z y x
+      page visited acc = \case
+        Nothing → pure (BoundaryPage (reverse acc) Nothing visited)
+        Just position@(index, range, box)
+          | visited >= limit || length acc + length directions > limit → pure stopped
+          | otherwise → do
+              let one = do
+                    upper ← boxUpper range box
+                    faces ← partAt box upper >>= \case
+                      Just part | partKnown part → boxFaces part
+                      _ → pure []
+                    pure (faces, upper)
+              -- the first box of a page must fit; a later one that does not starts the next page
+              done ← if visited == 0 then Just <$> one else attempt one
+              case done of
+                Nothing → pure stopped
+                Just (faces, upper) →
+                  page (visited + 1) (reverse faces <> acc) $
+                    maybe (start (index + 1)) (\next → Just (index, range, next)) (followingBox range box upper)
+          where
+            stopped = BoundaryPage (reverse acc) (Just (cursorAt position)) visited
+  spend (ChargeOutput (boundaryPageBytes limit))
+  page 0 [] resumed
+
+-- | The faces of one known box that its void does not continue across into its own class.
+boxFaces ∷ Part → M [BoundaryFace]
+boxFaces (Part lowest upper root _) = do
+  env ← askEnv
+  here ← cellNow (boxTile lowest)
+  let conn = envConn env
+      openings = openingsOf here
+      family = familyAxes lowest (`onAxis` upper) openings
+      across axis up = do
+        let low = keyAlong axis lowest
+            high = onAxis axis upper
+            whole a = (toInteger (keyAlong a lowest), toInteger (onAxis a upper))
+            rangeWith (lo, hi) =
+              let pick a = if a == axis then (toInteger lo, toInteger hi) else whole a
+                  (xa, xb) = pick AxisX
+                  (ya, yb) = pick AxisY
+                  (za, zb) = pick AxisZ
+               in CellRange xa xb ya yb za zb
+            kind = case (axis, up) of
+              (AxisX, False) → WallFace West
+              (AxisX, True) → WallFace East
+              (AxisY, False) → WallFace North
+              (AxisY, True) → WallFace South
+              (AxisZ, False) → BottomFace
+              (AxisZ, True) → TopFace
+            layer = rangeWith (if up then (high - 1, high) else (low, low + 1))
+            beyond = if up then high else low - 1
+            step = if up then 1 else -1
+            familyBit = case axis of
+              AxisX → 1
+              AxisY → 2
+              AxisZ → 4
+        if family .&. familyBit /= 0
+          -- each level of a family is a void of its own, closed to the next: every level has the face
+          then pure (Just (BoundaryFace (rangeWith (low, high)) kind (AcrossTiles (rangeWith (low + step, high + step)) AcrossOtherVoid)))
+          else
             if beyond < bottomLevel || beyond >= topExclusive
-              then pure (Just (BoundaryFace face kind AcrossLimit))
+              then pure (Just (BoundaryFace layer kind AcrossLimit))
               else do
                 (lo, hi) ←
                   if up
-                    then (,) beyond <$> nextCut conn bounds axis beyond
-                    else (\lo → (lo, beyond + 1)) <$> prevCut conn bounds axis beyond
-                let other = setAlong axis lo lowest
-                if Set.member other members
-                  then pure Nothing
-                  else do
-                    now ← cellNow (boxTile other)
-                    let across = if null (cellComponents (openingsOf now)) then AcrossSolid else AcrossOtherVoid
-                    pure (Just (BoundaryFace face kind (AcrossTiles (rangeWith (lo, hi)) across)))
-          page index visited acc rest = case rest of
-            [] → pure (BoundaryPage (reverse acc) Nothing visited)
-            part : more
-              | visited >= limit || length acc + length directions > limit → pure (BoundaryPage (reverse acc) (Just index) visited)
-              | otherwise → do
-                  found ← faces part
-                  page (index + 1) (visited + 1) (reverse found <> acc) more
-      spend (ChargeOutput (boundaryPageBytes limit))
-      Just <$> page from 0 [] (drop from parts)
+                    then (,) beyond <$> nextCut conn providerBounds axis beyond
+                    else (\lo → (lo, beyond + 1)) <$> prevCut conn providerBounds axis beyond
+                let other = boxTile (setAlong axis lo lowest)
+                    near = boxTile (setAlong axis (if up then high - 1 else low) lowest)
+                    far = boxTile (setAlong axis beyond lowest)
+                there ← cellNow other
+                let theirs = openingsOf there
+                    listed content = Just (BoundaryFace layer kind (AcrossTiles (rangeWith (lo, hi)) content))
+                if null (cellComponents theirs)
+                  then pure (listed AcrossSolid)
+                  else
+                    if connects near openings far theirs
+                      then do
+                        node ← nodeOf other there 0
+                        theirRoot ← traverse (fmap fst . findRoot) node
+                        pure (if theirRoot == Just root then Nothing else listed AcrossOtherVoid)
+                      else pure (listed AcrossOtherVoid)
+  catMaybes <$> forM directions (uncurry across)
 
 -- | What is known of the empty space of a tile.
 data VoidKnowledge

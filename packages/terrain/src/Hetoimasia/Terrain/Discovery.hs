@@ -288,8 +288,8 @@ module Hetoimasia.Terrain.Discovery
 
     -- * Records
   , Node (..)
-  , instanceAt
   , Area (..)
+  , Boundary (..)
   , RunBody (..)
   , RunValue (..)
   , plainRun
@@ -350,6 +350,8 @@ module Hetoimasia.Terrain.Discovery
   , ClosureOutcome (..)
   , ClosureStep (..)
   , ClosureMissing (..)
+  , ClosureEnd
+  , closureCandidate
   , beginClosure
   , beginClosureTraced
   , stepClosure
@@ -392,6 +394,8 @@ module Hetoimasia.Terrain.Discovery
   , queryComponentKnown
   , queryComponentParts
   , BoundaryPage (..)
+  , BoundaryCursor (..)
+  , boundaryStart
   , queryKnownBoundary
   , queryNodeClass
   , queryCellClass

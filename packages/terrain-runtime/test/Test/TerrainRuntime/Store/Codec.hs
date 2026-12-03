@@ -529,7 +529,7 @@ spec = describe "the private page codec against independent bytes" $ do
   describe "what a closure writes" $ do
     it "has no encoding: an area, a name a closure gave and a finished obligation never read back" $ do
       let col = columnAt 3 (-4)
-          rebuilt = RebuiltNode (Revision 1) (TileCoord (axis 0) (axis 0) (axis 0)) 0 True
+          rebuilt = RebuiltNode (Revision 1) (TileCoord (axis 0) (axis 0) (axis 0)) True
           axis = either (error . show) id . axisFromInteger
           storable (key, record) =
             decodeKey (treeOfKey key) (encodeKey key) == Just key
@@ -561,8 +561,8 @@ spec = describe "the private page codec against independent bytes" $ do
       forM_ keys $ \k → decodeValue emptyPalette k BS.empty `shouldBe` Nothing
     it "returns a present and an absent record through the window as it went in" $ do
       let recKey = KeyLink (srcNode 1 1 1)
-          w = windowCheckpoint (factsOf (Fingerprint ident0 1 [] []) [] (ReadSet [(recKey, Just r) | r ← [childRec (srcNode 2 2 2)]] [] [] [])) (emptyWindow ident0 1)
-          wAbsent = windowCheckpoint (factsOf (Fingerprint ident0 1 [] []) [] (ReadSet [(recKey, Nothing)] [] [] [])) (emptyWindow ident0 1)
+          w = windowCheckpoint (factsOf (Fingerprint ident0 1 [] []) [] (ReadSet [(recKey, Just r) | r ← [childRec (srcNode 2 2 2)]] [] [] [] [])) (emptyWindow ident0 1)
+          wAbsent = windowCheckpoint (factsOf (Fingerprint ident0 1 [] []) [] (ReadSet [(recKey, Nothing)] [] [] [] [])) (emptyWindow ident0 1)
       windowReadRecord recKey w `shouldBe` Just (Just (childRec (srcNode 2 2 2)))
       windowReadRecord recKey wAbsent `shouldBe` Just Nothing
       windowReadRecord (KeyLink (srcNode 9 9 9)) w `shouldBe` Nothing
@@ -754,6 +754,16 @@ spec = describe "the private page codec against independent bytes" $ do
       planned (go [(KeyRun col 5, Just (RecRunWith 6 (RunValue (BodyExact stoneSide) (Just born))))])
       planned (go [(KeyLink born, Just (RecRoot (Root 1 True)))])
       refused (go [(KeyRun col 5, Just (RecRunWith 9 (RunValue (BodyExact (Solid (material "ice") (side 3))) Nothing)))])
+    it "refuses a header that says its history holds a closure, even with no write" $ do
+      let cfg = either (error . show) id (mkStoreConfig smallSpec)
+          roots0 = storeRoots (hStore (newH smallSpec identPal))
+          hdr0 = rHeader roots0
+          Authority a c0 k0 st0 = hAuthority hdr0
+          next = Authority a (Revision (let Revision n = c0 in n + 1)) k0 (Revision (let Revision n = st0 in n + 1))
+          go header = planDelta cfg identPal roots0 (uncheckedWindow identPal 0) Ordinary (Delta (hAuthority hdr0) header True False 1 [])
+          refused p = p `shouldSatisfy` (\x → case x of Refused (Invalid UnsupportedRecordKind) → True; _ → False)
+      refused (go hdr0 {hAuthority = next, hRebuilt = True})
+      refused (go hdr0 {hAuthority = next, hConsumed = 1})
     it "returns a present and an absent floor answer of every kind through the window as they went in" $ do
       let recKey = KeyLink (srcNode 1 1 1)
           floors =
@@ -764,7 +774,7 @@ spec = describe "the private page codec against independent bytes" $ do
             , ((col, 5), Just (2, 3, RunValue (BodyExact slabCorner) (Just srcFull)))
             , ((col, 6), Just (2, 3, RunValue BodySource (Just born)))
             ]
-          facts = factsOf (Fingerprint identPal 1 [] []) [] (ReadSet [(recKey, Nothing)] floors [] [])
+          facts = factsOf (Fingerprint identPal 1 [] []) [] (ReadSet [(recKey, Nothing)] floors [] [] [])
           wAbsent = windowCheckpoint facts (emptyWindow identPal 1)
           wOther = windowCheckpoint facts (emptyWindow ident0 1)
       forM_ floors $ \(q, a) → windowReadFloor q wAbsent `shouldBe` Just a

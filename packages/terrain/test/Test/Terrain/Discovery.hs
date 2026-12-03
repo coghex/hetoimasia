@@ -629,7 +629,7 @@ familySpecs = describe "huge families" $ do
           compiledFor = fst (mustCompile defaultConnectivityLimits (sceneSpec (rampFamily w)))
           keyAt' c = componentOf compiledFor (mustTile3 c)
           provider = rigProvider rig
-          boundary key = observedValue (queryKnownBoundary (rigEnv rig) provider key 0)
+          boundary key = observedValue (queryKnownBoundary (rigEnv rig) provider key boundaryStart)
           known key = observedValue (queryComponentKnown (rigEnv rig) provider key)
       case (keyAt' (1, 1, w - 1), keyAt' (1, 3, w - 2)) of
         (Just topRow, Just lowerRow) → do
@@ -1185,7 +1185,7 @@ windowSpecs = describe "replay through a bounded window" $ do
 
 -- | Every face of a known component, page by page.
 allBoundaryPages ∷ Env → Provider → ComponentKey → IO [BoundaryFace]
-allBoundaryPages env provider key = go 0 (1000000 ∷ Int)
+allBoundaryPages env provider key = go boundaryStart (1000000 ∷ Int)
   where
     go _ 0 = expectationFailure "boundary paging did not finish" >> pure []
     go from fuel = case observedValue (queryKnownBoundary env provider key from) of
@@ -1217,7 +1217,7 @@ boundarySpecs = describe "bounded boundary queries" $ do
         Just (sort (map show faces)) `shouldBe` fmap (sort . map show) (componentBoundary compiled key)
         length faces `shouldSatisfy` (> 10000)
         -- one page costs one read of the representative and a bounded charge.
-        let first = queryKnownBoundary (rigEnv rig) provider key 0
+        let first = queryKnownBoundary (rigEnv rig) provider key boundaryStart
         observedReads first `shouldSatisfy` (<= limitInspectedRecords small)
   it "allocates alike for a full page of a source with 200 and with 400 patches" $ do
     let page n = do
@@ -1229,7 +1229,7 @@ boundarySpecs = describe "bounded boundary queries" $ do
     (many, keyMany) ← page 400
     -- the keys are built before anything is timed.
     _ ← evaluate (maybe 0 (const (1 ∷ Int)) keyFew + maybe 0 (const 1) keyMany)
-    let first rig key = evaluate (maybe 0 (\k → either (const 0) (maybe 0 (length . pageFaces)) (observedValue (queryKnownBoundary (rigEnv rig) (retainedProvider (rigRetained rig)) k 0))) key)
+    let first rig key = evaluate (maybe 0 (\k → either (const 0) (maybe 0 (length . pageFaces)) (observedValue (queryKnownBoundary (rigEnv rig) (retainedProvider (rigRetained rig)) k boundaryStart))) key)
     a ← allocatedBy (repeatN 20 (first few keyFew))
     b ← allocatedBy (repeatN 20 (first many keyMany))
     putStrLn ("allocation, 20 first boundary pages of 64 boxes, 200 patches: " <> show a <> " B; 400 patches: " <> show b <> " B")
@@ -1241,7 +1241,7 @@ boundarySpecs = describe "bounded boundary queries" $ do
         compiledFlat = fst (mustCompile defaultConnectivityLimits (sceneSpec flat))
     case componentOf compiledFlat (mustTile3 (1, 1, 3)) of
       Nothing → expectationFailure "no sky component"
-      Just key → case observedValue (queryKnownBoundary (rigEnv rigFlat) (retainedProvider (rigRetained rigFlat)) key 0) of
+      Just key → case observedValue (queryKnownBoundary (rigEnv rigFlat) (retainedProvider (rigRetained rigFlat)) key boundaryStart) of
         Right (Just page) → pageFaces page `shouldSatisfy` (not . null)
         other → expectationFailure ("singleton class: expected a page, got " <> show (const () <$> Just other))
     -- a class linked by a removal: the lookup walks a chain before the page.
@@ -1252,7 +1252,7 @@ boundarySpecs = describe "bounded boundary queries" $ do
       Nothing → expectationFailure "no cave component"
       Just key → do
         observedValue (queryComponentKnown (rigEnv opened) (retainedProvider (rigRetained opened)) key) `shouldBe` Right True
-        case observedValue (queryKnownBoundary (rigEnv opened) (retainedProvider (rigRetained opened)) key 0) of
+        case observedValue (queryKnownBoundary (rigEnv opened) (retainedProvider (rigRetained opened)) key boundaryStart) of
           Right (Just page) → pageFaces page `shouldSatisfy` (not . null)
           other → expectationFailure ("linked class: expected a page, got " <> show (const () <$> Just other))
   it "visits at most a page of entries on the last page of a vast class" $ do
@@ -1265,7 +1265,7 @@ boundarySpecs = describe "bounded boundary queries" $ do
     case componentOf compiled (mustTile3 (1, 5, 5)) of
       Nothing → expectationFailure "no sky component"
       Just key → do
-        let starts = cursors key 0
+        let starts = cursors key boundaryStart
             lastStart = last starts
         length starts `shouldSatisfy` (> 100)
         case observedValue (queryKnownBoundary (rigEnv rig) provider key lastStart) of
@@ -1290,8 +1290,8 @@ boundarySpecs = describe "bounded boundary queries" $ do
 -- | A provider that answers only from a read set (nothing else is available): the page-resident store keeps a read set when it
 -- drops the pages it fetched, and answers the replayed operation from it.
 factsProvider ∷ ReadSet → Provider
-factsProvider (ReadSet rs fl _ _) =
-  (recordProvider mempty)
+factsProvider (ReadSet rs fl _ _ _) =
+  (recordProvider (retainedHeader (newRetained (ArenaId 1))) mempty)
     { fetchRecord = \k → maybe (Unavailable k) (maybe Absent Found) (lookup k rs)
     , fetchFloorRun = \c z → case lookup (c, z) fl of
         Just (Just run) → Found run
@@ -1332,10 +1332,10 @@ readSetSpecs = describe "the read set: what the provider answered, never what th
   it "every record and floor answer of a read set is what the provider answered, for a batch, a stalled step and a removal" $ do
     forM_ states $ \rig → do
       let provider = rigProvider rig
-          (_, ReadSet rs fl _ _) = stepDiscoveryTraced (rigEnv rig) (retainedHeader (rigRetained rig)) provider fullAllowance
+          (_, ReadSet rs fl _ _ _) = stepDiscoveryTraced (rigEnv rig) (retainedHeader (rigRetained rig)) provider fullAllowance
       filter (not . answeredBy provider) rs `shouldBe` []
       filter (not . answeredFloorBy provider) fl `shouldBe` []
-    let (_, ReadSet rrs rfl _ _) = stageRemovalTraced (rigEnv rig0) (retainedHeader (rigRetained rig0)) (rigProvider rig0) fullAllowance (mustTile 9 0 5)
+    let (_, ReadSet rrs rfl _ _ _) = stageRemovalTraced (rigEnv rig0) (retainedHeader (rigRetained rig0)) (rigProvider rig0) fullAllowance (mustTile 9 0 5)
     rrs `shouldSatisfy` (not . null)
     filter (not . answeredBy (rigProvider rig0)) rrs `shouldBe` []
     filter (not . answeredFloorBy (rigProvider rig0)) rfl `shouldBe` []
@@ -1344,7 +1344,7 @@ readSetSpecs = describe "the read set: what the provider answered, never what th
     let crossings =
           [ (k, committed, staged)
           | rig ← states
-          , (Right (Progress c _), ReadSet rs _ _ _) ← [stepDiscoveryTraced (rigEnv rig) (retainedHeader (rigRetained rig)) (rigProvider rig) fullAllowance]
+          , (Right (Progress c _), ReadSet rs _ _ _ _) ← [stepDiscoveryTraced (rigEnv rig) (retainedHeader (rigRetained rig)) (rigProvider rig) fullAllowance]
           , (k, committed) ← rs
           , Just staged ← [lookup k (candidateWrites c)]
           , staged /= committed
@@ -1354,7 +1354,7 @@ readSetSpecs = describe "the read set: what the provider answered, never what th
     -- and the set holds the committed value in every one of them
     forM_ states $ \rig →
       case stepDiscoveryTraced (rigEnv rig) (retainedHeader (rigRetained rig)) (rigProvider rig) fullAllowance of
-        (Right (Progress _ _), ReadSet rs _ _ _) → filter (not . answeredBy (rigProvider rig)) rs `shouldBe` []
+        (Right (Progress _ _), ReadSet rs _ _ _ _) → filter (not . answeredBy (rigProvider rig)) rs `shouldBe` []
         _ → pure ()
   it "a suspended operation's read set replays it: the same suspension, no new fact, until every record is available" $ do
     -- a removal and a discovery step through a provider that withholds the records it has not been told about
@@ -1401,7 +1401,7 @@ aliasSpecs ∷ Spec
 aliasSpecs = describe "a rebuilt component key with a noncanonical origin" $ do
   let scene = Scene "wholly air" (SourceSpec ["stone", "slab"] [] []) (Window (0, 4) (0, 4) (0, 4)) Nothing
       rig = newRig (limitsWith 64) scene
-      provider = recordProvider Map.empty
+      provider = recordProvider (retainedHeader (newRetained (ArenaId 1))) Map.empty
       canonical = componentOf (fst (mustCompile defaultConnectivityLimits (sceneSpec scene))) (mustTile 0 0 0)
       nudge key = do
         let origin = keyOrigin key

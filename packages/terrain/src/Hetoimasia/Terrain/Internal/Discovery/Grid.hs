@@ -20,8 +20,7 @@
 -- State, ownership and lifetime: none. Pure values and functions over the boundaries the caller
 -- holds.
 module Hetoimasia.Terrain.Internal.Discovery.Grid
-  ( Kind (..)
-  , Bound
+  ( Bound
   , Bounds (..)
   , tileBounds
   , recordBounds
@@ -51,18 +50,14 @@ import Hetoimasia.Terrain.Internal.Coordinate (AxisCoord (..))
 import Hetoimasia.Terrain.Internal.Discovery.Records
 import Hetoimasia.Terrain.Opening (CellOpenings, connectCells)
 
--- | What a boundary separates: terrain, or only the names of voids.
-data Kind = Content | Name
-  deriving stock (Eq, Ord, Show)
-
 -- | A boundary: its kind, an axis and a coordinate.
-type Bound = (Kind, Axis, Int64)
+type Bound = (Boundary, Axis, Int64)
 
 -- | Where the boundaries beyond the lattice are looked up: the least at or above a coordinate of an
 -- axis, and the greatest at or below it.
 data Bounds m = Bounds
-  { boundAtLeast ∷ Kind → Axis → Int64 → m (Maybe Int64)
-  , boundAtMost ∷ Kind → Axis → Int64 → m (Maybe Int64)
+  { boundAtLeast ∷ Boundary → Axis → Int64 → m (Maybe Int64)
+  , boundAtMost ∷ Boundary → Axis → Int64 → m (Maybe Int64)
   }
 
 -- | The boundaries of one tile: both ends of it on each axis.
@@ -87,7 +82,7 @@ recordBounds key record = case (key, record) of
       RunNode (Column x y) z → named (TileCoord x y (AxisCoord z))
       CellNode (Column x y) z → named (TileCoord x y (AxisCoord z))
       BornNode _ tile → named tile
-      RebuiltNode _ tile _ _ → named tile
+      RebuiltNode _ tile _ → named tile
     named tile = [(Name, axis, v) | (_, axis, v) ← tileBounds tile]
 
 lattice ∷ Connectivity → Axis → Set Int64

@@ -13,17 +13,21 @@
 -- The work is done on the grid of "Hetoimasia.Terrain.Internal.Discovery.Grid", so it is
 -- proportional to the boxes and records, never to the levels or cells they span:
 --
--- 1. The boundaries the changed cells and the base records make are recorded.
--- 2. The /domain/ is walked: the changed cells, the neighbours their final cells connect to, and
+-- The grid's boundaries are those the base records name, looked up as needed ('fetchBound'), and
+-- both ends of every requested tile.
+--
+-- 1. The /domain/ is walked: the changed cells, the neighbours their final cells connect to, and
 --    every box their old voids reach. No path of the final terrain leaves it.
--- 3. Its final voids are labelled into connected /classes/. A class is known when it reaches the
+-- 2. Its final voids are labelled into connected /classes/. A class is known when it reaches the
 --    sky or shares positive volume with known old void, and gains when it holds void that was not
---    known. A class every box of which is a family along an axis stays a family along it.
--- 4. Membership is written by one rule, from the old records, both final cells and the domain
+--    known. Each class gets a forest record under its name, and every old root of the domain is
+--    replaced.
+-- 3. Membership is written by one rule, from the old records, both final cells and the domain
 --    together: a source box of the domain gets an area naming its class; a run segment of the domain
 --    names its class itself; whatever an old area or run held outside the domain is written again
 --    unchanged.
--- 5. Obligations of the domain are finished and the forest links of the replaced classes deleted.
+-- 4. Obligations of the domain are finished and the forest links of the replaced classes deleted.
+-- 5. The candidate's writes are handed over, as many as each step affords.
 --
 -- State, ownership and lifetime: none. Every function is pure; the private records are the
 -- caller's.
@@ -31,6 +35,8 @@ module Hetoimasia.Terrain.Internal.Discovery.Closure
   ( ClosureOutcome (..)
   , ClosureStep (..)
   , ClosureMissing (..)
+  , ClosureEnd
+  , closureCandidate
   , beginClosure
   , beginClosureTraced
   , stepClosure
@@ -39,7 +45,6 @@ module Hetoimasia.Terrain.Internal.Discovery.Closure
   ) where
 
 import Control.Monad (ap, forM_, when)
-import Data.Bits ((.&.))
 import Data.Int (Int64)
 import Data.List (find, sortOn)
 import Data.Word (Word64)
@@ -73,12 +78,14 @@ data ClosureOutcome
 
 -- | The result of one step of a preparation.
 data ClosureStep
-  = -- | At least one unit was done: the private records to apply before the next step.
-    ClosureAdvanced [WorkWrite]
-  | -- | The preparation is finished: the one candidate.
-    ClosureStaged !Candidate
-  | -- | A record has not been supplied. The writes of the units done before it are to be applied.
-    ClosureSuspended !ClosureMissing [WorkWrite]
+  = -- | At least one unit was done: the candidate's writes it handed over (none until the
+    -- preparation is publishing), which the caller keeps, and the private records to apply before
+    -- the next step.
+    ClosureAdvanced [(RecordKey, Maybe Record)] [WorkWrite]
+  | -- | Every write has been handed over: 'closureCandidate' makes the candidate of them.
+    ClosureFinished !ClosureEnd
+  | -- | A record has not been supplied. What the units before it handed over and wrote stands.
+    ClosureSuspended !ClosureMissing [(RecordKey, Maybe Record)] [WorkWrite]
   | -- | The header is not the one the preparation is pinned to; it can only be discarded.
     ClosureOutdated
   deriving stock (Eq, Show)
@@ -88,6 +95,21 @@ data ClosureMissing
   = MissingTerrain !RecordKey
   | MissingPrivate !WorkKey
   deriving stock (Eq, Show)
+
+-- | A finished preparation: everything of its candidate but the writes.
+data ClosureEnd = ClosureEnd
+  { endBase ∷ !Authority
+  , endNext ∷ !Header
+  , endGains ∷ !Bool
+  , endReport ∷ !Report
+  }
+  deriving stock (Eq, Show)
+
+-- | The candidate of a finished preparation and the writes its steps handed over, in order. Its
+-- report counts the changed entries, the obligations finished, the writes and their bytes with the
+-- header; the reads were charged to the steps.
+closureCandidate ∷ ClosureEnd → [(RecordKey, Maybe Record)] → Candidate
+closureCandidate end writes = Candidate (endBase end) (endNext end) writes True (endGains end) (endReport end)
 
 -- ---------------------------------------------------------------------------
 -- Entry
@@ -110,7 +132,7 @@ beginClosureTraced env hdr prov allow entries = case stageReplacementTraced env 
     begin resolved = do
       -- no revision a finished closure advances may wrap
       mapM_ (bumped . ($ base)) [authContent, authKnowledge, authStore]
-      let empty = Progress base (sortOn replaceTile resolved) (CutEntries 0) 0 0 0 False
+      let empty = Progress base (sortOn replaceTile resolved) (Seed 0 0 0) 0 0 0 0 0 0 False
           size = workBytes WorkProgress (WorkState empty)
           record = WorkState empty {progressBytes = size}
           retained = headerBytes + hBytes hdr + size
@@ -124,67 +146,47 @@ beginClosureTraced env hdr prov allow entries = case stageReplacementTraced env 
     bumped revision = either (const (Left AuthorityOverflow)) Right (bump revision)
 
 -- | Perform the next units of a preparation, as many as the allowance affords. The allowance bounds
--- this step's reads, writes, written bytes and scratch, private records included; the private
--- records together are bounded by the retained limit, beside the base. A step that cannot do even
--- one unit is refused with what that unit needs.
+-- this step's reads, writes (private records and handed-over candidate writes alike), written
+-- bytes and scratch; the private records together, and the candidate, are bounded by the retained
+-- limit beside the base. A step that cannot do even one unit is refused with the resource, the
+-- figure its rejected charge would have reached and the figure available; nothing is read or
+-- written beyond what was charged.
 stepClosure ∷ Env → Header → Provider → WorkProvider → Allowance → Either Refusal ClosureStep
 stepClosure env hdr prov work allow = fst (stepClosureTraced env hdr prov work allow)
 
 -- | 'stepClosure' and the terrain records the provider answered it.
 stepClosureTraced ∷ Env → Header → Provider → WorkProvider → Allowance → (Either Refusal ClosureStep, ReadSet)
-stepClosureTraced env hdr prov0 work allow = case runM readProgress env prov start of
-  Left failed → stop False start failed
-  Right (progress, s)
-    | progressBase progress /= hAuthority hdr → (Right ClosureOutdated, readSetOf s)
-    | progressPhase progress == Complete → (finish env hdr progress work, readSetOf s)
-    | otherwise → loop False s
+stepClosureTraced env hdr prov0 work allow = loop False (emptyS caps) {sBacking = work}
   where
     limits = envLimits env
     prov = prov0 {providerRebuilt = hRebuilt hdr}
     caps = capsOf limits allow hdr
-    start = (emptyS caps) {sBacking = work}
     loop done s = case runM (unit env hdr) env prov s of
-      Right (finished, s')
-        | finished → (Right (ClosureAdvanced (written s')), readSetOf s')
-        | otherwise → loop True s'
-      Left failed → stop done s failed
+      Right (result, s') → case result of
+        Worked → loop True s'
+        Outdated → (Right ClosureOutdated, readSetOf s')
+        -- what was handed over is returned first; the next step finds nothing left
+        Ended end
+          | done && not (Map.null (sOverlay s')) → (Right (advanced s'), readSetOf s')
+          | otherwise → (Right (ClosureFinished end), readSetOf s')
+      Left (Failure why _ _ rs) → case why of
+        StopCapacity capacity needed
+          | done → (Right (advanced s), readSetOf s)
+          | otherwise → (Left (CapacityBlocked capacity needed (available capacity)), rs)
+        StopMissing k → (Right (ClosureSuspended (MissingTerrain k) (handed s) (written s)), rs)
+        StopWork k → (Right (ClosureSuspended (MissingPrivate k) (handed s) (written s)), rs)
+        StopCorrupt integrity → (Left (Corrupt integrity), rs)
+        StopOverflow → (Left AuthorityOverflow, rs)
+    advanced s = ClosureAdvanced (handed s) (written s)
+    handed s = Map.toAscList (sOverlay s)
     written s = Map.toAscList (sWork s)
-    -- the units done before the one that stopped stand: it is discarded whole
-    stop done s (Failure why _ _ rs) = case why of
-      StopCapacity capacity
-        | done → (Right (ClosureAdvanced (written s)), readSetOf s)
-        | otherwise → (needed capacity, rs)
-      StopMissing k → (Right (ClosureSuspended (MissingTerrain k) (written s)), rs)
-      StopWork k → (Right (ClosureSuspended (MissingPrivate k) (written s)), rs)
-      StopCorrupt integrity → (Left (Corrupt integrity), rs)
-      StopOverflow → (Left AuthorityOverflow, rs)
-    -- What the first unit needs: it is run again with nothing capped, and every figure read from
-    -- the state it ends in. One that then waits for a record is suspended, since what it needs is
-    -- not yet known.
-    needed capacity =
-      let uncapped = Caps maxBound maxBound maxBound maxBound maxBound (headerBytes + hBytes hdr)
-       in case runM (unit env hdr) env prov (emptyS uncapped) {sBacking = work} of
-            Right (_, s) → Left $ case capacity of
-              CapacityReads → CapacityBlocked capacity (sReads s) (capReads caps)
-              CapacityWrites → CapacityBlocked capacity (Map.size (sWork s)) (capWrites caps)
-              CapacityDeltaBytes → CapacityBlocked capacity (headerBytes + sWorkCost s) (capDelta caps)
-              CapacityScratchBytes → CapacityBlocked capacity (sPeak s) (capScratch caps)
-              CapacityRetainedBytes → CapacityBlocked capacity (retainedNeed s) (capRetained caps)
-              CapacityObligations → CapacityBlocked capacity (limitPendingObligations limits + 1) (limitPendingObligations limits)
-            Left (Failure why _ _ _) → case why of
-              StopMissing k → Right (ClosureSuspended (MissingTerrain k) [])
-              StopWork k → Right (ClosureSuspended (MissingPrivate k) [])
-              StopCorrupt integrity → Left (Corrupt integrity)
-              StopOverflow → Left AuthorityOverflow
-              StopCapacity other → Left (CapacityBlocked other maxBound maxBound)
-    retainedNeed s = case Map.lookup WorkProgress (sWork s) of
-      Just (Just (WorkState p)) → headerBytes + hBytes hdr + progressBytes p
-      _ → headerBytes + hBytes hdr
-
-readProgress ∷ M Progress
-readProgress = privateGet WorkProgress >>= \case
-  Just (WorkState p) → pure p
-  _ → corrupt BadAccounting
+    available = \case
+      CapacityReads → capReads caps
+      CapacityWrites → capWrites caps
+      CapacityDeltaBytes → capDelta caps
+      CapacityScratchBytes → capScratch caps
+      CapacityRetainedBytes → capRetained caps
+      CapacityObligations → limitPendingObligations limits
 
 -- | The whole preparation in one call, over records held in memory and one allowance for each step.
 -- The outcome is 'stageReplacement''s for every request it does not answer 'MaySeal', and never
@@ -192,57 +194,13 @@ readProgress = privateGet WorkProgress >>= \case
 stageClosure ∷ Env → Header → Provider → Allowance → [CellReplacement] → Either Refusal PlaceOutcome
 stageClosure env hdr prov allow entries = beginClosure env hdr prov allow entries >>= \case
   ClosureDecided outcome → Right outcome
-  ClosureBegun writes → go (applyWork writes emptyBacking)
+  ClosureBegun writes → go [] (applyWork writes emptyBacking)
   where
-    go backing = stepClosure env hdr prov (backingProvider backing) allow >>= \case
-      ClosureAdvanced writes → go (applyWork writes backing)
-      ClosureStaged candidate → Right (PlaceStaged candidate)
-      ClosureSuspended (MissingTerrain k) _ → Right (PlaceSuspended k)
+    go handed backing = stepClosure env hdr prov (backingProvider backing) allow >>= \case
+      ClosureAdvanced published writes → go (published : handed) (applyWork writes backing)
+      ClosureFinished end → Right (PlaceStaged (closureCandidate end (concat (reverse handed))))
+      ClosureSuspended (MissingTerrain k) _ _ → Right (PlaceSuspended k)
       _ → Left (Corrupt BadAccounting)
-
--- | The candidate of a finished preparation: its outputs read whole from the private records, which
--- is no step's charge; the candidate is checked against the retained limit. Its report counts the
--- changed entries, the obligations finished and the writes; the reads were charged to the steps,
--- and 'candidateKnowledge' says whether knowledge advances.
-finish ∷ Env → Header → Progress → WorkProvider → Either Refusal ClosureStep
-finish env hdr progress work
-  | retained > limitRetainedBytes (envLimits env) = Left (CapacityBlocked CapacityRetainedBytes retained (limitRetainedBytes (envLimits env)))
-  | otherwise = outputs (WorkOutput (KeyRun (Column lowest lowest) minBound)) []
-  where
-    lowest = AxisCoord minBound
-    retained = headerBytes + hBytes hdr + progressGrown progress
-    outputs cursor acc = case workAbove work cursor of
-      WorkFound (key@(WorkOutput record), WorkWrites value) → outputs key ((record, value) : acc)
-      WorkUnavailable k → Right (ClosureSuspended (MissingPrivate k) [])
-      _ → candidate (reverse acc)
-    candidate writes = do
-      let base = progressBase progress
-          advance revision = either (const (Left AuthorityOverflow)) Right (bump revision)
-      content ← advance (authContent base)
-      knowledge ← if progressGains progress then advance (authKnowledge base) else Right (authKnowledge base)
-      store ← advance (authStore base)
-      let next =
-            hdr
-              { hAuthority = base {authContent = content, authKnowledge = knowledge, authStore = store}
-              , hBytes = hBytes hdr + progressGrown progress
-              , hReplaced = True
-              , hRebuilt = True
-              , hConsumed = hConsumed hdr + progressConsumed progress
-              }
-          report =
-            Report
-              { reportUpdates = length (progressEntries progress)
-              , reportJoins = 0
-              , reportRetired = fromIntegral (progressConsumed progress)
-              , reportReads = 0
-              , reportAttemptedReads = 0
-              , reportWrites = length writes
-              , reportDeltaBytes = headerBytes + sum [maybe (keyBytes k + entryOverheadBytes) (entryBytes k) v | (k, v) ← writes]
-              , reportScratchBytes = 0
-              , reportNewlyKnown = []
-              , reportPendingAfter = pendingObligations next
-              }
-      pure (ClosureStaged (Candidate base next writes True (progressGains progress) report))
 
 -- ---------------------------------------------------------------------------
 -- The unit monad: 'M' with the control record
@@ -283,7 +241,8 @@ wget ∷ WorkKey → U (Maybe WorkRecord)
 wget = lift . privateGet
 
 -- | Record what the candidate will hold under a terrain key: nothing is written for a value the base
--- already holds, and the change in retained bytes is that of the value before this one.
+-- already holds. The change in retained bytes, the writes and their accounted bytes (a deleted
+-- entry at the size it had) follow the value that replaces the one before.
 emit ∷ RecordKey → Maybe Record → U ()
 emit key value = do
   base ← lift (getRec key)
@@ -292,43 +251,121 @@ emit key value = do
         Just (WorkWrites held) → held
         _ → base
       size = maybe 0 (entryBytes key)
-  modify (\p → p {progressGrown = progressGrown p + size value - size previous})
+      -- what a write of the key costs, if it is one
+      cost written
+        | written == base = 0
+        | otherwise = maybe (maybe 0 (entryBytes key) base) (entryBytes key) written
+      writes written = if written == base then 0 else 1
+      before = maybe base (const previous) prior
+  modify $ \p →
+    p
+      { progressGrown = progressGrown p + size value - size previous
+      , progressDelta = progressDelta p + cost value - cost before
+      , progressWrites = progressWrites p + writes value - writes before
+      }
   if value /= base
     then wput (WorkOutput key) (Just (WorkWrites value))
     else when (isJust prior) (wput (WorkOutput key) Nothing)
 
--- | One unit: read the control record, do what its phase says and write it back. Answers whether
--- the preparation is now complete.
-unit ∷ Env → Header → M Bool
+readProgress ∷ M Progress
+readProgress = privateGet WorkProgress >>= \case
+  Just (WorkState p) → pure p
+  _ → corrupt BadAccounting
+
+-- | What one unit did.
+data Done = Worked | Outdated | Ended !ClosureEnd
+
+-- | One unit: read the control record, do what its phase says and write it back.
+unit ∷ Env → Header → M Done
 unit env hdr = do
   progress ← readProgress
-  (_, advanced) ← runU (perform env hdr (progressPhase progress)) progress
-  let held = headerBytes + hBytes hdr + progressBytes advanced
-  caps ← capsNow
-  when (held > capRetained caps) (stopWith (StopCapacity CapacityRetainedBytes))
-  privatePut WorkProgress (Just (WorkState advanced))
-  pure (progressPhase advanced == Complete)
+  if progressBase progress /= hAuthority hdr
+    then pure Outdated
+    else case progressPhase progress of
+      Publish cursor → publish env hdr progress cursor
+      phase → do
+        (_, advanced) ← runU (perform env hdr phase) progress
+        let held = headerBytes + hBytes hdr + progressBytes advanced
+        caps ← capsNow
+        when (held > capRetained caps) (stopWith (StopCapacity CapacityRetainedBytes held))
+        privatePut WorkProgress (Just (WorkState advanced))
+        pure Worked
+
+-- | Hand over the next write, or end: one output record read and charged as a write of the step.
+publish ∷ Env → Header → Progress → Maybe RecordKey → M Done
+publish env hdr progress cursor =
+  privateAbove (WorkOutput (maybe lowestKey id cursor)) >>= \case
+    Just (WorkOutput key, WorkWrites value) → do
+      base ← getRec key
+      spend (ChargePublish key value (maybe (maybe 0 (entryBytes key) base) (entryBytes key) value))
+      privatePut WorkProgress (Just (WorkState progress {progressPhase = Publish (Just key)}))
+      pure Worked
+    _ → either stopWith (pure . Ended) (ending env hdr progress)
+  where
+    -- below every key a record can have
+    lowestKey = KeyRun (Column (AxisCoord minBound) (AxisCoord minBound)) minBound
+
+ending ∷ Env → Header → Progress → Either Stop ClosureEnd
+ending _ hdr progress = do
+  let base = progressBase progress
+      advance revision = either (const (Left StopOverflow)) Right (bump revision)
+  content ← advance (authContent base)
+  knowledge ← if progressGains progress then advance (authKnowledge base) else Right (authKnowledge base)
+  store ← advance (authStore base)
+  let next =
+        hdr
+          { hAuthority = base {authContent = content, authKnowledge = knowledge, authStore = store}
+          , hBytes = hBytes hdr + progressGrown progress
+          , hReplaced = True
+          , hRebuilt = True
+          , hConsumed = hConsumed hdr + progressConsumed progress
+          }
+      report =
+        Report
+          { reportUpdates = progressChanged progress
+          , reportJoins = 0
+          , reportRetired = fromIntegral (progressConsumed progress)
+          , reportReads = 0
+          , reportAttemptedReads = 0
+          , reportWrites = progressWrites progress
+          , reportDeltaBytes = headerBytes + progressDelta progress
+          , reportScratchBytes = 0
+          , reportNewlyKnown = []
+          , reportPendingAfter = pendingObligations next
+          }
+  pure (ClosureEnd base next (progressGains progress) report)
 
 capsNow ∷ M Caps
 capsNow = M (\_ _ s → Right (sCaps s, s))
 
 -- ---------------------------------------------------------------------------
--- The grid over the private boundaries
+-- The grid
 
-bounds ∷ Bounds M
-bounds =
+-- | The boundaries of the base and of the requested tiles.
+bounds ∷ [CellReplacement] → Bounds M
+bounds entries =
   Bounds
-    { boundAtLeast = \kind axis v → (>>= cutOn kind axis) <$> privateAbove (WorkCut kind axis (v - 1))
-    , boundAtMost = \kind axis v → (>>= cutOn kind axis) <$> privateAtMost (WorkCut kind axis v)
+    { boundAtLeast = \kind axis v → nearest minimum (>= v) kind axis <$> findBound kind axis True v
+    , boundAtMost = \kind axis v → nearest maximum (<= v) kind axis <$> findBound kind axis False v
     }
   where
-    cutOn kind axis (key, _) = case key of
-      WorkCut k a c | k == kind && a == axis → Just c
-      _ → Nothing
+    nearest best within kind axis found =
+      case [c | e ← entries, (k, a, c) ← tileBounds (replaceTile e), k == kind, a == axis, within c] <> maybe [] pure found of
+        [] → Nothing
+        held → Just (best held)
+
+cuts ∷ U (Bounds M)
+cuts = bounds . progressEntries <$> progressNow
+
+nextAlong ∷ Env → Axis → Int64 → U Int64
+nextAlong env axis v = cuts >>= \b → lift (nextCut (envConnectivity env) b axis v)
+
+prevAlong ∷ Env → Axis → Int64 → U Int64
+prevAlong env axis v = cuts >>= \b → lift (prevCut (envConnectivity env) b axis v)
 
 -- | The upper end of a box on an axis.
 upperOf ∷ Env → BoxKey → Axis → U Int64
-upperOf env key axis = lift (nextCut (envConnectivity env) bounds axis (keyAlong axis key))
+upperOf env key axis = nextAlong env axis (keyAlong axis key)
 
 uppers ∷ Env → BoxKey → U (Int64, Int64, Int64)
 uppers env key = (,,) <$> upperOf env key AxisX <*> upperOf env key AxisY <*> upperOf env key AxisZ
@@ -337,7 +374,7 @@ uppers env key = (,,) <$> upperOf env key AxisX <*> upperOf env key AxisY <*> up
 boxHolding ∷ Env → TileCoord → U BoxKey
 boxHolding env tile = do
   let own = boxKeyOf tile
-      lower key axis = (\v → setAlong axis v key) <$> lift (prevCut (envConnectivity env) bounds axis (keyAlong axis own))
+      lower key axis = (\v → setAlong axis v key) <$> prevAlong env axis (keyAlong axis own)
   lower own AxisX >>= (`lower` AxisY) >>= (`lower` AxisZ)
 
 -- | The box across one face of a box, with the two tiles that meet there. None beyond the world.
@@ -355,7 +392,7 @@ neighbourBox env key (axis, up) = do
       if low <= bottomLevel
         then pure Nothing
         else do
-          below ← lift (prevCut (envConnectivity env) bounds axis (low - 1))
+          below ← prevAlong env axis (low - 1)
           pure (Just (setAlong axis below key, boxTile key, boxTile (setAlong axis (low - 1) key)))
 
 member ∷ BoxKey → U (Maybe (Maybe BoxKey))
@@ -419,7 +456,7 @@ hasVoid = not . null . cellComponents . cellOpenings
 className ∷ Header → BoxKey → U Node
 className hdr anchor = wget (WorkClass anchor) >>= \case
   Just (WorkCounted tally) → case bump (authContent (hAuthority hdr)) of
-    Right revision → pure (RebuiltNode revision (boxTile anchor) (tallyAxes tally) (tallyKnown tally))
+    Right revision → pure (RebuiltNode revision (boxTile anchor) (tallyKnown tally))
     Left _ → lift (stopWith StopOverflow)
   _ → lift (corrupt BadAccounting)
 
@@ -428,18 +465,6 @@ className hdr anchor = wget (WorkClass anchor) >>= \case
 
 perform ∷ Env → Header → Phase → U ()
 perform env hdr phase = case phase of
-  CutEntries index → do
-    entries ← progressEntries <$> progressNow
-    case drop index entries of
-      entry : _ → do
-        mapM_ cut (tileBounds (replaceTile entry))
-        next (CutEntries (index + 1))
-      [] → next (CutRecords Nothing)
-  CutRecords cursor → lift (nextRecord cursor) >>= \case
-    Nothing → next (Seed 0 0 0)
-    Just (key, record) → do
-      mapM_ cut (recordBounds key record)
-      next (CutRecords (Just key))
   Seed index slot tail' → seed env index slot tail'
   Walk head' tail' face
     | head' == tail' → next (Scan Nothing)
@@ -451,26 +476,38 @@ perform env hdr phase = case phase of
           Just (WorkCounted tally) →
             modify (\p → p {progressGains = progressGains p || (tallyKnown tally && tallyGains tally)})
           _ → lift (corrupt BadAccounting)
+        -- the record that keeps the class live
+        name ← className hdr anchor
+        case name of
+          RebuiltNode _ _ known → emit (KeyLink name) (Just (RecRoot (Root 1 known)))
+          _ → lift (corrupt BadAccounting)
         next (Scan (Just anchor))
     | otherwise → label env anchor head' tail' slot
   OldAreas cursor →
     lift (nextRecord (Just (fromMaybe (KeyTodo maxBound) cursor))) >>= \case
       Nothing → next (NewAreas Nothing Nothing)
-      Just (KeyArea lowest, RecArea upper node) → next (ProbeArea (Area lowest upper node) (boxKeyOf lowest))
+      Just (key@(KeyArea lowest), RecArea upper node) → do
+        dead ← replaced node
+        if dead
+          then do
+            -- every cell of a replaced class lies in the domain, so none of this is a live void's
+            emit key Nothing
+            next (OldAreas (Just key))
+          else next (ProbeArea (Area lowest upper node) (boxKeyOf lowest))
       Just (key, _) → lift (corrupt (MalformedRecord key))
   ProbeArea area cursor → member cursor >>= \case
     -- the domain reaches into it: its record goes, and what lies outside the domain is written again
     Just _ → do
       emit (KeyArea (areaLower area)) Nothing
       next (SplitArea area (boxKeyOf (areaLower area)))
-    Nothing → nextInside env area cursor >>= next . maybe (OldAreas (Just (KeyArea (areaLower area)))) (ProbeArea area)
+    Nothing → nextInside env (boxKeyOf (areaLower area)) (areaUpper area) cursor >>= next . maybe (OldAreas (Just (KeyArea (areaLower area)))) (ProbeArea area)
   SplitArea area cursor → do
     member cursor >>= \case
       Just _ → pure ()
       Nothing → do
         upper ← uppers env cursor
         emit (KeyArea (boxTile cursor)) (Just (RecArea upper (areaNode area)))
-    nextInside env area cursor >>= next . maybe (OldAreas (Just (KeyArea (areaLower area)))) (SplitArea area)
+    nextInside env (boxKeyOf (areaLower area)) (areaUpper area) cursor >>= next . maybe (OldAreas (Just (KeyArea (areaLower area)))) (SplitArea area)
   NewAreas cursor open → nextMember cursor >>= \case
     Nothing → do
       mapM_ write open
@@ -511,23 +548,27 @@ perform env hdr phase = case phase of
         dissolved ← wget (WorkDissolved root)
         when (isJust dissolved) (emit key Nothing)
         next (Links (Just key))
-      _ → next Complete
-  Complete → pure ()
+      _ → do
+        progress ← progressNow
+        let retained = headerBytes + hBytes hdr + progressGrown progress
+        -- the whole change, measured once
+        caps ← lift capsNow
+        when (retained > capRetained caps) (lift (stopWith (StopCapacity CapacityRetainedBytes retained)))
+        next (Publish Nothing)
+  Publish _ → pure ()
   where
     next phase' = modify (\p → p {progressPhase = phase'})
     write area = emit (KeyArea (areaLower area)) (Just (RecArea (areaUpper area) (areaNode area)))
     extends (Area lowest (x1, y1, z1) held) (BoxKey z y x) (_, y1', z1') node =
       let BoxKey z0 y0 _ = boxKeyOf lowest
        in held == node && x == x1 && y == y0 && z == z0 && y1' == y1 && z1' == z1
-    cut (kind, axis, v) = wput (WorkCut kind axis v) (Just WorkMark)
     -- the greatest key a run could have: the links follow it
     lastRun = KeyRun (Column (AxisCoord maxBound) (AxisCoord maxBound)) maxBound
 
--- | The next box inside an area, in the order of x, then y, then z.
-nextInside ∷ Env → Area → BoxKey → U (Maybe BoxKey)
-nextInside env (Area lowest (x1, y1, z1) _) key = do
-  let origin = boxKeyOf lowest
-      restart axes k = foldl (\acc axis → setAlong axis (keyAlong axis origin) acc) k axes
+-- | The next grid box inside a block of terrain, in the order of x, then y, then z.
+nextInside ∷ Env → BoxKey → (Int64, Int64, Int64) → BoxKey → U (Maybe BoxKey)
+nextInside env origin (x1, y1, z1) key = do
+  let restart axes k = foldl (\acc axis → setAlong axis (keyAlong axis origin) acc) k axes
   x ← upperOf env key AxisX
   if x < x1
     then pure (Just (setAlong AxisX x key))
@@ -538,6 +579,12 @@ nextInside env (Area lowest (x1, y1, z1) _) key = do
         else do
           z ← upperOf env key AxisZ
           pure (if z < z1 then Just (restart [AxisX, AxisY] (setAlong AxisZ z key)) else Nothing)
+
+-- | Whether the class a name belongs to is one the closure replaces.
+replaced ∷ Node → U Bool
+replaced node = do
+  (root, _) ← lift (findRoot node)
+  isJust <$> wget (WorkDissolved root)
 
 -- | Start the domain at one changed cell: the cell itself, then each neighbour its final cell
 -- connects to.
@@ -552,7 +599,9 @@ seed env index slot tail' = do
       case changed of
         Nothing → next (Seed (index + 1) 0 tail')
         Just _
-          | slot == 0 → boxHolding env tile >>= \key → admit key tail' >>= next . Seed index 1
+          | slot == 0 → do
+              modify (\p → p {progressChanged = progressChanged p + 1})
+              boxHolding env tile >>= \key → admit key tail' >>= next . Seed index 1
           | otherwise → do
               let (axis, up) = directions !! (slot - 1)
               reached ← case stepTile axis up tile of
@@ -589,22 +638,30 @@ walk env head' tail' face = do
   where
     next phase' = modify (\p → p {progressPhase = phase'})
 
--- | Look at the next domain box: one with final void and no class starts a class.
+-- | Look at the next domain box: its old class is replaced, and one with final void and no class
+-- starts one.
 scan ∷ Env → Maybe BoxKey → U ()
 scan _ cursor = nextMember cursor >>= \case
   Nothing → next (OldAreas Nothing)
-  Just (key, Just _) → next (Scan (Just key))
-  Just (key, Nothing) → do
+  Just (key, labelled) → do
+    dissolve (boxTile key)
     final ← finalAt (boxTile key)
-    if hasVoid final
-      then do
+    case labelled of
+      Nothing | hasVoid final → do
         wput (WorkBox key) (Just (WorkMember (Just key)))
-        wput (WorkClass key) (Just (WorkCounted (Tally False False 7)))
+        wput (WorkClass key) (Just (WorkCounted (Tally False False)))
         wput (WorkQueue 0) (Just (WorkWaiting key))
         next (Label key 0 1 0)
-      else next (Scan (Just key))
+      _ → next (Scan (Just key))
   where
     next phase' = modify (\p → p {progressPhase = phase'})
+    -- the root of the void the box held, filled or not, and its family's name
+    dissolve tile = do
+      old ← heldAt tile
+      node ← lift (nodeOf tile old 0)
+      forM_ node $ \name → do
+        (root, _) ← lift (findRoot name)
+        wput (WorkDissolved root) (Just WorkMark)
 
 -- | One part of labelling the box at the head of the queue: what it adds to its class's tally, or
 -- one face of it over the final terrain.
@@ -646,22 +703,18 @@ count env anchor key = do
   let tile = boxTile key
   old ← heldAt tile
   final ← finalAt tile
-  (x1, y1, z1) ← uppers env key
+  top ← upperOf env key AxisZ
   oldRoot ← lift (nodeOf tile old 0 >>= traverse findRoot)
-  let upper AxisX = x1
-      upper AxisY = y1
-      upper AxisZ = z1
-      openings = cellOpenings final
+  let openings = cellOpenings final
       oldShape = cellShapeKey (nowCell old)
       finalShape = cellShapeKey final
       oldKnown = maybe False (rootKnown . snd) oldRoot
-      sky = z1 >= topExclusive && any (\p → openingArea (portalOpening p) > 0) (portalsOn TopFace openings)
+      sky = top >= topExclusive && any (\p → openingArea (portalOpening p) > 0) (portalsOn TopFace openings)
       shares = oldKnown && voidsOverlap oldShape finalShape
       beyond = if oldKnown then voidAdded oldShape finalShape else hasVoid final
-  forM_ oldRoot $ \(root, _) → wput (WorkDissolved root) (Just WorkMark)
   wget (WorkClass anchor) >>= \case
-    Just (WorkCounted (Tally known gains axes)) →
-      wput (WorkClass anchor) (Just (WorkCounted (Tally (known || sky || shares) (gains || beyond) (axes .&. familyAxes key upper openings))))
+    Just (WorkCounted (Tally known gains)) →
+      wput (WorkClass anchor) (Just (WorkCounted (Tally (known || sky || shares) (gains || beyond))))
     _ → lift (corrupt BadAccounting)
 
 -- | Whether a domain tile's void is that of the source cell once the closure is published: no run
@@ -731,7 +784,7 @@ runs env hdr position open = stretchFrom position >>= \case
   Just (Stretch column@(Column x y) low held) → do
     let tile = TileCoord x y (AxisCoord low)
     high ← case held of
-      Just (_, hi, _) → min hi <$> lift (nextCut (envConnectivity env) bounds AxisZ low)
+      Just (_, hi, _) → min hi <$> nextAlong env AxisZ low
       Nothing → pure (low + 1)
     value ← stretchValue env hdr tile held
     open' ← case (open, value) of
