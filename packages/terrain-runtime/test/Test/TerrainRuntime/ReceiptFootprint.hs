@@ -3,9 +3,10 @@
 -- reading is valid on one capability only.
 module Test.TerrainRuntime.ReceiptFootprint (spec) where
 
+import Data.Word (Word64)
 import Control.Concurrent.STM
 import Control.Exception (evaluate)
-import Control.Monad (forM_, void)
+import Control.Monad (forM_, void, unless)
 import Data.Maybe (fromMaybe)
 import Hetoimasia.Terrain.Cell (Cell (..))
 import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..))
@@ -88,25 +89,37 @@ spec = describe "An arena's full receipt table, measured" $ do
       atomically (inspectReceiptsSTM svc lease) >>= (`shouldBe` Just (0, 0))
       settleChecks svc
 
-  it "keeps no more on the heap for a replay delivered and not yet taken than it is charged, its receipt acknowledged" $
-    withService defaultConfig $ \svc → do
-      (_, lease) ← openMain svc "main"
-      held ← cellValue <$> readCell svc lease (tile 0 0 50)
-      let asked = either (error . show) id (mkReceiptRequest (ArenaId 0) (Revision 0) [ReceiptEntry (tile 0 0 50) held held])
-          identity = fromMaybe (error "identity") (mkOperationId 1)
-      okOf (replaceAt svc lease identity asked) >>= await svc >>= void . expectSuccess
-      host ← newHost False
-      replay ← okOf (replaceWith svc (hostEndpoint svc Nothing host) lease identity asked)
-      acknowledgeReceipt svc lease identity >>= (`shouldBe` Right Acknowledged)
-      grant host
-      waitFor (readTVar (hostSettled host) >>= check . not . null)
-      measureWhole svc replay 160
-      retire svc replay
-      settleChecks svc
+  forM_ [("a replay", False), ("an identity conflict", True)] $ \(label, conflicting) →
+    it ("keeps no more on the heap than it is charged for " <> label <> " waiting for its host, its receipt acknowledged, and once delivered") $
+      withService defaultConfig $ \svc → do
+        (_, lease) ← openMain svc "main"
+        solid ← cellValue <$> readCell svc lease (tile 0 0 5)
+        held ← cellValue <$> readCell svc lease (tile 0 0 50)
+        let packed final = either (error . show) id (mkReceiptRequest (ArenaId 0) (Revision 0) [ReceiptEntry (tile 0 0 50) held final])
+            identity = fromMaybe (error "identity") (mkOperationId 1)
+        okOf (replaceAt svc lease identity (packed held)) >>= await svc >>= void . expectSuccess
+        atStart ← bankHeld svc
+        host ← newHost False
+        request ← okOf (replaceWith svc (hostEndpoint svc Nothing host) lease identity (packed (if conflicting then solid else held)))
+        subtract atStart <$> bankHeld svc >>= (`shouldBe` 192)
+        waitFor (stagedEditEffect svc request >>= check . (== Just (if conflicting then StagedStale else StagedReplay)))
+        acknowledgeReceipt svc lease identity >>= (`shouldBe` Right Acknowledged)
+        measureWhole svc request 192
+        grant host
+        waitFor (readTVar (hostSettled host) >>= check . not . null)
+        unless conflicting $ do
+          measureWhole svc request 192
+          subtract atStart <$> bankHeld svc >>= (`shouldBe` 192)
+          retire svc request
+        bankHeld svc >>= (`shouldBe` atStart)
+        settleChecks svc
+  where
+    bankHeld ∷ Service → IO Word64
+    bankHeld svc = sum . map limitRowCounted . filter ((== "retained bank") . limitRowName) <$> inspectLimits svc
 
 -- | The constructors every record shares, which are not counted, nor is the host's endpoint.
 shared ∷ [String]
-shared = ["Endpoint", "Done", "StaleStaged", "False", "[]", "Nothing", "CSettledOne", "CSettledPair", "COvertakenOne", "COvertakenPair", "CAnswered"]
+shared = ["Endpoint", "Done", "Announced", "False", "[]", "Nothing", "CSettledOne", "CSettledPair", "COvertakenOne", "COvertakenPair", "CAnswered", "CConflicted"]
 
 -- | The service's whole record of a request is within what it is charged.
 measureWhole ∷ Service → Request → Int → IO ()

@@ -982,17 +982,13 @@ stagedEditEffect svc (Request tag rid)
       st <- readSt svc
       pure $ case Map.lookup rid (stateRequests st) of
         Just req
-          | StaleStaged <- reqPhase req → Just StagedStale
+          | Announced <- reqPhase req → Just (case reqCmd req of CReplayed {} → StagedReplay; _ → StagedStale)
           | StagedPhase sg <- reqPhase req, Just effect <- stagedEditEffectOf st req sg →
               Just $ case effect of
                 EditAdvances → StagedAdvances
                 EditUnchanged → StagedUnchanged
                 EditStale → StagedStale
                 EditSeals → StagedStale
-          | StagedPhase sg <- reqPhase req, StagedFixed <- stagedWork sg →
-              Just $ case reqCmd req of
-                CFixed (Left _) → StagedStale
-                _ → StagedReplay
         _ → Nothing
 
 -- | Whether the edit this request has staged would advance the arena's revision: @Just True@ for a staged removal that changes a cell

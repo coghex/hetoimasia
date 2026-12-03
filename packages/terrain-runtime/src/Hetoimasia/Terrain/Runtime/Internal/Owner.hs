@@ -524,7 +524,7 @@ pickRequestWork svc st adm open holdReads = do
     needsPrepare (rid, req) = not (behindSlot req) && not (behindGrowth req) && case reqPhase req of
       Waiting → satisfied rid req && notStarted rid req
       StagedPhase sg → stale sg && notStarted rid req
-      StaleStaged → False
+      Announced → False
       Done → False
     -- while the slot runs a removal, a data request of its arena admitted after it is not prepared:
     -- it could not commit before that removal (per-arena admission order), and what it would stage
@@ -542,12 +542,10 @@ pickRequestWork svc st adm open holdReads = do
     -- an open has one preparation task; a read or a removal one gather at a time, started only
     -- when its arena has a pin to spare and the edit bank its credit
     notStarted rid req = case reqCmd req of
-      COvertakenOne → True
-      COvertakenPair → True
+      cmd | isDecided cmd → True
       COpen {} → not (Map.member rid (stateOpens st))
       CAttach {} → True
       CAttachFrom {} → True
-      CFixed {} → True
       CGrow {} → True
       -- a retry with its probe in flight is started work; one that must probe starts it as any read does
       CRetry → not (Map.member (GatherRequest rid) (stateGathers st)) && case reqArena req >>= \aid → (,) aid <$> Map.lookup aid (stateArenas st) of
@@ -557,12 +555,10 @@ pickRequestWork svc st adm open holdReads = do
         _ → True
       _ → not holdReads && not (Map.member (GatherRequest rid) (stateGathers st)) && maybe False (canStartGather (gathersPerArena (serviceConfig svc)) st adm) (reqArena req)
     satisfied rid req = case reqCmd req of
-      COvertakenOne → True
-      COvertakenPair → True
+      cmd | isDecided cmd → True
       COpen {} → True
       CAttach {} → True
       CAttachFrom {} → True
-      CFixed {} → True
       CGrow {} → True
       CRetry → True
       CRegions {} → True
@@ -591,7 +587,7 @@ pickRequestWork svc st adm open holdReads = do
         else pure $ case reqPhase req of
           -- a commit is offered only when its arbitration would decide something
           StagedPhase sg | not (commitWaits st open rid req sg) → Just (reqSeq req, rid)
-          StaleStaged | statePhase st == Running, open → Just (reqSeq req, rid)
+          Announced | statePhase st == Running, open → Just (reqSeq req, rid)
           _ → Nothing
 
 -- ---------------------------------------------------------------------------
@@ -1088,11 +1084,8 @@ prepareReq svc rid = do
     COpen _ source _ store → not (Map.member rid (stateOpens st)) <$ atomically (beginOpen svc rid source store)
     CAttach {} → stage svc rid Nothing (Revision 0) StagedControl
     CAttachFrom {} → stage svc rid Nothing (Revision 0) StagedControl
-    -- an outcome fixed at admission needs no read: it is staged at once, tied to no revision, and decided in the arbitration
-    CFixed {} → stage svc rid Nothing (Revision 0) StagedFixed
-    -- an overtaken replacement's outcome is known: its host is told it is ready, with nothing read or staged for it
-    COvertakenOne → stageStale svc rid
-    COvertakenPair → stageStale svc rid
+    -- an outcome the command already decides needs no read: its host is told it is ready, with nothing staged for it
+    cmd | isDecided cmd → announce svc rid
     CGrow bytes → withArena req $ \(aid, arena) →
       -- the store's pure proposal against the allowance as it is now: equal is an idempotent success,
       -- smaller is storage_size_not_increased, larger takes the slot when the host is eligible
@@ -1135,19 +1128,19 @@ prepareReq svc rid = do
       let ranges = commandRanges (surfaceCursor st rid (arenaRevision arena)) cmd
        in started aid ((case cmd of CSurface {} → ReadSurface; _ → ReadRuns) ranges (keepCap ranges cmd))
 
--- | Tell an overtaken replacement's host that its stale outcome is ready. A readiness callback that fails is a provider
--- defect, as for any staged work ('stage').
-stageStale ∷ Service → RequestId → IO Bool
-stageStale svc rid =
-  tryNonAsync (atomically announce) >>= \case
+-- | Tell the host of a request whose command decides its outcome ('isDecided') that it is ready. A readiness callback that
+-- fails is a provider defect, as for any staged work ('stage').
+announce ∷ Service → RequestId → IO Bool
+announce svc rid =
+  tryNonAsync (atomically tell) >>= \case
     Right told → pure told
     Left failure → failWith svc (ProviderDefect (Text.pack ("readiness callback failed: " <> show failure))) [("request", Text.pack (show rid))]
   where
-    announce = do
+    tell = do
       st ← readSt svc
       case Map.lookup rid (stateRequests st) of
-        Just req | Waiting ← reqPhase req, isOvertaken (reqCmd req) → do
-          modifySt svc (\s → s {stateRequests = Map.insert rid req {reqPhase = StaleStaged} (stateRequests s)})
+        Just req | Waiting ← reqPhase req, isDecided (reqCmd req) → do
+          modifySt svc (\s → s {stateRequests = Map.insert rid req {reqPhase = Announced} (stateRequests s)})
           endpointReady (reqEndpoint req)
           pure True
         _ → pure False
@@ -1270,7 +1263,7 @@ commitTx svc rid = do
               case Map.lookup rid (stateRequests now) of
                 Just req' | StagedPhase sg' <- reqPhase req', not (commitWaits now open' rid req' sg') → commitStaged svc now rid req' sg'
                 _ → pure CommitWaiting
-    Just req | StaleStaged <- reqPhase req, statePhase st == Running, open → do
+    Just req | Announced <- reqPhase req, statePhase st == Running, open → do
       eligible <- endpointEligible (reqEndpoint req)
       if not eligible
         then pure CommitWaiting
@@ -1278,12 +1271,27 @@ commitTx svc rid = do
           -- the host's callback ran in this transaction: only a request it left in the table, in a session still open, settles here
           now <- readSt svc
           open' <- sessionOpen (serviceAdmission svc)
-          if Map.member rid (stateRequests now) && statePhase now == Running && open'
-            then do
-              terminateWith False svc rid (Failed StaleView)
-              pure (CommitDone Nothing Nothing)
-            else pure CommitWaiting
+          case Map.lookup rid (stateRequests now) of
+            Just req' | Announced <- reqPhase req', statePhase now == Running, open' → settleDecided svc rid req'
+            _ → pure CommitWaiting
     _ → pure CommitWaiting
+
+-- | Settle a request whose command decides its outcome ('isDecided'), in the arbitration, as every request settles: a failure
+-- ends the request, and a replayed receipt is kept as an untaken result until its holder takes it (nothing was changed, so
+-- there is no record in the model to give back). Delivered, the answer is the host's: the untaken record keeps none of it.
+settleDecided ∷ Service → RequestId → Req → STM CommitResult
+settleDecided svc rid req = case reqCmd req of
+  CReplayed op incarnation revision changed → do
+    modifySt svc (\s → s {stateRequests = Map.insert rid req {reqCmd = CAnswered, reqPhase = Done, reqModel = False} (stateRequests s)})
+    endpointSettle (reqEndpoint req) (Succeeded (AReplaced (ReplaceAnswer op incarnation revision changed)))
+    pure (CommitDone Nothing Nothing)
+  CConflicted → failed IdentityConflict
+  cmd | isOvertaken cmd → failed StaleView
+  _ → pure CommitWaiting
+  where
+    failed failure = do
+      terminateWith False svc rid (Failed failure)
+      pure (CommitDone Nothing Nothing)
 
 -- | Whether the arbitration of this staged request would wait, its host's eligibility apart. The
 -- chooser ('pickRequestWork') and the arbitration ('commitTx') ask this same question, so a commit
@@ -1299,7 +1307,6 @@ commitWaits st open rid req sg
         | otherwise → maybe True (\(aid, _, _, _, _) → not (openOrderAllows st aid)) (openReady st rid)
       (CAttach {}, StagedControl) → False
       (CAttachFrom {}, StagedControl) → False
-      (CFixed {}, StagedFixed) → False
       -- a regional snapshot settles with the version it read, whatever has committed since
       (CRegions {}, StagedAnswer _) → False
       -- a removal that changes content takes the slot; one of air commits here
@@ -1323,14 +1330,6 @@ commitStaged svc st rid req sg = case (reqCmd req, stagedWork sg) of
   (COpen name source cid _, StagedOpen prepared) → commitOpen name source cid prepared
   (CAttach name cid, StagedControl) → commitAttach name cid
   (CAttachFrom source cid, StagedControl) → commitAttachFrom source cid
-  -- A FIXED OUTCOME settles here, in the arbitration, as every request does: a failure ends the request, and a receipt is kept as an
-  -- untaken result until its holder takes it (nothing was changed, so there is no record in the model to give back)
-  (CFixed (Left failure), StagedFixed) → settleFailure failure
-  (CFixed (Right answer), StagedFixed) → do
-    -- the answer is the host's once delivered: the untaken record keeps none of it
-    modifySt svc (\s → s {stateRequests = Map.insert rid req {reqCmd = CAnswered, reqPhase = Done, reqModel = False} (stateRequests s)})
-    settleAnswer answer
-    pure (CommitDone Nothing Nothing)
   -- AN EDIT IS DISPATCHED ON ITS EFFECT, the same 'editEffect' the staged-effect query answers: one that advances the revision takes the
   -- slot (the storage writer); one the commit will settle stale (its precondition is past, or an observed cell is not the cell now) or
   -- refuse by the detour test settles here, in the host-granted arbitration, and never reaches storage; one that changes nothing

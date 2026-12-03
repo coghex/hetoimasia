@@ -107,6 +107,7 @@ module Hetoimasia.Terrain.Runtime.Internal.Core
   , waitingReadmission
   , replacePrecondition
   , isOvertaken
+  , isDecided
   , storeMoved
   , requestReads
   , settledEdit
@@ -401,7 +402,8 @@ commandRanges surfaceWindow = \case
   CAttachFrom {} → []
   CGrow {} → []
   CRetry → []
-  CFixed {} → []
+  CReplayed {} → []
+  CConflicted → []
 
 -- | The demand of the cells an edit writes: one for each region, covering the cells it writes there.
 editDemands ∷ [TileCoord] → [RegionDemand]
@@ -708,18 +710,27 @@ waitingReadmission req = case (reqCmd req, reqPhase req) of
   (CAttachFrom {}, _) → False
   (CGrow {}, _) → False
   (CRetry, _) → False
-  (CFixed {}, _) → False
+  (CReplayed {}, _) → False
+  (CConflicted, _) → False
   -- a regional snapshot is never admitted again: its slot is counted once, as a pending regional request
   -- ('slotsHeldHere'), from its admission to its settlement
   (CRegions {}, _) → False
   -- an overtaken replacement waits for its host with nothing in the model
-  (_, StaleStaged) → True
+  (_, Announced) → True
   (_, Waiting) → not (reqModel req)
   _ → False
 
 -- | The precondition of a replacement: the incarnation and revision its request observed.
 replacePrecondition ∷ PackedRequest → Precondition
 replacePrecondition = uncurry Precondition . packedPrecondition
+
+-- | Whether a command already decides its request's outcome: a replay, an identity conflict, or an overtaken replacement.
+-- Nothing is read or staged for it: its host is told the outcome is ready ('Announced') and the arbitration settles it.
+isDecided ∷ Cmd → Bool
+isDecided = \case
+  CReplayed {} → True
+  CConflicted → True
+  cmd → isOvertaken cmd
 
 -- | Whether a command is a replacement a content commit has overtaken ('overtakeSTM'). Its outcome is fixed: it needs no
 -- reservation, read or storage, only its host's grant.
@@ -744,7 +755,7 @@ requestReads st rid = maybe False (not . isOvertaken . reqCmd) (Map.lookup rid (
 
 -- | THE ONE TRANSITION INTO OVERTAKEN: a content commit has passed a pending replacement's precondition. Its model record, with every
 -- reservation, its demand, entries and operation identity are given up (the receipt slot stays reserved under the request), and it
--- waits for the owner to tell its host the stale outcome is ready ('StaleStaged'). Its gather, if one is running, is cancelled
+-- waits for the owner to tell its host the stale outcome is ready ('Announced'). Its gather, if one is running, is cancelled
 -- because 'requestReads' no longer holds.
 overtakeSTM ∷ Service → RequestId → Req → PackedRequest → STM ()
 overtakeSTM svc rid req request = do
@@ -946,8 +957,8 @@ decide svc st rid = \case
               -- A REPLAY OR A CONFLICT IS AN ORDINARY REQUEST whose outcome the table fixed at admission: it takes a command slot and a
               -- record as any request does, and settles through the owner's arbitration, with its host's eligibility, delivery and
               -- defect handling
-              Replay receipt → fixed lid ls aid (Right (AReplaced (ReplaceAnswer op (receiptIncarnation receipt) (receiptRevision receipt) (receiptChanged receipt))))
-              Conflict → fixed lid ls aid (Left IdentityConflict)
+              Replay receipt → fixed lid ls aid (CReplayed op (receiptIncarnation receipt) (receiptRevision receipt) (receiptChanged receipt))
+              Conflict → fixed lid ls aid CConflicted
               InFlight → pure full
               fresh → case (resolved, packed) of
                 (Just _, Right request) → case fresh of
@@ -1007,11 +1018,11 @@ decide svc st rid = \case
       let auth = arenaAuthority arena
           near (Revision n) = toInteger n + toInteger (pendingEdits aid st) + 1 >= toInteger (maxBound ∷ Word64)
        in near (D.authContent auth) || near (D.authKnowledge auth) || near (D.authStore auth)
-    fixed lid ls aid outcome = do
-      refusal ← slotRefusal True
+    fixed lid ls aid cmd = do
+      let refusal = recordRefusal config st (recordBytesOf cmd)
       pure $ case refusal of
         Just why → Left (busyWhy why)
-        Nothing → Right (Insertion (CFixed outcome) (Just lid) (leaseClient ls) (Just aid) False [] Nothing)
+        Nothing → Right (Insertion cmd (Just lid) (leaseClient ls) (Just aid) False [] Nothing)
     -- A WHOLE-CELL REMOVAL OR A NARROWING: any live lease of the arena, creator or attached, may submit one. A stale precondition
     -- settles at once; a paused arena takes no new history: the edit settles at once with the fault its pause recorded
     -- (requirement 8), never left hanging and never repeated after recovery.
@@ -1152,7 +1163,7 @@ regionalCharge rec = fromMaybe (regionalReserved rec) (regionalFootprint rec)
 
 -- | A request whose outcome was fixed at admission (a receipt's replay or conflict): it holds its command slot until it settles.
 isFixedReq ∷ Req → Bool
-isFixedReq req = case reqCmd req of CFixed {} → True; _ → False
+isFixedReq req = case reqCmd req of CReplayed {} → True; CConflicted → True; _ → False
 
 -- | A regional snapshot's request.
 isRegionalReq ∷ Req → Bool

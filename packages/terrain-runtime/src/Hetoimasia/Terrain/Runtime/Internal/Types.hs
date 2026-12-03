@@ -729,10 +729,11 @@ data Cmd
     CGrow !Word64
   | -- | The creator's explicit retry of a paused arena.
     CRetry
-  | -- | A request whose outcome was fixed when it was admitted, by what the arena's receipt table held: the receipt of a retained
-    -- operation, or the conflict of an identity held for another request. It reads nothing and changes nothing; it settles through
-    -- the owner's arbitration like every other request, with its host's eligibility and the provider-defect handling of a delivery.
-    CFixed !(Either Failure Answer)
+  | -- | A replay of a receipt, fixed at its admission: the receipt's four fields and nothing else, so the record the service
+    -- holds fits its charge while it waits for its host.
+    CReplayed !OperationId !ArenaId !Revision !Bool
+  | -- | An identity conflict, fixed at its admission.
+    CConflicted
 
 -- | The accounted bytes the service's own record of a request holds, charged to the retained bank until it is taken, discarded
 -- or cancelled: a one-region command record, and for a replacement the command record of one region for each of its cells.
@@ -743,6 +744,10 @@ recordBytesOf = \case
   CSettledPair → commandRecordBytes 2
   COvertakenOne → commandRecordBytes 1
   COvertakenPair → commandRecordBytes 2
+  -- a replay or a conflict, pending and delivered
+  CReplayed {} → commandRecordBytes 2
+  CConflicted → commandRecordBytes 2
+  CAnswered → commandRecordBytes 2
   _ → commandRecordBytes 1
 
 -- | Prepared work, tagged with the incarnation and revision it was built for.
@@ -809,8 +814,6 @@ data StagedWork
     StagedReplacement !ReplaceVerdict !Word64
   | -- | An attach, decided in the arbitration itself.
     StagedControl
-  | -- | A request whose outcome was fixed at its admission ('CFixed'), delivered in the arbitration itself.
-    StagedFixed
   | -- | An open, decided in the arbitration itself, with its source interned into the arena's palette:
     -- computed and evaluated before it was staged, so no transaction interns.
     StagedOpen !(Either PaletteError Palette)
@@ -834,9 +837,10 @@ data StagedWork
 data ReqPhase
   = Waiting
   | StagedPhase !Staged
-  | -- | An overtaken replacement whose host has been told its stale outcome is ready: nothing is staged for it, and the
-    -- arbitration settles it whatever has been published since.
-    StaleStaged
+  | -- | The host of a request whose command already decides its outcome (a replay, an identity conflict, an overtaken
+    -- replacement) has been told that outcome is ready: nothing is staged for it, and the arbitration settles it whatever
+    -- has been published since.
+    Announced
   | -- | Settled, but its accepted result stays charged until retired.
     Done
 
