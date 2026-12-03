@@ -493,8 +493,7 @@ isDataCmd = \case
   CRemove {} → True
   CNarrow {} → True
   CReplace {} → True
-  COvertakenOne → True
-  COvertakenPair → True
+  COvertaken → True
   CKnowledge {} → True
   _ → False
 

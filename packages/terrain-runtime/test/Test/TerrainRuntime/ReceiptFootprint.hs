@@ -16,6 +16,7 @@ import Hetoimasia.Terrain.Runtime.Settlement
 import Test.Hspec
 import Test.TerrainRuntime.Fixtures
 import Test.TerrainRuntime.Heap (Retained (..), retainedBy)
+import Test.TerrainRuntime.Usage (chargedOf, disagreements, heldOf, usageSTM, withRetained)
 
 spec ∷ Spec
 spec = describe "An arena's full receipt table, measured" $ do
@@ -45,8 +46,8 @@ spec = describe "An arena's full receipt table, measured" $ do
       solid ← cellValue <$> readCell svc lease (tile 0 0 5)
       held ← cellValue <$> readCell svc lease (tile 0 0 50)
       let entries = ReceiptEntry (tile 0 0 5) solid (if changes then Air else solid) : [ReceiptEntry (tile 0 0 50) held held | pair]
-          -- the record of a replacement's command: that of one region for each cell
-          charged = if pair then 192 else 160
+          -- every replacement's record is charged this, of one cell or two
+          charged = 192
           asked = either (error . show) id (mkReceiptRequest (ArenaId 0) (Revision 0) entries)
           identity = fromMaybe (error "identity") (mkOperationId 1)
           record request = atomically (inspectRequestSTM svc request) >>= maybe (fail "no request") pure
@@ -82,7 +83,7 @@ spec = describe "An arena's full receipt table, measured" $ do
       waitFor (stagedEditEffect svc request >>= check . (== Just StagedStale))
       -- it holds its command slot and waits for no readmission
       atomically (inspectReadmissionWaitsSTM svc) >>= (`shouldBe` 0)
-      measureWhole svc request (if pair then 192 else 160)
+      measureWhole svc request 192
       grant host
       waitFor (readTVar (hostSettled host) >>= check . not . null)
       settledOf host >>= (`shouldBe` [Failed StaleView])
@@ -105,6 +106,10 @@ spec = describe "An arena's full receipt table, measured" $ do
         waitFor (stagedEditEffect svc request >>= check . (== Just (if conflicting then StagedStale else StagedReplay)))
         acknowledgeReceipt svc lease identity >>= (`shouldBe` Right Acknowledged)
         measureWhole svc request 192
+        -- the accounting comparison holds, and would not with the record charged as another kind's is
+        atomically (usageSTM svc) >>= (`shouldBe` [])
+        (held', charged, (used, holds)) ← atomically ((,,) <$> (heldOf <$> inspectCensusSTM svc) <*> (chargedOf <$> inspectModelSTM svc) <*> inspectRetainedChargesSTM svc)
+        disagreements held' (withRetained (used - 32, holds) charged) `shouldSatisfy` (not . null)
         grant host
         waitFor (readTVar (hostSettled host) >>= check . not . null)
         unless conflicting $ do
@@ -119,7 +124,7 @@ spec = describe "An arena's full receipt table, measured" $ do
 
 -- | The constructors every record shares, which are not counted, nor is the host's endpoint.
 shared ∷ [String]
-shared = ["Endpoint", "Done", "Announced", "False", "[]", "Nothing", "CSettledOne", "CSettledPair", "COvertakenOne", "COvertakenPair", "CAnswered", "CConflicted"]
+shared = ["Endpoint", "Done", "Announced", "False", "[]", "Nothing", "CSettledReplace", "COvertaken", "CAnswered", "CConflicted"]
 
 -- | The service's whole record of a request is within what it is charged.
 measureWhole ∷ Service → Request → Int → IO ()

@@ -112,6 +112,7 @@ module Hetoimasia.Terrain.Runtime.Internal.Core
   , requestReads
   , settledEdit
   , retainedBankUse
+  , orphanOpens
   , retireInFlightSTM
   , modelLimitsFor
   , modelLimitsChecked
@@ -390,10 +391,8 @@ commandRanges surfaceWindow = \case
   CRemove (TileCoord x y z) _ → [(Column x y, axisValue z - 1, axisValue z + 2)]
   CNarrow (TileCoord x y z) _ _ _ → [(Column x y, axisValue z - 1, axisValue z + 2)]
   CReplace request → replacementRanges (packedTiles request)
-  CSettledOne → []
-  CSettledPair → []
-  COvertakenOne → []
-  COvertakenPair → []
+  CSettledReplace → []
+  COvertaken → []
   CAnswered → []
   CKnowledge _ → []
   CRegions {} → []
@@ -505,7 +504,7 @@ isAcquisition ∷ Req → Bool
 isAcquisition req = case reqCmd req of COpen {} → True; CAttach {} → True; CAttachFrom {} → True; _ → False
 
 isEdit ∷ Req → Bool
-isEdit req = case reqCmd req of CRemove {} → True; CNarrow {} → True; CReplace {} → True; CSettledOne → True; CSettledPair → True; COvertakenOne → True; COvertakenPair → True; _ → False
+isEdit req = case reqCmd req of CRemove {} → True; CNarrow {} → True; CReplace {} → True; CSettledReplace → True; COvertaken → True; _ → False
 
 -- | Whether an arena has moved past a precondition (another incarnation, or a content revision other than the one the caller displayed):
 -- the one test every place that settles or admits an edit applies, at admission, at the decision and in the staged-effect query.
@@ -736,8 +735,7 @@ isDecided = \case
 -- reservation, read or storage, only its host's grant.
 isOvertaken ∷ Cmd → Bool
 isOvertaken = \case
-  COvertakenOne → True
-  COvertakenPair → True
+  COvertaken → True
   _ → False
 
 -- | Whether a replacement's cells were read at a store version that is no longer the arena's: a version published since,
@@ -757,12 +755,10 @@ requestReads st rid = maybe False (not . isOvertaken . reqCmd) (Map.lookup rid (
 -- reservation, its demand, entries and operation identity are given up (the receipt slot stays reserved under the request), and it
 -- waits for the owner to tell its host the stale outcome is ready ('Announced'). Its gather, if one is running, is cancelled
 -- because 'requestReads' no longer holds.
-overtakeSTM ∷ Service → RequestId → Req → PackedRequest → STM ()
-overtakeSTM svc rid req request = do
+overtakeSTM ∷ Service → RequestId → Req → STM ()
+overtakeSTM svc rid req = do
   when (reqModel req) (withdrawRecord svc rid req)
-  modifySt svc $ \s → s {stateRequests = Map.insert rid req {reqCmd = cmd, reqModel = False, reqDemand = [], reqReceipt = Nothing, reqPhase = Waiting} (stateRequests s)}
-  where
-    cmd = if length (packedTiles request) == 1 then COvertakenOne else COvertakenPair
+  modifySt svc $ \s → s {stateRequests = Map.insert rid req {reqCmd = COvertaken, reqModel = False, reqDemand = [], reqReceipt = Nothing, reqPhase = Waiting} (stateRequests s)}
 
 -- | The record of an edit that has just settled with its answer, as the service keeps it until it is taken: no model record, no
 -- demand and, of a replacement, neither entries nor operation identity (its receipt slot is the arena's now, and nothing of the
@@ -775,7 +771,7 @@ settledEdit req =
     , reqDemand = []
     , reqReceipt = Nothing
     , reqCmd = case reqCmd req of
-        CReplace request → if length (packedTiles request) == 1 then CSettledOne else CSettledPair
+        CReplace {} → CSettledReplace
         other → other
     }
 
@@ -1833,7 +1829,7 @@ readmitSTM svc rid = do
       CNarrow _ _ _ (Just (Precondition pa pr)) | pa /= aid || pr /= arenaRevision arena → terminate svc rid (Failed StaleView)
       -- an overtaken replacement can only settle stale_view too, but through its host's arbitration: its reservations return,
       -- nothing of it is read again, and the owner stages the outcome ('overtaken')
-      CReplace request | preconditionStale aid arena (Just (replacePrecondition request)) → overtakeSTM svc rid req request
+      CReplace request | preconditionStale aid arena (Just (replacePrecondition request)) → overtakeSTM svc rid req
       -- already overtaken: later commits change nothing of it
       cmd | isOvertaken cmd → pure ()
       _ → do

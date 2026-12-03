@@ -195,6 +195,12 @@ type Credits = Map.Map Integer Rational
 carryOut ∷ Service → ArenaLease → Credits → Intent → IO (Either Settlement ReplaceAnswer, Credits)
 carryOut svc lease credits intent = do
   (arena, revision) ← (\found → (cellIncarnation found, cellRevision found)) <$> readCell svc lease (tileOf source)
+  carryOutAt svc lease credits arena revision intent
+
+-- | The same with the incarnation and revision given: a retry of an identity asks with those recorded under it, whatever the
+-- arena's are now.
+carryOutAt ∷ Service → ArenaLease → Credits → ArenaId → Revision → Intent → IO (Either Settlement ReplaceAnswer, Credits)
+carryOutAt svc lease credits arena revision intent = do
   outcome ← replaced svc lease (intentOperation intent) (requestIn arena revision (intentEdits intent))
   pure (outcome, either (const credits) (const (Map.insert (intentOperation intent) (intentWorth intent) credits)) outcome)
 
@@ -455,7 +461,14 @@ spec = describe "A conditional replacement through the live arena" $ do
       cancel svc request >>= (`shouldBe` AlreadySettled)
       retire svc request
       void (removeCell' svc lease (tile 0 0 39))
-      replaced svc lease 1 (asking 0 (reverse intoYard)) >>= (`shouldBe` Right (answer 1 1 True))
+      -- the application's recovery: it asks again with what it recorded under the identity, the entries in either order, though the
+      -- arena has moved on, and records the credit under the operation before it acknowledges; answered again, it is credited once
+      let lost = Intent 1 (reverse intoYard) (1 / 16)
+      (recovered, credits) ← carryOutAt svc lease Map.empty (ArenaId 0) (Revision 0) lost
+      recovered `shouldBe` Right (answer 1 1 True)
+      (again, credited) ← carryOutAt svc lease credits (ArenaId 0) (Revision 0) lost
+      again `shouldBe` recovered
+      credited `shouldBe` Map.fromList [(1, 1 / 16)]
       cellsNow svc lease [source, yard] >>= (`shouldBe` [Air, soil])
       revisionOf svc lease >>= (`shouldBe` Revision 2)
       acknowledgeReceipt svc lease (op 1) >>= (`shouldBe` Right Acknowledged)

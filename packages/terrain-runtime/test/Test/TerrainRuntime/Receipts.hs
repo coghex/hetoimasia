@@ -317,6 +317,23 @@ spec = describe "An arena's edit receipts" $ do
       waitFor (inspectRetainedChargesSTM svc >>= check . (== 0) . fst)
       settleChecks svc
 
+  forM_ [(160, False), (192, True)] $ \(spare, fits) →
+    it ("admits a replacement only where its replay would be admitted too, with " <> show spare <> " bytes free beside the arena's table") $
+      withService defaultConfig {configRetainedBytes = receiptTableBytes + spare} $ \svc → do
+        (_, lease) ← openMain svc "main"
+        let asked = either (error . show) id (mkReceiptRequest (ArenaId 0) (Revision 0) [ReceiptEntry (tile 0 0 50) Air Air])
+            identity = fromMaybe (error "identity") (mkOperationId 1)
+            replace = replaceAt svc lease identity asked
+        if fits
+          then do
+            committed ← okOf replace >>= await svc >>= expectSuccess
+            replayed ← okOf replace >>= await svc >>= expectSuccess
+            replayed `shouldBe` committed
+          else do
+            (refusedWith <$> replace) >>= (`shouldSatisfy` \case Just (RefusedBusy _) → True; _ → False)
+            atomically (inspectReceiptsSTM svc lease) >>= (`shouldBe` Just (0, 0))
+        settleChecks svc
+
   it "creates no arena whose table cannot be funded" $
     withService defaultConfig {configRetainedBytes = receiptTableBytes + 160} $ \svc → do
       client ← okOf (registerClient svc)

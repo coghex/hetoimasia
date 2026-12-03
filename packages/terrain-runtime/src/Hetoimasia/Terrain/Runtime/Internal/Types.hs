@@ -111,6 +111,9 @@ module Hetoimasia.Terrain.Runtime.Internal.Types
   , censusRegions
   , censusRemoval
   , censusCells
+  , censusKind
+  , censusOpenings
+  , RecordKind (..)
   , censusModelRecord
   , censusSettled
   , censusGhost
@@ -197,7 +200,7 @@ import qualified Hetoimasia.Terrain.Runtime.Backed.Growth as Growth
 import qualified Hetoimasia.Terrain.Runtime.Backed.Txn as Txn
 import qualified Hetoimasia.Terrain.Runtime.Backed.WriteProbe as WriteProbe
 import Hetoimasia.Terrain.Runtime.Internal.Content (Prepared, ReplaceVerdict)
-import Hetoimasia.Terrain.Runtime.Internal.Receipts (PackedRequest, ReceiptTable, packedTiles)
+import Hetoimasia.Terrain.Runtime.Internal.Receipts (PackedRequest, ReceiptTable)
 import Hetoimasia.Terrain.Runtime.Receipt (OperationId)
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Service (Backing, StorageService, Ticket)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Admission (Admission, EditBankError, EditBankSpec, Grant)
@@ -709,16 +712,13 @@ data Cmd
     -- caller observed (its precondition) and the entries in the order of their positions. Its operation identity is the
     -- request's ('reqReceipt').
     CReplace !PackedRequest
-  | -- | A replacement of one cell, or of two, that has settled with its answer and waits to be taken: only how many cells it
-    -- named, which its record is still charged for. Nothing of the request's entries or demand is kept, and neither
-    -- constructor allocates, so the whole record the service holds fits that charge.
-    CSettledOne
-  | CSettledPair
-  | -- | A replacement of one cell, or of two, that a content commit overtook ('overtakeSTM'): it can only settle @stale_view@.
-    -- Nothing of its entries, demand or reservations is kept (its receipt slot, reserved under its request, is released with
-    -- it), and neither constructor allocates.
-    COvertakenOne
-  | COvertakenPair
+  | -- | A replacement that has settled with its answer and waits to be taken. Nothing of the request's entries or demand is
+    -- kept, and the constructor allocates nothing, so the whole record the service holds fits its charge.
+    CSettledReplace
+  | -- | A replacement a content commit overtook ('overtakeSTM'): it can only settle @stale_view@. Nothing of its entries, demand
+    -- or reservations is kept (its receipt slot, reserved under its request, is released with it), and the constructor
+    -- allocates nothing.
+    COvertaken
   | -- | A replayed answer that has been delivered and waits to be taken: the answer was its host's.
     CAnswered
   | -- | What is known of a cell.
@@ -736,19 +736,19 @@ data Cmd
     CConflicted
 
 -- | The accounted bytes the service's own record of a request holds, charged to the retained bank until it is taken, discarded
--- or cancelled: a one-region command record, and for a replacement the command record of one region for each of its cells.
+-- or cancelled: a one-region command record, and the two-region one for every request about a replacement (of one cell or two,
+-- in every state, its replay and its identity conflict), so that whatever the bank admits to commit it can admit to replay.
 recordBytesOf ∷ Cmd → Word64
 recordBytesOf = \case
-  CReplace request → commandRecordBytes (fromIntegral (length (packedTiles request)))
-  CSettledOne → commandRecordBytes 1
-  CSettledPair → commandRecordBytes 2
-  COvertakenOne → commandRecordBytes 1
-  COvertakenPair → commandRecordBytes 2
-  -- a replay or a conflict, pending and delivered
-  CReplayed {} → commandRecordBytes 2
-  CConflicted → commandRecordBytes 2
-  CAnswered → commandRecordBytes 2
+  CReplace {} → replacement
+  CSettledReplace → replacement
+  COvertaken → replacement
+  CReplayed {} → replacement
+  CConflicted → replacement
+  CAnswered → replacement
   _ → commandRecordBytes 1
+  where
+    replacement = commandRecordBytes 2
 
 -- | Prepared work, tagged with the incarnation and revision it was built for.
 data Staged = Staged
@@ -1013,45 +1013,58 @@ censusRetainedBytes (ArenaCensus _ _ _ n) = n
 -- removal, whether the model still holds its record and credits, whether it has
 -- settled (its result waiting to be taken), and whether it was withdrawn behind a
 -- running preparation and is still charged; and the cells an edit writes (none
--- for any other request).
-data RequestCensus = RequestCensus !Int !Bool !Bool !Bool !Bool !Int
+-- for any other request, and for a replacement that has given its entries up), and
+-- the kind of its record.
+data RequestCensus = RequestCensus !Int !Bool !Bool !Bool !Bool !Int !RecordKind
+  deriving stock (Eq, Show)
+
+-- | What kind of record the service holds for a request: about a replacement (pending, overtaken or settled), a receipt's
+-- replay or an identity conflict still waiting, a delivered replay not yet taken, or any other.
+data RecordKind = RecordOther | RecordReplacement | RecordReplay | RecordConflict | RecordDelivered
   deriving stock (Eq, Show)
 
 censusRegions ∷ RequestCensus → Int
-censusRegions (RequestCensus n _ _ _ _ _) = n
+censusRegions (RequestCensus n _ _ _ _ _ _) = n
 
 censusRemoval ∷ RequestCensus → Bool
-censusRemoval (RequestCensus _ r _ _ _ _) = r
+censusRemoval (RequestCensus _ r _ _ _ _ _) = r
 
 censusModelRecord ∷ RequestCensus → Bool
-censusModelRecord (RequestCensus _ _ m _ _ _) = m
+censusModelRecord (RequestCensus _ _ m _ _ _ _) = m
 
 censusSettled ∷ RequestCensus → Bool
-censusSettled (RequestCensus _ _ _ s _ _) = s
+censusSettled (RequestCensus _ _ _ s _ _ _) = s
 
 censusGhost ∷ RequestCensus → Bool
-censusGhost (RequestCensus _ _ _ _ g _) = g
+censusGhost (RequestCensus _ _ _ _ g _ _) = g
 
 censusCells ∷ RequestCensus → Int
-censusCells (RequestCensus _ _ _ _ _ c) = c
+censusCells (RequestCensus _ _ _ _ _ c _) = c
+
+censusKind ∷ RequestCensus → RecordKind
+censusKind (RequestCensus _ _ _ _ _ _ k) = k
 
 -- | What the service itself holds, read from its own data structures and not from
 -- the accounting model: its arenas (live, and retiring while a borrowed snapshot or an
--- unfinished release keeps one), its requests, the number of outstanding snapshots and
--- the record of the work its owner is running.
-data Census = Census ![ArenaCensus] ![RequestCensus] !Int !RunningWork
+-- unfinished release keeps one), its requests, the number of outstanding snapshots, the
+-- record of the work its owner is running, and the opens that hold a receipt table for an
+-- arena not made yet (pending, or ended while their task still drains).
+data Census = Census ![ArenaCensus] ![RequestCensus] !Int !RunningWork !Int
 
 censusArenas ∷ Census → [ArenaCensus]
-censusArenas (Census a _ _ _) = a
+censusArenas (Census a _ _ _ _) = a
 
 censusRequests ∷ Census → [RequestCensus]
-censusRequests (Census _ r _ _) = r
+censusRequests (Census _ r _ _ _) = r
 
 censusBorrows ∷ Census → Int
-censusBorrows (Census _ _ b _) = b
+censusBorrows (Census _ _ b _ _) = b
 
 censusRunning ∷ Census → RunningWork
-censusRunning (Census _ _ _ w) = w
+censusRunning (Census _ _ _ w _) = w
+
+censusOpenings ∷ Census → Int
+censusOpenings (Census _ _ _ _ n) = n
 
 -- ---------------------------------------------------------------------------
 -- State

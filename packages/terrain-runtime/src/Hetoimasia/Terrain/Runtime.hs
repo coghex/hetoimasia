@@ -208,6 +208,9 @@ module Hetoimasia.Terrain.Runtime
   , censusRegions
   , censusRemoval
   , censusCells
+  , censusKind
+  , censusOpenings
+  , RecordKind (..)
   , censusModelRecord
   , censusSettled
   , censusGhost
@@ -1088,7 +1091,8 @@ inspectCensusSTM svc = do
             (reqModel req)
             (case reqPhase req of Done → True; _ → False)
             ghost
-            (case reqCmd req of CRemove {} → 1; CNarrow {} → 1; CReplace request → length (packedTiles request); CSettledOne → 1; CSettledPair → 2; COvertakenOne → 1; COvertakenPair → 2; _ → 0)
+            (case reqCmd req of CRemove {} → 1; CNarrow {} → 1; CReplace request → length (packedTiles request); _ → 0)
+            (case reqCmd req of CReplace {} → RecordReplacement; CSettledReplace → RecordReplacement; COvertaken → RecordReplacement; CReplayed {} → RecordReplay; CConflicted → RecordConflict; CAnswered → RecordDelivered; _ → RecordOther)
         | req ← Map.elems reqs
         ]
   pure
@@ -1097,6 +1101,7 @@ inspectCensusSTM svc = do
         (requestRows False (stateRequests st) <> requestRows True (stateGhosts st))
         (Map.size (stateSnapshots st))
         (stateWork st)
+        (length [() | ClaimPending _ ← Map.elems (stateNames st)] + orphanOpens st)
     )
 
 -- | The retained bank's charge as the service accounts it: the total, and the bytes charged for

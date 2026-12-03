@@ -933,8 +933,7 @@ contenders st = do
       CRemove {} → True
       CNarrow {} → True
       CReplace {} → True
-      COvertakenOne → True
-      COvertakenPair → True
+      COvertaken → True
       CKnowledge {} → True
       _ → False
     eligibleRemoval firstPending (rid, req) = case (reqCmd req, reqPhase req, reqArena req >>= \aid → (,) aid <$> Map.lookup aid (stateArenas st)) of
