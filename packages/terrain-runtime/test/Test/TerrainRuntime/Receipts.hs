@@ -454,6 +454,16 @@ spec = describe "An arena's edit receipts" $ do
       length committed `shouldSatisfy` (> 1)
       settleChecks svc
 
+  it "starts and commits a pair with more command slots than the derived edit bank could hold unclamped" $
+    -- 2^33 slots of two cells at 72 bytes each is past the 1 TiB a limit may have
+    withService (configWith (\limits → limits {specQueuedCommands = 2 ^ (33 ∷ Int)})) $ \svc → do
+      (_, lease) ← openMain svc "main"
+      was ← mapM (fmap cellValue . readCell svc lease) [tile 0 0 5, tile 3 0 5]
+      let request = either (error . show) id (mkReceiptRequest (ArenaId 0) (Revision 0) (zipWith (\at cell → ReceiptEntry at cell Air) [tile 0 0 5, tile 3 0 5] was))
+      done ← okOf (replaceAt svc lease (fromMaybe (error "identity") (mkOperationId 1)) request) >>= await svc >>= expectSuccess
+      done `shouldSatisfy` replacedChanged
+      settleChecks svc
+
   it "settles an edit that does not fit the retained-byte limit, changes nothing, and keeps serving" $
     withService defaultConfig {configDiscovery = discoveryOf 65536 (toInteger minimumRetainedBytes)} $ \svc → do
       (_, lease) ← openMain svc "main"

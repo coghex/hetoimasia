@@ -1759,7 +1759,10 @@ modelLimitsChecked config = either (Left . ConfigError) Right (modelLimitsFor co
 -- of its staging bank and the compile account (every arena's compiled connectivity and the
 -- one active compilation's peak, P-15) out of its resident bank, so the two can never overbook
 -- the approved banks. The model's edit bank is NOT a second edit bank: it is sized so that every
--- command slot can hold one edit's reservation (two cells) and never refuse one, and its retained
+-- command slot can hold one edit's reservation (two cells) and never refuse one, clamped to the
+-- largest figure a limit may have (a clamped bank still never refuses: every edit cell also holds
+-- 'R.removalStagingBytes' of the staging bank, itself at most that figure and more per cell than the
+-- retained figure, so staging runs out first), and its retained
 -- balance is zero at every step (a backed removal commits with nothing retained in RAM; the
 -- 64 MiB edit bank is the store's, 'Hetoimasia.Terrain.Runtime.Store.Admission'). Rebuilt
 -- through the validating constructor, so a carve-out that leaves a bank below the minimum
@@ -1771,7 +1774,7 @@ modelLimitsFor config =
       -- the compile account is its own, beside the three banks (owner decision 2026-11-13, option B)
       { R.specResidentBytes = bytes R.ResidentBank
       -- every command slot can hold an edit of two cells, a removal's retained figure for each
-      , R.specEditBytes = slot R.CommandSlot * toInteger maxReceiptEntries * toInteger R.removalRetainedBytes
+      , R.specEditBytes = min R.limitCeiling (slot R.CommandSlot * toInteger maxReceiptEntries * toInteger R.removalRetainedBytes)
       , R.specStagingBytes = bytes R.StagingBank - toInteger (configRetainedBytes config)
       , R.specLoadJobs = slot R.LoadJobSlot
       , R.specQueuedCommands = slot R.CommandSlot
