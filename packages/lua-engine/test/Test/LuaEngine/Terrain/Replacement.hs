@@ -8,14 +8,14 @@
 -- acknowledges has credited. The windows (a request in flight, a cancellation, the ceiling) are held by gates and seams.
 module Test.LuaEngine.Terrain.Replacement (spec) where
 
-import Control.Concurrent.STM (atomically, readTVar, retry)
+import Control.Concurrent.STM (atomically, newTVarIO, readTVar, retry, writeTVar)
 import Control.Exception (ExceptionWithContext (ExceptionWithContext), SomeException, finally)
 import Control.Monad (forM, forM_, void)
 import qualified Data.ByteString.Char8 as BC
 import Data.Text (Text)
 import qualified Data.Text as Text
 import Hetoimasia.Content.Identity (rootKey)
-import Hetoimasia.LuaEngine.Profile (CountLimit (LuaIntegerMaximum), fixedM1Profile)
+import Hetoimasia.LuaEngine.Profile (CountLimit (LuaIntegerMaximum, RequestsPerInstance, RequestsPerVm), fixedM1Profile)
 import Hetoimasia.LuaEngine.Terrain
 import Hetoimasia.Terrain.Cell (Cell (..), materialIdString, mkMaterialId)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), tileCoord)
@@ -254,6 +254,7 @@ doorwaySteps =
   -- a receipt retained before the refusal: it asks for what the cell holds, so it advances nothing
   [replacing "kept" "asking(4, 0, {entry(14, 0, SOIL, SOIL)})"]
     <> doorwayReadings "before"
+    <> [hold "observed"]
     <> [replacing "sealing" "asking(5, 0, {entry(15, 0, SOIL, AIR), entry(16, 0, AIR, SOIL)})"]
     <> doorwayReadings "after"
     <> [ replacing "kept replayed" "asking(4, 0, {entry(14, 0, SOIL, SOIL)})"
@@ -263,6 +264,31 @@ doorwaySteps =
        , -- the refusal kept nothing: its identity is free for what the game asks next
          replacing "source only" "asking(5, 0, {entry(15, 0, SOIL, AIR)})"
        ]
+
+-- | What the native client observes of the doorway's two readings and the arena's two revisions, in the words the script prints.
+observeDoorway ∷ Service → ArenaLease → IO [(Text, Text)]
+observeDoorway service lease = do
+  west ← known 15
+  east ← known 16
+  view ← inspectArena service lease >>= maybe (fail "the arena has closed") pure
+  let Revision content = viewRevision view
+      Revision knowledge = viewKnowledgeRevision view
+  pure [("west", west), ("east", east), ("status", number (toInteger content) <> " " <> number (toInteger knowledge))]
+  where
+    known x = do
+      cell ← nativeCell service lease x 0
+      asked ← knowledgeAt service lease (either (error . show) id (tileCoord x 0 0)) >>= either (fail . show) pure
+      answer ← await service asked >>= either (fail . show) pure
+      let found = knowledgeValue answer
+      pure (cell <> "/" <> solidWord (D.cellSolid found) <> "/" <> voidWord (D.cellVoid found))
+    solidWord = \case
+      D.NoSolid → "none"
+      D.SolidKnown → "known"
+      D.SolidUnknown → "unknown"
+    voidWord = \case
+      D.NoVoidHere → "none"
+      D.VoidKnown → "known"
+      D.VoidUnknown → "unknown"
 
 -- Staleness, identities and tags ----------------------------------------------------------------------------
 
@@ -477,19 +503,21 @@ spec = describe "Terrain replacement" $ do
   it "refuses the exchange into a sole doorway as may_seal, as the native client is refused it, leaving both cells, what is known of them and the receipts" $
     withRig $ \rig → do
       let service = rgService rig
-      withShared rig doorwaySpec doorwaySteps ["native refused"] $ \lease world → do
+      withShared rig doorwaySpec doorwaySteps ["observed", "native refused"] $ \lease world → do
+        entered rig world "observed"
+        seen ← observeDoorway service lease
+        signalRig rig "observed"
         entered rig world "native refused"
+        observeDoorway service lease `shouldReturn` seen
         nativeReplace service lease 6 (requestAt 0 [(15, 0, soil, Air), (16, 0, Air, soil)]) `shouldReturn` Left "Failed MaySeal"
-        nativeCell service lease 15 0 `shouldReturn` "soil:0"
-        nativeCell service lease 16 0 `shouldReturn` "air"
+        observeDoorway service lease `shouldReturn` seen
         slots service lease `shouldReturn` Just (1, 0)
         signalRig rig "native refused"
         printed ← finished world
         printed `shouldContain` ["sealing\tfailure\tmay_seal"]
-        let readings label = [Text.drop (Text.length label) line | line ← printed, label `Text.isPrefixOf` line]
-        forM_ ["west", "east", "status"] $ \what → do
-          readings ("before " <> what <> "\t") `shouldSatisfy` ((== 1) . length)
-          readings ("after " <> what <> "\t") `shouldBe` readings ("before " <> what <> "\t")
+        -- the script read both cells, what is known of them and the revisions before and after, and read what the native client reads
+        forM_ ["before", "after"] $ \at →
+          forM_ seen $ \(what, found) → printed `shouldContain` [at <> " " <> what <> "\tsuccess\t" <> found]
         -- the refused pair earned nothing: the ledger holds the receipt kept before it, once
         forM_ ["kept replayed\tsuccess\t4 0 0 false", "credited\t10", "ack refused\tnot_retained", "source only\tsuccess\t5 0 1 true"] $ \line →
           printed `shouldContain` [line]
@@ -605,6 +633,91 @@ spec = describe "Terrain replacement" $ do
             nativeCell service lease 14 0 `shouldReturn` "soil:0"
             (fmap viewRevision <$> inspectArena service lease) `shouldReturn` Just (Revision 40)
     show (raised ∷ SomeException) `shouldSatisfy` Text.isInfixOf "ProviderDefect" . Text.pack
+
+  it "replays a receipt the ceiling holds after the arena has passed it, and makes a receipt above it the host's defect without failing the service" $ do
+    let moved = "{operation = 1, incarnation = 0, revision = 39, cells = {entry(15, 0, SOIL, AIR)}}"
+        high = "{operation = 2, incarnation = 0, revision = 40, cells = {entry(14, 0, SOIL, AIR)}}"
+        steps = [replacing "moved" moved, hold "past", replacing "replayed" moved, replacing "above" high]
+    (_, ExceptionWithContext _ raised) ←
+      fatalWorld (counts [(LuaIntegerMaximum, 40)]) (Layout [("lua/main.lua", scriptSource (hostScript steps))]) $ \world control runtime →
+        withRigConfig defaultConfig {configFirstRevision = 39} $ \rig → do
+          let service = rgService rig
+          (lease, injection) ← publish rig yardSpec
+          withFvm world runtime ((presentationOver rig) {shTerrain = Just (injection, rgSession rig)}) $ \fvm → (`finally` signalRig rig "past") $ do
+            _ ← spawn world fvm "modules-test" mainPath
+            entered rig world "past"
+            -- a native receipt committed above what this VM can be handed
+            nativeReplace service lease 2 (requestAt 40 [(14, 0, soil, Air)]) `shouldReturn` Right (2, ArenaId 0, Revision 41, True)
+            signalRig rig "past"
+            untilPrinted world "replayed\tsuccess\t1 0 40 true"
+            void (awaitEnded control fvm)
+            nativeReplace service lease 2 (requestAt 40 [(14, 0, soil, Air)]) `shouldReturn` Right (2, ArenaId 0, Revision 41, True)
+    show (raised ∷ SomeException) `shouldSatisfy` Text.isInfixOf "ProviderDefect" . Text.pack
+
+  it "frees nothing when the session stops between an acknowledgment's check and the service" $ do
+    gate ← newGate
+    takes ← newTVarIO True
+    withRigHooks defaultConfig noProbe noTerrainHooks {hookAcknowledging = holdAt gate} $ \rig → do
+      let service = rgService rig
+          steps = [replacing "kept" "asking(1, 0, {entry(14, 0, SOIL, SOIL)})", now "ack" "pcall(api.terrain.acknowledge, A, 1)"]
+      (lease, injection) ← publish rig yardSpec
+      withWorld fixedM1Profile (Layout [("lua/main.lua", scriptSource (hostScript steps))]) $ \world _ runtime →
+        withFvm world runtime ((presentationOver rig) {shTerrain = Just (injection, rgSession rig), shTakesWork = readTVar takes}) $ \fvm → (`finally` openGate gate) $ do
+          _ ← spawn world fvm "modules-test" mainPath
+          pumpUntilReached world gate
+          atomically (writeTVar takes False)
+          openGate gate
+          printed ← finished world
+          printed `shouldSatisfy` any (\line → "ack\tfalse\t" `Text.isPrefixOf` line && "takes no new work" `Text.isInfixOf` line)
+          slots service lease `shouldReturn` Just (1, 0)
+          nativeReplace service lease 1 (requestAt 0 [(14, 0, soil, soil)]) `shouldReturn` Right (1, ArenaId 0, Revision 0, False)
+
+  forM_ ["incarnation", "status"] $ \call →
+    it ("refuses " <> Text.unpack call <> " as an ordinary error when the service closes between its check and the hand-off") $ do
+      gate ← newGate
+      disarmGate gate
+      withRigHooks defaultConfig noProbe noTerrainHooks {hookSubmitting = holdAt gate} $ \rig →
+        withShared rig yardSpec [hold "armed", now "closing" ("pcall(api.terrain." <> call <> ", A)")] ["armed"] $ \_ world → (`finally` openGate gate) $ do
+          entered rig world "armed"
+          armGate gate
+          signalRig rig "armed"
+          pumpUntilReached world gate
+          closeService (rgService rig)
+          openGate gate
+          printed ← finished world
+          printed `shouldSatisfy` any (\line → "closing\tfalse\t" `Text.isPrefixOf` line && "the terrain service is closed" `Text.isInfixOf` line)
+
+  it "refuses a permanently invalid replacement as an ordinary error while the request bank is full, and answers a held identity by the arena's rules" $
+    withRigConfig defaultConfig {configDiscovery = oneObligation} $ \rig → do
+      let service = rgService rig
+          two = "{entry(15, 0, SOIL, AIR), entry(14, 0, SOIL, AIR)}"
+          asked label expression = "print('" <> label <> "', pcall(api.terrain.replace, A, " <> expression <> ")) "
+          busy label expression = "print('" <> label <> "', (select(2, api.terrain.replace(A, " <> expression <> "))).code) "
+          full =
+            Step
+              "bank"
+              ( "local n = 0 while api.terrain.cell(A, {x = 0, y = 0, z = 0}) do n = n + 1 end "
+                  <> busy "valid" "asking(1, 0, {entry(15, 0, SOIL, AIR)})"
+                  <> asked "oversized" ("asking(2, 0, " <> two <> ")")
+                  <> asked "unheld material" "asking(3, 0, {entry(15, 0, SOIL, {material = 'ghost', shape = 0})})"
+                  <> asked "no corner" "asking(4, 0, {entry(15, 0, SOIL, {material = 'soil', corner_mask = 0})})"
+                  <> busy "held" ("asking(5, 0, " <> two <> ")")
+                  <> "return nil"
+              )
+              "return ''"
+      (lease, injection) ← publish rig yardSpec
+      withWorld (counts [(RequestsPerInstance, 2), (RequestsPerVm, 2)]) (Layout [("lua/main.lua", scriptSource (hostScript [replacing "kept" "asking(5, 0, {entry(14, 0, SOIL, SOIL)})", full]))]) $ \world _ runtime →
+        withFvm world runtime ((presentationOver rig) {shTerrain = Just (injection, rgSession rig)}) $ \fvm → do
+          _ ← spawn world fvm "modules-test" mainPath
+          printed ← finished world
+          printed `shouldContain` ["valid\tbusy"]
+          let refused label why = printed `shouldSatisfy` any (\line → (label <> "\tfalse\t") `Text.isPrefixOf` line && why `Text.isInfixOf` line)
+          refused "oversized" "EditTooLarge"
+          refused "unheld material" "material the arena does not hold"
+          refused "no corner" "no corner"
+          -- a held identity is no permanent refusal: its conflict is an ordinary request, which the full bank has no place for
+          printed `shouldContain` ["held\tbusy"]
+          slots service lease `shouldReturn` Just (1, 0)
 
   it "reads the same final cells natively and in Lua, and replays the retained receipt, after the regions of a replacement are evicted and loaded again" $
     withRigConfig tightRigConfig $ \rig → do

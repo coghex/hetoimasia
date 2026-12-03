@@ -74,7 +74,7 @@ import Data.Int (Int64)
 import Data.List (sortOn)
 import qualified Data.Map.Strict as Map
 import Data.Map.Strict (Map)
-import Data.Maybe (fromMaybe, isJust)
+import Data.Maybe (fromMaybe, isJust, isNothing)
 import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Text (Text)
@@ -149,10 +149,11 @@ import Hetoimasia.Scripting.Lua.Provider
   )
 import Hetoimasia.Scripting.Lua.Registration (ArgumentCheck, Binding, RequestContext, capabilityType)
 import Hetoimasia.Scripting.Lua.Value (Schema (SNil), Value (..), capability)
-import Hetoimasia.Terrain.Cell (Cell (..), Column, IntervalError, MaterialId, ZRange, materialIdString, maxMaterialIdBytes, mkColumn, mkMaterialId, mkZRange, zRangeHi, zRangeLo)
+import Hetoimasia.Terrain.Cell (Cell (..), Column, IntervalError, MaterialId, ZRange, cellShapeKey, materialIdString, maxMaterialIdBytes, mkColumn, mkMaterialId, mkZRange, zRangeHi, zRangeLo)
 import Hetoimasia.Terrain.Changes (ChangeLimits (..), changesFromRuns)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord, axisValue, composeTile, decomposeTile, localX, localY, localZ, mkLocalCoord, regionLevels, tileCoord)
-import Hetoimasia.Terrain.Discovery (CellKnowledge (..), SolidKnowledge (..), VoidKnowledge (..), regionKnowledgeAt)
+import Hetoimasia.Terrain.Discovery (CellKnowledge (..), SolidKnowledge (..), VoidKnowledge (..), limitPendingObligations, regionKnowledgeAt)
+import Hetoimasia.Terrain.Palette (paletteIndex)
 import Hetoimasia.Terrain.Query (Occupied (..), QueryLimits (..), Run (..), cellAt, defaultQueryLimits)
 import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..), limitExtent, limitHoldRegions, limitQueryRegions)
 import Hetoimasia.LuaEngine.Terrain.Internal.Arbitration
@@ -179,7 +180,7 @@ import Hetoimasia.Terrain.Runtime
   , CellAnswer (..)
   , Client
   , ColumnAnswer (..)
-  , Config (configLimits, configMaxLeases, configQueryLimits, configSourceLimits, configStore)
+  , Config (configDiscovery, configLimits, configMaxLeases, configQueryLimits, configSourceLimits, configStore)
   , Failure (..)
   , Precondition (..)
   , RemoveAnswer (..)
@@ -192,7 +193,7 @@ import Hetoimasia.Terrain.Runtime
   , Service
   , Settlement (..)
   , SurfaceAnswer (..)
-  , acknowledgeReceipt
+  , acknowledgeReceiptSTM
   , endClient
   , inspectConfig
   , regionBorrowSnapshot
@@ -206,7 +207,7 @@ import Hetoimasia.Terrain.Runtime
   , releaseRegionBorrowSTM
   )
 import qualified Hetoimasia.Terrain.Runtime as Terrain
-import Hetoimasia.Terrain.Runtime.Receipt (Acknowledgment (..), OperationId, ReceiptEntry (..), ReceiptRequest, mkOperationId, mkReceiptRequest, operationIdValue)
+import Hetoimasia.Terrain.Runtime.Receipt (Acknowledgment (..), OperationId, ReceiptEntry (..), ReceiptRequest, mkOperationId, mkReceiptRequest, operationIdValue, requestEntries)
 import Hetoimasia.Terrain.Runtime.Settlement
   ( Endpoint (..)
   , PreparedSettlement (..)
@@ -221,6 +222,7 @@ import Hetoimasia.Terrain.Runtime.Settlement
   , openArenaWithOptions
   , removeWith
   , replaceWith
+  , retire
   , retryWith
   , borrowHeldSTM
   , releaseArenaLeaseSTM
@@ -373,10 +375,12 @@ data TerrainHooks = TerrainHooks
   -- ^ The service has released the lease of an open (the script's release of its arena, or a cancelled open's revocation) and the open
   -- has not yet let go of its hold on the name (the name is free for the service's next open): the window in which a later open of the
   -- same name can already be offered.
+  , hookAcknowledging ∷ IO ()
+  -- ^ An acknowledgment passed its check and is about to reach the service: the window in which the session can stop.
   }
 
 noTerrainHooks ∷ TerrainHooks
-noTerrainHooks = TerrainHooks (pure ()) (pure ()) (pure ()) (pure ()) (pure ()) (pure ()) (pure ()) (pure ()) (pure ()) (pure ())
+noTerrainHooks = TerrainHooks (pure ()) (pure ()) (pure ()) (pure ()) (pure ()) (pure ()) (pure ()) (pure ()) (pure ()) (pure ()) (pure ())
 
 -- | Why a VM's terrain could not be composed: a failure of the composition, never a script's.
 newtype TerrainCompositionRefused = TerrainCompositionRefused Text
@@ -525,6 +529,8 @@ data Link = Link
   -- needs the request, so such a request is not eligible before this is known.
   , lkRegional ∷ !Bool
   -- ^ Whether this is a regional read, whose native borrow can outlive its request ('workHeld').
+  , lkReplayed ∷ !(TVar Bool)
+  -- ^ The service staged the request as the replay of a receipt: its settlement commits nothing.
   }
 
 -- The per-VM state ----------------------------------------------------------------------------------------
@@ -727,6 +733,7 @@ services env =
           , leaseCheck env identity key replaceAsk owner values
           , answerCheck env terrainReplaceValueSchema LargestReplace owner values
           , pure (either Just (extentRefusal env . concatMap (cellPlaces . entryTile)) (entriesOf replacement))
+          , replacementRefusal env identity key replacement pick
           ]
     , tsReplaceStart = \identity key replacement pick context → withArena env key $ \lease → do
         precondition ← pickPrecondition env identity pick
@@ -1198,22 +1205,71 @@ acknowledgeCheck env identity key = do
             pure (if admitting then Nothing else Just "the terrain service is closed")
         )
 
--- | Free an operation's receipt through this lease, in the service's own one transaction.
+-- | Free an operation's receipt through this lease, in one transaction that also decides that the session still takes new work: a
+-- session that stopped since the check frees nothing.
 acknowledge ∷ Env → Word64 → Word64 → IO (Either Text Text)
 acknowledge env key operation =
   withLeaseOr (tvLeases (envVm env)) key (\why → pure (Left why)) $ \resource →
     case (resourceLease resource, mkOperationId (toInteger operation)) of
       (Nothing, _) → pure (Left "the lease has ended")
       (_, Nothing) → pure (Left "the operation identity must be at least 1")
-      (Just lease, Just found) →
-        acknowledgeReceipt (service env) lease found <&> \case
-          Right Acknowledged → Right "acknowledged"
-          Right NotRetained → Right "not_retained"
-          Right NotSettled → Right "not_settled"
-          Right ArenaGone → Right "arena_closed"
-          Left RefusedClosed → Left "the terrain service is closed"
-          Left RefusedAuthority → Left "the arena handle is not this service's authority"
-          Left other → Left (Text.take 200 ("the acknowledgment was refused: " <> Text.pack (show other)))
+      (Just lease, Just found) → do
+        hookAcknowledging (hooks env)
+        atomically $ do
+          takes ← tvTakesWork (envVm env)
+          if not takes
+            then pure (Left "the session takes no new work")
+            else
+              acknowledgeReceiptSTM (service env) lease found <&> \case
+                Right Acknowledged → Right "acknowledged"
+                Right NotRetained → Right "not_retained"
+                Right NotSettled → Right "not_settled"
+                Right ArenaGone → Right "arena_closed"
+                Left RefusedClosed → Left "the terrain service is closed"
+                Left RefusedAuthority → Left "the arena handle is not this service's authority"
+                Left other → Left (Text.take 200 ("the acknowledgment was refused: " <> Text.pack (show other)))
+
+-- Permanent refusals of a replacement ---------------------------------------------------------------------------
+
+-- | The refusals of a replacement that its cells alone decide, before any of the host's banks: a replacement that would be invalid
+-- for a free identity (a corner solid of mask @0@, a material the arena does not hold, more shape changes than the discovery limits
+-- hold). A held identity answers by its own rules first, which only the service knows, so such a request, and no other, is put to
+-- the service at the check, through an endpoint that is never eligible: nothing can commit, and what the service admits (a conflict)
+-- is given straight back.
+replacementRefusal ∷ Env → Text → Word64 → TerrainReplacement → Maybe Word64 → IO (Maybe Text)
+replacementRefusal env identity key replacement pick = do
+  precondition ← pickPrecondition env identity pick
+  case precondition >>= (`replacementOf` replacement) of
+    Left why → pure (Just why)
+    Right (operation, request) →
+      withLeaseOr (tvLeases (envVm env)) key (pure . Just) $ \resource →
+        maybe (pure Nothing) (\lease → invalidReplacement env lease operation request) (resourceLease resource)
+
+invalidReplacement ∷ Env → ArenaLease → OperationId → ReceiptRequest → IO (Maybe Text)
+invalidReplacement env lease operation request = do
+  view ← atomically (Terrain.inspectArenaSTM (service env) lease)
+  if not (maybe False (suspect . viewPalette) view)
+    then pure Nothing
+    else
+      mask_ $
+        replaceWith (service env) unwanted lease operation request >>= \case
+          Left (RefusedInvalid why) → pure (Just (Text.take 200 why))
+          Left _ → pure Nothing
+          Right asked → do
+            void (cancel (service env) asked)
+            retire (service env) asked
+            pure Nothing
+  where
+    entries = requestEntries request
+    suspect palette =
+      any (unheld palette) (concatMap (\e → [entryObserved e, entryFinal e]) entries)
+        || length (filter changesShape entries) > limitPendingObligations (configDiscovery (tfConfig (envFacade env)))
+    unheld palette = \case
+      Air → False
+      Solid material _ → isNothing (paletteIndex palette material)
+      CornerSolid material corners → cornerMaskValue corners == 0 || isNothing (paletteIndex palette material)
+    changesShape e = cellShapeKey (entryObserved e) /= cellShapeKey (entryFinal e)
+    unwanted = Endpoint {endpointReady = pure (), endpointEligible = pure False, endpointSettle = \_ → pure (), endpointPrepare = Nothing}
 
 sourceSpec ∷ TerrainDefinition → SourceSpec
 sourceSpec definition =
@@ -1546,45 +1602,43 @@ submit env submission = mask_ $ do
 -- (on logical time the host holds it for the request's position, as it holds any answer). It reserves nothing of the service, does
 -- not discover terrain and clears no pause. A lease whose arena has closed since the check settles @arena_closed@.
 submitStatus ∷ Env → Settling → ArenaLease → IO ProviderWork
-submitStatus env settling lease = do
-  atomically $ do
-    reply ←
-      Terrain.inspectArenaSTM (service env) lease >>= \case
-        Nothing → pure (ProviderExpected closedFailure)
-        Just _ →
-          Terrain.arenaStatusSTM (service env) lease <&> \case
-            Right status → statusReply (tvIntegerCeiling (envVm env)) status
-            -- the lease is this adapter's own, so its only refusal is that its arena has ended
-            Left RefusedAuthority → ProviderExpected closedFailure
-            Left other → ProviderFailure ("terrain: a status was refused: " <> Text.take 200 (Text.pack (show other)))
-    void (settlingSettle settling reply)
-  pure ProviderWork {workCancel = pure (), workRetirement = pure ProviderComplete}
+submitStatus env settling lease =
+  settleAtHandOff env settling $
+    Terrain.inspectArenaSTM (service env) lease >>= \case
+      Nothing → pure (ProviderExpected closedFailure)
+      Just _ →
+        Terrain.arenaStatusSTM (service env) lease <&> \case
+          Right status → statusReply (tvIntegerCeiling (envVm env)) status
+          -- the lease is this adapter's own, so its only refusal is that its arena has ended
+          Left RefusedAuthority → ProviderExpected closedFailure
+          Left other → ProviderFailure ("terrain: a status was refused: " <> Text.take 200 (Text.pack (show other)))
 
 -- | The arena's incarnation, read and settled at the hand-off as a status is. A lease whose arena has closed since the check settles
 -- @arena_closed@.
 submitIncarnation ∷ Env → Settling → ArenaLease → IO ProviderWork
-submitIncarnation env settling lease = do
-  atomically $ do
-    reply ←
-      Terrain.inspectArenaSTM (service env) lease <&> \case
-        Nothing → ProviderExpected closedFailure
-        Just view →
-          maybe
-            (ProviderFailure "terrain: an incarnation is not a Lua integer")
-            (\found → ProviderResult (VRecord [("incarnation", found)]))
-            (incarnationValue (tvIntegerCeiling (envVm env)) (viewIncarnation view))
-    void (settlingSettle settling reply)
-  pure ProviderWork {workCancel = pure (), workRetirement = pure ProviderComplete}
+submitIncarnation env settling lease =
+  settleAtHandOff env settling $
+    Terrain.inspectArenaSTM (service env) lease <&> \case
+      Nothing → ProviderExpected closedFailure
+      Just view →
+        maybe
+          (ProviderFailure "terrain: an incarnation is not a Lua integer")
+          (\found → ProviderResult (VRecord [("incarnation", found)]))
+          (incarnationValue (tvIntegerCeiling (envVm env)) (viewIncarnation view))
 
--- | A request with no arena to reach: settled at the hand-off, @not_found@, and nothing of the service's is touched, reserved or held. The
--- service's admission is still decided at the hand-off, in the very transaction that settles it: a service that closed since the host's
--- precheck is the permanent closed-service refusal every other request gets ('declination'), with the host's reservations taken back.
+-- | A request with no arena to reach: settled at the hand-off, @not_found@, and nothing of the service's is touched, reserved or held.
 submitNotFound ∷ Env → Settling → IO ProviderWork
-submitNotFound env settling = do
+submitNotFound env settling = settleAtHandOff env settling (pure (failureReply NotFound))
+
+-- | A request the adapter answers itself, at the hand-off, reading its reply and settling it in one transaction. The service's admission
+-- is decided in that same transaction, as the service's own admission would decide it: a service that closed since the host's
+-- precheck is the permanent closed-service refusal every other request gets ('declination'), with the host's reservations taken back.
+settleAtHandOff ∷ Env → Settling → STM ProviderReply → IO ProviderWork
+settleAtHandOff env settling reply = do
   hookSubmitting (hooks env)
   admitting ← atomically $ do
     open ← Terrain.serviceAdmitting (service env)
-    when open (void (settlingSettle settling (failureReply NotFound)))
+    when open (reply >>= void . settlingSettle settling)
     pure open
   unless admitting (throwIO (declination RefusedClosed))
   pure ProviderWork {workCancel = pure (), workRetirement = pure ProviderComplete}
@@ -1605,6 +1659,7 @@ submitToService env submission found settling = do
       <*> pure (case pdAsk found of AskGrow lease _ → Just lease; AskRetry lease → Just lease; _ → Nothing)
       <*> pure (pdRequest found)
       <*> pure (case pdAsk found of AskRegion {} → True; _ → False)
+      <*> newTVarIO False
   noted ← newTVarIO False
   let -- What decides a commit, read in the transaction that makes it: the session still takes new work, the request is still
       -- waiting (and its tick granted, on logical time), and a read or removal does not need a revision no Lua integer holds.
@@ -1630,7 +1685,8 @@ submitToService env submission found settling = do
       -- the arena's revision; a removal hands the next one when it changes content and the same one when it removes air, which only the
       -- service's staging knows ('Terrain.stagedRemovalChanges'): Nothing until it has staged the removal, when there is nothing to decide. A
       -- narrowing's and a replacement's staging say as much, and tell apart an outcome that hands no revision ('Terrain.stagedEditEffect').
-      -- A replacement hands its arena's incarnation too, and a replay hands the original receipt, whose revision is at most the arena's.
+      -- A replacement hands its arena's incarnation too. A replay hands the original receipt, not the arena's figures: nothing is held back
+      -- for it, and its own figures are judged when it settles.
       representableNow ∷ STM (Maybe Bool)
       representableNow = do
         let staged lease =
@@ -1644,10 +1700,11 @@ submitToService env submission found settling = do
               readTVar (pdRequest found) >>= \case
                 Nothing → pure Nothing
                 Just request →
-                  Terrain.stagedEditEffect (service env) request <&> \case
-                    Nothing → Nothing
-                    Just Terrain.StagedStale → Just Nothing
-                    Just effect → Just (Just (lease, if effect == Terrain.StagedAdvances then 1 else 0))
+                  Terrain.stagedEditEffect (service env) request >>= \case
+                    Nothing → pure Nothing
+                    Just Terrain.StagedStale → pure (Just Nothing)
+                    Just Terrain.StagedReplay → Just Nothing <$ writeTVar (lkReplayed link) True
+                    Just effect → pure (Just (Just (lease, if effect == Terrain.StagedAdvances then 1 else 0)))
         needs ← case pdAsk found of
           AskCell lease _ → pure (Just (Just (lease, 0)))
           AskColumn lease _ _ → pure (Just (Just (lease, 0)))
@@ -1918,8 +1975,10 @@ settleInto env link = \case
       settled ← settlingSettle (lkSettling link) (answerReply (tvIntegerCeiling (envVm env)) other)
       -- A reply the host rejects abandons the very transaction that is committing a change: nothing of it is written. The prechecks
       -- ('worstReply', the revision's eligibility) make that unreachable, so it is a defect of this adapter. A read commits nothing: the
-      -- host has recorded its rejection as the defect it is, which the owner raises, and that record is kept.
-      when (isRemoved other && settled `elem` [ReplyDefective, ReplyRefusedValue]) (throwSTM (SettlementRejected (Text.pack (show settled))))
+      -- host has recorded its rejection as the defect it is, which the owner raises, and that record is kept. The replay of a receipt
+      -- commits nothing either: one whose figures no Lua integer holds (a receipt committed natively above the ceiling) is that defect.
+      replayed ← readTVar (lkReplayed link)
+      when (isRemoved other && not replayed && settled `elem` [ReplyDefective, ReplyRefusedValue]) (throwSTM (SettlementRejected (Text.pack (show settled))))
       writeTVar (lkTerminal link) True
   where
     ceiling' = tvIntegerCeiling (envVm env)
