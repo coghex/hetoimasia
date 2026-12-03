@@ -29,9 +29,10 @@
 -- 4. Obligations of the domain are finished and the forest links of the replaced classes deleted.
 --
 -- The finished candidate stays in the private records: its outputs and the control record that
--- counts them and holds a digest of them. 'closureHeader' reads the next header from the control
--- record and 'closureOutput' one write at a time, carrying the count and digest of what was taken,
--- which it compares with the control record's before it answers that none is left;
+-- counts them and holds a digest of them. 'closureOpen' reads the next header from the control
+-- record, with a cursor bound to that preparation, and 'closureOutput' one write at a time,
+-- carrying the count and digest of what was taken, which it compares with that preparation's
+-- before it answers that none is left;
 -- 'closureCandidate' reads it whole the same way. A store publishes by switching to what it holds,
 -- once it has been told there is no more.
 --
@@ -42,9 +43,9 @@ module Hetoimasia.Terrain.Internal.Discovery.Closure
   , ClosureStep (..)
   , ClosureMissing (..)
   , ClosureUnfinished (..)
-  , closureHeader
-  , ClosureTaken (..)
-  , closureStart
+  , closureOpen
+  , ClosureTaken
+  , takenAfter
   , closureOutput
   , closureCandidate
   , beginClosure
@@ -129,9 +130,17 @@ completed hdr work = do
   when (progressBase progress /= hAuthority hdr) (Left ClosureStale)
   pure progress
 
--- | The header a finished preparation's candidate leads to: one lookup of its control record.
-closureHeader ∷ Header → WorkProvider → Either ClosureUnfinished Header
-closureHeader hdr work = completed hdr work >>= nextHeader hdr
+-- | The header a finished preparation's candidate leads to, and the cursor over its writes:
+-- one lookup of its control record. The two belong to that preparation.
+closureOpen ∷ Header → WorkProvider → Either ClosureUnfinished (Header, ClosureTaken)
+closureOpen hdr work = do
+  progress ← completed hdr work
+  next ← nextHeader hdr progress
+  pure (next, ClosureTaken (progressStamp progress) Nothing 0 0)
+
+-- | A hash of a finished preparation's control record.
+progressStamp ∷ Progress → Word64
+progressStamp = hashed . show
 
 nextHeader ∷ Header → Progress → Either ClosureUnfinished Header
 nextHeader hdr progress = do
@@ -149,32 +158,30 @@ nextHeader hdr progress = do
       , hConsumed = hConsumed hdr + progressConsumed progress
       }
 
--- | What a publisher has taken of a finished candidate: the key of its last write, how many it
--- took and the sum of their hashes. Plain data, which a publisher may keep to resume.
+-- | What a publisher has taken of a finished candidate: the preparation it was opened on, the
+-- key of its last write, how many it took and the sum of their hashes. Plain data, which a
+-- publisher may keep to resume.
 data ClosureTaken = ClosureTaken
-  { takenAfter ∷ !(Maybe RecordKey)
+  { takenOf ∷ !Word64
+  , takenAfter ∷ !(Maybe RecordKey)
   , takenWrites ∷ !Int
   , takenDigest ∷ !Word64
   }
   deriving stock (Eq, Show)
 
--- | Nothing taken yet.
-closureStart ∷ ClosureTaken
-closureStart = ClosureTaken Nothing 0 0
-
 -- | The next write of a finished candidate and what has then been taken, one lookup at a time.
--- 'Nothing' once none is left and what was taken is what the control record counts and digests:
--- only then are the writes the candidate's. A missing or substituted output is
--- 'ClosureIncomplete'.
+-- 'Nothing' once none is left, the control record is still the one the cursor was opened on and
+-- what was taken is what it counts and digests: only then are the writes the candidate's. A
+-- missing or substituted output, or another preparation's records, is 'ClosureIncomplete'.
 closureOutput ∷ Header → WorkProvider → ClosureTaken → Either ClosureUnfinished (Maybe ((RecordKey, Maybe Record), ClosureTaken))
-closureOutput hdr work (ClosureTaken after number digest) =
+closureOutput hdr work (ClosureTaken stamp after number digest) =
   case workAbove work (maybe belowOutputs WorkOutput after) of
     WorkFound (WorkOutput key, WorkWrites value) →
-      Right (Just ((key, value), ClosureTaken (Just key) (number + 1) (digest + writeDigest key value)))
+      Right (Just ((key, value), ClosureTaken stamp (Just key) (number + 1) (digest + writeDigest key value)))
     WorkUnavailable k → Left (ClosureUnsupplied k)
     _ → do
       progress ← completed hdr work
-      if number == progressWrites progress && digest == progressDigest progress
+      if progressStamp progress == stamp && number == progressWrites progress && digest == progressDigest progress
         then Right Nothing
         else Left ClosureIncomplete
 
@@ -189,12 +196,12 @@ belowOutputs = WorkGain (BoxKey maxBound maxBound maxBound)
 closureCandidate ∷ Header → WorkProvider → Either ClosureUnfinished Candidate
 closureCandidate hdr work = do
   progress ← completed hdr work
-  next ← nextHeader hdr progress
+  (next, opened) ← closureOpen hdr work
   gained ← gains (WorkGain (BoxKey minBound minBound minBound)) []
   when
     (length gained /= progressGained progress || sum (map gainDigest gained) /= progressGainDigest progress)
     (Left ClosureIncomplete)
-  writes ← outputs closureStart []
+  writes ← outputs opened []
   let report =
         Report
           { reportUpdates = progressChanged progress
@@ -928,7 +935,9 @@ stretchValue env hdr tile@(TileCoord x y _) held = do
                 then pure Nothing
                 else Just . named body . Just <$> className hdr anchor
         _
-          | naming || body == BodyAir → pure (Just (runPiece (Column x y) runLow run))
+          | naming || body == BodyAir → do
+              mapM_ keptName (rvOrigin run)
+              pure (Just (runPiece (Column x y) runLow run))
           -- no name is kept where it names nothing; a run that only named goes
           | body == BodySource → pure Nothing
           | otherwise → pure (Just (PieceRun (RunValue body Nothing)))
@@ -936,3 +945,10 @@ stretchValue env hdr tile@(TileCoord x y _) held = do
   where
     named BodyAir (Just node) = PieceAir node
     named body node = PieceRun (RunValue body node)
+
+    -- a void outside the domain keeps its name only if its class does: a class that is replaced
+    -- and still names such a void was not one space, and the closure is refused
+    keptName name = when (rebuiltName name) $ do
+      (root, _) ← lift (findRoot name)
+      dissolved ← wget (WorkDissolved root)
+      when (isJust dissolved) (lift (corrupt (RetiredNode name)))

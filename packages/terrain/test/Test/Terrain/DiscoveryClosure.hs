@@ -986,23 +986,33 @@ spec = describe "DiscoveryClosure" $ do
                 Right (Just (write, further)) → ((write, further) :) <$> taken backing further
                 Right Nothing → Right []
                 Left why → Left why
-          closureHeader header (backingProvider done) `shouldBe` Right (candidateNext candidate)
-          fmap (map fst) (taken done closureStart) `shouldBe` Right (candidateWrites candidate)
+          opened ← case closureOpen header (backingProvider done) of
+            Right (next, cursor) → do
+              next `shouldBe` candidateNext candidate
+              pure cursor
+            other → error (show other)
+          fmap (map fst) (taken done opened) `shouldBe` Right (candidateWrites candidate)
           -- what was taken resumes from where it stood
-          case taken done closureStart of
+          case taken done opened of
             Right ((_, stood) : rest) → taken done stood `shouldBe` Right rest
             other → expectationFailure (show other)
+          -- another preparation from the same base, continued after a write the two share
+          case (taken done opened, steppedBackings w (worldEnv w) fresh (cells <> [((6, 2, 2), rock)]) small) of
+            (Right ((first', stood) : _), foreign' : _) → do
+              take 1 (candidateWrites (finished header foreign')) `shouldBe` [first']
+              taken foreign' stood `shouldBe` Left ClosureIncomplete
+            other → expectationFailure (show (fmap (map fst) (fst other)))
           -- swapped and missing outputs are never reported as the whole candidate
           case steppedBackings w (worldEnv w) fresh [((5, 2, 2), rock)] small of
             other : _ → do
               let outputsOf = Map.filterWithKey (\key _ → case key of WorkOutput _ → True; _ → False)
                   swapped = Map.union (outputsOf other) (Map.difference done (outputsOf done))
-              taken swapped closureStart `shouldBe` Left ClosureIncomplete
+              taken swapped opened `shouldBe` Left ClosureIncomplete
             [] → expectationFailure "no other preparation"
           case [key | key@(WorkOutput _) ← Map.keys done] of
             lost : _ → do
               closureCandidate header (backingProvider (Map.delete lost done)) `shouldBe` Left ClosureIncomplete
-              taken (Map.delete lost done) closureStart `shouldBe` Left ClosureIncomplete
+              taken (Map.delete lost done) opened `shouldBe` Left ClosureIncomplete
             [] → expectationFailure "no output"
         _ → expectationFailure "the preparation took no steps"
 
@@ -1014,6 +1024,16 @@ spec = describe "DiscoveryClosure" $ do
             [] → Left AuthorityOverflow
       step 1 `shouldBe` Right ClosureFinished
       step 0 `shouldBe` Left (CapacityBlocked CapacityReads 1 0)
+      -- and the scratch one private read is charged, which its record fits
+      case steppedBackings w (worldEnv w) fresh [((4, 2, 2), rock)] (full w) of
+        done : _ → do
+          let scratch n = stepClosure (worldEnv w) header (retainedProvider fresh) (backingProvider done) (full w) {allowScratchBytes = n}
+          case Map.lookup WorkProgress done of
+            Just record → workBytes WorkProgress record `shouldSatisfy` (<= maxRecordBytes)
+            Nothing → expectationFailure "no control record"
+          scratch maxRecordBytes `shouldBe` Right ClosureFinished
+          scratch (maxRecordBytes - 1) `shouldBe` Left (CapacityBlocked CapacityScratchBytes maxRecordBytes (maxRecordBytes - 1))
+        [] → expectationFailure "the preparation took no steps"
 
     it "traces every lookup of a step, those of a unit that did not fit included" $ do
       let w = tunnel
@@ -1085,6 +1105,15 @@ spec = describe "DiscoveryClosure" $ do
       few ← measure 40
       many ← measure 160
       many `shouldSatisfy` (< 9 * few)
+
+  describe "a component of a history with no closure" $
+    it "has one class, answered without any lookup a closure needs" $ do
+      let w = tunnel
+          key = componentAt w (3, 2, 2)
+          none ∷ Fetch a
+          none = Unavailable (KeyTodo 0)
+          provider = (retainedProvider fresh) {fetchArea = const none, fetchNext = const none, fetchBound = \_ _ _ _ → none}
+      observedValue (queryComponentParts (worldEnv w) provider key) `shouldBe` Right [SrcNode key]
 
   describe "identities that no void holds" $ do
     it "are refused for a source component a closure divided and for a class later fills consume" $ do
@@ -1242,6 +1271,11 @@ spec = describe "DiscoveryClosure" $ do
       -- filling that level and cutting the tunnel keeps no name over the ineffective level
       let cut = put w [((4, 2, 2), rock), ((3, 2, 3), rock)] (forged upper)
       replayed cut `shouldBe` cut
+      -- the same name over one level more, which the cut does not reach: not one space
+      let taller = [(KeyLink named, RecRoot (Root 1 False)), (KeyRun (mustColumn 3 2) 2, RecRunWith 5 (RunValue (BodyMask (mask 7)) (Just named)))]
+      case closed w (forged taller) [((4, 2, 2), rock), ((3, 2, 3), rock)] of
+        Left (Corrupt (RetiredNode _)) → pure ()
+        other → expectationFailure (show other)
 
     it "leave removal within the smallest allowance after a closure, between two airs on chains" $ do
       let w = tunnel

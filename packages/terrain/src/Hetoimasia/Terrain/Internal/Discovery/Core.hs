@@ -2334,11 +2334,18 @@ queryComponentKnown env prov key = runQuery env prov $
 
 -- | The classes of a source component's surviving void: of every cell of the component whose
 -- current void shares positive volume with its source void. None when nothing survives. It walks
--- every grid box of the component, so it is bounded by the query's read limit.
+-- every grid box of the component, so it is bounded by the query's read limit. A history with no
+-- closure has one class for the component, which is answered by one root lookup.
 queryComponentParts ∷ Env → Provider → ComponentKey → Observed [Node]
-queryComponentParts env prov key = runQuery env prov $ do
-  parts ← survivingParts (const False) key
-  pure (Set.toAscList (Set.fromList (map partRoot parts)))
+queryComponentParts env prov key = runQuery env prov $
+  if providerRebuilt prov
+    then do
+      parts ← survivingParts (const False) key
+      pure (Set.toAscList (Set.fromList (map partRoot parts)))
+    else do
+      knownComponent key
+      (root, _) ← findRoot (SrcNode key)
+      pure [root]
 
 -- | One box of a component's surviving void: its lowest corner, its upper end on each axis, the
 -- root of its class and whether that is known.

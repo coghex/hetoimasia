@@ -356,9 +356,9 @@ module Hetoimasia.Terrain.Discovery
   , ClosureStep (..)
   , ClosureMissing (..)
   , ClosureUnfinished (..)
-  , closureHeader
-  , ClosureTaken (..)
-  , closureStart
+  , closureOpen
+  , ClosureTaken
+  , takenAfter
   , closureOutput
   , closureCandidate
   , beginClosure

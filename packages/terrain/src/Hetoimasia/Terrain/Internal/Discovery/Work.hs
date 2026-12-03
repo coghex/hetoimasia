@@ -207,7 +207,8 @@ workBytes ∷ WorkKey → WorkRecord → Int
 workBytes key record = entryOverheadBytes + workKeyBytes key + value
   where
     value = case record of
-      WorkState _ → 208
+      -- with its key and overhead, one 'maxRecordBytes': what a private read is charged
+      WorkState _ → 200
       WorkNumber _ → 8
       WorkMark → 8
       WorkMember _ → 32
