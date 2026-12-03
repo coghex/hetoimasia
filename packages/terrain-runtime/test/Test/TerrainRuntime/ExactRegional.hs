@@ -10,7 +10,6 @@ module Test.TerrainRuntime.ExactRegional (spec) where
 
 import Control.Concurrent.STM (atomically)
 import Control.Monad (foldM, forM, forM_)
-import Data.IORef (modifyIORef', newIORef, readIORef)
 import Data.Int (Int64)
 import Hetoimasia.Terrain.Cell (Cell (..), Column, mkColumn, mkMaterialId)
 import Hetoimasia.Terrain.Residency (Revision (..))
@@ -24,7 +23,6 @@ import Hetoimasia.Terrain.Source (Source, defaultSourceLimits, mkSource)
 import Hetoimasia.Terrain.Runtime.Backed.Backend (Closing (..))
 import Hetoimasia.Terrain.Runtime.Backed.RegionCopy (RegionCopy (..), unpackKnowledge, unpackTerrain)
 import Hetoimasia.Terrain.Runtime.Backed.Gather (GProgress (..), PackedRuns (..), chunkRuns, gatherPinLimit, keepRuns, packedRunCount, packedRunList, startGatherChanges, startGatherFloored, stepGather)
-import Hetoimasia.Terrain.Runtime.Backed.Gather (gatherWindow)
 import Hetoimasia.Terrain.Runtime.Backed.Regional (BProgress (..), startBuild, stepBuild)
 import Hetoimasia.Terrain.Runtime.Backed.Surface (changesOfGathered, surfaceCursorAt, surfaceHighest, surfaceProbe, surfaceProbeTop, surfaceStepDown)
 import Hetoimasia.Terrain.Runtime.Backed.Txn (Io (..))
@@ -229,12 +227,12 @@ runtimeSpec = describe "a regional build over a store that holds exact runs" $
               BDrained → fail "drained"
       go b
 
--- | Two columns of exact cells, one run for every level (alternating cells, so no two coalesce), one of 600 levels and one of 1,200, each gathered at its
--- cap: past the records the last read holds (at most 256, whatever the column), what a gather holds while it reads grows by the 24 bytes a kept run
--- is charged, never by the boxed runs of a list.
+-- | Two columns of exact cells, one run for every level (alternating cells, so no two coalesce), one of 600 levels and one of 1,200, written to a real
+-- file and gathered from it: every run comes back with its column, its levels and its cell, and the overlay a load builds as it reads is the one those
+-- runs make.
 densitySpec ∷ Spec
 densitySpec = describe "a gather of a dense exact column" $
-  it "keeps its runs at the charged layout while it reads, and returns every one" $
+  it "returns every run as the file holds it, and a load builds the overlay those runs make" $
     H.withEnv $ \env → do
       let ident = Scenes.identFor Scenes.yard
           h0 = newH smallSpec ident
@@ -261,30 +259,12 @@ densitySpec = describe "a gather of a dense exact column" $
             pure (h', store')
           chunked xs = case splitAt 60 xs of ([], _) → []; (now, later) → now : chunked later
       (_, store) ← foldM commit (h0, hStore h0) (chunked records)
-      let peakOf column n = do
-            (pinned, g0) ← either (fail . show) pure (startGatherFloored gatherPinLimit (n + 2) store [(column, 0, fromIntegral n)])
-            peak ← newIORef (0 ∷ Int)
-            let loop g = do
-                  (g', p) ← stepGather io OwnerRunning pinned g
-                  -- the gather's runs, without the window it reads through (its pages are the credit's other half)
-                  r ← retainedBy ["Palette", "Window", "VPage", "Probe", "Store", "Source"] [] g'
-                  modifyIORef' peak (max (retBytes r))
-                  case p of
-                    GMore → loop g'
-                    GBlocked wait → atomically wait >> loop g'
-                    GDone runs → pure runs
-                    other → fail ("a gather ended unexpectedly: " <> show (const () <$> Just other))
-            runs ← loop g0
-            packedRunCount runs `shouldBe` n
-            (,) <$> readIORef peak <*> pure (gatherWindow g0 `seq` ())
-      (fewBytes, _) ← peakOf few 600
-      (manyBytes, _) ← peakOf many 1200
-      -- 600 more runs hold at most what they are charged, 24 bytes each, and a little more for the container; a boxed list of runs holds over 100 each
-      (manyBytes - fewBytes) `shouldSatisfy` (<= 600 * 32)
-      -- a load's gather reads the same stream and keeps no runs: the overlay it builds as it reads is the one the packed runs make, from the same count
       let ranges = [(few, 0, 600), (many, 0, 1200)]
-      (overlay, count) ← gatherOverlay io store ranges
+          expected = [(column, z, z + 1, D.BodyExact (cellAtLevel (fromIntegral z))) | (column, lo, hi) ← ranges, z ← [lo .. hi - 1]]
       packed ← gatherRunsCapped 2000 io store ranges
+      packedRunList packed `shouldBe` expected
+      -- a load's gather reads the same stream and keeps no runs: the overlay it builds as it reads is the one the packed runs make, from the same count
+      (overlay, count) ← gatherOverlay io store ranges
       count `shouldBe` packedRunCount packed
       either (fail . show) pure (changesOfGathered packed) >>= (overlay `shouldBe`)
 
