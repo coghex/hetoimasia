@@ -882,7 +882,9 @@ each chain beneath it and no more members than its class has records, as union b
 size builds it. Replay refuses anything else (`ChainTooLong`, `OversizedClass`),
 and every join of an accepted history keeps the rule. A closure drops the links of
 the classes it replaces whatever their shape, and is refused if a surviving class
-breaks the rule, leaving the history as readable as it was.
+breaks the rule, or if a class it replaces names a void the rebuild does not reach
+(`RetiredNode`; such a class was not one space), leaving the history as readable as
+it was.
 
 Joining two classes writes a child pointer and rewrites the larger class's root;
 the new root is known when either was. Joining a known class to an unknown one
@@ -1033,13 +1035,13 @@ request to that entry. Every other answer is returned as it is
 allowance affords, until the candidate is complete in the private records.
 It is read from there with nothing but those records and the pinned header, so a
 preparation interrupted at any point continues or is read from them.
-`closureHeader header private` gives the next header from the control record, and
-`closureOutput header private taken`, from `closureStart`, gives the next write one
-lookup at a time with what has then been taken (`ClosureTaken`: the last key, the
-count and the digest), so a publisher holds one write and resumes from that value.
-It answers that none is left only when what was taken matches the control record,
-and `ClosureIncomplete` otherwise: a store switches to what it holds after that
-answer. `closureCandidate header private` reads the whole candidate, as applying one
+`closureOpen header private` gives the next header from the control record with a
+cursor (`ClosureTaken`) bound to that preparation, and `closureOutput header private
+taken` the next write one lookup at a time with the cursor advanced, so a publisher
+holds one write and resumes from that value. It answers that none is left only when
+the control record is still the one the cursor was opened on and what was taken is
+what it counts and digests, and `ClosureIncomplete` otherwise: a store switches to
+what it holds after that answer. `closureCandidate header private` reads the whole candidate, as applying one
 does, with the same check. None of these is a step's charge. `stageClosure`
 runs the whole preparation over records in memory.
 
@@ -1184,7 +1186,8 @@ the compiled component, sought in the member index, charges each face as it make
 it and ends before a face that would overflow a resource. A cursor is opaque, and
 one that is no position of the component asked about is refused (`BadCursor`); a
 key that names no component is `UnknownComponent`. The other two walk every grid box of
-the component, so the read limit bounds them.
+the component, so the read limit bounds them. In a history with no closure the
+component has one class, which `queryComponentParts` finds by one root lookup.
 `queryCellClass` gives the class of the void one tile holds.
 
 ### Regions
