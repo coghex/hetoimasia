@@ -37,6 +37,10 @@ import Hetoimasia.LuaEngine.Facade.Types
   , terrainColumnValueSchema
   , terrainRemoveRequestType
   , terrainNarrowRequestType
+  , terrainReplaceRequestType
+  , terrainReplaceValueSchema
+  , terrainIncarnationRequestType
+  , terrainIncarnationValueSchema
   , terrainRemoveValueSchema
   , terrainStatusRequestType
   , terrainStatusValueSchema
@@ -84,9 +88,9 @@ requestBindings facade =
     <> maybe [] (const graphicsOperations) (fcGraphics facade)
     <> maybe [] (const terrainOperations) (fcTerrain facade)
   where
-    -- The terrain results are ten kinds, each with its own handle type and value, so that @api.request@ dispatches by the kind
-    -- of the handle (TRA-5, TRA-23): an arena lease (open and attach), a cell, a column, a surface, a removal, a narrowing, a status, a growth,
-    -- a retry and a regional read. A facade with no terrain has no such operation and no such handle.
+    -- The terrain results are twelve kinds, each with its own handle type and value, so that @api.request@ dispatches by the kind
+    -- of the handle (TRA-5, TRA-23): an arena lease (open and attach), a cell, a column, a surface, a removal, a narrowing, a replacement, an incarnation,
+    -- a status, a growth, a retry and a regional read. A facade with no terrain has no such operation and no such handle.
     terrainOperations =
       operations facade "terrain_arena" terrainArenaRequestType terrainArenaValueSchema
         <> operations facade "terrain_cell" terrainCellRequestType terrainCellValueSchema
@@ -94,6 +98,8 @@ requestBindings facade =
         <> operations facade "terrain_surface" terrainSurfaceRequestType terrainSurfaceValueSchema
         <> operations facade "terrain_remove" terrainRemoveRequestType terrainRemoveValueSchema
         <> operations facade "terrain_narrow" terrainNarrowRequestType terrainRemoveValueSchema
+        <> operations facade "terrain_replace" terrainReplaceRequestType terrainReplaceValueSchema
+        <> operations facade "terrain_incarnation" terrainIncarnationRequestType terrainIncarnationValueSchema
         <> operations facade "terrain_status" terrainStatusRequestType terrainStatusValueSchema
         <> operations facade "terrain_grow" terrainGrowRequestType terrainGrowValueSchema
         <> operations facade "terrain_retry" terrainRetryRequestType terrainRetryValueSchema

@@ -71,6 +71,8 @@ module Hetoimasia.LuaEngine.Facade.Types
   , TerrainPatchValue (..)
   , TerrainShape (..)
   , TerrainExpected (..)
+  , TerrainReplacement (..)
+  , TerrainChange (..)
   , terrainArenaType
   , terrainPickType
   , terrainArenaRequestType
@@ -79,6 +81,8 @@ module Hetoimasia.LuaEngine.Facade.Types
   , terrainSurfaceRequestType
   , terrainRemoveRequestType
   , terrainNarrowRequestType
+  , terrainReplaceRequestType
+  , terrainIncarnationRequestType
   , terrainStatusRequestType
   , terrainGrowRequestType
   , terrainRetryRequestType
@@ -88,6 +92,8 @@ module Hetoimasia.LuaEngine.Facade.Types
   , terrainColumnValueSchema
   , terrainSurfaceValueSchema
   , terrainRemoveValueSchema
+  , terrainReplaceValueSchema
+  , terrainIncarnationValueSchema
   , terrainStatusValueSchema
   , terrainGrowValueSchema
   , terrainRetryValueSchema
@@ -503,6 +509,11 @@ terrainRemoveRequestType = "terrain_remove_request"
 terrainNarrowRequestType ∷ Text
 terrainNarrowRequestType = "terrain_narrow_request"
 
+-- | The request handle types of a replacement (@api.terrain.replace@) and of the arena's incarnation (@api.terrain.incarnation@).
+terrainReplaceRequestType, terrainIncarnationRequestType ∷ Text
+terrainReplaceRequestType = "terrain_replace_request"
+terrainIncarnationRequestType = "terrain_incarnation_request"
+
 -- | The request handle types of the storage calls (TRA-23): @api.terrain.status@, @grow_storage@ and @retry_storage@.
 terrainStatusRequestType, terrainGrowRequestType, terrainRetryRequestType ∷ Text
 terrainStatusRequestType = "terrain_status_request"
@@ -543,6 +554,16 @@ terrainSurfaceValueSchema = SRecord [("revision", SInteger), ("occupied", SBoole
 -- | A removal: whether anything changed and the committed content revision. @{changed = BOOLEAN, revision = INTEGER}@.
 terrainRemoveValueSchema ∷ Schema
 terrainRemoveValueSchema = SRecord [("changed", SBoolean), ("revision", SInteger)]
+
+-- | A replacement's receipt: the operation, the arena's incarnation, the content revision the operation committed and whether it
+-- changed terrain. A replay is the original receipt. @{operation = INTEGER, incarnation = INTEGER, revision = INTEGER,
+-- changed = BOOLEAN}@.
+terrainReplaceValueSchema ∷ Schema
+terrainReplaceValueSchema = SRecord [("operation", SInteger), ("incarnation", SInteger), ("revision", SInteger), ("changed", SBoolean)]
+
+-- | The incarnation of the arena a lease names: @{incarnation = INTEGER}@. It never changes for a lease.
+terrainIncarnationValueSchema ∷ Schema
+terrainIncarnationValueSchema = SRecord [("incarnation", SInteger)]
 
 -- | What a status is (@api.terrain.status@): one coherent snapshot of the arena's storage and discovery. @storage.state@ is
 -- @"ready"@ or @"paused"@, and @storage.reason@ is present exactly while it is paused: the code of its most severe recorded
@@ -696,6 +717,21 @@ data TerrainShape
 data TerrainExpected = TerrainExpected !Text !TerrainShape
   deriving (Eq, Show)
 
+-- | A replacement as the facade decoded it: an operation identity of at least 1, the observation it was made under (the arena's
+-- incarnation and content revision, both at least 0), and one or two changes at distinct cells. The observation is 'Nothing'
+-- exactly when the call carries a pick authority, which then supplies it.
+data TerrainReplacement = TerrainReplacement
+  { trOperation ∷ !Int64
+  , trObserved ∷ !(Maybe (Int64, Int64))
+  , trChanges ∷ ![TerrainChange]
+  }
+  deriving (Eq, Show)
+
+-- | One entry of a replacement: the cell, what the caller observed there and what it asks for, each air or a solid of either shape
+-- family. Side @0@ and corner mask @15@ stay different values. What a material or a corner mask may be is the service's to say.
+data TerrainChange = TerrainChange !TerrainCell !TerrainPatchValue !TerrainPatchValue
+  deriving (Eq, Show)
+
 -- | A bounded per-column override of the base.
 data TerrainPatch = TerrainPatch
   { tpX ∷ !Int64
@@ -706,7 +742,8 @@ data TerrainPatch = TerrainPatch
   }
   deriving (Eq, Show)
 
--- | What a patch overrides with: air, or a material and its shape selection.
+-- | What a patch overrides with, and what an entry of a replacement observes and asks for: air, or a material and its shape
+-- selection.
 data TerrainPatchValue
   = PatchAir
   | PatchSolid !Text !TerrainShape
@@ -791,6 +828,20 @@ data TerrainServices = TerrainServices
   -- has checked) and the optional pick authority's key: whether the narrowing is refused for good, as removal's check is, and also for
   -- an observed material that cannot be a terrain material identifier.
   , tsNarrowStart ∷ Text → Word64 → TerrainCell → TerrainExpected → Int64 → Maybe Word64 → RequestContext → IO TerrainStart
+  , tsReplaceCheck ∷ Text → Word64 → TerrainReplacement → Maybe Word64 → ArgumentCheck
+  -- ^ Instance, arena handle key, the replacement, the optional pick authority's key: whether the replacement is refused for good, as
+  -- removal's check is, and also for a material that cannot be a terrain material identifier and for an operation identity above the
+  -- VM's integer ceiling, which no answer could hand back.
+  , tsReplaceStart ∷ Text → Word64 → TerrainReplacement → Maybe Word64 → RequestContext → IO TerrainStart
+  , tsIncarnationCheck ∷ Text → Word64 → ArgumentCheck
+  -- ^ Instance, arena handle key: whether the call is refused, as a status check is.
+  , tsIncarnationStart ∷ Text → Word64 → RequestContext → IO TerrainStart
+  , tsAcknowledgeCheck ∷ Text → Word64 → IO (Maybe Text)
+  -- ^ Instance, arena handle key: whether an acknowledgment through this handle is refused (another instance's, of another kind,
+  -- forged, the caller's own released lease, or a closed service).
+  , tsAcknowledge ∷ Word64 → Word64 → IO (Either Text Text)
+  -- ^ Arena handle key, operation identity: free the operation's receipt, now, in one non-waiting transaction. The answer is
+  -- @acknowledged@, @not_retained@, @not_settled@ or @arena_closed@, or the text of an ordinary error. No request exists.
   , tsStatusCheck ∷ Text → Word64 → ArgumentCheck
   -- ^ Instance, arena handle key: whether the status is refused (the handle is not one of the caller's own live leases, creator or
   -- attachment). Nothing is reserved.

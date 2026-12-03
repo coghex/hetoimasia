@@ -367,6 +367,7 @@ test-suite terrain-runtime-full-depth-tests
         Test.TerrainRuntime.Fixtures
         Test.TerrainRuntime.Heap
         Test.TerrainRuntime.Regional
+        Test.TerrainRuntime.Usage
         Test.TerrainRuntime.Storage.Harness
         Test.TerrainRuntime.Store.Bounds
         Test.TerrainRuntime.Store.Cycles

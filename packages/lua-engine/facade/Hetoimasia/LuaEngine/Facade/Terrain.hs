@@ -1,7 +1,7 @@
 {-# LANGUAGE OverloadedStrings #-}
 
--- | @api.terrain.open@, @attach@, @cell@, @column@, @surface@, @remove@, @narrow@, @status@, @grow_storage@, @retry_storage@, @region@
--- and @release@: the terrain calls of the M1 facade (TRA-5, TRA-23), bound over the terrain operations a composition injects
+-- | @api.terrain.open@, @attach@, @cell@, @column@, @surface@, @remove@, @narrow@, @replace@, @incarnation@, @acknowledge@, @status@,
+-- @grow_storage@, @retry_storage@, @region@ and @release@: the terrain calls of the M1 facade (TRA-5, TRA-23), bound over the terrain operations a composition injects
 -- ('TerrainServices').
 --
 -- = What this module decides, and what it leaves to the service
@@ -24,7 +24,9 @@
 -- @[-2^62, 2^62 - 1]@, a lower interval endpoint outside it, an upper endpoint above @2^62@, a shape or a corner mask outside @0..15@,
 -- a layer or patch value that supplies both a @shape@ and a @corner_mask@ or neither, a narrowing's observed solid that does the same or
 -- whose @shape@ is not @0@ or whose @corner_mask@ is not @1..15@, a narrowing's target mask outside @0..15@, equal to the observed corners
--- or setting a corner they do not (side @0@ counts as all four), a @corner_mask@ without a @material@, an air patch
+-- or setting a corner they do not (side @0@ counts as all four), a replacement whose operation identity is below @1@, whose
+-- incarnation or revision is negative or is missing without a pick or present with one, or whose entries are not one or two at
+-- distinct cells, an acknowledged operation identity below @1@, a @corner_mask@ without a @material@, an air patch
 -- value that carries a @material@, @shape@ or @corner_mask@, an open's
 -- options that are not @nil@ or a record of at most @storage_bytes@, an allowance (@storage_bytes@, @grow_storage@'s @new_bytes@)
 -- below 64 MiB or not a whole number of MiB, and a copy over the bounds of 'argumentLimits'. What is left to the terrain validator, and is the expected @definition@ failure when it
@@ -47,6 +49,7 @@ module Hetoimasia.LuaEngine.Facade.Terrain
 import qualified Data.ByteString as ByteString
 import Data.Bits (complement, (.&.))
 import Data.Int (Int64)
+import Data.Maybe (isJust)
 import Data.Text (Text)
 import qualified Data.Text as Text
 import qualified Data.Text.Encoding as Text
@@ -81,6 +84,8 @@ terrainHandleTypes facade =
       , terrainSurfaceRequestType
       , terrainRemoveRequestType
       , terrainNarrowRequestType
+      , terrainReplaceRequestType
+      , terrainIncarnationRequestType
       , terrainStatusRequestType
       , terrainGrowRequestType
       , terrainRetryRequestType
@@ -120,6 +125,18 @@ definitionSchema =
         , ("z_max", SInteger)
         , ("value", SRecord [("air", SOptional SBoolean), ("material", SOptional SText), ("shape", SOptional SInteger), ("corner_mask", SOptional SInteger)])
         ]
+
+-- | A replacement: the operation identity, the observed incarnation and revision (left out with a pick) and the entries.
+replaceSchema ∷ Schema
+replaceSchema =
+  SRecord
+    [ ("operation", SInteger)
+    , ("incarnation", SOptional SInteger)
+    , ("revision", SOptional SInteger)
+    , ("cells", SList (SRecord [("x", SInteger), ("y", SInteger), ("z", SInteger), ("observed", valueSchema), ("final", valueSchema)]))
+    ]
+  where
+    valueSchema = SRecord [("air", SOptional SBoolean), ("material", SOptional SText), ("shape", SOptional SInteger), ("corner_mask", SOptional SInteger)]
 
 cellSchema, columnSchema, surfaceSchema, regionSchema ∷ Schema
 regionSchema = SRecord [("x", SInteger), ("y", SInteger), ("z", SInteger)]
@@ -267,21 +284,63 @@ decodeDefinition = \case
         value ← requiredField "value" fields >>= decodePatchValue
         Right (TerrainPatch x y lo hi value)
       _ → Left "a patch must be a table"
-    -- A value is air (@{air = true}@) or a solid (@{material = TEXT, shape = INTEGER}@ or @{material = TEXT, corner_mask = INTEGER}@):
-    -- never both, never neither, a solid names exactly one family, and @air = false@ with no material is neither.
-    decodePatchValue = \case
-      VRecord fields →
-        let shape = optionalField "shape" fields
-            corner = optionalField "corner_mask" fields
-         in case (optionalField "air" fields, optionalField "material" fields) of
-              (Just (VBoolean True), Nothing)
-                | shape == Nothing && corner == Nothing → Right PatchAir
-              (Just (VBoolean True), _) → Left "a patch value that is air carries no material, shape or corner_mask"
-              (air, Just material)
-                | air == Nothing || air == Just (VBoolean False) → PatchSolid <$> materialId "a patch's material" material <*> solidShape "a patch value" shape corner
-                | otherwise → Left "a patch value is air or a material with a shape"
-              _ → Left "a patch value is {air = true}, {material = TEXT, shape = INTEGER} or {material = TEXT, corner_mask = INTEGER}"
-      _ → Left "a patch value must be a table"
+    decodePatchValue = decodeValue "a patch value" "a patch's material"
+
+-- | A value is air (@{air = true}@) or a solid (@{material = TEXT, shape = INTEGER}@ or @{material = TEXT, corner_mask = INTEGER}@):
+-- never both, never neither, a solid names exactly one family, and @air = false@ with no material is neither. The record and its
+-- material are named for the message.
+decodeValue ∷ Text → Text → Value → Either Text TerrainPatchValue
+decodeValue what materialName = \case
+  VRecord fields →
+    let shape = optionalField "shape" fields
+        corner = optionalField "corner_mask" fields
+     in case (optionalField "air" fields, optionalField "material" fields) of
+          (Just (VBoolean True), Nothing)
+            | shape == Nothing && corner == Nothing → Right PatchAir
+          (Just (VBoolean True), _) → Left (what <> " that is air carries no material, shape or corner_mask")
+          (air, Just material)
+            | air == Nothing || air == Just (VBoolean False) → PatchSolid <$> materialId materialName material <*> solidShape what shape corner
+            | otherwise → Left (what <> " is air or a material with a shape")
+          _ → Left (what <> " is {air = true}, {material = TEXT, shape = INTEGER} or {material = TEXT, corner_mask = INTEGER}")
+  _ → Left (what <> " must be a table")
+
+-- | An operation identity: a Lua integer of at least 1, which is the whole of the native range.
+operationId ∷ Value → Either Text Int64
+operationId value = do
+  found ← integer "the operation identity" value
+  if found < 1 then Left "the operation identity must be at least 1" else Right found
+
+-- | A replacement and whether it carries a pick. The observation is the record's @incarnation@ and @revision@, or the pick's, never
+-- both and never neither.
+decodeReplacement ∷ Bool → Value → Either Text TerrainReplacement
+decodeReplacement picked = \case
+  VRecord fields → do
+    operation ← requiredField "operation" fields >>= operationId
+    observed ← case (picked, optionalField "incarnation" fields, optionalField "revision" fields) of
+      (True, Nothing, Nothing) → Right Nothing
+      (True, _, _) → Left "a replacement with a pick takes its incarnation and revision from the pick: leave both out"
+      (False, Just incarnation, Just revision) → Just <$> ((,) <$> counter "incarnation" incarnation <*> counter "revision" revision)
+      (False, _, _) → Left "a replacement needs the observed incarnation and revision, or a pick"
+    entries ← requiredField "cells" fields >>= \case
+      VList found@[_] → traverse decodeChange found
+      VList found@[_, _] → traverse decodeChange found
+      VList _ → Left "a replacement has one or two cells"
+      _ → Left "cells must be a list"
+    case entries of
+      [TerrainChange a _ _, TerrainChange b _ _] | a == b → Left "a replacement names one cell twice"
+      _ → Right (TerrainReplacement operation observed entries)
+  _ → Left "a replacement must be a table"
+  where
+    counter name value = do
+      found ← integer name value
+      if found < 0 then Left (name <> " must not be negative") else Right found
+    decodeChange = \case
+      VRecord fields → do
+        cell ← decodeCell (VRecord fields)
+        observed ← requiredField "observed" fields >>= decodeValue "an observed cell" "an observed material"
+        final ← requiredField "final" fields >>= decodeValue "a final cell" "a final material"
+        Right (TerrainChange cell observed final)
+      _ → Left "an entry of cells must be a table with x, y, z, observed and final"
 
 -- | A cell: three checked coordinates.
 decodeCell ∷ Value → Either Text TerrainCell
@@ -390,6 +449,14 @@ terrainBindings facade services =
       asynchronousNativeRequestIn "terrain_retry_storage" [arena] (m1StartSchemas terrainRetryRequestType) retryAct
   , withArgumentCheck regionCheck $
       asynchronousNativeRequestIn "terrain_region" [arena, regionSchema] (m1StartSchemas terrainRegionRequestType) regionAct
+  , withArgumentLimits argumentLimits . withArgumentCheck replaceCheck $
+      asynchronousNativeRequestIn "terrain_replace" [arena, replaceSchema, SOptional (SCapability terrainPickType)] (m1StartSchemas terrainReplaceRequestType) replaceAct
+  , withArgumentCheck incarnationCheck $
+      asynchronousNativeRequestIn "terrain_incarnation" [arena] (m1StartSchemas terrainIncarnationRequestType) incarnationAct
+  , -- An acknowledgment is no request: one non-waiting transaction answered at once, so nothing can cancel it half done and it takes
+    -- no place of any request bank.
+    withArgumentCheck acknowledgeCheck $
+      asynchronousNativeRequestIn "terrain_acknowledge" [arena, SInteger] [SText] acknowledgeAct
   , -- A release is allowed wherever an instance's finite hook runs, shutdown and after a quit included, so the session's
     -- admission is deliberately not read. It never waits and it is never a module's top-level service.
     withPrecondition instanceOnly $
@@ -521,6 +588,38 @@ terrainBindings facade services =
       _ → Left "an arena, a cell, the observed solid, a target mask and an optional pick are required"
     narrowCheck = checked "a terrain narrowing" narrowTarget $ \caller (key, cell, observed, wanted, pick) → tsNarrowCheck services (identityOf caller) key cell observed wanted pick
     narrowAct = starting "a terrain narrowing" terrainNarrowRequestType narrowTarget $ \caller (key, cell, observed, wanted, pick) → tsNarrowStart services (identityOf caller) key cell observed wanted pick
+
+    -- replace ---------------------------------------------------------------------------------------------
+    replaceTarget = \case
+      [VCapability handle, record, pick] → do
+        authority ← case pick of
+          VNil → Right Nothing
+          VCapability token → Right (Just (capabilityKey token))
+          _ → Left "the pick must be a pick authority"
+        replacement ← decodeReplacement (isJust authority) record
+        Right (capabilityKey handle, replacement, authority)
+      _ → Left "an arena, a replacement and an optional pick are required"
+    replaceCheck = checked "a terrain replacement" replaceTarget $ \caller (key, replacement, pick) → tsReplaceCheck services (identityOf caller) key replacement pick
+    replaceAct = starting "a terrain replacement" terrainReplaceRequestType replaceTarget $ \caller (key, replacement, pick) → tsReplaceStart services (identityOf caller) key replacement pick
+
+    -- incarnation and acknowledge ----------------------------------------------------------------------------
+    incarnationCheck = checked "a terrain incarnation read" arenaTarget $ \caller key → tsIncarnationCheck services (identityOf caller) key
+    incarnationAct = starting "a terrain incarnation read" terrainIncarnationRequestType arenaTarget $ \caller key → tsIncarnationStart services (identityOf caller) key
+
+    acknowledgeTarget = \case
+      [VCapability handle, operation] → (,) (capabilityKey handle) <$> operationId operation
+      _ → Left "an arena and an operation identity are required"
+    acknowledgeCheck = checked "a terrain acknowledgment" acknowledgeTarget $ \caller (key, _) _ _ → fmap (clipText 200) <$> tsAcknowledgeCheck services (identityOf caller) key
+    acknowledgeAct context values = do
+      calling ← callingIn facade context
+      case requireInstance calling of
+        Left why → failEngine facade ("a terrain acknowledgment was made with no instance running: " <> why)
+        Right _ → case acknowledgeTarget values of
+          Left why → failEngine facade ("a terrain acknowledgment was valid at its check and is not at its action: " <> why)
+          Right (key, operation) →
+            tsAcknowledge services key (fromIntegral operation) >>= \case
+              Left why → refuseOrdinarily (clipText 200 why)
+              Right answer → pure [VText answer]
 
     -- status, grow_storage and retry_storage ------------------------------------------------------------------
     arenaTarget = \case

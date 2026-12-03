@@ -416,6 +416,45 @@ spec = describe "A conditional replacement through the live arena" $ do
       cancel svc request >>= (`shouldBe` CancelWon)
       settleChecks svc
 
+  it "answers the read-only query with the refusal admission then gives, and with nothing for what admission takes or settles" $ do
+    let gravel = Solid (either (error . show) id (mkMaterialId "gravel")) (either (error . show) id (mkShapeId 0))
+        -- the query first: it holds no slot, and admission then answers as it said
+        asked svc lease n request = do
+          held ← atomically (inspectReceiptsSTM svc lease)
+          answered ← atomically (replacementRefusalSTM svc lease (op n) request)
+          atomically (inspectReceiptsSTM svc lease) >>= (`shouldBe` held)
+          replaceAt svc lease (op n) request >>= \case
+            Left refused → answered `shouldBe` Just refused
+            Right accepted → do
+              answered `shouldBe` Nothing
+              void (await svc accepted)
+          pure answered
+        invalid svc lease n request =
+          asked svc lease n request >>= \case
+            Just (RefusedInvalid _) → pure ()
+            other → expectationFailure (show (n, requestEntries request, other))
+        taken svc lease n request = asked svc lease n request >>= (`shouldBe` Nothing)
+    withService defaultConfig $ \svc → do
+      (_, lease) ← openMain svc "main"
+      taken svc lease 1 (asking 0 [(source, soil, soil)])
+      -- the held identity is classified before the request's own validity
+      taken svc lease 1 (asking 0 [(source, soil, gravel)])
+      taken svc lease 1 (asking 0 [(source, soil, soil)])
+      invalid svc lease 2 (asking 0 [(source, soil, gravel)])
+      taken svc lease 3 (asking 9 intoYard)
+      taken svc lease 4 (asking 0 intoYard)
+      settleChecks svc
+    withService (configWith (\limits → limits {specExtentX = 1, specExtentY = 1, specExtentZ = 1})) $ \svc → do
+      (_, lease) ← openMain svc "main"
+      let inside = (0, 0, 0)
+      full ← cellNow svc lease inside
+      taken svc lease 1 (asking 0 [(inside, full, full)])
+      taken svc lease 1 (asking 0 [(yard, Air, Air)])
+      invalid svc lease 2 (asking 0 [(yard, Air, Air)])
+      -- the comparison settles before the extent is looked at
+      taken svc lease 3 (asking 9 [(yard, Air, Air)])
+      settleChecks svc
+
   it "admits, commits and replays a pair that can only leave the content as it is when no further revision is left" $
     withService defaultConfig {configFirstRevision = maxBound - 1} $ \svc → do
       (_, lease) ← openMain svc "main"
