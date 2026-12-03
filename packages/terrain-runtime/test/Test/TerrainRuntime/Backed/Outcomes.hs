@@ -243,9 +243,12 @@ spec = describe "table (B): every outcome of the storage backend and the store p
     -- except a revision, the version or #661's authority reaching its last value: exhaustion, never a wrap
     map (expectOf . classifyPlanRefusal . P.Invalid) [P.RevisionArithmetic, P.VersionArithmetic, P.DiscoveryRefusal D.AuthorityOverflow]
       `shouldBe` replicate 3 EExhausted
-    -- a discovery limit the change does not fit is capacity, never a defect
+    -- a limit on what the arena holds is capacity, never a defect
     map (expectOf . classifyPlanRefusal . P.Invalid . P.DiscoveryRefusal) [D.CapacityBlocked D.CapacityObligations 2 1, D.CapacityBlocked D.CapacityRetainedBytes 2 1]
       `shouldBe` replicate 2 ECapacity
+    -- a budget of one operation is not: a valid edit always fits it
+    map (expectOf . classifyPlanRefusal . P.Invalid . P.DiscoveryRefusal . (\c → D.CapacityBlocked c 2 1)) [D.CapacityReads, D.CapacityWrites, D.CapacityDeltaBytes, D.CapacityScratchBytes]
+      `shouldBe` replicate 4 EDefect
   it "decides every refusal to admit a planned transaction" $
     mapM_
       (\(label, refusal, expected) → (label, expectOf (classifyAdmitRefusal refusal)) `shouldBe` (label, expected))
