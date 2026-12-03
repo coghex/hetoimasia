@@ -218,27 +218,27 @@ spec = describe "The backed terrain service" $ do
     withService (config need) (\_ → pure ())
 
   -- A column query keeps at most what its levels can hold (a run for each level: runs of different values alternate), and a surface's window one run
-  -- more, the nearest run below it, inside the reader's pin credit (112 pages of 4,288 bytes, 480,256). Two things must fit it. WHILE IT READS, what it keeps
-  -- (the 24 bytes of each run, the 48 of a column, 48 for each chunk of at most 64 runs and one more for the column, and the step in flight, 40,960) must
-  -- leave the 43 pages one read step needs (two landings, each the path to a leaf, at most 8 pages, and the extreme paths of the neighbouring subtrees
-  -- either side, at most 7 each; the root is shared). THROUGH ITS DELIVERY, which holds the credit, the packed runs and the overlay built from them (24 bytes
-  -- a run and 48 a column in each, and the run a fold decodes beside them, 128) must fit the whole credit. The default 8,192 levels meet both with room.
+  -- more, the nearest run below it, inside the reader's pin credit (112 pages of 4,288 bytes, 480,256). Each kind must fit what it holds. A SURFACE WHILE IT
+  -- READS keeps the most (the 24 bytes of each of its levels + 1 runs, the 48 of a column, 48 for each chunk of at most 64 runs and one more for the column,
+  -- and the step in flight, 57,344), which must leave the 43 pages one read step needs (two landings, each the path to a leaf, at most 8 pages, and the
+  -- extreme paths of the neighbouring subtrees either side, at most 7 each; the root is shared). A COLUMN THROUGH ITS DELIVERY, which holds the credit, holds
+  -- the packed runs of its levels and the overlay built from them (24 bytes a run and 48 a column in each, and the run a fold decodes). A surface's delivery
+  -- builds no overlay, so it holds less than its read. The default 8,192 levels meet both with room.
   it "refuses at construction query limits under which a read keeps more than its pin credit holds, while it reads beside one read step's pages or through its delivery, and accepts the largest that fits both" $ do
     let config n = defaultConfig {configQueryLimits = defaultQueryLimits {limitRangeLevels = n}}
         credit = fromIntegral A.readerPinnedCacheBytes ∷ Integer
-        keptBy n = (n + 1) * 24 + 48 + gatheredOverheadBytes (n + 1) 1 ∷ Integer
-        deliveredBy n = (n + 1) * 24 + 48 + gatheredOverheadBytes (n + 1) 1 - gatheredStepBytes + (n + 1) * 24 + 48 + gatheredFoldBytes ∷ Integer
+        keptBy runs = runs * 24 + 48 + gatheredOverheadBytes runs 1 ∷ Integer
+        surfaceReads levels = keptBy (levels + 1)
+        columnDelivers levels = keptBy levels - gatheredStepBytes + levels * 24 + 48 + gatheredFoldBytes ∷ Integer
         allowed = credit - 43 * 4288
-        fits n = keptBy n <= allowed && deliveredBy n <= credit
-        pagesLeft n = (credit - keptBy (toInteger n)) `div` 4288
+        fits n = surfaceReads n <= allowed && columnDelivers n <= credit
         largest = last (takeWhile fits [8192 ..]) ∷ Integer
     try (withService (config (fromInteger largest + 1)) (\_ → pure ())) >>= \case
-      -- the first limit past the largest is refused for what it holds through its delivery, which binds before the pages of a read step do
-      Left (ConfigQueryKeep held limit) → (toInteger held, toInteger limit) `shouldBe` (deliveredBy (largest + 1), credit)
+      -- the first limit past the largest is refused for the pages a surface's read step would lose, which bind before a column's delivery does
+      Left (ConfigQueryKeep held limit) → (toInteger held, toInteger limit) `shouldBe` (surfaceReads (largest + 1), allowed)
       other → expectationFailure ("expected the query limits refused, got " <> either show (const "acceptance") other)
     withService (config (fromInteger largest)) (\_ → pure ())
-    -- the accepted limit leaves the one read step its 43 pages; the delivery binds first
-    (pagesLeft largest >= 43, deliveredBy (largest + 1) > credit, keptBy (largest + 1) <= allowed) `shouldBe` (True, True, True)
+    (surfaceReads (largest + 1) > allowed, columnDelivers largest <= credit) `shouldBe` (True, True)
     -- the public default is accepted whole, and its widest read still returns a complete answer
     withService defaultConfig (\_ → pure ())
     -- a range limit whose byte figure wraps a fixed-width product, and the largest representable one, are refused by their true size

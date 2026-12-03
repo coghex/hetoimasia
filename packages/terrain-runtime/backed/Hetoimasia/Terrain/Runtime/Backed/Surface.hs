@@ -36,7 +36,8 @@ surfaceProbe = (2 ^ (62 ∷ Int) - 1, 2 ^ (62 ∷ Int))
 surfaceProbeTop ∷ Source → Column → PackedRuns → Maybe Int64
 surfaceProbeTop source column runs = case [axisValue (Q.occupiedLevel top) + 1 | Just top ← [Q.highestOccupied source emptyChanges column]] <> [hi | (_, _, hi, _) ← packedRunList runs] of
   [] → Nothing
-  levels → Just (maximum levels)
+  -- the level is evaluated: a window kept for the next read holds none of this read's runs
+  levels → let !top = maximum levels in Just top
 
 -- | Where a surface read goes on after a window with floor @lo@ whose highest occupied level ('surfaceHighest') is @found@, not in it: the level the next window ends at, or 'Nothing' when nothing below can be occupied. It steps over a gap no run covers
 -- to the next level that can be occupied: the source's highest occupied cell below the window, or the end of the nearest run below it (which
@@ -48,7 +49,7 @@ surfaceStepDown found lo runs = case found of
   Just level | level >= lo → Nothing
   _ → case [level + 1 | Just level ← [found]] <> below of
     [] → Nothing
-    levels → Just (min lo (maximum levels))
+    levels → let !top = min lo (maximum levels) in Just top
   where
     -- the run with the greatest start at or below the floor: the nearest below the window, or the one that reaches into it
     below = case [(rlo, rhi) | (_, rlo, rhi, _) ← packedRunList runs, rlo <= lo] of
@@ -61,7 +62,10 @@ surfaceStepDown found lo runs = case found of
 -- are one column's, ascending, and one that only names a void changes no cell.
 surfaceHighest ∷ Source → Column → Maybe Int64 → PackedRuns → Maybe Q.Occupied
 surfaceHighest source column ceiling' packed =
-  Q.highestOccupiedOf source column ceiling' [(lo, hi, run) | (_, lo, hi, body) ← packedRunList packed, Just run ← [bodyRetained body]]
+  Q.highestOccupiedOf source column ceiling' [(range lo hi, run) | (_, lo, hi, body) ← packedRunList packed, Just run ← [bodyRetained body]]
+  where
+    -- a gathered run's ends were checked when the store read it
+    range lo hi = either (error . show) id (mkZRange (toInteger lo) (toInteger hi))
 
 -- | The window a surface read goes on with, from the one its predecessor made and the content revision that predecessor was read at: the window
 -- is read now only at that same revision. At another (a version committed between two windows, which can place a solid above the saved

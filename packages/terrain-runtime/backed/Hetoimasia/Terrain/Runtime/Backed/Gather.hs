@@ -105,7 +105,7 @@ import Hetoimasia.Terrain.Runtime.Store.Internal.Model
   , Store
   , acquireReader
   , maxRangeRecords
-  , readerRange
+  , readerRangeFold
   , readerVersion
   , readerWindow
   , releaseReader
@@ -287,6 +287,30 @@ gatherInFlight = maybe False (const True) . gFetch
 gatherVersion ∷ Gather → Word64
 gatherVersion = gVersion
 
+-- | What a step's fold over its records holds between two records. Every field is strict, so a record is not held once it has passed.
+data Stepped = Stepped
+  { stSeen ∷ !Int
+  -- ^ Records read.
+  , stPhase ∷ !Phase
+  , stEnded ∷ !Bool
+  -- ^ A record after the column, or a run past its range, has passed.
+  , stGroup ∷ ![(Int64, Int64, RunBody)]
+  -- ^ Runs to keep that are not packed yet, newest first, at most 'chunkRuns'.
+  , stGroupSize ∷ !Int
+  , stRuns ∷ ![(Column, [ShortByteString])]
+  , stChanges ∷ !(Maybe Changes)
+  , stKept ∷ !Int
+  -- ^ Runs this step kept.
+  , stRanged ∷ !Bool
+  -- ^ A run of the column has passed.
+  , stUnpacked ∷ !Bool
+  -- ^ A run had no packed form.
+  , stLast ∷ !(Maybe RecordKey)
+  }
+
+-- | Where a step's read is against its column: before its records, among them, or past them.
+data Phase = Before | Within | After
+
 -- | Take ONE step: take a finished read's outcome, or make one ranged read of the store (which may ask for
 -- one page). The owner calls it masked. A step is bounded by one ranged read: at most 'maxRangeRecords'
 -- records through a window of at most the gather's pinned pages.
@@ -314,41 +338,24 @@ stepGather io closing store g = case gFetch g of
           -- floor (a run that began below it may reach into it), up to the first run that starts at or past
           -- its top; only the runs that meet the range are kept
           let start = maybe (RangeFloor (KeyRun column from)) id (gStart g)
-           in case readerRange store (gToken g) (gWindow g) TreeRuns start (gLimit g) of
-                Read records →
-                  let ours = \case (KeyRun col _, _) → col == column; _ → False
-                      -- the floor may land on an earlier column's last run: it is passed over. ONLY keys
-                      -- below the column are (the tree orders keys by their bytes, the column's first):
-                      -- the first key of a later column ends the column, read or not
-                      below = \case (KeyRun col _, _) → columnKey col < columnKey column; _ → False
-                      fromOurs = dropWhile below records
-                      column' = [(col, lo, hi, body) | (KeyRun col lo, rec) ← takeWhile ours fromOurs, Just (hi, RunValue body _) ← [recordRun rec]]
-                      -- the nearest run below the range, when the gather is floored and this is the column's first read
-                      nearest = [run | gFloored g, Nothing ← [gStart g], run@(_, lo, hi, _) ← take 1 column', lo <= from, hi <= from]
-                      mine = nearest <> [run | run@(_, lo, hi, _) ← column', hi > from, lo < to]
+           in case readerRangeFold store (gToken g) (gWindow g) TreeRuns start (gLimit g) (absorb column from to) (steppedFrom g) of
+                Read stepped →
+                  let done = flush column stepped
                       -- the column ends at the first record of another column after it, at a run past its range,
                       -- or when the tree ends
-                      ended = length column' < length fromOurs || any (\(_, lo, _, _) → lo >= to) column' || length records < gLimit g
-                      next = case reverse records of
-                        (key, _) : _ → Just (RangeAfter key)
-                        [] → Nothing
-                      -- the batch goes to the sink the gather has: packed chunks, or the overlay a load builds (a run that only names a void changes no cell)
-                      runsKept = case gChanges g of
-                        Nothing → (\kept → (kept, Nothing)) <$> keepRuns (windowPalette (gWindow g)) mine (gRuns g)
-                        -- the overlay is evaluated here, so the batch and the previous overlay are not held behind a suspended update
-                        Just changes → let !updated = addChangeRuns changes [(col, range, run) | (col, lo, hi, body) ← mine, Just run ← [bodyRetained body], let range = either (error . show) id (mkZRange (toInteger lo) (toInteger hi))] in Just (gRuns g, Just updated)
-                      g' = g {gRuns = maybe (gRuns g) fst runsKept, gChanges = maybe (gChanges g) (\(_, c) → c) runsKept, gKept = gKept g + length mine, gStrikes = 0, gPeak = max (gPeak g) (windowSize (gWindow g))}
+                      ended = stEnded done || stSeen done < gLimit g
+                      g' = g {gRuns = stRuns done, gChanges = stChanges done, gKept = gKept g + stKept done, gStrikes = 0, gPeak = max (gPeak g) (windowSize (gWindow g))}
                    in pure $
                         -- WHAT IS KEPT NEVER PASSES THE CAP, at any step: the cap is what the ranges can hold
                         -- (disjoint runs, at least a level each), so passing it is a defect
-                        if isNothing runsKept
+                        if stUnpacked done
                           then (g, GFailed (HandleDefect "a run named a cell the arena's palette cannot pack"))
                         else if gKept g' > gCap g
                           then (g, GFailed (HandleDefect (Text.pack ("a read kept " <> show (gKept g') <> " runs, more than the " <> show (gCap g) <> " its ranges can hold"))))
                           else
                             if ended
                               then (g' {gColumns = rest, gStart = Nothing, gLimit = maxRangeRecords}, GMore)
-                              else (g' {gStart = next}, GMore)
+                              else (g' {gStart = RangeAfter <$> stLast done}, GMore)
                 ReadNeeds page
                   | Just cause ← Map.lookup page (gRefused g) → pure (g, GFailed (HandlePausedFor cause))
                   | windowSize (gWindow g) >= gPin g →
@@ -369,6 +376,41 @@ stepGather io closing store g = case gFetch g of
                 ReadStale → pure (g, GFailed (HandleDefect "a reader's own pin was stale"))
                 ReadWrongWindow why → pure (g, GFailed (HandleDefect (Text.pack ("a reader's window was refused: " <> show why))))
   where
+    palette = windowPalette (gWindow g)
+    steppedFrom x = Stepped 0 Before False [] 0 (gRuns x) (gChanges x) 0 False False Nothing
+    -- one record of a step's read, folded: nothing of it is held once it has passed, but its levels and body while its group of at most 'chunkRuns' fills.
+    -- The floor may land on an earlier column's last run: it is passed over. ONLY keys below the column are (the tree orders keys by their bytes, the
+    -- column's first): the first key of a later column ends the column, read or not
+    absorb column from to st key record =
+      let seen = st {stSeen = stSeen st + 1, stLast = Just key}
+       in case (stPhase st, key) of
+            (Before, KeyRun col _) | columnKey col < columnKey column → seen
+            (After, _) → seen {stEnded = True}
+            (_, KeyRun col lo)
+              | col == column
+              , Just (hi, RunValue body _) ← recordRun record →
+                  let -- the nearest run below the range, when the gather is floored and this is the column's first read
+                      nearest = gFloored g && isNothing (gStart g) && not (stRanged seen) && lo <= from && hi <= from
+                      within = seen {stPhase = Within, stRanged = True, stEnded = stEnded seen || lo >= to}
+                   in if nearest || (hi > from && lo < to) then emit column within lo hi body else within
+            _ → seen {stPhase = After, stEnded = True}
+    emit column st !lo !hi !body =
+      let !item = (lo, hi, body)
+          grown = st {stGroup = item : stGroup st, stGroupSize = stGroupSize st + 1, stKept = stKept st + 1}
+       in if stGroupSize grown >= chunkRuns then flush column grown else grown
+    -- the group goes to the sink the gather has: packed chunks, or the overlay a load builds (a run that only names a void changes no cell), evaluated here
+    flush column st
+      | stGroupSize st == 0 = st
+      | otherwise =
+          let runs = [(column, lo, hi, body) | (lo, hi, body) ← reverse (stGroup st)]
+              emptied = st {stGroup = [], stGroupSize = 0}
+           in case stChanges st of
+                Nothing → case keepRuns palette runs (stRuns st) of
+                  Just kept → emptied {stRuns = kept}
+                  Nothing → emptied {stUnpacked = True}
+                Just changes →
+                  let !updated = addChangeRuns changes [(col, range, run) | (col, lo, hi, body) ← runs, Just run ← [bodyRetained body], let range = either (error . show) id (mkZRange (toInteger lo) (toInteger hi))]
+                   in emptied {stChanges = Just updated}
     restart x = either (const x) (\w → x {gWindow = w}) (readerWindow store (gToken x))
     -- a column's place in the runs tree's key order: the leading bytes of its keys
     columnKey col = BS.take 16 (encodeKey (KeyRun col 0))

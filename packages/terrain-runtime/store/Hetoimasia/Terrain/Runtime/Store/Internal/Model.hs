@@ -133,6 +133,7 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Model
   , readOutcome
   , readerFloorRun
   , readerRange
+  , readerRangeFold
   , PinRefusal (..)
   , readerProviderFor
   , readerMissing
@@ -953,6 +954,10 @@ readerFloorRun s tok win col z = withPins s tok win (\p → floorRun (pinView p 
 -- one): at most 'maxRangeRecords' records, each costing one bounded successor lookup.
 readerRange ∷ Store → ReaderToken → Window → TreeId → RangeStart → Int → ReadOutcome [(RecordKey, Record)]
 readerRange s tok win tree start limit = withPins s tok win (\p → rangeRecords (pinView p win) (pinHeader p) (rootsOfPins p) tree start (min limit maxRangeRecords))
+
+-- | 'readerRange' as a strict fold over the records ('rangeFold'): no list of decoded records is made.
+readerRangeFold ∷ Store → ReaderToken → Window → TreeId → RangeStart → Int → (a → RecordKey → Record → a) → a → ReadOutcome a
+readerRangeFold s tok win tree start limit step initial = withPins s tok win (\p → rangeFold (pinView p win) (pinHeader p) (rootsOfPins p) tree start (min limit maxRangeRecords) step initial)
 
 -- | The most records one ranged read returns.
 maxRangeRecords ∷ Int

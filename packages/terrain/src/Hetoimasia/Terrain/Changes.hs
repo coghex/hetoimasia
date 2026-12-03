@@ -192,12 +192,14 @@ changeColumnBytes = 48
 gatheredChunkRuns ∷ Int
 gatheredChunkRuns = 64
 
--- | What one step of a gather holds in flight beside what it keeps (one rule, for a read's pin credit and a load's): the batch the read decoded, at most 256 runs
--- as list cells and four-tuples with two boxed ends (96 bytes each: 24,576), one group of at most 'gatheredChunkRuns' runs as triples while it is packed or
--- added to an overlay (104 bytes each: 6,656), and the builder's buffer (4,096) with the chunk's bytes strict, short and appended (3 × 1,536): 39,936 bytes, kept
--- at 40,960. It is live from the step's read to its end and held by nothing after. An accounting figure, not a heap measurement.
+-- | What one step of a gather holds in flight beside what it keeps (one rule, for a read's pin credit and a load's). A step folds its records one at a time,
+-- so it holds: the read's entries still encoded, at most 256 of them as list cells and pairs of byte strings (128 bytes each: 32,768); the one record
+-- decoded at a time, with the widest origin it can name (1,024); one group of at most 'gatheredChunkRuns' runs waiting to be packed or added to an overlay
+-- (96 bytes each: 6,144), the same runs as triples while they are packed (104 bytes each: 6,656), and the builder's buffer (4,096) with the chunk's bytes
+-- strict, short and appended (3 × 1,536): 55,296 bytes, kept at 57,344. It is live from the step's read to its end and held by nothing after. An
+-- accounting figure, not a heap measurement.
 gatheredStepBytes ∷ Integral a ⇒ a
-gatheredStepBytes = 40960
+gatheredStepBytes = 57344
 
 -- | What a consumer of delivered runs holds beside them while it folds over them: one decoded run (a list cell, a four-tuple and two boxed ends, 96 bytes)
 -- and the one air run a surface read adds above its window (32). An accounting figure, not a heap measurement.

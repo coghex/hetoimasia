@@ -44,6 +44,8 @@ spec = describe "What a request keeps of a column" $ do
   it "holds the pin credit of a read through the delivery of its runs and gives it back when the delivery ends" $ do
     atDelivery <- newTVarIO []
     troubles <- newTVarIO []
+    resting <- newTVarIO []
+    mismatched <- newTVarIO []
     svcRef <- newTVarIO Nothing
     let probe = Probe $ \case
           -- the owner is about to deliver a request's runs: the read's pin is released, its credit is not
@@ -51,13 +53,18 @@ spec = describe "What a request keeps of a column" $ do
             l ← atomically (inspectEditBankSTM svc)
             -- the service's own invariants hold with the credit held and no gather left: it is a delivery's, not a leak
             found ← inspectBacked svc
-            atomically (modifyTVar' atDelivery (A.lgCachePinned l :) >> modifyTVar' troubles (found :)))
+            -- held at the delivery with no other work: not at rest and not quiescent, and the bank check refuses one delivery too few or too many
+            rest ← atomically ((,) <$> backedAtRestSTM svc <*> backedQuiescentSTM svc)
+            wrong ← atomically ((,) <$> inspectBackedAssumingSTM 0 svc <*> inspectBackedAssumingSTM 2 svc)
+            atomically (modifyTVar' atDelivery (A.lgCachePinned l :) >> modifyTVar' troubles (found :) >> modifyTVar' resting (rest :) >> modifyTVar' mismatched (wrong :)))
           _ → pure ()
     withServiceUsing defaultConfig alwaysAdmitting probe $ \svc → do
       atomically (writeTVar svcRef (Just svc))
       (_, lease) ← openMain svc "main"
       mapM_ (\z → removeCell' svc lease (tile 5 5 z)) [-100, -98 .. 18]
-      atomically (writeTVar atDelivery [])
+      -- the removals have all ended: only the read that follows is looked at, and it is the service's only work
+      waitFor (backedAtRestSTM svc >>= check)
+      atomically (writeTVar atDelivery [] >> writeTVar troubles [] >> writeTVar resting [] >> writeTVar mismatched [])
       baseline ← A.lgCachePinned <$> atomically (inspectEditBankSTM svc)
       _ ← bounded (readCell svc lease (tile 5 5 (-99)))
       held ← readTVarIO atDelivery
@@ -68,6 +75,9 @@ spec = describe "What a request keeps of a column" $ do
       -- (the credit is released as the delivery returns, a moment after the answer is staged: waited for, not slept for)
       waitFor (inspectEditBankSTM svc >>= \l → check (A.lgCachePinned l == baseline))
       readTVarIO troubles >>= (`shouldSatisfy` all null)
+      readTVarIO resting >>= (`shouldSatisfy` all (== (False, False)))
+      readTVarIO mismatched >>= (`shouldSatisfy` all (\(few, many) → not (null few) && not (null many)))
+      waitFor (backedAtRestSTM svc >>= check)
       inspectBacked svc >>= (`shouldBe` [])
   it "keeps at most one run for a cell, at most three for a removal, and a staged removal's overlay within its part, in a column of sixty runs" $ do
     gathered ← newTVarIO Map.empty

@@ -948,24 +948,28 @@ stageFromRuns svc rid runs revision = do
               atomically $ modifySt svc $ \s → case Map.lookup rid (stateRequests s) of
                 Just q | (case reqPhase q of Done → False; _ → True) →
                   let first = min surfaceWindowLevels (max 1 (fromIntegral (Q.limitRangeLevels (configQueryLimits config))))
+                      !floorAt = top - first
+                      !ceilingAt = top
                    in s
-                        { stateSurfaceWindow = Map.insert rid (revision, (top - first, top)) (stateSurfaceWindow s)
+                        { stateSurfaceWindow = Map.insert rid (revision, (floorAt, ceilingAt)) (stateSurfaceWindow s)
                         , stateRequests = Map.adjust (\q' → q' {reqPhase = Waiting}) rid (stateRequests s)
                         }
                 _ → s
           | otherwise →
               let ceiling' = if probing then Nothing else snd <$> window column
                   found = surfaceHighest source column ceiling' runs
-               in case window column of
+               -- the answer is evaluated before anything holds it: it keeps none of the runs
+               in found `seq` case window column of
                     Just (lo, _)
                       | not probing
                       , Just top ← surfaceStepDown (axisValue . Q.occupiedLevel <$> found) lo runs →
                           atomically $ modifySt svc $ \s → case (Map.lookup rid (stateRequests s), surfaceWindow s column) of
                             (Just q, Just (lo', hi')) | (case reqPhase q of Done → False; _ → True) →
                               let deeper = max 1 (min (fromIntegral (Q.limitRangeLevels (configQueryLimits config))) (2 * (hi' - lo')))
-                                  top' = min lo' top
+                                  !top' = min lo' top
+                                  !floorAt = top' - deeper
                                in s
-                                    { stateSurfaceWindow = Map.insert rid (revision, (top' - deeper, top')) (stateSurfaceWindow s)
+                                    { stateSurfaceWindow = Map.insert rid (revision, (floorAt, top')) (stateSurfaceWindow s)
                                     , stateRequests = Map.adjust (\q' → q' {reqPhase = Waiting}) rid (stateRequests s)
                                     }
                             _ → s

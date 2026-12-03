@@ -106,6 +106,7 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Plan
   , floorRun
   , RangeStart (..)
   , rangeRecords
+  , rangeFold
   , refusalToPlan
   ) where
 
@@ -1517,7 +1518,13 @@ data RangeStart = RangeFrom !RecordKey | RangeAfter !RecordKey | RangeFloor !Rec
 
 -- | Up to @limit@ records of one tree in key order from a start.
 rangeRecords ∷ Window → Header → (TreeId → Maybe PageNo) → TreeId → RangeStart → Int → Either Stop [(RecordKey, Record)]
-rangeRecords win hdr rootFor tree start limit = do
+rangeRecords win hdr rootFor tree start limit = reverse <$> rangeFold win hdr rootFor tree start limit (\acc key record → (key, record) : acc) []
+
+-- | 'rangeRecords' as a strict fold: each record is decoded, checked and handed to the step before the next is decoded, so no list of decoded records
+-- exists. The runs of a column read in one range, and the run before the first, keep to the rule of the leaf across any boundary between leaves: each is
+-- checked against the one before it as it passes, and the first against what surrounds it. A contradiction anywhere ends the read, whatever was folded.
+rangeFold ∷ ∀ a. Window → Header → (TreeId → Maybe PageNo) → TreeId → RangeStart → Int → (a → RecordKey → Record → a) → a → Either Stop a
+rangeFold win hdr rootFor tree start limit step initial = do
   (strict, from) ← case start of
     RangeFrom k → pure (False, encodeKey k)
     RangeAfter k → pure (True, encodeKey k)
@@ -1525,20 +1532,23 @@ rangeRecords win hdr rootFor tree start limit = do
       (floorAt, _) ← runM (floorKey tree (fmap Disk (rootFor tree)) (encodeKey k)) (newEdit 0 win)
       pure (False, maybe (encodeKey k) fst floorAt)
   (es, _) ← runM (rangeKeys tree (fmap Disk (rootFor tree)) strict from Nothing limit) (newEdit 0 win)
-  records ← traverse decodeEntry es
-  -- the runs of a column read in one range, and the run before the first, keep to the rule of the leaf across any boundary between leaves
-  if tree /= TreeRuns
-    then Right records
-    else do
-      let readRuns = [(col, (lo, hi, run)) | (KeyRun col lo, record) ← records, Just (hi, run) ← [recordRun record]]
-          sameColumn = [(c, [r | (c', r) ← readRuns, c' == c]) | c ← nubColumns (map fst readRuns)]
-      if all (\(c, rs) → runsFit hdr c rs) sameColumn then Right () else Left (Contradiction TreeRuns)
-      case readRuns of
-        (col, first) : _ → surroundsHold win hdr rootFor col first
-        [] → Right ()
-      Right records
+  go Nothing es initial
   where
-    nubColumns = Set.toAscList . Set.fromList
+    go ∷ Maybe (Column, (Int64, Int64, RunValue)) → [(ByteString, ByteString)] → a → Either Stop a
+    go _ [] !acc = Right acc
+    go !previous (entry : rest) !acc = do
+      (key, record) ← decodeEntry entry
+      next ← case (tree == TreeRuns, key, recordRun record) of
+        (True, KeyRun col lo, Just (hi, run)) → do
+          let current = (lo, hi, run)
+          case previous of
+            Nothing → surroundsHold win hdr rootFor col current
+            Just (before, prior)
+              | before == col, not (runsFit hdr col [prior, current]) → Left (Contradiction TreeRuns)
+              | otherwise → Right ()
+          Right (Just (col, current))
+        _ → Right previous
+      go next rest (step acc key record)
     decodeEntry (k, v) = case decodeKey tree k of
       Nothing → Left (Bad MalformedKey (PageNo 0))
       Just key → case decodeValue (windowPalette win) key v of

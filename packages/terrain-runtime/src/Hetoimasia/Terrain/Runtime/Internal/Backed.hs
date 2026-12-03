@@ -682,7 +682,7 @@ keptRunsBytes cap columns = fromInteger (keptRunsBytesI (toInteger cap) (toInteg
 keptRunsBytesI ∷ Integer → Integer → Integer
 keptRunsBytesI cap columns = cap * toInteger replacementRunBytes + columns * toInteger changeColumnBytes + gatheredOverheadBytes cap columns
 
--- | What the runs hold from the last step's end to the end of their delivery: the packed runs and the overlay built from them, both at the tagged-run figures
+-- | What a column read's runs hold from the last step's end to the end of their delivery: the packed runs and the overlay built from them, both at the tagged-run figures
 -- (the chunks beside the packed runs, no step in flight) and the run a fold decodes beside them. The credit is held through the delivery, so this is what it must cover.
 deliveryBytesI ∷ Integer → Integer → Integer
 deliveryBytesI cap columns =
@@ -690,9 +690,9 @@ deliveryBytesI cap columns =
     + cap * toInteger replacementRunBytes + columns * toInteger changeColumnBytes
     + gatheredFoldBytes
 
--- | The query limits leave every read kind the pages one read step needs beside what it keeps, and what it holds through its delivery fits the credit: the
--- worst kind (a column query, or a surface's window, over the range limit: 'rangeKeep' of it, and for a surface the nearest run below
--- the window, one run more) is refused at construction otherwise.
+-- | The query limits leave every read kind the pages one read step needs beside what it keeps, and what it holds through its delivery fits the credit: each
+-- kind over the range limit (a column query, 'rangeKeep' of it with the overlay of its runs; a surface's window, one run more and no overlay) is refused at
+-- construction otherwise.
 queryKeepChecked ∷ Config → Either ConfigError ()
 queryKeepChecked config
   | kept > allowed = Left (ConfigQueryKeep kept allowed)
@@ -701,9 +701,11 @@ queryKeepChecked config
   where
     -- in 'Integer': the public range limit is never multiplied in a fixed width, and the load's
     -- unbounded cap is not this check's
-    runs = max 0 (toInteger (Q.limitRangeLevels (configQueryLimits config))) + 1
-    kept = keptRunsBytesI runs 1
-    delivered = deliveryBytesI runs 1
+    levels = max 0 (toInteger (Q.limitRangeLevels (configQueryLimits config)))
+    -- each kind of read for what it holds: a surface's window keeps one run more than its levels (the nearest run below it) while it reads, and builds
+    -- no overlay; a column query builds the overlay of its runs, which it holds through its delivery
+    kept = keptRunsBytesI (levels + 1) 1
+    delivered = deliveryBytesI levels 1
     allowed = toInteger A.readerPinnedCacheBytes - toInteger readStepPages * toInteger windowPageBytes
 
 -- | One step of a pinned read. When it ends, its pin and credit are released in the transaction
@@ -1195,11 +1197,13 @@ backedInvariants st adm compileBank sn =
     <> [ "the owner chose " <> Text.unpack w <> " again with nothing changed"
        | w ← stateIdleRepeats st
        ]
-    <> [ "the edit bank holds " <> show (A.ledgers adm) <> " with no task and no job; the storage service's records need " <> show storageControl <> " of control"
+    <> [ "the edit bank holds " <> show (A.ledgers adm) <> " with no task and no job and " <> show (stateDeliveryGrants st) <> " deliveries holding a read's credit; the storage service's records need " <> show storageControl <> " of control"
        | idle
        , null (snJobs sn)
        , let lg = A.ledgers adm
-       , A.lgCacheBacked lg + A.lgCacheRamOnly lg + A.lgCachePinned lg + A.lgStagingForeground lg + A.lgStagingCamera lg /= 0
+       , A.lgCacheRamOnly lg + A.lgStagingForeground lg + A.lgStagingCamera lg /= 0
+           || A.lgCacheBacked lg /= delivering
+           || A.lgCachePinned lg /= delivering
            || A.lgControlReserved lg /= storageControl
        ]
   where
@@ -1235,5 +1239,7 @@ backedInvariants st adm compileBank sn =
     storageControl =
       fromIntegral (backings + snClosingCharged sn + length (snHeld sn) + length (snOpening sn)) * backingRecordBytes
         + fromIntegral (snEvidence sn) * keptEntryBytes
-    -- a read whose runs are being delivered still holds its credit, though its gather is gone
-    idle = Map.null (stateGathers st) && stateDeliveryGrants st == 0 && maybe True (const False) (stateSlot st) && Map.null (stateOpens st)
+    idle = Map.null (stateGathers st) && maybe True (const False) (stateSlot st) && Map.null (stateOpens st)
+    -- a read whose runs are being delivered still holds its pin credit, pinned and backed, though its gather is gone: with nothing else, the bank holds
+    -- exactly those
+    delivering = fromIntegral (stateDeliveryGrants st) * A.readerPinnedCacheBytes

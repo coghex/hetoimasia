@@ -30,7 +30,13 @@ import Hetoimasia.Terrain.Runtime.Backed.Surface (changesOfGathered, surfaceCurs
 import Hetoimasia.Terrain.Runtime.Backed.Txn (Io (..))
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Types (WorkClass (..))
 import qualified Data.ByteString.Short as SBS
-import Hetoimasia.Terrain.Runtime.Store.Internal.Format (StoreIdentity (..))
+import Control.Exception (evaluate)
+import qualified Data.ByteString as BS
+import Hetoimasia.Terrain.Connectivity (Axis (..), mkComponentKey)
+import Hetoimasia.Terrain.Coordinate (axisFromInteger)
+import Hetoimasia.Terrain.Discovery (Node (..))
+import Hetoimasia.Terrain.Runtime.Store.Internal.Format (StoreIdentity (..), TreeId (..))
+import Hetoimasia.Terrain.Runtime.Store.Internal.Records (decodeKey, decodeValue, encodeKey, encodeValue)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Model (Store, storeHeader)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan (Delta (..))
 import qualified Hetoimasia.Terrain.Runtime.Store.Internal.Plan as Plan
@@ -157,6 +163,7 @@ spec = do
   surfaceSpec
   densitySpec
   chunkSpec
+  recordSpec
 
 -- | The columns a surface is read of: the pile beside its narrowed support, the alternating column, the two exact cells either side of the
 -- boundary between two regions vertically, an empty column and a column the history never touches.
@@ -305,3 +312,22 @@ chunkSpec = describe "the chunks a gather keeps its runs in" $
         -- at most ceiling (n / 64) chunks for a column, none above 64 runs (1,536 bytes), and none empty
         length chunks `shouldSatisfy` (<= (n + chunkRuns - 1) `div` chunkRuns)
         map SBS.length chunks `shouldSatisfy` all (\bytes → bytes > 0 && bytes <= 24 * chunkRuns)
+
+-- | A step decodes one record at a time, and its figure ('gatheredStepBytes') holds that one record at 1,024 bytes: the widest run record, an exact cell
+-- that names a source component of three parameters, as the codec decodes it, is within it.
+recordSpec ∷ Spec
+recordSpec = describe "the record a gather's step holds decoded" $
+  it "is within its 1,024 bytes when it is the widest: an exact cell naming a three-parameter source component" $ do
+    let pal = siPalette (Scenes.identFor Scenes.yard)
+        column = either (error . show) id (mkColumn 7 7)
+        axis n = either (error . show) id (axisFromInteger n)
+        origin = SrcNode (maybe (error "key") id (mkComponentKey (either (error . show) id (tileCoord 1000000 2000000 3000)) [(AxisX, axis 500000), (AxisY, axis 600000), (AxisZ, axis 7000)]))
+        key = encodeKey (D.KeyRun column 100000)
+        value = encodeValue pal (D.RecRunWith 100001 (D.RunValue (D.BodyExact slab) (Just origin)))
+    BS.length value `shouldBe` 64
+    decoded ← case decodeKey TreeRuns key of
+      Just k | Just r ← decodeValue pal k value → (,) <$> evaluate k <*> evaluate r
+      _ → fail "the widest record did not decode"
+    _ ← evaluate (length (show decoded))
+    held ← retainedBy ["Palette"] [] decoded
+    retBytes held `shouldSatisfy` (\bytes → bytes > 0 && bytes <= 1024)

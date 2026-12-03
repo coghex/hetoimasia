@@ -163,6 +163,7 @@ module Hetoimasia.Terrain.Runtime
     -- * Inspection
   , inspectInvariants
   , inspectBacked
+  , inspectBackedAssumingSTM
   , inspectCompileSTM
   , backedAtRestSTM
   , backedQuiescentSTM
@@ -863,7 +864,7 @@ inspectStoragePressedSTM svc = do
     Nothing → pure False
     Just mark → (== mark) <$> pressureMark svc
 
--- | Whether the owner's backed work is at rest: no open, pinned read, mutating transaction or
+-- | Whether the owner's backed work is at rest: no open, pinned read, read whose delivery still holds its credit, mutating transaction or
 -- closing file of the owner's, no job of the storage service, and every row of 'inspectBacked'
 -- holds (so the edit bank holds only the storage service's own records). Read-only, for
 -- verification: a test waits on it instead of on a figure of the bank.
@@ -873,7 +874,7 @@ backedAtRestSTM svc = do
   sn <- Storage.snapshotOf (serviceStorage svc)
   problems <- inspectBackedSTM svc
   pure $
-    Map.null (stateOpens st) && Map.null (stateGathers st) && isNothing (stateSlot st) && Map.null (stateClosing st)
+    Map.null (stateOpens st) && Map.null (stateGathers st) && stateDeliveryGrants st == 0 && isNothing (stateSlot st) && Map.null (stateClosing st)
       && null (Storage.snJobs sn)
       && null problems
 
@@ -924,6 +925,15 @@ inspectBackedSTM svc = do
   adm <- readTVar (serviceEditBank svc)
   sn <- Storage.snapshotOf (serviceStorage svc)
   pure (backedInvariants st adm (serviceCompileBank svc) sn)
+
+-- | 'inspectBackedSTM' as it would answer if this many deliveries held a read's credit: for a suite to show the bank check tells a held credit from a
+-- missing or an extra one. Read-only.
+inspectBackedAssumingSTM ∷ Int → Service → STM [String]
+inspectBackedAssumingSTM grants svc = do
+  st <- readSt svc
+  adm <- readTVar (serviceEditBank svc)
+  sn <- Storage.snapshotOf (serviceStorage svc)
+  pure (backedInvariants st {stateDeliveryGrants = grants} adm (serviceCompileBank svc) sn)
 
 -- | What a staged edit will do at its commit.
 data StagedEffect

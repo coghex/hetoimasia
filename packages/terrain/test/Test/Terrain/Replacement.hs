@@ -341,11 +341,28 @@ accountingSpec = describe "accounting" $ do
     property $ forAll runSet $ \runs → forAll (chooseInteger (-3, 45)) $ \top →
       let column = mustColumn 0 0
           overlayOf rs = either (error . show) id (changesFromRuns limitless rs)
-          listed = [(fromInteger (zRangeLo r), fromInteger (zRangeHi r), run) | (_, r, run) ← runs]
+          listed = [(r, run) | (_, r, run) ← runs]
           -- under a ceiling, the levels at or above it that no run covers are air: the overlay says so with air runs added first
           airAbove = [(column, mustRange top 60, Tagged ReplaceAir)]
        in (highestOccupiedOf fixture column Nothing listed, highestOccupiedOf fixture column (Just (fromInteger top)) listed)
             === (highestOccupied fixture (overlayOf runs) column, highestOccupied fixture (overlayOf (airAbove <> runs)) column)
+  it "answers the same material and shape from a run list as from its overlay for a mask across two source materials, and over alternating runs at every level" $ do
+    let column = mustColumn 0 0
+        -- two source materials meeting at level 2, so a run across the boundary reads each level with its own
+        stacked = mustSource (SourceSpec ["a", "b", "c"] [layer 0 2 "a" 0, layer 2 4 "b" 0] [])
+        overlayOf rs = either (error . show) id (changesFromRuns limitless rs)
+        agree source runs = (highestOccupiedOf source column Nothing [(r, run) | (_, r, run) ← runs], highestOccupied source (overlayOf runs) column)
+        across top = [(column, mustRange 1 top, Tagged (ReplaceMask (mask 5)))]
+        alternating = [(column, mustRange z (z + 1), if even z then Exact (side "c" 3) else Tagged (ReplaceMask (mask 9))) | z ← [-2 .. 7]]
+        both source runs = let (fromList, fromOverlay) = agree source runs in (fromList, fromList == fromOverlay)
+    -- the mask's highest level is in "b" when it reaches level 3 and in "b" or "a" below it: the whole answer, not only the height
+    forM_ [2 .. 6] $ \top → snd (both stacked (across top)) `shouldBe` True
+    fmap occupiedMaterial (fst (both stacked [(column, mustRange 1 4, Tagged (ReplaceMask (mask 5))), (column, mustRange 4 6, Tagged ReplaceAir)])) `shouldBe` Just (mustMaterial "b")
+    fmap occupiedMaterial (fst (both stacked [(column, mustRange 0 2, Tagged (ReplaceMask (mask 5))), (column, mustRange 2 6, Tagged ReplaceAir)])) `shouldBe` Just (mustMaterial "a")
+    -- every level of a window holds its own run, ending on each kind in turn
+    forM_ [1 .. length alternating] $ \n → do
+      snd (both stacked (take n alternating)) `shouldBe` True
+      snd (both fixture (take n alternating)) `shouldBe` True
   it "bounds the runs of an overlay of alternating exact cells by one per level" $ do
     let alternating = placeAll emptyChanges [(z, if even z then side "c" 3 else corner "c" 3) | z ← [10 .. 17]]
     changeIntervalCount alternating `shouldBe` 8

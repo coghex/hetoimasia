@@ -43,7 +43,6 @@ module Hetoimasia.Terrain.Query
 
 import Control.Applicative ((<|>))
 import Data.Int (Int64)
-import Data.Maybe (fromMaybe)
 import Hetoimasia.Terrain.Cell
 import Hetoimasia.Terrain.Changes (ChangeRun (..), Changes, Replacement (..), emptyChanges)
 import Hetoimasia.Terrain.Coordinate
@@ -109,19 +108,19 @@ columnRuns limits source changes column range@(ZRange lo hi)
     bound = max 0 (limitReturnedRuns limits)
     runs = runsIn (columnView source changes column) lo hi
 
--- | 'highestOccupied' of a column whose retained runs are given as a list instead of an overlay: ascending by level and disjoint (as a store holds them), each
+-- | 'highestOccupied' of a column whose retained runs are given as a list instead of an overlay: checked ranges ('mkZRange'), ascending and disjoint (as a store holds them), each
 -- consumed once, holding the answer so far and nothing of the runs, so a reader that keeps its runs packed builds no map to ask this. Levels at or above
 -- @Just ceiling@ that no run covers are air (a caller that has already read them as holding nothing); 'Nothing' reads the source at every level, which is
 -- 'highestOccupied' of the overlay these runs make.
-highestOccupiedOf ∷ Source → Column → Maybe Int64 → [(Int64, Int64, ChangeRun)] → Maybe Occupied
+highestOccupiedOf ∷ Source → Column → Maybe Int64 → [(ZRange, ChangeRun)] → Maybe Occupied
 highestOccupiedOf source column ceilingMay = go bottomLevel Nothing
   where
-    ceiling' = fromMaybe topExclusive ceilingMay
+    ceiling' = maybe topExclusive (min topExclusive) ceilingMay
     view = columnView source emptyChanges column
     -- @from@ is the level above every run seen, @found@ the highest solid cell below it
-    go ∷ Int64 → Maybe (Int64, Cell) → [(Int64, Int64, ChangeRun)] → Maybe Occupied
+    go ∷ Int64 → Maybe (Int64, Cell) → [(ZRange, ChangeRun)] → Maybe Occupied
     go !from !found [] = occupied (highestBetween view from ceiling' <|> found)
-    go !from !found ((lo, hi, run) : rest) =
+    go !from !found ((ZRange lo hi, run) : rest) =
       let start = max from lo
           !gap = highestBetween view from (min start ceiling')
           !inside = if hi > start then within start hi run else Nothing
