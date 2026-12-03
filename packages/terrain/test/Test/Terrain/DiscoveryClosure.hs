@@ -1266,7 +1266,7 @@ spec = describe "DiscoveryClosure" $ do
       added 8 `shouldSatisfy` (> 0)
       added 32 `shouldSatisfy` (< 8 * added 8)
 
-  describe "a run rewrite across a source of many layers" $
+  describe "a run rewrite across a source of many layers" $ do
     it "does no more work the more layers its runs cross" $ do
       -- thirty-two levels above the tunnel in n layers of two materials by turns
       let layered n material =
@@ -1291,9 +1291,41 @@ spec = describe "DiscoveryClosure" $ do
           runsHeld = either (error . show) id (retainedFromRecords (forgedHeader False records) {hReplaced = True} records)
           steps w ret = snd (resumed w ret [((4, 2, 2), rock)] small)
           added w = steps w runsHeld - steps w fresh
-      forM_ [alternating, const "stone"] $ \material → do
-        added (layered 8 material) `shouldSatisfy` (> 0)
-        added (layered 32 material) `shouldSatisfy` (< 2 * added (layered 8 material))
+      added (layered 8 alternating) `shouldSatisfy` (> 0)
+      added (layered 32 alternating) `shouldSatisfy` (< 2 * added (layered 8 alternating))
+
+    it "does no more inside a step the more equal layers a mask run crosses" $ do
+      -- a mask run of 2048 levels over n layers of one stone
+      let tall n =
+            let thickness = 2048 `div` n
+                band i = LayerSpec (Just (100 + thickness * i)) (Just (100 + thickness * (i + 1))) "stone" 0
+             in worldOf $
+                  Scene
+                    "equal layers"
+                    ( SourceSpec
+                        ["stone", "slab"]
+                        (LayerSpec Nothing (Just 100) "stone" 0 : map band [0 .. n - 1] <> [LayerSpec (Just 2148) Nothing "stone" 0])
+                        (caveRow 2 2 1 7)
+                    )
+                    (Window (0, 12) (0, 8) (0, 5))
+                    Nothing
+          records = [(KeyRun (mustColumn 9 6) 100, RecMaskRun 2148 (mask 7))]
+          held = either (error . show) id (retainedFromRecords (forgedHeader False records) {hReplaced = True} records)
+          allocated w ret x = do
+            first' ← getAllocationCounter
+            _ ← evaluate (snd (resumed w ret [((x, 2, 2), rock)] small))
+            last' ← getAllocationCounter
+            pure (fromIntegral (first' - last') ∷ Integer)
+          added n = do
+            let w = tall n
+            -- a first cut elsewhere builds what the environment builds once
+            _ ← allocated w held 5
+            _ ← allocated w fresh 5
+            (-) <$> allocated w held 4 <*> allocated w fresh 4
+      few ← added 8
+      many ← added 2048
+      few `shouldSatisfy` (> 0)
+      many `shouldSatisfy` (< 2 * few)
 
   describe "identities that no void holds" $ do
     it "are refused for a source component a closure divided and for a class later fills consume" $ do
@@ -1541,6 +1573,20 @@ spec = describe "DiscoveryClosure" $ do
       case closed w (forged taller) [((4, 2, 2), rock), ((3, 2, 3), rock)] of
         Left (Corrupt (RetiredNode _)) → pure ()
         other → expectationFailure (show other)
+
+    it "drop a replaced name where a mask is ineffective, and close as if the run started above it" $ do
+      let w = worldOf (Scene "pocket under a mask" (SourceSpec ["stone", "slab"] [LayerSpec Nothing Nothing "stone" 0] (caveRow 2 2 1 7 <> [PatchSpec 3 5 2 3 SpecAir])) (Window (0, 9) (0, 7) (0, 5)) Nothing)
+          named = RebuiltNode (Revision 1) (tileOf (3, 5, 3)) True
+          forged low =
+            let records = [(KeyLink named, RecRoot (Root 1 True)), (KeyRun (mustColumn 3 5) low, RecRunWith 4 (RunValue (BodyMask (mask 7)) (Just named)))]
+             in either (error . show) id (retainedFromRecords (forgedHeader True records) records)
+          cells = [((4, 2, 2), rock), ((3, 5, 3), rock)]
+          overAir = put w cells (forged 2)
+          above = put w cells (forged 3)
+      replayed overAir `shouldBe` overAir
+      map (classOf w overAir) [(3, 5, 2), (3, 2, 2), (5, 2, 2)] `shouldBe` map (classOf w above) [(3, 5, 2), (3, 2, 2), (5, 2, 2)]
+      map (known w overAir) [(3, 5, 2), (3, 2, 2)] `shouldBe` map (known w above) [(3, 5, 2), (3, 2, 2)]
+      forM_ (innerOf w) $ \c → observe w overAir c `shouldBe` observe w above c
 
     it "refuse a replaced class that still names a void the rebuild does not reach, in any form" $ do
       let w = worldOf (Scene "apart" (SourceSpec ["stone", "slab"] [LayerSpec Nothing Nothing "stone" 0] (caveRow 2 2 1 7 <> [PatchSpec 3 5 2 3 SpecAir])) (Window (0, 9) (0, 7) (0, 5)) Nothing)

@@ -69,6 +69,7 @@ import Hetoimasia.Terrain.Coordinate (TileCoord (..), axisValue)
 import Hetoimasia.Terrain.Geometry (FaceKind (..))
 import Hetoimasia.Terrain.Internal.Cell (bottomLevel, topExclusive)
 import Hetoimasia.Terrain.Internal.Changes (retainFinal)
+import Hetoimasia.Terrain.Internal.Column (columnView, runsIn)
 import Hetoimasia.Terrain.Internal.Connectivity.Index (Axis (..), componentMemberFrom)
 import Hetoimasia.Terrain.Internal.Coordinate (AxisCoord (..))
 import Hetoimasia.Terrain.Internal.Discovery.Core hiding (Step (..))
@@ -917,7 +918,7 @@ runs env hdr position open = stretchFrom position >>= \case
   Just (Stretch column@(Column x y) low held) → do
     let tile = TileCoord x y (AxisCoord low)
     high ← case held of
-      Just (_, hi, _) → stretchEnd env column low hi
+      Just (_, hi, run) → stretchEnd env column low hi (rvOrigin run)
       Nothing → pure (low + 1)
     value ← stretchValue env hdr tile held
     open' ← case (open, value) of
@@ -941,11 +942,13 @@ runs env hdr position open = stretchFrom position >>= \case
 -- | Where a stretch of a run that starts at a level ends. Inside the domain, at the end of its
 -- grid box. Outside it the run is written as stored, so a stretch ends only where the domain
 -- starts again in this column or at a level one of its own name records names, a forest link or a
--- dissolved root: neither source content nor another column's cuts ever end one, so the work is
--- counted in name records. A column that holds a run is one box wide, so its domain boxes are
--- recorded under it.
-stretchEnd ∷ Env → Column → Int64 → Int64 → U Int64
-stretchEnd env column@(Column x y) low hi = do
+-- dissolved root: neither source content nor another column's cuts end one, so the work is
+-- counted in name records. A run that writes a replaced class's name is the one exception: it is
+-- rewritten, and whether that name is held depends on the source, so it also ends where its own
+-- column's source content changes. A column that holds a run is one box wide, so its domain
+-- boxes are recorded under it.
+stretchEnd ∷ Env → Column → Int64 → Int64 → Maybe Node → U Int64
+stretchEnd env column@(Column x y) low hi origin = do
   let (cx, cy) = (axisValue x, axisValue y)
   box ← lift (privateAbove (WorkColumn cx cy (low - 1)))
   let boxAt = case box of
@@ -956,6 +959,7 @@ stretchEnd env column@(Column x y) low hi = do
     else do
       linked ← lift (nextRecord (Just (KeyLink (CellNode column low))))
       dissolved ← lift (privateAbove (WorkDissolved (CellNode column low)))
+      retired ← maybe (pure False) replaced origin
       let own node = case node of
             CellNode other z | other == column → Just z
             _ → Nothing
@@ -967,6 +971,12 @@ stretchEnd env column@(Column x y) low hi = do
             , case dissolved of
                 Just (WorkDissolved node, _) → own node
                 _ → Nothing
+            -- the source is not looked at at all unless the name goes
+            , if not retired
+                then Nothing
+                else case runsIn (columnView (envSource env) emptyChanges column) low hi of
+                  (_, end, _) : _ → Just end
+                  [] → Nothing
             ]
       pure (minimum (hi : [z | Just z ← names, z > low]))
 
@@ -974,8 +984,9 @@ stretchEnd env column@(Column x y) low hi = do
 -- rule for a run's membership. A changed cell takes the retention rule's body under its final
 -- class. A domain cell a run covers keeps its body under its class, and no name where it names no
 -- void; a run that only named a source void goes, since an area names it. Outside the domain a run
--- is written as stored, and a class that is replaced and still named there, by what the run writes
--- or by what a void there is held under, was not one space: the closure is refused.
+-- is written as stored, and a replaced class that still holds a void there, written or implied,
+-- was not one space: the closure is refused. A replaced class's name written where it holds none
+-- (a mask over source air) is dropped.
 stretchValue ∷ Env → Header → TileCoord → Maybe (Int64, Int64, RunValue) → U (Maybe Piece)
 stretchValue env hdr tile@(TileCoord x y _) held = do
   labelled ← boxHolding env tile >>= member
@@ -991,11 +1002,14 @@ stretchValue env hdr tile@(TileCoord x y _) held = do
           pure (Just (named body node))
     (Nothing, Just (runLow, _, run@(RunValue body origin))) → case labelled of
       Nothing → do
-        forM_ origin $ \name → do
-          goes ← replaced name
-          when goes (lift (corrupt (RetiredNode name)))
+        -- refuses where the level's void is held under a name that goes
         retiresNothing env tile
-        pure (Just (runPiece (Column x y) runLow run))
+        retired ← maybe (pure False) replaced origin
+        pure $
+          if not retired
+            then Just (runPiece (Column x y) runLow run)
+            -- written here and holding nothing: the name goes, and a run that only named goes
+            else if body == BodySource then Nothing else Just (PieceRun (RunValue body Nothing))
       Just anchored → do
         now ← heldAt tile
         -- a run names a void only at a level it covers and where that level has one
