@@ -68,6 +68,7 @@ module Hetoimasia.Terrain.Internal.Connectivity.Index
   , componentRelations
   , componentBoundary
   , componentBoundaryPage
+  , componentMemberFrom
   , memberIndex
   , componentContains
   , portalRelations
@@ -521,6 +522,16 @@ componentBoundaryPage c index key from limit = do
            in if total > limit && count > 0
                 then (concat (reverse acc), Just nid, visited)
                 else go rest (faces : acc) total (visited + 1)
+
+-- | The member box of a component with the least identity at or after one, and its cells under the
+-- component's parameters ('Nothing' for a box that holds none of them): an ordered-set seek.
+-- 'Nothing' overall when no member is left, or for a key that names no component.
+componentMemberFrom ∷ Connectivity → IntMap IntSet → ComponentKey → Int → Maybe (Int, Maybe CellRange)
+componentMemberFrom c index key from = do
+  rep ← resolveRep c key
+  members ← IntMap.lookup (nodeClass rep) index
+  nid ← IntSet.lookupGE from members
+  pure (nid, IntMap.lookup nid (cNodes c) >>= memberRange c key)
 
 boundaryOf ∷ Connectivity → ComponentKey → Node → [BoundaryFace]
 boundaryOf c key node = case (memberRange c key node, nodeRange c node) of

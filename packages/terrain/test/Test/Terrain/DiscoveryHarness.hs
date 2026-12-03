@@ -276,6 +276,7 @@ countingProvider ref p =
     , fetchFloorRun = \c z → tick ref (fetchFloorRun p c z)
     , fetchArea = tick ref . fetchArea p
     , fetchNext = tick ref . fetchNext p
+    , fetchBound = \kind axis up v → tick ref (fetchBound p kind axis up v)
     }
 
 tick ∷ IORef Int → a → a

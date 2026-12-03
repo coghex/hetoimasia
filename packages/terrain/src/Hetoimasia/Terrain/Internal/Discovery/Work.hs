@@ -26,6 +26,7 @@ module Hetoimasia.Terrain.Internal.Discovery.Work
   , backingProvider
   , workBytes
   , workKeyBytes
+  , workWriteBytes
   ) where
 
 import Data.Int (Int64)
@@ -128,6 +129,8 @@ data Progress = Progress
   -- ^ How many outputs there are.
   , progressChanged ∷ !Int
   -- ^ The entries that change their cell.
+  , progressPublished ∷ !Int
+  -- ^ The candidate writes handed over.
   , progressConsumed ∷ !Word64
   -- ^ Obligations the closure finishes.
   , progressGains ∷ !Bool
@@ -180,13 +183,18 @@ workKeyBytes key = case key of
   WorkDissolved node → 8 + nodeKeyBytes node
   WorkOutput k → 8 + keyBytes k
 
+-- | The accounted bytes of one private write: its entry, or for a deletion its key and the
+-- container overhead.
+workWriteBytes ∷ WorkWrite → Int
+workWriteBytes (key, record) = maybe (entryOverheadBytes + workKeyBytes key) (workBytes key) record
+
 -- | The accounted bytes of one private entry, key and container overhead included. None is above
 -- 'Hetoimasia.Terrain.Internal.Discovery.Limits.maxRecordBytes'.
 workBytes ∷ WorkKey → WorkRecord → Int
 workBytes key record = entryOverheadBytes + workKeyBytes key + value
   where
     value = case record of
-      WorkState _ → 184
+      WorkState _ → 192
       WorkMark → 8
       WorkMember _ → 32
       WorkWaiting _ → 32

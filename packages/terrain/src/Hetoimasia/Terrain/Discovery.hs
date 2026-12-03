@@ -351,6 +351,8 @@ module Hetoimasia.Terrain.Discovery
   , ClosureStep (..)
   , ClosureMissing (..)
   , ClosureEnd
+  , ClosureBatch
+  , closureBatchWrites
   , closureCandidate
   , beginClosure
   , beginClosureTraced
@@ -367,6 +369,7 @@ module Hetoimasia.Terrain.Discovery
   , applyWork
   , backingProvider
   , workBytes
+  , workWriteBytes
 
     -- * Retained state
   , Retained
@@ -439,6 +442,7 @@ import Hetoimasia.Terrain.Internal.Discovery.Work
   , backingProvider
   , emptyBacking
   , workBytes
+  , workWriteBytes
   )
 import Hetoimasia.Terrain.Internal.Discovery.Limits
 import Hetoimasia.Terrain.Internal.Discovery.Records
