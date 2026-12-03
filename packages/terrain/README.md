@@ -878,9 +878,11 @@ unknown**, which is a different fact from a record the provider has not supplied
 
 A history that holds a closure bounds its forest by one rule: no chain is longer
 than `maxClosureChain` (62) links, and a root counts at least 2^hops members of
-each chain beneath it, as union by size builds it. Replay refuses anything else, a
-join that would count 2^63 members is refused, and a closure over a history that
-breaks the rule is refused (`ChainTooLong`), leaving it as readable as it was.
+each chain beneath it and no more members than its class has records, as union by
+size builds it. Replay refuses anything else (`ChainTooLong`, `OversizedClass`),
+and every join of an accepted history keeps the rule. A closure drops the links of
+the classes it replaces whatever their shape, and is refused if a surviving class
+breaks the rule, leaving the history as readable as it was.
 
 Joining two classes writes a child pointer and rewrites the larger class's root;
 the new root is known when either was. Joining a known class to an unknown one
@@ -1032,11 +1034,13 @@ allowance affords, until the candidate is complete in the private records.
 It is read from there with nothing but those records and the pinned header, so a
 preparation interrupted at any point continues or is read from them.
 `closureHeader header private` gives the next header from the control record, and
-`closureOutput private after` the next write after a key, one lookup at a time, so
-a publisher holds one write and resumes from the last key it took.
-`closureCandidate header private` reads the whole candidate, as applying one does,
-and checks the writes against the digest the control record holds. None of these is
-a step's charge; a store publishes by switching to what it holds. `stageClosure`
+`closureOutput header private taken`, from `closureStart`, gives the next write one
+lookup at a time with what has then been taken (`ClosureTaken`: the last key, the
+count and the digest), so a publisher holds one write and resumes from that value.
+It answers that none is left only when what was taken matches the control record,
+and `ClosureIncomplete` otherwise: a store switches to what it holds after that
+answer. `closureCandidate header private` reads the whole candidate, as applying one
+does, with the same check. None of these is a step's charge. `stageClosure`
 runs the whole preparation over records in memory.
 
 | `closureCandidate` answers | When |
@@ -1075,7 +1079,8 @@ axis.
 the domain together. A source box of the domain gets an area naming its class; a
 run segment of the domain names its class itself, and a run that only named a
 source void goes; whatever an old area or run held outside the domain is written
-again unchanged, and nothing of an area whose class is replaced. Boxes and run
+again unchanged, and nothing of an area whose class is replaced. A run keeps no name
+on a level where it names no void (a mask over source air, or a level with none). Boxes and run
 segments that can be one record are.
 
 **The grid.** Terrain can differ only at the lattice cuts, the ends of runs and
@@ -1203,7 +1208,8 @@ addition: no semantics, record, codec or obligation changes.
   of adjacent levels share a run and keep separate voids), is evaluated at every level of the piece,
   counted apart (`planPerLevelTiles`). The assembled answer equals `queryCell` at every cell.
 * A history that holds a closure is planned by `planRegionKnowledgeCells region`, which evaluates
-  every level of every column: the lattice no longer says where two cells' answers agree.
+  every level of every column: the lattice no longer says where two cells' answers agree. A region
+  outside the supported coordinates has no plan (`Nothing`).
 * The caller evaluates `queryCell` at `planTiles`, in order, against the same committed version;
   `assembleRegionKnowledge` coalesces each class's runs and keeps one copy of each distinct column
   (`RegionKnowledge`: its classes, each a run list covering the region's 32 levels, and the class of
@@ -1230,7 +1236,7 @@ after checking that they are a legitimate state (kinds match their keys, a run l
 inside the supported range `[-2^62, 2^62]`, a mask is nonzero, an exact run holds a solid, a name
 is one the header's history can have made, after the first content revision and no later than
 the header's, a closure's name held by a run or an area has its record, a chain ends
-at a stored root within the history's bound, a class a closure made known ends at a known one, areas lie inside the supported range and never overlap, the finished
+at a stored root within the history's bound (and in a history with a closure no root counts more members than its class has records), a class a closure made known ends at a known one, areas lie inside the supported range and never overlap, the finished
 obligations are those the header counts, and runs of a column are disjoint and no two that
 touch could be one, so discovery and the existing `Changes` consumers cannot disagree about a
 restored run); resuming from those records alone gives the same knowledge and the same
