@@ -1282,7 +1282,10 @@ stageEdit work decide env hdr prov0 allow tile@(TileCoord ax ay az) =
               (target, here', joined) = case body of
                 Just BodyAir →
                   let node = airTarget
-                   in (Just node, Just (PieceAir node), [n | n ← airBelow <> airAbove <> maybe [] pure oldNode, n /= node])
+                      -- after a closure a void with none to keep may lie where one was cut apart:
+                      -- it is a class of its own until discovery reaches it through its faces
+                      beside = if hRebuilt hdr && isNothing oldNode then [] else airBelow <> airAbove
+                   in (Just node, Just (PieceAir node), [n | n ← beside <> maybe [] pure oldNode, n /= node])
                 Just other
                   | hasVoid →
                       let keeps = isJust cover || hReplaced hdr
@@ -2533,7 +2536,10 @@ rebuiltBoundary key from = do
     BoundaryBox 0 → pure (SearchFrom 0)
     BoundaryBox _ → corrupt BadCursor
     BoundaryAt index z y x face
-      | face == searching → pure (SearchFrom index)
+      -- a search resumes after a box of this component
+      | face == searching
+      , index == 0 || fmap fst (memberFrom (index - 1)) == Just (index - 1) →
+          pure (SearchFrom index)
       | face >= 0
       , face < length directions
       , Just (found, Just range) ← memberFrom index

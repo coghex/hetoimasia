@@ -637,6 +637,23 @@ spec = describe "DiscoveryClosure" $ do
         Right (PlaceStaged candidate) → check (applied candidate cut)
         other → expectationFailure (show other)
 
+  describe "a plug dug out of a sealed shaft" $
+    it "is a void of its own, joining neither end, until discovery reaches it" $ do
+      let column z = (2, 2, topEnd - z)
+          solidWorld = sealedWorld "solid top" (Window (0, 5) (0, 5) (topEnd - 5, topEnd)) []
+          dugShaft = drain solidWorld (foldl (\ret z → dig solidWorld (column z) ret) fresh [1, 2, 3, 4])
+      forM_ [(skyShaft, fresh), (solidWorld, dugShaft)] $ \(w, open') → do
+        let cut = drain w (seal w [(column 2, rock)] open')
+            reopened = dig w (column 2) cut
+            joined = drain w reopened
+        map (known w cut . column) [1, 3] `shouldBe` [VoidKnown, VoidKnown]
+        classOf w cut (column 1) `shouldNotBe` classOf w cut (column 3)
+        known w reopened (column 2) `shouldBe` VoidUnknown
+        Set.size (Set.fromList (map (classOf w reopened . column) [1, 2, 3])) `shouldBe` 3
+        replayed reopened `shouldBe` reopened
+        map (known w joined . column) [1, 2, 3] `shouldBe` [VoidKnown, VoidKnown, VoidKnown]
+        Set.size (Set.fromList (map (classOf w joined . column) [1, 2, 3])) `shouldBe` 1
+
   describe "two cells at once" $ do
     it "gives either order the same candidate, and restores both from the same records" $ do
       let w = tunnel
@@ -1249,6 +1266,24 @@ spec = describe "DiscoveryClosure" $ do
           -- a position of a rebuilt history is none in one with no closure
           observedValue (queryKnownBoundary env (retainedProvider fresh) key cursor) `shouldBe` Left (Inconsistent BadCursor)
         result → expectationFailure (show (const () <$> result))
+
+    it "refuse another component's cursor, whether it names a face or a search" $ do
+      let w = sealedWorld "row and pocket" (Window (0, 20) (0, 8) (0, 5)) (caveRow 2 2 1 17 <> [PatchSpec 3 6 2 3 SpecAir])
+          few =
+            must . mkDiscoveryLimits $
+              DiscoverySpec 1 (toInteger worstNarrowReads) (toInteger worstNarrowWrites) (toInteger minimumDeltaBytes) (toInteger minimumScratchBytes) 16 (8 * 1024 * 1024) (toInteger minimumBoundaryFaces)
+          env = mkEnv few (worldSource w) (worldConn w)
+          ret = put w [((9, 2, 2), rock)] fresh
+          row = componentAt w (3, 2, 2)
+          pocket = componentAt w (3, 6, 2)
+          cursors cursor = case observedValue (queryKnownBoundary env (retainedProvider ret) row cursor) of
+            Right (Just page) | Just further ← pageNext page → further : cursors further
+            Right _ → []
+            Left why → error (show why)
+          taken = cursors boundaryStart
+      taken `shouldSatisfy` (not . null)
+      forM_ taken $ \cursor →
+        observedValue (queryKnownBoundary env (retainedProvider ret) pocket cursor) `shouldBe` Left (Inconsistent BadCursor)
 
     it "refuse a cursor whose box an edit has since merged away" $ do
       let level = topEnd - 500
