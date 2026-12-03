@@ -1011,7 +1011,9 @@ the voids of air runs, of narrowed cells (`CellNode`), of source components and 
 content revision of the edit that opened it and its cell). The arena's palette gives an exact cell its index: it is part of the store's
 identity, interned from the immutable source when the arena opens and never changed, so a decoder checks every index against it. A candidate
 that holds an exact cell of a material the palette does not assign, or air as an exact cell, is refused as `UnsupportedRecordKind` before anything
-is encoded; a value that reached the codec anyway encodes as a reserved value that reads back as malformed, never as another record. A
+is encoded; a value that reached the codec anyway encodes as a reserved value that reads back as malformed, never as another record.
+The pages hold nothing a [closure](../terrain/README.md#closures) makes: an area, a name a closure gave and a finished obligation are refused as
+writes, and the store's providers answer an area or ordered lookup as unavailable, never as absent. A
 format version other than 3 is refused: there is no reader of version 2 and no migration; the file lives for one arena session. A mask is
 resolved against the source material of the level it is asked at, so a run of one mask can cover levels of different materials. Adjacent runs
 of different values are legal and a level can be a run of its own, so a column can hold one run for each level; touching runs with the
