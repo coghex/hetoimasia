@@ -22,6 +22,7 @@ import Hetoimasia.Terrain.Runtime.Receipt
 import Hetoimasia.Terrain.Runtime.Settlement
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Native (NativeOp (..))
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Types (Errno (..))
+import Hetoimasia.Terrain.Runtime.Store.Internal.Format (PageNo (..), pageSizeW)
 import Hetoimasia.Terrain.Shape (mkCornerMask, mkShapeId)
 import Hetoimasia.Terrain.Source (CellSpec (..), PatchSpec (..), SourceSpec)
 import Test.Hspec
@@ -354,34 +355,40 @@ spec = describe "A conditional replacement through the live arena" $ do
       cellNow svc lease at >>= (`shouldBe` cornered)
       settleChecks svc
 
-  it "cancels the read of a pair overtaken while its cells are being read, and holds its stale outcome through a failing read and a pause" $ do
+  it "cancels the read of a pair overtaken while its own cells are being read, and holds its stale outcome through that read's failure and a pause" $ do
     storage ← H.newProbe
-    withServiceSeam quiet defaultConfig alwaysAdmitting noProbe (H.seamFor storage) $ \svc → do
+    pages ← newTVarIO []
+    let note = \case
+          PointGatherPage request page → atomically (modifyTVar' pages (<> [(request, page)]))
+          _ → pure ()
+    withServiceSeam quiet defaultConfig alwaysAdmitting (Probe note) (H.seamFor storage) $ \svc → do
       (_, lease) ← openMain svc "main"
-      void (removeCell' svc lease (tile 40 40 5))
+      -- the store holds a run beside the source, and both cells are resident, so the pair waits for no load
+      void (removeCell' svc lease (tile 15 1 39))
+      cellsNow svc lease [source, yard] >>= (`shouldBe` [soil, Air])
       drained svc lease
+      atomically (writeTVar pages [])
       reading ← H.addGateOnce storage isRead
       host ← newHost False
-      cancelled ← newHost False
       flip finally (H.openGate reading) $ do
         request ← okOf (replaceWith svc (hostEndpoint svc Nothing host) lease (op 1) (asking 1 intoYard))
         H.awaitReached reading 1
-        other ← okOf (replaceWith svc (hostEndpoint svc Nothing cancelled) lease (op 2) (asking 1 [(source, soil, Air)]))
+        -- the held read is the pair's own: it is the only request, and this page is the one its gather submitted
+        (mine, PageNo page) ← waitFor (readTVar pages >>= \case [held] → pure held; _ → retry)
         void (removeCell' svc lease (tile 0 0 39))
         waitFor (stagedEditEffect svc request >>= check . (== Just StagedStale))
-        waitFor (stagedEditEffect svc other >>= check . (== Just StagedStale))
-        cancel svc other >>= (`shouldBe` CancelWon)
-        -- the held read fails when it is let go: its gather was cancelled, so nothing hears of it
-        H.addRule storage 1 isRead (H.FailWith (Errno 5))
+        -- that read fails when it is let go: its gather was cancelled, so nothing hears of it
+        H.addRule storage 1 (\case OpReadAt offset _ → offset == page * pageSizeW; _ → False) (H.FailWith (Errno 5))
         H.openGate reading
         drained svc lease
+        length . filter ((== mine) . fst) <$> readTVarIO pages >>= (`shouldBe` 1)
         settledOf host >>= (`shouldBe` [])
-        void (removeCell' svc lease (tile 0 0 38))
+        void (removeCell' svc lease (tile 40 40 38))
         drained svc lease
         -- another edit's failed write pauses the arena: the overtaken pair needs no storage, and keeps waiting
         H.addRule storage 1 (\case OpWriteAt {} → True; _ → False) (H.FailWith (Errno 5))
         paused ← newHost True
-        _ ← okOf (removeWith svc (hostEndpoint svc Nothing paused) lease (tile 0 0 37) Nothing)
+        _ ← okOf (removeWith svc (hostEndpoint svc Nothing paused) lease (tile 40 40 37) Nothing)
         waitFor (readTVar (hostSettled paused) >>= check . not . null)
         settledOf paused >>= (`shouldSatisfy` \case [Failed (StorageFailed _)] → True; _ → False)
         settledOf host >>= (`shouldBe` [])
@@ -389,6 +396,18 @@ spec = describe "A conditional replacement through the live arena" $ do
         waitFor (readTVar (hostSettled host) >>= check . not . null)
         settledOf host >>= (`shouldBe` [Failed StaleView])
       slots svc lease >>= (`shouldBe` Just (0, 0))
+      settleChecks svc
+
+  it "admits the last changing edit while an overtaken pair's host withholds its grant" $
+    withService defaultConfig {configFirstRevision = maxBound - 3} $ \svc → do
+      (_, lease) ← openMain svc "main"
+      host ← newHost False
+      request ← okOf (replaceWith svc (hostEndpoint svc Nothing host) lease (op 1) (asking (maxBound - 3) intoYard))
+      void (removeCell' svc lease (tile 0 0 39))
+      waitFor (stagedEditEffect svc request >>= check . (== Just StagedStale))
+      second ← removeCell' svc lease (tile 0 0 38)
+      removeRevision second `shouldBe` Revision (maxBound - 1)
+      cancel svc request >>= (`shouldBe` CancelWon)
       settleChecks svc
 
   it "admits, commits and replays a pair that can only leave the content as it is when no further revision is left" $

@@ -709,9 +709,11 @@ data Cmd
     -- caller observed (its precondition) and the entries in the order of their positions. Its operation identity is the
     -- request's ('reqReceipt').
     CReplace !PackedRequest
-  | -- | A replacement that has settled with its answer and waits to be taken: only how many cells it named, which its
-    -- record is still charged for. Nothing of the request's entries or demand is kept.
-    CSettledReplace !Int
+  | -- | A replacement of one cell, or of two, that has settled with its answer and waits to be taken: only how many cells it
+    -- named, which its record is still charged for. Nothing of the request's entries or demand is kept, and neither
+    -- constructor allocates, so the whole record the service holds fits that charge.
+    CSettledOne
+  | CSettledPair
   | -- | What is known of a cell.
     CKnowledge !TileCoord
   | -- | A regional snapshot of these regions, charged to this hold from admission to release.
@@ -730,7 +732,8 @@ data Cmd
 recordBytesOf ∷ Cmd → Word64
 recordBytesOf = \case
   CReplace request → commandRecordBytes (fromIntegral (length (packedTiles request)))
-  CSettledReplace cells → commandRecordBytes (fromIntegral cells)
+  CSettledOne → commandRecordBytes 1
+  CSettledPair → commandRecordBytes 2
   _ → commandRecordBytes 1
 
 -- | Prepared work, tagged with the incarnation and revision it was built for.

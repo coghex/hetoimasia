@@ -37,28 +37,31 @@ spec = describe "An arena's full receipt table, measured" $ do
       fromIntegral (retBytes measured) `shouldSatisfy` (<= receiptTableBytes)
       settleChecks svc
 
-  forM_ [("a pair that changes two regions", True), ("an unchanged pair", False)] $ \(label, changes) →
+  forM_ [("a pair that changes two regions", True, True), ("an unchanged pair", False, True), ("one changed cell", True, False)] $ \(label, changes, pair) →
    it ("keeps no more on the heap for a replacement's record than it is charged, pending and untaken after its receipt is acknowledged, for " <> label) $
     withService defaultConfig $ \svc → do
       (_, lease) ← openMain svc "main"
       solid ← cellValue <$> readCell svc lease (tile 0 0 5)
       held ← cellValue <$> readCell svc lease (tile 0 0 50)
-      let entries = [ReceiptEntry (tile 0 0 5) solid (if changes then Air else solid), ReceiptEntry (tile 0 0 50) held held]
+      let entries = ReceiptEntry (tile 0 0 5) solid (if changes then Air else solid) : [ReceiptEntry (tile 0 0 50) held held | pair]
+          -- the record of a replacement's command: that of one region for each cell
+          charged = if pair then 192 else 160
           asked = either (error . show) id (mkReceiptRequest (ArenaId 0) (Revision 0) entries)
           identity = fromMaybe (error "identity") (mkOperationId 1)
-          measure request = do
-            (command, demand) ← atomically (inspectRequestSTM svc request) >>= maybe (fail "no request") pure
-            measured ← evaluate command >>= retainedBy [] []
+          record request = atomically (inspectRequestSTM svc request) >>= maybe (fail "no request") pure
+          measure ∷ [String] → a → IO ()
+          measure skip value = do
+            measured ← retainedBy skip [] value
             retThunks measured `shouldBe` 0
-            -- the record of a two-cell command: that of one region for each cell
-            retBytes measured `shouldSatisfy` (<= 192)
-            pure (length demand)
+            retBytes measured `shouldSatisfy` (<= charged)
       host ← newHost False
       request ← okOf (replaceWith svc (hostEndpoint svc Nothing host) lease identity asked)
-      void (measure request)
+      record request >>= \(command, _) → evaluate command >>= measure []
       grant host
       waitFor (readTVar (hostSettled host) >>= check . not . null)
       acknowledgeReceipt svc lease identity >>= (`shouldBe` Right Acknowledged)
-      measure request >>= (`shouldBe` 0)
+      -- the receipt table no longer holds the entries: the whole record is the service's alone. The host's endpoint is not
+      -- counted, nor the constructors every record shares
+      record request >>= \(_, whole) → evaluate whole >>= measure ["Endpoint", "Done", "False", "[]", "Nothing", "CSettledOne", "CSettledPair"]
       retire svc request
       settleChecks svc

@@ -1413,12 +1413,16 @@ commitEdit m rid newRev actual reported = do
       editedJobs = [(i, j) | (i, j) ← Map.toAscList (mJobs m2), jbArena j == a, Set.member (jbRegion j) edited]
       droppedJobs = [i | (i, j) ← editedJobs, jbState j == JobPending]
       staleJobs = [i | (i, j) ← editedJobs, jbState j == JobRunning, not (jbStale j)]
+      -- each owner once, whichever and however many of the edited regions it lost work in
       lost =
-        [ o
-        | (region, t) ← after
-        , (o, i) ← Map.toList (tgInterests t)
-        , not (coverageSubset (inCoverage i) (haveCoverage m3 (a, region)))
-        ]
+        Set.toList
+          ( Set.fromList
+              [ o
+              | (region, t) ← after
+              , (o, i) ← Map.toList (tgInterests t)
+              , not (coverageSubset (inCoverage i) (haveCoverage m3 (a, region)))
+              ]
+          )
   guardCharge m3 (Committed newRev (erRetained reservation - actual) lost droppedJobs staleJobs)
   where
     restamp a regions rev j

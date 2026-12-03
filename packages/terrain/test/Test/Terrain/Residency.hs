@@ -1762,6 +1762,17 @@ editSpec = describe "retained edits" $ do
     sort [(regionCoord r, regionDirty r) | r ← modelRegions m3] `shouldBe` [(reg 0 0 0, True), (reg 1 0 0, True)]
     [arenaRevision a | a ← modelArenas m3] `shouldBe` [Revision 1]
     modelRequests m3 `shouldBe` []
+  it "names an owner once whose work a replacement's commit drops in both its regions, with both jobs" $ do
+    m0 ← opened defaultLimits
+    (m1, _) ← stepOk m0 (SubmitReplacement (RequestId 1) a1 rev0 [tileAt 15 0 0, tileAt 16 0 0])
+    m2 ← loadAll m1
+    (m3, waiting) ← stepOk m2 (SubmitQuery (RequestId 2) a1 rev0 [demand (reg 0 0 0) (cell 0 0 1), demand (reg 1 0 0) (cell 0 0 1)])
+    let queued = sort (map fst (admissionJobs (admission waiting)))
+    length queued `shouldBe` 2
+    (_, committed) ← stepOk m3 (ReplacementCommitted (RequestId 1) (Revision 1) 0 [(reg 0 0 0, 0), (reg 1 0 0, 0)])
+    case reportDecision committed of
+      Committed (Revision 1) _ owners dropped [] → (owners, sort dropped) `shouldBe` ([OwnerRequest (RequestId 2)], queued)
+      other → expectationFailure (show other)
   it "reserves nothing for a replacement it cannot admit whole, and returns every reservation of one withdrawn" $ do
     -- the edit bank holds one two-cell edit and not a second
     let limits = either (error . show) id (mkLimits baseSpec {specExtentX = 16, specExtentY = 16, specExtentZ = 32, specEditBytes = 216, specStagingBytes = 4194304, specResidentBytes = 4194304, specLoadJobs = 8, specQueuedCommands = 8})

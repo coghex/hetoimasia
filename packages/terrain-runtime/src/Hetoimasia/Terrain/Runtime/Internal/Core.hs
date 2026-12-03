@@ -389,7 +389,8 @@ commandRanges surfaceWindow = \case
   CRemove (TileCoord x y z) _ → [(Column x y, axisValue z - 1, axisValue z + 2)]
   CNarrow (TileCoord x y z) _ _ _ → [(Column x y, axisValue z - 1, axisValue z + 2)]
   CReplace request → replacementRanges (packedTiles request)
-  CSettledReplace _ → []
+  CSettledOne → []
+  CSettledPair → []
   CKnowledge _ → []
   CRegions {} → []
   COpen {} → []
@@ -499,7 +500,7 @@ isAcquisition ∷ Req → Bool
 isAcquisition req = case reqCmd req of COpen {} → True; CAttach {} → True; CAttachFrom {} → True; _ → False
 
 isEdit ∷ Req → Bool
-isEdit req = case reqCmd req of CRemove {} → True; CNarrow {} → True; CReplace {} → True; CSettledReplace {} → True; _ → False
+isEdit req = case reqCmd req of CRemove {} → True; CNarrow {} → True; CReplace {} → True; CSettledOne → True; CSettledPair → True; _ → False
 
 -- | Whether an arena has moved past a precondition (another incarnation, or a content revision other than the one the caller displayed):
 -- the one test every place that settles or admits an edit applies, at admission, at the decision and in the staged-effect query.
@@ -747,15 +748,17 @@ overtakeSTM svc rid req = do
   modifySt svc $ \s → s {stateRequests = Map.insert rid req {reqModel = False, reqDemand = [], reqPhase = Waiting} (stateRequests s)}
 
 -- | The record of an edit that has just settled with its answer, as the service keeps it until it is taken: no model record, no
--- demand and, of a replacement, no entries.
+-- demand and, of a replacement, neither entries nor operation identity (its receipt slot is the arena's now, and nothing of the
+-- record releases it).
 settledEdit ∷ Req → Req
 settledEdit req =
   req
     { reqPhase = Done
     , reqModel = False
     , reqDemand = []
+    , reqReceipt = Nothing
     , reqCmd = case reqCmd req of
-        CReplace request → CSettledReplace (length (packedTiles request))
+        CReplace request → if length (packedTiles request) == 1 then CSettledOne else CSettledPair
         other → other
     }
 
@@ -769,8 +772,20 @@ neverAdvances = \case
 retainedResults ∷ St → Int
 retainedResults = countReqs (\req → isDone req && not (reqModel req))
 
+-- | The edits of an arena that could still advance its content revision: the pending ones, less a replacement that never can, one
+-- overtaken, and one whose cells, read at the current revision, were found stale or refused (a later reading of the same content
+-- finds the same).
 pendingEdits ∷ ArenaId → St → Int
-pendingEdits aid = countReqs (\req → isEdit req && not (neverAdvances (reqCmd req)) && not (isDone req) && reqArena req == Just aid)
+pendingEdits aid st = countReqs (\req → isEdit req && not (isDone req) && reqArena req == Just aid && mayAdvance req) st
+  where
+    mayAdvance req = not (neverAdvances (reqCmd req) || overtaken st req || judgedAgainst req)
+    judgedAgainst req = case reqPhase req of
+      StagedPhase sg
+        | StagedReplacement verdict _ ← stagedWork sg
+        , Just arena ← Map.lookup aid (stateArenas st)
+        , stagedRevision sg == arenaRevision arena →
+            verdict == ReplaceStale || verdict == ReplaceSeals
+      _ → False
 
 -- | Admit a command, or refuse it. A refusal creates no request, no work and no
 -- reservation. A command whose outcome is already known (a name in use, a
