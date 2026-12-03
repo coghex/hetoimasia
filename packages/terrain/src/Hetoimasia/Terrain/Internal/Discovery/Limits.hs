@@ -34,6 +34,7 @@ module Hetoimasia.Terrain.Internal.Discovery.Limits
   , maxLinkChain
   , findReadsBound
   , maxClosureChain
+  , controlRecordBytes
   , worstEdgeReads
   , worstEdgeWrites
   , worstEditReads
@@ -80,6 +81,14 @@ findReadsBound = maxLinkChain + 1
 -- chains of this length and their roots.
 maxClosureChain ∷ Int
 maxClosureChain = 62
+
+-- | The accounted bytes of a closure's control record, which a step charges before it reads it: a
+-- bound over every phase and both entries a request can hold. Its key and container overhead
+-- (56), the authority (32), nine counters and digests (72), the flag (8), the largest phase
+-- cursor, a run being rebuilt under a source component's name (200), and two entries of a tile
+-- and two cells (112).
+controlRecordBytes ∷ Int
+controlRecordBytes = 480
 
 -- | The most records one edge inspection reads: the floor lookups of the removed
 -- cell's own run and of the neighbour's, and two root lookups for the union.

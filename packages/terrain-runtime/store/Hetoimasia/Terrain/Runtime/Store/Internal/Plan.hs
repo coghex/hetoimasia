@@ -1603,6 +1603,7 @@ providerFor win hdr rootFor =
     , fetchNext = Unavailable . fromMaybe (KeyTodo 0)
     , fetchBound = \_ _ _ _ → Unavailable (KeyTodo 0)
     , providerRebuilt = hRebuilt hdr
+    , providerReplaced = hReplaced hdr
     }
 
 -- | The provider a plan's READ phase answers from: what the window carries as read facts first (the records the committed roots

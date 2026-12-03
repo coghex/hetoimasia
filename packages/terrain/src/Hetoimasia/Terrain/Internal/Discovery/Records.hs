@@ -260,7 +260,8 @@ data Fetch a
 -- boundary of a kind on an axis at or above a coordinate (or, downwards, the greatest at or below
 -- it) among those the records name. 'providerRebuilt' says whether the
 -- history holds a closure: an operation given a header takes it from that header, so only a query
--- depends on it. A history with none is never asked for an area.
+-- depends on it. A history with none is never asked for an area. 'providerReplaced' says whether
+-- it holds a replacement, certified or not, in the same way.
 data Provider = Provider
   { fetchRecord ∷ RecordKey → Fetch Record
   , fetchFloorRun ∷ Column → Int64 → Fetch (Int64, Int64, RunValue)
@@ -268,6 +269,7 @@ data Provider = Provider
   , fetchNext ∷ Maybe RecordKey → Fetch (RecordKey, Record)
   , fetchBound ∷ Boundary → Axis → Bool → Int64 → Fetch Int64
   , providerRebuilt ∷ !Bool
+  , providerReplaced ∷ !Bool
   }
 
 -- | The record of a run: 'RecRun' or 'RecMaskRun' when the run is air or a mask that names no node,

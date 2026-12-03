@@ -1029,11 +1029,17 @@ spec = describe "DiscoveryClosure" $ do
         done : _ → do
           let scratch n = stepClosure (worldEnv w) header (retainedProvider fresh) (backingProvider done) (full w) {allowScratchBytes = n}
           case Map.lookup WorkProgress done of
-            Just record → workBytes WorkProgress record `shouldSatisfy` (<= maxRecordBytes)
+            Just record → workBytes WorkProgress record `shouldBe` controlRecordBytes
             Nothing → expectationFailure "no control record"
-          scratch maxRecordBytes `shouldBe` Right ClosureFinished
-          scratch (maxRecordBytes - 1) `shouldBe` Left (CapacityBlocked CapacityScratchBytes maxRecordBytes (maxRecordBytes - 1))
+          scratch controlRecordBytes `shouldBe` Right ClosureFinished
+          scratch (controlRecordBytes - 1) `shouldBe` Left (CapacityBlocked CapacityScratchBytes controlRecordBytes (controlRecordBytes - 1))
         [] → expectationFailure "the preparation took no steps"
+      -- the control record is charged at that bound in every phase of a request of two entries
+      let held = steppedBackings w (worldEnv w) fresh [((4, 2, 2), rock), ((6, 2, 2), rock)] small
+      length held `shouldSatisfy` (> 1)
+      forM_ held $ \backing →
+        stepClosure (worldEnv w) header (retainedProvider fresh) (backingProvider backing) (full w) {allowScratchBytes = controlRecordBytes - 1}
+          `shouldBe` Left (CapacityBlocked CapacityScratchBytes controlRecordBytes (controlRecordBytes - 1))
 
     it "traces every lookup of a step, those of a unit that did not fit included" $ do
       let w = tunnel
@@ -1114,6 +1120,20 @@ spec = describe "DiscoveryClosure" $ do
           none = Unavailable (KeyTodo 0)
           provider = (retainedProvider fresh) {fetchArea = const none, fetchNext = const none, fetchBound = \_ _ _ _ → none}
       observedValue (queryComponentParts (worldEnv w) provider key) `shouldBe` Right [SrcNode key]
+
+  describe "a component after certified replacements" $
+    it "reports what survives: nothing once filled, and the new class once reopened" $ do
+      let w = sealedWorld "pocket" (Window (0, 5) (0, 5) (0, 5)) [PatchSpec 2 2 2 3 SpecAir]
+          key = componentAt w (2, 2, 2)
+          partsOf ret = observedValue (queryComponentParts (worldEnv w) (retainedProvider ret) key)
+          filled = case certified w fresh [((2, 2, 2), rock)] of
+            Right (PlaceStaged c) → applied c fresh
+            other → error ("fill: " <> show other)
+          reopened = drain w (dig w (2, 2, 2) filled)
+      partsOf filled `shouldBe` Right []
+      case classOf w reopened (2, 2, 2) of
+        Just node → partsOf reopened `shouldBe` Right [node]
+        Nothing → expectationFailure "the reopened cell has no class"
 
   describe "identities that no void holds" $ do
     it "are refused for a source component a closure divided and for a class later fills consume" $ do
@@ -1274,6 +1294,37 @@ spec = describe "DiscoveryClosure" $ do
       -- the same name over one level more, which the cut does not reach: not one space
       let taller = [(KeyLink named, RecRoot (Root 1 False)), (KeyRun (mustColumn 3 2) 2, RecRunWith 5 (RunValue (BodyMask (mask 7)) (Just named)))]
       case closed w (forged taller) [((4, 2, 2), rock), ((3, 2, 3), rock)] of
+        Left (Corrupt (RetiredNode _)) → pure ()
+        other → expectationFailure (show other)
+
+    it "refuse a replaced class that still names a void the rebuild does not reach, in any form" $ do
+      let w = worldOf (Scene "apart" (SourceSpec ["stone", "slab"] [LayerSpec Nothing Nothing "stone" 0] (caveRow 2 2 1 7 <> [PatchSpec 3 5 2 3 SpecAir])) (Window (0, 9) (0, 7) (0, 5)) Nothing)
+          named = RebuiltNode (Revision 1) (tileOf (1, 2, 2)) True
+          ownName = RunNode (mustColumn 3 2) 3
+          forged records = either (error . show) id (retainedFromRecords (forgedHeader True records) records)
+          refused records cells = case closed w (forged records) cells of
+            Left (Corrupt (RetiredNode _)) → pure ()
+            other → expectationFailure (show other)
+          cut = [((4, 2, 2), rock)]
+      -- an area over the tunnel and one over a cell apart from it, under one name
+      refused
+        [ (KeyLink named, RecRoot (Root 1 True))
+        , (KeyArea (tileOf (1, 2, 2)), RecArea (8, 3, 3) named)
+        , (KeyArea (tileOf (3, 5, 2)), RecArea (4, 6, 3) named)
+        ]
+        cut
+      -- an air run beside the tunnel whose own name another run apart from it writes
+      refused
+        [ (KeyLink ownName, RecRoot (Root 1 True))
+        , (KeyRun (mustColumn 3 2) 3, RecRun 4)
+        , (KeyRun (mustColumn 3 5) 2, RecRunWith 3 (RunValue BodyAir (Just ownName)))
+        ]
+        cut
+      -- the source component of the cell apart, joined to the tunnel's by hand
+      let tunnelSource = SrcNode (componentAt w (3, 2, 2))
+          apart = SrcNode (componentAt w (3, 5, 2))
+          joined = [(KeyLink apart, RecChild tunnelSource), (KeyLink tunnelSource, RecRoot (Root 2 True))]
+      case closed w (either (error . show) id (retainedFromRecords (forgedHeader False joined) joined)) cut of
         Left (Corrupt (RetiredNode _)) → pure ()
         other → expectationFailure (show other)
 

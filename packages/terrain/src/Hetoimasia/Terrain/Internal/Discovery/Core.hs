@@ -104,6 +104,8 @@ module Hetoimasia.Terrain.Internal.Discovery.Core
   , findBound
   , attempt
   , privateGet
+  , rangeLowest
+  , rangeUpper
   , privateAbove
   , privatePut
   , noReads
@@ -191,7 +193,7 @@ import Hetoimasia.Terrain.Internal.Discovery.Grid
 import Hetoimasia.Terrain.Internal.Discovery.Limits
 import Hetoimasia.Terrain.Internal.Discovery.Records
 import Hetoimasia.Terrain.Internal.Discovery.Volume (solidAdded, voidAdded, voidsOverlap)
-import Hetoimasia.Terrain.Internal.Discovery.Work (Piece (..), WorkFetch (..), WorkKey, WorkProvider (..), WorkRecord, backingProvider, emptyBacking, workBytes, workKeyBytes)
+import Hetoimasia.Terrain.Internal.Discovery.Work (Piece (..), WorkFetch (..), WorkKey (..), WorkProvider (..), WorkRecord, backingProvider, emptyBacking, workBytes, workKeyBytes)
 import Hetoimasia.Terrain.Internal.Source (Source)
 import Hetoimasia.Terrain.Geometry (FaceKind (..))
 import Hetoimasia.Terrain.Shape (Side (..))
@@ -585,7 +587,8 @@ privateGet key = M $ \_ _ s → case Map.lookup key (sWork s) of
   Just r → Right (r, s)
   Nothing → case Map.lookup key (sWorkCache s) of
     Just r → Right (r, s)
-    Nothing → case charge ChargeRead s of
+    -- the control record is larger than one terrain record, and is charged at its bound
+    Nothing → case charge ChargeRead s >>= (if key == WorkProgress then charge (ChargeOutput (controlRecordBytes - maxRecordBytes)) else Right) of
       Left (cap, needed) → Left (failure (StopCapacity cap needed) s)
       Right s1 → case workRecord (sBacking s1) key of
         WorkFound r → Right (Just r, s1 {sWorkCache = Map.insert key (Just r) (sWorkCache s1)})
@@ -2002,6 +2005,7 @@ recordProvider header m =
     , fetchBound = \kind axis up v →
         maybe Absent Found (Map.lookup (kind, axis) bounds >>= (if up then Set.lookupGE else Set.lookupLE) v)
     , providerRebuilt = hRebuilt header
+    , providerReplaced = hReplaced header
     }
   where
     areas = areaIndex [Area lo hi node | (KeyArea lo, RecArea hi node) ← Map.toAscList (snd (Map.split (KeyTodo maxBound) m))]
@@ -2335,10 +2339,11 @@ queryComponentKnown env prov key = runQuery env prov $
 -- | The classes of a source component's surviving void: of every cell of the component whose
 -- current void shares positive volume with its source void. None when nothing survives. It walks
 -- every grid box of the component, so it is bounded by the query's read limit. A history with no
--- closure has one class for the component, which is answered by one root lookup.
+-- replacement has one class for the component, which is answered by one root lookup; a certified
+-- replacement can consume a void or give a reopened one a new class.
 queryComponentParts ∷ Env → Provider → ComponentKey → Observed [Node]
 queryComponentParts env prov key = runQuery env prov $
-  if providerRebuilt prov
+  if providerRebuilt prov || providerReplaced prov
     then do
       parts ← survivingParts (const False) key
       pure (Set.toAscList (Set.fromList (map partRoot parts)))

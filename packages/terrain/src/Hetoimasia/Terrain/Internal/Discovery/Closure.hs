@@ -69,7 +69,7 @@ import Hetoimasia.Terrain.Coordinate (TileCoord (..), axisValue)
 import Hetoimasia.Terrain.Geometry (FaceKind (..))
 import Hetoimasia.Terrain.Internal.Cell (bottomLevel, topExclusive)
 import Hetoimasia.Terrain.Internal.Changes (retainFinal)
-import Hetoimasia.Terrain.Internal.Connectivity.Index (Axis (..))
+import Hetoimasia.Terrain.Internal.Connectivity.Index (Axis (..), componentMemberFrom)
 import Hetoimasia.Terrain.Internal.Coordinate (AxisCoord (..))
 import Hetoimasia.Terrain.Internal.Discovery.Core hiding (Step (..))
 import Hetoimasia.Terrain.Internal.Discovery.Grid
@@ -580,11 +580,26 @@ perform env hdr phase = case phase of
         dead ← replaced node
         if dead
           then do
-            -- every cell of a replaced class lies in the domain, so none of this is a live void's
             emit key Nothing
-            next (OldAreas (Just key))
+            next (DeadArea (Area lowest upper node) (boxKeyOf lowest))
           else next (ProbeArea (Area lowest upper node) (boxKeyOf lowest))
       Just (key, _) → lift (corrupt (MalformedRecord key))
+  DeadArea area cursor → do
+    -- a void outside the domain must not still be named by a class that goes
+    outsideNames cursor (areaNode area)
+    nextInside env (boxKeyOf (areaLower area)) (areaUpper area) cursor >>= next . maybe (OldAreas (Just (KeyArea (areaLower area)))) (DeadArea area)
+  SourceCheck key found box → case key of
+    KeyLink (SrcNode source) → case componentMemberFrom (envConn env) (envMembers env) source found of
+      Nothing → next (Links (Just key))
+      Just (at, Nothing) → next (SourceCheck key (at + 1) Nothing)
+      Just (at, Just range) → case box of
+        Nothing → next (SourceCheck key at (Just (rangeLowest range)))
+        Just cursor → do
+          outsideNames cursor (SrcNode source)
+          nextInside env (rangeLowest range) (rangeUpper range) cursor >>= next . \case
+            Just further → SourceCheck key at (Just further)
+            Nothing → SourceCheck key (at + 1) Nothing
+    _ → lift (corrupt BadAccounting)
   ProbeArea area cursor → member cursor >>= \case
     -- the domain reaches into it: its record goes, and what lies outside the domain is written again
     Just _ → do
@@ -637,7 +652,13 @@ perform env hdr phase = case phase of
         (root, held, hops) ← lift (walkToRoot node)
         dissolved ← wget (WorkDissolved root)
         if isJust dissolved
-          then emit key Nothing
+          then do
+            emit key Nothing
+            -- a run or area outside the domain is looked at where it is rewritten; a source
+            -- component's name also holds voids no record writes
+            case node of
+              SrcNode _ → next (SourceCheck key 0 Nothing)
+              _ → next (Links (Just key))
           else do
             -- a link that survives into a history with a closure must keep that history's bound:
             -- a history that breaks it is not rebuilt, and stays as readable as it was
@@ -645,7 +666,7 @@ perform env hdr phase = case phase of
             wget (WorkCount root) >>= \case
               Just (WorkNumber n) → wput (WorkCount root) (Just (WorkNumber (n + 1)))
               _ → wput (WorkCount root) (Just (WorkNumber 1))
-        next (Links (Just key))
+            next (Links (Just key))
       _ → do
         progress ← progressNow
         let retained = headerBytes + hBytes hdr + progressGrown progress
@@ -936,7 +957,8 @@ stretchValue env hdr tile@(TileCoord x y _) held = do
                 else Just . named body . Just <$> className hdr anchor
         _
           | naming || body == BodyAir → do
-              mapM_ keptName (rvOrigin run)
+              -- the name it holds, written or implied by where it is
+              lift (nodeOf tile now 0) >>= mapM_ keptName
               pure (Just (runPiece (Column x y) runLow run))
           -- no name is kept where it names nothing; a run that only named goes
           | body == BodySource → pure Nothing
@@ -946,9 +968,20 @@ stretchValue env hdr tile@(TileCoord x y _) held = do
     named BodyAir (Just node) = PieceAir node
     named body node = PieceRun (RunValue body node)
 
-    -- a void outside the domain keeps its name only if its class does: a class that is replaced
-    -- and still names such a void was not one space, and the closure is refused
-    keptName name = when (rebuiltName name) $ do
-      (root, _) ← lift (findRoot name)
-      dissolved ← wget (WorkDissolved root)
-      when (isJust dissolved) (lift (corrupt (RetiredNode name)))
+
+-- | A void outside the domain keeps its name only if its class does: a class that is replaced and
+-- still names such a void, written or implied, was not one space, and the closure is refused.
+keptName ∷ Node → U ()
+keptName name = do
+  goes ← replaced name
+  when goes (lift (corrupt (RetiredNode name)))
+
+-- | Refuse when a box outside the domain holds a void under a name that goes.
+outsideNames ∷ BoxKey → Node → U ()
+outsideNames box name = member box >>= \case
+  Just _ → pure ()
+  Nothing → do
+    let tile = boxTile box
+    now ← heldAt tile
+    held ← lift (nodeOf tile now 0)
+    when (held == Just name && hasVoid (nowCell now)) (lift (corrupt (RetiredNode name)))

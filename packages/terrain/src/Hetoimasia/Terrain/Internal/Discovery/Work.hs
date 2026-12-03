@@ -36,6 +36,7 @@ import Data.Word (Word64)
 import Hetoimasia.Terrain.Cell (Column)
 import Hetoimasia.Terrain.Changes (CellReplacement)
 import Hetoimasia.Terrain.Internal.Discovery.Grid (BoxKey)
+import Hetoimasia.Terrain.Internal.Discovery.Limits (controlRecordBytes)
 import Hetoimasia.Terrain.Internal.Discovery.Records
 
 -- | The ordered key of a private record. The records of one kind are adjacent and sorted.
@@ -101,6 +102,9 @@ data Phase
     Label !BoxKey !Word64 !Word64 !Int
   | -- | Looking through the base areas after this key.
     OldAreas !(Maybe RecordKey)
+  | -- | Looking through a replaced class's area, now deleted, for a void it still names outside
+    -- the domain, at one of its boxes.
+    DeadArea !Area !BoxKey
   | -- | Asking whether an area touches the domain, at one of its boxes.
     ProbeArea !Area !BoxKey
   | -- | Writing again the boxes of a touched area that are outside the domain.
@@ -113,6 +117,9 @@ data Phase
     Todos !Word64
   | -- | Deleting the links of dissolved classes after this key.
     Links !(Maybe RecordKey)
+  | -- | Looking through the source component a deleted link names for a void it still names
+    -- outside the domain: the link's key, the member of the component and the box in it.
+    SourceCheck !RecordKey !Int !(Maybe BoxKey)
   | -- | Comparing each surviving class's root with the records counted for it, from after this root.
     Counts !(Maybe Node)
   | -- | Every output is written: the candidate is read from the private records.
@@ -202,13 +209,14 @@ workWriteBytes ∷ WorkWrite → Int
 workWriteBytes (key, record) = maybe (entryOverheadBytes + workKeyBytes key) (workBytes key) record
 
 -- | The accounted bytes of one private entry, key and container overhead included. None is above
--- 'Hetoimasia.Terrain.Internal.Discovery.Limits.maxRecordBytes'.
+-- 'Hetoimasia.Terrain.Internal.Discovery.Limits.maxRecordBytes' but the control record, which
+-- is 'controlRecordBytes'.
 workBytes ∷ WorkKey → WorkRecord → Int
 workBytes key record = entryOverheadBytes + workKeyBytes key + value
   where
     value = case record of
-      -- with its key and overhead, one 'maxRecordBytes': what a private read is charged
-      WorkState _ → 200
+      -- with its key and overhead, 'controlRecordBytes' whatever the phase and the entries
+      WorkState _ → controlRecordBytes - entryOverheadBytes - workKeyBytes WorkProgress
       WorkNumber _ → 8
       WorkMark → 8
       WorkMember _ → 32

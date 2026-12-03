@@ -263,6 +263,7 @@ module Hetoimasia.Terrain.Discovery
     -- * Worst-case costs
   , maxLinkChain
   , maxClosureChain
+  , controlRecordBytes
   , worstEdgeReads
   , worstEdgeWrites
   , worstEditReads
