@@ -781,8 +781,9 @@ service, a file backend or a persistent-save promise.
   retains, in the tagged form of [retained replacements](#retained-replacements).
   A removal or a narrowing only enlarges empty space (clearing corner bits never
   raises a cell's surface), so a source component stays a connected subset of the
-  larger space after either. A [replacement](#replacing-cells) can add solid, and is accepted
-  only when a local detour test shows the space it touches stays connected.
+  larger space after either. A [replacement](#replacing-cells) can add solid. Its entry accepts it
+  only when a local detour test shows the space it touches stays connected; a
+  [closure](#closures) rebuilds the space for one that fails the test.
   `retainedReplacements` reads every retained tagged run, air or mask, in the tagged form
   of `Changes`; `retainedExactRuns` reads the exact ones; `retainedRemovals` returns the air runs alone for the consumers
   that read every interval as air, and a mask run is in none of them. A `Changes`
@@ -814,9 +815,11 @@ raw-edited.
 
 All retained state is plain-data records under an ordered key and a small
 resident header (`Header`: the authority, the oldest unfinished and next
-obligation sequence, the accounted bytes, and `hReplaced`, which the first
-replacement sets and nothing clears). There is no closure, pointer identity or
-auxiliary heap index.
+obligation sequence, the accounted bytes, `hReplaced`, which the first
+replacement sets and nothing clears, `hRebuilt`, which the first
+[closure](#closures) sets and nothing clears, and `hConsumed`, the sequences in
+the queue that a closure finished). There is no function value, pointer identity
+or auxiliary heap index.
 
 | Key | Record | Meaning |
 | --- | --- | --- |
@@ -825,7 +828,8 @@ auxiliary heap index.
 | `KeyRun column lo` | `RecRunWith hi run` | any other run |
 | `KeyLink node` | `RecRoot (Root size known)` | a union-find root: members and whether the class is known |
 | `KeyLink node` | `RecChild parent` | a member pointing toward its root |
-| `KeyTodo sequence` | `RecTodo (Todo tile done)` | one edit's unfinished connections |
+| `KeyTodo sequence` | `RecTodo (Todo tile done)` | one edit's unfinished connections; `done` 0 is one a closure finished, kept until the head passes it |
+| `KeyArea lower` | `RecArea upper node` | a box of source cells whose voids a closure gave a class; only in a history that holds a closure |
 
 A `RunValue` is a body and, when the void of its levels is not the one its key
 implies, the node that void keeps. The body is `BodyAir`, `BodyMask mask`,
@@ -835,7 +839,7 @@ level reads its source cell, and the run exists only to name its void). The node
 a key implies is `RunNode column lo` for an air run, `CellNode column level` for
 any other level and the source component for a level that reads its source cell;
 `runRecord` gives equal runs one form. A run that names a node covers one level,
-except an air run, whose levels are one void.
+except an air run, whose levels are one void, and a run under a name a closure gave.
 
 Runs of a column are disjoint, and two that touch could not be one run: air with
 air that is one void (in a history that holds no replacement, any two, since every
@@ -853,12 +857,19 @@ keeps the node it had, in whatever run now holds it. A void with no old void to
 keep is named by its birth, and so is one an ordinary removal or narrowing opens
 with none to join once a replacement has been made, because a void can die and
 its position be opened again, and the void opened there must not read the record
-of the old one. A cell's node is named by the level no edit changes, so equal
+of the old one. A closure names each class it rebuilds `RebuiltNode`: its content
+revision, the lowest tile of the class in (z, y, x) order, the axes along which
+each coordinate is a class of its own, and whether the class was known. With axes
+it names a family, which only a run or an area holds, and `instanceAt` gives a
+tile's member; a member with no record is a root with the family's knowledge.
+A tile no run covers has the void of the area that holds it, and of its source
+component when none does. A cell's node is named by the level no edit changes, so equal
 adjacent masks share a storage run and keep separate voids, and a split or
 coalescing of the run never renames one. A cell has at most one void. A node with
 no `KeyLink` record is an implicit singleton root: a source component is known
 exactly when the compiled source calls it exterior, an air run, a narrowed cell's
-void and a void born by a replacement are unknown. **Absent is confirmed
+void and a void born by a replacement are unknown, and a closure's class is what
+its name says. **Absent is confirmed
 unknown**, which is a different fact from a record the provider has not supplied
 (below).
 
@@ -937,7 +948,7 @@ current cell is resolved from the source and the model's own records
 | `PlaceInvalid` | the request has no entry, more than two, a tile twice, a corner solid of mask 0 or a final cell of a material the source does not declare; decided from the request and the source alone, before any record is read |
 | `PlaceStale` | an observed cell differs from the cell resolved at its tile |
 | `PlaceUnchanged` | every final cell equals its resolved cell: no candidate, obligation or revision |
-| `MaySeal` | the request adds solid and the detour test fails; nothing is staged |
+| `MaySeal` | the request adds solid and the detour test fails; nothing is staged ([closures](#closures) take such a request) |
 | `PlaceStaged` | the complete candidate |
 | `PlaceSuspended` | a record the provider has not supplied; nothing is read as air or solid |
 
@@ -1001,10 +1012,82 @@ replacement. The store of the first format refuses a candidate that holds a
 `RecRunWith` record, a `BornNode` or a header that records a replacement (see
 [the indexes](../terrain-runtime/README.md#the-indexes)).
 
+### Closures
+
+A replacement `stageReplacement` answers `MaySeal` can divide a space or cut it
+off from the sky. `beginClosure env header provider allowance entries` puts a
+request to that entry. Every other answer is returned as it is
+(`ClosureDecided`), with no private record; `MaySeal` starts a preparation.
+`stepClosure env header provider private allowance` then does as much as the
+allowance affords and returns the private records to apply, until it returns one
+candidate. `stageClosure` runs the whole preparation over records in memory.
+
+| Step result | Meaning |
+| --- | --- |
+| `ClosureAdvanced writes` | apply the writes and step again |
+| `ClosureStaged candidate` | finished; apply it as any candidate |
+| `ClosureSuspended missing writes` | a terrain or private record was not supplied; apply the writes and step again once it is |
+| `ClosureOutdated` | the header is not the pinned authority; discard the preparation |
+| `CapacityBlocked` | one unit does not fit the allowance (the figure it needs), or the private records and the candidate do not fit the retained limit |
+
+**What is rebuilt.** The changed cells, the neighbours their final cells connect
+to, and every old void any of these belongs to, followed through edited and
+source terrain. No path of the final terrain leaves that domain. Its classes are
+the connected voids of the final terrain there. A class is known exactly when it
+reaches the sky or shares positive volume with known old void, so discovery is
+complete there at publication; separate top openings never join through the sky.
+Content advances once, and knowledge once exactly when a known class holds void
+that was not known. Obligations of rebuilt cells are finished; others keep their
+sequence. The links of the replaced classes are deleted.
+
+**Membership.** One rule writes it, from the old records, both final cells and
+the domain together. A source box of the domain gets an area naming its class; a
+run segment of the domain names its class itself, and a run that only named a
+source void goes; whatever an old area or run held outside the domain is written
+again unchanged. Boxes and run segments that can be one record are.
+
+**The grid.** Terrain can differ only at the lattice cuts, the ends of runs and
+the changed cells, and the name of a void only at the ends of areas and the
+coordinates forest nodes name. The work cuts every axis at each of these, and one
+level to each side of the first kind. A box of that grid holds one content under
+one name; one wider than a tile along an axis its void does not connect along is
+a family along that axis, so no level is ever enumerated.
+
+**Private records.** Everything a preparation needs to continue is in records a
+`WorkProvider` serves by key: a record, the record of the least key above one and
+that of the greatest at or below one. It resumes from the immutable source, the
+pinned base and those records. No query, plan, operation or replay of the base
+reads them, and the header's bytes leave them out; dropping them discards the
+preparation and leaves the base, its revisions and obligations as they were. A
+step is a sequence of units, each atomic: one record, one changed cell, one face
+of one box, one box of an area, one stretch of a run, one obligation or one link.
+An allowance bounds a step's reads, writes, written bytes and scratch, private
+records included. The private records and the candidate are not bounded by one
+allowance; beside the base they are bounded by the retained limit.
+
+**Cost.** For `S` records and lattice boxes and `B` grid boxes of the domain, the
+units and private records are `O(S + B)`, each found by ordered lookups. `B` is a
+worst case that can span the arena: one block placed in the space open to the sky
+rebuilds all of it. The levels and cells a box spans never enter the cost.
+
+**Ordinary operations after a closure.** Removal, narrowing, certified
+replacement and discovery resolve a void no run covers through one point lookup
+(`fetchArea`, one read) before its component. Chains in such a history hold at
+most 63 links, so each void named costs at most `findReadsBound` (65) reads, the
+lookup included: removal and narrowing read at most 196 records
+(`worstNarrowReads` 198), a certified replacement at most 184
+(`worstPlaceReads` 196) and one inspection at most 132 (`worstEdgeReads`). Their
+writes are unchanged: no ordinary operation writes an area. A history with no
+closure is never asked for one.
+
+The store holds no closure: it refuses an area, a closure's name and a finished
+obligation as writes it cannot encode.
+
 ### The read set of an operation
 
 `stageRemovalTraced` and `stepDiscoveryTraced` are `stageRemoval` and `stepDiscovery` that also return a `ReadSet`: the
-records and the floor-run answers the provider gave the operation, in key order, exactly as the provider gave them. They
+records and the floor-run answers the provider gave the operation, in key order, exactly as the provider gave them, with the
+point and ordered lookups a history with a closure makes (`readAreas`, `readNexts`). They
 are **additive**: the two original functions are `fst` of them and their results are unchanged (checked on every state
 of a drain and on removals). A read set holds only #661's own logical types and never a value the operation staged (a
 staged write lives in the overlay, which the set does not read). For a suspended operation it holds the records
@@ -1051,6 +1134,15 @@ lookup as well as the page (no accepted configuration refuses every query), and 
 the whole description (in box-identity order). The effect of an edit on a boundary is read cell by cell. A chunk reloaded later resolves
 the same answers from the retained records alone.
 
+In a history that holds a closure a source component can be several classes, or
+none. `queryComponentParts` gives the classes of the cells of the component whose
+void still shares volume with the source's, and `queryComponentKnown` holds when
+there is at least one and all are known. `queryKnownBoundary` lists the faces of
+the known ones whose far side is not itself one, each as wide as one grid box on
+both sides, so what lies across is the same over all of it; its page position
+counts grid boxes. These three read every record, so the read limit bounds them.
+`queryCellClass` gives the class of the void one tile holds.
+
 ### Regions
 
 What `queryCell` answers for every cell of one 16 × 16 × 32 region, compressed, for a consumer that
@@ -1071,6 +1163,8 @@ addition: no semantics, record, codec or obligation changes.
   component per level), and a piece inside a mask or exact run in the column or beside it (equal masks
   of adjacent levels share a run and keep separate voids), is evaluated at every level of the piece,
   counted apart (`planPerLevelTiles`). The assembled answer equals `queryCell` at every cell.
+* A history that holds a closure is planned by `planRegionKnowledgeCells region`, which evaluates
+  every level of every column: the lattice no longer says where two cells' answers agree.
 * The caller evaluates `queryCell` at `planTiles`, in order, against the same committed version;
   `assembleRegionKnowledge` coalesces each class's runs and keeps one copy of each distinct column
   (`RegionKnowledge`: its classes, each a run list covering the region's 32 levels, and the class of
@@ -1084,18 +1178,23 @@ region, never with its 8,192 cells otherwise. State, ownership and lifetime: non
 ### Missing data and replay
 
 An operation reads through a `Provider`, a bounded window, never the whole history:
-an exact record lookup and a floor lookup of the run, with its payload, at or below a level. A
+an exact record lookup, a floor lookup of the run, with its payload, at or below a level, the
+area that holds a tile (`fetchArea`) and the record of the least key above one (`fetchNext`).
+`providerRebuilt` tells a query whether the history holds a closure; an operation takes that
+from its header. A
 record the provider answers `Unavailable` suspends the operation with its obligation
 intact (`EditSuspended`, `Stalled`, `HaltSuspended`, `MissingRecord`). It is never
 read as absent, as air, as newly forgotten fog or as proof that no connection exists,
 and pristine source state is never regenerated in place of a record the model was not
 given. `retainedFromRecords` rebuilds a `Retained` value from a header and its records
 after checking that they are a legitimate state (kinds match their keys, a run lies
-inside the supported range `[-2^62, 2^62]`, a mask is nonzero, an exact run holds a solid, a class is a node the header has
-allocated whose chain ends at a stored root, members of one void never overlap, a piece lies on cuts of its grid, and runs of a column are
-disjoint and no two that touch carry the same payload, so discovery and the existing
-`Changes` consumers cannot disagree about a restored run); resuming from those records alone
-gives the same knowledge and the same remaining work.
+inside the supported range `[-2^62, 2^62]`, a mask is nonzero, an exact run holds a solid, a name
+is one the header's history can have made, by no later than its content revision, a chain ends
+at a stored root, areas lie inside the supported range and never overlap, the finished
+obligations are those the header counts, and runs of a column are disjoint and no two that
+touch could be one, so discovery and the existing `Changes` consumers cannot disagree about a
+restored run); resuming from those records alone gives the same knowledge and the same
+remaining work.
 
 ### Authority and candidates
 
@@ -1166,11 +1265,11 @@ reads it had already made are reported as `reportAttemptedReads` (never above th
 limit), so the report cannot understate the provider's work. The shared compiled
 source is charged once to the arena (`envSharedBytes`), never to a candidate. The
 integration envelope is P-15's 64 MiB edit bank (48 MiB record caches, 8 MiB staging,
-8 MiB control), at most 4,784,128 bytes of RAM and 1 MiB of encoded pages per later store
+8 MiB control), at most 4 MiB of RAM and 1 MiB of encoded pages per later store
 transaction and at most 64 structural updates per batch; the model can stop below 64
 when its allowance is tighter. The exact page charges are TRA-20's
 (`hetoimasia-terrain-runtime`: a plan writes at most 256 pages and reserves at most
-4,784,128 bytes, and stops a batch earlier when that is tighter than 64 updates) and the bank
+4 MiB, and stops a batch earlier when that is tighter than 64 updates) and the bank
 enforcement is TRA-22's; a structural update stays this model's unit (one connection
 inspected), never a page or an index copy.
 
