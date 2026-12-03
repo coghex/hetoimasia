@@ -882,9 +882,9 @@ each chain beneath it and no more members than its class has records, as union b
 size builds it. Replay refuses anything else (`ChainTooLong`, `OversizedClass`),
 and every join of an accepted history keeps the rule. A closure drops the links of
 the classes it replaces whatever their shape, and is refused if a surviving class
-breaks the rule, or if a class it replaces names a void the rebuild does not reach
-(`RetiredNode`; such a class was not one space), leaving the history as readable as
-it was.
+breaks the rule, or if a class it replaces still names a void the rebuild does not
+reach, by a run, an area or where the name itself lies (`RetiredNode`; such a class
+was not one space), leaving the history as readable as it was.
 
 Joining two classes writes a child pointer and rewrites the larger class's root;
 the new root is known when either was. Joining a known class to an unknown one
@@ -1099,11 +1099,13 @@ pinned base and those records. No query, plan, operation or replay of the base
 reads them, and the header's bytes leave them out; dropping them discards the
 preparation and leaves the base, its revisions and obligations as they were. A
 step is a sequence of units, each atomic: one record, one changed cell, one face
-of one box, one box of an area, one stretch of a run, one obligation or one link.
+of one box, one box of an area, one stretch of a run, one box of a source component
+a replaced class names, one obligation or one link.
 An allowance bounds a step's reads, writes of private records, written bytes and
 scratch; nothing is read or written that was not charged first, and a step's trace
-holds every terrain lookup, those of a unit that did not fit included. The private
-records and the candidate are not
+holds every terrain lookup, those of a unit that did not fit included. A private
+read is charged one record, and the control record's its own bound
+(`controlRecordBytes`, 480). The private records and the candidate are not
 bounded by one allowance; beside the base they are bounded by the retained limit.
 
 **Cost.** For `S` records and lattice boxes and `B` grid boxes of the domain, the
@@ -1186,8 +1188,10 @@ the compiled component, sought in the member index, charges each face as it make
 it and ends before a face that would overflow a resource. A cursor is opaque, and
 one that is no position of the component asked about is refused (`BadCursor`); a
 key that names no component is `UnknownComponent`. The other two walk every grid box of
-the component, so the read limit bounds them. In a history with no closure the
-component has one class, which `queryComponentParts` finds by one root lookup.
+the component, so the read limit bounds them. In a history with no replacement the
+component has one class, which `queryComponentParts` finds by one root lookup; after
+a replacement, certified or not, it walks the component, which needs a provider that
+answers `fetchBound`.
 `queryCellClass` gives the class of the void one tile holds.
 
 ### Regions
@@ -1229,7 +1233,8 @@ An operation reads through a `Provider`, a bounded window, never the whole histo
 an exact record lookup, a floor lookup of the run, with its payload, at or below a level, the
 area that holds a tile (`fetchArea`), the record of the least key above one (`fetchNext`) and
 a boundary lookup (`fetchBound`). `providerRebuilt` tells a query whether the history holds a
-closure; an operation takes that from its header, and `recordProvider` is given the header. A
+closure and `providerReplaced` whether it holds a replacement; an operation takes the first
+from its header, and `recordProvider` is given the header. A
 record the provider answers `Unavailable` suspends the operation with its obligation
 intact (`EditSuspended`, `Stalled`, `HaltSuspended`, `MissingRecord`). It is never
 read as absent, as air, as newly forgotten fog or as proof that no connection exists,
