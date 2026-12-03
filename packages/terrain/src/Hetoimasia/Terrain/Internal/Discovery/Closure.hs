@@ -62,7 +62,6 @@ import Data.Int (Int64)
 import Data.List (find, sortOn)
 import Data.Word (Word64)
 import qualified Data.Map.Strict as Map
-import qualified Data.Set as Set
 import Data.Maybe (fromMaybe, isJust)
 import Hetoimasia.Terrain.Cell (Cell (..), Column (..), cellShapeKey)
 import Hetoimasia.Terrain.Changes (CellReplacement (..), emptyChanges, resolveReplacements)
@@ -70,7 +69,8 @@ import Hetoimasia.Terrain.Coordinate (TileCoord (..), axisValue)
 import Hetoimasia.Terrain.Geometry (FaceKind (..))
 import Hetoimasia.Terrain.Internal.Cell (bottomLevel, topExclusive)
 import Hetoimasia.Terrain.Internal.Changes (retainFinal)
-import Hetoimasia.Terrain.Internal.Connectivity.Index (Axis (..), Connectivity (..), componentMemberFrom)
+import Hetoimasia.Terrain.Internal.Column (columnView, runsIn)
+import Hetoimasia.Terrain.Internal.Connectivity.Index (Axis (..), componentMemberFrom)
 import Hetoimasia.Terrain.Internal.Coordinate (AxisCoord (..))
 import Hetoimasia.Terrain.Internal.Discovery.Core hiding (Step (..))
 import Hetoimasia.Terrain.Internal.Discovery.Grid
@@ -941,8 +941,8 @@ runs env hdr position open = stretchFrom position >>= \case
 
 -- | Where a stretch of a run that starts at a level ends. Inside the domain, at the end of its
 -- grid box. Outside it the cuts other columns make do not matter, so that the work does not grow
--- with them: only where the domain starts again in this column, where the source's own content
--- can change, and, for a run whose levels are named one by one, at a level a forest record or a
+-- with them: only where the domain starts again in this column, where this column's own source
+-- content changes, and, for a run whose levels are named one by one, at a level a forest record or a
 -- dissolved root names. A column that holds a run is one box wide, so its domain boxes are
 -- recorded under it.
 stretchEnd ∷ Env → Column → Int64 → Int64 → U Int64
@@ -962,7 +962,9 @@ stretchEnd env column@(Column x y) low hi = do
             _ → Nothing
           cuts' =
             [ boxAt
-            , Set.lookupGT low (cZCuts (envConnectivity env))
+            , case runsIn (columnView (envSource env) emptyChanges column) low hi of
+                (_, end, _) : _ → Just end
+                [] → Nothing
             , case linked of
                 Just (KeyLink node, _) → own node
                 _ → Nothing

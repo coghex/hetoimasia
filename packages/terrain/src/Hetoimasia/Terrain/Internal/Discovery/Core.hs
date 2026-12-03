@@ -2538,8 +2538,12 @@ rebuiltBoundary key from = do
     BoundaryBox _ → corrupt BadCursor
     BoundaryAt made index z y x face
       -- components can share box identities, so a cursor serves the one it was made for
+      -- another source can give a different component the same key
       | made /= key → corrupt BadCursor
-      | face == searching → pure (SearchFrom index)
+      -- a search resumes after a box of this component
+      | face == searching
+      , index == 0 || fmap fst (memberFrom (index - 1)) == Just (index - 1) →
+          pure (SearchFrom index)
       | face >= 0
       , face < length directions
       , Just (found, Just range) ← memberFrom index

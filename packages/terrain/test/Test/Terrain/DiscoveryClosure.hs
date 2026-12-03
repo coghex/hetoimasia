@@ -1256,6 +1256,16 @@ spec = describe "DiscoveryClosure" $ do
       -- four times the columns: work that grows with their square would be some sixteen times
       added 32 `shouldSatisfy` (< 8 * added 8)
 
+  describe "a run rewrite beside source patches in another column" $
+    it "takes no more than its share of work for what that column's patches cut" $ do
+      let patched n = sealedWorld "patched" (Window (0, 45) (0, 8) (0, 5)) (caveRow 2 2 1 7 <> [PatchSpec 44 6 (100 + 2 * i) (101 + 2 * i) SpecAir | i ← [0 .. n - 1]])
+          -- air runs in columns of their own, each as tall as the patches reach
+          apart w n = foldl (\ret i → foldl (\r z → dig w (8 + i, 6, z) r) ret [100 .. 99 + 2 * n]) fresh [0 .. n - 1]
+          steps w ret = snd (resumed w ret [((4, 2, 2), rock)] small)
+          added n = let w = patched n in steps w (drain w (apart w n)) - steps w fresh
+      added 8 `shouldSatisfy` (> 0)
+      added 32 `shouldSatisfy` (< 8 * added 8)
+
   describe "identities that no void holds" $ do
     it "are refused for a source component a closure divided and for a class later fills consume" $ do
       let w = tunnel
@@ -1321,6 +1331,29 @@ spec = describe "DiscoveryClosure" $ do
         Right (Just page) | Just cursor ← pageNext page →
           observedValue (queryKnownBoundary env (retainedProvider ret) other cursor) `shouldBe` Left (Inconsistent BadCursor)
         result → expectationFailure (show (const () <$> result))
+
+    it "refuse a search cursor of a longer component that another source gives the same key" $ do
+      let tunnelTo n = sealedWorld ("tunnel to " <> show n) (Window (0, 45) (0, 5) (0, 5)) (caveRow 2 2 1 n)
+          long = tunnelTo 40
+          short = tunnelTo 3
+          few w =
+            mkEnv
+              (must (mkDiscoveryLimits (DiscoverySpec 1 (toInteger worstNarrowReads) (toInteger worstNarrowWrites) (toInteger minimumDeltaBytes) (toInteger minimumScratchBytes) 16 (8 * 1024 * 1024) (toInteger minimumBoundaryFaces))))
+              (worldSource w)
+              (worldConn w)
+          key = componentAt long (1, 2, 2)
+          page w ret cursor = observedValue (queryKnownBoundary (few w) (retainedProvider ret) key cursor)
+          longRet = put long [((9, 2, 2), rock)] fresh
+          shortRet = put short [((3, 2, 2), rock)] fresh
+          cursors cursor = case page long longRet cursor of
+            Right (Just found) | Just further ← pageNext found → further : cursors further
+            Right _ → []
+            Left why → error (show why)
+          answers = map (page short shortRet) (cursors boundaryStart)
+      componentAt short (1, 2, 2) `shouldBe` key
+      length [() | Left (Inconsistent BadCursor) ← answers] `shouldSatisfy` (> 0)
+      -- never an empty last page in the place of a refusal
+      [() | Right (Just found) ← answers, null (pageFaces found), isNothing (pageNext found), pageVisited found == 0] `shouldBe` []
 
     it "refuse another component's cursor, whether it names a face or a search" $ do
       let w = sealedWorld "row and pocket" (Window (0, 20) (0, 8) (0, 5)) (caveRow 2 2 1 17 <> [PatchSpec 3 6 2 3 SpecAir])
