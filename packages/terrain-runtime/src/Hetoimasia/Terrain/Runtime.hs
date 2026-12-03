@@ -173,6 +173,7 @@ module Hetoimasia.Terrain.Runtime
   , inspectMaintenanceFirstSTM
   , inspectPendingExtraSTM
   , inspectStagedOverlaySTM
+  , inspectSurfaceWindowsSTM
   , inspectModel
   , inspectModelSTM
   , inspectDefects
@@ -242,6 +243,7 @@ module Hetoimasia.Terrain.Runtime
 import Control.Concurrent.STM
 import Control.Exception (Exception, ExceptionWithContext, SomeException, mask, rethrowIO, throwIO, try, tryWithContext)
 import Control.Monad (void, when)
+import Data.Int (Int64)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (isNothing)
 import Data.Text (Text)
@@ -835,6 +837,10 @@ inspectPendingExtraSTM svc (ArenaLease tag lid)
 -- work answered that maintenance must run first). Read-only, for verification.
 inspectMaintenanceFirstSTM ∷ Service → STM Int
 inspectMaintenanceFirstSTM svc = Set.size . stateNeedsMaintenance <$> readSt svc
+
+-- | The windows the surface reads in progress go on with, as the owner stores them (not copied, so a suite can walk what they retain). Read-only.
+inspectSurfaceWindowsSTM ∷ Service → STM (Map.Map R.RequestId (Revision, (Int64, Int64)))
+inspectSurfaceWindowsSTM svc = stateSurfaceWindow <$> readSt svc
 
 -- | Each staged removal's overlay: what its preparation keeps until it commits or settles (its
 -- changes and its working interval), in bytes by the figures of "Hetoimasia.Terrain.Changes".

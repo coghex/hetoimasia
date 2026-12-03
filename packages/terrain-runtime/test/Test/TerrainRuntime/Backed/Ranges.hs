@@ -15,7 +15,7 @@ module Test.TerrainRuntime.Backed.Ranges (spec) where
 
 import Control.Concurrent.STM
 import Control.Exception (finally)
-import Control.Monad (forM_)
+import Control.Monad (forM_, unless)
 import Data.List (nub)
 import Data.Maybe (isJust)
 import qualified Data.Map.Strict as Map
@@ -28,6 +28,7 @@ import Hetoimasia.Terrain.Residency (JobInfo (..), LimitsSpec (..), RegionDemand
 import Hetoimasia.Terrain.Source (CellSpec (..), LayerSpec (..), PatchSpec (..), SourceSpec (..))
 import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Runtime.Backed.Gather (gatherPinLimit)
+import Test.TerrainRuntime.Heap (Retained (..), retainedBy)
 import Hetoimasia.Terrain.Runtime.Settlement
 import qualified Hetoimasia.Terrain.Runtime.Store.Internal.Admission as A
 import Hetoimasia.Terrain.Runtime.Store.Internal.State (windowPageBytes)
@@ -63,7 +64,8 @@ spec = describe "What a request keeps of a column" $ do
       (_, lease) ← openMain svc "main"
       mapM_ (\z → removeCell' svc lease (tile 5 5 z)) [-100, -98 .. 18]
       -- the removals have all ended: only the read that follows is looked at, and it is the service's only work
-      waitFor (backedAtRestSTM svc >>= check)
+      -- (quiescent, not only at rest: no internal transaction is left to take the slot while the read is delivered)
+      waitFor (backedQuiescentSTM svc >>= check)
       atomically (writeTVar atDelivery [] >> writeTVar troubles [] >> writeTVar resting [] >> writeTVar mismatched [])
       baseline ← A.lgCachePinned <$> atomically (inspectEditBankSTM svc)
       _ ← bounded (readCell svc lease (tile 5 5 (-99)))
@@ -77,7 +79,7 @@ spec = describe "What a request keeps of a column" $ do
       readTVarIO troubles >>= (`shouldSatisfy` all null)
       readTVarIO resting >>= (`shouldSatisfy` all (== (False, False)))
       readTVarIO mismatched >>= (`shouldSatisfy` all (\(few, many) → not (null few) && not (null many)))
-      waitFor (backedAtRestSTM svc >>= check)
+      waitFor ((&&) <$> backedAtRestSTM svc <*> backedQuiescentSTM svc >>= check)
       inspectBacked svc >>= (`shouldBe` [])
   it "keeps at most one run for a cell, at most three for a removal, and a staged removal's overlay within its part, in a column of sixty runs" $ do
     gathered ← newTVarIO Map.empty
@@ -163,6 +165,37 @@ spec = describe "What a request keeps of a column" $ do
       [kept | (_, _, kept, _, _) ← read'] `shouldSatisfy` all (<= 9)
       [cap | (_, _, _, cap, _) ← read'] `shouldSatisfy` all (`elem` [2, 9])
       mapM_ (\(_, pin, _, cap, levels) → contained pin cap (length levels)) read'
+
+  -- the same column as above: between two of its windows the owner keeps the next window's two numbers and nothing of the window it just read
+  it "keeps nothing of a surface window's runs once the next window is stored: two evaluated numbers, with the read's credit returned" $ do
+    seen ← newTVarIO []
+    svcRef ← newTVarIO Nothing
+    let config = defaultConfig {configQueryLimits = defaultQueryLimits {limitRangeLevels = 8}}
+        source = layered [(Just 0, Just 48, "stone", 0)] [PatchSpec 4 4 (2 * k + 1) (2 * k + 2) SpecAir | k ← [0 .. 23]]
+        probe = Probe $ \case
+          -- the request is about to be prepared again: the delivery that stored its window has ended
+          PointPreparing _ → readTVarIO svcRef >>= mapM_ (\svc → do
+            windows ← atomically (inspectSurfaceWindowsSTM svc)
+            unless (Map.null windows) $ do
+              held ← retainedBy [] ["PackedRuns", "SBS"] windows
+              pinned ← A.lgCachePinned <$> atomically (inspectEditBankSTM svc)
+              atomically (modifyTVar' seen ((retThunks held, Map.findWithDefault 0 "PackedRuns" (retConstructors held) + Map.findWithDefault 0 "SBS" (retConstructors held), pinned) :)))
+          _ → pure ()
+    withServiceUsing config alwaysAdmitting probe $ \svc → do
+      atomically (writeTVar svcRef (Just svc))
+      client ← okOf (registerClient svc)
+      lease ← okOf (openArena svc client "dug" source) >>= await svc >>= expectSuccess
+      mapM_ (\z → removeCell' svc lease (tile 4 4 z)) [8, 10 .. 46]
+      waitFor (backedQuiescentSTM svc >>= check)
+      baseline ← A.lgCachePinned <$> atomically (inspectEditBankSTM svc)
+      answer ← okOf (surfaceAt svc lease (column 4 4)) >>= bounded . await svc >>= expectSuccess
+      fmap (axisValue . occupiedLevel) (surfaceTop answer) `shouldBe` Just 6
+      between ← readTVarIO seen
+      -- several windows were stored, each held as evaluated numbers, with no packed runs and no read's credit left behind
+      length between `shouldSatisfy` (>= 4)
+      [thunks | (thunks, _, _) ← between] `shouldSatisfy` all (== 0)
+      [runs | (_, runs, _) ← between] `shouldSatisfy` all (== 0)
+      [pinned | (_, _, pinned) ← between] `shouldSatisfy` all (<= baseline)
 
   -- stone at level 0 of every column, and in column (4, 4) solid patches far above it, removed: the
   -- surface reads down to 0 across the empty gap below them
