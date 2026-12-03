@@ -79,6 +79,8 @@ spec = describe "An arena's full receipt table, measured" $ do
       request ← okOf (replaceWith svc (hostEndpoint svc Nothing host) lease identity asked)
       void (removeCell' svc lease (tile 0 0 6))
       waitFor (stagedEditEffect svc request >>= check . (== Just StagedStale))
+      -- it holds its command slot and waits for no readmission
+      atomically (inspectReadmissionWaitsSTM svc) >>= (`shouldBe` 0)
       measureWhole svc request (if pair then 192 else 160)
       grant host
       waitFor (readTVar (hostSettled host) >>= check . not . null)

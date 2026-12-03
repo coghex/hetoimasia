@@ -1029,7 +1029,8 @@ inspectReadmissionWaits svc = atomically (inspectReadmissionWaitsSTM svc)
 inspectReadmissionWaitsSTM ∷ Service → STM Int
 inspectReadmissionWaitsSTM svc = do
   st <- readSt svc
-  pure (Map.size (Map.filter waitingReadmission (stateRequests st)))
+  -- an overtaken replacement holds its slot like one, and is never admitted again
+  pure (Map.size (Map.filter (\req → waitingReadmission req && not (isOvertaken (reqCmd req))) (stateRequests st)))
 
 -- | The accounted bytes the retained bank holds (outstanding snapshots' backing and
 -- untaken removal results), and the bank.
