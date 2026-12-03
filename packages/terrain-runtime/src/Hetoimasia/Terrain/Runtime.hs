@@ -95,7 +95,7 @@ module Hetoimasia.Terrain.Runtime
   , receiptTableBytes
   , inspectReceiptTableSTM
   , Cmd
-  , inspectCommandSTM
+  , inspectRequestSTM
   , knowledgeAt
   , KnowledgeAnswer (..)
   , growArena
@@ -559,12 +559,12 @@ inspectReceiptTableSTM svc lease = do
     Right (_, ls) → arenaReceipts <$> Map.lookup (leaseArena ls) (stateArenas st)
     Left _ → Nothing
 
--- | The command a request's record holds, for a suite to measure what it keeps on the heap beside what it is charged.
--- Read-only, for verification; nothing when the request is not one of this service's table.
-inspectCommandSTM ∷ Service → Request → STM (Maybe Cmd)
-inspectCommandSTM svc (Request tag rid)
+-- | The command and the demand a request's record holds, for a suite to measure what it keeps on the heap beside what it is
+-- charged. Read-only, for verification; nothing when the request is not one of this service's table.
+inspectRequestSTM ∷ Service → Request → STM (Maybe (Cmd, [RegionDemand]))
+inspectRequestSTM svc (Request tag rid)
   | tag /= serviceTag svc = pure Nothing
-  | otherwise = fmap reqCmd . Map.lookup rid . stateRequests <$> readSt svc
+  | otherwise = fmap (\req → (reqCmd req, reqDemand req)) . Map.lookup rid . stateRequests <$> readSt svc
 
 -- | The receipt slots the arenas that have closed but still retire hold: none, since a table ends with its arena's closure. Read-only,
 -- for verification.
@@ -1088,7 +1088,7 @@ inspectCensusSTM svc = do
             (reqModel req)
             (case reqPhase req of Done → True; _ → False)
             ghost
-            (case reqCmd req of CRemove {} → 1; CNarrow {} → 1; CReplace request → length (packedTiles request); _ → 0)
+            (case reqCmd req of CRemove {} → 1; CNarrow {} → 1; CReplace request → length (packedTiles request); CSettledReplace cells → cells; _ → 0)
         | req ← Map.elems reqs
         ]
   pure

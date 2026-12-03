@@ -709,6 +709,9 @@ data Cmd
     -- caller observed (its precondition) and the entries in the order of their positions. Its operation identity is the
     -- request's ('reqReceipt').
     CReplace !PackedRequest
+  | -- | A replacement that has settled with its answer and waits to be taken: only how many cells it named, which its
+    -- record is still charged for. Nothing of the request's entries or demand is kept.
+    CSettledReplace !Int
   | -- | What is known of a cell.
     CKnowledge !TileCoord
   | -- | A regional snapshot of these regions, charged to this hold from admission to release.
@@ -727,6 +730,7 @@ data Cmd
 recordBytesOf ∷ Cmd → Word64
 recordBytesOf = \case
   CReplace request → commandRecordBytes (fromIntegral (length (packedTiles request)))
+  CSettledReplace cells → commandRecordBytes (fromIntegral cells)
   _ → commandRecordBytes 1
 
 -- | Prepared work, tagged with the incarnation and revision it was built for.
@@ -791,6 +795,9 @@ data StagedWork
   | -- | What a replacement found when its cells were read: the verdict, and the store version they were read at. A version published
     -- since, whether it changed content or not, stages the replacement again.
     StagedReplacement !ReplaceVerdict !Word64
+  | -- | A replacement whose arena's content revision has passed its precondition: stale by the revision alone, with nothing read,
+    -- whatever the store publishes.
+    StagedOvertaken
   | -- | An attach, decided in the arbitration itself.
     StagedControl
   | -- | A request whose outcome was fixed at its admission ('CFixed'), delivered in the arbitration itself.

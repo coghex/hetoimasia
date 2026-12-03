@@ -108,6 +108,8 @@ module Hetoimasia.Terrain.Runtime.Internal.Core
   , replacePrecondition
   , overtaken
   , storeMoved
+  , requestReads
+  , settledEdit
   , retainedBankUse
   , retireInFlightSTM
   , modelLimitsFor
@@ -144,7 +146,7 @@ import Hetoimasia.Terrain.Runtime.Store.Internal.Admission (Admission, Grant)
 import qualified Hetoimasia.Terrain.Residency as R
 import Hetoimasia.Terrain.Residency (ArenaId (..), HoldId (..), RegionDemand, RequestId (..), Revision (..), ViewId (..))
 import Hetoimasia.Terrain.Runtime.Internal.Content
-import Hetoimasia.Terrain.Runtime.Internal.Receipts (Claim (..), Standing (..), acknowledgeSlot, emptyReceiptTable, packRequest, packedPrecondition, packedReplacements, packedTiles, releaseSlot, reserveSlot, standingOf, PackedRequest)
+import Hetoimasia.Terrain.Runtime.Internal.Receipts (Claim (..), Standing (..), acknowledgeSlot, emptyReceiptTable, packRequest, packedPrecondition, packedReplacements, packedTiles, releaseSlot, reserveSlot, standingOf, PackedRequest, packedUnchanging)
 import Hetoimasia.Terrain.Runtime.Receipt (Acknowledgment (..), EditReceipt (..), OperationId, ReceiptEntry (..), ReceiptRequest, maxReceiptEntries, receiptTableBytes, requestEntries)
 import Hetoimasia.Terrain.Runtime.Internal.Snapshot
 import Hetoimasia.Terrain.Resident (ResidentStats (..), columnIndexBytes, discardRegion, residentStats)
@@ -387,6 +389,7 @@ commandRanges surfaceWindow = \case
   CRemove (TileCoord x y z) _ → [(Column x y, axisValue z - 1, axisValue z + 2)]
   CNarrow (TileCoord x y z) _ _ _ → [(Column x y, axisValue z - 1, axisValue z + 2)]
   CReplace request → replacementRanges (packedTiles request)
+  CSettledReplace _ → []
   CKnowledge _ → []
   CRegions {} → []
   COpen {} → []
@@ -496,7 +499,7 @@ isAcquisition ∷ Req → Bool
 isAcquisition req = case reqCmd req of COpen {} → True; CAttach {} → True; CAttachFrom {} → True; _ → False
 
 isEdit ∷ Req → Bool
-isEdit req = case reqCmd req of CRemove {} → True; CNarrow {} → True; CReplace {} → True; _ → False
+isEdit req = case reqCmd req of CRemove {} → True; CNarrow {} → True; CReplace {} → True; CSettledReplace {} → True; _ → False
 
 -- | Whether an arena has moved past a precondition (another incarnation, or a content revision other than the one the caller displayed):
 -- the one test every place that settles or admits an edit applies, at admission, at the decision and in the staged-effect query.
@@ -518,6 +521,7 @@ editEffect ∷ Cmd → StagedWork → ArenaId → Arena → Maybe EditEffect
 editEffect cmd work aid arena = case work of
   StagedEdit prepared → Just (unlessStale (removalEffect prepared))
   StagedReplacement verdict _ → Just (unlessStale (replacementEffect verdict))
+  StagedOvertaken → Just EditStale
   _ → Nothing
   where
     unlessStale effect = if preconditionStale aid arena precondition then EditStale else effect
@@ -537,12 +541,12 @@ editEffect cmd work aid arena = case work of
       _ → Nothing
 
 -- | The effect of the edit a request has staged, on the arena as it stands: what the commit will do with it. Nothing when it has staged no
--- edit (or its arena is gone). The owner's dispatch of every staged edit and the staged-effect query both read it here.
+-- edit (or its arena is gone), and nothing for cells read at a store version since replaced, which are read again. The owner's dispatch of every staged edit and the staged-effect query both read it here.
 stagedEditEffectOf ∷ St → Req → Staged → Maybe EditEffect
 stagedEditEffectOf st req sg = do
   aid ← stagedArena sg
   arena ← Map.lookup aid (stateArenas st)
-  editEffect (reqCmd req) (stagedWork sg) aid arena
+  if storeMoved arena (stagedWork sg) then Nothing else editEffect (reqCmd req) (stagedWork sg) aid arena
 
 -- | What an edit's transaction is planned from: the cell a whole-cell removal removes, the cell and corners a narrowing
 -- keeps, or the entries of a replacement.
@@ -726,7 +730,39 @@ overtaken st req = case (reqCmd req, reqArena req >>= \aid → (,) aid <$> Map.l
 -- work is bound to the store version.
 storeMoved ∷ Arena → StagedWork → Bool
 storeMoved arena = \case
-  StagedReplacement verdict readAt → verdict /= ReplaceStale && storeVersion (arenaStore arena) /= readAt
+  StagedReplacement _ readAt → storeVersion (arenaStore arena) /= readAt
+  _ → False
+
+-- | Whether a request still wants what it reads: it is in the table and is no overtaken replacement. A gather for a request that
+-- does not is cancelled and drained, and its outcome, failed or not, is discarded: the one test the gathers ask.
+requestReads ∷ St → RequestId → Bool
+requestReads st rid = maybe False (not . overtaken st) (Map.lookup rid (stateRequests st))
+
+-- | THE ONE TRANSITION INTO OVERTAKEN: a content commit has passed a pending replacement's precondition. Its model record, with every
+-- reservation, and its demand are given back, and it waits for the owner to stage 'StagedOvertaken' for its host. Its gather, if
+-- one is running, is cancelled because 'requestReads' no longer holds.
+overtakeSTM ∷ Service → RequestId → Req → STM ()
+overtakeSTM svc rid req = do
+  when (reqModel req) (withdrawRecord svc rid req)
+  modifySt svc $ \s → s {stateRequests = Map.insert rid req {reqModel = False, reqDemand = [], reqPhase = Waiting} (stateRequests s)}
+
+-- | The record of an edit that has just settled with its answer, as the service keeps it until it is taken: no model record, no
+-- demand and, of a replacement, no entries.
+settledEdit ∷ Req → Req
+settledEdit req =
+  req
+    { reqPhase = Done
+    , reqModel = False
+    , reqDemand = []
+    , reqCmd = case reqCmd req of
+        CReplace request → CSettledReplace (length (packedTiles request))
+        other → other
+    }
+
+-- | Whether a command can only ever leave the content as it is: a replacement whose final cells are all the observed ones.
+neverAdvances ∷ Cmd → Bool
+neverAdvances = \case
+  CReplace request → packedUnchanging request
   _ → False
 
 -- | Settled results the model no longer records but their holder has not taken.
@@ -734,7 +770,7 @@ retainedResults ∷ St → Int
 retainedResults = countReqs (\req → isDone req && not (reqModel req))
 
 pendingEdits ∷ ArenaId → St → Int
-pendingEdits aid = countReqs (\req → isEdit req && not (isDone req) && reqArena req == Just aid)
+pendingEdits aid = countReqs (\req → isEdit req && not (neverAdvances (reqCmd req)) && not (isDone req) && reqArena req == Just aid)
 
 -- | Admit a command, or refuse it. A refusal creates no request, no work and no
 -- reservation. A command whose outcome is already known (a name in use, a
@@ -965,7 +1001,7 @@ decide svc st rid = \case
       Right (lid, ls, aid, arena)
         | stale aid arena precondition → pure (Left (ShortFailed StaleView))
         | Just fault ← pausedFault arena → pure (Left (ShortFailed (StorageFailed fault)))
-        | revisionExhausted aid arena → pure (Left (ShortRefused RefusedExhausted))
+        | not (neverAdvances cmd), revisionExhausted aid arena → pure (Left (ShortRefused RefusedExhausted))
         | otherwise → do
             outcome <- case recordRefusal config st (recordBytesOf cmd) of
               Just refusal → pure (Left refusal)
@@ -1764,9 +1800,7 @@ readmitSTM svc rid = do
       CNarrow _ _ _ (Just (Precondition pa pr)) | pa /= aid || pr /= arenaRevision arena → terminate svc rid (Failed StaleView)
       -- an overtaken replacement can only settle stale_view too, but through its host's arbitration: its reservations return,
       -- nothing of it is read again, and the owner stages the outcome ('overtaken')
-      CReplace request | preconditionStale aid arena (Just (replacePrecondition request)) → do
-        when (reqModel req) (withdrawRecord svc rid req)
-        modifySt svc $ \s → s {stateRequests = Map.insert rid req {reqModel = False, reqDemand = [], reqPhase = Waiting} (stateRequests s)}
+      CReplace request | preconditionStale aid arena (Just (replacePrecondition request)) → overtakeSTM svc rid req
       _ → do
         when (reqModel req) (withdrawRecord svc rid req)
         case demandFor (arenaSource arena) emptyChanges (reqCmd req) of

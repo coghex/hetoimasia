@@ -210,12 +210,12 @@ judgeReplacement source changes entries
 -- corner solid of a narrowing: 'replaceResidentCell'), over the residency as it is now. A re-derivation
 -- would rebuild the whole segment from the runs the edit read, which are only those around its cell.
 -- An edit adds no material: the palette holds the cell's material already, and interning it changes
--- nothing. Measures the column's accounted bytes before and after. Bounded and pure.
+-- nothing. Measures the accounted bytes of that one segment before and after, which is all the edit changes. Bounded and pure.
 rebuildCell ∷ Palette → Resident → TileCoord → Cell → Either String (Palette, Resident, Word64, Word64)
 rebuildCell palette0 resident tile cell = do
   let TileCoord x y z = tile
       column = Column x y
-      bytesOf r = let (_, payload, metadata) = columnsSegmentStats r [column] in payload + metadata
+      bytesOf r = maybe 0 (\s → fromIntegral (segmentPayloadBytes s + segmentMetadataBytes s)) (residentSegmentAt r column (axisValue z))
   (packed, palette) ← either (Left . show) Right (internCell cell palette0)
   resident' ← either (Left . show) Right (replaceResidentCell resident column (axisValue z) packed)
   Right (palette, resident', bytesOf resident, bytesOf resident')

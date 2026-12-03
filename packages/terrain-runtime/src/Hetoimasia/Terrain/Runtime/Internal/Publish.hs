@@ -281,7 +281,7 @@ decide svc credit dec = do
                                 (Just _, _) → throwSTM (DecisionDefect "a receipted edit settles with an answer that is no replacement's")
                                 (Nothing, _) → pure Nothing
                               commitStore receipts [(edited, palette, resident)]
-                              modifySt svc (\s → s {stateRequests = Map.insert rid req {reqPhase = Done, reqModel = False} (stateRequests s)})
+                              modifySt svc (\s → s {stateRequests = Map.insert rid (settledEdit req) (stateRequests s)})
                               readmitSuperseded aid rid
                               slotDone False
                               markFreed svc

@@ -12,6 +12,7 @@ module Hetoimasia.Terrain.Runtime.Internal.Receipts
   , packedPrecondition
   , packedTiles
   , packedReplacements
+  , packedUnchanging
   , Claim (..)
   , Standing (..)
   , standing
@@ -85,6 +86,10 @@ packedTiles = map entryAt . packedEntryList
 
 entryAt ∷ PackedEntry → TileCoord
 entryAt (PackedEntry x y z _ _) = either (error . show) id (tileCoord (toInteger x) (toInteger y) (toInteger z))
+
+-- | Whether every entry's final cell is its observed cell.
+packedUnchanging ∷ PackedRequest → Bool
+packedUnchanging = all (\(PackedEntry _ _ _ observed final) → observed == final) . packedEntryList
 
 -- | A request's cells again, with the materials the arena holds. The palette is the arena's the request was packed against,
 -- whose indices are stable, so every index it holds is found.

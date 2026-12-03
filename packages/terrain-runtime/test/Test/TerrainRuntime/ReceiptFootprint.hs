@@ -37,25 +37,28 @@ spec = describe "An arena's full receipt table, measured" $ do
       fromIntegral (retBytes measured) `shouldSatisfy` (<= receiptTableBytes)
       settleChecks svc
 
-  it "keeps no more on the heap for a replacement's command than its record is charged, pending and settled" $
+  forM_ [("a pair that changes two regions", True), ("an unchanged pair", False)] $ \(label, changes) →
+   it ("keeps no more on the heap for a replacement's record than it is charged, pending and untaken after its receipt is acknowledged, for " <> label) $
     withService defaultConfig $ \svc → do
       (_, lease) ← openMain svc "main"
       solid ← cellValue <$> readCell svc lease (tile 0 0 5)
       held ← cellValue <$> readCell svc lease (tile 0 0 50)
-      let entries = [ReceiptEntry (tile 0 0 5) solid Air, ReceiptEntry (tile 0 0 50) held held]
+      let entries = [ReceiptEntry (tile 0 0 5) solid (if changes then Air else solid), ReceiptEntry (tile 0 0 50) held held]
           asked = either (error . show) id (mkReceiptRequest (ArenaId 0) (Revision 0) entries)
           identity = fromMaybe (error "identity") (mkOperationId 1)
           measure request = do
-            command ← atomically (inspectCommandSTM svc request) >>= maybe (fail "no command") evaluate
-            measured ← retainedBy [] [] command
+            (command, demand) ← atomically (inspectRequestSTM svc request) >>= maybe (fail "no request") pure
+            measured ← evaluate command >>= retainedBy [] []
             retThunks measured `shouldBe` 0
             -- the record of a two-cell command: that of one region for each cell
             retBytes measured `shouldSatisfy` (<= 192)
+            pure (length demand)
       host ← newHost False
       request ← okOf (replaceWith svc (hostEndpoint svc Nothing host) lease identity asked)
-      measure request
+      void (measure request)
       grant host
       waitFor (readTVar (hostSettled host) >>= check . not . null)
-      measure request
+      acknowledgeReceipt svc lease identity >>= (`shouldBe` Right Acknowledged)
+      measure request >>= (`shouldBe` 0)
       retire svc request
       settleChecks svc

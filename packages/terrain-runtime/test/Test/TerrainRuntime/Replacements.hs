@@ -73,6 +73,9 @@ answer n revision = ReplaceAnswer (op n) (ArenaId 0) (Revision (fromIntegral rev
 replaced ∷ Service → ArenaLease → Integer → ReceiptRequest → IO (Either Settlement ReplaceAnswer)
 replaced svc lease n request = okOf (replaceAt svc lease (op n) request) >>= await svc
 
+isRead ∷ NativeOp → Bool
+isRead = \case OpReadAt {} → True; _ → False
+
 cellNow ∷ Service → ArenaLease → At → IO Cell
 cellNow svc lease at = cellValue <$> readCell svc lease (tileOf at)
 
@@ -285,8 +288,14 @@ spec = describe "A conditional replacement through the live arena" $ do
         revisionOf svc lease >>= (`shouldBe` Revision 3)
         settleChecks svc
 
-  forM_ [("a host that grants it afterwards", False), ("a host that was already eligible", True)] $ \(label, eligible) →
-   it ("stages again a pair whose arena published knowledge alone after it was staged, commits it once and joins the gallery it opens, for " <> label) $ do
+  forM_
+    [ ("a host that grants it afterwards", False, soil)
+    , ("a host that was already eligible", True, soil)
+    -- an observation that does not match is stale by its cells, which are compared again at the new store version
+    , ("a mismatched observation", False, Air)
+    ]
+    $ \(label, eligible, observed) →
+   it ("compares a pair again when its arena publishes knowledge alone after it was staged, joining the gallery opened before it, for " <> label) $ do
     storage ← H.newProbe
     gate ← newDisarmedGate
     withServiceSeam quiet defaultConfig alwaysAdmitting (gatedProbe (\case PointDiscoveryGranted _ → True; _ → False) gate) (H.seamFor storage) $ \svc → flip finally (openGate gate) $ do
@@ -309,7 +318,7 @@ spec = describe "A conditional replacement through the live arena" $ do
         openGate gate
         H.awaitReached writes 1
         host ← newHost eligible
-        waiting ← okOf (replaceWith svc (hostEndpoint svc Nothing host) lease (op 2) (asking 3 [(source, soil, Air), ((17, 0, 40), Air, soil)]))
+        waiting ← okOf (replaceWith svc (hostEndpoint svc Nothing host) lease (op 2) (asking 3 [(source, observed, Air), ((17, 0, 40), Air, soil)]))
         waitFor (readTVar (hostReady host) >>= check . (>= 1))
         -- discovery now publishes knowledge, and no content, after the pair was staged: it is compared and checked again
         H.openGate writes
@@ -317,10 +326,10 @@ spec = describe "A conditional replacement through the live arena" $ do
         unless eligible $ do
           revisionOf svc lease >>= (`shouldBe` Revision 3)
           settledOf host >>= (`shouldBe` [])
-          waitFor (stagedEditEffect svc waiting >>= check . (== Just StagedAdvances))
+          waitFor (stagedEditEffect svc waiting >>= check . (== Just (if observed == soil then StagedAdvances else StagedStale)))
           grant host
         waitFor (readTVar (hostSettled host) >>= check . not . null)
-        settledOf host >>= (`shouldBe` [Succeeded (AReplaced (answer 2 4 True))])
+        settledOf host >>= (`shouldBe` [if observed == soil then Succeeded (AReplaced (answer 2 4 True)) else Failed StaleView])
       now ← views svc lease [far, beside]
       map D.cellVoid (take 1 (snd (seenKnowledge now))) `shouldBe` [D.VoidKnown]
       map D.cellSolid (drop 1 (snd (seenKnowledge now))) `shouldBe` [D.SolidKnown]
@@ -345,27 +354,51 @@ spec = describe "A conditional replacement through the live arena" $ do
       cellNow svc lease at >>= (`shouldBe` cornered)
       settleChecks svc
 
-  it "stages the stale outcome of an overtaken pair without reading it again, and holds it until its host grants it" $ do
-    read' ← newTVarIO []
-    let note = \case
-          PointGathered request → atomically (modifyTVar' read' (request :))
-          _ → pure ()
-    withServiceUsing defaultConfig alwaysAdmitting (Probe note) $ \svc → do
+  it "cancels the read of a pair overtaken while its cells are being read, and holds its stale outcome through a failing read and a pause" $ do
+    storage ← H.newProbe
+    withServiceSeam quiet defaultConfig alwaysAdmitting noProbe (H.seamFor storage) $ \svc → do
       (_, lease) ← openMain svc "main"
+      void (removeCell' svc lease (tile 40 40 5))
+      drained svc lease
+      reading ← H.addGateOnce storage isRead
       host ← newHost False
-      request ← okOf (replaceWith svc (hostEndpoint svc Nothing host) lease (op 1) (asking 0 intoYard))
-      waitFor (stagedEditEffect svc request >>= check . (== Just StagedAdvances))
-      mine ← readTVarIO read'
-      length mine `shouldBe` 1
-      void (removeCell' svc lease (tile 0 0 39))
-      waitFor (stagedEditEffect svc request >>= check . (== Just StagedStale))
-      usage ← atomically (usageSTM svc)
-      usage `shouldBe` []
-      settledOf host >>= (`shouldBe` [])
-      -- no further read was made for the pair, so no failing read can end it
-      length . filter (`elem` mine) <$> readTVarIO read' >>= (`shouldBe` 1)
-      cancel svc request >>= (`shouldBe` CancelWon)
+      cancelled ← newHost False
+      flip finally (H.openGate reading) $ do
+        request ← okOf (replaceWith svc (hostEndpoint svc Nothing host) lease (op 1) (asking 1 intoYard))
+        H.awaitReached reading 1
+        other ← okOf (replaceWith svc (hostEndpoint svc Nothing cancelled) lease (op 2) (asking 1 [(source, soil, Air)]))
+        void (removeCell' svc lease (tile 0 0 39))
+        waitFor (stagedEditEffect svc request >>= check . (== Just StagedStale))
+        waitFor (stagedEditEffect svc other >>= check . (== Just StagedStale))
+        cancel svc other >>= (`shouldBe` CancelWon)
+        -- the held read fails when it is let go: its gather was cancelled, so nothing hears of it
+        H.addRule storage 1 isRead (H.FailWith (Errno 5))
+        H.openGate reading
+        drained svc lease
+        settledOf host >>= (`shouldBe` [])
+        void (removeCell' svc lease (tile 0 0 38))
+        drained svc lease
+        -- another edit's failed write pauses the arena: the overtaken pair needs no storage, and keeps waiting
+        H.addRule storage 1 (\case OpWriteAt {} → True; _ → False) (H.FailWith (Errno 5))
+        paused ← newHost True
+        _ ← okOf (removeWith svc (hostEndpoint svc Nothing paused) lease (tile 0 0 37) Nothing)
+        waitFor (readTVar (hostSettled paused) >>= check . not . null)
+        settledOf paused >>= (`shouldSatisfy` \case [Failed (StorageFailed _)] → True; _ → False)
+        settledOf host >>= (`shouldBe` [])
+        grant host
+        waitFor (readTVar (hostSettled host) >>= check . not . null)
+        settledOf host >>= (`shouldBe` [Failed StaleView])
       slots svc lease >>= (`shouldBe` Just (0, 0))
+      settleChecks svc
+
+  it "admits, commits and replays a pair that can only leave the content as it is when no further revision is left" $
+    withService defaultConfig {configFirstRevision = maxBound - 1} $ \svc → do
+      (_, lease) ← openMain svc "main"
+      let unchanged = asking (maxBound - 1) [(source, soil, soil), (yard, Air, Air)]
+      replaceAt svc lease (op 1) (asking (maxBound - 1) intoYard) >>= (\r → refusedWith r `shouldBe` Just RefusedExhausted)
+      replaced svc lease 2 unchanged >>= (`shouldBe` Right (answer 2 (maxBound - 1) False))
+      replaced svc lease 2 unchanged >>= (`shouldBe` Right (answer 2 (maxBound - 1) False))
+      revisionOf svc lease >>= (`shouldBe` Revision (maxBound - 1))
       settleChecks svc
 
   it "accounts a staged pair by its cells, in two regions or in one" $

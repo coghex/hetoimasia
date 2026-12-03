@@ -389,7 +389,7 @@ backedTasks st = [t | Just t ← tasks]
       ProbeRead pr _ _ → probeDraining pr
       RegionalRead b → buildDraining b
     ownerAlive = \case
-      GatherRequest rid → alive rid
+      GatherRequest rid → requestReads st rid
       GatherJob jid → any (\j → R.jobId j == jid && R.jobPhase j == R.JobRunningPhase) (R.modelJobs (stateModel st))
     slotReady task
       | (slotYield task || not (Map.member (slotArena task) (stateArenas st)) || not (slotAlive (slotWork task))) && not (slotDraining (slotRun task)) = Just (Left WSlot)
@@ -1086,7 +1086,7 @@ prepareReq svc rid = do
     CFixed {} → stage svc rid Nothing (Revision 0) StagedFixed
     -- an overtaken replacement's outcome is known: it is staged without a read, and decided in the arbitration
     CReplace {} | overtaken st req → withArena req $ \(aid, arena) →
-      stage svc rid (Just aid) (arenaRevision arena) (StagedReplacement ReplaceStale (storeVersion (arenaStore arena)))
+      stage svc rid (Just aid) (arenaRevision arena) StagedOvertaken
     CGrow bytes → withArena req $ \(aid, arena) →
       -- the store's pure proposal against the allowance as it is now: equal is an idempotent success,
       -- smaller is storage_size_not_increased, larger takes the slot when the host is eligible
@@ -1270,6 +1270,7 @@ commitWaits st open rid req sg
       (CRemove {}, StagedEdit _) → stagedEditEffectOf st req sg == Just EditAdvances || not fresh
       (CNarrow {}, StagedEdit _) → stagedEditEffectOf st req sg == Just EditAdvances || not fresh
       (CReplace {}, StagedReplacement _ _) → stagedEditEffectOf st req sg == Just EditAdvances || not fresh
+      (CReplace {}, StagedOvertaken) → not fresh
       (_, StagedAnswer _) → not fresh
       (CRetry, StagedRetry _) → not fresh
       -- a growth or a release takes the slot
@@ -1301,6 +1302,7 @@ commitStaged svc st rid req sg = case (reqCmd req, stagedWork sg) of
   (CRemove {}, StagedEdit _) → commitEdit
   (CNarrow {}, StagedEdit _) → commitEdit
   (CReplace {}, StagedReplacement _ _) → commitEdit
+  (CReplace {}, StagedOvertaken) → commitEdit
   -- THE SETTLEMENT OF A REGIONAL SNAPSHOT: in this one transaction the result becomes the service's
   -- untaken result and its charge shrinks from the admission's reservation to the exact footprint of the
   -- copied value (never less), which it keeps until its release
@@ -1440,7 +1442,7 @@ commitStaged svc st rid req sg = case (reqCmd req, stagedWork sg) of
             -- an unchanged success commits its receipt in this same transaction, with the revision it found
             modifySt svc $ \s →
               s
-                { stateRequests = Map.insert rid req {reqPhase = Done, reqModel = False} (stateRequests s)
+                { stateRequests = Map.insert rid (settledEdit req) (stateRequests s)
                 , stateArenas = maybe (stateArenas s) (\t → Map.adjust (\a → a {arenaReceipts = t}) aid (stateArenas s)) table
                 }
             endpointSettle ep . Succeeded $ case (reqCmd req, reqReceipt req) of

@@ -323,7 +323,7 @@ pauseArena svc aid condition fault = do
               (stateArenas s)
         , stateFaultEpoch = if added then epoch else stateFaultEpoch s
         }
-    forM_ [rid | (rid, req) ← Map.toList (stateRequests st), reqArena req == Just aid, isPendingRemoval req] $ \rid →
+    forM_ [rid | (rid, req) ← Map.toList (stateRequests st), reqArena req == Just aid, isPendingRemoval st req] $ \rid →
       terminate svc rid (Failed (StorageFailed fault))
   where
     -- what failed where: an I/O failure names its operation, an integrity failure is a read
@@ -334,7 +334,8 @@ pauseArena svc aid condition fault = do
       IoRead → Just FaultRead
       IoWrite → Just FaultWrite
       _ → Nothing
-    isPendingRemoval req = isEdit req && not (isDone req)
+    -- an overtaken replacement needs no storage: its stale outcome stands through a pause
+    isPendingRemoval st req = isEdit req && not (isDone req) && not (overtaken st req)
 
 -- ---------------------------------------------------------------------------
 -- Opening
@@ -839,7 +840,7 @@ stepGatherTask svc key deliver = do
       RegionalRead b → endBuild current b
       ProbeRead {} → current
     ownerAlive st = case key of
-      GatherRequest rid → Map.member rid (stateRequests st)
+      GatherRequest rid → requestReads st rid
       GatherJob jid → any (\j → R.jobId j == jid && R.jobPhase j == R.JobRunningPhase) (R.modelJobs (stateModel st))
 
 -- ---------------------------------------------------------------------------
