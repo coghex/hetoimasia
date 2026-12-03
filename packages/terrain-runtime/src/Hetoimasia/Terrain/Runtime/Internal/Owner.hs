@@ -31,7 +31,7 @@ module Hetoimasia.Terrain.Runtime.Internal.Owner
 import Control.Applicative ((<|>))
 import Control.Concurrent.STM
 import Control.Exception (Exception, SomeAsyncException, SomeException, evaluate, fromException, mask_, onException, rethrowIO, throwIO, try, tryWithContext, uninterruptibleMask_)
-import Control.Monad (forM, forM_, unless, void, when)
+import Control.Monad (foldM, forM, forM_, unless, void, when)
 import Data.Int (Int64)
 import Data.List (sortOn)
 import qualified Data.Map.Strict as Map
@@ -45,7 +45,7 @@ import Hetoimasia.Foundation.Log (Component, logError, logInfo, unsafeComponent)
 import Hetoimasia.Foundation.Resource (Scoped, composeCleanup)
 import Hetoimasia.Foundation.Worker (StopToken, WorkerDefinition, stopRequested, workerDefinition)
 import Hetoimasia.Terrain.Cell (Cell (..), Column (..))
-import Hetoimasia.Terrain.Changes (narrowedCell)
+import Hetoimasia.Terrain.Changes (CellReplacement (..), narrowedCell)
 import Hetoimasia.Terrain.Coordinate (axisValue, RegionCoord (..), decomposeTile, regionLevels)
 import qualified Hetoimasia.Terrain.Query as Q
 import qualified Hetoimasia.Terrain.Discovery as D
@@ -433,7 +433,7 @@ readsYieldToGrant st adm sn = do
       A.StagingCredit b → A.StagingCredit (max A.minGrantBytes (b - min b bufferBytes))
       A.ControlCredit b → A.ControlCredit (max A.minGrantBytes (b - min b recordBytes))
     transactionArena = \case
-      ContendRemoval _ a _ _ → Just a
+      ContendRemoval _ a _ → Just a
       ContendDiscovery a → Just a
       ContendReclaim a → Just a
       ContendWriteProbe _ a _ → Just a
@@ -454,7 +454,7 @@ grantStuck st adm sn
         _ → False
   where
     transactionArena = \case
-      ContendRemoval _ a _ _ → Just a
+      ContendRemoval _ a _ → Just a
       ContendDiscovery a → Just a
       ContendReclaim a → Just a
       ContendWriteProbe _ a _ → Just a
@@ -473,7 +473,7 @@ grantable st adm = do
     fits = \case
       ContendGrowth {} → True
       ContendRelease {} → True
-      ContendRemoval _ a _ _ → txnFits a
+      ContendRemoval _ a _ → txnFits a
       ContendDiscovery a → txnFits a
       ContendReclaim a → txnFits a
       ContendWriteProbe _ a _ → txnFits a
@@ -491,6 +491,7 @@ isDataCmd = \case
   CSurface {} → True
   CRemove {} → True
   CNarrow {} → True
+  CReplace {} → True
   CKnowledge {} → True
   _ → False
 
@@ -563,6 +564,7 @@ pickRequestWork svc st adm open holdReads = do
           && case cmd of
             CRemove {} → maybe False ((== 0) . R.requestResidentDeferred) (Map.lookup rid reqInfo)
             CNarrow {} → maybe False ((== 0) . R.requestResidentDeferred) (Map.lookup rid reqInfo)
+            CReplace {} → maybe False ((== 0) . R.requestResidentDeferred) (Map.lookup rid reqInfo)
             _ → True
     regionOk aid d = case Map.lookup (aid, R.demandRegion d) regionCov of
       Just (cover, False) → R.coverageSubset (R.demandCoverage d) cover
@@ -634,7 +636,7 @@ perform svc = \case
       forM_ (if g then internalPlace contender else Nothing) $ \place → modifySt svc (\s → s {stateInternalLast = Just place})
       pure g
     when granted . probe svc $ case contender of
-      ContendRemoval rid aid _ _ → PointGranted (Just rid) aid
+      ContendRemoval rid aid _ → PointGranted (Just rid) aid
       ContendGrowth rid aid _ → PointGranted (Just rid) aid
       ContendRelease rid aid → PointGranted (Just rid) aid
       ContendDiscovery aid → PointGranted Nothing aid
@@ -994,6 +996,13 @@ stageFromRuns svc rid runs revision = do
                 Just (Left failure) → atomically (terminate svc rid (Failed (HostFailure (Text.pack ("preparation failed: " <> show failure)))))
                 Just (Right (Left why)) → atomically (terminate svc rid (Failed (HostFailure (Text.pack ("preparation refused: " <> why)))))
                 Just (Right (Right prepared)) → void $ stage svc rid (Just aid) revision (StagedEdit prepared)
+            -- A REPLACEMENT is judged on the cells as the runs it read leave them, and only the verdict is kept: the
+            -- arbitration settles one that is stale, unchanged or refused, and the slot plans one that advances
+            CReplace entries _ →
+              running svc rid (tryNonAsync (probe svc (PointStaging rid) >> evaluate (judgeReplacement (arenaSource arena) changes entries))) >>= \case
+                Nothing → pure ()
+                Just (Left failure) → atomically (terminate svc rid (Failed (HostFailure (Text.pack ("preparation failed: " <> show failure)))))
+                Just (Right verdict) → void $ stage svc rid (Just aid) revision (StagedReplacement verdict)
             _ → answer req aid (readAnswer config aid revision (arenaSource arena) changes cmd)
   where
     config = serviceConfig svc
@@ -1254,6 +1263,7 @@ commitWaits st open rid req sg
       -- a removal that changes content takes the slot; one of air commits here
       (CRemove {}, StagedEdit _) → stagedEditEffectOf st req sg == Just EditAdvances || not fresh
       (CNarrow {}, StagedEdit _) → stagedEditEffectOf st req sg == Just EditAdvances || not fresh
+      (CReplace {}, StagedReplacement _) → stagedEditEffectOf st req sg == Just EditAdvances || not fresh
       (_, StagedAnswer _) → not fresh
       (CRetry, StagedRetry _) → not fresh
       -- a growth or a release takes the slot
@@ -1279,15 +1289,12 @@ commitStaged svc st rid req sg = case (reqCmd req, stagedWork sg) of
     settleAnswer answer
     pure (CommitDone Nothing Nothing)
   -- AN EDIT IS DISPATCHED ON ITS EFFECT, the same 'editEffect' the staged-effect query answers: one that advances the revision takes the
-  -- slot (the storage writer); one the commit will settle stale (its precondition is past, or a narrowing's observed cell is not the
-  -- cell now) settles here, in the host-granted arbitration, and never reaches storage; one that changes nothing commits unchanged
-  (cmd@(CRemove {}), StagedEdit prepared) → withFresh $ \aid arena → case editEffect cmd prepared aid arena of
-    EditAdvances → pure CommitWaiting
-    EditStale → settleFailure StaleView
-    EditUnchanged → commitAir aid arena
-  (cmd@(CNarrow {}), StagedEdit prepared) → withFresh $ \aid arena → case editEffect cmd prepared aid arena of
-    EditAdvances → pure CommitWaiting
-    _ → settleFailure StaleView
+  -- slot (the storage writer); one the commit will settle stale (its precondition is past, or an observed cell is not the cell now) or
+  -- refuse by the detour test settles here, in the host-granted arbitration, and never reaches storage; one that changes nothing
+  -- commits unchanged
+  (CRemove {}, StagedEdit _) → commitEdit
+  (CNarrow {}, StagedEdit _) → commitEdit
+  (CReplace {}, StagedReplacement _) → commitEdit
   -- THE SETTLEMENT OF A REGIONAL SNAPSHOT: in this one transaction the result becomes the service's
   -- untaken result and its charge shrinks from the admission's reservation to the exact footprint of the
   -- copied value (never less), which it keeps until its release
@@ -1407,8 +1414,14 @@ commitStaged svc st rid req sg = case (reqCmd req, stagedWork sg) of
     settleFailure failure = do
       terminateWith False svc rid (Failed failure)
       pure (CommitDone Nothing Nothing)
-    -- Removing air changes nothing: no history, no obligation, no revision; the
-    -- reservations return and the result is kept until it is taken.
+    commitEdit = withFresh $ \aid arena → case editEffect (reqCmd req) (stagedWork sg) aid arena of
+      Just EditAdvances → pure CommitWaiting
+      Just EditStale → settleFailure StaleView
+      Just EditSeals → settleFailure MaySeal
+      Just EditUnchanged → commitAir aid arena
+      Nothing → pure CommitWaiting
+    -- An edit that changes nothing (removing air, a replacement whose cells are already final) writes no history, no
+    -- obligation and no revision; the reservations return and the result is kept until it is taken.
     commitAir aid arena = do
          -- the table as it stands now: the host's eligibility callback ran earlier in this transaction and may have acknowledged
          -- another operation, which a settlement of the table read before it would put back
@@ -1423,13 +1436,15 @@ commitStaged svc st rid req sg = case (reqCmd req, stagedWork sg) of
                 { stateRequests = Map.insert rid req {reqPhase = Done, reqModel = False} (stateRequests s)
                 , stateArenas = maybe (stateArenas s) (\t → Map.adjust (\a → a {arenaReceipts = t}) aid (stateArenas s)) table
                 }
-            endpointSettle ep (Succeeded (ARemoved (RemoveAnswer aid (arenaRevision arena) False)))
+            endpointSettle ep . Succeeded $ case (reqCmd req, reqReceipt req) of
+              (CReplace {}, Just op) → AReplaced (ReplaceAnswer op aid (arenaRevision arena) False)
+              _ → ARemoved (RemoveAnswer aid (arenaRevision arena) False)
             pure (CommitDone (Just aid) (Just (arenaRevision arena)))
       where
         settledReceipt held = case reqReceipt req of
           Nothing → Right (Just held)
           Just claim → case settleSlot rid claim (EditReceipt aid (arenaRevision arena) False) held of
-            Nothing → Left "an unchanged removal's receipt slot is not its reservation"
+            Nothing → Left "an unchanged edit's receipt slot is not its reservation"
             Just table → Right (Just table)
     -- RECOVERY IS DECIDED LIKE PUBLICATION: the conditions the probe certified, and the capacity pause
     -- when the supported next transaction fits beside the protected reserve, are cleared HERE, in the
@@ -1494,21 +1509,27 @@ publishSlot svc task tid plan = do
         SlotWriteProbe _ → failWith svc (OwnerDefect "a write probe reached a store transaction's publication") []
         SlotRemoval rid → case Map.lookup rid (stateRequests st) of
           Just req
-            | Just (tile, precondition, left, settled) <- editOf (reqCmd req)
+            | Just (precondition, cells, settled) <- editOf req
             , StagedPhase sg <- reqPhase req
-            , StagedEdit _ <- stagedWork sg → do
+            , isJust (stagedEditEffectOf st req sg) → do
                 let newContent = D.authContent (effAuthority (plEffects plan))
-                    (region, _) = decomposeTile tile
-                    generation = regionGenerationOf st aid region
+                    regions = Set.toList (Set.fromList [fst (decomposeTile tile) | (tile, _) <- cells])
+                    -- the cells are patched in one at a time; the growth of each is its region's
+                    patch (palette, resident, grown) (tile, left) = do
+                      (palette', resident', growth) <- rebuildCell palette resident tile left
+                      Right (palette', resident', Map.insertWith (+) (fst (decomposeTile tile)) growth grown)
                 unless (effTerrain (plEffects plan)) $
                   failWith svc (OwnerDefect "an edit staged as a change planned no change of terrain") []
-                rebuilt <- evaluate (rebuildCell (arenaPalette arena) (arenaResident arena) tile left)
-                case (rebuilt, generation) of
-                  (Right (palette, resident, growth), Just g) → do
+                rebuilt <- evaluate (foldM patch (arenaPalette arena, arenaResident arena, Map.empty) cells)
+                case (rebuilt, traverse (\region -> (,) region <$> regionGenerationOf st aid region) regions) of
+                  (Right (palette, resident, growths), Just generations) → do
                     _ <- evaluate palette
                     _ <- evaluate resident
-                    pure (Just (ForEdit rid tile precondition (settled (RemoveAnswer aid newContent True)) g palette resident growth))
-                  (Left why, _) → failWith svc (OwnerDefect (Text.pack ("the edited cell's segment could not be rebuilt: " <> why))) []
+                    edited <- forM generations $ \(region, g) -> do
+                      growth <- evaluate (Map.findWithDefault 0 region growths)
+                      pure (EditedRegion region g growth)
+                    pure (Just (ForEdit rid precondition (settled newContent) edited palette resident))
+                  (Left why, _) → failWith svc (OwnerDefect (Text.pack ("an edited cell's segment could not be rebuilt: " <> why))) []
                   (_, Nothing) → failWith svc (OwnerDefect "an edit's region is not resident at its decision") []
           -- the request ended: the next step cancels the run
           _ → pure Nothing
@@ -1535,10 +1556,15 @@ publishSlot svc task tid plan = do
                   forM_ (Map.lookup rid (stateRequests s)) (releaseReq svc rid)
                 failWith svc (ProviderDefect (Text.pack ("the publication decision failed: " <> show failure))) []
   where
-    -- the cell, precondition, the cell an edit leaves and the answer's constructor, of a whole-cell removal or a narrowing
-    editOf = \case
-      CRemove tile precondition → Just (tile, precondition, Air, ARemoved)
-      CNarrow tile expected target precondition → (\left → (tile, precondition, left, ANarrowed)) <$> narrowedCell expected target
+    -- the precondition, the cells an edit leaves and the answer at the revision it commits, of a whole-cell removal, a
+    -- narrowing or a replacement
+    editOf req = case reqCmd req of
+      CRemove tile precondition → Just (precondition, [(tile, Air)], \rev → ARemoved (RemoveAnswer (slotArena task) rev True))
+      CNarrow tile expected target precondition →
+        (\left → (precondition, [(tile, left)], \rev → ANarrowed (RemoveAnswer (slotArena task) rev True))) <$> narrowedCell expected target
+      CReplace entries precondition →
+        (\op → (Just precondition, [(replaceTile e, replaceFinal e) | e <- entries], \rev → AReplaced (ReplaceAnswer op (slotArena task) rev True)))
+          <$> reqReceipt req
       _ → Nothing
     removalOf = \case
       SlotRemoval rid → Just rid

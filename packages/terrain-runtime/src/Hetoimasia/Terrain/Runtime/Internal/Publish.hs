@@ -1,7 +1,7 @@
 -- | THE ONE PUBLICATION DECISION of the backed terrain owner (TRA-22, requirement 3).
 --
 -- Every new committed root of every arena becomes authoritative here and nowhere else: a
--- removal or narrowing with its connection obligation, a discovery batch, a reclamation step and a
+-- removal, narrowing or replacement with its connection obligations, a discovery batch, a reclamation step and a
 -- creator's growth all pass 'decide'. It is ONE transaction that rechecks what the
 -- publication assumes and, when every check holds, writes the forced new state, retires
 -- the transaction's slot and its credits and delivers the request's result, all at once.
@@ -30,9 +30,9 @@
 --    this one.
 -- 4. For a request: it is still in the table, and its staging is still current.
 -- 5. For a request: the host's 'endpointEligible'.
--- 6. For a removal or a narrowing: its content precondition still holds (@stale_view@).
--- 7. For a removal or a narrowing: the cell's region is still resident with the generation the rebuild
---    was computed over.
+-- 6. For an edit: its content precondition still holds (@stale_view@).
+-- 7. For an edit: each region it changes is still resident with the generation the rebuild was computed
+--    over.
 --
 -- Then the writes, none of which can fail on a state the checks admitted: the accounting
 -- model's events (a refusal there is an accounting DEFECT: the transaction is abandoned
@@ -51,6 +51,7 @@
 module Hetoimasia.Terrain.Runtime.Internal.Publish
   ( Decision (..)
   , DecisionFor (..)
+  , EditedRegion (..)
   , Verdict (..)
   , prepareDecision
   , prepareGrowthDecision
@@ -69,7 +70,7 @@ import Data.Text (Text)
 import qualified Data.Text as Text
 import Data.Word (Word64)
 import qualified Hetoimasia.Terrain.Discovery as D
-import Hetoimasia.Terrain.Coordinate (TileCoord, decomposeTile)
+import Hetoimasia.Terrain.Coordinate (RegionCoord)
 import Hetoimasia.Terrain.Palette (Palette)
 import qualified Hetoimasia.Terrain.Residency as R
 import Hetoimasia.Terrain.Residency (ArenaId, RequestId, Revision (..))
@@ -114,15 +115,17 @@ data Decision = Decision
 
 -- | What the publication is for, with what it delivers.
 data DecisionFor
-  = -- | A whole-cell removal or a narrowing with its obligation: the request, the cell and its precondition, the
-    -- answer it settles with, the region's generation the rebuild was computed over, and the rebuild
-    -- (palette, resident detail, the bytes the rebuilt segment grew).
-    ForEdit !RequestId !TileCoord !(Maybe Precondition) !Answer !Word64 !Palette !Resident !Word64
+  = -- | A whole-cell removal, a narrowing or a replacement with its obligations: the request and its precondition,
+    -- the answer it settles with, each region it changes, and the rebuild (palette and resident detail).
+    ForEdit !RequestId !(Maybe Precondition) !Answer ![EditedRegion] !Palette !Resident
   | -- | A discovery batch or a reclamation step: no request, no settlement.
     ForBatch
   | -- | A creator's growth: the backend's prepared extra range is committed with the
     -- store's cap and the request's answer.
     ForGrowth !RequestId !PreparedGrowth !GrowAnswer
+
+-- | One region an edit changes: the generation its rebuild was computed over and the bytes the rebuilt detail grew.
+data EditedRegion = EditedRegion !RegionCoord !Word64 !Word64
 
 -- | How a decision ended. Only 'Committed' wrote anything.
 data Verdict
@@ -230,7 +233,7 @@ decide svc credit dec = do
             slotDone True
             markFreed svc
             pure (Committed (decAuthority dec))
-          ForEdit rid tile precondition answer generation palette resident growth → case Map.lookup rid (stateRequests st) of
+          ForEdit rid precondition answer edited palette resident → case Map.lookup rid (stateRequests st) of
             Nothing → pure LostToEnd
             Just asked
               | not (stagedCurrent asked arena) → pure StagingMoved
@@ -252,23 +255,29 @@ decide svc credit dec = do
                               terminateWith False svc rid (Failed StaleView)
                               pure LostToEnd
                           | otherwise → do
-                              let (region, _) = decomposeTile tile
-                              unless (regionGeneration now aid region == Just generation) $
-                                throwSTM (DecisionDefect "the cell's region changed between the rebuild and the decision")
-                              modelEvent (R.RemovalCommitted rid (D.authContent (decAuthority dec)) 0 growth)
-                              -- the commit is backed already: the region's detail is a cache again at once, with no
+                              forM_ edited $ \(EditedRegion region generation _) →
+                                unless (regionGeneration now aid region == Just generation) $
+                                  throwSTM (DecisionDefect "an edited region changed between the rebuild and the decision")
+                              let content = D.authContent (decAuthority dec)
+                              -- every region of the edit changes at the one revision
+                              case (reqCmd req, edited) of
+                                (CReplace {}, _) → modelEvent (R.ReplacementCommitted rid content 0 [(region, growth) | EditedRegion region _ growth ← edited])
+                                (_, [EditedRegion _ _ growth]) → modelEvent (R.RemovalCommitted rid content 0 growth)
+                                _ → throwSTM (DecisionDefect "a removal or a narrowing changes one region")
+                              -- the commit is backed already: each region's detail is a cache again at once, with no
                               -- transfer and no duplicate (requirement 6: offload needs no new authoritative write)
-                              modelEvent (R.BeginHandoff aid region 0)
-                              modelEvent (R.HandoffConfirmed aid region)
+                              forM_ edited $ \(EditedRegion region _ _) → do
+                                modelEvent (R.BeginHandoff aid region 0)
+                                modelEvent (R.HandoffConfirmed aid region)
                               -- THE RECEIPT COMMITS WITH THE EXCHANGE: the slot the request reserved is settled with the answer this
                               -- transaction delivers, in this same write of the arena. A slot that is not this request's reservation is
                               -- an accounting defect: nothing is written.
                               receipts ← case (reqReceipt req, answer) of
-                                (Just claim, ARemoved committed) →
-                                  case settleSlot rid claim (EditReceipt (removeIncarnation committed) (removeRevision committed) (removeChangedFlag committed)) (arenaReceipts cur) of
+                                (Just claim, AReplaced committed) →
+                                  case settleSlot rid claim (EditReceipt (replacedIncarnation committed) (replacedRevision committed) (replacedChanged committed)) (arenaReceipts cur) of
                                     Nothing → throwSTM (DecisionDefect "a committed edit's receipt slot is not its reservation")
                                     Just table → pure (Just table)
-                                (Just _, _) → throwSTM (DecisionDefect "a receipted edit settles with an answer that is no removal's")
+                                (Just _, _) → throwSTM (DecisionDefect "a receipted edit settles with an answer that is no replacement's")
                                 (Nothing, _) → pure Nothing
                               commitStore receipts [(rid, palette, resident)]
                               modifySt svc (\s → s {stateRequests = Map.insert rid req {reqPhase = Done, reqModel = False} (stateRequests s)})
@@ -346,7 +355,7 @@ decide svc credit dec = do
           }
     -- the edit is stale on the arena as it is now, decided by the one function the staged-effect query answers by
     editIsStale req precondition arena = case reqPhase req of
-      StagedPhase sg | StagedEdit prepared <- stagedWork sg → editEffect (reqCmd req) prepared (decArena dec) arena == EditStale
+      StagedPhase sg | Just effect <- editEffect (reqCmd req) (stagedWork sg) (decArena dec) arena → effect == EditStale
       _ → preconditionStale (decArena dec) arena precondition
     stagedCurrent req arena = case reqPhase req of
       StagedPhase sg → stagedRevision sg == arenaRevision arena
@@ -362,7 +371,7 @@ decide svc credit dec = do
             , r /= rid
             , reqArena q == Just aid
             , case reqPhase q of Done → False; _ → True
-            , case reqCmd q of CRemove {} → True; CNarrow {} → True; CCell {} → True; CColumn {} → True; CSurface {} → True; CKnowledge {} → True; _ → False
+            , case reqCmd q of CRemove {} → True; CNarrow {} → True; CReplace {} → True; CCell {} → True; CColumn {} → True; CSurface {} → True; CKnowledge {} → True; _ → False
             ]
       forM_ others (readmitSTM svc)
     regionGeneration st aid region =

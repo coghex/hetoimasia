@@ -20,6 +20,10 @@ module Hetoimasia.Terrain.Runtime.Internal.Content
   , prepareNarrowing
   , rebuildCell
 
+    -- * Replacement
+  , ReplaceVerdict (..)
+  , judgeReplacement
+
     -- * Snapshots
   , restrictResident
 
@@ -33,6 +37,8 @@ import Data.Word (Word64)
 import Hetoimasia.Terrain.Cell
 import Hetoimasia.Terrain.Changes
 import Hetoimasia.Terrain.Coordinate
+import Hetoimasia.Terrain.Discovery (replacementSeals)
+import qualified Hetoimasia.Terrain.Query as Q
 import Hetoimasia.Terrain.Palette (Palette, internCell)
 import Hetoimasia.Terrain.Residency
 import Hetoimasia.Terrain.Resident
@@ -173,6 +179,30 @@ prepareNarrowing limits source changes tile expected target = case narrowCell li
         , preparedWorking = working
         , preparedRetained = if after > before then fromIntegral (after - before) else 0
         }
+
+-- | What a replacement is over the cells as they were read. It is decided in this order: an observation that differs,
+-- then no change, then the detour test.
+data ReplaceVerdict
+  = -- | An observed cell is not the cell now.
+    ReplaceStale
+  | -- | Every final cell equals the cell now.
+    ReplaceUnchanged
+  | -- | It changes a cell and the detour test refuses the solid it adds.
+    ReplaceSeals
+  | -- | It changes a cell and may proceed.
+    ReplaceAdvances
+  deriving stock (Eq, Show)
+
+-- | Judge resolved entries over source plus changes. The changes hold the runs of the columns around every entry, at the
+-- levels the detour test reads. Total and pure: nothing of the changes is kept by the verdict.
+judgeReplacement ∷ Source → Changes → [CellReplacement] → ReplaceVerdict
+judgeReplacement source changes entries
+  | any (\e → observationStale source e (cellOf (replaceTile e))) entries = ReplaceStale
+  | all (\e → replaceFinal e == cellOf (replaceTile e)) entries = ReplaceUnchanged
+  | replacementSeals cellOf entries = ReplaceSeals
+  | otherwise = ReplaceAdvances
+  where
+    cellOf = Q.cellAt source changes
 
 -- | THE RESIDENT DETAIL OF AN EDITED CELL IS PATCHED, NEVER RE-DERIVED: the segment holding the cell
 -- keeps every other cell as it was and the cell becomes the one the edit left (air for a removal, the

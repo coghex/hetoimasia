@@ -35,6 +35,7 @@ module Hetoimasia.Terrain.Runtime.Internal.Types
   , ColumnAnswer (..)
   , SurfaceAnswer (..)
   , RemoveAnswer (..)
+  , ReplaceAnswer (..)
   , RegionBorrow (..)
   , Failure (..)
   , Refused (..)
@@ -67,6 +68,7 @@ module Hetoimasia.Terrain.Runtime.Internal.Types
   , creatorFresh
   , isCreatorCommand
   , StagedWork (..)
+  , recordBytesOf
   , ReqPhase (..)
   , Req (..)
 
@@ -160,6 +162,7 @@ import Data.Word (Word64)
 import Hetoimasia.Foundation.Log (Logger)
 import Hetoimasia.Foundation.Worker (WorkerDefinition)
 import Hetoimasia.Terrain.Cell
+import Hetoimasia.Terrain.Changes (CellReplacement)
 import Hetoimasia.Terrain.Coordinate (RegionCoord, TileCoord)
 import Hetoimasia.Terrain.Palette (Palette, PaletteError)
 import Hetoimasia.Terrain.Query (Occupied, QueryError, QueryLimits, Run)
@@ -168,6 +171,7 @@ import Hetoimasia.Terrain.Residency
   ( ArenaId (..)
   , Coverage
   , BusyReason
+  , commandRecordBytes
   , HoldId
   , JobId
   , LimitError
@@ -192,7 +196,7 @@ import qualified Hetoimasia.Terrain.Runtime.Backed.Query as Query
 import qualified Hetoimasia.Terrain.Runtime.Backed.Growth as Growth
 import qualified Hetoimasia.Terrain.Runtime.Backed.Txn as Txn
 import qualified Hetoimasia.Terrain.Runtime.Backed.WriteProbe as WriteProbe
-import Hetoimasia.Terrain.Runtime.Internal.Content (Prepared)
+import Hetoimasia.Terrain.Runtime.Internal.Content (Prepared, ReplaceVerdict)
 import Hetoimasia.Terrain.Runtime.Internal.Receipts (ReceiptTable)
 import Hetoimasia.Terrain.Runtime.Receipt (OperationId)
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Service (Backing, StorageService, Ticket)
@@ -321,6 +325,8 @@ data Answer
   | ARemoved !RemoveAnswer
   | -- | A conditional corner edit: the same answer as a removal's (incarnation, committed content revision, changed).
     ANarrowed !RemoveAnswer
+  | -- | A replacement of one or two observed cells, or the replay of its retained receipt.
+    AReplaced !ReplaceAnswer
   | -- | The creator's growth: the allowance now committed, and whether it changed (an
     -- equal size succeeds idempotently with nothing changed).
     AGrown !GrowAnswer
@@ -402,6 +408,16 @@ data RemoveAnswer = RemoveAnswer
   }
   deriving stock (Eq, Show)
 
+-- | A replacement's: the operation it answers, the incarnation, the content revision the deciding transaction committed
+-- (the arena's own when nothing changed) and whether it changed terrain. A replay delivers the original one.
+data ReplaceAnswer = ReplaceAnswer
+  { replacedOperation ∷ !OperationId
+  , replacedIncarnation ∷ !ArenaId
+  , replacedRevision ∷ !Revision
+  , replacedChanged ∷ !Bool
+  }
+  deriving stock (Eq, Show)
+
 -- | The expected domain failures, with bounded attribution.
 data Failure
   = NotFound
@@ -409,6 +425,9 @@ data Failure
   | StaleView
   | -- | The operation identity is held for a different request (settled or not): nothing was changed.
     IdentityConflict
+  | -- | The replacement adds solid and the local detour test cannot show that the space around it stays connected: neither
+    -- cell was changed and nothing was kept. It says nothing about staleness or storage.
+    MaySeal
   | -- | The request was overtaken by a committed edit and can no longer be admitted
     -- (its demand left the configured extent, or the retained edits are full).
     Superseded !Text
@@ -686,6 +705,10 @@ data Cmd
   | CRemove !TileCoord !(Maybe Precondition)
   | -- | A conditional narrowing: the cell the caller observed, the corners it keeps, and its precondition.
     CNarrow !TileCoord !Cell !CornerMask !(Maybe Precondition)
+  | -- | A replacement of one or two observed cells, in the order of their positions, with the source's own materials in
+    -- the final cells, under the precondition of the incarnation and revision the caller observed. Its operation identity
+    -- is the request's ('reqReceipt').
+    CReplace ![CellReplacement] !Precondition
   | -- | What is known of a cell.
     CKnowledge !TileCoord
   | -- | A regional snapshot of these regions, charged to this hold from admission to release.
@@ -698,6 +721,13 @@ data Cmd
     -- operation, or the conflict of an identity held for another request. It reads nothing and changes nothing; it settles through
     -- the owner's arbitration like every other request, with its host's eligibility and the provider-defect handling of a delivery.
     CFixed !(Either Failure Answer)
+
+-- | The accounted bytes the service's own record of a request holds, charged to the retained bank until it is taken, discarded
+-- or cancelled: a one-region command record, and for a replacement the command record of one region for each of its cells.
+recordBytesOf ∷ Cmd → Word64
+recordBytesOf = \case
+  CReplace entries _ → commandRecordBytes (fromIntegral (length entries))
+  _ → commandRecordBytes 1
 
 -- | Prepared work, tagged with the incarnation and revision it was built for.
 data Staged = Staged
@@ -758,6 +788,8 @@ data StagedWork
   = StagedAnswer !Answer
   | -- | The staged content change of a whole-cell removal or of a narrowing.
     StagedEdit !Prepared
+  | -- | What a replacement found when its cells were read: only the verdict is kept.
+    StagedReplacement !ReplaceVerdict
   | -- | An attach, decided in the arbitration itself.
     StagedControl
   | -- | A request whose outcome was fixed at its admission ('CFixed'), delivered in the arbitration itself.

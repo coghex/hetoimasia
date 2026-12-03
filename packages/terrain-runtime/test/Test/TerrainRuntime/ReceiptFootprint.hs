@@ -27,7 +27,7 @@ spec = describe "An arena's full receipt table, measured" $
         let entries = [ReceiptEntry (tile n 0 5) solid Air, ReceiptEntry (tile n 0 50) held held]
             asked = either (error . show) id (mkReceiptRequest (ArenaId 0) (Revision (fromInteger n)) entries)
             identity = fromMaybe (error "identity") (mkOperationId (n + 1))
-        void (okOf (receiptedRemoveAt svc lease identity asked) >>= await svc >>= expectSuccess)
+        void (okOf (replaceAt svc lease identity asked) >>= await svc >>= expectSuccess)
       atomically (inspectReceiptsSTM svc lease) >>= (`shouldBe` Just (receiptSlots, 0))
       -- the table as the arena holds it, evaluated: a lazy selector of it would be what is measured otherwise
       table ← atomically (inspectReceiptTableSTM svc lease) >>= maybe (fail "no table") evaluate

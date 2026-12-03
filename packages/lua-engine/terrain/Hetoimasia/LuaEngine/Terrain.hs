@@ -1135,6 +1135,7 @@ failureReply = \case
   ArenaClosed → ProviderExpected closedFailure
   StaleView → expected "stale_view" "the displayed snapshot is no longer the arena's content"
   IdentityConflict → ProviderFailure "terrain: an operation identity conflict reached the value conversion (no Lua schema in this slice)"
+  MaySeal → ProviderFailure "terrain: a refused replacement reached the value conversion (no Lua schema in this slice)"
   Definition err → expected "definition" ("the definition was refused: " <> Text.pack (take 400 (show err)))
   TooLarge _ → expected "too_large" "the complete answer has more than 1024 runs: narrow the range"
   SourceFailure why → expected "source_failure" (Text.take 400 why)
@@ -1308,6 +1309,7 @@ answerReply ceiling' = \case
         )
   ARemoved answer → editReply answer
   ANarrowed answer → editReply answer
+  AReplaced _ → ProviderFailure "terrain: a replacement answer reached the value conversion (no Lua schema in this slice)"
   AOpened _ → ProviderFailure "terrain: a lease answer reached the value conversion"
   AGrown _ → ProviderFailure "terrain: a growth answer reached the value conversion without its arena's status"
   ARetried _ → ProviderFailure "terrain: a retry answer reached the value conversion without its arena's status"

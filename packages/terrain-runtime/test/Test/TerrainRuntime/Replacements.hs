@@ -1,0 +1,463 @@
+-- | Conditional replacements through the production service: one or two observed cells published in one settlement, refused
+-- as 'MaySeal' where placing solid could sever a way through, and replayed from their receipts.
+--
+-- Every race is decided by a gate or a grant, never by a delay, and every example asserts outcomes. The one wait that is
+-- not a gate is for discovery to drain before knowledge beyond the changed cells is read.
+module Test.TerrainRuntime.Replacements (spec) where
+
+import Control.Concurrent.STM
+import Control.Monad (forM, forM_, void, when)
+import Data.List (nub)
+import qualified Data.Map.Strict as Map
+import Data.Maybe (fromMaybe)
+import Data.Word (Word64)
+import Hetoimasia.Terrain.Cell (Cell (..), mkMaterialId)
+import Hetoimasia.Terrain.Coordinate (TileCoord, axisValue, decomposeTile)
+import qualified Hetoimasia.Terrain.Discovery as D
+import Hetoimasia.Terrain.Query (Occupied (..), Run (..))
+import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..), modelRegions, regionCoord)
+import Hetoimasia.Terrain.Runtime
+import Hetoimasia.Terrain.Runtime.Receipt
+import Hetoimasia.Terrain.Runtime.Settlement
+import Hetoimasia.Terrain.Runtime.Storage.Internal.Native (NativeOp (..))
+import Hetoimasia.Terrain.Runtime.Storage.Internal.Types (Errno (..))
+import Hetoimasia.Terrain.Shape (mkCornerMask, mkShapeId)
+import Hetoimasia.Terrain.Source (CellSpec (..), PatchSpec (..), SourceSpec)
+import Test.Hspec
+import Test.TerrainRuntime.Fixtures
+import qualified Test.TerrainRuntime.Storage.Harness as H
+
+type At = (Integer, Integer, Integer)
+
+-- | A cell asked for: where, what the caller observed there and what it asks for.
+type Edit = (At, Cell, Cell)
+
+tileOf ∷ At → TileCoord
+tileOf (x, y, z) = tile x y z
+
+soil, fraction ∷ Cell
+soil = Solid (either (error . show) id (mkMaterialId "soil")) (either (error . show) id (mkShapeId 0))
+fraction = CornerSolid (either (error . show) id (mkMaterialId "soil")) (either (error . show) id (mkCornerMask 14))
+
+-- | Soil fills every column up to level 40 ('soilOverStone'): 'source' is the top soil cell on one side of a region seam,
+-- and 'yard' the air above the flat surface on the other.
+source, yard ∷ At
+source = (15, 0, 39)
+yard = (16, 0, 40)
+
+-- | The one way into the pit 'carveDoorway' digs: solid there leaves the cell below with no way out.
+doorway ∷ At
+doorway = (16, 0, 39)
+
+-- | Move the source cell into the open yard, and into the doorway.
+intoYard, intoDoorway ∷ [Edit]
+intoYard = [(source, soil, Air), (yard, Air, soil)]
+intoDoorway = [(source, soil, Air), (doorway, Air, soil)]
+
+op ∷ Integer → OperationId
+op n = fromMaybe (error "not an operation identity") (mkOperationId n)
+
+requestIn ∷ ArenaId → Revision → [Edit] → ReceiptRequest
+requestIn arena revision edits =
+  either (error . show) id (mkReceiptRequest arena revision [ReceiptEntry (tileOf at) observed final | (at, observed, final) ← edits])
+
+-- | A request of the arena's first incarnation.
+asking ∷ Word64 → [Edit] → ReceiptRequest
+asking revision = requestIn (ArenaId 0) (Revision (fromIntegral revision))
+
+answer ∷ Integer → Word64 → Bool → ReplaceAnswer
+answer n revision = ReplaceAnswer (op n) (ArenaId 0) (Revision (fromIntegral revision))
+
+replaced ∷ Service → ArenaLease → Integer → ReceiptRequest → IO (Either Settlement ReplaceAnswer)
+replaced svc lease n request = okOf (replaceAt svc lease (op n) request) >>= await svc
+
+cellNow ∷ Service → ArenaLease → At → IO Cell
+cellNow svc lease at = cellValue <$> readCell svc lease (tileOf at)
+
+cellsNow ∷ Service → ArenaLease → [At] → IO [Cell]
+cellsNow svc lease = mapM (cellNow svc lease)
+
+slots ∷ Service → ArenaLease → IO (Maybe (Int, Int))
+slots svc lease = atomically (inspectReceiptsSTM svc lease)
+
+revisionOf ∷ Service → ArenaLease → IO Revision
+revisionOf svc lease = maybe (fail "the arena is gone") (pure . viewRevision) =<< inspectArena svc lease
+
+-- | Wait until discovery and reclamation have drained, so that content and knowledge are of one pair of revisions.
+drained ∷ Service → ArenaLease → IO ()
+drained svc lease = waitFor $ do
+  arenaStatusSTM svc lease >>= \case
+    Right st → check (statusDiscovery st == DiscoveryIdle && statusPendingReclaimBytes st == 0)
+    Left _ → retry
+  backedAtRestSTM svc >>= check
+
+-- | What every read says of some cells at one version: the content revision with the cells, and the knowledge revision with
+-- what is known of them.
+data Seen = Seen
+  { seenContent ∷ (Revision, [Cell])
+  , seenKnowledge ∷ (Revision, [D.CellKnowledge])
+  }
+  deriving stock (Eq, Show)
+
+-- | Read the cells through the point, column, resident and regional reads, which must agree on content, and through the
+-- point and regional knowledge reads, which must agree on knowledge.
+views ∷ Service → ArenaLease → [At] → IO Seen
+views svc lease ats = do
+  drained svc lease
+  let tiles = map tileOf ats
+      held = nub (map (fst . decomposeTile) tiles)
+  points ← mapM (readCell svc lease) tiles
+  columns ← forM ats $ \(x, y, z) → okOf (columnAt svc lease (column x y) (range z (z + 1))) >>= await svc >>= expectSuccess
+  knowledge ← forM tiles $ \at → okOf (knowledgeAt svc lease at) >>= await svc >>= expectSuccess
+  resident ← withSnapshot svc lease held (\snapshot → pure (snapshotRevision snapshot, map (snapshotCell snapshot) tiles)) >>= either (fail . show) pure
+  (content, regional, knowledgeAtCopy, regionalKnowledge) ←
+    withRegionSnapshot svc lease held (\case
+      Left settlement → fail (show settlement)
+      Right snapshot → pure (regionSnapshotContentRevision snapshot, map (regionCell snapshot) tiles, regionSnapshotKnowledgeRevision snapshot, map (regionCellKnowledge snapshot) tiles)) >>= either (fail . show) pure
+  let cells = map cellValue points
+      revision = content
+      known = map knowledgeValue knowledge
+  map cellRevision points `shouldBe` map (const revision) points
+  [(columnRevision c, [cell | Run _ cell ← columnAnswerRuns c]) | c ← columns] `shouldBe` [(revision, [cell]) | cell ← cells]
+  resident `shouldBe` (revision, map Known cells)
+  regional `shouldBe` map PartReady cells
+  map knowledgeRevision knowledge `shouldBe` map (const knowledgeAtCopy) knowledge
+  regionalKnowledge `shouldBe` map PartReady known
+  pure (Seen (revision, cells) (knowledgeAtCopy, known))
+
+topOf ∷ Service → ArenaLease → At → IO (Maybe Integer)
+topOf svc lease (x, y, _) = do
+  found ← okOf (surfaceAt svc lease (column x y)) >>= await svc >>= expectSuccess
+  pure (toInteger . axisValue . occupiedLevel <$> surfaceTop found)
+
+-- | Dig two cells below the surface beside the source: the upper one is then the only way into the lower. The arena is at
+-- revision 2 afterwards.
+carveDoorway ∷ Service → ArenaLease → IO ()
+carveDoorway svc lease = forM_ [(16, 0, 39), (16, 0, 38)] (void . removeCell' svc lease . tileOf)
+
+-- | Soil to level 40 with a closed gallery at level 36, from x = 20 to 24.
+gallerySource ∷ SourceSpec
+gallerySource = layered [(Nothing, Just 40, "soil", 0)] [PatchSpec x 0 36 37 SpecAir | x ← [20 .. 24]]
+
+openWith ∷ Service → SourceSpec → IO ArenaLease
+openWith svc spec' = do
+  client ← okOf (registerClient svc)
+  okOf (openArena svc client "main" spec') >>= await svc >>= expectSuccess
+
+-- | A host that grants only what needs no new revision, with what it was told when asked.
+refusing ∷ Service → IO (Endpoint, TVar (Maybe Request), TVar [(StagedEffect, Maybe Bool)], TVar [Settlement])
+refusing svc = do
+  submitted ← newTVarIO Nothing
+  told ← newTVarIO []
+  settled ← newTVarIO []
+  let endpoint =
+        Endpoint
+          { endpointReady = pure ()
+          , endpointEligible =
+              readTVar submitted >>= \case
+                Nothing → pure False
+                Just request →
+                  stagedEditEffect svc request >>= \case
+                    Nothing → pure False
+                    Just effect → do
+                      changes ← stagedRemovalChanges svc request
+                      modifyTVar' told ((effect, changes) :)
+                      pure (effect /= StagedAdvances)
+          , endpointSettle = \s → modifyTVar' settled (s :)
+          , endpointPrepare = Nothing
+          }
+  pure (endpoint, submitted, told, settled)
+
+settledAs ∷ TVar [Settlement] → IO [Settlement]
+settledAs settled = waitFor (readTVar settled >>= \found → check (not (null found)) >> pure found)
+
+-- ---------------------------------------------------------------------------
+-- The application's side of recovery. The engine keeps no journal: a game records what it means to do and what that is
+-- worth under one operation identity, before it asks, and records the credit before it acknowledges.
+
+data Intent = Intent
+  { intentOperation ∷ Integer
+  , intentEdits ∷ [Edit]
+  , intentWorth ∷ Rational
+  }
+
+-- | The credits recorded, by operation: an operation is credited at most once however often it is asked for.
+type Credits = Map.Map Integer Rational
+
+-- | Ask for an intent against the arena as it is and record its credit if it committed. The observations are the log's; the
+-- incarnation and revision are the arena's.
+carryOut ∷ Service → ArenaLease → Credits → Intent → IO (Either Settlement ReplaceAnswer, Credits)
+carryOut svc lease credits intent = do
+  (arena, revision) ← (\found → (cellIncarnation found, cellRevision found)) <$> readCell svc lease (tileOf source)
+  outcome ← replaced svc lease (intentOperation intent) (requestIn arena revision (intentEdits intent))
+  pure (outcome, either (const credits) (const (Map.insert (intentOperation intent) (intentWorth intent) credits)) outcome)
+
+spec ∷ Spec
+spec = describe "A conditional replacement through the live arena" $ do
+  it "commits a source-only fraction and then a full cell across a region seam, each answered by every read, while a held read keeps the old version" $
+    withService defaultConfig $ \svc → do
+      (_, lease) ← openMain svc "main"
+      cellsNow svc lease [source, yard] >>= (`shouldBe` [soil, Air])
+      replaced svc lease 1 (asking 0 [(source, soil, fraction)]) >>= (`shouldBe` Right (answer 1 1 True))
+      was ← views svc lease [source, yard]
+      seenContent was `shouldBe` (Revision 1, [fraction, Air])
+      let held = map (fst . decomposeTile . tileOf) [source, yard]
+          shown snapshot = (snapshotRevision snapshot, map (snapshotCell snapshot . tileOf) [source, yard])
+      outcome ← withSnapshot svc lease held $ \snapshot → do
+        regional ← withRegionSnapshot svc lease held $ \case
+          Left settlement → fail (show settlement)
+          Right copy → do
+            replaced svc lease 2 (asking 1 [(source, fraction, Air), (yard, Air, soil)]) >>= (`shouldBe` Right (answer 2 2 True))
+            (regionSnapshotContentRevision copy, map (regionCell copy . tileOf) [source, yard]) `shouldBe` (Revision 1, [PartReady fraction, PartReady Air])
+        either (fail . show) pure regional
+        shown snapshot `shouldBe` (Revision 1, [Known fraction, Known Air])
+      outcome `shouldBe` Right ()
+      now ← views svc lease [source, yard]
+      seenContent now `shouldBe` (Revision 2, [Air, soil])
+      topOf svc lease source >>= (`shouldBe` Just 38)
+      topOf svc lease yard >>= (`shouldBe` Just 40)
+      settleChecks svc
+
+  it "succeeds unchanged for a pair that asks for what both cells hold, and replays that receipt" $
+    withService defaultConfig $ \svc → do
+      (_, lease) ← openMain svc "main"
+      let asked = asking 0 [(source, soil, soil), (yard, Air, Air)]
+      replaced svc lease 1 asked >>= (`shouldBe` Right (answer 1 0 False))
+      replaced svc lease 1 asked >>= (`shouldBe` Right (answer 1 0 False))
+      revisionOf svc lease >>= (`shouldBe` Revision 0)
+      slots svc lease >>= (`shouldBe` Just (1, 0))
+      settleChecks svc
+
+  it "refuses the exchange into a sole doorway as one that may seal: nothing changes, the reservation is reusable and nothing is credited" $
+    withService defaultConfig $ \svc → do
+      (_, lease) ← openMain svc "main"
+      carveDoorway svc lease
+      let kept = asking 2 [(source, soil, soil)]
+      replaced svc lease 1 kept >>= (`shouldBe` Right (answer 1 2 False))
+      was ← views svc lease [source, doorway, (16, 0, 38)]
+      held ← slots svc lease
+      (outcome, credits) ← carryOut svc lease Map.empty (Intent 2 intoDoorway (1 / 16))
+      outcome `shouldBe` Left (Failed MaySeal)
+      credits `shouldBe` Map.empty
+      views svc lease [source, doorway, (16, 0, 38)] >>= (`shouldBe` was)
+      slots svc lease >>= (`shouldBe` held)
+      replaced svc lease 1 kept >>= (`shouldBe` Right (answer 1 2 False))
+      -- the identity is fresh again: asking for the open yard instead is a new request, and commits
+      replaced svc lease 2 (asking 2 intoYard) >>= (`shouldBe` Right (answer 2 3 True))
+      cellsNow svc lease [source, yard, doorway] >>= (`shouldBe` [Air, soil, Air])
+      settleChecks svc
+
+  it "settles a stale view for a stale destination beside a valid source, for an old revision, and for a request both stale and sealing" $
+    withService defaultConfig $ \svc → do
+      (_, lease) ← openMain svc "main"
+      replaced svc lease 1 (asking 0 [(source, soil, soil), (yard, soil, Air)]) >>= (`shouldBe` Left (Failed StaleView))
+      replaced svc lease 2 (asking 0 [(source, soil, Air), (yard, soil, soil)]) >>= (`shouldBe` Left (Failed StaleView))
+      cellsNow svc lease [source, yard] >>= (`shouldBe` [soil, Air])
+      carveDoorway svc lease
+      -- an unrelated change has moved the revision: a fresh identity must observe it
+      replaced svc lease 3 (asking 0 intoYard) >>= (`shouldBe` Left (Failed StaleView))
+      replaced svc lease 4 (asking 0 intoDoorway) >>= (`shouldBe` Left (Failed StaleView))
+      replaced svc lease 5 (asking 2 [(source, soil, Air), (doorway, soil, soil)]) >>= (`shouldBe` Left (Failed StaleView))
+      cellsNow svc lease [source, yard, doorway] >>= (`shouldBe` [soil, Air, Air])
+      slots svc lease >>= (`shouldBe` Just (0, 0))
+      revisionOf svc lease >>= (`shouldBe` Revision 2)
+      settleChecks svc
+
+  forM_ [("one that would commit", intoYard, StagedAdvances), ("one that may seal", intoDoorway, StagedStale)] $ \(label, edits, staged) →
+    it ("settles a stale view when another edit overtakes a staged pair, for " <> label) $
+      withService defaultConfig $ \svc → do
+        (_, lease) ← openMain svc "main"
+        carveDoorway svc lease
+        host ← newHost False
+        request ← okOf (replaceWith svc (hostEndpoint svc Nothing host) lease (op 1) (asking 2 edits))
+        waitFor (stagedEditEffect svc request >>= check . (== Just staged))
+        void (removeCell' svc lease (tile 0 0 39))
+        grant host
+        waitFor (readTVar (hostSettled host) >>= check . not . null)
+        settledOf host >>= (`shouldBe` [Failed StaleView])
+        cellsNow svc lease [source, yard, doorway] >>= (`shouldBe` [soil, Air, Air])
+        slots svc lease >>= (`shouldBe` Just (0, 0))
+        revisionOf svc lease >>= (`shouldBe` Revision 3)
+        settleChecks svc
+
+  it "commits once a staged pair whose arena published knowledge alone before it was granted, and joins the gallery it opens" $
+    withService defaultConfig $ \svc → do
+      lease ← openWith svc gallerySource
+      let far = (24, 0, 36)
+          beside = (21, 0, 37)
+          floor' = (20, 0, 37)
+      forM_ [(20, 0, 39), (20, 0, 38)] (void . removeCell' svc lease . tileOf)
+      was ← views svc lease [far, beside]
+      map D.cellVoid (take 1 (snd (seenKnowledge was))) `shouldBe` [D.VoidUnknown]
+      map D.cellSolid (drop 1 (snd (seenKnowledge was))) `shouldBe` [D.SolidUnknown]
+      -- the source removal opens the gallery; the destination is in the open yard
+      replaced svc lease 1 (asking 2 [(floor', soil, Air), (yard, Air, soil)]) >>= (`shouldBe` Right (answer 1 3 True))
+      -- discovery of the gallery now publishes knowledge, and no content, while the next pair waits for its grant
+      host ← newHost False
+      waiting ← okOf (replaceWith svc (hostEndpoint svc Nothing host) lease (op 2) (asking 3 [(source, soil, Air), ((17, 0, 40), Air, soil)]))
+      waitFor (stagedEditEffect svc waiting >>= check . (== Just StagedAdvances))
+      waitFor (arenaStatusSTM svc lease >>= \st → check (either (const False) ((== DiscoveryIdle) . statusDiscovery) st))
+      grant host
+      waitFor (readTVar (hostSettled host) >>= check . not . null)
+      settledOf host >>= (`shouldBe` [Succeeded (AReplaced (answer 2 4 True))])
+      now ← views svc lease [far, beside]
+      map D.cellVoid (take 1 (snd (seenKnowledge now))) `shouldBe` [D.VoidKnown]
+      map D.cellSolid (drop 1 (snd (seenKnowledge now))) `shouldBe` [D.SolidKnown]
+      settleChecks svc
+
+  it "publishes neither cell when cancellation wins, and keeps a success that won, which replays after a later edit whatever the entry order" $ do
+    gate ← newDisarmedGate
+    withGatedService defaultConfig alwaysAdmitting (\case PointBeforeCommit _ → True; _ → False) gate $ \svc → do
+      (_, lease) ← openMain svc "main"
+      was ← views svc lease [source, yard]
+      armGate gate
+      cancelled ← okOf (replaceAt svc lease (op 1) (asking 0 intoYard))
+      awaitReached gate
+      cancelPending svc cancelled >>= (`shouldBe` CancelWon)
+      disarmGate gate
+      openGate gate
+      await svc cancelled >>= (`shouldBe` Left Cancelled)
+      views svc lease [source, yard] >>= (`shouldBe` was)
+      slots svc lease >>= (`shouldBe` Just (0, 0))
+      -- the same identity is fresh; this time the success is published before the cancellation, and its reply is never read
+      host ← newHost True
+      request ← okOf (replaceWith svc (hostEndpoint svc Nothing host) lease (op 1) (asking 0 intoYard))
+      waitFor (readTVar (hostSettled host) >>= check . not . null)
+      cancel svc request >>= (`shouldBe` AlreadySettled)
+      retire svc request
+      void (removeCell' svc lease (tile 0 0 39))
+      replaced svc lease 1 (asking 0 (reverse intoYard)) >>= (`shouldBe` Right (answer 1 1 True))
+      cellsNow svc lease [source, yard] >>= (`shouldBe` [Air, soil])
+      revisionOf svc lease >>= (`shouldBe` Revision 2)
+      acknowledgeReceipt svc lease (op 1) >>= (`shouldBe` Right Acknowledged)
+      settleChecks svc
+
+  it "leaves both cells and every committed receipt when the arena's lease is released first, or no receipt slot is free" $ do
+    gate ← newDisarmedGate
+    withGatedService defaultConfig alwaysAdmitting (\case PointBeforeCommit _ → True; _ → False) gate $ \svc → do
+      (_, lease) ← openMain svc "main"
+      client ← okOf (registerClient svc)
+      other ← okOf (attachArena svc client "main") >>= await svc >>= expectSuccess
+      let nothing = asking 0 [(yard, Air, Air)]
+      replaced svc lease 1 nothing >>= (`shouldBe` Right (answer 1 0 False))
+      armGate gate
+      _ ← okOf (replaceAt svc other (op 2) (asking 0 intoYard))
+      awaitReached gate
+      okOf (releaseLease svc other)
+      disarmGate gate
+      openGate gate
+      cellsNow svc lease [source, yard] >>= (`shouldBe` [soil, Air])
+      slots svc lease >>= (`shouldBe` Just (1, 0))
+      forM_ [2 .. fromIntegral receiptSlots] $ \n → replaced svc lease n nothing >>= (`shouldBe` Right (answer n 0 False))
+      (refusedWith <$> replaceAt svc lease (op (fromIntegral receiptSlots + 1)) (asking 0 intoYard)) >>= (`shouldBe` Just (RefusedBusy BusyReceipts))
+      cellsNow svc lease [source, yard] >>= (`shouldBe` [soil, Air])
+      replaced svc lease 1 nothing >>= (`shouldBe` Right (answer 1 0 False))
+      revisionOf svc lease >>= (`shouldBe` Revision 0)
+      settleChecks svc
+
+  it "leaves both cells, the revision and the committed receipts when storage fails" $ do
+    storage ← H.newProbe
+    withServiceSeam quiet defaultConfig alwaysAdmitting noProbe (H.seamFor storage) $ \svc → do
+      (_, lease) ← openMain svc "main"
+      let nothing = asking 0 [(yard, Air, Air)]
+      replaced svc lease 1 nothing >>= (`shouldBe` Right (answer 1 0 False))
+      drained svc lease
+      H.addRule storage 1 (\case OpWriteAt {} → True; _ → False) (H.FailWith (Errno 5))
+      replaced svc lease 2 (asking 0 intoYard) >>= (`shouldSatisfy` \case Left (Failed (StorageFailed _)) → True; _ → False)
+      cellsNow svc lease [source, yard] >>= (`shouldBe` [soil, Air])
+      revisionOf svc lease >>= (`shouldBe` Revision 0)
+      slots svc lease >>= (`shouldBe` Just (1, 0))
+      replaced svc lease 1 nothing >>= (`shouldBe` Right (answer 1 0 False))
+      settleChecks svc
+
+  it "lets a host that refuses any new revision settle a replay, an unchanged pair, a stale one and one that may seal, and withholds a change" $
+    withService defaultConfig $ \svc → do
+      (_, lease) ← openMain svc "main"
+      carveDoorway svc lease
+      let committed = asking 2 [(source, soil, soil)]
+      replaced svc lease 1 committed >>= (`shouldBe` Right (answer 1 2 False))
+      let cases =
+            [ (1, committed, StagedReplay, Succeeded (AReplaced (answer 1 2 False)))
+            , (2, asking 2 [(source, soil, soil), (yard, Air, Air)], StagedUnchanged, Succeeded (AReplaced (answer 2 2 False)))
+            , (3, asking 2 [(source, soil, Air), (yard, soil, soil)], StagedStale, Failed StaleView)
+            , (4, asking 2 intoDoorway, StagedStale, Failed MaySeal)
+            ]
+      forM_ cases $ \(n, request, effect, expected) → do
+        (endpoint, submitted, told, settled) ← refusing svc
+        handle ← okOf (replaceWith svc endpoint lease (op n) request)
+        atomically (writeTVar submitted (Just handle))
+        settledAs settled >>= (`shouldBe` [expected])
+        seen ← readTVarIO told
+        -- a host that asked was told it needs no revision
+        forM_ seen $ \(found, changes) → (found, changes) `shouldBe` (effect, Just False)
+        retire svc handle
+      (endpoint, submitted, _, settled) ← refusing svc
+      change ← okOf (replaceWith svc endpoint lease (op 5) (asking 2 intoYard))
+      atomically (writeTVar submitted (Just change))
+      -- what the host's refusal does is not recorded (a refused grant keeps nothing of its transaction): ask the service itself
+      waitFor (stagedEditEffect svc change >>= check . (== Just StagedAdvances))
+      atomically (stagedRemovalChanges svc change) >>= (`shouldBe` Just True)
+      readTVarIO settled >>= (`shouldBe` [])
+      cancel svc change >>= (`shouldBe` CancelWon)
+      cellsNow svc lease [source, yard] >>= (`shouldBe` [soil, Air])
+      settleChecks svc
+
+  it "keeps the receipt and both versions through held reads, eviction and reload" $
+    withService (tightConfig (2, 1, 2) 2 4096) $ \svc → do
+      (_, lease) ← openMain svc "main"
+      let low = (1, 0, 1)
+          high = (16, 0, 64)
+          pair = [low, high]
+          held = map (fst . decomposeTile . tileOf) pair
+          asked = asking 0 [(low, soil, Air), (high, Air, soil)]
+          others = [(x, y, z) | z ← [-32, 32, -64], y ← [0, 16, -16], x ← [0, 32, -16, 48, -32]]
+          resident = any ((`elem` held) . regionCoord) . modelRegions <$> inspectModel svc
+          press [] = fail "the regions stayed resident"
+          press (here : rest) = do
+            _ ← readCellPatient svc lease (tileOf here)
+            still ← resident
+            when still (press rest)
+      -- a borrow holds resident regions: read both first
+      mapM_ (readCellPatient svc lease . tileOf) pair
+      outcome ← withSnapshot svc lease held $ \snapshot → do
+        replaced svc lease 1 asked >>= (`shouldBe` Right (answer 1 1 True))
+        (snapshotRevision snapshot, map (snapshotCell snapshot . tileOf) pair) `shouldBe` (Revision 0, [Known soil, Known Air])
+      outcome `shouldBe` Right ()
+      press others
+      found ← forM pair (readCellPatient svc lease . tileOf)
+      [(cellRevision c, cellValue c) | c ← found] `shouldBe` [(Revision 1, Air), (Revision 1, soil)]
+      reloaded ← withSnapshot svc lease held (\snapshot → pure (snapshotRevision snapshot, map (snapshotCell snapshot . tileOf) pair))
+      reloaded `shouldBe` Right (Revision 1, [Known Air, Known soil])
+      replaced svc lease 1 asked >>= (`shouldBe` Right (answer 1 1 True))
+      settleChecks svc
+
+  it "lets an application rebuild from its own log across arena lifetimes: each committed operation credited once, a failed comparison never" $
+    withService defaultConfig $ \svc → do
+      let moved = Intent 1 intoYard (1 / 16)
+          -- committed, but the application stops before it records the credit
+          narrowed = Intent 2 [((0, 0, 39), soil, fraction)] (1 / 8)
+          -- its observation is wrong, in this arena and in the next
+          mistaken = Intent 3 [((1, 0, 39), Air, soil)] (1 / 4)
+          journal = [moved, narrowed, mistaken]
+      (client, first) ← openMain svc "main"
+      (outcome, credited) ← carryOut svc first Map.empty moved
+      fmap replacedChanged outcome `shouldBe` Right True
+      acknowledgeReceipt svc first (op 1) >>= (`shouldBe` Right Acknowledged)
+      (unrecorded, _) ← carryOut svc first credited narrowed
+      fmap replacedChanged unrecorded `shouldBe` Right True
+      (refused, afterRefusal) ← carryOut svc first credited mistaken
+      refused `shouldBe` Left (Failed StaleView)
+      afterRefusal `shouldBe` credited
+      -- the arena ends with its store and its receipts; the application still holds its log and its credits
+      okOf (releaseLease svc first)
+      second ← okOf (openArena svc client "rebuilt" soilOverStone) >>= await svc >>= expectSuccess
+      rebuilt ← foldIntents (carryOut svc second) credited journal
+      rebuilt `shouldBe` Map.fromList [(1, 1 / 16), (2, 1 / 8)]
+      sum (Map.elems rebuilt) `shouldBe` 3 / 16
+      cellsNow svc second [source, yard, (0, 0, 39), (1, 0, 39)] >>= (`shouldBe` [Air, soil, fraction, soil])
+      settleChecks svc
+  where
+    foldIntents run = go
+      where
+        go credits [] = pure credits
+        go credits (intent : rest) = run credits intent >>= \(_, next) → go next rest

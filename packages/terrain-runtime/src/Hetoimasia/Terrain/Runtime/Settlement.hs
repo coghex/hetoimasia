@@ -36,7 +36,7 @@ module Hetoimasia.Terrain.Runtime.Settlement
   , surfaceWith
   , removeWith
   , narrowWith
-  , receiptedRemoveWith
+  , replaceWith
   , knowledgeWith
   , regionsWith
   , growWith
@@ -130,18 +130,15 @@ removeWith svc ep lease tile precondition = atomically (admit svc ep (SubRemove 
 narrowWith ∷ Service → Endpoint → ArenaLease → TileCoord → Cell → CornerMask → Maybe Precondition → IO (Either Refused Request)
 narrowWith svc ep lease tile expected target precondition = atomically (admit svc ep (SubNarrow lease tile expected target precondition))
 
--- | FOR VERIFICATION ONLY, not the replacement API: a whole-cell removal that reserves a receipt slot for an operation, so that the
--- receipt table's settlement, replay and acknowledgment can be driven through the production service before the replacement itself
--- exists. The request names the incarnation and content revision observed and one or two entries. The request alone decides the
--- removed position: the one entry that asks for a change, which must ask for air, with every other entry held (it asks for the
--- cell it observed); when every entry is held, the first by position, which must ask for air. A held entry is part of the request's
--- identity only: it is not compared with the content. The removal commits, or settles unchanged when the cell is air, and the receipt
--- commits in the same transaction that settles the request. A retained receipt for the very request settles it at once with the
--- original answer; the identity held for another request settles 'IdentityConflict'; a fresh identity with no free slot, or one
--- whose request is still in flight, is refused ('BusyReceipts'); a request whose incarnation or revision is no longer current
--- settles 'StaleView' with nothing changed and no slot kept.
-receiptedRemoveWith ∷ Service → Endpoint → ArenaLease → OperationId → ReceiptRequest → IO (Either Refused Request)
-receiptedRemoveWith svc ep lease op request = atomically (admit svc ep (SubReceipted lease op request))
+-- | Replace one or two observed cells with their exact final cells, under an operation identity of the caller's: both cells
+-- change at one content revision or neither does. Any live lease of the arena may submit one, and is admitted or refused at
+-- once. The arena's receipt table decides first: the receipt of this very request is delivered again, whatever has been edited
+-- since; the identity held for another request settles 'IdentityConflict'; a request still in flight, and a fresh identity with
+-- no free slot, are refused ('BusyReceipts'). A fresh request is refused if it is malformed, settles 'StaleView' unless its
+-- incarnation, revision and every observed cell are the arena's now, and settles 'MaySeal' when it adds solid and the local
+-- detour test refuses it. Only a success keeps a receipt.
+replaceWith ∷ Service → Endpoint → ArenaLease → OperationId → ReceiptRequest → IO (Either Refused Request)
+replaceWith svc ep lease op request = atomically (admit svc ep (SubReplace lease op request))
 
 -- | What is known of a cell (#661's known solid and known void), read from the arena's store at one
 -- committed version and settled like any read: current while its content and knowledge revisions hold.

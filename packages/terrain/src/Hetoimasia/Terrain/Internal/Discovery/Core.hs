@@ -58,6 +58,7 @@ module Hetoimasia.Terrain.Internal.Discovery.Core
   , PlaceOutcome (..)
   , stageReplacement
   , stageReplacementTraced
+  , replacementSeals
   , validRun
   , touchingRunsJoin
   , NarrowOutcome (..)
@@ -106,6 +107,7 @@ import Control.Monad.ST (ST)
 import Data.Bits (shiftL, (.&.), (.>>.), (.|.))
 import Data.Array.ST (STUArray, newArray, readArray, runSTUArray, writeArray)
 import Data.Array.Unboxed (Array, UArray, accumArray, elems, listArray, (!))
+import Data.Functor.Identity (Identity (..))
 import Data.Int (Int64)
 import Data.IntMap.Strict (IntMap)
 import Data.IntSet (IntSet)
@@ -1444,13 +1446,35 @@ flood rows tags = (labels, sky)
 certify ∷ [TileCoord] → [Change] → M Bool
 certify entryTiles changes = do
   spend (ChargeOutput certificateScratchBytes)
+  certifyCells (fmap nowCell . cellNow) entryTiles [(replaceTile (chEntry c), nowCell (chNow c), replaceFinal (chEntry c)) | c ← changes]
+
+-- | Whether the replacement of these resolved entries would answer 'MaySeal' over the cells as the function
+-- gives them: some changed cell adds solid and the detour test fails. It is the test 'stageReplacement' applies,
+-- for a caller that holds the cells of the window itself and decides before it plans anything. The function is
+-- asked for the entry tiles and the cells of their 3 x 3 x 3 windows. It does not judge the observations: a
+-- caller compares them first.
+replacementSeals ∷ (TileCoord → Cell) → [CellReplacement] → Bool
+replacementSeals cellOf entries =
+  any (\(_, old, final) → solidAdded (cellShapeKey old) (cellShapeKey final)) changes
+    && not (runIdentity (certifyCells (pure . cellOf) (map replaceTile entries) changes))
+  where
+    changes =
+      [ (replaceTile e, old, replaceFinal e)
+      | e ← entries
+      , let old = cellOf (replaceTile e)
+      , replaceFinal e /= old
+      ]
+
+-- | The test itself over any source of cells, given each changed cell's tile, old cell and final cell.
+certifyCells ∷ Monad m ⇒ (TileCoord → m Cell) → [TileCoord] → [(TileCoord, Cell, Cell)] → m Bool
+certifyCells cellOf entryTiles changes = do
   let centres = Set.toAscList (Set.fromList entryTiles)
       n = 27 * length centres
       valid = validRows centres
-      byTile = [(replaceTile (chEntry c), c) | c ← changes]
+      byTile = [(tile, (old, final)) | (tile, old, final) ← changes]
       readRow tags r = case rowTile centres r of
         Just t | valid ! r → do
-          cell ← maybe (nowCell <$> cellNow t) (pure . nowCell . chNow) (lookup t byTile)
+          cell ← maybe (cellOf t) (pure . fst) (lookup t byTile)
           pure $! putTag r (shapeTag cell) tags
         _ → pure tags
   packed ← foldM readRow noTags [0 .. n - 1]
@@ -1461,7 +1485,7 @@ certify entryTiles changes = do
       finalTags = runSTUArray $ do
         tags ← newArray (0, max 0 (n - 1)) 0
         forM_ [0 .. n - 1] $ \r → writeArray tags r (oldTags ! r)
-        forM_ byTile $ \(t, c) → forM_ (rowOf centres t) $ \r → writeArray tags r (shapeTag (replaceFinal (chEntry c)))
+        forM_ byTile $ \(t, (_, final)) → forM_ (rowOf centres t) $ \r → writeArray tags r (shapeTag final)
         pure tags
       rows = Rows {rowCentres = centres, rowCount = n, rowValid = valid, rowOld = oldTags, rowFinal = finalTags}
       changed = [r | (t, _) ← byTile, Just r ← [rowOf centres t]]

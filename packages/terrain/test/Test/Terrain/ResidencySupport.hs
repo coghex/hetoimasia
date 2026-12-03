@@ -179,18 +179,18 @@ independentLedgers ∷ Model → Ledgers
 independentLedgers m =
   Ledgers
     { resident = (sum [w (regionBytes r) | r ← modelRegions m], sum [w (jobActive j) | j ← modelJobs m] + sum [w (requestResidentActive r) | r ← modelRequests m])
-    , edit = (sum [w (arenaRetainedBytes a) | a ← modelArenas m], removalReserve * w (length removals))
+    , edit = (sum [w (arenaRetainedBytes a) | a ← modelArenas m], removalReserve * editCells)
     , staging =
         ( interestBytes * w (length (modelInterests m))
             + sum [128 + 32 * w (length (requestRegions r)) | r ← modelRequests m]
             + sum [64 * w (length rs) | (_, _, _, rs) ← modelHolds m]
             + sum [128 + 64 * w (length (viewDemand v)) | v ← modelViews m]
             + sum [w d | r ← modelRegions m, Just d ← [regionHandoff r]]
-        , sum [w (jobScratch j) | j ← modelJobs m] + removalStaging * w (length removals)
+        , sum [w (jobScratch j) | j ← modelJobs m] + removalStaging * editCells
         )
     }
   where
-    removals = filter requestRemoval (modelRequests m)
+    editCells = sum [w (coverageCells c) | r ← modelRequests m, (_, c) ← requestEditCells r]
 
 ledgersOf ∷ Model → Ledgers
 ledgersOf m = Ledgers (pair ResidentBank) (pair EditBank) (pair StagingBank)

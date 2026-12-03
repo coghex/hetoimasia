@@ -62,6 +62,7 @@ module Hetoimasia.Terrain.Runtime
   , ColumnAnswer (..)
   , SurfaceAnswer (..)
   , RemoveAnswer (..)
+  , ReplaceAnswer (..)
   , GrowAnswer (..)
   , RetryAnswer (..)
   , StorageFault (..)
@@ -85,7 +86,7 @@ module Hetoimasia.Terrain.Runtime
   , surfaceAt
   , removeAt
   , narrowAt
-  , receiptedRemoveAt
+  , replaceAt
   , acknowledgeReceipt
   , acknowledgeReceiptSTM
   , inspectReceiptsSTM
@@ -526,10 +527,11 @@ removeAt svc lease tile precondition = arrival (\case ARemoved a → Just a; _ �
 narrowAt ∷ Service → ArenaLease → TileCoord → Cell → CornerMask → Maybe Precondition → IO (Either Refused (Pending RemoveAnswer))
 narrowAt svc lease tile expected target precondition = arrival (\case ANarrowed a → Just a; _ → Nothing) (\ep → narrowWith svc ep lease tile expected target precondition)
 
--- | FOR VERIFICATION ONLY, not the replacement API: 'receiptedRemoveWith' with the ordinary arrival box. The answer is a removal's;
--- a retained receipt's replay is the original answer.
-receiptedRemoveAt ∷ Service → ArenaLease → OperationId → ReceiptRequest → IO (Either Refused (Pending RemoveAnswer))
-receiptedRemoveAt svc lease op request = arrival (\case ARemoved a → Just a; _ → Nothing) (\ep → receiptedRemoveWith svc ep lease op request)
+-- | Replace one or two observed cells under an operation identity ('replaceWith') with the ordinary arrival box. The answer
+-- names the operation, the incarnation, the committed content revision and whether terrain changed; a retained receipt's
+-- replay is the original answer.
+replaceAt ∷ Service → ArenaLease → OperationId → ReceiptRequest → IO (Either Refused (Pending ReplaceAnswer))
+replaceAt svc lease op request = arrival (\case AReplaced a → Just a; _ → Nothing) (\ep → replaceWith svc ep lease op request)
 
 -- | Acknowledge an operation's receipt through a lease, freeing its slot ('acknowledgeReceiptSTM'). It is separate from retiring a
 -- pending request: the receipt outlives the request that produced it.
@@ -943,22 +945,22 @@ inspectBackedAssumingSTM grants svc = do
 
 -- | What a staged edit will do at its commit.
 data StagedEffect
-  = -- | It advances the arena's content revision by one (a removal of a cell, or a narrowing that wins).
+  = -- | It advances the arena's content revision by one (a removal of a cell, a narrowing that wins, or a replacement that changes a cell).
     StagedAdvances
-  | -- | It commits as unchanged at the revision it finds, as a success: a removal of air.
+  | -- | It commits as unchanged at the revision it finds, as a success: a removal of air, a replacement whose cells are final already.
     StagedUnchanged
   | -- | It settles as a failure that carries no revision, whatever the cell is now: @stale_view@ for a narrowing whose observed cell is not
-    -- the cell now or an edit whose revision precondition the arena has moved past, and @IdentityConflict@ for an operation identity held
-    -- for another request. To a host's eligibility they are one answer: there is no revision to withhold it for.
+    -- the cell now, a replacement whose observation differs or an edit whose revision precondition the arena has moved past, @MaySeal@
+    -- for a replacement the detour test refuses, and @IdentityConflict@ for an operation identity held for another request. To a host's eligibility they are one answer: there is no revision to withhold it for.
     StagedStale
-  | -- | It delivers the original receipt of a retained operation and advances nothing: the replay of a receipted removal.
+  | -- | It delivers the original receipt of a retained operation and advances nothing: the replay of a replacement.
     StagedReplay
   deriving stock (Eq, Show)
 
 -- | What the edit this request has staged will do at its commit ('StagedEffect'), or @Nothing@ for a request that has staged no edit
 -- (a read, an open, an attach, one not yet staged, one settled, or another service's). It is the answer of the one function the commit
 -- itself decides by ('editEffect'), applied to the arena as it is now: an edit whose precondition the arena has moved past reports
--- 'StagedStale' because the commit will settle it stale, and a receipted request whose outcome the table fixed (a replay, an identity
+-- 'StagedStale' because the commit will settle it stale, and a replacement whose outcome the table fixed (a replay, an identity
 -- conflict) answers as such. Read-only, and a transaction so that a host's eligibility callback can use it inside the arbitration: it
 -- decides before the commit whether an edit needs a revision the host cannot publish. It stages, admits and commits nothing.
 stagedEditEffect ∷ Service → Request → STM (Maybe StagedEffect)
@@ -973,6 +975,7 @@ stagedEditEffect svc (Request tag rid)
                 EditAdvances → StagedAdvances
                 EditUnchanged → StagedUnchanged
                 EditStale → StagedStale
+                EditSeals → StagedStale
           | StagedPhase sg <- reqPhase req, StagedFixed <- stagedWork sg →
               Just $ case reqCmd req of
                 CFixed (Left _) → StagedStale
