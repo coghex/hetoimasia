@@ -18,6 +18,7 @@ import Control.Applicative ((<|>))
 import Data.Int (Int64)
 import Data.List (partition, sort, tails)
 import qualified Data.Map.Strict as Map
+import qualified Data.Set as Set
 import Data.Map.Strict (Map)
 import Hetoimasia.Terrain.Coordinate (TileCoord (..), axisValue)
 import Hetoimasia.Terrain.Internal.Connectivity.Index (Axis (..))
@@ -87,7 +88,9 @@ overlapping areas
     separated =
       [ (below, above)
       | axis ← [AxisX, AxisY, AxisZ]
-      , cut : _ ← [drop (total `div` 2) (sort (map (lowerOn axis) areas))]
+      -- the middle of the distinct lower ends, so that many areas sharing one do not hide a cut
+      , let ends = Set.toAscList (Set.fromList (map (lowerOn axis) areas))
+      , cut : _ ← [drop (length ends `div` 2) ends]
       , let below = filter (\a → lowerOn axis a < cut) areas
             above = filter (\a → upperOn axis a > cut) areas
       , length below < total

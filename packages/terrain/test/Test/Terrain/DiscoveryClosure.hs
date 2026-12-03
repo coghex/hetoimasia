@@ -964,6 +964,25 @@ spec = describe "DiscoveryClosure" $ do
           closureCandidate header (backingProvider (Map.fromList (Map.toList done))) `shouldBe` Right (finished header done)
           closureCandidate header (backingProvider earlier) `shouldBe` Left ClosureNotFinished
           closureCandidate (retainedHeader (dig w (1, 3, 2) fresh)) (backingProvider done) `shouldBe` Left ClosureStale
+          -- the outputs of another cut from the same base, as many of them, make no candidate
+          case steppedBackings w (worldEnv w) fresh [((5, 2, 2), rock)] small of
+            other : _ → do
+              let outputsOf = Map.filterWithKey (\key _ → case key of WorkOutput _ → True; _ → False)
+                  swapped = Map.union (outputsOf other) (Map.difference done (outputsOf done))
+              Map.size (outputsOf other) `shouldBe` Map.size (outputsOf done)
+              closureCandidate header (backingProvider swapped) `shouldBe` Left ClosureIncomplete
+            [] → expectationFailure "no other preparation"
+          -- one write at a time, from any position, with the header from the control record
+          let candidate = finished header done
+              taken cursor = case closureOutput (backingProvider done) cursor of
+                Right (Just write@(key, _)) → write : taken (Just key)
+                Right Nothing → []
+                Left why → error (show why)
+          closureHeader header (backingProvider done) `shouldBe` Right (candidateNext candidate)
+          taken Nothing `shouldBe` candidateWrites candidate
+          case candidateWrites candidate of
+            (key, _) : rest → taken (Just key) `shouldBe` rest
+            [] → expectationFailure "no write"
           case [key | key@(WorkOutput _) ← Map.keys done] of
             lost : _ → closureCandidate header (backingProvider (Map.delete lost done)) `shouldBe` Left ClosureIncomplete
             [] → expectationFailure "no output"
@@ -1030,14 +1049,15 @@ spec = describe "DiscoveryClosure" $ do
                 provider = retainedProvider dug
                 cells = [((n `div` 2, 2, 2), rock)]
                 -- walk the domain in small steps, and stop before the first class is begun
-                walked = reverse (takeWhile (not . any isClass . Map.keys) (reverse (steppedBackings w env dug cells (full w) {allowWrites = 8})))
+                -- the records after each step, the latest first: those before any class is begun
+                walked = dropWhile (any isClass . Map.keys) (steppedBackings w env dug cells (full w) {allowWrites = 8})
                 isClass = \case
                   WorkClass _ → True
                   _ → False
             case walked of
               [] → expectationFailure "nothing was walked" >> pure 0
-              _ → do
-                let checkpoint = last walked
+              checkpoint : _ → do
+                toInteger (length [() | WorkBox _ ← Map.keys checkpoint]) `shouldSatisfy` (> n `div` 2)
                 -- the provider's indexes are built before anything is measured
                 _ ← evaluate (stepWrites env (retainedHeader dug) provider checkpoint (full w) {allowWrites = 8})
                 first' ← getAllocationCounter
@@ -1128,25 +1148,80 @@ spec = describe "DiscoveryClosure" $ do
       few ← measure 2000
       many ← measure 8000
       many `shouldSatisfy` (< 8 * few)
+      -- one area at the origin and a line of them along each of two axes, all sharing an end
+      let cross n =
+            (KeyLink node, RecRoot (Root 1 False))
+              : (KeyArea (tileOf (0, 0, 0)), RecArea (4, 1, 1) node)
+              : [(KeyArea (tileOf (0, j, 0)), RecArea (4, fromInteger j + 1, 1) node) | j ← [1 .. n]]
+              <> [(KeyArea (tileOf (0, 0, k)), RecArea (4, 1, fromInteger k + 1) node) | k ← [1 .. n]]
+          crossed n = do
+            let records = cross n
+                checked = either (const False) (const True) . retainedFromRecords (header records)
+            _ ← evaluate (length (show records))
+            first' ← getAllocationCounter
+            accepted ← evaluate (checked records)
+            last' ← getAllocationCounter
+            accepted `shouldBe` True
+            pure (fromIntegral (first' - last') ∷ Integer)
+      fewer ← crossed 1000
+      more ← crossed 4000
+      more `shouldSatisfy` (< 8 * fewer)
       let overlapped = (KeyArea (tileOf (1, 700, 1)), RecArea (3, 701, 3) node) : rows 2000
       retainedFromRecords (header overlapped) overlapped `shouldSatisfy` \case
         Left (MalformedRecord (KeyArea _)) → True
         _ → False
 
   describe "forest chains and knowledge on replay" $ do
-    it "leave removal within the smallest allowance after a closure, between two airs on the longest chains" $ do
+    it "bound every accepted closure history's chains, and leave one with no closure as it was" $ do
+      let column = mustColumn 3 3
+          -- a chain of some links below a column's run node, under a root of a given size
+          chain links size c =
+            [(KeyLink (RunNode c (1000 + i)), if i == links then RecRoot (Root size True) else RecChild (RunNode c (1001 + i))) | i ← [0 .. links]]
+          held rebuilt records =
+            retainedFromRecords
+              (retainedHeader fresh) {hReplaced = True, hRebuilt = rebuilt, hAuthority = (hAuthority (retainedHeader fresh)) {authContent = Revision 10}, hBytes = sum [entryBytes k r | (k, r) ← records]}
+              records
+          longest = 2 ^ maxClosureChain
+          refusedChain = \case
+            Left (ChainTooLong _) → True
+            _ → False
+      held True (chain 62 longest column) `shouldSatisfy` either (const False) (const True)
+      held True (chain 63 (2 * longest) column) `shouldSatisfy` refusedChain
+      -- a root too small to have been joined that deep is refused as well
+      held True (chain 62 70 column) `shouldSatisfy` refusedChain
+      held False (chain 64 70 column) `shouldSatisfy` either (const False) (const True)
+
+    it "refuse a join that could grow a chain past the bound" $ do
       let w = tunnel
           column = mustColumn 3 3
-          chain c = [(KeyLink (RunNode c (1000 + i)), if i == 62 then RecRoot (Root (2 ^ (62 ∷ Int)) False) else RecChild (RunNode c (1001 + i))) | i ← [0 .. 62]]
-          others = [mustColumn 15 15, mustColumn 16 16, mustColumn 17 17]
-          runs =
+          others = [mustColumn 15 15, mustColumn 16 16]
+          chain c = [(KeyLink (RunNode c (1000 + i)), if i == 62 then RecRoot (Root (2 ^ maxClosureChain) False) else RecChild (RunNode c (1001 + i))) | i ← [0 .. 62]]
+          records =
             [ (KeyRun column 1, RecRunWith 2 (RunValue BodyAir (Just (RunNode (mustColumn 15 15) 1000))))
-            , (KeyRun column 2, RecMaskRun 3 (mask 7))
+            , (KeyRun column 2, RecRunWith 3 (RunValue (BodyMask (mask 7)) (Just (RunNode (mustColumn 16 16) 1000))))
+            ]
+              <> concatMap chain others
+          header = (retainedHeader fresh) {hReplaced = True, hRebuilt = True, hAuthority = (hAuthority (retainedHeader fresh)) {authContent = Revision 10}, hBytes = sum [entryBytes k r | (k, r) ← records]}
+          ret = either (error . show) id (retainedFromRecords header records)
+      case stageRemoval (worldEnv w) (retainedHeader ret) (retainedProvider ret) (full w) (tileOf (3, 3, 2)) of
+        Left (Corrupt (ChainTooLong _)) → pure ()
+        other → expectationFailure (show other)
+      -- the voids those runs name live in another column than the name's, and are found there
+      let named = RunNode (mustColumn 15 15) 1000
+      observedValue (queryNodeClass (worldEnv w) (retainedProvider ret) named) `shouldBe` Right (RunNode (mustColumn 15 15) 1062)
+
+    it "leave removal within the smallest allowance after a closure, between two airs on long chains" $ do
+      let w = tunnel
+          column = mustColumn 3 3
+          -- three chains a join can still take: their members together stay under 2^63
+          chain c = [(KeyLink (RunNode c (1000 + i)), if i == 60 then RecRoot (Root (2 ^ (60 ∷ Int)) False) else RecChild (RunNode c (1001 + i))) | i ← [0 .. 60]]
+          others = [mustColumn 15 15, mustColumn 16 16, mustColumn 17 17]
+          records =
+            [ (KeyRun column 1, RecRunWith 2 (RunValue BodyAir (Just (RunNode (mustColumn 15 15) 1000))))
+            , (KeyRun column 2, RecRunWith 3 (RunValue (BodyMask (mask 7)) (Just (RunNode (mustColumn 16 16) 1000))))
             , (KeyRun column 3, RecRunWith 4 (RunValue BodyAir (Just (RunNode (mustColumn 17 17) 1000))))
             ]
-          -- the narrowed cell's own void is on the third chain
-          named = [(KeyRun column 2, RecRunWith 3 (RunValue (BodyMask (mask 7)) (Just (RunNode (mustColumn 16 16) 1000))))]
-          records = [r | r ← runs, fst r /= KeyRun column 2] <> named <> concatMap chain others
+              <> concatMap chain others
           header = (retainedHeader fresh) {hReplaced = True, hRebuilt = True, hAuthority = (hAuthority (retainedHeader fresh)) {authContent = Revision 10}, hBytes = sum [entryBytes k r | (k, r) ← records]}
           ret = either (error . show) id (retainedFromRecords header records)
           smallest = (full w) {allowReads = worstNarrowReads, allowWrites = worstNarrowWrites, allowDeltaBytes = minimumDeltaBytes, allowScratchBytes = minimumScratchBytes}
@@ -1160,9 +1235,14 @@ spec = describe "DiscoveryClosure" $ do
       case classOf w dug (3, 2, 2) of
         Just root → do
           -- the cell asked about is already one link below its root
-          let long = chained (maxLinkChain - 1) root dug
-              cut = put w [((4, 2, 2), rock)] long
+          let long = chained maxClosureChain root dug
+              within = chained (maxClosureChain - 1) root dug
+              cut = put w [((4, 2, 2), rock)] within
+          case closed w long [((4, 2, 2), rock)] of
+            Left (Corrupt (ChainTooLong _)) → pure ()
+            other → expectationFailure (show other)
           classOf w long (3, 3, 2) `shouldNotBe` Nothing
+          replayed long `shouldBe` long
           replayed cut `shouldBe` cut
           forM_ (innerOf w) $ \c → observedValue (queryCell (worldEnv w) (retainedProvider cut) (tileOf c)) `shouldSatisfy` isRight
         Nothing → expectationFailure "the tunnel has no class"
@@ -1302,6 +1382,10 @@ spec = describe "DiscoveryClosure" $ do
       few ← measure 100
       many ← measure 20000
       many `shouldSatisfy` (< 4 * few)
+
+  describe "a region with no supported tile" $ do
+    it "is asked nothing" $
+      planTiles (planRegionKnowledgeCells (RegionCoord 0 0 (2 ^ (59 ∷ Int)))) `shouldBe` []
 
   describe "regions across an edge" $ do
     it "assemble the cell answers of every region a closure reaches" $ do
@@ -1447,10 +1531,13 @@ chained links root ret = either (error . show) id (retainedFromRecords header re
       Just (RecRoot r) → r
       other → error ("no root: " <> show other)
     above = [CellNode (mustColumn 90 90) (fromIntegral i) | i ← [1 .. links]]
+    -- the root counts what union by size would have to have joined to build the chain
+    -- (one link more than those added, for a name already beneath the root)
+    counted = top {rootSize = max (rootSize top) (2 ^ (links + 1))}
     forged =
       Map.fromList $
         zip (map KeyLink (root : init above)) (map RecChild above)
-          <> [(KeyLink (last above), RecRoot top)]
+          <> [(KeyLink (last above), RecRoot counted)]
     records = Map.toList (Map.union forged held)
     header = (retainedHeader ret) {hBytes = sum [entryBytes k r | (k, r) ← records]}
 

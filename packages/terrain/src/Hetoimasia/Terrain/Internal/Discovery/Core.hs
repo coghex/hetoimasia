@@ -116,6 +116,7 @@ module Hetoimasia.Terrain.Internal.Discovery.Core
   , cellOpenings
   , nodeOf
   , findRoot
+  , walkToRoot
   , retainedBody
   , runPiece
   , pieceRun
@@ -701,19 +702,24 @@ implicitRoot node = case node of
 -- | The root of a node's class and the root's value. Reads at most
 -- 'findReadsBound' records.
 findRoot ∷ Node → M (Node, Root)
-findRoot start = do
-  go start (0 ∷ Int)
+findRoot start = (\(node, root, _) → (node, root)) <$> walkToRoot start
+
+-- | 'findRoot' with the number of links walked.
+walkToRoot ∷ Node → M (Node, Root, Int)
+walkToRoot start = do
+  rebuilt ← askRebuilt
+  go (if rebuilt then maxClosureChain else maxLinkChain) start (0 ∷ Int)
   where
-    go node depth
-      | depth > maxLinkChain = corrupt (ChainTooLong start)
+    go limit node depth
+      | depth > limit = corrupt (ChainTooLong start)
       | otherwise = do
           r ← getRec (KeyLink node)
           case r of
             -- only the node asked for may be an implicit root: a child names a stored root, as 'retainedFromRecords' requires
-            Nothing | depth == 0 → (,) node <$> implicitRoot node
+            Nothing | depth == 0 → (\root → (node, root, 0)) <$> implicitRoot node
             Nothing → corrupt (MalformedRecord (KeyLink node))
-            Just (RecRoot root) → pure (node, root)
-            Just (RecChild parent) → go parent (depth + 1)
+            Just (RecRoot root) → pure (node, root, depth)
+            Just (RecChild parent) → go limit parent (depth + 1)
             Just _ → corrupt (MalformedRecord (KeyLink node))
 
 -- | The result of joining two classes.
@@ -733,6 +739,10 @@ unionNodes a b = do
       let aWins = rootSize roa > rootSize rob || (rootSize roa == rootSize rob && ra < rb)
           (win, wr, lose, lr) = if aWins then (ra, roa, rb, rob) else (rb, rob, ra, roa)
           known = rootKnown wr || rootKnown lr
+      -- in a history with a closure a root counts at least 2^hops of every chain beneath it,
+      -- so fewer than 2^63 members keeps every chain, walked here or not, within 'maxClosureChain'
+      rebuilt ← askRebuilt
+      when (rebuilt && toInteger (rootSize wr) + toInteger (rootSize lr) >= 2 ^ (maxClosureChain + 1)) (corrupt (ChainTooLong a))
       size ← if rootSize wr > maxBound - rootSize lr then stopWith (StopCorrupt BadAccounting) else pure (rootSize wr + rootSize lr)
       putRec (KeyLink lose) (RecChild win)
       putRec (KeyLink win) (RecRoot (Root size known))
@@ -2125,12 +2135,16 @@ retainedFromRecords h entries = do
           Just (RecChild parent) → go parent
           Just (RecRoot (Root _ True)) → Right ()
           _ → Left (MalformedRecord (KeyLink node))
+    -- a history with a closure bounds its chains more tightly: 'maxClosureChain'
     chainOk m node = go node (0 ∷ Int)
       where
+        limit = if hRebuilt h then maxClosureChain else maxLinkChain
         go cur depth
-          | depth > maxLinkChain = Left (ChainTooLong node)
+          | depth > limit = Left (ChainTooLong node)
           | otherwise = case Map.lookup (KeyLink cur) m of
-              Just (RecRoot _) → Right ()
+              Just (RecRoot (Root size _))
+                  | hRebuilt h && toInteger size < 2 ^ depth → Left (ChainTooLong node)
+                  | otherwise → Right ()
               Just (RecChild parent) → go parent (depth + 1)
               _ → Left (MalformedRecord (KeyLink cur))
     todosOk m =
@@ -2178,62 +2192,61 @@ queryNodeClass env prov node = runQuery env prov $ do
     unless live (corrupt (RetiredNode node))
   pure root
 
--- | Whether some void the current terrain holds belongs to a root's class: the class's names, its
--- root and every link beneath it, are each looked for exactly where their key says a void can be
--- named so.
---
--- * 'CellNode' and 'BornNode' name one tile, and only that tile is asked.
--- * 'RunNode' names voids of its column: its runs are asked.
--- * 'SrcNode' names voids of its component's cells: its boxes are asked.
--- * 'RebuiltNode' names whatever a closure and the edits after it gave it: the areas and runs that
---   hold the name are asked.
+-- | Whether some void the current terrain holds belongs to a root's class. The class's names are
+-- its root and every link beneath it. A void is named by one of them either implicitly, only where
+-- the name's key says: a 'CellNode' at its tile, a 'RunNode' in its column, a 'SrcNode' in its
+-- component's cells; or explicitly, by any run or area that writes the name.
 classHasVoid ∷ Node → M Bool
-classHasVoid root = heldSomewhere root >>= \case
-  True → pure True
-  False → members Nothing
+classHasVoid root = do
+  names ← members (Set.singleton root) Nothing
+  implicit ← anyM implicitlyHeld (Set.toAscList names)
+  if implicit then pure True else writtenIn names Nothing
   where
-    members after =
+    members found after =
       nextRecord after >>= \case
         Just (key@(KeyLink name), RecChild _) → do
           (top, _) ← findRoot name
-          here ← if top == root then heldSomewhere name else pure False
-          if here then pure True else members (Just key)
-        Just (key, _) → members (Just key)
-        Nothing → pure False
-
--- | Whether some tile's void is named exactly so.
-heldSomewhere ∷ Node → M Bool
-heldSomewhere name = case name of
-  CellNode (Column x y) z → heldAt (TileCoord x y (AxisCoord z))
-  BornNode _ tile → heldAt tile
-  RunNode column@(Column x y) _ → do
-    let inColumn after =
-          nextRecord (Just after) >>= \case
-            Just (key@(KeyRun other lo), _) | other == column → do
-              here ← heldAt (TileCoord x y (AxisCoord lo))
-              if here then pure True else inColumn key
-            _ → pure False
-    inColumn (KeyRun column minBound)
-  SrcNode source → memberBoxes source (`anyBox` (heldAt . boxTile))
-  RebuiltNode {} → holders Nothing
-  where
-    heldAt tile = do
-      now ← cellNow tile
-      (== Just name) <$> nodeOf tile now 0
-    holders after =
+          spend (ChargeOutput (nodeKeyBytes name))
+          members (if top == root then Set.insert name found else found) (Just key)
+        Just (key, _) → members found (Just key)
+        Nothing → pure found
+    writtenIn names after =
       nextRecord after >>= \case
         Nothing → pure False
         Just (key, record) → do
           here ← case (key, record) of
             (KeyRun (Column x y) lo, _)
-              | Just (_, RunValue _ (Just held)) ← recordRun record, held == name → heldAt (TileCoord x y (AxisCoord lo))
-            (KeyArea lowest, RecArea (x1, y1, z1) held)
-              | held == name →
+              | Just (_, RunValue _ (Just name)) ← recordRun record
+              , Set.member name names →
+                  heldAs name (TileCoord x y (AxisCoord lo))
+            (KeyArea lowest, RecArea (x1, y1, z1) name)
+              | Set.member name names →
                   let TileCoord x y z = lowest
                       from = toInteger . axisValue
-                   in anyBox (CellRange (from x) (toInteger x1) (from y) (toInteger y1) (from z) (toInteger z1)) (heldAt . boxTile)
+                   in anyBox (CellRange (from x) (toInteger x1) (from y) (toInteger y1) (from z) (toInteger z1)) (heldAs name . boxTile)
             _ → pure False
-          if here then pure True else holders (Just key)
+          if here then pure True else writtenIn names (Just key)
+
+heldAs ∷ Node → TileCoord → M Bool
+heldAs name tile = do
+  now ← cellNow tile
+  (== Just name) <$> nodeOf tile now 0
+
+-- | Whether a void is named so without a record writing the name.
+implicitlyHeld ∷ Node → M Bool
+implicitlyHeld name = case name of
+  CellNode (Column x y) z → heldAs name (TileCoord x y (AxisCoord z))
+  RunNode column@(Column x y) _ → do
+    let inColumn after =
+          nextRecord (Just after) >>= \case
+            Just (key@(KeyRun other lo), _) | other == column → do
+              here ← heldAs name (TileCoord x y (AxisCoord lo))
+              if here then pure True else inColumn key
+            _ → pure False
+    inColumn (KeyRun column minBound)
+  SrcNode source → memberBoxes source (`anyBox` (heldAs name . boxTile))
+  BornNode _ _ → pure False
+  RebuiltNode {} → pure False
 
 -- | Whether some grid box of a range passes, asked in order and no further than the first that does.
 anyBox ∷ CellRange → (BoxKey → M Bool) → M Bool

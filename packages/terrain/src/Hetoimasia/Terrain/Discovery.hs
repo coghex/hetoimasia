@@ -104,9 +104,12 @@
 -- Knowledge advances once when a known class holds void that was not known.
 --
 -- A history that holds a closure ('hRebuilt') resolves a tile no run covers through the area that
--- holds it ('fetchArea') before its source component. Removal, narrowing, certified replacement
--- and discovery keep their figures there: each void they name costs at most that one lookup and a
--- chain of at most 63 links and its root, within the 'maxLinkChain' + 1 reads already counted.
+-- holds it ('fetchArea') before its source component. There one rule bounds the forest: no chain is
+-- longer than 'maxClosureChain' and a root counts at least 2^hops of each chain beneath it. Replay
+-- and every join keep it, and a closure over a history that breaks it is refused ('ChainTooLong').
+-- So removal, narrowing, certified replacement and discovery keep their figures in every closure
+-- history that is accepted: each void they name costs at most that one lookup and 63 records of a
+-- chain and its root.
 --
 -- There the whole-component readers answer from the current terrain: 'queryComponentParts' gives
 -- the classes of the cells of the component whose void still shares volume with the source's,
@@ -258,6 +261,7 @@ module Hetoimasia.Terrain.Discovery
 
     -- * Worst-case costs
   , maxLinkChain
+  , maxClosureChain
   , worstEdgeReads
   , worstEdgeWrites
   , worstEditReads
@@ -351,6 +355,8 @@ module Hetoimasia.Terrain.Discovery
   , ClosureStep (..)
   , ClosureMissing (..)
   , ClosureUnfinished (..)
+  , closureHeader
+  , closureOutput
   , closureCandidate
   , beginClosure
   , beginClosureTraced

@@ -133,6 +133,8 @@ data Progress = Progress
   -- ^ The entries that change their cell.
   , progressGained ∷ !Int
   -- ^ The classes that gained known void.
+  , progressDigest ∷ !Word64
+  -- ^ The sum of the hashes of every output and gaining class.
   , progressConsumed ∷ !Word64
   -- ^ Obligations the closure finishes.
   , progressGains ∷ !Bool
@@ -197,7 +199,7 @@ workBytes ∷ WorkKey → WorkRecord → Int
 workBytes key record = entryOverheadBytes + workKeyBytes key + value
   where
     value = case record of
-      WorkState _ → 192
+      WorkState _ → 200
       WorkMark → 8
       WorkMember _ → 32
       WorkWaiting _ → 32

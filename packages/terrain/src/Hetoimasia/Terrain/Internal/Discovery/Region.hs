@@ -235,7 +235,10 @@ planRegionKnowledgeCells region =
   KnowledgePlan region [0 .. fromInteger (side * side) - 1] (map plan [(x0 + cx, y0 + cy) | cy ← [0 .. side - 1], cx ← [0 .. side - 1]])
   where
     (x0, y0, z0) = regionOrigin region
-    plan column = ClassPlan column [PerLevel (fromInteger z0) (fromInteger (z0 + levels))]
+    -- the supported levels alone, compared before they are narrowed to a coordinate
+    lowest = max axisMinValue z0
+    highest = min (axisMaxValue + 1) (z0 + levels)
+    plan column = ClassPlan column [PerLevel (fromInteger lowest) (fromInteger highest) | lowest < highest]
 
 -- | The region the plan is for.
 planRegion ∷ KnowledgePlan → RegionCoord
