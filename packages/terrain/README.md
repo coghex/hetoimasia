@@ -1086,9 +1086,10 @@ source void goes; whatever an old area or run held outside the domain is written
 again unchanged, and nothing of an area whose class is replaced. In the domain a run
 keeps no name on a level where it names no void (a mask over source air, or a level
 with none). Outside it a run is written as stored, cut only at the levels its own
-name records name, so source content never adds work there; one that writes a
-replaced class's name refuses the closure. Boxes and run segments that can be one
-record are.
+name records name, so source content never adds work there. A void there still held
+under a replaced class's name refuses the closure; a run that writes such a name is
+also cut where its column's source changes, and the name goes where it holds none.
+Boxes and run segments that can be one record are.
 
 **The grid.** Terrain can differ only at the lattice cuts, the ends of runs and
 the changed cells, and the name of a void only at the ends of areas and the
