@@ -860,8 +860,11 @@ its position be opened again, and the void opened there must not read the record
 of the old one. A closure names each class it rebuilds `RebuiltNode`: its content
 revision, the lowest tile of the class in (z, y, x) order and whether the class
 was known. It writes that class's root record, and a later closure that replaces
-the class deletes it: a name with no record is retired and answers only against
-the version that held it (`RetiredNode`). A tile no run covers has the void of the area that holds it, and of its source
+the class deletes it. In a history that holds a closure `queryNodeClass` answers a
+name only while some void it holds belongs to the name's class, and refuses it
+otherwise (`RetiredNode`): it then answers only against a version that held it. It
+looks for such a void in every run, area and source component the records name, so
+the read limit bounds it. A tile no run covers has the void of the area that holds it, and of its source
 component when none does. A cell's node is named by the level no edit changes, so equal
 adjacent masks share a storage run and keep separate voids, and a split or
 coalescing of the run never renames one. A cell has at most one void. A node with
@@ -1018,15 +1021,17 @@ request to that entry. Every other answer is returned as it is
 (`ClosureDecided`), with no private record; `MaySeal` starts a preparation.
 `stepClosure env header provider private allowance` then does as much as the
 allowance affords, until every write of the candidate has been handed over.
-`closureCandidate` makes the candidate of the finished preparation's writes, in
-the order handed over, and `stageClosure` runs the whole preparation over records
-in memory.
+Each batch names its preparation (the pinned base and request) and its place among
+the writes. `closureCandidate end batches` makes the candidate only of every batch,
+in order, and answers `Nothing` for one left out, repeated, reordered or of another
+preparation. `closureBatchWrites` reads a batch for a caller that keeps the writes
+itself, and `stageClosure` runs the whole preparation over records in memory.
 
 | Step result | Meaning |
 | --- | --- |
-| `ClosureAdvanced candidateWrites privateWrites` | keep the candidate writes (none until publication), apply the private ones and step again |
-| `ClosureFinished end` | every write is handed over: `closureCandidate end writes` |
-| `ClosureSuspended missing candidateWrites privateWrites` | a terrain or private record was not supplied; keep and apply as above, and step again once it is |
+| `ClosureAdvanced batch privateWrites` | keep the batch (none until publication), apply the private writes and step again |
+| `ClosureFinished end` | every write is handed over: `closureCandidate end batches` |
+| `ClosureSuspended missing batch privateWrites` | a terrain or private record was not supplied; keep and apply as above, and step again once it is |
 | `ClosureOutdated` | the header is not the pinned authority; discard the preparation |
 | `CapacityBlocked` | the first unit does not fit the allowance (the resource, the figure its rejected charge would reach, the figure available), or the private records or the candidate do not fit the retained limit |
 
@@ -1078,9 +1083,10 @@ rebuilds all of it. The levels and cells a box spans never enter the cost.
 
 **Ordinary operations after a closure.** Removal, narrowing, certified
 replacement and discovery resolve a void no run covers through one point lookup
-(`fetchArea`, one read) before its component. Chains in such a history hold at
-most 63 links, so each void named costs at most `findReadsBound` (65) reads, the
-lookup included: removal and narrowing read at most 196 records
+(`fetchArea`, one read) before its component. Union by size builds no chain longer
+than 63 links, so each void named costs at most `findReadsBound` (65) reads, the
+lookup included (a record set holding a chain of the `maxLinkChain` (64) links
+replay accepts would cost one more): removal and narrowing read at most 196 records
 (`worstNarrowReads` 198), a certified replacement at most 184
 (`worstPlaceReads` 196) and one inspection at most 132 (`worstEdgeReads`). Their
 writes are unchanged: no ordinary operation writes an area. A history with no
@@ -1145,9 +1151,10 @@ none. `queryComponentParts` gives the classes of the cells of the component whos
 void still shares volume with the source's, and `queryComponentKnown` holds when
 there is at least one and all are known. `queryKnownBoundary` lists each face of
 a known one across which its void does not continue into its own class, each as
-wide as one grid box on both sides, so what lies across is the same over all of
-it. A page resumes from a grid position, looks up only what its boxes need and
-ends early rather than overflow a resource. The other two walk every grid box of
+wide as one grid box, with the layer of tiles that touches it, so what lies across
+is the same over all of it. A page resumes at one face of a grid box of one box of
+the compiled component, sought in the member index, charges each face as it makes
+it and ends before a face that would overflow a resource. The other two walk every grid box of
 the component, so the read limit bounds them.
 `queryCellClass` gives the class of the void one tile holds.
 
@@ -1199,7 +1206,7 @@ after checking that they are a legitimate state (kinds match their keys, a run l
 inside the supported range `[-2^62, 2^62]`, a mask is nonzero, an exact run holds a solid, a name
 is one the header's history can have made, after the first content revision and no later than
 the header's, a closure's name held by a run or an area has its record, a chain ends
-at a stored root, areas lie inside the supported range and never overlap, the finished
+at a stored root, a class a closure made known ends at a known one, areas lie inside the supported range and never overlap, the finished
 obligations are those the header counts, and runs of a column are disjoint and no two that
 touch could be one, so discovery and the existing `Changes` consumers cannot disagree about a
 restored run); resuming from those records alone gives the same knowledge and the same
