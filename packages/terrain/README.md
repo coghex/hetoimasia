@@ -585,6 +585,11 @@ reads solid is ever listed, and a client that rebuilds changes from them with
 builds tagged runs only, so a client that rebuilds changes from `replacementRuns`
 checks `hasExactCells` first.
 
+- `ChangeRun` is one run of either kind: `Tagged` (air or a corner mask) or `Exact` (one cell).
+- `changesFromRuns` rebuilds an overlay from `ChangeRun`s with their columns and ranges, and refuses more runs than the limit.
+- `runRetained` (`Hetoimasia.Terrain.Discovery`) is the `ChangeRun` a discovery run value retains, or `Nothing` for one that only names a void.
+- `bodyRetained` (`Hetoimasia.Terrain.Discovery`) is the same for a run's body alone.
+
 `mergeChanges` is the union an offload needs for overlays that hold no exact run:
 symmetric, associative and idempotent, with `emptyChanges` as identity, and a level
 replaced by both overlays keeps the corners both leave set (air wins, masks meet
