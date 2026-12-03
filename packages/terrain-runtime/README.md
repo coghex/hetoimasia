@@ -90,9 +90,9 @@ An open may name its arena's allowance: `openArenaWithOptions` takes `OpenOption
 `defaultOpenOptions`, the service's own allowance. The allowance feeds the arena's reservation and its first store, as the service's own
 does; nothing else of an open changes.
 
-### Three read-only reads for a host's composition and precheck, and two transactional forms
+### Read-only reads for a host's composition and precheck, and two transactional forms
 
-The two queries are transactions and the third is a pure read; none writes anything or changes any behaviour of the service. They were added for
+Three queries are transactions and one is a pure read; none writes anything or changes any behaviour of the service. They were added for
 TRA-5 (#641) at the manager's authorization under the owner's 2026-11-09 decision, and the owner's later decision for `inspectConfig`.
 
 * `stagedEditEffect service request` answers what the edit the request has **staged** will do at its commit, by the one function the commit
@@ -112,6 +112,11 @@ TRA-5 (#641) at the manager's authorization under the owner's 2026-11-09 decisio
   atomically with its own effect (`RefusedClosed`), so a service that closes between the host's check and the hand-off still refuses it
   and leaves nothing behind. `Closure` examples cover running, the session's end, closing and closed, and the closure between check and
   admission.
+* `replacementRefusalSTM service lease operation request` (`Settlement`) answers the refusal `replaceWith` would give this
+  replacement now, or `Nothing` for one it would admit, whatever it would then settle as. It is admission's own decision in admission's
+  order (the receipt table; for a free identity the request's validity, its obligations and a free slot; the precondition and the
+  arena's state; then the edit's cell limit, extent and capacity), with nothing written: no identity, slot, request or reservation. A
+  host asks it where it must tell a permanent refusal from pressure of its own, and the submission decides again.
 * `inspectConfig service` answers the `Config` the service was built with: a pure read of its own immutable field, no transaction, no state. A
   host that composes over a service asks it, instead of being handed a configuration that might differ from the one the service enforces
   (the Lua adapter reads every limit it applies from it, and refuses a service configured above the caps Lua is promised). A terrain-runtime
