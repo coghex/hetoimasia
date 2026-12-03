@@ -1177,21 +1177,22 @@ lookup as well as the page (no accepted configuration refuses every query), and 
 the whole description (in box-identity order). The effect of an edit on a boundary is read cell by cell. A chunk reloaded later resolves
 the same answers from the retained records alone.
 
-In a history that holds a closure a source component can be several classes, or
-none. `queryComponentParts` gives the classes of the cells of the component whose
-void still shares volume with the source's, and `queryComponentKnown` holds when
-there is at least one and all are known. `queryKnownBoundary` lists each face of
-a known one across which its void does not continue into its own class, each as
-wide as one grid box, with the layer of tiles that touches it, so what lies across
-is the same over all of it. A page resumes at one face of a grid box of one box of
-the compiled component, sought in the member index, charges each face as it makes
-it and ends before a face that would overflow a resource. A cursor is opaque, and
-one that is no position of the component asked about is refused (`BadCursor`); a
-key that names no component is `UnknownComponent`. The other two walk every grid box of
-the component, so the read limit bounds them. In a history with no replacement the
-component has one class, which `queryComponentParts` finds by one root lookup; after
-a replacement, certified or not, it walks the component, which needs a provider that
-answers `fetchBound`.
+After any replacement, certified or not, the three whole-component readers answer
+from the current terrain, since a source component can then be consumed, several
+classes or none. `queryComponentParts` gives the classes of the cells of the
+component whose void still shares volume with the source's, every level of a run
+that names nothing included, and `queryComponentKnown` holds when there is at least
+one and all are known. `queryKnownBoundary` lists each face of a known one across
+which its void does not continue into its own class, each as wide as one grid box,
+with the layer of tiles that touches it, so what lies across is the same over all of
+it. A page resumes at one face of a grid box of one box of the compiled component,
+sought in the member index, charges each face as it makes it and ends before a face
+that would overflow a resource. A cursor is opaque, and one that is no position of
+the component asked about is refused (`BadCursor`); a key that names no component
+is `UnknownComponent`. The other two walk every grid box of the component, so the
+read limit bounds them. These walks need a provider that answers `fetchBound`. In a
+history with no replacement they answer from the compiled source as above, and the
+component has one class, which `queryComponentParts` finds by one root lookup.
 `queryCellClass` gives the class of the void one tile holds.
 
 ### Regions
