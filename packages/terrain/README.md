@@ -930,7 +930,9 @@ adjacent air from either operation.
 The candidate holds the run rewrite and the joins that follow from the cell itself:
 a cell's first edit joins its new void to the void of its source cell, an air
 replacement joins the void of the narrowed cell it replaces, and an air run that
-loses its key joins the run that takes its place. A narrowed cell that is narrowed
+loses its key joins the run that takes its place. After a closure, a void a removal
+opens with none to keep joins nothing here, the air above and below it included: it
+is a class of its own until discovery reaches it. A narrowed cell that is narrowed
 again keeps its node, so its earlier joins stay valid as its void grows. The
 obligation holds the six face connections, resolved against what both cells hold
 when the connection is inspected: two voids connect where their exact openings
