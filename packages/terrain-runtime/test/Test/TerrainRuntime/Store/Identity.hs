@@ -47,6 +47,21 @@ windowWith h = case diskRead (hDisk h) (firstPage h) of
 
 spec ∷ Spec
 spec = describe "windows, tokens and accounting bound to their store" $ do
+  it "never answers a name born at revision zero, which no edit can have made" $ do
+    let h0 = newH smallSpec (identOf 1 7)
+        zero = KeyLink (BornNode (Revision 0) (tileAt 1 2 3))
+        one = KeyLink (BornNode (Revision 1) (tileAt 1 2 3))
+        d = deltaFor (hStore h0) True False 1 [(zero, Just (rootRec 1 True)), (one, Just (rootRec 1 True))]
+        h = either (error . show) fst (commitDelta h0 Ordinary d {dlNext = (dlNext d) {hReplaced = True}})
+    (tok, store) ← must (either (Left . show) Right (acquireReader (hStore h)))
+    window ← case committedRoot (hStore h) TreeLinks of
+      Just page | Just bytes ← diskRead (hDisk h) page → must (either (Left . show) Right (windowInsert (cfgUsablePages (hCfg h)) page bytes (storeWindow (hStore h))))
+      _ → must (Left "no links page")
+    readerLookup store tok window one `shouldBe` Read (Just (rootRec 1 True))
+    readerLookup store tok window zero `shouldSatisfy` \case
+      Read (Just _) → False
+      Read Nothing → False
+      _ → True
   it "refuses a window of another arena or version at every read and planning entry" $ do
     let hA = oneRun 1 7
         hB = oneRun 2 3

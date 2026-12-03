@@ -350,9 +350,7 @@ module Hetoimasia.Terrain.Discovery
   , ClosureOutcome (..)
   , ClosureStep (..)
   , ClosureMissing (..)
-  , ClosureEnd
-  , ClosureBatch
-  , closureBatchWrites
+  , ClosureUnfinished (..)
   , closureCandidate
   , beginClosure
   , beginClosureTraced
@@ -397,7 +395,7 @@ module Hetoimasia.Terrain.Discovery
   , queryComponentKnown
   , queryComponentParts
   , BoundaryPage (..)
-  , BoundaryCursor (..)
+  , BoundaryCursor
   , boundaryStart
   , queryKnownBoundary
   , queryNodeClass

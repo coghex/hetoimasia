@@ -49,6 +49,8 @@ data WorkKey
     WorkClass !BoxKey
   | -- | A forest root whose class the closure replaces.
     WorkDissolved !Node
+  | -- | A class that gained known void, by its lowest box.
+    WorkGain !BoxKey
   | -- | A terrain record the candidate will write or delete.
     WorkOutput !RecordKey
   deriving stock (Eq, Ord, Show)
@@ -108,8 +110,8 @@ data Phase
     Todos !Word64
   | -- | Deleting the links of dissolved classes after this key.
     Links !(Maybe RecordKey)
-  | -- | Handing over the candidate's writes: the outputs after this key.
-    Publish !(Maybe RecordKey)
+  | -- | Every output is written: the candidate is read from the private records.
+    Complete
   deriving stock (Eq, Show)
 
 -- | The control record of a preparation.
@@ -129,8 +131,8 @@ data Progress = Progress
   -- ^ How many outputs there are.
   , progressChanged ∷ !Int
   -- ^ The entries that change their cell.
-  , progressPublished ∷ !Int
-  -- ^ The candidate writes handed over.
+  , progressGained ∷ !Int
+  -- ^ The classes that gained known void.
   , progressConsumed ∷ !Word64
   -- ^ Obligations the closure finishes.
   , progressGains ∷ !Bool
@@ -181,6 +183,7 @@ workKeyBytes key = case key of
   WorkQueue _ → 16
   WorkClass _ → 32
   WorkDissolved node → 8 + nodeKeyBytes node
+  WorkGain _ → 32
   WorkOutput k → 8 + keyBytes k
 
 -- | The accounted bytes of one private write: its entry, or for a deletion its key and the

@@ -13,7 +13,6 @@ import Control.Monad (forM_)
 import Data.Either (isRight)
 import Data.IORef (modifyIORef', newIORef, readIORef)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (fromMaybe)
 import Data.Map.Strict (Map)
 import qualified Data.Set as Set
 import Data.Set (Set)
@@ -284,9 +283,14 @@ classOf w ret c = must (observedValue (queryCellClass (worldEnv w) (retainedProv
 -- | Every difference between the model and the truth over the inner window: knowledge, the exposure
 -- of full blocks, and the partition into classes.
 differences ∷ World → Truth → Retained → [String]
-differences w truth ret = cells <> exposure <> split <> joined
+differences w truth ret = resolved <> cells <> exposure <> split <> joined
   where
     inner = innerOf w
+    resolved =
+      [ "cell at " <> show c <> ": " <> show (observe w ret c) <> ", expected " <> show (cellNowAt w truth c)
+      | c ← inner
+      , observe w ret c /= cellNowAt w truth c
+      ]
     voids = [c | c ← inner, voided (cellNowAt w truth c)]
     cells =
       [ "void at " <> show c <> ": " <> show (known w ret c) <> ", expected " <> show expected
@@ -345,10 +349,16 @@ operate w (ret, truth) op = case op of
     let changed = [(c, final) | (c, final) ← cells, observe w ret c /= final]
         sealing = certified w ret cells == Right MaySeal
      in (put w cells ret, if null changed then truth else change w changed truth, sealing)
-  Dig c → follow c (dig w c ret)
-  Narrow c m → follow c (narrow w c m ret)
+  Dig c → follow c Air (dig w c ret)
+  Narrow c m → follow c (narrowed (cellNowAt w truth c) m) (narrow w c m ret)
   where
-    follow c next = (next, if observe w next c == observe w ret c then truth else change w [(c, observe w next c)] truth, False)
+    -- a refused edit leaves the model as it was; an applied one has the oracle's own result
+    follow c final next = (next, if next == ret then truth else change w [(c, final)] truth, False)
+    narrowed cell m = case cell of
+      Solid material _ → corner material m
+      CornerSolid material _ → corner material m
+      Air → Air
+    corner material m = if m == 0 then Air else CornerSolid material (mask m)
 
 -- | Whether known space gains volume between two truths: a known cell whose void was not known
 -- before, or now holds void the known one did not.
@@ -439,25 +449,16 @@ resumed w ret cells allow =
     Right (ClosureBegun writes) → go 0 (Map.toList (applyWork writes emptyBacking))
     other → error ("not begun: " <> show other)
   where
-    go steps held = from steps [] held
-    base = Map.fromList (retainedRecords ret)
-    from steps handed held =
+    go steps held = from steps held
+    from steps held =
       let again = replayed ret
           backing = Map.fromList held
        in case stepClosure (worldEnv w) (retainedHeader again) (retainedProvider again) (backingProvider backing) allow of
-            Right (ClosureAdvanced batch writes)
-              | count > allowWrites allow → error ("a step wrote past its allowance: " <> show count)
-              | bytes > allowDeltaBytes allow → error ("a step wrote past its bytes: " <> show (bytes, allowDeltaBytes allow))
-              | otherwise → from (steps + 1) (maybe handed (: handed) batch) (Map.toList (applyWork writes backing))
-              where
-                published = maybe [] closureBatchWrites batch
-                count = length published + length writes
-                -- a written entry at its size, a deleted one at the size it had
-                bytes =
-                  headerBytes
-                    + sum [maybe (maybe 0 (entryBytes key) (Map.lookup key base)) (entryBytes key) value | (key, value) ← published]
-                    + sum (map workWriteBytes writes)
-            Right (ClosureFinished end) → (finished end (reverse handed), steps)
+            Right (ClosureAdvanced writes)
+              | length writes > allowWrites allow → error ("a step wrote past its allowance: " <> show (length writes))
+              | headerBytes + sum (map workWriteBytes writes) > allowDeltaBytes allow → error "a step wrote past its bytes"
+              | otherwise → from (steps + 1) (Map.toList (applyWork writes backing))
+            Right ClosureFinished → (finished (retainedHeader again) backing, steps)
             other → error ("step: " <> show other)
 
 small ∷ Allowance
@@ -474,11 +475,11 @@ shaftCost depth = unsafePerformIO $ do
       env = worldEnv w
       header = retainedHeader fresh
       entries = entriesFor w fresh [((2, 2, 0), rock)]
-      go backing handed written = case stepClosure env header provider (counted (backingProvider backing)) (full w) of
-        Right (ClosureAdvanced batch writes) → go (applyWork writes backing) (maybe handed (: handed) batch) (written + length writes)
-        Right (ClosureFinished end) →
-          let ordered = reverse handed
-           in pure (written, length (concatMap closureBatchWrites ordered), applied (finished end ordered) fresh)
+      go backing written = case stepClosure env header provider (counted (backingProvider backing)) (full w) of
+        Right (ClosureAdvanced writes) → go (applyWork writes backing) (written + length writes)
+        Right ClosureFinished →
+          let candidate = finished header backing
+           in pure (written, length (candidateWrites candidate), applied candidate fresh)
         other → error (show other)
       counted work =
         WorkProvider
@@ -488,7 +489,7 @@ shaftCost depth = unsafePerformIO $ do
       ticked ∷ a → a
       ticked answer = unsafePerformIO (modifyIORef' private (+ 1) >> pure answer)
   (written, published, after') ← case beginClosure env header provider (full w) entries of
-    Right (ClosureBegun writes) → go (applyWork writes emptyBacking) [] (length writes)
+    Right (ClosureBegun writes) → go (applyWork writes emptyBacking) (length writes)
     other → error (show other)
   asked ← readIORef reads'
   asked' ← readIORef private
@@ -784,18 +785,18 @@ spec = describe "DiscoveryClosure" $ do
                                   other → other}
           env = worldEnv w
           header = retainedHeader ret
-          go supplied handed backing = case stepClosure env header (if supplied then provider else withheld) (backingProvider backing) (full w) of
-            Right (ClosureSuspended (MissingTerrain key) batch writes)
+          go supplied backing = case stepClosure env header (if supplied then provider else withheld) (backingProvider backing) (full w) of
+            Right (ClosureSuspended (MissingTerrain key) writes)
               | not supplied → do
                   key `shouldBe` held
-                  go True (maybe handed (: handed) batch) (applyWork writes backing)
-            Right (ClosureAdvanced batch writes) → go supplied (maybe handed (: handed) batch) (applyWork writes backing)
-            Right (ClosureFinished end) → do
+                  go True (applyWork writes backing)
+            Right (ClosureAdvanced writes) → go supplied (applyWork writes backing)
+            Right ClosureFinished → do
               supplied `shouldBe` True
-              Right (PlaceStaged (finished end (reverse handed))) `shouldBe` closed w ret cells
+              Right (PlaceStaged (finished header backing)) `shouldBe` closed w ret cells
             other → expectationFailure (show other)
       case beginClosure env header provider (full w) (entriesFor w ret cells) of
-        Right (ClosureBegun writes) → go False [] (applyWork writes emptyBacking)
+        Right (ClosureBegun writes) → go False (applyWork writes emptyBacking)
         other → expectationFailure (show other)
 
     it "refuses a step that cannot do one unit with what that unit needs, leaving the base as it was" $ do
@@ -825,7 +826,7 @@ spec = describe "DiscoveryClosure" $ do
                         Left (CapacityBlocked _ again _) → again `shouldBe` needed
                         other → expectationFailure (show capacity <> " one short: " <> show other)
                       reach needed
-                    Right (ClosureAdvanced _ _) → given `shouldSatisfy` (> 0)
+                    Right (ClosureAdvanced _) → given `shouldSatisfy` (> 0)
                     other → expectationFailure (show capacity <> ": " <> show other)
               reach 0
           -- with no read allowed, nothing is asked of either provider
@@ -951,29 +952,65 @@ spec = describe "DiscoveryClosure" $ do
         other → expectationFailure (show other)
 
   describe "a finished preparation" $ do
-    it "makes its candidate only of every batch it handed over, in order" $ do
-      let w = tunnel
-          one = Allowance {allowReads = 198, allowWrites = 5, allowDeltaBytes = 4096, allowScratchBytes = 60000}
-          (handed, end, _) = batches w fresh [((4, 2, 2), rock)] one
-          (others, _, _) = batches w fresh [((3, 2, 2), rock)] one
-      length handed `shouldSatisfy` (> 1)
-      Right (PlaceStaged (finished end handed)) `shouldBe` closed w fresh [((4, 2, 2), rock)]
-      closureCandidate end [] `shouldBe` Nothing
-      closureCandidate end (drop 1 handed) `shouldBe` Nothing
-      closureCandidate end (reverse handed) `shouldBe` Nothing
-      closureCandidate end (take 1 others <> drop 1 handed) `shouldBe` Nothing
-
-    it "finishes with exactly the reads it needs to find nothing left, and not with one fewer" $ do
+    it "holds its candidate in the private records, read whole or not at all" $ do
       let w = tunnel
           cells = [((4, 2, 2), rock)]
-          (_, end, held) = batches w fresh cells (full w)
-          step reads' = case held of
-            lastBacking : _ → stepClosure (worldEnv w) (retainedHeader fresh) (retainedProvider fresh) (backingProvider lastBacking) (full w) {allowReads = reads'}
-            [] → Left AuthorityOverflow
-      step 2 `shouldBe` Right (ClosureFinished end)
-      step 1 `shouldBe` Left (CapacityBlocked CapacityReads 2 1)
+          header = retainedHeader fresh
+          held = steppedBackings w (worldEnv w) fresh cells small
+      case held of
+        done : earlier : _ → do
+          Right (PlaceStaged (finished header done)) `shouldBe` closed w fresh cells
+          -- nothing but the pinned header and the listed records is needed
+          closureCandidate header (backingProvider (Map.fromList (Map.toList done))) `shouldBe` Right (finished header done)
+          closureCandidate header (backingProvider earlier) `shouldBe` Left ClosureNotFinished
+          closureCandidate (retainedHeader (dig w (1, 3, 2) fresh)) (backingProvider done) `shouldBe` Left ClosureStale
+          case [key | key@(WorkOutput _) ← Map.keys done] of
+            lost : _ → closureCandidate header (backingProvider (Map.delete lost done)) `shouldBe` Left ClosureIncomplete
+            [] → expectationFailure "no output"
+        _ → expectationFailure "the preparation took no steps"
 
-    it "allocates in proportion to the pieces when one step both labels and writes them" $ do
+    it "answers that it is finished with the one read that needs, and not with none" $ do
+      let w = tunnel
+          header = retainedHeader fresh
+          step reads' = case steppedBackings w (worldEnv w) fresh [((4, 2, 2), rock)] (full w) of
+            done : _ → stepClosure (worldEnv w) header (retainedProvider fresh) (backingProvider done) (full w) {allowReads = reads'}
+            [] → Left AuthorityOverflow
+      step 1 `shouldBe` Right ClosureFinished
+      step 0 `shouldBe` Left (CapacityBlocked CapacityReads 1 0)
+
+    it "traces every lookup of a step, those of a unit that did not fit included" $ do
+      let w = tunnel
+          header = retainedHeader fresh
+      case beginClosure (worldEnv w) header (retainedProvider fresh) (full w) (entriesFor w fresh [((4, 2, 2), rock)]) of
+        Right (ClosureBegun writes) → forM_ [16 .. 40] $ \reads' → do
+          asked ← newIORef 0
+          let (result, ReadSet rs fl areas nexts bounds') = stepClosureTraced (worldEnv w) header (countingProvider asked (retainedProvider fresh)) (backingProvider (applyWork writes emptyBacking)) (full w) {allowReads = reads'}
+          _ ← evaluate (either (const (0 ∷ Int)) (const 1) result)
+          -- a floor answer's run record is cached beside it, so records are counted by key lookups
+          let traced = length fl + length areas + length nexts + length bounds' + length [() | (key, _) ← rs, not (isRun key)]
+          readIORef asked >>= (`shouldBe` traced)
+        other → expectationFailure (show other)
+
+    it "advances knowledge no further than its limit when nothing is gained" $ do
+      let w = tunnel
+          authority = (hAuthority (retainedHeader fresh)) {authKnowledge = Revision maxBound}
+          topped = either (error . show) id (retainedFromRecords (retainedHeader fresh) {hAuthority = authority} [])
+      case closed w topped [((4, 2, 2), rock)] of
+        Right (PlaceStaged c) → authKnowledge (hAuthority (candidateNext c)) `shouldBe` Revision maxBound
+        other → expectationFailure (show other)
+
+    it "reports the classes that gained known void" $ do
+      -- an unknown pocket two cells from the open tunnel, opened to it as the shaft is plugged
+      let w = worldOf (groundScene "pocket" 4 (0, 8) (0, 6) 5 (PatchSpec 2 2 1 4 SpecAir : PatchSpec 5 4 1 2 SpecAir : caveRow 2 1 3 5))
+          cells = [((2, 2, 2), rock), ((5, 3, 1), Air)]
+          cut = seal w cells fresh
+      known w fresh (5, 4, 1) `shouldBe` VoidUnknown
+      known w cut (5, 4, 1) `shouldBe` VoidKnown
+      case (closed w fresh cells, classOf w cut (5, 4, 1)) of
+        (Right (PlaceStaged c), Just root) → reportNewlyKnown (candidateReport c) `shouldSatisfy` elem root
+        other → expectationFailure (show other)
+
+    it "allocates in proportion to the pieces when one step labels boxes it did not write" $ do
       let measure n = do
             let w = sealedWorld "pieces" (Window (0, n + 3) (0, 5) (0, 5)) (caveRow 2 2 1 n)
                 dug = drain w (foldl (\ret x → dig w (x, 3, 2) ret) fresh [2, 4 .. n - 1])
@@ -991,15 +1028,22 @@ spec = describe "DiscoveryClosure" $ do
                       }
                 env = mkEnv wide (worldSource w) (worldConn w)
                 provider = retainedProvider dug
-                request = entriesFor w dug [((n `div` 2, 2, 2), rock)]
-                stage = case stageClosure env (retainedHeader dug) provider (allowanceOf wide) request of
-                  Right (PlaceStaged c) → evaluate (length (candidateWrites c))
-                  other → error (show other)
-            _ ← stage
-            first' ← getAllocationCounter
-            _ ← stage
-            last' ← getAllocationCounter
-            pure (fromIntegral (first' - last') ∷ Integer)
+                cells = [((n `div` 2, 2, 2), rock)]
+                -- walk the domain in small steps, and stop before the first class is begun
+                walked = reverse (takeWhile (not . any isClass . Map.keys) (reverse (steppedBackings w env dug cells (full w) {allowWrites = 8})))
+                isClass = \case
+                  WorkClass _ → True
+                  _ → False
+            case walked of
+              [] → expectationFailure "nothing was walked" >> pure 0
+              _ → do
+                let checkpoint = last walked
+                -- the provider's indexes are built before anything is measured
+                _ ← evaluate (stepWrites env (retainedHeader dug) provider checkpoint (full w) {allowWrites = 8})
+                first' ← getAllocationCounter
+                _ ← evaluate (stepWrites env (retainedHeader dug) provider checkpoint (allowanceOf wide))
+                last' ← getAllocationCounter
+                pure (fromIntegral (first' - last') ∷ Integer)
       few ← measure 40
       many ← measure 160
       many `shouldSatisfy` (< 9 * few)
@@ -1020,7 +1064,96 @@ spec = describe "DiscoveryClosure" $ do
           asked gone rebuilt `shouldBe` Left (Inconsistent (RetiredNode rebuilt))
         other → expectationFailure (show other)
 
+  describe "names a distant closure leaves" $ do
+    it "answer for a level of a narrowed run that holds no boundary of its own" $ do
+      let w = sealedWorld "column" (Window (0, 9) (0, 8) (0, 5)) (caveRow 2 2 1 7)
+          narrowed' = drain w (foldl (\ret z → narrow w (3, 5, z) 7 ret) fresh [10 .. 25])
+          cut = put w [((4, 2, 2), rock)] narrowed'
+          asked ret = observedValue . queryNodeClass (worldEnv w) (retainedProvider ret)
+      forM_ [10, 17, 25] $ \z → case classOf w cut (3, 5, z) of
+        Just name → asked cut name `shouldBe` Right name
+        Nothing → expectationFailure "no class"
+
+    it "refuse a cursor that is not a position of the component, and a key that names none" $ do
+      let w = shaftWorld
+          other = tunnel
+          cut = seal w [((3, 2, 1), rock)] fresh
+          provider = retainedProvider cut
+          unknownKey = componentAt other (3, 2, 2)
+          smallest =
+            must . mkDiscoveryLimits $
+              DiscoverySpec 1 (toInteger worstNarrowReads) (toInteger worstNarrowWrites) (toInteger minimumDeltaBytes) (toInteger minimumScratchBytes) 16 (8 * 1024 * 1024) (toInteger minimumBoundaryFaces)
+          env = mkEnv smallest (worldSource w) (worldConn w)
+          key = componentAt w (3, 2, 1)
+      observedValue (queryKnownBoundary env provider unknownKey boundaryStart) `shouldBe` Left (Inconsistent (UnknownComponent unknownKey))
+      observedValue (queryComponentParts env provider unknownKey) `shouldBe` Left (Inconsistent (UnknownComponent unknownKey))
+      case observedValue (queryKnownBoundary env provider key boundaryStart) of
+        Right (Just page) | Just cursor ← pageNext page → do
+          -- a position of a rebuilt history is none in one with no closure
+          observedValue (queryKnownBoundary env (retainedProvider fresh) key cursor) `shouldBe` Left (Inconsistent BadCursor)
+        result → expectationFailure (show (const () <$> result))
+
+    it "walk a component's members no further than the answer needs" $ do
+      let measure n = do
+            let w =
+                  worldOf . groundScene "rows" 4 (0, 8) (0, 8) 5 $
+                    [PatchSpec x 6 1 (if even x then 3 else 2) SpecAir | x ← [1 .. n]] <> caveRow 2 1 1 5
+                cut = seal w [((3, 2, 1), rock)] fresh
+                provider = retainedProvider cut
+                key = componentAt w (3, 6, 1)
+                ask k = evaluate (either (const False) not (observedValue (queryComponentKnown (worldEnv w) provider k)))
+            _ ← ask key
+            first' ← getAllocationCounter
+            answered ← ask key
+            last' ← getAllocationCounter
+            answered `shouldBe` True
+            pure (fromIntegral (first' - last') ∷ Integer)
+      few ← measure 100
+      many ← measure 400
+      many `shouldSatisfy` (< 2 * few + 65536)
+
+    it "check areas that share an interval on one axis without comparing every pair" $ do
+      let node = RebuiltNode (Revision 1) (tileOf (0, 0, 0)) False
+          header records = (retainedHeader fresh) {hReplaced = True, hRebuilt = True, hAuthority = (hAuthority (retainedHeader fresh)) {authContent = Revision 5}, hBytes = sum [entryBytes k r | (k, r) ← records]}
+          rows n = (KeyLink node, RecRoot (Root 1 False)) : [(KeyArea (tileOf (0, j, 0)), RecArea (4, fromInteger j + 1, 4) node) | j ← [0 .. n - 1]]
+          measure n = do
+            let records = rows n
+                checked = either (const False) (const True) . retainedFromRecords (header records)
+            _ ← evaluate (length (show records))
+            first' ← getAllocationCounter
+            accepted ← evaluate (checked records)
+            last' ← getAllocationCounter
+            accepted `shouldBe` True
+            pure (fromIntegral (first' - last') ∷ Integer)
+      few ← measure 2000
+      many ← measure 8000
+      many `shouldSatisfy` (< 8 * few)
+      let overlapped = (KeyArea (tileOf (1, 700, 1)), RecArea (3, 701, 3) node) : rows 2000
+      retainedFromRecords (header overlapped) overlapped `shouldSatisfy` \case
+        Left (MalformedRecord (KeyArea _)) → True
+        _ → False
+
   describe "forest chains and knowledge on replay" $ do
+    it "leave removal within the smallest allowance after a closure, between two airs on the longest chains" $ do
+      let w = tunnel
+          column = mustColumn 3 3
+          chain c = [(KeyLink (RunNode c (1000 + i)), if i == 62 then RecRoot (Root (2 ^ (62 ∷ Int)) False) else RecChild (RunNode c (1001 + i))) | i ← [0 .. 62]]
+          others = [mustColumn 15 15, mustColumn 16 16, mustColumn 17 17]
+          runs =
+            [ (KeyRun column 1, RecRunWith 2 (RunValue BodyAir (Just (RunNode (mustColumn 15 15) 1000))))
+            , (KeyRun column 2, RecMaskRun 3 (mask 7))
+            , (KeyRun column 3, RecRunWith 4 (RunValue BodyAir (Just (RunNode (mustColumn 17 17) 1000))))
+            ]
+          -- the narrowed cell's own void is on the third chain
+          named = [(KeyRun column 2, RecRunWith 3 (RunValue (BodyMask (mask 7)) (Just (RunNode (mustColumn 16 16) 1000))))]
+          records = [r | r ← runs, fst r /= KeyRun column 2] <> named <> concatMap chain others
+          header = (retainedHeader fresh) {hReplaced = True, hRebuilt = True, hAuthority = (hAuthority (retainedHeader fresh)) {authContent = Revision 10}, hBytes = sum [entryBytes k r | (k, r) ← records]}
+          ret = either (error . show) id (retainedFromRecords header records)
+          smallest = (full w) {allowReads = worstNarrowReads, allowWrites = worstNarrowWrites, allowDeltaBytes = minimumDeltaBytes, allowScratchBytes = minimumScratchBytes}
+      case stageRemoval (worldEnv w) (retainedHeader ret) (retainedProvider ret) smallest (tileOf (3, 3, 2)) of
+        Right (Staged c) → replayed (applied c ret) `shouldBe` applied c ret
+        other → expectationFailure (show other)
+
     it "keep a chain a history already held readable once a closure has rebuilt elsewhere" $ do
       let w = tunnel
           dug = drain w (dig w (3, 3, 2) (dig w (6, 3, 2) fresh))
@@ -1283,20 +1416,27 @@ spec = describe "DiscoveryClosure" $ do
         2
         `shouldBe` []
 
-finished ∷ ClosureEnd → [ClosureBatch] → Candidate
-finished end = fromMaybe (error "the batches do not make a candidate") . closureCandidate end
+finished ∷ Header → Backing → Candidate
+finished header = either (error . ("unfinished: " <>) . show) id . closureCandidate header . backingProvider
 
--- | Every batch and the end of a preparation under an allowance.
-batches ∷ World → Retained → [(Cell3, Cell)] → Allowance → ([ClosureBatch], ClosureEnd, [Backing])
-batches w ret cells allow =
-  case beginClosure (worldEnv w) (retainedHeader ret) (retainedProvider ret) (full w) (entriesFor w ret cells) of
-    Right (ClosureBegun writes) → go [] [] (applyWork writes emptyBacking)
+-- | The private records after each step of a preparation under an allowance, the last first.
+steppedBackings ∷ World → Env → Retained → [(Cell3, Cell)] → Allowance → [Backing]
+steppedBackings w env ret cells allow =
+  case beginClosure env (retainedHeader ret) (retainedProvider ret) (allowanceOf (envLimits env)) (entriesFor w ret cells) of
+    Right (ClosureBegun writes) → go [] (applyWork writes emptyBacking)
     other → error ("not begun: " <> show other)
   where
-    go handed held backing = case stepClosure (worldEnv w) (retainedHeader ret) (retainedProvider ret) (backingProvider backing) allow of
-      Right (ClosureAdvanced batch writes) → go (maybe handed (: handed) batch) (backing : held) (applyWork writes backing)
-      Right (ClosureFinished end) → (reverse handed, end, backing : held)
+    go held backing = case stepClosure env (retainedHeader ret) (retainedProvider ret) (backingProvider backing) allow of
+      Right (ClosureAdvanced writes) → go (backing : held) (applyWork writes backing)
+      Right ClosureFinished → backing : held
       other → error ("step: " <> show other)
+
+-- | The writes of the single step taken from some private records.
+stepWrites ∷ Env → Header → Provider → Backing → Allowance → Int
+stepWrites env header provider backing allow = case stepClosure env header provider (backingProvider backing) allow of
+  Right (ClosureAdvanced writes) → length writes
+  other → error ("step: " <> show other)
+{-# NOINLINE stepWrites #-}
 
 -- | The header and records with a chain of links of the given length put above the root of a class.
 chained ∷ Int → Node → Retained → Retained
@@ -1313,6 +1453,10 @@ chained links root ret = either (error . show) id (retainedFromRecords header re
           <> [(KeyLink (last above), RecRoot top)]
     records = Map.toList (Map.union forged held)
     header = (retainedHeader ret) {hBytes = sum [entryBytes k r | (k, r) ← records]}
+
+isRun ∷ RecordKey → Bool
+isRun (KeyRun _ _) = True
+isRun _ = False
 
 isLink ∷ RecordKey → Bool
 isLink (KeyLink _) = True

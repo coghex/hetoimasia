@@ -27,7 +27,11 @@
 --    names its class itself; whatever an old area or run held outside the domain is written again
 --    unchanged.
 -- 4. Obligations of the domain are finished and the forest links of the replaced classes deleted.
--- 5. The candidate's writes are handed over, as many as each step affords.
+--
+-- The finished candidate stays in the private records: its outputs and the control record that
+-- counts them. 'closureCandidate' reads it from there, so it needs nothing but those records and
+-- the pinned header, and one with an output missing makes no candidate. A store publishes by
+-- switching to what it holds.
 --
 -- State, ownership and lifetime: none. Every function is pure; the private records are the
 -- caller's.
@@ -35,9 +39,7 @@ module Hetoimasia.Terrain.Internal.Discovery.Closure
   ( ClosureOutcome (..)
   , ClosureStep (..)
   , ClosureMissing (..)
-  , ClosureEnd
-  , ClosureBatch
-  , closureBatchWrites
+  , ClosureUnfinished (..)
   , closureCandidate
   , beginClosure
   , beginClosureTraced
@@ -66,6 +68,7 @@ import Hetoimasia.Terrain.Internal.Discovery.Limits
 import Hetoimasia.Terrain.Internal.Discovery.Records
 import Hetoimasia.Terrain.Internal.Discovery.Volume (voidAdded, voidsOverlap)
 import Hetoimasia.Terrain.Internal.Discovery.Work
+import Hetoimasia.Terrain.Residency (Revision (..))
 import Hetoimasia.Terrain.Opening (cellComponents, openingArea, portalOpening, portalsOn)
 import Hetoimasia.Terrain.Query (cellAt)
 
@@ -80,14 +83,12 @@ data ClosureOutcome
 
 -- | The result of one step of a preparation.
 data ClosureStep
-  = -- | At least one unit was done: the batch of the candidate's writes it handed over (none until
-    -- the preparation is publishing), which the caller keeps, and the private records to apply
-    -- before the next step.
-    ClosureAdvanced !(Maybe ClosureBatch) [WorkWrite]
-  | -- | Every write has been handed over: 'closureCandidate' makes the candidate of them.
-    ClosureFinished !ClosureEnd
-  | -- | A record has not been supplied. What the units before it handed over and wrote stands.
-    ClosureSuspended !ClosureMissing !(Maybe ClosureBatch) [WorkWrite]
+  = -- | At least one unit was done: the private records to apply before the next step.
+    ClosureAdvanced [WorkWrite]
+  | -- | The candidate is complete in the private records: 'closureCandidate' reads it.
+    ClosureFinished
+  | -- | A record has not been supplied. What the units before it wrote stands.
+    ClosureSuspended !ClosureMissing [WorkWrite]
   | -- | The header is not the one the preparation is pinned to; it can only be discarded.
     ClosureOutdated
   deriving stock (Eq, Show)
@@ -98,41 +99,72 @@ data ClosureMissing
   | MissingPrivate !WorkKey
   deriving stock (Eq, Show)
 
--- | A finished preparation: everything of its candidate but the writes.
-data ClosureEnd = ClosureEnd
-  { endBase ∷ !Authority
-  , endNext ∷ !Header
-  , endGains ∷ !Bool
-  , endReport ∷ !Report
-  , endEntries ∷ ![CellReplacement]
-  , endPublished ∷ !Int
-  }
+-- | Why the private records hold no candidate for a header.
+data ClosureUnfinished
+  = -- | The preparation has units left to do, or there is none.
+    ClosureNotFinished
+  | -- | The header is not the one the preparation is pinned to.
+    ClosureStale
+  | -- | Fewer outputs or gaining classes than the control record counts.
+    ClosureIncomplete
+  | -- | A private record has not been supplied.
+    ClosureUnsupplied !WorkKey
   deriving stock (Eq, Show)
 
--- | The candidate writes one step handed over: which preparation they belong to (its pinned base
--- and request), their place among all of it and the writes.
-data ClosureBatch = ClosureBatch !Authority ![CellReplacement] !Int [(RecordKey, Maybe Record)]
-  deriving stock (Eq, Show)
-
--- | The writes of a batch, for a caller that keeps them in a store of its own.
-closureBatchWrites ∷ ClosureBatch → [(RecordKey, Maybe Record)]
-closureBatchWrites (ClosureBatch _ _ _ writes) = writes
-
--- | The candidate of a finished preparation, from every batch its steps handed over, in order.
--- 'Nothing' for a batch left out, repeated, out of order or of another preparation: no candidate
--- can be made of part of one. Its report counts the changed entries, the obligations finished, the
--- writes and their bytes with the header; the reads were charged to the steps.
-closureCandidate ∷ ClosureEnd → [ClosureBatch] → Maybe Candidate
-closureCandidate end = go 0 []
+-- | The candidate a finished preparation holds, read from its private records alone and bound to
+-- the header it is pinned to. It reads every output, as applying a candidate does; it is no step's
+-- charge. Its report counts the changed entries, the obligations finished, the classes that gained
+-- known void, the writes and their bytes with the header.
+closureCandidate ∷ Header → WorkProvider → Either ClosureUnfinished Candidate
+closureCandidate hdr work = do
+  progress ← case workRecord work WorkProgress of
+    WorkFound (WorkState p) | progressPhase p == Complete → Right p
+    WorkUnavailable k → Left (ClosureUnsupplied k)
+    _ → Left ClosureNotFinished
+  let base = progressBase progress
+  when (base /= hAuthority hdr) (Left ClosureStale)
+  gained ← collect (WorkGain (BoxKey minBound minBound minBound)) gain
+  writes ← collect (WorkGain (BoxKey maxBound maxBound maxBound)) output
+  when (length writes /= progressWrites progress || length gained /= progressGained progress) (Left ClosureIncomplete)
+  let advance revision = maybe (Left ClosureStale) Right (either (const Nothing) Just (bump revision))
+  content ← advance (authContent base)
+  knowledge ← if progressGains progress then advance (authKnowledge base) else Right (authKnowledge base)
+  store ← advance (authStore base)
+  let next =
+        hdr
+          { hAuthority = base {authContent = content, authKnowledge = knowledge, authStore = store}
+          , hBytes = hBytes hdr + progressGrown progress
+          , hReplaced = True
+          , hRebuilt = True
+          , hConsumed = hConsumed hdr + progressConsumed progress
+          }
+      report =
+        Report
+          { reportUpdates = progressChanged progress
+          , reportJoins = 0
+          , reportRetired = fromIntegral (progressConsumed progress)
+          , reportReads = 0
+          , reportAttemptedReads = 0
+          , reportWrites = progressWrites progress
+          , reportDeltaBytes = headerBytes + progressDelta progress
+          , reportScratchBytes = 0
+          , reportNewlyKnown = [RebuiltNode content (boxTile anchor) True | anchor ← gained]
+          , reportPendingAfter = pendingObligations next
+          }
+  pure (Candidate base next writes True (progressGains progress) report)
   where
-    go next held (ClosureBatch base entries start writes : rest)
-      | base == endBase end && entries == endEntries end && start == next =
-          go (next + length writes) (writes : held) rest
-      | otherwise = Nothing
-    go next held []
-      | next == endPublished end =
-          Just (Candidate (endBase end) (endNext end) (concat (reverse held)) True (endGains end) (endReport end))
-      | otherwise = Nothing
+    -- the records of one kind, which are adjacent, above a key below them all
+    collect ∷ WorkKey → (WorkKey → WorkRecord → Maybe a) → Either ClosureUnfinished [a]
+    collect from pick = go from []
+      where
+        go after acc = case workAbove work after of
+          WorkFound (key, record) | Just value ← pick key record → go key (value : acc)
+          WorkUnavailable k → Left (ClosureUnsupplied k)
+          _ → Right (reverse acc)
+    gain (WorkGain anchor) _ = Just anchor
+    gain _ _ = Nothing
+    output (WorkOutput key) (WorkWrites value) = Just (key, value)
+    output _ _ = Nothing
 
 -- ---------------------------------------------------------------------------
 -- Entry
@@ -153,8 +185,9 @@ beginClosureTraced env hdr prov allow entries = case stageReplacementTraced env 
     limits = envLimits env
     base = hAuthority hdr
     begin resolved = do
-      -- no revision a finished closure advances may wrap
-      mapM_ (bumped . ($ base)) [authContent, authKnowledge, authStore]
+      -- no revision a finished closure surely advances may wrap; knowledge is checked once it is
+      -- known to advance
+      mapM_ (bumped . ($ base)) [authContent, authStore]
       let empty = Progress base (sortOn replaceTile resolved) (Seed 0 0 0) 0 0 0 0 0 0 0 False
           size = workBytes WorkProgress (WorkState empty)
           record = WorkState empty {progressBytes = size}
@@ -169,15 +202,15 @@ beginClosureTraced env hdr prov allow entries = case stageReplacementTraced env 
     bumped revision = either (const (Left AuthorityOverflow)) Right (bump revision)
 
 -- | Perform the next units of a preparation, as many as the allowance affords. The allowance bounds
--- this step's reads, writes (private records and handed-over candidate writes alike), written
--- bytes and scratch; the private records together, and the candidate, are bounded by the retained
--- limit beside the base. A step that cannot do even one unit is refused with the resource, the
--- figure its rejected charge would have reached and the figure available; nothing is read or
--- written beyond what was charged.
+-- this step's reads, writes of private records, written bytes and scratch; the private records
+-- together, and the candidate, are bounded by the retained limit beside the base. A step that
+-- cannot do even one unit is refused with the resource, the figure its rejected charge would have
+-- reached and the figure available; nothing is read or written beyond what was charged.
 stepClosure ∷ Env → Header → Provider → WorkProvider → Allowance → Either Refusal ClosureStep
 stepClosure env hdr prov work allow = fst (stepClosureTraced env hdr prov work allow)
 
--- | 'stepClosure' and the terrain records the provider answered it.
+-- | 'stepClosure' and every terrain record the provider answered it, those of a unit that did not
+-- fit included.
 stepClosureTraced ∷ Env → Header → Provider → WorkProvider → Allowance → (Either Refusal ClosureStep, ReadSet)
 stepClosureTraced env hdr prov0 work allow = loop False (emptyS caps) {sBacking = work}
   where
@@ -189,26 +222,18 @@ stepClosureTraced env hdr prov0 work allow = loop False (emptyS caps) {sBacking 
       Right (result, s') → case result of
         Worked → loop True s'
         Outdated → (Right ClosureOutdated, readSetOf s')
-        -- what was handed over is returned first; the next step finds nothing left
-        Ended end
-          | done && not (Map.null (sOverlay s')) → (Right (advanced s'), readSetOf s')
-          | otherwise → (Right (ClosureFinished end), readSetOf s')
+        Ended
+          | done → (Right (advanced s), readSetOf s')
+          | otherwise → (Right ClosureFinished, readSetOf s')
       Left (Failure why _ _ rs) → case why of
         StopCapacity capacity needed
-          | done → (Right (advanced s), readSetOf s)
+          | done → (Right (advanced s), rs)
           | otherwise → (Left (CapacityBlocked capacity needed (available capacity)), rs)
-        StopMissing k → (Right (ClosureSuspended (MissingTerrain k) (handed s) (written s)), rs)
-        StopWork k → (Right (ClosureSuspended (MissingPrivate k) (handed s) (written s)), rs)
+        StopMissing k → (Right (ClosureSuspended (MissingTerrain k) (written s)), rs)
+        StopWork k → (Right (ClosureSuspended (MissingPrivate k) (written s)), rs)
         StopCorrupt integrity → (Left (Corrupt integrity), rs)
         StopOverflow → (Left AuthorityOverflow, rs)
-    advanced s = ClosureAdvanced (handed s) (written s)
-    -- the batch of this step: its writes are the last of those the control record counts
-    handed s
-      | Map.null (sOverlay s) = Nothing
-      | otherwise = case Map.lookup WorkProgress (sWork s) of
-          Just (Just (WorkState p)) →
-            Just (ClosureBatch (progressBase p) (progressEntries p) (progressPublished p - Map.size (sOverlay s)) (Map.toAscList (sOverlay s)))
-          _ → Nothing
+    advanced s = ClosureAdvanced (written s)
     written s = Map.toAscList (sWork s)
     available = \case
       CapacityReads → capReads caps
@@ -224,13 +249,36 @@ stepClosureTraced env hdr prov0 work allow = loop False (emptyS caps) {sBacking 
 stageClosure ∷ Env → Header → Provider → Allowance → [CellReplacement] → Either Refusal PlaceOutcome
 stageClosure env hdr prov allow entries = beginClosure env hdr prov allow entries >>= \case
   ClosureDecided outcome → Right outcome
-  ClosureBegun writes → go [] (applyWork writes emptyBacking)
+  ClosureBegun writes → go (applyWork writes emptyBacking)
   where
-    go handed backing = stepClosure env hdr prov (backingProvider backing) allow >>= \case
-      ClosureAdvanced batch writes → go (maybe handed (: handed) batch) (applyWork writes backing)
-      ClosureFinished end → maybe (Left (Corrupt BadAccounting)) (Right . PlaceStaged) (closureCandidate end (reverse handed))
-      ClosureSuspended (MissingTerrain k) _ _ → Right (PlaceSuspended k)
+    go backing = stepClosure env hdr prov (backingProvider backing) allow >>= \case
+      ClosureAdvanced writes → go (applyWork writes backing)
+      ClosureFinished → either (const (Left (Corrupt BadAccounting))) (Right . PlaceStaged) (closureCandidate hdr (backingProvider backing))
+      ClosureSuspended (MissingTerrain k) _ → Right (PlaceSuspended k)
       _ → Left (Corrupt BadAccounting)
+
+readProgress ∷ M Progress
+readProgress = privateGet WorkProgress >>= \case
+  Just (WorkState p) → pure p
+  _ → corrupt BadAccounting
+
+-- | What one unit did.
+data Done = Worked | Outdated | Ended
+
+-- | One unit: read the control record, do what its phase says and write it back.
+unit ∷ Env → Header → M Done
+unit env hdr = do
+  progress ← readProgress
+  if progressBase progress /= hAuthority hdr
+    then pure Outdated
+    else case progressPhase progress of
+      Complete → pure Ended
+      phase → do
+        (_, advanced) ← runU (perform env hdr phase) progress
+        let held = headerBytes + hBytes hdr + progressBytes advanced
+        when (held > limitRetainedBytes (envLimits env)) (stopWith (StopCapacity CapacityRetainedBytes held))
+        privatePut WorkProgress (Just (WorkState advanced))
+        pure Worked
 
 -- ---------------------------------------------------------------------------
 -- The unit monad: 'M' with the control record
@@ -296,73 +344,6 @@ emit key value = do
   if value /= base
     then wput (WorkOutput key) (Just (WorkWrites value))
     else when (isJust prior) (wput (WorkOutput key) Nothing)
-
-readProgress ∷ M Progress
-readProgress = privateGet WorkProgress >>= \case
-  Just (WorkState p) → pure p
-  _ → corrupt BadAccounting
-
--- | What one unit did.
-data Done = Worked | Outdated | Ended !ClosureEnd
-
--- | One unit: read the control record, do what its phase says and write it back.
-unit ∷ Env → Header → M Done
-unit env hdr = do
-  progress ← readProgress
-  if progressBase progress /= hAuthority hdr
-    then pure Outdated
-    else case progressPhase progress of
-      Publish cursor → publish env hdr progress cursor
-      phase → do
-        (_, advanced) ← runU (perform env hdr phase) progress
-        let held = headerBytes + hBytes hdr + progressBytes advanced
-        when (held > limitRetainedBytes (envLimits env)) (stopWith (StopCapacity CapacityRetainedBytes held))
-        privatePut WorkProgress (Just (WorkState advanced))
-        pure Worked
-
--- | Hand over the next write, or end: one output record read and charged as a write of the step.
-publish ∷ Env → Header → Progress → Maybe RecordKey → M Done
-publish env hdr progress cursor =
-  privateAbove (WorkOutput (maybe lowestKey id cursor)) >>= \case
-    Just (WorkOutput key, WorkWrites value) → do
-      base ← getRec key
-      spend (ChargePublish key value (maybe (maybe 0 (entryBytes key) base) (entryBytes key) value))
-      privatePut WorkProgress (Just (WorkState progress {progressPhase = Publish (Just key), progressPublished = progressPublished progress + 1}))
-      pure Worked
-    _ → either stopWith (pure . Ended) (ending env hdr progress)
-  where
-    -- below every key a record can have
-    lowestKey = KeyRun (Column (AxisCoord minBound) (AxisCoord minBound)) minBound
-
-ending ∷ Env → Header → Progress → Either Stop ClosureEnd
-ending _ hdr progress = do
-  let base = progressBase progress
-      advance revision = either (const (Left StopOverflow)) Right (bump revision)
-  content ← advance (authContent base)
-  knowledge ← if progressGains progress then advance (authKnowledge base) else Right (authKnowledge base)
-  store ← advance (authStore base)
-  let next =
-        hdr
-          { hAuthority = base {authContent = content, authKnowledge = knowledge, authStore = store}
-          , hBytes = hBytes hdr + progressGrown progress
-          , hReplaced = True
-          , hRebuilt = True
-          , hConsumed = hConsumed hdr + progressConsumed progress
-          }
-      report =
-        Report
-          { reportUpdates = progressChanged progress
-          , reportJoins = 0
-          , reportRetired = fromIntegral (progressConsumed progress)
-          , reportReads = 0
-          , reportAttemptedReads = 0
-          , reportWrites = progressWrites progress
-          , reportDeltaBytes = headerBytes + progressDelta progress
-          , reportScratchBytes = 0
-          , reportNewlyKnown = []
-          , reportPendingAfter = pendingObligations next
-          }
-  pure (ClosureEnd base next (progressGains progress) report (progressEntries progress) (progressPublished progress))
 
 -- ---------------------------------------------------------------------------
 -- The grid
@@ -507,6 +488,13 @@ perform env hdr phase = case phase of
         case name of
           RebuiltNode _ _ known → emit (KeyLink name) (Just (RecRoot (Root 1 known)))
           _ → lift (corrupt BadAccounting)
+        wget (WorkClass anchor) >>= \case
+          Just (WorkCounted tally) | tallyKnown tally && tallyGains tally → do
+            -- the knowledge revision it will advance must not wrap
+            when (authKnowledge (hAuthority hdr) == Revision maxBound) (lift (stopWith StopOverflow))
+            wput (WorkGain anchor) (Just WorkMark)
+            modify (\p → p {progressGained = progressGained p + 1})
+          _ → pure ()
         next (Scan (Just anchor))
     | otherwise → label env anchor head' tail' slot
   OldAreas cursor →
@@ -579,8 +567,8 @@ perform env hdr phase = case phase of
         let retained = headerBytes + hBytes hdr + progressGrown progress
         -- the whole change, measured once
         when (retained > limitRetainedBytes (envLimits env)) (lift (stopWith (StopCapacity CapacityRetainedBytes retained)))
-        next (Publish Nothing)
-  Publish _ → pure ()
+        next Complete
+  Complete → pure ()
   where
     next phase' = modify (\p → p {progressPhase = phase'})
     write area = emit (KeyArea (areaLower area)) (Just (RecArea (areaUpper area) (areaNode area)))

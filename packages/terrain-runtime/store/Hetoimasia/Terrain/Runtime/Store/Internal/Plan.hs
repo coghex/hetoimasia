@@ -1421,7 +1421,8 @@ recordAllowed ∷ Header → RecordKey → Record → Bool
 recordAllowed hdr key record = keyOk && recordOk
   where
     nodeOk = \case
-      BornNode born _ → hReplaced hdr && born <= authContent (hAuthority hdr)
+      -- every void is opened by an edit, which advances the content revision first
+      BornNode born _ → hReplaced hdr && born > Revision 0 && born <= authContent (hAuthority hdr)
       -- no page of this format holds what a closure makes
       RebuiltNode {} → False
       _ → True

@@ -159,7 +159,7 @@ import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing)
 import Data.Int (Int8)
 import Data.Word (Word64, Word8)
 import Control.Monad (forM, forM_, join, unless, when)
-import Data.List (sort, sortOn, tails)
+import Data.List (sort, sortOn)
 import Hetoimasia.Terrain.Cell (Cell (..), Column (..), ZRange, cellOccupant, cellShapeKey, cornerCell, mkZRange)
 import Hetoimasia.Terrain.Changes (CellReplacement (..), Replacement (..), narrowedCell, observationStale, resolveReplacements)
 import qualified Hetoimasia.Terrain.Internal.Changes as Retention
@@ -180,11 +180,11 @@ import Hetoimasia.Terrain.Internal.Connectivity.Index
   , VoidLookup (..)
   , componentBoundaryPage
   , componentMemberFrom
-  , componentRanges
   , memberIndex
   , isExterior
   , lookupVoid
   )
+import Hetoimasia.Terrain.Internal.Coordinate (AxisCoord (..))
 import Hetoimasia.Terrain.Internal.Discovery.Areas
 import Hetoimasia.Terrain.Internal.Discovery.Grid
 import Hetoimasia.Terrain.Internal.Discovery.Limits
@@ -279,6 +279,8 @@ data Integrity
   | -- | A name a closure gave that no record holds any more: it answers only against the version
     -- that held it.
     RetiredNode !Node
+  | -- | A boundary cursor that names no position of the component asked about.
+    BadCursor
   | -- | A byte or size total that does not match the records.
     BadAccounting
   deriving stock (Eq, Show)
@@ -443,8 +445,6 @@ data Charge
     ChargeOutput !Int
   | -- | A write or deletion of a private record of a preparation.
     ChargePrivate !WorkKey !(Maybe WorkRecord)
-  | -- | One of a finished candidate's writes, handed over at a size already known.
-    ChargePublish !RecordKey !(Maybe Record) !Int
 
 -- | Apply a charge, or name the resource it would overflow and the figure it would reach. The state is
 -- returned unchanged on refusal, and the peak includes only charges made.
@@ -452,8 +452,6 @@ charge ∷ Charge → S → Either (Capacity, Int) S
 charge what s = case what of
   ChargeRead → settle s {sReads = sReads s + 1, sScratch = sScratch s + maxRecordBytes}
   ChargeOutput n → settle s {sScratch = sScratch s + n}
-  ChargePublish key value size →
-    settle s {sOverlay = Map.insert key value (sOverlay s), sCost = sCost s + size, sScratch = sScratch s + size}
   ChargePrivate key value →
     -- a deletion costs its key and the entry it takes away
     let size = maybe (entryOverheadBytes + workKeyBytes key) (workBytes key)
@@ -1238,7 +1236,6 @@ stageEdit work decide env hdr prov0 allow tile@(TileCoord ax ay az) =
           born ← if hReplaced hdr then (\rev → Just (BornNode rev tile)) <$> nextContent hdr else pure Nothing
           above ← if z + 1 < topExclusive then floorRun col (z + 1) else pure Nothing
           oldNode ← nodeOf tile (cellUnder env tile ((\(lo, _, run) → (lo, run)) <$> cover)) 0
-          sourceNode ← sourceNodeOf tile 0
           -- The run that ends at the level: the floor answer when the level is
           -- free, and one more lookup below a cell that starts its run.
           below ← case cover of
@@ -1265,7 +1262,10 @@ stageEdit work decide env hdr prov0 allow tile@(TileCoord ax ay az) =
               hasVoid = not (null (cellComponents (cellOpenings final)))
               airAbove = [airNode col lo run | (lo, _, run@(RunValue BodyAir _)) ← aboveRun]
               named node = if node == CellNode col z then Nothing else Just node
-              -- The node of the new cell's void, the stretch the new level makes (none when the level
+          -- the level's own source void is looked up only where the answer decides the run: a level
+          -- that reads its source cell and keeps the void it held
+          sourceNode ← if isNothing body && hasVoid && isJust oldNode then sourceNodeOf tile 0 else pure Nothing
+          let -- The node of the new cell's void, the stretch the new level makes (none when the level
               -- reads its source cell) and the voids joined to it, in the order they are joined.
               (target, here', joined) = case body of
                 Just BodyAir →
@@ -1753,7 +1753,6 @@ stagePlacement env hdr changes = do
 levelOf ∷ Env → Revision → Change → M Level
 levelOf env born (Change e now) = do
   oldNode ← nodeOf tile now 0
-  sourceNode ← sourceNodeOf tile 0
   let kept = case oldNode of
         Just held | voidsOverlap (cellShapeKey old) (cellShapeKey final) → Just held
         _ → Nothing
@@ -1762,12 +1761,15 @@ levelOf env born (Change e now) = do
       perLevel body = case node of
         Just n | n /= CellNode col level → Just (PieceRun (RunValue body (Just n)))
         _ → Just (PieceRun (RunValue body Nothing))
-      piece = case retainedBody (retainFinal source final) of
-        Just BodyAir → PieceAir <$> node
-        Just body → perLevel body
-        Nothing
-          | isNothing node || node == sourceNode → Nothing
-          | otherwise → Just (PieceRun (RunValue BodySource node))
+  -- the level's own source void is looked up only where the answer decides the run
+  piece ← case retainedBody (retainFinal source final) of
+    Just BodyAir → pure (PieceAir <$> node)
+    Just body → pure (perLevel body)
+    Nothing
+      | isNothing node → pure Nothing
+      | otherwise → do
+          sourceNode ← sourceNodeOf tile 0
+          pure (if node == sourceNode then Nothing else Just (PieceRun (RunValue BodySource node)))
   pure (Level tile piece gain oldNode)
   where
     tile@(TileCoord x y z) = replaceTile e
@@ -2101,16 +2103,9 @@ retainedFromRecords h entries = do
             k : _ → Left (MalformedRecord k)
             [] → Right ()
     areaBounds (TileCoord x y z) (x1, y1, z1) = and [axisValue lo < hi && hi <= topExclusive | (lo, hi) ← [(x, x1), (y, y1), (z, z1)]]
-    areasOk m =
-      let areas = [(lo, hi) | (KeyArea lo, RecArea hi _) ← Map.toAscList m]
-          meet (TileCoord x y z, (x1, y1, z1)) (TileCoord a b c, (a1, b1, c1)) =
-            and [axisValue lo < hi' && axisValue lo' < hi | (lo, hi, lo', hi') ← [(x, x1, a, a1), (y, y1, b, b1), (z, z1, c, c1)]]
-          -- the areas are in order of their lowest x, so one is met only by those that start before it ends there
-          bad = [KeyArea (fst b) | (a : rest) ← tails areas, b ← takeWhile (\(TileCoord x _ _, _) → axisValue x < first (snd a)) rest, meet a b]
-          first (x1, _, _) = x1
-       in case bad of
-            k : _ → Left (MalformedRecord k)
-            [] → Right ()
+    areasOk m = case overlapping [Area lo hi node | (KeyArea lo, RecArea hi node) ← Map.toAscList m] of
+      Just area → Left (MalformedRecord (KeyArea (areaLower area)))
+      Nothing → Right ()
     -- a record is in the form 'runRecord' gives its run
     runKind r = case recordRun r of
       Just (hi, run) → runRecord hi run == r
@@ -2183,45 +2178,94 @@ queryNodeClass env prov node = runQuery env prov $ do
     unless live (corrupt (RetiredNode node))
   pure root
 
--- | Whether some void the current terrain holds belongs to a root's class: looked for wherever a
--- name can be held, in every run, area and source component the records name. It reads until it
--- finds one, so a name no void has reads every record.
+-- | Whether some void the current terrain holds belongs to a root's class: the class's names, its
+-- root and every link beneath it, are each looked for exactly where their key says a void can be
+-- named so.
+--
+-- * 'CellNode' and 'BornNode' name one tile, and only that tile is asked.
+-- * 'RunNode' names voids of its column: its runs are asked.
+-- * 'SrcNode' names voids of its component's cells: its boxes are asked.
+-- * 'RebuiltNode' names whatever a closure and the edits after it gave it: the areas and runs that
+--   hold the name are asked.
 classHasVoid ∷ Node → M Bool
-classHasVoid root = do
-  own ← component root
-  if own then pure True else records Nothing
+classHasVoid root = heldSomewhere root >>= \case
+  True → pure True
+  False → members Nothing
   where
-    records after =
+    members after =
+      nextRecord after >>= \case
+        Just (key@(KeyLink name), RecChild _) → do
+          (top, _) ← findRoot name
+          here ← if top == root then heldSomewhere name else pure False
+          if here then pure True else members (Just key)
+        Just (key, _) → members (Just key)
+        Nothing → pure False
+
+-- | Whether some tile's void is named exactly so.
+heldSomewhere ∷ Node → M Bool
+heldSomewhere name = case name of
+  CellNode (Column x y) z → heldAt (TileCoord x y (AxisCoord z))
+  BornNode _ tile → heldAt tile
+  RunNode column@(Column x y) _ → do
+    let inColumn after =
+          nextRecord (Just after) >>= \case
+            Just (key@(KeyRun other lo), _) | other == column → do
+              here ← heldAt (TileCoord x y (AxisCoord lo))
+              if here then pure True else inColumn key
+            _ → pure False
+    inColumn (KeyRun column minBound)
+  SrcNode source → memberBoxes source (`anyBox` (heldAt . boxTile))
+  RebuiltNode {} → holders Nothing
+  where
+    heldAt tile = do
+      now ← cellNow tile
+      (== Just name) <$> nodeOf tile now 0
+    holders after =
       nextRecord after >>= \case
         Nothing → pure False
         Just (key, record) → do
           here ← case (key, record) of
             (KeyRun (Column x y) lo, _)
-              | Just (hi, _) ← recordRun record →
-                  anyBox (CellRange (axis x) (axis x + 1) (axis y) (axis y + 1) (toInteger lo) (toInteger hi)) holds
-            (KeyArea (TileCoord x y z), RecArea (x1, y1, z1) _) →
-              anyBox (CellRange (axis x) (toInteger x1) (axis y) (toInteger y1) (axis z) (toInteger z1)) holds
-            (KeyLink node, _) → component node
+              | Just (_, RunValue _ (Just held)) ← recordRun record, held == name → heldAt (TileCoord x y (AxisCoord lo))
+            (KeyArea lowest, RecArea (x1, y1, z1) held)
+              | held == name →
+                  let TileCoord x y z = lowest
+                      from = toInteger . axisValue
+                   in anyBox (CellRange (from x) (toInteger x1) (from y) (toInteger y1) (from z) (toInteger z1)) (heldAt . boxTile)
             _ → pure False
-          if here then pure True else records (Just key)
-    axis = toInteger . axisValue
-    component (SrcNode source) = componentBoxes source >>= anyM (`anyBox` holds)
-    component _ = pure False
-    holds box = do
-      let tile = boxTile box
-      now ← cellNow tile
-      nodeOf tile now 0 >>= \case
+          if here then pure True else holders (Just key)
+
+-- | Whether some grid box of a range passes, asked in order and no further than the first that does.
+anyBox ∷ CellRange → (BoxKey → M Bool) → M Bool
+anyBox range test = go (rangeLowest range)
+  where
+    go box =
+      test box >>= \case
+        True → pure True
+        False → do
+          upper ← boxUpper range box
+          maybe (pure False) go (followingBox range box upper)
+
+-- | The compiled component a key names, refused when it names none.
+knownComponent ∷ ComponentKey → M ()
+knownComponent key = do
+  env ← askEnv
+  maybe (corrupt (UnknownComponent key)) (const (pure ())) (isExterior (envConn env) key)
+
+-- | Whether some member box of a component passes, sought one at a time in the member index, so
+-- an early answer or a refusal pays only for the members it reached.
+memberBoxes ∷ ComponentKey → (CellRange → M Bool) → M Bool
+memberBoxes key test = do
+  knownComponent key
+  env ← askEnv
+  let go from = case componentMemberFrom (envConn env) (envMembers env) key from of
         Nothing → pure False
-        Just node → (== root) . fst <$> findRoot node
-    anyBox range test = go (rangeLowest range)
-      where
-        go box = do
-          found ← test box
-          if found
-            then pure True
-            else do
-              upper ← boxUpper range box
-              maybe (pure False) go (followingBox range box upper)
+        Just (found, Nothing) → go (found + 1)
+        Just (found, Just range) →
+          test range >>= \case
+            True → pure True
+            False → go (found + 1)
+  go 0
 
 -- | The root of the class of the void a tile holds, for comparing classes; 'Nothing' for a tile
 -- with no void.
@@ -2255,7 +2299,8 @@ queryComponentKnown ∷ Env → Provider → ComponentKey → Observed Bool
 queryComponentKnown env prov key = runQuery env prov $
   if providerRebuilt prov
     then do
-      parts ← survivingBoxes key
+      -- the first unknown part settles the answer
+      parts ← survivingParts (not . partKnown) key
       pure (not (null parts) && all partKnown parts)
     else nodeKnown (SrcNode key)
 
@@ -2264,7 +2309,7 @@ queryComponentKnown env prov key = runQuery env prov $
 -- every grid box of the component, so it is bounded by the query's read limit.
 queryComponentParts ∷ Env → Provider → ComponentKey → Observed [Node]
 queryComponentParts env prov key = runQuery env prov $ do
-  parts ← survivingBoxes key
+  parts ← survivingParts (const False) key
   pure (Set.toAscList (Set.fromList (map partRoot parts)))
 
 -- | One box of a component's surviving void: its lowest corner, its upper end on each axis, the
@@ -2280,11 +2325,6 @@ partKnown (Part _ _ _ known) = known
 -- | The boundaries of a history, each looked up as it is needed.
 providerBounds ∷ Bounds M
 providerBounds = Bounds (\kind axis v → findBound kind axis True v) (\kind axis v → findBound kind axis False v)
-
-componentBoxes ∷ ComponentKey → M [CellRange]
-componentBoxes key = do
-  env ← askEnv
-  maybe (corrupt (UnknownComponent key)) pure (componentRanges (envConn env) key)
 
 onAxis ∷ Axis → (a, a, a) → a
 onAxis AxisX (x, _, _) = x
@@ -2331,17 +2371,25 @@ partAt box upper = do
           pure (Just (Part box upper root (rootKnown ro)))
     else pure Nothing
 
-survivingBoxes ∷ ComponentKey → M [Part]
-survivingBoxes key = do
-  ranges ← componentBoxes key
-  concat <$> forM ranges (\range → walk range (rangeLowest range))
-  where
-    walk range box = do
-      upper ← boxUpper range box
-      here ← partAt box upper
-      spend (ChargeOutput (maybe 0 (const boundaryFaceBytes) here))
-      rest ← maybe (pure []) (walk range) (followingBox range box upper)
-      pure (maybe rest (: rest) here)
+-- | The parts of a component's surviving void, in the order of its members, up to and including the
+-- first that settles the question.
+survivingParts ∷ (Part → Bool) → ComponentKey → M [Part]
+survivingParts settles key = do
+  knownComponent key
+  env ← askEnv
+  let members from acc = case componentMemberFrom (envConn env) (envMembers env) key from of
+        Nothing → pure acc
+        Just (found, Nothing) → members (found + 1) acc
+        Just (found, Just range) → boxes found range (rangeLowest range) acc
+      boxes found range box acc = do
+        upper ← boxUpper range box
+        here ← partAt box upper
+        spend (ChargeOutput (maybe 0 (const boundaryFaceBytes) here))
+        let acc' = maybe acc (: acc) here
+        if maybe False settles here
+          then pure acc'
+          else maybe (members (found + 1) acc') (\next → boxes found range next acc') (followingBox range box upper)
+  members 0 []
 
 -- | One page of a known component's compressed boundary. The description is
 -- paged so that neither the traversal nor the output is unbounded: a page holds
@@ -2384,9 +2432,9 @@ queryKnownBoundary ∷ Env → Provider → ComponentKey → BoundaryCursor → 
 queryKnownBoundary env prov key from
   | providerRebuilt prov = runQuery env prov (Just <$> rebuiltBoundary key from)
 queryKnownBoundary env prov key cursor = runQuery env prov $ do
-  let from = case cursor of
-        BoundaryBox n → max 0 n
-        BoundaryAt {} → 0
+  from ← case cursor of
+    BoundaryBox n → pure (max 0 n)
+    BoundaryAt {} → corrupt BadCursor
   known ← nodeKnown (SrcNode key)
   if not known
     then pure Nothing
@@ -2404,66 +2452,75 @@ queryKnownBoundary env prov key cursor = runQuery env prov $ do
 -- A page resumes at a face of a grid box of one member box of the compiled component, sought in the
 -- ordered member index, so it never walks what precedes it. It holds at most the face limit's faces
 -- and visits at most as many boxes, charging each face as it is made, and ends before a face that
--- would overflow a resource; its first face must fit.
+-- would overflow a resource; its first face must fit. A cursor that names no such position of this
+-- component is refused.
 rebuiltBoundary ∷ ComponentKey → BoundaryCursor → M BoundaryPage
 rebuiltBoundary key from = do
+  knownComponent key
   env ← askEnv
   let limit = limitBoundaryFaces (envLimitsField env)
-      -- the first grid position at or after a member box identity
-      member index visited = case componentMemberFrom (envConn env) (envMembers env) key index of
-        Nothing → pure (Nothing, visited)
-        Just (found, Just range) → pure (Just (found, range, rangeLowest range, 0), visited)
-        Just (found, Nothing)
-          | visited >= limit → pure (Nothing, visited)
-          | otherwise → member (found + 1) (visited + 1)
-      resume = case from of
-        BoundaryAt index z y x face
-          | Just (found, Just range) ← componentMemberFrom (envConn env) (envMembers env) key index
-          , found == index →
-              pure (Just (index, range, BoxKey z y x, face), 0)
-        BoundaryAt {} → pure (Nothing, 0)
-        BoundaryBox _ → member 0 0
-      stopped acc visited (index, _, BoxKey z y x, face) =
-        BoundaryPage (reverse acc) (Just (BoundaryAt index z y x face)) visited
-      page started visited acc = \case
-        Nothing → pure (BoundaryPage (reverse acc) Nothing visited)
-        Just position@(index, range, box, face)
-          | visited >= limit || length acc >= limit → pure (stopped acc visited position)
-          | otherwise → do
-              let one = do
-                    upper ← boxUpper range box
-                    partAt box upper >>= \case
-                      Just part | partKnown part → do
-                        found ← boxFace part (directions !! face)
-                        forM_ found (const (spend (ChargeOutput boundaryFaceBytes)))
-                        pure (found, upper, True)
-                      _ → pure (Nothing, upper, False)
-              done ← if started then attempt one else Just <$> one
-              case done of
-                Nothing → pure (stopped acc visited position)
-                Just (found, upper, listed)
-                  | listed && face + 1 < length directions →
-                      page True visited (maybe acc (: acc) found) (Just (index, range, box, face + 1))
-                  | otherwise → do
-                      let acc' = maybe acc (: acc) found
-                      case followingBox range box upper of
-                        Just following → page True (visited + 1) acc' (Just (index, range, following, 0))
-                        Nothing → do
-                          (next, visited') ← member (index + 1) (visited + 1)
-                          case next of
-                            -- more members remain than this page may look through
-                            Nothing
-                              | Just _ ← componentMemberFrom (envConn env) (envMembers env) key (index + 1)
-                              , visited' >= limit →
-                                  pure (BoundaryPage (reverse acc') (Just (resumeAfter (index + 1))) visited')
-                            _ → page True visited' acc' next
-      resumeAfter index = case componentMemberFrom (envConn env) (envMembers env) key index of
-        Just (found, Just range)
-          | BoxKey z y x ← rangeLowest range → BoundaryAt found z y x 0
-        Just (found, Nothing) → resumeAfter (found + 1)
-        Nothing → BoundaryAt maxBound 0 0 0 0
-  (start, visited) ← resume
-  page False visited [] start
+      memberFrom = componentMemberFrom (envConn env) (envMembers env) key
+  start ← case from of
+    BoundaryBox 0 → pure (SearchFrom 0)
+    BoundaryBox _ → corrupt BadCursor
+    BoundaryAt index z y x face
+      | face == searching → pure (SearchFrom index)
+      | face >= 0
+      , face < length directions
+      , Just (found, Just range) ← memberFrom index
+      , found == index
+      , inside range (BoxKey z y x) →
+          pure (AtFace index range (BoxKey z y x) face)
+      | otherwise → corrupt BadCursor
+  let cursorAt position = case position of
+        SearchFrom index → BoundaryAt index 0 0 0 searching
+        AtFace index _ (BoxKey z y x) face → BoundaryAt index z y x face
+      -- the faces made so far and their count
+      page started visited count acc position = do
+        let done next = pure (BoundaryPage (reverse acc) next visited)
+            stopped = done (Just (cursorAt position))
+        case position of
+          SearchFrom index
+            | visited >= limit → stopped
+            | otherwise → case memberFrom index of
+                Nothing → done Nothing
+                Just (found, Nothing) → page started (visited + 1) count acc (SearchFrom (found + 1))
+                Just (found, Just range) → page started visited count acc (AtFace found range (rangeLowest range) 0)
+          AtFace index range box face
+            | visited >= limit || count >= limit → stopped
+            | otherwise → do
+                let one = do
+                      upper ← boxUpper range box
+                      partAt box upper >>= \case
+                        Just part | partKnown part → do
+                          found ← boxFace part (directions !! face)
+                          forM_ found (const (spend (ChargeOutput boundaryFaceBytes)))
+                          pure (found, upper, True)
+                        _ → pure (Nothing, upper, False)
+                result ← if started then attempt one else Just <$> one
+                case result of
+                  Nothing → stopped
+                  Just (found, upper, listed) → do
+                    let acc' = maybe acc (: acc) found
+                        count' = if isJust found then count + 1 else count
+                    if listed && face + 1 < length directions
+                      then page True visited count' acc' (AtFace index range box (face + 1))
+                      else
+                        page True (visited + 1) count' acc' $
+                          maybe (SearchFrom (index + 1)) (\next → AtFace index range next 0) (followingBox range box upper)
+  page False 0 (0 ∷ Int) [] start
+  where
+    -- the face number of a cursor that has yet to find its member
+    searching = -1
+    inside range (BoxKey z y x) =
+      let (x1, y1, z1) = rangeUpper range
+          BoxKey z0 y0 x0 = rangeLowest range
+       in x >= x0 && x < x1 && y >= y0 && y < y1 && z >= z0 && z < z1
+
+-- | Where a rebuilt boundary page is: looking for a member box, or at a face of a grid box of one.
+data BoundaryPosition
+  = SearchFrom !Int
+  | AtFace !Int !CellRange !BoxKey !Int
 
 -- | One face of a known box, when its void does not continue across it into its own class.
 boxFace ∷ Part → (Axis, Bool) → M (Maybe BoundaryFace)

@@ -11,11 +11,12 @@ module Hetoimasia.Terrain.Internal.Discovery.Areas
   , areaIndex
   , areaAt
   , areaHolds
+  , overlapping
   ) where
 
 import Control.Applicative ((<|>))
 import Data.Int (Int64)
-import Data.List (partition, sort)
+import Data.List (partition, sort, tails)
 import qualified Data.Map.Strict as Map
 import Data.Map.Strict (Map)
 import Hetoimasia.Terrain.Coordinate (TileCoord (..), axisValue)
@@ -71,6 +72,31 @@ areaAt index tile@(TileCoord x y z) = go index
     go (Split axis cut lowest highest across below above) =
       (if own axis >= lowest && own axis < highest then go across else Nothing)
         <|> go (if own axis < cut then below else above)
+
+-- | An area that shares a tile with another, if any does. The areas are cut on whichever axis
+-- separates some of them, each side holding those that reach it, so two that share a tile are
+-- always on one side together; only a set no axis separates is compared pair by pair.
+overlapping ∷ [Area] → Maybe Area
+overlapping areas
+  | null (drop 8 areas) = pairs
+  | otherwise = case separated of
+      (below, above) : _ → overlapping below <|> overlapping above
+      [] → pairs
+  where
+    total = length areas
+    separated =
+      [ (below, above)
+      | axis ← [AxisX, AxisY, AxisZ]
+      , cut : _ ← [drop (total `div` 2) (sort (map (lowerOn axis) areas))]
+      , let below = filter (\a → lowerOn axis a < cut) areas
+            above = filter (\a → upperOn axis a > cut) areas
+      , length below < total
+      , length above < total
+      ]
+    pairs = case [b | a : rest ← tails areas, b ← rest, meet a b] of
+      b : _ → Just b
+      [] → Nothing
+    meet a b = and [lowerOn axis a < upperOn axis b && lowerOn axis b < upperOn axis a | axis ← [AxisX, AxisY, AxisZ]]
 
 areaHolds ∷ Area → TileCoord → Bool
 areaHolds (Area (TileCoord x y z) (x1, y1, z1) _) (TileCoord a b c) =
