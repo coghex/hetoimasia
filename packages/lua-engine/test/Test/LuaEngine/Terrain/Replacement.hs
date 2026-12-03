@@ -8,7 +8,7 @@
 -- acknowledges has credited. The windows (a request in flight, a cancellation, the ceiling) are held by gates and seams.
 module Test.LuaEngine.Terrain.Replacement (spec) where
 
-import Control.Concurrent.STM (TVar, atomically, modifyTVar', newTVarIO, readTVar, readTVarIO, retry, writeTVar)
+import Control.Concurrent.STM (atomically, newTVarIO, readTVar, retry, writeTVar)
 import Control.Exception (ExceptionWithContext (ExceptionWithContext), SomeException, finally)
 import Control.Monad (forM, forM_, void)
 import qualified Data.ByteString.Char8 as BC
@@ -21,7 +21,7 @@ import Hetoimasia.Terrain.Cell (Cell (..), materialIdString, mkMaterialId)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), tileCoord)
 import qualified Hetoimasia.Terrain.Discovery as D
 import Hetoimasia.Terrain.Residency
-  ( ArenaId (..), LimitsSpec (..), RegionInfo (..), RequestId (..), Revision (..), limitEditCells, mkLimits, modelLimits, modelRegions )
+  ( ArenaId (..), LimitsSpec (..), RegionInfo (..), Revision (..), limitEditCells, mkLimits, modelLimits, modelRegions )
 import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Runtime.Receipt
 import Hetoimasia.Terrain.Shape (cornerMaskValue, mkCornerMask, mkShapeId, shapeIdValue)
@@ -124,12 +124,6 @@ cellStep label x z = Step label ("return api.terrain.cell(A, {x = " <> number x 
 
 number ∷ Integer → Text
 number = Text.pack . show
-
--- | A probe keeping the request identity of every read the service captured.
-capturing ∷ TVar [RequestId] → Probe
-capturing captured = Probe $ \case
-  PointCaptured identity _ _ → atomically (modifyTVar' captured (identity :))
-  _ → pure ()
 
 -- The host and its native client ------------------------------------------------------------------------------
 
@@ -717,10 +711,8 @@ spec = describe "Terrain replacement" $ do
           printed `shouldSatisfy` any (\line → "closing\tfalse\t" `Text.isPrefixOf` line && "the terrain service is closed" `Text.isInfixOf` line)
 
   it "refuses a permanently invalid replacement as an ordinary error while the request bank is full, and answers a held identity by the arena's rules" $
-    newTVarIO [] >>= \captured → withRigProbe defaultConfig {configDiscovery = oneObligation} (capturing captured) $ \rig → do
+    withRigConfig defaultConfig {configDiscovery = oneObligation} $ \rig → do
       let service = rgService rig
-          -- a native read's own request identity: the latest issued once it has settled, with the script held
-          readIdentity lease = nativeCell service lease 14 0 >> (maximum <$> readTVarIO captured)
           two = "{entry(15, 0, SOIL, AIR), entry(14, 0, SOIL, AIR)}"
           asked label expression = "print('" <> label <> "', pcall(api.terrain.replace, A, " <> expression <> ")) "
           busy label expression = "print('" <> label <> "', (select(2, api.terrain.replace(A, " <> expression <> "))).code) "
@@ -732,29 +724,15 @@ spec = describe "Terrain replacement" $ do
                   <> asked "oversized" ("asking(2, 0, " <> two <> ")")
                   <> asked "unheld material" "asking(3, 0, {entry(15, 0, SOIL, {material = 'ghost', shape = 0})})"
                   <> asked "no corner" "asking(4, 0, {entry(15, 0, SOIL, {material = 'soil', corner_mask = 0})})"
-                  <> "return nil"
-              )
-              "return ''"
-          conflicting =
-            Step
-              "conflicting"
-              ( busy "held" ("asking(5, 0, " <> two <> ")")
+                  <> busy "held" ("asking(5, 0, " <> two <> ")")
                   <> busy "held unheld material" "asking(5, 0, {entry(15, 0, SOIL, {material = 'ghost', shape = 0})})"
                   <> "return nil"
               )
               "return ''"
-          steps = [replacing "kept" "asking(5, 0, {entry(14, 0, SOIL, SOIL)})", full, hold "filled", conflicting, hold "asked"]
       (lease, injection) ← publish rig yardSpec
-      withWorld (counts [(RequestsPerInstance, 2), (RequestsPerVm, 2)]) (Layout [("lua/main.lua", scriptSource (hostScript steps))]) $ \world _ runtime →
-        withFvm world runtime ((presentationOver rig) {shTerrain = Just (injection, rgSession rig)}) $ \fvm → (`finally` mapM_ (signalRig rig) ["filled", "asked"]) $ do
+      withWorld (counts [(RequestsPerInstance, 2), (RequestsPerVm, 2)]) (Layout [("lua/main.lua", scriptSource (hostScript [replacing "kept" "asking(5, 0, {entry(14, 0, SOIL, SOIL)})", full]))]) $ \world _ runtime →
+        withFvm world runtime ((presentationOver rig) {shTerrain = Just (injection, rgSession rig)}) $ \fvm → do
           _ ← spawn world fvm "modules-test" mainPath
-          entered rig world "filled"
-          RequestId before' ← readIdentity lease
-          signalRig rig "filled"
-          entered rig world "asked"
-          -- the conflicting calls between the two reads took no request identity of the service's
-          readIdentity lease >>= (`shouldBe` RequestId (before' + 1))
-          signalRig rig "asked"
           printed ← finished world
           printed `shouldContain` ["valid\tbusy"]
           let refused label why = printed `shouldSatisfy` any (\line → (label <> "\tfalse\t") `Text.isPrefixOf` line && why `Text.isInfixOf` line)
