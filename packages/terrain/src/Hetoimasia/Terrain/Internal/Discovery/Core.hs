@@ -2522,7 +2522,7 @@ queryKnownBoundary env prov key cursor = runQuery env prov $ do
 -- ordered member index, so it never walks what precedes it. It holds at most the face limit's faces
 -- and visits at most as many boxes, charging each face as it is made, and ends before a face that
 -- would overflow a resource; its first face must fit. A cursor that names no such position of this
--- component is refused.
+-- component, as the terrain is now, is refused.
 rebuiltBoundary ∷ ComponentKey → BoundaryCursor → M BoundaryPage
 rebuiltBoundary key from = do
   knownComponent key
@@ -2538,7 +2538,15 @@ rebuiltBoundary key from = do
       , face < length directions
       , Just (found, Just range) ← memberFrom index
       , found == index
-      , inside range (BoxKey z y x) →
+      , inside range (BoxKey z y x) → do
+          -- a box of the grid as it is now: an edit since the cursor was made can remove a cut
+          let origin axis = do
+                let at = keyAlong axis (BoxKey z y x)
+                if at == keyAlong axis (rangeLowest range)
+                  then pure True
+                  else (== at) <$> prevCut (envConn env) providerBounds axis at
+          whole ← and <$> mapM origin [AxisX, AxisY, AxisZ]
+          unless whole (corrupt BadCursor)
           pure (AtFace index range (BoxKey z y x) face)
       | otherwise → corrupt BadCursor
   let cursorAt position = case position of

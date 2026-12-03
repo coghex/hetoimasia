@@ -781,6 +781,30 @@ spec = describe "DiscoveryClosure" $ do
           (candidate, steps) = resumed w dug cells small
       steps `shouldSatisfy` (> 1)
       Right (PlaceStaged candidate) `shouldBe` closed w dug cells
+      -- the same cut, suspended part way: a run far along the tunnel is not supplied at first
+      let env = worldEnv w
+          provider = retainedProvider dug
+          withheld =
+            provider
+              { fetchFloorRun = \column z →
+                  if column == mustColumn 15 3 then Unavailable (KeyRun column z) else fetchFloorRun provider column z
+              }
+      begun ← case beginClosure env (retainedHeader dug) provider (full w) (entriesFor w dug cells) of
+        Right (ClosureBegun writes) → pure (applyWork writes emptyBacking)
+        other → error (show other)
+      stood ← case stepClosure env (retainedHeader dug) withheld (backingProvider begun) (full w) of
+        Right (ClosureSuspended (MissingTerrain _) writes) → pure (applyWork writes begun)
+        other → error (show other)
+      -- the units done before the missing record are in what it returned
+      Map.lookup WorkProgress stood `shouldNotBe` Map.lookup WorkProgress begun
+      Map.size stood `shouldSatisfy` (> Map.size begun)
+      let resume backing =
+            let again = replayed dug
+             in case stepClosure env (retainedHeader again) (retainedProvider again) (backingProvider (Map.fromList (Map.toList backing))) (full w) of
+                  Right (ClosureAdvanced writes) → resume (applyWork writes backing)
+                  Right ClosureFinished → finished (retainedHeader again) backing
+                  other → error (show other)
+      resume stood `shouldBe` candidate
 
     it "suspends on a record it is not given and continues once it is" $ do
       let w = tunnel
@@ -1225,6 +1249,29 @@ spec = describe "DiscoveryClosure" $ do
           -- a position of a rebuilt history is none in one with no closure
           observedValue (queryKnownBoundary env (retainedProvider fresh) key cursor) `shouldBe` Left (Inconsistent BadCursor)
         result → expectationFailure (show (const () <$> result))
+
+    it "refuse a cursor whose box an edit has since merged away" $ do
+      let level = topEnd - 500
+          shaft = sealedWorld "tall shaft" (Window (0, 5) (0, 5) (topEnd - 5, topEnd)) [PatchSpec 2 2 (topEnd - 1000) topEnd SpecAir]
+          few =
+            must . mkDiscoveryLimits $
+              DiscoverySpec 1 (toInteger worstNarrowReads) (toInteger worstNarrowWrites) (toInteger minimumDeltaBytes) (toInteger minimumScratchBytes) 16 (8 * 1024 * 1024) (toInteger minimumBoundaryFaces)
+          w = shaft {worldEnv = mkEnv few (worldSource shaft) (worldConn shaft)}
+          key = componentAt w (2, 2, level)
+          edited = put w [((2, 2, level), CornerSolid stone (mask 1))] fresh
+          restored = put w [((2, 2, level), Air)] edited
+          pages ret cursor = case observedValue (queryKnownBoundary (worldEnv w) (retainedProvider ret) key cursor) of
+            Right (Just page) → (cursor, pageFaces page) : maybe [] (pages ret) (pageNext page)
+            other → error (show (const () <$> other))
+          now = concatMap snd (pages restored boundaryStart)
+          again = [observedValue (queryKnownBoundary (worldEnv w) (retainedProvider restored) key cursor) | (cursor, _) ← pages edited boundaryStart]
+      length again `shouldSatisfy` (> 1)
+      length [() | Left (Inconsistent BadCursor) ← again] `shouldSatisfy` (> 0)
+      forM_ again $ \case
+        Right (Just page) → pageFaces page `shouldSatisfy` all (`elem` now)
+        Right Nothing → expectationFailure "the shaft is not known"
+        Left (Inconsistent BadCursor) → pure ()
+        Left other → expectationFailure (show other)
 
     it "walk a component's members no further than the answer needs" $ do
       let measure n = do
