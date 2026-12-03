@@ -192,7 +192,7 @@ A removal is staged, then committed:
 
 Every record the service itself holds for a request is charged **from admission** to
 take, discard or cancellation, in the retained bank (160 accounted bytes each, a
-one-region command record; a two-cell replacement's, a replay's and an identity conflict's is a two-region one, 192): a removal's (pending, then its settled result, a no-op's
+one-region command record; a replacement's, of one cell or two, its replay's and its identity conflict's is a two-region one, 192, so that what the bank admits to commit it also admits to replay): a removal's (pending, then its settled result, a no-op's
 included, until the holder takes it with `await`, or `retire` for a host) and a pending
 open's or attach's. A settled result the model no longer records, and a pending open
 or attach, also hold a command slot. Admission of any of them is busy once the slots
