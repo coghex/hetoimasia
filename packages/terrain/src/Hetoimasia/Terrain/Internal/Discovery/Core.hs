@@ -2177,7 +2177,7 @@ data Part = Part
   }
 
 -- | The boundaries the retained records name, read in key order, and the lookups over them.
-recordCuts ∷ M (Map Axis (Set.Set Int64), Bounds M)
+recordCuts ∷ M (Map (Kind, Axis) (Set.Set Int64), Bounds M)
 recordCuts = go Nothing Map.empty
   where
     go after sets = nextRecord after >>= \case
@@ -2185,13 +2185,13 @@ recordCuts = go Nothing Map.empty
         pure
           ( sets
           , Bounds
-              (\axis v → pure (Map.lookup axis sets >>= Set.lookupGE v))
-              (\axis v → pure (Map.lookup axis sets >>= Set.lookupLE v))
+              (\kind axis v → pure (Map.lookup (kind, axis) sets >>= Set.lookupGE v))
+              (\kind axis v → pure (Map.lookup (kind, axis) sets >>= Set.lookupLE v))
           )
       Just (key, record) → do
         let bounds = recordBounds key record
         spend (ChargeOutput (16 * length bounds))
-        go (Just key) (foldl' (\m (axis, v) → Map.insertWith Set.union axis (Set.singleton v) m) sets bounds)
+        go (Just key) (foldl' (\m (kind, axis, v) → Map.insertWith Set.union (kind, axis) (Set.singleton v) m) sets bounds)
 
 survivingBoxes ∷ ComponentKey → Bounds M → M [Part]
 survivingBoxes key bounds = do

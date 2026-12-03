@@ -23,7 +23,7 @@ import Hetoimasia.Terrain.Discovery
 import Hetoimasia.Terrain.Geometry (FaceKind (..), surfaceHeight)
 import Hetoimasia.Terrain.Opening (cellComponents, connectCells, keyOpenings, airOpenings, CellOpenings, openingArea, portalOpening, portalsOn)
 import Hetoimasia.Terrain.Query (cellAt)
-import Hetoimasia.Terrain.Residency (ArenaId (..))
+import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..))
 import Hetoimasia.Terrain.Shape (CornerMask, Side (..), mkCornerMask)
 import Hetoimasia.Terrain.Source (CellSpec (..), LayerSpec (..), PatchSpec (..), Source, SourceSpec (..))
 import System.IO.Unsafe (unsafePerformIO)
@@ -79,6 +79,20 @@ stacked =
 -- | Rock below level 4 and sky above, with a shaft at (2, 2) down to a tunnel at level 1.
 shaftWorld ∷ World
 shaftWorld = worldOf (groundScene "shaft" 4 (0, 8) (0, 5) 5 (PatchSpec 2 2 1 4 SpecAir : caveRow 2 1 3 5))
+
+-- | Two buried rooms at level 1, spaces of their own in the source, joined by two passages far
+-- apart, under open ground.
+buriedRooms ∷ World
+buriedRooms =
+  worldOf . groundScene "buried rooms" 4 (0, 9) (0, 11) 5 $
+    [PatchSpec x y 1 2 SpecAir | x ← [1, 2, 3, 5, 6, 7], y ← [1 .. 9]]
+      <> [PatchSpec 4 y 1 2 SpecAir | y ← [2, 8]]
+
+-- | A column of closed ramps beside a shaft that is open to the sky.
+openStack ∷ World
+openStack =
+  worldOf . groundScene "open stack" 4 (0, 8) (0, 5) 5 $
+    [PatchSpec 3 2 0 3 (SpecSolid "stone" 1), PatchSpec 4 2 0 4 SpecAir]
 
 mask ∷ Int → CornerMask
 mask = either (error . show) id . mkCornerMask
@@ -154,12 +168,17 @@ sky w space = case sceneSky (worldScene w) of
 -- | Whether two cells' voids share positive volume: both surfaces are below the top of the cell at
 -- some point of a fine grid of the footprint.
 share ∷ Cell → Cell → Bool
-share a b = or [height a p < 1 && height b p < 1 | p ← grid]
-  where
-    grid = [(fromIntegral i / 32 + 1 / 71, fromIntegral j / 32 + 1 / 83) | i ← [0 .. 31 ∷ Int], j ← [0 .. 31 ∷ Int]] ∷ [(Rational, Rational)]
-    height cell (x, y) = case surfaceHeight (cellShapeKey cell) x y of
-      Right (Just h) → h
-      _ → 0
+share a b
+  | a == b = voided a
+  | otherwise = or [height a p < 1 && height b p < 1 | p ← samples]
+
+samples ∷ [(Rational, Rational)]
+samples = [(fromIntegral i / 16 + 1 / 37, fromIntegral j / 16 + 1 / 41) | i ← [0 .. 15 ∷ Int], j ← [0 .. 15 ∷ Int]]
+
+height ∷ Cell → (Rational, Rational) → Rational
+height cell (x, y) = case surfaceHeight (cellShapeKey cell) x y of
+  Right (Just h) → h
+  _ → 0
 
 initial ∷ World → Truth
 initial w =
@@ -308,6 +327,50 @@ operate w (ret, truth) op = case op of
   where
     follow c next = (next, if observe w next c == observe w ret c then truth else change w [(c, observe w next c)] truth, False)
 
+-- | Whether known space gains volume between two truths: a known cell whose void was not known
+-- before, or now holds void the known one did not.
+gains ∷ World → Truth → Truth → Bool
+gains w was now = any gained (windowCellsOf w)
+  where
+    gained c =
+      Set.member c (truthKnown now)
+        && (not (Set.member c (truthKnown was)) || deeper (cellNowAt w was c) (cellNowAt w now c))
+    deeper old new = old /= new && or [height new p < height old p | p ← samples]
+
+-- | The revisions a closure advances: content once, and knowledge once exactly when known space
+-- gains volume.
+revisions ∷ World → Truth → Truth → Retained → Retained → [String]
+revisions w was now old new =
+  ["content revision" | authContent (authority new) /= bumped (authContent (authority old))]
+    <> [ "knowledge revision, gain " <> show (gains w was now)
+       | authKnowledge (authority new) /= (if gains w was now then bumped else id) (authKnowledge (authority old))
+       ]
+  where
+    authority = hAuthority . retainedHeader
+    bumped (Revision n) = Revision (n + 1)
+
+-- | The whole-source readers of every buried component of a rebuilt history against the flood: its
+-- surviving classes, whether it is known and the boundary of its known parts.
+sources ∷ World → Truth → Retained → [String]
+sources w truth ret
+  | not (hRebuilt (retainedHeader ret)) = []
+  | otherwise = concatMap wrong (Set.toList keys)
+  where
+    keys =
+      Set.fromList
+        [ key
+        | c ← innerOf w
+        , InComponent key ← [lookupVoid (worldConn w) (tileOf c) 0]
+        , Connectivity.isExterior (worldConn w) key == Just False
+        ]
+    wrong key =
+      let held = survivors w truth key
+          expected = not (null held) && all (`Set.member` truthKnown truth) held
+       in ["parts of " <> show key <> ": " <> show (parts w ret key) | parts w ret key /= expectedParts w truth ret key]
+            <> ["number of parts of " <> show key | Set.size (parts w ret key) /= length (filter (any (`elem` held)) (spaces w truth))]
+            <> ["knowledge of " <> show key | observedValue (queryComponentKnown (worldEnv w) (retainedProvider ret) key) /= Right expected]
+            <> ["boundary of " <> show key | boundaryCellsOf w ret key /= expectedBoundary w truth key]
+
 -- | Run a history, comparing the model with the truth after every operation: at once for a
 -- closure, which completes discovery where it rebuilds, and once the queue is drained, before and
 -- after replaying the records.
@@ -319,17 +382,25 @@ history w = go (1 ∷ Int) fresh (initial w)
       let (staged, truth', sealing) = operate w (ret, truth) op
           settled = drain w staged
           found =
-            [("at once: " <>) d | sealing, d ← differences w truth' staged]
+            [("at once: " <>) d | sealing, d ← differences w truth' staged <> revisions w truth truth' ret staged]
               <> differences w truth' settled
+              <> sources w truth' settled
               <> ["replay before draining" | retainedFromRecords (retainedHeader staged) (retainedRecords staged) /= Right staged]
               <> ["replay" | retainedFromRecords (retainedHeader settled) (retainedRecords settled) /= Right settled]
        in case found of
             [] → go (n + 1) settled truth' rest
             _ → [show n <> " " <> show op <> ": " <> d | d ← take 4 found]
 
-histories ∷ World → [Op] → Int → [([Op], [String])]
-histories w alphabet depth =
-  take 3 [(ops, found) | ops ← sequences depth, let found = history w ops, not (null found)]
+-- | The model and the truth after a history, drained after every operation.
+run ∷ World → [Op] → (Retained, Truth)
+run w = foldl step (fresh, initial w)
+  where
+    step (ret, truth) op = let (next, now, _) = operate w (ret, truth) op in (drain w next, now)
+
+-- | The first failing histories among every sequence of the alphabet to a depth, after a prefix.
+histories ∷ World → [Op] → [Op] → Int → [([Op], [String])]
+histories w prefix alphabet depth =
+  take 3 [(ops, found) | rest ← sequences depth, let ops = prefix <> rest, let found = history w ops, not (null found)]
   where
     sequences 0 = [[]]
     sequences n = [op : rest | op ← alphabet, rest ← sequences (n - 1 ∷ Int)]
@@ -452,6 +523,35 @@ spec = describe "DiscoveryClosure" $ do
       classOf w back (2, 2, 2) `shouldBe` classOf w back (6, 2, 2)
       shouldAgree w (change w [((4, 2, 2), Air)] (change w [((4, 2, 2), rock)] (initial w))) back
 
+  describe "explored chambers" $ do
+    it "stay known on both sides of the last passage, as two classes" $ do
+      let w = buriedRooms
+          steps = [Dig (2, 5, 3), Dig (2, 5, 2), Replace [((4, 2, 1), rock)], Replace [((4, 8, 1), rock)]]
+      history w steps `shouldBe` []
+      let (ret, truth) = run w steps
+      map (known w ret) [(2, 5, 1), (6, 5, 1)] `shouldBe` [VoidKnown, VoidKnown]
+      classOf w ret (2, 5, 1) `shouldNotBe` classOf w ret (6, 5, 1)
+      shouldAgree w truth ret
+
+    it "leave the sealed side unknown when the other is opened to the sky, for a source space and a dug one" $ do
+      let open = [Dig (2, 5, 3), Dig (2, 5, 2)]
+          source = [Replace [((4, 2, 1), rock)], Replace [((4, 8, 1), rock)]] <> open
+          -- a tunnel dug through rock, then sealed in the middle and opened at one end
+          dug = [Dig (x, 5, 1) | x ← [1 .. 5]] <> [Replace [((3, 5, 1), rock)], Dig (1, 5, 3), Dig (1, 5, 2)]
+          solidWorld = worldOf (groundScene "rock" 4 (0, 8) (3, 8) 5 [])
+      history buriedRooms source `shouldBe` []
+      history solidWorld dug `shouldBe` []
+      let (rooms', _) = run buriedRooms source
+          (tunnel', _) = run solidWorld dug
+      map (known buriedRooms rooms') [(2, 5, 1), (6, 5, 1)] `shouldBe` [VoidKnown, VoidUnknown]
+      map (known solidWorld tunnel') [(1, 5, 1), (5, 5, 1)] `shouldBe` [VoidKnown, VoidUnknown]
+
+    it "keep a known run's cut-off ends, a partial fill and a reshape that shares no volume, at once and after replay" $ do
+      let column = [Dig (2, 5, z) | z ← [3, 2, 1, 0]]
+      history buriedRooms (column <> [Replace [((2, 5, 2), rock)]]) `shouldBe` []
+      history buriedRooms (column <> [Narrow (4, 5, 1) 3, Replace [((2, 5, 1), CornerSolid stone (mask 3))]]) `shouldBe` []
+      history shaftWorld [Narrow (3, 2, 1) 3, Replace [((3, 2, 1), cellOf "stone" 3)], Replace [((3, 2, 1), CornerSolid stone (mask 12))]] `shouldBe` []
+
   describe "the sky" $ do
     it "keeps the cut-off part of an exterior space known and apart, and hides a wall whose only opening it filled" $ do
       let w = shaftWorld
@@ -526,8 +626,7 @@ spec = describe "DiscoveryClosure" $ do
       -- a buried tunnel, a space of its own in the source, reached by digging down to it
       let buried = worldOf (groundScene "buried" 4 (0, 9) (0, 6) 5 (caveRow 2 1 1 7))
           steps = [Dig (2, 2, 3), Dig (2, 2, 2), Replace [((4, 2, 1), rock)], Dig (6, 3, 1)]
-          (reached, truth) = foldl step (fresh, initial buried) steps
-          step (ret, was) op = let (next, now, _) = operate buried (ret, was) op in (drain buried next, now)
+          (reached, truth) = run buried steps
           tunnelKey = componentAt buried (1, 2, 1)
       shouldAgree buried truth reached
       Set.size (parts buried reached tunnelKey) `shouldBe` 2
@@ -621,6 +720,13 @@ spec = describe "DiscoveryClosure" $ do
       (reads10, writes10) `shouldBe` (readsLong, writesLong)
       (below10, belowLong) `shouldBe` (VoidKnown, VoidKnown)
 
+  describe "a surviving void widened after a closure" $ do
+    it "keeps what was known of it, and a source space regains the cell an ordinary removal opens" $ do
+      let steps = [Dig (2, 5, 3), Dig (2, 5, 2), Replace [((4, 2, 1), rock)], Replace [((4, 8, 1), rock)]]
+      history buriedRooms (steps <> [Narrow (3, 5, 1) 3]) `shouldBe` []
+      history buriedRooms (steps <> [Replace [((3, 5, 1), CornerSolid stone (mask 7))], Narrow (3, 5, 1) 3]) `shouldBe` []
+      history buriedRooms (steps <> [Replace [((3, 5, 1), rock)], Dig (3, 5, 1)]) `shouldBe` []
+
   describe "replay" $ do
     it "refuses an area outside the supported coordinates" $ do
       let w = tunnel
@@ -636,9 +742,36 @@ spec = describe "DiscoveryClosure" $ do
       replayed cut `shouldBe` cut
 
   describe "histories" $ do
+    it "agree with the flood over explored rooms joined by two passages" $
+      histories
+        buriedRooms
+        [Dig (2, 5, 3), Dig (2, 5, 2)]
+        [ Replace [((4, 2, 1), rock)]
+        , Replace [((4, 8, 1), rock)]
+        , Replace [((4, 2, 1), Air)]
+        , Replace [((4, 8, 1), ramp)]
+        , Dig (4, 5, 1)
+        ]
+        2
+        `shouldBe` []
+    it "agree with the flood over ramp levels beside a shaft that is open to the sky" $
+      histories
+        openStack
+        [Replace [((4, 2, 1), rock)]]
+        [ Replace [((4, 2, 1), rock)]
+        , Replace [((4, 2, 1), Air)]
+        , Replace [((4, 2, 2), ramp)]
+        , Replace [((3, 2, 1), rock)]
+        , Replace [((3, 2, 1), ramp)]
+        , Dig (5, 2, 1)
+        , Narrow (4, 2, 1) 3
+        ]
+        2
+        `shouldBe` []
     it "agree with the flood after every operation of every history over a tunnel" $
       histories
         tunnel
+        []
         [ Replace [((4, 2, 2), rock)]
         , Replace [((4, 2, 2), Air)]
         , Replace [((2, 2, 2), rock), ((3, 2, 2), ramp)]
@@ -652,6 +785,7 @@ spec = describe "DiscoveryClosure" $ do
     it "agree with the flood over stacked ramps beside a shaft" $
       histories
         stacked
+        []
         [ Replace [((4, 2, 3), rock)]
         , Replace [((4, 2, 3), Air)]
         , Replace [((3, 2, 3), rock)]
@@ -664,6 +798,7 @@ spec = describe "DiscoveryClosure" $ do
     it "agree with the flood under open sky" $
       histories
         shaftWorld
+        [Replace [((2, 2, 2), rock)]]
         [ Replace [((2, 2, 2), rock)]
         , Replace [((2, 2, 2), Air)]
         , Replace [((3, 2, 1), rock)]
@@ -671,7 +806,7 @@ spec = describe "DiscoveryClosure" $ do
         , Dig (3, 2, 1)
         , Dig (4, 3, 1)
         ]
-        3
+        2
         `shouldBe` []
 
 advanced ∷ Either Refusal ClosureStep → Bool

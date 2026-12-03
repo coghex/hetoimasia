@@ -1,9 +1,11 @@
 -- | The grid a closure and the whole-source readers of a rebuilt history work on.
 --
--- Every coordinate at which terrain, or what names a void, can differ is a /boundary/: the cuts of
--- the compiled lattice, and the coordinates the retained records and the changed cells name
--- ('recordBounds', 'tileBounds'). The grid cuts every axis at each boundary and one level to each
--- side of it, so:
+-- Every coordinate at which terrain, or what names a void, can differ is a /boundary/, of one of
+-- two kinds. A /content/ boundary is where the terrain can differ: the cuts of the compiled
+-- lattice, the ends of the retained runs and the changed cells. A /name/ boundary is where only
+-- the name of a void can: the ends of the areas and the coordinates forest nodes name. The grid
+-- cuts every axis at each boundary, and one level to each side of a content boundary only, so a
+-- closure's own records add no cut that was not already there and:
 --
 -- * a box holds one content under one name, and a run covers a whole box or none of it;
 -- * a box more than one tile wide along an axis has the same content beyond both of its ends on
@@ -18,7 +20,8 @@
 -- State, ownership and lifetime: none. Pure values and functions over the boundaries the caller
 -- holds.
 module Hetoimasia.Terrain.Internal.Discovery.Grid
-  ( Bound
+  ( Kind (..)
+  , Bound
   , Bounds (..)
   , tileBounds
   , recordBounds
@@ -48,20 +51,24 @@ import Hetoimasia.Terrain.Internal.Coordinate (AxisCoord (..))
 import Hetoimasia.Terrain.Internal.Discovery.Records
 import Hetoimasia.Terrain.Opening (CellOpenings, connectCells)
 
--- | A boundary: an axis and a coordinate.
-type Bound = (Axis, Int64)
+-- | What a boundary separates: terrain, or only the names of voids.
+data Kind = Content | Name
+  deriving stock (Eq, Ord, Show)
+
+-- | A boundary: its kind, an axis and a coordinate.
+type Bound = (Kind, Axis, Int64)
 
 -- | Where the boundaries beyond the lattice are looked up: the least at or above a coordinate of an
 -- axis, and the greatest at or below it.
 data Bounds m = Bounds
-  { boundAtLeast ∷ Axis → Int64 → m (Maybe Int64)
-  , boundAtMost ∷ Axis → Int64 → m (Maybe Int64)
+  { boundAtLeast ∷ Kind → Axis → Int64 → m (Maybe Int64)
+  , boundAtMost ∷ Kind → Axis → Int64 → m (Maybe Int64)
   }
 
 -- | The boundaries of one tile: both ends of it on each axis.
 tileBounds ∷ TileCoord → [Bound]
 tileBounds (TileCoord x y z) =
-  [(axis, v) | (axis, c) ← [(AxisX, x), (AxisY, y), (AxisZ, z)], v ← [axisValue c, axisValue c + 1]]
+  [(Content, axis, v) | (axis, c) ← [(AxisX, x), (AxisY, y), (AxisZ, z)], v ← [axisValue c, axisValue c + 1]]
 
 -- | The boundaries a retained record makes: the ends of a run or an area, and the coordinates a
 -- forest record's node names. An obligation makes none.
@@ -69,34 +76,36 @@ recordBounds ∷ RecordKey → Record → [Bound]
 recordBounds key record = case (key, record) of
   (KeyRun (Column x y) lo, _)
     | Just (hi, _) ← recordRun record →
-        [(AxisX, axisValue x), (AxisX, axisValue x + 1), (AxisY, axisValue y), (AxisY, axisValue y + 1), (AxisZ, lo), (AxisZ, hi)]
+        [(Content, axis, v) | (axis, v) ← [(AxisX, axisValue x), (AxisX, axisValue x + 1), (AxisY, axisValue y), (AxisY, axisValue y + 1), (AxisZ, lo), (AxisZ, hi)]]
   (KeyArea (TileCoord x y z), RecArea (x1, y1, z1) _) →
-    [(AxisX, axisValue x), (AxisX, x1), (AxisY, axisValue y), (AxisY, y1), (AxisZ, axisValue z), (AxisZ, z1)]
+    [(Name, axis, v) | (axis, v) ← [(AxisX, axisValue x), (AxisX, x1), (AxisY, axisValue y), (AxisY, y1), (AxisZ, axisValue z), (AxisZ, z1)]]
   (KeyLink node, _) → nodeBounds node
   _ → []
   where
     nodeBounds node = case node of
-      SrcNode source → [(axis, v) | (axis, c) ← keyParameters source, v ← [axisValue c, axisValue c + 1]]
-      RunNode (Column x y) z → tileBounds (TileCoord x y (AxisCoord z))
-      CellNode (Column x y) z → tileBounds (TileCoord x y (AxisCoord z))
-      BornNode _ tile → tileBounds tile
-      RebuiltNode _ tile _ _ → tileBounds tile
+      SrcNode source → [(Name, axis, v) | (axis, c) ← keyParameters source, v ← [axisValue c, axisValue c + 1]]
+      RunNode (Column x y) z → named (TileCoord x y (AxisCoord z))
+      CellNode (Column x y) z → named (TileCoord x y (AxisCoord z))
+      BornNode _ tile → named tile
+      RebuiltNode _ tile _ _ → named tile
+    named tile = [(Name, axis, v) | (_, axis, v) ← tileBounds tile]
 
 lattice ∷ Connectivity → Axis → Set Int64
 lattice conn AxisX = cXCuts conn
 lattice conn AxisY = cYCuts conn
 lattice conn AxisZ = cZCuts conn
 
--- | The least cut above a coordinate: the least of the boundaries and their two neighbours. The top
--- of the world is a cut, so a coordinate below it has one.
+-- | The least cut above a coordinate: of the name boundaries and of the content boundaries and
+-- their two neighbours. The top of the world is a cut, so a coordinate below it has one.
 nextCut ∷ Monad m ⇒ Connectivity → Bounds m → Axis → Int64 → m Int64
 nextCut conn bounds axis v = do
   -- c - 1 > v, c > v and c + 1 > v
   found ← mapM atLeast [(v + 2, -1), (v + 1, 0), (v, 1)]
-  pure (minimum (topExclusive : [c | Just c ← found, c > v]))
+  named ← boundAtLeast bounds Name axis (v + 1)
+  pure (minimum (topExclusive : [c | Just c ← named : found, c > v]))
   where
     atLeast (from, offset) = do
-      kept ← boundAtLeast bounds axis from
+      kept ← boundAtLeast bounds Content axis from
       pure (fmap (+ offset) (least kept (Set.lookupGE from (lattice conn axis))))
     least (Just a) (Just b) = Just (min a b)
     least a Nothing = a
@@ -107,10 +116,11 @@ prevCut ∷ Monad m ⇒ Connectivity → Bounds m → Axis → Int64 → m Int64
 prevCut conn bounds axis v = do
   -- c + 1 <= v, c <= v and c - 1 <= v
   found ← mapM atMost [(v - 1, 1), (v, 0), (v + 1, -1)]
-  pure (maximum (bottomLevel : [c | Just c ← found, c <= v]))
+  named ← boundAtMost bounds Name axis v
+  pure (maximum (bottomLevel : [c | Just c ← named : found, c <= v]))
   where
     atMost (to, offset) = do
-      kept ← boundAtMost bounds axis to
+      kept ← boundAtMost bounds Content axis to
       pure (fmap (+ offset) (greatest kept (Set.lookupLE to (lattice conn axis))))
     greatest (Just a) (Just b) = Just (max a b)
     greatest a Nothing = a

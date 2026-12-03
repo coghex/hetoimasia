@@ -35,14 +35,14 @@ import Data.Word (Word64, Word8)
 import Hetoimasia.Terrain.Cell (Column)
 import Hetoimasia.Terrain.Changes (CellReplacement)
 import Hetoimasia.Terrain.Internal.Connectivity.Index (Axis)
-import Hetoimasia.Terrain.Internal.Discovery.Grid (BoxKey)
+import Hetoimasia.Terrain.Internal.Discovery.Grid (BoxKey, Kind)
 import Hetoimasia.Terrain.Internal.Discovery.Records
 
 -- | The ordered key of a private record. The records of one kind are adjacent and sorted.
 data WorkKey
   = WorkProgress
   | -- | A boundary the records or the changed cells name.
-    WorkCut !Axis !Int64
+    WorkCut !Kind !Axis !Int64
   | -- | A box of the domain.
     WorkBox !BoxKey
   | -- | A box still to be walked or labelled, by its position in the queue.
@@ -108,8 +108,8 @@ data Phase
     ProbeArea !Area !BoxKey
   | -- | Writing again the boxes of a touched area that are outside the domain.
     SplitArea !Area !BoxKey
-  | -- | Writing the areas of the domain after this box.
-    NewAreas !(Maybe BoxKey)
+  | -- | Writing the areas of the domain after this box, with the area being built.
+    NewAreas !(Maybe BoxKey) !(Maybe Area)
   | -- | Rewriting the runs from a column and level on, with the run being built.
     Runs !(Maybe (Column, Int64)) !(Maybe Open)
   | -- | Finishing the obligations from this sequence on.
@@ -180,7 +180,7 @@ backingProvider m =
 workKeyBytes ∷ WorkKey → Int
 workKeyBytes key = case key of
   WorkProgress → 8
-  WorkCut _ _ → 16
+  WorkCut _ _ _ → 16
   WorkBox _ → 32
   WorkQueue _ → 16
   WorkClass _ → 32

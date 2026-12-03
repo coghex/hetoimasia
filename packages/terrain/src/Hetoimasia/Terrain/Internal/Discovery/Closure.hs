@@ -311,12 +311,12 @@ capsNow = M (\_ _ s → Right (sCaps s, s))
 bounds ∷ Bounds M
 bounds =
   Bounds
-    { boundAtLeast = \axis v → (>>= cutOn axis) <$> privateAbove (WorkCut axis (v - 1))
-    , boundAtMost = \axis v → (>>= cutOn axis) <$> privateAtMost (WorkCut axis v)
+    { boundAtLeast = \kind axis v → (>>= cutOn kind axis) <$> privateAbove (WorkCut kind axis (v - 1))
+    , boundAtMost = \kind axis v → (>>= cutOn kind axis) <$> privateAtMost (WorkCut kind axis v)
     }
   where
-    cutOn axis (key, _) = case key of
-      WorkCut a c | a == axis → Just c
+    cutOn kind axis (key, _) = case key of
+      WorkCut k a c | k == kind && a == axis → Just c
       _ → Nothing
 
 -- | The upper end of a box on an axis.
@@ -448,7 +448,7 @@ perform env hdr phase = case phase of
     | otherwise → label env anchor head' tail' slot
   OldAreas cursor →
     lift (nextRecord (Just (maybe (KeyTodo maxBound) id cursor))) >>= \case
-      Nothing → next (NewAreas Nothing)
+      Nothing → next (NewAreas Nothing Nothing)
       Just (KeyArea lowest, RecArea upper node) → next (ProbeArea (Area lowest upper node) (boxKeyOf lowest))
       Just (key, _) → lift (corrupt (MalformedRecord key))
   ProbeArea area cursor → member cursor >>= \case
@@ -464,17 +464,25 @@ perform env hdr phase = case phase of
         upper ← uppers env cursor
         emit (KeyArea (boxTile cursor)) (Just (RecArea upper (areaNode area)))
     nextInside env area cursor >>= next . maybe (OldAreas (Just (KeyArea (areaLower area)))) (SplitArea area)
-  NewAreas cursor → nextMember cursor >>= \case
-    Nothing → next (Runs Nothing Nothing)
+  NewAreas cursor open → nextMember cursor >>= \case
+    Nothing → do
+      mapM_ write open
+      next (Runs Nothing Nothing)
     Just (key, labelled) → do
-      forM_ labelled $ \anchor → do
-        let tile = boxTile key
-        sourced ← readsSource env tile
-        when sourced $ do
+      let tile = boxTile key
+      sourced ← maybe (pure False) (const (readsSource env tile)) labelled
+      case labelled of
+        Just anchor | sourced → do
           node ← className hdr anchor
           upper ← uppers env key
-          emit (KeyArea tile) (Just (RecArea upper node))
-      next (NewAreas (Just key))
+          -- boxes come in key order, so the next along x of an area follows it
+          case open of
+            Just area
+              | extends area key upper node → next (NewAreas (Just key) (Just area {areaUpper = upper}))
+            _ → do
+              mapM_ write open
+              next (NewAreas (Just key) (Just (Area tile upper node)))
+        _ → next (NewAreas (Just key) open)
   Runs position open → runs env hdr position open
   Todos sequence'
     | sequence' >= hTail hdr → next (Links Nothing)
@@ -500,7 +508,11 @@ perform env hdr phase = case phase of
   Complete → pure ()
   where
     next phase' = modify (\p → p {progressPhase = phase'})
-    cut (axis, v) = wput (WorkCut axis v) (Just WorkMark)
+    write area = emit (KeyArea (areaLower area)) (Just (RecArea (areaUpper area) (areaNode area)))
+    extends (Area lowest (x1, y1, z1) held) (BoxKey z y x) (_, y1', z1') node =
+      let BoxKey z0 y0 _ = boxKeyOf lowest
+       in held == node && x == x1 && y == y0 && z == z0 && y1' == y1 && z1' == z1
+    cut (kind, axis, v) = wput (WorkCut kind axis v) (Just WorkMark)
     -- the greatest key a run could have: the links follow it
     lastRun = KeyRun (Column (AxisCoord maxBound) (AxisCoord maxBound)) maxBound
 
