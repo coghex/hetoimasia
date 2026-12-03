@@ -1406,7 +1406,9 @@ lookupRecord win hdr rootFor key = do
       Just r | recordAllowed hdr key r → do
         -- a run is read beside what surrounds it, as a floor read of it is
         case (key, recordRun r) of
-          (KeyRun c lo, Just (hi, run)) → surroundsHold win hdr rootFor c (lo, hi, run)
+          (KeyRun c lo, Just (hi, run)) → do
+            surroundsHold win hdr rootFor c (lo, hi, run)
+            followsFit win hdr rootFor c (lo, hi, run)
           _ → Right ()
         Right (Just r)
       _ → Left (Contradiction tree)
@@ -1441,6 +1443,7 @@ floorRun win hdr rootFor col z = do
       Just key@(KeyRun c lo) | c == col → case decodeValue (windowPalette win) key v of
         Just record | recordAllowed hdr key record, Just (hi, run) ← recordRun record → do
           surroundsFit win hdr c (lo, hi, run) around
+          followsFit win hdr rootFor c (lo, hi, run)
           Right (Just (lo, hi, run))
         _ → Left (Contradiction TreeRuns)
       Just _ → Right Nothing
@@ -1489,6 +1492,18 @@ boundaryFits win hdr (before, first) = do
     (Just (pc, p), Just (fc, f)) | pc == fc, not (runsFit hdr pc [p, f]) → Left (Contradiction TreeRuns)
     _ → Right ()
 
+-- | The run after a run, which may be the first of the following leaf, leaves it room and is not one with it: a leaf is checked by itself, so a run that
+-- reaches past the start of the next leaf is seen only from outside its leaf. The pages of that leaf's edge are among those a landing's neighbour check
+-- reads, so no read needs another landing for it.
+followsFit ∷ Window → Header → (TreeId → Maybe PageNo) → Column → (Int64, Int64, RunValue) → Either Stop ()
+followsFit win hdr rootFor col run@(lo, _, _) = do
+  (after, _) ← runM (rangeKeys TreeRuns (fmap Disk (rootFor TreeRuns)) True (encodeKey (KeyRun col lo)) Nothing 1) (newEdit 0 win)
+  case after of
+    entry : _ → do
+      (nc, n) ← decodeRun win hdr entry
+      if nc == col && not (runsFit hdr col [run, n]) then Left (Contradiction TreeRuns) else Right ()
+    [] → Right ()
+
 -- | 'surroundsFit' of a run read in a range.
 surroundsHold ∷ Window → Header → (TreeId → Maybe PageNo) → Column → (Int64, Int64, RunValue) → Either Stop ()
 surroundsHold win hdr rootFor col run@(lo, _, _) = do
@@ -1531,12 +1546,21 @@ rangeFold win hdr rootFor tree start limit step initial = do
     RangeFloor k → do
       (floorAt, _) ← runM (floorKey tree (fmap Disk (rootFor tree)) (encodeKey k)) (newEdit 0 win)
       pure (False, maybe (encodeKey k) fst floorAt)
-  (es, _) ← runM (rangeKeys tree (fmap Disk (rootFor tree)) strict from Nothing limit) (newEdit 0 win)
-  go Nothing es initial
+  -- one entry past the limit is walked to, for the runs tree: it is only checked against the last record handed to the step
+  let wanted = if limit <= 0 then 0 else if tree == TreeRuns then limit + 1 else limit
+  (es, _) ← runM (rangeKeys tree (fmap Disk (rootFor tree)) strict from Nothing wanted) (newEdit 0 win)
+  let (taken, beyond) = splitAt limit es
+  go Nothing beyond taken initial
   where
-    go ∷ Maybe (Column, (Int64, Int64, RunValue)) → [(ByteString, ByteString)] → a → Either Stop a
-    go _ [] !acc = Right acc
-    go !previous (entry : rest) !acc = do
+    go ∷ Maybe (Column, (Int64, Int64, RunValue)) → [(ByteString, ByteString)] → [(ByteString, ByteString)] → a → Either Stop a
+    go previous beyond [] !acc = do
+      case (previous, beyond) of
+        (Just (before, prior), entry : _) → do
+          (nc, n) ← decodeRun win hdr entry
+          if nc == before && not (runsFit hdr nc [prior, n]) then Left (Contradiction TreeRuns) else Right ()
+        _ → Right ()
+      Right acc
+    go !previous beyond (entry : rest) !acc = do
       (key, record) ← decodeEntry entry
       next ← case (tree == TreeRuns, key, recordRun record) of
         (True, KeyRun col lo, Just (hi, run)) → do
@@ -1548,7 +1572,7 @@ rangeFold win hdr rootFor tree start limit step initial = do
               | otherwise → Right ()
           Right (Just (col, current))
         _ → Right previous
-      go next rest (step acc key record)
+      go next beyond rest (step acc key record)
     decodeEntry (k, v) = case decodeKey tree k of
       Nothing → Left (Bad MalformedKey (PageNo 0))
       Just key → case decodeValue (windowPalette win) key v of

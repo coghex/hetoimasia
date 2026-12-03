@@ -397,10 +397,9 @@ shortBytes n = objectBytes 1 + objectBytes 1 + wordBytes * ((fromIntegral n + 7)
 worstRegionBytes ∷ Word64
 worstRegionBytes = regionEntryBytes + shortBytes (256 * (2 + terrainRunBytes * 32)) + shortBytes (2 + 256 * (1 + 2 * 32) + 256)
 
--- | What the build keeps of one gathered run while it runs, at the package's accounted figures: the run in the list its read
--- keeps (a cons cell of 24 bytes, a tuple of the column, the two ends and the body of 40, and an exact body's 16 and the cell's
--- 24: its material is the palette's own and shared) and the same run in the map of its plan (a cons cell of 24, a triple of 32,
--- the run value of 24 and the same body of 40, again shared): 224, held to 256.
+-- | What the build keeps of one gathered run while it runs, at the package's accounted figures: the run packed in what its read keeps (24 bytes) and the
+-- same run decoded in the map of its plan (a cons cell of 24, a triple of 32, the run value of 24 and an exact body of 40, the cell's material the palette's
+-- own and shared): 144, held to 256.
 gatheredRunBytes ∷ Word64
 gatheredRunBytes = 256
 

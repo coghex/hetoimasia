@@ -370,6 +370,11 @@ integritySpec = describe "records that break the rules of their history" $ do
     -- the run before the boundary is rewritten to reach past the first runs after it: the floor read of a LATER run of the second leaf, whose
     -- immediate neighbour is sound, and the range from it, still meet the overlap at the boundary
     h2 ← commitWith True h1 [(KeyRun col (sepLo - 10), Just (stoneRun (sepLo + 100)))]
+    -- from the left: the overlapping run itself, the last of the first leaf, is refused by every read that would hand it on
+    readTree h2 (\s tok w → readerFloorRun s tok w col (sepLo - 10)) >>= (`shouldSatisfy` refusedRead)
+    readTree h2 (\s tok w → readerLookup s tok w (KeyRun col (sepLo - 10))) >>= (`shouldSatisfy` refusedRead)
+    readTree h2 (\s tok w → readerRange s tok w TreeRuns (Plan.RangeFrom (KeyRun col (sepLo - 10))) 1) >>= (`shouldSatisfy` refusedRead)
+    readTree h2 (\s tok w → readerRange s tok w TreeRuns (Plan.RangeFrom (KeyRun col (sepLo - 30))) 3) >>= (`shouldSatisfy` refusedRead)
     forM_ [sepLo + 1, sepLo + 25] $ \z → do
       readTree h2 (\s tok w → readerFloorRun s tok w col z) >>= (`shouldSatisfy` refusedRead)
       readTree h2 (\s tok w → readerRange s tok w TreeRuns (Plan.RangeFloor (KeyRun col z)) 4) >>= (`shouldSatisfy` refusedRead)
