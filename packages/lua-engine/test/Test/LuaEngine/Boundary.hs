@@ -479,6 +479,8 @@ spec = describe "the package and import boundary" $ do
                  , "Hetoimasia.Terrain.Query"
                  , "Hetoimasia.Terrain.Residency"
                  , "Hetoimasia.Terrain.Runtime"
+                 , -- the public vocabulary of a conditional replacement's request and receipt
+                   "Hetoimasia.Terrain.Runtime.Receipt"
                  , "Hetoimasia.Terrain.Runtime.Settlement"
                  , -- the store's public allowance rules, which an open's and a growth's sizes are checked by (TRA-23)
                    "Hetoimasia.Terrain.Runtime.Store"
@@ -597,6 +599,7 @@ spec = describe "the package and import boundary" $ do
                , "Hetoimasia.Terrain.Query"
                , "Hetoimasia.Terrain.Residency"
                , "Hetoimasia.Terrain.Runtime"
+               , "Hetoimasia.Terrain.Runtime.Receipt"
                , "Hetoimasia.Terrain.Runtime.Settlement"
                , "Hetoimasia.Terrain.Shape"
                -- the terrain runtime's public storage inputs: the rig names its volume and sizes its

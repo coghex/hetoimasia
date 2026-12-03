@@ -46,6 +46,7 @@ module Hetoimasia.Terrain.Runtime.Internal.Backed
   , CommittedMovedOutsideDecision (..)
   , editBankChecked
   , removalStagingParts
+  , editStagingParts
   , removalStagingChecked
   , queryKeepChecked
   , keptPinLimit
@@ -82,7 +83,7 @@ module Hetoimasia.Terrain.Runtime.Internal.Backed
 
 import Control.Concurrent.STM
 import Control.Exception (Exception, evaluate, finally, uninterruptibleMask_)
-import Control.Monad (foldM, forM_, void, when)
+import Control.Monad (foldM, forM_, unless, void, when)
 import Data.Int (Int64)
 import Data.List (sortOn)
 import qualified Data.Map.Strict as Map
@@ -91,8 +92,8 @@ import Data.Text (Text)
 import Data.Maybe (isJust)
 import qualified Data.Text as Text
 import Data.Word (Word64)
-import Hetoimasia.Terrain.Cell (Column (..), mkZRange)
-import Hetoimasia.Terrain.Changes (ChangeLimits (..), Changes, changeColumnBytes, changesFromReplacements, replacementRunBytes)
+import Hetoimasia.Terrain.Cell (Column (..))
+import Hetoimasia.Terrain.Changes (ChangeLimits (..), Changes, changeColumnBytes, gatheredFoldBytes, gatheredOverheadBytes, gatheredStepBytes, replacementRunBytes)
 import qualified Hetoimasia.Terrain.Query as Q
 import Hetoimasia.Terrain.Segment (decodedCellBytes, maxSegmentLevels, maxSegmentPayloadBytes)
 import qualified Hetoimasia.Terrain.Connectivity as C
@@ -103,6 +104,7 @@ import Hetoimasia.Terrain.Residency (ArenaId (..), RequestId, Revision (..))
 import Hetoimasia.Terrain.Runtime.Backed.Backend
 import Hetoimasia.Terrain.Runtime.Backed.Fault
 import Hetoimasia.Terrain.Runtime.Backed.Gather
+import Hetoimasia.Terrain.Runtime.Backed.Surface (changesOfGathered)
 import Hetoimasia.Terrain.Runtime.Backed.Query
 import Hetoimasia.Terrain.Runtime.Backed.Probe
 import Hetoimasia.Terrain.Runtime.Backed.RegionCopy (RegionCopy)
@@ -113,7 +115,7 @@ import qualified Hetoimasia.Terrain.Runtime.Backed.Txn as Txn
 import qualified Hetoimasia.Terrain.Runtime.Backed.WriteProbe as WriteProbe
 import Hetoimasia.Terrain.Palette (Palette, PaletteError, emptyPalette, internSourceMaterials)
 import Hetoimasia.Terrain.Runtime.Internal.Core
-import Hetoimasia.Terrain.Shape (CornerMask)
+import Hetoimasia.Terrain.Runtime.Receipt (maxReceiptEntries)
 import Hetoimasia.Terrain.Runtime.Internal.Types hiding (OwnerPhase (..))
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Service
   ( Backing
@@ -141,7 +143,7 @@ import Hetoimasia.Terrain.Runtime.Store.Internal.Admission (Admission)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format (PageNo, StoreIdentity (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Model (ActiveView (..), Condition (..), GrowthProposal, Store, activeView, storeConfig, TxnId, conditions, oldestPin, pauseFor, storeFromRoots, storeHeader, storeRoots, storeVersion)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan (Plan, RamCharge (..))
-import Hetoimasia.Terrain.Runtime.Store.Internal.Protocol (discoveryPlanner, maintenancePlanner, narrowingPlanner, removalPlanner)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Protocol (discoveryPlanner, maintenancePlanner, narrowingPlanner, removalPlanner, replacementPlanner)
 import Hetoimasia.Terrain.Runtime.Store.Internal.State (Roots (..), StoreConfig, emptyRoots, maxReaders, readStepPages, windowPageBytes)
 import Hetoimasia.Terrain.Source (Source)
 
@@ -174,11 +176,17 @@ gathersPerArena config = fromInteger (min (toInteger maxReaders) (A.ebsReadersPe
 -- read over the cell and its two neighbours, at most four runs of one column, and the working
 -- run, one, each at the tagged run's figure 'replacementRunBytes') and the result settlement (a settled result's record).
 removalStagingParts ∷ [(Text, Integer)]
-removalStagingParts =
-  [ ("decoded segment", decoded)
-  , ("rebuilt copy", rebuilt)
-  , ("staged overlay", column + 4 * interval + column + interval)
-  , ("result settlement", toInteger resultRecordBytes)
+removalStagingParts = editStagingParts 1
+
+-- | The same for an edit of this many cells, which reserves that many removals' staging: a segment, its copy and an overlay
+-- for each cell, and one result record. A replacement keeps no overlay (only its verdict), and the runs it reads and the
+-- detour test's scratch are held under its read's credit, so the figure covers it.
+editStagingParts ∷ Integer → [(Text, Integer)]
+editStagingParts cells =
+  [ ("decoded segment", cells * decoded)
+  , ("rebuilt copy", cells * rebuilt)
+  , ("staged overlay", cells * (column + 4 * interval + column + interval))
+  , ("result settlement", toInteger (R.commandRecordBytes (fromInteger cells)))
   ]
   where
     decoded = toInteger decodedCellBytes * toInteger maxSegmentLevels
@@ -186,14 +194,14 @@ removalStagingParts =
     column = toInteger changeColumnBytes
     interval = toInteger replacementRunBytes
 
--- | The parts of a removal's staging fit the staging it reserves: refused at construction otherwise,
+-- | The parts of an edit's staging, of one cell or two, fit the staging it reserves: refused at construction otherwise,
 -- so the constant cannot drift below what it holds.
 removalStagingChecked ∷ Either ConfigError ()
-removalStagingChecked
-  | need > toInteger R.removalStagingBytes = Left (ConfigRemovalStaging need (toInteger R.removalStagingBytes))
-  | otherwise = Right ()
-  where
-    need = sum (map snd removalStagingParts)
+removalStagingChecked =
+  forM_ [1 .. toInteger maxReceiptEntries] $ \cells → do
+    let need = sum (map snd (editStagingParts cells))
+        reserved = cells * toInteger R.removalStagingBytes
+    unless (need <= reserved) (Left (ConfigRemovalStaging need reserved))
 
 editBankChecked ∷ A.EditBankSpec → Either ConfigError ()
 editBankChecked spec
@@ -273,15 +281,9 @@ putStore aid store st =
     , stateClosing = Map.adjust (\c → c {closingStore = store}) aid (stateClosing st)
     }
 
--- | The replacements a gather read, air or a corner mask, as the pure terrain model's changes.
-changesOfRuns ∷ Config → [GatherRun] → Either Text Changes
-changesOfRuns _ runs = do
-  replacements ← traverse replacement runs
-  -- the read was funded for exactly these runs (its cap held at every step), and coalescing never adds one:
-  -- the bound is theirs, not the edit staging's
-  either (Left . Text.pack . show) Right (changesFromReplacements (ChangeLimits (length runs)) replacements)
-  where
-    replacement (column, lo, hi, tag) = either (Left . Text.pack . show) (\r → Right (column, r, tag)) (mkZRange (toInteger lo) (toInteger hi))
+-- | The runs a gather read as the pure terrain model's changes ('changesOfGathered').
+changesOfRuns ∷ Config → PackedRuns → Either Text Changes
+changesOfRuns _ = changesOfGathered
 
 -- ---------------------------------------------------------------------------
 -- Pause
@@ -332,7 +334,8 @@ pauseArena svc aid condition fault = do
       IoRead → Just FaultRead
       IoWrite → Just FaultWrite
       _ → Nothing
-    isPendingRemoval req = isEdit req && not (isDone req)
+    -- an overtaken replacement needs no storage: its stale outcome stands through a pause
+    isPendingRemoval req = isEdit req && not (isDone req) && not (isOvertaken (reqCmd req))
 
 -- ---------------------------------------------------------------------------
 -- Opening
@@ -354,11 +357,11 @@ openOrderAllows st aid =
     ]
   where
     openArenaOf = \case
-      OpenReserving a _ _ _ _ _ → Just a
+      OpenReserving a _ _ _ _ _ _ → Just a
       OpenPublishable a _ _ _ _ → Just a
       OpenQueued → Nothing
       OpenCompiling {} → Nothing
-      OpenSubmitting a _ _ _ _ _ → Just a
+      OpenSubmitting a _ _ _ _ _ _ → Just a
       OpenUnwinding {} → Nothing
 
 -- | An open whose file is reserved and whose store is ready, waiting for its publication: what
@@ -493,13 +496,18 @@ stepOpen svc ops rid = do
                   -- what the arena would keep (its connectivity and every structure derived from it) passes
                   -- the per-arena bound of the compile account: the expected source_complexity, naming it
                   atomically (dropOpen svc rid held >> terminate svc rid (Failed (StorageFailed (FaultComplexity "compiled arena (connectivity and member index)" shared (perArenaShared limits)))))
-                else atomically $ do
-                  s ← readSt svc
-                  let aid = ArenaId (stateNextArena s)
-                      ident = StoreIdentity aid (stateNextSource s)
-                  writeTVar (serviceState svc) s {stateNextArena = stateNextArena s + 1, stateNextSource = stateNextSource s + 1}
-                  setPhase task (OpenSubmitting aid ident env shared held WakeNow)
-    OpenSubmitting aid ident env shared held _
+                else do
+                  -- the arena's palette is interned here, before its identity is made, and fully evaluated: the store's pages
+                  -- name an exact cell by its index. A source whose materials do not fit a palette is prepared as that
+                  -- refusal, which the open's arbitration settles; the identity then holds no material.
+                  prepared ← preparePalette svc (openSource task)
+                  atomically $ do
+                    s ← readSt svc
+                    let aid = ArenaId (stateNextArena s)
+                        ident = StoreIdentity aid (stateNextSource s) (either (const emptyPalette) id prepared)
+                    writeTVar (serviceState svc) s {stateNextArena = stateNextArena s + 1, stateNextSource = stateNextSource s + 1}
+                    setPhase task (OpenSubmitting aid ident prepared env shared held WakeNow)
+    OpenSubmitting aid ident prepared env shared held _
       | not alive → atomically (dropOpen svc rid held)
       | otherwise →
           submitOpen (serviceStorage svc) ExplicitWork (OpenSpec (serviceDirectory svc) ident (openStore task)) >>= \case
@@ -509,13 +517,13 @@ stepOpen svc ops rid = do
               HandleRetryLater _ → atomically $ do
                 notePressure svc
                 mark ← pressureMark svc
-                setPhase task (OpenSubmitting aid ident env shared held (WakeOn (pressureChanged svc mark)))
+                setPhase task (OpenSubmitting aid ident prepared env shared held (WakeOn (pressureChanged svc mark)))
               handling → finish held handling
             Right ticket → atomically $ do
               modifySt svc $ \s →
                 s {stateCompiling = if stateCompiling s == Just rid then Nothing else stateCompiling s, stateCompileUse = stateCompileUse s - held + shared}
-              setPhase task (OpenReserving aid ident env shared ticket (WakeOn (awaitTicket (serviceStorage svc) ticket)))
-    OpenReserving aid ident env shared ticket _
+              setPhase task (OpenReserving aid ident prepared env shared ticket (WakeOn (awaitTicket (serviceStorage svc) ticket)))
+    OpenReserving aid ident prepared env shared ticket _
       | not alive → do
           _ ← cancelTicket (serviceStorage svc) ticket
           atomically (setPhase task (OpenUnwinding shared (Just ticket) (WakeOn (awaitTicket (serviceStorage svc) ticket))))
@@ -525,12 +533,10 @@ stepOpen svc ops rid = do
             withOutcome (serviceStorage svc) ticket (\outcome → evaluate $! reactTo OwnerRunning JkOpen outcome) >>= \case
               Just (GotBacking backing _) → do
                 store ← evaluate (initialStore config aid ident (openStore task))
-                -- the arena's palette is interned here, before the open is staged: its commit only installs it
-                palette ← preparePalette svc (openSource task)
                 atomically (setPhase task (OpenPublishable aid env shared backing store))
                 probePoint (serviceProbe svc) (PointPrepared rid)
-                -- the open is staged: the host is told, and its commit installs the arena
-                opsStage ops rid Nothing (Revision (configFirstRevision config)) (StagedOpen palette)
+                -- the open is staged: the host is told, and its commit installs the arena and the palette its store was made for
+                opsStage ops rid Nothing (Revision (configFirstRevision config)) (StagedOpen prepared)
               Just (GotFailure handling _) → finish shared handling
               Just (GotCancelled _) → finish shared (classifyUnaskedCancel OwnerRunning)
               Just (GotMismatch why) → failOpen shared why
@@ -573,6 +579,7 @@ stepOpen svc ops rid = do
       HandleReplan → failOpen held "an open answered replan"
       HandleWaitReclaim _ _ → failOpen held "an open answered reclamation"
       HandleExhausted → failOpen held "an open answered an exhausted revision"
+      HandleCapacity {} → failOpen held "an open was refused for pending-work capacity"
 
 -- | End an open's task: its compile charge and the session's compilation return.
 dropOpen ∷ Service → RequestId → Word64 → STM ()
@@ -601,7 +608,9 @@ initialStore config aid ident cfg =
 data Gathered
   = -- | Every run of the columns, read from one committed version, with that version's
     -- content revision.
-    GatheredRuns ![GatherRun] !Revision !(Int, Int, Int, [(Column, Int64, Int64)])
+    GatheredRuns !PackedRuns !Revision !(Int, Int, Int, [(Column, Int64, Int64)]) !Word64
+  | -- | A load's read: the overlay of the runs of the columns, how many runs they were, and the content revision of the version they were read from.
+    GatheredChanges !Changes !Int !Revision
   | -- | What is known of the cell, read from one committed version, with its content and knowledge revisions.
     GatheredKnowledge !D.CellKnowledge !Revision !Revision
   | -- | A retry's probe: the conditions it was for, and whether every recorded page read back as it must.
@@ -625,8 +634,12 @@ canStartGather cap st adm aid =
 -- credit, no pin. False when nothing was started.
 -- | What a pinned read reads.
 data ReadWhat
-  = -- | The columns' runs over their ranges, keeping at most this many (a load: 'maxBound').
+  = -- | The columns' runs over their ranges, keeping at most this many.
     ReadRuns ![(Column, Int64, Int64)] !Int
+  | -- | a load's read of these columns over their ranges: it keeps the overlay of their runs as it reads, and no runs
+    ReadLoad ![(Column, Int64, Int64)]
+  | -- | a surface's window, which also keeps the nearest run below it
+    ReadSurface ![(Column, Int64, Int64)] !Int
   | ReadKnowledge !TileCoord
   | -- | a retry's probe, with the allowance and growth state its preparation read
     ReadPages ![(PageNo, ReadMode)] ![Condition] !CreatorBasis
@@ -645,12 +658,14 @@ startGatherFor svc key aid what = do
       , Right (store', run) ← begin arena → do
           sameCommittedSTM aid st store'
           writeTVar (serviceEditBank svc) adm'
-          writeTVar (serviceState svc) (putStore aid store' st) {stateGathers = Map.insert key (GatherTask aid run grant (arenaRevision arena) (D.authKnowledge (arenaAuthority arena)) (arenaGeneration arena) WakeNow) (stateGathers st)}
+          writeTVar (serviceState svc) (putStore aid store' st) {stateGathers = Map.insert key (GatherTask aid run grant (arenaRevision arena) (D.authKnowledge (arenaAuthority arena)) (arenaGeneration arena) (storeVersion (arenaStore arena)) WakeNow) (stateGathers st)}
           pure True
     _ → pure False
   where
     begin arena = case what of
       ReadRuns columns cap → fmap RunsRead <$> startGatherCapped (keptPinLimit cap (length columns)) cap (arenaStore arena) columns
+      ReadLoad columns → fmap RunsRead <$> startGatherChanges (arenaStore arena) columns
+      ReadSurface columns cap → fmap RunsRead <$> startGatherFloored (keptPinLimit cap (length columns)) cap (arenaStore arena) columns
       ReadKnowledge tile → fmap KnowledgeRead <$> startQuery (arenaStore arena) (\provider → D.queryCell (arenaEnv arena) provider tile)
       ReadPages pages conds basis → Right (arenaStore arena, ProbeRead (startProbe pages) conds basis)
       -- ONE ROOT: the build's pin, and the revisions and the generation its snapshot is labelled with, are
@@ -660,28 +675,46 @@ startGatherFor svc key aid what = do
 -- | WHAT A READ KEEPS IS CONTAINED IN ITS PIN CREDIT: a gather that may keep @cap@ runs of @columns@
 -- columns pins at most the reader's pin credit less those runs' bytes (by "Hetoimasia.Terrain.Changes"'s
 -- tagged-run figures), in window pages, so its pinned pages and its kept runs never pass the one credit it holds
--- for its whole life. A load ('maxBound') keeps its runs in the scratch its job reserves: it pins the
+-- for its whole life. A load ('maxBound') keeps the overlay of its runs in the scratch its job reserves: it pins the
 -- whole credit.
 keptPinLimit ∷ Int → Int → Int
 keptPinLimit cap columns
-  | cap == maxBound = gatherPinLimit
+  | cap == maxBound = loadPinLimit
   | otherwise = (fromIntegral A.readerPinnedCacheBytes - keptRunsBytes cap columns) `div` windowPageBytes
 
--- | The bytes @cap@ runs of @columns@ columns hold, at most.
+-- | The bytes @cap@ runs of @columns@ columns hold, at most, as a gather keeps them (one rule, for the pin limit and the query limits alike): the 24 bytes of
+-- each run and the 48 of each column, and what a gather holds beyond them ('gatheredOverheadBytes': its chunks and the one it is packing).
 keptRunsBytes ∷ Int → Int → Int
-keptRunsBytes cap columns = cap * replacementRunBytes + columns * changeColumnBytes
+keptRunsBytes cap columns = fromInteger (keptRunsBytesI (toInteger cap) (toInteger columns))
 
--- | The query limits leave every read kind the pages one read step needs beside what it keeps: the
--- worst kind (a column query, or a surface's window, over the range limit: 'rangeKeep' of it) is
--- refused at construction otherwise.
+-- | 'keptRunsBytes' in 'Integer': the public range limit is never multiplied in a fixed width.
+keptRunsBytesI ∷ Integer → Integer → Integer
+keptRunsBytesI cap columns = cap * toInteger replacementRunBytes + columns * toInteger changeColumnBytes + gatheredOverheadBytes cap columns
+
+-- | What a column read's runs hold from the last step's end to the end of their delivery: the packed runs and the overlay built from them, both at the tagged-run figures
+-- (the chunks beside the packed runs, no step in flight) and the run a fold decodes beside them. The credit is held through the delivery, so this is what it must cover.
+deliveryBytesI ∷ Integer → Integer → Integer
+deliveryBytesI cap columns =
+  cap * toInteger replacementRunBytes + columns * toInteger changeColumnBytes + gatheredOverheadBytes cap columns - gatheredStepBytes
+    + cap * toInteger replacementRunBytes + columns * toInteger changeColumnBytes
+    + gatheredFoldBytes
+
+-- | The query limits leave every read kind the pages one read step needs beside what it keeps, and what it holds through its delivery fits the credit: each
+-- kind over the range limit (a column query, 'rangeKeep' of it with the overlay of its runs; a surface's window, one run more and no overlay) is refused at
+-- construction otherwise.
 queryKeepChecked ∷ Config → Either ConfigError ()
 queryKeepChecked config
   | kept > allowed = Left (ConfigQueryKeep kept allowed)
+  | delivered > toInteger A.readerPinnedCacheBytes = Left (ConfigQueryKeep delivered (toInteger A.readerPinnedCacheBytes))
   | otherwise = Right ()
   where
     -- in 'Integer': the public range limit is never multiplied in a fixed width, and the load's
     -- unbounded cap is not this check's
-    kept = max 0 (toInteger (Q.limitRangeLevels (configQueryLimits config))) * toInteger replacementRunBytes + toInteger changeColumnBytes
+    levels = max 0 (toInteger (Q.limitRangeLevels (configQueryLimits config)))
+    -- each kind of read for what it holds: a surface's window keeps one run more than its levels (the nearest run below it) while it reads, and builds
+    -- no overlay; a column query builds the overlay of its runs, which it holds through its delivery
+    kept = keptRunsBytesI (levels + 1) 1
+    delivered = deliveryBytesI levels 1
     allowed = toInteger A.readerPinnedCacheBytes - toInteger readStepPages * toInteger windowPageBytes
 
 -- | One step of a pinned read. When it ends, its pin and credit are released in the transaction
@@ -706,7 +739,8 @@ stepGatherTask svc key deliver = do
             , case p of
                 GMore → Left WakeNow
                 GBlocked wait → Left (WakeOn wait)
-                GDone runs → Right (GatheredRuns runs (gatherRevision task) (gatherPeakWindow g', gatherPin g', gatherCap g', gatherAsked g'))
+                GChanges changes count → Right (GatheredChanges changes count (gatherRevision task))
+                GDone runs → Right (GatheredRuns runs (gatherRevision task) (gatherPeakWindow g', gatherPin g', gatherCap g', gatherAsked g') (gatherStore task))
                 GFailed handling → Right (GatheredFailed handling)
                 GDrained → Right GatheredNothing
             )
@@ -767,7 +801,11 @@ stepGatherTask svc key deliver = do
           -- a build's copies stay the request's until their delivery ends: the owner still holds and computes
           -- with them while it builds the snapshot, so a request that ends meanwhile leaves its borrow charged
           -- until then
-          let delivering = case (key, result) of
+          let holdsGrant = case result of
+                GatheredRuns {} → True
+                GatheredChanges {} → True
+                _ → False
+              delivering = case (key, result) of
                 (GatherRequest rid, GatheredRegions {}) → Just rid
                 _ → Nothing
           atomically $ do
@@ -775,7 +813,11 @@ stepGatherTask svc key deliver = do
             forM_ (storeOfArena s aid) $ \(current, _) → do
               sameCommittedSTM aid s (release' current run)
               writeTVar (serviceState svc) (putStore aid (release' current run) s) {stateGathers = Map.delete key (stateGathers s)}
-            modifyTVar' (serviceEditBank svc) (releaseCredit (gatherGrant task))
+            -- the runs a read kept are delivered under the credit it held (their delivery holds them packed and as an overlay, which the credit is checked to
+            -- cover): it is released when the delivery ends. Any other result releases it now.
+            if holdsGrant
+              then modifySt svc (\s' → s' {stateDeliveryGrants = stateDeliveryGrants s' + 1})
+              else modifyTVar' (serviceEditBank svc) (releaseCredit (gatherGrant task))
             -- a regional borrow whose request ended while this build ran is released now it has drained, or
             -- once its delivery ends
             case (key, delivering) of
@@ -783,7 +825,7 @@ stepGatherTask svc key deliver = do
               (GatherRequest rid, Nothing) → releaseOrphanedSTM svc rid
               (GatherJob _, Nothing) → pure ()
             markFreed svc
-          deliver result `finally` forM_ delivering (\rid → atomically (endDelivery rid))
+          deliver result `finally` (forM_ delivering (\rid → atomically (endDelivery rid)) >> when holdsGrant (atomically (modifySt svc (\s' → s' {stateDeliveryGrants = stateDeliveryGrants s' - 1}) >> modifyTVar' (serviceEditBank svc) (releaseCredit (gatherGrant task)) >> markFreed svc)))
   where
     endDelivery rid = do
       modifySt svc (\s → s {stateDelivering = Set.delete rid (stateDelivering s)})
@@ -799,7 +841,7 @@ stepGatherTask svc key deliver = do
       RegionalRead b → endBuild current b
       ProbeRead {} → current
     ownerAlive st = case key of
-      GatherRequest rid → Map.member rid (stateRequests st)
+      GatherRequest rid → requestReads st rid
       GatherJob jid → any (\j → R.jobId j == jid && R.jobPhase j == R.JobRunningPhase) (R.modelJobs (stateModel st))
 
 -- ---------------------------------------------------------------------------
@@ -807,8 +849,8 @@ stepGatherTask svc key deliver = do
 
 -- | Who may take the session's slot.
 data Contender
-  = -- | A whole-cell removal, or (with the corners it keeps) a narrowing.
-    ContendRemoval !RequestId !ArenaId !TileCoord !(Maybe CornerMask)
+  = -- | An edit: a whole-cell removal, a narrowing or a replacement.
+    ContendRemoval !RequestId !ArenaId !EditTarget
   | ContendGrowth !RequestId !ArenaId !GrowthProposal
   | ContendRelease !RequestId !ArenaId
   | ContendDiscovery !ArenaId
@@ -891,20 +933,24 @@ contenders st = do
       CSurface {} → True
       CRemove {} → True
       CNarrow {} → True
+      CReplace {} → True
+      COvertaken → True
       CKnowledge {} → True
       _ → False
     eligibleRemoval firstPending (rid, req) = case (reqCmd req, reqPhase req, reqArena req >>= \aid → (,) aid <$> Map.lookup aid (stateArenas st)) of
       (cmd, StagedPhase sg, Just (aid, arena))
-        | Just (tile, narrowing) ← editTarget cmd
+        | Just target ← editTarget (arenaPalette arena) cmd
         , Map.lookup aid firstPending `elem` [Nothing, Just rid]
         -- only an edit whose effect is to advance the revision contends for the writer: one the commit will settle stale (its precondition
         -- is past) or unchanged never reaches storage, so no storage failure can reach it
         , stagedEditEffectOf st req sg == Just EditAdvances
         , stagedRevision sg == arenaRevision arena
+        -- nor does one judged at a store version since replaced: it is staged again first
+        , not (storeMoved arena (stagedWork sg))
         , null (conditions (arenaStore arena))
         , not (needsMaintenance aid) → do
             eligible ← endpointEligible (reqEndpoint req)
-            pure [ContendRemoval rid aid tile narrowing | eligible]
+            pure [ContendRemoval rid aid target | eligible]
       -- growth is admissible while paused: it is how a capacity pause is cleared (it changes no content)
       (CGrow _, StagedPhase sg, Just (aid, arena))
         | StagedGrowth proposal ← stagedWork sg
@@ -966,8 +1012,10 @@ grantSlot svc contender = do
     ContendRelease rid aid → live aid $ \arena → do
       writeTVar (serviceState svc) st {stateSlot = Just (SlotTask aid (SlotRelease rid) (SlotGrow Growth.startRelease) Nothing WakeNow False (basisOf arena))}
       pure True
-    ContendRemoval rid aid tile Nothing → live aid $ \arena → txn aid arena (SlotRemoval rid) (removalPlanner (arenaEnv arena) (arenaStore arena) tile)
-    ContendRemoval rid aid tile (Just target) → live aid $ \arena → txn aid arena (SlotRemoval rid) (narrowingPlanner (arenaEnv arena) (arenaStore arena) tile target)
+    ContendRemoval rid aid target → live aid $ \arena → txn aid arena (SlotRemoval rid) $ case target of
+      TargetRemove tile → removalPlanner (arenaEnv arena) (arenaStore arena) tile
+      TargetNarrow tile mask → narrowingPlanner (arenaEnv arena) (arenaStore arena) tile mask
+      TargetReplace entries → replacementPlanner (arenaEnv arena) (arenaStore arena) entries
     ContendDiscovery aid → live aid $ \arena → txn aid arena SlotDiscovery (discoveryPlanner (arenaEnv arena) (arenaStore arena))
     ContendReclaim aid → live aid $ \arena → txn aid arena SlotReclaim (maintenancePlanner (arenaStore arena))
     -- a write probe is a transaction: its worst-case credits are reserved like any other's
@@ -1164,11 +1212,13 @@ backedInvariants st adm compileBank sn =
     <> [ "the owner chose " <> Text.unpack w <> " again with nothing changed"
        | w ← stateIdleRepeats st
        ]
-    <> [ "the edit bank holds " <> show (A.ledgers adm) <> " with no task and no job; the storage service's records need " <> show storageControl <> " of control"
+    <> [ "the edit bank holds " <> show (A.ledgers adm) <> " with no task and no job and " <> show (stateDeliveryGrants st) <> " deliveries holding a read's credit; the storage service's records need " <> show storageControl <> " of control"
        | idle
        , null (snJobs sn)
        , let lg = A.ledgers adm
-       , A.lgCacheBacked lg + A.lgCacheRamOnly lg + A.lgCachePinned lg + A.lgStagingForeground lg + A.lgStagingCamera lg /= 0
+       , A.lgCacheRamOnly lg + A.lgStagingForeground lg + A.lgStagingCamera lg /= 0
+           || A.lgCacheBacked lg /= delivering
+           || A.lgCachePinned lg /= delivering
            || A.lgControlReserved lg /= storageControl
        ]
   where
@@ -1184,8 +1234,8 @@ backedInvariants st adm compileBank sn =
     openHeld = \case
       OpenQueued → 0
       OpenCompiling _ n → n
-      OpenSubmitting _ _ _ _ n _ → n
-      OpenReserving _ _ _ n _ _ → n
+      OpenSubmitting _ _ _ _ _ n _ → n
+      OpenReserving _ _ _ _ n _ _ → n
       OpenPublishable _ _ n _ _ → n
       OpenUnwinding n _ _ → n
     wanted = Map.size (stateArenas st) + length [() | (rid, t) ← Map.toList (stateOpens st), isPublishable (openPhase t), live rid]
@@ -1205,3 +1255,6 @@ backedInvariants st adm compileBank sn =
       fromIntegral (backings + snClosingCharged sn + length (snHeld sn) + length (snOpening sn)) * backingRecordBytes
         + fromIntegral (snEvidence sn) * keptEntryBytes
     idle = Map.null (stateGathers st) && maybe True (const False) (stateSlot st) && Map.null (stateOpens st)
+    -- a read whose runs are being delivered still holds its pin credit, pinned and backed, though its gather is gone: with nothing else, the bank holds
+    -- exactly those
+    delivering = fromIntegral (stateDeliveryGrants st) * A.readerPinnedCacheBytes

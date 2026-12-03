@@ -39,10 +39,11 @@ module Hetoimasia.Terrain.Internal.Discovery.Limits
   , worstEditWrites
   , worstNarrowReads
   , worstNarrowWrites
-  , liveNodeReads
-  , liveEditReads
-  , liveEditWrites
-  , liveEdgeReads
+  , placeCellReads
+  , worstPlaceReads
+  , worstPlaceWrites
+  , certificateScratchBytes
+  , worstPlaceScratch
   , maxRecordBytes
   , headerBytes
   , worstEdgeBytes
@@ -107,26 +108,36 @@ worstNarrowReads = 3 + 3 * findReadsBound
 worstNarrowWrites ∷ Int
 worstNarrowWrites = 3 + 4 + 1
 
--- | The most records resolving the class of one void reads in a history that holds a replacement: the three cuts of a source component's
--- grid and its piece, or a run's member, and the link that says whether the class is a family. A history that holds none reads none of
--- them.
-liveNodeReads ∷ Int
-liveNodeReads = 5
+-- | The most cells a replacement reads: the union of the two clipped 3 × 3 × 3 neighbourhoods of its
+-- entries, two of them 27 cells each. The runs above and below an entry are among them.
+placeCellReads ∷ Int
+placeCellReads = 2 * 27
 
--- | What an edit reads more in a history that holds a replacement: the classes of the runs it joins (at most three), of the cell's
--- own old void and, for a void it makes, whether it joined anything, the piece of cells it splits and the six cuts that say whether
--- a restored source cell is a cell of its component's grid.
-liveEditReads ∷ Int
-liveEditReads = 3 + liveNodeReads + 1 + 6 + findReadsBound
+-- | The most records a replacement of two cells reads: the cell lookups, two root lookups for the
+-- knowledge of the voids it keeps, the four runs that flank the two entries and the eight
+-- run records it confirms before it replaces them. The flanking runs and the confirmed records are
+-- among the cell lookups, so the figure is a ceiling the staging never needs; neither the size of the
+-- arena nor the height of a run enters it.
+worstPlaceReads ∷ Int
+worstPlaceReads = placeCellReads + 2 * findReadsBound + 4 + 8
 
--- | What an edit writes more there: the two pieces of a member record it splits and the class and membership of a void it makes
--- where none was.
-liveEditWrites ∷ Int
-liveEditWrites = 5
+-- | The most records a replacement writes: at most three run records and one obligation for each of two
+-- points. A history of removals and narrowings alone stays within 'worstNarrowWrites', which equals it.
+worstPlaceWrites ∷ Int
+worstPlaceWrites = 2 * (3 + 1)
 
--- | What one inspection reads more there: the classes of the two sides of each connection a face makes (a cell has at most one void).
-liveEdgeReads ∷ Int
-liveEdgeReads = 2 * liveNodeReads
+-- | The accounted scratch of the two floods of a replacement: 54 rows of 64 bytes for packed cell
+-- tags, portal masks and component labels, and 512 bytes for the queue and the per-component marks. The
+-- two floods reuse it.
+certificateScratchBytes ∷ Int
+certificateScratchBytes = placeCellReads * 64 + 512
+
+-- | The most scratch bytes a replacement holds: the cell lookups and the two root lookups it reads at
+-- 'maxRecordBytes' each, its six run records at 200 bytes (one that names a source node) and two
+-- obligations at 104, and the flood.
+-- It is within 'minimumScratchBytes', so the smallest valid configuration holds one.
+worstPlaceScratch ∷ Int
+worstPlaceScratch = (placeCellReads + 2 * findReadsBound) * maxRecordBytes + (6 * 200 + 2 * 104) + certificateScratchBytes
 
 -- | A conservative accounted size of the largest single record entry: the key,
 -- the value and the container overhead.

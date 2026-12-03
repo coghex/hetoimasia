@@ -43,6 +43,7 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Protocol
     Planner
   , removalPlanner
   , narrowingPlanner
+  , replacementPlanner
   , discoveryPlanner
   , maintenancePlanner
   , writeProbePlanner
@@ -75,7 +76,8 @@ import Hetoimasia.Terrain.Discovery (Env)
 import Hetoimasia.Terrain.Shape (CornerMask)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Admission (Failure, classifyPlan)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format (PageError, PageNo, maxLevel, maxTxnPages)
-import Hetoimasia.Terrain.Runtime.Store.Internal.Model (Store, planDiscovery, planMaintenance, planNarrowing, planRemoval, planWriteProbeFor, storeConfig, storeWindow)
+import Hetoimasia.Terrain.Changes (CellReplacement)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Model (Placed (..), Store, planDiscovery, planMaintenance, planNarrowing, planRemoval, planReplacement, planWriteProbeFor, storeConfig, storeWindow)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan (CapacityWhy (..), Plan, PlanRefusal (..), Planned (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.State (cfgTotalPages, maxEditReads, maxEditWrites, maxMemoBytes, maxReaders, maxReclaimPages, worstReplacedPerWrite)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Tree (Facts, Window, memoBaseBytes, reduceWork, windowCheckpoint, windowInsert, windowPageNumbers, windowProbe, windowReadFactCount, windowSize, windowWork)
@@ -92,6 +94,16 @@ removalPlanner env store tile window = planRemoval env store window tile
 -- | The narrowing of one cell to a corner mask, prepared against a discovery environment.
 narrowingPlanner ∷ Env → Store → TileCoord → CornerMask → Planner
 narrowingPlanner env store tile target window = planNarrowing env store window tile target
+
+-- | A replacement of one or two observed cells, prepared against a discovery environment. A caller plans it only for a
+-- request it has judged to advance the revision; should the committed records now answer otherwise (stale, refused by the
+-- detour test, invalid) nothing is planned, and the caller reads and judges again.
+replacementPlanner ∷ Env → Store → [CellReplacement] → Planner
+replacementPlanner env store entries window = case planReplacement env store window entries of
+  PlacedBy planned → planned
+  PlacedMaySeal → NoWork
+  PlacedStale → NoWork
+  PlacedInvalid → NoWork
 
 -- | One discovery batch.
 discoveryPlanner ∷ Env → Store → Planner

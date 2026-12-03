@@ -1,63 +1,130 @@
--- | Replacing cells: the pure model rebuilds the empty space a closure touched from the terrain, keeps the void that was known
--- known on every side, and answers what is known of every cell and which cells are one space as an independent flood does.
+-- | Replacing observed cells in the discovery model: the local detour test, the retained runs, the
+-- identity and knowledge of the voids a replacement keeps or opens, and the replay of a history.
 --
--- The oracle shares nothing with the model's records. It applies the same replacements to the terrain overlay of the
--- replacement contract, reads every cell of a bounded window from it, joins two cells' voids where their exact openings
--- overlap over positive area, and floods cell by cell from the cells that were known before and the open sky. The cells it
--- calls known are the connected spaces a known cell or the sky reaches now, and the spaces it finds are the classes a drained
--- model must hold.
+-- The oracle shares nothing with the model's certificate. It applies the same edits to the tagged
+-- overlay of "Hetoimasia.Terrain.Changes" ('replaceCells', 'removeCell', 'narrowCell'), reads every cell
+-- of an explicit finite window from that value, and floods the voids of the window cell by cell, joining
+-- two where their exact openings overlap over positive area. It decides whether two cells' voids share
+-- positive volume, or whether a cell gains solid, by sampling the surface heights of a 32 x 32 grid of
+-- footprint points, where the model decides them exactly from the heights at the vertices of the eight
+-- sectors of the footprint. Every outcome of the model is compared with it for both orders of a request,
+-- every cell of the window after every operation is compared with the overlay, and a history is replayed
+-- from its records.
 module Test.Terrain.DiscoveryReplacement (spec) where
 
+import Control.Monad (forM_, unless)
+import qualified Data.Map.Lazy as Lazy
 import qualified Data.Map.Strict as Map
+import Data.Maybe (fromMaybe, isJust)
+import Data.Word (Word64)
 import Data.Set (Set)
 import qualified Data.Set as Set
-import Hetoimasia.Terrain.Cell (Cell (..), Column, cellShapeKey, mkColumn)
+import Hetoimasia.Terrain.Cell (Cell (..), Column (..), MaterialId, cellShapeKey)
 import Hetoimasia.Terrain.Changes
-import Hetoimasia.Terrain.Connectivity (Across (..), AcrossKind (..), BoundaryFace (..), CellRange (..))
-import Hetoimasia.Terrain.Coordinate (RegionCoord (..))
-import Data.IORef (newIORef, readIORef, writeIORef)
+import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord (..), axisValue)
 import Hetoimasia.Terrain.Discovery
 import Hetoimasia.Terrain.Geometry (FaceKind (..), surfaceHeight)
-import Hetoimasia.Terrain.Opening (airOpenings, cellComponents, connectCells, keyOpenings, openingArea, portalOpening, portalsOn)
+import Hetoimasia.Terrain.Opening (CellOpenings, airOpenings, cellComponents, connectCells, keyOpenings, openingArea, portalOpening, portalsOn)
 import Hetoimasia.Terrain.Query (cellAt)
-import Test.Terrain.ConnectivityFixtures (compiled, keyAt)
-import Hetoimasia.Terrain.Shape (CornerMask, mkCornerMask)
 import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..))
+import Hetoimasia.Terrain.Shape (CornerMask, ShapeKey, Side (..), allShapeKeys, mkCornerMask)
 import Hetoimasia.Terrain.Source (CellSpec (..), LayerSpec (..), PatchSpec (..), Source, SourceSpec (..))
-import Test.Hspec
-import Test.Terrain.ConnectivityOracle (Cell3, Window (..), inWindow, windowCells)
-import Test.Terrain.DiscoveryHarness (Scene (..), caveRow, countingProvider, groundScene, innerCells, newRig, rigEnv)
+import Test.Hspec hiding (after, before)
+import Test.Terrain.ConnectivityOracle (Cell3, Window (..))
+import Test.Terrain.DiscoveryHarness (Rig (..), Scene (..), groundScene, newRig)
 import Test.Terrain.Model (cellOf, mustSource, mustTile, topEnd)
 
 -- ---------------------------------------------------------------------------
 -- Worlds
 
+-- | A world: the scene, the source and the model's environment.
 data World = World
-  { wScene ∷ Scene
-  , wSource ∷ Source
-  , wEnv ∷ Env
+  { worldScene ∷ Scene
+  , worldSource ∷ Source
+  , worldEnv ∷ Env
   }
 
 worldOf ∷ Scene → World
 worldOf scene = World scene (mustSource (sceneSpec scene)) (rigEnv (newRig defaultDiscoveryLimits scene))
 
--- | Stone below level 4 over 9 x 5 columns from level -2 to level 6, with the given patches.
-world ∷ [PatchSpec] → World
-world patches = worldOf (groundScene "exchange" 4 (0, 9) (0, 5) 6 patches)
+mask ∷ Int → CornerMask
+mask = either (error . show) id . mkCornerMask
 
--- | A world whose source is the given one and whose window the oracle never reads.
-bareWorld ∷ SourceSpec → World
-bareWorld spec' = worldOf (Scene "bare" spec' (Window (0, 5) (0, 5) (-2, 7)) (Just 4))
+corner ∷ String → Int → Cell
+corner material m = CornerSolid (cellMaterial material) (mask m)
 
-stone, slab ∷ Cell
-stone = cellOf "stone" 0
-slab = cellOf "slab" 0
+side ∷ String → Int → Cell
+side = cellOf
 
-air ∷ Cell
-air = Air
+-- | The identifier the source gives a material.
+cellMaterial ∷ String → MaterialId
+cellMaterial name = case cellOf name 0 of
+  Solid m _ → m
+  _ → error "material"
 
 fresh ∷ Retained
 fresh = newRetained (ArenaId 1)
+
+-- | Stone below level 4 and open sky above it, over a window of x 12 to 19, which holds the boundary
+-- between the regions of x 15 and x 16.
+yard ∷ World
+yard = worldOf (groundScene "yard" 4 (12, 20) (0, 6) 3 [])
+
+-- | Two rooms of one level at level 2, x 1 to 4 and x 6 to 9, over y 1 to 13 and joined through the wall at
+-- x 5 by the doorways given by their y. Everything else is stone, up to the top of the world.
+rooms ∷ [Integer] → World
+rooms doors = worldOf (Scene "rooms" built (Window (0, 11) (0, 15) (0, 5)) Nothing)
+  where
+    built =
+      SourceSpec
+        ["stone", "slab"]
+        [LayerSpec Nothing Nothing "stone" 0]
+        ([PatchSpec x y 2 3 SpecAir | x ← [1 .. 4] <> [6 .. 9], y ← [1 .. 13]] <> [PatchSpec 5 y 2 3 SpecAir | y ← doors])
+
+-- | Stone below level 4 with open sky above, a column of air at (4, 3), and at (3, 3): a ramp at level 0, air at level 1,
+-- stone at level 2 and a ramp at level 3, all of one known source space through the column beside it.
+ramps ∷ World
+ramps = worldOf (Scene "ramps" built (Window (1, 7) (1, 6) (-1, 7)) (Just 4))
+  where
+    built =
+      SourceSpec
+        ["stone", "slab"]
+        [LayerSpec Nothing (Just 4) "stone" 0]
+        [PatchSpec 4 3 0 4 SpecAir, PatchSpec 3 3 0 1 (SpecSolid "stone" 1), PatchSpec 3 3 1 2 SpecAir, PatchSpec 3 3 3 4 (SpecSolid "stone" 1)]
+
+-- | The cell a scene's pairs are taken around: the pile and the doorways.
+focusOf ∷ World → Cell3
+focusOf w = case sceneName (worldScene w) of
+  "yard" → (15, 2, 3)
+  _ → (5, 3, 2)
+
+-- | A corridor of three cells along x at level 2, y 3 (x 4 to 6), with a way round it that holds a contact of no area: a cell at
+-- (5, 4) that touches the cell (4, 3) only along a vertical edge and joins the cell (6, 4), which joins the corridor's last cell.
+edgeBypass ∷ World
+edgeBypass = worldOf (Scene "edge" built (Window (2, 9) (1, 7) (0, 5)) Nothing)
+  where
+    built =
+      SourceSpec
+        ["stone", "slab"]
+        [LayerSpec Nothing Nothing "stone" 0]
+        [PatchSpec x y 2 3 SpecAir | (x, y) ← [(4, 3), (5, 3), (6, 3), (5, 4), (6, 4)]]
+
+-- | Stone to the top of the world, with the top two levels open at the given columns, and a passage at
+-- the lower of them joining the columns, so that the passage's neighbourhood holds the top level of every
+-- column beside it.
+topShafts ∷ [Integer] → World
+topShafts columns = worldOf (Scene "top" built (Window (1, 8) (2, 5) (-1, 4)) Nothing)
+  where
+    built =
+      SourceSpec
+        ["stone", "slab"]
+        [LayerSpec Nothing Nothing "stone" 0]
+        ( [PatchSpec x 3 (topEnd - 2) topEnd SpecAir | x ← columns]
+            <> [PatchSpec x 3 (topEnd - 2) (topEnd - 1) SpecAir | x ← [minimum columns .. maximum columns], x `notElem` columns]
+        )
+
+-- ---------------------------------------------------------------------------
+-- Driving the model
 
 allowance ∷ Env → Allowance
 allowance = allowanceOf . envLimits
@@ -65,56 +132,48 @@ allowance = allowanceOf . envLimits
 applied ∷ Candidate → Retained → Retained
 applied candidate = either (error . show) id . applyCandidate candidate
 
--- ---------------------------------------------------------------------------
--- Driving the model
+entry ∷ World → Cell3 → Cell → CellReplacement
+entry w (x, y, z) final = CellReplacement tile (cellAt (worldSource w) emptyChanges tile) final
+  where
+    tile = mustTile x y z
 
-exchangeOn ∷ World → Retained → [(Cell3, Cell)] → Either Refusal ExchangeOutcome
-exchangeOn w ret entries =
-  stageReplacement (wEnv w) (retainedHeader ret) (retainedProvider ret) (allowance (wEnv w)) [(mustTile x y z, c) | ((x, y, z), c) ← entries]
+-- | An entry observing the cell the model resolves at the tile.
+entryFrom ∷ World → Retained → Cell3 → Cell → CellReplacement
+entryFrom w ret (x, y, z) final = CellReplacement tile (either (error . show) id (observedValue (queryResolvedCell (worldEnv w) (retainedProvider ret) tile))) final
+  where
+    tile = mustTile x y z
 
--- | Exchange cells and apply the staged candidate.
-exchange ∷ World → Retained → [(Cell3, Cell)] → (Retained, Candidate)
-exchange w ret entries = case exchangeOn w ret entries of
-  Right (ExchangeStaged candidate) → (applied candidate ret, candidate)
-  other → error ("exchange " <> show (map fst entries) <> ": " <> show other)
+-- | An entry observing what the oracle's value holds at the tile now.
+entryNow ∷ World → Changes → Cell3 → Cell → CellReplacement
+entryNow w changes (x, y, z) final = CellReplacement tile (cellAt (worldSource w) changes tile) final
+  where
+    tile = mustTile x y z
 
-exchanged ∷ World → Retained → [(Cell3, Cell)] → Retained
-exchanged w ret = fst . exchange w ret
+stage ∷ World → Retained → [CellReplacement] → Either Refusal PlaceOutcome
+stage w ret = stageReplacement (worldEnv w) (retainedHeader ret) (retainedProvider ret) (allowance (worldEnv w))
 
--- | Remove a whole cell and apply the staged candidate.
-removeAt ∷ World → Retained → Cell3 → Retained
-removeAt w ret (x, y, z) = case stageRemoval (wEnv w) (retainedHeader ret) (retainedProvider ret) (allowance (wEnv w)) (mustTile x y z) of
-  Right (Staged candidate) → applied candidate ret
-  other → error ("remove " <> show (x, y, z) <> ": " <> show other)
+staged ∷ World → Retained → [CellReplacement] → Candidate
+staged w ret entries = case stage w ret entries of
+  Right (PlaceStaged c) → c
+  other → error ("not staged: " <> show other)
+
+place ∷ World → Retained → [CellReplacement] → Retained
+place w ret entries = applied (staged w ret entries) ret
 
 -- | One discovery batch, or 'Nothing' when no obligation is unfinished.
-batch ∷ World → Retained → Maybe Retained
-batch w ret = case stepDiscovery (wEnv w) (retainedHeader ret) (retainedProvider ret) (allowance (wEnv w)) of
+batch ∷ Env → Retained → Maybe Retained
+batch env ret = case stepDiscovery env (retainedHeader ret) (retainedProvider ret) (allowance env) of
   Right (Progress candidate _) → Just (applied candidate ret)
   Right Idle → Nothing
   other → error ("step: " <> show other)
 
-drain ∷ World → Retained → Retained
-drain w ret = maybe ret (drain w) (batch w ret)
+drain ∷ Env → Retained → Retained
+drain env ret = maybe ret (drain env) (batch env ret)
 
-knowledgeAt ∷ World → Retained → Cell3 → CellKnowledge
-knowledgeAt w ret (x, y, z) = case observedValue (queryCell (wEnv w) (retainedProvider ret) (mustTile x y z)) of
-  Right k → k
-  Left e → error (show e)
-
-voidAt ∷ World → Retained → Cell3 → VoidKnowledge
-voidAt w ret = cellVoid . knowledgeAt w ret
-
-solidAt ∷ World → Retained → Cell3 → SolidKnowledge
-solidAt w ret = cellSolid . knowledgeAt w ret
-
-contentAt ∷ World → Retained → Cell3 → Cell
-contentAt w ret (x, y, z) = case observedValue (queryContent (wEnv w) (retainedProvider ret) (mustTile x y z)) of
-  Right c → c
-  Left e → error (show e)
-
-authorityOf ∷ Retained → Authority
-authorityOf = hAuthority . retainedHeader
+removeAt ∷ World → Retained → Cell3 → Retained
+removeAt w ret (x, y, z) = case stageRemoval (worldEnv w) (retainedHeader ret) (retainedProvider ret) (allowance (worldEnv w)) (mustTile x y z) of
+  Right (Staged c) → applied c ret
+  other → error ("remove: " <> show other)
 
 -- ---------------------------------------------------------------------------
 -- The oracle
@@ -122,573 +181,359 @@ authorityOf = hAuthority . retainedHeader
 limitless ∷ ChangeLimits
 limitless = ChangeLimits 1000000
 
--- | What the oracle holds: the overlay after the edits, and the void cells known after them.
-data Hist = Hist
-  { histChanges ∷ Changes
-  , histKnown ∷ Set Cell3
-  }
-
--- | The cells whose void is known: those in a connected space that holds a previously known cell that still
--- has a void, or that the open sky reaches.
-knownFlood ∷ World → Changes → Set Cell3 → Set Cell3
-knownFlood w changes previous = go Set.empty seeds
-  where
-    scene = wScene w
-    window = sceneWindow scene
-    source = wSource w
-    cellOf' (x, y, z) = cellAt source changes (mustTile x y z)
-    openingsAt c = maybe airOpenings keyOpenings (cellShapeKey (cellOf' c))
-    hasVoid c = not (null (cellComponents (openingsAt c)))
-    -- two cells of air are open over the whole of every face between them; any other pair is decided by the exact openings
-    joined a@(ax, ay, az) b@(bx, by, bz)
-      | cellOf' a == Air && cellOf' b == Air = True
-      | otherwise = not (null (connectCells (mustTile ax ay az) (openingsAt a) (mustTile bx by bz) (openingsAt b)))
-    topOpen c = any ((> 0) . openingArea . portalOpening) (portalsOn TopFace (openingsAt c))
-    seeds = [c | c@(_, _, z) ← windowCells window, hasVoid c, Set.member c previous || maybe False (z >=) (sceneSky scene) || (z == topEnd - 1 && topOpen c)]
-    neighbours (x, y, z) = [n | n ← [(x + 1, y, z), (x - 1, y, z), (x, y + 1, z), (x, y - 1, z), (x, y, z + 1), (x, y, z - 1)], inWindow window n, hasVoid n]
-    go seen [] = seen
-    go seen (c : rest)
-      | Set.member c seen = go seen rest
-      | otherwise = go (Set.insert c seen) ([n | n ← neighbours c, joined c n] <> rest)
-
--- | The previously known void cells whose void survives an edit: a cell that kept its content, or whose new void shares volume
--- with the old (some point of the top face is open in both). A cell whose void was filled or replaced by one that shares none is
--- not a known cell any more.
-survivors ∷ World → Changes → Changes → Set Cell3 → Set Cell3
-survivors w oldChanges newChanges = Set.filter keep
-  where
-    source = wSource w
-    keep (x, y, z) =
-      let tile = mustTile x y z
-          old = cellAt source oldChanges tile
-          new = cellAt source newChanges tile
-       in old == new || topOverlap old new
-    -- the surfaces are piecewise planar with every fold on a half or a diagonal of the footprint, so each of the sixteen triangles the
-    -- diagonals of its four quarters cut has one plane: the voids share volume iff at the centroid of some triangle both are open
-    topOverlap a b = any (\(x, y) → open' a x y && open' b x y) centroids
-    open' cell x y = case surfaceHeight (cellShapeKey cell) x y of
-      Right Nothing → True
-      Right (Just h) → h < 1
-      Left _ → False
-    centroids =
-      [ ((cx + ax + bx) / 3, (cy + ay + by) / 3)
-      | i ← [0, 1 ∷ Integer]
-      , j ← [0, 1 ∷ Integer]
-      , let x0 = fromIntegral i / 2
-            y0 = fromIntegral j / 2
-            cx = x0 + 1 / 4
-            cy = y0 + 1 / 4
-            corners = [(x0, y0), (x0 + 1 / 2, y0), (x0 + 1 / 2, y0 + 1 / 2), (x0, y0 + 1 / 2)]
-      , ((ax, ay), (bx, by)) ← zip corners (drop 1 corners <> take 1 corners)
-      ]
-
-start ∷ World → Hist
-start w = Hist emptyChanges (knownFlood w emptyChanges Set.empty)
-
--- | The oracle's step for an exchange: the overlay's own conditional exchange, then the flood.
-histExchange ∷ World → Hist → [(Cell3, Cell)] → Hist
-histExchange w (Hist changes known) entries = Hist changes' (knownFlood w changes' (survivors w changes changes' known))
-  where
-    source = wSource w
-    changes' = replaceResult (either (error . show) id (replaceCells limitless source [CellReplacement tile (cellAt source changes tile) final | ((x, y, z), final) ← entries, let tile = mustTile x y z] changes))
-
-histRemove ∷ World → Hist → Cell3 → Hist
-histRemove w (Hist changes known) (x, y, z) = Hist changes' (knownFlood w changes' (survivors w changes changes' known))
-  where
-    changes' = either (error . show) removeResult (removeCell limitless (wSource w) (mustTile x y z) changes)
-
--- | The connected spaces of the oracle's terrain over the whole window, by the flood alone: each void cell with the space it is in.
-spacesOf ∷ World → Changes → Map.Map Cell3 Int
-spacesOf w changes = go Map.empty 0 cells
-  where
-    scene = wScene w
-    window = sceneWindow scene
-    source = wSource w
-    cells = windowCells window
-    cellOf' (x, y, z) = cellAt source changes (mustTile x y z)
-    openingsAt c = maybe airOpenings keyOpenings (cellShapeKey (cellOf' c))
-    hasVoid c = not (null (cellComponents (openingsAt c)))
-    joined a@(ax, ay, az) b@(bx, by, bz)
-      | cellOf' a == Air && cellOf' b == Air = True
-      | otherwise = not (null (connectCells (mustTile ax ay az) (openingsAt a) (mustTile bx by bz) (openingsAt b)))
-    neighbours (x, y, z) = [n | n ← [(x + 1, y, z), (x - 1, y, z), (x, y + 1, z), (x, y - 1, z), (x, y, z + 1), (x, y, z - 1)], inWindow window n, hasVoid n]
-    go seen _ [] = seen
-    go seen k (c : rest)
-      | not (hasVoid c) || Map.member c seen = go seen k rest
-      | otherwise = go (flood seen k [c]) (k + 1) rest
-    flood seen _ [] = seen
-    flood seen k (c : rest)
-      | Map.member c seen = flood seen k rest
-      | otherwise = flood (Map.insert c k seen) k ([n | n ← neighbours c, joined c n] <> rest)
-
--- | The cells whose model class and flood space disagree: the cells are grouped by both and the groupings compared.
-spaceMismatches ∷ World → Retained → Hist → [String]
-spaceMismatches w ret hist =
-  [ "classes differ: " <> show (take 4 clash)
-  | let grouped = [(c, classOf w ret c, spaces Map.! c) | c ← cells]
-        firstOfSpace = Map.fromListWith (\_ old → old) [(x, (c, a)) | (c, a, x) ← reverse grouped]
-        firstOfClass = Map.fromListWith (\_ old → old) [(a, (c, x)) | (c, a, x) ← reverse grouped]
-        clash =
-          [ (c, "model", a, "space", x, "space-mates are in", fst (firstOfSpace Map.! x), show (snd (firstOfSpace Map.! x)))
-          | (c, a, x) ← grouped
-          , snd (firstOfSpace Map.! x) /= a
-          ]
-            <> [ (c, "model", a, "space", x, "class-mates are in", fst (firstOfClass Map.! a), show (snd (firstOfClass Map.! a)))
-               | (c, a, x) ← grouped
-               , snd (firstOfClass Map.! a) /= x
-               ]
-  , not (null clash)
-  ]
-  where
-    spaces = spacesOf w (histChanges hist)
-    cells = [c | c ← Map.keys spaces, c `elem` innerCells (wScene w)]
-
--- | The root node of the class of the void of a cell.
-classOf ∷ World → Retained → Cell3 → Maybe Node
-classOf w ret (x, y, z) = case observedValue (queryClass (wEnv w) (retainedProvider ret) (mustTile x y z) 0) of
-  Right n → n
+-- | The overlay after a replacement, by the overlay's own operation.
+oracleApply ∷ World → Changes → [CellReplacement] → Changes
+oracleApply w changes entries = case replaceCells limitless (worldSource w) entries changes of
+  Right o → replaceResult o
   Left e → error (show e)
 
--- | The unfinished obligations the header counts are the obligation records that are not consumed markers.
-pendingMismatches ∷ Retained → [String]
-pendingMismatches ret =
-  [ "pending " <> show (pendingObligations (retainedHeader ret)) <> ", records say " <> show unfinished
-  | let unfinished = fromIntegral (length [() | (KeyTodo _, RecTodo (Todo _ d)) ← retainedRecords ret, d /= 0])
-  , unfinished /= pendingObligations (retainedHeader ret)
-  ]
+-- | The cells of the window the oracle floods, and what each holds.
+type Grid = Cell3 → Cell
 
--- | The whole-component readers against the flood: a source component's survivors are the cells of its void that the terrain still
--- holds over positive volume (the cells it kept and the cells whose new void shares volume with the old); it is known exactly when it
--- has a survivor and every survivor is, and its parts name the class of every survivor, whatever else the final terrain holds there.
-readerMismatches ∷ World → Retained → Hist → [String]
-readerMismatches w ret hist =
-  concat
-    [ [show key <> ": queryComponentKnown " <> show got <> ", flood " <> show want | got /= Right want]
-        <> [show key <> ": parts " <> show gotParts <> " lack the classes of the survivors " <> show wantParts | not (all (\p → p `elem` either (const []) id gotParts) wantParts)]
-    | (key, cs) ← Map.toList byKey
-    , let survivorCells = [c | c ← cs, survives c]
-          want = not (null survivorCells) && all (`Set.member` histKnown hist) survivorCells
-          got = observedValue (queryComponentKnown (wEnv w) (retainedProvider ret) key)
-          wantParts = Set.toList (Set.fromList [n | c ← survivorCells, Just n ← [classOf w ret c]])
-          gotParts = observedValue (queryComponentParts (wEnv w) (retainedProvider ret) key)
-    ]
+cellsAround ∷ [Cell3] → [Cell3]
+cellsAround centres = Set.toList (Set.fromList [(x + dx, y + dy, z + dz) | (x, y, z) ← centres, dx ← [-1, 0, 1], dy ← [-1, 0, 1], dz ← [-1, 0, 1], z + dz <= topEnd - 1])
+
+-- | The height of the surface of a cell at a footprint point; air has none.
+heightOf ∷ Cell → (Rational, Rational) → Rational
+heightOf cell (x, y) = case surfaceHeight (cellShapeKey cell) x y of
+  Right (Just h) → h
+  _ → 0
+
+samples ∷ [(Rational, Rational)]
+samples = [((fromIntegral a + 0.5) / 32, (fromIntegral b + 0.5) / 32) | a ← [0 .. 31 ∷ Int], b ← [0 .. 31 ∷ Int]]
+
+-- | The surface heights of every shape key at the 'samples', found once.
+sampledHeights ∷ Lazy.Map (Maybe ShapeKey) [Rational]
+sampledHeights = Lazy.fromList [(key, [heightOf' key p | p ← samples]) | key ← Nothing : map Just allShapeKeys]
   where
-    source = wSource w
-    spec' = sceneSpec (wScene w)
-    window = sceneWindow (wScene w)
-    survives c = not (Set.null (survivors w emptyChanges (histChanges hist) (Set.singleton c))) && hasVoid (cellAt source (histChanges hist) (tileOf c))
-    tileOf (x, y, z) = mustTile x y z
-    hasVoid cell = cell == Air || not (null (cellComponents (maybe airOpenings keyOpenings (cellShapeKey cell))))
-    byKey =
-      Map.fromListWith (<>)
-        [ (key, [c])
-        | c ← windowCells window
-        , hasVoid (cellAt source emptyChanges (tileOf c))
-        , Just key ← [keyAt (compiled spec') c]
+    heightOf' key (x, y) = case surfaceHeight key x y of
+      Right (Just h) → h
+      _ → 0
+
+-- | The heights of a cell at the 'samples'.
+heightsOf ∷ Cell → [Rational]
+heightsOf cell = sampledHeights Lazy.! cellShapeKey cell
+
+-- | Whether the solid of the second cell rises above the surface of the first over some sampled point.
+oracleSolidAdded ∷ Cell → Cell → Bool
+oracleSolidAdded old final = or (zipWith (>) (heightsOf final) (heightsOf old))
+
+-- | Whether the voids of two cells share a sampled point.
+oracleVoidsShare ∷ Cell → Cell → Bool
+oracleVoidsShare a b = or (zipWith (\ha hb → ha < 1 && hb < 1) (heightsOf a) (heightsOf b))
+
+openingsOf ∷ Cell → CellOpenings
+openingsOf = maybe airOpenings keyOpenings . cellShapeKey
+
+-- | The connected voids of a grid over a window of cells: the component of every cell with a void, and the
+-- components that reach the sky (the top cell of the world, open above).
+oracleFlood ∷ [Cell3] → Grid → (Map.Map Cell3 Int, Set Int)
+oracleFlood window grid = (labels, sky)
+  where
+    inWindow = Set.fromList window
+    hasVoid c = not (null (cellComponents (openingsOf (grid c))))
+    voids = filter hasVoid window
+    joined a@(ax, ay, az) b@(bx, by, bz) = not (null (connectCells (mustTile ax ay az) (openingsOf (grid a)) (mustTile bx by bz) (openingsOf (grid b))))
+    near (x, y, z) = [n | n ← [(x + 1, y, z), (x - 1, y, z), (x, y + 1, z), (x, y - 1, z), (x, y, z + 1), (x, y, z - 1)], Set.member n inWindow, hasVoid n]
+    labels = foldl label Map.empty voids
+    label acc c
+      | Map.member c acc = acc
+      | otherwise = grow (Map.size (Map.fromList [(l, ()) | l ← Map.elems acc])) [c] acc
+    grow _ [] acc = acc
+    grow n (c : rest) acc
+      | Map.member c acc = grow n rest acc
+      | otherwise = grow n ([m | m ← near c, joined c m] <> rest) (Map.insert c n acc)
+    sky =
+      Set.fromList
+        [ l
+        | c@(_, _, z) ← voids
+        , z == topEnd - 1
+        , any ((> 0) . openingArea . portalOpening) (portalsOn TopFace (openingsOf (grid c)))
+        , Just l ← [Map.lookup c labels]
         ]
 
--- | Every inner cell whose content or void knowledge differs from the oracle's.
-mismatches ∷ World → Retained → Hist → [String]
-mismatches w ret hist =
-  concat
-    [ [show c <> ": content " <> show got <> ", oracle " <> show want | got /= want]
-        <> [show c <> ": void " <> show (voidAt w ret c) <> ", oracle known " <> show (Set.member c known) | (voidAt w ret c == VoidKnown) /= Set.member c known]
-    | c@(x, y, z) ← innerCells (wScene w)
-    , let got = contentAt w ret c
-          want = cellAt (wSource w) (histChanges hist) (mustTile x y z)
-          known = histKnown hist
-    ]
-    <> (if pendingObligations (retainedHeader ret) == 0 then spaceMismatches w ret hist <> readerMismatches w ret hist else [])
-    <> pendingMismatches ret
-
-histNarrow ∷ World → Hist → Cell3 → CornerMask → Maybe Hist
-histNarrow w (Hist changes known) (x, y, z) mask = case narrowCell limitless (wSource w) tile current mask changes of
-  Right changes' → Just (Hist changes' (knownFlood w changes' (survivors w changes changes' known)))
-  Left _ → Nothing
+-- | Whether the local detour test fails for a request over a value, by the rule of the design: the old and
+-- the final voids of the window, each old component whose positive volume survives lies in one final
+-- component, which reaches the sky when the old one did.
+oracleMaySeal ∷ World → Changes → [CellReplacement] → Bool
+oracleMaySeal w changes entries
+  | null changing || not (any adds changing) = False
+  | otherwise = not (all sound (Map.toList kept))
   where
-    tile = mustTile x y z
-    current = cellAt (wSource w) changes tile
-
--- | The scripted history: each step an exchange, a removal or a narrowing, applied to the model and the oracle together, the
--- model drained after every step.
-data Step' = Swap [(Cell3, Cell)] | Remove Cell3 | Narrow Cell3 CornerMask
-  deriving stock (Eq, Show)
-
--- | The invariant of every operation: the records it published replay to the same state, before the work it queued is drained and after.
-replayed ∷ String → Retained → Retained
-replayed what ret = case retainedFromRecords (retainedHeader ret) (retainedRecords ret) of
-  Left e → error (what <> ": the published records do not replay: " <> show e <> "\n" <> unlines (map show (retainedRecords ret)))
-  Right again
-    | retainedRecords again == retainedRecords ret → ret
-    | otherwise → error (what <> ": replay differs")
-
-play ∷ World → [Step'] → (Retained, Hist)
-play = playWith True
-
--- | The same history with the work every step queued left pending, as a caller that does not drain between operations leaves it.
-playUndrained ∷ World → [Step'] → (Retained, Hist)
-playUndrained = playWith False
-
-playWith ∷ Bool → World → [Step'] → (Retained, Hist)
-playWith draining w steps0 = go [] (fresh, start w) steps0
-  where
-    settle r = if draining then drain w r else r
-    go _ acc [] = acc
-    go done acc (st : rest) = let (r, h) = step done acc st in go (done <> [st]) (replayed (show (done <> [st])) r, h) rest
-    -- whether the step changes anything is decided by the oracle's own overlay, then the model must agree
-    step done (ret, hist) (Swap entries) =
-      let hist' = histExchange w hist entries
-          changes = histChanges hist' /= histChanges hist
-       in case exchangeOn w ret entries of
-            Right (ExchangeStaged c) | changes → (settle (replayed ("after " <> show done <> " staged " <> show entries) (applied c ret)), hist')
-            Right ExchangeUnchanged | not changes → (ret, hist)
-            other → error ("exchange " <> show (map fst entries) <> ": " <> show other <> " (oracle changes: " <> show changes <> ")")
-    step done (ret, hist) (Remove cell@(x, y, z)) =
-      let hist' = histRemove w hist cell
-          changes = histChanges hist' /= histChanges hist
-       in case stageRemoval (wEnv w) (retainedHeader ret) (retainedProvider ret) (allowance (wEnv w)) (mustTile x y z) of
-            Right (Staged c) | changes → (settle (replayed ("after " <> show done <> " staged " <> show cell) (applied c ret)), hist')
-            Right NoChange | not changes → (ret, hist)
-            other → error ("remove " <> show cell <> ": " <> show other <> " (oracle changes: " <> show changes <> ")")
-    step done (ret, hist) (Narrow cell@(x, y, z) mask) = case (stageNarrowing (wEnv w) (retainedHeader ret) (retainedProvider ret) (allowance (wEnv w)) (mustTile x y z) mask, histNarrow w hist cell mask) of
-      (Right (NarrowStaged c), Just hist') → (settle (replayed ("after " <> show done <> " staged " <> show cell) (applied c ret)), hist')
-      (Right NarrowRefused, Nothing) → (ret, hist)
-      (other, _) → error ("narrow " <> show cell <> ": " <> show other)
+    source = worldSource w
+    tileOf e = let TileCoord x y z = replaceTile e in (toInteger (axisValue x), toInteger (axisValue y), toInteger (axisValue z))
+    now c = let (x, y, z) = c in cellAt source changes (mustTile x y z)
+    changing = [e | e ← entries, replaceFinal e /= replaceObserved e]
+    adds e = oracleSolidAdded (replaceObserved e) (replaceFinal e)
+    byCell = Map.fromList [(tileOf e, replaceFinal e) | e ← changing]
+    window = cellsAround (map tileOf entries)
+    oldFlood = oracleFlood window now
+    final c = fromMaybe (now c) (Map.lookup c byCell)
+    newFlood = oracleFlood window final
+    kept =
+      Map.fromListWith
+        Set.union
+        [ (o, Set.singleton f)
+        | c ← window
+        , Just o ← [Map.lookup c (fst oldFlood)]
+        , Just f ← [Map.lookup c (fst newFlood)]
+        , Map.notMember c byCell || oracleVoidsShare (now c) (final c)
+        ]
+    sound (o, fs) = Set.size fs <= 1 && (not (Set.member o (snd oldFlood)) || all (`Set.member` snd newFlood) (Set.toList fs))
 
 -- ---------------------------------------------------------------------------
--- Worlds of the examples
+-- The certificate
 
--- | A sealed row of air from x = 1 to 7 at y = 2, level 0, that the open sky reaches through a shaft above its
--- first cell: every cell of it is known from the start.
-openRow ∷ World
-openRow = world (caveRow 2 0 1 7 <> [PatchSpec 1 2 1 4 shaft])
+classify ∷ Either Refusal PlaceOutcome → String
+classify r = case r of
+  Right PlaceInvalid → "invalid"
+  Right PlaceStale → "stale"
+  Right PlaceUnchanged → "unchanged"
+  Right MaySeal → "may-seal"
+  Right (PlaceStaged _) → "staged"
+  Right (PlaceSuspended _) → "suspended"
+  Left e → "refused " <> show e
 
--- | The same row with the passage at x = 4 left stone: a known chamber to the west and a sealed one to the east.
-gapRow ∷ World
-gapRow = world (caveRow 2 0 1 3 <> caveRow 2 0 5 7 <> [PatchSpec 1 2 1 4 shaft])
+stoneFull, slabFull ∷ Cell
+stoneFull = side "stone" 0
+slabFull = side "slab" 0
 
--- | A sealed row from x = 1 to 7 and, beside its first cell, a shaft from the sky that stops one cell short of it.
-sealedRow ∷ World
-sealedRow = world (caveRow 2 0 1 7 <> [PatchSpec 1 3 1 4 shaft])
+-- | The final cells the requests of the matrix give a cell.
+finals ∷ [Cell]
+finals = [Air, stoneFull, slabFull, side "stone" 1, side "stone" 5, side "stone" 15, corner "stone" 7, corner "stone" 13, corner "stone" 1, corner "stone" 5, corner "stone" 14]
 
--- | Solid rock with a shaft that the open sky reaches, ending above (5, 1, 2).
-rock ∷ World
-rock = world [PatchSpec 5 1 3 4 shaft]
+orders ∷ [a] → [[a]]
+orders [a, b] = [[a, b], [b, a]]
+orders xs = [xs]
 
-shaft ∷ CellSpec
-shaft = SpecAir
-
--- ---------------------------------------------------------------------------
--- The examples
+-- | The one outcome a request has, by the oracle: unchanged when every final cell equals its observed cell, else
+-- refused for a detour or staged. The model must give exactly it in both orders.
+agrees ∷ World → Changes → Retained → [CellReplacement] → Expectation
+agrees w changes ret entries = do
+  let expected
+        | all (\e → replaceFinal e == replaceObserved e) entries = "unchanged"
+        | oracleMaySeal w changes entries = "may-seal"
+        | otherwise = "staged"
+      outcomes = [classify (stage w ret order) | order ← orders entries]
+  unless (all (== expected) outcomes) $
+    expectationFailure (show [(replaceTile e, replaceFinal e) | e ← entries] <> ": the oracle says " <> expected <> ", the model " <> show outcomes)
 
 spec ∷ Spec
-spec = describe "Replacing cells" $ do
-  closureSpec
-  severedSpec
-  splitSpec
-  editedSpec
-  pairSpec
-  boundarySpec
-  exposureSpec
-  revisionSpec
-  boundedSpec
-  regionSpec
-  renewalSpec
-  replaySpec
-  stepsSpec
-  reviewSpec
-  historySpec
+spec = describe "Terrain, Discovery of replaced cells" $ do
+  certificateSpecs
+  historySpecs
+  identitySpecs
+  volumeSpecs
+  ceilingSpecs
+  integritySpecs
 
-closureSpec ∷ Spec
-closureSpec = describe "a closed passage between known chambers" $ do
-  let w = openRow
-      (closed, candidate) = exchange w fresh [((4, 2, 0), stone)]
-      hist = histExchange w (start w) [((4, 2, 0), stone)]
-  it "keeps both chambers known and agrees with the oracle at once: the rebuild completes discovery where it was made" $ do
-    mismatches w closed hist `shouldBe` []
-    [voidAt w closed c | c ← [(2, 2, 0), (3, 2, 0), (5, 2, 0), (6, 2, 0)]] `shouldBe` replicate 4 VoidKnown
-    voidAt w closed (4, 2, 0) `shouldBe` NoVoidHere
-    pendingObligations (retainedHeader closed) `shouldBe` 0
-  it "makes the two chambers two classes" $ do
-    classOf w closed (3, 2, 0) `shouldNotBe` classOf w closed (5, 2, 0)
-  it "advances content once and neither knowledge nor anything else a closure does not change" $ do
-    (candidateTerrain candidate, candidateKnowledge candidate) `shouldBe` (True, False)
-    authContent (authorityOf closed) `shouldBe` Revision 1
-  it "reopens the passage: the restored cell is known space again and the chambers are one class" $ do
-    let (reopened, again) = exchange w closed [((4, 2, 0), air)]
-    candidateTerrain again `shouldBe` True
-    mismatches w reopened (histExchange w hist [((4, 2, 0), air)]) `shouldBe` []
-    voidAt w reopened (4, 2, 0) `shouldBe` VoidKnown
-    classOf w reopened (3, 2, 0) `shouldBe` classOf w reopened (5, 2, 0)
+certificateSpecs ∷ Spec
+certificateSpecs = describe "the local detour test" $ do
+  it "lets an open flat yard take a pile that reaches one full cell, across a region boundary, in either order" $ do
+    let w = yard
+        source = entry w (15, 2, 3) (corner "stone" 7)
+        pile = entry w (16, 2, 4) stoneFull
+    forM_ (orders [source, pile]) $ \request → do
+      c <- case stage w fresh request of
+        Right (PlaceStaged c) → pure c
+        other → expectationFailure (show other) >> error "stop"
+      let report = candidateReport c
+      reportReads report `shouldSatisfy` (<= worstPlaceReads)
+      reportWrites report `shouldSatisfy` (<= worstPlaceWrites)
+    agrees w emptyChanges fresh [source, pile]
+  it "refuses the same exchange at the sole doorway and leaves the base as it was" $ do
+    let w = rooms [3]
+        source = entry w (2, 6, 1) (corner "stone" 7)
+        door = entry w (5, 3, 2) stoneFull
+    forM_ (orders [source, door]) $ \request → classify (stage w fresh request) `shouldBe` "may-seal"
+    agrees w emptyChanges fresh [source, door]
+  it "passes a source edit that only adds void whatever stands beside it" $ do
+    let w = rooms [3]
+        removal = entry w (5, 1, 2) Air
+    classify (stage w fresh [removal]) `shouldBe` "staged"
+  it "passes a doorway closed beside another and refuses both closed together, in either order" $ do
+    let w = rooms [3, 4]
+        near = entry w (5, 3, 2) stoneFull
+        next = entry w (5, 4, 2) stoneFull
+    classify (stage w fresh [near]) `shouldBe` "staged"
+    classify (stage w fresh [next]) `shouldBe` "staged"
+    forM_ (orders [near, next]) $ \request → classify (stage w fresh request) `shouldBe` "may-seal"
+  it "takes the window of a matched unchanged entry too, so a detour beside it is seen" $ do
+    let w = rooms [3, 5]
+        closed = entry w (5, 3, 2) stoneFull
+        beside = entry w (5, 5, 2) Air
+    forM_ (orders [closed, beside]) $ \request → classify (stage w fresh request) `shouldBe` "staged"
+    agrees w emptyChanges fresh [closed, beside]
+  it "refuses a doorway closed beside a bypass outside the window, which only makes the test conservative" $ do
+    let w = rooms [3, 12]
+        door = entry w (5, 3, 2) stoneFull
+    classify (stage w fresh [door]) `shouldBe` "may-seal"
+    agrees w emptyChanges fresh [door]
+  it "refuses the last opening to the sky and two top openings that only a filled cell joins" $ do
+    let lone = topShafts [3]
+        topCell = entry lone (3, 3, topEnd - 1) stoneFull
+    classify (stage lone fresh [topCell]) `shouldBe` "may-seal"
+    agrees lone emptyChanges fresh [topCell]
+    let pair = topShafts [3, 5]
+        link = entry pair (4, 3, topEnd - 2) stoneFull
+    classify (stage pair fresh [link]) `shouldBe` "may-seal"
+    agrees pair emptyChanges fresh [link]
+  it "does not take a contact of no area for a detour" $ do
+    let w = edgeBypass
+        middle = entry w (5, 3, 2) stoneFull
+    classify (stage w fresh [middle]) `shouldBe` "may-seal"
+    agrees w emptyChanges fresh [middle]
+    -- the same way round, joined over an area, is a detour
+    let joined = worldOf (Scene "edge-joined" built (Window (2, 9) (1, 7) (0, 5)) Nothing)
+        built =
+          SourceSpec
+            ["stone", "slab"]
+            [LayerSpec Nothing Nothing "stone" 0]
+            [PatchSpec x y 2 3 SpecAir | (x, y) ← [(4, 3), (5, 3), (6, 3), (4, 4), (5, 4), (6, 4)]]
+    classify (stage joined fresh [entry joined (5, 3, 2) stoneFull]) `shouldBe` "staged"
+  it "answers like the oracle for every final cell at every cell of each scene, in both orders for pairs" $ do
+    forM_ [yard, rooms [3], rooms [3, 4], rooms [3, 12]] $ \w → do
+      let scene = worldScene w
+          Window (x0, x1) (y0, y1) (z0, z1) = sceneWindow scene
+          cells = [(x, y, z) | x ← [x0 + 1 .. x1 - 2], y ← [y0 + 1 .. min (y1 - 2) (y0 + 6)], z ← [max (z0 + 1) 1 .. min (z1 - 2) 3]]
+      forM_ cells $ \c → forM_ finals $ \final → agrees w emptyChanges fresh [entry w c final]
+      -- and for every pair of cells in a patch of the scene where it matters, over a few final cells
+      let (fx, fy, fz) = focusOf w
+          patch = [(x, y, z) | x ← [fx - 1, fx, fx + 1], y ← [fy, fy + 1], z ← [fz - 1, fz, fz + 1]]
+          near (ax, ay, az) (bx, by, bz) = (ax, ay, az) < (bx, by, bz) && max (abs (ax - bx)) (max (abs (ay - by)) (abs (az - bz))) <= 1
+          pairs = [(a, b) | a ← patch, b ← patch, near a b]
+      forM_ pairs $ \(a, b) → forM_ [(fa, fb) | fa ← [Air, stoneFull, corner "stone" 7], fb ← [Air, stoneFull]] $ \(fa, fb) →
+        agrees w emptyChanges fresh [entry w a fa, entry w b fb]
+  it "suspends on a record the provider has not supplied and never reads it as air or solid" $ do
+    let w = rooms [3]
+        door = entry w (5, 3, 2) stoneFull
+        provider = (retainedProvider fresh) {fetchFloorRun = \c z → Unavailable (KeyRun c z)}
+    case stageReplacement (worldEnv w) (retainedHeader fresh) provider (allowance (worldEnv w)) [door] of
+      Right (PlaceSuspended (KeyRun _ _)) → pure ()
+      other → expectationFailure (show other)
+    -- a malformed or stale request is decided without any record
+    case stageReplacement (worldEnv w) (retainedHeader fresh) provider (allowance (worldEnv w)) [] of
+      Right PlaceInvalid → pure ()
+      other → expectationFailure (show other)
+  it "leaves a refused exchange's cells, knowledge and pending work as they were" $ do
+    let w = rooms [3]
+        base = removeAt w fresh (2, 6, 1)
+        before' = (retainedHeader base, retainedRecords base)
+        refused = [entryFrom w base (2, 6, 1) (corner "stone" 7), entryFrom w base (5, 3, 2) stoneFull]
+    classify (stage w base refused) `shouldBe` "may-seal"
+    (retainedHeader base, retainedRecords base) `shouldBe` before'
+    pendingObligations (retainedHeader base) `shouldBe` 1
+  it "reports a stale, unchanged or malformed request before it asks for a detour" $ do
+    let w = rooms [3]
+        door = entry w (5, 3, 2) stoneFull
+        stale = door {replaceObserved = stoneFull}
+        unchanged = (entry w (5, 3, 2) Air)
+        malformed = door {replaceFinal = CornerSolid (cellMaterial "stone") (mask 0)}
+    classify (stage w fresh [stale]) `shouldBe` "stale"
+    classify (stage w fresh [unchanged]) `shouldBe` "unchanged"
+    classify (stage w fresh [malformed]) `shouldBe` "invalid"
+    classify (stage w fresh []) `shouldBe` "invalid"
+    classify (stage w fresh [door, door]) `shouldBe` "invalid"
+    classify (stage w fresh [door, entry w (1, 1, 2) Air, entry w (2, 2, 2) Air]) `shouldBe` "invalid"
+    -- a stale partner makes a request that would be refused for a detour stale instead
+    classify (stage w fresh [door, (entry w (1, 1, 2) stoneFull) {replaceObserved = stoneFull}]) `shouldBe` "stale"
+    -- a request whose final cells equal the resolved ones changes nothing, with no obligation or revision
+    classify (stage w fresh [unchanged, entry w (1, 1, 2) Air]) `shouldBe` "unchanged"
 
-severedSpec ∷ Spec
-severedSpec = describe "a passage closed while its discovery is pending" $ do
-  let w = gapRow
-      opened = removeAt w fresh (4, 2, 0)
-      closed = exchanged w opened [((4, 2, 0), stone)]
-  it "consumes the obligation the closure covers: the sealed chamber stays unknown and no work is left" $ do
-    pendingObligations (retainedHeader opened) `shouldBe` 1
-    pendingObligations (retainedHeader closed) `shouldBe` 0
-    mismatches w closed (start w) `shouldBe` []
-    voidAt w closed (6, 2, 0) `shouldBe` VoidUnknown
-    voidAt w closed (2, 2, 0) `shouldBe` VoidKnown
-  it "discovers the sealed chamber when the passage is opened again and its work is done" $ do
-    let reopened = drain w (removeAt w closed (4, 2, 0))
-    mismatches w reopened (histRemove w (start w) (4, 2, 0)) `shouldBe` []
-    voidAt w reopened (6, 2, 0) `shouldBe` VoidKnown
+-- ---------------------------------------------------------------------------
+-- Histories
 
-splitSpec ∷ Spec
-splitSpec = describe "an unknown source component cut in two" $ do
-  let w = sealedRow
-      cut = (4, 2, 0)
-      (closed, candidate) = exchange w fresh [(cut, stone)]
-      hist0 = histExchange w (start w) [(cut, stone)]
-      join' = removeAt w closed (1, 3, 0)
-      hist1 = histRemove w hist0 (1, 3, 0)
-  it "leaves both parts unknown, in two classes" $ do
-    (candidateTerrain candidate, candidateKnowledge candidate) `shouldBe` (True, False)
-    mismatches w closed hist0 `shouldBe` []
-    [voidAt w closed c | c ← [(2, 2, 0), (6, 2, 0)]] `shouldBe` [VoidUnknown, VoidUnknown]
-    classOf w closed (2, 2, 0) `shouldNotBe` classOf w closed (6, 2, 0)
-  it "discovers the part that is joined to known space and not the other" $ do
-    let done = drain w join'
-    mismatches w done hist1 `shouldBe` []
-    [voidAt w done (x, 2, 0) | x ← [1, 2, 3]] `shouldBe` replicate 3 VoidKnown
-    [voidAt w done (x, 2, 0) | x ← [5, 6, 7]] `shouldBe` replicate 3 VoidUnknown
-  it "joins the parts again when the cell is restored, and finds the whole component known" $ do
-    let done = drain w join'
-        restored = exchanged w done [(cut, air)]
-    mismatches w restored (histExchange w hist1 [(cut, air)]) `shouldBe` []
-    [voidAt w restored (x, 2, 0) | x ← [1 .. 7]] `shouldBe` replicate 7 VoidKnown
+-- | An operation of a history.
+data Op
+  = -- | A replacement of the cells, each observing what the oracle's value holds at the tile.
+    Place [(Cell3, Cell)]
+  | Remove Cell3
+  | Narrow Cell3 Int
+  | -- | Discovery batches, as many as the number says.
+    Step Int
+  deriving stock (Show)
 
-editedSpec ∷ Spec
-editedSpec = describe "an edited void cut in two" $ do
-  let w = rock
-      carve = [Remove (4, 1, z) | z ← [-1, 0, 1, 2]]
-      (carved, hist0) = play w carve
-      cut = (4, 1, 0)
-      closed = exchanged w carved [(cut, stone)]
-      hist1 = histExchange w hist0 [(cut, stone)]
-      opened = drain w (removeAt w closed (5, 1, 2))
-      hist2 = histRemove w hist1 (5, 1, 2)
-  it "starts as one sealed unknown run" $ do
-    mismatches w carved hist0 `shouldBe` []
-    [voidAt w carved (4, 1, z) | z ← [-1, 0, 1, 2]] `shouldBe` replicate 4 VoidUnknown
-  it "leaves two unknown pieces after the cut" $ do
-    mismatches w closed hist1 `shouldBe` []
-    classOf w closed (4, 1, -1) `shouldNotBe` classOf w closed (4, 1, 1)
-  it "discovers the piece the opening reaches and not the other" $ do
-    mismatches w opened hist2 `shouldBe` []
-    [voidAt w opened (4, 1, z) | z ← [1, 2]] `shouldBe` [VoidKnown, VoidKnown]
-    voidAt w opened (4, 1, -1) `shouldBe` VoidUnknown
-  it "keeps both pieces of a known run known when it is cut" $ do
-    let (known, histK) = play w (carve <> [Remove (5, 1, 2)])
-        cutK = exchanged w known [(cut, stone)]
-    mismatches w cutK (histExchange w histK [(cut, stone)]) `shouldBe` []
-    [voidAt w cutK (4, 1, z) | z ← [-1, 1, 2]] `shouldBe` replicate 3 VoidKnown
-    classOf w cutK (4, 1, -1) `shouldNotBe` classOf w cutK (4, 1, 1)
+-- | The oracle's state after a prefix: the overlay and the cells whose void is known once every
+-- obligation is finished.
+data Track = Track Changes (Set Cell3)
 
-pairSpec ∷ Spec
-pairSpec = describe "two cells exchanged together" $ do
-  let w = openRow
-  it "gives the same candidate in either order" $ do
-    let a = ((3, 2, 0), stone)
-        b = ((4, 2, 0), stone)
-    exchangeOn w fresh [a, b] `shouldBe` exchangeOn w fresh [b, a]
-  it "resolves a face the two cells share from their final cells" $ do
-    let settled = exchanged w fresh [((3, 2, 0), stone), ((4, 2, 0), stone)]
-    mismatches w settled (histExchange w (start w) [((3, 2, 0), stone), ((4, 2, 0), stone)]) `shouldBe` []
-  it "closes one cell and opens its neighbour as one candidate" $ do
-    let w' = sealedRow
-        pair = [((4, 2, 0), stone), ((4, 3, 0), air)]
-        settled = exchanged w' fresh pair
-    mismatches w' settled (histExchange w' (start w') pair) `shouldBe` []
-    voidAt w' settled (4, 3, 0) `shouldBe` VoidUnknown
-  it "refuses a request that names a tile twice, names none or names three" $ do
-    exchangeOn w fresh [((3, 2, 0), stone), ((3, 2, 0), slab)] `shouldBe` Right ExchangeInvalid
-    exchangeOn w fresh [] `shouldBe` Right ExchangeInvalid
-    exchangeOn w fresh [((3, 2, 0), stone), ((4, 2, 0), stone), ((5, 2, 0), stone)] `shouldBe` Right ExchangeInvalid
+-- | The model's state and the oracle's.
+data State = State Retained Track
 
-boundarySpec ∷ Spec
-boundarySpec = describe "the upper boundary" $ do
-  let edge = bareWorld (SourceSpec ["stone"] [LayerSpec Nothing Nothing "stone" 0] [])
-      top = topEnd - 1
-  it "reaches the exterior through an open top and not through a sealed one" $ do
-    let opened = exchanged edge fresh [((0, 0, top), air)]
-        sealed = exchanged edge fresh [((0, 0, top - 2), air)]
-    voidAt edge opened (0, 0, top) `shouldBe` VoidKnown
-    voidAt edge sealed (0, 0, top - 2) `shouldBe` VoidUnknown
+stateRetained ∷ State → Retained
+stateRetained (State ret _) = ret
 
-exposureSpec ∷ Spec
-exposureSpec = describe "the solid that borders a closed cell" $ do
-  let w = world [PatchSpec 3 2 (-2) 4 shaft]
-      closedCell = (3, 2, 0)
-      settled = exchanged w fresh [(closedCell, stone)]
-  it "is known against a known void, and unknown once the only void that exposed it is filled" $ do
-    solidAt w fresh (4, 2, 0) `shouldBe` SolidKnown
-    solidAt w settled (4, 2, 0) `shouldBe` SolidUnknown
-  it "stays known where another known void still exposes it" $ do
-    solidAt w settled (4, 2, 1) `shouldBe` SolidKnown
-  it "keeps a part cut off from the sky known, in a class of its own" $ do
-    let hist = histExchange w (start w) [((3, 2, 1), stone)]
-        cutOff = exchanged w fresh [((3, 2, 1), stone)]
-    mismatches w cutOff hist `shouldBe` []
-    [voidAt w cutOff (3, 2, z) | z ← [-2, 0, 2]] `shouldBe` replicate 3 VoidKnown
-    classOf w cutOff (3, 2, -2) `shouldNotBe` classOf w cutOff (3, 2, 2)
-
-revisionSpec ∷ Spec
-revisionSpec = describe "the revision rule" $ do
-  let w = openRow
-  it "changes nothing, and advances nothing, when every final cell is the cell the model holds" $ do
-    exchangeOn w fresh [((4, 2, 0), air)] `shouldBe` Right ExchangeUnchanged
-    let closed = exchanged w fresh [((4, 2, 0), stone)]
-    exchangeOn w closed [((4, 2, 0), stone)] `shouldBe` Right ExchangeUnchanged
-  it "advances content once for a change of material alone and no knowledge" $ do
-    let closed = exchanged w fresh [((4, 2, 0), stone)]
-        (next, candidate) = exchange w closed [((4, 2, 0), slab)]
-    (candidateTerrain candidate, candidateKnowledge candidate) `shouldBe` (True, False)
-    authContent (authorityOf next) `shouldBe` Revision 2
-    voidAt w next (6, 2, 0) `shouldBe` VoidKnown
-  it "advances knowledge when void becomes known that was not" $ do
-    let g = gapRow
-        (_, opening) = exchange g fresh [((4, 2, 0), air)]
-    (candidateTerrain opening, candidateKnowledge opening) `shouldBe` (True, True)
-
-boundedSpec ∷ Spec
-boundedSpec = describe "a cut through space of huge extent" $ do
-  let reads' depth = let t = snd (stageReplacementTraced (wEnv w) (retainedHeader fresh) (retainedProvider fresh) (allowance (wEnv w)) [(mustTile 2 2 (negate (depth `div` 2)), stone)]) in (length (traceRecords t), length (traceFloors t), length (traceOrdered t))
-        where
-          w = longShaft depth
-      closed depth = exchanged (longShaft depth) fresh [((2, 2, negate (depth `div` 2)), stone)]
-  it "is charged the same whatever the extent" $ do
-    reads' 1000000000000 `shouldBe` reads' 1000
-    let figures depth = case exchangeOn (longShaft depth) fresh [((2, 2, negate (depth `div` 2)), stone)] of
-          Right (ExchangeStaged c) → (reportWrites (candidateReport c), reportUpdates (candidateReport c), length (candidateWrites c))
-          other → error (show other)
-    figures 1000000000000 `shouldBe` figures 1000
-  it "gives the part under the joined end the knowledge of the end and the rest none" $ do
-    let w = longShaft 1000000000000
-        done = drain w (removeAt w (closed 1000000000000) (2, 3, -3))
-    voidAt w done (2, 2, -3) `shouldBe` VoidKnown
-    voidAt w done (2, 2, negate 500000000000 + 1) `shouldBe` VoidKnown
-    voidAt w done (2, 2, negate 500000000000 - 1) `shouldBe` VoidUnknown
-    voidAt w done (2, 2, negate 1000000000000) `shouldBe` VoidUnknown
-
-regionSpec ∷ Spec
-regionSpec = describe "a region's knowledge" $ do
-  let w = sealedRow
-      cut = exchanged w fresh [((4, 2, 0), stone)]
-      done = removeAt w cut (1, 3, 0)
-      (carved, _) = play rock [Remove (4, 1, 1), Remove (4, 1, 2), Swap [((4, 1, 2), slab)]]
-  it "equals the answer of every cell, with a cut component and with exact runs" $ do
-    regionMismatches w cut (RegionCoord 0 0 0) `shouldBe` []
-    regionMismatches w done (RegionCoord 0 0 0) `shouldBe` []
-    regionMismatches rock carved (RegionCoord 0 0 0) `shouldBe` []
-
-renewalSpec ∷ Spec
-renewalSpec = describe "a void made again where one was closed" $ do
-  let w = rock
-  it "is unknown and a class of its own when a removal makes it again in sealed space" $ do
-    let known = fst (play w [Remove (4, 1, 2), Remove (5, 1, 2)])
-        closed = exchanged w (exchanged w known [((4, 1, 2), stone)]) [((5, 1, 2), stone)]
-        carved = removeAt w closed (4, 1, 2)
-    voidAt w known (4, 1, 2) `shouldBe` VoidKnown
-    voidAt w (drain w carved) (4, 1, 2) `shouldBe` VoidUnknown
-    let (ret, hist) = play w [Remove (4, 1, 2), Remove (5, 1, 2), Swap [((4, 1, 2), stone)], Swap [((5, 1, 2), stone)], Remove (4, 1, 2)]
-    mismatches w ret hist `shouldBe` []
-  it "is unknown and a class of its own when a narrowing makes it again in sealed space" $ do
-    let steps = [Remove (4, 1, 2), Remove (5, 1, 2), Swap [((4, 1, 2), stone)], Swap [((5, 1, 2), stone)], Narrow (4, 1, 2) (maskOf 7)]
-        (ret, hist) = play w steps
-    mismatches w ret hist `shouldBe` []
-    voidAt w ret (4, 1, 2) `shouldBe` VoidUnknown
-  it "keeps a restored source cell's class apart from the void that was made over it" $ do
-    let open' = world [PatchSpec 4 2 0 1 shaft]
-        steps = [Swap [((4, 2, 0), cornerOf stone 7)], Remove (4, 2, 1), Remove (4, 2, 2), Remove (4, 2, 3), Swap [((4, 2, 0), air)]]
-        (ret, hist) = play open' steps
-    mismatches open' ret hist `shouldBe` []
-
-replaySpec ∷ Spec
-replaySpec = describe "replay from the records and the immutable source" $ do
-  let w = sealedRow
-      cut = exchanged w fresh [((4, 2, 0), stone)]
-      done = drain w (removeAt w cut (1, 3, 0))
-      rebuilt ret = retainedFromRecords (retainedHeader ret) (retainedRecords ret)
-  it "rebuilds the same state after the closure and the work after it, with the same answers" $ do
-    forM' [cut, done, exchanged w done [((4, 2, 0), air)]] $ \ret →
-      case rebuilt ret of
-        Left e → expectationFailure (show e)
-        Right again → do
-          retainedRecords again `shouldBe` retainedRecords ret
-          [voidAt w again (x, 2, 0) | x ← [1 .. 7]] `shouldBe` [voidAt w ret (x, 2, 0) | x ← [1 .. 7]]
-          [classOf w again (x, 2, 0) | x ← [1 .. 7]] `shouldBe` [classOf w ret (x, 2, 0) | x ← [1 .. 7]]
-          pendingObligations (retainedHeader again) `shouldBe` pendingObligations (retainedHeader ret)
-  it "refuses a class the header has not allocated, a piece off its grid and a record of the wrong kind" $ do
-    let h = retainedHeader cut
-        records = retainedRecords cut
-        forged = [(k, v) | (k, v) ← records, not (isLink k)]
-        isLink (KeyLink (ClassNode _)) = True
-        isLink _ = False
-    rebuilt cut `shouldSatisfy` isRight'
-    retainedFromRecords h {hNextClass = 0} records `shouldSatisfy` isLeft'
-    retainedFromRecords h forged `shouldSatisfy` isLeft'
-    retainedFromRecords h ((KeyMember (columnOf 4 2) 0 5, RecRun 6) : records) `shouldSatisfy` isLeft'
-  it "refuses an exact run that holds air and a membership overlapping another" $ do
-    let h = retainedHeader cut
-        col = columnOf 4 2
-        node = ClassNode 0
-        base = [(KeyLink node, RecRoot (Root 1 False))]
-    retainedFromRecords h {hNextClass = 1, hBytes = 0} [(KeyRun col 0, RecExactRun 1 Air)] `shouldSatisfy` isLeft'
-    retainedFromRecords h {hNextClass = 1} (base <> [(KeyMember col 0 0, RecMember 4 node), (KeyMember col 0 2, RecMember 6 node)]) `shouldSatisfy` isLeft'
+windowCellsOf ∷ World → [Cell3]
+windowCellsOf w = [(x, y, z) | x ← [x0 .. x1 - 1], y ← [y0 .. y1 - 1], z ← [z0 .. z1 - 1]]
   where
-    isLeft' = either (const True) (const False)
-    isRight' = either (const False) (const True)
+    Window (x0, x1) (y0, y1) (z0, z1) = sceneWindow (worldScene w)
 
-stepsSpec ∷ Spec
-stepsSpec = describe "private steps" $ do
-  let w = sealedRow
-      entries = [(mustTile 4 2 0, stone)]
-      big = allowance (wEnv w)
-      small = big {allowWrites = 4, allowReads = 16}
-      candidateOf allow = case stageReplacement (wEnv w) (retainedHeader fresh) (retainedProvider fresh) allow entries of
-        Right (ExchangeStaged c) → c
-        other → error (show other)
-  it "complete to the same candidate whatever the size of a step" $ do
-    candidateWrites (candidateOf small) `shouldBe` candidateWrites (candidateOf big)
-    candidateNext (candidateOf small) `shouldBe` candidateNext (candidateOf big)
-  it "complete a many-piece cut to the same candidate whatever the size of a step" $ do
-    let r = rampWorld
-        pair = [(mustTile 3 2 5, stone), (mustTile 3 2 9, stone)]
-        run allow = case stageReplacement (wEnv r) (retainedHeader fresh) (retainedProvider fresh) allow pair of
-          Right (ExchangeStaged c) → c
-          other → error (show other)
-    candidateWrites (run small) `shouldBe` candidateWrites (run big)
-    candidateNext (run small) `shouldBe` candidateNext (run big)
-  it "report the figures an unfundable first primitive needed, and stage nothing" $ do
-    case stageReplacement (wEnv w) (retainedHeader fresh) (retainedProvider fresh) big {allowReads = 0} entries of
-      Left (CapacityBlocked CapacityReads needed available) → (needed > 0, available) `shouldBe` (True, 0)
-      other → expectationFailure (show other)
-    case stageReplacement (wEnv w) (retainedHeader fresh) (retainedProvider fresh) big {allowWrites = 0} entries of
-      Left (CapacityBlocked CapacityWrites needed available) → (needed, available) `shouldBe` (1, 0)
-      other → expectationFailure (show other)
-  it "suspend on a record the provider has not supplied, and hold what they had" $ do
-    let withheld = unorderedProvider (\k → Unavailable k) (\c z → Unavailable (KeyRun c z))
-    case stageReplacement (wEnv w) (retainedHeader fresh) withheld big entries of
-      Right (ExchangeSuspended _) → pure ()
-      other → expectationFailure (show other)
-  it "leave the base readable and unchanged when a preparation is dropped" $ do
-    case beginReplacement (wEnv w) (retainedHeader fresh) entries of
-      PreparedProgress p → case stepReplacement (wEnv w) (retainedHeader fresh) (retainedProvider fresh) big {allowWrites = 3} p of
-        Right (PreparedProgress _) → (retainedRecords fresh, retainedHeader fresh) `shouldBe` ([], retainedHeader fresh)
-        other → expectationFailure (show other)
-      other → expectationFailure (show other)
+-- | The cells whose void is known once the edits are applied and every obligation finished: the components
+-- of a flood over the window that hold the open sky, the top of the world or a void known before that
+-- still shares positive volume with itself.
+oracleKnown ∷ World → Changes → Changes → Set Cell3 → Set Cell3
+oracleKnown w before after previous = Set.fromList [c | (c, l) ← Map.toList labels, Set.member l known]
+  where
+    window = windowCellsOf w
+    source = worldSource w
+    cellIn changes (x, y, z) = cellAt source changes (mustTile x y z)
+    (labels, sky) = oracleFlood window (cellIn after)
+    seeds =
+      Set.fromList
+        [ l
+        | (c@(_, _, z), l) ← Map.toList labels
+        , maybe False (z >=) (sceneSky (worldScene w)) || Set.member l sky || (Set.member c previous && oracleVoidsShare (cellIn before c) (cellIn after c))
+        ]
+    known = seeds
 
-forM' ∷ [a] → (a → Expectation) → Expectation
-forM' xs f = mapM_ f xs
+-- | Whether a point of a cell's own face is open, on the face coordinates of "Test.Terrain.ConnectivityOracle": @(y, z)@
+-- on East and West, @(x, z)@ on North and South, @(x, y)@ on Top and Bottom. A wall is open above the surface at
+-- its edge, the top face where the surface is below the top and the bottom face where it is at the base.
+openAt ∷ Cell → FaceKind → (Rational, Rational) → Bool
+openAt cell face (u, v) = case face of
+  WallFace East → v > h 1 u
+  WallFace West → v > h 0 u
+  WallFace North → v > h u 0
+  WallFace South → v > h u 1
+  TopFace → h u v < 1
+  -- a crease at the base is a line with no area: the whole neighbourhood of the sample must be at the base
+  BottomFace → all (\(du, dv) → h (u + du) (v + dv) == 0) [(0, 0), (d, d), (d, -d), (-d, d), (-d, -d)]
+  where
+    h x y = heightOf cell (x, y)
+    d = 1 / 128
 
-columnOf ∷ Integer → Integer → Column
-columnOf x y = either (error . show) id (mkColumn x y)
+-- | The faces of a cell and the offset of the neighbour each looks at, with the face of the neighbour that meets it.
+faceSteps ∷ [(FaceKind, FaceKind, Cell3 → Cell3)]
+faceSteps =
+  [ (WallFace East, WallFace West, \(x, y, z) → (x + 1, y, z))
+  , (WallFace West, WallFace East, \(x, y, z) → (x - 1, y, z))
+  , (WallFace South, WallFace North, \(x, y, z) → (x, y + 1, z))
+  , (WallFace North, WallFace South, \(x, y, z) → (x, y - 1, z))
+  , (TopFace, BottomFace, \(x, y, z) → (x, y, z + 1))
+  , (BottomFace, TopFace, \(x, y, z) → (x, y, z - 1))
+  ]
 
--- | Every cell of a region whose compressed answer differs from 'queryCell'.
+-- | The solid cells known, given the void cells known: a solid is known when its own void is, or when some sampled point of
+-- a shared face is open to a known void on the other side and closed on its own.
+oracleKnownSolid ∷ World → Changes → Set Cell3 → Set Cell3
+oracleKnownSolid w changes known = Set.fromList [c | c ← windowCellsOf w, solid (cellIn c), solidKnown c]
+  where
+    source = worldSource w
+    cellIn (x, y, z) = cellAt source changes (mustTile x y z)
+    solid cell = isJust (cellShapeKey cell)
+    inWindow = Set.fromList (windowCellsOf w)
+    solidKnown c =
+      (cellHasVoid (cellIn c) && Set.member c known)
+        || or
+          [ True
+          | (mine, theirs, step) ← faceSteps
+          , let n = step c
+          , Set.member n inWindow
+          , Set.member n known
+          , any (\p → openAt (cellIn n) theirs p && not (openAt (cellIn c) mine p)) samples
+          ]
+
+-- | Every cell of a region whose compressed answer differs from the point answer.
 regionMismatches ∷ World → Retained → RegionCoord → [String]
 regionMismatches w ret region@(RegionCoord rx ry rz) = case assembled of
   Nothing → ["the plan's answers do not assemble"]
@@ -699,580 +544,626 @@ regionMismatches w ret region@(RegionCoord rx ry rz) = case assembled of
     , z ← [32 * toInteger rz .. 32 * toInteger rz + 31]
     , let tile = mustTile x y z
           got = regionKnowledgeAt rk tile
-          want = either (const Nothing) Just (observedValue (queryCell (wEnv w) provider tile))
+          want = either (const Nothing) Just (observedValue (queryCell env provider tile))
     , got /= want || got == Nothing
     ]
   where
+    env = worldEnv w
     provider = retainedProvider ret
-    runs = Map.fromListWith (flip (<>)) [(col, [(lo, hi, v)]) | (KeyRun col lo, record) ← retainedRecords ret, Just (hi, v) ← [valueOf record]]
-    valueOf (RecRun hi) = Just (hi, RunTag ReplaceAir)
-    valueOf (RecMaskRun hi m) = Just (hi, RunTag (ReplaceMask m))
-    valueOf (RecExactRun hi c) = Just (hi, RunExact c)
-    valueOf _ = Nothing
-    plan = planRegionKnowledgeOf (wEnv w) region (providerLive provider) runs
-    answers = [either (error . show) id (observedValue (queryCell (wEnv w) provider tile)) | tile ← planTiles plan]
+    runs = Map.fromListWith (flip (<>)) [(col, [(lo, hi, run)]) | (KeyRun col lo, record) ← retainedRecords ret, Just (hi, run) ← [recordRun record]]
+    plan = planRegionKnowledgeOf env region runs
+    answers = [either (error . show) id (observedValue (queryCell env provider tile)) | tile ← planTiles plan]
     assembled = assembleRegionKnowledge plan answers
 
--- | A layer of closed ramps from level 0 to 16, stacked one per level, under a layer of stone and the sky from level 20, with a
--- shaft through the ramps at (3, 2): the shaft joins the levels of the layer into one class.
-rampWorld ∷ World
-rampWorld =
-  worldOf
-    ( Scene
-        "ramps"
-        ( SourceSpec
-            ["stone", "slab"]
-            [LayerSpec Nothing (Just 0) "stone" 0, LayerSpec (Just 0) (Just 16) "slab" 1, LayerSpec (Just 16) (Just 20) "stone" 0]
-            [PatchSpec 3 2 0 16 shaft]
-        )
-        (Window (2, 6) (1, 4) (-1, 23))
-        (Just 20)
-    )
+-- | Apply an operation to the model and the oracle.
+applyOp ∷ World → State → Op → State
+applyOp w (State ret (Track changes known)) op = case op of
+  Place cells →
+    let entries = [entryNow w changes c final | (c, final) ← cells]
+        changes' = oracleApply w changes entries
+     in State (place w ret entries) (Track changes' (oracleKnown w changes changes' known))
+  Remove c@(x, y, z) →
+    let changes' = either (error . show) removeResult (removeCell limitless (worldSource w) (mustTile x y z) changes)
+     in State (removeAt w ret c) (Track changes' (oracleKnown w changes changes' known))
+  Narrow (x, y, z) m →
+    let tile = mustTile x y z
+        changes' = either (error . show) id (narrowCell limitless (worldSource w) tile (cellAt (worldSource w) changes tile) (mask m) changes)
+        env = worldEnv w
+        ret' = case stageNarrowing env (retainedHeader ret) (retainedProvider ret) (allowance env) tile (mask m) of
+          Right (NarrowStaged cand) → applied cand ret
+          other → error ("narrow: " <> show other)
+     in State ret' (Track changes' (oracleKnown w changes changes' known))
+  Step n → State (iterate (\r → fromMaybe r (batch (worldEnv w) r)) ret !! n) (Track changes known)
 
--- | A sealed shaft of the given depth and one from the sky beside its top.
-longShaft ∷ Integer → World
-longShaft depth =
-  bareWorld
-    ( SourceSpec
-        ["stone", "slab"]
-        [LayerSpec Nothing (Just 4) "stone" 0]
-        [PatchSpec 2 2 (negate depth) (-2) shaft, PatchSpec 2 3 (-2) 4 shaft]
-    )
+-- | What the model knows of a cell.
+knowledgeOf ∷ World → Retained → Cell3 → CellKnowledge
+knowledgeOf w ret (x, y, z) = case observedValue (queryCell (worldEnv w) (retainedProvider ret) (mustTile x y z)) of
+  Right k → k
+  Left e → error (show e)
 
--- | Every history of up to three steps over a small alphabet of closures, restorations and joins, played against the oracle:
--- after the last step the model, drained, holds what the oracle's flood holds, whatever the order.
-historySpec ∷ Spec
-historySpec = describe "every short history" $ do
-  let sealedAlphabet = [Swap [((x, 2, 0), c)] | x ← [3, 4, 6], c ← [stone, air]] <> [Remove (1, 3, 0), Remove (2, 3, 0), Remove (4, 2, 0), Remove (6, 2, 0), Swap [((7, 4, 0), slab)]]
-      histories alphabet = concat [sequence (replicate n alphabet) | n ← [1 .. 3]]
-  it "keeps a sealed row's knowledge and classes equal to the flood's" $ do
-    let w = sealedRow
-        failures = [(h, m) | h ← histories sealedAlphabet, let (ret, hist) = play w h, let m = mismatches w (drain w ret) hist, not (null m)]
-    take 3 failures `shouldBe` []
-  it "keeps a carved shaft's knowledge and classes equal to the flood's" $ do
-    let w = rock
-        alphabet = [Remove (4, 1, z) | z ← [-1, 0, 1, 2]] <> [Swap [((4, 1, z), c)] | z ← [0, 1], c ← [stone, air]] <> [Remove (5, 1, 2)] <> [Narrow (4, 1, z) (maskOf 7) | z ← [0, 1]] <> [Swap [((4, 1, z), cornerOf stone 7)] | z ← [0, 1]] <> [Swap [((4, 1, 0), slab)]]
-        failures = [(h, m) | h ← histories alphabet, let (ret, hist) = play w h, let m = mismatches w (drain w ret) hist, not (null m)]
-    take 3 failures `shouldBe` []
-  it "keeps a shaft through stacked ramps equal to the flood's: the levels the shaft joins stay joined through the part still joined to it" $ do
-    let w = rampWorld
-        alphabet = [Swap [((3, 2, z), c)] | z ← [4, 9], c ← [stone, air]] <> [Remove (3, 2, z) | z ← [16, 17, 18, 19]] <> [Swap [((4, 2, 6), stone)], Remove (4, 2, 9)]
-          <> [Swap [((3, 2, a), stone), ((3, 2, b), c)] | (a, b) ← [(5, 6), (9, 10), (5, 9)], c ← [stone, air]]
-        failures = [(h, m) | n ← [1, 2], h ← sequence (replicate n alphabet), let (ret, hist) = play w h, let m = mismatches w (drain w ret) hist, not (null m)]
-    take 3 failures `shouldBe` []
-  it "keeps a ramp column beside a shaft and a carved column equal to the flood's" $ do
-    let w = worldOf (Scene "ramp column" (SourceSpec ["stone"] [LayerSpec Nothing Nothing "stone" 0] [PatchSpec 3 2 0 16 shaft, PatchSpec 4 2 0 16 (SpecSolid "stone" 1)]) (Window (2, 6) (1, 4) (-1, 17)) Nothing)
-        alphabet = [Swap [((3, 2, z), c)] | z ← [4, 8, 12], c ← [stone, air]] <> [Remove (5, 2, z) | z ← [5, 8, 11]] <> [Swap [((5, 2, z), stone)] | z ← [5, 8]] <> [Remove (4, 2, 8)]
-        failures run = [(h, m) | h ← histories alphabet, let (ret, hist) = run w h, let m = mismatches w (drain w ret) hist, not (null m)]
-    take 3 (failures play) `shouldBe` []
-  it "keeps narrowed levels beside a sky shaft equal to the flood's" $ do
-    let w = world [PatchSpec 5 2 (-2) 4 shaft]
-        alphabet = [Narrow (4, 2, z) (maskOf 11) | z ← [0, 1, 2]] <> [Swap [((5, 2, z), stone)] | z ← [0, 1]] <> [Swap [((4, 2, z), stone)] | z ← [0, 2]] <> [Swap [((4, 2, 1), air)]]
-        failures run = [(h, m) | h ← histories alphabet, let (ret, hist) = run w h, let m = mismatches w (drain w ret) hist, not (null m)]
-    take 3 (failures play) `shouldBe` []
-  it "keeps an open row's knowledge and classes equal to the flood's" $ do
-    let w = openRow
-        alphabet = [Swap [((x, 2, 0), c)] | x ← [3, 4, 5], c ← [stone, air]] <> [Remove (4, 3, 0), Remove (4, 2, 0), Remove (3, 2, 0), Swap [((7, 4, 0), slab)]]
-        failures = [(h, m) | h ← histories alphabet, let (ret, hist) = play w h, let m = mismatches w (drain w ret) hist, not (null m)]
-    take 3 failures `shouldBe` []
+knownVoids ∷ World → Retained → Set Cell3
+knownVoids w ret = Set.fromList [c | c ← windowCellsOf w, cellVoid (knowledgeOf w ret c) == VoidKnown]
 
+knownSolids ∷ World → Retained → Set Cell3
+knownSolids w ret = Set.fromList [c | c ← windowCellsOf w, cellSolid (knowledgeOf w ret c) == SolidKnown]
+
+resolvedCell ∷ World → Retained → Cell3 → Cell
+resolvedCell w ret (x, y, z) = case observedValue (queryResolvedCell (worldEnv w) (retainedProvider ret) (mustTile x y z)) of
+  Right c → c
+  Left e → error (show e)
+
+-- | The checks every state of every history passes: the cells and the runs the model holds equal the overlay's,
+-- the records replay to the same value, and the knowledge once finished equals the oracle's.
+checkState ∷ World → State → Expectation
+checkState w (State ret (Track changes known)) = do
+  let source = worldSource w
+      cells = windowCellsOf w
+      columns = Set.toList (Set.fromList [(x, y) | (x, y, _) ← cells])
+  -- every cell resolves as the overlay reads it
+  let wrong = [(c, got, want) | c@(x, y, z) ← cells, let got = resolvedCell w ret c, let want = cellAt source changes (mustTile x y z), got /= want]
+  wrong `shouldBe` []
+  -- the runs the Changes-facing readers list are the overlay's
+  forM_ columns $ \(x, y) → do
+    let column = columnOf x y
+    [r | (c, r) ← retainedRemovals ret, c == column] `shouldBe` removedIntervals changes column
+    [(r, p) | (c, r, p) ← retainedReplacements ret, c == column] `shouldBe` replacementRuns changes column
+    [(r, c') | (c, r, c') ← retainedExactRuns ret, c == column] `shouldBe` exactRuns changes column
+  -- the records replay to the same value, the same knowledge and the same unfinished work
+  case retainedFromRecords (retainedHeader ret) (retainedRecords ret) of
+    Left e → expectationFailure ("the records do not replay: " <> show e)
+    Right replayed → do
+      replayed `shouldBe` ret
+      [knowledgeOf w replayed c | c ← cells] `shouldBe` [knowledgeOf w ret c | c ← cells]
+      [resolvedCell w replayed c | c ← cells] `shouldBe` [resolvedCell w ret c | c ← cells]
+  -- once every obligation is finished, the void and the solid known are the oracle's, in every cell of the window
+  let finished = drain (worldEnv w) ret
+  knownVoids w finished `shouldBe` known
+  knownSolids w finished `shouldBe` oracleKnownSolid w changes known
+  where
+    columnOf x y = case mustTile x y 0 of TileCoord cx cy _ → Column cx cy
+
+-- | Run a history and check the state after every operation, the initial one included.
+history ∷ World → [Op] → IO State
+history w ops = do
+  let start = State fresh (Track emptyChanges (oracleKnown w emptyChanges emptyChanges Set.empty))
+  checkState w start
+  go start ops
+  where
+    go st [] = pure st
+    go st (op : rest) = do
+      let st' = applyOp w st op
+      checkState w st'
+      go st' rest
+
+carve ∷ [Cell3] → [Op]
+carve = map Remove
+
+-- | A world of stone below level 4 over 7 x 7 columns, with open sky above.
+field ∷ World
+field = worldOf (groundScene "field" 4 (0, 7) (0, 7) 4 [])
+
+historySpecs ∷ Spec
+historySpecs = describe "a history of ordinary edits and replacements" $ do
+  it "keeps the cells, the runs, the replay and the knowledge of a pile exchange across a region boundary" $ do
+    let w = yard
+    st ← history w [Remove (13, 2, 3), Step 3, Narrow (14, 3, 3) 7, Place [((15, 2, 3), corner "stone" 7), ((16, 2, 4), stoneFull)], Step 2, Remove (17, 2, 3), Place [((15, 2, 3), corner "stone" 1)]]
+    -- the regions either side of the boundary answer as the point queries do, with replacements pending
+    forM_ [RegionCoord 0 0 0, RegionCoord 1 0 0] $ \region → regionMismatches w (stateRetained st) region `shouldBe` []
+  it "keeps a known void known and gains knowledge only when a known void widens" $ do
+    let w = field
+    st ← history w [Remove (3, 3, 3), Step 4]
+    let known0 = knowledgeOf w (stateRetained st) (3, 3, 3)
+    cellVoid known0 `shouldBe` VoidKnown
+    let revision r = authKnowledge (hAuthority (retainedHeader r))
+        before = stateRetained st
+    st1 ← history w [Remove (3, 3, 3), Step 4, Place [((3, 3, 3), corner "stone" 7)]]
+    let partial = stateRetained st1
+    cellVoid (knowledgeOf w partial (3, 3, 3)) `shouldBe` VoidKnown
+    revision partial `shouldBe` revision before
+    candidateKnowledgeOf w partial [((3, 3, 3), corner "stone" 1)] `shouldBe` True
+    candidateKnowledgeOf w partial [((3, 3, 3), corner "stone" 15)] `shouldBe` False
+  it "gives a void that shares no volume with the one it replaces a fresh identity" $ do
+    let w = field
+    st ← history w [Narrow (3, 3, 3) 7, Step 4]
+    let before = stateRetained st
+    cellVoid (knowledgeOf w before (3, 3, 3)) `shouldBe` VoidKnown
+    st1 ← history w [Narrow (3, 3, 3) 7, Step 4, Place [((3, 3, 3), corner "stone" 13)]]
+    let after = stateRetained st1
+        node = BornNode (authContent (hAuthority (retainedHeader after))) (mustTile 3 3 3)
+    cellVoid (knowledgeOf w after (3, 3, 3)) `shouldBe` VoidUnknown
+    nodeClass w after node `shouldBe` node
+    knownVoids w (drain (worldEnv w) after) `shouldSatisfy` Set.member (3, 3, 3)
+  it "keeps the identity of a void through a joint restoration in one run, and of its untouched suffix" $ do
+    let w = field
+        column = [(2, 3, z) | z ← [3, 2, 1, 0]]
+        beside = [(3, 3, z) | z ← [3, 2, 1, 0]]
+    st ← history w (carve (column <> beside) <> [Step 40, Place [((2, 3, 1), stoneFull), ((2, 3, 2), stoneFull)]])
+    let ret = stateRetained st
+        col = columnOf' 2 3
+        runs = [(lo, record) | (KeyRun c lo, record) ← retainedRecords ret, c == col]
+    map fst runs `shouldBe` [0, 3]
+    knowledgeOf w ret (2, 3, 0) `shouldBe` knowledgeOf w ret (2, 3, 3)
+    nodeClass w ret (RunNode col 0) `shouldBe` nodeClass w ret (RunNode col 3)
+    case lookup 3 runs of
+      Just record → recordRun record `shouldBe` Just (4, RunValue BodyAir (Just (RunNode col 0)))
+      Nothing → expectationFailure "the untouched suffix has no run"
+    -- ordinary edits join the fragments again, and the history stays equal to the overlay's
+    st3 ← history w (carve (column <> beside) <> [Step 40, Place [((2, 3, 1), stoneFull), ((2, 3, 2), stoneFull)], Remove (2, 3, 2), Remove (2, 3, 1), Step 40])
+    -- the voids opened again keep their own runs, joined to the one they bridge in the forest
+    runsOf' (stateRetained st3) col `shouldBe` [(0, 1), (1, 2), (2, 3), (3, 4)]
+    regionMismatches w (stateRetained st3) (RegionCoord 0 0 0) `shouldBe` []
+  it "does not let a void opened again at a filled position read the record of the old void" $ do
+    let w = field
+        fill = Place [((3, 3, 3), stoneFull)]
+        carveAgain = Remove (3, 3, 3)
+    forM_ [[Remove (3, 3, 3), Step 4, fill, carveAgain], [Remove (3, 3, 3), Step 4, fill, Place [((3, 3, 3), Air)]]] $ \ops → do
+      st ← history w ops
+      let ret = stateRetained st
+          node = BornNode (authContent (hAuthority (retainedHeader ret))) (mustTile 3 3 3)
+      cellVoid (knowledgeOf w ret (3, 3, 3)) `shouldBe` VoidUnknown
+      nodeClass w ret node `shouldBe` node
+      cellVoid (knowledgeOf w (drain (worldEnv w) ret) (3, 3, 3)) `shouldBe` VoidKnown
+  it "gives stacked ramps distinct voids until discovery joins them" $ do
+    let w = field
+        col = columnAt' 3 3
+    st ← history w [Place [((3, 3, 1), side "stone" 1), ((3, 3, 3), side "stone" 1)]]
+    let ret = stateRetained st
+        origins = [origin | (KeyRun c _, record) ← retainedRecords ret, c == col, Just (_, RunValue (BodyExact _) (Just origin)) ← [recordRun record]]
+        revision = authContent (hAuthority (retainedHeader ret))
+    -- each ramp's void is born by the edit, under its own cell
+    origins `shouldBe` [BornNode revision (mustTile 3 3 1), BornNode revision (mustTile 3 3 3)]
+    map (nodeClass w ret) origins `shouldBe` origins
+    map (cellVoid . knowledgeOf w ret) [(3, 3, 1), (3, 3, 3)] `shouldBe` [VoidUnknown, VoidUnknown]
+  it "keeps the void of a cell that reads its source air under the node it held when a partial solid is removed" $ do
+    let w = field
+        tile = mustTile 3 3 5
+    st ← history w [Place [((3, 3, 5), stoneFull)], Place [((3, 3, 5), corner "stone" 7)], Remove (3, 3, 5)]
+    let ret = stateRetained st
+    -- the partial solid's void was born unknown, and the removal keeps it so until discovery joins it
+    [recordRun record | (KeyRun c 5, record) ← retainedRecords ret, c == columnAt' 3 3] `shouldBe` [Just (6, RunValue BodySource (Just (BornNode (Revision 2) tile)))]
+    cellVoid (knowledgeOf w ret (3, 3, 5)) `shouldBe` VoidUnknown
+    cellVoid (knowledgeOf w (drain (worldEnv w) ret) (3, 3, 5)) `shouldBe` VoidKnown
+  it "gives a void opened with none to keep a birth of its own, beside air that names another" $ do
+    let w = field
+        col = columnAt' 2 3
+        carved = carve ([(2, 3, z) | z ← [3, 2, 1, 0]] <> [(3, 3, z) | z ← [3, 2, 1, 0]]) <> [Step 40]
+    st ← history w (carved <> [Place [((2, 3, 1), stoneFull), ((2, 3, 2), stoneFull)], Place [((2, 3, 2), Air)], Remove (2, 3, 1)])
+    [(lo, hi) | (KeyRun c lo, record) ← retainedRecords (stateRetained st), c == col, Just (hi, _) ← [recordRun record]] `shouldBe` [(0, 1), (1, 2), (2, 3), (3, 4)]
+  it "joins nothing the removal does not absorb: a restored level leaves the runs above it under their own nodes" $ do
+    let w = ramps
+        col = columnAt' 3 3
+    st ← history w [Place [((3, 3, 0), Air), ((3, 3, 3), Air)], Place [((3, 3, 2), Air)], Place [((3, 3, 1), stoneFull)], Remove (3, 3, 1)]
+    let ret = stateRetained st
+    -- level 3 keeps the known source space it held, before discovery runs and after the records replay
+    cellVoid (knowledgeOf w ret (3, 3, 3)) `shouldBe` VoidKnown
+    cellVoid (knowledgeOf w ret (3, 3, 2)) `shouldBe` VoidUnknown
+    length [() | (KeyRun c _, _) ← retainedRecords ret, c == col] `shouldSatisfy` (>= 3)
+  it "keeps the node of a void that survives an ordinary removal after a replacement, and adds no link for it" $ do
+    let w = field
+        tile = mustTile 3 3 2
+    st ← history w [Place [((3, 3, 2), corner "stone" 7)], Remove (3, 3, 2)]
+    let ret = stateRetained st
+    [recordRun record | (KeyRun c 2, record) ← retainedRecords ret, c == columnAt' 3 3] `shouldBe` [Just (3, RunValue BodyAir (Just (BornNode (Revision 1) tile)))]
+    [k | (k@(KeyLink _), _) ← retainedRecords ret] `shouldBe` []
+    cellVoid (knowledgeOf w ret (3, 3, 2)) `shouldBe` VoidUnknown
+  it "does not give a reopened cell the void of the air run below it" $ do
+    let w = field
+        col = columnAt' 3 3
+    st ← history w [Remove (3, 3, 3), Remove (3, 3, 2), Remove (4, 3, 3), Remove (4, 3, 2), Step 8, Place [((3, 3, 3), stoneFull)], Remove (3, 3, 3)]
+    [(lo, recordRun record) | (KeyRun c lo, record) ← retainedRecords (stateRetained st), c == col]
+      `shouldBe` [(2, Just (3, RunValue BodyAir Nothing)), (3, Just (4, RunValue BodyAir (Just (BornNode (Revision 6) (mustTile 3 3 3)))))]
+  it "keeps the origin of a void that survives an ordinary removal beside an air run that names another" $ do
+    let w = field
+        col = columnAt' 3 3
+    st ← history w [Place [((3, 3, 2), Air), ((3, 3, 3), side "stone" 1)], Remove (3, 3, 3)]
+    let ret = stateRetained st
+        revision = Revision 1
+    [(lo, recordRun record) | (KeyRun c lo, record) ← retainedRecords ret, c == col]
+      `shouldBe` [ (2, Just (3, RunValue BodyAir (Just (BornNode revision (mustTile 3 3 2)))))
+                 , (3, Just (4, RunValue BodyAir (Just (BornNode revision (mustTile 3 3 3)))))
+                 ]
+  it "reads a full source cell as having no void whatever a replayed source-only run names" $ do
+    let w = field
+        tile = mustTile 3 3 2
+        record = RecRunWith 3 (RunValue BodySource (Just (BornNode (Revision 1) tile)))
+        header = (retainedHeader fresh) {hReplaced = True, hAuthority = (hAuthority (retainedHeader fresh)) {authContent = Revision 1}, hBytes = entryBytes (KeyRun (columnAt' 3 3) 2) record}
+        ret = either (error . show) id (retainedFromRecords header [(KeyRun (columnAt' 3 3) 2, record)])
+    resolvedCell w ret (3, 3, 2) `shouldBe` stoneFull
+    cellVoid (knowledgeOf w ret (3, 3, 2)) `shouldBe` NoVoidHere
+  it "projects runs that differ only in the void they name as the overlay's single run" $ do
+    let w = field
+    _ ← history w [Place [((3, 3, 2), Air), ((3, 3, 3), Air)]]
+    _ ← history w [Place [((3, 3, 5), corner "stone" 7), ((3, 3, 6), corner "stone" 7)]]
+    pure ()
+  it "keeps a restored cell at either end of the world as one run with the cell beside it" $ do
+    let w = field
+        both z = [z, z + 1]
+    forM_ [(reverse (both (negate topEnd)), negate topEnd), (both (topEnd - 2), topEnd - 2)] $ \(zs, low) → do
+      let ret = foldl (\r z → place w r [entry w (3, 3, z) slabFull]) fresh zs
+          runs = [(lo, hi) | (KeyRun c lo, record) ← retainedRecords ret, c == columnAt' 3 3, Just (hi, _) ← [recordRun record]]
+      retainedFromRecords (retainedHeader ret) (retainedRecords ret) `shouldBe` Right ret
+      runs `shouldBe` [(fromInteger low, fromInteger low + 2)]
+  it "splits a run at a replaced level, keeps the node of both parts and coalesces them again when the level is restored" $ do
+    let w = field
+        carved = carve ([(2, 3, z) | z ← [3, 2, 1, 0]] <> [(3, 3, z) | z ← [3, 2, 1, 0]]) <> [Step 40]
+        col = columnAt' 2 3
+        runsAt ret = [(lo, recordRun record) | (KeyRun c lo, record) ← retainedRecords ret, c == col]
+    base ← history w carved
+    split ← history w (carved <> [Place [((2, 3, 2), corner "stone" 7)]])
+    map fst (runsAt (stateRetained split)) `shouldBe` [0, 2, 3]
+    case lookup 3 (runsAt (stateRetained split)) of
+      Just (Just (4, RunValue BodyAir (Just node))) → node `shouldBe` RunNode col 0
+      other → expectationFailure ("the upper part: " <> show other)
+    restored ← history w (carved <> [Place [((2, 3, 2), corner "stone" 7)], Place [((2, 3, 2), Air)]])
+    runsAt (stateRetained restored) `shouldBe` runsAt (stateRetained base)
+  it "holds a run for a level that returns to its source cell only to name the void it opens" $ do
+    let w = field
+        col = columnAt' 3 3
+    st ← history w [Place [((3, 3, 5), stoneFull)], Remove (3, 3, 5)]
+    let ret = stateRetained st
+        revision = authContent (hAuthority (retainedHeader ret))
+    [recordRun record | (KeyRun c 5, record) ← retainedRecords ret, c == col] `shouldBe` [Just (6, RunValue BodySource (Just (BornNode revision (mustTile 3 3 5))))]
+    retainedRemovals ret `shouldBe` []
+    retainedReplacements ret `shouldBe` []
+    retainedExactRuns ret `shouldBe` []
+    cellVoid (knowledgeOf w ret (3, 3, 5)) `shouldBe` VoidUnknown
+    cellVoid (knowledgeOf w (drain (worldEnv w) ret) (3, 3, 5)) `shouldBe` VoidKnown
+  it "makes nothing that only a replacement makes in a history of removals and narrowings" $ do
+    let w = field
+    st ← history w [Remove (3, 3, 3), Narrow (2, 2, 3) 7, Remove (3, 3, 2), Narrow (4, 4, 3) 1, Step 40, Remove (3, 3, 1)]
+    let ret = stateRetained st
+    hReplaced (retainedHeader ret) `shouldBe` False
+    [k | (k, record) ← retainedRecords ret, not (storable k record)] `shouldBe` []
+  it "keeps pending discovery through an ordinary edit and replays it" $ do
+    let w = field
+    st ← history w [Place [((3, 3, 4), stoneFull)], Remove (1, 1, 3), Place [((5, 5, 4), corner "stone" 5)], Step 1, Remove (4, 4, 3)]
+    pendingObligations (retainedHeader (stateRetained st)) `shouldSatisfy` (> 0)
+  where
+    columnOf' = columnAt'
+    runsOf' ret col = [(lo, hi) | (KeyRun c lo, record) ← retainedRecords ret, c == col, Just (hi, _) ← [recordRun record]]
+
+columnAt' ∷ Integer → Integer → Column
+columnAt' x y = case mustTile x y 0 of TileCoord cx cy _ → Column cx cy
+
+-- | Whether the first format could hold a record.
+storable ∷ RecordKey → Record → Bool
+storable key record = case (key, record) of
+  (_, RecRunWith _ _) → False
+  (KeyLink node, _) → notBorn node
+  (_, RecChild node) → notBorn node
+  _ → True
+  where
+    notBorn node = case node of BornNode _ _ → False; _ → True
+
+-- | Whether staging a replacement against a state advances the knowledge revision.
+candidateKnowledgeOf ∷ World → Retained → [(Cell3, Cell)] → Bool
+candidateKnowledgeOf w ret cells = candidateKnowledge (staged w ret [entryFrom w ret c final | (c, final) ← cells])
+
+nodeClass ∷ World → Retained → Node → Node
+nodeClass w ret node = case observedValue (queryNodeClass (worldEnv w) (retainedProvider ret) node) of
+  Right root → root
+  Left e → error (show e)
 
 -- ---------------------------------------------------------------------------
--- Small helpers
+-- Identity
 
-maskOf ∷ Int → CornerMask
-maskOf = either (error . show) id . mkCornerMask
-
-cornerOf ∷ Cell → Int → Cell
-cornerOf cell m = case cell of
-  Solid material _ → CornerSolid material (maskOf m)
-  CornerSolid material _ → CornerSolid material (maskOf m)
-  Air → error "air has no material"
-
-reviewSpec ∷ Spec
-reviewSpec = describe "states a review reached" $ do
-  it "restores a cell between three filled neighbours as an unknown void of its own" $ do
-    let (ret, hist) = play openRow [Swap [((3, 2, 0), stone)], Swap [((5, 2, 0), stone)], Swap [((4, 2, 0), stone)], Remove (4, 2, 0)]
-    voidAt openRow ret (4, 2, 0) `shouldBe` VoidUnknown
-    mismatches openRow ret hist `shouldBe` []
-    pendingObligations (retainedHeader ret) `shouldBe` 0
-    replays ret
-  it "keeps a pending inspection and an unknown void when only the material of a narrowed cell changes" $ do
-    let edge = bareWorld (SourceSpec ["stone", "slab"] [LayerSpec Nothing Nothing "stone" 0] [])
-        c = (0, 0, topEnd - 1)
-        narrowed = case stageNarrowing (wEnv edge) (retainedHeader fresh) (retainedProvider fresh) (allowance (wEnv edge)) (mustTile 0 0 (topEnd - 1)) (maskOf 7) of
-          Right (NarrowStaged cand) → applied cand fresh
-          other → error (show other)
-        swapped = exchanged edge narrowed [(c, cornerOf slab 7)]
-    voidAt edge swapped c `shouldBe` voidAt edge narrowed c
-    pendingObligations (retainedHeader swapped) `shouldBe` pendingObligations (retainedHeader narrowed)
-  it "gives a renewed void of a retained full block a class of its own" $ do
-    let w = rock
-        c = (4, 1, 0)
-        once = removeAt w fresh c
-        again = removeAt w (exchanged w once [(c, slab)]) c
-    classOf w again c `shouldNotBe` classOf w once c
-    replays again
-  it "stages the same edit through the record map and through the retained value once the last rebuilt class is closed again" $ do
-    let w = rock
-        opened = exchanged w fresh [((4, 1, 0), air)]
-        closed = exchanged w opened [((4, 1, 0), cornerOf stone 15)]
-        viaMap = recordProvider (retainedHeader closed) (Map.fromList (retainedRecords closed))
-        stageVia p = case stageRemoval (wEnv w) (retainedHeader closed) p (allowance (wEnv w)) (mustTile 2 1 0) of
-          Right (Staged cand) → retainedRecords (applied cand closed)
-          other → error (show other)
-    stageVia viaMap `shouldBe` stageVia (retainedProvider closed)
-  it "refuses a class allocation past the last identity and takes the last one" $ do
-    let w = rock
-        header' n = (retainedHeader fresh) {hNextClass = n}
-        at n = either (error . show) id (retainedFromRecords (header' n) [])
-        atMax = at maxBound
-        isStaged = \r → case r of Right (Staged _) → True; _ → False
-    isStaged (stageRemoval (wEnv w) (retainedHeader atMax) (retainedProvider atMax) (allowance (wEnv w)) (mustTile 4 1 0)) `shouldBe` False
-    let almost = at (maxBound - 1)
-    isStaged (stageRemoval (wEnv w) (retainedHeader almost) (retainedProvider almost) (allowance (wEnv w)) (mustTile 4 1 0)) `shouldBe` True
-  it "refuses a membership over a full block, with the bytes right" $ do
-    let w = sealedRow
-        cut = exchanged w fresh [((4, 2, 0), stone)]
-        h = retainedHeader cut
-        records = retainedRecords cut
-        classNode = case [n | (_, RecMember _ n) ← records] of n : _ → n; [] → ClassNode 0
-        rs = Map.toList (Map.fromList ((KeyMember (columnOf 4 2) 0 0, RecMember 1 classNode) : records))
-    retainedFromRecords (h {hBytes = sum [entryBytes k r | (k, r) ← rs]}) rs `shouldSatisfy` either (const True) (const False)
-  it "reports the reads and the peak scratch of the step that finishes a replacement" $ do
-    let w = sealedRow
-        (_, cand) = exchange w fresh [((4, 2, 0), stone)]
-        report = candidateReport cand
-    (reportReads report > 0, reportAttemptedReads report >= reportReads report, reportScratchBytes report > 0) `shouldBe` (True, True, True)
-  it "reports a consumed marker the head passes as no second retirement" $ do
-    let w2 = rock
-        isolated = removeAt w2 fresh (7, 3, 0)
-        both = removeAt w2 isolated (4, 1, 2)
-        second = exchanged w2 both [((4, 1, 2), stone)]
-        retiredBy ret = case stepDiscovery (wEnv w2) (retainedHeader ret) (retainedProvider ret) (allowance (wEnv w2)) of
-          Right (Progress c _) → reportRetired (candidateReport c) + retiredBy (applied c ret)
-          _ → 0
-    retiredBy second `shouldBe` fromIntegral (pendingObligations (retainedHeader second))
-  it "counts every deletion of a candidate in its payload" $ do
-    let w = rock
-        (opened, _) = exchange w fresh [((4, 1, 0), cornerOf stone 1)]
-        (_, closing) = exchange w opened [((4, 1, 0), stone)]
-    reportDeltaBytes (candidateReport closing) `shouldSatisfy` (>= 128 + 3 * 48)
-  it "refuses a membership over a tagged full block and a chain that ends in a family template" $ do
-    let w = sealedRow
-        cut = exchanged w fresh [((4, 2, 0), stone)]
-        h = retainedHeader cut
-        records = retainedRecords cut
-        classNode = case [n | (_, RecMember _ n) ← records] of n : _ → n; [] → ClassNode 0
-        forge h' extra = let rs = Map.toList (Map.fromList (extra <> records)) in retainedFromRecords (h' {hBytes = sum [entryBytes k r | (k, r) ← rs]}) rs
-        col = columnOf 6 2
-    forge h [(KeyRun col 0, RecMaskRun 1 (maskOf 15)), (KeyMember col 0 0, RecMember 1 classNode)] `shouldSatisfy` either (const True) (const False)
-    forge h [(KeyRun col 0, RecMaskRun 1 (maskOf 7)), (KeyMember col 0 0, RecMember 1 classNode)] `shouldSatisfy` either (const False) (const True)
-    forge (h {hNextClass = hNextClass h + 2})
-      [ (KeyRun col 0, RecRun 1)
-      , (KeyMember col 0 0, RecMember 1 (ClassNode (hNextClass h)))
-      , (KeyLink (ClassNode (hNextClass h)), RecChild (ClassNode (hNextClass h + 1)))
-      , (KeyLink (ClassNode (hNextClass h + 1)), RecFamily 4 False)
-      ]
-      `shouldSatisfy` either (const True) (const False)
-  it "traces the calls the provider was asked, and not the records its floor answers filled in" $ do
-    let w = rock
-        narrowed = case stageNarrowing (wEnv w) (retainedHeader fresh) (retainedProvider fresh) (allowance (wEnv w)) (mustTile 4 1 0) (maskOf 7) of
-          Right (NarrowStaged c) → applied c fresh
-          other → error (show other)
-        (_, tr) = stageReplacementTraced (wEnv w) (retainedHeader narrowed) (retainedProvider narrowed) (allowance (wEnv w)) [(mustTile 4 1 0, cornerOf stone 7)]
-    [k | (k@(KeyRun _ _), _) ← traceRecords tr] `shouldBe` []
-    length (traceFloors tr) `shouldSatisfy` (>= 1)
-  it "reports the reads of a replacement the same whatever the size of its steps" $ do
-    let w = sealedRow
-        run allow = case stageReplacementTraced (wEnv w) (retainedHeader fresh) (retainedProvider fresh) allow [(mustTile 4 2 0, stone)] of
-          (Right (ExchangeStaged c), tr) → (reportReads (candidateReport c), length (traceRecords tr) + length (traceFloors tr) + length (traceOrdered tr))
-          other → error (show other)
-        big = allowance (wEnv w)
-    fst (run big {allowReads = 50, allowWrites = 50}) `shouldBe` snd (run big {allowReads = 50, allowWrites = 50})
-    fst (run big {allowReads = 1, allowWrites = 1}) `shouldBe` snd (run big {allowReads = 1, allowWrites = 1})
-    -- the private working records go to the backing and are charged as writes of the step that wrote them: a step's scratch is its own
-    let scratch allow = case stageReplacement (wEnv w) (retainedHeader fresh) (retainedProvider fresh) allow [(mustTile 4 2 0, stone)] of
-          Right (ExchangeStaged c) → reportScratchBytes (candidateReport c)
-          other → error (show other)
-    scratch big {allowReads = 1, allowWrites = 1} `shouldSatisfy` (> 0)
-    scratch big {allowReads = 1, allowWrites = 1} `shouldSatisfy` (<= scratch big)
-  it "makes a mask-11 void over a sealed known mask-14 cavity a new unknown space, not a survivor of the cavity" $ do
-    let w = world (caveRow 2 0 1 3 <> [PatchSpec 1 2 1 4 shaft, PatchSpec 4 2 0 1 (SpecCorner "stone" 14)])
-        (ret, hist) = play w [Swap [((3, 2, 0), stone)], Swap [((4, 2, 0), cornerOf stone 11)]]
-        (sealedFirst, _) = play w [Swap [((3, 2, 0), stone)]]
-        (_, reshape) = exchange w sealedFirst [((4, 2, 0), cornerOf stone 11)]
-        cavity = maybe (error "no component") id (keyAt (compiled (sceneSpec (wScene w))) (4, 2, 0))
-    voidAt w sealedFirst (4, 2, 0) `shouldBe` VoidKnown
-    mismatches w ret hist `shouldBe` []
-    voidAt w ret (4, 2, 0) `shouldBe` VoidUnknown
-    -- the cavity is no survivor of its component: the component's one part is the chamber still joined to the sky, and the new void is
-    -- no part of it
-    fmap (map Just) (observedValue (queryComponentParts (wEnv w) (retainedProvider ret) cavity)) `shouldBe` Right [classOf w ret (2, 2, 0)]
-    classOf w ret (4, 2, 0) `shouldNotBe` classOf w ret (2, 2, 0)
-    observedValue (queryComponentKnown (wEnv w) (retainedProvider ret) cavity) `shouldBe` Right True
-    -- the knowledge it lost is no advance, and the unknown void it holds has its inspection waiting
-    candidateKnowledge reshape `shouldBe` False
-    pendingObligations (retainedHeader ret) `shouldBe` 0
-    replays ret
-  it "lists the void of a restored one-cell source cavity as a part of its component" $ do
-    let edge = bareWorld (SourceSpec ["stone"] [LayerSpec Nothing Nothing "stone" 0] [PatchSpec 0 0 (topEnd - 1) topEnd shaft])
-        key = maybe (error "no component") id (keyAt (compiled (sceneSpec (wScene edge))) (0, 0, topEnd - 1))
-        (ret, hist) = play edge [Swap [((0, 0, topEnd - 1), stone)], Remove (0, 0, topEnd - 1)]
-    voidAt edge ret (0, 0, topEnd - 1) `shouldBe` VoidKnown
-    observedValue (queryComponentKnown (wEnv edge) (retainedProvider ret) key) `shouldBe` Right True
-    fmap length (observedValue (queryComponentParts (wEnv edge) (retainedProvider ret) key)) `shouldBe` Right 1
-    mismatches edge ret hist `shouldBe` []
-  it "keeps an untouched shaft's levels in one class when a cut is added beside it" $ do
-    let w = world (caveRow 2 0 1 4 <> [PatchSpec 1 2 1 4 shaft, PatchSpec 4 2 1 4 shaft])
-        (ret, hist) = play w [Swap [((2, 2, 0), stone)], Swap [((4, 2, 2), stone)]]
-        westClasses = [classOf w ret (1, 2, z) | z ← [0 .. 3]]
-    length (Set.toList (Set.fromList westClasses)) `shouldBe` 1
-    mismatches w ret hist `shouldBe` []
-    replays ret
-  it "keeps a known source ramp known and replayable through a change of its material and back" $ do
-    let edge = bareWorld (SourceSpec ["stone", "slab"] [LayerSpec Nothing Nothing "stone" 0] [PatchSpec 0 0 (topEnd - 1) topEnd (SpecSolid "stone" 1)])
-        c = (0, 0, topEnd - 1)
-        (ret, hist) = play edge [Swap [(c, cellOf "slab" 1)]]
-        (full, hist2) = play edge [Swap [(c, stone)], Swap [(c, cellOf "slab" 1)], Swap [(c, cellOf "stone" 1)]]
-    voidAt edge ret c `shouldBe` VoidKnown
-    pendingObligations (retainedHeader ret) `shouldBe` 0
-    mismatches edge ret hist `shouldBe` []
-    voidAt edge full c `shouldBe` VoidKnown
-    mismatches edge full hist2 `shouldBe` []
-    replays full
-  it "keeps the one known level of a narrowed run known when the run is cut elsewhere" $ do
-    let w = rock
-        narrowAll = [Narrow (4, 1, z) (maskOf 11) | z ← [0 .. 8]]
-        (sealed, hist1) = play w (narrowAll <> [Swap [((5, 1, 4), stone)]])
-        (ret, hist) = play w (narrowAll <> [Swap [((5, 1, 4), stone)], Swap [((4, 1, 8), stone)]])
-    voidAt w sealed (4, 1, 4) `shouldBe` VoidKnown
-    mismatches w sealed hist1 `shouldBe` []
-    voidAt w ret (4, 1, 4) `shouldBe` VoidKnown
-    mismatches w ret hist `shouldBe` []
-  it "keeps the unfinished work of a level of a narrowed run that does not open into the level that was restored" $ do
-    let w = rock
-        both = foldl (\r z → case stageNarrowing (wEnv w) (retainedHeader r) (retainedProvider r) (allowance (wEnv w)) (mustTile 4 1 z) (maskOf 11) of Right (NarrowStaged c) → applied c r; other → error (show other)) fresh [0, 1]
-        restored = exchanged w both [((4, 1, 1), stone)]
-        state ret n = observedValue (queryObligation (wEnv w) (retainedHeader ret) (retainedProvider ret) n)
-    state both 0 `shouldBe` Right (Just Unseen)
-    state restored 0 `shouldBe` Right (Just Unseen)
-  it "describes the boundary of the known parts of a component a replacement cut, page by page" $ do
-    let faceCells = map boundaryCells
-        pagesOf w ret key = go boundaryStart (100 ∷ Int)
-          where
-            go _ 0 = error "boundary paging did not finish"
-            go from fuel = case observedValue (queryKnownBoundary (wEnv w) (retainedProvider ret) key from) of
-              Right (Just page) → pageFaces page <> maybe [] (\next → go next (fuel - 1)) (pageNext page)
-              other → error (show (const () <$> Just other))
-        keyOf w = maybe (error "no component") id (keyAt (compiled (sceneSpec (wScene w))) (1, 2, 0))
-        xs faces = [(rangeXLo r, rangeXHi r) | r ← faceCells faces]
-        open' = openRow
-        (twoKnown, _) = play open' [Swap [((4, 2, 0), stone)]]
-        sealed' = sealedRow
-        (mixed, _) = play sealed' [Swap [((4, 2, 0), stone)], Remove (1, 3, 0)]
-        (neitherKnown, _) = play sealed' [Swap [((4, 2, 0), stone)]]
-        both = pagesOf open' twoKnown (keyOf open')
-        west = pagesOf sealed' mixed (keyOf sealed')
-    -- two known chambers: faces of both, none inside the filled cell, and the filled cell is what lies across the faces beside it
-    both `shouldSatisfy` (not . null)
-    [(a, b) | (a, b) ← xs both, a < 4 && b > 4] `shouldBe` []
-    any (\f → case boundaryAcross f of AcrossTiles r AcrossSolid → rangeXLo r == 4; _ → False) both `shouldBe` True
-    any (\(a, _) → a >= 5) (xs both) `shouldBe` True
-    -- one known chamber and one that is not: only the known one is described
-    west `shouldSatisfy` (not . null)
-    all (\(_, b) → b <= 4) (xs west) `shouldBe` True
-    pagesOf sealed' neitherKnown (keyOf sealed') `shouldBe` []
-  it "keeps a level known after the opening that made it known is sealed, and when the end of its mask run is filled" $ do
-    let w = rock
-        steps = [Narrow (4, 1, z) (maskOf 11) | z ← [0, 1, 2]] <> [Remove (5, 1, 2), Swap [((5, 1, 2), stone)], Swap [((4, 1, 0), stone)]]
-        (ret, hist) = play w steps
-    mismatches w ret hist `shouldBe` []
-  it "includes the run before a neighbour's scan when it ends inside it" $ do
-    let w = world [PatchSpec 5 1 (-1) 4 shaft]
-        steps = [Swap [((5, 1, -1), stone), ((5, 1, 0), stone)]] <> [Remove (4, 1, z) | z ← [0, 1, 2]] <> [Swap [((4, 1, 1), stone)]]
-        (ret, hist) = play w steps
-    mismatches w ret hist `shouldBe` []
-  it "keeps the pending discovery of one chamber when another chamber's edit is made" $ do
-    let w = sealedRow
-        closed = exchanged w fresh [((4, 2, 0), stone)]
-        opened = removeAt w closed (1, 3, 0)
-        east = exchanged w opened [((6, 2, 0), stone)]
-    pendingObligations (retainedHeader east) `shouldBe` pendingObligations (retainedHeader opened)
-    voidAt w east (2, 2, 0) `shouldBe` VoidUnknown
-    let (ret, hist) = play w [Swap [((4, 2, 0), stone)], Remove (1, 3, 0), Swap [((6, 2, 0), stone)]]
-    mismatches w ret hist `shouldBe` []
-  it "consumes only the obligations a rebuild settled: a distant material change leaves a pending passage pending" $ do
-    let w = openRow
-        reopened = removeAt w (exchanged w fresh [((4, 2, 0), stone)]) (4, 2, 0)
-        distant = exchanged w reopened [((7, 4, 0), slab)]
-    pendingObligations (retainedHeader distant) `shouldBe` pendingObligations (retainedHeader reopened)
-    mismatches w (drain w distant) (histExchange w (histRemove w (histExchange w (start w) [((4, 2, 0), stone)]) (4, 2, 0)) [((7, 4, 0), slab)]) `shouldBe` []
-  it "answers the whole-component readers for a component whose one cell became an edited cell" $ do
-    let edge = bareWorld (SourceSpec ["stone"] [LayerSpec Nothing Nothing "stone" 0] [PatchSpec 0 0 (topEnd - 1) topEnd shaft])
-        key = maybe (error "no component") id (keyAt (compiled (sceneSpec (wScene edge))) (0, 0, topEnd - 1))
-        changed = exchanged edge fresh [((0, 0, topEnd - 1), cornerOf stone 7)]
-    observedValue (queryComponentKnown (wEnv edge) (retainedProvider changed) key) `shouldBe` Right True
-    fmap length (observedValue (queryComponentParts (wEnv edge) (retainedProvider changed) key)) `shouldBe` Right 1
-  it "drains and replays an ordinary removal of a cell a replacement filled in source air" $ do
-    let w = openRow
-        (ret, hist) = play w [Swap [((4, 2, 0), stone)], Remove (4, 2, 0)]
-    mismatches w ret hist `shouldBe` []
-    pendingObligations (retainedHeader ret) `shouldBe` 0
-    replays ret
-  it "splits the membership of a rebuilt run whole at either end and in the middle" $ do
-    let w = rock
-        three = [Swap [((4, 1, -1), cornerOf stone 1), ((4, 1, 0), cornerOf stone 1)], Swap [((4, 1, 1), cornerOf stone 1)]]
-    forM' [(4, 1, -1), (4, 1, 0), (4, 1, 1)] $ \cell → do
-      let (ret, hist) = play w (three <> [Remove cell])
-      mismatches w ret hist `shouldBe` []
-      replays ret
-  it "advances knowledge when a narrowing widens a rebuilt known void, and when a replacement uncovers solid under a known one" $ do
-    let w = world [PatchSpec 3 2 (-2) 4 shaft]
-        (known, _) = play w [Swap [((3, 2, 0), cornerOf stone 7)]]
-    case stageNarrowing (wEnv w) (retainedHeader known) (retainedProvider known) (allowance (wEnv w)) (mustTile 3 2 0) (maskOf 3) of
-      Right (NarrowStaged c) → candidateKnowledge c `shouldBe` True
-      other → expectationFailure (show other)
-    let (_, widened) = exchange w known [((3, 2, 0), air)]
-        (full, _) = play w [Swap [((3, 2, 0), air)]]
-        (_, filled) = exchange w full [((3, 2, 0), cornerOf stone 7)]
-    candidateKnowledge widened `shouldBe` True
-    candidateKnowledge filled `shouldBe` False
-  it "neither rebuilds nor advances anything when only the material of a block beside a pending removal changes" $ do
-    let w = gapRow
-        queued = removeAt w fresh (4, 2, 0)
-        (next, candidate) = exchange w queued [((4, 3, 0), slab)]
-    (candidateTerrain candidate, candidateKnowledge candidate) `shouldBe` (True, False)
-    pendingObligations (retainedHeader next) `shouldBe` pendingObligations (retainedHeader queued)
-    authKnowledge (authorityOf next) `shouldBe` authKnowledge (authorityOf queued)
-  it "leaves a source component with no cell unknown to every whole-component reader" $ do
-    let edge = bareWorld (SourceSpec ["stone"] [LayerSpec Nothing Nothing "stone" 0] [PatchSpec 0 0 (topEnd - 1) topEnd shaft])
-        key = maybe (error "no component") id (keyAt (compiled (sceneSpec (wScene edge))) (0, 0, topEnd - 1))
-        prov ret = retainedProvider ret
-        filled = exchanged edge fresh [((0, 0, topEnd - 1), stone)]
-    observedValue (queryComponentKnown (wEnv edge) (prov fresh) key) `shouldBe` Right True
-    observedValue (queryComponentKnown (wEnv edge) (prov filled) key) `shouldBe` Right False
-    observedValue (queryComponentParts (wEnv edge) (prov filled) key) `shouldBe` Right []
-  it "joins every level of a shaft carved through stacked ramps, then cuts it, as the flood does" $ do
-    let w = rampNoShaft
-        steps = [Remove (3, 2, z) | z ← [0 .. 19]] <> [Swap [((3, 2, 8), stone)]]
-        (ret, hist) = play w steps
-    mismatches w ret hist `shouldBe` []
-  it "keeps the levels a shaft no longer joins as classes of their own, one family record whatever the extent" $ do
-    let w = rampWorld
-        steps = [Swap [((3, 2, z), stone), ((3, 2, z + 1), stone)] | z ← [2, 4 .. 12]]
-        (ret, hist) = play w steps
-    mismatches w ret hist `shouldBe` []
-    replays ret
-  it "tells every answer the provider gave a step, whatever its size, as an independent count of its requests does" $ do
-    let w = sealedRow
-    calls ← newIORef (0 ∷ Int)
-    let counted = countingProvider calls (retainedProvider fresh)
-        run allow = stageReplacementTraced (wEnv w) (retainedHeader fresh) counted allow [(mustTile 4 2 0, stone)]
-    (outcome, t) ← pure (run (allowance (wEnv w)))
-    outcome `shouldSatisfy` (\o → case o of Right (ExchangeStaged _) → True; _ → False)
-    n ← readIORef calls
-    -- the counting provider counts the exact and floor requests; the ordered ones are the rest of the trace
-    n `shouldBe` length (traceRecords t) + length (traceFloors t)
-    writeIORef calls 0
-    (outcome', t') ← pure (run ((allowance (wEnv w)) {allowReads = 3, allowWrites = 5}))
-    outcome' `shouldSatisfy` (\o → case o of Right (ExchangeStaged _) → True; _ → False)
-    n' ← readIORef calls
-    n' `shouldBe` length (traceRecords t') + length (traceFloors t')
-  it "names the figures a live history needs, above those of one with no replacement" $ do
-    let w = rock
-        live = fst (play w [Swap [((7, 3, 0), stone)], Swap [((7, 3, 0), air)]])
-        tiny = (allowance (wEnv w)) {allowReads = 1}
-        figure ret = case stageRemoval (wEnv w) (retainedHeader ret) (retainedProvider ret) tiny (mustTile 4 1 2) of
-          Left (CapacityBlocked CapacityReads needed _) → needed
-          other → error (show other)
-    figure live - figure fresh `shouldBe` liveEditReads
-  it "gives a void made again at a closed position a new identity in a history that holds a replacement" $ do
-    let w = rock
-        live = fst (play w [Swap [((7, 3, 0), stone)], Swap [((7, 3, 0), air)]])
-        first = removeAt w live (4, 1, 2)
-        closed = exchanged w first [((4, 1, 2), stone)]
-        again = removeAt w closed (4, 1, 2)
-    classOf w first (4, 1, 2) `shouldSatisfy` (/= Nothing)
-    classOf w again (4, 1, 2) `shouldSatisfy` (/= Nothing)
-    classOf w again (4, 1, 2) `shouldNotBe` classOf w first (4, 1, 2)
-    voidAt w (drain w again) (4, 1, 2) `shouldBe` VoidUnknown
-  it "keeps the sequence of an obligation a replacement consumed, and issues the next one after it" $ do
-    let w = openRow
-        queued = removeAt w fresh (4, 3, 0)
-        consumed = exchanged w queued [((4, 3, 0), stone)]
-        seqState ret n = observedValue (queryObligation (wEnv w) (retainedHeader ret) (retainedProvider ret) n)
-        next = removeAt w consumed (3, 3, 0)
-    seqState queued 0 `shouldBe` Right (Just Unseen)
-    seqState consumed 0 `shouldBe` Right (Just Expanded)
-    seqState next 0 `shouldBe` Right (Just Expanded)
-    seqState next 1 `shouldBe` Right (Just Unseen)
-    -- two obligations of separate spaces: the replacement consumes only the one of the space it touches
-    let w2 = rock
-        isolated = removeAt w2 fresh (7, 3, 0)
-        both = removeAt w2 isolated (4, 1, 2)
-        second = exchanged w2 both [((4, 1, 2), stone)]
-        seqState2 ret n = observedValue (queryObligation (wEnv w2) (retainedHeader ret) (retainedProvider ret) n)
-    seqState2 second 0 `shouldBe` Right (Just Unseen)
-    seqState2 second 1 `shouldBe` Right (Just Expanded)
-    pendingObligations (retainedHeader (drain w2 second)) `shouldBe` 0
-  it "refuses a membership no run holds, a void index the cell lacks and a forged class, each with the bytes right" $ do
-    let w = sealedRow
-        cut = exchanged w fresh [((4, 2, 0), stone)]
-        h = retainedHeader cut
-        records = retainedRecords cut
-        withBytes rs = h {hBytes = sum [entryBytes k r | (k, r) ← rs]}
-        classNode = head' [n | (_, RecMember _ n) ← records]
-        head' xs = case xs of x : _ → x; [] → ClassNode 0
-        forge extra = let rs = Map.toList (Map.fromList (extra <> records)) in retainedFromRecords (withBytes rs) rs
-    forge [(KeyMember (columnOf 7 4) 0 0, RecMember 3 classNode)] `shouldSatisfy` isLeft'
-    forge [(KeyMember (columnOf 1 2) 1 0, RecMember 1 classNode)] `shouldSatisfy` isLeft'
-    forge [(KeyLink (ClassNode 99), RecRoot (Root 1 True))] `shouldSatisfy` isLeft'
-    retainedFromRecords (withBytes records) records `shouldSatisfy` isRight'
-  it "answers the same through both providers and refuses a void index the cell lacks" $ do
-    let w = sealedRow
-        cut = exchanged w fresh [((4, 2, 0), stone)]
-        viaRecords = recordProvider (retainedHeader cut) (Map.fromList (retainedRecords cut))
-        classVia p c = observedValue (queryClass (wEnv w) p (mustTile 2 2 0) c)
-    classVia viaRecords 0 `shouldBe` classVia (retainedProvider cut) 0
-    [classVia (retainedProvider cut) i | i ← [1, -1]] `shouldBe` [Right Nothing, Right Nothing]
-    let air' = removeAt w fresh (4, 3, 0)
-    [observedValue (queryClass (wEnv w) (retainedProvider air') (mustTile 4 3 0) i) | i ← [1, -1]] `shouldBe` [Right Nothing, Right Nothing]
-  it "keeps two chambers one class by the first of two routes and parts them by the second, known and unknown" $ do
-    forM' [twoRoutes True, twoRoutes False] $ \w → do
-      let (first, hist1) = play w [Swap [((4, 2, 0), stone)]]
-          (second, hist2) = play w [Swap [((4, 2, 0), stone)], Swap [((4, 3, 0), stone)]]
-      mismatches w first hist1 `shouldBe` []
-      mismatches w second hist2 `shouldBe` []
-      classOf w first (2, 2, 0) `shouldBe` classOf w first (6, 2, 0)
-      classOf w second (2, 2, 0) `shouldNotBe` classOf w second (6, 2, 0)
-      replays second
-  it "keeps an isolated replacement corner's root when a distant ramp is changed and then filled" $ do
-    let edge = bareWorld (SourceSpec ["stone", "slab"] [LayerSpec Nothing Nothing "stone" 0] [PatchSpec 0 0 (topEnd - 1) topEnd (SpecSolid "stone" 1)])
-        c = (0, 0, topEnd - 1)
-        (ret, _) = play edge [Swap [((2, 2, 0), cornerOf stone 7)], Swap [(c, cellOf "slab" 1)], Swap [(c, stone)]]
-    observedValue (queryClass (wEnv edge) (retainedProvider ret) (mustTile 2 2 0) 0) `shouldSatisfy` either (const False) (maybe False (const True))
-    replays ret
-  it "records a cell restored between filled neighbours in the class it joined, beside sealed space above it" $ do
-    let (ret, hist) = play openRow [Swap [((3, 2, 0), stone)], Swap [((5, 2, 0), stone)], Swap [((4, 2, 0), stone)], Remove (4, 2, 1), Remove (4, 2, 0)]
-    voidAt openRow ret (4, 2, 0) `shouldBe` VoidUnknown
-    voidAt openRow ret (4, 2, 1) `shouldBe` VoidUnknown
-    mismatches openRow ret hist `shouldBe` []
-    replays ret
-  it "keeps a neighbouring column's source ramps apart wherever an earlier closure ended their pieces" $ do
-    let w = rampWorld
-        steps = [Swap [((3, 2, 8), stone)]] <> [Remove (5, 2, z) | z ← [5 .. 11]] <> [Swap [((5, 2, 8), stone)]]
-    forM' [play w steps, playUndrained w steps] $ \(ret, hist) → do
-      mismatches w (drain w ret) hist `shouldBe` []
-      replays ret
-  it "keeps a ramp column's classes apart where a closure of the shaft beside it ended their pieces, and a run removed beside it is cut" $ do
-    let w = worldOf (Scene "ramp column" (SourceSpec ["stone"] [LayerSpec Nothing Nothing "stone" 0] [PatchSpec 3 2 0 16 shaft, PatchSpec 4 2 0 16 (SpecSolid "stone" 1)]) (Window (2, 6) (1, 4) (-1, 17)) Nothing)
-        steps = [Swap [((3, 2, 8), stone)]] <> [Remove (5, 2, z) | z ← [5 .. 11]] <> [Swap [((5, 2, 8), stone)]]
-    forM' [play w steps, playUndrained w steps] $ \(ret, hist) → do
-      mismatches w (drain w ret) hist `shouldBe` []
-      replays ret
-  it "keeps the known level of a rebuilt run known through the seal of its opening and the fill of the run's end" $ do
-    let w = world [PatchSpec 5 2 (-2) 4 shaft]
-        narrowAll = [Narrow (4, 2, z) (maskOf 11) | z ← [0 .. 3]]
-        steps = narrowAll <> [Swap [((5, 2, 1), stone)], Swap [((4, 2, 3), stone)]]
-        (ret, hist) = play w steps
-    mismatches w ret hist `shouldBe` []
-    replays ret
-  it "keeps the class a rebuilt run shares with a shaft when the level beside it is opened again" $ do
-    let w = world [PatchSpec 5 2 (-2) 4 shaft]
-        (ret, hist) = play w [Narrow (4, 2, 1) (maskOf 11), Narrow (4, 2, 2) (maskOf 11), Swap [((5, 2, 1), stone)], Swap [((4, 2, 1), air)]]
-    mismatches w ret hist `shouldBe` []
-    replays ret
-  it "completes a cut whose working state far exceeds a step's scratch, in steps whose scratch stays within their allowance" $ do
-    let w = rampWorld
-        pair = [(mustTile 3 2 5, stone), (mustTile 3 2 9, stone)]
-        tight = (allowance (wEnv w)) {allowScratchBytes = 4096, allowWrites = 4, allowReads = 16}
-        outcome = stageReplacementTraced (wEnv w) (retainedHeader fresh) (retainedProvider fresh) tight pair
-    case fst outcome of
-      Right (ExchangeStaged c) → reportScratchBytes (candidateReport c) `shouldSatisfy` (<= 4096)
-      other → expectationFailure (show other)
-  it "refuses a preparation whose private backing does not fit the store's capacity, and names the figures" $ do
-    let w = sealedRow
-        nearlyFull = (retainedHeader fresh) {hBytes = limitRetainedBytes (envLimits (wEnv w)) - 4000}
-    case stageReplacement (wEnv w) nearlyFull (retainedProvider fresh) (allowance (wEnv w)) [(mustTile 4 2 0, stone)] of
-      Left (CapacityBlocked CapacityRetainedBytes needed available) → (needed, available) `shouldSatisfy` (\(n, a) → n > a)
-      other → expectationFailure (show other)
-  it "restores two levels of one member to their sources in one request" $ do
-    let w = rampWorld
-        other = cellOf "stone" 1
-        (ret, hist) =
-          play
-            w
-            [ Swap [((4, 2, 4), stone), ((4, 2, 5), stone)]
-            , Swap [((4, 2, 4), other), ((4, 2, 5), other)]
-            , Swap [((4, 2, 4), cellOf "slab" 1), ((4, 2, 5), cellOf "slab" 1)]
-            ]
-    mismatches w ret hist `shouldBe` []
-    replays ret
-  it "leaves a narrowed level that no portal joins to the edit as it was, known or not" $ do
-    let edge = bareWorld (SourceSpec ["stone"] [LayerSpec Nothing Nothing "stone" 0] [])
-        top = topEnd - 1
-        narrowAt r z = case stageNarrowing (wEnv edge) (retainedHeader r) (retainedProvider r) (allowance (wEnv edge)) (mustTile 0 0 z) (maskOf 11) of
-          Right (NarrowStaged c) → applied c r
-          other → error (show other)
-        both = foldl narrowAt fresh [top - 1, top]
-        restored = exchanged edge both [((0, 0, top - 1), stone)]
-        state r n = observedValue (queryObligation (wEnv edge) (retainedHeader r) (retainedProvider r) n)
-    voidAt edge restored (0, 0, top) `shouldBe` voidAt edge both (0, 0, top)
-    state restored 1 `shouldBe` Right (Just Unseen)
-    pendingObligations (retainedHeader restored) `shouldBe` 1
-  it "finishes the inspection of a narrowed level whose class the rebuild made" $ do
-    let w = rock
-        opened = drain w (removeAt w fresh (5, 1, 0))
-        narrowed = case stageNarrowing (wEnv w) (retainedHeader opened) (retainedProvider opened) (allowance (wEnv w)) (mustTile 4 1 0) (maskOf 11) of
-          Right (NarrowStaged c) → applied c opened
-          other → error (show other)
-        filled = exchanged w narrowed [((5, 1, 0), stone)]
-    pendingObligations (retainedHeader narrowed) `shouldBe` 1
-    pendingObligations (retainedHeader filled) `shouldBe` 0
-  it "counts a record the provider had not supplied as an attempt and not as an answer, across a suspension and its resumption" $ do
-    let w = sealedRow
-        big = allowance (wEnv w)
-        withheld = unorderedProvider (\k → Unavailable k) (\c z → Unavailable (KeyRun c z))
-    case beginReplacement (wEnv w) (retainedHeader fresh) [(mustTile 4 2 0, stone)] of
-      PreparedProgress p0 → case stepReplacementTraced (wEnv w) (retainedHeader fresh) withheld big p0 of
-        (Right (PreparedSuspended _ p1), t1) → do
-          let go p acc = case stepReplacementTraced (wEnv w) (retainedHeader fresh) (retainedProvider fresh) big p of
-                (Right (PreparedStaged c), t) → (c, acc <> t)
-                (Right (PreparedProgress p'), t) → go p' (acc <> t)
-                other → error (show (fst other))
-              (cand, tr) = go p1 t1
-              answers = length (traceRecords tr) + length (traceFloors tr) + length (traceOrdered tr)
-          (reportReads (candidateReport cand), reportAttemptedReads (candidateReport cand)) `shouldBe` (answers, answers + 1)
-        other → expectationFailure (show (fst other))
-      other → expectationFailure (show other)
-  it "refuses a piece that names a void index a source cell does not have" $ do
-    let w = openRow
-        cut = exchanged w fresh [((4, 2, 0), stone)]
-        h = retainedHeader cut
-        records = retainedRecords cut
-        forged = [(KeyPiece key z y x 1, v) | (KeyPiece key z y x 0, v) ← take 1 [r | r@(KeyPiece {}, _) ← records]]
-        rs = Map.toList (Map.fromList (forged <> records))
-    forged `shouldSatisfy` (not . null)
-    retainedFromRecords (h {hBytes = sum [entryBytes k r | (k, r) ← rs]}) rs `shouldSatisfy` isLeft'
+identitySpecs ∷ Spec
+identitySpecs = describe "the header and the records of a replacement" $ do
+  it "records no replacement until one is staged and names a void a replacement opens by its birth" $ do
+    let w = field
+        ret0 = fresh
+        ret1 = place w ret0 [entry w (3, 3, 4) (side "stone" 1)]
+    hReplaced (retainedHeader ret0) `shouldBe` False
+    hReplaced (retainedHeader ret1) `shouldBe` True
+    authContent (hAuthority (retainedHeader ret1)) `shouldBe` authContentNext (retainedHeader ret0)
+    retainedExactRuns ret1 `shouldSatisfy` (not . null)
+  it "refuses a state that holds what a replacement makes under a header that records none" $ do
+    let w = field
+        ret = place w fresh [entry w (3, 3, 4) (side "stone" 1)]
+    retainedFromRecords ((retainedHeader ret) {hReplaced = False}) (retainedRecords ret) `shouldSatisfy` (\r → case r of Left (MalformedRecord _) → True; _ → False)
   where
-    replays ret = case retainedFromRecords (retainedHeader ret) (retainedRecords ret) of
-      Left e → expectationFailure (show e)
-      Right again → retainedRecords again `shouldBe` retainedRecords ret
-    isLeft' = either (const True) (const False)
-    isRight' = either (const False) (const True)
+    authContentNext h = let Revision n = authContent (hAuthority h) in Revision (n + 1)
 
--- | Two chambers joined by a passage and by a bypass beside it; the first has a shaft to the sky when @known@.
-twoRoutes ∷ Bool → World
-twoRoutes known = world (caveRow 2 0 1 7 <> caveRow 3 0 3 5 <> [PatchSpec 1 2 1 4 shaft | known])
+-- ---------------------------------------------------------------------------
+-- The volume relations
 
--- | The stacked ramps of 'rampWorld' with no shaft through them.
-rampNoShaft ∷ World
-rampNoShaft =
-  worldOf
-    ( Scene
-        "ramps"
-        (SourceSpec ["stone", "slab"] [LayerSpec Nothing (Just 0) "stone" 0, LayerSpec (Just 0) (Just 16) "slab" 1, LayerSpec (Just 16) (Just 20) "stone" 0] [])
-        (Window (2, 6) (1, 4) (-1, 23))
-        (Just 20)
-    )
+-- | Every cell of the catalog of one material.
+catalog ∷ [Cell]
+catalog = Air : [side "stone" n | n ← [0 .. 15]] <> [corner "stone" m | m ← [1 .. 15]]
+
+cellHasVoid ∷ Cell → Bool
+cellHasVoid = not . null . cellComponents . openingsOf
+
+volumeSpecs ∷ Spec
+volumeSpecs = describe "the volume two cells share" $ do
+  it "keeps the known void of a cell exactly when the final void shares positive volume with it, and gains when it widens" $ do
+    let w = field
+        c = (3, 3, 5)
+        tile = mustTile 3 3 5
+        widens x y = or (zipWith (<) (heightsOf y) (heightsOf x))
+    forM_ catalog $ \x → do
+      -- the cell over open sky holds x, which keeps the known void of the sky when it has one
+      let held = if x == Air then fresh else place w fresh [entry w c x]
+      forM_ [y | y ← catalog, y /= x] $ \y → case stage w held [CellReplacement tile x y] of
+        Right (PlaceStaged cand) → do
+          let next = applied cand held
+              kept = cellHasVoid x && oracleVoidsShare x y
+              expected
+                | not (cellHasVoid y) = NoVoidHere
+                | kept = VoidKnown
+                | otherwise = VoidUnknown
+          (show (x, y), cellVoid (knowledgeOf w next c)) `shouldBe` (show (x, y), expected)
+          (show (x, y), candidateKnowledge cand) `shouldBe` (show (x, y), kept && widens x y)
+        other → expectationFailure (show (x, y) <> ": " <> show other)
+
+-- ---------------------------------------------------------------------------
+-- Ceilings
+
+ceilingSpecs ∷ Spec
+ceilingSpecs = describe "the resources of a replacement" $ do
+  it "does not depend on the height of the run it splits, and is held by the smallest valid configuration" $ do
+    let w = field
+        col = columnAt' 3 3
+        -- a run of the given height over source air, as the records of a header that holds only it
+        withRun hi =
+          let record = RecRun hi
+              hdr = (retainedHeader fresh) {hBytes = entryBytes (KeyRun col 5) record}
+           in either (error . show) id (retainedFromRecords hdr [(KeyRun col 5, record)])
+        request ret = [entryFrom w ret (3, 3, 7) stoneFull]
+        measure ret = case stage w ret (request ret) of
+          Right (PlaceStaged c) → (reportReads (candidateReport c), reportWrites (candidateReport c))
+          other → error (show other)
+        smallest =
+          either
+            (error . show)
+            id
+            ( mkDiscoveryLimits
+                DiscoverySpec
+                  { specBatchUpdates = 1
+                  , specInspectedRecords = toInteger worstNarrowReads
+                  , specDeltaRecords = toInteger worstNarrowWrites
+                  , specDeltaBytes = toInteger minimumDeltaBytes
+                  , specScratchBytes = toInteger minimumScratchBytes
+                  , specPendingObligations = 1
+                  , specRetainedBytes = toInteger minimumRetainedBytes
+                  , specBoundaryFaces = toInteger minimumBoundaryFaces
+                  }
+            )
+        tight = rigEnv (newRig smallest (worldScene w))
+    forM_ [20, 1000000, topEnd - 1] $ \hi → do
+      let ret = withRun (fromInteger hi)
+          (reads', writes') = measure ret
+      reads' `shouldSatisfy` (<= worstPlaceReads)
+      writes' `shouldSatisfy` (<= worstPlaceWrites)
+      case stageReplacement tight (retainedHeader ret) (retainedProvider ret) (allowanceOf smallest) (request ret) of
+        Right (PlaceStaged _) → pure ()
+        other → expectationFailure ("the smallest configuration: " <> show other)
+  it "stays within the figures of a pair and is refused with the resource when its allowance is one short" $ do
+    let w = field
+        base = foldl (\r c → removeAt w r c) fresh ([(x, 3, z) | x ← [2, 3, 4], z ← [3, 2, 1, 0]])
+        request = [entryFrom w base (2, 3, 2) (corner "stone" 7), entryFrom w base (3, 3, 2) (corner "stone" 7)]
+        env = worldEnv w
+        run a = stageReplacement env (retainedHeader base) (retainedProvider base) a request
+    case run (allowance env) of
+      Right (PlaceStaged c) → do
+        let report = candidateReport c
+            reads' = reportReads report
+            writes' = reportWrites report
+        reads' `shouldSatisfy` (<= worstPlaceReads)
+        writes' `shouldSatisfy` (<= worstPlaceWrites)
+        case run ((allowance env) {allowReads = reads'}) of
+          Right (PlaceStaged _) → pure ()
+          other → expectationFailure ("the exact read allowance failed: " <> show other)
+        case run ((allowance env) {allowReads = reads' - 1}) of
+          Left (CapacityBlocked CapacityReads _ _) → pure ()
+          other → expectationFailure ("one read short: " <> show other)
+        case run ((allowance env) {allowWrites = writes'}) of
+          Right (PlaceStaged _) → pure ()
+          other → expectationFailure ("the exact write allowance failed: " <> show other)
+        case run ((allowance env) {allowWrites = writes' - 1}) of
+          Left (CapacityBlocked CapacityWrites _ _) → pure ()
+          other → expectationFailure ("one write short: " <> show other)
+      other → expectationFailure (show other)
+
+-- ---------------------------------------------------------------------------
+-- The frontier, the integrity of an obligation and the facts of a trace
+
+integritySpecs ∷ Spec
+integritySpecs = describe "obligations and the facts a replacement reads" $ do
+  it "names the obligations a refused request needs, not a larger figure" $ do
+    let w = field
+        one = rigEnv (newRig limitedFrontier (worldScene w))
+        base = removeAt w fresh (1, 1, 3)
+        request = [entryFrom w base (3, 3, 5) (side "stone" 1)]
+    pendingObligations (retainedHeader base) `shouldBe` 1
+    stageReplacement one (retainedHeader base) (retainedProvider base) (allowanceOf limitedFrontier) request
+      `shouldBe` Left (CapacityBlocked CapacityObligations 2 1)
+    -- one of two entries changes only a material, so one obligation is needed
+    let placed = place w fresh [entry w (3, 3, 5) (side "stone" 1)]
+        both = [entryFrom w placed (3, 3, 5) (side "slab" 1), entryFrom w placed (4, 3, 5) (side "stone" 1)]
+        roomy = rigEnv (newRig limitedFrontier (worldScene w))
+    stageReplacement roomy (retainedHeader placed) (retainedProvider placed) (allowanceOf limitedFrontier) both
+      `shouldBe` Left (CapacityBlocked CapacityObligations 2 1)
+  it "refuses an obligation that names a cell no edit holds in a history that holds no replacement, and finishes it after one" $ do
+    let w = field
+        tile = mustTile 3 3 3
+        todo = RecTodo (Todo tile 1)
+        header replaced = (retainedHeader fresh) {hTail = 1, hBytes = entryBytes (KeyTodo 0) todo, hReplaced = replaced}
+        retained replaced = either (error . show) id (retainedFromRecords (header replaced) [(KeyTodo 0, todo)])
+        step r = stepDiscovery (worldEnv w) (retainedHeader r) (retainedProvider r) (allowance (worldEnv w))
+    step (retained False) `shouldBe` Left (Corrupt (ObligationNotEdited tile))
+    case step (retained True) of
+      Right (Progress _ _) → pure ()
+      other → expectationFailure (show other)
+  it "lists no more facts than the ceiling, on success and on a late suspension, over two disjoint windows of distinct runs" $ do
+    let w = field
+        centres = [(2, 3, 5), (6, 3, 5)] ∷ [Cell3]
+        window = [(x, y, z) | (cx, cy, cz) ← centres, x ← [cx - 1 .. cx + 1], y ← [cy - 1 .. cy + 1], z ← [cz - 1 .. cz + 1]]
+        -- a cell that rises above another's surface while it gains void elsewhere and keeps volume with it
+        (old, new) = case [(x, y) | x ← catalog, x /= Air, cellHasVoid x, y ← catalog, y /= x, oracleSolidAdded x y, or (zipWith (<) (heightsOf y) (heightsOf x)), oracleVoidsShare x y] of
+          pair : _ → pair
+          [] → error "no reshape in the catalog"
+        chain col = [(KeyLink (RunNode col (1000 + i)), if i == 64 then RecRoot (Root 70 True) else RecChild (RunNode col (1001 + i))) | i ← [0 .. 64]]
+        -- every window cell holds a run of its own: an air run naming its own void, or at a centre the old cell on the chain
+        runAt (x, y, z)
+          | (x, y, z) `elem` centres = (KeyRun (columnAt' x y) (fromInteger z), RecRunWith (fromInteger z + 1) (RunValue (BodyExact old) (Just (RunNode (columnAt' x y) 1000))))
+          | otherwise = (KeyRun (columnAt' x y) (fromInteger z), RecRunWith (fromInteger z + 1) (RunValue BodyAir (Just (BornNode (Revision 1) (mustTile x y z)))))
+        records = map runAt window <> concat [chain (columnAt' x y) | (x, y, _) ← centres]
+        header = (retainedHeader fresh) {hReplaced = True, hAuthority = (hAuthority (retainedHeader fresh)) {authContent = Revision 10}, hBytes = sum [entryBytes k r | (k, r) ← records]}
+        ret = either (error . show) id (retainedFromRecords header records)
+        request = [entryFrom w ret c new | c ← centres]
+        run provider = stageReplacementTraced (worldEnv w) (retainedHeader ret) provider (allowance (worldEnv w)) request
+        facts (ReadSet rs fl) = length rs + length fl
+    length window `shouldBe` 54
+    case run (retainedProvider ret) of
+      (Right (PlaceStaged c), trace) → do
+        facts trace `shouldSatisfy` (<= worstPlaceReads)
+        reportReads (candidateReport c) `shouldSatisfy` (<= worstPlaceReads)
+        -- both chains were walked to their roots, and every window cell is a floor answer
+        length [() | (KeyLink _, _) ← readRecords trace] `shouldBe` 130
+        length (readFloors trace) `shouldBe` 54
+      other → expectationFailure (show other)
+    -- the second chain is withheld after 89 answered link reads
+    let withheld = KeyLink (RunNode (columnAt' 6 3) 1024)
+        provider = (retainedProvider ret) {fetchRecord = \k → if k == withheld then Unavailable k else fetchRecord (retainedProvider ret) k}
+    case run provider of
+      (Right (PlaceSuspended key), trace) → do
+        key `shouldBe` withheld
+        facts trace `shouldSatisfy` (<= worstPlaceReads)
+        -- the same trace with the run records the floor answers derive would be over the ceiling
+        facts trace + length (readFloors trace) `shouldSatisfy` (> worstPlaceReads)
+      other → expectationFailure (show other)
+  it "removes a cell between two air runs of other voids within the smallest allowance, with the three longest chains walked" $ do
+    let w = field
+        col = columnAt' 3 3
+        -- long chains of the kind union by size builds (a root of 2^62 members is 62 hops away), which one more join lengthens by one
+        chain c = [(KeyLink (RunNode c (1000 + i)), if i == 62 then RecRoot (Root (2 ^ (62 ∷ Int)) False) else RecChild (RunNode c (1001 + i))) | i ← [0 .. 62]]
+        chainCols = [columnAt' 5 5, columnAt' 6 6, columnAt' 7 7]
+        -- the ramp lies over source stone, so removing it opens a void that joins both neighbours' voids
+        runs =
+          [ (KeyRun col 1, RecRunWith 2 (RunValue BodyAir (Just (RunNode (columnAt' 5 5) 1000))))
+          , (KeyRun col 2, RecRunWith 3 (RunValue (BodyExact (side "stone" 1)) (Just (RunNode (columnAt' 6 6) 1000))))
+          , (KeyRun col 3, RecRunWith 4 (RunValue BodyAir (Just (RunNode (columnAt' 7 7) 1000))))
+          ]
+        records = runs <> concatMap chain chainCols
+        header = (retainedHeader fresh) {hReplaced = True, hAuthority = (hAuthority (retainedHeader fresh)) {authContent = Revision 10}, hBytes = sum [entryBytes k r | (k, r) ← records]}
+        ret = either (error . show) id (retainedFromRecords header records)
+        smallest =
+          either
+            (error . show)
+            id
+            ( mkDiscoveryLimits
+                DiscoverySpec
+                  { specBatchUpdates = 1
+                  , specInspectedRecords = toInteger worstNarrowReads
+                  , specDeltaRecords = toInteger worstNarrowWrites
+                  , specDeltaBytes = toInteger minimumDeltaBytes
+                  , specScratchBytes = toInteger minimumScratchBytes
+                  , specPendingObligations = 1
+                  , specRetainedBytes = 50331648
+                  , specBoundaryFaces = toInteger minimumBoundaryFaces
+                  }
+            )
+        tight = rigEnv (newRig smallest (worldScene w))
+        -- the floor beyond the upper neighbour is not one the removal may need: the provider has not supplied it
+        withheld = (retainedProvider ret) {fetchFloorRun = \c z → if c == col && z == 4 then Unavailable (KeyRun c z) else fetchFloorRun (retainedProvider ret) c z}
+    case stageRemovalTraced tight (retainedHeader ret) withheld (allowanceOf smallest) (mustTile 3 3 2) of
+      (Right (Staged c), _) → do
+        reportReads (candidateReport c) `shouldSatisfy` (<= worstNarrowReads)
+        -- and the three voids are one class once it is applied
+        let joined = applied c ret
+            classOf c' = nodeClass w joined (RunNode c' 1000)
+        map classOf chainCols `shouldSatisfy` (\cs → all (== head' cs) cs)
+      other → expectationFailure (show other)
+  it "names the retained bytes a request needs on top of a nearly full base" $ do
+    let w = field
+        smallest =
+          either
+            (error . show)
+            id
+            ( mkDiscoveryLimits
+                DiscoverySpec
+                  { specBatchUpdates = 1
+                  , specInspectedRecords = 100000
+                  , specDeltaRecords = 100000
+                  , specDeltaBytes = 1048576
+                  , specScratchBytes = 4194304
+                  , specPendingObligations = 65536
+                  , specRetainedBytes = toInteger minimumRetainedBytes
+                  , specBoundaryFaces = 1024
+                  }
+            )
+        tight = rigEnv (newRig smallest (worldScene w))
+        records = [(KeyRun (columnAt' i 9) 0, RecRun 1) | i ← [0 .. 21]]
+        header = (retainedHeader fresh) {hBytes = sum [entryBytes k r | (k, r) ← records]}
+        ret = either (error . show) id (retainedFromRecords header records)
+    -- 22 runs and the header hold 2,064 bytes; a void opened with a run that names it and an obligation add 256
+    headerBytes + hBytes header `shouldBe` 2064
+    stageReplacement tight (retainedHeader ret) (retainedProvider ret) (allowanceOf smallest) [entry w (3, 3, 3) Air]
+      `shouldBe` Left (CapacityBlocked CapacityRetainedBytes 2320 minimumRetainedBytes)
+    -- with the writes spent too, the refusal names the resource that stopped it
+    stageReplacement tight (retainedHeader ret) (retainedProvider ret) ((allowanceOf smallest) {allowWrites = 1}) [entry w (3, 3, 3) Air]
+      `shouldBe` Left (CapacityBlocked CapacityWrites worstPlaceWrites 1)
+  it "stages an exchange that moves an override from one column to another when the base fills the retained bytes" $ do
+    let w = field
+        smallest =
+          either
+            (error . show)
+            id
+            ( mkDiscoveryLimits
+                DiscoverySpec
+                  { specBatchUpdates = 1
+                  , specInspectedRecords = 100000
+                  , specDeltaRecords = 100000
+                  , specDeltaBytes = 1048576
+                  , specScratchBytes = 4194304
+                  , specPendingObligations = 65536
+                  , specRetainedBytes = toInteger minimumRetainedBytes
+                  , specBoundaryFaces = 1024
+                  }
+            )
+        tight = rigEnv (newRig smallest (worldScene w))
+        -- 22 plain runs and one exact override fill the header and the retained bytes exactly
+        records = [(KeyRun (columnAt' i 9) 0, RecRun 1) | i ← [0 .. 21]] <> [(KeyRun (columnAt' 4 3) 3, RecRunWith 4 (RunValue (BodyExact slabFull) Nothing))]
+        header = (retainedHeader fresh) {hReplaced = True, hBytes = sum [entryBytes k r | (k, r) ← records]}
+        ret = either (error . show) id (retainedFromRecords header records)
+        request = [entryFrom w ret (3, 3, 3) slabFull, entryFrom w ret (4, 3, 3) stoneFull]
+    headerBytes + hBytes header `shouldBe` minimumRetainedBytes
+    forM_ (orders request) $ \order → case stageReplacement tight (retainedHeader ret) (retainedProvider ret) (allowanceOf smallest) order of
+      Right (PlaceStaged c) → retainedBytes (applied c ret) `shouldBe` minimumRetainedBytes
+      other → expectationFailure (show other)
+  it "refuses a state that names a void born by an edit that has not happened" $ do
+    let born r = BornNode (Revision (r ∷ Word64)) (mustTile 3 3 2)
+        auth = hAuthority (retainedHeader fresh)
+        replayed record =
+          let records = [record]
+              header = (retainedHeader fresh) {hReplaced = True, hAuthority = auth {authContent = Revision 10}, hBytes = sum [entryBytes k v | (k, v) ← records]}
+           in retainedFromRecords header records
+        col = columnAt' 3 3
+        refused = (\x → case x of Left (MalformedRecord _) → True; _ → False)
+    replayed (KeyLink (born 11), RecRoot (Root 1 True)) `shouldSatisfy` refused
+    replayed (KeyLink (RunNode col 7), RecChild (born 11)) `shouldSatisfy` refused
+    replayed (KeyRun col 2, RecRunWith 3 (RunValue BodyAir (Just (born 11)))) `shouldSatisfy` refused
+    replayed (KeyLink (born 10), RecRoot (Root 1 True)) `shouldSatisfy` (either (const False) (const True))
+  where
+    limitedFrontier =
+      either
+        (error . show)
+        id
+        ( mkDiscoveryLimits
+            DiscoverySpec
+              { specBatchUpdates = 1
+              , specInspectedRecords = 100000
+              , specDeltaRecords = 100000
+              , specDeltaBytes = 1048576
+              , specScratchBytes = 4194304
+              , specPendingObligations = 1
+              , specRetainedBytes = 50331648
+              , specBoundaryFaces = 1024
+              }
+        )
+
+-- | The first of a nonempty list, or a node that no list names.
+head' ∷ [Node] → Node
+head' (x : _) = x
+head' [] = RunNode (columnAt' 0 0) 0

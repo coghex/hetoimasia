@@ -47,6 +47,7 @@ module Hetoimasia.Terrain.Resident
   , residentPacked
   , residentCell
   , residentSegments
+  , residentSegmentAt
   , residentColumns
 
     -- * Accounting
@@ -204,6 +205,12 @@ residentCell palette resident tile = case residentPacked resident tile of
 -- | A column's known segments in ascending level order.
 residentSegments ∷ Resident → Column → [Segment]
 residentSegments (Resident columns) column = maybe [] Map.elems (Map.lookup column columns)
+
+-- | The segment holding one level of a column, when that level is known. One lookup: the column's other segments are not visited.
+residentSegmentAt ∷ Resident → Column → Int64 → Maybe Segment
+residentSegmentAt (Resident columns) column level = do
+  (_, segment) ← Map.lookup column columns >>= Map.lookupLE level
+  if toInteger level < segmentEnd segment then Just segment else Nothing
 
 -- | The columns with at least one known segment.
 residentColumns ∷ Resident → [Column]

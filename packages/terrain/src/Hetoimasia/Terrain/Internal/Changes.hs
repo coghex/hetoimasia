@@ -2,7 +2,7 @@
 --
 -- Private to the package: the constructor is reachable only from inside, so a
 -- value is always canonical. Per column the overlay is a sorted set of
--- disjoint half-open runs keyed by lower level, each holding a 'Retained'
+-- disjoint half-open runs keyed by lower level, each holding a 'ChangeRun'
 -- value: a source-relative tag or an exact final cell. No two adjacent runs
 -- hold equal values, and a column with no run has no entry. A level whose
 -- final cell equals its source cell has no run ('retainFinal').
@@ -11,7 +11,7 @@
 module Hetoimasia.Terrain.Internal.Changes
   ( Changes (..)
   , Replacement (..)
-  , Retained (..)
+  , ChangeRun (..)
   , Rewrite (..)
   , emptyChanges
   , replacementRunMap
@@ -42,7 +42,7 @@ data Replacement
 -- | What one retained run holds: a source-relative tag, or the exact final cell
 -- of every level it covers whatever the source holds there. An exact cell is a
 -- solid with a nonzero corner mask when it is a corner solid, never air.
-data Retained
+data ChangeRun
   = Tagged !Replacement
   | Exact !Cell
   deriving stock (Eq, Show)
@@ -52,7 +52,7 @@ data Rewrite
   = -- | Leave the level as it is.
     Keep
   | -- | The level now holds this value.
-    Set !Retained
+    Set !ChangeRun
   | -- | The level now holds no run and reads the source.
     Clear
 
@@ -60,7 +60,7 @@ data Rewrite
 -- of the runs that carry a payload word (a mask or an exact cell) and of the
 -- exact ones among those.
 data Changes = Changes
-  { changeColumns ∷ !(Map Column (IntervalMap Retained))
+  { changeColumns ∷ !(Map Column (IntervalMap ChangeRun))
   , changeRuns ∷ !Int
   , changePayloadRuns ∷ !Int
   , changeExactRuns ∷ !Int
@@ -72,12 +72,12 @@ emptyChanges ∷ Changes
 emptyChanges = Changes Map.empty 0 0 0
 
 -- | Whether a run carries a payload word: every run but an air tag.
-isPayloadRun ∷ Retained → Bool
+isPayloadRun ∷ ChangeRun → Bool
 isPayloadRun (Tagged ReplaceAir) = False
 isPayloadRun _ = True
 
 -- | Whether a run holds an exact cell.
-isExactRun ∷ Retained → Bool
+isExactRun ∷ ChangeRun → Bool
 isExactRun (Exact _) = True
 isExactRun _ = False
 
@@ -96,7 +96,7 @@ retainFinal source final
 
 -- | A column's runs, as stored: stepping searches this map in place, so
 -- building a view of a column copies nothing.
-replacementRunMap ∷ Changes → Column → IntervalMap Retained
+replacementRunMap ∷ Changes → Column → IntervalMap ChangeRun
 replacementRunMap changes column = Map.findWithDefault Map.empty column (changeColumns changes)
 
 -- | The replacement both tags keep: the corners that both leave set. Air is
@@ -114,7 +114,7 @@ meetReplacement (ReplaceMask a) (ReplaceMask b) =
 -- returns its rewrite. A run is split at either end of the range, and equal
 -- neighbours coalesce, so no unaffected level changes. The work is logarithmic plus the runs and gaps the range meets: the
 -- result is built from the affected pieces once, never by reinserting them.
-assignRange ∷ Column → Int64 → Int64 → (Maybe Retained → Rewrite) → Changes → Changes
+assignRange ∷ Column → Int64 → Int64 → (Maybe ChangeRun → Rewrite) → Changes → Changes
 assignRange column lo hi f (Changes columns total payloads exacts) =
   Changes
     (if Map.null updated then Map.delete column columns else Map.insert column updated columns)
@@ -170,7 +170,7 @@ assignRange column lo hi f (Changes columns total payloads exacts) =
 
 -- | Merge each run with the next when they touch and carry the same tag. The
 -- input is ascending and disjoint.
-coalescePieces ∷ [(Int64, Int64, Retained)] → [(Int64, Int64, Retained)]
+coalescePieces ∷ [(Int64, Int64, ChangeRun)] → [(Int64, Int64, ChangeRun)]
 coalescePieces ((a, b, p) : (c, d, q) : rest)
   | b == c && p == q = coalescePieces ((a, d, p) : rest)
 coalescePieces (piece : rest) = piece : coalescePieces rest

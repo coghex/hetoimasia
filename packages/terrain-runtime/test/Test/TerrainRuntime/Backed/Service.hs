@@ -15,6 +15,7 @@ import Control.Monad (forM, forM_, replicateM_, void, when)
 import Hetoimasia.Terrain.Coordinate (decomposeTile, mkLocalCoord)
 import Hetoimasia.Terrain.Query (QueryLimits (..), defaultQueryLimits)
 import Hetoimasia.Terrain.Cell (Cell (..))
+import Hetoimasia.Terrain.Changes (gatheredFoldBytes, gatheredOverheadBytes, gatheredStepBytes)
 import Hetoimasia.Terrain.Residency (ArenaId (..), RegionDemand (..), RegionInfo (..), Revision (..), coverageTile, modelRegions)
 import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Runtime.Settlement
@@ -216,25 +217,34 @@ spec = describe "The backed terrain service" $ do
       other → expectationFailure ("expected the edit bank refused one byte short, got " <> either show (const "acceptance") other)
     withService (config need) (\_ → pure ())
 
-  -- A column query, or a surface's window, of at most the range limit keeps at most what that many
-  -- levels can hold (a run for each level: runs of different tags alternate), inside the reader's pin
-  -- credit (112 pages of 4,288 bytes, 480,256): what it keeps must leave the 43 pages one read step needs (two landings,
-  -- each the path to a leaf, at most 8 pages, and the extreme paths of the neighbouring subtrees either side, at most 7 each; the
-  -- root is shared). At 12,326 levels it keeps 12,326 x 24 + 48 = 295,872 and leaves 184,384, 43 pages exactly; at 12,327 it
-  -- would keep 295,896 where at most 480,256 - 43 x 4,288 = 295,872 may be kept. The default 8,192 levels keep 196,656 and
-  -- leave 283,600.
-  it "refuses at construction query limits under which a read keeps more runs than its pin credit holds beside one read step's pages, and accepts the largest that leaves them" $ do
+  -- A column query keeps at most what its levels can hold (a run for each level: runs of different values alternate), and a surface's window one run
+  -- more, the nearest run below it, inside the reader's pin credit (112 pages of 4,288 bytes, 480,256). Each kind must fit what it holds. A SURFACE WHILE IT
+  -- READS keeps the most (the 24 bytes of each of its levels + 1 runs, the 48 of a column, 48 for each chunk of at most 64 runs and one more for the column,
+  -- and the step in flight, 57,344), which must leave the 43 pages one read step needs (two landings, each the path to a leaf, at most 8 pages, and the
+  -- extreme paths of the neighbouring subtrees either side, at most 7 each; the root is shared). A COLUMN THROUGH ITS DELIVERY, which holds the credit, holds
+  -- the packed runs of its levels and the overlay built from them (24 bytes a run and 48 a column in each, and the run a fold decodes). A surface's delivery
+  -- builds no overlay, so it holds less than its read. The default 8,192 levels meet both with room.
+  it "refuses at construction query limits under which a read keeps more than its pin credit holds, while it reads beside one read step's pages or through its delivery, and accepts the largest that fits both" $ do
     let config n = defaultConfig {configQueryLimits = defaultQueryLimits {limitRangeLevels = n}}
-    try (withService (config 12327) (\_ → pure ())) >>= \case
-      Left (ConfigQueryKeep kept allowed) → (kept, allowed) `shouldBe` (295896, 295872)
+        credit = fromIntegral A.readerPinnedCacheBytes ∷ Integer
+        keptBy runs = runs * 24 + 48 + gatheredOverheadBytes runs 1 ∷ Integer
+        surfaceReads levels = keptBy (levels + 1)
+        columnDelivers levels = keptBy levels - gatheredStepBytes + levels * 24 + 48 + gatheredFoldBytes ∷ Integer
+        allowed = credit - 43 * 4288
+        fits n = surfaceReads n <= allowed && columnDelivers n <= credit
+        largest = last (takeWhile fits [8192 ..]) ∷ Integer
+    try (withService (config (fromInteger largest + 1)) (\_ → pure ())) >>= \case
+      -- the first limit past the largest is refused for the pages a surface's read step would lose, which bind before a column's delivery does
+      Left (ConfigQueryKeep held limit) → (toInteger held, toInteger limit) `shouldBe` (surfaceReads (largest + 1), allowed)
       other → expectationFailure ("expected the query limits refused, got " <> either show (const "acceptance") other)
-    withService (config 12326) (\_ → pure ())
+    withService (config (fromInteger largest)) (\_ → pure ())
+    (surfaceReads (largest + 1) > allowed, columnDelivers largest <= credit) `shouldBe` (True, True)
     -- the public default is accepted whole, and its widest read still returns a complete answer
     withService defaultConfig (\_ → pure ())
     -- a range limit whose byte figure wraps a fixed-width product, and the largest representable one, are refused by their true size
     forM_ [768614336404564651, maxBound] $ \n →
       try (withService (config n) (\_ → pure ())) >>= \case
-        Left (ConfigQueryKeep kept _) → kept `shouldSatisfy` (> 295872)
+        Left (ConfigQueryKeep held _) → toInteger held `shouldSatisfy` (> allowed)
         other → expectationFailure ("expected the query limits refused for " <> show n <> ", got " <> either show (const "acceptance") other)
 
   -- The control account must hold, beside the store's own minimum (the worst transaction's control

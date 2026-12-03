@@ -11,17 +11,13 @@
 --
 -- * /Terrain/ is what a cell holds: the immutable "Hetoimasia.Terrain.Source"
 --   plus the replacements this model retains: removed cells, cells narrowed
---   to a corner mask and cells replaced by exact cells. A removal or a narrowing only
---   enlarges empty space (clearing corner bits never raises a surface), so it joins
---   classes and never cuts one. A replacement ('stageReplacement') can fill space and so
---   cut a class, and the space it touched is worked out again from the terrain
---   ("Hetoimasia.Terrain.Internal.Discovery.Rebuild"): every old space a changed
---   cell touched, everything those are connected to and the cells the edit makes,
---   cut into a grid and joined across every face that connects, each class a
---   fresh identity ('ClassNode') that is known when it reaches the sky or shares
---   volume with space that was known. The work is prepared in private steps of a
---   bounded allowance ('beginReplacement', 'stepReplacement'); only a complete
---   preparation is a candidate.
+--   to a corner mask and the exact cells a replacement places. A removal and a
+--   narrowing only enlarge empty space (clearing corner bits never raises a
+--   surface), so a source component stays a connected subset of the larger space
+--   after them. A replacement can add solid, and 'stageReplacement' accepts it only
+--   when a local detour test shows the space it touches stays connected;
+--   otherwise it answers 'MaySeal'. Sealing a space, and the rebuild of a
+--   divided one, are outside this contract.
 --
 -- * /Residency/ ("Hetoimasia.Terrain.Residency", "Hetoimasia.Terrain.Resident")
 --   is which detail is materialized. Loading, eviction, camera motion and cutaway
@@ -64,6 +60,33 @@
 -- in the same candidate, so no alias is left naming a vanished run. A narrowed
 -- cell keeps its node through every later edit of the cell, and an air
 -- replacement of it joins that void.
+--
+-- = Replacing observed cells
+--
+-- 'stageReplacement' gives one or two observed cells their exact final cells in one candidate. Both
+-- are resolved against one base, in either input order. A malformed request is refused from the
+-- request alone ('PlaceInvalid'), an observed cell that differs from the cell the records resolve is
+-- 'PlaceStale', a request whose final cells equal the resolved ones is 'PlaceUnchanged' (no
+-- candidate, obligation or revision), and only a matched request that changes a cell and adds solid
+-- is put to the detour test. A record the provider has not supplied suspends the request.
+--
+-- /The detour test./ In the union of the clipped 3 x 3 x 3 neighbourhoods of the changed cells, the
+-- voids before and after are flooded, joining two across a face only over positive area. Every old
+-- component that keeps positive volume in the final terrain must keep all of it in one final
+-- component, which reaches the sky when the old one did. The sky is the upper boundary of the
+-- world alone, and separate openings never join through it. A source edit that only adds void is
+-- not tested. The test is conservative: a detour outside the window is not seen.
+--
+-- /Identity./ A void that survives keeps the node it had, so knowledge survives with it. A void
+-- with no old void to keep starts unknown under a fresh node named by the new content revision
+-- and its cell ('BornNode'), and a full solid has no void. Knowledge advances once, when positive
+-- volume is newly known. The retained 'RunValue' of a level names its node only when its key does
+-- not imply it. From the first replacement ('hReplaced') every void that no edit has a node for is
+-- named by its birth, so a void opened again where one died never reads the old void's record.
+--
+-- /Cost./ At most three run records and one obligation are written for each changed cell, and nothing
+-- is joined: the faces of a changed cell are inspected later, against the cells then current, and an
+-- obligation whose cell has since been restored or filled simply finishes.
 --
 -- = Removal and its obligation
 --
@@ -208,15 +231,16 @@ module Hetoimasia.Terrain.Discovery
     -- * Worst-case costs
   , maxLinkChain
   , worstEdgeReads
-  , liveNodeReads
-  , liveEditReads
-  , liveEditWrites
-  , liveEdgeReads
   , worstEdgeWrites
   , worstEditReads
   , worstEditWrites
   , worstNarrowReads
   , worstNarrowWrites
+  , placeCellReads
+  , worstPlaceReads
+  , worstPlaceWrites
+  , certificateScratchBytes
+  , worstPlaceScratch
   , maxRecordBytes
   , headerBytes
   , minimumDeltaBytes
@@ -236,6 +260,16 @@ module Hetoimasia.Terrain.Discovery
 
     -- * Records
   , Node (..)
+  , RunBody (..)
+  , RunValue (..)
+  , plainRun
+  , plainFloor
+  , runRetained
+  , bodyRetained
+  , validRun
+  , touchingRunsJoin
+  , runRecord
+  , recordRun
   , RecordKey (..)
   , Record (..)
   , Root (..)
@@ -246,8 +280,6 @@ module Hetoimasia.Terrain.Discovery
   , pendingObligations
   , Fetch (..)
   , Provider (..)
-  , RunValue (..)
-  , unorderedProvider
   , recordProvider
   , entryBytes
 
@@ -274,25 +306,15 @@ module Hetoimasia.Terrain.Discovery
   , NarrowOutcome (..)
   , stageNarrowing
   , stageNarrowingTraced
+  , PlaceOutcome (..)
+  , stageReplacement
+  , stageReplacementTraced
+  , replacementSeals
   , Halt (..)
   , Step (..)
   , stepDiscovery
   , stepDiscoveryTraced
   , ReadSet (..)
-
-    -- * Replacing cells
-  , ExchangeOutcome (..)
-  , Preparation
-  , Prepared (..)
-  , beginReplacement
-  , stepReplacement
-  , stageReplacement
-  , stageReplacementTraced
-  , stepReplacementTraced
-  , Trace (..)
-  , preparationReads
-  , queryContent
-  , queryClass
 
     -- * Retained state
   , Retained
@@ -316,13 +338,11 @@ module Hetoimasia.Terrain.Discovery
   , presentation
   , queryCell
   , queryRemoved
+  , queryResolvedCell
   , queryComponentKnown
   , BoundaryPage (..)
-  , BoundaryCursor (..)
-  , boundaryStart
   , queryKnownBoundary
   , queryNodeClass
-  , queryComponentParts
   , ObligationState (..)
   , queryObligation
 

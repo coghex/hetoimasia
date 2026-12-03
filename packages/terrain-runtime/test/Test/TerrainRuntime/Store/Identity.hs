@@ -12,8 +12,8 @@ module Test.TerrainRuntime.Store.Identity (spec) where
 
 import Control.Monad (forM_)
 import Data.Word (Word64)
-import Hetoimasia.Terrain.Discovery (Header (..), RecordKey (..))
-import Hetoimasia.Terrain.Residency (ArenaId (..))
+import Hetoimasia.Terrain.Discovery (Fetch (..), Header (..), Node (..), Provider (..), RecordKey (..))
+import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format
 import Hetoimasia.Terrain.Runtime.Store.Internal.Model
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan
@@ -63,6 +63,14 @@ spec = describe "windows, tokens and accounting bound to their store" $ do
     readerLookup sB tok w999 (runKey 0 0 1) `shouldBe` ReadWrongWindow (WindowOfAnotherVersion 999 1)
     either Just (const Nothing) (readerProviderFor sB tok wA) `shouldBe` Just (PinWindow WindowOfAnotherStore)
     either Just (const Nothing) (readerMissing sB tok w999 (runKey 0 0 1)) `shouldBe` Just (PinWindow (WindowOfAnotherVersion 999 1))
+    -- a void born by a replacement is a key like any other: absent on a healthy store, never refused
+    let born = KeyLink (BornNode (Revision 3) (tileAt 1 2 3))
+        storeB = hStore hB
+    readerLookup sB tok wB born `shouldBe` Read Nothing
+    readerRange sB tok wB TreeLinks (RangeFrom born) 10 `shouldBe` Read []
+    prov ← must (either (Left . show) Right (providerAt storeB wB))
+    fetchRecord prov born `shouldBe` Absent
+    missingAt storeB wB born `shouldBe` Right (Right Nothing)
     either Just (const Nothing) (providerAt (hStore hB) wA) `shouldBe` Just WindowOfAnotherStore
     either Just (const Nothing) (providerAt (hStore hB) w999) `shouldBe` Just (WindowOfAnotherVersion 999 1)
     -- a plan refuses them before reading a page
@@ -130,6 +138,7 @@ spec = describe "windows, tokens and accounting bound to their store" $ do
         (h1, _) ← must (commitDelta h0 Ordinary (deltaFor (hStore h0) True False 1 [(sepKey, Nothing)]))
         let s1 = hStore h1
             root1 = case committedRoot s1 TreeRuns of Just p → p; Nothing → PageNo 0
+            hdrIdentity = storeHeader s1
             total = cfgUsablePages (hCfg h1)
             rootFor t = if t == TreeRuns then Just root1 else Nothing
             addP w p = case diskRead (hDisk h1) p of
@@ -145,15 +154,15 @@ spec = describe "windows, tokens and accounting bound to their store" $ do
             let wRootLeaf1 = addP (addP (storeWindow s1) root1) (PageNo n1)
             -- an exact lookup that finds nothing is not answered (absent) from the root and the second leaf alone: the
             -- previous leaf is checked against the separator it shares first, and the lookup waits for it
-            case lookupRecord wRootLeaf1 rootFor sepKey of
+            case lookupRecord wRootLeaf1 hdrIdentity rootFor sepKey of
               Left (Need (PageNo p)) → p `shouldBe` n0
               other → expectationFailure ("an absence needs the previous leaf: " <> show other)
             -- the floor lookup needs the previous leaf, and says so
-            case floorRun wRootLeaf1 rootFor col lo of
+            case floorRun wRootLeaf1 hdrIdentity rootFor col lo of
               Left (Need (PageNo p)) → p `shouldBe` n0
               other → expectationFailure ("floor lookup should need the previous leaf: " <> show other)
             -- the suspension names it, instead of reporting a corrupt counter
-            missingPage wRootLeaf1 rootFor sepKey `shouldBe` Right (Just (PageNo n0))
+            missingPage wRootLeaf1 hdrIdentity rootFor sepKey `shouldBe` Right (Just (PageNo n0))
             -- with it, the floor answers: the previous leaf's last run is in another column,
             -- so this column has no run at or below the level
             let wAll = addP wRootLeaf1 (PageNo n0)
@@ -163,8 +172,8 @@ spec = describe "windows, tokens and accounting bound to their store" $ do
                   Left (Need q) → fillFor (addP w q) f
                   Left e → Left e
                   Right r → Right r
-            fillFor wAll (\w → lookupRecord w rootFor sepKey) `shouldSatisfy` either (const False) (== Nothing)
-            fillFor wAll (\w → floorRun w rootFor col lo) `shouldSatisfy` either (const False) (== Nothing)
+            fillFor wAll (\w → lookupRecord w hdrIdentity rootFor sepKey) `shouldSatisfy` either (const False) (== Nothing)
+            fillFor wAll (\w → floorRun w hdrIdentity rootFor col lo) `shouldSatisfy` either (const False) (== Nothing)
           _ → expectationFailure "expected an internal root"
         _ ← pure (c0, c1, keys)
         pure ()

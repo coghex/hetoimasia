@@ -47,6 +47,7 @@ import qualified Test.TerrainRuntime.Preparation as Preparation
 import qualified Test.TerrainRuntime.ReceiptFootprint as ReceiptFootprint
 import qualified Test.TerrainRuntime.Receipts as Receipts
 import qualified Test.TerrainRuntime.Regional as Regional
+import qualified Test.TerrainRuntime.Replacements as Replacements
 import qualified Test.TerrainRuntime.Revalidation as Revalidation
 import qualified Test.TerrainRuntime.Storage.Classes as StorageClasses
 import qualified Test.TerrainRuntime.Storage.Growth as StorageGrowth
@@ -87,6 +88,8 @@ import qualified Test.TerrainRuntime.Store.Identity as StoreIdentity
 import qualified Test.TerrainRuntime.Store.Ownership as StoreOwnership
 import qualified Test.TerrainRuntime.Store.Readers as StoreReaders
 import qualified Test.TerrainRuntime.Store.Replay as StoreReplay
+import qualified Test.TerrainRuntime.Store.Placement as StorePlacement
+import qualified Test.TerrainRuntime.ExactRegional as ExactRegional
 import qualified Test.TerrainRuntime.Store.Tagged as StoreTagged
 
 -- | Whether a module's examples run in the multi-capability pass.
@@ -115,6 +118,7 @@ entries =
   , Entry "Offload" (Concurrent "the service across repeated eviction and reload") Offload.spec
   , Entry "Narrowing" (Concurrent "conditional corner edits through the owner, ordered by gates and grants, and across eviction") Narrowing.spec
   , Entry "Receipts" (Concurrent "the arena's receipt table through the owner: settlement, replay and acknowledgment, ordered by gates and grants") Receipts.spec
+  , Entry "Replacements" (Concurrent "conditional replacements through the owner, ordered by gates and grants, and across eviction and reopening") Replacements.spec
   , Entry "ReceiptFootprint" (Alone "measures the heap a full table keeps, which is valid on one capability only") ReceiptFootprint.spec
   , Entry "Revalidation" (Concurrent "staged work revalidated by the owner after a committed edit") Revalidation.spec
   , Entry "Preparation" (Concurrent "an open's palette and an answer's settlement prepared on the owner before staging, and the arbitration's races around it, ordered by eligibility and gates") Preparation.spec
@@ -130,6 +134,7 @@ entries =
   , Entry "Store.Codec" (Alone pureStore) StoreCodec.spec
   , Entry "Store.Replay" (Alone pureStore) StoreReplay.spec
   , Entry "Store.Tagged" (Alone pureStore) StoreTagged.spec
+  , Entry "Store.Placement" (Alone pureStore) StorePlacement.spec
   , Entry "Store.Faults" (Alone pureStore) StoreFaults.spec
   , Entry "Store.Identity" (Alone pureStore) StoreIdentity.spec
   , Entry "Store.Readers" (Alone pureStore) StoreReaders.spec
@@ -150,6 +155,7 @@ entries =
   , Entry "Backed.Service" (Concurrent "the backed service end to end: owner, workers and gates") BackedService.spec
   , Entry "Backed.Sweep" (Concurrent "a physical-truth sweep after every step of a removal, on the service") BackedSweep.spec
   , Entry "Backed.Txn" (Concurrent "the session's one mutating transaction, on the service") BackedTxn.spec
+  , Entry "Regional exact" (Concurrent "a regional build over a store written by the production planner, on the storage service's workers") ExactRegional.spec
   , Entry "Regional" (Concurrent "regional snapshots admitted, built, settled, taken and delivered through the owner and the workers, ordered by gates; its retention examples walk a build's own value, not the process's heap") Regional.spec
   , Entry "Store.Keys" (Alone pureStore) StoreKeys.spec
   , Entry "Store.Memory" (Alone measures) StoreMemory.spec

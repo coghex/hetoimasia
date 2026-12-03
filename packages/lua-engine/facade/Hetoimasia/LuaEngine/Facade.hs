@@ -115,6 +115,8 @@ module Hetoimasia.LuaEngine.Facade
   , TerrainPatchValue (..)
   , TerrainShape (..)
   , TerrainExpected (..)
+  , TerrainReplacement (..)
+  , TerrainChange (..)
   , terrainArenaType
   , terrainPickType
   , terrainArenaRequestType
@@ -123,6 +125,8 @@ module Hetoimasia.LuaEngine.Facade
   , terrainSurfaceRequestType
   , terrainRemoveRequestType
   , terrainNarrowRequestType
+  , terrainReplaceRequestType
+  , terrainIncarnationRequestType
   , terrainStatusRequestType
   , terrainGrowRequestType
   , terrainRetryRequestType
@@ -132,6 +136,8 @@ module Hetoimasia.LuaEngine.Facade
   , terrainColumnValueSchema
   , terrainSurfaceValueSchema
   , terrainRemoveValueSchema
+  , terrainReplaceValueSchema
+  , terrainIncarnationValueSchema
   , terrainStatusValueSchema
   , terrainGrowValueSchema
   , terrainRetryValueSchema

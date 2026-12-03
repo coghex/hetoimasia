@@ -37,7 +37,9 @@ module Hetoimasia.Terrain.Runtime.Internal.Core
   , releaseCredit
   , admitting
   , admit
+  , replacementRefusalSTM
   , readAnswer
+  , surfaceAnswer
   , demandFor
   , commandRanges
   , resultRecordBytes
@@ -45,7 +47,6 @@ module Hetoimasia.Terrain.Runtime.Internal.Core
   , keepCap
   , rangeKeep
   , extentLevels
-  , surfaceKnown
   , pendingEdits
   , isEdit
   , EditEffect (..)
@@ -54,6 +55,8 @@ module Hetoimasia.Terrain.Runtime.Internal.Core
   , stagedEditEffectOf
   , isDone
   , editTarget
+  , EditTarget (..)
+  , editDemands
 
     -- * The read-only record of the owner's running work
   , startJobWork
@@ -103,7 +106,14 @@ module Hetoimasia.Terrain.Runtime.Internal.Core
   , limitRows
   , bumpGeneration
   , waitingReadmission
+  , replacePrecondition
+  , isOvertaken
+  , isDecided
+  , storeMoved
+  , requestReads
+  , settledEdit
   , retainedBankUse
+  , orphanOpens
   , retireInFlightSTM
   , modelLimitsFor
   , modelLimitsChecked
@@ -118,6 +128,7 @@ import Control.Concurrent.STM
 import Control.Exception (SomeException)
 import Control.Monad (forM_, unless, when, void)
 import qualified Data.Map.Strict as Map
+import Data.Functor ((<&>))
 import Data.Int (Int64)
 import Data.Maybe (fromMaybe, isJust, isNothing)
 import qualified Data.Sequence as Seq
@@ -127,7 +138,8 @@ import qualified Data.Text as Text
 import Data.Word (Word64)
 import Hetoimasia.Foundation.Failure (catchSTMRestarting)
 import Hetoimasia.Terrain.Cell
-import Hetoimasia.Terrain.Changes (Changes, Replacement (..), changeColumnBytes, emptyChanges, narrowedCell, replacementRunBytes, replacementRunsMeetingLevels)
+import Hetoimasia.Terrain.Changes (CellReplacement (..), Changes, changeColumnBytes, emptyChanges, narrowedCell, replacementRunBytes, replacementRunsMeetingLevels, resolveReplacements)
+import Hetoimasia.Terrain.Palette (Palette)
 import Hetoimasia.Terrain.Shape (CornerMask)
 import Hetoimasia.Terrain.Coordinate
 import qualified Hetoimasia.Terrain.Connectivity as C
@@ -138,16 +150,16 @@ import Hetoimasia.Terrain.Runtime.Store.Internal.Admission (Admission, Grant)
 import qualified Hetoimasia.Terrain.Residency as R
 import Hetoimasia.Terrain.Residency (ArenaId (..), HoldId (..), RegionDemand, RequestId (..), Revision (..), ViewId (..))
 import Hetoimasia.Terrain.Runtime.Internal.Content
-import Hetoimasia.Terrain.Runtime.Internal.Receipts (Claim (..), Standing (..), acknowledgeSlot, emptyReceiptTable, packRequest, releaseSlot, reserveSlot, standingOf)
-import Hetoimasia.Terrain.Runtime.Receipt (Acknowledgment (..), EditReceipt (..), OperationId, ReceiptEntry (..), ReceiptRequest, receiptTableBytes, requestEntries, requestIncarnation, requestRevision)
+import Hetoimasia.Terrain.Runtime.Internal.Receipts (Claim (..), Standing (..), acknowledgeSlot, emptyReceiptTable, packRequest, packedPrecondition, packedReplacements, packedTiles, releaseHeld, releaseSlot, reserveSlot, slotsHeld, standingOf, PackedRequest, packedUnchanging)
+import Hetoimasia.Terrain.Runtime.Receipt (Acknowledgment (..), EditReceipt (..), OperationId, ReceiptEntry (..), ReceiptRequest, maxReceiptEntries, receiptTableBytes, requestEntries)
 import Hetoimasia.Terrain.Runtime.Internal.Snapshot
 import Hetoimasia.Terrain.Resident (ResidentStats (..), columnIndexBytes, discardRegion, residentStats)
 import Hetoimasia.Terrain.Segment (maxSegmentPayloadBytes)
 import Hetoimasia.Terrain.Runtime.Internal.Types
 import Hetoimasia.Terrain.Runtime.Backed.Fault (StorageFault)
-import Hetoimasia.Terrain.Runtime.Backed.Gather (GatherRun)
+import Hetoimasia.Terrain.Runtime.Backed.Surface (surfaceProbe)
 import Hetoimasia.Terrain.Runtime.Backed.RegionCopy (regionReservation)
-import Hetoimasia.Terrain.Runtime.Store.Internal.Model (Condition (..), GrowthDecision (..), conditions, proposeGrowth)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Model (Condition (..), GrowthDecision (..), conditions, proposeGrowth, storeVersion)
 import Hetoimasia.Terrain.Runtime.Store.Internal.State (StoreConfig)
 import Hetoimasia.Terrain.Source (Source, SourceError)
 
@@ -211,6 +223,7 @@ freesCapacity = \case
   R.HandoffConfirmed {} → True
   R.HandoffFailed {} → True
   R.RemovalCommitted {} → True
+  R.ReplacementCommitted {} → True
   _ → False
 
 -- | Record a defect that the caller is about to throw itself: it is counted as
@@ -301,9 +314,8 @@ data Submission
   | -- | A conditional narrowing: the cell the caller observed and the corners it keeps.
     SubNarrow !ArenaLease !TileCoord !Cell !CornerMask !(Maybe Precondition)
   | SubKnowledge !ArenaLease !TileCoord
-  | -- | A whole-cell removal that reserves a receipt slot for an operation: the operation and its exact request, which
-    -- names the removed position ('removalTarget'). For verification only (see 'Hetoimasia.Terrain.Runtime.receiptedRemoveAt').
-    SubReceipted !ArenaLease !OperationId !ReceiptRequest
+  | -- | A replacement of one or two observed cells under an operation identity: the operation and its exact request.
+    SubReplace !ArenaLease !OperationId !ReceiptRequest
   | -- | The creator's growth of an arena's allowance to a size in bytes.
     SubGrow !ArenaLease !Integer
   | -- | The creator's explicit retry of a paused arena.
@@ -339,27 +351,11 @@ data Short
   = ShortRefused !Refused
   | ShortFailed !Failure
 
--- | The position a request removes, decided by the request alone so that a request and its reversal remove the same cell: the one
--- entry that asks for a change, which must ask for air, with every other entry held (asking for the cell it observed); a request
--- in which every entry is held removes the first of its entries by position, which must ask for air. Anything else is no
--- receipted removal.
-removalTarget ∷ ReceiptRequest → Either Text TileCoord
-removalTarget asked = case [entry | entry ← requestEntries asked, entryObserved entry /= entryFinal entry] of
-  [] → fromEntry (requestEntries asked)
-  [entry] → fromEntry [entry]
-  _ → Left "a receipted removal changes one cell: at most one entry may ask for a change"
-  where
-    fromEntry = \case
-      entry : _
-        | entryFinal entry == Air → Right (entryTile entry)
-        | otherwise → Left "the removed position must ask for air"
-      [] → Left "a request has an entry"
-
 busyWhy ∷ R.Refusal → Short
 busyWhy refusal = case refusal of
   R.Busy reason → ShortRefused (RefusedBusy (BusyModel reason))
   -- the model's edit reservation is sized so that it never refuses (every command slot can hold
-  -- one removal's): a refusal is an accounting defect, never busy
+  -- the largest edit's, two cells): a refusal is an accounting defect, never busy
   R.RetainedEditsExhausted {} → ShortFailed (HostFailure "accounting: the model's edit reservation refused a removal")
   R.Invalid reason → ShortRefused (RefusedInvalid (Text.pack (show reason)))
   R.Stale _ → ShortFailed ArenaClosed
@@ -374,14 +370,10 @@ demandFor ∷ Source → Changes → Cmd → Either String [RegionDemand]
 demandFor source changes cmd = case cmd of
   CCell tile → Right [tileDemand tile]
   CColumn column range → columnDemands column range
-  CSurface column →
-    let top = Q.highestOccupied source changes column
-        level = maybe 0 (toInteger . axisValue . Q.occupiedLevel) top
-     in do
-          tile <- either (Left . show) Right (tileCoord (toInteger (axisValue (columnX column))) (toInteger (axisValue (columnY column))) level)
-          Right [tileDemand tile]
+  CSurface column → demandAt column (Q.highestOccupied source changes column)
   CRemove tile _ → Right [tileDemand tile]
   CNarrow tile _ _ _ → Right [tileDemand tile]
+  CReplace request → Right (editDemands (packedTiles request))
   CKnowledge tile → Right [tileDemand tile]
   _ → Left "not a data command"
 
@@ -393,19 +385,17 @@ demandFor source changes cmd = case cmd of
 -- 'limitRangeLevels' levels, first the 'surfaceWindowLevels' below the source's top, then, while the
 -- levels read hold no occupied cell, the window below the last one (see 'stageFromRuns'); nothing for a
 -- column whose source is empty. The others read no column.
-commandRanges ∷ Q.QueryLimits → Source → Maybe (Int64, Int64) → Cmd → [(Column, Int64, Int64)]
-commandRanges limits source surfaceWindow = \case
+commandRanges ∷ Maybe (Int64, Int64) → Cmd → [(Column, Int64, Int64)]
+commandRanges surfaceWindow = \case
   CCell (TileCoord x y z) → [(Column x y, axisValue z, axisValue z + 1)]
   CColumn column range → [(column, fromInteger (zRangeLo range), fromInteger (zRangeHi range))]
-  CSurface column → case Q.highestOccupied source emptyChanges column of
-    Nothing → []
-    Just top →
-      let t = axisValue (Q.occupiedLevel top)
-          first = min surfaceWindowLevels (max 1 (fromIntegral (Q.limitRangeLevels limits)))
-          (lo, hi) = fromMaybe (t + 1 - first, t + 1) surfaceWindow
-       in [(column, lo, hi)]
+  CSurface column → [(column, lo, hi)] where (lo, hi) = fromMaybe surfaceProbe surfaceWindow
   CRemove (TileCoord x y z) _ → [(Column x y, axisValue z - 1, axisValue z + 2)]
   CNarrow (TileCoord x y z) _ _ _ → [(Column x y, axisValue z - 1, axisValue z + 2)]
+  CReplace request → replacementRanges (packedTiles request)
+  CSettledReplace → []
+  COvertaken → []
+  CAnswered → []
   CKnowledge _ → []
   CRegions {} → []
   COpen {} → []
@@ -413,7 +403,30 @@ commandRanges limits source surfaceWindow = \case
   CAttachFrom {} → []
   CGrow {} → []
   CRetry → []
-  CFixed {} → []
+  CReplayed {} → []
+  CConflicted → []
+
+-- | The demand of the cells an edit writes: one for each region, covering the cells it writes there.
+editDemands ∷ [TileCoord] → [RegionDemand]
+editDemands tiles =
+  [ R.RegionDemand region cover
+  | (region, cover) ← Map.toAscList (Map.fromListWith R.coverageUnion [(R.demandRegion d, R.demandCoverage d) | d ← map tileDemand tiles])
+  ]
+
+-- | What a replacement reads: the 3 x 3 columns around each entry, the levels the detour test looks over (the entry's
+-- and the two beside it, which hold the cells themselves too). A column two entries share at different levels is read
+-- once for each; the runs of one read replace equal runs of the other.
+replacementRanges ∷ [TileCoord] → [(Column, Int64, Int64)]
+replacementRanges tiles =
+  Set.toList
+    ( Set.fromList
+        [ (Column x y, axisValue z - 1, axisValue z + 2)
+        | tile@(TileCoord _ _ z) ← tiles
+        , dx ← [-1, 0, 1]
+        , dy ← [-1, 0, 1]
+        , Right (TileCoord x y _) ← [translateTile dx dy 0 tile]
+        ]
+    )
 
 -- | The most runs a read of these ranges keeps, by its kind: what its ranges can hold ('rangeKeep'), so
 -- the cap never cuts a read short. A cell one, a removal three (its level and the two beside it), a column
@@ -426,8 +439,10 @@ keepCap ranges = \case
   CCell {} → held
   CRemove {} → held
   CNarrow {} → held
+  CReplace {} → held
   CColumn {} → held
-  CSurface {} → held
+  -- a surface read also keeps the nearest run below its window: one more
+  CSurface {} → held + length ranges
   _ → maxBound
   where
     held = sum [rangeKeep lo hi | (_, lo, hi) ← ranges]
@@ -442,16 +457,6 @@ rangeKeep lo hi = fromIntegral (replacementRunsMeetingLevels (hi - lo))
 -- reads of every column it touches.
 extentLevels ∷ Integral a ⇒ Config → a
 extentLevels config = let (_, _, z) = R.limitExtent (configLimits config) in fromIntegral z
-
--- | What a surface's read knows of its column: the runs its window @[lo, hi)@ read, and, above the
--- window up to the source's top, that no cell is occupied (every window above it was read and held
--- none). That stays true at any later revision: a source never changes and a change only removes. The
--- levels above are given as one removed interval, so the highest occupied cell of the result is the
--- surface's answer when it lies in the window.
-surfaceKnown ∷ Source → Column → Int64 → [GatherRun] → [GatherRun]
-surfaceKnown source column hi runs = case Q.highestOccupied source emptyChanges column of
-  Just top | t ← axisValue (Q.occupiedLevel top) + 1, hi < t → (column, hi, t, ReplaceAir) : runs
-  _ → runs
 
 -- | The first window a surface reads, down from its source's top: one region's height.
 surfaceWindowLevels ∷ Int64
@@ -468,10 +473,20 @@ readAnswer config aid rev source changes cmd = case cmd of
     Right runs → do
       demands <- either (Left . SourceFailure . Text.pack) Right (columnDemands column range)
       Right (AColumn (ColumnAnswer aid rev runs), demands)
-  CSurface column → do
-    demands <- either (Left . SourceFailure . Text.pack) Right (demandFor source changes cmd)
-    Right (ASurface (SurfaceAnswer aid rev (Q.highestOccupied source changes column)), demands)
+  CSurface column → surfaceAnswer aid rev column (Q.highestOccupied source changes column)
   _ → Left (HostFailure "not a read")
+
+-- | A surface's answer from the highest solid cell its read found, with the demand it needs resident ('demandAt').
+surfaceAnswer ∷ ArenaId → Revision → Column → Maybe Q.Occupied → Either Failure (Answer, [RegionDemand])
+surfaceAnswer aid rev column found = do
+  demands <- either (Left . SourceFailure . Text.pack) Right (demandAt column found)
+  Right (ASurface (SurfaceAnswer aid rev found), demands)
+
+-- | The demand of a surface: the cell holding the column's highest solid cell (level 0 for a column with none).
+demandAt ∷ Column → Maybe Q.Occupied → Either String [RegionDemand]
+demandAt column found = do
+  tile <- either (Left . show) Right (tileCoord (toInteger (axisValue (columnX column))) (toInteger (axisValue (columnY column))) (maybe 0 (toInteger . axisValue . Q.occupiedLevel) found))
+  Right [tileDemand tile]
 
 -- | Where an admitted command goes in the request table.
 data Insertion = Insertion
@@ -491,7 +506,7 @@ isAcquisition ∷ Req → Bool
 isAcquisition req = case reqCmd req of COpen {} → True; CAttach {} → True; CAttachFrom {} → True; _ → False
 
 isEdit ∷ Req → Bool
-isEdit req = case reqCmd req of CRemove {} → True; CNarrow {} → True; _ → False
+isEdit req = case reqCmd req of CRemove {} → True; CNarrow {} → True; CReplace {} → True; CSettledReplace → True; COvertaken → True; _ → False
 
 -- | Whether an arena has moved past a precondition (another incarnation, or a content revision other than the one the caller displayed):
 -- the one test every place that settles or admits an edit applies, at admission, at the decision and in the staged-effect query.
@@ -501,40 +516,57 @@ preconditionStale aid arena = \case
   Nothing → False
 
 -- | What a staged edit does at its commit, on the arena as it is now. THE ONE FUNCTION the commit decides by and the staged-effect query
--- answers by (the publication decision and the arbitration of an unchanged success branch on it, and the query maps it one to one), so a
--- host's view of an edit cannot differ from what publication will do: an edit whose precondition the arena has moved past settles
--- @stale_view@ whatever its cell is now; otherwise one that changes the cell advances the revision; a narrowing that changes nothing is
--- stale (its observed cell is not the cell now); any other edit changes nothing and commits unchanged.
-data EditEffect = EditAdvances | EditUnchanged | EditStale
+-- answers by (the publication decision and the arbitration branch on it, and the query maps it), so a host's view of an edit cannot
+-- differ from what publication will do: an edit whose precondition the arena has moved past settles @stale_view@ whatever its cell is
+-- now; otherwise one that changes a cell advances the revision; a narrowing that changes nothing is stale (its observed cell is not
+-- the cell now), as is a replacement whose observation differs; a replacement the detour test refuses settles 'MaySeal'; any other
+-- edit changes nothing and commits unchanged. Nothing for work that is no edit.
+data EditEffect = EditAdvances | EditUnchanged | EditStale | EditSeals
   deriving stock (Eq, Show)
 
-editEffect ∷ Cmd → Prepared → ArenaId → Arena → EditEffect
-editEffect cmd prepared aid arena
-  | preconditionStale aid arena (precondition cmd) = EditStale
-  | preparedChanged prepared = EditAdvances
-  | CNarrow {} ← cmd = EditStale
-  | otherwise = EditUnchanged
+editEffect ∷ Cmd → StagedWork → ArenaId → Arena → Maybe EditEffect
+editEffect cmd work aid arena = case work of
+  StagedEdit prepared → Just (unlessStale (removalEffect prepared))
+  StagedReplacement verdict _ → Just (unlessStale (replacementEffect verdict))
+  _ → Nothing
   where
-    precondition = \case
+    unlessStale effect = if preconditionStale aid arena precondition then EditStale else effect
+    removalEffect prepared
+      | preparedChanged prepared = EditAdvances
+      | CNarrow {} ← cmd = EditStale
+      | otherwise = EditUnchanged
+    replacementEffect = \case
+      ReplaceStale → EditStale
+      ReplaceUnchanged → EditUnchanged
+      ReplaceSeals → EditSeals
+      ReplaceAdvances → EditAdvances
+    precondition = case cmd of
       CRemove _ p → p
       CNarrow _ _ _ p → p
+      CReplace request → Just (replacePrecondition request)
       _ → Nothing
 
 -- | The effect of the edit a request has staged, on the arena as it stands: what the commit will do with it. Nothing when it has staged no
--- edit (or its arena is gone). The owner's dispatch of every staged edit and the staged-effect query both read it here.
+-- edit (or its arena is gone), and nothing for cells read at a store version since replaced, which are read again. The owner's dispatch of every staged edit and the staged-effect query both read it here.
 stagedEditEffectOf ∷ St → Req → Staged → Maybe EditEffect
-stagedEditEffectOf st req sg = case stagedWork sg of
-  StagedEdit prepared → do
-    aid ← stagedArena sg
-    arena ← Map.lookup aid (stateArenas st)
-    Just (editEffect (reqCmd req) prepared aid arena)
-  _ → Nothing
+stagedEditEffectOf st req sg = do
+  aid ← stagedArena sg
+  arena ← Map.lookup aid (stateArenas st)
+  if storeMoved arena (stagedWork sg) then Nothing else editEffect (reqCmd req) (stagedWork sg) aid arena
 
--- | The cell a whole-cell removal or a narrowing edits, and the corners the narrowing keeps ('Nothing' for a removal).
-editTarget ∷ Cmd → Maybe (TileCoord, Maybe CornerMask)
-editTarget = \case
-  CRemove tile _ → Just (tile, Nothing)
-  CNarrow tile _ target _ → Just (tile, Just target)
+-- | What an edit's transaction is planned from: the cell a whole-cell removal removes, the cell and corners a narrowing
+-- keeps, or the entries of a replacement.
+data EditTarget
+  = TargetRemove !TileCoord
+  | TargetNarrow !TileCoord !CornerMask
+  | TargetReplace ![CellReplacement]
+  deriving stock (Eq, Show)
+
+editTarget ∷ Palette → Cmd → Maybe EditTarget
+editTarget palette = \case
+  CRemove tile _ → Just (TargetRemove tile)
+  CNarrow tile _ target _ → Just (TargetNarrow tile target)
+  CReplace request → Just (TargetReplace (packedReplacements palette request))
   _ → Nothing
 
 isDone ∷ Req → Bool
@@ -553,7 +585,7 @@ resultRecordBytes = 160
 -- | Bytes the retained bank holds: outstanding snapshots' backing, untaken
 -- results and the arenas' receipt tables.
 retainedBankUse ∷ St → Word64
-retainedBankUse st = sum (Map.elems (stateSnapshots st)) + sum (map regionalCharge (Map.elems (stateRegional st))) + resultRecordBytes * fromIntegral (retainedRecords st) + receiptTableBytes * fromIntegral (receiptTables st)
+retainedBankUse st = sum (Map.elems (stateSnapshots st)) + sum (map regionalCharge (Map.elems (stateRegional st))) + retainedRecordBytes st + receiptTableBytes * fromIntegral (receiptTables st)
 
 -- | The receipt tables the service holds, each charged 'receiptTableBytes' in the retained bank from the admission of the open that
 -- creates its arena until the arena closes: every live arena, every pending open and every open that ended while its task still
@@ -561,14 +593,16 @@ retainedBankUse st = sum (Map.elems (stateSnapshots st)) + sum (map regionalChar
 receiptTables ∷ St → Int
 receiptTables st = arenaUse st - Map.size (stateRetiring st)
 
--- | The records the service itself holds for a request, each charged
--- 'resultRecordBytes' in the retained bank from admission to take, discard or
+-- | The bytes of the records the service itself holds for requests, each charged
+-- its 'recordBytesOf' in the retained bank from admission to take, discard or
 -- cancellation. Every request reserves one when it is admitted, because every
 -- request can come to hold a record the model does not charge (a result not yet
 -- taken, a wait to be admitted again), and the reservation is then simply kept.
 -- Only a settled read, whose record the model still charges, holds none.
-retainedRecords ∷ St → Int
-retainedRecords = countReqs (\req → not (isDone req && reqModel req))
+retainedRecordBytes ∷ St → Word64
+retainedRecordBytes st = held (stateRequests st) + held (stateGhosts st)
+  where
+    held = Map.foldl' (\total req → if isDone req && reqModel req then total else total + recordBytesOf (reqCmd req)) 0
 
 -- | Command slots the service holds for requests the model has no record of: a
 -- settled result not yet taken, and a pending open or attach.
@@ -644,7 +678,7 @@ limitRows config st =
       | isRegionalReq req = 1
       | waitingReadmission req = 1
       | otherwise = 0
-    recordOf req = if isDone req && reqModel req then 0 else resultRecordBytes
+    recordOf req = if isDone req && reqModel req then 0 else recordBytesOf (reqCmd req)
     -- the receipt tables, enumerated from the holders: each live arena's table, and the table each pending or orphaned open is
     -- to create
     receiptHeld = receiptTableBytes * (w (Map.size (stateArenas st)) + w (length [() | ClaimPending _ ← Map.elems (stateNames st)]) + w (orphanOpens st))
@@ -652,10 +686,14 @@ limitRows config st =
 -- | Why one more request cannot be admitted for want of command slots or retained
 -- bytes, if it cannot. Every admission consults this, so no kind bypasses it.
 capacityRefusal ∷ Config → St → Bool → Maybe R.Refusal
-capacityRefusal config st producesRecord
+capacityRefusal config st producesRecord = recordRefusal config st (if producesRecord then resultRecordBytes else 0)
+
+-- | 'capacityRefusal' for a request whose record takes these bytes (none for one that produces no record).
+recordRefusal ∷ Config → St → Word64 → Maybe R.Refusal
+recordRefusal config st record
   | held >= limit = Just (R.Busy (R.SlotFull R.CommandSlot limit held 1))
-  | producesRecord && retainedBankUse st + resultRecordBytes > configRetainedBytes config =
-      Just (R.Busy (R.BankFull R.StagingBank (configRetainedBytes config) (retainedBankUse st) resultRecordBytes))
+  | record > 0 && retainedBankUse st + record > configRetainedBytes config =
+      Just (R.Busy (R.BankFull R.StagingBank (configRetainedBytes config) (retainedBankUse st) record))
   | otherwise = Nothing
   where
     model = stateModel st
@@ -673,63 +711,159 @@ waitingReadmission req = case (reqCmd req, reqPhase req) of
   (CAttachFrom {}, _) → False
   (CGrow {}, _) → False
   (CRetry, _) → False
-  (CFixed {}, _) → False
+  (CReplayed {}, _) → False
+  (CConflicted, _) → False
   -- a regional snapshot is never admitted again: its slot is counted once, as a pending regional request
   -- ('slotsHeldHere'), from its admission to its settlement
   (CRegions {}, _) → False
+  -- an overtaken replacement waits for its host with nothing in the model
+  (_, Announced) → True
   (_, Waiting) → not (reqModel req)
+  _ → False
+
+-- | The precondition of a replacement: the incarnation and revision its request observed.
+replacePrecondition ∷ PackedRequest → Precondition
+replacePrecondition = uncurry Precondition . packedPrecondition
+
+-- | Whether a command already decides its request's outcome: a replay, an identity conflict, or an overtaken replacement.
+-- Nothing is read or staged for it: its host is told the outcome is ready ('Announced') and the arbitration settles it.
+isDecided ∷ Cmd → Bool
+isDecided = \case
+  CReplayed {} → True
+  CConflicted → True
+  cmd → isOvertaken cmd
+
+-- | Whether a command is a replacement a content commit has overtaken ('overtakeSTM'). Its outcome is fixed: it needs no
+-- reservation, read or storage, only its host's grant.
+isOvertaken ∷ Cmd → Bool
+isOvertaken = \case
+  COvertaken → True
+  _ → False
+
+-- | Whether a replacement's cells were read at a store version that is no longer the arena's: a version published since,
+-- content or not, has it compared and checked again. A stale verdict stands whatever is published, and no other staged
+-- work is bound to the store version.
+storeMoved ∷ Arena → StagedWork → Bool
+storeMoved arena = \case
+  StagedReplacement _ readAt → storeVersion (arenaStore arena) /= readAt
+  _ → False
+
+-- | Whether a request still wants what it reads: it is in the table and is no overtaken replacement. A gather for a request that
+-- does not is cancelled and drained, and its outcome, failed or not, is discarded: the one test the gathers ask.
+requestReads ∷ St → RequestId → Bool
+requestReads st rid = maybe False (not . isOvertaken . reqCmd) (Map.lookup rid (stateRequests st))
+
+-- | THE ONE TRANSITION INTO OVERTAKEN: a content commit has passed a pending replacement's precondition. Its model record, with every
+-- reservation, its demand, entries and operation identity are given up (the receipt slot stays reserved under the request), and it
+-- waits for the owner to tell its host the stale outcome is ready ('Announced'). Its gather, if one is running, is cancelled
+-- because 'requestReads' no longer holds.
+overtakeSTM ∷ Service → RequestId → Req → STM ()
+overtakeSTM svc rid req = do
+  when (reqModel req) (withdrawRecord svc rid req)
+  modifySt svc $ \s → s {stateRequests = Map.insert rid req {reqCmd = COvertaken, reqModel = False, reqDemand = [], reqReceipt = Nothing, reqPhase = Waiting} (stateRequests s)}
+
+-- | The record of an edit that has just settled with its answer, as the service keeps it until it is taken: no model record, no
+-- demand and, of a replacement, neither entries nor operation identity (its receipt slot is the arena's now, and nothing of the
+-- record releases it).
+settledEdit ∷ Req → Req
+settledEdit req =
+  req
+    { reqPhase = Done
+    , reqModel = False
+    , reqDemand = []
+    , reqReceipt = Nothing
+    , reqCmd = case reqCmd req of
+        CReplace {} → CSettledReplace
+        other → other
+    }
+
+-- | Whether a command can only ever leave the content as it is: a replacement whose final cells are all the observed ones.
+neverAdvances ∷ Cmd → Bool
+neverAdvances = \case
+  CReplace request → packedUnchanging request
   _ → False
 
 -- | Settled results the model no longer records but their holder has not taken.
 retainedResults ∷ St → Int
 retainedResults = countReqs (\req → isDone req && not (reqModel req))
 
+-- | The edits of an arena that could still advance its content revision: the pending ones, less a replacement that never can, one
+-- overtaken, and one whose cells, read at the current revision, were found stale or refused (a later reading of the same content
+-- finds the same).
 pendingEdits ∷ ArenaId → St → Int
-pendingEdits aid = countReqs (\req → isEdit req && not (isDone req) && reqArena req == Just aid)
+pendingEdits aid st = countReqs (\req → isEdit req && not (isDone req) && reqArena req == Just aid && mayAdvance req) st
+  where
+    mayAdvance req = not (neverAdvances (reqCmd req) || isOvertaken (reqCmd req) || judgedAgainst req)
+    judgedAgainst req = case reqPhase req of
+      StagedPhase sg
+        | StagedReplacement verdict _ ← stagedWork sg
+        , Just arena ← Map.lookup aid (stateArenas st)
+        , stagedRevision sg == arenaRevision arena →
+            verdict == ReplaceStale || verdict == ReplaceSeals
+      _ → False
+
+-- | The state a submission is decided against, or the refusal every submission meets.
+admissible ∷ Service → STM (Either Refused St)
+admissible svc =
+  admitting svc <&> (>>= \st → if stateNextRequest st == maxBound || stateNextSeq st == maxBound then Left RefusedExhausted else Right st)
+
+-- | The refusal 'replaceWith' would answer this replacement with now, or 'Nothing' for one it would admit, whatever it
+-- would then settle as. It is admission's own decision with the model's step not kept: it reserves and writes nothing,
+-- holds no identity and no slot, and decides nothing for a later submission.
+replacementRefusalSTM ∷ Service → ArenaLease → OperationId → ReceiptRequest → STM (Maybe Refused)
+replacementRefusalSTM svc lease op asked =
+  admissible svc >>= \case
+    Left refused → pure (Just refused)
+    Right st →
+      decide preview svc st (RequestId (stateNextRequest st)) (SubReplace lease op asked) <&> \case
+        Left (ShortRefused refused) → Just refused
+        _ → Nothing
+  where
+    preview event = readSt svc <&> \st → snd (R.step (stateModel st) event)
 
 -- | Admit a command, or refuse it. A refusal creates no request, no work and no
 -- reservation. A command whose outcome is already known (a name in use, a
 -- closed arena) is admitted as a request that is settled at once.
 admit ∷ Service → Endpoint → Submission → STM (Either Refused Request)
 admit svc ep sub =
-  admitting svc >>= \case
+  admissible svc >>= \case
     Left refused → pure (Left refused)
-    Right st0
-      | stateNextRequest st0 == maxBound || stateNextSeq st0 == maxBound → pure (Left RefusedExhausted)
-      | otherwise → do
-          let rid = stateNextRequest st0
-              request = Request (serviceTag svc) (RequestId rid)
-          decided <- decide svc st0 (RequestId rid) sub
-          case decided of
-            Left (ShortRefused refused) → pure (Left refused)
-            -- An outcome known at admission (a stale precondition, a paused or closed arena) settles at once. A host callback that throws is
-            -- a provider defect here as wherever the service settles for a host: recorded, never escaping into the submitting thread.
-            Left (ShortFailed failure) → do
-              modifySt svc (\st → st {stateNextRequest = rid + 1})
-              endpointSettle ep (Failed failure) `catchSTMRestarting` \(thrown ∷ SomeException) →
-                recordDefect svc (ProviderDefect (Text.pack ("settlement callback failed: " <> show thrown)))
-              pure (Right request)
-            Right ins → do
-              -- The model may have moved while deciding: insert into the fresh state.
-              st <- readSt svc
-              -- only the removal of a fresh identity reserves a slot: a replay or a conflict is a request with a fixed outcome
-              let claim = case (sub, insCmd ins, insArena ins >>= \aid → Map.lookup aid (stateArenas st)) of
-                    (SubReceipted _ op asked, CRemove {}, Just arena) → either (const Nothing) (Just . Claim op) (packRequest (arenaPalette arena) asked)
-                    _ → Nothing
-                  req = Req (stateNextSeq st) (insCmd ins) ep (insLease ins) (insClient ins) (insArena ins) Waiting (insModel ins) (insDemand ins) (fmap (\(Claim op _) → op) claim)
-                  names = case insClaim ins of
-                    Nothing → stateNames st
-                    Just name → Map.insert name (ClaimPending (RequestId rid)) (stateNames st)
-                  -- the slot is reserved in the transaction that admits the request: a fresh identity found a free slot in this
-                  -- same transaction, and nothing between wrote the table
-                  arenas = case (claim, insArena ins) of
-                    (Just held, Just aid) → Map.adjust (\a → a {arenaReceipts = fromMaybe (arenaReceipts a) (reserveSlot (RequestId rid) held (arenaReceipts a))}) aid (stateArenas st)
-                    _ → stateArenas st
-              writeTVar (serviceState svc) st {stateNextRequest = rid + 1, stateNextSeq = stateNextSeq st + 1, stateRequests = Map.insert (RequestId rid) req (stateRequests st), stateNames = names, stateArenas = arenas, stateDispatchIdle = False}
-              pure (Right request)
+    Right st0 → do
+      let rid = stateNextRequest st0
+          request = Request (serviceTag svc) (RequestId rid)
+      decided <- decide (applyEvent svc) svc st0 (RequestId rid) sub
+      case decided of
+        Left (ShortRefused refused) → pure (Left refused)
+        -- An outcome known at admission (a stale precondition, a paused or closed arena) settles at once. A host callback that throws is
+        -- a provider defect here as wherever the service settles for a host: recorded, never escaping into the submitting thread.
+        Left (ShortFailed failure) → do
+          modifySt svc (\st → st {stateNextRequest = rid + 1})
+          endpointSettle ep (Failed failure) `catchSTMRestarting` \(thrown ∷ SomeException) →
+            recordDefect svc (ProviderDefect (Text.pack ("settlement callback failed: " <> show thrown)))
+          pure (Right request)
+        Right ins → do
+          -- The model may have moved while deciding: insert into the fresh state.
+          st <- readSt svc
+          -- only the replacement of a fresh identity reserves a slot: a replay or a conflict is a request with a fixed outcome
+          let claim = case (sub, insCmd ins, insArena ins >>= \aid → Map.lookup aid (stateArenas st)) of
+                (SubReplace _ op _, CReplace held, Just _) → Just (Claim op held)
+                _ → Nothing
+              req = Req (stateNextSeq st) (insCmd ins) ep (insLease ins) (insClient ins) (insArena ins) Waiting (insModel ins) (insDemand ins) (fmap (\(Claim op _) → op) claim)
+              names = case insClaim ins of
+                Nothing → stateNames st
+                Just name → Map.insert name (ClaimPending (RequestId rid)) (stateNames st)
+              -- the slot is reserved in the transaction that admits the request: a fresh identity found a free slot in this
+              -- same transaction, and nothing between wrote the table
+              arenas = case (claim, insArena ins) of
+                (Just held, Just aid) → Map.adjust (\a → a {arenaReceipts = fromMaybe (arenaReceipts a) (reserveSlot (RequestId rid) held (arenaReceipts a))}) aid (stateArenas st)
+                _ → stateArenas st
+          writeTVar (serviceState svc) st {stateNextRequest = rid + 1, stateNextSeq = stateNextSeq st + 1, stateRequests = Map.insert (RequestId rid) req (stateRequests st), stateNames = names, stateArenas = arenas, stateDispatchIdle = False}
+          pure (Right request)
 
-decide ∷ Service → St → RequestId → Submission → STM (Either Short Insertion)
-decide svc st rid = \case
+-- | What 'admit' decides of a submission. An edit's model event is applied by @editStep@: 'applyEvent', or for
+-- 'replacementRefusalSTM' a step that is not kept, so that the one decision serves both and writes nothing there.
+decide ∷ (R.Event → STM (Either R.Refusal R.Report)) → Service → St → RequestId → Submission → STM (Either Short Insertion)
+decide editStep svc st rid = \case
   SubOpen client name source store → pure $ do
     cid <- first' ShortRefused (clientOf svc client st)
     checkName name
@@ -737,8 +871,14 @@ decide svc st rid = \case
     when (arenaUse st >= configMaxArenas config) (Left (ShortRefused (RefusedBusy BusyArenas)))
     when (leaseUse >= configMaxLeases config) (Left (ShortRefused (RefusedBusy BusyLeases)))
     forM_ (capacityRefusal config st True) (Left . busyWhy)
-    -- the arena's whole receipt table is charged up front: an arena whose table cannot be funded is never created
-    when (retainedBankUse st + resultRecordBytes + receiptTableBytes > configRetainedBytes config) (Left (ShortRefused (RefusedBusy BusyRetained)))
+    -- The arena's whole receipt table is charged up front: an arena whose table cannot be funded is never created. A table stays
+    -- until its arena closes, so while any table holds a receipt or a reservation the open must also leave a replacement
+    -- record's room beside every table, its own included: the receipt then stays replayable once the requests and borrows that
+    -- hold the rest of the bank are gone. A reservation is made only with that room free (its replacement's record).
+    let spare
+          | any ((> 0) . slotsHeld . arenaReceipts) (Map.elems (stateArenas st)) = replacementRecordBytes
+          | otherwise = resultRecordBytes
+    when (retainedBankUse st + spare + receiptTableBytes > configRetainedBytes config) (Left (ShortRefused (RefusedBusy BusyRetained)))
     Right (Insertion (COpen name source cid store) Nothing cid Nothing False [] (Just name))
   SubOpenInvalid client err → pure $ do
     _ <- first' ShortRefused (clientOf svc client st)
@@ -811,35 +951,50 @@ decide svc st rid = \case
       where
         reservation = regionReservation (length regions)
   SubRemove lease tile precondition → editCommand lease tile precondition (CRemove tile precondition)
-  -- A RECEIPTED REMOVAL: a removal whose operation identity and exact request are held in the arena's table. The table decides
-  -- first: a retained receipt for this very request answers at once (whatever the content is now, and with the table full), the
-  -- identity held for another request conflicts, and a fresh identity needs a free slot. Only a fresh identity is then admitted as
-  -- a removal, under the precondition of the request's incarnation and revision.
+  -- A REPLACEMENT: the arena's table decides first (a retained receipt for this very request answers at once, whatever the content
+  -- is now and with the table full; the identity held for another request conflicts; one still in flight is refused), then the
+  -- request itself (a malformed entry or an undeclared final material is invalid), then the table's room. Only then is it admitted as
+  -- an edit, under the precondition of the request's incarnation and revision.
   -- TWO CLASSES OF OUTCOME. What the arena decides at admission from its own state, with no host involved (a closed arena, a stale
-  -- precondition, a paused arena), settles at admission as it does for every removal, with the provider-defect guard: it takes no command
+  -- precondition, a paused arena), settles at admission as it does for every edit, with the provider-defect guard: it takes no command
   -- capacity and no eligibility wait, so it is never a busy refusal and never delayed. What answers the host's own operation (the replay of
   -- a committed receipt, an identity conflict) is an ordinary request with a fixed outcome, settled in the owner's arbitration.
-  SubReceipted lease op asked → case liveArena lease of
+  SubReplace lease op asked → case liveArena lease of
     Left short → pure (Left short)
-    -- THE HELD IDENTITY IS CHECKED FIRST, before anything that inspects the request's cells: a held identity answers by its own rules (a
-    -- replay, a conflict, an in-flight refusal) whatever this entry could remove, and a request that cannot be packed (a material the arena
-    -- does not hold, a cell with no packed form) is a different request than any held one, so it conflicts rather than being refused as
-    -- invalid. Only a free identity must also be a request the arena can hold and the stand-in removal can carry out.
-    Right (lid, ls, aid, arena) → case standingOf op (packRequest (arenaPalette arena) asked) (arenaReceipts arena) of
-      Nothing → pure (Left (ShortRefused (RefusedInvalid "a request names a cell of a material the arena does not hold")))
-      Just held → case held of
-        -- A REPLAY OR A CONFLICT IS AN ORDINARY REQUEST whose outcome the table fixed at admission: it takes a command slot and a record as
-        -- any request does, and settles through the owner's arbitration, with its host's eligibility, delivery and defect handling
-        Replay receipt → fixed lid ls aid (Right (ARemoved (RemoveAnswer (receiptIncarnation receipt) (receiptRevision receipt) (receiptChanged receipt))))
-        Conflict → fixed lid ls aid (Left IdentityConflict)
-        InFlight → pure (Left (ShortRefused (RefusedBusy BusyReceipts)))
-        fresh → case removalTarget asked of
-          Left why → pure (Left (ShortRefused (RefusedInvalid why)))
-          Right tile → case fresh of
-            Full → pure (Left (ShortRefused (RefusedBusy BusyReceipts)))
-            _ →
-              let precondition = Just (Precondition (requestIncarnation asked) (requestRevision asked))
-               in editCommand lease tile precondition (CRemove tile precondition)
+    -- THE HELD IDENTITY IS CHECKED FIRST, before anything that inspects the request's cells: a held identity answers by its own rules
+    -- whatever this request could do, and a request that cannot be packed (a material the arena does not hold, a cell with no packed
+    -- form) is a different request than any held one, so it conflicts rather than being refused as invalid.
+    Right (lid, ls, aid, arena) →
+      let resolved =
+            resolveReplacements
+              (arenaSource arena)
+              [CellReplacement (entryTile e) (entryObserved e) (entryFinal e) | e ← requestEntries asked]
+          invalid = Left (ShortRefused (RefusedInvalid "a replacement names a solid with no corner or a material the arena does not hold"))
+          full = Left (ShortRefused (RefusedBusy BusyReceipts))
+          packed = packRequest (arenaPalette arena) asked
+          shapeChanges = length [() | e ← requestEntries asked, cellShapeKey (entryObserved e) /= cellShapeKey (entryFinal e)]
+          obligationLimit = D.limitPendingObligations (configDiscovery config)
+       in case standingOf op packed (arenaReceipts arena) of
+            -- a free identity whose request cannot be packed names a cell the arena cannot hold, observed or final: invalid input,
+            -- before any room or comparison
+            Nothing → pure invalid
+            Just held → case held of
+              -- A REPLAY OR A CONFLICT IS AN ORDINARY REQUEST whose outcome the table fixed at admission: it takes a command slot and a
+              -- record as any request does, and settles through the owner's arbitration, with its host's eligibility, delivery and
+              -- defect handling
+              Replay receipt → fixed lid ls aid (CReplayed op (receiptIncarnation receipt) (receiptRevision receipt) (receiptChanged receipt))
+              Conflict → fixed lid ls aid CConflicted
+              InFlight → pure full
+              fresh → case (resolved, packed) of
+                (Just _, Right request)
+                  -- each cell whose shape changes needs a pending obligation: more of them than the limit holds can never fit
+                  | shapeChanges > obligationLimit → pure (Left (busyWhy (R.Invalid (R.EditTooLarge shapeChanges (fromIntegral obligationLimit)))))
+                  | otherwise → case fresh of
+                      Full → pure full
+                      _ →
+                        let tiles = packedTiles request
+                         in admitEdit lease (Just (replacePrecondition request)) (CReplace request) (editDemands tiles) (\here revision → R.SubmitReplacement rid here revision tiles)
+                _ → pure invalid
   -- A NARROWING is refused before admission when the pair is no narrowing (air, a side identity other than 0, a corner solid of
   -- mask 0, a target that equals or adds to the observed corners): no request, credit or reservation. A well-formed pair is
   -- admitted like a removal, and whether the cell is still the observed one is decided where the content is read.
@@ -891,27 +1046,29 @@ decide svc st rid = \case
       let auth = arenaAuthority arena
           near (Revision n) = toInteger n + toInteger (pendingEdits aid st) + 1 >= toInteger (maxBound ∷ Word64)
        in near (D.authContent auth) || near (D.authKnowledge auth) || near (D.authStore auth)
-    fixed lid ls aid outcome = do
-      refusal ← slotRefusal True
+    fixed lid ls aid cmd = do
+      let refusal = recordRefusal config st (recordBytesOf cmd)
       pure $ case refusal of
         Just why → Left (busyWhy why)
-        Nothing → Right (Insertion (CFixed outcome) (Just lid) (leaseClient ls) (Just aid) False [] Nothing)
+        Nothing → Right (Insertion cmd (Just lid) (leaseClient ls) (Just aid) False [] Nothing)
     -- A WHOLE-CELL REMOVAL OR A NARROWING: any live lease of the arena, creator or attached, may submit one. A stale precondition
     -- settles at once; a paused arena takes no new history: the edit settles at once with the fault its pause recorded
     -- (requirement 8), never left hanging and never repeated after recovery.
-    editCommand lease tile precondition cmd = case liveArena lease of
+    editCommand lease tile precondition cmd = admitEdit lease precondition cmd [tileDemand tile] (\aid revision → R.SubmitRemoval rid aid revision tile)
+    -- every edit's admission: its demand and the model event that reserves it
+    admitEdit lease precondition cmd demands event = case liveArena lease of
       Left short → pure (Left short)
       Right (lid, ls, aid, arena)
         | stale aid arena precondition → pure (Left (ShortFailed StaleView))
         | Just fault ← pausedFault arena → pure (Left (ShortFailed (StorageFailed fault)))
-        | revisionExhausted aid arena → pure (Left (ShortRefused RefusedExhausted))
+        | not (neverAdvances cmd), revisionExhausted aid arena → pure (Left (ShortRefused RefusedExhausted))
         | otherwise → do
-            outcome <- slotRefusal True >>= \case
+            outcome <- case recordRefusal config st (recordBytesOf cmd) of
               Just refusal → pure (Left refusal)
-              Nothing → applyEvent svc (R.SubmitRemoval rid aid (arenaRevision arena) tile)
+              Nothing → editStep (event aid (arenaRevision arena))
             pure $ case outcome of
               Left refusal → Left (busyWhy refusal)
-              Right _ → Right (Insertion cmd (Just lid) (leaseClient ls) (Just aid) True [tileDemand tile] Nothing)
+              Right _ → Right (Insertion cmd (Just lid) (leaseClient ls) (Just aid) True demands Nothing)
     -- Growth and retry are the creator's: an owner lease of a live arena. Their size
     -- rules are the store's own pure proposal, decided here before anything is admitted.
     creatorCommand lease cmd = case liveArena lease of
@@ -950,6 +1107,7 @@ releaseReq svc rid req = do
       -- comparison, a lease release, a client end, a closure); a settled slot is the arena's, and stays
       , stateArenas = case (reqReceipt req, reqArena req) of
           (Just op, Just aid) → Map.adjust (\a → a {arenaReceipts = releaseSlot rid op (arenaReceipts a)}) aid (stateArenas st)
+          (Nothing, Just aid) | isOvertaken (reqCmd req) → Map.adjust (\a → a {arenaReceipts = releaseHeld rid (arenaReceipts a)}) aid (stateArenas st)
           _ → stateArenas st
       , stateSurfaceWindow = Map.delete rid (stateSurfaceWindow st)
       , stateWriteProbed = Map.delete rid (stateWriteProbed st)
@@ -1033,7 +1191,7 @@ regionalCharge rec = fromMaybe (regionalReserved rec) (regionalFootprint rec)
 
 -- | A request whose outcome was fixed at admission (a receipt's replay or conflict): it holds its command slot until it settles.
 isFixedReq ∷ Req → Bool
-isFixedReq req = case reqCmd req of CFixed {} → True; _ → False
+isFixedReq req = case reqCmd req of CReplayed {} → True; CConflicted → True; _ → False
 
 -- | A regional snapshot's request.
 isRegionalReq ∷ Req → Bool
@@ -1066,11 +1224,12 @@ retireArenaRecord svc aid = do
 -- segment of 32 cells, two bytes and a tag bit each). Recorded for inspection only.
 preparationWorkOf ∷ RequestId → Req → PreparationWork
 preparationWorkOf rid req = case reqCmd req of
-  CRemove {} → editWork
-  CNarrow {} → editWork
+  CRemove {} → editWork 1
+  CNarrow {} → editWork 1
+  CReplace request → editWork (fromIntegral (length (packedTiles request)))
   _ → PreparationWork rid (reqArena req) False recordBytes 0 0 0
   where
-    editWork = PreparationWork rid (reqArena req) True recordBytes (fromIntegral maxSegmentPayloadBytes - 2) R.removalStagingBytes R.removalRetainedBytes
+    editWork cells = PreparationWork rid (reqArena req) True recordBytes (cells * (fromIntegral maxSegmentPayloadBytes - 2)) (cells * R.removalStagingBytes) (cells * R.removalRetainedBytes)
     recordBytes = R.commandRecordBytes (fromIntegral (Set.size (Set.fromList (map R.demandRegion (reqDemand req)))))
 
 -- | Keep the record of accepted load jobs in step with the jobs the model holds, in the
@@ -1621,7 +1780,10 @@ modelLimitsChecked config = either (Left . ConfigError) Right (modelLimitsFor co
 -- of its staging bank and the compile account (every arena's compiled connectivity and the
 -- one active compilation's peak, P-15) out of its resident bank, so the two can never overbook
 -- the approved banks. The model's edit bank is NOT a second edit bank: it is sized so that every
--- command slot can hold one removal's reservation and never refuse one, and its retained
+-- command slot can hold one edit's reservation (two cells) and never refuse one, clamped to the
+-- largest figure a limit may have (a clamped bank still never refuses: every edit cell also holds
+-- 'R.removalStagingBytes' of the staging bank, itself at most that figure and more per cell than the
+-- retained figure, so staging runs out first), and its retained
 -- balance is zero at every step (a backed removal commits with nothing retained in RAM; the
 -- 64 MiB edit bank is the store's, 'Hetoimasia.Terrain.Runtime.Store.Admission'). Rebuilt
 -- through the validating constructor, so a carve-out that leaves a bank below the minimum
@@ -1632,7 +1794,8 @@ modelLimitsFor config =
     R.LimitsSpec
       -- the compile account is its own, beside the three banks (owner decision 2026-11-13, option B)
       { R.specResidentBytes = bytes R.ResidentBank
-      , R.specEditBytes = slot R.CommandSlot * toInteger R.removalRetainedBytes
+      -- every command slot can hold an edit of two cells, a removal's retained figure for each
+      , R.specEditBytes = min R.limitCeiling (slot R.CommandSlot * toInteger maxReceiptEntries * toInteger R.removalRetainedBytes)
       , R.specStagingBytes = bytes R.StagingBank - toInteger (configRetainedBytes config)
       , R.specLoadJobs = slot R.LoadJobSlot
       , R.specQueuedCommands = slot R.CommandSlot
@@ -1683,7 +1846,7 @@ retireInFlightSTM svc = do
   modifySt svc (\cur → cur {stateWork = (stateWork cur) {rwJobs = Map.filterWithKey (\jid _ → Set.member jid liveJobs) (rwJobs (stateWork cur))}})
   markFreed svc
   where
-    discardOf region a = a {arenaResident = discardRegion region (arenaResident a), arenaGeneration = bumpGeneration (arenaGeneration a)}
+    discardOf region a = a {arenaResident = discardRegion region (arenaResident a), arenaShrunk = Map.delete region (arenaShrunk a), arenaGeneration = bumpGeneration (arenaGeneration a)}
 
 -- | Admit a request's demand to the model again, at the arena's current revision: the
 -- request's record is withdrawn and a fresh one made in the same transaction. If the model
@@ -1695,9 +1858,15 @@ readmitSTM svc rid = do
   forM_ (Map.lookup rid (stateRequests st)) $ \req →
     forM_ (reqArena req >>= \aid → (,) aid <$> Map.lookup aid (stateArenas st)) $ \(aid, arena) →
      -- a narrowing whose precondition the arena has moved past can only settle stale_view: nothing of it is gathered, planned or
-     -- written. (A removal keeps its turn: a cancellation may still win until its host is eligible.)
+     -- written. (A removal or a replacement keeps its turn: a cancellation
+     -- may still win until its host is eligible.)
      case reqCmd req of
       CNarrow _ _ _ (Just (Precondition pa pr)) | pa /= aid || pr /= arenaRevision arena → terminate svc rid (Failed StaleView)
+      -- an overtaken replacement can only settle stale_view too, but through its host's arbitration: its reservations return,
+      -- nothing of it is read again, and the owner stages the outcome ('overtaken')
+      CReplace request | preconditionStale aid arena (Just (replacePrecondition request)) → overtakeSTM svc rid req
+      -- already overtaken: later commits change nothing of it
+      cmd | isOvertaken cmd → pure ()
       _ → do
         when (reqModel req) (withdrawRecord svc rid req)
         case demandFor (arenaSource arena) emptyChanges (reqCmd req) of
@@ -1710,6 +1879,7 @@ readmitSTM svc rid = do
                 event = case reqCmd req of
                   CRemove tile _ → R.SubmitRemoval rid aid (arenaRevision arena) tile
                   CNarrow tile _ _ _ → R.SubmitRemoval rid aid (arenaRevision arena) tile
+                  CReplace request → R.SubmitReplacement rid aid (arenaRevision arena) (packedTiles request)
                   _ → R.SubmitQuery rid aid (arenaRevision arena) demands'
             outcome <- applyEvent svc event
             let admitted = either (const False) (const True) outcome

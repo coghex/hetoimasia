@@ -1,7 +1,7 @@
 -- | The normalized retained records of the discovery model, and the provider
 -- through which an operation reads them.
 --
--- Everything the model retains is one of four plain-data records under an
+-- Everything the model retains is one of a few plain-data records under an
 -- ordered key, plus a small always-resident 'Header'. There is no closure,
 -- pointer identity or auxiliary heap index in them, so the same records
 -- reconstruct the same knowledge and the same unfinished work.
@@ -9,43 +9,42 @@
 -- @
 -- 'KeyRun' column lo       -> 'RecRun' hi        an air run @[lo, hi)@ of one column
 --                          -> 'RecMaskRun' hi m  a run of cells each limited to corner mask @m@
+--                          -> 'RecRunWith' hi r  any other run: an exact cell, or a run that names its void
 -- 'KeyLink' node           -> 'RecRoot' root     a union-find root: size and knowledge
 --                          -> 'RecChild' parent  a member pointing toward its root
 -- 'KeyTodo' sequence       -> 'RecTodo' todo     one removal's unfinished connections
 -- @
+--
+-- A run holds one 'RunBody' and, when its void is not the one its key implies,
+-- the 'Node' that void keeps ('RunValue'). A void survives a replacement under the node it
+-- already had, so a node may name a void that lies in a run with another key.
 --
 -- A node with no 'KeyLink' record is an implicit singleton root: a source
 -- component is known exactly when the compiled source calls it exterior, an air
 -- run and the void of a narrowed cell are unknown. Absent therefore means /confirmed/ unknown, which is a
 -- different fact from a record the provider has not supplied ('Unavailable').
 --
--- A replacement of cells keeps the same records and adds three more, so that the classes it rebuilt from terrain are
--- found by position and replay needs only the records and the immutable source:
---
--- @
--- 'KeyRun' column lo       -> 'RecExactRun' hi c  a run of one exact cell: material and shape, whatever the source holds
--- 'KeyMember' column i lo  -> 'RecMember' hi n    the void @i@ of the cells of @[lo, hi)@ of one column is in class @n@
--- 'KeyCut' component axis at -> 'RecCut'          the grid of the source component is cut at this coordinate of the axis
--- 'KeyPiece' component z y x i -> 'RecPiece' n    void @i@ of the piece of the component whose lowest cell is @(x, y, z)@ is in class @n@
--- @
---
--- A class an exchange rebuilt is a 'ClassNode', named by an identity the header allocates and never reuses.
---
 -- State, ownership and lifetime: none. Pure, immutable values.
 module Hetoimasia.Terrain.Internal.Discovery.Records
   ( Node (..)
+  , RunBody (..)
+  , RunValue (..)
+  , plainRun
+  , runRecord
+  , recordRun
+  , plainFloor
+  , runRetained
+  , bodyRetained
   , RecordKey (..)
   , Record (..)
   , Root (..)
   , Todo (..)
   , edgeCount
-  , RunValue (..)
   , Authority (..)
   , Header (..)
   , pendingObligations
   , Fetch (..)
   , Provider (..)
-  , unorderedProvider
   , keyBytes
   , recordBytes
   , entryBytes
@@ -55,10 +54,9 @@ module Hetoimasia.Terrain.Internal.Discovery.Records
 
 import Data.Int (Int64)
 import Data.Word (Word64, Word8)
-import Hetoimasia.Terrain.Cell (Cell)
-import Hetoimasia.Terrain.Changes (Replacement)
+import Hetoimasia.Terrain.Changes (ChangeRun (..), Replacement (..))
 import Hetoimasia.Terrain.Coordinate (TileCoord)
-import Hetoimasia.Terrain.Internal.Cell (Column)
+import Hetoimasia.Terrain.Internal.Cell (Cell, Column)
 import Hetoimasia.Terrain.Internal.Connectivity.Index (ComponentKey)
 import Hetoimasia.Terrain.Internal.Shape (CornerMask)
 import Hetoimasia.Terrain.Residency (ArenaId, Revision)
@@ -71,17 +69,62 @@ import Hetoimasia.Terrain.Residency (ArenaId, Revision)
 -- no edit changes, so it survives every split and coalescing of the storage run
 -- that holds the cell: equal adjacent masks share a run and keep separate voids.
 --
--- A class a replacement rebuilt is a 'ClassNode': its identity is allocated by the header ('hNextClass') and never reused, so no
--- void, whatever position it is made at, inherits the class of one that was closed.
+-- Once a replacement has been staged ('hReplaced'), a void that has no old void to keep is
+-- named by its birth ('BornNode'): the content revision of the edit that opened it and its
+-- cell. Content revisions never wrap, so no two voids share a birth, and a void opened again
+-- at a position a replacement once filled never reads the forest record of the old void.
 data Node
   = SrcNode !ComponentKey
   | RunNode !Column !Int64
   | CellNode !Column !Int64
-  | ClassNode !Word64
-  | -- | One instance of a rebuilt /family/: levels (or rows) that are classes of their own, named by the family's class and the
-    -- coordinates of the instance on the axes the family spans (zero on the others). A family is one record whatever its extent.
-    FamNode !Word64 !Int64 !Int64 !Int64
+  | BornNode !Revision !TileCoord
   deriving stock (Eq, Ord, Show)
+
+-- | What a run does to the levels it covers. 'BodyAir' makes them air and 'BodyMask' limits each
+-- to a corner mask of its own source material (see "Hetoimasia.Terrain.Changes"). 'BodyExact'
+-- gives every level one solid cell whatever the source holds there. 'BodySource' leaves the
+-- level its source cell: such a run exists only to name the void of that cell.
+data RunBody
+  = BodyAir
+  | BodyMask !CornerMask
+  | BodyExact !Cell
+  | BodySource
+  deriving stock (Eq, Show)
+
+-- | A run: what it does to its levels and, when its void is not the one its key implies, the node
+-- that void keeps. An air run's implied node is @'RunNode' column lo@; the void of any other
+-- level is implied to be @'CellNode' column level@, and a 'BodySource' level's to be its source
+-- component. A run that names a node covers one level, except an air run, whose levels are one
+-- void.
+data RunValue = RunValue
+  { rvBody ∷ !RunBody
+  , rvOrigin ∷ !(Maybe Node)
+  }
+  deriving stock (Eq, Show)
+
+-- | The run a removal or a mask tag makes: it names no node.
+plainRun ∷ Replacement → RunValue
+plainRun ReplaceAir = RunValue BodyAir Nothing
+plainRun (ReplaceMask mask) = RunValue (BodyMask mask) Nothing
+
+-- | The tag of a run that is only air or a mask and names no node: what the store of the first format holds.
+plainFloor ∷ RunValue → Maybe Replacement
+plainFloor (RunValue BodyAir Nothing) = Just ReplaceAir
+plainFloor (RunValue (BodyMask mask) Nothing) = Just (ReplaceMask mask)
+plainFloor _ = Nothing
+
+-- | What a run does to the cell values of its levels, as the overlay of "Hetoimasia.Terrain.Changes" retains it: air, a mask or
+-- an exact cell. A run that only names the void of a level that reads its source cell changes no cell, so it has none.
+runRetained ∷ RunValue → Maybe ChangeRun
+runRetained = bodyRetained . rvBody
+
+-- | 'runRetained' of a run's body alone.
+bodyRetained ∷ RunBody → Maybe ChangeRun
+bodyRetained body = case body of
+  BodyAir → Just (Tagged ReplaceAir)
+  BodyMask mask → Just (Tagged (ReplaceMask mask))
+  BodyExact cell → Just (Exact cell)
+  BodySource → Nothing
 
 -- | The ordered key of a retained record. Runs of one column are adjacent and
 -- sorted by their lower end, so the run at or below a level is one floor lookup.
@@ -89,13 +132,6 @@ data RecordKey
   = KeyRun !Column !Int64
   | KeyLink !Node
   | KeyTodo !Word64
-  | -- | The class of a void of a run's cells: the column, the void's index in its cell and the lower level of the piece, so
-    -- the piece that holds a level is one floor lookup.
-    KeyMember !Column !Int !Int64
-  | -- | A cut of the grid of one source component: the component, the axis (0 X, 1 Y, 2 Z) and the coordinate.
-    KeyCut !ComponentKey !Word8 !Int64
-  | -- | A piece of the grid of one source component, by its lowest cell in (z, y, x) order and the void index.
-    KeyPiece !ComponentKey !Int64 !Int64 !Int64 !Int
   deriving stock (Eq, Ord, Show)
 
 -- | A union-find root: the members it holds and whether the class is known.
@@ -121,21 +157,17 @@ edgeCount ∷ Word8
 edgeCount = 7
 
 -- | A retained record. A run is air ('RecRun') or limits each of its levels to a
--- nonzero corner mask of that level's source material ('RecMaskRun'); two runs
--- that touch never carry the same payload.
+-- nonzero corner mask of that level's source material ('RecMaskRun'), or is any other
+-- 'RunValue' ('RecRunWith'); two runs that touch never carry the same body and node rule.
 data Record
   = RecRun !Int64
   | RecMaskRun !Int64 !CornerMask
-  | RecExactRun !Int64 !Cell
+  | -- | Any other run: an exact cell, an origin-only run or a run that names its node. Never a
+    -- run that 'RecRun' or 'RecMaskRun' holds.
+    RecRunWith !Int64 !RunValue
   | RecRoot !Root
   | RecChild !Node
   | RecTodo !Todo
-  | RecMember !Int64 !Node
-  | RecCut
-  | RecPiece !Node
-  | -- | The link of a rebuilt class that is a family: the axes (bit 0 X, 1 Y, 2 Z) along which its instances are separate classes,
-    -- and whether an instance is known until a record says otherwise.
-    RecFamily !Word8 !Bool
   deriving stock (Eq, Show)
 
 -- | The authority every candidate is bound to: the arena incarnation and the
@@ -152,24 +184,21 @@ data Authority = Authority
 -- | The always-resident control state: the authority, the oldest unfinished
 -- obligation, the next sequence to allocate and the accounted retained bytes.
 -- Obligations are finished strictly in sequence, so every sequence in
--- @[head, tail)@ holds exactly one 'RecTodo'.
+-- @[head, tail)@ holds exactly one 'RecTodo'. 'hReplaced' is set by the first replacement
+-- and never cleared: from then on a void with no old void to keep is named by its birth
+-- ('BornNode'), because a void can die and a position can be opened again.
 data Header = Header
   { hAuthority ∷ !Authority
   , hHead ∷ !Word64
   , hTail ∷ !Word64
   , hBytes ∷ !Int
-  , hDone ∷ !Word64
-  -- ^ The obligations between the head and the tail that a replacement consumed (markers the head has not reached yet): sequences
-  -- that were issued and whose work is finished, which are not unfinished work.
-  , hNextClass ∷ !Word64
-  -- ^ The next class identity a replacement may allocate: zero while no replacement has been staged, which is how an
-  -- operation knows its history holds no rebuilt class and reads no membership record.
+  , hReplaced ∷ !Bool
   }
   deriving stock (Eq, Show)
 
 -- | The unfinished obligations.
 pendingObligations ∷ Header → Word64
-pendingObligations h = hTail h - hHead h - hDone h
+pendingObligations h = hTail h - hHead h
 
 -- | The answer to a record request: the record, a confirmed absence, or a
 -- record the provider has not supplied. A missing record is never read as
@@ -182,41 +211,34 @@ data Fetch a
 
 -- | The bounded window through which an operation reads retained records.
 -- 'fetchFloorRun' answers the run of a column with the greatest lower end at or
--- below a level (a floor lookup): its two ends and what it does to its levels.
---
--- 'fetchFloor' and 'fetchNext' are the ordered reads of a replacement: the record with the greatest key at or below a key and
--- the record with the least key above it, 'Absent' when there is none. The records an ordinary removal, narrowing or discovery
--- step reads are the exact ones and the floor of a run, as before.
+-- below a level (a floor lookup): its two ends and the 'RunValue' it holds.
 data Provider = Provider
   { fetchRecord ∷ RecordKey → Fetch Record
   , fetchFloorRun ∷ Column → Int64 → Fetch (Int64, Int64, RunValue)
-  , fetchFloor ∷ RecordKey → Fetch (RecordKey, Record)
-  , fetchNext ∷ RecordKey → Fetch (RecordKey, Record)
-  , providerLive ∷ !Bool
-  -- ^ Whether the retained value holds a replacement: only then does an operation read the membership records, so a history with
-  -- no replacement reads exactly the records it always did.
   }
 
--- | What a run does to its levels, as a provider answers a floor lookup: a source-relative tag (air, or a corner mask of
--- the level's own material), or one exact cell in every level.
-data RunValue
-  = RunTag !Replacement
-  | RunExact !Cell
-  deriving stock (Eq, Show)
+-- | The record of a run: 'RecRun' or 'RecMaskRun' when the run is air or a mask that names no node,
+-- 'RecRunWith' otherwise. The one way to make a run record, so equal runs have one form.
+runRecord ∷ Int64 → RunValue → Record
+runRecord hi run = case run of
+  RunValue BodyAir Nothing → RecRun hi
+  RunValue (BodyMask mask) Nothing → RecMaskRun hi mask
+  _ → RecRunWith hi run
 
--- | A provider of the records an ordinary removal, narrowing or discovery step reads and of no replacement: every ordered read it is
--- asked is a record it has not supplied.
-unorderedProvider ∷ (RecordKey → Fetch Record) → (Column → Int64 → Fetch (Int64, Int64, RunValue)) → Provider
-unorderedProvider record floorRun' = Provider record floorRun' Unavailable Unavailable False
+-- | The upper end and the run a record holds, for a run record.
+recordRun ∷ Record → Maybe (Int64, RunValue)
+recordRun (RecRun hi) = Just (hi, RunValue BodyAir Nothing)
+recordRun (RecMaskRun hi mask) = Just (hi, RunValue (BodyMask mask) Nothing)
+recordRun (RecRunWith hi run) = Just (hi, run)
+recordRun _ = Nothing
 
 -- | The accounted bytes of a node key: a source component key holds a tile and
--- three optional parameters, a run a column and a level.
+-- three optional parameters, a run a column and a level, a birth a revision and a tile.
 nodeKeyBytes ∷ Node → Int
 nodeKeyBytes (SrcNode _) = 96
 nodeKeyBytes (RunNode _ _) = 40
 nodeKeyBytes (CellNode _ _) = 40
-nodeKeyBytes (ClassNode _) = 16
-nodeKeyBytes (FamNode _ _ _ _) = 40
+nodeKeyBytes (BornNode _ _) = 48
 
 -- | The container overhead of one retained entry.
 entryOverheadBytes ∷ Int
@@ -227,22 +249,18 @@ keyBytes ∷ RecordKey → Int
 keyBytes (KeyRun _ _) = 32
 keyBytes (KeyLink node) = 8 + nodeKeyBytes node
 keyBytes (KeyTodo _) = 16
-keyBytes (KeyMember _ _ _) = 40
-keyBytes (KeyCut _ _ _) = 8 + 96 + 16
-keyBytes (KeyPiece _ _ _ _ _) = 8 + 96 + 32
 
 -- | The accounted bytes of a record's value.
 recordBytes ∷ Record → Int
 recordBytes (RecRun _) = 8
 recordBytes (RecMaskRun _ _) = 16
+recordBytes (RecRunWith _ (RunValue body origin)) = 16 + bodyBytes body + maybe 0 nodeKeyBytes origin
+  where
+    bodyBytes (BodyExact _) = 16
+    bodyBytes _ = 8
 recordBytes (RecRoot _) = 16
 recordBytes (RecChild node) = 8 + nodeKeyBytes node
 recordBytes (RecTodo _) = 40
-recordBytes (RecExactRun _ _) = 24
-recordBytes (RecMember _ node) = 8 + nodeKeyBytes node
-recordBytes RecCut = 0
-recordBytes (RecPiece node) = nodeKeyBytes node
-recordBytes (RecFamily _ _) = 8
 
 -- | The accounted bytes of one entry: key, value and container overhead. At most
 -- 'Hetoimasia.Terrain.Internal.Discovery.Limits.maxRecordBytes'.

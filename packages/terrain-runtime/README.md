@@ -90,19 +90,21 @@ An open may name its arena's allowance: `openArenaWithOptions` takes `OpenOption
 `defaultOpenOptions`, the service's own allowance. The allowance feeds the arena's reservation and its first store, as the service's own
 does; nothing else of an open changes.
 
-### Three read-only reads for a host's composition and precheck, and two transactional forms
+### Read-only reads for a host's composition and precheck, and two transactional forms
 
-The two queries are transactions and the third is a pure read; none writes anything or changes any behaviour of the service. They were added for
+Three queries are transactions and one is a pure read; none writes anything or changes any behaviour of the service. They were added for
 TRA-5 (#641) at the manager's authorization under the owner's 2026-11-09 decision, and the owner's later decision for `inspectConfig`.
 
 * `stagedEditEffect service request` answers what the edit the request has **staged** will do at its commit, by the one function the commit
-  itself decides by (`editEffect`, applied to the arena as it is now): `StagedAdvances` (a removal of a cell, or a narrowing that wins: the
-  arena's revision advances by one), `StagedUnchanged` (a removal of air, which commits as unchanged at the revision it finds),
+  itself decides by (`editEffect`, applied to the arena as it is now): `StagedAdvances` (a removal of a cell, a narrowing that wins, or a
+  replacement that changes a cell and may be placed: the arena's revision advances by one), `StagedUnchanged` (a removal of air, or a
+  replacement asking for what its cells hold, which commits as unchanged at the revision it finds),
   `StagedStale` (the commit settles a failure that carries no revision: `stale_view` for a narrowing whose observed cell is not the cell now
-  or an edit whose revision precondition the arena has moved past, and `IdentityConflict` for an operation identity held for another
+  or a replacement whose observed cells are not the cells now, or an edit whose revision precondition the arena has moved past,
+  `MaySeal` for a replacement the detour test refuses, and `IdentityConflict` for an operation identity held for another
   request; to a host's eligibility they are one answer, since there is no revision to withhold it for), `StagedReplay` (a receipted request
   answered by a retained receipt: it advances nothing), and `Nothing` for any request that has staged no edit (a read, an open or an
-  attach, one not yet staged, one settled, or another service's). `stagedRemovalChanges` is its coarse view: `Just True` for
+  attach, one not yet staged, a replacement whose cells are being compared again after a store publication, one settled, or another service's). `stagedRemovalChanges` is its coarse view: `Just True` for
   `StagedAdvances`, `Just False` for the others. A host's eligibility callback uses it to decide, before the commit, whether an edit needs
   a revision the host cannot publish, so that an edit that settles at the revision it finds, a failure included, is not withheld for one.
 * `serviceAdmitting service` answers whether the service is running and its parent session open. A host asks it where a permanent
@@ -110,6 +112,11 @@ TRA-5 (#641) at the manager's authorization under the owner's 2026-11-09 decisio
   atomically with its own effect (`RefusedClosed`), so a service that closes between the host's check and the hand-off still refuses it
   and leaves nothing behind. `Closure` examples cover running, the session's end, closing and closed, and the closure between check and
   admission.
+* `replacementRefusalSTM service lease operation request` (`Settlement`) answers the refusal `replaceWith` would give this
+  replacement now, or `Nothing` for one it would admit, whatever it would then settle as. It is admission's own decision in admission's
+  order (the receipt table; for a free identity the request's validity, its obligations and a free slot; the precondition and the
+  arena's state; then the edit's cell limit, extent and capacity), with nothing written: no identity, slot, request or reservation. A
+  host asks it where it must tell a permanent refusal from pressure of its own, and the submission decides again.
 * `inspectConfig service` answers the `Config` the service was built with: a pure read of its own immutable field, no transaction, no state. A
   host that composes over a service asks it, instead of being handed a configuration that might differ from the one the service enforces
   (the Lua adapter reads every limit it applies from it, and refuses a service configured above the caps Lua is promised). A terrain-runtime
@@ -137,7 +144,7 @@ values.
 | Accounting model (`Model`) | Port transactions (admission, cancel, release, close, holds, views) and the owner (job events, victims, commit) | The owner and inspection | Any, one transaction at a time | The three banks and three slots of #639 | Every credit is derived from the model's records, so none is freed twice |
 | Receipt table (`arenaReceipts`): eight slots, each an operation identity, its exact request and, once settled, its receipt | The port reserves a slot in the transaction that admits a fresh identity, releases it in the transaction that ends the request without a commit, and frees it at an acknowledgment; the committing transaction (the publication decision, or the arbitration of an unchanged success) settles it | Admission (replay, conflict), acknowledgment, inspection | Any | Eight slots of 256 accounted bytes (the heap words of a slot's map node, key, slot, request and two entries, in fixed layout; the suite measures a full table against it), 2,048 bytes per arena, charged in the retained bank when the arena's open is admitted | A reserved slot ends with its request; a settled one stays through the request's retirement, later edits and eviction until acknowledged or the arena closes, which empties the table (a retiring arena keeps none of it) and returns its charge; the exact request lives only in the slot, its cells held by the arena's stable palette index and never by the material's name |
 | Request table (`Req`) | The port inserts; whoever finds a request in the table removes and settles it | The owner, the port | Any | 256 accepted commands (model) | Removed in the transaction that settles it; a settled read stays until its result is taken |
-| Staged work (answer or prepared removal), tagged with incarnation and revision | The owner | The commit transaction | The owner | One per request | Published only if the arena still has the tagged revision; otherwise recomputed, never relabeled |
+| Staged work (answer, prepared edit or a replacement's verdict), tagged with incarnation and revision | The owner | The commit transaction | The owner | One per request | Published only if the arena still has the tagged revision; otherwise recomputed, never relabeled |
 | Leases, clients, names | The port | The port, the owner | Any | 64 leases, four arenas | Released by `releaseLease`, `endClient`, arena closure or service closure; names freed at arena closure or when a pending open ends |
 | View demand registrations | The port | The owner (`Service` quantum) | Any | Eight views; latest-value descriptions | Cleared by `closeView`, `endClient`, arena or service closure |
 | Snapshot holds and the borrower count | The port acquires and releases | The owner (for closure) | Any | `specHoldRegions` per hold | Released on every exit of `withSnapshot`; closure waits for the count to reach zero |
@@ -190,7 +197,7 @@ A removal is staged, then committed:
 
 Every record the service itself holds for a request is charged **from admission** to
 take, discard or cancellation, in the retained bank (160 accounted bytes each, a
-one-region command record): a removal's (pending, then its settled result, a no-op's
+one-region command record; a replacement's, of one cell or two, its replay's and its identity conflict's is a two-region one, 192, so that what the bank admits to commit it also admits to replay): a removal's (pending, then its settled result, a no-op's
 included, until the holder takes it with `await`, or `retire` for a host) and a pending
 open's or attach's. A settled result the model no longer records, and a pending open
 or attach, also hold a command slot. Admission of any of them is busy once the slots
@@ -244,7 +251,7 @@ commit against the names that have settled, so a pending open is invisible to it
 
 A committed operation's receipt outlives the request that produced it, so a reply that is lost stays recoverable until the caller acknowledges the operation. Each arena owns one table of `receiptSlots` (8) slots; a slot holds an operation identity, the exact request and the receipt (incarnation, committed content revision, changed flag). The vocabulary is `Hetoimasia.Terrain.Runtime.Receipt`; the table is private.
 
-An `OperationId` is an integer from 1 to 9,223,372,036,854,775,807, so it round-trips through a Lua integer; zero, a negative integer and larger values cannot be built. A `ReceiptRequest` is the incarnation and content revision observed and one or two entries at distinct positions, each with its observed and final cell. Entry order is ignored; side 0 and corner 15 are different observations. A cell naming a material the arena's palette does not hold, or with no packed form, is `RefusedInvalid` for a free identity; for a held identity the identity is checked first, on the request as given, and such a request is a different one, an `IdentityConflict`. The lease and the host endpoint are no part of it.
+An `OperationId` is an integer from 1 to 9,223,372,036,854,775,807, so it round-trips through a Lua integer; zero, a negative integer and larger values cannot be built. A `ReceiptRequest` is the incarnation and content revision observed and one or two entries at distinct positions, each with its observed and final cell. Entry order is ignored; side 0 and corner 15 are different observations. For a free identity, a corner solid of mask 0, or a cell of a material the source does not declare, observed or final, is `RefusedInvalid`. For a held identity the identity is checked first, on the request as given, and such a request is a different one, an `IdentityConflict`. The lease and the host endpoint are no part of it.
 
 | Condition | Outcome |
 | --- | --- |
@@ -258,9 +265,23 @@ An `OperationId` is an integer from 1 to 9,223,372,036,854,775,807, so it round-
 
 `acknowledgeReceipt` takes a lease and an identity and acts on the table of the arena incarnation that lease names. Any live lease of the arena may acknowledge any identity of its table; the identity is not tied to the lease that reserved it. A lease of another service or one that was released is `RefusedAuthority` and frees nothing; a lease whose arena closed finds `ArenaGone`. A retained receipt is freed (`Acknowledged`); an identity the table does not hold, including one already acknowledged, changes nothing (`NotRetained`); a reservation that has not settled is never freed (`NotSettled`), so no request commits without its receipt. After an acknowledgment the identity is fresh.
 
-The table is charged whole in the retained bank when the open that creates its arena is admitted, and returned when the arena closes; an arena whose table cannot be funded is not created (`RefusedBusy BusyRetained`), and no later fresh identity can fail for table memory, only for a free slot. `inspectLimits` counts the tables beside an enumeration of the arenas and pending opens that hold them.
+The table is charged whole in the retained bank when the open that creates its arena is admitted, and returned when the arena closes; an arena is created only where the bank funds its table and 160 bytes beside every table, or 192, a replacement record's, while any table holds a receipt or a reservation (otherwise `RefusedBusy BusyRetained`), and no later fresh identity can fail for table memory, only for a free slot. `inspectLimits` counts the tables beside an enumeration of the arenas and pending opens that hold them.
 
-`receiptedRemoveAt` is a verification-only entry: a whole-cell removal that carries an operation identity and a request, and the request alone decides the removed position: the one entry that asks for a change, which must ask for air, with every other entry held (it asks for the cell it observed); when every entry is held, the first by position, which must ask for air. A held entry is part of the request's identity and is not compared with the content. It is not the replacement API.
+## Conditional replacement
+
+`replaceAt` (`replaceWith` for a host) takes any live lease of the arena, an `OperationId` and a `ReceiptRequest`, and changes each entry's cell from the observed one to the final one, which may add solid. It is staged, ordered, decided and answered under a removal's lifecycle, pressure and storage rules, with both cells in one decision: one content revision if either cell changes (none, with `replacedChanged = False`, if the pair asks for what both hold), one resident patch per region, the discovery the changes start, the receipt and the success settlement. `ReplaceAnswer` is the operation, the incarnation, the committed content revision and the changed flag. The two cells may lie in two regions, whose demand is admitted all or nothing. Each cell whose shape changes needs one pending obligation under the discovery limits (`configDiscovery`): a pair with more shape changes than the limit holds is `RefusedInvalid` (`EditTooLarge`) at admission, and one that changes no shape needs none.
+
+| Checked, in this order | Outcome if it fails |
+| --- | --- |
+| The receipt table | Replay, `IdentityConflict` or `RefusedBusy BusyReceipts` as under [Edit receipts](#edit-receipts) |
+| The request is well formed, for a free identity | `RefusedInvalid`, nothing retained |
+| A receipt slot is free | `RefusedBusy BusyReceipts`, nothing reserved |
+| The incarnation, the content revision and every observed cell | `StaleView`, nothing changed |
+| The [detour test](../terrain/README.md#replacing-cells), when a cell adds solid | `MaySeal`, neither cell staged |
+
+`MaySeal` and `StaleView` release the reservation, so the identity is fresh again, and change no cell, knowledge, revision or receipt. A request that only adds void always passes the detour test. The outcome is decided on the arena as at settlement: a replacement whose revision the arena has moved past gives back its reservations and reads nothing more (a read in progress is cancelled, and a storage pause does not end it), is staged again and settles `StaleView` when its host grants it; a publication that leaves the content revision alone (discovery, reclamation) also has it compared and checked again, and it commits once or settles `MaySeal`. A limits profile whose explicit reserve cannot hold two cells ([validated limits](../terrain/README.md#validated-limits)) refuses a two-cell replacement.
+
+**Application recovery.** Choose one operation identity per logical operation and, before asking, record under it the cells (observed and final) and what the operation is worth. On success record the credit under the identity, then acknowledge. If the reply is lost, ask again with the same identity and request: the original receipt answers, whatever has changed since. The store and the receipt table end with the arena, and the engine keeps no journal across sessions: to rebuild, replay the application's own log against the new incarnation, naming its incarnation and revision with the logged cells, and credit an identity only if it is not credited already. A failed comparison earns nothing.
 
 ## Offload and reload
 
@@ -278,19 +299,22 @@ ever replaced with source, air or fog.
 A request's pinned read reads only the levels it needs, from the run at or below their floor (the
 store reader's `RangeFloor`), never a column's whole history: a cell its level; a removal its level
 and the two beside it (the runs it coalesces with); a column query its range; a surface one window at
-a time, first the 32 levels down from the source's top (`limitRangeLevels` when smaller), then, while the
-levels read hold no occupied cell, the window ending at the next level the source occupies below
-them (every level between is empty in the source, and a change only removes), twice as deep and at
-most `limitRangeLevels`, keeping nothing of the one above (no cell above it is occupied, and since a
-source never changes and a change only removes, that stays true): its reads grow with the removed
-occupied cells it meets, never with the width of an empty gap. A read keeps at most what its levels can hold, a run for each
-(replacement runs are disjoint and adjacent runs may differ in tag, so tags can alternate at every level): it never cuts an answer
-short, and keeping more is a defect. Its window pins only what the reader's pin credit (112 pages)
+a time: first the topmost level alone, whose floor lookup finds the column's last run (every level above that run's end and above the
+source's top reads the source, which is air there), then windows down from the higher of the two, the first 32 levels deep
+(`limitRangeLevels` when smaller), and while a window holds no occupied cell, the window ending at the next level that can be occupied
+below it: the source's highest occupied cell below it, or the end of the nearest run below it (the read keeps that run, one more a
+window), or the start of a run that reaches into it from below. Each is twice as deep as the last and at most `limitRangeLevels`, and
+keeps nothing of the one above (no cell above it is occupied at the pinned version). A window is read only at the content revision its predecessor was read at: a
+version committed between two windows starts the read over from its first read. A run can hold a solid in source air, above the
+source's top included, so neither the source nor "a change only removes" bounds the column. Its reads grow with the runs and the
+source's occupied cells it meets, never with the width of an empty gap. A read keeps at most what its levels can hold, a run for each
+(replacement runs are disjoint and adjacent runs may differ in value, so values can alternate at every level): it never cuts an answer
+short, and keeping more is a defect. Every gather but a load's holds the runs it has read as the 24 bytes a kept run is charged (two ends and a payload word), in chunks of packed bytes (at most 64 runs of one column each, whatever the batch sizes), never as boxed runs, and a consumer reads them by folds that each decode afresh, so none holds a list of them. A step folds its records one at a time (at most one decoded, and one group of at most 64 runs waiting to be packed or added), and what it holds in flight is charged at 57,344 bytes. The credit is held until the delivery ends, so it covers the gather while it reads and what is delivered from it: for a column read the packed runs with the overlay built from them (24 bytes a run and 48 a column), and for a surface the packed runs alone, since a surface builds no overlay (its highest solid cell is folded from the packed runs and the source). The B-tree nodes a reader call parses on its way are not part of the reader credit. A load's gather keeps no runs, only the overlay it builds as it reads (forced after every batch, in the job's scratch), and pins the credit less its step in flight (98 pages). Its window pins only what the reader's pin credit (112 pages)
 leaves beside those runs, so the two never pass the one credit, and construction refuses query limits
-whose widest read would leave fewer than the 43 pages one read step needs (at most two landings, each a root-to-leaf path and the path of the neighbouring subtree on each side, the root shared; `ConfigQueryKeep`:
-`limitRangeLevels` at most 12,326; the default 8,192 keeps 196,656 bytes and leaves 283,600). A staged removal's overlay is one of the four parts of its
-576-byte staging reservation (the decoded segment 128, its rebuilt copy 68, the overlay 216, the
-settlement's record 160), which construction checks against the constant (`ConfigRemovalStaging`).
+under which a surface's read would leave fewer than the 43 pages one read step needs (at most two landings, each a root-to-leaf path and the path of the neighbouring subtree on each side, the root shared), or a column read would hold more than the credit through its delivery (`ConfigQueryKeep`: a surface's window keeps one run more than its levels, the nearest run below it, and a column builds the overlay a surface does not). `limitRangeLevels` is at most 9,631: a surface read at it keeps 295,856 bytes (24 a run, 48 a column, 48 a chunk and one more chunk for the column, and the step in flight), leaving the 43 pages, and holds 238,640 through its delivery; a column read at it holds 469,808 of the credit's 480,256 through delivery. At the default 8,192 a surface keeps 260,264 (51 pages) and holds 203,048, and a column holds 399,632. Each cell a staged edit writes reserves 576 bytes of staging (the decoded segment 128, its rebuilt copy 68,
+the overlay 216, the settlement's record), and a two-cell replacement twice that; construction checks the parts of one and of two
+cells against it (`ConfigRemovalStaging`). A replacement reads, around each of its cells, the nine columns of the detour test from the
+level below to two above.
 
 `arenaStatus` answers the arena's storage (ready, or paused with its cause), its reserved,
 used, pending-reclaim and pending-reserved bytes, discovery (idle, pending with its items,
@@ -354,11 +378,13 @@ transaction that pinned that version; the incarnation's immutable source (shared
 incarnation is its identity); and for each held region two parts, each `PartReady` or `PartUnavailable`
 (`PartNotHeld` for a region not held):
 
-* terrain (`regionTerrain`): the replacement runs of its 256 columns, clipped to its 32 levels, each `ReplaceAir` or `ReplaceMask`
-  with a nonzero corner mask (three bytes a run, one run for each level at the most). With the source they answer every
-  cell, as `cellAt` does at the copy's content revision (`regionCell`), and `changesFromReplacements` turns them into `Changes`. A
-  native consumer that inspects the runs handles both tags, an air run being a removed cell and a mask run a narrowed one, or reads
-  cells through `regionCell`;
+* terrain (`regionTerrain`): the replacement runs of its 256 columns, clipped to its 32 levels, each air, a nonzero corner mask of
+  the source's own cell, or one exact solid cell (`Retained`): the two ends and a tag byte, and for an exact cell the three bytes of
+  the arena's palette (six bytes a run at the most, one run for each level at the most). A run that only names a void changes no
+  cell and is not copied. The palette is the incarnation's own, shared by every snapshot as the source is. With the source the runs
+  answer every cell, as `cellAt` does at the copy's content revision (`regionCell`), and `changesFromRuns` turns them into
+  `Changes`. A native consumer that inspects the runs handles every kind, an air run being a removed cell, a mask run a narrowed
+  one and an exact run a placed or replaced one, or reads cells through `regionCell`;
 * knowledge (`regionKnowledge`): what #661 knows of every cell (`queryCell`, as `knowledgeAt` answers at
   the copy's knowledge revision) as compressed column runs; a uniform region is one class of one run.
 
@@ -393,8 +419,10 @@ revision.
 **Its charge**, from admission: a command slot and the request's record (160 bytes), like any request; a
 copied hold in the model (`Copied`: hold records on the camera's share of staging; no residency,
 protection or recency); and, in the snapshot backing bank (`configRetainedBytes`), a reservation of the
-most the result can hold (`regionSnapshotReservation`: the record, 42,256 bytes a region, and one
-region's build scratch, 747,520 bytes). In the settlement transaction the charge becomes the copy's
+most the result can hold (`regionSnapshotReservation`: the record, `worstRegionBytes` a region and one
+region's build scratch, `buildScratchBytes`). A region at its worst is its 200-byte entry, a terrain part of 256 columns of `2 + 6 × 32` bytes and a knowledge part of 256 classes of 32 runs
+with the column map: 66,832 bytes. The scratch is 320 columns of 34 levels, a gathered run a level at `gatheredRunBytes` (256: the packed run its read keeps and the run it is decoded into in the map of its plan)
+with the column's entry, the plan's pieces (256 classes of 34 at 16) and the evaluated tiles (8,192 at 48): 3,333,120 bytes. In the settlement transaction the charge becomes the copy's
 footprint, kept until the release. The borrow counts among the borrowers service closure waits for.
 `inspectRegionalSTM` reports each borrow's reservation and footprint apart.
 
@@ -545,11 +573,14 @@ the stores only after the borrowers finish.
 | Source lease of an attach-from-lease that is another service's, or a live lease that is not an owner lease | `RefusedAuthority` |
 | Arena incarnation closed, through a well-formed lease | `ArenaClosed` (settled), no work admitted |
 | Stale content precondition | `StaleView` (settled), nothing changed |
-| An operation identity held for a different request; a fresh identity with no free receipt slot, or an identical request still in flight; a receipted removal that is no removal of one of its entries | `IdentityConflict` (settled); `RefusedBusy BusyReceipts`; `RefusedInvalid` (see [Edit receipts](#edit-receipts)) |
+| An operation identity held for a different request; a fresh identity with no free receipt slot, or an identical request still in flight | `IdentityConflict` (settled); `RefusedBusy BusyReceipts` (see [Edit receipts](#edit-receipts)) |
 | Invalid source definition | `Definition` (settled), no name claimed |
 | Column answer over 1,024 runs | `TooLarge` (settled), never truncated |
 | A narrowing that is no narrowing: air, a side identity other than 0, a corner solid of mask 0, a target that equals or adds a corner | `RefusedInvalid` before admission |
-| A narrowing whose observed cell is not the cell now, or whose precondition is stale | `StaleView` (settled), nothing changed |
+| A narrowing or replacement whose observed cell is not the cell now, or whose precondition is stale | `StaleView` (settled), nothing changed |
+| A replacement that is no replacement: a corner solid of mask 0, or a cell of a material the source does not declare | `RefusedInvalid` before admission |
+| A replacement that adds solid where it could sever a way through | `MaySeal` (settled), nothing changed (see [Conditional replacement](#conditional-replacement)) |
+| A removal, narrowing or replacement whose published change would not fit what is left of a discovery limit (pending obligations, retained bytes) | `AtCapacity` (settled) naming the resource: nothing changed, its credits and receipt reservation released, no pause. The service never retries it; the caller may submit the edit again. It counts as an explicit grant of the writer, so queued edits do not keep discovery from its turn. Internal work that does not fit stays pending until the committed version moves |
 | Column range over 8,192 levels (refused in constant time, before any region is enumerated), a name that is empty or over 256 characters, a borrow naming more regions than a hold may, coordinates outside the extent | `RefusedInvalid` before admission |
 | A regional snapshot naming no region, a region twice, a region of unsupported coordinates or more regions than a hold may | `RefusedInvalid` before admission |
 | A page a regional snapshot's build needs fails or reads back invalid | The parts that needed it `PartUnavailable` (never air, fog or the source), the arena paused for the cause as for any read, the snapshot settled; other regions unaffected |
@@ -616,7 +647,7 @@ silent over-admission.
 
 Identities (clients, leases, requests, the admission sequence, arenas, views, holds) and
 content revisions are checked 64-bit counters; the residency generation saturates. The last value is never issued, and an admission that would
-need it is refused before any work (`RefusedExhausted`).
+need it is refused before any work (`RefusedExhausted`); a replacement whose final cells are all its observed ones needs no further content revision.
 
 ## Invariants, traced from admission to release
 
@@ -630,7 +661,7 @@ count against the entities that hold it (retiring arenas included).
 
 | Item | Admitted by | Held in | Released by | Exercised by |
 | --- | --- | --- | --- | --- |
-| Reservation (command slot, record, interest, staging and growth credits) | `SubmitQuery` / `SubmitRemoval` in the admission transaction | The model's request record | `Withdraw` on settlement, cancellation, closure or a read being taken; `RemovalCommitted` at a commit | Races, Closure ("returns every credit"), Offload |
+| Reservation (command slot, record, interest, staging and growth credits) | `SubmitQuery` / `SubmitRemoval` / `SubmitReplacement` in the admission transaction | The model's request record | `Withdraw` on settlement, cancellation, closure or a read being taken; `RemovalCommitted` or `ReplacementCommitted` at a commit | Races, Closure ("returns every credit"), Offload |
 | Transaction (the slot and its edit-bank credits; the store's claim) | The grant; the store's admission of its plan | `stateSlot`, the store's active transaction | The decision, or an abort once its job has returned | the backed ending-path sweeps |
 | Pinned read (a pin and its credit) | A gather's start | `stateGathers`, the store's pin | The transaction that removes the gather, once its read has returned | the backed ending-path sweeps |
 | Pending open (arena slot, lease slot, name claim) | `admit` | The request table and the name map | Commit (becomes an arena, a lease and a live name) or termination (cancel, client end, closure, session end) | Closure ("pending open"), Races |
@@ -700,8 +731,8 @@ transaction of the model event it mirrors, and no production decision reads it:
   region's 32 levels, 32 runs of 24 and a column entry of 48 for one cell: 82 and 1,200) together with the load-job slot (1 from its
   dispatch, 0 while it waits: a waiting job holds only a promise, so it contributes no expectation). The
   owner marks a job it runs and ends it with its report, so a model that forgets a running job is seen;
-* the **preparation** the owner is running (a removal's resident growth, 66 bytes, staging, 576, and
-  edit record, 72, and the command record it reads under), from its start to the owner's safe point;
+* the **preparation** the owner is running (for each cell an edit writes, its resident growth, 66 bytes, staging, 576, and
+  edit record, 72; and the command record it reads under), from its start to the owner's safe point;
 * each outstanding **borrow**, the regions the snapshot handed out covers and the **accounted bytes it backs**
   (its payload, segment metadata and column index entries, measured on the snapshot value at hand-out, never
   read from the retained-bank ledger), until its borrower releases it, whether its arena is live or closed and
@@ -920,8 +951,8 @@ names it, then a strictly increasing run of eight-byte page numbers (at most 505
 
 | Tree | Key | Value |
 | --- | --- | --- |
-| runs | column x(8) y(8), lower level(8): 24 | upper level(8) and the payload tag: `0` for air (9), or `1` and a mask(1), 1 to 15, for a run limited to that corner mask (10) |
-| links | `0` tile(24) and three optional parameters `present(1) coord(8)` (52), `1` column(16) level(8) (25) for an air run's void, or `2` column(16) level(8) (25) for a narrowed cell's void | `0` size(8) known(1), or `1` parent node key |
+| runs | column x(8) y(8), lower level(8): 24 | upper level(8), a tag naming what the run does to its levels, the tag's payload and, when the levels keep a void the key does not imply, that void's node key; at most 64 bytes. Tag `0` air (9 bytes), `1` and a mask(1), 1 to 15 (10), `2` and the palette's packed cell(3): one exact solid, `3` nothing, the run only names the void |
+| links | `0` tile(24) and three optional parameters `present(1) coord(8)` (52), `1` column(16) level(8) (25) for an air run's void, `2` column(16) level(8) (25) for a narrowed cell's void, or `3` revision(8) tile(24) (33) for a void born by a replacement | `0` size(8) known(1), or `1` parent node key |
 | todo | sequence(8) | tile(24) done(1), `done` in 1 to 6 |
 | free | start page(8) | length(8), at least 1 |
 | retire | `0x00` and the version that replaced the pages(8), or `0xFF` and a retired page number(8): both 9 bytes | list page(8) count(2) done(2), `done` below `count`; or the version of the entry that owns the page(8) |
@@ -933,8 +964,9 @@ encoders, never typed here). One key length per tree, except links; the kinds of
 | --- | --- | --- | --- |
 | runs | run | 24 | `0x80` |
 | links | source node | 52 | `0x00` |
-| links | run node | 25 | `0x01` |
-| links | cell node | 25 | `0x02` |
+| links | run node | 52 (padded with zeros) | `0x01` |
+| links | cell node | 52 (padded with zeros) | `0x02` |
+| links | born node | 52 | `0x03` |
 | todo | sequence | 8 | the number's own first byte |
 | free | extent | 8 | the number's own first byte |
 | retire | entry (version) | 9 | `0x00` |
@@ -958,10 +990,14 @@ it indexes** (a record tree's key decodes; a free extent's key is a page number;
 an entry's tag and version or a retired page's tag and number: a separator no decoder accepts would make a
 descent skip records that exist and answer that they are absent), and the structure of each leaf entry (a
 well-formed key and value of the tree's own category: coordinates in range,
-`lo < hi` inside the level limits (a link's run-node level too, in a key and in a parent value), a class size of at least 1, runs of one column disjoint and, when they touch, of different payloads (an air run and each mask are distinct, a zero, larger or unknown mask or tag is a malformed value, and touching equal payloads are uncoalesced and refused) and free
+`lo < hi` inside the level limits (a link's run-node level too, in a key and in a parent value), a class size of at least 1, runs of one column disjoint and, when they touch, of different values, the cell they make and the void they name together (an air run, each mask and each exact cell are distinct; a zero, larger or unknown mask or tag, an exact cell that is not a canonical solid of a material the arena's palette assigns, and a node key that does not decode are malformed values, a run that names a node covers one level unless it is air, a run that only names a node names one, and touching runs of one value that name no void, or touching air runs that name one void, are uncoalesced and refused) and free
 extents already coalesced). A **valid checksum never rescues a malformed page**: the
 same structure checks refuse a re-sealed page. A refusal is an explicit
-`PageError`; it is never an empty index, absent history, air or the pristine source.
+`PageError`; it is never an empty index, absent history, air or the pristine source. A page is checked alone: the records a read returns are
+checked as well against the header of the version it reads and beside their neighbours. A run that is an exact cell, only names a void or names a node, and a void born by a
+replacement, exist only once the header records a replacement, and a void is born no later than that version's content revision. The boundary between the leaf a run lies in and the leaf before it is read with it (the last run before the boundary against the first run after it,
+whichever run the read found; the run after the one a read returns, which may start the following leaf, is checked with it too, and none of this loads a page the check of the neighbours did not), and runs of one column that overlap, or touch as one run left unjoined
+(two air runs that name one void, or, in a history before any replacement, any two air runs), are an integrity result at that read (`ReadCorrupt`), never a cell or the source.
 Page numbers convert to file offsets only through `pageFileOffset` and
 `rangeFileEnd`, which check the page space, the allowance and the native signed
 offset limit with no wrapping. This is an internal session format: not a game-save
@@ -969,22 +1005,33 @@ schema, not `Show`/`Read`, never read by another run.
 
 ### The indexes
 
-The version 2 pages hold every record kind a removal and a narrowing stage: an air run (`RecRun`) and
-a run limited to a corner mask (`RecMaskRun`), each with its tag, and the voids of air runs, of narrowed cells
-(`CellNode`) and of source components. They hold none of what a replacement of cells stages: an exact run
-(`RecExactRun`), a class it rebuilt (`ClassNode`, and `FamNode` and `RecFamily` for a family of them) or the membership that finds one by position (`RecMember`, `RecCut`, `RecPiece`). A
-write of one does not round-trip through the codec and the planner refuses it as malformed, and a candidate whose header has allocated
-a class (`hNextClass`) is refused as `UnsupportedHeader`: their encoding is a later slice's. The provider the store builds answers
-the ordered reads of a replacement (`fetchFloor`, `fetchNext`) as records it has not supplied, never as absent. A mask is resolved against the source material of the level it is
-asked at, so a run of one mask can cover levels of different materials. Adjacent runs of different tags
-are legal and a level can be a run of its own, so a column can hold one run for each level; touching runs
-with the same payload never exist. A floor lookup answers the run with its tag, and the read facts of a plan keep it.
+The version 3 pages hold every record kind an edit stages: an air run (`RecRun`), a run limited to a corner mask (`RecMaskRun`) and any other run
+(`RecRunWith`: one exact solid cell, or only the void its levels keep, with the node of the void when the key does not imply it), and
+the voids of air runs, of narrowed cells (`CellNode`), of source components and of voids born by a replacement (`BornNode`, named by the
+content revision of the edit that opened it and its cell). The arena's palette gives an exact cell its index: it is part of the store's
+identity, interned from the immutable source when the arena opens and never changed, so a decoder checks every index against it. A candidate
+that holds an exact cell of a material the palette does not assign, or air as an exact cell, is refused as `UnsupportedRecordKind` before anything
+is encoded; a value that reached the codec anyway encodes as a reserved value that reads back as malformed, never as another record. A
+format version other than 3 is refused: there is no reader of version 2 and no migration; the file lives for one arena session. A mask is
+resolved against the source material of the level it is asked at, so a run of one mask can cover levels of different materials. Adjacent runs
+of different values are legal and a level can be a run of its own, so a column can hold one run for each level; touching runs with the
+same cell and the same void never exist. A floor lookup answers the run with its value, and the read facts of a plan keep it (the run's lower end and
+its encoded value, at most 72 bytes).
+
+`planReplacement` plans the replacement of one or two observed cells by their exact final cells as one candidate, in one transaction, so one
+committed version carries the pair and no pinned reader sees half of it. It resolves both entries against one committed version, decides the local
+detour test and answers `PlacedMaySeal` for a matched request that adds solid and fails it: nothing was planned, no page was claimed, the root, the
+pending work and the cells are as they were, and the answer is distinct from `NoWork` (a request that changes no cell), from `PlacedStale` and
+`PlacedInvalid`, and from every capacity, window, page and integrity result of the ordinary plans, which it shares. Its read set and writes are the
+explicit edit's, counted from `maxEditWrites` and `maxEditReads`. The certificate's buffers, 3,968 bytes (`certificateScratchBytes`), are a term of the scratch of
+every plan's charge, so the worst charge and the accounts sized from it hold them by construction.
 
 `planNarrowing` plans one corner-mask narrowing with its obligation as one candidate: the run holding the cell is
 split, or the cell joins the neighbour that carries its payload (across a leaf boundary too), and the void the cell
 held is joined to the new one. A pair that is not a narrowing is `NoWork`. Every explicit edit is proved
-against `maxEditWrites` (8) and `maxEditReads` (198) for every tree height 1 to 8 and every number of pinned readers:
-205 pages written of 256, 308 window pages of 320.
+against `maxEditWrites` (8) and `maxEditReads` (198), a certified pair's 8 writes and 196 read facts among them, for every tree height 1 to 8 and every
+number of pinned readers: 205 pages written of 256 (`17w + 69` at `w` = 8), 308 window pages of 320, a window need of 1,360,320 bytes (`(30w + 65)` pages at `windowPageBytes` and
+`17w + 69` probes at `probeBytes`) within the 1,376,256 the window may hold, the smallest 64 KiB multiple that holds it (the step below, 1,310,720, would not).
 
 Five B+trees share one generic implementation over the page window: the three record
 categories of #661 (`KeyRun`, `KeyLink`, `KeyTodo`), the **free** tree of free page
@@ -1007,7 +1054,7 @@ every allowance below 36 GiB can never reach it. One update costs at most
 `2 * 8 + 1 = 17` new pages at that height (a copy of the path, a split at every level
 and a new root). The bounds of a window and of a plan (`workOneWindowPages`, `removalWindowPages`, `maxRetireInternals`,
 `looseGrowthUnit`) count a deletion's pages as rewrite-only: they assume a deletion never splits a node. That holds for
-this format's key sizes: every tree has ONE key length, except the links tree (52 and 25 bytes). The retirement tree HAD two, 8 bytes
+this format's key sizes: every tree has ONE key length (the links tree's keys are all 52 bytes: a run, cell or born node key is padded with zeros to a source node's width, so a repack installs a separator of the length it replaces). The retirement tree HAD two, 8 bytes
 for an entry and 9 for a retired page, until round 19 (a parent of 18 entries and 167 page children filled 4,052 of 4,052 bytes, and a
 deletion split it); its keys are now all 9 bytes, tagged by kind (the key table above), so a parent cannot sit
 within a separator difference of full. A tripwire test per tree (`Rebalance`, every tree including both kinds of the retirement
@@ -1052,7 +1099,7 @@ loose pages, so the allocator's own updates need no fixed point and never overwr
 committed page. The supply is checked as it is read: a loose page or free extent outside
 the used page space, a free extent overlapping the one before it, or any page that would be
 handed out twice is corruption (an `Integrity` refusal), never an allocation. It writes at most **256 pages (1 MiB), index, allocator and
-retirement pages included**; reserves at most **4 MiB of RAM**; reads through a window of at
+retirement pages included**; reserves at most **4 MiB of RAM** (4,194,304 bytes: the smallest 64 KiB step that holds the minimum edit); reads through a window of at
 most **1.3125 MiB of validated page buffers** (320 pages at the measured page cost: the whole pages of the worst explicit edit, a tagged edit of eight record writes, at the tallest trees, 304 (a record write reads and replaces its path and a sibling a level, `2 * height - 1` pages, each indexed as retired) with one proof of one root, its 205 ownership probes and the read residue; the owner's approved figure); and a discovery batch performs at most **64 structural
 updates**, where a structural update is #661's: one connection inspected, at most one
 pair of classes joined, and the obligation's progress. The batch keeps its
@@ -1282,14 +1329,14 @@ maximum; the thin ones are named in the table.
 | `pageListCellBytes` | a cons cell and a boxed number | list of page numbers | 40 | 48 | 8 B |
 | `pageSetElemBytes` | a set node, the boxed number and the pointers | set of page numbers (the replaced pages of an edit) | 56 | 64 | 8 B |
 | `rootRecordBytes` | every root present, the header at its largest, five checksums, the loose list at its cap of 1,024 distinct pages | with and without roots, with and without the loose list | 41,746 | 49,664 (512 + 1,024 cells) | 7,918 B |
-| `readerRecordBytes` | all three pinned roots and three checksums | with and without | 481 | 512 | 31 B |
+| `readerRecordBytes` | all three pinned roots, three checksums and the pinned version's header | with and without | 553 | 640 | 87 B |
 | `writeRetainedBytes` | a source-node key and a source-node child, each with ALL THREE optional coordinates populated, held three times at once (the candidate's list, the planner's map, its canonical list) | every one of the 32 pairings of a key kind and a record kind the planner accepts | 560 (272 with no optional coordinate) | 640 | 80 B |
 | `hotNodeBytes` | the densest valid page of any tree: the free tree's 8 + 8 byte extents give 225 entries (a leaf, 25,300 B); the largest is a free or todo INTERNAL page of 192 entries (8-byte separators, boxed references) | the densest leaf and internal page of every tree and kind | 26,212 | 32,768 | 6,556 B |
 | `pageStateEntryBytes` | every state is nullary: one cost | the four states | 64 | 80 | 16 B |
 | `overlayNodeBytes` | a leaf packs to its page payload; an internal page packs each entry one byte larger (the tag of its reference), so the shortest separator (`minKeyBytes`, 8) gives the most entries: 4,232 bytes packed | leaf and internal page of the free, retirement and runs trees | 4,478 (for its own 4,552) | payload + 320; the worst 4,564 | **74 B (2%)** |
 | `writtenPageBytes` | a plan's page list holds a cons cell, a tuple, a page number and a pinned buffer around each 4,096 bytes | tree leaf, tree internal, retirement list at its cap | 4,245 | 4,288 | **43 B (thin)** |
 | a `Facts` value | N packed read facts at the largest kind, N proof facts of the largest constructor (a LIST there, not the window's set), the worst fingerprint | reads 224 B each (own charge 233); proof facts 48 B each (80); one fingerprint with 5 root checksums and 16 pinned versions of 3 roots 7,285 B (`fingerprintBytes` 8,192) | a Facts of 4,096 reads and 1,088 proof facts: 1,011,808 | 1,049,600 (`factsRetainedBytes`) | 37,792 B |
-| `typedReadBytes` | the same source key and child, as #661's core holds a read: the record, its map entry and the ascending list it is handed over as | the 32 pairings and a floor query (212) | 512 | 576 | 64 B |
+| `typedReadBytes` | a floor answer that found one level of an exact cell naming a source node, as #661's core holds a read: in the floor map and as its record, each in its ascending list, a cell of its own for every entry and the palette's material shared | the pairings of a key and a record and the floor queries | 672 | 704 | 32 B |
 | `headerBytes` | an authority and three counters, all at their largest | one | 105 | 128 | 23 B |
 
 The read facts at their ceiling (4,096 of the largest kind) retain 946,336 of `maxReadFactBytes` (1,048,576). The terms of the charge
@@ -1329,7 +1376,7 @@ edit bound is **308** pages and a discovery unit's **228**. (3) The sum of every
 **5,729,408** bytes with the read facts at their ceiling (io 1,097,728, decoded 2,762,752, keys 122,880, scratch 613,376, pins 8,192,
 root and control 70,784, continuation 1,053,696) and 4,680,832 without them, above the 4 MiB limit. The one gate is `chargeFor`, which
 refuses (`TxnRamExceeded`) a plan whose own total is past the limit. The promised extremes are each planned and fit: the minimum
-edit needs **4,182,500** bytes and a discovery unit **3,389,792** of 4,194,304 (11 KB of headroom for the edit).
+edit needs **4,188,436** bytes and a discovery unit **3,415,920** of 4,194,304 (5,868 bytes of headroom for the edit, which holds the certificate's 3,968; the step below, 4,128,768, would not hold it).
 
 ### Edit-bank admission
 

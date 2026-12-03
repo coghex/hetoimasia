@@ -106,6 +106,7 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Plan
   , floorRun
   , RangeStart (..)
   , rangeRecords
+  , rangeFold
   , refusalToPlan
   ) where
 
@@ -120,16 +121,15 @@ import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import Data.Word (Word16, Word32, Word64)
 import Hetoimasia.Terrain.Cell (Column)
-import Hetoimasia.Terrain.Changes (Replacement (..))
 import Hetoimasia.Terrain.Discovery
   ( Authority (..)
   , Candidate
   , Fetch (..)
   , Header (..)
+  , Node (..)
   , headerBytes
   , Integrity
   , Provider (..)
-  , RunValue (..)
   , Record (..)
   , RecordKey (..)
   , Refusal (..)
@@ -140,8 +140,14 @@ import Hetoimasia.Terrain.Discovery
   , candidateReport
   , candidateTerrain
   , candidateWrites
+  , certificateScratchBytes
+  , RunValue (..)
   , maxBatchUpdates
+  , plainFloor
+  , recordRun
+  , touchingRunsJoin
   )
+import Hetoimasia.Terrain.Palette (Palette)
 import Hetoimasia.Terrain.Residency (Revision (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format
 import Hetoimasia.Terrain.Runtime.Store.Internal.Page
@@ -289,9 +295,10 @@ data InvalidWhy
   | RevisionArithmetic
   | TooManyUpdates !Int
   | MalformedWrite !RecordKey
-  | -- | The candidate's header holds a state the version 2 pages cannot: a replacement has been staged (a later slice stores it).
-    UnsupportedHeader
   | VersionArithmetic
+  | -- | The candidate holds a record this arena's pages cannot encode: an exact cell of a material the arena's palette does not
+    -- assign, or air. Nothing was planned.
+    UnsupportedRecordKind
   | -- | #661's operation refused the request (a capacity or an authority overflow).
     DiscoveryRefusal !Refusal
   deriving stock (Eq, Show)
@@ -345,6 +352,8 @@ shrinkable _ = False
 data IntegrityWhy
   = BadPage !PageError !PageNo
   | BrokenInvariant !TreeId
+  | -- | Records of a tree contradict the history that holds them or one another, across pages: no page is named.
+    RecordsContradict !TreeId
   | CorruptCounters
   | DoubleFree !PageNo
   | -- | A retirement entry names a page a committed or pinned tree still reaches, a list
@@ -423,6 +432,7 @@ phase e m = case runMKeep m e of
   (Left (Over n), _) → Left (OutRefuse (Capacity (OverlayExceeded n)))
   (Left (MemoOver n), _) → Left (OutRefuse (Capacity (TxnRamExceeded n)))
   (Left (Invariant t), _) → Left (OutRefuse (Integrity (BrokenInvariant t)))
+  (Left (Contradiction t), _) → Left (OutRefuse (Integrity (RecordsContradict t)))
   (Right r, e') → Right (r, e')
 
 refuse ∷ PlanRefusal → P a
@@ -774,12 +784,13 @@ planDeltaPinned bounds cfg ident roots pins win0 cls cand = settleAt bounds fp w
   let base = dlBase cand
       hdr = rHeader roots
       next = dlNext cand
+  let palette = siPalette ident
   if authArena base /= siArena ident then refuse (Invalid ForeignArena) else pure ()
   if base /= hAuthority hdr then refuse (Stale (StaleAuthority base (hAuthority hdr))) else pure ()
+  if any (not . storableDelta palette) (dlWrites cand) then refuse (Invalid UnsupportedRecordKind) else pure ()
   if dlUpdates cand > maxBatchUpdates then refuse (Invalid (TooManyUpdates (dlUpdates cand))) else pure ()
   expected ← maybe (refuse (Invalid RevisionArithmetic)) pure (nextAuthority base (dlTerrain cand) (dlKnowledge cand))
   if hAuthority next /= expected then refuse (Invalid InconsistentRevisions) else pure ()
-  if hNextClass next /= 0 || hDone next /= 0 then refuse (Invalid UnsupportedHeader) else pure ()
   version' ← maybe (refuse (Invalid VersionArithmetic)) pure (bumpWord (rVersion roots))
   -- The worst-case claim is reserved before any work, so that an edit that cannot
   -- fit is refused before it changes anything.
@@ -787,11 +798,11 @@ planDeltaPinned bounds cfg ident roots pins win0 cls cand = settleAt bounds fp w
   if cls == Ordinary && freePool cfg roots < worstClaim + reservePages
     then refuse (Capacity (DiskFull worstClaim (freePool cfg roots) reservePages))
     else pure ()
-  writes ← canonicalWrites (dlWrites cand)
+  writes ← canonicalWrites palette (dlWrites cand)
   -- The record trees.
   let edit0 = planEdit bounds overlayBudgetRecord win
       roots0 = (fmap Disk (rRuns roots), fmap Disk (rLinks roots), fmap Disk (rTodo roots))
-  (rootsRec, edit1) ← applyWrites edit0 roots0 writes
+  (rootsRec, edit1) ← applyWrites palette edit0 roots0 writes
   let (rr, rl, rt) = rootsRec
       d = freshCount edit1 [rr, rl, rt]
       replacedRec = Set.toAscList (editReplaced edit1)
@@ -966,6 +977,7 @@ finishPlan ident cls kind base next' cand pages measure expected version' =
 assign ∷ StoreIdentity → Edit → [Maybe Ref] → [PageNo] → P ([(PageNo, ByteString)], [Maybe PageNo], [PageNo])
 assign ident e roots supply = case assignPages (encodePage ident) e roots supply of
   Left (Invariant t) → refuse (Integrity (BrokenInvariant t))
+  Left (Contradiction t) → refuse (Integrity (RecordsContradict t))
   Left (Bad err p) → refuse (Integrity (BadPage err p))
   Left _ → refuse (Integrity CorruptCounters)
   Right r → Right r
@@ -1031,32 +1043,37 @@ nextAuthority (Authority arena (Revision c) (Revision k) (Revision s)) terrain k
   s' ← bumpWord s
   Just (Authority arena (Revision c') (Revision k') (Revision s'))
 
+-- | Whether this format can hold one write of a delta.
+storableDelta ∷ Palette → (RecordKey, Maybe Record) → Bool
+storableDelta palette (_, mr) = maybe True (storableRecord palette) mr
+
 -- | The writes of a candidate in key order, the last write of a key winning, each
 -- checked to be a record its key can hold.
-canonicalWrites ∷ [(RecordKey, Maybe Record)] → P [(RecordKey, Maybe Record)]
-canonicalWrites ws = do
+canonicalWrites ∷ Palette → [(RecordKey, Maybe Record)] → P [(RecordKey, Maybe Record)]
+canonicalWrites palette ws = do
   let m = Map.fromList ws
   mapM_ check (Map.toList m)
   Right (Map.toAscList m)
   where
-    -- A write the version 1 pages cannot represent (a mask run, the void of a narrowed cell) never round-trips through the
-    -- codec, and is refused here, never written as something else.
+    -- A write the pages cannot represent (an exact cell the palette does not assign) never round-trips through the codec, and
+    -- is refused here, never written as something else.
     check (k, mr) = do
       case decodeKey (treeOfKey k) (encodeKey k) of
         Just k' | k' == k → Right ()
         _ → refuse (Invalid (MalformedWrite k))
       case mr of
-        Just r → case decodeValue k (encodeValue r) of
+        Just r → case decodeValue palette k (encodeValue palette r) of
           Just r' | r' == r → Right ()
           _ → refuse (Invalid (MalformedWrite k))
         Nothing → Right ()
 
 applyWrites
-  ∷ Edit
+  ∷ Palette
+  → Edit
   → (Maybe Ref, Maybe Ref, Maybe Ref)
   → [(RecordKey, Maybe Record)]
   → P ((Maybe Ref, Maybe Ref, Maybe Ref), Edit)
-applyWrites edit roots0 = go roots0 edit
+applyWrites palette edit roots0 = go roots0 edit
   where
     go roots e [] = Right (roots, e)
     go (rr, rl, rt) e ((key, mrec) : rest) = do
@@ -1067,7 +1084,7 @@ applyWrites edit roots0 = go roots0 edit
             TreeLinks → rl
             _ → rt
       (root', e') ← phase e $ case mrec of
-        Just r → insertKey tree root kb (encodeValue r)
+        Just r → insertKey tree root kb (encodeValue palette r)
         Nothing → deleteKey tree root kb
       let roots' = case tree of
             TreeRuns → (root', rl, rt)
@@ -1116,13 +1133,16 @@ chargeFor bounds windowN windowB overlayB written writes replaced supplyN factsB
   where
     ram = ramFor windowN windowB overlayB written writes replaced supplyN factsB
 
+-- | The RAM a plan of the given window, overlay, pages, writes, replaced pages, supply and read facts reserves. The scratch term holds,
+-- beside the page sets and the lists, the buffers of a certified replacement's two floods ('certificateScratchBytes'): a term of EVERY
+-- plan's charge, so the worst charge, the minimum edit's and the accounts the admission sizes from it all hold it by construction.
 ramFor ∷ Int → Int → Int → Int → Int → Int → Int → Int → RamCharge
 ramFor windowN windowB overlayB written writes replaced supplyN factsB =
   RamCharge
     { ramIoBuffers = written * writtenPageBytes
     , ramDecodedCopies = windowB + overlayB
     , ramKeys = writes * writeRetainedBytes
-    , ramScratch = replaced * pageSetElemBytes + supplyN * pageListCellBytes + 4096 + (2 * hotNodes + 1) * hotNodeBytes
+    , ramScratch = replaced * pageSetElemBytes + supplyN * pageListCellBytes + 4096 + certificateScratchBytes + (2 * hotNodes + 1) * hotNodeBytes
     , ramPagePins = windowN * 16
     , ramRootControl = rootRecordBytes + activeRecordBytes + headerBytes
     , ramContinuation = 1024 + windowN * 8 + factsB
@@ -1376,30 +1396,134 @@ reclaimWith bounds cfg ident roots pins oldest win0 = case reclaimM of
 
 -- | One lookup of a logical record through a window of the committed or pinned
 -- roots: the record, a confirmed absence, or the page it needs.
-lookupRecord ∷ Window → (TreeId → Maybe PageNo) → RecordKey → Either Stop (Maybe Record)
-lookupRecord win rootFor key = do
+lookupRecord ∷ Window → Header → (TreeId → Maybe PageNo) → RecordKey → Either Stop (Maybe Record)
+lookupRecord win hdr rootFor key = do
   let tree = treeOfKey key
   (mv, _) ← runM (lookupKey tree (fmap Disk (rootFor tree)) (encodeKey key)) (newEdit 0 win)
   case mv of
     Nothing → Right Nothing
-    Just v → case decodeValue key v of
-      Just r → Right (Just r)
-      Nothing → Left (Bad MalformedValue (PageNo 0))
+    Just v → case decodeValue (windowPalette win) key v of
+      Just r | recordAllowed hdr key r → do
+        -- a run is read beside what surrounds it, as a floor read of it is
+        case (key, recordRun r) of
+          (KeyRun c lo, Just (hi, run)) → do
+            surroundsHold win hdr rootFor c (lo, hi, run)
+            followsFit win hdr rootFor c (lo, hi, run)
+          _ → Right ()
+        Right (Just r)
+      _ → Left (Contradiction tree)
+
+-- | Whether a record read from the pages is one the header's history can hold, as 'Hetoimasia.Terrain.Discovery.retainedFromRecords' states
+-- it: a run that is an exact cell, only names a void or names a node, and a void born by a replacement, exist only once the header records
+-- a replacement, and a void is born no later than the content revision of the version that holds it.
+recordAllowed ∷ Header → RecordKey → Record → Bool
+recordAllowed hdr key record = keyOk && recordOk
+  where
+    nodeOk = \case
+      BornNode born _ → hReplaced hdr && born <= authContent (hAuthority hdr)
+      _ → True
+    keyOk = case key of
+      KeyLink node → nodeOk node
+      _ → True
+    recordOk = case record of
+      RecChild node → nodeOk node
+      RecRunWith _ run → (hReplaced hdr || isJust (plainFloor run)) && maybe True nodeOk (rvOrigin run)
+      _ → True
 
 -- | The replacement run of a column with the greatest lower end at or below a level: its two ends and what it does to its
--- levels.
-floorRun ∷ Window → (TreeId → Maybe PageNo) → Column → Int64 → Either Stop (Maybe (Int64, Int64, Replacement))
-floorRun win rootFor col z = do
-  (r, _) ← runM (floorKey TreeRuns (fmap Disk (rootFor TreeRuns)) (encodeKey (KeyRun col z))) (newEdit 0 win)
+-- levels. The boundary between its leaf and the leaf before it is read with it ('boundaryHolds'): runs that overlap there, or that touch and are one
+-- run left unjoined, are an integrity failure at the read that meets them, never an answer.
+floorRun ∷ Window → Header → (TreeId → Maybe PageNo) → Column → Int64 → Either Stop (Maybe (Int64, Int64, RunValue))
+floorRun win hdr rootFor col z = do
+  -- the lookup and the check of what surrounds its run are one action, so the pages of the descent are parsed once for both
+  ((r, around), _) ← runM (floorAround (fmap Disk (rootFor TreeRuns)) (encodeKey (KeyRun col z))) (newEdit 0 win)
   case r of
     Nothing → Right Nothing
     Just (k, v) → case decodeKey TreeRuns k of
-      Just key@(KeyRun c lo) | c == col → case decodeValue key v of
-        Just (RecRun hi) → Right (Just (lo, hi, ReplaceAir))
-        Just (RecMaskRun hi mask) → Right (Just (lo, hi, ReplaceMask mask))
-        _ → Left (Bad MalformedValue (PageNo 0))
+      Just key@(KeyRun c lo) | c == col → case decodeValue (windowPalette win) key v of
+        Just record | recordAllowed hdr key record, Just (hi, run) ← recordRun record → do
+          surroundsFit win hdr c (lo, hi, run) around
+          followsFit win hdr rootFor c (lo, hi, run)
+          Right (Just (lo, hi, run))
+        _ → Left (Contradiction TreeRuns)
       Just _ → Right Nothing
-      Nothing → Left (Bad MalformedKey (PageNo 0))
+      Nothing → Left (Contradiction TreeRuns)
+  where
+    floorAround root key = do
+      -- the landing's neighbours are checked first, as a floor lookup always does; the one descent that follows finds the run and what surrounds it, unless the
+      -- floor is the last run of the leaf before (the lookup lies below the first run of its leaf), which is read the long way
+      validateLanding TreeRuns root key 0
+      single ← floorSurrounded TreeRuns root key
+      case single of
+        Just (found, Surround prior first before) → pure (found, (before, first, prior))
+        Nothing → do
+          found ← floorDescentOf root key
+          around ← maybe (pure (Nothing, Nothing, Nothing)) (aroundM root . fst) found
+          pure (found, around)
+    floorDescentOf root key = maybe (pure Nothing) (\r → floorKeyUnchecked TreeRuns (Just r) key) root
+
+-- | What surrounds the run an entry holds, read as far as the descent that found it has already loaded: the last run of the leaf before its leaf and the
+-- first run of its leaf (the boundary between two leaves) and the run just before it (which may be in its leaf or the one before).
+aroundM ∷ Maybe Ref → ByteString → M (Maybe (ByteString, ByteString), Maybe (ByteString, ByteString), Maybe (ByteString, ByteString))
+aroundM root k = do
+  (before, first) ← leafBoundary TreeRuns root k
+  prior ← case decodeKey TreeRuns k of
+    Just (KeyRun c lo) | toInteger lo > levelMin → floorKeyUnchecked TreeRuns root (encodeKey (KeyRun c (lo - 1)))
+    _ → pure Nothing
+  pure (before, first, prior)
+
+-- | The surroundings of a run keep to the rule of the header: the last run of the leaf before its leaf, which may reach far past the runs between, ends at or
+-- before the first run of its leaf starts and is not one with it; and the run just before it, which a leaf check has already held to the runs of its own leaf only
+-- when they share one, leaves it room. A leaf is checked by itself when it is decoded and not against its neighbours.
+surroundsFit ∷ Window → Header → Column → (Int64, Int64, RunValue) → (Maybe (ByteString, ByteString), Maybe (ByteString, ByteString), Maybe (ByteString, ByteString)) → Either Stop ()
+surroundsFit win hdr col run (before, first, prior) = do
+  boundaryFits win hdr (before, first)
+  priorRun ← traverse (decodeRun win hdr) prior
+  case priorRun of
+    Just (pc, p) | pc == col, not (runsFit hdr col [p, run]) → Left (Contradiction TreeRuns)
+    _ → Right ()
+
+-- | The boundary of a leaf holds: the last run of the leaf before it ends at or before the first run of this leaf starts and is not one with it.
+boundaryFits ∷ Window → Header → (Maybe (ByteString, ByteString), Maybe (ByteString, ByteString)) → Either Stop ()
+boundaryFits win hdr (before, first) = do
+  prior ← traverse (decodeRun win hdr) before
+  firstRun ← traverse (decodeRun win hdr) first
+  case (prior, firstRun) of
+    (Just (pc, p), Just (fc, f)) | pc == fc, not (runsFit hdr pc [p, f]) → Left (Contradiction TreeRuns)
+    _ → Right ()
+
+-- | The run after a run, which may be the first of the following leaf, leaves it room and is not one with it: a leaf is checked by itself, so a run that
+-- reaches past the start of the next leaf is seen only from outside its leaf. The pages of that leaf's edge are among those a landing's neighbour check
+-- reads, so no read needs another landing for it.
+followsFit ∷ Window → Header → (TreeId → Maybe PageNo) → Column → (Int64, Int64, RunValue) → Either Stop ()
+followsFit win hdr rootFor col run@(lo, _, _) = do
+  (after, _) ← runM (rangeKeys TreeRuns (fmap Disk (rootFor TreeRuns)) True (encodeKey (KeyRun col lo)) Nothing 1) (newEdit 0 win)
+  case after of
+    entry : _ → do
+      (nc, n) ← decodeRun win hdr entry
+      if nc == col && not (runsFit hdr col [run, n]) then Left (Contradiction TreeRuns) else Right ()
+    [] → Right ()
+
+-- | 'surroundsFit' of a run read in a range.
+surroundsHold ∷ Window → Header → (TreeId → Maybe PageNo) → Column → (Int64, Int64, RunValue) → Either Stop ()
+surroundsHold win hdr rootFor col run@(lo, _, _) = do
+  (around, _) ← runM (aroundM (fmap Disk (rootFor TreeRuns)) (encodeKey (KeyRun col lo))) (newEdit 0 win)
+  surroundsFit win hdr col run around
+
+-- | The run an entry of the runs tree holds, with its column.
+decodeRun ∷ Window → Header → (ByteString, ByteString) → Either Stop (Column, (Int64, Int64, RunValue))
+decodeRun win hdr (k, v) = case decodeKey TreeRuns k of
+  Just key@(KeyRun c lo) → case decodeValue (windowPalette win) key v of
+    Just record | recordAllowed hdr key record, Just (hi, run) ← recordRun record → Right (c, (lo, hi, run))
+    _ → Left (Contradiction TreeRuns)
+  _ → Left (Contradiction TreeRuns)
+
+-- | Whether consecutive runs of one column keep to the rule of the header: each ends at or before the next starts, and two that touch are not
+-- one run left unjoined ('touchingRunsJoin').
+runsFit ∷ Header → Column → [(Int64, Int64, RunValue)] → Bool
+runsFit hdr col runs = and (zipWith fits runs (drop 1 runs))
+  where
+    fits (l1, h1, r1) (l2, _, r2) = h1 <= l2 && not (h1 == l2 && touchingRunsJoin (hReplaced hdr) col l1 r1 l2 r2)
 
 -- | Where a ranged read starts: at a key, strictly after it, or at the greatest key at or below it
 -- ('RangeFloor': at the first key above it when there is none), so that a read of a range includes the
@@ -1408,80 +1532,105 @@ data RangeStart = RangeFrom !RecordKey | RangeAfter !RecordKey | RangeFloor !Rec
   deriving stock (Eq, Show)
 
 -- | Up to @limit@ records of one tree in key order from a start.
-rangeRecords ∷ Window → (TreeId → Maybe PageNo) → TreeId → RangeStart → Int → Either Stop [(RecordKey, Record)]
-rangeRecords win rootFor tree start limit = do
+rangeRecords ∷ Window → Header → (TreeId → Maybe PageNo) → TreeId → RangeStart → Int → Either Stop [(RecordKey, Record)]
+rangeRecords win hdr rootFor tree start limit = reverse <$> rangeFold win hdr rootFor tree start limit (\acc key record → (key, record) : acc) []
+
+-- | 'rangeRecords' as a strict fold: each record is decoded, checked and handed to the step before the next is decoded, so no list of decoded records
+-- exists. The runs of a column read in one range, and the run before the first, keep to the rule of the leaf across any boundary between leaves: each is
+-- checked against the one before it as it passes, and the first against what surrounds it. A contradiction anywhere ends the read, whatever was folded.
+rangeFold ∷ ∀ a. Window → Header → (TreeId → Maybe PageNo) → TreeId → RangeStart → Int → (a → RecordKey → Record → a) → a → Either Stop a
+rangeFold win hdr rootFor tree start limit step initial = do
   (strict, from) ← case start of
     RangeFrom k → pure (False, encodeKey k)
     RangeAfter k → pure (True, encodeKey k)
     RangeFloor k → do
       (floorAt, _) ← runM (floorKey tree (fmap Disk (rootFor tree)) (encodeKey k)) (newEdit 0 win)
       pure (False, maybe (encodeKey k) fst floorAt)
-  (es, _) ← runM (rangeKeys tree (fmap Disk (rootFor tree)) strict from Nothing limit) (newEdit 0 win)
-  traverse decodeEntry es
+  -- one entry past the limit is walked to, for the runs tree: it is only checked against the last record handed to the step
+  let wanted = if limit <= 0 then 0 else if tree == TreeRuns then limit + 1 else limit
+  (es, _) ← runM (rangeKeys tree (fmap Disk (rootFor tree)) strict from Nothing wanted) (newEdit 0 win)
+  let (taken, beyond) = splitAt limit es
+  go Nothing beyond taken initial
   where
+    go ∷ Maybe (Column, (Int64, Int64, RunValue)) → [(ByteString, ByteString)] → [(ByteString, ByteString)] → a → Either Stop a
+    go previous beyond [] !acc = do
+      case (previous, beyond) of
+        (Just (before, prior), entry : _) → do
+          (nc, n) ← decodeRun win hdr entry
+          if nc == before && not (runsFit hdr nc [prior, n]) then Left (Contradiction TreeRuns) else Right ()
+        _ → Right ()
+      Right acc
+    go !previous beyond (entry : rest) !acc = do
+      (key, record) ← decodeEntry entry
+      next ← case (tree == TreeRuns, key, recordRun record) of
+        (True, KeyRun col lo, Just (hi, run)) → do
+          let current = (lo, hi, run)
+          case previous of
+            Nothing → surroundsHold win hdr rootFor col current
+            Just (before, prior)
+              | before == col, not (runsFit hdr col [prior, current]) → Left (Contradiction TreeRuns)
+              | otherwise → Right ()
+          Right (Just (col, current))
+        _ → Right previous
+      go next beyond rest (step acc key record)
     decodeEntry (k, v) = case decodeKey tree k of
       Nothing → Left (Bad MalformedKey (PageNo 0))
-      Just key → case decodeValue key v of
-        Nothing → Left (Bad MalformedValue (PageNo 0))
-        Just r → Right (key, r)
+      Just key → case decodeValue (windowPalette win) key v of
+        Just r | recordAllowed hdr key r → Right (key, r)
+        _ → Left (Contradiction tree)
 
 -- | The provider #661's operations read through: a record the window cannot
 -- supply is 'Unavailable', never absent. A page that contradicts its place in the
 -- tree is also unavailable here; 'missingPage' tells the two apart.
-providerFor ∷ Window → (TreeId → Maybe PageNo) → Provider
-providerFor win rootFor =
+providerFor ∷ Window → Header → (TreeId → Maybe PageNo) → Provider
+providerFor win hdr rootFor =
   Provider
-    { fetchRecord = \key → case lookupRecord win rootFor key of
+    { fetchRecord = \key → case lookupRecord win hdr rootFor key of
         Right (Just r) → Found r
         Right Nothing → Absent
         Left _ → Unavailable key
-    , fetchFloorRun = \col z → case floorRun win rootFor col z of
-        Right (Just (lo, hi, tag)) → Found (lo, hi, RunTag tag)
+    , fetchFloorRun = \col z → case floorRun win hdr rootFor col z of
+        Right (Just found) → Found found
         Right Nothing → Absent
         Left _ → Unavailable (KeyRun col z)
-    , fetchFloor = Unavailable
-    , fetchNext = Unavailable
-    , providerLive = False
     }
 
 -- | The provider a plan's READ phase answers from: what the window carries as read facts first (the records the committed roots
 -- answered an earlier run of this plan, kept through a checkpoint after the pages were dropped), then the pages. The caller
 -- gives it a window whose facts were checked against the plan's fingerprint ('windowFactsFor'); a fact is never consulted for
 -- another state.
-providerFacts ∷ Window → (TreeId → Maybe PageNo) → Provider
-providerFacts win rootFor =
+providerFacts ∷ Window → Header → (TreeId → Maybe PageNo) → Provider
+providerFacts win hdr rootFor =
   Provider
     { fetchRecord = \key → case windowReadRecord key win of
         Just (Just r) → Found r
         Just Nothing → Absent
         Nothing → fetchRecord paged key
     , fetchFloorRun = \col z → case windowReadFloor (col, z) win of
-        Just (Just (lo, hi, tag)) → Found (lo, hi, RunTag tag)
+        Just (Just found) → Found found
         Just Nothing → Absent
         Nothing → fetchFloorRun paged col z
-    , fetchFloor = Unavailable
-    , fetchNext = Unavailable
-    , providerLive = False
     }
   where
-    paged = providerFor win rootFor
+    paged = providerFor win hdr rootFor
 
 -- | Why a record is unavailable: the page to fetch, or an integrity failure. A removed
 -- run may have been asked for by key or by a floor lookup (the run at or below a
 -- level, which can also need the page of the previous leaf), and both are resolved, so
 -- a suspension on either names the page it waits for.
-missingPage ∷ Window → (TreeId → Maybe PageNo) → RecordKey → Either IntegrityWhy (Maybe PageNo)
-missingPage win rootFor key = case [stop' | Left stop' ← attempts] of
+missingPage ∷ Window → Header → (TreeId → Maybe PageNo) → RecordKey → Either IntegrityWhy (Maybe PageNo)
+missingPage win hdr rootFor key = case [stop' | Left stop' ← attempts] of
   (Need p : _) → Right (Just p)
   (Bad err p : _) → Left (BadPage err p)
   (TooTall t : _) → Left (BrokenInvariant t)
   (Invariant t : _) → Left (BrokenInvariant t)
+  (Contradiction t : _) → Left (RecordsContradict t)
   (Over _ : _) → Left CorruptCounters
   -- a read never memoises (only an edit's lookups do): no memo budget is ever passed here
   (MemoOver _ : _) → Left CorruptCounters
   [] → Right Nothing
   where
-    attempts = void' (lookupRecord win rootFor key) : [void' (floorRun win rootFor col lo) | KeyRun col lo ← [key]]
+    attempts = void' (lookupRecord win hdr rootFor key) : [void' (floorRun win hdr rootFor col lo) | KeyRun col lo ← [key]]
     void' = fmap (const ())
 
 -- | Map a #661 refusal to this plan's vocabulary: an integrity failure of its

@@ -15,7 +15,7 @@ module Test.TerrainRuntime.Backed.Ranges (spec) where
 
 import Control.Concurrent.STM
 import Control.Exception (finally)
-import Control.Monad (forM_)
+import Control.Monad (forM_, unless)
 import Data.List (nub)
 import Data.Maybe (isJust)
 import qualified Data.Map.Strict as Map
@@ -28,6 +28,7 @@ import Hetoimasia.Terrain.Residency (JobInfo (..), LimitsSpec (..), RegionDemand
 import Hetoimasia.Terrain.Source (CellSpec (..), LayerSpec (..), PatchSpec (..), SourceSpec (..))
 import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Runtime.Backed.Gather (gatherPinLimit)
+import Test.TerrainRuntime.Heap (Retained (..), retainedBy)
 import Hetoimasia.Terrain.Runtime.Settlement
 import qualified Hetoimasia.Terrain.Runtime.Store.Internal.Admission as A
 import Hetoimasia.Terrain.Runtime.Store.Internal.State (windowPageBytes)
@@ -35,8 +36,51 @@ import Test.Hspec
 import Test.Support.Bounded (bounded)
 import Test.TerrainRuntime.Fixtures
 
+-- | The range of a surface's first read: the topmost level, whose floor lookup finds the column's last run.
+firstRead ∷ Num a ⇒ [(a, a)]
+firstRead = [(4611686018427387903, 4611686018427387904)]
+
 spec ∷ Spec
 spec = describe "What a request keeps of a column" $ do
+  it "holds the pin credit of a read through the delivery of its runs and gives it back when the delivery ends" $ do
+    atDelivery <- newTVarIO []
+    troubles <- newTVarIO []
+    resting <- newTVarIO []
+    mismatched <- newTVarIO []
+    svcRef <- newTVarIO Nothing
+    let probe = Probe $ \case
+          -- the owner is about to deliver a request's runs: the read's pin is released, its credit is not
+          PointGathered _ → readTVarIO svcRef >>= mapM_ (\svc → do
+            l ← atomically (inspectEditBankSTM svc)
+            -- the service's own invariants hold with the credit held and no gather left: it is a delivery's, not a leak
+            found ← inspectBacked svc
+            -- held at the delivery with no other work: not at rest and not quiescent, and the bank check refuses one delivery too few or too many
+            rest ← atomically ((,) <$> backedAtRestSTM svc <*> backedQuiescentSTM svc)
+            wrong ← atomically ((,) <$> inspectBackedAssumingSTM 0 svc <*> inspectBackedAssumingSTM 2 svc)
+            atomically (modifyTVar' atDelivery (A.lgCachePinned l :) >> modifyTVar' troubles (found :) >> modifyTVar' resting (rest :) >> modifyTVar' mismatched (wrong :)))
+          _ → pure ()
+    withServiceUsing defaultConfig alwaysAdmitting probe $ \svc → do
+      atomically (writeTVar svcRef (Just svc))
+      (_, lease) ← openMain svc "main"
+      mapM_ (\z → removeCell' svc lease (tile 5 5 z)) [-100, -98 .. 18]
+      -- the removals have all ended: only the read that follows is looked at, and it is the service's only work
+      -- (quiescent, not only at rest: no internal transaction is left to take the slot while the read is delivered)
+      waitFor (backedQuiescentSTM svc >>= check)
+      atomically (writeTVar atDelivery [] >> writeTVar troubles [] >> writeTVar resting [] >> writeTVar mismatched [])
+      baseline ← A.lgCachePinned <$> atomically (inspectEditBankSTM svc)
+      _ ← bounded (readCell svc lease (tile 5 5 (-99)))
+      held ← readTVarIO atDelivery
+      held `shouldSatisfy` (\xs → not (null xs))
+      -- the read's credit is held at the delivery: what the cache holds pinned is above what it held before the read (released before the delivery, it would equal it)
+      held `shouldSatisfy` all (> baseline)
+      -- and none is held once the delivery has ended
+      -- (the credit is released as the delivery returns, a moment after the answer is staged: waited for, not slept for)
+      waitFor (inspectEditBankSTM svc >>= \l → check (A.lgCachePinned l == baseline))
+      readTVarIO troubles >>= (`shouldSatisfy` all null)
+      readTVarIO resting >>= (`shouldSatisfy` all (== (False, False)))
+      readTVarIO mismatched >>= (`shouldSatisfy` all (\(few, many) → not (null few) && not (null many)))
+      waitFor ((&&) <$> backedAtRestSTM svc <*> backedQuiescentSTM svc >>= check)
+      inspectBacked svc >>= (`shouldBe` [])
   it "keeps at most one run for a cell, at most three for a removal, and a staged removal's overlay within its part, in a column of sixty runs" $ do
     gathered ← newTVarIO Map.empty
     windows ← newTVarIO []
@@ -113,13 +157,45 @@ spec = describe "What a request keeps of a column" $ do
       answer ← okOf (surfaceAt svc lease (column 4 4)) >>= bounded . await svc >>= expectSuccess
       fmap (axisValue . occupiedLevel) (surfaceTop answer) `shouldBe` Just 6
       read' ← reverse <$> readTVarIO windows
-      -- the windows slid down 8 levels at a time, and each kept at most the 8 runs 8 levels can hold (the
+      -- the first read is the probe for the column's last run (its floor lookup at the topmost level); the windows then slid down 8 levels at a time, and each kept at most the 8 runs 8 levels can hold (the
       -- answer's demand, at 6, differs from the one admitted, at the source's top: the request is admitted
       -- again and reads the same windows once more)
-      nub [levels | (_, _, _, _, levels) ← read'] `shouldBe` [[(39, 47)], [(31, 39)], [(23, 31)], [(15, 23)], [(7, 15)], [(-1, 7)]]
-      [kept | (_, _, kept, _, _) ← read'] `shouldSatisfy` all (<= 8)
-      [cap | (_, _, _, cap, _) ← read'] `shouldSatisfy` all (== 8)
+      nub [levels | (_, _, _, _, levels) ← read'] `shouldBe` [firstRead, [(39, 47)], [(31, 39)], [(23, 31)], [(15, 23)], [(7, 15)], [(-1, 7)]]
+      -- each window keeps what its 8 levels can hold and the nearest run below it, the first read the run of its one level and the last run
+      [kept | (_, _, kept, _, _) ← read'] `shouldSatisfy` all (<= 9)
+      [cap | (_, _, _, cap, _) ← read'] `shouldSatisfy` all (`elem` [2, 9])
       mapM_ (\(_, pin, _, cap, levels) → contained pin cap (length levels)) read'
+
+  -- the same column as above: between two of its windows the owner keeps the next window's two numbers and nothing of the window it just read
+  it "keeps nothing of a surface window's runs once the next window is stored: two evaluated numbers, with the read's credit returned" $ do
+    seen ← newTVarIO []
+    svcRef ← newTVarIO Nothing
+    let config = defaultConfig {configQueryLimits = defaultQueryLimits {limitRangeLevels = 8}}
+        source = layered [(Just 0, Just 48, "stone", 0)] [PatchSpec 4 4 (2 * k + 1) (2 * k + 2) SpecAir | k ← [0 .. 23]]
+        probe = Probe $ \case
+          -- the request is about to be prepared again: the delivery that stored its window has ended
+          PointPreparing _ → readTVarIO svcRef >>= mapM_ (\svc → do
+            windows ← atomically (inspectSurfaceWindowsSTM svc)
+            unless (Map.null windows) $ do
+              held ← retainedBy [] ["PackedRuns", "SBS"] windows
+              pinned ← A.lgCachePinned <$> atomically (inspectEditBankSTM svc)
+              atomically (modifyTVar' seen ((retThunks held, Map.findWithDefault 0 "PackedRuns" (retConstructors held) + Map.findWithDefault 0 "SBS" (retConstructors held), pinned) :)))
+          _ → pure ()
+    withServiceUsing config alwaysAdmitting probe $ \svc → do
+      atomically (writeTVar svcRef (Just svc))
+      client ← okOf (registerClient svc)
+      lease ← okOf (openArena svc client "dug" source) >>= await svc >>= expectSuccess
+      mapM_ (\z → removeCell' svc lease (tile 4 4 z)) [8, 10 .. 46]
+      waitFor (backedQuiescentSTM svc >>= check)
+      baseline ← A.lgCachePinned <$> atomically (inspectEditBankSTM svc)
+      answer ← okOf (surfaceAt svc lease (column 4 4)) >>= bounded . await svc >>= expectSuccess
+      fmap (axisValue . occupiedLevel) (surfaceTop answer) `shouldBe` Just 6
+      between ← readTVarIO seen
+      -- several windows were stored, each held as evaluated numbers, with no packed runs and no read's credit left behind
+      length between `shouldSatisfy` (>= 4)
+      [thunks | (thunks, _, _) ← between] `shouldSatisfy` all (== 0)
+      [runs | (_, runs, _) ← between] `shouldSatisfy` all (== 0)
+      [pinned | (_, _, pinned) ← between] `shouldSatisfy` all (<= baseline)
 
   -- stone at level 0 of every column, and in column (4, 4) solid patches far above it, removed: the
   -- surface reads down to 0 across the empty gap below them
@@ -138,13 +214,13 @@ spec = describe "What a request keeps of a column" $ do
         far = 10 ^ (12 ∷ Int)
     -- a gap of a thousand levels: the window holding the removed patch, then the one ending at 0 + 1
     (near, nearWindows) ← readsFor [1000]
-    (near, nearWindows) `shouldBe` (Just 0, [[(969, 1001)], [(-63, 1)]])
+    (near, nearWindows) `shouldBe` (Just 0, [firstRead, [(969, 1001)], [(-63, 1)]])
     -- a gap of 10^12 levels: as many reads
     (atFar, farWindows) ← readsFor [far]
     (atFar, length farWindows) `shouldBe` (Just 0, length nearWindows)
     -- the gap ends at a removed cell (100): the next window lands on it and goes on below
     (below, windows) ← readsFor [100, far]
-    (below, windows) `shouldBe` (Just 0, [[(fromInteger far + 1 - 32, fromInteger far + 1)], [(37, 101)], [(-127, 1)]])
+    (below, windows) `shouldBe` (Just 0, [firstRead, [(fromInteger far + 1 - 32, fromInteger far + 1)], [(37, 101)], [(-127, 1)]])
 
   -- column (3, 4) resident over two vertical regions, one segment each: two removals in the first, a
   -- third in the second

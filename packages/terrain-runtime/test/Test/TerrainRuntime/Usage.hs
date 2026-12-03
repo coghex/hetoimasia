@@ -18,7 +18,7 @@
 -- The rule is the owner's: never under-charged. For every bank, slot and arena, in every
 -- state, the charge is at least what the service holds; the comparison is exact only
 -- where the issue states an exact charge (a request's command record, a removal's edit
--- and staging reservations, the command slots, the snapshot holds). Both views are plain
+-- and staging reservations, the command slots, the snapshot holds, the retained bank). Both views are plain
 -- data, so a test can damage one of them the way a faulty model would and require the
 -- comparison to fail: that is how the oracle is itself tested.
 module Test.TerrainRuntime.Usage
@@ -55,6 +55,10 @@ import Hetoimasia.Terrain.Runtime
   , censusRegionBytes
   , censusRegions
   , censusRemoval
+  , censusCells
+  , censusKind
+  , censusOpenings
+  , RecordKind (..)
   , censusRequests
   , censusRetainedBytes
   , censusRetiring
@@ -79,6 +83,7 @@ import Hetoimasia.Terrain.Runtime
   , runningJobs
   , runningPreparation
   , runningViews
+  , runningRegional
   )
 import Hetoimasia.Terrain.Runtime.Receipt (receiptTableBytes)
 import Hetoimasia.Terrain.Segment (maxSegmentLevels)
@@ -102,6 +107,16 @@ removalStaging = 576
 -- result or record not charged elsewhere).
 resultRecord = 160
 
+-- | The retained record of a request by its kind: everything about a replacement is charged 192, so that what commits can be
+-- replayed.
+recordPrice ∷ RecordKind → Word64
+recordPrice = \case
+  RecordReplacement → 192
+  RecordReplay → 192
+  RecordConflict → 192
+  RecordDelivered → 192
+  RecordOther → resultRecord
+
 -- | The most a whole-cell removal can raise the payload of the segment it edits: a dense
 -- segment of 'maxSegmentLevels' cells is two bytes a cell and one tag bit a cell (68), a
 -- uniform one two bytes in all. The model reserves exactly this for each removal.
@@ -121,9 +136,12 @@ data HeldArena = HeldArena
 data HeldRequest = HeldRequest
   { hrRegions ∷ Int
   , hrRemoval ∷ Bool
+  , -- | The cells an edit writes.
+    hrCells ∷ Int
   , hrModelRecord ∷ Bool
   , -- | Settled, its result waiting to be taken.
     hrSettled ∷ Bool
+  , hrRecord ∷ RecordKind
   }
 
 -- | An accepted load job: what the model granted it at admission (a stability check of the model
@@ -161,6 +179,10 @@ data Held = Held
     heldHolds ∷ [(HoldId, Word64, Word64)]
   , -- | Each view with an accepted demand and the regions it describes.
     heldViews ∷ [(ViewId, Word64)]
+  , -- | Opens holding a receipt table for an arena not made yet.
+    heldOpenings ∷ Int
+  , -- | The accounted bytes of each regional snapshot: its reservation, then its footprint.
+    heldRegional ∷ [Word64]
   }
 
 -- | The service's own census as plain data.
@@ -168,12 +190,14 @@ heldOf ∷ Census → Held
 heldOf census =
   Held
     { heldArenas = [HeldArena (censusArena a) (censusRetiring a) (censusRegionBytes a) (censusRetainedBytes a) | a ← censusArenas census]
-    , heldRequests = [HeldRequest (censusRegions r) (censusRemoval r) (censusModelRecord r) (censusSettled r) | r ← censusRequests census]
+    , heldRequests = [HeldRequest (censusRegions r) (censusRemoval r) (censusCells r) (censusModelRecord r) (censusSettled r) (censusKind r) | r ← censusRequests census]
     , heldBorrows = censusBorrows census
     , heldJobs = [HeldJob (jobWorkJob j) (jobWorkArena j) (jobWorkRegion j) (jobWorkGrantedResident j) (jobWorkGrantedScratch j) (jobWorkResident j) (jobWorkScratch j) (jobWorkSlots j) | j ← runningJobs running]
     , heldPreparation = (\p → HeldPreparation (preparationRequest p) (preparationRemoval p) (preparationResident p)) <$> runningPreparation running
     , heldHolds = runningHolds running
     , heldViews = runningViews running
+    , heldOpenings = censusOpenings census
+    , heldRegional = [bytes | (_, _, bytes) ← runningRegional running]
     }
   where
     running = censusRunning census
@@ -315,7 +339,8 @@ disagreements h c =
     -- between this marker and the END marker; see the pull request body)
     -- What the service's requests hold in the model: one record each, and a removal's reservations.
     held' = [r | r ← heldRequests h, hrModelRecord r]
-    removals = len [() | r ← held', hrRemoval r]
+    -- every cell an edit writes reserves a removal's figures
+    removals = sumW [fromIntegral (hrCells r) | r ← held', hrRemoval r]
     -- The jobs the owner runs hold at least what the coverage they load needs.
     jobsResident = sumW (map hjResident (heldJobs h))
     jobsScratch = sumW (map hjScratch (heldJobs h))
@@ -344,12 +369,13 @@ disagreements h c =
     -- The retained bank: the backing of every snapshot handed out and still borrowed (live or
     -- retiring incarnations alike: a hold ends only when its borrower releases it), one record
     -- for each request the service holds except a settled read whose record the model charges, and
-    -- the receipt table of every live arena (a retiring arena keeps none).
+    -- the receipt table of every live arena (a retiring arena keeps none) and of every open still making one.
     backingHeld = sumW [bytes | (_, _, bytes) ← heldHolds h]
     expectRetained =
       backingHeld
-        + resultRecord * len [() | r ← heldRequests h, not (hrSettled r && hrModelRecord r)]
-        + receiptTableBytes * len [() | a ← heldArenas h, not (haRetiring a)]
+        + sumW (heldRegional h)
+        + sumW [recordPrice (hrRecord r) | r ← heldRequests h, not (hrSettled r && hrModelRecord r)]
+        + receiptTableBytes * (len [() | a ← heldArenas h, not (haRetiring a)] + fromIntegral (heldOpenings h))
     -- ===== END EXPECTED SIDE =====
     modelGrowth = sumW [g | (_, _, g) ← cRequests c]
     modelRegionBytes = Map.fromList [((crArena r, crRegion r), (crBytes r, crEvicting r)) | r ← cRegions c]
@@ -394,7 +420,7 @@ disagreements h c =
       , ("snapshot holds", cBorrows c, expectBorrows, Exact)
       , ("view pin slots (the service never pins a view's revision)", cViewPins c, 0, Exact)
       ]
-        <> [ ("retained bank (outstanding snapshots' backing, the request records and the live arenas' receipt tables)", used, expectRetained, AtLeast)
+        <> [ ("retained bank (outstanding snapshots' backing, the request records and the live arenas' receipt tables)", used, expectRetained, Exact)
            | Just (used, _) ← [cRetained c]
            ]
     -- Every accepted job is charged, in its own amounts, for as long as the model holds it: a

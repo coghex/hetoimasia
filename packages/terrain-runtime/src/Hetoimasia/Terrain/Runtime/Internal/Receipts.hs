@@ -9,6 +9,10 @@ module Hetoimasia.Terrain.Runtime.Internal.Receipts
   , emptyReceiptTable
   , PackedRequest
   , packRequest
+  , packedPrecondition
+  , packedTiles
+  , packedReplacements
+  , packedUnchanging
   , Claim (..)
   , Standing (..)
   , standing
@@ -16,6 +20,7 @@ module Hetoimasia.Terrain.Runtime.Internal.Receipts
   , reserveSlot
   , settleSlot
   , releaseSlot
+  , releaseHeld
   , acknowledgeSlot
   , slotsHeld
   , slotsReserved
@@ -24,8 +29,9 @@ module Hetoimasia.Terrain.Runtime.Internal.Receipts
 import Data.Int (Int64)
 import qualified Data.Map.Strict as Map
 import Data.Word (Word32, Word64)
-import Hetoimasia.Terrain.Coordinate (TileCoord (..), axisValue)
-import Hetoimasia.Terrain.Palette (PackedCell, Palette, PaletteError, packCell, packedBits)
+import Hetoimasia.Terrain.Changes (CellReplacement (..))
+import Hetoimasia.Terrain.Coordinate (TileCoord (..), axisValue, tileCoord)
+import Hetoimasia.Terrain.Palette (PackedCell, Palette, PaletteError, mkPackedBits, packCell, packedBits, unpackCell)
 import Hetoimasia.Terrain.Residency (ArenaId (..), RequestId (..), Revision (..))
 import Hetoimasia.Terrain.Runtime.Receipt
 
@@ -63,6 +69,36 @@ packRequest palette request = do
       pure (PackedEntry (axisValue x) (axisValue y) (axisValue z) (bits observed) (bits final))
     bits ∷ PackedCell → Word32
     bits = packedBits
+
+-- A packed request is also what a replacement's command holds: it keeps nothing of the caller's, and the record's charge covers it.
+
+-- | The incarnation and content revision a request observed.
+packedPrecondition ∷ PackedRequest → (ArenaId, Revision)
+packedPrecondition (PackedRequest aid rev _) = (ArenaId aid, Revision rev)
+
+packedEntryList ∷ PackedRequest → [PackedEntry]
+packedEntryList (PackedRequest _ _ entries) = case entries of
+  OneEntry a → [a]
+  TwoEntries a b → [a, b]
+
+-- | The positions a request names, in order.
+packedTiles ∷ PackedRequest → [TileCoord]
+packedTiles = map entryAt . packedEntryList
+
+entryAt ∷ PackedEntry → TileCoord
+entryAt (PackedEntry x y z _ _) = either (error . show) id (tileCoord (toInteger x) (toInteger y) (toInteger z))
+
+-- | Whether every entry's final cell is its observed cell.
+packedUnchanging ∷ PackedRequest → Bool
+packedUnchanging = all (\(PackedEntry _ _ _ observed final) → observed == final) . packedEntryList
+
+-- | A request's cells again, with the materials the arena holds. The palette is the arena's the request was packed against,
+-- whose indices are stable, so every index it holds is found.
+packedReplacements ∷ Palette → PackedRequest → [CellReplacement]
+packedReplacements palette = map entry . packedEntryList
+  where
+    entry e@(PackedEntry _ _ _ observed final) = CellReplacement (entryAt e) (cell observed) (cell final)
+    cell bits = either (error . show) id (mkPackedBits bits >>= unpackCell palette)
 
 -- | The operation a request was admitted for.
 data Claim = Claim !OperationId !PackedRequest
@@ -131,6 +167,14 @@ releaseSlot ∷ RequestId → OperationId → ReceiptTable → ReceiptTable
 releaseSlot (RequestId rid) op (ReceiptTable slots) = case Map.lookup op slots of
   Just (Reserved holder _) | holder == rid → ReceiptTable (Map.delete op slots)
   _ → ReceiptTable slots
+
+-- | Release whatever reservation a request holds, for a request that no longer keeps its operation identity.
+releaseHeld ∷ RequestId → ReceiptTable → ReceiptTable
+releaseHeld (RequestId rid) (ReceiptTable slots) = ReceiptTable (Map.filter held slots)
+  where
+    held = \case
+      Reserved holder _ → holder /= rid
+      Settled {} → True
 
 -- | Free the slot of a settled receipt. A reservation is never freed, and an identity the table does not hold changes
 -- nothing.

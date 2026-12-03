@@ -28,6 +28,8 @@
 -- |                     | and a maintenance transaction                         |
 -- | 'HandleClosing'     | the backing or service is going away: the work ends   |
 -- |                     | as an arena closure                                   |
+-- | 'HandleCapacity'    | the planned change does not fit the arena's pending   |
+-- |                     | work: an edit settles with it and nothing was written |
 -- | 'HandleExhausted'   | a revision or the version would wrap: no further      |
 -- |                     | history for the arena, never a wrapped number         |
 -- | 'HandleDefect'      | an invariant, accounting, worker or provider failure: |
@@ -111,6 +113,9 @@ data Handling
   | -- | The retirement entries and the retired pages outstanding.
     HandleWaitReclaim !Int !Int
   | HandleClosing
+  | -- | What the change would leave pending does not fit a discovery limit, named by its resource. An edit settles with it;
+    -- nothing was written.
+    HandleCapacity !D.Capacity
   | -- | A revision or the store's version would wrap: the arena takes no further history (its
     -- removals are refused at admission, its internal work stops); never a wrapped number.
     HandleExhausted
@@ -202,12 +207,15 @@ classifyPlanRefusal = \case
     Plan.RevisionArithmetic → HandleExhausted
     Plan.VersionArithmetic → HandleExhausted
     Plan.DiscoveryRefusal D.AuthorityOverflow → HandleExhausted
+    -- the two limits on what the arena already holds; the others bound one operation, whose valid candidate always fits
+    Plan.DiscoveryRefusal (D.CapacityBlocked capacity@D.CapacityObligations _ _) → HandleCapacity capacity
+    Plan.DiscoveryRefusal (D.CapacityBlocked capacity@D.CapacityRetainedBytes _ _) → HandleCapacity capacity
     Plan.DiscoveryRefusal other → defect ("the planner refused a valid candidate: " <> show other)
     Plan.ForeignArena → defect "the planner refused a valid candidate: ForeignArena"
     Plan.InconsistentRevisions → defect "the planner refused a valid candidate: InconsistentRevisions"
     Plan.TooManyUpdates n → defect ("the planner refused a valid candidate: TooManyUpdates " <> show n)
     Plan.MalformedWrite key → defect ("the planner refused a valid candidate: MalformedWrite " <> show key)
-    Plan.UnsupportedHeader → defect "the planner refused a valid candidate: UnsupportedHeader"
+    Plan.UnsupportedRecordKind → defect "the planner refused a candidate that holds a kind this format cannot encode"
   Capacity why → case why of
     DiskFull needed available protected → HandlePause CondCapacity (FaultFull (AllowanceExhausted needed available protected))
     TreeTooTall tree → HandlePause CondCapacity (FaultFull (TreeBeyondFormat tree))

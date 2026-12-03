@@ -83,7 +83,10 @@ eventFor m (k, a, b) = case k `mod` 22 of
   0 → OpenArena (ArenaId (modelClock m + 1)) (Revision 0)
   1 → SubmitQuery fresh arena (revisionOf arena) [demandFor a b, demandFor (a + b) (a + 1)]
   2 → SubmitQuery fresh arena (revisionOf arena) [demandFor a b]
-  3 → SubmitRemoval fresh arena (revisionOf arena) (tileFor a b)
+  -- Some edits write two cells, in one region or two.
+  3
+    | b `mod` 5 == 4 → SubmitReplacement fresh arena (revisionOf arena) [tileFor a b, tileFor (a + b + 1) (b + 1)]
+    | otherwise → SubmitRemoval fresh arena (revisionOf arena) (tileFor a b)
   4 → SetCameraDemand (ViewId (fromIntegral (a `mod` 2))) arena [demandFor b a, demandFor (b + 1) (a + 2)]
   5 → ClearCameraDemand (ViewId (fromIntegral (a `mod` 2)))
   6 → if b `mod` 4 == 0 then Withdraw (maybe fresh requestId (pick (modelRequests m) a)) else advanceEdit
@@ -96,7 +99,7 @@ eventFor m (k, a, b) = case k `mod` 22 of
   13 → maybe (JobFailed (JobId 98)) (JobFailed . jobId) (pick (running JobRunningPhase) a)
   14 → maybe (JobAcknowledged (JobId 97)) (JobAcknowledged . jobId) (pick (running JobCancellingPhase) a)
   15 → case pick [r | r ← modelRequests m, requestRemoval r] a of
-    Just r → RemovalCommitted (requestId r) (Revision (revisionNumber (requestArena r) + 1)) (fromIntegral (b `mod` 66)) (fromIntegral (b `mod` 63))
+    Just r → commitOf r
     Nothing → RemovalCommitted (RequestId 99) (Revision 1) 0 0
   16 → case pick (resident (const True)) a of
     Just r → AcquireHold (HoldId (modelClock m + 1)) (regionArena r) (if even b then Borrow else Pin (ViewId (fromIntegral (b `mod` 2)))) [regionCoord r]
@@ -114,7 +117,7 @@ eventFor m (k, a, b) = case k `mod` 22 of
   -- acknowledgements the properties are about.
   20 → if b `mod` 6 == 0 then maybe (RetireArena (ArenaId 99)) (RetireArena . arenaId) (pick (modelArenas m) a) else Dispatch
   _ → case pick [r | r ← modelRequests m, requestRemoval r] a of
-    Just r → RemovalCommitted (requestId r) (Revision (revisionNumber (requestArena r) + 1)) (fromIntegral (b `mod` 66)) (fromIntegral (b `mod` 63))
+    Just r → commitOf r
     Nothing → SubmitRemoval fresh arena (revisionOf arena) (tileFor a b)
   where
     fresh = RequestId (modelClock m + 1)
@@ -144,18 +147,26 @@ eventFor m (k, a, b) = case k `mod` 22 of
             SubmitQuery fresh (requestArena r) (revisionNumberOf (requestArena r)) [RegionDemand region (fromMaybe (cell 0 0 3) (pick demandCoverages a))]
         | otherwise →
             let regionJobs = [j | j ← modelJobs m, (jobArena j, jobRegion j) `elem` [(requestArena r, g) | g ← requestRegions r]]
-                own = [j | j ← regionJobs, Just c ← [requestRemovalCell r], coverageIntersects (jobCoverage j) c]
+                own = [j | j ← regionJobs, (g, c) ← requestEditCells r, g == jobRegion j, coverageIntersects (jobCoverage j) c]
              in case ([j | j ← own, jobPhase j == JobRunningPhase], [j | j ← own, jobPhase j == JobQueued]) of
                   -- Finish the removal's own job (and only that one), then commit with
                   -- the region's other work still queued or running.
                   (j : _, _) → completion j
                   (_, _ : _) → Dispatch
-                  _ → RemovalCommitted (requestId r) (Revision (revisionNumber (requestArena r) + 1)) (fromIntegral (b `mod` 66)) (fromIntegral (b `mod` 63))
+                  _ → commitOf r
     resident p = [r | r ← modelRegions m, p r]
+    -- The commit of an edit: across two regions it names each region's growth.
+    commitOf r =
+      let next = Revision (revisionNumber (requestArena r) + 1)
+          retained = fromIntegral (b `mod` 66)
+          growth = fromIntegral (b `mod` 63)
+       in case requestRegions r of
+            [_] → RemovalCommitted (requestId r) next retained growth
+            regions' → ReplacementCommitted (requestId r) next retained [(g, growth `div` 2) | g ← regions']
     -- A removal's own job comes first (the cell it is waiting on), so removals get
     -- to commit while competing work of their region is still queued or running.
     editJobsFirst js =
-      let ownCells = [(requestArena r, g, c) | r ← modelRequests m, requestRemoval r, g ← requestRegions r, Just c ← [requestRemovalCell r]]
+      let ownCells = [(requestArena r, g, c) | r ← modelRequests m, requestRemoval r, (g, c) ← requestEditCells r]
           isOwn j = or [(jobArena j, jobRegion j) == (ar, g) && coverageIntersects (jobCoverage j) c | (ar, g, c) ← ownCells]
           (first, rest) = (filter isOwn js, filter (not . isOwn) js)
        in if null first then rest else first

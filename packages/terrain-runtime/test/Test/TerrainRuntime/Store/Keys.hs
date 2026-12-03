@@ -45,7 +45,7 @@ commitWrites h ws = do
 
 spec ∷ Spec
 spec = describe "the keys of every tree: kinds, lengths, namespaces, and the whole range of the version counter" $ do
-  it "TABLE: every tree and every kind of key it holds, its length and first byte, from the encoders; one key length per tree except the links tree" $ do
+  it "TABLE: every tree and every kind of key it holds, its length and first byte, from the encoders; one key length per tree" $ do
     let kinds ∷ [(String, String, [BS.ByteString])]
         kinds =
           [ ("runs", "run", [encodeKey (runKey x y lo) | x ← [0, 1, 99], y ← [0, 1, 99], lo ← [0, 1, 100]])
@@ -58,10 +58,10 @@ spec = describe "the keys of every tree: kinds, lengths, namespaces, and the who
           ]
         table = [(t, k, nub (map BS.length ks), nub (map (BS.take 1) ks)) | (t, k, ks) ← kinds]
     printLine ("KEYS table (tree, kind, lengths, first bytes): " <> show table)
-    -- one key length per tree, except the links tree (source node 52 bytes, run node 25)
+    -- one key length per tree (a link key of every kind is the source node's 52 bytes)
     let lengthsOf t = nub (concat [ls | (t', _, ls, _) ← table, t' == t])
-    [(t, lengthsOf t) | t ← ["runs", "todo", "free", "retire"], length (lengthsOf t) /= 1] `shouldBe` []
-    sort (lengthsOf "links") `shouldBe` [25, 52]
+    [(t, lengthsOf t) | t ← ["runs", "todo", "free", "retire", "links"], length (lengthsOf t) /= 1] `shouldBe` []
+    lengthsOf "links" `shouldBe` [52]
     lengthsOf "retire" `shouldBe` [retireKeyBytes]
   it "the kinds of the retirement tree are disjoint and each is ordered by its number, over the full range of its field" $ do
     let versions = sort edges

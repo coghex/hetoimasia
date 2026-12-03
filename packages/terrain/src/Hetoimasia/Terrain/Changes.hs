@@ -51,6 +51,7 @@
 module Hetoimasia.Terrain.Changes
   ( Changes
   , Replacement (..)
+  , ChangeRun (..)
   , emptyChanges
   , removedIntervals
   , removedColumns
@@ -66,6 +67,11 @@ module Hetoimasia.Terrain.Changes
   , runsMeetingLevels
   , replacementRunBytes
   , replacementRunsMeetingLevels
+  , addChangeRuns
+  , gatheredChunkRuns
+  , gatheredOverheadBytes
+  , gatheredStepBytes
+  , gatheredFoldBytes
 
     -- * Removal
   , ChangeLimits (..)
@@ -83,12 +89,15 @@ module Hetoimasia.Terrain.Changes
   , ReplaceError (..)
   , ReplaceOutcome (..)
   , replaceCells
+  , resolveReplacements
+  , observationStale
 
     -- * Merging and restoring
   , MergeError (..)
   , mergeChanges
   , changesFromIntervals
   , changesFromReplacements
+  , changesFromRuns
   ) where
 
 import Control.Monad (guard)
@@ -96,7 +105,7 @@ import Data.Bits (complement, (.&.))
 import Data.Int (Int64)
 import Data.List (find)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (isNothing)
+import Data.Maybe (fromMaybe, isNothing)
 import Hetoimasia.Terrain.Cell
 import Hetoimasia.Terrain.Coordinate
 import Hetoimasia.Terrain.Internal.Cell (ZRange (..))
@@ -177,6 +186,33 @@ replacementRunsMeetingLevels = max 0
 -- map header and a pointer.
 changeColumnBytes ∷ Int
 changeColumnBytes = 48
+
+-- | The runs of one chunk of a gather's packed runs: a gather keeps the runs it reads as 'replacementRunBytes' each, in chunks of at most this many runs of
+-- one column (1,536 bytes), so a column of @n@ runs is held in at most @ceiling (n / 64)@ chunks.
+gatheredChunkRuns ∷ Int
+gatheredChunkRuns = 64
+
+-- | What one step of a gather holds in flight beside what it keeps (one rule, for a read's pin credit and a load's). A step folds its records one at a time,
+-- so it holds: the read's entries still encoded, at most 257 of them (256 and the one past the last that is checked against it) as list cells and pairs of byte strings (128 bytes each: 32,896); the one record
+-- decoded at a time, with the widest origin it can name (1,024); one group of at most 'gatheredChunkRuns' runs waiting to be packed or added to an overlay
+-- (96 bytes each: 6,144), the same runs as triples while they are packed (104 bytes each: 6,656), and the builder's buffer (4,096) with the chunk's bytes
+-- strict, short and appended (3 × 1,536): 55,424 bytes, kept at 57,344. It is live from the step's read to its end and held by nothing after. An
+-- accounting figure, not a heap measurement.
+gatheredStepBytes ∷ Integral a ⇒ a
+gatheredStepBytes = 57344
+
+-- | What a consumer of delivered runs holds beside them while it folds over them: one decoded run (a list cell, a four-tuple and two boxed ends, 96 bytes)
+-- and the one air run a surface read adds above its window (32). An accounting figure, not a heap measurement.
+gatheredFoldBytes ∷ Integral a ⇒ a
+gatheredFoldBytes = 128
+
+-- | What a gather that keeps its runs packed holds beyond the 'replacementRunBytes' of each run and the 'changeColumnBytes' of each column it keeps: each
+-- chunk, its cell in the column's list and its array's header (48 bytes), at most @ceiling (runs / 'gatheredChunkRuns')@ of them and one more for each column,
+-- and the step in flight ('gatheredStepBytes'). An accounting figure, not a heap measurement.
+gatheredOverheadBytes ∷ Integral a ⇒ a → a → a
+gatheredOverheadBytes runs columns = (ceilDiv (max 0 runs) (fromIntegral gatheredChunkRuns) + max 0 columns) * 48 + gatheredStepBytes
+  where
+    ceilDiv a d = (a + d - 1) `div` d
 
 -- | The conservative accounted size of the retained changes: each column's
 -- entry, each air run at 'changeIntervalBytes' and each mask or exact run at
@@ -296,7 +332,7 @@ narrowCell limits source (TileCoord x y z) expected target changes = case narrow
 -- | The rewrite of a removal or a narrowing: a level that an exact run holds
 -- follows the retention rule ('retainFinal'); any other level takes the air tag
 -- or the mask tag of its final cell, as it always has.
-retainEdit ∷ Cell → Cell → Maybe Retained → Rewrite
+retainEdit ∷ Cell → Cell → Maybe ChangeRun → Rewrite
 retainEdit source final (Just (Exact _)) = retainFinal source final
 retainEdit _ final _ = case final of
   CornerSolid _ mask → Set (Tagged (ReplaceMask mask))
@@ -349,10 +385,38 @@ data ReplaceOutcome = ReplaceOutcome
 -- cell equal to the source cell of its level leaves no run there. An exact run
 -- keeps the source's own identifier for its material.
 replaceCells ∷ ChangeLimits → Source → [CellReplacement] → Changes → Either ReplaceError ReplaceOutcome
-replaceCells limits source entries changes = case (shaped, traverse own entries) of
-  (True, Just resolved)
-    | not (any malformed resolved) → decide resolved
-  _ → Left InvalidReplacement
+replaceCells limits source entries changes = case resolveReplacements source entries of
+  Nothing → Left InvalidReplacement
+  Just resolved → decide resolved
+  where
+    decide resolved
+      | any stale resolved = Left StaleReplacement
+      | changeRuns updated > limitRemovedIntervals limits = Left (ReplaceTooManyRuns (limitRemovedIntervals limits))
+      | otherwise = Right (ReplaceOutcome (not (null changing)) updated)
+      where
+        -- Every observation is read against the value passed in, never against
+        -- a partly applied one, so the entries are a set.
+        stale e =
+          let TileCoord _ _ z = replaceTile e
+           in observationStale source e (cellIn (viewOf (replaceTile e)) (axisValue z))
+        changing = filter (\e → replaceFinal e /= replaceObserved e) resolved
+        updated = foldl' apply changes changing
+        apply acc e =
+          let tile@(TileCoord x y z) = replaceTile e
+              level = axisValue z
+           in assignRange (Column x y) level (level + 1) (const (retainFinal (sourceCellIn (viewOf tile) level) (replaceFinal e))) acc
+    viewOf (TileCoord x y _) = columnView source changes (Column x y)
+
+-- | The entries of a request, each cell naming the source's own identifier for its material (an observed
+-- cell of a material the source does not declare is left as it is, and is stale),
+-- or 'Nothing' when the request is malformed: no entry, more than two, two entries naming one tile, a
+-- corner solid with mask 0 as an observed or a final cell, or a final cell naming a material the
+-- source does not declare. Decided from the request and the source's declared materials alone,
+-- before any current cell is read. The one rule 'replaceCells' and the discovery model share.
+resolveReplacements ∷ Source → [CellReplacement] → Maybe [CellReplacement]
+resolveReplacements source entries = case (shaped, traverse own entries) of
+  (True, Just resolved) | not (any malformed resolved) → Just resolved
+  _ → Nothing
   where
     -- One entry, or two naming distinct tiles. Reads at most three list cells,
     -- so a long or endless request is refused without being traversed.
@@ -363,36 +427,23 @@ replaceCells limits source entries changes = case (shaped, traverse own entries)
     malformed e = unsolid (replaceObserved e) || unsolid (replaceFinal e)
     unsolid (CornerSolid _ mask) = cornerMaskValue mask == 0
     unsolid _ = False
+    -- Both cells with the source's own identifier for their material, so an exact run, and a command held
+    -- until its settlement, retain references the source owns, never the caller's copies.
+    own e = (\final → e {replaceObserved = fromMaybe (replaceObserved e) (ownCell source (replaceObserved e)), replaceFinal = final}) <$> ownCell source (replaceFinal e)
 
-    -- The final cell with the source's own identifier for its material, so an
-    -- exact run retains a reference the source owns, never the caller's copy.
-    -- 'Nothing' when the source does not declare the material.
-    own e = (\final → e {replaceFinal = final}) <$> ownCell (replaceFinal e)
-    ownCell cell = case cell of
-      Air → Just Air
-      Solid material shape → (`Solid` shape) <$> declared material
-      CornerSolid material mask → (`CornerSolid` mask) <$> declared material
+-- | The source's own copy of a cell: 'Nothing' when it names a material the source does not declare.
+ownCell ∷ Source → Cell → Maybe Cell
+ownCell source cell = case cell of
+  Air → Just Air
+  Solid material shape → (`Solid` shape) <$> declared material
+  CornerSolid material mask → (`CornerSolid` mask) <$> declared material
+  where
     declared material = find (== material) (sourceMaterialList source)
 
-    decide resolved
-      | any stale resolved = Left StaleReplacement
-      | changeRuns updated > limitRemovedIntervals limits = Left (ReplaceTooManyRuns (limitRemovedIntervals limits))
-      | otherwise = Right (ReplaceOutcome (not (null changing)) updated)
-      where
-        -- Every observation is read against the value passed in, never against
-        -- a partly applied one, so the entries are a set. An observed material
-        -- the source does not declare is stale whatever the overlay holds.
-        stale e =
-          let TileCoord _ _ z = replaceTile e
-           in cellIn (viewOf (replaceTile e)) (axisValue z) /= replaceObserved e
-                || isNothing (ownCell (replaceObserved e))
-        changing = filter (\e → replaceFinal e /= replaceObserved e) resolved
-        updated = foldl' apply changes changing
-        apply acc e =
-          let tile@(TileCoord x y z) = replaceTile e
-              level = axisValue z
-           in assignRange (Column x y) level (level + 1) (const (retainFinal (sourceCellIn (viewOf tile) level) (replaceFinal e))) acc
-    viewOf (TileCoord x y _) = columnView source changes (Column x y)
+-- | Whether an entry's observation is stale against the cell now at its tile: the cell differs in
+-- material, family or value, or the observed cell names a material the source does not declare.
+observationStale ∷ Source → CellReplacement → Cell → Bool
+observationStale source e current = current /= replaceObserved e || isNothing (ownCell source (replaceObserved e))
 
 -- | Canonical changes from removed intervals, as an offload or reload hands them
 -- back: overlapping and touching inputs are merged, whatever their order. A
@@ -420,6 +471,29 @@ changesFromReplacements limits runs
     -- a mask of zero limits every corner away: it is air
     canonical (ReplaceMask m) | cornerMaskValue m == 0 = ReplaceAir
     canonical tag = tag
+
+-- | Canonical changes from retained runs of every kind, tagged or exact, as a reload of a store's runs hands them
+-- back: a later run replaces what an earlier one set at the same levels, touching runs of one value coalesce
+-- whatever the order, and a mask of zero is air. A result with more runs than the limit is refused. No cell of a
+-- run is visited. 'changesFromReplacements' is this function over tagged runs alone.
+changesFromRuns ∷ ChangeLimits → [(Column, ZRange, ChangeRun)] → Either ChangeError Changes
+changesFromRuns limits runs
+  | changeRuns changes > limitRemovedIntervals limits =
+      Left (TooManyRemovedIntervals (limitRemovedIntervals limits))
+  | otherwise = Right changes
+  where
+    changes = addChangeRuns emptyChanges runs
+
+-- | The overlay with these runs added to it, in order, as 'changesFromRuns' adds them to an empty one: a caller that reads its runs a batch at a time adds
+-- each batch as it arrives and keeps no list of the runs. A mask of zero limits every corner away, and an exact cell with none is no solid: both are air, as an
+-- edit retains them.
+addChangeRuns ∷ Changes → [(Column, ZRange, ChangeRun)] → Changes
+addChangeRuns = foldl' (\acc (column, ZRange lo hi, run) → assignRange column lo hi (const (Set (canonical run))) acc)
+  where
+    canonical (Tagged (ReplaceMask m)) | cornerMaskValue m == 0 = Tagged ReplaceAir
+    canonical (Exact Air) = Tagged ReplaceAir
+    canonical (Exact (CornerSolid _ m)) | cornerMaskValue m == 0 = Tagged ReplaceAir
+    canonical run = run
 
 -- | Why two overlays were not merged.
 data MergeError

@@ -116,9 +116,9 @@ engineChunk graphics input terrain limit = Text.encodeUtf8 (Text.unlines (prelud
       | input = ["    input = { poll = guard(input_poll), acknowledgeReset = guard(input_acknowledge_reset) },"]
       | otherwise = []
     -- The terrain layout (TRA-5, TRA-23): present only when the composition injected terrain, and then the same in either role.
-    -- Every call but the optional options of @open@ and the optional pick of @remove@ and @narrow@ takes exactly its declared arguments and
-    -- passes them unchanged, so the host's arity is the call's; @open@, @remove@ and @narrow@ pass an omitted last argument as an explicit
-    -- nil, which is how the host counts it.
+    -- Every call but the optional options of @open@ and the optional pick of @remove@, @narrow@ and @replace@ takes exactly its declared
+    -- arguments and passes them unchanged, so the host's arity is the call's; @open@, @remove@, @narrow@ and @replace@ pass an omitted last
+    -- argument as an explicit nil, which is how the host counts it.
     terrainLocals ∷ [Text]
     terrainLocals
       | terrain =
@@ -126,6 +126,9 @@ engineChunk graphics input terrain limit = Text.encodeUtf8 (Text.unlines (prelud
           , "local terrain_attach_host = E.terrain_attach_host"
           , "local terrain_surface, terrain_remove, terrain_release = E.terrain_surface, E.terrain_remove, E.terrain_release"
           , "local terrain_narrow = E.terrain_narrow"
+          , "local terrain_replace, terrain_incarnation, terrain_acknowledge = E.terrain_replace, E.terrain_incarnation, E.terrain_acknowledge"
+          , "local terrain_replace_ops = { ready = E.ready_terrain_replace, take = E.take_terrain_replace, cancel = E.cancel_terrain_replace, wait = E.wait_terrain_replace }"
+          , "local terrain_incarnation_ops = { ready = E.ready_terrain_incarnation, take = E.take_terrain_incarnation, cancel = E.cancel_terrain_incarnation, wait = E.wait_terrain_incarnation }"
           , "local terrain_arena_ops = { ready = E.ready_terrain_arena, take = E.take_terrain_arena, cancel = E.cancel_terrain_arena, wait = E.wait_terrain_arena }"
           , "local terrain_cell_ops = { ready = E.ready_terrain_cell, take = E.take_terrain_cell, cancel = E.cancel_terrain_cell, wait = E.wait_terrain_cell }"
           , "local terrain_column_ops = { ready = E.ready_terrain_column, take = E.take_terrain_column, cancel = E.cancel_terrain_column, wait = E.wait_terrain_column }"
@@ -170,6 +173,15 @@ engineChunk graphics input terrain limit = Text.encodeUtf8 (Text.unlines (prelud
           , "        if request ~= nil then kinds[request] = terrain_narrow_ops end"
           , "        return request, refusal"
           , "      end,"
+          , "      replace = function(...)"
+          , "        check(id)"
+          , "        local request, refusal"
+          , "        if select('#', ...) == 2 then request, refusal = terrain_replace((...), (select(2, ...)), nil) else request, refusal = terrain_replace(...) end"
+          , "        if request ~= nil then kinds[request] = terrain_replace_ops end"
+          , "        return request, refusal"
+          , "      end,"
+          , "      incarnation = starter1(terrain_incarnation, terrain_incarnation_ops),"
+          , "      acknowledge = guard(terrain_acknowledge),"
           , "      status = starter1(terrain_status, terrain_status_ops),"
           , "      grow_storage = starter1(terrain_grow_storage, terrain_grow_ops),"
           , "      retry_storage = starter1(terrain_retry_storage, terrain_retry_ops),"

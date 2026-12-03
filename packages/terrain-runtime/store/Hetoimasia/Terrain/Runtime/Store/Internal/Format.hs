@@ -47,6 +47,7 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Format
   ) where
 
 import Data.Word (Word16, Word32, Word64, Word8)
+import Hetoimasia.Terrain.Palette (Palette)
 import Hetoimasia.Terrain.Residency (ArenaId)
 
 -- | Every page is exactly this many bytes (4 KiB), immutable once written.
@@ -69,12 +70,12 @@ pageChecksumOffset = pageSize - 4
 pagePayloadBytes ∷ Int
 pagePayloadBytes = pageChecksumOffset - pageHeaderBytes
 
--- | The only format version this implementation reads or writes. Version 2 replaces version 1 for every page of a
--- session file (one header version covers all five trees and the retirement lists): a run carries a tagged payload and a
--- link may name a narrowed cell. There is no reader of version 1 and no mixed-version store; the file lives for one arena
--- session.
+-- | The only format version this implementation reads or writes. Version 3 replaces version 2 for every page of a
+-- session file (one header version covers all five trees and the retirement lists): a run may hold an exact solid cell by
+-- the arena palette's index and may name the void its levels keep, and a link may name a void born by a replacement. There
+-- is no reader of version 2 and no mixed-version store; the file lives for one arena session.
 formatVersion ∷ Word16
-formatVersion = 2
+formatVersion = 3
 
 -- | The most new pages one update of a tree of the given height writes: a copy of the path, a split at every level and a new
 -- root. The ONE definition: the bookkeeping reserve, the pages the worst removal and the smallest unit of discovery write, and
@@ -181,7 +182,7 @@ newtype PageNo = PageNo Word64
 -- | The five indexes. The first three hold #661's logical record categories; the
 -- last two are the allocator and the retirement work.
 data TreeId
-  = -- | Tagged replacement runs: @KeyRun column lo → RecRun hi@ (air) or @RecMaskRun hi mask@.
+  = -- | Replacement runs: @KeyRun column lo → RecRun hi@ (air), @RecMaskRun hi mask@ or @RecRunWith hi run@ (an exact cell, or a run that names its void).
     TreeRuns
   | -- | Component, union and knowledge records: @KeyLink node@.
     TreeLinks
@@ -213,12 +214,14 @@ treeFromCode c
   | fromIntegral c <= fromEnum (maxBound ∷ TreeId) = Just (toEnum (fromIntegral c))
   | otherwise = Nothing
 
--- | What a decoded page must be bound to: the arena incarnation and the source
--- identity the owner supplied. A page of another arena or source is refused even
--- when its checksum is valid.
+-- | What a decoded page must be bound to: the arena incarnation, the source
+-- identity the owner supplied and the arena's palette, which gives an exact cell its index. A page of another arena or
+-- source is refused even when its checksum is valid; a run that names an index the palette does not assign is a malformed
+-- value. The palette is the incarnation's own and never changes: it is interned from the immutable source when the arena opens.
 data StoreIdentity = StoreIdentity
   { siArena ∷ !ArenaId
   , siSource ∷ !Word64
+  , siPalette ∷ !Palette
   }
   deriving stock (Eq, Show)
 

@@ -75,10 +75,10 @@ import qualified Data.Set as Set
 import Data.Word (Word8)
 import Hetoimasia.Terrain.Cell (Column (..))
 import Hetoimasia.Terrain.Changes (Replacement (..))
-import Hetoimasia.Terrain.Internal.Discovery.Records (RunValue (..))
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord (..), axisFromInteger, axisMaxValue, axisMinValue, axisValue, columnSize, regionLevels)
 import Hetoimasia.Terrain.Internal.Connectivity.Index (Connectivity (..), Node (..), cutIndex, latticeSize)
 import Hetoimasia.Terrain.Internal.Discovery.Core (CellKnowledge (..), Env, SolidKnowledge (..), VoidKnowledge (..), envConnectivity)
+import Hetoimasia.Terrain.Internal.Discovery.Records (RunBody (..), RunValue (..), plainRun)
 
 -- ---------------------------------------------------------------------------
 -- What a plan reads
@@ -160,13 +160,13 @@ data Signature
 -- columns beside it hold over 'regionReadLevels' (a column absent from the map holds none). The runs
 -- must be those of the committed version the answers will be evaluated against.
 planRegionKnowledge ∷ Env → RegionCoord → Map Column [(Int64, Int64, Replacement)] → KnowledgePlan
-planRegionKnowledge env region runs = planRegionKnowledgeOf env region False (Map.map (map (\(lo, hi, tag) → (lo, hi, RunTag tag))) runs)
+planRegionKnowledge env region = planRegionKnowledgeOf env region . fmap (map (\(lo, hi, tag) → (lo, hi, plainRun tag)))
 
--- | 'planRegionKnowledge' over runs of any kind (an exact run holds a cell of its own at every level, as a mask run does) and, when
--- @live@ is set (the retained value holds a replacement), cell by cell: a replacement's pieces are not runs, and the answer of a
--- cell can differ from its neighbour's inside one lattice box wherever a piece ends.
-planRegionKnowledgeOf ∷ Env → RegionCoord → Bool → Map Column [(Int64, Int64, RunValue)] → KnowledgePlan
-planRegionKnowledgeOf env region live runs = KnowledgePlan region classOf (map plan representatives)
+-- | 'planRegionKnowledge' over runs of every kind: air, a mask, an exact cell, or a level that reads
+-- its source cell and names its void. Inside any run but air each level has its own void, so its
+-- levels are evaluated one by one.
+planRegionKnowledgeOf ∷ Env → RegionCoord → Map Column [(Int64, Int64, RunValue)] → KnowledgePlan
+planRegionKnowledgeOf env region runs = KnowledgePlan region classOf (map plan representatives)
   where
     conn = envConnectivity env
     (nx, ny, _) = latticeSize conn
@@ -189,9 +189,7 @@ planRegionKnowledgeOf env region live runs = KnowledgePlan region classOf (map p
     boxesOf x y = [(xi a, yj b) | (a, b) ← fiveOf x y]
     runsOf (x, y) = maybe [] (\column → Map.findWithDefault [] column runs) (columnAt x y)
     meeting (lo, hi, _) = hi > readLo && lo < readHi
-    -- a history that holds a replacement can differ from cell to cell wherever one of its pieces is, and the pieces are not runs:
-    -- until a store holds them its regions are evaluated cell by cell
-    special x y = live || any (any meeting . runsOf) (fiveOf x y)
+    special x y = any (any meeting . runsOf) (fiveOf x y)
     signature (cx, cy) =
       let x = x0 + cx
           y = y0 + cy
@@ -217,10 +215,10 @@ planRegionKnowledgeOf env region live runs = KnowledgePlan region classOf (map p
         breaks = dedup (sort ([z0, z1] <> cuts <> runEnds))
         boxes = boxesOf x y
         -- A piece lies inside or outside each run, whose ends are breaks. Equal masks of
-        -- adjacent levels share a run and keep separate voids, so inside a mask run, in
-        -- this column or beside it, the answer can differ from level to level.
+        -- adjacent levels share a run and keep separate voids, as do the levels of an exact run, so
+        -- inside any run but air, in this column or beside it, the answer can differ from level to level.
         inMask a b = case sig of
-          Own {} → live || or [True | col ← fiveOf x y, (lo, hi, v) ← runsOf col, isCellRun v, toInteger lo <= a, b <= toInteger hi]
+          Own {} → or [True | col ← fiveOf x y, (lo, hi, RunValue body _) ← runsOf col, body /= BodyAir, toInteger lo <= a, b <= toInteger hi]
           Shared {} → False
         piece (a, b) =
           let levelParam = case zk a of
@@ -375,11 +373,6 @@ regionKnowledgeAt rk (TileCoord x y z) = do
 
 -- ---------------------------------------------------------------------------
 -- Helpers
-
--- | Whether a run holds cells of its own, each with a void of its own: a mask or an exact cell, not air.
-isCellRun ∷ RunValue → Bool
-isCellRun (RunTag ReplaceAir) = False
-isCellRun _ = True
 
 -- | A cell's knowledge as a number, to tell classes apart.
 knowledgeKey ∷ CellKnowledge → (Int, Int)

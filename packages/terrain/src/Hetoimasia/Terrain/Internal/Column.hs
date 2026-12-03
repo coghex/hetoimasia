@@ -20,6 +20,7 @@ module Hetoimasia.Terrain.Internal.Column
   , cellIn
   , runsIn
   , highestIn
+  , highestBetween
   ) where
 
 import Data.Int (Int64)
@@ -33,7 +34,7 @@ import Hetoimasia.Terrain.Internal.Source
 data ColumnView = ColumnView
   { viewBase ∷ !(IntervalMap Cell)
   , viewPatches ∷ !(IntervalMap Cell)
-  , viewReplaced ∷ !(IntervalMap Retained)
+  , viewReplaced ∷ !(IntervalMap ChangeRun)
   }
 
 -- | The view of one column; building it reads only that column's records.
@@ -103,10 +104,14 @@ runsIn view lo hi = coalesce (go lo)
 -- | The highest level holding a solid cell, searched downward one run at a
 -- time from the top of the supported range, and 'Nothing' for an empty column.
 highestIn ∷ ColumnView → Maybe (Int64, Cell)
-highestIn view = go topExclusive
+highestIn view = highestBetween view bottomLevel topExclusive
+
+-- | The highest level of @[bottom, ceiling)@ holding a solid cell, searched downward one run at a time from the ceiling.
+highestBetween ∷ ColumnView → Int64 → Int64 → Maybe (Int64, Cell)
+highestBetween view bottom = go
   where
     go top
-      | top <= bottomLevel = Nothing
+      | top <= bottom = Nothing
       | otherwise =
           let z = top - 1
               (lo, _, cell) = step view z
