@@ -69,7 +69,6 @@ import Hetoimasia.Terrain.Coordinate (TileCoord (..), axisValue)
 import Hetoimasia.Terrain.Geometry (FaceKind (..))
 import Hetoimasia.Terrain.Internal.Cell (bottomLevel, topExclusive)
 import Hetoimasia.Terrain.Internal.Changes (retainFinal)
-import Hetoimasia.Terrain.Internal.Column (columnView, runsIn)
 import Hetoimasia.Terrain.Internal.Connectivity.Index (Axis (..), componentMemberFrom)
 import Hetoimasia.Terrain.Internal.Coordinate (AxisCoord (..))
 import Hetoimasia.Terrain.Internal.Discovery.Core hiding (Step (..))
@@ -940,10 +939,10 @@ runs env hdr position open = stretchFrom position >>= \case
     mergeable _ _ = False
 
 -- | Where a stretch of a run that starts at a level ends. Inside the domain, at the end of its
--- grid box. Outside it the cuts other columns make do not matter, so that the work does not grow
--- with them: only where the domain starts again in this column, where this column's own source
--- content changes, and, for a run whose levels are named one by one, at a level a forest record or a
--- dissolved root names. A column that holds a run is one box wide, so its domain boxes are
+-- grid box. Outside it the run is written as stored, so a stretch ends only where the domain
+-- starts again in this column or at a level one of its own name records names, a forest link or a
+-- dissolved root: neither source content nor another column's cuts ever end one, so the work is
+-- counted in name records. A column that holds a run is one box wide, so its domain boxes are
 -- recorded under it.
 stretchEnd ∷ Env → Column → Int64 → Int64 → U Int64
 stretchEnd env column@(Column x y) low hi = do
@@ -960,11 +959,8 @@ stretchEnd env column@(Column x y) low hi = do
       let own node = case node of
             CellNode other z | other == column → Just z
             _ → Nothing
-          cuts' =
+          names =
             [ boxAt
-            , case runsIn (columnView (envSource env) emptyChanges column) low hi of
-                (_, end, _) : _ → Just end
-                [] → Nothing
             , case linked of
                 Just (KeyLink node, _) → own node
                 _ → Nothing
@@ -972,12 +968,14 @@ stretchEnd env column@(Column x y) low hi = do
                 Just (WorkDissolved node, _) → own node
                 _ → Nothing
             ]
-      pure (minimum (hi : [z | Just z ← cuts', z > low]))
+      pure (minimum (hi : [z | Just z ← names, z > low]))
 
 -- | What a stretch holds once the closure is published, or nothing when it holds no run: THE one
 -- rule for a run's membership. A changed cell takes the retention rule's body under its final
--- class. A domain cell a run covers keeps its body under its class, and a run that only named a
--- source void goes, since an area names it. Every other stretch is written as it was.
+-- class. A domain cell a run covers keeps its body under its class, and no name where it names no
+-- void; a run that only named a source void goes, since an area names it. Outside the domain a run
+-- is written as stored, and a class that is replaced and still named there, by what the run writes
+-- or by what a void there is held under, was not one space: the closure is refused.
 stretchValue ∷ Env → Header → TileCoord → Maybe (Int64, Int64, RunValue) → U (Maybe Piece)
 stretchValue env hdr tile@(TileCoord x y _) held = do
   labelled ← boxHolding env tile >>= member
@@ -991,23 +989,28 @@ stretchValue env hdr tile@(TileCoord x y _) held = do
             Just (Just anchor) | hasVoid (replaceFinal entry) → Just <$> className hdr anchor
             _ → pure Nothing
           pure (Just (named body node))
-    (Nothing, Just (runLow, _, run@(RunValue body _))) → do
-      now ← heldAt tile
-      -- a run names a void only at a level it covers and where that level has one
-      let naming = isJust (nowRun now) && hasVoid (nowCell now)
-      case labelled of
-        Just (Just anchor)
-          | naming →
-              if body == BodySource
-                then pure Nothing
-                else Just . named body . Just <$> className hdr anchor
-        _
-          | naming || body == BodyAir → do
-              retiresNothing env tile
-              pure (Just (runPiece (Column x y) runLow run))
-          -- no name is kept where it names nothing; a run that only named goes
-          | body == BodySource → retiresNothing env tile >> pure Nothing
-          | otherwise → retiresNothing env tile >> pure (Just (PieceRun (RunValue body Nothing)))
+    (Nothing, Just (runLow, _, run@(RunValue body origin))) → case labelled of
+      Nothing → do
+        forM_ origin $ \name → do
+          goes ← replaced name
+          when goes (lift (corrupt (RetiredNode name)))
+        retiresNothing env tile
+        pure (Just (runPiece (Column x y) runLow run))
+      Just anchored → do
+        now ← heldAt tile
+        -- a run names a void only at a level it covers and where that level has one
+        let naming = isJust (nowRun now) && hasVoid (nowCell now)
+        case anchored of
+          Just anchor
+            | naming →
+                if body == BodySource
+                  then pure Nothing
+                  else Just . named body . Just <$> className hdr anchor
+          _
+            | naming || body == BodyAir → pure (Just (runPiece (Column x y) runLow run))
+            -- no name is kept where it names nothing; a run that only named goes
+            | body == BodySource → pure Nothing
+            | otherwise → pure (Just (PieceRun (RunValue body Nothing)))
     (Nothing, Nothing) → pure Nothing
   where
     named BodyAir (Just node) = PieceAir node

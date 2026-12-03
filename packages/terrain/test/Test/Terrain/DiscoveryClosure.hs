@@ -1266,6 +1266,35 @@ spec = describe "DiscoveryClosure" $ do
       added 8 `shouldSatisfy` (> 0)
       added 32 `shouldSatisfy` (< 8 * added 8)
 
+  describe "a run rewrite across a source of many layers" $
+    it "does no more work the more layers its runs cross" $ do
+      -- thirty-two levels above the tunnel in n layers of two materials by turns
+      let layered n material =
+            let thickness = 32 `div` n
+                band i = LayerSpec (Just (100 + thickness * i)) (Just (100 + thickness * (i + 1))) (material i) 0
+             in worldOf $
+                  Scene
+                    "layers"
+                    ( SourceSpec
+                        ["stone", "slab"]
+                        (LayerSpec Nothing (Just 100) "stone" 0 : map band [0 .. n - 1] <> [LayerSpec (Just 132) Nothing "stone" 0])
+                        (caveRow 2 2 1 7)
+                    )
+                    (Window (0, 12) (0, 8) (0, 5))
+                    Nothing
+          alternating i = if even i then "slab" else "stone"
+          records =
+            [ (KeyRun (mustColumn 9 6) 100, RecMaskRun 132 (mask 7))
+            , (KeyRun (mustColumn 10 6) 100, RecRun 132)
+            , (KeyRun (mustColumn 11 6) 100, RecRun 132)
+            ]
+          runsHeld = either (error . show) id (retainedFromRecords (forgedHeader False records) {hReplaced = True} records)
+          steps w ret = snd (resumed w ret [((4, 2, 2), rock)] small)
+          added w = steps w runsHeld - steps w fresh
+      forM_ [alternating, const "stone"] $ \material → do
+        added (layered 8 material) `shouldSatisfy` (> 0)
+        added (layered 32 material) `shouldSatisfy` (< 2 * added (layered 8 material))
+
   describe "identities that no void holds" $ do
     it "are refused for a source component a closure divided and for a class later fills consume" $ do
       let w = tunnel
