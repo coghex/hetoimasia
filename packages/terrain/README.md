@@ -861,10 +861,12 @@ of the old one. A closure names each class it rebuilds `RebuiltNode`: its conten
 revision, the lowest tile of the class in (z, y, x) order and whether the class
 was known. It writes that class's root record, and a later closure that replaces
 the class deletes it. In a history that holds a closure `queryNodeClass` answers a
-name only while some void it holds belongs to the name's class, and refuses it
-otherwise (`RetiredNode`): it then answers only against a version that held it. It
-looks for such a void in every run, area and source component the records name, so
-the read limit bounds it. A tile no run covers has the void of the area that holds it, and of its source
+name only while some void belongs to the name's class, and refuses it otherwise
+(`RetiredNode`): it then answers only against a version that held it. Each name of
+the class is looked for exactly where its key can hold a void: a `CellNode` or
+`BornNode` at its tile, a `RunNode` in its column's runs, a `SrcNode` in its
+component's cells and a closure's name in the areas and runs that hold it. A tile
+no run covers has the void of the area that holds it, and of its source
 component when none does. A cell's node is named by the level no edit changes, so equal
 adjacent masks share a storage run and keep separate voids, and a split or
 coalescing of the run never renames one. A cell has at most one void. A node with
@@ -1020,20 +1022,30 @@ off from the sky. `beginClosure env header provider allowance entries` puts a
 request to that entry. Every other answer is returned as it is
 (`ClosureDecided`), with no private record; `MaySeal` starts a preparation.
 `stepClosure env header provider private allowance` then does as much as the
-allowance affords, until every write of the candidate has been handed over.
-Each batch names its preparation (the pinned base and request) and its place among
-the writes. `closureCandidate end batches` makes the candidate only of every batch,
-in order, and answers `Nothing` for one left out, repeated, reordered or of another
-preparation. `closureBatchWrites` reads a batch for a caller that keeps the writes
-itself, and `stageClosure` runs the whole preparation over records in memory.
+allowance affords, until the candidate is complete in the private records.
+`closureCandidate header private` reads it from there, with nothing but those
+records and the pinned header, so a preparation interrupted at any point continues
+or is read from them. It reads every record of the candidate, as applying one does,
+and is no step's charge; a store publishes by switching to what it holds.
+`stageClosure` runs the whole preparation over records in memory.
+
+| `closureCandidate` answers | When |
+| --- | --- |
+| the candidate | the preparation is finished and every record it counts is there |
+| `ClosureNotFinished` | units are left, or there is no preparation |
+| `ClosureStale` | the header is not the pinned one |
+| `ClosureIncomplete` | an output or a gaining class the control record counts is missing |
+| `ClosureUnsupplied` | a private record was not supplied |
 
 | Step result | Meaning |
 | --- | --- |
-| `ClosureAdvanced batch privateWrites` | keep the batch (none until publication), apply the private writes and step again |
-| `ClosureFinished end` | every write is handed over: `closureCandidate end batches` |
-| `ClosureSuspended missing batch privateWrites` | a terrain or private record was not supplied; keep and apply as above, and step again once it is |
+| `ClosureAdvanced privateWrites` | apply the writes and step again |
+| `ClosureFinished` | read the candidate with `closureCandidate` |
+| `ClosureSuspended missing privateWrites` | a terrain or private record was not supplied; apply the writes and step again once it is |
 | `ClosureOutdated` | the header is not the pinned authority; discard the preparation |
 | `CapacityBlocked` | the first unit does not fit the allowance (the resource, the figure its rejected charge would reach, the figure available), or the private records or the candidate do not fit the retained limit |
+
+The candidate's report names the classes that gained known void.
 
 **What is rebuilt.** The changed cells, the neighbours their final cells connect
 to, and every old void any of these belongs to, followed through edited and
@@ -1070,10 +1082,11 @@ pinned base and those records. No query, plan, operation or replay of the base
 reads them, and the header's bytes leave them out; dropping them discards the
 preparation and leaves the base, its revisions and obligations as they were. A
 step is a sequence of units, each atomic: one record, one changed cell, one face
-of one box, one box of an area, one stretch of a run, one obligation, one link or
-one write handed over. An allowance bounds a step's reads, writes, written bytes
-and scratch, private records and handed-over writes included; nothing is read or
-written that was not charged first. The private records and the candidate are not
+of one box, one box of an area, one stretch of a run, one obligation or one link.
+An allowance bounds a step's reads, writes of private records, written bytes and
+scratch; nothing is read or written that was not charged first, and a step's trace
+holds every terrain lookup, those of a unit that did not fit included. The private
+records and the candidate are not
 bounded by one allowance; beside the base they are bounded by the retained limit.
 
 **Cost.** For `S` records and lattice boxes and `B` grid boxes of the domain, the
@@ -1154,7 +1167,9 @@ a known one across which its void does not continue into its own class, each as
 wide as one grid box, with the layer of tiles that touches it, so what lies across
 is the same over all of it. A page resumes at one face of a grid box of one box of
 the compiled component, sought in the member index, charges each face as it makes
-it and ends before a face that would overflow a resource. The other two walk every grid box of
+it and ends before a face that would overflow a resource. A cursor is opaque, and
+one that is no position of the component asked about is refused (`BadCursor`); a
+key that names no component is `UnknownComponent`. The other two walk every grid box of
 the component, so the read limit bounds them.
 `queryCellClass` gives the class of the void one tile holds.
 
