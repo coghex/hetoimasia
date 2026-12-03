@@ -13,7 +13,12 @@
 -- 'KeyLink' node           -> 'RecRoot' root     a union-find root: size and knowledge
 --                          -> 'RecChild' parent  a member pointing toward its root
 -- 'KeyTodo' sequence       -> 'RecTodo' todo     one removal's unfinished connections
+-- 'KeyArea' lower          -> 'RecArea' upper n  a box of source cells a closure gave a class
 -- @
+--
+-- A history holds areas only once a closure has rebuilt it ('hRebuilt'). A tile that no run covers
+-- has the void of the area that holds it, and of its source component when none does; a tile a run
+-- covers has the void the run names, so an ordinary edit overrides an area by writing its run.
 --
 -- A run holds one 'RunBody' and, when its void is not the one its key implies,
 -- the 'Node' that void keeps ('RunValue'). A void survives a replacement under the node it
@@ -27,6 +32,9 @@
 -- State, ownership and lifetime: none. Pure, immutable values.
 module Hetoimasia.Terrain.Internal.Discovery.Records
   ( Node (..)
+  , instanceAt
+  , rebuiltName
+  , Area (..)
   , RunBody (..)
   , RunValue (..)
   , plainRun
@@ -52,10 +60,11 @@ module Hetoimasia.Terrain.Internal.Discovery.Records
   , entryOverheadBytes
   ) where
 
+import Data.Bits ((.&.))
 import Data.Int (Int64)
 import Data.Word (Word64, Word8)
 import Hetoimasia.Terrain.Changes (ChangeRun (..), Replacement (..))
-import Hetoimasia.Terrain.Coordinate (TileCoord)
+import Hetoimasia.Terrain.Coordinate (TileCoord (..))
 import Hetoimasia.Terrain.Internal.Cell (Cell, Column)
 import Hetoimasia.Terrain.Internal.Connectivity.Index (ComponentKey)
 import Hetoimasia.Terrain.Internal.Shape (CornerMask)
@@ -73,12 +82,43 @@ import Hetoimasia.Terrain.Residency (ArenaId, Revision)
 -- named by its birth ('BornNode'): the content revision of the edit that opened it and its
 -- cell. Content revisions never wrap, so no two voids share a birth, and a void opened again
 -- at a position a replacement once filled never reads the forest record of the old void.
+--
+-- A closure names every class it rebuilds 'RebuiltNode': the content revision of the closure, the
+-- lowest tile of the class in @(z, y, x)@ order, the axes (bit 0 X, 1 Y, 2 Z) along which each
+-- coordinate is a class of its own, and whether the class was known when it was built. With axes it
+-- is a family that only a run or an area holds; 'instanceAt' gives the member a tile has, whose
+-- axes are zero, which is what the forest holds. A member with no record is a root with the
+-- family's knowledge.
 data Node
   = SrcNode !ComponentKey
   | RunNode !Column !Int64
   | CellNode !Column !Int64
   | BornNode !Revision !TileCoord
+  | RebuiltNode !Revision !TileCoord !Word8 !Bool
   deriving stock (Eq, Ord, Show)
+
+-- | The node a tile has under a name a run or an area holds: a family's member at the tile, and
+-- any other node itself.
+instanceAt ∷ TileCoord → Node → Node
+instanceAt (TileCoord x y z) (RebuiltNode rev (TileCoord bx by bz) axes known)
+  | axes /= 0 = RebuiltNode rev (TileCoord (pick 1 x bx) (pick 2 y by) (pick 4 z bz)) 0 known
+  where
+    pick bit own base = if axes .&. bit /= 0 then own else base
+instanceAt _ node = node
+
+-- | Whether a node is a name a closure gave: a run under such a name may cover any number of levels.
+rebuiltName ∷ Node → Bool
+rebuiltName RebuiltNode {} = True
+rebuiltName _ = False
+
+-- | A box of source cells a closure gave a class: its lowest tile, one past its highest on each
+-- axis (x, y, z) and the name of the class.
+data Area = Area
+  { areaLower ∷ !TileCoord
+  , areaUpper ∷ !(Int64, Int64, Int64)
+  , areaNode ∷ !Node
+  }
+  deriving stock (Eq, Show)
 
 -- | What a run does to the levels it covers. 'BodyAir' makes them air and 'BodyMask' limits each
 -- to a corner mask of its own source material (see "Hetoimasia.Terrain.Changes"). 'BodyExact'
@@ -132,6 +172,7 @@ data RecordKey
   = KeyRun !Column !Int64
   | KeyLink !Node
   | KeyTodo !Word64
+  | KeyArea !TileCoord
   deriving stock (Eq, Ord, Show)
 
 -- | A union-find root: the members it holds and whether the class is known.
@@ -145,7 +186,8 @@ data Root = Root
 -- 'edgeCount' connection slots are finished. Slot 0, the cell's own old void,
 -- is joined by the removal itself (the new full-air cell contains it), so a
 -- stored obligation starts at 1 (unseen), a number between 1 and 6 is pending
--- and a finished obligation is deleted (expanded).
+-- and a finished obligation is deleted (expanded). One a closure rebuilt over keeps its sequence,
+-- with 0, until the head passes it: it is finished, and 'hConsumed' counts it.
 data Todo = Todo
   { todoTile ∷ !TileCoord
   , todoDone ∷ !Word8
@@ -168,6 +210,8 @@ data Record
   | RecRoot !Root
   | RecChild !Node
   | RecTodo !Todo
+  | -- | The upper end and the name of an 'Area'.
+    RecArea !(Int64, Int64, Int64) !Node
   deriving stock (Eq, Show)
 
 -- | The authority every candidate is bound to: the arena incarnation and the
@@ -183,22 +227,26 @@ data Authority = Authority
 
 -- | The always-resident control state: the authority, the oldest unfinished
 -- obligation, the next sequence to allocate and the accounted retained bytes.
--- Obligations are finished strictly in sequence, so every sequence in
+-- The head moves strictly in sequence, so every sequence in
 -- @[head, tail)@ holds exactly one 'RecTodo'. 'hReplaced' is set by the first replacement
 -- and never cleared: from then on a void with no old void to keep is named by its birth
--- ('BornNode'), because a void can die and a position can be opened again.
+-- ('BornNode'), because a void can die and a position can be opened again. 'hRebuilt' is set by
+-- the first closure and never cleared: only then is an 'Area' looked for. 'hConsumed' counts the
+-- sequences in the window that a closure finished.
 data Header = Header
   { hAuthority ∷ !Authority
   , hHead ∷ !Word64
   , hTail ∷ !Word64
   , hBytes ∷ !Int
   , hReplaced ∷ !Bool
+  , hRebuilt ∷ !Bool
+  , hConsumed ∷ !Word64
   }
   deriving stock (Eq, Show)
 
 -- | The unfinished obligations.
 pendingObligations ∷ Header → Word64
-pendingObligations h = hTail h - hHead h
+pendingObligations h = hTail h - hHead h - hConsumed h
 
 -- | The answer to a record request: the record, a confirmed absence, or a
 -- record the provider has not supplied. A missing record is never read as
@@ -212,9 +260,16 @@ data Fetch a
 -- | The bounded window through which an operation reads retained records.
 -- 'fetchFloorRun' answers the run of a column with the greatest lower end at or
 -- below a level (a floor lookup): its two ends and the 'RunValue' it holds.
+-- 'fetchArea' answers the area that holds a tile (a point lookup, one read), and 'fetchNext' the
+-- record with the least key above a key, or the least of all. 'providerRebuilt' says whether the
+-- history holds a closure: an operation given a header takes it from that header, so only a query
+-- depends on it. A history with none is never asked for an area.
 data Provider = Provider
   { fetchRecord ∷ RecordKey → Fetch Record
   , fetchFloorRun ∷ Column → Int64 → Fetch (Int64, Int64, RunValue)
+  , fetchArea ∷ TileCoord → Fetch Area
+  , fetchNext ∷ Maybe RecordKey → Fetch (RecordKey, Record)
+  , providerRebuilt ∷ !Bool
   }
 
 -- | The record of a run: 'RecRun' or 'RecMaskRun' when the run is air or a mask that names no node,
@@ -239,6 +294,7 @@ nodeKeyBytes (SrcNode _) = 96
 nodeKeyBytes (RunNode _ _) = 40
 nodeKeyBytes (CellNode _ _) = 40
 nodeKeyBytes (BornNode _ _) = 48
+nodeKeyBytes RebuiltNode {} = 56
 
 -- | The container overhead of one retained entry.
 entryOverheadBytes ∷ Int
@@ -249,6 +305,7 @@ keyBytes ∷ RecordKey → Int
 keyBytes (KeyRun _ _) = 32
 keyBytes (KeyLink node) = 8 + nodeKeyBytes node
 keyBytes (KeyTodo _) = 16
+keyBytes (KeyArea _) = 32
 
 -- | The accounted bytes of a record's value.
 recordBytes ∷ Record → Int
@@ -261,6 +318,7 @@ recordBytes (RecRunWith _ (RunValue body origin)) = 16 + bodyBytes body + maybe 
 recordBytes (RecRoot _) = 16
 recordBytes (RecChild node) = 8 + nodeKeyBytes node
 recordBytes (RecTodo _) = 40
+recordBytes (RecArea _ node) = 24 + nodeKeyBytes node
 
 -- | The accounted bytes of one entry: key, value and container overhead. At most
 -- 'Hetoimasia.Terrain.Internal.Discovery.Limits.maxRecordBytes'.

@@ -14,10 +14,10 @@
 --   to a corner mask and the exact cells a replacement places. A removal and a
 --   narrowing only enlarge empty space (clearing corner bits never raises a
 --   surface), so a source component stays a connected subset of the larger space
---   after them. A replacement can add solid, and 'stageReplacement' accepts it only
---   when a local detour test shows the space it touches stays connected;
---   otherwise it answers 'MaySeal'. Sealing a space, and the rebuild of a
---   divided one, are outside this contract.
+--   after them. A replacement can add solid. 'stageReplacement' accepts it only
+--   when a local detour test shows the space it touches stays connected, and
+--   otherwise answers 'MaySeal'; the separate entry of a closure ('beginClosure')
+--   then works the space out again from the terrain.
 --
 -- * /Residency/ ("Hetoimasia.Terrain.Residency", "Hetoimasia.Terrain.Resident")
 --   is which detail is materialized. Loading, eviction, camera motion and cutaway
@@ -87,6 +87,26 @@
 -- /Cost./ At most three run records and one obligation are written for each changed cell, and nothing
 -- is joined: the faces of a changed cell are inspected later, against the cells then current, and an
 -- obligation whose cell has since been restored or filled simply finishes.
+--
+-- = Closures
+--
+-- 'beginClosure' answers exactly as 'stageReplacement' does for every request that entry does not
+-- answer 'MaySeal', and writes no private record. For a 'MaySeal' request it starts a preparation
+-- that 'stepClosure' continues, one allowance at a time, until one candidate is complete
+-- ("Hetoimasia.Terrain.Internal.Discovery.Closure"); 'stageClosure' runs it whole. Between steps
+-- everything is in private records served by key ('WorkProvider'), which no query, plan, operation
+-- or replay of the base reads. A dropped preparation leaves the base as it was.
+--
+-- The candidate rebuilds the changed cells and every old void they or the neighbours they connect
+-- to belong to. Its classes are the connected voids of the final terrain there; each is new, known
+-- exactly when it reaches the sky or shares positive volume with old known void, so discovery is
+-- complete there at publication. Obligations of rebuilt cells are finished; others are kept.
+-- Knowledge advances once when a known class holds void that was not known.
+--
+-- A history that holds a closure ('hRebuilt') resolves a tile no run covers through the area that
+-- holds it ('fetchArea') before its source component. Removal, narrowing, certified replacement
+-- and discovery keep their figures there: each void they name costs at most that one lookup and a
+-- chain of at most 63 links and its root, within the 'maxLinkChain' + 1 reads already counted.
 --
 -- = Removal and its obligation
 --
@@ -260,6 +280,8 @@ module Hetoimasia.Terrain.Discovery
 
     -- * Records
   , Node (..)
+  , instanceAt
+  , Area (..)
   , RunBody (..)
   , RunValue (..)
   , plainRun
@@ -316,6 +338,26 @@ module Hetoimasia.Terrain.Discovery
   , stepDiscoveryTraced
   , ReadSet (..)
 
+    -- * Closures
+  , ClosureOutcome (..)
+  , ClosureStep (..)
+  , ClosureMissing (..)
+  , beginClosure
+  , beginClosureTraced
+  , stepClosure
+  , stepClosureTraced
+  , stageClosure
+  , WorkKey (..)
+  , WorkRecord
+  , WorkFetch (..)
+  , WorkProvider (..)
+  , WorkWrite
+  , Backing
+  , emptyBacking
+  , applyWork
+  , backingProvider
+  , workBytes
+
     -- * Retained state
   , Retained
   , newRetained
@@ -340,9 +382,11 @@ module Hetoimasia.Terrain.Discovery
   , queryRemoved
   , queryResolvedCell
   , queryComponentKnown
+  , queryComponentParts
   , BoundaryPage (..)
   , queryKnownBoundary
   , queryNodeClass
+  , queryCellClass
   , ObligationState (..)
   , queryObligation
 
@@ -353,6 +397,7 @@ module Hetoimasia.Terrain.Discovery
   , KnowledgePlan
   , planRegionKnowledge
   , planRegionKnowledgeOf
+  , planRegionKnowledgeCells
   , planRegion
   , planTiles
   , planClasses
@@ -369,7 +414,45 @@ module Hetoimasia.Terrain.Discovery
   , regionKnowledgeUniform
   ) where
 
-import Hetoimasia.Terrain.Internal.Discovery.Core
+import Hetoimasia.Terrain.Internal.Discovery.Closure
+import Hetoimasia.Terrain.Internal.Discovery.Core hiding
+  ( CellNow (..)
+  , Caps (..)
+  , Charge (..)
+  , Env (..)
+  , Failure (..)
+  , M (..)
+  , S (..)
+  , Stop (..)
+  , askEnv
+  , bump
+  , capsOf
+  , cellNow
+  , cellOpenings
+  , cellUnder
+  , corrupt
+  , emptyS
+  , findRoot
+  , floorRun
+  , getRec
+  , nextRecord
+  , noReads
+  , nodeOf
+  , openingsOf
+  , pieceRun
+  , privateAbove
+  , privateAtMost
+  , privateGet
+  , privatePut
+  , readSetOf
+  , retainedBody
+  , runM
+  , runPiece
+  , spend
+  , stopWith
+  )
+import Hetoimasia.Terrain.Internal.Discovery.Core (Env)
+import Hetoimasia.Terrain.Internal.Discovery.Work
 import Hetoimasia.Terrain.Internal.Discovery.Limits
 import Hetoimasia.Terrain.Internal.Discovery.Records
 import Hetoimasia.Terrain.Internal.Discovery.Region

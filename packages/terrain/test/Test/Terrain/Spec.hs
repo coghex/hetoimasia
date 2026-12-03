@@ -9,6 +9,7 @@ import qualified Test.Terrain.Corner as Corner
 import qualified Test.Terrain.CornerAdmission as CornerAdmission
 import qualified Test.Terrain.Discovery as Discovery
 import qualified Test.Terrain.DiscoveryNarrowing as DiscoveryNarrowing
+import qualified Test.Terrain.DiscoveryClosure as DiscoveryClosure
 import qualified Test.Terrain.DiscoveryReplacement as DiscoveryReplacement
 import qualified Test.Terrain.DiscoveryRegion as DiscoveryRegion
 import qualified Test.Terrain.Geometry as Geometry
@@ -48,6 +49,7 @@ spec = describe "Terrain" $ do
   DiscoveryRegion.spec
   DiscoveryNarrowing.spec
   DiscoveryReplacement.spec
+  DiscoveryClosure.spec
   Resident.spec
   Residency.spec
   ResidencyCycle.spec

@@ -47,6 +47,7 @@ module Hetoimasia.Terrain.Internal.Discovery.Region
   , KnowledgePlan
   , planRegionKnowledge
   , planRegionKnowledgeOf
+  , planRegionKnowledgeCells
   , planRegion
   , planTiles
   , planClasses
@@ -225,6 +226,16 @@ planRegionKnowledgeOf env region runs = KnowledgePlan region classOf (map plan r
                 Just k → any (\(mi, mj) → maybe False (\(i, j) → testBit (axesAt i j k) 2) ((,) <$> mi <*> mj)) boxes
                 Nothing → False
            in (if levelParam || inMask a b then PerLevel else Span) (fromInteger a) (fromInteger b)
+
+-- | The plan for a region of a history that holds a closure: every level of every column is
+-- evaluated, since the lattice alone no longer says where two cells' answers agree.
+-- 'planRegionKnowledge' and 'planRegionKnowledgeOf' are for a history that holds none.
+planRegionKnowledgeCells ∷ RegionCoord → KnowledgePlan
+planRegionKnowledgeCells region =
+  KnowledgePlan region [0 .. fromInteger (side * side) - 1] (map plan [(x0 + cx, y0 + cy) | cy ← [0 .. side - 1], cx ← [0 .. side - 1]])
+  where
+    (x0, y0, z0) = regionOrigin region
+    plan column = ClassPlan column [PerLevel (fromInteger z0) (fromInteger (z0 + levels))]
 
 -- | The region the plan is for.
 planRegion ∷ KnowledgePlan → RegionCoord
