@@ -1495,7 +1495,9 @@ larger figure than reserved, or arithmetic that does not fit 64 bits, is a contr
 failure, never silent growth or a retroactive busy. A removal's commit reports the
 growth of the rebuilt segment the same way (`RemovalCommitted`'s last argument,
 at most the 66 reserved for each cell; `ReplacementCommitted` reports it for each region of its cells); the removal's growth is funded like a job's and the commit
-is refused (`EditNotFunded`) while it still waits for a victim's release.
+is refused (`EditNotFunded`) while it still waits for a victim's release. A commit never
+lowers a region's charge, so the runtime reports only what an edited region occupies
+beyond it: what one edit shrinks is room a later one fills.
 
 ### Admission
 
