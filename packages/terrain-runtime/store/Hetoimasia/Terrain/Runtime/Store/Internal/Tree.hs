@@ -128,6 +128,8 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Tree
   , editReplaced
   , editWindow
   , editFreshBytes
+  , editParsed
+  , setAside
   , overlayNodeBytes
   , windowPayloadBytes
   , packParsedNode
@@ -730,7 +732,7 @@ data Node = Node
   }
   deriving stock (Eq, Show)
 
--- | The committed nodes a plan keeps parsed: the last 8 (per tree edit).
+-- | The nodes a plan keeps parsed: the last 8 it read or wrote, committed and new together.
 hotNodes ∷ Int
 hotNodes = 8
 
@@ -740,10 +742,11 @@ hotNodes = 8
 hotNodeBytes ∷ Int
 hotNodeBytes = 32768
 
--- | The most parsed nodes a plan or a lookup holds, in bytes. A plan has two edits of 'hotNodes' and the node being read. A lookup has one edit
--- of them, with at most one node of each level above its leaf ('maxLevel') that its descent has not finished with.
+-- | The most parsed nodes a plan or a lookup holds, in bytes: the 'hotNodes' of its one edit at work (the other is 'setAside'), a node of each
+-- level above the leaf that its descent has not finished with, and the two siblings a write joins. What it makes of nodes it holds shares their
+-- entries.
 parsedNodesBytes ∷ Int
-parsedNodesBytes = (2 * hotNodes + 1) * hotNodeBytes
+parsedNodesBytes = (hotNodes + maxLevel + 2) * hotNodeBytes
 
 -- | A new page held packed: its entries as one byte string.
 data Stored = Stored !TreeId !Int !Bool !Int !ByteString
@@ -767,11 +770,9 @@ unpackNode (Stored t l leaf n pl) = case unpackBody leaf n pl of
 data Edit = Edit
   { eWin ∷ !Window
   , eFresh ∷ !(IntMap Stored)
+  -- ^ The new pages that are not in 'eHot', packed. Every new page is accounted at its packed size in 'eSizes'.
   , eFreshBytes ∷ !Int
   , eSizes ∷ !(IntMap Int)
-  , eFreshHot ∷ [(Int, Node)]
-  -- ^ The last few new pages written, kept parsed (at most 'hotNodes'); an older one is
-  -- packed into 'eFresh'. Every new page is accounted at its packed size in 'eSizes'.
   , eBudget ∷ !Int
   , eNext ∷ !Int
   , eReplaced ∷ !(Set PageNo)
@@ -782,10 +783,9 @@ data Edit = Edit
   -- ^ The nodes the deletions of this plan split: the counter of the suite, read by nothing else.
   , eMemoCap ∷ !Int
   -- ^ The accounted bytes of memos ('FactEdge') the plan may hold, those its window carries and those it makes ('maxMemoBytes' in production).
-  , eHot ∷ [(PageNo, Node)]
-  -- ^ The last few committed nodes parsed, so a run of updates in one neighbourhood
-  -- does not parse the same page again for every key. At most 'hotNodes' are held and
-  -- 'hotNodeBytes' each is accounted in a plan's scratch.
+  , eHot ∷ [(Ref, Node)]
+  -- ^ The last nodes read or written, kept parsed, so a run of updates in one neighbourhood does not parse the same page again for every key:
+  -- at most 'hotNodes'. 'keepParsed' alone adds to them. A committed page is held by its number alone.
   }
 
 -- | An edit that starts with the facts another edit of the same plan has established (a plan's record and bookkeeping edits are two, and a
@@ -846,7 +846,7 @@ editFacts = reverse . eFacts
 -- | A fresh plan state over a window, whose new pages may hold at most the given
 -- accounted bytes.
 newEdit ∷ Int → Window → Edit
-newEdit budget w = Edit w IntMap.empty 0 IntMap.empty [] budget 0 Set.empty 0 [] 0 maxBound []
+newEdit budget w = Edit w IntMap.empty 0 IntMap.empty budget 0 Set.empty 0 [] 0 maxBound []
 
 -- | The accounted bytes of the new pages the plan holds now.
 editFreshBytes ∷ Edit → Int
@@ -922,7 +922,7 @@ load tree expectLevel ref = do
   putEdit e {eSteps = eSteps e + 1}
   node ← case ref of
     Fresh i → maybe (stop (Invariant tree)) pure (freshNode e i)
-    DiskRef p recorded → let expected = case recorded of Just c → Just c; Nothing → Map.lookup p (wRoots (eWin e)) in case lookup p (eHot e) of
+    DiskRef p recorded → let expected = case recorded of Just c → Just c; Nothing → Map.lookup p (wRoots (eWin e)) in case lookup (Disk p) (eHot e) of
       Just hot | nTree hot == tree, hotAgrees expected p e → pure hot
       -- a root with no recorded checksum fails closed
       _ | Nothing ← expected, not (wUnchecked (eWin e)) → stop (Bad RootChecksumMissing p)
@@ -935,7 +935,7 @@ load tree expectLevel ref = do
             Left err → stop (Bad err p)
             Right n → do
               e2 ← getEdit
-              putEdit e2 {eHot = take hotNodes ((p, n) : filter ((/= p) . fst) (eHot e2))}
+              putEdit (keepParsed (Disk p) n e2)
               pure n
   case expectLevel of
     Just l | l /= nLevel node → stop (Bad (BadLevel (nLevel node)) (refPage ref))
@@ -1343,7 +1343,7 @@ foldKeys tree (Just root) strictStart start end limit step initial = do
 
 -- | A new page as a parsed node: from the hot set, or unpacked from its packed form.
 freshNode ∷ Edit → Int → Maybe Node
-freshNode e i = case lookup i (eFreshHot e) of
+freshNode e i = case lookup (Fresh i) (eHot e) of
   Just n → Just n
   Nothing → unpackNode <$> IntMap.lookup i (eFresh e)
 
@@ -1365,10 +1365,26 @@ setFresh i node e = do
   if total > eBudget e
     then stop (Over total (eBudget e))
     else do
-      let hot = (i, node) : filter ((/= i) . fst) (eFreshHot e)
-          (keep, spill) = splitAt hotNodes hot
-          packedOut = foldr (\(j, n) m → IntMap.insert j (packNode n) m) (IntMap.delete i (eFresh e)) spill
-      pure e {eFresh = packedOut, eFreshHot = keep, eSizes = IntMap.insert i size (eSizes e), eFreshBytes = total}
+      pure (keepParsed (Fresh i) node e {eFresh = IntMap.delete i (eFresh e), eSizes = IntMap.insert i size (eSizes e), eFreshBytes = total})
+
+-- | Keep a node parsed. What no longer fits beside it is let go: a new page is packed, a committed one is read again from its page.
+keepParsed ∷ Ref → Node → Edit → Edit
+keepParsed ref node e = length kept `seq` foldl' letGo e {eHot = kept} old
+  where
+    (kept, old) = splitAt hotNodes ((ref, node) : unparsed ref e)
+
+-- | The nodes kept parsed but one.
+unparsed ∷ Ref → Edit → [(Ref, Node)]
+unparsed ref = filter ((/= ref) . fst) . eHot
+
+letGo ∷ Edit → (Ref, Node) → Edit
+letGo e = \case
+  (Fresh i, node) → e {eFresh = IntMap.insert i (packNode node) (eFresh e)}
+  _ → e
+
+-- | An edit with no node kept parsed. A plan sets its record edit aside before its bookkeeping edit begins, so only one holds any.
+setAside ∷ Edit → Edit
+setAside e = foldl' letGo e {eHot = []} (eHot e)
 
 -- | Put a node in the overlay under a reference that is being rewritten: an overlay
 -- page is changed in place; a committed page is recorded as replaced and its copy
@@ -1382,7 +1398,8 @@ rewrite (Fresh i) node = do
 rewrite (Disk p) node = do
   e ← getEdit
   let i = eNext e
-  e' ← setFresh i node e
+  -- the page it was is read no more
+  e' ← setFresh i node e {eHot = unparsed (Disk p) e}
   putEdit e' {eNext = i + 1, eReplaced = Set.insert p (eReplaced e')}
   pure (Fresh i)
 
@@ -1400,7 +1417,7 @@ discard ∷ Ref → M ()
 discard (Fresh i) = do
   e ← getEdit
   let old = IntMap.findWithDefault 0 i (eSizes e)
-  putEdit e {eFresh = IntMap.delete i (eFresh e), eFreshHot = filter ((/= i) . fst) (eFreshHot e), eSizes = IntMap.delete i (eSizes e), eFreshBytes = eFreshBytes e - old}
+  putEdit e {eFresh = IntMap.delete i (eFresh e), eHot = unparsed (Fresh i) e, eSizes = IntMap.delete i (eSizes e), eFreshBytes = eFreshBytes e - old}
 discard (Disk p) = do
   e ← getEdit
   putEdit e {eReplaced = Set.insert p (eReplaced e)}
@@ -1855,6 +1872,10 @@ storedPayload (Stored _ _ _ n pl) = n + BS.length pl
 -- 'overlayNodeBytes'.
 editPackedPayload ∷ Edit → Int
 editPackedPayload e = sum [BS.length pl | Stored _ _ _ _ pl ← IntMap.elems (eFresh e)]
+
+-- | Test exposure: how many nodes an edit keeps parsed.
+editParsed ∷ Edit → Int
+editParsed = length . eHot
 
 getEditProbe ∷ M Edit
 getEditProbe = getEdit

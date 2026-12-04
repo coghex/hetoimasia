@@ -117,6 +117,33 @@ specDeletion depth = describe "deletion against trees deep enough to merge and r
     runsTreePages h `shouldBe` runsTreePages h1 + 1
     -- the publication is the committed version: a fresh read agrees
     rRuns (storeRoots (hStore h1)) `shouldSatisfy` (/= rRuns (storeRoots (hStore h)))
+  it "keeps no more nodes parsed than a plan is charged for, committed and new together, and none once its edit is set aside" $ do
+    let (h, ref, _) = deepStore underfillLeaf [28, 90]
+        keys = Map.keys ref
+        -- one entry of every other leaf leaves, and comes back
+        touched = [k | (i, k) ← zip [0 ∷ Int ..] keys, i `mod` (2 * underfillLeaf) == 0]
+        value k = maybe (error "no record") (encodeValue emptyPalette) (Map.lookup k ref)
+        writes = do
+          start ← pure (Disk <$> rootOf (storeRoots (hStore h)) TreeRuns)
+          (root, held) ← foldM one (start, []) touched
+          pure (root, held)
+        one (root, held) k = do
+          gone ← deleteKey TreeRuns root (encodeKey k)
+          without ← editParsed <$> getEditProbe
+          back ← insertKey TreeRuns gone (encodeKey k) (value k)
+          with ← editParsed <$> getEditProbe
+          pure (back, without : with : held)
+        through act w (n ∷ Int) = case runM act (newEdit maxBound w) of
+          Left (Need p) | n < 400, Just bs ← diskRead (hDisk h) p → either (Left . show) (\w' → through act w' (n + 1)) (windowInsert (cfgUsablePages (hCfg h)) p bs w)
+          Left other → Left (show other)
+          Right done → Right done
+    ((root, held), edit) ← must (through writes (storeWindow (hStore h)) 0)
+    (maximum held, length held) `shouldBe` (hotNodes, 2 * length touched)
+    let aside = setAside edit
+    (editParsed aside, editFreshBytes aside) `shouldBe` (0, editFreshBytes edit)
+    -- what was set aside reads as it did
+    let readBack = mapM (\k → lookupKey TreeRuns root (encodeKey k)) touched
+    fmap fst (either (Left . show) Right (runM readBack aside)) `shouldBe` Right (map (Just . value) touched)
   it "reads and replaces no more than 2 * height - 1 committed pages for one deletion, the cascading rebalance included" $ do
     -- the round-10 case: the first leaf merges into its sibling and the first internal page redistributes with the second, so one
     -- deletion reads and replaces two leaves, two internal pages and the root, all five of them indexed as retired

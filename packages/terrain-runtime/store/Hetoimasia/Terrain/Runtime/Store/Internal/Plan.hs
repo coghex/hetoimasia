@@ -38,13 +38,13 @@
 --
 -- = Memory accounting
 --
--- The RAM a plan reserves (at most 4 MiB, 'ramTotal') is the memory it really holds,
+-- The RAM a plan reserves (at most 'txnRamLimit', 'ramTotal') is the memory it really holds,
 -- by component. The window keeps validated page /buffers/ (4 KiB and a small header
--- each, at most 'maxWindowBytes', 1.3125 MiB): entries are parsed from a buffer when a
+-- each, at most 'maxWindowBytes'): entries are parsed from a buffer when a
 -- node is visited, never held as lists. The new pages a plan builds are held packed
 -- (their entries as one byte string, at most 'overlayBudgetRecord' and
 -- 'overlayBudgetBookkeeping' while it works, at most 256 pages' worth when it ends)
--- except for a few recently used nodes kept parsed ('hotNodes' per tree edit, each
+-- except for a few recently used nodes kept parsed (at most 'hotNodes' at a time, each
 -- accounted at 'hotNodeBytes'). The encoded output is 4 KiB a written page. The
 -- control header is charged at its fixed record size: the discovery header's byte
 -- total counts the retained /history/, which lives in pages, and is not resident
@@ -892,9 +892,10 @@ planRecords bounds cfg ident roots pins staging win0 cls cand = settleAt bounds 
   -- an edit's header counts the finished obligations its writes leave
   if isNothing preparation && hConsumed next /= finished' then refuse (Invalid UnsupportedRecordKind) else pure ()
   -- a preparation changes the candidate's held changes, never the committed ones
-  (held', edit1) ← if isJust preparation || Map.lookup TreePending rootsRec == Map.lookup TreePending roots0
+  (held', editH) ← if isJust preparation || Map.lookup TreePending rootsRec == Map.lookup TreePending roots0
     then Right (rHeld roots, editR)
     else heldIn (join (Map.lookup TreePending rootsRec)) editR
+  let !edit1 = setAside editH
   let staged = [join (Map.lookup t rootsRec) | t ← recordTrees]
       d = freshCount edit1 staged
       replacedAll = Set.toAscList (editReplaced edit1)
