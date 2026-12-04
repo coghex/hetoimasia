@@ -7,6 +7,7 @@ module Test.TerrainRuntime.Store.Building
   ( must
   , tile
   , stone
+  , slab
   , entriesOf
   , committed
   , comparable

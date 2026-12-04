@@ -5,17 +5,21 @@
 module Test.TerrainRuntime.Store.Closure (spec) where
 
 import Hetoimasia.Terrain.Cell (mkColumn)
+import Hetoimasia.Terrain.Changes (CellReplacement (..))
+import qualified Data.ByteString as BS
+import Data.Int (Int64)
 import Data.List (isInfixOf)
 import Data.Maybe (listToMaybe)
 import Hetoimasia.Terrain.Connectivity (Axis (..))
 import Hetoimasia.Terrain.Coordinate (TileCoord (..), axisValue, tileCoord)
 import Hetoimasia.Terrain.Discovery hiding (Ordinary)
 import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..))
-import Hetoimasia.Terrain.Runtime.Store.Internal.Format (PageNo)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Format (PageNo, StoreIdentity (siPalette))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Model
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan
 import Hetoimasia.Terrain.Runtime.Store.Internal.State (Private (..), Roots (rHeader, rHw), cfgUsablePages, maxClaimPages, maxWindowBytes, reservePages, txnRamLimit)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Tree
+import Hetoimasia.Terrain.Runtime.Store.Internal.WorkRecords (decodeWork, decodeWorkKey, encodeWork, encodeWorkKey)
 import qualified Data.Map.Strict as Map
 import Test.Hspec hiding (after)
 import Test.TerrainRuntime.Store.Harness
@@ -182,6 +186,35 @@ spec = describe "closures through the page-resident store" $ do
     must (compareRecords (retainedRecords (runRef cut)) done)
     after ← must (cleaned done)
     leftOver after `shouldBe` (NoBuild, Nothing, 0)
+
+  it "reads back every private record and every place a build can be at, and keeps the order of their keys" $ do
+    let palette = siPalette (identFor junction)
+        far = maxBound ∷ Int64
+        box = BoxKey far far far
+        at = tile 1 2 3
+        node = RebuiltNode (Revision maxBound) at True
+        area = Area at (far, far, far) node
+        link = KeyLink node
+        column = either (error . show) id (mkColumn 1 2)
+        piece = PieceRun (RunValue (BodyExact stone) (Just node))
+        phases =
+          [ Seed 1 6 maxBound, Walk maxBound maxBound 5, Scan (Just box), Label box maxBound maxBound 6, OldAreas (Just (KeyArea at)), DeadArea area box, ProbeArea area box, SplitArea area box
+          , NewAreas (Just box) (Just area), Runs (Just (column, far)) (Just (Open column far far piece)), Runs Nothing (Just (Open column 0 1 (PieceAir node))), Todos maxBound, Roots (Just node)
+          , Links (Just link), SourceCheck node (Just link) maxBound (Just box), Counts (Just node), Complete
+          ]
+        two = [CellReplacement at stone slab, CellReplacement (tile 1 2 4) slab stone]
+        base = Authority (ArenaId maxBound) (Revision maxBound) (Revision maxBound) (Revision maxBound)
+        states = [(WorkProgress, WorkState (ClosureProgress base two p maxBound maxBound maxBound maxBound maxBound maxBound maxBound maxBound maxBound True)) | p ← phases]
+        others =
+          [ (WorkBox box, WorkMember (Just box)), (WorkBox box, WorkMember Nothing), (WorkColumn far (-1) 0, WorkMark), (WorkQueue maxBound, WorkWaiting box), (WorkClass box, WorkCounted (Tally True False))
+          , (WorkCount node, WorkNumber maxBound), (WorkDissolved node, WorkMark), (WorkGain box, WorkMark), (WorkOutput link, WorkWrites (Just (RecRoot (Root 1 True))))
+          , (WorkOutput (KeyArea at), WorkWrites (Just (RecArea (9, 9, 9) node))), (WorkOutput (KeyTodo 4), WorkWrites Nothing)
+          ]
+        back (key, value) = decodeWork palette key (BS.concat [bytes | (_, Just bytes) ← encodeWork palette key (Just value)])
+    map back (states <> others) `shouldBe` map (Just . snd) (states <> others)
+    let keys = map fst others
+    map (decodeWorkKey . encodeWorkKey) keys `shouldBe` map Just keys
+    [compare (encodeWorkKey a) (encodeWorkKey b) | a ← keys, b ← keys] `shouldBe` [compare a b | a ← keys, b ← keys]
 
   it "reports records and headers that break the rules of a history with a closure at the read that meets them, never as absent" $ do
     run ← worked
