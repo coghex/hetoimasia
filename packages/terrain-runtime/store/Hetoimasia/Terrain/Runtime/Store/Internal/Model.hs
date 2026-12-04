@@ -736,10 +736,12 @@ planBuildStepThrough throughWork throughRecords bounds env s win0 = case rPrivat
     unfinished = \case
       ClosureUnsupplied key → waiting bounds fp win noReads (missingWork (below s win) roots key)
       _ → contradiction
-    -- a step past a bound is planned again with half the work, through a checkpoint that releases what the window held
+    -- a step past a bound, or past the room on the disk, is planned again with half the work, through a checkpoint that releases what the
+    -- window held: only a step of one unit ends the build
     smaller = \case
-      Refused why | shrinkable why, units > 1 → Checkpoint (Facts fp [FactChunk (units `div` 2)] noReadFacts)
+      Refused why | shrinkable why || noRoom why, units > 1 → Checkpoint (Facts fp [FactChunk (units `div` 2)] noReadFacts)
       other → other
+    noRoom = \case Capacity DiskFull {} → True; _ → False
 
 -- | The most lookups one step of a publication makes: one for each output it may take, and those that open the candidate. A switch takes no
 -- output: it opens the candidate, finds the end of the outputs and looks at the cells asked for, which are two at most.

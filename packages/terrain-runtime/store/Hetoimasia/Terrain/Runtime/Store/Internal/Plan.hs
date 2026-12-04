@@ -904,6 +904,10 @@ planRecords bounds cfg ident roots pins staging win0 cls cand = settleAt bounds 
       listN = length replacedRec
       needRetire = listN > 0
   if listN > maxListPages then refuse (Capacity (ListTooLarge listN maxListPages)) else pure ()
+  -- a batch that is too big is refused for that before any page is taken for it, never for the room it would want on the disk
+  let recPages = d + (if needRetire then 1 else 0)
+      pagesFit pages = if pages > bdPages bounds then refuse (Capacity (TxnPagesExceeded pages (bdPages bounds))) else pure ()
+  pagesFit recPages
   -- the backlog of retired pages is bounded: an ordinary plan that would add past it waits
   -- for a reader to release and for maintenance to reclaim
   if (cls == Ordinary || changesOrder) && toInteger (rRetiredPages roots) + toInteger listN > toInteger maxRetiredPages
@@ -916,7 +920,7 @@ planRecords bounds cfg ident roots pins staging win0 cls cand = settleAt bounds 
         else Just <$> headerOnly endBuild bounds ident roots cls cand version' edit1 (length writes)
     else
       let attempt rsv = do
-            let m = d + (if needRetire then 1 else 0) + rsv
+            let m = recPages + rsv
             -- The supply.
             (mtake, bkEdit0) ← phase (carryFacts edit1 (planEdit bounds overlayBudgetBookkeeping win)) (takeSupply cfg roots m)
             tk ← maybe (refuse (Capacity (DiskFull (fromIntegral m) (freePool cfg roots + fromIntegral (length (rLoose roots))) (protectedFor cls)))) pure mtake
@@ -958,13 +962,13 @@ planRecords bounds cfg ident roots pins staging win0 cls cand = settleAt bounds 
             -- the pages the allocator and retirement edit really needs, counted before any is numbered: more
             -- than the supply asks for a larger one (below), never a failed numbering
             let bkNeed = freshCount bkEdit2 [retireRoot1, freeRoot1, workRoot1]
+            pagesFit (recPages + bkNeed)
             if bkNeed > length afterList then Left (OutMoreBookkeeping bkNeed (length afterList)) else pure ()
             (pagesBk, bkNos, slack) ← assign ident bkEdit2 [retireRoot1, freeRoot1, workRoot1] afterList
             let bkUsed = length pagesBk
             listPages ← traverse (\lp → encodeOut ident (Page TreeRetire 0 lp (List version' replacedRec))) (maybe [] pure listPage)
             let encoded = pagesRec ++ listPages ++ pagesBk
                 written = length encoded
-            if written > bdPages bounds then refuse (Capacity (TxnPagesExceeded written (bdPages bounds))) else pure ()
             -- No page may be overwritten that a committed or a pinned root still reaches,
             -- whatever the allocator's records say: the pages below the used space that this
             -- plan writes are each proven unreachable first.
@@ -1041,8 +1045,6 @@ planRecords bounds cfg ident roots pins staging win0 cls cand = settleAt bounds 
           retry fuel rsv = case attempt rsv of
             Left (OutMoreBookkeeping need had)
               | need > bdReserveMax bounds → refuse (Capacity (BookkeepingExceeded need (bdReserveMax bounds)))
-              -- the pages a plan writes are bounded for a transaction: a plan that needs more is too big
-              | d + (if needRetire then 1 else 0) + need > bdPages bounds → refuse (Capacity (TxnPagesExceeded (d + (if needRetire then 1 else 0) + need) (bdPages bounds)))
               | fuel > 0 → retry (fuel - 1) (min (bdReserveMax bounds) (need + bookkeepingSlack))
               | otherwise → refuse (Capacity (BookkeepingExceeded need had))
             r → r
@@ -1657,9 +1659,9 @@ reclaimWith bounds cfg ident roots pins oldest win0 = case reclaimM of
       -- (a smaller chunk frees fewer pages), never a failed numbering
       let bkNeed = freshCount bkEdit3 [retireRoot1, freeRoot2]
       if bkNeed > length (tkPages tk) then refuse (Capacity (BookkeepingExceeded bkNeed (length (tkPages tk)))) else pure ()
+      if bkNeed > bdPages bounds then refuse (Capacity (TxnPagesExceeded bkNeed (bdPages bounds))) else pure ()
       (encoded, bkNos, slack) ← assign ident bkEdit3 [retireRoot1, freeRoot2] (tkPages tk)
       let bkUsed = length encoded
-      if bkUsed > bdPages bounds then refuse (Capacity (TxnPagesExceeded bkUsed (bdPages bounds))) else pure ()
       -- the pages this maintenance writes are as unreachable as any other plan's
       bkEdit4 ← provenFree bounds fp cfg roots pins win [pg | (pg@(PageNo n), _) ← encoded, n < rHw roots] bkEdit3
       (retire', free') ← case bkNos of

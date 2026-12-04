@@ -760,6 +760,23 @@ spec = describe "closures through the page-resident store" $ do
     -- the same end, refused for what it needs when its own allowance is a byte short
     tighter `shouldSatisfy` \case BuildBy (Refused (Capacity (TxnRamExceeded need' limit))) → need' == limit + 1; _ → False
 
+  it "halves a publication step that is past the page limit: the outputs that fit are committed, and the same build goes on from them to its end" $ do
+    run ← worked
+    let cells = [(tile 8 8 4, stone)]
+        env = runEnv run
+        applied h = placeOf h >>= \case Applying n → Right n; other → Left ("not publishing: " <> show other)
+    (whole, _) ← seal brisk run cells
+    writing ← must (begin run (entriesOf run cells) >>= until' (\case Applying n → n > 0; _ → False) env)
+    (wide, plan) ← must (stepPlan brisk env writing >>= maybe (Left "the build ended") Right)
+    -- the batch as it was is one page past the limit
+    let tight = Pace standardBounds {bdPages = mPagesWritten (plMeasure plan) - 1} 0
+    (some, _) ← must (stepPlan tight env writing >>= maybe (Left "the build ended") Right)
+    taken ← must (traverse applied [writing, some, wide])
+    taken `shouldSatisfy` \case [start, part, full] → start < part && part < full; _ → False
+    (done, _, _) ← must (finish tight env some)
+    must (compareRecords (retainedRecords (runRef whole)) done)
+    comparable (storeHeader (hStore done)) `shouldBe` comparable (retainedHeader (runRef whole))
+
   it "goes on with a cut that maintenance ran beside, to the records it would have had" $ do
     run ← worked
     halfway ← must (begin run (entriesOf run [(tile 8 8 4, stone)]) >>= until' inRootWalk (runEnv run))

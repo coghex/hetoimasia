@@ -26,6 +26,7 @@ import Hetoimasia.Terrain.Runtime.Settlement
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Native (NativeOp (..))
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Service (maxRecordControlBytes)
 import qualified Hetoimasia.Terrain.Runtime.Store.Internal.Admission as A
+import Hetoimasia.Terrain.Runtime.Store.Internal.Tree (parsedNodesBytes)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan (RamCharge (..))
 import Test.TerrainRuntime.Output (printLine)
 import Test.Hspec
@@ -57,7 +58,7 @@ heldCase ending = do
       readers = 2 ∷ Integer
       w = A.worstTransactionCharge
       txnControl = fromIntegral (ramPagePins w + ramRootControl w + ramContinuation w) ∷ Word64
-      need = A.controlNeedOf A.defaultEditBankSpec {A.ebsArenas = toInteger arenas, A.ebsReadersPerArena = readers} + toInteger (maxRecordControlBytes arenas)
+      need = A.controlNeedOf A.defaultEditBankSpec {A.ebsArenas = toInteger arenas, A.ebsReadersPerArena = readers} + toInteger (maxRecordControlBytes arenas) + toInteger parsedNodesBytes
       config = defaultConfig {configMaxArenas = arenas, configEditBank = A.defaultEditBankSpec {A.ebsControl = need, A.ebsReadersPerArena = readers}}
       -- the free control the last arena's open must leave: below one transaction, or within one
       -- job's record above it

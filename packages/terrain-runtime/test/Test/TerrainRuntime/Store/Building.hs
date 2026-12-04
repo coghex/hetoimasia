@@ -20,6 +20,7 @@ module Test.TerrainRuntime.Store.Building
   , exhaust
   , Place (..)
   , placeOf
+  , stepPlan
   , finish
   , until'
   , stepFrom
