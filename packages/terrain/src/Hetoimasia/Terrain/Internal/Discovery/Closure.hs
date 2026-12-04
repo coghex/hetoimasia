@@ -56,6 +56,8 @@ module Hetoimasia.Terrain.Internal.Discovery.Closure
   ) where
 
 import Control.Monad (ap, forM_, when)
+import Data.Bits (xor)
+import Data.Char (ord)
 import Data.Int (Int64)
 import Data.List (find, sortOn)
 import Data.Word (Word64)
@@ -122,7 +124,7 @@ data ClosureUnfinished
 -- | The control record of a finished preparation pinned to a header.
 completed ∷ Header → WorkProvider → Either ClosureUnfinished ClosureProgress
 completed hdr work = do
-  progress ← case workRecord (sealedWork work) WorkProgress of
+  progress ← case workRecord work WorkProgress of
     WorkFound (WorkState p) | progressPhase p == Complete → Right p
     WorkUnavailable k → Left (ClosureUnsupplied k)
     _ → Left ClosureNotFinished
@@ -140,7 +142,11 @@ closureOpen hdr work = do
     _ → Right False
   when (gains /= (progressGained progress > 0)) (Left ClosureIncomplete)
   next ← nextHeader hdr gains progress
-  pure (next, ClosureTaken (progressSeal progress) Nothing 0 0)
+  pure (next, ClosureTaken (progressStamp progress) Nothing 0 0)
+
+-- | A hash of a finished preparation's control record.
+progressStamp ∷ ClosureProgress → Word64
+progressStamp = hashed . show
 
 nextHeader ∷ Header → Bool → ClosureProgress → Either ClosureUnfinished Header
 nextHeader hdr gains progress = do
@@ -181,7 +187,7 @@ closureOutput hdr work (ClosureTaken stamp after number digest) =
     WorkUnavailable k → Left (ClosureUnsupplied k)
     _ → do
       progress ← completed hdr work
-      if progressSeal progress == stamp && number == progressWrites progress && digest == progressDigest progress
+      if progressStamp progress == stamp && number == progressWrites progress && digest == progressDigest progress
         then Right Nothing
         else Left ClosureIncomplete
 
@@ -238,6 +244,10 @@ writeDigest key value = hashed (show (key, value))
 gainDigest ∷ BoxKey → Word64
 gainDigest = hashed . show
 
+-- | The 64-bit FNV-1a hash of a string's code points.
+hashed ∷ String → Word64
+hashed = foldl' (\h c → (h `xor` fromIntegral (ord c)) * 1099511628211) 14695981039346656037
+
 -- ---------------------------------------------------------------------------
 -- Entry
 
@@ -260,9 +270,9 @@ beginClosureTraced env hdr prov allow entries = case stageReplacementTraced env 
       -- no revision a finished closure surely advances may wrap; knowledge is checked once it is
       -- known to advance
       mapM_ (bumped . ($ base)) [authContent, authStore]
-      let empty = ClosureProgress base (sortOn replaceTile resolved) (Seed 0 0 0) 0 0 0 0 0 0 0 0 0 0
+      let empty = ClosureProgress base (sortOn replaceTile resolved) (Seed 0 0 0) 0 0 0 0 0 0 0 0 0
           size = workBytes WorkProgress (WorkState empty)
-          record = WorkState (sealProgress empty {progressBytes = size})
+          record = WorkState empty {progressBytes = size}
           retained = headerBytes + hBytes hdr + size
           within capacity need available
             | need > available = Left (CapacityBlocked capacity need available)
@@ -288,7 +298,7 @@ stepClosureTraced = stepClosureWithin maxBound
 
 -- | 'stepClosureTraced' of at most so many units. None reads nothing and advances by no record.
 stepClosureWithin ∷ Int → Env → Header → Provider → WorkProvider → Allowance → (Either Refusal ClosureStep, ReadSet)
-stepClosureWithin most env hdr prov0 work allow = loop 0 (emptyS caps) {sBacking = sealedWork work}
+stepClosureWithin most env hdr prov0 work allow = loop 0 (emptyS caps) {sBacking = work}
   where
     limits = envLimits env
     prov = prov0 {providerRebuilt = hRebuilt hdr}
@@ -310,10 +320,7 @@ stepClosureWithin most env hdr prov0 work allow = loop 0 (emptyS caps) {sBacking
         StopCorrupt integrity → (Left (Corrupt integrity), rs)
         StopOverflow → (Left AuthorityOverflow, rs)
     advanced s = ClosureAdvanced (written s)
-    written s = map (fmap (fmap sealed)) (Map.toAscList (sWork s))
-    sealed = \case
-      WorkState p → WorkState (sealProgress p)
-      record → record
+    written s = Map.toAscList (sWork s)
     available = \case
       CapacityReads → capReads caps
       CapacityWrites → capWrites caps

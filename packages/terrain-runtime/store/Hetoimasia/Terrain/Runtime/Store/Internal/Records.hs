@@ -72,6 +72,8 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Records
   , decodeBound
   , nodeBytesLength
   , encodeBoundCount
+  , maxBoundCount
+  , maxBoundChange
   , decodeBoundCount
   , encodeBoundChange
   , decodeBoundChange
@@ -494,7 +496,7 @@ encodeBoundCount = be64
 
 decodeBoundCount ∷ ByteString → Maybe Word64
 decodeBoundCount v
-  | BS.length v == 8, getBe64 v 0 >= 1 = Just (getBe64 v 0)
+  | BS.length v == 8, getBe64 v 0 >= 1, getBe64 v 0 <= maxBoundCount = Just (getBe64 v 0)
   | otherwise = Nothing
 
 -- | A change of a boundary's count that 'TreeOrder' does not hold yet.
@@ -503,8 +505,18 @@ encodeBoundChange = le32 . fromIntegral
 
 decodeBoundChange ∷ ByteString → Maybe Int32
 decodeBoundChange v
-  | BS.length v == 4, getLe32 v 0 /= 0 = Just (fromIntegral (getLe32 v 0))
+  | BS.length v == 4, change /= 0, abs (toInteger change) <= maxBoundChange = Just change
   | otherwise = Nothing
+  where
+    change = fromIntegral (getLe32 v 0) ∷ Int32
+
+-- | More than any count can be: a record names a boundary at most once and accounts for at least 88 bytes, and no history may hold above 2^40.
+maxBoundCount ∷ Word64
+maxBoundCount = 2 ^ (34 ∷ Int)
+
+-- | No change held is larger: the changes held together take up the room of their leaf ('Hetoimasia.Terrain.Runtime.Store.Internal.State.changeRoom').
+maxBoundChange ∷ Integer
+maxBoundChange = 2 ^ (30 ∷ Int)
 
 -- ---------------------------------------------------------------------------
 -- Bookkeeping records

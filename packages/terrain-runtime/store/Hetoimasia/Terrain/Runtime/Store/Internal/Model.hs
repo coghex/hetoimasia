@@ -182,7 +182,7 @@ import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Word (Word64)
 import Hetoimasia.Terrain.Cell (Column)
-import Hetoimasia.Terrain.Changes (CellReplacement)
+import Hetoimasia.Terrain.Changes (CellReplacement (replaceFinal, replaceTile))
 import Hetoimasia.Terrain.Coordinate (TileCoord)
 import Hetoimasia.Terrain.Shape (CornerMask)
 import Hetoimasia.Terrain.Discovery
@@ -682,8 +682,16 @@ planBuildStepWith bounds env s win0 = case rPrivate roots of
           Right (Just (write, t')) → go grown (write : acc) (n - 1) t'
           Left why → short acc (Writing grown t) why
           Right Nothing
-            | null acc → either unfinished (\(hdr, _) → planSwitch bounds (sIdent s) roots (pinnedRoots s) next grown hdr win0) (closureOpen (pinHeader next) private)
+            | null acc → either unfinished (switch grown . fst) (closureOpen (pinHeader next) private)
             | otherwise → taking acc (Writing grown t)
+        -- the candidate holds the cells the request asks for, or its control record was not complete
+        switch grown hdr = case Discovery.workRecord private Discovery.WorkProgress of
+          Discovery.WorkFound (Discovery.WorkState p) → foldr (holding hdr) (planSwitch bounds (sIdent s) roots (pinnedRoots s) next grown hdr win0) (Discovery.progressEntries p)
+          _ → contradiction
+        holding hdr entry rest = case Discovery.observedValue (Discovery.queryResolvedCell env (providerFor (below s win) hdr (`pinRootOf` next)) (replaceTile entry)) of
+          Right cell | cell == replaceFinal entry → rest
+          Left (Discovery.MissingRecord asked) → waiting bounds fp win noReads (missingPage (below s win) hdr (`pinRootOf` next) asked)
+          _ → contradiction
         -- a full window writes the outputs before a missing page instead of waiting for it
         short acc at = \case
           ClosureUnsupplied _ | not (null acc), windowFull bounds win → taking acc at

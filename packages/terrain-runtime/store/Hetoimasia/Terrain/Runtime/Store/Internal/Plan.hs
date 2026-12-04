@@ -125,7 +125,7 @@ import Data.ByteString (ByteString)
 import Data.ByteString.Short (fromShort)
 import qualified Data.ByteString as BS
 import Control.Monad (filterM, foldM, join, mfilter)
-import Data.Int (Int32, Int64)
+import Data.Int (Int64)
 import Data.List (nub, sort)
 import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing, listToMaybe)
 import qualified Data.Map.Strict as Map
@@ -852,7 +852,10 @@ planRecords bounds cfg ident roots pins staging win0 cls cand = settleAt bounds 
   let edit0 = planEdit bounds overlayBudgetRecord win
       roots0 = Map.fromList [(t, Disk <$> maybe (rootOf roots t) (pinRootOf t) candidate) | t ← recordTrees]
   (rootsRec, editR, (finished, grown)) ← case staging of
-    ApplyWrites → applyWrites palette (hRebuilt hdr) edit0 roots0 writes
+    ApplyWrites → case applyWrites palette (hRebuilt hdr) edit0 roots0 writes of
+      -- an admitted edit has room, unless the leaf holds what no edit left there
+      Left (OutRefuse (Capacity (UpkeepExceeded _))) | rHeld roots <= pendingSoftCap → refuse (Integrity (RecordsContradict TreePending))
+      applied → applied
     FoldPending n → unfinished <$> foldPending n edit0 roots0
     Prepare p → case prepCandidate p of
       CandidateKept → Right (roots0, edit0, (0, 0))
@@ -1096,9 +1099,13 @@ planDiscard bounds ident roots pins win0 = settleAt bounds fp win $ do
     fp = fingerprintOf ident roots pins
     win = windowFactsFor fp win0
 
--- | How many boundary changes a tree of them holds.
+-- | The room the boundary changes of a tree of them take.
 heldIn ∷ Maybe Ref → Edit → P (Int, Edit)
-heldIn root edit = (\(es, edit') → (length es, edit')) <$> phase edit (rangeKeys TreePending root False BS.empty Nothing (maxPendingEntries + 1))
+heldIn root edit = (\(es, edit') → (roomOf es, edit')) <$> phase edit (rangeKeys TreePending root False BS.empty Nothing (maxPendingEntries + 1))
+
+-- | The room the changes of these entries take.
+roomOf ∷ [(ByteString, ByteString)] → Int
+roomOf es = sum [maybe 1 (changeRoom . toInteger) (decodeBoundChange v) | (_, v) ← es]
 
 -- | Plan the switch to a complete candidate: its record roots and its header are published together, and the pages it replaced are
 -- given back once no reader reaches them. The store revision is the committed one's successor, whatever maintenance advanced since.
@@ -1301,7 +1308,7 @@ countAfter held change = do
   case toInteger count + change of
     0 → Right Nothing
     now
-      | now < 0 || now > toInteger (maxBound ∷ Word64) → contradiction
+      | now < 0 || now > toInteger maxBoundCount → contradiction
       | otherwise → Right (Just (encodeBoundCount (fromInteger now)))
   where
     contradiction = refuse (Integrity (RecordsContradict TreeOrder))
@@ -1316,9 +1323,10 @@ holdChanges _ [] roots edit = Right (roots, edit)
 holdChanges batch changes roots edit0 = do
   (held, edit) ← heldChanges roots edit0
   let after = Map.filter (/= 0) (Map.unionWith (+) (Map.fromAscList held) (Map.fromList (map (fmap toInteger) changes)))
-  if Map.size after <= maxPendingEntries
+      room = sum (map changeRoom (Map.elems after))
+  if room <= maxPendingEntries
     then keepChanges (Map.toAscList after) roots edit
-    else if batch then foldM foldChange (roots, edit) (Map.toAscList after) >>= uncurry (keepChanges []) else refuse (Capacity (UpkeepExceeded (Map.size after)))
+    else if batch then foldM foldChange (roots, edit) (Map.toAscList after) >>= uncurry (keepChanges []) else refuse (Capacity (UpkeepExceeded room))
 
 -- | Fold the first changes held into the boundary order.
 foldPending ∷ Int → Edit → RecordRoots → P (RecordRoots, Edit)
@@ -1335,11 +1343,9 @@ heldChanges roots edit0 = do
 
 -- | Hold these changes and no others.
 keepChanges ∷ [(ByteString, Integer)] → RecordRoots → Edit → P (RecordRoots, Edit)
-keepChanges changes roots edit0
-  | any ((\c → c > toInteger (maxBound ∷ Int32) || c < toInteger (minBound ∷ Int32)) . snd) changes = refuse (Integrity (RecordsContradict TreePending))
-  | otherwise = do
-      (root, edit) ← phase edit0 (replaceLeaf TreePending (join (Map.lookup TreePending roots)) (map (fmap (encodeBoundChange . fromInteger)) changes))
-      Right (Map.insert TreePending root roots, edit)
+keepChanges changes roots edit0 = do
+  (root, edit) ← phase edit0 (replaceLeaf TreePending (join (Map.lookup TreePending roots)) (map (fmap (encodeBoundChange . fromInteger)) changes))
+  Right (Map.insert TreePending root roots, edit)
 
 -- | Make one change in the boundary order.
 foldChange ∷ (RecordRoots, Edit) → (ByteString, Integer) → P (RecordRoots, Edit)
@@ -2084,7 +2090,7 @@ missingWork win roots = \case
 
 -- | How many boundary changes a tree of them holds, as far as one more than a given number.
 candidateHeld ∷ Window → Maybe PageNo → Int → Either Stop Int
-candidateHeld win root most = length . fst <$> runM (rangeKeys TreePending (fmap Disk root) False BS.empty Nothing (most + 1)) (newEdit 0 win)
+candidateHeld win root most = roomOf . fst <$> runM (rangeKeys TreePending (fmap Disk root) False BS.empty Nothing (most + 1)) (newEdit 0 win)
 
 -- | Map a #661 refusal to this plan's vocabulary: an integrity failure of its
 -- records is an integrity result, anything else is its capacity or overflow.

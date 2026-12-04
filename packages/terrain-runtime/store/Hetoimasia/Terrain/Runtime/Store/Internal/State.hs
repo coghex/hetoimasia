@@ -104,6 +104,7 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.State
   , maxRetireInternals
   , maxPendingEntries
   , pendingSoftCap
+  , changeRoom
   , foldUnitEntries
 
     -- * Configuration
@@ -148,6 +149,7 @@ import Hetoimasia.Terrain.Discovery (Authority (..), ClosureTaken, Header (..), 
 import Hetoimasia.Terrain.Residency (ArenaId, Revision (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format
 import Hetoimasia.Terrain.Runtime.Store.Internal.Page (maxPackedPayloadBytes, overlayNodeBytes)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Records (maxBoundChange)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Tree (factBytes, fingerprintBytes, memoBaseBytes, memoBoundBytes, memoListCellBytes)
 
 mib ∷ Word64
@@ -433,6 +435,10 @@ upkeepPages = 1
 -- live in one leaf, so that the edit that makes them writes one more page and no path.
 maxPendingEntries ∷ Int
 maxPendingEntries = pagePayloadBytes `div` minEntryBytes
+
+-- | The entries of the leaf a change counts for: one, and more as it grows, so that the leaf is full before a change outgrows its value.
+changeRoom ∷ Integer → Int
+changeRoom change = 1 + fromInteger (abs change `div` (maxBoundChange `div` toInteger maxPendingEntries))
 
 -- | The most boundary changes held when an edit is admitted, so that its own fit: a write changes at most 14 boundaries, the upper end a
 -- run had and has and the six of each name it wrote and writes. While more are held, the owner runs maintenance before anything else.
