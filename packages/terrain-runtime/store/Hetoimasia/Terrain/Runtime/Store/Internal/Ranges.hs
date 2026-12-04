@@ -1,8 +1,8 @@
--- | The range of every number the store reads back from a page: what its writer can produce. Every decoder checks its numbers here, so a
--- value no writer makes is refused where it is read, and no sum of those that pass can wrap a 64-bit number.
+-- | The range of every number the store reads back from a page: what its writer can produce. Every decoder refuses a number outside
+-- its row, so a value no writer makes is refused where it is read, and no sum of those that pass can wrap a 64-bit number.
 --
--- A number that is bounded by the store or the version it is read under, and not by a constant, is checked against that: a page number
--- against the page space, a version against the root set's, a revision in a name against the header's.
+-- A number that the store or the version it is read under bounds more tightly is checked against that too: a page number against the page
+-- space, a packed cell against the palette, a version against the root set's, a revision in a name against the header's.
 --
 -- State, ownership and lifetime: none. Pure functions.
 module Hetoimasia.Terrain.Runtime.Store.Internal.Ranges
@@ -24,7 +24,7 @@ data Field
   | EntryCount
   | KeyBytes
   | ValueBytes
-  | -- | The lowest level of a run, or a coordinate a boundary or a name gives.
+  | -- | The lowest level of a run, or a coordinate of a column, a tile or a name.
     Level
   | -- | A level, or the end past the last.
     LevelEnd
@@ -32,8 +32,18 @@ data Field
     Version
   | -- | The pages a retirement entry lists.
     ListedPages
+  | -- | Those of them that are given back: fewer than it lists.
+    DonePages
   | -- | The pages of a free extent.
     ExtentPages
+  | PageNumber
+  | -- | The content revision in a name an edit or a closure gave: each advances it first.
+    NameRevision
+  | -- | Corners a run keeps.
+    CornerMask
+  | PackedCell
+  | -- | A group of the areas' size classes, on one axis.
+    AreaGroup
   | -- | The edges of an obligation that are done.
     DoneEdges
   | -- | The members a root counts for its class.
@@ -46,6 +56,8 @@ data Field
     CountedLinks
   | -- | A place in a build's queue, or the end of the queue.
     QueuePlace
+  | -- | The cells of a request.
+    RequestCells
   | -- | The entry of the request a build is at.
     RequestEntry
   | -- | A cell and its six faces.
@@ -63,6 +75,8 @@ data Field
   | ChangedCells
   | GainedClasses
   | FinishedObligations
+  | -- | A number any value of which its writer may produce: an obligation's number, an authority's numbers, a digest.
+    AnyNumber
   deriving stock (Eq, Show, Enum, Bounded)
 
 -- | The least and the greatest value a field's writer produces.
@@ -75,15 +89,22 @@ fieldRange = \case
   ValueBytes → (0, toInteger maxValueBytes)
   Level → (negate worldEnd, worldEnd - 1)
   LevelEnd → (negate worldEnd, worldEnd)
-  Version → (1, 2 ^ (64 ∷ Int) - 1)
+  Version → (1, greatest)
   ListedPages → (1, toInteger maxListPages)
-  ExtentPages → (1, 2 ^ (51 ∷ Int))
+  DonePages → (0, toInteger maxListPages - 1)
+  ExtentPages → (1, pageSpace)
+  PageNumber → (0, pageSpace - 1)
+  NameRevision → (1, greatest)
+  CornerMask → (1, 15)
+  PackedCell → (0, 2 ^ (17 ∷ Int) - 1)
+  AreaGroup → (0, 7)
   DoneEdges → (0, toInteger edgeCount - 1)
   ClassMembers → (1, maxRecords)
   BoundaryCount → (1, maxRecords)
   BoundaryChange → (negate maxChange, maxChange)
   CountedLinks → (1, maxRecords)
   QueuePlace → (0, maxRecords)
+  RequestCells → (1, 2)
   RequestEntry → (0, 2)
   CellOrFace → (0, 6)
   BoxFace → (0, 5)
@@ -95,7 +116,11 @@ fieldRange = \case
   ChangedCells → (0, 2)
   GainedClasses → (0, maxRecords)
   FinishedObligations → (0, maxRecords)
+  AnyNumber → (0, greatest)
   where
+    greatest = 2 ^ (64 ∷ Int) - 1
+    -- the pages of the greatest file offset there is
+    pageSpace = 2 ^ (51 ∷ Int)
     worldEnd = 2 ^ (62 ∷ Int)
     -- the greatest retained limit there is; every record accounts for at least 88 bytes of it
     maxRetained = 2 ^ (40 ∷ Int)
@@ -114,10 +139,14 @@ within field n = lo <= toInteger n && toInteger n <= hi
 maxPendingEntries ∷ Int
 maxPendingEntries = pagePayloadBytes `div` minEntryBytes
 
--- | No change held is larger: the changes held together take the room of their leaf ('changeRoom').
+-- | No change held is larger: alone, it takes the room of the whole leaf ('changeRoom').
 maxChange ∷ Integer
-maxChange = 2 ^ (30 ∷ Int)
+maxChange = changeUnit * toInteger maxPendingEntries - 1
+
+-- | The size of change that takes one more entry's room.
+changeUnit ∷ Integer
+changeUnit = 2 ^ (30 ∷ Int) `div` toInteger maxPendingEntries
 
 -- | The entries of the leaf a change counts for: one, and more as it grows, so that the leaf is full before a change outgrows its value.
 changeRoom ∷ Integer → Int
-changeRoom change = 1 + fromInteger (abs change `div` (maxChange `div` toInteger maxPendingEntries))
+changeRoom change = 1 + fromInteger (abs change `div` changeUnit)

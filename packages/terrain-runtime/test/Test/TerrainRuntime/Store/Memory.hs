@@ -445,7 +445,7 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
       , Row "page-number list cell (supply, loose pages)" "a cons cell and a boxed number" Nothing pageListCellBytes (take 1 mCell)
       , Row "page-number set element (the replaced pages of an edit)" "a map node, the boxed number and the pointers" Nothing pageSetElemBytes (drop 1 mCell)
       , Row "root set at the loose cap" "every Maybe root present, the header at its largest, five checksums, the loose list at its cap of 1,024 distinct pages" (Just "every root present, header at its largest, every checksum, loose list at its cap") rootRecordBytes mRoots
-      , Row "reader pin (map entry + pins)" "all three pinned roots present and three checksums" (Just "every record root pinned with its checksum") readerRecordBytes mPin
+      , Row "reader pin (map entry + pins)" "every record root pinned with its checksum, and the pinned version's header" (Just "every record root pinned with its checksum") readerRecordBytes mPin
       , Row "typed write (key + record, the candidate's list, the planner's map and its canonical list)" "a source-node key and a source-node child, each with all three optional coordinates populated: the key and the value are the two largest constructors of their types" (Just "source-node key, 3 parameters with child, source node, 3 parameters") writeRetainedBytes mWrite
       , Row "parsed node in the hot set (with its list cell, tuple and page number)" "the densest valid page of any tree: 270 boundary changes fill a leaf of the pending tree; the table prints every tree and kind" Nothing hotNodeBytes mHot
       , Row "page-state map entry of the active transaction" "every state is nullary: one cost" Nothing pageStateEntryBytes mState

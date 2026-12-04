@@ -232,7 +232,7 @@ getRebuilt bs off = do
     0 → Just False
     1 → Just True
     _ → Nothing
-  Just (RebuiltNode (Revision (getBe64 bs off)) tile known)
+  if within NameRevision (getBe64 bs off) then Just (RebuiltNode (Revision (getBe64 bs off)) tile known) else Nothing
 
 getNode ∷ ByteString → Maybe Node
 getNode bs = case BS.uncons bs of
@@ -245,7 +245,7 @@ getNode bs = case BS.uncons bs of
     let lo = getBiased bs 17
     -- a run's or a cell's level lies in the supported coordinate range, like a run's own
     if within Level lo then Just ((if tag == 1 then RunNode else CellNode) col lo) else Nothing
-  Just (3, _) | BS.length bs == 52, BS.all (== 0) (BS.drop 33 bs) → BornNode (Revision (getBe64 bs 1)) <$> getTile bs 9
+  Just (3, _) | BS.length bs == 52, BS.all (== 0) (BS.drop 33 bs), within NameRevision (getBe64 bs 1) → BornNode (Revision (getBe64 bs 1)) <$> getTile bs 9
   Just (4, _) | BS.length bs == 52, BS.all (== 0) (BS.drop 34 bs) → getRebuilt bs 1
   _ → Nothing
   where
@@ -326,7 +326,7 @@ decodeValue palette (KeyRun _ lo) bs
       (body, rest) ← case BS.index bs 8 of
         tag
           | tag == runAirTag → Just (BodyAir, BS.drop 9 bs)
-          | tag == runMaskTag, BS.length bs >= 10, Right mask ← mkCornerMask (fromIntegral (BS.index bs 9)), cornerMaskValue mask /= 0 → Just (BodyMask mask, BS.drop 10 bs)
+          | tag == runMaskTag, BS.length bs >= 10, within CornerMask (BS.index bs 9), Right mask ← mkCornerMask (fromIntegral (BS.index bs 9)) → Just (BodyMask mask, BS.drop 10 bs)
           | tag == runExactTag, BS.length bs >= 12 → do
               packed ← either (const Nothing) Just (mkPackedBits (getBe24 bs 9))
               cell ← either (const Nothing) Just (unpackCell palette packed)
@@ -421,7 +421,7 @@ areaGroupKey classes = BS.pack (8 : map (fromIntegral . (`div` 3)) classes) <> B
 -- | A group of size classes some area has.
 decodeAreaGroup ∷ ByteString → Maybe [Int]
 decodeAreaGroup k
-  | BS.length k == 9, BS.index k 0 == 8, all (<= 7) groups, BS.all (== 0) (BS.drop 4 k) = Just groups
+  | BS.length k == 9, BS.index k 0 == 8, all (within AreaGroup) groups, BS.all (== 0) (BS.drop 4 k) = Just groups
   | otherwise = Nothing
   where
     groups = map fromIntegral (BS.unpack (BS.take 3 (BS.drop 1 k)))

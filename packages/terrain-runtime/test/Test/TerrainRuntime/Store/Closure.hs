@@ -19,17 +19,17 @@ import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..))
 import Hetoimasia.Terrain.Runtime.Backed.Gather (gatherPinLimit)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format (PageNo (..), TreeId (TreeOrder, TreePending, TreeWork), StoreIdentity (siArena, siPalette, siSource))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Model
-import Hetoimasia.Terrain.Runtime.Store.Internal.Page (Body (Inner, Leaf), Child (..), Page (..), decodePage)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Page (Body (Inner, Leaf), Child (..), Page (..), decodePage, encodePage)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan
 import Hetoimasia.Terrain.Runtime.Store.Internal.Ranges (Field (..), fieldRange)
-import Hetoimasia.Terrain.Runtime.Store.Internal.Records (decodeRetiredPage, encodeBoundChange, encodeBoundCount)
-import Hetoimasia.Terrain.Runtime.Store.Internal.State (Pins (pinHeader), Private (..), Taking (..), Roots (rHeader, rHw, rOrder, rPending, rPrivate, rRetire, rRuns, rWork), cfgUsablePages, maxClaimPages, maxWindowBytes, reservePages, txnRamLimit)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Records (biased, decodeRetiredPage, encodeBoundChange, encodeBoundCount)
+import Hetoimasia.Terrain.Runtime.Store.Internal.State (Pins (pinHeader), Private (..), Taking (..), Roots (rHeader, rHw, rLinks, rOrder, rPending, rPrivate, rRetire, rRuns, rWork), cfgUsablePages, maxClaimPages, maxWindowBytes, reservePages, txnRamLimit)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Tree
 import Hetoimasia.Terrain.Runtime.Store.Internal.WorkRecords (PrivatePage (..), decodeWork, decodeWorkKey, encodeWork, encodeWorkKey, privatePageKey, privatePageMark)
 import qualified Data.Map.Strict as Map
 import Test.Hspec hiding (after)
 import Test.TerrainRuntime.Store.Harness
-import Test.TerrainRuntime.Store.Reference (TreeWalk (twPages), diskRead, walkTree)
+import Test.TerrainRuntime.Store.Reference (TreeWalk (twPages), diskRead, diskWrite, walkTree)
 import Test.TerrainRuntime.Store.Building
 import Test.TerrainRuntime.Store.Scenes
 import Hetoimasia.Terrain.Source (LayerSpec (..), PatchSpec (..), CellSpec (..), SourceSpec (..))
@@ -37,7 +37,10 @@ import Hetoimasia.Terrain.Source (LayerSpec (..), PatchSpec (..), CellSpec (..),
 -- | What a lookup answers through a window that is given only the pages the store names for it, one at a time, from none. Anything but a
 -- lookup the store can serve is an error: an answer from no page at all (every tree asked here exists), or one it names no page for.
 lookedUp ∷ H → (Window → Either String (Either (Either IntegrityWhy (Maybe PageNo)) a)) → Either String a
-lookedUp h ask = go (storeWindow (hStore h)) (0 ∷ Int)
+lookedUp h = lookedUpFrom (storeWindow (hStore h)) h
+
+lookedUpFrom ∷ Window → H → (Window → Either String (Either (Either IntegrityWhy (Maybe PageNo)) a)) → Either String a
+lookedUpFrom w0 h ask = go w0 (0 ∷ Int)
   where
     go w n
       | n > gatherPinLimit = Left "a lookup did not settle"
@@ -57,6 +60,32 @@ fromRecords f h = lookedUp h $ \w → do
     Found a → Right (Right (Just a))
     Absent → Right (Right Nothing)
     Unavailable missing → either (Left . show) (Right . Left) (missingAt (hStore h) w missing)
+
+-- | A lookup of the records a reader pins.
+fromPin ∷ ReaderToken → (Provider → Fetch a) → H → Either String (Maybe a)
+fromPin token f h = do
+  w0 ← either (Left . show) Right (readerWindow (hStore h) token)
+  lookedUpFrom w0 h $ \w → do
+    prov ← either (Left . show) Right (readerProviderFor (hStore h) token w)
+    case f prov of
+      Found a → Right (Right (Just a))
+      Absent → Right (Right Nothing)
+      Unavailable missing → either (Left . show) (Right . Left) (readerMissing (hStore h) token w missing)
+
+-- | Every leaf of the tree under a root that has an entry the change is for, with the first such entry changed.
+changedLeaves ∷ H → Maybe PageNo → ((BS.ByteString, BS.ByteString) → Maybe (BS.ByteString, BS.ByteString)) → [Page]
+changedLeaves h root change =
+  [ page {pgBody = Leaf (take i es <> [e] <> drop (i + 1) es)}
+  | n ← twPages (walkTree arena (siSource (hIdent h)) (diskRead (hDisk h)) ((\(PageNo p) → p) <$> root))
+  , Just (Right page@(Page _ _ _ (Leaf es))) ← [decodePage (hIdent h) (cfgUsablePages (hCfg h)) (PageNo n) <$> diskRead (hDisk h) (PageNo n)]
+  , (i, e) : _ ← [[(i, e) | (i, old) ← zip [0 ..] es, Just e ← [change old]]]
+  ]
+  where
+    ArenaId arena = siArena (hIdent h)
+
+-- | The store with one of those pages changed on the disk, and that page's own checksum alone made to agree.
+changedAlone ∷ H → Maybe PageNo → ((BS.ByteString, BS.ByteString) → Maybe (BS.ByteString, BS.ByteString)) → [H]
+changedAlone h root change = [h {hDisk = diskWrite (pgNo page) bytes (hDisk h)} | page ← changedLeaves h root change, Right bytes ← [encodePage (hIdent h) page]]
 
 -- | A lookup of the private records through such a window.
 fromWork ∷ (WorkProvider → WorkFetch a) → H → Either String (Maybe a)
@@ -432,7 +461,7 @@ spec = describe "closures through the page-resident store" $ do
     indexing ← must (until' inIndexBuild env started)
     forM_ [started, indexing] $ \h → do
       (left, why) ← withControl (\p → p {progressPhase = Complete}) h >>= must . runOut brisk env
-      why `shouldSatisfy` isInfixOf "RecordsContradict"
+      why `shouldSatisfy` isInfixOf "RecordsContradict TreeWork"
       fmap Map.fromList (readAll left token) `shouldBe` Right records
       must (compareRecords (Map.toList records) left)
       comparable (storeHeader (hStore left)) `shouldBe` comparable (retainedHeader (runRef run))
@@ -482,12 +511,12 @@ spec = describe "closures through the page-resident store" $ do
         most = fromInteger (snd (fieldRange BoundaryCount))
         counting n k v = if BS.length k == 9 then encodeBoundCount n else v
         maintained h = (\(planned, _, _) → planned) <$> fillWith h (planMaintenance (hStore h))
-        refused = \case Right (Refused (Integrity _)) → True; Left why → "MalformedValue" `isInfixOf` why; _ → False
     greatest ← must (forge rOrder (counting most))
     above ← must (forge rOrder (counting (most + 1)))
     wrapping ← must (forge rOrder (counting maxBound))
     changed ← must (forge rPending (\_ _ → encodeBoundChange maxBound))
-    map maintained [greatest, above, wrapping, changed] `shouldSatisfy` all refused
+    maintained greatest `shouldBe` Right (Refused (Integrity (RecordsContradict TreeOrder)))
+    map maintained [above, wrapping, changed] `shouldSatisfy` all (either (isInfixOf "MalformedValue") (const False))
     -- nor is a lookup answered from one
     map (fromRecords (\prov → fetchBound prov Content AxisZ True 5)) [above, wrapping, changed] `shouldSatisfy` all (either (isInfixOf "MalformedValue") (const False))
     -- a change no edit left there would take the room of the next edit, which maintenance does not owe
@@ -516,13 +545,44 @@ spec = describe "closures through the page-resident store" $ do
   it "refuses a page changed on the disk, though every checksum on the disk agrees with it: the root's is kept in memory" $ do
     run ← worked
     built ← must (begin run (entriesOf run [(tile 8 8 4, stone)]) >>= until' inRootWalk (runEnv run))
-    let ArenaId arena = siArena (hIdent built)
-        leavesOf root = [(PageNo n, page) | n ← twPages (walkTree arena (siSource (hIdent built)) (diskRead (hDisk built)) ((\(PageNo p) → p) <$> root (storeRoots (hStore built)))), Just (Right page@(Page _ _ _ (Leaf (_ : _ : _)))) ← [decodePage (hIdent built) (cfgUsablePages (hCfg built)) (PageNo n) <$> diskRead (hDisk built) (PageNo n)]]
-        shorter page = case pgBody page of Leaf es → page {pgBody = Leaf (init es)}; _ → page
+    let roots = storeRoots (hStore built)
         stepped h = either id (const "a step") (step brisk (runEnv run) h)
-    (at, page) ← maybe (fail "no private records") pure (listToMaybe (leavesOf rWork))
+        shorter page = case pgBody page of Leaf es → page {pgBody = Leaf (init es)}; _ → page
+        ArenaId arena = siArena (hIdent built)
+        leaves = [(PageNo n, page) | n ← twPages (walkTree arena (siSource (hIdent built)) (diskRead (hDisk built)) ((\(PageNo p) → p) <$> rWork roots)), Just (Right page@(Page _ _ _ (Leaf (_ : _ : _)))) ← [decodePage (hIdent built) (cfgUsablePages (hCfg built)) (PageNo n) <$> diskRead (hDisk built) (PageNo n)]]
+    (at, page) ← maybe (fail "no private records") pure (listToMaybe leaves)
     forged ← must (forgePage built at (shorter page))
     stepped forged {hStore = hStore built} `shouldSatisfy` isInfixOf "ChildChecksum"
+
+  it "refuses a page of the order, the changes held or a build's records that is changed alone: a committed read, a read through a pin and a resumed step never answer from it" $ do
+    run ← worked
+    (cut, _) ← seal brisk run [(tile 8 8 4, stone)]
+    -- the reader's roots are no longer the committed ones
+    (token, pinned) ← must (either (Left . show) Right (acquireReader (hStore (runH cut))))
+    edited ← must (crowd (runEnv cut) ((runH cut) {hStore = pinned}) [tile 8 12 4, tile 300 300 4])
+    let pins = storeRoots (hStore (runH cut))
+        areas = [lower | (KeyArea lower, _) ← retainedRecords (runRef cut)]
+        -- a count one more, a class known or not, a change one more
+        counted (k, v)
+          | BS.length k == 9, BS.index k 0 < 6 = Just (k, BS.snoc (BS.init v) (BS.last v + 1))
+          | BS.length k == 25 = Just (k, BS.snoc (BS.init v) (1 - BS.last v))
+          | otherwise = Nothing
+        held (k, v) = Just (k, BS.cons (if BS.head v == 255 then 1 else BS.head v + 1) (BS.tail v))
+        shown ∷ Show a ⇒ Fetch a → Fetch String
+        shown = \case Found a → Found (show a); Absent → Absent; Unavailable missing → Unavailable missing
+        asks = [shown . (`fetchArea` lower) | lower ← areas] <> [\prov → shown (fetchBound prov kind axis up v) | kind ← [Content, Name], axis ← [AxisX, AxisY, AxisZ], up ← [True, False], v ← [0, 5, 9]]
+        judged whole reading forged =
+          [ (reading ask whole, reading ask f) | f ← forged, ask ← asks ]
+        -- what it answered before, or refused for the page's checksum; and some are
+        sound pairs = all (\(was, now) → now == was || either (isInfixOf "ChildChecksum") (const False) now) pairs && any (\(was, now) → now /= was) pairs
+        roots = storeRoots (hStore edited)
+    [sound (judged edited fromRecords (changedAlone edited (root roots) change)) | (root, change) ← [(rOrder, counted), (rPending, held)]] `shouldBe` [True, True]
+    [sound (judged edited (fromPin token) (changedAlone edited (root pins) change)) | (root, change) ← [(rOrder, counted), (rPending, held)]] `shouldBe` [True, True]
+    -- every step reads the control record
+    built ← must (begin run (entriesOf run [(tile 8 8 4, stone)]) >>= until' inRootWalk (runEnv run))
+    let control (k, v) = if decodeWorkKey k == Just WorkProgress then Just (k, BS.cons (BS.head v + 1) (BS.tail v)) else Nothing
+        resumed = [either id (const "a step") (step brisk (runEnv run) h) | h ← changedAlone built (rWork (storeRoots (hStore built))) control]
+    resumed `shouldSatisfy` \answers → not (null answers) && all (isInfixOf "ChildChecksum") answers
 
   it "refuses a step that cannot hold one unit with what it needs, and one the disk has no room for: the records and the pending work are as they were, and the build's pages are given back" $ do
     roomy ← worked
@@ -656,6 +716,10 @@ spec = describe "closures through the page-resident store" $ do
     naming [(KeyLink known, Just (RecChild unknown)), (KeyLink unknown, Just (RecRoot (Root 2 False)))] >>= (`shouldSatisfy` refused "MalformedRecord") . asked
     -- an area's class has no record
     storing [(KeyLink node, Nothing)] >>= \h' → knowledgeThrough h' (\prov → queryCellClass env prov lower) `shouldSatisfy` refused "RetiredNode"
+    -- an area reaches past the end of the world, and a name a closure gave has the revision no edit makes
+    let forgedIn root change = must (maybe (Left "no such entry") (\page → forgePage h (pgNo page) page) (listToMaybe (changedLeaves h (root (storeRoots (hStore h))) change)))
+    forgedIn rOrder (\(key, v) → if BS.length key == 25 then Just (key, biased (2 ^ (62 ∷ Int) + 1) <> BS.drop 8 v) else Nothing) >>= (`shouldSatisfy` refused "MalformedValue") . inside
+    forgedIn rLinks (\(key, v) → if BS.head key == 4 then Just (BS.cons 4 (BS.replicate 8 0) <> BS.drop 9 key, v) else Nothing) >>= (`shouldSatisfy` refused "MalformedKey") . asked
     -- the header counts more finished obligations than the queue holds
     let forged = h {hStore = modifyRoots (\r → r {rHeader = hdr {hConsumed = hTail hdr - hHead hdr + 1}}) (hStore h)}
     (\(planned, _, _) → planned) <$> fillWith forged (planMaintenance (hStore forged)) `shouldBe` Right (Refused (Integrity CorruptCounters))
@@ -676,7 +740,7 @@ spec = describe "closures through the page-resident store" $ do
     misplaced ← private halfway entries
     -- a box it has queued lies outside the world
     astray ← private halfway (encodeWork (siPalette (hIdent halfway)) (WorkQueue maxBound) (Just (WorkWaiting (BoxKey maxBound 0 0))))
-    fillWith astray (\w → case planBuildStep env (hStore astray) w of BuildBy planned → planned; _ → NoWork) `shouldSatisfy` \case Right (Refused (Integrity _), _, _) → True; Left why → "refused" `isInfixOf` why; _ → False
+    fillWith astray (\w → case planBuildStep env (hStore astray) w of BuildBy planned → planned; _ → NoWork) `shouldSatisfy` either (isInfixOf "MalformedValue") (const False)
     (\(planned, _, _) → planned) <$> fillWith misplaced (\w → case planBuildStep env (hStore misplaced) w of BuildBy planned → planned; _ → NoWork) `shouldBe` Right (Refused (Integrity (RecordsContradict TreeWork)))
     -- a build claims a page the committed records are in: ending it gives the page back to no one
     root ← maybe (fail "no runs") pure (rRuns (storeRoots s))

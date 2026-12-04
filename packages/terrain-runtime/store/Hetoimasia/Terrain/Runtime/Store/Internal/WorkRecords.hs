@@ -165,7 +165,7 @@ runValue palette = as (\(RunValue body origin) → (body, origin)) (uncurry RunV
       get byte bs >>= \case
         (0, rest) → Just (BodyAir, rest)
         (1, rest) → do
-          (m, rest') ← get byte rest
+          (m, rest') ← get (only (within CornerMask) byte) rest
           mask ← either (const Nothing) Just (mkCornerMask (fromIntegral m))
           Just (BodyMask mask, rest')
         (2, rest) → (\(c, rest') → (BodyExact c, rest')) <$> get (cell palette) rest

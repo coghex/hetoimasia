@@ -9,7 +9,7 @@
 -- different function from the PNG CRC-32 the repository's other helpers compute.
 module Test.TerrainRuntime.Store.Codec (spec) where
 
-import Control.Monad (forM_)
+import Control.Monad (foldM, forM_)
 import Data.Bits (xor)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
@@ -26,7 +26,7 @@ import Hetoimasia.Terrain.Discovery (Area (..), Authority (..), Boundary (..), H
 import Hetoimasia.Terrain.Shape (mkCornerMask, mkShapeId)
 import Hetoimasia.Terrain.Connectivity (Axis (..), mkComponentKey)
 import Hetoimasia.Terrain.Coordinate (TileCoord (..), axisFromInteger)
-import Hetoimasia.Terrain.Palette (emptyPalette, internMaterial, packCell, packedBits)
+import Hetoimasia.Terrain.Palette (Palette, emptyPalette, internMaterial, packCell, packedBits)
 import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Crc32c (crc32c)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format
@@ -34,7 +34,11 @@ import Hetoimasia.Terrain.Runtime.Store.Internal.Page
 import Hetoimasia.Terrain.Runtime.Store.Internal.Model
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan
 import Hetoimasia.Terrain.Runtime.Store.Internal.State
-import Hetoimasia.Terrain.Runtime.Store.Internal.Records (decodeKey, decodeValue, encodeBound, encodeKey, encodeValue, levelMaxExclusive, levelMin, storableRecord, treeOfKey)
+import Hetoimasia.Terrain.Changes (CellReplacement (..))
+import qualified Hetoimasia.Terrain.Discovery as D
+import Hetoimasia.Terrain.Runtime.Store.Internal.Ranges (Field (..), fieldRange)
+import Hetoimasia.Terrain.Runtime.Store.Internal.WorkRecords (decodeWork, encodeWork)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Records (decodeKey, decodeValue, encodeBound, encodeKey, encodeValue, levelMaxExclusive, levelMin, retiredKey, storableRecord, treeOfKey, versionKey)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Tree
 import Test.Hspec
 import Test.TerrainRuntime.Store.Harness
@@ -107,6 +111,87 @@ boundChanges bs = sort [(BS.cons code (bias v), le32' 1) | (code, v) ← bs]
 -- | The boundaries of the run of 'runPage': both ends of its column and of its levels.
 runBounds ∷ [(Word8, Integer)]
 runBounds = [(0, 3), (0, 4), (1, -4), (1, -3), (2, 5), (2, 9)]
+
+-- | Every place a number of a row of the table is stored in: whether a page, or the control record of a build, reads back with the number there. A
+-- row of the page's own framing has no record to be whole with at each of its ends, so there it is whether the page is refused for that number.
+holding ∷ Palette → Field → [Integer → Bool]
+holding palette field = case field of
+  InnerLevel → [\n → reads' (buildPage 1 7 5 2 0 (fromInteger n) 1 (child run 9))]
+  UsedBytes → [\n → framed (setBytes 36 (le16' (fromInteger n)) runPage) (\case BadUsedBytes _ → True; _ → False)]
+  EntryCount → [\n → framed (setBytes 34 (le16' (fromInteger n)) runPage) (\case BadCount _ → True; _ → False)]
+  KeyBytes → [\n → framed (mutate 40 (const (fromInteger n)) runPage) (\case KeyLength _ → True; _ → False)]
+  ValueBytes → [\n → framed (mutate 41 (const (fromInteger n)) runPage) (\case ValueLength _ → True; _ → False)]
+  Level →
+    [ \n → leaf 0 (BS.concat [bias 0, bias 0, bias n]) (airV top)
+    , \n → leaf 0 (BS.concat [bias n, bias 0, bias 0]) (airV top)
+    , \n → leaf 1 (BS.concat [BS.singleton 1, bias 0, bias 0, bias n, BS.replicate 27 0]) aRoot
+    , \n → leaf 2 (be64' 1) (BS.concat [bias 0, bias 0, bias n, BS.singleton 0])
+    ]
+  LevelEnd → [\n → leaf order (BS.cons 2 (bias n)) (be64' 1)]
+  Version →
+    [ \n → leaf 4 (versionKey (fromInteger n)) (BS.concat [be64' 1, le16' 1, le16' 0])
+    , \n → leaf 4 (retiredKey (PageNo 1)) (be64' (fromInteger n))
+    , \n → reads' (buildPage 1 7 5 3 4 0 1 (le64' (fromInteger n) <> le64' 1))
+    ]
+  ListedPages → [\n → leaf 4 (versionKey 1) (BS.concat [be64' 1, le16' (fromInteger n), le16' 0])]
+  DonePages → [\n → leaf 4 (versionKey 1) (BS.concat [be64' 1, le16' (fromIntegral maxListPages), le16' (fromInteger n)])]
+  ExtentPages → [\n → leaf 3 (be64' 0) (be64' (fromInteger n))]
+  PageNumber →
+    [ \n → leaf 3 (be64' (fromInteger n)) (be64' 1)
+    , \n → leaf 4 (versionKey 1) (BS.concat [be64' (fromInteger n), le16' 1, le16' 0])
+    , \n → leaf 4 (retiredKey (PageNo (fromInteger n))) (be64' 1)
+    , \n → reads' (buildPage 1 7 5 2 0 1 1 (child run (fromInteger n)))
+    , \n → reads' (buildPage 1 7 5 3 4 0 1 (le64' 1 <> le64' (fromInteger n)))
+    , \n → leaf work (BS.cons 9 (be64' (fromInteger n))) (BS.replicate 4 0)
+    ]
+  NameRevision →
+    [ \n → leaf 1 (BS.concat [BS.singleton 3, be64' (fromInteger n), bias 0, bias 0, bias 0, BS.replicate 19 0]) aRoot
+    , \n → leaf 1 (BS.concat [BS.singleton 4, be64' (fromInteger n), bias 0, bias 0, bias 0, BS.replicate 19 0]) aRoot
+    , \n → leaf order (BS.cons 0x10 (BS.concat [bias 0, bias 0, bias 0])) (BS.concat [bias 1, bias 1, bias 1, be64' (fromInteger n), bias 0, bias 0, bias 0, BS.singleton 0])
+    ]
+  CornerMask → [leaf 0 run . maskV 9 . fromInteger]
+  PackedCell → [\n → control (\bs → setBytes 57 (BS.drop 1 (le32Be (fromInteger n))) bs) id]
+  AreaGroup → [\n → leaf order (BS.pack [8, fromInteger n, 0, 0, 0, 0, 0, 0, 0]) (be64' 1)]
+  DoneEdges → [\n → leaf 2 (be64' 1) (BS.concat [bias 0, bias 0, bias 0, BS.singleton (fromInteger n)])]
+  ClassMembers → [\n → leaf 1 (BS.concat [BS.singleton 1, bias 0, bias 0, bias 0, BS.replicate 27 0]) (BS.concat [BS.singleton 0, be64' (fromInteger n), BS.singleton 0])]
+  BoundaryCount → [\n → leaf order (BS.cons 2 (bias 0)) (be64' (fromInteger n)), \n → leaf order (BS.pack [8, 0, 0, 0, 0, 0, 0, 0, 0]) (be64' (fromInteger n))]
+  BoundaryChange → [\n → leaf held (BS.cons 2 (bias 0)) (le32' (fromInteger n))]
+  CountedLinks → [\n → leaf work (BS.concat [BS.pack [5, 1], bias 0, bias 0, bias 0, BS.replicate 27 0]) (be64' (fromInteger n))]
+  QueuePlace → [\n → leaf work (BS.cons 3 (be64' (fromInteger n))) (BS.concat [bias 0, bias 0, bias 0]), \n → at (D.Walk 0 (fromInteger n) 0), \n → at (D.Seed 0 0 (fromInteger n))]
+  RequestCells → [\n → control id (\p → p {D.progressEntries = replicate (fromInteger n) asked})]
+  RequestEntry → [\n → at (D.Seed (fromInteger n) 0 0)]
+  CellOrFace → [\n → at (D.Seed 0 (fromInteger n) 0), \n → at (D.Label (D.BoxKey 0 0 0) 0 0 (fromInteger n))]
+  BoxFace → [\n → at (D.Walk 0 0 (fromInteger n))]
+  SourceMember → [\n → at (D.SourceCheck aName Nothing (fromInteger n) Nothing)]
+  PrivateBytes → [\n → control id (\p → p {D.progressBytes = fromInteger n})]
+  GrownBytes → [\n → control id (\p → p {D.progressGrown = fromInteger n})]
+  OutputBytes → [\n → control id (\p → p {D.progressDelta = fromInteger n})]
+  Outputs → [\n → control id (\p → p {D.progressWrites = fromInteger n})]
+  ChangedCells → [\n → control id (\p → p {D.progressChanged = fromInteger n})]
+  GainedClasses → [\n → control id (\p → p {D.progressGained = fromInteger n})]
+  FinishedObligations → [\n → control id (\p → p {D.progressConsumed = fromInteger n})]
+  AnyNumber → [\n → leaf 2 (be64' (fromInteger n)) (BS.concat [bias 0, bias 0, bias 0, BS.singleton 0]), \n → control id (\p → p {D.progressDigest = fromInteger n}), at . D.Todos . fromInteger]
+  where
+    top = 2 ^ (62 ∷ Int)
+    run = BS.concat [bias 0, bias 0, bias 5]
+    aRoot = BS.concat [BS.singleton 0, be64' 1, BS.singleton 0]
+    aName = RunNode (columnAt 0 0) 0
+    (order, held, work) = (treeCode TreeOrder, treeCode TreePending, treeCode TreeWork)
+    child k n = BS.concat [BS.singleton (fromIntegral (BS.length k)), k, le64' n, le32' 0]
+    -- the greatest page space there is
+    page = decodePage ident0 (2 ^ (51 ∷ Int)) (PageNo 5)
+    reads' bs = either (const False) (const True) (page bs)
+    leaf tree k v = reads' (buildPage 1 7 5 1 tree 0 1 (leafPayload [(k, v)]))
+    framed bs own = either (not . own) (const True) (decode (reseal bs))
+    le32Be n = BS.reverse (le32' n)
+    asked = CellReplacement (TileCoord zero zero zero) Air Air
+    zero = either (error . show) id (axisFromInteger 0)
+    at phase = control id (\p → p {D.progressPhase = phase})
+    -- the control record, its fields and then its bytes changed
+    control bytes fields =
+      let record = fields (D.ClosureProgress (Authority (ArenaId 1) (Revision 1) (Revision 0) (Revision 1)) [asked] D.Complete 480 0 0 0 0 0 0 0 0)
+          written = BS.concat [v | (_, Just v) ← encodeWork palette D.WorkProgress (Just (D.WorkState record))]
+       in decodeWork palette D.WorkProgress (bytes written) /= Nothing
 
 spec ∷ Spec
 spec = describe "the private page codec against independent bytes" $ do
@@ -545,6 +630,18 @@ spec = describe "the private page codec against independent bytes" $ do
       case runM (deleteKey TreeRuns (Just (Disk (PageNo 3))) (runKeyBytes 1000)) (newEdit 1000000 w) of
         Left (Bad KeyOrder (PageNo 2)) → pure ()
         other → expectationFailure ("a malformed sibling was merged: " <> either show (const "a plan was produced") other)
+  describe "the range table" $
+    it "decodes a value at each end of every row and refuses one just outside, whatever the page's checksum" $ do
+      palette ← either (fail . show) pure (foldM (\p i → snd <$> internMaterial (either (error . show) id (mkMaterialId ("m" <> show (i ∷ Int)))) p) emptyPalette [1 .. 4095])
+      let wrong =
+            [ (field, n, i)
+            | field ← [minBound .. maxBound]
+            , let (lo, hi) = fieldRange field
+            , (n, ok) ← [(lo, True), (hi, True)] <> [(n, False) | hi - lo + 1 < 2 ^ (64 ∷ Int), n ← [lo - 1, hi + 1]]
+            , (i, reads') ← zip [0 ∷ Int ..] (holding palette field)
+            , reads' n /= ok
+            ]
+      wrong `shouldBe` []
   describe "what a closure writes" $ do
     it "reads back as it was written: an area, a name a closure gave and a finished obligation" $ do
       let col = columnAt 3 (-4)
