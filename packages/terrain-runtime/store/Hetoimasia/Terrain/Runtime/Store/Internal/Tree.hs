@@ -50,7 +50,6 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Tree
   , emptyWindow
   , windowBelow
   , windowTrust
-  , windowRootCrc
   , Fact (..)
   , Owner (..)
   , Fingerprint (..)
@@ -281,10 +280,6 @@ windowBelow n w = w {wBelow = n}
 -- carries the checksum its parent recorded. A root set made by hand has none and is read unchecked.
 windowTrust ∷ [(PageNo, Word32)] → Window → Window
 windowTrust cs w = w {wRoots = Map.fromList cs}
-
--- | The checksum a root page must carry.
-windowRootCrc ∷ PageNo → Window → Maybe Word32
-windowRootCrc p = Map.lookup p . wRoots
 
 -- | TEST-ONLY. A window that reads a root whose checksum no record names unchecked, for the suites that build
 -- root sets by hand. A production window fails closed: a root with no recorded checksum is refused with

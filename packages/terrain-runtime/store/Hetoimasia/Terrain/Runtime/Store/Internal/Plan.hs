@@ -1952,17 +1952,15 @@ areaProgress ∷ Window → Header → (TreeId → Maybe PageNo) → TileCoord �
 areaProgress win hdr rootFor tile = fst (areaWalk win hdr rootFor tile)
 
 -- | In the tile's block of each group of size classes some area has, the cell of each class met there is looked in, one class after another.
--- The progress is the order it was made in, the last class passed and the area found so far; a lookup in another order begins again. Each class is one bounded read, so a lookup waits for no more pages at
+-- The progress is the last class passed and the area found so far. A window holds only what its own root set was told ('readView'). Each class is one bounded read, so a lookup waits for no more pages at
 -- once than that, however many classes there are.
 areaWalk ∷ Window → Header → (TreeId → Maybe PageNo) → TileCoord → (Maybe ByteString, Either Stop (Maybe Area))
 areaWalk win hdr rootFor tile
   | not (hRebuilt hdr) = (Nothing, Right Nothing)
-  | otherwise = overGroups (maybe (BS.empty, Nothing) (\b → (BS.take 6 b, getArea (BS.drop 6 b))) (windowAreaProgress tile win >>= BS.stripPrefix here))
+  | otherwise = overGroups (maybe (BS.empty, Nothing) (\b → (BS.take 6 b, getArea (BS.drop 6 b))) (windowAreaProgress tile win))
   where
-    -- progress holds in the order it was made in alone, which its root page and that page's checksum name
-    here = maybe (BS.replicate 16 0xFF) (\p@(PageNo n) → be64 n <> be64 (maybe 0 fromIntegral (windowRootCrc p win))) (rootFor TreeOrder)
     -- the class passed last, in its group
-    progress (passed, found) = if BS.null passed then Nothing else Just (here <> passed <> maybe BS.empty putArea found)
+    progress (passed, found) = if BS.null passed then Nothing else Just (passed <> maybe BS.empty putArea found)
     -- the next group some area has: the one of the class passed last, unless it is passed wholly
     overGroups at@(passed, found) = case ceiling' (BS.cons 8 (if BS.drop 3 passed == pastClasses then passed else BS.take 3 passed)) of
       Left stop' → (progress at, Left stop')

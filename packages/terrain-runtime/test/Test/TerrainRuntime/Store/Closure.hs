@@ -136,16 +136,27 @@ shapeX i = 10000 + 5000 * i
 
 -- | The committed area of a tile, the pages the lookup asked for, and how far it had got when it last waited for one.
 areaWalked ∷ H → TileCoord → Window → Either String (Maybe Area, [PageNo], Maybe BS.ByteString)
-areaWalked h at = go [] Nothing
+areaWalked h = areaWalkedBy h (either (Left . show) Right . providerAt s) (\w → either (Left . show) Right . missingAt s w)
+  where
+    s = hStore h
+
+-- | The same through a reader.
+areaPinned ∷ H → ReaderToken → TileCoord → Window → Either String (Maybe Area, [PageNo], Maybe BS.ByteString)
+areaPinned h token = areaWalkedBy h (either (Left . show) Right . readerProviderFor s token) (\w → either (Left . show) Right . readerMissing s token w)
+  where
+    s = hStore h
+
+areaWalkedBy ∷ H → (Window → Either String Provider) → (Window → Lookup → Either String (Either IntegrityWhy (Maybe PageNo))) → TileCoord → Window → Either String (Maybe Area, [PageNo], Maybe BS.ByteString)
+areaWalkedBy h provided missing at = go [] Nothing
   where
     s = hStore h
     go asked got w = do
-      prov ← either (Left . show) Right (providerAt s w)
+      prov ← provided w
       case fetchArea prov at of
         Found a → Right (Just a, reverse asked, got)
         Absent → Right (Nothing, reverse asked, got)
-        Unavailable key → case missingAt s w key of
-          Right (Right (Just p)) | length asked < 400, Just bytes ← diskRead (hDisk h) p → do
+        Unavailable key → missing w key >>= \case
+          Right (Just p) | length asked < 400, Just bytes ← diskRead (hDisk h) p → do
             w' ← either (Left . show) Right (windowInsert (cfgUsablePages (hCfg h)) p bytes w)
             go (p : asked) (maybe got Just (areaProgress w (storeHeader s) (committedRoot s) at)) w'
           other → Left ("no page was named: " <> show other)
@@ -810,6 +821,23 @@ spec = describe "closures through the page-resident store" $ do
     (resumed, resumedPages, _) ← must (areaWalked new at carried)
     (areaLower <$> fresh, freshPages == []) `shouldBe` (Just at, False)
     (resumed, resumedPages) `shouldBe` (fresh, freshPages)
+
+  it "asks for the pages a fresh window would when a reader retries with how far a lookup got in another version, whose order is the same" $ do
+    run ← worked
+    (cut, _) ← seal brisk run [(tile 8 8 4, stone)]
+    let at = tile (shapeX 58 - 1) 5 25
+    old ← storingAll (runH cut) (hundredShapes (closureNode cut))
+    (_, _, got) ← must (areaWalked old at (storeWindow (hStore old)))
+    -- maintenance publishes another version and leaves the order as it was
+    new ← must (fillWith old (planMaintenance (hStore old)) >>= \case (Planned plan, _, _) → commitPlan old plan; (other, _, _) → Left (take 300 (show other)))
+    (rOrder (storeRoots (hStore new)) == rOrder (storeRoots (hStore old)), storeVersion (hStore new) > storeVersion (hStore old), isJust got) `shouldBe` (True, True, True)
+    (token, held) ← must (either (Left . show) Right (acquireReader (hStore new)))
+    let pinned = new {hStore = held}
+    fresh ← must (either (Left . show) Right (readerWindow held token))
+    let carried = windowCheckpoint (Facts (fingerprintOf (hIdent old) (storeRoots (hStore old)) []) [] (maybe id (withAreaProgress at) got noReadFacts)) fresh
+    (found, pages, _) ← must (areaPinned pinned token at fresh)
+    (resumed, resumedPages, _) ← must (areaPinned pinned token at carried)
+    (resumed, resumedPages) `shouldBe` (found, pages)
 
   it "reports records and headers that break the rules of a history with a closure at the read that meets them, never as absent" $ do
     run ← worked

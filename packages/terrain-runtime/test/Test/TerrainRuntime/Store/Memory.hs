@@ -231,6 +231,13 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
         , (TreeOrder, "order, boundaries", [(encodeBound Content AxisX (fromIntegral i), encodeBoundCount 3) | i ← [1 ∷ Int ..]])
         , (TreePending, "held boundary changes", [(encodeBound Content AxisX (fromIntegral i), encodeBoundChange 3) | i ← [1 ∷ Int ..]])
         ]
+      -- the pages a store holds, leaf and internal: the held boundary changes are one leaf
+      pageShapes =
+        [ (tree, nm, sup, inner)
+        | (tree, nm, sup) ← treeSupplies
+        , inner ← [False, True]
+        , not inner || (tree /= TreePending && (tree /= TreeLinks || nm == "links, source keys, children"))
+        ]
       densePage tree inner supply pno =
         let level = if inner then 1 else 0
          in either (error . show) id (encodePage ident0 (Page tree level (PageNo pno) (denseBodyOf tree inner (take 400 supply))))
@@ -243,9 +250,7 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
           let pages = [(fromIntegral i, densePage tree inner sup (fromIntegral i)) | i ← ints 2000]
           v ← retainedPer 2000 pages (BS.length . snd) (\ps → pure (foldl' (\w (p, bs) → either (error . show) id (windowInsert total (PageNo p) bs w)) (emptyWindow ident0 0) ps)) (\w → evaluate (windowSize w + windowPayloadBytes w))
           pure (Variant (nm <> (if inner then ", internal" else ", leaf")) v Nothing)
-      | (tree, nm, sup) ← treeSupplies
-      , inner ← [False, True]
-      , tree /= TreeLinks || nm == "links, source keys, children" || not inner
+      | (tree, nm, sup, inner) ← pageShapes
       ]
     -- PROBE: a map entry, the tag and level, and the first key of the page it classifies: the longest key a valid page holds is the
     -- links tree's 52 bytes, and the bound a page could carry at all is 'maxKeyBytes' (64), measured as well
@@ -377,9 +382,7 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
               pages = [(fromIntegral i, densePage tree inner sup' (fromIntegral i)) | i ← ints 300]
           v ← retainedPer 300 pages (BS.length . snd) (\bufs → pure [(PageNo pno, either (error . show) id (decodePage ident0 total (PageNo pno) bs >>= parsedNode)) | (pno, bs) ← bufs]) (\ns → evaluate (sum [parsedNodeWeight n | (_, n) ← ns]))
           pure (Variant (nm <> (if inner then ", internal, " else ", leaf, ") <> show (entriesOf bs0) <> " entries") v Nothing)
-      | (tree, nm, sup) ← treeSupplies
-      , inner ← [False, True]
-      , tree /= TreeLinks || nm == "links, source keys, children" || not inner
+      | (tree, nm, sup, inner) ← pageShapes
       ]
     -- PAGE STATE: an entry of the active transaction's map; the states are nullary, so every one costs the same
     mState ← lazily "Memory.mState" $ sequence

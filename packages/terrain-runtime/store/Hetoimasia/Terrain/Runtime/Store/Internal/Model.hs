@@ -185,7 +185,7 @@ import qualified Data.Map.Strict as Map
 import Data.Maybe (isNothing, isJust)
 import Data.Set (Set)
 import qualified Data.Set as Set
-import Data.Word (Word64)
+import Data.Word (Word32, Word64)
 import Hetoimasia.Terrain.Cell (Column)
 import Hetoimasia.Terrain.Changes (CellReplacement (replaceFinal, replaceTile))
 import Hetoimasia.Terrain.Coordinate (TileCoord)
@@ -484,14 +484,22 @@ windowRefusal ident version win
   | windowVersion win /= version = Just (WindowOfAnotherVersion (windowVersion win) version)
   | otherwise = Nothing
 
--- | A window as the committed version reads it: no page at or past its used space.
-below ∷ Store → Window → Window
-below s = windowBelow (rHw (sRoots s)) . windowTrust (rootTrust (sRoots s))
+-- | A window as one root set reads it: bounded by that set's used space, with the checksums its root pages must carry, and holding of what
+-- earlier reads were told only what this very root set was. Every provider, and whatever says which page it waits for, reads through this.
+readView ∷ Fingerprint → Word64 → [(PageNo, Word32)] → Window → Window
+readView fp used trust = windowBelow used . windowTrust trust . windowFactsFor fp
 
--- | A window as a reader's pinned version reads it: bounded by that version's used space and holding the
--- checksums its root pages must carry.
-pinView ∷ Pins → Window → Window
-pinView p = windowBelow (pinHw p) . windowTrust (pinTrust p)
+-- | The committed roots' view.
+below ∷ Store → Window → Window
+below s = readView (fingerprintOf (sIdent s) (sRoots s) (pinnedRoots s)) (rHw (sRoots s)) (rootTrust (sRoots s))
+
+-- | A reader's view of its pinned version.
+pinView ∷ Store → Pins → Window → Window
+pinView s p = readView (readerFingerprint s p) (pinHw p) (pinTrust p)
+
+-- | The view of a candidate's roots, whose pages may lie past its base's used space.
+candidateView ∷ Store → Pins → Window → Window
+candidateView s p = readView (readerFingerprint s p) (rHw (sRoots s)) (rootTrust (sRoots s))
 
 -- | A window for the committed version of the store.
 storeWindow ∷ Store → Window
@@ -721,9 +729,9 @@ planBuildStepThrough throughWork throughRecords bounds env s win0 = case rPrivat
             holding [] = planSwitch bounds (sIdent s) roots (pinnedRoots s) next grown hdr win0
             holding (entry : rest) = case Discovery.observedValue (Discovery.queryResolvedCell env prov (replaceTile entry)) of
               Right cell | cell == replaceFinal entry → holding rest
-              Left (Discovery.MissingRecord asked) → waiting bounds fp win noReads (missingPage (below s win) hdr (`pinRootOf` next) asked)
+              Left (Discovery.MissingRecord asked) → waiting bounds fp win noReads (missingPage (candidateView s next win) hdr (`pinRootOf` next) asked)
               _ → contradiction
-            prov = throughRecords (providerFor (below s win) hdr (`pinRootOf` next))
+            prov = throughRecords (providerFor (candidateView s next win) hdr (`pinRootOf` next))
         -- a full window writes the outputs before a missing page instead of waiting for it
         short acc at = \case
           ClosureUnsupplied _ | not (null acc), windowFull bounds win → taking acc at
@@ -1179,20 +1187,20 @@ withPins s tok win f = case pinsOf s tok of
 
 -- | The pinned record for a key.
 readerLookup ∷ Store → ReaderToken → Window → RecordKey → ReadOutcome (Maybe Record)
-readerLookup s tok win key = withPins s tok win (\p → lookupRecord (pinView p win) (pinHeader p) (rootsOfPins p) key)
+readerLookup s tok win key = withPins s tok win (\p → lookupRecord (pinView s p win) (pinHeader p) (rootsOfPins p) key)
 
 -- | The pinned replacement run of a column at or below a level: its two ends and what it does to its levels.
 readerFloorRun ∷ Store → ReaderToken → Window → Column → Int64 → ReadOutcome (Maybe (Int64, Int64, RunValue))
-readerFloorRun s tok win col z = withPins s tok win (\p → floorRun (pinView p win) (pinHeader p) (rootsOfPins p) col z)
+readerFloorRun s tok win col z = withPins s tok win (\p → floorRun (pinView s p win) (pinHeader p) (rootsOfPins p) col z)
 
 -- | A bounded ordered read of one record tree from a start (a key, or strictly after
 -- one): at most 'maxRangeRecords' records, each costing one bounded successor lookup.
 readerRange ∷ Store → ReaderToken → Window → TreeId → RangeStart → Int → ReadOutcome [(RecordKey, Record)]
-readerRange s tok win tree start limit = withPins s tok win (\p → rangeRecords (pinView p win) (pinHeader p) (rootsOfPins p) tree start (min limit maxRangeRecords))
+readerRange s tok win tree start limit = withPins s tok win (\p → rangeRecords (pinView s p win) (pinHeader p) (rootsOfPins p) tree start (min limit maxRangeRecords))
 
 -- | 'readerRange' as a strict fold over the records ('rangeFold'): no list of decoded records is made.
 readerRangeFold ∷ Store → ReaderToken → Window → TreeId → RangeStart → Int → (a → RecordKey → Record → a) → a → ReadOutcome a
-readerRangeFold s tok win tree start limit step initial = withPins s tok win (\p → rangeFold (pinView p win) (pinHeader p) (rootsOfPins p) tree start (min limit maxRangeRecords) step initial)
+readerRangeFold s tok win tree start limit step initial = withPins s tok win (\p → rangeFold (pinView s p win) (pinHeader p) (rootsOfPins p) tree start (min limit maxRangeRecords) step initial)
 
 -- | The most records one ranged read returns.
 maxRangeRecords ∷ Int
@@ -1206,7 +1214,7 @@ data PinRefusal = PinStale | PinWindow !WindowRefusal
 readerProviderFor ∷ Store → ReaderToken → Window → Either PinRefusal Provider
 readerProviderFor s tok win = do
   p ← either (const (Left PinStale)) Right (pinsOf s tok)
-  maybe (Right (providerFacts (pinView p (windowFactsFor (readerFingerprint s p) win)) (pinHeader p) (rootsOfPins p))) (Left . PinWindow) (windowRefusal (sIdent s) (pinVersion p) win)
+  maybe (Right (providerFacts (pinView s p win) (pinHeader p) (rootsOfPins p))) (Left . PinWindow) (windowRefusal (sIdent s) (pinVersion p) win)
 
 -- | What the answers a reader's window carries were read from.
 readerFingerprint ∷ Store → Pins → Fingerprint
@@ -1226,7 +1234,7 @@ readerCheckpoint s tok win asked = do
           [(t, a) | LookupArea t ← asked, Just a ← [told (fetchArea prov t)]]
           [(k, a) | LookupNext k ← asked, Just a ← [told (fetchNext prov k)]]
           [((kind, axis, up, v), a) | LookupBound kind axis up v ← asked, Just a ← [told (fetchBound prov kind axis up v)]]
-      packed = foldr (uncurry withAreaProgress) (packReads (windowPalette win) answers) [(t, at) | LookupArea t ← asked, isNothing (told (fetchArea prov t)), Just at ← [areaProgress (pinView p seen) (pinHeader p) (rootsOfPins p) t]]
+      packed = foldr (uncurry withAreaProgress) (packReads (windowPalette win) answers) [(t, at) | LookupArea t ← asked, isNothing (told (fetchArea prov t)), Just at ← [areaProgress (pinView s p win) (pinHeader p) (rootsOfPins p) t]]
       seen = windowFactsFor fp win
   pure (if fst (packedReadsFresh packed seen) == 0 then Nothing else Just (windowCheckpoint (Facts fp [] packed) win))
   where
@@ -1240,7 +1248,7 @@ readerCheckpoint s tok win asked = do
 readerMissing ∷ Store → ReaderToken → Window → Lookup → Either PinRefusal (Either IntegrityWhy (Maybe PageNo))
 readerMissing s tok win key = do
   p ← either (const (Left PinStale)) Right (pinsOf s tok)
-  maybe (Right (missingPage (pinView p win) (pinHeader p) (rootsOfPins p) key)) (Left . PinWindow) (windowRefusal (sIdent s) (pinVersion p) win)
+  maybe (Right (missingPage (pinView s p win) (pinHeader p) (rootsOfPins p) key)) (Left . PinWindow) (windowRefusal (sIdent s) (pinVersion p) win)
 
 -- ---------------------------------------------------------------------------
 -- Growth
