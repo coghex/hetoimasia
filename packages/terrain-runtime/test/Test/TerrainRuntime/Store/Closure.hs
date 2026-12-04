@@ -22,7 +22,7 @@ import Hetoimasia.Terrain.Runtime.Store.Internal.Model
 import Hetoimasia.Terrain.Runtime.Store.Internal.Page (Body (Leaf), Page (..), decodePage)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan
 import Hetoimasia.Terrain.Runtime.Store.Internal.Records (encodeBoundChange, encodeBoundCount, maxBoundChange, maxBoundCount)
-import Hetoimasia.Terrain.Runtime.Store.Internal.State (Pins (pinHeader), Private (..), Taking (..), Roots (rHeader, rHw, rOrder, rPending, rPrivate, rRuns), cfgUsablePages, maxClaimPages, maxWindowBytes, reservePages, txnRamLimit)
+import Hetoimasia.Terrain.Runtime.Store.Internal.State (Pins (pinHeader), Private (..), Taking (..), Roots (rHeader, rHw, rOrder, rPending, rPrivate, rRuns, rWork), cfgUsablePages, maxClaimPages, maxWindowBytes, reservePages, txnRamLimit)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Tree
 import Hetoimasia.Terrain.Runtime.Store.Internal.WorkRecords (PrivatePage (..), decodeWork, decodeWorkKey, encodeWork, encodeWorkKey, privatePageKey, privatePageMark)
 import qualified Data.Map.Strict as Map
@@ -470,6 +470,17 @@ spec = describe "closures through the page-resident store" $ do
         beside = either (error . show) id (tileCoord (toInteger' x - 4096) (toInteger' y) (toInteger' z))
     (_, outcome) ← must (commitDelta greatest Ordinary (Delta (hAuthority hdr) next True False 1 [(KeyArea beside, Just (RecArea (x1 - 4096, y1, z1) node))]))
     show outcome `shouldSatisfy` isInfixOf "RecordsContradict TreeOrder"
+
+  it "refuses a page changed on the disk, though every checksum on the disk agrees with it: the root's is kept in memory" $ do
+    run ← worked
+    built ← must (begin run (entriesOf run [(tile 8 8 4, stone)]) >>= until' inRootWalk (runEnv run))
+    let ArenaId arena = siArena (hIdent built)
+        leavesOf root = [(PageNo n, page) | n ← twPages (walkTree arena (siSource (hIdent built)) (diskRead (hDisk built)) ((\(PageNo p) → p) <$> root (storeRoots (hStore built)))), Just (Right page@(Page _ _ _ (Leaf (_ : _ : _)))) ← [decodePage (hIdent built) (cfgUsablePages (hCfg built)) (PageNo n) <$> diskRead (hDisk built) (PageNo n)]]
+        shorter page = case pgBody page of Leaf es → page {pgBody = Leaf (init es)}; _ → page
+        stepped h = either id (const "a step") (step brisk (runEnv run) h)
+    (at, page) ← maybe (fail "no private records") pure (listToMaybe (leavesOf rWork))
+    forged ← must (forgePage built at (shorter page))
+    stepped forged {hStore = hStore built} `shouldSatisfy` isInfixOf "ChildChecksum"
 
   it "refuses a step that cannot hold one unit with what it needs, and one the disk has no room for: the records and the pending work are as they were, and the build's pages are given back" $ do
     roomy ← worked
