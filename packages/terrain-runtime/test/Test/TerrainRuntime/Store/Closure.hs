@@ -14,7 +14,7 @@ import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format (PageNo)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Model
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan
-import Hetoimasia.Terrain.Runtime.Store.Internal.State (Private (..), Roots (rHeader), cfgUsablePages)
+import Hetoimasia.Terrain.Runtime.Store.Internal.State (Private (..), Roots (rHeader, rHw), cfgUsablePages, maxClaimPages, maxWindowBytes, reservePages, txnRamLimit)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Tree
 import qualified Data.Map.Strict as Map
 import Test.Hspec hiding (after)
@@ -149,6 +149,39 @@ spec = describe "closures through the page-resident store" $ do
       Right (Just n) → pure n
       other → expectationFailure ("no class: " <> show other) >> fail "class"
     through' (\p → queryNodeClass env p node)
+
+  it "finishes a cut under one 64 KiB step less of window and memory, its steps taking less on" $ do
+    run ← worked
+    _ ← seal (Pace standardBounds {bdWindowBytes = maxWindowBytes - 64 * 1024, bdRamBytes = txnRamLimit - 64 * 1024} 0) run [(tile 8 8 4, stone)]
+    _ ← seal (Pace standardBounds {bdPages = 80} 0) run [(tile 8 8 4, stone)]
+    pure ()
+  it "refuses a step that cannot hold one unit with what it needs, and one the disk has no room for: the records and the pending work are as they were, and the build's pages are given back" $ do
+    roomy ← worked
+    -- an allowance that holds the history and the start of a build, and little more
+    let need = toInteger (rHw (storeRoots (hStore (runH roomy)))) + toInteger reservePages + toInteger maxClaimPages + 2
+        tight = specOf (64 * 1024 * 1024) (Just (64 * 1024 * 1024 - need * 4096))
+        given run (halfway, why) says = do
+          why `shouldSatisfy` isInfixOf says
+          must (compareRecords (retainedRecords (runRef run)) halfway)
+          ended ← must (fillWith halfway (planAbandon (hStore halfway)) >>= \case (Planned plan, _, _) → committed halfway plan; (other, _, _) → Left (take 300 (show other)))
+          after ← must (cleaned ended)
+          leftOver after `shouldBe` (NoBuild, Nothing, 0)
+          must (compareRecords (retainedRecords (runRef run)) after)
+          comparable (storeHeader (hStore after)) `shouldBe` comparable (retainedHeader (runRef run))
+    small ← workedIn tight
+    let begun run = must (begin run (entriesOf run [(tile 8 8 4, stone)]))
+    begun roomy >>= must . runOut (Pace standardBounds {bdPages = 3} 0) (runEnv roomy) >>= \r → given roomy r "TxnPagesExceeded"
+    begun small >>= must . runOut slow (runEnv small) >>= \r → given small r "DiskFull"
+
+  it "goes on with a cut that maintenance ran beside, to the records it would have had" $ do
+    run ← worked
+    halfway ← must (begin run (entriesOf run [(tile 8 8 4, stone)]) >>= until' inRootWalk (runEnv run))
+    kept ← must (cleaned halfway)
+    (done, _, _) ← must (finish brisk (runEnv run) kept)
+    (cut, _) ← seal brisk run [(tile 8 8 4, stone)]
+    must (compareRecords (retainedRecords (runRef cut)) done)
+    after ← must (cleaned done)
+    leftOver after `shouldBe` (NoBuild, Nothing, 0)
 
   it "reports records and headers that break the rules of a history with a closure at the read that meets them, never as absent" $ do
     run ← worked

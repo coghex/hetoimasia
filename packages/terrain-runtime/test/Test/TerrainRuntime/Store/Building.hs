@@ -15,6 +15,7 @@ module Test.TerrainRuntime.Store.Building
   , brisk
   , slow
   , step
+  , runOut
   , Place (..)
   , placeOf
   , finish
@@ -26,6 +27,7 @@ module Test.TerrainRuntime.Store.Building
   , cleaned
   , leftOver
   , worked
+  , workedIn
   ) where
 
 import Hetoimasia.Terrain.Cell (Cell (..))
@@ -37,7 +39,7 @@ import Hetoimasia.Terrain.Residency (Revision (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format (PageNo)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Model
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan
-import Hetoimasia.Terrain.Runtime.Store.Internal.State (Private (..), Roots (rPrivate, rRetiredPages, rWork), cfgUsablePages)
+import Hetoimasia.Terrain.Runtime.Store.Internal.State (StoreSpec, Private (..), Roots (rPrivate, rRetiredPages, rWork), cfgUsablePages)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Tree
 import Hetoimasia.Terrain.Source (CellSpec (..), LayerSpec (..), PatchSpec (..), SourceSpec (..))
 import Hetoimasia.Terrain.Shape (mkShapeId)
@@ -53,8 +55,9 @@ must = either (\e → expectationFailure e >> fail e) pure
 tile ∷ Integer → Integer → Integer → TileCoord
 tile x y z = either (error . show) id (tileCoord x y z)
 
-stone ∷ Cell
+stone, slab ∷ Cell
 stone = Solid (either (error . show) id (mkMaterialId "stone")) (either (error . show) id (mkShapeId 0))
+slab = Solid (either (error . show) id (mkMaterialId "slab")) (either (error . show) id (mkShapeId 0))
 
 -- | The request that replaces cells, observing what the reference holds.
 entriesOf ∷ Run → [(TileCoord, Cell)] → [CellReplacement]
@@ -105,7 +108,7 @@ data Pace = Pace !Bounds !Int
 
 brisk, slow ∷ Pace
 brisk = Pace standardBounds 0
-slow = Pace standardBounds {bdMaxReads = 60} 4
+slow = Pace standardBounds {bdMaxReads = 60} 6
 
 -- | Where a build stood when the builder was discarded.
 data Place = Closing !Phase | Applying !Int | Ended
@@ -125,6 +128,13 @@ placeOf h = case rPrivate (storeRoots (hStore h)) of
         Right (Just p) | Just bytes ← diskRead (hDisk h) p → either (Left . show) go (windowInsert (cfgUsablePages (hCfg h)) p bytes w)
         other → Left ("no page for the control record: " <> show other)
       other → Left ("no control record: " <> show other)
+
+-- | Steps of the live build until one is refused, with the refusal.
+runOut ∷ Pace → Env → H → Either String (H, String)
+runOut pace env h = case stepPlan pace env h of
+  Right (Just (h', _)) → runOut pace env h'
+  Right Nothing → Left "the build ended with no refusal"
+  Left why → Right (h, why)
 
 -- | Run the live build to its end, with every place the builder was discarded at.
 finish ∷ Pace → Env → H → Either String (H, [Place], [Plan])
@@ -180,12 +190,19 @@ until' found env = go (0 ∷ Int)
           place ← placeOf h
           if found place then Right h else step slow env h >>= maybe (Left "the build ended first") (go (n + 1))
 
--- | The junction after two removals, one of them not yet discovered.
+-- | The junction after ordinary edits and a certified pair, one edit not yet discovered.
 worked ∷ IO Run
-worked = do
-  run1 ← must (removeCell (newRun smallSpec junction 64) (tile 11 9 4))
+worked = workedIn smallSpec
+
+workedIn ∷ StoreSpec → IO Run
+workedIn spec = do
+  run1 ← must (removeCell (newRun spec junction 64) (tile 11 9 4))
   (run2, _) ← must (drain run1)
-  must (removeCell run2 (tile 5 7 4))
+  -- the end of an arm is filled with the rock beside it replaced
+  run3 ← must (placeCells run2 (entriesOf run2 [(tile 8 11 4, stone), (tile 9 11 4, slab)])) >>= \case
+    Placed run' → pure run'
+    other → expectationFailure ("not placed: " <> show other) >> fail "pair"
+  must (removeCell run3 (tile 5 7 4))
 
 inRootWalk, inIndexBuild ∷ Place → Bool
 inRootWalk = \case

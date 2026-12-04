@@ -438,8 +438,7 @@ data Bounds = Bounds
   }
   deriving stock (Eq, Show)
 
--- | 256 pages (1 MiB of new encoded pages), 4 MiB of RAM, 512 window pages and 1.3125 MiB
--- of window bytes.
+-- | The bounds of production.
 standardBounds ∷ Bounds
 standardBounds = Bounds maxTxnPages txnRamLimit maxWindowPages maxWindowBytes bookkeepingReserve maxBookkeepingPages worstPlanCharge maxTypedReads readResiduePages maxMemoBytes
 

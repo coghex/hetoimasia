@@ -667,9 +667,10 @@ planAbandon s win = case rPrivate (sRoots s) of
   Building _ _ → withWindow s win (const (planDiscard standardBounds (sIdent s) (sRoots s) (pinnedRoots s) win))
   _ → NoWork
 
--- | The fewest private writes a step may be allowed: a unit of the closure writes no more.
+-- | The fewest private writes a step may be allowed, the most one unit of a closure makes: the unit that starts a class writes the control
+-- record, the root it dissolves, its box, its tally and its place in the queue.
 closureUnitWrites ∷ Int
-closureUnitWrites = 32
+closureUnitWrites = 5
 
 prepare ∷ Bounds → Store → Window → Preparation → Planned
 prepare bounds s win p = planPreparation bounds (sCfg s) (sIdent s) (sRoots s) (pinnedRoots s) Ordinary p win
