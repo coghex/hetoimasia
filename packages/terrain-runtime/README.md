@@ -1116,10 +1116,11 @@ the pages of every step decode. Readers see the committed version until then and
 | A second closure while one is prepared | `BuildActive` |
 | A closure while an ended build's pages or the held boundary changes wait for maintenance | `MaintenanceDue` |
 | A step larger than a limit | planned again with half the work; at the smallest unit, the capacity refusal with its need and its limit |
+| A step that stores a complete closure's output, or switches to it, with fewer reads allowed than `publicationReads`: 66, for its 64 outputs, the control record and the gains | a capacity refusal with both figures before the step begins. No such step reads more, and no accepted limits allow fewer |
 | Too little backing for a step | `BuildExhausted`: the plan ends the build, the records and their obligations stand, and maintenance gives the build's pages back; if that plan does not fit its limits, its own refusal |
 | Records read together that contradict each other, a header that miscounts its finished obligations, or a candidate's that miscounts its bytes | an `Integrity` refusal, before anything is staged |
 | A build whose stored request is not the one it began with (the roots keep that one), or whose candidate does not hold the cells it asks for | an `Integrity` refusal at the switch: the committed version stands |
-| A stored number outside the range its writer produces (`Internal.Ranges`), or a boundary count that would leave its range | an integrity failure: nothing is added, written or answered |
+| A stored number outside the range its writer produces (`Internal.Ranges`, through which every stored number is read), a boundary count that would leave its range, or a run of exact air in any record (a request may ask for air) | an integrity failure: nothing is added, written or answered |
 
 The records of a build are the owner's: no reader, lookup or replay reads them. A page the candidate made and a base page it replaced are each listed in
 the work tree, which every proof that a page is free consults.
