@@ -16,7 +16,7 @@ module Test.TerrainRuntime.Store.Memory (spec) where
 
 import Test.TerrainRuntime.Output (printLine)
 import Control.Exception (evaluate)
-import Control.Monad (forM_, unless)
+import Control.Monad (foldM, forM_, unless)
 import qualified Data.ByteString as BS
 import Data.ByteString.Short (toShort)
 import qualified Data.ByteString.Short as SBS
@@ -46,6 +46,7 @@ import Hetoimasia.Terrain.Runtime.Store.Internal.Records
 import Hetoimasia.Terrain.Runtime.Store.Internal.State
 import Hetoimasia.Terrain.Runtime.Store.Internal.Tree
 import Hetoimasia.Terrain.Runtime.Store.Internal.WorkRecords (encodeWorkKey, PrivatePage (..), privatePageKey, privatePageMark)
+import System.IO.Unsafe (unsafePerformIO)
 import System.Mem (performMajorGC)
 import Test.Hspec
 import Test.TerrainRuntime.Isolation (assertSequential)
@@ -75,6 +76,17 @@ retainedPer n inputs sizeOf build force = do
   _ ← evaluate (length inputs)
   pure (fromIntegral (heapAfter - heapBefore) / fromIntegral n)
 {-# NOINLINE retainedPer #-}
+
+-- | How many entries a range read passed, and the live heap at its 900th and its 2,900th.
+data Passed = Passed !Int !Word64 !Word64
+
+passing ∷ Passed → BS.ByteString → BS.ByteString → Either Stop Passed
+passing (Passed n early late) _ _ = Right $! Passed (n + 1) (if n == 900 then liveAt n else early) (if n == 2900 then liveAt n else late)
+
+-- | The live heap at an entry of a pure read.
+liveAt ∷ Int → Word64
+liveAt n = unsafePerformIO (evaluate n >> live)
+{-# NOINLINE liveAt #-}
 
 -- | One variant of what a row stands for, and the bytes one instance of it retains.
 data Variant = Variant {varName ∷ String, varMeasured ∷ Double, varBudget ∷ Maybe Int}
@@ -533,9 +545,19 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
           (_, store) ← either (fail . show) pure (acquireReader (hStore h'))
           pages `shouldSatisfy` (> 2)
           pure $! store
+    -- the first transaction of a process also evaluates the tables every other shares
+    _ ← publishedBy (65 ∷ Int)
     measured ← retainedPer 1 [64 ∷ Int] id (mapM publishedBy) (\stores → evaluate (length stores))
     printLine ("MEMORY a store and its reader after a published transaction: " <> show (round measured ∷ Int) <> " B")
     measured `shouldSatisfy` (< 4096)
+  it "a range read holds none of the entries it has passed: between two thousand of them the live heap grows by less than a parsed node" $ do
+    let tree = foldM (\root (k, v) → insertKey TreeRuns root k v) Nothing [(encodeKey (runKey 0 0 (100 * toInteger i)), encodeValue memPalette (runRec (100 * toInteger i + 3))) | i ← [1 .. 3000 ∷ Int]]
+    case runM (tree >>= \root → foldKeys TreeRuns root False BS.empty Nothing maxBound passing (Passed 0 0 0)) (newEdit maxBound (emptyWindow ident0 0)) of
+      Right (Passed n early late, _) → do
+        n `shouldBe` 3000
+        printLine ("MEMORY a range read between its 900th and its 2,900th entry: " <> show (toInteger late - toInteger early) <> " B")
+        toInteger late - toInteger early `shouldSatisfy` (< toInteger hotNodeBytes)
+      Left why → expectationFailure (show why)
   it "the read facts at their ceiling retain no more than the ceiling: N of them, near maxReadFactBytes, in total" $ do
     mTotal ← lazily "Memory.mTotal" (retainedPer 1 [()] (const 0) (\_ → pure (windowCheckpoint (factsOf (Fingerprint memIdent 1 [] []) [] (ReadSet [(KeyLink (SrcNode (compKey 3 i)), Just (RecChild (SrcNode (compKey 3 (i + 7))))) | i ← ints nFacts] [] [] [] [])) (emptyWindow memIdent 1))) (\w → evaluate (windowReadFactCount w)))
     printLine ("MEMORY read facts at the ceiling: " <> show nFacts <> " facts retain " <> show (round mTotal ∷ Int) <> " B of " <> show maxReadFactBytes)
