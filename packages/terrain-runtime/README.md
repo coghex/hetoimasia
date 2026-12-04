@@ -943,8 +943,8 @@ has its sign bit flipped) so that the byte order of a key is its logical order.
 | 40 | to 4,092 | payload, then zero padding |
 | 4092 | 4 | CRC32C of bytes 0 to 4,091 (Castagnoli, reflected polynomial `0x82F63B78`, initial and final `0xFFFFFFFF`) |
 
-Leaf entries are `keyLen(1) valueLen(1) key value` (key 1 to 64 bytes, value at most
-64); internal entries are `keyLen(1) key childPage(8) childCrc(4)` (at most 77 bytes, so at most 52 children a page; a 24-byte key leaves room for 109); the size of an internal entry is defined once, `innerKeyBytes` in `Page.hs`, and every sizing decision (split, merge, redistribution, the accounting of a node, the page decoder) uses it, the key being the least key
+Leaf entries are `keyLen(1) valueLen(1) key value` (key 8 to 64 bytes, value at most
+64, 15 bytes an entry at least); internal entries are `keyLen(1) key childPage(8) childCrc(4)` (at most 77 bytes, so at most 52 children a page; a 24-byte key leaves room for 109); the size of an internal entry is defined once, `innerKeyBytes` in `Page.hs`, and every sizing decision (split, merge, redistribution, the accounting of a node, the page decoder) uses it, the key being the least key
 the child may hold; a list is the eight-byte version of the retirement entry that
 names it, then a strictly increasing run of eight-byte page numbers (at most 505). The records of each tree:
 
@@ -955,11 +955,10 @@ names it, then a strictly increasing run of eight-byte page numbers (at most 505
 | todo | sequence(8) | tile(24) done(1), `done` at most 6; 0 is an obligation a closure finished |
 | free | start page(8) | length(8), at least 1 |
 | order | a boundary: kind and axis(1) coordinate(8) | the number of records that name it(8), at least 1 |
-| order | `0x07` | how many obligations a closure finished(8), read with the header's count |
-| order | `0x08` a group of area shapes(3), or `0x09` an area's place in the order by neighbourhood (61) | a count(8); the area's upper end(24) |
+| order | `0x08` a group of area shapes(3) and five zeros, or `0x09` an area's place in the order by neighbourhood (61) | a count(8); the area's upper end(24) |
 | order | `0x10` an area's lower end(24) | its upper end(24) and the class that fills it(33) |
 | pending | a boundary, as above | the change(4) of its count that the order does not hold yet |
-| work | a private record of a closure under construction, a page it made or a page it replaced (2 to 54) | the record's own bytes; four zeros for a page |
+| work | a private record of a closure under construction, a page it made or a page it replaced (9 to 54) | the record's own bytes; four zeros for a page or a record's removal |
 | retire | `0x00` and the version that replaced the pages(8), or `0xFF` and a retired page number(8): both 9 bytes | list page(8) count(2) done(2), `done` below `count`; or the version of the entry that owns the page(8) |
 
 **The key table: every tree, every kind of key, its length and first byte** (printed by the suite's `Keys` example from the
@@ -1101,14 +1100,15 @@ reclamation, as an edit does. A batch larger than an edit folds what is held its
 `planClosure` answers as `planReplacement` does, except that a request which may seal begins a build. `planBuildStep` plans the build's next
 step from the committed roots and the build's own records alone: the caller keeps nothing between steps, and a build whose builder was dropped goes on
 from its last committed step. Each step is an ordinary transaction under the ordinary limits. The last one switches the committed root to the complete
-candidate, and writes no page. Readers see the committed version until then and their pinned one after.
+candidate, and writes no page. A complete closure's runs are stored in two passes: the runs its output replaces are deleted, then the output is written, so
+the pages of every step decode. Readers see the committed version until then and their pinned one after.
 
 | State (`rPrivate`) | Meaning | Ends |
 | --- | --- | --- |
 | `NoBuild` | the work tree is empty | `planClosure` begins a build |
 | `Building` | one closure is prepared, pinned to the committed records | the switch; `planAbandon`; or any publication that changes a record tree or the header's records |
 | `Discarded` | the build ended without a switch; its pages are unreachable | maintenance gives them back |
-| `Switched` | the candidate is committed | maintenance gives back the pages it replaced, once no reader is at a version that reaches them |
+| `Switched` | the candidate is committed | maintenance gives back the pages it replaced, once no reader is at a version that reaches them (`BlockedByReader` until then) |
 
 | Failure | Result |
 | --- | --- |
@@ -1116,8 +1116,8 @@ candidate, and writes no page. Readers see the committed version until then and 
 | A second closure while one is prepared | `BuildActive` |
 | A closure while an ended build's pages or the held boundary changes wait for maintenance | `MaintenanceDue` |
 | A step larger than a limit | planned again with half the work; at the smallest unit, the capacity refusal with its need and its limit |
-| Too little backing for a step | `BuildExhausted`: the plan ends the build, the records and their obligations stand, and maintenance gives the build's pages back |
-| Records that contradict each other | an `Integrity` refusal |
+| Too little backing for a step | `BuildExhausted`: the plan ends the build, the records and their obligations stand, and maintenance gives the build's pages back; if that plan does not fit its limits, its own refusal |
+| Records that contradict each other, or a header that miscounts its finished obligations | an `Integrity` refusal, before anything is staged |
 
 The records of a build are the owner's: no reader, lookup or replay reads them. A page the candidate made and a base page it replaced are each listed in
 the work tree, which every proof that a page is free consults.
