@@ -76,8 +76,10 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Records
   , decodeBoundChange
   , isAreaKey
   , areaEntries
-  , areaClassKey
-  , decodeAreaClass
+  , decodeAreaGroup
+  , areaBlock
+  , areaClassAt
+  , areaCellKeyBytes
   , decodeAreaCell
   , areaCellRange
   , maxCellAreas
@@ -113,7 +115,7 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Records
   , getBe24
   ) where
 
-import Data.Bits (countLeadingZeros, finiteBitSize, shiftL, shiftR, xor, (.|.))
+import Data.Bits (bit, countLeadingZeros, finiteBitSize, shiftL, shiftR, xor, (.&.), (.|.))
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import Data.Int (Int32, Int64)
@@ -386,6 +388,9 @@ isAreaKey k = BS.length k == 25 && BS.index k 0 == areaTag
 -- Areas are disjoint boxes of any shape. One is found by the cells of its size class it touches: a class is, on each axis, the least
 -- power of eight that is at least the area's side, and a cell of it has those sides. An area touches at most two cells an axis, and a cell
 -- touches at most 'maxCellAreas' areas of its class: each is longer than an eighth of the cell on every axis, so at most nine meet it there.
+--
+-- The classes are grouped by threes on each axis, and the cells of a group are ordered by the block that holds them, 512 of its least
+-- cells a side: what is near a tile is together in the order whatever its shape, so a lookup meets the classes near the tile alone.
 
 -- | The size class of an area.
 areaClass ∷ (Int64, Int64, Int64) → (Int64, Int64, Int64) → [Int]
@@ -395,21 +400,26 @@ areaClass (x, y, z) (x1, y1, z1) = [(finiteBitSize side - countLeadingZeros side
 maxCellAreas ∷ Int
 maxCellAreas = 9 * 9 * 9
 
-areaClassKey ∷ [Int] → ByteString
-areaClassKey = BS.pack . (8 :) . map fromIntegral
+-- | The bits of a cell's number below its block's, by its class.
+blockBits ∷ Int → Int
+blockBits c = 9 - 3 * (c `mod` 3)
 
-decodeAreaClass ∷ ByteString → Maybe [Int]
-decodeAreaClass k
-  | BS.length k == 4, BS.index k 0 == 8, all (<= 21) classes = Just classes
+areaGroupKey ∷ [Int] → ByteString
+areaGroupKey = BS.pack . (8 :) . map (fromIntegral . (`div` 3))
+
+-- | A group of size classes some area has.
+decodeAreaGroup ∷ ByteString → Maybe [Int]
+decodeAreaGroup k
+  | BS.length k == 4, BS.index k 0 == 8, all (<= 7) groups = Just groups
   | otherwise = Nothing
   where
-    classes = map fromIntegral (drop 1 (BS.unpack k))
+    groups = map fromIntegral (drop 1 (BS.unpack k))
 
--- | The key of a size class and the entries of the cells an area touches.
+-- | The key of an area's group of size classes and the entries of the cells the area touches.
 areaEntries ∷ TileCoord → (Int64, Int64, Int64) → (ByteString, [(ByteString, ByteString)])
 areaEntries lower@(TileCoord x y z) upper@(x1, y1, z1) =
-  ( areaClassKey classes
-  , [(BS.concat [cellPrefix classes cell, tileBytes lower], BS.concat [biased x1, biased y1, biased z1]) | cell ← sequence spans]
+  ( areaGroupKey classes
+  , [(cellPrefix classes cell <> tileBytes lower, BS.concat [biased x1, biased y1, biased z1]) | cell ← sequence spans]
   )
   where
     lowest = (axisValue x, axisValue y, axisValue z)
@@ -417,9 +427,28 @@ areaEntries lower@(TileCoord x y z) upper@(x1, y1, z1) =
     spans = [[lo `shiftR` (3 * c) .. (hi - 1) `shiftR` (3 * c)] | (c, (lo, hi)) ← zip classes [(axisValue x, x1), (axisValue y, y1), (axisValue z, z1)]]
 
 cellPrefix ∷ [Int] → [Int64] → ByteString
-cellPrefix classes cell = BS.concat (BS.pack (9 : map fromIntegral classes) : map biased cell)
+cellPrefix classes cell =
+  BS.concat (blockPrefix (map (`div` 3) classes) [v `shiftR` blockBits c | (c, v) ← zip classes cell] : BS.pack (map fromIntegral classes) : [within (v .&. (bit (blockBits c) - 1)) | (c, v) ← zip classes cell])
+  where
+    within v = BS.pack [fromIntegral (v `shiftR` 8), fromIntegral v]
 
--- | The keys of one class's cell that holds a tile: its first possible key and the first past it.
+blockPrefix ∷ [Int] → [Int64] → ByteString
+blockPrefix groups block = BS.concat (BS.pack (9 : map fromIntegral groups) : map biased block)
+
+-- | The prefix of the entries of one group in the block that holds a tile.
+areaBlock ∷ [Int] → TileCoord → ByteString
+areaBlock groups (TileCoord x y z) = blockPrefix groups [axisValue v `shiftR` (9 * g + 9) | (g, v) ← zip groups [x, y, z]]
+
+-- | The size class of an entry's cell, and a key past every entry of that class in its block.
+areaClassAt ∷ ByteString → Maybe ([Int], ByteString)
+areaClassAt k
+  | BS.length k == areaCellKeyBytes, BS.index k 0 == 9 = Just (map fromIntegral (BS.unpack (BS.take 3 (BS.drop 28 k))), BS.take 31 k <> BS.replicate 30 0xFF)
+  | otherwise = Nothing
+
+areaCellKeyBytes ∷ Int
+areaCellKeyBytes = 61
+
+-- | The keys of one class's cell that holds a tile: its first possible key and one past its last.
 areaCellRange ∷ [Int] → TileCoord → (ByteString, ByteString)
 areaCellRange classes (TileCoord x y z) = (from, from <> BS.replicate 25 0xFF)
   where
@@ -428,8 +457,8 @@ areaCellRange classes (TileCoord x y z) = (from, from <> BS.replicate 25 0xFF)
 -- | The area a cell's entry names, by its ends.
 decodeAreaCell ∷ ByteString → ByteString → Maybe (TileCoord, (Int64, Int64, Int64))
 decodeAreaCell k v
-  | BS.length k == 52, BS.index k 0 == 9, BS.length v == 24 = do
-      lower ← getTile k 28
+  | BS.length k == areaCellKeyBytes, BS.index k 0 == 9, BS.length v == 24 = do
+      lower ← getTile k 37
       let upper = (getBiased v 0, getBiased v 8, getBiased v 16)
           (_, entries) = areaEntries lower upper
       if ordered lower upper && (k, v) `elem` entries then Just (lower, upper) else Nothing
@@ -552,8 +581,8 @@ validateEntry palette tree total k v = case tree of
     | otherwise → maybe (Left MalformedValue) (const (Right ())) (decodeRetire total k v)
   TreePending → boundary (decodeBoundChange v)
   TreeOrder
-    | Just _ ← decodeAreaClass k → maybe (Left MalformedValue) (const (Right ())) (decodeBoundCount v)
-    | BS.length k == 52 → maybe (Left MalformedValue) (const (Right ())) (decodeAreaCell k v)
+    | Just _ ← decodeAreaGroup k → maybe (Left MalformedValue) (const (Right ())) (decodeBoundCount v)
+    | BS.length k == areaCellKeyBytes → maybe (Left MalformedValue) (const (Right ())) (decodeAreaCell k v)
     | not (isAreaKey k) → boundary (decodeBoundCount v)
   _ → do
     key ← maybe (Left MalformedKey) Right (decodeKey tree k)

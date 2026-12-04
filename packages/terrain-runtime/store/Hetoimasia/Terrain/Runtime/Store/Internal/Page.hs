@@ -351,7 +351,7 @@ validateSeparator tree k = case tree of
   TreeFree → ok (BS.length k == 8)
   TreeRetire → ok (BS.length k == retireKeyBytes && (BS.index k 0 == retireEntryTag || BS.index k 0 == retirePageTag))
   TreePending → ok (decodeBound k /= Nothing)
-  TreeOrder | not (isAreaKey k) → ok (decodeBound k /= Nothing || decodeAreaClass k /= Nothing || BS.length k == 52)
+  TreeOrder | not (isAreaKey k) → ok (decodeBound k /= Nothing || decodeAreaGroup k /= Nothing || BS.length k == areaCellKeyBytes)
   TreeWork → ok (decodeWorkKey k /= Nothing || privatePageOf k /= Nothing)
   _ → ok (decodeKey tree k /= Nothing)
   where

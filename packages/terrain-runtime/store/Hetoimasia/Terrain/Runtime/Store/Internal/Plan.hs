@@ -1883,13 +1883,14 @@ nextAfter win hdr rootFor after = go (maybe [(TreeRuns, False, BS.empty)] (\k �
           record ← lookupRecord win hdr rootFor key >>= maybe (Left (Contradiction tree)) Right
           Right (Just (key, record))
 
--- | The area that holds a tile: one cell of each size class some area has is looked in. Two that hold it contradict each other.
+-- | The area that holds a tile: in the tile's block of each group of size classes some area has, the cell of each class met there is
+-- looked in. Two that hold it contradict each other.
 areaOf ∷ Window → Header → (TreeId → Maybe PageNo) → TileCoord → Either Stop (Maybe Area)
 areaOf win hdr rootFor tile
   | not (hRebuilt hdr) = Right Nothing
   | otherwise = do
-      classes ← entries (BS.singleton 8) (BS.singleton 9) maxBound
-      found ← concat <$> mapM inCell [c | (k, _) ← classes, Just c ← [decodeAreaClass k]]
+      groups ← entries (BS.singleton 8) (BS.singleton 9) maxBound
+      found ← concat <$> mapM inBlock [areaBlock g tile | (k, _) ← groups, Just g ← [decodeAreaGroup k]]
       case found of
         [] → Right Nothing
         [(lower, upper)] →
@@ -1899,6 +1900,15 @@ areaOf win hdr rootFor tile
         _ → Left (Contradiction TreeOrder)
   where
     entries from to most = fst <$> runM (rangeKeys TreeOrder (fmap Disk (rootFor TreeOrder)) False from (Just to) most) (newEdit 0 win)
+    inBlock block = go block
+      where
+        go from = do
+          (next, _) ← runM (ceilKey TreeOrder False (fmap Disk (rootFor TreeOrder)) from) (newEdit 0 win)
+          case next of
+            Just (k, _) | block `BS.isPrefixOf` k → do
+              (classes, past) ← maybe (Left (Contradiction TreeOrder)) Right (areaClassAt k)
+              (<>) <$> inCell classes <*> go past
+            _ → Right []
     inCell classes = do
       let (from, to) = areaCellRange classes tile
       held ← entries from to (maxCellAreas + 1)

@@ -6,6 +6,7 @@ module Test.TerrainRuntime.Store.Closure (spec) where
 
 import Hetoimasia.Terrain.Cell (mkColumn)
 import Hetoimasia.Terrain.Changes (CellReplacement (..))
+import Control.Monad (foldM)
 import qualified Data.ByteString as BS
 import Data.Int (Int64)
 import Data.List (isInfixOf)
@@ -14,6 +15,7 @@ import Hetoimasia.Terrain.Connectivity (Axis (..))
 import Hetoimasia.Terrain.Coordinate (TileCoord (..), axisValue, tileCoord)
 import Hetoimasia.Terrain.Discovery hiding (Ordinary)
 import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..))
+import Hetoimasia.Terrain.Runtime.Backed.Gather (gatherPinLimit)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format (PageNo, StoreIdentity (siPalette))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Model
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan
@@ -33,7 +35,7 @@ lookedUp ∷ H → (Window → Either String (Either (Either IntegrityWhy (Maybe
 lookedUp h ask = go (storeWindow (hStore h)) (0 ∷ Int)
   where
     go w n
-      | n > 60 = Left "a lookup did not settle"
+      | n > gatherPinLimit = Left "a lookup did not settle"
       | otherwise =
           ask w >>= \case
             Right answer
@@ -215,6 +217,25 @@ spec = describe "closures through the page-resident store" $ do
     let keys = map fst others
     map (decodeWorkKey . encodeWorkKey) keys `shouldBe` map Just keys
     [compare (encodeWorkKey a) (encodeWorkKey b) | a ← keys, b ← keys] `shouldBe` [compare a b | a ← keys, b ← keys]
+
+  it "finds the area of a tile within the pages one reader may pin, where areas of a hundred shapes lie together" $ do
+    run ← worked
+    (cut, _) ← seal brisk run [(tile 8 8 4, stone)]
+    let sizes = [1, 8, 64, 512, 4096] ∷ [Integer]
+        node = maybe (error "no area") id (listToMaybe [n | (KeyArea _, RecArea _ n) ← retainedRecords (runRef cut)])
+        shapes = zip [0 ..] [(a, b, c) | a ← sizes, b ← sizes, c ← take 4 sizes]
+        spread = [(KeyArea (at i k), RecArea (fromInteger (x i + a), fromInteger (5000 * k + b), fromInteger (20 + c)) node) | (i, (a, b, c)) ← shapes, k ← [0 .. 11]]
+        x i = 10000 + 5000 * i
+        at i k = tile (x i) (5000 * k) 20
+        storing h writes =
+          let hdr = storeHeader (hStore h)
+              Authority a (Revision c) k (Revision st) = hAuthority hdr
+              next = hdr {hAuthority = Authority a (Revision (c + 1)) k (Revision (st + 1))}
+           in must (commitDelta h Ordinary (Delta (hAuthority hdr) next True False 1 (map (fmap Just) writes)) >>= \case (h', Committed _) → Right h'; (_, other) → Left (take 300 (show other)))
+        chunked xs = case splitAt 40 xs of ([], _) → []; (now, later) → now : chunked later
+    h ← foldM storing (runH cut) (chunked spread)
+    sequence_ [fromRecords (\p → fetchArea p (at i 3)) h `shouldSatisfy` either (const False) (maybe False ((== at i 3) . areaLower)) | i ← [0, 10 .. 90]]
+    fromRecords (\p → fetchArea p (tile (x 58 - 1) 5 25)) h `shouldBe` Right Nothing
 
   it "reports records and headers that break the rules of a history with a closure at the read that meets them, never as absent" $ do
     run ← worked
