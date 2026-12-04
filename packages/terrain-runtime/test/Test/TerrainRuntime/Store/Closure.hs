@@ -11,7 +11,7 @@ import qualified Data.ByteString as BS
 import Data.Int (Int64)
 import Data.List (isInfixOf, stripPrefix, tails)
 import Data.Traversable (for)
-import Data.Maybe (listToMaybe)
+import Data.Maybe (isJust, listToMaybe)
 import Hetoimasia.Terrain.Connectivity (Axis (..))
 import Hetoimasia.Terrain.Coordinate (TileCoord (..), axisValue, tileCoord)
 import Hetoimasia.Terrain.Discovery hiding (Ordinary, Pending)
@@ -20,7 +20,7 @@ import Hetoimasia.Terrain.Runtime.Backed.Gather (gatherPinLimit)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format (PageNo (..), TreeId (TreeOrder, TreePending, TreeWork), StoreIdentity (siPalette))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Model
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan
-import Hetoimasia.Terrain.Runtime.Store.Internal.State (Private (..), Roots (rHeader, rHw, rRuns), cfgUsablePages, maxClaimPages, maxWindowBytes, reservePages, txnRamLimit)
+import Hetoimasia.Terrain.Runtime.Store.Internal.State (Pins (pinHeader), Private (..), Taking (..), Roots (rHeader, rHw, rPrivate, rRuns), cfgUsablePages, maxClaimPages, maxWindowBytes, reservePages, txnRamLimit)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Tree
 import Hetoimasia.Terrain.Runtime.Store.Internal.WorkRecords (PrivatePage (..), decodeWork, decodeWorkKey, encodeWork, encodeWorkKey, privatePageKey, privatePageMark)
 import qualified Data.Map.Strict as Map
@@ -335,18 +335,26 @@ spec = describe "closures through the page-resident store" $ do
     _ ← seal (Pace standardBounds {bdPages = most} 0) run [(tile 8 8 4, stone)]
     pure ()
 
-  it "writes the runs cleared so far when the window is full before the next output, so no window refuses a step that a smaller one takes" $ do
+  it "keeps the runs cleared so far when the window is full before the control record is read again" $ do
     run ← worked
     complete ← must (begin run (entriesOf run [(tile 8 8 4, stone)]) >>= until' (== Closing Complete) (runEnv run))
-    -- the build answers for so many pages that its control record and its outputs lie in different leaves
-    let marks = [(privatePageKey PageMade (PageNo (1000000 + i)), Just privatePageMark) | i ← [1 .. 600]]
+    -- so many queued boxes lie between its control record and its outputs that the two are in different leaves
+    let boxes = concat [encodeWork (siPalette (hIdent complete)) (WorkQueue (100000 + i)) (Just (WorkWaiting (BoxKey 0 0 0))) | i ← [1 .. 600]]
         inParts es = case splitAt 100 es of ([], _) → []; (part, rest) → part : inParts rest
-    h ← must (foldM privately complete (inParts marks))
-    let steps n state = either (const Nothing) id (step (Pace standardBounds {bdWindowPages = n} 0) (runEnv run) state)
-        clearing state = case placeOf state of Right (Applying _) → True; Right (Closing Complete) → True; _ → False
-        states = take 12 (takeWhile clearing (iterate (\state → maybe state id (steps 60 state)) h))
-        taken state = [n | n ← [2 .. 40], Just _ ← [steps n state]]
-    forM_ states $ \state → taken state `shouldBe` [minimum (41 : taken state) .. 40]
+        planned bounds state w = case planBuildStepWith bounds (runEnv run) (hStore state) w of BuildBy p → p; BuildExhausted _ p → p; BuildEnded → NoWork
+        cursor state = case rPrivate (storeRoots (hStore state)) of Building next (Just (Clearing _ t)) → Just (pinHeader next, t); _ → Nothing
+        -- the windows a step passes through from none, as its pages are supplied
+        windows state w = w : case planned standardBounds state w of
+          Pending p | Just bytes ← diskRead (hDisk state) p, Right w' ← windowInsert (cfgUsablePages (hCfg state)) p bytes w → windows state w'
+          _ → []
+        holdsRun state (hdr, t) w = case closureOutput hdr (workFor w (storeRoots (hStore state))) t of Right (Just ((KeyRun _ _, _), _)) → True; _ → False
+    h ← must (foldM privately complete (inParts boxes))
+    -- the builder is lost after each output, so every step goes on from a cursor and an empty window
+    let following state = either (const Nothing) id (step (Pace standardBounds 6) (runEnv run) state)
+        resumed = [(state, at) | Just state ← takeWhile isJust (iterate (>>= following) (following h)), Just at ← [cursor state]]
+        full = [planned standardBounds {bdWindowPages = windowSize w} state w | (state, at) ← resumed, w ← windows state (storeWindow (hStore state)), holdsRun state at w]
+    length full `shouldSatisfy` (> 2)
+    [why | Refused why ← full] `shouldBe` []
 
   it "lets an edit through while a build is live whose proofs of ownership meet a full window, one lookup at a time" $ do
     run ← worked
