@@ -25,7 +25,7 @@ import Hetoimasia.Terrain.Runtime.Store.Internal.Page (Body (Inner, Leaf), Child
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan
 import Hetoimasia.Terrain.Runtime.Store.Internal.Ranges (Field (..), fieldRange)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Records (biased, decodeKey, decodeRetiredPage, encodeBoundChange, encodeBoundCount)
-import Hetoimasia.Terrain.Runtime.Store.Internal.State (Pins (pinHeader), pinRootOf, Private (..), Taking (..), Roots (rHeader, rHw, rLinks, rOrder, rPending, rPrivate, rRetire, rRuns, rWork), cfgUsablePages, maxTypedReads, maxClaimPages, maxWindowBytes, reservePages, txnRamLimit)
+import Hetoimasia.Terrain.Runtime.Store.Internal.State (Pins (pinHeader), pinRootOf, Private (..), Taking (..), Roots (rFreePages, rHeader, rHw, rLinks, rLivePages, rOrder, rPending, rPrivate, rRetire, rRuns, rWork), cfgUsablePages, maxTypedReads, maxClaimPages, maxWindowBytes, mkStoreConfig, reservePages, txnRamLimit)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Tree
 import Hetoimasia.Terrain.Runtime.Store.Internal.WorkRecords (PrivatePage (..), decodeWork, decodeWorkKey, encodeWork, encodeWorkKey, privatePageKey, privatePageMark)
 import qualified Data.Map.Strict as Map
@@ -760,20 +760,54 @@ spec = describe "closures through the page-resident store" $ do
     -- the same end, refused for what it needs when its own allowance is a byte short
     tighter `shouldSatisfy` \case BuildBy (Refused (Capacity (TxnRamExceeded need' limit))) → need' == limit + 1; _ → False
 
-  it "halves a publication step that is past the page limit: the outputs that fit are committed, and the same build goes on from them to its end" $ do
+  it "halves a step too big for the room left on the disk: what fits is committed, and the same build goes on from it to its end" $ do
     run ← worked
     let cells = [(tile 8 8 4, stone)]
         env = runEnv run
-        applied h = placeOf h >>= \case Applying n → Right n; other → Left ("not publishing: " <> show other)
+        roomyCfg = hCfg (runH run)
+        -- a step planned and committed without the suite's scan of every page, whose owners the forged pages have none of
+        advance h = case planBuildStepWith standardBounds env (hStore h) (storeWindow (hStore h)) of
+          BuildEnded → Right Nothing
+          _ →
+            fillFrom h (storeWindow (hStore h)) (\w → case planBuildStepWith standardBounds env (hStore h) w of BuildBy planned → planned; BuildExhausted _ planned → planned; BuildEnded → NoWork) >>= \case
+              (Planned plan, _, _) → Just <$> commitPlan h plan
+              (other, _, _) → Left ("a step was not planned: " <> take 300 (show other))
+        toEnd n h
+          | n > (4000 ∷ Int) = Left "the build did not end"
+          | otherwise = advance h >>= maybe (Right h) (toEnd (n + 1))
+        -- the live states of the build, each with the state a full step leaves it in and what a full step and a step of one output claim
+        live h = case rPrivate (storeRoots (hStore h)) of Building {} → True; _ → False
+        steps h = stepPlan brisk env h >>= \case
+          Just (next, full) | live next → do
+            one ← stepPlan (Pace standardBounds 6) env h
+            rest ← steps next
+            pure (maybe rest (\(_, single) → (mClaimed (plMeasure full) - mClaimed (plMeasure single), (h, next, mClaimed (plMeasure full))) : rest) one)
+          _ → Right []
+        -- the same store with room, beside the reserve, for one page less than the full step claims; the used pages are live ones
+        near h claim = do
+          let roots0 = storeRoots (hStore h)
+              extra = fromIntegral maxClaimPages
+              roots = roots0 {rHw = rHw roots0 + extra, rLivePages = rLivePages roots0 + extra}
+              usable = toInteger (rHw roots) + toInteger reservePages + toInteger claim - 1 - toInteger (rFreePages roots)
+              bytes = 64 * 1024 * 1024
+          cfg ← either (Left . show) Right (mkStoreConfig (specOf bytes (Just (bytes - usable * 4096))))
+          pure h {hStore = storeFromRoots cfg (hIdent h) roots, hCfg = cfg}
     (whole, _) ← seal brisk run cells
-    writing ← must (begin run (entriesOf run cells) >>= until' (\case Applying n → n > 0; _ → False) env)
-    (wide, plan) ← must (stepPlan brisk env writing >>= maybe (Left "the build ended") Right)
-    -- the batch as it was is one page past the limit
-    let tight = Pace standardBounds {bdPages = mPagesWritten (plMeasure plan) - 1} 0
-    (some, _) ← must (stepPlan tight env writing >>= maybe (Left "the build ended") Right)
-    taken ← must (traverse applied [writing, some, wide])
-    taken `shouldSatisfy` \case [start, part, full] → start < part && part < full; _ → False
-    (done, _, _) ← must (finish tight env some)
+    begun ← must (begin run (entriesOf run cells))
+    found ← must (steps begun)
+    places ← must (traverse (\(_, (h, next, _)) → (,) <$> placeOf h <*> placeOf next) found)
+    let wider = [(gap, x) | ((gap, x), (from, to)) ← zip found places, gap > 0, from /= to]
+    (standing, next, claim) ← case [x | (gap, x) ← wider, gap == maximum (map fst wider)] of
+      x : _ → pure x
+      [] → fail "no step of the build claims more than a step of one output"
+    tight ← must (near standing claim)
+    halved ← must (advance tight >>= maybe (Left "the build had ended") Right)
+    -- the step goes on with the build, where it was ended for want of room
+    (if live halved then "the build goes on" else "the build was discarded") `shouldBe` ("the build goes on" ∷ String)
+    [from, part, full] ← must (traverse placeOf [standing, halved, next])
+    (part == from, part == full) `shouldBe` (False, False)
+    -- with room again it ends as it would have
+    done ← must (toEnd 0 halved {hStore = storeFromRoots roomyCfg (hIdent halved) (storeRoots (hStore halved)), hCfg = roomyCfg})
     must (compareRecords (retainedRecords (runRef whole)) done)
     comparable (storeHeader (hStore done)) `shouldBe` comparable (retainedHeader (runRef whole))
 
