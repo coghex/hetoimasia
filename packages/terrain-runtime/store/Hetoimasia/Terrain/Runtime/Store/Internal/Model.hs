@@ -174,6 +174,7 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Model
   ) where
 
 import Data.ByteString (ByteString)
+import Data.ByteString.Short (ShortByteString)
 import Data.List (nub)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
@@ -229,7 +230,7 @@ import Hetoimasia.Terrain.Runtime.Store.Internal.Format
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan
 import Hetoimasia.Terrain.Runtime.Store.Internal.State
 import Hetoimasia.Terrain.Runtime.Store.Internal.Tree
-import Hetoimasia.Terrain.Runtime.Store.Internal.WorkRecords (encodeWork)
+import Hetoimasia.Terrain.Runtime.Store.Internal.WorkRecords (encodeWork, packRequest)
 
 -- ---------------------------------------------------------------------------
 -- The store
@@ -600,7 +601,7 @@ planClosureWith bounds env s win0 entries = case planReplacementWith bounds env 
     NoBuild
       | upkeepOwed s → Refused (Capacity MaintenanceDue)
       | otherwise → case beginClosureTraced env (rHeader roots) prov (readCapped bounds (editAllowance env)) entries of
-        (Right (ClosureBegun ws), rs) → settleReads bounds fp win rs (prepare bounds s win (Preparation (CandidateBegins (requested ws)) (workEntries s ws) Nothing []))
+        (Right (ClosureBegun ws), rs) → settleReads bounds fp win rs (prepare bounds s win (Preparation (CandidateBegins (requested s ws)) (workEntries s ws) Nothing []))
         (Left refusal, _) → Refused (refusalOf refusal)
         -- 'planReplacement' said the same records can seal
         (Right (ClosureDecided _), _) → Refused (Integrity CorruptCounters)
@@ -686,7 +687,7 @@ planBuildStepWith bounds env s win0 = case rPrivate roots of
             | otherwise → taking acc (Writing grown t)
         -- the build's request is the one it began with, and the candidate holds the cells it asks for, or its control record was not complete
         switch grown hdr = case Discovery.workRecord private Discovery.WorkProgress of
-          Discovery.WorkFound (Discovery.WorkState p) | Discovery.progressEntries p == request → foldr (holding hdr) (planSwitch bounds (sIdent s) roots (pinnedRoots s) next grown hdr win0) request
+          Discovery.WorkFound (Discovery.WorkState p) | packRequest (siPalette (sIdent s)) (Discovery.progressEntries p) == request → foldr (holding hdr) (planSwitch bounds (sIdent s) roots (pinnedRoots s) next grown hdr win0) (Discovery.progressEntries p)
           _ → contradiction
         holding hdr entry rest = case Discovery.observedValue (Discovery.queryResolvedCell env (providerFor (below s win) hdr (`pinRootOf` next)) (replaceTile entry)) of
           Right cell | cell == replaceFinal entry → rest
@@ -716,11 +717,9 @@ planAbandon s win = case rPrivate (sRoots s) of
 closureStepUnits ∷ Int
 closureStepUnits = 64
 
--- | The request in the control record a build begins with.
-requested ∷ [WorkWrite] → [CellReplacement]
-requested ws = foldr seq entries entries
-  where
-    entries = concat [Discovery.progressEntries p | (_, Just (Discovery.WorkState p)) ← ws]
+-- | The request in the control record a build begins with, packed.
+requested ∷ Store → [WorkWrite] → ShortByteString
+requested s ws = packRequest (siPalette (sIdent s)) (concat [Discovery.progressEntries p | (_, Just (Discovery.WorkState p)) ← ws])
 
 prepare ∷ Bounds → Store → Window → Preparation → Planned
 prepare bounds s win p = planPreparation bounds (sCfg s) (sIdent s) (sRoots s) (pinnedRoots s) Ordinary p win

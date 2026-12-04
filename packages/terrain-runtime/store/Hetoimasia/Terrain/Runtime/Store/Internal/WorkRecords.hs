@@ -31,6 +31,7 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.WorkRecords
   , progressChunks
   , progressKeys
   , validWorkEntry
+  , packRequest
   , PrivatePage (..)
   , privatePageKey
   , privatePageOf
@@ -40,6 +41,7 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.WorkRecords
 import Control.Monad (guard)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
+import Data.ByteString.Short (ShortByteString, toShort)
 import Data.Int (Int64)
 import Data.Word (Word64, Word8)
 import Hetoimasia.Terrain.Cell (Cell, Column)
@@ -238,10 +240,10 @@ progress ∷ Palette → Codec ClosureProgress
 progress palette =
   as
     (\p → (progressBase p, (progressEntries p, (counts p, (digests p, progressPhase p)))))
-    ( \(base, (entries, ((held, (grown, (delta, (writes, (changed, gained))))), ((digest, (gainDigest, consumed)), at)))) →
-        ClosureProgress base entries at held grown delta writes changed gained digest gainDigest consumed
+    ( \(base, (asked, ((held, (grown, (delta, (writes, (changed, gained))))), ((digest, (gainDigest, consumed)), at)))) →
+        ClosureProgress base asked at held grown delta writes changed gained digest gainDigest consumed
     )
-    (authority &. entriesC &. (ranged PrivateBytes &. ranged GrownBytes &. ranged OutputBytes &. ranged Outputs &. ranged ChangedCells &. ranged GainedClasses) &. (word &. word &. only (within FinishedObligations) word) &. phase palette)
+    (authority &. entries palette &. (ranged PrivateBytes &. ranged GrownBytes &. ranged OutputBytes &. ranged Outputs &. ranged ChangedCells &. ranged GainedClasses) &. (word &. word &. only (within FinishedObligations) word) &. phase palette)
   where
     counts p = (progressBytes p, (progressGrown p, (progressDelta p, (progressWrites p, (progressChanged p, progressGained p)))))
     digests p = (progressDigest p, (progressGainDigest p, progressConsumed p))
@@ -250,13 +252,20 @@ progress palette =
         (\(Authority (ArenaId arena) (Revision content) (Revision knowledge) (Revision store)) → (arena, (content, (knowledge, store))))
         (\(arena, (content, (knowledge, store))) → Authority (ArenaId arena) (Revision content) (Revision knowledge) (Revision store))
         (word &. word &. word &. word)
+
+-- | The cells of a request, one or two.
+entries ∷ Palette → Codec [CellReplacement]
+entries palette = Codec (\es → BS.cons (fromIntegral (length es)) (BS.concat (map (put replacement) es))) $ \bs →
+  get byte bs >>= \case
+    (1, rest) → (\(a, rest') → ([a], rest')) <$> get replacement rest
+    (2, rest) → (\((a, b), rest') → ([a, b], rest')) <$> get (replacement &. replacement) rest
+    _ → Nothing
+  where
     replacement = as (\(CellReplacement at observed final) → (at, (observed, final))) (\(at, (observed, final)) → CellReplacement at observed final) (tile &. cell palette &. cell palette)
-    -- a request names one or two cells
-    entriesC = Codec (\es → BS.cons (fromIntegral (length es)) (BS.concat (map (put replacement) es))) $ \bs →
-      get byte bs >>= \case
-        (1, rest) → (\(a, rest') → ([a], rest')) <$> get replacement rest
-        (2, rest) → (\((a, b), rest') → ([a, b], rest')) <$> get (replacement &. replacement) rest
-        _ → Nothing
+
+-- | A request as the root set keeps it: at most 61 bytes, whatever its materials are called.
+packRequest ∷ Palette → [CellReplacement] → ShortByteString
+packRequest palette = toShort . put (entries palette)
 
 -- ---------------------------------------------------------------------------
 -- Keys and values

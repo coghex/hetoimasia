@@ -143,9 +143,9 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.State
   , pinRootOf
   ) where
 
+import Data.ByteString.Short (ShortByteString)
 import Data.Maybe (fromMaybe)
 import Data.Word (Word32, Word64)
-import Hetoimasia.Terrain.Changes (CellReplacement)
 import Hetoimasia.Terrain.Discovery (Authority (..), ClosureTaken, Header (..), headerBytes, maxBatchUpdates, worstEdgeWrites, worstEditReads, worstNarrowReads, worstPlaceReads)
 import Hetoimasia.Terrain.Residency (ArenaId, Revision (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format
@@ -294,10 +294,14 @@ pageSetElemBytes ∷ Int
 pageSetElemBytes = 64
 
 -- | The accounted bytes of the committed root record: its fixed fields (measured at most 123 bytes with the five tree checksums,
--- held to 512) and the loose list at its cap, a list of page numbers ('pageListCellBytes' each). A root set is retained whole
+-- held to 512), the request of a build and the loose list at its cap, a list of page numbers ('pageListCellBytes' each). A root set is retained whole
 -- by the store and, as the next root set, by the plan that builds it.
 rootRecordBytes ∷ Int
-rootRecordBytes = 512 + looseCap * pageListCellBytes
+rootRecordBytes = 512 + requestBytes + looseCap * pageListCellBytes
+
+-- | What the packed request of a build retains: 61 bytes, with the string and array headers (96), held to 128.
+requestBytes ∷ Int
+requestBytes = 128
 
 -- | What one entry of the active transaction's map of page states retains: a map node and the boxed page number (measured).
 pageStateEntryBytes ∷ Int
@@ -765,7 +769,7 @@ data Private
   | -- | A closure is prepared: the header it is pinned to with the candidate's record roots, and, once its records are complete, what
     -- the candidate has taken of them. Only the committed roots are read; a publication that changes a record tree ends the build.
     -- The request is the one the build began with: the build's own records cannot change it.
-    Building ![CellReplacement] !Pins !(Maybe Taking)
+    Building !ShortByteString !Pins !(Maybe Taking)
   | -- | The build ended without a switch. Maintenance frees the pages it made and deletes its records.
     Discarded
   | -- | The candidate is committed: the last version that reached the pages it replaced. Maintenance frees them once no reader is at

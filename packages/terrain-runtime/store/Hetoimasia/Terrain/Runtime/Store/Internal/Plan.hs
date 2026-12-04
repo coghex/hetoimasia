@@ -122,7 +122,7 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Plan
   ) where
 
 import Data.ByteString (ByteString)
-import Data.ByteString.Short (fromShort)
+import Data.ByteString.Short (ShortByteString, fromShort)
 import qualified Data.ByteString as BS
 import Control.Monad (filterM, foldM, join, mfilter)
 import Data.Int (Int64)
@@ -132,7 +132,6 @@ import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import Data.Word (Word16, Word64)
 import Hetoimasia.Terrain.Cell (Column)
-import Hetoimasia.Terrain.Changes (CellReplacement)
 import Hetoimasia.Terrain.Connectivity (Axis)
 import Hetoimasia.Terrain.Coordinate (TileCoord (..), axisValue)
 import qualified Hetoimasia.Terrain.Discovery as Discovery (entryBytes)
@@ -826,7 +825,7 @@ data Preparation = Preparation
   }
 
 -- | What a step does to the candidate. The first begins it for a request.
-data CandidateStep = CandidateBegins [CellReplacement] | CandidateKept | CandidateTakes [(RecordKey, Maybe Record)] | CandidateFolds !Int
+data CandidateStep = CandidateBegins ShortByteString | CandidateKept | CandidateTakes [(RecordKey, Maybe Record)] | CandidateFolds !Int
 
 -- | The roots a build adds to those a page must not be reachable from.
 privatePins ∷ Roots → [Pins]
@@ -1062,7 +1061,7 @@ planRecords bounds cfg ident roots pins staging win0 cls cand = settleAt bounds 
     prepared p finished' grown work' recRoots encoded = roots
       { rPrivate = case (work', rPrivate roots) of
           (Nothing, _) → NoBuild
-          (_, NoBuild) → Building (case prepCandidate p of CandidateBegins request → request; _ → []) (pinsFrom roots) Nothing
+          (_, NoBuild) → Building (case prepCandidate p of CandidateBegins request → request; _ → mempty) (pinsFrom roots) Nothing
           (_, Building request next taken) → Building request (pinsWith (refOf encoded) recRoots next) {pinFinished = finished'} (maybe taken (Just . counting) (prepTaken p))
           (_, ended) → ended
       }
