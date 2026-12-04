@@ -134,6 +134,8 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.State
   , Private (..)
   , pinsWith
   , rootsFromPins
+  , Taking (..)
+  , headerAgrees
   , RootRef (..)
   , pinsFrom
   , pinRef
@@ -430,7 +432,7 @@ upkeepPages = 1
 -- | The boundary changes one leaf holds: a length byte for the key and the value, the key's 9 bytes and a 4-byte change. They
 -- live in one leaf, so that the edit that makes them writes one more page and no path.
 maxPendingEntries ∷ Int
-maxPendingEntries = pagePayloadBytes `div` (2 + 9 + 4)
+maxPendingEntries = pagePayloadBytes `div` minEntryBytes
 
 -- | The most boundary changes held when an edit is admitted, so that its own fit: a write changes at most 14 boundaries, the upper end a
 -- run had and has and the six of each name it wrote and writes. While more are held, the owner runs maintenance before anything else.
@@ -748,6 +750,8 @@ data Roots = Roots
   , rRetiredPages ∷ !Word64
   , rHeld ∷ !Int
   -- ^ The boundary changes 'TreePending' holds.
+  , rFinished ∷ !Word64
+  -- ^ The obligations a closure finished that 'TreeTodo' still holds: the header counts the same ('headerAgrees').
   , rLoose ∷ [PageNo]
   , rRootCrcs ∷ [(TreeId, Word32)]
   -- ^ The checksum each tree's root page must carry, as published with the root: the anchor of the
@@ -762,13 +766,26 @@ data Private
     NoBuild
   | -- | A closure is prepared: the header it is pinned to with the candidate's record roots, and, once its records are complete, what
     -- the candidate has taken of them. Only the committed roots are read; a publication that changes a record tree ends the build.
-    Building !Pins !(Maybe ClosureTaken)
+    Building !Pins !(Maybe Taking)
   | -- | The build ended without a switch. Maintenance frees the pages it made and deletes its records.
     Discarded
   | -- | The candidate is committed: the last version that reached the pages it replaced. Maintenance frees them once no reader is at
     -- that version or an earlier one, and deletes the records.
     Switched {-# UNPACK #-} !Word64
   deriving stock (Eq, Show)
+
+-- | What the candidate of a complete preparation has taken. Every run an output writes is cleared first, so what the candidate holds after
+-- any step is part of the base or part of the result, and can be read back.
+data Taking
+  = Clearing !ClosureTaken
+  | Writing !ClosureTaken
+  deriving stock (Eq, Show)
+
+-- | Whether the header's queue is in order and counts the finished obligations the records hold.
+headerAgrees ∷ Roots → Bool
+headerAgrees r = hHead hdr <= hTail hdr && hConsumed hdr == rFinished r && hConsumed hdr <= hTail hdr - hHead hdr && (hRebuilt hdr || hConsumed hdr == 0) && (hReplaced hdr || not (hRebuilt hdr))
+  where
+    hdr = rHeader r
 
 -- | The root page of a tree.
 rootOf ∷ Roots → TreeId → Maybe PageNo
@@ -816,6 +833,7 @@ emptyRoots arena =
     , rLivePages = 0
     , rRetiredPages = 0
     , rHeld = 0
+    , rFinished = 0
     , rLoose = []
     , rRootCrcs = []
     }
@@ -840,12 +858,14 @@ data Pins = Pins
   -- ^ The used page space of the pinned version: no pinned tree reaches a page at or past it.
   , pinHeader ∷ !Header
   -- ^ The discovery header of the pinned version: what its records are checked against when a reader reads them.
+  , pinFinished ∷ {-# UNPACK #-} !Word64
+  -- ^ Its 'rFinished'.
   }
   deriving stock (Eq, Show)
 
 -- | What a reader of the committed roots pins.
 pinsFrom ∷ Roots → Pins
-pinsFrom r = Pins (rVersion r) (ref TreeRuns) (ref TreeLinks) (ref TreeTodo) (ref TreeOrder) (ref TreePending) (rHw r) (rHeader r)
+pinsFrom r = Pins (rVersion r) (ref TreeRuns) (ref TreeLinks) (ref TreeTodo) (ref TreeOrder) (ref TreePending) (rHw r) (rHeader r) (rFinished r)
   where
     ref t = case rootOf r t of
       Nothing → NoRoot
@@ -855,7 +875,8 @@ pinsFrom r = Pins (rVersion r) (ref TreeRuns) (ref TreeLinks) (ref TreeTodo) (re
 rootsFromPins ∷ Pins → Roots → Roots
 rootsFromPins p r =
   (withRecordRoots [(t, pinRootOf t p) | t ← recordTrees] r)
-    { rRootCrcs = [(t, c) | (t, c) ← rRootCrcs r, t `notElem` recordTrees] ++ [(t, c) | t ← recordTrees, RootRef _ c ← [pinRef t p]]
+    { rFinished = pinFinished p
+    , rRootCrcs = [(t, c) | (t, c) ← rRootCrcs r, t `notElem` recordTrees] ++ [(t, c) | t ← recordTrees, RootRef _ c ← [pinRef t p]]
     }
 
 -- | Pins whose record roots are those a step staged: a page the step wrote is found with its checksum, and any other is as it was.

@@ -16,6 +16,7 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Format
   , formatVersion
   , maxKeyBytes
   , minKeyBytes
+  , minEntryBytes
   , worstUpdatePages
   , windowPageOverhead
   , retireKeyBytes
@@ -106,11 +107,15 @@ retireEntryValueBytes = 12
 windowPageOverhead ∷ Int
 windowPageOverhead = 192
 
--- | The shortest encoded key any tree holds: the 8-byte sequence of the todo tree and start of a free extent. Held by the suite's key
--- table (the minimum of the lengths it prints), because the densest internal page, and so the largest packed overlay page,
--- follows from it.
+-- | The shortest key a page holds: the 8-byte sequence of the todo tree and start of a free extent. No page is written or read with a
+-- shorter one, because the densest internal page, and so the largest packed overlay page, follows from it.
 minKeyBytes ∷ Int
 minKeyBytes = 8
+
+-- | The fewest bytes a leaf entry takes, with its two lengths: a held boundary change's. No page is written or read with a smaller one,
+-- because the densest leaf, and so what a node kept parsed retains, follows from it.
+minEntryBytes ∷ Int
+minEntryBytes = 2 + 9 + 4
 
 -- | The longest encoded key a page holds. The longest real key is 52 bytes (a
 -- source component node); the bound leaves room and is checked on decode.

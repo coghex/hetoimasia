@@ -188,11 +188,11 @@ encodePage ident (Page tree level (PageNo no) body)
     payloadOf (Inner es) = BS.concat <$> traverse innerEntry es
     payloadOf (List v ps) = Right (BS.concat (le64 v : [le64 p | PageNo p ← ps]))
     leafEntry (k, v)
-      | BS.length k < 1 || BS.length k > maxKeyBytes = Left (KeyLength (BS.length k))
-      | BS.length v > maxValueBytes = Left (ValueLength (BS.length v))
+      | BS.length k < minKeyBytes || BS.length k > maxKeyBytes = Left (KeyLength (BS.length k))
+      | BS.length v > maxValueBytes || 2 + BS.length k + BS.length v < minEntryBytes = Left (ValueLength (BS.length v))
       | otherwise = Right (BS.concat [BS.pack [fromIntegral (BS.length k), fromIntegral (BS.length v)], k, v])
     innerEntry (k, Child (PageNo c) crc)
-      | BS.length k < 1 || BS.length k > maxKeyBytes = Left (KeyLength (BS.length k))
+      | BS.length k < minKeyBytes || BS.length k > maxKeyBytes = Left (KeyLength (BS.length k))
       | otherwise = Right (BS.concat [BS.singleton (fromIntegral (BS.length k)), k, le64 c, le32 crc])
 
 -- | Decode and fully validate one page. The arguments are the identity the page
@@ -247,8 +247,8 @@ decodePage ident total expected bs
           | otherwise = Left (BadLength (BS.length rest))
         go k rest acc = case BS.unpack (BS.take 2 rest) of
           [kl, vl]
-            | kl < 1 || fromIntegral kl > maxKeyBytes → Left (KeyLength (fromIntegral kl))
-            | fromIntegral vl > maxValueBytes → Left (ValueLength (fromIntegral vl))
+            | fromIntegral kl < minKeyBytes || fromIntegral kl > maxKeyBytes → Left (KeyLength (fromIntegral kl))
+            | fromIntegral vl > maxValueBytes || 2 + fromIntegral kl + fromIntegral vl < minEntryBytes → Left (ValueLength (fromIntegral vl))
             | BS.length rest < 2 + fromIntegral kl + fromIntegral vl → Left (BadLength (BS.length rest))
             | otherwise →
                 let body = BS.drop 2 rest
@@ -263,7 +263,7 @@ decodePage ident total expected bs
           | otherwise = Left (BadLength (BS.length rest))
         go k rest acc = case BS.uncons rest of
           Just (kl, body)
-            | kl < 1 || fromIntegral kl > maxKeyBytes → Left (KeyLength (fromIntegral kl))
+            | fromIntegral kl < minKeyBytes || fromIntegral kl > maxKeyBytes → Left (KeyLength (fromIntegral kl))
             | BS.length body < fromIntegral kl + innerEntryTail → Left (BadLength (BS.length rest))
             | otherwise →
                 let key = BS.take (fromIntegral kl) body
@@ -351,7 +351,7 @@ validateSeparator tree k = case tree of
   TreeFree → ok (BS.length k == 8)
   TreeRetire → ok (BS.length k == retireKeyBytes && (BS.index k 0 == retireEntryTag || BS.index k 0 == retirePageTag))
   TreePending → ok (decodeBound k /= Nothing)
-  TreeOrder | not (isAreaKey k) → ok (k == finishedKey || decodeBound k /= Nothing || decodeAreaGroup k /= Nothing || BS.length k == areaCellKeyBytes)
+  TreeOrder | not (isAreaKey k) → ok (decodeBound k /= Nothing || decodeAreaGroup k /= Nothing || BS.length k == areaCellKeyBytes)
   TreeWork → ok (decodeWorkKey k /= Nothing || privatePageOf k /= Nothing)
   _ → ok (decodeKey tree k /= Nothing)
   where

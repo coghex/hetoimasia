@@ -76,9 +76,9 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Records
   , decodeBoundChange
   , isAreaKey
   , areaEntries
+  , areaEnds
   , decodeAreaGroup
   , areaBlock
-  , finishedKey
   , areaClassAt
   , areaCellKeyBytes
   , decodeAreaCell
@@ -348,12 +348,16 @@ decodeValue _ (KeyTodo _) bs
       tile ← getTile bs 0
       let done = BS.index bs 24
       if done < edgeCount then Just (RecTodo (Todo tile done)) else Nothing
-decodeValue _ (KeyArea (TileCoord x y z)) bs
+decodeValue _ (KeyArea lower) bs
   | BS.length bs == 57
-  , let upper@(x1, y1, z1) = (getBiased bs 0, getBiased bs 8, getBiased bs 16)
-  , and [lo < hi && toInteger hi <= levelMaxExclusive | (lo, hi) ← [(axisValue x, x1), (axisValue y, y1), (axisValue z, z1)]] =
+  , let upper = (getBiased bs 0, getBiased bs 8, getBiased bs 16)
+  , areaEnds lower upper =
       RecArea upper <$> getRebuilt bs 24
 decodeValue _ _ _ = Nothing
+
+-- | Whether an area with this lower end may have this upper one.
+areaEnds ∷ TileCoord → (Int64, Int64, Int64) → Bool
+areaEnds (TileCoord x y z) (x1, y1, z1) = and [lo < hi && toInteger hi <= levelMaxExclusive | (lo, hi) ← [(axisValue x, x1), (axisValue y, y1), (axisValue z, z1)]]
 
 -- | Three big-endian bytes.
 getBe24 ∷ ByteString → Int → Word32
@@ -382,10 +386,6 @@ runSourceTag = 3
 areaTag ∷ Word8
 areaTag = 0x10
 
--- | The key of the order's count of finished obligations, above every boundary and below every area.
-finishedKey ∷ ByteString
-finishedKey = BS.singleton 7
-
 -- | Whether a key of 'TreeOrder' is an area's (and not a boundary's).
 isAreaKey ∷ ByteString → Bool
 isAreaKey k = BS.length k == 25 && BS.index k 0 == areaTag
@@ -410,15 +410,15 @@ blockBits ∷ Int → Int
 blockBits c = 9 - 3 * (c `mod` 3)
 
 areaGroupKey ∷ [Int] → ByteString
-areaGroupKey = BS.pack . (8 :) . map (fromIntegral . (`div` 3))
+areaGroupKey classes = BS.pack (8 : map (fromIntegral . (`div` 3)) classes) <> BS.replicate 5 0
 
 -- | A group of size classes some area has.
 decodeAreaGroup ∷ ByteString → Maybe [Int]
 decodeAreaGroup k
-  | BS.length k == 4, BS.index k 0 == 8, all (<= 7) groups = Just groups
+  | BS.length k == 9, BS.index k 0 == 8, all (<= 7) groups, BS.all (== 0) (BS.drop 4 k) = Just groups
   | otherwise = Nothing
   where
-    groups = map fromIntegral (drop 1 (BS.unpack k))
+    groups = map fromIntegral (BS.unpack (BS.take 3 (BS.drop 1 k)))
 
 -- | The key of an area's group of size classes and the entries of the cells the area touches.
 areaEntries ∷ TileCoord → (Int64, Int64, Int64) → (ByteString, [(ByteString, ByteString)])
@@ -466,10 +466,8 @@ decodeAreaCell k v
       lower ← getTile k 37
       let upper = (getBiased v 0, getBiased v 8, getBiased v 16)
           (_, entries) = areaEntries lower upper
-      if ordered lower upper && (k, v) `elem` entries then Just (lower, upper) else Nothing
+      if areaEnds lower upper && (k, v) `elem` entries then Just (lower, upper) else Nothing
   | otherwise = Nothing
-  where
-    ordered (TileCoord x y z) (x1, y1, z1) = axisValue x < x1 && axisValue y < y1 && axisValue z < z1
 
 -- | The key of a boundary: every boundary of one kind and axis is adjacent, in ascending order.
 encodeBound ∷ Boundary → Axis → Int64 → ByteString
@@ -586,7 +584,6 @@ validateEntry palette tree total k v = case tree of
     | otherwise → maybe (Left MalformedValue) (const (Right ())) (decodeRetire total k v)
   TreePending → boundary (decodeBoundChange v)
   TreeOrder
-    | k == finishedKey → maybe (Left MalformedValue) (const (Right ())) (decodeBoundCount v)
     | Just _ ← decodeAreaGroup k → maybe (Left MalformedValue) (const (Right ())) (decodeBoundCount v)
     | BS.length k == areaCellKeyBytes → maybe (Left MalformedValue) (const (Right ())) (decodeAreaCell k v)
     | not (isAreaKey k) → boundary (decodeBoundCount v)

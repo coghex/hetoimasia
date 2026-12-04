@@ -41,7 +41,7 @@ import Hetoimasia.Terrain.Residency (Revision (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format (PageNo)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Model
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan
-import Hetoimasia.Terrain.Runtime.Store.Internal.State (StoreSpec, Private (..), Roots (rPrivate, rRetiredPages, rWork), cfgUsablePages)
+import Hetoimasia.Terrain.Runtime.Store.Internal.State (Taking (..), StoreSpec, Private (..), Roots (rPrivate, rRetiredPages, rWork), cfgUsablePages)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Tree
 import Hetoimasia.Terrain.Source (CellSpec (..), LayerSpec (..), PatchSpec (..), SourceSpec (..))
 import Hetoimasia.Terrain.Shape (mkShapeId)
@@ -118,7 +118,8 @@ data Place = Closing !Phase | Applying !Int | Ended
 
 placeOf ∷ H → Either String Place
 placeOf h = case rPrivate (storeRoots (hStore h)) of
-  Building _ (Just taken) → Right (Applying (takenWrites taken))
+  Building _ (Just (Clearing taken)) → Right (Applying (takenWrites taken))
+  Building _ (Just (Writing taken)) → Right (Applying (takenWrites taken))
   Building _ Nothing →
     go (storeWindow (hStore h))
   _ → Right Ended
@@ -138,12 +139,13 @@ runOut pace env h = case stepPlan pace env h of
   Right Nothing → Left "the build ended with no refusal"
   Left why → Right (h, why)
 
--- | Steps of the live build until the backing cannot hold the next: the build ended, and why.
-exhaust ∷ Pace → Env → H → Either String (H, CapacityWhy)
+-- | Steps of the live build until the backing cannot hold the next: the build ended, why, and what the same step is when the plan that ends
+-- the build may hold one byte less than it needs.
+exhaust ∷ Pace → Env → H → Either String (H, CapacityWhy, BuildStep)
 exhaust pace@(Pace bounds _) env h = do
   (planned, win, _) ← fillFrom h (storeWindow (hStore h)) (\w → case planBuildStepWith bounds env (hStore h) w of BuildBy p → p; BuildExhausted _ p → p; BuildEnded → NoWork)
   case (planned, planBuildStepWith bounds env (hStore h) win) of
-    (Planned plan, BuildExhausted why _) → (\h' → (h', why)) <$> committed h plan
+    (Planned plan, BuildExhausted why _) → (\h' → (h', why, planBuildStepWith bounds {bdRamBytes = ramTotal (mRam (plMeasure plan)) - 1} env (hStore h) win)) <$> committed h plan
     (Planned plan, _) → committed h plan >>= exhaust pace env
     (other, _) → Left ("the build was not ended: " <> take 400 (show other))
 

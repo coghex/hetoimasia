@@ -102,7 +102,6 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Plan
   , workFor
   , missingWork
   , candidateHeld
-  , finishedCount
   , whyMissing
   , planWriteProbe
   , writeProbePattern
@@ -140,7 +139,6 @@ import Hetoimasia.Terrain.Discovery
   , Authority (..)
   , Boundary
   , Candidate
-  , ClosureTaken
   , WorkFetch (..)
   , WorkKey (..)
   , WorkLookup (..)
@@ -828,7 +826,7 @@ data Staging = ApplyWrites | FoldPending !Int | Prepare !Preparation
 data Preparation = Preparation
   { prepCandidate ∷ !CandidateStep
   , prepEntries ∷ [(ByteString, Maybe ByteString)]
-  , prepTaken ∷ !(Maybe ClosureTaken)
+  , prepTaken ∷ !(Maybe Taking)
   , prepReleased ∷ [PageNo]
   }
 
@@ -872,13 +870,16 @@ planRecords bounds cfg ident roots pins staging win0 cls cand = settleAt bounds 
   -- The record trees.
   let edit0 = planEdit bounds overlayBudgetRecord win
       roots0 = Map.fromList [(t, Disk <$> maybe (rootOf roots t) (pinRootOf t) candidate) | t ← recordTrees]
-  (rootsRec, editR) ← case staging of
+  (rootsRec, editR, finished) ← case staging of
     ApplyWrites → applyWrites palette (hRebuilt hdr) edit0 roots0 writes
-    FoldPending n → foldPending n edit0 roots0
+    FoldPending n → unfinished <$> foldPending n edit0 roots0
     Prepare p → case prepCandidate p of
-      CandidateKept → Right (roots0, edit0)
+      CandidateKept → Right (roots0, edit0, 0)
       CandidateTakes ws → canonicalWrites palette ws >>= applyWrites palette True edit0 roots0
-      CandidateFolds n → foldPending n edit0 roots0
+      CandidateFolds n → unfinished <$> foldPending n edit0 roots0
+  finished' ← counted (maybe (rFinished roots) pinFinished candidate) finished
+  -- an edit's header counts the finished obligations its writes leave
+  if isNothing preparation && hConsumed next /= finished' then refuse (Invalid UnsupportedRecordKind) else pure ()
   -- a preparation changes the candidate's held changes, never the committed ones
   (held', edit1) ← if isJust preparation || Map.lookup TreePending rootsRec == Map.lookup TreePending roots0
     then Right (rHeld roots, editR)
@@ -965,6 +966,7 @@ planRecords bounds cfg ident roots pins staging win0 cls cand = settleAt bounds 
             releasedEdit ← case given of
               [] → Right bkEdit3
               _ → do
+                mapM_ (\pg@(PageNo n) → if n >= rHw roots then refuse (Integrity (RetiredPageLive pg)) else Right ()) given
                 unread ← unreachable bounds fp cfg roots {rPrivate = NoBuild} pins RetiredPageLive FactRetirable win given bkEdit3
                 proven ← proving bounds fp win FactNotRetired (soleMark own) given unread
                 (overlap, edit) ← phase proven (overlapOf (fmap Disk (rFree roots)) (Set.fromList (tkPages tk ++ rLoose roots)) given)
@@ -980,7 +982,7 @@ planRecords bounds cfg ident roots pins staging win0 cls cand = settleAt bounds 
             if live' < 0 || free'' < 0 then refuse (Integrity CorruptCounters) else pure ()
             if length loose' > looseCap then refuse (Capacity (LooseExceeded (length loose'))) else pure ()
             let next' =
-                  sealRoots roots encoded $ (case preparation of Nothing → endBuild (withRecordRoots recRoots roots); Just p → prepared p work' recRoots encoded)
+                  sealRoots roots encoded $ (case preparation of Nothing → endBuild (withRecordRoots recRoots roots); Just p → prepared p finished' work' recRoots encoded)
                     { rVersion = version'
                     , rWork = work'
                     , rFree = free'
@@ -991,6 +993,7 @@ planRecords bounds cfg ident roots pins staging win0 cls cand = settleAt bounds 
                     , rLivePages = fromInteger live'
                     , rRetiredPages = fromInteger retired'
                     , rHeld = held'
+                    , rFinished = if isJust preparation then rFinished roots else finished'
                     , rLoose = loose'
                     }
                 windowN = windowSize win
@@ -1057,11 +1060,15 @@ planRecords bounds cfg ident roots pins staging win0 cls cand = settleAt bounds 
         other (marks, edit) k = (\(mark, edit') → (mark : marks, edit')) <$> phase edit (lookupKey TreeWork (fmap Disk (rWork roots)) (privatePageKey k pg))
     writeEntry (root, edit) (key, value) = phase edit (maybe (deleteKey TreeWork root key) (insertKey TreeWork root key) value)
     -- the build after a step: a first one begins it, pinned to the committed roots, and one that empties the tree ends its cleanup
-    prepared p work' recRoots encoded = roots
+    unfinished (r, e) = (r, e, 0)
+    counted before change = case toInteger before + toInteger (change ∷ Int) of
+      n | n < 0 → refuse (Integrity (RecordsContradict TreeTodo))
+        | otherwise → Right (fromInteger n ∷ Word64)
+    prepared p finished' work' recRoots encoded = roots
       { rPrivate = case (work', rPrivate roots) of
           (Nothing, _) → NoBuild
           (_, NoBuild) → Building (pinsFrom roots) Nothing
-          (_, Building next taken) → Building (pinsWith (refOf encoded) recRoots next) (maybe taken Just (prepTaken p))
+          (_, Building next taken) → Building (pinsWith (refOf encoded) recRoots next) {pinFinished = finished'} (maybe taken Just (prepTaken p))
           (_, ended) → ended
       }
     refOf encoded page = RootRef page . pageCrcOf <$> lookup page encoded
@@ -1122,6 +1129,7 @@ planSwitch bounds ident roots pins next hdr win0 = settleAt bounds fp win $ do
       knows = authKnowledge (hAuthority hdr) /= authKnowledge base
   version' ← maybe (refuse (Invalid VersionArithmetic)) pure (bumpWord (rVersion roots))
   authority ← maybe (refuse (Invalid RevisionArithmetic)) pure (nextAuthority base True knows)
+  if hConsumed hdr == pinFinished next then pure () else refuse (Integrity (RecordsContradict TreeWork))
   if (authContent authority, authKnowledge authority) /= (authContent (hAuthority hdr), authKnowledge (hAuthority hdr)) then refuse (Invalid InconsistentRevisions) else pure ()
   let delta = Delta base hdr {hAuthority = authority} True knows 0 []
   (held', edit) ← heldIn (fmap Disk (pinRootOf TreePending next)) (planEdit bounds overlayBudgetRecord win)
@@ -1175,9 +1183,7 @@ checkCounters ∷ Roots → P ()
 checkCounters roots = do
   let total = toInteger (rLivePages roots) + toInteger (rRetiredPages roots) + toInteger (rFreePages roots) + toInteger (length (rLoose roots))
   if total /= toInteger (rHw roots) then refuse (Integrity CorruptCounters) else pure ()
-  -- the header's queue counts no more finished obligations than it holds, and a history without a closure finishes none out of turn
-  let hdr = rHeader roots
-  if hHead hdr > hTail hdr || hConsumed hdr > (if hRebuilt hdr then hTail hdr - hHead hdr else 0) || (hRebuilt hdr && not (hReplaced hdr)) then refuse (Integrity CorruptCounters) else pure ()
+  if headerAgrees roots then pure () else refuse (Integrity CorruptCounters)
   if (rFree roots == Nothing) /= (rFreePages roots == 0) then refuse (Integrity CorruptCounters) else pure ()
   if (rRetire roots == Nothing) /= (rRetiredPages roots == 0) then refuse (Integrity CorruptCounters) else pure ()
   -- an ordinary plan refuses to add past the backlog bound and maintenance only lowers it, so a store a plan wrote never
@@ -1263,12 +1269,12 @@ canonicalWrites palette ws = do
           _ → refuse (Invalid (MalformedWrite k))
         Nothing → Right ()
 
--- | Apply the writes of a delta in key order, and the changes they make to how many records name each boundary.
-applyWrites ∷ Palette → Bool → Edit → RecordRoots → [(RecordKey, Maybe Record)] → P (RecordRoots, Edit)
+-- | Apply the writes of a delta in key order, and the changes they make to how many records name each boundary. The last part is the change
+-- in how many finished obligations there are.
+applyWrites ∷ Palette → Bool → Edit → RecordRoots → [(RecordKey, Maybe Record)] → P (RecordRoots, Edit, Int)
 applyWrites palette rebuilt edit0 roots0 writes = do
   (roots1, edit1, changes, finished) ← foldM one (roots0, edit0, Map.empty, 0) writes
-  (roots2, edit2) ← if finished == 0 then Right (roots1, edit1) else countFinished finished roots1 edit1
-  holdChanges (length writes > maxEditWrites) (Map.toAscList (Map.filter (/= 0) changes)) roots2 edit2
+  (\(roots2, edit2) → (roots2, edit2, finished)) <$> holdChanges (length writes > maxEditWrites) (Map.toAscList (Map.filter (/= 0) changes)) roots1 edit1
   where
     isFinished = \case Just (RecTodo (Todo _ 0)) → 1; _ → 0 ∷ Int
     one (roots, edit, changes, finished) (key, mrec) = do
@@ -1287,22 +1293,6 @@ applyWrites palette rebuilt edit0 roots0 writes = do
           count by m (kind, axis, v) = Map.insertWith (+) (encodeBound kind axis v) by m
           changes' = foldl' (count (-1)) (foldl' (count 1) changes (named mrec)) (named old)
       foldr seq () changes' `seq` Right (Map.insert tree root' roots, edit2, changes', finished + isFinished mrec - isFinished old)
-
--- | Change the count of finished obligations the order holds.
-countFinished ∷ Int → RecordRoots → Edit → P (RecordRoots, Edit)
-countFinished change roots edit0 = do
-  let root = join (Map.lookup TreeOrder roots)
-  (before, edit1) ← phase edit0 (lookupKeyWith True TreeOrder root finishedKey)
-  count ← maybe (Right 0) (maybe (refuse (Integrity (RecordsContradict TreeOrder))) Right . decodeBoundCount) before
-  let now = toInteger count + toInteger change
-  (order, edit2) ← if now < 0 then refuse (Integrity (RecordsContradict TreeOrder)) else phase edit1 (writeKnown TreeOrder root finishedKey before (if now == 0 then Nothing else Just (encodeBoundCount (fromInteger now))))
-  Right (Map.insert TreeOrder order roots, edit2)
-
--- | How many finished obligations the committed order counts, which the header must count too.
-finishedCount ∷ Window → (TreeId → Maybe PageNo) → Either Stop Word64
-finishedCount win rootFor = do
-  (found, _) ← runM (lookupKey TreeOrder (fmap Disk (rootFor TreeOrder)) finishedKey) (newEdit 0 win)
-  maybe (Right 0) (maybe (Left (Contradiction TreeOrder)) Right . decodeBoundCount) found
 
 -- | Move an area's entries in the boundary order to where its new ends put them. Only a closure writes an area.
 indexArea ∷ TileCoord → Maybe Record → Maybe Record → (Maybe Ref, Edit) → P (Maybe Ref, Edit)
@@ -1388,6 +1378,8 @@ planMaintenancePinned bounds cfg ident roots pins win0
       planned → planned
   | length (rLoose roots) > looseSoftCap = reclaim
   | Just kind ← ended = smaller (drain kind)
+  -- a reader is all that keeps the pages a switch replaced
+  | Switched v ← rPrivate roots, NoWork ← reclaim = BlockedByReader v (minimum (map pinVersion pins))
   | otherwise = reclaim
   where
     reclaim = planReclaimPinned bounds cfg ident roots pins win0

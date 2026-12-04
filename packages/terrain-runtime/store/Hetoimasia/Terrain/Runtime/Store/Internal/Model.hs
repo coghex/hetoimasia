@@ -91,6 +91,7 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Model
   , planMaintenanceWith
   , planMaintenance
   , maintenanceOwed
+  , discoveryOwed
   , upkeepOwed
   , planWriteProbeFor
   , WindowRefusal (..)
@@ -211,6 +212,7 @@ import Hetoimasia.Terrain.Discovery
   , beginClosureTraced
   , candidateReport
   , closureOpen
+  , pendingObligations
   , closureOutput
   , envLimits
   , stageNarrowingTraced
@@ -446,6 +448,10 @@ upkeepOwed s = rHeld (sRoots s) > pendingSoftCap
 maintenanceOwed ∷ Store → Bool
 maintenanceOwed s = upkeepOwed s || rRetiredPages (sRoots s) > 0 || (case rPrivate (sRoots s) of Discarded → True; Switched _ → True; _ → False)
 
+-- | Whether discovery has work: pending obligations, or a header whose count of them the next plan reports as corrupt.
+discoveryOwed ∷ Store → Bool
+discoveryOwed s = pendingObligations (rHeader (sRoots s)) > 0 || not (headerAgrees (sRoots s))
+
 -- | Plan the reclamation of the oldest retired pages the readers no longer hold.
 planMaintenance ∷ Store → Window → Planned
 planMaintenance = planMaintenanceWith standardBounds
@@ -623,7 +629,9 @@ planBuildStep = planBuildStepWith standardBounds
 planBuildStepWith ∷ Bounds → Env → Store → Window → BuildStep
 planBuildStepWith bounds env s win0 = case rPrivate roots of
   Building next taken → case withWindow s win0 (const (maybe (work next) (takes next) taken)) of
-    Refused (Capacity why@DiskFull {}) → BuildExhausted why (planDiscard standardBounds (sIdent s) roots (pinnedRoots s) win)
+    Refused (Capacity why@DiskFull {}) → case planDiscard bounds (sIdent s) roots (pinnedRoots s) win of
+      refused@(Refused _) → BuildBy refused
+      discard → BuildExhausted why discard
     planned → BuildBy planned
   _ → BuildEnded
   where
@@ -640,7 +648,7 @@ planBuildStepWith bounds env s win0 = case rPrivate roots of
           written rs ws = smaller (settleReads bounds fp win rs (prepare bounds s win (Preparation CandidateKept (workEntries s ws) Nothing [])))
        in case stepClosureTraced env hdr prov private allow of
             (Left refusal, _) → Refused (refusalOf refusal)
-            (Right ClosureFinished, _) → either unfinished (takes next . snd) (closureOpen hdr private)
+            (Right ClosureFinished, _) → either unfinished (takes next . Clearing . snd) (closureOpen hdr private)
             (Right (ClosureAdvanced ws), rs) → written rs ws
             -- the units before it stand, so a full window writes them instead of waiting
             (Right (ClosureSuspended missing ws), rs)
@@ -655,18 +663,33 @@ planBuildStepWith bounds env s win0 = case rPrivate roots of
       Left stop' → waiting bounds fp win noReads (stopWhy stop')
       Right held
         | held > pendingSoftCap → smaller (prepare bounds s win (Preparation (CandidateFolds (min foldUnitEntries units)) [] (Just taken) []))
-        | otherwise → go [] units taken
+        | otherwise → case taken of
+            Clearing t → clear [] units t
+            Writing t → go [] units t
       where
+        -- the run outputs come first; each deletes what it replaces, and the writes begin once none is left
+        clear acc n t = case if n > 0 then closureOutput (pinHeader next) private t else Right Nothing of
+          Right (Just ((key@(KeyRun _ _), _), t')) → clear ((key, Nothing) : acc) (n - 1) t'
+          Left (ClosureUnsupplied key)
+            | null acc || not (windowFull bounds win) → waiting bounds fp win noReads (missingWork (below s win) roots key)
+            | otherwise → taking acc (Clearing t)
+          Left _ → contradiction
+          Right _
+            | n == 0 → taking acc (Clearing t)
+            | otherwise → case closureOpen (pinHeader next) private of
+                Left why → unfinished why
+                Right (_, opened) | null acc → go [] units opened
+                                  | otherwise → taking acc (Writing opened)
         go acc n t = case if n > 0 then closureOutput (pinHeader next) private t else Right Nothing of
           Right (Just (write, t')) → go (write : acc) (n - 1) t'
           Left (ClosureUnsupplied key)
             | null acc || not (windowFull bounds win) → waiting bounds fp win noReads (missingWork (below s win) roots key)
-            | otherwise → taking acc t
+            | otherwise → taking acc (Writing t)
           Left _ → contradiction
           Right Nothing
             | null acc, Right (hdr, _) ← closureOpen (pinHeader next) private → planSwitch bounds (sIdent s) roots (pinnedRoots s) next hdr win0
             | null acc → contradiction
-            | otherwise → taking acc t
+            | otherwise → taking acc (Writing t)
         taking acc t = smaller (prepare bounds s win (Preparation (CandidateTakes (reverse acc)) [] (Just t) []))
     unfinished = \case
       ClosureUnsupplied key → waiting bounds fp win noReads (missingWork (below s win) roots key)
@@ -769,12 +792,7 @@ planDiscovery = planDiscoveryWith standardBounds
 planDiscoveryWith ∷ Bounds → Env → Store → Window → Planned
 planDiscoveryWith bounds env s win0 = withWindow s win0 $ \_ →
   let (fp, win, prov) = readPhase s win0
-      hdr = rHeader (sRoots s)
-   in case if hRebuilt hdr then finishedCount (below s win) (committedRoot s) else Right (hConsumed hdr) of
-        Left stop' → waiting bounds fp win noReads (stopWhy stop')
-        Right counted
-          | counted /= hConsumed hdr → Refused (Integrity CorruptCounters)
-          | otherwise → go fp win prov (min (allowWrites full) (windowWorkAtLeast discoveryUnitWrites win0))
+   in go fp win prov (min (allowWrites full) (windowWorkAtLeast discoveryUnitWrites win0))
   where
     full = allowanceOf (envLimits env)
     go fp win prov writes =
@@ -800,12 +818,14 @@ readCapped ∷ Bounds → Allowance → Allowance
 readCapped bounds a = a {allowReads = min (allowReads a) (bdMaxReads bounds)}
 
 -- | Run a planner over the committed provider, refusing a window of another store or
--- version before anything is read.
+-- version, or a header that miscounts its queue, before anything is read.
 withWindow ∷ Store → Window → (Provider → Planned) → Planned
 withWindow s win f = case windowRefusal (sIdent s) (rVersion (sRoots s)) win of
   Just WindowOfAnotherStore → Refused (Stale ForeignWindow)
   Just (WindowOfAnotherVersion a b) → Refused (Stale (StaleWindow a b))
-  Nothing → f (providerFor (below s win) (rHeader (sRoots s)) (committedRoot s))
+  Nothing
+    | headerAgrees (sRoots s) → f (providerFor (below s win) (rHeader (sRoots s)) (committedRoot s))
+    | otherwise → Refused (Integrity CorruptCounters)
 
 refusalOf ∷ Refusal → PlanRefusal
 refusalOf = refusalToPlan

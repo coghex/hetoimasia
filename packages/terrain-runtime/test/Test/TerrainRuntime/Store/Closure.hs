@@ -17,7 +17,7 @@ import Hetoimasia.Terrain.Coordinate (TileCoord (..), axisValue, tileCoord)
 import Hetoimasia.Terrain.Discovery hiding (Ordinary)
 import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..))
 import Hetoimasia.Terrain.Runtime.Backed.Gather (gatherPinLimit)
-import Hetoimasia.Terrain.Runtime.Store.Internal.Format (PageNo, TreeId (TreeOrder, TreePending, TreeWork), StoreIdentity (siPalette))
+import Hetoimasia.Terrain.Runtime.Store.Internal.Format (PageNo (..), TreeId (TreeOrder, TreePending, TreeWork), StoreIdentity (siPalette))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Model
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan
 import Hetoimasia.Terrain.Runtime.Store.Internal.State (Private (..), Roots (rHeader, rHw, rRuns), cfgUsablePages, maxClaimPages, maxWindowBytes, reservePages, txnRamLimit)
@@ -116,6 +116,13 @@ spec = describe "closures through the page-resident store" $ do
     (again, _) ← seal slow sealed {runH = after} [(tile 10 8 4, stone)]
     (drained, _) ← must (drain again)
     must (compareKnowledge drained [tile x 8 4 | x ← [5 .. 11]])
+  it "joins a run to the one above it, an output at a time: every step can be read back" $ do
+    run ← worked
+    (above, _) ← seal slow run [(tile 8 8 5, stone)]
+    ready ← must (cleaned (runH above))
+    (joined, places) ← seal slow above {runH = ready} [(tile 8 8 4, stone)]
+    length [() | Applying _ ← places] `shouldSatisfy` (> 1)
+    [upper | (KeyRun col 4, RecRunWith upper _) ← retainedRecords (runRef joined), Right col == mkColumn 8 8] `shouldBe` [6]
   it "abandons a build: the records and the pending work are as they were, its pages are given back, and the same cut can begin again" $ do
     run ← worked
     let env = runEnv run
@@ -141,6 +148,19 @@ spec = describe "closures through the page-resident store" $ do
     comparable (storeHeader (hStore after)) `shouldBe` comparable (retainedHeader (runRef edited))
     pendingObligations (storeHeader (hStore after)) `shouldSatisfy` (> 0)
 
+  it "says that a reader holds the pages a switch replaced, when only it does: after the release they are given back and the next cut begins" $ do
+    run ← worked
+    ready ← must (cleaned (runH run))
+    (tok, pinned) ← must (either (Left . show) Right (acquireReader (hStore ready)))
+    (cut, _) ← seal brisk run {runH = ready {hStore = pinned}} [(tile 8 8 4, stone)]
+    (held, _, _) ← must (fillWith (runH cut) (planMaintenance (hStore (runH cut))))
+    -- nothing is retired: the switch's pages are all that is left to give back
+    (\(_, _, n) → n) (leftOver (runH cut)) `shouldBe` 0
+    held `shouldSatisfy` \case BlockedByReader _ _ → True; _ → False
+    let (_, released) = releaseReader tok (hStore (runH cut))
+    after ← must (cleaned (runH cut) {hStore = released})
+    _ ← seal brisk cut {runH = after} [(tile 10 8 4, stone)]
+    pure ()
   it "answers every lookup from the pages it names, exactly as the in-memory provider does, never as absent without them" $ do
     run ← worked
     (cut, _) ← seal brisk run [(tile 8 8 4, stone)]
@@ -304,9 +324,11 @@ spec = describe "closures through the page-resident store" $ do
     let figures = [(need', limit) | Just rest ← map (stripPrefix "TxnPagesExceeded ") (tails why), [(need', rest')] ← [reads rest ∷ [(Int, String)]], [(limit, _)] ← [reads rest' ∷ [(Int, String)]]]
     figures `shouldSatisfy` \case [(need', 3)] → need' > 3; _ → False
     abandoned halfway >>= given roomy
-    (ended, full) ← begun small >>= must . exhaust slow (runEnv small)
+    (ended, full, tighter) ← begun small >>= must . exhaust slow (runEnv small)
     full `shouldSatisfy` \case DiskFull wanted free kept → wanted + kept > free; _ → False
     given small ended
+    -- the same end, refused for what it needs when its own allowance is a byte short
+    tighter `shouldSatisfy` \case BuildBy (Refused (Capacity (TxnRamExceeded need' limit))) → need' == limit + 1; _ → False
 
   it "goes on with a cut that maintenance ran beside, to the records it would have had" $ do
     run ← worked
@@ -320,8 +342,10 @@ spec = describe "closures through the page-resident store" $ do
 
   it "reads back every private record and every place a build can be at, and keeps the order of their keys" $ do
     let palette = siPalette (identFor junction)
-        far = maxBound ∷ Int64
+        -- the last coordinate of a tile
+        far = 2 ^ (62 ∷ Int) - 1 ∷ Int64
         box = BoxKey far far far
+        outside = BoxKey 0 maxBound 0
         at = tile 1 2 3
         node = RebuiltNode (Revision maxBound) at True
         area = Area at (far, far, far) node
@@ -330,7 +354,7 @@ spec = describe "closures through the page-resident store" $ do
         piece = PieceRun (RunValue (BodyExact stone) (Just node))
         phases =
           [ Seed 1 6 maxBound, Walk maxBound maxBound 5, Scan (Just box), Label box maxBound maxBound 6, OldAreas (Just (KeyArea at)), DeadArea area box, ProbeArea area box, SplitArea area box
-          , NewAreas (Just box) (Just area), Runs (Just (column, far)) (Just (Open column far far piece)), Runs Nothing (Just (Open column 0 1 (PieceAir node))), Todos maxBound, Roots (Just node)
+          , NewAreas (Just box) (Just area), Runs (Just (column, far)) (Just (Open column (far - 1) far piece)), Runs Nothing (Just (Open column 0 1 (PieceAir node))), Todos maxBound, Roots (Just node)
           , Links (Just link), SourceCheck node (Just link) maxBound (Just box), Counts (Just node), Complete
           ]
         two = [CellReplacement at stone slab, CellReplacement (tile 1 2 4) slab stone]
@@ -345,7 +369,9 @@ spec = describe "closures through the page-resident store" $ do
     map back (states <> others) `shouldBe` map (Just . snd) (states <> others)
     -- a place no step can be at is no progress
     let placed p = WorkState (ClosureProgress base two p 0 0 0 0 0 0 0 0 0 True)
-    map (\p → back (WorkProgress, placed p)) [Seed 3 0 0, Seed 0 7 0, Walk 0 0 6, Label box 0 0 7] `shouldBe` replicate 4 Nothing
+    map (\p → back (WorkProgress, placed p)) [Seed 3 0 0, Seed 0 7 0, Walk 0 0 6, Label box 0 0 7, Scan (Just outside), Runs Nothing (Just (Open column 1 1 piece))] `shouldBe` replicate 6 Nothing
+    -- nor is a box outside the world one a build has
+    map back [(WorkQueue 0, WorkWaiting outside), (WorkBox box, WorkMember (Just outside))] `shouldBe` [Nothing, Nothing]
     let keys = map fst others
     map (decodeWorkKey . encodeWorkKey) keys `shouldBe` map Just keys
     [compare (encodeWorkKey a) (encodeWorkKey b) | a ← keys, b ← keys] `shouldBe` [compare a b | a ← keys, b ← keys]
@@ -402,7 +428,11 @@ spec = describe "closures through the page-resident store" $ do
     -- the header counts a number of them the queue could hold, but does not
     let miscounted = h {hStore = modifyRoots (\r → r {rHeader = hdr {hConsumed = if hConsumed hdr == 0 then 1 else hConsumed hdr - 1}}) (hStore h)}
     hTail hdr - hHead hdr `shouldSatisfy` (>= 1)
-    (\(planned, _, _) → planned) <$> fillWith miscounted (planDiscovery env (hStore miscounted)) `shouldBe` Right (Refused (Integrity CorruptCounters))
+    -- it asks for discovery though it may count nothing pending, and no edit is judged by its count
+    discoveryOwed (hStore miscounted) `shouldBe` True
+    let corrupt p = (\(planned, _, _) → planned) <$> fillWith miscounted p `shouldBe` Right (Refused (Integrity CorruptCounters))
+    corrupt (planDiscovery env (hStore miscounted))
+    corrupt (\w → planRemoval env (hStore miscounted) w (tile 2 2 4))
     -- a build's place is one no step can be at
     halfway ← must (begin run (entriesOf run [(tile 8 8 4, stone)]))
     let s = hStore halfway
@@ -412,15 +442,22 @@ spec = describe "closures through the page-resident store" $ do
           (Planned plan, _, _) → commitPlan h' plan
           (other, _, _) → Left (take 300 (show other)))
     misplaced ← private halfway entries
+    -- a box it has queued lies outside the world
+    astray ← private halfway (encodeWork (siPalette (hIdent halfway)) (WorkQueue maxBound) (Just (WorkWaiting (BoxKey maxBound 0 0))))
+    fillWith astray (\w → case planBuildStep env (hStore astray) w of BuildBy planned → planned; _ → NoWork) `shouldSatisfy` \case Right (Refused (Integrity _), _, _) → True; Left why → "refused" `isInfixOf` why; _ → False
     (\(planned, _, _) → planned) <$> fillWith misplaced (\w → case planBuildStep env (hStore misplaced) w of BuildBy planned → planned; _ → NoWork) `shouldBe` Right (Refused (Integrity (RecordsContradict TreeWork)))
     -- a build claims a page the committed records are in: ending it gives the page back to no one
     root ← maybe (fail "no runs") pure (rRuns (storeRoots s))
     claimed ← private halfway [(privatePageKey PageMade root, Just privatePageMark)]
-    ended ← must (fillWith claimed (planAbandon (hStore claimed)) >>= \case (Planned plan, _, _) → commitPlan claimed plan; (other, _, _) → Left (take 300 (show other)))
+    -- and another one past the pages the store uses
+    beyond ← private halfway [(privatePageKey PageMade (PageNo (rHw (storeRoots s) + 40)), Just privatePageMark)]
+    let abandoned h' = must (fillWith h' (planAbandon (hStore h')) >>= \case (Planned plan, _, _) → commitPlan h' plan; (other, _, _) → Left (take 300 (show other)))
+    ended ← abandoned claimed
+    endedBeyond ← abandoned beyond
     let clearing h' n = case fillWith h' (planMaintenance (hStore h')) of
           Right (Planned plan, _, _) | n < (200 ∷ Int) → either Left (\h'' → clearing h'' (n + 1)) (commitPlan h' plan)
           Right (planned, _, _) → Right planned
           Left why → Left why
-    clearing ended 0 `shouldSatisfy` \case Right (Refused (Integrity _)) → True; _ → False
+    [clearing h' 0 | h' ← [ended, endedBeyond]] `shouldSatisfy` all (\case Right (Refused (Integrity _)) → True; _ → False)
   where
     toInteger' = toInteger . axisValue

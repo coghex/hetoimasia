@@ -5,7 +5,7 @@
 -- zeros, under one key each, so a write always replaces all of it.
 --
 -- @
--- key  0 chunk(1)                                         2
+-- key  0 chunk(8)                                         9
 --      1 box(24)        2 x(8) y(8) level(8)             25
 --      3 position(8)                                      9
 --      4 box(24)        7 box(24)                        25
@@ -17,7 +17,8 @@
 --      box(24)                                           24   -- a queued box
 --      flags(1)                                           1   -- a tally: known 1, gains 2
 --      number(8)                                          8
---      0                                                  1   -- a dissolved root, a gaining class, an output that deletes
+--      0                                                  1   -- a dissolved root, a gaining class
+--      zeros                                              4   -- an output that deletes, a page
 --      the record's own value                        9 .. 64   -- an output that writes
 -- @
 --
@@ -43,7 +44,7 @@ import Data.Int (Int64)
 import Data.Word (Word64, Word8)
 import Hetoimasia.Terrain.Cell (Cell, Column)
 import Hetoimasia.Terrain.Changes (CellReplacement (..))
-import Hetoimasia.Terrain.Coordinate (TileCoord)
+import Hetoimasia.Terrain.Coordinate (TileCoord, tileCoord)
 import Hetoimasia.Terrain.Discovery
 import Hetoimasia.Terrain.Palette (Palette, mkPackedBits, packCell, packedBits, unpackCell)
 import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..))
@@ -89,6 +90,21 @@ int = as fromIntegral fromIntegral signed
 byte ∷ Codec Word8
 byte = fixed 1 BS.singleton (Just . BS.head)
 
+-- | A codec that reads back only what passes.
+only ∷ (a → Bool) → Codec a → Codec a
+only ok c = c {get = \bs → get c bs >>= \r → if ok (fst r) then Just r else Nothing}
+
+-- | Three coordinates of a tile. A search may be made with any; only a tile's are read back.
+place ∷ Codec (Int64, Int64, Int64)
+place = only (\(x, y, z) → either (const False) (const True) (tileCoord (toInteger x) (toInteger y) (toInteger z))) triple
+
+triple ∷ Codec (Int64, Int64, Int64)
+triple = as (\(x, y, z) → (x, (y, z))) (\(x, (y, z)) → (x, y, z)) (signed &. signed &. signed)
+
+-- | A level, or the end past the last.
+level ∷ Codec Int64
+level = only (\z → toInteger z >= levelMin && toInteger z <= levelMaxExclusive) signed
+
 flag ∷ Codec Bool
 flag = fixed 1 (BS.singleton . fromIntegral . fromEnum) (\bs → case BS.head bs of 0 → Just False; 1 → Just True; _ → Nothing)
 
@@ -108,10 +124,10 @@ node ∷ Codec Node
 node = fixed 52 nodeBytes getNode
 
 box ∷ Codec BoxKey
-box = as (\(BoxKey z y x) → (z, (y, x))) (\(z, (y, x)) → BoxKey z y x) (signed &. signed &. signed)
+box = only (\(BoxKey z y x) → either (const False) (const True) (tileCoord (toInteger x) (toInteger y) (toInteger z))) (as (\(BoxKey z y x) → (z, y, x)) (\(z, y, x) → BoxKey z y x) triple)
 
 area ∷ Codec Area
-area = as (\(Area lower (x, y, z) name) → (lower, (x, (y, (z, name))))) (\(lower, (x, (y, (z, name)))) → Area lower (x, y, z) name) (tile &. signed &. signed &. signed &. node)
+area = only (\(Area lower upper _) → areaEnds lower upper) (as (\(Area lower upper name) → (lower, (upper, name))) (\(lower, (upper, name)) → Area lower upper name) (tile &. triple &. node))
 
 -- | A record key under the tag of its kind, in the order of 'RecordKey'.
 recordKey ∷ Codec RecordKey
@@ -151,7 +167,7 @@ runValue palette = as (\(RunValue body origin) → (body, origin)) (uncurry RunV
       BodySource → BS.singleton 3
 
 open ∷ Palette → Codec Open
-open palette = as (\(Open col lo hi piece) → (col, (lo, (hi, piece)))) (\(col, (lo, (hi, piece))) → Open col lo hi piece) (column &. signed &. signed &. pieceC)
+open palette = only (\(Open _ lo hi _) → lo < hi) $ as (\(Open col lo hi piece) → (col, (lo, (hi, piece)))) (\(col, (lo, (hi, piece))) → Open col lo hi piece) (column &. level &. level &. pieceC)
   where
     pieceC = Codec (\case PieceAir name → BS.cons 0 (put node name); PieceRun value → BS.cons 1 (put (runValue palette) value)) $ \bs →
       get byte bs >>= \case
@@ -172,7 +188,7 @@ phase palette = Codec to from
       ProbeArea old at → tagged 6 (area &. box) (old, at)
       SplitArea old at → tagged 7 (area &. box) (old, at)
       NewAreas after building → tagged 8 (optional box &. optional area) (after, building)
-      Runs from' building → tagged 9 (optional (column &. signed) &. optional (open palette)) (from', building)
+      Runs from' building → tagged 9 (optional (column &. level) &. optional (open palette)) (from', building)
       Todos next → tagged 10 word next
       Roots after → tagged 11 (optional node) after
       Links after → tagged 12 (optional recordKey) after
@@ -180,9 +196,8 @@ phase palette = Codec to from
       Counts after → tagged 14 (optional node) after
       Complete → BS.singleton 15
     tagged t c a = BS.cons t (put c a)
-    from bs = filtered =<< parsed bs
     -- a cursor outside its range is not one the code writes: the record is refused where it is read
-    filtered (p, rest) = if inRange p then Just (p, rest) else Nothing
+    from = get (only inRange (Codec to parsed))
     inRange = \case
       Seed index step _ → within 0 2 index && within 0 6 step
       Walk _ _ face → within 0 5 face
@@ -201,7 +216,7 @@ phase palette = Codec to from
         (6, rest) → with rest (area &. box) (uncurry ProbeArea)
         (7, rest) → with rest (area &. box) (uncurry SplitArea)
         (8, rest) → with rest (optional box &. optional area) (uncurry NewAreas)
-        (9, rest) → with rest (optional (column &. signed) &. optional (open palette)) (uncurry Runs)
+        (9, rest) → with rest (optional (column &. level) &. optional (open palette)) (uncurry Runs)
         (10, rest) → with rest word Todos
         (11, rest) → with rest (optional node) Roots
         (12, rest) → with rest (optional recordKey) Links
@@ -246,14 +261,14 @@ progressChunks = 5
 
 -- | The keys of the control record's values, in order.
 progressKeys ∷ [ByteString]
-progressKeys = [BS.pack [0, fromIntegral i] | i ← [0 .. progressChunks - 1]]
+progressKeys = [BS.cons 0 (be64 (fromIntegral i)) | i ← [0 .. progressChunks - 1]]
 
 -- | The ordered bytes of a private key; those of the control record are the first of 'progressKeys'.
 encodeWorkKey ∷ WorkKey → ByteString
 encodeWorkKey = \case
-  WorkProgress → BS.pack [0, 0]
+  WorkProgress → BS.cons 0 (be64 0)
   WorkBox at → BS.cons 1 (put box at)
-  WorkColumn x y level → BS.cons 2 (put (signed &. signed &. signed) (x, (y, level)))
+  WorkColumn x y z → BS.cons 2 (put place (x, y, z))
   WorkQueue n → BS.cons 3 (be64 n)
   WorkClass at → BS.cons 4 (put box at)
   WorkCount name → BS.cons 5 (nodeBytes name)
@@ -267,7 +282,7 @@ decodeWorkKey bs = do
   case tag of
     0 | bs `elem` progressKeys → Just WorkProgress
     1 → whole box rest WorkBox
-    2 → whole (signed &. signed &. signed) rest (\(x, (y, level)) → WorkColumn x y level)
+    2 → whole place rest (\(x, y, z) → WorkColumn x y z)
     3 → whole word rest WorkQueue
     4 → whole box rest WorkClass
     5 → whole node rest WorkCount
@@ -297,7 +312,7 @@ encodeWork palette key record = case key of
       WorkWaiting at → put box at
       WorkCounted (Tally known gains) → BS.singleton (fromIntegral (fromEnum known + 2 * fromEnum gains))
       WorkNumber n → be64 n
-      WorkWrites written → maybe (BS.singleton 0) (encodeValue palette) written
+      WorkWrites written → maybe noRecord (encodeValue palette) written
 
 -- | The private record a key's value bytes hold; the control record's are its chunks joined in order.
 decodeWork ∷ Palette → WorkKey → ByteString → Maybe WorkRecord
@@ -314,7 +329,7 @@ decodeWork palette key bs = case key of
   WorkDissolved _ → mark
   WorkGain _ → mark
   WorkOutput k
-    | bs == BS.singleton 0 → Just (WorkWrites Nothing)
+    | bs == noRecord → Just (WorkWrites Nothing)
     | otherwise → WorkWrites . Just <$> decodeValue palette k bs
   _ → Nothing
   where
@@ -338,9 +353,13 @@ privatePageOf k
   where
     tag = BS.head k
 
--- | The value of a page's entry. Its length keeps a leaf of them no denser than a plan's charge for a page it holds parsed.
+-- | The value of a page's entry.
 privatePageMark ∷ ByteString
-privatePageMark = BS.replicate 4 0
+privatePageMark = noRecord
+
+-- | What an entry holds that has no more to say, where its key is short ('minEntryBytes'). No record is encoded so.
+noRecord ∷ ByteString
+noRecord = BS.replicate 4 0
 
 -- | Whether an entry of 'TreeWork' has a key and a value its kind takes.
 validWorkEntry ∷ Palette → ByteString → ByteString → Bool

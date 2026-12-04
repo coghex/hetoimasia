@@ -239,6 +239,9 @@ spec = describe "the private page codec against independent bytes" $ do
           val = airV 9
       dec (leaf 0 [(BS.empty, val)]) `shouldBe` Left (KeyLength 0)
       dec (leaf 0 [(BS.replicate 65 1, val)]) `shouldBe` Left (KeyLength 65)
+      -- no key, and no entry, is smaller than what a page's charges are sized from
+      dec (leaf 0 [(BS.replicate (minKeyBytes - 1) 1, val)]) `shouldBe` Left (KeyLength (minKeyBytes - 1))
+      dec (leaf 0 [(BS.replicate minKeyBytes 1, BS.replicate (minEntryBytes - 3 - minKeyBytes) 1)]) `shouldBe` Left (ValueLength (minEntryBytes - 3 - minKeyBytes))
       dec (leaf 0 [(key, BS.replicate 65 1)]) `shouldBe` Left (ValueLength 65)
       dec (leaf 0 [(BS.append key (BS.pack [1]), val)]) `shouldBe` Left MalformedKey
       dec (leaf 0 [(key, BS.append val (BS.pack [1]))]) `shouldBe` Left MalformedValue
@@ -289,7 +292,7 @@ spec = describe "the private page codec against independent bytes" $ do
     it "refuses an entry whose declared lengths run past the payload, in a leaf and in an internal page" $ do
       let dec = decodePage ident0 total (PageNo 0)
       -- a leaf entry claiming a 60-byte value with one byte left; an internal entry claiming a 24-byte key and no child
-      dec (buildPage 1 7 0 1 0 0 1 (BS.pack [1, 60, 7])) `shouldBe` Left (BadLength 3)
+      dec (buildPage 1 7 0 1 0 0 1 (BS.pack [8, 60, 7])) `shouldBe` Left (BadLength 3)
       dec (buildPage 1 7 0 2 0 1 1 (BS.concat [BS.singleton 24, BS.replicate 14 1])) `shouldBe` Left (BadLength 15)
     it "refuses each field of a retired-page index entry wrong in turn, and an internal page's key lengths" $ do
       let leaf t es = buildPage 1 7 0 1 t 0 (length es) (leafPayload es)
@@ -330,10 +333,10 @@ spec = describe "the private page codec against independent bytes" $ do
           badSeparators ∷ [(String, Word8, ByteString)]
           badSeparators =
             [ ("runs: 24 bytes of 0xFF", 0, BS.replicate 24 0xFF)
-            , ("runs: too short", 0, BS.replicate 7 1)
-            , ("links: a tag that is neither", 1, BS.pack [7, 0, 0])
-            , ("todo: not eight bytes", 2, BS.replicate 3 1)
-            , ("free: not eight bytes", 3, BS.replicate 7 1)
+            , ("runs: too short", 0, BS.replicate 9 1)
+            , ("links: a tag that is neither", 1, BS.cons 7 (BS.replicate 51 0))
+            , ("todo: not eight bytes", 2, BS.replicate 9 1)
+            , ("free: not eight bytes", 3, BS.replicate 9 1)
             , ("retire: nine bytes with a tag that is neither", 4, BS.replicate 9 1)
             , ("retire: eight bytes (the key an entry had before it was tagged)", 4, be64' 3)
             ]

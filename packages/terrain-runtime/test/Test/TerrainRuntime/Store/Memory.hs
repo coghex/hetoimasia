@@ -32,7 +32,7 @@ import Data.Word (Word64)
 import GHC.Stats (RTSStats (..), GCDetails (..), getRTSStats)
 import Hetoimasia.Terrain.Connectivity (Axis (..), ComponentKey, keyParameters, mkComponentKey)
 import Hetoimasia.Terrain.Coordinate (AxisCoord, axisFromInteger)
-import Hetoimasia.Terrain.Discovery (Authority (..), Boundary (..), ClosureTaken (..), Header (..), Node (..), ReadSet (..), Record (..), RecordKey (..), Root (..), RunBody (..), RunValue (..), Todo (..), headerBytes, maxBatchUpdates, runRecord, worstEdgeReads)
+import Hetoimasia.Terrain.Discovery (WorkKey (WorkProgress), Authority (..), Boundary (..), ClosureTaken (..), Header (..), Node (..), ReadSet (..), Record (..), RecordKey (..), Root (..), RunBody (..), RunValue (..), Todo (..), headerBytes, maxBatchUpdates, runRecord, worstEdgeReads)
 import Hetoimasia.Terrain.Cell (Cell (..), MaterialId, mkMaterialId)
 import Hetoimasia.Terrain.Palette (Palette, emptyPalette, internMaterial)
 import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..))
@@ -45,7 +45,7 @@ import Hetoimasia.Terrain.Runtime.Store.Internal.Plan (RamCharge (..), fingerpri
 import Hetoimasia.Terrain.Runtime.Store.Internal.Records
 import Hetoimasia.Terrain.Runtime.Store.Internal.State
 import Hetoimasia.Terrain.Runtime.Store.Internal.Tree
-import Hetoimasia.Terrain.Runtime.Store.Internal.WorkRecords (PrivatePage (..), privatePageKey, privatePageMark)
+import Hetoimasia.Terrain.Runtime.Store.Internal.WorkRecords (encodeWorkKey, PrivatePage (..), privatePageKey, privatePageMark)
 import System.Mem (performMajorGC)
 import Test.Hspec
 import Test.TerrainRuntime.Isolation (assertSequential)
@@ -481,6 +481,7 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
     (big 1 > 4000000000000000000, big 1 /= big 2) `shouldBe` (True, True)
   it "the shortest key any tree holds is minKeyBytes (the densest internal page, and so the largest overlay page, follows from it)" $ do
     let lengths = [BS.length (encodeKey (todoKey 5)), BS.length (fst (encodeFree 5 1)), BS.length (versionKey 5), BS.length (retiredKey (PageNo 5)), BS.length (encodeKey (runKey 1 1 1)), BS.length (encodeKey (linkKey (srcNode 1 1 1)))]
+          <> [BS.length (fst (areaEntries (tileAt 1 1 1) (3, 3, 3))), BS.length (encodeBound Content AxisX 1), BS.length (encodeWorkKey WorkProgress), BS.length (privatePageKey PageMade (PageNo 1))]
     minimum lengths `shouldBe` minKeyBytes
     maxPackedPayloadBytes `shouldBe` pagePayloadBytes + pagePayloadBytes `div` (1 + minKeyBytes + innerEntryTail)
   it "the worst overlay of a plan dominates the largest packed page, for every plan that writes up to a transaction's pages" $ do
@@ -593,8 +594,9 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
             , rOrder = pg 15
             , rPending = pg 16
             , rHeld = fromInteger (big i)
+            , rFinished = fromInteger (big (i + 6))
             , rWork = pg 17
-            , rPrivate = if full then Building (pinRecord True i) (Just (ClosureTaken (fromInteger (big i)) (Just (KeyLink (SrcNode (compKey 3 i)))) i (fromInteger (big (i + 1))))) else NoBuild
+            , rPrivate = if full then Building (pinRecord True i) (Just (Writing (ClosureTaken (fromInteger (big i)) (Just (KeyLink (SrcNode (compKey 3 i)))) i (fromInteger (big (i + 1)))))) else NoBuild
             , rHeader = headerOf i
             , rHw = fromInteger (big (i + 6))
             , rFreePages = fromInteger (big (i + 7))
@@ -604,7 +606,7 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
             , rRootCrcs = if full then [(t, fromInteger (big (i + k))) | (k, t) ← zip [10 ..] allTrees] else []
             }
     privateWeight = \case
-      Building p taken → length [() | t ← allTrees, Just _ ← [pinRootOf t p]] + hBytes (pinHeader p) + maybe 0 (\t → takenWrites t + maybe 0 (BS.length . encodeKey) (takenAfter t)) taken
+      Building p taken → length [() | t ← allTrees, Just _ ← [pinRootOf t p]] + hBytes (pinHeader p) + maybe 0 (\case Clearing t → takenWrites t; Writing t → takenWrites t + maybe 0 (BS.length . encodeKey) (takenAfter t)) taken
       _ → 0
     rootsWeight r = privateWeight (rPrivate r) + fromIntegral (rVersion r) + sum [fromIntegral q | PageNo q ← rLoose r] + sum [fromIntegral c | (_, c) ← rRootCrcs r] + length [() | Just _ ← map (rootOf r) allTrees] + hBytes (rHeader r) + fromIntegral (hHead (rHeader r))
     headerOf i = Header (Authority (ArenaId (fromInteger (big i))) (Revision (fromInteger (big (i + 1)))) (Revision (fromInteger (big (i + 2)))) (Revision (fromInteger (big (i + 3))))) (fromInteger (big (i + 4))) (fromInteger (big (i + 5))) (fromInteger (big (i + 6))) False False (fromInteger (big (i + 7)))
@@ -618,6 +620,7 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
         , pinPendingRef = pinned full i 5
         , pinHw = fromInteger (big (i + 8))
         , pinHeader = Header (Authority (ArenaId (fromInteger (big i))) (Revision (fromInteger (big (i + 1)))) (Revision (fromInteger (big (i + 2)))) (Revision (fromInteger (big (i + 3))))) (fromInteger (big (i + 4))) (fromInteger (big (i + 5))) (fromInteger (big (i + 6))) True True (fromInteger (big (i + 7)))
+        , pinFinished = fromInteger (big (i + 9))
         }
     pinned full i k = if full then RootRef (PageNo (fromInteger (big (i + k)))) (fromInteger (big (i + k + 5))) else NoRoot
     parsedNodeOf tree inner sup = either (error . show) id (parsedNode (Page tree (if inner then 1 else 0) (PageNo 1) (denseBodyOf tree inner sup)))
