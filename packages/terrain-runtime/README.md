@@ -1117,7 +1117,7 @@ the pages of every step decode. Readers see the committed version until then and
 | A closure while an ended build's pages or the held boundary changes wait for maintenance | `MaintenanceDue` |
 | A step larger than a limit | planned again with half the work; at the smallest unit, the capacity refusal with its need and its limit |
 | Too little backing for a step | `BuildExhausted`: the plan ends the build, the records and their obligations stand, and maintenance gives the build's pages back; if that plan does not fit its limits, its own refusal |
-| Records that contradict each other, a header that miscounts its finished obligations, or a candidate's that miscounts its bytes | an `Integrity` refusal, before anything is staged |
+| Records read together that contradict each other, a header that miscounts its finished obligations, or a candidate's that miscounts its bytes | an `Integrity` refusal, before anything is staged |
 | A build whose stored request is not the one it began with (the roots keep that one), or whose candidate does not hold the cells it asks for | an `Integrity` refusal at the switch: the committed version stands |
 | A stored number outside the range its writer produces (`Internal.Ranges`), or a boundary count that would leave its range | an integrity failure: nothing is added, written or answered |
 
@@ -1392,7 +1392,7 @@ maximum; the thin ones are named in the table.
 | `pageListCellBytes` | a cons cell and a boxed number | list of page numbers | 40 | 48 | 8 B |
 | `pageSetElemBytes` | a set node, the boxed number and the pointers | set of page numbers (the replaced pages of an edit) | 56 | 64 | 8 B |
 | `rootRecordBytes` | every root present, the header at its largest, every checksum, a live build with its request, the loose list at its cap of 1,024 distinct pages | with and without roots, with and without the loose list | 43,156 | 49,792 (512 + 128 + 1,024 cells) | 6,636 B |
-| `readerRecordBytes` | all three pinned roots, three checksums and the pinned version's header | with and without | 353 | 640 | 287 B |
+| `readerRecordBytes` | every record root pinned with its checksum, and the pinned version's header | with and without | 353 | 640 | 287 B |
 | `writeRetainedBytes` | a source-node key and a source-node child, each with ALL THREE optional coordinates populated, held three times at once (the candidate's list, the planner's map, its canonical list) | every one of the 32 pairings of a key kind and a record kind the planner accepts | 560 (272 with no optional coordinate) | 640 | 80 B |
 | `hotNodeBytes` | the densest valid page of any tree: 270 changes of 9 + 4 bytes fill a leaf of the pending tree | the densest leaf and internal page of every tree and kind | 30,339 | 32,768 | 2,429 B |
 | `pageStateEntryBytes` | every state is nullary: one cost | the four states | 64 | 80 | 16 B |
