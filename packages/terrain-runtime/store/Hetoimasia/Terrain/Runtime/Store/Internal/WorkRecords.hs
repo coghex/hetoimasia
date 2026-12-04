@@ -227,16 +227,18 @@ phase palette = Codec to from
     with ∷ ByteString → Codec a → (a → Phase) → Maybe (Phase, ByteString)
     with rest c make = (\(a, rest') → (make a, rest')) <$> get c rest
 
--- | The control record: at most 306 bytes, with two entries and the longest phase.
+-- | The control record: at most 305 bytes, with two entries and the longest phase.
 progress ∷ Palette → Codec ClosureProgress
 progress palette =
   as
-    (\p → (progressBase p, (progressEntries p, (counts p, (digests p, (progressGains p, progressPhase p))))))
-    ( \(base, (entries, ((held, (grown, (delta, (writes, (changed, gained))))), ((digest, (gainDigest, consumed)), (gains, at))))) →
-        ClosureProgress base entries at held grown delta writes changed gained digest gainDigest consumed gains
+    (\p → (progressBase p, (progressEntries p, (counts p, (digests p, progressPhase p)))))
+    ( \(base, (entries, ((held, (grown, (delta, (writes, (changed, gained))))), ((digest, (gainDigest, consumed)), at)))) →
+        ClosureProgress base entries at held grown delta writes changed gained digest gainDigest consumed
     )
-    (authority &. entriesC &. (int &. int &. int &. int &. int &. int) &. (word &. word &. word) &. flag &. phase palette)
+    (authority &. entriesC &. (count &. int &. count &. count &. count &. count) &. (word &. word &. word) &. phase palette)
   where
+    -- no figure but the change in bytes can be negative
+    count = only (>= 0) int
     counts p = (progressBytes p, (progressGrown p, (progressDelta p, (progressWrites p, (progressChanged p, progressGained p)))))
     digests p = (progressDigest p, (progressGainDigest p, progressConsumed p))
     authority =

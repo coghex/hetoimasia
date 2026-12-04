@@ -710,22 +710,28 @@ implicitRoot node = case node of
 findRoot ∷ Node → M (Node, Root)
 findRoot start = (\(node, root, _) → (node, root)) <$> walkToRoot start
 
--- | 'findRoot' with the number of links walked.
+-- | 'findRoot' with the number of links walked. The chain is held to what 'retainedFromRecords' requires of it: a class a closure made
+-- known ends at a known root, and in a history with a closure a root counts at least two to the power of the links beneath it.
 walkToRoot ∷ Node → M (Node, Root, Int)
 walkToRoot start = do
   rebuilt ← askRebuilt
-  go (if rebuilt then maxClosureChain else maxLinkChain) start (0 ∷ Int)
+  go rebuilt (if rebuilt then maxClosureChain else maxLinkChain) Nothing start (0 ∷ Int)
   where
-    go limit node depth
+    go rebuilt limit named node depth
       | depth > limit = corrupt (ChainTooLong start)
       | otherwise = do
           r ← getRec (KeyLink node)
+          -- the first name met that says its class is known
+          let known = case node of RebuiltNode _ _ True | isNothing named → Just node; _ → named
           case r of
             -- only the node asked for may be an implicit root: a child names a stored root, as 'retainedFromRecords' requires
             Nothing | depth == 0 → (\root → (node, root, 0)) <$> implicitRoot node
             Nothing → corrupt (MalformedRecord (KeyLink node))
-            Just (RecRoot root) → pure (node, root, depth)
-            Just (RecChild parent) → go limit parent (depth + 1)
+            Just (RecRoot root)
+              | rebuilt && toInteger (rootSize root) < 2 ^ depth → corrupt (ChainTooLong start)
+              | Just name ← known, not (rootKnown root) → corrupt (MalformedRecord (KeyLink name))
+              | otherwise → pure (node, root, depth)
+            Just (RecChild parent) → go rebuilt limit known parent (depth + 1)
             Just _ → corrupt (MalformedRecord (KeyLink node))
 
 -- | The result of joining two classes.

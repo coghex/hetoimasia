@@ -315,8 +315,8 @@ writeRetainedBytes ∷ Int
 writeRetainedBytes = 640
 
 -- | The most proof facts a plan's window carries: four for each page it may overwrite and one for each page a reclamation chunk consumes.
--- A page has at most three proofs (unreachable, not retired, not free), and the fourth covers the roots the proof of ONE page has
--- made when a checkpoint interrupts it, at most 'maxReaders' and one: 'FactOutOf' is dropped when the page's proof is complete.
+-- A page has one proof and, if it is replaced, one that the retired-page index does not hold it; the rest covers what the proof of ONE page has
+-- made when a checkpoint interrupts it: 'FactOutOf' is dropped when the page's proof is complete.
 maxProofFacts ∷ Int
 maxProofFacts = 4 * maxTxnPages + maxReclaimPages
 
@@ -525,7 +525,7 @@ readStepPages = 2 * readLandingPages (maxLevel + 1) - 1
 
 -- | The RAM the read facts of one plan may hold (as a retained continuation of its RAM charge): a read set past it is the typed,
 -- shrinkable 'TxnRamExceeded' of a discovery batch (the work halves). A standalone removal reads at most 'worstEditReads' records
--- and a discovery unit at most 'worstEdgeReads', each 'recordFactBytes' (30 KB and 20 KB): neither can reach it.
+-- and a discovery unit at most 'worstEdgeReads', each 'recordFactBytes' (57 KB and 38 KB): neither can reach it.
 maxReadFactBytes ∷ Int
 maxReadFactBytes = 1024 * 1024
 
@@ -775,10 +775,10 @@ data Private
   deriving stock (Eq, Show)
 
 -- | What the candidate of a complete preparation has taken. Every run an output writes is cleared first, so what the candidate holds after
--- any step is part of the base or part of the result, and can be read back.
+-- any step is part of the base or part of the result, and can be read back. Each has the change in retained bytes its writes have made.
 data Taking
-  = Clearing !ClosureTaken
-  | Writing !ClosureTaken
+  = Clearing !Int !ClosureTaken
+  | Writing !Int !ClosureTaken
   deriving stock (Eq, Show)
 
 -- | Whether the header's queue is in order and counts the finished obligations the records hold.

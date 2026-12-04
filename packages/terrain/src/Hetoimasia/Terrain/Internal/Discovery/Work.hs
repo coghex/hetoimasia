@@ -157,8 +157,6 @@ data ClosureProgress = ClosureProgress
   -- ^ The sum of the hashes of every gaining class.
   , progressConsumed ∷ !Word64
   -- ^ Obligations the closure finishes.
-  , progressGains ∷ !Bool
-  -- ^ Whether known space gains volume.
   }
   deriving stock (Eq, Show)
 

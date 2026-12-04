@@ -70,6 +70,7 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Records
   , validateEntry
   , encodeBound
   , decodeBound
+  , nodeBytesLength
   , encodeBoundCount
   , decodeBoundCount
   , encodeBoundChange
@@ -200,6 +201,10 @@ getColumn bs off = either (const Nothing) Just (mkColumn (toInteger (getBiased b
 optionalBytes ∷ Maybe AxisCoord → ByteString
 optionalBytes Nothing = BS.replicate 9 0
 optionalBytes (Just c) = BS.cons 1 (biased (axisValue c))
+
+-- | The bytes of every encoded node.
+nodeBytesLength ∷ Int
+nodeBytesLength = 52
 
 nodeBytes ∷ Node → ByteString
 nodeBytes (SrcNode key) =
@@ -477,10 +482,11 @@ encodeBound kind axis v = BS.cons (fromIntegral (3 * kindCode + fromEnum axis)) 
 
 decodeBound ∷ ByteString → Maybe (Boundary, Axis, Int64)
 decodeBound k
-  | BS.length k == 9, code < 6 = Just (if code < 3 then Content else Name, toEnum (code `mod` 3), getBiased k 1)
+  | BS.length k == 9, code < 6, toInteger at >= levelMin, toInteger at <= levelMaxExclusive = Just (if code < 3 then Content else Name, toEnum (code `mod` 3), at)
   | otherwise = Nothing
   where
     code = fromIntegral (BS.index k 0) ∷ Int
+    at = getBiased k 1
 
 -- | How many records name a boundary; a boundary none names has no entry.
 encodeBoundCount ∷ Word64 → ByteString

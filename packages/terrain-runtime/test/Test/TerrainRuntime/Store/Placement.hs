@@ -20,7 +20,7 @@ import Hetoimasia.Terrain.Runtime.Store.Internal.Format (PageNo (..), TreeId (..
 import Hetoimasia.Terrain.Runtime.Store.Internal.Model
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan (Bounds (..), CapacityWhy (..), Measure (..), PlanRefusal (..), Plan (..), Planned (..), ramTotal, standardBounds)
 import Hetoimasia.Terrain.Runtime.Store.Internal.State (Roots (..), bookkeepingReserve, cfgUsablePages, maxClaimPages, maxEditReads, maxEditWrites, maxRetiredPages, maxWindowBytes, reservePages, txnRamLimit, windowPageBytes)
-import Hetoimasia.Terrain.Runtime.Store.Internal.Tree (Window, windowInsert)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Tree (Window, readFactOverheadBytes, recordFactBytes, windowInsert)
 import Hetoimasia.Terrain.Shape (CornerMask, mkCornerMask, mkShapeId)
 import Hetoimasia.Terrain.Source (Source, defaultSourceLimits, mkSource)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan (Delta (..))
@@ -229,6 +229,18 @@ boundsSpec = describe "the joint edit's bounds, counted from the one explicit-ed
     (pagesWritten, w * worstUpdatePages (maxLevel + 1) + 2 + bookkeepingReserve) `shouldBe` (240, 240)
     minimumRemovalPages `shouldBe` pagesWritten
     (windowNeed, pagesWritten <= maxTxnPages) `shouldBe` (1635136, True)
+  it "charges the reads it keeps at no less than the largest mix of them an edit can make" $ do
+    -- an answer's packed bytes: a floor leaves the run's record and the answer itself, and a link, an area and a successor leave one
+    let packed question answer = question + answer + readFactOverheadBytes
+        chain = (worstNarrowReads - 3) `div` 3
+        floors = packed 24 64 + packed 24 (8 + 64)
+        link = packed 52 53
+        area = packed 26 (2 + 25 + 57)
+        successor = packed (2 + 52) (2 + 52 + 53)
+        placement = placeCellReads * floors + 2 * chain * link + 2 * area + 12 * packed 24 64
+        narrowing = 3 * floors + 3 * chain * link
+    (recordFactBytes, maximum [link, area, successor, packed 24 64]) `shouldBe` (successor, successor)
+    (max placement narrowing <= maxEditReads * recordFactBytes) `shouldBe` True
   it "rests under the approved ceilings: the pages, the window bytes and the RAM stay at the values they have and each is the smallest 64 KiB step that holds its account" $ do
     (maxTxnPages, maxWindowBytes, txnRamLimit) `shouldBe` (256, 1638400, 4784128)
     -- the window holds the account, and the step below it fails

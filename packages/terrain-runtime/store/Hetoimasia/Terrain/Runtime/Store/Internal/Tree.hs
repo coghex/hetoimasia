@@ -51,6 +51,7 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Tree
   , windowBelow
   , windowTrust
   , Fact (..)
+  , Owner (..)
   , Fingerprint (..)
   , Facts (..)
   , PackedReads (..)
@@ -188,10 +189,11 @@ import Data.IntMap.Strict (IntMap)
 import qualified Data.IntMap.Strict as IntMap
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
+import Data.Maybe (isJust)
 import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Int (Int64)
-import Data.Word (Word32, Word64)
+import Data.Word (Word32, Word64, Word8)
 import Hetoimasia.Terrain.Cell (Column)
 import Hetoimasia.Terrain.Connectivity (Axis)
 import Hetoimasia.Terrain.Coordinate (TileCoord)
@@ -200,7 +202,7 @@ import Hetoimasia.Terrain.Palette (Palette, emptyPalette)
 import Hetoimasia.Terrain.Residency (ArenaId (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format
 import Hetoimasia.Terrain.Runtime.Store.Internal.Page
-import Hetoimasia.Terrain.Runtime.Store.Internal.Records (be64, decodeKey, decodeValue, encodeBound, encodeKey, encodeValue, getBe64, getLe32, treeOfKey)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Records (be64, decodeKey, decodeValue, encodeBound, encodeKey, encodeValue, getBe64, getLe32, nodeBytesLength, treeOfKey)
 
 -- ---------------------------------------------------------------------------
 -- Window
@@ -311,18 +313,21 @@ windowWork = wWork
 windowWorkAtLeast ∷ Int → Window → Int
 windowWorkAtLeast unit w = max unit (wWork w)
 
+-- | What a page is proven to be out of: a tree (by its root), the list of a retirement entry, or an index that owns pages by number.
+data Owner = ByPath | ByList | ByRetired | ByMade | ByReplaced | ByExtent
+  deriving stock (Eq, Ord, Show)
+
 -- | A read-only fact about the committed and pinned state, established by a plan and remembered through a
 -- retry: the proofs that a page a plan is about to overwrite or free is not owned by anyone but the
--- allocator ('FactUnreachable', 'FactNotRetired', 'FactNotFree'), that a page a retirement entry names is
--- a record page no root reaches ('FactRetirable'), and that a page the entry consumed is gone from the
--- retired-page index ('FactGone'). Each is a function of the committed roots, the pinned roots and the pages
+-- allocator ('FactUnreachable'), that a page a retirement entry names is a record page no root reaches
+-- ('FactRetirable'), that a page a build gives back has no other owner ('FactReleasable'), and that a page the
+-- entry consumed is gone from the retired-page index ('FactGone'). Each is a function of the committed roots, the pinned roots and the pages
 -- of their trees and of nothing the plan stages: a lookup is made from a committed root ('Disk'), never from
 -- the edit's own.
 data Fact
   = FactUnreachable !PageNo
   | FactRetirable !PageNo
-  | FactNotRetired !PageNo
-  | FactNotFree !PageNo
+  | FactReleasable !PageNo
   | FactGone !Word64 !PageNo
   | -- | The page number is absent from the retired-page index of the committed roots: the proof an edit makes for each page it retires
     -- before it inserts the number, so that the insertion (of a key known to be absent) reads no neighbour.
@@ -330,10 +335,10 @@ data Fact
   | -- | A reclamation chunk smaller than the work limit was taken because the larger one passed the memo budget: a checkpoint carries the work
     -- limit it reduced to, so the next call starts at that size and not again at the larger one.
     FactChunk !Int
-  | -- | The progress of one 'FactUnreachable' or 'FactRetirable' proof: the page is not reachable from THIS root (the root's page).
-    -- A proof against every committed and pinned root is a unit for each, so that the window holds one root's paths at a time;
+  | -- | The progress of one proof of a page: THIS owner does not hold it (a tree is named by its root's page).
+    -- Each owner is a unit of its own, so that the window holds one landing at a time;
     -- the units of a page are dropped when its proof is complete.
-    FactOutOf !PageNo !PageNo
+    FactOutOf !PageNo !Owner !PageNo
   | -- | A MEMO of an edit's lookup in the given tree: the chain of pages from this page (the root of a neighbouring subtree, with the checksum its parent
     -- records) to its extreme leaf on one side (@True@: the leftmost) was read and every key of every page lay inside the bounds and the
     -- level the descent gave it. Pages are immutable and the bounds are values, so the fact does not depend on the path that led
@@ -384,7 +389,7 @@ packReads palette (ReadSet rs fl areas nexts bounds) =
 
 -- | The same reads, and how far a lookup of an area got.
 withAreaProgress ∷ TileCoord → ByteString → PackedReads → PackedReads
-withAreaProgress tile at (PackedReads rs fl os) = PackedReads rs fl (Map.insert (packAreaProgress tile) (toShort at) os)
+withAreaProgress tile at (PackedReads rs fl os) = PackedReads rs fl (Map.insert (packLookup (LookupArea tile)) (toShort (BS.cons progressTag at)) os)
 
 -- | Facts made from what a plan established and read: the reads are packed here, at creation.
 factsOf ∷ Fingerprint → [Fact] → ReadSet → Facts
@@ -416,10 +421,11 @@ fingerprintBytes = 9216
 factsRetainedBytes ∷ Facts → Int
 factsRetainedBytes (Facts _ fs pr) = fingerprintBytes + sum (map factBytesOf fs) + packedReadsBytes pr
 
--- | The accounted bytes of one remembered record fact: its key, its value and the entry around them. A fact is held in the
--- plan's RAM (as a retained continuation), never in the window's page bytes.
+-- | The accounted bytes of the largest answer a window keeps: the record after a link that is a link to a link, with the question (a kind, a tree
+-- and a node) and the answer (a tree, a length, a node and a child). It is held in the plan's RAM (as a retained continuation), never
+-- in the window's page bytes.
 recordFactBytes ∷ Int
-recordFactBytes = maxKeyBytes + maxValueBytes + readFactOverheadBytes
+recordFactBytes = (2 + nodeBytesLength) + (2 + nodeBytesLength + 1 + nodeBytesLength) + readFactOverheadBytes
 
 -- | What one packed fact costs beyond its key and value bytes: a map node and two byte-array headers with their padding. MEASURED
 -- (forced live heap, the suite's @Memory@ regression): at most 100 bytes; held to 128.
@@ -471,12 +477,12 @@ windowCheckpoint (Facts fp fs (PackedReads rs fl os)) w =
         , wReadOrdered = Map.union os (keptOf wReadOrdered)
         }
 
--- | The facts without the progress of a proof that is complete: a 'FactOutOf' of a page whose 'FactUnreachable' or 'FactRetirable'
+-- | The facts without the progress of a proof that is complete: a 'FactOutOf' of a page whose proof
 -- is known says nothing more. What stays is the progress of the proof a checkpoint interrupted, at most one page's.
 settled ∷ Set Fact → Set Fact
 settled fs = Set.filter live fs
   where
-    live (FactOutOf pg _) = not (Set.member (FactUnreachable pg) fs || Set.member (FactRetirable pg) fs)
+    live (FactOutOf pg _ _) = not (any (`Set.member` fs) [FactUnreachable pg, FactRetirable pg, FactReleasable pg])
     live _ = True
 
 -- | The window, with the facts it carries kept only if they were proven against this state.
@@ -511,13 +517,15 @@ windowReadFloor (c, z) w = case Map.lookup (packKey (KeyRun c z)) (wReadFloors w
 
 -- | The same for the area that holds a tile.
 windowReadArea ∷ TileCoord → Window → Maybe (Maybe Area)
-windowReadArea tile w = windowReadLookup (LookupArea tile) w $ \v → case unpackKeyed (windowPalette w) v of
+windowReadArea tile w = if isJust (windowAreaProgress tile w) then Nothing else windowReadLookup (LookupArea tile) w $ \v → case unpackKeyed (windowPalette w) v of
   Just (KeyArea lower, RecArea upper node) → Just (Area lower upper node)
   _ → Nothing
 
 -- | How far a lookup of a tile's area got before its pages were dropped.
 windowAreaProgress ∷ TileCoord → Window → Maybe ByteString
-windowAreaProgress tile w = fromShort <$> Map.lookup (packAreaProgress tile) (wReadOrdered w)
+windowAreaProgress tile w = case SBS.uncons =<< Map.lookup (packLookup (LookupArea tile)) (wReadOrdered w) of
+  Just (tag, at) | tag == progressTag → Just (fromShort at)
+  _ → Nothing
 
 -- | The same for the record of the least key above one.
 windowReadNext ∷ Maybe RecordKey → Window → Maybe (Maybe (RecordKey, Record))
@@ -564,8 +572,10 @@ packLookup = toShort . \case
   LookupRecord key → BS.cons 3 (encodeKey key)
   LookupFloor column v → BS.cons 4 (encodeKey (KeyRun column v))
 
-packAreaProgress ∷ TileCoord → ShortByteString
-packAreaProgress tile = toShort (BS.cons 5 (encodeKey (KeyArea tile)))
+-- | What a lookup of an area that has not finished holds in place of its answer, which replaces it. An answer begins with its tree's code,
+-- and no tree has this one.
+progressTag ∷ Word8
+progressTag = 0xFF
 
 -- | A key and its record from a packed answer: the code of the key's tree, its length, and the two.
 unpackKeyed ∷ Palette → ByteString → Maybe (RecordKey, Record)
@@ -819,7 +829,7 @@ recordFact f e = e {eFacts = f : eFacts e}
 recordProof ∷ Fact → PageNo → Edit → Edit
 recordProof f pg e = let kept = [x | x ← eFacts e, not (partOf x)] in foldr seq () kept `seq` e {eFacts = f : kept}
   where
-    partOf (FactOutOf p _) = p == pg
+    partOf (FactOutOf p _ _) = p == pg
     partOf _ = False
 
 -- | The facts this plan established so far, oldest first.

@@ -638,17 +638,17 @@ planBuildStepWith bounds env s win0 = case rPrivate roots of
     roots = sRoots s
     (fp, win, _) = readPhase s win0
     private = workFor (below s win) roots
-    units = min 64 (windowWorkAtLeast 1 win0)
+    units = min closureStepUnits (windowWorkAtLeast 1 win0)
     contradiction = Refused (Integrity (RecordsContradict TreeWork))
     -- the next private records, with the header the build is pinned to
     work next =
       let hdr = pinHeader next
           prov = providerFacts (below s win) hdr (committedRoot s)
-          allow = (readCapped bounds (editAllowance env)) {allowWrites = max closureUnitWrites units}
+          allow = (readCapped bounds (editAllowance env)) {allowWrites = closureStepUnits}
           written rs ws = smaller (settleReads bounds fp win rs (prepare bounds s win (Preparation CandidateKept (workEntries s ws) Nothing [])))
-       in case stepClosureTraced env hdr prov private allow of
+       in case stepClosureTraced units env hdr prov private allow of
             (Left refusal, _) → Refused (refusalOf refusal)
-            (Right ClosureFinished, _) → either unfinished (takes next . Clearing . snd) (closureOpen hdr private)
+            (Right ClosureFinished, _) → either unfinished (takes next . Clearing 0 . snd) (closureOpen hdr private)
             (Right (ClosureAdvanced ws), rs) → written rs ws
             -- the units before it stand, so a full window writes them instead of waiting
             (Right (ClosureSuspended missing ws), rs)
@@ -664,32 +664,32 @@ planBuildStepWith bounds env s win0 = case rPrivate roots of
       Right held
         | held > pendingSoftCap → smaller (prepare bounds s win (Preparation (CandidateFolds (min foldUnitEntries units)) [] (Just taken) []))
         | otherwise → case taken of
-            Clearing t → clear [] units t
-            Writing t → go [] units t
+            Clearing grown t → clear grown [] units t
+            Writing grown t → go grown [] units t
       where
         -- the run outputs come first; each deletes what it replaces, and the writes begin once none is left
-        clear acc n t = case if n > 0 then closureOutput (pinHeader next) private t else Right Nothing of
-          Right (Just ((key@(KeyRun _ _), _), t')) → clear ((key, Nothing) : acc) (n - 1) t'
+        clear grown acc n t = case if n > 0 then closureOutput (pinHeader next) private t else Right Nothing of
+          Right (Just ((key@(KeyRun _ _), _), t')) → clear grown ((key, Nothing) : acc) (n - 1) t'
           Left (ClosureUnsupplied key)
             | null acc || not (windowFull bounds win) → waiting bounds fp win noReads (missingWork (below s win) roots key)
-            | otherwise → taking acc (Clearing t)
+            | otherwise → taking acc (Clearing grown t)
           Left _ → contradiction
           Right _
-            | n == 0 → taking acc (Clearing t)
+            | n == 0 → taking acc (Clearing grown t)
             | otherwise → case closureOpen (pinHeader next) private of
                 Left why → unfinished why
-                Right (_, opened) | null acc → go [] units opened
-                                  | otherwise → taking acc (Writing opened)
-        go acc n t = case if n > 0 then closureOutput (pinHeader next) private t else Right Nothing of
-          Right (Just (write, t')) → go (write : acc) (n - 1) t'
+                Right (_, opened)
+                  | null acc → go grown [] units opened
+                  | otherwise → taking acc (Writing grown opened)
+        go grown acc n t = case if n > 0 then closureOutput (pinHeader next) private t else Right Nothing of
+          Right (Just (write, t')) → go grown (write : acc) (n - 1) t'
           Left (ClosureUnsupplied key)
             | null acc || not (windowFull bounds win) → waiting bounds fp win noReads (missingWork (below s win) roots key)
-            | otherwise → taking acc (Writing t)
+            | otherwise → taking acc (Writing grown t)
           Left _ → contradiction
           Right Nothing
-            | null acc, Right (hdr, _) ← closureOpen (pinHeader next) private → planSwitch bounds (sIdent s) roots (pinnedRoots s) next hdr win0
-            | null acc → contradiction
-            | otherwise → taking acc (Writing t)
+            | null acc → either unfinished (\(hdr, _) → planSwitch bounds (sIdent s) roots (pinnedRoots s) next grown hdr win0) (closureOpen (pinHeader next) private)
+            | otherwise → taking acc (Writing grown t)
         taking acc t = smaller (prepare bounds s win (Preparation (CandidateTakes (reverse acc)) [] (Just t) []))
     unfinished = \case
       ClosureUnsupplied key → waiting bounds fp win noReads (missingWork (below s win) roots key)
@@ -705,10 +705,10 @@ planAbandon s win = case rPrivate (sRoots s) of
   Building _ _ → withWindow s win (const (planDiscard standardBounds (sIdent s) (sRoots s) (pinnedRoots s) win))
   _ → NoWork
 
--- | The fewest private writes a step may be allowed, the most one unit of a closure makes: the unit that starts a class writes the control
--- record, the root it dissolves, its box, its tally and its place in the queue.
-closureUnitWrites ∷ Int
-closureUnitWrites = 5
+-- | The most units a closure's step makes, and the most private records it writes. A step that does not fit is planned again with half the
+-- units, down to one, which writes at most five records.
+closureStepUnits ∷ Int
+closureStepUnits = 64
 
 prepare ∷ Bounds → Store → Window → Preparation → Planned
 prepare bounds s win p = planPreparation bounds (sCfg s) (sIdent s) (sRoots s) (pinnedRoots s) Ordinary p win

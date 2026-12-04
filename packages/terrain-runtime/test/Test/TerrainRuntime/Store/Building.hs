@@ -118,8 +118,8 @@ data Place = Closing !Phase | Applying !Int | Ended
 
 placeOf ∷ H → Either String Place
 placeOf h = case rPrivate (storeRoots (hStore h)) of
-  Building _ (Just (Clearing taken)) → Right (Applying (takenWrites taken))
-  Building _ (Just (Writing taken)) → Right (Applying (takenWrites taken))
+  Building _ (Just (Clearing _ taken)) → Right (Applying (takenWrites taken))
+  Building _ (Just (Writing _ taken)) → Right (Applying (takenWrites taken))
   Building _ Nothing →
     go (storeWindow (hStore h))
   _ → Right Ended

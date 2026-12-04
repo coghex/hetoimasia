@@ -6,7 +6,7 @@ module Test.TerrainRuntime.Store.Closure (spec) where
 
 import Hetoimasia.Terrain.Cell (mkColumn)
 import Hetoimasia.Terrain.Changes (CellReplacement (..))
-import Control.Monad (foldM)
+import Control.Monad (foldM, forM_)
 import qualified Data.ByteString as BS
 import Data.Int (Int64)
 import Data.List (isInfixOf, stripPrefix, tails)
@@ -14,7 +14,7 @@ import Data.Traversable (for)
 import Data.Maybe (listToMaybe)
 import Hetoimasia.Terrain.Connectivity (Axis (..))
 import Hetoimasia.Terrain.Coordinate (TileCoord (..), axisValue, tileCoord)
-import Hetoimasia.Terrain.Discovery hiding (Ordinary)
+import Hetoimasia.Terrain.Discovery hiding (Ordinary, Pending)
 import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..))
 import Hetoimasia.Terrain.Runtime.Backed.Gather (gatherPinLimit)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format (PageNo (..), TreeId (TreeOrder, TreePending, TreeWork), StoreIdentity (siPalette))
@@ -87,6 +87,13 @@ areasFrom h start = lookedUp h $ \w → case rangeRecords w (storeHeader (hStore
   Left (Need p) → Right (Left (Right (Just p)))
   Left why → Left (show why)
   Right rs → Right (Right (map fst rs))
+
+-- | Store private records as they are given, whatever they say.
+privately ∷ H → [(BS.ByteString, Maybe BS.ByteString)] → Either String H
+privately h es =
+  fillWith h (planPreparation standardBounds (hCfg h) (hIdent h) (storeRoots (hStore h)) [] Ordinary (Preparation CandidateKept es Nothing [])) >>= \case
+    (Planned plan, _, _) → commitPlan h plan
+    (other, _, _) → Left (take 300 (show other))
 
 beforeAll' ∷ RecordKey
 beforeAll' = KeyArea (tile (-4000) (-4000) 0)
@@ -305,6 +312,71 @@ spec = describe "closures through the page-resident store" $ do
     _ ← seal (Pace standardBounds {bdWindowBytes = maxWindowBytes - 64 * 1024, bdRamBytes = txnRamLimit - 64 * 1024} 0) run [(tile 8 8 4, stone)]
     _ ← seal (Pace standardBounds {bdPages = 80} 0) run [(tile 8 8 4, stone)]
     pure ()
+
+  it "makes one unit in a step of the smallest size, and finishes a cut under the pages the largest of those steps writes" $ do
+    run ← worked
+    let env = runEnv run
+        entries = entriesOf run [(tile 8 8 4, stone)]
+        hdr = retainedHeader (runRef run)
+        prov = retainedProvider (runRef run)
+        phaseOf backing = case workRecord (backingProvider backing) WorkProgress of
+          WorkFound (WorkState p) → Right (progressPhase p)
+          other → Left (show other)
+        units backing = case stepClosureTraced 1 env hdr prov (backingProvider backing) (allowanceOf (envLimits env)) of
+          (Right (ClosureAdvanced writes), _) → applyWork writes backing : units (applyWork writes backing)
+          _ → []
+    begun ← case beginClosure env hdr prov (allowanceOf (envLimits env)) entries of
+      Right (ClosureBegun writes) → pure (applyWork writes emptyBacking)
+      other → fail ("no preparation began: " <> take 200 (show other))
+    (_, places, plans) ← must (begin run entries >>= finish (Pace standardBounds 6) env)
+    expected ← must (mapM phaseOf (begun : units begun))
+    [p | Closing p ← places] `shouldBe` expected
+    let most = maximum (map (mPagesWritten . plMeasure) plans)
+    _ ← seal (Pace standardBounds {bdPages = most} 0) run [(tile 8 8 4, stone)]
+    pure ()
+
+  it "lets an edit through while a build is live whose proofs of ownership meet a full window, one lookup at a time" $ do
+    run ← worked
+    started ← must (begin run (entriesOf run [(tile 8 8 4, stone)]) >>= until' inRootWalk (runEnv run))
+    -- the build answers for so many pages that the marks of each kind fill leaves of their own
+    let marks = [(privatePageKey kind (PageNo (1000000 + i)), Just privatePageMark) | kind ← [minBound .. maxBound], i ← [1 .. 600]]
+        inParts es = case splitAt 100 es of ([], _) → []; (part, rest) → part : inParts rest
+    halfway ← must (foldM privately started (inParts marks))
+    let total = cfgUsablePages (hCfg halfway)
+        fetch p = maybe BS.empty id (diskRead (hDisk halfway) p)
+        -- an edit through a window of so many pages, with the facts its checkpoints carried
+        drive n = go (storeWindow (hStore halfway)) [] (0 ∷ Int)
+          where
+            bounds = standardBounds {bdWindowPages = n}
+            go w carried k
+              | k > 20000 = Left "planning did not settle"
+              | otherwise = case planRemovalWith bounds (runEnv run) (hStore halfway) w (tile 2 2 4) of
+                  Pending p → either (Left . show) (\w' → go w' carried (k + 1)) (windowInsert total p (fetch p) w)
+                  PendingProbes ps → go (foldl (\w' p → windowProbe total p (fetch p) w') w ps) carried (k + 1)
+                  Checkpoint facts@(Facts _ fs _) → go (windowCheckpoint facts w) (fs <> carried) (k + 1)
+                  Planned plan → Right (plan, carried)
+                  other → Left (take 300 (show other))
+        narrowest n = if n > 2 && either (const False) (const True) (drive (n - 1)) then narrowest (n - 1) else n
+        wide = (\(_, w, _) → windowSize w) <$> fillWith halfway (\w → planRemoval (runEnv run) (hStore halfway) w (tile 2 2 4))
+    pages ← narrowest <$> must wide
+    (plan, carried) ← must (drive pages)
+    -- a page was proven out of the build's marks one at a time, with a checkpoint between
+    [() | FactOutOf _ owner _ ← carried, owner `elem` [ByRetired, ByMade, ByReplaced]] `shouldSatisfy` (not . null)
+    _ ← must (commitPlan halfway plan)
+    pure ()
+
+  it "refuses to switch to a candidate whose control record miscounts its bytes or its gaining classes, though its outputs are whole" $ do
+    run ← worked
+    halfway ← must (begin run (entriesOf run [(tile 8 8 4, stone)]) >>= until' (== Closing Complete) (runEnv run))
+    let s = hStore halfway
+    control ← must (fromWork (`workRecord` WorkProgress) halfway) >>= \case
+      Just (WorkState p) → pure p
+      other → fail ("no control record: " <> show other)
+    let changed f = must (privately halfway (encodeWork (siPalette (hIdent halfway)) WorkProgress (Just (WorkState (f control)))))
+        refusal h' = fmap snd (runOut brisk (runEnv run) h')
+    storeVersion s `shouldSatisfy` (> 0)
+    forM_ [\p → p {progressGrown = progressGrown p - 64}, \p → p {progressGained = if progressGained p == 0 then 1 else 0}] $ \f →
+      changed f >>= (`shouldSatisfy` either (const False) ("RecordsContradict" `isInfixOf`)) . refusal
   it "refuses a step that cannot hold one unit with what it needs, and one the disk has no room for: the records and the pending work are as they were, and the build's pages are given back" $ do
     roomy ← worked
     -- an allowance that holds the history and the start of a build, and little more
@@ -359,7 +431,7 @@ spec = describe "closures through the page-resident store" $ do
           ]
         two = [CellReplacement at stone slab, CellReplacement (tile 1 2 4) slab stone]
         base = Authority (ArenaId maxBound) (Revision maxBound) (Revision maxBound) (Revision maxBound)
-        states = [(WorkProgress, WorkState (ClosureProgress base two p maxBound maxBound maxBound maxBound maxBound maxBound maxBound maxBound maxBound True)) | p ← phases]
+        states = [(WorkProgress, WorkState (ClosureProgress base two p maxBound maxBound maxBound maxBound maxBound maxBound maxBound maxBound maxBound)) | p ← phases]
         others =
           [ (WorkBox box, WorkMember (Just box)), (WorkBox box, WorkMember Nothing), (WorkColumn far (-1) 0, WorkMark), (WorkQueue maxBound, WorkWaiting box), (WorkClass box, WorkCounted (Tally True False))
           , (WorkCount node, WorkNumber maxBound), (WorkDissolved node, WorkMark), (WorkGain box, WorkMark), (WorkOutput link, WorkWrites (Just (RecRoot (Root 1 True))))
@@ -368,8 +440,10 @@ spec = describe "closures through the page-resident store" $ do
         back (key, value) = decodeWork palette key (BS.concat [bytes | (_, Just bytes) ← encodeWork palette key (Just value)])
     map back (states <> others) `shouldBe` map (Just . snd) (states <> others)
     -- a place no step can be at is no progress
-    let placed p = WorkState (ClosureProgress base two p 0 0 0 0 0 0 0 0 0 True)
+    let placed p = WorkState (ClosureProgress base two p 0 0 0 0 0 0 0 0 0)
     map (\p → back (WorkProgress, placed p)) [Seed 3 0 0, Seed 0 7 0, Walk 0 0 6, Label box 0 0 7, Scan (Just outside), Runs Nothing (Just (Open column 1 1 piece))] `shouldBe` replicate 6 Nothing
+    -- nor is a figure that counts what cannot be fewer than none
+    back (WorkProgress, WorkState ((\p → p {progressWrites = -1}) (ClosureProgress base two Complete 0 0 0 0 0 0 0 0 0))) `shouldBe` Nothing
     -- nor is a box outside the world one a build has
     map back [(WorkQueue 0, WorkWaiting outside), (WorkBox box, WorkMember (Just outside))] `shouldBe` [Nothing, Nothing]
     let keys = map fst others
@@ -420,6 +494,13 @@ spec = describe "closures through the page-resident store" $ do
     storing [(KeyArea under, Just (RecArea (x1, y1, z1) node))] >>= (`shouldSatisfy` refused "RecordsContradict") . inside
     -- an area is named by a closure that has not happened
     storing [(KeyArea lower, Just (RecArea (x1, y1, z1) unborn))] >>= (`shouldSatisfy` refused "RecordsContradict") . inside
+    -- a class the closure named as known has a root that is not known, itself or through a link
+    let known = case node of RebuiltNode revision at _ → RebuiltNode revision at True; other → other
+        unknown = RebuiltNode (authContent (hAuthority hdr)) (tile 2 2 2) False
+        naming links = storing ((KeyArea lower, Just (RecArea (x1, y1, z1) known)) : links)
+        asked h' = knowledgeThrough h' (\prov → queryCellClass env prov lower)
+    naming [(KeyLink known, Just (RecRoot (Root 1 False)))] >>= (`shouldSatisfy` refused "MalformedRecord") . asked
+    naming [(KeyLink known, Just (RecChild unknown)), (KeyLink unknown, Just (RecRoot (Root 2 False)))] >>= (`shouldSatisfy` refused "MalformedRecord") . asked
     -- an area's class has no record
     storing [(KeyLink node, Nothing)] >>= \h' → knowledgeThrough h' (\prov → queryCellClass env prov lower) `shouldSatisfy` refused "RetiredNode"
     -- the header counts more finished obligations than the queue holds
@@ -436,11 +517,9 @@ spec = describe "closures through the page-resident store" $ do
     -- a build's place is one no step can be at
     halfway ← must (begin run (entriesOf run [(tile 8 8 4, stone)]))
     let s = hStore halfway
-        outside = WorkState (ClosureProgress (hAuthority (storeHeader s)) [CellReplacement (tile 8 8 4) stone stone] (Seed 3 0 0) 0 0 0 0 0 0 0 0 0 True)
+        outside = WorkState (ClosureProgress (hAuthority (storeHeader s)) [CellReplacement (tile 8 8 4) stone stone] (Seed 3 0 0) 0 0 0 0 0 0 0 0 0)
         entries = encodeWork (siPalette (hIdent halfway)) WorkProgress (Just outside)
-        private h' es = must (fillWith h' (planPreparation standardBounds (hCfg h') (hIdent h') (storeRoots (hStore h')) [] Ordinary (Preparation CandidateKept es Nothing [])) >>= \case
-          (Planned plan, _, _) → commitPlan h' plan
-          (other, _, _) → Left (take 300 (show other)))
+        private h' es = must (privately h' es)
     misplaced ← private halfway entries
     -- a box it has queued lies outside the world
     astray ← private halfway (encodeWork (siPalette (hIdent halfway)) (WorkQueue maxBound) (Just (WorkWaiting (BoxKey maxBound 0 0))))

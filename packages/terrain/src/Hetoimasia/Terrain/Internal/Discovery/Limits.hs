@@ -84,7 +84,7 @@ maxClosureChain = 62
 
 -- | The accounted bytes of a closure's control record, which a step charges before it reads it: a
 -- bound over every phase and both entries a request can hold. Its key and container overhead
--- (56), the authority (32), nine counters and digests (72), the flag (8), the largest phase
+-- (56), the authority (32), nine counters and digests (72), 8 to spare, the largest phase
 -- cursor, a run being rebuilt under a source component's name (200), and two entries of a tile
 -- and two cells (112).
 controlRecordBytes ∷ Int

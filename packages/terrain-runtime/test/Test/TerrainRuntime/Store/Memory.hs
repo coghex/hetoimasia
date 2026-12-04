@@ -272,6 +272,12 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
                -- charged beside each other: the record fact and the floor fact (a lower end and the same encoded value)
                pure (Variant "an exact floor answer with the widest origin, through both maps (a 72-byte floor value)" v (Just ((keyBytes' + recordBytes' + readFactOverheadBytes) + (keyBytes' + 8 + recordBytes' + readFactOverheadBytes))))
            , do
+               -- the largest answer a window keeps: the link after a link
+               let link i = KeyLink (SrcNode (compKey 3 i))
+                   child i = RecChild (SrcNode (compKey 3 (i + 7)))
+               v ← retainedPer nFacts (ints nFacts) id (\is → pure (windowCheckpoint (factsOf (Fingerprint memIdent 1 [] []) [] (ReadSet [] [] [] [(Just (link i), Just (link (i + 3), child i)) | i ← is] [])) (emptyWindow memIdent 1))) (\w → evaluate (windowReadFactCount w))
+               pure (Variant "the link after a link, with its child (the largest answer)" v (Just recordFactBytes))
+           , do
                v ← retainedPer nFacts (ints nFacts) id (\is → pure (Map.fromList [(toShort (BS.append (be64 (fromIntegral i)) (BS.pack [fromIntegral (i + j) | j ← [1 .. maxKeyBytes - 8]])), toShort (BS.pack [fromIntegral (i + j + 3) | j ← [1 .. maxValueBytes]])) | i ← is])) (\m → evaluate (Map.size m))
                pure (Variant "the bound: a 64-byte key with a 64-byte value (not reachable by a valid record)" v (Just (maxKeyBytes + maxValueBytes + readFactOverheadBytes)))
            ]
@@ -283,12 +289,10 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
       | (nm, mk) ←
           [ ("unreachable", \i → FactUnreachable (PageNo (fromInteger (big i))))
           , ("retirable", \i → FactRetirable (PageNo (fromInteger (big i))))
-          , ("not retired", \i → FactNotRetired (PageNo (fromInteger (big i))))
-          , ("not free", \i → FactNotFree (PageNo (fromInteger (big i))))
           , ("gone (version and page)", \i → FactGone (fromInteger (big i)) (PageNo (fromInteger (big (i + 1)))))
           , ("not indexed", \i → FactNotIndexed (PageNo (fromInteger (big i))))
           , ("a reduced chunk", \i → FactChunk i)
-          , ("out of (a page and a root)", \i → FactOutOf (PageNo (fromInteger (big i))) (PageNo (fromInteger (big (i + 1)))))
+          , ("out of (a page, what would own it and its root)", \i → FactOutOf (PageNo (fromInteger (big i))) ByPath (PageNo (fromInteger (big (i + 1)))))
           ]
       ]
     -- MEMOS AND COMPLETED PROOFS: an edit's memo of a neighbouring chain holds its bounds by value, measured at each length of key a tree holds
@@ -315,7 +319,7 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
                pure (Variant "memo made from slices of page buffers, the buffers dropped (bounds not read)" v (Just (factBytesOf (memoOf retireKeyBytes 1))))
            ]
         <> [ do
-               v ← retainedPer 400 (ints 400) id (\is → pure (foldl' (\e i → recordProof (FactUnreachable (PageNo (fromInteger (big i)))) (PageNo (fromInteger (big i))) (foldl' (\e' r → recordFact (FactOutOf (PageNo (fromInteger (big i))) (PageNo (fromInteger (big (i + r))))) e') e [1 .. 16])) (newEdit 0 (emptyWindow memIdent 1)) is)) (\e → evaluate (editFreshBytes e))
+               v ← retainedPer 400 (ints 400) id (\is → pure (foldl' (\e i → recordProof (FactUnreachable (PageNo (fromInteger (big i)))) (PageNo (fromInteger (big i))) (foldl' (\e' r → recordFact (FactOutOf (PageNo (fromInteger (big i))) ByPath (PageNo (fromInteger (big (i + r))))) e') e [1 .. 16])) (newEdit 0 (emptyWindow memIdent 1)) is)) (\e → evaluate (editFreshBytes e))
                pure (Variant "the proofs of completed pages: one fact each, their 16 root units dropped (read before the facts are forced)" v (Just (factBytes + 24)))
            ]
     -- LISTS AND SETS OF PAGE NUMBERS: the replaced pages of an edit are a set, the supply and the loose pages are lists
@@ -565,10 +569,9 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
     factWeight f = case f of
       FactUnreachable (PageNo p) → fromIntegral p
       FactRetirable (PageNo p) → fromIntegral p
-      FactNotRetired (PageNo p) → fromIntegral p
-      FactNotFree (PageNo p) → fromIntegral p
+      FactReleasable (PageNo p) → fromIntegral p
       FactGone v (PageNo p) → fromIntegral (v + p)
-      FactOutOf (PageNo a) (PageNo b) → fromIntegral (a + b)
+      FactOutOf (PageNo a) owner (PageNo b) → (if owner == ByPath then 0 else 1) + fromIntegral (a + b)
       FactNotIndexed (PageNo p) → fromIntegral p
       FactChunk n → n
       FactEdge _ side (PageNo p) crc lo hi lvl → fromEnum side + fromIntegral p + fromIntegral crc + maybe 0 SBS.length lo + maybe 0 SBS.length hi + lvl
@@ -596,7 +599,7 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
             , rHeld = fromInteger (big i)
             , rFinished = fromInteger (big (i + 6))
             , rWork = pg 17
-            , rPrivate = if full then Building (pinRecord True i) (Just (Writing (ClosureTaken (fromInteger (big i)) (Just (KeyLink (SrcNode (compKey 3 i)))) i (fromInteger (big (i + 1)))))) else NoBuild
+            , rPrivate = if full then Building (pinRecord True i) (Just (Writing i (ClosureTaken (fromInteger (big i)) (Just (KeyLink (SrcNode (compKey 3 i)))) i (fromInteger (big (i + 1)))))) else NoBuild
             , rHeader = headerOf i
             , rHw = fromInteger (big (i + 6))
             , rFreePages = fromInteger (big (i + 7))
@@ -606,7 +609,7 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
             , rRootCrcs = if full then [(t, fromInteger (big (i + k))) | (k, t) ← zip [10 ..] allTrees] else []
             }
     privateWeight = \case
-      Building p taken → length [() | t ← allTrees, Just _ ← [pinRootOf t p]] + hBytes (pinHeader p) + maybe 0 (\case Clearing t → takenWrites t; Writing t → takenWrites t + maybe 0 (BS.length . encodeKey) (takenAfter t)) taken
+      Building p taken → length [() | t ← allTrees, Just _ ← [pinRootOf t p]] + hBytes (pinHeader p) + maybe 0 (\case Clearing n t → n + takenWrites t; Writing n t → n + takenWrites t + maybe 0 (BS.length . encodeKey) (takenAfter t)) taken
       _ → 0
     rootsWeight r = privateWeight (rPrivate r) + fromIntegral (rVersion r) + sum [fromIntegral q | PageNo q ← rLoose r] + sum [fromIntegral c | (_, c) ← rRootCrcs r] + length [() | Just _ ← map (rootOf r) allTrees] + hBytes (rHeader r) + fromIntegral (hHead (rHeader r))
     headerOf i = Header (Authority (ArenaId (fromInteger (big i))) (Revision (fromInteger (big (i + 1)))) (Revision (fromInteger (big (i + 2)))) (Revision (fromInteger (big (i + 3))))) (fromInteger (big (i + 4))) (fromInteger (big (i + 5))) (fromInteger (big (i + 6))) False False (fromInteger (big (i + 7)))

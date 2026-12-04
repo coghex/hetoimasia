@@ -34,7 +34,7 @@ import Hetoimasia.Terrain.Runtime.Store.Internal.Page
 import Hetoimasia.Terrain.Runtime.Store.Internal.Model
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan
 import Hetoimasia.Terrain.Runtime.Store.Internal.State
-import Hetoimasia.Terrain.Runtime.Store.Internal.Records (decodeKey, decodeValue, encodeKey, encodeValue, levelMaxExclusive, levelMin, storableRecord, treeOfKey)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Records (decodeKey, decodeValue, encodeBound, encodeKey, encodeValue, levelMaxExclusive, levelMin, storableRecord, treeOfKey)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Tree
 import Test.Hspec
 import Test.TerrainRuntime.Store.Harness
@@ -243,6 +243,11 @@ spec = describe "the private page codec against independent bytes" $ do
       dec (leaf 0 [(BS.replicate (minKeyBytes - 1) 1, val)]) `shouldBe` Left (KeyLength (minKeyBytes - 1))
       dec (leaf 0 [(BS.replicate minKeyBytes 1, BS.replicate (minEntryBytes - 3 - minKeyBytes) 1)]) `shouldBe` Left (ValueLength (minEntryBytes - 3 - minKeyBytes))
       dec (leaf 0 [(key, BS.replicate 65 1)]) `shouldBe` Left (ValueLength 65)
+      -- a boundary lies in the world or is its exclusive end, so a search for the next one can step past any
+      let bound c = encodeBound Content AxisX c
+      forM_ [(treeCode TreeOrder, be64' 1), (treeCode TreePending, le32' 1)] $ \(t, count) → do
+        dec (leaf t [(bound (fromInteger levelMaxExclusive), count)]) `shouldSatisfy` either (const False) (const True)
+        [dec (leaf t [(bound c, count)]) | c ← [maxBound, fromInteger levelMaxExclusive + 1, minBound]] `shouldBe` replicate 3 (Left MalformedKey)
       dec (leaf 0 [(BS.append key (BS.pack [1]), val)]) `shouldBe` Left MalformedKey
       dec (leaf 0 [(key, BS.append val (BS.pack [1]))]) `shouldBe` Left MalformedValue
       -- interval: lo >= hi, hi beyond the top level
@@ -561,6 +566,7 @@ spec = describe "the private page codec against independent bytes" $ do
     -- value. That is only sound while no present record encodes to nothing, so this is pinned over every Record constructor at its
     -- edges, and through the window itself: present and absent answers come back as they went in, whatever their bytes.
     let col = columnAt 3 (-4)
+        axis = either (error . show) id . axisFromInteger
         mask n = either (error . show) id (mkCornerMask n)
         nodes = [srcNode 0 0 0, srcNode 1 (-1) 5, srcNode 300 (-300) 70000, RunNode col minBound, RunNode col 0, RunNode col maxBound, CellNode col minBound, CellNode col 0, CellNode col maxBound]
         records =
@@ -580,6 +586,26 @@ spec = describe "the private page codec against independent bytes" $ do
       windowReadRecord recKey w `shouldBe` Just (Just (childRec (srcNode 2 2 2)))
       windowReadRecord recKey wAbsent `shouldBe` Just Nothing
       windowReadRecord (KeyLink (srcNode 9 9 9)) w `shouldBe` Nothing
+    it "charges the widest answer of every lookup no more than the figure a plan's reads are sized from, and that figure is the widest" $ do
+      let wide = srcNode 300 (-300) 70000
+          rebuilt = RebuiltNode (Revision maxBound) (TileCoord (axis 1) (axis 2) (axis 3)) True
+          at = TileCoord (axis 1) (axis 2) (axis 3)
+          bytes reads' = packedReadsBytes (packReads emptyPalette reads')
+          shapes =
+            [ ReadSet [(KeyLink wide, Just (RecChild wide))] [] [] [] []
+            , ReadSet [(KeyTodo maxBound, Just (todoRec 1 2 3 255))] [] [] [] []
+            , ReadSet [] [] [(at, Just (Area at (9, 9, 9) rebuilt))] [] []
+            , ReadSet [] [] [] [(Just (KeyLink wide), Just (KeyLink rebuilt, RecChild wide))] []
+            , ReadSet [] [] [] [] [((Content, AxisX, True, maxBound), Just maxBound)]
+            ]
+      maximum (map bytes shapes) `shouldBe` recordFactBytes
+    it "keeps one entry for a lookup of an area: the answer replaces how far the lookup had got" $ do
+      let at = TileCoord (axis 1) (axis 2) (axis 3)
+          fp = Fingerprint ident0 1 [] []
+          part = windowCheckpoint (Facts fp [] (withAreaProgress at (BS.pack [1, 2, 3]) noReadFacts)) (emptyWindow ident0 1)
+          whole = windowCheckpoint (factsOf fp [] (ReadSet [] [] [(at, Nothing)] [] [])) part
+      (windowReadFactCount part, windowAreaProgress at part, windowReadArea at part) `shouldBe` (1, Just (BS.pack [1, 2, 3]), Nothing)
+      (windowReadFactCount whole, windowAreaProgress at whole, windowReadArea at whole) `shouldBe` (1, Nothing, Just Nothing)
   describe "the tagged runs and the narrowed cell's void of the first formats" $ do
     let col = columnAt 3 (-4)
         mask n = either (error . show) id (mkCornerMask n)

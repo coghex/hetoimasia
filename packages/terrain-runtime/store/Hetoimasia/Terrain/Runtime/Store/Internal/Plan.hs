@@ -134,6 +134,7 @@ import Data.Word (Word16, Word64)
 import Hetoimasia.Terrain.Cell (Column)
 import Hetoimasia.Terrain.Connectivity (Axis)
 import Hetoimasia.Terrain.Coordinate (TileCoord (..), axisValue)
+import qualified Hetoimasia.Terrain.Discovery as Discovery (entryBytes)
 import Hetoimasia.Terrain.Discovery
   ( Area (..)
   , Authority (..)
@@ -655,48 +656,39 @@ runsOf = foldr add []
 --
 -- A page found is refused with the given constructor, and a page whose probe is not
 -- in the window is asked for. The work is bounded by the pages given and the readers.
-unreachable ∷ Bounds → Fingerprint → StoreConfig → Roots → [Pins] → (PageNo → IntegrityWhy) → (PageNo → Fact) → Window → [PageNo] → Edit → P Edit
-unreachable bounds fp cfg roots pins why mk win pages edit0 =
+unreachable ∷ Bounds → Fingerprint → StoreConfig → Roots → [Pins] → (PageNo → IntegrityWhy) → (PageNo → Fact) → (PageNo → [(Owner, Edit → P Edit)]) → Window → [PageNo] → Edit → P Edit
+unreachable bounds fp cfg roots pins why mk indexes win pages edit0 =
   case [pg | pg ← pages, not (windowKnows (mk pg) win), isNothing (windowProbeOf pg win)] of
     missing@(_ : _) → Left (OutProbes missing)
-    [] → do
-      edit1 ← proving bounds fp win mk one [pg | pg ← pages, not (isTree pg)] edit0
-      -- a tree page is proven root by root, each a unit of its own and the pages one after another: the window holds the paths of ONE
-      -- root with the edit, and a checkpoint carries the pages proven and the roots done of the page it interrupted
-      foldM
-        ( \e pg →
-            if windowKnows (mk pg) win
-              then Right e
-              else do
-                e' ← proving bounds fp win (\(p, r, _) → FactOutOf p r) viaRoot (unitsOf pg) e
-                Right (recordProof (mk pg) pg e')
-        )
-        edit1
-        [pg | pg ← pages, isTree pg]
+    -- a page is proven owner by owner, each a unit of its own and the pages one after another: the window holds ONE landing with the
+    -- edit, and a checkpoint carries the pages proven and the owners done of the page it interrupted
+    [] → foldM (\e pg → if windowKnows (mk pg) win then Right e else recordProof (mk pg) pg <$> proving bounds fp win (\(owner, r, _) → FactOutOf pg owner r) (\(_, _, prove) → prove) (unitsOf pg) e) edit0 pages
   where
     total = cfgTotalPages cfg
-    treeProbe pg = case windowProbeOf pg win of
-      Just (ProbeTree tree level key) → Just (tree, level, key)
-      _ → Nothing
-    isTree = isJust . treeProbe
-    -- the committed root and every pinned one of the page's tree that is not empty, each once
-    unitsOf pg =
-      [ (pg, r, (tree, level, key))
-      | Just (tree, level, key) ← [treeProbe pg]
-      , Just r ← nub (rootOf roots tree : [pinRootOf tree p | p ← pins <> privatePins roots])
-      ]
-    viaRoot (pg, r, (tree, level, key)) edit = do
+    unitsOf pg = owners pg <> [(owner, PageNo 0, prove) | (owner, prove) ← indexes pg]
+    owners pg = case windowProbeOf pg win of
+      -- the committed root and every pinned one of the page's tree that is not empty, each once
+      Just (ProbeTree tree level key) → [(ByPath, r, viaRoot pg r tree level key) | Just r ← nub (rootOf roots tree : [pinRootOf tree p | p ← pins <> privatePins roots])]
+      Just (ProbeList v) → [(ByList, PageNo 0, viaList pg v)]
+      _ → []
+    viaRoot pg r tree level key edit = do
       (found, edit') ← phase edit (livePageAt tree (Just (Disk r)) (fromShort key) level)
       if found == Just pg then refuse (Integrity (why pg)) else Right edit'
-    one pg edit = case windowProbeOf pg win of
-      Nothing → Left (OutProbes [pg])
-      Just ProbeNone → Right edit
-      Just (ProbeList v) → do
-        (mv, edit') ← phase edit (lookupKey TreeRetire (fmap Disk (rRetire roots)) (versionKey v))
-        case mv >>= decodeRetire total (versionKey v) of
-          Just (_, ret) | retList ret == pg → refuse (Integrity (why pg))
-          _ → Right edit'
-      Just (ProbeTree _ _ _) → Right edit
+    viaList pg v edit = do
+      (mv, edit') ← phase edit (lookupKey TreeRetire (fmap Disk (rRetire roots)) (versionKey v))
+      case mv >>= decodeRetire total (versionKey v) of
+        Just (_, ret) | retList ret == pg → refuse (Integrity (why pg))
+        _ → Right edit'
+
+-- | The indexes that own pages by number, as units of a page's proof: the retirement tree's and the marks a build keeps of the given kinds.
+indexed ∷ Roots → (Word64 → IntegrityWhy) → IntegrityWhy → [PrivatePage] → PageNo → [(Owner, Edit → P Edit)]
+indexed roots retired marked kinds pg =
+  (ByRetired, absent TreeRetire (rRetire roots) (retiredKey pg) (\v → retired (getBe64 v 0)))
+    : [(case kind of PageMade → ByMade; PageReplaced → ByReplaced, absent TreeWork (rWork roots) (privatePageKey kind pg) (const marked)) | isJust (rWork roots), kind ← kinds]
+  where
+    absent tree root key why edit = do
+      (held, edit') ← phase edit (lookupKey tree (fmap Disk root) key)
+      maybe (Right edit') (refuse . Integrity . why) held
 
 -- | The refusal of a read whose page the window cannot take: what it would hold, and what it may.
 windowShort ∷ Bounds → Window → CapacityWhy
@@ -739,25 +731,14 @@ proving bounds fp win mk prove units edit0 = go edit0 units
 -- | The one proof of ownership every page a plan is about to overwrite passes, against
 -- every owner there is: the committed trees and every pinned reader's tree and the
 -- retirement lists ('unreachable'), the retirement tree's index of retired pages (a page a
--- retirement entry still owns), the free extents (for a page taken from the loose list)
+-- retirement entry still owns), the marks a build keeps, the free extents (for a page of the loose list)
 -- and the supply itself (checked when the supply is taken). A page offered by the allocator
 -- is refused unless no owner but the allocator claims it, and nothing is written.
--- @fromLoose@ are the pages taken from the loose list.
-provenFree ∷ Bounds → Fingerprint → StoreConfig → Roots → [Pins] → Window → Set.Set PageNo → [PageNo] → Edit → P Edit
-provenFree bounds fp cfg roots pins win fromLoose pages edit0 = do
-  edit1 ← unreachable bounds fp cfg roots pins SuppliedPageLive FactUnreachable win pages edit0
-  edit2 ← proving bounds fp win FactNotRetired notRetired pages edit1
-  proving bounds fp win FactNotFree looseNotFree [pg | pg ← pages, Set.member pg fromLoose] edit2
+provenFree ∷ Bounds → Fingerprint → StoreConfig → Roots → [Pins] → Window → [PageNo] → Edit → P Edit
+provenFree bounds fp cfg roots pins win = unreachable bounds fp cfg roots pins SuppliedPageLive FactUnreachable indexes win
   where
-    notRetired pg edit = do
-      (mv, edit') ← phase edit (lookupKey TreeRetire (fmap Disk (rRetire roots)) (retiredKey pg))
-      case mv of
-        Just v → refuse (Integrity (SuppliedPageRetired pg (getBe64 v 0)))
-        Nothing → foldM (notPrivate pg) edit' (if isNothing (rWork roots) then [] else [minBound .. maxBound])
     -- a page a build answers for is the build's until it is given back
-    notPrivate pg edit kind = do
-      (mv, edit') ← phase edit (lookupKey TreeWork (fmap Disk (rWork roots)) (privatePageKey kind pg))
-      if isJust mv then refuse (Integrity (SuppliedPageLive pg)) else Right edit'
+    indexes pg = indexed roots (SuppliedPageRetired pg) (SuppliedPageLive pg) [minBound .. maxBound] pg <> [(ByExtent, looseNotFree pg) | pg `elem` rLoose roots]
     looseNotFree pg@(PageNo n) edit = do
       (mext, edit') ← phase edit (floorKey TreeFree (fmap Disk (rFree roots)) (be64 n) >>= neighbour)
       case mext of
@@ -870,11 +851,11 @@ planRecords bounds cfg ident roots pins staging win0 cls cand = settleAt bounds 
   -- The record trees.
   let edit0 = planEdit bounds overlayBudgetRecord win
       roots0 = Map.fromList [(t, Disk <$> maybe (rootOf roots t) (pinRootOf t) candidate) | t ← recordTrees]
-  (rootsRec, editR, finished) ← case staging of
+  (rootsRec, editR, (finished, grown)) ← case staging of
     ApplyWrites → applyWrites palette (hRebuilt hdr) edit0 roots0 writes
     FoldPending n → unfinished <$> foldPending n edit0 roots0
     Prepare p → case prepCandidate p of
-      CandidateKept → Right (roots0, edit0, 0)
+      CandidateKept → Right (roots0, edit0, (0, 0))
       CandidateTakes ws → canonicalWrites palette ws >>= applyWrites palette True edit0 roots0
       CandidateFolds n → unfinished <$> foldPending n edit0 roots0
   finished' ← counted (maybe (rFinished roots) pinFinished candidate) finished
@@ -956,7 +937,7 @@ planRecords bounds cfg ident roots pins staging win0 cls cand = settleAt bounds 
             -- No page may be overwritten that a committed or a pinned root still reaches,
             -- whatever the allocator's records say: the pages below the used space that this
             -- plan writes are each proven unreachable first.
-            bkEdit3 ← provenFree bounds fp cfg roots pins win (Set.fromList (take (tkLoose tk) (tkPages tk))) [pg | (pg@(PageNo n), _) ← encoded, n < rHw roots] bkEdit2
+            bkEdit3 ← provenFree bounds fp cfg roots pins win [pg | (pg@(PageNo n), _) ← encoded, n < rHw roots] bkEdit2
             if length recNos == length recordTrees then pure () else refuse (Integrity CorruptCounters)
             (retire', free', work') ← case bkNos of
               [a, b, c] → Right (a, b, c)
@@ -967,8 +948,7 @@ planRecords bounds cfg ident roots pins staging win0 cls cand = settleAt bounds 
               [] → Right bkEdit3
               _ → do
                 mapM_ (\pg@(PageNo n) → if n >= rHw roots then refuse (Integrity (RetiredPageLive pg)) else Right ()) given
-                unread ← unreachable bounds fp cfg roots {rPrivate = NoBuild} pins RetiredPageLive FactRetirable win given bkEdit3
-                proven ← proving bounds fp win FactNotRetired (soleMark own) given unread
+                proven ← unreachable bounds fp cfg roots {rPrivate = NoBuild} pins RetiredPageLive FactReleasable (soleMark own) win given bkEdit3
                 (overlap, edit) ← phase proven (overlapOf (fmap Disk (rFree roots)) (Set.fromList (tkPages tk ++ rLoose roots)) given)
                 maybe (Right edit) (refuse . Integrity . DoubleFree) overlap
             let replBk = Set.toAscList (editReplaced releasedEdit)
@@ -982,7 +962,7 @@ planRecords bounds cfg ident roots pins staging win0 cls cand = settleAt bounds 
             if live' < 0 || free'' < 0 then refuse (Integrity CorruptCounters) else pure ()
             if length loose' > looseCap then refuse (Capacity (LooseExceeded (length loose'))) else pure ()
             let next' =
-                  sealRoots roots encoded $ (case preparation of Nothing → endBuild (withRecordRoots recRoots roots); Just p → prepared p finished' work' recRoots encoded)
+                  sealRoots roots encoded $ (case preparation of Nothing → endBuild (withRecordRoots recRoots roots); Just p → prepared p finished' grown work' recRoots encoded)
                     { rVersion = version'
                     , rWork = work'
                     , rFree = free'
@@ -1050,27 +1030,27 @@ planRecords bounds cfg ident roots pins staging win0 cls cand = settleAt bounds 
       (mark, edit') ← phase edit (lookupKey TreeWork (fmap Disk (rWork roots)) (privatePageKey PageMade pg))
       Right (if isJust mark then pg : own else own, edit')
     -- the mark a page is given back under is the only owner it has left
-    soleMark own pg edit0 = do
-      (retired, edit1) ← phase edit0 (lookupKey TreeRetire (fmap Disk (rRetire roots)) (retiredKey pg))
-      (others, edit2) ← foldM other ([], edit1) [k | k ← [minBound .. maxBound], k /= ownMark]
-      if isJust retired || any isJust others then refuse (Integrity (DoubleFree pg)) else Right edit2
+    soleMark own pg = indexed roots (const (DoubleFree pg)) (DoubleFree pg) [k | k ← [minBound .. maxBound], k /= ownMark] pg
       where
         ownMark = if pg `elem` own then PageMade else fromMaybe PageMade (lookup pg deleted)
         deleted = [(pg', k) | Just p ← [preparation], (key, Nothing) ← prepEntries p, Just (k, pg') ← [privatePageOf key]]
-        other (marks, edit) k = (\(mark, edit') → (mark : marks, edit')) <$> phase edit (lookupKey TreeWork (fmap Disk (rWork roots)) (privatePageKey k pg))
     writeEntry (root, edit) (key, value) = phase edit (maybe (deleteKey TreeWork root key) (insertKey TreeWork root key) value)
     -- the build after a step: a first one begins it, pinned to the committed roots, and one that empties the tree ends its cleanup
-    unfinished (r, e) = (r, e, 0)
+    unfinished (r, e) = (r, e, (0, 0))
     counted before change = case toInteger before + toInteger (change ∷ Int) of
       n | n < 0 → refuse (Integrity (RecordsContradict TreeTodo))
         | otherwise → Right (fromInteger n ∷ Word64)
-    prepared p finished' work' recRoots encoded = roots
+    prepared p finished' grown work' recRoots encoded = roots
       { rPrivate = case (work', rPrivate roots) of
           (Nothing, _) → NoBuild
           (_, NoBuild) → Building (pinsFrom roots) Nothing
-          (_, Building next taken) → Building (pinsWith (refOf encoded) recRoots next) {pinFinished = finished'} (maybe taken Just (prepTaken p))
+          (_, Building next taken) → Building (pinsWith (refOf encoded) recRoots next) {pinFinished = finished'} (maybe taken (Just . counting) (prepTaken p))
           (_, ended) → ended
       }
+      where
+        counting = \case
+          Clearing n taken → Clearing (n + grown) taken
+          Writing n taken → Writing (n + grown) taken
     refOf encoded page = RootRef page . pageCrcOf <$> lookup page encoded
     -- the number is not in the index the committed roots hold (a page already indexed is owned by two entries); the plan's own earlier
     -- insertions are of other numbers, so it is not in the plan's index either
@@ -1122,14 +1102,15 @@ heldIn root edit = (\(es, edit') → (length es, edit')) <$> phase edit (rangeKe
 
 -- | Plan the switch to a complete candidate: its record roots and its header are published together, and the pages it replaced are
 -- given back once no reader reaches them. The store revision is the committed one's successor, whatever maintenance advanced since.
-planSwitch ∷ Bounds → StoreIdentity → Roots → [Pins] → Pins → Header → Window → Planned
-planSwitch bounds ident roots pins next hdr win0 = settleAt bounds fp win $ do
+planSwitch ∷ Bounds → StoreIdentity → Roots → [Pins] → Pins → Int → Header → Window → Planned
+planSwitch bounds ident roots pins next grown hdr win0 = settleAt bounds fp win $ do
   checkWindow bounds ident roots win
   let base = hAuthority (rHeader roots)
       knows = authKnowledge (hAuthority hdr) /= authKnowledge base
   version' ← maybe (refuse (Invalid VersionArithmetic)) pure (bumpWord (rVersion roots))
   authority ← maybe (refuse (Invalid RevisionArithmetic)) pure (nextAuthority base True knows)
-  if hConsumed hdr == pinFinished next then pure () else refuse (Integrity (RecordsContradict TreeWork))
+  -- what the header counts is what the candidate's records hold
+  if hConsumed hdr == pinFinished next && toInteger (hBytes hdr) == toInteger (hBytes (rHeader roots)) + toInteger grown then pure () else refuse (Integrity (RecordsContradict TreeWork))
   if (authContent authority, authKnowledge authority) /= (authContent (hAuthority hdr), authKnowledge (hAuthority hdr)) then refuse (Invalid InconsistentRevisions) else pure ()
   let delta = Delta base hdr {hAuthority = authority} True knows 0 []
   (held', edit) ← heldIn (fmap Disk (pinRootOf TreePending next)) (planEdit bounds overlayBudgetRecord win)
@@ -1270,14 +1251,14 @@ canonicalWrites palette ws = do
         Nothing → Right ()
 
 -- | Apply the writes of a delta in key order, and the changes they make to how many records name each boundary. The last part is the change
--- in how many finished obligations there are.
-applyWrites ∷ Palette → Bool → Edit → RecordRoots → [(RecordKey, Maybe Record)] → P (RecordRoots, Edit, Int)
+-- in how many finished obligations there are and, in a history with a closure, in the accounted bytes of the records.
+applyWrites ∷ Palette → Bool → Edit → RecordRoots → [(RecordKey, Maybe Record)] → P (RecordRoots, Edit, (Int, Int))
 applyWrites palette rebuilt edit0 roots0 writes = do
-  (roots1, edit1, changes, finished) ← foldM one (roots0, edit0, Map.empty, 0) writes
+  (roots1, edit1, changes, finished) ← foldM one (roots0, edit0, Map.empty, (0, 0)) writes
   (\(roots2, edit2) → (roots2, edit2, finished)) <$> holdChanges (length writes > maxEditWrites) (Map.toAscList (Map.filter (/= 0) changes)) roots1 edit1
   where
     isFinished = \case Just (RecTodo (Todo _ 0)) → 1; _ → 0 ∷ Int
-    one (roots, edit, changes, finished) (key, mrec) = do
+    one (roots, edit, changes, (finished, grown)) (key, mrec) = do
       let tree = treeOfKey key
           root = join (Map.lookup tree roots)
           kb = encodeKey key
@@ -1292,7 +1273,9 @@ applyWrites palette rebuilt edit0 roots0 writes = do
       let named = maybe [] (recordBounds key)
           count by m (kind, axis, v) = Map.insertWith (+) (encodeBound kind axis v) by m
           changes' = foldl' (count (-1)) (foldl' (count 1) changes (named mrec)) (named old)
-      foldr seq () changes' `seq` Right (Map.insert tree root' roots, edit2, changes', finished + isFinished mrec - isFinished old)
+          size = maybe 0 (Discovery.entryBytes key)
+          totals@(finished', grown') = (finished + isFinished mrec - isFinished old, grown + size mrec - size old)
+      foldr seq () changes' `seq` finished' `seq` grown' `seq` Right (Map.insert tree root' roots, edit2, changes', totals)
 
 -- | Move an area's entries in the boundary order to where its new ends put them. Only a closure writes an area.
 indexArea ∷ TileCoord → Maybe Record → Maybe Record → (Maybe Ref, Edit) → P (Maybe Ref, Edit)
@@ -1532,7 +1515,7 @@ reclaimWith bounds cfg ident roots pins oldest win0 = case reclaimM of
             _ → refuse (Integrity (RetiredPageLive pg))
         )
         unproven
-      unreachable bounds fp cfg roots pins RetiredPageLive FactRetirable win pages edit0
+      unreachable bounds fp cfg roots pins RetiredPageLive FactRetirable (const []) win pages edit0
     attempt _ _ _ _ _ _ [] = refuse (Integrity MalformedRetirement)
     attempt e ret prefix remaining version' edit (c : cs) = case tryChunk (Just (e, ret, prefix, remaining)) version' edit c of
       Right plan → Right (Planned plan)
@@ -1596,7 +1579,7 @@ reclaimWith bounds cfg ident roots pins oldest win0 = case reclaimM of
       case [pg | (pg, cnt) ← Map.toList (Map.fromListWith (+) [(pg', 1 ∷ Int) | pg' ← spill ++ tkPages tk]), cnt > 1] of
         (pg : _) → refuse (Integrity (SuppliedPageDoubleOwned pg))
         [] → Right ()
-      bkEditS ← provenFree bounds fp cfg roots pins win (Set.fromList spill) spill bkEditS0
+      bkEditS ← provenFree bounds fp cfg roots pins win spill bkEditS0
       (freeRoot1, bkEdit1) ← phase bkEditS (consume (fmap Disk (rFree roots)) tk)
       (freed1, bkEdit2) ← phase bkEdit1 (insertFreed (rHw roots) freeRoot1 (freed ++ spill))
       freeRoot2 ← case freed1 of
@@ -1633,7 +1616,7 @@ reclaimWith bounds cfg ident roots pins oldest win0 = case reclaimM of
       let bkUsed = length encoded
       if bkUsed > bdPages bounds then refuse (Capacity (TxnPagesExceeded bkUsed (bdPages bounds))) else pure ()
       -- the pages this maintenance writes are as unreachable as any other plan's
-      bkEdit4 ← provenFree bounds fp cfg roots pins win (Set.fromList (take (tkLoose tk) (tkPages tk))) [pg | (pg@(PageNo n), _) ← encoded, n < rHw roots] bkEdit3
+      bkEdit4 ← provenFree bounds fp cfg roots pins win [pg | (pg@(PageNo n), _) ← encoded, n < rHw roots] bkEdit3
       (retire', free') ← case bkNos of
         [a, b] → Right (a, b)
         _ → refuse (Integrity CorruptCounters)
@@ -2139,7 +2122,7 @@ planWriteProbe bounds cfg ident roots pins pages win0 = settleAt bounds fp win $
     then pure Nothing
     else do
       -- a tail page was never numbered: no version can reach it
-      _ ← if null proven then pure (planEdit bounds overlayBudgetBookkeeping win) else provenFree bounds fp cfg roots pins win (Set.fromList fromLoose) proven (planEdit bounds overlayBudgetBookkeeping win)
+      _ ← if null proven then pure (planEdit bounds overlayBudgetBookkeeping win) else provenFree bounds fp cfg roots pins win proven (planEdit bounds overlayBudgetBookkeeping win)
       let n = length free
           claimed = n - length fromLoose
           measure = Measure n 0 0 0 0 0 0 claimed (length fromLoose) 0 0 (RamCharge 0 0 0 0 0 0 0) 0 0 0 0 0

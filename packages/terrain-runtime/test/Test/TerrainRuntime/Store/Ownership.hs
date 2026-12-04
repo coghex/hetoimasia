@@ -38,7 +38,7 @@ import Hetoimasia.Terrain.Runtime.Store.Internal.Page (Body (..), Child (..), Pa
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan
 import Hetoimasia.Terrain.Runtime.Store.Internal.Records (be64, isRetireEntryKey, versionKey)
 import Hetoimasia.Terrain.Runtime.Store.Internal.State
-import Hetoimasia.Terrain.Runtime.Store.Internal.Tree (Fact (..), Facts (..), windowCheckpoint, windowInsert, windowProbe)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Tree (Fact (..), Facts (..), Owner (..), windowCheckpoint, windowInsert, windowProbe)
 import Test.Hspec
 import Test.TerrainRuntime.Store.Harness
 import Test.TerrainRuntime.Store.Protocol (driveFrom)
@@ -328,7 +328,7 @@ spec = describe "page ownership against forged records with valid checksums" $ d
           tightest = narrowest lim
       (resumed, carried) ← must (resume (boundedTo tightest) (storeWindow (hStore forgedLast)) [] 0)
       refusedLive "a loose page only the last pinned root reaches, resumed from its checkpoints" lastOnly resumed
-      let carriedOut = [(f, r) | fs ← carried, f@(FactOutOf (PageNo q) (PageNo r)) ← fs, q == lastOnly]
+      let carriedOut = [(f, r) | fs ← carried, f@(FactOutOf (PageNo q) ByPath (PageNo r)) ← fs, q == lastOnly]
           earlierRoots = [r | Just (PageNo r) ← rRuns (storeRoots (hStore h6)) : earlier]
       -- some checkpoint holds the page's proof against an earlier root, part way, and none holds the page as unreachable
       (length carried, [r | (_, r) ← carriedOut, r `elem` earlierRoots]) `shouldSatisfy` (\(n, rs) → n > 0 && not (null rs))

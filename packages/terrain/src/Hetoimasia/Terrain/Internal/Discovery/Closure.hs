@@ -131,23 +131,28 @@ completed hdr work = do
   pure progress
 
 -- | The header a finished preparation's candidate leads to, and the cursor over its writes:
--- one lookup of its control record. The two belong to that preparation.
+-- its control record, and whether a class gained known void. The two belong to that preparation.
 closureOpen ∷ Header → WorkProvider → Either ClosureUnfinished (Header, ClosureTaken)
 closureOpen hdr work = do
   progress ← completed hdr work
-  next ← nextHeader hdr progress
+  gains ← case workAbove work belowGains of
+    WorkFound (WorkGain _, _) → Right True
+    WorkUnavailable k → Left (ClosureUnsupplied k)
+    _ → Right False
+  when (gains /= (progressGained progress > 0)) (Left ClosureIncomplete)
+  next ← nextHeader hdr gains progress
   pure (next, ClosureTaken (progressStamp progress) Nothing 0 0)
 
 -- | A hash of a finished preparation's control record.
 progressStamp ∷ ClosureProgress → Word64
 progressStamp = hashed . show
 
-nextHeader ∷ Header → ClosureProgress → Either ClosureUnfinished Header
-nextHeader hdr progress = do
+nextHeader ∷ Header → Bool → ClosureProgress → Either ClosureUnfinished Header
+nextHeader hdr gains progress = do
   let base = progressBase progress
       advance revision = either (const (Left ClosureStale)) Right (bump revision)
   content ← advance (authContent base)
-  knowledge ← if progressGains progress then advance (authKnowledge base) else Right (authKnowledge base)
+  knowledge ← if gains then advance (authKnowledge base) else Right (authKnowledge base)
   store ← advance (authStore base)
   pure
     hdr
@@ -185,6 +190,10 @@ closureOutput hdr work (ClosureTaken stamp after number digest) =
         then Right Nothing
         else Left ClosureIncomplete
 
+-- | Above every count and below every gaining class.
+belowGains ∷ WorkKey
+belowGains = WorkGain (BoxKey minBound minBound minBound)
+
 -- | Above every gaining class and below every output.
 belowOutputs ∷ WorkKey
 belowOutputs = WorkGain (BoxKey maxBound maxBound maxBound)
@@ -197,7 +206,7 @@ closureCandidate ∷ Header → WorkProvider → Either ClosureUnfinished Candid
 closureCandidate hdr work = do
   progress ← completed hdr work
   (next, opened) ← closureOpen hdr work
-  gained ← gains (WorkGain (BoxKey minBound minBound minBound)) []
+  gained ← gains belowGains []
   when
     (length gained /= progressGained progress || sum (map gainDigest gained) /= progressGainDigest progress)
     (Left ClosureIncomplete)
@@ -215,7 +224,7 @@ closureCandidate hdr work = do
           , reportNewlyKnown = [RebuiltNode (authContent (hAuthority next)) (boxTile anchor) True | anchor ← gained]
           , reportPendingAfter = pendingObligations next
           }
-  pure (Candidate (progressBase progress) next writes True (progressGains progress) report)
+  pure (Candidate (progressBase progress) next writes True (not (null gained)) report)
   where
     gains after acc = case workAbove work after of
       WorkFound (key@(WorkGain anchor), _) → gains key (anchor : acc)
@@ -260,7 +269,7 @@ beginClosureTraced env hdr prov allow entries = case stageReplacementTraced env 
       -- no revision a finished closure surely advances may wrap; knowledge is checked once it is
       -- known to advance
       mapM_ (bumped . ($ base)) [authContent, authStore]
-      let empty = ClosureProgress base (sortOn replaceTile resolved) (Seed 0 0 0) 0 0 0 0 0 0 0 0 0 False
+      let empty = ClosureProgress base (sortOn replaceTile resolved) (Seed 0 0 0) 0 0 0 0 0 0 0 0 0
           size = workBytes WorkProgress (WorkState empty)
           record = WorkState empty {progressBytes = size}
           retained = headerBytes + hBytes hdr + size
@@ -279,27 +288,29 @@ beginClosureTraced env hdr prov allow entries = case stageReplacementTraced env 
 -- cannot do even one unit is refused with the resource, the figure its rejected charge would have
 -- reached and the figure available; nothing is read or written beyond what was charged.
 stepClosure ∷ Env → Header → Provider → WorkProvider → Allowance → Either Refusal ClosureStep
-stepClosure env hdr prov work allow = fst (stepClosureTraced env hdr prov work allow)
+stepClosure env hdr prov work allow = fst (stepClosureTraced maxBound env hdr prov work allow)
 
--- | 'stepClosure' and every terrain record the provider answered it, those of a unit that did not
+-- | 'stepClosure' of at most so many units, and every terrain record the provider answered it, those of a unit that did not
 -- fit included.
-stepClosureTraced ∷ Env → Header → Provider → WorkProvider → Allowance → (Either Refusal ClosureStep, ReadSet)
-stepClosureTraced env hdr prov0 work allow = loop False (emptyS caps) {sBacking = work}
+stepClosureTraced ∷ Int → Env → Header → Provider → WorkProvider → Allowance → (Either Refusal ClosureStep, ReadSet)
+stepClosureTraced most env hdr prov0 work allow = loop 0 (emptyS caps) {sBacking = work}
   where
     limits = envLimits env
     prov = prov0 {providerRebuilt = hRebuilt hdr}
     -- the private records and the candidate are checked against the retained limit by the units
     caps = (capsOf limits allow hdr) {capRetained = maxBound}
-    loop done s = case runM (unit env hdr) env prov s of
+    loop units s = case runM (unit env hdr) env prov s of
       Right (result, s') → case result of
-        Worked → loop True s'
+        Worked
+          | units + 1 >= most → (Right (advanced s'), readSetOf s')
+          | otherwise → loop (units + 1) s'
         Outdated → (Right ClosureOutdated, readSetOf s')
         Ended
-          | done → (Right (advanced s), readSetOf s')
+          | units > 0 → (Right (advanced s), readSetOf s')
           | otherwise → (Right ClosureFinished, readSetOf s')
       Left (Failure why _ _ rs) → case why of
         StopCapacity capacity needed
-          | done → (Right (advanced s), rs)
+          | units > 0 → (Right (advanced s), rs)
           | otherwise → (Left (CapacityBlocked capacity needed (available capacity)), rs)
         StopMissing k → (Right (ClosureSuspended (MissingTerrain k) (written s)), rs)
         StopWork k → (Right (ClosureSuspended (MissingPrivate k) (written s)), rs)
@@ -557,10 +568,6 @@ perform env hdr phase = case phase of
   Scan cursor → scan env cursor
   Label anchor head' tail' slot
     | head' == tail' → do
-        wget (WorkClass anchor) >>= \case
-          Just (WorkCounted tally) →
-            modify (\p → p {progressGains = progressGains p || (tallyKnown tally && tallyGains tally)})
-          _ → lift (corrupt BadAccounting)
         -- the record that keeps the class live
         name ← className hdr anchor
         case name of
