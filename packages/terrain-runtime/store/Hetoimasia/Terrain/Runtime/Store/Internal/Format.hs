@@ -42,6 +42,7 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Format
   , treeCode
   , treeFromCode
   , StoreIdentity (..)
+  , evaluated
 
     -- * Failures
   , PageError (..)
@@ -222,6 +223,11 @@ treeFromCode ∷ Word8 → Maybe TreeId
 treeFromCode c
   | fromIntegral c <= fromEnum (maxBound ∷ TreeId) = Just (toEnum (fromIntegral c))
   | otherwise = Nothing
+
+-- | A value with nothing left to evaluate. Whatever is kept past the plan that made it goes through here, so that it holds none of the plan's
+-- pages: comparing it with itself evaluates all of it.
+evaluated ∷ Eq a ⇒ a → a
+evaluated a = (a == a) `seq` a
 
 -- | What a decoded page must be bound to: the arena incarnation, the source
 -- identity the owner supplied and the arena's palette, which gives an exact cell its index. A page of another arena or

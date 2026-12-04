@@ -46,6 +46,7 @@ module Test.TerrainRuntime.Store.Harness
   , readAll
   , allRecords
   , storeRecords
+  , keysFrom
   , compareRecords
 
     -- * Keys
@@ -312,6 +313,10 @@ checkH h = case owViolations o of
 
 -- ---------------------------------------------------------------------------
 -- Records
+
+-- | The entries of a tree from a key, so many at most.
+keysFrom ∷ TreeId → Maybe Ref → BS.ByteString → Int → M [(BS.ByteString, BS.ByteString)]
+keysFrom tree root from most = reverse <$> foldKeys tree root False from Nothing most (\es k v → Right ((k, v) : es)) []
 
 -- | Every record the committed store holds, read through the production reader
 -- (bounded ranged reads) after filling the window from the disk.

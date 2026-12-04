@@ -316,18 +316,18 @@ newStore cfg ident =
 -- at their limit, that no sequence of public operations reaches in a test's time);
 -- it is not in the public interface and checks nothing about the roots.
 storeFromRoots ∷ StoreConfig → StoreIdentity → Roots → Store
-storeFromRoots cfg ident roots = (newStore cfg ident) {sRoots = roots}
+storeFromRoots cfg ident roots = (newStore cfg ident) {sRoots = evaluated roots}
 
 -- | The same store with every reader's pinned roots changed: the same kind of seam, to forge what a
 -- reader pinned. It checks nothing.
 modifyPins ∷ (Pins → Pins) → Store → Store
-modifyPins f s = s {sReaders = Map.map f (sReaders s)}
+modifyPins f s = s {sReaders = Map.map (evaluated . f) (sReaders s)}
 
 -- | The same store (its readers, transaction and pauses kept) over changed committed
 -- roots: another seam of the private library for the suite, to forge a root set a
 -- test then plans against. It checks nothing about the roots.
 modifyRoots ∷ (Roots → Roots) → Store → Store
-modifyRoots f s = s {sRoots = f (sRoots s)}
+modifyRoots f s = s {sRoots = evaluated (f (sRoots s))}
 
 storeConfig ∷ Store → StoreConfig
 storeConfig = sCfg
@@ -1013,11 +1013,10 @@ publish tid s = case sActive s of
       | plIdentity (acPlan a) /= PlanIdentity (sIdent s) (rVersion (sRoots s)) (hAuthority (rHeader (sRoots s))) → Left PublishStale
       | otherwise →
           let p = acPlan a
-              next = plNext p
-           in Right
-                ( Published (plEffects p) (rVersion next) (fromIntegral (mReplacedRecord (plMeasure p)))
-                , s {sRoots = next, sActive = Nothing}
-                )
+              next = evaluated (plNext p)
+              done = evaluated (Published (plEffects p) (rVersion next) (fromIntegral (mReplacedRecord (plMeasure p))))
+              s' = s {sRoots = next, sActive = Nothing}
+           in done `seq` s' `seq` Right (done, s')
     other → Left (PublishNotEligible other)
   _ → Left PublishNoSuchTransaction
 
@@ -1035,7 +1034,7 @@ abortTransaction ∷ TxnId → Store → Either AbortRefusal Store
 abortTransaction tid s = case sActive s of
   Just a | acId a == tid →
     let inflight = length [() | (_, PsInFlight) ← Map.toList (acPages a)]
-     in if inflight > 0 then Left (AbortStillInFlight inflight) else Right s {sActive = Nothing}
+     in if inflight > 0 then Left (AbortStillInFlight inflight) else Right $! s {sActive = Nothing}
   _ → Left AbortNoSuchTransaction
 
 -- | The encoded pages the active transaction must write.
@@ -1114,9 +1113,9 @@ acquireReader s
   | Map.size (sReaders s) >= maxReaders = Left (TooManyReaders maxReaders)
   | otherwise =
       let r = sRoots s
-          pins = pinsFrom r
           n = sNextReader s
-       in Right (ReaderToken (sIdent s) n (rVersion r), s {sReaders = Map.insert n pins (sReaders s), sNextReader = n + 1})
+          s' = s {sReaders = Map.insert n (evaluated (pinsFrom r)) (sReaders s), sNextReader = n + 1}
+       in s' `seq` Right (ReaderToken (sIdent s) n (rVersion r), s')
 
 -- | Release a pin. Releasing twice, or a token of another store, changes nothing.
 releaseReader ∷ ReaderToken → Store → (EventResult, Store)

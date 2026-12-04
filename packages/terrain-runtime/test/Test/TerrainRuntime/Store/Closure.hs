@@ -96,6 +96,12 @@ fromWork f h = lookedUp h $ \w → case f (workFor w (storeRoots (hStore h))) of
   WorkAbsent → Right (Right Nothing)
   WorkUnavailable key → Right (Left (missingWork w (storeRoots (hStore h)) key))
 
+-- | Store records, in edits that change terrain.
+storingAll ∷ H → [(RecordKey, Record)] → IO H
+storingAll h writes = case splitAt 40 writes of
+  ([], _) → pure h
+  (now, later) → must (commitDelta h Ordinary (deltaFor (hStore h) True False 1 (map (fmap Just) now)) >>= \case (h', Committed _) → Right h'; (_, other) → Left (take 300 (show other))) >>= (`storingAll` later)
+
 -- | The area of a tile as a reader that may hold so many pages reads it, and whether it ever dropped the pages it had.
 areaWithin ∷ Int → H → TileCoord → Either String (Maybe Area, Bool)
 areaWithin pages h at = do
@@ -746,19 +752,26 @@ spec = describe "closures through the page-resident store" $ do
         spread = [(KeyArea (at i k), RecArea (fromInteger (x i + a), fromInteger (5000 * k + b), fromInteger (20 + c)) node) | (i, (a, b, c)) ← shapes, k ← [0 .. 11]]
         x i = 10000 + 5000 * i
         at i k = tile (x i) (5000 * k) 20
-        storing h writes =
-          let hdr = storeHeader (hStore h)
-              Authority a (Revision c) k (Revision st) = hAuthority hdr
-              next = hdr {hAuthority = Authority a (Revision (c + 1)) k (Revision (st + 1))}
-           in must (commitDelta h Ordinary (Delta (hAuthority hdr) next True False 1 (map (fmap Just) writes)) >>= \case (h', Committed _) → Right h'; (_, other) → Left (take 300 (show other)))
-        chunked xs = case splitAt 40 xs of ([], _) → []; (now, later) → now : chunked later
-    h ← foldM storing (runH cut) (chunked spread)
+    h ← storingAll (runH cut) spread
     sequence_ [fromRecords (\p → fetchArea p (at i 3)) h `shouldSatisfy` either (const False) (maybe False ((== at i 3) . areaLower)) | i ← [0, 10 .. 90]]
     fromRecords (\p → fetchArea p (tile (x 58 - 1) 5 25)) h `shouldBe` Right Nothing
     -- a reader of fewer pages than the lookup reads goes on from where it was
     within ← must (mapM (areaWithin 20 h) ([at i 3 | i ← [0, 10 .. 90]] <> [tile (x 58 - 1) 5 25]))
     map (fmap areaLower . fst) within `shouldBe` (map (\i → Just (at i 3)) [0, 10 .. 90] <> [Nothing])
     map snd within `shouldSatisfy` or
+
+  it "finds the area of a tile where areas fill a cell of their class, within the pages one reader may pin" $ do
+    run ← worked
+    (cut, _) ← seal brisk run [(tile 8 8 4, stone)]
+    let node = maybe (error "no area") id (listToMaybe [n | (KeyArea _, RecArea _ n) ← retainedRecords (runRef cut)])
+        -- areas of nine tiles a side, with a tile between two of them
+        at i j k = tile (64000 + 10 * i) (10 * j) (64 + 10 * k)
+        dense = [(KeyArea (at i j k), RecArea (fromInteger (64009 + 10 * i), fromInteger (10 * j + 9), fromInteger (73 + 10 * k)) node) | i ← [0 .. 6], j ← [0 .. 6], k ← [0 .. 6]]
+    h ← storingAll (runH cut) dense
+    [areaLower <$> found | i ← [0 .. 6], Right found ← [fromRecords (\p → fetchArea p (at i i i)) h]] `shouldBe` [Just (at i i i) | i ← [0 .. 6]]
+    fromRecords (\p → fetchArea p (tile 64009 0 64)) h `shouldBe` Right Nothing
+    within ← must (mapM (areaWithin 20 h) [at 6 6 6, tile 64009 0 64])
+    map (fmap areaLower . fst) within `shouldBe` [Just (at 6 6 6), Nothing]
 
   it "reports records and headers that break the rules of a history with a closure at the read that meets them, never as absent" $ do
     run ← worked

@@ -40,8 +40,8 @@ import Hetoimasia.Terrain.Shape (CornerMask, mkCornerMask)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format
 import Hetoimasia.Terrain.Runtime.Store.Internal.Page
 import Hetoimasia.Terrain.Runtime.Store.Admission (worstTransactionCharge)
-import Hetoimasia.Terrain.Runtime.Store.Internal.Model (PageState (..))
-import Hetoimasia.Terrain.Runtime.Store.Internal.Plan (RamCharge (..), fingerprintOf, worstChargeWith)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Model (PageState (..), acquireReader)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Plan (Plan (..), RamCharge (..), TxClass (..), fingerprintOf, worstChargeWith)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Records
 import Hetoimasia.Terrain.Runtime.Store.Internal.State
 import Hetoimasia.Terrain.Runtime.Store.Internal.Tree
@@ -525,6 +525,17 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
     let accounted = factsRetainedBytes (mkFacts 100000)
     printLine ("MEMORY a Facts value of " <> show nFacts <> " read facts and " <> show maxProofFacts <> " proof facts: retains " <> show (round measured ∷ Int) <> " B, accounted " <> show accounted <> " B")
     (measured <= fromIntegral accounted, accounted <= maxReadFactBytes + maxProofFacts * factBytes + fingerprintBytes) `shouldBe` (True, True)
+  it "a store and a reader's pin keep none of the pages of the transaction that was published: they are less than one of them" $ do
+    let publishedBy n = do
+          let h = newH smallSpec ident0
+              writes = [(linkKey (srcNode (toInteger i) 1 1), Just (rootRec (fromIntegral i) True)) | i ← [1 .. n]]
+          (h', pages) ← either fail pure (commitDelta h Ordinary (deltaFor (hStore h) False True 1 writes) >>= \case (h', Committed plan) → Right (h', length (plPages plan)); (_, other) → Left (take 300 (show other)))
+          (_, store) ← either (fail . show) pure (acquireReader (hStore h'))
+          pages `shouldSatisfy` (> 2)
+          pure $! store
+    measured ← retainedPer 1 [64 ∷ Int] id (mapM publishedBy) (\stores → evaluate (length stores))
+    printLine ("MEMORY a store and its reader after a published transaction: " <> show (round measured ∷ Int) <> " B")
+    measured `shouldSatisfy` (< 4096)
   it "the read facts at their ceiling retain no more than the ceiling: N of them, near maxReadFactBytes, in total" $ do
     mTotal ← lazily "Memory.mTotal" (retainedPer 1 [()] (const 0) (\_ → pure (windowCheckpoint (factsOf (Fingerprint memIdent 1 [] []) [] (ReadSet [(KeyLink (SrcNode (compKey 3 i)), Just (RecChild (SrcNode (compKey 3 (i + 7))))) | i ← ints nFacts] [] [] [] [])) (emptyWindow memIdent 1))) (\w → evaluate (windowReadFactCount w)))
     printLine ("MEMORY read facts at the ceiling: " <> show nFacts <> " facts retain " <> show (round mTotal ∷ Int) <> " B of " <> show maxReadFactBytes)

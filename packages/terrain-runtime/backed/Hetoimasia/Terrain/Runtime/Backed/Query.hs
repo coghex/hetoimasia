@@ -47,7 +47,7 @@ import Hetoimasia.Terrain.Runtime.Storage.Internal.Service
   , submitRead
   , withOutcome
   )
-import Hetoimasia.Terrain.Runtime.Store.Internal.Format (PageNo)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Format (PageNo, evaluated)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Model
   ( Condition (..)
   , ReaderToken
@@ -170,7 +170,7 @@ stepQuery io closing store q = case qFetch q of
                     Left failure → pure (q, QFailed (classifyFailure closing JkRead failure))
                     Right ticket → pure (q {qFetch = Just (page, ticket), qAsked = asking key}, QBlocked (awaitTicket (ioService io) ticket))
   where
-    asking key = if take 1 (qAsked q) == [key] then qAsked q else key : qAsked q
+    asking key = evaluated (if take 1 (qAsked q) == [key] then qAsked q else key : qAsked q)
     -- the next page would pass the credit, with what it adds to the lookups kept
     full key = queryCharge q {qAsked = asking key} + 1 > qPin q
 

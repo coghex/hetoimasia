@@ -154,7 +154,7 @@ judge h tree ref pagesOfTree page offset mutated = (tallyOf verdicts, ["page " <
         | got == ceilRef k → [EqualAnswer]
         | touches (maybe [] pure got ++ maybe [] pure (ceilRef k)) || Set.member k allowed → [Excused]
         | otherwise → [Defect ("ceiling " <> show k)]
-    judgeRange k = case through h disk' (rangeKeys tree (Just rootRef) False k Nothing 12) of
+    judgeRange k = case through h disk' (keysFrom tree (Just rootRef) k 12) of
       Left _ → [IntegrityError]
       Right got →
         let want = take 12 [e | e ← ref, fst e >= k]

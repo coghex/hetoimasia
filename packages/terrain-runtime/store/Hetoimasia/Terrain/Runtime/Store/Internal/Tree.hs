@@ -155,7 +155,7 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Tree
   , floorKeyWith
   , ceilKey
   , ceilKeyWith
-  , rangeKeys
+  , foldKeys
 
     -- * Updates
   , insertKey
@@ -470,7 +470,7 @@ windowCheckpoint (Facts fp fs (PackedReads rs fl os)) w =
    in w
         { wPages = Map.empty
         , wProbes = Map.empty
-        , wFacts = Just fp
+        , wFacts = Just $! evaluated fp
         , wProven = settled (Set.union kept (Set.fromList fs))
         , wWork = foldr (\f acc → case f of FactChunk n → min n acc; _ → acc) (wWork w) fs
         , wReadRecords = Map.union rs (keptOf wReadRecords)
@@ -1297,43 +1297,40 @@ ceilKeyWith memo tree strict (Just root) k = validateLandingWith memo tree (Just
     firstMaybe [] = Nothing
     firstMaybe (x : _) = Just x
 
--- | Up to @limit@ entries in key order from the first key at or after the start (or
--- strictly after it), stopping before a key at or after the end. Each entry costs
--- one bounded successor lookup, so the work is at most @limit@ times the tree's
--- height.
-rangeKeys ∷ TreeId → Maybe Ref → Bool → ByteString → Maybe ByteString → Int → M [(ByteString, ByteString)]
-rangeKeys _ Nothing _ _ _ _ = pure []
-rangeKeys tree (Just root) strictStart start end limit = do
+-- | A strict fold over the entries of a tree from a key (or after it) to before an end, no more of them than a limit. Each is handed to the step
+-- before the next is taken, so no list of them exists: what is held is the step's result.
+foldKeys ∷ ∀ a. TreeId → Maybe Ref → Bool → ByteString → Maybe ByteString → Int → (a → ByteString → ByteString → Either Stop a) → a → M a
+foldKeys _ Nothing _ _ _ _ _ initial = pure initial
+foldKeys tree (Just root) strictStart start end limit step initial = do
   validateLanding tree (Just root) start 0
-  (es, _, _) ← go root Nothing Nothing Nothing limit
-  pure es
+  (result, _, _) ← go root Nothing Nothing Nothing limit initial
+  pure result
   where
-    keep k = (if strictStart then k > start else k >= start) && maybe True (k <) end
+    keep k = if strictStart then k > start else k >= start
     beforeEnd k = maybe True (k <) end
-    -- Entries in order, how many more may be taken and whether the end was reached.
-    go ref lo hi lvl n
-      | n <= 0 = pure ([], 0, False)
+    -- What is folded so far, how many more entries may be taken and whether the end was reached.
+    go ∷ Ref → Maybe ByteString → Maybe ByteString → Maybe Int → Int → a → M (a, Int, Bool)
+    go ref lo hi lvl n !acc
+      | n <= 0 = pure (acc, 0, False)
       | otherwise = do
           nd ← loadChecked tree lo hi lvl ref
           case nBody nd of
-            NLeaf es → do
-              let inRange = filter (\(k, _) → keep k) es
-                  taken = take n inRange
-                  past = any (\(k, _) → not (beforeEnd k)) es
-              pure (taken, n - length taken, past)
-            NInner es → do
-              let i0 = maybe 0 id (chooseChild start es)
-              children nd lo hi es [i0 .. length es - 1] n []
-    children _ _ _ _ [] n acc = pure (concat (reverse acc), n, False)
-    children nd lo hi es (i : is) n acc
-      | n <= 0 = pure (concat (reverse acc), 0, False)
-      | maybe False (\e → fst (es !! i) >= e) end = pure (concat (reverse acc), n, True)
+            NLeaf es → leaf es n acc
+            NInner es → children nd lo hi es [maybe 0 id (chooseChild start es) .. length es - 1] n acc
+    leaf [] n !acc = pure (acc, n, False)
+    leaf ((k, v) : es) n !acc
+      | n <= 0 = pure (acc, 0, False)
+      | not (beforeEnd k) = pure (acc, n, True)
+      | keep k = liftStop (step acc k v) >>= leaf es (n - 1)
+      | otherwise = leaf es n acc
+    children _ _ _ _ [] n !acc = pure (acc, n, False)
+    children nd lo hi es (i : is) n !acc
+      | n <= 0 = pure (acc, 0, False)
+      | maybe False (\e → fst (es !! i) >= e) end = pure (acc, n, True)
       | otherwise = do
           let (clo, chi) = childBounds lo hi es i
-          (got, n', past) ← go (snd (es !! i)) clo chi (Just (nLevel nd - 1)) n
-          if past
-            then pure (concat (reverse (got : acc)), n', True)
-            else children nd lo hi es is n' (got : acc)
+          (acc', n', past) ← go (snd (es !! i)) clo chi (Just (nLevel nd - 1)) n acc
+          if past then pure (acc', n', True) else children nd lo hi es is n' acc'
 
 -- ---------------------------------------------------------------------------
 -- Overlay

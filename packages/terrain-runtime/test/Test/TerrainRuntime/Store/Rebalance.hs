@@ -419,7 +419,7 @@ specTreeLevel depth = describe "the tree level: a write's exits, whatever the ke
       root ← deleteKey TreeLinks (Just r0) victim
       viol ← shapeViolations TreeLinks root
       height ← treeHeight TreeLinks root
-      found ← rangeKeys TreeLinks root False BS.empty Nothing maxBound
+      found ← keysFrom TreeLinks root BS.empty maxBound
       e ← getEditProbe
       pure (h0, viol, height, map fst found, editDeleteSplits e)
     root `shouldBe` 2
@@ -437,7 +437,7 @@ specTreeLevel depth = describe "the tree level: a write's exits, whatever the ke
       root ← deleteKey TreeLinks (Just r0) victim
       viol ← shapeViolations TreeLinks root
       height ← treeHeight TreeLinks root
-      found ← rangeKeys TreeLinks root False BS.empty Nothing maxBound
+      found ← keysFrom TreeLinks root BS.empty maxBound
       e ← getEditProbe
       pure (h0, viol, height, map fst found, editDeleteSplits e)
     h0 `shouldBe` 3
@@ -504,7 +504,7 @@ specTreeLevel depth = describe "the tree level: a write's exits, whatever the ke
                             rt ← deleteKey TreeLinks root k
                             pure (rt, Map.delete k ref)
                   viol ← shapeViolations TreeLinks root'
-                  found ← rangeKeys TreeLinks root' False BS.empty Nothing maxBound
+                  found ← keysFrom TreeLinks root' BS.empty maxBound
                   h ← treeHeight TreeLinks root'
                   if not (null viol) || found /= Map.toList ref'
                     then pure (Just ("operation " <> show i <> " (phase " <> show phase <> "): " <> show (take 3 viol) <> (if found /= Map.toList ref' then " and the records read back differ" else "")), n, tallest)

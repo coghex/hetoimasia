@@ -127,7 +127,7 @@ import qualified Data.ByteString as BS
 import Control.Monad (filterM, foldM, join, mfilter)
 import Data.Int (Int64)
 import Data.List (nub, sort)
-import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing, listToMaybe)
+import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing)
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import Data.Word (Word16, Word64)
@@ -1117,11 +1117,11 @@ planDiscard bounds ident roots pins win0 = settleAt bounds fp win $ do
 
 -- | The room the boundary changes of a tree of them take.
 heldIn ∷ Maybe Ref → Edit → P (Int, Edit)
-heldIn root edit = (\(es, edit') → (roomOf es, edit')) <$> phase edit (rangeKeys TreePending root False BS.empty Nothing (maxPendingEntries + 1))
+heldIn root edit = phase edit (heldRoom root (maxPendingEntries + 1))
 
--- | The room the changes of these entries take.
-roomOf ∷ [(ByteString, ByteString)] → Int
-roomOf es = sum [maybe 1 (changeRoom . toInteger) (decodeBoundChange v) | (_, v) ← es]
+-- | The same as far as so many changes.
+heldRoom ∷ Maybe Ref → Int → M Int
+heldRoom root most = foldKeys TreePending root False BS.empty Nothing most (\room _ v → Right (room + maybe 1 (changeRoom . toInteger) (decodeBoundChange v))) 0
 
 -- | Plan the switch to a complete candidate: its record roots and its header are published together, and the pages it replaced are
 -- given back once no reader reaches them. The store revision is the committed one's successor, whatever maintenance advanced since.
@@ -1353,9 +1353,12 @@ foldPending n edit0 roots0 = do
 -- | The changes held, in key order.
 heldChanges ∷ RecordRoots → Edit → P ([(ByteString, Integer)], Edit)
 heldChanges roots edit0 = do
-  (held, edit) ← phase edit0 (rangeKeys TreePending (join (Map.lookup TreePending roots)) False BS.empty Nothing (maxPendingEntries + 1))
-  changes ← mapM (\(k, v) → maybe (refuse (Integrity (RecordsContradict TreePending))) (Right . (k,) . toInteger) (decodeBoundChange v)) held
-  Right (changes, edit)
+  (held, edit) ← phase edit0 (foldKeys TreePending (join (Map.lookup TreePending roots)) False BS.empty Nothing (maxPendingEntries + 1) change [])
+  Right (reverse held, edit)
+  where
+    change held k v = case decodeBoundChange v of
+      Just n → let !c = toInteger n in Right ((k, c) : held)
+      Nothing → Left (Contradiction TreePending)
 
 -- | Hold these changes and no others.
 keepChanges ∷ [(ByteString, Integer)] → RecordRoots → Edit → P (RecordRoots, Edit)
@@ -1401,12 +1404,12 @@ planMaintenancePinned bounds cfg ident roots pins win0
       Switched v | all ((> v) . pinVersion) pins → Just PageReplaced
       _ → Nothing
     units = min foldUnitEntries (windowWorkAtLeast 1 win0)
-    drain kind = case firstEntries of
+    drain kind = case firstKeys of
       Left out → settleAt bounds fp win (Left out)
-      Right entries → planPreparation bounds cfg ident roots pins Maintenance (Preparation CandidateKept [(k, Nothing) | (k, _) ← entries] Nothing [pg | (k, _) ← entries, Just (kind', pg) ← [privatePageOf (cfgUsablePages cfg) k], kind' == kind]) win0
-    firstEntries = do
+      Right keys → planPreparation bounds cfg ident roots pins Maintenance (Preparation CandidateKept [(k, Nothing) | k ← keys] Nothing [pg | k ← keys, Just (kind', pg) ← [privatePageOf (cfgUsablePages cfg) k], kind' == kind]) win0
+    firstKeys = do
       checkWindow bounds ident roots win
-      fst <$> phase (planEdit bounds overlayBudgetRecord win) (rangeKeys TreeWork (fmap Disk (rWork roots)) False BS.empty Nothing units)
+      fst <$> phase (planEdit bounds overlayBudgetRecord win) (reverse <$> foldKeys TreeWork (fmap Disk (rWork roots)) False BS.empty Nothing units (\keys k _ → Right (k : keys)) [])
     folded next =
       planRecords bounds cfg ident roots pins (FoldPending units) win0 Maintenance $
         Delta (hAuthority (rHeader roots)) (rHeader roots) {hAuthority = next} False False 0 []
@@ -1817,12 +1820,12 @@ boundaryFits win hdr (before, first) = do
 -- reads, so no read needs another landing for it.
 followsFit ∷ Window → Header → (TreeId → Maybe PageNo) → Column → (Int64, Int64, RunValue) → Either Stop ()
 followsFit win hdr rootFor col run@(lo, _, _) = do
-  (after, _) ← runM (rangeKeys TreeRuns (fmap Disk (rootFor TreeRuns)) True (encodeKey (KeyRun col lo)) Nothing 1) (newEdit 0 win)
+  (after, _) ← runM (foldKeys TreeRuns (fmap Disk (rootFor TreeRuns)) True (encodeKey (KeyRun col lo)) Nothing 1 (\_ k v → Right (Just (k, v))) Nothing) (newEdit 0 win)
   case after of
-    entry : _ → do
+    Just entry → do
       (nc, n) ← decodeRun win hdr entry
       if nc == col && not (runsFit hdr col [run, n]) then Left (Contradiction TreeRuns) else Right ()
-    [] → Right ()
+    Nothing → Right ()
 
 -- | 'surroundsFit' of a run read in a range.
 surroundsHold ∷ Window → Header → (TreeId → Maybe PageNo) → Column → (Int64, Int64, RunValue) → Either Stop ()
@@ -1858,7 +1861,7 @@ rangeRecords win hdr rootFor tree start limit = reverse <$> rangeFold win hdr ro
 -- | 'rangeRecords' as a strict fold: each record is decoded, checked and handed to the step before the next is decoded, so no list of decoded records
 -- exists. The runs of a column read in one range, and the run before the first, keep to the rule of the leaf across any boundary between leaves: each is
 -- checked against the one before it as it passes, and the first against what surrounds it. A contradiction anywhere ends the read, whatever was folded.
-rangeFold ∷ ∀ a. Window → Header → (TreeId → Maybe PageNo) → TreeId → RangeStart → Int → (a → RecordKey → Record → a) → a → Either Stop a
+rangeFold ∷ Window → Header → (TreeId → Maybe PageNo) → TreeId → RangeStart → Int → (a → RecordKey → Record → a) → a → Either Stop a
 rangeFold win hdr rootFor tree start limit step initial = do
   -- the boundary order also holds what indexes its areas
   let isRecord k = tree /= TreeOrder || isAreaKey k
@@ -1870,36 +1873,36 @@ rangeFold win hdr rootFor tree start limit step initial = do
       pure (False, maybe (encodeKey k) fst (mfilter (isRecord . fst) floorAt))
   -- one entry past the limit is walked to, for the runs tree: it is only checked against the last record handed to the step
   let wanted = if limit <= 0 then 0 else if tree == TreeRuns then limit + 1 else limit
-  (es, _) ← runM (rangeKeys tree (fmap Disk (rootFor tree)) strict from (if tree == TreeOrder then Just (BS.singleton (areaTag + 1)) else Nothing) wanted) (newEdit 0 win)
-  let (taken, beyond) = splitAt limit es
-  go Nothing beyond taken initial
+  (Scan _ _ folded, _) ← runM (foldKeys tree (fmap Disk (rootFor tree)) strict from (if tree == TreeOrder then Just (BS.singleton (areaTag + 1)) else Nothing) wanted entry (Scan 0 Nothing initial)) (newEdit 0 win)
+  Right folded
   where
-    go ∷ Maybe (Column, (Int64, Int64, RunValue)) → [(ByteString, ByteString)] → [(ByteString, ByteString)] → a → Either Stop a
-    go previous beyond [] !acc = do
-      case (previous, beyond) of
-        (Just (before, prior), entry : _) → do
-          (nc, n) ← decodeRun win hdr entry
-          if nc == before && not (runsFit hdr nc [prior, n]) then Left (Contradiction TreeRuns) else Right ()
-        _ → Right ()
-      Right acc
-    go !previous beyond (entry : rest) !acc = do
-      (key, record) ← decodeEntry entry
-      next ← case (tree == TreeRuns, key, recordRun record) of
-        (True, KeyRun col lo, Just (hi, run)) → do
-          let current = (lo, hi, run)
+    entry (Scan n previous acc) k v
+      | n == limit = do
+          (nc, next) ← decodeRun win hdr (k, v)
           case previous of
-            Nothing → surroundsHold win hdr rootFor col current
-            Just (before, prior)
-              | before == col, not (runsFit hdr col [prior, current]) → Left (Contradiction TreeRuns)
-              | otherwise → Right ()
-          Right (Just (col, current))
-        _ → Right previous
-      go next beyond rest (step acc key record)
+            Just (before, prior) | nc == before, not (runsFit hdr nc [prior, next]) → Left (Contradiction TreeRuns)
+            _ → Right (Scan (n + 1) previous acc)
+      | otherwise = do
+          (key, record) ← decodeEntry (k, v)
+          current ← case (tree == TreeRuns, key, recordRun record) of
+            (True, KeyRun col lo, Just (hi, run)) → do
+              let here = (lo, hi, run)
+              case previous of
+                Nothing → surroundsHold win hdr rootFor col here
+                Just (before, prior)
+                  | before == col, not (runsFit hdr col [prior, here]) → Left (Contradiction TreeRuns)
+                  | otherwise → Right ()
+              Right (Just (col, here))
+            _ → Right previous
+          Right (Scan (n + 1) current (step acc key record))
     decodeEntry (k, v) = case decodeKey tree k of
       Nothing → Left (Bad MalformedKey (PageNo 0))
       Just key → case decodeValue (windowPalette win) key v of
         Just r | recordAllowed hdr key r → Right (key, r)
         _ → Left (Contradiction tree)
+
+-- | How many records a range read took, the last run it took and what is folded.
+data Scan a = Scan !Int !(Maybe (Column, (Int64, Int64, RunValue))) !a
 
 -- | The provider #661's operations read through: a record the window cannot
 -- supply is 'Unavailable', never absent. A page that contradicts its place in the
@@ -1953,44 +1956,38 @@ areaProgress win hdr rootFor tile = fst (areaWalk win hdr rootFor tile)
 areaWalk ∷ Window → Header → (TreeId → Maybe PageNo) → TileCoord → (Maybe ByteString, Either Stop (Maybe Area))
 areaWalk win hdr rootFor tile
   | not (hRebuilt hdr) = (Nothing, Right Nothing)
-  | otherwise = case entries (BS.singleton 8) (BS.singleton 9) maxBound of
-      Left stop' → (carried, Left stop')
-      Right keys → overGroups start [g | (k, _) ← keys, Just g ← [decodeAreaGroup k]]
+  | otherwise = overGroups (maybe (BS.empty, Nothing) (\b → (BS.take 6 b, getArea (BS.drop 6 b))) (windowAreaProgress tile win))
   where
-    carried = windowAreaProgress tile win
-    start = maybe (BS.empty, Nothing) (\b → (BS.take 6 b, getArea (BS.drop 6 b))) carried
     -- the class passed last, in its group
     progress (passed, found) = if BS.null passed then Nothing else Just (passed <> maybe BS.empty putArea found)
-    overGroups at [] = (progress at, finish (snd at))
-    overGroups at@(passed, _) (g : more)
-      | passed >= wholly g = overGroups at more
-      | BS.take 3 passed == groupOf g = inBlock at g more (block <> BS.drop 3 passed <> BS.replicate 30 0xFF)
-      | otherwise = inBlock at g more block
-      where
-        block = areaBlock g tile
-    inBlock at@(_, found) g more from = case ceiling' from of
+    -- the next group some area has: the one of the class passed last, unless it is passed wholly
+    overGroups at@(passed, found) = case ceiling' (BS.cons 8 (if BS.drop 3 passed == pastClasses then passed else BS.take 3 passed)) of
+      Left stop' → (progress at, Left stop')
+      Right (Just k) | BS.take 1 k == BS.singleton 8 → case decodeAreaGroup k of
+        Nothing → (progress at, Left (Contradiction TreeOrder))
+        Just g → inBlock at g (areaBlock g tile <> (if BS.take 3 passed == groupOf g then BS.drop 3 passed <> BS.replicate 30 0xFF else BS.empty))
+      Right _ → (progress at, finish found)
+    inBlock at@(_, found) g from = case ceiling' from of
       Left stop' → (progress at, Left stop')
       Right (Just k)
         | areaBlock g tile `BS.isPrefixOf` k → case areaClassAt k of
             Nothing → (progress at, Left (Contradiction TreeOrder))
-            Just (classes, past) → case inCell classes of
+            Just (classes, past) → case inCell found classes of
               Left stop' → (progress at, Left stop')
-              Right held
-                | length held + maybe 0 (const 1) found > 1 → (progress at, Left (Contradiction TreeOrder))
-                | otherwise → inBlock (groupOf g <> BS.pack (map fromIntegral classes), maybe found Just (listToMaybe held)) g more past
-      Right _ → overGroups (wholly g, found) more
-    -- past every class of a group
-    wholly g = groupOf g <> BS.replicate 3 0xFF
+              Right found' → inBlock (groupOf g <> BS.pack (map fromIntegral classes), found') g past
+      Right _ → overGroups (groupOf g <> pastClasses, found)
+    pastClasses = BS.replicate 3 0xFF
     ceiling' from = fmap fst . fst <$> runM (ceilKey TreeOrder False (fmap Disk (rootFor TreeOrder)) from) (newEdit 0 win)
     groupOf = BS.pack . map fromIntegral
-    entries from to most = fst <$> runM (rangeKeys TreeOrder (fmap Disk (rootFor TreeOrder)) False from (Just to) most) (newEdit 0 win)
-    inCell classes = do
+    -- the areas of one cell, of which one at most holds the tile; a longer cell is not the order the store keeps
+    inCell found classes =
       let (from, to) = areaCellRange classes tile
-      held ← entries from to (maxCellAreas + 1)
-      -- a longer cell is not the order the store keeps
-      if length held > maxCellAreas then Left (Contradiction TreeOrder) else pure ()
-      areas ← mapM (\(k, v) → maybe (Left (Contradiction TreeOrder)) Right (decodeAreaCell k v)) held
-      Right [a | a ← areas, holds a]
+       in (\(Met _ held, _) → held) <$> runM (foldKeys TreeOrder (fmap Disk (rootFor TreeOrder)) False from (Just to) (maxCellAreas + 1) met (Met 0 found)) (newEdit 0 win)
+    met (Met n found) k v = case decodeAreaCell k v of
+      Just area
+        | n < maxCellAreas, not (holds area) → Right (Met (n + 1) found)
+        | n < maxCellAreas, Nothing ← found → Right (Met (n + 1) (Just area))
+      _ → Left (Contradiction TreeOrder)
     holds (TileCoord x y z, (x1, y1, z1)) =
       let TileCoord a b c = tile in and [lo <= v && axisValue v < hi | (lo, hi, v) ← [(x, x1, a), (y, y1, b), (z, z1, c)]]
     finish Nothing = Right Nothing
@@ -2002,6 +1999,9 @@ areaWalk win hdr rootFor tile
     getArea b
       | BS.null b = Nothing
       | otherwise = (\lower → (lower, (heldAt LevelEnd Biased b 24, heldAt LevelEnd Biased b 32, heldAt LevelEnd Biased b 40))) <$> getTile b 0
+
+-- | How many areas of a cell were met, and the one that holds the tile.
+data Met = Met !Int !(Maybe (TileCoord, (Int64, Int64, Int64)))
 
 -- | The nearest boundary at or past a coordinate that some record names: the order's count and the change held for it, together.
 boundAt ∷ Window → (TreeId → Maybe PageNo) → Boundary → Axis → Bool → Int64 → Either Stop (Maybe Int64)
@@ -2107,7 +2107,7 @@ missingWork win roots = \case
 
 -- | How many boundary changes a tree of them holds, as far as one more than a given number.
 candidateHeld ∷ Window → Maybe PageNo → Int → Either Stop Int
-candidateHeld win root most = roomOf . fst <$> runM (rangeKeys TreePending (fmap Disk root) False BS.empty Nothing (most + 1)) (newEdit 0 win)
+candidateHeld win root most = fst <$> runM (heldRoom (fmap Disk root) (most + 1)) (newEdit 0 win)
 
 -- | Map a #661 refusal to this plan's vocabulary: an integrity failure of its
 -- records is an integrity result, anything else is its capacity or overflow.
