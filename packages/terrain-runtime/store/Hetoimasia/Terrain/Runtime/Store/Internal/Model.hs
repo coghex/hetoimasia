@@ -637,7 +637,7 @@ planBuildStep = planBuildStepWith standardBounds
 -- | 'planBuildStep' under given bounds.
 planBuildStepWith ∷ Bounds → Env → Store → Window → BuildStep
 planBuildStepWith bounds env s win0 = case rPrivate roots of
-  Building request next taken → case withWindow s win0 (const (maybe (work request next) (takes request next) taken)) of
+  Building request next taken → case withWindow s win0 (const (maybe (work request next) (takes request next readable) taken)) of
     Refused (Capacity why@DiskFull {}) → case planDiscard bounds (sIdent s) roots (pinnedRoots s) win of
       refused@(Refused _) → BuildBy refused
       discard → BuildExhausted why discard
@@ -648,16 +648,22 @@ planBuildStepWith bounds env s win0 = case rPrivate roots of
     (fp, win, _) = readPhase s win0
     private = workFor (below s win) roots
     units = min closureStepUnits (windowWorkAtLeast 1 win0)
+    allow = readCapped bounds (editAllowance env)
+    -- the records a step may read, the outputs it takes and the checks of the switch included
+    readable = allowReads allow
+    unaffordable needed = Refused (refusalOf (Discovery.CapacityBlocked Discovery.CapacityReads needed readable))
     contradiction = Refused (Integrity (RecordsContradict TreeWork))
     -- the next private records, with the header the build is pinned to
     work request next =
       let hdr = pinHeader next
           prov = providerFacts (below s win) hdr (committedRoot s)
-          allow = (readCapped bounds (editAllowance env)) {allowWrites = closureStepUnits}
           written rs ws = smaller (settleReads bounds fp win rs (prepare bounds s win (Preparation CandidateKept (workEntries s ws) Nothing [])))
-       in case stepClosureWithin units env hdr prov private allow of
+       in case stepClosureWithin units env hdr prov private allow {allowWrites = closureStepUnits} of
             (Left refusal, _) → Refused (refusalOf refusal)
-            (Right ClosureFinished, _) → either unfinished (takes request next . Clearing 0 . snd) (closureOpen hdr private)
+            -- it read the control record, and the cursor is opened on it and on the gains
+            (Right ClosureFinished, _)
+              | readable < 3 → unaffordable 3
+              | otherwise → either unfinished (takes request next (readable - 3) . Clearing 0 . snd) (closureOpen hdr private)
             (Right (ClosureAdvanced ws), rs) → written rs ws
             -- the units before it stand, so a full window writes them instead of waiting
             (Right (ClosureSuspended missing ws), rs)
@@ -668,39 +674,55 @@ planBuildStepWith bounds env s win0 = case rPrivate roots of
             (Right ClosureOutdated, _) → contradiction
     missingAt' asked = missingPage (below s win) (rHeader roots) (committedRoot s) asked
     -- the candidate's own trees take the next outputs, or fold the boundary changes they hold first
-    takes request next taken = case candidateHeld win (pinRootOf TreePending next) pendingSoftCap of
+    takes request next allowed taken = case candidateHeld win (pinRootOf TreePending next) pendingSoftCap of
       Left stop' → waiting bounds fp win noReads (stopWhy stop')
       Right held
         | held > pendingSoftCap → smaller (prepare bounds s win (Preparation (CandidateFolds (min foldUnitEntries units)) [] (Just taken) []))
         | otherwise → case taken of
-            Clearing grown t → clear grown [] units t
-            Writing grown t → go grown [] units t
+            Clearing grown t → clear grown [] units allowed t
+            Writing grown t → go grown [] units allowed t
       where
         -- the run outputs come first; each deletes what it replaces, and the writes begin once none is left
-        clear grown acc n t = case if n > 0 then closureOutput (pinHeader next) private t else Right Nothing of
-          Right (Just ((key@(KeyRun _ _), _), t')) → clear grown ((key, Nothing) : acc) (n - 1) t'
-          Left why → short acc (Clearing grown t) why
-          Right _
-            | n == 0 → taking acc (Clearing grown t)
-            | otherwise → case closureOpen (pinHeader next) private of
+        clear grown acc n left t
+          | n == 0 = taking acc (Clearing grown t)
+          | otherwise = affords outputReads left acc (Clearing grown t) $ case closureOutput (pinHeader next) private t of
+              Right (Just ((key@(KeyRun _ _), _), t')) → clear grown ((key, Nothing) : acc) (n - 1) (left - 1) t'
+              Left why → short acc (Clearing grown t) why
+              Right _ → affords (outputReads + openReads) left acc (Clearing grown t) $ case closureOpen (pinHeader next) private of
                 Left why → short acc (Clearing grown t) why
                 Right (_, opened)
-                  | null acc → go grown [] units opened
+                  | null acc → go grown [] units (left - outputReads - openReads) opened
                   | otherwise → taking acc (Writing grown opened)
-        go grown acc n t = case if n > 0 then closureOutput (pinHeader next) private t else Right Nothing of
-          Right (Just (write, t')) → go grown (write : acc) (n - 1) t'
-          Left why → short acc (Writing grown t) why
-          Right Nothing
-            | null acc → either unfinished (switch grown . fst) (closureOpen (pinHeader next) private)
-            | otherwise → taking acc (Writing grown t)
+        go grown acc n left t
+          | n == 0 = taking acc (Writing grown t)
+          | otherwise = affords outputReads left acc (Writing grown t) $ case closureOutput (pinHeader next) private t of
+              Right (Just (write, t')) → go grown (write : acc) (n - 1) (left - 1) t'
+              Left why → short acc (Writing grown t) why
+              Right Nothing
+                | null acc → affords switchReads left [] (Writing grown t) (either unfinished (switch grown (left - switchReads) . fst) (closureOpen (pinHeader next) private))
+                | otherwise → taking acc (Writing grown t)
+        -- the next output or, past the last, the control record; that record and the gains; both, and the control record again
+        outputReads = 2
+        openReads = 2
+        switchReads = outputReads + openReads + 1
+        -- a step whose allowance runs out writes what it took, and one that affords nothing is refused
+        affords needed left acc at reading
+          | left >= needed = reading
+          | null acc = unaffordable (readable - left + needed)
+          | otherwise = taking acc at
         -- the build's request is the one it began with, and the candidate holds the cells it asks for, or its control record was not complete
-        switch grown hdr = case Discovery.workRecord private Discovery.WorkProgress of
-          Discovery.WorkFound (Discovery.WorkState p) | packRequest (siPalette (sIdent s)) (Discovery.progressEntries p) == request → foldr (holding hdr) (planSwitch bounds (sIdent s) roots (pinnedRoots s) next grown hdr win0) (Discovery.progressEntries p)
+        switch grown left hdr = case Discovery.workRecord private Discovery.WorkProgress of
+          Discovery.WorkFound (Discovery.WorkState p) | packRequest (siPalette (sIdent s)) (Discovery.progressEntries p) == request → holding hdr (planSwitch bounds (sIdent s) roots (pinnedRoots s) next grown hdr win0) left (Discovery.progressEntries p)
           _ → contradiction
-        holding hdr entry rest = case Discovery.observedValue (Discovery.queryResolvedCell env (providerFor (below s win) hdr (`pinRootOf` next)) (replaceTile entry)) of
-          Right cell | cell == replaceFinal entry → rest
-          Left (Discovery.MissingRecord asked) → waiting bounds fp win noReads (missingPage (below s win) hdr (`pinRootOf` next) asked)
-          _ → contradiction
+        holding _ switched _ [] = switched
+        holding hdr switched left (entry : rest)
+          | Discovery.observedReads found > left = unaffordable (readable - left + Discovery.observedReads found)
+          | otherwise = case Discovery.observedValue found of
+              Right cell | cell == replaceFinal entry → holding hdr switched (left - Discovery.observedReads found) rest
+              Left (Discovery.MissingRecord asked) → waiting bounds fp win noReads (missingPage (below s win) hdr (`pinRootOf` next) asked)
+              _ → contradiction
+          where
+            found = Discovery.queryResolvedCell env (providerFor (below s win) hdr (`pinRootOf` next)) (replaceTile entry)
         -- a full window writes the outputs before a missing page instead of waiting for it
         short acc at = \case
           ClosureUnsupplied _ | not (null acc), windowFull bounds win → taking acc at

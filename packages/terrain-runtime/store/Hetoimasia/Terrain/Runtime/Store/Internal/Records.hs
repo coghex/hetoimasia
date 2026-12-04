@@ -82,6 +82,7 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Records
   , areaBlock
   , areaClassAt
   , areaCellKeyBytes
+  , isAreaCellKey
   , decodeAreaCell
   , areaCellRange
   , maxCellAreas
@@ -464,6 +465,16 @@ areaCellRange ∷ [Int] → TileCoord → (ByteString, ByteString)
 areaCellRange classes (TileCoord x y z) = (from, from <> BS.replicate 25 0xFF)
   where
     from = cellPrefix classes [axisValue v `shiftR` (3 * c) | (c, v) ← zip classes [x, y, z]]
+
+-- | Whether a key is one 'areaEntries' gives an area with some upper end: a cell of its class that the area's lower end is in, or the next
+-- one on an axis.
+isAreaCellKey ∷ ByteString → Bool
+isAreaCellKey k = case (areaClassAt k, getTile k 37) of
+  (Just (classes, _), Just lower@(TileCoord x y z)) | all (<= greatestClass) classes → k `elem` [cellPrefix classes cell <> tileBytes lower | cell ← sequence [[at, at + 1] | (c, v) ← zip classes [x, y, z], let at = axisValue v `shiftR` (3 * c)]]
+  _ → False
+  where
+    -- the class of a side from one end of the world to the other
+    greatestClass = 21
 
 -- | The area a cell's entry names, by its ends.
 decodeAreaCell ∷ ByteString → ByteString → Maybe (TileCoord, (Int64, Int64, Int64))

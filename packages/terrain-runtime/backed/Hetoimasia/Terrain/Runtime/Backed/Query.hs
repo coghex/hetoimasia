@@ -17,6 +17,7 @@ module Hetoimasia.Terrain.Runtime.Backed.Query
   , startQuery
   , queryOnPin
   , queryWindow
+  , queryCharge
   , queryFetching
   , stepQuery
   , cancelQuery
@@ -60,7 +61,7 @@ import Hetoimasia.Terrain.Runtime.Store.Internal.Model
   , releaseReader
   , storeConfig
   )
-import Hetoimasia.Terrain.Runtime.Store.Internal.State (windowPageBytes)
+import Hetoimasia.Terrain.Runtime.Store.Internal.State (typedReadBytes, windowPageBytes)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Tree (Window, windowReadFactBytes, windowSize)
 
 -- | A pinned query's continuation.
@@ -89,6 +90,11 @@ data QProgress a
   | QDone !a
   | QFailed !Handling
   | QDrained
+
+-- | The pages of its credit a query uses: the pages its window holds, the answers it carries and the lookups it waited for. A lookup
+-- is no more than the typed read it asks for.
+queryCharge ∷ Query a → Int
+queryCharge q = windowSize (qWindow q) + (windowReadFactBytes (qWindow q) + length (qAsked q) * typedReadBytes + windowPageBytes - 1) `div` windowPageBytes
 
 -- | Pin the committed version and begin the query.
 startQuery ∷ Store → (Provider → Observed a) → Either GatherRefusal (Store, Query a)
@@ -151,21 +157,22 @@ stepQuery io closing store q = case qFetch q of
             Right (Right Nothing) → pure (q, QFailed (HandleDefect "a record was missing with no page to read"))
             Right (Right (Just page))
               | Just cause ← Map.lookup page (qRefused q) → pure (q, QFailed (HandlePausedFor cause))
-              | full, not (qFresh q) →
+              | full key, not (qFresh q) →
                   pure $ case readerWindow store (qToken q) of
                     Right fresh → (q {qWindow = fresh, qFresh = True, qAsked = []}, QMore)
                     Left why → (q, QFailed (HandleDefect (Text.pack ("a query's own pin was refused: " <> show why))))
-              | full → pure $ case readerCheckpoint store (qToken q) (qWindow q) (qAsked q) of
+              | full key → pure $ case readerCheckpoint store (qToken q) (qWindow q) (qAsked q) of
                   Right (Just kept) → (q {qWindow = kept, qAsked = []}, QMore)
                   Right Nothing → (q, QFailed (HandleDefect "a query needed more pages than a reader may pin"))
                   Left why → (q, QFailed (HandleDefect (Text.pack ("a query's own pin was refused: " <> show why))))
               | otherwise →
                   submitRead (ioService io) (ioBacking io) (ioClass io) (storeConfig store) page 1 ReadValidated >>= \case
                     Left failure → pure (q, QFailed (classifyFailure closing JkRead failure))
-                    Right ticket → pure (q {qFetch = Just (page, ticket), qAsked = if take 1 (qAsked q) == [key] then qAsked q else key : qAsked q}, QBlocked (awaitTicket (ioService io) ticket))
+                    Right ticket → pure (q {qFetch = Just (page, ticket), qAsked = asking key}, QBlocked (awaitTicket (ioService io) ticket))
   where
-    -- the pages the window holds and the answers it carries, against the one credit
-    full = windowSize (qWindow q) + (windowReadFactBytes (qWindow q) + windowPageBytes - 1) `div` windowPageBytes >= qPin q
+    asking key = if take 1 (qAsked q) == [key] then qAsked q else key : qAsked q
+    -- the next page would pass the credit, with what it adds to the lookups kept
+    full key = queryCharge q {qAsked = asking key} + 1 > qPin q
 
 -- | The owner no longer wants the query: a read in flight is withdrawn or drained. Called masked.
 cancelQuery ∷ Io → Query a → IO (Query a, QProgress a)

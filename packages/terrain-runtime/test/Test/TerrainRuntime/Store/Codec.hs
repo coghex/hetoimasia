@@ -126,10 +126,13 @@ holding palette field = case field of
     , \n → leaf 0 (BS.concat [bias n, bias 0, bias 0]) (airV top)
     , \n → leaf 1 (BS.concat [BS.singleton 1, bias 0, bias 0, bias n, BS.replicate 27 0]) aRoot
     , \n → leaf 2 (be64' 1) (BS.concat [bias 0, bias 0, bias n, BS.singleton 0])
+    , \n → parts 0 (BS.concat [bias 0, bias 0, bias n])
+    , \n → parts order (areaKey n)
     ]
-  LevelEnd → [\n → leaf order (BS.cons 2 (bias n)) (be64' 1)]
+  LevelEnd → [\n → leaf order (BS.cons 2 (bias n)) (be64' 1), \n → parts order (BS.cons 2 (bias n))]
   Version →
     [ \n → leaf 4 (versionKey (fromInteger n)) (BS.concat [be64' 1, le16' 1, le16' 0])
+    , \n → parts 4 (versionKey (fromInteger n))
     , \n → leaf 4 (retiredKey (PageNo 1)) (be64' (fromInteger n))
     , \n → reads' (buildPage 1 7 5 3 4 0 1 (le64' (fromInteger n) <> le64' 1))
     ]
@@ -143,6 +146,10 @@ holding palette field = case field of
     , \n → reads' (buildPage 1 7 5 2 0 1 1 (child run (fromInteger n)))
     , \n → reads' (buildPage 1 7 5 3 4 0 1 (le64' 1 <> le64' (fromInteger n)))
     , \n → leaf work (BS.cons 9 (be64' (fromInteger n))) (BS.replicate 4 0)
+    , \n → parts 3 (be64' (fromInteger n))
+    , \n → parts 4 (retiredKey (PageNo (fromInteger n)))
+    , \n → parts work (BS.cons 9 (be64' (fromInteger n)))
+    , \n → parts work (BS.cons 10 (be64' (fromInteger n)))
     ]
   NameRevision →
     [ \n → leaf 1 (BS.concat [BS.singleton 3, be64' (fromInteger n), bias 0, bias 0, bias 0, BS.replicate 19 0]) aRoot
@@ -151,7 +158,7 @@ holding palette field = case field of
     ]
   CornerMask → [leaf 0 run . maskV 9 . fromInteger]
   PackedCell → [\n → control (\bs → setBytes 57 (BS.drop 1 (le32Be (fromInteger n))) bs) id]
-  AreaGroup → [\n → leaf order (BS.pack [8, fromInteger n, 0, 0, 0, 0, 0, 0, 0]) (be64' 1)]
+  AreaGroup → [\n → leaf order (BS.pack [8, fromInteger n, 0, 0, 0, 0, 0, 0, 0]) (be64' 1), \n → parts order (BS.pack [8, fromInteger n, 0, 0, 0, 0, 0, 0, 0])]
   DoneEdges → [\n → leaf 2 (be64' 1) (BS.concat [bias 0, bias 0, bias 0, BS.singleton (fromInteger n)])]
   ClassMembers → [\n → leaf 1 (BS.concat [BS.singleton 1, bias 0, bias 0, bias 0, BS.replicate 27 0]) (BS.concat [BS.singleton 0, be64' (fromInteger n), BS.singleton 0])]
   BoundaryCount → [\n → leaf order (BS.cons 2 (bias 0)) (be64' (fromInteger n)), \n → leaf order (BS.pack [8, 0, 0, 0, 0, 0, 0, 0, 0]) (be64' (fromInteger n))]
@@ -174,6 +181,9 @@ holding palette field = case field of
   where
     top = 2 ^ (62 ∷ Int)
     run = BS.concat [bias 0, bias 0, bias 5]
+    -- an area of one tile at a level: its group, block and class of cells, the cell within the block, and its lower end
+    areaKey n = BS.concat [BS.pack [9, 0, 0, 0], bias 0, bias 0, bias (n `div` 512), BS.pack [0, 0, 0, 0, 0, 0, 0], be16 (n `mod` 512), bias 0, bias 0, bias n]
+    be16 n = BS.pack [fromInteger (n `div` 256), fromInteger (n `mod` 256)]
     aRoot = BS.concat [BS.singleton 0, be64' 1, BS.singleton 0]
     aName = RunNode (columnAt 0 0) 0
     (order, held, work) = (treeCode TreeOrder, treeCode TreePending, treeCode TreeWork)
@@ -182,6 +192,8 @@ holding palette field = case field of
     page = decodePage ident0 (2 ^ (51 ∷ Int)) (PageNo 5)
     reads' bs = either (const False) (const True) (page bs)
     leaf tree k v = reads' (buildPage 1 7 5 1 tree 0 1 (leafPayload [(k, v)]))
+    -- the same key where an internal page has it as a separator
+    parts tree k = reads' (buildPage 1 7 5 2 tree 1 1 (child k 9))
     framed bs own = either (not . own) (const True) (decode (reseal bs))
     le32Be n = BS.reverse (le32' n)
     asked = CellReplacement (TileCoord zero zero zero) Air Air

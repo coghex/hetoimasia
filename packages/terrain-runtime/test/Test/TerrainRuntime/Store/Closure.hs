@@ -473,6 +473,20 @@ spec = describe "closures through the page-resident store" $ do
     why `shouldSatisfy` isInfixOf "RecordsContradict"
     must (compareRecords (retainedRecords (runRef run)) left)
     comparable (storeHeader (hStore left)) `shouldBe` comparable (retainedHeader (runRef run))
+  it "takes no more outputs than the records a step may read, resuming where it stopped, and refuses a step that may read none" $ do
+    run ← worked
+    applying ← must (begin run (entriesOf run [(tile 8 8 4, stone)]) >>= until' (\case Applying n → n > 0; _ → False) (runEnv run))
+    let reading n = Pace standardBounds {bdMaxReads = n} 0
+        taken h = either (const (-1)) (\case Applying n → n; _ → -1) (placeOf h)
+    either id (const "a step") (step (reading 0) (runEnv run) applying) `shouldSatisfy` isInfixOf "CapacityReads"
+    Just part ← must (step (reading 3) (runEnv run) applying)
+    taken part `shouldSatisfy` (\n → n > taken applying && n < taken applying + 4)
+    -- the switch reads more than that, and is refused so until it may
+    (left, why) ← must (runOut (reading 3) (runEnv run) part)
+    why `shouldSatisfy` isInfixOf "CapacityReads"
+    (done, _, _) ← must (finish brisk (runEnv run) left)
+    (cut, _) ← seal brisk run [(tile 8 8 4, stone)]
+    must (compareRecords (retainedRecords (runRef cut)) done)
   it "refuses a control record whose bytes no build can hold, before it adds to them" $ do
     run ← worked
     started ← must (begin run (entriesOf run [(tile 8 8 4, stone)]))

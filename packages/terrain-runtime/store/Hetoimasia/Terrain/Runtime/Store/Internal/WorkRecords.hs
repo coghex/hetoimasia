@@ -363,7 +363,7 @@ privatePageKey kind (PageNo n) = BS.cons (9 + fromIntegral (fromEnum kind)) (be6
 
 privatePageOf ∷ ByteString → Maybe (PrivatePage, PageNo)
 privatePageOf k
-  | BS.length k == 9, tag == 9 || tag == 10 = Just (toEnum (fromIntegral tag - 9), PageNo (getBe64 k 1))
+  | BS.length k == 9, tag == 9 || tag == 10, within PageNumber (getBe64 k 1) = Just (toEnum (fromIntegral tag - 9), PageNo (getBe64 k 1))
   | otherwise = Nothing
   where
     tag = BS.head k
