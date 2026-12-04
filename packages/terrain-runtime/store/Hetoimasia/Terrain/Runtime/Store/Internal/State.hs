@@ -142,7 +142,7 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.State
 
 import Data.Maybe (fromMaybe)
 import Data.Word (Word32, Word64)
-import Hetoimasia.Terrain.Discovery (Authority (..), ClosureTaken, Header (..), headerBytes, maxBatchUpdates, worstEdgeWrites, worstEditReads, worstEditWrites, worstNarrowReads, worstNarrowWrites, worstPlaceReads, worstPlaceWrites)
+import Hetoimasia.Terrain.Discovery (Authority (..), ClosureTaken, Header (..), headerBytes, maxBatchUpdates, worstEdgeWrites, worstEditReads, worstNarrowReads, worstPlaceReads)
 import Hetoimasia.Terrain.Residency (ArenaId, Revision (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format
 import Hetoimasia.Terrain.Runtime.Store.Internal.Page (maxPackedPayloadBytes, overlayNodeBytes)
@@ -214,17 +214,15 @@ maxWindowPages = 512
 windowPageBytes ∷ Int
 windowPageBytes = pageSize + windowPageOverhead
 
--- | The most accounted bytes a plan's window may hold: 1.3125 MiB (320 pages). The
+-- | The most accounted bytes a plan's window may hold: 1,638,400 (382 pages). The
 -- window keeps validated page buffers, not decoded entry lists, so this is the memory
 -- it really holds; a plan that needs more is refused with a typed result.
 --
--- The owner's approved figure (the amendment of the issue that raised it from 1.25 MiB, when the narrowing's eighth write did not fit),
--- and it holds: the whole pages the worst explicit edit holds at once at the tallest trees ('editWindowPages' of 'maxEditWrites': 304
--- pages, 1,303,552 bytes, with ONE proof of ONE root, a landing of the tallest tree) and its ownership probes ('removalWorstProbes',
--- 205 of 'probeBytes': 52,480 bytes) leave the rest to the read phase ('readResiduePages'). The 4 MiB of RAM, the 256 pages and
--- 1 MiB written per transaction and the 64 MiB edit bank are unchanged.
+-- The owner's approved figure, and it holds the whole pages the worst explicit edit holds at once at the tallest trees ('editWindowPages'
+-- of 'maxEditWrites', with ONE proof of ONE root, a landing of the tallest tree) and its ownership probes ('removalWorstProbes'), and
+-- leaves the rest to the read phase ('readResiduePages').
 maxWindowBytes ∷ Int
-maxWindowBytes = 1376256
+maxWindowBytes = 1638400
 
 -- | The most page probes a plan's window may hold: every page it writes below the used
 -- space is probed once ('maxTxnPages'), and a reclamation chunk probes the pages it
@@ -266,9 +264,9 @@ overlayWorstFor written = written * overlayPageWorstBytes
 overlayBudgetBookkeeping ∷ Int
 overlayBudgetBookkeeping = (bookkeepingReserve + 3) * overlayPageWorstBytes
 
--- | The RAM one transaction may reserve: 4 MiB.
+-- | The RAM one transaction may reserve: the owner's approved figure, 4,784,128 bytes.
 txnRamLimit ∷ Int
-txnRamLimit = 4 * 1024 * 1024
+txnRamLimit = 4784128
 
 -- | The readers one store may have pinned at once.
 maxReaders ∷ Int
@@ -420,12 +418,14 @@ maxRetireInternals = levels (ceilDiv leaves minChildren)
 workOneProbeBytes ∷ Int → Int → Int
 workOneProbeBytes hr hf = (3 * hr + 3 * hf + 2 + maxSpillPages) * probeBytes
 
--- | The most record writes one explicit edit stages: a removal's 'worstEditWrites' (7), in a history that holds narrowed cells a
--- narrowing's or a removal's 'worstNarrowWrites' (8: a run split in three or two coalesced, two unions and the obligation), or a
--- certified replacement of two cells, 'worstPlaceWrites' (8: three run records and one obligation for each). The ONE figure every
--- explicit-edit bound below is counted from.
+-- | The most record writes one transaction stages, the approved figure every explicit-edit bound below is counted from. The worst
+-- removal stages 'worstEditWrites' (7), the worst narrowing 'worstNarrowWrites' (8) and the worst certified replacement 'worstPlaceWrites' (8).
 maxEditWrites ∷ Int
-maxEditWrites = maximum [worstEditWrites, worstNarrowWrites, worstPlaceWrites]
+maxEditWrites = 10
+
+-- | The pages an edit writes beside its records' own paths: the leaf of boundary changes ('maxPendingEntries').
+upkeepPages ∷ Int
+upkeepPages = 1
 
 -- | The boundary changes one leaf holds: a length byte for the key and the value, the key's 9 bytes and a 4-byte change. They
 -- live in one leaf, so that the edit that makes them writes one more page and no path.
@@ -448,7 +448,7 @@ maxEditReads ∷ Int
 maxEditReads = maximum [worstEditReads, worstNarrowReads, worstPlaceReads]
 
 -- | The pages a standalone explicit edit (a removal or a narrowing) holds at once. It cannot shrink (it is atomic): its edit is
--- held whole. At most 'maxEditWrites' writes (8) each read a path of @hrec@ pages and replace at most as many;
+-- held whole. At most 'maxEditWrites' writes each read a path of @hrec@ pages and replace at most as many;
 -- each replaced page is indexed in the retirement tree, which reads one leaf for each (at most 7 * hrec + 1) and
 -- the internal pages above them, at most @retireInternals@, which is 'maxRetireInternals': the store refuses a
 -- non-root page below a quarter of a payload when it descends to it ('UnderFull') and a root set that retires more
@@ -459,22 +459,27 @@ removalWindowPages ∷ Int → Int → Int → Int → Int
 removalWindowPages ri hf hrec pins = editWindowPages maxEditWrites ri hf hrec pins + readResiduePages
 
 -- | The most pages the supported worst explicit edit writes at the format bounds: its worst-case record writes
--- ('maxEditWrites': 8, 205 pages against 'maxTxnPages') each at the worst cost of an update on the tallest tree, one retirement list page and the bookkeeping
--- reserve. The ONE definition: the feasibility proof of "Model" and the probes below name it.
+-- ('maxEditWrites') each at the worst cost of an update on the tallest tree, the upkeep page, one retirement list page and the bookkeeping
+-- reserve: 'editPagesWritten'. The ONE definition: the feasibility proof of "Model" and the probes below name it.
 minimumRemovalPages ∷ Int
-minimumRemovalPages = maxEditWrites * worstUpdatePages (maxLevel + 1) + 1 + bookkeepingReserve
+minimumRemovalPages = editPagesWritten maxEditWrites
+
+-- | The pages an edit of the given record writes writes: each write at the worst cost of an update on the tallest tree, the upkeep page, one
+-- retirement list page and the bookkeeping reserve.
+editPagesWritten ∷ Int → Int
+editPagesWritten writes = writes * worstUpdatePages (maxLevel + 1) + upkeepPages + 1 + bookkeepingReserve
 
 -- | The most page probes the proof phase of a standalone removal holds at once ('workOneProbeBytes' counts them for maintenance).
 -- The proof phase classifies, once, each page the plan is about to write below the used space (a page taken from the loose list or
 -- from a free extent: 'maxWindowProbes' is that count for a plan of 'maxTxnPages'), so a plan holds no more probes than it writes
--- pages, and the worst removal writes 'minimumRemovalPages' (188). The window the proofs run in carries them in its bytes.
+-- pages, and the worst removal writes 'minimumRemovalPages'. The window the proofs run in carries them in its bytes.
 removalWorstProbes ∷ Int
 removalWorstProbes = minimumRemovalPages
 
 -- | The pages the smallest unit of discovery (one connection inspection, at most 'discoveryUnitWrites' record writes) writes at the
--- format bounds, counted like 'minimumRemovalPages': 120.
+-- format bounds, counted like 'minimumRemovalPages'.
 discoveryUnitPagesWritten ∷ Int
-discoveryUnitPagesWritten = discoveryUnitWrites * worstUpdatePages (maxLevel + 1) + 1 + bookkeepingReserve
+discoveryUnitPagesWritten = editPagesWritten discoveryUnitWrites
 
 -- | The most probes the proof phase of a discovery unit holds at once: no more than the pages it writes, by the argument of
 -- 'removalWorstProbes' (and below the removal's, which the residue of 'readResiduePages' is derived from, so that figure is an upper
@@ -573,7 +578,10 @@ worstReplacedPerWrite hrec = max 0 (2 * hrec - 1)
 -- are not part of it: each root's proof is a unit of its own.
 editWindowPages ∷ Int → Int → Int → Int → Int → Int
 editWindowPages writes retireInternals hf hrec _pins =
-  writes * worstReplacedPerWrite hrec + (writes * worstReplacedPerWrite hrec + 1) + retireInternals + 3 * hf + max (readLandingPages hrec) (readLandingPages hf)
+  replaced + (replaced + 1) + retireInternals + 3 * hf + max (readLandingPages hrec) (readLandingPages hf)
+  where
+    -- the pages the records' paths and the upkeep page replace, each read, and each indexed in the retirement tree by a leaf of its own
+    replaced = writes * worstReplacedPerWrite hrec + upkeepPages
 
 -- | The pages the SMALLEST unit of a discovery batch holds at once: one connection inspection, at most 'discoveryUnitWrites'
 -- (3) record writes, an edit like a removal's but of fewer writes, so never more than 'removalWindowPages'.

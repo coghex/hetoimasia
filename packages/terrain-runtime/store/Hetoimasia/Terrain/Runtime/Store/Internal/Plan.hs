@@ -977,7 +977,11 @@ planRecords bounds cfg ident roots pins staging win0 cls cand = settleAt bounds 
                     }
                 windowN = windowSize win
                 steps = editSteps edit1 + editSteps bkEdit3
-            ram ← chargeFor bounds windowN (windowBytes win + windowProbesBytes win + editHeldFactBytes bkEdit3) (editFreshBytes edit1 + editFreshBytes bkEdit3) written (length writes) (listN + length replBk) m (windowReadFactBytes win)
+                -- what a build's step stages beside a delta's writes: the outputs its candidate takes
+                taken = case prepCandidate <$> preparation of
+                  Just (CandidateTakes ws) → length ws
+                  _ → 0
+            ram ← chargeFor bounds windowN (windowBytes win + windowProbesBytes win + editHeldFactBytes bkEdit3) (editFreshBytes edit1 + editFreshBytes bkEdit3) written (length writes + taken + length entries) (length replacedAll + length replBk) m (windowReadFactBytes win)
             let measure =
                   Measure
                     { mPagesWritten = written

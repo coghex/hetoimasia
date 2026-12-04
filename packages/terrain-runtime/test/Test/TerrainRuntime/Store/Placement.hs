@@ -218,20 +218,19 @@ storeRetired = rRetiredPages . storeRoots . hStore . runH
 boundsSpec ∷ Spec
 boundsSpec = describe "the joint edit's bounds, counted from the one explicit-edit figure" $ do
   let w = maxEditWrites
-      pagesWritten = (17 * w + 69)
-      windowNeed = (30 * w + 65) * windowPageBytes + pagesWritten * probeBytes
-  it "is eight writes and 198 read facts for every explicit edit, the certified pair's 196 inside them, and 205 pages and a 1,360,320 B window" $ do
+      pagesWritten = (17 * w + 70)
+      windowNeed = (30 * w + 67) * windowPageBytes + pagesWritten * probeBytes
+  it "is ten writes and 198 read facts, every explicit edit inside them, and 240 pages and a 1,635,136 B window" $ do
     (worstPlaceWrites, worstPlaceReads) `shouldBe` (8, 196)
-    (maxEditWrites, maxEditReads) `shouldBe` (8, 198)
+    (maxEditWrites, maxEditReads) `shouldBe` (10, 198)
+    (worstEditWrites <= maxEditWrites, worstNarrowWrites <= maxEditWrites) `shouldBe` (True, True)
     (worstPlaceWrites <= maxEditWrites, worstPlaceReads <= maxEditReads) `shouldBe` (True, True)
     -- one definition of a tree update's pages: the formula's 17 pages a write is its two levels and a root, counted at the tallest tree
-    (pagesWritten, w * worstUpdatePages (maxLevel + 1) + 1 + bookkeepingReserve) `shouldBe` (205, 205)
+    (pagesWritten, w * worstUpdatePages (maxLevel + 1) + 2 + bookkeepingReserve) `shouldBe` (240, 240)
     minimumRemovalPages `shouldBe` pagesWritten
-    (windowNeed, pagesWritten <= maxTxnPages) `shouldBe` (1360320, True)
+    (windowNeed, pagesWritten <= maxTxnPages) `shouldBe` (1635136, True)
   it "rests under the approved ceilings: the pages, the window bytes and the RAM stay at the values they have and each is the smallest 64 KiB step that holds its account" $ do
-    -- the delivered values, none raised
-    (maxTxnPages, maxWindowBytes, txnRamLimit) `shouldBe` (256, 1376256, 4194304)
-    (maxTxnPages <= 256, maxWindowBytes <= 1638400, txnRamLimit <= 4784128) `shouldBe` (True, True, True)
+    (maxTxnPages, maxWindowBytes, txnRamLimit) `shouldBe` (256, 1638400, 4784128)
     -- the window holds the account, and the step below it fails
     (windowNeed <= maxWindowBytes, maxWindowBytes - 64 * 1024 < windowNeed) `shouldBe` (True, True)
     -- the RAM of the minimum explicit edit, the certificate's buffers among its scratch, holds, and the step below it fails
