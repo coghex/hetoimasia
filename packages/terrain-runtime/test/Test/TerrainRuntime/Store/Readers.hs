@@ -492,7 +492,8 @@ spec = describe "pinned readers, retirement and reclamation" $ do
     case planned of
       Planned pl → do
         let m = plMeasure pl
-        (cps, mReplacedRecord m) `shouldBe` (0, 1)
+        -- the leaf of the run and the leaf of the boundary changes
+        (cps, mReplacedRecord m) `shouldBe` (0, 2)
         -- the held facts are those proofs at their accounted cost, and the charge is exactly its parts
         let underUsed = length [() | (PageNo q, _) ← plPages pl, q < rHw (storeRoots (hStore h))]
             fromLoose = length [() | (pg, _) ← plPages pl, pg `elem` rLoose (storeRoots (hStore h))]

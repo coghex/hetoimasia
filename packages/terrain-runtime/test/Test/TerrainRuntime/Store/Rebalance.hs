@@ -71,7 +71,7 @@ deepStore perLeaf counts = (h, ref, counts)
     total = fromIntegral (length pages) ∷ Word64
     roots0 = storeRoots (hStore h0)
     roots = roots0 {rVersion = 1, rRuns = Just (pgNo rootPage), rHw = total, rLivePages = total, rRootCrcs = [(TreeRuns, crcOf rootPage)]}
-    h = h0 {hStore = storeFromRoots (hCfg h0) ident0 roots, hDisk = disk}
+    h = withBoundaryOrder (Map.toList ref) h0 {hStore = storeFromRoots (hCfg h0) ident0 roots, hDisk = disk}
     ref = Map.fromList [(leafKey l i, recOf i) | l ← [0 .. leaves - 1], i ← [1 .. perLeaf]]
 
 -- | One commit of writes: a legitimate operation is committed (or is nothing), never refused.

@@ -232,6 +232,10 @@ classifyPlanRefusal = \case
     ProbesExceeded n → defect ("a window result reached the owner: " <> show n)
     BookkeepingExceeded n → defect ("the bookkeeping of a plan exceeded its bound: " <> show n)
     LooseExceeded n → defect ("the loose list result reached the owner: " <> show n)
+    UpkeepExceeded n → defect ("the boundary change result reached the owner: " <> show n)
+    MaintenanceDue → defect "the maintenance result reached the owner"
+    -- one closure is prepared at a time: the next waits for it, as a transaction waits for the one before
+    BuildActive → HandleSerialize
   Integrity why → HandlePause CondIntegrity (FaultIntegrity (FromStore why))
 
 -- | The decision for a refused admission of a planned transaction.

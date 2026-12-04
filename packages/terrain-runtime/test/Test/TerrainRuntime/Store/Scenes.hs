@@ -230,7 +230,7 @@ knowledgeThrough h q = go (storeWindow (hStore h)) (0 ∷ Int)
   where
     go w n
       | n > 500 = Left "query did not settle"
-      | otherwise = case either (const (Left (MissingRecord (KeyTodo 0)))) (\prov → observedValue (q prov)) (providerAt (hStore h) w) of
+      | otherwise = case either (const (Left (MissingRecord (LookupRecord (KeyTodo 0))))) (\prov → observedValue (q prov)) (providerAt (hStore h) w) of
           Right a → Right a
           Left (MissingRecord key) → case missingAt (hStore h) w key of
             Right (Right (Just p)) → case diskRead (hDisk h) p of

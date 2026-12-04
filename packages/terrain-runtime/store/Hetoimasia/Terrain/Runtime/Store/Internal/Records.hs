@@ -15,16 +15,27 @@
 -- TreeLinks   key  0 tile(24) 3 * (present(1) coord(8))  52   -- SrcNode
 --                  1 x(8) y(8) lo(8) zeros(27)            52   -- RunNode
 --                  2 x(8) y(8) lo(8) zeros(27)            52   -- CellNode
---                  3 revision(8) tile(24) zeros(19)       52   -- BornNode; every link key is 52 bytes, so one length for the tree
+--                  3 revision(8) tile(24) zeros(19)       52   -- BornNode
+--                  4 revision(8) tile(24) known(1) zeros(18) 52   -- RebuiltNode; every link key is 52 bytes, so one length for the tree
 --             val  0 size(8) known(1)                    10   -- RecRoot
 --                  1 node-key                            53   -- RecChild
 -- TreeTodo    key  sequence(8)                            8
---             val  tile(24) done(1)                      25   -- done in 1 .. 6
+--             val  tile(24) done(1)                      25   -- done in 0 .. 5; 0 only after a closure
 -- TreeFree    key  start page(8)                          8
 --             val  length(8)                              8   -- at least 1
 -- TreeRetire  key  0x00 version(8)                         9   -- an entry: the version that replaced the pages
 --                  0xFF page(8)                            9   -- a retired-page index record (the value is its entry's version)
 --             val  list page(8) count(2) done(2)         12   -- 1 <= count <= 505, done < count
+-- TreeOrder   key  kind-and-axis(1) coordinate(8)          9   -- a boundary: 0 .. 5
+--             val  count(8)                                8   -- the records that name it, at least 1
+--             key  8 class(3)                              4   -- a size class: the power of two each side is at most
+--             val  count(8)                                8   -- the areas of that class, at least 1
+--             key  9 class(3) cell(24) tile(24)           52   -- a cell of a class an area touches, and the area's lower end
+--             val  upper(24)                              24
+--             key  0x10 tile(24)                          25   -- KeyArea
+--             val  upper(24) revision(8) tile(24) known(1) 57  -- RecArea: the node is always a RebuiltNode
+-- TreePending key  kind-and-axis(1) coordinate(8)          9
+--             val  change(4)                               4   -- signed, never 0
 -- @
 --
 -- A run value is its upper end, a tag that names what the run does to its levels, the tag's payload and, when the run names
@@ -57,6 +68,19 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Records
   , decodeKey
   , decodeValue
   , validateEntry
+  , encodeBound
+  , decodeBound
+  , encodeBoundCount
+  , decodeBoundCount
+  , encodeBoundChange
+  , decodeBoundChange
+  , isAreaKey
+  , areaEntries
+  , areaClassKey
+  , decodeAreaClass
+  , decodeAreaCell
+  , areaCellRange
+  , areaTag
   , encodeFree
   , decodeFree
   , encodeRetire
@@ -76,17 +100,27 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Records
   , getLe64
   , levelMin
   , levelMaxExclusive
+  , biased
+  , getBiased
+  , tileBytes
+  , getTile
+  , columnBytes
+  , getColumn
+  , nodeBytes
+  , getNode
+  , packed24
+  , getBe24
   ) where
 
-import Data.Bits (shiftL, shiftR, xor, (.|.))
+import Data.Bits (countLeadingZeros, finiteBitSize, shiftL, shiftR, xor, (.|.))
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
-import Data.Int (Int64)
+import Data.Int (Int32, Int64)
 import Data.Word (Word16, Word32, Word64, Word8)
 import Hetoimasia.Terrain.Cell (Cell (..), Column (..), mkColumn)
 import Hetoimasia.Terrain.Connectivity (Axis (..), keyOrigin, keyParameters, mkComponentKey)
 import Hetoimasia.Terrain.Coordinate (AxisCoord, TileCoord (..), axisFromInteger, axisValue, tileCoord)
-import Hetoimasia.Terrain.Discovery (Node (..), Record (..), RecordKey (..), Root (..), RunBody (..), RunValue (..), Todo (..), edgeCount, runRecord, validRun)
+import Hetoimasia.Terrain.Discovery (Boundary (..), Node (..), Record (..), RecordKey (..), Root (..), RunBody (..), RunValue (..), Todo (..), edgeCount, runRecord, validRun)
 import Hetoimasia.Terrain.Palette (Palette, mkPackedBits, packCell, packedBits, unpackCell)
 import Hetoimasia.Terrain.Residency (Revision (..))
 import Hetoimasia.Terrain.Shape (cornerMaskValue, mkCornerMask)
@@ -143,8 +177,7 @@ treeOfKey ∷ RecordKey → TreeId
 treeOfKey (KeyRun _ _) = TreeRuns
 treeOfKey (KeyLink _) = TreeLinks
 treeOfKey (KeyTodo _) = TreeTodo
--- no tree holds an area: its key bytes are not a key of this one, so a write of it is refused
-treeOfKey (KeyArea _) = TreeTodo
+treeOfKey (KeyArea _) = TreeOrder
 
 tileBytes ∷ TileCoord → ByteString
 tileBytes (TileCoord x y z) = BS.concat [biased (axisValue x), biased (axisValue y), biased (axisValue z)]
@@ -176,8 +209,20 @@ nodeBytes (SrcNode key) =
 nodeBytes (RunNode col lo) = BS.concat [BS.singleton 1, columnBytes col, biased lo, BS.replicate 27 0]
 nodeBytes (CellNode col lo) = BS.concat [BS.singleton 2, columnBytes col, biased lo, BS.replicate 27 0]
 nodeBytes (BornNode (Revision born) tile) = BS.concat [BS.singleton 3, be64 born, tileBytes tile, BS.replicate 19 0]
--- no page holds a name a closure gave: no reader accepts this byte, so a write of one is refused
-nodeBytes RebuiltNode {} = BS.singleton unsupportedTag
+nodeBytes (RebuiltNode made tile known) = BS.concat [BS.singleton 4, rebuiltBytes made tile known, BS.replicate 18 0]
+
+-- | What a name a closure gave is written as, without its tag: 33 bytes.
+rebuiltBytes ∷ Revision → TileCoord → Bool → ByteString
+rebuiltBytes (Revision made) tile known = BS.concat [be64 made, tileBytes tile, BS.singleton (if known then 1 else 0)]
+
+getRebuilt ∷ ByteString → Int → Maybe Node
+getRebuilt bs off = do
+  tile ← getTile bs (off + 8)
+  known ← case BS.index bs (off + 32) of
+    0 → Just False
+    1 → Just True
+    _ → Nothing
+  Just (RebuiltNode (Revision (getBe64 bs off)) tile known)
 
 getNode ∷ ByteString → Maybe Node
 getNode bs = case BS.uncons bs of
@@ -191,6 +236,7 @@ getNode bs = case BS.uncons bs of
     -- a run's or a cell's level lies in the supported coordinate range, like a run's own
     if toInteger lo >= levelMin && toInteger lo < levelMaxExclusive then Just ((if tag == 1 then RunNode else CellNode) col lo) else Nothing
   Just (3, _) | BS.length bs == 52, BS.all (== 0) (BS.drop 33 bs) → BornNode (Revision (getBe64 bs 1)) <$> getTile bs 9
+  Just (4, _) | BS.length bs == 52, BS.all (== 0) (BS.drop 34 bs) → getRebuilt bs 1
   _ → Nothing
   where
     optionalAt off axis = case BS.index bs off of
@@ -205,7 +251,7 @@ encodeKey ∷ RecordKey → ByteString
 encodeKey (KeyRun col lo) = BS.append (columnBytes col) (biased lo)
 encodeKey (KeyLink node) = nodeBytes node
 encodeKey (KeyTodo n) = be64 n
-encodeKey (KeyArea tile) = tileBytes tile
+encodeKey (KeyArea tile) = BS.cons areaTag (tileBytes tile)
 
 -- | The logical key a tree's key bytes name, if they are well formed.
 decodeKey ∷ TreeId → ByteString → Maybe RecordKey
@@ -217,6 +263,8 @@ decodeKey TreeRuns bs
 decodeKey TreeLinks bs = KeyLink <$> getNode bs
 decodeKey TreeTodo bs
   | BS.length bs == 8 = Just (KeyTodo (getBe64 bs 0))
+decodeKey TreeOrder bs
+  | isAreaKey bs = KeyArea <$> getTile bs 1
 decodeKey _ _ = Nothing
 
 -- | The value bytes of a logical record, the cells of its runs by the arena's palette. A run this palette cannot hold (an
@@ -228,7 +276,10 @@ encodeValue _ (RecMaskRun hi mask) = BS.append (BS.snoc (biased hi) runMaskTag) 
 encodeValue _ (RecRoot (Root size known)) = BS.concat [BS.singleton 0, be64 size, BS.singleton (if known then 1 else 0)]
 encodeValue _ (RecChild node) = BS.cons 1 (nodeBytes node)
 encodeValue _ (RecTodo (Todo tile done)) = BS.snoc (tileBytes tile) done
-encodeValue _ (RecArea _ _) = BS.singleton unsupportedTag
+encodeValue _ (RecArea (x, y, z) node) = case node of
+  RebuiltNode made tile known → BS.concat [biased x, biased y, biased z, rebuiltBytes made tile known]
+  -- an area is named only by a closure
+  _ → BS.singleton unsupportedTag
 encodeValue palette (RecRunWith hi (RunValue body origin)) = case bodyBytes of
   Just bytes → BS.concat [biased hi, bytes, maybe BS.empty nodeBytes origin]
   Nothing → BS.singleton unsupportedTag
@@ -292,7 +343,12 @@ decodeValue _ (KeyTodo _) bs
   | BS.length bs == 25 = do
       tile ← getTile bs 0
       let done = BS.index bs 24
-      if done >= 1 && done < edgeCount then Just (RecTodo (Todo tile done)) else Nothing
+      if done < edgeCount then Just (RecTodo (Todo tile done)) else Nothing
+decodeValue _ (KeyArea (TileCoord x y z)) bs
+  | BS.length bs == 57
+  , let upper@(x1, y1, z1) = (getBiased bs 0, getBiased bs 8, getBiased bs 16)
+  , and [lo < hi && toInteger hi <= levelMaxExclusive | (lo, hi) ← [(axisValue x, x1), (axisValue y, y1), (axisValue z, z1)]] =
+      RecArea upper <$> getRebuilt bs 24
 decodeValue _ _ _ = Nothing
 
 -- | Three big-endian bytes.
@@ -314,6 +370,98 @@ runExactTag = 2
 -- | The tag of a run that only names the void of its levels, which read the source.
 runSourceTag ∷ Word8
 runSourceTag = 3
+
+-- ---------------------------------------------------------------------------
+-- The boundary order
+
+-- | The tag of an area's key, above every boundary's.
+areaTag ∷ Word8
+areaTag = 0x10
+
+-- | Whether a key of 'TreeOrder' is an area's (and not a boundary's).
+isAreaKey ∷ ByteString → Bool
+isAreaKey k = BS.length k == 25 && BS.index k 0 == areaTag
+
+-- Areas are disjoint boxes of any shape. One is found by the cells of its size class it touches: a class is, on each axis, the least
+-- power of two that is at least the area's side, and a cell of it has those sides. An area touches at most two cells an axis, and a cell
+-- touches at most 27 areas of its class: each is longer than half the cell on every axis, so it holds one of three points an axis.
+
+-- | The size class of an area.
+areaClass ∷ (Int64, Int64, Int64) → (Int64, Int64, Int64) → [Int]
+areaClass (x, y, z) (x1, y1, z1) = [finiteBitSize side - countLeadingZeros side | (lo, hi) ← [(x, x1), (y, y1), (z, z1)], let side = fromIntegral (hi - lo - 1) ∷ Word64]
+
+areaClassKey ∷ [Int] → ByteString
+areaClassKey = BS.pack . (8 :) . map fromIntegral
+
+decodeAreaClass ∷ ByteString → Maybe [Int]
+decodeAreaClass k
+  | BS.length k == 4, BS.index k 0 == 8, all (<= 63) classes = Just classes
+  | otherwise = Nothing
+  where
+    classes = map fromIntegral (drop 1 (BS.unpack k))
+
+-- | The key of a size class and the entries of the cells an area touches.
+areaEntries ∷ TileCoord → (Int64, Int64, Int64) → (ByteString, [(ByteString, ByteString)])
+areaEntries lower@(TileCoord x y z) upper@(x1, y1, z1) =
+  ( areaClassKey classes
+  , [(BS.concat [cellPrefix classes cell, tileBytes lower], BS.concat [biased x1, biased y1, biased z1]) | cell ← sequence spans]
+  )
+  where
+    lowest = (axisValue x, axisValue y, axisValue z)
+    classes = areaClass lowest upper
+    spans = [[lo `shiftR` c .. (hi - 1) `shiftR` c] | (c, (lo, hi)) ← zip classes [(axisValue x, x1), (axisValue y, y1), (axisValue z, z1)]]
+
+cellPrefix ∷ [Int] → [Int64] → ByteString
+cellPrefix classes cell = BS.concat (BS.pack (9 : map fromIntegral classes) : map biased cell)
+
+-- | The keys of one class's cell that holds a tile: its first possible key and the first past it.
+areaCellRange ∷ [Int] → TileCoord → (ByteString, ByteString)
+areaCellRange classes (TileCoord x y z) = (from, from <> BS.replicate 25 0xFF)
+  where
+    from = cellPrefix classes [axisValue v `shiftR` c | (c, v) ← zip classes [x, y, z]]
+
+-- | The area a cell's entry names, by its ends.
+decodeAreaCell ∷ ByteString → ByteString → Maybe (TileCoord, (Int64, Int64, Int64))
+decodeAreaCell k v
+  | BS.length k == 52, BS.index k 0 == 9, BS.length v == 24 = do
+      lower ← getTile k 28
+      let upper = (getBiased v 0, getBiased v 8, getBiased v 16)
+          (_, entries) = areaEntries lower upper
+      if ordered lower upper && (k, v) `elem` entries then Just (lower, upper) else Nothing
+  | otherwise = Nothing
+  where
+    ordered (TileCoord x y z) (x1, y1, z1) = axisValue x < x1 && axisValue y < y1 && axisValue z < z1
+
+-- | The key of a boundary: every boundary of one kind and axis is adjacent, in ascending order.
+encodeBound ∷ Boundary → Axis → Int64 → ByteString
+encodeBound kind axis v = BS.cons (fromIntegral (3 * kindCode + fromEnum axis)) (biased v)
+  where
+    kindCode = case kind of Content → 0; Name → 1
+
+decodeBound ∷ ByteString → Maybe (Boundary, Axis, Int64)
+decodeBound k
+  | BS.length k == 9, code < 6 = Just (if code < 3 then Content else Name, toEnum (code `mod` 3), getBiased k 1)
+  | otherwise = Nothing
+  where
+    code = fromIntegral (BS.index k 0) ∷ Int
+
+-- | How many records name a boundary; a boundary none names has no entry.
+encodeBoundCount ∷ Word64 → ByteString
+encodeBoundCount = be64
+
+decodeBoundCount ∷ ByteString → Maybe Word64
+decodeBoundCount v
+  | BS.length v == 8, getBe64 v 0 >= 1 = Just (getBe64 v 0)
+  | otherwise = Nothing
+
+-- | A change of a boundary's count that 'TreeOrder' does not hold yet.
+encodeBoundChange ∷ Int32 → ByteString
+encodeBoundChange = le32 . fromIntegral
+
+decodeBoundChange ∷ ByteString → Maybe Int32
+decodeBoundChange v
+  | BS.length v == 4, getLe32 v 0 /= 0 = Just (fromIntegral (getLe32 v 0))
+  | otherwise = Nothing
 
 -- ---------------------------------------------------------------------------
 -- Bookkeeping records
@@ -397,7 +545,17 @@ validateEntry palette tree total k v = case tree of
   TreeRetire
     | BS.length k == retireKeyBytes && BS.index k 0 == retirePageTag → maybe (Left MalformedValue) (const (Right ())) (decodeRetiredPage total k v)
     | otherwise → maybe (Left MalformedValue) (const (Right ())) (decodeRetire total k v)
+  TreePending → boundary (decodeBoundChange v)
+  TreeOrder
+    | Just _ ← decodeAreaClass k → maybe (Left MalformedValue) (const (Right ())) (decodeBoundCount v)
+    | BS.length k == 52 → maybe (Left MalformedValue) (const (Right ())) (decodeAreaCell k v)
+    | not (isAreaKey k) → boundary (decodeBoundCount v)
   _ → do
     key ← maybe (Left MalformedKey) Right (decodeKey tree k)
     _ ← maybe (Left MalformedValue) Right (decodeValue palette key v)
     Right ()
+  where
+    boundary ∷ Maybe a → Either PageError ()
+    boundary value = do
+      _ ← maybe (Left MalformedKey) Right (decodeBound k)
+      maybe (Left MalformedValue) (const (Right ())) value

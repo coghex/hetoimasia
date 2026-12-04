@@ -93,6 +93,16 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Plan
   , planDeltaPinned
   , planReclaimWith
   , planReclaimPinned
+  , planMaintenancePinned
+  , Preparation (..)
+  , CandidateStep (..)
+  , planPreparation
+  , planDiscard
+  , planSwitch
+  , workFor
+  , missingWork
+  , candidateHeld
+  , whyMissing
   , planWriteProbe
   , writeProbePattern
   , planReclaim
@@ -113,19 +123,29 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Plan
 import Data.ByteString (ByteString)
 import Data.ByteString.Short (fromShort)
 import qualified Data.ByteString as BS
-import Control.Monad (filterM, foldM)
-import Data.Int (Int64)
+import Control.Monad (filterM, foldM, join)
+import Data.Int (Int32, Int64)
 import Data.List (nub, sort)
-import Data.Maybe (fromMaybe, isJust, isNothing)
+import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing)
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
-import Data.Word (Word16, Word32, Word64)
+import Data.Word (Word16, Word64)
 import Hetoimasia.Terrain.Cell (Column)
+import Hetoimasia.Terrain.Connectivity (Axis)
+import Hetoimasia.Terrain.Coordinate (TileCoord (..), axisValue)
 import Hetoimasia.Terrain.Discovery
-  ( Authority (..)
+  ( Area (..)
+  , Authority (..)
+  , Boundary
   , Candidate
+  , ClosureTaken
+  , WorkFetch (..)
+  , WorkKey (..)
+  , WorkProvider (..)
+  , WorkRecord
   , Fetch (..)
   , Header (..)
+  , Lookup (..)
   , Node (..)
   , headerBytes
   , Integrity
@@ -141,7 +161,9 @@ import Hetoimasia.Terrain.Discovery
   , candidateTerrain
   , candidateWrites
   , certificateScratchBytes
+  , recordBounds
   , RunValue (..)
+  , Todo (..)
   , maxBatchUpdates
   , plainFloor
   , recordRun
@@ -154,6 +176,7 @@ import Hetoimasia.Terrain.Runtime.Store.Internal.Page
 import Hetoimasia.Terrain.Runtime.Store.Internal.Records
 import Hetoimasia.Terrain.Runtime.Store.Internal.State
 import Hetoimasia.Terrain.Runtime.Store.Internal.Tree
+import Hetoimasia.Terrain.Runtime.Store.Internal.WorkRecords
 
 -- ---------------------------------------------------------------------------
 -- Results
@@ -329,6 +352,14 @@ data CapacityWhy
   | -- | The loose list would outgrow its cap ('looseCap'): the length it would have. A smaller unit of work
     -- replaces fewer bookkeeping pages, and a maintenance transaction hands a few loose pages on to the allocator tree.
     LooseExceeded !Int
+  | -- | The boundary changes no maintenance transaction has folded would outgrow their leaf: the number they would be. A smaller unit of
+    -- work makes fewer, and a maintenance transaction folds some into the boundary order.
+    UpkeepExceeded !Int
+  | -- | A closure cannot begin yet: the boundary changes held leave no room for the edit that may end it, or the last build's records are not
+    -- all given back. A maintenance transaction makes room.
+    MaintenanceDue
+  | -- | A closure is being prepared, and there is one at a time.
+    BuildActive
   deriving stock (Eq, Show)
 
 -- | Whether a refusal says the batch was too big, so that a plan of a smaller batch can get past it: the
@@ -346,6 +377,7 @@ shrinkable (Capacity c) = case c of
   ProbesExceeded _ → True
   BookkeepingExceeded _ → True
   LooseExceeded _ → True
+  UpkeepExceeded _ → True
   _ → False
 shrinkable _ = False
 
@@ -605,14 +637,6 @@ runsOf = foldr add []
     add (PageNo p) ((s, n) : rest) | p + 1 == s = (p, n + 1) : rest
     add (PageNo p) acc = (p, 1) : acc
 
--- | The record roots a reader pins, for a tree: none for a bookkeeping tree, which no
--- reader reads.
-pinRootFor ∷ TreeId → Pins → Maybe PageNo
-pinRootFor TreeRuns = pinRuns
-pinRootFor TreeLinks = pinLinks
-pinRootFor TreeTodo = pinTodo
-pinRootFor _ = const Nothing
-
 -- | Prove that none of the pages is reachable from the committed roots or from any
 -- pinned reader's roots, by the one test the store has for it: a page that is
 -- reachable at all is on the path of its own first key, so each page is classified
@@ -656,7 +680,7 @@ unreachable bounds fp cfg roots pins why mk win pages edit0 =
     unitsOf pg =
       [ (pg, r, (tree, level, key))
       | Just (tree, level, key) ← [treeProbe pg]
-      , Just r ← nub (rootOf roots tree : [pinRootFor tree p | p ← pins, isRecordTree tree])
+      , Just r ← nub (rootOf roots tree : [pinRootOf tree p | p ← pins <> privatePins roots])
       ]
     viaRoot (pg, r, (tree, level, key)) edit = do
       (found, edit') ← phase edit (livePageAt tree (Just (Disk r)) (fromShort key) level)
@@ -720,7 +744,11 @@ provenFree bounds fp cfg roots pins win fromLoose pages edit0 = do
       (mv, edit') ← phase edit (lookupKey TreeRetire (fmap Disk (rRetire roots)) (retiredKey pg))
       case mv of
         Just v → refuse (Integrity (SuppliedPageRetired pg (getBe64 v 0)))
-        Nothing → Right edit'
+        Nothing → foldM (notPrivate pg) edit' (if isNothing (rWork roots) then [] else [minBound .. maxBound])
+    -- a page a build answers for is the build's until it is given back
+    notPrivate pg edit kind = do
+      (mv, edit') ← phase edit (lookupKey TreeWork (fmap Disk (rWork roots)) (privatePageKey kind pg))
+      if isJust mv then refuse (Integrity (SuppliedPageLive pg)) else Right edit'
     looseNotFree pg@(PageNo n) edit = do
       (mext, edit') ← phase edit (floorKey TreeFree (fmap Disk (rFree roots)) (be64 n) >>= neighbour)
       case mext of
@@ -728,7 +756,7 @@ provenFree bounds fp cfg roots pins win fromLoose pages edit0 = do
         _ → Right edit'
 
 isRecordTree ∷ TreeId → Bool
-isRecordTree t = t == TreeRuns || t == TreeLinks || t == TreeTodo
+isRecordTree t = t `elem` recordTrees
 
 -- ---------------------------------------------------------------------------
 -- Candidates
@@ -778,7 +806,37 @@ planDeltaWith bounds cfg ident roots = planDeltaPinned bounds cfg ident roots []
 -- page the plan is about to write is proven unreachable from the committed roots and
 -- from every one of these before it is numbered into the plan.
 planDeltaPinned ∷ Bounds → StoreConfig → StoreIdentity → Roots → [Pins] → Window → TxClass → Delta → Planned
-planDeltaPinned bounds cfg ident roots pins win0 cls cand = settleAt bounds fp win $ do
+planDeltaPinned bounds cfg ident roots pins = planRecords bounds cfg ident roots pins ApplyWrites
+
+-- | What a plan stages: the committed record trees by a delta's writes or by folding held boundary changes into the order, or a step of
+-- a closure's preparation, which changes no committed record tree.
+data Staging = ApplyWrites | FoldPending !Int | Prepare !Preparation
+
+-- | One step of a preparation: what the candidate's record trees take, the entries it writes or deletes in 'TreeWork', what it has then
+-- taken of the private records, and the pages an ended build gives back.
+data Preparation = Preparation
+  { prepCandidate ∷ !CandidateStep
+  , prepEntries ∷ [(ByteString, Maybe ByteString)]
+  , prepTaken ∷ !(Maybe ClosureTaken)
+  , prepReleased ∷ [PageNo]
+  }
+
+data CandidateStep = CandidateKept | CandidateTakes [(RecordKey, Maybe Record)] | CandidateFolds !Int
+
+-- | The roots a build adds to those a page must not be reachable from.
+privatePins ∷ Roots → [Pins]
+privatePins roots = case rPrivate roots of
+  Building next _ → [next]
+  _ → []
+
+-- | The roots after a publication that changes what a build is pinned to: the build ends.
+endBuild ∷ Roots → Roots
+endBuild roots = case rPrivate roots of
+  Building _ _ → roots {rPrivate = Discarded}
+  _ → roots
+
+planRecords ∷ Bounds → StoreConfig → StoreIdentity → Roots → [Pins] → Staging → Window → TxClass → Delta → Planned
+planRecords bounds cfg ident roots pins staging win0 cls cand = settleAt bounds fp win $ do
   checkWindow bounds ident roots win
   checkCounters roots
   let base = dlBase cand
@@ -787,8 +845,8 @@ planDeltaPinned bounds cfg ident roots pins win0 cls cand = settleAt bounds fp w
   let palette = siPalette ident
   if authArena base /= siArena ident then refuse (Invalid ForeignArena) else pure ()
   if base /= hAuthority hdr then refuse (Stale (StaleAuthority base (hAuthority hdr))) else pure ()
-  -- no page holds a closure's records, nor a header that says its history holds one
-  if hRebuilt next || hConsumed next /= 0 || any (not . storableDelta palette) (dlWrites cand) then refuse (Invalid UnsupportedRecordKind) else pure ()
+  -- only a completed closure makes what a closure makes: an edit neither begins nor ends a history that holds one, and passes finished obligations but makes none
+  if hRebuilt next /= hRebuilt hdr || hConsumed next > hConsumed hdr || any (not . storableDelta palette) (dlWrites cand) || any (not . madeHere next) (dlWrites cand) then refuse (Invalid UnsupportedRecordKind) else pure ()
   if dlUpdates cand > maxBatchUpdates then refuse (Invalid (TooManyUpdates (dlUpdates cand))) else pure ()
   expected ← maybe (refuse (Invalid RevisionArithmetic)) pure (nextAuthority base (dlTerrain cand) (dlKnowledge cand))
   if hAuthority next /= expected then refuse (Invalid InconsistentRevisions) else pure ()
@@ -802,24 +860,32 @@ planDeltaPinned bounds cfg ident roots pins win0 cls cand = settleAt bounds fp w
   writes ← canonicalWrites palette (dlWrites cand)
   -- The record trees.
   let edit0 = planEdit bounds overlayBudgetRecord win
-      roots0 = (fmap Disk (rRuns roots), fmap Disk (rLinks roots), fmap Disk (rTodo roots))
-  (rootsRec, edit1) ← applyWrites palette edit0 roots0 writes
-  let (rr, rl, rt) = rootsRec
-      d = freshCount edit1 [rr, rl, rt]
-      replacedRec = Set.toAscList (editReplaced edit1)
+      roots0 = Map.fromList [(t, Disk <$> maybe (rootOf roots t) (pinRootOf t) candidate) | t ← recordTrees]
+  (rootsRec, edit1) ← case staging of
+    ApplyWrites → applyWrites palette edit0 roots0 writes
+    FoldPending n → foldPending n edit0 roots0
+    Prepare p → case prepCandidate p of
+      CandidateKept → Right (roots0, edit0)
+      CandidateTakes ws → canonicalWrites palette ws >>= applyWrites palette edit0 roots0
+      CandidateFolds n → foldPending n edit0 roots0
+  let staged = [join (Map.lookup t rootsRec) | t ← recordTrees]
+      d = freshCount edit1 staged
+      replacedAll = Set.toAscList (editReplaced edit1)
+      -- a preparation retires nothing: no reader reaches what it made, and what it replaced the committed roots still hold
+      replacedRec = if isJust preparation then [] else replacedAll
       listN = length replacedRec
       needRetire = listN > 0
   if listN > maxListPages then refuse (Capacity (ListTooLarge listN)) else pure ()
   -- the backlog of retired pages is bounded: an ordinary plan that would add past it waits
   -- for a reader to release and for maintenance to reclaim
-  if cls == Ordinary && toInteger (rRetiredPages roots) + toInteger listN > toInteger maxRetiredPages
+  if (cls == Ordinary || changesOrder) && toInteger (rRetiredPages roots) + toInteger listN > toInteger maxRetiredPages
     then refuse (Capacity (RetirementBacklog (fromIntegral (min (toInteger (maxBound ∷ Int)) (toInteger (rRetiredPages roots)))) listN))
     else pure ()
-  if d == 0 && not needRetire
+  if d == 0 && not needRetire && isNothing preparation
     then
       if next == hdr
         then pure Nothing
-        else Just <$> headerOnly bounds cfg ident roots cls cand next version' edit1 writes
+        else Just <$> headerOnly endBuild bounds ident roots cls cand version' edit1 (length writes)
     else
       let attempt rsv = do
             let m = d + (if needRetire then 1 else 0) + rsv
@@ -831,17 +897,29 @@ planDeltaPinned bounds cfg ident roots pins win0 cls cand = settleAt bounds fp w
               then refuse (Capacity (DiskFull claim (freePool cfg roots) (protectedFor cls)))
               else pure ()
             let supply = tkPages tk
-            (pagesRec, recNos, afterRec) ← assign ident edit1 [rr, rl, rt] supply
+            (pagesRec, recNos, afterRec) ← assign ident edit1 staged supply
             (listPage, afterList) ← case (needRetire, afterRec) of
               (True, lp : more) → Right (Just lp, more)
               (True, []) → refuse (Integrity CorruptCounters)
               (False, _) → Right (Nothing, afterRec)
             let retireRoot0 = fmap Disk (rRetire roots)
+                workRoot0 = fmap Disk (rWork roots)
+            -- what a candidate replaces is the build's own page, free at once, or a page of the base, kept until the switch
+            (own, bkEditP) ← if isJust preparation then foldM ownedBy ([], bkEdit0) replacedAll else pure ([], bkEdit0)
+            let entries = case preparation of
+                  Nothing → []
+                  Just p →
+                    [(privatePageKey PageMade pg, Nothing) | pg ← own]
+                      ++ [(privatePageKey PageReplaced pg, Just privatePageMark) | pg ← replacedAll, pg `notElem` own]
+                      ++ [(privatePageKey PageMade (PageNo n), Just privatePageMark) | (PageNo n, _) ← pagesRec]
+                      ++ prepEntries p
+                given = own ++ maybe [] prepReleased preparation
+            (workRoot1, bkEditW) ← foldM writeEntry (workRoot0, bkEditP) entries
             (retireRoot1, bkEdit1) ← case listPage of
-              Nothing → pure (retireRoot0, bkEdit0)
+              Nothing → pure (retireRoot0, bkEditW)
               Just lp → do
                 let (k, v) = encodeRetire version' (Retire lp (fromIntegral listN) 0)
-                (entryRoot, entryEdit) ← phase bkEdit0 (insertKey TreeRetire retireRoot0 k v)
+                (entryRoot, entryEdit) ← phase bkEditW (insertKey TreeRetire retireRoot0 k v)
                 -- every replaced page is indexed by its number under this entry's version; a page
                 -- already indexed is owned by two entries
                 -- each number is proven absent from the committed index first (a unit of its own: a checkpoint carries the proofs
@@ -851,9 +929,9 @@ planDeltaPinned bounds cfg ident roots pins win0 cls cand = settleAt bounds fp w
             (freeRoot1, bkEdit2) ← phase bkEdit1 (consume (fmap Disk (rFree roots)) tk)
             -- the pages the allocator and retirement edit really needs, counted before any is numbered: more
             -- than the supply asks for a larger one (below), never a failed numbering
-            let bkNeed = freshCount bkEdit2 [retireRoot1, freeRoot1]
+            let bkNeed = freshCount bkEdit2 [retireRoot1, freeRoot1, workRoot1]
             if bkNeed > length afterList then Left (OutMoreBookkeeping bkNeed) else pure ()
-            (pagesBk, bkNos, slack) ← assign ident bkEdit2 [retireRoot1, freeRoot1] afterList
+            (pagesBk, bkNos, slack) ← assign ident bkEdit2 [retireRoot1, freeRoot1, workRoot1] afterList
             let bkUsed = length pagesBk
             listPages ← traverse (\lp → encodeOut ident (Page TreeRetire 0 lp (List version' replacedRec))) (maybe [] pure listPage)
             let encoded = pagesRec ++ listPages ++ pagesBk
@@ -863,27 +941,31 @@ planDeltaPinned bounds cfg ident roots pins win0 cls cand = settleAt bounds fp w
             -- whatever the allocator's records say: the pages below the used space that this
             -- plan writes are each proven unreachable first.
             bkEdit3 ← provenFree bounds fp cfg roots pins win (Set.fromList (take (tkLoose tk) (tkPages tk))) [pg | (pg@(PageNo n), _) ← encoded, n < rHw roots] bkEdit2
-            (rr', rl', rt') ← case recNos of
+            if length recNos == length recordTrees then pure () else refuse (Integrity CorruptCounters)
+            (retire', free', work') ← case bkNos of
               [a, b, c] → Right (a, b, c)
               _ → refuse (Integrity CorruptCounters)
-            (retire', free') ← case bkNos of
-              [a, b] → Right (a, b)
-              _ → refuse (Integrity CorruptCounters)
-            let replBk = Set.toAscList (editReplaced bkEdit3)
+            -- a page an ended build gives back is in no tree a reader can reach, and not free already
+            releasedEdit ← case given of
+              [] → Right bkEdit3
+              _ → do
+                proven ← unreachable bounds fp cfg roots {rPrivate = NoBuild} pins RetiredPageLive FactRetirable win (maybe [] prepReleased preparation) bkEdit3
+                (overlap, edit) ← phase proven (overlapOf (fmap Disk (rFree roots)) (Set.fromList (tkPages tk ++ rLoose roots)) given)
+                maybe (Right edit) (refuse . Integrity . DoubleFree) overlap
+            let replBk = Set.toAscList (editReplaced releasedEdit)
+                recRoots = zip recordTrees recNos
                 used = fromIntegral written ∷ Integer
-                live' = toInteger (rLivePages roots) + used - toInteger listN - toInteger (length replBk)
+                live' = toInteger (rLivePages roots) + used - toInteger listN - toInteger (length replBk) - toInteger (length given)
                 retired' = toInteger (rRetiredPages roots) + toInteger listN
                 freeTaken = sum [t | (_, _, t) ← tkExtents tk]
                 free'' = toInteger (rFreePages roots) - toInteger freeTaken
-                loose' = drop (tkLoose tk) (rLoose roots) ++ slack ++ replBk
+                loose' = drop (tkLoose tk) (rLoose roots) ++ slack ++ replBk ++ given
             if live' < 0 || free'' < 0 then refuse (Integrity CorruptCounters) else pure ()
             if length loose' > looseCap then refuse (Capacity (LooseExceeded (length loose'))) else pure ()
             let next' =
-                  roots
+                  sealRoots roots encoded $ (case preparation of Nothing → endBuild (withRecordRoots recRoots roots); Just p → prepared p work' recRoots encoded)
                     { rVersion = version'
-                    , rRuns = rr'
-                    , rLinks = rl'
-                    , rTodo = rt'
+                    , rWork = work'
                     , rFree = free'
                     , rRetire = retire'
                     , rHeader = next
@@ -892,7 +974,6 @@ planDeltaPinned bounds cfg ident roots pins win0 cls cand = settleAt bounds fp w
                     , rLivePages = fromInteger live'
                     , rRetiredPages = fromInteger retired'
                     , rLoose = loose'
-                    , rRootCrcs = rootCrcsAfter roots encoded [(TreeRuns, rr'), (TreeLinks, rl'), (TreeTodo, rt'), (TreeFree, free'), (TreeRetire, retire')]
                     }
                 windowN = windowSize win
                 steps = editSteps edit1 + editSteps bkEdit3
@@ -917,7 +998,7 @@ planDeltaPinned bounds cfg ident roots pins win0 cls cand = settleAt bounds fp w
                     , mFactBytes = editHeldFactBytes bkEdit3
                     , mOverlayBytes = editFreshBytes edit1 + editFreshBytes bkEdit3
                     }
-            pure (Just (finishPlan ident cls KindCandidate base next' cand encoded measure expected version'))
+            pure (Just (finishPlan ident cls (case staging of ApplyWrites → KindCandidate; _ → KindReclaim) base next' cand encoded measure expected version'))
           -- a short reserve is answered by a larger supply, a bounded number of times, then by a shrinkable
           -- capacity result: a legitimate batch is never reported as corruption
           retry ∷ Int → Int → P (Maybe Plan)
@@ -935,6 +1016,24 @@ planDeltaPinned bounds cfg ident roots pins win0 cls cand = settleAt bounds fp w
     win = windowFactsFor fp (windowTrust (rootTrust roots ++ concatMap pinTrust pins) (windowBelow (rHw roots) win0))
     protectedFor Ordinary = reservePages
     protectedFor Maintenance = 0
+    preparation = case staging of Prepare p → Just p; _ → Nothing
+    changesOrder = case staging of FoldPending _ → True; _ → False
+    candidate = case (preparation, rPrivate roots) of
+      (Just _, Building next _) → Just next
+      _ → Nothing
+    ownedBy (own, edit) pg = do
+      (mark, edit') ← phase edit (lookupKey TreeWork (fmap Disk (rWork roots)) (privatePageKey PageMade pg))
+      Right (if isJust mark then pg : own else own, edit')
+    writeEntry (root, edit) (key, value) = phase edit (maybe (deleteKey TreeWork root key) (insertKey TreeWork root key) value)
+    -- the build after a step: a first one begins it, pinned to the committed roots, and one that empties the tree ends its cleanup
+    prepared p work' recRoots encoded = roots
+      { rPrivate = case (work', rPrivate roots) of
+          (Nothing, _) → NoBuild
+          (_, NoBuild) → Building (pinsFrom roots) Nothing
+          (_, Building next taken) → Building (pinsWith (refOf encoded) recRoots next) (maybe taken Just (prepTaken p))
+          (_, ended) → ended
+      }
+    refOf encoded page = RootRef page . pageCrcOf <$> lookup page encoded
     -- the number is not in the index the committed roots hold (a page already indexed is owned by two entries); the plan's own earlier
     -- insertions are of other numbers, so it is not in the plan's index either
     notIndexed pg edit = do
@@ -944,16 +1043,57 @@ planDeltaPinned bounds cfg ident roots pins win0 cls cand = settleAt bounds fp w
         Nothing → Right edit'
     indexRetired ver (root, edit) pg = phase edit (insertAbsentKey TreeRetire root (retiredKey pg) (be64 ver))
 
-headerOnly ∷ Bounds → StoreConfig → StoreIdentity → Roots → TxClass → Delta → Header → Word64 → Edit → [(RecordKey, Maybe Record)] → P Plan
-headerOnly bounds _ ident roots cls cand next version' edit writes = do
-  let base = dlBase cand
-      expected = hAuthority next
-      next' = roots {rVersion = version', rHeader = next}
+-- | A plan that writes no page: the next header, and the roots as the change leaves them.
+headerOnly ∷ (Roots → Roots) → Bounds → StoreIdentity → Roots → TxClass → Delta → Word64 → Edit → Int → P Plan
+headerOnly change bounds ident roots cls cand version' edit writes = do
+  let next = dlNext cand
+      next' = change roots {rVersion = version', rHeader = next}
       win0 = editWindow edit
-  ram ← chargeFor bounds (windowSize win0) (windowBytes win0 + windowProbesBytes win0 + editHeldFactBytes edit) 0 0 (length writes) 0 0 (windowReadFactBytes win0)
+  ram ← chargeFor bounds (windowSize win0) (windowBytes win0 + windowProbesBytes win0 + editHeldFactBytes edit) 0 0 writes 0 0 (windowReadFactBytes win0)
   let measure =
-        Measure 0 0 0 0 0 0 0 0 0 (editSteps edit) (windowSize win0) ram (dlUpdates cand) (length writes) 0 (editHeldFactBytes edit) 0
-  pure (finishPlan ident cls KindCandidate base next' cand [] measure expected version')
+        Measure 0 0 0 0 0 0 0 0 0 (editSteps edit) (windowSize win0) ram (dlUpdates cand) writes 0 (editHeldFactBytes edit) 0
+  pure (finishPlan ident cls KindCandidate (dlBase cand) next' cand [] measure (hAuthority next) version')
+
+-- | Plan one step of a preparation. It changes no committed record tree.
+planPreparation ∷ Bounds → StoreConfig → StoreIdentity → Roots → [Pins] → TxClass → Preparation → Window → Planned
+planPreparation bounds cfg ident roots pins cls p win = case ownerDelta roots of
+  Nothing → Refused (Invalid RevisionArithmetic)
+  Just delta → planRecords bounds cfg ident roots pins (Prepare p) win cls delta
+
+-- | The delta of a publication that changes no record: the store revision alone advances.
+ownerDelta ∷ Roots → Maybe Delta
+ownerDelta roots = do
+  let hdr = rHeader roots
+  next ← nextAuthority (hAuthority hdr) False False
+  Just (Delta (hAuthority hdr) hdr {hAuthority = next} False False 0 [])
+
+-- | Plan the end of a build without its candidate: what it made is given back by maintenance.
+planDiscard ∷ Bounds → StoreIdentity → Roots → [Pins] → Window → Planned
+planDiscard bounds ident roots pins win0 = settleAt bounds fp win $ do
+  checkWindow bounds ident roots win
+  version' ← maybe (refuse (Invalid VersionArithmetic)) pure (bumpWord (rVersion roots))
+  delta ← maybe (refuse (Invalid RevisionArithmetic)) pure (ownerDelta roots)
+  Just <$> headerOnly endBuild bounds ident roots Maintenance delta version' (planEdit bounds overlayBudgetRecord win) 0
+  where
+    fp = fingerprintOf ident roots pins
+    win = windowFactsFor fp win0
+
+-- | Plan the switch to a complete candidate: its record roots and its header are published together, and the pages it replaced are
+-- given back once no reader reaches them. The store revision is the committed one's successor, whatever maintenance advanced since.
+planSwitch ∷ Bounds → StoreIdentity → Roots → [Pins] → Pins → Header → Window → Planned
+planSwitch bounds ident roots pins next hdr win0 = settleAt bounds fp win $ do
+  checkWindow bounds ident roots win
+  let base = hAuthority (rHeader roots)
+      knows = authKnowledge (hAuthority hdr) /= authKnowledge base
+  version' ← maybe (refuse (Invalid VersionArithmetic)) pure (bumpWord (rVersion roots))
+  authority ← maybe (refuse (Invalid RevisionArithmetic)) pure (nextAuthority base True knows)
+  if (authContent authority, authKnowledge authority) /= (authContent (hAuthority hdr), authKnowledge (hAuthority hdr)) then refuse (Invalid InconsistentRevisions) else pure ()
+  let delta = Delta base hdr {hAuthority = authority} True knows 0 []
+  Just <$> headerOnly switched bounds ident roots Ordinary delta version' (planEdit bounds overlayBudgetRecord win) 0
+  where
+    fp = fingerprintOf ident roots pins
+    win = windowFactsFor fp win0
+    switched r = (rootsFromPins next r) {rPrivate = Switched (rVersion roots)}
 
 finishPlan ∷ StoreIdentity → TxClass → PlanKind → Authority → Roots → Delta → [(PageNo, ByteString)] → Measure → Authority → Word64 → Plan
 finishPlan ident cls kind base next' cand pages measure expected version' =
@@ -1017,14 +1157,18 @@ checkCounters roots = do
     (pg : _) → refuse (Integrity (SuppliedPageDoubleOwned pg))
     [] → pure ()
 
--- | The checksums the roots a transaction publishes must carry: a root it wrote carries the checksum of
--- the page it just encoded, a root it left alone keeps the one the root record already held.
-rootCrcsAfter ∷ Roots → [(PageNo, ByteString)] → [(TreeId, Maybe PageNo)] → [(TreeId, Word32)]
-rootCrcsAfter roots encoded news =
-  [ (t, c)
-  | (t, Just no) ← news
-  , Just c ← [maybe (lookup t (rRootCrcs roots)) (Just . pageCrcOf) (lookup no encoded)]
-  ]
+-- | The roots a transaction publishes, with the checksum each root page must carry: a root the transaction wrote carries
+-- the checksum of the page it just encoded, a root it left alone keeps the one the root record already held.
+sealRoots ∷ Roots → [(PageNo, ByteString)] → Roots → Roots
+sealRoots before encoded next =
+  next
+    { rRootCrcs =
+        [ (t, c)
+        | t ← allTrees
+        , Just no ← [rootOf next t]
+        , Just c ← [maybe (lookup t (rRootCrcs before)) (Just . pageCrcOf) (lookup no encoded)]
+        ]
+    }
 
 checkWindow ∷ Bounds → StoreIdentity → Roots → Window → P ()
 checkWindow bounds ident roots win = do
@@ -1048,6 +1192,18 @@ nextAuthority (Authority arena (Revision c) (Revision k) (Revision s)) terrain k
 storableDelta ∷ Palette → (RecordKey, Maybe Record) → Bool
 storableDelta palette (_, mr) = maybe True (storableRecord palette) mr
 
+-- | Whether the history a delta leads to can hold what one of its writes names that only a closure makes.
+madeHere ∷ Header → (RecordKey, Maybe Record) → Bool
+madeHere next (key, mr) = hRebuilt next || not (keyNamed key || maybe False recordNamed mr)
+  where
+    named = \case RebuiltNode {} → True; _ → False
+    keyNamed = \case KeyLink node → named node; KeyArea _ → True; _ → False
+    recordNamed = \case
+      RecChild node → named node
+      RecArea _ _ → True
+      RecTodo (Todo _ done) → done == 0
+      r → maybe False (maybe False named . rvOrigin . snd) (recordRun r)
+
 -- | The writes of a candidate in key order, the last write of a key winning, each
 -- checked to be a record its key can hold.
 canonicalWrites ∷ Palette → [(RecordKey, Maybe Record)] → P [(RecordKey, Maybe Record)]
@@ -1068,30 +1224,124 @@ canonicalWrites palette ws = do
           _ → refuse (Invalid (MalformedWrite k))
         Nothing → Right ()
 
-applyWrites
-  ∷ Palette
-  → Edit
-  → (Maybe Ref, Maybe Ref, Maybe Ref)
-  → [(RecordKey, Maybe Record)]
-  → P ((Maybe Ref, Maybe Ref, Maybe Ref), Edit)
-applyWrites palette edit roots0 = go roots0 edit
+-- | Apply the writes of a delta in key order, and the changes they make to how many records name each boundary.
+applyWrites ∷ Palette → Edit → RecordRoots → [(RecordKey, Maybe Record)] → P (RecordRoots, Edit)
+applyWrites palette edit0 roots0 writes = do
+  (roots1, edit1, changes) ← foldM one (roots0, edit0, Map.empty) writes
+  holdChanges (Map.toAscList (Map.filter (/= 0) changes)) roots1 edit1
   where
-    go roots e [] = Right (roots, e)
-    go (rr, rl, rt) e ((key, mrec) : rest) = do
+    one (roots, edit, changes) (key, mrec) = do
       let tree = treeOfKey key
+          root = join (Map.lookup tree roots)
           kb = encodeKey key
-          root = case tree of
-            TreeRuns → rr
-            TreeLinks → rl
-            _ → rt
-      (root', e') ← phase e $ case mrec of
-        Just r → insertKey tree root kb (encodeValue palette r)
-        Nothing → deleteKey tree root kb
-      let roots' = case tree of
-            TreeRuns → (root', rl, rt)
-            TreeLinks → (rr, root', rt)
-            _ → (rr, rl, root')
-      go roots' e' rest
+      -- an obligation names no boundary, so only a record that can is read before it is replaced
+      (before, edit1) ← if tree == TreeTodo then Right (Nothing, edit) else phase edit (lookupKeyWith True tree root kb)
+      old ← case before of
+        Nothing → Right Nothing
+        Just v → maybe (refuse (Integrity (RecordsContradict tree))) (Right . Just) (decodeValue palette key v)
+      (root', edit2) ← phase edit1 (maybe (deleteKey tree root kb) (insertKey tree root kb . encodeValue palette) mrec) >>= \(r, e) → case key of
+        KeyArea lower → indexArea lower old mrec (r, e)
+        _ → Right (r, e)
+      let named = maybe [] (recordBounds key)
+          count by m (kind, axis, v) = Map.insertWith (+) (encodeBound kind axis v) by m
+          changes' = foldl' (count (-1)) (foldl' (count 1) changes (named mrec)) (named old)
+      foldr seq () changes' `seq` Right (Map.insert tree root' roots, edit2, changes')
+
+-- | Move an area's entries in the boundary order to where its new ends put them. Only a closure writes an area.
+indexArea ∷ TileCoord → Maybe Record → Maybe Record → (Maybe Ref, Edit) → P (Maybe Ref, Edit)
+indexArea lower old new start = case (upperOf old, upperOf new) of
+  (before, after) | before == after → Right start
+  (before, after) → do
+    removed ← foldM (apply False) start (maybe [] entries before)
+    foldM (apply True) removed (maybe [] entries after)
+  where
+    upperOf = \case Just (RecArea upper _) → Just upper; _ → Nothing
+    entries upper = let (classKey, cells) = areaEntries lower upper in Left classKey : map Right cells
+    apply add (root, edit) = \case
+      Right (k, v) → phase edit (if add then insertKey TreeOrder root k v else deleteKey TreeOrder root k)
+      Left classKey → do
+        (held, edit1) ← phase edit (lookupKeyWith True TreeOrder root classKey)
+        count ← maybe (Right 0) (maybe (refuse (Integrity (RecordsContradict TreeOrder))) Right . decodeBoundCount) held
+        if add || count > 0 then pure () else refuse (Integrity (RecordsContradict TreeOrder))
+        phase edit1 $ case if add then count + 1 else count - 1 of
+          0 → deleteKey TreeOrder root classKey
+          n → insertKey TreeOrder root classKey (encodeBoundCount n)
+
+-- | The record trees' roots while a plan stages them.
+type RecordRoots = Map.Map TreeId (Maybe Ref)
+
+-- | Add changes of boundary counts to those held, which stay in one leaf.
+holdChanges ∷ [(ByteString, Int)] → RecordRoots → Edit → P (RecordRoots, Edit)
+holdChanges changes roots0 edit0 = do
+  (root1, edit1) ← foldM add (join (Map.lookup TreePending roots0), edit0) changes
+  (held, edit2) ← phase edit1 (rangeKeys TreePending root1 False BS.empty Nothing (maxPendingEntries + 1))
+  if length held > maxPendingEntries then refuse (Capacity (UpkeepExceeded (length held))) else Right (Map.insert TreePending root1 roots0, edit2)
+  where
+    add (root, edit) (key, change) = do
+      (before, edit1) ← phase edit (lookupKeyWith True TreePending root key)
+      was ← maybe (Right 0) (maybe (refuse (Integrity (RecordsContradict TreePending))) Right . decodeBoundChange) before
+      let now = toInteger was + toInteger change
+      if now == 0
+        then phase edit1 (deleteKey TreePending root key)
+        else
+          if now > toInteger (maxBound ∷ Int32) || now < toInteger (minBound ∷ Int32)
+            then refuse (Integrity (RecordsContradict TreePending))
+            else phase edit1 (insertKey TreePending root key (encodeBoundChange (fromInteger now)))
+
+-- | Fold the first changes held into the boundary order.
+foldPending ∷ Int → Edit → RecordRoots → P (RecordRoots, Edit)
+foldPending n edit0 roots0 = do
+  (held, edit1) ← phase edit0 (rangeKeys TreePending (root TreePending roots0) False BS.empty Nothing n)
+  foldM one (roots0, edit1) held
+  where
+    root t = join . Map.lookup t
+    one (roots, edit) (key, v) = do
+      change ← maybe (refuse (Integrity (RecordsContradict TreePending))) Right (decodeBoundChange v)
+      (before, edit1) ← phase edit (lookupKeyWith True TreeOrder (root TreeOrder roots) key)
+      count ← maybe (Right 0) (maybe (refuse (Integrity (RecordsContradict TreeOrder))) Right . decodeBoundCount) before
+      let now = toInteger count + toInteger change
+      (order, edit2) ←
+        if now < 0
+          then refuse (Integrity (RecordsContradict TreeOrder))
+          else phase edit1 $ if now == 0 then deleteKey TreeOrder (root TreeOrder roots) key else insertKey TreeOrder (root TreeOrder roots) key (encodeBoundCount (fromInteger now))
+      (pending, edit3) ← phase edit2 (deleteKey TreePending (root TreePending roots) key)
+      Right (Map.insert TreePending pending (Map.insert TreeOrder order roots), edit3)
+
+-- | Plan one maintenance transaction: fold boundary changes while more are held than an edit leaves room for, unless the loose list
+-- must be drained first or the backlog has no room for the pages a fold replaces, and otherwise reclaim.
+planMaintenancePinned ∷ Bounds → StoreConfig → StoreIdentity → Roots → [Pins] → Window → Planned
+planMaintenancePinned bounds cfg ident roots pins win0
+  | Just kind ← ended, length (rLoose roots) <= looseSoftCap = drain kind
+  | isNothing (rPending roots) || building || length (rLoose roots) > looseSoftCap || rRetiredPages roots + foldRetired > fromIntegral maxRetiredPages = reclaim
+  | otherwise = case heldChanges of
+      Left out → settleAt bounds fp win (Left out)
+      Right n
+        | n > pendingSoftCap, Just next ← nextAuthority (hAuthority (rHeader roots)) False False → fold' next
+        | otherwise → reclaim
+  where
+    reclaim = planReclaimPinned bounds cfg ident roots pins win0
+    -- a fold would change what the build is pinned to; one begins only with room in the changes held for any edit that ends it
+    building = case rPrivate roots of Building _ _ → True; _ → False
+    -- the pages an ended build gives back; those a switch replaced wait for every reader that may reach them
+    ended = case rPrivate roots of
+      Discarded → Just PageMade
+      Switched v | all ((> v) . pinVersion) pins → Just PageReplaced
+      _ → Nothing
+    drain kind = case firstEntries of
+      Left out → settleAt bounds fp win (Left out)
+      Right entries → planPreparation bounds cfg ident roots pins Maintenance (Preparation CandidateKept [(k, Nothing) | (k, _) ← entries] Nothing [pg | (k, _) ← entries, Just (kind', pg) ← [privatePageOf k], kind' == kind]) win0
+    firstEntries = do
+      checkWindow bounds ident roots win
+      fst <$> phase (planEdit bounds overlayBudgetRecord win) (rangeKeys TreeWork (fmap Disk (rWork roots)) False BS.empty Nothing (min foldUnitEntries (windowWorkAtLeast 1 win0)))
+    fp = fingerprintOf ident roots pins
+    win = windowFactsFor fp (windowTrust (rootTrust roots ++ concatMap pinTrust pins) (windowBelow (rHw roots) win0))
+    foldRetired = fromIntegral maxListPages
+    heldChanges = do
+      checkWindow bounds ident roots win
+      length . fst <$> phase (planEdit bounds overlayBudgetRecord win) (rangeKeys TreePending (fmap Disk (rPending roots)) False BS.empty Nothing (pendingSoftCap + 1))
+    fold' next =
+      planRecords bounds cfg ident roots pins (FoldPending (min foldUnitEntries (windowWorkAtLeast 1 win0))) win0 Maintenance $
+        Delta (hAuthority (rHeader roots)) (rHeader roots) {hAuthority = next} False False 0 []
 
 -- | A plan's RAM charge at its worst, by the SAME builder that charges a real plan ('ramFor') applied to worst-case arguments: the
 -- window at its page and byte limits with every probe it may hold, the overlay at its worst, the supply and the lists at theirs,
@@ -1347,7 +1597,7 @@ reclaimWith bounds cfg ident roots pins oldest win0 = case reclaimM of
           base = hAuthority hdr
       expected ← maybe (refuse (Invalid RevisionArithmetic)) pure (nextAuthority base False False)
       let next' =
-            roots
+            sealRoots roots encoded $ roots
               { rVersion = version'
               , rRetire = retire'
               , rFree = free'
@@ -1357,7 +1607,6 @@ reclaimWith bounds cfg ident roots pins oldest win0 = case reclaimM of
               , rLivePages = fromInteger live'
               , rRetiredPages = fromInteger retired'
               , rLoose = loose'
-              , rRootCrcs = rootCrcsAfter roots encoded [(TreeRuns, rRuns roots), (TreeLinks, rLinks roots), (TreeTodo, rTodo roots), (TreeFree, free'), (TreeRetire, retire')]
               }
           windowN = windowSize win
       ram ← chargeFor bounds windowN (windowBytes win + windowProbesBytes win + editHeldFactBytes bkEdit4) (editFreshBytes bkEdit4) written 0 (length replBk + c) m (windowReadFactBytes win)
@@ -1422,9 +1671,8 @@ recordAllowed hdr key record = keyOk && recordOk
   where
     nodeOk = \case
       -- every void is opened by an edit, which advances the content revision first
-      BornNode born _ → hReplaced hdr && born > Revision 0 && born <= authContent (hAuthority hdr)
-      -- no page of this format holds what a closure makes
-      RebuiltNode {} → False
+      BornNode born _ → hReplaced hdr && generation born
+      RebuiltNode made _ _ → hRebuilt hdr && generation made
       _ → True
     keyOk = case key of
       KeyLink node → nodeOk node
@@ -1432,8 +1680,11 @@ recordAllowed hdr key record = keyOk && recordOk
     recordOk = case record of
       RecChild node → nodeOk node
       RecRunWith _ run → (hReplaced hdr || isJust (plainFloor run)) && maybe True nodeOk (rvOrigin run)
-      RecArea _ _ → False
+      RecArea _ node → nodeOk node && (case node of RebuiltNode {} → True; _ → False)
+      -- a closure finishes an obligation and leaves it until the head passes it
+      RecTodo (Todo _ 0) → hRebuilt hdr
       _ → True
+    generation made = made > Revision 0 && made <= authContent (hAuthority hdr)
 
 -- | The replacement run of a column with the greatest lower end at or below a level: its two ends and what it does to its
 -- levels. The boundary between its leaf and the leaf before it is read with it ('boundaryHolds'): runs that overlap there, or that touch and are one
@@ -1593,18 +1844,84 @@ providerFor win hdr rootFor =
     { fetchRecord = \key → case lookupRecord win hdr rootFor key of
         Right (Just r) → Found r
         Right Nothing → Absent
-        Left _ → Unavailable key
+        Left _ → Unavailable (LookupRecord key)
     , fetchFloorRun = \col z → case floorRun win hdr rootFor col z of
         Right (Just found) → Found found
         Right Nothing → Absent
-        Left _ → Unavailable (KeyRun col z)
-    -- this format holds no area and no ordered enumeration: what it cannot supply is never absent
-    , fetchArea = Unavailable . KeyArea
-    , fetchNext = Unavailable . fromMaybe (KeyTodo 0)
-    , fetchBound = \_ _ _ _ → Unavailable (KeyTodo 0)
+        Left _ → Unavailable (LookupFloor col z)
+    , fetchArea = \tile → answer (LookupArea tile) (areaOf win hdr rootFor tile)
+    , fetchNext = \after → answer (LookupNext after) (nextAfter win hdr rootFor after)
+    , fetchBound = \kind axis up v → answer (LookupBound kind axis up v) (boundAt win rootFor kind axis up v)
     , providerRebuilt = hRebuilt hdr
     , providerReplaced = hReplaced hdr
     }
+  where
+    answer asked = either (const (Unavailable asked)) (maybe Absent Found)
+
+-- | The record of the least key above a key: the record trees hold the record kinds in the order of their keys.
+nextAfter ∷ Window → Header → (TreeId → Maybe PageNo) → Maybe RecordKey → Either Stop (Maybe (RecordKey, Record))
+nextAfter win hdr rootFor after = go (maybe [(TreeRuns, False, BS.empty)] (\k → [(treeOfKey k, True, encodeKey k)]) after <> later)
+  where
+    later = [(t, False, if t == TreeOrder then BS.singleton areaTag else BS.empty) | t ← [TreeRuns, TreeLinks, TreeTodo, TreeOrder], maybe (t /= TreeRuns) ((< t) . treeOfKey) after]
+    go [] = Right Nothing
+    go ((tree, strict, from) : rest) = do
+      (found, _) ← runM (ceilKey tree strict (fmap Disk (rootFor tree)) from) (newEdit 0 win)
+      case found of
+        Nothing → go rest
+        Just (k, _) → do
+          key ← maybe (Left (Contradiction tree)) Right (decodeKey tree k)
+          record ← lookupRecord win hdr rootFor key >>= maybe (Left (Contradiction tree)) Right
+          Right (Just (key, record))
+
+-- | The area that holds a tile: one cell of each size class some area has is looked in. Two that hold it contradict each other.
+areaOf ∷ Window → Header → (TreeId → Maybe PageNo) → TileCoord → Either Stop (Maybe Area)
+areaOf win hdr rootFor tile
+  | not (hRebuilt hdr) = Right Nothing
+  | otherwise = do
+      classes ← entries (BS.singleton 8) (BS.singleton 9) maxBound
+      found ← concat <$> mapM inCell [c | (k, _) ← classes, Just c ← [decodeAreaClass k]]
+      case found of
+        [] → Right Nothing
+        [(lower, upper)] →
+          lookupRecord win hdr rootFor (KeyArea lower) >>= \case
+            Just (RecArea upper' node) | upper' == upper → Right (Just (Area lower upper node))
+            _ → Left (Contradiction TreeOrder)
+        _ → Left (Contradiction TreeOrder)
+  where
+    entries from to most = fst <$> runM (rangeKeys TreeOrder (fmap Disk (rootFor TreeOrder)) False from (Just to) most) (newEdit 0 win)
+    inCell classes = do
+      let (from, to) = areaCellRange classes tile
+      held ← entries from to 28
+      -- a cell holds at most 27 areas of its class, so a longer one is not the order the store keeps
+      if length held > 27 then Left (Contradiction TreeOrder) else pure ()
+      areas ← mapM (\(k, v) → maybe (Left (Contradiction TreeOrder)) Right (decodeAreaCell k v)) held
+      Right [a | a ← areas, holds a]
+    holds (TileCoord x y z, (x1, y1, z1)) =
+      let TileCoord a b c = tile in and [lo <= v && axisValue v < hi | (lo, hi, v) ← [(x, x1, a), (y, y1, b), (z, z1, c)]]
+
+-- | The nearest boundary at or past a coordinate that some record names: the order's count and the change held for it, together.
+boundAt ∷ Window → (TreeId → Maybe PageNo) → Boundary → Axis → Bool → Int64 → Either Stop (Maybe Int64)
+boundAt win rootFor kind axis up = go
+  where
+    go v = do
+      order ← nearest TreeOrder (fmap toInteger . decodeBoundCount) v
+      held ← nearest TreePending (fmap toInteger . decodeBoundChange) v
+      let found = catMaybes [order, held]
+      case map fst found of
+        [] → Right Nothing
+        cs → do
+          let c = if up then minimum cs else maximum cs
+          case compare (sum [n | (c', n) ← found, c' == c]) 0 of
+            GT → Right (Just c)
+            LT → Left (Contradiction TreeOrder)
+            EQ → go (if up then c + 1 else c - 1)
+    nearest tree decode v = do
+      let root = fmap Disk (rootFor tree)
+          key = encodeBound kind axis v
+      (found, _) ← runM (if up then ceilKey tree False root key else floorKey tree root key) (newEdit 0 win)
+      case found of
+        Just (k, value) | Just (kind', axis', c) ← decodeBound k, kind' == kind, axis' == axis → maybe (Left (Contradiction tree)) (\n → Right (Just (c, n))) (decode value)
+        _ → Right Nothing
 
 -- | The provider a plan's READ phase answers from: what the window carries as read facts first (the records the committed roots
 -- answered an earlier run of this plan, kept through a checkpoint after the pages were dropped), then the pages. The caller
@@ -1625,12 +1942,21 @@ providerFacts win hdr rootFor =
   where
     paged = providerFor win hdr rootFor
 
--- | Why a record is unavailable: the page to fetch, or an integrity failure. A removed
--- run may have been asked for by key or by a floor lookup (the run at or below a
--- level, which can also need the page of the previous leaf), and both are resolved, so
--- a suspension on either names the page it waits for.
-missingPage ∷ Window → Header → (TreeId → Maybe PageNo) → RecordKey → Either IntegrityWhy (Maybe PageNo)
-missingPage win hdr rootFor key = case [stop' | Left stop' ← attempts] of
+-- | Why a lookup is unavailable: the page to fetch, or an integrity failure. The lookup is made again
+-- as it was asked, so a suspension names the page that lookup waits for.
+missingPage ∷ Window → Header → (TreeId → Maybe PageNo) → Lookup → Either IntegrityWhy (Maybe PageNo)
+missingPage win hdr rootFor asked = whyMissing attempts
+  where
+    attempts = case asked of
+      LookupRecord key → [() <$ lookupRecord win hdr rootFor key]
+      LookupFloor col z → [() <$ floorRun win hdr rootFor col z]
+      LookupArea tile → [() <$ areaOf win hdr rootFor tile]
+      LookupNext after → [() <$ nextAfter win hdr rootFor after]
+      LookupBound kind axis up v → [() <$ boundAt win rootFor kind axis up v]
+
+-- | The first page a lookup waits for, or why the records it read cannot be what they say.
+whyMissing ∷ [Either Stop ()] → Either IntegrityWhy (Maybe PageNo)
+whyMissing attempts = case [stop' | Left stop' ← attempts] of
   (Need p : _) → Right (Just p)
   (Bad err p : _) → Left (BadPage err p)
   (TooTall t : _) → Left (BrokenInvariant t)
@@ -1640,9 +1966,43 @@ missingPage win hdr rootFor key = case [stop' | Left stop' ← attempts] of
   -- a read never memoises (only an edit's lookups do): no memo budget is ever passed here
   (MemoOver _ : _) → Left CorruptCounters
   [] → Right Nothing
+
+-- | The private records of a build, through a window: one the window cannot supply is unavailable, never absent.
+workFor ∷ Window → Roots → WorkProvider
+workFor win roots =
+  WorkProvider
+    { workRecord = \key → either (const (WorkUnavailable key)) (maybe WorkAbsent WorkFound) (workAt win roots key)
+    , workAbove = \key → either (const (WorkUnavailable key)) (maybe WorkAbsent WorkFound) (workAfter win roots key)
+    }
+
+workAt ∷ Window → Roots → WorkKey → Either Stop (Maybe WorkRecord)
+workAt win roots key = do
+  values ← mapM read' (if key == WorkProgress then progressKeys else [encodeWorkKey key])
+  case catMaybes values of
+    [] → Right Nothing
+    found
+      | length found == length values, Just record ← decodeWork (windowPalette win) key (BS.concat found) → Right (Just record)
+      | otherwise → Left (Contradiction TreeWork)
   where
-    attempts = void' (lookupRecord win hdr rootFor key) : [void' (floorRun win hdr rootFor col lo) | KeyRun col lo ← [key]]
-    void' = fmap (const ())
+    read' k = fst <$> runM (lookupKey TreeWork (fmap Disk (rWork roots)) k) (newEdit 0 win)
+
+-- | The private record of the least key above a key.
+workAfter ∷ Window → Roots → WorkKey → Either Stop (Maybe (WorkKey, WorkRecord))
+workAfter win roots key = do
+  (found, _) ← runM (ceilKey TreeWork True (fmap Disk (rWork roots)) (if key == WorkProgress then last progressKeys else encodeWorkKey key)) (newEdit 0 win)
+  case found of
+    Nothing → Right Nothing
+    -- the pages a build answers for are above every private record
+    Just (k, _) | isJust (privatePageOf k) → Right Nothing
+    Just (k, v) → maybe (Left (Contradiction TreeWork)) (Right . Just) (decodeWorkKey k >>= \above → (above,) <$> decodeWork (windowPalette win) above v)
+
+-- | Why a private record is unavailable: the page to fetch, or an integrity failure.
+missingWork ∷ Window → Roots → WorkKey → Either IntegrityWhy (Maybe PageNo)
+missingWork win roots key = whyMissing [() <$ workAt win roots key, () <$ workAfter win roots key]
+
+-- | How many boundary changes a tree of them holds, as far as one more than a given number.
+candidateHeld ∷ Window → Maybe PageNo → Int → Either Stop Int
+candidateHeld win root most = length . fst <$> runM (rangeKeys TreePending (fmap Disk root) False BS.empty Nothing (most + 1)) (newEdit 0 win)
 
 -- | Map a #661 refusal to this plan's vocabulary: an integrity failure of its
 -- records is an integrity result, anything else is its capacity or overflow.

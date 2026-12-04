@@ -102,6 +102,9 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.State
   , maintenanceUnitPages
   , discoveryUnitWrites
   , maxRetireInternals
+  , maxPendingEntries
+  , pendingSoftCap
+  , foldUnitEntries
 
     -- * Configuration
   , StoreSpec (..)
@@ -124,13 +127,22 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.State
   , Roots (..)
   , rootOf
   , rootTrust
+  , withRecordRoots
   , pinTrust
   , emptyRoots
   , Pins (..)
+  , Private (..)
+  , pinsWith
+  , rootsFromPins
+  , RootRef (..)
+  , pinsFrom
+  , pinRef
+  , pinRootOf
   ) where
 
+import Data.Maybe (fromMaybe)
 import Data.Word (Word32, Word64)
-import Hetoimasia.Terrain.Discovery (Authority (..), Header (..), headerBytes, maxBatchUpdates, worstEdgeWrites, worstEditReads, worstEditWrites, worstNarrowReads, worstNarrowWrites, worstPlaceReads, worstPlaceWrites)
+import Hetoimasia.Terrain.Discovery (Authority (..), ClosureTaken, Header (..), headerBytes, maxBatchUpdates, worstEdgeWrites, worstEditReads, worstEditWrites, worstNarrowReads, worstNarrowWrites, worstPlaceReads, worstPlaceWrites)
 import Hetoimasia.Terrain.Residency (ArenaId, Revision (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format
 import Hetoimasia.Terrain.Runtime.Store.Internal.Page (maxPackedPayloadBytes, overlayNodeBytes)
@@ -414,6 +426,21 @@ workOneProbeBytes hr hf = (3 * hr + 3 * hf + 2 + maxSpillPages) * probeBytes
 -- explicit-edit bound below is counted from.
 maxEditWrites ∷ Int
 maxEditWrites = maximum [worstEditWrites, worstNarrowWrites, worstPlaceWrites]
+
+-- | The boundary changes one leaf holds: a length byte for the key and the value, the key's 9 bytes and a 4-byte change. They
+-- live in one leaf, so that the edit that makes them writes one more page and no path.
+maxPendingEntries ∷ Int
+maxPendingEntries = pagePayloadBytes `div` (2 + 9 + 4)
+
+-- | Maintenance folds changes into the boundary order while more than this many are held, so that the changes of one more explicit
+-- edit fit: a write changes at most 14 boundaries, the upper end a run had and has and the six of each name it wrote and writes.
+pendingSoftCap ∷ Int
+pendingSoftCap = maxPendingEntries - 14 * maxEditWrites
+
+-- | The most changes one maintenance transaction folds: each is an update of the boundary order's own path, and a transaction that
+-- cannot hold them is planned again with half.
+foldUnitEntries ∷ Int
+foldUnitEntries = 64
 
 -- | The most records one explicit edit reads: 'worstNarrowReads' (198), which also bounds a removal and a replacement
 -- ('worstPlaceReads', 196).
@@ -702,6 +729,10 @@ data Roots = Roots
   , rTodo ∷ !(Maybe PageNo)
   , rFree ∷ !(Maybe PageNo)
   , rRetire ∷ !(Maybe PageNo)
+  , rOrder ∷ !(Maybe PageNo)
+  , rPending ∷ !(Maybe PageNo)
+  , rWork ∷ !(Maybe PageNo)
+  , rPrivate ∷ !Private
   , rHeader ∷ !Header
   , rHw ∷ !Word64
   , rFreePages ∷ !Word64
@@ -715,6 +746,20 @@ data Roots = Roots
   }
   deriving stock (Eq, Show)
 
+-- | What 'TreeWork' is for. There is one at a time: a build begins only when the last one's records are gone.
+data Private
+  = -- | The tree is empty.
+    NoBuild
+  | -- | A closure is prepared: the header it is pinned to with the candidate's record roots, and, once its records are complete, what
+    -- the candidate has taken of them. Only the committed roots are read; a publication that changes a record tree ends the build.
+    Building !Pins !(Maybe ClosureTaken)
+  | -- | The build ended without a switch. Maintenance frees the pages it made and deletes its records.
+    Discarded
+  | -- | The candidate is committed: the last version that reached the pages it replaced. Maintenance frees them once no reader is at
+    -- that version or an earlier one, and deletes the records.
+    Switched {-# UNPACK #-} !Word64
+  deriving stock (Eq, Show)
+
 -- | The root page of a tree.
 rootOf ∷ Roots → TreeId → Maybe PageNo
 rootOf r TreeRuns = rRuns r
@@ -722,14 +767,24 @@ rootOf r TreeLinks = rLinks r
 rootOf r TreeTodo = rTodo r
 rootOf r TreeFree = rFree r
 rootOf r TreeRetire = rRetire r
+rootOf r TreeOrder = rOrder r
+rootOf r TreePending = rPending r
+rootOf r TreeWork = rWork r
+
+-- | The roots of the record trees, replaced by those a plan staged.
+withRecordRoots ∷ [(TreeId, Maybe PageNo)] → Roots → Roots
+withRecordRoots staged r =
+  r {rRuns = at TreeRuns, rLinks = at TreeLinks, rTodo = at TreeTodo, rOrder = at TreeOrder, rPending = at TreePending}
+  where
+    at t = maybe (rootOf r t) id (lookup t staged)
 
 -- | What a window must hold for a root set: the checksum each root page carries, by page number.
 rootTrust ∷ Roots → [(PageNo, Word32)]
-rootTrust r = [(p, c) | (t, c) ← rRootCrcs r, Just p ← [rootOf r t]]
+rootTrust r = [(p, c) | (t, c) ← rRootCrcs r, Just p ← [rootOf r t]] ++ (case rPrivate r of Building next _ → pinTrust next; _ → [])
 
 -- | The same for the record roots a reader pins.
 pinTrust ∷ Pins → [(PageNo, Word32)]
-pinTrust p = [(pg, c) | (t, c) ← pinCrcs p, Just pg ← [case t of TreeRuns → pinRuns p; TreeLinks → pinLinks p; TreeTodo → pinTodo p; _ → Nothing]]
+pinTrust p = [(page, crc) | t ← recordTrees, RootRef page crc ← [pinRef t p]]
 
 -- | The roots of a fresh arena incarnation: no page, no record, revisions zero.
 emptyRoots ∷ ArenaId → Roots
@@ -741,6 +796,10 @@ emptyRoots arena =
     , rTodo = Nothing
     , rFree = Nothing
     , rRetire = Nothing
+    , rOrder = Nothing
+    , rPending = Nothing
+    , rWork = Nothing
+    , rPrivate = NoBuild
     , rHeader = Header (Authority arena (Revision 0) (Revision 0) (Revision 0)) 0 0 0 False False 0
     , rHw = 0
     , rFreePages = 0
@@ -750,16 +809,68 @@ emptyRoots arena =
     , rRootCrcs = []
     }
 
+-- | One tree's root as a reader pins it: no root, or its page and, when the root record published one, the
+-- checksum that page must carry. Unpacked, so a pin record holds every record tree's root in its accounted bytes.
+data RootRef
+  = NoRoot
+  | RootUnchecked {-# UNPACK #-} !PageNo
+  | RootRef {-# UNPACK #-} !PageNo {-# UNPACK #-} !Word32
+  deriving stock (Eq, Show)
+
 -- | The record trees' roots a reader pins, with the version they belong to.
 data Pins = Pins
-  { pinVersion ∷ !Word64
-  , pinRuns ∷ !(Maybe PageNo)
-  , pinLinks ∷ !(Maybe PageNo)
-  , pinTodo ∷ !(Maybe PageNo)
-  , pinCrcs ∷ [(TreeId, Word32)]
-  , pinHw ∷ !Word64
+  { pinVersion ∷ {-# UNPACK #-} !Word64
+  , pinRunsRef ∷ !RootRef
+  , pinLinksRef ∷ !RootRef
+  , pinTodoRef ∷ !RootRef
+  , pinOrderRef ∷ !RootRef
+  , pinPendingRef ∷ !RootRef
+  , pinHw ∷ {-# UNPACK #-} !Word64
   -- ^ The used page space of the pinned version: no pinned tree reaches a page at or past it.
   , pinHeader ∷ !Header
   -- ^ The discovery header of the pinned version: what its records are checked against when a reader reads them.
   }
   deriving stock (Eq, Show)
+
+-- | What a reader of the committed roots pins.
+pinsFrom ∷ Roots → Pins
+pinsFrom r = Pins (rVersion r) (ref TreeRuns) (ref TreeLinks) (ref TreeTodo) (ref TreeOrder) (ref TreePending) (rHw r) (rHeader r)
+  where
+    ref t = case rootOf r t of
+      Nothing → NoRoot
+      Just page → maybe (RootUnchecked page) (RootRef page) (lookup t (rRootCrcs r))
+
+-- | Committed roots whose record roots are the pinned ones, with their checksums.
+rootsFromPins ∷ Pins → Roots → Roots
+rootsFromPins p r =
+  (withRecordRoots [(t, pinRootOf t p) | t ← recordTrees] r)
+    { rRootCrcs = [(t, c) | (t, c) ← rRootCrcs r, t `notElem` recordTrees] ++ [(t, c) | t ← recordTrees, RootRef _ c ← [pinRef t p]]
+    }
+
+-- | Pins whose record roots are those a step staged: a page the step wrote is found with its checksum, and any other is as it was.
+pinsWith ∷ (PageNo → Maybe RootRef) → [(TreeId, Maybe PageNo)] → Pins → Pins
+pinsWith written staged p =
+  p {pinRunsRef = at TreeRuns, pinLinksRef = at TreeLinks, pinTodoRef = at TreeTodo, pinOrderRef = at TreeOrder, pinPendingRef = at TreePending}
+  where
+    at t = case lookup t staged of
+      Just (Just page) → fromMaybe (pinRef t p) (written page)
+      _ → NoRoot
+
+-- | A tree's pinned root: none for a bookkeeping tree, which no reader reads.
+pinRef ∷ TreeId → Pins → RootRef
+pinRef t = case t of
+  TreeRuns → pinRunsRef
+  TreeLinks → pinLinksRef
+  TreeTodo → pinTodoRef
+  TreeOrder → pinOrderRef
+  TreePending → pinPendingRef
+  TreeFree → const NoRoot
+  TreeRetire → const NoRoot
+  TreeWork → const NoRoot
+
+-- | The root page a reader pins for a tree.
+pinRootOf ∷ TreeId → Pins → Maybe PageNo
+pinRootOf t p = case pinRef t p of
+  NoRoot → Nothing
+  RootUnchecked page → Just page
+  RootRef page _ → Just page

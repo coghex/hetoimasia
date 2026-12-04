@@ -287,6 +287,9 @@ refused refusal d = case refusal of
     WindowBytesExceeded _ → shrink why
     ProbesExceeded _ → shrink why
     LooseExceeded _ → shrink why
+    UpkeepExceeded _ → shrink why
+    MaintenanceDue → (d, NeedMaintenance)
+    BuildActive → refuse
     DiskFull {} → refuse
     TxnPagesExceeded _ → refuse
     TxnRamExceeded _ → refuse
@@ -300,6 +303,9 @@ refused refusal d = case refusal of
     shrink why
       | windowWork (dvWindow d) <= 1 = case why of
           LooseExceeded _ → (d, NeedMaintenance)
+          UpkeepExceeded _ → (d, NeedMaintenance)
+          MaintenanceDue → (d, NeedMaintenance)
+          BuildActive → (d, Stuck (UnitDidNotFit why))
           WindowExceeded _ → (d, Stuck (UnitDidNotFit why))
           WindowBytesExceeded _ → (d, Stuck (UnitDidNotFit why))
           ProbesExceeded _ → (d, Stuck (UnitDidNotFit why))

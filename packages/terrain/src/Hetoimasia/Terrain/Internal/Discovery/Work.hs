@@ -1,7 +1,7 @@
 -- | The private records of one closure preparation, and the provider that serves them.
 --
 -- Everything a preparation needs to continue is in these records, under ordered keys: where it is
--- ('Progress'), the boundaries it has found, the boxes of its domain and their labels, its queue,
+-- ('ClosureProgress'), the boundaries it has found, the boxes of its domain and their labels, its queue,
 -- the tally of each class, the roots it dissolves and the terrain records it will publish. They
 -- belong to that preparation alone: no query, plan, operation or replay of the base reads them, and
 -- the base header's bytes leave them out. Only the finished candidate's records become part of a
@@ -12,7 +12,7 @@
 module Hetoimasia.Terrain.Internal.Discovery.Work
   ( WorkKey (..)
   , WorkRecord (..)
-  , Progress (..)
+  , ClosureProgress (..)
   , Phase (..)
   , Open (..)
   , Piece (..)
@@ -61,7 +61,7 @@ data WorkKey
   deriving stock (Eq, Ord, Show)
 
 data WorkRecord
-  = WorkState !Progress
+  = WorkState !ClosureProgress
   | -- | A dissolved root: the key is the whole of it.
     WorkMark
   | -- | A domain box and, once labelled, the lowest box of its class.
@@ -132,7 +132,7 @@ data Phase
   deriving stock (Eq, Show)
 
 -- | The control record of a preparation.
-data Progress = Progress
+data ClosureProgress = ClosureProgress
   { progressBase ∷ !Authority
   -- ^ The authority the preparation is pinned to.
   , progressEntries ∷ ![CellReplacement]

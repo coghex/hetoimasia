@@ -407,9 +407,9 @@ certificateSpecs = describe "the local detour test" $ do
   it "suspends on a record the provider has not supplied and never reads it as air or solid" $ do
     let w = rooms [3]
         door = entry w (5, 3, 2) stoneFull
-        provider = (retainedProvider fresh) {fetchFloorRun = \c z → Unavailable (KeyRun c z)}
+        provider = (retainedProvider fresh) {fetchFloorRun = \c z → Unavailable (LookupFloor c z)}
     case stageReplacement (worldEnv w) (retainedHeader fresh) provider (allowance (worldEnv w)) [door] of
-      Right (PlaceSuspended (KeyRun _ _)) → pure ()
+      Right (PlaceSuspended (LookupFloor _ _)) → pure ()
       other → expectationFailure (show other)
     -- a malformed or stale request is decided without any record
     case stageReplacement (worldEnv w) (retainedHeader fresh) provider (allowance (worldEnv w)) [] of
@@ -1025,10 +1025,10 @@ integritySpecs = describe "obligations and the facts a replacement reads" $ do
       other → expectationFailure (show other)
     -- the second chain is withheld after 89 answered link reads
     let withheld = KeyLink (RunNode (columnAt' 6 3) 1024)
-        provider = (retainedProvider ret) {fetchRecord = \k → if k == withheld then Unavailable k else fetchRecord (retainedProvider ret) k}
+        provider = (retainedProvider ret) {fetchRecord = \k → if k == withheld then Unavailable (LookupRecord k) else fetchRecord (retainedProvider ret) k}
     case run provider of
       (Right (PlaceSuspended key), trace) → do
-        key `shouldBe` withheld
+        key `shouldBe` LookupRecord withheld
         facts trace `shouldSatisfy` (<= worstPlaceReads)
         -- the same trace with the run records the floor answers derive would be over the ceiling
         facts trace + length (readFloors trace) `shouldSatisfy` (> worstPlaceReads)
@@ -1066,7 +1066,7 @@ integritySpecs = describe "obligations and the facts a replacement reads" $ do
             )
         tight = rigEnv (newRig smallest (worldScene w))
         -- the floor beyond the upper neighbour is not one the removal may need: the provider has not supplied it
-        withheld = (retainedProvider ret) {fetchFloorRun = \c z → if c == col && z == 4 then Unavailable (KeyRun c z) else fetchFloorRun (retainedProvider ret) c z}
+        withheld = (retainedProvider ret) {fetchFloorRun = \c z → if c == col && z == 4 then Unavailable (LookupFloor c z) else fetchFloorRun (retainedProvider ret) c z}
     case stageRemovalTraced tight (retainedHeader ret) withheld (allowanceOf smallest) (mustTile 3 3 2) of
       (Right (Staged c), _) → do
         reportReads (candidateReport c) `shouldSatisfy` (<= worstNarrowReads)

@@ -44,8 +44,7 @@ module Hetoimasia.Terrain.Internal.Discovery.Closure
   , ClosureMissing (..)
   , ClosureUnfinished (..)
   , closureOpen
-  , ClosureTaken
-  , takenAfter
+  , ClosureTaken (..)
   , closureOutput
   , closureCandidate
   , beginClosure
@@ -105,7 +104,7 @@ data ClosureStep
 
 -- | The record a suspended step waits for.
 data ClosureMissing
-  = MissingTerrain !RecordKey
+  = MissingTerrain !Lookup
   | MissingPrivate !WorkKey
   deriving stock (Eq, Show)
 
@@ -122,7 +121,7 @@ data ClosureUnfinished
   deriving stock (Eq, Show)
 
 -- | The control record of a finished preparation pinned to a header.
-completed ∷ Header → WorkProvider → Either ClosureUnfinished Progress
+completed ∷ Header → WorkProvider → Either ClosureUnfinished ClosureProgress
 completed hdr work = do
   progress ← case workRecord work WorkProgress of
     WorkFound (WorkState p) | progressPhase p == Complete → Right p
@@ -140,10 +139,10 @@ closureOpen hdr work = do
   pure (next, ClosureTaken (progressStamp progress) Nothing 0 0)
 
 -- | A hash of a finished preparation's control record.
-progressStamp ∷ Progress → Word64
+progressStamp ∷ ClosureProgress → Word64
 progressStamp = hashed . show
 
-nextHeader ∷ Header → Progress → Either ClosureUnfinished Header
+nextHeader ∷ Header → ClosureProgress → Either ClosureUnfinished Header
 nextHeader hdr progress = do
   let base = progressBase progress
       advance revision = either (const (Left ClosureStale)) Right (bump revision)
@@ -261,7 +260,7 @@ beginClosureTraced env hdr prov allow entries = case stageReplacementTraced env 
       -- no revision a finished closure surely advances may wrap; knowledge is checked once it is
       -- known to advance
       mapM_ (bumped . ($ base)) [authContent, authStore]
-      let empty = Progress base (sortOn replaceTile resolved) (Seed 0 0 0) 0 0 0 0 0 0 0 0 0 False
+      let empty = ClosureProgress base (sortOn replaceTile resolved) (Seed 0 0 0) 0 0 0 0 0 0 0 0 0 False
           size = workBytes WorkProgress (WorkState empty)
           record = WorkState empty {progressBytes = size}
           retained = headerBytes + hBytes hdr + size
@@ -330,7 +329,7 @@ stageClosure env hdr prov allow entries = beginClosure env hdr prov allow entrie
       ClosureSuspended (MissingTerrain k) _ → Right (PlaceSuspended k)
       _ → Left (Corrupt BadAccounting)
 
-readProgress ∷ M Progress
+readProgress ∷ M ClosureProgress
 readProgress = privateGet WorkProgress >>= \case
   Just (WorkState p) → pure p
   _ → corrupt BadAccounting
@@ -356,9 +355,9 @@ unit env hdr = do
 -- ---------------------------------------------------------------------------
 -- The unit monad: 'M' with the control record
 
-newtype U a = U (Progress → M (a, Progress))
+newtype U a = U (ClosureProgress → M (a, ClosureProgress))
 
-runU ∷ U a → Progress → M (a, Progress)
+runU ∷ U a → ClosureProgress → M (a, ClosureProgress)
 runU (U f) = f
 
 instance Functor U where
@@ -374,10 +373,10 @@ instance Monad U where
 lift ∷ M a → U a
 lift m = U (\p → fmap (,p) m)
 
-progressNow ∷ U Progress
+progressNow ∷ U ClosureProgress
 progressNow = U (\p → pure (p, p))
 
-modify ∷ (Progress → Progress) → U ()
+modify ∷ (ClosureProgress → ClosureProgress) → U ()
 modify f = U (\p → pure ((), f p))
 
 -- | Write or delete a private record, keeping the count of private bytes.

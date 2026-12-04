@@ -59,7 +59,7 @@ buildPage arena source no kind tree level count payload =
       header =
         BS.concat
           [ BC.pack "HTRP"
-          , le16' 3
+          , le16' 4
           , BS.pack [kind, tree]
           , le64' arena
           , le64' source
@@ -99,6 +99,15 @@ decode = decodePage ident0 total (PageNo 0)
 runPage ∷ ByteString
 runPage = buildPage 1 7 0 1 0 0 1 (leafPayload [(BS.concat [bias 3, bias (-4), bias 5], airV 9)])
 
+-- | One more record names each boundary: a code of the boundary's kind and axis (0 to 2 for what a record holds, 3 to 5 for what it
+-- names), the coordinate, and the change of the count.
+boundChanges ∷ [(Word8, Integer)] → [(ByteString, ByteString)]
+boundChanges bs = sort [(BS.cons code (bias v), le32' 1) | (code, v) ← bs]
+
+-- | The boundaries of the run of 'runPage': both ends of its column and of its levels.
+runBounds ∷ [(Word8, Integer)]
+runBounds = [(0, 3), (0, 4), (1, -4), (1, -3), (2, 5), (2, 9)]
+
 spec ∷ Spec
 spec = describe "the private page codec against independent bytes" $ do
   describe "CRC32C" $ do
@@ -123,7 +132,7 @@ spec = describe "the private page codec against independent bytes" $ do
       BS.length runPage `shouldBe` 4096
       -- header fields at their documented offsets
       BS.take 4 runPage `shouldBe` BC.pack "HTRP"
-      getLe16' runPage 4 `shouldBe` 3
+      getLe16' runPage 4 `shouldBe` 4
       (BS.index runPage 6, BS.index runPage 7, BS.index runPage 32) `shouldBe` (1, 0, 0)
       (getLe64' runPage 8, getLe64' runPage 16, getLe64' runPage 24) `shouldBe` (1, 7, 0)
       (getLe16' runPage 34, getLe16' runPage 36) `shouldBe` (1, 40 + 2 + 24 + 9)
@@ -132,7 +141,7 @@ spec = describe "the private page codec against independent bytes" $ do
       let h0 = newH smallSpec ident0
           d = deltaFor (hStore h0) True False 1 [(runKey 3 (-4) 5, Just (runRec 9))]
       Right (Planned plan) ← pure (fillPlan h0 d Ordinary)
-      plPages plan `shouldBe` [(PageNo 0, runPage)]
+      plPages plan `shouldBe` [(PageNo 0, runPage), (PageNo 1, buildPage 1 7 1 1 6 0 6 (leafPayload (boundChanges runBounds)))]
       decode runPage `shouldBe` Right (Page TreeRuns 0 (PageNo 0) (Leaf [(BS.concat [bias 3, bias (-4), bias 5], airV 9)]))
     it "writes every record kind in the documented key and value bytes and keeps them apart by tree" $ do
       let h0 = newH smallSpec ident0
@@ -153,6 +162,7 @@ spec = describe "the private page codec against independent bytes" $ do
             [ (PageNo 0, runPage)
             , (PageNo 1, buildPage 1 7 1 1 1 0 2 linkLeaf)
             , (PageNo 2, buildPage 1 7 2 1 2 0 1 todoLeaf)
+            , (PageNo 3, buildPage 1 7 3 1 6 0 16 (leafPayload (boundChanges (runBounds <> [(3, -7), (3, -6), (5, 10), (5, 11), (3, 3), (3, 4), (4, -4), (4, -3), (5, 5), (5, 6)]))))
             ]
       plPages plan `shouldBe` expected
       BS.length srcBytes `shouldBe` 52
@@ -205,8 +215,8 @@ spec = describe "the private page codec against independent bytes" $ do
       let check ∷ String → ByteString → PageError → Expectation
           check name bs e = (name, decode (reseal bs)) `shouldBe` (name, Left e)
       check "magic" (mutate 0 (+ 1) runPage) BadMagic
-      -- version 3 replaces version 2 for every page: the old version and an unknown one are refused, with no reader of either
-      forM_ [0, 1, 2, 4, 65535] $ \v → check ("version " <> show v) (setBytes 4 (le16' v) runPage) (UnsupportedVersion v)
+      -- version 4 replaces version 3 for every page: the old version and an unknown one are refused, with no reader of either
+      forM_ [0, 1, 2, 3, 5, 65535] $ \v → check ("version " <> show v) (setBytes 4 (le16' v) runPage) (UnsupportedVersion v)
       check "kind" (mutate 6 (const 9) runPage) (UnsupportedKind 9)
       check "kind zero" (mutate 6 (const 0) runPage) (UnsupportedKind 0)
       check "tree" (mutate 7 (const 9) runPage) (UnsupportedTree 9)
@@ -258,7 +268,8 @@ spec = describe "the private page codec against independent bytes" $ do
       -- todo
       let tile = BS.concat [bias 1, bias 2, bias 3]
       either (const False) (const True) (dec (leaf 2 [(be64' 1, BS.snoc tile 1)])) `shouldBe` True
-      dec (leaf 2 [(be64' 1, BS.snoc tile 0)]) `shouldBe` Left MalformedValue
+      -- a closure finishes an obligation with 0 checks; whether a history may hold one is its header's rule
+      either (const False) (const True) (dec (leaf 2 [(be64' 1, BS.snoc tile 0)])) `shouldBe` True
       dec (leaf 2 [(be64' 1, BS.snoc tile 7)]) `shouldBe` Left MalformedValue
       dec (leaf 2 [(be64' 1, tile)]) `shouldBe` Left MalformedValue
       -- free extents: a positive length inside the page space, coalesced
@@ -527,7 +538,7 @@ spec = describe "the private page codec against independent bytes" $ do
         Left (Bad KeyOrder (PageNo 2)) → pure ()
         other → expectationFailure ("a malformed sibling was merged: " <> either show (const "a plan was produced") other)
   describe "what a closure writes" $ do
-    it "has no encoding: an area, a name a closure gave and a finished obligation never read back" $ do
+    it "reads back as it was written: an area, a name a closure gave and a finished obligation" $ do
       let col = columnAt 3 (-4)
           rebuilt = RebuiltNode (Revision 1) (TileCoord (axis 0) (axis 0) (axis 0)) True
           axis = either (error . show) id . axisFromInteger
@@ -541,7 +552,7 @@ spec = describe "the private page codec against independent bytes" $ do
             , (runKey 0 0 1, runRecord 2 (RunValue BodyAir (Just rebuilt)))
             , (KeyTodo 0, todoRec 0 0 0 0)
             ]
-      filter storable closure `shouldBe` []
+      filter (not . storable) closure `shouldBe` []
   describe "a present record never encodes to an empty value (an absent read fact IS the empty packed value)" $ do
     -- A window holds a read fact packed: the encoded key and value, and an ABSENT answer (no such record, no such run) as the EMPTY
     -- value. That is only sound while no present record encodes to nothing, so this is pinned over every Record constructor at its
@@ -614,7 +625,7 @@ spec = describe "the private page codec against independent bytes" $ do
       let h0 = newH smallSpec ident0
           d = deltaFor (hStore h0) True False 1 [(runKey 3 (-4) 5, Just (RecMaskRun 9 (mask 5)))]
       Right (Planned plan) ← pure (fillPlan h0 d Ordinary)
-      plPages plan `shouldBe` [(PageNo 0, buildPage 1 7 0 1 0 0 1 (leafPayload [(BS.concat [bias 3, bias (-4), bias 5], maskV 9 5)]))]
+      take 1 (plPages plan) `shouldBe` [(PageNo 0, buildPage 1 7 0 1 0 0 1 (leafPayload [(BS.concat [bias 3, bias (-4), bias 5], maskV 9 5)]))]
   describe "revision and version arithmetic" $ do
     it "refuses a revision or version that would wrap, and a delta that names another authority" $ do
       let cfg = either (error . show) id (mkStoreConfig smallSpec)
@@ -652,7 +663,7 @@ spec = describe "the private page codec against independent bytes" $ do
       is' (Stale (StaleWindow 3 0)) (planDelta cfg ident0 roots0 (uncheckedWindow ident0 3) Ordinary (Delta (hAuthority hdr0) hdr0 True False 1 w))
       _ ← pure (Map.empty ∷ Map.Map Int Int)
       pure ()
-  describe "exact runs and the voids a replacement names (version 3)" $ do
+  describe "exact runs and the voids a replacement names" $ do
     let col = columnAt 3 (-4)
         material n = either (error . show) id (mkMaterialId n)
         pal = either (error . show) snd (internMaterial (material "slab") . snd =<< internMaterial (material "stone") emptyPalette)

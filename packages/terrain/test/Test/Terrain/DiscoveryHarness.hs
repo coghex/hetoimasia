@@ -258,12 +258,12 @@ noDelay = Delay Set.empty Set.empty
 delayedProvider ∷ Delay → Provider → Provider
 delayedProvider d p =
   p
-    { fetchRecord = \k → if Set.member k (delayKeys d) then Unavailable k else fetchRecord p k
+    { fetchRecord = \k → if Set.member k (delayKeys d) then Unavailable (LookupRecord k) else fetchRecord p k
     , fetchFloorRun = \c z →
         if Set.member c (delayColumns d)
-          then Unavailable (KeyRun c z)
+          then Unavailable (LookupRecord (KeyRun c z))
           else case fetchFloorRun p c z of
-            Found (lo, _, _) | Set.member (KeyRun c lo) (delayKeys d) → Unavailable (KeyRun c lo)
+            Found (lo, _, _) | Set.member (KeyRun c lo) (delayKeys d) → Unavailable (LookupRecord (KeyRun c lo))
             other → other
     }
 
@@ -287,15 +287,15 @@ tick ref x = unsafePerformIO (modifyIORef' ref (+ 1) >> pure x)
 -- every other request 'Unavailable', naming the key that would have to be
 -- loaded. A floor lookup that finds a run needs that run's key in the window; one
 -- that finds none needs the column's marker (see 'windowMarker').
-windowProvider ∷ [RecordKey] → Provider → Provider
+windowProvider ∷ [Lookup] → Provider → Provider
 windowProvider window p =
   p
-    { fetchRecord = \k → if k `elem` window then fetchRecord p k else Unavailable k
+    { fetchRecord = \k → if LookupRecord k `elem` window then fetchRecord p k else Unavailable (LookupRecord k)
     , fetchFloorRun = \c z → case fetchFloorRun p c z of
-        Found run@(lo, _, _) | KeyRun c lo `elem` window → Found run
-        Found (lo, _, _) → Unavailable (KeyRun c lo)
-        Absent | windowMarker c `elem` window → Absent
-        Absent → Unavailable (windowMarker c)
+        Found run@(lo, _, _) | LookupRecord (KeyRun c lo) `elem` window → Found run
+        Found (lo, _, _) → Unavailable (LookupRecord (KeyRun c lo))
+        Absent | LookupRecord (windowMarker c) `elem` window → Absent
+        Absent → Unavailable (LookupRecord (windowMarker c))
         other → other
     }
 
@@ -346,7 +346,7 @@ rigProvider rig = delayedProvider (rigDelay rig) (retainedProvider (rigRetained 
 data EditKind
   = EditApplied Report
   | EditNoOp
-  | EditSuspendedOn RecordKey
+  | EditSuspendedOn Lookup
   | EditRefused Refusal
   deriving stock (Eq, Show)
 
@@ -380,7 +380,7 @@ editRigP provider allow cell rig =
 data Batch
   = BatchIdle
   | BatchProgress Report Halt
-  | BatchStalled RecordKey
+  | BatchStalled Lookup
   | BatchRefused Refusal
   deriving stock (Eq, Show)
 

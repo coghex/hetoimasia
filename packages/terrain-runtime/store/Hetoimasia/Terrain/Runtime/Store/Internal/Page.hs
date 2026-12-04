@@ -75,6 +75,7 @@ import Hetoimasia.Terrain.Residency (ArenaId (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Crc32c (crc32c)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format
 import Hetoimasia.Terrain.Runtime.Store.Internal.Records
+import Hetoimasia.Terrain.Runtime.Store.Internal.WorkRecords (decodeWorkKey, privatePageOf, validWorkEntry)
 
 -- | A child of an internal page: its page number and the checksum its page carries.
 data Child = Child
@@ -349,6 +350,9 @@ validateSeparator ∷ TreeId → ByteString → Either PageError ()
 validateSeparator tree k = case tree of
   TreeFree → ok (BS.length k == 8)
   TreeRetire → ok (BS.length k == retireKeyBytes && (BS.index k 0 == retireEntryTag || BS.index k 0 == retirePageTag))
+  TreePending → ok (decodeBound k /= Nothing)
+  TreeOrder | not (isAreaKey k) → ok (decodeBound k /= Nothing || decodeAreaClass k /= Nothing || BS.length k == 52)
+  TreeWork → ok (decodeWorkKey k /= Nothing || privatePageOf k /= Nothing)
   _ → ok (decodeKey tree k /= Nothing)
   where
     ok b = if b then Right () else Left MalformedKey
@@ -359,7 +363,7 @@ validateBody ∷ Palette → TreeId → Word64 → Page → Either PageError ()
 validateBody palette tree total (Page _ _ _ body) = case body of
   Leaf es → do
     increasing (map fst es)
-    mapM_ (uncurry (validateEntry palette tree total)) es
+    mapM_ (uncurry entry) es
     adjacent tree es
   Inner es → do
     increasing (map fst es)
@@ -367,6 +371,10 @@ validateBody palette tree total (Page _ _ _ body) = case body of
     mapM_ (validateSeparator tree . fst) es
   List _ ps → if and (zipWith (<) ps (drop 1 ps)) then Right () else Left KeyOrder
   where
+    entry k v
+      | tree /= TreeWork = validateEntry palette tree total k v
+      | validWorkEntry palette k v = Right ()
+      | otherwise = Left MalformedValue
     increasing ks = if and (zipWith (<) ks (drop 1 ks)) then Right () else Left KeyOrder
     adjacent TreeRuns es = pairs runOk es
     adjacent TreeFree es = pairs freeOk es

@@ -804,7 +804,7 @@ spec = describe "DiscoveryClosure" $ do
           withheld =
             provider
               { fetchFloorRun = \column z →
-                  if column == mustColumn 15 3 then Unavailable (KeyRun column z) else fetchFloorRun provider column z
+                  if column == mustColumn 15 3 then Unavailable (LookupFloor column z) else fetchFloorRun provider column z
               }
       begun ← case beginClosure env (retainedHeader dug) provider (full w) (entriesFor w dug cells) of
         Right (ClosureBegun writes) → pure (applyWork writes emptyBacking)
@@ -830,14 +830,15 @@ spec = describe "DiscoveryClosure" $ do
           provider = retainedProvider ret
           held = KeyRun (mustColumn 7 3) 2
           withheld = provider {fetchNext = \cursor → case fetchNext provider cursor of
-                                  Found (key, _) | key == held → Unavailable key
+                                  Found (key, _) | key == held → Unavailable (LookupNext cursor)
                                   other → other}
           env = worldEnv w
           header = retainedHeader ret
           go supplied backing = case stepClosure env header (if supplied then provider else withheld) (backingProvider backing) (full w) of
             Right (ClosureSuspended (MissingTerrain key) writes)
               | not supplied → do
-                  key `shouldBe` held
+                  -- the lookup that answers the run withheld, not the run itself
+                  key `shouldSatisfy` (\case LookupNext _ → True; _ → False)
                   go True (applyWork writes backing)
             Right (ClosureAdvanced writes) → go supplied (applyWork writes backing)
             Right ClosureFinished → do
@@ -1158,7 +1159,7 @@ spec = describe "DiscoveryClosure" $ do
       let w = tunnel
           key = componentAt w (3, 2, 2)
           none ∷ Fetch a
-          none = Unavailable (KeyTodo 0)
+          none = Unavailable (LookupNext Nothing)
           provider = (retainedProvider fresh) {fetchArea = const none, fetchNext = const none, fetchBound = \_ _ _ _ → none}
       observedValue (queryComponentParts (worldEnv w) provider key) `shouldBe` Right [SrcNode key]
 

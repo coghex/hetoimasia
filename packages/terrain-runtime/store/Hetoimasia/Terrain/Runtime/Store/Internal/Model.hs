@@ -79,6 +79,12 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Model
   , planNarrowingWith
   , Placed (..)
   , planReplacement
+  , planClosure
+  , planClosureWith
+  , BuildStep (..)
+  , planBuildStep
+  , planBuildStepWith
+  , planAbandon
   , planReplacementWith
   , planDiscovery
   , planDiscoveryWith
@@ -179,8 +185,13 @@ import Hetoimasia.Terrain.Discovery
   ( Allowance (..)
   , Authority
   , Candidate
+  , ClosureMissing (..)
+  , ClosureOutcome (..)
+  , ClosureStep (..)
+  , ClosureUnfinished (..)
   , Env
   , Header (..)
+  , Lookup (..)
   , NarrowOutcome (NarrowRefused, NarrowStaged, NarrowSuspended)
   , Provider
   , ReadSet (..)
@@ -191,12 +202,17 @@ import Hetoimasia.Terrain.Discovery
   , Report (..)
   , StageOutcome (NoChange, EditSuspended)
   , Step (..)
+  , WorkWrite
   , allowanceOf
+  , beginClosureTraced
   , candidateReport
+  , closureOpen
+  , closureOutput
   , envLimits
   , stageNarrowingTraced
   , stageRemovalTraced
   , stageReplacementTraced
+  , stepClosureTraced
   , stepDiscoveryTraced
   , worstEdgeReads
   , worstEdgeWrites
@@ -207,6 +223,7 @@ import Hetoimasia.Terrain.Runtime.Store.Internal.Format
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan
 import Hetoimasia.Terrain.Runtime.Store.Internal.State
 import Hetoimasia.Terrain.Runtime.Store.Internal.Tree
+import Hetoimasia.Terrain.Runtime.Store.Internal.WorkRecords (encodeWork)
 
 -- ---------------------------------------------------------------------------
 -- The store
@@ -427,7 +444,7 @@ planWriteProbeFor s = planWriteProbe standardBounds (sCfg s) (sIdent s) (sRoots 
 
 -- | 'planMaintenance' under given bounds.
 planMaintenanceWith ∷ Bounds → Store → Window → Planned
-planMaintenanceWith bounds s = planReclaimPinned bounds (sCfg s) (sIdent s) (sRoots s) (pinnedRoots s)
+planMaintenanceWith bounds s = planMaintenancePinned bounds (sCfg s) (sIdent s) (sRoots s) (pinnedRoots s)
 
 -- | Why a window cannot be used for a store or a pinned version.
 data WindowRefusal
@@ -467,7 +484,7 @@ data MissingRefusal = MissingWindow !WindowRefusal
   deriving stock (Eq, Show)
 
 -- | Why a record is unavailable: the page to fetch, or an integrity failure.
-missingAt ∷ Store → Window → RecordKey → Either MissingRefusal (Either IntegrityWhy (Maybe PageNo))
+missingAt ∷ Store → Window → Lookup → Either MissingRefusal (Either IntegrityWhy (Maybe PageNo))
 missingAt s win key =
   maybe (Right (missingPage (below s win) (rHeader (sRoots s)) (committedRoot s) key)) (Left . MissingWindow) (windowRefusal (sIdent s) (rVersion (sRoots s)) win)
 
@@ -551,6 +568,130 @@ planReplacementWith bounds env s win0 entries = case withWindow s win0 (const No
           (Right (Discovery.PlaceStaged cand), rs) → PlacedBy (settleReads bounds fp win rs (planEditWith bounds s win cand))
   refused → PlacedBy refused
 
+-- | Plan the replacement of one or two observed cells, a cut that may seal included. Every answer is 'planReplacement''s, except that
+-- a request it answers with 'PlacedMaySeal' begins a build: the plan writes the first private records of its closure.
+planClosure ∷ Env → Store → Window → [CellReplacement] → Placed
+planClosure = planClosureWith standardBounds
+
+-- | 'planClosure' under given bounds.
+planClosureWith ∷ Bounds → Env → Store → Window → [CellReplacement] → Placed
+planClosureWith bounds env s win0 entries = case planReplacementWith bounds env s win0 entries of
+  PlacedMaySeal → PlacedBy $ case rPrivate roots of
+    Building _ _ → Refused (Capacity BuildActive)
+    NoBuild → case candidateHeld win (rPending roots) pendingSoftCap of
+      Left stop' → waiting bounds fp win noReads (stopWhy stop')
+      Right held | held > pendingSoftCap → Refused (Capacity MaintenanceDue)
+      Right _ → case beginClosureTraced env (rHeader roots) prov (readCapped bounds (editAllowance env)) entries of
+        (Right (ClosureBegun ws), rs) → settleReads bounds fp win rs (prepare bounds s win (Preparation CandidateKept (workEntries s ws) Nothing []))
+        (Left refusal, _) → Refused (refusalOf refusal)
+        -- 'planReplacement' said the same records can seal
+        (Right (ClosureDecided _), _) → Refused (Integrity CorruptCounters)
+    _ → Refused (Capacity MaintenanceDue)
+  decided → decided
+  where
+    roots = sRoots s
+    (fp, win, prov) = readPhase s win0
+
+-- | What the next step of a build is.
+data BuildStep
+  = -- | No build is live: none began, or a publication that changed what it was pinned to ended it. Nothing was planned.
+    BuildEnded
+  | -- | The plan of the next step: private records, records the candidate takes, or the switch to the complete candidate, whose
+    -- effects say the terrain changed.
+    BuildBy !Planned
+  deriving stock (Eq, Show)
+
+-- | Plan the next step of the live build from the committed roots and its private records alone.
+planBuildStep ∷ Env → Store → Window → BuildStep
+planBuildStep = planBuildStepWith standardBounds
+
+-- | 'planBuildStep' under given bounds.
+planBuildStepWith ∷ Bounds → Env → Store → Window → BuildStep
+planBuildStepWith bounds env s win0 = case rPrivate roots of
+  Building next taken → BuildBy (withWindow s win0 (const (maybe (work next) (takes next) taken)))
+  _ → BuildEnded
+  where
+    roots = sRoots s
+    (fp, win, _) = readPhase s win0
+    private = workFor (below s win) roots
+    units = min 64 (windowWorkAtLeast 1 win0)
+    contradiction = Refused (Integrity (RecordsContradict TreeWork))
+    -- the next private records, with the header the build is pinned to
+    work next =
+      let hdr = pinHeader next
+          prov = providerFacts (below s win) hdr (committedRoot s)
+          allow = (readCapped bounds (editAllowance env)) {allowWrites = max closureUnitWrites units}
+          written rs ws = smaller (settleReads bounds fp win rs (prepare bounds s win (Preparation CandidateKept (workEntries s ws) Nothing [])))
+       in case stepClosureTraced env hdr prov private allow of
+            (Left refusal, _) → Refused (refusalOf refusal)
+            (Right ClosureFinished, _) → either unfinished (takes next . snd) (closureOpen hdr private)
+            (Right (ClosureAdvanced ws), rs) → written rs ws
+            -- the units before it stand, so a full window writes them instead of waiting
+            (Right (ClosureSuspended missing ws), rs)
+              | windowFull bounds win, not (null ws) → written rs ws
+              | otherwise → waiting bounds fp win rs (whyOf missing)
+            (Right ClosureOutdated, _) → contradiction
+    whyOf = \case
+      MissingTerrain asked → missingAt' asked
+      MissingPrivate key → missingWork (below s win) roots key
+    missingAt' asked = missingPage (below s win) (rHeader roots) (committedRoot s) asked
+    -- the candidate's own trees take the next outputs, or fold the boundary changes they hold first
+    takes next taken = case candidateHeld win (pinRootOf TreePending next) pendingSoftCap of
+      Left stop' → waiting bounds fp win noReads (stopWhy stop')
+      Right held
+        | held > pendingSoftCap → smaller (prepare bounds s win (Preparation (CandidateFolds (min foldUnitEntries units)) [] (Just taken) []))
+        | otherwise → go [] units taken
+      where
+        go acc n t = case if n > 0 then closureOutput (pinHeader next) private t else Right Nothing of
+          Right (Just (write, t')) → go (write : acc) (n - 1) t'
+          Left (ClosureUnsupplied key)
+            | null acc || not (windowFull bounds win) → waiting bounds fp win noReads (missingWork (below s win) roots key)
+            | otherwise → taking acc t
+          Left _ → contradiction
+          Right Nothing
+            | null acc, Right (hdr, _) ← closureOpen (pinHeader next) private → planSwitch bounds (sIdent s) roots (pinnedRoots s) next hdr win0
+            | null acc → contradiction
+            | otherwise → taking acc t
+        taking acc t = smaller (prepare bounds s win (Preparation (CandidateTakes (reverse acc)) [] (Just t) []))
+    unfinished = \case
+      ClosureUnsupplied key → waiting bounds fp win noReads (missingWork (below s win) roots key)
+      _ → contradiction
+    -- a step past a bound is planned again with half the work, through a checkpoint that releases what the window held
+    smaller = \case
+      Refused why | shrinkable why, units > 1 → Checkpoint (Facts fp [FactChunk (units `div` 2)] noReadFacts)
+      other → other
+
+-- | Plan the end of the live build without its candidate. There is nothing to end when none is live.
+planAbandon ∷ Store → Window → Planned
+planAbandon s win = case rPrivate (sRoots s) of
+  Building _ _ → withWindow s win (const (planDiscard standardBounds (sIdent s) (sRoots s) (pinnedRoots s) win))
+  _ → NoWork
+
+-- | The fewest private writes a step may be allowed: a unit of the closure writes no more.
+closureUnitWrites ∷ Int
+closureUnitWrites = 32
+
+prepare ∷ Bounds → Store → Window → Preparation → Planned
+prepare bounds s win p = planPreparation bounds (sCfg s) (sIdent s) (sRoots s) (pinnedRoots s) Ordinary p win
+
+workEntries ∷ Store → [WorkWrite] → [(ByteString, Maybe ByteString)]
+workEntries s = concatMap (uncurry (encodeWork (siPalette (sIdent s))))
+
+noReads ∷ ReadSet
+noReads = ReadSet [] [] [] [] []
+
+stopWhy ∷ Stop → Either IntegrityWhy (Maybe PageNo)
+stopWhy stop' = whyMissing [Left stop']
+
+-- | A read that waits: for its page, when the window can take it, else through a checkpoint of what was read.
+waiting ∷ Bounds → Fingerprint → Window → ReadSet → Either IntegrityWhy (Maybe PageNo) → Planned
+waiting bounds fp win rs = \case
+  Right (Just p)
+    | windowFull bounds win → checkpointReads bounds fp win rs
+    | otherwise → Pending p
+  Right Nothing → Refused (Integrity CorruptCounters)
+  Left why → Refused (Integrity why)
+
 -- | The window as the read phase of a plan sees it (its read facts kept only for this very state), its fingerprint, and the
 -- provider over it: the facts first, then the pages.
 readPhase ∷ Store → Window → (Fingerprint, Window, Provider)
@@ -578,14 +719,8 @@ checkpointReads bounds fp win rs
     (fresh, freshBytes) = packedReadsFresh packed win
 
 -- | A read phase that needs a page: the page when the window can take it, else a checkpoint of what was read.
-suspendedReads ∷ Bounds → Store → Fingerprint → Window → ReadSet → RecordKey → Planned
-suspendedReads bounds s fp win rs key = case missingAt s win key of
-  Right (Right (Just p))
-    | windowFull bounds win → checkpointReads bounds fp win rs
-    | otherwise → Pending p
-  Right (Right Nothing) → Refused (Integrity CorruptCounters)
-  Right (Left why) → Refused (Integrity why)
-  Left (MissingWindow _) → Refused (Stale ForeignWindow)
+suspendedReads ∷ Bounds → Store → Fingerprint → Window → ReadSet → Lookup → Planned
+suspendedReads bounds s fp win rs key = either (const (Refused (Stale ForeignWindow))) (waiting bounds fp win rs) (missingAt s win key)
 
 -- | The end of a read phase: more read pages than the residue a promised bound leaves for the edit hand what was read on as facts,
 -- so the edit starts from an empty window; otherwise the edit goes on.
@@ -875,7 +1010,7 @@ acquireReader s
   | Map.size (sReaders s) >= maxReaders = Left (TooManyReaders maxReaders)
   | otherwise =
       let r = sRoots s
-          pins = Pins (rVersion r) (rRuns r) (rLinks r) (rTodo r) (rRootCrcs r) (rHw r) (rHeader r)
+          pins = pinsFrom r
           n = sNextReader s
        in Right (ReaderToken (sIdent s) n (rVersion r), s {sReaders = Map.insert n pins (sReaders s), sNextReader = n + 1})
 
@@ -902,10 +1037,7 @@ readerWindow ∷ Store → ReaderToken → Either StaleReader Window
 readerWindow s tok = (\p → windowTrust (pinTrust p) (emptyWindow (sIdent s) (pinVersion p))) <$> pinsOf s tok
 
 rootsOfPins ∷ Pins → TreeId → Maybe PageNo
-rootsOfPins p TreeRuns = pinRuns p
-rootsOfPins p TreeLinks = pinLinks p
-rootsOfPins p TreeTodo = pinTodo p
-rootsOfPins _ _ = Nothing
+rootsOfPins p tree = pinRootOf tree p
 
 -- | What a bounded read through a window answered.
 data ReadOutcome a
@@ -974,7 +1106,7 @@ readerProviderFor s tok win = do
   maybe (Right (providerFor (pinView p win) (pinHeader p) (rootsOfPins p))) (Left . PinWindow) (windowRefusal (sIdent s) (pinVersion p) win)
 
 -- | Why a pinned record is unavailable: the page to fetch, or an integrity failure.
-readerMissing ∷ Store → ReaderToken → Window → RecordKey → Either PinRefusal (Either IntegrityWhy (Maybe PageNo))
+readerMissing ∷ Store → ReaderToken → Window → Lookup → Either PinRefusal (Either IntegrityWhy (Maybe PageNo))
 readerMissing s tok win key = do
   p ← either (const (Left PinStale)) Right (pinsOf s tok)
   maybe (Right (missingPage (pinView p win) (pinHeader p) (rootsOfPins p) key)) (Left . PinWindow) (windowRefusal (sIdent s) (pinVersion p) win)

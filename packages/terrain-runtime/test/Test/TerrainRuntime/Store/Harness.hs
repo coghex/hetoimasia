@@ -29,6 +29,7 @@ module Test.TerrainRuntime.Store.Harness
   , withPins
   , noTailOf
   , resignChain
+  , withBoundaryOrder
   , forgePage
   , noTailWithOldLeaves
   , deltaFor
@@ -74,6 +75,7 @@ import Hetoimasia.Terrain.Discovery
   , RecordKey (..)
   , Root (..)
   , Todo (..)
+  , recordBounds
   )
 import Hetoimasia.Terrain.Palette (emptyPalette)
 import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..))
@@ -82,7 +84,7 @@ import Hetoimasia.Terrain.Runtime.Store.Internal.Format
 import Hetoimasia.Terrain.Runtime.Store.Internal.Model
 import Hetoimasia.Terrain.Runtime.Store.Internal.Page (Body (..), Child (..), Page (..), decodePage, encodePage)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan
-import Hetoimasia.Terrain.Runtime.Store.Internal.Records (encodeFree)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Records (encodeBound, encodeBoundCount, encodeFree)
 import Hetoimasia.Terrain.Runtime.Store.Internal.State
 import Hetoimasia.Terrain.Runtime.Store.Internal.Tree
 import Test.TerrainRuntime.Store.Reference
@@ -251,7 +253,33 @@ commitPlan h plan = do
 commitDelta ∷ H → TxClass → Delta → Either String (H, Outcome)
 commitDelta h cls d = do
   p ← fillPlan h d cls
-  runPlanned h p
+  (h', out) ← runPlanned h p
+  case out of
+    -- the caller's protocol: the boundary changes held are folded first, and the same delta is planned again
+    Refusal' (Capacity (UpkeepExceeded _)) → do
+      folded ← foldHeld h
+      if storeHeader (hStore folded) == storeHeader (hStore h)
+        then Right (h', out)
+        else do
+          again ← fillPlan folded (rebase (hStore folded)) cls
+          runPlanned folded again
+    -- idle maintenance folds what is held past its cap before anything else is asked of it
+    Committed _ → (\folded → (folded, out)) <$> foldHeld h'
+    _ → Right (h', out)
+  where
+    rebase s = d {dlBase = hAuthority (storeHeader s), dlNext = (dlNext d) {hAuthority = moved (hAuthority (storeHeader s)) (hAuthority (dlNext d))}}
+    -- maintenance advanced the store revision alone
+    moved (Authority a c k (Revision st)) (Authority _ c' k' _) = Authority a (max c c') (max k k') (Revision (st + 1))
+
+-- | Run the maintenance transactions the held boundary changes ask for.
+foldHeld ∷ H → Either String H
+foldHeld h = do
+  (p, _, _) ← fillWith h (planMaintenance (hStore h))
+  case p of
+    Planned plan | plKind plan == KindReclaim, held plan → commitPlan h plan >>= foldHeld
+    _ → Right h
+  where
+    held plan = rOrder (plNext plan) /= rOrder (storeRoots (hStore h))
 
 runPlanned ∷ H → Planned → Either String (H, Outcome)
 runPlanned h p = case p of
@@ -301,7 +329,7 @@ checkH h = case owViolations o of
 -- | Every record the committed store holds, read through the production reader
 -- (bounded ranged reads) after filling the window from the disk.
 storeRecords ∷ H → Either String [(RecordKey, Record)]
-storeRecords h = concat <$> mapM one [(TreeRuns, minRun), (TreeLinks, minLink), (TreeTodo, KeyTodo 0)]
+storeRecords h = concat <$> mapM one [(TreeRuns, minRun), (TreeLinks, minLink), (TreeTodo, KeyTodo 0), (TreeOrder, minArea)]
   where
     s = hStore h
     total = cfgUsablePages (hCfg h)
@@ -319,6 +347,7 @@ storeRecords h = concat <$> mapM one [(TreeRuns, minRun), (TreeLinks, minLink), 
          in if length rs < 256 then Right acc' else loop w tree (RangeAfter lastKey) acc'
     minRun = KeyRun (columnAt (-(2 ^ (62 ∷ Int))) (-(2 ^ (62 ∷ Int)))) minBound
     minLink = KeyLink (srcNode (-(2 ^ (62 ∷ Int))) (-(2 ^ (62 ∷ Int))) (-(2 ^ (62 ∷ Int))))
+    minArea = KeyArea (tileAt (-(2 ^ (62 ∷ Int))) (-(2 ^ (62 ∷ Int))) (-(2 ^ (62 ∷ Int))))
     rangeRecordsAt st w tree start = rangeRecords w (storeHeader st) (committedRoot st) tree start 256
 
 allRecords ∷ H → Either String [(RecordKey, Record)]
@@ -345,12 +374,13 @@ compareRecords expected h = do
 
 -- | Every record a reader sees, read through a fresh window and the disk only.
 readAll ∷ H → ReaderToken → Either String [(RecordKey, Record)]
-readAll h tok = concat <$> mapM one [(TreeRuns, minRun), (TreeLinks, minLink), (TreeTodo, KeyTodo 0)]
+readAll h tok = concat <$> mapM one [(TreeRuns, minRun), (TreeLinks, minLink), (TreeTodo, KeyTodo 0), (TreeOrder, minArea)]
   where
     s = hStore h
     total = cfgUsablePages (hCfg h)
     minRun = KeyRun (columnAt (-(2 ^ (62 ∷ Int))) (-(2 ^ (62 ∷ Int)))) minBound
     minLink = KeyLink (srcNode (-(2 ^ (62 ∷ Int))) (-(2 ^ (62 ∷ Int))) (-(2 ^ (62 ∷ Int))))
+    minArea = KeyArea (tileAt (-(2 ^ (62 ∷ Int))) (-(2 ^ (62 ∷ Int))) (-(2 ^ (62 ∷ Int))))
     one (tree, start) = do
       w0 ← either (const (Left "stale reader")) Right (readerWindow s tok)
       loop w0 tree (RangeFrom start) []
@@ -462,9 +492,32 @@ noTailWithOldLeaves tree n h = do
     h1
     (zip [0 ∷ Int ..] samples)
 
+-- | Give a store whose record trees were written by hand the boundary order its records make, past its used space.
+withBoundaryOrder ∷ [(RecordKey, Record)] → H → H
+withBoundaryOrder records h = h {hStore = modifyRoots (const roots') (hStore h), hDisk = foldl' write (hDisk h) pages}
+  where
+    counts = Map.toAscList (Map.fromListWith (+) [(encodeBound kind axis v, 1) | (key, r) ← records, (kind, axis, v) ← recordBounds key r])
+    groups = max 1 ((length counts + 199) `div` 200)
+    split n xs = [take size (drop (i * size) xs) | let size = (length xs + n - 1) `div` n, i ← [0 .. n - 1]]
+    roots0 = storeRoots (hStore h)
+    at i = PageNo (rHw roots0 + fromIntegral (i ∷ Int))
+    leaves = [Page TreeOrder 0 (at i) (Leaf [(k, encodeBoundCount n) | (k, n) ← grp]) | (i, grp) ← zip [0 ..] (split groups counts)]
+    bytesOf pg = either (error . show) id (encodePage (hIdent h) pg)
+    crcOf pg = getLe32' (bytesOf pg) 4092
+    firstKey pg = case pgBody pg of
+      Leaf ((k, _) : _) → k
+      _ → error "withBoundaryOrder: an empty leaf"
+    pages = case leaves of
+      [one] → [one]
+      _ → leaves <> [Page TreeOrder 1 (at groups) (Inner [(firstKey pg, Child (pgNo pg) (crcOf pg)) | pg ← leaves])]
+    top = last pages
+    made = fromIntegral (length pages)
+    write disk pg = diskWrite (pgNo pg) (bytesOf pg) disk
+    roots' = roots0 {rOrder = Just (pgNo top), rHw = rHw roots0 + made, rLivePages = rLivePages roots0 + made, rRootCrcs = rRootCrcs roots0 <> [(TreeOrder, crcOf top)]}
+
 -- | Make the checksums above a page agree with the page as it is on the disk now.
 resignChain ∷ H → PageNo → H
-resignChain h0 p0 = foldl (\h t → resign h t p0) h0 [TreeRuns, TreeLinks, TreeTodo, TreeFree, TreeRetire]
+resignChain h0 p0 = foldl (\h t → resign h t p0) h0 allTrees
   where
     total = cfgUsablePages (hCfg h0)
     ident = hIdent h0

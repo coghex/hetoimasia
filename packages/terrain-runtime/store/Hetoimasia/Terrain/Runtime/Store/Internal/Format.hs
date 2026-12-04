@@ -70,12 +70,10 @@ pageChecksumOffset = pageSize - 4
 pagePayloadBytes ∷ Int
 pagePayloadBytes = pageChecksumOffset - pageHeaderBytes
 
--- | The only format version this implementation reads or writes. Version 3 replaces version 2 for every page of a
--- session file (one header version covers all five trees and the retirement lists): a run may hold an exact solid cell by
--- the arena palette's index and may name the void its levels keep, and a link may name a void born by a replacement. There
--- is no reader of version 2 and no mixed-version store; the file lives for one arena session.
+-- | The only format version this implementation reads or writes; one header version covers every tree and the retirement
+-- lists. There is no reader of an earlier version and no mixed-version store; the file lives for one arena session.
 formatVersion ∷ Word16
-formatVersion = 3
+formatVersion = 4
 
 -- | The most new pages one update of a tree of the given height writes: a copy of the path, a split at every level and a new
 -- root. The ONE definition: the bookkeeping reserve, the pages the worst removal and the smallest unit of discovery write, and
@@ -179,8 +177,8 @@ underFull isRoot payload = not isRoot && payload < minNodeBytes
 newtype PageNo = PageNo Word64
   deriving stock (Eq, Ord, Show)
 
--- | The five indexes. The first three hold #661's logical record categories; the
--- last two are the allocator and the retirement work.
+-- | The indexes. The first three hold #661's logical record categories, the next two are the allocator
+-- and the retirement work, and the last two serve the ordered lookups.
 data TreeId
   = -- | Replacement runs: @KeyRun column lo → RecRun hi@ (air), @RecMaskRun hi mask@ or @RecRunWith hi run@ (an exact cell, or a run that names its void).
     TreeRuns
@@ -192,6 +190,12 @@ data TreeId
     TreeFree
   | -- | Retirement work: the version that replaced the pages → the list of them.
     TreeRetire
+  | -- | The areas a closure made and the boundaries the records name, each with how many records name it.
+    TreeOrder
+  | -- | Changes of those boundary counts not yet folded into 'TreeOrder': one leaf.
+    TreePending
+  | -- | The private records of a closure under construction, and the pages it made and replaced. No reader reads it.
+    TreeWork
   deriving stock (Eq, Ord, Show, Enum, Bounded)
 
 allTrees ∷ [TreeId]
@@ -199,11 +203,11 @@ allTrees = [minBound .. maxBound]
 
 -- | The trees a reader may traverse.
 recordTrees ∷ [TreeId]
-recordTrees = [TreeRuns, TreeLinks, TreeTodo]
+recordTrees = [TreeRuns, TreeLinks, TreeTodo, TreeOrder, TreePending]
 
--- | The owner-private allocator and retirement trees.
+-- | The owner-private trees: the allocator, the retirement work and a closure under construction.
 bookkeepingTrees ∷ [TreeId]
-bookkeepingTrees = [TreeFree, TreeRetire]
+bookkeepingTrees = [TreeFree, TreeRetire, TreeWork]
 
 -- | The tree's byte in a page header.
 treeCode ∷ TreeId → Word8

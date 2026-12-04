@@ -1,0 +1,341 @@
+-- | The byte form of a closure's private records, the entries of 'TreeWork'.
+--
+-- A key is the tag of its kind and the ordered bytes of what it names, so the order of the bytes is the order of 'WorkKey'. The
+-- control record is longer than a value may be: it is written as 'progressChunks' values of 'maxValueBytes', the last padded with
+-- zeros, under one key each, so a write always replaces all of it.
+--
+-- @
+-- key  0 chunk(1)                                         2
+--      1 box(24)        2 x(8) y(8) level(8)             25
+--      3 position(8)                                      9
+--      4 box(24)        7 box(24)                        25
+--      5 node(52)       6 node(52)                       53
+--      8 kind(1) record-key                         10 .. 54
+--      9 page(8)        10 page(8)                        9   -- a page the candidate made; a page of the base it replaced
+-- val  a chunk of the control record                     64
+--      0 | 1 box(24)                                1 .. 25   -- a domain box, and its class once labelled
+--      box(24)                                           24   -- a queued box
+--      flags(1)                                           1   -- a tally: known 1, gains 2
+--      number(8)                                          8
+--      0                                                  1   -- a dissolved root, a gaining class, an output that deletes
+--      the record's own value                        9 .. 64   -- an output that writes
+-- @
+--
+-- State, ownership and lifetime: none. Pure functions.
+module Hetoimasia.Terrain.Runtime.Store.Internal.WorkRecords
+  ( encodeWorkKey
+  , decodeWorkKey
+  , encodeWork
+  , decodeWork
+  , progressChunks
+  , progressKeys
+  , validWorkEntry
+  , PrivatePage (..)
+  , privatePageKey
+  , privatePageOf
+  , privatePageMark
+  ) where
+
+import Control.Monad (guard)
+import Data.ByteString (ByteString)
+import qualified Data.ByteString as BS
+import Data.Int (Int64)
+import Data.Word (Word64, Word8)
+import Hetoimasia.Terrain.Cell (Cell, Column)
+import Hetoimasia.Terrain.Changes (CellReplacement (..))
+import Hetoimasia.Terrain.Coordinate (TileCoord)
+import Hetoimasia.Terrain.Discovery
+import Hetoimasia.Terrain.Palette (Palette, mkPackedBits, packCell, packedBits, unpackCell)
+import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..))
+import Hetoimasia.Terrain.Runtime.Store.Internal.Format
+import Hetoimasia.Terrain.Runtime.Store.Internal.Records
+import Hetoimasia.Terrain.Shape (cornerMaskValue, mkCornerMask)
+
+-- ---------------------------------------------------------------------------
+-- Codecs
+
+-- | Both directions of one type's bytes.
+data Codec a = Codec
+  { put ∷ a → ByteString
+  , get ∷ ByteString → Maybe (a, ByteString)
+  }
+
+fixed ∷ Int → (a → ByteString) → (ByteString → Maybe a) → Codec a
+fixed size to from = Codec to $ \bs → do
+  guard (BS.length bs >= size)
+  a ← from (BS.take size bs)
+  Just (a, BS.drop size bs)
+
+as ∷ (b → a) → (a → b) → Codec a → Codec b
+as to from c = Codec (put c . to) (\bs → (\(a, rest) → (from a, rest)) <$> get c bs)
+
+infixr 5 &.
+
+(&.) ∷ Codec a → Codec b → Codec (a, b)
+a &. b = Codec (\(x, y) → put a x <> put b y) $ \bs → do
+  (x, rest) ← get a bs
+  (y, rest') ← get b rest
+  Just ((x, y), rest')
+
+word ∷ Codec Word64
+word = fixed 8 be64 (Just . (`getBe64` 0))
+
+signed ∷ Codec Int64
+signed = fixed 8 biased (Just . (`getBiased` 0))
+
+int ∷ Codec Int
+int = as fromIntegral fromIntegral signed
+
+byte ∷ Codec Word8
+byte = fixed 1 BS.singleton (Just . BS.head)
+
+flag ∷ Codec Bool
+flag = fixed 1 (BS.singleton . fromIntegral . fromEnum) (\bs → case BS.head bs of 0 → Just False; 1 → Just True; _ → Nothing)
+
+optional ∷ Codec a → Codec (Maybe a)
+optional c = Codec (maybe (BS.singleton 0) (BS.cons 1 . put c)) $ \bs →
+  get flag bs >>= \case
+    (False, rest) → Just (Nothing, rest)
+    (True, rest) → (\(a, rest') → (Just a, rest')) <$> get c rest
+
+tile ∷ Codec TileCoord
+tile = fixed 24 tileBytes (`getTile` 0)
+
+column ∷ Codec Column
+column = fixed 16 columnBytes (`getColumn` 0)
+
+node ∷ Codec Node
+node = fixed 52 nodeBytes getNode
+
+box ∷ Codec BoxKey
+box = as (\(BoxKey z y x) → (z, (y, x))) (\(z, (y, x)) → BoxKey z y x) (signed &. signed &. signed)
+
+area ∷ Codec Area
+area = as (\(Area lower (x, y, z) name) → (lower, (x, (y, (z, name))))) (\(lower, (x, (y, (z, name)))) → Area lower (x, y, z) name) (tile &. signed &. signed &. signed &. node)
+
+-- | A record key under the tag of its kind, in the order of 'RecordKey'.
+recordKey ∷ Codec RecordKey
+recordKey = Codec (\k → BS.cons (kind k) (encodeKey k)) $ \bs → do
+  (tag, rest) ← get byte bs
+  (tree, size) ← lookup tag [(0, (TreeRuns, 24)), (1, (TreeLinks, 52)), (2, (TreeTodo, 8)), (3, (TreeOrder, 25))]
+  guard (BS.length rest >= size)
+  key ← decodeKey tree (BS.take size rest)
+  guard (kind key == tag)
+  Just (key, BS.drop size rest)
+  where
+    kind = \case KeyRun _ _ → 0; KeyLink _ → 1; KeyTodo _ → 2; KeyArea _ → 3
+
+-- | A cell by the arena's palette. One the palette does not assign is a word no packed cell has, which no reader accepts.
+cell ∷ Palette → Codec Cell
+cell palette = fixed 3 (either (const (BS.pack [0xFF, 0xFF, 0xFF])) (packed24 . packedBits) . packCell palette) $ \bs → do
+  packed ← either (const Nothing) Just (mkPackedBits (getBe24 bs 0))
+  either (const Nothing) Just (unpackCell palette packed)
+
+runValue ∷ Palette → Codec RunValue
+runValue palette = as (\(RunValue body origin) → (body, origin)) (uncurry RunValue) (runBody &. optional node)
+  where
+    runBody = Codec toBytes $ \bs →
+      get byte bs >>= \case
+        (0, rest) → Just (BodyAir, rest)
+        (1, rest) → do
+          (m, rest') ← get byte rest
+          mask ← either (const Nothing) Just (mkCornerMask (fromIntegral m))
+          Just (BodyMask mask, rest')
+        (2, rest) → (\(c, rest') → (BodyExact c, rest')) <$> get (cell palette) rest
+        (3, rest) → Just (BodySource, rest)
+        _ → Nothing
+    toBytes = \case
+      BodyAir → BS.singleton 0
+      BodyMask mask → BS.pack [1, fromIntegral (cornerMaskValue mask)]
+      BodyExact c → BS.cons 2 (put (cell palette) c)
+      BodySource → BS.singleton 3
+
+open ∷ Palette → Codec Open
+open palette = as (\(Open col lo hi piece) → (col, (lo, (hi, piece)))) (\(col, (lo, (hi, piece))) → Open col lo hi piece) (column &. signed &. signed &. pieceC)
+  where
+    pieceC = Codec (\case PieceAir name → BS.cons 0 (put node name); PieceRun value → BS.cons 1 (put (runValue palette) value)) $ \bs →
+      get byte bs >>= \case
+        (0, rest) → (\(name, rest') → (PieceAir name, rest')) <$> get node rest
+        (1, rest) → (\(value, rest') → (PieceRun value, rest')) <$> get (runValue palette) rest
+        _ → Nothing
+
+phase ∷ Palette → Codec Phase
+phase palette = Codec to from
+  where
+    to = \case
+      Seed index step tailAt → tagged 0 (int &. int &. word) (index, (step, tailAt))
+      Walk headAt tailAt face → tagged 1 (word &. word &. int) (headAt, (tailAt, face))
+      Scan after → tagged 2 (optional box) after
+      Label lowest headAt tailAt face → tagged 3 (box &. word &. word &. int) (lowest, (headAt, (tailAt, face)))
+      OldAreas after → tagged 4 (optional recordKey) after
+      DeadArea old at → tagged 5 (area &. box) (old, at)
+      ProbeArea old at → tagged 6 (area &. box) (old, at)
+      SplitArea old at → tagged 7 (area &. box) (old, at)
+      NewAreas after building → tagged 8 (optional box &. optional area) (after, building)
+      Runs from' building → tagged 9 (optional (column &. signed) &. optional (open palette)) (from', building)
+      Todos next → tagged 10 word next
+      Roots after → tagged 11 (optional node) after
+      Links after → tagged 12 (optional recordKey) after
+      SourceCheck name cursor member' at → tagged 13 (node &. optional recordKey &. int &. optional box) (name, (cursor, (member', at)))
+      Counts after → tagged 14 (optional node) after
+      Complete → BS.singleton 15
+    tagged t c a = BS.cons t (put c a)
+    from bs =
+      get byte bs >>= \case
+        (0, rest) → with rest (int &. int &. word) (\(index, (step, tailAt)) → Seed index step tailAt)
+        (1, rest) → with rest (word &. word &. int) (\(headAt, (tailAt, face)) → Walk headAt tailAt face)
+        (2, rest) → with rest (optional box) Scan
+        (3, rest) → with rest (box &. word &. word &. int) (\(lowest, (headAt, (tailAt, face))) → Label lowest headAt tailAt face)
+        (4, rest) → with rest (optional recordKey) OldAreas
+        (5, rest) → with rest (area &. box) (uncurry DeadArea)
+        (6, rest) → with rest (area &. box) (uncurry ProbeArea)
+        (7, rest) → with rest (area &. box) (uncurry SplitArea)
+        (8, rest) → with rest (optional box &. optional area) (uncurry NewAreas)
+        (9, rest) → with rest (optional (column &. signed) &. optional (open palette)) (uncurry Runs)
+        (10, rest) → with rest word Todos
+        (11, rest) → with rest (optional node) Roots
+        (12, rest) → with rest (optional recordKey) Links
+        (13, rest) → with rest (node &. optional recordKey &. int &. optional box) (\(name, (cursor, (member', at))) → SourceCheck name cursor member' at)
+        (14, rest) → with rest (optional node) Counts
+        (15, rest) → Just (Complete, rest)
+        _ → Nothing
+    with ∷ ByteString → Codec a → (a → Phase) → Maybe (Phase, ByteString)
+    with rest c make = (\(a, rest') → (make a, rest')) <$> get c rest
+
+-- | The control record: at most 306 bytes, with two entries and the longest phase.
+progress ∷ Palette → Codec ClosureProgress
+progress palette =
+  as
+    (\p → (progressBase p, (progressEntries p, (counts p, (digests p, (progressGains p, progressPhase p))))))
+    ( \(base, (entries, ((held, (grown, (delta, (writes, (changed, gained))))), ((digest, (gainDigest, consumed)), (gains, at))))) →
+        ClosureProgress base entries at held grown delta writes changed gained digest gainDigest consumed gains
+    )
+    (authority &. entriesC &. (int &. int &. int &. int &. int &. int) &. (word &. word &. word) &. flag &. phase palette)
+  where
+    counts p = (progressBytes p, (progressGrown p, (progressDelta p, (progressWrites p, (progressChanged p, progressGained p)))))
+    digests p = (progressDigest p, (progressGainDigest p, progressConsumed p))
+    authority =
+      as
+        (\(Authority (ArenaId arena) (Revision content) (Revision knowledge) (Revision store)) → (arena, (content, (knowledge, store))))
+        (\(arena, (content, (knowledge, store))) → Authority (ArenaId arena) (Revision content) (Revision knowledge) (Revision store))
+        (word &. word &. word &. word)
+    replacement = as (\(CellReplacement at observed final) → (at, (observed, final))) (\(at, (observed, final)) → CellReplacement at observed final) (tile &. cell palette &. cell palette)
+    -- a request names one or two cells
+    entriesC = Codec (\es → BS.cons (fromIntegral (length es)) (BS.concat (map (put replacement) es))) $ \bs →
+      get byte bs >>= \case
+        (1, rest) → (\(a, rest') → ([a], rest')) <$> get replacement rest
+        (2, rest) → (\((a, b), rest') → ([a, b], rest')) <$> get (replacement &. replacement) rest
+        _ → Nothing
+
+-- ---------------------------------------------------------------------------
+-- Keys and values
+
+-- | How many values the control record takes.
+progressChunks ∷ Int
+progressChunks = 5
+
+-- | The keys of the control record's values, in order.
+progressKeys ∷ [ByteString]
+progressKeys = [BS.pack [0, fromIntegral i] | i ← [0 .. progressChunks - 1]]
+
+-- | The ordered bytes of a private key; those of the control record are the first of 'progressKeys'.
+encodeWorkKey ∷ WorkKey → ByteString
+encodeWorkKey = \case
+  WorkProgress → BS.pack [0, 0]
+  WorkBox at → BS.cons 1 (put box at)
+  WorkColumn x y level → BS.cons 2 (put (signed &. signed &. signed) (x, (y, level)))
+  WorkQueue n → BS.cons 3 (be64 n)
+  WorkClass at → BS.cons 4 (put box at)
+  WorkCount name → BS.cons 5 (nodeBytes name)
+  WorkDissolved name → BS.cons 6 (nodeBytes name)
+  WorkGain at → BS.cons 7 (put box at)
+  WorkOutput key → BS.cons 8 (put recordKey key)
+
+decodeWorkKey ∷ ByteString → Maybe WorkKey
+decodeWorkKey bs = do
+  (tag, rest) ← get byte bs
+  case tag of
+    0 | bs `elem` progressKeys → Just WorkProgress
+    1 → whole box rest WorkBox
+    2 → whole (signed &. signed &. signed) rest (\(x, (y, level)) → WorkColumn x y level)
+    3 → whole word rest WorkQueue
+    4 → whole box rest WorkClass
+    5 → whole node rest WorkCount
+    6 → whole node rest WorkDissolved
+    7 → whole box rest WorkGain
+    8 → whole recordKey rest WorkOutput
+    _ → Nothing
+
+whole ∷ Codec a → ByteString → (a → b) → Maybe b
+whole c bs make = case get c bs of
+  Just (a, rest) | BS.null rest → Just (make a)
+  _ → Nothing
+
+-- | The entries a private record is written as. 'Nothing' deletes every one of them.
+encodeWork ∷ Palette → WorkKey → Maybe WorkRecord → [(ByteString, Maybe ByteString)]
+encodeWork palette key record = case key of
+  WorkProgress → zip progressKeys (maybe (repeat Nothing) (map Just . chunks . padded) bytes)
+  _ → [(encodeWorkKey key, bytes)]
+  where
+    bytes = value <$> record
+    padded bs = bs <> BS.replicate (progressChunks * maxValueBytes - BS.length bs) 0
+    chunks bs = [BS.take maxValueBytes (BS.drop (i * maxValueBytes) bs) | i ← [0 .. progressChunks - 1]]
+    value = \case
+      WorkState p → put (progress palette) p
+      WorkMark → BS.singleton 0
+      WorkMember held → put (optional box) held
+      WorkWaiting at → put box at
+      WorkCounted (Tally known gains) → BS.singleton (fromIntegral (fromEnum known + 2 * fromEnum gains))
+      WorkNumber n → be64 n
+      WorkWrites written → maybe (BS.singleton 0) (encodeValue palette) written
+
+-- | The private record a key's value bytes hold; the control record's are its chunks joined in order.
+decodeWork ∷ Palette → WorkKey → ByteString → Maybe WorkRecord
+decodeWork palette key bs = case key of
+  WorkProgress → do
+    (p, rest) ← get (progress palette) bs
+    guard (BS.length bs == progressChunks * maxValueBytes && BS.all (== 0) rest)
+    Just (WorkState p)
+  WorkBox _ → whole (optional box) bs WorkMember
+  WorkColumn {} → mark
+  WorkQueue _ → whole box bs WorkWaiting
+  WorkClass _ | BS.length bs == 1, BS.head bs < 4 → Just (WorkCounted (Tally (odd (BS.head bs)) (BS.head bs >= 2)))
+  WorkCount _ → whole word bs WorkNumber
+  WorkDissolved _ → mark
+  WorkGain _ → mark
+  WorkOutput k
+    | bs == BS.singleton 0 → Just (WorkWrites Nothing)
+    | otherwise → WorkWrites . Just <$> decodeValue palette k bs
+  _ → Nothing
+  where
+    mark = if bs == BS.singleton 0 then Just WorkMark else Nothing
+
+-- | Which of the pages a build answers for a page is.
+data PrivatePage
+  = -- | Written for the candidate: no committed or pinned tree reaches it.
+    PageMade
+  | -- | A page of the base the candidate no longer reaches.
+    PageReplaced
+  deriving stock (Eq, Show, Enum, Bounded)
+
+privatePageKey ∷ PrivatePage → PageNo → ByteString
+privatePageKey kind (PageNo n) = BS.cons (9 + fromIntegral (fromEnum kind)) (be64 n)
+
+privatePageOf ∷ ByteString → Maybe (PrivatePage, PageNo)
+privatePageOf k
+  | BS.length k == 9, tag == 9 || tag == 10 = Just (toEnum (fromIntegral tag - 9), PageNo (getBe64 k 1))
+  | otherwise = Nothing
+  where
+    tag = BS.head k
+
+-- | The value of a page's entry.
+privatePageMark ∷ ByteString
+privatePageMark = BS.singleton 0
+
+-- | Whether an entry of 'TreeWork' has a key and a value its kind takes.
+validWorkEntry ∷ Palette → ByteString → ByteString → Bool
+validWorkEntry palette k v = case decodeWorkKey k of
+  _ | Just _ ← privatePageOf k → v == privatePageMark
+  Just WorkProgress → BS.length v == maxValueBytes
+  Just key → decodeWork palette key v /= Nothing
+  Nothing → False

@@ -12,7 +12,7 @@ module Test.TerrainRuntime.Store.Identity (spec) where
 
 import Control.Monad (forM_)
 import Data.Word (Word64)
-import Hetoimasia.Terrain.Discovery (Fetch (..), Header (..), Node (..), Provider (..), RecordKey (..))
+import Hetoimasia.Terrain.Discovery (Lookup (..), Fetch (..), Header (..), Node (..), Provider (..), RecordKey (..))
 import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format
 import Hetoimasia.Terrain.Runtime.Store.Internal.Model
@@ -77,7 +77,7 @@ spec = describe "windows, tokens and accounting bound to their store" $ do
     let w999 = emptyWindow (identOf 2 7) 999
     readerLookup sB tok w999 (runKey 0 0 1) `shouldBe` ReadWrongWindow (WindowOfAnotherVersion 999 1)
     either Just (const Nothing) (readerProviderFor sB tok wA) `shouldBe` Just (PinWindow WindowOfAnotherStore)
-    either Just (const Nothing) (readerMissing sB tok w999 (runKey 0 0 1)) `shouldBe` Just (PinWindow (WindowOfAnotherVersion 999 1))
+    either Just (const Nothing) (readerMissing sB tok w999 (LookupRecord (runKey 0 0 1))) `shouldBe` Just (PinWindow (WindowOfAnotherVersion 999 1))
     -- a void born by a replacement is a key like any other: absent on a healthy store, never refused
     let born = KeyLink (BornNode (Revision 3) (tileAt 1 2 3))
         storeB = hStore hB
@@ -85,7 +85,7 @@ spec = describe "windows, tokens and accounting bound to their store" $ do
     readerRange sB tok wB TreeLinks (RangeFrom born) 10 `shouldBe` Read []
     prov ← must (either (Left . show) Right (providerAt storeB wB))
     fetchRecord prov born `shouldBe` Absent
-    missingAt storeB wB born `shouldBe` Right (Right Nothing)
+    missingAt storeB wB (LookupRecord born) `shouldBe` Right (Right Nothing)
     either Just (const Nothing) (providerAt (hStore hB) wA) `shouldBe` Just WindowOfAnotherStore
     either Just (const Nothing) (providerAt (hStore hB) w999) `shouldBe` Just (WindowOfAnotherVersion 999 1)
     -- a plan refuses them before reading a page
@@ -177,7 +177,7 @@ spec = describe "windows, tokens and accounting bound to their store" $ do
               Left (Need (PageNo p)) → p `shouldBe` n0
               other → expectationFailure ("floor lookup should need the previous leaf: " <> show other)
             -- the suspension names it, instead of reporting a corrupt counter
-            missingPage wRootLeaf1 hdrIdentity rootFor sepKey `shouldBe` Right (Just (PageNo n0))
+            missingPage wRootLeaf1 hdrIdentity rootFor (LookupRecord sepKey) `shouldBe` Right (Just (PageNo n0))
             -- with it, the floor answers: the previous leaf's last run is in another column,
             -- so this column has no run at or below the level
             let wAll = addP wRootLeaf1 (PageNo n0)

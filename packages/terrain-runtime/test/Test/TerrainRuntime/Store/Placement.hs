@@ -301,8 +301,7 @@ integritySpec = describe "records that break the rules of their history" $ do
             Authority a (Revision c) k (Revision st) = hAuthority hdr
             next = hdr {hAuthority = Authority a (Revision (c + 1)) k (Revision (st + 1)), hReplaced = replaced}
             delta = Delta (hAuthority hdr) next True False 1 writes
-        plan ← must (fillPlan h delta Plan.Ordinary >>= \case Plan.Planned p → Right p; other → Left ("not planned: " <> show other))
-        must (commitPlan h plan)
+        must (commitDelta h Plan.Ordinary delta >>= \case (h', Committed _) → Right h'; (_, other) → Left ("not committed: " <> show other))
       readTree h f = do
         (tok, s) ← must (either (Left . show) Right (acquireReader (hStore h)))
         let h' = h {hStore = s}

@@ -316,7 +316,7 @@ data Refusal
 -- | Why a query could not answer. A record the provider has not supplied is
 -- pending data, never confirmed unknown.
 data Unresolved
-  = MissingRecord !RecordKey
+  = MissingRecord !Lookup
   | Inconsistent !Integrity
   | ReadLimit !Int
   | -- | A query's output or traversal state would overflow this resource.
@@ -334,7 +334,7 @@ data Observed a = Observed
 -- The step monad
 
 data Stop
-  = StopMissing !RecordKey
+  = StopMissing !Lookup
   | StopCorrupt !Integrity
   | -- | The resource and the figure the rejected charge would have reached.
     StopCapacity !Capacity !Int
@@ -1075,7 +1075,7 @@ data StageOutcome
     Staged !Candidate
   | -- | A required record has not been supplied. Nothing was staged and the
     -- previous value stands.
-    EditSuspended !RecordKey
+    EditSuspended !Lookup
   deriving stock (Eq, Show)
 
 -- | The result of staging a narrowing.
@@ -1089,11 +1089,11 @@ data NarrowOutcome
   | -- | The complete paired delta, as for a removal.
     NarrowStaged !Candidate
   | -- | A required record has not been supplied. Nothing was staged.
-    NarrowSuspended !RecordKey
+    NarrowSuspended !Lookup
   deriving stock (Eq, Show)
 
 -- | The shared result of staging an edit.
-data EditOutcome = EditNothing | EditStaged !Candidate | EditWaits !RecordKey
+data EditOutcome = EditNothing | EditStaged !Candidate | EditWaits !Lookup
 
 -- | Stage the removal of one whole cell, ramp or narrowed cell included, together
 -- with its connection obligation. Removing air or a cell already removed is
@@ -1381,7 +1381,7 @@ data PlaceOutcome
   | -- | The complete delta: the runs, the obligations and the header, which apply together.
     PlaceStaged !Candidate
   | -- | A required record has not been supplied. Nothing was staged.
-    PlaceSuspended !RecordKey
+    PlaceSuspended !Lookup
   deriving stock (Eq, Show)
 
 -- | Stage the replacement of one or two observed cells by exact final cells, in one candidate.
@@ -1830,7 +1830,7 @@ data Halt
   | -- | No unfinished obligation remains.
     HaltDrained
   | -- | The next inspection needs a record the provider has not supplied.
-    HaltSuspended !RecordKey
+    HaltSuspended !Lookup
   | -- | The next inspection would overflow the resource; the work stays pending.
     HaltCapacity !Capacity
   deriving stock (Eq, Show)
@@ -1843,7 +1843,7 @@ data Step
     Progress !Candidate !Halt
   | -- | Not even one update could be made: the first inspection needs a record
     -- the provider has not supplied. The obligation is intact.
-    Stalled !RecordKey
+    Stalled !Lookup
   deriving stock (Eq, Show)
 
 data Acc = Acc

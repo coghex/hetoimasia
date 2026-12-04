@@ -350,7 +350,7 @@ replaySpecs = describe "replay" $ do
         delayedKey = KeyTodo (hHead (retainedHeader (rigRetained rig1)))
         withheld = rig1 {rigDelay = Delay mempty (Set.singleton delayedKey)}
         (_, kind) = batchRig fullAllowance withheld
-    kind `shouldBe` BatchStalled delayedKey
+    kind `shouldBe` BatchStalled (LookupRecord delayedKey)
     pendingOf withheld `shouldBe` 3
     -- the cell's own run is not served: the query is unresolved, not unknown.
     let col = Column <$> axisFromInteger 1 <*> axisFromInteger 0
@@ -497,7 +497,7 @@ limitSpecs = describe "limits" $ do
         (staged, kind) = editRig fullAllowance (9, 0, 5) withheld
         (_, stalled) = batchRig fullAllowance staged
     kind `shouldSatisfy` (\k → case k of EditApplied _ → True; _ → False)
-    stalled `shouldBe` BatchStalled (KeyTodo 0)
+    stalled `shouldBe` BatchStalled (LookupRecord (KeyTodo 0))
     pendingOf staged `shouldBe` 4
     let resumed = staged {rigDelay = noDelay}
     compareDrained (drainRig (allowanceOf (limitsWith 1)) resumed) `shouldBe` []
@@ -1175,7 +1175,7 @@ windowSpecs = describe "replay through a bounded window" $ do
     let rig = newRig (limitsWith 64) twoOpenings
         (queued, _) = runTrace rig [Edit (1, 0, 5)]
         provider = windowProvider [] (retainedProvider (rigRetained queued))
-    fetchRecord provider (KeyTodo 0) `shouldBe` Unavailable (KeyTodo 0)
+    fetchRecord provider (KeyTodo 0) `shouldBe` Unavailable (LookupRecord (KeyTodo 0))
     case fetchFloorRun provider (Column (either (error . show) id (axisFromInteger 1)) (either (error . show) id (axisFromInteger 0))) 5 of
       Unavailable _ → pure ()
       other → expectationFailure ("expected Unavailable, got " <> show (const () <$> Just other))
@@ -1292,11 +1292,11 @@ boundarySpecs = describe "bounded boundary queries" $ do
 factsProvider ∷ ReadSet → Provider
 factsProvider (ReadSet rs fl _ _ _) =
   (recordProvider (retainedHeader (newRetained (ArenaId 1))) mempty)
-    { fetchRecord = \k → maybe (Unavailable k) (maybe Absent Found) (lookup k rs)
+    { fetchRecord = \k → maybe (Unavailable (LookupRecord k)) (maybe Absent Found) (lookup k rs)
     , fetchFloorRun = \c z → case lookup (c, z) fl of
         Just (Just run) → Found run
         Just Nothing → Absent
-        Nothing → Unavailable (KeyRun c z)
+        Nothing → Unavailable (LookupFloor c z)
     }
 
 readSetSpecs ∷ Spec

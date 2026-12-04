@@ -32,7 +32,7 @@ import Data.Word (Word64)
 import GHC.Stats (RTSStats (..), GCDetails (..), getRTSStats)
 import Hetoimasia.Terrain.Connectivity (Axis (..), ComponentKey, keyParameters, mkComponentKey)
 import Hetoimasia.Terrain.Coordinate (AxisCoord, axisFromInteger)
-import Hetoimasia.Terrain.Discovery (Authority (..), Header (..), Node (..), ReadSet (..), Record (..), RecordKey (..), Root (..), RunBody (..), RunValue (..), Todo (..), headerBytes, maxBatchUpdates, runRecord, worstEdgeReads)
+import Hetoimasia.Terrain.Discovery (Authority (..), ClosureTaken (..), Header (..), Node (..), ReadSet (..), Record (..), RecordKey (..), Root (..), RunBody (..), RunValue (..), Todo (..), headerBytes, maxBatchUpdates, runRecord, worstEdgeReads)
 import Hetoimasia.Terrain.Cell (Cell (..), MaterialId, mkMaterialId)
 import Hetoimasia.Terrain.Palette (Palette, emptyPalette, internMaterial)
 import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..))
@@ -329,7 +329,7 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
           v ← retainedPer 100 (ints 100) id (\is → pure [rootsOf full loose i | i ← is]) (\rs → evaluate (sum (map rootsWeight rs)))
           pure (Variant nm v Nothing)
       | (nm, full, loose) ←
-          [ ("every root present, header at its largest, 5 checksums, loose list at its cap", True, looseCap)
+          [ ("every root present, header at its largest, every checksum, loose list at its cap", True, looseCap)
           , ("no root present, loose list at its cap", False, looseCap)
           , ("every root present, loose list empty", True, 0)
           ]
@@ -337,9 +337,9 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
     -- READER PIN: the entry of the map of readers (a key and the pins), every pinned root and checksum present
     mPin ← lazily "Memory.mPin" $ sequence
       [ do
-          v ← retainedPer 1000 (ints 1000) id (\is → pure (Map.fromList [(fromIntegral (big i) ∷ Word64, pinRecord full i) | i ← is])) (\m → evaluate (sum [fromIntegral (pinVersion p) + length (pinCrcs p) + length [() | Just _ ← [pinRuns p, pinLinks p, pinTodo p]] | p ← Map.elems m]))
+          v ← retainedPer 1000 (ints 1000) id (\is → pure (Map.fromList [(fromIntegral (big i) ∷ Word64, pinRecord full i) | i ← is])) (\m → evaluate (sum [fromIntegral (pinVersion p) + sum [fromIntegral c | (_, c) ← pinTrust p] | p ← Map.elems m]))
           pure (Variant nm v Nothing)
-      | (nm, full) ← [("all three roots pinned, three checksums", True), ("no root pinned, no checksum", False)]
+      | (nm, full) ← [("every record root pinned with its checksum", True), ("no root pinned", False)]
       ]
     -- TYPED WRITE: a plan holds the candidate's list, the map the planner builds to canonicalise it and the canonical list, all at once;
     -- every pairing of key and record it accepts is measured, and the populated source-node key and child is the largest
@@ -436,8 +436,8 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
       , Row "memo of a neighbouring chain, and the facts of completed proofs" "a memo holds the bounds of a chain by value: the longest key a record tree holds (64 bytes) at both ends; the facts of a completed page's proof are one each" (Just "memo of a chain, bounds of 64 bytes") (factBytesOf (memoOf maxKeyBytes 1)) mMemo
       , Row "page-number list cell (supply, loose pages)" "a cons cell and a boxed number" Nothing pageListCellBytes (take 1 mCell)
       , Row "page-number set element (the replaced pages of an edit)" "a map node, the boxed number and the pointers" Nothing pageSetElemBytes (drop 1 mCell)
-      , Row "root set at the loose cap" "every Maybe root present, the header at its largest, five checksums, the loose list at its cap of 1,024 distinct pages" (Just "every root present, header at its largest, 5 checksums, loose list at its cap") rootRecordBytes mRoots
-      , Row "reader pin (map entry + pins)" "all three pinned roots present and three checksums" (Just "all three roots pinned, three checksums") readerRecordBytes mPin
+      , Row "root set at the loose cap" "every Maybe root present, the header at its largest, five checksums, the loose list at its cap of 1,024 distinct pages" (Just "every root present, header at its largest, every checksum, loose list at its cap") rootRecordBytes mRoots
+      , Row "reader pin (map entry + pins)" "all three pinned roots present and three checksums" (Just "every record root pinned with its checksum") readerRecordBytes mPin
       , Row "typed write (key + record, the candidate's list, the planner's map and its canonical list)" "a source-node key and a source-node child, each with all three optional coordinates populated: the key and the value are the two largest constructors of their types" (Just "source-node key, 3 parameters with child, source node, 3 parameters") writeRetainedBytes mWrite
       , Row "parsed node in the hot set (with its list cell, tuple and page number)" "the densest valid page of any tree: the free tree's 8 + 8 byte extents give 225 entries; the table prints every tree and kind" Nothing hotNodeBytes mHot
       , Row "page-state map entry of the active transaction" "every state is nullary: one cost" Nothing pageStateEntryBytes mState
@@ -585,26 +585,35 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
             , rTodo = pg 3
             , rFree = pg 4
             , rRetire = pg 5
+            , rOrder = pg 15
+            , rPending = pg 16
+            , rWork = pg 17
+            , rPrivate = if full then Building (pinRecord True i) (Just (ClosureTaken (fromInteger (big i)) (Just (KeyLink (SrcNode (compKey 3 i)))) i (fromInteger (big (i + 1))))) else NoBuild
             , rHeader = headerOf i
             , rHw = fromInteger (big (i + 6))
             , rFreePages = fromInteger (big (i + 7))
             , rLivePages = fromInteger (big (i + 8))
             , rRetiredPages = fromInteger (big (i + 9))
             , rLoose = [PageNo (fromInteger (big (i * 2000 + j))) | j ← [1 .. loose]]
-            , rRootCrcs = if full then [(t, fromInteger (big (i + k))) | (k, t) ← zip [10 ..] [TreeRuns, TreeLinks, TreeTodo, TreeFree, TreeRetire]] else []
+            , rRootCrcs = if full then [(t, fromInteger (big (i + k))) | (k, t) ← zip [10 ..] allTrees] else []
             }
-    rootsWeight r = fromIntegral (rVersion r) + sum [fromIntegral q | PageNo q ← rLoose r] + sum [fromIntegral c | (_, c) ← rRootCrcs r] + length [() | Just _ ← [rRuns r, rLinks r, rTodo r, rFree r, rRetire r]] + hBytes (rHeader r) + fromIntegral (hHead (rHeader r))
+    privateWeight = \case
+      Building p taken → length [() | t ← allTrees, Just _ ← [pinRootOf t p]] + hBytes (pinHeader p) + maybe 0 (\t → takenWrites t + maybe 0 (BS.length . encodeKey) (takenAfter t)) taken
+      _ → 0
+    rootsWeight r = privateWeight (rPrivate r) + fromIntegral (rVersion r) + sum [fromIntegral q | PageNo q ← rLoose r] + sum [fromIntegral c | (_, c) ← rRootCrcs r] + length [() | Just _ ← map (rootOf r) allTrees] + hBytes (rHeader r) + fromIntegral (hHead (rHeader r))
     headerOf i = Header (Authority (ArenaId (fromInteger (big i))) (Revision (fromInteger (big (i + 1)))) (Revision (fromInteger (big (i + 2)))) (Revision (fromInteger (big (i + 3))))) (fromInteger (big (i + 4))) (fromInteger (big (i + 5))) (fromInteger (big (i + 6))) False False (fromInteger (big (i + 7)))
     pinRecord full i =
       Pins
         { pinVersion = fromInteger (big i)
-        , pinRuns = if full then Just (PageNo (fromInteger (big (i + 1)))) else Nothing
-        , pinLinks = if full then Just (PageNo (fromInteger (big (i + 2)))) else Nothing
-        , pinTodo = if full then Just (PageNo (fromInteger (big (i + 3)))) else Nothing
-        , pinCrcs = if full then [(t, fromInteger (big (i + k))) | (k, t) ← zip [4 ..] [TreeRuns, TreeLinks, TreeTodo]] else []
+        , pinRunsRef = pinned full i 1
+        , pinLinksRef = pinned full i 2
+        , pinTodoRef = pinned full i 3
+        , pinOrderRef = pinned full i 4
+        , pinPendingRef = pinned full i 5
         , pinHw = fromInteger (big (i + 8))
         , pinHeader = Header (Authority (ArenaId (fromInteger (big i))) (Revision (fromInteger (big (i + 1)))) (Revision (fromInteger (big (i + 2)))) (Revision (fromInteger (big (i + 3))))) (fromInteger (big (i + 4))) (fromInteger (big (i + 5))) (fromInteger (big (i + 6))) True True (fromInteger (big (i + 7)))
         }
+    pinned full i k = if full then RootRef (PageNo (fromInteger (big (i + k)))) (fromInteger (big (i + k + 5))) else NoRoot
     parsedNodeOf tree inner sup = either (error . show) id (parsedNode (Page tree (if inner then 1 else 0) (PageNo 1) (denseBodyOf tree inner sup)))
 
 data OverlayPair = OverlayPair !(IntMap.IntMap Stored) !(IntMap.IntMap Int)
