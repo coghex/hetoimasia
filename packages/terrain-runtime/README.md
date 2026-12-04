@@ -874,7 +874,7 @@ runs maintenance and plans again; maintenance is never refused for it.
 
 **Every consumer of the planner must also handle `Checkpoint`.** A plan about to overwrite or free a page
 first proves that nobody but the allocator owns it (a path of its first key in the committed tree and in every
-pinned reader's tree, the retired-page index, the free extents); a plan that frees pages also verifies the
+pinned reader's tree, the retired-page index, a build's marks, the free extents); a plan that frees pages also verifies the
 last 64 pages its entry consumed are gone from the index. Each proof is a read-only fact about the committed and
 pinned state, and the proofs are the only part of a plan whose window grows with the readers and the tree
 heights. A plan whose window would outgrow its bound while proving answers `Checkpoint facts` instead: build a
@@ -885,7 +885,7 @@ version, the committed roots and the pinned roots with their versions): a window
 that state, so a reader acquired in between or a commit costs a proof again and never skips one it should have
 made. A checkpoint always carries a new fact (a window that cannot hold the plan's edit and ONE step is the typed
 `WindowExceeded`), so a transaction takes at most as many checkpoints as the facts it can make (`maxCheckpoints`: a proof of each
-page it writes against each root, the proof that a number it retires is absent from the index, the memos below, the 64 it
+page it writes against each owner, the proof that a number it retires is absent from the index, the memos below, the 64 it
 verifies). A lookup of an edit that concludes an absence, a floor or a ceiling reads the chains of the two neighbouring subtrees
 and memoises each (a fact with its tree and its bounds by value, at most `maxMemoBytes` held), so a window need not
 keep their pages and a checkpoint carries the memo. What a plan holds of facts is ONE ledger (the window's and its own, each once, at
@@ -913,7 +913,7 @@ limit (what the worst explicit edit, `removalWindowPages`, leaves beside its `re
 deepest trees, at the measured page and probe costs below); the probe figures are counted from the pages written
 (`minimumRemovalPages`, 240 for the ten writes of `maxEditWrites`; the discovery unit's `discoveryUnitPagesWritten`, 121). The facts are RAM, in the plan's
 charge as a retained continuation (held PACKED, the encoded key and value as two compact byte arrays, and charged from what is held plus 128 bytes an entry: at most
-256 bytes a fact, 50,688 B for an edit's 198 reads and 33,792 B for a unit's 132, under
+289 bytes a fact, 57,222 B for an edit's 198 reads and 38,148 B for a unit's 132, under
 `maxReadFactBytes`; past it the shrinkable `TxnRamExceeded`), and the feasibility proofs count them. They are for the
 retries of ONE plan, and a window of another version drops them. The cost of the rule is one more checkpoint (and one
 replay of staging from the facts) when a read phase held more than the residue. The read-only queries (`queryCell`,
@@ -1117,7 +1117,7 @@ the pages of every step decode. Readers see the committed version until then and
 | A closure while an ended build's pages or the held boundary changes wait for maintenance | `MaintenanceDue` |
 | A step larger than a limit | planned again with half the work; at the smallest unit, the capacity refusal with its need and its limit |
 | Too little backing for a step | `BuildExhausted`: the plan ends the build, the records and their obligations stand, and maintenance gives the build's pages back; if that plan does not fit its limits, its own refusal |
-| Records that contradict each other, or a header that miscounts its finished obligations | an `Integrity` refusal, before anything is staged |
+| Records that contradict each other, a header that miscounts its finished obligations, or a candidate's that miscounts its bytes | an `Integrity` refusal, before anything is staged |
 
 The records of a build are the owner's: no reader, lookup or replay reads them. A page the candidate made and a base page it replaced are each listed in
 the work tree, which every proof that a page is free consults.
@@ -1246,13 +1246,15 @@ place a page is overwritten or freed, asks every owner a page can have:
 | Owner | Decided by | A page it owns is refused as |
 | --- | --- | --- |
 | a committed tree (live roots) | the page is on the path of its own first key at its level in the tree it belongs to | `SuppliedPageLive` |
-| a pinned reader's tree (at most 16) | the same descent from each pinned record root, one root at a time (a unit of its own, so the window holds one landing of one root beside the edit and a checkpoint carries the roots done) | `SuppliedPageLive` / `RetiredPageLive` |
+| a pinned reader's tree (at most 16) | the same descent from each pinned record root | `SuppliedPageLive` / `RetiredPageLive` |
 | a retirement list | looked for under the version it is stamped with in the retirement tree | `SuppliedPageLive` |
 | an outstanding retirement entry | **one lookup in the retired-page index** (below) | `SuppliedPageRetired` |
+| a live build | one lookup of each mark it keeps of the page | `SuppliedPageLive` |
 | the free extents, for a page taken from the loose list | one floor lookup in the allocator tree | `SuppliedPageDoubleOwned` |
 | the supply itself | the pages a plan takes are distinct; each loose page is inside the used space; extents are ordered, disjoint and inside the used space | `BrokenInvariant` |
 
-Only a page that no owner but the allocator claims is written, and a refusal writes nothing.
+Only a page that no owner but the allocator claims is written, and a refusal writes nothing. Each owner is a unit of its own: the window holds one
+lookup beside the edit, and a checkpoint carries the owners done.
 
 * **A probe, not a page.** A plan that is about to write a page below the used space, or to
   free one, asks for all of them at once with `PendingProbes`; the owner reads each and calls
@@ -1347,7 +1349,7 @@ that claim is reserved before any work, so a refusal (`DiskFull`) precedes any c
 and leaves the prior contents and every discovery obligation intact. The owner maps it
 to `storage_full` and the pause. `minimumRemovalFeasible` shows the supported minimum
 edit (10 record writes at the tallest height, the upkeep page, a list page and the bookkeeping
-reserve: 240 pages, 4,772,336 bytes of RAM at the measured costs) fits any accepted configuration in an empty
+reserve: 240 pages, 4,778,870 bytes of RAM at the measured costs) fits any accepted configuration in an empty
 workspace; if a configuration could not hold it, the counterexample is returned for a
 design decision and no budget is relaxed.
 
@@ -1383,8 +1385,8 @@ maximum; the thin ones are named in the table.
 | --- | --- | --- | --- | --- | --- |
 | `windowPageBytes` | a 4,096-byte validated buffer whatever the page says | leaf and internal page of every tree | 4,265 | 4,288 | **23 B (thin)** |
 | `probeBytes` | the links tree's 52-byte first key (the longest a valid page holds); the bound a page could carry, 64, is measured too | keys of 8, 24, 25, 52, 64 bytes, a retirement list, nothing | 176 (168 at 52) | 256 | 80 B |
-| `recordFactBytes` | the longest valid key (52) with the longest valid value (53); encoded, so the typed form's optional coordinates do not matter | 32 valid key and record pairings, a floor answer, an absent answer, the 64 + 64 bound; **each against its OWN charge** (its key length, its value length and 128) | 224 at the largest pairing (own charge 233); 240 at the bound | 256 | 16 B at the bound |
-| `factBytes` | the constructor with the most fields | all five `Fact` constructors | 64 (`FactGone`) | 80 | 16 B |
+| `recordFactBytes` | the link after a link, with its child: the question (54) and the answer (107); encoded, so the typed form's optional coordinates do not matter | 32 valid key and record pairings, a floor answer, an absent answer, the link after a link, the 64 + 64 bound; **each against its OWN charge** (its question's length, its answer's length and 128) | 280 | 289 | 9 B |
+| `factBytes` | the constructor with the most fields | every `Fact` constructor | 72 (`FactOutOf`) | 80 | 8 B |
 | `pageListCellBytes` | a cons cell and a boxed number | list of page numbers | 40 | 48 | 8 B |
 | `pageSetElemBytes` | a set node, the boxed number and the pointers | set of page numbers (the replaced pages of an edit) | 56 | 64 | 8 B |
 | `rootRecordBytes` | every root present, the header at its largest, five checksums, the loose list at its cap of 1,024 distinct pages | with and without roots, with and without the loose list | 41,746 | 49,664 (512 + 1,024 cells) | 7,918 B |
@@ -1394,11 +1396,11 @@ maximum; the thin ones are named in the table.
 | `pageStateEntryBytes` | every state is nullary: one cost | the four states | 64 | 80 | 16 B |
 | `overlayNodeBytes` | a leaf packs to its page payload; an internal page packs each entry one byte larger (the tag of its reference), so the shortest separator (`minKeyBytes`, 8) gives the most entries: 4,232 bytes packed | leaf and internal page of the free, retirement and runs trees | 4,478 (for its own 4,552) | payload + 320; the worst 4,564 | **74 B (2%)** |
 | `writtenPageBytes` | a plan's page list holds a cons cell, a tuple, a page number and a pinned buffer around each 4,096 bytes | tree leaf, tree internal, retirement list at its cap | 4,245 | 4,288 | **43 B (thin)** |
-| a `Facts` value | N packed read facts at the largest kind, N proof facts of the largest constructor (a LIST there, not the window's set), the worst fingerprint | reads 224 B each (own charge 233); proof facts 48 B each (80); one fingerprint of a live build with 16 readers, each on a version of its own, 8,533 B (`fingerprintBytes` 9,216) | a Facts of 4,096 reads and 1,088 proof facts: 1,009,696 | 1,050,624 (`factsRetainedBytes`) | 40,928 B |
+| a `Facts` value | N packed read facts at the largest kind, N proof facts of the largest constructor (a LIST there, not the window's set), the worst fingerprint | reads 224 B each (own charge 233); proof facts 56 B each (80); one fingerprint of a live build with 16 readers, each on a version of its own, 8,533 B (`fingerprintBytes` 9,216) | a Facts of 3,628 reads and 1,088 proof facts: 905,000 | 941,580 (`factsRetainedBytes`) | 36,580 B |
 | `typedReadBytes` | a floor answer that found one level of an exact cell naming a source node, as #661's core holds a read: in the floor map and as its record, each in its ascending list, a cell of its own for every entry and the palette's material shared | the pairings of a key and a record and the floor queries | 672 | 704 | 32 B |
 | `headerBytes` | an authority and three counters, all at their largest | one | 105 | 128 | 23 B |
 
-The read facts at their ceiling (4,096 of the largest kind) retain 946,336 of `maxReadFactBytes` (1,048,576). The terms of the charge
+The read facts at their ceiling (3,628, each a link to a source node) retain 837,488 of `maxReadFactBytes` (1,048,576). The terms of the charge
 with no heap structure behind them are LEDGER terms, named as such and not measured: `ramPagePins` (16 a window page), the
 continuation's base (1,024 + 8 a window page), the 4,096-byte scratch, and the descriptor records of the admission.
 
@@ -1434,7 +1436,7 @@ kin) is an accounting limit of that package, a bound it checks its own work agai
 edit bound is **367** pages. (3) The sum of every component's worst case is an ACCOUNT bound, **6,028,336** bytes with the read facts at
 their ceiling, above the limit of one transaction. The one gate is `chargeFor`, which
 refuses (`TxnRamExceeded`) a plan whose own total is past the limit. The promised extremes are each planned and fit: the minimum
-edit needs **4,772,336** bytes and a discovery unit **3,697,572** of 4,784,128.
+edit needs **4,778,870** bytes and a discovery unit **3,701,928** of 4,784,128.
 
 ### Edit-bank admission
 
