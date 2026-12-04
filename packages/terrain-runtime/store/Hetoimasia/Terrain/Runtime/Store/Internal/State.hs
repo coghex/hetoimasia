@@ -136,6 +136,9 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.State
   , pinsWith
   , rootsFromPins
   , Taking (..)
+  , RootCrcs (..)
+  , rootCrcs
+  , crcList
   , headerAgrees
   , RootRef (..)
   , pinsFrom
@@ -294,8 +297,8 @@ pageSetElemBytes ∷ Int
 pageSetElemBytes = 64
 
 -- | The accounted bytes of the committed root record: its fixed fields, the request of a build and the loose list at its cap, a list of
--- page numbers ('pageListCellBytes' each, more than a cell measures). MEASURED whole, with a build live and every page listed: 43,156
--- bytes. A root set is retained whole by the store and, as the next root set, by the plan that builds it.
+-- page numbers ('pageListCellBytes' each, more than a cell measures). The suite's @Memory@ regression measures it
+-- whole, with a build live and every page listed. A root set is retained whole by the store and, as the next root set, by the plan that builds it.
 rootRecordBytes ∷ Int
 rootRecordBytes = 512 + requestBytes + looseCap * pageListCellBytes
 
@@ -755,12 +758,24 @@ data Roots = Roots
   , rFinished ∷ !Word64
   -- ^ The obligations a closure finished that 'TreeTodo' still holds: the header counts the same ('headerAgrees').
   , rLoose ∷ [PageNo]
-  , rRootCrcs ∷ [(TreeId, Word32)]
+  , rRootCrcs ∷ !RootCrcs
   -- ^ The checksum each tree's root page must carry, as published with the root: the anchor of the
   -- checksum chain (an internal entry records its child's, the root record records the roots'). A tree
   -- with no entry here is read unchecked (a root set made by hand).
   }
   deriving stock (Eq, Show)
+
+-- | The checksums of a root set. Every part is strict, so one that exists holds the numbers themselves and nothing of the pages they were
+-- read from.
+data RootCrcs = NoCrcs | RootCrc !TreeId {-# UNPACK #-} !Word32 !RootCrcs
+  deriving stock (Eq, Show)
+
+rootCrcs ∷ [(TreeId, Word32)] → RootCrcs
+rootCrcs = foldr (uncurry RootCrc) NoCrcs
+
+crcList ∷ RootCrcs → [(TreeId, Word32)]
+crcList NoCrcs = []
+crcList (RootCrc t c more) = (t, c) : crcList more
 
 -- | What 'TreeWork' is for. There is one at a time: a build begins only when the last one's records are gone.
 data Private
@@ -812,7 +827,7 @@ withRecordRoots staged r =
 
 -- | What a window must hold for a root set: the checksum each root page carries, by page number.
 rootTrust ∷ Roots → [(PageNo, Word32)]
-rootTrust r = [(p, c) | (t, c) ← rRootCrcs r, Just p ← [rootOf r t]] ++ (case rPrivate r of Building _ next _ → pinTrust next; _ → [])
+rootTrust r = [(p, c) | (t, c) ← crcList (rRootCrcs r), Just p ← [rootOf r t]] ++ (case rPrivate r of Building _ next _ → pinTrust next; _ → [])
 
 -- | The same for the record roots a reader pins.
 pinTrust ∷ Pins → [(PageNo, Word32)]
@@ -840,7 +855,7 @@ emptyRoots arena =
     , rHeld = 0
     , rFinished = 0
     , rLoose = []
-    , rRootCrcs = []
+    , rRootCrcs = NoCrcs
     }
 
 -- | One tree's root as a reader pins it: no root, or its page and, when the root record published one, the
@@ -874,14 +889,14 @@ pinsFrom r = Pins (rVersion r) (ref TreeRuns) (ref TreeLinks) (ref TreeTodo) (re
   where
     ref t = case rootOf r t of
       Nothing → NoRoot
-      Just page → maybe (RootUnchecked page) (RootRef page) (lookup t (rRootCrcs r))
+      Just page → maybe (RootUnchecked page) (RootRef page) (lookup t (crcList (rRootCrcs r)))
 
 -- | Committed roots whose record roots are the pinned ones, with their checksums.
 rootsFromPins ∷ Pins → Roots → Roots
 rootsFromPins p r =
   (withRecordRoots [(t, pinRootOf t p) | t ← recordTrees] r)
     { rFinished = pinFinished p
-    , rRootCrcs = [(t, c) | (t, c) ← rRootCrcs r, t `notElem` recordTrees] ++ [(t, c) | t ← recordTrees, RootRef _ c ← [pinRef t p]]
+    , rRootCrcs = rootCrcs ([(t, c) | (t, c) ← crcList (rRootCrcs r), t `notElem` recordTrees] ++ [(t, c) | t ← recordTrees, RootRef _ c ← [pinRef t p]])
     }
 
 -- | Pins whose record roots are those a step staged: a page the step wrote is found with its checksum, and any other is as it was.

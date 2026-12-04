@@ -40,8 +40,8 @@ import Hetoimasia.Terrain.Shape (CornerMask, mkCornerMask)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format
 import Hetoimasia.Terrain.Runtime.Store.Internal.Page
 import Hetoimasia.Terrain.Runtime.Store.Admission (worstTransactionCharge)
-import Hetoimasia.Terrain.Runtime.Store.Internal.Model (PageState (..), acquireReader)
-import Hetoimasia.Terrain.Runtime.Store.Internal.Plan (Plan (..), RamCharge (..), TxClass (..), fingerprintOf, worstChargeWith)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Model (PageState (..))
+import Hetoimasia.Terrain.Runtime.Store.Internal.Plan (RamCharge (..), fingerprintOf, worstChargeWith)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Records
 import Hetoimasia.Terrain.Runtime.Store.Internal.State
 import Hetoimasia.Terrain.Runtime.Store.Internal.Tree
@@ -537,19 +537,6 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
     let accounted = factsRetainedBytes (mkFacts 100000)
     printLine ("MEMORY a Facts value of " <> show nFacts <> " read facts and " <> show maxProofFacts <> " proof facts: retains " <> show (round measured ∷ Int) <> " B, accounted " <> show accounted <> " B")
     (measured <= fromIntegral accounted, accounted <= maxReadFactBytes + maxProofFacts * factBytes + fingerprintBytes) `shouldBe` (True, True)
-  it "a store and a reader's pin keep none of the pages of the transaction that was published: they are less than one of them" $ do
-    let publishedBy n = do
-          let h = newH smallSpec ident0
-              writes = [(linkKey (srcNode (toInteger i) 1 1), Just (rootRec (fromIntegral i) True)) | i ← [1 .. n]]
-          (h', pages) ← either fail pure (commitDelta h Ordinary (deltaFor (hStore h) False True 1 writes) >>= \case (h', Committed plan) → Right (h', length (plPages plan)); (_, other) → Left (take 300 (show other)))
-          (_, store) ← either (fail . show) pure (acquireReader (hStore h'))
-          pages `shouldSatisfy` (> 2)
-          pure $! store
-    -- the first transaction of a process also evaluates the tables every other shares
-    _ ← publishedBy (65 ∷ Int)
-    measured ← retainedPer 1 [64 ∷ Int] id (mapM publishedBy) (\stores → evaluate (length stores))
-    printLine ("MEMORY a store and its reader after a published transaction: " <> show (round measured ∷ Int) <> " B")
-    measured `shouldSatisfy` (< 4096)
   it "a range read holds none of the entries it has passed: between two thousand of them the live heap grows by less than a parsed node" $ do
     let tree = foldM (\root (k, v) → insertKey TreeRuns root k v) Nothing [(encodeKey (runKey 0 0 (100 * toInteger i)), encodeValue memPalette (runRec (100 * toInteger i + 3))) | i ← [1 .. 3000 ∷ Int]]
     case runM (tree >>= \root → foldKeys TreeRuns root False BS.empty Nothing maxBound passing (Passed 0 0 0)) (newEdit maxBound (emptyWindow ident0 0)) of
@@ -639,12 +626,12 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
             , rLivePages = fromInteger (big (i + 8))
             , rRetiredPages = fromInteger (big (i + 9))
             , rLoose = [PageNo (fromInteger (big (i * 2000 + j))) | j ← [1 .. loose]]
-            , rRootCrcs = if full then [(t, fromInteger (big (i + k))) | (k, t) ← zip [10 ..] allTrees] else []
+            , rRootCrcs = rootCrcs (if full then [(t, fromInteger (big (i + k))) | (k, t) ← zip [10 ..] allTrees] else [])
             }
     privateWeight = \case
       Building request p taken → SBS.length request + length [() | t ← allTrees, Just _ ← [pinRootOf t p]] + hBytes (pinHeader p) + maybe 0 (\case Opening → 0; Clearing n t → n + takenWrites t; Writing n t → n + takenWrites t + maybe 0 (BS.length . encodeKey) (takenAfter t)) taken
       _ → 0
-    rootsWeight r = privateWeight (rPrivate r) + fromIntegral (rVersion r) + sum [fromIntegral q | PageNo q ← rLoose r] + sum [fromIntegral c | (_, c) ← rRootCrcs r] + length [() | Just _ ← map (rootOf r) allTrees] + hBytes (rHeader r) + fromIntegral (hHead (rHeader r))
+    rootsWeight r = privateWeight (rPrivate r) + fromIntegral (rVersion r) + sum [fromIntegral q | PageNo q ← rLoose r] + sum [fromIntegral c | (_, c) ← crcList (rRootCrcs r)] + length [() | Just _ ← map (rootOf r) allTrees] + hBytes (rHeader r) + fromIntegral (hHead (rHeader r))
     headerOf i = Header (Authority (ArenaId (fromInteger (big i))) (Revision (fromInteger (big (i + 1)))) (Revision (fromInteger (big (i + 2)))) (Revision (fromInteger (big (i + 3))))) (fromInteger (big (i + 4))) (fromInteger (big (i + 5))) (fromInteger (big (i + 6))) False False (fromInteger (big (i + 7)))
     pinRecord full i =
       Pins

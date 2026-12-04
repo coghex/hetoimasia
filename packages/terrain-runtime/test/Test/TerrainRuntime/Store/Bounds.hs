@@ -250,7 +250,7 @@ spec = describe "transaction bounds, exactly and one past, and work independent 
         disk = foldl (\dk pg → diskWrite (pgNo pg) (either (error . show) id (encodePage ident0 pg)) dk) (hDisk h0) pages
         total = fromIntegral (length pages) ∷ Word64
         roots0 = storeRoots (hStore h0)
-        roots = roots0 {rVersion = 1, rRuns = Just (PageNo (fromIntegral leaves + 2)), rHw = total, rLivePages = total, rRootCrcs = [(TreeRuns, childCrc (childOf rootPage))]}
+        roots = roots0 {rVersion = 1, rRuns = Just (PageNo (fromIntegral leaves + 2)), rHw = total, rLivePages = total, rRootCrcs = rootCrcs [(TreeRuns, childCrc (childOf rootPage))]}
         store = storeFromRoots (hCfg h0) ident0 roots
         h = h0 {hStore = store, hDisk = disk}
         delta = deltaFor store True False 1 [(leafKey l 5, Just (runRec 509)) | l ← [0 .. leaves - 1]]

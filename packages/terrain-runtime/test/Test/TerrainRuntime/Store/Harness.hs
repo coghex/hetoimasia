@@ -461,7 +461,7 @@ noTailOf h = do
       leaf = Page TreeFree 0 (PageNo (usable - 1)) (Leaf [encodeFree hw len])
   if rFree roots /= Nothing then Left "the store already has free extents" else Right ()
   bytes ← either (Left . show) Right (encodePage (hIdent h) leaf)
-  let roots' = roots {rFree = Just (PageNo (usable - 1)), rFreePages = len, rHw = usable, rLivePages = rLivePages roots + 1, rRootCrcs = rRootCrcs roots ++ [(TreeFree, getLe32' bytes 4092)]}
+  let roots' = roots {rFree = Just (PageNo (usable - 1)), rFreePages = len, rHw = usable, rLivePages = rLivePages roots + 1, rRootCrcs = rootCrcs (crcList (rRootCrcs roots) ++ [(TreeFree, getLe32' bytes 4092)])}
   Right h {hStore = modifyRoots (const roots') (hStore h), hDisk = diskWrite (PageNo (usable - 1)) bytes (hDisk h)}
 
 -- | 'noTailOf', the first pages of the free extent holding old versions of leaves of a tree of the store (one
@@ -505,7 +505,7 @@ withBoundaryOrder records h = h {hStore = modifyRoots (const roots') (hStore h),
     top = last pages
     made = fromIntegral (length pages)
     write disk pg = diskWrite (pgNo pg) (bytesOf pg) disk
-    roots' = roots0 {rOrder = Just (pgNo top), rHw = rHw roots0 + made, rLivePages = rLivePages roots0 + made, rRootCrcs = rRootCrcs roots0 <> [(TreeOrder, crcOf top)]}
+    roots' = roots0 {rOrder = Just (pgNo top), rHw = rHw roots0 + made, rLivePages = rLivePages roots0 + made, rRootCrcs = rootCrcs (crcList (rRootCrcs roots0) <> [(TreeOrder, crcOf top)])}
 
 -- | Make the checksums above a page agree with the page as it is on the disk now.
 resignChain ∷ H → PageNo → H
@@ -517,7 +517,7 @@ resignChain h0 p0 = foldl (\h t → resign h t p0) h0 allTrees
     decodeAt h p = either (const Nothing) Just . decodePage ident total p =<< diskRead (hDisk h) p
     resign h t p
       | rootOf (storeRoots (hStore h)) t == Just p =
-          maybe h (\c → h {hStore = modifyRoots (\r → r {rRootCrcs = [(t', c') | (t', c') ← rRootCrcs r, t' /= t] ++ [(t, c)]}) (hStore h)}) (crcOf h p)
+          maybe h (\c → h {hStore = modifyRoots (\r → r {rRootCrcs = rootCrcs ([(t', c') | (t', c') ← crcList (rRootCrcs r), t' /= t] ++ [(t, c)])}) (hStore h)}) (crcOf h p)
       | otherwise = case [(q, es) | Just root ← [rootOf (storeRoots (hStore h)) t], q ← descend h root, Just (Page _ _ _ (Inner es)) ← [decodeAt h q], any ((== p) . childPage . snd) es] of
           ((q, es) : _) → case (crcOf h p, decodeAt h q) of
             (Just c, Just (Page tt lv _ _)) →

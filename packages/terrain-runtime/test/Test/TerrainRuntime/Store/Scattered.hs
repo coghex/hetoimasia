@@ -175,7 +175,7 @@ scatteredWithTall tall frag fin noTail = (h, firstKeys, ref)
         , rHw = hw
         , rLivePages = fromIntegral (length livePagesList)
         , rRetiredPages = fromIntegral retiredCount
-        , rRootCrcs = [(TreeLinks, crcOf linkRoot), (TreeRetire, crcOf retireRoot)] ++ [(TreeFree, crcOf freeRootPage) | frag]
+        , rRootCrcs = rootCrcs ([(TreeLinks, crcOf linkRoot), (TreeRetire, crcOf retireRoot)] ++ [(TreeFree, crcOf freeRootPage) | frag])
         , rFree = if frag then Just (pgNo freeRootPage) else Nothing
         , rFreePages = if frag then extentLen + fromIntegral (length freeSingles) else 0
         }

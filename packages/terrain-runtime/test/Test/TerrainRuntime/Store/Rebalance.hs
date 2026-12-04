@@ -70,7 +70,7 @@ deepStore perLeaf counts = (h, ref, counts)
     disk = foldl (\dk pg → diskWrite (pgNo pg) (either (error . show) id (encodePage ident0 pg)) dk) (hDisk h0) pages
     total = fromIntegral (length pages) ∷ Word64
     roots0 = storeRoots (hStore h0)
-    roots = roots0 {rVersion = 1, rRuns = Just (pgNo rootPage), rHw = total, rLivePages = total, rRootCrcs = [(TreeRuns, crcOf rootPage)]}
+    roots = roots0 {rVersion = 1, rRuns = Just (pgNo rootPage), rHw = total, rLivePages = total, rRootCrcs = rootCrcs [(TreeRuns, crcOf rootPage)]}
     h = withBoundaryOrder (Map.toList ref) h0 {hStore = storeFromRoots (hCfg h0) ident0 roots, hDisk = disk}
     ref = Map.fromList [(leafKey l i, recOf i) | l ← [0 .. leaves - 1], i ← [1 .. perLeaf]]
 

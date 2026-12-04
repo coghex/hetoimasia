@@ -1212,11 +1212,12 @@ sealRoots ∷ Roots → [(PageNo, ByteString)] → Roots → Roots
 sealRoots before encoded next =
   next
     { rRootCrcs =
-        [ (t, c)
-        | t ← allTrees
-        , Just no ← [rootOf next t]
-        , Just c ← [maybe (lookup t (rRootCrcs before)) (Just . pageCrcOf) (lookup no encoded)]
-        ]
+        rootCrcs
+          [ (t, c)
+          | t ← allTrees
+          , Just no ← [rootOf next t]
+          , Just c ← [maybe (lookup t (crcList (rRootCrcs before))) (Just . pageCrcOf) (lookup no encoded)]
+          ]
     }
 
 checkWindow ∷ Bounds → StoreIdentity → Roots → Window → P ()
