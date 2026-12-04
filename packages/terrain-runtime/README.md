@@ -1118,6 +1118,8 @@ the pages of every step decode. Readers see the committed version until then and
 | A step larger than a limit | planned again with half the work; at the smallest unit, the capacity refusal with its need and its limit |
 | Too little backing for a step | `BuildExhausted`: the plan ends the build, the records and their obligations stand, and maintenance gives the build's pages back; if that plan does not fit its limits, its own refusal |
 | Records that contradict each other, a header that miscounts its finished obligations, or a candidate's that miscounts its bytes | an `Integrity` refusal, before anything is staged |
+| A build whose control record says it is complete, but whose candidate does not hold the cells the request asks for | an `Integrity` refusal at the switch: the committed version stands |
+| A stored boundary count above 2^34 (`maxBoundCount`), a held change past 2^30 either way (`maxBoundChange`), or an addition that would pass the first | an integrity failure: nothing is added, written or answered |
 
 The records of a build are the owner's: no reader, lookup or replay reads them. A page the candidate made and a base page it replaced are each listed in
 the work tree, which every proof that a page is free consults.
@@ -1389,8 +1391,8 @@ maximum; the thin ones are named in the table.
 | `factBytes` | the constructor with the most fields | every `Fact` constructor | 72 (`FactOutOf`) | 80 | 8 B |
 | `pageListCellBytes` | a cons cell and a boxed number | list of page numbers | 40 | 48 | 8 B |
 | `pageSetElemBytes` | a set node, the boxed number and the pointers | set of page numbers (the replaced pages of an edit) | 56 | 64 | 8 B |
-| `rootRecordBytes` | every root present, the header at its largest, five checksums, the loose list at its cap of 1,024 distinct pages | with and without roots, with and without the loose list | 41,746 | 49,664 (512 + 1,024 cells) | 7,918 B |
-| `readerRecordBytes` | all three pinned roots, three checksums and the pinned version's header | with and without | 553 | 640 | 87 B |
+| `rootRecordBytes` | every root present, the header at its largest, five checksums, the loose list at its cap of 1,024 distinct pages | with and without roots, with and without the loose list | 42,749 | 49,664 (512 + 1,024 cells) | 6,915 B |
+| `readerRecordBytes` | all three pinned roots, three checksums and the pinned version's header | with and without | 353 | 640 | 287 B |
 | `writeRetainedBytes` | a source-node key and a source-node child, each with ALL THREE optional coordinates populated, held three times at once (the candidate's list, the planner's map, its canonical list) | every one of the 32 pairings of a key kind and a record kind the planner accepts | 560 (272 with no optional coordinate) | 640 | 80 B |
 | `hotNodeBytes` | the densest valid page of any tree: 270 changes of 9 + 4 bytes fill a leaf of the pending tree | the densest leaf and internal page of every tree and kind | 30,339 | 32,768 | 2,429 B |
 | `pageStateEntryBytes` | every state is nullary: one cost | the four states | 64 | 80 | 16 B |
@@ -1398,7 +1400,7 @@ maximum; the thin ones are named in the table.
 | `writtenPageBytes` | a plan's page list holds a cons cell, a tuple, a page number and a pinned buffer around each 4,096 bytes | tree leaf, tree internal, retirement list at its cap | 4,245 | 4,288 | **43 B (thin)** |
 | a `Facts` value | N packed read facts at the largest kind, N proof facts of the largest constructor (a LIST there, not the window's set), the worst fingerprint | reads 224 B each (own charge 233); proof facts 56 B each (80); one fingerprint of a live build with 16 readers, each on a version of its own, 8,533 B (`fingerprintBytes` 9,216) | a Facts of 3,628 reads and 1,088 proof facts: 905,000 | 941,580 (`factsRetainedBytes`) | 36,580 B |
 | `typedReadBytes` | a floor answer that found one level of an exact cell naming a source node, as #661's core holds a read: in the floor map and as its record, each in its ascending list, a cell of its own for every entry and the palette's material shared | the pairings of a key and a record and the floor queries | 672 | 704 | 32 B |
-| `headerBytes` | an authority and three counters, all at their largest | one | 105 | 128 | 23 B |
+| `headerBytes` | an authority and three counters, all at their largest | one | 113 | 128 | 15 B |
 
 The read facts at their ceiling (3,628, each a link to a source node) retain 837,488 of `maxReadFactBytes` (1,048,576). The terms of the charge
 with no heap structure behind them are LEDGER terms, named as such and not measured: `ramPagePins` (16 a window page), the
