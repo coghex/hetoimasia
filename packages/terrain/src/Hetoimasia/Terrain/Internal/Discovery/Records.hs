@@ -227,9 +227,10 @@ data Authority = Authority
 -- and never cleared: from then on a void with no old void to keep is named by its birth
 -- ('BornNode'), because a void can die and a position can be opened again. 'hRebuilt' is set by
 -- the first closure and never cleared: only then is an 'Area' looked for. 'hConsumed' counts the
--- sequences in the window that a closure finished.
+-- sequences in the window that a closure finished. 'hAuthority' is unpacked so that a header
+-- retains no more than 'headerBytes'.
 data Header = Header
-  { hAuthority ∷ !Authority
+  { hAuthority ∷ {-# UNPACK #-} !Authority
   , hHead ∷ !Word64
   , hTail ∷ !Word64
   , hBytes ∷ !Int
