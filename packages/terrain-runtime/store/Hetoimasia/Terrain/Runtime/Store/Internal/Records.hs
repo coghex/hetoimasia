@@ -127,7 +127,7 @@ import Hetoimasia.Terrain.Palette (Palette, mkPackedBits, packCell, packedBits, 
 import Hetoimasia.Terrain.Residency (Revision (..))
 import Hetoimasia.Terrain.Shape (cornerMaskValue, mkCornerMask)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format
-import Hetoimasia.Terrain.Runtime.Store.Internal.Ranges (Encoding (..), Field (..), be64, biased, le16, le32, le64, storedAt, tagAt, tagOf, within)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Ranges (Encoding (..), Field (..), be64, biased, le16, le32, le64, pageAt, storedAt, tagAt, tagOf, within)
 
 -- | The lowest supported level, @-2^62@.
 levelMin ∷ Integer
@@ -481,11 +481,15 @@ decodeBoundChange v
 encodeFree ∷ Word64 → Word64 → (ByteString, ByteString)
 encodeFree start len = (be64 start, be64 len)
 
+-- | A page number in the page space.
+page ∷ Word64 → ByteString → Int → Maybe Word64
+page total bs off = either (const Nothing) Just (pageAt total Be64 bs off)
+
 -- | A free extent from its bytes, with the page space it must lie in.
 decodeFree ∷ Word64 → ByteString → ByteString → Maybe (Word64, Word64)
 decodeFree total k v
   | BS.length k == 8 && BS.length v == 8 = do
-      start ← storedAt PageNumber Be64 k 0
+      start ← page total k 0
       len ← storedAt ExtentPages Be64 v 0
       if toInteger start + toInteger len <= toInteger total then Just (start, len) else Nothing
 decodeFree _ _ _ = Nothing
@@ -506,10 +510,10 @@ decodeRetire ∷ Word64 → ByteString → ByteString → Maybe (Word64, Retire)
 decodeRetire total k v
   | isRetireEntryKey k && BS.length v == retireEntryValueBytes = do
       version ← storedAt Version Be64 k 1
-      p ← storedAt PageNumber Be64 v 0
+      p ← page total v 0
       c ← storedAt ListedPages Le16 v 8
       d ← storedAt DonePages Le16 v 10
-      if p < total && d < c then Just (version, Retire (PageNo p) c d) else Nothing
+      if d < c then Just (version, Retire (PageNo p) c d) else Nothing
 decodeRetire _ _ _ = Nothing
 
 -- | The key under which the retirement tree records that a page is retired and not yet
@@ -532,9 +536,9 @@ isRetireEntryKey k = BS.length k == retireKeyBytes && tagAt k 0 == tagOf retireE
 decodeRetiredPage ∷ Word64 → ByteString → ByteString → Maybe (Word64, Word64)
 decodeRetiredPage total k v
   | BS.length k == retireKeyBytes && tagAt k 0 == tagOf retirePageTag && BS.length v == 8 = do
-      p ← storedAt PageNumber Be64 k 1
+      p ← page total k 1
       version ← storedAt Version Be64 v 0
-      if p < total then Just (p, version) else Nothing
+      Just (p, version)
 decodeRetiredPage _ _ _ = Nothing
 
 -- ---------------------------------------------------------------------------

@@ -645,7 +645,7 @@ planBuildStepWith = planBuildStepThrough id id
 -- | The same, reading the private records and the candidate's records through the functions given.
 planBuildStepThrough ∷ (Discovery.WorkProvider → Discovery.WorkProvider) → (Provider → Provider) → Bounds → Env → Store → Window → BuildStep
 planBuildStepThrough throughWork throughRecords bounds env s win0 = case rPrivate roots of
-  Building request next taken → case withWindow s win0 (const (maybe (work request next) (publishing . takes request next) taken)) of
+  Building request next taken → case withWindow s win0 (const (maybe (work next) (publishing . takes request next) taken)) of
     Refused (Capacity why@DiskFull {}) → case planDiscard bounds (sIdent s) roots (pinnedRoots s) win of
       refused@(Refused _) → BuildBy refused
       discard → BuildExhausted why discard
@@ -670,14 +670,12 @@ planBuildStepThrough throughWork throughRecords bounds env s win0 = case rPrivat
       | otherwise = planned
     contradiction = Refused (Integrity (RecordsContradict TreeWork))
     -- the next private records, with the header the build is pinned to
-    work request next =
+    work next =
       let hdr = pinHeader next
           prov = providerFacts (below s win) hdr (committedRoot s)
-          written rs ws = smaller (settleReads bounds fp win rs (prepare bounds s win (Preparation CandidateKept (workEntries s ws) Nothing [])))
+          written rs ws = smaller (settleReads bounds fp win rs (prepare bounds s win (Preparation CandidateKept (workEntries s ws) (completed ws) [])))
        in case stepClosureWithin units env hdr prov private allow {allowWrites = closureStepUnits} of
             (Left refusal, _) → Refused (refusalOf refusal)
-            -- the step read the control record
-            (Right ClosureFinished, _) → publishing (either unfinished (takes request next . Clearing 0 . snd) opened)
             (Right (ClosureAdvanced ws), rs) → written rs ws
             -- the units before it stand, so a full window writes them instead of waiting
             (Right (ClosureSuspended missing ws), rs)
@@ -685,7 +683,9 @@ planBuildStepThrough throughWork throughRecords bounds env s win0 = case rPrivat
               | otherwise → case missing of
                   MissingTerrain asked → waitingWith bounds fp win (readsAt s win rs asked) (missingAt' asked)
                   MissingPrivate key → waiting bounds fp win rs (missingWork (below s win) roots key)
-            (Right ClosureOutdated, _) → contradiction
+            -- the roots say when the records are complete
+            (Right _, _) → contradiction
+    completed ws = if Discovery.Complete `elem` [Discovery.progressPhase p | (_, Just (Discovery.WorkState p)) ← ws] then Just Opening else Nothing
     missingAt' asked = missingPage (below s win) (rHeader roots) (committedRoot s) asked
     -- the candidate's own trees take the next outputs, or fold the boundary changes they hold first
     takes request next taken = case candidateHeld win (pinRootOf TreePending next) pendingSoftCap of
@@ -693,6 +693,7 @@ planBuildStepThrough throughWork throughRecords bounds env s win0 = case rPrivat
       Right held
         | held > pendingSoftCap → smaller (prepare bounds s win (Preparation (CandidateFolds (min foldUnitEntries units)) [] (Just taken) []))
         | otherwise → case taken of
+            Opening → either unfinished (clear 0 [] units . snd) opened
             Clearing grown t → clear grown [] units t
             Writing grown t → go grown [] units t
       where

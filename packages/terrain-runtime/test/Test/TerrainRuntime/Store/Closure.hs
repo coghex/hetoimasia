@@ -478,12 +478,12 @@ spec = describe "closures through the page-resident store" $ do
   it "refuses a publication that may read fewer records than one of its steps can, and publishes with that many" $ do
     run ← worked
     let reading n = Pace standardBounds {bdMaxReads = n} 0
-        refused h = either id (const "a step") (step (reading (publicationReads - 1)) (runEnv run) h)
-        short = "CapacityBlocked CapacityReads " <> show publicationReads <> " " <> show (publicationReads - 1)
+        -- from no page at all, and with no page asked for
+        refused h = [why | n ← [0, publicationReads - 1], BuildBy (Refused why) ← [planBuildStepWith standardBounds {bdMaxReads = n} (runEnv run) (hStore h) (storeWindow (hStore h))], ("CapacityBlocked CapacityReads " <> show publicationReads <> " " <> show n) `isInfixOf` show why]
     -- before its first output, and with every output taken
     complete ← must (begin run (entriesOf run [(tile 8 8 4, stone)]) >>= until' (== Closing Complete) (runEnv run))
-    refused complete `shouldSatisfy` isInfixOf short
-    beforeLast run complete >>= \h → refused h `shouldSatisfy` isInfixOf short
+    refused complete `shouldSatisfy` ((== 2) . length)
+    beforeLast run complete >>= \h → refused h `shouldSatisfy` ((== 2) . length)
     -- with that many it ends as it does with the standard allowance
     (least, _, _) ← must (finish (reading publicationReads) (runEnv run) complete)
     (most, _, _) ← must (finish brisk (runEnv run) complete)
@@ -518,9 +518,10 @@ spec = describe "closures through the page-resident store" $ do
     (_, refusedOutput) ← must (runOut brisk (runEnv run) output)
     refusedOutput `shouldSatisfy` isInfixOf "MalformedValue"
     -- the run a build is at
-    cursor ← withControl (\p → p {progressPhase = Runs Nothing (Just (Open (columnAt 8 8) 4 5 (PieceRun (RunValue (BodyExact Air) Nothing))))}) complete
-    (_, refusedCursor) ← must (runOut brisk (runEnv run) cursor)
-    refusedCursor `shouldSatisfy` isInfixOf "RecordsContradict TreeWork"
+    let at cell = withControl (\p → p {progressPhase = Runs Nothing (Just (Open (columnAt 8 8) 4 5 (PieceRun (RunValue (BodyExact cell) Nothing))))}) complete
+        control = fromWork (`workRecord` WorkProgress)
+    at stone >>= \h → control h `shouldSatisfy` either (const False) isJust
+    at Air >>= \h → control h `shouldSatisfy` either (isInfixOf "RecordsContradict TreeWork") (const False)
     -- the build itself goes on from its stored request alone
     (done, _, _) ← must (finish brisk (runEnv run) complete)
     placeOf done `shouldBe` Right Ended

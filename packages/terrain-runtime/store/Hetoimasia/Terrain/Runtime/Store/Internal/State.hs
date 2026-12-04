@@ -780,7 +780,9 @@ data Private
 -- | What the candidate of a complete preparation has taken. Every run an output writes is cleared first, so what the candidate holds after
 -- any step is part of the base or part of the result, and can be read back. Each has the change in retained bytes its writes have made.
 data Taking
-  = Clearing !Int !ClosureTaken
+  = -- | Nothing yet: the preparation is complete.
+    Opening
+  | Clearing !Int !ClosureTaken
   | Writing !Int !ClosureTaken
   deriving stock (Eq, Show)
 

@@ -69,6 +69,7 @@ import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS hiding (head, index, last, uncons, unpack, unsnoc)
 import qualified Data.ByteString.Char8 as BC
 import Data.Bifunctor (bimap, first)
+import Data.Either (isRight)
 import Data.Maybe (isJust)
 import Data.Word (Word32, Word64, Word8)
 import Hetoimasia.Terrain.Discovery (RecordKey (..), recordRun, touchingRunsJoin)
@@ -76,7 +77,7 @@ import Hetoimasia.Terrain.Palette (Palette)
 import Hetoimasia.Terrain.Residency (ArenaId (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Crc32c (crc32c)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format
-import Hetoimasia.Terrain.Runtime.Store.Internal.Ranges (Encoding (..), Field (..), changeRoom, heldAt, maxPendingEntries, readAt, storedAt, tagAt, tagOf, within)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Ranges (Encoding (..), Field (..), changeRoom, heldAt, maxPendingEntries, pageAt, readAt, storedAt, tagAt, tagOf, within)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Records
 import Hetoimasia.Terrain.Runtime.Store.Internal.WorkRecords (decodeWorkKey, privatePageOf, validWorkEntry)
 
@@ -269,8 +270,8 @@ decodePage ident total expected bs
           version ← first (const MalformedValue) (readAt Version Le64 payload 0)
           (version,) <$> traverse (reference self payload) [8 + 8 * i | i ← [0 .. n - 1]]
     reference self from off = do
-      child@(PageNo c) ← bimap (BadReference . PageNo) PageNo (readAt PageNumber Le64 from off)
-      if child /= self && c < total then Right child else Left (BadReference child)
+      child ← bimap (BadReference . PageNo) PageNo (pageAt total Le64 from off)
+      if child /= self then Right child else Left (BadReference child)
 
 -- | The body of a page buffer that 'decodePage' already validated, parsed again without
 -- re-checking: a window keeps the validated buffer (4 KiB) and not a list of entries,
@@ -329,13 +330,13 @@ unpackBody isLeaf count0 payload0
 -- key decodes (a column, level and category within the coordinate range), a free extent's key
 -- is a page number, a retirement tree's key is a version or a retired page's marker and number.
 -- A separator that is not would make a descent skip records that exist and answer absent.
-validateSeparator ∷ TreeId → ByteString → Either PageError ()
-validateSeparator tree k = case tree of
-  TreeFree → ok (BS.length k == 8 && isJust (storedAt PageNumber Be64 k 0))
-  TreeRetire → ok (BS.length k == retireKeyBytes && (tagAt k 0 == tagOf retireEntryTag && isJust (storedAt Version Be64 k 1) || tagAt k 0 == tagOf retirePageTag && isJust (storedAt PageNumber Be64 k 1)))
+validateSeparator ∷ Word64 → TreeId → ByteString → Either PageError ()
+validateSeparator total tree k = case tree of
+  TreeFree → ok (BS.length k == 8 && isRight (pageAt total Be64 k 0))
+  TreeRetire → ok (BS.length k == retireKeyBytes && (tagAt k 0 == tagOf retireEntryTag && isJust (storedAt Version Be64 k 1) || tagAt k 0 == tagOf retirePageTag && isRight (pageAt total Be64 k 1)))
   TreePending → ok (decodeBound k /= Nothing)
   TreeOrder | not (isAreaKey k) → ok (decodeBound k /= Nothing || decodeAreaGroup k /= Nothing || isAreaCellKey k)
-  TreeWork → ok (decodeWorkKey k /= Nothing || privatePageOf k /= Nothing)
+  TreeWork → ok (decodeWorkKey k /= Nothing || privatePageOf total k /= Nothing)
   _ → ok (decodeKey tree k /= Nothing)
   where
     ok b = if b then Right () else Left MalformedKey
@@ -351,7 +352,7 @@ validateBody palette tree total (Page _ _ _ body) = case body of
   Inner es → do
     increasing (map fst es)
     -- a separator is a key of the tree it indexes (the least key its child may hold)
-    mapM_ (validateSeparator tree . fst) es
+    mapM_ (validateSeparator total tree . fst) es
   List _ ps → if and (zipWith (<) ps (drop 1 ps)) then Right () else Left KeyOrder
   where
     entry k v

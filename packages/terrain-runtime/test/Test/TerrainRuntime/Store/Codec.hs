@@ -687,6 +687,9 @@ spec = describe "the private page codec against independent bytes" $ do
     [reads' 3 (be64' 99) (be64' 1), reads' 3 (be64' 99) (be64' 2)] `shouldBe` [True, False]
     [retires 99 1 0, retires 100 1 0] `shouldBe` [True, False]
     [reads' (treeCode TreeWork) (BS.cons 9 (be64' n)) (BS.replicate 4 0) | n ← [99, 100]] `shouldBe` [True, False]
+    -- and where an internal page has it as a separator, over a child there is
+    let parts tree k = either (const False) (const True) (decodePage ident0 100 (PageNo 5) (buildPage 1 7 5 2 tree 1 1 (BS.concat [BS.singleton (fromIntegral (BS.length k)), k, le64' 9, le32' 0])))
+    [[parts 3 (be64' n), parts 4 (retiredKey (PageNo n)), parts (treeCode TreeWork) (BS.cons 9 (be64' n)), parts (treeCode TreeWork) (BS.cons 10 (be64' n))] | n ← [99, 100]] `shouldBe` [replicate 4 True, replicate 4 False]
     [request assigned, request emptyPalette] `shouldBe` [True, False]
     [reads' 0 run (airV 6), reads' 0 run (airV 5)] `shouldBe` [True, False]
     [retires 1 2 1, retires 1 2 2] `shouldBe` [True, False]

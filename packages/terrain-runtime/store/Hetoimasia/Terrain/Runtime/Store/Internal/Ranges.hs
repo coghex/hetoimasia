@@ -18,6 +18,7 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Ranges
   , written
   , readAt
   , storedAt
+  , pageAt
   , heldAt
   , Tag
   , tagOf
@@ -65,7 +66,7 @@ data Field
     DonePages
   | -- | The pages of a free extent, which ends within the store's pages ('decodeFree').
     ExtentPages
-  | -- | Less than the store's pages ('decodePage' for a page another names, 'decodeFree', 'decodeRetire', 'decodeRetiredPage', 'validWorkEntry').
+  | -- | Less than the store's pages ('pageAt').
     PageNumber
   | -- | The content revision in a name an edit or a closure gave: each advances it first. It is not past the header's ('recordAllowed').
     NameRevision
@@ -232,6 +233,10 @@ readAt field encoding bs off = if within field n then Right n else Left n
 storedAt ∷ Integral n ⇒ Field → Encoding n → ByteString → Int → Maybe n
 storedAt field encoding bs off = either (const Nothing) Just (readAt field encoding bs off)
 {-# INLINE storedAt #-}
+
+-- | A page number below the number of pages in the page space.
+pageAt ∷ Word64 → Encoding Word64 → ByteString → Int → Either Word64 Word64
+pageAt total encoding bs off = readAt PageNumber encoding bs off >>= \n → if n < total then Right n else Left n
 
 -- | A number of bytes a decode accepted, which checked its row, or of bytes no page holds; or one its reader compares ('Expected').
 heldAt ∷ Field → Encoding n → ByteString → Int → n

@@ -1051,7 +1051,7 @@ planRecords bounds cfg ident roots pins staging win0 cls cand = settleAt bounds 
     soleMark own pg = indexed roots (const (DoubleFree pg)) (DoubleFree pg) [k | k ← [minBound .. maxBound], k /= ownMark] pg
       where
         ownMark = if pg `elem` own then PageMade else fromMaybe PageMade (lookup pg deleted)
-        deleted = [(pg', k) | Just p ← [preparation], (key, Nothing) ← prepEntries p, Just (k, pg') ← [privatePageOf key]]
+        deleted = [(pg', k) | Just p ← [preparation], (key, Nothing) ← prepEntries p, Just (k, pg') ← [privatePageOf (cfgUsablePages cfg) key]]
     writeEntry (root, edit) (key, value) = phase edit (maybe (deleteKey TreeWork root key) (insertKey TreeWork root key) value)
     -- the build after a step: a first one begins it, pinned to the committed roots, and one that empties the tree ends its cleanup
     unfinished (r, e) = (r, e, (0, 0))
@@ -1067,6 +1067,7 @@ planRecords bounds cfg ident roots pins staging win0 cls cand = settleAt bounds 
       }
       where
         counting = \case
+          Opening → Opening
           Clearing n taken → Clearing (n + grown) taken
           Writing n taken → Writing (n + grown) taken
     refOf encoded page = RootRef page . pageCrcOf <$> lookup page encoded
@@ -1402,7 +1403,7 @@ planMaintenancePinned bounds cfg ident roots pins win0
     units = min foldUnitEntries (windowWorkAtLeast 1 win0)
     drain kind = case firstEntries of
       Left out → settleAt bounds fp win (Left out)
-      Right entries → planPreparation bounds cfg ident roots pins Maintenance (Preparation CandidateKept [(k, Nothing) | (k, _) ← entries] Nothing [pg | (k, _) ← entries, Just (kind', pg) ← [privatePageOf k], kind' == kind]) win0
+      Right entries → planPreparation bounds cfg ident roots pins Maintenance (Preparation CandidateKept [(k, Nothing) | (k, _) ← entries] Nothing [pg | (k, _) ← entries, Just (kind', pg) ← [privatePageOf (cfgUsablePages cfg) k], kind' == kind]) win0
     firstEntries = do
       checkWindow bounds ident roots win
       fst <$> phase (planEdit bounds overlayBudgetRecord win) (rangeKeys TreeWork (fmap Disk (rWork roots)) False BS.empty Nothing units)
@@ -2095,7 +2096,7 @@ workAfter win roots key = do
   case found of
     Nothing → Right Nothing
     -- the pages a build answers for are above every private record
-    Just (k, _) | isJust (privatePageOf k) → Right Nothing
+    Just (k, _) | k >= privatePageKey PageMade (PageNo 0) → Right Nothing
     Just (k, v) → maybe (Left (Contradiction TreeWork)) (Right . Just) (decodeWorkKey k >>= \above → (above,) <$> decodeWork (windowPalette win) above v)
 
 -- | Why a private lookup is unavailable: the page to fetch, or an integrity failure.

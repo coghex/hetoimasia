@@ -43,6 +43,7 @@ import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS hiding (head, index, last, uncons, unpack, unsnoc)
 import Data.ByteString.Short (ShortByteString, toShort)
 import Data.Int (Int64)
+import Data.Maybe (isJust)
 import Data.Word (Word64)
 import Hetoimasia.Terrain.Cell (Cell, Column)
 import Hetoimasia.Terrain.Changes (CellReplacement (..))
@@ -51,7 +52,7 @@ import Hetoimasia.Terrain.Discovery
 import Hetoimasia.Terrain.Palette (Palette, mkPackedBits, packCell, packedBits, unpackCell)
 import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format
-import Hetoimasia.Terrain.Runtime.Store.Internal.Ranges (Encoding (..), Field (..), Tag, encodedBytes, fieldRange, storedAt, tagAt, tagOf, written)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Ranges (Encoding (..), Field (..), Tag, encodedBytes, fieldRange, pageAt, storedAt, tagAt, tagOf, written)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Records
 import Hetoimasia.Terrain.Shape (cornerMaskValue, mkCornerMask)
 
@@ -356,11 +357,11 @@ data PrivatePage
 privatePageKey ∷ PrivatePage → PageNo → ByteString
 privatePageKey kind (PageNo n) = BS.cons (9 + fromIntegral (fromEnum kind)) (be64 n)
 
-privatePageOf ∷ ByteString → Maybe (PrivatePage, PageNo)
-privatePageOf k
+privatePageOf ∷ Word64 → ByteString → Maybe (PrivatePage, PageNo)
+privatePageOf total k
   | BS.length k == 9 = do
       kind ← lookup (tagAt k 0) [(9, PageMade), (10, PageReplaced)]
-      (kind,) . PageNo <$> storedAt PageNumber Be64 k 1
+      either (const Nothing) (Just . (kind,) . PageNo) (pageAt total Be64 k 1)
   | otherwise = Nothing
 
 -- | The value of a page's entry.
@@ -374,7 +375,7 @@ noRecord = BS.replicate 4 0
 -- | Whether an entry of 'TreeWork' has a key and a value its kind takes, with the page space a marked page lies in.
 validWorkEntry ∷ Palette → Word64 → ByteString → ByteString → Bool
 validWorkEntry palette total k v = case decodeWorkKey k of
-  _ | Just (_, PageNo n) ← privatePageOf k → n < total && v == privatePageMark
+  _ | isJust (privatePageOf total k) → v == privatePageMark
   Just WorkProgress → BS.length v == maxValueBytes
   Just key → decodeWork palette key v /= Nothing
   Nothing → False

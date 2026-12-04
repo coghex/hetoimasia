@@ -120,8 +120,7 @@ placeOf ∷ H → Either String Place
 placeOf h = case rPrivate (storeRoots (hStore h)) of
   Building _ _ (Just (Clearing _ taken)) → Right (Applying (takenWrites taken))
   Building _ _ (Just (Writing _ taken)) → Right (Applying (takenWrites taken))
-  Building _ _ Nothing →
-    go (storeWindow (hStore h))
+  Building {} → go (storeWindow (hStore h))
   _ → Right Ended
   where
     roots = storeRoots (hStore h)
