@@ -1178,8 +1178,8 @@ planned again with fewer writes, never truncated.
 validated 4 KiB buffer of each page it read (a small header more, at most `maxWindowBytes`) and
 parses entries from a buffer only while a node is visited; the new pages a plan builds
 are held **packed** (their entries as one byte string, about 4.2 KiB each, 256 pages at
-most when it ends) except for the last eight per tree edit, which stay parsed and are
-accounted at 32,768 bytes each (30,339 measured at the largest); the pages it writes are charged at what its page list retains, 4,288 bytes a page (4,245 measured). The discovery
+most when it ends) except for the last eight nodes the plan read or wrote, which stay
+parsed; a plan is charged 17 parsed nodes, with those a descent holds, at 32,768 bytes each (30,339 measured at the largest); the pages it writes are charged at what its page list retains, 4,288 bytes a page (4,245 measured). The discovery
 header is charged at its fixed 128-byte record size: its byte total counts the retained
 *history*, which lives in pages, and is not transaction memory, so a history of any size
 plans like an empty one. A plan whose window or new pages would hold more is refused
