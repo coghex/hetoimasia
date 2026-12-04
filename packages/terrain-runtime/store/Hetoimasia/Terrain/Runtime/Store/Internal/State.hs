@@ -293,9 +293,9 @@ pageListCellBytes = 48
 pageSetElemBytes ∷ Int
 pageSetElemBytes = 64
 
--- | The accounted bytes of the committed root record: its fixed fields (measured at most 123 bytes with the five tree checksums,
--- held to 512), the request of a build and the loose list at its cap, a list of page numbers ('pageListCellBytes' each). A root set is retained whole
--- by the store and, as the next root set, by the plan that builds it.
+-- | The accounted bytes of the committed root record: its fixed fields, the request of a build and the loose list at its cap, a list of
+-- page numbers ('pageListCellBytes' each, more than a cell measures). MEASURED whole, with a build live and every page listed: 43,156
+-- bytes. A root set is retained whole by the store and, as the next root set, by the plan that builds it.
 rootRecordBytes ∷ Int
 rootRecordBytes = 512 + requestBytes + looseCap * pageListCellBytes
 
