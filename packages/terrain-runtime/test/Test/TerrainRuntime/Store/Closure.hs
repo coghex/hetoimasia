@@ -473,20 +473,25 @@ spec = describe "closures through the page-resident store" $ do
     why `shouldSatisfy` isInfixOf "RecordsContradict"
     must (compareRecords (retainedRecords (runRef run)) left)
     comparable (storeHeader (hStore left)) `shouldBe` comparable (retainedHeader (runRef run))
-  it "takes no more outputs than the records a step may read, resuming where it stopped, and refuses a step that may read none" $ do
+  it "reads no more than its allowance: it takes the outputs that pays for, and publishes one cell or two only when every check is paid for" $ do
     run ← worked
-    applying ← must (begin run (entriesOf run [(tile 8 8 4, stone)]) >>= until' (\case Applying n → n > 0; _ → False) (runEnv run))
-    let reading n = Pace standardBounds {bdMaxReads = n} 0
+    -- the second cell of the pair stays as it is
+    let unchanged e = e {replaceFinal = replaceObserved e}
+        pair = case entriesOf run [(tile 8 8 4, stone), (tile 8 9 4, slab)] of [cell, beside] → [cell, unchanged beside]; other → other
+        reading n = Pace standardBounds {bdMaxReads = n} 0
         taken h = either (const (-1)) (\case Applying n → n; _ → -1) (placeOf h)
-    either id (const "a step") (step (reading 0) (runEnv run) applying) `shouldSatisfy` isInfixOf "CapacityReads"
-    Just part ← must (step (reading 3) (runEnv run) applying)
-    taken part `shouldSatisfy` (\n → n > taken applying && n < taken applying + 4)
-    -- the switch reads more than that, and is refused so until it may
-    (left, why) ← must (runOut (reading 3) (runEnv run) part)
-    why `shouldSatisfy` isInfixOf "CapacityReads"
-    (done, _, _) ← must (finish brisk (runEnv run) left)
-    (cut, _) ← seal brisk run [(tile 8 8 4, stone)]
-    must (compareRecords (retainedRecords (runRef cut)) done)
+        refused n h = either id (const "a step") (step (reading n) (runEnv run) h)
+    -- the last step reads the end of the outputs and the control record, that and the gains to open the candidate, the control record again, and each cell
+    forM_ [(entriesOf run [(tile 8 8 4, stone)], 6), (pair, 7)] $ \(entries, need) → do
+      applying ← must (begin run entries >>= until' (\case Applying n → n > 0; _ → False) (runEnv run))
+      refused 0 applying `shouldSatisfy` isInfixOf "CapacityBlocked CapacityReads 1 0"
+      one ← must (step (reading 1) (runEnv run) applying) >>= maybe (fail "the build ended") pure
+      taken one `shouldBe` taken applying + 1
+      -- every step before the last needs fewer reads than it does
+      (complete, why) ← must (runOut (reading (need - 1)) (runEnv run) one)
+      why `shouldSatisfy` isInfixOf ("CapacityBlocked CapacityReads " <> show need <> " " <> show (need - 1))
+      published ← must (step (reading need) (runEnv run) complete) >>= maybe (fail "the build ended") pure
+      placeOf published `shouldBe` Right Ended
   it "refuses a control record whose bytes no build can hold, before it adds to them" $ do
     run ← worked
     started ← must (begin run (entriesOf run [(tile 8 8 4, stone)]))

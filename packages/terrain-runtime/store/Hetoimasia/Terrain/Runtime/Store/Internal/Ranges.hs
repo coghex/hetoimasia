@@ -44,6 +44,11 @@ data Field
   | PackedCell
   | -- | A group of the areas' size classes, on one axis.
     AreaGroup
+  | -- | A size class of an area, on one axis.
+    AreaClass
+  | -- | The block of cells an area's entry is in, and the cell in that block.
+    CellBlock
+  | BlockCell
   | -- | The edges of an obligation that are done.
     DoneEdges
   | -- | The members a root counts for its class.
@@ -98,6 +103,9 @@ fieldRange = \case
   CornerMask → (1, 15)
   PackedCell → (0, 2 ^ (17 ∷ Int) - 1)
   AreaGroup → (0, 7)
+  AreaClass → (0, 21)
+  CellBlock → (negate (2 ^ (53 ∷ Int)), 2 ^ (53 ∷ Int) - 1)
+  BlockCell → (0, 511)
   DoneEdges → (0, toInteger edgeCount - 1)
   ClassMembers → (1, maxRecords)
   BoundaryCount → (1, maxRecords)

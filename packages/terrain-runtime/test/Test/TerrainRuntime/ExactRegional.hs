@@ -11,6 +11,7 @@ module Test.TerrainRuntime.ExactRegional (spec) where
 import Control.Concurrent.STM (atomically)
 import Control.Monad (foldM, forM, forM_)
 import Data.Int (Int64)
+import Data.Word (Word64)
 import qualified Data.Map.Strict as Map
 import Hetoimasia.Terrain.Cell (Cell (..), Column, mkColumn, mkMaterialId)
 import Hetoimasia.Terrain.Residency (Revision (..))
@@ -24,11 +25,12 @@ import Hetoimasia.Terrain.Source (Source, defaultSourceLimits, mkSource)
 import Hetoimasia.Terrain.Runtime.Backed.Backend (Closing (..))
 import Hetoimasia.Terrain.Runtime.Backed.RegionCopy (RegionCopy (..), unpackKnowledge, unpackTerrain)
 import Hetoimasia.Terrain.Runtime.Backed.Gather (GProgress (..), PackedRuns (..), chunkRuns, gatherPinLimit, keepRuns, packedRunCount, packedRunList, startGatherChanges, startGatherFloored, stepGather)
-import Hetoimasia.Terrain.Runtime.Backed.Query (QProgress (..), queryCharge, queryOnPin, stepQuery)
+import Hetoimasia.Terrain.Runtime.Backed.Query (QProgress (..), queryCharge, queryOnPin, queryWindow, stepQuery)
 import Hetoimasia.Terrain.Runtime.Backed.Regional (BProgress (..), Build, startBuild, stepBuild)
 import Hetoimasia.Terrain.Runtime.Backed.Surface (changesOfGathered, surfaceCursorAt, surfaceHighest, surfaceProbe, surfaceProbeTop, surfaceStepDown)
 import Hetoimasia.Terrain.Runtime.Backed.Txn (Io (..))
 import qualified Hetoimasia.Terrain.Runtime.Backed.Txn as Txn
+import Hetoimasia.Terrain.Runtime.Storage.Internal.Service (Backing)
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Types (WorkClass (..))
 import qualified Data.ByteString.Short as SBS
 import Control.Exception (evaluate)
@@ -38,10 +40,12 @@ import Hetoimasia.Terrain.Coordinate (axisFromInteger)
 import Hetoimasia.Terrain.Discovery (Node (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format (StoreIdentity (..), TreeId (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Records (decodeKey, decodeValue, encodeKey, encodeValue)
-import Hetoimasia.Terrain.Runtime.Store.Internal.Model (BuildStep (..), Placed (..), Store, acquireReader, planBuildStep, planClosure, publish, readerVersion, readerWindow, storeHeader, storeWindow)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Model (BuildStep (..), Placed (..), ReaderToken, Store, acquireReader, planBuildStep, planClosure, publish, readerVersion, readerWindow, storeHeader, storeWindow)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan (Delta (..), Planned (NoWork))
 import qualified Hetoimasia.Terrain.Runtime.Store.Internal.Plan as Plan
 import Hetoimasia.Terrain.Runtime.Store.Internal.Protocol (Planner)
+import Hetoimasia.Terrain.Runtime.Store.Internal.State (typedReadBytes, windowPageBytes)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Tree (Window, recordFactBytes, windowReadFactBytes, windowSize)
 import Test.TerrainRuntime.Heap (Retained (..), retainedBy)
 import Test.Hspec hiding (after, before)
 import qualified Test.TerrainRuntime.Storage.Harness as H
@@ -166,6 +170,7 @@ spec = do
   closureSpec
   surfaceSpec
   densitySpec
+  carrySpec
   chunkSpec
   recordSpec
 
@@ -280,16 +285,66 @@ queryWithin pages io store q = do
   (tok, pinned) ← either (fail . show) pure (acquireReader store)
   window' ← either (fail . show) pure (readerWindow pinned tok)
   version ← either (fail . show) pure (readerVersion pinned tok)
-  let go query = do
-        queryCharge query `shouldSatisfy` (<= pages)
-        (query', p) ← stepQuery io OwnerRunning pinned query
-        case p of
-          QMore → go query'
-          QBlocked wait → atomically wait >> go query'
-          QDone answer → pure answer
-          QFailed handling → fail ("failed " <> show handling)
-          QDrained → fail "drained"
-  go (queryOnPin pages tok version window' Map.empty q)
+  (\(answer, _, _) → answer) <$> queryFrom pages io pinned tok version window' q
+
+-- | The same on a pin and a window given: the answer, whether the query dropped its pages and went on with answers it carried, and the
+-- pages its window held at the end.
+queryFrom ∷ Int → Io → Store → ReaderToken → Word64 → Window → (D.Provider → D.Observed a) → IO (a, Bool, Int)
+queryFrom pages io store tok version window' q = go False (queryOnPin pages tok version window' Map.empty q)
+  where
+    go carried query = do
+      queryCharge query `shouldSatisfy` (<= pages)
+      (query', p) ← stepQuery io OwnerRunning store query
+      let dropped = windowSize (queryWindow query) > 0 && windowSize (queryWindow query') == 0 && windowReadFactBytes (queryWindow query') > 0
+          again = go (carried || dropped) query'
+      case p of
+        QMore → again
+        QBlocked wait → atomically wait >> again
+        QDone answer → pure (answer, carried, windowSize (queryWindow query'))
+        QFailed handling → fail ("failed " <> show handling)
+        QDrained → fail "drained"
+
+-- | A query that asks for more than its credit, one lookup at a time. A floor lookup reads the path to its run and the leaves beside it, so the
+-- credit is what one lookup reads, found by asking it alone with production's credit, and one page: a page holds the lookup it waits for and
+-- the answers carried.
+carrySpec ∷ Spec
+carrySpec = describe "a pinned query of more lookups than its credit holds" $
+  it "drops its pages, carries its answers, and answers as the version it pinned" $
+    H.withEnv $ \env → do
+      let ident = Scenes.identFor Scenes.yard
+          h0 = newH smallSpec ident
+          column = either (error . show) id (mkColumn 5 5)
+          cellAtLevel ∷ Int64 → Cell
+          cellAtLevel z = if even z then stone else slab
+          runOf cell z = (D.KeyRun column z, Just (D.RecRunWith (z + 1) (D.RunValue (D.BodyExact cell) Nothing)))
+          levels = [100, 250, 400, 550]
+          chunked xs = case splitAt 60 xs of ([], _) → []; (now, later) → now : chunked later
+          floors ∷ [Int64] → D.Provider → D.Observed [Maybe (Int64, Int64, D.RunValue)]
+          floors zs prov = D.Observed (traverse one zs) (length zs)
+            where
+              one z = case D.fetchFloorRun prov column z of
+                D.Found run → Right (Just run)
+                D.Absent → Right Nothing
+                D.Unavailable key → Left (D.MissingRecord key)
+          answered cells = [Just (z, z + 1, D.RunValue (D.BodyExact cell) Nothing) | (z, cell) ← cells]
+      backing ← H.openBacking env ident (hCfg h0)
+      let io = Io (H.envSvc env) backing ExplicitWork
+      (h, store) ← foldM (commitRecords env backing) (h0, hStore h0) (chunked [runOf (cellAtLevel z) z | z ← [0 .. 599]])
+      (tok, pinned) ← either (fail . show) pure (acquireReader store)
+      version ← either (fail . show) pure (readerVersion pinned tok)
+      window' ← either (fail . show) pure (readerWindow pinned tok)
+      -- the cells the query asks for are replaced after it pinned its version
+      (_, later) ← commitRecords env backing (h {hStore = pinned}, pinned) [runOf stoneCorner z | z ← levels]
+      alone ← forM levels $ \z → (\(_, _, pages) → pages) <$> queryFrom gatherPinLimit io later tok version window' (floors [z])
+      (_, _, together) ← queryFrom gatherPinLimit io later tok version window' (floors levels)
+      let credit = maximum alone + 1
+      length levels * (recordFactBytes + typedReadBytes) `shouldSatisfy` (<= windowPageBytes)
+      together `shouldSatisfy` (> credit)
+      (answer, carried, _) ← queryFrom credit io later tok version window' (floors levels)
+      answer `shouldBe` answered [(z, cellAtLevel z) | z ← levels]
+      carried `shouldBe` True
+      now ← queryWithin gatherPinLimit io later (floors levels)
+      now `shouldBe` answered [(z, stoneCorner) | z ← levels]
 
 runtimeSpec ∷ Spec
 runtimeSpec = describe "a regional build over a store that holds exact runs" $
@@ -309,6 +364,21 @@ runtimeSpec = describe "a regional build over a store that holds exact runs" $
       (pinned, b) ← either (fail . show) pure (startBuild store denv regions)
       finishBuild io pinned b
 
+-- | Write records to a real file and publish them, as one commit.
+commitRecords ∷ H.Env → Backing → (H, Store) → [(D.RecordKey, Maybe D.Record)] → IO (H, Store)
+commitRecords env backing (h, store) chunk = do
+  let hdr = storeHeader (hStore h)
+      D.Authority a (Revision c) k (Revision st) = D.hAuthority hdr
+      next = hdr {D.hAuthority = D.Authority a (Revision (c + 1)) k (Revision (st + 1)), D.hReplaced = True}
+  plan ← case fillPlan h (Delta (D.hAuthority hdr) next True False 1 chunk) Plan.Ordinary of
+    Right (Plan.Planned p) → pure p
+    Right other → fail ("not planned: " <> show other)
+    Left why → fail why
+  txn ← H.runTxn env backing store plan
+  store' ← H.finishPublish txn
+  h' ← either fail (pure . fst) (runPlanned h (Plan.Planned plan))
+  pure (h', store')
+
 -- | Two columns of exact cells, one run for every level (alternating cells, so no two coalesce), one of 600 levels and one of 1,200, written to a real
 -- file and gathered from it: every run comes back with its column, its levels and its cell, and the overlay a load builds as it reads is the one those
 -- runs make.
@@ -327,20 +397,8 @@ densitySpec = describe "a gather of a dense exact column" $
           records = recordsOf few 600 <> recordsOf many 1200
       backing ← H.openBacking env ident (hCfg h0)
       let io = Io (H.envSvc env) backing ExplicitWork
-          commit (h, store) chunk = do
-            let hdr = storeHeader (hStore h)
-                D.Authority a (Revision c) k (Revision st) = D.hAuthority hdr
-                next = hdr {D.hAuthority = D.Authority a (Revision (c + 1)) k (Revision (st + 1)), D.hReplaced = True}
-            plan ← case fillPlan h (Delta (D.hAuthority hdr) next True False 1 chunk) Plan.Ordinary of
-              Right (Plan.Planned p) → pure p
-              Right other → fail ("not planned: " <> show other)
-              Left why → fail why
-            txn ← H.runTxn env backing store plan
-            store' ← H.finishPublish txn
-            h' ← either fail (pure . fst) (runPlanned h (Plan.Planned plan))
-            pure (h', store')
           chunked xs = case splitAt 60 xs of ([], _) → []; (now, later) → now : chunked later
-      (_, store) ← foldM commit (h0, hStore h0) (chunked records)
+      (_, store) ← foldM (commitRecords env backing) (h0, hStore h0) (chunked records)
       let ranges = [(few, 0, 600), (many, 0, 1200)]
           expected = [(column, z, z + 1, D.BodyExact (cellAtLevel (fromIntegral z))) | (column, lo, hi) ← ranges, z ← [lo .. hi - 1]]
       packed ← gatherRunsCapped 2000 io store ranges

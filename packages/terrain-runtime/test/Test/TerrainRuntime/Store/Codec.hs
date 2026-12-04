@@ -159,6 +159,9 @@ holding palette field = case field of
   CornerMask → [leaf 0 run . maskV 9 . fromInteger]
   PackedCell → [\n → control (\bs → setBytes 57 (BS.drop 1 (le32Be (fromInteger n))) bs) id]
   AreaGroup → [\n → leaf order (BS.pack [8, fromInteger n, 0, 0, 0, 0, 0, 0, 0]) (be64' 1), \n → parts order (BS.pack [8, fromInteger n, 0, 0, 0, 0, 0, 0, 0])]
+  AreaClass → [\n → parts order (classKey n), \n → leaf order (classKey n) (BS.concat [bias 1, bias 1, bias (if n < 1 then 1 else 8 ^ (n - 1) + 1)])]
+  CellBlock → [\n → parts order (areaKey (n * 512)), \n → leaf order (areaKey (n * 512)) (BS.concat [bias 1, bias 1, bias (n * 512 + 1)])]
+  BlockCell → [\n → parts order (cellKey n)]
   DoneEdges → [\n → leaf 2 (be64' 1) (BS.concat [bias 0, bias 0, bias 0, BS.singleton (fromInteger n)])]
   ClassMembers → [\n → leaf 1 (BS.concat [BS.singleton 1, bias 0, bias 0, bias 0, BS.replicate 27 0]) (BS.concat [BS.singleton 0, be64' (fromInteger n), BS.singleton 0])]
   BoundaryCount → [\n → leaf order (BS.cons 2 (bias 0)) (be64' (fromInteger n)), \n → leaf order (BS.pack [8, 0, 0, 0, 0, 0, 0, 0, 0]) (be64' (fromInteger n))]
@@ -183,6 +186,9 @@ holding palette field = case field of
     run = BS.concat [bias 0, bias 0, bias 5]
     -- an area of one tile at a level: its group, block and class of cells, the cell within the block, and its lower end
     areaKey n = BS.concat [BS.pack [9, 0, 0, 0], bias 0, bias 0, bias (n `div` 512), BS.pack [0, 0, 0, 0, 0, 0, 0], be16 (n `mod` 512), bias 0, bias 0, bias n]
+    -- the same entry, with the number of the cell in its block alone changed beside the level, and an area of a size class on one axis
+    cellKey n = BS.concat [BS.pack [9, 0, 0, 0], bias 0, bias 0, bias 0, BS.pack [0, 0, 0, 0, 0, 0, 0], be16 n, bias 0, bias 0, bias n]
+    classKey n = BS.concat [BS.pack [9, 0, 0, fromInteger (n `div` 3)], bias 0, bias 0, bias 0, BS.pack [0, 0, fromInteger n], BS.replicate 6 0, bias 0, bias 0, bias 0]
     be16 n = BS.pack [fromInteger (n `div` 256), fromInteger (n `mod` 256)]
     aRoot = BS.concat [BS.singleton 0, be64' 1, BS.singleton 0]
     aName = RunNode (columnAt 0 0) 0
