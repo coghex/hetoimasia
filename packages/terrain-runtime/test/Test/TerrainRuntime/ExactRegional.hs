@@ -23,9 +23,10 @@ import Hetoimasia.Terrain.Source (Source, defaultSourceLimits, mkSource)
 import Hetoimasia.Terrain.Runtime.Backed.Backend (Closing (..))
 import Hetoimasia.Terrain.Runtime.Backed.RegionCopy (RegionCopy (..), unpackKnowledge, unpackTerrain)
 import Hetoimasia.Terrain.Runtime.Backed.Gather (GProgress (..), PackedRuns (..), chunkRuns, gatherPinLimit, keepRuns, packedRunCount, packedRunList, startGatherChanges, startGatherFloored, stepGather)
-import Hetoimasia.Terrain.Runtime.Backed.Regional (BProgress (..), startBuild, stepBuild)
+import Hetoimasia.Terrain.Runtime.Backed.Regional (BProgress (..), Build, startBuild, stepBuild)
 import Hetoimasia.Terrain.Runtime.Backed.Surface (changesOfGathered, surfaceCursorAt, surfaceHighest, surfaceProbe, surfaceProbeTop, surfaceStepDown)
 import Hetoimasia.Terrain.Runtime.Backed.Txn (Io (..))
+import qualified Hetoimasia.Terrain.Runtime.Backed.Txn as Txn
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Types (WorkClass (..))
 import qualified Data.ByteString.Short as SBS
 import Control.Exception (evaluate)
@@ -35,13 +36,15 @@ import Hetoimasia.Terrain.Coordinate (axisFromInteger)
 import Hetoimasia.Terrain.Discovery (Node (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format (StoreIdentity (..), TreeId (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Records (decodeKey, decodeValue, encodeKey, encodeValue)
-import Hetoimasia.Terrain.Runtime.Store.Internal.Model (Store, storeHeader)
-import Hetoimasia.Terrain.Runtime.Store.Internal.Plan (Delta (..))
+import Hetoimasia.Terrain.Runtime.Store.Internal.Model (BuildStep (..), Placed (..), Store, planBuildStep, planClosure, publish, storeHeader, storeWindow)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Plan (Delta (..), Planned (NoWork))
 import qualified Hetoimasia.Terrain.Runtime.Store.Internal.Plan as Plan
+import Hetoimasia.Terrain.Runtime.Store.Internal.Protocol (Planner)
 import Test.TerrainRuntime.Heap (Retained (..), retainedBy)
-import Test.Hspec
+import Test.Hspec hiding (after, before)
 import qualified Test.TerrainRuntime.Storage.Harness as H
 import Test.TerrainRuntime.Store.Harness (H (..), fillPlan, newH, runPlanned, smallSpec)
+import qualified Test.TerrainRuntime.Store.Building as Building
 import qualified Test.TerrainRuntime.Store.Scenes as Scenes
 
 tile ∷ Integer → Integer → Integer → TileCoord
@@ -158,6 +161,7 @@ surfaceThrough io store column = start
 spec ∷ Spec
 spec = do
   runtimeSpec
+  closureSpec
   surfaceSpec
   densitySpec
   chunkSpec
@@ -187,6 +191,76 @@ surfaceSpec = describe "a surface read over a store that holds exact runs" $ do
           let column = either (error . show) id (mkColumn x y)
           (n, x, y, read') `shouldBe` (n, x, y, axisValue . Q.occupiedLevel <$> Q.highestOccupied source changes column)
 
+-- | A copy of some regions, against the pure model's answers for the same history: every cell's terrain and knowledge at the given tiles.
+judged ∷ StoreIdentity → Source → D.Env → D.Retained → [TileCoord] → [(RegionCoord, RegionCopy)] → IO ()
+judged ident src denv ref tiles copies =
+  forM_ copies $ \(region, copy) → do
+    terrain ← maybe (fail "no terrain part") pure (rcTerrain copy)
+    runsHere ← maybe (fail "a terrain part is malformed") pure (unpackTerrain (siPalette ident) region terrain)
+    mine ← either (fail . show) pure (changesFromRuns (ChangeLimits maxBound) runsHere)
+    knowledge ← maybe (fail "no knowledge part") pure (rcKnowledge copy)
+    rk ← maybe (fail "a knowledge part is malformed") pure (unpackKnowledge region knowledge)
+    forM_ [t | t ← tiles, fst (decomposeTile t) == region] $ \t → do
+      (t, cellAt src mine t) `shouldBe` (t, cellAt src (overlayOf ref) t)
+      (t, D.regionKnowledgeAt rk t) `shouldBe` (t, either (const Nothing) Just (D.observedValue (D.queryCell denv (D.retainedProvider ref) t)))
+
+-- | Run a build that has begun, over the store it is pinned in.
+finishBuild ∷ Io → Store → Build → IO [(RegionCoord, RegionCopy)]
+finishBuild io pinned b = do
+  (b', p) ← stepBuild io OwnerRunning pinned b
+  case p of
+    BMore → finishBuild io pinned b'
+    BNoted _ → finishBuild io pinned b'
+    BBlocked wait → atomically wait >> finishBuild io pinned b'
+    BDone copies → pure copies
+    BPressed busy → fail ("pressed " <> show busy)
+    BFailed handling → fail ("failed " <> show handling)
+    BDrained → fail "drained"
+
+-- | Plan against a version, write it to its file and publish it, as the arena's owner does. A plan with nothing to do changes nothing.
+published ∷ Io → Store → Planner → IO (Maybe Store)
+published io store planner = go store (Txn.start store planner)
+  where
+    go st run = do
+      (st', run', progress) ← Txn.advance io OwnerRunning st run
+      case progress of
+        Txn.More → go st' run'
+        Txn.Blocked wait → atomically wait >> go st' run'
+        Txn.ReadyToPublish tid _ → either (fail . show) (pure . Just . snd) (publish tid st')
+        Txn.Finished Txn.NothingToDo → pure Nothing
+        Txn.Finished why → fail ("not published: " <> show why)
+
+-- | A junction cut on a real file, every step planned, written and published as the owner does it: a build pinned before the cut and
+-- finished after it copies the version it pinned, and one begun after it copies the closure's classes.
+closureSpec ∷ Spec
+closureSpec = describe "a regional build over a store that holds a closure" $
+  it "copies the version it pinned, before the cut and after it, as the pure model answers each" $
+    H.withEnv $ \env → do
+      before ← Building.worked
+      (cut, _) ← Building.seal Building.brisk before [(tile 8 8 4, Building.stone)]
+      let ident = Scenes.identFor Building.junction
+          src = either (error . show) id (mkSource defaultSourceLimits (Scenes.sceneSpec Building.junction))
+          denv = Scenes.runEnv before
+          h0 = newH smallSpec ident
+          regions = [RegionCoord 0 0 0]
+          tiles = [tile x y z | x ← [3 .. 13], y ← [3 .. 13], z ← [0 .. 9]]
+      backing ← H.openBacking env ident (hCfg h0)
+      let io = Io (H.envSvc env) backing ExplicitWork
+          begins store w = case planClosure denv store w (Building.entriesOf before [(tile 8 8 4, Building.stone)]) of
+            PlacedBy planned → planned
+            _ → NoWork
+          finished store = case planBuildStep denv store (storeWindow store) of
+            BuildEnded → pure store
+            BuildBy _ →
+              published io store (\w → case planBuildStep denv store w of BuildBy planned → planned; BuildEnded → NoWork)
+                >>= maybe (fail "a build step planned nothing") finished
+      uncut ← foldM (\store plan → H.runTxn env backing store plan >>= H.finishPublish) (hStore h0) (reverse (Scenes.runPlans before))
+      (pinned, held) ← either (fail . show) pure (startBuild uncut denv regions)
+      store ← published io pinned (begins pinned) >>= maybe (fail "no build began") finished
+      finishBuild io store held >>= judged ident src denv (Scenes.runRef before) tiles
+      (fresh, b) ← either (fail . show) pure (startBuild store denv regions)
+      finishBuild io fresh b >>= judged ident src denv (Scenes.runRef cut) tiles
+
 runtimeSpec ∷ Spec
 runtimeSpec = describe "a regional build over a store that holds exact runs" $
   it "copies the terrain and the knowledge the pure model answers, for every committed version, across the boundaries between regions" $
@@ -195,37 +269,15 @@ runtimeSpec = describe "a regional build over a store that holds exact runs" $
           regions = [RegionCoord x 0 z | x ← [0, 1], z ← [0, 1]]
       -- each version is copied as it is committed; the copies, completed, are held across every later commit and judged at the end
       (ident, seen) ← versionsWith env (\_ io _ store → buildOver io store denv regions)
-      let pal = siPalette ident
-      forM_ (zip [1 ∷ Int ..] seen) $ \(n, (run, copies)) → do
-        let ref = Scenes.runRef run
-            changes = overlayOf ref
+      forM_ seen $ \(run, copies) → do
         length copies `shouldBe` length regions
-        forM_ copies $ \(region, copy) → do
-          terrain ← maybe (fail ("stage " <> show n <> ": no terrain part")) pure (rcTerrain copy)
-          runsHere ← maybe (fail "a terrain part is malformed") pure (unpackTerrain pal region terrain)
-          mine ← either (fail . show) pure (changesFromRuns (ChangeLimits maxBound) runsHere)
-          knowledge ← maybe (fail ("stage " <> show n <> ": no knowledge part")) pure (rcKnowledge copy)
-          rk ← maybe (fail "a knowledge part is malformed") pure (unpackKnowledge region knowledge)
-          forM_ [t | t ← window, fst (decomposeTile t) == region] $ \t → do
-            -- the cell the pinned version holds, as the pure overlay answers it, and what is known of it
-            (n, t, cellAt source mine t) `shouldBe` (n, t, cellAt source changes t)
-            (n, t, D.regionKnowledgeAt rk t) `shouldBe` (n, t, either (const Nothing) Just (D.observedValue (D.queryCell denv (D.retainedProvider ref) t)))
+        judged ident source denv (Scenes.runRef run) window copies
       -- the versions differ: the last holds records the first does not
       map (length . D.retainedRecords . Scenes.runRef . fst) seen `shouldSatisfy` (\sizes → and (zipWith (<=) sizes (drop 1 sizes)) && take 1 sizes /= take 1 (reverse sizes))
   where
     buildOver io store denv regions = do
       (pinned, b) ← either (fail . show) pure (startBuild store denv regions)
-      let go b' = do
-            (b'', p) ← stepBuild io OwnerRunning pinned b'
-            case p of
-              BMore → go b''
-              BNoted _ → go b''
-              BBlocked wait → atomically wait >> go b''
-              BDone copies → pure copies
-              BPressed busy → fail ("pressed " <> show busy)
-              BFailed handling → fail ("failed " <> show handling)
-              BDrained → fail "drained"
-      go b
+      finishBuild io pinned b
 
 -- | Two columns of exact cells, one run for every level (alternating cells, so no two coalesce), one of 600 levels and one of 1,200, written to a real
 -- file and gathered from it: every run comes back with its column, its levels and its cell, and the overlay a load builds as it reads is the one those

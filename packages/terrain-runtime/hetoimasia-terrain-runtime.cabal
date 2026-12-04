@@ -244,6 +244,7 @@ test-suite terrain-runtime-tests
         Test.TerrainRuntime.Store.Allowance
         Test.TerrainRuntime.Store.Boundary
         Test.TerrainRuntime.Store.Bounds
+        Test.TerrainRuntime.Store.Building
         Test.TerrainRuntime.Store.Closure
         Test.TerrainRuntime.Store.Codec
         Test.TerrainRuntime.Store.Cycles
