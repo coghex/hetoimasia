@@ -25,7 +25,7 @@ import Hetoimasia.Terrain.Runtime.Store.Internal.Page (Body (Inner, Leaf), Child
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan
 import Hetoimasia.Terrain.Runtime.Store.Internal.Ranges (Field (..), fieldRange)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Records (biased, decodeKey, decodeRetiredPage, encodeBoundChange, encodeBoundCount)
-import Hetoimasia.Terrain.Runtime.Store.Internal.State (Pins (pinHeader), Private (..), Taking (..), Roots (rHeader, rHw, rLinks, rOrder, rPending, rPrivate, rRetire, rRuns, rWork), cfgUsablePages, maxTypedReads, maxClaimPages, maxWindowBytes, reservePages, txnRamLimit)
+import Hetoimasia.Terrain.Runtime.Store.Internal.State (Pins (pinHeader), pinRootOf, Private (..), Taking (..), Roots (rHeader, rHw, rLinks, rOrder, rPending, rPrivate, rRetire, rRuns, rWork), cfgUsablePages, maxTypedReads, maxClaimPages, maxWindowBytes, reservePages, txnRamLimit)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Tree
 import Hetoimasia.Terrain.Runtime.Store.Internal.WorkRecords (PrivatePage (..), decodeWork, decodeWorkKey, encodeWork, encodeWorkKey, privatePageKey, privatePageMark)
 import qualified Data.Map.Strict as Map
@@ -266,6 +266,35 @@ spec = describe "closures through the page-resident store" $ do
     comparable (storeHeader (hStore after)) `shouldBe` comparable (retainedHeader (runRef edited))
     pendingObligations (storeHeader (hStore after)) `shouldSatisfy` (> 0)
 
+  it "publishes a cut whose steps are planned through a reader's window of the version they start from" $ do
+    run ← worked
+    let -- whether the candidate's held changes had a root of their own at any step
+        go apart n h
+          | n > (4000 ∷ Int) = Left "the build did not finish"
+          | otherwise = do
+              (token, pinned) ← either (Left . show) Right (acquireReader (hStore h))
+              window ← either (Left . show) Right (readerWindow pinned token)
+              let own = case rPrivate (storeRoots pinned) of
+                    Building _ next (Just _) | Just p ← pinRootOf TreePending next → Just p /= committedRoot pinned TreePending
+                    _ → False
+              stepFrom window slow (runEnv run) h {hStore = pinned} >>= \case
+                Nothing → Right (apart, h)
+                Just (h', _) → go (apart || own) (n + 1) h' {hStore = snd (releaseReader token (hStore h'))}
+    (apart, done) ← must (begin run (entriesOf run [(tile 8 8 4, stone)]) >>= go False 0)
+    apart `shouldBe` True
+    (sealed, _) ← seal brisk run [(tile 8 8 4, stone)]
+    must (compareRecords (retainedRecords (runRef sealed)) done)
+  it "leaves the owner the finished obligations to clear when a closure finished the last one, and no edit follows" $ do
+    (known, _) ← worked >>= must . drain
+    dug ← must (removeCell known (tile 10 9 4))
+    (sealed, _) ← seal brisk dug [(tile 8 8 4, stone)]
+    let hdr = storeHeader (hStore (runH sealed))
+    (pendingObligations hdr, hConsumed hdr > 0) `shouldBe` (0, True)
+    discoveryOwed (hStore (runH sealed)) `shouldBe` True
+    (cleared, _) ← must (drain sealed)
+    let after = storeHeader (hStore (runH cleared))
+    (hConsumed after, hHead after == hTail after, hBytes after < hBytes hdr) `shouldBe` (0, True, True)
+    discoveryOwed (hStore (runH cleared)) `shouldBe` False
   it "says that a reader holds the pages a switch replaced, when only it does: after the release they are given back and the next cut begins" $ do
     run ← worked
     ready ← must (cleaned (runH run))

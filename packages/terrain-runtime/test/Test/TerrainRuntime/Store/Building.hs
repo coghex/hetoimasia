@@ -22,6 +22,7 @@ module Test.TerrainRuntime.Store.Building
   , placeOf
   , finish
   , until'
+  , stepFrom
   , inRootWalk
   , inIndexBuild
   , seal
@@ -96,14 +97,18 @@ step ∷ Pace → Env → H → Either String (Maybe H)
 step pace env h = fmap fst <$> stepPlan pace env h
 
 stepPlan ∷ Pace → Env → H → Either String (Maybe (H, Plan))
-stepPlan (Pace bounds halvings) env h = case planBuildStepWith bounds env (hStore h) start of
+stepPlan pace env h = stepFrom (storeWindow (hStore h)) pace env h
+
+-- | The same from a given empty window.
+stepFrom ∷ Window → Pace → Env → H → Either String (Maybe (H, Plan))
+stepFrom empty (Pace bounds halvings) env h = case planBuildStepWith bounds env (hStore h) start of
   BuildEnded → Right Nothing
   _ →
     fillFrom h start (\w → case planBuildStepWith bounds env (hStore h) w of BuildBy planned → planned; BuildExhausted _ planned → planned; BuildEnded → NoWork) >>= \case
       (Planned plan, _, _) → Just . (\h' → (h', plan)) <$> committed h plan
       (other, _, _) → Left ("a build step was not planned: " <> take 400 (show other))
   where
-    start = iterate (\w → reduceWork w (storeWindow (hStore h))) (storeWindow (hStore h)) !! halvings
+    start = iterate (`reduceWork` empty) empty !! halvings
 
 -- | How much a step takes on: the bounds it is planned under, and how many times the work of its window is halved.
 data Pace = Pace !Bounds !Int

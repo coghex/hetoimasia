@@ -185,7 +185,7 @@ import qualified Data.Map.Strict as Map
 import Data.Maybe (isNothing, isJust)
 import Data.Set (Set)
 import qualified Data.Set as Set
-import Data.Word (Word32, Word64)
+import Data.Word (Word64)
 import Hetoimasia.Terrain.Cell (Column)
 import Hetoimasia.Terrain.Changes (CellReplacement (replaceFinal, replaceTile))
 import Hetoimasia.Terrain.Coordinate (TileCoord)
@@ -217,7 +217,6 @@ import Hetoimasia.Terrain.Discovery
   , beginClosureTraced
   , candidateReport
   , closureOpen
-  , pendingObligations
   , closureOutput
   , envLimits
   , stageNarrowingTraced
@@ -453,9 +452,11 @@ upkeepOwed s = rHeld (sRoots s) > pendingSoftCap
 maintenanceOwed ∷ Store → Bool
 maintenanceOwed s = upkeepOwed s || rRetiredPages (sRoots s) > 0 || (case rPrivate (sRoots s) of Discarded → True; Switched _ → True; _ → False)
 
--- | Whether discovery has work: pending obligations, or a header whose count of them the next plan reports as corrupt.
+-- | Whether discovery has work: obligations in its queue, those a closure finished included, or a header the next plan reports as corrupt.
 discoveryOwed ∷ Store → Bool
-discoveryOwed s = pendingObligations (rHeader (sRoots s)) > 0 || not (headerAgrees (sRoots s))
+discoveryOwed s = hHead hdr /= hTail hdr || not (headerAgrees (sRoots s))
+  where
+    hdr = rHeader (sRoots s)
 
 -- | Plan the reclamation of the oldest retired pages the readers no longer hold.
 planMaintenance ∷ Store → Window → Planned
@@ -484,22 +485,17 @@ windowRefusal ident version win
   | windowVersion win /= version = Just (WindowOfAnotherVersion (windowVersion win) version)
   | otherwise = Nothing
 
--- | A window as one root set reads it: bounded by that set's used space, with the checksums its root pages must carry, and holding of what
--- earlier reads were told only what this very root set was. Every provider, and whatever says which page it waits for, reads through this.
-readView ∷ Fingerprint → Word64 → [(PageNo, Word32)] → Window → Window
-readView fp used trust = windowBelow used . windowTrust trust . windowFactsFor fp
-
--- | The committed roots' view.
+-- | The view of the store's state.
 below ∷ Store → Window → Window
-below s = readView (fingerprintOf (sIdent s) (sRoots s) (pinnedRoots s)) (rHw (sRoots s)) (rootTrust (sRoots s))
+below s = stateView (sIdent s) (sRoots s) (pinnedRoots s)
 
 -- | A reader's view of its pinned version.
 pinView ∷ Store → Pins → Window → Window
 pinView s p = readView (readerFingerprint s p) (pinHw p) (pinTrust p)
 
--- | The view of a candidate's roots, whose pages may lie past its base's used space.
+-- | The view of a live build's candidate, which nothing the committed roots answered is true of.
 candidateView ∷ Store → Pins → Window → Window
-candidateView s p = readView (readerFingerprint s p) (rHw (sRoots s)) (rootTrust (sRoots s))
+candidateView s p = windowFactsFor (readerFingerprint s p) . below s
 
 -- | A window for the committed version of the store.
 storeWindow ∷ Store → Window
@@ -696,7 +692,7 @@ planBuildStepThrough throughWork throughRecords bounds env s win0 = case rPrivat
     completed ws = if Discovery.Complete `elem` [Discovery.progressPhase p | (_, Just (Discovery.WorkState p)) ← ws] then Just Opening else Nothing
     missingAt' asked = missingPage (below s win) (rHeader roots) (committedRoot s) asked
     -- the candidate's own trees take the next outputs, or fold the boundary changes they hold first
-    takes request next taken = case candidateHeld win (pinRootOf TreePending next) pendingSoftCap of
+    takes request next taken = case candidateHeld (candidateView s next win) (pinRootOf TreePending next) pendingSoftCap of
       Left stop' → waiting bounds fp win noReads (stopWhy stop')
       Right held
         | held > pendingSoftCap → smaller (prepare bounds s win (Preparation (CandidateFolds (min foldUnitEntries units)) [] (Just taken) []))
@@ -798,8 +794,8 @@ waitingWith bounds fp win reads' = \case
 readPhase ∷ Store → Window → (Fingerprint, Window, Provider)
 readPhase s win0 =
   let fp = fingerprintOf (sIdent s) (sRoots s) (pinnedRoots s)
-      win = windowFactsFor fp win0
-   in (fp, win, providerFacts (below s win) (rHeader (sRoots s)) (committedRoot s))
+      win = below s win0
+   in (fp, win, providerFacts win (rHeader (sRoots s)) (committedRoot s))
 
 -- | How many of the answers a read phase was given the window does not carry as facts yet.
 newReadFacts ∷ Window → ReadSet → Int

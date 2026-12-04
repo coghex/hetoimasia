@@ -102,6 +102,8 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Plan
   , workFor
   , missingWork
   , candidateHeld
+  , readView
+  , stateView
   , whyMissing
   , planWriteProbe
   , writeProbePattern
@@ -130,7 +132,7 @@ import Data.List (nub, sort)
 import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing)
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
-import Data.Word (Word16, Word64)
+import Data.Word (Word16, Word32, Word64)
 import Hetoimasia.Terrain.Cell (Column)
 import Hetoimasia.Terrain.Connectivity (Axis)
 import Hetoimasia.Terrain.Coordinate (TileCoord (..), axisValue)
@@ -718,6 +720,16 @@ windowFull bounds win =
 fingerprintOf ∷ StoreIdentity → Roots → [Pins] → Fingerprint
 fingerprintOf ident roots pins = Fingerprint ident (rVersion roots) (rootTrust roots) (sort [(pinVersion p, pinTrust p) | p ← pins])
 
+-- | A window as one root set reads it: bounded by that set's used space, with the checksums its root pages must carry, and holding of what
+-- earlier reads were told only what this very root set was. Every provider, and whatever says which page it waits for, reads through this.
+readView ∷ Fingerprint → Word64 → [(PageNo, Word32)] → Window → Window
+readView fp used trust = windowBelow used . windowTrust trust . windowFactsFor fp
+
+-- | The view of a store's state: its committed roots, the candidate of a live build and the versions readers pin. Every planner reads
+-- through this, whatever window the caller gave.
+stateView ∷ StoreIdentity → Roots → [Pins] → Window → Window
+stateView ident roots pins = readView (fingerprintOf ident roots pins) (rHw roots) (rootTrust roots ++ concatMap pinTrust pins)
+
 -- | The proofs a plan makes about pages, each a unit of its own that becomes a fact once made: a page the
 -- window already carries the fact for is skipped, and a proof that needs a page the window can no longer hold
 -- ends the call with a 'Checkpoint' of the facts made so far (in this call, across every kind of proof), so
@@ -1036,7 +1048,7 @@ planRecords bounds cfg ident roots pins staging win0 cls cand = settleAt bounds 
        in retry (3 ∷ Int) (bdReserve bounds)
   where
     fp = fingerprintOf ident roots pins
-    win = windowFactsFor fp (windowTrust (rootTrust roots ++ concatMap pinTrust pins) (windowBelow (rHw roots) win0))
+    win = stateView ident roots pins win0
     protectedFor Ordinary = reservePages
     protectedFor Maintenance = 0
     preparation = case staging of Prepare p → Just p; _ → Nothing
@@ -1113,7 +1125,7 @@ planDiscard bounds ident roots pins win0 = settleAt bounds fp win $ do
   Just <$> headerOnly endBuild bounds ident roots Maintenance delta version' (planEdit bounds overlayBudgetRecord win) 0
   where
     fp = fingerprintOf ident roots pins
-    win = windowFactsFor fp win0
+    win = stateView ident roots pins win0
 
 -- | The room the boundary changes of a tree of them take.
 heldIn ∷ Maybe Ref → Edit → P (Int, Edit)
@@ -1140,7 +1152,7 @@ planSwitch bounds ident roots pins next grown hdr win0 = settleAt bounds fp win 
   Just <$> headerOnly (switched held') bounds ident roots Ordinary delta version' edit 0
   where
     fp = fingerprintOf ident roots pins
-    win = windowFactsFor fp win0
+    win = stateView ident roots pins win0
     switched held' r = (rootsFromPins next r) {rPrivate = Switched (rVersion roots), rHeld = held'}
 
 finishPlan ∷ StoreIdentity → TxClass → PlanKind → Authority → Roots → Delta → [(PageNo, ByteString)] → Measure → Authority → Word64 → Plan
@@ -1419,7 +1431,7 @@ planMaintenancePinned bounds cfg ident roots pins win0
       Refused why | shrinkable why, units > 1 → Checkpoint (Facts fp [FactChunk (units `div` 2)] noReadFacts)
       other → other
     fp = fingerprintOf ident roots pins
-    win = windowFactsFor fp (windowTrust (rootTrust roots ++ concatMap pinTrust pins) (windowBelow (rHw roots) win0))
+    win = stateView ident roots pins win0
 
 -- | A plan's RAM charge at its worst, by the SAME builder that charges a real plan ('ramFor') applied to worst-case arguments: the
 -- window at its page and byte limits with every probe it may hold, the overlay at its worst, the supply and the lists at theirs,
@@ -1494,7 +1506,7 @@ reclaimWith bounds cfg ident roots pins oldest win0 = case reclaimM of
   where
     total = cfgTotalPages cfg
     fp = fingerprintOf ident roots pins
-    win = windowFactsFor fp (windowTrust (rootTrust roots ++ concatMap pinTrust pins) (windowBelow (rHw roots) win0))
+    win = stateView ident roots pins win0
     reclaimM ∷ P Planned
     reclaimM = do
       checkWindow bounds ident roots win
@@ -2168,7 +2180,7 @@ planWriteProbe bounds cfg ident roots pins pages win0 = settleAt bounds fp win $
           }
   where
     fp = fingerprintOf ident roots pins
-    win = windowFactsFor fp (windowTrust (rootTrust roots ++ concatMap pinTrust pins) (windowBelow (rHw roots) win0))
+    win = stateView ident roots pins win0
     looseSet = Set.fromList (rLoose roots)
     inTail (PageNo n) = n >= rHw roots && n < cfgUsablePages cfg
     inExtent (PageNo n) = do
