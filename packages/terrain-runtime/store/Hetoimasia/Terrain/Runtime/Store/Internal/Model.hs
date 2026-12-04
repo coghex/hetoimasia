@@ -84,6 +84,7 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Model
   , BuildStep (..)
   , planBuildStep
   , planBuildStepWith
+  , planBuildStepThrough
   , planAbandon
   , planReplacementWith
   , planDiscovery
@@ -636,8 +637,12 @@ planBuildStep = planBuildStepWith standardBounds
 
 -- | 'planBuildStep' under given bounds.
 planBuildStepWith ∷ Bounds → Env → Store → Window → BuildStep
-planBuildStepWith bounds env s win0 = case rPrivate roots of
-  Building request next taken → case withWindow s win0 (const (maybe (work request next) (takes request next readable) taken)) of
+planBuildStepWith = planBuildStepThrough id id
+
+-- | The same, reading the private records and the candidate's records through the functions given.
+planBuildStepThrough ∷ (Discovery.WorkProvider → Discovery.WorkProvider) → (Provider → Provider) → Bounds → Env → Store → Window → BuildStep
+planBuildStepThrough throughWork throughRecords bounds env s win0 = case rPrivate roots of
+  Building request next taken → case withWindow s win0 (const (maybe (work request next) (takes request next (readsOf readable noWork)) taken)) of
     Refused (Capacity why@DiskFull {}) → case planDiscard bounds (sIdent s) roots (pinnedRoots s) win of
       refused@(Refused _) → BuildBy refused
       discard → BuildExhausted why discard
@@ -646,7 +651,7 @@ planBuildStepWith bounds env s win0 = case rPrivate roots of
   where
     roots = sRoots s
     (fp, win, _) = readPhase s win0
-    private = workFor (below s win) roots
+    private = throughWork (workFor (below s win) roots)
     units = min closureStepUnits (windowWorkAtLeast 1 win0)
     allow = readCapped bounds (editAllowance env)
     -- the records a step may read, the outputs it takes and the checks of the switch included
@@ -662,7 +667,7 @@ planBuildStepWith bounds env s win0 = case rPrivate roots of
        in case stepClosureWithin units env hdr prov private allow {allowWrites = closureStepUnits} of
             (Left refusal, _) → Refused (refusalOf refusal)
             -- the step read the control record
-            (Right ClosureFinished, _) → case metered unsupplied (closureOpen hdr . workAmong private) (readable - 1) of
+            (Right ClosureFinished, _) → case metered (workServing private) unsupplied (closureOpen hdr) (readsOf (readable - 1) noWork) of
               Nothing → unaffordable
               Just (Left why, _) → unfinished why
               Just (Right (_, opened), left) → takes request next left (Clearing 0 opened)
@@ -700,8 +705,8 @@ planBuildStepWith bounds env s win0 = case rPrivate roots of
                 | otherwise → taking acc (Writing grown t)
         -- every lookup of the private records goes through the gate. A step whose allowance runs out writes what it took, and one that
         -- took nothing is refused
-        reading ∷ Int → [(RecordKey, Maybe Record)] → Taking → (Discovery.WorkProvider → Either ClosureUnfinished a) → (Int → a → Planned) → Planned
-        reading left acc at ask continue = case metered unsupplied (ask . workAmong private) left of
+        reading ∷ WorkReads → [(RecordKey, Maybe Record)] → Taking → (Discovery.WorkProvider → Either ClosureUnfinished a) → (WorkReads → a → Planned) → Planned
+        reading left acc at ask continue = case metered (workServing private) unsupplied ask left of
           Nothing
             | null acc → unaffordable
             | otherwise → taking acc at
@@ -713,16 +718,16 @@ planBuildStepWith bounds env s win0 = case rPrivate roots of
           _ → Left ClosureIncomplete
         -- the build's request is the one it began with, and the candidate holds the cells it asks for, or its control record was not complete
         switch grown hdr left p
-          | packRequest (siPalette (sIdent s)) (Discovery.progressEntries p) == request = holding left (Discovery.progressEntries p)
+          | packRequest (siPalette (sIdent s)) (Discovery.progressEntries p) == request = holding (readsOf (readsLeft left) (noRecords prov)) (Discovery.progressEntries p)
           | otherwise = contradiction
           where
             holding _ [] = planSwitch bounds (sIdent s) roots (pinnedRoots s) next grown hdr win0
-            holding left' (entry : rest) = case metered unanswered (\known → Discovery.observedValue (Discovery.queryResolvedCell env (recordsAmong prov known) (replaceTile entry))) left' of
+            holding left' (entry : rest) = case metered (recordServing prov) unanswered (\known → Discovery.observedValue (Discovery.queryResolvedCell env known (replaceTile entry))) left' of
               Nothing → unaffordable
               Just (Right cell, left'') | cell == replaceFinal entry → holding left'' rest
               Just (Left (Discovery.MissingRecord asked), _) → waiting bounds fp win noReads (missingPage (below s win) hdr (`pinRootOf` next) asked)
               _ → contradiction
-            prov = providerFor (below s win) hdr (`pinRootOf` next)
+            prov = throughRecords (providerFor (below s win) hdr (`pinRootOf` next))
             unanswered = \case Left (Discovery.MissingRecord asked) → Just asked; _ → Nothing
         -- a full window writes the outputs before a missing page instead of waiting for it
         short acc at = \case
@@ -737,42 +742,56 @@ planBuildStepWith bounds env s win0 = case rPrivate roots of
       Refused why | shrinkable why, units > 1 → Checkpoint (Facts fp [FactChunk (units `div` 2)] noReadFacts)
       other → other
 
--- | The one way a build step's publication asks a provider: each lookup is reserved before the provider is called, so nothing is read past the
--- allowance. The question is asked again with each lookup it named reserved, until it names none that is new, with the allowance left.
--- 'Nothing' when it needs one more lookup than there is.
-metered ∷ Eq k ⇒ (a → Maybe k) → ([k] → a) → Int → Maybe (a, Int)
-metered missing ask = go []
+-- | What a build step's publication may still read: the lookups left, the ones it reserved and a provider of their answers.
+data Reads k p = Reads
+  { readsLeft ∷ !Int
+  , readsAsked ∷ ![k]
+  , readsKnown ∷ p
+  }
+
+type WorkReads = Reads Discovery.WorkLookup Discovery.WorkProvider
+
+readsOf ∷ Int → p → Reads k p
+readsOf left = Reads left []
+
+-- | The one way a build step's publication asks a provider. A lookup is reserved before the provider is called, and its answer is kept, so
+-- the provider is asked for it once and nothing is read past the allowance. 'Nothing' when it needs one more lookup than there is.
+metered ∷ Eq k ⇒ (k → p → p) → (a → Maybe k) → (p → a) → Reads k p → Maybe (a, Reads k p)
+metered serving missing ask = go
   where
-    go known left = case missing answer of
-      Just key | key `notElem` known → if left > 0 then go (key : known) (left - 1) else Nothing
-      _ → Just (answer, left)
+    go reads' = case missing answer of
+      Just key | key `notElem` readsAsked reads' → if readsLeft reads' > 0 then go (Reads (readsLeft reads' - 1) (key : readsAsked reads') (serving key (readsKnown reads'))) else Nothing
+      _ → Just (answer, reads')
       where
-        answer = ask known
+        answer = ask (readsKnown reads')
 
--- | The private records, of which only the reserved lookups are read.
-workAmong ∷ Discovery.WorkProvider → [Discovery.WorkLookup] → Discovery.WorkProvider
-workAmong work known =
-  Discovery.WorkProvider
-    { Discovery.workRecord = \key → reserved (Discovery.WorkAt key) (Discovery.workRecord work key)
-    , Discovery.workAbove = \key → reserved (Discovery.WorkAfter key) (Discovery.workAbove work key)
-    }
-  where
-    reserved ∷ Discovery.WorkLookup → Discovery.WorkFetch a → Discovery.WorkFetch a
-    reserved key answer = if key `elem` known then answer else Discovery.WorkUnavailable key
+-- | A provider of no private records yet, and one that has the answer to a lookup more.
+noWork ∷ Discovery.WorkProvider
+noWork = Discovery.WorkProvider (Discovery.WorkUnavailable . Discovery.WorkAt) (Discovery.WorkUnavailable . Discovery.WorkAfter)
 
--- | The terrain records, of which only the reserved lookups are read.
-recordsAmong ∷ Provider → [Lookup] → Provider
-recordsAmong prov known =
+workServing ∷ Discovery.WorkProvider → Discovery.WorkLookup → Discovery.WorkProvider → Discovery.WorkProvider
+workServing work asked known = case asked of
+  Discovery.WorkAt at → let answer = Discovery.workRecord work at in known {Discovery.workRecord = \key → if key == at then answer else Discovery.workRecord known key}
+  Discovery.WorkAfter at → let answer = Discovery.workAbove work at in known {Discovery.workAbove = \key → if key == at then answer else Discovery.workAbove known key}
+
+-- | The same for the terrain records.
+noRecords ∷ Provider → Provider
+noRecords prov =
   prov
-    { fetchRecord = \key → reserved (LookupRecord key) (fetchRecord prov key)
-    , fetchFloorRun = \column level → reserved (LookupFloor column level) (fetchFloorRun prov column level)
-    , fetchArea = \tile → reserved (LookupArea tile) (fetchArea prov tile)
-    , fetchNext = \after → reserved (LookupNext after) (fetchNext prov after)
-    , fetchBound = \kind axis up at → reserved (LookupBound kind axis up at) (fetchBound prov kind axis up at)
+    { fetchRecord = Unavailable . LookupRecord
+    , fetchFloorRun = \column level → Unavailable (LookupFloor column level)
+    , fetchArea = Unavailable . LookupArea
+    , fetchNext = Unavailable . LookupNext
+    , fetchBound = \kind axis up at → Unavailable (LookupBound kind axis up at)
     }
-  where
-    reserved ∷ Lookup → Fetch a → Fetch a
-    reserved key answer = if key `elem` known then answer else Unavailable key
+
+recordServing ∷ Provider → Lookup → Provider → Provider
+recordServing prov asked known = case asked of
+  LookupRecord at → let answer = fetchRecord prov at in known {fetchRecord = \key → if key == at then answer else fetchRecord known key}
+  LookupFloor c z → let answer = fetchFloorRun prov c z in known {fetchFloorRun = \column level → if (column, level) == (c, z) then answer else fetchFloorRun known column level}
+  LookupArea at → let answer = fetchArea prov at in known {fetchArea = \tile → if tile == at then answer else fetchArea known tile}
+  LookupNext at → let answer = fetchNext prov at in known {fetchNext = \after → if after == at then answer else fetchNext known after}
+  LookupBound k a u v → let answer = fetchBound prov k a u v in known {fetchBound = \kind axis up at → if (kind, axis, up, at) == (k, a, u, v) then answer else fetchBound known kind axis up at}
 
 unsupplied ∷ Either ClosureUnfinished a → Maybe Discovery.WorkLookup
 unsupplied = \case

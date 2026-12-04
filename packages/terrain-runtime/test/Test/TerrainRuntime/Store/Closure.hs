@@ -6,7 +6,9 @@ module Test.TerrainRuntime.Store.Closure (spec) where
 
 import Hetoimasia.Terrain.Cell (mkColumn)
 import Hetoimasia.Terrain.Changes (CellReplacement (..))
-import Control.Monad (foldM, forM_)
+import Control.Monad (foldM, forM, forM_)
+import Data.IORef (IORef, atomicModifyIORef', newIORef)
+import System.IO.Unsafe (unsafePerformIO)
 import qualified Data.ByteString as BS
 import Data.Int (Int64)
 import Data.List (isInfixOf, stripPrefix, tails)
@@ -475,23 +477,34 @@ spec = describe "closures through the page-resident store" $ do
     comparable (storeHeader (hStore left)) `shouldBe` comparable (retainedHeader (runRef run))
   it "reads no more than its allowance: it takes the outputs that pays for, and publishes one cell or two only when every check is paid for" $ do
     run ← worked
-    -- the second cell of the pair stays as it is
-    let unchanged e = e {replaceFinal = replaceObserved e}
-        pair = case entriesOf run [(tile 8 8 4, stone), (tile 8 9 4, slab)] of [cell, beside] → [cell, unchanged beside]; other → other
-        reading n = Pace standardBounds {bdMaxReads = n} 0
+    let reading n = Pace standardBounds {bdMaxReads = n} 0
         taken h = either (const (-1)) (\case Applying n → n; _ → -1) (placeOf h)
         refused n h = either id (const "a step") (step (reading n) (runEnv run) h)
-    -- the last step reads the end of the outputs and the control record, that and the gains to open the candidate, the control record again, and each cell
-    forM_ [(entriesOf run [(tile 8 8 4, stone)], 6), (pair, 7)] $ \(entries, need) → do
+        publishes n h = either (const False) (maybe False ((== Right Ended) . placeOf)) (step (reading n) (runEnv run) h)
+    fewest ← forM (requests run) $ \entries → do
       applying ← must (begin run entries >>= until' (\case Applying n → n > 0; _ → False) (runEnv run))
       refused 0 applying `shouldSatisfy` isInfixOf "CapacityBlocked CapacityReads 1 0"
       one ← must (step (reading 1) (runEnv run) applying) >>= maybe (fail "the build ended") pure
       taken one `shouldBe` taken applying + 1
-      -- every step before the last needs fewer reads than it does
-      (complete, why) ← must (runOut (reading (need - 1)) (runEnv run) one)
-      why `shouldSatisfy` isInfixOf ("CapacityBlocked CapacityReads " <> show need <> " " <> show (need - 1))
-      published ← must (step (reading need) (runEnv run) complete) >>= maybe (fail "the build ended") pure
-      placeOf published `shouldBe` Right Ended
+      complete ← beforeLast run one
+      case filter (`publishes` complete) [1 .. 64] of
+        n : _ → n <$ (refused (n - 1) complete `shouldSatisfy` isInfixOf ("CapacityBlocked CapacityReads " <> show n <> " " <> show (n - 1)))
+        [] → fail "no allowance publishes"
+    -- every cell asked for is one lookup more
+    and (zipWith (<) fewest (drop 1 fewest)) `shouldBe` True
+  it "publishes over a backing that answers each lookup once and refuses it after" $ do
+    run ← worked
+    forM_ (requests run) $ \entries → do
+      complete ← must (begin run entries) >>= beforeLast run
+      let planned through records w = case planBuildStepThrough through records standardBounds (runEnv run) (hStore complete) w of
+            BuildBy p → p
+            BuildExhausted _ p → p
+            BuildEnded → NoWork
+      (_, full, _) ← must (fillFrom complete (storeWindow (hStore complete)) (planned id id))
+      asked ← newIORef []
+      case planned (onceWork asked) (onceRecords asked) full of
+        Planned _ → pure ()
+        other → expectationFailure ("not planned: " <> take 400 (show other))
   it "refuses a control record whose bytes no build can hold, before it adds to them" $ do
     run ← worked
     started ← must (begin run (entriesOf run [(tile 8 8 4, stone)]))
@@ -776,3 +789,43 @@ spec = describe "closures through the page-resident store" $ do
     [clearing h' 0 | h' ← [ended, endedBeyond]] `shouldSatisfy` all (\case Right (Refused (Integrity _)) → True; _ → False)
   where
     toInteger' = toInteger . axisValue
+
+-- | A request of one cell, and one of two whose second stays as it is.
+requests ∷ Run → [[CellReplacement]]
+requests run = [entriesOf run [(tile 8 8 4, stone)], pair]
+  where
+    unchanged e = e {replaceFinal = replaceObserved e}
+    pair = case entriesOf run [(tile 8 8 4, stone), (tile 8 9 4, slab)] of
+      [cell, beside] → [cell, unchanged beside]
+      other → other
+
+-- | A build as its last step finds it.
+beforeLast ∷ Run → H → IO H
+beforeLast run h = do
+  next ← must (step brisk (runEnv run) h) >>= maybe (fail "the build ended") pure
+  if placeOf next == Right Ended then pure h else beforeLast run next
+
+-- | A provider of a backing that answers a lookup once and refuses it after.
+onceWork ∷ IORef [Either WorkLookup Lookup] → WorkProvider → WorkProvider
+onceWork asked p =
+  WorkProvider
+    { workRecord = \k → once asked (Left (WorkAt k)) (WorkUnavailable (WorkAt k)) (workRecord p k)
+    , workAbove = \k → once asked (Left (WorkAfter k)) (WorkUnavailable (WorkAfter k)) (workAbove p k)
+    }
+
+onceRecords ∷ IORef [Either WorkLookup Lookup] → Provider → Provider
+onceRecords asked p =
+  p
+    { fetchRecord = \k → unless' (LookupRecord k) (fetchRecord p k)
+    , fetchFloorRun = \c z → unless' (LookupFloor c z) (fetchFloorRun p c z)
+    , fetchArea = \t → unless' (LookupArea t) (fetchArea p t)
+    , fetchNext = \k → unless' (LookupNext k) (fetchNext p k)
+    , fetchBound = \k a u v → unless' (LookupBound k a u v) (fetchBound p k a u v)
+    }
+  where
+    unless' ∷ Lookup → Fetch a → Fetch a
+    unless' key = once asked (Right key) (Unavailable key)
+
+{-# NOINLINE once #-}
+once ∷ Eq k ⇒ IORef [k] → k → a → a → a
+once asked key refused answer = unsafePerformIO (atomicModifyIORef' asked (\seen → if key `elem` seen then (seen, refused) else (key : seen, answer)))

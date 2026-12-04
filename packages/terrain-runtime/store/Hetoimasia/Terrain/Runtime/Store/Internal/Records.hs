@@ -470,7 +470,7 @@ areaCellRange classes (TileCoord x y z) = (from, from <> BS.replicate 25 0xFF)
 -- one on an axis.
 isAreaCellKey ∷ ByteString → Bool
 isAreaCellKey k = case (areaClassAt k, getTile k 37) of
-  (Just (classes, _), Just lower@(TileCoord x y z)) | all (within AreaClass) classes → k `elem` [cellPrefix classes cell <> tileBytes lower | cell ← sequence [[at, at + 1] | (c, v) ← zip classes [x, y, z], let at = axisValue v `shiftR` (3 * c)]]
+  (Just (classes, _), Just lower@(TileCoord x y z)) | all (within AreaClass) classes, all (within CellBlock . getBiased k) [4, 12, 20] → k `elem` [cellPrefix classes cell <> tileBytes lower | cell ← sequence [[at, at + 1] | (c, v) ← zip classes [x, y, z], let at = axisValue v `shiftR` (3 * c)]]
   _ → False
 
 -- | The area a cell's entry names, by its ends.
