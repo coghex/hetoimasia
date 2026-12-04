@@ -175,7 +175,7 @@ import Hetoimasia.Terrain.Palette (Palette)
 import Hetoimasia.Terrain.Residency (Revision (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format
 import Hetoimasia.Terrain.Runtime.Store.Internal.Page
-import Hetoimasia.Terrain.Runtime.Store.Internal.Ranges (Field (..), within)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Ranges (Encoding (..), Field (..), heldAt, within)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Records
 import Hetoimasia.Terrain.Runtime.Store.Internal.State
 import Hetoimasia.Terrain.Runtime.Store.Internal.Tree
@@ -684,7 +684,7 @@ unreachable bounds fp cfg roots pins why mk indexes win pages edit0 =
 
 -- | The indexes that own pages by number, as units of a page's proof: the retirement tree's and the marks a build keeps of the given kinds.
 indexed ∷ Roots → (Word64 → IntegrityWhy) → IntegrityWhy → [PrivatePage] → PageNo → [(Owner, Edit → P Edit)]
-indexed roots retired why kinds pg = (ByRetired, notHeld TreeRetire (rRetire roots) (retiredKey pg) (\v → retired (getBe64 v 0))) : marked roots why kinds pg
+indexed roots retired why kinds pg = (ByRetired, notHeld TreeRetire (rRetire roots) (retiredKey pg) (\v → retired (heldAt Version Be64 v 0))) : marked roots why kinds pg
 
 -- | The marks of the given kinds, as units of a page's proof.
 marked ∷ Roots → IntegrityWhy → [PrivatePage] → PageNo → [(Owner, Edit → P Edit)]
@@ -1557,11 +1557,11 @@ reclaimWith bounds cfg ident roots pins oldest win0 = case reclaimM of
     goneFromIndex ver root pg edit = do
       (mv, edit') ← phase edit (lookupKey TreeRetire root (retiredKey pg))
       case mv of
-        Just v | getBe64 v 0 <= ver → refuse (Integrity (RetiredIndexMismatch pg))
+        Just v | heldAt Version Be64 v 0 <= ver → refuse (Integrity (RetiredIndexMismatch pg))
         _ → Right edit'
     unindexRetired ver (root, edit) pg = do
       (mv, edit1) ← phase edit (lookupKeyWith True TreeRetire root (retiredKey pg))
-      if fmap (\v → getBe64 v 0) mv /= Just ver then refuse (Integrity (RetiredIndexMismatch pg)) else pure ()
+      if fmap (\v → heldAt Version Be64 v 0) mv /= Just ver then refuse (Integrity (RetiredIndexMismatch pg)) else pure ()
       phase edit1 (deleteKey TreeRetire root (retiredKey pg))
     tooBig = shrinkable
     chunkSizes n = let top = min n (min maxReclaimPages (windowWorkAtLeast maintenanceUnitPages win)) in takeWhile (>= maintenanceUnitPages) (iterate (`div` 2) top)
@@ -2000,7 +2000,7 @@ areaWalk win hdr rootFor tile
     putArea (lower, (x1, y1, z1)) = tileBytes lower <> BS.concat [biased x1, biased y1, biased z1]
     getArea b
       | BS.null b = Nothing
-      | otherwise = (\lower → (lower, (getBiased b 24, getBiased b 32, getBiased b 40))) <$> getTile b 0
+      | otherwise = (\lower → (lower, (heldAt LevelEnd Biased b 24, heldAt LevelEnd Biased b 32, heldAt LevelEnd Biased b 40))) <$> getTile b 0
 
 -- | The nearest boundary at or past a coordinate that some record names: the order's count and the change held for it, together.
 boundAt ∷ Window → (TreeId → Maybe PageNo) → Boundary → Axis → Bool → Int64 → Either Stop (Maybe Int64)

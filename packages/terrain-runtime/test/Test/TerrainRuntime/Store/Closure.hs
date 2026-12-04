@@ -4,10 +4,10 @@
 -- The oracle is the in-memory staging of the same request ('stageClosure') from the same records.
 module Test.TerrainRuntime.Store.Closure (spec) where
 
-import Hetoimasia.Terrain.Cell (mkColumn)
+import Hetoimasia.Terrain.Cell (Cell (Air), mkColumn)
 import Hetoimasia.Terrain.Changes (CellReplacement (..))
-import Control.Monad (foldM, forM, forM_)
-import Data.IORef (IORef, atomicModifyIORef', newIORef)
+import Control.Monad (foldM, forM_)
+import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
 import System.IO.Unsafe (unsafePerformIO)
 import qualified Data.ByteString as BS
 import Data.Int (Int64)
@@ -19,13 +19,13 @@ import Hetoimasia.Terrain.Coordinate (TileCoord (..), axisValue, tileCoord)
 import Hetoimasia.Terrain.Discovery hiding (Ordinary, Pending)
 import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..))
 import Hetoimasia.Terrain.Runtime.Backed.Gather (gatherPinLimit)
-import Hetoimasia.Terrain.Runtime.Store.Internal.Format (PageNo (..), TreeId (TreeOrder, TreePending, TreeWork), StoreIdentity (siArena, siPalette, siSource))
+import Hetoimasia.Terrain.Runtime.Store.Internal.Format (PageNo (..), TreeId (TreeOrder, TreePending, TreeRuns, TreeWork), StoreIdentity (siArena, siPalette, siSource))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Model
 import Hetoimasia.Terrain.Runtime.Store.Internal.Page (Body (Inner, Leaf), Child (..), Page (..), decodePage, encodePage)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan
 import Hetoimasia.Terrain.Runtime.Store.Internal.Ranges (Field (..), fieldRange)
-import Hetoimasia.Terrain.Runtime.Store.Internal.Records (biased, decodeRetiredPage, encodeBoundChange, encodeBoundCount)
-import Hetoimasia.Terrain.Runtime.Store.Internal.State (Pins (pinHeader), Private (..), Taking (..), Roots (rHeader, rHw, rLinks, rOrder, rPending, rPrivate, rRetire, rRuns, rWork), cfgUsablePages, maxClaimPages, maxWindowBytes, reservePages, txnRamLimit)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Records (biased, decodeKey, decodeRetiredPage, encodeBoundChange, encodeBoundCount)
+import Hetoimasia.Terrain.Runtime.Store.Internal.State (Pins (pinHeader), Private (..), Taking (..), Roots (rHeader, rHw, rLinks, rOrder, rPending, rPrivate, rRetire, rRuns, rWork), cfgUsablePages, maxTypedReads, maxClaimPages, maxWindowBytes, reservePages, txnRamLimit)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Tree
 import Hetoimasia.Terrain.Runtime.Store.Internal.WorkRecords (PrivatePage (..), decodeWork, decodeWorkKey, encodeWork, encodeWorkKey, privatePageKey, privatePageMark)
 import qualified Data.Map.Strict as Map
@@ -475,36 +475,77 @@ spec = describe "closures through the page-resident store" $ do
     why `shouldSatisfy` isInfixOf "RecordsContradict"
     must (compareRecords (retainedRecords (runRef run)) left)
     comparable (storeHeader (hStore left)) `shouldBe` comparable (retainedHeader (runRef run))
-  it "reads no more than its allowance: it takes the outputs that pays for, and publishes one cell or two only when every check is paid for" $ do
+  it "refuses a publication that may read fewer records than one of its steps can, and publishes with that many" $ do
     run ← worked
     let reading n = Pace standardBounds {bdMaxReads = n} 0
-        taken h = either (const (-1)) (\case Applying n → n; _ → -1) (placeOf h)
-        refused n h = either id (const "a step") (step (reading n) (runEnv run) h)
-        publishes n h = either (const False) (maybe False ((== Right Ended) . placeOf)) (step (reading n) (runEnv run) h)
-    fewest ← forM (requests run) $ \entries → do
-      applying ← must (begin run entries >>= until' (\case Applying n → n > 0; _ → False) (runEnv run))
-      refused 0 applying `shouldSatisfy` isInfixOf "CapacityBlocked CapacityReads 1 0"
-      one ← must (step (reading 1) (runEnv run) applying) >>= maybe (fail "the build ended") pure
-      taken one `shouldBe` taken applying + 1
-      complete ← beforeLast run one
-      case filter (`publishes` complete) [1 .. 64] of
-        n : _ → n <$ (refused (n - 1) complete `shouldSatisfy` isInfixOf ("CapacityBlocked CapacityReads " <> show n <> " " <> show (n - 1)))
-        [] → fail "no allowance publishes"
-    -- every cell asked for is one lookup more
-    and (zipWith (<) fewest (drop 1 fewest)) `shouldBe` True
-  it "publishes over a backing that answers each lookup once and refuses it after" $ do
+        refused h = either id (const "a step") (step (reading (publicationReads - 1)) (runEnv run) h)
+        short = "CapacityBlocked CapacityReads " <> show publicationReads <> " " <> show (publicationReads - 1)
+    -- before its first output, and with every output taken
+    complete ← must (begin run (entriesOf run [(tile 8 8 4, stone)]) >>= until' (== Closing Complete) (runEnv run))
+    refused complete `shouldSatisfy` isInfixOf short
+    beforeLast run complete >>= \h → refused h `shouldSatisfy` isInfixOf short
+    -- with that many it ends as it does with the standard allowance
+    (least, _, _) ← must (finish (reading publicationReads) (runEnv run) complete)
+    (most, _, _) ← must (finish brisk (runEnv run) complete)
+    must (storeRecords most) >>= \records → must (compareRecords records least)
+    storeHeader (hStore least) `shouldBe` storeHeader (hStore most)
+  it "never needs more reads than the least allowance there is" $
+    case mkDiscoveryLimits (limitsSpec 64) {specInspectedRecords = 1} of
+      Left (LimitBelowProgress FieldInspectedRecords _ least) → do
+        publicationReads `shouldBe` closureStepUnits + candidateOpenReads
+        toInteger publicationReads `shouldSatisfy` (<= min least (toInteger maxTypedReads))
+      other → expectationFailure ("accepted: " <> either show (const "limits") other)
+  it "refuses exact air wherever a run is decoded, though every checksum agrees, and completes a build whose request holds air" $ do
+    run ← worked
+    let entries = entriesOf run [(tile 8 8 4, stone)]
+        ArenaId arena = siArena (hIdent (runH run))
+        -- an exact cell's three bytes follow the run's end and its tag
+        emptied v = BS.take 9 v <> BS.replicate 3 0 <> BS.drop 12 v
+        exact v = BS.length v >= 12 && BS.index v 8 == 2
+        leavesOf h root = [(PageNo n, page, es) | n ← twPages (walkTree arena (siSource (hIdent h)) (diskRead (hDisk h)) ((\(PageNo p) → p) <$> root (storeRoots (hStore h)))), Just (Right page@(Page _ _ _ (Leaf es))) ← [decodePage (hIdent h) (cfgUsablePages (hCfg h)) (PageNo n) <$> diskRead (hDisk h) (PageNo n)]]
+        forged h root isRun = case [(at, page {pgBody = Leaf [(k', if k' == k then emptied v' else v') | (k', v') ← es]}, k) | (at, page, es) ← leavesOf h root, (k, v) ← es, isRun k, exact v] of
+          (at, page, k) : _ → (,k) <$> must (forgePage h at page)
+          [] → fail "no exact run"
+    map replaceObserved entries `shouldSatisfy` elem Air
+    complete ← must (begin run entries >>= until' (== Closing Complete) (runEnv run))
+    -- a committed run
+    (committedRun, key) ← forged (runH run) rRuns (const True)
+    case decodeKey TreeRuns key of
+      Just (KeyRun col lo) → either id (const "an answer") (fromRecords (\p → fetchFloorRun p col lo) committedRun) `shouldSatisfy` isInfixOf "MalformedValue"
+      other → expectationFailure ("not a run: " <> show other)
+    -- an output of a build
+    (output, _) ← forged complete rWork (\k → case decodeWorkKey k of Just (WorkOutput (KeyRun _ _)) → True; _ → False)
+    (_, refusedOutput) ← must (runOut brisk (runEnv run) output)
+    refusedOutput `shouldSatisfy` isInfixOf "MalformedValue"
+    -- the run a build is at
+    cursor ← withControl (\p → p {progressPhase = Runs Nothing (Just (Open (columnAt 8 8) 4 5 (PieceRun (RunValue (BodyExact Air) Nothing))))}) complete
+    (_, refusedCursor) ← must (runOut brisk (runEnv run) cursor)
+    refusedCursor `shouldSatisfy` isInfixOf "RecordsContradict TreeWork"
+    -- the build itself goes on from its stored request alone
+    (done, _, _) ← must (finish brisk (runEnv run) complete)
+    placeOf done `shouldBe` Right Ended
+  it "plans every step of a publication over a backing that answers each lookup once and refuses it after" $ do
     run ← worked
     forM_ (requests run) $ \entries → do
-      complete ← must (begin run entries) >>= beforeLast run
-      let planned through records w = case planBuildStepThrough through records standardBounds (runEnv run) (hStore complete) w of
-            BuildBy p → p
-            BuildExhausted _ p → p
-            BuildEnded → NoWork
-      (_, full, _) ← must (fillFrom complete (storeWindow (hStore complete)) (planned id id))
-      asked ← newIORef []
-      case planned (onceWork asked) (onceRecords asked) full of
-        Planned _ → pure ()
-        other → expectationFailure ("not planned: " <> take 400 (show other))
+      complete ← must (begin run entries >>= until' (== Closing Complete) (runEnv run))
+      let go ∷ Int → H → Expectation
+          go n h
+            | n > 4000 = expectationFailure "the publication did not end"
+            | placeOf h == Right Ended = pure ()
+            | otherwise = do
+                let planned through records w = case planBuildStepThrough through records standardBounds (runEnv run) (hStore h) w of
+                      BuildBy p → p
+                      BuildExhausted _ p → p
+                      BuildEnded → NoWork
+                (_, full, _) ← must (fillFrom h (storeWindow (hStore h)) (planned id id))
+                asked ← newIORef []
+                case planned (onceWork asked) (onceRecords asked) full of
+                  Planned plan → do
+                    made ← length <$> readIORef asked
+                    made `shouldSatisfy` (<= publicationReads)
+                    must (committed h plan) >>= go (n + 1)
+                  other → expectationFailure ("not planned: " <> take 400 (show other))
+      go 0 complete
   it "refuses a control record whose bytes no build can hold, before it adds to them" $ do
     run ← worked
     started ← must (begin run (entriesOf run [(tile 8 8 4, stone)]))

@@ -110,7 +110,7 @@ data Pace = Pace !Bounds !Int
 
 brisk, slow ∷ Pace
 brisk = Pace standardBounds 0
-slow = Pace standardBounds {bdMaxReads = 60} 6
+slow = Pace standardBounds {bdMaxReads = publicationReads} 6
 
 -- | Where a build stood when the builder was discarded.
 data Place = Closing !Phase | Applying !Int | Ended

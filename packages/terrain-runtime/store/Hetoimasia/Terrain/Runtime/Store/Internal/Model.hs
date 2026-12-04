@@ -85,6 +85,9 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Model
   , planBuildStep
   , planBuildStepWith
   , planBuildStepThrough
+  , publicationReads
+  , candidateOpenReads
+  , closureStepUnits
   , planAbandon
   , planReplacementWith
   , planDiscovery
@@ -642,7 +645,7 @@ planBuildStepWith = planBuildStepThrough id id
 -- | The same, reading the private records and the candidate's records through the functions given.
 planBuildStepThrough ∷ (Discovery.WorkProvider → Discovery.WorkProvider) → (Provider → Provider) → Bounds → Env → Store → Window → BuildStep
 planBuildStepThrough throughWork throughRecords bounds env s win0 = case rPrivate roots of
-  Building request next taken → case withWindow s win0 (const (maybe (work request next) (takes request next (readsOf readable noWork)) taken)) of
+  Building request next taken → case withWindow s win0 (const (maybe (work request next) (publishing . takes request next) taken)) of
     Refused (Capacity why@DiskFull {}) → case planDiscard bounds (sIdent s) roots (pinnedRoots s) win of
       refused@(Refused _) → BuildBy refused
       discard → BuildExhausted why discard
@@ -651,13 +654,20 @@ planBuildStepThrough throughWork throughRecords bounds env s win0 = case rPrivat
   where
     roots = sRoots s
     (fp, win, _) = readPhase s win0
-    private = throughWork (workFor (below s win) roots)
+    -- the control record, read once, and the cursor it opens
+    private = held {Discovery.workRecord = \key → if key == Discovery.WorkProgress then control else Discovery.workRecord held key}
+      where
+        held = throughWork (workFor (below s win) roots)
+        control = Discovery.workRecord held Discovery.WorkProgress
+    opened = case rPrivate roots of
+      Building _ next _ → closureOpen (pinHeader next) private
+      _ → Left ClosureIncomplete
     units = min closureStepUnits (windowWorkAtLeast 1 win0)
     allow = readCapped bounds (editAllowance env)
-    -- the records a step may read, the outputs it takes and the checks of the switch included
-    readable = allowReads allow
-    -- the lookup past the last one the allowance pays for
-    unaffordable = Refused (refusalOf (Discovery.CapacityBlocked Discovery.CapacityReads (readable + 1) readable))
+    -- publication never runs short of reads above this: a step that may read less is refused before it begins
+    publishing planned
+      | allowReads allow < publicationReads = Refused (refusalOf (Discovery.CapacityBlocked Discovery.CapacityReads publicationReads (allowReads allow)))
+      | otherwise = planned
     contradiction = Refused (Integrity (RecordsContradict TreeWork))
     -- the next private records, with the header the build is pinned to
     work request next =
@@ -667,10 +677,7 @@ planBuildStepThrough throughWork throughRecords bounds env s win0 = case rPrivat
        in case stepClosureWithin units env hdr prov private allow {allowWrites = closureStepUnits} of
             (Left refusal, _) → Refused (refusalOf refusal)
             -- the step read the control record
-            (Right ClosureFinished, _) → case metered (workServing private) unsupplied (closureOpen hdr) (readsOf (readable - 1) noWork) of
-              Nothing → unaffordable
-              Just (Left why, _) → unfinished why
-              Just (Right (_, opened), left) → takes request next left (Clearing 0 opened)
+            (Right ClosureFinished, _) → publishing (either unfinished (takes request next . Clearing 0 . snd) opened)
             (Right (ClosureAdvanced ws), rs) → written rs ws
             -- the units before it stand, so a full window writes them instead of waiting
             (Right (ClosureSuspended missing ws), rs)
@@ -681,54 +688,41 @@ planBuildStepThrough throughWork throughRecords bounds env s win0 = case rPrivat
             (Right ClosureOutdated, _) → contradiction
     missingAt' asked = missingPage (below s win) (rHeader roots) (committedRoot s) asked
     -- the candidate's own trees take the next outputs, or fold the boundary changes they hold first
-    takes request next allowed taken = case candidateHeld win (pinRootOf TreePending next) pendingSoftCap of
+    takes request next taken = case candidateHeld win (pinRootOf TreePending next) pendingSoftCap of
       Left stop' → waiting bounds fp win noReads (stopWhy stop')
       Right held
         | held > pendingSoftCap → smaller (prepare bounds s win (Preparation (CandidateFolds (min foldUnitEntries units)) [] (Just taken) []))
         | otherwise → case taken of
-            Clearing grown t → clear grown [] units allowed t
-            Writing grown t → go grown [] units allowed t
+            Clearing grown t → clear grown [] units t
+            Writing grown t → go grown [] units t
       where
-        -- the run outputs come first; each deletes what it replaces, and the writes begin once none is left
-        clear grown acc n left t
+        -- the run outputs come first; each deletes what it replaces, and the writes begin once none is left, in a step of their own
+        clear grown acc n t
           | n == 0 = taking acc (Clearing grown t)
-          | otherwise = reading left acc (Clearing grown t) (\work' → closureOutput (pinHeader next) work' t) $ \left' → \case
-              Just ((key@(KeyRun _ _), _), t') → clear grown ((key, Nothing) : acc) (n - 1) left' t'
-              _ → reading left' acc (Clearing grown t) (closureOpen (pinHeader next)) $ \left'' (_, opened) →
-                if null acc then go grown [] units left'' opened else taking acc (Writing grown opened)
-        go grown acc n left t
+          | otherwise = case output t of
+              Right (Just ((key@(KeyRun _ _), _), t')) → clear grown ((key, Nothing) : acc) (n - 1) t'
+              Left why → short acc (Clearing grown t) why
+              _ → either (short acc (Clearing grown t)) (taking acc . Writing grown . snd) opened
+        go grown acc n t
           | n == 0 = taking acc (Writing grown t)
-          | otherwise = reading left acc (Writing grown t) (\work' → closureOutput (pinHeader next) work' t) $ \left' → \case
-              Just (write, t') → go grown (write : acc) (n - 1) left' t'
-              Nothing
-                | null acc → reading left' [] (Writing grown t) (closureOpen (pinHeader next)) $ \left'' (hdr, _) → reading left'' [] (Writing grown t) controlRecord (switch grown hdr)
+          | otherwise = case output t of
+              Right (Just (write, t')) → go grown (write : acc) (n - 1) t'
+              Left why → short acc (Writing grown t) why
+              Right Nothing
+                | null acc → either unfinished (switch grown . fst) opened
                 | otherwise → taking acc (Writing grown t)
-        -- every lookup of the private records goes through the gate. A step whose allowance runs out writes what it took, and one that
-        -- took nothing is refused
-        reading ∷ WorkReads → [(RecordKey, Maybe Record)] → Taking → (Discovery.WorkProvider → Either ClosureUnfinished a) → (WorkReads → a → Planned) → Planned
-        reading left acc at ask continue = case metered (workServing private) unsupplied ask left of
-          Nothing
-            | null acc → unaffordable
-            | otherwise → taking acc at
-          Just (Left why, _) → short acc at why
-          Just (Right answer, left') → continue left' answer
-        controlRecord work' = case Discovery.workRecord work' Discovery.WorkProgress of
-          Discovery.WorkFound (Discovery.WorkState p) → Right p
-          Discovery.WorkUnavailable key → Left (ClosureUnsupplied key)
-          _ → Left ClosureIncomplete
+        output t = closureOutput (pinHeader next) private t
         -- the build's request is the one it began with, and the candidate holds the cells it asks for, or its control record was not complete
-        switch grown hdr left p
-          | packRequest (siPalette (sIdent s)) (Discovery.progressEntries p) == request = holding (readsOf (readsLeft left) (noRecords prov)) (Discovery.progressEntries p)
-          | otherwise = contradiction
+        switch grown hdr = case Discovery.workRecord private Discovery.WorkProgress of
+          Discovery.WorkFound (Discovery.WorkState p) | packRequest (siPalette (sIdent s)) (Discovery.progressEntries p) == request → holding (Discovery.progressEntries p)
+          _ → contradiction
           where
-            holding _ [] = planSwitch bounds (sIdent s) roots (pinnedRoots s) next grown hdr win0
-            holding left' (entry : rest) = case metered (recordServing prov) unanswered (\known → Discovery.observedValue (Discovery.queryResolvedCell env known (replaceTile entry))) left' of
-              Nothing → unaffordable
-              Just (Right cell, left'') | cell == replaceFinal entry → holding left'' rest
-              Just (Left (Discovery.MissingRecord asked), _) → waiting bounds fp win noReads (missingPage (below s win) hdr (`pinRootOf` next) asked)
+            holding [] = planSwitch bounds (sIdent s) roots (pinnedRoots s) next grown hdr win0
+            holding (entry : rest) = case Discovery.observedValue (Discovery.queryResolvedCell env prov (replaceTile entry)) of
+              Right cell | cell == replaceFinal entry → holding rest
+              Left (Discovery.MissingRecord asked) → waiting bounds fp win noReads (missingPage (below s win) hdr (`pinRootOf` next) asked)
               _ → contradiction
             prov = throughRecords (providerFor (below s win) hdr (`pinRootOf` next))
-            unanswered = \case Left (Discovery.MissingRecord asked) → Just asked; _ → Nothing
         -- a full window writes the outputs before a missing page instead of waiting for it
         short acc at = \case
           ClosureUnsupplied _ | not (null acc), windowFull bounds win → taking acc at
@@ -742,61 +736,14 @@ planBuildStepThrough throughWork throughRecords bounds env s win0 = case rPrivat
       Refused why | shrinkable why, units > 1 → Checkpoint (Facts fp [FactChunk (units `div` 2)] noReadFacts)
       other → other
 
--- | What a build step's publication may still read: the lookups left, the ones it reserved and a provider of their answers.
-data Reads k p = Reads
-  { readsLeft ∷ !Int
-  , readsAsked ∷ ![k]
-  , readsKnown ∷ p
-  }
+-- | The most lookups one step of a publication makes: one for each output it may take, and those that open the candidate. A switch takes no
+-- output: it opens the candidate, finds the end of the outputs and looks at the cells asked for, which are two at most.
+publicationReads ∷ Int
+publicationReads = closureStepUnits + candidateOpenReads
 
-type WorkReads = Reads Discovery.WorkLookup Discovery.WorkProvider
-
-readsOf ∷ Int → p → Reads k p
-readsOf left = Reads left []
-
--- | The one way a build step's publication asks a provider. A lookup is reserved before the provider is called, and its answer is kept, so
--- the provider is asked for it once and nothing is read past the allowance. 'Nothing' when it needs one more lookup than there is.
-metered ∷ Eq k ⇒ (k → p → p) → (a → Maybe k) → (p → a) → Reads k p → Maybe (a, Reads k p)
-metered serving missing ask = go
-  where
-    go reads' = case missing answer of
-      Just key | key `notElem` readsAsked reads' → if readsLeft reads' > 0 then go (Reads (readsLeft reads' - 1) (key : readsAsked reads') (serving key (readsKnown reads'))) else Nothing
-      _ → Just (answer, reads')
-      where
-        answer = ask (readsKnown reads')
-
--- | A provider of no private records yet, and one that has the answer to a lookup more.
-noWork ∷ Discovery.WorkProvider
-noWork = Discovery.WorkProvider (Discovery.WorkUnavailable . Discovery.WorkAt) (Discovery.WorkUnavailable . Discovery.WorkAfter)
-
-workServing ∷ Discovery.WorkProvider → Discovery.WorkLookup → Discovery.WorkProvider → Discovery.WorkProvider
-workServing work asked known = case asked of
-  Discovery.WorkAt at → let answer = Discovery.workRecord work at in known {Discovery.workRecord = \key → if key == at then answer else Discovery.workRecord known key}
-  Discovery.WorkAfter at → let answer = Discovery.workAbove work at in known {Discovery.workAbove = \key → if key == at then answer else Discovery.workAbove known key}
-
--- | The same for the terrain records.
-noRecords ∷ Provider → Provider
-noRecords prov =
-  prov
-    { fetchRecord = Unavailable . LookupRecord
-    , fetchFloorRun = \column level → Unavailable (LookupFloor column level)
-    , fetchArea = Unavailable . LookupArea
-    , fetchNext = Unavailable . LookupNext
-    , fetchBound = \kind axis up at → Unavailable (LookupBound kind axis up at)
-    }
-
-recordServing ∷ Provider → Lookup → Provider → Provider
-recordServing prov asked known = case asked of
-  LookupRecord at → let answer = fetchRecord prov at in known {fetchRecord = \key → if key == at then answer else fetchRecord known key}
-  LookupFloor c z → let answer = fetchFloorRun prov c z in known {fetchFloorRun = \column level → if (column, level) == (c, z) then answer else fetchFloorRun known column level}
-  LookupArea at → let answer = fetchArea prov at in known {fetchArea = \tile → if tile == at then answer else fetchArea known tile}
-  LookupNext at → let answer = fetchNext prov at in known {fetchNext = \after → if after == at then answer else fetchNext known after}
-  LookupBound k a u v → let answer = fetchBound prov k a u v in known {fetchBound = \kind axis up at → if (kind, axis, up, at) == (k, a, u, v) then answer else fetchBound known kind axis up at}
-
-unsupplied ∷ Either ClosureUnfinished a → Maybe Discovery.WorkLookup
-unsupplied = \case
-  Left (ClosureUnsupplied key) → Just key
-  _ → Nothing
+-- | What opens a finished candidate: its control record and its first gain.
+candidateOpenReads ∷ Int
+candidateOpenReads = 2
 
 -- | Plan the end of the live build without its candidate. There is nothing to end when none is live.
 planAbandon ∷ Store → Window → Planned

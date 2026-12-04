@@ -21,7 +21,7 @@ import Data.Int (Int64)
 import System.Timeout (timeout)
 import Data.Word (Word64, Word8)
 import Data.Bits (shiftR)
-import Hetoimasia.Terrain.Cell (Cell (..), mkMaterialId)
+import Hetoimasia.Terrain.Cell (Cell (..), mkMaterialId, MaterialId)
 import Hetoimasia.Terrain.Discovery (Area (..), Authority (..), Boundary (..), Header (..), Node (..), ReadSet (..), Record (..), RecordKey (..), Root (..), RunBody (..), RunValue (..), runRecord)
 import Hetoimasia.Terrain.Shape (mkCornerMask, mkShapeId)
 import Hetoimasia.Terrain.Connectivity (Axis (..), mkComponentKey)
@@ -116,6 +116,10 @@ runBounds = [(0, 3), (0, 4), (1, -4), (1, -3), (2, 5), (2, 9)]
 -- row of the page's own framing has no record to be whole with at each of its ends, so there it is whether the page is refused for that number.
 holding ∷ Palette → Field → [Integer → Bool]
 holding palette field = case field of
+  FormatVersion → [\n → framed (setBytes 4 (le16' (fromInteger n)) runPage) (\case UnsupportedVersion _ → True; _ → False)]
+  PageKind → [\n → framed (mutate 6 (const (fromInteger n)) runPage) (\case UnsupportedKind _ → True; _ → False)]
+  TreeCode → [\n → framed (mutate 7 (const (fromInteger n)) runPage) (\case UnsupportedTree _ → True; _ → False)]
+  LeafLevel → [\n → framed (mutate 32 (const (fromInteger n)) runPage) (\case BadLevel _ → True; _ → False)]
   InnerLevel → [\n → reads' (buildPage 1 7 5 2 0 (fromInteger n) 1 (child run 9))]
   UsedBytes → [\n → framed (setBytes 36 (le16' (fromInteger n)) runPage) (\case BadUsedBytes _ → True; _ → False)]
   EntryCount → [\n → framed (setBytes 34 (le16' (fromInteger n)) runPage) (\case BadCount _ → True; _ → False)]
@@ -167,6 +171,7 @@ holding palette field = case field of
   BoundaryCount → [\n → leaf order (BS.cons 2 (bias 0)) (be64' (fromInteger n)), \n → leaf order (BS.pack [8, 0, 0, 0, 0, 0, 0, 0, 0]) (be64' (fromInteger n))]
   BoundaryChange → [\n → leaf held (BS.cons 2 (bias 0)) (le32' (fromInteger n))]
   CountedLinks → [\n → leaf work (BS.concat [BS.pack [5, 1], bias 0, bias 0, bias 0, BS.replicate 27 0]) (be64' (fromInteger n))]
+  ProgressChunk → [\n → leaf work (BS.cons 0 (be64' (fromInteger n))) (BS.replicate 64 0)]
   QueuePlace → [\n → leaf work (BS.cons 3 (be64' (fromInteger n))) (BS.concat [bias 0, bias 0, bias 0]), \n → at (D.Walk 0 (fromInteger n) 0), \n → at (D.Seed 0 0 (fromInteger n))]
   RequestCells → [\n → control id (\p → p {D.progressEntries = replicate (fromInteger n) asked})]
   RequestEntry → [\n → at (D.Seed (fromInteger n) 0 0)]
@@ -181,6 +186,7 @@ holding palette field = case field of
   GainedClasses → [\n → control id (\p → p {D.progressGained = fromInteger n})]
   FinishedObligations → [\n → control id (\p → p {D.progressConsumed = fromInteger n})]
   AnyNumber → [\n → leaf 2 (be64' (fromInteger n)) (BS.concat [bias 0, bias 0, bias 0, BS.singleton 0]), \n → control id (\p → p {D.progressDigest = fromInteger n}), at . D.Todos . fromInteger]
+  Expected → [\n → either (const False) (const True) (decodePage ident0 {siSource = fromInteger n} total (PageNo 0) (buildPage 1 (fromInteger n) 0 1 0 0 1 (leafPayload [(run, airV 9)])))]
   where
     top = 2 ^ (62 ∷ Int)
     run = BS.concat [bias 0, bias 0, bias 5]
@@ -204,14 +210,20 @@ holding palette field = case field of
     parts tree k = reads' (buildPage 1 7 5 2 tree 1 1 (child k 9))
     framed bs own = either (not . own) (const True) (decode (reseal bs))
     le32Be n = BS.reverse (le32' n)
-    asked = CellReplacement (TileCoord zero zero zero) Air Air
-    zero = either (error . show) id (axisFromInteger 0)
     at phase = control id (\p → p {D.progressPhase = phase})
-    -- the control record, its fields and then its bytes changed
-    control bytes fields =
-      let record = fields (D.ClosureProgress (Authority (ArenaId 1) (Revision 1) (Revision 0) (Revision 1)) [asked] D.Complete 480 0 0 0 0 0 0 0 0)
-          written = BS.concat [v | (_, Just v) ← encodeWork palette D.WorkProgress (Just (D.WorkState record))]
-       in decodeWork palette D.WorkProgress (bytes written) /= Nothing
+    control = controlReads palette
+
+-- | Whether a build's control record, its fields and then its bytes changed, reads back. Its request replaces air by air.
+controlReads ∷ Palette → (ByteString → ByteString) → (D.ClosureProgress → D.ClosureProgress) → Bool
+controlReads palette bytes fields = decodeWork palette D.WorkProgress (bytes written) /= Nothing
+  where
+    record = fields (D.ClosureProgress (Authority (ArenaId 1) (Revision 1) (Revision 0) (Revision 1)) [asked] D.Complete 480 0 0 0 0 0 0 0 0)
+    written = BS.concat [v | (_, Just v) ← encodeWork palette D.WorkProgress (Just (D.WorkState record))]
+
+asked ∷ CellReplacement
+asked = CellReplacement (TileCoord zero zero zero) Air Air
+  where
+    zero = either (error . show) id (axisFromInteger 0)
 
 spec ∷ Spec
 spec = describe "the private page codec against independent bytes" $ do
@@ -662,6 +674,31 @@ spec = describe "the private page codec against independent bytes" $ do
             , reads' n /= ok
             ]
       wrong `shouldBe` []
+  it "refuses a number the store's size, its palette or the other end of its entry does not allow" $ do
+    let reads' tree k v = either (const False) (const True) (decodePage ident0 100 (PageNo 5) (buildPage 1 7 5 1 tree 0 1 (leafPayload [(k, v)])))
+        run = BS.concat [bias 0, bias 0, bias 5]
+        retires page pages done = reads' 4 (versionKey 1) (BS.concat [be64' page, le16' pages, le16' done])
+        area upper = reads' (treeCode TreeOrder) (BS.cons 0x10 (BS.concat [bias 0, bias 0, bias 0])) (BS.concat [bias 1, bias 1, bias upper, be64' 1, bias 0, bias 0, bias 0, BS.singleton 0])
+        request palette = controlReads palette id (\p → p {D.progressEntries = [asked {replaceFinal = Solid (material 1) (either (error . show) id (mkShapeId 0))}]})
+        material ∷ Int → MaterialId
+        material i = either (error . show) id (mkMaterialId ("m" <> show i))
+    assigned ← either (fail . show) (pure . snd) (internMaterial (material 1) emptyPalette)
+    -- the last page of the store, and the one after it
+    [reads' 3 (be64' 99) (be64' 1), reads' 3 (be64' 99) (be64' 2)] `shouldBe` [True, False]
+    [retires 99 1 0, retires 100 1 0] `shouldBe` [True, False]
+    [reads' (treeCode TreeWork) (BS.cons 9 (be64' n)) (BS.replicate 4 0) | n ← [99, 100]] `shouldBe` [True, False]
+    [request assigned, request emptyPalette] `shouldBe` [True, False]
+    [reads' 0 run (airV 6), reads' 0 run (airV 5)] `shouldBe` [True, False]
+    [retires 1 2 1, retires 1 2 2] `shouldBe` [True, False]
+    [area 1, area 0] `shouldBe` [True, False]
+  describe "a run being rebuilt" $
+    it "is refused in a control record when it is exact air, as in a committed run, while a request for air is read" $ do
+      let solid = BodyExact (Solid (either (error . show) id (mkMaterialId "m1")) (either (error . show) id (mkShapeId 0)))
+          open body = \p → p {D.progressPhase = D.Runs Nothing (Just (D.Open (columnAt 0 0) 0 1 (D.PieceRun (RunValue body Nothing))))}
+      palette ← either (fail . show) (pure . snd) (internMaterial (either (error . show) id (mkMaterialId "m1")) emptyPalette)
+      controlReads palette id (open (BodyExact Air)) `shouldBe` False
+      controlReads palette id (open solid) `shouldBe` True
+      controlReads palette id id `shouldBe` True
   describe "what a closure writes" $ do
     it "reads back as it was written: an area, a name a closure gave and a finished obligation" $ do
       let col = columnAt 3 (-4)

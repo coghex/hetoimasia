@@ -202,7 +202,8 @@ import Hetoimasia.Terrain.Palette (Palette, emptyPalette)
 import Hetoimasia.Terrain.Residency (ArenaId (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format
 import Hetoimasia.Terrain.Runtime.Store.Internal.Page
-import Hetoimasia.Terrain.Runtime.Store.Internal.Records (be64, decodeKey, decodeValue, encodeBound, encodeKey, encodeValue, getBe64, getLe32, nodeBytesLength, treeOfKey)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Ranges (Encoding (..), Field (AnyNumber, Expected, KeyBytes), heldAt, tagAt, tagOf)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Records (be64, decodeKey, decodeValue, encodeBound, encodeKey, encodeValue, nodeBytesLength, treeOfKey)
 
 -- ---------------------------------------------------------------------------
 -- Window
@@ -533,7 +534,7 @@ windowReadNext after w = windowReadLookup (LookupNext after) w (unpackKeyed (win
 
 -- | The same for a boundary.
 windowReadBound ∷ Boundary → Axis → Bool → Int64 → Window → Maybe (Maybe Int64)
-windowReadBound kind axis up v w = windowReadLookup (LookupBound kind axis up v) w (\b → if BS.length b == 8 then Just (fromIntegral (getBe64 b 0)) else Nothing)
+windowReadBound kind axis up v w = windowReadLookup (LookupBound kind axis up v) w (\b → if BS.length b == 8 then Just (fromIntegral (heldAt AnyNumber Be64 b 0)) else Nothing)
 
 windowReadLookup ∷ Lookup → Window → (ByteString → Maybe a) → Maybe (Maybe a)
 windowReadLookup asked w back = case Map.lookup (packLookup asked) (wReadOrdered w) of
@@ -580,8 +581,8 @@ progressTag = 0xFF
 -- | A key and its record from a packed answer: the code of the key's tree, its length, and the two.
 unpackKeyed ∷ Palette → ByteString → Maybe (RecordKey, Record)
 unpackKeyed palette b = do
-  tree ← if BS.length b > 2 then lookup (BS.index b 0) [(treeCode t, t) | t ← recordTrees] else Nothing
-  let (k, v) = BS.splitAt (fromIntegral (BS.index b 1)) (BS.drop 2 b)
+  tree ← if BS.length b > 2 then lookup (tagAt b 0) [(tagOf (treeCode t), t) | t ← recordTrees] else Nothing
+  let (k, v) = BS.splitAt (fromIntegral (heldAt KeyBytes Byte b 1)) (BS.drop 2 b)
   key ← decodeKey tree k
   (key,) <$> decodeValue palette key v
 
@@ -602,7 +603,7 @@ unpackRun palette c v
       Just (lo, hi, run)
   where
     b = fromShort v
-    lo = fromIntegral (getBe64 b 0)
+    lo = fromIntegral (heldAt AnyNumber Be64 b 0)
 
 -- | The version the window was filled for.
 windowVersion ∷ Window → Word64
@@ -946,7 +947,7 @@ refPage (Fresh _) = PageNo maxBound
 
 -- | The checksum a page carries: its last four bytes.
 pageCrcOf ∷ ByteString → Word32
-pageCrcOf bs = getLe32 bs pageChecksumOffset
+pageCrcOf bs = heldAt Expected Le32 bs pageChecksumOffset
 
 -- | A cached node is used only for the checksum its parent records: a page reached through a
 -- pointer that names another checksum is looked up in the window and refused there.

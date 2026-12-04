@@ -97,31 +97,27 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Records
   , isRetireEntryKey
   , decodeRetiredPage
   , be64
-  , getBe64
   , le16
   , le32
   , le64
-  , getLe16
-  , getLe32
-  , getLe64
   , levelMin
   , levelMaxExclusive
   , biased
-  , getBiased
   , tileBytes
   , getTile
   , columnBytes
   , getColumn
   , nodeBytes
   , getNode
+  , flagAt
   , packed24
-  , getBe24
   ) where
 
-import Data.Bits (bit, countLeadingZeros, finiteBitSize, shiftL, shiftR, xor, (.&.), (.|.))
+import Data.Bits (bit, countLeadingZeros, finiteBitSize, shiftR, (.&.))
 import Data.ByteString (ByteString)
-import qualified Data.ByteString as BS
+import qualified Data.ByteString as BS hiding (head, index, last, uncons, unpack, unsnoc)
 import Data.Int (Int32, Int64)
+import Data.Maybe (isJust)
 import Data.Word (Word16, Word32, Word64, Word8)
 import Hetoimasia.Terrain.Cell (Cell (..), Column (..), mkColumn)
 import Hetoimasia.Terrain.Connectivity (Axis (..), keyOrigin, keyParameters, mkComponentKey)
@@ -131,7 +127,7 @@ import Hetoimasia.Terrain.Palette (Palette, mkPackedBits, packCell, packedBits, 
 import Hetoimasia.Terrain.Residency (Revision (..))
 import Hetoimasia.Terrain.Shape (cornerMaskValue, mkCornerMask)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format
-import Hetoimasia.Terrain.Runtime.Store.Internal.Ranges (Field (..), within)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Ranges (Encoding (..), Field (..), be64, biased, le16, le32, le64, storedAt, tagAt, tagOf, within)
 
 -- | The lowest supported level, @-2^62@.
 levelMin ∷ Integer
@@ -143,38 +139,6 @@ levelMaxExclusive = 2 ^ (62 ∷ Int)
 
 -- ---------------------------------------------------------------------------
 -- Byte helpers
-
--- | A big-endian unsigned 64-bit number.
-be64 ∷ Word64 → ByteString
-be64 w = BS.pack [fromIntegral (w `shiftR` s) | s ← [56, 48 .. 0]]
-
-getBe64 ∷ ByteString → Int → Word64
-getBe64 bs off = foldl (\acc i → (acc `shiftL` 8) .|. fromIntegral (BS.index bs (off + i))) 0 [0 .. 7]
-
-le16 ∷ Word16 → ByteString
-le16 w = BS.pack [fromIntegral w, fromIntegral (w `shiftR` 8)]
-
-le32 ∷ Word32 → ByteString
-le32 w = BS.pack [fromIntegral (w `shiftR` s) | s ← [0, 8, 16, 24]]
-
-le64 ∷ Word64 → ByteString
-le64 w = BS.pack [fromIntegral (w `shiftR` s) | s ← [0, 8 .. 56]]
-
-getLe16 ∷ ByteString → Int → Word16
-getLe16 bs off = fromIntegral (BS.index bs off) .|. (fromIntegral (BS.index bs (off + 1)) `shiftL` 8)
-
-getLe32 ∷ ByteString → Int → Word32
-getLe32 bs off = foldr (\i acc → (acc `shiftL` 8) .|. fromIntegral (BS.index bs (off + i))) 0 [0 .. 3]
-
-getLe64 ∷ ByteString → Int → Word64
-getLe64 bs off = foldr (\i acc → (acc `shiftL` 8) .|. fromIntegral (BS.index bs (off + i))) 0 [0 .. 7]
-
--- | A signed number as order-preserving big-endian bytes.
-biased ∷ Int64 → ByteString
-biased x = be64 (fromIntegral x `xor` 0x8000000000000000)
-
-getBiased ∷ ByteString → Int → Int64
-getBiased bs off = fromIntegral (getBe64 bs off `xor` 0x8000000000000000)
 
 -- ---------------------------------------------------------------------------
 -- Logical keys
@@ -190,15 +154,20 @@ tileBytes ∷ TileCoord → ByteString
 tileBytes (TileCoord x y z) = BS.concat [biased (axisValue x), biased (axisValue y), biased (axisValue z)]
 
 getTile ∷ ByteString → Int → Maybe TileCoord
-getTile bs off =
-  either (const Nothing) Just $
-    tileCoord (toInteger (getBiased bs off)) (toInteger (getBiased bs (off + 8))) (toInteger (getBiased bs (off + 16)))
+getTile bs off = do
+  x ← storedAt Level Biased bs off
+  y ← storedAt Level Biased bs (off + 8)
+  z ← storedAt Level Biased bs (off + 16)
+  either (const Nothing) Just (tileCoord (toInteger x) (toInteger y) (toInteger z))
 
 columnBytes ∷ Column → ByteString
 columnBytes (Column x y) = BS.append (biased (axisValue x)) (biased (axisValue y))
 
 getColumn ∷ ByteString → Int → Maybe Column
-getColumn bs off = either (const Nothing) Just (mkColumn (toInteger (getBiased bs off)) (toInteger (getBiased bs (off + 8))))
+getColumn bs off = do
+  x ← storedAt Level Biased bs off
+  y ← storedAt Level Biased bs (off + 8)
+  either (const Nothing) Just (mkColumn (toInteger x) (toInteger y))
 
 optionalBytes ∷ Maybe AxisCoord → ByteString
 optionalBytes Nothing = BS.replicate 9 0
@@ -228,33 +197,35 @@ rebuiltBytes (Revision made) tile known = BS.concat [be64 made, tileBytes tile, 
 
 getRebuilt ∷ ByteString → Int → Maybe Node
 getRebuilt bs off = do
+  made ← storedAt NameRevision Be64 bs off
   tile ← getTile bs (off + 8)
-  known ← case BS.index bs (off + 32) of
-    0 → Just False
-    1 → Just True
-    _ → Nothing
-  if within NameRevision (getBe64 bs off) then Just (RebuiltNode (Revision (getBe64 bs off)) tile known) else Nothing
+  RebuiltNode (Revision made) tile <$> flagAt bs (off + 32)
+
+-- | A yes or a no.
+flagAt ∷ ByteString → Int → Maybe Bool
+flagAt bs off = case tagAt bs off of
+  0 → Just False
+  1 → Just True
+  _ → Nothing
 
 getNode ∷ ByteString → Maybe Node
-getNode bs = case BS.uncons bs of
-  Just (0, _) | BS.length bs == 52 → do
-    origin ← getTile bs 1
-    ps ← sequence [optionalAt (25 + 9 * i) axis | (i, axis) ← zip [0 ..] [AxisX, AxisY, AxisZ]]
-    SrcNode <$> mkComponentKey origin [p | Just p ← ps]
-  Just (tag, _) | (tag == 1 || tag == 2) && BS.length bs == 52 && BS.all (== 0) (BS.drop 25 bs) → do
-    col ← getColumn bs 1
-    let lo = getBiased bs 17
-    -- a run's or a cell's level lies in the supported coordinate range, like a run's own
-    if within Level lo then Just ((if tag == 1 then RunNode else CellNode) col lo) else Nothing
-  Just (3, _) | BS.length bs == 52, BS.all (== 0) (BS.drop 33 bs), within NameRevision (getBe64 bs 1) → BornNode (Revision (getBe64 bs 1)) <$> getTile bs 9
-  Just (4, _) | BS.length bs == 52, BS.all (== 0) (BS.drop 34 bs) → getRebuilt bs 1
-  _ → Nothing
+getNode bs
+  | BS.length bs /= nodeBytesLength = Nothing
+  | otherwise = case tagAt bs 0 of
+      0 → do
+        origin ← getTile bs 1
+        ps ← sequence [optionalAt (25 + 9 * i) axis | (i, axis) ← zip [0 ..] [AxisX, AxisY, AxisZ]]
+        SrcNode <$> mkComponentKey origin [p | Just p ← ps]
+      1 | zeros 25 → RunNode <$> getColumn bs 1 <*> storedAt Level Biased bs 17
+      2 | zeros 25 → CellNode <$> getColumn bs 1 <*> storedAt Level Biased bs 17
+      3 | zeros 33 → BornNode . Revision <$> storedAt NameRevision Be64 bs 1 <*> getTile bs 9
+      4 | zeros 34 → getRebuilt bs 1
+      _ → Nothing
   where
-    optionalAt off axis = case BS.index bs off of
+    zeros from = BS.all (== 0) (BS.drop from bs)
+    optionalAt off axis = case tagAt bs off of
       0 | BS.all (== 0) (BS.take 8 (BS.drop (off + 1) bs)) → Just Nothing
-      1 → case axisFromInteger (toInteger (getBiased bs (off + 1))) of
-        Right c → Just (Just (axis, c))
-        Left _ → Nothing
+      1 → storedAt Level Biased bs (off + 1) >>= either (const Nothing) (\c → Just (Just (axis, c))) . axisFromInteger . toInteger
       _ → Nothing
 
 -- | The ordered key bytes of a logical key.
@@ -267,13 +238,10 @@ encodeKey (KeyArea tile) = BS.cons areaTag (tileBytes tile)
 -- | The logical key a tree's key bytes name, if they are well formed.
 decodeKey ∷ TreeId → ByteString → Maybe RecordKey
 decodeKey TreeRuns bs
-  | BS.length bs == 24 = do
-      col ← getColumn bs 0
-      let lo = getBiased bs 16
-      if within Level lo then Just (KeyRun col lo) else Nothing
+  | BS.length bs == 24 = KeyRun <$> getColumn bs 0 <*> storedAt Level Biased bs 16
 decodeKey TreeLinks bs = KeyLink <$> getNode bs
 decodeKey TreeTodo bs
-  | BS.length bs == 8 = Just (KeyTodo (getBe64 bs 0))
+  | BS.length bs == 8 = KeyTodo <$> storedAt AnyNumber Be64 bs 0
 decodeKey TreeOrder bs
   | isAreaKey bs = KeyArea <$> getTile bs 1
 decodeKey _ _ = Nothing
@@ -321,54 +289,48 @@ storableRecord palette r = encodeValue palette r /= BS.singleton unsupportedTag
 -- every cell it names is a solid of a material the palette assigns.
 decodeValue ∷ Palette → RecordKey → ByteString → Maybe Record
 decodeValue palette (KeyRun _ lo) bs
-  | BS.length bs >= 9
-  , let hi = getBiased bs 0
-  , within LevelEnd hi && lo < hi = do
-      (body, rest) ← case BS.index bs 8 of
+  | BS.length bs >= 9 = do
+      hi ← storedAt LevelEnd Biased bs 0
+      (body, rest) ← case tagAt bs 8 of
         tag
-          | tag == runAirTag → Just (BodyAir, BS.drop 9 bs)
-          | tag == runMaskTag, BS.length bs >= 10, within CornerMask (BS.index bs 9), Right mask ← mkCornerMask (fromIntegral (BS.index bs 9)) → Just (BodyMask mask, BS.drop 10 bs)
-          | tag == runExactTag, BS.length bs >= 12 → do
-              packed ← either (const Nothing) Just (mkPackedBits (getBe24 bs 9))
+          | tag == tagOf runAirTag → Just (BodyAir, BS.drop 9 bs)
+          | tag == tagOf runMaskTag, BS.length bs >= 10 → do
+              corners ← storedAt CornerMask Byte bs 9
+              mask ← either (const Nothing) Just (mkCornerMask (fromIntegral corners))
+              Just (BodyMask mask, BS.drop 10 bs)
+          | tag == tagOf runExactTag, BS.length bs >= 12 → do
+              packed ← storedAt PackedCell Be24 bs 9 >>= either (const Nothing) Just . mkPackedBits
               cell ← either (const Nothing) Just (unpackCell palette packed)
-              if cell == Air then Nothing else Just (BodyExact cell, BS.drop 12 bs)
-          | tag == runSourceTag → Just (BodySource, BS.drop 9 bs)
+              Just (BodyExact cell, BS.drop 12 bs)
+          | tag == tagOf runSourceTag → Just (BodySource, BS.drop 9 bs)
         _ → Nothing
       origin ← if BS.null rest then Just Nothing else Just <$> getNode rest
       -- a run a record can hold: a mask is nonzero, an exact cell a solid; a run that names a node covers one level unless it is air, and a run that
       -- only names a node does name one
-      if validRun lo hi (RunValue body origin) then Just (runRecord hi (RunValue body origin)) else Nothing
-decodeValue _ (KeyLink node) bs = case BS.uncons bs of
-  Just (0, rest)
-    | BS.length rest == 9
-    , let size = getBe64 rest 0
-    , within ClassMembers size → case BS.index rest 8 of
-        0 → Just (RecRoot (Root size False))
-        1 → Just (RecRoot (Root size True))
-        _ → Nothing
-  Just (1, rest) → do
-    parent ← getNode rest
-    if parent /= node then Just (RecChild parent) else Nothing
-  _ → Nothing
+      if lo < hi && validRun lo hi (RunValue body origin) then Just (runRecord hi (RunValue body origin)) else Nothing
+decodeValue _ (KeyLink node) bs
+  | BS.null bs = Nothing
+  | otherwise = case tagAt bs 0 of
+      0 | BS.length bs == 10 → (\size known → RecRoot (Root size known)) <$> storedAt ClassMembers Be64 bs 1 <*> flagAt bs 9
+      1 → do
+        parent ← getNode (BS.drop 1 bs)
+        if parent /= node then Just (RecChild parent) else Nothing
+      _ → Nothing
 decodeValue _ (KeyTodo _) bs
-  | BS.length bs == 25 = do
-      tile ← getTile bs 0
-      let done = BS.index bs 24
-      if within DoneEdges done then Just (RecTodo (Todo tile done)) else Nothing
+  | BS.length bs == 25 = (\tile done → RecTodo (Todo tile done)) <$> getTile bs 0 <*> storedAt DoneEdges Byte bs 24
 decodeValue _ (KeyArea lower) bs
-  | BS.length bs == 57
-  , let upper = (getBiased bs 0, getBiased bs 8, getBiased bs 16)
-  , areaEnds lower upper =
-      RecArea upper <$> getRebuilt bs 24
+  | BS.length bs == 57 = do
+      upper ← getEnds bs 0
+      if areaEnds lower upper then RecArea upper <$> getRebuilt bs 24 else Nothing
 decodeValue _ _ _ = Nothing
+
+-- | The upper ends of an area.
+getEnds ∷ ByteString → Int → Maybe (Int64, Int64, Int64)
+getEnds bs off = (,,) <$> storedAt LevelEnd Biased bs off <*> storedAt LevelEnd Biased bs (off + 8) <*> storedAt LevelEnd Biased bs (off + 16)
 
 -- | Whether an area with this lower end may have this upper one.
 areaEnds ∷ TileCoord → (Int64, Int64, Int64) → Bool
 areaEnds (TileCoord x y z) (x1, y1, z1) = and [lo < hi && within LevelEnd hi | (lo, hi) ← [(axisValue x, x1), (axisValue y, y1), (axisValue z, z1)]]
-
--- | Three big-endian bytes.
-getBe24 ∷ ByteString → Int → Word32
-getBe24 bs off = (fromIntegral (BS.index bs off) `shiftL` 16) .|. (fromIntegral (BS.index bs (off + 1)) `shiftL` 8) .|. fromIntegral (BS.index bs (off + 2))
 
 -- | The tag of an air run's value, after its upper end.
 runAirTag ∷ Word8
@@ -395,7 +357,7 @@ areaTag = 0x10
 
 -- | Whether a key of 'TreeOrder' is an area's (and not a boundary's).
 isAreaKey ∷ ByteString → Bool
-isAreaKey k = BS.length k == 25 && BS.index k 0 == areaTag
+isAreaKey k = BS.length k == 25 && tagAt k 0 == tagOf areaTag
 
 -- Areas are disjoint boxes of any shape. One is found by the cells of its size class it touches: a class is, on each axis, the least
 -- power of eight that is at least the area's side, and a cell of it has those sides. An area touches at most two cells an axis, and a cell
@@ -422,10 +384,8 @@ areaGroupKey classes = BS.pack (8 : map (fromIntegral . (`div` 3)) classes) <> B
 -- | A group of size classes some area has.
 decodeAreaGroup ∷ ByteString → Maybe [Int]
 decodeAreaGroup k
-  | BS.length k == 9, BS.index k 0 == 8, all (within AreaGroup) groups, BS.all (== 0) (BS.drop 4 k) = Just groups
+  | BS.length k == 9, tagAt k 0 == 8, BS.all (== 0) (BS.drop 4 k) = map fromIntegral <$> traverse (storedAt AreaGroup Byte k) [1, 2, 3]
   | otherwise = Nothing
-  where
-    groups = map fromIntegral (BS.unpack (BS.take 3 (BS.drop 1 k)))
 
 -- | The key of an area's group of size classes and the entries of the cells the area touches.
 areaEntries ∷ TileCoord → (Int64, Int64, Int64) → (ByteString, [(ByteString, ByteString)])
@@ -454,7 +414,7 @@ areaBlock groups (TileCoord x y z) = blockPrefix groups [axisValue v `shiftR` (9
 -- | The size class of an entry's cell, and a key past every entry of that class in its block.
 areaClassAt ∷ ByteString → Maybe ([Int], ByteString)
 areaClassAt k
-  | BS.length k == areaCellKeyBytes, BS.index k 0 == 9 = Just (map fromIntegral (BS.unpack (BS.take 3 (BS.drop 28 k))), BS.take 31 k <> BS.replicate 30 0xFF)
+  | BS.length k == areaCellKeyBytes, tagAt k 0 == 9 = (\classes → (map fromIntegral classes, BS.take 31 k <> BS.replicate 30 0xFF)) <$> traverse (storedAt AreaClass Byte k) [28, 29, 30]
   | otherwise = Nothing
 
 areaCellKeyBytes ∷ Int
@@ -470,16 +430,16 @@ areaCellRange classes (TileCoord x y z) = (from, from <> BS.replicate 25 0xFF)
 -- one on an axis.
 isAreaCellKey ∷ ByteString → Bool
 isAreaCellKey k = case (areaClassAt k, getTile k 37) of
-  (Just (classes, _), Just lower@(TileCoord x y z)) | all (within AreaClass) classes, all (within CellBlock . getBiased k) [4, 12, 20] → k `elem` [cellPrefix classes cell <> tileBytes lower | cell ← sequence [[at, at + 1] | (c, v) ← zip classes [x, y, z], let at = axisValue v `shiftR` (3 * c)]]
+  (Just (classes, _), Just lower@(TileCoord x y z)) | isJust (traverse (storedAt CellBlock Biased k) [4, 12, 20]) → k `elem` [cellPrefix classes cell <> tileBytes lower | cell ← sequence [[at, at + 1] | (c, v) ← zip classes [x, y, z], let at = axisValue v `shiftR` (3 * c)]]
   _ → False
 
 -- | The area a cell's entry names, by its ends.
 decodeAreaCell ∷ ByteString → ByteString → Maybe (TileCoord, (Int64, Int64, Int64))
 decodeAreaCell k v
-  | BS.length k == areaCellKeyBytes, BS.index k 0 == 9, BS.length v == 24 = do
+  | BS.length k == areaCellKeyBytes, tagAt k 0 == 9, BS.length v == 24 = do
       lower ← getTile k 37
-      let upper = (getBiased v 0, getBiased v 8, getBiased v 16)
-          (_, entries) = areaEntries lower upper
+      upper ← getEnds v 0
+      let (_, entries) = areaEntries lower upper
       if areaEnds lower upper && (k, v) `elem` entries then Just (lower, upper) else Nothing
   | otherwise = Nothing
 
@@ -491,11 +451,10 @@ encodeBound kind axis v = BS.cons (fromIntegral (3 * kindCode + fromEnum axis)) 
 
 decodeBound ∷ ByteString → Maybe (Boundary, Axis, Int64)
 decodeBound k
-  | BS.length k == 9, code < 6, within LevelEnd at = Just (if code < 3 then Content else Name, toEnum (code `mod` 3), at)
+  | BS.length k == 9 = do
+      (kind, axis) ← lookup (tagAt k 0) [(0, (Content, AxisX)), (1, (Content, AxisY)), (2, (Content, AxisZ)), (3, (Name, AxisX)), (4, (Name, AxisY)), (5, (Name, AxisZ))]
+      (kind, axis,) <$> storedAt LevelEnd Biased k 1
   | otherwise = Nothing
-  where
-    code = fromIntegral (BS.index k 0) ∷ Int
-    at = getBiased k 1
 
 -- | How many records name a boundary; a boundary none names has no entry.
 encodeBoundCount ∷ Word64 → ByteString
@@ -503,7 +462,7 @@ encodeBoundCount = be64
 
 decodeBoundCount ∷ ByteString → Maybe Word64
 decodeBoundCount v
-  | BS.length v == 8, within BoundaryCount (getBe64 v 0) = Just (getBe64 v 0)
+  | BS.length v == 8 = storedAt BoundaryCount Be64 v 0
   | otherwise = Nothing
 
 -- | A change of a boundary's count that 'TreeOrder' does not hold yet.
@@ -512,10 +471,8 @@ encodeBoundChange = le32 . fromIntegral
 
 decodeBoundChange ∷ ByteString → Maybe Int32
 decodeBoundChange v
-  | BS.length v == 4, change /= 0, within BoundaryChange change = Just change
+  | BS.length v == 4 = storedAt BoundaryChange SignedLe32 v 0 >>= \change → if change == 0 then Nothing else Just change
   | otherwise = Nothing
-  where
-    change = fromIntegral (getLe32 v 0) ∷ Int32
 
 -- ---------------------------------------------------------------------------
 -- Bookkeeping records
@@ -527,12 +484,10 @@ encodeFree start len = (be64 start, be64 len)
 -- | A free extent from its bytes, with the page space it must lie in.
 decodeFree ∷ Word64 → ByteString → ByteString → Maybe (Word64, Word64)
 decodeFree total k v
-  | BS.length k == 8 && BS.length v == 8
-  , let start = getBe64 k 0
-  , let len = getBe64 v 0
-  , within ExtentPages len
-  , toInteger start + toInteger len <= toInteger total =
-      Just (start, len)
+  | BS.length k == 8 && BS.length v == 8 = do
+      start ← storedAt PageNumber Be64 k 0
+      len ← storedAt ExtentPages Be64 v 0
+      if toInteger start + toInteger len <= toInteger total then Just (start, len) else Nothing
 decodeFree _ _ _ = Nothing
 
 -- | A retirement entry: the retirement list page, how many pages it holds and how
@@ -549,16 +504,12 @@ encodeRetire version (Retire (PageNo p) c d) = (versionKey version, BS.concat [b
 
 decodeRetire ∷ Word64 → ByteString → ByteString → Maybe (Word64, Retire)
 decodeRetire total k v
-  | isRetireEntryKey k && BS.length v == retireEntryValueBytes
-  , let version = getBe64 k 1
-  , within Version version
-  , let p = getBe64 v 0
-  , p < total
-  , let c = getLe16 v 8
-  , let d = getLe16 v 10
-  , within ListedPages c
-  , d < c =
-      Just (version, Retire (PageNo p) c d)
+  | isRetireEntryKey k && BS.length v == retireEntryValueBytes = do
+      version ← storedAt Version Be64 k 1
+      p ← storedAt PageNumber Be64 v 0
+      c ← storedAt ListedPages Le16 v 8
+      d ← storedAt DonePages Le16 v 10
+      if p < total && d < c then Just (version, Retire (PageNo p) c d) else Nothing
 decodeRetire _ _ _ = Nothing
 
 -- | The key under which the retirement tree records that a page is retired and not yet
@@ -575,17 +526,15 @@ versionKey v = BS.cons retireEntryTag (be64 v)
 
 -- | Whether a key of the retirement tree is an entry's (and not a retired page's).
 isRetireEntryKey ∷ ByteString → Bool
-isRetireEntryKey k = BS.length k == retireKeyBytes && BS.index k 0 == retireEntryTag
+isRetireEntryKey k = BS.length k == retireKeyBytes && tagAt k 0 == tagOf retireEntryTag
 
 -- | A retired-page record: the page and the version of its entry.
 decodeRetiredPage ∷ Word64 → ByteString → ByteString → Maybe (Word64, Word64)
 decodeRetiredPage total k v
-  | BS.length k == retireKeyBytes && BS.index k 0 == retirePageTag && BS.length v == 8
-  , let p = getBe64 k 1
-  , p < total
-  , let version = getBe64 v 0
-  , within Version version =
-      Just (p, version)
+  | BS.length k == retireKeyBytes && tagAt k 0 == tagOf retirePageTag && BS.length v == 8 = do
+      p ← storedAt PageNumber Be64 k 1
+      version ← storedAt Version Be64 v 0
+      if p < total then Just (p, version) else Nothing
 decodeRetiredPage _ _ _ = Nothing
 
 -- ---------------------------------------------------------------------------
@@ -597,7 +546,7 @@ validateEntry ∷ Palette → TreeId → Word64 → ByteString → ByteString �
 validateEntry palette tree total k v = case tree of
   TreeFree → maybe (Left MalformedValue) (const (Right ())) (decodeFree total k v)
   TreeRetire
-    | BS.length k == retireKeyBytes && BS.index k 0 == retirePageTag → maybe (Left MalformedValue) (const (Right ())) (decodeRetiredPage total k v)
+    | BS.length k == retireKeyBytes && tagAt k 0 == tagOf retirePageTag → maybe (Left MalformedValue) (const (Right ())) (decodeRetiredPage total k v)
     | otherwise → maybe (Left MalformedValue) (const (Right ())) (decodeRetire total k v)
   TreePending → boundary (decodeBoundChange v)
   TreeOrder

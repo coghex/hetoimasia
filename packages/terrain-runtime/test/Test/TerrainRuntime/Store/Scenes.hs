@@ -16,6 +16,7 @@ module Test.TerrainRuntime.Store.Scenes
   , mixedWallA
   , mixedWallB
   , limitsWith
+  , limitsSpec
   , envFor
   , Run (..)
   , newRun
@@ -105,19 +106,20 @@ mixedWallA = [(1, 0, z) | z ← [5 .. 7]]
 mixedWallB = [(9, 0, z) | z ← [5 .. 7]]
 
 limitsWith ∷ Integer → DiscoveryLimits
-limitsWith batch = either (error . show) id (mkDiscoveryLimits spec)
-  where
-    spec =
-      DiscoverySpec
-        { specBatchUpdates = batch
-        , specInspectedRecords = 100000
-        , specDeltaRecords = 100000
-        , specDeltaBytes = 1048576
-        , specScratchBytes = 4194304
-        , specPendingObligations = 65536
-        , specRetainedBytes = 50331648
-        , specBoundaryFaces = 1024
-        }
+limitsWith = either (error . show) id . mkDiscoveryLimits . limitsSpec
+
+limitsSpec ∷ Integer → DiscoverySpec
+limitsSpec batch =
+  DiscoverySpec
+    { specBatchUpdates = batch
+    , specInspectedRecords = 100000
+    , specDeltaRecords = 100000
+    , specDeltaBytes = 1048576
+    , specScratchBytes = 4194304
+    , specPendingObligations = 65536
+    , specRetainedBytes = 50331648
+    , specBoundaryFaces = 1024
+    }
 
 envFor ∷ DiscoveryLimits → Scene → Env
 envFor limits scene = case mkSource defaultSourceLimits (sceneSpec scene) of

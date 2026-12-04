@@ -40,18 +40,18 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.WorkRecords
 
 import Control.Monad (guard)
 import Data.ByteString (ByteString)
-import qualified Data.ByteString as BS
+import qualified Data.ByteString as BS hiding (head, index, last, uncons, unpack, unsnoc)
 import Data.ByteString.Short (ShortByteString, toShort)
 import Data.Int (Int64)
-import Data.Word (Word64, Word8)
+import Data.Word (Word64)
 import Hetoimasia.Terrain.Cell (Cell, Column)
 import Hetoimasia.Terrain.Changes (CellReplacement (..))
-import Hetoimasia.Terrain.Coordinate (TileCoord, tileCoord)
+import Hetoimasia.Terrain.Coordinate (TileCoord)
 import Hetoimasia.Terrain.Discovery
 import Hetoimasia.Terrain.Palette (Palette, mkPackedBits, packCell, packedBits, unpackCell)
 import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format
-import Hetoimasia.Terrain.Runtime.Store.Internal.Ranges (Field (..), within)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Ranges (Encoding (..), Field (..), Tag, encodedBytes, fieldRange, storedAt, tagAt, tagOf, written)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Records
 import Hetoimasia.Terrain.Shape (cornerMaskValue, mkCornerMask)
 
@@ -81,17 +81,19 @@ a &. b = Codec (\(x, y) → put a x <> put b y) $ \bs → do
   (y, rest') ← get b rest
   Just ((x, y), rest')
 
-word ∷ Codec Word64
-word = fixed 8 be64 (Just . (`getBe64` 0))
+-- | A number in its field's range.
+number ∷ Integral n ⇒ Field → Encoding n → Codec n
+number field encoding = fixed (encodedBytes encoding) (written encoding) (\bs → storedAt field encoding bs 0)
 
-signed ∷ Codec Int64
-signed = fixed 8 biased (Just . (`getBiased` 0))
+ranged ∷ Field → Codec Int
+ranged field = as fromIntegral fromIntegral (number field Biased)
 
-int ∷ Codec Int
-int = as fromIntegral fromIntegral signed
+word ∷ Field → Codec Word64
+word field = number field Be64
 
-byte ∷ Codec Word8
-byte = fixed 1 BS.singleton (Just . BS.head)
+-- | What a value is. Its bytes are written by whoever writes the value.
+tag ∷ ByteString → Maybe (Tag, ByteString)
+tag bs = if BS.null bs then Nothing else Just (tagAt bs 0, BS.drop 1 bs)
 
 -- | A codec that reads back only what passes.
 only ∷ (a → Bool) → Codec a → Codec a
@@ -99,25 +101,21 @@ only ok c = c {get = \bs → get c bs >>= \r → if ok (fst r) then Just r else 
 
 -- | Three coordinates of a tile. A search may be made with any; only a tile's are read back.
 place ∷ Codec (Int64, Int64, Int64)
-place = only (\(x, y, z) → either (const False) (const True) (tileCoord (toInteger x) (toInteger y) (toInteger z))) triple
+place = triple Level
 
-triple ∷ Codec (Int64, Int64, Int64)
-triple = as (\(x, y, z) → (x, (y, z))) (\(x, (y, z)) → (x, y, z)) (signed &. signed &. signed)
+triple ∷ Field → Codec (Int64, Int64, Int64)
+triple field = as (\(x, y, z) → (x, (y, z))) (\(x, (y, z)) → (x, y, z)) (number field Biased &. number field Biased &. number field Biased)
 
 -- | A level, or the end past the last.
 level ∷ Codec Int64
-level = only (within LevelEnd) signed
-
--- | A number in its field's range.
-ranged ∷ Field → Codec Int
-ranged field = only (within field) int
+level = number LevelEnd Biased
 
 -- | A place in a build's queue.
 queued ∷ Codec Word64
-queued = only (within QueuePlace) word
+queued = word QueuePlace
 
 flag ∷ Codec Bool
-flag = fixed 1 (BS.singleton . fromIntegral . fromEnum) (\bs → case BS.head bs of 0 → Just False; 1 → Just True; _ → Nothing)
+flag = fixed 1 (BS.singleton . fromIntegral . fromEnum) (`flagAt` 0)
 
 optional ∷ Codec a → Codec (Maybe a)
 optional c = Codec (maybe (BS.singleton 0) (BS.cons 1 . put c)) $ \bs →
@@ -135,19 +133,19 @@ node ∷ Codec Node
 node = fixed 52 nodeBytes getNode
 
 box ∷ Codec BoxKey
-box = only (\(BoxKey z y x) → either (const False) (const True) (tileCoord (toInteger x) (toInteger y) (toInteger z))) (as (\(BoxKey z y x) → (z, y, x)) (\(z, y, x) → BoxKey z y x) triple)
+box = as (\(BoxKey z y x) → (z, y, x)) (\(z, y, x) → BoxKey z y x) (triple Level)
 
 area ∷ Codec Area
-area = only (\(Area lower upper _) → areaEnds lower upper) (as (\(Area lower upper name) → (lower, (upper, name))) (\(lower, (upper, name)) → Area lower upper name) (tile &. triple &. node))
+area = only (\(Area lower upper _) → areaEnds lower upper) (as (\(Area lower upper name) → (lower, (upper, name))) (\(lower, (upper, name)) → Area lower upper name) (tile &. triple LevelEnd &. node))
 
 -- | A record key under the tag of its kind, in the order of 'RecordKey'.
 recordKey ∷ Codec RecordKey
 recordKey = Codec (\k → BS.cons (kind k) (encodeKey k)) $ \bs → do
-  (tag, rest) ← get byte bs
-  (tree, size) ← lookup tag [(0, (TreeRuns, 24)), (1, (TreeLinks, 52)), (2, (TreeTodo, 8)), (3, (TreeOrder, 25))]
+  (kindTag, rest) ← tag bs
+  (tree, size) ← lookup kindTag [(0, (TreeRuns, 24)), (1, (TreeLinks, 52)), (2, (TreeTodo, 8)), (3, (TreeOrder, 25))]
   guard (BS.length rest >= size)
   key ← decodeKey tree (BS.take size rest)
-  guard (kind key == tag)
+  guard (tagOf (kind key) == kindTag)
   Just (key, BS.drop size rest)
   where
     kind = \case KeyRun _ _ → 0; KeyLink _ → 1; KeyTodo _ → 2; KeyArea _ → 3
@@ -155,17 +153,17 @@ recordKey = Codec (\k → BS.cons (kind k) (encodeKey k)) $ \bs → do
 -- | A cell by the arena's palette. One the palette does not assign is a word no packed cell has, which no reader accepts.
 cell ∷ Palette → Codec Cell
 cell palette = fixed 3 (either (const (BS.pack [0xFF, 0xFF, 0xFF])) (packed24 . packedBits) . packCell palette) $ \bs → do
-  packed ← either (const Nothing) Just (mkPackedBits (getBe24 bs 0))
+  packed ← storedAt PackedCell Be24 bs 0 >>= either (const Nothing) Just . mkPackedBits
   either (const Nothing) Just (unpackCell palette packed)
 
 runValue ∷ Palette → Codec RunValue
 runValue palette = as (\(RunValue body origin) → (body, origin)) (uncurry RunValue) (runBody &. optional node)
   where
     runBody = Codec toBytes $ \bs →
-      get byte bs >>= \case
+      tag bs >>= \case
         (0, rest) → Just (BodyAir, rest)
         (1, rest) → do
-          (m, rest') ← get (only (within CornerMask) byte) rest
+          (m, rest') ← get (number CornerMask Byte) rest
           mask ← either (const Nothing) Just (mkCornerMask (fromIntegral m))
           Just (BodyMask mask, rest')
         (2, rest) → (\(c, rest') → (BodyExact c, rest')) <$> get (cell palette) rest
@@ -178,10 +176,10 @@ runValue palette = as (\(RunValue body origin) → (body, origin)) (uncurry RunV
       BodySource → BS.singleton 3
 
 open ∷ Palette → Codec Open
-open palette = only (\(Open _ lo hi _) → lo < hi) $ as (\(Open col lo hi piece) → (col, (lo, (hi, piece)))) (\(col, (lo, (hi, piece))) → Open col lo hi piece) (column &. level &. level &. pieceC)
+open palette = only (\(Open _ lo hi piece) → lo < hi && case piece of PieceAir _ → True; PieceRun value → validRun lo hi value) $ as (\(Open col lo hi piece) → (col, (lo, (hi, piece)))) (\(col, (lo, (hi, piece))) → Open col lo hi piece) (column &. level &. level &. pieceC)
   where
     pieceC = Codec (\case PieceAir name → BS.cons 0 (put node name); PieceRun value → BS.cons 1 (put (runValue palette) value)) $ \bs →
-      get byte bs >>= \case
+      tag bs >>= \case
         (0, rest) → (\(name, rest') → (PieceAir name, rest')) <$> get node rest
         (1, rest) → (\(value, rest') → (PieceRun value, rest')) <$> get (runValue palette) rest
         _ → Nothing
@@ -190,20 +188,20 @@ phase ∷ Palette → Codec Phase
 phase palette = Codec to from
   where
     to = \case
-      Seed index step tailAt → tagged 0 (int &. int &. word) (index, (step, tailAt))
-      Walk headAt tailAt face → tagged 1 (word &. word &. int) (headAt, (tailAt, face))
+      Seed index step tailAt → tagged 0 (ranged RequestEntry &. ranged CellOrFace &. queued) (index, (step, tailAt))
+      Walk headAt tailAt face → tagged 1 (queued &. queued &. ranged BoxFace) (headAt, (tailAt, face))
       Scan after → tagged 2 (optional box) after
-      Label lowest headAt tailAt face → tagged 3 (box &. word &. word &. int) (lowest, (headAt, (tailAt, face)))
+      Label lowest headAt tailAt face → tagged 3 (box &. queued &. queued &. ranged CellOrFace) (lowest, (headAt, (tailAt, face)))
       OldAreas after → tagged 4 (optional recordKey) after
       DeadArea old at → tagged 5 (area &. box) (old, at)
       ProbeArea old at → tagged 6 (area &. box) (old, at)
       SplitArea old at → tagged 7 (area &. box) (old, at)
       NewAreas after building → tagged 8 (optional box &. optional area) (after, building)
       Runs from' building → tagged 9 (optional (column &. level) &. optional (open palette)) (from', building)
-      Todos next → tagged 10 word next
+      Todos next → tagged 10 (word AnyNumber) next
       Roots after → tagged 11 (optional node) after
       Links after → tagged 12 (optional recordKey) after
-      SourceCheck name cursor member' at → tagged 13 (node &. optional recordKey &. int &. optional box) (name, (cursor, (member', at)))
+      SourceCheck name cursor member' at → tagged 13 (node &. optional recordKey &. ranged SourceMember &. optional box) (name, (cursor, (member', at)))
       Counts after → tagged 14 (optional node) after
       Complete → BS.singleton 15
     tagged t c a = BS.cons t (put c a)
@@ -214,7 +212,7 @@ phase palette = Codec to from
       Label _ headAt tailAt _ → headAt <= tailAt
       _ → True
     parsed bs =
-      get byte bs >>= \case
+      tag bs >>= \case
         (0, rest) → with rest (ranged RequestEntry &. ranged CellOrFace &. queued) (\(index, (step, tailAt)) → Seed index step tailAt)
         (1, rest) → with rest (queued &. queued &. ranged BoxFace) (\(headAt, (tailAt, face)) → Walk headAt tailAt face)
         (2, rest) → with rest (optional box) Scan
@@ -225,7 +223,7 @@ phase palette = Codec to from
         (7, rest) → with rest (area &. box) (uncurry SplitArea)
         (8, rest) → with rest (optional box &. optional area) (uncurry NewAreas)
         (9, rest) → with rest (optional (column &. level) &. optional (open palette)) (uncurry Runs)
-        (10, rest) → with rest word Todos
+        (10, rest) → with rest (word AnyNumber) Todos
         (11, rest) → with rest (optional node) Roots
         (12, rest) → with rest (optional recordKey) Links
         (13, rest) → with rest (node &. optional recordKey &. ranged SourceMember &. optional box) (\(name, (cursor, (member', at))) → SourceCheck name cursor member' at)
@@ -243,7 +241,7 @@ progress palette =
     ( \(base, (asked, ((held, (grown, (delta, (writes, (changed, gained))))), ((digest, (gainDigest, consumed)), at)))) →
         ClosureProgress base asked at held grown delta writes changed gained digest gainDigest consumed
     )
-    (authority &. entries palette &. (ranged PrivateBytes &. ranged GrownBytes &. ranged OutputBytes &. ranged Outputs &. ranged ChangedCells &. ranged GainedClasses) &. (word &. word &. only (within FinishedObligations) word) &. phase palette)
+    (authority &. entries palette &. (ranged PrivateBytes &. ranged GrownBytes &. ranged OutputBytes &. ranged Outputs &. ranged ChangedCells &. ranged GainedClasses) &. (word AnyNumber &. word AnyNumber &. word FinishedObligations) &. phase palette)
   where
     counts p = (progressBytes p, (progressGrown p, (progressDelta p, (progressWrites p, (progressChanged p, progressGained p)))))
     digests p = (progressDigest p, (progressGainDigest p, progressConsumed p))
@@ -251,15 +249,12 @@ progress palette =
       as
         (\(Authority (ArenaId arena) (Revision content) (Revision knowledge) (Revision store)) → (arena, (content, (knowledge, store))))
         (\(arena, (content, (knowledge, store))) → Authority (ArenaId arena) (Revision content) (Revision knowledge) (Revision store))
-        (word &. word &. word &. word)
+        (word AnyNumber &. word AnyNumber &. word AnyNumber &. word AnyNumber)
 
 -- | The cells of a request, one or two.
 entries ∷ Palette → Codec [CellReplacement]
 entries palette = Codec (\es → BS.cons (fromIntegral (length es)) (BS.concat (map (put replacement) es))) $ \bs →
-  get byte bs >>= \case
-    (1, rest) → (\(a, rest') → ([a], rest')) <$> get replacement rest
-    (2, rest) → (\((a, b), rest') → ([a, b], rest')) <$> get (replacement &. replacement) rest
-    _ → Nothing
+  get (number RequestCells Byte) bs >>= \(n, rest) → if n == 1 then (\(a, rest') → ([a], rest')) <$> get replacement rest else (\((a, b), rest') → ([a, b], rest')) <$> get (replacement &. replacement) rest
   where
     replacement = as (\(CellReplacement at observed final) → (at, (observed, final))) (\(at, (observed, final)) → CellReplacement at observed final) (tile &. cell palette &. cell palette)
 
@@ -272,7 +267,7 @@ packRequest palette = toShort . put (entries palette)
 
 -- | How many values the control record takes.
 progressChunks ∷ Int
-progressChunks = 5
+progressChunks = fromInteger (snd (fieldRange ProgressChunk)) + 1
 
 -- | The keys of the control record's values, in order.
 progressKeys ∷ [ByteString]
@@ -293,9 +288,9 @@ encodeWorkKey = \case
 
 decodeWorkKey ∷ ByteString → Maybe WorkKey
 decodeWorkKey bs = do
-  (tag, rest) ← get byte bs
-  case tag of
-    0 | bs `elem` progressKeys → Just WorkProgress
+  (kind, rest) ← tag bs
+  case kind of
+    0 → whole (word ProgressChunk) rest (const WorkProgress)
     1 → whole box rest WorkBox
     2 → whole place rest (\(x, y, z) → WorkColumn x y z)
     3 → whole queued rest WorkQueue
@@ -327,7 +322,7 @@ encodeWork palette key record = case key of
       WorkWaiting at → put box at
       WorkCounted (Tally known gains) → BS.singleton (fromIntegral (fromEnum known + 2 * fromEnum gains))
       WorkNumber n → be64 n
-      WorkWrites written → maybe noRecord (encodeValue palette) written
+      WorkWrites record' → maybe noRecord (encodeValue palette) record'
 
 -- | The private record a key's value bytes hold; the control record's are its chunks joined in order.
 decodeWork ∷ Palette → WorkKey → ByteString → Maybe WorkRecord
@@ -339,8 +334,8 @@ decodeWork palette key bs = case key of
   WorkBox _ → whole (optional box) bs WorkMember
   WorkColumn {} → mark
   WorkQueue _ → whole box bs WorkWaiting
-  WorkClass _ | BS.length bs == 1, BS.head bs < 4 → Just (WorkCounted (Tally (odd (BS.head bs)) (BS.head bs >= 2)))
-  WorkCount _ → whole (only (within CountedLinks) word) bs WorkNumber
+  WorkClass _ | BS.length bs == 1 → WorkCounted <$> lookup (tagAt bs 0) [(0, Tally False False), (1, Tally True False), (2, Tally False True), (3, Tally True True)]
+  WorkCount _ → whole (word CountedLinks) bs WorkNumber
   WorkDissolved _ → mark
   WorkGain _ → mark
   WorkOutput k
@@ -363,10 +358,10 @@ privatePageKey kind (PageNo n) = BS.cons (9 + fromIntegral (fromEnum kind)) (be6
 
 privatePageOf ∷ ByteString → Maybe (PrivatePage, PageNo)
 privatePageOf k
-  | BS.length k == 9, tag == 9 || tag == 10, within PageNumber (getBe64 k 1) = Just (toEnum (fromIntegral tag - 9), PageNo (getBe64 k 1))
+  | BS.length k == 9 = do
+      kind ← lookup (tagAt k 0) [(9, PageMade), (10, PageReplaced)]
+      (kind,) . PageNo <$> storedAt PageNumber Be64 k 1
   | otherwise = Nothing
-  where
-    tag = BS.head k
 
 -- | The value of a page's entry.
 privatePageMark ∷ ByteString
