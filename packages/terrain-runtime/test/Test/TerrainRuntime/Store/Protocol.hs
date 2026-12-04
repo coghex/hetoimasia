@@ -652,6 +652,8 @@ readPhaseSpec = describe "the read phase: records are facts, a window never hold
     -- the derived cap is above everything one removal or one inspection can read (so neither can be refused for it) and below what a
     -- default batch may ask for (so it is the cap that ends a long batch, not the allowance of #661)
     (maxTypedReads >= maxEditReads, maxTypedReads >= worstEdgeReads, maxTypedReads < maxBatchUpdates * worstEdgeReads) `shouldBe` (True, True, True)
+    -- what one lookup holds parsed, its hot set and a node of each level above the leaf, is within the charge
+    (hotNodes + maxLevel + 1) * hotNodeBytes `shouldSatisfy` (<= parsedNodesBytes)
     -- a removal at EXACTLY its worst read count plans what the standard bounds plan
     (h, env, tile) ← must (chainStore 64 8192)
     let planner bounds hh w = planRemovalWith bounds env (hStore hh) w tile

@@ -154,7 +154,7 @@ import Hetoimasia.Terrain.Residency (ArenaId, Revision (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format
 import Hetoimasia.Terrain.Runtime.Store.Internal.Page (maxPackedPayloadBytes, overlayNodeBytes)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Ranges (changeRoom, maxPendingEntries)
-import Hetoimasia.Terrain.Runtime.Store.Internal.Tree (factBytes, fingerprintBytes, memoBaseBytes, memoBoundBytes, memoListCellBytes)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Tree (factBytes, fingerprintBytes, parsedNodesBytes, memoBaseBytes, memoBoundBytes, memoListCellBytes)
 
 mib ∷ Word64
 mib = 1024 * 1024
@@ -546,9 +546,10 @@ writtenPageBytes = 4288
 typedReadBytes ∷ Int
 typedReadBytes = 704
 
--- | The fixed RAM beside the typed reads, the window and the facts of a read phase: the control records, the fingerprint and the scratch floor.
+-- | The fixed RAM beside the typed reads, the window and the facts of a read phase: the control records, the fingerprint, the nodes a lookup
+-- holds parsed and the scratch floor.
 readPhaseFixedBytes ∷ Int
-readPhaseFixedBytes = rootRecordBytes + activeRecordBytes + headerBytes + fingerprintBytes + 4096
+readPhaseFixedBytes = rootRecordBytes + activeRecordBytes + headerBytes + fingerprintBytes + parsedNodesBytes + 4096
 
 -- | The writes #661's staging has accumulated while it reads: up to three record writes for each of the 64 updates of a batch (the
 -- 192-write premise of the worst charge), each at 'writeRetainedBytes', which counts three copies of the write and so is

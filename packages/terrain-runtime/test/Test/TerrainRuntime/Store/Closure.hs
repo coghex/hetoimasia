@@ -121,6 +121,35 @@ areaWithin pages h at = do
   w0 ← either (Left . show) Right (readerWindow s token)
   go w0 0 False
 
+-- | The class an area of the closure names.
+closureNode ∷ Run → Node
+closureNode cut = maybe (error "no area") id (listToMaybe [n | (KeyArea _, RecArea _ n) ← retainedRecords (runRef cut)])
+
+-- | A hundred shapes of area, each in twelve places.
+hundredShapes ∷ Node → [(RecordKey, Record)]
+hundredShapes node = [(KeyArea (tile (shapeX i) (5000 * k) 20), RecArea (fromInteger (shapeX i + a), fromInteger (5000 * k + b), fromInteger (20 + c)) node) | (i, (a, b, c)) ← zip [0 ..] [(a, b, c) | a ← sizes, b ← sizes, c ← take 4 sizes], k ← [0 .. 11]]
+  where
+    sizes = [1, 8, 64, 512, 4096] ∷ [Integer]
+
+shapeX ∷ Integer → Integer
+shapeX i = 10000 + 5000 * i
+
+-- | The committed area of a tile, the pages the lookup asked for, and how far it had got when it last waited for one.
+areaWalked ∷ H → TileCoord → Window → Either String (Maybe Area, [PageNo], Maybe BS.ByteString)
+areaWalked h at = go [] Nothing
+  where
+    s = hStore h
+    go asked got w = do
+      prov ← either (Left . show) Right (providerAt s w)
+      case fetchArea prov at of
+        Found a → Right (Just a, reverse asked, got)
+        Absent → Right (Nothing, reverse asked, got)
+        Unavailable key → case missingAt s w key of
+          Right (Right (Just p)) | length asked < 400, Just bytes ← diskRead (hDisk h) p → do
+            w' ← either (Left . show) Right (windowInsert (cfgUsablePages (hCfg h)) p bytes w)
+            go (p : asked) (maybe got Just (areaProgress w (storeHeader s) (committedRoot s) at)) w'
+          other → Left ("no page was named: " <> show other)
+
 -- | The areas a range read of the order gives, from a key below every area.
 areasFrom ∷ H → RangeStart → Either String [RecordKey]
 areasFrom h start = lookedUp h $ \w → case rangeRecords w (storeHeader (hStore h)) (committedRoot (hStore h)) TreeOrder start 256 of
@@ -746,24 +775,19 @@ spec = describe "closures through the page-resident store" $ do
   it "finds the area of a tile within the pages one reader may pin, where areas of a hundred shapes lie together" $ do
     run ← worked
     (cut, _) ← seal brisk run [(tile 8 8 4, stone)]
-    let sizes = [1, 8, 64, 512, 4096] ∷ [Integer]
-        node = maybe (error "no area") id (listToMaybe [n | (KeyArea _, RecArea _ n) ← retainedRecords (runRef cut)])
-        shapes = zip [0 ..] [(a, b, c) | a ← sizes, b ← sizes, c ← take 4 sizes]
-        spread = [(KeyArea (at i k), RecArea (fromInteger (x i + a), fromInteger (5000 * k + b), fromInteger (20 + c)) node) | (i, (a, b, c)) ← shapes, k ← [0 .. 11]]
-        x i = 10000 + 5000 * i
-        at i k = tile (x i) (5000 * k) 20
-    h ← storingAll (runH cut) spread
+    let at i k = tile (shapeX i) (5000 * k) 20
+    h ← storingAll (runH cut) (hundredShapes (closureNode cut))
     sequence_ [fromRecords (\p → fetchArea p (at i 3)) h `shouldSatisfy` either (const False) (maybe False ((== at i 3) . areaLower)) | i ← [0, 10 .. 90]]
-    fromRecords (\p → fetchArea p (tile (x 58 - 1) 5 25)) h `shouldBe` Right Nothing
+    fromRecords (\p → fetchArea p (tile (shapeX 58 - 1) 5 25)) h `shouldBe` Right Nothing
     -- a reader of fewer pages than the lookup reads goes on from where it was
-    within ← must (mapM (areaWithin 20 h) ([at i 3 | i ← [0, 10 .. 90]] <> [tile (x 58 - 1) 5 25]))
+    within ← must (mapM (areaWithin 20 h) ([at i 3 | i ← [0, 10 .. 90]] <> [tile (shapeX 58 - 1) 5 25]))
     map (fmap areaLower . fst) within `shouldBe` (map (\i → Just (at i 3)) [0, 10 .. 90] <> [Nothing])
     map snd within `shouldSatisfy` or
 
   it "finds the area of a tile where areas fill a cell of their class, within the pages one reader may pin" $ do
     run ← worked
     (cut, _) ← seal brisk run [(tile 8 8 4, stone)]
-    let node = maybe (error "no area") id (listToMaybe [n | (KeyArea _, RecArea _ n) ← retainedRecords (runRef cut)])
+    let node = closureNode cut
         -- areas of nine tiles a side, with a tile between two of them
         at i j k = tile (64000 + 10 * i) (10 * j) (64 + 10 * k)
         dense = [(KeyArea (at i j k), RecArea (fromInteger (64009 + 10 * i), fromInteger (10 * j + 9), fromInteger (73 + 10 * k)) node) | i ← [0 .. 6], j ← [0 .. 6], k ← [0 .. 6]]
@@ -772,6 +796,20 @@ spec = describe "closures through the page-resident store" $ do
     fromRecords (\p → fetchArea p (tile 64009 0 64)) h `shouldBe` Right Nothing
     within ← must (mapM (areaWithin 20 h) [at 6 6 6, tile 64009 0 64])
     map (fmap areaLower . fst) within `shouldBe` [Just (at 6 6 6), Nothing]
+
+  it "does not go on from how far an area lookup got in other roots: the answer and the pages it asks for are a fresh window's" $ do
+    run ← worked
+    (cut, _) ← seal brisk run [(tile 8 8 4, stone)]
+    let at = tile (shapeX 58 - 1) 5 25
+    old ← storingAll (runH cut) (hundredShapes (closureNode cut))
+    (held, _, got) ← must (areaWalked old at (storeWindow (hStore old)))
+    new ← storingAll old [(KeyArea at, RecArea (fromInteger (shapeX 58), 6, 26) (closureNode cut))]
+    let carried = windowCheckpoint (Facts (fingerprintOf (hIdent old) (storeRoots (hStore old)) []) [] (maybe id (withAreaProgress at) got noReadFacts)) (storeWindow (hStore new))
+    (held, isJust got) `shouldBe` (Nothing, True)
+    (fresh, freshPages, _) ← must (areaWalked new at (storeWindow (hStore new)))
+    (resumed, resumedPages, _) ← must (areaWalked new at carried)
+    (areaLower <$> fresh, freshPages == []) `shouldBe` (Just at, False)
+    (resumed, resumedPages) `shouldBe` (fresh, freshPages)
 
   it "reports records and headers that break the rules of a history with a closure at the read that meets them, never as absent" $ do
     run ← worked

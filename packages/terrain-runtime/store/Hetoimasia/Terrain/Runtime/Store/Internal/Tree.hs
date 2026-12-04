@@ -50,6 +50,7 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Tree
   , emptyWindow
   , windowBelow
   , windowTrust
+  , windowRootCrc
   , Fact (..)
   , Owner (..)
   , Fingerprint (..)
@@ -137,6 +138,7 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Tree
   , storedPayload
   , Stored
   , hotNodes
+  , parsedNodesBytes
   , hotNodeBytes
   , Ref (.., Disk)
   , liftStop
@@ -279,6 +281,10 @@ windowBelow n w = w {wBelow = n}
 -- carries the checksum its parent recorded. A root set made by hand has none and is read unchecked.
 windowTrust ∷ [(PageNo, Word32)] → Window → Window
 windowTrust cs w = w {wRoots = Map.fromList cs}
+
+-- | The checksum a root page must carry.
+windowRootCrc ∷ PageNo → Window → Maybe Word32
+windowRootCrc p = Map.lookup p . wRoots
 
 -- | TEST-ONLY. A window that reads a root whose checksum no record names unchecked, for the suites that build
 -- root sets by hand. A production window fails closed: a root with no recorded checksum is refused with
@@ -738,6 +744,11 @@ hotNodes = 8
 -- record page and 225 for the smallest bookkeeping entry), rounded up.
 hotNodeBytes ∷ Int
 hotNodeBytes = 32768
+
+-- | The most parsed nodes a plan or a lookup holds, in bytes. A plan has two edits of 'hotNodes' and the node being read. A lookup has one edit
+-- of them, with at most one node of each level above its leaf ('maxLevel') that its descent has not finished with.
+parsedNodesBytes ∷ Int
+parsedNodesBytes = (2 * hotNodes + 1) * hotNodeBytes
 
 -- | A new page held packed: its entries as one byte string.
 data Stored = Stored !TreeId !Int !Bool !Int !ByteString
