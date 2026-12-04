@@ -90,6 +90,7 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Model
   , planDiscoveryWith
   , planMaintenanceWith
   , planMaintenance
+  , maintenanceOwed
   , planWriteProbeFor
   , WindowRefusal (..)
   , storeWindow
@@ -432,6 +433,10 @@ planEdit = planEditWith standardBounds
 -- | 'planEdit' under given bounds.
 planEditWith ∷ Bounds → Store → Window → Candidate → Planned
 planEditWith bounds s win = planDeltaPinned bounds (sCfg s) (sIdent s) (sRoots s) (pinnedRoots s) win Ordinary . deltaOf
+
+-- | Whether the committed roots hold pages maintenance gives back: retired ones, or those of an ended build.
+maintenanceOwed ∷ Store → Bool
+maintenanceOwed s = rRetiredPages (sRoots s) > 0 || (case rPrivate (sRoots s) of Discarded → True; Switched _ → True; _ → False)
 
 -- | Plan the reclamation of the oldest retired pages the readers no longer hold.
 planMaintenance ∷ Store → Window → Planned

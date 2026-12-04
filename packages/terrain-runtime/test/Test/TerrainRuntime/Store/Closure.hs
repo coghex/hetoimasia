@@ -91,8 +91,9 @@ spec = describe "closures through the page-resident store" $ do
         entries = entriesOf run [(tile 8 8 4, stone)]
     halfway ← must (begin run entries >>= until' inIndexBuild env)
     ended ← must (fillWith halfway (planAbandon (hStore halfway)) >>= \case (Planned plan, _, _) → committed halfway plan; (other, _, _) → Left (take 300 (show other)))
+    maintenanceOwed (hStore ended) `shouldBe` True
     after ← must (cleaned ended)
-    leftOver after `shouldBe` (NoBuild, Nothing, 0)
+    (leftOver after, maintenanceOwed (hStore after)) `shouldBe` ((NoBuild, Nothing, 0), False)
     must (compareRecords (retainedRecords (runRef run)) after)
     comparable (storeHeader (hStore after)) `shouldBe` comparable (retainedHeader (runRef run))
     _ ← seal brisk run {runH = after} [(tile 8 8 4, stone)]

@@ -34,7 +34,7 @@ import Hetoimasia.Terrain.Runtime.Storage.Internal.Types (Errno (..), WorkClass 
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format (PageNo (..), TreeId (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Model (Condition (..), Store, acquireReader, publish, storeConfig, storeRoots, storeVersion)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan (plPages)
-import Hetoimasia.Terrain.Runtime.Store.Internal.Protocol (narrowingPlanner, removalPlanner)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Protocol (maintenancePlanner, narrowingPlanner, removalPlanner)
 import Hetoimasia.Terrain.Runtime.Store.Internal.State (maxReaders, rHw)
 import Test.Hspec
 import Test.TerrainRuntime.Storage.Harness
@@ -186,6 +186,30 @@ spec = describe "the owner's transaction runner, through the production storage 
           isJust (runTxnId run) `shouldBe` True
           length (plPages plan) `shouldSatisfy` (> 0)
         other → expectationFailure ("not ready: " <> show (finishedOf other))
+  it "waits for maintenance when the boundary changes held have no room for an edit, and the same edit then commits" $
+    withArena $ \_ io store0 → do
+      let scattered = [tileAt (4 * i) (4 * i + 1) (-3 * i - 2) | i ← [0 .. 119]]
+          -- edits alone, until one is told to wait
+          edits store (t : rest) = removeAndPublish io store t >>= \case
+            Right store' → edits store' rest
+            Left MaintenanceFirst → pure (store, t)
+            Left other → fail ("an edit ended as " <> show other)
+          edits _ [] = fail "no edit was told to wait for maintenance"
+          -- maintenance alone, until the edit is taken
+          retried n store t
+            | n > (8 ∷ Int) = fail "maintenance made no room"
+            | otherwise = do
+                (store', _, progress) ← settle io store (start store (maintenancePlanner store))
+                kept ← case progress of
+                  ReadyToPublish tid _ → either (fail . show) (pure . snd) (publish tid store')
+                  other → fail ("maintenance was not planned: " <> show (finishedOf other))
+                removeAndPublish io kept t >>= \case
+                  Right done → pure done
+                  Left MaintenanceFirst → retried (n + 1) kept t
+                  Left other → fail ("the edit ended as " <> show other)
+      (full, waiting) ← edits store0 scattered
+      final ← retried 0 full waiting
+      storeVersion final `shouldSatisfy` (> storeVersion full)
   it "writes exactly the plan's pages to the file, at the plan's page numbers" $
     withArena $ \env io store → do
       (store', _, progress) ← settle io store (start store (removalPlanner sceneEnv store (tileAt 2 2 3)))
