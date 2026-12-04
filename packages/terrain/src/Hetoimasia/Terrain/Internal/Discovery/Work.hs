@@ -14,6 +14,9 @@ module Hetoimasia.Terrain.Internal.Discovery.Work
   , WorkRecord (..)
   , ClosureProgress (..)
   , Phase (..)
+  , sealProgress
+  , sealedWork
+  , hashed
   , Open (..)
   , Piece (..)
   , Tally (..)
@@ -30,6 +33,8 @@ module Hetoimasia.Terrain.Internal.Discovery.Work
   , workWriteBytes
   ) where
 
+import Data.Bits (xor)
+import Data.Char (ord)
 import Data.Int (Int64)
 import qualified Data.Map.Strict as Map
 import Data.Map.Strict (Map)
@@ -157,8 +162,24 @@ data ClosureProgress = ClosureProgress
   -- ^ The sum of the hashes of every gaining class.
   , progressConsumed ∷ !Word64
   -- ^ Obligations the closure finishes.
+  , progressSeal ∷ !Word64
+  -- ^ The hash of everything else here: the request and how far its preparation is. 'sealProgress' makes it.
   }
   deriving stock (Eq, Show)
+
+-- | The control record with the hash of what it holds.
+sealProgress ∷ ClosureProgress → ClosureProgress
+sealProgress p = p {progressSeal = hashed (show p {progressSeal = 0})}
+
+-- | The 64-bit FNV-1a hash of a string's code points.
+hashed ∷ String → Word64
+hashed = foldl' (\h c → (h `xor` fromIntegral (ord c)) * 1099511628211) 14695981039346656037
+
+-- | The private records, without a control record whose hash is not its own: one a preparation did not write.
+sealedWork ∷ WorkProvider → WorkProvider
+sealedWork work = work {workRecord = \key → case workRecord work key of
+  WorkFound (WorkState p) | sealProgress p /= p → WorkAbsent
+  answer → answer}
 
 -- | A lookup of the private records: one record, or the record of the least key above a key.
 data WorkLookup = WorkAt !WorkKey | WorkAfter !WorkKey

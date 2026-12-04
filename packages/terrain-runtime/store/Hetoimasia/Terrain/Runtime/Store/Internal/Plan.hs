@@ -1291,11 +1291,20 @@ indexArea lower old new start = case (upperOf old, upperOf new) of
       Right (k, v) → phase edit (if add then insertKey TreeOrder root k v else deleteKey TreeOrder root k)
       Left classKey → do
         (held, edit1) ← phase edit (lookupKeyWith True TreeOrder root classKey)
-        count ← maybe (Right 0) (maybe (refuse (Integrity (RecordsContradict TreeOrder))) Right . decodeBoundCount) held
-        if add || count > 0 then pure () else refuse (Integrity (RecordsContradict TreeOrder))
-        phase edit1 $ case if add then count + 1 else count - 1 of
-          0 → deleteKey TreeOrder root classKey
-          n → insertKey TreeOrder root classKey (encodeBoundCount n)
+        count ← countAfter held (if add then 1 else -1)
+        phase edit1 (maybe (deleteKey TreeOrder root classKey) (insertKey TreeOrder root classKey) count)
+
+-- | The count the boundary order holds after a change, 'Nothing' for none. A count that cannot take the change is refused.
+countAfter ∷ Maybe ByteString → Integer → P (Maybe ByteString)
+countAfter held change = do
+  count ← maybe (Right 0) (maybe contradiction Right . decodeBoundCount) held
+  case toInteger count + change of
+    0 → Right Nothing
+    now
+      | now < 0 || now > toInteger (maxBound ∷ Word64) → contradiction
+      | otherwise → Right (Just (encodeBoundCount (fromInteger now)))
+  where
+    contradiction = refuse (Integrity (RecordsContradict TreeOrder))
 
 -- | The record trees' roots while a plan stages them.
 type RecordRoots = Map.Map TreeId (Maybe Ref)
@@ -1337,12 +1346,8 @@ foldChange ∷ (RecordRoots, Edit) → (ByteString, Integer) → P (RecordRoots,
 foldChange (roots, edit0) (key, change) = do
   let root = join (Map.lookup TreeOrder roots)
   (before, edit1) ← phase edit0 (lookupKeyWith True TreeOrder root key)
-  count ← maybe (Right 0) (maybe (refuse (Integrity (RecordsContradict TreeOrder))) Right . decodeBoundCount) before
-  let now = toInteger count + change
-  (order, edit2) ←
-    if now < 0
-      then refuse (Integrity (RecordsContradict TreeOrder))
-      else phase edit1 (writeKnown TreeOrder root key before (if now == 0 then Nothing else Just (encodeBoundCount (fromInteger now))))
+  after ← countAfter before change
+  (order, edit2) ← phase edit1 (writeKnown TreeOrder root key before after)
   Right (Map.insert TreeOrder order roots, edit2)
 
 -- | Write a key whose value the plan has just looked up, as 'insertKey' and 'deleteKey' do.

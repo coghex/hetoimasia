@@ -17,16 +17,18 @@ import Hetoimasia.Terrain.Coordinate (TileCoord (..), axisValue, tileCoord)
 import Hetoimasia.Terrain.Discovery hiding (Ordinary, Pending)
 import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..))
 import Hetoimasia.Terrain.Runtime.Backed.Gather (gatherPinLimit)
-import Hetoimasia.Terrain.Runtime.Store.Internal.Format (PageNo (..), TreeId (TreeOrder, TreePending, TreeWork), StoreIdentity (siPalette))
+import Hetoimasia.Terrain.Runtime.Store.Internal.Format (PageNo (..), TreeId (TreeOrder, TreePending, TreeWork), StoreIdentity (siArena, siPalette, siSource))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Model
+import Hetoimasia.Terrain.Runtime.Store.Internal.Page (Body (Leaf), Page (..), decodePage)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan
-import Hetoimasia.Terrain.Runtime.Store.Internal.State (Pins (pinHeader), Private (..), Taking (..), Roots (rHeader, rHw, rPrivate, rRuns), cfgUsablePages, maxClaimPages, maxWindowBytes, reservePages, txnRamLimit)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Records (encodeBoundCount)
+import Hetoimasia.Terrain.Runtime.Store.Internal.State (Pins (pinHeader), Private (..), Taking (..), Roots (rHeader, rHw, rOrder, rPrivate, rRuns), cfgUsablePages, maxClaimPages, maxWindowBytes, reservePages, txnRamLimit)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Tree
 import Hetoimasia.Terrain.Runtime.Store.Internal.WorkRecords (PrivatePage (..), decodeWork, decodeWorkKey, encodeWork, encodeWorkKey, privatePageKey, privatePageMark)
 import qualified Data.Map.Strict as Map
 import Test.Hspec hiding (after)
 import Test.TerrainRuntime.Store.Harness
-import Test.TerrainRuntime.Store.Reference (diskRead)
+import Test.TerrainRuntime.Store.Reference (TreeWalk (twPages), diskRead, walkTree)
 import Test.TerrainRuntime.Store.Building
 import Test.TerrainRuntime.Store.Scenes
 import Hetoimasia.Terrain.Source (LayerSpec (..), PatchSpec (..), CellSpec (..), SourceSpec (..))
@@ -92,6 +94,24 @@ areasFrom h start = lookedUp h $ \w → case rangeRecords w (storeHeader (hStore
 privately ∷ H → [(BS.ByteString, Maybe BS.ByteString)] → Either String H
 privately h es =
   fillWith h (planPreparation standardBounds (hCfg h) (hIdent h) (storeRoots (hStore h)) [] Ordinary (Preparation CandidateKept es Nothing [])) >>= \case
+    (Planned plan, _, _) → commitPlan h plan
+    (other, _, _) → Left (take 300 (show other))
+
+-- | A build with its control record changed.
+withControl ∷ (ClosureProgress → ClosureProgress) → H → IO H
+withControl f h =
+  must (fromWork (`workRecord` WorkProgress) h) >>= \case
+    Just (WorkState p) → must (privately h (encodeWork (siPalette (hIdent h)) WorkProgress (Just (WorkState (f p)))))
+    other → fail ("no control record: " <> show other)
+
+-- | Edits that no maintenance follows, until it owes boundary changes.
+crowd ∷ Env → H → [TileCoord] → Either String H
+crowd env h (t : rest) | not (upkeepOwed (hStore h)) = edit env h t >>= \h' → crowd env h' rest
+crowd _ h _ = Right h
+
+edit ∷ Env → H → TileCoord → Either String H
+edit env h t =
+  fillWith h (\w → planRemoval env (hStore h) w t) >>= \case
     (Planned plan, _, _) → commitPlan h plan
     (other, _, _) → Left (take 300 (show other))
 
@@ -275,13 +295,7 @@ spec = describe "closures through the page-resident store" $ do
 
   it "folds boundary changes and gives back a build's pages in smaller batches when the first would write more than the allowance" $ do
     run ← worked
-    let edit h t = fillWith h (\w → planRemoval (runEnv run) (hStore h) w t) >>= \case
-          (Planned plan, _, _) → commitPlan h plan
-          (other, _, _) → Left (take 300 (show other))
-        spread = [tile (20 + 37 * i `mod` 1999) (61 * i `mod` 1999) 4 | i ← [1 ..]]
-        -- edits that no maintenance follows
-        crowd h (t : rest) | not (upkeepOwed (hStore h)) = edit h t >>= \h' → crowd h' rest
-        crowd h _ = Right h
+    let spread = [tile (20 + 37 * i `mod` 1999) (61 * i `mod` 1999) 4 | i ← [1 ..]]
         planned h bounds = fillRetry h (planMaintenanceWith bounds (hStore h)) >>= \case
           (Planned plan, _, _) → Right plan
           (other, _, _) → Left (take 300 (show other))
@@ -289,8 +303,8 @@ spec = describe "closures through the page-resident store" $ do
           | n > (4000 ∷ Int) = Left "maintenance did not end"
           | not (maintenanceOwed (hStore h)) = Right h
           | otherwise = planned h bounds >>= commitPlan h >>= emptied bounds (n + 1)
-    many ← must (foldM (\h t → edit h t >>= foldHeld) (runH run) (take 120 spread))
-    full ← must (crowd many (drop 120 spread))
+    many ← must (foldM (\h t → edit (runEnv run) h t >>= foldHeld) (runH run) (take 120 spread))
+    full ← must (crowd (runEnv run) many (drop 120 spread))
     upkeepOwed (hStore full) `shouldBe` True
     -- the first batch would write more than the allowance, and a smaller one fits
     let wide = either (const 0) (mPagesWritten . plMeasure) (planned full standardBounds)
@@ -390,14 +404,56 @@ spec = describe "closures through the page-resident store" $ do
     run ← worked
     halfway ← must (begin run (entriesOf run [(tile 8 8 4, stone)]) >>= until' (== Closing Complete) (runEnv run))
     let s = hStore halfway
-    control ← must (fromWork (`workRecord` WorkProgress) halfway) >>= \case
-      Just (WorkState p) → pure p
-      other → fail ("no control record: " <> show other)
-    let changed f = must (privately halfway (encodeWork (siPalette (hIdent halfway)) WorkProgress (Just (WorkState (f control)))))
+    let changed f = withControl (sealProgress . f) halfway
         refusal h' = fmap snd (runOut brisk (runEnv run) h')
     storeVersion s `shouldSatisfy` (> 0)
     forM_ [\p → p {progressGrown = progressGrown p - 64}, \p → p {progressGained = if progressGained p == 0 then 1 else 0}] $ \f →
       changed f >>= (`shouldSatisfy` either (const False) ("RecordsContradict" `isInfixOf`)) . refusal
+  it "refuses a build whose place is not the one its request is at: the cell, its revision and the records are as they were" $ do
+    run ← worked
+    let env = runEnv run
+        ref = runRef run
+    started ← must (begin run (entriesOf run [(tile 8 8 4, stone)]))
+    indexing ← must (until' inIndexBuild env started)
+    rooted ← must (until' inRootWalk env indexing)
+    -- it says that it is complete at any place, or that the request's cells are behind it
+    let forgeries = [(h, Complete) | h ← [started, indexing, rooted]] <> [(started, Seed 1 0 0), (started, Walk 0 0 0)]
+    forM_ forgeries $ \(h, place) → do
+      (left, why) ← withControl (\p → p {progressPhase = place}) h >>= must . runOut brisk env
+      why `shouldSatisfy` isInfixOf "Integrity"
+      must (compareRecords (retainedRecords ref) left)
+      comparable (storeHeader (hStore left)) `shouldBe` comparable (retainedHeader ref)
+
+  it "refuses to add to a count of the order that is the greatest there is" $ do
+    run ← worked
+    (cut, _) ← seal brisk run [(tile 8 8 4, stone)]
+    -- the first changes held are to boundaries the order already counts
+    let spread from = [tile (20 + 37 * i `mod` 1999) (61 * i `mod` 1999) 4 | i ← [from ..]]
+    full ← must (crowd (runEnv cut) (runH cut) (spread 1) >>= foldHeld >>= \h → crowd (runEnv cut) h (spread 1000))
+    let ArenaId arena = siArena (hIdent full)
+        disk = diskRead (hDisk full)
+        total = cfgUsablePages (hCfg full)
+        pages = twPages (walkTree arena (siSource (hIdent full)) disk ((\(PageNo p) → p) <$> rOrder (storeRoots (hStore full))))
+        -- the order's counts have the keys of nine bytes
+        raised k v = if BS.length k == 9 then encodeBoundCount maxBound else v
+        raise h n = case decodePage (hIdent h) total (PageNo n) <$> diskRead (hDisk h) (PageNo n) of
+          Just (Right page@(Page _ _ _ (Leaf es))) → forgePage h (PageNo n) page {pgBody = Leaf [(k, raised k v) | (k, v) ← es]}
+          _ → Right h
+        contradicted = \case Refused (Integrity (RecordsContradict TreeOrder)) → True; _ → False
+    forged ← must (foldM raise full pages)
+    -- a boundary
+    (folding, _, _) ← must (fillWith forged (planMaintenance (hStore forged)))
+    folding `shouldSatisfy` contradicted
+    -- the areas of a shape: one more like one there is
+    let hdr = storeHeader (hStore forged)
+        Authority a (Revision c) k (Revision st) = hAuthority hdr
+        next = hdr {hAuthority = Authority a (Revision (c + 1)) k (Revision (st + 1))}
+    (lower, (x1, y1, z1), node) ← maybe (fail "no area") pure (listToMaybe [(lower, upper, node) | (KeyArea lower, RecArea upper node) ← retainedRecords (runRef cut)])
+    let TileCoord x y z = lower
+        beside = either (error . show) id (tileCoord (toInteger' x - 4096) (toInteger' y) (toInteger' z))
+    (_, outcome) ← must (commitDelta forged Ordinary (Delta (hAuthority hdr) next True False 1 [(KeyArea beside, Just (RecArea (x1 - 4096, y1, z1) node))]))
+    show outcome `shouldSatisfy` isInfixOf "RecordsContradict TreeOrder"
+
   it "refuses a step that cannot hold one unit with what it needs, and one the disk has no room for: the records and the pending work are as they were, and the build's pages are given back" $ do
     roomy ← worked
     -- an allowance that holds the history and the start of a build, and little more
@@ -452,7 +508,7 @@ spec = describe "closures through the page-resident store" $ do
           ]
         two = [CellReplacement at stone slab, CellReplacement (tile 1 2 4) slab stone]
         base = Authority (ArenaId maxBound) (Revision maxBound) (Revision maxBound) (Revision maxBound)
-        states = [(WorkProgress, WorkState (ClosureProgress base two p maxBound maxBound maxBound maxBound maxBound maxBound maxBound maxBound maxBound)) | p ← phases]
+        states = [(WorkProgress, WorkState (ClosureProgress base two p maxBound maxBound maxBound maxBound maxBound maxBound maxBound maxBound maxBound maxBound)) | p ← phases]
         others =
           [ (WorkBox box, WorkMember (Just box)), (WorkBox box, WorkMember Nothing), (WorkColumn far (-1) 0, WorkMark), (WorkQueue maxBound, WorkWaiting box), (WorkClass box, WorkCounted (Tally True False))
           , (WorkCount node, WorkNumber maxBound), (WorkDissolved node, WorkMark), (WorkGain box, WorkMark), (WorkOutput link, WorkWrites (Just (RecRoot (Root 1 True))))
@@ -461,10 +517,10 @@ spec = describe "closures through the page-resident store" $ do
         back (key, value) = decodeWork palette key (BS.concat [bytes | (_, Just bytes) ← encodeWork palette key (Just value)])
     map back (states <> others) `shouldBe` map (Just . snd) (states <> others)
     -- a place no step can be at is no progress
-    let placed p = WorkState (ClosureProgress base two p 0 0 0 0 0 0 0 0 0)
+    let placed p = WorkState (ClosureProgress base two p 0 0 0 0 0 0 0 0 0 0)
     map (\p → back (WorkProgress, placed p)) [Seed 3 0 0, Seed 0 7 0, Walk 0 0 6, Label box 0 0 7, Scan (Just outside), Runs Nothing (Just (Open column 1 1 piece))] `shouldBe` replicate 6 Nothing
     -- nor is a figure that counts what cannot be fewer than none
-    back (WorkProgress, WorkState ((\p → p {progressWrites = -1}) (ClosureProgress base two Complete 0 0 0 0 0 0 0 0 0))) `shouldBe` Nothing
+    back (WorkProgress, WorkState ((\p → p {progressWrites = -1}) (ClosureProgress base two Complete 0 0 0 0 0 0 0 0 0 0))) `shouldBe` Nothing
     -- nor is a box outside the world one a build has
     map back [(WorkQueue 0, WorkWaiting outside), (WorkBox box, WorkMember (Just outside))] `shouldBe` [Nothing, Nothing]
     let keys = map fst others
@@ -538,7 +594,7 @@ spec = describe "closures through the page-resident store" $ do
     -- a build's place is one no step can be at
     halfway ← must (begin run (entriesOf run [(tile 8 8 4, stone)]))
     let s = hStore halfway
-        outside = WorkState (ClosureProgress (hAuthority (storeHeader s)) [CellReplacement (tile 8 8 4) stone stone] (Seed 3 0 0) 0 0 0 0 0 0 0 0 0)
+        outside = WorkState (ClosureProgress (hAuthority (storeHeader s)) [CellReplacement (tile 8 8 4) stone stone] (Seed 3 0 0) 0 0 0 0 0 0 0 0 0 0)
         entries = encodeWork (siPalette (hIdent halfway)) WorkProgress (Just outside)
         private h' es = must (privately h' es)
     misplaced ← private halfway entries

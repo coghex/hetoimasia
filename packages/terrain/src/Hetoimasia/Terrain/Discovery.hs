@@ -371,6 +371,7 @@ module Hetoimasia.Terrain.Discovery
   , WorkKey (..)
   , WorkRecord (..)
   , ClosureProgress (..)
+  , sealProgress
   , Phase (..)
   , Open (..)
   , Piece (..)
@@ -452,6 +453,7 @@ import Hetoimasia.Terrain.Internal.Discovery.Grid (BoxKey (..), recordBounds)
 import Hetoimasia.Terrain.Internal.Discovery.Work
   ( Backing
   , ClosureProgress (..)
+  , sealProgress
   , Open (..)
   , Phase (..)
   , Piece (..)
