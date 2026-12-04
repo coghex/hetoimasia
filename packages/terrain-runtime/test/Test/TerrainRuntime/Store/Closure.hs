@@ -5,13 +5,16 @@
 module Test.TerrainRuntime.Store.Closure (spec) where
 
 import Hetoimasia.Terrain.Cell (mkColumn)
+import Data.List (isInfixOf)
+import Data.Maybe (listToMaybe)
 import Hetoimasia.Terrain.Connectivity (Axis (..))
-import Hetoimasia.Terrain.Discovery
-import Hetoimasia.Terrain.Residency (ArenaId (..))
+import Hetoimasia.Terrain.Coordinate (TileCoord (..), axisValue, tileCoord)
+import Hetoimasia.Terrain.Discovery hiding (Ordinary)
+import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format (PageNo)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Model
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan
-import Hetoimasia.Terrain.Runtime.Store.Internal.State (Private (..), cfgUsablePages)
+import Hetoimasia.Terrain.Runtime.Store.Internal.State (Private (..), Roots (rHeader), cfgUsablePages)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Tree
 import qualified Data.Map.Strict as Map
 import Test.Hspec hiding (after)
@@ -146,3 +149,32 @@ spec = describe "closures through the page-resident store" $ do
       Right (Just n) → pure n
       other → expectationFailure ("no class: " <> show other) >> fail "class"
     through' (\p → queryNodeClass env p node)
+
+  it "reports records and headers that break the rules of a history with a closure at the read that meets them, never as absent" $ do
+    run ← worked
+    (cut, _) ← seal brisk run [(tile 8 8 4, stone)]
+    let env = runEnv cut
+        h = runH cut
+        ref = runRef cut
+        hdr = storeHeader (hStore h)
+        Authority a (Revision c) k (Revision st) = hAuthority hdr
+        next = hdr {hAuthority = Authority a (Revision (c + 1)) k (Revision (st + 1))}
+        -- an edit that stores what it is given, whatever it says
+        storing writes = must (commitDelta h Ordinary (Delta (hAuthority hdr) next True False 1 writes) >>= \case (h', Committed _) → Right h'; (_, other) → Left (show other))
+        areas = [(lower, upper, node) | (KeyArea lower, RecArea upper node) ← retainedRecords ref]
+        refused what = either (isInfixOf what) (const False)
+    (lower@(TileCoord x y z), (x1, y1, z1), node) ← maybe (fail "no area") pure (listToMaybe areas)
+    let inside p = fromRecords (\prov → fetchArea prov lower) p
+        under = either (error . show) id (tileCoord (toInteger' x - 1) (toInteger' y) (toInteger' z))
+        unborn = case node of RebuiltNode (Revision _) t known → RebuiltNode (Revision (c + 5)) t known; other → other
+    -- two areas hold one tile
+    storing [(KeyArea under, Just (RecArea (x1, y1, z1) node))] >>= (`shouldSatisfy` refused "RecordsContradict") . inside
+    -- an area is named by a closure that has not happened
+    storing [(KeyArea lower, Just (RecArea (x1, y1, z1) unborn))] >>= (`shouldSatisfy` refused "RecordsContradict") . inside
+    -- an area's class has no record
+    storing [(KeyLink node, Nothing)] >>= \h' → knowledgeThrough h' (\prov → queryCellClass env prov lower) `shouldSatisfy` refused "RetiredNode"
+    -- the header counts more finished obligations than the queue holds
+    let forged = h {hStore = modifyRoots (\r → r {rHeader = hdr {hConsumed = hTail hdr - hHead hdr + 1}}) (hStore h)}
+    (\(planned, _, _) → planned) <$> fillWith forged (planMaintenance (hStore forged)) `shouldBe` Right (Refused (Integrity CorruptCounters))
+  where
+    toInteger' = toInteger . axisValue

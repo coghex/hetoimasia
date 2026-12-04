@@ -1143,6 +1143,9 @@ checkCounters ∷ Roots → P ()
 checkCounters roots = do
   let total = toInteger (rLivePages roots) + toInteger (rRetiredPages roots) + toInteger (rFreePages roots) + toInteger (length (rLoose roots))
   if total /= toInteger (rHw roots) then refuse (Integrity CorruptCounters) else pure ()
+  -- the header's queue counts no more finished obligations than it holds, and a history without a closure finishes none out of turn
+  let hdr = rHeader roots
+  if hHead hdr > hTail hdr || hConsumed hdr > (if hRebuilt hdr then hTail hdr - hHead hdr else 0) || (hRebuilt hdr && not (hReplaced hdr)) then refuse (Integrity CorruptCounters) else pure ()
   if (rFree roots == Nothing) /= (rFreePages roots == 0) then refuse (Integrity CorruptCounters) else pure ()
   if (rRetire roots == Nothing) /= (rRetiredPages roots == 0) then refuse (Integrity CorruptCounters) else pure ()
   -- an ordinary plan refuses to add past the backlog bound and maintenance only lowers it, so a store a plan wrote never
