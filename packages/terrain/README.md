@@ -1023,9 +1023,7 @@ most three run records and one obligation for each changed tile
 enters either figure. The facts of a trace (`ReadSet`) are the floor answers and the
 records reached through the forest, each once. The two floods reuse `certificateScratchBytes`. All of it is
 charged before it is made, so the smallest valid configuration holds a
-replacement. The store of the first format refuses a candidate that holds a
-`RecRunWith` record, a `BornNode` or a header that records a replacement (see
-[the indexes](../terrain-runtime/README.md#the-indexes)).
+replacement.
 
 ### Closures
 
@@ -1130,8 +1128,7 @@ holds a closure removal and narrowing read at most 192 records
 record (`worstEdgeReads` 132). Their writes are unchanged: no ordinary operation
 writes an area. A history with no closure is never asked for one.
 
-The store holds no closure: it refuses an area, a closure's name, a finished
-obligation and a header that says its history holds one.
+The store keeps a closure's records and [prepares one](../terrain-runtime/README.md#preparing-a-closure) across transactions.
 
 ### The read set of an operation
 
@@ -1243,7 +1240,7 @@ area that holds a tile (`fetchArea`), the record of the least key above one (`fe
 a boundary lookup (`fetchBound`). `providerRebuilt` tells a query whether the history holds a
 closure and `providerReplaced` whether it holds a replacement; an operation takes the first
 from its header, and `recordProvider` is given the header. A
-record the provider answers `Unavailable` suspends the operation with its obligation
+lookup the provider answers `Unavailable` suspends the operation, which names it (`Lookup`), with its obligation
 intact (`EditSuspended`, `Stalled`, `HaltSuspended`, `MissingRecord`). It is never
 read as absent, as air, as newly forgotten fog or as proof that no connection exists,
 and pristine source state is never regenerated in place of a record the model was not
