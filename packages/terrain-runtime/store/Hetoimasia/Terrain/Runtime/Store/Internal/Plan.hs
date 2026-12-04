@@ -1895,9 +1895,9 @@ areaOf win hdr rootFor tile
     entries from to most = fst <$> runM (rangeKeys TreeOrder (fmap Disk (rootFor TreeOrder)) False from (Just to) most) (newEdit 0 win)
     inCell classes = do
       let (from, to) = areaCellRange classes tile
-      held ← entries from to 28
-      -- a cell holds at most 27 areas of its class, so a longer one is not the order the store keeps
-      if length held > 27 then Left (Contradiction TreeOrder) else pure ()
+      held ← entries from to (maxCellAreas + 1)
+      -- a longer cell is not the order the store keeps
+      if length held > maxCellAreas then Left (Contradiction TreeOrder) else pure ()
       areas ← mapM (\(k, v) → maybe (Left (Contradiction TreeOrder)) Right (decodeAreaCell k v)) held
       Right [a | a ← areas, holds a]
     holds (TileCoord x y z, (x1, y1, z1)) =

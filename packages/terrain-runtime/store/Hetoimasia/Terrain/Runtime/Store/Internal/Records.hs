@@ -80,6 +80,7 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Records
   , decodeAreaClass
   , decodeAreaCell
   , areaCellRange
+  , maxCellAreas
   , areaTag
   , encodeFree
   , decodeFree
@@ -383,19 +384,23 @@ isAreaKey ∷ ByteString → Bool
 isAreaKey k = BS.length k == 25 && BS.index k 0 == areaTag
 
 -- Areas are disjoint boxes of any shape. One is found by the cells of its size class it touches: a class is, on each axis, the least
--- power of two that is at least the area's side, and a cell of it has those sides. An area touches at most two cells an axis, and a cell
--- touches at most 27 areas of its class: each is longer than half the cell on every axis, so it holds one of three points an axis.
+-- power of eight that is at least the area's side, and a cell of it has those sides. An area touches at most two cells an axis, and a cell
+-- touches at most 'maxCellAreas' areas of its class: each is longer than an eighth of the cell on every axis, so at most nine meet it there.
 
 -- | The size class of an area.
 areaClass ∷ (Int64, Int64, Int64) → (Int64, Int64, Int64) → [Int]
-areaClass (x, y, z) (x1, y1, z1) = [finiteBitSize side - countLeadingZeros side | (lo, hi) ← [(x, x1), (y, y1), (z, z1)], let side = fromIntegral (hi - lo - 1) ∷ Word64]
+areaClass (x, y, z) (x1, y1, z1) = [(finiteBitSize side - countLeadingZeros side + 2) `div` 3 | (lo, hi) ← [(x, x1), (y, y1), (z, z1)], let side = fromIntegral (hi - lo - 1) ∷ Word64]
+
+-- | The most areas of one size class that a cell of it touches.
+maxCellAreas ∷ Int
+maxCellAreas = 9 * 9 * 9
 
 areaClassKey ∷ [Int] → ByteString
 areaClassKey = BS.pack . (8 :) . map fromIntegral
 
 decodeAreaClass ∷ ByteString → Maybe [Int]
 decodeAreaClass k
-  | BS.length k == 4, BS.index k 0 == 8, all (<= 63) classes = Just classes
+  | BS.length k == 4, BS.index k 0 == 8, all (<= 21) classes = Just classes
   | otherwise = Nothing
   where
     classes = map fromIntegral (drop 1 (BS.unpack k))
@@ -409,7 +414,7 @@ areaEntries lower@(TileCoord x y z) upper@(x1, y1, z1) =
   where
     lowest = (axisValue x, axisValue y, axisValue z)
     classes = areaClass lowest upper
-    spans = [[lo `shiftR` c .. (hi - 1) `shiftR` c] | (c, (lo, hi)) ← zip classes [(axisValue x, x1), (axisValue y, y1), (axisValue z, z1)]]
+    spans = [[lo `shiftR` (3 * c) .. (hi - 1) `shiftR` (3 * c)] | (c, (lo, hi)) ← zip classes [(axisValue x, x1), (axisValue y, y1), (axisValue z, z1)]]
 
 cellPrefix ∷ [Int] → [Int64] → ByteString
 cellPrefix classes cell = BS.concat (BS.pack (9 : map fromIntegral classes) : map biased cell)
@@ -418,7 +423,7 @@ cellPrefix classes cell = BS.concat (BS.pack (9 : map fromIntegral classes) : ma
 areaCellRange ∷ [Int] → TileCoord → (ByteString, ByteString)
 areaCellRange classes (TileCoord x y z) = (from, from <> BS.replicate 25 0xFF)
   where
-    from = cellPrefix classes [axisValue v `shiftR` c | (c, v) ← zip classes [x, y, z]]
+    from = cellPrefix classes [axisValue v `shiftR` (3 * c) | (c, v) ← zip classes [x, y, z]]
 
 -- | The area a cell's entry names, by its ends.
 decodeAreaCell ∷ ByteString → ByteString → Maybe (TileCoord, (Int64, Int64, Int64))

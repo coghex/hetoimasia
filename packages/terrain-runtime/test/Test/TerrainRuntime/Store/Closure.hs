@@ -4,12 +4,13 @@
 -- The oracle is the in-memory staging of the same request ('stageClosure') from the same records.
 module Test.TerrainRuntime.Store.Closure (spec) where
 
-import Hetoimasia.Terrain.Cell (Cell (..))
+import Hetoimasia.Terrain.Cell (Cell (..), mkColumn)
 import Hetoimasia.Terrain.Changes (CellReplacement (..))
+import Hetoimasia.Terrain.Connectivity (Axis (..))
 import Hetoimasia.Terrain.Coordinate (TileCoord, tileCoord)
 import Hetoimasia.Terrain.Discovery
 import Hetoimasia.Terrain.Cell (mkMaterialId)
-import Hetoimasia.Terrain.Residency (Revision (..))
+import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format (PageNo)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Model
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan
@@ -170,6 +171,37 @@ inIndexBuild = \case
   Closing (NewAreas (Just _) _) → True
   _ → False
 
+-- | What a lookup answers through a window that is given only the pages the store names for it, one at a time, from none. Anything but a
+-- lookup the store can serve is an error: an answer from no page at all (every tree asked here exists), or one it names no page for.
+lookedUp ∷ H → (Window → Either String (Either (Either IntegrityWhy (Maybe PageNo)) a)) → Either String a
+lookedUp h ask = go (storeWindow (hStore h)) (0 ∷ Int)
+  where
+    go w n
+      | n > 60 = Left "a lookup did not settle"
+      | otherwise =
+          ask w >>= \case
+            Right answer
+              | n == 0 → Left "a lookup answered before any page was supplied"
+              | otherwise → Right answer
+            Left (Right (Just p)) | Just bytes ← diskRead (hDisk h) p → either (Left . show) (\w' → go w' (n + 1)) (windowInsert (cfgUsablePages (hCfg h)) p bytes w)
+            Left other → Left ("no page was named: " <> show other)
+
+-- | A lookup of the committed records through such a window.
+fromRecords ∷ (Provider → Fetch a) → H → Either String (Maybe a)
+fromRecords f h = lookedUp h $ \w → do
+  prov ← either (Left . show) Right (providerAt (hStore h) w)
+  case f prov of
+    Found a → Right (Right (Just a))
+    Absent → Right (Right Nothing)
+    Unavailable missing → either (Left . show) (Right . Left) (missingAt (hStore h) w missing)
+
+-- | A lookup of the private records through such a window.
+fromWork ∷ (WorkProvider → WorkFetch a) → H → Either String (Maybe a)
+fromWork f h = lookedUp h $ \w → case f (workFor w (storeRoots (hStore h))) of
+  WorkFound a → Right (Right (Just a))
+  WorkAbsent → Right (Right Nothing)
+  WorkUnavailable key → Right (Left (missingWork w (storeRoots (hStore h)) key))
+
 spec ∷ Spec
 spec = describe "closures through the page-resident store" $ do
   it "seals a doorway: the stored records and header equal the in-memory staging's" $ do
@@ -218,3 +250,50 @@ spec = describe "closures through the page-resident store" $ do
     must (compareRecords (retainedRecords (runRef edited)) after)
     comparable (storeHeader (hStore after)) `shouldBe` comparable (retainedHeader (runRef edited))
     pendingObligations (storeHeader (hStore after)) `shouldSatisfy` (> 0)
+
+  it "answers every lookup from the pages it names, exactly as the in-memory provider does, never as absent without them" $ do
+    run ← worked
+    (cut, _) ← seal brisk run [(tile 8 8 4, stone)]
+    let h = runH cut
+        prov = retainedProvider (runRef cut)
+        tiles = [tile x y z | x ← [3 .. 13], y ← [3 .. 13], z ← [0 .. 9]]
+        keys = map fst (retainedRecords (runRef cut))
+        value = \case Found a → Just a; _ → Nothing
+        same ∷ (Eq a, Show a) ⇒ [(Provider → Fetch a)] → Expectation
+        same fs = sequence_ [fromRecords f h `shouldBe` Right (value (f prov)) | f ← fs]
+    same [\p → fetchArea p t | t ← tiles]
+    same [\p → fetchNext p k | k ← Nothing : map Just keys]
+    same [\p → fetchRecord p k | k ← keys]
+    same [\p → fetchBound p kind axis up v | kind ← [Content, Name], axis ← [AxisX, AxisY, AxisZ], up ← [True, False], v ← [-1 .. 14]]
+    halfway ← must (begin run (entriesOf run [(tile 8 8 4, stone)]) >>= until' inIndexBuild (runEnv run))
+    let above from = must (fromWork (\w → workAbove w from) halfway)
+        chain from = above from >>= maybe (pure []) (\(k, v) → ((k, v) :) <$> chain k)
+    records ← chain WorkProgress
+    records `shouldSatisfy` (not . null)
+    sequence_ [fromWork (\w → workRecord w k) halfway `shouldBe` Right (Just v) | (k, v) ← records]
+    fromWork (\w → workRecord w (WorkCount (RunNode (either (error . show) id (mkColumn 99 99)) 99))) halfway `shouldBe` Right Nothing
+
+  it "answers a component's readers and a class query from the committed closure as the in-memory provider does" $ do
+    run ← worked
+    -- the component of the junction's arms, as the untouched source names it
+    component ← case observedValue (queryCellClass (runEnv run) (retainedProvider (newRetained (ArenaId 1))) (tile 5 8 4)) of
+      Right (Just (SrcNode key)) → pure key
+      other → expectationFailure ("no source component: " <> show other) >> fail "component"
+    (cut, _) ← seal brisk run [(tile 8 8 4, stone)]
+    (cutAgain, _) ← do
+      ready ← must (cleaned (runH cut))
+      seal brisk cut {runH = ready} [(tile 10 8 4, stone)]
+    let env = runEnv cutAgain
+        ref = runRef cutAgain
+        h = runH cutAgain
+        through' ∷ (Eq a, Show a) ⇒ (Provider → Observed a) → Expectation
+        through' q = knowledgeThrough h q `shouldBe` either (Left . show) Right (observedValue (q (retainedProvider ref)))
+    through' (\p → queryComponentParts env p component)
+    through' (\p → queryComponentKnown env p component)
+    through' (\p → queryKnownBoundary env p component boundaryStart)
+    through' (\p → queryObligation env (storeHeader (hStore h)) p (hHead (storeHeader (hStore h))))
+    sequence_ [through' (\p → queryCellClass env p t) | t ← [tile x 8 4 | x ← [5 .. 11]]]
+    node ← case observedValue (queryCellClass env (retainedProvider ref) (tile 5 8 4)) of
+      Right (Just n) → pure n
+      other → expectationFailure ("no class: " <> show other) >> fail "class"
+    through' (\p → queryNodeClass env p node)
