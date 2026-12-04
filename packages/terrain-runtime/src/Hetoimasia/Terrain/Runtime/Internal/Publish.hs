@@ -95,6 +95,7 @@ import Hetoimasia.Terrain.Runtime.Store.Internal.Model
   , storeHeader
   , storeIdentity
   , storeVersion
+  , upkeepOwed
   )
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan (Effects (..), Plan, plEffects, plIdentity, pidBaseVersion)
 import Hetoimasia.Terrain.Runtime.Store.Internal.State (cfgAllowanceBytes)
@@ -228,8 +229,8 @@ decide svc credit dec = do
       | otherwise → case decFor dec of
           ForBatch → do
             commitStore Nothing []
-            -- a published maintenance transaction is the prerequisite its arena's other work waited for
-            when (fmap slotWork (stateSlot st) == Just SlotReclaim) $
+            -- a published maintenance transaction is the prerequisite its arena's other work waited for, once there is room for an edit
+            when (fmap slotWork (stateSlot st) == Just SlotReclaim && not (upkeepOwed (decNext dec))) $
               modifySt svc (\s → s {stateNeedsMaintenance = Set.delete aid (stateNeedsMaintenance s)})
             slotDone True
             markFreed svc
@@ -319,7 +320,9 @@ decide svc credit dec = do
     commitStore receipts rebuilt =
       modifySt svc $ \s →
         s
-          { stateArenas =
+          { -- no edit is admitted before maintenance has made room for the largest one
+            stateNeedsMaintenance = (if upkeepOwed (decNext dec) then Set.insert (decArena dec) else id) (stateNeedsMaintenance s)
+          , stateArenas =
               Map.adjust
                 ( \cur →
                     ( case rebuilt of

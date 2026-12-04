@@ -285,7 +285,7 @@ boundsSpec = describe "the joint edit's bounds, counted from the one explicit-ed
     must (plan standardBounds {bdRamBytes = ceiling'}) >>= \case
       PlacedBy (Planned _) → pure ()
       other → expectationFailure ("not planned at the ceiling: " <> show other)
-    must (plan standardBounds {bdRamBytes = ceiling' - 1}) `shouldReturn` PlacedBy (Refused (Capacity (TxnRamExceeded ceiling')))
+    must (plan standardBounds {bdRamBytes = ceiling' - 1}) `shouldReturn` PlacedBy (Refused (Capacity (TxnRamExceeded ceiling' (ceiling' - 1))))
 
 -- | What the pages answer when a record or a boundary between leaves breaks the rules of the history that holds it: an integrity result at the read
 -- that meets it, never a cell, a void or the pristine source.

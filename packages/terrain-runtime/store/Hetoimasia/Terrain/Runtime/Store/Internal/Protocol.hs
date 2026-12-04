@@ -283,17 +283,17 @@ refused refusal d = case refusal of
   Invalid _ → refuse
   Integrity _ → refuse
   Capacity why → case why of
-    WindowExceeded _ → shrink why
-    WindowBytesExceeded _ → shrink why
-    ProbesExceeded _ → shrink why
+    WindowExceeded _ _ → shrink why
+    WindowBytesExceeded _ _ → shrink why
+    ProbesExceeded _ _ → shrink why
     LooseExceeded _ → shrink why
     UpkeepExceeded _ → shrink why
     MaintenanceDue → (d, NeedMaintenance)
     BuildActive → refuse
     DiskFull {} → refuse
-    TxnPagesExceeded _ → refuse
-    TxnRamExceeded _ → refuse
-    OverlayExceeded _ → refuse
+    TxnPagesExceeded _ _ → refuse
+    TxnRamExceeded _ _ → refuse
+    OverlayExceeded _ _ → refuse
     TreeTooTall _ → refuse
     ListTooLarge _ → refuse
     RetirementBacklog _ _ → refuse
@@ -303,16 +303,16 @@ refused refusal d = case refusal of
     shrink why
       | windowWork (dvWindow d) <= 1 = case why of
           LooseExceeded _ → (d, NeedMaintenance)
-          UpkeepExceeded _ → (d, NeedMaintenance)
+          UpkeepExceeded _ → (d, Stuck (UnitDidNotFit why))
           MaintenanceDue → (d, NeedMaintenance)
           BuildActive → (d, Stuck (UnitDidNotFit why))
-          WindowExceeded _ → (d, Stuck (UnitDidNotFit why))
-          WindowBytesExceeded _ → (d, Stuck (UnitDidNotFit why))
-          ProbesExceeded _ → (d, Stuck (UnitDidNotFit why))
+          WindowExceeded _ _ → (d, Stuck (UnitDidNotFit why))
+          WindowBytesExceeded _ _ → (d, Stuck (UnitDidNotFit why))
+          ProbesExceeded _ _ → (d, Stuck (UnitDidNotFit why))
           DiskFull {} → (d, Stuck (UnitDidNotFit why))
-          TxnPagesExceeded _ → (d, Stuck (UnitDidNotFit why))
-          TxnRamExceeded _ → (d, Stuck (UnitDidNotFit why))
-          OverlayExceeded _ → (d, Stuck (UnitDidNotFit why))
+          TxnPagesExceeded _ _ → (d, Stuck (UnitDidNotFit why))
+          TxnRamExceeded _ _ → (d, Stuck (UnitDidNotFit why))
+          OverlayExceeded _ _ → (d, Stuck (UnitDidNotFit why))
           TreeTooTall _ → (d, Stuck (UnitDidNotFit why))
           ListTooLarge _ → (d, Stuck (UnitDidNotFit why))
           RetirementBacklog _ _ → (d, Stuck (UnitDidNotFit why))

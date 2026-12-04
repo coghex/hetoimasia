@@ -91,6 +91,7 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Model
   , planMaintenanceWith
   , planMaintenance
   , maintenanceOwed
+  , upkeepOwed
   , planWriteProbeFor
   , WindowRefusal (..)
   , storeWindow
@@ -175,7 +176,7 @@ import Data.ByteString (ByteString)
 import Data.List (nub)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (isJust)
+import Data.Maybe (isNothing, isJust)
 import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Word (Word64)
@@ -436,9 +437,14 @@ planEdit = planEditWith standardBounds
 planEditWith ∷ Bounds → Store → Window → Candidate → Planned
 planEditWith bounds s win = planDeltaPinned bounds (sCfg s) (sIdent s) (sRoots s) (pinnedRoots s) win Ordinary . deltaOf
 
--- | Whether the committed roots hold pages maintenance gives back: retired ones, or those of an ended build.
+-- | Whether the boundary changes held leave no room for one more edit, the largest there is. Maintenance runs until they do, and no other
+-- transaction before it, so an edit commits in one transaction and is never refused for them.
+upkeepOwed ∷ Store → Bool
+upkeepOwed s = rHeld (sRoots s) > pendingSoftCap
+
+-- | Whether maintenance has work: boundary changes to fold, retired pages, or those of an ended build.
 maintenanceOwed ∷ Store → Bool
-maintenanceOwed s = rRetiredPages (sRoots s) > 0 || (case rPrivate (sRoots s) of Discarded → True; Switched _ → True; _ → False)
+maintenanceOwed s = upkeepOwed s || rRetiredPages (sRoots s) > 0 || (case rPrivate (sRoots s) of Discarded → True; Switched _ → True; _ → False)
 
 -- | Plan the reclamation of the oldest retired pages the readers no longer hold.
 planMaintenance ∷ Store → Window → Planned
@@ -585,10 +591,9 @@ planClosureWith ∷ Bounds → Env → Store → Window → [CellReplacement] �
 planClosureWith bounds env s win0 entries = case planReplacementWith bounds env s win0 entries of
   PlacedMaySeal → PlacedBy $ case rPrivate roots of
     Building _ _ → Refused (Capacity BuildActive)
-    NoBuild → case candidateHeld win (rPending roots) pendingSoftCap of
-      Left stop' → waiting bounds fp win noReads (stopWhy stop')
-      Right held | held > pendingSoftCap → Refused (Capacity MaintenanceDue)
-      Right _ → case beginClosureTraced env (rHeader roots) prov (readCapped bounds (editAllowance env)) entries of
+    NoBuild
+      | upkeepOwed s → Refused (Capacity MaintenanceDue)
+      | otherwise → case beginClosureTraced env (rHeader roots) prov (readCapped bounds (editAllowance env)) entries of
         (Right (ClosureBegun ws), rs) → settleReads bounds fp win rs (prepare bounds s win (Preparation CandidateKept (workEntries s ws) Nothing []))
         (Left refusal, _) → Refused (refusalOf refusal)
         -- 'planReplacement' said the same records can seal
@@ -606,6 +611,8 @@ data BuildStep
   | -- | The plan of the next step: private records, records the candidate takes, or the switch to the complete candidate, whose
     -- effects say the terrain changed.
     BuildBy !Planned
+  | -- | The backing cannot hold the build: the plan ends it, and maintenance gives its pages back. The figures are the step's.
+    BuildExhausted !CapacityWhy !Planned
   deriving stock (Eq, Show)
 
 -- | Plan the next step of the live build from the committed roots and its private records alone.
@@ -615,7 +622,9 @@ planBuildStep = planBuildStepWith standardBounds
 -- | 'planBuildStep' under given bounds.
 planBuildStepWith ∷ Bounds → Env → Store → Window → BuildStep
 planBuildStepWith bounds env s win0 = case rPrivate roots of
-  Building next taken → BuildBy (withWindow s win0 (const (maybe (work next) (takes next) taken)))
+  Building next taken → case withWindow s win0 (const (maybe (work next) (takes next) taken)) of
+    Refused (Capacity why@DiskFull {}) → BuildExhausted why (planDiscard standardBounds (sIdent s) roots (pinnedRoots s) win)
+    planned → BuildBy planned
   _ → BuildEnded
   where
     roots = sRoots s
@@ -636,11 +645,10 @@ planBuildStepWith bounds env s win0 = case rPrivate roots of
             -- the units before it stand, so a full window writes them instead of waiting
             (Right (ClosureSuspended missing ws), rs)
               | windowFull bounds win, not (null ws) → written rs ws
-              | otherwise → waiting bounds fp win rs (whyOf missing)
+              | otherwise → case missing of
+                  MissingTerrain asked → waitingWith bounds fp win (readsAt s win rs asked) (missingAt' asked)
+                  MissingPrivate key → waiting bounds fp win rs (missingWork (below s win) roots key)
             (Right ClosureOutdated, _) → contradiction
-    whyOf = \case
-      MissingTerrain asked → missingAt' asked
-      MissingPrivate key → missingWork (below s win) roots key
     missingAt' asked = missingPage (below s win) (rHeader roots) (committedRoot s) asked
     -- the candidate's own trees take the next outputs, or fold the boundary changes they hold first
     takes next taken = case candidateHeld win (pinRootOf TreePending next) pendingSoftCap of
@@ -693,9 +701,12 @@ stopWhy stop' = whyMissing [Left stop']
 
 -- | A read that waits: for its page, when the window can take it, else through a checkpoint of what was read.
 waiting ∷ Bounds → Fingerprint → Window → ReadSet → Either IntegrityWhy (Maybe PageNo) → Planned
-waiting bounds fp win rs = \case
+waiting bounds fp win rs = waitingWith bounds fp win (packReads (windowPalette win) rs)
+
+waitingWith ∷ Bounds → Fingerprint → Window → PackedReads → Either IntegrityWhy (Maybe PageNo) → Planned
+waitingWith bounds fp win reads' = \case
   Right (Just p)
-    | windowFull bounds win → checkpointReads bounds fp win rs
+    | windowFull bounds win → checkpointPacked bounds fp win reads'
     | otherwise → Pending p
   Right Nothing → Refused (Integrity CorruptCounters)
   Left why → Refused (Integrity why)
@@ -716,18 +727,28 @@ newReadFacts win rs = fst (packedReadsFresh (packReads (windowPalette win) rs) w
 -- result (the window cannot hold one read, so no retry helps); with more facts than the plan's RAM may hold it is the shrinkable
 -- 'TxnRamExceeded' (a discovery batch halves its work; a removal reads too few for it to happen).
 checkpointReads ∷ Bounds → Fingerprint → Window → ReadSet → Planned
-checkpointReads bounds fp win rs
-  | fresh == 0 = Refused (Capacity (if windowSize win + 1 > bdWindowPages bounds then WindowExceeded (windowSize win) else WindowBytesExceeded (windowBytes win)))
-  | windowReadFactBytes win + freshBytes > maxReadFactBytes = Refused (Capacity (TxnRamExceeded (windowReadFactBytes win + freshBytes)))
+checkpointReads bounds fp win = checkpointPacked bounds fp win . packReads (windowPalette win)
+
+checkpointPacked ∷ Bounds → Fingerprint → Window → PackedReads → Planned
+checkpointPacked bounds fp win packed
+  | fresh == 0 = Refused (Capacity (windowShort bounds win))
+  | windowReadFactBytes win + freshBytes > maxReadFactBytes = Refused (Capacity (TxnRamExceeded (windowReadFactBytes win + freshBytes) maxReadFactBytes))
   | otherwise = Checkpoint (Facts fp [] packed)
   where
-    -- packed HERE, at creation: nothing typed leaves the planner, and the ceiling counts the bytes the facts hold
-    packed = packReads (windowPalette win) rs
+    -- packed at creation: nothing typed leaves the planner, and the ceiling counts the bytes the facts hold
     (fresh, freshBytes) = packedReadsFresh packed win
+
+-- | What a plan read, and how far the lookup it waits for got when that is an area's.
+readsAt ∷ Store → Window → ReadSet → Lookup → PackedReads
+readsAt s win rs = \case
+  LookupArea tile | Just at ← areaProgress (below s win) (rHeader (sRoots s)) (committedRoot s) tile → withAreaProgress tile at packed
+  _ → packed
+  where
+    packed = packReads (windowPalette win) rs
 
 -- | A read phase that needs a page: the page when the window can take it, else a checkpoint of what was read.
 suspendedReads ∷ Bounds → Store → Fingerprint → Window → ReadSet → Lookup → Planned
-suspendedReads bounds s fp win rs key = either (const (Refused (Stale ForeignWindow))) (waiting bounds fp win rs) (missingAt s win key)
+suspendedReads bounds s fp win rs key = either (const (Refused (Stale ForeignWindow))) (waitingWith bounds fp win (readsAt s win rs key)) (missingAt s win key)
 
 -- | The end of a read phase: more read pages than the residue a promised bound leaves for the edit hand what was read on as facts,
 -- so the edit starts from an empty window; otherwise the edit goes on.
@@ -748,7 +769,12 @@ planDiscovery = planDiscoveryWith standardBounds
 planDiscoveryWith ∷ Bounds → Env → Store → Window → Planned
 planDiscoveryWith bounds env s win0 = withWindow s win0 $ \_ →
   let (fp, win, prov) = readPhase s win0
-   in go fp win prov (min (allowWrites full) (windowWorkAtLeast discoveryUnitWrites win0))
+      hdr = rHeader (sRoots s)
+   in case if hRebuilt hdr then finishedCount (below s win) (committedRoot s) else Right (hConsumed hdr) of
+        Left stop' → waiting bounds fp win noReads (stopWhy stop')
+        Right counted
+          | counted /= hConsumed hdr → Refused (Integrity CorruptCounters)
+          | otherwise → go fp win prov (min (allowWrites full) (windowWorkAtLeast discoveryUnitWrites win0))
   where
     full = allowanceOf (envLimits env)
     go fp win prov writes =
@@ -1069,8 +1095,8 @@ readOutcome (Left (Bad err p)) = ReadCorrupt (BadPage err p)
 readOutcome (Left (TooTall t)) = ReadCorrupt (BrokenInvariant t)
 readOutcome (Left (Contradiction t)) = ReadCorrupt (RecordsContradict t)
 readOutcome (Left (Invariant t)) = ReadCorrupt (BrokenInvariant t)
-readOutcome (Left (Over _)) = ReadCorrupt CorruptCounters
-readOutcome (Left (MemoOver _)) = ReadCorrupt CorruptCounters
+readOutcome (Left (Over _ _)) = ReadCorrupt CorruptCounters
+readOutcome (Left (MemoOver _ _)) = ReadCorrupt CorruptCounters
 
 -- | Run a read against a pinned version, refusing a dead token and a window of another
 -- store or version before any page is read.
@@ -1130,7 +1156,9 @@ readerCheckpoint s tok win asked = do
           [(t, a) | LookupArea t ← asked, Just a ← [told (fetchArea prov t)]]
           [(k, a) | LookupNext k ← asked, Just a ← [told (fetchNext prov k)]]
           [((kind, axis, up, v), a) | LookupBound kind axis up v ← asked, Just a ← [told (fetchBound prov kind axis up v)]]
-  pure (if newReadFacts (windowFactsFor fp win) answers == 0 then Nothing else Just (windowCheckpoint (factsOf fp [] answers) win))
+      packed = foldr (uncurry withAreaProgress) (packReads (windowPalette win) answers) [(t, at) | LookupArea t ← asked, isNothing (told (fetchArea prov t)), Just at ← [areaProgress (pinView p seen) (pinHeader p) (rootsOfPins p) t]]
+      seen = windowFactsFor fp win
+  pure (if fst (packedReadsFresh packed seen) == 0 then Nothing else Just (windowCheckpoint (Facts fp [] packed) win))
   where
     told ∷ Fetch a → Maybe (Maybe a)
     told = \case

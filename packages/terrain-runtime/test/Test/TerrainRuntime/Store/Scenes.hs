@@ -161,7 +161,7 @@ removeCell run tile = do
     (Right NoChange, NoWork) → Right run
     (Right (Staged cand), Planned plan) → do
       ref' ← either (Left . ("reference apply: " <>) . show) Right (applyCandidate cand (runRef run))
-      h' ← commitPlan h plan
+      h' ← commitPlan h plan >>= foldHeld
       let run' = run {runH = h', runRef = ref', runPlans = plan : runPlans run}
       compareRecords (retainedRecords ref') h'
       checkH h'
@@ -180,7 +180,7 @@ narrowCell run tile target = do
     (Right NarrowRefused, NoWork) → Right run
     (Right (NarrowStaged cand), Planned plan) → do
       ref' ← either (Left . ("reference apply: " <>) . show) Right (applyCandidate cand (runRef run))
-      h' ← commitPlan h plan
+      h' ← commitPlan h plan >>= foldHeld
       let run' = run {runH = h', runRef = ref', runPlans = plan : runPlans run}
       compareRecords (retainedRecords ref') h'
       checkH h'
@@ -208,7 +208,7 @@ batchStepWith planWith run0 = do
         Progress c _ → Right c
         other → Left ("reference did not progress: " <> show other)
       ref' ← either (Left . show) Right (applyCandidate cand (runRef run))
-      h' ← commitPlan h plan
+      h' ← commitPlan h plan >>= foldHeld
       compareRecords (retainedRecords ref') h'
       checkH h'
       Right (run {runH = h', runRef = ref', runPlans = plan : runPlans run}, True)
@@ -309,7 +309,7 @@ placeCells run entries = do
     (Right PlaceInvalid, PlacedInvalid) → Right NotPlanned
     (Right (PlaceStaged cand), PlacedBy (Planned plan)) → do
       ref' ← either (Left . ("reference apply: " <>) . show) Right (applyCandidate cand (runRef run))
-      h' ← commitPlan h plan
+      h' ← commitPlan h plan >>= foldHeld
       let run' = run {runH = h', runRef = ref', runPlans = plan : runPlans run}
       compareRecords (retainedRecords ref') h'
       if storeHeader (hStore h') == retainedHeader ref' then Right () else Left ("headers differ: " <> show (storeHeader (hStore h'), retainedHeader ref'))

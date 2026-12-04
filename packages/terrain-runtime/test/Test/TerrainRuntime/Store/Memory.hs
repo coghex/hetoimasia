@@ -32,7 +32,7 @@ import Data.Word (Word64)
 import GHC.Stats (RTSStats (..), GCDetails (..), getRTSStats)
 import Hetoimasia.Terrain.Connectivity (Axis (..), ComponentKey, keyParameters, mkComponentKey)
 import Hetoimasia.Terrain.Coordinate (AxisCoord, axisFromInteger)
-import Hetoimasia.Terrain.Discovery (Authority (..), ClosureTaken (..), Header (..), Node (..), ReadSet (..), Record (..), RecordKey (..), Root (..), RunBody (..), RunValue (..), Todo (..), headerBytes, maxBatchUpdates, runRecord, worstEdgeReads)
+import Hetoimasia.Terrain.Discovery (Authority (..), Boundary (..), ClosureTaken (..), Header (..), Node (..), ReadSet (..), Record (..), RecordKey (..), Root (..), RunBody (..), RunValue (..), Todo (..), headerBytes, maxBatchUpdates, runRecord, worstEdgeReads)
 import Hetoimasia.Terrain.Cell (Cell (..), MaterialId, mkMaterialId)
 import Hetoimasia.Terrain.Palette (Palette, emptyPalette, internMaterial)
 import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..))
@@ -41,10 +41,11 @@ import Hetoimasia.Terrain.Runtime.Store.Internal.Format
 import Hetoimasia.Terrain.Runtime.Store.Internal.Page
 import Hetoimasia.Terrain.Runtime.Store.Admission (worstTransactionCharge)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Model (PageState (..))
-import Hetoimasia.Terrain.Runtime.Store.Internal.Plan (RamCharge (..), worstChargeWith)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Plan (RamCharge (..), fingerprintOf, worstChargeWith)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Records
 import Hetoimasia.Terrain.Runtime.Store.Internal.State
 import Hetoimasia.Terrain.Runtime.Store.Internal.Tree
+import Hetoimasia.Terrain.Runtime.Store.Internal.WorkRecords (PrivatePage (..), privatePageKey, privatePageMark)
 import System.Mem (performMajorGC)
 import Test.Hspec
 import Test.TerrainRuntime.Isolation (assertSequential)
@@ -214,6 +215,9 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
         , (TreeFree, "free", freeSupply)
         , (TreeRetire, "retire, entries", retireEntrySupply)
         , (TreeRetire, "retire, retired pages", retirePageSupply)
+        , (TreeWork, "a build's pages", [(privatePageKey PageMade (PageNo (fromIntegral i)), privatePageMark) | i ← [1 ∷ Int ..]])
+        , (TreeOrder, "order, boundaries", [(encodeBound Content AxisX (fromIntegral i), encodeBoundCount 3) | i ← [1 ∷ Int ..]])
+        , (TreePending, "held boundary changes", [(encodeBound Content AxisX (fromIntegral i), encodeBoundChange 3) | i ← [1 ∷ Int ..]])
         ]
       densePage tree inner supply pno =
         let level = if inner then 1 else 0
@@ -400,8 +404,8 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
           v ← retainedPer 20000 (ints 20000) id (\is → pure (factsOf (Fingerprint memIdent 1 [] []) [FactGone (fromInteger (big i)) (PageNo (fromInteger (big (i + 1)))) | i ← is] (ReadSet [] [] [] [] []))) (\fx → evaluate (factsRetainedBytes fx))
           pure (Variant "N proof facts, a list (the largest constructor)" v (Just factBytes))
       , do
-          v ← retainedPer 200 (ints 200) id (\is → pure [Fingerprint ident0 (fromInteger (big i)) [(PageNo (fromInteger (big (i + k))), fromInteger (big (i + k))) | k ← [1 .. 5]] [(fromInteger (big (i + 10 * q)), [(PageNo (fromInteger (big (i + q + k))), fromInteger (big (i + q + k))) | k ← [1 .. 3]]) | q ← [1 .. maxReaders]] | i ← is]) (\fs → evaluate (sum [fromIntegral ver + length rs + sum [length ps | (_, ps) ← pins] | Fingerprint _ ver rs pins ← fs]))
-          pure (Variant "one fingerprint at its worst: 5 root checksums and 16 pinned versions of 3 roots" v (Just fingerprintBytes))
+          v ← retainedPer 200 (ints 200) id (\is → pure (map worstFingerprint is)) (\fs → evaluate (sum [fromIntegral ver + sum [fromIntegral n + fromIntegral c | (PageNo n, c) ← rs] + sum [fromIntegral v' + sum [fromIntegral n + fromIntegral c | (PageNo n, c) ← ps] | (v', ps) ← pins] | Fingerprint _ ver rs pins ← fs]))
+          pure (Variant "the fingerprint of a live build with every reader on a version of its own" v (Just fingerprintBytes))
       ]
     -- TYPED READ IN FLIGHT: what #661 holds while a read phase runs: the record read (as Haskell values), the map it keeps it in and the
     -- ascending list it is handed over as, all alive together
@@ -439,7 +443,7 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
       , Row "root set at the loose cap" "every Maybe root present, the header at its largest, five checksums, the loose list at its cap of 1,024 distinct pages" (Just "every root present, header at its largest, every checksum, loose list at its cap") rootRecordBytes mRoots
       , Row "reader pin (map entry + pins)" "all three pinned roots present and three checksums" (Just "every record root pinned with its checksum") readerRecordBytes mPin
       , Row "typed write (key + record, the candidate's list, the planner's map and its canonical list)" "a source-node key and a source-node child, each with all three optional coordinates populated: the key and the value are the two largest constructors of their types" (Just "source-node key, 3 parameters with child, source node, 3 parameters") writeRetainedBytes mWrite
-      , Row "parsed node in the hot set (with its list cell, tuple and page number)" "the densest valid page of any tree: the free tree's 8 + 8 byte extents give 225 entries; the table prints every tree and kind" Nothing hotNodeBytes mHot
+      , Row "parsed node in the hot set (with its list cell, tuple and page number)" "the densest valid page of any tree: 270 boundary changes fill a leaf of the pending tree; the table prints every tree and kind" Nothing hotNodeBytes mHot
       , Row "page-state map entry of the active transaction" "every state is nullary: one cost" Nothing pageStateEntryBytes mState
       , Row "overlay page (packed payload + what holds it)" "a leaf packs to its page payload; an internal page packs each entry one byte larger, so the shortest separator gives the most entries" Nothing overlayPageWorstBytes mOverlay
       , Row "written page (the plan's list entry: cons, tuple, page number, pinned buffer)" "a 4,096-byte pinned buffer whatever the page says; tree leaf, internal and list page measured" Nothing writtenPageBytes mWritten
@@ -511,8 +515,7 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
         (maxTypedReads * typedReadBytes + fixed <= txnRamLimit, (maxTypedReads + 1) * typedReadBytes + fixed > txnRamLimit) `shouldBe` (True, True)
       other → expectationFailure ("expected one typed-read row, found " <> show (length other))
   it "a Facts value of N read facts and N proof facts retains no more than factsRetainedBytes says (measured on one value, accounted on another)" $ do
-    let fingerprintOf salt = Fingerprint ident0 (fromInteger (big salt)) [(PageNo (fromInteger (big (salt + k))), fromInteger (big (salt + k))) | k ← [1 .. 5]] [(fromInteger (big (salt + 10 * q)), [(PageNo (fromInteger (big (salt + q + k))), fromInteger (big (salt + q + k))) | k ← [1 .. 3]]) | q ← [1 .. maxReaders]]
-        mkFacts salt = factsOf (fingerprintOf salt) [FactGone (fromInteger (big (i + salt))) (PageNo (fromInteger (big (i + salt + 1)))) | i ← [1 .. maxProofFacts]] (ReadSet [(KeyLink (SrcNode (compKey 3 (i + salt))), Just (RecChild (SrcNode (compKey 3 (i + salt + 7))))) | i ← ints nFacts] [] [] [] [])
+    let mkFacts salt = factsOf (worstFingerprint salt) [FactGone (fromInteger (big (i + salt))) (PageNo (fromInteger (big (i + salt + 1)))) | i ← [1 .. maxProofFacts]] (ReadSet [(KeyLink (SrcNode (compKey 3 (i + salt))), Just (RecChild (SrcNode (compKey 3 (i + salt + 7))))) | i ← ints nFacts] [] [] [] [])
     measured ← retainedPer 1 [()] (const 0) (\_ → pure (mkFacts 1)) (\fx → evaluate (factsRetainedBytes fx))
     let accounted = factsRetainedBytes (mkFacts 100000)
     printLine ("MEMORY a Facts value of " <> show nFacts <> " read facts and " <> show maxProofFacts <> " proof facts: retains " <> show (round measured ∷ Int) <> " B, accounted " <> show accounted <> " B")
@@ -524,6 +527,8 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
     unless (nFacts > 0) (expectationFailure "no facts")
   where
     ints n = [1 .. n] ∷ [Int]
+    -- a live build, with every reader on a version of its own
+    worstFingerprint salt = fingerprintOf ident0 (rootsOf True salt 0) [pinRecord True (salt + 100 * q) | q ← [1 .. maxReaders]]
     -- what the floor lookups of the core retain when they SUCCEED, one for each number with the given payload: the answer in its floor
     -- map (under the column and a level in the run) and the run it names in its record map (under its own key, the column and the lower
     -- end), and both maps again as the ascending lists the read set is handed over as, all alive together
@@ -587,6 +592,7 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
             , rRetire = pg 5
             , rOrder = pg 15
             , rPending = pg 16
+            , rHeld = fromInteger (big i)
             , rWork = pg 17
             , rPrivate = if full then Building (pinRecord True i) (Just (ClosureTaken (fromInteger (big i)) (Just (KeyLink (SrcNode (compKey 3 i)))) i (fromInteger (big (i + 1))))) else NoBuild
             , rHeader = headerOf i

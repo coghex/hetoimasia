@@ -194,7 +194,7 @@ import Hetoimasia.Terrain.Internal.Discovery.Grid
 import Hetoimasia.Terrain.Internal.Discovery.Limits
 import Hetoimasia.Terrain.Internal.Discovery.Records
 import Hetoimasia.Terrain.Internal.Discovery.Volume (solidAdded, voidAdded, voidsOverlap)
-import Hetoimasia.Terrain.Internal.Discovery.Work (Piece (..), WorkFetch (..), WorkKey (..), WorkProvider (..), WorkRecord, backingProvider, emptyBacking, workBytes, workKeyBytes)
+import Hetoimasia.Terrain.Internal.Discovery.Work (Piece (..), WorkFetch (..), WorkKey (..), WorkLookup (..), WorkProvider (..), WorkRecord, backingProvider, emptyBacking, workBytes, workKeyBytes)
 import Hetoimasia.Terrain.Internal.Source (Source)
 import Hetoimasia.Terrain.Geometry (FaceKind (..))
 import Hetoimasia.Terrain.Shape (Side (..))
@@ -341,7 +341,7 @@ data Stop
   | -- | A sequence or revision that would wrap.
     StopOverflow
   | -- | A private record of a preparation the provider has not supplied.
-    StopWork !WorkKey
+    StopWork !WorkLookup
 
 -- | A stop with what the attempt had cost when it happened: the records the
 -- provider had been asked for and the peak accounted scratch. Both are read from

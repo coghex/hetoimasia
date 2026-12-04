@@ -84,6 +84,8 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Tree
   , windowReadRecord
   , windowReadFloor
   , windowReadArea
+  , windowAreaProgress
+  , withAreaProgress
   , windowReadNext
   , windowReadBound
   , windowReadFactCount
@@ -380,6 +382,10 @@ packReads palette (ReadSet rs fl areas nexts bounds) =
     answer f = maybe SBS.empty (toShort . f)
     keyed key record = let k = encodeKey key in BS.concat [BS.pack [treeCode (treeOfKey key), fromIntegral (BS.length k)], k, encodeValue palette record]
 
+-- | The same reads, and how far a lookup of an area got.
+withAreaProgress ∷ TileCoord → ByteString → PackedReads → PackedReads
+withAreaProgress tile at (PackedReads rs fl os) = PackedReads rs fl (Map.insert (packAreaProgress tile) (toShort at) os)
+
 -- | Facts made from what a plan established and read: the reads are packed here, at creation.
 factsOf ∷ Fingerprint → [Fact] → ReadSet → Facts
 factsOf fp@(Fingerprint ident _ _ _) fs rs = Facts fp fs (packReads (siPalette ident) rs)
@@ -395,13 +401,14 @@ packedReadsBytes (PackedReads rs fl os) = sum [packedFactBytes k v | m ← [rs, 
 -- | How many of the packed reads the window does not carry yet, and their accounted bytes.
 packedReadsFresh ∷ PackedReads → Window → (Int, Int)
 packedReadsFresh (PackedReads rs fl os) w =
-  let new = [packedFactBytes k v | (m, held) ← [(rs, wReadRecords w), (fl, wReadFloors w), (os, wReadOrdered w)], (k, v) ← Map.toList m, not (Map.member k held)]
+  let new = [packedFactBytes k v | (m, held) ← [(rs, wReadRecords w), (fl, wReadFloors w), (os, wReadOrdered w)], (k, v) ← Map.toList m, Map.lookup k held /= Just v]
    in (length new, sum new)
 
--- | What the accounted fingerprint of a facts value is: the store identity, the version, five root checksums and up to
--- 'maxReaders' pinned versions of three roots each. MEASURED (the suite's @Memory@ regression): 7,285 bytes at the worst; held to 8,192.
+-- | What the state a plan's facts are proven against takes: the store identity, the version, a checksum for each committed root and each
+-- record root of a live build, and the same for every reader, each on a version of its own. MEASURED (the suite's @Memory@ regression):
+-- 8,533 bytes at the worst; held to 9,216.
 fingerprintBytes ∷ Int
-fingerprintBytes = 8192
+fingerprintBytes = 9216
 
 -- | The RAM a facts value holds (what the caller keeps between a 'Checkpoint' and 'windowCheckpoint'): the fingerprint, every proof
 -- fact and every packed read fact, counted from what is held. The ceiling on the reads a plan carries ('maxReadFactBytes') is
@@ -508,6 +515,10 @@ windowReadArea tile w = windowReadLookup (LookupArea tile) w $ \v → case unpac
   Just (KeyArea lower, RecArea upper node) → Just (Area lower upper node)
   _ → Nothing
 
+-- | How far a lookup of a tile's area got before its pages were dropped.
+windowAreaProgress ∷ TileCoord → Window → Maybe ByteString
+windowAreaProgress tile w = fromShort <$> Map.lookup (packAreaProgress tile) (wReadOrdered w)
+
 -- | The same for the record of the least key above one.
 windowReadNext ∷ Maybe RecordKey → Window → Maybe (Maybe (RecordKey, Record))
 windowReadNext after w = windowReadLookup (LookupNext after) w (unpackKeyed (windowPalette w))
@@ -552,6 +563,9 @@ packLookup = toShort . \case
   LookupBound kind axis up v → BS.cons 2 (BS.cons (fromIntegral (fromEnum up)) (encodeBound kind axis v))
   LookupRecord key → BS.cons 3 (encodeKey key)
   LookupFloor column v → BS.cons 4 (encodeKey (KeyRun column v))
+
+packAreaProgress ∷ TileCoord → ShortByteString
+packAreaProgress tile = toShort (BS.cons 5 (encodeKey (KeyArea tile)))
 
 -- | A key and its record from a packed answer: the code of the key's tree, its length, and the two.
 unpackKeyed ∷ Palette → ByteString → Maybe (RecordKey, Record)
@@ -673,10 +687,10 @@ data Stop
   | -- | Records of a tree contradict the history that holds them or one another (a record the header's history cannot hold, runs that overlap
     -- across a boundary between leaves): no one page is at fault, so none is named.
     Contradiction !TreeId
-  | -- | The overlay of new pages would hold more bytes than a plan may: the figure.
-    Over !Int
-  | -- | The memos a plan holds would pass what its RAM is charged for: the figure.
-    MemoOver !Int
+  | -- | The overlay of new pages would hold more bytes than a plan may: the figure, and how many it may hold.
+    Over !Int !Int
+  | -- | The memos a plan holds would pass what its RAM is charged for: the figure, and how much it may be.
+    MemoOver !Int !Int
   deriving stock (Eq, Show)
 
 -- | A reference to a node: a committed page (with the checksum its parent records for it, when
@@ -1035,7 +1049,7 @@ edgeChecked True tree leftmost ref@(DiskRef pg (Just crc)) lo hi lvl = do
           e' ← getEdit
           -- the memos a plan holds stay inside what its RAM is charged for: the ledger of what it holds, read here
           let held = editHeldMemoBytes e' + factBytesOf fact
-          if held > eMemoCap e' then stop (MemoOver held) else putEdit (recordFact fact e')
+          if held > eMemoCap e' then stop (MemoOver held (eMemoCap e')) else putEdit (recordFact fact e')
 edgeChecked _ tree leftmost ref lo hi lvl = () <$ extremeLeaf tree leftmost ref lo hi lvl
 
 -- | A memo the window carries, used again by an edit: the edit keeps the window's own value, not the copy a lookup built to ask for it, so
@@ -1050,7 +1064,7 @@ useMemoM fact = do
   e ← getEdit
   let e' = useMemo fact e
       held = editHeldMemoBytes e'
-  if held > eMemoCap e' then stop (MemoOver held) else putEdit e'
+  if held > eMemoCap e' then stop (MemoOver held (eMemoCap e')) else putEdit e'
 
 -- | The memo of a chain, its bounds COPIED out of the page buffers they are slices of and evaluated, so that a fact never keeps a 4 KiB page
 -- alive for the bytes of a key it is charged for.
@@ -1335,7 +1349,7 @@ setFresh i node e = do
   let size = packedBytes node
       total = eFreshBytes e - IntMap.findWithDefault 0 i (eSizes e) + size
   if total > eBudget e
-    then stop (Over total)
+    then stop (Over total (eBudget e))
     else do
       let hot = (i, node) : filter ((/= i) . fst) (eFreshHot e)
           (keep, spill) = splitAt hotNodes hot

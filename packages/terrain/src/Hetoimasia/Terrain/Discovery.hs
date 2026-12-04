@@ -377,6 +377,7 @@ module Hetoimasia.Terrain.Discovery
   , BoxKey (..)
   , recordBounds
   , WorkFetch (..)
+  , WorkLookup (..)
   , WorkProvider (..)
   , WorkWrite
   , Backing
@@ -455,6 +456,7 @@ import Hetoimasia.Terrain.Internal.Discovery.Work
   , Piece (..)
   , Tally (..)
   , WorkFetch (..)
+  , WorkLookup (..)
   , WorkKey (..)
   , WorkProvider (..)
   , WorkRecord (..)

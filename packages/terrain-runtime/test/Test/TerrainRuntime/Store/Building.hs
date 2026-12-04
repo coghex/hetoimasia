@@ -17,6 +17,7 @@ module Test.TerrainRuntime.Store.Building
   , slow
   , step
   , runOut
+  , exhaust
   , Place (..)
   , placeOf
   , finish
@@ -98,7 +99,7 @@ stepPlan ∷ Pace → Env → H → Either String (Maybe (H, Plan))
 stepPlan (Pace bounds halvings) env h = case planBuildStepWith bounds env (hStore h) start of
   BuildEnded → Right Nothing
   _ →
-    fillFrom h start (\w → case planBuildStepWith bounds env (hStore h) w of BuildBy planned → planned; BuildEnded → NoWork) >>= \case
+    fillFrom h start (\w → case planBuildStepWith bounds env (hStore h) w of BuildBy planned → planned; BuildExhausted _ planned → planned; BuildEnded → NoWork) >>= \case
       (Planned plan, _, _) → Just . (\h' → (h', plan)) <$> committed h plan
       (other, _, _) → Left ("a build step was not planned: " <> take 400 (show other))
   where
@@ -136,6 +137,15 @@ runOut pace env h = case stepPlan pace env h of
   Right (Just (h', _)) → runOut pace env h'
   Right Nothing → Left "the build ended with no refusal"
   Left why → Right (h, why)
+
+-- | Steps of the live build until the backing cannot hold the next: the build ended, and why.
+exhaust ∷ Pace → Env → H → Either String (H, CapacityWhy)
+exhaust pace@(Pace bounds _) env h = do
+  (planned, win, _) ← fillFrom h (storeWindow (hStore h)) (\w → case planBuildStepWith bounds env (hStore h) w of BuildBy p → p; BuildExhausted _ p → p; BuildEnded → NoWork)
+  case (planned, planBuildStepWith bounds env (hStore h) win) of
+    (Planned plan, BuildExhausted why _) → (\h' → (h', why)) <$> committed h plan
+    (Planned plan, _) → committed h plan >>= exhaust pace env
+    (other, _) → Left ("the build was not ended: " <> take 400 (show other))
 
 -- | Run the live build to its end, with every place the builder was discarded at.
 finish ∷ Pace → Env → H → Either String (H, [Place], [Plan])

@@ -146,7 +146,7 @@ import Hetoimasia.Terrain.Discovery (Authority (..), ClosureTaken, Header (..), 
 import Hetoimasia.Terrain.Residency (ArenaId, Revision (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format
 import Hetoimasia.Terrain.Runtime.Store.Internal.Page (maxPackedPayloadBytes, overlayNodeBytes)
-import Hetoimasia.Terrain.Runtime.Store.Internal.Tree (factBytes, memoBaseBytes, memoBoundBytes, memoListCellBytes)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Tree (factBytes, fingerprintBytes, memoBaseBytes, memoBoundBytes, memoListCellBytes)
 
 mib ∷ Word64
 mib = 1024 * 1024
@@ -432,8 +432,8 @@ upkeepPages = 1
 maxPendingEntries ∷ Int
 maxPendingEntries = pagePayloadBytes `div` (2 + 9 + 4)
 
--- | Maintenance folds changes into the boundary order while more than this many are held, so that the changes of one more explicit
--- edit fit: a write changes at most 14 boundaries, the upper end a run had and has and the six of each name it wrote and writes.
+-- | The most boundary changes held when an edit is admitted, so that its own fit: a write changes at most 14 boundaries, the upper end a
+-- run had and has and the six of each name it wrote and writes. While more are held, the owner runs maintenance before anything else.
 pendingSoftCap ∷ Int
 pendingSoftCap = maxPendingEntries - 14 * maxEditWrites
 
@@ -539,9 +539,9 @@ writtenPageBytes = 4288
 typedReadBytes ∷ Int
 typedReadBytes = 704
 
--- | The fixed RAM beside the typed reads, the window and the facts of a read phase: the control records and the scratch floor.
+-- | The fixed RAM beside the typed reads, the window and the facts of a read phase: the control records, the fingerprint and the scratch floor.
 readPhaseFixedBytes ∷ Int
-readPhaseFixedBytes = rootRecordBytes + activeRecordBytes + headerBytes + 4096
+readPhaseFixedBytes = rootRecordBytes + activeRecordBytes + headerBytes + fingerprintBytes + 4096
 
 -- | The writes #661's staging has accumulated while it reads: up to three record writes for each of the 64 updates of a batch (the
 -- 192-write premise of the worst charge), each at 'writeRetainedBytes', which counts three copies of the write and so is
@@ -746,6 +746,8 @@ data Roots = Roots
   , rFreePages ∷ !Word64
   , rLivePages ∷ !Word64
   , rRetiredPages ∷ !Word64
+  , rHeld ∷ !Int
+  -- ^ The boundary changes 'TreePending' holds.
   , rLoose ∷ [PageNo]
   , rRootCrcs ∷ [(TreeId, Word32)]
   -- ^ The checksum each tree's root page must carry, as published with the root: the anchor of the
@@ -813,6 +815,7 @@ emptyRoots arena =
     , rFreePages = 0
     , rLivePages = 0
     , rRetiredPages = 0
+    , rHeld = 0
     , rLoose = []
     , rRootCrcs = []
     }

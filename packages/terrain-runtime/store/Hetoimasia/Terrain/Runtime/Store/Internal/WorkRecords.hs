@@ -180,7 +180,17 @@ phase palette = Codec to from
       Counts after → tagged 14 (optional node) after
       Complete → BS.singleton 15
     tagged t c a = BS.cons t (put c a)
-    from bs =
+    from bs = filtered =<< parsed bs
+    -- a cursor outside its range is not one the code writes: the record is refused where it is read
+    filtered (p, rest) = if inRange p then Just (p, rest) else Nothing
+    inRange = \case
+      Seed index step _ → within 0 2 index && within 0 6 step
+      Walk _ _ face → within 0 5 face
+      Label _ _ _ step → within 0 6 step
+      SourceCheck _ _ member' _ → member' >= 0
+      _ → True
+    within lo hi n = n >= lo && n <= (hi ∷ Int)
+    parsed bs =
       get byte bs >>= \case
         (0, rest) → with rest (int &. int &. word) (\(index, (step, tailAt)) → Seed index step tailAt)
         (1, rest) → with rest (word &. word &. int) (\(headAt, (tailAt, face)) → Walk headAt tailAt face)
@@ -328,9 +338,9 @@ privatePageOf k
   where
     tag = BS.head k
 
--- | The value of a page's entry.
+-- | The value of a page's entry. Its length keeps a leaf of them no denser than a plan's charge for a page it holds parsed.
 privatePageMark ∷ ByteString
-privatePageMark = BS.singleton 0
+privatePageMark = BS.replicate 4 0
 
 -- | Whether an entry of 'TreeWork' has a key and a value its kind takes.
 validWorkEntry ∷ Palette → ByteString → ByteString → Bool

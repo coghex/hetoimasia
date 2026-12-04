@@ -364,8 +364,8 @@ specForged depth = describe "round 13: a progress field forged forward is refuse
 
 windowResult ∷ CapacityWhy → Bool
 windowResult c = case c of
-  WindowExceeded _ → True
-  WindowBytesExceeded _ → True
+  WindowExceeded _ _ → True
+  WindowBytesExceeded _ _ → True
   _ → False
 
 specAtOnce ∷ Depth → Spec
@@ -561,7 +561,7 @@ specFingerprint = describe "round 13: the facts a window carries are trusted onl
         w = windowCheckpoint (Facts fp [memo] noReadFacts) (storeWindow (hStore h0))
         at cap = fmap (const ()) (runM (useMemoM memo) (withMemoCap cap (newEdit 0 w)))
     windowMemoBytes w `shouldBe` factBytesOf memo
-    at (factBytesOf memo) `shouldBe` Left (MemoOver (factBytesOf memo + memoListCellBytes))
+    at (factBytesOf memo) `shouldBe` Left (MemoOver (factBytesOf memo + memoListCellBytes) (factBytesOf memo))
     at (factBytesOf memo + memoListCellBytes) `shouldBe` Right ()
 
   it "releases ALL the state of an abandoned batch at a reduction, and only the memos it did not use at any other checkpoint" $ do

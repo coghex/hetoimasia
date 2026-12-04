@@ -254,8 +254,8 @@ closureSpec = describe "a regional build over a store that holds a closure" $
             _ → NoWork
           finished store = case planBuildStep denv store (storeWindow store) of
             BuildEnded → pure store
-            BuildBy _ →
-              published io store (\w → case planBuildStep denv store w of BuildBy planned → planned; BuildEnded → NoWork)
+            _ →
+              published io store (\w → case planBuildStep denv store w of BuildBy planned → planned; BuildExhausted _ planned → planned; BuildEnded → NoWork)
                 >>= maybe (fail "a build step planned nothing") finished
       uncut ← foldM (\store plan → H.runTxn env backing store plan >>= H.finishPublish) (hStore h0) (reverse (Scenes.runPlans before))
       (pinned, held) ← either (fail . show) pure (startBuild uncut denv regions)

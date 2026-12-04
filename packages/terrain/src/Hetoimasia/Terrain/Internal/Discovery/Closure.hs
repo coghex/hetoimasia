@@ -105,7 +105,7 @@ data ClosureStep
 -- | The record a suspended step waits for.
 data ClosureMissing
   = MissingTerrain !Lookup
-  | MissingPrivate !WorkKey
+  | MissingPrivate !WorkLookup
   deriving stock (Eq, Show)
 
 -- | Why the private records hold no candidate for a header.
@@ -117,7 +117,7 @@ data ClosureUnfinished
   | -- | The outputs and gaining classes are not those the control record counts and digests.
     ClosureIncomplete
   | -- | A private record has not been supplied.
-    ClosureUnsupplied !WorkKey
+    ClosureUnsupplied !WorkLookup
   deriving stock (Eq, Show)
 
 -- | The control record of a finished preparation pinned to a header.

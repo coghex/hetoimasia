@@ -18,6 +18,7 @@ module Hetoimasia.Terrain.Internal.Discovery.Work
   , Piece (..)
   , Tally (..)
   , WorkFetch (..)
+  , WorkLookup (..)
   , WorkProvider (..)
   , WorkWrite
   , Backing
@@ -161,11 +162,15 @@ data ClosureProgress = ClosureProgress
   }
   deriving stock (Eq, Show)
 
+-- | A lookup of the private records: one record, or the record of the least key above a key.
+data WorkLookup = WorkAt !WorkKey | WorkAfter !WorkKey
+  deriving stock (Eq, Show)
+
 -- | The answer to a request for a private record.
 data WorkFetch a
   = WorkFound !a
   | WorkAbsent
-  | WorkUnavailable !WorkKey
+  | WorkUnavailable !WorkLookup
   deriving stock (Eq, Show)
 
 -- | Serves the private records by key: one record, and the record of the least key above a key.

@@ -78,6 +78,7 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Records
   , areaEntries
   , decodeAreaGroup
   , areaBlock
+  , finishedKey
   , areaClassAt
   , areaCellKeyBytes
   , decodeAreaCell
@@ -381,6 +382,10 @@ runSourceTag = 3
 areaTag ∷ Word8
 areaTag = 0x10
 
+-- | The key of the order's count of finished obligations, above every boundary and below every area.
+finishedKey ∷ ByteString
+finishedKey = BS.singleton 7
+
 -- | Whether a key of 'TreeOrder' is an area's (and not a boundary's).
 isAreaKey ∷ ByteString → Bool
 isAreaKey k = BS.length k == 25 && BS.index k 0 == areaTag
@@ -581,6 +586,7 @@ validateEntry palette tree total k v = case tree of
     | otherwise → maybe (Left MalformedValue) (const (Right ())) (decodeRetire total k v)
   TreePending → boundary (decodeBoundChange v)
   TreeOrder
+    | k == finishedKey → maybe (Left MalformedValue) (const (Right ())) (decodeBoundCount v)
     | Just _ ← decodeAreaGroup k → maybe (Left MalformedValue) (const (Right ())) (decodeBoundCount v)
     | BS.length k == areaCellKeyBytes → maybe (Left MalformedValue) (const (Right ())) (decodeAreaCell k v)
     | not (isAreaKey k) → boundary (decodeBoundCount v)

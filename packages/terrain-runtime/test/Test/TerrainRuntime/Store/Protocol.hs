@@ -726,7 +726,7 @@ readPhaseSpec = describe "the read phase: records are facts, a window never hold
               Refused (Capacity c) → pure (Just c)
               other → expectationFailure (take 200 (show other)) >> pure Nothing
     r ← loop (storeWindow (hStore h)) 0
-    r `shouldSatisfy` (\c → case c of Just (WindowExceeded _) → True; Just (WindowBytesExceeded _) → True; _ → False)
+    r `shouldSatisfy` (\c → case c of Just (WindowExceeded _ _) → True; Just (WindowBytesExceeded _ _) → True; _ → False)
   it "discovers through chains of 40 links at EXACTLY the promised bound of a unit, and drains to the same records as the standard bounds" $ do
     (h, env) ← must (chainedDiscovery 40 8192)
     let promise = discoveryPromise h
@@ -765,7 +765,7 @@ readPhaseSpec = describe "the read phase: records are facts, a window never hold
     -- the plan was made through windows that carried facts: its continuation charge holds them
     -- the continuation holds the facts as they are packed (their real lengths and the entry around them), never more than the worst per fact
     let cont = ramContinuation (mRam (plMeasure (runPlan pl)))
-    (cont >= cFacts (cOf pl) * readFactOverheadBytes, cont <= 1024 + maxWindowPages * 8 + cFacts (cOf pl) * recordFactBytes) `shouldBe` (True, True)
+    (cont >= cFacts (cOf pl) * readFactOverheadBytes, cont <= 1024 + fingerprintBytes + maxWindowPages * 8 + cFacts (cOf pl) * recordFactBytes) `shouldBe` (True, True)
     -- the supported minimum removal and the smallest unit of discovery, with the facts of their most reads, fit the RAM bound
     printLine ("READPHASE RAM honest: minimum removal " <> show minimumRemovalRam <> ", discovery unit " <> show minimumDiscoveryUnitRam <> ", limit " <> show txnRamLimit <> "; the worst components " <> show worstPlanCharge)
     (minimumRemovalRam <= txnRamLimit, minimumDiscoveryUnitRam <= txnRamLimit) `shouldBe` (True, True)

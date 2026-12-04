@@ -36,7 +36,7 @@
 --   'Planned' p      -> 'admit' p store, write 'planPages', report each outcome with
 --                       'dispatchWrite' and 'completeWrite', then 'publish' (or 'abortTransaction')
 --   'NoWork'         -> nothing to append
---   'Refused' ('Capacity' ('WindowExceeded' _ | 'WindowBytesExceeded' _ | 'ProbesExceeded' _))
+--   'Refused' ('Capacity' ('WindowExceeded' _ _ | 'WindowBytesExceeded' _ _ | 'ProbesExceeded' _))
 --                    -> the window outgrew its bounds while the plan read more than one unit of work
 --                       (the pages one maintenance transaction frees, the writes of one batch) needs:
 --                       build a fresh window for the same version, 'reduceWork' it from the old one

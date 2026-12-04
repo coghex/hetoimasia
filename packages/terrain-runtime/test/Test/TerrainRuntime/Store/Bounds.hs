@@ -91,7 +91,7 @@ findExact256 h keys = case [r | off ← [0, 7, 13, 29, 41, 53, 3, 19, 31, 47], R
     planPages off k = (\(p, _, _) → p) <$> fillWith h (\w → planDeltaPinned relaxed (hCfg h) (hIdent h) (storeRoots (hStore h)) (pinnedRoots (hStore h)) w Ordinary (deltaFor (hStore h) True False 1 (spread keys 60 off k)))
     pagesFor off k = case planPages off k of
       Right (Planned p) → Right (mPagesWritten (plMeasure p), Just p)
-      Right (Refused (Capacity (TxnPagesExceeded n))) → Right (n, Nothing)
+      Right (Refused (Capacity (TxnPagesExceeded n _))) → Right (n, Nothing)
       other → Left (show other)
     -- the page count never decreases as writes are added: bisect for the first k past 256
     bisect off lo hi
@@ -208,11 +208,11 @@ spec = describe "transaction bounds, exactly and one past, and work independent 
     case run fitN of
       Planned p → ramTotal (mRam (plMeasure p)) `shouldSatisfy` (<= txnRamLimit)
       other → expectationFailure (show other)
-    run (fitN + 1) `shouldBe` Refused (Capacity (WindowBytesExceeded ((fitting + 1) * windowPageBytes)))
+    run (fitN + 1) `shouldBe` Refused (Capacity (WindowBytesExceeded ((fitting + 1) * windowPageBytes) maxWindowBytes))
     case tight (windowOf 5) Ordinary d of
       Planned _ → pure ()
       other → expectationFailure (show other)
-    tight (windowOf 6) Ordinary d `shouldBe` Refused (Capacity (WindowExceeded 6))
+    tight (windowOf 6) Ordinary d `shouldBe` Refused (Capacity (WindowExceeded 6 5))
   it "holds a window of dense pages in memory close to what it accounts" $ do
     enabled ← getRTSStatsEnabled
     enabled `shouldBe` True
@@ -285,7 +285,7 @@ spec = describe "transaction bounds, exactly and one past, and work independent 
       other → expectationFailure ("192 no-op writes were not planned: " <> take 200 (show other))
     -- one more is outside the worst case: the typed, shrinkable refusal (it was handed to the admission unchecked)
     case plan (most + 1) of
-      Right (Refused why@(Capacity (TxnRamExceeded _))) → shrinkable why `shouldBe` True
+      Right (Refused why@(Capacity (TxnRamExceeded _ _))) → shrinkable why `shouldBe` True
       other → expectationFailure ("193 no-op writes were not refused as TxnRamExceeded: " <> take 200 (show other))
     -- a caller shrinks the candidate: both halves plan, and each is charged within the worst case
     forM_ [96, 97 ∷ Int] $ \n → case plan n of
@@ -489,7 +489,7 @@ spec = describe "transaction bounds, exactly and one past, and work independent 
     let d = deltaFor (hStore (newH smallSpec ident0)) True False 1 [(runKey 0 0 1, Just (runRec 3))]
         manyProbes = foldl (\x i → windowProbe total (PageNo i) (BS.replicate pageSize 0) x) (uncheckedWindow ident0 0) [1 .. fromIntegral (maxWindowProbes + 1)]
     windowProbeCount manyProbes `shouldBe` maxWindowProbes + 1
-    planDelta cfg ident0 roots manyProbes Ordinary d `shouldBe` Refused (Capacity (ProbesExceeded (maxWindowProbes + 1)))
+    planDelta cfg ident0 roots manyProbes Ordinary d `shouldBe` Refused (Capacity (ProbesExceeded (maxWindowProbes + 1) maxWindowProbes))
     -- exactly the bound is accepted
     let atBound = foldl (\x i → windowProbe total (PageNo i) (BS.replicate pageSize 0) x) (uncheckedWindow ident0 0) [1 .. fromIntegral maxWindowProbes]
     case planDelta cfg ident0 roots atBound Ordinary d of

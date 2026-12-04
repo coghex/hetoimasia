@@ -156,9 +156,9 @@ fillRetryCounting h f = go (storeWindow (hStore h)) (0 ∷ Int) 0
             else go (reduceWork w (storeWindow (hStore h))) (k + 1) (cps + c)
         other → Right (other, w, n, cps + c)
     windowBound c = case c of
-      WindowExceeded _ → True
-      WindowBytesExceeded _ → True
-      ProbesExceeded _ → True
+      WindowExceeded _ _ → True
+      WindowBytesExceeded _ _ → True
+      ProbesExceeded _ _ → True
       _ → False
 
 fillFrom ∷ H → Window → (Window → Planned) → Either String (Planned, Window, Int)
@@ -256,31 +256,17 @@ commitDelta h cls d = do
   p ← fillPlan h d cls
   (h', out) ← runPlanned h p
   case out of
-    -- the caller's protocol: the boundary changes held are folded first, and the same delta is planned again
-    Refusal' (Capacity (UpkeepExceeded _)) → do
-      folded ← foldHeld h
-      if storeHeader (hStore folded) == storeHeader (hStore h)
-        then Right (h', out)
-        else do
-          again ← fillPlan folded (rebase (hStore folded)) cls
-          runPlanned folded again
-    -- idle maintenance folds what is held past its cap before anything else is asked of it
     Committed _ → (\folded → (folded, out)) <$> foldHeld h'
     _ → Right (h', out)
-  where
-    rebase s = d {dlBase = hAuthority (storeHeader s), dlNext = (dlNext d) {hAuthority = moved (hAuthority (storeHeader s)) (hAuthority (dlNext d))}}
-    -- maintenance advanced the store revision alone
-    moved (Authority a c k (Revision st)) (Authority _ c' k' _) = Authority a (max c c') (max k k') (Revision (st + 1))
 
--- | Run the maintenance transactions the held boundary changes ask for.
+-- | The caller's protocol after a commit: maintenance until there is room for one more edit.
 foldHeld ∷ H → Either String H
-foldHeld h = do
-  (p, _, _) ← fillWith h (planMaintenance (hStore h))
-  case p of
-    Planned plan | plKind plan == KindReclaim, held plan → commitPlan h plan >>= foldHeld
-    _ → Right h
-  where
-    held plan = rOrder (plNext plan) /= rOrder (storeRoots (hStore h))
+foldHeld h
+  | not (upkeepOwed (hStore h)) = Right h
+  | otherwise =
+      fillWith h (planMaintenance (hStore h)) >>= \case
+        (Planned plan, _, _) → commitPlan h plan >>= foldHeld
+        (other, _, _) → Left ("no maintenance made room for an edit: " <> take 300 (show other))
 
 runPlanned ∷ H → Planned → Either String (H, Outcome)
 runPlanned h p = case p of

@@ -215,8 +215,8 @@ spec = describe "storage-aware edit-bank admission" $ do
   describe "classes of failure" $ do
     it "keeps temporary pressure, impossible requests, exhausted disk, integrity and replanning apart" $ do
       classifyPlan (Capacity (DiskFull 1 0 0)) `shouldBe` FailDisk
-      classifyPlan (Capacity (TxnPagesExceeded 300)) `shouldBe` FailTooLarge
-      classifyPlan (Capacity (WindowExceeded 600)) `shouldBe` FailTooLarge
+      classifyPlan (Capacity (TxnPagesExceeded 300 256)) `shouldBe` FailTooLarge
+      classifyPlan (Capacity (WindowExceeded 600 383)) `shouldBe` FailTooLarge
       classifyPlan (Integrity (BrokenInvariant TreeRuns)) `shouldBe` FailIntegrity
       classifyPlan (Integrity CorruptCounters) `shouldBe` FailIntegrity
       classifyPlan (Invalid ForeignArena) `shouldBe` FailInvalid
