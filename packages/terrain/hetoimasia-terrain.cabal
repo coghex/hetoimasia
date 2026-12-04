@@ -66,11 +66,15 @@ library
         Hetoimasia.Terrain.Internal.Connectivity.Prepare
         Hetoimasia.Terrain.Internal.Coordinate
         Hetoimasia.Terrain.Internal.Corner
+        Hetoimasia.Terrain.Internal.Discovery.Areas
+        Hetoimasia.Terrain.Internal.Discovery.Closure
         Hetoimasia.Terrain.Internal.Discovery.Core
+        Hetoimasia.Terrain.Internal.Discovery.Grid
         Hetoimasia.Terrain.Internal.Discovery.Limits
         Hetoimasia.Terrain.Internal.Discovery.Records
         Hetoimasia.Terrain.Internal.Discovery.Region
         Hetoimasia.Terrain.Internal.Discovery.Volume
+        Hetoimasia.Terrain.Internal.Discovery.Work
         Hetoimasia.Terrain.Internal.Interval
         Hetoimasia.Terrain.Internal.Packed
         Hetoimasia.Terrain.Internal.Polygon
@@ -107,6 +111,7 @@ test-suite terrain-tests
         Test.Terrain.Discovery
         Test.Terrain.DiscoveryHarness
         Test.Terrain.DiscoveryNarrowing
+        Test.Terrain.DiscoveryClosure
         Test.Terrain.DiscoveryReplacement
         Test.Terrain.DiscoveryRegion
         Test.Terrain.Fixtures

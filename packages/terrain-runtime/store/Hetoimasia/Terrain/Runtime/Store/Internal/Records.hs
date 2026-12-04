@@ -143,6 +143,8 @@ treeOfKey ∷ RecordKey → TreeId
 treeOfKey (KeyRun _ _) = TreeRuns
 treeOfKey (KeyLink _) = TreeLinks
 treeOfKey (KeyTodo _) = TreeTodo
+-- no tree holds an area: its key bytes are not a key of this one, so a write of it is refused
+treeOfKey (KeyArea _) = TreeTodo
 
 tileBytes ∷ TileCoord → ByteString
 tileBytes (TileCoord x y z) = BS.concat [biased (axisValue x), biased (axisValue y), biased (axisValue z)]
@@ -174,6 +176,8 @@ nodeBytes (SrcNode key) =
 nodeBytes (RunNode col lo) = BS.concat [BS.singleton 1, columnBytes col, biased lo, BS.replicate 27 0]
 nodeBytes (CellNode col lo) = BS.concat [BS.singleton 2, columnBytes col, biased lo, BS.replicate 27 0]
 nodeBytes (BornNode (Revision born) tile) = BS.concat [BS.singleton 3, be64 born, tileBytes tile, BS.replicate 19 0]
+-- no page holds a name a closure gave: no reader accepts this byte, so a write of one is refused
+nodeBytes RebuiltNode {} = BS.singleton unsupportedTag
 
 getNode ∷ ByteString → Maybe Node
 getNode bs = case BS.uncons bs of
@@ -201,6 +205,7 @@ encodeKey ∷ RecordKey → ByteString
 encodeKey (KeyRun col lo) = BS.append (columnBytes col) (biased lo)
 encodeKey (KeyLink node) = nodeBytes node
 encodeKey (KeyTodo n) = be64 n
+encodeKey (KeyArea tile) = tileBytes tile
 
 -- | The logical key a tree's key bytes name, if they are well formed.
 decodeKey ∷ TreeId → ByteString → Maybe RecordKey
@@ -223,6 +228,7 @@ encodeValue _ (RecMaskRun hi mask) = BS.append (BS.snoc (biased hi) runMaskTag) 
 encodeValue _ (RecRoot (Root size known)) = BS.concat [BS.singleton 0, be64 size, BS.singleton (if known then 1 else 0)]
 encodeValue _ (RecChild node) = BS.cons 1 (nodeBytes node)
 encodeValue _ (RecTodo (Todo tile done)) = BS.snoc (tileBytes tile) done
+encodeValue _ (RecArea _ _) = BS.singleton unsupportedTag
 encodeValue palette (RecRunWith hi (RunValue body origin)) = case bodyBytes of
   Just bytes → BS.concat [biased hi, bytes, maybe BS.empty nodeBytes origin]
   Nothing → BS.singleton unsupportedTag

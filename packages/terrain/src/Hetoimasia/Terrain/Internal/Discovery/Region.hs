@@ -47,6 +47,7 @@ module Hetoimasia.Terrain.Internal.Discovery.Region
   , KnowledgePlan
   , planRegionKnowledge
   , planRegionKnowledgeOf
+  , planRegionKnowledgeCells
   , planRegion
   , planTiles
   , planClasses
@@ -225,6 +226,21 @@ planRegionKnowledgeOf env region runs = KnowledgePlan region classOf (map plan r
                 Just k → any (\(mi, mj) → maybe False (\(i, j) → testBit (axesAt i j k) 2) ((,) <$> mi <*> mj)) boxes
                 Nothing → False
            in (if levelParam || inMask a b then PerLevel else Span) (fromInteger a) (fromInteger b)
+
+-- | The plan for a region of a history that holds a closure: every level of every column is
+-- evaluated, since the lattice alone no longer says where two cells' answers agree. 'Nothing' for a
+-- region outside the supported coordinates, which holds no tile: a region is wholly inside them or
+-- wholly outside. 'planRegionKnowledge' and 'planRegionKnowledgeOf' are for a history with none.
+planRegionKnowledgeCells ∷ RegionCoord → Maybe KnowledgePlan
+planRegionKnowledgeCells region
+  | all supported [(x0, side), (y0, side), (z0, levels)] =
+      Just (KnowledgePlan region [0 .. fromInteger (side * side) - 1] (map plan [(x0 + cx, y0 + cy) | cy ← [0 .. side - 1], cx ← [0 .. side - 1]]))
+  | otherwise = Nothing
+  where
+    (x0, y0, z0) = regionOrigin region
+    -- compared before anything is narrowed to a coordinate
+    supported (origin, extent) = origin >= axisMinValue && origin + extent - 1 <= axisMaxValue
+    plan column = ClassPlan column [PerLevel (fromInteger z0) (fromInteger (z0 + levels))]
 
 -- | The region the plan is for.
 planRegion ∷ KnowledgePlan → RegionCoord

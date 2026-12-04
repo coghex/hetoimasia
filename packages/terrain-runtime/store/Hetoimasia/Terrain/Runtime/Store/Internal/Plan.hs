@@ -787,7 +787,8 @@ planDeltaPinned bounds cfg ident roots pins win0 cls cand = settleAt bounds fp w
   let palette = siPalette ident
   if authArena base /= siArena ident then refuse (Invalid ForeignArena) else pure ()
   if base /= hAuthority hdr then refuse (Stale (StaleAuthority base (hAuthority hdr))) else pure ()
-  if any (not . storableDelta palette) (dlWrites cand) then refuse (Invalid UnsupportedRecordKind) else pure ()
+  -- no page holds a closure's records, nor a header that says its history holds one
+  if hRebuilt next || hConsumed next /= 0 || any (not . storableDelta palette) (dlWrites cand) then refuse (Invalid UnsupportedRecordKind) else pure ()
   if dlUpdates cand > maxBatchUpdates then refuse (Invalid (TooManyUpdates (dlUpdates cand))) else pure ()
   expected ← maybe (refuse (Invalid RevisionArithmetic)) pure (nextAuthority base (dlTerrain cand) (dlKnowledge cand))
   if hAuthority next /= expected then refuse (Invalid InconsistentRevisions) else pure ()
@@ -1420,7 +1421,10 @@ recordAllowed ∷ Header → RecordKey → Record → Bool
 recordAllowed hdr key record = keyOk && recordOk
   where
     nodeOk = \case
-      BornNode born _ → hReplaced hdr && born <= authContent (hAuthority hdr)
+      -- every void is opened by an edit, which advances the content revision first
+      BornNode born _ → hReplaced hdr && born > Revision 0 && born <= authContent (hAuthority hdr)
+      -- no page of this format holds what a closure makes
+      RebuiltNode {} → False
       _ → True
     keyOk = case key of
       KeyLink node → nodeOk node
@@ -1428,6 +1432,7 @@ recordAllowed hdr key record = keyOk && recordOk
     recordOk = case record of
       RecChild node → nodeOk node
       RecRunWith _ run → (hReplaced hdr || isJust (plainFloor run)) && maybe True nodeOk (rvOrigin run)
+      RecArea _ _ → False
       _ → True
 
 -- | The replacement run of a column with the greatest lower end at or below a level: its two ends and what it does to its
@@ -1593,6 +1598,12 @@ providerFor win hdr rootFor =
         Right (Just found) → Found found
         Right Nothing → Absent
         Left _ → Unavailable (KeyRun col z)
+    -- this format holds no area and no ordered enumeration: what it cannot supply is never absent
+    , fetchArea = Unavailable . KeyArea
+    , fetchNext = Unavailable . fromMaybe (KeyTodo 0)
+    , fetchBound = \_ _ _ _ → Unavailable (KeyTodo 0)
+    , providerRebuilt = hRebuilt hdr
+    , providerReplaced = hReplaced hdr
     }
 
 -- | The provider a plan's READ phase answers from: what the window carries as read facts first (the records the committed roots
@@ -1601,7 +1612,7 @@ providerFor win hdr rootFor =
 -- another state.
 providerFacts ∷ Window → Header → (TreeId → Maybe PageNo) → Provider
 providerFacts win hdr rootFor =
-  Provider
+  paged
     { fetchRecord = \key → case windowReadRecord key win of
         Just (Just r) → Found r
         Just Nothing → Absent

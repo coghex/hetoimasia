@@ -440,7 +440,7 @@ chainedDiscovery hops fillers = do
   let run0 = newRun smallSpec twoOpenings 64
   r1 ← foldM (\r (x, y, z) → removeCell r (tileAt x y z)) run0 openingA
   let env = runEnv r1
-      (_, ReadSet rs _) = stepDiscoveryTraced env (retainedHeader (runRef r1)) (retainedProvider (runRef r1)) (allowanceOf (envLimits env))
+      (_, ReadSet rs _ _ _ _) = stepDiscoveryTraced env (retainedHeader (runRef r1)) (retainedProvider (runRef r1)) (allowanceOf (envLimits env))
       -- the nodes it read as a root (a stored one, or the implicit one of a node with no record): each becomes the head of a chain
       -- ending in the root it had
       targets = [(node, root) | (KeyLink node, v) ← rs, Just root ← [case v of Just (RecRoot r) → Just r; Nothing → Just (Root 1 False); _ → Nothing]]
@@ -695,7 +695,7 @@ readPhaseSpec = describe "the read phase: records are facts, a window never hold
         hdr = retainedHeader (runRef r1)
         prov = retainedProvider (runRef r1)
         full = allowanceOf (envLimits env)
-        readsOf (_, ReadSet rs fl) = length rs + length fl
+        readsOf (_, ReadSet rs fl _ _ _) = length rs + length fl
         updatesOf (Right (Progress cand _), _) = reportWrites (candidateReport cand)
         updatesOf _ = -1
         stepWith a = stepDiscoveryTraced env hdr prov a

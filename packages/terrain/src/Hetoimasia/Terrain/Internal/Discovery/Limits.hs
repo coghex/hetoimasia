@@ -33,6 +33,8 @@ module Hetoimasia.Terrain.Internal.Discovery.Limits
     -- * Worst-case costs of one step
   , maxLinkChain
   , findReadsBound
+  , maxClosureChain
+  , controlRecordBytes
   , worstEdgeReads
   , worstEdgeWrites
   , worstEditReads
@@ -71,6 +73,22 @@ maxLinkChain = 64
 -- | The most records one root lookup reads: every child link and the root.
 findReadsBound ∷ Int
 findReadsBound = maxLinkChain + 1
+
+-- | The most hops a chain takes in a history that holds a closure. There a root also counts at
+-- least two to the power of the hops of every chain beneath it and no more members than its class
+-- has records, as union by size builds it, so a join keeps both and no chain can grow past this
+-- (it would take 2^63 records). It keeps one inspection that looks up two areas within 'worstEdgeReads': two floor lookups, two areas and two
+-- chains of this length and their roots.
+maxClosureChain ∷ Int
+maxClosureChain = 62
+
+-- | The accounted bytes of a closure's control record, which a step charges before it reads it: a
+-- bound over every phase and both entries a request can hold. Its key and container overhead
+-- (56), the authority (32), nine counters and digests (72), the flag (8), the largest phase
+-- cursor, a run being rebuilt under a source component's name (200), and two entries of a tile
+-- and two cells (112).
+controlRecordBytes ∷ Int
+controlRecordBytes = 480
 
 -- | The most records one edge inspection reads: the floor lookups of the removed
 -- cell's own run and of the neighbour's, and two root lookups for the union.
