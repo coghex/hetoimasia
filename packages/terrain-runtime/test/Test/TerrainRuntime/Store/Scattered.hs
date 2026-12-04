@@ -219,7 +219,7 @@ specBoundary depth = describe "the round-11 boundary at the real reserve: 64 dis
     -- the supply fixed at 68, as it was: a shrinkable capacity result that names the need (the old plan failed to number)
     p ← must (plan (standardBounds {bdReserve = 68, bdReserveMax = 68}) ws64)
     case p of
-      Refused (Capacity (BookkeepingExceeded n)) → (n > 68) `shouldBe` True
+      Refused (Capacity (BookkeepingExceeded n _)) → (n > 68) `shouldBe` True
       other → expectationFailure ("a need past the reserve was not the shrinkable bookkeeping result: " <> take 200 (show other))
   it "commits 64 dispersed updates at the real reserve by taking the larger supply, and every record reads as expected" $ do
     p ← must (plan standardBounds ws64)

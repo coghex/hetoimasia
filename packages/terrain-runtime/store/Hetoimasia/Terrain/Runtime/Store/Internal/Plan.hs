@@ -132,6 +132,7 @@ import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import Data.Word (Word16, Word64)
 import Hetoimasia.Terrain.Cell (Column)
+import Hetoimasia.Terrain.Changes (CellReplacement)
 import Hetoimasia.Terrain.Connectivity (Axis)
 import Hetoimasia.Terrain.Coordinate (TileCoord (..), axisValue)
 import qualified Hetoimasia.Terrain.Discovery as Discovery (entryBytes)
@@ -175,6 +176,7 @@ import Hetoimasia.Terrain.Palette (Palette)
 import Hetoimasia.Terrain.Residency (Revision (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format
 import Hetoimasia.Terrain.Runtime.Store.Internal.Page
+import Hetoimasia.Terrain.Runtime.Store.Internal.Ranges (Field (..), within)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Records
 import Hetoimasia.Terrain.Runtime.Store.Internal.State
 import Hetoimasia.Terrain.Runtime.Store.Internal.Tree
@@ -343,23 +345,24 @@ data CapacityWhy
   | -- | The pages a plan would make, and how many it may hold.
     OverlayExceeded !Int !Int
   | TreeTooTall !TreeId
-  | ListTooLarge !Int
+  | -- | The pages a transaction would retire, and how many its list may hold.
+    ListTooLarge !Int !Int
   | -- | The page probes a window would hold, and how many it may.
     ProbesExceeded !Int !Int
   | -- | Too much retirement is outstanding to prove a supply against it, or to add to:
     -- the entries and the retired pages they hold. A reader's pin holds them; a release
     -- and a maintenance transaction lower them.
     RetirementBacklog !Int !Int
-  | -- | The allocator and retirement trees would need more pages than a plan may take for them: the
-    -- figure. Every replaced record page is indexed in the retirement tree, so a batch that replaces
+  | -- | The allocator and retirement trees would need more pages than a plan may take for them: how
+    -- many, and how many it may. Every replaced record page is indexed in the retirement tree, so a batch that replaces
     -- many dispersed pages needs more; a smaller batch replaces fewer ('shrinkable').
-    BookkeepingExceeded !Int
-  | -- | The loose list would outgrow its cap ('looseCap'): the length it would have. A smaller unit of work
+    BookkeepingExceeded !Int !Int
+  | -- | The loose list would outgrow its cap ('looseCap'): the length it would have, and the cap. A smaller unit of work
     -- replaces fewer bookkeeping pages, and a maintenance transaction hands a few loose pages on to the allocator tree.
-    LooseExceeded !Int
-  | -- | The boundary changes no maintenance transaction has folded would outgrow their leaf: the number they would be. A smaller unit of
+    LooseExceeded !Int !Int
+  | -- | The boundary changes no maintenance transaction has folded would outgrow their leaf: the number they would be, and the number it holds. A smaller unit of
     -- work makes fewer, and a maintenance transaction folds some into the boundary order.
-    UpkeepExceeded !Int
+    UpkeepExceeded !Int !Int
   | -- | A closure cannot begin yet: the boundary changes held leave no room for the edit that may end it, or the last build's records are not
     -- all given back. A maintenance transaction makes room.
     MaintenanceDue
@@ -375,14 +378,14 @@ shrinkable ∷ PlanRefusal → Bool
 shrinkable (Capacity c) = case c of
   TxnPagesExceeded _ _ → True
   TxnRamExceeded _ _ → True
-  ListTooLarge _ → True
+  ListTooLarge _ _ → True
   OverlayExceeded _ _ → True
   WindowExceeded _ _ → True
   WindowBytesExceeded _ _ → True
   ProbesExceeded _ _ → True
-  BookkeepingExceeded _ → True
-  LooseExceeded _ → True
-  UpkeepExceeded _ → True
+  BookkeepingExceeded _ _ → True
+  LooseExceeded _ _ → True
+  UpkeepExceeded _ _ → True
   _ → False
 shrinkable _ = False
 
@@ -452,7 +455,7 @@ standardBounds = Bounds maxTxnPages txnRamLimit maxWindowPages maxWindowBytes bo
 
 -- | A page the plan needs, and the facts it had established when it needed it (an edit's memos and proofs: what a checkpoint carries
 -- when the window cannot take the page).
-data Out = OutNeed !PageNo ![Fact] | OutProbes ![PageNo] | OutRefuse !PlanRefusal | OutMoreBookkeeping !Int | OutCheckpoint !Facts
+data Out = OutNeed !PageNo ![Fact] | OutProbes ![PageNo] | OutRefuse !PlanRefusal | OutMoreBookkeeping !Int !Int | OutCheckpoint !Facts
 
 type P a = Either Out a
 
@@ -480,7 +483,7 @@ settle (Right Nothing) = NoWork
 settle (Left (OutNeed p _)) = Pending p
 settle (Left (OutProbes ps)) = PendingProbes ps
 settle (Left (OutRefuse r)) = Refused r
-settle (Left (OutMoreBookkeeping n)) = Refused (Capacity (BookkeepingExceeded n))
+settle (Left (OutMoreBookkeeping n most)) = Refused (Capacity (BookkeepingExceeded n most))
 settle (Left (OutCheckpoint f)) = Checkpoint f
 
 -- | 'settle' of a plan that can checkpoint where it stops for a page: when the window cannot take the page, what the plan established (a
@@ -682,13 +685,24 @@ unreachable bounds fp cfg roots pins why mk indexes win pages edit0 =
 
 -- | The indexes that own pages by number, as units of a page's proof: the retirement tree's and the marks a build keeps of the given kinds.
 indexed ∷ Roots → (Word64 → IntegrityWhy) → IntegrityWhy → [PrivatePage] → PageNo → [(Owner, Edit → P Edit)]
-indexed roots retired marked kinds pg =
-  (ByRetired, absent TreeRetire (rRetire roots) (retiredKey pg) (\v → retired (getBe64 v 0)))
-    : [(case kind of PageMade → ByMade; PageReplaced → ByReplaced, absent TreeWork (rWork roots) (privatePageKey kind pg) (const marked)) | isJust (rWork roots), kind ← kinds]
-  where
-    absent tree root key why edit = do
-      (held, edit') ← phase edit (lookupKey tree (fmap Disk root) key)
-      maybe (Right edit') (refuse . Integrity . why) held
+indexed roots retired why kinds pg = (ByRetired, notHeld TreeRetire (rRetire roots) (retiredKey pg) (\v → retired (getBe64 v 0))) : marked roots why kinds pg
+
+-- | The marks of the given kinds, as units of a page's proof.
+marked ∷ Roots → IntegrityWhy → [PrivatePage] → PageNo → [(Owner, Edit → P Edit)]
+marked roots why kinds pg = [(case kind of PageMade → ByMade; PageReplaced → ByReplaced, notHeld TreeWork (rWork roots) (privatePageKey kind pg) (const why)) | isJust (rWork roots), kind ← kinds]
+
+notHeld ∷ TreeId → Maybe PageNo → ByteString → (ByteString → IntegrityWhy) → Edit → P Edit
+notHeld tree root key why edit = do
+  (held, edit') ← phase edit (lookupKey tree (fmap Disk root) key)
+  maybe (Right edit') (refuse . Integrity . why) held
+
+-- | The marks that own their pages: the others are of pages the committed records answer for, until maintenance deletes them.
+owningMarks ∷ Roots → [PrivatePage]
+owningMarks roots = case rPrivate roots of
+  NoBuild → []
+  Building {} → [minBound .. maxBound]
+  Discarded → [PageMade]
+  Switched _ → [PageReplaced]
 
 -- | The refusal of a read whose page the window cannot take: what it would hold, and what it may.
 windowShort ∷ Bounds → Window → CapacityWhy
@@ -738,7 +752,7 @@ provenFree ∷ Bounds → Fingerprint → StoreConfig → Roots → [Pins] → W
 provenFree bounds fp cfg roots pins win = unreachable bounds fp cfg roots pins SuppliedPageLive FactUnreachable indexes win
   where
     -- a page a build answers for is the build's until it is given back
-    indexes pg = indexed roots (SuppliedPageRetired pg) (SuppliedPageLive pg) [minBound .. maxBound] pg <> [(ByExtent, looseNotFree pg) | pg `elem` rLoose roots]
+    indexes pg = indexed roots (SuppliedPageRetired pg) (SuppliedPageLive pg) (owningMarks roots) pg <> [(ByExtent, looseNotFree pg) | pg `elem` rLoose roots]
     looseNotFree pg@(PageNo n) edit = do
       (mext, edit') ← phase edit (floorKey TreeFree (fmap Disk (rFree roots)) (be64 n) >>= neighbour)
       case mext of
@@ -811,18 +825,19 @@ data Preparation = Preparation
   , prepReleased ∷ [PageNo]
   }
 
-data CandidateStep = CandidateKept | CandidateTakes [(RecordKey, Maybe Record)] | CandidateFolds !Int
+-- | What a step does to the candidate. The first begins it for a request.
+data CandidateStep = CandidateBegins [CellReplacement] | CandidateKept | CandidateTakes [(RecordKey, Maybe Record)] | CandidateFolds !Int
 
 -- | The roots a build adds to those a page must not be reachable from.
 privatePins ∷ Roots → [Pins]
 privatePins roots = case rPrivate roots of
-  Building next _ → [next]
+  Building _ next _ → [next]
   _ → []
 
 -- | The roots after a publication that changes what a build is pinned to: the build ends.
 endBuild ∷ Roots → Roots
 endBuild roots = case rPrivate roots of
-  Building _ _ → roots {rPrivate = Discarded}
+  Building {} → roots {rPrivate = Discarded}
   _ → roots
 
 planRecords ∷ Bounds → StoreConfig → StoreIdentity → Roots → [Pins] → Staging → Window → TxClass → Delta → Planned
@@ -854,10 +869,11 @@ planRecords bounds cfg ident roots pins staging win0 cls cand = settleAt bounds 
   (rootsRec, editR, (finished, grown)) ← case staging of
     ApplyWrites → case applyWrites palette (hRebuilt hdr) edit0 roots0 writes of
       -- an admitted edit has room, unless the leaf holds what no edit left there
-      Left (OutRefuse (Capacity (UpkeepExceeded _))) | rHeld roots <= pendingSoftCap → refuse (Integrity (RecordsContradict TreePending))
+      Left (OutRefuse (Capacity (UpkeepExceeded _ _))) | rHeld roots <= pendingSoftCap → refuse (Integrity (RecordsContradict TreePending))
       applied → applied
     FoldPending n → unfinished <$> foldPending n edit0 roots0
     Prepare p → case prepCandidate p of
+      CandidateBegins _ → Right (roots0, edit0, (0, 0))
       CandidateKept → Right (roots0, edit0, (0, 0))
       CandidateTakes ws → canonicalWrites palette ws >>= applyWrites palette True edit0 roots0
       CandidateFolds n → unfinished <$> foldPending n edit0 roots0
@@ -875,7 +891,7 @@ planRecords bounds cfg ident roots pins staging win0 cls cand = settleAt bounds 
       replacedRec = if isJust preparation then [] else replacedAll
       listN = length replacedRec
       needRetire = listN > 0
-  if listN > maxListPages then refuse (Capacity (ListTooLarge listN)) else pure ()
+  if listN > maxListPages then refuse (Capacity (ListTooLarge listN maxListPages)) else pure ()
   -- the backlog of retired pages is bounded: an ordinary plan that would add past it waits
   -- for a reader to release and for maintenance to reclaim
   if (cls == Ordinary || changesOrder) && toInteger (rRetiredPages roots) + toInteger listN > toInteger maxRetiredPages
@@ -930,7 +946,7 @@ planRecords bounds cfg ident roots pins staging win0 cls cand = settleAt bounds 
             -- the pages the allocator and retirement edit really needs, counted before any is numbered: more
             -- than the supply asks for a larger one (below), never a failed numbering
             let bkNeed = freshCount bkEdit2 [retireRoot1, freeRoot1, workRoot1]
-            if bkNeed > length afterList then Left (OutMoreBookkeeping bkNeed) else pure ()
+            if bkNeed > length afterList then Left (OutMoreBookkeeping bkNeed (length afterList)) else pure ()
             (pagesBk, bkNos, slack) ← assign ident bkEdit2 [retireRoot1, freeRoot1, workRoot1] afterList
             let bkUsed = length pagesBk
             listPages ← traverse (\lp → encodeOut ident (Page TreeRetire 0 lp (List version' replacedRec))) (maybe [] pure listPage)
@@ -963,7 +979,7 @@ planRecords bounds cfg ident roots pins staging win0 cls cand = settleAt bounds 
                 free'' = toInteger (rFreePages roots) - toInteger freeTaken
                 loose' = drop (tkLoose tk) (rLoose roots) ++ slack ++ replBk ++ given
             if live' < 0 || free'' < 0 then refuse (Integrity CorruptCounters) else pure ()
-            if length loose' > looseCap then refuse (Capacity (LooseExceeded (length loose'))) else pure ()
+            if length loose' > looseCap then refuse (Capacity (LooseExceeded (length loose') looseCap)) else pure ()
             let next' =
                   sealRoots roots encoded $ (case preparation of Nothing → endBuild (withRecordRoots recRoots roots); Just p → prepared p finished' grown work' recRoots encoded)
                     { rVersion = version'
@@ -1011,12 +1027,12 @@ planRecords bounds cfg ident roots pins staging win0 cls cand = settleAt bounds 
           -- capacity result: a legitimate batch is never reported as corruption
           retry ∷ Int → Int → P (Maybe Plan)
           retry fuel rsv = case attempt rsv of
-            Left (OutMoreBookkeeping need)
-              | need > bdReserveMax bounds → refuse (Capacity (BookkeepingExceeded need))
+            Left (OutMoreBookkeeping need had)
+              | need > bdReserveMax bounds → refuse (Capacity (BookkeepingExceeded need (bdReserveMax bounds)))
               -- the pages a plan writes are bounded for a transaction: a plan that needs more is too big
               | d + (if needRetire then 1 else 0) + need > bdPages bounds → refuse (Capacity (TxnPagesExceeded (d + (if needRetire then 1 else 0) + need) (bdPages bounds)))
               | fuel > 0 → retry (fuel - 1) (min (bdReserveMax bounds) (need + bookkeepingSlack))
-              | otherwise → refuse (Capacity (BookkeepingExceeded need))
+              | otherwise → refuse (Capacity (BookkeepingExceeded need had))
             r → r
        in retry (3 ∷ Int) (bdReserve bounds)
   where
@@ -1027,7 +1043,7 @@ planRecords bounds cfg ident roots pins staging win0 cls cand = settleAt bounds 
     preparation = case staging of Prepare p → Just p; _ → Nothing
     changesOrder = case staging of FoldPending _ → True; _ → False
     candidate = case (preparation, rPrivate roots) of
-      (Just _, Building next _) → Just next
+      (Just _, Building _ next _) → Just next
       _ → Nothing
     ownedBy (own, edit) pg = do
       (mark, edit') ← phase edit (lookupKey TreeWork (fmap Disk (rWork roots)) (privatePageKey PageMade pg))
@@ -1046,8 +1062,8 @@ planRecords bounds cfg ident roots pins staging win0 cls cand = settleAt bounds 
     prepared p finished' grown work' recRoots encoded = roots
       { rPrivate = case (work', rPrivate roots) of
           (Nothing, _) → NoBuild
-          (_, NoBuild) → Building (pinsFrom roots) Nothing
-          (_, Building next taken) → Building (pinsWith (refOf encoded) recRoots next) {pinFinished = finished'} (maybe taken (Just . counting) (prepTaken p))
+          (_, NoBuild) → Building (case prepCandidate p of CandidateBegins request → request; _ → []) (pinsFrom roots) Nothing
+          (_, Building request next taken) → Building request (pinsWith (refOf encoded) recRoots next) {pinFinished = finished'} (maybe taken (Just . counting) (prepTaken p))
           (_, ended) → ended
       }
       where
@@ -1308,7 +1324,7 @@ countAfter held change = do
   case toInteger count + change of
     0 → Right Nothing
     now
-      | now < 0 || now > toInteger maxBoundCount → contradiction
+      | not (within BoundaryCount now) → contradiction
       | otherwise → Right (Just (encodeBoundCount (fromInteger now)))
   where
     contradiction = refuse (Integrity (RecordsContradict TreeOrder))
@@ -1326,7 +1342,7 @@ holdChanges batch changes roots edit0 = do
       room = sum (map changeRoom (Map.elems after))
   if room <= maxPendingEntries
     then keepChanges (Map.toAscList after) roots edit
-    else if batch then foldM foldChange (roots, edit) (Map.toAscList after) >>= uncurry (keepChanges []) else refuse (Capacity (UpkeepExceeded room))
+    else if batch then foldM foldChange (roots, edit) (Map.toAscList after) >>= uncurry (keepChanges []) else refuse (Capacity (UpkeepExceeded room maxPendingEntries))
 
 -- | Fold the first changes held into the boundary order.
 foldPending ∷ Int → Edit → RecordRoots → P (RecordRoots, Edit)
@@ -1378,7 +1394,7 @@ planMaintenancePinned bounds cfg ident roots pins win0
   where
     reclaim = planReclaimPinned bounds cfg ident roots pins win0
     -- a fold would change what the build is pinned to; one begins only with room in the changes held for any edit that ends it
-    building = case rPrivate roots of Building _ _ → True; _ → False
+    building = case rPrivate roots of Building {} → True; _ → False
     -- the pages an ended build gives back; those a switch replaced wait for every reader that may reach them
     ended = case rPrivate roots of
       Discarded → Just PageMade
@@ -1468,7 +1484,7 @@ reclaimWith bounds cfg ident roots pins oldest win0 = case reclaimM of
   Left (OutNeed p fs) → needed bounds fp win p fs
   Left (OutProbes ps) → PendingProbes ps
   Left (OutRefuse r) → Refused r
-  Left (OutMoreBookkeeping n) → Refused (Capacity (BookkeepingExceeded n))
+  Left (OutMoreBookkeeping n most) → Refused (Capacity (BookkeepingExceeded n most))
   Left (OutCheckpoint f) → Checkpoint f
   Right r → r
   where
@@ -1493,6 +1509,7 @@ reclaimWith bounds cfg ident roots pins oldest win0 = case reclaimM of
         Just (k, _) | not (isRetireEntryKey k) → pure NoWork
         Just (k, v) → do
           (e, ret) ← maybe (refuse (Integrity MalformedRetirement)) pure (decodeRetire total k v)
+          if e > rVersion roots then refuse (Integrity MalformedRetirement) else pure ()
           case oldest of
             Just o | o < e → pure (BlockedByReader e o)
             _ → do
@@ -1526,7 +1543,7 @@ reclaimWith bounds cfg ident roots pins oldest win0 = case reclaimM of
             _ → refuse (Integrity (RetiredPageLive pg))
         )
         unproven
-      unreachable bounds fp cfg roots pins RetiredPageLive FactRetirable (const []) win pages edit0
+      unreachable bounds fp cfg roots pins RetiredPageLive FactRetirable (\pg → marked roots (RetiredPageLive pg) (owningMarks roots) pg) win pages edit0
     attempt _ _ _ _ _ _ [] = refuse (Integrity MalformedRetirement)
     attempt e ret prefix remaining version' edit (c : cs) = case tryChunk (Just (e, ret, prefix, remaining)) version' edit c of
       Right plan → Right (Planned plan)
@@ -1622,7 +1639,7 @@ reclaimWith bounds cfg ident roots pins oldest win0 = case reclaimM of
       -- counted before any page is numbered: more than the supply holds is a shrinkable capacity result
       -- (a smaller chunk frees fewer pages), never a failed numbering
       let bkNeed = freshCount bkEdit3 [retireRoot1, freeRoot2]
-      if bkNeed > length (tkPages tk) then refuse (Capacity (BookkeepingExceeded bkNeed)) else pure ()
+      if bkNeed > length (tkPages tk) then refuse (Capacity (BookkeepingExceeded bkNeed (length (tkPages tk)))) else pure ()
       (encoded, bkNos, slack) ← assign ident bkEdit3 [retireRoot1, freeRoot2] (tkPages tk)
       let bkUsed = length encoded
       if bkUsed > bdPages bounds then refuse (Capacity (TxnPagesExceeded bkUsed (bdPages bounds))) else pure ()
@@ -1639,7 +1656,7 @@ reclaimWith bounds cfg ident roots pins oldest win0 = case reclaimM of
           free'' = toInteger (rFreePages roots) - toInteger freeTaken + toInteger c + toInteger (length spill)
           loose' = drop (tkLoose tk) looseKept ++ slack ++ replBk
       if live' < 0 || retired' < 0 || free'' < 0 then refuse (Integrity CorruptCounters) else pure ()
-      if length loose' > looseCap then refuse (Capacity (LooseExceeded (length loose'))) else pure ()
+      if length loose' > looseCap then refuse (Capacity (LooseExceeded (length loose') looseCap)) else pure ()
       let hdr = rHeader roots
           base = hAuthority hdr
       expected ← maybe (refuse (Invalid RevisionArithmetic)) pure (nextAuthority base False False)
@@ -1998,10 +2015,10 @@ boundAt win rootFor kind axis up = go
         [] → Right Nothing
         cs → do
           let c = if up then minimum cs else maximum cs
-          case compare (sum [n | (c', n) ← found, c' == c]) 0 of
-            GT → Right (Just c)
-            LT → Left (Contradiction TreeOrder)
-            EQ → go (if up then c + 1 else c - 1)
+          case sum [n | (c', n) ← found, c' == c] of
+            0 → go (if up then c + 1 else c - 1)
+            n | within BoundaryCount n → Right (Just c)
+              | otherwise → Left (Contradiction TreeOrder)
     nearest tree decode v = do
       let root = fmap Disk (rootFor tree)
           key = encodeBound kind axis v

@@ -74,6 +74,7 @@ import Hetoimasia.Terrain.Palette (Palette)
 import Hetoimasia.Terrain.Residency (ArenaId (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Crc32c (crc32c)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format
+import Hetoimasia.Terrain.Runtime.Store.Internal.Ranges (Field (..), changeRoom, maxPendingEntries, within)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Records
 import Hetoimasia.Terrain.Runtime.Store.Internal.WorkRecords (decodeWorkKey, privatePageOf, validWorkEntry)
 
@@ -163,7 +164,7 @@ countOf (List _ ps) = length ps
 encodePage ∷ StoreIdentity → Page → Either PageError ByteString
 encodePage ident (Page tree level (PageNo no) body)
   | bodyBytes body > pagePayloadBytes = Left (EntryTooLarge (bodyBytes body))
-  | countOf body < 1 || countOf body > 65535 = Left (BadCount (countOf body))
+  | not (within EntryCount (countOf body)) = Left (BadCount (countOf body))
   | otherwise = do
       payload ← payloadOf body
       let used = pageHeaderBytes + BS.length payload
@@ -188,11 +189,11 @@ encodePage ident (Page tree level (PageNo no) body)
     payloadOf (Inner es) = BS.concat <$> traverse innerEntry es
     payloadOf (List v ps) = Right (BS.concat (le64 v : [le64 p | PageNo p ← ps]))
     leafEntry (k, v)
-      | BS.length k < minKeyBytes || BS.length k > maxKeyBytes = Left (KeyLength (BS.length k))
-      | BS.length v > maxValueBytes || 2 + BS.length k + BS.length v < minEntryBytes = Left (ValueLength (BS.length v))
+      | not (within KeyBytes (BS.length k)) = Left (KeyLength (BS.length k))
+      | not (within ValueBytes (BS.length v)) || 2 + BS.length k + BS.length v < minEntryBytes = Left (ValueLength (BS.length v))
       | otherwise = Right (BS.concat [BS.pack [fromIntegral (BS.length k), fromIntegral (BS.length v)], k, v])
     innerEntry (k, Child (PageNo c) crc)
-      | BS.length k < minKeyBytes || BS.length k > maxKeyBytes = Left (KeyLength (BS.length k))
+      | not (within KeyBytes (BS.length k)) = Left (KeyLength (BS.length k))
       | otherwise = Right (BS.concat [BS.singleton (fromIntegral (BS.length k)), k, le64 c, le32 crc])
 
 -- | Decode and fully validate one page. The arguments are the identity the page
@@ -217,8 +218,8 @@ decodePage ident total expected bs
       let level = fromIntegral (BS.index bs 32) ∷ Int
           count = fromIntegral (getLe16 bs 34) ∷ Int
           used = fromIntegral (getLe16 bs 36) ∷ Int
-      if used < pageHeaderBytes || used > pageChecksumOffset then Left (BadUsedBytes used) else Right ()
-      if count < 1 then Left (BadCount count) else Right ()
+      if not (within UsedBytes used) then Left (BadUsedBytes used) else Right ()
+      if not (within EntryCount count) then Left (BadCount count) else Right ()
       if BS.any (/= 0) (BS.take (pageChecksumOffset - used) (BS.drop used bs)) then Left NonZeroPadding else Right ()
       let payload = BS.take (used - pageHeaderBytes) (BS.drop pageHeaderBytes bs)
       body ← case kind of
@@ -226,7 +227,8 @@ decodePage ident total expected bs
           if level /= 0 then Left (BadLevel level) else Right ()
           Leaf <$> leafEntries count payload
         2 → do
-          if level < 1 || level > maxLevel then Left (BadLevel level) else Right ()
+          -- the changes held are one leaf
+          if not (within InnerLevel level) || tree == TreePending then Left (BadLevel level) else Right ()
           Inner <$> innerEntries no count payload
         _ → do
           if level /= 0 || tree /= TreeRetire then Left (BadLevel level) else Right ()
@@ -247,8 +249,8 @@ decodePage ident total expected bs
           | otherwise = Left (BadLength (BS.length rest))
         go k rest acc = case BS.unpack (BS.take 2 rest) of
           [kl, vl]
-            | fromIntegral kl < minKeyBytes || fromIntegral kl > maxKeyBytes → Left (KeyLength (fromIntegral kl))
-            | fromIntegral vl > maxValueBytes || 2 + fromIntegral kl + fromIntegral vl < minEntryBytes → Left (ValueLength (fromIntegral vl))
+            | not (within KeyBytes kl) → Left (KeyLength (fromIntegral kl))
+            | not (within ValueBytes vl) || 2 + fromIntegral kl + fromIntegral vl < minEntryBytes → Left (ValueLength (fromIntegral vl))
             | BS.length rest < 2 + fromIntegral kl + fromIntegral vl → Left (BadLength (BS.length rest))
             | otherwise →
                 let body = BS.drop 2 rest
@@ -263,7 +265,7 @@ decodePage ident total expected bs
           | otherwise = Left (BadLength (BS.length rest))
         go k rest acc = case BS.uncons rest of
           Just (kl, body)
-            | fromIntegral kl < minKeyBytes || fromIntegral kl > maxKeyBytes → Left (KeyLength (fromIntegral kl))
+            | not (within KeyBytes kl) → Left (KeyLength (fromIntegral kl))
             | BS.length body < fromIntegral kl + innerEntryTail → Left (BadLength (BS.length rest))
             | otherwise →
                 let key = BS.take (fromIntegral kl) body
@@ -275,7 +277,7 @@ decodePage ident total expected bs
           Nothing → Left (BadLength 0)
     listEntries self n payload
       | BS.length payload /= 8 + 8 * n = Left (BadLength (BS.length payload))
-      | getLe64 payload 0 < 1 = Left MalformedValue
+      | not (within Version (getLe64 payload 0)) = Left MalformedValue
       | otherwise =
           let ps = [PageNo (getLe64 payload (8 + 8 * i)) | i ← [0 .. n - 1]]
            in case filter (not . refOk self) ps of
@@ -373,11 +375,12 @@ validateBody palette tree total (Page _ _ _ body) = case body of
   where
     entry k v
       | tree /= TreeWork = validateEntry palette tree total k v
-      | validWorkEntry palette k v = Right ()
+      | validWorkEntry palette total k v = Right ()
       | otherwise = Left MalformedValue
     increasing ks = if and (zipWith (<) ks (drop 1 ks)) then Right () else Left KeyOrder
     adjacent TreeRuns es = pairs runOk es
     adjacent TreeFree es = pairs freeOk es
+    adjacent TreePending es = if sum [maybe 0 (changeRoom . toInteger) (decodeBoundChange v) | (_, v) ← es] <= maxPendingEntries then Right () else Left MalformedValue
     adjacent _ _ = Right ()
     pairs f es = case es of
       (a : b : rest) → f a b >> pairs f (b : rest)

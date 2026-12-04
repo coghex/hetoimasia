@@ -286,8 +286,8 @@ refused refusal d = case refusal of
     WindowExceeded _ _ → shrink why
     WindowBytesExceeded _ _ → shrink why
     ProbesExceeded _ _ → shrink why
-    LooseExceeded _ → shrink why
-    UpkeepExceeded _ → shrink why
+    LooseExceeded _ _ → shrink why
+    UpkeepExceeded _ _ → shrink why
     MaintenanceDue → (d, NeedMaintenance)
     BuildActive → refuse
     DiskFull {} → refuse
@@ -295,15 +295,15 @@ refused refusal d = case refusal of
     TxnRamExceeded _ _ → refuse
     OverlayExceeded _ _ → refuse
     TreeTooTall _ → refuse
-    ListTooLarge _ → refuse
+    ListTooLarge _ _ → refuse
     RetirementBacklog _ _ → refuse
-    BookkeepingExceeded _ → refuse
+    BookkeepingExceeded _ _ → refuse
   where
     refuse = (d, Refuse refusal (classifyPlan refusal))
     shrink why
       | windowWork (dvWindow d) <= 1 = case why of
-          LooseExceeded _ → (d, NeedMaintenance)
-          UpkeepExceeded _ → (d, Stuck (UnitDidNotFit why))
+          LooseExceeded _ _ → (d, NeedMaintenance)
+          UpkeepExceeded _ _ → (d, Stuck (UnitDidNotFit why))
           MaintenanceDue → (d, NeedMaintenance)
           BuildActive → (d, Stuck (UnitDidNotFit why))
           WindowExceeded _ _ → (d, Stuck (UnitDidNotFit why))
@@ -314,9 +314,9 @@ refused refusal d = case refusal of
           TxnRamExceeded _ _ → (d, Stuck (UnitDidNotFit why))
           OverlayExceeded _ _ → (d, Stuck (UnitDidNotFit why))
           TreeTooTall _ → (d, Stuck (UnitDidNotFit why))
-          ListTooLarge _ → (d, Stuck (UnitDidNotFit why))
+          ListTooLarge _ _ → (d, Stuck (UnitDidNotFit why))
           RetirementBacklog _ _ → (d, Stuck (UnitDidNotFit why))
-          BookkeepingExceeded _ → (d, Stuck (UnitDidNotFit why))
+          BookkeepingExceeded _ _ → (d, Stuck (UnitDidNotFit why))
       | otherwise =
           ( d
               { dvWindow = reduceWork (dvWindow d) (storeWindow (dvStore d))

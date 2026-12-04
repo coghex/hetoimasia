@@ -202,7 +202,7 @@ specAt depth = describe "planning on large valid stores (deep trees, thousands o
       Refused why → do
         why `shouldSatisfy` shrinkable
         case why of
-          Capacity (BookkeepingExceeded n) → (n > 3) `shouldBe` True
+          Capacity (BookkeepingExceeded n _) → (n > 3) `shouldBe` True
           other → expectationFailure ("not the bookkeeping result: " <> show other)
       other → expectationFailure ("a bookkeeping need past the bound was not refused as capacity: " <> take 200 (show other))
     -- halved as discovery does, the batch makes progress: some size commits under the same bounds
@@ -223,7 +223,7 @@ specAt depth = describe "planning on large valid stores (deep trees, thousands o
             case p of
               Planned plan → (\h' → Right (Just (h', mFreed (plMeasure plan) * 1000 + mBookkeepingPages (plMeasure plan)))) =<< commitPlan h plan
               NoWork → Right Nothing
-              Refused (Capacity (BookkeepingExceeded n)) → Left ("capacity " <> show n)
+              Refused (Capacity (BookkeepingExceeded n _)) → Left ("capacity " <> show n)
               Refused why → Left ("INTEGRITY-OR-OTHER " <> show why)
               other → Left ("unexpected " <> take 100 (show other))
           go h n freedSizes

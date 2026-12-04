@@ -72,8 +72,6 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Records
   , decodeBound
   , nodeBytesLength
   , encodeBoundCount
-  , maxBoundCount
-  , maxBoundChange
   , decodeBoundCount
   , encodeBoundChange
   , decodeBoundChange
@@ -127,11 +125,12 @@ import Data.Word (Word16, Word32, Word64, Word8)
 import Hetoimasia.Terrain.Cell (Cell (..), Column (..), mkColumn)
 import Hetoimasia.Terrain.Connectivity (Axis (..), keyOrigin, keyParameters, mkComponentKey)
 import Hetoimasia.Terrain.Coordinate (AxisCoord, TileCoord (..), axisFromInteger, axisValue, tileCoord)
-import Hetoimasia.Terrain.Discovery (Boundary (..), Node (..), Record (..), RecordKey (..), Root (..), RunBody (..), RunValue (..), Todo (..), edgeCount, runRecord, validRun)
+import Hetoimasia.Terrain.Discovery (Boundary (..), Node (..), Record (..), RecordKey (..), Root (..), RunBody (..), RunValue (..), Todo (..), runRecord, validRun)
 import Hetoimasia.Terrain.Palette (Palette, mkPackedBits, packCell, packedBits, unpackCell)
 import Hetoimasia.Terrain.Residency (Revision (..))
 import Hetoimasia.Terrain.Shape (cornerMaskValue, mkCornerMask)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format
+import Hetoimasia.Terrain.Runtime.Store.Internal.Ranges (Field (..), within)
 
 -- | The lowest supported level, @-2^62@.
 levelMin ∷ Integer
@@ -245,7 +244,7 @@ getNode bs = case BS.uncons bs of
     col ← getColumn bs 1
     let lo = getBiased bs 17
     -- a run's or a cell's level lies in the supported coordinate range, like a run's own
-    if toInteger lo >= levelMin && toInteger lo < levelMaxExclusive then Just ((if tag == 1 then RunNode else CellNode) col lo) else Nothing
+    if within Level lo then Just ((if tag == 1 then RunNode else CellNode) col lo) else Nothing
   Just (3, _) | BS.length bs == 52, BS.all (== 0) (BS.drop 33 bs) → BornNode (Revision (getBe64 bs 1)) <$> getTile bs 9
   Just (4, _) | BS.length bs == 52, BS.all (== 0) (BS.drop 34 bs) → getRebuilt bs 1
   _ → Nothing
@@ -270,7 +269,7 @@ decodeKey TreeRuns bs
   | BS.length bs == 24 = do
       col ← getColumn bs 0
       let lo = getBiased bs 16
-      if toInteger lo >= levelMin && toInteger lo < levelMaxExclusive then Just (KeyRun col lo) else Nothing
+      if within Level lo then Just (KeyRun col lo) else Nothing
 decodeKey TreeLinks bs = KeyLink <$> getNode bs
 decodeKey TreeTodo bs
   | BS.length bs == 8 = Just (KeyTodo (getBe64 bs 0))
@@ -323,7 +322,7 @@ decodeValue ∷ Palette → RecordKey → ByteString → Maybe Record
 decodeValue palette (KeyRun _ lo) bs
   | BS.length bs >= 9
   , let hi = getBiased bs 0
-  , toInteger hi <= levelMaxExclusive && lo < hi = do
+  , within LevelEnd hi && lo < hi = do
       (body, rest) ← case BS.index bs 8 of
         tag
           | tag == runAirTag → Just (BodyAir, BS.drop 9 bs)
@@ -342,7 +341,7 @@ decodeValue _ (KeyLink node) bs = case BS.uncons bs of
   Just (0, rest)
     | BS.length rest == 9
     , let size = getBe64 rest 0
-    , size >= 1 → case BS.index rest 8 of
+    , within ClassMembers size → case BS.index rest 8 of
         0 → Just (RecRoot (Root size False))
         1 → Just (RecRoot (Root size True))
         _ → Nothing
@@ -354,7 +353,7 @@ decodeValue _ (KeyTodo _) bs
   | BS.length bs == 25 = do
       tile ← getTile bs 0
       let done = BS.index bs 24
-      if done < edgeCount then Just (RecTodo (Todo tile done)) else Nothing
+      if within DoneEdges done then Just (RecTodo (Todo tile done)) else Nothing
 decodeValue _ (KeyArea lower) bs
   | BS.length bs == 57
   , let upper = (getBiased bs 0, getBiased bs 8, getBiased bs 16)
@@ -364,7 +363,7 @@ decodeValue _ _ _ = Nothing
 
 -- | Whether an area with this lower end may have this upper one.
 areaEnds ∷ TileCoord → (Int64, Int64, Int64) → Bool
-areaEnds (TileCoord x y z) (x1, y1, z1) = and [lo < hi && toInteger hi <= levelMaxExclusive | (lo, hi) ← [(axisValue x, x1), (axisValue y, y1), (axisValue z, z1)]]
+areaEnds (TileCoord x y z) (x1, y1, z1) = and [lo < hi && within LevelEnd hi | (lo, hi) ← [(axisValue x, x1), (axisValue y, y1), (axisValue z, z1)]]
 
 -- | Three big-endian bytes.
 getBe24 ∷ ByteString → Int → Word32
@@ -440,9 +439,9 @@ areaEntries lower@(TileCoord x y z) upper@(x1, y1, z1) =
 
 cellPrefix ∷ [Int] → [Int64] → ByteString
 cellPrefix classes cell =
-  BS.concat (blockPrefix (map (`div` 3) classes) [v `shiftR` blockBits c | (c, v) ← zip classes cell] : BS.pack (map fromIntegral classes) : [within (v .&. (bit (blockBits c) - 1)) | (c, v) ← zip classes cell])
+  BS.concat (blockPrefix (map (`div` 3) classes) [v `shiftR` blockBits c | (c, v) ← zip classes cell] : BS.pack (map fromIntegral classes) : [part (v .&. (bit (blockBits c) - 1)) | (c, v) ← zip classes cell])
   where
-    within v = BS.pack [fromIntegral (v `shiftR` 8), fromIntegral v]
+    part v = BS.pack [fromIntegral (v `shiftR` 8), fromIntegral v]
 
 blockPrefix ∷ [Int] → [Int64] → ByteString
 blockPrefix groups block = BS.concat (BS.pack (9 : map fromIntegral groups) : map biased block)
@@ -484,7 +483,7 @@ encodeBound kind axis v = BS.cons (fromIntegral (3 * kindCode + fromEnum axis)) 
 
 decodeBound ∷ ByteString → Maybe (Boundary, Axis, Int64)
 decodeBound k
-  | BS.length k == 9, code < 6, toInteger at >= levelMin, toInteger at <= levelMaxExclusive = Just (if code < 3 then Content else Name, toEnum (code `mod` 3), at)
+  | BS.length k == 9, code < 6, within LevelEnd at = Just (if code < 3 then Content else Name, toEnum (code `mod` 3), at)
   | otherwise = Nothing
   where
     code = fromIntegral (BS.index k 0) ∷ Int
@@ -496,7 +495,7 @@ encodeBoundCount = be64
 
 decodeBoundCount ∷ ByteString → Maybe Word64
 decodeBoundCount v
-  | BS.length v == 8, getBe64 v 0 >= 1, getBe64 v 0 <= maxBoundCount = Just (getBe64 v 0)
+  | BS.length v == 8, within BoundaryCount (getBe64 v 0) = Just (getBe64 v 0)
   | otherwise = Nothing
 
 -- | A change of a boundary's count that 'TreeOrder' does not hold yet.
@@ -505,18 +504,10 @@ encodeBoundChange = le32 . fromIntegral
 
 decodeBoundChange ∷ ByteString → Maybe Int32
 decodeBoundChange v
-  | BS.length v == 4, change /= 0, abs (toInteger change) <= maxBoundChange = Just change
+  | BS.length v == 4, change /= 0, within BoundaryChange change = Just change
   | otherwise = Nothing
   where
     change = fromIntegral (getLe32 v 0) ∷ Int32
-
--- | More than any count can be: a record names a boundary at most once and accounts for at least 88 bytes, and no history may hold above 2^40.
-maxBoundCount ∷ Word64
-maxBoundCount = 2 ^ (34 ∷ Int)
-
--- | No change held is larger: the changes held together take up the room of their leaf ('Hetoimasia.Terrain.Runtime.Store.Internal.State.changeRoom').
-maxBoundChange ∷ Integer
-maxBoundChange = 2 ^ (30 ∷ Int)
 
 -- ---------------------------------------------------------------------------
 -- Bookkeeping records
@@ -531,7 +522,7 @@ decodeFree total k v
   | BS.length k == 8 && BS.length v == 8
   , let start = getBe64 k 0
   , let len = getBe64 v 0
-  , len >= 1
+  , within ExtentPages len
   , toInteger start + toInteger len <= toInteger total =
       Just (start, len)
 decodeFree _ _ _ = Nothing
@@ -552,12 +543,12 @@ decodeRetire ∷ Word64 → ByteString → ByteString → Maybe (Word64, Retire)
 decodeRetire total k v
   | isRetireEntryKey k && BS.length v == retireEntryValueBytes
   , let version = getBe64 k 1
-  , version >= 1
+  , within Version version
   , let p = getBe64 v 0
   , p < total
   , let c = getLe16 v 8
   , let d = getLe16 v 10
-  , c >= 1 && fromIntegral c <= maxListPages
+  , within ListedPages c
   , d < c =
       Just (version, Retire (PageNo p) c d)
 decodeRetire _ _ _ = Nothing
@@ -585,7 +576,7 @@ decodeRetiredPage total k v
   , let p = getBe64 k 1
   , p < total
   , let version = getBe64 v 0
-  , version >= 1 =
+  , within Version version =
       Just (p, version)
 decodeRetiredPage _ _ _ = Nothing
 

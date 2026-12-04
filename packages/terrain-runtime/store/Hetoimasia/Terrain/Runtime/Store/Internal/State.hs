@@ -145,11 +145,12 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.State
 
 import Data.Maybe (fromMaybe)
 import Data.Word (Word32, Word64)
+import Hetoimasia.Terrain.Changes (CellReplacement)
 import Hetoimasia.Terrain.Discovery (Authority (..), ClosureTaken, Header (..), headerBytes, maxBatchUpdates, worstEdgeWrites, worstEditReads, worstNarrowReads, worstPlaceReads)
 import Hetoimasia.Terrain.Residency (ArenaId, Revision (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format
 import Hetoimasia.Terrain.Runtime.Store.Internal.Page (maxPackedPayloadBytes, overlayNodeBytes)
-import Hetoimasia.Terrain.Runtime.Store.Internal.Records (maxBoundChange)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Ranges (changeRoom, maxPendingEntries)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Tree (factBytes, fingerprintBytes, memoBaseBytes, memoBoundBytes, memoListCellBytes)
 
 mib ∷ Word64
@@ -430,15 +431,6 @@ maxEditWrites = 10
 -- | The pages an edit writes beside its records' own paths: the leaf of boundary changes ('maxPendingEntries').
 upkeepPages ∷ Int
 upkeepPages = 1
-
--- | The boundary changes one leaf holds: a length byte for the key and the value, the key's 9 bytes and a 4-byte change. They
--- live in one leaf, so that the edit that makes them writes one more page and no path.
-maxPendingEntries ∷ Int
-maxPendingEntries = pagePayloadBytes `div` minEntryBytes
-
--- | The entries of the leaf a change counts for: one, and more as it grows, so that the leaf is full before a change outgrows its value.
-changeRoom ∷ Integer → Int
-changeRoom change = 1 + fromInteger (abs change `div` (maxBoundChange `div` toInteger maxPendingEntries))
 
 -- | The most boundary changes held when an edit is admitted, so that its own fit: a write changes at most 14 boundaries, the upper end a
 -- run had and has and the six of each name it wrote and writes. While more are held, the owner runs maintenance before anything else.
@@ -772,7 +764,8 @@ data Private
     NoBuild
   | -- | A closure is prepared: the header it is pinned to with the candidate's record roots, and, once its records are complete, what
     -- the candidate has taken of them. Only the committed roots are read; a publication that changes a record tree ends the build.
-    Building !Pins !(Maybe Taking)
+    -- The request is the one the build began with: the build's own records cannot change it.
+    Building ![CellReplacement] !Pins !(Maybe Taking)
   | -- | The build ended without a switch. Maintenance frees the pages it made and deletes its records.
     Discarded
   | -- | The candidate is committed: the last version that reached the pages it replaced. Maintenance frees them once no reader is at
@@ -813,7 +806,7 @@ withRecordRoots staged r =
 
 -- | What a window must hold for a root set: the checksum each root page carries, by page number.
 rootTrust ∷ Roots → [(PageNo, Word32)]
-rootTrust r = [(p, c) | (t, c) ← rRootCrcs r, Just p ← [rootOf r t]] ++ (case rPrivate r of Building next _ → pinTrust next; _ → [])
+rootTrust r = [(p, c) | (t, c) ← rRootCrcs r, Just p ← [rootOf r t]] ++ (case rPrivate r of Building _ next _ → pinTrust next; _ → [])
 
 -- | The same for the record roots a reader pins.
 pinTrust ∷ Pins → [(PageNo, Word32)]

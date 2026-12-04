@@ -49,6 +49,7 @@ import Hetoimasia.Terrain.Discovery
 import Hetoimasia.Terrain.Palette (Palette, mkPackedBits, packCell, packedBits, unpackCell)
 import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format
+import Hetoimasia.Terrain.Runtime.Store.Internal.Ranges (Field (..), within)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Records
 import Hetoimasia.Terrain.Shape (cornerMaskValue, mkCornerMask)
 
@@ -103,7 +104,15 @@ triple = as (\(x, y, z) → (x, (y, z))) (\(x, (y, z)) → (x, y, z)) (signed &.
 
 -- | A level, or the end past the last.
 level ∷ Codec Int64
-level = only (\z → toInteger z >= levelMin && toInteger z <= levelMaxExclusive) signed
+level = only (within LevelEnd) signed
+
+-- | A number in its field's range.
+ranged ∷ Field → Codec Int
+ranged field = only (within field) int
+
+-- | A place in a build's queue.
+queued ∷ Codec Word64
+queued = only (within QueuePlace) word
 
 flag ∷ Codec Bool
 flag = fixed 1 (BS.singleton . fromIntegral . fromEnum) (\bs → case BS.head bs of 0 → Just False; 1 → Just True; _ → Nothing)
@@ -197,20 +206,17 @@ phase palette = Codec to from
       Complete → BS.singleton 15
     tagged t c a = BS.cons t (put c a)
     -- a cursor outside its range is not one the code writes: the record is refused where it is read
-    from = get (only inRange (Codec to parsed))
-    inRange = \case
-      Seed index step _ → within 0 2 index && within 0 6 step
-      Walk _ _ face → within 0 5 face
-      Label _ _ _ step → within 0 6 step
-      SourceCheck _ _ member' _ → member' >= 0
+    from = get (only inOrder (Codec to parsed))
+    inOrder = \case
+      Walk headAt tailAt _ → headAt <= tailAt
+      Label _ headAt tailAt _ → headAt <= tailAt
       _ → True
-    within lo hi n = n >= lo && n <= (hi ∷ Int)
     parsed bs =
       get byte bs >>= \case
-        (0, rest) → with rest (int &. int &. word) (\(index, (step, tailAt)) → Seed index step tailAt)
-        (1, rest) → with rest (word &. word &. int) (\(headAt, (tailAt, face)) → Walk headAt tailAt face)
+        (0, rest) → with rest (ranged RequestEntry &. ranged CellOrFace &. queued) (\(index, (step, tailAt)) → Seed index step tailAt)
+        (1, rest) → with rest (queued &. queued &. ranged BoxFace) (\(headAt, (tailAt, face)) → Walk headAt tailAt face)
         (2, rest) → with rest (optional box) Scan
-        (3, rest) → with rest (box &. word &. word &. int) (\(lowest, (headAt, (tailAt, face))) → Label lowest headAt tailAt face)
+        (3, rest) → with rest (box &. queued &. queued &. ranged CellOrFace) (\(lowest, (headAt, (tailAt, face))) → Label lowest headAt tailAt face)
         (4, rest) → with rest (optional recordKey) OldAreas
         (5, rest) → with rest (area &. box) (uncurry DeadArea)
         (6, rest) → with rest (area &. box) (uncurry ProbeArea)
@@ -220,7 +226,7 @@ phase palette = Codec to from
         (10, rest) → with rest word Todos
         (11, rest) → with rest (optional node) Roots
         (12, rest) → with rest (optional recordKey) Links
-        (13, rest) → with rest (node &. optional recordKey &. int &. optional box) (\(name, (cursor, (member', at))) → SourceCheck name cursor member' at)
+        (13, rest) → with rest (node &. optional recordKey &. ranged SourceMember &. optional box) (\(name, (cursor, (member', at))) → SourceCheck name cursor member' at)
         (14, rest) → with rest (optional node) Counts
         (15, rest) → Just (Complete, rest)
         _ → Nothing
@@ -235,10 +241,8 @@ progress palette =
     ( \(base, (entries, ((held, (grown, (delta, (writes, (changed, gained))))), ((digest, (gainDigest, consumed)), at)))) →
         ClosureProgress base entries at held grown delta writes changed gained digest gainDigest consumed
     )
-    (authority &. entriesC &. (count &. int &. count &. count &. count &. count) &. (word &. word &. word) &. phase palette)
+    (authority &. entriesC &. (ranged PrivateBytes &. ranged GrownBytes &. ranged OutputBytes &. ranged Outputs &. ranged ChangedCells &. ranged GainedClasses) &. (word &. word &. only (within FinishedObligations) word) &. phase palette)
   where
-    -- no figure but the change in bytes can be negative
-    count = only (>= 0) int
     counts p = (progressBytes p, (progressGrown p, (progressDelta p, (progressWrites p, (progressChanged p, progressGained p)))))
     digests p = (progressDigest p, (progressGainDigest p, progressConsumed p))
     authority =
@@ -285,7 +289,7 @@ decodeWorkKey bs = do
     0 | bs `elem` progressKeys → Just WorkProgress
     1 → whole box rest WorkBox
     2 → whole place rest (\(x, y, z) → WorkColumn x y z)
-    3 → whole word rest WorkQueue
+    3 → whole queued rest WorkQueue
     4 → whole box rest WorkClass
     5 → whole node rest WorkCount
     6 → whole node rest WorkDissolved
@@ -327,7 +331,7 @@ decodeWork palette key bs = case key of
   WorkColumn {} → mark
   WorkQueue _ → whole box bs WorkWaiting
   WorkClass _ | BS.length bs == 1, BS.head bs < 4 → Just (WorkCounted (Tally (odd (BS.head bs)) (BS.head bs >= 2)))
-  WorkCount _ → whole word bs WorkNumber
+  WorkCount _ → whole (only (within CountedLinks) word) bs WorkNumber
   WorkDissolved _ → mark
   WorkGain _ → mark
   WorkOutput k
@@ -363,10 +367,10 @@ privatePageMark = noRecord
 noRecord ∷ ByteString
 noRecord = BS.replicate 4 0
 
--- | Whether an entry of 'TreeWork' has a key and a value its kind takes.
-validWorkEntry ∷ Palette → ByteString → ByteString → Bool
-validWorkEntry palette k v = case decodeWorkKey k of
-  _ | Just _ ← privatePageOf k → v == privatePageMark
+-- | Whether an entry of 'TreeWork' has a key and a value its kind takes, with the page space a marked page lies in.
+validWorkEntry ∷ Palette → Word64 → ByteString → ByteString → Bool
+validWorkEntry palette total k v = case decodeWorkKey k of
+  _ | Just (_, PageNo n) ← privatePageOf k → n < total && v == privatePageMark
   Just WorkProgress → BS.length v == maxValueBytes
   Just key → decodeWork palette key v /= Nothing
   Nothing → False

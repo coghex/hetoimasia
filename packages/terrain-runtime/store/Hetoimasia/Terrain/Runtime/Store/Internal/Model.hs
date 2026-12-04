@@ -596,11 +596,11 @@ planClosure = planClosureWith standardBounds
 planClosureWith ∷ Bounds → Env → Store → Window → [CellReplacement] → Placed
 planClosureWith bounds env s win0 entries = case planReplacementWith bounds env s win0 entries of
   PlacedMaySeal → PlacedBy $ case rPrivate roots of
-    Building _ _ → Refused (Capacity BuildActive)
+    Building {} → Refused (Capacity BuildActive)
     NoBuild
       | upkeepOwed s → Refused (Capacity MaintenanceDue)
       | otherwise → case beginClosureTraced env (rHeader roots) prov (readCapped bounds (editAllowance env)) entries of
-        (Right (ClosureBegun ws), rs) → settleReads bounds fp win rs (prepare bounds s win (Preparation CandidateKept (workEntries s ws) Nothing []))
+        (Right (ClosureBegun ws), rs) → settleReads bounds fp win rs (prepare bounds s win (Preparation (CandidateBegins (requested ws)) (workEntries s ws) Nothing []))
         (Left refusal, _) → Refused (refusalOf refusal)
         -- 'planReplacement' said the same records can seal
         (Right (ClosureDecided _), _) → Refused (Integrity CorruptCounters)
@@ -628,7 +628,7 @@ planBuildStep = planBuildStepWith standardBounds
 -- | 'planBuildStep' under given bounds.
 planBuildStepWith ∷ Bounds → Env → Store → Window → BuildStep
 planBuildStepWith bounds env s win0 = case rPrivate roots of
-  Building next taken → case withWindow s win0 (const (maybe (work next) (takes next) taken)) of
+  Building request next taken → case withWindow s win0 (const (maybe (work request next) (takes request next) taken)) of
     Refused (Capacity why@DiskFull {}) → case planDiscard bounds (sIdent s) roots (pinnedRoots s) win of
       refused@(Refused _) → BuildBy refused
       discard → BuildExhausted why discard
@@ -641,14 +641,14 @@ planBuildStepWith bounds env s win0 = case rPrivate roots of
     units = min closureStepUnits (windowWorkAtLeast 1 win0)
     contradiction = Refused (Integrity (RecordsContradict TreeWork))
     -- the next private records, with the header the build is pinned to
-    work next =
+    work request next =
       let hdr = pinHeader next
           prov = providerFacts (below s win) hdr (committedRoot s)
           allow = (readCapped bounds (editAllowance env)) {allowWrites = closureStepUnits}
           written rs ws = smaller (settleReads bounds fp win rs (prepare bounds s win (Preparation CandidateKept (workEntries s ws) Nothing [])))
        in case stepClosureWithin units env hdr prov private allow of
             (Left refusal, _) → Refused (refusalOf refusal)
-            (Right ClosureFinished, _) → either unfinished (takes next . Clearing 0 . snd) (closureOpen hdr private)
+            (Right ClosureFinished, _) → either unfinished (takes request next . Clearing 0 . snd) (closureOpen hdr private)
             (Right (ClosureAdvanced ws), rs) → written rs ws
             -- the units before it stand, so a full window writes them instead of waiting
             (Right (ClosureSuspended missing ws), rs)
@@ -659,7 +659,7 @@ planBuildStepWith bounds env s win0 = case rPrivate roots of
             (Right ClosureOutdated, _) → contradiction
     missingAt' asked = missingPage (below s win) (rHeader roots) (committedRoot s) asked
     -- the candidate's own trees take the next outputs, or fold the boundary changes they hold first
-    takes next taken = case candidateHeld win (pinRootOf TreePending next) pendingSoftCap of
+    takes request next taken = case candidateHeld win (pinRootOf TreePending next) pendingSoftCap of
       Left stop' → waiting bounds fp win noReads (stopWhy stop')
       Right held
         | held > pendingSoftCap → smaller (prepare bounds s win (Preparation (CandidateFolds (min foldUnitEntries units)) [] (Just taken) []))
@@ -684,9 +684,9 @@ planBuildStepWith bounds env s win0 = case rPrivate roots of
           Right Nothing
             | null acc → either unfinished (switch grown . fst) (closureOpen (pinHeader next) private)
             | otherwise → taking acc (Writing grown t)
-        -- the candidate holds the cells the request asks for, or its control record was not complete
+        -- the build's request is the one it began with, and the candidate holds the cells it asks for, or its control record was not complete
         switch grown hdr = case Discovery.workRecord private Discovery.WorkProgress of
-          Discovery.WorkFound (Discovery.WorkState p) → foldr (holding hdr) (planSwitch bounds (sIdent s) roots (pinnedRoots s) next grown hdr win0) (Discovery.progressEntries p)
+          Discovery.WorkFound (Discovery.WorkState p) | Discovery.progressEntries p == request → foldr (holding hdr) (planSwitch bounds (sIdent s) roots (pinnedRoots s) next grown hdr win0) request
           _ → contradiction
         holding hdr entry rest = case Discovery.observedValue (Discovery.queryResolvedCell env (providerFor (below s win) hdr (`pinRootOf` next)) (replaceTile entry)) of
           Right cell | cell == replaceFinal entry → rest
@@ -708,13 +708,19 @@ planBuildStepWith bounds env s win0 = case rPrivate roots of
 -- | Plan the end of the live build without its candidate. There is nothing to end when none is live.
 planAbandon ∷ Store → Window → Planned
 planAbandon s win = case rPrivate (sRoots s) of
-  Building _ _ → withWindow s win (const (planDiscard standardBounds (sIdent s) (sRoots s) (pinnedRoots s) win))
+  Building {} → withWindow s win (const (planDiscard standardBounds (sIdent s) (sRoots s) (pinnedRoots s) win))
   _ → NoWork
 
 -- | The most units a closure's step makes, and the most private records it writes. A step that does not fit is planned again with half the
 -- units, down to one, which writes at most five records.
 closureStepUnits ∷ Int
 closureStepUnits = 64
+
+-- | The request in the control record a build begins with.
+requested ∷ [WorkWrite] → [CellReplacement]
+requested ws = foldr seq entries entries
+  where
+    entries = concat [Discovery.progressEntries p | (_, Just (Discovery.WorkState p)) ← ws]
 
 prepare ∷ Bounds → Store → Window → Preparation → Planned
 prepare bounds s win p = planPreparation bounds (sCfg s) (sIdent s) (sRoots s) (pinnedRoots s) Ordinary p win

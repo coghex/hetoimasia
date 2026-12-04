@@ -315,14 +315,14 @@ ownership arena source store rd = Ownership live retired free loose violations h
     marked tag = sortOn id [getBe64' k 1 | (k, _) ← twLeaves (walkOf TreeWork), BS.length k == 9, BS.head k == tag]
     private = case rPrivate roots of
       NoBuild → []
-      Building _ _ → marked 9
+      Building {} → marked 9
       Discarded → marked 9
       Switched _ → marked 10
     -- the marks of a live build are exactly where its candidate's trees and the committed ones differ
     recordPages = Set.fromList (concat [twPages (walkOf t) | t ← trees, t `notElem` [TreeFree, TreeRetire, TreeWork]])
     candidateWalks next = [walkTree arena source rd ((\(PageNo p) → p) <$> pinRootOf t next) | t ← trees, t `notElem` [TreeFree, TreeRetire, TreeWork]]
     privateViolations = case rPrivate roots of
-      Building next _ →
+      Building _ next _ →
         let walked = candidateWalks next
             candidatePages = Set.fromList (concatMap twPages walked)
          in concatMap twViolations walked

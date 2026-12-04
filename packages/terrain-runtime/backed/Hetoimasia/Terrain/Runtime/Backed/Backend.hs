@@ -228,11 +228,11 @@ classifyPlanRefusal = \case
     WindowExceeded n limit → defect ("a window result reached the owner: " <> show (n, limit))
     WindowBytesExceeded n limit → defect ("a window result reached the owner: " <> show (n, limit))
     OverlayExceeded n limit → defect ("a plan's new pages exceeded their bound: " <> show (n, limit))
-    ListTooLarge n → defect ("a retirement list exceeded its bound: " <> show n)
+    ListTooLarge n limit → defect ("a retirement list exceeded its bound: " <> show (n, limit))
     ProbesExceeded n limit → defect ("a window result reached the owner: " <> show (n, limit))
-    BookkeepingExceeded n → defect ("the bookkeeping of a plan exceeded its bound: " <> show n)
-    LooseExceeded n → defect ("the loose list result reached the owner: " <> show n)
-    UpkeepExceeded n → defect ("the boundary change result reached the owner: " <> show n)
+    BookkeepingExceeded n limit → defect ("the bookkeeping of a plan exceeded its bound: " <> show (n, limit))
+    LooseExceeded n limit → defect ("the loose list result reached the owner: " <> show (n, limit))
+    UpkeepExceeded n limit → defect ("the boundary change result reached the owner: " <> show (n, limit))
     MaintenanceDue → defect "the maintenance result reached the owner"
     -- one closure is prepared at a time: the next waits for it, as a transaction waits for the one before
     BuildActive → HandleSerialize

@@ -19,10 +19,11 @@ import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..))
 import Hetoimasia.Terrain.Runtime.Backed.Gather (gatherPinLimit)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format (PageNo (..), TreeId (TreeOrder, TreePending, TreeWork), StoreIdentity (siArena, siPalette, siSource))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Model
-import Hetoimasia.Terrain.Runtime.Store.Internal.Page (Body (Leaf), Page (..), decodePage)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Page (Body (Inner, Leaf), Child (..), Page (..), decodePage)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan
-import Hetoimasia.Terrain.Runtime.Store.Internal.Records (encodeBoundChange, encodeBoundCount, maxBoundChange, maxBoundCount)
-import Hetoimasia.Terrain.Runtime.Store.Internal.State (Pins (pinHeader), Private (..), Taking (..), Roots (rHeader, rHw, rOrder, rPending, rPrivate, rRuns, rWork), cfgUsablePages, maxClaimPages, maxWindowBytes, reservePages, txnRamLimit)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Ranges (Field (..), fieldRange)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Records (decodeRetiredPage, encodeBoundChange, encodeBoundCount)
+import Hetoimasia.Terrain.Runtime.Store.Internal.State (Pins (pinHeader), Private (..), Taking (..), Roots (rHeader, rHw, rOrder, rPending, rPrivate, rRetire, rRuns, rWork), cfgUsablePages, maxClaimPages, maxWindowBytes, reservePages, txnRamLimit)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Tree
 import Hetoimasia.Terrain.Runtime.Store.Internal.WorkRecords (PrivatePage (..), decodeWork, decodeWorkKey, encodeWork, encodeWorkKey, privatePageKey, privatePageMark)
 import qualified Data.Map.Strict as Map
@@ -121,8 +122,12 @@ forgeHeld h = do
   p ← maybe (Left "no changes are held") Right (rPending (storeRoots (hStore h)))
   bytes ← maybe (Left "no page") Right (diskRead (hDisk h) p)
   either (Left . show) Right (decodePage (hIdent h) (cfgUsablePages (hCfg h)) p bytes) >>= \case
-    page@(Page _ _ _ (Leaf ((k, _) : es))) → forgePage h p page {pgBody = Leaf ((k, encodeBoundChange (fromInteger maxBoundChange)) : es)}
+    page@(Page _ _ _ (Leaf ((k, _) : es))) → forgePage h p page {pgBody = Leaf ((k, encodeBoundChange (fromInteger (snd (fieldRange BoundaryChange)))) : es)}
     _ → Left "not a leaf"
+
+-- | The least and the greatest bytes a build's private records have.
+privateRange ∷ (Int, Int)
+privateRange = let (lo, hi) = fieldRange PrivateBytes in (fromInteger lo, fromInteger hi)
 
 beforeAll' ∷ RecordKey
 beforeAll' = KeyArea (tile (-4000) (-4000) 0)
@@ -365,7 +370,7 @@ spec = describe "closures through the page-resident store" $ do
     let boxes = concat [encodeWork (siPalette (hIdent complete)) (WorkQueue (100000 + i)) (Just (WorkWaiting (BoxKey 0 0 0))) | i ← [1 .. 600]]
         inParts es = case splitAt 100 es of ([], _) → []; (part, rest) → part : inParts rest
         planned bounds state w = case planBuildStepWith bounds (runEnv run) (hStore state) w of BuildBy p → p; BuildExhausted _ p → p; BuildEnded → NoWork
-        cursor state = case rPrivate (storeRoots (hStore state)) of Building next (Just (Clearing _ t)) → Just (pinHeader next, t); _ → Nothing
+        cursor state = case rPrivate (storeRoots (hStore state)) of Building _ next (Just (Clearing _ t)) → Just (pinHeader next, t); _ → Nothing
         -- the windows a step passes through from none, as its pages are supplied
         windows state w = w : case planned standardBounds state w of
           Pending p | Just bytes ← diskRead (hDisk state) p, Right w' ← windowInsert (cfgUsablePages (hCfg state)) p bytes w → windows state w'
@@ -383,7 +388,7 @@ spec = describe "closures through the page-resident store" $ do
     run ← worked
     started ← must (begin run (entriesOf run [(tile 8 8 4, stone)]) >>= until' inRootWalk (runEnv run))
     -- the build answers for so many pages that the marks of each kind fill leaves of their own
-    let marks = [(privatePageKey kind (PageNo (1000000 + i)), Just privatePageMark) | kind ← [minBound .. maxBound], i ← [1 .. 600]]
+    let marks = [(privatePageKey kind (PageNo (cfgUsablePages (hCfg started) - i)), Just privatePageMark) | kind ← [minBound .. maxBound], i ← [1 .. 600]]
         inParts es = case splitAt 100 es of ([], _) → []; (part, rest) → part : inParts rest
     halfway ← must (foldM privately started (inParts marks))
     let total = cfgUsablePages (hCfg halfway)
@@ -432,6 +437,32 @@ spec = describe "closures through the page-resident store" $ do
       must (compareRecords (Map.toList records) left)
       comparable (storeHeader (hStore left)) `shouldBe` comparable (retainedHeader (runRef run))
 
+  it "refuses to switch to a build whose stored request is not the one it began with: the committed cells and revisions stay as they were" $ do
+    run ← worked
+    started ← must (begin run (entriesOf run [(tile 8 8 4, stone)]))
+    (left, why) ← withControl (\p → p {progressEntries = [e {replaceFinal = slab} | e ← progressEntries p]}) started >>= must . runOut brisk (runEnv run)
+    why `shouldSatisfy` isInfixOf "RecordsContradict"
+    must (compareRecords (retainedRecords (runRef run)) left)
+    comparable (storeHeader (hStore left)) `shouldBe` comparable (retainedHeader (runRef run))
+  it "refuses a control record whose bytes no build can hold, before it adds to them" $ do
+    run ← worked
+    started ← must (begin run (entriesOf run [(tile 8 8 4, stone)]))
+    forM_ [maxBound, snd privateRange + 1, fst privateRange - 1] $ \bytes →
+      (withControl (\p → p {progressBytes = bytes}) started >>= must . runOut brisk (runEnv run) >>= \(_, why) → why `shouldSatisfy` isInfixOf "RecordsContradict TreeWork")
+  it "refuses to give back a page that a retirement entry names, while a switched build a reader pins still claims it" $ do
+    run ← worked
+    edited ← must (edit (runEnv run) (runH run) (tile 8 12 4))
+    let roots = storeRoots (hStore edited)
+        ArenaId arena = siArena (hIdent edited)
+        total = cfgUsablePages (hCfg edited)
+        retired = [PageNo pg | n ← twPages (walkTree arena (siSource (hIdent edited)) (diskRead (hDisk edited)) ((\(PageNo p) → p) <$> rRetire roots)), Just (Right (Page _ _ _ (Leaf es))) ← [decodePage (hIdent edited) total (PageNo n) <$> diskRead (hDisk edited) (PageNo n)], (k, v) ← es, Just (pg, _) ← [decodeRetiredPage total k v]]
+    (_, pinned) ← must (either (Left . show) Right (acquireReader (hStore edited)))
+    started ← must (begin run {runH = edited {hStore = pinned}} (entriesOf run [(tile 8 8 4, stone)]))
+    (switched, _, _) ← must (finish brisk (runEnv run) started)
+    claimed ← must (privately switched [(privatePageKey PageReplaced pg, Just privatePageMark) | pg ← retired])
+    (planned, _, _) ← must (fillWith claimed (planMaintenance (hStore claimed)))
+    planned `shouldSatisfy` \case Refused (Integrity (RetiredPageLive pg)) → pg `elem` retired; _ → False
+
   it "refuses a stored count of the order, or a change held for one, that is above its bound, and an addition that would pass it" $ do
     run ← worked
     (cut, _) ← seal brisk run [(tile 8 8 4, stone)]
@@ -441,17 +472,19 @@ spec = describe "closures through the page-resident store" $ do
     full ← must (crowd env (runH cut) (spread 1) >>= foldHeld >>= \h → crowd env h (spread 1000))
     let ArenaId arena = siArena (hIdent full)
         -- every leaf of a tree, its values changed
-        forge root change = foldM raise full (twPages (walkTree arena (siSource (hIdent full)) (diskRead (hDisk full)) ((\(PageNo p) → p) <$> root (storeRoots (hStore full)))))
+        forge = forgeAll full
+        forgeAll h0 root change = foldM raise h0 (twPages (walkTree arena (siSource (hIdent h0)) (diskRead (hDisk h0)) ((\(PageNo p) → p) <$> root (storeRoots (hStore h0)))))
           where
             raise h n = case decodePage (hIdent h) (cfgUsablePages (hCfg h)) (PageNo n) <$> diskRead (hDisk h) (PageNo n) of
               Just (Right page@(Page _ _ _ (Leaf es))) → forgePage h (PageNo n) page {pgBody = Leaf [(k, change k v) | (k, v) ← es]}
               _ → Right h
         -- the order's counts have the keys of nine bytes
+        most = fromInteger (snd (fieldRange BoundaryCount))
         counting n k v = if BS.length k == 9 then encodeBoundCount n else v
         maintained h = (\(planned, _, _) → planned) <$> fillWith h (planMaintenance (hStore h))
         refused = \case Right (Refused (Integrity _)) → True; Left why → "MalformedValue" `isInfixOf` why; _ → False
-    greatest ← must (forge rOrder (counting maxBoundCount))
-    above ← must (forge rOrder (counting (maxBoundCount + 1)))
+    greatest ← must (forge rOrder (counting most))
+    above ← must (forge rOrder (counting (most + 1)))
     wrapping ← must (forge rOrder (counting maxBound))
     changed ← must (forge rPending (\_ _ → encodeBoundChange maxBound))
     map maintained [greatest, above, wrapping, changed] `shouldSatisfy` all refused
@@ -460,7 +493,16 @@ spec = describe "closures through the page-resident store" $ do
     -- a change no edit left there would take the room of the next edit, which maintenance does not owe
     ready ← must (foldHeld full)
     crowded ← must (forgeHeld ready)
-    either id (const "an edit") (edit env crowded (tile 1500 1500 4)) `shouldSatisfy` isInfixOf "RecordsContradict TreePending"
+    either id (const "an edit") (edit env crowded (tile 1500 1500 4)) `shouldSatisfy` isInfixOf "MalformedValue"
+    -- nor is a count at its bound answered with a change held for it
+    risen ← must (forge rOrder (counting most) >>= \h → forgeAll h rPending (\_ _ → encodeBoundChange 1))
+    [either id (const "") (fromRecords (\prov → fetchBound prov Content AxisZ up v) risen) | up ← [True, False], v ← [0 .. 9]] `shouldSatisfy` any (isInfixOf "TreeOrder")
+    -- the changes held are one leaf
+    at ← maybe (fail "no changes are held") pure (rPending (storeRoots (hStore ready)))
+    let deeper = \case Page t _ n (Leaf es@((k, _) : (k', _) : _)) → Page t 1 n (Inner [(k, Child at 0), (k', Child (PageNo 9) (fromIntegral (length es)))]); page → page
+    page ← must (maybe (Left "no page") Right (diskRead (hDisk ready) at) >>= either (Left . show) Right . decodePage (hIdent ready) (cfgUsablePages (hCfg ready)) at)
+    tall ← must (forgePage ready at (deeper page))
+    either id (const "an edit") (edit env tall (tile 1500 1500 4)) `shouldSatisfy` isInfixOf "BadLevel"
     -- the areas of a shape: one more like one there is
     let hdr = storeHeader (hStore greatest)
         Authority a (Revision c) k (Revision st) = hAuthority hdr
@@ -497,9 +539,11 @@ spec = describe "closures through the page-resident store" $ do
     small ← workedIn tight
     let begun run = must (begin run (entriesOf run [(tile 8 8 4, stone)]))
     (halfway, why) ← begun roomy >>= must . runOut (Pace standardBounds {bdPages = 3} 0) (runEnv roomy)
+    (_, short) ← begun roomy >>= must . runOut (Pace standardBounds {bdReserve = 1, bdReserveMax = 1} 6) (runEnv roomy)
     -- the refusal says what the unit needs and what it may have
-    let figures = [(need', limit) | Just rest ← map (stripPrefix "TxnPagesExceeded ") (tails why), [(need', rest')] ← [reads rest ∷ [(Int, String)]], [(limit, _)] ← [reads rest' ∷ [(Int, String)]]]
-    figures `shouldSatisfy` \case [(need', 3)] → need' > 3; _ → False
+    let figures name from = [(need', limit) | Just rest ← map (stripPrefix name) (tails from), [(need', rest')] ← [reads rest ∷ [(Int, String)]], [(limit, _)] ← [reads rest' ∷ [(Int, String)]]]
+    figures "TxnPagesExceeded " why `shouldSatisfy` \case [(need', 3)] → need' > 3; _ → False
+    figures "BookkeepingExceeded " short `shouldSatisfy` \case [(need', 1)] → need' > 1; _ → False
     abandoned halfway >>= given roomy
     (ended, full, tighter) ← begun small >>= must . exhaust slow (runEnv small)
     full `shouldSatisfy` \case DiskFull wanted free kept → wanted + kept > free; _ → False
@@ -530,25 +574,29 @@ spec = describe "closures through the page-resident store" $ do
         column = either (error . show) id (mkColumn 1 2)
         piece = PieceRun (RunValue (BodyExact stone) (Just node))
         phases =
-          [ Seed 1 6 maxBound, Walk maxBound maxBound 5, Scan (Just box), Label box maxBound maxBound 6, OldAreas (Just (KeyArea at)), DeadArea area box, ProbeArea area box, SplitArea area box
+          [ Seed 1 6 (top QueuePlace), Walk (top QueuePlace) (top QueuePlace) 5, Scan (Just box), Label box (top QueuePlace) (top QueuePlace) 6, OldAreas (Just (KeyArea at)), DeadArea area box, ProbeArea area box, SplitArea area box
           , NewAreas (Just box) (Just area), Runs (Just (column, far)) (Just (Open column (far - 1) far piece)), Runs Nothing (Just (Open column 0 1 (PieceAir node))), Todos maxBound, Roots (Just node)
-          , Links (Just link), SourceCheck node (Just link) maxBound (Just box), Counts (Just node), Complete
+          , Links (Just link), SourceCheck node (Just link) (top SourceMember) (Just box), Counts (Just node), Complete
           ]
         two = [CellReplacement at stone slab, CellReplacement (tile 1 2 4) slab stone]
         base = Authority (ArenaId maxBound) (Revision maxBound) (Revision maxBound) (Revision maxBound)
-        states = [(WorkProgress, WorkState (ClosureProgress base two p maxBound maxBound maxBound maxBound maxBound maxBound maxBound maxBound maxBound)) | p ← phases]
+        states = [(WorkProgress, WorkState (ClosureProgress base two p (top PrivateBytes) (top GrownBytes) (top OutputBytes) (top Outputs) (top ChangedCells) (top GainedClasses) maxBound maxBound (top FinishedObligations))) | p ← phases]
         others =
-          [ (WorkBox box, WorkMember (Just box)), (WorkBox box, WorkMember Nothing), (WorkColumn far (-1) 0, WorkMark), (WorkQueue maxBound, WorkWaiting box), (WorkClass box, WorkCounted (Tally True False))
-          , (WorkCount node, WorkNumber maxBound), (WorkDissolved node, WorkMark), (WorkGain box, WorkMark), (WorkOutput link, WorkWrites (Just (RecRoot (Root 1 True))))
+          [ (WorkBox box, WorkMember (Just box)), (WorkBox box, WorkMember Nothing), (WorkColumn far (-1) 0, WorkMark), (WorkQueue (top QueuePlace), WorkWaiting box), (WorkClass box, WorkCounted (Tally True False))
+          , (WorkCount node, WorkNumber (top CountedLinks)), (WorkDissolved node, WorkMark), (WorkGain box, WorkMark), (WorkOutput link, WorkWrites (Just (RecRoot (Root 1 True))))
           , (WorkOutput (KeyArea at), WorkWrites (Just (RecArea (9, 9, 9) node))), (WorkOutput (KeyTodo 4), WorkWrites Nothing)
           ]
+        top ∷ Num a ⇒ Field → a
+        top = fromInteger . snd . fieldRange
         back (key, value) = decodeWork palette key (BS.concat [bytes | (_, Just bytes) ← encodeWork palette key (Just value)])
     map back (states <> others) `shouldBe` map (Just . snd) (states <> others)
     -- a place no step can be at is no progress
-    let placed p = WorkState (ClosureProgress base two p 0 0 0 0 0 0 0 0 0)
+    let placed p = WorkState (ClosureProgress base two p (fst privateRange) 0 0 0 0 0 0 0 0)
     map (\p → back (WorkProgress, placed p)) [Seed 3 0 0, Seed 0 7 0, Walk 0 0 6, Label box 0 0 7, Scan (Just outside), Runs Nothing (Just (Open column 1 1 piece))] `shouldBe` replicate 6 Nothing
     -- nor is a figure that counts what cannot be fewer than none
-    back (WorkProgress, WorkState ((\p → p {progressWrites = -1}) (ClosureProgress base two Complete 0 0 0 0 0 0 0 0 0))) `shouldBe` Nothing
+    map (\change → back (WorkProgress, WorkState (change (ClosureProgress base two Complete (fst privateRange) 0 0 0 0 0 0 0 0)))) [\p → p {progressWrites = -1}, \p → p {progressBytes = 0}, \p → p {progressBytes = maxBound}, \p → p {progressGrown = minBound}] `shouldBe` replicate 4 Nothing
+    -- nor is a queue whose end is before its head, or a count no history can hold
+    map back [(WorkProgress, placed (Walk 2 1 0)), (WorkCount node, WorkNumber maxBound)] `shouldBe` [Nothing, Nothing]
     -- nor is a box outside the world one a build has
     map back [(WorkQueue 0, WorkWaiting outside), (WorkBox box, WorkMember (Just outside))] `shouldBe` [Nothing, Nothing]
     let keys = map fst others

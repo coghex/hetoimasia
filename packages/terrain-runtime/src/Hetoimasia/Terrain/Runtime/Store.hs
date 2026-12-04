@@ -46,7 +46,7 @@
 --                       inspection for discovery ('windowWorkAtLeast'); a standalone removal is atomic
 --                       and reads no limit. The unit needs a bounded window, so the retry ends with
 --                       the work done and never in a refusal
---   'Refused' ('Capacity' ('LooseExceeded' _)) -> shrink like any other batch; at the smallest unit run
+--   'Refused' ('Capacity' ('LooseExceeded' _ _)) -> shrink like any other batch; at the smallest unit run
 --                       maintenance, then plan again
 --   'Refused' why    -> 'classifyPlan' (in "Hetoimasia.Terrain.Runtime.Store.Admission")
 -- @
