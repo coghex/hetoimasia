@@ -90,6 +90,20 @@ removeAndPublish io store tile = do
     Blocked _ → fail "settle returned a wait"
     More → fail "settle returned a step"
 
+-- | Remove one cell as the owner does: a removal told to wait is tried again after a maintenance transaction.
+removeMaintained ∷ Io → Store → TileCoord → IO Store
+removeMaintained io store0 tile = go (8 ∷ Int) store0
+  where
+    go n store = removeAndPublish io store tile >>= \case
+      Right store' → pure store'
+      Left MaintenanceFirst | n > 0 → do
+        (store', _, progress) ← settle io store (start store (maintenancePlanner store))
+        case progress of
+          ReadyToPublish tid _ → either (fail . show) (go (n - 1) . snd) (publish tid store')
+          Finished d → fail ("maintenance ended as " <> show d)
+          _ → fail "settle returned a step or a wait"
+      Left d → fail ("a removal ended without publishing: " <> show d)
+
 -- | Narrow one cell to a corner mask through the runner and publish when it is ready, as 'removeAndPublish' does.
 narrowAndPublish ∷ Io → Store → TileCoord → CornerMask → IO (Either Done Store)
 narrowAndPublish io store tile target = do
@@ -195,20 +209,8 @@ spec = describe "the owner's transaction runner, through the production storage 
             Left MaintenanceFirst → pure (store, t)
             Left other → fail ("an edit ended as " <> show other)
           edits _ [] = fail "no edit was told to wait for maintenance"
-          -- maintenance alone, until the edit is taken
-          retried n store t
-            | n > (8 ∷ Int) = fail "maintenance made no room"
-            | otherwise = do
-                (store', _, progress) ← settle io store (start store (maintenancePlanner store))
-                kept ← case progress of
-                  ReadyToPublish tid _ → either (fail . show) (pure . snd) (publish tid store')
-                  other → fail ("maintenance was not planned: " <> show (finishedOf other))
-                removeAndPublish io kept t >>= \case
-                  Right done → pure done
-                  Left MaintenanceFirst → retried (n + 1) kept t
-                  Left other → fail ("the edit ended as " <> show other)
       (full, waiting) ← edits store0 scattered
-      final ← retried 0 full waiting
+      final ← removeMaintained io full waiting
       storeVersion final `shouldSatisfy` (> storeVersion full)
   it "writes exactly the plan's pages to the file, at the plan's page numbers" $
     withArena $ \env io store → do
@@ -343,9 +345,9 @@ spec = describe "the owner's transaction runner, through the production storage 
             columns = [columnAt 3 2, columnAt 2 2, columnAt 9 9]
         (store, ref) ← foldM
           ( \(s, r) tile → do
-              out ← removeAndPublish io s tile
+              s' ← removeMaintained io s tile
               r' ← refRemove r tile
-              either (\d → fail ("a removal ended without publishing: " <> show d)) (\s' → pure (s', r')) out
+              pure (s', r')
           )
           (store0, newRetained (ArenaId 1))
           tiles
@@ -363,16 +365,16 @@ spec = describe "the owner's transaction runner, through the production storage 
           Right _ → expectationFailure "more readers than the store allows were taken"
     it "restarts a read that fills a small window with fewer records, and fails closed below what one lookup needs" $
       withArena $ \_ io store0 → do
-        let tiles = [tileAt x 2 3 | x ← [0 .. 999]]
+        let tiles = [tileAt x 2 3 | x ← [0 .. 599]]
         (store, ref) ← foldM
           ( \(s, r) tile → do
-              out ← removeAndPublish io s tile
+              s' ← removeMaintained io s tile
               r' ← refRemove r tile
-              either (\d → fail ("a removal ended without publishing: " <> show d)) (\s' → pure (s', r')) out
+              pure (s', r')
           )
           (store0, newRetained (ArenaId 1))
           tiles
-        let columns = [columnAt x 2 | x ← [0, 400, 999]]
+        let columns = [columnAt x 2 | x ← [0, 300, 599]]
         -- the pages a full-width ranged read touches when the reader may pin all it may
         (_, wide, widePeak) ← gatherRuns io gatherPinLimit store columns
         wide `shouldBe` Right (refRuns ref columns)
@@ -394,8 +396,7 @@ spec = describe "the owner's transaction runner, through the production storage 
     it "ends a column with no runs at the first key of a later column: the read keeps nothing and reads no more pages than a read of that later column" $
       withArena $ \env io store0 → do
         store ← foldM
-          ( \s tile → removeAndPublish io s tile >>= either (\d → fail ("a removal ended without publishing: " <> show d)) pure
-          )
+          (removeMaintained io)
           store0
           [tileAt x 2 3 | x ← [0 .. 519]]
         let readCount = atomically (countEvents (envProbe env) isRead)

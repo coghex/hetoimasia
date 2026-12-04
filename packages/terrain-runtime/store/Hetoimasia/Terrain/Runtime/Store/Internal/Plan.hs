@@ -1245,7 +1245,7 @@ applyWrites palette edit0 roots0 writes = do
       old ← case before of
         Nothing → Right Nothing
         Just v → maybe (refuse (Integrity (RecordsContradict tree))) (Right . Just) (decodeValue palette key v)
-      (root', edit2) ← phase edit1 (maybe (deleteKey tree root kb) (insertKey tree root kb . encodeValue palette) mrec) >>= \(r, e) → case key of
+      (root', edit2) ← phase edit1 (if tree == TreeTodo then maybe (deleteKey tree root kb) (insertKey tree root kb . encodeValue palette) mrec else writeKnown tree root kb before (encodeValue palette <$> mrec)) >>= \(r, e) → case key of
         KeyArea lower → indexArea lower old mrec (r, e)
         _ → Right (r, e)
       let named = maybe [] (recordBounds key)
@@ -1276,46 +1276,56 @@ indexArea lower old new start = case (upperOf old, upperOf new) of
 -- | The record trees' roots while a plan stages them.
 type RecordRoots = Map.Map TreeId (Maybe Ref)
 
--- | Add changes of boundary counts to those held, which stay in one leaf. An explicit edit that finds no room waits for maintenance. A
+-- | Add changes of boundary counts to those held, which are one leaf. An explicit edit that finds no room waits for maintenance. A
 -- batch is larger than one, and can shrink: it writes everything held into the boundary order itself.
 holdChanges ∷ Bool → [(ByteString, Int)] → RecordRoots → Edit → P (RecordRoots, Edit)
-holdChanges batch changes roots0 edit0 = do
-  (root1, edit1) ← foldM add (join (Map.lookup TreePending roots0), edit0) changes
-  (held, edit2) ← phase edit1 (rangeKeys TreePending root1 False BS.empty Nothing (maxPendingEntries + 1))
-  let staged = Map.insert TreePending root1 roots0
-  if length held <= maxPendingEntries
-    then Right (staged, edit2)
-    else if batch then foldPending maxBound edit2 staged else refuse (Capacity (UpkeepExceeded (length held)))
-  where
-    add (root, edit) (key, change) = do
-      (before, edit1) ← phase edit (lookupKeyWith True TreePending root key)
-      was ← maybe (Right 0) (maybe (refuse (Integrity (RecordsContradict TreePending))) Right . decodeBoundChange) before
-      let now = toInteger was + toInteger change
-      if now == 0
-        then phase edit1 (deleteKey TreePending root key)
-        else
-          if now > toInteger (maxBound ∷ Int32) || now < toInteger (minBound ∷ Int32)
-            then refuse (Integrity (RecordsContradict TreePending))
-            else phase edit1 (insertKey TreePending root key (encodeBoundChange (fromInteger now)))
+holdChanges _ [] roots edit = Right (roots, edit)
+holdChanges batch changes roots edit0 = do
+  (held, edit) ← heldChanges roots edit0
+  let after = Map.filter (/= 0) (Map.unionWith (+) (Map.fromAscList held) (Map.fromList (map (fmap toInteger) changes)))
+  if Map.size after <= maxPendingEntries
+    then keepChanges (Map.toAscList after) roots edit
+    else if batch then foldM foldChange (roots, edit) (Map.toAscList after) >>= uncurry (keepChanges []) else refuse (Capacity (UpkeepExceeded (Map.size after)))
 
 -- | Fold the first changes held into the boundary order.
 foldPending ∷ Int → Edit → RecordRoots → P (RecordRoots, Edit)
 foldPending n edit0 roots0 = do
-  (held, edit1) ← phase edit0 (rangeKeys TreePending (root TreePending roots0) False BS.empty Nothing n)
-  foldM one (roots0, edit1) held
-  where
-    root t = join . Map.lookup t
-    one (roots, edit) (key, v) = do
-      change ← maybe (refuse (Integrity (RecordsContradict TreePending))) Right (decodeBoundChange v)
-      (before, edit1) ← phase edit (lookupKeyWith True TreeOrder (root TreeOrder roots) key)
-      count ← maybe (Right 0) (maybe (refuse (Integrity (RecordsContradict TreeOrder))) Right . decodeBoundCount) before
-      let now = toInteger count + toInteger change
-      (order, edit2) ←
-        if now < 0
-          then refuse (Integrity (RecordsContradict TreeOrder))
-          else phase edit1 $ if now == 0 then deleteKey TreeOrder (root TreeOrder roots) key else insertKey TreeOrder (root TreeOrder roots) key (encodeBoundCount (fromInteger now))
-      (pending, edit3) ← phase edit2 (deleteKey TreePending (root TreePending roots) key)
-      Right (Map.insert TreePending pending (Map.insert TreeOrder order roots), edit3)
+  (held, edit) ← heldChanges roots0 edit0
+  foldM foldChange (roots0, edit) (take n held) >>= uncurry (keepChanges (drop n held))
+
+-- | The changes held, in key order.
+heldChanges ∷ RecordRoots → Edit → P ([(ByteString, Integer)], Edit)
+heldChanges roots edit0 = do
+  (held, edit) ← phase edit0 (rangeKeys TreePending (join (Map.lookup TreePending roots)) False BS.empty Nothing (maxPendingEntries + 1))
+  changes ← mapM (\(k, v) → maybe (refuse (Integrity (RecordsContradict TreePending))) (Right . (k,) . toInteger) (decodeBoundChange v)) held
+  Right (changes, edit)
+
+-- | Hold these changes and no others.
+keepChanges ∷ [(ByteString, Integer)] → RecordRoots → Edit → P (RecordRoots, Edit)
+keepChanges changes roots edit0
+  | any ((\c → c > toInteger (maxBound ∷ Int32) || c < toInteger (minBound ∷ Int32)) . snd) changes = refuse (Integrity (RecordsContradict TreePending))
+  | otherwise = do
+      (root, edit) ← phase edit0 (replaceLeaf TreePending (join (Map.lookup TreePending roots)) (map (fmap (encodeBoundChange . fromInteger)) changes))
+      Right (Map.insert TreePending root roots, edit)
+
+-- | Make one change in the boundary order.
+foldChange ∷ (RecordRoots, Edit) → (ByteString, Integer) → P (RecordRoots, Edit)
+foldChange (roots, edit0) (key, change) = do
+  let root = join (Map.lookup TreeOrder roots)
+  (before, edit1) ← phase edit0 (lookupKeyWith True TreeOrder root key)
+  count ← maybe (Right 0) (maybe (refuse (Integrity (RecordsContradict TreeOrder))) Right . decodeBoundCount) before
+  let now = toInteger count + change
+  (order, edit2) ←
+    if now < 0
+      then refuse (Integrity (RecordsContradict TreeOrder))
+      else phase edit1 (writeKnown TreeOrder root key before (if now == 0 then Nothing else Just (encodeBoundCount (fromInteger now))))
+  Right (Map.insert TreeOrder order roots, edit2)
+
+-- | Write a key whose value the plan has just looked up, as 'insertKey' and 'deleteKey' do.
+writeKnown ∷ TreeId → Maybe Ref → ByteString → Maybe ByteString → Maybe ByteString → M (Maybe Ref)
+writeKnown tree root key before after
+  | before == after = pure root
+  | otherwise = maybe (deleteKey tree root key) (insertAbsentKey tree root key) after
 
 -- | Plan one maintenance transaction: fold boundary changes while more are held than an edit leaves room for, unless the loose list
 -- must be drained first or the backlog has no room for the pages a fold replaces, and otherwise reclaim.
@@ -1323,7 +1333,7 @@ planMaintenancePinned ∷ Bounds → StoreConfig → StoreIdentity → Roots →
 planMaintenancePinned bounds cfg ident roots pins win0
   | Just kind ← ended, length (rLoose roots) <= looseSoftCap = drain kind
   | isNothing (rPending roots) || building || length (rLoose roots) > looseSoftCap || rRetiredPages roots + foldRetired > fromIntegral maxRetiredPages = reclaim
-  | otherwise = case heldChanges of
+  | otherwise = case heldCount of
       Left out → settleAt bounds fp win (Left out)
       Right n
         | n > pendingSoftCap, Just next ← nextAuthority (hAuthority (rHeader roots)) False False → fold' next
@@ -1346,7 +1356,7 @@ planMaintenancePinned bounds cfg ident roots pins win0
     fp = fingerprintOf ident roots pins
     win = windowFactsFor fp (windowTrust (rootTrust roots ++ concatMap pinTrust pins) (windowBelow (rHw roots) win0))
     foldRetired = fromIntegral maxListPages
-    heldChanges = do
+    heldCount = do
       checkWindow bounds ident roots win
       length . fst <$> phase (planEdit bounds overlayBudgetRecord win) (rangeKeys TreePending (fmap Disk (rPending roots)) False BS.empty Nothing (pendingSoftCap + 1))
     fold' next =
@@ -1950,17 +1960,16 @@ boundAt win rootFor kind axis up = go
 providerFacts ∷ Window → Header → (TreeId → Maybe PageNo) → Provider
 providerFacts win hdr rootFor =
   paged
-    { fetchRecord = \key → case windowReadRecord key win of
-        Just (Just r) → Found r
-        Just Nothing → Absent
-        Nothing → fetchRecord paged key
-    , fetchFloorRun = \col z → case windowReadFloor (col, z) win of
-        Just (Just found) → Found found
-        Just Nothing → Absent
-        Nothing → fetchFloorRun paged col z
+    { fetchRecord = \key → known (windowReadRecord key win) (fetchRecord paged key)
+    , fetchFloorRun = \col z → known (windowReadFloor (col, z) win) (fetchFloorRun paged col z)
+    , fetchArea = \tile → known (windowReadArea tile win) (fetchArea paged tile)
+    , fetchNext = \after → known (windowReadNext after win) (fetchNext paged after)
+    , fetchBound = \kind axis up v → known (windowReadBound kind axis up v win) (fetchBound paged kind axis up v)
     }
   where
     paged = providerFor win hdr rootFor
+    known ∷ Maybe (Maybe a) → Fetch a → Fetch a
+    known fact page = maybe page (maybe Absent Found) fact
 
 -- | Why a lookup is unavailable: the page to fetch, or an integrity failure. The lookup is made again
 -- as it was asked, so a suspension names the page that lookup waits for.

@@ -20,7 +20,7 @@
 --             val  0 size(8) known(1)                    10   -- RecRoot
 --                  1 node-key                            53   -- RecChild
 -- TreeTodo    key  sequence(8)                            8
---             val  tile(24) done(1)                      25   -- done in 0 .. 5; 0 only after a closure
+--             val  tile(24) done(1)                      25   -- done in 0 .. 6; 0 only after a closure
 -- TreeFree    key  start page(8)                          8
 --             val  length(8)                              8   -- at least 1
 -- TreeRetire  key  0x00 version(8)                         9   -- an entry: the version that replaced the pages
@@ -28,9 +28,9 @@
 --             val  list page(8) count(2) done(2)         12   -- 1 <= count <= 505, done < count
 -- TreeOrder   key  kind-and-axis(1) coordinate(8)          9   -- a boundary: 0 .. 5
 --             val  count(8)                                8   -- the records that name it, at least 1
---             key  8 class(3)                              4   -- a size class: the power of two each side is at most
---             val  count(8)                                8   -- the areas of that class, at least 1
---             key  9 class(3) cell(24) tile(24)           52   -- a cell of a class an area touches, and the area's lower end
+--             key  8 group(3)                              4   -- a group of size classes: each side's class over 3
+--             val  count(8)                                8   -- the areas of that group, at least 1
+--             key  9 group(3) block(24) class(3) cell(6) tile(24) 61 -- a cell an area touches, within its block, and the area's lower end
 --             val  upper(24)                              24
 --             key  0x10 tile(24)                          25   -- KeyArea
 --             val  upper(24) revision(8) tile(24) known(1) 57  -- RecArea: the node is always a RebuiltNode

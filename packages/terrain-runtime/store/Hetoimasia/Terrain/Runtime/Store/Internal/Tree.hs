@@ -83,6 +83,9 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Tree
   , noReadFacts
   , windowReadRecord
   , windowReadFloor
+  , windowReadArea
+  , windowReadNext
+  , windowReadBound
   , windowReadFactCount
   , windowReadFactBytes
   , recordFactBytes
@@ -154,6 +157,7 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Tree
     -- * Updates
   , insertKey
   , insertAbsentKey
+  , replaceLeaf
   , deleteKey
 
     -- * Finishing
@@ -187,12 +191,14 @@ import qualified Data.Set as Set
 import Data.Int (Int64)
 import Data.Word (Word32, Word64)
 import Hetoimasia.Terrain.Cell (Column)
-import Hetoimasia.Terrain.Discovery (ReadSet (..), Record, RecordKey (..), RunValue, recordRun, runRecord)
+import Hetoimasia.Terrain.Connectivity (Axis)
+import Hetoimasia.Terrain.Coordinate (TileCoord)
+import Hetoimasia.Terrain.Discovery (Area (..), Boundary, Lookup (..), ReadSet (..), Record (..), RecordKey (..), RunValue, recordRun, runRecord)
 import Hetoimasia.Terrain.Palette (Palette, emptyPalette)
 import Hetoimasia.Terrain.Residency (ArenaId (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format
 import Hetoimasia.Terrain.Runtime.Store.Internal.Page
-import Hetoimasia.Terrain.Runtime.Store.Internal.Records (be64, decodeValue, encodeKey, encodeValue, getBe64, getLe32)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Records (be64, decodeKey, decodeValue, encodeBound, encodeKey, encodeValue, getBe64, getLe32, treeOfKey)
 
 -- ---------------------------------------------------------------------------
 -- Window
@@ -249,12 +255,14 @@ data Window = Window
   -- proofs (see 'Facts'): trusted only for the fingerprint they were read against.
   , wReadFloors ∷ !(Map ShortByteString ShortByteString)
   -- ^ The floor-run answers of the same reads.
+  , wReadOrdered ∷ !(Map ShortByteString ShortByteString)
+  -- ^ Their answers to area and ordered lookups.
   }
   deriving stock (Eq, Show)
 
 -- | An empty window for a store and a version.
 emptyWindow ∷ StoreIdentity → Word64 → Window
-emptyWindow ident v = Window ident v Map.empty Map.empty maxBound False Map.empty Nothing Set.empty maxBound Map.empty Map.empty
+emptyWindow ident v = Window ident v Map.empty Map.empty maxBound False Map.empty Nothing Set.empty maxBound Map.empty Map.empty Map.empty
 
 -- | The window of a version whose used page space is the first @n@ pages: a
 -- reference to a page at or past @n@ is refused, never read.
@@ -347,22 +355,30 @@ data Fingerprint = Fingerprint !StoreIdentity !Word64 ![(PageNo, Word32)] ![(Wor
 data Facts = Facts !Fingerprint ![Fact] !PackedReads
   deriving stock (Eq, Show)
 
--- | The record and floor facts a plan read, as the bytes the pages hold: two maps from the encoded key to the encoded value (the
--- EMPTY value for an absent answer; a floor answer is its 17 bytes). The form a window holds them in.
-data PackedReads = PackedReads !(Map ShortByteString ShortByteString) !(Map ShortByteString ShortByteString)
+-- | What a plan read, as the bytes the pages hold: maps of the records, of the floors and of the areas and ordered lookups, from the
+-- encoded question to the encoded answer (the EMPTY value for an absent one). The form a window holds them in.
+data PackedReads = PackedReads !(Map ShortByteString ShortByteString) !(Map ShortByteString ShortByteString) !(Map ShortByteString ShortByteString)
   deriving stock (Eq, Show)
 
 -- | No read facts: what a proof checkpoint carries (it made proofs, not reads).
 noReadFacts ∷ PackedReads
-noReadFacts = PackedReads Map.empty Map.empty
+noReadFacts = PackedReads Map.empty Map.empty Map.empty
 
 -- | Pack what a plan read: the ONLY place the typed records of a read set are turned into facts.
 packReads ∷ Palette → ReadSet → PackedReads
--- the store's histories hold no closure, so its reads hold no point or ordered lookup
-packReads palette (ReadSet rs fl _ _ _) =
+packReads palette (ReadSet rs fl areas nexts bounds) =
   PackedReads
     (Map.fromList [(packKey k, maybe SBS.empty (toShort . encodeValue palette) v) | (k, v) ← rs])
     (Map.fromList [(packKey (KeyRun c z), floorFact palette v) | ((c, z), v) ← fl])
+    ( Map.fromList $
+        [(packLookup (LookupArea t), answer (\(Area lower upper node) → keyed (KeyArea lower) (RecArea upper node)) a) | (t, a) ← areas]
+          <> [(packLookup (LookupNext after), answer (uncurry keyed) a) | (after, a) ← nexts]
+          <> [(packLookup (LookupBound kind axis up v), answer (be64 . fromIntegral) a) | ((kind, axis, up, v), a) ← bounds]
+    )
+  where
+    answer ∷ (a → ByteString) → Maybe a → ShortByteString
+    answer f = maybe SBS.empty (toShort . f)
+    keyed key record = let k = encodeKey key in BS.concat [BS.pack [treeCode (treeOfKey key), fromIntegral (BS.length k)], k, encodeValue palette record]
 
 -- | Facts made from what a plan established and read: the reads are packed here, at creation.
 factsOf ∷ Fingerprint → [Fact] → ReadSet → Facts
@@ -374,12 +390,12 @@ packedFactBytes k v = SBS.length k + SBS.length v + readFactOverheadBytes
 
 -- | The accounted bytes of packed reads, counted from what is held.
 packedReadsBytes ∷ PackedReads → Int
-packedReadsBytes (PackedReads rs fl) = sum [packedFactBytes k v | m ← [rs, fl], (k, v) ← Map.toList m]
+packedReadsBytes (PackedReads rs fl os) = sum [packedFactBytes k v | m ← [rs, fl, os], (k, v) ← Map.toList m]
 
 -- | How many of the packed reads the window does not carry yet, and their accounted bytes.
 packedReadsFresh ∷ PackedReads → Window → (Int, Int)
-packedReadsFresh (PackedReads rs fl) w =
-  let new = [packedFactBytes k v | (k, v) ← Map.toList rs, not (Map.member k (wReadRecords w))] <> [packedFactBytes k v | (k, v) ← Map.toList fl, not (Map.member k (wReadFloors w))]
+packedReadsFresh (PackedReads rs fl os) w =
+  let new = [packedFactBytes k v | (m, held) ← [(rs, wReadRecords w), (fl, wReadFloors w), (os, wReadOrdered w)], (k, v) ← Map.toList m, not (Map.member k held)]
    in (length new, sum new)
 
 -- | What the accounted fingerprint of a facts value is: the store identity, the version, five root checksums and up to
@@ -429,23 +445,23 @@ memoBoundBytes len = 48 + 8 * ((len + 7) `div` 8)
 -- version, trust, work and used space, holding none of the pages or probes of the old one and the facts the
 -- plan established (added to those it already had when they were proven against the same state).
 windowCheckpoint ∷ Facts → Window → Window
-windowCheckpoint (Facts fp fs (PackedReads rs fl)) w =
+windowCheckpoint (Facts fp fs (PackedReads rs fl os)) w =
   let same = wFacts w == Just fp
       -- I2: a checkpoint that REDUCES the work (it carries the smaller limit, 'FactChunk') releases all the state of the batch it abandons: the memos,
       -- the proofs and the packed reads its window held, keeping only what the smaller batch is funded for, which is nothing yet. Any other
       -- checkpoint hands on the memos the plan made or used (those it did not touch are released here) and keeps its proofs and reads.
       reduces = same && not (null [() | FactChunk _ ← fs])
       kept = if same && not reduces then Set.filter (not . isMemo) (wProven w) else Set.empty
-      keptR = if same && not reduces then wReadRecords w else Map.empty
-      keptF = if same && not reduces then wReadFloors w else Map.empty
+      keptOf held = if same && not reduces then held w else Map.empty
    in w
         { wPages = Map.empty
         , wProbes = Map.empty
         , wFacts = Just fp
         , wProven = settled (Set.union kept (Set.fromList fs))
         , wWork = foldr (\f acc → case f of FactChunk n → min n acc; _ → acc) (wWork w) fs
-        , wReadRecords = Map.union rs keptR
-        , wReadFloors = Map.union fl keptF
+        , wReadRecords = Map.union rs (keptOf wReadRecords)
+        , wReadFloors = Map.union fl (keptOf wReadFloors)
+        , wReadOrdered = Map.union os (keptOf wReadOrdered)
         }
 
 -- | The facts without the progress of a proof that is complete: a 'FactOutOf' of a page whose 'FactUnreachable' or 'FactRetirable'
@@ -458,7 +474,7 @@ settled fs = Set.filter live fs
 
 -- | The window, with the facts it carries kept only if they were proven against this state.
 windowFactsFor ∷ Fingerprint → Window → Window
-windowFactsFor fp w = if wFacts w == Just fp then w else w {wFacts = Nothing, wProven = Set.empty, wReadRecords = Map.empty, wReadFloors = Map.empty}
+windowFactsFor fp w = if wFacts w == Just fp then w else w {wFacts = Nothing, wProven = Set.empty, wReadRecords = Map.empty, wReadFloors = Map.empty, wReadOrdered = Map.empty}
 
 -- | Whether the window carries a fact (after 'windowFactsFor').
 windowKnows ∷ Fact → Window → Bool
@@ -486,14 +502,35 @@ windowReadFloor (c, z) w = case Map.lookup (packKey (KeyRun c z)) (wReadFloors w
     | SBS.null v → Just Nothing
     | otherwise → Just <$> unpackRun (windowPalette w) c v
 
--- | How many record and floor facts the window carries.
+-- | The same for the area that holds a tile.
+windowReadArea ∷ TileCoord → Window → Maybe (Maybe Area)
+windowReadArea tile w = windowReadLookup (LookupArea tile) w $ \v → case unpackKeyed (windowPalette w) v of
+  Just (KeyArea lower, RecArea upper node) → Just (Area lower upper node)
+  _ → Nothing
+
+-- | The same for the record of the least key above one.
+windowReadNext ∷ Maybe RecordKey → Window → Maybe (Maybe (RecordKey, Record))
+windowReadNext after w = windowReadLookup (LookupNext after) w (unpackKeyed (windowPalette w))
+
+-- | The same for a boundary.
+windowReadBound ∷ Boundary → Axis → Bool → Int64 → Window → Maybe (Maybe Int64)
+windowReadBound kind axis up v w = windowReadLookup (LookupBound kind axis up v) w (\b → if BS.length b == 8 then Just (fromIntegral (getBe64 b 0)) else Nothing)
+
+windowReadLookup ∷ Lookup → Window → (ByteString → Maybe a) → Maybe (Maybe a)
+windowReadLookup asked w back = case Map.lookup (packLookup asked) (wReadOrdered w) of
+  Nothing → Nothing
+  Just v
+    | SBS.null v → Just Nothing
+    | otherwise → Just <$> back (fromShort v)
+
+-- | How many answers the window carries as facts.
 windowReadFactCount ∷ Window → Int
-windowReadFactCount w = Map.size (wReadRecords w) + Map.size (wReadFloors w)
+windowReadFactCount w = Map.size (wReadRecords w) + Map.size (wReadFloors w) + Map.size (wReadOrdered w)
 
 -- | The RAM the read facts of the window hold: the bytes of every packed key and value plus the entry around them
 -- ('readFactOverheadBytes'), counted from what is held.
 windowReadFactBytes ∷ Window → Int
-windowReadFactBytes w = sum [SBS.length k + SBS.length v + readFactOverheadBytes | m ← [wReadRecords w, wReadFloors w], (k, v) ← Map.toList m]
+windowReadFactBytes w = sum [SBS.length k + SBS.length v + readFactOverheadBytes | m ← [wReadRecords w, wReadFloors w, wReadOrdered w], (k, v) ← Map.toList m]
 
 -- | A read fact is held PACKED, as the bytes the pages hold: its key and value as two compact, unpinned byte arrays in a map, never
 -- as the decoded Haskell values (a source node key and child are hundreds of bytes of constructors and thunks). A floor query is
@@ -505,6 +542,24 @@ windowReadFactBytes w = sum [SBS.length k + SBS.length v + readFactOverheadBytes
 -- (@Codec@: \"a present record never encodes to an empty value\").
 packKey ∷ RecordKey → ShortByteString
 packKey = toShort . encodeKey
+
+-- | The question of an area or ordered lookup: its kind, then its arguments.
+packLookup ∷ Lookup → ShortByteString
+packLookup = toShort . \case
+  LookupArea tile → BS.cons 0 (encodeKey (KeyArea tile))
+  LookupNext Nothing → BS.singleton 1
+  LookupNext (Just key) → BS.cons 1 (BS.cons (treeCode (treeOfKey key)) (encodeKey key))
+  LookupBound kind axis up v → BS.cons 2 (BS.cons (fromIntegral (fromEnum up)) (encodeBound kind axis v))
+  LookupRecord key → BS.cons 3 (encodeKey key)
+  LookupFloor column v → BS.cons 4 (encodeKey (KeyRun column v))
+
+-- | A key and its record from a packed answer: the code of the key's tree, its length, and the two.
+unpackKeyed ∷ Palette → ByteString → Maybe (RecordKey, Record)
+unpackKeyed palette b = do
+  tree ← if BS.length b > 2 then lookup (BS.index b 0) [(treeCode t, t) | t ← recordTrees] else Nothing
+  let (k, v) = BS.splitAt (fromIntegral (BS.index b 1)) (BS.drop 2 b)
+  key ← decodeKey tree k
+  (key,) <$> decodeValue palette key v
 
 -- | The packed fact of a floor answer: the empty value for none, else the run's lower end and its encoded value (the upper end, the
 -- tag, the payload and the node it names), which is at least 17 bytes. The value is decoded again with the palette the window
@@ -1358,7 +1413,7 @@ insertKey tree root k v = do
   if existing == Just v then pure root else insertAbsentKey tree root k v
 
 -- | 'insertKey' of a key the caller has PROVEN absent from the tree (a fact of the committed roots, 'FactNotIndexed', and the key is
--- one no earlier write of the plan made): it looks nothing up, so reads no neighbour, and descends to the leaf alone.
+-- one no earlier write of the plan made) or has just looked up: it looks nothing up, so reads no neighbour, and descends to the leaf alone.
 insertAbsentKey ∷ TreeId → Maybe Ref → ByteString → ByteString → M (Maybe Ref)
 insertAbsentKey tree root k v =
   case root of
@@ -1406,6 +1461,16 @@ insertAbsentKey tree root k v =
           | maybe False (k0 <) lo → stop (Bad KeyOrder (refPage ref))
           | maybe False (\h → last ks >= h) hi → stop (Bad KeyOrder (refPage ref))
           | otherwise → pure node
+
+-- | Replace every entry of a tree that is one leaf.
+replaceLeaf ∷ TreeId → Maybe Ref → [(ByteString, ByteString)] → M (Maybe Ref)
+replaceLeaf _ Nothing [] = pure Nothing
+replaceLeaf tree Nothing es = Just <$> fresh (Node tree 0 (NLeaf es))
+replaceLeaf tree (Just r) es = do
+  n ← load tree Nothing r
+  case nBody n of
+    NLeaf _ → exitNode tree r n (NLeaf es) >>= exitRoot tree
+    NInner _ → stop (Invariant tree)
 
 firstSep ∷ [(ByteString, a)] → Maybe ByteString
 firstSep ((s, _) : _) = Just s

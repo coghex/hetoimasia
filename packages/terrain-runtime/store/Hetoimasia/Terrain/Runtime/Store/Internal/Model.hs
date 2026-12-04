@@ -143,6 +143,7 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Model
   , readerRangeFold
   , PinRefusal (..)
   , readerProviderFor
+  , readerCheckpoint
   , readerMissing
 
     -- * Growth
@@ -174,7 +175,7 @@ import Data.ByteString (ByteString)
 import Data.List (nub)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (isJust, isNothing)
+import Data.Maybe (isJust)
 import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Word (Word64)
@@ -191,10 +192,11 @@ import Hetoimasia.Terrain.Discovery
   , ClosureStep (..)
   , ClosureUnfinished (..)
   , Env
+  , Fetch (..)
   , Header (..)
   , Lookup (..)
   , NarrowOutcome (NarrowRefused, NarrowStaged, NarrowSuspended)
-  , Provider
+  , Provider (..)
   , ReadSet (..)
   , Record
   , RunValue
@@ -706,10 +708,9 @@ readPhase s win0 =
       win = windowFactsFor fp win0
    in (fp, win, providerFacts (below s win) (rHeader (sRoots s)) (committedRoot s))
 
--- | How many of the records a read phase resolved the window does not carry as facts yet.
+-- | How many of the answers a read phase was given the window does not carry as facts yet.
 newReadFacts ∷ Window → ReadSet → Int
-newReadFacts win (ReadSet rs fl _ _ _) =
-  length [() | (k, _) ← rs, isNothing (windowReadRecord k win)] + length [() | (q, _) ← fl, isNothing (windowReadFloor q win)]
+newReadFacts win rs = fst (packedReadsFresh (packReads (windowPalette win) rs) win)
 
 -- | A read phase's checkpoint: every record it resolved, as facts the next window carries. With no new fact it is the typed window
 -- result (the window cannot hold one read, so no retry helps); with more facts than the plan's RAM may hold it is the shrinkable
@@ -1109,7 +1110,33 @@ data PinRefusal = PinStale | PinWindow !WindowRefusal
 readerProviderFor ∷ Store → ReaderToken → Window → Either PinRefusal Provider
 readerProviderFor s tok win = do
   p ← either (const (Left PinStale)) Right (pinsOf s tok)
-  maybe (Right (providerFor (pinView p win) (pinHeader p) (rootsOfPins p))) (Left . PinWindow) (windowRefusal (sIdent s) (pinVersion p) win)
+  maybe (Right (providerFacts (pinView p (windowFactsFor (readerFingerprint s p) win)) (pinHeader p) (rootsOfPins p))) (Left . PinWindow) (windowRefusal (sIdent s) (pinVersion p) win)
+
+-- | What the answers a reader's window carries were read from.
+readerFingerprint ∷ Store → Pins → Fingerprint
+readerFingerprint s p = Fingerprint (sIdent s) (pinVersion p) (pinTrust p) []
+
+-- | A reader's window with none of its pages, which carries its answers to these lookups; 'Nothing' when it carried each already or
+-- answers none. A read that fills its window goes on from what it was told.
+readerCheckpoint ∷ Store → ReaderToken → Window → [Lookup] → Either PinRefusal (Maybe Window)
+readerCheckpoint s tok win asked = do
+  p ← either (const (Left PinStale)) Right (pinsOf s tok)
+  prov ← readerProviderFor s tok win
+  let fp = readerFingerprint s p
+      answers =
+        ReadSet
+          [(k, a) | LookupRecord k ← asked, Just a ← [told (fetchRecord prov k)]]
+          [((c, z), a) | LookupFloor c z ← asked, Just a ← [told (fetchFloorRun prov c z)]]
+          [(t, a) | LookupArea t ← asked, Just a ← [told (fetchArea prov t)]]
+          [(k, a) | LookupNext k ← asked, Just a ← [told (fetchNext prov k)]]
+          [((kind, axis, up, v), a) | LookupBound kind axis up v ← asked, Just a ← [told (fetchBound prov kind axis up v)]]
+  pure (if newReadFacts (windowFactsFor fp win) answers == 0 then Nothing else Just (windowCheckpoint (factsOf fp [] answers) win))
+  where
+    told ∷ Fetch a → Maybe (Maybe a)
+    told = \case
+      Found a → Just (Just a)
+      Absent → Just Nothing
+      Unavailable _ → Nothing
 
 -- | Why a pinned record is unavailable: the page to fetch, or an integrity failure.
 readerMissing ∷ Store → ReaderToken → Window → Lookup → Either PinRefusal (Either IntegrityWhy (Maybe PageNo))

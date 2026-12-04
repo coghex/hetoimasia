@@ -11,6 +11,7 @@ module Test.TerrainRuntime.ExactRegional (spec) where
 import Control.Concurrent.STM (atomically)
 import Control.Monad (foldM, forM, forM_)
 import Data.Int (Int64)
+import qualified Data.Map.Strict as Map
 import Hetoimasia.Terrain.Cell (Cell (..), Column, mkColumn, mkMaterialId)
 import Hetoimasia.Terrain.Residency (Revision (..))
 import Hetoimasia.Terrain.Changes (CellReplacement (..), ChangeLimits (..), Changes, ChangeRun (..), changesFromRuns)
@@ -23,6 +24,7 @@ import Hetoimasia.Terrain.Source (Source, defaultSourceLimits, mkSource)
 import Hetoimasia.Terrain.Runtime.Backed.Backend (Closing (..))
 import Hetoimasia.Terrain.Runtime.Backed.RegionCopy (RegionCopy (..), unpackKnowledge, unpackTerrain)
 import Hetoimasia.Terrain.Runtime.Backed.Gather (GProgress (..), PackedRuns (..), chunkRuns, gatherPinLimit, keepRuns, packedRunCount, packedRunList, startGatherChanges, startGatherFloored, stepGather)
+import Hetoimasia.Terrain.Runtime.Backed.Query (QProgress (..), queryOnPin, queryWindow, stepQuery)
 import Hetoimasia.Terrain.Runtime.Backed.Regional (BProgress (..), Build, startBuild, stepBuild)
 import Hetoimasia.Terrain.Runtime.Backed.Surface (changesOfGathered, surfaceCursorAt, surfaceHighest, surfaceProbe, surfaceProbeTop, surfaceStepDown)
 import Hetoimasia.Terrain.Runtime.Backed.Txn (Io (..))
@@ -36,10 +38,11 @@ import Hetoimasia.Terrain.Coordinate (axisFromInteger)
 import Hetoimasia.Terrain.Discovery (Node (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format (StoreIdentity (..), TreeId (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Records (decodeKey, decodeValue, encodeKey, encodeValue)
-import Hetoimasia.Terrain.Runtime.Store.Internal.Model (BuildStep (..), Placed (..), Store, planBuildStep, planClosure, publish, storeHeader, storeWindow)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Model (BuildStep (..), Placed (..), Store, acquireReader, planBuildStep, planClosure, publish, readerVersion, readerWindow, storeHeader, storeWindow)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan (Delta (..), Planned (NoWork))
 import qualified Hetoimasia.Terrain.Runtime.Store.Internal.Plan as Plan
 import Hetoimasia.Terrain.Runtime.Store.Internal.Protocol (Planner)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Tree (windowSize)
 import Test.TerrainRuntime.Heap (Retained (..), retainedBy)
 import Test.Hspec hiding (after, before)
 import qualified Test.TerrainRuntime.Storage.Harness as H
@@ -260,6 +263,34 @@ closureSpec = describe "a regional build over a store that holds a closure" $
       finishBuild io store held >>= judged ident src denv (Scenes.runRef before) tiles
       (fresh, b) ← either (fail . show) pure (startBuild store denv regions)
       finishBuild io fresh b >>= judged ident src denv (Scenes.runRef cut) tiles
+      -- a whole component's readers, and each cell's class through a window too small for the pages the query reads
+      let reads' ∷ (Eq a, Show a) ⇒ Int → (D.Provider → D.Observed a) → Expectation
+          reads' pages q = do
+            answer ← queryWithin pages io store q
+            Right answer `shouldBe` D.observedValue (q (D.retainedProvider (Scenes.runRef cut)))
+      component ← case D.observedValue (D.queryCellClass denv (D.retainedProvider (D.newRetained (D.authArena (D.hAuthority (storeHeader store))))) (tile 5 8 4)) of
+        Right (Just (SrcNode key)) → pure key
+        other → fail ("no source component: " <> show other)
+      reads' 4 (\p → D.queryComponentParts denv p component)
+      reads' 4 (\p → D.queryComponentKnown denv p component)
+      forM_ [tile x 8 4 | x ← [5 .. 11]] $ \t → reads' 2 (\p → D.queryCellClass denv p t)
+
+-- | Run a query over a store's committed version, as the arena's owner does, holding no more pages than given.
+queryWithin ∷ Int → Io → Store → (D.Provider → D.Observed a) → IO a
+queryWithin pages io store q = do
+  (tok, pinned) ← either (fail . show) pure (acquireReader store)
+  window' ← either (fail . show) pure (readerWindow pinned tok)
+  version ← either (fail . show) pure (readerVersion pinned tok)
+  let go query = do
+        windowSize (queryWindow query) `shouldSatisfy` (<= pages)
+        (query', p) ← stepQuery io OwnerRunning pinned query
+        case p of
+          QMore → go query'
+          QBlocked wait → atomically wait >> go query'
+          QDone answer → pure answer
+          QFailed handling → fail ("failed " <> show handling)
+          QDrained → fail "drained"
+  go (queryOnPin pages tok version window' Map.empty q)
 
 runtimeSpec ∷ Spec
 runtimeSpec = describe "a regional build over a store that holds exact runs" $

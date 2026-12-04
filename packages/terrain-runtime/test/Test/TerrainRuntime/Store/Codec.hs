@@ -22,7 +22,7 @@ import System.Timeout (timeout)
 import Data.Word (Word64, Word8)
 import Data.Bits (shiftR)
 import Hetoimasia.Terrain.Cell (Cell (..), mkMaterialId)
-import Hetoimasia.Terrain.Discovery (Authority (..), Header (..), Node (..), ReadSet (..), Record (..), RecordKey (..), Root (..), RunBody (..), RunValue (..), runRecord)
+import Hetoimasia.Terrain.Discovery (Area (..), Authority (..), Boundary (..), Header (..), Node (..), ReadSet (..), Record (..), RecordKey (..), Root (..), RunBody (..), RunValue (..), runRecord)
 import Hetoimasia.Terrain.Shape (mkCornerMask, mkShapeId)
 import Hetoimasia.Terrain.Connectivity (Axis (..), mkComponentKey)
 import Hetoimasia.Terrain.Coordinate (TileCoord (..), axisFromInteger)
@@ -775,7 +775,7 @@ spec = describe "the private page codec against independent bytes" $ do
           refused p = p `shouldSatisfy` (\x → case x of Refused (Invalid UnsupportedRecordKind) → True; _ → False)
       refused (go hdr0 {hAuthority = next, hRebuilt = True})
       refused (go hdr0 {hAuthority = next, hConsumed = 1})
-    it "returns a present and an absent floor answer of every kind through the window as they went in" $ do
+    it "returns a present and an absent answer of every kind of lookup through the window as they went in" $ do
       let recKey = KeyLink (srcNode 1 1 1)
           floors =
             [ ((col, 0), Just (fromInteger levelMin, fromInteger levelMaxExclusive, RunValue BodyAir Nothing))
@@ -785,11 +785,25 @@ spec = describe "the private page codec against independent bytes" $ do
             , ((col, 5), Just (2, 3, RunValue (BodyExact slabCorner) (Just srcFull)))
             , ((col, 6), Just (2, 3, RunValue BodySource (Just born)))
             ]
-          facts = factsOf (Fingerprint identPal 1 [] []) [] (ReadSet [(recKey, Nothing)] floors [] [] [])
+          made = RebuiltNode (Revision 3) (tileAt 1 2 3) True
+          area = Area (tileAt 1 2 3) (4, 5, 6) made
+          areas = [(tileAt 2 3 4, Just area), (tileAt 9 9 9, Nothing)]
+          nexts =
+            [ (Nothing, Just (KeyRun col 5, RecRunWith 6 (RunValue (BodyExact stoneSide) (Just srcFull))))
+            , (Just (KeyRun col 5), Just (KeyLink srcFull, RecChild made))
+            , (Just (KeyTodo 4), Just (KeyArea (tileAt 1 2 3), RecArea (4, 5, 6) made))
+            , (Just (KeyArea (tileAt 1 2 3)), Nothing)
+            ]
+          bounds = [((kind, axis, up, v), a) | kind ← [Content, Name], axis ← [AxisX, AxisZ], (up, v, a) ← [(True, -4, Just 7), (False, -4, Just (-9)), (True, 7, Nothing)]]
+          facts = factsOf (Fingerprint identPal 1 [] []) [] (ReadSet [(recKey, Nothing)] floors areas nexts bounds)
           wAbsent = windowCheckpoint facts (emptyWindow identPal 1)
           wOther = windowCheckpoint facts (emptyWindow ident0 1)
       forM_ floors $ \(q, a) → windowReadFloor q wAbsent `shouldBe` Just a
       windowReadFloor (col, 3) wAbsent `shouldBe` Nothing
+      forM_ areas $ \(t, a) → windowReadArea t wAbsent `shouldBe` Just a
+      forM_ nexts $ \(k, a) → windowReadNext k wAbsent `shouldBe` Just a
+      forM_ bounds $ \((kind, axis, up, v), a) → windowReadBound kind axis up v wAbsent `shouldBe` Just a
+      windowReadArea (tileAt 1 1 1) wAbsent `shouldBe` Nothing
       -- a window made for another palette does not know an answer it cannot read back
       windowReadFloor (col, 1) wOther `shouldBe` Nothing
   where

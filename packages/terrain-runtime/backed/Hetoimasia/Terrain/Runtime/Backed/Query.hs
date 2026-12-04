@@ -6,8 +6,9 @@
 -- the window does not hold is a page to read ('readerMissing' names it), never an absence: the
 -- step submits ONE read job and names the wait; when the page is in the window the query runs
 -- again. A page that contradicts its place is the store's integrity failure (the arena pauses,
--- never fog, air or the source). The window holds at most the pages one reader may pin; a query
--- that needs more fails closed as a defect of the bound.
+-- never fog, air or the source). The window holds at most the pages one reader may pin: a query
+-- that fills it keeps the answers it was given and drops the pages, and one lookup that needs more
+-- fails closed as a defect of the bound.
 --
 -- State, owner, thread, lifetime: as "Hetoimasia.Terrain.Runtime.Backed.Gather": the terrain
 -- owner's, on its one thread, its pin released by 'endQuery' on every exit.
@@ -30,7 +31,7 @@ import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import qualified Data.Text as Text
 import Data.Word (Word64)
-import Hetoimasia.Terrain.Discovery (Observed (..), Provider, Unresolved (..))
+import Hetoimasia.Terrain.Discovery (Lookup, Observed (..), Provider, Unresolved (..))
 import Hetoimasia.Terrain.Runtime.Backed.Backend
 import Hetoimasia.Terrain.Runtime.Backed.Fault
 import Hetoimasia.Terrain.Runtime.Backed.Gather (GatherRefusal (..), gatherPinLimit, lostTicket, supplied)
@@ -51,6 +52,7 @@ import Hetoimasia.Terrain.Runtime.Store.Internal.Model
   , ReaderToken
   , Store
   , acquireReader
+  , readerCheckpoint
   , readerMissing
   , readerProviderFor
   , readerVersion
@@ -58,7 +60,8 @@ import Hetoimasia.Terrain.Runtime.Store.Internal.Model
   , releaseReader
   , storeConfig
   )
-import Hetoimasia.Terrain.Runtime.Store.Internal.Tree (Window, windowSize)
+import Hetoimasia.Terrain.Runtime.Store.Internal.State (windowPageBytes)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Tree (Window, windowReadFactBytes, windowSize)
 
 -- | A pinned query's continuation.
 data Query a = Query
@@ -71,9 +74,10 @@ data Query a = Query
   , qPin ∷ !Int
   -- ^ The pages this query may pin: 'gatherPinLimit' in production.
   , qFresh ∷ !Bool
-  -- ^ The window holds only what this query read: one that fills it then needs more than a reader may
-  -- pin. A query begun on a window an earlier read on the same pin filled starts again on an empty
-  -- window once, instead.
+  -- ^ The window holds only what this query read. A query begun on a window an earlier read on the same
+  -- pin filled starts again on an empty window once.
+  , qAsked ∷ ![Lookup]
+  -- ^ The lookups that waited for a page since the window was last empty, the latest first.
   , qRefused ∷ !(Map PageNo Condition)
   -- ^ Pages a regional build already failed to read, with their cause: a query that needs one fails
   -- with 'HandlePausedFor' that cause and never reads it again. Empty for every other query.
@@ -91,14 +95,14 @@ startQuery ∷ Store → (Provider → Observed a) → Either GatherRefusal (Sto
 startQuery store run = case acquireReader store of
   Left refusal → Left (NoPin refusal)
   Right (token, pinned) → case (readerWindow pinned token, readerVersion pinned token) of
-    (Right window, Right version) → Right (pinned, Query token window version run Nothing False gatherPinLimit True Map.empty)
+    (Right window, Right version) → Right (pinned, Query token window version run Nothing False gatherPinLimit True [] Map.empty)
     _ → Left PinRefused
 
 -- | A query on a pin its caller already holds and keeps (a regional build's one committed version),
 -- through the window an earlier read on that pin left: the caller takes it back with 'queryWindow',
 -- and releases the pin itself ('endQuery' is not called on this query).
 queryOnPin ∷ Int → ReaderToken → Word64 → Window → Map PageNo Condition → (Provider → Observed a) → Query a
-queryOnPin pin token version window refused run = Query token window version run Nothing False pin False refused
+queryOnPin pin token version window refused run = Query token window version run Nothing False pin False [] refused
 
 -- | The window the query reads through, for the next read on the same pin.
 queryWindow ∷ Query a → Window
@@ -147,15 +151,21 @@ stepQuery io closing store q = case qFetch q of
             Right (Right Nothing) → pure (q, QFailed (HandleDefect "a record was missing with no page to read"))
             Right (Right (Just page))
               | Just cause ← Map.lookup page (qRefused q) → pure (q, QFailed (HandlePausedFor cause))
-              | windowSize (qWindow q) >= qPin q, not (qFresh q) →
+              | full, not (qFresh q) →
                   pure $ case readerWindow store (qToken q) of
-                    Right fresh → (q {qWindow = fresh, qFresh = True}, QMore)
+                    Right fresh → (q {qWindow = fresh, qFresh = True, qAsked = []}, QMore)
                     Left why → (q, QFailed (HandleDefect (Text.pack ("a query's own pin was refused: " <> show why))))
-              | windowSize (qWindow q) >= qPin q → pure (q, QFailed (HandleDefect "a query needed more pages than a reader may pin"))
+              | full → pure $ case readerCheckpoint store (qToken q) (qWindow q) (qAsked q) of
+                  Right (Just kept) → (q {qWindow = kept, qAsked = []}, QMore)
+                  Right Nothing → (q, QFailed (HandleDefect "a query needed more pages than a reader may pin"))
+                  Left why → (q, QFailed (HandleDefect (Text.pack ("a query's own pin was refused: " <> show why))))
               | otherwise →
                   submitRead (ioService io) (ioBacking io) (ioClass io) (storeConfig store) page 1 ReadValidated >>= \case
                     Left failure → pure (q, QFailed (classifyFailure closing JkRead failure))
-                    Right ticket → pure (q {qFetch = Just (page, ticket)}, QBlocked (awaitTicket (ioService io) ticket))
+                    Right ticket → pure (q {qFetch = Just (page, ticket), qAsked = if take 1 (qAsked q) == [key] then qAsked q else key : qAsked q}, QBlocked (awaitTicket (ioService io) ticket))
+  where
+    -- the pages the window holds and the answers it carries, against the one credit
+    full = windowSize (qWindow q) + (windowReadFactBytes (qWindow q) + windowPageBytes - 1) `div` windowPageBytes >= qPin q
 
 -- | The owner no longer wants the query: a read in flight is withdrawn or drained. Called masked.
 cancelQuery ∷ Io → Query a → IO (Query a, QProgress a)
