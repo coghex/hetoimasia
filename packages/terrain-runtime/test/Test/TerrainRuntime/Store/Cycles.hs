@@ -92,6 +92,8 @@ commit st = do
       let rep = stRep st
       Right st {stH = h', stRef = applyRef ws (stRef st), stRng = g2, stRep = observe (rep {crCommits = crCommits rep + 1}) plan}
     Refused (Capacity (DiskFull {})) → Right st {stRng = g2}
+    -- the owner folds the boundary changes held, and the next edit finds the room
+    Refused (Capacity (UpkeepExceeded _)) → (\h' → st {stH = h', stRng = g2}) <$> foldHeld h
     NoWork → Right st {stRng = g2}
     other → Left ("commit: " <> show other)
 

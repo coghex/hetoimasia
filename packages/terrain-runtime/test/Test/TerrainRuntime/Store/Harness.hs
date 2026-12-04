@@ -35,6 +35,7 @@ module Test.TerrainRuntime.Store.Harness
   , deltaFor
   , Outcome (..)
   , commitDelta
+  , foldHeld
   , commitPlan
   , runPlanned
   , reclaimAll

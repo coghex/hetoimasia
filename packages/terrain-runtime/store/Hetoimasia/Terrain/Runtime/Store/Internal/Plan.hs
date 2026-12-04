@@ -1232,7 +1232,7 @@ canonicalWrites palette ws = do
 applyWrites ∷ Palette → Edit → RecordRoots → [(RecordKey, Maybe Record)] → P (RecordRoots, Edit)
 applyWrites palette edit0 roots0 writes = do
   (roots1, edit1, changes) ← foldM one (roots0, edit0, Map.empty) writes
-  holdChanges (Map.toAscList (Map.filter (/= 0) changes)) roots1 edit1
+  holdChanges (length writes > maxEditWrites) (Map.toAscList (Map.filter (/= 0) changes)) roots1 edit1
   where
     one (roots, edit, changes) (key, mrec) = do
       let tree = treeOfKey key
@@ -1274,12 +1274,16 @@ indexArea lower old new start = case (upperOf old, upperOf new) of
 -- | The record trees' roots while a plan stages them.
 type RecordRoots = Map.Map TreeId (Maybe Ref)
 
--- | Add changes of boundary counts to those held, which stay in one leaf.
-holdChanges ∷ [(ByteString, Int)] → RecordRoots → Edit → P (RecordRoots, Edit)
-holdChanges changes roots0 edit0 = do
+-- | Add changes of boundary counts to those held, which stay in one leaf. An explicit edit that finds no room waits for maintenance. A
+-- batch is larger than one, and can shrink: it writes everything held into the boundary order itself.
+holdChanges ∷ Bool → [(ByteString, Int)] → RecordRoots → Edit → P (RecordRoots, Edit)
+holdChanges batch changes roots0 edit0 = do
   (root1, edit1) ← foldM add (join (Map.lookup TreePending roots0), edit0) changes
   (held, edit2) ← phase edit1 (rangeKeys TreePending root1 False BS.empty Nothing (maxPendingEntries + 1))
-  if length held > maxPendingEntries then refuse (Capacity (UpkeepExceeded (length held))) else Right (Map.insert TreePending root1 roots0, edit2)
+  let staged = Map.insert TreePending root1 roots0
+  if length held <= maxPendingEntries
+    then Right (staged, edit2)
+    else if batch then foldPending maxBound edit2 staged else refuse (Capacity (UpkeepExceeded (length held)))
   where
     add (root, edit) (key, change) = do
       (before, edit1) ← phase edit (lookupKeyWith True TreePending root key)
