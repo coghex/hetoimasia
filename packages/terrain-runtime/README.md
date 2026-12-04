@@ -1426,11 +1426,11 @@ cross the API PACKED: a `Facts` holds the read facts in the form a window holds 
 (`factsOf`), so nothing typed leaves the planner; `factsRetainedBytes` counts what the caller keeps between a `Checkpoint` and
 `windowCheckpoint` (the fingerprint, the proof facts as a list, the packed reads) and the ceiling on the reads a plan carries is
 checked against those bytes. The type is the control: `Facts` has no typed field. (3) The read phase IN FLIGHT: #661 holds the typed
-read set while it reads (`typedReadBytes` 576, measured 512). It checks its read allowance only as it reads, so the allowance is
+read set while it reads (`typedReadBytes` 704, measured 672). It checks its read allowance only as it reads, so the allowance is
 what bounds that memory: `maxTypedReads` is derived to fill a plan's `txnRamLimit` exactly from its seven terms, the typed reads, a full
 window (1,638,400), the ownership probes (131,072), the packed facts at their ceiling (1,048,576), the proof facts a replayed read
-phase carries (87,040), the writes staging has accumulated (122,880: 192 at `writeRetainedBytes`) and the fixed records (84,096):
-**2,341 reads**. Both planners pass it as the read allowance (`bdMaxReads`), so a discovery batch that would read more ENDS EARLY as
+phase carries (110,640), the writes staging has accumulated (122,880: 192 at `writeRetainedBytes`) and the fixed records with the nodes
+a lookup holds parsed (641,280): **1,550 reads**. Both planners pass it as the read allowance (`bdMaxReads`), so a discovery batch that would read more ENDS EARLY as
 progress with the inspections it completed. It is never a refusal: the cap is above what an edit reads (`maxEditReads`, 198) and
 what one inspection reads (`worstEdgeReads`, 132), as a property of the suite. #661's own scratch figure (`worstEdgeScratch` and its
 kin) is an accounting limit of that package, a bound it checks its own work against, and not a structure counted here.
