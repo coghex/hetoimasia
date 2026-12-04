@@ -869,7 +869,7 @@ adds at most `looseGrowthUnit` to a list at the soft cap or below, and an ordina
 adds none while the list holds what the plan claims, so neither reaches the cap on a valid store. The whole list
 (at most `looseCap` numbers) is validated at every plan and every maintenance transaction before any piece is used:
 every page inside the used space and no page listed twice, wherever it sits in the list. A plan that
-nevertheless answers `Capacity (LooseExceeded _)` is shrunk like any other batch, and at the smallest unit the caller
+nevertheless answers `Capacity (LooseExceeded _ _)` is shrunk like any other batch, and at the smallest unit the caller
 runs maintenance and plans again; maintenance is never refused for it.
 
 **Every consumer of the planner must also handle `Checkpoint`.** A plan about to overwrite or free a page
@@ -1118,8 +1118,8 @@ the pages of every step decode. Readers see the committed version until then and
 | A step larger than a limit | planned again with half the work; at the smallest unit, the capacity refusal with its need and its limit |
 | Too little backing for a step | `BuildExhausted`: the plan ends the build, the records and their obligations stand, and maintenance gives the build's pages back; if that plan does not fit its limits, its own refusal |
 | Records that contradict each other, a header that miscounts its finished obligations, or a candidate's that miscounts its bytes | an `Integrity` refusal, before anything is staged |
-| A build whose control record says it is complete, but whose candidate does not hold the cells the request asks for | an `Integrity` refusal at the switch: the committed version stands |
-| A stored boundary count above 2^34 (`maxBoundCount`), a held change past 2^30 either way (`maxBoundChange`), or an addition that would pass the first | an integrity failure: nothing is added, written or answered |
+| A build whose stored request is not the one it began with (the roots keep that one), or whose candidate does not hold the cells it asks for | an `Integrity` refusal at the switch: the committed version stands |
+| A stored number outside the range its writer produces (`Internal.Ranges`), or a boundary count that would leave its range | an integrity failure: nothing is added, written or answered |
 
 The records of a build are the owner's: no reader, lookup or replay reads them. A page the candidate made and a base page it replaced are each listed in
 the work tree, which every proof that a page is free consults.
@@ -1351,7 +1351,7 @@ that claim is reserved before any work, so a refusal (`DiskFull`) precedes any c
 and leaves the prior contents and every discovery obligation intact. The owner maps it
 to `storage_full` and the pause. `minimumRemovalFeasible` shows the supported minimum
 edit (10 record writes at the tallest height, the upkeep page, a list page and the bookkeeping
-reserve: 240 pages, 4,778,870 bytes of RAM at the measured costs) fits any accepted configuration in an empty
+reserve: 240 pages, 4,778,998 bytes of RAM at the measured costs) fits any accepted configuration in an empty
 workspace; if a configuration could not hold it, the counterexample is returned for a
 design decision and no budget is relaxed.
 
@@ -1391,7 +1391,7 @@ maximum; the thin ones are named in the table.
 | `factBytes` | the constructor with the most fields | every `Fact` constructor | 72 (`FactOutOf`) | 80 | 8 B |
 | `pageListCellBytes` | a cons cell and a boxed number | list of page numbers | 40 | 48 | 8 B |
 | `pageSetElemBytes` | a set node, the boxed number and the pointers | set of page numbers (the replaced pages of an edit) | 56 | 64 | 8 B |
-| `rootRecordBytes` | every root present, the header at its largest, five checksums, the loose list at its cap of 1,024 distinct pages | with and without roots, with and without the loose list | 42,749 | 49,664 (512 + 1,024 cells) | 6,915 B |
+| `rootRecordBytes` | every root present, the header at its largest, every checksum, a live build with its request, the loose list at its cap of 1,024 distinct pages | with and without roots, with and without the loose list | 43,156 | 49,792 (512 + 128 + 1,024 cells) | 6,636 B |
 | `readerRecordBytes` | all three pinned roots, three checksums and the pinned version's header | with and without | 353 | 640 | 287 B |
 | `writeRetainedBytes` | a source-node key and a source-node child, each with ALL THREE optional coordinates populated, held three times at once (the candidate's list, the planner's map, its canonical list) | every one of the 32 pairings of a key kind and a record kind the planner accepts | 560 (272 with no optional coordinate) | 640 | 80 B |
 | `hotNodeBytes` | the densest valid page of any tree: 270 changes of 9 + 4 bytes fill a leaf of the pending tree | the densest leaf and internal page of every tree and kind | 30,339 | 32,768 | 2,429 B |
@@ -1435,10 +1435,10 @@ what one inspection reads (`worstEdgeReads`, 132), as a property of the suite. #
 kin) is an accounting limit of that package, a bound it checks its own work against, and not a structure counted here.
 
 **Consequences, stated plainly.** (1) A window holds **382 pages** at `maxWindowBytes`. (2) `readResiduePages` is **1**: the promised
-edit bound is **367** pages. (3) The sum of every component's worst case is an ACCOUNT bound, **6,028,336** bytes with the read facts at
+edit bound is **367** pages. (3) The sum of every component's worst case is an ACCOUNT bound, **6,028,464** bytes with the read facts at
 their ceiling, above the limit of one transaction. The one gate is `chargeFor`, which
 refuses (`TxnRamExceeded`) a plan whose own total is past the limit. The promised extremes are each planned and fit: the minimum
-edit needs **4,778,870** bytes and a discovery unit **3,701,928** of 4,784,128.
+edit needs **4,778,998** bytes and a discovery unit **3,702,056** of 4,784,128.
 
 ### Edit-bank admission
 
