@@ -366,6 +366,7 @@ module Hetoimasia.Terrain.Discovery
   , beginClosureTraced
   , stepClosure
   , stepClosureTraced
+  , stepClosureWithin
   , stageClosure
   , WorkKey (..)
   , WorkRecord (..)

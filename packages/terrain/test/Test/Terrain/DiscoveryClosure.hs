@@ -1089,11 +1089,22 @@ spec = describe "DiscoveryClosure" $ do
       case beginClosure (worldEnv w) header (retainedProvider fresh) (full w) (entriesFor w fresh [((4, 2, 2), rock)]) of
         Right (ClosureBegun writes) → forM_ [16 .. 40] $ \reads' → do
           asked ← newIORef 0
-          let (result, ReadSet rs fl areas nexts bounds') = stepClosureTraced maxBound (worldEnv w) header (countingProvider asked (retainedProvider fresh)) (backingProvider (applyWork writes emptyBacking)) (full w) {allowReads = reads'}
+          let (result, ReadSet rs fl areas nexts bounds') = stepClosureTraced (worldEnv w) header (countingProvider asked (retainedProvider fresh)) (backingProvider (applyWork writes emptyBacking)) (full w) {allowReads = reads'}
           _ ← evaluate (either (const (0 ∷ Int)) (const 1) result)
           -- a floor answer's run record is cached beside it, so records are counted by key lookups
           let traced = length fl + length areas + length nexts + length bounds' + length [() | (key, _) ← rs, not (isRun key)]
           readIORef asked >>= (`shouldBe` traced)
+        other → expectationFailure (show other)
+
+    it "does nothing when it is allowed no unit" $ do
+      let w = tunnel
+          header = retainedHeader fresh
+      case beginClosure (worldEnv w) header (retainedProvider fresh) (full w) (entriesFor w fresh [((4, 2, 2), rock)]) of
+        Right (ClosureBegun writes) → do
+          asked ← newIORef 0
+          let (result, reads') = stepClosureWithin 0 (worldEnv w) header (countingProvider asked (retainedProvider fresh)) (backingProvider (applyWork writes emptyBacking)) (full w)
+          (result, reads') `shouldBe` (Right (ClosureAdvanced []), ReadSet [] [] [] [] [])
+          readIORef asked >>= (`shouldBe` (0 ∷ Int))
         other → expectationFailure (show other)
 
     it "advances knowledge no further than its limit when nothing is gained" $ do

@@ -51,6 +51,7 @@ module Hetoimasia.Terrain.Internal.Discovery.Closure
   , beginClosureTraced
   , stepClosure
   , stepClosureTraced
+  , stepClosureWithin
   , stageClosure
   ) where
 
@@ -288,22 +289,24 @@ beginClosureTraced env hdr prov allow entries = case stageReplacementTraced env 
 -- cannot do even one unit is refused with the resource, the figure its rejected charge would have
 -- reached and the figure available; nothing is read or written beyond what was charged.
 stepClosure ∷ Env → Header → Provider → WorkProvider → Allowance → Either Refusal ClosureStep
-stepClosure env hdr prov work allow = fst (stepClosureTraced maxBound env hdr prov work allow)
+stepClosure env hdr prov work allow = fst (stepClosureTraced env hdr prov work allow)
 
--- | 'stepClosure' of at most so many units, and every terrain record the provider answered it, those of a unit that did not
+-- | 'stepClosure' and every terrain record the provider answered it, those of a unit that did not
 -- fit included.
-stepClosureTraced ∷ Int → Env → Header → Provider → WorkProvider → Allowance → (Either Refusal ClosureStep, ReadSet)
-stepClosureTraced most env hdr prov0 work allow = loop 0 (emptyS caps) {sBacking = work}
+stepClosureTraced ∷ Env → Header → Provider → WorkProvider → Allowance → (Either Refusal ClosureStep, ReadSet)
+stepClosureTraced = stepClosureWithin maxBound
+
+-- | 'stepClosureTraced' of at most so many units. None reads nothing and advances by no record.
+stepClosureWithin ∷ Int → Env → Header → Provider → WorkProvider → Allowance → (Either Refusal ClosureStep, ReadSet)
+stepClosureWithin most env hdr prov0 work allow = loop 0 (emptyS caps) {sBacking = work}
   where
     limits = envLimits env
     prov = prov0 {providerRebuilt = hRebuilt hdr}
     -- the private records and the candidate are checked against the retained limit by the units
     caps = (capsOf limits allow hdr) {capRetained = maxBound}
-    loop units s = case runM (unit env hdr) env prov s of
+    loop units s = if units >= most then (Right (advanced s), readSetOf s) else case runM (unit env hdr) env prov s of
       Right (result, s') → case result of
-        Worked
-          | units + 1 >= most → (Right (advanced s'), readSetOf s')
-          | otherwise → loop (units + 1) s'
+        Worked → loop (units + 1) s'
         Outdated → (Right ClosureOutdated, readSetOf s')
         Ended
           | units > 0 → (Right (advanced s), readSetOf s')

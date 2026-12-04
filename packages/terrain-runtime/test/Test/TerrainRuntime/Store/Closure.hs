@@ -322,7 +322,7 @@ spec = describe "closures through the page-resident store" $ do
         phaseOf backing = case workRecord (backingProvider backing) WorkProgress of
           WorkFound (WorkState p) → Right (progressPhase p)
           other → Left (show other)
-        units backing = case stepClosureTraced 1 env hdr prov (backingProvider backing) (allowanceOf (envLimits env)) of
+        units backing = case stepClosureWithin 1 env hdr prov (backingProvider backing) (allowanceOf (envLimits env)) of
           (Right (ClosureAdvanced writes), _) → applyWork writes backing : units (applyWork writes backing)
           _ → []
     begun ← case beginClosure env hdr prov (allowanceOf (envLimits env)) entries of
@@ -334,6 +334,19 @@ spec = describe "closures through the page-resident store" $ do
     let most = maximum (map (mPagesWritten . plMeasure) plans)
     _ ← seal (Pace standardBounds {bdPages = most} 0) run [(tile 8 8 4, stone)]
     pure ()
+
+  it "writes the runs cleared so far when the window is full before the next output, so no window refuses a step that a smaller one takes" $ do
+    run ← worked
+    complete ← must (begin run (entriesOf run [(tile 8 8 4, stone)]) >>= until' (== Closing Complete) (runEnv run))
+    -- the build answers for so many pages that its control record and its outputs lie in different leaves
+    let marks = [(privatePageKey PageMade (PageNo (1000000 + i)), Just privatePageMark) | i ← [1 .. 600]]
+        inParts es = case splitAt 100 es of ([], _) → []; (part, rest) → part : inParts rest
+    h ← must (foldM privately complete (inParts marks))
+    let steps n state = either (const Nothing) id (step (Pace standardBounds {bdWindowPages = n} 0) (runEnv run) state)
+        clearing state = case placeOf state of Right (Applying _) → True; Right (Closing Complete) → True; _ → False
+        states = take 12 (takeWhile clearing (iterate (\state → maybe state id (steps 60 state)) h))
+        taken state = [n | n ← [2 .. 40], Just _ ← [steps n state]]
+    forM_ states $ \state → taken state `shouldBe` [minimum (41 : taken state) .. 40]
 
   it "lets an edit through while a build is live whose proofs of ownership meet a full window, one lookup at a time" $ do
     run ← worked

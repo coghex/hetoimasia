@@ -218,7 +218,7 @@ import Hetoimasia.Terrain.Discovery
   , stageNarrowingTraced
   , stageRemovalTraced
   , stageReplacementTraced
-  , stepClosureTraced
+  , stepClosureWithin
   , stepDiscoveryTraced
   , worstEdgeReads
   , worstEdgeWrites
@@ -646,7 +646,7 @@ planBuildStepWith bounds env s win0 = case rPrivate roots of
           prov = providerFacts (below s win) hdr (committedRoot s)
           allow = (readCapped bounds (editAllowance env)) {allowWrites = closureStepUnits}
           written rs ws = smaller (settleReads bounds fp win rs (prepare bounds s win (Preparation CandidateKept (workEntries s ws) Nothing [])))
-       in case stepClosureTraced units env hdr prov private allow of
+       in case stepClosureWithin units env hdr prov private allow of
             (Left refusal, _) → Refused (refusalOf refusal)
             (Right ClosureFinished, _) → either unfinished (takes next . Clearing 0 . snd) (closureOpen hdr private)
             (Right (ClosureAdvanced ws), rs) → written rs ws
@@ -670,26 +670,24 @@ planBuildStepWith bounds env s win0 = case rPrivate roots of
         -- the run outputs come first; each deletes what it replaces, and the writes begin once none is left
         clear grown acc n t = case if n > 0 then closureOutput (pinHeader next) private t else Right Nothing of
           Right (Just ((key@(KeyRun _ _), _), t')) → clear grown ((key, Nothing) : acc) (n - 1) t'
-          Left (ClosureUnsupplied key)
-            | null acc || not (windowFull bounds win) → waiting bounds fp win noReads (missingWork (below s win) roots key)
-            | otherwise → taking acc (Clearing grown t)
-          Left _ → contradiction
+          Left why → short acc (Clearing grown t) why
           Right _
             | n == 0 → taking acc (Clearing grown t)
             | otherwise → case closureOpen (pinHeader next) private of
-                Left why → unfinished why
+                Left why → short acc (Clearing grown t) why
                 Right (_, opened)
                   | null acc → go grown [] units opened
                   | otherwise → taking acc (Writing grown opened)
         go grown acc n t = case if n > 0 then closureOutput (pinHeader next) private t else Right Nothing of
           Right (Just (write, t')) → go grown (write : acc) (n - 1) t'
-          Left (ClosureUnsupplied key)
-            | null acc || not (windowFull bounds win) → waiting bounds fp win noReads (missingWork (below s win) roots key)
-            | otherwise → taking acc (Writing grown t)
-          Left _ → contradiction
+          Left why → short acc (Writing grown t) why
           Right Nothing
             | null acc → either unfinished (\(hdr, _) → planSwitch bounds (sIdent s) roots (pinnedRoots s) next grown hdr win0) (closureOpen (pinHeader next) private)
             | otherwise → taking acc (Writing grown t)
+        -- a full window writes the outputs before a missing page instead of waiting for it
+        short acc at = \case
+          ClosureUnsupplied _ | not (null acc), windowFull bounds win → taking acc at
+          why → unfinished why
         taking acc t = smaller (prepare bounds s win (Preparation (CandidateTakes (reverse acc)) [] (Just t) []))
     unfinished = \case
       ClosureUnsupplied key → waiting bounds fp win noReads (missingWork (below s win) roots key)
