@@ -848,8 +848,7 @@ less than its **atomic unit**: a limit below it means the unit (`windowWorkAtLea
 once: `maintenanceUnitPages`, one page, and `discoveryUnitWrites`, the three writes of one connection inspection,
 which is #661's `worstEdgeWrites`). A standalone removal is one atomic edit and reads no work limit: a window it
 outgrows is a hard capacity result, bounded by `removalWindowPages`. The unit needs a bounded window (the discovery
-unit holds at most `discoveryUnitWindowPages`, 158 pages at the deepest trees and 16 pinned versions, inside the
-explicit edit's 308 and the limit of 320: the edit phase's formula plus the 4 pages of read residue below), so the retry ends in at most six steps with the work done, and never in
+unit holds at most `discoveryUnitWindowPages` at the deepest trees, inside the explicit edit's `removalWindowPages`), so the retry ends in at most six steps with the work done, and never in
 `Invalid`, `Integrity` or `Stale`: a driver that follows this protocol exactly succeeds from every starting limit
 from 1 to 64 (`Test.TerrainRuntime.Store.Protocol`; the table of the refusals `classifyPlan` maps to `FailInvalid`,
 none of which a valid store reaches, is in the evidence); a caller that retries the same window or restarts at the full work gets the same answer for ever (the
@@ -895,7 +894,7 @@ keep their pages and a checkpoint carries the memo. What a plan holds of facts i
 without the larger one's memos. What a window holds at once is the edit and one step (one landing), `workOneWindowPages` for a unit of one page and
 `removalWindowPages` for a standalone removal, which cannot shrink (the edit phase's formula plus `readResiduePages`,
 below); both rest on `maxLevel` and `maxReaders`
-alone, and both are asserted against `maxWindowBytes / windowPageBytes` (320 pages) for every height 1 to 8 and
+alone, and both are asserted against `maxWindowBytes / windowPageBytes` (382 pages) for every height 1 to 8 and
 every number of pinned readers (the removal's retirement-tree term, at most 17 internal pages, rests on two
 checks the store makes: a non-root page below a quarter of a payload is refused when a plan descends to it
 (`UnderFull`), and a root set retiring more than `maxRetiredPages` pages is refused at every plan).
@@ -910,9 +909,9 @@ plan's own bounds), and once more when it ends holding more than `readResiduePag
 starts from an empty window; a checkpoint with no new fact is the typed window result. The window holds at once the
 phase's own pages: the read phase at most the bound it runs under (every promised bound holds one whole read, at most
 `2 * height` pages), the edit phase the edit formula plus the residue. `readResiduePages` is derived from the byte
-limit (the worst explicit edit, `removalWindowPages`, 308 pages at the deepest trees and 16 pinned versions, leaves room for
-4 more whole pages beside its `removalWorstProbes` probes, at the MEASURED page and probe costs below); the probe figures are counted from the pages written
-(`minimumRemovalPages`, 205 for the eight writes of `maxEditWrites`; the discovery unit's `discoveryUnitPagesWritten`, 120). The facts are RAM, in the plan's
+limit (what the worst explicit edit, `removalWindowPages`, leaves beside its `removalWorstProbes` probes at the
+deepest trees, at the measured page and probe costs below); the probe figures are counted from the pages written
+(`minimumRemovalPages`, 240 for the ten writes of `maxEditWrites`; the discovery unit's `discoveryUnitPagesWritten`, 121). The facts are RAM, in the plan's
 charge as a retained continuation (held PACKED, the encoded key and value as two compact byte arrays, and charged from what is held plus 128 bytes an entry: at most
 256 bytes a fact, 50,688 B for an edit's 198 reads and 33,792 B for a unit's 132, under
 `maxReadFactBytes`; past it the shrinkable `TxnRamExceeded`), and the feasibility proofs count them. They are for the
@@ -930,9 +929,9 @@ has its sign bit flipped) so that the byte order of a key is its logical order.
 | Offset | Bytes | Field |
 | --- | --- | --- |
 | 0 | 4 | magic `HTRP` |
-| 4 | 2 | format version (2; any other, version 1 included, is refused: one version covers all five trees and the retirement lists, and there is no reader of an older one and no migration) |
+| 4 | 2 | format version (4; any other is refused: one version covers every tree and the retirement lists, and there is no reader of an older one and no migration) |
 | 6 | 1 | kind: 1 leaf, 2 internal, 3 retirement list |
-| 7 | 1 | tree: 0 runs, 1 links, 2 todo, 3 free, 4 retire (a list page is tree 4) |
+| 7 | 1 | tree: 0 runs, 1 links, 2 todo, 3 free, 4 retire (a list page is tree 4), 5 order, 6 pending, 7 work |
 | 8 | 8 | arena incarnation |
 | 16 | 8 | source identity |
 | 24 | 8 | the page's own number |
@@ -952,13 +951,18 @@ names it, then a strictly increasing run of eight-byte page numbers (at most 505
 | Tree | Key | Value |
 | --- | --- | --- |
 | runs | column x(8) y(8), lower level(8): 24 | upper level(8), a tag naming what the run does to its levels, the tag's payload and, when the levels keep a void the key does not imply, that void's node key; at most 64 bytes. Tag `0` air (9 bytes), `1` and a mask(1), 1 to 15 (10), `2` and the palette's packed cell(3): one exact solid, `3` nothing, the run only names the void |
-| links | `0` tile(24) and three optional parameters `present(1) coord(8)` (52), `1` column(16) level(8) (25) for an air run's void, `2` column(16) level(8) (25) for a narrowed cell's void, or `3` revision(8) tile(24) (33) for a void born by a replacement | `0` size(8) known(1), or `1` parent node key |
-| todo | sequence(8) | tile(24) done(1), `done` in 1 to 6 |
+| links | `0` tile(24) and three optional parameters `present(1) coord(8)` (52), `1` column(16) level(8) (25) for an air run's void, `2` column(16) level(8) (25) for a narrowed cell's void, `3` revision(8) tile(24) for a void born by a replacement, or `4` revision(8) tile(24) known(1) for a class a closure made; every key padded with zeros to 52 | `0` size(8) known(1), or `1` parent node key |
+| todo | sequence(8) | tile(24) done(1), `done` at most 6; 0 is an obligation a closure finished |
 | free | start page(8) | length(8), at least 1 |
+| order | a boundary: kind and axis(1) coordinate(8) | the number of records that name it(8), at least 1 |
+| order | `0x08` a group of area shapes(3), or `0x09` an area's place in the order by neighbourhood (61) | a count(8); the area's upper end(24) |
+| order | `0x10` an area's lower end(24) | its upper end(24) and the class that fills it(33) |
+| pending | a boundary, as above | the change(4) of its count that the order does not hold yet |
+| work | a private record of a closure under construction, a page it made or a page it replaced (2 to 54) | the record's own bytes; `0` for a page |
 | retire | `0x00` and the version that replaced the pages(8), or `0xFF` and a retired page number(8): both 9 bytes | list page(8) count(2) done(2), `done` below `count`; or the version of the entry that owns the page(8) |
 
 **The key table: every tree, every kind of key, its length and first byte** (printed by the suite's `Keys` example from the
-encoders, never typed here). One key length per tree, except links; the kinds of a tree never share a first byte or a length.
+encoders, never typed here). One key length for each of these five trees; the kinds of a tree never share a first byte or a length.
 
 | Tree | Kind | Length | First byte |
 | --- | --- | --- | --- |
@@ -1005,16 +1009,15 @@ schema, not `Show`/`Read`, never read by another run.
 
 ### The indexes
 
-The version 3 pages hold every record kind an edit stages: an air run (`RecRun`), a run limited to a corner mask (`RecMaskRun`) and any other run
+The pages hold every record kind an edit or a closure stages: an air run (`RecRun`), a run limited to a corner mask (`RecMaskRun`) and any other run
 (`RecRunWith`: one exact solid cell, or only the void its levels keep, with the node of the void when the key does not imply it), and
 the voids of air runs, of narrowed cells (`CellNode`), of source components and of voids born by a replacement (`BornNode`, named by the
 content revision of the edit that opened it and its cell). The arena's palette gives an exact cell its index: it is part of the store's
 identity, interned from the immutable source when the arena opens and never changed, so a decoder checks every index against it. A candidate
 that holds an exact cell of a material the palette does not assign, or air as an exact cell, is refused as `UnsupportedRecordKind` before anything
 is encoded; a value that reached the codec anyway encodes as a reserved value that reads back as malformed, never as another record.
-The pages hold nothing a [closure](../terrain/README.md#closures) makes: an area, a name a closure gave and a finished obligation are refused as
-writes, and the store's providers answer an area or ordered lookup as unavailable, never as absent. A
-format version other than 3 is refused: there is no reader of version 2 and no migration; the file lives for one arena session. A mask is
+An area, a name a closure gave and a finished obligation are refused in a history that holds no [closure](../terrain/README.md#closures), and no edit
+writes one. A mask is
 resolved against the source material of the level it is asked at, so a run of one mask can cover levels of different materials. Adjacent runs
 of different values are legal and a level can be a run of its own, so a column can hold one run for each level; touching runs with the
 same cell and the same void never exist. A floor lookup answers the run with its value, and the read facts of a plan keep it (the run's lower end and
@@ -1031,13 +1034,13 @@ every plan's charge, so the worst charge and the accounts sized from it hold the
 `planNarrowing` plans one corner-mask narrowing with its obligation as one candidate: the run holding the cell is
 split, or the cell joins the neighbour that carries its payload (across a leaf boundary too), and the void the cell
 held is joined to the new one. A pair that is not a narrowing is `NoWork`. Every explicit edit is proved
-against `maxEditWrites` (8) and `maxEditReads` (198), a certified pair's 8 writes and 196 read facts among them, for every tree height 1 to 8 and every
-number of pinned readers: 205 pages written of 256 (`17w + 69` at `w` = 8), 308 window pages of 320, a window need of 1,360,320 bytes (`(30w + 65)` pages at `windowPageBytes` and
-`17w + 69` probes at `probeBytes`) within the 1,376,256 the window may hold, the smallest 64 KiB multiple that holds it (the step below, 1,310,720, would not).
+against `maxEditWrites` (10) and `maxEditReads` (198), a certified pair's 8 writes and 196 read facts among them, for every tree height 1 to 8 and every
+number of pinned readers: 240 pages written of 256, and a window need of 1,635,136 bytes within the 1,638,400 the window may hold.
 
-Five B+trees share one generic implementation over the page window: the three record
-categories of #661 (`KeyRun`, `KeyLink`, `KeyTodo`), the **free** tree of free page
-extents (coalesced) and the **retire** tree of retirement work. A tree reads only
+Eight B+trees share one generic implementation over the page window: the three record
+categories (`KeyRun`, `KeyLink`, `KeyTodo`), the **free** tree of free page
+extents (coalesced), the **retire** tree of retirement work, the **order** and **pending** trees
+of [ordered lookups](#ordered-lookups) and the **work** tree of a [closure under construction](#preparing-a-closure). A tree reads only
 through a window of validated page buffers: a page it needs and does not have is the
 **pending** result (`Pending page`), never an empty answer; a page that contradicts
 its place (a wrong tree, a wrong level, a key outside its parent's separators) is an
@@ -1056,7 +1059,7 @@ every allowance below 36 GiB can never reach it. One update costs at most
 `2 * 8 + 1 = 17` new pages at that height (a copy of the path, a split at every level
 and a new root). The bounds of a window and of a plan (`workOneWindowPages`, `removalWindowPages`, `maxRetireInternals`,
 `looseGrowthUnit`) count a deletion's pages as rewrite-only: they assume a deletion never splits a node. That holds for
-this format's key sizes: every tree has ONE key length (the links tree's keys are all 52 bytes: a run, cell or born node key is padded with zeros to a source node's width, so a repack installs a separator of the length it replaces). The retirement tree HAD two, 8 bytes
+this format's key sizes: every tree an explicit edit or a reclamation writes has ONE key length (the links tree's keys are all 52 bytes: a run, cell or born node key is padded with zeros to a source node's width, so a repack installs a separator of the length it replaces). The retirement tree HAD two, 8 bytes
 for an entry and 9 for a retired page, until round 19 (a parent of 18 entries and 167 page children filled 4,052 of 4,052 bytes, and a
 deletion split it); its keys are now all 9 bytes, tagged by kind (the key table above), so a parent cannot sit
 within a separator difference of full. A tripwire test per tree (`Rebalance`, every tree including both kinds of the retirement
@@ -1065,13 +1068,60 @@ re-derive the bounds. A page is held to the minimum fill whenever it is reached 
 still in the hot cache after it was read as a root. A write that changes nothing (the same value, a deletion of an
 absent key) copies no page.
 
+### Ordered lookups
+
+`fetchArea`, `fetchNext` and `fetchBound` are answered from the pinned version's own trees, as every other lookup is: found, absent, or
+unavailable with the lookup that waits, whose missing page `missingAt` and `readerMissing` name. One the window cannot supply is never absent.
+A read that fills its window, a plan's or a reader's, keeps the answers it was given and drops the pages, so the window must hold one lookup and not all of them.
+
+| Lookup | Answered from |
+| --- | --- |
+| `fetchArea tile` | the order tree: areas are indexed by neighbourhood, so a lookup meets the area shapes near its tile |
+| `fetchNext after` | the record trees, which hold the record kinds in the order of their keys |
+| `fetchBound` | the order tree's count of the records that name each boundary, with the changes the pending tree holds |
+
+An edit changes the boundaries its records name. The changes are held in the pending tree, one leaf of at most 270 (`maxPendingEntries`), so an
+edit writes one page for them; the leaf is under the versioned root and a reader pins it with the rest, so every version answers exactly. Maintenance
+folds them into the order while more than `pendingSoftCap` are held.
+
+| A transaction that finds no room in the leaf | Result |
+| --- | --- |
+| An explicit edit, at most `maxEditWrites` writes | `UpkeepExceeded`: nothing is written, maintenance runs, and the same edit then commits |
+| A larger batch | it folds everything held itself, in its own transaction |
+
+### Preparing a closure
+
+`planClosure` answers as `planReplacement` does, except that a request which may seal begins a build. `planBuildStep` plans the build's next
+step from the committed roots and the build's own records alone: the caller keeps nothing between steps, and a build whose builder was dropped goes on
+from its last committed step. Each step is an ordinary transaction under the ordinary limits. The last one switches the committed root to the complete
+candidate, and writes no page. Readers see the committed version until then and their pinned one after.
+
+| State (`rPrivate`) | Meaning | Ends |
+| --- | --- | --- |
+| `NoBuild` | the work tree is empty | `planClosure` begins a build |
+| `Building` | one closure is prepared, pinned to the committed records | the switch; `planAbandon`; or any publication that changes a record tree or the header's records |
+| `Discarded` | the build ended without a switch; its pages are unreachable | maintenance gives them back |
+| `Switched` | the candidate is committed | maintenance gives back the pages it replaced, once no reader is at a version that reaches them |
+
+| Failure | Result |
+| --- | --- |
+| A publication overtakes the build | `BuildEnded`: the build cannot switch, and the newer version and its obligations stand |
+| A second closure while one is prepared | `BuildActive` |
+| A closure while an ended build's pages or the held boundary changes wait for maintenance | `MaintenanceDue` |
+| A step larger than a limit | planned again with half the work; at the smallest unit, the capacity refusal with its need |
+| Too little backing | `DiskFull` before any change; the build stands until it is abandoned |
+| Records that contradict each other | an `Integrity` refusal |
+
+The records of a build are the owner's: no reader, lookup or replay reads them. A page the candidate made and a base page it replaced are each listed in
+the work tree, which every proof that a page is free consults.
+
 ### Page states, ownership and accounting
 
 Every page below the high-water mark is in exactly one state:
 
 | State | Meaning | Reachable by |
 | --- | --- | --- |
-| live | in a committed tree or a retirement list | the committed roots |
+| live | in a committed tree, a closure's candidate or a retirement list | the committed roots; a candidate's, the owner alone |
 | retired | replaced by a commit, listed in a retirement entry | readers pinned before the commit |
 | free | a free extent of the allocator tree | nobody |
 | loose | an owner-private bookkeeping page, kept in the root set for the next plan | nobody |
@@ -1101,8 +1151,8 @@ loose pages, so the allocator's own updates need no fixed point and never overwr
 committed page. The supply is checked as it is read: a loose page or free extent outside
 the used page space, a free extent overlapping the one before it, or any page that would be
 handed out twice is corruption (an `Integrity` refusal), never an allocation. It writes at most **256 pages (1 MiB), index, allocator and
-retirement pages included**; reserves at most **4 MiB of RAM** (4,194,304 bytes: the smallest 64 KiB step that holds the minimum edit); reads through a window of at
-most **1.3125 MiB of validated page buffers** (320 pages at the measured page cost: the whole pages of the worst explicit edit, a tagged edit of eight record writes, at the tallest trees, 304 (a record write reads and replaces its path and a sibling a level, `2 * height - 1` pages, each indexed as retired) with one proof of one root, its 205 ownership probes and the read residue; the owner's approved figure); and a discovery batch performs at most **64 structural
+retirement pages included**; reserves at most **4,784,128 bytes of RAM**; reads through a window of at
+most **1,638,400 bytes of validated page buffers** (382 pages at the measured page cost); and a discovery batch performs at most **64 structural
 updates**, where a structural update is #661's: one connection inspected, at most one
 pair of classes joined, and the obligation's progress. The batch keeps its
 continuation in the obligation records; when a tighter bound stops it earlier, it is
@@ -1115,7 +1165,7 @@ planned again with fewer writes, never truncated.
 | page-pin records, root and control records, retained continuation | control and frontier (8 MiB) |
 
 *What the RAM figure counts.* It is the memory a plan really holds: the window keeps the
-validated 4 KiB buffer of each page it read (a small header more, at most 1.3125 MiB) and
+validated 4 KiB buffer of each page it read (a small header more, at most `maxWindowBytes`) and
 parses entries from a buffer only while a node is visited; the new pages a plan builds
 are held **packed** (their entries as one byte string, about 4.2 KiB each, 256 pages at
 most when it ends) except for the last eight per tree edit, which stay parsed and are
@@ -1126,7 +1176,7 @@ plans like an empty one. A plan whose window or new pages would hold more is ref
 (`WindowBytesExceeded`, `OverlayExceeded`) with nothing changed. Every kind of plan (a candidate, a header-only
 candidate whose writes are all no-ops, a reclamation) takes its charge from ONE function, `chargeFor`, which refuses it
 (`TxnRamExceeded`, with the plan's total: the figure may be under the limit when a component is past its own worst case)
-when its total is past 4 MiB or any component is past the worst case the admission is sized for; that worst case holds at most
+when its total is past `txnRamLimit` or any component is past the worst case the admission is sized for; that worst case holds at most
 three record writes for each of the 64 updates of a batch (192, #661's default), so a candidate with more is the shrinkable
 `TxnRamExceeded`. A plan numbers and encodes its new
 pages one at a time and forces each output buffer and page number before the next page is
@@ -1248,7 +1298,7 @@ Only a page that no owner but the allocator claims is written, and a refusal wri
   in the window), so at most `2 * (height - 1)` more pages than before, 2 in a two-level tree and 4 in a
   three-level one; they count as read steps and against the window, and a plan that cannot afford them is
   refused with the typed window result. The regression is a re-seal fuzz (`Fuzz`, `FuzzTrees`): fixed seeds
-  change one field of one live page of each of the five trees (a byte, or a child pointer retargeted to a
+  change one field of one live page of each of five trees (a byte, or a child pointer retargeted to a
   dead page) and recompute its checksum, and every lookup, floor, ceiling, ranged scan and
   page-reachability answer must be the reference's or an integrity failure.
 * **No decoded buffer outlives its decode unaccounted.** A window keeps its own copy of the 4 KiB
@@ -1289,8 +1339,8 @@ the free pool beside its worst-case claim (324 pages) leaves the reserve intact,
 that claim is reserved before any work, so a refusal (`DiskFull`) precedes any change
 and leaves the prior contents and every discovery obligation intact. The owner maps it
 to `storage_full` and the pause. `minimumRemovalFeasible` shows the supported minimum
-edit (8 record writes at the tallest height, a list page and the bookkeeping
-reserve: 205 pages, 4,182,500 bytes of RAM at the measured costs, 3.97 MiB) fits any accepted configuration in an empty
+edit (10 record writes at the tallest height, the upkeep page, a list page and the bookkeeping
+reserve: 240 pages, 4,763,120 bytes of RAM at the measured costs) fits any accepted configuration in an empty
 workspace; if a configuration could not hold it, the counterexample is returned for a
 design decision and no budget is relaxed.
 
@@ -1365,20 +1415,19 @@ cross the API PACKED: a `Facts` holds the read facts in the form a window holds 
 `windowCheckpoint` (the fingerprint, the proof facts as a list, the packed reads) and the ceiling on the reads a plan carries is
 checked against those bytes. The type is the control: `Facts` has no typed field. (3) The read phase IN FLIGHT: #661 holds the typed
 read set while it reads (`typedReadBytes` 576, measured 512). It checks its read allowance only as it reads, so the allowance is
-what bounds that memory: `maxTypedReads` is derived to fill a plan's 4 MiB exactly from its seven terms, the typed reads, a full
-window (1,376,256), the ownership probes (131,072), the packed facts at their ceiling (1,048,576), the proof facts a replayed read
+what bounds that memory: `maxTypedReads` is derived to fill a plan's `txnRamLimit` exactly from its seven terms, the typed reads, a full
+window (1,638,400), the ownership probes (131,072), the packed facts at their ceiling (1,048,576), the proof facts a replayed read
 phase carries (87,040), the writes staging has accumulated (122,880: 192 at `writeRetainedBytes`) and the fixed records (74,880):
-**2,350 reads**. Both planners pass it as the read allowance (`bdMaxReads`), so a discovery batch that would read more ENDS EARLY as
+**2,354 reads**. Both planners pass it as the read allowance (`bdMaxReads`), so a discovery batch that would read more ENDS EARLY as
 progress with the inspections it completed. It is never a refusal: the cap is above what an edit reads (`maxEditReads`, 198) and
 what one inspection reads (`worstEdgeReads`, 132), as a property of the suite. #661's own scratch figure (`worstEdgeScratch` and its
 kin) is an accounting limit of that package, a bound it checks its own work against, and not a structure counted here.
 
-**Consequences, stated plainly.** (1) A window holds **320 pages** at `maxWindowBytes`. (2) `readResiduePages` is **2**: the promised
-edit bound is **308** pages and a discovery unit's **228**. (3) The sum of every component's worst case is an ACCOUNT bound:
-**5,729,408** bytes with the read facts at their ceiling (io 1,097,728, decoded 2,762,752, keys 122,880, scratch 613,376, pins 8,192,
-root and control 70,784, continuation 1,053,696) and 4,680,832 without them, above the 4 MiB limit. The one gate is `chargeFor`, which
+**Consequences, stated plainly.** (1) A window holds **382 pages** at `maxWindowBytes`. (2) `readResiduePages` is **1**: the promised
+edit bound is **367** pages. (3) The sum of every component's worst case is an ACCOUNT bound, **6,019,120** bytes with the read facts at
+their ceiling, above the limit of one transaction. The one gate is `chargeFor`, which
 refuses (`TxnRamExceeded`) a plan whose own total is past the limit. The promised extremes are each planned and fit: the minimum
-edit needs **4,188,436** bytes and a discovery unit **3,415,920** of 4,194,304 (5,868 bytes of headroom for the edit, which holds the certificate's 3,968; the step below, 4,128,768, would not hold it).
+edit needs **4,763,120** bytes and a discovery unit **3,688,356** of 4,784,128.
 
 ### Edit-bank admission
 
@@ -1386,10 +1435,8 @@ edit needs **4,188,436** bytes and a discovery unit **3,415,920** of 4,194,304 (
 `ramFor`, the builder a real plan is charged by, applied to worst-case arguments (`worstChargeWith`, with the read facts at
 `maxReadFactBytes`); the minimum removal and the smallest unit of discovery are the same function at their own arguments. A
 term the charge gains is therefore in every worst case, and the suite checks, for every plan it commits, that each component
-and each account's credit is at most the worst case's. The smallest control account `mkEditBankConfig` accepts is 1,134,208
-bytes for one arena and one reader (1,166,464 at four arenas of 16 readers), protected staging 1,833,984 and cache 2,834,432
-(11,479,040); the defaults (8 MiB, 4 MiB, 48 MiB) hold them. The component-wise worst total, 5,663,872 bytes (4,615,296 without
-read facts), is above 4 MiB: it is a bound for the accounts and not for one plan, which `chargeFor` holds to 4 MiB (see
+and each account's credit is at most the worst case's. The defaults (8 MiB of staging, 4 MiB of it protected, 48 MiB of cache and 8 MiB of control) hold them. The component-wise
+worst total is a bound for the accounts and not for one plan, which `chargeFor` holds to `txnRamLimit` (see
 *Memory is measured* above).
 
 `Hetoimasia.Terrain.Runtime.Store.Admission` divides the 64 MiB edit bank into 48 MiB
