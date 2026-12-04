@@ -575,18 +575,26 @@ planReplacement = planReplacementWith standardBounds
 
 -- | 'planReplacement' under given bounds.
 planReplacementWith ∷ Bounds → Env → Store → Window → [CellReplacement] → Placed
-planReplacementWith bounds env s win0 entries = case withWindow s win0 (const NoWork) of
-  NoWork →
-    let (fp, win, prov) = readPhase s win0
-     in case stageReplacementTraced env (rHeader (sRoots s)) prov (readCapped bounds (editAllowance env)) entries of
-          (Left refusal, _) → PlacedBy (Refused (refusalOf refusal))
-          (Right Discovery.PlaceInvalid, _) → PlacedInvalid
-          (Right Discovery.PlaceStale, _) → PlacedStale
-          (Right Discovery.PlaceUnchanged, _) → PlacedBy NoWork
-          (Right Discovery.MaySeal, _) → PlacedMaySeal
-          (Right (Discovery.PlaceSuspended key), rs) → PlacedBy (suspendedReads bounds s fp win rs key)
-          (Right (Discovery.PlaceStaged cand), rs) → PlacedBy (settleReads bounds fp win rs (planEditWith bounds s win cand))
+planReplacementWith bounds env s win0 entries = inPhase s win0 $ \phase@(_, _, prov) →
+  case stageReplacementTraced env (rHeader (sRoots s)) prov (readCapped bounds (editAllowance env)) entries of
+    (Left refusal, _) → PlacedBy (Refused (refusalOf refusal))
+    (Right outcome, rs) → placed bounds s phase rs outcome
+
+-- | Answer from the store's read phase, if the window is one of the store's.
+inPhase ∷ Store → Window → ((Fingerprint, Window, Provider) → Placed) → Placed
+inPhase s win0 answer = case withWindow s win0 (const NoWork) of
+  NoWork → answer (readPhase s win0)
   refused → PlacedBy refused
+
+-- | What a staged replacement is for the store, with the records its read phase was answered.
+placed ∷ Bounds → Store → (Fingerprint, Window, Provider) → ReadSet → Discovery.PlaceOutcome → Placed
+placed bounds s (fp, win, _) rs = \case
+  Discovery.PlaceInvalid → PlacedInvalid
+  Discovery.PlaceStale → PlacedStale
+  Discovery.PlaceUnchanged → PlacedBy NoWork
+  Discovery.MaySeal → PlacedMaySeal
+  Discovery.PlaceSuspended key → PlacedBy (suspendedReads bounds s fp win rs key)
+  Discovery.PlaceStaged cand → PlacedBy (settleReads bounds fp win rs (planEditWith bounds s win cand))
 
 -- | Plan the replacement of one or two observed cells, a cut that may seal included. Every answer is 'planReplacement''s, except that
 -- a request it answers with 'PlacedMaySeal' begins a build: the plan writes the first private records of its closure.
@@ -595,21 +603,21 @@ planClosure = planClosureWith standardBounds
 
 -- | 'planClosure' under given bounds.
 planClosureWith ∷ Bounds → Env → Store → Window → [CellReplacement] → Placed
-planClosureWith bounds env s win0 entries = case planReplacementWith bounds env s win0 entries of
-  PlacedMaySeal → PlacedBy $ case rPrivate roots of
-    Building {} → Refused (Capacity BuildActive)
-    NoBuild
-      | upkeepOwed s → Refused (Capacity MaintenanceDue)
-      | otherwise → case beginClosureTraced env (rHeader roots) prov (readCapped bounds (editAllowance env)) entries of
-        (Right (ClosureBegun ws), rs) → settleReads bounds fp win rs (prepare bounds s win (Preparation (CandidateBegins (requested s ws)) (workEntries s ws) Nothing []))
-        (Left refusal, _) → Refused (refusalOf refusal)
-        -- 'planReplacement' said the same records can seal
-        (Right (ClosureDecided _), _) → Refused (Integrity CorruptCounters)
-    _ → Refused (Capacity MaintenanceDue)
-  decided → decided
+planClosureWith bounds env s win0 entries = case rPrivate roots of
+  NoBuild | not (upkeepOwed s) → inPhase s win0 $ \phase@(fp, win, prov) →
+    -- the replacement is certified once, whether it begins a build or not
+    case beginClosureTraced env (rHeader roots) prov (readCapped bounds (editAllowance env)) entries of
+      (Right (ClosureBegun ws), rs) → PlacedBy (settleReads bounds fp win rs (prepare bounds s win (Preparation (CandidateBegins (requested s ws)) (workEntries s ws) Nothing [])))
+      (Right (ClosureDecided outcome), rs) → placed bounds s phase rs outcome
+      (Left refusal, _) → PlacedBy (Refused (refusalOf refusal))
+  Building {} → orWaits BuildActive
+  _ → orWaits MaintenanceDue
   where
     roots = sRoots s
-    (fp, win, prov) = readPhase s win0
+    -- only a request that may seal has to wait
+    orWaits why = case planReplacementWith bounds env s win0 entries of
+      PlacedMaySeal → PlacedBy (Refused (Capacity why))
+      decided → decided
 
 -- | What the next step of a build is.
 data BuildStep
