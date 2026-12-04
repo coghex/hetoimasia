@@ -405,7 +405,7 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
           v ← retainedPer nFacts (ints nFacts) id (\is → pure (factsOf (Fingerprint memIdent 1 [] []) [] (ReadSet [(KeyLink (SrcNode (compKey 3 i)), Just (RecChild (SrcNode (compKey 3 (i + 7))))) | i ← is] [] [] [] []))) (\fx → evaluate (factsRetainedBytes fx))
           pure (Variant "N packed read facts, the largest kind (a source key and a source child)" v (Just (BS.length (encodeKey (KeyLink (SrcNode (compKey 3 1)))) + BS.length (encodeValue memPalette (RecChild (SrcNode (compKey 3 8)))) + readFactOverheadBytes)))
       , do
-          v ← retainedPer 20000 (ints 20000) id (\is → pure (factsOf (Fingerprint memIdent 1 [] []) [FactGone (fromInteger (big i)) (PageNo (fromInteger (big (i + 1)))) | i ← is] (ReadSet [] [] [] [] []))) (\fx → evaluate (factsRetainedBytes fx))
+          v ← retainedPer 20000 (ints 20000) id (\is → pure (factsOf (Fingerprint memIdent 1 [] []) [FactOutOf (PageNo (fromInteger (big i))) ByPath (PageNo (fromInteger (big (i + 1)))) | i ← is] (ReadSet [] [] [] [] []))) (\fx → evaluate (factsRetainedBytes fx))
           pure (Variant "N proof facts, a list (the largest constructor)" v (Just factBytes))
       , do
           v ← retainedPer 200 (ints 200) id (\is → pure (map worstFingerprint is)) (\fs → evaluate (sum [fromIntegral ver + sum [fromIntegral n + fromIntegral c | (PageNo n, c) ← rs] + sum [fromIntegral v' + sum [fromIntegral n + fromIntegral c | (PageNo n, c) ← ps] | (v', ps) ← pins] | Fingerprint _ ver rs pins ← fs]))
@@ -440,7 +440,7 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
       [ Row "window page (buffer + map entry)" "a 4,096-byte validated buffer whatever the page says: every tree, leaf and internal, measured; they differ by no more than their map entry" Nothing windowPageBytes mPage
       , Row "probe (map entry + key)" "the longest key a valid page holds is 52 bytes (the links tree); the bound a page could carry is 64 (maxKeyBytes), measured too" (Just "key of 64 bytes") probeBytes mProbe
       , Row "read fact, packed (key + value + entry)" "the longest valid key (52) with the longest valid value (53, a child that is a source node); encoded, so the optional coordinates of the typed form do not matter; the bound (64 + 64) is measured too" Nothing recordFactBytes mFact
-      , Row "proof fact in a Set" "the constructor with the most fields: a version and a page" (Just "gone (version and page)") factBytes mProof
+      , Row "proof fact in a Set" "the constructor with the most fields: a page, what would own it and its root" (Just "out of (a page, what would own it and its root)") factBytes mProof
       , Row "memo of a neighbouring chain, and the facts of completed proofs" "a memo holds the bounds of a chain by value: the longest key a record tree holds (64 bytes) at both ends; the facts of a completed page's proof are one each" (Just "memo of a chain, bounds of 64 bytes") (factBytesOf (memoOf maxKeyBytes 1)) mMemo
       , Row "page-number list cell (supply, loose pages)" "a cons cell and a boxed number" Nothing pageListCellBytes (take 1 mCell)
       , Row "page-number set element (the replaced pages of an edit)" "a map node, the boxed number and the pointers" Nothing pageSetElemBytes (drop 1 mCell)
