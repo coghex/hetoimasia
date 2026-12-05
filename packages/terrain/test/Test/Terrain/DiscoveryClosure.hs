@@ -8,7 +8,7 @@
 -- heights, where the model decides it exactly.
 module Test.Terrain.DiscoveryClosure (spec) where
 
-import Control.Exception (evaluate)
+import Control.Exception (AllocationLimitExceeded (..), evaluate, finally, try)
 import Control.Monad (forM_)
 import Data.Either (isRight)
 import Data.IORef (modifyIORef', newIORef, readIORef)
@@ -25,6 +25,7 @@ import Hetoimasia.Terrain.Connectivity (ComponentKey, VoidLookup (..), lookupVoi
 import qualified Hetoimasia.Terrain.Connectivity as Connectivity
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord)
 import Hetoimasia.Terrain.Discovery
+import qualified Hetoimasia.Terrain.Discovery.Stored as Stored
 import Hetoimasia.Terrain.Geometry (FaceKind (..), surfaceHeight)
 import Hetoimasia.Terrain.Opening (cellComponents, connectCells, connectionArea, keyOpenings, airOpenings, CellOpenings, openingArea, portalOpening, portalsOn)
 import Hetoimasia.Terrain.Query (cellAt)
@@ -32,7 +33,7 @@ import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..))
 import Hetoimasia.Terrain.Shape (CornerMask, Side (..), mkCornerMask)
 import Hetoimasia.Terrain.Source (CellSpec (..), LayerSpec (..), PatchSpec (..), Source, SourceSpec (..))
 import System.IO.Unsafe (unsafePerformIO)
-import System.Mem (getAllocationCounter)
+import System.Mem (disableAllocationLimit, enableAllocationLimit, getAllocationCounter, setAllocationCounter)
 import Test.Hspec
 import Test.Terrain.ConnectivityOracle (Cell3, Window (..))
 import Test.Terrain.ConnectivityFixtures (compiledWith)
@@ -1339,6 +1340,61 @@ spec = describe "DiscoveryClosure" $ do
       few `shouldSatisfy` (> 0)
       many `shouldSatisfy` (< 2 * few)
 
+  describe "a run rewrite of runs that name a replaced class" $ do
+    -- a name by hand for the tunnel's class, which the cut therefore replaces
+    let named = RebuiltNode (Revision 1) (tileOf (1, 2, 2)) True
+        tunnelNamed size = [(KeyLink named, RecRoot (Root size True)), (KeyArea (tileOf (1, 2, 2)), RecArea (8, 3, 3) named)]
+        held records = either (error . show) id (retainedFromRecords (forgedHeader True records) records)
+        cut = [((4, 2, 2), rock)]
+        -- the cut's tunnel under rows of rock, with the given layers from level 100 up
+        layered ∷ [String] → World
+        layered materials =
+          let top = 100 + fromIntegral (length materials)
+              bands = [LayerSpec (Just z) (Just (z + 1)) material 0 | (z, material) ← zip [100 ..] materials]
+           in worldOf $
+                Scene
+                  "layers beside the cut"
+                  (SourceSpec ["stone", "slab"] (LayerSpec Nothing (Just 100) "stone" 0 : bands <> [LayerSpec (Just top) Nothing "stone" 0]) (caveRow 2 2 1 7))
+                  (Window (0, 12) (0, 8) (0, 5))
+                  Nothing
+
+    it "does not cut an exact run at the source layers it crosses" $
+      forM_ [8, 32] $ \n → do
+        -- n exact runs in columns of their own, each crossing the same n alternating layers
+        let w = layered [if even i then "slab" else "stone" | i ← [1 .. n]]
+            top = 100 + fromIntegral n
+            columns = [mustColumn 1 (10 + 2 * toInteger i) | i ← [1 .. n]]
+            ret = held (tunnelNamed 1 <> [(KeyRun column 100, RecRunWith top (RunValue (BodyExact rock) (Just named))) | column ← columns])
+            -- reads that grow with the runs, and not with the layers each of them crosses
+            allow = (full w) {allowReads = 80 + 16 * n}
+        rewritten ← stepped w ret allow (beforeRuns w ret cut)
+        rewriting rewritten `shouldBe` False
+        let published = applied (finished (retainedHeader ret) (drained w ret rewritten)) ret
+        replayed published `shouldBe` published
+        forM_ columns $ \column →
+          lookup (KeyRun column 100) (retainedRecords published) `shouldBe` Just (RecRunWith top (RunValue (BodyExact rock) Nothing))
+
+    it "reads no source past a name record for a mask run" $
+      forM_ [8, 32] $ \n → do
+        -- a full mask over many equal layers, with a name record four levels up it; enough layers
+        -- that reading past the record does not fit the allocation allowed
+        let layers = 128 * n
+            w = layered (replicate layers "stone")
+            top = 100 + fromIntegral layers
+            column = mustColumn 1 1
+            ret =
+              held $
+                tunnelNamed 2
+                  <> [ (KeyRun column 100, RecRunWith top (RunValue (BodyMask (mask 15)) (Just named)))
+                     , (KeyLink (CellNode column 104), RecChild named)
+                     ]
+            checkpoint = beforeRuns w ret cut
+        -- one unit first, unbounded, builds what is built once
+        _ ← evaluate (stretched w ret checkpoint)
+        within (128 * 1024) (evaluate (stretched w ret checkpoint)) >>= (`shouldBe` Just (Just (column, 104)))
+        let published = applied (finished (retainedHeader ret) (drained w ret checkpoint)) ret
+        replayed published `shouldBe` published
+
   describe "identities that no void holds" $ do
     it "are refused for a source component a closure divided and for a class later fills consume" $ do
       let w = tunnel
@@ -1966,6 +2022,59 @@ stepWrites env header provider backing allow = case stepClosure env header provi
   Right (ClosureAdvanced writes) → length writes
   other → error ("step: " <> show other)
 {-# NOINLINE stepWrites #-}
+
+-- | The private records after one step of a preparation.
+stepped ∷ World → Retained → Allowance → Backing → IO Backing
+stepped w ret allow backing = case stepClosure (worldEnv w) (retainedHeader ret) (retainedProvider ret) (backingProvider backing) allow of
+  Right (ClosureAdvanced writes) → pure (applyWork writes backing)
+  other → error ("step: " <> show other)
+
+phaseOf ∷ Backing → Stored.Phase
+phaseOf backing = case Map.lookup WorkProgress backing of
+  Just (Stored.WorkState progress) → Stored.progressPhase progress
+  other → error ("no control record: " <> show other)
+
+rewriting ∷ Backing → Bool
+rewriting backing = case phaseOf backing of
+  Stored.Runs _ _ → True
+  _ → False
+
+-- | The private records after one unit of a preparation.
+unitFrom ∷ World → Retained → Backing → Backing
+unitFrom w ret backing =
+  case fst (stepClosureWithin 1 (worldEnv w) (retainedHeader ret) (retainedProvider ret) (backingProvider backing) (full w)) of
+    Right (ClosureAdvanced writes) → applyWork writes backing
+    other → error ("unit: " <> show other)
+
+-- | The private records of a preparation just before the first stretch of runs it rewrites.
+beforeRuns ∷ World → Retained → [(Cell3, Cell)] → Backing
+beforeRuns w ret cells =
+  case beginClosure (worldEnv w) (retainedHeader ret) (retainedProvider ret) (full w) (entriesFor w ret cells) of
+    Right (ClosureBegun writes) → go (applyWork writes emptyBacking)
+    other → error ("not begun: " <> show other)
+  where
+    go backing = case phaseOf backing of
+      Stored.Runs Nothing Nothing → backing
+      _ → go (unitFrom w ret backing)
+
+-- | Where the rewrite stands after one unit: the column and the level its stretch ends at, computed.
+stretched ∷ World → Retained → Backing → Maybe (Column, Int64)
+stretched w ret backing = case phaseOf (unitFrom w ret backing) of
+  Stored.Runs (Just at@(_, z)) _ → z `seq` Just at
+  _ → Nothing
+
+-- | The private records of a preparation stepped from some records until it is finished.
+drained ∷ World → Retained → Backing → Backing
+drained w ret backing = case stepClosure (worldEnv w) (retainedHeader ret) (retainedProvider ret) (backingProvider backing) (full w) of
+  Right (ClosureAdvanced writes) → drained w ret (applyWork writes backing)
+  Right ClosureFinished → backing
+  other → error ("drain: " <> show other)
+
+-- | Run an action that may allocate no more than so many bytes: nothing when it needs more.
+within ∷ Int64 → IO a → IO (Maybe a)
+within bytes action = do
+  outcome ← try (setAllocationCounter bytes >> enableAllocationLimit >> action) `finally` disableAllocationLimit
+  pure (either (\AllocationLimitExceeded → Nothing) Just outcome)
 
 -- | The header and records with a chain of links of the given length put above the root of a class.
 -- A history with a closure also gets the members a chain that deep must have been joined from.

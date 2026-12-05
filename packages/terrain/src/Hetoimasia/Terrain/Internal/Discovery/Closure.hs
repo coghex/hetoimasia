@@ -932,7 +932,7 @@ runs env hdr position open = stretchFrom position >>= \case
   Just (Stretch column@(Column x y) low held) → do
     let tile = TileCoord x y (AxisCoord low)
     high ← case held of
-      Just (_, hi, run) → stretchEnd env column low hi (rvOrigin run)
+      Just (_, hi, run) → stretchEnd env column low hi run
       Nothing → pure (low + 1)
     value ← stretchValue env hdr tile held
     open' ← case (open, value) of
@@ -954,15 +954,17 @@ runs env hdr position open = stretchFrom position >>= \case
     mergeable _ _ = False
 
 -- | Where a stretch of a run that starts at a level ends. Inside the domain, at the end of its
--- grid box. Outside it the run is written as stored, so a stretch ends only where the domain
--- starts again in this column or at a level one of its own name records names, a forest link or a
--- dissolved root: neither source content nor another column's cuts end one, so the work is
--- counted in name records. A run that writes a replaced class's name is the one exception: it is
--- rewritten, and whether that name is held depends on the source, so it also ends where its own
--- column's source content changes. A column that holds a run is one box wide, so its domain
+-- grid box. Outside it the run is written as stored, so the stretch ends at the nearest of the
+-- run's end, the level where the domain starts again in this column and a level one of its own
+-- name records names, a forest link or a dissolved root: another column's cuts end none. The
+-- source is consulted for one kind of run, a mask that writes a replaced class's name, because
+-- it decides where the mask is effective and so whether the name is held: that stretch also ends
+-- where its column's source content changes before that bound, and nothing past the bound is
+-- read. Air and exact bodies hold the same at every level whatever the source, and a run that
+-- reads its source covers one level. A column that holds a run is one box wide, so its domain
 -- boxes are recorded under it.
-stretchEnd ∷ Env → Column → Int64 → Int64 → Maybe Node → U Int64
-stretchEnd env column@(Column x y) low hi origin = do
+stretchEnd ∷ Env → Column → Int64 → Int64 → RunValue → U Int64
+stretchEnd env column@(Column x y) low hi (RunValue body origin) = do
   let (cx, cy) = (axisValue x, axisValue y)
   box ← lift (privateAbove (WorkColumn cx cy (low - 1)))
   let boxAt = case box of
@@ -973,7 +975,6 @@ stretchEnd env column@(Column x y) low hi origin = do
     else do
       linked ← lift (nextRecord (Just (KeyLink (CellNode column low))))
       dissolved ← lift (privateAbove (WorkDissolved (CellNode column low)))
-      retired ← maybe (pure False) replaced origin
       let own node = case node of
             CellNode other z | other == column → Just z
             _ → Nothing
@@ -985,14 +986,16 @@ stretchEnd env column@(Column x y) low hi origin = do
             , case dissolved of
                 Just (WorkDissolved node, _) → own node
                 _ → Nothing
-            -- the source is not looked at at all unless the name goes
-            , if not retired
-                then Nothing
-                else case runsIn (columnView (envSource env) emptyChanges column) low hi of
-                  (_, end, _) : _ → Just end
-                  [] → Nothing
             ]
-      pure (minimum (hi : [z | Just z ← names, z > low]))
+          bound = minimum (hi : [z | Just z ← names, z > low])
+      case body of
+        BodyMask _ → do
+          retired ← maybe (pure False) replaced origin
+          -- the source is not looked at at all unless the name goes
+          pure $! case if retired then runsIn (columnView (envSource env) emptyChanges column) low bound else [] of
+            (_, end, _) : _ → end
+            [] → bound
+        _ → pure bound
 
 -- | What a stretch holds once the closure is published, or nothing when it holds no run: THE one
 -- rule for a run's membership. A changed cell takes the retention rule's body under its final
