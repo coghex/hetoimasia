@@ -74,11 +74,16 @@ data Changes
   = Mapped !MapChanges
   | Packed !Overlay
 
+-- | Equal when they hold the same runs, whatever the forms. Neither instance builds a map of a packed value.
 instance Eq Changes where
-  a == b = mapped a == mapped b
+  a == b = changeRuns a == changeRuns b && columnsWithRuns a == columnsWithRuns b
 
 instance Show Changes where
-  showsPrec precedence = showsPrec precedence . mapped
+  showsPrec precedence changes = showParen (precedence > 10) (showString "Changes " . showsPrec 11 (columnsWithRuns changes))
+
+-- | Every column's runs, ascending, read where they are.
+columnsWithRuns ∷ Changes → [(Column, [(Int64, Int64, ChangeRun)])]
+columnsWithRuns changes = [(column, columnRunList changes column) | column ← columnKeys changes]
 
 -- | The fresh-session value: nothing replaced.
 emptyChanges ∷ Changes

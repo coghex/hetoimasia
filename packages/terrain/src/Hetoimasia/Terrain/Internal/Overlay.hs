@@ -275,10 +275,11 @@ maxCapacity = 1 `shiftL` 30
 
 -- | A builder for at most @columns@ columns, with room for @airRuns@ air runs and @otherRuns@ others. Air runs take two
 -- words and the others three, from one array, so any mix of runs that takes no more words fits. A capacity above
--- 2^30 is refused ('PackOverCapacity') before anything is allocated; a negative one is none.
+-- 2^30, or runs of 2^32 words or more between them, is refused ('PackOverCapacity') before anything is allocated; a
+-- negative capacity is none. Under that bound no mix starts a section past what a directory's field holds.
 newBuilder ∷ Palette → Int → Int → Int → ST s (Either PackError (Builder s))
 newBuilder palette columns airRuns otherRuns
-  | any (> maxCapacity) [columns, airRuns, otherRuns] = pure (Left PackOverCapacity)
+  | any (> maxCapacity) [columns, airRuns, otherRuns] || 2 * max 0 airRuns + 3 * max 0 otherRuns >= 1 `shiftL` 32 = pure (Left PackOverCapacity)
   | otherwise = do
       let columnCap = max 0 columns
           wordCap = 2 * max 0 airRuns + 3 * max 0 otherRuns

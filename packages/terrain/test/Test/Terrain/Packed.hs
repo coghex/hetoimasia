@@ -93,7 +93,8 @@ spec = describe "the packed form of an overlay" $ do
       forAll genRuns $ \runs →
         let map' = either (error . show) id (changesFromRuns limit runs)
             packed = either (error . show) id (packChanges palette runs)
-         in answers packed === answers map' .&&. packed === map'
+         in answers packed === answers map' .&&. packed === map' .&&. map' === packed .&&. packed === packed
+              .&&. show packed === show map' .&&. (null runs .||. packChanges palette (drop 1 runs) =/= Right map')
   modifyMaxSuccess (const 100) $
     prop "answers a column from its runs given as a list as it does from their overlay, refusals included" $
       forAll genRuns $ \runs →
@@ -137,6 +138,9 @@ spec = describe "the packed form of an overlay" $ do
             Right builder → appendChangeRun builder c (range 0 1) air
         )
         `shouldBe` Left PackOverCapacity
+    -- runs of 2^32 words or more between them, each capacity within its own bound: a section could start past its field
+    forM_ [(1, 2 ^ (30 ∷ Int), 2 ^ (30 ∷ Int)), (1, 2 ^ (30 ∷ Int), 715827883)] $ \(columnCap, airCap, otherCap) →
+      runST (either Left (const (Right ())) <$> newChangesBuilder palette columnCap airCap otherCap) `shouldBe` Left PackOverCapacity
   it "ends a builder when it is finished: a later append or finish is refused and the first changes stay as they were" $ do
     let c = column 0 0
         air = Tagged ReplaceAir

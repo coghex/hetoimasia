@@ -13,6 +13,7 @@ import Control.Monad.ST (stToIO)
 import qualified Data.ByteString.Short as SBS
 import Data.IORef (modifyIORef', newIORef, readIORef, writeIORef)
 import Data.Int (Int64)
+import Data.List (sort)
 import qualified Data.Map.Strict as Map
 import Data.Word (Word64)
 import System.IO.Unsafe (unsafePerformIO)
@@ -23,7 +24,8 @@ import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord, composeTile, 
 import qualified Hetoimasia.Terrain.Discovery as D
 import Hetoimasia.Terrain.Palette (Palette, emptyPalette, internMaterial)
 import qualified Hetoimasia.Terrain.Query as Q
-import Hetoimasia.Terrain.Resident (emptyResident, materialize)
+import Hetoimasia.Terrain.Resident (emptyResident, materializeColumns)
+import Hetoimasia.Terrain.Runtime (await, columnAnswerRuns, columnAt, defaultConfig)
 import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..))
 import Hetoimasia.Terrain.Runtime.Backed.Backend (Closing (..))
 import Hetoimasia.Terrain.Runtime.Backed.Gather
@@ -38,6 +40,8 @@ import Hetoimasia.Terrain.Source (LayerSpec (..), Source, SourceSpec (..), defau
 import System.Mem (performMajorGC)
 import Test.Hspec
 import Test.TerrainRuntime.ExactRegional (commitRecords)
+import qualified Test.TerrainRuntime.Fixtures as F
+import Test.TerrainRuntime.Heap (Retained (..), retainedBy)
 import Test.TerrainRuntime.Isolation (assertSequential)
 import qualified Test.TerrainRuntime.Storage.Harness as H
 import Test.TerrainRuntime.Store.Harness (H (..), newH, smallSpec)
@@ -119,9 +123,28 @@ answered kept c = do
   pure answer
 
 -- | What construction charges a column read at the default limits through its delivery: the gathered runs of 8,192
--- levels, the run a fold decodes and 1,024 returned runs.
+-- levels, what their fold holds and 1,024 returned runs.
 columnCharge ∷ Double
-columnCharge = fromIntegral (8192 * 24 + 48 + gatheredOverheadBytes 8192 1 - gatheredStepBytes + gatheredFoldBytes + 1024 * toInteger Q.returnedRunBytes)
+columnCharge = fromIntegral (8192 * 24 + 48 + gatheredOverheadBytes 8192 1 - gatheredStepBytes + gatheredColumnFoldBytes + 1024 * toInteger Q.returnedRunBytes)
+
+-- | The live heap's growth over a column's gathered runs and the fold of them, read as the fold takes its @at@th run.
+foldingAt ∷ Int → Q.QueryLimits → Column → IO PackedRuns → IO Double
+foldingAt at limits c gather = do
+  unbuilt ← live
+  kept ← gather
+  peak ← newIORef (0 ∷ Double)
+  let watched !n (run : rest)
+        | n == at = unsafePerformIO (live >>= \now → writeIORef peak (fromIntegral now - fromIntegral unbuilt) >> pure (run : rest))
+        | otherwise = run : watched (n + 1 ∷ Int) rest
+      watched _ [] = []
+  _ ← evaluate (either (const 0) length (Q.columnRunsOf limits source c (either (error . show) id (mkZRange 0 8192)) (watched 1 (columnRunsGathered kept))))
+  found ← readIORef peak
+  _ ← evaluate (packedRunCount kept)
+  pure found
+{-# NOINLINE foldingAt #-}
+
+median ∷ [Double] → Double
+median values = sort values !! (length values `div` 2)
 
 credit ∷ Double
 credit = fromIntegral readerPinnedCacheBytes
@@ -179,32 +202,24 @@ spec = describe "what a reader's overlay holds" $ do
     held `shouldSatisfy` (<= columnCharge)
     -- the reading holds both the runs and the answer
     held `shouldSatisfy` (>= 8192 * 24 + 1024 * 80)
-    -- an answer nobody has traversed, with the runs it was folded from let go: 96 bytes a run and no more
+    -- the answer alone, its runs let go: 96 bytes a run and no more
     alone ← retained 1 (\i → read' i >>= \(_, found) → either (fail . show) evaluate found)
     alone `shouldSatisfy` (<= 1024 * fromIntegral Q.returnedRunBytes + 1024)
     alone `shouldSatisfy` (>= 1024 * 88)
-    -- the largest returned-run limit construction accepts, with an answer of exactly that many runs
-    let atBound i = do
-          runs ← gathered [(column i 4, z, if z < 2887 && even z then masked 0 else exact 1) | z ← [0 .. 8191]]
-          let found = Q.columnRunsOf (Q.QueryLimits 2888 8192) source (column i 4) (either (error . show) id (mkZRange 0 8192)) (columnRunsGathered runs)
-          _ ← evaluate (either (const 0) length found)
-          pure (runs, found)
-    (_, widest) ← atBound 0
-    length <$> widest `shouldBe` Right 2888
-    retained 1 atBound >>= (`shouldSatisfy` (<= credit))
     -- the fold at its fullest, read as it takes the last gathered run: the runs, the answer so far and the run in hand
-    unbuilt ← live
-    kept' ← gather' 3
-    peak ← newIORef (0 ∷ Double)
-    let watched !n (run : rest)
-          | n == (8191 ∷ Int) = unsafePerformIO (live >>= \now → writeIORef peak (fromIntegral now - fromIntegral unbuilt) >> pure (run : rest))
-          | otherwise = run : watched (n + 1) rest
-        watched _ [] = []
-    _ ← evaluate (either (const 0) length (Q.columnRunsOf Q.defaultQueryLimits source (column 3 2) (either (error . show) id (mkZRange 0 8192)) (watched 0 (columnRunsGathered kept'))))
-    fullest ← readIORef peak
-    packedRunCount kept' `shouldBe` 8192
-    fullest `shouldSatisfy` (>= 8192 * 24 + 1000 * 80)
-    fullest `shouldSatisfy` (<= columnCharge + 4096)
+    atEnd ← median <$> forM [3 .. 7] (\i → foldingAt 8192 Q.defaultQueryLimits (column i 2) (gather' i))
+    atEnd `shouldSatisfy` (>= 8192 * 24 + 1000 * 80)
+    atEnd `shouldSatisfy` (<= columnCharge)
+    -- the largest returned-run limit construction accepts, with an answer of exactly that many runs. Nearly all of it
+    -- is made by the 2,868th gathered run, with most of the gathered runs still to take
+    let bound = Q.QueryLimits 2868 8192
+        early i = gathered [(column i 4, z, if z < 2867 && even z then masked 0 else exact 1) | z ← [0 .. 8191]]
+    widest ← early 0 >>= \runs → pure (Q.columnRunsOf bound source (column 0 4) (either (error . show) id (mkZRange 0 8192)) (columnRunsGathered runs))
+    length <$> widest `shouldBe` Right 2868
+    forM_ [2868, 8192] $ \at → do
+      peaked ← median <$> forM [1 .. 5] (\i → foldingAt at bound (column i 4) (early i))
+      (at, peaked) `shouldSatisfy` ((>= 8192 * 24 + 2780 * 80) . snd)
+      (at, peaked) `shouldSatisfy` ((<= credit) . snd)
 
   it "delivers a cell, and a surface that keeps 8,193 runs, within the reader credit" $ do
     let cell i = do
@@ -226,17 +241,18 @@ spec = describe "what a reader's overlay holds" $ do
     retained 200 cell >>= (`shouldSatisfy` (<= credit))
     retained 1 surface >>= (`shouldSatisfy` (<= credit))
 
-  it "answers a column with runs that keep nothing of the overlay they were read from" $ do
-    let narrow i = do
-          let c = column i 5
-          changes ← packed (alternating masked exact c 8192)
-          -- the answer's list is looked at as an answer's strict field does, and no further, as one nobody has taken is
-          either (fail . show) evaluate (Q.columnRuns Q.defaultQueryLimits source changes c (either (error . show) id (mkZRange 0 4)))
-    found ← narrow 0
-    length found `shouldBe` 4
-    held ← retained 8 narrow
-    -- four runs, not the 196,608 bytes of the overlay's
-    held `shouldSatisfy` (< 1024)
+  it "stages a native column read's answer whole, holding nothing it was read from, before its caller looks at it" $
+    F.withService defaultConfig $ \svc → do
+      (_, lease) ← F.openMain svc "main"
+      mapM_ (\z → F.removeCell' svc lease (F.tile 3 3 z)) [0, 2, 4, 6]
+      -- awaiting takes the answer without looking into it: the walk below sees what the owner staged, the read's
+      -- credit and runs long gone
+      answer ← F.okOf (columnAt svc lease (F.column 3 3) (F.range 0 8)) >>= await svc >>= F.expectSuccess
+      held ← retainedBy [] [] answer
+      let runs = length (columnAnswerRuns answer)
+      runs `shouldSatisfy` (>= 8)
+      retThunks held `shouldBe` 0
+      retBytes held `shouldSatisfy` (<= runs * Q.returnedRunBytes + 1024)
 
   it "holds a load of 16 x 16 x 1, as its gather writes it, within the 18,432 bytes of runs its scratch reserves" $
     H.withEnv $ \env → do
@@ -265,37 +281,48 @@ spec = describe "what a reader's overlay holds" $ do
       (changeIntervalCount overlay, changeColumnCount overlay) `shouldBe` (256, 256)
       -- the arrays the gather allocates at its first step and holds while it reads, at the capacities it gives them
       writing ← retained 8 (\_ → stToIO (newChangesBuilder (siPalette ident) 256 0 256))
-      -- what the load holds while it gathers and while its overlay is delivered, against the reservations it holds then:
-      -- the reader's credit and the job's scratch (its frame, four bytes a decoded cell and the runs)
-      let credits = fromIntegral readerPinnedCacheBytes + fromIntegral (256 + 4 * 256 + reserved)
+      -- LIVE BYTES WHILE EACH PHASE'S INPUT AND OUTPUT COEXIST, against the reservations held then: the reader's credit and
+      -- the job's scratch (its frame, four bytes a decoded cell and the runs)
+      let credits = fromIntegral readerPinnedCacheBytes + fromIntegral (256 + 4 * 256 + reserved) ∷ Double
       unstarted ← live
+      let grownSince = subtract (fromIntegral unstarted) . fromIntegral <$> (live ∷ IO Word64)
+      -- the gather, read in every step with its decoded runs and its overlay both live
+      writes ← newIORef (0 ∷ Int, 0 ∷ Double)
+      let observed = grownSince >>= \now → modifyIORef' writes (\(n, worst) → (n + 1, max worst now))
       (pinned, g0) ← either (fail . show) pure (startGatherChanges store ranges)
-      state ← newIORef (g0, Nothing)
-      let stepping peak = do
+      state ← newIORef (observingWrites observed g0, Nothing)
+      let stepping = do
             g ← fst <$> readIORef state
             (g', p) ← stepGather io OwnerRunning pinned g
             writeIORef state (g', case p of GChanges changes _ → Just changes; _ → Nothing)
-            peak' ← max peak . subtract (fromIntegral unstarted) . fromIntegral <$> (live ∷ IO Word64)
             case p of
-              GMore → stepping peak'
-              GBlocked wait → atomically wait >> stepping peak'
-              GChanges _ _ → pure peak'
+              GMore → stepping
+              GBlocked wait → atomically wait >> stepping
+              GChanges _ _ → pure ()
               _ → fail "the load's gather did not end with its overlay"
-      gathering ← stepping (0 ∷ Double)
+      stepping
+      (written, gathering) ← readIORef writes
+      written `shouldSatisfy` (>= 256)
+      -- the overlay's arrays are in the reading
+      gathering `shouldSatisfy` (>= 256 * 32 + 256 * 24)
       gathering `shouldSatisfy` (<= credits)
-      -- delivery: every column of the overlay is read into resident detail while the gather is still held
-      delivered ← readIORef state >>= \case
-        (_, Just changes) →
-          either (fail . show) (evaluate . snd) $
-            foldM (\(pal, resident) c → materialize 32 source changes pal resident c (either (error . show) id (mkZRange 0 1))) (siPalette ident, emptyResident) columns
-        _ → fail "no overlay was gathered"
-      delivering ← subtract (fromIntegral unstarted) . fromIntegral <$> (live ∷ IO Word64)
+      -- delivery: the load job's own fold of its pieces into resident detail, read half way through them
+      changes ← readIORef state >>= maybe (fail "no overlay was gathered") pure . snd
+      halfway ← newIORef (0 ∷ Double)
+      let pieces !n (c : rest)
+            | n == (128 ∷ Int) = unsafePerformIO (grownSince >>= \now → writeIORef halfway now >> pure (piece c : pieces (n + 1) rest))
+            | otherwise = piece c : pieces (n + 1) rest
+          pieces _ [] = []
+          piece c = (c, either (error . show) id (mkZRange 0 1))
+      delivered ← either (fail . show) (evaluate . snd) (materializeColumns 32 source changes (siPalette ident) emptyResident (pieces 0 columns))
+      delivering ← readIORef halfway
       _ ← evaluate delivered
       _ ← readIORef state
-      delivering `shouldSatisfy` (<= (credits ∷ Double))
+      delivering `shouldSatisfy` (>= 256 * 32 + 256 * 24)
+      delivering `shouldSatisfy` (<= credits)
       writing `shouldSatisfy` (<= fromIntegral reserved)
-      held ← retained 4 (const load)
-      held `shouldSatisfy` (<= fromIntegral reserved)
+      gatheredOverlay ← retained 4 (const load)
+      gatheredOverlay `shouldSatisfy` (<= fromIntegral reserved)
 
   it "answers every cell of a full region of exact, masked and air cells from its packed runs, within the cost of its runs and columns" $ do
     let region = RegionCoord 0 0 0
@@ -359,3 +386,21 @@ spec = describe "what a reader's overlay holds" $ do
     fullest ← readIORef peak
     fullest `shouldSatisfy` (<= fromIntegral (arrays + packedOverlayBytes + 4096))
     fullest `shouldSatisfy` (>= fromIntegral (arrays - 4096))
+
+  it "sizes a region's conversion by the runs it writes, records that touch under one value joined" $ do
+    -- 32 touching mask records in each of 256 columns, as the store keeps them apart, make one run a column
+    let region = RegionCoord 0 0 0
+        own i = do
+          let records = [(column x y, fromIntegral z, fromIntegral z + 1, body (masked i)) | y ← [0 .. 15], x ← [0 .. 15], z ← [0 .. 31 ∷ Int]]
+              part = maybe (error "the region does not pack") id (packTerrain palette region records)
+          pure (RegionSnapshot (ArenaId 0) (Revision 1) (Revision 1) 1 source palette (Map.singleton region (RegionCopy (Just part) Nothing (RegionWork 0 0 0 0 0 0))))
+        cost = 256 * replacementRunBytes + 256 * changeColumnBytes
+    first ← own 0
+    case regionChanges first region of
+      PartReady changes → (changeIntervalCount changes, changeColumnCount changes) `shouldBe` (256, 256)
+      _ → fail "not ready"
+    snapshots ← newIORef =<< traverse own [5 .. 8]
+    others ← readIORef snapshots
+    -- the arrays keep what they were allocated at, so this is the conversion's own capacity
+    held ← retained 4 (\i → case regionChanges (others !! (i - 1)) region of PartReady found → evaluate found; _ → fail "not ready")
+    held `shouldSatisfy` (<= fromIntegral (cost + packedOverlayBytes))

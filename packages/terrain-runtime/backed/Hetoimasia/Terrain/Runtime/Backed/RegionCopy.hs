@@ -88,7 +88,7 @@ import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Word (Word64, Word8)
 import Hetoimasia.Terrain.Cell (Cell (..), Column (..), ZRange, mkZRange)
-import Hetoimasia.Terrain.Changes (ChangeRun (..), Changes, Replacement (..), appendChangeRun, changeColumnBytes, finishChanges, newChangesBuilder, replacementRunsMeetingLevels)
+import Hetoimasia.Terrain.Changes (ChangeRun (..), Changes, Replacement (..), appendChangeRun, changeColumnBytes, finishChanges, newChangesBuilder, noRunSizes, replacementRunsMeetingLevels, runCapacities, sizeRun)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord (..), axisFromInteger, axisValue, decomposeTile)
 import qualified Hetoimasia.Terrain.Discovery as D
 import Hetoimasia.Terrain.Discovery (bodyRetained)
@@ -203,16 +203,21 @@ terrainChanges snapshot region wanted = case Map.lookup region (rsRegions snapsh
   Just copy → maybe PartUnavailable PartReady (rcTerrain copy >>= packTerrainChanges (rsPalette snapshot) region wanted)
 
 -- | The wanted columns of a packed terrain part as packed changes: one walk of its bytes counts what the arrays must
--- hold, a second writes each run into them as it is decoded. 'Nothing' for bytes that are no terrain part.
+-- hold, with records that touch under one value joined as the writer joins them, and a second writes each run into them.
+-- 'Nothing' for bytes that are no terrain part.
 packTerrainChanges ∷ Palette → RegionCoord → (Column → Bool) → ShortByteString → Maybe Changes
-packTerrainChanges palette region wanted packed = do
-  (columns, air, others) ← terrainKinds region wanted packed
-  runST $
-    newChangesBuilder palette columns air others >>= \case
-      Left _ → pure Nothing
-      Right builder → do
-        walked ← walkTerrain palette region wanted (\column range run → isRight <$> appendChangeRun builder column range run) packed
-        if walked then either (const Nothing) Just <$> finishChanges builder else pure Nothing
+packTerrainChanges palette region wanted packed = runST $ do
+  sizes ← newSTRef noRunSizes
+  sized ← walkTerrain palette region wanted (\column range run → True <$ modifySTRef' sizes (\held → sizeRun held column range run)) packed
+  if not sized
+    then pure Nothing
+    else do
+      (columns, air, others) ← runCapacities <$> readSTRef sizes
+      newChangesBuilder palette columns air others >>= \case
+        Left _ → pure Nothing
+        Right builder → do
+          walked ← walkTerrain palette region wanted (\column range run → isRight <$> appendChangeRun builder column range run) packed
+          if walked then either (const Nothing) Just <$> finishChanges builder else pure Nothing
 
 -- | What is known of a cell as of the snapshot.
 regionCellKnowledge ∷ RegionSnapshot → TileCoord → RegionPart D.CellKnowledge
@@ -303,30 +308,6 @@ unpackTerrain palette region packed = runST $ do
   found ← newSTRef []
   walked ← walkTerrain palette region (const True) (\column range run → True <$ modifySTRef' found ((column, range, run) :)) packed
   if walked then Just . reverse <$> readSTRef found else pure Nothing
-
--- | The columns, air runs and other runs of the wanted columns of a terrain part, read from its headers and tags with
--- no cell decoded; 'Nothing' for bytes cut short.
-terrainKinds ∷ RegionCoord → (Column → Bool) → ShortByteString → Maybe (Int, Int, Int)
-terrainKinds region wanted packed = columnAt 0 0 0 0
-  where
-    len = SBS.length packed
-    columnAt off !columns !air !others
-      | off == len = Just (columns, air, others)
-      | off + 2 > len = Nothing
-      | otherwise = do
-          column ← columnIndexed region (SBS.index packed off)
-          runAt (wanted column) (fromIntegral (SBS.index packed (off + 1))) (off + 2) (if wanted column then columns + 1 else columns) air others
-    runAt _ 0 off !columns !air !others = columnAt off columns air others
-    runAt keep n off columns air others
-      | off + 3 > len = Nothing
-      | otherwise =
-          let tag = SBS.index packed (off + 2)
-              next = off + if tag == exactTag then 6 else 3
-              (air', others')
-                | not keep = (air, others)
-                | tag == 0 = (air + 1, others)
-                | otherwise = (air, others + 1)
-           in runAt keep (n - 1 ∷ Int) next columns air' others'
 
 -- | Visit the runs of the wanted columns of a terrain part in order, decoding one at a time, until the visitor answers
 -- 'False'. 'False' when it did, or for bytes that are no terrain part.

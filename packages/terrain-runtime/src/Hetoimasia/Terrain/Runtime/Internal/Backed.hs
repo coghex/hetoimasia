@@ -93,7 +93,7 @@ import Data.Maybe (isJust, isNothing)
 import qualified Data.Text as Text
 import Data.Word (Word64)
 import Hetoimasia.Terrain.Cell (Column (..))
-import Hetoimasia.Terrain.Changes (ChangeLimits (..), Changes, changeColumnBytes, gatheredFoldBytes, gatheredOverheadBytes, gatheredStepBytes, replacementRunBytes)
+import Hetoimasia.Terrain.Changes (ChangeLimits (..), Changes, changeColumnBytes, gatheredColumnFoldBytes, gatheredOverheadBytes, gatheredStepBytes, replacementRunBytes)
 import qualified Hetoimasia.Terrain.Query as Q
 import Hetoimasia.Terrain.Segment (decodedCellBytes, maxSegmentLevels, maxSegmentPayloadBytes)
 import qualified Hetoimasia.Terrain.Connectivity as C
@@ -703,12 +703,12 @@ keptRunsBytesI ∷ Integer → Integer → Integer
 keptRunsBytesI cap columns = cap * toInteger replacementRunBytes + columns * toInteger changeColumnBytes + gatheredOverheadBytes cap columns
 
 -- | What a column read holds from the last step's end to the end of its delivery: the packed runs (the chunks beside
--- them, no step in flight), the run a fold decodes beside them, and the answer folded from them, at most the returned-run
+-- them, no step in flight), what the fold holds beside them ('gatheredColumnFoldBytes'), and the answer folded from them, at most the returned-run
 -- limit of 'Q.returnedRunBytes' each. No overlay is built for it. The credit is held through the delivery, so this is
 -- what it must cover.
 deliveryBytesI ∷ Integer → Integer → Integer → Integer
 deliveryBytesI cap columns returned =
-  keptRunsBytesI cap columns - gatheredStepBytes + gatheredFoldBytes + max 0 returned * toInteger Q.returnedRunBytes
+  keptRunsBytesI cap columns - gatheredStepBytes + gatheredColumnFoldBytes + max 0 returned * toInteger Q.returnedRunBytes
 
 -- | The query limits leave every read kind the pages one read step needs beside what it keeps, and what it holds through its delivery fits the credit: each
 -- kind over the range limit (a column query, 'rangeKeep' of it with the returned-run limit's answer; a surface's window, one run more) is refused at

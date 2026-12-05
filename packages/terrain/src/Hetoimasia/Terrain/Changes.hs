@@ -76,10 +76,15 @@ module Hetoimasia.Terrain.Changes
   , replacementRunBytes
   , replacementRunsMeetingLevels
   , addChangeRuns
+  , RunSizes
+  , noRunSizes
+  , sizeRun
+  , runCapacities
   , gatheredChunkRuns
   , gatheredOverheadBytes
   , gatheredStepBytes
   , gatheredFoldBytes
+  , gatheredColumnFoldBytes
 
     -- * Removal
   , ChangeLimits (..)
@@ -223,6 +228,12 @@ gatheredStepBytes = 57344
 -- and the one air run a surface read adds above its window (32). An accounting figure, not a heap measurement.
 gatheredFoldBytes ∷ Integral a ⇒ a
 gatheredFoldBytes = 128
+
+-- | What folding a column read's answer from its runs holds beside the runs and the answer: the column's view of the
+-- source, the decoding of the run in hand and the lazy lists between them. An accounting figure, set above the heap a
+-- fold was measured to hold.
+gatheredColumnFoldBytes ∷ Integral a ⇒ a
+gatheredColumnFoldBytes = 2048
 
 -- | What a gather that keeps its runs packed holds beyond the 'replacementRunBytes' of each run and the 'changeColumnBytes' of each column it keeps: each
 -- chunk, its cell in the column's list and its array's header (48 bytes), at most @ceiling (runs / 'gatheredChunkRuns')@ of them and one more for each column,
@@ -540,27 +551,36 @@ packChanges palette runs = runST $
           go ((column, range, run) : rest) = appendChangeRun builder column range run >>= either (pure . Left) (const (go rest))
       go runs
   where
-    Sizes columns air others _ = foldl' size (Sizes 0 0 0 Nothing) runs
-    -- a column's runs come together, so a new one is a change of column; a run that joins the one before it takes no room
-    size (Sizes n a o previous) (column, ZRange lo hi, given) =
-      -- the value the builder writes, so the two passes count one thing
-      let run = canonicalRun given
-          same = case previous of
-            Just (before, _, _) → before == column
-            Nothing → False
-          joins = case previous of
-            Just (before, end, value) → before == column && end == lo && value == run
-            Nothing → False
-          next = Just (column, hi, run)
-          n' = if same then n else n + 1
-       in if joins
-            then Sizes n' a o next
-            else case run of
-              Tagged ReplaceAir → Sizes n' (a + 1) o next
-              _ → Sizes n' a (o + 1) next
+    (columns, air, others) = runCapacities (foldl' (\sizes (column, range, run) → sizeRun sizes column range run) noRunSizes runs)
 
--- | The columns, air runs and other runs of a list being sized, and the run last seen: its column, end and value.
-data Sizes = Sizes !Int !Int !Int !(Maybe (Column, Int64, ChangeRun))
+-- | What runs given in turn take once written, counted as 'appendChangeRun' writes them: their columns, their air runs
+-- and their other runs, a run that joins the one before it taking no room.
+data RunSizes = RunSizes !Int !Int !Int !(Maybe (Column, Int64, ChangeRun))
+
+noRunSizes ∷ RunSizes
+noRunSizes = RunSizes 0 0 0 Nothing
+
+sizeRun ∷ RunSizes → Column → ZRange → ChangeRun → RunSizes
+sizeRun (RunSizes n a o previous) column (ZRange lo hi) given
+  | joins = RunSizes n' a o next
+  | run == Tagged ReplaceAir = RunSizes n' (a + 1) o next
+  | otherwise = RunSizes n' a (o + 1) next
+  where
+    -- the value the builder writes, so the two passes count one thing
+    run = canonicalRun given
+    -- a column's runs come together, so a new one is a change of column
+    same = case previous of
+      Just (before, _, _) → before == column
+      Nothing → False
+    joins = case previous of
+      Just (before, end, value) → before == column && end == lo && value == run
+      Nothing → False
+    next = Just (column, hi, run)
+    n' = if same then n else n + 1
+
+-- | The capacities for 'newChangesBuilder': columns, air runs and other runs.
+runCapacities ∷ RunSizes → (Int, Int, Int)
+runCapacities (RunSizes n a o _) = (n, a, o)
 
 -- | What a packed overlay holds beside its runs and columns, at most: its record and the headers of its two arrays.
 -- A fixed figure however many runs and columns there are; the palette is shared.

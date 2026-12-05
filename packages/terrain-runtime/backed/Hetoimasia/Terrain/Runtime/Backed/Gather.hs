@@ -44,6 +44,7 @@ module Hetoimasia.Terrain.Runtime.Backed.Gather
   , startGatherCapped
   , startGatherFloored
   , startGatherChanges
+  , observingWrites
   , gatherOnPin
   , gatherWindow
   , stepGather
@@ -189,7 +190,15 @@ data Gather = Gather
   , gFloored ∷ !Bool
   -- ^ Whether each range also keeps the run at or below its lower end when that run ends before it: the nearest run
   -- below the range, which a surface read steps down to. 'startGatherFloored'.
+  , gObserve ∷ !(IO ())
+  -- ^ For a suite: run while a load's step holds both the runs it decoded and the overlay it writes them to.
+  -- 'observingWrites'; nothing otherwise.
   }
+
+-- | A gather that runs the action each time a load's step is about to write its decoded runs into the overlay, both
+-- then live, for a suite to read the heap there. It changes nothing the gather does.
+observingWrites ∷ IO () → Gather → Gather
+observingWrites action g = g {gObserve = action}
 
 -- | The packed overlay a load's gather writes as it reads. Its arrays are allocated once, at its first step, for the
 -- most columns and runs its ranges can hold, and no step grows or copies them.
@@ -282,7 +291,7 @@ startGatherWhere ∷ Bool → Int → Int → Store → [(Column, Int64, Int64)]
 startGatherWhere floored pin cap store columns = case acquireReader store of
   Left refusal → Left (NoPin refusal)
   Right (token, pinned) → case (readerWindow pinned token, readerVersion pinned token) of
-    (Right window, Right version) → Right (pinned, Gather token window columns Nothing pin maxRangeRecords 0 0 [] Nothing cap 0 columns Nothing version False Map.empty floored)
+    (Right window, Right version) → Right (pinned, Gather token window columns Nothing pin maxRangeRecords 0 0 [] Nothing cap 0 columns Nothing version False Map.empty floored (pure ()))
     _ → Left PinRefused
 
 -- | A gather on a pin its caller already holds and keeps (a regional build's one committed version):
@@ -291,7 +300,7 @@ startGatherWhere floored pin cap store columns = case acquireReader store of
 -- takes the window back with 'gatherWindow' for its next read on the same pin. Its window may pin the
 -- pages it is given (the reader's whole credit, 'gatherPinLimit', in production): what it keeps is charged to its caller's reservation, as a load's is.
 gatherOnPin ∷ Int → ReaderToken → Word64 → Window → Map PageNo Condition → Int → [(Column, Int64, Int64)] → Gather
-gatherOnPin pin token version window refused cap columns = Gather token window columns Nothing pin maxRangeRecords 0 0 [] Nothing cap 0 columns Nothing version False refused False
+gatherOnPin pin token version window refused cap columns = Gather token window columns Nothing pin maxRangeRecords 0 0 [] Nothing cap 0 columns Nothing version False refused False (pure ())
 
 -- | The window the gather reads through, for the next read on the same pin.
 gatherWindow ∷ Gather → Window
@@ -401,7 +410,7 @@ stepGather io closing store g = case gFetch g of
                                 opened sink >>= \case
                                   Left why → pure (g, GFailed (unpackable why))
                                   Right builder →
-                                    sinkRuns builder column (reverse (stGroup done)) >>= \case
+                                    gObserve g >> sinkRuns builder column (reverse (stGroup done)) >>= \case
                                       Right () → pure (advanced g' {gSink = Just (Open builder)})
                                       Left why → pure (g, GFailed (unpackable why))
                 ReadNeeds page
@@ -538,6 +547,30 @@ chunkList = \case
   NoChunk → []
   Chunk chunk rest → chunk : chunkList rest
 
+-- | A column's chunks, oldest first, each found by walking the list to it as it is taken: a fold over them builds nothing
+-- that outlives the chunk in hand, where a reversed copy would be held beside a delivery's answer. A column keeps few
+-- chunks (its levels over 'chunkRuns'), so the walks are short.
+oldestFirst ∷ Chunks → [ShortByteString]
+oldestFirst chunks = from (count 0 chunks - 1)
+  where
+    count ∷ Int → Chunks → Int
+    count !n = \case
+      NoChunk → n
+      Chunk _ rest → count (n + 1) rest
+    -- no list of the chunks is made: one built here could be shared between the walks and so held through the fold
+    -- the chunk @n@ from the newest, then those newer than it
+    from ∷ Int → [ShortByteString]
+    from n
+      | n < 0 = []
+      | otherwise = nth n chunks
+      where
+        nth ∷ Int → Chunks → [ShortByteString]
+        nth k = \case
+          NoChunk → []
+          Chunk chunk rest
+            | k == 0 → chunk : from (n - 1)
+            | otherwise → nth (k - 1) rest
+
 -- | The runs of every column, in the order the columns were read and in level order within a column, decoded as the list is consumed. Every record was packed
 -- by 'keepRuns' from a run that has a packed form (it fails the gather otherwise), so one that does not unpack is a defect of this module and not a result of
 -- the store: nothing is checked again in one owner step.
@@ -546,7 +579,7 @@ packedRunList (PackedRuns palette kept) = concatMap column (reverse kept)
   where
     column (col, chunks) =
       [ (col, lo, hi, body)
-      | chunk ← reverse (chunkList chunks)
+      | chunk ← oldestFirst chunks
       , n ← [0 .. SBS.length chunk `div` 24 - 1]
       , let (lo, hi, body) = fromMaybe (error "a gathered run does not unpack: it was packed by this module") (unpackRun chunk (24 * n))
       ]
@@ -585,7 +618,7 @@ packedRunPalette (PackedRuns palette _) = palette
 packedRunKinds ∷ PackedRuns → (Int, Int)
 packedRunKinds (PackedRuns _ kept) = foldl' column (0, 0) kept
   where
-    column counts (_, chunks) = case foldl' chunk (counts, Nothing) (reverse (chunkList chunks)) of (after, _) → after
+    column counts (_, chunks) = case foldl' chunk (counts, Nothing) (oldestFirst chunks) of (after, _) → after
     chunk state bytes = foldl' (record bytes) state [0, 24 .. SBS.length bytes - 24]
     -- @before@ is the last run of the column counted or joined: its end and its payload word
     record bytes (counts@(!air, !others), before) off
