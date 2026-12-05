@@ -302,7 +302,7 @@ The table is charged whole in the retained bank when the open that creates its a
 | A write or read of it fails, or its records fail their checks | `storage_io` / `storage_integrity` |
 | Its change does not fit a discovery limit | `AtCapacity`, no pause |
 
-A build ends with its request. The owner ends one that no request wants before anything else of the arena takes the slot, and gives its pages back wherever the pause rules let reclamation run: after a capacity refusal, and otherwise after `retryArena`, or with the arena. A request that waits for what an earlier build left, or for a reader of the pages a switch replaced, settles nothing; internal work and other arenas go on. `MaySeal` stays in the vocabulary and is no longer produced.
+A build ends with its request. The owner ends one that no request wants before anything else of the arena takes the slot, and gives its pages back wherever the pause rules let reclamation run, and otherwise after `retryArena`, or with the arena. A request that waits for what an earlier build left, or for a reader of the pages a switch replaced, settles nothing; internal work and other arenas go on. `MaySeal` stays in the vocabulary and is no longer produced.
 
 **Application recovery.** Choose one operation identity per logical operation and, before asking, record under it the cells (observed and final) and what the operation is worth. On success record the credit under the identity, then acknowledge. If the reply is lost, ask again with the same identity and request: the original receipt answers, whatever has changed since. The store and the receipt table end with the arena, and the engine keeps no journal across sessions: to rebuild, replay the application's own log against the new incarnation, naming its incarnation and revision with the logged cells, and credit an identity only if it is not credited already. A failed comparison earns nothing.
 
@@ -342,8 +342,9 @@ level below to two above.
 `arenaStatus` answers the arena's storage (ready, or paused with its cause), its reserved,
 used, pending-reclaim and pending-reserved bytes, discovery (idle, pending with its items,
 or paused) and the content and knowledge revisions. While an arena is paused its reads
-continue where their pages validate, and reclamation continues while it is paused only for
-capacity. `growArena` (creator only) commits a larger cap through the publication decision,
+continue where their pages validate. Reclamation continues under a pause for capacity or I/O,
+never for integrity; internal work whose own I/O failure paused the arena waits for `retryArena`
+to clear it. `growArena` (creator only) commits a larger cap through the publication decision,
 releasing any extra a failed growth left pending first, and clears only `storage_full`. An extra
 that a growth or release could not give back has one owner, the backend's pending reservation:
 every end of a growth or release run sets the arena's growth state from it (releasing those bytes,
