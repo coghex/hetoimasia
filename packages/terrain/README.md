@@ -583,8 +583,10 @@ and `replacementRunsMeetingLevels` (one per level) bound any overlay.
 A reader holds changes *packed*, with no map node: 16 bytes an air run, 24 a mask
 or exact run, 32 a column and at most `packedOverlayBytes` once, so within
 `changesBytes` and that; the palette is shared. `packChanges` sizes the value
-exactly, and a `ChangesBuilder` (`newChangesBuilder`) holds at most the arrays it
-allocates at its capacities; both refuse (`PackError`) runs not grouped by column,
+exactly, and so does `finishChanges` of a `ChangesBuilder` (`newChangesBuilder`),
+copying arrays left partly unused and holding both until it returns, while
+`finishChangesAtCapacity` copies nothing and its value holds up to the capacities.
+`packChanges` and a builder refuse (`PackError`) runs not grouped by column,
 ascending and disjoint, more than the capacity and a cell the palette lacks. A
 capacity above 2^30, or run capacities of 2^32 words or more between them (two an
 air run, three another), is refused before anything is allocated, and finishing a
