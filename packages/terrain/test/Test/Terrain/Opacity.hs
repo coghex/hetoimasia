@@ -200,6 +200,7 @@ constructors =
   , ("Env", ["import Hetoimasia.Terrain.Discovery (Env (Env))"], [])
   , ("Candidate", ["import Hetoimasia.Terrain.Discovery (Candidate (Candidate))"], [])
   , ("Retained", ["import Hetoimasia.Terrain.Discovery (Retained (Retained))"], [])
+  , ("ClosureTaken", ["import Hetoimasia.Terrain.Discovery (ClosureTaken (ClosureTaken))"], [])
   ]
 
 -- | A value forged by applying a private constructor the client never imported.

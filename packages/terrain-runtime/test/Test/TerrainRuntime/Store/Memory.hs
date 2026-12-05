@@ -32,7 +32,7 @@ import Data.Word (Word64)
 import GHC.Stats (RTSStats (..), GCDetails (..), getRTSStats)
 import Hetoimasia.Terrain.Connectivity (Axis (..), ComponentKey, keyParameters, mkComponentKey)
 import Hetoimasia.Terrain.Coordinate (AxisCoord, axisFromInteger)
-import Hetoimasia.Terrain.Discovery (WorkKey (WorkProgress), Authority (..), Boundary (..), ClosureTaken (..), Header (..), Node (..), ReadSet (..), Record (..), RecordKey (..), Root (..), RunBody (..), RunValue (..), Todo (..), headerBytes, maxBatchUpdates, runRecord, worstEdgeReads)
+import Hetoimasia.Terrain.Discovery (Authority (..), Boundary (..), ClosureProgress (..), ClosureTaken, Header (..), Phase (Complete), WorkFetch (..), WorkKey (..), WorkProvider (..), WorkRecord (..), closureOpen, closureOutput, takenAfter, takenWrites, Node (..), ReadSet (..), Record (..), RecordKey (..), Root (..), RunBody (..), RunValue (..), Todo (..), headerBytes, maxBatchUpdates, runRecord, worstEdgeReads)
 import Hetoimasia.Terrain.Cell (Cell (..), MaterialId, mkMaterialId)
 import Hetoimasia.Terrain.Palette (Palette, emptyPalette, internMaterial)
 import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..))
@@ -622,7 +622,7 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
             , rHeld = fromInteger (big i)
             , rFinished = fromInteger (big (i + 6))
             , rWork = pg 17
-            , rPrivate = if full then Building (SBS.pack [fromIntegral (i + k) | k ← [1 .. 61]]) (pinRecord True i) (Just (Writing i (ClosureTaken (fromInteger (big i)) (Just (KeyLink (SrcNode (compKey 3 i)))) i (fromInteger (big (i + 1)))))) else NoBuild
+            , rPrivate = if full then Building (SBS.pack [fromIntegral (i + k) | k ← [1 .. 61]]) (pinRecord True i) (Just (Writing i (takenOne i))) else NoBuild
             , rHeader = headerOf i
             , rHw = fromInteger (big (i + 6))
             , rFreePages = fromInteger (big (i + 7))
@@ -631,6 +631,16 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
             , rLoose = [PageNo (fromInteger (big (i * 2000 + j))) | j ← [1 .. loose]]
             , rRootCrcs = rootCrcs (if full then [(t, fromInteger (big (i + k))) | (k, t) ← zip [10 ..] allTrees] else [])
             }
+    -- a cursor past the one write of a finished preparation
+    takenOne ∷ Int → ClosureTaken
+    takenOne i =
+      let hdr = headerOf i
+          finished = ClosureProgress (hAuthority hdr) [] Complete 0 0 0 1 0 0 0 0 0
+          output = (WorkOutput (KeyLink (SrcNode (compKey 3 i))), WorkWrites Nothing)
+          private = WorkProvider (const (WorkFound (WorkState finished))) (const (WorkFound output))
+       in case closureOpen hdr private >>= closureOutput hdr private . snd of
+            Right (Just (_, taken)) → taken
+            other → error (show other)
     privateWeight = \case
       Building request p taken → SBS.length request + length [() | t ← allTrees, Just _ ← [pinRootOf t p]] + hBytes (pinHeader p) + maybe 0 (\case Opening → 0; Clearing n t → n + takenWrites t; Writing n t → n + takenWrites t + maybe 0 (BS.length . encodeKey) (takenAfter t)) taken
       _ → 0

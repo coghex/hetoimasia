@@ -44,7 +44,9 @@ module Hetoimasia.Terrain.Internal.Discovery.Closure
   , ClosureMissing (..)
   , ClosureUnfinished (..)
   , closureOpen
-  , ClosureTaken (..)
+  , ClosureTaken
+  , takenAfter
+  , takenWrites
   , closureOutput
   , closureCandidate
   , beginClosure
@@ -165,15 +167,18 @@ nextHeader hdr gains progress = do
       }
 
 -- | What a publisher has taken of a finished candidate: the preparation it was opened on, the
--- key of its last write, how many it took and the sum of their hashes. Plain data, which a
--- publisher may keep to resume.
-data ClosureTaken = ClosureTaken
-  { takenOf ∷ !Word64
-  , takenAfter ∷ !(Maybe RecordKey)
-  , takenWrites ∷ !Int
-  , takenDigest ∷ !Word64
-  }
+-- key of its last write, how many it took and the sum of their hashes. A publisher may keep it
+-- to resume; only 'closureOpen' and 'closureOutput' make one.
+data ClosureTaken = ClosureTaken !Word64 !(Maybe RecordKey) !Int !Word64
   deriving stock (Eq, Show)
+
+-- | The key of the last write taken.
+takenAfter ∷ ClosureTaken → Maybe RecordKey
+takenAfter (ClosureTaken _ after _ _) = after
+
+-- | How many writes were taken.
+takenWrites ∷ ClosureTaken → Int
+takenWrites (ClosureTaken _ _ number _) = number
 
 -- | The next write of a finished candidate and what has then been taken, one lookup at a time.
 -- 'Nothing' once none is left, the control record is still the one the cursor was opened on and

@@ -359,7 +359,9 @@ module Hetoimasia.Terrain.Discovery
   , ClosureMissing (..)
   , ClosureUnfinished (..)
   , closureOpen
-  , ClosureTaken (..)
+  , ClosureTaken
+  , takenAfter
+  , takenWrites
   , closureOutput
   , closureCandidate
   , beginClosure
