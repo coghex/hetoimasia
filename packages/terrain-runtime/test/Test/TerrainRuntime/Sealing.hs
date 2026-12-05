@@ -450,12 +450,16 @@ spec = describe "A sealing replacement through the live arena" $ do
       replaced svc lease 1 (asking 0 sealing) >>= (`shouldBe` Right (answer 1 1 True))
       settleChecks svc
 
-  it "sets aside the cleanup that meets the read fault its build failed on, and gives the pages back after a retry" $ do
+  it "sets aside the cleanup that meets the read fault its build failed on, through a reader's pin, and gives the pages back after a retry" $ do
     storage ← H.newProbe
-    heldAtCheckpoint defaultConfig storage noProbe $ \svc checkpoint → do
-      lease ← open svc (cave corridor) []
+    heldAtCheckpoint defaultConfig {configDiscovery = limitsWith 1} storage noProbe $ \svc checkpoint → do
+      -- one committed edit, so that a regional read of the arena has records to read from its backing
+      lease ← open svc (cave corridor) [(11, 8, 5)]
+      client ← okOf (registerClient svc)
+      other ← okOf (openArena svc client "other" (cave corridor)) >>= await svc >>= expectSuccess
+      drained svc lease
       host ← newHost True
-      _ ← submit svc lease host 1 0
+      _ ← submit svc lease host 1 1
       awaitReached checkpoint
       building ← atomically (liveBytes svc lease)
       -- every read fails from here
@@ -467,13 +471,23 @@ spec = describe "A sealing replacement through the live arena" $ do
       waitFor (backedQuiescentSTM svc >>= check)
       atomically (liveBytes svc lease) >>= (`shouldBe` building)
       atomically (writeTVar (H.pRules storage) [])
+      -- the fault is gone but not retried: a reader's pin changes while another arena's work takes the writer's turns
+      nextRead ← H.addGateOnce storage (\case OpReadAt {} → True; _ → False)
+      flip finally (H.openGate nextRead) $ do
+        snapshot ← okOf (requestRegionSnapshot svc lease [fst (decomposeTile (tileOf source))])
+        H.awaitReached nextRead 1
+        forM_ [(11, 8, 4), (10, 8, 5)] (void . removeCell' svc other . tileOf)
+        waitFor (statusNow svc other >>= \status → check (statusDiscovery status == DiscoveryIdle))
+        atomically (liveBytes svc lease) >>= (`shouldBe` building)
+        H.openGate nextRead
+        await svc snapshot >>= expectSuccess >>= releaseRegionBorrow svc
       retried ← retryArena svc lease >>= expectRight >>= await svc
       void (expectRight retried)
       waitFor $ do
         live ← liveBytes svc lease
         reclaiming ← statusPendingReclaimBytes <$> statusNow svc lease
         check (live < building && reclaiming == 0)
-      replaced svc lease 1 (asking 0 sealing) >>= (`shouldBe` Right (answer 1 1 True))
+      replaced svc lease 1 (asking 1 sealing) >>= (`shouldBe` Right (answer 1 2 True))
       settleChecks svc
 
   it "settles a build step its backing cannot hold as storage_full, releases its reservation and gives the private pages back while paused" $ do

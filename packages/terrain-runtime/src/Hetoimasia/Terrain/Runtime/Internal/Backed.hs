@@ -318,7 +318,7 @@ pauseArena svc aid condition fault = do
         record = case old of
           Just r | not added → r {faultEvents = faultEvents r + 1}
           Just r → r {faultEntries = merged, faultIncomplete = incomplete, faultGeneration = epoch, faultEvents = faultEvents r + 1}
-          Nothing → FaultRecord fault merged incomplete epoch 1
+          Nothing → FaultRecord fault merged incomplete epoch 1 []
     sameCommittedSTM aid st (pauseFor condition (arenaStore arena))
     modifySt svc $ \s →
       s
@@ -931,13 +931,13 @@ contenders st = do
         , buildLive (arenaStore arena)
         , isNothing (buildOwnerOf st aid arena)
         , not (integrityPaused arena)
-        , not (idle (aid, SlotAbandon) arena)
+        , selectable SlotAbandon aid arena
         ]
           <> [ ContendReclaim aid
              | (aid, arena) ← Map.toList (stateArenas st)
              , needsMaintenance aid
              , not (integrityPaused arena)
-             , not (idle (aid, SlotReclaim) arena)
+             , selectable SlotReclaim aid arena
              ]
   pure . (prerequisite <>) $ case (explicit, internal) of
     ([], _) | waiting && not turn → []
@@ -1035,14 +1035,14 @@ contenders st = do
           Just (owner, _)
             | owner == rid → [ContendRemoval rid aid TargetBuild]
             -- another request's build, and this one is first in the arena's order now
-            | otherwise → [ContendAbandon aid | not (idle (aid, SlotAbandon) arena)]
+            | otherwise → [ContendAbandon aid | selectable SlotAbandon aid arena]
           -- nobody's: the prerequisite above ends it
           Nothing → []
       | buildReady (arenaStore arena) = case target of
           TargetReplace entries → [ContendRemoval rid aid (TargetClose entries)]
           _ → []
       -- what an earlier build left, or boundary changes that wait for maintenance
-      | otherwise = [ContendReclaim aid | not (idle (aid, SlotReclaim) arena)]
+      | otherwise = [ContendReclaim aid | selectable SlotReclaim aid arena]
     internalOf held (aid, arena)
       -- an arena whose maintenance is a prerequisite offers it above and nothing else
       | needsMaintenance aid = []
@@ -1050,10 +1050,14 @@ contenders st = do
       | otherwise = [ContendReclaim aid | reclaimWanted aid arena] <> [ContendDiscovery aid | discoveryWanted aid arena, not (Set.member aid held)]
     integrityPaused arena = CondIntegrity `elem` conditions (arenaStore arena)
     store = arenaStore
-    reclaimWanted aid arena = maintenanceOwed (store arena) && not (idle (aid, SlotReclaim) arena)
+    reclaimWanted aid arena = maintenanceOwed (store arena) && selectable SlotReclaim aid arena
     discoveryWanted aid arena =
-      discoveryOwed (store arena) && not (idle (aid, SlotDiscovery) arena)
+      discoveryOwed (store arena) && selectable SlotDiscovery aid arena
     idle key arena = Map.lookup key (stateInternalIdle st) == Just (storeVersion (store arena), oldestPin (store arena))
+    -- internal slot work is selectable unless it found nothing to do at this version and pin, or its own run met the fault
+    -- that pauses the arena for I/O
+    selectable work aid arena =
+      not (idle (aid, work) arena) && maybe True (notElem work . faultSetAside) (Map.lookup CondIo (arenaFaults arena))
 
 -- | Grant the slot: the transaction's worst-case credits are reserved first (Foreground: the
 -- protected staging is its own; the cache it needs beside every reader pin is what the edit

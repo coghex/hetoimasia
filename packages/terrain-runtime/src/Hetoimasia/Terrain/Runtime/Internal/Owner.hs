@@ -1511,9 +1511,6 @@ commitStaged svc st rid req sg = case (reqCmd req, stagedWork sg) of
           { -- only the store and the faults, onto the arena as it stands: the host's eligibility callback ran in this transaction
             stateArenas = Map.adjust (\a → a {arenaStore = store', arenaFaults = foldr Map.delete (arenaFaults a) cleared}) aid (stateArenas x)
           , stateRequests = Map.insert rid req {reqPhase = Done} (stateRequests x)
-          , -- internal work set aside for a fault is offered again once a condition clears
-            stateInternalIdle =
-              if null cleared then stateInternalIdle x else Map.filterWithKey (\(a, _) _ → a /= aid) (stateInternalIdle x)
           }
       when (not (null cleared)) (markFreed svc)
       let untilClosed = [c | c ← conditions store', Just r ← [Map.lookup c (arenaFaults arena)], faultIncomplete r]
@@ -1662,6 +1659,9 @@ slotOver svc task done = do
           then s {stateInternalIdle = Map.insert (aid, slotWork task) (slotBasis task) (stateInternalIdle s)}
           else s
       needsMaintenance = atomically (modifySt svc (\s → s {stateNeedsMaintenance = Set.insert aid (stateNeedsMaintenance s)}))
+      setAside work = atomically $ modifySt svc $ \s →
+        let onRecord record = record {faultSetAside = work : filter (/= work) (faultSetAside record)}
+         in s {stateArenas = Map.adjust (\a → a {arenaFaults = Map.adjust onRecord CondIo (arenaFaults a)}) aid (stateArenas s)}
   case (slotWork task, done) of
     (SlotWriteProbe _, _) → failWith svc (OwnerDefect "a write probe reached a store transaction's end") []
     (_, Drained) → pure ()
@@ -1671,10 +1671,10 @@ slotOver svc task done = do
     (SlotDiscovery, Aborted HandleCapacity {}) → markIdle
     (SlotReclaim, Aborted HandleCapacity {}) → markIdle
     (SlotAbandon, Aborted HandleCapacity {}) → markIdle
-    -- internal work stays permitted under the I/O pause its own failure brings: it is set aside until a retry clears the
-    -- pause ('commitRetry'), never run again at once against the same fault
+    -- internal work stays permitted under the I/O pause its own failure brings: it is set aside on that pause's record
+    -- ('faultSetAside'), never run again against the same fault
     (work, Aborted handling@(HandlePause CondIo _))
-      | isNothing (removalOf work) → aborted aid work handling >> markIdle
+      | isNothing (removalOf work) → aborted aid work handling >> setAside work
     (_, Aborted handling) → aborted aid (slotWork task) handling
     (SlotRemoval rid, NothingToDo) →
       -- the store says there is nothing to plan (the cell is air, or the build ended): the edit is staged again from
