@@ -248,6 +248,12 @@ spec = describe "The backed terrain service" $ do
         Left (ConfigQueryKeep held _) → toInteger held `shouldSatisfy` (> allowed)
         other → expectationFailure ("expected the query limits refused for " <> show n <> ", got " <> either show (const "acceptance") other)
 
+  it "refuses an edit bank past the largest figure as it was configured, before the service takes its own share of it" $ do
+    let past = 2 ^ (40 ∷ Int) + 1
+    try (withService defaultConfig {configEditBank = A.defaultEditBankSpec {A.ebsEditBank = past}} (\_ → pure ())) >>= \case
+      Left (ConfigEditBank (A.EditBankUnrepresentable "edit bank" figure)) → figure `shouldBe` past
+      other → expectationFailure ("expected the edit bank refused, got " <> either show (const "acceptance") other)
+
   -- The control account must hold, beside the store's own minimum (the worst transaction's control
   -- records, every reader record, the queued descriptors), the storage service's records at their
   -- most (every job record at its largest, one backing record per arena, every kept failure).

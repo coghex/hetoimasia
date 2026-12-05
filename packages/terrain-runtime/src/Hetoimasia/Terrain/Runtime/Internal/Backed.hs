@@ -45,7 +45,6 @@ module Hetoimasia.Terrain.Runtime.Internal.Backed
   , sameCommittedSTM
   , CommittedMovedOutsideDecision (..)
   , editBankChecked
-  , serviceBank
   , removalStagingParts
   , editStagingParts
   , removalStagingChecked
@@ -205,26 +204,26 @@ removalStagingChecked =
         reserved = cells * toInteger R.removalStagingBytes
     unless (need <= reserved) (Left (ConfigRemovalStaging need reserved))
 
-editBankChecked ∷ A.EditBankSpec → Either ConfigError ()
-editBankChecked spec
-  | cacheNeed > A.ebsCache spec = Left (ConfigEditBankReads "cache" cacheNeed (A.ebsCache spec))
-  | stagingNeed > A.ebsStaging spec = Left (ConfigEditBankReads "staging" stagingNeed (A.ebsStaging spec))
-  | controlNeed > A.ebsControl spec = Left (ConfigEditBankReads "control" controlNeed (A.ebsControl spec))
-  | otherwise = Right ()
+-- | The edit bank the service's grants draw on. The configured amounts are checked first, each in itself and then together, and only then is the
+-- bank made: those amounts less what the owner's thread holds, always, for the B-tree nodes its calls parse ('parsedNodesBytes'). One hold covers
+-- them all, a reader's or a transaction's, since 'stepSlot' and 'stepGatherTask' make every such call and the owner's loop
+-- ("Hetoimasia.Terrain.Runtime.Internal.Owner") is all that runs either.
+editBankChecked ∷ A.EditBankSpec → Either ConfigError A.EditBankConfig
+editBankChecked spec = do
+  _ ← bank spec
+  needs "cache" cacheNeed A.ebsCache
+  needs "staging" stagingNeed A.ebsStaging
+  needs "control" controlNeed A.ebsControl
+  bank spec {A.ebsControl = A.ebsControl spec - held, A.ebsEditBank = A.ebsEditBank spec - held}
   where
+    bank = either (Left . ConfigEditBank) Right . A.mkEditBankConfig
+    needs name need has = if need > has spec then Left (ConfigEditBankReads name need (has spec)) else Right ()
+    held = toInteger parsedNodesBytes
     w = A.worstTransactionCharge
     pins = A.ebsArenas spec * min (toInteger maxReaders) (A.ebsReadersPerArena spec)
-    controlNeed = A.controlNeedOf spec + toInteger (maxRecordControlBytes (fromInteger (A.ebsArenas spec))) + toInteger parsedNodesBytes
+    controlNeed = A.controlNeedOf spec + toInteger (maxRecordControlBytes (fromInteger (A.ebsArenas spec))) + held
     cacheNeed = toInteger (ramDecodedCopies w) + pins * toInteger A.readerPinnedCacheBytes + toInteger resultPageBytes
     stagingNeed = toInteger (ramIoBuffers w + ramKeys w + ramScratch w) + toInteger (transferBufferBytes 1)
-
--- | The edit bank the service's grants draw on: the configured one less what the owner's thread holds, always, for the B-tree nodes its calls
--- parse ('parsedNodesBytes'). One hold covers them all, a reader's or a transaction's, since 'stepSlot' and 'stepGatherTask' make every such call and
--- the owner's loop ("Hetoimasia.Terrain.Runtime.Internal.Owner") is all that runs either.
-serviceBank ∷ A.EditBankSpec → A.EditBankSpec
-serviceBank spec = spec {A.ebsControl = A.ebsControl spec - held, A.ebsEditBank = A.ebsEditBank spec - held}
-  where
-    held = toInteger parsedNodesBytes
 
 -- | The fairness rule of the slot: while explicit work waits, internal work (discovery,
 -- reclamation) gets one grant after every 'internalTurn' explicit grants.

@@ -240,7 +240,7 @@ import Data.Word (Word64)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Crc32c (crc32c)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format
 import Hetoimasia.Terrain.Runtime.Store.Internal.Model
-import Hetoimasia.Terrain.Runtime.Store.Internal.Page (Body (..), Page (..), bodyBytes, decodePage)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Page (PageHead (..), Shape (..), checkPage)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan
 import Hetoimasia.Terrain.Runtime.Store.Internal.State
 import Hetoimasia.Terrain.Runtime.Store.Internal.Tree (Facts, Window, limitWork, reduceWork, windowBytes, windowInsert, windowPageNumbers, windowProbe, windowCheckpoint, windowSize, windowVersion, windowWork)
@@ -317,9 +317,9 @@ data PageDescription = PageDescription
 -- refused with the reason and describes nothing.
 describePage ∷ StoreConfig → StoreIdentity → PageNo → ByteString → Either PageError PageDescription
 describePage cfg ident no bytes = do
-  Page tree level _ body ← decodePage ident (cfgTotalPages cfg) no bytes
-  let (kind, n) = case body of
-        Leaf es → (LeafPage, length es)
-        Inner es → (InternalPage, length es)
-        List _ ps → (ListPage, length ps)
-  Right (PageDescription tree level kind n (bodyBytes body))
+  page ← checkPage ident (cfgTotalPages cfg) no bytes
+  let kind = case headShape page of
+        LeafShape → LeafPage
+        InnerShape → InternalPage
+        ListShape _ → ListPage
+  Right (PageDescription (headTree page) (headLevel page) kind (headEntries page) (headPayloadBytes page))

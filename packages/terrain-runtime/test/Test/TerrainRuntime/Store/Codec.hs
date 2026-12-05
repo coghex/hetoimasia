@@ -410,6 +410,14 @@ spec = describe "the private page codec against independent bytes" $ do
       dec (leaf 4 [(vkey 3, BS.concat [be64' 9, le16' 0, le16' 0])]) `shouldBe` Left MalformedValue
       dec (leaf 4 [(vkey 3, BS.concat [be64' 9, le16' 4, le16' 4])]) `shouldBe` Left MalformedValue
       dec (leaf 4 [(vkey 3, BS.concat [be64' 9, le16' 507, le16' 0])]) `shouldBe` Left MalformedValue
+      -- of several faults the page is refused for the order of its keys, then for an entry in itself, then for its neighbours
+      dec (leaf 0 [(k2, airV 25), (key, BS.snoc val 1)]) `shouldBe` Left KeyOrder
+      dec (leaf 3 [(be64' 10, be64' 7), (be64' 15, be64' 1), (be64' 20, be64' 0)]) `shouldBe` Left MalformedValue
+      -- the check that keeps no entry refuses the same page, and says what a whole one is
+      let check = checkPage ident0 total (PageNo 0)
+          two = [(key, airV 19), (k2, airV 25)]
+      check (leaf 0 (reverse two)) `shouldBe` Left KeyOrder
+      check (leaf 0 two) `shouldBe` Right (PageHead TreeRuns 0 (PageNo 0) LeafShape 2 (BS.length (leafPayload two)))
       dec (leaf 4 [(vkey 3, BS.concat [be64' total, le16' 4, le16' 0])]) `shouldBe` Left MalformedValue
     it "refuses an entry whose declared lengths run past the payload, in a leaf and in an internal page" $ do
       let dec = decodePage ident0 total (PageNo 0)

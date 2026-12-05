@@ -638,8 +638,8 @@ windowProbeBytes w = Map.size (wProbes w) * probeBytes + sum (map factBytesOf (S
 -- many pages), and what a window retains must be exactly the 4 KiB it accounts.
 windowInsert ∷ Word64 → PageNo → ByteString → Window → Either PageError Window
 windowInsert total no bytes w = do
-  page ← decodePage (wIdent w) total no bytes
-  Right w {wPages = Map.insert no (VPage (pgTree page) (pgLevel page) (BS.copy bytes)) (wPages w)}
+  page ← checkPage (wIdent w) total no bytes
+  Right w {wPages = Map.insert no (VPage (headTree page) (headLevel page) (BS.copy bytes)) (wPages w)}
 
 -- | Classify a page read for a page number and keep only the classification. A page
 -- that does not decode as a page of this store at that number is 'ProbeNone': nothing
