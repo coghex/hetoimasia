@@ -372,35 +372,40 @@ finishBuilder (Builder palette _ wordCap directory body counters) = do
           Right <$> (Overlay palette columns air others exact <$> freezeWords directory (4 * columns) <*> freezeWords body (2 * air + 3 * others))
 
 -- | Insertion sort of the directory's entries by column: the entries are few for a read and already ascending for a load
--- given its columns in order. True when two entries name one column.
+-- given its columns in order. True when two entries name one column. The words are moved where they are and what the
+-- scan has found is forced at each entry, so it builds nothing that grows with the columns.
 sortDirectory ∷ MutableByteArray s → Int → ST s Bool
 sortDirectory directory columns = go 1 False
   where
-    go i duplicated
+    go !i !duplicated
       | i >= columns = pure duplicated
       | otherwise = do
-          entry ← mapM (\k → readWord directory (4 * i + k)) [0 .. 3]
-          case entry of
-            [x, y, a, p] → do
-              (at, equal) ← sink (x, y) i
-              writeWord directory (4 * at) x
-              writeWord directory (4 * at + 1) y
-              writeWord directory (4 * at + 2) a
-              writeWord directory (4 * at + 3) p
-              go (i + 1) (duplicated || equal)
-            _ → pure duplicated
-    -- move greater entries up one place and answer the place left free
-    sink key at
-      | at == 0 = pure (at, False)
+          x ← readWord directory (4 * i)
+          y ← readWord directory (4 * i + 1)
+          a ← readWord directory (4 * i + 2)
+          p ← readWord directory (4 * i + 3)
+          sink i x y a p i duplicated
+    -- move greater entries up one place, put the entry in the place left free and go on
+    sink !i !x !y !a !p !at !duplicated
+      | at == 0 = place duplicated
       | otherwise = do
           px ← readWord directory (4 * (at - 1))
           py ← readWord directory (4 * (at - 1) + 1)
-          case compare (px, py) key of
-            GT → do
-              mapM_ (\k → readWord directory (4 * (at - 1) + k) >>= writeWord directory (4 * at + k)) [0 .. 3]
-              sink key (at - 1)
-            EQ → pure (at, True)
-            LT → pure (at, False)
+          if px > x || (px == x && py > y)
+            then do
+              writeWord directory (4 * at) px
+              writeWord directory (4 * at + 1) py
+              readWord directory (4 * (at - 1) + 2) >>= writeWord directory (4 * at + 2)
+              readWord directory (4 * (at - 1) + 3) >>= writeWord directory (4 * at + 3)
+              sink i x y a p (at - 1) duplicated
+            else place (duplicated || (px == x && py == y))
+      where
+        place found = do
+          writeWord directory (4 * at) x
+          writeWord directory (4 * at + 1) y
+          writeWord directory (4 * at + 2) a
+          writeWord directory (4 * at + 3) p
+          go (i + 1) found
 
 newWords ∷ Int → ST s (MutableByteArray s)
 newWords count = case count * 8 of

@@ -17,6 +17,7 @@ import Data.List (sort)
 import qualified Data.Map.Strict as Map
 import Data.Word (Word64)
 import System.IO.Unsafe (unsafePerformIO)
+import GHC.Conc (getAllocationCounter)
 import GHC.Stats (GCDetails (..), RTSStats (..), getRTSStats)
 import Hetoimasia.Terrain.Cell (Cell (..), Column, MaterialId, mkColumn, mkMaterialId, mkZRange)
 import Hetoimasia.Terrain.Changes
@@ -228,18 +229,37 @@ spec = describe "what a reader's overlay holds" $ do
           changes ← changesOf kept
           found ← evaluate (Q.cellAt source changes (either (error . show) id (tileCoord (toInteger i) 3 0)))
           pure (kept, changes, found)
-        surface i = do
-          let c = column i 4
+        surfaceRuns i =
           -- the nearest run below the window of 8,192 levels, and a run for each of its levels
-          kept ← gathered ((c, -2, air 0) : alternating masked exact c 8192)
-          found ← evaluate (surfaceHighest source c (Just 8192) kept)
+          gathered ((column i 4, -2, air 0) : alternating masked exact (column i 4) 8192)
+        surface i = do
+          kept ← surfaceRuns i
+          found ← evaluate (surfaceHighest source (column i 4) (Just 8192) kept)
+          _ ← evaluate (fields found)
           pure (kept, found)
+        fields = maybe 0 (\o → length (show (Q.occupiedLevel o, Q.occupiedMaterial o, Q.occupiedShape o)))
+        -- the fold the surface delivery makes of its runs, read as it takes the last of them
+        folding i = do
+          unbuilt ← live
+          kept ← surfaceRuns i
+          peak ← newIORef (0 ∷ Double)
+          let watched !n (run : rest)
+                | n == (8193 ∷ Int) = unsafePerformIO (live >>= \now → writeIORef peak (fromIntegral now - fromIntegral unbuilt) >> pure (run : rest))
+                | otherwise = run : watched (n + 1) rest
+              watched _ [] = []
+          _ ← evaluate (fields (Q.highestOccupiedOf source (column i 4) (Just 8192) (watched 1 (columnRunsGathered kept))))
+          found ← readIORef peak
+          _ ← evaluate (packedRunCount kept)
+          pure found
     (_, _, found) ← cell 0
     found `shouldBe` CornerSolid material (mask 1)
     (kept, top) ← surface 0
     (packedRunCount kept, top == Nothing) `shouldBe` (8193, False)
     retained 200 cell >>= (`shouldSatisfy` (<= credit))
     retained 1 surface >>= (`shouldSatisfy` (<= credit))
+    taking ← median <$> forM [10 .. 14] folding
+    taking `shouldSatisfy` (>= 8193 * 24)
+    taking `shouldSatisfy` (<= credit)
 
   it "stages a native column read's answer whole, holding nothing it was read from, before its caller looks at it" $
     F.withService defaultConfig $ \svc → do
@@ -404,3 +424,16 @@ spec = describe "what a reader's overlay holds" $ do
     -- the arrays keep what they were allocated at, so this is the conversion's own capacity
     held ← retained 4 (\i → case regionChanges (others !! (i - 1)) region of PartReady found → evaluate found; _ → fail "not ready")
     held `shouldSatisfy` (<= fromIntegral (cost + packedOverlayBytes))
+
+  it "finishes a builder of 256 columns holding nothing beside its arrays that grows with them" $ do
+    assertSequential "an allocation reading"
+    let columns = [column x y | y ← [0 .. 15], x ← [0 .. 15]]
+        level = either (error . show) id (mkZRange 0 1)
+    builder ← stToIO (newChangesBuilder palette 256 0 256) >>= either (fail . show) pure
+    forM_ columns $ \c → stToIO (appendChangeRun builder c level (masked 0)) >>= either (fail . show) pure
+    -- everything finishing allocates is the most it can hold beside the arrays, which the load's 18,432 bytes also cover
+    start ← getAllocationCounter
+    made ← stToIO (finishChanges builder)
+    end ← getAllocationCounter
+    (changeIntervalCount <$> made) `shouldBe` Right 256
+    start - end `shouldSatisfy` (<= 1024)
