@@ -9,7 +9,7 @@
 -- ("Test.TerrainRuntime.Isolation"; the order is the guarantee of hspec-core's job queue and the guard is the assertion of it).
 -- A new module is added here with its reason, or not at all.
 --
--- The group runs on up to eight capabilities (@Main@ sets the capability count to the runner's job count, which @--jobs@ changes).
+-- The group runs on up to sixteen capabilities (@Main@ sets the capability count to the runner's job count, which @--jobs@ changes).
 module Test.TerrainRuntime.Parallel
   ( spec
   , Family (..)
