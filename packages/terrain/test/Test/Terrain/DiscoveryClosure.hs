@@ -461,7 +461,7 @@ resumed w ret cells allow =
               | length writes > allowWrites allow → error ("a step wrote past its allowance: " <> show (length writes))
               | headerBytes + sum (map workWriteBytes writes) > allowDeltaBytes allow → error "a step wrote past its bytes"
               | otherwise → from (steps + 1) (Map.toList (applyWork writes backing))
-            Right ClosureFinished → (finished (retainedHeader again) backing, steps)
+            Right ClosureFinished → (finished w again backing, steps)
             other → error ("step: " <> show other)
 
 small ∷ Allowance
@@ -481,7 +481,7 @@ shaftCost depth = unsafePerformIO $ do
       go backing written = case stepClosure env header provider (counted (backingProvider backing)) (full w) of
         Right (ClosureAdvanced writes) → go (applyWork writes backing) (written + length writes)
         Right ClosureFinished →
-          let candidate = finished header backing
+          let candidate = finished w fresh backing
            in pure (written, length (candidateWrites candidate), applied candidate fresh)
         other → error (show other)
       counted work =
@@ -819,7 +819,7 @@ spec = describe "DiscoveryClosure" $ do
             let again = replayed dug
              in case stepClosure env (retainedHeader again) (retainedProvider again) (backingProvider (Map.fromList (Map.toList backing))) (full w) of
                   Right (ClosureAdvanced writes) → resume (applyWork writes backing)
-                  Right ClosureFinished → finished (retainedHeader again) backing
+                  Right ClosureFinished → finished w again backing
                   other → error (show other)
       resume stood `shouldBe` candidate
 
@@ -843,7 +843,7 @@ spec = describe "DiscoveryClosure" $ do
             Right (ClosureAdvanced writes) → go supplied (applyWork writes backing)
             Right ClosureFinished → do
               supplied `shouldBe` True
-              Right (PlaceStaged (finished header backing)) `shouldBe` closed w ret cells
+              Right (PlaceStaged (finished w ret backing)) `shouldBe` closed w ret cells
             other → expectationFailure (show other)
       case beginClosure env header provider (full w) (entriesFor w ret cells) of
         Right (ClosureBegun writes) → go False (applyWork writes emptyBacking)
@@ -1006,24 +1006,25 @@ spec = describe "DiscoveryClosure" $ do
       let w = tunnel
           cells = [((4, 2, 2), rock)]
           header = retainedHeader fresh
+          candidateOf ret = closureCandidate (worldEnv w) (retainedHeader ret) (retainedProvider ret) . backingProvider
           held = steppedBackings w (worldEnv w) fresh cells small
       case held of
         done : earlier : _ → do
-          Right (PlaceStaged (finished header done)) `shouldBe` closed w fresh cells
-          -- nothing but the pinned header and the listed records is needed
-          closureCandidate header (backingProvider (Map.fromList (Map.toList done))) `shouldBe` Right (finished header done)
-          closureCandidate header (backingProvider earlier) `shouldBe` Left ClosureNotFinished
-          closureCandidate (retainedHeader (dig w (1, 3, 2) fresh)) (backingProvider done) `shouldBe` Left ClosureStale
+          Right (PlaceStaged (finished w fresh done)) `shouldBe` closed w fresh cells
+          -- nothing is kept between the steps and the reading
+          candidateOf fresh (Map.fromList (Map.toList done)) `shouldBe` Right (finished w fresh done)
+          candidateOf fresh earlier `shouldBe` Left ClosureNotFinished
+          candidateOf (dig w (1, 3, 2) fresh) done `shouldBe` Left ClosureStale
           -- the outputs of another cut from the same base, as many of them, make no candidate
           case steppedBackings w (worldEnv w) fresh [((5, 2, 2), rock)] small of
             other : _ → do
               let outputsOf = Map.filterWithKey (\key _ → case key of WorkOutput _ → True; _ → False)
                   swapped = Map.union (outputsOf other) (Map.difference done (outputsOf done))
               Map.size (outputsOf other) `shouldBe` Map.size (outputsOf done)
-              closureCandidate header (backingProvider swapped) `shouldBe` Left ClosureIncomplete
+              candidateOf fresh swapped `shouldBe` Left ClosureIncomplete
             [] → expectationFailure "no other preparation"
           -- one write at a time, with the header from the control record
-          let candidate = finished header done
+          let candidate = finished w fresh done
               taken backing cursor = case closureOutput header (backingProvider backing) cursor of
                 Right (Just (write, further)) → ((write, further) :) <$> taken backing further
                 Right Nothing → Right []
@@ -1041,7 +1042,7 @@ spec = describe "DiscoveryClosure" $ do
           -- another preparation from the same base, continued after a write the two share
           case (taken done opened, steppedBackings w (worldEnv w) fresh (cells <> [((6, 2, 2), rock)]) small) of
             (Right ((first', stood) : _), foreign' : _) → do
-              take 1 (candidateWrites (finished header foreign')) `shouldBe` [first']
+              take 1 (candidateWrites (finished w fresh foreign')) `shouldBe` [first']
               taken foreign' stood `shouldBe` Left ClosureIncomplete
             other → expectationFailure (show (fmap (map fst) (fst other)))
           -- swapped and missing outputs are never reported as the whole candidate
@@ -1053,7 +1054,7 @@ spec = describe "DiscoveryClosure" $ do
             [] → expectationFailure "no other preparation"
           case [key | key@(WorkOutput _) ← Map.keys done] of
             lost : _ → do
-              closureCandidate header (backingProvider (Map.delete lost done)) `shouldBe` Left ClosureIncomplete
+              candidateOf fresh (Map.delete lost done) `shouldBe` Left ClosureIncomplete
               taken (Map.delete lost done) opened `shouldBe` Left ClosureIncomplete
             [] → expectationFailure "no output"
         _ → expectationFailure "the preparation took no steps"
@@ -1945,8 +1946,8 @@ spec = describe "DiscoveryClosure" $ do
 cellPlan ∷ RegionCoord → KnowledgePlan
 cellPlan = fromMaybe (error "the region is outside the world") . planRegionKnowledgeCells
 
-finished ∷ Header → Backing → Candidate
-finished header = either (error . ("unfinished: " <>) . show) id . closureCandidate header . backingProvider
+finished ∷ World → Retained → Backing → Candidate
+finished w ret = either (error . ("unfinished: " <>) . show) id . closureCandidate (worldEnv w) (retainedHeader ret) (retainedProvider ret) . backingProvider
 
 -- | The private records after each step of a preparation under an allowance, the last first.
 steppedBackings ∷ World → Env → Retained → [(Cell3, Cell)] → Allowance → [Backing]

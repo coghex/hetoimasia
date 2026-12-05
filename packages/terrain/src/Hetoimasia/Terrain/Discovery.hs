@@ -364,6 +364,7 @@ module Hetoimasia.Terrain.Discovery
   , takenWrites
   , closureOutput
   , closureCandidate
+  , requestHeld
   , beginClosure
   , beginClosureTraced
   , stepClosure

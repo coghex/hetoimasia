@@ -187,7 +187,7 @@ import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Word (Word64)
 import Hetoimasia.Terrain.Cell (Column)
-import Hetoimasia.Terrain.Changes (CellReplacement (replaceFinal, replaceTile))
+import Hetoimasia.Terrain.Changes (CellReplacement)
 import Hetoimasia.Terrain.Coordinate (TileCoord)
 import Hetoimasia.Terrain.Shape (CornerMask)
 import Hetoimasia.Terrain.Discovery
@@ -722,14 +722,12 @@ planBuildStepThrough throughWork throughRecords bounds env s win0 = case rPrivat
         output t = closureOutput (pinHeader next) private t
         -- the build's request is the one it began with, and the candidate holds the cells it asks for, or its control record was not complete
         switch grown hdr = case Discovery.workRecord private Discovery.WorkProgress of
-          Discovery.WorkFound (Discovery.WorkState p) | packRequest (siPalette (sIdent s)) (Discovery.progressEntries p) == request → holding (Discovery.progressEntries p)
+          Discovery.WorkFound (Discovery.WorkState p) | packRequest (siPalette (sIdent s)) (Discovery.progressEntries p) == request → case Discovery.requestHeld env prov (Discovery.progressEntries p) of
+            Right True → planSwitch bounds (sIdent s) roots (pinnedRoots s) next grown hdr win0
+            Left (Discovery.MissingRecord asked) → waiting bounds fp win noReads (missingPage (candidateView s next win) hdr (`pinRootOf` next) asked)
+            _ → contradiction
           _ → contradiction
           where
-            holding [] = planSwitch bounds (sIdent s) roots (pinnedRoots s) next grown hdr win0
-            holding (entry : rest) = case Discovery.observedValue (Discovery.queryResolvedCell env prov (replaceTile entry)) of
-              Right cell | cell == replaceFinal entry → holding rest
-              Left (Discovery.MissingRecord asked) → waiting bounds fp win noReads (missingPage (candidateView s next win) hdr (`pinRootOf` next) asked)
-              _ → contradiction
             prov = throughRecords (providerFor (candidateView s next win) hdr (`pinRootOf` next))
         -- a full window writes the outputs before a missing page instead of waiting for it
         short acc at = \case

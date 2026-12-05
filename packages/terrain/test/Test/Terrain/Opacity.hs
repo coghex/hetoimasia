@@ -130,6 +130,7 @@ accepted =
   , ("accepts and runs a client that validates limits and drives the residency model through its public interface", residencyClient, residencyOutput)
   , ("accepts and runs a client that validates limits and compiles source connectivity through its public interface", connectivityClient, connectivityOutput)
   , ("accepts and runs a client that stages a removal, runs discovery and reads knowledge through the public interface", discoveryClient, discoveryOutput)
+  , ("refuses a client a candidate from a closure it has only begun, whatever it says of itself", forgedClosureClient, forgedClosureOutput)
   ]
 
 -- | The modules hidden inside the main library.
@@ -586,6 +587,48 @@ discoveryClient =
     , "          other -> print other"
     , "    _ -> putStrLn \"unexpected\""
     ]
+
+-- | A shaft under open ground is to be plugged: the preparation has begun and its control record is served as complete, as it
+-- stands and asking for what the cell already holds.
+forgedClosureClient :: String
+forgedClosureClient =
+  unlines
+    [ "module Main (main) where"
+    , ""
+    , "import Hetoimasia.Terrain.Cell"
+    , "import Hetoimasia.Terrain.Changes (CellReplacement (..))"
+    , "import Hetoimasia.Terrain.Connectivity (defaultConnectivityLimits, prepareConnectivity)"
+    , "import Hetoimasia.Terrain.Coordinate"
+    , "import Hetoimasia.Terrain.Discovery"
+    , "import Hetoimasia.Terrain.Residency (ArenaId (..))"
+    , "import Hetoimasia.Terrain.Shape (mkShapeId)"
+    , "import Hetoimasia.Terrain.Source"
+    , ""
+    , "main :: IO ()"
+    , "main = do"
+    , "  let definition = SourceSpec [\"stone\"] [LayerSpec Nothing (Just 4) \"stone\" 0] [PatchSpec 2 2 (-3) 4 SpecAir]"
+    , "  case (mkSource defaultSourceLimits definition, tileCoord 2 2 0, mkMaterialId \"stone\", mkShapeId 0) of"
+    , "    (Right source, Right plug, Right stone, Right block) -> case prepareConnectivity defaultConnectivityLimits source of"
+    , "      Left e -> print e"
+    , "      Right (compiled, _) -> do"
+    , "        let env = mkEnv defaultDiscoveryLimits source compiled"
+    , "            fresh = newRetained (ArenaId 1)"
+    , "            header = retainedHeader fresh"
+    , "            provider = retainedProvider fresh"
+    , "        case beginClosure env header provider (allowanceOf defaultDiscoveryLimits) [CellReplacement plug Air (Solid stone block)] of"
+    , "          Right (ClosureBegun writes) -> do"
+    , "            let private = backingProvider (applyWork writes emptyBacking)"
+    , "                asked change = either show (const \"accepted\") (closureCandidate env header provider private {workRecord = forged change . workRecord private})"
+    , "                forged change (WorkFound (WorkState p)) = WorkFound (WorkState (change p) {progressPhase = Complete})"
+    , "                forged _ other = other"
+    , "            putStrLn (asked id)"
+    , "            putStrLn (asked (\\p -> p {progressEntries = [e {replaceFinal = Air} | e <- progressEntries p]}))"
+    , "          other -> print other"
+    , "    _ -> putStrLn \"unexpected\""
+    ]
+
+forgedClosureOutput :: [String]
+forgedClosureOutput = ["ClosureIncomplete", "ClosureIncomplete"]
 
 discoveryOutput :: [String]
 discoveryOutput =
