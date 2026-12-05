@@ -26,8 +26,9 @@ data StoragePort = StoragePort
   , -- | The directory, as the bytes the platform names it by (no implicit current directory).
     spDirectory ∷ !ByteString
   , spSeam ∷ !Seam
-  , -- | For tests: a reason here refuses the owner's next step of a live build as the planner would. It exists because a
-    -- build begins only with room for the largest transaction, which no scene of a test's size outgrows.
+  , -- | For tests: a reason here makes the store's answer to the owner's next step of a live build
+    -- 'Hetoimasia.Terrain.Runtime.Store.Internal.Model.BuildExhausted' with it. It exists because a build begins only with
+    -- room for the largest transaction, which no scene of a test's size outgrows.
     spBuildRefusal ∷ !(STM (Maybe CapacityWhy))
   }
 

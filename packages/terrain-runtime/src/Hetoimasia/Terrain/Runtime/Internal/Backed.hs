@@ -141,8 +141,8 @@ import Hetoimasia.Terrain.Runtime.Storage.Internal.Types (IoFailure (..), IoOp (
 import qualified Hetoimasia.Terrain.Runtime.Store.Internal.Admission as A
 import Hetoimasia.Terrain.Runtime.Store.Internal.Admission (Admission)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format (PageNo, StoreIdentity (..))
-import Hetoimasia.Terrain.Runtime.Store.Internal.Model (ActiveView (..), Condition (..), buildLive, buildReady, discoveryOwed, GrowthProposal, Store, activeView, storeConfig, TxnId, conditions, maintenanceOwed, oldestPin, pauseFor, storeFromRoots, storeRoots, storeVersion)
-import Hetoimasia.Terrain.Runtime.Store.Internal.Plan (Plan, PlanRefusal (Capacity), Planned (Refused), RamCharge (..))
+import Hetoimasia.Terrain.Runtime.Store.Internal.Model (ActiveView (..), BuildStep (BuildExhausted), Condition (..), buildLive, buildReady, discoveryOwed, GrowthProposal, Store, activeView, storeConfig, TxnId, conditions, maintenanceOwed, oldestPin, pauseFor, storeFromRoots, storeRoots, storeVersion)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Plan (Plan, Planned (NoWork), RamCharge (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Protocol (abandonPlanner, buildPlanner, closurePlanner, discoveryPlanner, maintenancePlanner, narrowingPlanner, removalPlanner, replacementPlanner)
 import Hetoimasia.Terrain.Runtime.Store.Internal.State (Roots (..), StoreConfig, emptyRoots, maxReaders, readStepPages, windowPageBytes)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Tree (parsedNodesBytes)
@@ -931,13 +931,13 @@ contenders st = do
         , buildLive (arenaStore arena)
         , isNothing (buildOwnerOf st aid arena)
         , not (integrityPaused arena)
-        , not (idle (aid, True) arena)
+        , not (idle (aid, SlotAbandon) arena)
         ]
           <> [ ContendReclaim aid
              | (aid, arena) ← Map.toList (stateArenas st)
              , needsMaintenance aid
              , not (integrityPaused arena)
-             , not (idle (aid, True) arena)
+             , not (idle (aid, SlotReclaim) arena)
              ]
   pure . (prerequisite <>) $ case (explicit, internal) of
     ([], _) | waiting && not turn → []
@@ -963,7 +963,7 @@ contenders st = do
         stagedEditEffectOf st rid req sg == Just EditSeals
           && not (buildLive (arenaStore arena))
           && not (buildReady (arenaStore arena))
-          && idle (aid, True) arena
+          && idle (aid, SlotReclaim) arena
       _ → False
     heldDiscovery (aid, arena) = case (arenaClosure arena, buildOwnerOf st aid arena) of
       (Just closure, Just (_, req))
@@ -1035,14 +1035,14 @@ contenders st = do
           Just (owner, _)
             | owner == rid → [ContendRemoval rid aid TargetBuild]
             -- another request's build, and this one is first in the arena's order now
-            | otherwise → [ContendAbandon aid | not (idle (aid, True) arena)]
+            | otherwise → [ContendAbandon aid | not (idle (aid, SlotAbandon) arena)]
           -- nobody's: the prerequisite above ends it
           Nothing → []
       | buildReady (arenaStore arena) = case target of
           TargetReplace entries → [ContendRemoval rid aid (TargetClose entries)]
           _ → []
       -- what an earlier build left, or boundary changes that wait for maintenance
-      | otherwise = [ContendReclaim aid | not (idle (aid, True) arena)]
+      | otherwise = [ContendReclaim aid | not (idle (aid, SlotReclaim) arena)]
     internalOf held (aid, arena)
       -- an arena whose maintenance is a prerequisite offers it above and nothing else
       | needsMaintenance aid = []
@@ -1050,9 +1050,9 @@ contenders st = do
       | otherwise = [ContendReclaim aid | reclaimWanted aid arena] <> [ContendDiscovery aid | discoveryWanted aid arena, not (Set.member aid held)]
     integrityPaused arena = CondIntegrity `elem` conditions (arenaStore arena)
     store = arenaStore
-    reclaimWanted aid arena = maintenanceOwed (store arena) && not (idle (aid, True) arena)
+    reclaimWanted aid arena = maintenanceOwed (store arena) && not (idle (aid, SlotReclaim) arena)
     discoveryWanted aid arena =
-      discoveryOwed (store arena) && not (idle (aid, False) arena)
+      discoveryOwed (store arena) && not (idle (aid, SlotDiscovery) arena)
     idle key arena = Map.lookup key (stateInternalIdle st) == Just (storeVersion (store arena), oldestPin (store arena))
 
 -- | Grant the slot: the transaction's worst-case credits are reserved first (Foreground: the
@@ -1084,6 +1084,7 @@ grantSlot svc contender = do
       writeTVar (serviceState svc) st {stateSlot = Just (SlotTask aid (SlotRelease rid) (SlotGrow Growth.startRelease) Nothing WakeNow False (basisOf arena))}
       pure True
     ContendRemoval rid aid target → live aid $ \arena → do
+      -- the port's test answer for a build step ('serviceBuildRefusal'); only a build step reads it
       refusal ← case target of
         TargetBuild → serviceBuildRefusal svc
         _ → pure Nothing
@@ -1092,8 +1093,8 @@ grantSlot svc contender = do
         TargetNarrow tile mask → narrowingPlanner (arenaEnv arena) (arenaStore arena) tile mask
         TargetReplace entries → replacementPlanner (arenaEnv arena) (arenaStore arena) entries
         TargetClose entries → closurePlanner (arenaEnv arena) (arenaStore arena) entries
-        TargetBuild → maybe (buildPlanner (arenaEnv arena) (arenaStore arena)) (\why _ → Refused (Capacity why)) refusal
-    ContendAbandon aid → live aid $ \arena → txn aid arena SlotReclaim (abandonPlanner (arenaStore arena))
+        TargetBuild → buildPlanner (maybe id (\why _ → BuildExhausted why NoWork) refusal) (arenaEnv arena) (arenaStore arena)
+    ContendAbandon aid → live aid $ \arena → txn aid arena SlotAbandon (abandonPlanner (arenaStore arena))
     ContendDiscovery aid → live aid $ \arena → txn aid arena SlotDiscovery (discoveryPlanner (arenaEnv arena) (arenaStore arena))
     ContendReclaim aid → live aid $ \arena → txn aid arena SlotReclaim (maintenancePlanner (arenaStore arena))
     -- a write probe is a transaction: its worst-case credits are reserved like any other's
@@ -1194,6 +1195,7 @@ stepSlot svc = do
       SlotWriteProbe rid → Map.member rid (stateRequests st)
       SlotDiscovery → True
       SlotReclaim → True
+      SlotAbandon → True
     classOf = \case
       SlotRemoval _ → ExplicitWork
       SlotGrowth _ → ExplicitWork
@@ -1201,6 +1203,7 @@ stepSlot svc = do
       SlotWriteProbe _ → ExplicitWork
       SlotDiscovery → MaintenanceWork
       SlotReclaim → MaintenanceWork
+      SlotAbandon → MaintenanceWork
 
 -- ---------------------------------------------------------------------------
 -- Closing

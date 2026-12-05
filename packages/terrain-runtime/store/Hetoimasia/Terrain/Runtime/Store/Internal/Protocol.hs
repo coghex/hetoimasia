@@ -121,9 +121,10 @@ closurePlanner env store entries window = case planClosure env store window entr
 
 -- | The next step of the live build: private records, or the switch. A build that ended is 'NoWork', and the caller
 -- compares its request again. A backing that cannot hold the build is its capacity refusal: nothing is planned, and the
--- caller ends the build ('abandonPlanner') once the request has settled.
-buildPlanner ∷ Env → Store → Planner
-buildPlanner env store window = case planBuildStep env store window of
+-- caller ends the build ('abandonPlanner') once the request has settled. The store's answer passes through the function
+-- given first: 'id', except where a test substitutes the answer of a backing it cannot build.
+buildPlanner ∷ (BuildStep → BuildStep) → Env → Store → Planner
+buildPlanner through env store window = case through (planBuildStep env store window) of
   BuildBy planned → keepingAnEnd store planned
   BuildEnded → NoWork
   BuildExhausted why _ → Refused (Capacity why)

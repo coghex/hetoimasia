@@ -1286,12 +1286,15 @@ data SlotWork
   = SlotRemoval !RequestId
   | SlotDiscovery
   | SlotReclaim
+  | -- | The end of a build its request no longer wants: reclamation in everything but readiness, since it frees no page
+    -- and so no reader holds it back.
+    SlotAbandon
   | SlotGrowth !RequestId
   | -- | A retry's release of a pending extra.
     SlotRelease !RequestId
   | -- | A retry's write probe of the pages whose write failed (a probe-only transaction, never published).
     SlotWriteProbe !RequestId
-  deriving stock (Eq, Show)
+  deriving stock (Eq, Ord, Show)
 
 -- | What runs in the slot: a store transaction, or a creator's growth (serialised with mutation).
 data SlotRun
@@ -1434,10 +1437,10 @@ data St = St
   , -- | The pinned read stepped last: ready reads are stepped in turn after it, so no arena's reads
     -- (or a load's) are passed over by another's.
     stateGatherCursor ∷ !(Maybe GatherFor)
-  , -- | Internal work (keyed by arena and whether it is reclamation) that found nothing it
+  , -- | Internal work (keyed by arena and kind of slot work) that found nothing it
     -- could do, at the committed version and the oldest pinned version it found it at: not
     -- offered again until either moves (a commit, or a reader's release), so it never spins.
-    stateInternalIdle ∷ !(Map (ArenaId, Bool) (Word64, Maybe Word64))
+    stateInternalIdle ∷ !(Map (ArenaId, SlotWork) (Word64, Maybe Word64))
   , -- | The internal work granted last, as its place in the internal rotation (its arena, and 0
     -- for reclamation or 1 for discovery): the next internal turn goes to the first wanted pair
     -- after it, so kinds alternate within an arena and every arena with internal work gets a turn

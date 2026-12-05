@@ -405,6 +405,7 @@ backedTasks st = [t | Just t ← tasks]
       SlotWriteProbe rid → alive rid
       SlotDiscovery → True
       SlotReclaim → True
+      SlotAbandon → True
 
 -- | Whether new pinned reads wait for the grant. The first contender (the one 'grantable' grants)
 -- is a store transaction, and either its worst-case credits fit now (the grant is made this turn),
@@ -1553,6 +1554,7 @@ publishSlot svc task tid plan = do
       for <- case slotWork task of
         SlotDiscovery → pure (Just ForBatch)
         SlotReclaim → pure (Just ForBatch)
+        SlotAbandon → pure (Just ForBatch)
         SlotGrowth _ → failWith svc (OwnerDefect "a growth reached a store transaction's publication") []
         SlotRelease _ → failWith svc (OwnerDefect "a release reached a store transaction's publication") []
         SlotWriteProbe _ → failWith svc (OwnerDefect "a write probe reached a store transaction's publication") []
@@ -1634,6 +1636,7 @@ publishSlot svc task tid plan = do
       SlotWriteProbe _ → Nothing
       SlotDiscovery → Nothing
       SlotReclaim → Nothing
+      SlotAbandon → Nothing
     -- the holder gives the slot up: its transaction is aborted with no write by the next steps,
     -- and a request whose staging moved is staged again
     yieldSlot restage = atomically $ do
@@ -1649,12 +1652,11 @@ publishSlot svc task tid plan = do
 slotOver ∷ Service → SlotTask → Done → IO ()
 slotOver svc task done = do
   let aid = slotArena task
-      key reclaim = (aid, reclaim)
       -- at what the plan was given, never at the store's state now: a reader's release while the plan ran
       -- is a change it did not see, and the work is offered again
-      markIdle reclaim = atomically $ modifySt svc $ \s →
+      markIdle = atomically $ modifySt svc $ \s →
         if Map.member aid (stateArenas s)
-          then s {stateInternalIdle = Map.insert (key reclaim) (slotBasis task) (stateInternalIdle s)}
+          then s {stateInternalIdle = Map.insert (aid, slotWork task) (slotBasis task) (stateInternalIdle s)}
           else s
       needsMaintenance = atomically (modifySt svc (\s → s {stateNeedsMaintenance = Set.insert aid (stateNeedsMaintenance s)}))
   case (slotWork task, done) of
@@ -1663,8 +1665,9 @@ slotOver svc task done = do
     (_, Remake) → pure ()
     (_, MaintenanceFirst) → needsMaintenance
     -- internal work that does not fit stays pending, offered again when the committed version moves
-    (SlotDiscovery, Aborted HandleCapacity {}) → markIdle False
-    (SlotReclaim, Aborted HandleCapacity {}) → markIdle True
+    (SlotDiscovery, Aborted HandleCapacity {}) → markIdle
+    (SlotReclaim, Aborted HandleCapacity {}) → markIdle
+    (SlotAbandon, Aborted HandleCapacity {}) → markIdle
     (_, Aborted handling) → aborted aid (slotWork task) handling
     (SlotRemoval rid, NothingToDo) →
       -- the store says there is nothing to plan (the cell is air, or the build ended): the edit is staged again from
@@ -1673,8 +1676,11 @@ slotOver svc task done = do
     (SlotRemoval _, ReaderBlocks _ _) → failWith svc (OwnerDefect "a removal's plan waited for a reader") []
     (SlotGrowth _, _) → failWith svc (OwnerDefect "a growth reached a store transaction") []
     (SlotRelease _, _) → failWith svc (OwnerDefect "a release reached a store transaction") []
-    (SlotDiscovery, NothingToDo) → markIdle False
-    (SlotDiscovery, ReaderBlocks _ _) → markIdle False
+    (SlotDiscovery, NothingToDo) → markIdle
+    (SlotDiscovery, ReaderBlocks _ _) → markIdle
+    -- ending a build plans only its header: no live build is nothing to do, and no reader is waited for
+    (SlotAbandon, NothingToDo) → markIdle
+    (SlotAbandon, ReaderBlocks _ _) → failWith svc (OwnerDefect "the end of a build waited for a reader") []
     -- maintenance another transaction needs first, with nothing to do, is an INCONSISTENCY, never a wait.
     -- 'MaintenanceFirst' comes only from the protocol's NeedMaintenance (an ordinary plan whose loose list
     -- would pass looseCap at the smallest unit), 'HandleWaitReclaim' only from RetirementBacklog (an
@@ -1689,8 +1695,8 @@ slotOver svc task done = do
       marked <- Set.member aid . stateNeedsMaintenance <$> atomically (readSt svc)
       if marked
         then failWith svc (OwnerDefect "maintenance another transaction needs first had nothing to do") [("arena", Text.pack (show aid))]
-        else markIdle True
-    (SlotReclaim, ReaderBlocks _ _) → markIdle True
+        else markIdle
+    (SlotReclaim, ReaderBlocks _ _) → markIdle
   where
     aborted aid work = \case
       HandlePause condition fault → atomically (pauseArena svc aid condition fault)
@@ -1720,7 +1726,7 @@ slotOver svc task done = do
       HandleExhausted → case removalOf work of
         Just rid → atomically (terminate svc rid (Failed (Superseded "the arena's revisions are exhausted")))
         Nothing → atomically $ modifySt svc $ \s → case Map.lookup aid (stateArenas s) of
-          Just arena → s {stateInternalIdle = foldr (\k → Map.insert (aid, k) (storeVersion (arenaStore arena), oldestPin (arenaStore arena))) (stateInternalIdle s) [False, True]}
+          Just arena → s {stateInternalIdle = foldr (\k → Map.insert (aid, k) (storeVersion (arenaStore arena), oldestPin (arenaStore arena))) (stateInternalIdle s) [SlotDiscovery, SlotReclaim, SlotAbandon]}
           Nothing → s
       HandleSerialize → failWith svc (OwnerDefect "the slot's transaction was refused for another transaction") []
       HandleDefect why → failWith svc (OwnerDefect why) []
@@ -1730,6 +1736,7 @@ slotOver svc task done = do
       SlotRelease rid → Just rid
       SlotDiscovery → Nothing
       SlotReclaim → Nothing
+      SlotAbandon → Nothing
       SlotWriteProbe _ → Nothing
 
 -- | A retry's write probe ended (its transaction abandoned, its slot and credits released). Its result

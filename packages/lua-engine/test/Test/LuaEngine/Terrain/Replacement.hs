@@ -542,6 +542,11 @@ spec = describe "Terrain replacement" $ do
         let recover = nativeReplace service lease 5 (requestAt 0 [(16, 0, Air, soil), (15, 0, soil, Air)])
         receipts ← sequence [recover, recover]
         nub receipts `shouldBe` [Right (5, ArenaId 0, Revision 1, True)]
+        -- the application's ledger is keyed by operation, with the two edits the script credited already: each receipt
+        -- credits its operation only if it is not there
+        let credit ledger (Right (recovered, _, _, _)) | recovered `notElem` map fst ledger = ledger <> [(recovered, 10 ∷ Int)]
+            credit ledger _ = ledger
+        foldl credit [(4, 10), (6, 10)] receipts `shouldBe` [(4, 10), (6, 10), (5, 10)]
         nativeAcknowledge service lease 5 `shouldReturn` Acknowledged
         nativeAcknowledge service lease 5 `shouldReturn` NotRetained
         signalRig rig "replayed"

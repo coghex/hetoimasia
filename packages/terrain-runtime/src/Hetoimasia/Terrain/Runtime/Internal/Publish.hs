@@ -238,7 +238,7 @@ decide svc credit dec = do
           ForBatch → do
             commitStore Nothing []
             -- a published maintenance transaction is the prerequisite its arena's other work waited for, once there is room for an edit
-            when (fmap slotWork (stateSlot st) == Just SlotReclaim && not (upkeepOwed (decNext dec))) $
+            when (maybe False ((`elem` [SlotReclaim, SlotAbandon]) . slotWork) (stateSlot st) && not (upkeepOwed (decNext dec))) $
               modifySt svc (\s → s {stateNeedsMaintenance = Set.delete aid (stateNeedsMaintenance s)})
             -- a batch that ends a build holds the arena's discovery while the request's next build is live
             when (fmap slotWork (stateSlot st) == Just SlotDiscovery && buildLive (arenaStore arena) && not (buildLive (decNext dec))) $
