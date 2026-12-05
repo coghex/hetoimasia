@@ -1391,7 +1391,7 @@ spec = describe "DiscoveryClosure" $ do
             checkpoint = beforeRuns w ret cut
         -- one unit first, unbounded, builds what is built once
         _ ← evaluate (stretched w ret checkpoint)
-        within (128 * 1024) (evaluate (stretched w ret checkpoint)) >>= (`shouldBe` Just (Just column))
+        within (128 * 1024) (evaluate (stretched w ret checkpoint)) >>= (`shouldBe` Just (Just (column, 104)))
         let published = applied (finished (retainedHeader ret) (drained w ret checkpoint)) ret
         replayed published `shouldBe` published
 
@@ -2057,10 +2057,10 @@ beforeRuns w ret cells =
       Stored.Runs Nothing Nothing → backing
       _ → go (unitFrom w ret backing)
 
--- | The column of the stretch one unit rewrites, with the level it ends at computed.
-stretched ∷ World → Retained → Backing → Maybe Column
+-- | Where the rewrite stands after one unit: the column and the level its stretch ends at, computed.
+stretched ∷ World → Retained → Backing → Maybe (Column, Int64)
 stretched w ret backing = case phaseOf (unitFrom w ret backing) of
-  Stored.Runs (Just (column, z)) _ → z `seq` Just column
+  Stored.Runs (Just at@(_, z)) _ → z `seq` Just at
   _ → Nothing
 
 -- | The private records of a preparation stepped from some records until it is finished.
