@@ -586,7 +586,8 @@ or exact run, 32 a column and at most `packedOverlayBytes` once, so within
 exactly, and a `ChangesBuilder` (`newChangesBuilder`) holds at most the arrays it
 allocates at its capacities; both refuse (`PackError`) runs not grouped by column,
 ascending and disjoint, more than the capacity and a cell the palette lacks. A
-capacity above 2^30 is refused before anything is allocated, and finishing a
+capacity above 2^30, or run capacities of 2^32 words or more between them (two an
+air run, three another), is refused before anything is allocated, and finishing a
 builder ends it (`PackFinished` for a later write or finish). A packed value
 answers as the map form does and compares equal to it, and reading it builds no
 map. Editing one builds the map form of what it touches, which these figures do
@@ -1429,7 +1430,8 @@ absent when materialized later, and `discardRange`, `discardRegion` and
 `discardColumn` drop resident detail only and never touch changes.
 Re-materializing over known levels recomputes the merged interval (at most 32
 values) from the authority, so a stale value cannot survive. A request is
-bounded by the caller's level limit. `residentStats` reports segments, known
+bounded by the caller's level limit. `materializeColumns` is `materialize` of
+each column's range in turn. `residentStats` reports segments, known
 cells, payload bytes and metadata bytes separately.
 
 A region key is an index key, never an allocated 16 × 16 × 32 array. Residency
