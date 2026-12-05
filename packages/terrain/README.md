@@ -577,6 +577,15 @@ holding the kind, a palette material index and a shape value. `changeIntervalByt
 `changeColumnBytes` and `runsMeetingLevels` (`levels / 2 + 1`) describe an overlay
 of air runs only, as every removal-only client builds one; `replacementRunBytes`
 and `replacementRunsMeetingLevels` (one per level) bound any overlay.
+A reader holds changes *packed*, with no map node: 16 bytes an air run, 24 a mask
+or exact run, 32 a column and at most `packedOverlayBytes` once, so within
+`changesBytes` and that; the palette is shared. `packChanges` sizes the value
+exactly, and a `ChangesBuilder` (`newChangesBuilder`) holds at most the arrays it
+allocates at its capacities; both refuse (`PackError`) runs not grouped by column,
+ascending and disjoint, more than the capacity and a cell the palette lacks. A
+packed value answers as the map form does and compares equal to it. Editing one,
+or asking for its runs of one kind, builds the map form of what it touches, which
+these figures do not cover.
 
 `removedIntervals` and `removedColumns` report the air runs alone, so no level that
 reads solid is ever listed, and a client that rebuilds changes from them with

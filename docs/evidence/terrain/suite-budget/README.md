@@ -79,6 +79,25 @@ them. The two `Backed.Txn` examples that read a 520- and a 600-column store now 
 The two whole-process figures ran under different loads, so their difference does not measure the cut. CI's figure for
 the final head is on the pull request.
 
+## Four cuts: smaller fixtures, concurrent client compiles, a narrower sweep, 16 jobs
+
+Issue #812, code head `519a9c18`, base `bf47cae5`; same machine and first command above, 16 jobs. The 240 s, 10 s and
+540 s figures stand. The `Backed.Recovery` trees take 116 columns (a read of column (3, 4) reads one page at 115) and,
+for the eight-failure bound, 233 with a second run each (eight distinct pages at 232). The external-client examples of a
+module compile four at a time; the three modules, 93 clients, took 22.8 s focused at load 23. The exit sweep runs its
+second close fact only where a close returns an errno.
+
+| Run | Head | Result | Load | Budget |
+| --- | --- | --- | --- | --- |
+| Whole process, local | `519a9c18` | 602.4 s (Hspec 596.7 s), 2,143 examples, 1 failure | 32 to 15 | 240 s: not met |
+| No example selected | `519a9c18` | 5.2 s, 0 examples, 0 fixtures built | 17 to 19 | 10 s: met |
+
+The 602.4 s run started at load 32 from other projects' builds, so it is not comparable with the earlier whole-process
+figures and does not measure these cuts. Its failure is `Store.Memory`'s live-heap row "memos a window carries and an
+edit has used", 266 B an element against a budget of 264 (CI printed 259 to 260 B at the base's code). The file is
+unchanged, the cause is not established, and it was not rerun: it is filed as flake #813. CI's figure for the final head
+is on the pull request.
+
 ## Representatives: routine and full parameters
 
 Every reduced family keeps every assertion of the original. A class stated
