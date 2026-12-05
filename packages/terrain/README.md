@@ -23,6 +23,7 @@ transactional ownership, revisions and live offload (TRA-4), Lua copying
 | `Hetoimasia.Terrain.Opening` | The exact empty components of a cell, their portals on the six faces, and the connections between neighbors |
 | `Hetoimasia.Terrain.Connectivity` | The exact, bounded, resumable compilation of a source's empty-space connectivity: component families, canonical keys, ranges, portal relations, compressed boundaries, initial upper-Z exterior |
 | `Hetoimasia.Terrain.Discovery` | The pure discovery model: retained removed runs, a connectivity forest with known/unknown classes, paired removal-plus-obligation candidates, bounded resumable discovery batches, knowledge queries, replay from records, validated limits and allowances |
+| `Hetoimasia.Terrain.Discovery.Stored` | The constructors of a closure's private records, for a store's codec, whose values are used as it builds them |
 | `Hetoimasia.Terrain.Cell` | Authored materials, the air-or-solid cell value, half-open Z intervals, columns |
 | `Hetoimasia.Terrain.Source` | The declarative layered source: definition, validation, limits and byte accounting |
 | `Hetoimasia.Terrain.Changes` | Retained replacements: tagged air and corner-mask runs, whole-cell removal, conditional narrowing, merge and restore |
@@ -1033,18 +1034,16 @@ request to that entry. Every other answer is returned as it is
 (`ClosureDecided`), with no private record; `MaySeal` starts a preparation.
 `stepClosure env header provider private allowance` then does as much as the
 allowance affords, until the candidate is complete in the private records.
-It is read from there, so a preparation interrupted at any point continues or is
-read from those records.
+It is read from there with nothing but those records and the pinned header, so a
+preparation interrupted at any point continues or is read from them.
 `closureOpen header private` gives the next header from the control record with a
 cursor (`ClosureTaken`) bound to that preparation, and `closureOutput header private
 taken` the next write one lookup at a time with the cursor advanced, so a publisher
 holds one write and resumes from that value. It answers that none is left only when
 the control record is still the one the cursor was opened on and what was taken is
 what it counts and digests, and `ClosureIncomplete` otherwise: a store switches to
-what it holds after that answer. `closureCandidate env header provider private` reads the
-whole candidate, as applying one does, with the same check, and answers
-`ClosureIncomplete` unless the terrain it leads to holds the requested cells
-(`requestHeld`) and the base does not. None of these is a step's charge. `stageClosure`
+what it holds after that answer. `closureCandidate header private` reads the whole candidate, as applying one
+does, with the same check. None of these is a step's charge. `stageClosure`
 runs the whole preparation over records in memory.
 
 | `closureCandidate` answers | When |
@@ -1054,7 +1053,6 @@ runs the whole preparation over records in memory.
 | `ClosureStale` | the header is not the pinned one |
 | `ClosureIncomplete` | the outputs and gaining classes are not those the control record counts and digests |
 | `ClosureUnsupplied` | a private record was not supplied |
-| `ClosureUnread` | a terrain record that says what a requested cell holds was not supplied |
 
 | Step result | Meaning |
 | --- | --- |
