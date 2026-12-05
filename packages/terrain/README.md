@@ -1033,16 +1033,18 @@ request to that entry. Every other answer is returned as it is
 (`ClosureDecided`), with no private record; `MaySeal` starts a preparation.
 `stepClosure env header provider private allowance` then does as much as the
 allowance affords, until the candidate is complete in the private records.
-It is read from there with nothing but those records and the pinned header, so a
-preparation interrupted at any point continues or is read from them.
+It is read from there, so a preparation interrupted at any point continues or is
+read from those records.
 `closureOpen header private` gives the next header from the control record with a
 cursor (`ClosureTaken`) bound to that preparation, and `closureOutput header private
 taken` the next write one lookup at a time with the cursor advanced, so a publisher
 holds one write and resumes from that value. It answers that none is left only when
 the control record is still the one the cursor was opened on and what was taken is
 what it counts and digests, and `ClosureIncomplete` otherwise: a store switches to
-what it holds after that answer. `closureCandidate header private` reads the whole candidate, as applying one
-does, with the same check. None of these is a step's charge. `stageClosure`
+what it holds after that answer. `closureCandidate env header provider private` reads the
+whole candidate, as applying one does, with the same check, and answers
+`ClosureIncomplete` unless the terrain it leads to holds the requested cells
+(`requestHeld`) and the base does not. None of these is a step's charge. `stageClosure`
 runs the whole preparation over records in memory.
 
 | `closureCandidate` answers | When |
@@ -1052,6 +1054,7 @@ runs the whole preparation over records in memory.
 | `ClosureStale` | the header is not the pinned one |
 | `ClosureIncomplete` | the outputs and gaining classes are not those the control record counts and digests |
 | `ClosureUnsupplied` | a private record was not supplied |
+| `ClosureUnread` | a terrain record that says what a requested cell holds was not supplied |
 
 | Step result | Meaning |
 | --- | --- |
