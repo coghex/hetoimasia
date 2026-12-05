@@ -22,7 +22,7 @@ import Hetoimasia.Terrain.Runtime.Store.Internal.Plan
 import Hetoimasia.Terrain.Runtime.Store.Internal.State
 import Test.TerrainRuntime.Output (printLine)
 import Test.Hspec
-import Test.TerrainRuntime.Store.Bounds (allocationRatios, findExact256, wide20000)
+import Test.TerrainRuntime.Store.Bounds (allocationRatios, exact256, wide20000)
 import Test.TerrainRuntime.Store.Cycles (CycleReport (..), cycleSeeds, runCycles)
 import Test.TerrainRuntime.Store.Depth (Depth (..), atDepth, readFixture)
 import Test.TerrainRuntime.Store.Harness
@@ -86,8 +86,7 @@ specPureAt depth = describe "TRA-20 evidence" $ do
     ev ("growAndShrink seed=5 runsTreeHeightAtPeak=" <> show grown <> " rootAfterDeletingEverything=" <> (if shrunk == 0 then "empty" else "present"))
     grown `shouldSatisfy` (>= 3)
   it "transaction bounds: exactly 256 pages, one past refused, RAM and window" $ do
-    (h, keys) ← readFixture wide20000
-    (p, n) ← must (findExact256 h keys)
+    (p, n) ← readFixture exact256
     let m = plMeasure p
     ev ("bounds history=20000runs exactPlan pages=" <> show (mPagesWritten m) <> " bytes=" <> show (mPagesWritten m * pageSize)
           <> " recordPages=" <> show (mRecordPages m) <> " listPages=" <> show (mListPages m) <> " bookkeepingPages=" <> show (mBookkeepingPages m)

@@ -26,6 +26,7 @@ import Hetoimasia.Terrain.Runtime.Store.Internal.Records (Retire (..), be64, enc
 import Hetoimasia.Terrain.Runtime.Store.Internal.State
 import Hetoimasia.Terrain.Runtime.Store.Internal.Tree (Fact (..), Facts (..), Stop (..), factBytesOf, limitWork, memoListCellBytes, newEdit, runM, useMemoM, withMemoCap, memoBaseBytes, memoBoundBytes, windowInsert, windowMemoBytes, windowProbe, windowWork, noReadFacts, windowCheckpoint, windowFactCount, windowReadFactCount, packReads, windowFactsFor, windowKnows)
 import Test.TerrainRuntime.Output (printLine)
+import Data.Maybe (isJust)
 import Test.Hspec
 import Test.TerrainRuntime.Store.Depth (Depth (..), atDepth)
 import Test.TerrainRuntime.Store.Harness
@@ -362,6 +363,18 @@ specForged depth = describe "round 13: a progress field forged forward is refuse
         Refused (Integrity (RetiredIndexMismatch _)) → pure ()
         other → expectationFailure ("a progress field of " <> show done <> " over pages still indexed was not refused: " <> take 200 (show other))
 
+-- | The least window a plan holds in, at most the one given (in which it is taken to hold) and at least 2: found by bisection,
+-- since each question is a whole plan. The window returned holds and, unless it is 2, one page less does not.
+leastWindow ∷ (Int → Bool) → Int → Int
+leastWindow holds = go 1
+  where
+    go fails passes
+      | passes - fails <= 1 = passes
+      | holds mid = go fails mid
+      | otherwise = go mid passes
+      where
+        mid = (fails + passes) `div` 2
+
 windowResult ∷ CapacityWhy → Bool
 windowResult c = case c of
   WindowExceeded _ _ → True
@@ -434,8 +447,7 @@ specAtOnce depth = describe "round 13: the window a unit of work holds at once, 
           Right (Planned pl, _, _, _) → mFreed (plMeasure pl) == 64
           _ → False
         -- the smallest window the whole chunk of 64 still plans in: its memos must be carried through checkpoints
-        smallest n = if n > 2 && planned (bounded (n - 1)) then smallest (n - 1) else n
-        lim = smallest (max 16 (workOneWindowPages hr hf hrec 0 + 200) `max` 64)
+        lim = leastWindow (planned . bounded) (max 16 (workOneWindowPages hr hf hrec 0 + 200) `max` 64)
         windowed = bounded lim
     heightOf h0 TreeFree `shouldBe` 2
     -- the store is a valid one (the free tree and the retirement index at their minimum fill, counters agreeing), whatever the chunks do
@@ -455,8 +467,7 @@ specAtOnce depth = describe "round 13: the window a unit of work holds at once, 
             freedAt n = case planNarrow n of
               Right (Planned pl, _, _, _) → Just (mFreed (plMeasure pl))
               _ → Nothing
-            smallestNarrow n = if n > 2 && freedAt (n - 1) /= Nothing then smallestNarrow (n - 1) else n
-            limNarrow = smallestNarrow lim
+            limNarrow = leastWindow (isJust . freedAt) lim
             boundsNarrow = (bounded limNarrow) {bdMemoBytes = room}
             total = cfgUsablePages (hCfg h0)
             fetch p = maybe BS.empty id (diskRead (hDisk h0) p)

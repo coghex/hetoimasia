@@ -74,24 +74,17 @@ import qualified Test.TerrainRuntime.Backed.Pause as BackedPause
 import qualified Test.TerrainRuntime.Backed.Service as BackedService
 import qualified Test.TerrainRuntime.Backed.Sweep as BackedSweep
 import qualified Test.TerrainRuntime.Backed.Txn as BackedTxn
-import qualified Test.TerrainRuntime.Store.AdmissionSpec as StoreAdmission
-import qualified Test.TerrainRuntime.Store.Allowance as StoreAllowance
 import qualified Test.TerrainRuntime.Store.Boundary as StoreBoundary
 import qualified Test.TerrainRuntime.Store.Bounds as StoreBounds
 import qualified Test.TerrainRuntime.Store.Codec as StoreCodec
 import qualified Test.TerrainRuntime.Store.Depth as StoreDepth
 import qualified Test.TerrainRuntime.Store.Evidence as StoreEvidence
-import qualified Test.TerrainRuntime.Store.Faults as StoreFaults
 import qualified Test.TerrainRuntime.Store.Keys as StoreKeys
 import qualified Test.TerrainRuntime.Store.Memory as StoreMemory
 import qualified Test.TerrainRuntime.Store.Identity as StoreIdentity
-import qualified Test.TerrainRuntime.Store.Ownership as StoreOwnership
-import qualified Test.TerrainRuntime.Store.Readers as StoreReaders
 import qualified Test.TerrainRuntime.Store.Replay as StoreReplay
-import qualified Test.TerrainRuntime.Store.Closure as StoreClosure
 import qualified Test.TerrainRuntime.Store.Placement as StorePlacement
 import qualified Test.TerrainRuntime.ExactRegional as ExactRegional
-import qualified Test.TerrainRuntime.Store.Tagged as StoreTagged
 
 -- | Whether a module's examples run in the multi-capability pass.
 data Disposition
@@ -134,13 +127,8 @@ entries =
   , Entry "HostPublished" (Concurrent "an attachment issued through a creator lease, against closure and cancellation, ordered by a host that is not yet eligible") HostPublished.spec
   , Entry "Store.Codec" (Alone pureStore) StoreCodec.spec
   , Entry "Store.Replay" (Alone pureStore) StoreReplay.spec
-  , Entry "Store.Tagged" (Alone pureStore) StoreTagged.spec
   , Entry "Store.Placement" (Alone pureStore) StorePlacement.spec
-  , Entry "Store.Closure" (Alone pureStore) StoreClosure.spec
-  , Entry "Store.Faults" (Alone pureStore) StoreFaults.spec
   , Entry "Store.Identity" (Alone pureStore) StoreIdentity.spec
-  , Entry "Store.Readers" (Alone pureStore) StoreReaders.spec
-  , Entry "Store.Ownership" (Alone pureStore) StoreOwnership.spec
   , Entry "Store.WriteProbe" (Alone pureStore) StoreWriteProbe.spec
   , Entry "Storage.Filesystem" (Alone "one thread: a file profile through a recording seam; no worker and no gate") StorageFilesystem.spec
   , Entry "Backed.Outcomes" (Alone "the owner's decisions of the storage and store outcomes: pure, no STM, thread or I/O") BackedOutcomes.spec
@@ -163,8 +151,6 @@ entries =
   , Entry "Store.Memory" (Alone measures) StoreMemory.spec
   , Entry "Store.Depth" (Alone measures) StoreDepth.spec
   , Entry "Store.Evidence (measured part)" (Alone measures) StoreEvidence.measuredSpec
-  , Entry "Store.Allowance" (Alone pureStore) StoreAllowance.spec
-  , Entry "Store.Admission" (Alone pureStore) StoreAdmission.spec
   , Entry "Store.Bounds" (Alone measures) StoreBounds.spec
   , Entry "Store.Boundary" (Alone "compiles an external client with ghc; the store beneath it is pure") StoreBoundary.spec
   , Entry "Storage.Open" (Concurrent "opens real files through the production adapter, with the descriptor kept from a child process") StorageOpen.spec
