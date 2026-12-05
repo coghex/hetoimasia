@@ -1256,6 +1256,13 @@ touch could be one, so discovery and the existing `Changes` consumers cannot dis
 restored run); resuming from those records alone gives the same knowledge and the same
 remaining work.
 
+A `Provider` and a `WorkProvider` are trusted to serve the records the engine wrote. The
+engine refuses a record it can show is not a legitimate value: the checks above, each stored
+field against its own range, and a store's checksum chain. A record forged so that its fields
+agree with each other but not with the work done, including one built through
+`Hetoimasia.Terrain.Discovery.Stored`, is outside the contract, and the engine gives no
+guarantee for what follows from it.
+
 ### Authority and candidates
 
 **The revision rule**, stated once (`nextAuthority`; every candidate takes its next
