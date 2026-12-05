@@ -1221,10 +1221,13 @@ commitReq svc rid = do
   probe svc (PointBeforeCommit rid)
   attempt <- tryNonAsync (atomically (commitTx svc rid))
   case attempt of
-    Right (CommitDone aid rev) → do
-      forM_ rev (probe svc . PointCommitted rid)
-      forM_ aid $ \a → safeLog svc (logInfo (serviceLogger svc) terrainComponent "arena opened" [("arena", Text.pack (show a))])
+    Right (CommitOpened a) → do
+      safeLog svc (logInfo (serviceLogger svc) terrainComponent "arena opened" [("arena", Text.pack (show a))])
       pure True
+    Right (CommitUnchanged rev) → do
+      probe svc (PointCommitted rid rev)
+      pure True
+    Right CommitSettled → pure True
     Right (CommitDefect why) → do
       atomically (terminate svc rid (Failed (HostFailure why)))
       failWith svc (AccountingDefect why) [("request", Text.pack (show rid))]
@@ -1238,8 +1241,14 @@ commitReq svc rid = do
         forM_ (Map.lookup rid (stateRequests st)) (releaseReq svc rid)
       failWith svc (ProviderDefect (Text.pack ("settlement callback failed: " <> show failure))) [("request", Text.pack (show rid))]
 
+-- | What the arbitration did with a request.
 data CommitResult
-  = CommitDone !(Maybe ArenaId) !(Maybe Revision)
+  = -- | an open installed a new arena
+    CommitOpened !ArenaId
+  | -- | an edit that changes nothing committed, at the revision it found
+    CommitUnchanged !Revision
+  | -- | any other settlement, successful or failed
+    CommitSettled
   | CommitWaiting
   | CommitDefect !Text
 
@@ -1288,14 +1297,14 @@ settleDecided svc rid req = case reqCmd req of
   CReplayed op incarnation revision changed → do
     modifySt svc (\s → s {stateRequests = Map.insert rid req {reqCmd = CAnswered, reqPhase = Done, reqModel = False} (stateRequests s)})
     endpointSettle (reqEndpoint req) (Succeeded (AReplaced (ReplaceAnswer op incarnation revision changed)))
-    pure (CommitDone Nothing Nothing)
+    pure CommitSettled
   CConflicted → failed IdentityConflict
   cmd | isOvertaken cmd → failed StaleView
   _ → pure CommitWaiting
   where
     failed failure = do
       terminateWith False svc rid (Failed failure)
-      pure (CommitDone Nothing Nothing)
+      pure CommitSettled
 
 -- | Whether the arbitration of this staged request would wait, its host's eligibility apart. The
 -- chooser ('pickRequestWork') and the arbitration ('commitTx') ask this same question, so a commit
@@ -1355,11 +1364,11 @@ commitStaged svc st rid req sg = case (reqCmd req, stagedWork sg) of
         }
     markFreed svc
     settleAnswer answer
-    pure (CommitDone Nothing Nothing)
-  (_, StagedAnswer answer) → withFresh $ \aid _ → do
+    pure CommitSettled
+  (_, StagedAnswer answer) → withFresh $ \_ _ → do
     modifySt svc (\s → s {stateRequests = Map.insert rid req {reqPhase = Done} (stateRequests s)})
     settleAnswer answer
-    pure (CommitDone (Just aid) Nothing)
+    pure CommitSettled
   (CRetry, StagedRetry certified) → withFresh (commitRetry certified)
   _ → pure CommitWaiting
   where
@@ -1418,7 +1427,7 @@ commitStaged svc st rid req sg = case (reqCmd req, stagedWork sg) of
                     , stateOpens = Map.delete rid (stateOpens s)
                     }
                 endpointSettle ep (Succeeded (AOpened (ArenaLease tag lid)))
-                pure (CommitDone (Just aid) Nothing)
+                pure (CommitOpened aid)
     arenaRevisionOf store = D.authContent (D.hAuthority (storeHeader store))
     commitAttach name cid = case Map.lookup name (stateNames st) of
       Just (ClaimLive aid)
@@ -1435,7 +1444,7 @@ commitStaged svc st rid req sg = case (reqCmd req, stagedWork sg) of
                 , stateRequests = Map.delete rid (stateRequests s)
                 }
             endpointSettle ep (Succeeded (AAttached (ArenaLease tag lid)))
-            pure (CommitDone Nothing Nothing)
+            pure CommitSettled
       -- A pending open is not visible until it has settled, and an absent name is absent.
       _ → settleFailure NotFound
     -- The destination lease is issued only while the source is still a live owner lease of a live arena (an expired grant is not_found),
@@ -1458,11 +1467,11 @@ commitStaged svc st rid req sg = case (reqCmd req, stagedWork sg) of
                 , stateRequests = Map.delete rid (stateRequests s)
                 }
             endpointSettle ep (Succeeded (AAttached (ArenaLease tag lid)))
-            pure (CommitDone Nothing Nothing)
+            pure CommitSettled
       _ → settleFailure NotFound
     settleFailure failure = do
       terminateWith False svc rid (Failed failure)
-      pure (CommitDone Nothing Nothing)
+      pure CommitSettled
     commitEdit = withFresh $ \aid arena → case editEffect (reqCmd req) (stagedWork sg) aid arena of
       Just EditAdvances → pure CommitWaiting
       Just EditStale → settleFailure StaleView
@@ -1489,7 +1498,7 @@ commitStaged svc st rid req sg = case (reqCmd req, stagedWork sg) of
             endpointSettle ep . Succeeded $ case (reqCmd req, reqReceipt req) of
               (CReplace {}, Just op) → AReplaced (ReplaceAnswer op aid (arenaRevision arena) False)
               _ → ARemoved (RemoveAnswer aid (arenaRevision arena) False)
-            pure (CommitDone (Just aid) (Just (arenaRevision arena)))
+            pure (CommitUnchanged (arenaRevision arena))
       where
         settledReceipt held = case reqReceipt req of
           Nothing → Right (Just held)
@@ -1515,7 +1524,7 @@ commitStaged svc st rid req sg = case (reqCmd req, stagedWork sg) of
       when (not (null cleared)) (markFreed svc)
       let untilClosed = [c | c ← conditions store', Just r ← [Map.lookup c (arenaFaults arena)], faultIncomplete r]
       endpointSettle ep (Succeeded (ARetried (RetryAnswer aid cleared (conditions store') untilClosed)))
-      pure (CommitDone (Just aid) Nothing)
+      pure CommitSettled
 
 -- | Retry what waits for capacity: pending camera demand, then requests that
 -- are waiting to be admitted again, in admission order.
