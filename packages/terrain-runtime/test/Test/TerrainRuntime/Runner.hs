@@ -16,9 +16,9 @@ import Test.Hspec (Spec)
 import Test.Hspec.Runner (ColorMode (..), Config (..), UnicodeMode (..), defaultConfig, evaluateSummary, readConfig, runSpec)
 import Test.TerrainRuntime.Output (Output, globalOutput, guardFormatters)
 
--- | The runner's concurrency when the command line does not say: the number of processors, and at most eight.
+-- | The runner's concurrency when the command line does not say: the number of processors, and at most sixteen.
 defaultJobs ∷ IO Int
-defaultJobs = min 8 <$> getNumProcessors
+defaultJobs = min 16 <$> getNumProcessors
 
 -- | The defaults every run starts from: the processor-count job default and the formatters guarded by the output's lock.
 baseConfig ∷ Output → IO Config

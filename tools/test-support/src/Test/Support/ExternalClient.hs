@@ -31,7 +31,7 @@ import System.FilePath (takeDirectory, (</>))
 import System.IO (IOMode (WriteMode), hPutStr, withFile)
 import System.IO.Temp (withSystemTempDirectory)
 import System.Info (fullCompilerVersion)
-import System.Process (CreateProcess (cwd), proc)
+import System.Process (CreateProcess (close_fds, cwd), proc)
 import Test.Hspec (expectationFailure, shouldContain, shouldNotContain)
 import Test.Support.Subprocess (RunBound (Within), runCaptured)
 
@@ -135,7 +135,9 @@ clientWith wantStore packages name source use = do
     (Just ghc, Just packageDatabase) →
       withSystemTempDirectory "hetoimasia-opacity" $ \directory → do
         withFile (directory </> name) WriteMode (`hPutStr` source)
-        expected ← runCaptured clientRunBound (proc ghc ["--numeric-version"]) ""
+        -- Every child closes what it inherits beyond its standard streams: a suite may compile several clients at once, and
+        -- a pipe of one child must not be held open by another's.
+        expected ← runCaptured clientRunBound (proc ghc ["--numeric-version"]) {close_fds = True} ""
         case expected of
           (ExitSuccess, reported, _)
             | filter (/= '\n') reported /= showVersion fullCompilerVersion →
@@ -156,7 +158,7 @@ clientWith wantStore packages name source use = do
                 runCaptured
                   clientRunBound
                   (proc ghc (arguments packages mode (stores <> [packageDatabase]) name))
-                    { cwd = Just directory }
+                    { cwd = Just directory, close_fds = True }
                   ""
               pure (Client status (out <> err) directory)
           (status, _, err) →

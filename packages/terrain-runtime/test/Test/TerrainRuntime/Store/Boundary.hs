@@ -17,63 +17,66 @@
 -- * the private library's modules are not reachable (@GHC-87110@).
 module Test.TerrainRuntime.Store.Boundary (spec) where
 
-import Control.Monad (forM_)
 import System.Exit (ExitCode (ExitFailure, ExitSuccess))
 import System.FilePath ((</>))
-import System.Process (CreateProcess (cwd), proc)
-import Test.Hspec (Spec, describe, expectationFailure, it, shouldBe, shouldContain)
+import System.Process (CreateProcess (close_fds, cwd), proc)
+import Test.Hspec (Spec, describe, expectationFailure, shouldBe, shouldContain)
 import Test.Support.ExternalClient (Client (..), Mode (..), clientRunBound, rejectedBecause, withPackageClient)
 import Test.Support.Subprocess (runCaptured)
+import Test.TerrainRuntime.ClientBatch (ClientExample (..), clientExamples)
 
 spec ∷ Spec
-spec = describe "the store's public interface across the package boundary" $ do
-  it "accepts and runs a client that plans, writes, publishes and reads through the public interface" $
-    withClient "Main.hs" supportedClient $ \compile → do
-      outcome ← compile Link
-      case clientStatus outcome of
-        ExitSuccess → pure ()
-        status → expectationFailure ("the supported client must compile, but the compiler exited with " <> show status <> ":\n" <> clientOutput outcome)
-      (status, out, err) ←
-        runCaptured
-          clientRunBound
-          (proc (clientDirectory outcome </> "client") []) {cwd = Just (clientDirectory outcome)}
-          ""
-      status `shouldBe` ExitSuccess
-      err `shouldBe` ""
-      lines out `shouldBe` supportedOutput
+spec = describe "the store's public interface across the package boundary" $ clientExamples $
+  ClientExample "accepts and runs a client that plans, writes, publishes and reads through the public interface" supportedExample
+    : [ ClientExample ("rejects a client that names the constructor of " <> name) $
+          withClient "Client.hs" (clientImporting imports []) $ \compile → do
+            outcome ← compile Typecheck
+            rejectedBecause outcome "GHC-10237"
+            clientOutput outcome `shouldContain` name
+      | (name, imports) ← constructors
+      ]
+    <> [ ClientExample ("rejects a client that builds " <> name <> " from its constructor") $
+           withClient "Client.hs" (clientImporting imports source) $ \compile → do
+             outcome ← compile Typecheck
+             rejectedBecause outcome "GHC-01928"
+             clientOutput outcome `shouldContain` "Illegal term-level use of the type constructor"
+             clientOutput outcome `shouldContain` name
+       | (name, imports, source) ← forged
+       ]
+    <> [ ClientExample ("rejects a client that rewrites " <> name <> " with record-update syntax") $
+           withClient "Client.hs" (clientImporting imports source) $ \compile → do
+             outcome ← compile Typecheck
+             rejectedBecause outcome "GHC-22385"
+             clientOutput outcome `shouldContain` "Not in scope: record field"
+             clientOutput outcome `shouldContain` name
+       | (name, imports, source) ← recordUpdates
+       ]
+    <> [ ClientExample ("rejects a client that imports the private module " <> module') $
+           withClient "Client.hs" (unlines ["module Client () where", "", "import " <> module']) $ \compile → do
+             outcome ← compile Typecheck
+             case clientStatus outcome of
+               ExitFailure _ → pure ()
+               ExitSuccess → expectationFailure ("the client compiled, so " <> module' <> " is reachable:\n" <> clientOutput outcome)
+             clientOutput outcome `shouldContain` module'
+             clientOutput outcome `shouldContain` "GHC-87110"
+       | module' ← hidden
+       ]
 
-  forM_ constructors $ \(name, imports) →
-    it ("rejects a client that names the constructor of " <> name) $
-      withClient "Client.hs" (clientImporting imports []) $ \compile → do
-        outcome ← compile Typecheck
-        rejectedBecause outcome "GHC-10237"
-        clientOutput outcome `shouldContain` name
-
-  forM_ forged $ \(name, imports, source) →
-    it ("rejects a client that builds " <> name <> " from its constructor") $
-      withClient "Client.hs" (clientImporting imports source) $ \compile → do
-        outcome ← compile Typecheck
-        rejectedBecause outcome "GHC-01928"
-        clientOutput outcome `shouldContain` "Illegal term-level use of the type constructor"
-        clientOutput outcome `shouldContain` name
-
-  forM_ recordUpdates $ \(name, imports, source) →
-    it ("rejects a client that rewrites " <> name <> " with record-update syntax") $
-      withClient "Client.hs" (clientImporting imports source) $ \compile → do
-        outcome ← compile Typecheck
-        rejectedBecause outcome "GHC-22385"
-        clientOutput outcome `shouldContain` "Not in scope: record field"
-        clientOutput outcome `shouldContain` name
-
-  forM_ hidden $ \module' →
-    it ("rejects a client that imports the private module " <> module') $
-      withClient "Client.hs" (unlines ["module Client () where", "", "import " <> module']) $ \compile → do
-        outcome ← compile Typecheck
-        case clientStatus outcome of
-          ExitFailure _ → pure ()
-          ExitSuccess → expectationFailure ("the client compiled, so " <> module' <> " is reachable:\n" <> clientOutput outcome)
-        clientOutput outcome `shouldContain` module'
-        clientOutput outcome `shouldContain` "GHC-87110"
+supportedExample ∷ IO ()
+supportedExample =
+  withClient "Main.hs" supportedClient $ \compile → do
+    outcome ← compile Link
+    case clientStatus outcome of
+      ExitSuccess → pure ()
+      status → expectationFailure ("the supported client must compile, but the compiler exited with " <> show status <> ":\n" <> clientOutput outcome)
+    (status, out, err) ←
+      runCaptured
+        clientRunBound
+        (proc (clientDirectory outcome </> "client") []) {cwd = Just (clientDirectory outcome), close_fds = True}
+        ""
+    status `shouldBe` ExitSuccess
+    err `shouldBe` ""
+    lines out `shouldBe` supportedOutput
 
 withClient ∷ FilePath → String → ((Mode → IO Client) → IO ()) → IO ()
 withClient =

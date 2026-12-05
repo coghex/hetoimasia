@@ -14,53 +14,56 @@
 --   are not in the public interface: @GHC-87110@.
 module Test.TerrainRuntime.Storage.Opacity (spec) where
 
-import Control.Monad (forM_)
 import System.Exit (ExitCode (ExitFailure, ExitSuccess))
 import System.FilePath ((</>))
-import System.Process (CreateProcess (cwd), proc)
-import Test.Hspec (Spec, describe, expectationFailure, it, shouldBe, shouldContain)
+import System.Process (CreateProcess (close_fds, cwd), proc)
+import Test.Hspec (Spec, describe, expectationFailure, shouldBe, shouldContain)
 import Test.Support.ExternalClient (Client (..), Mode (..), clientRunBound, rejectedBecause, withPackageClient)
 import Test.Support.Subprocess (runCaptured)
+import Test.TerrainRuntime.ClientBatch (ClientExample (..), clientExamples)
 
 spec ∷ Spec
-spec = describe "Storage backend opacity across the package boundary" $ do
-  it "accepts and runs a client that composes the public backend" $
-    withClient "Main.hs" supportedClient $ \compile → do
-      outcome ← compile Link
-      case clientStatus outcome of
-        ExitSuccess → pure ()
-        status → expectationFailure ("the supported client must compile, but the compiler exited with " <> show status <> ":\n" <> clientOutput outcome)
-      (status, out, err) ←
-        runCaptured clientRunBound (proc (clientDirectory outcome </> "client") []) {cwd = Just (clientDirectory outcome)} ""
-      status `shouldBe` ExitSuccess
-      err `shouldBe` ""
-      -- the harness builds a client on the non-threaded runtime, which the backend refuses by design;
-      -- the threaded path is exercised by the package's own examples
-      lines out `shouldBe` ["not threaded"]
+spec = describe "Storage backend opacity across the package boundary" $ clientExamples $
+  ClientExample "accepts and runs a client that composes the public backend" supportedExample
+    : [ ClientExample ("rejects a client that names the constructor of " <> name) $
+          withClient "Client.hs" (importing ["import Hetoimasia.Terrain.Runtime.Storage (" <> name <> " (" <> name <> "))"] []) $ \compile → do
+            outcome ← compile Typecheck
+            rejectedBecause outcome "GHC-10237"
+            clientOutput outcome `shouldContain` name
+      | name ← constructors
+      ]
+    <> [ ClientExample ("rejects a client that builds " <> name <> " from a constructor") $
+           withClient "Client.hs" (importing ["import Hetoimasia.Terrain.Runtime.Storage (" <> name <> ")"] body) $ \compile → do
+             outcome ← compile Typecheck
+             rejectedBecause outcome "GHC-01928"
+             clientOutput outcome `shouldContain` name
+       | (name, body) ← forged
+       ]
+    <> [ ClientExample ("rejects a client that imports " <> module') $
+           withClient "Client.hs" (importing ["import " <> module'] []) $ \compile → do
+             outcome ← compile Typecheck
+             case clientStatus outcome of
+               ExitFailure _ → pure ()
+               ExitSuccess → expectationFailure ("the client compiled, so " <> module' <> " is reachable:\n" <> clientOutput outcome)
+             clientOutput outcome `shouldContain` module'
+             clientOutput outcome `shouldContain` "GHC-87110"
+       | module' ← hidden
+       ]
 
-  forM_ constructors $ \name →
-    it ("rejects a client that names the constructor of " <> name) $
-      withClient "Client.hs" (importing ["import Hetoimasia.Terrain.Runtime.Storage (" <> name <> " (" <> name <> "))"] []) $ \compile → do
-        outcome ← compile Typecheck
-        rejectedBecause outcome "GHC-10237"
-        clientOutput outcome `shouldContain` name
-
-  forM_ forged $ \(name, body) →
-    it ("rejects a client that builds " <> name <> " from a constructor") $
-      withClient "Client.hs" (importing ["import Hetoimasia.Terrain.Runtime.Storage (" <> name <> ")"] body) $ \compile → do
-        outcome ← compile Typecheck
-        rejectedBecause outcome "GHC-01928"
-        clientOutput outcome `shouldContain` name
-
-  forM_ hidden $ \module' →
-    it ("rejects a client that imports " <> module') $
-      withClient "Client.hs" (importing ["import " <> module'] []) $ \compile → do
-        outcome ← compile Typecheck
-        case clientStatus outcome of
-          ExitFailure _ → pure ()
-          ExitSuccess → expectationFailure ("the client compiled, so " <> module' <> " is reachable:\n" <> clientOutput outcome)
-        clientOutput outcome `shouldContain` module'
-        clientOutput outcome `shouldContain` "GHC-87110"
+supportedExample ∷ IO ()
+supportedExample =
+  withClient "Main.hs" supportedClient $ \compile → do
+    outcome ← compile Link
+    case clientStatus outcome of
+      ExitSuccess → pure ()
+      status → expectationFailure ("the supported client must compile, but the compiler exited with " <> show status <> ":\n" <> clientOutput outcome)
+    (status, out, err) ←
+      runCaptured clientRunBound (proc (clientDirectory outcome </> "client") []) {cwd = Just (clientDirectory outcome), close_fds = True} ""
+    status `shouldBe` ExitSuccess
+    err `shouldBe` ""
+    -- the harness builds a client on the non-threaded runtime, which the backend refuses by design;
+    -- the threaded path is exercised by the package's own examples
+    lines out `shouldBe` ["not threaded"]
 
 withClient ∷ FilePath → String → ((Mode → IO Client) → IO ()) → IO ()
 withClient =
