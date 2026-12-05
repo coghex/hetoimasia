@@ -357,7 +357,7 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
         -- the bounds are slices of a 4 KiB page buffer when the memo is made: the memo copies them (and forces the copies), so it keeps nothing
         -- of the buffer, measured with the buffers dropped and the bounds NOT read before the measurement
         <> [ do
-               v ← walkedPer 400 (\is → Set.fromList [edgeFact TreeRetire True (PageNo (fromInteger (big i))) (fromIntegral i) (Just (BS.take retireKeyBytes (BS.drop 100 (page4k i)))) (Just (BS.take retireKeyBytes (BS.drop 2000 (page4k i)))) (Just 1) | i ← is]) (Set.foldl' (\acc f → acc + pageOf f) (0 ∷ Int))
+               v ← walkedPer 400 (Set.fromList . map slicedMemo) (Set.foldl' (\acc f → acc + pageOf f) (0 ∷ Int))
                pure (Variant "memo made from slices of page buffers, the buffers dropped (bounds not read)" v (Just (factBytesOf (memoOf retireKeyBytes 1))))
            ]
         <> [ do
@@ -628,6 +628,13 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
       let w = windowCheckpoint (Facts (Fingerprint memIdent 1 [] []) [memoOf retireKeyBytes i | i ← is] noReadFacts) (emptyWindow memIdent 1)
        in (w, foldl' (\e i → useMemo (memoOf retireKeyBytes i) e) (newEdit 0 w) is)
     page4k i = BS.pack [fromIntegral (i + j) | j ← [1 .. pageSize]]
+    -- a memo made as a lookup makes it: from two slices of a page that is already loaded (the page is allocated and both slices
+    -- evaluated before the memo is made, so a memo that kept either slice would keep the page)
+    slicedMemo i =
+      let !page = page4k i
+          !lo = BS.take retireKeyBytes (BS.drop 100 page)
+          !hi = BS.take retireKeyBytes (BS.drop 2000 page)
+       in edgeFact TreeRetire True (PageNo (fromInteger (big i))) (fromIntegral i) (Just lo) (Just hi) (Just 1)
     pageOf f = case f of
       FactEdge _ _ (PageNo p) _ _ _ _ → fromIntegral p
       _ → 0
