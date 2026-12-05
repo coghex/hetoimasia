@@ -278,7 +278,7 @@ spec = describe "A sealing replacement through the live arena" $ do
       seen ← readTVarIO discovered
       openGate checkpoint
       waitFor (readTVar discovered >>= check . (> seen))
-      waitFor (statusNow svc lease >>= \status → check (statusDiscovery status == DiscoveryIdle))
+      waitDrain (statusNow svc lease >>= \status → check (statusDiscovery status == DiscoveryIdle))
       settledOf host >>= (`shouldBe` [])
       revisionOf svc lease >>= (`shouldBe` Revision 2)
       grant host
@@ -424,7 +424,7 @@ spec = describe "A sealing replacement through the live arena" $ do
       endClient svc creator
       openGate checkpoint
       settlementOf host >>= (`shouldBe` Failed ArenaClosed)
-      waitFor (backedAtRestSTM svc >>= check)
+      waitDrain (backedAtRestSTM svc >>= check)
       settleChecks svc
 
   it "settles a failed write during its build as that storage fault, with no reservation left, and commits it after a retry" $ do
@@ -443,7 +443,7 @@ spec = describe "A sealing replacement through the live arena" $ do
       retried ← retryArena svc lease >>= expectRight >>= await svc
       void (expectRight retried)
       -- the pages of the step it had published are given back
-      waitFor $ do
+      waitDrain $ do
         live ← liveBytes svc lease
         reclaiming ← statusPendingReclaimBytes <$> statusNow svc lease
         check (live < building && reclaiming == 0)
@@ -468,7 +468,7 @@ spec = describe "A sealing replacement through the live arena" $ do
       settlementOf host >>= (`shouldSatisfy` \case Failed (StorageFailed (FaultIo _)) → True; _ → False)
       slots svc lease >>= (`shouldBe` Just (0, 0))
       -- the owner comes to rest with the pages still held
-      waitFor (backedQuiescentSTM svc >>= check)
+      waitDrain (backedQuiescentSTM svc >>= check)
       atomically (liveBytes svc lease) >>= (`shouldBe` building)
       atomically (writeTVar (H.pRules storage) [])
       -- the fault is gone but not retried: a reader's pin changes while another arena's work takes the writer's turns
@@ -477,13 +477,13 @@ spec = describe "A sealing replacement through the live arena" $ do
         snapshot ← okOf (requestRegionSnapshot svc lease [fst (decomposeTile (tileOf source))])
         H.awaitReached nextRead 1
         forM_ [(11, 8, 4), (10, 8, 5)] (void . removeCell' svc other . tileOf)
-        waitFor (statusNow svc other >>= \status → check (statusDiscovery status == DiscoveryIdle))
+        waitDrain (statusNow svc other >>= \status → check (statusDiscovery status == DiscoveryIdle))
         atomically (liveBytes svc lease) >>= (`shouldBe` building)
         H.openGate nextRead
         await svc snapshot >>= expectSuccess >>= releaseRegionBorrow svc
       retried ← retryArena svc lease >>= expectRight >>= await svc
       void (expectRight retried)
-      waitFor $ do
+      waitDrain $ do
         live ← liveBytes svc lease
         reclaiming ← statusPendingReclaimBytes <$> statusNow svc lease
         check (live < building && reclaiming == 0)
@@ -508,7 +508,7 @@ spec = describe "A sealing replacement through the live arena" $ do
       cellsNow svc lease [source, destination] >>= (`shouldBe` [stone, Air])
       revisionOf svc lease >>= (`shouldBe` Revision 0)
       -- given back with neither a growth nor a retry
-      waitFor $ do
+      waitDrain $ do
         live ← liveBytes svc lease
         reclaiming ← statusPendingReclaimBytes <$> statusNow svc lease
         check (live < building && reclaiming == 0)
@@ -523,7 +523,7 @@ spec = describe "A sealing replacement through the live arena" $ do
     withService defaultConfig {configFirstRevision = maxBound - 2} $ \svc → do
       lease ← open svc (cave corridor) []
       let stored = do
-            waitFor (backedQuiescentSTM svc >>= check)
+            waitDrain (backedQuiescentSTM svc >>= check)
             atomically (maybe (error "the arena is gone") (\view → (viewStoreRevision view, usLiveBytes (viewUsage view))) <$> inspectArenaSTM svc lease)
       atOpen ← stored
       host ← newHost True
@@ -554,7 +554,7 @@ spec = describe "A sealing replacement through the live arena" $ do
         _ ← okOf (replaceWith svc (hostEndpoint svc Nothing host) lease (op 2) (asking 2 [((13, 9, 5), stone, Air), ((14, 8, 5), Air, stone)]))
         queued ← okOf (removeAt svc lease (tileOf (20, 8, 4)) Nothing)
         forM_ [(11, 8, 5), (11, 8, 4), (10, 8, 5)] (void . removeCell' svc other . tileOf)
-        waitFor (statusNow svc other >>= \status → check (statusDiscovery status == DiscoveryIdle))
+        waitDrain (statusNow svc other >>= \status → check (statusDiscovery status == DiscoveryIdle))
         settledOf host >>= (`shouldBe` [])
         H.openGate nextRead
         await svc snapshot >>= expectSuccess >>= releaseRegionBorrow svc
@@ -573,7 +573,7 @@ spec = describe "A sealing replacement through the live arena" $ do
       client ← okOf (registerClient svc)
       other ← okOf (openArena svc client "other" (cave corridor)) >>= await svc >>= expectSuccess
       drained svc lease
-      waitFor (backedQuiescentSTM svc >>= check)
+      waitDrain (backedQuiescentSTM svc >>= check)
       let storeRevision = maybe (error "the arena is gone") viewStoreRevision <$> inspectArenaSTM svc lease
       nextRead ← H.addGateOnce storage (\case OpReadAt {} → True; _ → False)
       flip finally (H.openGate nextRead) $ do
@@ -581,7 +581,7 @@ spec = describe "A sealing replacement through the live arena" $ do
         H.awaitReached nextRead 1
         -- an edit after the reader's pin leaves older pages that only its release gives back
         void (removeCell' svc lease (tileOf (12, 8, 6)))
-        waitFor (statusNow svc lease >>= \status → check (statusDiscovery status == DiscoveryIdle))
+        waitDrain (statusNow svc lease >>= \status → check (statusDiscovery status == DiscoveryIdle))
         host ← newHost True
         request ← submit svc lease host 1 2
         awaitReached checkpoint
@@ -595,12 +595,12 @@ spec = describe "A sealing replacement through the live arena" $ do
         built ← atomically storeRevision
         cancel svc request >>= (`shouldBe` CancelWon)
         -- the build ends while the reader still holds
-        waitFor (storeRevision >>= check . (/= built))
+        waitDrain (storeRevision >>= check . (/= built))
         slots svc lease >>= (`shouldBe` Just (0, 0))
         again ← newHost True
         _ ← submit svc lease again 1 2
         forM_ [(11, 8, 4), (10, 8, 5)] (void . removeCell' svc other . tileOf)
-        waitFor (statusNow svc other >>= \status → check (statusDiscovery status == DiscoveryIdle))
+        waitDrain (statusNow svc other >>= \status → check (statusDiscovery status == DiscoveryIdle))
         H.openGate nextRead
         await svc snapshot >>= expectSuccess >>= releaseRegionBorrow svc
         settlementOf again >>= (`shouldBe` committedAs 1 3)
