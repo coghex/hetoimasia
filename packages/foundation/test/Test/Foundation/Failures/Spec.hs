@@ -35,6 +35,7 @@ import Control.Monad (forever, void, when)
 import Control.Monad.IO.Class (liftIO)
 import Data.IORef (IORef, newIORef, readIORef, writeIORef)
 import Data.List (isInfixOf, isPrefixOf)
+import Data.Maybe (isNothing)
 import Data.Text (Text)
 import qualified Data.Text as Text
 import GHC.Stack (HasCallStack, callStack, getCallStack, srcLocFile, srcLocStartLine)
@@ -677,12 +678,12 @@ data ReranAgainstStale = ReranAgainstStale
 
 instance Exception ReranAgainstStale
 
--- | Runs of 'guardedRead' within one attempt that count as running again without end.
+-- | Runs of 'guardedRead' within one attempt after which it is stopped.
 rerunCap ∷ Int
 rerunCap = 10000
 
--- | The most attempts 'testBareCatchReruns' stages a change in. It only ends an example whose bare
--- catch never ran to 'rerunCap'.
+-- | The most attempts 'staleGuarded' stages a change in. It only ends the staging for a catch that
+-- never runs its action again within an attempt.
 changeCap ∷ Int
 changeCap = 1000
 
@@ -690,44 +691,47 @@ changeCap = 1000
 data Staged = Staged
   { stagedCommitted ∷ Int
   -- ^ The guarded transaction's own result: the value its action read, or -1 from its handler.
-  , stagedReran ∷ Bool
-  -- ^ The action ran a second time within one attempt.
-  , stagedStaleToTheCap ∷ Bool
-  -- ^ A run that reached 'rerunCap' had still read a value the other thread had already replaced.
+  , stagedLastChange ∷ Int
+  -- ^ The value the other thread's last change left.
+  , stagedReentry ∷ Maybe Bool
+  -- ^ 'Nothing' if the action never ran a second time within one attempt; otherwise whether the
+  -- first such run read a value the other thread had already replaced.
   }
 
 -- | Read the shared value and count the run within this attempt. The first run of an attempt then
--- calls @change@, so what it read changes before its part of the transaction commits.
+-- calls @change@, so what it read changes before its part of the transaction commits. The second
+-- records in @reentry@ whether it read a replaced value.
 --
--- A repeated run must not allocate, so that it never reaches a heap check: under a bare 'catchSTM'
--- it would run forever, so it raises at 'rerunCap'.
-guardedRead ∷ IO () → TVar Int → Ptr Int → IORef Bool → IORef Bool → STM Int
-guardedRead change shared runs reran staleToTheCap = do
+-- Later runs must not allocate, so that they never reach a heap check: under a bare 'catchSTM' they
+-- would go on forever, so the action raises at 'rerunCap'.
+guardedRead ∷ IO () → TVar Int → Ptr Int → IORef (Maybe Bool) → STM Int
+guardedRead change shared runs reentry = do
   seen ← readTVar shared
   run ← unsafeIOToSTM $ do
     earlier ← peek runs
     poke runs (earlier + 1)
     pure (earlier + 1)
   when (run == 1) (unsafeIOToSTM change)
-  when (run == 2) (unsafeIOToSTM (writeIORef reran True))
-  when (run >= rerunCap) $ do
-    unsafeIOToSTM $ do
-      latest ← readTVarIO shared
-      when (latest /= seen) (writeIORef staleToTheCap True)
-    throwSTM ReranAgainstStale
+  when (run == 2) $ unsafeIOToSTM $ do
+    latest ← readTVarIO shared
+    writeIORef reentry (Just (latest /= seen))
+  when (run >= rerunCap) (throwSTM ReranAgainstStale)
   pure seen
 
 -- | One transaction reads a value, then reads it again in an action guarded by the given catch.
--- After that action's read, another thread commits a change to the value: in at most @changes@
--- attempts, and in none once a run has reached 'rerunCap' stale. The runtime may restart an attempt
--- wherever it revalidates, so nothing here counts attempts or runs. Coordinated by 'MVar's, on any
--- number of capabilities, with no timing.
-staleGuarded ∷ Int → (STM Int → (ReranAgainstStale → STM Int) → STM Int) → IO Staged
-staleGuarded changes catching = do
+-- After that action's first read in an attempt, another thread commits a change to the value. Every
+-- attempt stages one, until the action has run a second time within an attempt or 'changeCap'
+-- attempts have staged one.
+--
+-- The runtime may restart an attempt wherever it revalidates, including before the action's part of
+-- it commits, and nothing shows which happened; staging again is what reaches that commit. Nothing
+-- here counts attempts or runs. Coordinated by 'MVar's, on any number of capabilities, with no
+-- timing.
+staleGuarded ∷ (STM Int → (ReranAgainstStale → STM Int) → STM Int) → IO Staged
+staleGuarded catching = do
   shared ← newTVarIO (0 ∷ Int)
-  left ← newIORef changes
-  reran ← newIORef False
-  staleToTheCap ← newIORef False
+  left ← newIORef changeCap
+  reentry ← newIORef Nothing
   requests ← newEmptyMVar
   runs ← malloc
   let writer = forever $ do
@@ -737,8 +741,8 @@ staleGuarded changes catching = do
       -- Each request has its own reply, so an attempt restarted while waiting leaves nothing behind.
       change = do
         remaining ← readIORef left
-        ended ← readIORef staleToTheCap
-        when (remaining > 0 && not ended) $ do
+        reentered ← readIORef reentry
+        when (remaining > 0 && isNothing reentered) $ do
           writeIORef left (remaining - 1)
           done ← newEmptyMVar
           putMVar requests done
@@ -748,22 +752,22 @@ staleGuarded changes catching = do
       committed ← atomically $ do
         unsafeIOToSTM (poke runs 0)
         readTVar shared >>= \seen → seen `seq` pure ()
-        guardedRead change shared runs reran staleToTheCap `catching` \ReranAgainstStale → pure (-1)
-      Staged committed <$> readIORef reran <*> readIORef staleToTheCap
+        guardedRead change shared runs reentry `catching` \ReranAgainstStale → pure (-1)
+      Staged committed <$> readTVarIO shared <*> readIORef reentry
 
 testRestartingStale ∷ Expectation
 testRestartingStale = do
-  staged ← staleGuarded 1 catchSTMRestarting
-  -- The action first read 0 and the other thread then committed 1. What committed is the action's own
-  -- read of 1, and the action was never run again alone against the attempt that had read 0.
-  (stagedCommitted staged, stagedReran staged) `shouldBe` (1, False)
+  staged ← staleGuarded catchSTMRestarting
+  -- What committed is the action's own read of the other thread's last change, and the action was
+  -- never run again alone against an attempt whose read had been replaced.
+  (stagedCommitted staged, stagedReentry staged) `shouldBe` (stagedLastChange staged, Nothing)
 
 testBareCatchReruns ∷ Expectation
 testBareCatchReruns = do
-  staged ← staleGuarded changeCap catchSTM
-  -- The bare catch ran the action again, alone, in the attempt whose read had been replaced, and it
-  -- was still reading the old value when only its own cap ended it.
-  stagedStaleToTheCap staged `shouldBe` True
+  staged ← staleGuarded catchSTM
+  -- The bare catch ran the action again, alone, in the attempt whose read had been replaced, and
+  -- that run still read the old value.
+  stagedReentry staged `shouldBe` Just True
 
 testRestartingRollback ∷ Expectation
 testRestartingRollback = do
