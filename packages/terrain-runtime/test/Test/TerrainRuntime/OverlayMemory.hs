@@ -1,9 +1,11 @@
 -- | What a reader's overlay really holds: the live heap of the packed form against the fixed cost of its runs and columns,
 -- and of each reader's answer at its own boundary against what admission reserves for it.
 --
--- Each figure is the growth of the live heap a major collection leaves while the structures are held, as "Test.TerrainRuntime.Store.Memory"
--- measures, so it runs alone on one capability. Inputs are made inside what is measured and depend on the instance's number, so nothing
--- is shared between instances or kept from before the first reading.
+-- A value held to its own cost, within a few hundred bytes, is walked on the heap ("Test.TerrainRuntime.Heap"): its own bytes,
+-- exact. Everything else is the growth of the live heap a major collection leaves while the structures are held, as
+-- "Test.TerrainRuntime.Store.Memory" measures, so it runs alone on one capability; such a reading can carry about a kilobyte of
+-- unrelated heap. Inputs are made inside what is measured and depend on the instance's number, so nothing is shared between
+-- instances or kept from before the first reading.
 module Test.TerrainRuntime.OverlayMemory (spec) where
 
 import Control.Concurrent.STM (atomically, check, readTMVar)
@@ -218,9 +220,9 @@ spec = describe "what a reader's overlay holds" $ do
     held `shouldSatisfy` (<= columnCharge)
     -- the reading holds both the runs and the answer
     held `shouldSatisfy` (>= 8192 * 24 + 1024 * 80)
-    -- the answer alone, its runs let go: 96 bytes a run and no more
-    alone ← retained 1 (\i → read' i >>= \(_, found) → either (fail . show) evaluate found)
-    alone `shouldSatisfy` (<= 1024 * fromIntegral Q.returnedRunBytes + 1024)
+    -- the answer alone, walked: 96 bytes a run and no more, the material names it shares with the source and palette skipped
+    alone ← retBytes <$> retainedBy ["Text"] [] answer
+    alone `shouldSatisfy` (<= 1024 * Q.returnedRunBytes + 1024)
     alone `shouldSatisfy` (>= 1024 * 88)
     -- the fold at its fullest, read as it takes the last gathered run: the runs, the answer so far and the run in hand
     atEnd ← median <$> forM [3 .. 7] (\i → foldingAt 8192 Q.defaultQueryLimits (column i 2) (gather' i))
@@ -412,15 +414,9 @@ spec = describe "what a reader's overlay holds" $ do
     let sampled = [0, 31 .. length tiles - 1]
     map (regionCell snapshot . (tiles !!)) sampled `shouldBe` map (PartReady . (expected !!)) sampled
     changeIntervalCount changes `shouldBe` 8192
-    -- a snapshot of its own for each instance, so no conversion is shared between them
-    let own i = do
-          let shifted = [(column x y, fromIntegral z, fromIntegral z + 1, body (kinds (x + 2 * y + z + i))) | y ← [0 .. 15], x ← [0 .. 15], z ← [0 .. 31 ∷ Int]]
-              part = maybe (error "the region does not pack") id (packTerrain palette region shifted)
-          pure (RegionSnapshot (ArenaId 0) (Revision 1) (Revision 1) 1 source palette (Map.singleton region (RegionCopy (Just part) Nothing (RegionWork 0 0 0 0 0 0))))
-    snapshots ← newIORef =<< traverse own [1 .. 4]
-    inputs ← readIORef snapshots
-    held ← retained 4 (\i → case regionChanges (inputs !! (i - 1)) region of PartReady found → evaluate found; _ → fail "not ready")
-    held `shouldSatisfy` (<= fromIntegral (8192 * replacementRunBytes + 256 * 32 + packedOverlayBytes))
+    -- the converted value walked, the shared palette skipped
+    held ← retBytes <$> retainedBy ["Palette"] [] changes
+    held `shouldSatisfy` (<= 8192 * replacementRunBytes + 256 * 32 + packedOverlayBytes)
 
   it "converts a region's bytes holding no more than the packed arrays while it walks them" $ do
     -- only the part's bytes are alive on both sides of the readings, so their difference is what the conversion holds
@@ -473,7 +469,12 @@ spec = describe "what a reader's overlay holds" $ do
           stToIO (finishChanges builder) >>= either (fail . show) evaluate
     one ← sparse 0
     changeIntervalCount one `shouldBe` 1
-    retained 8 sparse >>= (`shouldSatisfy` (<= fromIntegral (changesBytes one + packedOverlayBytes)))
+    -- its own bytes, walked with the shared palette skipped
+    held ← retBytes <$> retainedBy ["Palette"] [] one
+    held `shouldSatisfy` (<= changesBytes one + packedOverlayBytes)
+    -- a walk reads an array's length, not what a shortened large array keeps, so the live heap shows that: loosely, as the
+    -- 192 KiB a value would keep is far past the slack
+    retained 8 sparse >>= (`shouldSatisfy` (<= fromIntegral (changesBytes one + packedOverlayBytes + 4096)))
 
   it "finishes a builder of 256 columns holding nothing beside its arrays that grows with them" $ do
     assertSequential "an allocation reading"
