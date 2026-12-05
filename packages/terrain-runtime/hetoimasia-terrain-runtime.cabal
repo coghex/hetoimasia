@@ -189,8 +189,10 @@ test-suite terrain-runtime-tests
     main-is: Main.hs
     hs-source-dirs: test
     -- The allocation observations read the runtime's counters, which exist only
-    -- when the program is started with -T.
-    ghc-options: -threaded -rtsopts "-with-rtsopts=-T"
+    -- when the program is started with -T. The 64 MB allocation area is for the
+    -- suite's time budget: with the default one the parallel group and the
+    -- two-capability pass spend a large part of their time collecting.
+    ghc-options: -threaded -rtsopts "-with-rtsopts=-T -A64m"
     other-modules:
         Test.TerrainRuntime.Backed.Compile
         Test.TerrainRuntime.Backed.Discovery
