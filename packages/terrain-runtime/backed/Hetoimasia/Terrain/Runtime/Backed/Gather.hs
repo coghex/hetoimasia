@@ -85,7 +85,7 @@ import Hetoimasia.Terrain.Changes
   ( Changes
   , ChangesBuilder
   , appendChangeRun
-  , finishChanges
+  , finishChangesAtCapacity
   , gatheredChunkRuns
   , gatheredStepBytes
   , newChangesBuilder
@@ -378,7 +378,8 @@ stepGather io closing store g = case gFetch g of
             opened sink >>= \case
               Left why → pure (g, GFailed (unpackable why))
               Right builder →
-                stToIO (finishChanges builder) >>= \case
+                -- no copy: the load's scratch reserves the arrays' capacities, and nothing for a second pair
+                stToIO (finishChangesAtCapacity builder) >>= \case
                   Right changes → pure (g {gSink = Just (Open builder)}, GChanges changes (gKept g))
                   Left why → pure (g, GFailed (unpackable why))
         (column, from, to) : rest →

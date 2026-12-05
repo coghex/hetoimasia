@@ -118,6 +118,7 @@ module Hetoimasia.Terrain.Changes
   , newChangesBuilder
   , appendChangeRun
   , finishChanges
+  , finishChangesAtCapacity
   , packChanges
   , packedOverlayBytes
   ) where
@@ -134,7 +135,7 @@ import Hetoimasia.Terrain.Coordinate
 import Hetoimasia.Terrain.Internal.Cell (ZRange (..))
 import Hetoimasia.Terrain.Internal.Changes
 import Hetoimasia.Terrain.Internal.Column
-import Hetoimasia.Terrain.Internal.Overlay (Builder, PackError (..), appendRun, finishBuilder, newBuilder)
+import Hetoimasia.Terrain.Internal.Overlay (Builder, PackError (..), appendRun, finishBuilder, finishBuilderAtCapacity, newBuilder)
 import Hetoimasia.Terrain.Internal.Shape (CornerMask, cornerMaskValue, shapeIdValue)
 import Hetoimasia.Terrain.Internal.Source (Source, sourceMaterialList)
 import Hetoimasia.Terrain.Palette (Palette)
@@ -534,10 +535,16 @@ newChangesBuilder palette columns airRuns otherRuns = fmap ChangesBuilder <$> ne
 appendChangeRun ∷ ChangesBuilder s → Column → ZRange → ChangeRun → ST s (Either PackError ())
 appendChangeRun (ChangesBuilder builder) column (ZRange lo hi) = appendRun builder column lo hi
 
--- | The changes of the runs added, in the packed form. It ends the builder: a later append or finish is refused
+-- | The changes of the runs added, in the packed form, holding no spare capacity: arrays left partly unused are copied
+-- into exact ones, the two held together until this returns. It ends the builder: a later append or finish is refused
 -- ('PackFinished') and changes nothing.
 finishChanges ∷ ChangesBuilder s → ST s (Either PackError Changes)
 finishChanges (ChangesBuilder builder) = fmap packedChanges <$> finishBuilder builder
+
+-- | 'finishChanges' with no copy, for a caller whose reservation is of the builder's capacities, as a load's is: the
+-- changes may hold everything the builder allocated, and finishing holds nothing more.
+finishChangesAtCapacity ∷ ChangesBuilder s → ST s (Either PackError Changes)
+finishChangesAtCapacity (ChangesBuilder builder) = fmap packedChanges <$> finishBuilderAtCapacity builder
 
 -- | The packed changes of these runs, given as a 'ChangesBuilder' takes them. They answer every question as
 -- 'changesFromRuns' of the same runs does and compare equal to them. The list is read twice: once to size the arrays

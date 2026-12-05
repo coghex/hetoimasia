@@ -468,15 +468,25 @@ spec = describe "what a reader's overlay holds" $ do
     held ← retained 4 (\i → case regionChanges (others !! (i - 1)) region of PartReady found → evaluate found; _ → fail "not ready")
     held `shouldSatisfy` (<= fromIntegral (cost + packedOverlayBytes))
 
+  it "holds, for a large builder left nearly empty, its run and column and no spare capacity" $ do
+    let -- 192 KiB of run capacity, one run written, and only the finished changes kept
+        sparse i = do
+          builder ← stToIO (newChangesBuilder palette 1 0 8192) >>= either (fail . show) pure
+          _ ← stToIO (appendChangeRun builder (column i 7) (either (error . show) id (mkZRange 0 1)) (masked 3)) >>= either (fail . show) pure
+          stToIO (finishChanges builder) >>= either (fail . show) evaluate
+    one ← sparse 0
+    changeIntervalCount one `shouldBe` 1
+    retained 8 sparse >>= (`shouldSatisfy` (<= fromIntegral (changesBytes one + packedOverlayBytes)))
+
   it "finishes a builder of 256 columns holding nothing beside its arrays that grows with them" $ do
     assertSequential "an allocation reading"
     let columns = [column x y | y ← [0 .. 15], x ← [0 .. 15]]
         level = either (error . show) id (mkZRange 0 1)
     builder ← stToIO (newChangesBuilder palette 256 0 256) >>= either (fail . show) pure
     forM_ columns $ \c → stToIO (appendChangeRun builder c level (masked 0)) >>= either (fail . show) pure
-    -- everything finishing allocates is the most it can hold beside the arrays, which the load's 18,432 bytes also cover
+    -- everything the load's finishing allocates is the most it can hold beside the arrays, which its 18,432 bytes also cover
     start ← getAllocationCounter
-    made ← stToIO (finishChanges builder)
+    made ← stToIO (finishChangesAtCapacity builder)
     end ← getAllocationCounter
     (changeIntervalCount <$> made) `shouldBe` Right 256
     start - end `shouldSatisfy` (<= 1024)

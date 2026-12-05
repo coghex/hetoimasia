@@ -15,10 +15,13 @@
 -- A 'Builder' writes the two arrays in place. They are allocated once, at the
 -- capacities it is given (32 bytes a column, 16 an air run and 24 another), air
 -- runs filling the runs array from the front and the others from the back, and
--- 'finishBuilder' closes the gap and shortens both arrays. So building never
--- holds more than the arrays at their capacities. A large array keeps the
--- memory it was allocated with when it is shortened, so a value holds at most
--- its builder's capacities: a caller that knows its runs gives exact ones.
+-- finishing closes the gap. A large array keeps the memory it was allocated
+-- with when it is shortened, so 'finishBuilder' copies an array left partly
+-- unused into one of exactly its words: its value holds its runs and columns
+-- and no spare capacity, and the copy and the array are both held until it
+-- returns. 'finishBuilderAtCapacity' only shortens: it never holds more than
+-- the arrays at their capacities, and its value holds up to those, for a caller
+-- whose reservation is of the capacities.
 --
 -- State, ownership and lifetime: an 'Overlay' is an immutable value. A
 -- 'Builder' is its creator's alone, on one thread. Finishing it, successfully
@@ -47,6 +50,7 @@ module Hetoimasia.Terrain.Internal.Overlay
   , newBuilder
   , appendRun
   , finishBuilder
+  , finishBuilderAtCapacity
   ) where
 
 import Control.Monad (when)
@@ -58,6 +62,7 @@ import GHC.Exts
   , indexIntArray#
   , newByteArray#
   , readIntArray#
+  , copyMutableByteArray#
   , shrinkMutableByteArray#
   , unsafeFreezeByteArray#
   , writeIntArray#
@@ -349,9 +354,18 @@ appendRun (Builder palette columnCap wordCap directory body counters) (Column (A
                   pure (Right ())
 
 -- | The overlay of the runs added: the directory is sorted by column, the other runs are moved down to follow the air
--- runs, and both arrays give back their unused tails. A column given twice, apart, is refused.
+-- runs, and each array that is not full is copied into one of exactly its words. A column given twice, apart, is
+-- refused.
 finishBuilder ∷ Builder s → ST s (Either PackError Overlay)
-finishBuilder (Builder palette _ wordCap directory body counters) = do
+finishBuilder = finishWith exactWords
+
+-- | 'finishBuilder' with no copy: each array gives back its unused tail where it is, which a large one does not free.
+finishBuilderAtCapacity ∷ Builder s → ST s (Either PackError Overlay)
+finishBuilderAtCapacity = finishWith (\array _ count → freezeWords array count)
+
+-- | Finish a builder, freezing each array as told, from the array, the words it was allocated for and the words in use.
+finishWith ∷ (MutableByteArray s → Int → Int → ST s ByteArray) → Builder s → ST s (Either PackError Overlay)
+finishWith freeze (Builder palette columnCap wordCap directory body counters) = do
   finished ← readWord counters finishedAt
   if finished /= 0
     then pure (Left PackFinished)
@@ -369,7 +383,7 @@ finishBuilder (Builder palette _ wordCap directory body counters) = do
           let from = wordCap - 3 * others
               to = 2 * air
           mapM_ (\k → readWord body (from + k) >>= writeWord body (to + k)) [0 .. 3 * others - 1]
-          Right <$> (Overlay palette columns air others exact <$> freezeWords directory (4 * columns) <*> freezeWords body (2 * air + 3 * others))
+          Right <$> (Overlay palette columns air others exact <$> freeze directory (4 * columnCap) (4 * columns) <*> freeze body wordCap (2 * air + 3 * others))
 
 -- | Insertion sort of the directory's entries by column: the entries are few for a read and already ascending for a load
 -- given its columns in order. True when two entries name one column. The words are moved where they are and what the
@@ -416,6 +430,20 @@ readWord (MutableByteArray array) (I# i) = ST $ \s → case readIntArray# array 
 
 writeWord ∷ MutableByteArray s → Int → Int → ST s ()
 writeWord (MutableByteArray array) (I# i) (I# v) = ST $ \s → case writeIntArray# array i v s of s' → (# s', () #)
+
+-- | The first @count@ words in an array of exactly that many: the array itself when it was allocated for no more,
+-- and otherwise a copy.
+exactWords ∷ MutableByteArray s → Int → Int → ST s ByteArray
+exactWords array capacity count
+  | count == capacity = freezeWords array count
+  | otherwise = do
+      exact ← newWords count
+      copyWords array exact count
+      freezeWords exact count
+
+copyWords ∷ MutableByteArray s → MutableByteArray s → Int → ST s ()
+copyWords (MutableByteArray from) (MutableByteArray to) count = case count * 8 of
+  I# bytes → ST $ \s → case copyMutableByteArray# from 0# to 0# bytes s of s' → (# s', () #)
 
 -- | Keep the first @count@ words and freeze the array.
 freezeWords ∷ MutableByteArray s → Int → ST s ByteArray
