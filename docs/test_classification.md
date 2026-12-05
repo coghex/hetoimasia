@@ -136,7 +136,7 @@ are named in one place, `Test.TerrainRuntime.Parallel`, with the reason each qua
 depends on scheduling may join them. The suite asserts the isolation itself (`Test.TerrainRuntime.Isolation`): every parallel
 example, its setup and its cleanup on every exit is counted, and every sequential example, and every lazily built
 measurement, fails if a parallel example is running or more than one capability is active. It stays one executable with one
-"Finished in" line and the unchanged catalog command; `Main` sets the runner's job count to the processor count up to eight
+"Finished in" line and the unchanged catalog command; `Main` sets the runner's job count to the processor count up to 16
 (`--jobs N` replaces it) and the capability count to the job count for the group, and the guard returns the runtime to one
 capability before each sequential example; the run prints the counts it used. Seeds stay fixed and results deterministic;
 every printed line starts a line and ends whole: the parallel examples and the runner's formatter share one lock
