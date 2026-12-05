@@ -2012,7 +2012,8 @@ replay property** that runs the same sequences through a provider exposing only 
 most recently loaded records, suspends and resumes on every missing record, evicts and reloads,
 rebuilds the retained value from its records after every applied candidate and compares the
 logical result (runs, removals, remaining work, knowledge) with the uninterrupted run. A
-client compiled outside the package shows the discovery state unforgeable.
+client compiled outside the package shows the discovery state unforgeable through
+`Hetoimasia.Terrain.Discovery`.
 
 The replacement examples (`Test.Terrain.DiscoveryReplacement`) judge the model against an oracle that
 applies the same edits to the tagged overlay of `Changes`, floods an explicit finite window of cells joined

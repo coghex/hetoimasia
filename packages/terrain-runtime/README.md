@@ -1103,7 +1103,9 @@ reclamation, as an edit does. A batch larger than an edit folds what is held its
 step from the committed roots and the build's own records alone: the caller keeps nothing between steps, and a build whose builder was dropped goes on
 from its last committed step. Each step is an ordinary transaction under the ordinary limits. The last one switches the committed root to the complete
 candidate, and writes no page. A complete closure's runs are stored in two passes: the runs its output replaces are deleted, then the output is written, so
-the pages of every step decode. Readers see the committed version until then and their pinned one after.
+the pages of every step decode. Readers see the committed version until then and their pinned one after. The build's records
+are decoded through `Hetoimasia.Terrain.Discovery.Stored` and served as a `WorkProvider`, under the trust rule of the terrain
+contract's "Missing data and replay".
 
 | State (`rPrivate`) | Meaning | Ends |
 | --- | --- | --- |
