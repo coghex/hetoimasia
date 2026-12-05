@@ -104,7 +104,7 @@ import Hetoimasia.Terrain.Residency (ArenaId (..), RequestId, Revision (..))
 import Hetoimasia.Terrain.Runtime.Backed.Backend
 import Hetoimasia.Terrain.Runtime.Backed.Fault
 import Hetoimasia.Terrain.Runtime.Backed.Gather
-import Hetoimasia.Terrain.Runtime.Backed.Surface (changesOfGathered)
+import Hetoimasia.Terrain.Runtime.Backed.Surface (changesOfGathered, editableChangesOfGathered)
 import Hetoimasia.Terrain.Runtime.Backed.Query
 import Hetoimasia.Terrain.Runtime.Backed.Probe
 import Hetoimasia.Terrain.Runtime.Backed.RegionCopy (RegionCopy)
@@ -290,9 +290,11 @@ putStore aid store st =
     , stateClosing = Map.adjust (\c → c {closingStore = store}) aid (stateClosing st)
     }
 
--- | The runs a gather read as the pure terrain model's changes ('changesOfGathered').
-changesOfRuns ∷ Config → PackedRuns → Either Text Changes
-changesOfRuns _ = changesOfGathered
+-- | The runs a gather read as the pure terrain model's changes: packed for an answer ('changesOfGathered'), and in the
+-- map form for an edit ('editableChangesOfGathered'), whose reads may name a column twice and whose preparation
+-- rewrites them.
+changesOfRuns ∷ Config → Bool → PackedRuns → Either Text Changes
+changesOfRuns _ edit = if edit then editableChangesOfGathered else changesOfGathered
 
 -- ---------------------------------------------------------------------------
 -- Pause

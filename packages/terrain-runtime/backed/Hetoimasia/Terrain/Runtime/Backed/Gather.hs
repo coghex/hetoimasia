@@ -30,6 +30,9 @@ module Hetoimasia.Terrain.Runtime.Backed.Gather
   , PackedRuns (..)
   , packedRunList
   , packedRunCount
+  , packedRunColumns
+  , packedRunPalette
+  , packedRunKinds
   , packedRunsOf
   , keepRuns
   , chunkRuns
@@ -61,6 +64,7 @@ module Hetoimasia.Terrain.Runtime.Backed.Gather
   ) where
 
 import Control.Concurrent.STM (STM, atomically)
+import Control.Monad.ST (RealWorld, stToIO)
 import Data.Int (Int64)
 import Data.Maybe (fromMaybe, isNothing)
 import Data.Map.Strict (Map)
@@ -74,7 +78,16 @@ import qualified Data.ByteString.Short as SBS
 import Data.Word (Word64)
 import qualified Data.Text as Text
 import Hetoimasia.Terrain.Cell (Cell (..), Column, mkZRange)
-import Hetoimasia.Terrain.Changes (Changes, addChangeRuns, emptyChanges, gatheredChunkRuns, gatheredStepBytes)
+import Hetoimasia.Terrain.Changes
+  ( Changes
+  , ChangesBuilder
+  , appendChangeRun
+  , finishChanges
+  , gatheredChunkRuns
+  , gatheredStepBytes
+  , newChangesBuilder
+  , replacementRunsMeetingLevels
+  )
 import Hetoimasia.Terrain.Discovery (RecordKey (..), RunBody (..), RunValue (..), bodyRetained, recordRun)
 import Hetoimasia.Terrain.Palette (Palette, mkPackedBits, packCell, packedBits, unpackCell)
 import Hetoimasia.Terrain.Shape (cornerMaskValue, mkCornerMask)
@@ -153,8 +166,8 @@ data Gather = Gather
   -- ^ Runs found, by column in the order the columns were read, the column in progress first, each run as the 24 bytes a kept run is charged ('packGathered'): its two
   -- ends and one payload word. A column holds the chunks of its batches, newest first, each at most one read's records, so a batch is appended without copying
   -- what the column already holds.
-  , gChanges ∷ !(Maybe Changes)
-  -- ^ 'Just' the overlay of the runs read so far, for a gather that keeps no runs but their overlay (a load: 'startGatherChanges'); 'Nothing' for one that keeps them
+  , gSink ∷ !(Maybe Sink)
+  -- ^ 'Just' the overlay being written, for a gather that keeps no runs but their overlay (a load: 'startGatherChanges'); 'Nothing' for one that keeps them
   -- packed ('gRuns'). Both are fed by the same stream of batches, and only one of them retains it.
   , gCap ∷ !Int
   -- ^ The most runs the gather may keep: what the ranges it reads can hold ('maxBound' for a load).
@@ -175,6 +188,14 @@ data Gather = Gather
   -- ^ Whether each range also keeps the run at or below its lower end when that run ends before it: the nearest run
   -- below the range, which a surface read steps down to. 'startGatherFloored'.
   }
+
+-- | The packed overlay a load's gather writes as it reads. Its arrays are allocated once, at its first step, for the
+-- most columns and runs its ranges can hold, and no step grows or copies them.
+data Sink
+  = -- | Not allocated yet: the columns and the runs it will hold at the most.
+    Unopened !Int !Int
+  | -- | The owner's alone, on its one thread: a step writes it in place.
+    Open !(ChangesBuilder RealWorld)
 
 -- | The window the gather holds, in pages (for the bound's example and the evidence).
 gatherWindowPages ∷ Gather → Int
@@ -208,7 +229,7 @@ data GProgress
     GBlocked !(STM ())
   | -- | Every run of every column, ascending by column and level. The pin is still held: 'endGather'.
     GDone !PackedRuns
-  | -- | A gather that built the overlay of its runs as it read ('startGatherChanges'), and how many runs it read. The pin is still held: 'endGather'.
+  | -- | A gather that built the packed overlay of its runs as it read ('startGatherChanges'), and how many runs it read. The pin is still held: 'endGather'.
     GChanges !Changes !Int
   | -- | The read ended with the decision for its cause. The pin is still held: 'endGather'.
     GFailed !Handling
@@ -246,10 +267,14 @@ startGatherCapped = startGatherWhere False
 startGatherFloored ∷ Int → Int → Store → [(Column, Int64, Int64)] → Either GatherRefusal (Store, Gather)
 startGatherFloored = startGatherWhere True
 
--- | A gather for a load: it keeps no runs, only the overlay they make, built as each batch is read, so it holds what the load's scratch is reserved for (the
--- tagged-run figures of the overlay) and nothing else. It pins the reader's credit less the step in flight ('loadPinLimit') and has no cap.
+-- | A gather for a load: it keeps no runs, only the packed overlay they make, written as each batch is read, so it holds what the load's scratch is reserved
+-- for (24 bytes a run and 48 a column its ranges can hold, allocated at the first step) and nothing else. Each column is given once. It pins the reader's
+-- credit less the step in flight ('loadPinLimit') and has no cap.
 startGatherChanges ∷ Store → [(Column, Int64, Int64)] → Either GatherRefusal (Store, Gather)
-startGatherChanges store columns = (\(s, g) → (s, g {gChanges = Just emptyChanges})) <$> startGatherWhere False loadPinLimit maxBound store columns
+startGatherChanges store columns = (\(s, g) → (s, g {gSink = Just sink, gLimit = chunkRuns})) <$> startGatherWhere False loadPinLimit maxBound store columns
+  where
+    -- a column's ranges hold at most a run for each of their levels
+    sink = Unopened (length columns) (sum [replacementRunsMeetingLevels (fromIntegral (hi - lo)) | (_, lo, hi) ← columns])
 
 startGatherWhere ∷ Bool → Int → Int → Store → [(Column, Int64, Int64)] → Either GatherRefusal (Store, Gather)
 startGatherWhere floored pin cap store columns = case acquireReader store of
@@ -298,7 +323,6 @@ data Stepped = Stepped
   -- ^ Runs to keep that are not packed yet, newest first, at most 'chunkRuns'.
   , stGroupSize ∷ !Int
   , stRuns ∷ ![(Column, [ShortByteString])]
-  , stChanges ∷ !(Maybe Changes)
   , stKept ∷ !Int
   -- ^ Runs this step kept.
   , stRanged ∷ !Bool
@@ -310,6 +334,11 @@ data Stepped = Stepped
 
 -- | Where a step's read is against its column: before its records, among them, or past them.
 data Phase = Before | Within | After
+
+-- | The records a ranged read of this gather asks for at the most: a load's step keeps its runs unpacked until the
+-- step ends, so it reads no more than one group holds.
+stepRecords ∷ Gather → Int
+stepRecords g = maybe maxRangeRecords (const chunkRuns) (gSink g)
 
 -- | Take ONE step: take a finished read's outcome, or make one ranged read of the store (which may ask for
 -- one page). The owner calls it masked. A step is bounded by one ranged read: at most 'maxRangeRecords'
@@ -332,7 +361,13 @@ stepGather io closing store g = case gFetch g of
   Nothing
     | gDraining g → pure (g, GDrained)
     | otherwise → case gColumns g of
-        [] → pure (g, maybe (GDone (PackedRuns (windowPalette (gWindow g)) (gRuns g))) (\changes → GChanges changes (gKept g)) (gChanges g))
+        [] → case gSink g of
+          Nothing → pure (g, GDone (PackedRuns palette (gRuns g)))
+          Just sink → do
+            builder ← opened sink
+            stToIO (finishChanges builder) >>= \case
+              Right changes → pure (g {gSink = Just (Open builder)}, GChanges changes (gKept g))
+              Left why → pure (g, GFailed (unpackable why))
         (column, from, to) : rest →
           -- A COLUMN IS READ ONLY OVER THE LEVELS ITS REQUEST NEEDS: from the run at or below the range's
           -- floor (a run that began below it may reach into it), up to the first run that starts at or past
@@ -340,22 +375,30 @@ stepGather io closing store g = case gFetch g of
           let start = maybe (RangeFloor (KeyRun column from)) id (gStart g)
            in case readerRangeFold store (gToken g) (gWindow g) TreeRuns start (gLimit g) (absorb column from to) (steppedFrom g) of
                 Read stepped →
-                  let done = flush column stepped
+                  let done = if isNothing (gSink g) then flush column stepped else stepped
                       -- the column ends at the first record of another column after it, at a run past its range,
                       -- or when the tree ends
                       ended = stEnded done || stSeen done < gLimit g
-                      g' = g {gRuns = stRuns done, gChanges = stChanges done, gKept = gKept g + stKept done, gStrikes = 0, gPeak = max (gPeak g) (windowSize (gWindow g))}
-                   in pure $
-                        -- WHAT IS KEPT NEVER PASSES THE CAP, at any step: the cap is what the ranges can hold
-                        -- (disjoint runs, at least a level each), so passing it is a defect
-                        if stUnpacked done
-                          then (g, GFailed (HandleDefect "a run named a cell the arena's palette cannot pack"))
-                        else if gKept g' > gCap g
-                          then (g, GFailed (HandleDefect (Text.pack ("a read kept " <> show (gKept g') <> " runs, more than the " <> show (gCap g) <> " its ranges can hold"))))
-                          else
-                            if ended
-                              then (g' {gColumns = rest, gStart = Nothing, gLimit = maxRangeRecords}, GMore)
-                              else (g' {gStart = RangeAfter <$> stLast done}, GMore)
+                      g' = g {gRuns = stRuns done, gKept = gKept g + stKept done, gStrikes = 0, gPeak = max (gPeak g) (windowSize (gWindow g))}
+                      advanced sunk
+                        | ended = (sunk {gColumns = rest, gStart = Nothing, gLimit = stepRecords sunk}, GMore)
+                        | otherwise = (sunk {gStart = RangeAfter <$> stLast done}, GMore)
+                   in -- WHAT IS KEPT NEVER PASSES THE CAP, at any step: the cap is what the ranges can hold
+                      -- (disjoint runs, at least a level each), so passing it is a defect
+                      if stUnpacked done
+                        then pure (g, GFailed (HandleDefect "a run named a cell the arena's palette cannot pack"))
+                        else
+                          if gKept g' > gCap g
+                            then pure (g, GFailed (HandleDefect (Text.pack ("a read kept " <> show (gKept g') <> " runs, more than the " <> show (gCap g) <> " its ranges can hold"))))
+                            else case gSink g of
+                              Nothing → pure (advanced g')
+                              -- a load writes the step's runs into its overlay, and keeps none of them
+                              Just sink → do
+                                builder ← opened sink
+                                written ← sinkRuns builder column (reverse (stGroup done))
+                                pure $ case written of
+                                  Right () → advanced g' {gSink = Just (Open builder)}
+                                  Left why → (g, GFailed (unpackable why))
                 ReadNeeds page
                   | Just cause ← Map.lookup page (gRefused g) → pure (g, GFailed (HandlePausedFor cause))
                   | windowSize (gWindow g) >= gPin g →
@@ -377,7 +420,18 @@ stepGather io closing store g = case gFetch g of
                 ReadWrongWindow why → pure (g, GFailed (HandleDefect (Text.pack ("a reader's window was refused: " <> show why))))
   where
     palette = windowPalette (gWindow g)
-    steppedFrom x = Stepped 0 Before False [] 0 (gRuns x) (gChanges x) 0 False False Nothing
+    steppedFrom x = Stepped 0 Before False [] 0 (gRuns x) 0 False False Nothing
+    opened = \case
+      Open builder → pure builder
+      Unopened columns runs → stToIO (newChangesBuilder palette columns 0 runs)
+    -- a run that only names a void changes no cell
+    sinkRuns _ _ [] = pure (Right ())
+    sinkRuns builder column ((lo, hi, body) : more) = case bodyRetained body of
+      Nothing → sinkRuns builder column more
+      Just run →
+        stToIO (appendChangeRun builder column (either (error . show) id (mkZRange (toInteger lo) (toInteger hi))) run)
+          >>= either (pure . Left) (const (sinkRuns builder column more))
+    unpackable why = HandleDefect (Text.pack ("a load's runs could not be packed: " <> show why))
     -- one record of a step's read, folded: nothing of it is held once it has passed, but its levels and body while its group of at most 'chunkRuns' fills.
     -- The floor may land on an earlier column's last run: it is passed over. ONLY keys below the column are (the tree orders keys by their bytes, the
     -- column's first): the first key of a later column ends the column, read or not
@@ -397,20 +451,16 @@ stepGather io closing store g = case gFetch g of
     emit column st !lo !hi !body =
       let !item = (lo, hi, body)
           grown = st {stGroup = item : stGroup st, stGroupSize = stGroupSize st + 1, stKept = stKept st + 1}
-       in if stGroupSize grown >= chunkRuns then flush column grown else grown
-    -- the group goes to the sink the gather has: packed chunks, or the overlay a load builds (a run that only names a void changes no cell), evaluated here
+       in if stGroupSize grown >= chunkRuns && isNothing (gSink g) then flush column grown else grown
+    -- the group is packed into chunks, evaluated here; a load's group is instead written to its overlay when the step ends
     flush column st
       | stGroupSize st == 0 = st
       | otherwise =
           let runs = [(column, lo, hi, body) | (lo, hi, body) ← reverse (stGroup st)]
               emptied = st {stGroup = [], stGroupSize = 0}
-           in case stChanges st of
-                Nothing → case keepRuns palette runs (stRuns st) of
-                  Just kept → emptied {stRuns = kept}
-                  Nothing → emptied {stUnpacked = True}
-                Just changes →
-                  let !updated = addChangeRuns changes [(col, range, run) | (col, lo, hi, body) ← runs, Just run ← [bodyRetained body], let range = either (error . show) id (mkZRange (toInteger lo) (toInteger hi))]
-                   in emptied {stChanges = Just updated}
+           in case keepRuns palette runs (stRuns st) of
+                Just kept → emptied {stRuns = kept}
+                Nothing → emptied {stUnpacked = True}
     restart x = either (const x) (\w → x {gWindow = w}) (readerWindow store (gToken x))
     -- a column's place in the runs tree's key order: the leading bytes of its keys
     columnKey col = BS.take 16 (encodeKey (KeyRun col 0))
@@ -506,6 +556,34 @@ packedRunList (PackedRuns palette kept) = concatMap column (reverse kept)
 -- | How many runs there are, from the sizes of the chunks.
 packedRunCount ∷ PackedRuns → Int
 packedRunCount (PackedRuns _ kept) = sum [SBS.length chunk `div` 24 | (_, chunks) ← kept, chunk ← chunks]
+
+-- | How many columns the runs are of (each read of a column that kept a run, once).
+packedRunColumns ∷ PackedRuns → Int
+packedRunColumns (PackedRuns _ kept) = length kept
+
+-- | The palette the runs' exact cells are packed in.
+packedRunPalette ∷ PackedRuns → Palette
+packedRunPalette (PackedRuns palette _) = palette
+
+-- | How many air runs, and how many holding a mask or an exact cell, these runs make once each column's touching runs of
+-- one value are joined: read from each kept run's ends and payload word, without decoding it. A run that only names a
+-- void is neither.
+packedRunKinds ∷ PackedRuns → (Int, Int)
+packedRunKinds (PackedRuns _ kept) = foldl' column (0, 0) kept
+  where
+    column counts (_, chunks) = case foldl' chunk (counts, Nothing) (reverse chunks) of (after, _) → after
+    chunk state bytes = foldl' (record bytes) state [0, 24 .. SBS.length bytes - 24]
+    -- @before@ is the last run of the column counted or joined: its end and its payload word
+    record bytes (counts@(!air, !others), before) off
+      | kind == 3 = (counts, before)
+      | before == Just (wordAt off, payload) = (counts, next)
+      | kind == 0 = ((air + 1, others), next)
+      | otherwise = ((air, others + 1), next)
+      where
+        wordAt at = foldl' (\acc i → (acc `shiftL` 8) .|. fromIntegral (SBS.index bytes (at + i))) (0 ∷ Word64) [0 .. 7]
+        payload = wordAt (off + 16)
+        kind = payload `shiftR` 56
+        !next = let !end = wordAt (off + 8) in Just (end, payload)
 
 -- | A value of runs from a list of them, for a caller with no gather (a test, a fixture): 'Nothing' for a run that has no packed form.
 packedRunsOf ∷ Palette → [GatherRun] → Maybe PackedRuns

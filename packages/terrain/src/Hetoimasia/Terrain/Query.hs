@@ -100,13 +100,19 @@ columnRuns ∷ QueryLimits → Source → Changes → Column → ZRange → Eith
 columnRuns limits source changes column range@(ZRange lo hi)
   | zRangeLevels range > toInteger (limitRangeLevels limits) =
       Left (RangeTooLarge (zRangeLevels range) (limitRangeLevels limits))
-  | not (null (drop bound runs)) = Left (TooManyRuns bound)
-  | otherwise = Right [Run (ZRange a b) c | (a, b, c) ← runs]
+  | exceedsRuns bound view lo hi = Left (TooManyRuns bound)
+  | otherwise = Right [Run (ZRange a b) c | (a, b, c) ← runsIn view lo hi]
   where
-    -- Never @bound + 1@: a limit of 'maxBound' must not wrap. Dropping @bound@
-    -- runs pulls at most one more than the limit before it stops.
     bound = max 0 (limitReturnedRuns limits)
-    runs = runsIn (columnView source changes column) lo hi
+    view = columnView source changes column
+
+-- | Whether the range holds more than @bound@ runs, keeping none of them: a refusal holds no part of an answer
+-- beside the overlay it was computed from. Never inlined, so its runs are not shared with the answer's.
+exceedsRuns ∷ Int → ColumnView → Int64 → Int64 → Bool
+-- Never @bound + 1@: a limit of 'maxBound' must not wrap. Dropping @bound@ runs pulls at most one more than the limit
+-- before it stops.
+exceedsRuns bound view lo hi = not (null (drop bound (runsIn view lo hi)))
+{-# NOINLINE exceedsRuns #-}
 
 -- | 'highestOccupied' of a column whose retained runs are given as a list instead of an overlay: checked ranges ('mkZRange'), ascending and disjoint (as a store holds them), each
 -- consumed once, holding the answer so far and nothing of the runs, so a reader that keeps its runs packed builds no map to ask this. Levels at or above

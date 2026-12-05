@@ -1,19 +1,35 @@
 -- | The retained-replacement overlay behind "Hetoimasia.Terrain.Changes".
 --
--- Private to the package: the constructor is reachable only from inside, so a
+-- Private to the package: the constructors are reachable only from inside, so a
 -- value is always canonical. Per column the overlay is a sorted set of
--- disjoint half-open runs keyed by lower level, each holding a 'ChangeRun'
--- value: a source-relative tag or an exact final cell. No two adjacent runs
--- hold equal values, and a column with no run has no entry. A level whose
--- final cell equals its source cell has no run ('retainFinal').
+-- disjoint half-open runs, each holding a 'ChangeRun' value: a source-relative
+-- tag or an exact final cell. No two adjacent runs hold equal values, and a
+-- column with no run has no entry. A level whose final cell equals its source
+-- cell has no run ('retainFinal').
+--
+-- A value has one of two forms that answer alike and compare equal. The
+-- /map/ form is what an edit rewrites. The /packed/ form
+-- ("Hetoimasia.Terrain.Internal.Overlay") is what a reader holds: it costs a
+-- fixed number of bytes a run and a column. Rewriting a packed value makes a
+-- map form.
 --
 -- State, ownership and lifetime: none. Pure, immutable values.
 module Hetoimasia.Terrain.Internal.Changes
-  ( Changes (..)
+  ( Changes
   , Replacement (..)
   , ChangeRun (..)
   , Rewrite (..)
   , emptyChanges
+  , packedChanges
+  , changeColumns
+  , changeRuns
+  , changePayloadRuns
+  , changeExactRuns
+  , columnCount
+  , columnKeys
+  , Replaced
+  , replacedIn
+  , replacedSpan
   , replacementRunMap
   , assignRange
   , meetReplacement
@@ -27,25 +43,9 @@ import Data.Int (Int64)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Hetoimasia.Terrain.Internal.Cell (Cell (..), Column, cellOccupant)
-import Hetoimasia.Terrain.Internal.Interval (IntervalMap)
-import Hetoimasia.Terrain.Internal.Shape (CornerMask, cornerMaskValue, mkCornerMask)
-
--- | What a source-relative run does to the levels it covers: makes them air, or
--- limits each solid level to a corner mask. A mask is never zero, since zero is
--- air, and a tag never creates material: a level whose source cell is air stays
--- air under it.
-data Replacement
-  = ReplaceAir
-  | ReplaceMask !CornerMask
-  deriving stock (Eq, Show)
-
--- | What one retained run holds: a source-relative tag, or the exact final cell
--- of every level it covers whatever the source holds there. An exact cell is a
--- solid with a nonzero corner mask when it is a corner solid, never air.
-data ChangeRun
-  = Tagged !Replacement
-  | Exact !Cell
-  deriving stock (Eq, Show)
+import Hetoimasia.Terrain.Internal.Interval (IntervalMap, Span, spanAt)
+import Hetoimasia.Terrain.Internal.Overlay
+import Hetoimasia.Terrain.Internal.Shape (cornerMaskValue, mkCornerMask)
 
 -- | A rewrite of one level range's retained value.
 data Rewrite
@@ -56,20 +56,89 @@ data Rewrite
   | -- | The level now holds no run and reads the source.
     Clear
 
--- | Canonical retained runs per column, with the running totals of all runs,
--- of the runs that carry a payload word (a mask or an exact cell) and of the
--- exact ones among those.
-data Changes = Changes
-  { changeColumns ∷ !(Map Column (IntervalMap ChangeRun))
-  , changeRuns ∷ !Int
-  , changePayloadRuns ∷ !Int
-  , changeExactRuns ∷ !Int
+-- | The map form: canonical retained runs per column, with the running totals
+-- of all runs, of the runs that carry a payload word (a mask or an exact cell)
+-- and of the exact ones among those.
+data MapChanges = Changes
+  { mapColumns ∷ !(Map Column (IntervalMap ChangeRun))
+  , mapRuns ∷ !Int
+  , mapPayloadRuns ∷ !Int
+  , mapExactRuns ∷ !Int
   }
   deriving stock (Eq, Show)
 
+-- | An overlay, in either form.
+data Changes
+  = Mapped !MapChanges
+  | Packed !Overlay
+
+instance Eq Changes where
+  a == b = mapped a == mapped b
+
+instance Show Changes where
+  showsPrec precedence = showsPrec precedence . mapped
+
 -- | The fresh-session value: nothing replaced.
 emptyChanges ∷ Changes
-emptyChanges = Changes Map.empty 0 0 0
+emptyChanges = Mapped (Changes Map.empty 0 0 0)
+
+-- | A packed overlay as changes.
+packedChanges ∷ Overlay → Changes
+packedChanges = Packed
+
+-- | The map form of a value: itself, or one built from a packed overlay.
+mapped ∷ Changes → MapChanges
+mapped (Mapped form) = form
+mapped (Packed overlay) =
+  Changes
+    (Map.fromDistinctAscList [(column, columnMap overlay i) | (i, column) ← zip [0 ..] (overlayColumns overlay)])
+    (overlayRunCount overlay)
+    (overlayPayloadCount overlay)
+    (overlayExactCount overlay)
+
+columnMap ∷ Overlay → Int → IntervalMap ChangeRun
+columnMap overlay i = Map.fromDistinctAscList [(lo, (hi, run)) | (lo, hi, run) ← overlayColumnRuns overlay i]
+
+-- | Every column's runs as maps. A packed value builds them: an edit's and a client's question, never a reader's.
+changeColumns ∷ Changes → Map Column (IntervalMap ChangeRun)
+changeColumns = mapColumns . mapped
+
+changeRuns, changePayloadRuns, changeExactRuns, columnCount ∷ Changes → Int
+changeRuns = \case
+  Mapped form → mapRuns form
+  Packed overlay → overlayRunCount overlay
+changePayloadRuns = \case
+  Mapped form → mapPayloadRuns form
+  Packed overlay → overlayPayloadCount overlay
+changeExactRuns = \case
+  Mapped form → mapExactRuns form
+  Packed overlay → overlayExactCount overlay
+columnCount = \case
+  Mapped form → Map.size (mapColumns form)
+  Packed overlay → overlayColumnCount overlay
+
+-- | The columns that hold a run, ascending.
+columnKeys ∷ Changes → [Column]
+columnKeys = \case
+  Mapped form → Map.keys (mapColumns form)
+  Packed overlay → overlayColumns overlay
+
+-- | One column's runs as stepping searches them: in place in either form, so
+-- building a view of a column copies nothing.
+data Replaced
+  = ReplacedMap !(IntervalMap ChangeRun)
+  | ReplacedPacked !Overlay !Int
+
+replacedIn ∷ Changes → Column → Replaced
+replacedIn changes column = case changes of
+  Mapped form → ReplacedMap (Map.findWithDefault Map.empty column (mapColumns form))
+  Packed overlay → maybe (ReplacedMap Map.empty) (ReplacedPacked overlay) (overlayFind overlay column)
+
+-- | The run or gap around a level.
+replacedSpan ∷ Replaced → Int64 → Span ChangeRun
+replacedSpan = \case
+  ReplacedMap runs → spanAt runs
+  ReplacedPacked overlay i → overlaySpan overlay i
 
 -- | Whether a run carries a payload word: every run but an air tag.
 isPayloadRun ∷ ChangeRun → Bool
@@ -94,10 +163,11 @@ retainFinal source final
         | Just (own, _) ← cellOccupant source, own == material → Set (Tagged (ReplaceMask mask))
       _ → Set (Exact final)
 
--- | A column's runs, as stored: stepping searches this map in place, so
--- building a view of a column copies nothing.
+-- | A column's runs as a map. A packed value builds it from that column alone.
 replacementRunMap ∷ Changes → Column → IntervalMap ChangeRun
-replacementRunMap changes column = Map.findWithDefault Map.empty column (changeColumns changes)
+replacementRunMap changes column = case replacedIn changes column of
+  ReplacedMap runs → runs
+  ReplacedPacked overlay i → columnMap overlay i
 
 -- | The replacement both tags keep: the corners that both leave set. Air is
 -- mask zero, so it wins over any mask. Symmetric, associative and idempotent.
@@ -115,13 +185,15 @@ meetReplacement (ReplaceMask a) (ReplaceMask b) =
 -- neighbours coalesce, so no unaffected level changes. The work is logarithmic plus the runs and gaps the range meets: the
 -- result is built from the affected pieces once, never by reinserting them.
 assignRange ∷ Column → Int64 → Int64 → (Maybe ChangeRun → Rewrite) → Changes → Changes
-assignRange column lo hi f (Changes columns total payloads exacts) =
-  Changes
-    (if Map.null updated then Map.delete column columns else Map.insert column updated columns)
-    (total - Map.size existing + Map.size updated)
-    (payloads - countRuns isPayloadRun existing + countRuns isPayloadRun updated)
-    (exacts - countRuns isExactRun existing + countRuns isExactRun updated)
+assignRange column lo hi f changes =
+  Mapped $
+    Changes
+      (if Map.null updated then Map.delete column columns else Map.insert column updated columns)
+      (total - Map.size existing + Map.size updated)
+      (payloads - countRuns isPayloadRun existing + countRuns isPayloadRun updated)
+      (exacts - countRuns isExactRun existing + countRuns isExactRun updated)
   where
+    Changes columns total payloads exacts = mapped changes
     existing = Map.findWithDefault Map.empty column columns
     updated = Map.union (Map.union (Map.deleteMax keptBelow) rebuilt) (Map.deleteMin keptAbove)
 

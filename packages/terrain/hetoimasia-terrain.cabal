@@ -77,6 +77,7 @@ library
         Hetoimasia.Terrain.Internal.Discovery.Volume
         Hetoimasia.Terrain.Internal.Discovery.Work
         Hetoimasia.Terrain.Internal.Interval
+        Hetoimasia.Terrain.Internal.Overlay
         Hetoimasia.Terrain.Internal.Packed
         Hetoimasia.Terrain.Internal.Polygon
         Hetoimasia.Terrain.Internal.Polytope
@@ -122,6 +123,7 @@ test-suite terrain-tests
         Test.Terrain.Narrowing
         Test.Terrain.Opacity
         Test.Terrain.Opening
+        Test.Terrain.Packed
         Test.Terrain.Query
         Test.Terrain.Reference
         Test.Terrain.Replacement

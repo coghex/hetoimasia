@@ -6,7 +6,7 @@
 -- version for each, and a build is driven directly over each version's store, as a reader pins it. A copy's runs, read back with the
 -- arena's palette, and its knowledge are compared with the overlay and with 'queryCell' of the reference, tile by tile over a window
 -- that holds the boundaries between regions on each axis.
-module Test.TerrainRuntime.ExactRegional (spec) where
+module Test.TerrainRuntime.ExactRegional (spec, commitRecords) where
 
 import Control.Concurrent.STM (atomically)
 import Control.Monad (foldM, forM, forM_)

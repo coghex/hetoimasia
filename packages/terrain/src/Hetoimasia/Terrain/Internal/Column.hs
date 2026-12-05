@@ -34,7 +34,7 @@ import Hetoimasia.Terrain.Internal.Source
 data ColumnView = ColumnView
   { viewBase ∷ !(IntervalMap Cell)
   , viewPatches ∷ !(IntervalMap Cell)
-  , viewReplaced ∷ !(IntervalMap ChangeRun)
+  , viewReplaced ∷ !Replaced
   }
 
 -- | The view of one column; building it reads only that column's records.
@@ -43,7 +43,7 @@ columnView source changes column =
   ColumnView
     { viewBase = sourceLayerMap source
     , viewPatches = Map.findWithDefault Map.empty column (sourcePatchMap source)
-    , viewReplaced = replacementRunMap changes column
+    , viewReplaced = replacedIn changes column
     }
 
 -- | The run of constant content around level @z@: @(lo, hi, cell)@ with
@@ -58,7 +58,7 @@ step view z = (lo, hi, cell)
   where
     base = spanAt (viewBase view) z
     patch = spanAt (viewPatches view) z
-    replaced = spanAt (viewReplaced view) z
+    replaced = replacedSpan (viewReplaced view) z
     lo = maximum [spanLo base, spanLo patch, spanLo replaced]
     hi = minimum [spanHi base, spanHi patch, spanHi replaced]
     source = sourceOf patch base

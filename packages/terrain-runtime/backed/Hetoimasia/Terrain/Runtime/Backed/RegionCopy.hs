@@ -10,8 +10,8 @@
 --   nonzero corner mask its levels keep, or one exact solid cell. With the source they answer every cell (a
 --   level in an air run is air, a level in a mask run is the source's cell limited to that mask, a level in an
 --   exact run is that cell whatever the source holds there, every other cell is the source's), and a consumer
---   turns them into 'Hetoimasia.Terrain.Changes.Changes' with 'Hetoimasia.Terrain.Changes.changesFromRuns' or
---   reads one cell with 'regionCell'. A pristine region holds none. An exact cell is packed by the arena's
+--   reads them as packed 'Hetoimasia.Terrain.Changes.Changes' with 'regionChanges' or
+--   one cell with 'regionCell'. A pristine region holds none. An exact cell is packed by the arena's
 --   palette, which the snapshot shares as it shares the source: the palette of an incarnation never changes.
 -- * /knowledge/: what #661's discovery model knows of every cell ('D.queryCell'), as the compressed
 --   column runs of 'D.RegionKnowledge': a region whose answer is uniform is one class of one run.
@@ -40,6 +40,7 @@ module Hetoimasia.Terrain.Runtime.Backed.RegionCopy
   , regionSnapshotRegions
   , regionTerrain
   , regionKnowledge
+  , regionChanges
   , regionCell
   , regionCellKnowledge
 
@@ -83,7 +84,7 @@ import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Word (Word64, Word8)
 import Hetoimasia.Terrain.Cell (Cell (..), Column (..), ZRange, mkZRange)
-import Hetoimasia.Terrain.Changes (ChangeLimits (..), ChangeRun (..), Replacement (..), changeColumnBytes, changesFromRuns, replacementRunsMeetingLevels)
+import Hetoimasia.Terrain.Changes (ChangeRun (..), Changes, Replacement (..), changeColumnBytes, packChanges, replacementRunsMeetingLevels)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord (..), axisFromInteger, axisValue, decomposeTile)
 import qualified Hetoimasia.Terrain.Discovery as D
 import Hetoimasia.Terrain.Discovery (bodyRetained)
@@ -174,16 +175,30 @@ regionKnowledge snapshot region = case Map.lookup region (rsRegions snapshot) of
     Nothing → PartUnavailable
     Just packed → maybe PartUnavailable PartReady (unpackKnowledge region packed)
 
+-- | A held region's replacement runs as changes in their packed form: what a consumer of many of its cells reads them
+-- from, with 'Hetoimasia.Terrain.Query.cellAt' and the snapshot's source: 16 bytes an air run, 24 another and 32 a
+-- column, and no node for either.
+regionChanges ∷ RegionSnapshot → RegionCoord → RegionPart Changes
+regionChanges snapshot region = case regionTerrain snapshot region of
+  PartNotHeld → PartNotHeld
+  PartUnavailable → PartUnavailable
+  PartReady runs → packedPart (rsPalette snapshot) runs
+
 -- | What a cell holds as of the snapshot: the source's cell with the replacement run its level lies in
 -- applied (air for an air run, the cell limited to its mask for a mask run, the run's own cell for an exact run), as
--- 'cellAt' answers at the copy's content revision.
+-- 'cellAt' answers at the copy's content revision. Only the cell's column is packed to answer it.
 regionCell ∷ RegionSnapshot → TileCoord → RegionPart Cell
 regionCell snapshot tile@(TileCoord x y _) = case regionTerrain snapshot (fst (decomposeTile tile)) of
   PartNotHeld → PartNotHeld
   PartUnavailable → PartUnavailable
-  PartReady runs → case changesFromRuns (ChangeLimits maxBound) [run | run@(Column cx cy, _, _) ← runs, cx == x, cy == y] of
-    Right changes → PartReady (cellAt (rsSource snapshot) changes tile)
-    Left _ → PartUnavailable
+  PartReady runs → case packedPart (rsPalette snapshot) [run | run@(Column cx cy, _, _) ← runs, cx == x, cy == y] of
+    PartReady changes → PartReady (cellAt (rsSource snapshot) changes tile)
+    PartUnavailable → PartUnavailable
+    PartNotHeld → PartNotHeld
+
+-- | The packed changes of a copied region's runs.
+packedPart ∷ Palette → [(Column, ZRange, ChangeRun)] → RegionPart Changes
+packedPart palette = either (const PartUnavailable) PartReady . packChanges palette
 
 -- | What is known of a cell as of the snapshot.
 regionCellKnowledge ∷ RegionSnapshot → TileCoord → RegionPart D.CellKnowledge

@@ -86,6 +86,7 @@ import qualified Test.TerrainRuntime.Store.Identity as StoreIdentity
 import qualified Test.TerrainRuntime.Store.Replay as StoreReplay
 import qualified Test.TerrainRuntime.Store.Placement as StorePlacement
 import qualified Test.TerrainRuntime.ExactRegional as ExactRegional
+import qualified Test.TerrainRuntime.OverlayMemory as OverlayMemory
 
 -- | Whether a module's examples run in the multi-capability pass.
 data Disposition
@@ -151,6 +152,7 @@ entries =
   , Entry "Regional" (Concurrent "regional snapshots admitted, built, settled, taken and delivered through the owner and the workers, ordered by gates; its retention examples walk a build's own value, not the process's heap") Regional.spec
   , Entry "Store.Keys" (Alone pureStore) StoreKeys.spec
   , Entry "Store.Memory" (Alone measures) StoreMemory.spec
+  , Entry "OverlayMemory" (Alone measures) OverlayMemory.spec
   , Entry "Store.Depth" (Alone measures) StoreDepth.spec
   , Entry "Store.Evidence (measured part)" (Alone measures) StoreEvidence.measuredSpec
   , Entry "Store.Bounds" (Alone measures) StoreBounds.spec

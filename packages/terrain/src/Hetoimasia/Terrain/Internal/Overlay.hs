@@ -1,0 +1,387 @@
+{-# LANGUAGE MagicHash #-}
+{-# LANGUAGE UnboxedTuples #-}
+
+-- | The packed form of a retained-replacement overlay: the form a reader holds.
+--
+-- Two byte arrays hold it. The directory has one entry of four words for each
+-- column that has a run, ascending by column: its two coordinates, and the
+-- start and count of its air runs and of its mask and exact runs. The runs
+-- array holds every air run as two words (its ends), then every other run as
+-- three (its ends and a payload word). So an air run takes 16 bytes, a mask or
+-- exact run 24 and a column 32, and no run or column is a heap object of its
+-- own. An exact cell is its packed value in the palette the overlay was built
+-- with, which it shares.
+--
+-- A 'Builder' writes the two arrays in place. They are allocated once, at the
+-- capacities it is given (32 bytes a column, 16 an air run and 24 another), air
+-- runs filling the runs array from the front and the others from the back, and
+-- 'finishBuilder' closes the gap and shortens both arrays. So building never
+-- holds more than the arrays at their capacities. A large array keeps the
+-- memory it was allocated with when it is shortened, so a value holds at most
+-- its builder's capacities: a caller that knows its runs gives exact ones.
+--
+-- State, ownership and lifetime: an 'Overlay' is an immutable value. A
+-- 'Builder' is its creator's alone, on one thread, and is used no further once
+-- finished.
+module Hetoimasia.Terrain.Internal.Overlay
+  ( Replacement (..)
+  , ChangeRun (..)
+
+    -- * The value
+  , Overlay
+  , overlayColumnCount
+  , overlayRunCount
+  , overlayPayloadCount
+  , overlayExactCount
+  , overlayColumns
+  , overlayFind
+  , overlayColumnRuns
+  , overlaySpan
+
+    -- * Building
+  , Builder
+  , PackError (..)
+  , newBuilder
+  , appendRun
+  , finishBuilder
+  ) where
+
+import Control.Monad (when)
+import Data.Array.Byte (ByteArray (..), MutableByteArray (..))
+import Data.Bits (shiftL, shiftR, (.&.), (.|.))
+import Data.Int (Int64)
+import GHC.Exts
+  ( Int (..)
+  , indexIntArray#
+  , newByteArray#
+  , readIntArray#
+  , shrinkMutableByteArray#
+  , unsafeFreezeByteArray#
+  , writeIntArray#
+  )
+import GHC.ST (ST (..))
+import Hetoimasia.Terrain.Internal.Cell
+import Hetoimasia.Terrain.Internal.Coordinate (AxisCoord (..))
+import Hetoimasia.Terrain.Internal.Interval (Span (..))
+import Hetoimasia.Terrain.Internal.Packed (PackedCell (..))
+import Hetoimasia.Terrain.Internal.Shape (CornerMask, cornerMaskValue, mkCornerMask)
+import Hetoimasia.Terrain.Palette (Palette, packCell, packedBits, unpackCell)
+
+-- | What a source-relative run does to the levels it covers: makes them air, or
+-- limits each solid level to a corner mask. A mask is never zero, since zero is
+-- air, and a tag never creates material: a level whose source cell is air stays
+-- air under it.
+data Replacement
+  = ReplaceAir
+  | ReplaceMask !CornerMask
+  deriving stock (Eq, Show)
+
+-- | What one retained run holds: a source-relative tag, or the exact final cell
+-- of every level it covers whatever the source holds there. An exact cell is a
+-- solid with a nonzero corner mask when it is a corner solid, never air.
+data ChangeRun
+  = Tagged !Replacement
+  | Exact !Cell
+  deriving stock (Eq, Show)
+
+-- | A packed overlay: its palette, its column, air-run, other-run and exact-run
+-- counts, the directory and the runs.
+data Overlay = Overlay !Palette !Int !Int !Int !Int !ByteArray !ByteArray
+
+overlayColumnCount, overlayRunCount, overlayPayloadCount, overlayExactCount ∷ Overlay → Int
+overlayColumnCount (Overlay _ columns _ _ _ _ _) = columns
+overlayRunCount (Overlay _ _ air payload _ _ _) = air + payload
+overlayPayloadCount (Overlay _ _ _ payload _ _ _) = payload
+overlayExactCount (Overlay _ _ _ _ exact _ _) = exact
+
+-- | The columns that hold a run, ascending.
+overlayColumns ∷ Overlay → [Column]
+overlayColumns overlay@(Overlay _ columns _ _ _ _ _) = map (overlayColumn overlay) [0 .. columns - 1]
+
+overlayColumn ∷ Overlay → Int → Column
+overlayColumn (Overlay _ _ _ _ _ directory _) i =
+  Column (AxisCoord (fromIntegral (word directory (4 * i)))) (AxisCoord (fromIntegral (word directory (4 * i + 1))))
+
+-- | The directory entry of a column, or 'Nothing' for a column with no run.
+overlayFind ∷ Overlay → Column → Maybe Int
+overlayFind (Overlay _ columns _ _ _ directory _) (Column (AxisCoord x) (AxisCoord y)) = go 0 columns
+  where
+    wanted = (fromIntegral x, fromIntegral y)
+    go lo hi
+      | lo >= hi = Nothing
+      | otherwise =
+          let mid = lo + (hi - lo) `div` 2
+           in case compare (word directory (4 * mid), word directory (4 * mid + 1)) wanted of
+                LT → go (mid + 1) hi
+                GT → go lo mid
+                EQ → Just mid
+
+-- | One column's air runs and its other runs, each as a start and a count.
+sections ∷ Overlay → Int → (Int, Int, Int, Int)
+sections (Overlay _ _ _ _ _ directory _) i =
+  let air = word directory (4 * i + 2)
+      payload = word directory (4 * i + 3)
+   in (air `shiftR` 32, air .&. 0xffffffff, payload `shiftR` 32, payload .&. 0xffffffff)
+
+-- | The word an air run begins at.
+airAt ∷ Int → Int
+airAt k = 2 * k
+
+-- | The word the @p@th other run begins at: their block follows the air runs, last appended first.
+payloadAt ∷ Overlay → Int → Int
+payloadAt (Overlay _ _ air payload _ _ _) p = 2 * air + 3 * (payload - 1 - p)
+
+-- | The run whose words begin at @at@, with the value its section gives it.
+runAt ∷ Overlay → Bool → Int → (Int64, Int64, ChangeRun)
+runAt (Overlay palette _ _ _ _ _ runs) tagged at =
+  (fromIntegral (word runs at), fromIntegral (word runs (at + 1)), value)
+  where
+    value
+      | not tagged = Tagged ReplaceAir
+      | otherwise = decode palette (word runs (at + 2))
+
+-- | A column's runs, ascending.
+overlayColumnRuns ∷ Overlay → Int → [(Int64, Int64, ChangeRun)]
+overlayColumnRuns overlay i = merge airRuns otherRuns
+  where
+    (a0, an, p0, pn) = sections overlay i
+    airRuns = [runAt overlay False (airAt k) | k ← [a0 .. a0 + an - 1]]
+    otherRuns = [runAt overlay True (payloadAt overlay p) | p ← [p0 .. p0 + pn - 1]]
+    merge as [] = as
+    merge [] bs = bs
+    merge (a@(alo, _, _) : as) (b@(blo, _, _) : bs)
+      | alo < blo = a : merge as (b : bs)
+      | otherwise = b : merge (a : as) bs
+
+-- | The run or gap around level @z@ in the column at a directory entry, as
+-- 'Hetoimasia.Terrain.Internal.Interval.spanAt' answers it from a map, by a
+-- binary search of each section.
+overlaySpan ∷ Overlay → Int → Int64 → Span ChangeRun
+overlaySpan overlay@(Overlay _ _ _ _ _ _ runs) i z = case below of
+  Just (_, hi, value, lo)
+    | z < hi → Span lo hi (Just value)
+    | otherwise → Span hi nextLo Nothing
+  Nothing → Span bottomLevel nextLo Nothing
+  where
+    (a0, an, p0, pn) = sections overlay i
+    lowerOf at = fromIntegral (word runs at) ∷ Int64
+    -- how many of a section's runs start at or below @z@
+    startingBelow at count = go 0 count
+      where
+        go lo hi
+          | lo >= hi = lo
+          | otherwise =
+              let mid = lo + (hi - lo) `div` 2
+               in if lowerOf (at mid) <= z then go (mid + 1) hi else go lo mid
+    airFrom k = airAt (a0 + k)
+    otherFrom k = payloadAt overlay (p0 + k)
+    airBelow = startingBelow airFrom an
+    otherBelow = startingBelow otherFrom pn
+    candidate tagged at = let (lo, hi, value) = runAt overlay tagged at in (lo, hi, value, lo)
+    -- the run with the greatest start at or below @z@, over both sections
+    below = case (airBelow > 0, otherBelow > 0) of
+      (False, False) → Nothing
+      (True, False) → Just (candidate False (airFrom (airBelow - 1)))
+      (False, True) → Just (candidate True (otherFrom (otherBelow - 1)))
+      (True, True)
+        | lowerOf (airFrom (airBelow - 1)) > lowerOf (otherFrom (otherBelow - 1)) → Just (candidate False (airFrom (airBelow - 1)))
+        | otherwise → Just (candidate True (otherFrom (otherBelow - 1)))
+    nextLo =
+      minimum
+        ( topExclusive
+            : [lowerOf (airFrom airBelow) | airBelow < an]
+              <> [lowerOf (otherFrom otherBelow) | otherBelow < pn]
+        )
+
+word ∷ ByteArray → Int → Int
+word (ByteArray bytes) (I# i) = I# (indexIntArray# bytes i)
+
+-- ---------------------------------------------------------------------------
+-- The payload word
+
+maskKind, exactKind ∷ Int
+maskKind = 1
+exactKind = 2
+
+-- | The value of a payload word this module wrote.
+decode ∷ Palette → Int → ChangeRun
+decode palette w
+  | kind == maskKind, Right mask ← mkCornerMask (fromIntegral low) = Tagged (ReplaceMask mask)
+  | kind == exactKind, Right cell ← unpackCell palette (PackedCell (fromIntegral low)) = Exact cell
+  | otherwise = error "a packed overlay run does not decode: it was written by this module"
+  where
+    kind = w `shiftR` 56
+    low = w .&. 0x00ffffffffffffff
+
+-- | A run's payload word, 0 for an air tag, or 'Nothing' for a cell the palette cannot pack. A mask of zero limits every
+-- corner away, and an exact cell with none is no solid: both are air, as an edit retains them.
+encode ∷ Palette → ChangeRun → Maybe Int
+encode palette = \case
+  Tagged ReplaceAir → Just 0
+  Tagged (ReplaceMask mask)
+    | cornerMaskValue mask == 0 → Just 0
+    | otherwise → Just ((maskKind `shiftL` 56) .|. fromIntegral (cornerMaskValue mask))
+  Exact Air → Just 0
+  Exact (CornerSolid _ mask) | cornerMaskValue mask == 0 → Just 0
+  Exact cell → case packCell palette cell of
+    Right packed → Just ((exactKind `shiftL` 56) .|. fromIntegral (packedBits packed))
+    Left _ → Nothing
+
+-- ---------------------------------------------------------------------------
+-- Building
+
+-- | The arrays being written: the palette, the capacity in columns and in words of the runs array, the directory, the runs and the counters.
+data Builder s = Builder !Palette !Int !Int !(MutableByteArray s) !(MutableByteArray s) !(MutableByteArray s)
+
+-- | Why runs could not be packed.
+data PackError
+  = -- | More columns or runs than the capacity given.
+    PackOverCapacity
+  | -- | A column's runs came apart, or a run began below the end of the one before it in its column.
+    PackUnordered
+  | -- | An exact cell of a material the palette does not hold.
+    PackUnpackable
+  deriving stock (Eq, Show)
+
+-- The counters' places.
+columnsAt, airCountAt, payloadCountAt, exactCountAt, lastHiAt, lastWordAt ∷ Int
+columnsAt = 0
+airCountAt = 1
+payloadCountAt = 2
+exactCountAt = 3
+lastHiAt = 4
+lastWordAt = 5
+
+-- | A builder for at most @columns@ columns, with room for @airRuns@ air runs and @otherRuns@ others. Air runs take two
+-- words and the others three, from one array, so any mix of runs that takes no more words fits.
+newBuilder ∷ Palette → Int → Int → Int → ST s (Builder s)
+newBuilder palette columns airRuns otherRuns = do
+  let columnCap = max 0 columns
+      wordCap = 2 * max 0 airRuns + 3 * max 0 otherRuns
+  directory ← newWords (4 * columnCap)
+  body ← newWords wordCap
+  counters ← newWords 6
+  mapM_ (\at → writeWord counters at 0) [0 .. 5]
+  pure (Builder palette columnCap wordCap directory body counters)
+
+-- | Add the run @[lo, hi)@ of a column. A column's runs are given together, ascending and disjoint; a run that touches
+-- the one before it with the same value extends it.
+appendRun ∷ Builder s → Column → Int64 → Int64 → ChangeRun → ST s (Either PackError ())
+appendRun (Builder palette columnCap wordCap directory body counters) (Column (AxisCoord x) (AxisCoord y)) lo hi run =
+  case encode palette run of
+    Nothing → pure (Left PackUnpackable)
+    Just payload → do
+      columns ← readWord counters columnsAt
+      same ←
+        if columns == 0
+          then pure False
+          else do
+            cx ← readWord directory (4 * (columns - 1))
+            cy ← readWord directory (4 * (columns - 1) + 1)
+            pure (cx == fromIntegral x && cy == fromIntegral y)
+      lastHi ← readWord counters lastHiAt
+      lastWord ← readWord counters lastWordAt
+      air ← readWord counters airCountAt
+      others ← readWord counters payloadCountAt
+      if same && fromIntegral lo < lastHi
+        then pure (Left PackUnordered)
+        else
+          if same && fromIntegral lo == lastHi && payload == lastWord
+            then do
+              -- the run before is the newest of its section: it grows
+              let at = if payload == 0 then 2 * (air - 1) else wordCap - 3 * others
+              writeWord body (at + 1) (fromIntegral hi)
+              writeWord counters lastHiAt (fromIntegral hi)
+              pure (Right ())
+            else
+              if 2 * air + 3 * others + (if payload == 0 then 2 else 3) > wordCap || (not same && columns >= columnCap)
+                then pure (Left PackOverCapacity)
+                else do
+                  when (not same) $ do
+                    writeWord directory (4 * columns) (fromIntegral x)
+                    writeWord directory (4 * columns + 1) (fromIntegral y)
+                    writeWord directory (4 * columns + 2) (air `shiftL` 32)
+                    writeWord directory (4 * columns + 3) (others `shiftL` 32)
+                    writeWord counters columnsAt (columns + 1)
+                  let entry = if same then columns - 1 else columns
+                      -- air runs fill the front (two words each), the others the back (three each)
+                      at = if payload == 0 then 2 * air else wordCap - 3 * (others + 1)
+                      section = if payload == 0 then 4 * entry + 2 else 4 * entry + 3
+                  writeWord body at (fromIntegral lo)
+                  writeWord body (at + 1) (fromIntegral hi)
+                  count ← readWord directory section
+                  writeWord directory section (count + 1)
+                  if payload == 0
+                    then writeWord counters airCountAt (air + 1)
+                    else do
+                      writeWord body (at + 2) payload
+                      writeWord counters payloadCountAt (others + 1)
+                      when (payload `shiftR` 56 == exactKind) $ readWord counters exactCountAt >>= writeWord counters exactCountAt . (+ 1)
+                  writeWord counters lastHiAt (fromIntegral hi)
+                  writeWord counters lastWordAt payload
+                  pure (Right ())
+
+-- | The overlay of the runs added: the directory is sorted by column, the other runs are moved down to follow the air
+-- runs, and both arrays give back their unused tails. A column given twice, apart, is refused.
+finishBuilder ∷ Builder s → ST s (Either PackError Overlay)
+finishBuilder (Builder palette _ wordCap directory body counters) = do
+  columns ← readWord counters columnsAt
+  air ← readWord counters airCountAt
+  others ← readWord counters payloadCountAt
+  exact ← readWord counters exactCountAt
+  duplicated ← sortDirectory directory columns
+  if duplicated
+    then pure (Left PackUnordered)
+    else do
+      -- the block moves down (or stays), so an ascending word-by-word copy never overwrites a word it has yet to read
+      let from = wordCap - 3 * others
+          to = 2 * air
+      mapM_ (\k → readWord body (from + k) >>= writeWord body (to + k)) [0 .. 3 * others - 1]
+      Right <$> (Overlay palette columns air others exact <$> freezeWords directory (4 * columns) <*> freezeWords body (2 * air + 3 * others))
+
+-- | Insertion sort of the directory's entries by column: the entries are few for a read and already ascending for a load
+-- given its columns in order. True when two entries name one column.
+sortDirectory ∷ MutableByteArray s → Int → ST s Bool
+sortDirectory directory columns = go 1 False
+  where
+    go i duplicated
+      | i >= columns = pure duplicated
+      | otherwise = do
+          entry ← mapM (\k → readWord directory (4 * i + k)) [0 .. 3]
+          case entry of
+            [x, y, a, p] → do
+              (at, equal) ← sink (x, y) i
+              writeWord directory (4 * at) x
+              writeWord directory (4 * at + 1) y
+              writeWord directory (4 * at + 2) a
+              writeWord directory (4 * at + 3) p
+              go (i + 1) (duplicated || equal)
+            _ → pure duplicated
+    -- move greater entries up one place and answer the place left free
+    sink key at
+      | at == 0 = pure (at, False)
+      | otherwise = do
+          px ← readWord directory (4 * (at - 1))
+          py ← readWord directory (4 * (at - 1) + 1)
+          case compare (px, py) key of
+            GT → do
+              mapM_ (\k → readWord directory (4 * (at - 1) + k) >>= writeWord directory (4 * at + k)) [0 .. 3]
+              sink key (at - 1)
+            EQ → pure (at, True)
+            LT → pure (at, False)
+
+newWords ∷ Int → ST s (MutableByteArray s)
+newWords count = case count * 8 of
+  I# bytes → ST $ \s → case newByteArray# bytes s of (# s', array #) → (# s', MutableByteArray array #)
+
+readWord ∷ MutableByteArray s → Int → ST s Int
+readWord (MutableByteArray array) (I# i) = ST $ \s → case readIntArray# array i s of (# s', v #) → (# s', I# v #)
+
+writeWord ∷ MutableByteArray s → Int → Int → ST s ()
+writeWord (MutableByteArray array) (I# i) (I# v) = ST $ \s → case writeIntArray# array i v s of s' → (# s', () #)
+
+-- | Keep the first @count@ words and freeze the array.
+freezeWords ∷ MutableByteArray s → Int → ST s ByteArray
+freezeWords (MutableByteArray array) count = case count * 8 of
+  I# bytes → ST $ \s → case shrinkMutableByteArray# array bytes s of
+    s1 → case unsafeFreezeByteArray# array s1 of (# s2, frozen #) → (# s2, ByteArray frozen #)

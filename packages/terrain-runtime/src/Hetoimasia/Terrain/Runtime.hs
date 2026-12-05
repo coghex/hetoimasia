@@ -151,6 +151,7 @@ module Hetoimasia.Terrain.Runtime
   , regionSnapshotRegions
   , regionTerrain
   , regionKnowledge
+  , regionChanges
   , regionCell
   , regionCellKnowledge
   , regionSnapshotFootprint
@@ -286,6 +287,7 @@ import Hetoimasia.Terrain.Runtime.Backed.RegionCopy
   , RegionSnapshot
   , RegionWork
   , regionCell
+  , regionChanges
   , regionCellKnowledge
   , regionKnowledge
   , regionReservation
