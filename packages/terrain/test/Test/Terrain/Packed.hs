@@ -69,12 +69,12 @@ genRuns = do
     go c z ((gap, width, run) : rest) = let lo = z + gap in (c, range lo (lo + width), run) : go c (lo + width) rest
 
 -- | Every answer a reader takes from changes, and the counts they are accounted by.
-answers ∷ Changes → ([Cell], [Either QueryError [Run]], [Maybe Occupied], [(Column, [(ZRange, Replacement)], [(ZRange, Cell)])], [Int], [Column], [Column])
+answers ∷ Changes → ([Cell], [Either QueryError [Run]], [Maybe Occupied], [(Column, [(ZRange, Replacement)], [(ZRange, Cell)], [ZRange])], [Int], [Column], [Column])
 answers changes =
   ( [cellAt source changes (tile place z) | place ← places, z ← [-4 .. 40]]
   , [columnRuns limits source changes c (range (-4) 40) | c ← columns, limits ← [defaultQueryLimits, QueryLimits 2 8192]]
   , [highestOccupied source changes c | c ← columns]
-  , [(c, replacementRuns changes c, exactRuns changes c) | c ← columns]
+  , [(c, replacementRuns changes c, exactRuns changes c, removedIntervals changes c) | c ← columns]
   , [changeIntervalCount changes, changeColumnCount changes, changesBytes changes, fromEnum (hasExactCells changes)]
   , replacedColumns changes
   , removedColumns changes
@@ -106,10 +106,27 @@ spec = describe "the packed form of an overlay" $ do
     packChanges palette [(c, range 4 6, air), (c, range 5 7, air)] `shouldBe` Left PackUnordered
     packChanges palette [(c, range 0 1, air), (column 1 1, range 0 1, air), (c, range 4 5, air)] `shouldBe` Left PackUnordered
     packChanges palette [(c, range 0 1, Exact (Solid strange (either (error . show) id (mkShapeId 0))))] `shouldBe` Left PackUnpackable
-    forM_ [(0, 1, 0), (1, 0, 0)] $ \(columnCap, airCap, otherCap) →
+    forM_ [(0, 1, 0), (1, 0, 0), (maxBound, 1, 0), (1, maxBound, 0), (1, 0, maxBound)] $ \(columnCap, airCap, otherCap) →
       runST
-        ( do
-            builder ← newChangesBuilder palette columnCap airCap otherCap
-            appendChangeRun builder c (range 0 1) air
+        ( newChangesBuilder palette columnCap airCap otherCap >>= \case
+            Left why → pure (Left why)
+            Right builder → appendChangeRun builder c (range 0 1) air
         )
         `shouldBe` Left PackOverCapacity
+  it "ends a builder when it is finished: a later append or finish is refused and the first changes stay as they were" $ do
+    let c = column 0 0
+        air = Tagged ReplaceAir
+        (made1, appended, twice1, kept1) =
+          runST
+            ( newChangesBuilder palette 2 4 4 >>= \case
+                Left why → pure (Left why, Left why, Left why, Left why)
+                Right builder → do
+                  _ ← appendChangeRun builder c (range 0 1) air
+                  made ← finishChanges builder
+                  late ← appendChangeRun builder c (range 1 5) air
+                  twice ← finishChanges builder
+                  pure (made, late, twice, made)
+            )
+    appended `shouldBe` Left PackFinished
+    twice1 `shouldBe` Left PackFinished
+    map (`removedIntervals` c) <$> sequence [made1, kept1] `shouldBe` Right [[range 0 1], [range 0 1]]

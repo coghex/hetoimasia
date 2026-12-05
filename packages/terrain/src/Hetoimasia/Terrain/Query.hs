@@ -101,10 +101,17 @@ columnRuns limits source changes column range@(ZRange lo hi)
   | zRangeLevels range > toInteger (limitRangeLevels limits) =
       Left (RangeTooLarge (zRangeLevels range) (limitRangeLevels limits))
   | exceedsRuns bound view lo hi = Left (TooManyRuns bound)
-  | otherwise = Right [Run (ZRange a b) c | (a, b, c) ← runsIn view lo hi]
+  | otherwise = Right (detached (runsIn view lo hi))
   where
     bound = max 0 (limitReturnedRuns limits)
     view = columnView source changes column
+
+-- | The runs of an answer, every one built as soon as the first is looked at: an answer holds nothing of the view or
+-- the overlay it was read from, so its holder pays for its runs alone. At most the returned-run limit deep.
+detached ∷ [(Int64, Int64, Cell)] → [Run]
+detached = foldr cons []
+  where
+    cons (a, b, c) rest = let !run = Run (ZRange a b) c; !after = rest in run : after
 
 -- | Whether the range holds more than @bound@ runs, keeping none of them: a refusal holds no part of an answer
 -- beside the overlay it was computed from. Never inlined, so its runs are not shared with the answer's.

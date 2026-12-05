@@ -75,6 +75,7 @@ module Hetoimasia.Terrain.Changes
   , runsMeetingLevels
   , replacementRunBytes
   , replacementRunsMeetingLevels
+  , addChangeRuns
   , gatheredChunkRuns
   , gatheredOverheadBytes
   , gatheredStepBytes
@@ -135,7 +136,7 @@ import Hetoimasia.Terrain.Palette (Palette)
 
 -- | The columns that hold at least one air run, in column order.
 removedColumns ∷ Changes → [Column]
-removedColumns changes = [column | (column, runs) ← Map.toAscList (changeColumns changes), any ((== Tagged ReplaceAir) . snd) runs]
+removedColumns = airColumns
 
 -- | The columns that hold at least one run of any kind, in column order.
 replacedColumns ∷ Changes → [Column]
@@ -147,9 +148,7 @@ replacedColumns = columnKeys
 -- intervals ('changesFromIntervals') keeps only what was removed.
 removedIntervals ∷ Changes → Column → [ZRange]
 removedIntervals changes column =
-  [ ZRange lo hi
-  | (lo, (hi, Tagged ReplaceAir)) ← Map.toAscList (replacementRunMap changes column)
-  ]
+  [ZRange lo hi | (lo, hi, Tagged ReplaceAir) ← columnRunList changes column]
 
 -- | A column's tagged runs, air or mask, in ascending order, disjoint and with
 -- no two adjacent runs of the same tag. An exact run is not listed here: see
@@ -158,14 +157,14 @@ removedIntervals changes column =
 -- first.
 replacementRuns ∷ Changes → Column → [(ZRange, Replacement)]
 replacementRuns changes column =
-  [(ZRange lo hi, p) | (lo, (hi, Tagged p)) ← Map.toAscList (replacementRunMap changes column)]
+  [(ZRange lo hi, p) | (lo, hi, Tagged p) ← columnRunList changes column]
 
 -- | A column's exact runs in ascending order: the cell every level of the run
 -- holds, whatever the source holds there. Disjoint, with no two adjacent runs
 -- of one cell.
 exactRuns ∷ Changes → Column → [(ZRange, Cell)]
 exactRuns changes column =
-  [(ZRange lo hi, c) | (lo, (hi, Exact c)) ← Map.toAscList (replacementRunMap changes column)]
+  [(ZRange lo hi, c) | (lo, hi, Exact c) ← columnRunList changes column]
 
 -- | Whether any run holds an exact cell.
 hasExactCells ∷ Changes → Bool
@@ -501,11 +500,13 @@ changesFromRuns limits runs
       Left (TooManyRemovedIntervals (limitRemovedIntervals limits))
   | otherwise = Right changes
   where
-    changes = foldl' (\acc (column, ZRange lo hi, run) → assignRange column lo hi (const (Set (canonical run))) acc) emptyChanges runs
-    canonical (Tagged (ReplaceMask m)) | cornerMaskValue m == 0 = Tagged ReplaceAir
-    canonical (Exact Air) = Tagged ReplaceAir
-    canonical (Exact (CornerSolid _ m)) | cornerMaskValue m == 0 = Tagged ReplaceAir
-    canonical run = run
+    changes = addChangeRuns emptyChanges runs
+
+-- | The overlay with these runs added to it, in order, as 'changesFromRuns' adds them to an empty one: a caller that
+-- reads its runs a batch at a time adds each batch as it arrives and keeps no list of the runs. A later run replaces what
+-- an earlier one set at the same levels, and a mask of zero is air. The result is in the map form.
+addChangeRuns ∷ Changes → [(Column, ZRange, ChangeRun)] → Changes
+addChangeRuns = foldl' (\acc (column, ZRange lo hi, run) → assignRange column lo hi (const (Set (canonicalRun run))) acc)
 
 -- | A packed overlay being written, run by run, in arrays allocated at its capacities.
 newtype ChangesBuilder s = ChangesBuilder (Builder s)
@@ -513,16 +514,17 @@ newtype ChangesBuilder s = ChangesBuilder (Builder s)
 -- | A builder for at most @columns@ columns of @palette@'s materials, with room for @airRuns@ air runs and
 -- @otherRuns@ mask or exact runs; any mix that takes no more bytes fits, so a caller that does not know the mix gives
 -- all its runs as @otherRuns@. It allocates 32 bytes a column, 16 bytes an air run and 'replacementRunBytes' another at
--- once, and nothing more as runs arrive.
-newChangesBuilder ∷ Palette → Int → Int → Int → ST s (ChangesBuilder s)
-newChangesBuilder palette columns airRuns otherRuns = ChangesBuilder <$> newBuilder palette columns airRuns otherRuns
+-- once, and nothing more as runs arrive. A capacity above 2^30 is refused ('PackOverCapacity').
+newChangesBuilder ∷ Palette → Int → Int → Int → ST s (Either PackError (ChangesBuilder s))
+newChangesBuilder palette columns airRuns otherRuns = fmap ChangesBuilder <$> newBuilder palette columns airRuns otherRuns
 
 -- | Add one run. A column's runs are given together, ascending and disjoint, as a store holds them; a run that touches
 -- the one before it with the same value extends it, and a mask of zero is air, as 'changesFromRuns' holds them.
 appendChangeRun ∷ ChangesBuilder s → Column → ZRange → ChangeRun → ST s (Either PackError ())
 appendChangeRun (ChangesBuilder builder) column (ZRange lo hi) = appendRun builder column lo hi
 
--- | The changes of the runs added, in the packed form. The builder is used no further.
+-- | The changes of the runs added, in the packed form. It ends the builder: a later append or finish is refused
+-- ('PackFinished') and changes nothing.
 finishChanges ∷ ChangesBuilder s → ST s (Either PackError Changes)
 finishChanges (ChangesBuilder builder) = fmap packedChanges <$> finishBuilder builder
 
@@ -530,16 +532,20 @@ finishChanges (ChangesBuilder builder) = fmap packedChanges <$> finishBuilder bu
 -- 'changesFromRuns' of the same runs does and compare equal to them. The list is read twice: once to size the arrays
 -- exactly, once to fill them.
 packChanges ∷ Palette → [(Column, ZRange, ChangeRun)] → Either PackError Changes
-packChanges palette runs = runST $ do
-  builder ← newChangesBuilder palette columns air others
-  let go [] = finishChanges builder
-      go ((column, range, run) : rest) = appendChangeRun builder column range run >>= either (pure . Left) (const (go rest))
-  go runs
+packChanges palette runs = runST $
+  newChangesBuilder palette columns air others >>= \case
+    Left why → pure (Left why)
+    Right builder → do
+      let go [] = finishChanges builder
+          go ((column, range, run) : rest) = appendChangeRun builder column range run >>= either (pure . Left) (const (go rest))
+      go runs
   where
     Sizes columns air others _ = foldl' size (Sizes 0 0 0 Nothing) runs
     -- a column's runs come together, so a new one is a change of column; a run that joins the one before it takes no room
-    size (Sizes n a o previous) (column, ZRange lo hi, run) =
-      let same = case previous of
+    size (Sizes n a o previous) (column, ZRange lo hi, given) =
+      -- the value the builder writes, so the two passes count one thing
+      let run = canonicalRun given
+          same = case previous of
             Just (before, _, _) → before == column
             Nothing → False
           joins = case previous of

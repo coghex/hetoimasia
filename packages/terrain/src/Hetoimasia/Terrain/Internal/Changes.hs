@@ -21,6 +21,9 @@ module Hetoimasia.Terrain.Internal.Changes
   , Rewrite (..)
   , emptyChanges
   , packedChanges
+  , canonicalRun
+  , columnRunList
+  , airColumns
   , changeColumns
   , changeRuns
   , changePayloadRuns
@@ -30,7 +33,6 @@ module Hetoimasia.Terrain.Internal.Changes
   , Replaced
   , replacedIn
   , replacedSpan
-  , replacementRunMap
   , assignRange
   , meetReplacement
   , retainFinal
@@ -123,6 +125,18 @@ columnKeys = \case
   Mapped form → Map.keys (mapColumns form)
   Packed overlay → overlayColumns overlay
 
+-- | One column's runs, ascending, read from either form where they are: a packed value builds no map for it.
+columnRunList ∷ Changes → Column → [(Int64, Int64, ChangeRun)]
+columnRunList changes column = case replacedIn changes column of
+  ReplacedMap runs → [(lo, hi, run) | (lo, (hi, run)) ← Map.toAscList runs]
+  ReplacedPacked overlay i → overlayColumnRuns overlay i
+
+-- | The columns that hold an air run, ascending, in either form without building the other.
+airColumns ∷ Changes → [Column]
+airColumns = \case
+  Mapped form → [column | (column, runs) ← Map.toAscList (mapColumns form), any ((== Tagged ReplaceAir) . snd) runs]
+  Packed overlay → overlayAirColumns overlay
+
 -- | One column's runs as stepping searches them: in place in either form, so
 -- building a view of a column copies nothing.
 data Replaced
@@ -162,12 +176,6 @@ retainFinal source final
       CornerSolid material mask
         | Just (own, _) ← cellOccupant source, own == material → Set (Tagged (ReplaceMask mask))
       _ → Set (Exact final)
-
--- | A column's runs as a map. A packed value builds it from that column alone.
-replacementRunMap ∷ Changes → Column → IntervalMap ChangeRun
-replacementRunMap changes column = case replacedIn changes column of
-  ReplacedMap runs → runs
-  ReplacedPacked overlay i → columnMap overlay i
 
 -- | The replacement both tags keep: the corners that both leave set. Air is
 -- mask zero, so it wins over any mask. Symmetric, associative and idempotent.

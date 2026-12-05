@@ -470,13 +470,14 @@ surfaceWindowLevels = fromIntegral regionLevels
 -- pure and is recomputed whenever the content revision it was computed at is superseded.
 readAnswer ∷ Config → ArenaId → Revision → Source → Changes → Cmd → Either Failure (Answer, [RegionDemand])
 readAnswer config aid rev source changes cmd = case cmd of
-  CCell tile → Right (ACell (CellAnswer aid rev (Q.cellAt source changes tile)), [tileDemand tile])
+  -- each answer is found before this returns: what is staged holds nothing of the changes it was read from
+  CCell tile → let !value = Q.cellAt source changes tile in Right (ACell (CellAnswer aid rev value), [tileDemand tile])
   CColumn column range → case Q.columnRuns (configQueryLimits config) source changes column range of
     Left err → Left (TooLarge err)
-    Right runs → do
+    Right !runs → do
       demands <- either (Left . SourceFailure . Text.pack) Right (columnDemands column range)
       Right (AColumn (ColumnAnswer aid rev runs), demands)
-  CSurface column → surfaceAnswer aid rev column (Q.highestOccupied source changes column)
+  CSurface column → let !found = Q.highestOccupied source changes column in surfaceAnswer aid rev column found
   _ → Left (HostFailure "not a read")
 
 -- | A surface's answer from the highest solid cell its read found, with the demand it needs resident ('demandAt').

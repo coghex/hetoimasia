@@ -21,11 +21,13 @@
 -- its builder's capacities: a caller that knows its runs gives exact ones.
 --
 -- State, ownership and lifetime: an 'Overlay' is an immutable value. A
--- 'Builder' is its creator's alone, on one thread, and is used no further once
--- finished.
+-- 'Builder' is its creator's alone, on one thread. Finishing it, successfully
+-- or not, ends it: every later append or finish is refused and writes nothing,
+-- so the arrays an overlay took are never written again.
 module Hetoimasia.Terrain.Internal.Overlay
   ( Replacement (..)
   , ChangeRun (..)
+  , canonicalRun
 
     -- * The value
   , Overlay
@@ -35,6 +37,7 @@ module Hetoimasia.Terrain.Internal.Overlay
   , overlayExactCount
   , overlayColumns
   , overlayFind
+  , overlayAirColumns
   , overlayColumnRuns
   , overlaySpan
 
@@ -84,6 +87,15 @@ data ChangeRun
   | Exact !Cell
   deriving stock (Eq, Show)
 
+-- | The one form of a run's value. A mask of zero limits every corner away, and an exact cell with none is no solid:
+-- both are air, as an edit retains them.
+canonicalRun ∷ ChangeRun → ChangeRun
+canonicalRun = \case
+  Tagged (ReplaceMask mask) | cornerMaskValue mask == 0 → Tagged ReplaceAir
+  Exact Air → Tagged ReplaceAir
+  Exact (CornerSolid _ mask) | cornerMaskValue mask == 0 → Tagged ReplaceAir
+  run → run
+
 -- | A packed overlay: its palette, its column, air-run, other-run and exact-run
 -- counts, the directory and the runs.
 data Overlay = Overlay !Palette !Int !Int !Int !Int !ByteArray !ByteArray
@@ -101,6 +113,11 @@ overlayColumns overlay@(Overlay _ columns _ _ _ _ _) = map (overlayColumn overla
 overlayColumn ∷ Overlay → Int → Column
 overlayColumn (Overlay _ _ _ _ _ directory _) i =
   Column (AxisCoord (fromIntegral (word directory (4 * i)))) (AxisCoord (fromIntegral (word directory (4 * i + 1))))
+
+-- | The columns that hold an air run, ascending.
+overlayAirColumns ∷ Overlay → [Column]
+overlayAirColumns overlay@(Overlay _ columns _ _ _ _ _) =
+  [overlayColumn overlay i | i ← [0 .. columns - 1], let (_, air, _, _) = sections overlay i, air > 0]
 
 -- | The directory entry of a column, or 'Nothing' for a column with no run.
 overlayFind ∷ Overlay → Column → Maybe Int
@@ -213,16 +230,11 @@ decode palette w
     kind = w `shiftR` 56
     low = w .&. 0x00ffffffffffffff
 
--- | A run's payload word, 0 for an air tag, or 'Nothing' for a cell the palette cannot pack. A mask of zero limits every
--- corner away, and an exact cell with none is no solid: both are air, as an edit retains them.
+-- | A run's payload word, 0 for air, or 'Nothing' for a cell the palette cannot pack.
 encode ∷ Palette → ChangeRun → Maybe Int
-encode palette = \case
+encode palette run = case canonicalRun run of
   Tagged ReplaceAir → Just 0
-  Tagged (ReplaceMask mask)
-    | cornerMaskValue mask == 0 → Just 0
-    | otherwise → Just ((maskKind `shiftL` 56) .|. fromIntegral (cornerMaskValue mask))
-  Exact Air → Just 0
-  Exact (CornerSolid _ mask) | cornerMaskValue mask == 0 → Just 0
+  Tagged (ReplaceMask mask) → Just ((maskKind `shiftL` 56) .|. fromIntegral (cornerMaskValue mask))
   Exact cell → case packCell palette cell of
     Right packed → Just ((exactKind `shiftL` 56) .|. fromIntegral (packedBits packed))
     Left _ → Nothing
@@ -241,34 +253,48 @@ data PackError
     PackUnordered
   | -- | An exact cell of a material the palette does not hold.
     PackUnpackable
+  | -- | The builder has been finished.
+    PackFinished
   deriving stock (Eq, Show)
 
 -- The counters' places.
-columnsAt, airCountAt, payloadCountAt, exactCountAt, lastHiAt, lastWordAt ∷ Int
+columnsAt, airCountAt, payloadCountAt, exactCountAt, lastHiAt, lastWordAt, finishedAt, counterCount ∷ Int
 columnsAt = 0
 airCountAt = 1
 payloadCountAt = 2
 exactCountAt = 3
 lastHiAt = 4
 lastWordAt = 5
+finishedAt = 6
+counterCount = 7
+
+-- | The most columns, air runs or other runs a builder takes: a directory entry's starts and counts are 32-bit fields,
+-- and no array length computed from three capacities this size overflows.
+maxCapacity ∷ Int
+maxCapacity = 1 `shiftL` 30
 
 -- | A builder for at most @columns@ columns, with room for @airRuns@ air runs and @otherRuns@ others. Air runs take two
--- words and the others three, from one array, so any mix of runs that takes no more words fits.
-newBuilder ∷ Palette → Int → Int → Int → ST s (Builder s)
-newBuilder palette columns airRuns otherRuns = do
-  let columnCap = max 0 columns
-      wordCap = 2 * max 0 airRuns + 3 * max 0 otherRuns
-  directory ← newWords (4 * columnCap)
-  body ← newWords wordCap
-  counters ← newWords 6
-  mapM_ (\at → writeWord counters at 0) [0 .. 5]
-  pure (Builder palette columnCap wordCap directory body counters)
+-- words and the others three, from one array, so any mix of runs that takes no more words fits. A capacity above
+-- 2^30 is refused ('PackOverCapacity') before anything is allocated; a negative one is none.
+newBuilder ∷ Palette → Int → Int → Int → ST s (Either PackError (Builder s))
+newBuilder palette columns airRuns otherRuns
+  | any (> maxCapacity) [columns, airRuns, otherRuns] = pure (Left PackOverCapacity)
+  | otherwise = do
+      let columnCap = max 0 columns
+          wordCap = 2 * max 0 airRuns + 3 * max 0 otherRuns
+      directory ← newWords (4 * columnCap)
+      body ← newWords wordCap
+      counters ← newWords counterCount
+      mapM_ (\at → writeWord counters at 0) [0 .. counterCount - 1]
+      pure (Right (Builder palette columnCap wordCap directory body counters))
 
 -- | Add the run @[lo, hi)@ of a column. A column's runs are given together, ascending and disjoint; a run that touches
 -- the one before it with the same value extends it.
 appendRun ∷ Builder s → Column → Int64 → Int64 → ChangeRun → ST s (Either PackError ())
-appendRun (Builder palette columnCap wordCap directory body counters) (Column (AxisCoord x) (AxisCoord y)) lo hi run =
+appendRun (Builder palette columnCap wordCap directory body counters) (Column (AxisCoord x) (AxisCoord y)) lo hi run = do
+  finished ← readWord counters finishedAt
   case encode palette run of
+    _ | finished /= 0 → pure (Left PackFinished)
     Nothing → pure (Left PackUnpackable)
     Just payload → do
       columns ← readWord counters columnsAt
@@ -325,19 +351,24 @@ appendRun (Builder palette columnCap wordCap directory body counters) (Column (A
 -- runs, and both arrays give back their unused tails. A column given twice, apart, is refused.
 finishBuilder ∷ Builder s → ST s (Either PackError Overlay)
 finishBuilder (Builder palette _ wordCap directory body counters) = do
-  columns ← readWord counters columnsAt
-  air ← readWord counters airCountAt
-  others ← readWord counters payloadCountAt
-  exact ← readWord counters exactCountAt
-  duplicated ← sortDirectory directory columns
-  if duplicated
-    then pure (Left PackUnordered)
+  finished ← readWord counters finishedAt
+  if finished /= 0
+    then pure (Left PackFinished)
     else do
-      -- the block moves down (or stays), so an ascending word-by-word copy never overwrites a word it has yet to read
-      let from = wordCap - 3 * others
-          to = 2 * air
-      mapM_ (\k → readWord body (from + k) >>= writeWord body (to + k)) [0 .. 3 * others - 1]
-      Right <$> (Overlay palette columns air others exact <$> freezeWords directory (4 * columns) <*> freezeWords body (2 * air + 3 * others))
+      writeWord counters finishedAt 1
+      columns ← readWord counters columnsAt
+      air ← readWord counters airCountAt
+      others ← readWord counters payloadCountAt
+      exact ← readWord counters exactCountAt
+      duplicated ← sortDirectory directory columns
+      if duplicated
+        then pure (Left PackUnordered)
+        else do
+          -- the block moves down (or stays), so an ascending word-by-word copy never overwrites a word it has yet to read
+          let from = wordCap - 3 * others
+              to = 2 * air
+          mapM_ (\k → readWord body (from + k) >>= writeWord body (to + k)) [0 .. 3 * others - 1]
+          Right <$> (Overlay palette columns air others exact <$> freezeWords directory (4 * columns) <*> freezeWords body (2 * air + 3 * others))
 
 -- | Insertion sort of the directory's entries by column: the entries are few for a read and already ascending for a load
 -- given its columns in order. True when two entries name one column.

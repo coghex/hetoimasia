@@ -10,7 +10,8 @@ import Control.Concurrent.STM (atomically)
 import Control.Exception (evaluate)
 import Control.Monad (foldM, forM, forM_)
 import Control.Monad.ST (stToIO)
-import Data.IORef (newIORef, readIORef)
+import qualified Data.ByteString.Short as SBS
+import Data.IORef (modifyIORef', newIORef, readIORef, writeIORef)
 import Data.Int (Int64)
 import qualified Data.Map.Strict as Map
 import Data.Word (Word64)
@@ -21,6 +22,7 @@ import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord, composeTile, 
 import qualified Hetoimasia.Terrain.Discovery as D
 import Hetoimasia.Terrain.Palette (Palette, emptyPalette, internMaterial)
 import qualified Hetoimasia.Terrain.Query as Q
+import Hetoimasia.Terrain.Resident (emptyResident, materialize)
 import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..))
 import Hetoimasia.Terrain.Runtime.Backed.Backend (Closing (..))
 import Hetoimasia.Terrain.Runtime.Backed.Gather
@@ -130,6 +132,7 @@ shapes =
   , (Shape "a column one run past a chunk, 65 runs" 33 32 1 (\i → alternating air masked (column i 0) 65), 400)
   , (Shape "8,192 mask and exact runs" 0 8192 1 (\i → alternating masked exact (column i 0) 8192), 8)
   , (Shape "8,192 air and mask runs" 4096 4096 1 (\i → alternating air masked (column i 0) 8192), 8)
+  , (Shape "256 touching runs of air under two names" 1 0 1 (\i → [(column i 0, z, if even z then air 0 else Exact Air) | z ← [0 .. 255]]), 400)
   ]
 
 spec ∷ Spec
@@ -187,6 +190,18 @@ spec = describe "what a reader's overlay holds" $ do
     retained 200 cell >>= (`shouldSatisfy` (<= credit))
     retained 1 surface >>= (`shouldSatisfy` (<= credit))
 
+  it "answers a column with runs that keep nothing of the overlay they were read from" $ do
+    let narrow i = do
+          let c = column i 5
+          changes ← packed (alternating masked exact c 8192)
+          -- the answer's list is looked at as an answer's strict field does, and no further, as one nobody has taken is
+          either (fail . show) evaluate (Q.columnRuns Q.defaultQueryLimits source changes c (either (error . show) id (mkZRange 0 4)))
+    found ← narrow 0
+    length found `shouldBe` 4
+    held ← retained 8 narrow
+    -- four runs, not the 196,608 bytes of the overlay's
+    held `shouldSatisfy` (< 1024)
+
   it "holds a load of 16 x 16 x 1, as its gather writes it, within the 18,432 bytes of runs its scratch reserves" $
     H.withEnv $ \env → do
       let ident = Scenes.identFor Scenes.yard
@@ -214,6 +229,34 @@ spec = describe "what a reader's overlay holds" $ do
       (changeIntervalCount overlay, changeColumnCount overlay) `shouldBe` (256, 256)
       -- the arrays the gather allocates at its first step and holds while it reads, at the capacities it gives them
       writing ← retained 1 (\_ → stToIO (newChangesBuilder (siPalette ident) 256 0 256))
+      -- what the load holds while it gathers and while its overlay is delivered, against the reservations it holds then:
+      -- the reader's credit and the job's scratch (its frame, four bytes a decoded cell and the runs)
+      let credits = fromIntegral readerPinnedCacheBytes + fromIntegral (256 + 4 * 256 + reserved)
+      unstarted ← live
+      (pinned, g0) ← either (fail . show) pure (startGatherChanges store ranges)
+      state ← newIORef (g0, Nothing)
+      let stepping peak = do
+            g ← fst <$> readIORef state
+            (g', p) ← stepGather io OwnerRunning pinned g
+            writeIORef state (g', case p of GChanges changes _ → Just changes; _ → Nothing)
+            peak' ← max peak . subtract (fromIntegral unstarted) . fromIntegral <$> (live ∷ IO Word64)
+            case p of
+              GMore → stepping peak'
+              GBlocked wait → atomically wait >> stepping peak'
+              GChanges _ _ → pure peak'
+              _ → fail "the load's gather did not end with its overlay"
+      gathering ← stepping (0 ∷ Double)
+      gathering `shouldSatisfy` (<= credits)
+      -- delivery: every column of the overlay is read into resident detail while the gather is still held
+      delivered ← readIORef state >>= \case
+        (_, Just changes) →
+          either (fail . show) (evaluate . snd) $
+            foldM (\(pal, resident) c → materialize 32 source changes pal resident c (either (error . show) id (mkZRange 0 1))) (siPalette ident, emptyResident) columns
+        _ → fail "no overlay was gathered"
+      delivering ← subtract (fromIntegral unstarted) . fromIntegral <$> (live ∷ IO Word64)
+      _ ← evaluate delivered
+      _ ← readIORef state
+      delivering `shouldSatisfy` (<= (credits ∷ Double))
       writing `shouldSatisfy` (<= fromIntegral reserved)
       held ← retained 4 (const load)
       held `shouldSatisfy` (<= fromIntegral reserved)
@@ -240,5 +283,43 @@ spec = describe "what a reader's overlay holds" $ do
     let sampled = [0, 31 .. length tiles - 1]
     map (regionCell snapshot . (tiles !!)) sampled `shouldBe` map (PartReady . (expected !!)) sampled
     changeIntervalCount changes `shouldBe` 8192
-    held ← retained 4 (\_ → case regionChanges snapshot region of PartReady found → evaluate found; _ → fail "not ready")
-    held `shouldSatisfy` (<= fromIntegral (changesBytes changes + packedOverlayBytes))
+    -- a snapshot of its own for each instance, so no conversion is shared between them
+    let own i = do
+          let shifted = [(column x y, fromIntegral z, fromIntegral z + 1, body (kinds (x + 2 * y + z + i))) | y ← [0 .. 15], x ← [0 .. 15], z ← [0 .. 31 ∷ Int]]
+              part = maybe (error "the region does not pack") id (packTerrain palette region shifted)
+          pure (RegionSnapshot (ArenaId 0) (Revision 1) (Revision 1) 1 source palette (Map.singleton region (RegionCopy (Just part) Nothing (RegionWork 0 0 0 0 0 0))))
+    snapshots ← newIORef =<< traverse own [1 .. 4]
+    inputs ← readIORef snapshots
+    held ← retained 4 (\i → case regionChanges (inputs !! (i - 1)) region of PartReady found → evaluate found; _ → fail "not ready")
+    held `shouldSatisfy` (<= fromIntegral (8192 * replacementRunBytes + 256 * 32 + packedOverlayBytes))
+
+  it "converts a region's bytes holding no more than the packed arrays while it walks them" $ do
+    -- only the part's bytes are alive on both sides of the readings, so their difference is what the conversion holds
+    let region = RegionCoord 0 0 0
+        kind n = if even n then Tagged ReplaceAir else Tagged (ReplaceMask (mask 3))
+        arrays = 4096 * changeIntervalBytes + 4096 * replacementRunBytes + 256 * 32
+    terrain ←
+      evaluate . maybe (error "the region does not pack") id $
+        packTerrain palette region [(column x y, fromIntegral z, fromIntegral z + 1, body (kind z)) | y ← [0 .. 15], x ← [0 .. 15], z ← [0 .. 31 ∷ Int]]
+    seen ← newIORef (0 ∷ Int)
+    peak ← newIORef (0 ∷ Double)
+    unwalked ← live
+    builder ← stToIO (newChangesBuilder palette 256 4096 4096) >>= either (fail . show) pure
+    walked ←
+      walkTerrain palette region (const True)
+        ( \c range run → do
+            written ← stToIO (appendChangeRun builder c range run)
+            modifyIORef' seen (+ 1)
+            n ← readIORef seen
+            -- the last run: the arrays are full and the walk is still on its way
+            if n == 8192 then live >>= \now → writeIORef peak (fromIntegral now - fromIntegral unwalked) else pure ()
+            pure (written == Right ())
+        )
+        terrain
+    walked `shouldBe` True
+    made ← stToIO (finishChanges builder)
+    (changeIntervalCount <$> made) `shouldBe` Right 8192
+    SBS.length terrain `shouldSatisfy` (> 0)
+    fullest ← readIORef peak
+    fullest `shouldSatisfy` (<= fromIntegral (arrays + packedOverlayBytes + 4096))
+    fullest `shouldSatisfy` (>= fromIntegral (arrays - 4096))

@@ -85,10 +85,12 @@ surfaceCursorAt revision = \case
 changesOfGathered ∷ PackedRuns → Either Text Changes
 changesOfGathered packed = either (Left . Text.pack . show) Right $ runST $ do
   let (air, others) = packedRunKinds packed
-  builder ← newChangesBuilder (packedRunPalette packed) (packedRunColumns packed) air others
-  let go [] = finishChanges builder
-      go ((column, range, run) : rest) = appendChangeRun builder column range run >>= either (pure . Left) (const (go rest))
-  go (retainedRuns packed)
+  newChangesBuilder (packedRunPalette packed) (packedRunColumns packed) air others >>= \case
+    Left why → pure (Left why)
+    Right builder → do
+      let go [] = finishChanges builder
+          go ((column, range, run) : rest) = appendChangeRun builder column range run >>= either (pure . Left) (const (go rest))
+      go (retainedRuns packed)
 
 -- | The same changes in the map form an edit rewrites, from reads in any order: a later run replaces what an earlier
 -- one set at the same levels.

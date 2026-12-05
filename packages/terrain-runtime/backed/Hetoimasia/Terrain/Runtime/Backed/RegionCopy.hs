@@ -59,6 +59,7 @@ module Hetoimasia.Terrain.Runtime.Backed.RegionCopy
   , packedTerrain
   , terrainBytes
   , unpackTerrain
+  , walkTerrain
   , terrainRunBytes
   , gatheredRunBytes
   , packKnowledge
@@ -75,16 +76,19 @@ module Hetoimasia.Terrain.Runtime.Backed.RegionCopy
   ) where
 
 import Control.Monad (guard)
+import Control.Monad.ST (runST)
 import Data.Bits (shiftL, shiftR, (.&.))
 import Data.ByteString.Short (ShortByteString)
 import qualified Data.ByteString.Short as SBS
 import Data.Int (Int64)
 import Data.List (sortOn)
+import Data.STRef (modifySTRef', newSTRef, readSTRef)
+import Data.Either (isRight)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Word (Word64, Word8)
 import Hetoimasia.Terrain.Cell (Cell (..), Column (..), ZRange, mkZRange)
-import Hetoimasia.Terrain.Changes (ChangeRun (..), Changes, Replacement (..), changeColumnBytes, packChanges, replacementRunsMeetingLevels)
+import Hetoimasia.Terrain.Changes (ChangeRun (..), Changes, Replacement (..), appendChangeRun, changeColumnBytes, finishChanges, newChangesBuilder, replacementRunsMeetingLevels)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord (..), axisFromInteger, axisValue, decomposeTile)
 import qualified Hetoimasia.Terrain.Discovery as D
 import Hetoimasia.Terrain.Discovery (bodyRetained)
@@ -177,28 +181,38 @@ regionKnowledge snapshot region = case Map.lookup region (rsRegions snapshot) of
 
 -- | A held region's replacement runs as changes in their packed form: what a consumer of many of its cells reads them
 -- from, with 'Hetoimasia.Terrain.Query.cellAt' and the snapshot's source: 16 bytes an air run, 24 another and 32 a
--- column, and no node for either.
+-- column, and no node for either. They are written straight from the snapshot's packed bytes, one run decoded at a
+-- time.
 regionChanges ∷ RegionSnapshot → RegionCoord → RegionPart Changes
-regionChanges snapshot region = case regionTerrain snapshot region of
-  PartNotHeld → PartNotHeld
-  PartUnavailable → PartUnavailable
-  PartReady runs → packedPart (rsPalette snapshot) runs
+regionChanges snapshot region = terrainChanges snapshot region (const True)
 
 -- | What a cell holds as of the snapshot: the source's cell with the replacement run its level lies in
 -- applied (air for an air run, the cell limited to its mask for a mask run, the run's own cell for an exact run), as
--- 'cellAt' answers at the copy's content revision. Only the cell's column is packed to answer it.
+-- 'cellAt' answers at the copy's content revision. Only the cell's column is decoded to answer it.
 regionCell ∷ RegionSnapshot → TileCoord → RegionPart Cell
-regionCell snapshot tile@(TileCoord x y _) = case regionTerrain snapshot (fst (decomposeTile tile)) of
-  PartNotHeld → PartNotHeld
-  PartUnavailable → PartUnavailable
-  PartReady runs → case packedPart (rsPalette snapshot) [run | run@(Column cx cy, _, _) ← runs, cx == x, cy == y] of
+regionCell snapshot tile@(TileCoord x y _) =
+  case terrainChanges snapshot (fst (decomposeTile tile)) (\(Column cx cy) → cx == x && cy == y) of
     PartReady changes → PartReady (cellAt (rsSource snapshot) changes tile)
     PartUnavailable → PartUnavailable
     PartNotHeld → PartNotHeld
 
--- | The packed changes of a copied region's runs.
-packedPart ∷ Palette → [(Column, ZRange, ChangeRun)] → RegionPart Changes
-packedPart palette = either (const PartUnavailable) PartReady . packChanges palette
+-- | The packed changes of the wanted columns of a held region's terrain part.
+terrainChanges ∷ RegionSnapshot → RegionCoord → (Column → Bool) → RegionPart Changes
+terrainChanges snapshot region wanted = case Map.lookup region (rsRegions snapshot) of
+  Nothing → PartNotHeld
+  Just copy → maybe PartUnavailable PartReady (rcTerrain copy >>= packTerrainChanges (rsPalette snapshot) region wanted)
+
+-- | The wanted columns of a packed terrain part as packed changes: one walk of its bytes counts what the arrays must
+-- hold, a second writes each run into them as it is decoded. 'Nothing' for bytes that are no terrain part.
+packTerrainChanges ∷ Palette → RegionCoord → (Column → Bool) → ShortByteString → Maybe Changes
+packTerrainChanges palette region wanted packed = do
+  (columns, air, others) ← terrainKinds region wanted packed
+  runST $
+    newChangesBuilder palette columns air others >>= \case
+      Left _ → pure Nothing
+      Right builder → do
+        walked ← walkTerrain palette region wanted (\column range run → isRight <$> appendChangeRun builder column range run) packed
+        if walked then either (const Nothing) Just <$> finishChanges builder else pure Nothing
 
 -- | What is known of a cell as of the snapshot.
 regionCellKnowledge ∷ RegionSnapshot → TileCoord → RegionPart D.CellKnowledge
@@ -285,33 +299,81 @@ terrainRunBytes = 6
 -- describe a region's runs (a truncated column or run, a tag that is neither a mask, air nor an exact cell, an exact cell that is
 -- not a canonical solid of a material the palette assigns, or a run that is empty or ends outside the region's 32 levels).
 unpackTerrain ∷ Palette → RegionCoord → ShortByteString → Maybe [(Column, ZRange, ChangeRun)]
-unpackTerrain palette region packed = go (SBS.unpack packed)
+unpackTerrain palette region packed = runST $ do
+  found ← newSTRef []
+  walked ← walkTerrain palette region (const True) (\column range run → True <$ modifySTRef' found ((column, range, run) :)) packed
+  if walked then Just . reverse <$> readSTRef found else pure Nothing
+
+-- | The columns, air runs and other runs of the wanted columns of a terrain part, read from its headers and tags with
+-- no cell decoded; 'Nothing' for bytes cut short.
+terrainKinds ∷ RegionCoord → (Column → Bool) → ShortByteString → Maybe (Int, Int, Int)
+terrainKinds region wanted packed = columnAt 0 0 0 0
   where
-    (x0, y0, z0) = origin region
-    go [] = Just []
-    go (index : count : rest) = do
-      let (cy, cx) = fromIntegral index `divMod` 16
-      column ← columnOf (x0 + cx) (y0 + cy)
-      (here, more) ← runs column (fromIntegral count) rest
-      (here <>) <$> go more
-    go _ = Nothing
-    runs _ 0 rest = Just ([], rest)
-    runs column n (lo : hi : tag : rest) = do
+    len = SBS.length packed
+    columnAt off !columns !air !others
+      | off == len = Just (columns, air, others)
+      | off + 2 > len = Nothing
+      | otherwise = do
+          column ← columnIndexed region (SBS.index packed off)
+          runAt (wanted column) (fromIntegral (SBS.index packed (off + 1))) (off + 2) (if wanted column then columns + 1 else columns) air others
+    runAt _ 0 off !columns !air !others = columnAt off columns air others
+    runAt keep n off columns air others
+      | off + 3 > len = Nothing
+      | otherwise =
+          let tag = SBS.index packed (off + 2)
+              next = off + if tag == exactTag then 6 else 3
+              (air', others')
+                | not keep = (air, others)
+                | tag == 0 = (air + 1, others)
+                | otherwise = (air, others + 1)
+           in runAt keep (n - 1 ∷ Int) next columns air' others'
+
+-- | Visit the runs of the wanted columns of a terrain part in order, decoding one at a time, until the visitor answers
+-- 'False'. 'False' when it did, or for bytes that are no terrain part.
+walkTerrain ∷ Monad m ⇒ Palette → RegionCoord → (Column → Bool) → (Column → ZRange → ChangeRun → m Bool) → ShortByteString → m Bool
+walkTerrain palette region wanted visit packed = columnAt 0
+  where
+    len = SBS.length packed
+    (_, _, z0) = origin region
+    columnAt off
+      | off == len = pure True
+      | off + 2 > len = pure False
+      | otherwise = case columnIndexed region (SBS.index packed off) of
+          Nothing → pure False
+          Just column → runAt column (wanted column) (fromIntegral (SBS.index packed (off + 1))) (off + 2)
+    runAt _ _ 0 off = columnAt off
+    runAt column keep n off
+      | off + 3 > len || (SBS.index packed (off + 2) == exactTag && off + 6 > len) = pure False
+      | otherwise =
+          let next = off + if SBS.index packed (off + 2) == exactTag then 6 else 3
+              rest = runAt column keep (n - 1 ∷ Int) next
+           in if not keep
+                then rest
+                else case decodeRun off of
+                  Nothing → pure False
+                  Just (range, run) → visit column range run >>= \more → if more then rest else pure False
+    decodeRun off = do
+      let lo = SBS.index packed off
+          hi = SBS.index packed (off + 1)
+          byte k = fromIntegral (SBS.index packed (off + k))
       guard (lo < hi && hi <= 32)
       range ← either (const Nothing) Just (mkZRange (toInteger (z0 + fromIntegral lo)) (toInteger (z0 + fromIntegral hi)))
-      (retained, rest') ← case tag of
-        0 → Just (Tagged ReplaceAir, rest)
+      retained ← case SBS.index packed (off + 2) of
+        0 → Just (Tagged ReplaceAir)
         t
-          | t == exactTag → case rest of
-              a : b : c : more → do
-                bits ← either (const Nothing) Just (mkPackedBits ((fromIntegral a `shiftL` 16) + (fromIntegral b `shiftL` 8) + fromIntegral c))
-                cell ← either (const Nothing) Just (unpackCell palette bits)
-                if cell == Air then Nothing else Just (Exact cell, more)
-              _ → Nothing
-          | otherwise → (\mask → (Tagged (ReplaceMask mask), rest)) <$> either (const Nothing) Just (mkCornerMask (fromIntegral t))
-      (others, final) ← runs column (n - 1 ∷ Int) rest'
-      pure ((column, range, retained) : others, final)
-    runs _ _ _ = Nothing
+          | t == exactTag → do
+              bits ← either (const Nothing) Just (mkPackedBits ((byte 3 `shiftL` 16) + (byte 4 `shiftL` 8) + byte 5))
+              cell ← either (const Nothing) Just (unpackCell palette bits)
+              if cell == Air then Nothing else Just (Exact cell)
+          | otherwise → Tagged . ReplaceMask <$> either (const Nothing) Just (mkCornerMask (fromIntegral t))
+      pure (range, retained)
+
+-- | The column a part's index byte names: @16 * y + x@ within its region.
+columnIndexed ∷ RegionCoord → Word8 → Maybe Column
+columnIndexed region index = columnOf (x0 + cx) (y0 + cy)
+  where
+    (x0, y0, _) = origin region
+    (cy, cx) = fromIntegral index `divMod` 16
 
 -- | Pack a region's knowledge: the number of classes (two bytes), then each class's run count and each
 -- run's first level relative to the region's floor and its knowledge's code, then (only when there is

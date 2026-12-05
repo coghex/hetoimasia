@@ -363,11 +363,13 @@ stepGather io closing store g = case gFetch g of
     | otherwise → case gColumns g of
         [] → case gSink g of
           Nothing → pure (g, GDone (PackedRuns palette (gRuns g)))
-          Just sink → do
-            builder ← opened sink
-            stToIO (finishChanges builder) >>= \case
-              Right changes → pure (g {gSink = Just (Open builder)}, GChanges changes (gKept g))
+          Just sink →
+            opened sink >>= \case
               Left why → pure (g, GFailed (unpackable why))
+              Right builder →
+                stToIO (finishChanges builder) >>= \case
+                  Right changes → pure (g {gSink = Just (Open builder)}, GChanges changes (gKept g))
+                  Left why → pure (g, GFailed (unpackable why))
         (column, from, to) : rest →
           -- A COLUMN IS READ ONLY OVER THE LEVELS ITS REQUEST NEEDS: from the run at or below the range's
           -- floor (a run that began below it may reach into it), up to the first run that starts at or past
@@ -393,12 +395,13 @@ stepGather io closing store g = case gFetch g of
                             else case gSink g of
                               Nothing → pure (advanced g')
                               -- a load writes the step's runs into its overlay, and keeps none of them
-                              Just sink → do
-                                builder ← opened sink
-                                written ← sinkRuns builder column (reverse (stGroup done))
-                                pure $ case written of
-                                  Right () → advanced g' {gSink = Just (Open builder)}
-                                  Left why → (g, GFailed (unpackable why))
+                              Just sink →
+                                opened sink >>= \case
+                                  Left why → pure (g, GFailed (unpackable why))
+                                  Right builder →
+                                    sinkRuns builder column (reverse (stGroup done)) >>= \case
+                                      Right () → pure (advanced g' {gSink = Just (Open builder)})
+                                      Left why → pure (g, GFailed (unpackable why))
                 ReadNeeds page
                   | Just cause ← Map.lookup page (gRefused g) → pure (g, GFailed (HandlePausedFor cause))
                   | windowSize (gWindow g) >= gPin g →
@@ -422,7 +425,7 @@ stepGather io closing store g = case gFetch g of
     palette = windowPalette (gWindow g)
     steppedFrom x = Stepped 0 Before False [] 0 (gRuns x) 0 False False Nothing
     opened = \case
-      Open builder → pure builder
+      Open builder → pure (Right builder)
       Unopened columns runs → stToIO (newChangesBuilder palette columns 0 runs)
     -- a run that only names a void changes no cell
     sinkRuns _ _ [] = pure (Right ())
