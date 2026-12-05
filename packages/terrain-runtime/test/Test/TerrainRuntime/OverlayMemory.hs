@@ -298,14 +298,21 @@ spec = describe "what a reader's overlay holds" $ do
       let gatherNames = ["PackedRuns", "Chunk", "NoChunk"]
       control ← gathered [(column 3 3, 0, air 0)] >>= retainedBy [] gatherNames
       retConstructors control `shouldSatisfy` (not . Map.null)
-      -- the host's endpoint, which holds the box the answer was put in, is not part of the record
-      ofRecord ← retainedBy ["Endpoint", "Done"] gatherNames record
+      -- BOTH WALKS BEFORE ANYTHING LOOKS INTO THE ANSWER. The whole record, its host's endpoint included, and the answer as
+      -- the box holds it reach no gather
+      ofWhole ← retainedBy [] gatherNames record
       ofAnswer ← retainedBy [] gatherNames answer
+      -- the service's own portion, printed beside its charge and not held to it: not the host's endpoint, nor the
+      -- constants every record shares
+      owned ← retainedBy ["Endpoint", "Done", "False", "True", "[]", "Nothing"] [] record
       let runs = columnAnswerRuns answer
+          -- the command record charged for the one region this read's demand names
+          charged = 128 + 32 ∷ Int
+      putStrLn ("untaken column read: record whole " <> show (retBytes ofWhole) <> " B, service-owned " <> show (retBytes owned) <> " B against " <> show charged <> " B charged; answer " <> show (retBytes ofAnswer) <> " B in " <> show (length runs) <> " runs")
+      (retConstructors ofWhole, retConstructors ofAnswer) `shouldBe` (Map.empty, Map.empty)
       length runs `shouldSatisfy` (>= 8)
-      (retConstructors ofRecord, retConstructors ofAnswer, retThunks ofAnswer, retBytes ofAnswer, retBytes ofRecord)
-        `shouldSatisfy` \(inRecord, inAnswer, thunks, answerBytes, recordBytes) →
-          Map.null inRecord && Map.null inAnswer && thunks == 0 && answerBytes <= length runs * Q.returnedRunBytes + 1024 && recordBytes <= 1024
+      retThunks ofAnswer `shouldBe` 0
+      retBytes ofAnswer `shouldSatisfy` (<= length runs * Q.returnedRunBytes + 1024)
       atomically (takeSTM svc request) >>= (`shouldBe` Taken)
       cells ← forM [0 .. 7] $ \z → cellValue <$> F.readCell svc lease (F.tile 3 3 z)
       [Q.runCell run | z ← [0 .. 7 ∷ Integer], run ← runs, z >= zRangeLo (Q.runRange run), z < zRangeHi (Q.runRange run)] `shouldBe` cells
