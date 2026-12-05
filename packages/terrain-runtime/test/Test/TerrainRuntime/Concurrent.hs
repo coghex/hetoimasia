@@ -31,6 +31,7 @@ import Test.TerrainRuntime.Output (printLine)
 import qualified Test.TerrainRuntime.OutputSpec as OutputSpec
 import qualified Test.TerrainRuntime.Basic as Basic
 import qualified Test.TerrainRuntime.Budgets as Budgets
+import qualified Test.TerrainRuntime.ClientBatchSpec as ClientBatchSpec
 import qualified Test.TerrainRuntime.Closure as Closure
 import qualified Test.TerrainRuntime.Credits as Credits
 import qualified Test.TerrainRuntime.Hardening as Hardening
@@ -108,6 +109,7 @@ entries ∷ [Entry]
 entries =
   [ Entry "Isolation" (Alone "the harness's own examples: they set the capability count to prove their guards") Isolation.spec
   , Entry "OutputSpec" (Alone "the oracle of the printed lines runs nested runners at their own job counts") OutputSpec.spec
+  , Entry "ClientBatch" (Alone "the client batch's own examples: nested runners over synthetic clients") ClientBatchSpec.spec
   , Entry "Basic" (Concurrent "drives the production service: its owner thread and its arbitration") Basic.spec
   , Entry "Races" (Concurrent "cancellation and closure against the owner, ordered by gates") Races.spec
   , Entry "Budgets" (Concurrent "concurrent admissions and credits on owned threads") Budgets.spec

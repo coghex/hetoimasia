@@ -8,12 +8,12 @@ import System.Exit (ExitCode (..), exitWith)
 import System.IO (hPutStrLn, stderr)
 import Test.TerrainRuntime.Capabilities (resolvePassFromEnvironment)
 import qualified Test.TerrainRuntime.CapabilityControl as CapabilityControl
-import Test.Hspec.Runner (Config (..), evaluateSummary, runSpec)
+import Test.Hspec.Runner (Config (..), evalSpec, evaluateSummary, runSpec, runSpecForest, toSummary)
 import Test.TerrainRuntime.Output (globalOutput, printLine)
 import Test.TerrainRuntime.Runner (defaultJobs, suiteConfig)
 import qualified Test.TerrainRuntime.Spec as Spec
 
--- | The runner's concurrency is the number of parallel jobs: at most eight, and no more than the processors; @--jobs N@ on
+-- | The runner's concurrency is the number of parallel jobs: at most sixteen, and no more than the processors; @--jobs N@ on
 -- the command line replaces it. The capability count is made equal to it for the parallel group, which is first in the tree
 -- ("Test.TerrainRuntime.Parallel"); the spec returns to one capability before every sequential example
 -- ("Test.TerrainRuntime.Isolation"). The concurrent set runs once more, last, on the multi-capability pass's count
@@ -50,7 +50,9 @@ suite = do
   let jobs = max 1 (fromMaybe 1 (configConcurrentJobs config))
   setNumCapabilities jobs
   printLine ("RUNNER jobs=" <> show jobs <> " capabilities=" <> show jobs <> " (at start " <> show startCaps <> ", processors " <> show processors <> ", default jobs " <> show defaults <> ")")
-  summary ← withArgs [] (runSpec (Spec.spec pass) config)
+  -- the spec's own changes to the configuration are applied ('runSpec' would drop them): the client examples learn the
+  -- selection through one ("Test.TerrainRuntime.ClientBatch")
+  summary ← withArgs [] (evalSpec config (Spec.spec pass) >>= \(configured, forest) → toSummary <$> runSpecForest forest configured)
   evaluateSummary summary
   where
     refuse why = hPutStrLn stderr ("terrain-runtime-tests: " <> why) >> exitWith (ExitFailure 2)

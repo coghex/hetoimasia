@@ -64,11 +64,15 @@ pausedOn svc lease = do
     StoragePaused conditions → conditions
     StorageReady → []
 
+-- | The first @n@ columns of the square of 16 by 16, taken in x and then y: column (3, 4) is among them from 53 on.
+columnsOf ∷ Int → [(Integer, Integer)]
+columnsOf n = take n [(x, y) | x ← [0 .. 15], y ← [0 .. 15]]
+
 -- | A service whose backend's native calls pass a harness probe, with one arena whose store holds
--- history in 256 columns (so its tree has several pages, and a read of column (3, 4) reads more than
--- one).
+-- history in 116 columns: the fewest of 'columnsOf' whose tree has a read of column (3, 4) read more
+-- than one page (at 115 it reads one).
 withTree ∷ (H.Probe → Paths → Service → ArenaLease → IO ()) → IO ()
-withTree = withArenaPaths [(x, y) | x ← [0 .. 15], y ← [0 .. 15]]
+withTree = withArenaPaths (columnsOf 116)
 
 -- | The pages each request's pinned read submitted, newest first ('PointGatherPage').
 newtype Paths = Paths (TVar [Point])
@@ -167,10 +171,11 @@ spec = describe "Recovery decided like publication" $ do
       _ ← removeCell' svc lease (tile 3 4 3)
       pure ()
 
+  -- 233 columns with a second run each: the fewest of 'columnsOf' whose reads below reach nine distinct pages (232 give eight)
   it "keeps no more than eight failures of a condition, and then answers it remaining until the arena is closed, never probing it" $
-    withTree $ \probe recorded svc lease → do
+    withArenaPaths (columnsOf 233) $ \probe recorded svc lease → do
       -- a second run in every column: the tree has more leaves
-      mapM_ (\(x, y) → removeCell' svc lease (tile x y 2)) [(x, y) | x ← [0 .. 15], y ← [0 .. 15]]
+      mapM_ (\(x, y) → removeCell' svc lease (tile x y 2)) (columnsOf 233)
       waitDrain (backedQuiescentSTM svc >>= check)
       -- nine distinct pages, each one a column's read reads
       paths ← mapM (\(x, y) → fmap (\ps → [(o, (x, y)) | o ← ps]) (pagesRead recorded svc lease (tile x y 6))) [(x, y) | x ← [0, 3 .. 15], y ← [0, 3 .. 15]]

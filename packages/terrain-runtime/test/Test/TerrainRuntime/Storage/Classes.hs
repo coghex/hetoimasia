@@ -416,8 +416,21 @@ matrix =
 sweepClass :: Spec
 sweepClass = describe "(C) every native resource has an owner at every instant" $
   it "keeps descriptors, tracking and allocation consistent, and the service never counts less than the descriptors may hold, for each native call at each stage under every exit and both platform facts about a failed close" $ do
-    cases <- forM [CloseReleasesOnFailure, CloseNotEstablished] $ \fact -> forM matrix $ \(stage, name, match, occurrence, prelude) ->
-      forM [minBound .. maxBound] $ \inj -> do
+    -- WHERE THE SECOND PLATFORM FACT CAN CHANGE THE OUTCOME. The service reads the fact in one place ('classifyHeld', called by
+    -- 'classifiedClose', its only native close) and uses it only when that close RETURNED an errno: a raise is held and a
+    -- success is not, under either fact. The harness's own record of a descriptor reads it at the same point only. A close returns
+    -- an errno here only when the injection puts one there, which takes a row whose native call is the close (the SClose row
+    -- and the three cleanup closes of an open; no row's own rules touch the close) under 'Typed' or 'ErrnoAfter'. Every other
+    -- case makes its closes succeed or raise: 'Thrown', 'BeforeThrown', 'AfterThrown' and 'AfterAsync' raise, 'Cancelled\''
+    -- and 'NoFault' leave the close to succeed, and a row of another call never fails one. So those run under one fact.
+    let injections = [minBound .. maxBound] :: [Injection]
+        errnoExits = [Typed, ErrnoAfter]
+        bothFacts = [CloseReleasesOnFailure, CloseNotEstablished]
+        factsFor match inj
+          | match OpCloseFile && inj `elem` errnoExits = bothFacts
+          | otherwise = take 1 bothFacts
+    ran <- fmap concat . forM matrix $ \(stage, name, match, occurrence, prelude) ->
+      fmap concat . forM injections $ \inj -> forM (factsFor match inj) $ \fact -> do
         baseline <- openFdCount
         putStrLn ("  sweep case: " <> show fact <> " / " <> show stage <> " / " <> name <> " / " <> show inj) >> hFlush stdout
         -- a FAILING native close is kept by the service whoever asked for it: the scope ends with that labelled failure
@@ -429,9 +442,16 @@ sweepClass = describe "(C) every native resource has an owner at every instant" 
         (if ends then withEnvEndingWithKeptFailureWith defaultOptions {eoCloseFact = fact} (\env -> runCase env fact stage match occurrence prelude inj heldOpen (name == "set length (rollback after a failure)" || "rollback after" `isPrefixOf` name || "over-reporting" `isInfixOf` name)) >> pure () else withEnvWith defaultOptions {eoCloseFact = fact} $ \env -> runCase env fact stage match occurrence prelude inj heldOpen (name == "set length (rollback after a failure)" || "rollback after" `isPrefixOf` name || "over-reporting" `isInfixOf` name))
         fdsAfter <- openFdCount
         ((show fact, show stage, name, show inj), fdsAfter) `shouldBe` ((show fact, show stage, name, show inj), baseline)
-        pure ()
-    length (concat (concat cases)) `shouldBe` 2 * length matrix * length [minBound .. maxBound :: Injection]
-    putStrLn ("sweep: " <> show (length matrix) <> " native calls at their stages x " <> show (length [minBound .. maxBound :: Injection]) <> " exits (success, errno, errno after the effect, a raise before, a raise inside the call, after the effect: thrown, async, and a cancellation) x 2 platform facts = " <> show (length (concat (concat cases))) <> " cases")
+        pure (stage, name, inj, fact)
+    -- every row under every exit, and both facts for each errno exit of each row that fails a close (named here by the rows
+    -- themselves, not by the choice above)
+    let exits = [(stage, name, inj) | (stage, name, _, _, _) <- matrix, inj <- injections]
+        failedCloses = [(stage, name, inj, fact) | (stage, name, _, _, _) <- matrix, stage == SClose || (stage == SOpen && "close" `isPrefixOf` name), inj <- errnoExits, fact <- bothFacts]
+        exitsRun = [(stage, name, inj) | (stage, name, inj, _) <- ran]
+    filter (`notElem` exitsRun) exits `shouldBe` []
+    failedCloses `shouldSatisfy` (not . null)
+    filter (`notElem` ran) failedCloses `shouldBe` []
+    putStrLn ("sweep: every native call at its stages (" <> show (length matrix) <> " rows) under every exit (success, errno, errno after the effect, a raise before, a raise inside the call, after the effect: thrown, async, and a cancellation), and both platform facts for the errno exits of the rows that fail a close: " <> show (length ran) <> " cases")
   where
     runCase :: Env -> CloseFact -> Stage -> (NativeOp -> Bool) -> Int -> (Probe -> IO ()) -> Injection -> Bool -> Bool -> IO ()
     runCase env fact stage match occurrence prelude inj heldOpen liar
