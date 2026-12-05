@@ -97,14 +97,15 @@ TRA-5 (#641) at the manager's authorization under the owner's 2026-11-09 decisio
 
 * `stagedEditEffect service request` answers what the edit the request has **staged** will do at its commit, by the one function the commit
   itself decides by (`editEffect`, applied to the arena as it is now): `StagedAdvances` (a removal of a cell, a narrowing that wins, or a
-  replacement that changes a cell and may be placed: the arena's revision advances by one), `StagedUnchanged` (a removal of air, or a
+  replacement that changes a cell, whether the detour test certifies it or it [seals](#conditional-replacement): the arena's revision
+  advances by one), `StagedUnchanged` (a removal of air, or a
   replacement asking for what its cells hold, which commits as unchanged at the revision it finds),
   `StagedStale` (the commit settles a failure that carries no revision: `stale_view` for a narrowing whose observed cell is not the cell now
   or a replacement whose observed cells are not the cells now, or an edit whose revision precondition the arena has moved past,
-  `MaySeal` for a replacement the detour test refuses, and `IdentityConflict` for an operation identity held for another
+  and `IdentityConflict` for an operation identity held for another
   request; to a host's eligibility they are one answer, since there is no revision to withhold it for), `StagedReplay` (a receipted request
   answered by a retained receipt: it advances nothing), and `Nothing` for any request that has staged no edit (a read, an open or an
-  attach, one not yet staged, a replacement whose cells are being compared again after a store publication, one settled, or another service's). `stagedRemovalChanges` is its coarse view: `Just True` for
+  attach, one not yet staged, a replacement whose cells are being compared again after a store publication other than a step of its own build, one settled, or another service's). `stagedRemovalChanges` is its coarse view: `Just True` for
   `StagedAdvances`, `Just False` for the others. A host's eligibility callback uses it to decide, before the commit, whether an edit needs
   a revision the host cannot publish, so that an edit that settles at the revision it finds, a failure included, is not withheld for one.
 * `serviceAdmitting service` answers whether the service is running and its parent session open. A host asks it where a permanent
@@ -243,7 +244,14 @@ reclamation) takes one grant in every `internalTurn` (3) explicit grants while a
 explicit removal waits, and its turns rotate over each arena's reclamation and discovery, starting after
 the one granted last, so neither kind nor any arena keeps another from its turns (maintenance another
 transaction needs first goes ahead of every choice, and so does the maintenance that makes [room for the next edit](#ordered-lookups)). Reads of other arenas, loads and borrowed snapshots continue
-while a write is outstanding. Pending opens and
+while a write is outstanding.
+
+A [sealing replacement](#conditional-replacement) takes the writer one transaction at a time: each step of its closure build, and the
+switch, is an explicit grant, with its host's eligibility read for each, so discovery and reclamation keep their turns between steps. It
+is ordered as a removal is: while eligible, a later edit of its arena waits for it, and while its host withholds eligibility it holds up
+no other command. A discovery batch of its arena that publishes between two steps ends the build, and the request is compared again and
+prepared from the current records; from then the arena's discovery waits while that request's next build is live and its host eligible, so
+discovery has the writer again no later than the end of that build. Pending opens and
 attaches order among themselves the same way. An attach is decided in its own
 commit against the names that have settled, so a pending open is invisible to it.
 
@@ -277,9 +285,23 @@ The table is charged whole in the retained bank when the open that creates its a
 | The request is well formed, for a free identity | `RefusedInvalid`, nothing retained |
 | A receipt slot is free | `RefusedBusy BusyReceipts`, nothing reserved |
 | The incarnation, the content revision and every observed cell | `StaleView`, nothing changed |
-| The [detour test](../terrain/README.md#replacing-cells), when a cell adds solid | `MaySeal`, neither cell staged |
+| The [detour test](../terrain/README.md#replacing-cells), when a cell adds solid | Not a failure: a request it does not certify seals, below |
 
-`MaySeal` and `StaleView` release the reservation, so the identity is fresh again, and change no cell, knowledge, revision or receipt. A request that only adds void always passes the detour test. The outcome is decided on the arena as at settlement: a replacement whose revision the arena has moved past gives back its reservations and reads nothing more (a read in progress is cancelled, and a storage pause does not end it), is staged again and settles `StaleView` when its host grants it; a publication that leaves the content revision alone (discovery, reclamation) also has it compared and checked again, and it commits once or settles `MaySeal`. A limits profile whose explicit reserve cannot hold two cells ([validated limits](../terrain/README.md#validated-limits)) refuses a two-cell replacement.
+`StaleView` releases the reservation, so the identity is fresh again, and changes no cell, knowledge, revision or receipt. A request that only adds void always passes the detour test. The outcome is decided on the arena as at settlement: a replacement whose revision the arena has moved past gives back its reservations and reads nothing more (a read in progress is cancelled, and a storage pause does not end it), is staged again and settles `StaleView` when its host grants it; a publication that leaves the content revision alone (discovery, reclamation) also has it compared and checked again, and it commits once. A limits profile whose explicit reserve cannot hold two cells ([validated limits](../terrain/README.md#validated-limits)) refuses a two-cell replacement.
+
+**Sealing.** A replacement the detour test does not certify, of one entry or two, commits once the store has [built its closure](#preparing-a-closure), which may take several transactions. A step of the build is private: no cell, revision, knowledge, receipt or settlement shows it, and the request stays reserved (a second submission is `RefusedBusy BusyReceipts`, an acknowledgment `NotSettled`). The switch is the commit, one decision like any other edit's: it installs the candidate, patches each changed cell, advances the content revision once (the knowledge revision if the candidate's differs), settles the receipt and delivers the success. It consumes the pending obligations inside the rebuilt domain and keeps the rest. Until then:
+
+| What happens first | The request |
+| --- | --- |
+| It is cancelled, or its lease released | `Cancelled`, nothing of it published |
+| The arena closes | `ArenaClosed` |
+| The content revision moves | `StaleView`, the other commit intact |
+| A publication that leaves content alone ends the build | compared again, and prepared from the current records |
+| The backing cannot hold the build, at its first step or a later one | `storage_full` with the needed and available figures, and the pause it brings |
+| A write or read of it fails, or its records fail their checks | `storage_io` / `storage_integrity` |
+| Its change does not fit a discovery limit | `AtCapacity`, no pause |
+
+A build ends with its request. The owner ends one that no request wants before anything else of the arena takes the slot, and gives its pages back wherever the pause rules let reclamation run: after a capacity refusal, and otherwise after `retryArena`, or with the arena. A request that waits for what an earlier build left, or for a reader of the pages a switch replaced, settles nothing; internal work and other arenas go on. `MaySeal` stays in the vocabulary and is no longer produced.
 
 **Application recovery.** Choose one operation identity per logical operation and, before asking, record under it the cells (observed and final) and what the operation is worth. On success record the credit under the identity, then acknowledge. If the reply is lost, ask again with the same identity and request: the original receipt answers, whatever has changed since. The store and the receipt table end with the arena, and the engine keeps no journal across sessions: to rebuild, replay the application's own log against the new incarnation, naming its incarnation and revision with the logged cells, and credit an identity only if it is not credited already. A failed comparison earns nothing.
 
@@ -579,7 +601,7 @@ the stores only after the borrowers finish.
 | A narrowing that is no narrowing: air, a side identity other than 0, a corner solid of mask 0, a target that equals or adds a corner | `RefusedInvalid` before admission |
 | A narrowing or replacement whose observed cell is not the cell now, or whose precondition is stale | `StaleView` (settled), nothing changed |
 | A replacement that is no replacement: a corner solid of mask 0, or a cell of a material the source does not declare | `RefusedInvalid` before admission |
-| A replacement that adds solid where it could sever a way through | `MaySeal` (settled), nothing changed (see [Conditional replacement](#conditional-replacement)) |
+| A replacement that adds solid where it could sever a way through | Not a failure: it [seals](#conditional-replacement). `MaySeal` is no longer produced |
 | A removal, narrowing or replacement whose published change would not fit what is left of a discovery limit (pending obligations, retained bytes) | `AtCapacity` (settled) naming the resource: nothing changed, its credits and receipt reservation released, no pause. The service never retries it; the caller may submit the edit again. It counts as an explicit grant of the writer, so queued edits do not keep discovery from its turn. Internal work that does not fit stays pending until the committed version moves |
 | Column range over 8,192 levels (refused in constant time, before any region is enumerated), a name that is empty or over 256 characters, a borrow naming more regions than a hold may, coordinates outside the extent | `RefusedInvalid` before admission |
 | A regional snapshot naming no region, a region twice, a region of unsupported coordinates or more regions than a hold may | `RefusedInvalid` before admission |
@@ -1125,6 +1147,8 @@ contract's "Missing data and replay".
 | Records read together that contradict each other, a header that miscounts its finished obligations, or a candidate's that miscounts its bytes | an `Integrity` refusal, before anything is staged |
 | A build whose stored request is not the one it began with (the roots keep that one), or whose candidate does not hold the cells it asks for | an `Integrity` refusal at the switch: the committed version stands |
 | A stored number outside the range its writer produces (`Internal.Ranges`, through which every stored number is read), a boundary count that would leave its range, or a run of exact air in any record (a request may ask for air) | an integrity failure: nothing is added, written or answered |
+
+The service prepares a [sealing replacement](#conditional-replacement) this way and no other.
 
 The records of a build are the owner's: no reader, lookup or replay reads them. A page the candidate made and a base page it replaced are each listed in
 the work tree, which every proof that a page is free consults.
