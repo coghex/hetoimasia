@@ -63,6 +63,22 @@ The local figures were not re-measured at `1c51df91`. `3f682f0f` also had
 live-heap readings and were removed, so the local time at `1c51df91` is expected
 to be higher.
 
+## The CI figure at 540 s and a first setup cut
+
+Issue #806, PR #811, code head `930080b3`; same machine and first command above. The owner's decision on that issue made
+the CI "Finished in" figure 540 s; the 240 s and 10 s figures stand, and this step reports them without having to meet
+them. The two `Backed.Txn` examples that read a 520- and a 600-column store now build it in bulk
+(`Regional.directStore`); in the master run they took 23.7 s over both passes, and 0.7 s run alone afterwards.
+
+| Run | Head | Result | Load | Budget |
+| --- | --- | --- | --- | --- |
+| Whole process, local, master (`--test-option=--times` added) | `dc8c8108` | 491.7 s (Hspec 486.0 s), 0 failures | 22 to 36 | 240 s |
+| Whole process, local | `930080b3` | 363.3 s (Hspec 359.8 s), 2,143 examples, 0 failures | 10 to 18 | 240 s: 123.3 s over |
+| No example selected | `930080b3` | 2.8 s, 0 examples, 0 fixtures built | 17 | 10 s: met |
+
+The two whole-process figures ran under different loads, so their difference does not measure the cut. CI's figure for
+the final head is on the pull request.
+
 ## Representatives: routine and full parameters
 
 Every reduced family keeps every assertion of the original. A class stated
