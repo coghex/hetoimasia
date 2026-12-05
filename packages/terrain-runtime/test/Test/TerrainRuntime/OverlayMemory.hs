@@ -6,7 +6,7 @@
 -- is shared between instances or kept from before the first reading.
 module Test.TerrainRuntime.OverlayMemory (spec) where
 
-import Control.Concurrent.STM (atomically)
+import Control.Concurrent.STM (atomically, check, readTMVar)
 import Control.Exception (evaluate)
 import Control.Monad (foldM, forM, forM_)
 import Control.Monad.ST (stToIO)
@@ -19,14 +19,26 @@ import Data.Word (Word64)
 import System.IO.Unsafe (unsafePerformIO)
 import GHC.Conc (getAllocationCounter)
 import GHC.Stats (GCDetails (..), RTSStats (..), getRTSStats)
-import Hetoimasia.Terrain.Cell (Cell (..), Column, MaterialId, mkColumn, mkMaterialId, mkZRange)
+import Hetoimasia.Terrain.Cell (Cell (..), Column, MaterialId, mkColumn, mkMaterialId, mkZRange, zRangeHi, zRangeLo)
 import Hetoimasia.Terrain.Changes
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord, composeTile, mkLocalCoord, tileCoord)
 import qualified Hetoimasia.Terrain.Discovery as D
 import Hetoimasia.Terrain.Palette (Palette, emptyPalette, internMaterial)
 import qualified Hetoimasia.Terrain.Query as Q
 import Hetoimasia.Terrain.Resident (emptyResident, materializeColumns)
-import Hetoimasia.Terrain.Runtime (await, columnAnswerRuns, columnAt, defaultConfig)
+import Hetoimasia.Terrain.Runtime
+  ( Answer (..)
+  , CellAnswer (cellValue)
+  , Settlement (..)
+  , backedQuiescentSTM
+  , columnAnswerRuns
+  , defaultConfig
+  , inspectBacked
+  , inspectEditBankSTM
+  , inspectRequestSTM
+  )
+import Hetoimasia.Terrain.Runtime.Settlement (TakeOutcome (..), arrivalEndpoint, columnWith, takeSTM)
+import qualified Hetoimasia.Terrain.Runtime.Store.Internal.Admission as A
 import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..))
 import Hetoimasia.Terrain.Runtime.Backed.Backend (Closing (..))
 import Hetoimasia.Terrain.Runtime.Backed.Gather
@@ -261,18 +273,42 @@ spec = describe "what a reader's overlay holds" $ do
     taking `shouldSatisfy` (>= 8193 * 24)
     taking `shouldSatisfy` (<= credit)
 
-  it "stages a native column read's answer whole, holding nothing it was read from, before its caller looks at it" $
+  it "settles a native column read holding nothing of what it gathered, in its answer or its record, before it is taken" $
     F.withService defaultConfig $ \svc → do
       (_, lease) ← F.openMain svc "main"
       mapM_ (\z → F.removeCell' svc lease (F.tile 3 3 z)) [0, 2, 4, 6]
-      -- awaiting takes the answer without looking into it: the walk below sees what the owner staged, the read's
-      -- credit and runs long gone
-      answer ← F.okOf (columnAt svc lease (F.column 3 3) (F.range 0 8)) >>= await svc >>= F.expectSuccess
-      held ← retainedBy [] [] answer
-      let runs = length (columnAnswerRuns answer)
-      runs `shouldSatisfy` (>= 8)
-      retThunks held `shouldBe` 0
-      retBytes held `shouldSatisfy` (<= runs * Q.returnedRunBytes + 1024)
+      -- the read is then the service's only work, so what the bank holds pinned after it is what it held before
+      F.waitDrain (backedQuiescentSTM svc >>= check)
+      pinned ← A.lgCachePinned <$> atomically (inspectEditBankSTM svc)
+      (endpoint, box) ← arrivalEndpoint
+      request ← F.okOf (columnWith svc endpoint lease (F.column 3 3) (F.range 0 8))
+      -- settled and not taken: the settlement, the bank and the request's record read in one transaction
+      (settlement, held, found) ← F.waitDrain $ do
+        settled ← readTMVar box
+        bank ← inspectEditBankSTM svc
+        record ← inspectRequestSTM svc request
+        pure (settled, A.lgCachePinned bank, record)
+      held `shouldBe` pinned
+      inspectBacked svc >>= (`shouldBe` [])
+      record ← maybe (fail "the untaken request has no record") (evaluate . snd) found
+      answer ← case settlement of
+        Succeeded (AColumn answer) → pure answer
+        other → fail ("the column read settled as " <> show other)
+      -- a gather's own constructors, which the walk does find in a gather
+      let gatherNames = ["PackedRuns", "Chunk", "NoChunk"]
+      control ← gathered [(column 3 3, 0, air 0)] >>= retainedBy [] gatherNames
+      retConstructors control `shouldSatisfy` (not . Map.null)
+      -- the host's endpoint, which holds the box the answer was put in, is not part of the record
+      ofRecord ← retainedBy ["Endpoint", "Done"] gatherNames record
+      ofAnswer ← retainedBy [] gatherNames answer
+      let runs = columnAnswerRuns answer
+      length runs `shouldSatisfy` (>= 8)
+      (retConstructors ofRecord, retConstructors ofAnswer, retThunks ofAnswer, retBytes ofAnswer, retBytes ofRecord)
+        `shouldSatisfy` \(inRecord, inAnswer, thunks, answerBytes, recordBytes) →
+          Map.null inRecord && Map.null inAnswer && thunks == 0 && answerBytes <= length runs * Q.returnedRunBytes + 1024 && recordBytes <= 1024
+      atomically (takeSTM svc request) >>= (`shouldBe` Taken)
+      cells ← forM [0 .. 7] $ \z → cellValue <$> F.readCell svc lease (F.tile 3 3 z)
+      [Q.runCell run | z ← [0 .. 7 ∷ Integer], run ← runs, z >= zRangeLo (Q.runRange run), z < zRangeHi (Q.runRange run)] `shouldBe` cells
 
   it "holds a load of 16 x 16 x 1, as its gather writes it, within the 18,432 bytes of runs its scratch reserves" $
     H.withEnv $ \env → do
