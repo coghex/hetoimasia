@@ -62,7 +62,7 @@ h64 :: H
 h64 = newStoreH smallSpec
 
 defaultProbe :: EnvOptions
-defaultProbe = defaultOptions {eoQualified = Just defaultQualified, eoUnbounded = True}
+defaultProbe = defaultOptions {eoQualified = Just defaultQualified}
 
 probeCases :: [ProbeCase]
 probeCases =

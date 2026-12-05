@@ -325,9 +325,9 @@ spec = describe "Storage backend: the lifecycle matrix" $ do
       admission <- newTVarIO (A.newAdmission bank)
       let raisingLogger = mkLogger defaultLogFilter (callbackSink (\_ -> throwIO (ErrorCall "the sink raised")))
       withWorkerGroup $ \group ->
-        bounded $ withStorageService (StoragePorts admission group raisingLogger (seamFor probe) cfg) $ \svc -> do
+        withStorageService (StoragePorts admission group raisingLogger (seamFor probe) cfg) $ \svc -> do
           t <- submitOpen svc ExplicitWork (OpenSpec (BC.pack dir) ident (hCfg h0)) >>= either (fail . show) pure
-          atomically (awaitTicket svc t)
+          bounded (atomically (awaitTicket svc t))
           o <- withOutcome svc t pure
           case o of
             Just (Opened b _) -> closeBacking svc b >>= \r -> crClosed r `shouldBe` True

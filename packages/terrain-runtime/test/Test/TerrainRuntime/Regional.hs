@@ -177,7 +177,7 @@ prepared svc fx = snd <$> openWith svc (fxSpec fx) (fxRemovals fx)
 
 -- | Wait until discovery and reclamation have drained and the owner's backed work is at rest.
 settled ∷ Service → ArenaLease → IO ()
-settled svc lease = waitFor $ do
+settled svc lease = waitDrain $ do
   arenaStatusSTM svc lease >>= \case
     Right st → check (statusDiscovery st == DiscoveryIdle && statusPendingReclaimBytes st == 0)
     Left _ → retry
@@ -1111,7 +1111,7 @@ ownershipSpec = describe "ownership" $ do
     withService defaultConfig $ \svc → guarded svc $ \taken → do
       (_, lease) ← openWith svc (fxSpec twoOpenings) openingA
       borrow ← borrowOf taken lease [region 0 0 0]
-      waitFor (backedAtRestSTM svc >>= check)
+      waitDrain (backedAtRestSTM svc >>= check)
       inspectBacked svc >>= (`shouldBe` [])
       let answers = answersOf (regionBorrowSnapshot borrow)
       -- removals replace the pages of the version it read; reclamation retires them while it is held
@@ -1182,7 +1182,7 @@ ownershipSpec = describe "ownership" $ do
       arenasCounted >>= (`shouldBe` [1])
       releaseRegionBorrow svc kept
       atomically (inspectRegionalSTM svc) >>= (`shouldBe` [])
-      waitFor (backedAtRestSTM svc >>= check)
+      waitDrain (backedAtRestSTM svc >>= check)
       arenasCounted >>= (`shouldBe` [0])
       -- the client's end
       (client, ending) ← openWith svc (ground []) []

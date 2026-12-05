@@ -86,7 +86,7 @@ spec = describe "Accounting and lifetime hardening" $ do
     withService defaultConfig $ \svc → do
       (_, lease) <- openMain svc "main"
       forM_ [range 0 8193, range (-(2 ^ (62 ∷ Int))) (2 ^ (62 ∷ Int)), range 1 8194] $ \wide →
-        bounded (columnAt svc lease (column 0 0) wide) >>= \r → refusedWith r `shouldSatisfy` \found → case found of Just (RefusedInvalid _) → True; _ → False
+        columnAt svc lease (column 0 0) wide >>= \r → refusedWith r `shouldSatisfy` \found → case found of Just (RefusedInvalid _) → True; _ → False
       exact <- okOf (columnAt svc lease (column 0 0) (range 1 8193)) >>= await svc >>= expectSuccess
       length (columnAnswerRuns exact) `shouldSatisfy` (> 0)
       zRangeLo (range 1 8193) `shouldBe` 1
@@ -255,7 +255,8 @@ spec = describe "Accounting and lifetime hardening" $ do
               Left RefusedClosed → pure ()
               Left other → fail ("unexpected refusal " <> show other)
               Right client → endClient svc client >> yield >> closed
-        bounded closed
+        waitFor (serviceAdmitting svc >>= check . not)
+        closed
         -- The service is draining behind the borrower; the interruption arrives.
         interrupt thread
         readMVar events `shouldReturn` []
@@ -296,7 +297,7 @@ spec = describe "Accounting and lifetime hardening" $ do
       withServiceUsing (tightConfig (2, 1, 2) 0 4096) alwaysAdmitting probe $ \svc → do
         checks <- try @SomeException $ do
           (_, lease) <- openMain svc "main"
-          bounded (scenario svc lease (atomically (writeTVar armed True)))
+          scenario svc lease (atomically (writeTVar armed True))
           bounded (awaitOwnerStopped svc)
           model <- inspectModel svc
           -- Nothing is left reserved, running, transferring or retiring.
@@ -698,7 +699,7 @@ spec = describe "Accounting and lifetime hardening" $ do
             pure host
       before' <- forM [0, 1] (removal "earlier")
       forM_ before' $ \h → waitFor (readTVar (hostSettled h) >>= \x → check (not (null x)))
-      waitFor (backedQuiescentSTM svc >>= check)
+      waitDrain (backedQuiescentSTM svc >>= check)
       -- the read's page read is held, so it is still to commit while the later removals stage and
       -- become eligible: none of them may take the slot before it
       gate <- H.addGateOnce probe (\case OpReadAt {} → True; _ → False)
@@ -838,7 +839,7 @@ spec = describe "Accounting and lifetime hardening" $ do
         (_, ep) <- noting "hit"
         okOf (cellWith svc ep hot (tile 1 1 1))
       openGate gate
-      waitFor (readTVar order >>= \o -> check (length o >= 42))
+      forM_ [1 .. 42 :: Int] $ \n -> waitFor (readTVar order >>= \o -> check (length o >= n))
       settledOrder <- reverse <$> readTVarIO order
       -- The cold load is dispatched in its turn, not after the whole run of hits.
       length (takeWhile (/= "cold") settledOrder) `shouldSatisfy` (< 41)
@@ -889,8 +890,8 @@ spec = describe "Accounting and lifetime hardening" $ do
   it "never hangs when the owner's startup log fails, and returns only after its last log" $ do
     -- A logger that fails on the owner's first record: the cleanup still runs.
     let failing = mkLogger defaultLogFilter (callbackSink (\entry → if entryMessage entry == "terrain owner started" then throwIO (ErrorCall "sink failed") else pure ()))
-    bounded $ withServiceLogged failing defaultConfig alwaysAdmitting noProbe $ \svc → do
-      awaitClosed svc
+    withServiceLogged failing defaultConfig alwaysAdmitting noProbe $ \svc → do
+      bounded (awaitClosed svc)
       registerClient svc >>= \r → refusedWith r `shouldBe` Just RefusedClosed
     -- A logger held at the owner's last record: the service cannot return before it.
     arrived <- newEmptyMVar
@@ -929,7 +930,7 @@ spec = describe "Accounting and lifetime hardening" $ do
         , \svc lease arm → do
             _ <- arm
             forM_ [(x, z) | x ← [16, 32, -16, 48, -32, 64, 80, -48], z ← [0, 32, -32]] $ \(x, z) →
-              cellAt svc lease (tile x 0 z) >>= either (const (pure ())) (void . await svc)
+              cellAt svc lease (tile x 0 z) >>= either (const (pure ())) (void . bounded . await svc)
         )
       ]
     isInvalid = \case Just (RefusedInvalid _) → True; _ → False

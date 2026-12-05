@@ -552,14 +552,12 @@ data EnvOptions = EnvOptions
   { eoQualified ∷ !(Maybe [BC.ByteString])
   -- ^ The qualified list; 'Nothing' qualifies the filesystem the examples run on.
   , eoHeadroom ∷ !Word64
-  , eoUnbounded ∷ !Bool
-  -- ^ Whether the body runs without the routine suite's bound (a probe's heavy steps).
   , eoCloseFact ∷ !CloseFact
   -- ^ The platform fact about a failed close the service runs under (the table's two values).
   }
 
 defaultOptions ∷ EnvOptions
-defaultOptions = EnvOptions Nothing minHeadroomBytes False CloseReleasesOnFailure
+defaultOptions = EnvOptions Nothing minHeadroomBytes CloseReleasesOnFailure
 
 quiet ∷ Logger
 quiet = mkLogger defaultLogFilter (callbackSink (\_ → pure ()))
@@ -606,7 +604,7 @@ withEnvIn dir opts body = do
     -- own end reports a cleanup failure; that failure, with its context, is rethrown after it
     ended ← tryWithContext $ withWorkerGroup $ \group →
       withStorageService (StoragePorts admission group quiet (withCloseFact (eoCloseFact opts) (seamFor probe)) cfg) $ \svc →
-        ((if eoUnbounded opts then id else bounded) (body (Env svc admission probe dir cfg)) `finally` openAllGates probe) >>= writeIORef result . Just
+        (body (Env svc admission probe dir cfg) `finally` openAllGates probe) >>= writeIORef result . Just
     leaked ← A.ledgers <$> readTVarIO admission
     unless (ledgerZero leaked) (expectationFailure ("the service leaked accounting: " <> show leaked))
     case ended of

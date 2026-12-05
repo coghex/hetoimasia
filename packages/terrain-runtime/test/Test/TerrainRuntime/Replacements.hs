@@ -91,7 +91,7 @@ revisionOf svc lease = maybe (fail "the arena is gone") (pure . viewRevision) =<
 
 -- | Wait until discovery and reclamation have drained, so that content and knowledge are of one pair of revisions.
 drained ∷ Service → ArenaLease → IO ()
-drained svc lease = waitFor $ do
+drained svc lease = waitDrain $ do
   arenaStatusSTM svc lease >>= \case
     Right st → check (statusDiscovery st == DiscoveryIdle && statusPendingReclaimBytes st == 0)
     Left _ → retry

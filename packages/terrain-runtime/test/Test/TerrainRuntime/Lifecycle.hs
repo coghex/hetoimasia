@@ -158,7 +158,8 @@ spec = describe "Lifecycle" $ do
               Left RefusedClosed → pure ()
               Left other → fail ("unexpected refusal " <> show other)
               Right client → endClient svc client >> yield >> closed
-        bounded closed
+        waitFor (serviceAdmitting svc >>= check . not)
+        closed
         -- Closing cannot finish while the borrow is outstanding.
         tryReadMVar returned `shouldReturn` Nothing
         putMVar release ()

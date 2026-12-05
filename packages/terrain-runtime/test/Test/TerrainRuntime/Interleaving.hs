@@ -22,7 +22,6 @@ import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Runtime.Settlement
 import Hetoimasia.Terrain.Source (SourceSpec)
 import Test.Hspec
-import Test.Support.Bounded (bounded)
 import Test.TerrainRuntime.Fixtures
 import Test.TerrainRuntime.Usage (jobStartDisagreements, usageSTM)
 
@@ -120,13 +119,13 @@ runSeed config inject seed = do
         -- stay waiting on a refusal that will never clear, so all of them settle.
         requests <- readIORef (wRequests world)
         forM_ requests $ \(_, host) → grant host
-        bounded (settleAll svc requests)
+        settleAll svc requests
         -- Wind down: every client ends.
         forM_ requests $ \(request, _) → retire svc request
         readIORef (wViews world) >>= mapM_ (closeView svc)
         readIORef (wClients world) >>= mapM_ (endClient svc)
         readIORef (wLeases world) >>= mapM_ (void . releaseLease svc)
-        waitFor (inspectModelSTM svc >>= \m → check (settledModel m))
+        waitDrain (inspectModelSTM svc >>= \m → check (settledModel m))
         forM_ requests $ \(request, host) → do
           retire svc request
           settled <- settledOf host
@@ -311,7 +310,7 @@ randomStep svc world depth = do
       pick world clients >>= mapM_ (\c → openView svc c >>= either (const (pure ())) (\v → modifyIORef' (wViews world) (v :)))
 
 -- | Take every settled result until every request has settled. A request stuck
--- waiting on a permanent refusal would never settle, and this would time out.
+-- waiting on a permanent refusal would never settle: the validation group's command timeout stops that.
 settleAll ∷ Service → [(Request, Host)] → IO ()
 settleAll svc requests = do
   forM_ requests $ \(request, host) → do

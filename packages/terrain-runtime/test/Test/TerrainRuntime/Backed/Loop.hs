@@ -57,7 +57,7 @@ fullSpec = describe "The owner's loop (full depth)" $
     withServiceSeam quiet config alwaysAdmitting noProbe (H.seamFor probe) $ \svc → do
       (client, lease) ← openMain svc "main"
       _ ← removeCell' svc lease (tile 0 0 (-32))
-      waitFor (backedQuiescentSTM svc >>= check)
+      waitDrain (backedQuiescentSTM svc >>= check)
       -- the pin: a view's load job whose page read is held, far from the removals
       gate ← H.addGateOnce probe isRead
       view ← okOf (openView svc client)
@@ -121,8 +121,8 @@ spec = describe "The owner's loop" $ do
       -- both are prepared and staged; the younger one's host is eligible, the older one's is not
       forM_' [older, younger] $ \host → waitFor (readTVar (hostReady host) >>= \n → check (n >= 1))
       -- another arena's write and read go through its storage jobs and settle meanwhile
-      _ ← bounded (removeCell' svc other (tile 3 4 5))
-      answer ← bounded (readCell svc other (tile 3 4 5))
+      _ ← okOf (removeAt svc other (tile 3 4 5) Nothing) >>= bounded . await svc >>= expectSuccess
+      answer ← okOf (cellAt svc other (tile 3 4 5)) >>= bounded . await svc >>= expectSuccess
       cellIs answer `shouldBe` True
       -- the younger open waits for the older one: neither has settled
       settledOf older `shouldReturn` []
@@ -150,7 +150,7 @@ spec = describe "The owner's loop" $ do
     ended ← try $ withServiceSeam quiet defaultConfig alwaysAdmitting points (H.seamFor probe) $ \svc → do
       client ← okOf (registerClient svc)
       lease ← okOf (openArena svc client "main" soilOverStone) >>= await svc >>= expectSuccess
-      waitFor (backedQuiescentSTM svc >>= check)
+      waitDrain (backedQuiescentSTM svc >>= check)
       -- the write's native call is held: once submitted, the job stays in flight
       writes ← H.addGate probe isWrite
       -- every exit lets the write go (a failing assertion must not leave the scope's drain waiting)

@@ -407,7 +407,7 @@ spec = describe "An arena's edit receipts" $ do
         let targets = [tile 3 0 5, tile 6 0 5]
             cells = mapM (fmap cellValue . readCell svc lease) targets
             slightly = either (error . show) id (mkCornerMask 14)
-            drain = waitFor (arenaStatusSTM svc lease >>= \status → check (either (const False) ((== DiscoveryIdle) . statusDiscovery) status))
+            drain = waitDrain (arenaStatusSTM svc lease >>= \status → check (either (const False) ((== DiscoveryIdle) . statusDiscovery) status))
         was ← cells
         low ← case was of
           cell : _ → pure cell
@@ -633,7 +633,7 @@ spec = describe "An arena's edit receipts" $ do
         openGate gate
         waitFor (readTVar settled >>= check . not . null)
         -- the lease's release cancelled the request in the grant's own transaction, and nothing was committed after it
-        waitFor (backedAtRestSTM svc >>= check)
+        waitDrain (backedAtRestSTM svc >>= check)
         readTVarIO settled >>= (`shouldBe` [Cancelled])
         -- nothing was recreated for the holder to take: the cancelled request is gone, not retired away after the fact
         atomically (takeSTM svc handle) >>= (`shouldBe` TakeReleased)
@@ -836,7 +836,7 @@ spec = describe "An arena's edit receipts" $ do
       settledOf host >>= (`shouldBe` [])
       -- the owner's own work for the overtaking edit (discovery, reclamation) has drained, so that no write but one a request
       -- below caused can meet the fault
-      waitFor (backedQuiescentSTM svc >>= check)
+      waitDrain (backedQuiescentSTM svc >>= check)
       -- from here the storage writer fails: an edit that reached it would pause the arena and settle with the failure
       H.addRule storage 1 (\case OpWriteAt {} → True; _ → False) (H.FailWith (Errno 5))
       grant host

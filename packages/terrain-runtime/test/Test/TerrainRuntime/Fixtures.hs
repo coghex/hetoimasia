@@ -66,6 +66,7 @@ module Test.TerrainRuntime.Fixtures
 
     -- * Waiting
   , waitFor
+  , waitDrain
   , expectRight
   , expectSuccess
   , okOf
@@ -402,13 +403,13 @@ readCell svc lease at = okOf (cellAt svc lease at) >>= await svc >>= expectSucce
 
 -- | A read that waits out a refusal for a region the owner has not finished
 -- evicting: that is temporary pressure, not a verdict, and it clears once the owner
--- has released the victim.
+-- has released the victim. Only the admitted request's reply is bounded.
 readCellPatient ∷ Service → ArenaLease → TileCoord → IO CellAnswer
-readCellPatient svc lease at = bounded go
+readCellPatient svc lease at = go
   where
     go =
       cellAt svc lease at >>= \case
-        Right request → await svc request >>= expectSuccess
+        Right request → bounded (await svc request) >>= expectSuccess
         Left (RefusedBusy (BusyModel (RegionEvicting _))) → yield >> go
         Left refusal → expectationFailure ("expected success, got " <> show refusal) >> fail "unreachable"
 
@@ -459,10 +460,20 @@ settleChecks svc = do
 -- ---------------------------------------------------------------------------
 -- Waiting
 
--- | Wait, without a timer, until a transaction is satisfied. Bounded, so a
--- state that never arrives fails the example instead of hanging the run.
+-- | Wait, without a timer, until something the example has asked for has happened: a host told, a
+-- request settled, a gate reached, the effect of one release or close. Bounded, so a state that never
+-- arrives fails the example instead of hanging the run.
+--
+-- The suite's rule for every bound: it covers one such wait, never a body, a synchronous call, a retry
+-- loop or a drain ('waitDrain'), whose lengths follow the work to be done and the runner's load.
 waitFor ∷ STM a → IO a
 waitFor = bounded . atomically
+
+-- | Wait, with no bound, until a backlog nobody is answered for has been worked off: the owner's rest or
+-- quiescence, its discovery and reclamation, everything a long history left. A drain that never ends is
+-- stopped by the validation group's command timeout.
+waitDrain ∷ STM a → IO a
+waitDrain = atomically
 
 expectRight ∷ (HasCallStack, Show e) ⇒ Either e a → IO a
 expectRight = either (\e → expectationFailure ("expected success, got " <> show e) >> fail "unreachable") pure

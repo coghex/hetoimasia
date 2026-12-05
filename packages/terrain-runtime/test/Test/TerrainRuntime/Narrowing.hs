@@ -65,7 +65,7 @@ topOf svc lease c = (\answer → (surfaceRevision answer, surfaceTop answer)) <$
 -- | Wait until discovery and reclamation have drained and the owner's backed work is at rest, so a read of the content and of
 -- the knowledge are of one pair of revisions.
 quiet' ∷ Service → ArenaLease → IO ()
-quiet' svc lease = waitFor $ do
+quiet' svc lease = waitDrain $ do
   arenaStatusSTM svc lease >>= \case
     Right st → check (statusDiscovery st == DiscoveryIdle && statusPendingReclaimBytes st == 0)
     Left _ → retry

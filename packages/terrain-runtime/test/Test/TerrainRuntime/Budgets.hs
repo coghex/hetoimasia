@@ -222,7 +222,7 @@ spec = describe "Budgets against real owned data" $ do
       answer <- readCellPatient svc lease (tile x y z)
       cellMaterial (cellValue answer) `shouldBe` expectedMaterial soilOverStone [] (x, y, z)
       -- And an explicit removal commits at the next revision.
-      removed <- bounded (removePatient svc lease (tile x y z))
+      removed <- removePatient svc lease (tile x y z)
       (removeChangedFlag removed, removeRevision removed) `shouldBe` (True, Revision 1)
       -- The demand was never withdrawn: the view still has its whole demand registered, and
       -- the part that cannot fit is still pending (unloaded terrain stays unknown).
@@ -245,7 +245,7 @@ spec = describe "Budgets against real owned data" $ do
       where
         go =
           removeAt svc lease at Nothing >>= \case
-            Right request → await svc request >>= expectSuccess
+            Right request → bounded (await svc request) >>= expectSuccess
             Left (RefusedBusy (BusyModel (RegionEvicting _))) → yield >> go
             Left refusal → expectationFailure ("expected a removal, got " <> show refusal) >> fail "unreachable"
 
