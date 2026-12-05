@@ -110,6 +110,8 @@ module Hetoimasia.Terrain.Runtime.Internal.Core
   , isOvertaken
   , isDecided
   , storeMoved
+  , ownsBuild
+  , buildOwnerOf
   , requestReads
   , settledEdit
   , retainedBankUse
@@ -159,7 +161,7 @@ import Hetoimasia.Terrain.Runtime.Internal.Types
 import Hetoimasia.Terrain.Runtime.Backed.Fault (StorageFault)
 import Hetoimasia.Terrain.Runtime.Backed.Surface (surfaceProbe)
 import Hetoimasia.Terrain.Runtime.Backed.RegionCopy (regionReservation)
-import Hetoimasia.Terrain.Runtime.Store.Internal.Model (Condition (..), GrowthDecision (..), conditions, proposeGrowth, storeVersion)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Model (Condition (..), GrowthDecision (..), buildLive, conditions, proposeGrowth, storeVersion)
 import Hetoimasia.Terrain.Runtime.Store.Internal.State (StoreConfig)
 import Hetoimasia.Terrain.Source (Source, SourceError)
 
@@ -333,6 +335,7 @@ permittedWhilePaused work arena = case conditions (arenaStore arena) of
     SlotGrowth _ → True
     SlotRelease _ → True
     SlotReclaim → CondIntegrity `notElem` conds
+    SlotAbandon → CondIntegrity `notElem` conds
     -- a write probe is a maintenance-class transaction: it re-tests what paused the arena for I/O
     SlotWriteProbe _ → CondIntegrity `notElem` conds
     SlotRemoval _ → False
@@ -519,8 +522,9 @@ preconditionStale aid arena = \case
 -- answers by (the publication decision and the arbitration branch on it, and the query maps it), so a host's view of an edit cannot
 -- differ from what publication will do: an edit whose precondition the arena has moved past settles @stale_view@ whatever its cell is
 -- now; otherwise one that changes a cell advances the revision; a narrowing that changes nothing is stale (its observed cell is not
--- the cell now), as is a replacement whose observation differs; a replacement the detour test refuses settles 'MaySeal'; any other
--- edit changes nothing and commits unchanged. Nothing for work that is no edit.
+-- the cell now), as is a replacement whose observation differs; a replacement the detour test does not certify seals: it advances
+-- the revision too, through the store's build of its closure; any other edit changes nothing and commits unchanged. Nothing for
+-- work that is no edit.
 data EditEffect = EditAdvances | EditUnchanged | EditStale | EditSeals
   deriving stock (Eq, Show)
 
@@ -548,11 +552,11 @@ editEffect cmd work aid arena = case work of
 
 -- | The effect of the edit a request has staged, on the arena as it stands: what the commit will do with it. Nothing when it has staged no
 -- edit (or its arena is gone), and nothing for cells read at a store version since replaced, which are read again. The owner's dispatch of every staged edit and the staged-effect query both read it here.
-stagedEditEffectOf ∷ St → Req → Staged → Maybe EditEffect
-stagedEditEffectOf st req sg = do
+stagedEditEffectOf ∷ St → RequestId → Req → Staged → Maybe EditEffect
+stagedEditEffectOf st rid req sg = do
   aid ← stagedArena sg
   arena ← Map.lookup aid (stateArenas st)
-  if storeMoved arena (stagedWork sg) then Nothing else editEffect (reqCmd req) (stagedWork sg) aid arena
+  if storeMoved rid arena (stagedWork sg) then Nothing else editEffect (reqCmd req) (stagedWork sg) aid arena
 
 -- | What an edit's transaction is planned from: the cell a whole-cell removal removes, the cell and corners a narrowing
 -- keeps, or the entries of a replacement.
@@ -560,6 +564,10 @@ data EditTarget
   = TargetRemove !TileCoord
   | TargetNarrow !TileCoord !CornerMask
   | TargetReplace ![CellReplacement]
+  | -- | The first step of a sealing replacement: it begins the build of its closure.
+    TargetClose ![CellReplacement]
+  | -- | The next step of the request's own live build: private records, or the switch.
+    TargetBuild
   deriving stock (Eq, Show)
 
 editTarget ∷ Palette → Cmd → Maybe EditTarget
@@ -741,12 +749,26 @@ isOvertaken = \case
   _ → False
 
 -- | Whether a replacement's cells were read at a store version that is no longer the arena's: a version published since,
--- content or not, has it compared and checked again. A stale verdict stands whatever is published, and no other staged
--- work is bound to the store version.
-storeMoved ∷ Arena → StagedWork → Bool
-storeMoved arena = \case
-  StagedReplacement _ readAt → storeVersion (arenaStore arena) /= readAt
+-- content or not, has it compared and checked again. The versions of the request's own live build are no such change: the
+-- store ends a build at the publication that changes what it is pinned to. A stale verdict stands whatever is published,
+-- and no other staged work is bound to the store version.
+storeMoved ∷ RequestId → Arena → StagedWork → Bool
+storeMoved rid arena = \case
+  StagedReplacement _ readAt → storeVersion (arenaStore arena) /= readAt && not (ownsBuild rid arena)
   _ → False
+
+-- | Whether the store's build is live and is this request's.
+ownsBuild ∷ RequestId → Arena → Bool
+ownsBuild rid arena = buildLive (arenaStore arena) && fmap closureOwner (arenaClosure arena) == Just rid
+
+-- | The request the store's live build is for, while it still wants it: in the table, pending and not overtaken. A live
+-- build with no such request is one the owner ends.
+buildOwnerOf ∷ St → ArenaId → Arena → Maybe (RequestId, Req)
+buildOwnerOf st aid arena = do
+  rid ← closureOwner <$> arenaClosure arena
+  req ← Map.lookup rid (stateRequests st)
+  if buildLive (arenaStore arena) && reqArena req == Just aid && not (isDone req) && not (isOvertaken (reqCmd req)) then Just (rid, req) else Nothing
+
 
 -- | Whether a request still wants what it reads: it is in the table and is no overtaken replacement. A gather for a request that
 -- does not is cancelled and drained, and its outcome, failed or not, is discarded: the one test the gathers ask.
@@ -788,7 +810,7 @@ retainedResults ∷ St → Int
 retainedResults = countReqs (\req → isDone req && not (reqModel req))
 
 -- | The edits of an arena that could still advance its content revision: the pending ones, less a replacement that never can, one
--- overtaken, and one whose cells, read at the current revision, were found stale or refused (a later reading of the same content
+-- overtaken, and one whose cells, read at the current revision, were found stale (a later reading of the same content
 -- finds the same).
 pendingEdits ∷ ArenaId → St → Int
 pendingEdits aid st = countReqs (\req → isEdit req && not (isDone req) && reqArena req == Just aid && mayAdvance req) st
@@ -799,7 +821,7 @@ pendingEdits aid st = countReqs (\req → isEdit req && not (isDone req) && reqA
         | StagedReplacement verdict _ ← stagedWork sg
         , Just arena ← Map.lookup aid (stateArenas st)
         , stagedRevision sg == arenaRevision arena →
-            verdict == ReplaceStale || verdict == ReplaceSeals
+            verdict == ReplaceStale
       _ → False
 
 -- | The state a submission is decided against, or the refusal every submission meets.

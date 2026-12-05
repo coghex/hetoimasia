@@ -121,6 +121,7 @@ module Hetoimasia.Terrain.Runtime.Internal.Types
 
     -- * State
   , Arena (..)
+  , Closure (..)
   , arenaAuthority
   , arenaRevision
   , FaultRecord (..)
@@ -207,6 +208,7 @@ import Hetoimasia.Terrain.Runtime.Storage.Internal.Service (Backing, StorageServ
 import Hetoimasia.Terrain.Runtime.Store.Internal.Admission (Admission, EditBankError, EditBankSpec, Grant)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format (PageNo, StoreIdentity)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Model (Condition, GrowthProposal, GrowthView, Store, growthView, storeConfig, storeHeader)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Plan (CapacityWhy)
 import Hetoimasia.Terrain.Runtime.Store.Internal.State (StoreConfig, StoreSpec)
 import qualified Hetoimasia.Terrain.Runtime.Store.Internal.State as StoreState
 import Hetoimasia.Terrain.Source (Source, SourceError, SourceLimits)
@@ -432,8 +434,8 @@ data Failure
   | -- | What the edit would leave pending does not fit what is left of a discovery limit, named by its resource. Nothing was
     -- changed or kept, and the same edit can be asked again.
     AtCapacity !D.Capacity
-  | -- | The replacement adds solid and the local detour test cannot show that the space around it stays connected: neither
-    -- cell was changed and nothing was kept. It says nothing about staleness or storage.
+  | -- | No longer produced: a replacement the local detour test cannot certify is prepared through the store's build and
+    -- commits. The value stays in the vocabulary.
     MaySeal
   | -- | The request was overtaken by a committed edit and can no longer be admitted
     -- (its demand left the configured extent, or the retained edits are full).
@@ -617,6 +619,8 @@ data Point
     PointPrepared !RequestId
   | -- | A commit won and published.
     PointCommitted !RequestId !Revision
+  | -- | A private step of a request's closure published: records of its build, which no reader sees.
+    PointCheckpointed !RequestId !ArenaId
   | -- | A load job is about to run.
     PointJob !ArenaId !RegionCoord
   | -- | A victim's detail is about to be discarded.
@@ -693,6 +697,8 @@ data Service = Service
   , -- | The compile account: the part of the resident bank carved out for compiled
     -- connectivity (every arena's result and the one active compilation's peak).
     serviceCompileBank ∷ !Word64
+  , -- | The port's test refusal of a build step ('Hetoimasia.Terrain.Runtime.Backed.Port.spBuildRefusal').
+    serviceBuildRefusal ∷ !(STM (Maybe CapacityWhy))
   }
 
 -- ---------------------------------------------------------------------------
@@ -1114,6 +1120,16 @@ data Arena = Arena
   , -- | The arena's receipt table: a fixed number of slots, charged up front, written by the transactions that admit, settle,
     -- end and acknowledge requests; it lives and ends with the arena.
     arenaReceipts ∷ !ReceiptTable
+  , -- | Whose closure the store's build is, from the publication of its first step until an edit commits. It says nothing
+    -- of whether the build is still live: the store does ('buildLive').
+    arenaClosure ∷ !(Maybe Closure)
+  }
+
+-- | The request a closure is built for, and whether a discovery batch has ended one of its builds: then the arena's
+-- discovery waits while the request's next build is live and its host eligible.
+data Closure = Closure
+  { closureOwner ∷ !RequestId
+  , closureOvertaken ∷ !Bool
   }
 
 -- | The committed authority of an arena: its incarnation and its content, knowledge and
@@ -1155,6 +1171,10 @@ data FaultRecord = FaultRecord
   , faultIncomplete ∷ !Bool
   , faultGeneration ∷ !Word64
   , faultEvents ∷ !Word64
+  , faultSetAside ∷ ![SlotWork]
+  -- ^ The internal work of the arena whose own run met the I/O failure (kept on the record of 'CondIo' only): not
+  -- offered while the record lives, whatever versions and pins do. It goes with the record, at the retry that clears
+  -- the pause or with the arena.
   }
   deriving stock (Eq, Show)
 
@@ -1270,12 +1290,15 @@ data SlotWork
   = SlotRemoval !RequestId
   | SlotDiscovery
   | SlotReclaim
+  | -- | The end of a build its request no longer wants: reclamation in everything but readiness, since it frees no page
+    -- and so no reader holds it back.
+    SlotAbandon
   | SlotGrowth !RequestId
   | -- | A retry's release of a pending extra.
     SlotRelease !RequestId
   | -- | A retry's write probe of the pages whose write failed (a probe-only transaction, never published).
     SlotWriteProbe !RequestId
-  deriving stock (Eq, Show)
+  deriving stock (Eq, Ord, Show)
 
 -- | What runs in the slot: a store transaction, or a creator's growth (serialised with mutation).
 data SlotRun
@@ -1418,10 +1441,10 @@ data St = St
   , -- | The pinned read stepped last: ready reads are stepped in turn after it, so no arena's reads
     -- (or a load's) are passed over by another's.
     stateGatherCursor ∷ !(Maybe GatherFor)
-  , -- | Internal work (keyed by arena and whether it is reclamation) that found nothing it
+  , -- | Internal work (keyed by arena and kind of slot work) that found nothing it
     -- could do, at the committed version and the oldest pinned version it found it at: not
     -- offered again until either moves (a commit, or a reader's release), so it never spins.
-    stateInternalIdle ∷ !(Map (ArenaId, Bool) (Word64, Maybe Word64))
+    stateInternalIdle ∷ !(Map (ArenaId, SlotWork) (Word64, Maybe Word64))
   , -- | The internal work granted last, as its place in the internal rotation (its arena, and 0
     -- for reclamation or 1 for discovery): the next internal turn goes to the first wanted pair
     -- after it, so kinds alternate within an arena and every arena with internal work gets a turn

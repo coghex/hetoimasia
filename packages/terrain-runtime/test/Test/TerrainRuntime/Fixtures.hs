@@ -11,6 +11,7 @@ module Test.TerrainRuntime.Fixtures
   , withServiceSeam
   , smallestStore
   , withStoragePort
+  , withServicePort
   , quiet
   , soilOverStone
   , tile
@@ -121,12 +122,16 @@ withServiceLogged logger config admission probe body =
 
 -- | 'withServiceLogged' with a native seam (the storage backend's harness injects faults there).
 withServiceSeam ∷ Logger → Config → SessionAdmission → Probe → Seam → (Service → IO a) → IO a
-withServiceSeam logger config admission probe seam body =
+withServiceSeam logger config admission probe seam = withServicePort logger config admission probe (\port → port {spSeam = seam})
+
+-- | 'withServiceSeam' over a port the caller adjusts.
+withServicePort ∷ Logger → Config → SessionAdmission → Probe → (StoragePort → StoragePort) → (Service → IO a) → IO a
+withServicePort logger config admission probe adjust body =
   withSystemTempDirectory "hetoimasia-terrain-arenas" $ \dir → do
     name ← fsNameOf dir
     storage ← either (fail . show) pure (mkStorageConfig [name] minHeadroomBytes)
     withWorkerGroup $ \group →
-      withTerrainService (smallestStore config) (Ports admission (standaloneSupervisor group) logger probe (StoragePort group storage (BC.pack dir) seam)) $ \svc → do
+      withTerrainService (smallestStore config) (Ports admission (standaloneSupervisor group) logger probe (adjust (storagePort group storage (BC.pack dir)))) $ \svc → do
         result ← body svc
         -- every example: the owner never chose a piece of work again, with nothing performed
         -- between, after a step of it that changed nothing
@@ -140,7 +145,7 @@ withStoragePort body =
   withSystemTempDirectory "hetoimasia-terrain-arenas" $ \dir → do
     name ← fsNameOf dir
     storage ← either (fail . show) pure (mkStorageConfig [name] minHeadroomBytes)
-    withWorkerGroup $ \group → body (StoragePort group storage (BC.pack dir) productionSeam)
+    withWorkerGroup $ \group → body (storagePort group storage (BC.pack dir))
 
 -- | The smallest allowance an arena may have, unless the configuration names its own.
 smallestStore ∷ Config → Config

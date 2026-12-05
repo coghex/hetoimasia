@@ -48,6 +48,7 @@ import qualified Test.TerrainRuntime.ReceiptFootprint as ReceiptFootprint
 import qualified Test.TerrainRuntime.Receipts as Receipts
 import qualified Test.TerrainRuntime.Regional as Regional
 import qualified Test.TerrainRuntime.Replacements as Replacements
+import qualified Test.TerrainRuntime.Sealing as Sealing
 import qualified Test.TerrainRuntime.Revalidation as Revalidation
 import qualified Test.TerrainRuntime.Storage.Classes as StorageClasses
 import qualified Test.TerrainRuntime.Storage.Growth as StorageGrowth
@@ -113,6 +114,7 @@ entries =
   , Entry "Narrowing" (Concurrent "conditional corner edits through the owner, ordered by gates and grants, and across eviction") Narrowing.spec
   , Entry "Receipts" (Concurrent "the arena's receipt table through the owner: settlement, replay and acknowledgment, ordered by gates and grants") Receipts.spec
   , Entry "Replacements" (Concurrent "conditional replacements through the owner, ordered by gates and grants, and across eviction and reopening") Replacements.spec
+  , Entry "Sealing" (Concurrent "sealing replacements through the owner's builds, ordered by gates and grants") Sealing.spec
   , Entry "ReceiptFootprint" (Alone "measures the heap a full table keeps, which is valid on one capability only") ReceiptFootprint.spec
   , Entry "Revalidation" (Concurrent "staged work revalidated by the owner after a committed edit") Revalidation.spec
   , Entry "Preparation" (Concurrent "an open's palette and an answer's settlement prepared on the owner before staging, and the arbitration's races around it, ordered by eligibility and gates") Preparation.spec

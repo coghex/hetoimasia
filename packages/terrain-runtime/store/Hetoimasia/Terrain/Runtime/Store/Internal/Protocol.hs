@@ -44,6 +44,9 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Protocol
   , removalPlanner
   , narrowingPlanner
   , replacementPlanner
+  , closurePlanner
+  , buildPlanner
+  , abandonPlanner
   , discoveryPlanner
   , maintenancePlanner
   , writeProbePlanner
@@ -72,13 +75,14 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Protocol
 import Data.ByteString (ByteString)
 import Data.Word (Word64)
 import Hetoimasia.Terrain.Coordinate (TileCoord)
-import Hetoimasia.Terrain.Discovery (Env)
+import Hetoimasia.Terrain.Discovery (Authority (..), Env)
+import Hetoimasia.Terrain.Residency (Revision (..))
 import Hetoimasia.Terrain.Shape (CornerMask)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Admission (Failure, classifyPlan)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format (PageError, PageNo, maxLevel, maxTxnPages)
 import Hetoimasia.Terrain.Changes (CellReplacement)
-import Hetoimasia.Terrain.Runtime.Store.Internal.Model (Placed (..), Store, planDiscovery, planMaintenance, planNarrowing, planRemoval, planReplacement, planWriteProbeFor, storeConfig, storeWindow)
-import Hetoimasia.Terrain.Runtime.Store.Internal.Plan (CapacityWhy (..), Plan, PlanRefusal (..), Planned (..))
+import Hetoimasia.Terrain.Runtime.Store.Internal.Model (BuildStep (..), Placed (..), Store, planAbandon, planBuildStep, planClosure, planDiscovery, planMaintenance, planNarrowing, planRemoval, planReplacement, planWriteProbeFor, storeConfig, storeWindow)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Plan (CapacityWhy (..), Effects (..), InvalidWhy (..), Plan (..), PlanRefusal (..), Planned (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.State (cfgTotalPages, maxEditReads, maxEditWrites, maxMemoBytes, maxReaders, maxReclaimPages, worstReplacedPerWrite)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Tree (Facts, Window, memoBaseBytes, reduceWork, windowCheckpoint, windowInsert, windowPageNumbers, windowProbe, windowReadFactCount, windowSize, windowWork)
 
@@ -104,6 +108,45 @@ replacementPlanner env store entries window = case planReplacement env store win
   PlacedMaySeal → NoWork
   PlacedStale → NoWork
   PlacedInvalid → NoWork
+
+-- | The first step of a replacement the detour test does not certify: it begins the build of its closure. Planned only
+-- while the store is ready for a build ('Hetoimasia.Terrain.Runtime.Store.Internal.Model.buildReady'); a request the
+-- committed records certify after all is planned as 'replacementPlanner' plans it.
+closurePlanner ∷ Env → Store → [CellReplacement] → Planner
+closurePlanner env store entries window = case planClosure env store window entries of
+  PlacedBy planned → keepingAnEnd store planned
+  PlacedMaySeal → NoWork
+  PlacedStale → NoWork
+  PlacedInvalid → NoWork
+
+-- | The next step of the live build: private records, or the switch. A build that ended is 'NoWork', and the caller
+-- compares its request again. A backing that cannot hold the build is its capacity refusal: nothing is planned, and the
+-- caller ends the build ('abandonPlanner') once the request has settled. The store's answer passes through the function
+-- given first: 'id', except where a test substitutes the answer of a backing it cannot build.
+buildPlanner ∷ (BuildStep → BuildStep) → Env → Store → Planner
+buildPlanner through env store window = case through (planBuildStep env store window) of
+  BuildBy planned → keepingAnEnd store planned
+  BuildEnded → NoWork
+  BuildExhausted why _ → Refused (Capacity why)
+
+-- | A private step publishes records that only later publications give back: the end of its build and the maintenance that
+-- follows, each a store revision and a version, and never more of them than the backing has pages. A step that would leave
+-- fewer is refused as exhaustion before it is published, so a published build can always be ended and its pages reclaimed.
+-- A switch is not private.
+keepingAnEnd ∷ Store → Planned → Planned
+keepingAnEnd store = \case
+  Planned plan
+    | effects ← plEffects plan
+    , not (effTerrain effects)
+    , authStore (effAuthority effects) > Revision (maxBound - reserve) || effVersion effects > maxBound - reserve →
+        Refused (Invalid RevisionArithmetic)
+  other → other
+  where
+    reserve = fromIntegral (cfgTotalPages (storeConfig store))
+
+-- | The end of the live build without its candidate.
+abandonPlanner ∷ Store → Planner
+abandonPlanner store window = planAbandon store window
 
 -- | One discovery batch.
 discoveryPlanner ∷ Env → Store → Planner

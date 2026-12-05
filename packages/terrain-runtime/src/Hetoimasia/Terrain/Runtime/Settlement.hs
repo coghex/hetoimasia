@@ -136,8 +136,9 @@ narrowWith svc ep lease tile expected target precondition = atomically (admit sv
 -- once. The arena's receipt table decides first: the receipt of this very request is delivered again, whatever has been edited
 -- since; the identity held for another request settles 'IdentityConflict'; a request still in flight, and a fresh identity with
 -- no free slot, are refused ('BusyReceipts'). A fresh request is refused if it is malformed, settles 'StaleView' unless its
--- incarnation, revision and every observed cell are the arena's now, and settles 'MaySeal' when it adds solid and the local
--- detour test refuses it. Only a success keeps a receipt.
+-- incarnation, revision and every observed cell are the arena's now. One that adds solid and that the local detour test does
+-- not certify is prepared through the store's build of its closure, over as many publications as that takes, and then commits
+-- like any other. Only a success keeps a receipt.
 replaceWith ∷ Service → Endpoint → ArenaLease → OperationId → ReceiptRequest → IO (Either Refused Request)
 replaceWith svc ep lease op request = atomically (admit svc ep (SubReplace lease op request))
 

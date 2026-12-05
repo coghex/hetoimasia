@@ -1,8 +1,8 @@
 -- | THE ONE PUBLICATION DECISION of the backed terrain owner (TRA-22, requirement 3).
 --
 -- Every new committed root of every arena becomes authoritative here and nowhere else: a
--- removal, narrowing or replacement with its connection obligations, a discovery batch, a reclamation step and a
--- creator's growth all pass 'decide'. It is ONE transaction that rechecks what the
+-- removal, narrowing or replacement with its connection obligations, a private step of a replacement's closure build, a
+-- discovery batch, a reclamation step and a creator's growth all pass 'decide'. It is ONE transaction that rechecks what the
 -- publication assumes and, when every check holds, writes the forced new state, retires
 -- the transaction's slot and its credits and delivers the request's result, all at once.
 -- Whatever wins first wins entirely: a cancellation, a lease release, a close or the
@@ -33,6 +33,9 @@
 -- 6. For an edit: its content precondition still holds (@stale_view@).
 -- 7. For an edit: each region it changes is still resident with the generation the rebuild was computed
 --    over.
+--
+-- A private step of a closure build checks 1 to 4 and publishes the store alone, as a batch does: no reader, receipt or
+-- host sees it, and the switch that does is an edit's decision with all seven.
 --
 -- Then the writes, none of which can fail on a state the checks admitted: the accounting
 -- model's events (a refusal there is an accounting DEFECT: the transaction is abandoned
@@ -88,6 +91,7 @@ import Hetoimasia.Terrain.Runtime.Store.Internal.Model
   , Store
   , TxnId
   , activeView
+  , buildLive
   , commitGrowth
   , conditions
   , publish
@@ -119,8 +123,10 @@ data DecisionFor
   = -- | A whole-cell removal, a narrowing or a replacement with its obligations: the request and its precondition,
     -- the answer it settles with, each region it changes, and the rebuild (palette and resident detail).
     ForEdit !RequestId !(Maybe Precondition) !Answer ![EditedRegion] !Palette !Resident
-  | -- | A discovery batch or a reclamation step: no request, no settlement.
+  | -- | A discovery batch, a reclamation step or the end of a build nobody wants: no request, no settlement.
     ForBatch
+  | -- | A private step of this request's closure build: the store alone.
+    ForPrivate !RequestId
   | -- | A creator's growth: the backend's prepared extra range is committed with the
     -- store's cap and the request's answer.
     ForGrowth !RequestId !PreparedGrowth !GrowAnswer
@@ -133,6 +139,8 @@ data EditedRegion = EditedRegion !RegionCoord !Word64 !Word64 !Word64
 data Verdict
   = -- | Published: the new roots, revisions and result are authoritative together.
     Committed !D.Authority
+  | -- | A private step was published: no content, knowledge or result changed.
+    Checkpointed
   | -- | A cancellation, a release, a close, the arena's end or the service's closing won:
     -- nothing was written; the holder drains and ends.
     LostToEnd
@@ -230,15 +238,30 @@ decide svc credit dec = do
           ForBatch → do
             commitStore Nothing []
             -- a published maintenance transaction is the prerequisite its arena's other work waited for, once there is room for an edit
-            when (fmap slotWork (stateSlot st) == Just SlotReclaim && not (upkeepOwed (decNext dec))) $
+            when (maybe False ((`elem` [SlotReclaim, SlotAbandon]) . slotWork) (stateSlot st) && not (upkeepOwed (decNext dec))) $
               modifySt svc (\s → s {stateNeedsMaintenance = Set.delete aid (stateNeedsMaintenance s)})
+            -- a batch that ends a build holds the arena's discovery while the request's next build is live
+            when (fmap slotWork (stateSlot st) == Just SlotDiscovery && buildLive (arenaStore arena) && not (buildLive (decNext dec))) $
+              modifySt svc (\s → s {stateArenas = Map.adjust (\a → a {arenaClosure = fmap (\c → c {closureOvertaken = True}) (arenaClosure a)}) aid (stateArenas s)})
             slotDone True
             markFreed svc
             pure (Committed (decAuthority dec))
+          ForPrivate rid → case Map.lookup rid (stateRequests st) of
+            Just asked | not (isDone asked) →
+              if not (stagedCurrent rid asked arena)
+                then pure StagingMoved
+                else do
+                  commitStore Nothing []
+                  let overtaken = maybe False (\c → closureOwner c == rid && closureOvertaken c) (arenaClosure arena)
+                  modifySt svc (\s → s {stateArenas = Map.adjust (\a → a {arenaClosure = Just (Closure rid overtaken)}) aid (stateArenas s)})
+                  slotDone False
+                  markFreed svc
+                  pure Checkpointed
+            _ → pure LostToEnd
           ForEdit rid precondition answer edited palette resident → case Map.lookup rid (stateRequests st) of
             Nothing → pure LostToEnd
             Just asked
-              | not (stagedCurrent asked arena) → pure StagingMoved
+              | not (stagedCurrent rid asked arena) → pure StagingMoved
               | otherwise → do
                   eligible ← endpointEligible (reqEndpoint asked)
                   if not eligible
@@ -250,7 +273,7 @@ decide svc credit dec = do
                       afterGrant rid >>= \case
                         Nothing → pure LostToEnd
                         Just (now, req, cur)
-                          | not (stagedCurrent req cur) → pure StagingMoved
+                          | not (stagedCurrent rid req cur) → pure StagingMoved
                           | editIsStale req precondition cur → do
                               -- the precondition no longer holds: the removal settles stale_view with nothing
                               -- changed; the transaction is the holder's to abort (it publishes nothing)
@@ -326,7 +349,7 @@ decide svc credit dec = do
               Map.adjust
                 ( \cur →
                     ( case rebuilt of
-                        [(edited, palette, resident)] → cur {arenaStore = decNext dec, arenaPalette = palette, arenaResident = resident, arenaShrunk = foldl' shrinkage (arenaShrunk cur) edited, arenaGeneration = bumpGeneration (arenaGeneration cur)}
+                        [(edited, palette, resident)] → cur {arenaStore = decNext dec, arenaPalette = palette, arenaResident = resident, arenaShrunk = foldl' shrinkage (arenaShrunk cur) edited, arenaGeneration = bumpGeneration (arenaGeneration cur), arenaClosure = Nothing}
                         _ → cur {arenaStore = decNext dec}
                     )
                       { arenaFaults = Map.filterWithKey (\c _ → c `elem` conditions (decNext dec)) (arenaFaults cur)
@@ -362,8 +385,8 @@ decide svc credit dec = do
     editIsStale req precondition arena = case reqPhase req of
       StagedPhase sg | Just effect <- editEffect (reqCmd req) (stagedWork sg) (decArena dec) arena → effect == EditStale
       _ → preconditionStale (decArena dec) arena precondition
-    stagedCurrent req arena = case reqPhase req of
-      StagedPhase sg → stagedRevision sg == arenaRevision arena && not (storeMoved arena (stagedWork sg))
+    stagedCurrent rid req arena = case reqPhase req of
+      StagedPhase sg → stagedRevision sg == arenaRevision arena && not (storeMoved rid arena (stagedWork sg))
       Waiting → False
       Announced → False
       Done → False
