@@ -120,7 +120,7 @@ leaseOf host =
 -- | The open has given everything back: no request, no arena, and the compile account holds nothing of it.
 retired ∷ Service → IO ()
 retired svc = do
-  waitFor $ do
+  waitDrain $ do
     census ← inspectCensusSTM svc
     (use, _) ← inspectCompileSTM svc
     check (null (censusRequests census) && null (censusArenas census) && use == 0)
@@ -294,7 +294,7 @@ spec = describe "Preparation outside the arbitration" $ do
               waitFor (readTVar (hostSettled host) >>= check . not . null)
               settledOf host `shouldReturn` [expected]
               readTVarIO runs `shouldReturn` 0
-              waitFor (inspectCensusSTM svc >>= check . null . censusRequests)
+              waitDrain (inspectCensusSTM svc >>= check . null . censusRequests)
               settleChecks svc
     ended "arena closes" (\svc creator _ → endClient svc creator) (Failed ArenaClosed)
     ended "request is cancelled" (\svc _ request → cancel svc request >>= (`shouldBe` CancelWon)) Cancelled

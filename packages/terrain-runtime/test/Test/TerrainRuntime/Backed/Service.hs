@@ -47,7 +47,7 @@ isSetLength = \case OpSetFileLength {} → True; _ → False
 -- | The service is at rest: nothing of the owner's backed work is in flight, and the edit bank
 -- holds only the storage service's own records.
 atRest ∷ Service → IO ()
-atRest svc = waitFor (backedQuiescentSTM svc >>= check)
+atRest svc = waitDrain (backedQuiescentSTM svc >>= check)
 
 -- | A failure an example injects.
 data Injected = Injected
@@ -74,7 +74,7 @@ reclaimAfterRelease failInside = do
     (client, lease) ← openMain svc "main"
     -- the store holds history, so the view's load reads its pages (a fresh store has none to read)
     _ ← removeCell' svc lease (tile 3 4 4)
-    waitFor (backedQuiescentSTM svc >>= check)
+    waitDrain (backedQuiescentSTM svc >>= check)
     let reclaimPending = statusPendingReclaimBytes <$> (arenaStatus svc lease >>= expectRight)
         readers = maybe 0 (usReaders . viewUsage) <$> inspectArena svc lease
     -- the pin: a view's load whose page read is held, far from the edit
@@ -112,12 +112,12 @@ reclaimAfterRelease failInside = do
         clearViewDemand svc view >>= expectRight
         closeView svc view
         H.openGate pinRead
-        waitFor (inspectArenaSTM svc lease >>= check . maybe False ((== 0) . usReaders . viewUsage))
+        waitDrain (inspectArenaSTM svc lease >>= check . maybe False ((== 0) . usReaders . viewUsage))
         reclaimPending `shouldReturn` held
         -- the plan answers that the reader blocks it; with nothing else to do the owner offers reclamation again on its own
         H.openGate planRead
-        waitFor (arenaStatusSTM svc lease >>= check . either (const False) ((< held) . statusPendingReclaimBytes))
-    waitFor (backedQuiescentSTM svc >>= check)
+        waitFor (heldStatusSTM svc lease >>= check . (< held) . statusPendingReclaimBytes)
+    waitDrain (backedQuiescentSTM svc >>= check)
     reclaimPending `shouldReturn` 0
     atomically (inspectIdleRepeatsSTM svc) `shouldReturn` []
     settleChecks svc
@@ -146,7 +146,7 @@ spec = describe "The backed terrain service" $ do
             _ → pure ()
       withServiceSeam quiet defaultConfig alwaysAdmitting owner (H.seamFor probe) $ \svc → flip finally (atomically (writeTVar holding False) >> void (tryPutMVar release ())) $ do
         (_, lease) ← openMain svc "main"
-        waitFor (backedQuiescentSTM svc >>= check)
+        waitDrain (backedQuiescentSTM svc >>= check)
         let observed = do
               backed ← inspectBacked svc
               invariants ← inspectInvariants svc
@@ -168,7 +168,7 @@ spec = describe "The backed terrain service" $ do
         -- (c) the work drains once the owner is let go
         atomically (writeTVar holding False)
         putMVar release ()
-        waitFor (backedQuiescentSTM svc >>= check)
+        waitDrain (backedQuiescentSTM svc >>= check)
         drained ← arenaStatus svc lease >>= expectRight
         (statusDiscovery drained, statusPendingReclaimBytes drained) `shouldBe` (DiscoveryIdle, 0)
         quietBefore ← observed
@@ -180,7 +180,7 @@ spec = describe "The backed terrain service" $ do
       withProbedService defaultConfig $ \probe svc → do
         (_, lease) ← openMain svc "main"
         _ ← removeCell' svc lease (tile 3 4 5)
-        waitFor (backedQuiescentSTM svc >>= check)
+        waitDrain (backedQuiescentSTM svc >>= check)
         gate ← H.addGateOnce probe isRead
         -- every exit lets the read go: a failing assertion below must not leave the scope's drain waiting for the held job
         flip finally (H.openGate gate) $ do
@@ -191,7 +191,7 @@ spec = describe "The backed terrain service" $ do
           atomically (backedQuiescentSTM svc) `shouldReturn` False
           H.openGate gate
           _ ← await svc readRequest >>= expectSuccess
-          waitFor (backedQuiescentSTM svc >>= check)
+          waitDrain (backedQuiescentSTM svc >>= check)
           atomically (backedAtRestSTM svc) `shouldReturn` True
           inspectBacked svc `shouldReturn` []
 
@@ -199,7 +199,7 @@ spec = describe "The backed terrain service" $ do
     it "offers reclamation again once the last reader pin is released while a reclamation's plan that saw the pin was in flight, with no further edit or request" $
       reclaimAfterRelease False
     it "lets the service tear down when the example fails while that plan's read and the pin's read are held at the seam" $
-      bounded (try (reclaimAfterRelease True)) >>= \case
+      try (reclaimAfterRelease True) >>= \case
         Left failure | Just Injected ← fromException failure → pure ()
         other → expectationFailure ("expected the injected failure, after teardown, got " <> either show (const "success") other)
 
@@ -288,9 +288,8 @@ spec = describe "The backed terrain service" $ do
       (_, lease) ← openMain svc "main"
       _ ← removeCell' svc lease (tile 3 4 9)
       -- the removal's discovery is done: nothing internal wants the slot
-      waitFor $ arenaStatusSTM svc lease >>= \case
-        Right st → check (statusDiscovery st == DiscoveryIdle)
-        Left _ → retry
+      waitDrain $ heldStatusSTM svc lease >>= \st →
+        check (statusDiscovery st == DiscoveryIdle)
       grantsBefore ← readTVarIO granted
       -- a removal staged and waiting for its host
       host ← newHost False
@@ -489,9 +488,8 @@ spec = describe "The backed terrain service" $ do
       removeAt svc lease (tile 3 4 6) Nothing >>= \r → refusedWith r `shouldBe` Just RefusedExhausted
       -- the removal's obligation is worked until the store's version would wrap; then internal work
       -- stops, the arena's committed state stands, and nothing is a defect
-      waitFor $ arenaStatusSTM svc lease >>= \case
-        Right st → check (statusDiscovery st /= DiscoveryIdle)
-        Left _ → retry
+      waitFor $ heldStatusSTM svc lease >>= \st →
+        check (statusDiscovery st /= DiscoveryIdle)
       status ← arenaStatus svc lease >>= expectRight
       statusContentRevision status `shouldBe` Revision (maxBound - 1)
       found ← readCell svc lease (tile 3 4 5)
@@ -657,9 +655,8 @@ spec = describe "The backed terrain service" $ do
         -- and giving it back fails (the growth's own length is set first, then the release's)
         atomically (writeTVar (hostEligible host) False)
         H.addRuleAfter probe 1 1 isSetLength (H.FailWith (Errno 5))
-      waitFor $ arenaStatusSTM svc lease >>= \case
-        Right st → check (statusPendingReservedBytes st > 0)
-        Left _ → retry
+      waitFor $ heldStatusSTM svc lease >>= \st →
+        check (statusPendingReservedBytes st > 0)
       held ← arenaStatus svc lease >>= expectRight
       statusReservedBytes held `shouldBe` minAllowanceBytes
       -- the host is eligible again: the growth contends again, releases the pending extra first, and grows
@@ -682,9 +679,8 @@ spec = describe "The backed terrain service" $ do
         atomically (writeTVar (hostEligible host) False)
         H.addRuleAfter probe 1 1 isSetLength (H.FailWith (Errno 5))
         pure growth
-      waitFor $ arenaStatusSTM svc lease >>= \case
-        Right st → check (statusPendingReservedBytes st > 0)
-        Left _ → retry
+      waitFor $ heldStatusSTM svc lease >>= \st →
+        check (statusPendingReservedBytes st > 0)
       -- the growth's slot work has ended (its extra was given back and that failed): only then is the extra
       -- pending for a retry to release (while the growth still holds it, it is reported pending too)
       atRest svc

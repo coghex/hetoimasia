@@ -29,6 +29,7 @@ import Hetoimasia.Terrain.Runtime.Store.Internal.State (pageFileOffset)
 import Test.Hspec
 import Test.Support.Bounded (bounded)
 import Test.Support.Owned (withOwnedThread, withOwnedThreadOpening)
+import Test.TerrainRuntime.Fixtures (waitDrain)
 import Test.TerrainRuntime.Storage.Harness
 import Test.TerrainRuntime.Store.Harness (H (..), smallSpec)
 
@@ -215,7 +216,7 @@ spec = describe "Storage backend: queue, workers and lifetime" $ do
       closed ← newEmptyMVar
       withOwnedThreadOpening (openGate g) (closeBacking (envSvc env) b >>= putMVar closed) $ \closer wait → do
         -- the queued jobs settle at once; the close waits for the two calls held in flight (observed, not sampled)
-        bounded (atomically (serviceView (envSvc env) >>= \v → check (svQueued v == 0)))
+        waitDrain (serviceView (envSvc env) >>= \v → check (svQueued v == 0))
         awaitBlockedInStm closer
         tryReadMVar closed >>= (`shouldSatisfy` isNothing)
         openGate g

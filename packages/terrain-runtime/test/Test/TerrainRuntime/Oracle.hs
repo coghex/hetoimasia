@@ -135,7 +135,7 @@ spec = describe "The accounting oracle and its controls" $ do
         awaitReached gate
         (length . runningJobs . censusRunning <$> atomically (inspectCensusSTM svc)) `shouldReturn` 1
         openGate gate
-        waitFor (inspectCensusSTM svc >>= \census → check (null (runningJobs (censusRunning census))))
+        waitDrain (inspectCensusSTM svc >>= \census → check (null (runningJobs (censusRunning census))))
         usageOf svc `shouldReturn` []
 
   -- (the baseline's 'a handoff duplicate': after a removal commits the owner used to copy the
@@ -180,7 +180,7 @@ spec = describe "The accounting oracle and its controls" $ do
             awaitReached gate
             void (act svc)
             openGate gate
-            waitFor (inspectCensusSTM svc >>= \census → check (isNothing (runningPreparation (censusRunning census))))
+            waitDrain (inspectCensusSTM svc >>= \census → check (isNothing (runningPreparation (censusRunning census))))
             void (waitFor (settledSTM host))
     it "is recorded from the command it runs, and the honest model holds the request" $
       atStaging $ \svc → do
@@ -375,7 +375,7 @@ spec = describe "The accounting oracle and its controls" $ do
       ([arenaRetainedBytes a | a ← modelArenas model], map censusRetainedBytes (censusArenas census)) `shouldBe` ([0], [0])
       releaseLease svc lease >>= (`shouldBe` Right ())
       -- ... and all of it returned when the arena has retired.
-      waitFor $ do
+      waitDrain $ do
         m <- inspectModelSTM svc
         check (null (modelArenas m) && and [ledgerOccupied (bankLedger m b) == 0 && ledgerReserved (bankLedger m b) == 0 | b ← [ResidentBank, EditBank, StagingBank]])
       (m, census') <- snap svc

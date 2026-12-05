@@ -35,6 +35,7 @@ import System.IO.Temp (withSystemTempDirectory)
 import Test.Hspec
 import Test.Support.Bounded (bounded)
 import Test.Support.Owned (withOwnedThread, withOwnedThreadOpening)
+import Test.TerrainRuntime.Fixtures (waitDrain)
 import Test.TerrainRuntime.Isolation (assertAlone)
 import Test.TerrainRuntime.Storage.Harness
 import Test.TerrainRuntime.Store.Harness (H (..), identOf, smallSpec)
@@ -325,9 +326,9 @@ spec = describe "Storage backend: the lifecycle matrix" $ do
       admission <- newTVarIO (A.newAdmission bank)
       let raisingLogger = mkLogger defaultLogFilter (callbackSink (\_ -> throwIO (ErrorCall "the sink raised")))
       withWorkerGroup $ \group ->
-        bounded $ withStorageService (StoragePorts admission group raisingLogger (seamFor probe) cfg) $ \svc -> do
+        withStorageService (StoragePorts admission group raisingLogger (seamFor probe) cfg) $ \svc -> do
           t <- submitOpen svc ExplicitWork (OpenSpec (BC.pack dir) ident (hCfg h0)) >>= either (fail . show) pure
-          atomically (awaitTicket svc t)
+          bounded (atomically (awaitTicket svc t))
           o <- withOutcome svc t pure
           case o of
             Just (Opened b _) -> closeBacking svc b >>= \r -> crClosed r `shouldBe` True
@@ -633,7 +634,7 @@ spec = describe "Storage backend: the lifecycle matrix" $ do
         checkInvariantsHolding held env
       -- the logger returns: every record ends, releasing its charge, and the account has room again
       atomically (writeTVar gate True)
-      bounded (atomically (do sn <- snapshotOf svc; check (snClosing sn == 0)))
+      waitDrain (do sn <- snapshotOf svc; check (snClosing sn == 0))
       A.lgControlReserved . A.ledgers <$> readTVarIO (envAdmission env) >>= (`shouldBe` held)
       _ <- openBacking env (identOf 78 78) (hCfg h0)
       atomically $ do
@@ -683,7 +684,7 @@ spec = describe "Storage backend: the lifecycle matrix" $ do
           other -> expectationFailure ("the open beyond the control account was not refused for pressure: " <> show other)
       -- the logger returns: the reporting records end, and the held ones STAY CHARGED: the pressure outlives the logger
       atomically (writeTVar gate True)
-      bounded (atomically (do sn <- snapshotOf svc; check (snClosing sn == 0)))
+      waitDrain (do sn <- snapshotOf svc; check (snClosing sn == 0))
       sn2 <- atomically (snapshotOf svc)
       (length (snHeld sn2), Map.size (snReserved sn2)) `shouldBe` (room, 1)
       control `shouldReturn` (held + fromIntegral room * perHeld)
@@ -1278,7 +1279,7 @@ runCell kind phase ev applic
       settle env
       checkInvariants env
   where
-    settle env = bounded (atomically (snapshotOf (envSvc env) >>= \sn -> check (snRunning sn == 0 && snQueued sn == 0)))
+    settle env = waitDrain (snapshotOf (envSvc env) >>= \sn -> check (snRunning sn == 0 && snQueued sn == 0))
     expectAdmitted act = either (const False) (const True) <$> act
     atomicallyThen act k = atomically act >>= k
 
