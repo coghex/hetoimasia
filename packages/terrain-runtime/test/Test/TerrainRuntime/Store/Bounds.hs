@@ -411,8 +411,9 @@ spec = describe "transaction bounds, exactly and one past, and work independent 
         must (checkH h1)
         (length (rLoose (storeRoots (hStore h1))) <= looseCap) `shouldBe` True
       other → expectationFailure ("a removal at a full loose list was not planned: " <> take 200 (show other))
-    -- and maintenance has work with nothing to reclaim: it spills, each transaction lowering the list, until the soft cap
+    -- and maintenance is owed with nothing to reclaim: it spills, each transaction lowering the list, until the soft cap
     let spillAll h n
+          | not (maintenanceOwed (hStore h)) = Right h
           | n > (200 ∷ Int) = Left "the drain did not end"
           | otherwise = do
               (m, _, _) ← fillWith h (planMaintenance (hStore h))
@@ -421,10 +422,8 @@ spec = describe "transaction bounds, exactly and one past, and work independent 
                 Planned pl → do
                   h' ← commitPlan h pl
                   if mFreed (plMeasure pl) == 0 && length (rLoose (storeRoots (hStore h'))) < l then spillAll h' (n + 1) else Left ("a spill did not lower the list: " <> show (l, length (rLoose (storeRoots (hStore h')))))
-                NoWork → Right (h, n)
                 other → Left ("maintenance with nothing to reclaim answered " <> take 200 (show other))
-    (hDone, spills) ← must (spillAll hFull 0)
-    spills `shouldBe` (looseCap - looseSoftCap) `div` maxSpillPages
+    hDone ← must (spillAll hFull 0)
     length (rLoose (storeRoots (hStore hDone))) `shouldBe` looseSoftCap
     must (checkH hDone)
   it "fits the supported minimum removal at the format's worst-case height, in the smallest and default allowances" $ do

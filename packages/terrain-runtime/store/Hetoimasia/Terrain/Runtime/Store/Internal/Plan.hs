@@ -94,6 +94,8 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Plan
   , planReclaimWith
   , planReclaimPinned
   , planMaintenancePinned
+  , Duty (..)
+  , maintenanceDuties
   , Preparation (..)
   , CandidateStep (..)
   , planPreparation
@@ -129,7 +131,7 @@ import qualified Data.ByteString as BS
 import Control.Monad (filterM, foldM, join, mfilter)
 import Data.Int (Int64)
 import Data.List (nub, sort)
-import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing)
+import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing, listToMaybe)
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import Data.Word (Word16, Word32, Word64)
@@ -1398,28 +1400,54 @@ writeKnown tree root key before after
   | before == after = pure root
   | otherwise = maybe (deleteKey tree root key) (insertAbsentKey tree root key) after
 
--- | Plan one maintenance transaction: fold boundary changes while more are held than leave room for an edit, then give back the pages of
--- an ended build, and otherwise reclaim. A loose list past its soft cap is drained before a build's pages are added to it; a fold takes at
--- least what it adds. A fold the retirement backlog has no room for waits for a reclamation, as an edit does.
+-- | One thing maintenance has to do.
+data Duty
+  = -- | More boundary changes are held than leave room for an edit: fold some, under the next authority. Not while a build is prepared: a fold
+    -- would change what it is pinned to, and one begins only with room in the changes held for any edit that ends it.
+    FoldChanges !Authority
+  | -- | The loose list is past its soft cap: hand its excess to the allocator.
+    SpillLoose
+  | -- | A build ended: give back its pages of this kind.
+    GiveBack !PrivatePage
+  | -- | What the switch at this version replaced is kept until no reader may reach it.
+    AwaitReaders !Word64
+  | -- | Retired pages are left to reclaim.
+    ReclaimRetired
+  deriving stock (Eq, Show)
+
+-- | What maintenance has to do, first things first: the one definition both of whether it is owed and of what it plans next. A loose list past
+-- its soft cap is drained before a build's pages are added to it; a fold takes at least what it adds.
+maintenanceDuties ∷ Roots → [Pins] → [Duty]
+maintenanceDuties roots pins =
+  [FoldChanges next | rHeld roots > pendingSoftCap, not building, Just next ← [nextAuthority (hAuthority (rHeader roots)) False False]]
+    ++ [SpillLoose | length (rLoose roots) > looseSoftCap]
+    ++ case rPrivate roots of
+      Discarded → [GiveBack PageMade]
+      Switched v
+        | all ((> v) . pinVersion) pins → [GiveBack PageReplaced]
+        | otherwise → [AwaitReaders v]
+      _ → []
+    ++ [ReclaimRetired | rRetiredPages roots > 0]
+  where
+    building = case rPrivate roots of Building {} → True; _ → False
+
+-- | Plan one maintenance transaction: the first duty. A fold the retirement backlog has no room for waits for a reclamation, as an edit does.
+-- With no duty the retirement tree is still looked at, so one that holds an entry the roots do not count is found.
 planMaintenancePinned ∷ Bounds → StoreConfig → StoreIdentity → Roots → [Pins] → Window → Planned
-planMaintenancePinned bounds cfg ident roots pins win0
-  | rHeld roots > pendingSoftCap, not building, Just next ← nextAuthority (hAuthority (rHeader roots)) False False = case smaller (folded next) of
-      Refused (Capacity (RetirementBacklog _ _)) → reclaim
-      planned → planned
-  | length (rLoose roots) > looseSoftCap = reclaim
-  | Just kind ← ended = smaller (drain kind)
-  -- a reader is all that keeps the pages a switch replaced
-  | Switched v ← rPrivate roots, NoWork ← reclaim = BlockedByReader v (minimum (map pinVersion pins))
-  | otherwise = reclaim
+planMaintenancePinned bounds cfg ident roots pins win0 = case listToMaybe (maintenanceDuties roots pins) of
+  Just (FoldChanges next) → case smaller (folded next) of
+    Refused (Capacity (RetirementBacklog _ _)) → reclaim
+    planned → planned
+  Just SpillLoose → reclaim
+  Just (GiveBack kind) → smaller (drain kind)
+  Just (AwaitReaders v) → case reclaim of
+    -- a reader is all that keeps the pages a switch replaced
+    NoWork → BlockedByReader v (minimum (map pinVersion pins))
+    planned → planned
+  Just ReclaimRetired → reclaim
+  Nothing → reclaim
   where
     reclaim = planReclaimPinned bounds cfg ident roots pins win0
-    -- a fold would change what the build is pinned to; one begins only with room in the changes held for any edit that ends it
-    building = case rPrivate roots of Building {} → True; _ → False
-    -- the pages an ended build gives back; those a switch replaced wait for every reader that may reach them
-    ended = case rPrivate roots of
-      Discarded → Just PageMade
-      Switched v | all ((> v) . pinVersion) pins → Just PageReplaced
-      _ → Nothing
     units = min foldUnitEntries (windowWorkAtLeast 1 win0)
     drain kind = case firstKeys of
       Left out → settleAt bounds fp win (Left out)

@@ -446,11 +446,14 @@ planEditWith bounds s win = planDeltaPinned bounds (sCfg s) (sIdent s) (sRoots s
 -- | Whether the boundary changes held leave no room for one more edit, the largest there is. Maintenance runs until they do, and no other
 -- transaction before it, so an edit commits in one transaction and is never refused for them.
 upkeepOwed ∷ Store → Bool
-upkeepOwed s = rHeld (sRoots s) > pendingSoftCap
+upkeepOwed s = or [True | FoldChanges _ ← duties s]
 
--- | Whether maintenance has work: boundary changes to fold, retired pages, or those of an ended build.
+-- | Whether maintenance has work.
 maintenanceOwed ∷ Store → Bool
-maintenanceOwed s = upkeepOwed s || rRetiredPages (sRoots s) > 0 || (case rPrivate (sRoots s) of Discarded → True; Switched _ → True; _ → False)
+maintenanceOwed = not . null . duties
+
+duties ∷ Store → [Duty]
+duties s = maintenanceDuties (sRoots s) (pinnedRoots s)
 
 -- | Whether discovery has work: obligations in its queue, those a closure finished included, or a header the next plan reports as corrupt.
 discoveryOwed ∷ Store → Bool
