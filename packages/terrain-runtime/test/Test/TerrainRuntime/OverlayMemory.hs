@@ -165,30 +165,33 @@ credit = fromIntegral readerPinnedCacheBytes
 -- | One shape of overlay: its air runs, other runs and columns, and its runs for an instance.
 data Shape = Shape String Int Int Int (Int → [(Column, Int, ChangeRun)])
 
-shapes ∷ [(Shape, Int)]
+shapes ∷ [Shape]
 shapes =
-  [ (Shape "one air run" 1 0 1 (\i → [(column i 0, 0, air 0)]), 2000)
-  , (Shape "one mask run" 0 1 1 (\i → [(column i 0, 0, masked 0)]), 2000)
-  , (Shape "one exact run" 0 1 1 (\i → [(column i 0, 0, exact 0)]), 2000)
-  , (Shape "256 columns of one run each" 128 128 256 (\i → [(column (i * 256 + x) 0, 0, if even x then air x else exact x) | x ← [0 .. 255]]), 40)
-  , (Shape "a column of one chunk, 64 runs" 32 32 1 (\i → alternating air masked (column i 0) 64), 400)
-  , (Shape "a column one run past a chunk, 65 runs" 33 32 1 (\i → alternating air masked (column i 0) 65), 400)
-  , (Shape "8,192 mask and exact runs" 0 8192 1 (\i → alternating masked exact (column i 0) 8192), 8)
-  , (Shape "8,192 air and mask runs" 4096 4096 1 (\i → alternating air masked (column i 0) 8192), 8)
-  , (Shape "256 touching runs of air under two names" 1 0 1 (\i → [(column i 0, z, if even z then air 0 else Exact Air) | z ← [0 .. 255]]), 400)
+  [ Shape "one air run" 1 0 1 (\i → [(column i 0, 0, air 0)])
+  , Shape "one mask run" 0 1 1 (\i → [(column i 0, 0, masked 0)])
+  , Shape "one exact run" 0 1 1 (\i → [(column i 0, 0, exact 0)])
+  , Shape "256 columns of one run each" 128 128 256 (\i → [(column (i * 256 + x) 0, 0, if even x then air x else exact x) | x ← [0 .. 255]])
+  , Shape "a column of one chunk, 64 runs" 32 32 1 (\i → alternating air masked (column i 0) 64)
+  , Shape "a column one run past a chunk, 65 runs" 33 32 1 (\i → alternating air masked (column i 0) 65)
+  , Shape "8,192 mask and exact runs" 0 8192 1 (\i → alternating masked exact (column i 0) 8192)
+  , Shape "8,192 air and mask runs" 4096 4096 1 (\i → alternating air masked (column i 0) 8192)
+  , Shape "256 touching runs of air under two names" 1 0 1 (\i → [(column i 0, z, if even z then air 0 else Exact Air) | z ← [0 .. 255]])
   ]
 
 spec ∷ Spec
 spec = describe "what a reader's overlay holds" $ do
-  it "takes at most its fixed cost for each run and column and one fixed overhead, whatever its shape" $
-    forM_ shapes $ \(Shape name airs others columns runs, n) → do
+  it "takes at most its fixed cost for each run and column and one fixed overhead, whatever its shape" $ do
+    -- each value walked on the heap, exact to the byte on every platform: its record and its two arrays with their
+    -- headers, the shared palette skipped
+    found ← forM shapes $ \(Shape name airs others columns runs) → do
       let cost = airs * changeIntervalBytes + others * replacementRunBytes + columns * changeColumnBytes
       one ← packed (runs 0)
       (name, changeIntervalCount one, changeColumnCount one, changesBytes one) `shouldBe` (name, airs + others, columns, cost)
-      held ← retained n (\i → packed (runs i))
-      (name, held) `shouldSatisfy` (\(_, h) → h <= fromIntegral (cost + packedOverlayBytes))
-      -- the reading is of the runs themselves
-      (name, held) `shouldSatisfy` (\(_, h) → h >= fromIntegral (airs * changeIntervalBytes + others * replacementRunBytes))
+      held ← retBytes <$> retainedBy ["Palette"] [] one
+      putStrLn (name <> ": " <> show held <> " B held, at most " <> show (cost + packedOverlayBytes))
+      pure (name, held, airs * changeIntervalBytes + others * replacementRunBytes, cost + packedOverlayBytes)
+    -- every shape that is over its bound, or reads less than its runs alone, named at once
+    [shape | shape@(_, held, ofRuns, bound) ← found, held > bound || held < ofRuns] `shouldBe` []
 
   it "holds a column read of 8,192 alternating runs within the reader credit, and still refuses it as too many runs" $ do
     let read' i = do
