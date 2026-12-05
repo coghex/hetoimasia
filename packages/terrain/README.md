@@ -500,10 +500,13 @@ whether or not any cell is resident and does not depend on request order.
   and no two adjacent equal runs. A range longer than `limitRangeLevels` (8,192
   initially) or an answer with more than `limitReturnedRuns` (1,024 initially)
   is refused with `RangeTooLarge` or `TooManyRuns`; it is never truncated, and
-  the run count is decided by pulling at most one run past the limit.
+  the run count is decided by pulling at most one run past the limit. Every run of
+  an answer is built before it returns, each at most `returnedRunBytes` (96), and
+  it keeps nothing of the overlay.
 - `highestOccupied` answers the highest solid cell with its material and tagged
   `ShapeKey` (`occupiedShape`), or `Nothing` for an empty column.
-- `highestOccupiedOf` is the same answer from a list of ascending, disjoint runs over checked ranges (`ZRange`) instead of an overlay, holding no run once passed; with `Just` a level,
+- `columnRunsOf` and `highestOccupiedOf` are those two answers from a list of ascending, disjoint runs over checked ranges (`ZRange`) instead of an overlay, holding no run once passed. For
+  `highestOccupiedOf` with `Just` a level,
   levels at or above it that no run covers are air, and with `Nothing` the source is read at every level.
 
 Every query steps from one interval boundary to the next across the source's
@@ -583,9 +586,11 @@ or exact run, 32 a column and at most `packedOverlayBytes` once, so within
 exactly, and a `ChangesBuilder` (`newChangesBuilder`) holds at most the arrays it
 allocates at its capacities; both refuse (`PackError`) runs not grouped by column,
 ascending and disjoint, more than the capacity and a cell the palette lacks. A
-packed value answers as the map form does and compares equal to it. Editing one,
-or asking for its runs of one kind, builds the map form of what it touches, which
-these figures do not cover.
+capacity above 2^30 is refused before anything is allocated, and finishing a
+builder ends it (`PackFinished` for a later write or finish). A packed value
+answers as the map form does and compares equal to it, and reading it builds no
+map. Editing one builds the map form of what it touches, which these figures do
+not cover.
 
 `removedIntervals` and `removedColumns` report the air runs alone, so no level that
 reads solid is ever listed, and a client that rebuilds changes from them with
