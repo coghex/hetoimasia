@@ -543,14 +543,52 @@ data Failure
   | FailPaused !Condition
   deriving stock (Eq, Show)
 
--- | The class of a planning refusal.
+-- | The class of a planning refusal. Every reason is named, so a new one does not compile until it has a class.
 classifyPlan ∷ PlanRefusal → Failure
 classifyPlan r = case r of
-  Stale _ → FailReplan
-  Invalid _ → FailInvalid
-  Capacity (DiskFull {}) → FailDisk
-  Capacity _ → FailTooLarge
-  Integrity _ → FailIntegrity
+  Stale why → case why of
+    StaleWindow _ _ → FailReplan
+    ForeignWindow → FailReplan
+    StaleAuthority _ _ → FailReplan
+  Invalid why → case why of
+    ForeignArena → FailInvalid
+    InconsistentRevisions → FailInvalid
+    RevisionArithmetic → FailInvalid
+    TooManyUpdates _ → FailInvalid
+    MalformedWrite _ → FailInvalid
+    VersionArithmetic → FailInvalid
+    UnsupportedRecordKind → FailInvalid
+    DiscoveryRefusal _ → FailInvalid
+  Capacity why → case why of
+    DiskFull {} → FailDisk
+    -- these pass: the build ends, a reader releases its version, or a maintenance transaction runs
+    BuildActive → FailBusy
+    MaintenanceDue → FailBusy
+    RetirementBacklog _ _ → FailBusy
+    TxnPagesExceeded _ _ → FailTooLarge
+    TxnRamExceeded _ _ → FailTooLarge
+    WindowExceeded _ _ → FailTooLarge
+    WindowBytesExceeded _ _ → FailTooLarge
+    OverlayExceeded _ _ → FailTooLarge
+    TreeTooTall _ → FailTooLarge
+    ListTooLarge _ _ → FailTooLarge
+    ProbesExceeded _ _ → FailTooLarge
+    BookkeepingExceeded _ _ → FailTooLarge
+    LooseExceeded _ _ → FailTooLarge
+    UpkeepExceeded _ _ → FailTooLarge
+  Integrity why → case why of
+    BadPage _ _ → FailIntegrity
+    BrokenInvariant _ → FailIntegrity
+    RecordsContradict _ → FailIntegrity
+    CorruptCounters → FailIntegrity
+    DoubleFree _ → FailIntegrity
+    RetiredPageLive _ → FailIntegrity
+    SuppliedPageLive _ → FailIntegrity
+    SuppliedPageRetired _ _ → FailIntegrity
+    SuppliedPageDoubleOwned _ → FailIntegrity
+    RetiredIndexMismatch _ → FailIntegrity
+    MalformedRetirement → FailIntegrity
+    DiscoveryCorrupt _ → FailIntegrity
 
 -- | The class of an admission refusal.
 classifyAdmit ∷ AdmitRefusal → Failure

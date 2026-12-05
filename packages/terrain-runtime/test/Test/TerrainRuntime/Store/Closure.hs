@@ -22,7 +22,9 @@ import Hetoimasia.Terrain.Runtime.Backed.Gather (gatherPinLimit)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format (PageNo (..), TreeId (TreeOrder, TreePending, TreeRuns, TreeWork), StoreIdentity (siArena, siPalette, siSource))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Model
 import Hetoimasia.Terrain.Runtime.Store.Internal.Page (Body (Inner, Leaf), Child (..), Page (..), decodePage, encodePage)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Admission (Failure (FailBusy))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan
+import qualified Hetoimasia.Terrain.Runtime.Store.Internal.Protocol as Protocol
 import Hetoimasia.Terrain.Runtime.Store.Internal.Ranges (Field (..), fieldRange)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Records (biased, decodeKey, decodeRetiredPage, encodeBoundChange, encodeBoundCount)
 import Hetoimasia.Terrain.Runtime.Store.Internal.State (Pins (pinHeader), pinRootOf, Private (..), Taking (..), Roots (rFreePages, rHeader, rHw, rLinks, rLivePages, rOrder, rPending, rPrivate, rRetire, rRuns, rWork), cfgUsablePages, maxTypedReads, maxClaimPages, maxWindowBytes, mkStoreConfig, reservePages, txnRamLimit)
@@ -758,6 +760,16 @@ spec = describe "closures through the page-resident store" $ do
     given roomy ended
     -- the same end, refused for what it needs when its own allowance is a byte short
     tighter `shouldSatisfy` \case BuildBy (Refused (Capacity (TxnRamExceeded need' limit))) → need' == limit + 1; _ → False
+
+  it "tells the caller of a second closure that one is being prepared, as something to wait for" $ do
+    run ← worked
+    let entries = entriesOf run [(tile 8 8 4, stone)]
+    live ← must (begin run entries)
+    must (placeUnplanned live (\w → planClosure (runEnv run) (hStore live) w entries)) >>= \case
+      PlacedBy refused → case snd (Protocol.advance (Protocol.newDriver (hStore live) (const refused))) of
+        Protocol.Refuse why failure → (why, failure) `shouldBe` (Capacity BuildActive, FailBusy)
+        _ → expectationFailure ("the driver did not refuse: " <> take 300 (show refused))
+      other → expectationFailure ("the second closure was not refused: " <> take 300 (show other))
 
   it "halves a step too big for the room left on the disk: what fits is committed, and the same build goes on from it to its end" $ do
     run ← worked

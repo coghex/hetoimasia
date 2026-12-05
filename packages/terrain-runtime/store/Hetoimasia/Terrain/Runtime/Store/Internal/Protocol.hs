@@ -166,7 +166,7 @@ data Step
     -- store's: the caller remakes it against the current store and plans again.
     Replan
   | -- | A refusal the driver cannot resolve, and its class. 'FailDisk' is the pause
-    -- @storage_full@, 'FailIntegrity' @storage_integrity@; none of them is a retry.
+    -- @storage_full@, 'FailIntegrity' @storage_integrity@; only 'FailBusy' is worth asking again unchanged, later.
     Refuse !PlanRefusal !Failure
   | -- | The protocol could not make progress. A defect, never a domain outcome.
     Stuck !Stall
