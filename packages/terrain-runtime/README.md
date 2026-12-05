@@ -607,7 +607,9 @@ pending removal's record, as nothing is retained). The store's edit bank (48 MiB
 beside every configured reader pin and one read's result page and transfer buffer, so some
 read is always funded, and its control account the store's minimum beside the storage
 service's own records at their most (every job record at its largest, one per backing up to
-the arena cap, every kept failure: `maxRecordControlBytes`). A closed arena does not count in the
+the arena cap, every kept failure: `maxRecordControlBytes`) and the 557,056 bytes held for parsed B-tree
+nodes. Every call that parses them, a reader's or a transaction's, runs on the owner's thread, which
+holds that one reservation, so no reader's credit includes them. A closed arena does not count in the
 cap; its record is held only until its file is closed, which is work in flight. A held close (a failed close where it is not established to release
 the descriptor) keeps its record to the service's end and is not bounded: if held closes take the
 room, the next transaction that can never be funded, or a submission refused with nothing in
@@ -1115,9 +1117,9 @@ the pages of every step decode. Readers see the committed version until then and
 | A publication overtakes the build | `BuildEnded`: the build cannot switch, and the newer version and its obligations stand |
 | A second closure while one is prepared | `BuildActive` |
 | A closure while an ended build's pages or the held boundary changes wait for maintenance | `MaintenanceDue` |
-| A step larger than a limit | planned again with half the work; at the smallest unit, the capacity refusal with its need and its limit |
+| A step larger than a limit, or than the room the backing has beside the protected reserve | planned again with half the work; at the smallest unit, the capacity refusal with its need and its limit |
 | A step that stores a complete closure's output, or switches to it, with fewer reads allowed than `publicationReads`: 66, for its 64 outputs, the control record and the gains | a capacity refusal with both figures before the step begins. No such step reads more, and no accepted limits allow fewer |
-| Too little backing for a step | `BuildExhausted`: the plan ends the build, the records and their obligations stand, and maintenance gives the build's pages back; if that plan does not fit its limits, its own refusal |
+| Too little backing for a step of the smallest unit | `BuildExhausted`: the plan ends the build, the records and their obligations stand, and maintenance gives the build's pages back; if that plan does not fit its limits, its own refusal |
 | Records read together that contradict each other, a header that miscounts its finished obligations, or a candidate's that miscounts its bytes | an `Integrity` refusal, before anything is staged |
 | A build whose stored request is not the one it began with (the roots keep that one), or whose candidate does not hold the cells it asks for | an `Integrity` refusal at the switch: the committed version stands |
 | A stored number outside the range its writer produces (`Internal.Ranges`, through which every stored number is read), a boundary count that would leave its range, or a run of exact air in any record (a request may ask for air) | an integrity failure: nothing is added, written or answered |
