@@ -66,6 +66,8 @@ module Test.TerrainRuntime.Fixtures
 
     -- * Waiting
   , waitFor
+  , waitDrain
+  , heldStatusSTM
   , expectRight
   , expectSuccess
   , okOf
@@ -73,7 +75,7 @@ module Test.TerrainRuntime.Fixtures
 
 import Control.Concurrent (yield)
 import Control.Concurrent.MVar
-import Control.Exception (finally)
+import Control.Exception (ErrorCall (..), finally)
 import Control.Concurrent.STM
 import Hetoimasia.Foundation.Log (Logger, callbackSink, defaultLogFilter, mkLogger)
 import Hetoimasia.Foundation.Worker (withWorkerGroup)
@@ -402,13 +404,13 @@ readCell svc lease at = okOf (cellAt svc lease at) >>= await svc >>= expectSucce
 
 -- | A read that waits out a refusal for a region the owner has not finished
 -- evicting: that is temporary pressure, not a verdict, and it clears once the owner
--- has released the victim.
+-- has released the victim. Only the admitted request's reply is bounded.
 readCellPatient ∷ Service → ArenaLease → TileCoord → IO CellAnswer
-readCellPatient svc lease at = bounded go
+readCellPatient svc lease at = go
   where
     go =
       cellAt svc lease at >>= \case
-        Right request → await svc request >>= expectSuccess
+        Right request → bounded (await svc request) >>= expectSuccess
         Left (RefusedBusy (BusyModel (RegionEvicting _))) → yield >> go
         Left refusal → expectationFailure ("expected success, got " <> show refusal) >> fail "unreachable"
 
@@ -459,10 +461,27 @@ settleChecks svc = do
 -- ---------------------------------------------------------------------------
 -- Waiting
 
--- | Wait, without a timer, until a transaction is satisfied. Bounded, so a
--- state that never arrives fails the example instead of hanging the run.
+-- | Wait, without a timer, for one thing: a host told, a request settled, a gate reached, one state
+-- change an example's own action produces. Bounded, so a state that never arrives fails the example
+-- instead of hanging the run.
+--
+-- The suite's rule for every bound: it covers one such wait, never a body, a synchronous call, a retry
+-- loop or a drain ('waitDrain'), whose lengths follow the work to be done and the runner's load.
 waitFor ∷ STM a → IO a
 waitFor = bounded . atomically
+
+-- | Wait, with no bound, for work to run out: every job or pending demand, a queue, records, banks,
+-- builds or arenas given back, a history settled, and the owner's rest, quiescence, discovery and
+-- reclamation. A drain that never ends is stopped by the validation group's command timeout.
+waitDrain ∷ STM a → IO a
+waitDrain = atomically
+
+-- | The status of an arena the example holds the lease of, for a wait on it. A refusal is permanent,
+-- so it fails the example at once instead of being retried.
+heldStatusSTM ∷ Service → ArenaLease → STM ArenaStatus
+heldStatusSTM svc lease =
+  arenaStatusSTM svc lease
+    >>= either (\refused → throwSTM (ErrorCall ("the held arena's status was refused: " <> show refused))) pure
 
 expectRight ∷ (HasCallStack, Show e) ⇒ Either e a → IO a
 expectRight = either (\e → expectationFailure ("expected success, got " <> show e) >> fail "unreachable") pure

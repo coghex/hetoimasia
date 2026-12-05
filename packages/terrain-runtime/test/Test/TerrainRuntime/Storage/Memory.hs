@@ -169,7 +169,7 @@ noiseFloor = do
 
 -- | The one measurement of the floor in the process, taken at the start of the Memory group ('settleFloor'): the floor, the largest single
 -- difference of any sample, and the median of the two-reading series alone. Every row is held against the first, and 'floorSpec' prints all three:
--- the example reads this measurement instead of taking a second one inside its bounded body.
+-- the example reads this measurement instead of taking a second one.
 theMeasurement ∷ (Double, Double, Double)
 theMeasurement = unsafePerformIO noiseFloor
 {-# NOINLINE theMeasurement #-}
@@ -184,17 +184,17 @@ settleFloor = beforeAll_ (void (evaluate theMeasurement))
 
 -- | Prints the floor ('theMeasurement', taken before this example's body) and observes what an open and close leaves. Nothing here is asserted.
 -- The observation is 100 file-backed open and close cycles between live readings: its total cost follows the host (disk, scheduler, collector) and
--- is not something a bound should cap, so the body is not under the harness's whole-body bound ('eoUnbounded'). A stalled storage call still fails:
--- each cycle's open and close is its own 'bounded' call.
+-- is not something a bound should cap. Each open's reply is bounded, as every 'openBacking' is; a close that never returns is stopped by the
+-- validation group's command timeout.
 floorSpec ∷ Spec
 floorSpec = describe "Storage backend: the live-heap reading's noise floor" $ settleFloor $
   it "is measured, with nothing between two readings and around a change that leaves nothing" $
-    withEnvWith defaultOptions {eoUnbounded = True} $ \env → do
+    withEnv $ \env → do
       let (fl, worst, aaMedian) = theMeasurement
       discarded ← readIORef discardedReadings
       oc ← replicateM 100 $ do
         a ← live
-        bounded (openBacking env ident (hCfg h0) >>= void . closeBacking (envSvc env))
+        openBacking env ident (hCfg h0) >>= void . closeBacking (envSvc env)
         c ← live
         pure (fromIntegral c - fromIntegral a ∷ Double)
       putStrLn ("memory floor | two settled readings, nothing between | median of batch maxima " <> show (round aaMedian ∷ Integer))

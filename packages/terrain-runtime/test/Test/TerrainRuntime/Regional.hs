@@ -177,10 +177,9 @@ prepared svc fx = snd <$> openWith svc (fxSpec fx) (fxRemovals fx)
 
 -- | Wait until discovery and reclamation have drained and the owner's backed work is at rest.
 settled ∷ Service → ArenaLease → IO ()
-settled svc lease = waitFor $ do
-  arenaStatusSTM svc lease >>= \case
-    Right st → check (statusDiscovery st == DiscoveryIdle && statusPendingReclaimBytes st == 0)
-    Left _ → retry
+settled svc lease = waitDrain $ do
+  heldStatusSTM svc lease >>= \st →
+    check (statusDiscovery st == DiscoveryIdle && statusPendingReclaimBytes st == 0)
   backedAtRestSTM svc >>= check
 
 -- | The borrows an example has taken: each is released when the example exits, however it exits (a
@@ -785,7 +784,7 @@ pendingSpec = describe "a page that has not arrived" $ do
         (use, regional, _, holds) ← accountsOf svc
         (use, map regionalChargeReserved regional, holds) `shouldBe` (base + regionSnapshotReservation 1, [regionSnapshotReservation 1], 1)
         H.openGate held'
-        waitFor (inspectRegionalSTM svc >>= check . null)
+        waitDrain (inspectRegionalSTM svc >>= check . null)
         (after, _, _, holds') ← accountsOf svc
         (after, holds') `shouldBe` (base, 0)
         settledOf host >>= (`shouldBe` [Cancelled])
@@ -1111,7 +1110,7 @@ ownershipSpec = describe "ownership" $ do
     withService defaultConfig $ \svc → guarded svc $ \taken → do
       (_, lease) ← openWith svc (fxSpec twoOpenings) openingA
       borrow ← borrowOf taken lease [region 0 0 0]
-      waitFor (backedAtRestSTM svc >>= check)
+      waitDrain (backedAtRestSTM svc >>= check)
       inspectBacked svc >>= (`shouldBe` [])
       let answers = answersOf (regionBorrowSnapshot borrow)
       -- removals replace the pages of the version it read; reclamation retires them while it is held
@@ -1182,7 +1181,7 @@ ownershipSpec = describe "ownership" $ do
       arenasCounted >>= (`shouldBe` [1])
       releaseRegionBorrow svc kept
       atomically (inspectRegionalSTM svc) >>= (`shouldBe` [])
-      waitFor (backedAtRestSTM svc >>= check)
+      waitDrain (backedAtRestSTM svc >>= check)
       arenasCounted >>= (`shouldBe` [0])
       -- the client's end
       (client, ending) ← openWith svc (ground []) []
@@ -1412,7 +1411,7 @@ deliverySpec =
       openGate gate
       await svc pending >>= (`shouldBe` Left Cancelled)
       -- the delivery has ended: released once, nothing staged for the cancelled request
-      waitFor (null <$> inspectRegionalSTM svc >>= check)
+      waitDrain (null <$> inspectRegionalSTM svc >>= check)
       accountsOf svc >>= \(use, regional, _, holds) → (use, regional, holds) `shouldBe` (base, [], 0)
       settleChecks svc
 

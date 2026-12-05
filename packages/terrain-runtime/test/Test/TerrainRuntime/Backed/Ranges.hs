@@ -65,21 +65,21 @@ spec = describe "What a request keeps of a column" $ do
       mapM_ (\z → removeCell' svc lease (tile 5 5 z)) [-100, -98 .. 18]
       -- the removals have all ended: only the read that follows is looked at, and it is the service's only work
       -- (quiescent, not only at rest: no internal transaction is left to take the slot while the read is delivered)
-      waitFor (backedQuiescentSTM svc >>= check)
+      waitDrain (backedQuiescentSTM svc >>= check)
       atomically (writeTVar atDelivery [] >> writeTVar troubles [] >> writeTVar resting [] >> writeTVar mismatched [])
       baseline ← A.lgCachePinned <$> atomically (inspectEditBankSTM svc)
-      _ ← bounded (readCell svc lease (tile 5 5 (-99)))
+      _ ← okOf (cellAt svc lease (tile 5 5 (-99))) >>= bounded . await svc >>= expectSuccess
       held ← readTVarIO atDelivery
       held `shouldSatisfy` (\xs → not (null xs))
       -- the read's credit is held at the delivery: what the cache holds pinned is above what it held before the read (released before the delivery, it would equal it)
       held `shouldSatisfy` all (> baseline)
       -- and none is held once the delivery has ended
       -- (the credit is released as the delivery returns, a moment after the answer is staged: waited for, not slept for)
-      waitFor (inspectEditBankSTM svc >>= \l → check (A.lgCachePinned l == baseline))
+      waitDrain (inspectEditBankSTM svc >>= \l → check (A.lgCachePinned l == baseline))
       readTVarIO troubles >>= (`shouldSatisfy` all null)
       readTVarIO resting >>= (`shouldSatisfy` all (== (False, False)))
       readTVarIO mismatched >>= (`shouldSatisfy` all (\(few, many) → not (null few) && not (null many)))
-      waitFor ((&&) <$> backedAtRestSTM svc <*> backedQuiescentSTM svc >>= check)
+      waitDrain ((&&) <$> backedAtRestSTM svc <*> backedQuiescentSTM svc >>= check)
       inspectBacked svc >>= (`shouldBe` [])
   it "keeps at most one run for a cell, at most three for a removal, and a staged removal's overlay within its part, in a column of sixty runs" $ do
     gathered ← newTVarIO Map.empty
@@ -93,7 +93,7 @@ spec = describe "What a request keeps of a column" $ do
       -- sixty separate runs: every other level from -100 to 18
       mapM_ (\z → removeCell' svc lease (tile 5 5 z)) [-100, -98 .. 18]
       atomically (writeTVar gathered Map.empty)
-      _ ← bounded (readCell svc lease (tile 5 5 (-99)))
+      _ ← okOf (cellAt svc lease (tile 5 5 (-99))) >>= bounded . await svc >>= expectSuccess
       cellRuns ← Map.elems <$> readTVarIO gathered
       cellRuns `shouldSatisfy` (\ns → not (null ns) && all (<= 1) ns)
       -- what the read pins plus what it keeps stay within the one pin credit: its window may pin fewer
@@ -186,7 +186,7 @@ spec = describe "What a request keeps of a column" $ do
       client ← okOf (registerClient svc)
       lease ← okOf (openArena svc client "dug" source) >>= await svc >>= expectSuccess
       mapM_ (\z → removeCell' svc lease (tile 4 4 z)) [8, 10 .. 46]
-      waitFor (backedQuiescentSTM svc >>= check)
+      waitDrain (backedQuiescentSTM svc >>= check)
       baseline ← A.lgCachePinned <$> atomically (inspectEditBankSTM svc)
       answer ← okOf (surfaceAt svc lease (column 4 4)) >>= bounded . await svc >>= expectSuccess
       fmap (axisValue . occupiedLevel) (surfaceTop answer) `shouldBe` Just 6
@@ -317,7 +317,7 @@ spec = describe "What a request keeps of a column" $ do
                 else releaseLease svc lease >>= (`shouldBe` Right ())
               holdRelease hold
               waitFor (readTVar (hostSettled host) >>= \s → check (not (null s)))
-              waitFor (backedQuiescentSTM svc >>= check)
+              waitDrain (backedQuiescentSTM svc >>= check)
               atomically (inspectRequestScratchSTM svc) `shouldReturn` ([], [])
       )
       ["cancelled", "its arena closed" ∷ String]

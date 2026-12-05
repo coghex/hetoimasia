@@ -75,7 +75,7 @@ spec = describe "Accounting and lifetime hardening" $ do
       let cellAtLevel z = either (error . show) coverageTile (mkLocalCoord 0 0 z)
           sparse = foldr1 coverageUnion (map cellAtLevel [0, 2, 4])
       _ <- okOf (setViewDemand svc view lease [RegionDemand (RegionCoord 0 0 0) sparse])
-      waitFor (inspectModelSTM svc >>= \m → check (null (modelJobs m) && all (null . viewPending) (modelViews m)))
+      waitDrain (inspectModelSTM svc >>= \m → check (null (modelJobs m) && all (null . viewPending) (modelViews m)))
       inspectDefects svc >>= (`shouldBe` [])
       -- The owner survived and still serves explicit work.
       answer <- readCell svc lease (tile 0 0 2)
@@ -86,7 +86,7 @@ spec = describe "Accounting and lifetime hardening" $ do
     withService defaultConfig $ \svc → do
       (_, lease) <- openMain svc "main"
       forM_ [range 0 8193, range (-(2 ^ (62 ∷ Int))) (2 ^ (62 ∷ Int)), range 1 8194] $ \wide →
-        bounded (columnAt svc lease (column 0 0) wide) >>= \r → refusedWith r `shouldSatisfy` \found → case found of Just (RefusedInvalid _) → True; _ → False
+        columnAt svc lease (column 0 0) wide >>= \r → refusedWith r `shouldSatisfy` \found → case found of Just (RefusedInvalid _) → True; _ → False
       exact <- okOf (columnAt svc lease (column 0 0) (range 1 8193)) >>= await svc >>= expectSuccess
       length (columnAnswerRuns exact) `shouldSatisfy` (> 0)
       zRangeLo (range 1 8193) `shouldBe` 1
@@ -122,7 +122,7 @@ spec = describe "Accounting and lifetime hardening" $ do
       let heldRegions = [fst (decomposeTile (tile x 0 z)) | (x, z) ← held]
       outcome <- withSnapshot svc lease heldRegions $ \_ → do
         receipt <- okOf (setViewDemand svc view lease wanted)
-        waitFor (inspectModelSTM svc >>= \m → check (null [() | j ← modelJobs m, jobPhase j /= JobQueued && jobPhase j /= JobWaiting]))
+        waitDrain (inspectModelSTM svc >>= \m → check (null [() | j ← modelJobs m, jobPhase j /= JobQueued && jobPhase j /= JobWaiting]))
         pendingWhileHeld <- concatMap viewPending . modelViews <$> inspectModel svc
         -- The scenario is only meaningful if the borrow really holds demand back.
         pure (length (receiptPending receipt), pendingWhileHeld)
@@ -130,7 +130,7 @@ spec = describe "Accounting and lifetime hardening" $ do
         Right (_, stillPending) → stillPending `shouldSatisfy` (not . null)
         Left refused → expectationFailure (show refused)
       -- The borrow is released; nothing else is admitted. The owner retries on its own.
-      waitFor (inspectModelSTM svc >>= \m → check (all (null . viewPending) (modelViews m) && null (modelJobs m)))
+      waitDrain (inspectModelSTM svc >>= \m → check (all (null . viewPending) (modelViews m) && null (modelJobs m)))
       inspectDefects svc >>= (`shouldBe` [])
       settleChecks svc
 
@@ -251,11 +251,8 @@ spec = describe "Accounting and lifetime hardening" $ do
     withOwnedThread served $ \thread waitServed →
       withOwnedThread borrower $ \_ waitBorrower → do
         svc <- bounded (readMVar bodyDone)
-        let closed = registerClient svc >>= \r → case r of
-              Left RefusedClosed → pure ()
-              Left other → fail ("unexpected refusal " <> show other)
-              Right client → endClient svc client >> yield >> closed
-        bounded closed
+        waitFor (serviceAdmitting svc >>= check . not)
+        refusedWith <$> registerClient svc >>= (`shouldBe` Just RefusedClosed)
         -- The service is draining behind the borrower; the interruption arrives.
         interrupt thread
         readMVar events `shouldReturn` []
@@ -296,7 +293,7 @@ spec = describe "Accounting and lifetime hardening" $ do
       withServiceUsing (tightConfig (2, 1, 2) 0 4096) alwaysAdmitting probe $ \svc → do
         checks <- try @SomeException $ do
           (_, lease) <- openMain svc "main"
-          bounded (scenario svc lease (atomically (writeTVar armed True)))
+          scenario svc lease (atomically (writeTVar armed True))
           bounded (awaitOwnerStopped svc)
           model <- inspectModel svc
           -- Nothing is left reserved, running, transferring or retiring.
@@ -698,7 +695,7 @@ spec = describe "Accounting and lifetime hardening" $ do
             pure host
       before' <- forM [0, 1] (removal "earlier")
       forM_ before' $ \h → waitFor (readTVar (hostSettled h) >>= \x → check (not (null x)))
-      waitFor (backedQuiescentSTM svc >>= check)
+      waitDrain (backedQuiescentSTM svc >>= check)
       -- the read's page read is held, so it is still to commit while the later removals stage and
       -- become eligible: none of them may take the slot before it
       gate <- H.addGateOnce probe (\case OpReadAt {} → True; _ → False)
@@ -827,18 +824,19 @@ spec = describe "Accounting and lifetime hardening" $ do
             host <- newHost True
             pure (host, (hostEndpoint svc Nothing host) {endpointSettle = \s -> modifyTVar' order (label :) >> modifyTVar' (hostSettled host) (s :)})
       armGate gate
-      (_, firstEp) <- noting "hit"
+      (firstHost, firstEp) <- noting "hit"
       _ <- okOf (cellWith svc firstEp hot (tile 1 1 1))
       awaitReached gate
       -- The owner is held while it prepares a cache hit. Now the cold query is
       -- admitted, and a long run of further cache hits behind it in another arena.
-      (_, coldEp) <- noting "cold"
+      (coldHost, coldEp) <- noting "cold"
       _ <- okOf (cellWith svc coldEp cold (tile 0 0 0))
-      forM_ [1 .. 40 :: Int] $ \_ -> do
-        (_, ep) <- noting "hit"
-        okOf (cellWith svc ep hot (tile 1 1 1))
+      laterHosts <- forM [1 .. 40 :: Int] $ \_ -> do
+        (host, ep) <- noting "hit"
+        _ <- okOf (cellWith svc ep hot (tile 1 1 1))
+        pure host
       openGate gate
-      waitFor (readTVar order >>= \o -> check (length o >= 42))
+      forM_ (firstHost : coldHost : laterHosts) $ \host -> waitFor (readTVar (hostSettled host) >>= check . not . null)
       settledOrder <- reverse <$> readTVarIO order
       -- The cold load is dispatched in its turn, not after the whole run of hits.
       length (takeWhile (/= "cold") settledOrder) `shouldSatisfy` (< 41)
@@ -889,8 +887,8 @@ spec = describe "Accounting and lifetime hardening" $ do
   it "never hangs when the owner's startup log fails, and returns only after its last log" $ do
     -- A logger that fails on the owner's first record: the cleanup still runs.
     let failing = mkLogger defaultLogFilter (callbackSink (\entry → if entryMessage entry == "terrain owner started" then throwIO (ErrorCall "sink failed") else pure ()))
-    bounded $ withServiceLogged failing defaultConfig alwaysAdmitting noProbe $ \svc → do
-      awaitClosed svc
+    withServiceLogged failing defaultConfig alwaysAdmitting noProbe $ \svc → do
+      bounded (awaitClosed svc)
       registerClient svc >>= \r → refusedWith r `shouldBe` Just RefusedClosed
     -- A logger held at the owner's last record: the service cannot return before it.
     arrived <- newEmptyMVar
@@ -929,7 +927,7 @@ spec = describe "Accounting and lifetime hardening" $ do
         , \svc lease arm → do
             _ <- arm
             forM_ [(x, z) | x ← [16, 32, -16, 48, -32, 64, 80, -48], z ← [0, 32, -32]] $ \(x, z) →
-              cellAt svc lease (tile x 0 z) >>= either (const (pure ())) (void . await svc)
+              cellAt svc lease (tile x 0 z) >>= either (const (pure ())) (void . bounded . await svc)
         )
       ]
     isInvalid = \case Just (RefusedInvalid _) → True; _ → False

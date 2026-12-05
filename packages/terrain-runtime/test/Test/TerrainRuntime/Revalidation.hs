@@ -8,7 +8,6 @@ import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..), modelRegions, 
 import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Runtime.Settlement
 import Test.Hspec
-import Test.Support.Bounded (bounded)
 import Test.TerrainRuntime.Fixtures
 
 -- | One step of an ordered trace.
@@ -39,7 +38,7 @@ runTrace svc lease = concat <$> mapM batch (chunks 5 trace)
     chunks n xs = take n xs : chunks n (drop n xs)
     -- Busy is transient pressure (a region whose detail is being released, a
     -- full queue): the command is admitted again, in the same place in the trace.
-    admitted submit = bounded $ do
+    admitted submit = do
       r <- submit
       case r of
         Left (RefusedBusy _) → yield >> admitted submit

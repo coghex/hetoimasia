@@ -226,7 +226,7 @@ spec = describe "Storage backend: the public boundary" $ do
     it "refuses one name too many, and an unbounded list without walking it" $ do
       config (replicate (maxQualifiedNames + 1) "ext4") `shouldBe` Left TooManyQualifiedNames
       -- an infinite list: the walk stops one name past the limit
-      r ← bounded (evaluate (config (repeat "ext4")))
+      r ← evaluate (config (repeat "ext4"))
       r `shouldBe` Left TooManyQualifiedNames
     it "refuses an empty name and a name one byte too long, with the length" $ do
       config ["apfs", ""] `shouldBe` Left QualifiedNameEmpty

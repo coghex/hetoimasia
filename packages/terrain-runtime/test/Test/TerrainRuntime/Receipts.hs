@@ -316,7 +316,7 @@ spec = describe "An arena's edit receipts" $ do
       okOf (releaseLease svc second)
       retained >>= (`shouldBe` receiptTableBytes)
       okOf (releaseLease svc lease)
-      waitFor (inspectRetainedChargesSTM svc >>= check . (== 0) . fst)
+      waitDrain (inspectRetainedChargesSTM svc >>= check . (== 0) . fst)
       settleChecks svc
 
   it "creates no arena whose table cannot be funded, and at the least bank that opens one an ordinary edit works" $
@@ -407,7 +407,7 @@ spec = describe "An arena's edit receipts" $ do
         let targets = [tile 3 0 5, tile 6 0 5]
             cells = mapM (fmap cellValue . readCell svc lease) targets
             slightly = either (error . show) id (mkCornerMask 14)
-            drain = waitFor (arenaStatusSTM svc lease >>= \status → check (either (const False) ((== DiscoveryIdle) . statusDiscovery) status))
+            drain = waitDrain (heldStatusSTM svc lease >>= check . (== DiscoveryIdle) . statusDiscovery)
         was ← cells
         low ← case was of
           cell : _ → pure cell
@@ -528,7 +528,7 @@ spec = describe "An arena's edit receipts" $ do
       outcome ← withSnapshot svc lease [held] $ \_ → do
         okOf (releaseLease svc lease)
         -- the arena has closed and its charge is back, while the borrow still keeps the retiring arena's record
-        waitFor (inspectRetainedChargesSTM svc >>= \(use, borrowed) → check (use == sum (map snd borrowed)))
+        waitDrain (inspectRetainedChargesSTM svc >>= \(use, borrowed) → check (use == sum (map snd borrowed)))
         atomically (inspectRetiringReceiptSlotsSTM svc) >>= (`shouldBe` 0)
       outcome `shouldBe` Right ()
       settleChecks svc
@@ -633,7 +633,7 @@ spec = describe "An arena's edit receipts" $ do
         openGate gate
         waitFor (readTVar settled >>= check . not . null)
         -- the lease's release cancelled the request in the grant's own transaction, and nothing was committed after it
-        waitFor (backedAtRestSTM svc >>= check)
+        waitDrain (backedAtRestSTM svc >>= check)
         readTVarIO settled >>= (`shouldBe` [Cancelled])
         -- nothing was recreated for the holder to take: the cancelled request is gone, not retired away after the fact
         atomically (takeSTM svc handle) >>= (`shouldBe` TakeReleased)
@@ -836,7 +836,7 @@ spec = describe "An arena's edit receipts" $ do
       settledOf host >>= (`shouldBe` [])
       -- the owner's own work for the overtaking edit (discovery, reclamation) has drained, so that no write but one a request
       -- below caused can meet the fault
-      waitFor (backedQuiescentSTM svc >>= check)
+      waitDrain (backedQuiescentSTM svc >>= check)
       -- from here the storage writer fails: an edit that reached it would pause the arena and settle with the failure
       H.addRule storage 1 (\case OpWriteAt {} → True; _ → False) (H.FailWith (Errno 5))
       grant host

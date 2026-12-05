@@ -108,7 +108,7 @@ spec = describe "Service-wide limits count every state that holds the resource" 
           void (releaseLease svc replacement)
         _ → expectationFailure "four leases expected" >> fail "four leases expected"
       flatten outcome
-      waitFor $ inspectModelSTM svc >>= \m → check (null (modelArenas m))
+      waitDrain $ inspectModelSTM svc >>= \m → check (null (modelArenas m))
       counted svc `shouldReturn` (0, 4)
       settleChecks svc
 
@@ -146,7 +146,7 @@ spec = describe "Service-wide limits count every state that holds the resource" 
     withServiceSeam quiet defaultConfig alwaysAdmitting noProbe (H.seamFor probe) $ \svc → do
       (_, lease) <- openMain svc "main"
       _ <- readCell svc lease (tile 1 1 1)
-      waitFor (backedQuiescentSTM svc >>= check)
+      waitDrain (backedQuiescentSTM svc >>= check)
       let (held, _) = decomposeTile (tile 1 1 1)
       gate <- H.addGate probe isWrite
       outcome <- flip finally (H.openGate gate) $ withSnapshot svc lease [held] $ \_ → do

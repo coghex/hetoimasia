@@ -38,6 +38,7 @@ import System.IO.Temp (withSystemTempDirectory)
 import Test.Hspec
 import Test.Support.Bounded (bounded)
 import Test.Support.Owned (withOwnedThread)
+import Test.TerrainRuntime.Fixtures (waitDrain)
 import Test.TerrainRuntime.Storage.Fixture
 import Test.TerrainRuntime.Storage.Harness
 import Test.TerrainRuntime.Storage.Lifecycle (checkInvariants)
@@ -627,7 +628,7 @@ chargeClass = describe "(D) every charge is released on every path" $ do
       awaitReached g 1
       discardTicket (envSvc env) t
       openGate g
-      bounded (atomically (serviceView (envSvc env) >>= \v -> check (svRecords v == 0)))
+      waitDrain (serviceView (envSvc env) >>= \v -> check (svRecords v == 0))
       l <- A.ledgers <$> readTVarIO (envAdmission env)
       -- only the backing's own record is still charged
       (A.lgControlReserved l, A.lgCacheBacked l, A.lgStagingForeground l) `shouldBe` (backingRecordBytes, 0, 0)
