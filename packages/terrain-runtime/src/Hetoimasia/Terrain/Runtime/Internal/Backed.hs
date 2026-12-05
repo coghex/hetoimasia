@@ -142,7 +142,7 @@ import qualified Hetoimasia.Terrain.Runtime.Store.Internal.Admission as A
 import Hetoimasia.Terrain.Runtime.Store.Internal.Admission (Admission)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format (PageNo, StoreIdentity (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Model (ActiveView (..), Condition (..), buildLive, buildReady, discoveryOwed, GrowthProposal, Store, activeView, storeConfig, TxnId, conditions, maintenanceOwed, oldestPin, pauseFor, storeFromRoots, storeRoots, storeVersion)
-import Hetoimasia.Terrain.Runtime.Store.Internal.Plan (Plan, RamCharge (..))
+import Hetoimasia.Terrain.Runtime.Store.Internal.Plan (Plan, PlanRefusal (Capacity), Planned (Refused), RamCharge (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Protocol (abandonPlanner, buildPlanner, closurePlanner, discoveryPlanner, maintenancePlanner, narrowingPlanner, removalPlanner, replacementPlanner)
 import Hetoimasia.Terrain.Runtime.Store.Internal.State (Roots (..), StoreConfig, emptyRoots, maxReaders, readStepPages, windowPageBytes)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Tree (parsedNodesBytes)
@@ -1083,12 +1083,16 @@ grantSlot svc contender = do
     ContendRelease rid aid → live aid $ \arena → do
       writeTVar (serviceState svc) st {stateSlot = Just (SlotTask aid (SlotRelease rid) (SlotGrow Growth.startRelease) Nothing WakeNow False (basisOf arena))}
       pure True
-    ContendRemoval rid aid target → live aid $ \arena → txn aid arena (SlotRemoval rid) $ case target of
-      TargetRemove tile → removalPlanner (arenaEnv arena) (arenaStore arena) tile
-      TargetNarrow tile mask → narrowingPlanner (arenaEnv arena) (arenaStore arena) tile mask
-      TargetReplace entries → replacementPlanner (arenaEnv arena) (arenaStore arena) entries
-      TargetClose entries → closurePlanner (arenaEnv arena) (arenaStore arena) entries
-      TargetBuild → buildPlanner (arenaEnv arena) (arenaStore arena)
+    ContendRemoval rid aid target → live aid $ \arena → do
+      refusal ← case target of
+        TargetBuild → serviceBuildRefusal svc
+        _ → pure Nothing
+      txn aid arena (SlotRemoval rid) $ case target of
+        TargetRemove tile → removalPlanner (arenaEnv arena) (arenaStore arena) tile
+        TargetNarrow tile mask → narrowingPlanner (arenaEnv arena) (arenaStore arena) tile mask
+        TargetReplace entries → replacementPlanner (arenaEnv arena) (arenaStore arena) entries
+        TargetClose entries → closurePlanner (arenaEnv arena) (arenaStore arena) entries
+        TargetBuild → maybe (buildPlanner (arenaEnv arena) (arenaStore arena)) (\why _ → Refused (Capacity why)) refusal
     ContendAbandon aid → live aid $ \arena → txn aid arena SlotReclaim (abandonPlanner (arenaStore arena))
     ContendDiscovery aid → live aid $ \arena → txn aid arena SlotDiscovery (discoveryPlanner (arenaEnv arena) (arenaStore arena))
     ContendReclaim aid → live aid $ \arena → txn aid arena SlotReclaim (maintenancePlanner (arenaStore arena))

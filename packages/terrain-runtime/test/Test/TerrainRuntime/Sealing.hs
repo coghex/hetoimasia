@@ -19,6 +19,8 @@ import Hetoimasia.Terrain.Residency (ArenaId (..), LimitsSpec (..), Revision (..
 import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Runtime.Receipt (Acknowledgment (..))
 import Hetoimasia.Terrain.Runtime.Settlement
+import Hetoimasia.Terrain.Runtime.Backed.Port (StoragePort (..))
+import Hetoimasia.Terrain.Runtime.Store (CapacityWhy (..))
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Native (NativeOp (..))
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Types (Errno (..))
 import Hetoimasia.Terrain.Shape (mkShapeId)
@@ -410,6 +412,35 @@ spec = describe "A sealing replacement through the live arena" $ do
         live ← liveBytes svc lease
         reclaiming ← statusPendingReclaimBytes <$> statusNow svc lease
         check (live < building && reclaiming == 0)
+      replaced svc lease 1 (asking 0 sealing) >>= (`shouldBe` Right (answer 1 1 True))
+      settleChecks svc
+
+  it "settles a build step its backing cannot hold as storage_full, releases its reservation and gives the private pages back while paused" $ do
+    refusal ← newTVarIO Nothing
+    gate ← newGate
+    let held = gatedProbe (\case PointCheckpointed _ _ → True; _ → False) gate
+    withServicePort quiet defaultConfig alwaysAdmitting held (\port → port {spBuildRefusal = readTVar refusal}) $ \svc → flip finally (openGate gate) $ do
+      lease ← open svc (cave corridor) []
+      host ← newHost True
+      _ ← submit svc lease host 1 0
+      awaitReached gate
+      building ← atomically (liveBytes svc lease)
+      -- the step after the published one is refused: pages needed, available and protected
+      atomically (writeTVar refusal (Just (DiskFull 400 100 2048)))
+      openGate gate
+      settlementOf host >>= (`shouldBe` Failed (StorageFailed (FaultFull (AllowanceExhausted 400 100 2048))))
+      slots svc lease >>= (`shouldBe` Just (0, 0))
+      cellsNow svc lease [source, destination] >>= (`shouldBe` [stone, Air])
+      revisionOf svc lease >>= (`shouldBe` Revision 0)
+      -- given back with neither a growth nor a retry
+      waitFor $ do
+        live ← liveBytes svc lease
+        reclaiming ← statusPendingReclaimBytes <$> statusNow svc lease
+        check (live < building && reclaiming == 0)
+      statusStorage <$> atomically (statusNow svc lease) >>= (`shouldBe` StoragePaused [CondCapacity])
+      atomically (writeTVar refusal Nothing)
+      retried ← retryArena svc lease >>= expectRight >>= await svc
+      void (expectRight retried)
       replaced svc lease 1 (asking 0 sealing) >>= (`shouldBe` Right (answer 1 1 True))
       settleChecks svc
 

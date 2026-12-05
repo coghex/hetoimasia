@@ -13,10 +13,12 @@ module Hetoimasia.Terrain.Runtime.Backed.Port
   , storagePort
   ) where
 
+import Control.Concurrent.STM (STM)
 import Data.ByteString (ByteString)
 import Hetoimasia.Foundation.Worker (WorkerGroup)
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Native (Seam, productionSeam)
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Types (StorageConfig)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Plan (CapacityWhy)
 
 data StoragePort = StoragePort
   { spGroup ∷ !WorkerGroup
@@ -24,8 +26,11 @@ data StoragePort = StoragePort
   , -- | The directory, as the bytes the platform names it by (no implicit current directory).
     spDirectory ∷ !ByteString
   , spSeam ∷ !Seam
+  , -- | For tests: a reason here refuses the owner's next step of a live build as the planner would. It exists because a
+    -- build begins only with room for the largest transaction, which no scene of a test's size outgrows.
+    spBuildRefusal ∷ !(STM (Maybe CapacityWhy))
   }
 
 -- | The production port: the platform's native adapter.
 storagePort ∷ WorkerGroup → StorageConfig → ByteString → StoragePort
-storagePort group config directory = StoragePort group config directory productionSeam
+storagePort group config directory = StoragePort group config directory productionSeam (pure Nothing)

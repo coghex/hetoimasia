@@ -29,4 +29,4 @@ import Hetoimasia.Terrain.Runtime.Storage.Internal.Types (Errno (..), StorageCon
 -- | 'Hetoimasia.Terrain.Runtime.storagePort' with this seam in place of the platform's own: the worker group the storage
 -- backend's two workers start in, its validated configuration, the directory the arenas' files are created in, and the seam.
 storagePortWithSeam ∷ WorkerGroup → StorageConfig → ByteString → Seam → StoragePort
-storagePortWithSeam = StoragePort
+storagePortWithSeam group config directory seam = StoragePort group config directory seam (pure Nothing)

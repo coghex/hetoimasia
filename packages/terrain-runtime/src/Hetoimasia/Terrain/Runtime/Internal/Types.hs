@@ -208,6 +208,7 @@ import Hetoimasia.Terrain.Runtime.Storage.Internal.Service (Backing, StorageServ
 import Hetoimasia.Terrain.Runtime.Store.Internal.Admission (Admission, EditBankError, EditBankSpec, Grant)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format (PageNo, StoreIdentity)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Model (Condition, GrowthProposal, GrowthView, Store, growthView, storeConfig, storeHeader)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Plan (CapacityWhy)
 import Hetoimasia.Terrain.Runtime.Store.Internal.State (StoreConfig, StoreSpec)
 import qualified Hetoimasia.Terrain.Runtime.Store.Internal.State as StoreState
 import Hetoimasia.Terrain.Source (Source, SourceError, SourceLimits)
@@ -696,6 +697,8 @@ data Service = Service
   , -- | The compile account: the part of the resident bank carved out for compiled
     -- connectivity (every arena's result and the one active compilation's peak).
     serviceCompileBank ∷ !Word64
+  , -- | The port's test refusal of a build step ('Hetoimasia.Terrain.Runtime.Backed.Port.spBuildRefusal').
+    serviceBuildRefusal ∷ !(STM (Maybe CapacityWhy))
   }
 
 -- ---------------------------------------------------------------------------
