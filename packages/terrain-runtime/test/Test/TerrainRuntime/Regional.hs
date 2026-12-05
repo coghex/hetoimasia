@@ -7,7 +7,7 @@
 -- the sky ('expectedKnowledge', below). The accounting is read from the service's own figures and
 -- checked by its invariants after every example. Every wait is a causal gate or a bounded wait for
 -- state; nothing sleeps; every thread is owned; every example builds its own service.
-module Test.TerrainRuntime.Regional (spec, fullSpec) where
+module Test.TerrainRuntime.Regional (spec, fullSpec, directStore) where
 
 import Control.Concurrent.MVar
 import Control.Concurrent.STM

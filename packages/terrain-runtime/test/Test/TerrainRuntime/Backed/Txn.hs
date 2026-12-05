@@ -50,6 +50,7 @@ import Test.TerrainRuntime.Storage.Harness
   , readPages
   , withEnv
   )
+import Test.TerrainRuntime.Regional (directStore)
 import Test.TerrainRuntime.Store.Harness (H (..), checkH, columnAt, compareRecords, heightOf, ident0, newH, smallSpec, tileAt)
 import Test.TerrainRuntime.Store.Reference (diskWrite, emptyDisk)
 import Test.TerrainRuntime.Store.Scenes (envFor, limitsWith, sealedStack)
@@ -365,16 +366,10 @@ spec = describe "the owner's transaction runner, through the production storage 
           Left _ → pure ()
           Right _ → expectationFailure "more readers than the store allows were taken"
     it "restarts a read that fills a small window with fewer records, and fails closed below what one lookup needs" $
-      withArena $ \_ io store0 → do
-        let tiles = [tileAt x 2 3 | x ← [0 .. 599]]
-        (store, ref) ← foldM
-          ( \(s, r) tile → do
-              s' ← removeMaintained io s tile
-              r' ← refRemove r tile
-              pure (s', r')
-          )
-          (store0, newRetained (ArenaId 1))
-          tiles
+      withEnv $ \env → do
+        -- one removed cell a column, committed as runs in bulk; the reference removes the same cells one by one
+        (store, io) ← directStore env [(x, 2, 3) | x ← [0 .. 599]]
+        ref ← foldM refRemove (newRetained (ArenaId 1)) [tileAt x 2 3 | x ← [0 .. 599]]
         let columns = [columnAt x 2 | x ← [0, 300, 599]]
         -- the pages a full-width ranged read touches when the reader may pin all it may
         (_, wide, widePeak) ← gatherRuns io gatherPinLimit store columns
@@ -395,11 +390,8 @@ spec = describe "the owner's transaction runner, through the production storage 
     -- 520 runs, one a column, more than two full batches of 256 records: column (100, 1) has none and lies
     -- between (99, 2) and (100, 2) in the tree's key order
     it "ends a column with no runs at the first key of a later column: the read keeps nothing and reads no more pages than a read of that later column" $
-      withArena $ \env io store0 → do
-        store ← foldM
-          (removeMaintained io)
-          store0
-          [tileAt x 2 3 | x ← [0 .. 519]]
+      withEnv $ \env → do
+        (store, io) ← directStore env [(x, 2, 3) | x ← [0 .. 519]]
         let readCount = atomically (countEvents (envProbe env) isRead)
             pagesOf columns = do
               readsBefore ← readCount
@@ -414,7 +406,7 @@ spec = describe "the owner's transaction runner, through the production storage 
         later `shouldBe` Right [(columnAt 100 2, 3, 4, BodyAir)]
         (absentPages, laterPages) `shouldSatisfy` \(a, b) → a > 0 && a <= b
         -- a read step needs the tree's path and the leaves beside the target (the height and two pages): a window of exactly
-        -- that answers, in a tree of the height this history builds
+        -- that answers, in a tree of the height this store has
         h ← fileAsH env io store
         (_, atBoundary, _) ← gatherRuns io (heightOf h TreeRuns + 2) store [columnAt 100 2]
         atBoundary `shouldBe` Right [(columnAt 100 2, 3, 4, BodyAir)]
