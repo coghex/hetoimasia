@@ -104,10 +104,7 @@ data Entry = Entry
 -- | Every module that runs after the parallel group, in the order it runs.
 entries ∷ [Entry]
 entries =
-  -- The storage backend's live-heap rows come first, straight after the parallel group: each of their many forced
-  -- collections costs several times as much once the service modules have run in the process.
-  [ Entry "Storage.Memory (floor, rules, spec, spec2-4)" (Alone measures) (StorageMemory.floorSpec >> StorageMemory.rulesSpec >> StorageMemory.spec >> StorageMemory.spec2 >> StorageMemory.spec3 >> StorageMemory.spec4)
-  , Entry "Isolation" (Alone "the harness's own examples: they set the capability count to prove their guards") Isolation.spec
+  [ Entry "Isolation" (Alone "the harness's own examples: they set the capability count to prove their guards") Isolation.spec
   , Entry "OutputSpec" (Alone "the oracle of the printed lines runs nested runners at their own job counts") OutputSpec.spec
   , Entry "Basic" (Concurrent "drives the production service: its owner thread and its arbitration") Basic.spec
   , Entry "Races" (Concurrent "cancellation and closure against the owner, ordered by gates") Races.spec
@@ -160,6 +157,7 @@ entries =
   , Entry "Storage.Io" (Concurrent "transfers on the two workers") StorageIo.spec
   , Entry "Storage.Lifetime" (Concurrent "handles outliving their borrowers, on the workers") StorageLifetime.spec
   , Entry "Storage.Growth" (Concurrent "checked growth prepared and committed through the workers") StorageGrowth.spec
+  , Entry "Storage.Memory (floor, rules, spec, spec2-4)" (Alone measures) (StorageMemory.floorSpec >> StorageMemory.rulesSpec >> StorageMemory.spec >> StorageMemory.spec2 >> StorageMemory.spec3 >> StorageMemory.spec4)
   , Entry "Storage.Boundary" (Concurrent "the bounded queue and the saturated workers") StorageBoundary.spec
   , Entry "Storage.Classes" (Concurrent "explicit-before-camera and fair scheduling on the workers") StorageClasses.spec
   , Entry "Storage.Lifecycle" (Concurrent "close, cancellation and held calls on the workers") StorageLifecycle.spec
