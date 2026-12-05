@@ -15,6 +15,7 @@ import Data.IORef (modifyIORef', newIORef, readIORef, writeIORef)
 import Data.Int (Int64)
 import qualified Data.Map.Strict as Map
 import Data.Word (Word64)
+import System.IO.Unsafe (unsafePerformIO)
 import GHC.Stats (GCDetails (..), RTSStats (..), getRTSStats)
 import Hetoimasia.Terrain.Cell (Cell (..), Column, MaterialId, mkColumn, mkMaterialId, mkZRange)
 import Hetoimasia.Terrain.Changes
@@ -27,7 +28,7 @@ import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..))
 import Hetoimasia.Terrain.Runtime.Backed.Backend (Closing (..))
 import Hetoimasia.Terrain.Runtime.Backed.Gather
 import Hetoimasia.Terrain.Runtime.Backed.RegionCopy
-import Hetoimasia.Terrain.Runtime.Backed.Surface (changesOfGathered, surfaceHighest)
+import Hetoimasia.Terrain.Runtime.Backed.Surface (changesOfGathered, columnRunsGathered, surfaceHighest)
 import Hetoimasia.Terrain.Runtime.Backed.Txn (Io (..))
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Types (WorkClass (..))
 import Hetoimasia.Terrain.Runtime.Store.Admission (readerPinnedCacheBytes)
@@ -109,12 +110,18 @@ gathered runs =
 changesOf ∷ PackedRuns → IO Changes
 changesOf = evaluate . either (error . show) id . changesOfGathered
 
--- | The column a read of the 8,192 levels answers, as the service answers it, with every run of the answer evaluated.
-answered ∷ Changes → Column → IO (Either Q.QueryError [Q.Run])
-answered changes c = do
-  let answer = Q.columnRuns Q.defaultQueryLimits source changes c (either (error . show) id (mkZRange 0 8192))
+-- | The column a read of the 8,192 levels answers, folded from its gathered runs as the service answers it, with every
+-- run of the answer evaluated.
+answered ∷ PackedRuns → Column → IO (Either Q.QueryError [Q.Run])
+answered kept c = do
+  let answer = Q.columnRunsOf Q.defaultQueryLimits source c (either (error . show) id (mkZRange 0 8192)) (columnRunsGathered kept)
   _ ← evaluate (either (const 0) length answer)
   pure answer
+
+-- | What construction charges a column read at the default limits through its delivery: the gathered runs of 8,192
+-- levels, the run a fold decodes and 1,024 returned runs.
+columnCharge ∷ Double
+columnCharge = fromIntegral (8192 * 24 + 48 + gatheredOverheadBytes 8192 1 - gatheredStepBytes + gatheredFoldBytes + 1024 * toInteger Q.returnedRunBytes)
 
 credit ∷ Double
 credit = fromIntegral readerPinnedCacheBytes
@@ -147,28 +154,57 @@ spec = describe "what a reader's overlay holds" $ do
       -- the reading is of the runs themselves
       (name, held) `shouldSatisfy` (\(_, h) → h >= fromIntegral (airs * changeIntervalBytes + others * replacementRunBytes))
 
-  it "delivers an 8,192-level column of alternating runs within the reader credit, and still refuses it as too many runs" $ do
+  it "holds a column read of 8,192 alternating runs within the reader credit, and still refuses it as too many runs" $ do
     let read' i = do
           let c = column i 1
           kept ← gathered (alternating masked exact c 8192)
-          changes ← changesOf kept
-          answer ← answered changes c
-          pure (kept, changes, answer)
-    (_, _, refused) ← read' 0
+          answer ← answered kept c
+          pure (kept, answer)
+    (_, refused) ← read' 0
     refused `shouldBe` Left (Q.TooManyRuns 1024)
-    retained 1 read' >>= (`shouldSatisfy` (<= credit))
+    retained 1 read' >>= (`shouldSatisfy` (<= columnCharge))
 
-  it "delivers a column that gathers 8,192 runs and answers 1,024 within the reader credit" $ do
-    -- eight records of one value at a time: the store holds them apart, and the answer and the overlay join them
-    let read' i = do
+  it "holds a column read that gathers 8,192 runs and answers 1,024, the answer included, within what construction charges" $ do
+    -- eight records of one value at a time: the store holds them apart, and the answer joins them
+    let gather' i = gathered [(column i 2, z, if even (z `div` 8) then masked 0 else exact 1) | z ← [0 .. 8191]]
+        read' i = do
           let c = column i 2
-          kept ← gathered [(c, z, if even (z `div` 8) then air 0 else masked 1) | z ← [0 .. 8191]]
-          changes ← changesOf kept
-          answer ← answered changes c
-          pure (kept, changes, answer)
-    (kept, _, answer) ← read' 0
+          kept ← gather' i
+          answer ← answered kept c
+          pure (kept, answer)
+    (kept, answer) ← read' 0
     (packedRunCount kept, length <$> answer) `shouldBe` (8192, Right 1024)
-    retained 1 read' >>= (`shouldSatisfy` (<= credit))
+    columnCharge `shouldSatisfy` (<= credit)
+    held ← retained 1 read'
+    held `shouldSatisfy` (<= columnCharge)
+    -- the reading holds both the runs and the answer
+    held `shouldSatisfy` (>= 8192 * 24 + 1024 * 80)
+    -- an answer nobody has traversed, with the runs it was folded from let go: 96 bytes a run and no more
+    alone ← retained 1 (\i → read' i >>= \(_, found) → either (fail . show) evaluate found)
+    alone `shouldSatisfy` (<= 1024 * fromIntegral Q.returnedRunBytes + 1024)
+    alone `shouldSatisfy` (>= 1024 * 88)
+    -- the largest returned-run limit construction accepts, with an answer of exactly that many runs
+    let atBound i = do
+          runs ← gathered [(column i 4, z, if z < 2887 && even z then masked 0 else exact 1) | z ← [0 .. 8191]]
+          let found = Q.columnRunsOf (Q.QueryLimits 2888 8192) source (column i 4) (either (error . show) id (mkZRange 0 8192)) (columnRunsGathered runs)
+          _ ← evaluate (either (const 0) length found)
+          pure (runs, found)
+    (_, widest) ← atBound 0
+    length <$> widest `shouldBe` Right 2888
+    retained 1 atBound >>= (`shouldSatisfy` (<= credit))
+    -- the fold at its fullest, read as it takes the last gathered run: the runs, the answer so far and the run in hand
+    unbuilt ← live
+    kept' ← gather' 3
+    peak ← newIORef (0 ∷ Double)
+    let watched !n (run : rest)
+          | n == (8191 ∷ Int) = unsafePerformIO (live >>= \now → writeIORef peak (fromIntegral now - fromIntegral unbuilt) >> pure (run : rest))
+          | otherwise = run : watched (n + 1) rest
+        watched _ [] = []
+    _ ← evaluate (either (const 0) length (Q.columnRunsOf Q.defaultQueryLimits source (column 3 2) (either (error . show) id (mkZRange 0 8192)) (watched 0 (columnRunsGathered kept'))))
+    fullest ← readIORef peak
+    packedRunCount kept' `shouldBe` 8192
+    fullest `shouldSatisfy` (>= 8192 * 24 + 1000 * 80)
+    fullest `shouldSatisfy` (<= columnCharge + 4096)
 
   it "delivers a cell, and a surface that keeps 8,193 runs, within the reader credit" $ do
     let cell i = do
@@ -228,7 +264,7 @@ spec = describe "what a reader's overlay holds" $ do
       overlay ← load
       (changeIntervalCount overlay, changeColumnCount overlay) `shouldBe` (256, 256)
       -- the arrays the gather allocates at its first step and holds while it reads, at the capacities it gives them
-      writing ← retained 1 (\_ → stToIO (newChangesBuilder (siPalette ident) 256 0 256))
+      writing ← retained 8 (\_ → stToIO (newChangesBuilder (siPalette ident) 256 0 256))
       -- what the load holds while it gathers and while its overlay is delivered, against the reservations it holds then:
       -- the reader's credit and the job's scratch (its frame, four bytes a decoded cell and the runs)
       let credits = fromIntegral readerPinnedCacheBytes + fromIntegral (256 + 4 * 256 + reserved)

@@ -36,6 +36,8 @@ module Hetoimasia.Terrain.Runtime.Backed.Gather
   , packedRunsOf
   , keepRuns
   , chunkRuns
+  , Chunks
+  , chunkList
   , GatherRefusal (..)
   , startGather
   , startGatherWith
@@ -162,7 +164,7 @@ data Gather = Gather
   -- ^ Times in a row the window filled before the call could finish.
   , gPeak ∷ !Int
   -- ^ The most pages the window held when a ranged read answered.
-  , gRuns ∷ ![(Column, [ShortByteString])]
+  , gRuns ∷ ![(Column, Chunks)]
   -- ^ Runs found, by column in the order the columns were read, the column in progress first, each run as the 24 bytes a kept run is charged ('packGathered'): its two
   -- ends and one payload word. A column holds the chunks of its batches, newest first, each at most one read's records, so a batch is appended without copying
   -- what the column already holds.
@@ -322,7 +324,7 @@ data Stepped = Stepped
   , stGroup ∷ ![(Int64, Int64, RunBody)]
   -- ^ Runs to keep that are not packed yet, newest first, at most 'chunkRuns'.
   , stGroupSize ∷ !Int
-  , stRuns ∷ ![(Column, [ShortByteString])]
+  , stRuns ∷ ![(Column, Chunks)]
   , stKept ∷ !Int
   -- ^ Runs this step kept.
   , stRanged ∷ !Bool
@@ -525,7 +527,16 @@ supplied closing cfg page window outcome = case reactTo closing JkRead outcome o
 -- cell, 3 a run that only names a void, and whose low bits are the mask or the arena palette's packed cell), in chunks of at most 'chunkRuns' runs of one
 -- column. It is a value a consumer reads as many times as it needs, each read decoding afresh and holding no list: 'packedRunList' is consumed by ONE fold,
 -- and two folds are two decodings, never one retained list.
-data PackedRuns = PackedRuns !Palette ![(Column, [ShortByteString])]
+data PackedRuns = PackedRuns !Palette ![(Column, Chunks)]
+
+-- | A column's chunks, newest first: a strict list whose cell holds its chunk's array itself, so that a chunk takes its cell
+-- and its array's header, 40 bytes, within the 48 'gatheredOverheadBytes' charges for one.
+data Chunks = NoChunk | Chunk {-# UNPACK #-} !ShortByteString !Chunks
+
+chunkList ∷ Chunks → [ShortByteString]
+chunkList = \case
+  NoChunk → []
+  Chunk chunk rest → chunk : chunkList rest
 
 -- | The runs of every column, in the order the columns were read and in level order within a column, decoded as the list is consumed. Every record was packed
 -- by 'keepRuns' from a run that has a packed form (it fails the gather otherwise), so one that does not unpack is a defect of this module and not a result of
@@ -535,7 +546,7 @@ packedRunList (PackedRuns palette kept) = concatMap column (reverse kept)
   where
     column (col, chunks) =
       [ (col, lo, hi, body)
-      | chunk ← reverse chunks
+      | chunk ← reverse (chunkList chunks)
       , n ← [0 .. SBS.length chunk `div` 24 - 1]
       , let (lo, hi, body) = fromMaybe (error "a gathered run does not unpack: it was packed by this module") (unpackRun chunk (24 * n))
       ]
@@ -558,7 +569,7 @@ packedRunList (PackedRuns palette kept) = concatMap column (reverse kept)
 
 -- | How many runs there are, from the sizes of the chunks.
 packedRunCount ∷ PackedRuns → Int
-packedRunCount (PackedRuns _ kept) = sum [SBS.length chunk `div` 24 | (_, chunks) ← kept, chunk ← chunks]
+packedRunCount (PackedRuns _ kept) = sum [SBS.length chunk `div` 24 | (_, chunks) ← kept, chunk ← chunkList chunks]
 
 -- | How many columns the runs are of (each read of a column that kept a run, once).
 packedRunColumns ∷ PackedRuns → Int
@@ -574,7 +585,7 @@ packedRunPalette (PackedRuns palette _) = palette
 packedRunKinds ∷ PackedRuns → (Int, Int)
 packedRunKinds (PackedRuns _ kept) = foldl' column (0, 0) kept
   where
-    column counts (_, chunks) = case foldl' chunk (counts, Nothing) (reverse chunks) of (after, _) → after
+    column counts (_, chunks) = case foldl' chunk (counts, Nothing) (reverse (chunkList chunks)) of (after, _) → after
     chunk state bytes = foldl' (record bytes) state [0, 24 .. SBS.length bytes - 24]
     -- @before@ is the last run of the column counted or joined: its end and its payload word
     record bytes (counts@(!air, !others), before) off
@@ -601,7 +612,7 @@ chunkRuns = gatheredChunkRuns
 -- size the batches are, and appending never copies what was kept before the newest chunk. A chunk is built from at most 'chunkRuns' runs at once (through a
 -- builder, whose buffer is the chunk's own size), so nothing but one chunk's bytes is in flight beside the batch the read decoded. 'Nothing' for a run that
 -- has no packed form.
-keepRuns ∷ Palette → [GatherRun] → [(Column, [ShortByteString])] → Maybe [(Column, [ShortByteString])]
+keepRuns ∷ Palette → [GatherRun] → [(Column, Chunks)] → Maybe [(Column, Chunks)]
 keepRuns palette runs kept = go runs kept
   where
     -- the batch is taken one column's run of it at a time, and each of those 'chunkRuns' runs at a time: a group's words are made, packed and dropped before the
@@ -612,9 +623,9 @@ keepRuns palette runs kept = go runs kept
        in appendColumn col [(lo, hi, body) | (_, lo, hi, body) ← mine] acc >>= go others
     appendColumn col group acc = do
       let (head', (kept', rest')) = case acc of
-            (c, chunk : chunks) : rest | c == col → (Just chunk, (chunks, rest))
-            (c, []) : rest | c == col → (Nothing, ([], rest))
-            _ → (Nothing, ([], acc))
+            (c, Chunk chunk chunks) : rest | c == col → (Just chunk, (chunks, rest))
+            (c, NoChunk) : rest | c == col → (Nothing, (NoChunk, rest))
+            _ → (Nothing, (NoChunk, acc))
           room = maybe 0 (\chunk → chunkRuns - SBS.length chunk `div` 24) head'
           (fillRuns, later) = splitAt room group
       filled ← case head' of
@@ -622,10 +633,10 @@ keepRuns palette runs kept = go runs kept
         Just chunk → Just chunk
         Nothing → Just SBS.empty
       -- the chunks of the rest are made one at a time, each forced before the next group is taken
-      opened ← packRest (if SBS.null filled then kept' else filled : kept') later
+      opened ← packRest (if SBS.null filled then kept' else Chunk filled kept') later
       Just ((col, opened) : rest')
     packRest !cs [] = Just cs
-    packRest !cs g = let (now, later) = splitAt chunkRuns g in packGroup now >>= \ !chunk → packRest (chunk : cs) later
+    packRest !cs g = let (now, later) = splitAt chunkRuns g in packGroup now >>= \ !chunk → packRest (Chunk chunk cs) later
     packGroup g = do
       triples ← traverse (\(lo, hi, body) → runWords palette lo hi body) g
       let !chunk = packTriples triples

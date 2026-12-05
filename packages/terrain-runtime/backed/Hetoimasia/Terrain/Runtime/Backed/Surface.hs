@@ -13,6 +13,7 @@ module Hetoimasia.Terrain.Runtime.Backed.Surface
   , surfaceHighest
   , surfaceCursorAt
   , changesOfGathered
+  , columnRunsGathered
   , editableChangesOfGathered
   ) where
 
@@ -63,11 +64,12 @@ surfaceStepDown found lo runs = case found of
 -- already read held no occupied cell (the levels no run covers there are air); 'Nothing' is the first read, which reads the source at every level. The runs
 -- are one column's, ascending, and one that only names a void changes no cell.
 surfaceHighest ∷ Source → Column → Maybe Int64 → PackedRuns → Maybe Q.Occupied
-surfaceHighest source column ceiling' packed =
-  Q.highestOccupiedOf source column ceiling' [(range lo hi, run) | (_, lo, hi, body) ← packedRunList packed, Just run ← [bodyRetained body]]
-  where
-    -- a gathered run's ends were checked when the store read it
-    range lo hi = either (error . show) id (mkZRange (toInteger lo) (toInteger hi))
+surfaceHighest source column ceiling' packed = Q.highestOccupiedOf source column ceiling' (columnRunsGathered packed)
+
+-- | The runs of a one-column gather that change a cell, as a fold over the column takes them: decoded afresh at each
+-- use, as they are consumed.
+columnRunsGathered ∷ PackedRuns → [(ZRange, ChangeRun)]
+columnRunsGathered packed = [(range, run) | (_, range, run) ← retainedRuns packed]
 
 -- | The window a surface read goes on with, from the one its predecessor made and the content revision that predecessor was read at: the window
 -- is read now only at that same revision. At another (a version committed between two windows, which can place a solid above the saved

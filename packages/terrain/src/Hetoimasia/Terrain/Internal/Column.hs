@@ -19,6 +19,7 @@ module Hetoimasia.Terrain.Internal.Column
   , sourceCellIn
   , cellIn
   , runsIn
+  , runsUnder
   , highestIn
   , highestBetween
   ) where
@@ -62,13 +63,16 @@ step view z = (lo, hi, cell)
     lo = maximum [spanLo base, spanLo patch, spanLo replaced]
     hi = minimum [spanHi base, spanHi patch, spanHi replaced]
     source = sourceOf patch base
-    cell = case spanValue replaced of
-      Nothing → source
-      Just (Tagged ReplaceAir) → Air
-      Just (Tagged (ReplaceMask mask)) → case cellOccupant source of
-        Just (material, _) → cornerCell material mask
-        Nothing → Air
-      Just (Exact exact) → exact
+    cell = maybe source (replacedCell source) (spanValue replaced)
+
+-- | What a source cell reads as under a retained run.
+replacedCell ∷ Cell → ChangeRun → Cell
+replacedCell source = \case
+  Tagged ReplaceAir → Air
+  Tagged (ReplaceMask mask) → case cellOccupant source of
+    Just (material, _) → cornerCell material mask
+    Nothing → Air
+  Exact exact → exact
 
 -- | The source's own cell at one level, before any retained run.
 sourceCellIn ∷ ColumnView → Int64 → Cell
@@ -96,10 +100,29 @@ runsIn view lo hi = coalesce (go lo)
           let (_, stop, cell) = step view z
               end = min stop hi
            in (z, end, cell) : go end
-    coalesce ((a, b, c) : (b', e, c') : rest)
-      | b == b' && c == c' = coalesce ((a, e, c) : rest)
-    coalesce (run : rest) = run : coalesce rest
-    coalesce [] = []
+
+-- | 'runsIn' of a view that holds no retained run, under the retained runs of its column given as a list, ascending and
+-- disjoint, as a store holds them: the same runs 'runsIn' answers from their overlay. Each given run is passed once and
+-- none is kept.
+runsUnder ∷ ColumnView → Int64 → Int64 → [(Int64, Int64, ChangeRun)] → [(Int64, Int64, Cell)]
+runsUnder view lo hi = coalesce . go lo
+  where
+    go z runs
+      | z >= hi = []
+      | otherwise =
+          let (_, stop, source) = step view z
+           in case dropWhile (\(_, end, _) → end <= z) runs of
+                remaining@((from, to, run) : _)
+                  | from <= z → let end = minimum [stop, to, hi] in (z, end, replacedCell source run) : go end remaining
+                  | otherwise → let end = minimum [stop, from, hi] in (z, end, source) : go end remaining
+                [] → let end = min stop hi in (z, end, source) : go end []
+
+-- | Adjacent runs of one cell, joined.
+coalesce ∷ [(Int64, Int64, Cell)] → [(Int64, Int64, Cell)]
+coalesce ((a, b, c) : (b', e, c') : rest)
+  | b == b' && c == c' = coalesce ((a, e, c) : rest)
+coalesce (run : rest) = run : coalesce rest
+coalesce [] = []
 
 -- | The highest level holding a solid cell, searched downward one run at a
 -- time from the top of the supported range, and 'Nothing' for an empty column.
