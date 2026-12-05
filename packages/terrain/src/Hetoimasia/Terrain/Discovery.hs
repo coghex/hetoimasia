@@ -364,7 +364,6 @@ module Hetoimasia.Terrain.Discovery
   , takenWrites
   , closureOutput
   , closureCandidate
-  , requestHeld
   , beginClosure
   , beginClosureTraced
   , stepClosure
@@ -372,13 +371,7 @@ module Hetoimasia.Terrain.Discovery
   , stepClosureWithin
   , stageClosure
   , WorkKey (..)
-  , WorkRecord (..)
-  , ClosureProgress (..)
-  , Phase (..)
-  , Open (..)
-  , Piece (..)
-  , Tally (..)
-  , BoxKey (..)
+  , WorkRecord
   , recordBounds
   , WorkFetch (..)
   , WorkLookup (..)
@@ -451,19 +444,14 @@ module Hetoimasia.Terrain.Discovery
 
 import Hetoimasia.Terrain.Internal.Discovery.Closure
 import Hetoimasia.Terrain.Internal.Discovery.Core
-import Hetoimasia.Terrain.Internal.Discovery.Grid (BoxKey (..), recordBounds)
+import Hetoimasia.Terrain.Internal.Discovery.Grid (recordBounds)
 import Hetoimasia.Terrain.Internal.Discovery.Work
   ( Backing
-  , ClosureProgress (..)
-  , Open (..)
-  , Phase (..)
-  , Piece (..)
-  , Tally (..)
   , WorkFetch (..)
   , WorkLookup (..)
   , WorkKey (..)
   , WorkProvider (..)
-  , WorkRecord (..)
+  , WorkRecord
   , WorkWrite
   , applyWork
   , backingProvider

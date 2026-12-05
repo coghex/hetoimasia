@@ -17,6 +17,7 @@ import Data.Maybe (catMaybes, isJust, listToMaybe)
 import Hetoimasia.Terrain.Connectivity (Axis (..))
 import Hetoimasia.Terrain.Coordinate (TileCoord (..), axisValue, tileCoord)
 import Hetoimasia.Terrain.Discovery hiding (Ordinary, Pending)
+import Hetoimasia.Terrain.Discovery.Stored
 import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..))
 import Hetoimasia.Terrain.Runtime.Backed.Gather (gatherPinLimit)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format (PageNo (..), TreeId (TreeOrder, TreePending, TreeRuns, TreeWork), StoreIdentity (siArena, siPalette, siSource))

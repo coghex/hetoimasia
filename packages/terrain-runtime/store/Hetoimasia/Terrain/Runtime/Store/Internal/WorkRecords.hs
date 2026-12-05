@@ -49,6 +49,7 @@ import Hetoimasia.Terrain.Cell (Cell, Column)
 import Hetoimasia.Terrain.Changes (CellReplacement (..))
 import Hetoimasia.Terrain.Coordinate (TileCoord)
 import Hetoimasia.Terrain.Discovery
+import Hetoimasia.Terrain.Discovery.Stored
 import Hetoimasia.Terrain.Palette (Palette, mkPackedBits, packCell, packedBits, unpackCell)
 import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format

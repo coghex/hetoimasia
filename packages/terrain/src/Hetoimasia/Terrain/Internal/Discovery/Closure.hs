@@ -33,8 +33,7 @@
 -- record, with a cursor bound to that preparation, and 'closureOutput' one write at a time,
 -- carrying the count and digest of what was taken, which it compares with that preparation's
 -- before it answers that none is left;
--- 'closureCandidate' reads it whole the same way. Neither says that the records are those of a
--- finished preparation: 'requestHeld' does, over the terrain the candidate leads to. A store publishes by switching to what it holds,
+-- 'closureCandidate' reads it whole the same way. A store publishes by switching to what it holds,
 -- once it has been told there is no more.
 --
 -- State, ownership and lifetime: none. Every function is pure; the private records are the
@@ -50,7 +49,6 @@ module Hetoimasia.Terrain.Internal.Discovery.Closure
   , takenWrites
   , closureOutput
   , closureCandidate
-  , requestHeld
   , beginClosure
   , beginClosureTraced
   , stepClosure
@@ -123,8 +121,6 @@ data ClosureUnfinished
     ClosureIncomplete
   | -- | A private record has not been supplied.
     ClosureUnsupplied !WorkLookup
-  | -- | A terrain record that says what a requested cell holds has not been supplied.
-    ClosureUnread !Lookup
   deriving stock (Eq, Show)
 
 -- | The control record of a finished preparation pinned to a header.
@@ -208,38 +204,12 @@ belowGains = WorkGain (BoxKey minBound minBound minBound)
 belowOutputs ∷ WorkKey
 belowOutputs = WorkGain (BoxKey maxBound maxBound maxBound)
 
--- | Whether the terrain a provider serves holds every cell a request asks for. A control record that
--- says it is complete does not make a candidate one: the terrain it leads to holds its request, and
--- the base does not.
-requestHeld ∷ Env → Provider → [CellReplacement] → Either Unresolved Bool
-requestHeld env prov = go
-  where
-    go [] = Right True
-    go (entry : rest) = do
-      cell ← observedValue (queryResolvedCell env prov (replaceTile entry))
-      if cell == replaceFinal entry then go rest else Right False
-
--- | The terrain a provider serves with the runs of a candidate written over it.
-runsOver ∷ [(RecordKey, Maybe Record)] → Provider → Provider
-runsOver writes prov = prov {fetchFloorRun = floorRunOver}
-  where
-    written = Map.fromList writes
-    runs' = Map.fromList [((col, lo), (lo, hi, run)) | (KeyRun col lo, Just record) ← writes, Just (hi, run) ← [recordRun record]]
-    floorRunOver col z = case (kept col z, Map.lookupLE (col, z) runs') of
-      (Found held@(lo, _, _), Just ((c, lo'), new)) → Found (if c == col && lo' > lo then new else held)
-      (Absent, Just ((c, _), new)) | c == col → Found new
-      (held, _) → held
-    -- the base's run there, past those the candidate writes or deletes
-    kept col z = case fetchFloorRun prov col z of
-      Found (lo, _, _) | Map.member (KeyRun col lo) written → kept col (lo - 1)
-      held → held
-
--- | The candidate a finished preparation holds, read from its private records and bound to
--- the header it is pinned to, whose records the provider serves: they say what the requested cells
--- held. It reads every output into memory, as applying a candidate does; it is no step's charge. Its report counts the changed entries, the obligations finished, the
+-- | The candidate a finished preparation holds, read from its private records alone and bound to
+-- the header it is pinned to. It reads every output into memory, as applying a candidate does;
+-- it is no step's charge. Its report counts the changed entries, the obligations finished, the
 -- classes that gained known void, the writes and their bytes with the header.
-closureCandidate ∷ Env → Header → Provider → WorkProvider → Either ClosureUnfinished Candidate
-closureCandidate env hdr prov work = do
+closureCandidate ∷ Header → WorkProvider → Either ClosureUnfinished Candidate
+closureCandidate hdr work = do
   progress ← completed hdr work
   (next, opened) ← closureOpen hdr work
   gained ← gains belowGains []
@@ -247,13 +217,6 @@ closureCandidate env hdr prov work = do
     (length gained /= progressGained progress || sum (map gainDigest gained) /= progressGainDigest progress)
     (Left ClosureIncomplete)
   writes ← outputs opened []
-  let held terrain = case requestHeld env terrain (progressEntries progress) of
-        Right answer → Right answer
-        Left (MissingRecord k) → Left (ClosureUnread k)
-        Left _ → Left ClosureIncomplete
-  before ← held prov
-  after' ← held (runsOver writes prov)
-  when (before || not after') (Left ClosureIncomplete)
   let report =
         Report
           { reportUpdates = progressChanged progress
@@ -381,10 +344,7 @@ stageClosure env hdr prov allow entries = beginClosure env hdr prov allow entrie
   where
     go backing = stepClosure env hdr prov (backingProvider backing) allow >>= \case
       ClosureAdvanced writes → go (applyWork writes backing)
-      ClosureFinished → case closureCandidate env hdr prov (backingProvider backing) of
-        Right candidate → Right (PlaceStaged candidate)
-        Left (ClosureUnread k) → Right (PlaceSuspended k)
-        Left _ → Left (Corrupt BadAccounting)
+      ClosureFinished → either (const (Left (Corrupt BadAccounting))) (Right . PlaceStaged) (closureCandidate hdr (backingProvider backing))
       ClosureSuspended (MissingTerrain k) _ → Right (PlaceSuspended k)
       _ → Left (Corrupt BadAccounting)
 

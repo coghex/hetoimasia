@@ -38,6 +38,7 @@ import Hetoimasia.Terrain.Cell (Cell (..))
 import Hetoimasia.Terrain.Changes (CellReplacement (..))
 import Hetoimasia.Terrain.Coordinate (TileCoord, tileCoord)
 import Hetoimasia.Terrain.Discovery
+import Hetoimasia.Terrain.Discovery.Stored
 import Hetoimasia.Terrain.Cell (mkMaterialId)
 import Hetoimasia.Terrain.Residency (Revision (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format (PageNo)

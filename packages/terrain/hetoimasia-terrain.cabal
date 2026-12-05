@@ -45,6 +45,7 @@ library
         Hetoimasia.Terrain.Connectivity
         Hetoimasia.Terrain.Coordinate
         Hetoimasia.Terrain.Discovery
+        Hetoimasia.Terrain.Discovery.Stored
         Hetoimasia.Terrain.Geometry
         Hetoimasia.Terrain.Opening
         Hetoimasia.Terrain.Palette

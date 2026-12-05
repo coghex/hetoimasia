@@ -130,7 +130,7 @@ accepted =
   , ("accepts and runs a client that validates limits and drives the residency model through its public interface", residencyClient, residencyOutput)
   , ("accepts and runs a client that validates limits and compiles source connectivity through its public interface", connectivityClient, connectivityOutput)
   , ("accepts and runs a client that stages a removal, runs discovery and reads knowledge through the public interface", discoveryClient, discoveryOutput)
-  , ("refuses a client a candidate from a closure it has only begun, whatever it says of itself", forgedClosureClient, forgedClosureOutput)
+  , ("accepts and runs a client that prepares a closure and reads its candidate from the private records and the header", closureClient, closureOutputs)
   ]
 
 -- | The modules hidden inside the main library.
@@ -202,6 +202,7 @@ constructors =
   , ("Candidate", ["import Hetoimasia.Terrain.Discovery (Candidate (Candidate))"], [])
   , ("Retained", ["import Hetoimasia.Terrain.Discovery (Retained (Retained))"], [])
   , ("ClosureTaken", ["import Hetoimasia.Terrain.Discovery (ClosureTaken (ClosureTaken))"], [])
+  , ("WorkRecord", ["import Hetoimasia.Terrain.Discovery (WorkRecord (WorkState))"], [])
   ]
 
 -- | A value forged by applying a private constructor the client never imported.
@@ -588,10 +589,9 @@ discoveryClient =
     , "    _ -> putStrLn \"unexpected\""
     ]
 
--- | A shaft under open ground is to be plugged: the preparation has begun and its control record is served as complete, as it
--- stands and asking for what the cell already holds.
-forgedClosureClient :: String
-forgedClosureClient =
+-- | A shaft under open ground is plugged, one step at a time.
+closureClient :: String
+closureClient =
   unlines
     [ "module Main (main) where"
     , ""
@@ -615,20 +615,27 @@ forgedClosureClient =
     , "            fresh = newRetained (ArenaId 1)"
     , "            header = retainedHeader fresh"
     , "            provider = retainedProvider fresh"
-    , "        case beginClosure env header provider (allowanceOf defaultDiscoveryLimits) [CellReplacement plug Air (Solid stone block)] of"
+    , "            allow = allowanceOf defaultDiscoveryLimits"
+    , "            candidate = closureCandidate header . backingProvider"
+    , "            go backing = case stepClosure env header provider (backingProvider backing) allow of"
+    , "              Right (ClosureAdvanced writes) -> go (applyWork writes backing)"
+    , "              Right ClosureFinished -> case candidate backing of"
+    , "                Left e -> print e"
+    , "                Right c -> case applyCandidate c fresh of"
+    , "                  Left e -> print e"
+    , "                  Right cut -> print (fmap (== Solid stone block) (observedValue (queryResolvedCell env (retainedProvider cut) plug)))"
+    , "              other -> print other"
+    , "        case beginClosure env header provider allow [CellReplacement plug Air (Solid stone block)] of"
     , "          Right (ClosureBegun writes) -> do"
-    , "            let private = backingProvider (applyWork writes emptyBacking)"
-    , "                asked change = either show (const \"accepted\") (closureCandidate env header provider private {workRecord = forged change . workRecord private})"
-    , "                forged change (WorkFound (WorkState p)) = WorkFound (WorkState (change p) {progressPhase = Complete})"
-    , "                forged _ other = other"
-    , "            putStrLn (asked id)"
-    , "            putStrLn (asked (\\p -> p {progressEntries = [e {replaceFinal = Air} | e <- progressEntries p]}))"
+    , "            let begun = applyWork writes emptyBacking"
+    , "            putStrLn (either show (const \"accepted\") (candidate begun))"
+    , "            go begun"
     , "          other -> print other"
     , "    _ -> putStrLn \"unexpected\""
     ]
 
-forgedClosureOutput :: [String]
-forgedClosureOutput = ["ClosureIncomplete", "ClosureIncomplete"]
+closureOutputs :: [String]
+closureOutputs = ["ClosureNotFinished", "Right True"]
 
 discoveryOutput :: [String]
 discoveryOutput =

@@ -187,7 +187,7 @@ import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Word (Word64)
 import Hetoimasia.Terrain.Cell (Column)
-import Hetoimasia.Terrain.Changes (CellReplacement)
+import Hetoimasia.Terrain.Changes (CellReplacement (replaceFinal, replaceTile))
 import Hetoimasia.Terrain.Coordinate (TileCoord)
 import Hetoimasia.Terrain.Shape (CornerMask)
 import Hetoimasia.Terrain.Discovery
@@ -229,6 +229,7 @@ import Hetoimasia.Terrain.Discovery
   )
 import Data.Int (Int64)
 import qualified Hetoimasia.Terrain.Discovery as Discovery
+import qualified Hetoimasia.Terrain.Discovery.Stored as Stored
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan
 import Hetoimasia.Terrain.Runtime.Store.Internal.State
@@ -692,7 +693,7 @@ planBuildStepThrough throughWork throughRecords bounds env s win0 = case rPrivat
                   MissingPrivate key → waiting bounds fp win rs (missingWork (below s win) roots key)
             -- the roots say when the records are complete
             (Right _, _) → contradiction
-    completed ws = if Discovery.Complete `elem` [Discovery.progressPhase p | (_, Just (Discovery.WorkState p)) ← ws] then Just Opening else Nothing
+    completed ws = if Stored.Complete `elem` [Stored.progressPhase p | (_, Just (Stored.WorkState p)) ← ws] then Just Opening else Nothing
     missingAt' asked = missingPage (below s win) (rHeader roots) (committedRoot s) asked
     -- the candidate's own trees take the next outputs, or fold the boundary changes they hold first
     takes request next taken = case candidateHeld (candidateView s next win) (pinRootOf TreePending next) pendingSoftCap of
@@ -722,12 +723,14 @@ planBuildStepThrough throughWork throughRecords bounds env s win0 = case rPrivat
         output t = closureOutput (pinHeader next) private t
         -- the build's request is the one it began with, and the candidate holds the cells it asks for, or its control record was not complete
         switch grown hdr = case Discovery.workRecord private Discovery.WorkProgress of
-          Discovery.WorkFound (Discovery.WorkState p) | packRequest (siPalette (sIdent s)) (Discovery.progressEntries p) == request → case Discovery.requestHeld env prov (Discovery.progressEntries p) of
-            Right True → planSwitch bounds (sIdent s) roots (pinnedRoots s) next grown hdr win0
-            Left (Discovery.MissingRecord asked) → waiting bounds fp win noReads (missingPage (candidateView s next win) hdr (`pinRootOf` next) asked)
-            _ → contradiction
+          Discovery.WorkFound (Stored.WorkState p) | packRequest (siPalette (sIdent s)) (Stored.progressEntries p) == request → holding (Stored.progressEntries p)
           _ → contradiction
           where
+            holding [] = planSwitch bounds (sIdent s) roots (pinnedRoots s) next grown hdr win0
+            holding (entry : rest) = case Discovery.observedValue (Discovery.queryResolvedCell env prov (replaceTile entry)) of
+              Right cell | cell == replaceFinal entry → holding rest
+              Left (Discovery.MissingRecord asked) → waiting bounds fp win noReads (missingPage (candidateView s next win) hdr (`pinRootOf` next) asked)
+              _ → contradiction
             prov = throughRecords (providerFor (candidateView s next win) hdr (`pinRootOf` next))
         -- a full window writes the outputs before a missing page instead of waiting for it
         short acc at = \case
@@ -766,7 +769,7 @@ closureStepUnits = 64
 
 -- | The request in the control record a build begins with, packed.
 requested ∷ Store → [WorkWrite] → ShortByteString
-requested s ws = packRequest (siPalette (sIdent s)) (concat [Discovery.progressEntries p | (_, Just (Discovery.WorkState p)) ← ws])
+requested s ws = packRequest (siPalette (sIdent s)) (concat [Stored.progressEntries p | (_, Just (Stored.WorkState p)) ← ws])
 
 prepare ∷ Bounds → Store → Window → Preparation → Planned
 prepare bounds s win p = planPreparation bounds (sCfg s) (sIdent s) (sRoots s) (pinnedRoots s) Ordinary p win

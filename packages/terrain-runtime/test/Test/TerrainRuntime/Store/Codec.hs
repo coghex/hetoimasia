@@ -36,6 +36,7 @@ import Hetoimasia.Terrain.Runtime.Store.Internal.Plan
 import Hetoimasia.Terrain.Runtime.Store.Internal.State
 import Hetoimasia.Terrain.Changes (CellReplacement (..))
 import qualified Hetoimasia.Terrain.Discovery as D
+import qualified Hetoimasia.Terrain.Discovery.Stored as Stored
 import Hetoimasia.Terrain.Runtime.Store.Internal.Ranges (Field (..), fieldRange)
 import Hetoimasia.Terrain.Runtime.Store.Internal.WorkRecords (decodeWork, encodeWork)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Records (decodeKey, decodeValue, encodeBound, encodeKey, encodeValue, levelMaxExclusive, levelMin, retiredKey, storableRecord, treeOfKey, versionKey)
@@ -172,20 +173,20 @@ holding palette field = case field of
   BoundaryChange → [\n → leaf held (BS.cons 2 (bias 0)) (le32' (fromInteger n))]
   CountedLinks → [\n → leaf work (BS.concat [BS.pack [5, 1], bias 0, bias 0, bias 0, BS.replicate 27 0]) (be64' (fromInteger n))]
   ProgressChunk → [\n → leaf work (BS.cons 0 (be64' (fromInteger n))) (BS.replicate 64 0)]
-  QueuePlace → [\n → leaf work (BS.cons 3 (be64' (fromInteger n))) (BS.concat [bias 0, bias 0, bias 0]), \n → at (D.Walk 0 (fromInteger n) 0), \n → at (D.Seed 0 0 (fromInteger n))]
-  RequestCells → [\n → control id (\p → p {D.progressEntries = replicate (fromInteger n) asked})]
-  RequestEntry → [\n → at (D.Seed (fromInteger n) 0 0)]
-  CellOrFace → [\n → at (D.Seed 0 (fromInteger n) 0), \n → at (D.Label (D.BoxKey 0 0 0) 0 0 (fromInteger n))]
-  BoxFace → [\n → at (D.Walk 0 0 (fromInteger n))]
-  SourceMember → [\n → at (D.SourceCheck aName Nothing (fromInteger n) Nothing)]
-  PrivateBytes → [\n → control id (\p → p {D.progressBytes = fromInteger n})]
-  GrownBytes → [\n → control id (\p → p {D.progressGrown = fromInteger n})]
-  OutputBytes → [\n → control id (\p → p {D.progressDelta = fromInteger n})]
-  Outputs → [\n → control id (\p → p {D.progressWrites = fromInteger n})]
-  ChangedCells → [\n → control id (\p → p {D.progressChanged = fromInteger n})]
-  GainedClasses → [\n → control id (\p → p {D.progressGained = fromInteger n})]
-  FinishedObligations → [\n → control id (\p → p {D.progressConsumed = fromInteger n})]
-  AnyNumber → [\n → leaf 2 (be64' (fromInteger n)) (BS.concat [bias 0, bias 0, bias 0, BS.singleton 0]), \n → control id (\p → p {D.progressDigest = fromInteger n}), at . D.Todos . fromInteger]
+  QueuePlace → [\n → leaf work (BS.cons 3 (be64' (fromInteger n))) (BS.concat [bias 0, bias 0, bias 0]), \n → at (Stored.Walk 0 (fromInteger n) 0), \n → at (Stored.Seed 0 0 (fromInteger n))]
+  RequestCells → [\n → control id (\p → p {Stored.progressEntries = replicate (fromInteger n) asked})]
+  RequestEntry → [\n → at (Stored.Seed (fromInteger n) 0 0)]
+  CellOrFace → [\n → at (Stored.Seed 0 (fromInteger n) 0), \n → at (Stored.Label (Stored.BoxKey 0 0 0) 0 0 (fromInteger n))]
+  BoxFace → [\n → at (Stored.Walk 0 0 (fromInteger n))]
+  SourceMember → [\n → at (Stored.SourceCheck aName Nothing (fromInteger n) Nothing)]
+  PrivateBytes → [\n → control id (\p → p {Stored.progressBytes = fromInteger n})]
+  GrownBytes → [\n → control id (\p → p {Stored.progressGrown = fromInteger n})]
+  OutputBytes → [\n → control id (\p → p {Stored.progressDelta = fromInteger n})]
+  Outputs → [\n → control id (\p → p {Stored.progressWrites = fromInteger n})]
+  ChangedCells → [\n → control id (\p → p {Stored.progressChanged = fromInteger n})]
+  GainedClasses → [\n → control id (\p → p {Stored.progressGained = fromInteger n})]
+  FinishedObligations → [\n → control id (\p → p {Stored.progressConsumed = fromInteger n})]
+  AnyNumber → [\n → leaf 2 (be64' (fromInteger n)) (BS.concat [bias 0, bias 0, bias 0, BS.singleton 0]), \n → control id (\p → p {Stored.progressDigest = fromInteger n}), at . Stored.Todos . fromInteger]
   Expected → [\n → either (const False) (const True) (decodePage ident0 {siSource = fromInteger n} total (PageNo 0) (buildPage 1 (fromInteger n) 0 1 0 0 1 (leafPayload [(run, airV 9)])))]
   where
     top = 2 ^ (62 ∷ Int)
@@ -210,15 +211,15 @@ holding palette field = case field of
     parts tree k = reads' (buildPage 1 7 5 2 tree 1 1 (child k 9))
     framed bs own = either (not . own) (const True) (decode (reseal bs))
     le32Be n = BS.reverse (le32' n)
-    at phase = control id (\p → p {D.progressPhase = phase})
+    at phase = control id (\p → p {Stored.progressPhase = phase})
     control = controlReads palette
 
 -- | Whether a build's control record, its fields and then its bytes changed, reads back. Its request replaces air by air.
-controlReads ∷ Palette → (ByteString → ByteString) → (D.ClosureProgress → D.ClosureProgress) → Bool
+controlReads ∷ Palette → (ByteString → ByteString) → (Stored.ClosureProgress → Stored.ClosureProgress) → Bool
 controlReads palette bytes fields = decodeWork palette D.WorkProgress (bytes written) /= Nothing
   where
-    record = fields (D.ClosureProgress (Authority (ArenaId 1) (Revision 1) (Revision 0) (Revision 1)) [asked] D.Complete 480 0 0 0 0 0 0 0 0)
-    written = BS.concat [v | (_, Just v) ← encodeWork palette D.WorkProgress (Just (D.WorkState record))]
+    record = fields (Stored.ClosureProgress (Authority (ArenaId 1) (Revision 1) (Revision 0) (Revision 1)) [asked] Stored.Complete 480 0 0 0 0 0 0 0 0)
+    written = BS.concat [v | (_, Just v) ← encodeWork palette D.WorkProgress (Just (Stored.WorkState record))]
 
 asked ∷ CellReplacement
 asked = CellReplacement (TileCoord zero zero zero) Air Air
@@ -687,7 +688,7 @@ spec = describe "the private page codec against independent bytes" $ do
         run = BS.concat [bias 0, bias 0, bias 5]
         retires page pages done = reads' 4 (versionKey 1) (BS.concat [be64' page, le16' pages, le16' done])
         area upper = reads' (treeCode TreeOrder) (BS.cons 0x10 (BS.concat [bias 0, bias 0, bias 0])) (BS.concat [bias 1, bias 1, bias upper, be64' 1, bias 0, bias 0, bias 0, BS.singleton 0])
-        request palette = controlReads palette id (\p → p {D.progressEntries = [asked {replaceFinal = Solid (material 1) (either (error . show) id (mkShapeId 0))}]})
+        request palette = controlReads palette id (\p → p {Stored.progressEntries = [asked {replaceFinal = Solid (material 1) (either (error . show) id (mkShapeId 0))}]})
         material ∷ Int → MaterialId
         material i = either (error . show) id (mkMaterialId ("m" <> show i))
     assigned ← either (fail . show) (pure . snd) (internMaterial (material 1) emptyPalette)
@@ -705,7 +706,7 @@ spec = describe "the private page codec against independent bytes" $ do
   describe "a run being rebuilt" $
     it "is refused in a control record when it is exact air, as in a committed run, while a request for air is read" $ do
       let solid = BodyExact (Solid (either (error . show) id (mkMaterialId "m1")) (either (error . show) id (mkShapeId 0)))
-          open body = \p → p {D.progressPhase = D.Runs Nothing (Just (D.Open (columnAt 0 0) 0 1 (D.PieceRun (RunValue body Nothing))))}
+          open body = \p → p {Stored.progressPhase = Stored.Runs Nothing (Just (Stored.Open (columnAt 0 0) 0 1 (Stored.PieceRun (RunValue body Nothing))))}
       palette ← either (fail . show) (pure . snd) (internMaterial (either (error . show) id (mkMaterialId "m1")) emptyPalette)
       controlReads palette id (open (BodyExact Air)) `shouldBe` False
       controlReads palette id (open solid) `shouldBe` True
