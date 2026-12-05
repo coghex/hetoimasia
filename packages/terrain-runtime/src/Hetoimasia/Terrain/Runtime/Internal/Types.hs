@@ -1439,7 +1439,8 @@ data St = St
     stateGatherCursor ∷ !(Maybe GatherFor)
   , -- | Internal work (keyed by arena and kind of slot work) that found nothing it
     -- could do, at the committed version and the oldest pinned version it found it at: not
-    -- offered again until either moves (a commit, or a reader's release), so it never spins.
+    -- offered again until either moves (a commit, or a reader's release), so it never spins. Internal work whose own
+    -- I/O failure paused the arena is marked too, until a retry clears a condition of the arena.
     stateInternalIdle ∷ !(Map (ArenaId, SlotWork) (Word64, Maybe Word64))
   , -- | The internal work granted last, as its place in the internal rotation (its arena, and 0
     -- for reclamation or 1 for discovery): the next internal turn goes to the first wanted pair

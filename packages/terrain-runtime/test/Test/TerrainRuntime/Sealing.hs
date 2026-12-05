@@ -213,6 +213,8 @@ spec = describe "A sealing replacement through the live arena" $ do
         awaitReached switch
         -- switched, with discovery not yet resumed: what the far cave left to discover is still pending
         pendingItems svc lease >>= (`shouldSatisfy` (> 0))
+        -- the snapshot held across the switch still answers what it was taken at
+        (snapshotRevision snapshot, map (snapshotCell snapshot . tileOf) [source, destination]) `shouldBe` (Revision 1, [Known stone, Known Air])
         openGate switch
       outcome `shouldBe` Right ()
       settlementOf host >>= (`shouldBe` committedAs 1 2)
@@ -441,6 +443,32 @@ spec = describe "A sealing replacement through the live arena" $ do
       retried ← retryArena svc lease >>= expectRight >>= await svc
       void (expectRight retried)
       -- the pages of the step it had published are given back
+      waitFor $ do
+        live ← liveBytes svc lease
+        reclaiming ← statusPendingReclaimBytes <$> statusNow svc lease
+        check (live < building && reclaiming == 0)
+      replaced svc lease 1 (asking 0 sealing) >>= (`shouldBe` Right (answer 1 1 True))
+      settleChecks svc
+
+  it "sets aside the cleanup that meets the read fault its build failed on, and gives the pages back after a retry" $ do
+    storage ← H.newProbe
+    heldAtCheckpoint defaultConfig storage noProbe $ \svc checkpoint → do
+      lease ← open svc (cave corridor) []
+      host ← newHost True
+      _ ← submit svc lease host 1 0
+      awaitReached checkpoint
+      building ← atomically (liveBytes svc lease)
+      -- every read fails from here
+      H.addRule storage (-1) (\case OpReadAt {} → True; _ → False) (H.FailWith (Errno 5))
+      openGate checkpoint
+      settlementOf host >>= (`shouldSatisfy` \case Failed (StorageFailed (FaultIo _)) → True; _ → False)
+      slots svc lease >>= (`shouldBe` Just (0, 0))
+      -- the owner comes to rest with the pages still held
+      waitFor (backedQuiescentSTM svc >>= check)
+      atomically (liveBytes svc lease) >>= (`shouldBe` building)
+      atomically (writeTVar (H.pRules storage) [])
+      retried ← retryArena svc lease >>= expectRight >>= await svc
+      void (expectRight retried)
       waitFor $ do
         live ← liveBytes svc lease
         reclaiming ← statusPendingReclaimBytes <$> statusNow svc lease
