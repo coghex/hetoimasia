@@ -66,9 +66,8 @@ topOf svc lease c = (\answer → (surfaceRevision answer, surfaceTop answer)) <$
 -- the knowledge are of one pair of revisions.
 quiet' ∷ Service → ArenaLease → IO ()
 quiet' svc lease = waitDrain $ do
-  arenaStatusSTM svc lease >>= \case
-    Right st → check (statusDiscovery st == DiscoveryIdle && statusPendingReclaimBytes st == 0)
-    Left _ → retry
+  heldStatusSTM svc lease >>= \st →
+    check (statusDiscovery st == DiscoveryIdle && statusPendingReclaimBytes st == 0)
   backedAtRestSTM svc >>= check
 
 -- | Everything a client can read of one cell and of the region holding it, at one version.

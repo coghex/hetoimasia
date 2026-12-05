@@ -92,7 +92,7 @@ internalAhead = do
       waitFor (readTVar (H.gReached reserve) >>= check . (>= 1))
       atomically (writeTVar (hostEligible grower) False)
       pure g
-    waitFor (arenaStatusSTM svc lease >>= either (const retry) (check . (> 0) . statusPendingReservedBytes))
+    waitFor (heldStatusSTM svc lease >>= check . (> 0) . statusPendingReservedBytes)
     waitDrain (backedQuiescentSTM svc >>= check)
     -- a commit leaves internal work owed; the owner is held at its first internal grant
     atomically (writeTVar armed True)
@@ -234,16 +234,15 @@ pressureCase caller = do
           atomically (writeTVar pendingGrowth (Just g))
           named "the growth's reservation at the seam" (readTVar (H.gReached reserve) >>= check . (>= 1))
           atomically (writeTVar (hostEligible grower) False)
-        named "the growth's extra left pending" (arenaStatusSTM svc lease >>= either (const retry) (check . (> 0) . statusPendingReservedBytes))
+        named "the growth's extra left pending" (heldStatusSTM svc lease >>= check . (> 0) . statusPendingReservedBytes)
       _ → pure ()
     -- internal work the setup left (discovery of the committed removals, reclamation of their retired
     -- pages) is finished before the queue fills: otherwise it can take the slot just after, its read
     -- queued behind the held reads, and hold it until they are let go
     waitDrain $ do
       backedAtRestSTM svc >>= check
-      arenaStatusSTM svc lease >>= \case
-        Right st → check (statusDiscovery st == DiscoveryIdle && statusPendingReclaimBytes st == 0)
-        Left _ → retry
+      heldStatusSTM svc lease >>= \st →
+        check (statusDiscovery st == DiscoveryIdle && statusPendingReclaimBytes st == 0)
     gate ← H.addGate probe isRead
     fillers ← flip finally (H.openGate gate) $ do
       fillers ← forM [0 .. 13] $ \x → do

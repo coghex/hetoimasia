@@ -75,7 +75,7 @@ spec = describe "What a request keeps of a column" $ do
       held `shouldSatisfy` all (> baseline)
       -- and none is held once the delivery has ended
       -- (the credit is released as the delivery returns, a moment after the answer is staged: waited for, not slept for)
-      waitFor (inspectEditBankSTM svc >>= \l → check (A.lgCachePinned l == baseline))
+      waitDrain (inspectEditBankSTM svc >>= \l → check (A.lgCachePinned l == baseline))
       readTVarIO troubles >>= (`shouldSatisfy` all null)
       readTVarIO resting >>= (`shouldSatisfy` all (== (False, False)))
       readTVarIO mismatched >>= (`shouldSatisfy` all (\(few, many) → not (null few) && not (null many)))

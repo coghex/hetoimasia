@@ -316,7 +316,7 @@ spec = describe "An arena's edit receipts" $ do
       okOf (releaseLease svc second)
       retained >>= (`shouldBe` receiptTableBytes)
       okOf (releaseLease svc lease)
-      waitFor (inspectRetainedChargesSTM svc >>= check . (== 0) . fst)
+      waitDrain (inspectRetainedChargesSTM svc >>= check . (== 0) . fst)
       settleChecks svc
 
   it "creates no arena whose table cannot be funded, and at the least bank that opens one an ordinary edit works" $
@@ -407,7 +407,7 @@ spec = describe "An arena's edit receipts" $ do
         let targets = [tile 3 0 5, tile 6 0 5]
             cells = mapM (fmap cellValue . readCell svc lease) targets
             slightly = either (error . show) id (mkCornerMask 14)
-            drain = waitDrain (arenaStatusSTM svc lease >>= \status → check (either (const False) ((== DiscoveryIdle) . statusDiscovery) status))
+            drain = waitDrain (heldStatusSTM svc lease >>= check . (== DiscoveryIdle) . statusDiscovery)
         was ← cells
         low ← case was of
           cell : _ → pure cell
@@ -528,7 +528,7 @@ spec = describe "An arena's edit receipts" $ do
       outcome ← withSnapshot svc lease [held] $ \_ → do
         okOf (releaseLease svc lease)
         -- the arena has closed and its charge is back, while the borrow still keeps the retiring arena's record
-        waitFor (inspectRetainedChargesSTM svc >>= \(use, borrowed) → check (use == sum (map snd borrowed)))
+        waitDrain (inspectRetainedChargesSTM svc >>= \(use, borrowed) → check (use == sum (map snd borrowed)))
         atomically (inspectRetiringReceiptSlotsSTM svc) >>= (`shouldBe` 0)
       outcome `shouldBe` Right ()
       settleChecks svc

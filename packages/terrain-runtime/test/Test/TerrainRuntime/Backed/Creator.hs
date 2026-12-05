@@ -161,7 +161,7 @@ pausedRetry returns = withPausedArena $ \probe svc points lease otherLease → d
   case outcome of
     [Succeeded (ARetried a)] → (retriedCleared a, retriedRemaining a) `shouldBe` ([CondIo], [])
     other → expectationFailure ("the retry settled " <> show other)
-  status ← waitFor (arenaStatusSTM svc lease >>= either (const retry) pure)
+  status ← arenaStatus svc lease >>= expectRight
   statusStorage status `shouldBe` StorageReady
   statusPendingReservedBytes status `shouldBe` 0
   case returns of
@@ -270,13 +270,13 @@ creatorCase inFlight command = do
           atomically (writeTVar (hostEligible fHost) False)
           pure f
         -- F's run has ended: its extra is pending, and nothing is in the slot
-        waitFor (arenaStatusSTM svc lease >>= either (const retry) (check . (> 0) . statusPendingReservedBytes))
+        waitFor (heldStatusSTM svc lease >>= check . (> 0) . statusPendingReservedBytes)
         waitDrain (backedQuiescentSTM svc >>= check)
         _ ← submitC
         pure (Just f)
     when (inFlight == Nothing') (() <$ submitC)
     outcome ← settled cHost
-    status ← waitFor (arenaStatusSTM svc lease >>= either (const retry) pure)
+    status ← arenaStatus svc lease >>= expectRight
     let reserved = statusReservedBytes status
         pendingNow = statusPendingReservedBytes status
     case (command, outcome) of
@@ -309,7 +309,7 @@ creatorCase inFlight command = do
       released ← retryArena svc lease >>= expectRight >>= await svc
       fmap retriedRemaining released `shouldBe` Right []
     forM_ fRequest $ \f → when (inFlight `elem` [Abandoning, PendingExtra]) (cancel svc f `shouldReturn` CancelWon)
-    final ← waitFor (arenaStatusSTM svc lease >>= either (const retry) pure)
+    final ← arenaStatus svc lease >>= expectRight
     statusPendingReservedBytes final `shouldBe` 0
     (statusReservedBytes final >= reserved) `shouldBe` True
     waitDrain (backedQuiescentSTM svc >>= check)

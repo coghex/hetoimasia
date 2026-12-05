@@ -75,7 +75,7 @@ spec = describe "Accounting and lifetime hardening" $ do
       let cellAtLevel z = either (error . show) coverageTile (mkLocalCoord 0 0 z)
           sparse = foldr1 coverageUnion (map cellAtLevel [0, 2, 4])
       _ <- okOf (setViewDemand svc view lease [RegionDemand (RegionCoord 0 0 0) sparse])
-      waitFor (inspectModelSTM svc >>= \m → check (null (modelJobs m) && all (null . viewPending) (modelViews m)))
+      waitDrain (inspectModelSTM svc >>= \m → check (null (modelJobs m) && all (null . viewPending) (modelViews m)))
       inspectDefects svc >>= (`shouldBe` [])
       -- The owner survived and still serves explicit work.
       answer <- readCell svc lease (tile 0 0 2)
@@ -122,7 +122,7 @@ spec = describe "Accounting and lifetime hardening" $ do
       let heldRegions = [fst (decomposeTile (tile x 0 z)) | (x, z) ← held]
       outcome <- withSnapshot svc lease heldRegions $ \_ → do
         receipt <- okOf (setViewDemand svc view lease wanted)
-        waitFor (inspectModelSTM svc >>= \m → check (null [() | j ← modelJobs m, jobPhase j /= JobQueued && jobPhase j /= JobWaiting]))
+        waitDrain (inspectModelSTM svc >>= \m → check (null [() | j ← modelJobs m, jobPhase j /= JobQueued && jobPhase j /= JobWaiting]))
         pendingWhileHeld <- concatMap viewPending . modelViews <$> inspectModel svc
         -- The scenario is only meaningful if the borrow really holds demand back.
         pure (length (receiptPending receipt), pendingWhileHeld)
@@ -130,7 +130,7 @@ spec = describe "Accounting and lifetime hardening" $ do
         Right (_, stillPending) → stillPending `shouldSatisfy` (not . null)
         Left refused → expectationFailure (show refused)
       -- The borrow is released; nothing else is admitted. The owner retries on its own.
-      waitFor (inspectModelSTM svc >>= \m → check (all (null . viewPending) (modelViews m) && null (modelJobs m)))
+      waitDrain (inspectModelSTM svc >>= \m → check (all (null . viewPending) (modelViews m) && null (modelJobs m)))
       inspectDefects svc >>= (`shouldBe` [])
       settleChecks svc
 
@@ -251,12 +251,8 @@ spec = describe "Accounting and lifetime hardening" $ do
     withOwnedThread served $ \thread waitServed →
       withOwnedThread borrower $ \_ waitBorrower → do
         svc <- bounded (readMVar bodyDone)
-        let closed = registerClient svc >>= \r → case r of
-              Left RefusedClosed → pure ()
-              Left other → fail ("unexpected refusal " <> show other)
-              Right client → endClient svc client >> yield >> closed
         waitFor (serviceAdmitting svc >>= check . not)
-        closed
+        refusedWith <$> registerClient svc >>= (`shouldBe` Just RefusedClosed)
         -- The service is draining behind the borrower; the interruption arrives.
         interrupt thread
         readMVar events `shouldReturn` []
@@ -828,18 +824,19 @@ spec = describe "Accounting and lifetime hardening" $ do
             host <- newHost True
             pure (host, (hostEndpoint svc Nothing host) {endpointSettle = \s -> modifyTVar' order (label :) >> modifyTVar' (hostSettled host) (s :)})
       armGate gate
-      (_, firstEp) <- noting "hit"
+      (firstHost, firstEp) <- noting "hit"
       _ <- okOf (cellWith svc firstEp hot (tile 1 1 1))
       awaitReached gate
       -- The owner is held while it prepares a cache hit. Now the cold query is
       -- admitted, and a long run of further cache hits behind it in another arena.
-      (_, coldEp) <- noting "cold"
+      (coldHost, coldEp) <- noting "cold"
       _ <- okOf (cellWith svc coldEp cold (tile 0 0 0))
-      forM_ [1 .. 40 :: Int] $ \_ -> do
-        (_, ep) <- noting "hit"
-        okOf (cellWith svc ep hot (tile 1 1 1))
+      laterHosts <- forM [1 .. 40 :: Int] $ \_ -> do
+        (host, ep) <- noting "hit"
+        _ <- okOf (cellWith svc ep hot (tile 1 1 1))
+        pure host
       openGate gate
-      forM_ [1 .. 42 :: Int] $ \n -> waitFor (readTVar order >>= \o -> check (length o >= n))
+      forM_ (firstHost : coldHost : laterHosts) $ \host -> waitFor (readTVar (hostSettled host) >>= check . not . null)
       settledOrder <- reverse <$> readTVarIO order
       -- The cold load is dispatched in its turn, not after the whole run of hits.
       length (takeWhile (/= "cold") settledOrder) `shouldSatisfy` (< 41)

@@ -135,7 +135,7 @@ spec = describe "Budgets against real owned data" $ do
       (ledgerReserved (bankLedger model ResidentBank) > 0, ledgerReserved (bankLedger model StagingBank) > 0) `shouldBe` (True, True)
       -- The owner's acknowledgement is the safe point.
       openGate gate
-      waitFor (inspectModelSTM svc >>= \m → check (null (modelJobs m) && ledgerReserved (bankLedger m ResidentBank) == 0 && ledgerReserved (bankLedger m StagingBank) == 0))
+      waitDrain (inspectModelSTM svc >>= \m → check (null (modelJobs m) && ledgerReserved (bankLedger m ResidentBank) == 0 && ledgerReserved (bankLedger m StagingBank) == 0))
       settleChecks svc
 
   it "keeps latest-value camera demand bounded across replacement, and explicit work progresses beside it" $
@@ -187,7 +187,7 @@ spec = describe "Budgets against real owned data" $ do
       openGate gate
       _ <- await svc first
       forM_ foreground (await svc)
-      waitFor (inspectModelSTM svc >>= \m → check (null (modelJobs m)))
+      waitDrain (inspectModelSTM svc >>= \m → check (null (modelJobs m)))
       ran <- reverse <$> readIORef order
       -- Foreground first; the background job, passed over by three dispatches (the aging
       -- quanta of these limits), then goes ahead of the two foreground jobs still queued.

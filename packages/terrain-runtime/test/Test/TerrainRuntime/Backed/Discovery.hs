@@ -68,9 +68,8 @@ spec = describe "Discovery through the backed service" $ do
       lease ← okOf (openArena svc client "cave" (sceneSpec scene)) >>= await svc >>= expectSuccess
       forM_ cells $ \(x, y, z) → removeCell' svc lease (tile x y z)
       -- the owner drains discovery on its own: no request asks for it
-      waitDrain $ arenaStatusSTM svc lease >>= \case
-        Right st → check (statusDiscovery st == DiscoveryIdle)
-        Left _ → retry
+      waitDrain $ heldStatusSTM svc lease >>= \st →
+        check (statusDiscovery st == DiscoveryIdle)
       answers ← forM compared $ \(x, y, z) → okOf (knowledgeAt svc lease (tile x y z)) >>= await svc >>= expectSuccess
       incarnation ← case answers of a : _ → pure (knowledgeIncarnation a); [] → fail "no answer"
       expected ← either fail pure (reference scene incarnation cells)
@@ -112,7 +111,7 @@ spec = describe "Discovery through the backed service" $ do
           step gate seen = do
             held ← waitDrain $
               (readTVar (H.gReached gate) >>= \n → check (n >= 1) >> pure True)
-                `orElse` (do done ← settledAll; check done; idle ← arenaStatusSTM svc lease; case idle of Right st | statusDiscovery st == DiscoveryIdle → pure False; _ → retry)
+                `orElse` (do done ← settledAll; check done; st ← heldStatusSTM svc lease; check (statusDiscovery st == DiscoveryIdle); pure False)
             done ← atomically settledAll
             seen' ← if not done then pure seen else do
               observed ← look

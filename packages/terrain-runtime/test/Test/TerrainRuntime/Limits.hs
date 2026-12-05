@@ -108,7 +108,7 @@ spec = describe "Service-wide limits count every state that holds the resource" 
           void (releaseLease svc replacement)
         _ → expectationFailure "four leases expected" >> fail "four leases expected"
       flatten outcome
-      waitFor $ inspectModelSTM svc >>= \m → check (null (modelArenas m))
+      waitDrain $ inspectModelSTM svc >>= \m → check (null (modelArenas m))
       counted svc `shouldReturn` (0, 4)
       settleChecks svc
 

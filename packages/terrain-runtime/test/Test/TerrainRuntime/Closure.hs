@@ -158,7 +158,7 @@ spec = describe "Closure and authority" $ do
         await svc theirs >>= (`shouldBe` Left (Failed ArenaClosed))
         await svc ours >>= (`shouldBe` Left Cancelled)
         openGate gate
-        waitFor (inspectModelSTM svc >>= \m → check (quiescentModel m))
+        waitDrain (inspectModelSTM svc >>= \m → check (quiescentModel m))
         quiescent svc
         settleChecks svc
 

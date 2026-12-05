@@ -178,9 +178,8 @@ prepared svc fx = snd <$> openWith svc (fxSpec fx) (fxRemovals fx)
 -- | Wait until discovery and reclamation have drained and the owner's backed work is at rest.
 settled ∷ Service → ArenaLease → IO ()
 settled svc lease = waitDrain $ do
-  arenaStatusSTM svc lease >>= \case
-    Right st → check (statusDiscovery st == DiscoveryIdle && statusPendingReclaimBytes st == 0)
-    Left _ → retry
+  heldStatusSTM svc lease >>= \st →
+    check (statusDiscovery st == DiscoveryIdle && statusPendingReclaimBytes st == 0)
   backedAtRestSTM svc >>= check
 
 -- | The borrows an example has taken: each is released when the example exits, however it exits (a
@@ -785,7 +784,7 @@ pendingSpec = describe "a page that has not arrived" $ do
         (use, regional, _, holds) ← accountsOf svc
         (use, map regionalChargeReserved regional, holds) `shouldBe` (base + regionSnapshotReservation 1, [regionSnapshotReservation 1], 1)
         H.openGate held'
-        waitFor (inspectRegionalSTM svc >>= check . null)
+        waitDrain (inspectRegionalSTM svc >>= check . null)
         (after, _, _, holds') ← accountsOf svc
         (after, holds') `shouldBe` (base, 0)
         settledOf host >>= (`shouldBe` [Cancelled])
@@ -1412,7 +1411,7 @@ deliverySpec =
       openGate gate
       await svc pending >>= (`shouldBe` Left Cancelled)
       -- the delivery has ended: released once, nothing staged for the cancelled request
-      waitFor (null <$> inspectRegionalSTM svc >>= check)
+      waitDrain (null <$> inspectRegionalSTM svc >>= check)
       accountsOf svc >>= \(use, regional, _, holds) → (use, regional, holds) `shouldBe` (base, [], 0)
       settleChecks svc
 

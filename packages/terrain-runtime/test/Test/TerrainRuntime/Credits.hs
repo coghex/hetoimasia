@@ -60,7 +60,7 @@ spec = describe "R1 and R2: credits are released at the safe point, capacity ref
         length settled `shouldBe` 1
         openGate gate
         -- At the safe point everything returns.
-        waitFor $ do
+        waitDrain $ do
           model <- inspectModelSTM svc
           check (and [ledgerReserved (bankLedger model b) == 0 | b ← [ResidentBank, EditBank, StagingBank]] && slotInUse model CommandSlot == 0)
         settleChecks svc
@@ -104,7 +104,7 @@ spec = describe "R1 and R2: credits are released at the safe point, capacity ref
         settleChecks svc
         -- the incarnation ends: nothing of it remains
         _ ← releaseLease svc lease
-        waitFor $ do
+        waitDrain $ do
           model ← inspectModelSTM svc
           check (null (modelArenas model))
         backedAtRest svc
@@ -124,7 +124,7 @@ spec = describe "R1 and R2: credits are released at the safe point, capacity ref
         H.awaitReached gate 1
         _ ← releaseLease svc lease
         pure ()
-      waitFor $ do
+      waitDrain $ do
         model ← inspectModelSTM svc
         check (null (modelArenas model) && null (modelRegions model))
       backedAtRest svc

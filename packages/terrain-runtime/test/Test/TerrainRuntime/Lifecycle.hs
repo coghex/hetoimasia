@@ -3,7 +3,7 @@
 -- while a borrower is still using the service.
 module Test.TerrainRuntime.Lifecycle (spec) where
 
-import Control.Concurrent (killThread, yield)
+import Control.Concurrent (killThread)
 import Control.Concurrent.MVar
 import Control.Concurrent.STM
 import Control.Exception (ErrorCall (..), fromException, throwIO, try)
@@ -154,12 +154,8 @@ spec = describe "Lifecycle" $ do
       withOwnedThread borrower $ \_ waitBorrower → do
         svc <- bounded (readMVar bodyDone)
         -- The body has finished and the service is closing: admission is closed.
-        let closed = registerClient svc >>= \r → case r of
-              Left RefusedClosed → pure ()
-              Left other → fail ("unexpected refusal " <> show other)
-              Right client → endClient svc client >> yield >> closed
         waitFor (serviceAdmitting svc >>= check . not)
-        closed
+        refusedWith <$> registerClient svc >>= (`shouldBe` Just RefusedClosed)
         -- Closing cannot finish while the borrow is outstanding.
         tryReadMVar returned `shouldReturn` Nothing
         putMVar release ()
