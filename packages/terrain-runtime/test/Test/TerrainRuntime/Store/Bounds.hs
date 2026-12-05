@@ -10,7 +10,7 @@
 -- allocation of an edit, a read, a reclamation step and a usage report is measured at
 -- two history sizes: a history-sized map or bitmap built behind the interface would
 -- make the larger history allocate proportionally more, and fails these.
-module Test.TerrainRuntime.Store.Bounds (spec, wide, wide20000, findExact256, allocationRatios) where
+module Test.TerrainRuntime.Store.Bounds (spec, pureSpec, wide, wide20000, exact256, allocationRatios) where
 
 import Test.TerrainRuntime.Output (printLine)
 import Control.Monad (foldM, forM_)
@@ -177,17 +177,31 @@ wide20000 ∷ Fixture (H, [RecordKey])
 wide20000 = unsafePerformIO (newFixture "Bounds.wide 20000" (must (wide 20000)))
 {-# NOINLINE wide20000 #-}
 
-spec ∷ Spec
-spec = describe "transaction bounds, exactly and one past, and work independent of history" $ do
+-- | The exact 256-page plan over 'wide20000' and the page count one write more needs ('findExact256'), searched for once:
+-- the example below and the evidence line of "Test.TerrainRuntime.Store.Evidence" read the same one. State: one cell,
+-- written by the first read and then only read; the process owns it and it is never reset.
+exact256 ∷ Fixture (Plan, Int)
+exact256 = unsafePerformIO (newFixture "Bounds.exact256" (readFixture wide20000 >>= must . uncurry findExact256))
+{-# NOINLINE exact256 #-}
+
+groupLabel ∷ String
+groupLabel = "transaction bounds, exactly and one past, and work independent of history"
+
+-- | The example of the group that reads no runtime statistic: a pure search over a fixture, so it may run in parallel.
+pureSpec ∷ Spec
+pureSpec = describe groupLabel $
   it "writes at most 256 pages: met exactly, refused one past, with the RAM and window inside their bounds" $ do
-    (hBig, keysBig) ← readFixture wide20000
+    (_, keysBig) ← readFixture wide20000
     length keysBig `shouldBe` 20000
-    (p, n) ← must (findExact256 hBig keysBig)
+    (p, n) ← readFixture exact256
     mPagesWritten (plMeasure p) `shouldBe` 256
     length (plPages p) * pageSize `shouldBe` maxTxnBytes
     n `shouldSatisfy` (> 256)
     ramTotal (mRam (plMeasure p)) `shouldSatisfy` (<= txnRamLimit)
     mWindowPages (plMeasure p) `shouldSatisfy` (<= maxWindowPages)
+
+spec ∷ Spec
+spec = describe groupLabel $ do
   it "bounds the window by its accounted bytes (the whole pages the byte limit holds accepted, one more refused) and by its page count" $ do
     let cfg = either (error . show) id (mkStoreConfig smallSpec)
         roots = storeRoots (hStore (newH smallSpec ident0))
