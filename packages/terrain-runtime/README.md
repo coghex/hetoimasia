@@ -298,6 +298,7 @@ The table is charged whole in the retained bank when the open that creates its a
 | The content revision moves | `StaleView`, the other commit intact |
 | A publication that leaves content alone ends the build | compared again, and prepared from the current records |
 | The backing cannot hold the build, at its first step or a later one | `storage_full` with the needed and available figures, and the pause it brings |
+| A private step would leave fewer store revisions or versions than the backing has pages | `Superseded`, the step unpublished: enough remain to end the build and give its pages back |
 | A write or read of it fails, or its records fail their checks | `storage_io` / `storage_integrity` |
 | Its change does not fit a discovery limit | `AtCapacity`, no pause |
 
