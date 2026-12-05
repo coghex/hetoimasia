@@ -959,13 +959,14 @@ inspectBackedAssumingSTM grants svc = do
 
 -- | What a staged edit will do at its commit.
 data StagedEffect
-  = -- | It advances the arena's content revision by one (a removal of a cell, a narrowing that wins, or a replacement that changes a cell).
+  = -- | It advances the arena's content revision by one (a removal of a cell, a narrowing that wins, or a replacement that changes a cell,
+    -- whether the detour test certifies it or the store builds its closure first).
     StagedAdvances
   | -- | It commits as unchanged at the revision it finds, as a success: a removal of air, a replacement whose cells are final already.
     StagedUnchanged
   | -- | It settles as a failure that carries no revision, whatever the cell is now: @stale_view@ for a narrowing whose observed cell is not
-    -- the cell now, a replacement whose observation differs or an edit whose revision precondition the arena has moved past, @MaySeal@
-    -- for a replacement the detour test refuses, and @IdentityConflict@ for an operation identity held for another request. To a host's eligibility they are one answer: there is no revision to withhold it for.
+    -- the cell now, a replacement whose observation differs or an edit whose revision precondition the arena has moved past, and
+    -- @IdentityConflict@ for an operation identity held for another request. To a host's eligibility they are one answer: there is no revision to withhold it for.
     StagedStale
   | -- | It delivers the original receipt of a retained operation and advances nothing: the replay of a replacement.
     StagedReplay
@@ -985,12 +986,12 @@ stagedEditEffect svc (Request tag rid)
       pure $ case Map.lookup rid (stateRequests st) of
         Just req
           | Announced <- reqPhase req → Just (case reqCmd req of CReplayed {} → StagedReplay; _ → StagedStale)
-          | StagedPhase sg <- reqPhase req, Just effect <- stagedEditEffectOf st req sg →
+          | StagedPhase sg <- reqPhase req, Just effect <- stagedEditEffectOf st rid req sg →
               Just $ case effect of
                 EditAdvances → StagedAdvances
                 EditUnchanged → StagedUnchanged
                 EditStale → StagedStale
-                EditSeals → StagedStale
+                EditSeals → StagedAdvances
         _ → Nothing
 
 -- | Whether the edit this request has staged would advance the arena's revision: @Just True@ for a staged removal that changes a cell

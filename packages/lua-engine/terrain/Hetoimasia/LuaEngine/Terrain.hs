@@ -1667,7 +1667,7 @@ submitToService env submission found settling = do
                 Nothing → pure Nothing
                 Just request → fmap (\changes → Just (lease, if changes then 1 else 0)) <$> Terrain.stagedRemovalChanges (service env) request
             -- a narrowing or a replacement hands the next revision when it changes a cell, and when the service finds it will fail
-            -- (@stale_view@, @may_seal@, @identity_conflict@) settles with no revision: there is then nothing to hold back, whatever
+            -- (@stale_view@, @identity_conflict@) settles with no revision: there is then nothing to hold back, whatever
             -- revision the arena has reached
             stagedConditional lease =
               readTVar (pdRequest found) >>= \case

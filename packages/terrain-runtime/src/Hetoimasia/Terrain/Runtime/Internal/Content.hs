@@ -188,7 +188,7 @@ data ReplaceVerdict
     ReplaceStale
   | -- | Every final cell equals the cell now.
     ReplaceUnchanged
-  | -- | It changes a cell and the detour test refuses the solid it adds.
+  | -- | It changes a cell and the detour test does not certify the solid it adds: its closure is built first.
     ReplaceSeals
   | -- | It changes a cell and may proceed.
     ReplaceAdvances

@@ -89,7 +89,7 @@ import Data.List (sortOn)
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import Data.Text (Text)
-import Data.Maybe (isJust)
+import Data.Maybe (isJust, isNothing)
 import qualified Data.Text as Text
 import Data.Word (Word64)
 import Hetoimasia.Terrain.Cell (Column (..))
@@ -141,9 +141,9 @@ import Hetoimasia.Terrain.Runtime.Storage.Internal.Types (IoFailure (..), IoOp (
 import qualified Hetoimasia.Terrain.Runtime.Store.Internal.Admission as A
 import Hetoimasia.Terrain.Runtime.Store.Internal.Admission (Admission)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format (PageNo, StoreIdentity (..))
-import Hetoimasia.Terrain.Runtime.Store.Internal.Model (ActiveView (..), Condition (..), discoveryOwed, GrowthProposal, Store, activeView, storeConfig, TxnId, conditions, maintenanceOwed, oldestPin, pauseFor, storeFromRoots, storeRoots, storeVersion)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Model (ActiveView (..), Condition (..), buildLive, buildReady, discoveryOwed, GrowthProposal, Store, activeView, storeConfig, TxnId, conditions, maintenanceOwed, oldestPin, pauseFor, storeFromRoots, storeRoots, storeVersion)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan (Plan, RamCharge (..))
-import Hetoimasia.Terrain.Runtime.Store.Internal.Protocol (discoveryPlanner, maintenancePlanner, narrowingPlanner, removalPlanner, replacementPlanner)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Protocol (abandonPlanner, buildPlanner, closurePlanner, discoveryPlanner, maintenancePlanner, narrowingPlanner, removalPlanner, replacementPlanner)
 import Hetoimasia.Terrain.Runtime.Store.Internal.State (Roots (..), StoreConfig, emptyRoots, maxReaders, readStepPages, windowPageBytes)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Tree (parsedNodesBytes)
 import Hetoimasia.Terrain.Source (Source)
@@ -864,6 +864,8 @@ data Contender
   | ContendRelease !RequestId !ArenaId
   | ContendDiscovery !ArenaId
   | ContendReclaim !ArenaId
+  | -- | The end of a build whose request no longer wants it.
+    ContendAbandon !ArenaId
   | ContendWriteProbe !RequestId !ArenaId ![PageNo]
   deriving stock (Eq, Show)
 
@@ -872,13 +874,22 @@ data Contender
 internalPlace ∷ Contender → Maybe (ArenaId, Int)
 internalPlace = \case
   ContendReclaim aid → Just (aid, 0)
+  ContendAbandon aid → Just (aid, 0)
   ContendDiscovery aid → Just (aid, 1)
   _ → Nothing
 
--- | The work that may take the slot now, in grant order: the eligible explicit removals (each
+-- | The work that may take the slot now, in grant order: the eligible explicit edits (each
 -- staged as changing content, staged at the arena's current content revision) in admission
 -- order across every arena, and the internal work of every unpaused arena. Reads every
--- explicit removal's 'endpointEligible'. The fairness rule decides between the two lists.
+-- explicit edit's 'endpointEligible'. The fairness rule decides between the two lists.
+--
+-- A SEALING REPLACEMENT is prepared through the store's one build, a grant per step: its next
+-- step while the live build is its own; the end of a live build another request holds; the
+-- first step once the store is ready for a build; and before that, the maintenance that makes
+-- it ready. It never offers a transaction the store would answer with a wait, and a build no
+-- request wants is ended before anything else of its arena takes the slot. Once a discovery
+-- batch has ended a request's build, the arena's discovery waits while that request's next
+-- build is live and its host eligible.
 contenders ∷ St → STM [Contender]
 contenders st = do
   -- per-arena admission order: a removal takes the slot only when no earlier data request of its
@@ -890,10 +901,11 @@ contenders st = do
   -- even when none is ready to take the slot this instant: after every commit the others re-stage
   -- against the new revision, and internal work must not take those gaps beyond its turn
   waiting ← or <$> traverse waitingRemoval (Map.toList (stateRequests st))
+  held ← fmap Set.fromList . fmap concat . traverse heldDiscovery $ Map.toList (stateArenas st)
   -- INTERNAL WORK TAKES ITS TURNS IN ROTATION: over (arena, kind) pairs in a fixed order, starting
   -- after the pair granted last, so reclamation that is always wanted (a stream of removals retires
   -- pages at every commit) cannot keep discovery from its turns, nor one arena's backlog another's
-  let ordered = concatMap internalOf (Map.toList (stateArenas st))
+  let ordered = concatMap (internalOf held) (Map.toList (stateArenas st))
       internal = case stateInternalLast st of
         Nothing → ordered
         Just lastPlace → [c | c ← ordered, internalPlace c > Just lastPlace] <> [c | c ← ordered, internalPlace c <= Just lastPlace]
@@ -903,12 +915,20 @@ contenders st = do
       -- other slot work until its maintenance has published, and that maintenance is offered ahead of
       -- every fairness choice
       prerequisite =
-        [ ContendReclaim aid
+        -- a build nobody wants is ended first: its pages are given back before another closure begins
+        [ ContendAbandon aid
         | (aid, arena) ← Map.toList (stateArenas st)
-        , needsMaintenance aid
+        , buildLive (arenaStore arena)
+        , isNothing (buildOwnerOf st aid arena)
         , not (integrityPaused arena)
         , not (idle (aid, True) arena)
         ]
+          <> [ ContendReclaim aid
+             | (aid, arena) ← Map.toList (stateArenas st)
+             , needsMaintenance aid
+             , not (integrityPaused arena)
+             , not (idle (aid, True) arena)
+             ]
   pure . (prerequisite <>) $ case (explicit, internal) of
     ([], _) | waiting && not turn → []
     ([], _) → internal
@@ -918,13 +938,29 @@ contenders st = do
       | otherwise → [e, i]
   where
     needsMaintenance aid = Set.member aid (stateNeedsMaintenance st)
-    waitingRemoval (_, req) = case (isEdit req, reqPhase req, reqArena req >>= \aid → Map.lookup aid (stateArenas st)) of
-      (True, phase, Just arena)
+    waitingRemoval (rid, req) = case (isEdit req, reqPhase req, reqArena req >>= \aid → (,) aid <$> Map.lookup aid (stateArenas st)) of
+      (True, phase, Just (aid, arena))
         | notDone phase
         , null (conditions (arenaStore arena))
-        , maybe True (not . needsMaintenance) (reqArena req) →
+        , not (needsMaintenance aid)
+        , not (awaitsReader rid req aid arena) →
             endpointEligible (reqEndpoint req)
       _ → pure False
+    -- a sealing replacement behind a reader of the pages a switch replaced: nothing but that reader's release
+    -- moves it, so it holds no other work up meanwhile
+    awaitsReader rid req aid arena = case reqPhase req of
+      StagedPhase sg →
+        stagedEditEffectOf st rid req sg == Just EditSeals
+          && not (buildLive (arenaStore arena))
+          && not (buildReady (arenaStore arena))
+          && idle (aid, True) arena
+      _ → False
+    heldDiscovery (aid, arena) = case (arenaClosure arena, buildOwnerOf st aid arena) of
+      (Just closure, Just (_, req))
+        | closureOvertaken closure → do
+            eligible ← endpointEligible (reqEndpoint req)
+            pure [aid | eligible]
+      _ → pure []
     notDone = \case
       Done → False
       _ → True
@@ -949,17 +985,21 @@ contenders st = do
     eligibleRemoval firstPending (rid, req) = case (reqCmd req, reqPhase req, reqArena req >>= \aid → (,) aid <$> Map.lookup aid (stateArenas st)) of
       (cmd, StagedPhase sg, Just (aid, arena))
         | Just target ← editTarget (arenaPalette arena) cmd
+        , Just effect ← stagedEditEffectOf st rid req sg
         , Map.lookup aid firstPending `elem` [Nothing, Just rid]
         -- only an edit whose effect is to advance the revision contends for the writer: one the commit will settle stale (its precondition
         -- is past) or unchanged never reaches storage, so no storage failure can reach it
-        , stagedEditEffectOf st req sg == Just EditAdvances
+        , effect == EditAdvances || effect == EditSeals
         , stagedRevision sg == arenaRevision arena
         -- nor does one judged at a store version since replaced: it is staged again first
-        , not (storeMoved arena (stagedWork sg))
+        , not (storeMoved rid arena (stagedWork sg))
         , null (conditions (arenaStore arena))
         , not (needsMaintenance aid) → do
             eligible ← endpointEligible (reqEndpoint req)
-            pure [ContendRemoval rid aid target | eligible]
+            let offered
+                  | effect /= EditSeals = [ContendRemoval rid aid target]
+                  | otherwise = sealing rid aid arena target
+            pure (if eligible then offered else [])
       -- growth is admissible while paused: it is how a capacity pause is cleared (it changes no content)
       (CGrow _, StagedPhase sg, Just (aid, arena))
         | StagedGrowth proposal ← stagedWork sg
@@ -980,11 +1020,24 @@ contenders st = do
             eligible ← endpointEligible (reqEndpoint req)
             pure [ContendWriteProbe rid aid pages | eligible]
       _ → pure []
-    internalOf (aid, arena)
+    sealing rid aid arena target
+      | buildLive (arenaStore arena) = case buildOwnerOf st aid arena of
+          Just (owner, _)
+            | owner == rid → [ContendRemoval rid aid TargetBuild]
+            -- another request's build, and this one is first in the arena's order now
+            | otherwise → [ContendAbandon aid | not (idle (aid, True) arena)]
+          -- nobody's: the prerequisite above ends it
+          Nothing → []
+      | buildReady (arenaStore arena) = case target of
+          TargetReplace entries → [ContendRemoval rid aid (TargetClose entries)]
+          _ → []
+      -- what an earlier build left, or boundary changes that wait for maintenance
+      | otherwise = [ContendReclaim aid | not (idle (aid, True) arena)]
+    internalOf held (aid, arena)
       -- an arena whose maintenance is a prerequisite offers it above and nothing else
       | needsMaintenance aid = []
       | not (null (conditions (arenaStore arena))) = [ContendReclaim aid | reclaimWanted aid arena, not (integrityPaused arena)]
-      | otherwise = [ContendReclaim aid | reclaimWanted aid arena] <> [ContendDiscovery aid | discoveryWanted aid arena]
+      | otherwise = [ContendReclaim aid | reclaimWanted aid arena] <> [ContendDiscovery aid | discoveryWanted aid arena, not (Set.member aid held)]
     integrityPaused arena = CondIntegrity `elem` conditions (arenaStore arena)
     store = arenaStore
     reclaimWanted aid arena = maintenanceOwed (store arena) && not (idle (aid, True) arena)
@@ -1024,6 +1077,9 @@ grantSlot svc contender = do
       TargetRemove tile → removalPlanner (arenaEnv arena) (arenaStore arena) tile
       TargetNarrow tile mask → narrowingPlanner (arenaEnv arena) (arenaStore arena) tile mask
       TargetReplace entries → replacementPlanner (arenaEnv arena) (arenaStore arena) entries
+      TargetClose entries → closurePlanner (arenaEnv arena) (arenaStore arena) entries
+      TargetBuild → buildPlanner (arenaEnv arena) (arenaStore arena)
+    ContendAbandon aid → live aid $ \arena → txn aid arena SlotReclaim (abandonPlanner (arenaStore arena))
     ContendDiscovery aid → live aid $ \arena → txn aid arena SlotDiscovery (discoveryPlanner (arenaEnv arena) (arenaStore arena))
     ContendReclaim aid → live aid $ \arena → txn aid arena SlotReclaim (maintenancePlanner (arenaStore arena))
     -- a write probe is a transaction: its worst-case credits are reserved like any other's

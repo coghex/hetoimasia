@@ -1,9 +1,27 @@
--- | Conditional replacements through the production service: one or two observed cells published in one settlement, refused
--- as 'MaySeal' where placing solid could sever a way through, and replayed from their receipts.
+-- | Conditional replacements through the production service: one or two observed cells published in one settlement, whether
+-- or not placing solid could sever a way through, and replayed from their receipts.
 --
 -- Every race is decided by a gate or a grant, never by a delay, and every example asserts outcomes. The one wait that is
 -- not a gate is for discovery to drain before knowledge beyond the changed cells is read.
-module Test.TerrainRuntime.Replacements (spec) where
+module Test.TerrainRuntime.Replacements
+  ( spec
+
+    -- * Shared with the sealing examples
+  , At
+  , Edit
+  , tileOf
+  , op
+  , asking
+  , answer
+  , replaced
+  , cellsNow
+  , slots
+  , revisionOf
+  , openWith
+  , Seen (..)
+  , views
+  , drained
+  ) where
 
 import Control.Concurrent.STM
 import Control.Exception (finally)
@@ -240,23 +258,24 @@ spec = describe "A conditional replacement through the live arena" $ do
       slots svc lease >>= (`shouldBe` Just (1, 0))
       settleChecks svc
 
-  it "refuses the exchange into a sole doorway as one that may seal: nothing changes, the reservation is reusable and nothing is credited" $
+  it "commits the exchange into a sole doorway, which seals the cell below, and then a second sealing pair" $
     withService defaultConfig $ \svc → do
       (_, lease) ← openMain svc "main"
       carveDoorway svc lease
       let kept = asking 2 [(source, soil, soil)]
       replaced svc lease 1 kept >>= (`shouldBe` Right (answer 1 2 False))
-      was ← views svc lease [source, doorway, (16, 0, 38)]
-      held ← slots svc lease
       (outcome, credits) ← carryOut svc lease Map.empty (Intent 2 intoDoorway (1 / 16))
-      outcome `shouldBe` Left (Failed MaySeal)
-      credits `shouldBe` Map.empty
-      views svc lease [source, doorway, (16, 0, 38)] >>= (`shouldBe` was)
-      slots svc lease >>= (`shouldBe` held)
+      outcome `shouldBe` Right (answer 2 3 True)
+      credits `shouldBe` Map.singleton 2 (1 / 16)
+      now ← views svc lease [source, doorway, (16, 0, 38)]
+      seenContent now `shouldBe` (Revision 3, [Air, soil, Air])
+      slots svc lease >>= (`shouldBe` Just (2, 0))
       replaced svc lease 1 kept >>= (`shouldBe` Right (answer 1 2 False))
-      -- the identity is fresh again: asking for the open yard instead is a new request, and commits
-      replaced svc lease 2 (asking 2 intoYard) >>= (`shouldBe` Right (answer 2 3 True))
-      cellsNow svc lease [source, yard, doorway] >>= (`shouldBe` [Air, soil, Air])
+      replaced svc lease 2 (asking 2 intoDoorway) >>= (`shouldBe` Right (answer 2 3 True))
+      -- another pit, and another pair that closes its only way in
+      forM_ [(1, 0, 39), (1, 0, 38)] (void . removeCell' svc lease . tileOf)
+      replaced svc lease 3 (asking 5 [((0, 0, 39), soil, Air), ((1, 0, 39), Air, soil)]) >>= (`shouldBe` Right (answer 3 6 True))
+      cellsNow svc lease [(0, 0, 39), (1, 0, 39), (1, 0, 38)] >>= (`shouldBe` [Air, soil, Air])
       settleChecks svc
 
   it "settles a stale view for a stale destination beside a valid source, for an old revision, and for a request both stale and sealing" $
@@ -275,7 +294,7 @@ spec = describe "A conditional replacement through the live arena" $ do
       revisionOf svc lease >>= (`shouldBe` Revision 2)
       settleChecks svc
 
-  forM_ [("one that would commit", intoYard, StagedAdvances), ("one that may seal", intoDoorway, StagedStale)] $ \(label, edits, staged) →
+  forM_ [("one that would commit", intoYard, StagedAdvances), ("one that would seal", intoDoorway, StagedAdvances)] $ \(label, edits, staged) →
     it ("settles a stale view when another edit overtakes a staged pair, for " <> label) $
       withService defaultConfig $ \svc → do
         (_, lease) ← openMain svc "main"
@@ -551,7 +570,7 @@ spec = describe "A conditional replacement through the live arena" $ do
       replaced svc lease 1 nothing >>= (`shouldBe` Right (answer 1 0 False))
       settleChecks svc
 
-  it "lets a host that refuses any new revision settle a replay, an unchanged pair, a stale one and one that may seal, and withholds a change" $
+  it "lets a host that refuses any new revision settle a replay, an unchanged pair and a stale one, and withholds a change, sealing or not" $
     withService defaultConfig $ \svc → do
       (_, lease) ← openMain svc "main"
       carveDoorway svc lease
@@ -561,7 +580,6 @@ spec = describe "A conditional replacement through the live arena" $ do
             [ (1, committed, StagedReplay, Succeeded (AReplaced (answer 1 2 False)))
             , (2, asking 2 [(source, soil, soil), (yard, Air, Air)], StagedUnchanged, Succeeded (AReplaced (answer 2 2 False)))
             , (3, asking 2 [(source, soil, Air), (yard, soil, soil)], StagedStale, Failed StaleView)
-            , (4, asking 2 intoDoorway, StagedStale, Failed MaySeal)
             ]
       forM_ cases $ \(n, request, effect, expected) → do
         (endpoint, submitted, told, settled) ← refusing svc
@@ -572,15 +590,16 @@ spec = describe "A conditional replacement through the live arena" $ do
         -- a host that asked was told it needs no revision
         forM_ seen $ \(found, changes) → (found, changes) `shouldBe` (effect, Just False)
         retire svc handle
-      (endpoint, submitted, _, settled) ← refusing svc
-      change ← okOf (replaceWith svc endpoint lease (op 5) (asking 2 intoYard))
-      atomically (writeTVar submitted (Just change))
-      -- what the host's refusal does is not recorded (a refused grant keeps nothing of its transaction): ask the service itself
-      waitFor (stagedEditEffect svc change >>= check . (== Just StagedAdvances))
-      atomically (stagedRemovalChanges svc change) >>= (`shouldBe` Just True)
-      readTVarIO settled >>= (`shouldBe` [])
-      cancel svc change >>= (`shouldBe` CancelWon)
-      cellsNow svc lease [source, yard] >>= (`shouldBe` [soil, Air])
+      forM_ [(5, intoYard), (6, intoDoorway)] $ \(n, edits) → do
+        (endpoint, submitted, _, settled) ← refusing svc
+        change ← okOf (replaceWith svc endpoint lease (op n) (asking 2 edits))
+        atomically (writeTVar submitted (Just change))
+        -- what the host's refusal does is not recorded (a refused grant keeps nothing of its transaction): ask the service itself
+        waitFor (stagedEditEffect svc change >>= check . (== Just StagedAdvances))
+        atomically (stagedRemovalChanges svc change) >>= (`shouldBe` Just True)
+        readTVarIO settled >>= (`shouldBe` [])
+        cancel svc change >>= (`shouldBe` CancelWon)
+      cellsNow svc lease [source, yard, doorway] >>= (`shouldBe` [soil, Air, Air])
       settleChecks svc
 
   it "keeps the receipt and both versions through held reads, eviction and reload" $

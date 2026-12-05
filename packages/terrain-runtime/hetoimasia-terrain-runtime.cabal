@@ -239,6 +239,7 @@ test-suite terrain-runtime-tests
         Test.TerrainRuntime.Races
         Test.TerrainRuntime.Regional
         Test.TerrainRuntime.Revalidation
+        Test.TerrainRuntime.Sealing
         Test.TerrainRuntime.Usage
         Test.TerrainRuntime.Spec
         Test.TerrainRuntime.Store.AdmissionSpec

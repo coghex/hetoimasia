@@ -121,6 +121,7 @@ module Hetoimasia.Terrain.Runtime.Internal.Types
 
     -- * State
   , Arena (..)
+  , Closure (..)
   , arenaAuthority
   , arenaRevision
   , FaultRecord (..)
@@ -432,8 +433,8 @@ data Failure
   | -- | What the edit would leave pending does not fit what is left of a discovery limit, named by its resource. Nothing was
     -- changed or kept, and the same edit can be asked again.
     AtCapacity !D.Capacity
-  | -- | The replacement adds solid and the local detour test cannot show that the space around it stays connected: neither
-    -- cell was changed and nothing was kept. It says nothing about staleness or storage.
+  | -- | No longer produced: a replacement the local detour test cannot certify is prepared through the store's build and
+    -- commits. The value stays in the vocabulary.
     MaySeal
   | -- | The request was overtaken by a committed edit and can no longer be admitted
     -- (its demand left the configured extent, or the retained edits are full).
@@ -617,6 +618,8 @@ data Point
     PointPrepared !RequestId
   | -- | A commit won and published.
     PointCommitted !RequestId !Revision
+  | -- | A private step of a request's closure published: records of its build, which no reader sees.
+    PointCheckpointed !RequestId !ArenaId
   | -- | A load job is about to run.
     PointJob !ArenaId !RegionCoord
   | -- | A victim's detail is about to be discarded.
@@ -1114,6 +1117,16 @@ data Arena = Arena
   , -- | The arena's receipt table: a fixed number of slots, charged up front, written by the transactions that admit, settle,
     -- end and acknowledge requests; it lives and ends with the arena.
     arenaReceipts ∷ !ReceiptTable
+  , -- | Whose closure the store's build is, from the publication of its first step until an edit commits. It says nothing
+    -- of whether the build is still live: the store does ('buildLive').
+    arenaClosure ∷ !(Maybe Closure)
+  }
+
+-- | The request a closure is built for, and whether a discovery batch has ended one of its builds: then the arena's
+-- discovery waits while the request's next build is live and its host eligible.
+data Closure = Closure
+  { closureOwner ∷ !RequestId
+  , closureOvertaken ∷ !Bool
   }
 
 -- | The committed authority of an arena: its incarnation and its content, knowledge and

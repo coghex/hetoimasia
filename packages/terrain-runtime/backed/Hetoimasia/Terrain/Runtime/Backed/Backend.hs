@@ -234,8 +234,9 @@ classifyPlanRefusal = \case
     LooseExceeded n limit → defect ("the loose list result reached the owner: " <> show (n, limit))
     UpkeepExceeded n limit → defect ("the boundary change result reached the owner: " <> show (n, limit))
     MaintenanceDue → defect "the maintenance result reached the owner"
-    -- one closure is prepared at a time: the next waits for it, as a transaction waits for the one before
-    BuildActive → HandleSerialize
+    -- one closure is prepared at a time: the next is planned again once the owner has ended the one before, and a wait
+    -- never settles a request or ends the owner
+    BuildActive → HandleReplan
   Integrity why → HandlePause CondIntegrity (FaultIntegrity (FromStore why))
 
 -- | The decision for a refused admission of a planned transaction.

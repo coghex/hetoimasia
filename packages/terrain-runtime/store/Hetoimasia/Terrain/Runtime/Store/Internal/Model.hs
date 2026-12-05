@@ -89,6 +89,8 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Model
   , candidateOpenReads
   , closureStepUnits
   , planAbandon
+  , buildLive
+  , buildReady
   , planReplacementWith
   , planDiscovery
   , planDiscoveryWith
@@ -448,6 +450,17 @@ planEditWith bounds s win = planDeltaPinned bounds (sCfg s) (sIdent s) (sRoots s
 -- transaction before it, so an edit commits in one transaction and is never refused for them.
 upkeepOwed ∷ Store → Bool
 upkeepOwed s = or [True | FoldChanges _ ← duties s]
+
+-- | Whether a build is live: a closure is prepared and no publication has ended it.
+buildLive ∷ Store → Bool
+buildLive s = case rPrivate (sRoots s) of
+  Building {} → True
+  _ → False
+
+-- | Whether 'planClosure' would begin a build now: no build is live, nothing of an earlier one is left and no held boundary
+-- change waits for maintenance. Otherwise a request that may seal waits.
+buildReady ∷ Store → Bool
+buildReady s = rPrivate (sRoots s) == NoBuild && not (upkeepOwed s)
 
 -- | Whether maintenance has work.
 maintenanceOwed ∷ Store → Bool

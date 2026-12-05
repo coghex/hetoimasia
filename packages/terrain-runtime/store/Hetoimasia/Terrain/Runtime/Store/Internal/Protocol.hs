@@ -44,6 +44,9 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Protocol
   , removalPlanner
   , narrowingPlanner
   , replacementPlanner
+  , closurePlanner
+  , buildPlanner
+  , abandonPlanner
   , discoveryPlanner
   , maintenancePlanner
   , writeProbePlanner
@@ -77,7 +80,7 @@ import Hetoimasia.Terrain.Shape (CornerMask)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Admission (Failure, classifyPlan)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format (PageError, PageNo, maxLevel, maxTxnPages)
 import Hetoimasia.Terrain.Changes (CellReplacement)
-import Hetoimasia.Terrain.Runtime.Store.Internal.Model (Placed (..), Store, planDiscovery, planMaintenance, planNarrowing, planRemoval, planReplacement, planWriteProbeFor, storeConfig, storeWindow)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Model (BuildStep (..), Placed (..), Store, planAbandon, planBuildStep, planClosure, planDiscovery, planMaintenance, planNarrowing, planRemoval, planReplacement, planWriteProbeFor, storeConfig, storeWindow)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan (CapacityWhy (..), Plan, PlanRefusal (..), Planned (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.State (cfgTotalPages, maxEditReads, maxEditWrites, maxMemoBytes, maxReaders, maxReclaimPages, worstReplacedPerWrite)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Tree (Facts, Window, memoBaseBytes, reduceWork, windowCheckpoint, windowInsert, windowPageNumbers, windowProbe, windowReadFactCount, windowSize, windowWork)
@@ -104,6 +107,29 @@ replacementPlanner env store entries window = case planReplacement env store win
   PlacedMaySeal → NoWork
   PlacedStale → NoWork
   PlacedInvalid → NoWork
+
+-- | The first step of a replacement the detour test does not certify: it begins the build of its closure. Planned only
+-- while the store is ready for a build ('Hetoimasia.Terrain.Runtime.Store.Internal.Model.buildReady'); a request the
+-- committed records certify after all is planned as 'replacementPlanner' plans it.
+closurePlanner ∷ Env → Store → [CellReplacement] → Planner
+closurePlanner env store entries window = case planClosure env store window entries of
+  PlacedBy planned → planned
+  PlacedMaySeal → NoWork
+  PlacedStale → NoWork
+  PlacedInvalid → NoWork
+
+-- | The next step of the live build: private records, or the switch. A build that ended is 'NoWork', and the caller
+-- compares its request again. A backing that cannot hold the build is its capacity refusal: nothing is planned, and the
+-- caller ends the build ('abandonPlanner') once the request has settled.
+buildPlanner ∷ Env → Store → Planner
+buildPlanner env store window = case planBuildStep env store window of
+  BuildBy planned → planned
+  BuildEnded → NoWork
+  BuildExhausted why _ → Refused (Capacity why)
+
+-- | The end of the live build without its candidate.
+abandonPlanner ∷ Store → Planner
+abandonPlanner store window = planAbandon store window
 
 -- | One discovery batch.
 discoveryPlanner ∷ Env → Store → Planner

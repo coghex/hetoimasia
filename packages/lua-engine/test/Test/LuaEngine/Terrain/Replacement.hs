@@ -274,18 +274,19 @@ doorwayReadings when' =
 
 doorwaySteps ∷ [Step]
 doorwaySteps =
-  -- a receipt retained before the refusal: it asks for what the cell holds, so it advances nothing
+  -- a receipt retained before the sealing pair: it asks for what the cell holds, so it advances nothing
   [replacing "kept" "asking(4, 0, {entry(14, 0, SOIL, SOIL)})"]
     <> doorwayReadings "before"
     <> [hold "observed"]
     <> [replacing "sealing" "asking(5, 0, {entry(15, 0, SOIL, AIR), entry(16, 0, AIR, SOIL)})"]
     <> doorwayReadings "after"
-    <> [ replacing "kept replayed" "asking(4, 0, {entry(14, 0, SOIL, SOIL)})"
+    <> [ hold "sealed"
+       , -- a later edit the local test certifies, then the sealing pair asked again with its entries reversed
+         replacing "later" "asking(6, 1, {entry(13, 0, SOIL, {material = 'soil', corner_mask = 14})})"
+       , replacing "sealing replayed" "asking(5, 0, {entry(16, 0, AIR, SOIL), entry(15, 0, SOIL, AIR)})"
        , now "credited" "TOTAL"
-       , now "ack refused" "api.terrain.acknowledge(A, 5)"
-       , hold "native refused"
-       , -- the refusal kept nothing: its identity is free for what the game asks next
-         replacing "source only" "asking(5, 0, {entry(15, 0, SOIL, AIR)})"
+       , hold "replayed"
+       , now "ack after native" "api.terrain.acknowledge(A, 5)"
        ]
 
 -- | What the native client observes of the doorway's two readings and the arena's two revisions, in the words the script prints.
@@ -523,28 +524,29 @@ spec = describe "Terrain replacement" $ do
         nativeCell service lease 16 1 `shouldReturn` "soil:0"
         nativeCell service lease 13 0 `shouldReturn` "soil:c14"
 
-  it "refuses the exchange into a sole doorway as may_seal, as the native client is refused it, leaving both cells, what is known of them and the receipts" $
+  it "commits the exchange into a sole doorway as the native client reads it, and replays and acknowledges its one receipt through both clients after a later edit" $
     withRig $ \rig → do
       let service = rgService rig
-      withShared rig doorwaySpec doorwaySteps ["observed", "native refused"] $ \lease world → do
+      withShared rig doorwaySpec doorwaySteps ["observed", "sealed", "replayed"] $ \lease world → do
         entered rig world "observed"
         seen ← observeDoorway service lease
         signalRig rig "observed"
-        entered rig world "native refused"
-        observeDoorway service lease `shouldReturn` seen
-        nativeReplace service lease 6 (requestAt 0 [(15, 0, soil, Air), (16, 0, Air, soil)]) `shouldReturn` Left "Failed MaySeal"
-        observeDoorway service lease `shouldReturn` seen
-        slots service lease `shouldReturn` Just (1, 0)
-        signalRig rig "native refused"
+        entered rig world "sealed"
+        sealed ← observeDoorway service lease
+        signalRig rig "sealed"
+        entered rig world "replayed"
+        nativeReplace service lease 5 (requestAt 0 [(15, 0, soil, Air), (16, 0, Air, soil)]) `shouldReturn` Right (5, ArenaId 0, Revision 1, True)
+        nativeAcknowledge service lease 5 `shouldReturn` Acknowledged
+        signalRig rig "replayed"
         printed ← finished world
-        printed `shouldContain` ["sealing\tfailure\tmay_seal"]
+        printed `shouldContain` ["sealing\tsuccess\t5 0 1 true"]
+        printed `shouldContain` ["sealing replayed\tsuccess\t5 0 1 true", "credited\t30"]
+        printed `shouldContain` ["ack after native\tnot_retained"]
         -- the script read both cells, what is known of them and the revisions before and after, and read what the native client reads
-        forM_ ["before", "after"] $ \at →
-          forM_ seen $ \(what, found) → printed `shouldContain` [at <> " " <> what <> "\tsuccess\t" <> found]
-        -- the refused pair earned nothing: the ledger holds the receipt kept before it, once
-        forM_ ["kept replayed\tsuccess\t4 0 0 false", "credited\t10", "ack refused\tnot_retained", "source only\tsuccess\t5 0 1 true"] $ \line →
-          printed `shouldContain` [line]
-        nativeCell service lease 16 0 `shouldReturn` "air"
+        forM_ [("before", seen), ("after", sealed)] $ \(at, observed) →
+          forM_ observed $ \(what, found) → printed `shouldContain` [at <> " " <> what <> "\tsuccess\t" <> found]
+        nativeCell service lease 15 0 `shouldReturn` "air"
+        nativeCell service lease 16 0 `shouldReturn` "soil:0"
         slots service lease `shouldReturn` Just (2, 0)
 
   it "settles stale_view for a stale cell, revision, incarnation or pick with neither cell changed, keeps air, side 0 and corner 15 apart, and keeps identities exact" $
