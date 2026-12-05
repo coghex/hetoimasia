@@ -43,6 +43,26 @@ Where the time went, base to routine, by module at one job: `Rebalance` 389 to
 to 8 s. The memory rows (`Storage/Memory.hs`, 28 s) are unreduced: they measure
 the whole process and run alone on one capability.
 
+## A partial recovery of the budget
+
+Issue #802, PR #805, code head `1c51df91`; same machine and first command above.
+The suite had grown to 2,111 examples and was far over budget. The owner's
+decision on that issue lets this step land short of the figures; they do not
+move, and a follow-up carries the rest. No representative's parameters changed.
+
+| Run | Head | Result | Budget |
+| --- | --- | --- | --- |
+| CI "Finished in", master's suite ([run](https://github.com/coghex/hetoimasia/actions/runs/47480064423)) | `884b3305` | 812.8 s | 360 s |
+| CI "Finished in" ([run](https://github.com/coghex/hetoimasia/actions/runs/47524150401)) | `1c51df91` | 365.8 s, 0 failures | 360 s: 5.8 s over |
+| Whole process, local, master | `884b3305` | 798.5 s (load 14 to 20) | 240 s |
+| Whole process, local | `3f682f0f` | 287.5 s (Hspec 284.4 s; load 10 to 18) | 240 s: 47.5 s over |
+| No example selected | `3f682f0f` | 2.6 s | 10 s |
+
+The local figures were not re-measured at `1c51df91`. `3f682f0f` also had
+`-A64m` and ran the storage backend's live-heap rows first; both disturbed
+live-heap readings and were removed, so the local time at `1c51df91` is expected
+to be higher.
+
 ## Representatives: routine and full parameters
 
 Every reduced family keeps every assertion of the original. A class stated

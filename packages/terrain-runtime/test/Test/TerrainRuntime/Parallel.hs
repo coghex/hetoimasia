@@ -17,15 +17,23 @@ module Test.TerrainRuntime.Parallel
   ) where
 
 import Control.Monad (forM_)
+import qualified Test.TerrainRuntime.Store.AdmissionSpec as StoreAdmission
+import qualified Test.TerrainRuntime.Store.Allowance as StoreAllowance
+import qualified Test.TerrainRuntime.Store.Bounds as StoreBounds
+import qualified Test.TerrainRuntime.Store.Closure as StoreClosure
 import qualified Test.TerrainRuntime.Store.Cycles as StoreCycles
 import qualified Test.TerrainRuntime.Store.Evidence as StoreEvidence
+import qualified Test.TerrainRuntime.Store.Faults as StoreFaults
 import qualified Test.TerrainRuntime.Store.Fuzz as StoreFuzz
 import qualified Test.TerrainRuntime.Store.FuzzTrees as StoreFuzzTrees
 import qualified Test.TerrainRuntime.Store.History as StoreHistory
 import qualified Test.TerrainRuntime.Store.Large as StoreLarge
+import qualified Test.TerrainRuntime.Store.Ownership as StoreOwnership
 import qualified Test.TerrainRuntime.Store.Protocol as StoreProtocol
+import qualified Test.TerrainRuntime.Store.Readers as StoreReaders
 import qualified Test.TerrainRuntime.Store.Rebalance as StoreRebalance
 import qualified Test.TerrainRuntime.Store.Scattered as StoreScattered
+import qualified Test.TerrainRuntime.Store.Tagged as StoreTagged
 import qualified Test.TerrainRuntime.Store.Trees as StoreTrees
 import Test.Hspec (Spec, around_, parallel)
 import Test.TerrainRuntime.Isolation (tracked)
@@ -48,7 +56,15 @@ families =
   , Family "Store.Evidence (pure part)" "pure histories, bounds, faults and cycles that print whole EVIDENCE lines; its allocation observation (measuredSpec) is sequential" StoreEvidence.pureSpec
   , Family "Store.Fuzz" "pure reads of re-sealed pages of a Fixture store; no file, thread, clock or statistic" StoreFuzz.spec
   , Family "Store.FuzzTrees" "pure reads of re-sealed pages of a Fixture store in five trees; no file, thread, clock or statistic" StoreFuzzTrees.spec
+  , Family "Store.Bounds (pure part)" "a pure search over a Fixture store; no file, thread, clock or statistic; its measurements (spec) are sequential" StoreBounds.pureSpec
   , Family "Store.Cycles" "pure seeded update, abort, publish, read and reclaim cycles; no file, thread, clock or statistic" StoreCycles.spec
+  , Family "Store.Tagged" "pure plans of tagged replacements over in-memory stores; one thread, no file, clock or statistic" StoreTagged.spec
+  , Family "Store.Closure" "pure closure builds over in-memory stores; one thread, no file, clock or statistic; its only mutable state is one example's own record of the lookups its provider answered" StoreClosure.spec
+  , Family "Store.Faults" "pure staged, aborted and cancelled transactions over in-memory stores; no file, thread, clock or statistic" StoreFaults.spec
+  , Family "Store.Readers" "pure pins, retirement and reclamation over in-memory stores; no file, thread, clock or statistic" StoreReaders.spec
+  , Family "Store.Ownership" "pure reads of forged records over in-memory stores; no file, thread, clock or statistic" StoreOwnership.spec
+  , Family "Store.Allowance" "the pure allowance and growth arithmetic over in-memory stores; no file, thread, clock or statistic" StoreAllowance.spec
+  , Family "Store.Admission" "the pure edit-bank admission ledger; no file, thread, clock or statistic" StoreAdmission.spec
   ]
 
 -- | The group: every family's examples, each on its own capability up to the runner's job count, counted by the isolation guard.

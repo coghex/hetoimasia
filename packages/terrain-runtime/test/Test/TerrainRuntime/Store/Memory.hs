@@ -239,16 +239,20 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
         , inner ← [False, True]
         , not inner || (tree /= TreePending && (tree /= TreeLinks || nm == "links, source keys, children"))
         ]
-      densePage tree inner supply pno =
+      -- a dense page of a shape at any page number. 'denseBodyOf' searches for the body by encoding, and the body does not
+      -- depend on the page number, so it is bound before the number: apply the first three arguments once per shape
+      densePage tree inner supply =
         let level = if inner then 1 else 0
-         in either (error . show) id (encodePage ident0 (Page tree level (PageNo pno) (denseBodyOf tree inner (take 400 supply))))
+            body = denseBodyOf tree inner (take 400 supply)
+         in \pno → either (error . show) id (encodePage ident0 (Page tree level (PageNo pno) body))
       entriesOf bs = either (error . show) (\pg → case pgBody pg of Leaf es → length es; Inner es → length es; List _ ps → length ps) (decodePage ident0 total (PageNo 1) bs)
       nFacts = maxReadFactBytes `div` recordFactBytes
   rows ← runIO $ do
     -- WINDOW PAGE: a validated 4,096-byte buffer; what the page says does not change what a window keeps
     mPage ← lazily "Memory.mPage" $ sequence
       [ do
-          let pages = [(fromIntegral i, densePage tree inner sup (fromIntegral i)) | i ← ints 2000]
+          let page = densePage tree inner sup
+              pages = [(fromIntegral i, page (fromIntegral i)) | i ← ints 2000]
           v ← retainedPer 2000 pages (BS.length . snd) (\ps → pure (foldl' (\w (p, bs) → either (error . show) id (windowInsert total (PageNo p) bs w)) (emptyWindow ident0 0) ps)) (\w → evaluate (windowSize w + windowPayloadBytes w))
           pure (Variant (nm <> (if inner then ", internal" else ", leaf")) v Nothing)
       | (tree, nm, sup, inner) ← pageShapes
@@ -409,8 +413,8 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
           v ← retainedPer 3000 (ints 3000) id (\is → pure [(PageNo (fromIntegral i), mk i) | i ← is]) (\ps → evaluate (sum [BS.length b | (_, b) ← ps]))
           pure (Variant nm v Nothing)
       | (nm, mk) ←
-          [ ("tree page, leaf (runs, densest)", \i → either (error . show) id (encodePage ident0 (Page TreeRuns 0 (PageNo (fromIntegral i)) (denseBodyOf TreeRuns False (take 400 runsSupply)))))
-          , ("tree page, internal (free, densest)", \i → either (error . show) id (encodePage ident0 (Page TreeFree 1 (PageNo (fromIntegral i)) (denseBodyOf TreeFree True (take 400 freeSupply)))))
+          [ ("tree page, leaf (runs, densest)", let page = densePage TreeRuns False runsSupply in page . fromIntegral)
+          , ("tree page, internal (free, densest)", let page = densePage TreeFree True freeSupply in page . fromIntegral)
           , ("retirement list page at its cap", \i → either (error . show) id (encodePage ident0 (Page TreeRetire 0 (PageNo (fromIntegral i)) (List (fromIntegral i) [PageNo (fromIntegral (i * 600 + j)) | j ← [1 .. maxListPages]]))))
           ]
       ]
