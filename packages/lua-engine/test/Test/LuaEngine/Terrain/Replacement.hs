@@ -12,6 +12,7 @@ import Control.Concurrent.STM (atomically, newTVarIO, readTVar, retry, writeTVar
 import Control.Exception (ExceptionWithContext (ExceptionWithContext), SomeException, finally)
 import Control.Monad (forM, forM_, void)
 import qualified Data.ByteString.Char8 as BC
+import Data.List (nub)
 import Data.Text (Text)
 import qualified Data.Text as Text
 import Hetoimasia.Content.Identity (rootKey)
@@ -277,13 +278,15 @@ doorwaySteps =
   -- a receipt retained before the sealing pair: it asks for what the cell holds, so it advances nothing
   [replacing "kept" "asking(4, 0, {entry(14, 0, SOIL, SOIL)})"]
     <> doorwayReadings "before"
-    <> [hold "observed"]
-    <> [replacing "sealing" "asking(5, 0, {entry(15, 0, SOIL, AIR), entry(16, 0, AIR, SOIL)})"]
+    <> [ hold "observed"
+       , -- the reply of the sealing pair is lost: the script discards it once it has settled, and credits nothing
+         Step "sent" "V.sent = api.terrain.replace(A, asking(5, 0, {entry(15, 0, SOIL, AIR), entry(16, 0, AIR, SOIL)})) TEST_AWAIT_SETTLED() return nil" "return ''"
+       , now "discarded" "api.request.cancel(V.sent)"
+       ]
     <> doorwayReadings "after"
     <> [ hold "sealed"
-       , -- a later edit the local test certifies, then the sealing pair asked again with its entries reversed
+       , -- a later edit the local test certifies
          replacing "later" "asking(6, 1, {entry(13, 0, SOIL, {material = 'soil', corner_mask = 14})})"
-       , replacing "sealing replayed" "asking(5, 0, {entry(16, 0, AIR, SOIL), entry(15, 0, SOIL, AIR)})"
        , now "credited" "TOTAL"
        , hold "replayed"
        , now "ack after native" "api.terrain.acknowledge(A, 5)"
@@ -524,7 +527,7 @@ spec = describe "Terrain replacement" $ do
         nativeCell service lease 16 1 `shouldReturn` "soil:0"
         nativeCell service lease 13 0 `shouldReturn` "soil:c14"
 
-  it "commits the exchange into a sole doorway as the native client reads it, and replays and acknowledges its one receipt through both clients after a later edit" $
+  it "commits the exchange into a sole doorway as the native client reads it, and recovers its lost reply natively after a later edit, crediting it once" $
     withRig $ \rig → do
       let service = rgService rig
       withShared rig doorwaySpec doorwaySteps ["observed", "sealed", "replayed"] $ \lease world → do
@@ -535,12 +538,17 @@ spec = describe "Terrain replacement" $ do
         sealed ← observeDoorway service lease
         signalRig rig "sealed"
         entered rig world "replayed"
-        nativeReplace service lease 5 (requestAt 0 [(15, 0, soil, Air), (16, 0, Air, soil)]) `shouldReturn` Right (5, ArenaId 0, Revision 1, True)
+        -- the native client asks the lost pair again, its entries reversed, and credits what its receipt says, once
+        let recover = nativeReplace service lease 5 (requestAt 0 [(16, 0, Air, soil), (15, 0, soil, Air)])
+        receipts ← sequence [recover, recover]
+        nub receipts `shouldBe` [Right (5, ArenaId 0, Revision 1, True)]
         nativeAcknowledge service lease 5 `shouldReturn` Acknowledged
+        nativeAcknowledge service lease 5 `shouldReturn` NotRetained
         signalRig rig "replayed"
         printed ← finished world
-        printed `shouldContain` ["sealing\tsuccess\t5 0 1 true"]
-        printed `shouldContain` ["sealing replayed\tsuccess\t5 0 1 true", "credited\t30"]
+        printed `shouldContain` ["discarded\talready_settled"]
+        -- the script recorded the two edits whose replies it read, and not the one it lost
+        printed `shouldContain` ["later\tsuccess\t6 0 2 true", "credited\t20"]
         printed `shouldContain` ["ack after native\tnot_retained"]
         -- the script read both cells, what is known of them and the revisions before and after, and read what the native client reads
         forM_ [("before", seen), ("after", sealed)] $ \(at, observed) →

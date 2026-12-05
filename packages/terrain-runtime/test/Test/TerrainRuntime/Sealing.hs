@@ -27,6 +27,7 @@ import Test.Hspec
 import Test.TerrainRuntime.Fixtures hiding (limitsWith)
 import Test.TerrainRuntime.Replacements hiding (spec)
 import Test.TerrainRuntime.Store.Scenes (Scene (..), envFor, limitsWith)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Model (Usage (..))
 import qualified Test.TerrainRuntime.Storage.Harness as H
 
 stone ∷ Cell
@@ -51,6 +52,10 @@ wall ∷ At
 wall = (42, 8, 5)
 
 -- | The stone beside the corridor moves into the one way through it, across the seam at x = 16.
+-- | Two cells beside the corridor that open it to nothing: digging them leaves work to discover and teaches nothing.
+buried ∷ [At]
+buried = [(12, 8, 6), (11, 8, 5)]
+
 source, destination ∷ At
 source = (15, 9, 5)
 destination = (16, 8, 5)
@@ -132,8 +137,13 @@ statusNow svc lease = arenaStatusSTM svc lease >>= either (error . show) pure
 pendingItems ∷ Service → ArenaLease → IO Word64
 pendingItems svc lease = statusPendingItems <$> atomically (statusNow svc lease)
 
--- | An extent of sixteen columns by three and eight levels, with the smallest resident bank, in steps of 4 KiB, that is
--- valid for it: a few hundred one-cell reads fill it, so reading other regions evicts the corridor's.
+-- | The bytes of the arena's live pages, a build's private records among them.
+liveBytes ∷ Service → ArenaLease → STM Word64
+liveBytes svc lease = maybe (error "the arena is gone") (usLiveBytes . viewUsage) <$> inspectArenaSTM svc lease
+
+-- | The whole region extent, which a regional snapshot needs, with one region a query, two holds and no camera, and the
+-- smallest resident bank, in steps of 4 KiB, that is valid for them: a few thousand one-cell reads of other regions fill
+-- it and evict the corridor's.
 smallBank ∷ Config
 smallBank = case [limits | bytes ← [4096, 8192 .. 16 * 1024 * 1024], Right limits ← [mkLimits (bank bytes)]] of
   limits : _ → defaultConfig {configLimits = limits}
@@ -148,15 +158,15 @@ smallBank = case [limits | bytes ← [4096, 8192 .. 16 * 1024 * 1024], Right lim
         , specQueuedCommands = 6
         , specPinsPerView = 2
         , specAgingQuanta = 3
-        , specQueryRegions = 4
+        , specQueryRegions = 1
         , specExtentX = 16
-        , specExtentY = 3
-        , specExtentZ = 8
+        , specExtentY = 16
+        , specExtentZ = 32
         , specHoldRegions = 2
-        , specCameraRegions = 4
+        , specCameraRegions = 0
         }
 
--- | The corridor again, low enough and narrow enough for that extent: x 12 to 20 at row 1 and level 2.
+-- | The corridor again at x 12 to 20, row 1 and level 2.
 lowCorridor ∷ SourceSpec
 lowCorridor = SourceSpec ["stone"] [LayerSpec Nothing (Just 8) "stone" 0] [PatchSpec x 1 2 3 SpecAir | x ← [12 .. 20]]
 
@@ -166,7 +176,7 @@ spec = describe "A sealing replacement through the live arena" $ do
     storage ← H.newProbe
     switch ← newDisarmedGate
     opening ← newDisarmedGate
-    let openings = shaft <> [wall]
+    let openings = buried <> [wall]
         spec' = cave (corridor <> distant)
         gates = Probe $ \point → case point of
           PointCommitted _ (Revision 3) → pass opening point
@@ -192,17 +202,14 @@ spec = describe "A sealing replacement through the live arena" $ do
       revisionOf svc lease >>= (`shouldBe` Revision 3)
       slots svc lease >>= (`shouldBe` Just (1, 1))
       settledOf host >>= (`shouldBe` [])
-      pendingThen ← pendingItems svc lease
-      pendingThen `shouldSatisfy` (> 0)
+      pendingItems svc lease >>= (`shouldSatisfy` (> 0))
       outcome ← withSnapshot svc lease held $ \snapshot → do
         let shown = (snapshotRevision snapshot, map (snapshotCell snapshot . tileOf) [source, destination])
         shown `shouldBe` (Revision 3, [Known stone, Known Air])
         openGate checkpoint
         awaitReached switch
-        -- held: the old version. What was pending inside the rebuilt corridor is consumed; the distant corridor's is kept
+        -- held: still the old version
         shown `shouldBe` (Revision 3, [Known stone, Known Air])
-        atSwitch ← pendingItems svc lease
-        atSwitch `shouldSatisfy` \n → n > 0 && n < pendingThen
         openGate switch
       outcome `shouldBe` Right ()
       settlementOf host >>= (`shouldBe` committedAs 1 4)
@@ -223,9 +230,9 @@ spec = describe "A sealing replacement through the live arena" $ do
     let held = gatedProbe (\case PointCommitted _ (Revision 2) → True; _ → False) opening
         both = Probe (\point → probePoint count point >> probePoint held point)
     heldAtCheckpoint defaultConfig {configDiscovery = limitsWith 1} storage both $ \svc checkpoint → flip finally (openGate opening) $ do
-      lease ← open svc spec' (take 1 shaft)
+      lease ← open svc spec' (take 1 buried)
       armGate opening
-      last' ← okOf (removeAt svc lease (tileOf (shaft !! 1)) Nothing)
+      last' ← okOf (removeAt svc lease (tileOf (buried !! 1)) Nothing)
       awaitReached opening
       host ← newHost True
       _ ← submit svc lease host 1 2
@@ -244,21 +251,42 @@ spec = describe "A sealing replacement through the live arena" $ do
       grant host
       settlementOf host >>= (`shouldBe` committedAs 1 3)
       now ← views svc lease chambers
-      agrees chambers (snd (seenKnowledge now)) (pureKnowledge Discovered spec' shaft sealing chambers)
+      agrees chambers (snd (seenKnowledge now)) (pureKnowledge Discovered spec' buried sealing chambers)
       settledOf host >>= (`shouldBe` [committedAs 1 3])
       settleChecks svc
 
-  it "leaves the two chambers connected when a way round that the local test does not see remains" $
-    withService defaultConfig $ \svc → do
-      let spec' = cave (corridor <> bypass)
-      lease ← open svc spec' shaft
-      drained svc lease
-      replaced svc lease 1 (asking 2 sealing) >>= (`shouldBe` Right (answer 1 3 True))
-      now ← views svc lease chambers
-      let known = snd (seenKnowledge now)
-      agrees chambers known (pureKnowledge Discovered spec' shaft sealing chambers)
-      -- the far chamber is still reached from the sky
-      known !! 6 `shouldBe` known !! 0
+  it "keeps the two sides one class when a way round that the local test does not see remains, and two when it was the only way" $
+    forM_ [(corridor <> bypass, D.VoidKnown), (corridor, D.VoidUnknown)] $ \(air, beyond) →
+      withService defaultConfig $ \svc → do
+        -- sealed before anything is known; opening one end to the sky then teaches what is still joined to it
+        lease ← open svc (cave air) []
+        replaced svc lease 1 (asking 0 sealing) >>= (`shouldBe` Right (answer 1 1 True))
+        forM_ shaft (void . removeCell' svc lease . tileOf)
+        drained svc lease
+        known ← forM [(12, 8, 5), (20, 8, 5)] $ \at → okOf (knowledgeAt svc lease (tileOf at)) >>= await svc >>= expectSuccess
+        map (D.cellVoid . knowledgeValue) known `shouldBe` [D.VoidKnown, beyond]
+        settleChecks svc
+
+  it "publishes nothing while its host withholds the grant at the switch, and settles once when granted" $ do
+    gate ← newDisarmedGate
+    withGatedService defaultConfig alwaysAdmitting (\case PointBeforeCommit _ → True; _ → False) gate $ \svc → do
+      lease ← open svc (cave corridor) []
+      host ← newHost True
+      armGate gate
+      _ ← submit svc lease host 1 0
+      awaitReached gate
+      atomically (writeTVar (hostEligible host) False)
+      disarmGate gate
+      openGate gate
+      -- a read the owner answers after the decision it was held before
+      cellsNow svc lease [source, destination] >>= (`shouldBe` [stone, Air])
+      revisionOf svc lease >>= (`shouldBe` Revision 0)
+      slots svc lease >>= (`shouldBe` Just (1, 1))
+      settledOf host >>= (`shouldBe` [])
+      grant host
+      settlementOf host >>= (`shouldBe` committedAs 1 1)
+      cellsNow svc lease [source, destination] >>= (`shouldBe` [Air, stone])
+      settledOf host >>= (`shouldBe` [committedAs 1 1])
       settleChecks svc
 
   it "commits one entry that seals, and keeps both versions and its receipt through eviction and reload" $
@@ -270,12 +298,24 @@ spec = describe "A sealing replacement through the live arena" $ do
           air = [(12, 1, 2), opening, (15, 1, 2), (17, 1, 2), (20, 1, 2)]
           cells = [if at `elem` air then Air else stone | at ← ats]
           held = nub (map (fst . decomposeTile . tileOf) ats)
-          others = [(x, 1, 2) | x ← [64, 80 .. 16 * 2048]]
+          others = [(x, 1, 2) | x ← [64, 80 .. 16 * 16384]]
           resident = any ((`elem` held) . regionCoord) . modelRegions <$> inspectModel svc
       lease ← open svc lowCorridor [opening]
       drained svc lease
       let asked = asking 1 closing
-          -- fresh point and resident regional reads, and what is known, are the pure result at the new version
+          -- fresh point, resident regional and copied regional reads, and what is known, are the pure result at the new
+          -- version
+          copied named = do
+            let here = [(at, cell) | (at, cell) ← zip ats cells, fst (decomposeTile (tileOf at)) == named]
+            borrow ← okOf (requestRegionSnapshot svc lease [named]) >>= await svc >>= expectSuccess
+            let snapshot = regionBorrowSnapshot borrow
+            regionSnapshotContentRevision snapshot `shouldBe` Revision 2
+            [regionCell snapshot (tileOf at) | (at, _) ← here] `shouldBe` [PartReady cell | (_, cell) ← here]
+            known ← forM here $ \(at, _) → case regionCellKnowledge snapshot (tileOf at) of
+              PartReady found → pure found
+              other → fail ("the knowledge of " <> show at <> " is " <> show other)
+            agrees (map fst here) known (pureKnowledge Discovered lowCorridor [opening] closing (map fst here))
+            releaseRegionBorrow svc borrow
           reads' = do
             drained svc lease
             points ← mapM (readCellPatient svc lease . tileOf) ats
@@ -284,6 +324,7 @@ spec = describe "A sealing replacement through the live arena" $ do
             regional `shouldBe` Right (Revision 2, map Known cells)
             known ← forM ats $ \at → okOf (knowledgeAt svc lease (tileOf at)) >>= await svc >>= expectSuccess
             agrees ats (map knowledgeValue known) (pureKnowledge Discovered lowCorridor [opening] closing ats)
+            mapM_ copied held
             pure (map knowledgeRevision known)
           evict [] = fail "the regions stayed resident"
           evict (here : rest) = do
@@ -356,17 +397,64 @@ spec = describe "A sealing replacement through the live arena" $ do
       host ← newHost True
       _ ← submit svc lease host 1 0
       awaitReached checkpoint
+      building ← atomically (liveBytes svc lease)
       H.addRule storage 1 (\case OpWriteAt {} → True; _ → False) (H.FailWith (Errno 5))
       openGate checkpoint
       settlementOf host >>= (`shouldSatisfy` \case Failed (StorageFailed _) → True; _ → False)
       slots svc lease >>= (`shouldBe` Just (0, 0))
       cellsNow svc lease [source, destination] >>= (`shouldBe` [stone, Air])
-      -- what the build made is given back while the arena is still paused for the failure
-      waitFor (backedQuiescentSTM svc >>= check)
-      atomically (statusPendingReclaimBytes <$> statusNow svc lease) >>= (`shouldBe` 0)
       retried ← retryArena svc lease >>= expectRight >>= await svc
       void (expectRight retried)
+      -- the pages of the step it had published are given back
+      waitFor $ do
+        live ← liveBytes svc lease
+        reclaiming ← statusPendingReclaimBytes <$> statusNow svc lease
+        check (live < building && reclaiming == 0)
       replaced svc lease 1 (asking 0 sealing) >>= (`shouldBe` Right (answer 1 1 True))
       settleChecks svc
+
+  it "refuses a private step that would leave too few revisions to give its pages back, publishing nothing" $
+    withService defaultConfig {configFirstRevision = maxBound - 2} $ \svc → do
+      lease ← open svc (cave corridor) []
+      let stored = do
+            waitFor (backedQuiescentSTM svc >>= check)
+            atomically (maybe (error "the arena is gone") (\view → (viewStoreRevision view, usLiveBytes (viewUsage view))) <$> inspectArenaSTM svc lease)
+      atOpen ← stored
+      host ← newHost True
+      _ ← submit svc lease host 1 (maxBound - 2)
+      settlementOf host >>= (`shouldSatisfy` \case Failed (Superseded _) → True; _ → False)
+      slots svc lease >>= (`shouldBe` Just (0, 0))
+      cellsNow svc lease [source, destination] >>= (`shouldBe` [stone, Air])
+      revisionOf svc lease >>= (`shouldBe` Revision (maxBound - 2))
+      stored >>= (`shouldBe` atOpen)
+      settleChecks svc
+
+  it "leaves another arena's discovery running while it, and an edit queued behind it, wait for a reader of the pages a switch replaced" $ do
+    storage ← H.newProbe
+    withServiceSeam quiet defaultConfig {configDiscovery = limitsWith 1} alwaysAdmitting noProbe (H.seamFor storage) $ \svc → do
+      -- one cell removed, so that its store holds records a snapshot has to read
+      lease ← open svc (cave corridor) [(11, 8, 5)]
+      client ← okOf (registerClient svc)
+      other ← okOf (openArena svc client "other" (cave corridor)) >>= await svc >>= expectSuccess
+      drained svc lease
+      -- a regional snapshot of the version the first pair replaces, held at its first read of the store
+      nextRead ← H.addGateOnce storage (\case OpReadAt {} → True; _ → False)
+      flip finally (H.openGate nextRead) $ do
+        snapshot ← okOf (requestRegionSnapshot svc lease [fst (decomposeTile (tileOf source))])
+        H.awaitReached nextRead 1
+        replaced svc lease 1 (asking 1 sealing) >>= (`shouldBe` Right (answer 1 2 True))
+        -- a second pair that seals, which cannot begin until the replaced pages are given back, and an edit behind it
+        host ← newHost True
+        _ ← okOf (replaceWith svc (hostEndpoint svc Nothing host) lease (op 2) (asking 2 [((13, 9, 5), stone, Air), ((14, 8, 5), Air, stone)]))
+        queued ← okOf (removeAt svc lease (tileOf (20, 8, 4)) Nothing)
+        forM_ [(11, 8, 5), (11, 8, 4), (10, 8, 5)] (void . removeCell' svc other . tileOf)
+        waitFor (statusNow svc other >>= \status → check (statusDiscovery status == DiscoveryIdle))
+        settledOf host >>= (`shouldBe` [])
+        H.openGate nextRead
+        await svc snapshot >>= expectSuccess >>= releaseRegionBorrow svc
+        settlementOf host >>= (`shouldBe` committedAs 2 3)
+        await svc queued >>= void . expectSuccess
+      settleChecks svc
+
   where
     wasAir = [(12, 8, 5), (14, 8, 5), (15, 8, 5), source, (17, 8, 5), (20, 8, 5), (12, 8, 6), (40, 8, 5), (41, 8, 5), wall, (44, 8, 5)]

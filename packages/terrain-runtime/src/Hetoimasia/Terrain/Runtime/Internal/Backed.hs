@@ -900,7 +900,17 @@ contenders st = do
   -- explicit work WAITS while an accepted removal of a live, unpaused arena has an eligible host,
   -- even when none is ready to take the slot this instant: after every commit the others re-stage
   -- against the new revision, and internal work must not take those gaps beyond its turn
-  waiting ← or <$> traverse waitingRemoval (Map.toList (stateRequests st))
+  -- the arenas whose first pending request waits for a reader's release: nothing queued behind it can move either
+  let blocked =
+        Set.fromList
+          [ aid
+          | (rid, req) ← Map.toList (stateRequests st)
+          , Just aid ← [reqArena req]
+          , Map.lookup aid firstPending == Just rid
+          , Just arena ← [Map.lookup aid (stateArenas st)]
+          , awaitsReader rid req aid arena
+          ]
+  waiting ← or <$> traverse (waitingRemoval blocked) (Map.toList (stateRequests st))
   held ← fmap Set.fromList . fmap concat . traverse heldDiscovery $ Map.toList (stateArenas st)
   -- INTERNAL WORK TAKES ITS TURNS IN ROTATION: over (arena, kind) pairs in a fixed order, starting
   -- after the pair granted last, so reclamation that is always wanted (a stream of removals retires
@@ -938,16 +948,16 @@ contenders st = do
       | otherwise → [e, i]
   where
     needsMaintenance aid = Set.member aid (stateNeedsMaintenance st)
-    waitingRemoval (rid, req) = case (isEdit req, reqPhase req, reqArena req >>= \aid → (,) aid <$> Map.lookup aid (stateArenas st)) of
+    waitingRemoval blocked (_, req) = case (isEdit req, reqPhase req, reqArena req >>= \aid → (,) aid <$> Map.lookup aid (stateArenas st)) of
       (True, phase, Just (aid, arena))
         | notDone phase
         , null (conditions (arenaStore arena))
         , not (needsMaintenance aid)
-        , not (awaitsReader rid req aid arena) →
+        , not (Set.member aid blocked) →
             endpointEligible (reqEndpoint req)
       _ → pure False
     -- a sealing replacement behind a reader of the pages a switch replaced: nothing but that reader's release
-    -- moves it, so it holds no other work up meanwhile
+    -- moves it, so neither it nor what its arena queued behind it holds other work up meanwhile
     awaitsReader rid req aid arena = case reqPhase req of
       StagedPhase sg →
         stagedEditEffectOf st rid req sg == Just EditSeals
