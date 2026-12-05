@@ -595,7 +595,7 @@ spec = describe "A sealing replacement through the live arena" $ do
         built ← atomically storeRevision
         cancel svc request >>= (`shouldBe` CancelWon)
         -- the build ends while the reader still holds
-        waitDrain (storeRevision >>= check . (/= built))
+        waitFor (storeRevision >>= check . (/= built))
         slots svc lease >>= (`shouldBe` Just (0, 0))
         again ← newHost True
         _ ← submit svc lease again 1 2
