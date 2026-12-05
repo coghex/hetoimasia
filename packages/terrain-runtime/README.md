@@ -1412,7 +1412,8 @@ The method: build the structure inside the measured step from plain numbers (so 
 force it all the way down, hold it, take two major collections and read `gcdetails_live_bytes` before and after, and divide. The
 inputs are kept alive to the end, so a buffer that is copied into the structure is counted and not netted out against its own
 dying input (the first form of the measurement read a window page as 33 bytes for that reason). A margin is accounted over every
-maximum; the thin ones are named in the table.
+maximum; the thin ones are named in the table. A value whose retention a
+reading must attribute is measured by walking it exactly (every closure reachable from it, each once), not from the live heap.
 
 | Constant | Largest valid instance, and why | Variants measured | Measured B | Accounted B | Margin |
 | --- | --- | --- | --- | --- | --- |
