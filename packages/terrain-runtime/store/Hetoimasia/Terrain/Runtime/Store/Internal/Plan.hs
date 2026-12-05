@@ -868,9 +868,10 @@ planRecords bounds cfg ident roots pins staging win0 cls cand = settleAt bounds 
   if hAuthority next /= expected then refuse (Invalid InconsistentRevisions) else pure ()
   version' ← maybe (refuse (Invalid VersionArithmetic)) pure (bumpWord (rVersion roots))
   -- The worst-case claim is reserved before any work, so that an edit that cannot
-  -- fit is refused before it changes anything.
+  -- fit is refused before it changes anything, and a build begins with that room. A step of a
+  -- live build is held to the pages it claims (below), so that a smaller one fits where a larger does not.
   let worstClaim = fromIntegral maxClaimPages ∷ Word64
-  if cls == Ordinary && freePool cfg roots < worstClaim + reservePages
+  if cls == Ordinary && isNothing candidate && freePool cfg roots < worstClaim + reservePages
     then refuse (Capacity (DiskFull worstClaim (freePool cfg roots) reservePages))
     else pure ()
   writes ← canonicalWrites palette (dlWrites cand)

@@ -13,7 +13,7 @@ import qualified Data.ByteString as BS
 import Data.Int (Int64)
 import Data.List (isInfixOf, stripPrefix, tails)
 import Data.Traversable (for)
-import Data.Maybe (isJust, listToMaybe)
+import Data.Maybe (catMaybes, isJust, listToMaybe)
 import Hetoimasia.Terrain.Connectivity (Axis (..))
 import Hetoimasia.Terrain.Coordinate (TileCoord (..), axisValue, tileCoord)
 import Hetoimasia.Terrain.Discovery hiding (Ordinary, Pending)
@@ -735,17 +735,13 @@ spec = describe "closures through the page-resident store" $ do
 
   it "refuses a step that cannot hold one unit with what it needs, and one the disk has no room for: the records and the pending work are as they were, and the build's pages are given back" $ do
     roomy ← worked
-    -- an allowance that holds the history and the start of a build, and little more
-    let need = toInteger (rHw (storeRoots (hStore (runH roomy)))) + toInteger reservePages + toInteger maxClaimPages + 2
-        tight = specOf (64 * 1024 * 1024) (Just (64 * 1024 * 1024 - need * 4096))
-        abandoned h = must (fillWith h (planAbandon (hStore h)) >>= \case (Planned plan, _, _) → committed h plan; (other, _, _) → Left (take 300 (show other)))
+    let abandoned h = must (fillWith h (planAbandon (hStore h)) >>= \case (Planned plan, _, _) → committed h plan; (other, _, _) → Left (take 300 (show other)))
         given run ended = do
           must (compareRecords (retainedRecords (runRef run)) ended)
           after ← must (cleaned ended)
           leftOver after `shouldBe` (NoBuild, Nothing, 0)
           must (compareRecords (retainedRecords (runRef run)) after)
           comparable (storeHeader (hStore after)) `shouldBe` comparable (retainedHeader (runRef run))
-    small ← workedIn tight
     let begun run = must (begin run (entriesOf run [(tile 8 8 4, stone)]))
     (halfway, why) ← begun roomy >>= must . runOut (Pace standardBounds {bdPages = 3} 0) (runEnv roomy)
     (_, short) ← begun roomy >>= must . runOut (Pace standardBounds {bdReserve = 1, bdReserveMax = 1} 6) (runEnv roomy)
@@ -754,9 +750,12 @@ spec = describe "closures through the page-resident store" $ do
     figures "TxnPagesExceeded " why `shouldSatisfy` \case [(need', 3)] → need' > 3; _ → False
     figures "BookkeepingExceeded " short `shouldSatisfy` \case [(need', 1)] → need' > 1; _ → False
     abandoned halfway >>= given roomy
-    (ended, full, tighter) ← begun small >>= must . exhaust slow (runEnv small)
+    -- a step, whatever its size, that asks for more pages than the backing has
+    let boundless = Pace standardBounds {bdReserve = fromIntegral (cfgUsablePages (hCfg (runH roomy)))} 0
+    applying ← begun roomy >>= must . until' (\case Applying n → n > 0; _ → False) (runEnv roomy)
+    (ended, full, tighter) ← must (exhaust boundless (runEnv roomy) applying)
     full `shouldSatisfy` \case DiskFull wanted free kept → wanted + kept > free; _ → False
-    given small ended
+    given roomy ended
     -- the same end, refused for what it needs when its own allowance is a byte short
     tighter `shouldSatisfy` \case BuildBy (Refused (Capacity (TxnRamExceeded need' limit))) → need' == limit + 1; _ → False
 
@@ -775,13 +774,15 @@ spec = describe "closures through the page-resident store" $ do
         toEnd n h
           | n > (4000 ∷ Int) = Left "the build did not end"
           | otherwise = advance h >>= maybe (Right h) (toEnd (n + 1))
-        -- the live states of the build, each with the state a full step leaves it in and what a full step and a step of one output claim
         live h = case rPrivate (storeRoots (hStore h)) of Building {} → True; _ → False
+        claimed = mClaimed . plMeasure
+        -- the states of the build, each with what a full step claims, and the places it stands at, a full step leaves it at, and the
+        -- largest smaller step that claims less does
         steps h = stepPlan brisk env h >>= \case
           Just (next, full) | live next → do
-            one ← stepPlan (Pace standardBounds 6) env h
-            rest ← steps next
-            pure (maybe rest (\(_, single) → (mClaimed (plMeasure full) - mClaimed (plMeasure single), (h, next, mClaimed (plMeasure full))) : rest) one)
+            halves ← catMaybes <$> traverse (\n → stepPlan (Pace standardBounds n) env h) [1 .. 6]
+            places ← traverse placeOf (h : next : take 1 [part | (part, plan) ← halves, claimed plan < claimed full])
+            ((places, (h, next, claimed full)) :) <$> steps next
           _ → Right []
         -- the same store with room, beside the reserve, for one page less than the full step claims; the used pages are live ones
         near h claim = do
@@ -795,11 +796,9 @@ spec = describe "closures through the page-resident store" $ do
     (whole, _) ← seal brisk run cells
     begun ← must (begin run (entriesOf run cells))
     found ← must (steps begun)
-    places ← must (traverse (\(_, (h, next, _)) → (,) <$> placeOf h <*> placeOf next) found)
-    let wider = [(gap, x) | ((gap, x), (from, to)) ← zip found places, gap > 0, from /= to]
-    (standing, next, claim) ← case [x | (gap, x) ← wider, gap == maximum (map fst wider)] of
+    (standing, next, claim) ← case [x | ([from, to, part], x) ← found, from /= to, from /= part, part /= to] of
       x : _ → pure x
-      [] → fail "no step of the build claims more than a step of one output"
+      [] → fail "no smaller step of the build claims less than a full one"
     tight ← must (near standing claim)
     halved ← must (advance tight >>= maybe (Left "the build had ended") Right)
     -- the step goes on with the build, where it was ended for want of room
