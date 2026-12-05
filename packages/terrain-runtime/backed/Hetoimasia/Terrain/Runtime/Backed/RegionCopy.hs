@@ -60,6 +60,7 @@ module Hetoimasia.Terrain.Runtime.Backed.RegionCopy
   , terrainBytes
   , unpackTerrain
   , walkTerrain
+  , terrainCapacities
   , terrainRunBytes
   , gatheredRunBytes
   , packKnowledge
@@ -202,22 +203,26 @@ terrainChanges snapshot region wanted = case Map.lookup region (rsRegions snapsh
   Nothing → PartNotHeld
   Just copy → maybe PartUnavailable PartReady (rcTerrain copy >>= packTerrainChanges (rsPalette snapshot) region wanted)
 
--- | The wanted columns of a packed terrain part as packed changes: one walk of its bytes counts what the arrays must
--- hold, with records that touch under one value joined as the writer joins them, and a second writes each run into them.
--- 'Nothing' for bytes that are no terrain part.
-packTerrainChanges ∷ Palette → RegionCoord → (Column → Bool) → ShortByteString → Maybe Changes
-packTerrainChanges palette region wanted packed = runST $ do
+-- | The capacities a conversion of a packed terrain part's wanted columns asks its builder for, columns, air runs and
+-- other runs: one walk of its bytes counts what the arrays must hold, with records that touch under one value joined as
+-- the writer joins them. 'Nothing' for bytes that are no terrain part.
+terrainCapacities ∷ Palette → RegionCoord → (Column → Bool) → ShortByteString → Maybe (Int, Int, Int)
+terrainCapacities palette region wanted packed = runST $ do
   sizes ← newSTRef noRunSizes
   sized ← walkTerrain palette region wanted (\column range run → True <$ modifySTRef' sizes (\held → sizeRun held column range run)) packed
-  if not sized
-    then pure Nothing
-    else do
-      (columns, air, others) ← runCapacities <$> readSTRef sizes
-      newChangesBuilder palette columns air others >>= \case
-        Left _ → pure Nothing
-        Right builder → do
-          walked ← walkTerrain palette region wanted (\column range run → isRight <$> appendChangeRun builder column range run) packed
-          if walked then either (const Nothing) Just <$> finishChanges builder else pure Nothing
+  if sized then Just . runCapacities <$> readSTRef sizes else pure Nothing
+
+-- | The wanted columns of a packed terrain part as packed changes, written by a second walk into arrays of
+-- 'terrainCapacities'. 'Nothing' for bytes that are no terrain part.
+packTerrainChanges ∷ Palette → RegionCoord → (Column → Bool) → ShortByteString → Maybe Changes
+packTerrainChanges palette region wanted packed = do
+  (columns, air, others) ← terrainCapacities palette region wanted packed
+  runST $
+    newChangesBuilder palette columns air others >>= \case
+      Left _ → pure Nothing
+      Right builder → do
+        walked ← walkTerrain palette region wanted (\column range run → isRight <$> appendChangeRun builder column range run) packed
+        if walked then either (const Nothing) Just <$> finishChanges builder else pure Nothing
 
 -- | What is known of a cell as of the snapshot.
 regionCellKnowledge ∷ RegionSnapshot → TileCoord → RegionPart D.CellKnowledge

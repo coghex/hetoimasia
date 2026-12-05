@@ -453,20 +453,14 @@ spec = describe "what a reader's overlay holds" $ do
   it "sizes a region's conversion by the runs it writes, records that touch under one value joined" $ do
     -- 32 touching mask records in each of 256 columns, as the store keeps them apart, make one run a column
     let region = RegionCoord 0 0 0
-        own i = do
-          let records = [(column x y, fromIntegral z, fromIntegral z + 1, body (masked i)) | y ← [0 .. 15], x ← [0 .. 15], z ← [0 .. 31 ∷ Int]]
-              part = maybe (error "the region does not pack") id (packTerrain palette region records)
-          pure (RegionSnapshot (ArenaId 0) (Revision 1) (Revision 1) 1 source palette (Map.singleton region (RegionCopy (Just part) Nothing (RegionWork 0 0 0 0 0 0))))
-        cost = 256 * replacementRunBytes + 256 * changeColumnBytes
-    first ← own 0
-    case regionChanges first region of
+        records = [(column x y, fromIntegral z, fromIntegral z + 1, body (masked 5)) | y ← [0 .. 15], x ← [0 .. 15], z ← [0 .. 31 ∷ Int]]
+        part = maybe (error "the region does not pack") id (packTerrain palette region records)
+        snapshot = RegionSnapshot (ArenaId 0) (Revision 1) (Revision 1) 1 source palette (Map.singleton region (RegionCopy (Just part) Nothing (RegionWork 0 0 0 0 0 0)))
+    -- what the conversion asks its builder for: sized by the 8,192 records it would be 8,192 runs
+    terrainCapacities palette region (const True) part `shouldBe` Just (256, 0, 256)
+    case regionChanges snapshot region of
       PartReady changes → (changeIntervalCount changes, changeColumnCount changes) `shouldBe` (256, 256)
       _ → fail "not ready"
-    snapshots ← newIORef =<< traverse own [5 .. 8]
-    others ← readIORef snapshots
-    -- the arrays keep what they were allocated at, so this is the conversion's own capacity
-    held ← retained 4 (\i → case regionChanges (others !! (i - 1)) region of PartReady found → evaluate found; _ → fail "not ready")
-    held `shouldSatisfy` (<= fromIntegral (cost + packedOverlayBytes))
 
   it "holds, for a large builder left nearly empty, its run and column and no spare capacity" $ do
     let -- 192 KiB of run capacity, one run written, and only the finished changes kept
