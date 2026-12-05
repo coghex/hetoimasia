@@ -175,7 +175,7 @@ scatteredWithTall tall frag fin noTail = (h, firstKeys, ref)
         , rHw = hw
         , rLivePages = fromIntegral (length livePagesList)
         , rRetiredPages = fromIntegral retiredCount
-        , rRootCrcs = [(TreeLinks, crcOf linkRoot), (TreeRetire, crcOf retireRoot)] ++ [(TreeFree, crcOf freeRootPage) | frag]
+        , rRootCrcs = rootCrcs ([(TreeLinks, crcOf linkRoot), (TreeRetire, crcOf retireRoot)] ++ [(TreeFree, crcOf freeRootPage) | frag])
         , rFree = if frag then Just (pgNo freeRootPage) else Nothing
         , rFreePages = if frag then extentLen + fromIntegral (length freeSingles) else 0
         }
@@ -219,7 +219,7 @@ specBoundary depth = describe "the round-11 boundary at the real reserve: 64 dis
     -- the supply fixed at 68, as it was: a shrinkable capacity result that names the need (the old plan failed to number)
     p ← must (plan (standardBounds {bdReserve = 68, bdReserveMax = 68}) ws64)
     case p of
-      Refused (Capacity (BookkeepingExceeded n)) → (n > 68) `shouldBe` True
+      Refused (Capacity (BookkeepingExceeded n _)) → (n > 68) `shouldBe` True
       other → expectationFailure ("a need past the reserve was not the shrinkable bookkeeping result: " <> take 200 (show other))
   it "commits 64 dispersed updates at the real reserve by taking the larger supply, and every record reads as expected" $ do
     p ← must (plan standardBounds ws64)
@@ -364,8 +364,8 @@ specForged depth = describe "round 13: a progress field forged forward is refuse
 
 windowResult ∷ CapacityWhy → Bool
 windowResult c = case c of
-  WindowExceeded _ → True
-  WindowBytesExceeded _ → True
+  WindowExceeded _ _ → True
+  WindowBytesExceeded _ _ → True
   _ → False
 
 specAtOnce ∷ Depth → Spec
@@ -561,7 +561,7 @@ specFingerprint = describe "round 13: the facts a window carries are trusted onl
         w = windowCheckpoint (Facts fp [memo] noReadFacts) (storeWindow (hStore h0))
         at cap = fmap (const ()) (runM (useMemoM memo) (withMemoCap cap (newEdit 0 w)))
     windowMemoBytes w `shouldBe` factBytesOf memo
-    at (factBytesOf memo) `shouldBe` Left (MemoOver (factBytesOf memo + memoListCellBytes))
+    at (factBytesOf memo) `shouldBe` Left (MemoOver (factBytesOf memo + memoListCellBytes) (factBytesOf memo))
     at (factBytesOf memo + memoListCellBytes) `shouldBe` Right ()
 
   it "releases ALL the state of an abandoned batch at a reduction, and only the memos it did not use at any other checkpoint" $ do

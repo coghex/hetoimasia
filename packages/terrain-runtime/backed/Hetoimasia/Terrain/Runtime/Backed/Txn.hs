@@ -72,6 +72,7 @@ import Hetoimasia.Terrain.Runtime.Storage.Internal.Service
   , ReadMode (..)
   , StorageService
   , Ticket
+  , WriteRefusal (NothingStaged)
   , awaitTicket
   , backingView
   , cancelTicket
@@ -351,6 +352,8 @@ admitPlan ∷ Io → Closing → Store → Plan → IO (Store, Run, Progress)
 admitPlan io closing store plan = case admit plan store of
   Left refusal → done store (Aborted (classifyAdmitRefusal refusal))
   Right (tid, admitted) → case stageWrite admitted tid of
+    -- a plan that only names other roots (a closure's switch) has nothing to write, and is ready as it is
+    Left NothingStaged | Eligible ← eligibility tid admitted → yield admitted (Written tid plan) (ReadyToPublish tid plan)
     Left refusal → abortNow tid admitted (defect ("an admitted plan could not be staged: " <> show refusal))
     Right staged →
       submitWrite (ioService io) (ioBacking io) staged >>= \case

@@ -88,7 +88,7 @@ commit st = do
   p ← fillPlan h (stepDelta (hStore h) 0 ws) Ordinary
   case p of
     Planned plan → do
-      h' ← commitPlan h plan
+      h' ← commitPlan h plan >>= foldHeld
       let rep = stRep st
       Right st {stH = h', stRef = applyRef ws (stRef st), stRng = g2, stRep = observe (rep {crCommits = crCommits rep + 1}) plan}
     Refused (Capacity (DiskFull {})) → Right st {stRng = g2}
@@ -176,7 +176,7 @@ reclaim st = do
   (p, _, _) ← fillWith h (planMaintenance (hStore h))
   case p of
     Planned plan → do
-      h' ← commitPlan h plan
+      h' ← commitPlan h plan >>= foldHeld
       let rep = stRep st
       Right st {stH = h', stRep = (observe rep plan) {crReclaims = crReclaims rep + 1}}
     NoWork → Right st

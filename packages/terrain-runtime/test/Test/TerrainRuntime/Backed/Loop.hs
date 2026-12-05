@@ -22,7 +22,7 @@ import Control.Exception (finally)
 import Control.Monad (void)
 import Data.IORef (newIORef, readIORef, writeIORef)
 import Hetoimasia.Terrain.Coordinate (decomposeTile, mkLocalCoord)
-import Hetoimasia.Terrain.Residency (RegionDemand (..), coverageTile)
+import Hetoimasia.Terrain.Residency (RegionDemand (..), Revision (..), coverageTile)
 import Hetoimasia.Terrain.Runtime.Store (StoreSpec (..))
 import Test.TerrainRuntime.Output (printLine)
 import qualified Data.Text as Text
@@ -98,6 +98,18 @@ fullSpec = describe "The owner's loop (full depth)" $
 
 spec ∷ Spec
 spec = describe "The owner's loop" $ do
+  it "settles every removal with its ordinary result past the boundary changes one leaf holds: the owner makes room before it plans the next" $
+    withServiceUsing defaultConfig alwaysAdmitting noProbe $ \svc → do
+      (_, lease) ← openMain svc "main"
+      let cells = [tile (4 * i) (4 * i + 1) (-3 * i - 2) | i ← [0 .. 59]]
+      -- all admitted before the first is awaited, so an edit is always waiting for the writer
+      requests ← mapM (\at → okOf (removeAt svc lease at Nothing)) cells
+      answers ← mapM (\r → await svc r >>= expectSuccess) requests
+      map (\a → (removeChangedFlag a, removeRevision a)) answers `shouldBe` [(True, Revision (fromInteger n)) | n ← [1 .. 60]]
+      map cellIs <$> mapM (readCell svc lease) cells `shouldReturn` replicate 60 True
+      view ← inspectArena svc lease >>= maybe (fail "arena vanished") pure
+      viewRevision view `shouldBe` Revision 60
+      settleChecks svc
   it "lets another arena's reads and writes settle while an older open's host is not eligible, never choosing the younger open in vain, and publishes both opens in order once it is" $
     withServiceUsing defaultConfig alwaysAdmitting noProbe $ \svc → do
       client ← okOf (registerClient svc)

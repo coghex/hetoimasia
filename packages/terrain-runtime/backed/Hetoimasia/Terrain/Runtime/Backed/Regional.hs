@@ -57,6 +57,7 @@ import Control.Exception (evaluate)
 import Data.Int (Int64)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
+import Data.Maybe (fromMaybe)
 import qualified Data.Text as Text
 import Data.Word (Word64)
 import Hetoimasia.Terrain.Cell (Column)
@@ -70,7 +71,7 @@ import Hetoimasia.Terrain.Runtime.Backed.RegionCopy (PackedTerrain, RegionCopy (
 import Hetoimasia.Terrain.Runtime.Backed.Txn (Io)
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Types (BusyReason)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format (PageNo, StoreIdentity (..))
-import Hetoimasia.Terrain.Runtime.Store.Internal.Model (Condition (..), ReaderToken, Store, acquireReader, readerVersion, readerWindow, releaseReader, storeIdentity)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Model (Condition (..), ReaderToken, Store, acquireReader, readerProviderFor, readerVersion, readerWindow, releaseReader, storeIdentity)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Tree (Window)
 
 -- | A regional build's continuation.
@@ -208,7 +209,10 @@ stepOnce io closing store b = case bUnit b of
       GMore → pure (b {bUnit = HaloRuns region own g'}, BMore)
       GBlocked wait → pure (b {bUnit = HaloRuns region own g'}, BBlocked wait)
       GDone halo →
-        let plan = D.planRegionKnowledgeOf (bEnv b) region (runsByColumn (packedRunList own <> packedRunList halo))
+        let byRuns = D.planRegionKnowledgeOf (bEnv b) region (runsByColumn (packedRunList own <> packedRunList halo))
+            -- a history that holds a closure is planned cell by cell: its classes are not the lattice's
+            rebuilt = either (const False) D.providerRebuilt (readerProviderFor store (bToken b) (gatherWindow g'))
+            plan = if rebuilt then fromMaybe byRuns (D.planRegionKnowledgeCells region) else byRuns
             columns = 256 + length (D.regionHaloColumns region)
             terrain = packedTerrain palette region (packedRunList own)
          -- the terrain is strict by type ('PackedTerrain'): the state that waits on the knowledge reads keeps the bytes and nothing behind them

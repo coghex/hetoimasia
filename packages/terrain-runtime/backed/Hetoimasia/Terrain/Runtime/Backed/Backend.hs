@@ -223,15 +223,19 @@ classifyPlanRefusal = \case
     RetirementBacklog entries pages → HandleWaitReclaim entries pages
     -- the atomic unit of every planner fits its bounds on a valid store, and the batches that
     -- can shrink are shrunk inside the call or by the driver: reaching here is a defect
-    TxnPagesExceeded n → defect ("a transaction's pages exceeded their bound: " <> show n)
-    TxnRamExceeded n → defect ("a transaction's RAM exceeded its bound: " <> show n)
-    WindowExceeded n → defect ("a window result reached the owner: " <> show n)
-    WindowBytesExceeded n → defect ("a window result reached the owner: " <> show n)
-    OverlayExceeded n → defect ("a plan's new pages exceeded their bound: " <> show n)
-    ListTooLarge n → defect ("a retirement list exceeded its bound: " <> show n)
-    ProbesExceeded n → defect ("a window result reached the owner: " <> show n)
-    BookkeepingExceeded n → defect ("the bookkeeping of a plan exceeded its bound: " <> show n)
-    LooseExceeded n → defect ("the loose list result reached the owner: " <> show n)
+    TxnPagesExceeded n limit → defect ("a transaction's pages exceeded their bound: " <> show (n, limit))
+    TxnRamExceeded n limit → defect ("a transaction's RAM exceeded its bound: " <> show (n, limit))
+    WindowExceeded n limit → defect ("a window result reached the owner: " <> show (n, limit))
+    WindowBytesExceeded n limit → defect ("a window result reached the owner: " <> show (n, limit))
+    OverlayExceeded n limit → defect ("a plan's new pages exceeded their bound: " <> show (n, limit))
+    ListTooLarge n limit → defect ("a retirement list exceeded its bound: " <> show (n, limit))
+    ProbesExceeded n limit → defect ("a window result reached the owner: " <> show (n, limit))
+    BookkeepingExceeded n limit → defect ("the bookkeeping of a plan exceeded its bound: " <> show (n, limit))
+    LooseExceeded n limit → defect ("the loose list result reached the owner: " <> show (n, limit))
+    UpkeepExceeded n limit → defect ("the boundary change result reached the owner: " <> show (n, limit))
+    MaintenanceDue → defect "the maintenance result reached the owner"
+    -- one closure is prepared at a time: the next waits for it, as a transaction waits for the one before
+    BuildActive → HandleSerialize
   Integrity why → HandlePause CondIntegrity (FaultIntegrity (FromStore why))
 
 -- | The decision for a refused admission of a planned transaction.

@@ -495,22 +495,15 @@ readPhaseSpec = describe "the read phase: records are facts, a window never hold
     -- (derived: the whole pages the worst removal leaves in the byte limit beside its probes at the MEASURED page and probe costs)
     (readResiduePages >= 1) `shouldBe` True
     -- the probe figures are counted from the pages written, in one place
-    (removalWorstProbes, discoveryUnitWorstProbes) `shouldBe` (maxEditWrites * worstUpdatePages (maxLevel + 1) + 1 + bookkeepingReserve, discoveryUnitWrites * worstUpdatePages (maxLevel + 1) + 1 + bookkeepingReserve)
-    (removalWorstProbes, discoveryUnitWorstProbes, minimumRemovalPages) `shouldBe` (205, 120, 205)
+    (removalWorstProbes, discoveryUnitWorstProbes) `shouldBe` (maxEditWrites * worstUpdatePages (maxLevel + 1) + 2 + bookkeepingReserve, discoveryUnitWrites * worstUpdatePages (maxLevel + 1) + 2 + bookkeepingReserve)
+    (removalWorstProbes, discoveryUnitWorstProbes, minimumRemovalPages) `shouldBe` (240, 121, 240)
     ((removalWindowPages maxRetireInternals (maxLevel + 1) (maxLevel + 1) maxReaders) * windowPageBytes + removalWorstProbes * probeBytes <= maxWindowBytes) `shouldBe` True
     ((removalWindowPages maxRetireInternals (maxLevel + 1) (maxLevel + 1) maxReaders + 1) * windowPageBytes + removalWorstProbes * probeBytes > maxWindowBytes) `shouldBe` True
-    -- the window's byte limit is DERIVED, as it was approved: the whole pages of the worst explicit edit (a tagged edit of eight record writes) at the
-    -- tallest trees with every reader pinned and a path of each root (306 pages, 1,312,128 bytes), its ownership probes and one read's page,
-    -- rounded up to 64 KiB, and no larger: 1,376,256 bytes, and the next multiple down would not hold it
     let h8 = maxLevel + 1
-        approvedPages = maxEditWrites * h8 + (maxEditWrites * h8 + 1) + maxRetireInternals + 3 * h8 + (1 + maxReaders) * h8
-        approvedNeeded = approvedPages * windowPageBytes + removalWorstProbes * probeBytes + windowPageBytes
-    (approvedPages, maxWindowBytes >= approvedNeeded, maxWindowBytes - approvedNeeded < 64 * 1024, maxWindowBytes `mod` (64 * 1024)) `shouldBe` (306, True, True, 0)
-    (maxWindowBytes - 64 * 1024 < approvedNeeded) `shouldBe` True
-    -- the planner's own requirement now (one proof of one root at a time) is checked against that ceiling apart: it holds the edit and a landing,
-    -- fits the approved window with the probes and a page to spare, and the read residue is what it leaves
+    -- the planner's own requirement now (one proof of one root at a time) holds the edit and a landing, fits the approved window with the
+    -- probes and a page to spare, and the read residue is what it leaves
     let needed = editWindowPages maxEditWrites maxRetireInternals h8 h8 maxReaders * windowPageBytes + removalWorstProbes * probeBytes + windowPageBytes
-    (needed <= maxWindowBytes, editWindowPages maxEditWrites maxRetireInternals h8 h8 maxReaders <= approvedPages) `shouldBe` (True, True)
+    needed <= maxWindowBytes `shouldBe` True
     -- and the byte limit is no larger than the planner needs: the next multiple of 64 KiB down would not hold the planner's own requirement
     printLine ("READPHASE window: the planner needs " <> show needed <> " B, the limit is " <> show maxWindowBytes <> " B, the next multiple down " <> show (maxWindowBytes - 64 * 1024) <> " B")
     (maxWindowBytes - 64 * 1024 < needed) `shouldBe` True
@@ -659,6 +652,8 @@ readPhaseSpec = describe "the read phase: records are facts, a window never hold
     -- the derived cap is above everything one removal or one inspection can read (so neither can be refused for it) and below what a
     -- default batch may ask for (so it is the cap that ends a long batch, not the allowance of #661)
     (maxTypedReads >= maxEditReads, maxTypedReads >= worstEdgeReads, maxTypedReads < maxBatchUpdates * worstEdgeReads) `shouldBe` (True, True, True)
+    -- what a plan or a lookup holds parsed is within the charge: the nodes kept, one of each level above the leaf and the two a write joins
+    (hotNodes + maxLevel + 2) * hotNodeBytes `shouldSatisfy` (<= parsedNodesBytes)
     -- a removal at EXACTLY its worst read count plans what the standard bounds plan
     (h, env, tile) ← must (chainStore 64 8192)
     let planner bounds hh w = planRemovalWith bounds env (hStore hh) w tile
@@ -733,7 +728,7 @@ readPhaseSpec = describe "the read phase: records are facts, a window never hold
               Refused (Capacity c) → pure (Just c)
               other → expectationFailure (take 200 (show other)) >> pure Nothing
     r ← loop (storeWindow (hStore h)) 0
-    r `shouldSatisfy` (\c → case c of Just (WindowExceeded _) → True; Just (WindowBytesExceeded _) → True; _ → False)
+    r `shouldSatisfy` (\c → case c of Just (WindowExceeded _ _) → True; Just (WindowBytesExceeded _ _) → True; _ → False)
   it "discovers through chains of 40 links at EXACTLY the promised bound of a unit, and drains to the same records as the standard bounds" $ do
     (h, env) ← must (chainedDiscovery 40 8192)
     let promise = discoveryPromise h
@@ -772,7 +767,7 @@ readPhaseSpec = describe "the read phase: records are facts, a window never hold
     -- the plan was made through windows that carried facts: its continuation charge holds them
     -- the continuation holds the facts as they are packed (their real lengths and the entry around them), never more than the worst per fact
     let cont = ramContinuation (mRam (plMeasure (runPlan pl)))
-    (cont >= cFacts (cOf pl) * readFactOverheadBytes, cont <= 1024 + maxWindowPages * 8 + cFacts (cOf pl) * recordFactBytes) `shouldBe` (True, True)
+    (cont >= cFacts (cOf pl) * readFactOverheadBytes, cont <= 1024 + fingerprintBytes + maxWindowPages * 8 + cFacts (cOf pl) * recordFactBytes) `shouldBe` (True, True)
     -- the supported minimum removal and the smallest unit of discovery, with the facts of their most reads, fit the RAM bound
     printLine ("READPHASE RAM honest: minimum removal " <> show minimumRemovalRam <> ", discovery unit " <> show minimumDiscoveryUnitRam <> ", limit " <> show txnRamLimit <> "; the worst components " <> show worstPlanCharge)
     (minimumRemovalRam <= txnRamLimit, minimumDiscoveryUnitRam <= txnRamLimit) `shouldBe` (True, True)

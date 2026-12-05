@@ -51,6 +51,7 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Tree
   , windowBelow
   , windowTrust
   , Fact (..)
+  , Owner (..)
   , Fingerprint (..)
   , Facts (..)
   , PackedReads (..)
@@ -83,6 +84,11 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Tree
   , noReadFacts
   , windowReadRecord
   , windowReadFloor
+  , windowReadArea
+  , windowAreaProgress
+  , withAreaProgress
+  , windowReadNext
+  , windowReadBound
   , windowReadFactCount
   , windowReadFactBytes
   , recordFactBytes
@@ -122,6 +128,8 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Tree
   , editReplaced
   , editWindow
   , editFreshBytes
+  , editParsed
+  , setAside
   , overlayNodeBytes
   , windowPayloadBytes
   , packParsedNode
@@ -131,6 +139,7 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Tree
   , storedPayload
   , Stored
   , hotNodes
+  , parsedNodesBytes
   , hotNodeBytes
   , Ref (.., Disk)
   , liftStop
@@ -149,11 +158,12 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Tree
   , floorKeyWith
   , ceilKey
   , ceilKeyWith
-  , rangeKeys
+  , foldKeys
 
     -- * Updates
   , insertKey
   , insertAbsentKey
+  , replaceLeaf
   , deleteKey
 
     -- * Finishing
@@ -182,17 +192,21 @@ import Data.IntMap.Strict (IntMap)
 import qualified Data.IntMap.Strict as IntMap
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
+import Data.Maybe (isJust)
 import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Int (Int64)
-import Data.Word (Word32, Word64)
+import Data.Word (Word32, Word64, Word8)
 import Hetoimasia.Terrain.Cell (Column)
-import Hetoimasia.Terrain.Discovery (ReadSet (..), Record, RecordKey (..), RunValue, recordRun, runRecord)
+import Hetoimasia.Terrain.Connectivity (Axis)
+import Hetoimasia.Terrain.Coordinate (TileCoord)
+import Hetoimasia.Terrain.Discovery (Area (..), Boundary, Lookup (..), ReadSet (..), Record (..), RecordKey (..), RunValue, recordRun, runRecord)
 import Hetoimasia.Terrain.Palette (Palette, emptyPalette)
 import Hetoimasia.Terrain.Residency (ArenaId (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format
 import Hetoimasia.Terrain.Runtime.Store.Internal.Page
-import Hetoimasia.Terrain.Runtime.Store.Internal.Records (be64, decodeValue, encodeKey, encodeValue, getBe64, getLe32)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Ranges (Encoding (..), Field (AnyNumber, Expected, KeyBytes), heldAt, tagAt, tagOf)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Records (be64, decodeKey, decodeValue, encodeBound, encodeKey, encodeValue, nodeBytesLength, treeOfKey)
 
 -- ---------------------------------------------------------------------------
 -- Window
@@ -249,12 +263,14 @@ data Window = Window
   -- proofs (see 'Facts'): trusted only for the fingerprint they were read against.
   , wReadFloors ∷ !(Map ShortByteString ShortByteString)
   -- ^ The floor-run answers of the same reads.
+  , wReadOrdered ∷ !(Map ShortByteString ShortByteString)
+  -- ^ Their answers to area and ordered lookups.
   }
   deriving stock (Eq, Show)
 
 -- | An empty window for a store and a version.
 emptyWindow ∷ StoreIdentity → Word64 → Window
-emptyWindow ident v = Window ident v Map.empty Map.empty maxBound False Map.empty Nothing Set.empty maxBound Map.empty Map.empty
+emptyWindow ident v = Window ident v Map.empty Map.empty maxBound False Map.empty Nothing Set.empty maxBound Map.empty Map.empty Map.empty
 
 -- | The window of a version whose used page space is the first @n@ pages: a
 -- reference to a page at or past @n@ is refused, never read.
@@ -301,18 +317,21 @@ windowWork = wWork
 windowWorkAtLeast ∷ Int → Window → Int
 windowWorkAtLeast unit w = max unit (wWork w)
 
+-- | What a page is proven to be out of: a tree (by its root), the list of a retirement entry, or an index that owns pages by number.
+data Owner = ByPath | ByList | ByRetired | ByMade | ByReplaced | ByExtent
+  deriving stock (Eq, Ord, Show)
+
 -- | A read-only fact about the committed and pinned state, established by a plan and remembered through a
 -- retry: the proofs that a page a plan is about to overwrite or free is not owned by anyone but the
--- allocator ('FactUnreachable', 'FactNotRetired', 'FactNotFree'), that a page a retirement entry names is
--- a record page no root reaches ('FactRetirable'), and that a page the entry consumed is gone from the
--- retired-page index ('FactGone'). Each is a function of the committed roots, the pinned roots and the pages
+-- allocator ('FactUnreachable'), that a page a retirement entry names is a record page no root reaches
+-- ('FactRetirable'), that a page a build gives back has no other owner ('FactReleasable'), and that a page the
+-- entry consumed is gone from the retired-page index ('FactGone'). Each is a function of the committed roots, the pinned roots and the pages
 -- of their trees and of nothing the plan stages: a lookup is made from a committed root ('Disk'), never from
 -- the edit's own.
 data Fact
   = FactUnreachable !PageNo
   | FactRetirable !PageNo
-  | FactNotRetired !PageNo
-  | FactNotFree !PageNo
+  | FactReleasable !PageNo
   | FactGone !Word64 !PageNo
   | -- | The page number is absent from the retired-page index of the committed roots: the proof an edit makes for each page it retires
     -- before it inserts the number, so that the insertion (of a key known to be absent) reads no neighbour.
@@ -320,10 +339,10 @@ data Fact
   | -- | A reclamation chunk smaller than the work limit was taken because the larger one passed the memo budget: a checkpoint carries the work
     -- limit it reduced to, so the next call starts at that size and not again at the larger one.
     FactChunk !Int
-  | -- | The progress of one 'FactUnreachable' or 'FactRetirable' proof: the page is not reachable from THIS root (the root's page).
-    -- A proof against every committed and pinned root is a unit for each, so that the window holds one root's paths at a time;
+  | -- | The progress of one proof of a page: THIS owner does not hold it (a tree is named by its root's page).
+    -- Each owner is a unit of its own, so that the window holds one landing at a time;
     -- the units of a page are dropped when its proof is complete.
-    FactOutOf !PageNo !PageNo
+    FactOutOf !PageNo !Owner !PageNo
   | -- | A MEMO of an edit's lookup in the given tree: the chain of pages from this page (the root of a neighbouring subtree, with the checksum its parent
     -- records) to its extreme leaf on one side (@True@: the leftmost) was read and every key of every page lay inside the bounds and the
     -- level the descent gave it. Pages are immutable and the bounds are values, so the fact does not depend on the path that led
@@ -347,22 +366,34 @@ data Fingerprint = Fingerprint !StoreIdentity !Word64 ![(PageNo, Word32)] ![(Wor
 data Facts = Facts !Fingerprint ![Fact] !PackedReads
   deriving stock (Eq, Show)
 
--- | The record and floor facts a plan read, as the bytes the pages hold: two maps from the encoded key to the encoded value (the
--- EMPTY value for an absent answer; a floor answer is its 17 bytes). The form a window holds them in.
-data PackedReads = PackedReads !(Map ShortByteString ShortByteString) !(Map ShortByteString ShortByteString)
+-- | What a plan read, as the bytes the pages hold: maps of the records, of the floors and of the areas and ordered lookups, from the
+-- encoded question to the encoded answer (the EMPTY value for an absent one). The form a window holds them in.
+data PackedReads = PackedReads !(Map ShortByteString ShortByteString) !(Map ShortByteString ShortByteString) !(Map ShortByteString ShortByteString)
   deriving stock (Eq, Show)
 
 -- | No read facts: what a proof checkpoint carries (it made proofs, not reads).
 noReadFacts ∷ PackedReads
-noReadFacts = PackedReads Map.empty Map.empty
+noReadFacts = PackedReads Map.empty Map.empty Map.empty
 
 -- | Pack what a plan read: the ONLY place the typed records of a read set are turned into facts.
 packReads ∷ Palette → ReadSet → PackedReads
--- the store's histories hold no closure, so its reads hold no point or ordered lookup
-packReads palette (ReadSet rs fl _ _ _) =
+packReads palette (ReadSet rs fl areas nexts bounds) =
   PackedReads
     (Map.fromList [(packKey k, maybe SBS.empty (toShort . encodeValue palette) v) | (k, v) ← rs])
     (Map.fromList [(packKey (KeyRun c z), floorFact palette v) | ((c, z), v) ← fl])
+    ( Map.fromList $
+        [(packLookup (LookupArea t), answer (\(Area lower upper node) → keyed (KeyArea lower) (RecArea upper node)) a) | (t, a) ← areas]
+          <> [(packLookup (LookupNext after), answer (uncurry keyed) a) | (after, a) ← nexts]
+          <> [(packLookup (LookupBound kind axis up v), answer (be64 . fromIntegral) a) | ((kind, axis, up, v), a) ← bounds]
+    )
+  where
+    answer ∷ (a → ByteString) → Maybe a → ShortByteString
+    answer f = maybe SBS.empty (toShort . f)
+    keyed key record = let k = encodeKey key in BS.concat [BS.pack [treeCode (treeOfKey key), fromIntegral (BS.length k)], k, encodeValue palette record]
+
+-- | The same reads, and how far a lookup of an area got.
+withAreaProgress ∷ TileCoord → ByteString → PackedReads → PackedReads
+withAreaProgress tile at (PackedReads rs fl os) = PackedReads rs fl (Map.insert (packLookup (LookupArea tile)) (toShort (BS.cons progressTag at)) os)
 
 -- | Facts made from what a plan established and read: the reads are packed here, at creation.
 factsOf ∷ Fingerprint → [Fact] → ReadSet → Facts
@@ -374,18 +405,19 @@ packedFactBytes k v = SBS.length k + SBS.length v + readFactOverheadBytes
 
 -- | The accounted bytes of packed reads, counted from what is held.
 packedReadsBytes ∷ PackedReads → Int
-packedReadsBytes (PackedReads rs fl) = sum [packedFactBytes k v | m ← [rs, fl], (k, v) ← Map.toList m]
+packedReadsBytes (PackedReads rs fl os) = sum [packedFactBytes k v | m ← [rs, fl, os], (k, v) ← Map.toList m]
 
 -- | How many of the packed reads the window does not carry yet, and their accounted bytes.
 packedReadsFresh ∷ PackedReads → Window → (Int, Int)
-packedReadsFresh (PackedReads rs fl) w =
-  let new = [packedFactBytes k v | (k, v) ← Map.toList rs, not (Map.member k (wReadRecords w))] <> [packedFactBytes k v | (k, v) ← Map.toList fl, not (Map.member k (wReadFloors w))]
+packedReadsFresh (PackedReads rs fl os) w =
+  let new = [packedFactBytes k v | (m, held) ← [(rs, wReadRecords w), (fl, wReadFloors w), (os, wReadOrdered w)], (k, v) ← Map.toList m, Map.lookup k held /= Just v]
    in (length new, sum new)
 
--- | What the accounted fingerprint of a facts value is: the store identity, the version, five root checksums and up to
--- 'maxReaders' pinned versions of three roots each. MEASURED (the suite's @Memory@ regression): 7,285 bytes at the worst; held to 8,192.
+-- | What the state a plan's facts are proven against takes: the store identity, the version, a checksum for each committed root and each
+-- record root of a live build, and the same for every reader, each on a version of its own. MEASURED (the suite's @Memory@ regression):
+-- 8,533 bytes at the worst; held to 9,216.
 fingerprintBytes ∷ Int
-fingerprintBytes = 8192
+fingerprintBytes = 9216
 
 -- | The RAM a facts value holds (what the caller keeps between a 'Checkpoint' and 'windowCheckpoint'): the fingerprint, every proof
 -- fact and every packed read fact, counted from what is held. The ceiling on the reads a plan carries ('maxReadFactBytes') is
@@ -393,10 +425,11 @@ fingerprintBytes = 8192
 factsRetainedBytes ∷ Facts → Int
 factsRetainedBytes (Facts _ fs pr) = fingerprintBytes + sum (map factBytesOf fs) + packedReadsBytes pr
 
--- | The accounted bytes of one remembered record fact: its key, its value and the entry around them. A fact is held in the
--- plan's RAM (as a retained continuation), never in the window's page bytes.
+-- | The accounted bytes of the largest answer a window keeps: the record after a link that is a link to a link, with the question (a kind, a tree
+-- and a node) and the answer (a tree, a length, a node and a child). It is held in the plan's RAM (as a retained continuation), never
+-- in the window's page bytes.
 recordFactBytes ∷ Int
-recordFactBytes = maxKeyBytes + maxValueBytes + readFactOverheadBytes
+recordFactBytes = (2 + nodeBytesLength) + (2 + nodeBytesLength + 1 + nodeBytesLength) + readFactOverheadBytes
 
 -- | What one packed fact costs beyond its key and value bytes: a map node and two byte-array headers with their padding. MEASURED
 -- (forced live heap, the suite's @Memory@ regression): at most 100 bytes; held to 128.
@@ -429,36 +462,36 @@ memoBoundBytes len = 48 + 8 * ((len + 7) `div` 8)
 -- version, trust, work and used space, holding none of the pages or probes of the old one and the facts the
 -- plan established (added to those it already had when they were proven against the same state).
 windowCheckpoint ∷ Facts → Window → Window
-windowCheckpoint (Facts fp fs (PackedReads rs fl)) w =
+windowCheckpoint (Facts fp fs (PackedReads rs fl os)) w =
   let same = wFacts w == Just fp
       -- I2: a checkpoint that REDUCES the work (it carries the smaller limit, 'FactChunk') releases all the state of the batch it abandons: the memos,
       -- the proofs and the packed reads its window held, keeping only what the smaller batch is funded for, which is nothing yet. Any other
       -- checkpoint hands on the memos the plan made or used (those it did not touch are released here) and keeps its proofs and reads.
       reduces = same && not (null [() | FactChunk _ ← fs])
       kept = if same && not reduces then Set.filter (not . isMemo) (wProven w) else Set.empty
-      keptR = if same && not reduces then wReadRecords w else Map.empty
-      keptF = if same && not reduces then wReadFloors w else Map.empty
+      keptOf held = if same && not reduces then held w else Map.empty
    in w
         { wPages = Map.empty
         , wProbes = Map.empty
-        , wFacts = Just fp
+        , wFacts = Just $! evaluated fp
         , wProven = settled (Set.union kept (Set.fromList fs))
         , wWork = foldr (\f acc → case f of FactChunk n → min n acc; _ → acc) (wWork w) fs
-        , wReadRecords = Map.union rs keptR
-        , wReadFloors = Map.union fl keptF
+        , wReadRecords = Map.union rs (keptOf wReadRecords)
+        , wReadFloors = Map.union fl (keptOf wReadFloors)
+        , wReadOrdered = Map.union os (keptOf wReadOrdered)
         }
 
--- | The facts without the progress of a proof that is complete: a 'FactOutOf' of a page whose 'FactUnreachable' or 'FactRetirable'
+-- | The facts without the progress of a proof that is complete: a 'FactOutOf' of a page whose proof
 -- is known says nothing more. What stays is the progress of the proof a checkpoint interrupted, at most one page's.
 settled ∷ Set Fact → Set Fact
 settled fs = Set.filter live fs
   where
-    live (FactOutOf pg _) = not (Set.member (FactUnreachable pg) fs || Set.member (FactRetirable pg) fs)
+    live (FactOutOf pg _ _) = not (any (`Set.member` fs) [FactUnreachable pg, FactRetirable pg, FactReleasable pg])
     live _ = True
 
 -- | The window, with the facts it carries kept only if they were proven against this state.
 windowFactsFor ∷ Fingerprint → Window → Window
-windowFactsFor fp w = if wFacts w == Just fp then w else w {wFacts = Nothing, wProven = Set.empty, wReadRecords = Map.empty, wReadFloors = Map.empty}
+windowFactsFor fp w = if wFacts w == Just fp then w else w {wFacts = Nothing, wProven = Set.empty, wReadRecords = Map.empty, wReadFloors = Map.empty, wReadOrdered = Map.empty}
 
 -- | Whether the window carries a fact (after 'windowFactsFor').
 windowKnows ∷ Fact → Window → Bool
@@ -486,14 +519,41 @@ windowReadFloor (c, z) w = case Map.lookup (packKey (KeyRun c z)) (wReadFloors w
     | SBS.null v → Just Nothing
     | otherwise → Just <$> unpackRun (windowPalette w) c v
 
--- | How many record and floor facts the window carries.
+-- | The same for the area that holds a tile.
+windowReadArea ∷ TileCoord → Window → Maybe (Maybe Area)
+windowReadArea tile w = if isJust (windowAreaProgress tile w) then Nothing else windowReadLookup (LookupArea tile) w $ \v → case unpackKeyed (windowPalette w) v of
+  Just (KeyArea lower, RecArea upper node) → Just (Area lower upper node)
+  _ → Nothing
+
+-- | How far a lookup of a tile's area got before its pages were dropped.
+windowAreaProgress ∷ TileCoord → Window → Maybe ByteString
+windowAreaProgress tile w = case SBS.uncons =<< Map.lookup (packLookup (LookupArea tile)) (wReadOrdered w) of
+  Just (tag, at) | tag == progressTag → Just (fromShort at)
+  _ → Nothing
+
+-- | The same for the record of the least key above one.
+windowReadNext ∷ Maybe RecordKey → Window → Maybe (Maybe (RecordKey, Record))
+windowReadNext after w = windowReadLookup (LookupNext after) w (unpackKeyed (windowPalette w))
+
+-- | The same for a boundary.
+windowReadBound ∷ Boundary → Axis → Bool → Int64 → Window → Maybe (Maybe Int64)
+windowReadBound kind axis up v w = windowReadLookup (LookupBound kind axis up v) w (\b → if BS.length b == 8 then Just (fromIntegral (heldAt AnyNumber Be64 b 0)) else Nothing)
+
+windowReadLookup ∷ Lookup → Window → (ByteString → Maybe a) → Maybe (Maybe a)
+windowReadLookup asked w back = case Map.lookup (packLookup asked) (wReadOrdered w) of
+  Nothing → Nothing
+  Just v
+    | SBS.null v → Just Nothing
+    | otherwise → Just <$> back (fromShort v)
+
+-- | How many answers the window carries as facts.
 windowReadFactCount ∷ Window → Int
-windowReadFactCount w = Map.size (wReadRecords w) + Map.size (wReadFloors w)
+windowReadFactCount w = Map.size (wReadRecords w) + Map.size (wReadFloors w) + Map.size (wReadOrdered w)
 
 -- | The RAM the read facts of the window hold: the bytes of every packed key and value plus the entry around them
 -- ('readFactOverheadBytes'), counted from what is held.
 windowReadFactBytes ∷ Window → Int
-windowReadFactBytes w = sum [SBS.length k + SBS.length v + readFactOverheadBytes | m ← [wReadRecords w, wReadFloors w], (k, v) ← Map.toList m]
+windowReadFactBytes w = sum [SBS.length k + SBS.length v + readFactOverheadBytes | m ← [wReadRecords w, wReadFloors w, wReadOrdered w], (k, v) ← Map.toList m]
 
 -- | A read fact is held PACKED, as the bytes the pages hold: its key and value as two compact, unpinned byte arrays in a map, never
 -- as the decoded Haskell values (a source node key and child are hundreds of bytes of constructors and thunks). A floor query is
@@ -505,6 +565,29 @@ windowReadFactBytes w = sum [SBS.length k + SBS.length v + readFactOverheadBytes
 -- (@Codec@: \"a present record never encodes to an empty value\").
 packKey ∷ RecordKey → ShortByteString
 packKey = toShort . encodeKey
+
+-- | The question of an area or ordered lookup: its kind, then its arguments.
+packLookup ∷ Lookup → ShortByteString
+packLookup = toShort . \case
+  LookupArea tile → BS.cons 0 (encodeKey (KeyArea tile))
+  LookupNext Nothing → BS.singleton 1
+  LookupNext (Just key) → BS.cons 1 (BS.cons (treeCode (treeOfKey key)) (encodeKey key))
+  LookupBound kind axis up v → BS.cons 2 (BS.cons (fromIntegral (fromEnum up)) (encodeBound kind axis v))
+  LookupRecord key → BS.cons 3 (encodeKey key)
+  LookupFloor column v → BS.cons 4 (encodeKey (KeyRun column v))
+
+-- | What a lookup of an area that has not finished holds in place of its answer, which replaces it. An answer begins with its tree's code,
+-- and no tree has this one.
+progressTag ∷ Word8
+progressTag = 0xFF
+
+-- | A key and its record from a packed answer: the code of the key's tree, its length, and the two.
+unpackKeyed ∷ Palette → ByteString → Maybe (RecordKey, Record)
+unpackKeyed palette b = do
+  tree ← if BS.length b > 2 then lookup (tagAt b 0) [(tagOf (treeCode t), t) | t ← recordTrees] else Nothing
+  let (k, v) = BS.splitAt (fromIntegral (heldAt KeyBytes Byte b 1)) (BS.drop 2 b)
+  key ← decodeKey tree k
+  (key,) <$> decodeValue palette key v
 
 -- | The packed fact of a floor answer: the empty value for none, else the run's lower end and its encoded value (the upper end, the
 -- tag, the payload and the node it names), which is at least 17 bytes. The value is decoded again with the palette the window
@@ -523,7 +606,7 @@ unpackRun palette c v
       Just (lo, hi, run)
   where
     b = fromShort v
-    lo = fromIntegral (getBe64 b 0)
+    lo = fromIntegral (heldAt AnyNumber Be64 b 0)
 
 -- | The version the window was filled for.
 windowVersion ∷ Window → Word64
@@ -555,8 +638,8 @@ windowProbeBytes w = Map.size (wProbes w) * probeBytes + sum (map factBytesOf (S
 -- many pages), and what a window retains must be exactly the 4 KiB it accounts.
 windowInsert ∷ Word64 → PageNo → ByteString → Window → Either PageError Window
 windowInsert total no bytes w = do
-  page ← decodePage (wIdent w) total no bytes
-  Right w {wPages = Map.insert no (VPage (pgTree page) (pgLevel page) (BS.copy bytes)) (wPages w)}
+  page ← checkPage (wIdent w) total no bytes
+  Right w {wPages = Map.insert no (VPage (headTree page) (headLevel page) (BS.copy bytes)) (wPages w)}
 
 -- | Classify a page read for a page number and keep only the classification. A page
 -- that does not decode as a page of this store at that number is 'ProbeNone': nothing
@@ -618,10 +701,10 @@ data Stop
   | -- | Records of a tree contradict the history that holds them or one another (a record the header's history cannot hold, runs that overlap
     -- across a boundary between leaves): no one page is at fault, so none is named.
     Contradiction !TreeId
-  | -- | The overlay of new pages would hold more bytes than a plan may: the figure.
-    Over !Int
-  | -- | The memos a plan holds would pass what its RAM is charged for: the figure.
-    MemoOver !Int
+  | -- | The overlay of new pages would hold more bytes than a plan may: the figure, and how many it may hold.
+    Over !Int !Int
+  | -- | The memos a plan holds would pass what its RAM is charged for: the figure, and how much it may be.
+    MemoOver !Int !Int
   deriving stock (Eq, Show)
 
 -- | A reference to a node: a committed page (with the checksum its parent records for it, when
@@ -649,7 +732,7 @@ data Node = Node
   }
   deriving stock (Eq, Show)
 
--- | The committed nodes a plan keeps parsed: the last 8 (per tree edit).
+-- | The nodes a plan keeps parsed: the last 8 it read or wrote, committed and new together.
 hotNodes ∷ Int
 hotNodes = 8
 
@@ -658,6 +741,12 @@ hotNodes = 8
 -- record page and 225 for the smallest bookkeeping entry), rounded up.
 hotNodeBytes ∷ Int
 hotNodeBytes = 32768
+
+-- | The most parsed nodes a plan or a lookup holds, in bytes: the 'hotNodes' of its one edit at work (the other is 'setAside'), a node of each
+-- level above the leaf that its descent has not finished with, and the two siblings a write joins. What it makes of nodes it holds shares their
+-- entries.
+parsedNodesBytes ∷ Int
+parsedNodesBytes = (hotNodes + maxLevel + 2) * hotNodeBytes
 
 -- | A new page held packed: its entries as one byte string.
 data Stored = Stored !TreeId !Int !Bool !Int !ByteString
@@ -681,11 +770,9 @@ unpackNode (Stored t l leaf n pl) = case unpackBody leaf n pl of
 data Edit = Edit
   { eWin ∷ !Window
   , eFresh ∷ !(IntMap Stored)
+  -- ^ The new pages that are not in 'eHot', packed. Every new page is accounted at its packed size in 'eSizes'.
   , eFreshBytes ∷ !Int
   , eSizes ∷ !(IntMap Int)
-  , eFreshHot ∷ [(Int, Node)]
-  -- ^ The last few new pages written, kept parsed (at most 'hotNodes'); an older one is
-  -- packed into 'eFresh'. Every new page is accounted at its packed size in 'eSizes'.
   , eBudget ∷ !Int
   , eNext ∷ !Int
   , eReplaced ∷ !(Set PageNo)
@@ -696,10 +783,9 @@ data Edit = Edit
   -- ^ The nodes the deletions of this plan split: the counter of the suite, read by nothing else.
   , eMemoCap ∷ !Int
   -- ^ The accounted bytes of memos ('FactEdge') the plan may hold, those its window carries and those it makes ('maxMemoBytes' in production).
-  , eHot ∷ [(PageNo, Node)]
-  -- ^ The last few committed nodes parsed, so a run of updates in one neighbourhood
-  -- does not parse the same page again for every key. At most 'hotNodes' are held and
-  -- 'hotNodeBytes' each is accounted in a plan's scratch.
+  , eHot ∷ [(Ref, Node)]
+  -- ^ The last nodes read or written, kept parsed, so a run of updates in one neighbourhood does not parse the same page again for every key:
+  -- at most 'hotNodes'. 'keepParsed' alone adds to them. A committed page is held by its number alone.
   }
 
 -- | An edit that starts with the facts another edit of the same plan has established (a plan's record and bookkeeping edits are two, and a
@@ -750,7 +836,7 @@ recordFact f e = e {eFacts = f : eFacts e}
 recordProof ∷ Fact → PageNo → Edit → Edit
 recordProof f pg e = let kept = [x | x ← eFacts e, not (partOf x)] in foldr seq () kept `seq` e {eFacts = f : kept}
   where
-    partOf (FactOutOf p _) = p == pg
+    partOf (FactOutOf p _ _) = p == pg
     partOf _ = False
 
 -- | The facts this plan established so far, oldest first.
@@ -760,7 +846,7 @@ editFacts = reverse . eFacts
 -- | A fresh plan state over a window, whose new pages may hold at most the given
 -- accounted bytes.
 newEdit ∷ Int → Window → Edit
-newEdit budget w = Edit w IntMap.empty 0 IntMap.empty [] budget 0 Set.empty 0 [] 0 maxBound []
+newEdit budget w = Edit w IntMap.empty 0 IntMap.empty budget 0 Set.empty 0 [] 0 maxBound []
 
 -- | The accounted bytes of the new pages the plan holds now.
 editFreshBytes ∷ Edit → Int
@@ -836,7 +922,7 @@ load tree expectLevel ref = do
   putEdit e {eSteps = eSteps e + 1}
   node ← case ref of
     Fresh i → maybe (stop (Invariant tree)) pure (freshNode e i)
-    DiskRef p recorded → let expected = case recorded of Just c → Just c; Nothing → Map.lookup p (wRoots (eWin e)) in case lookup p (eHot e) of
+    DiskRef p recorded → let expected = case recorded of Just c → Just c; Nothing → Map.lookup p (wRoots (eWin e)) in case lookup (Disk p) (eHot e) of
       Just hot | nTree hot == tree, hotAgrees expected p e → pure hot
       -- a root with no recorded checksum fails closed
       _ | Nothing ← expected, not (wUnchecked (eWin e)) → stop (Bad RootChecksumMissing p)
@@ -849,7 +935,7 @@ load tree expectLevel ref = do
             Left err → stop (Bad err p)
             Right n → do
               e2 ← getEdit
-              putEdit e2 {eHot = take hotNodes ((p, n) : filter ((/= p) . fst) (eHot e2))}
+              putEdit (keepParsed (Disk p) n e2)
               pure n
   case expectLevel of
     Just l | l /= nLevel node → stop (Bad (BadLevel (nLevel node)) (refPage ref))
@@ -867,7 +953,7 @@ refPage (Fresh _) = PageNo maxBound
 
 -- | The checksum a page carries: its last four bytes.
 pageCrcOf ∷ ByteString → Word32
-pageCrcOf bs = getLe32 bs pageChecksumOffset
+pageCrcOf bs = heldAt Expected Le32 bs pageChecksumOffset
 
 -- | A cached node is used only for the checksum its parent records: a page reached through a
 -- pointer that names another checksum is looked up in the window and refused there.
@@ -980,7 +1066,7 @@ edgeChecked True tree leftmost ref@(DiskRef pg (Just crc)) lo hi lvl = do
           e' ← getEdit
           -- the memos a plan holds stay inside what its RAM is charged for: the ledger of what it holds, read here
           let held = editHeldMemoBytes e' + factBytesOf fact
-          if held > eMemoCap e' then stop (MemoOver held) else putEdit (recordFact fact e')
+          if held > eMemoCap e' then stop (MemoOver held (eMemoCap e')) else putEdit (recordFact fact e')
 edgeChecked _ tree leftmost ref lo hi lvl = () <$ extremeLeaf tree leftmost ref lo hi lvl
 
 -- | A memo the window carries, used again by an edit: the edit keeps the window's own value, not the copy a lookup built to ask for it, so
@@ -995,7 +1081,7 @@ useMemoM fact = do
   e ← getEdit
   let e' = useMemo fact e
       held = editHeldMemoBytes e'
-  if held > eMemoCap e' then stop (MemoOver held) else putEdit e'
+  if held > eMemoCap e' then stop (MemoOver held (eMemoCap e')) else putEdit e'
 
 -- | The memo of a chain, its bounds COPIED out of the page buffers they are slices of and evaluated, so that a fact never keeps a 4 KiB page
 -- alive for the bytes of a key it is charged for.
@@ -1217,50 +1303,47 @@ ceilKeyWith memo tree strict (Just root) k = validateLandingWith memo tree (Just
     firstMaybe [] = Nothing
     firstMaybe (x : _) = Just x
 
--- | Up to @limit@ entries in key order from the first key at or after the start (or
--- strictly after it), stopping before a key at or after the end. Each entry costs
--- one bounded successor lookup, so the work is at most @limit@ times the tree's
--- height.
-rangeKeys ∷ TreeId → Maybe Ref → Bool → ByteString → Maybe ByteString → Int → M [(ByteString, ByteString)]
-rangeKeys _ Nothing _ _ _ _ = pure []
-rangeKeys tree (Just root) strictStart start end limit = do
+-- | A strict fold over the entries of a tree from a key (or after it) to before an end, no more of them than a limit. Each is handed to the step
+-- before the next is taken, so no list of them exists: what is held is the step's result.
+foldKeys ∷ ∀ a. TreeId → Maybe Ref → Bool → ByteString → Maybe ByteString → Int → (a → ByteString → ByteString → Either Stop a) → a → M a
+foldKeys _ Nothing _ _ _ _ _ initial = pure initial
+foldKeys tree (Just root) strictStart start end limit step initial = do
   validateLanding tree (Just root) start 0
-  (es, _, _) ← go root Nothing Nothing Nothing limit
-  pure es
+  (result, _, _) ← go root Nothing Nothing Nothing limit initial
+  pure result
   where
-    keep k = (if strictStart then k > start else k >= start) && maybe True (k <) end
+    keep k = if strictStart then k > start else k >= start
     beforeEnd k = maybe True (k <) end
-    -- Entries in order, how many more may be taken and whether the end was reached.
-    go ref lo hi lvl n
-      | n <= 0 = pure ([], 0, False)
+    -- What is folded so far, how many more entries may be taken and whether the end was reached.
+    go ∷ Ref → Maybe ByteString → Maybe ByteString → Maybe Int → Int → a → M (a, Int, Bool)
+    go ref lo hi lvl n !acc
+      | n <= 0 = pure (acc, 0, False)
       | otherwise = do
           nd ← loadChecked tree lo hi lvl ref
           case nBody nd of
-            NLeaf es → do
-              let inRange = filter (\(k, _) → keep k) es
-                  taken = take n inRange
-                  past = any (\(k, _) → not (beforeEnd k)) es
-              pure (taken, n - length taken, past)
-            NInner es → do
-              let i0 = maybe 0 id (chooseChild start es)
-              children nd lo hi es [i0 .. length es - 1] n []
-    children _ _ _ _ [] n acc = pure (concat (reverse acc), n, False)
-    children nd lo hi es (i : is) n acc
-      | n <= 0 = pure (concat (reverse acc), 0, False)
-      | maybe False (\e → fst (es !! i) >= e) end = pure (concat (reverse acc), n, True)
+            NLeaf es → leaf es n acc
+            NInner es → children nd lo hi es [maybe 0 id (chooseChild start es) .. length es - 1] n acc
+    leaf [] n !acc = pure (acc, n, False)
+    leaf ((k, v) : es) n !acc
+      | n <= 0 = pure (acc, 0, False)
+      | not (beforeEnd k) = pure (acc, n, True)
+      | keep k = liftStop (step acc k v) >>= leaf es (n - 1)
+      | otherwise = leaf es n acc
+    children _ _ _ _ [] n !acc = pure (acc, n, False)
+    children nd lo hi es (i : is) n !acc
+      | n <= 0 = pure (acc, 0, False)
+      | maybe False (\e → fst (es !! i) >= e) end = pure (acc, n, True)
       | otherwise = do
           let (clo, chi) = childBounds lo hi es i
-          (got, n', past) ← go (snd (es !! i)) clo chi (Just (nLevel nd - 1)) n
-          if past
-            then pure (concat (reverse (got : acc)), n', True)
-            else children nd lo hi es is n' (got : acc)
+          (acc', n', past) ← go (snd (es !! i)) clo chi (Just (nLevel nd - 1)) n acc
+          if past then pure (acc', n', True) else children nd lo hi es is n' acc'
 
 -- ---------------------------------------------------------------------------
 -- Overlay
 
 -- | A new page as a parsed node: from the hot set, or unpacked from its packed form.
 freshNode ∷ Edit → Int → Maybe Node
-freshNode e i = case lookup i (eFreshHot e) of
+freshNode e i = case lookup (Fresh i) (eHot e) of
   Just n → Just n
   Nothing → unpackNode <$> IntMap.lookup i (eFresh e)
 
@@ -1280,12 +1363,28 @@ setFresh i node e = do
   let size = packedBytes node
       total = eFreshBytes e - IntMap.findWithDefault 0 i (eSizes e) + size
   if total > eBudget e
-    then stop (Over total)
+    then stop (Over total (eBudget e))
     else do
-      let hot = (i, node) : filter ((/= i) . fst) (eFreshHot e)
-          (keep, spill) = splitAt hotNodes hot
-          packedOut = foldr (\(j, n) m → IntMap.insert j (packNode n) m) (IntMap.delete i (eFresh e)) spill
-      pure e {eFresh = packedOut, eFreshHot = keep, eSizes = IntMap.insert i size (eSizes e), eFreshBytes = total}
+      pure (keepParsed (Fresh i) node e {eFresh = IntMap.delete i (eFresh e), eSizes = IntMap.insert i size (eSizes e), eFreshBytes = total})
+
+-- | Keep a node parsed. What no longer fits beside it is let go: a new page is packed, a committed one is read again from its page.
+keepParsed ∷ Ref → Node → Edit → Edit
+keepParsed ref node e = length kept `seq` foldl' letGo e {eHot = kept} old
+  where
+    (kept, old) = splitAt hotNodes ((ref, node) : unparsed ref e)
+
+-- | The nodes kept parsed but one.
+unparsed ∷ Ref → Edit → [(Ref, Node)]
+unparsed ref = filter ((/= ref) . fst) . eHot
+
+letGo ∷ Edit → (Ref, Node) → Edit
+letGo e = \case
+  (Fresh i, node) → e {eFresh = IntMap.insert i (packNode node) (eFresh e)}
+  _ → e
+
+-- | An edit with no node kept parsed. A plan sets its record edit aside before its bookkeeping edit begins, so only one holds any.
+setAside ∷ Edit → Edit
+setAside e = foldl' letGo e {eHot = []} (eHot e)
 
 -- | Put a node in the overlay under a reference that is being rewritten: an overlay
 -- page is changed in place; a committed page is recorded as replaced and its copy
@@ -1299,7 +1398,8 @@ rewrite (Fresh i) node = do
 rewrite (Disk p) node = do
   e ← getEdit
   let i = eNext e
-  e' ← setFresh i node e
+  -- the page it was is read no more
+  e' ← setFresh i node e {eHot = unparsed (Disk p) e}
   putEdit e' {eNext = i + 1, eReplaced = Set.insert p (eReplaced e')}
   pure (Fresh i)
 
@@ -1317,7 +1417,7 @@ discard ∷ Ref → M ()
 discard (Fresh i) = do
   e ← getEdit
   let old = IntMap.findWithDefault 0 i (eSizes e)
-  putEdit e {eFresh = IntMap.delete i (eFresh e), eFreshHot = filter ((/= i) . fst) (eFreshHot e), eSizes = IntMap.delete i (eSizes e), eFreshBytes = eFreshBytes e - old}
+  putEdit e {eFresh = IntMap.delete i (eFresh e), eHot = unparsed (Fresh i) e, eSizes = IntMap.delete i (eSizes e), eFreshBytes = eFreshBytes e - old}
 discard (Disk p) = do
   e ← getEdit
   putEdit e {eReplaced = Set.insert p (eReplaced e)}
@@ -1358,7 +1458,7 @@ insertKey tree root k v = do
   if existing == Just v then pure root else insertAbsentKey tree root k v
 
 -- | 'insertKey' of a key the caller has PROVEN absent from the tree (a fact of the committed roots, 'FactNotIndexed', and the key is
--- one no earlier write of the plan made): it looks nothing up, so reads no neighbour, and descends to the leaf alone.
+-- one no earlier write of the plan made) or has just looked up: it looks nothing up, so reads no neighbour, and descends to the leaf alone.
 insertAbsentKey ∷ TreeId → Maybe Ref → ByteString → ByteString → M (Maybe Ref)
 insertAbsentKey tree root k v =
   case root of
@@ -1406,6 +1506,16 @@ insertAbsentKey tree root k v =
           | maybe False (k0 <) lo → stop (Bad KeyOrder (refPage ref))
           | maybe False (\h → last ks >= h) hi → stop (Bad KeyOrder (refPage ref))
           | otherwise → pure node
+
+-- | Replace every entry of a tree that is one leaf.
+replaceLeaf ∷ TreeId → Maybe Ref → [(ByteString, ByteString)] → M (Maybe Ref)
+replaceLeaf _ Nothing [] = pure Nothing
+replaceLeaf tree Nothing es = Just <$> fresh (Node tree 0 (NLeaf es))
+replaceLeaf tree (Just r) es = do
+  n ← load tree Nothing r
+  case nBody n of
+    NLeaf _ → exitNode tree r n (NLeaf es) >>= exitRoot tree
+    NInner _ → stop (Invariant tree)
 
 firstSep ∷ [(ByteString, a)] → Maybe ByteString
 firstSep ((s, _) : _) = Just s
@@ -1762,6 +1872,10 @@ storedPayload (Stored _ _ _ n pl) = n + BS.length pl
 -- 'overlayNodeBytes'.
 editPackedPayload ∷ Edit → Int
 editPackedPayload e = sum [BS.length pl | Stored _ _ _ _ pl ← IntMap.elems (eFresh e)]
+
+-- | Test exposure: how many nodes an edit keeps parsed.
+editParsed ∷ Edit → Int
+editParsed = length . eHot
 
 getEditProbe ∷ M Edit
 getEditProbe = getEdit

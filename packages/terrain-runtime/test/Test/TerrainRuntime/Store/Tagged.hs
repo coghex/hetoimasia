@@ -101,7 +101,7 @@ cellsOf ∷ Source → Changes → [Integer] → [String]
 cellsOf src changes zs = [show (cellAt src changes (at z)) | z ← zs]
 
 spec ∷ Spec
-spec = describe "tagged replacements through the page-resident store (version 3)" $ do
+spec = describe "tagged replacements through the page-resident store" $ do
   it "splits the run an edit lands in, keeps a long run whole and coalesces matching neighbours, as the pure model does" $ do
     r1 ← must (narrowAll start [(z, 12) | z ← [0 .. 19]])
     must (storedRuns r1) `shouldReturn` [(0, 20, ReplaceMask (mask 12))]

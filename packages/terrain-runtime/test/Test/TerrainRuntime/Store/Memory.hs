@@ -16,7 +16,7 @@ module Test.TerrainRuntime.Store.Memory (spec) where
 
 import Test.TerrainRuntime.Output (printLine)
 import Control.Exception (evaluate)
-import Control.Monad (forM_, unless)
+import Control.Monad (foldM, forM_, unless)
 import qualified Data.ByteString as BS
 import Data.ByteString.Short (toShort)
 import qualified Data.ByteString.Short as SBS
@@ -32,7 +32,8 @@ import Data.Word (Word64)
 import GHC.Stats (RTSStats (..), GCDetails (..), getRTSStats)
 import Hetoimasia.Terrain.Connectivity (Axis (..), ComponentKey, keyParameters, mkComponentKey)
 import Hetoimasia.Terrain.Coordinate (AxisCoord, axisFromInteger)
-import Hetoimasia.Terrain.Discovery (Authority (..), Header (..), Node (..), ReadSet (..), Record (..), RecordKey (..), Root (..), RunBody (..), RunValue (..), Todo (..), headerBytes, maxBatchUpdates, runRecord, worstEdgeReads)
+import Hetoimasia.Terrain.Discovery (Authority (..), Boundary (..), ClosureTaken, Header (..), WorkFetch (..), WorkKey (..), WorkProvider (..), closureOpen, closureOutput, takenAfter, takenWrites, Node (..), ReadSet (..), Record (..), RecordKey (..), Root (..), RunBody (..), RunValue (..), Todo (..), headerBytes, maxBatchUpdates, runRecord, worstEdgeReads)
+import Hetoimasia.Terrain.Discovery.Stored (ClosureProgress (..), Phase (Complete), WorkRecord (..))
 import Hetoimasia.Terrain.Cell (Cell (..), MaterialId, mkMaterialId)
 import Hetoimasia.Terrain.Palette (Palette, emptyPalette, internMaterial)
 import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..))
@@ -41,10 +42,12 @@ import Hetoimasia.Terrain.Runtime.Store.Internal.Format
 import Hetoimasia.Terrain.Runtime.Store.Internal.Page
 import Hetoimasia.Terrain.Runtime.Store.Admission (worstTransactionCharge)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Model (PageState (..))
-import Hetoimasia.Terrain.Runtime.Store.Internal.Plan (RamCharge (..), worstChargeWith)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Plan (RamCharge (..), fingerprintOf, worstChargeWith)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Records
 import Hetoimasia.Terrain.Runtime.Store.Internal.State
 import Hetoimasia.Terrain.Runtime.Store.Internal.Tree
+import Hetoimasia.Terrain.Runtime.Store.Internal.WorkRecords (encodeWorkKey, PrivatePage (..), privatePageKey, privatePageMark)
+import System.IO.Unsafe (unsafePerformIO)
 import System.Mem (performMajorGC)
 import Test.Hspec
 import Test.TerrainRuntime.Isolation (assertSequential)
@@ -74,6 +77,17 @@ retainedPer n inputs sizeOf build force = do
   _ ← evaluate (length inputs)
   pure (fromIntegral (heapAfter - heapBefore) / fromIntegral n)
 {-# NOINLINE retainedPer #-}
+
+-- | How many entries a range read passed, and the live heap at its 900th and its 2,900th.
+data Passed = Passed !Int !Word64 !Word64
+
+passing ∷ Passed → BS.ByteString → BS.ByteString → Either Stop Passed
+passing (Passed n early late) _ _ = Right $! Passed (n + 1) (if n == 900 then liveAt n else early) (if n == 2900 then liveAt n else late)
+
+-- | The live heap at an entry of a pure read.
+liveAt ∷ Int → Word64
+liveAt n = unsafePerformIO (evaluate n >> live)
+{-# NOINLINE liveAt #-}
 
 -- | One variant of what a row stands for, and the bytes one instance of it retains.
 data Variant = Variant {varName ∷ String, varMeasured ∷ Double, varBudget ∷ Maybe Int}
@@ -214,6 +228,16 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
         , (TreeFree, "free", freeSupply)
         , (TreeRetire, "retire, entries", retireEntrySupply)
         , (TreeRetire, "retire, retired pages", retirePageSupply)
+        , (TreeWork, "a build's pages", [(privatePageKey PageMade (PageNo (fromIntegral i)), privatePageMark) | i ← [1 ∷ Int ..]])
+        , (TreeOrder, "order, boundaries", [(encodeBound Content AxisX (fromIntegral i), encodeBoundCount 3) | i ← [1 ∷ Int ..]])
+        , (TreePending, "held boundary changes", [(encodeBound Content AxisX (fromIntegral i), encodeBoundChange 3) | i ← [1 ∷ Int ..]])
+        ]
+      -- the pages a store holds, leaf and internal: the held boundary changes are one leaf
+      pageShapes =
+        [ (tree, nm, sup, inner)
+        | (tree, nm, sup) ← treeSupplies
+        , inner ← [False, True]
+        , not inner || (tree /= TreePending && (tree /= TreeLinks || nm == "links, source keys, children"))
         ]
       densePage tree inner supply pno =
         let level = if inner then 1 else 0
@@ -227,9 +251,7 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
           let pages = [(fromIntegral i, densePage tree inner sup (fromIntegral i)) | i ← ints 2000]
           v ← retainedPer 2000 pages (BS.length . snd) (\ps → pure (foldl' (\w (p, bs) → either (error . show) id (windowInsert total (PageNo p) bs w)) (emptyWindow ident0 0) ps)) (\w → evaluate (windowSize w + windowPayloadBytes w))
           pure (Variant (nm <> (if inner then ", internal" else ", leaf")) v Nothing)
-      | (tree, nm, sup) ← treeSupplies
-      , inner ← [False, True]
-      , tree /= TreeLinks || nm == "links, source keys, children" || not inner
+      | (tree, nm, sup, inner) ← pageShapes
       ]
     -- PROBE: a map entry, the tag and level, and the first key of the page it classifies: the longest key a valid page holds is the
     -- links tree's 52 bytes, and the bound a page could carry at all is 'maxKeyBytes' (64), measured as well
@@ -268,6 +290,12 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
                -- charged beside each other: the record fact and the floor fact (a lower end and the same encoded value)
                pure (Variant "an exact floor answer with the widest origin, through both maps (a 72-byte floor value)" v (Just ((keyBytes' + recordBytes' + readFactOverheadBytes) + (keyBytes' + 8 + recordBytes' + readFactOverheadBytes))))
            , do
+               -- the largest answer a window keeps: the link after a link
+               let link i = KeyLink (SrcNode (compKey 3 i))
+                   child i = RecChild (SrcNode (compKey 3 (i + 7)))
+               v ← retainedPer nFacts (ints nFacts) id (\is → pure (windowCheckpoint (factsOf (Fingerprint memIdent 1 [] []) [] (ReadSet [] [] [] [(Just (link i), Just (link (i + 3), child i)) | i ← is] [])) (emptyWindow memIdent 1))) (\w → evaluate (windowReadFactCount w))
+               pure (Variant "the link after a link, with its child (the largest answer)" v (Just recordFactBytes))
+           , do
                v ← retainedPer nFacts (ints nFacts) id (\is → pure (Map.fromList [(toShort (BS.append (be64 (fromIntegral i)) (BS.pack [fromIntegral (i + j) | j ← [1 .. maxKeyBytes - 8]])), toShort (BS.pack [fromIntegral (i + j + 3) | j ← [1 .. maxValueBytes]])) | i ← is])) (\m → evaluate (Map.size m))
                pure (Variant "the bound: a 64-byte key with a 64-byte value (not reachable by a valid record)" v (Just (maxKeyBytes + maxValueBytes + readFactOverheadBytes)))
            ]
@@ -279,12 +307,10 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
       | (nm, mk) ←
           [ ("unreachable", \i → FactUnreachable (PageNo (fromInteger (big i))))
           , ("retirable", \i → FactRetirable (PageNo (fromInteger (big i))))
-          , ("not retired", \i → FactNotRetired (PageNo (fromInteger (big i))))
-          , ("not free", \i → FactNotFree (PageNo (fromInteger (big i))))
           , ("gone (version and page)", \i → FactGone (fromInteger (big i)) (PageNo (fromInteger (big (i + 1)))))
           , ("not indexed", \i → FactNotIndexed (PageNo (fromInteger (big i))))
           , ("a reduced chunk", \i → FactChunk i)
-          , ("out of (a page and a root)", \i → FactOutOf (PageNo (fromInteger (big i))) (PageNo (fromInteger (big (i + 1)))))
+          , ("out of (a page, what would own it and its root)", \i → FactOutOf (PageNo (fromInteger (big i))) ByPath (PageNo (fromInteger (big (i + 1)))))
           ]
       ]
     -- MEMOS AND COMPLETED PROOFS: an edit's memo of a neighbouring chain holds its bounds by value, measured at each length of key a tree holds
@@ -311,7 +337,7 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
                pure (Variant "memo made from slices of page buffers, the buffers dropped (bounds not read)" v (Just (factBytesOf (memoOf retireKeyBytes 1))))
            ]
         <> [ do
-               v ← retainedPer 400 (ints 400) id (\is → pure (foldl' (\e i → recordProof (FactUnreachable (PageNo (fromInteger (big i)))) (PageNo (fromInteger (big i))) (foldl' (\e' r → recordFact (FactOutOf (PageNo (fromInteger (big i))) (PageNo (fromInteger (big (i + r))))) e') e [1 .. 16])) (newEdit 0 (emptyWindow memIdent 1)) is)) (\e → evaluate (editFreshBytes e))
+               v ← retainedPer 400 (ints 400) id (\is → pure (foldl' (\e i → recordProof (FactUnreachable (PageNo (fromInteger (big i)))) (PageNo (fromInteger (big i))) (foldl' (\e' r → recordFact (FactOutOf (PageNo (fromInteger (big i))) ByPath (PageNo (fromInteger (big (i + r))))) e') e [1 .. 16])) (newEdit 0 (emptyWindow memIdent 1)) is)) (\e → evaluate (editFreshBytes e))
                pure (Variant "the proofs of completed pages: one fact each, their 16 root units dropped (read before the facts are forced)" v (Just (factBytes + 24)))
            ]
     -- LISTS AND SETS OF PAGE NUMBERS: the replaced pages of an edit are a set, the supply and the loose pages are lists
@@ -329,7 +355,7 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
           v ← retainedPer 100 (ints 100) id (\is → pure [rootsOf full loose i | i ← is]) (\rs → evaluate (sum (map rootsWeight rs)))
           pure (Variant nm v Nothing)
       | (nm, full, loose) ←
-          [ ("every root present, header at its largest, 5 checksums, loose list at its cap", True, looseCap)
+          [ ("every root present, header at its largest, every checksum, loose list at its cap", True, looseCap)
           , ("no root present, loose list at its cap", False, looseCap)
           , ("every root present, loose list empty", True, 0)
           ]
@@ -337,9 +363,9 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
     -- READER PIN: the entry of the map of readers (a key and the pins), every pinned root and checksum present
     mPin ← lazily "Memory.mPin" $ sequence
       [ do
-          v ← retainedPer 1000 (ints 1000) id (\is → pure (Map.fromList [(fromIntegral (big i) ∷ Word64, pinRecord full i) | i ← is])) (\m → evaluate (sum [fromIntegral (pinVersion p) + length (pinCrcs p) + length [() | Just _ ← [pinRuns p, pinLinks p, pinTodo p]] | p ← Map.elems m]))
+          v ← retainedPer 1000 (ints 1000) id (\is → pure (Map.fromList [(fromIntegral (big i) ∷ Word64, pinRecord full i) | i ← is])) (\m → evaluate (sum [fromIntegral (pinVersion p) + sum [fromIntegral c | (_, c) ← pinTrust p] | p ← Map.elems m]))
           pure (Variant nm v Nothing)
-      | (nm, full) ← [("all three roots pinned, three checksums", True), ("no root pinned, no checksum", False)]
+      | (nm, full) ← [("every record root pinned with its checksum", True), ("no root pinned", False)]
       ]
     -- TYPED WRITE: a plan holds the candidate's list, the map the planner builds to canonicalise it and the canonical list, all at once;
     -- every pairing of key and record it accepts is measured, and the populated source-node key and child is the largest
@@ -357,9 +383,7 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
               pages = [(fromIntegral i, densePage tree inner sup' (fromIntegral i)) | i ← ints 300]
           v ← retainedPer 300 pages (BS.length . snd) (\bufs → pure [(PageNo pno, either (error . show) id (decodePage ident0 total (PageNo pno) bs >>= parsedNode)) | (pno, bs) ← bufs]) (\ns → evaluate (sum [parsedNodeWeight n | (_, n) ← ns]))
           pure (Variant (nm <> (if inner then ", internal, " else ", leaf, ") <> show (entriesOf bs0) <> " entries") v Nothing)
-      | (tree, nm, sup) ← treeSupplies
-      , inner ← [False, True]
-      , tree /= TreeLinks || nm == "links, source keys, children" || not inner
+      | (tree, nm, sup, inner) ← pageShapes
       ]
     -- PAGE STATE: an entry of the active transaction's map; the states are nullary, so every one costs the same
     mState ← lazily "Memory.mState" $ sequence
@@ -397,11 +421,11 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
           v ← retainedPer nFacts (ints nFacts) id (\is → pure (factsOf (Fingerprint memIdent 1 [] []) [] (ReadSet [(KeyLink (SrcNode (compKey 3 i)), Just (RecChild (SrcNode (compKey 3 (i + 7))))) | i ← is] [] [] [] []))) (\fx → evaluate (factsRetainedBytes fx))
           pure (Variant "N packed read facts, the largest kind (a source key and a source child)" v (Just (BS.length (encodeKey (KeyLink (SrcNode (compKey 3 1)))) + BS.length (encodeValue memPalette (RecChild (SrcNode (compKey 3 8)))) + readFactOverheadBytes)))
       , do
-          v ← retainedPer 20000 (ints 20000) id (\is → pure (factsOf (Fingerprint memIdent 1 [] []) [FactGone (fromInteger (big i)) (PageNo (fromInteger (big (i + 1)))) | i ← is] (ReadSet [] [] [] [] []))) (\fx → evaluate (factsRetainedBytes fx))
+          v ← retainedPer 20000 (ints 20000) id (\is → pure (factsOf (Fingerprint memIdent 1 [] []) [FactOutOf (PageNo (fromInteger (big i))) ByPath (PageNo (fromInteger (big (i + 1)))) | i ← is] (ReadSet [] [] [] [] []))) (\fx → evaluate (factsRetainedBytes fx))
           pure (Variant "N proof facts, a list (the largest constructor)" v (Just factBytes))
       , do
-          v ← retainedPer 200 (ints 200) id (\is → pure [Fingerprint ident0 (fromInteger (big i)) [(PageNo (fromInteger (big (i + k))), fromInteger (big (i + k))) | k ← [1 .. 5]] [(fromInteger (big (i + 10 * q)), [(PageNo (fromInteger (big (i + q + k))), fromInteger (big (i + q + k))) | k ← [1 .. 3]]) | q ← [1 .. maxReaders]] | i ← is]) (\fs → evaluate (sum [fromIntegral ver + length rs + sum [length ps | (_, ps) ← pins] | Fingerprint _ ver rs pins ← fs]))
-          pure (Variant "one fingerprint at its worst: 5 root checksums and 16 pinned versions of 3 roots" v (Just fingerprintBytes))
+          v ← retainedPer 200 (ints 200) id (\is → pure (map worstFingerprint is)) (\fs → evaluate (sum [fromIntegral ver + sum [fromIntegral n + fromIntegral c | (PageNo n, c) ← rs] + sum [fromIntegral v' + sum [fromIntegral n + fromIntegral c | (PageNo n, c) ← ps] | (v', ps) ← pins] | Fingerprint _ ver rs pins ← fs]))
+          pure (Variant "the fingerprint of a live build with every reader on a version of its own" v (Just fingerprintBytes))
       ]
     -- TYPED READ IN FLIGHT: what #661 holds while a read phase runs: the record read (as Haskell values), the map it keeps it in and the
     -- ascending list it is handed over as, all alive together
@@ -432,14 +456,14 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
       [ Row "window page (buffer + map entry)" "a 4,096-byte validated buffer whatever the page says: every tree, leaf and internal, measured; they differ by no more than their map entry" Nothing windowPageBytes mPage
       , Row "probe (map entry + key)" "the longest key a valid page holds is 52 bytes (the links tree); the bound a page could carry is 64 (maxKeyBytes), measured too" (Just "key of 64 bytes") probeBytes mProbe
       , Row "read fact, packed (key + value + entry)" "the longest valid key (52) with the longest valid value (53, a child that is a source node); encoded, so the optional coordinates of the typed form do not matter; the bound (64 + 64) is measured too" Nothing recordFactBytes mFact
-      , Row "proof fact in a Set" "the constructor with the most fields: a version and a page" (Just "gone (version and page)") factBytes mProof
+      , Row "proof fact in a Set" "the constructor with the most fields: a page, what would own it and its root" (Just "out of (a page, what would own it and its root)") factBytes mProof
       , Row "memo of a neighbouring chain, and the facts of completed proofs" "a memo holds the bounds of a chain by value: the longest key a record tree holds (64 bytes) at both ends; the facts of a completed page's proof are one each" (Just "memo of a chain, bounds of 64 bytes") (factBytesOf (memoOf maxKeyBytes 1)) mMemo
       , Row "page-number list cell (supply, loose pages)" "a cons cell and a boxed number" Nothing pageListCellBytes (take 1 mCell)
       , Row "page-number set element (the replaced pages of an edit)" "a map node, the boxed number and the pointers" Nothing pageSetElemBytes (drop 1 mCell)
-      , Row "root set at the loose cap" "every Maybe root present, the header at its largest, five checksums, the loose list at its cap of 1,024 distinct pages" (Just "every root present, header at its largest, 5 checksums, loose list at its cap") rootRecordBytes mRoots
-      , Row "reader pin (map entry + pins)" "all three pinned roots present and three checksums" (Just "all three roots pinned, three checksums") readerRecordBytes mPin
+      , Row "root set at the loose cap" "every Maybe root present, the header at its largest, five checksums, the loose list at its cap of 1,024 distinct pages" (Just "every root present, header at its largest, every checksum, loose list at its cap") rootRecordBytes mRoots
+      , Row "reader pin (map entry + pins)" "every record root pinned with its checksum, and the pinned version's header" (Just "every record root pinned with its checksum") readerRecordBytes mPin
       , Row "typed write (key + record, the candidate's list, the planner's map and its canonical list)" "a source-node key and a source-node child, each with all three optional coordinates populated: the key and the value are the two largest constructors of their types" (Just "source-node key, 3 parameters with child, source node, 3 parameters") writeRetainedBytes mWrite
-      , Row "parsed node in the hot set (with its list cell, tuple and page number)" "the densest valid page of any tree: the free tree's 8 + 8 byte extents give 225 entries; the table prints every tree and kind" Nothing hotNodeBytes mHot
+      , Row "parsed node in the hot set (with its list cell, tuple and page number)" "the densest valid page of any tree: 270 boundary changes fill a leaf of the pending tree; the table prints every tree and kind" Nothing hotNodeBytes mHot
       , Row "page-state map entry of the active transaction" "every state is nullary: one cost" Nothing pageStateEntryBytes mState
       , Row "overlay page (packed payload + what holds it)" "a leaf packs to its page payload; an internal page packs each entry one byte larger, so the shortest separator gives the most entries" Nothing overlayPageWorstBytes mOverlay
       , Row "written page (the plan's list entry: cons, tuple, page number, pinned buffer)" "a 4,096-byte pinned buffer whatever the page says; tree leaf, internal and list page measured" Nothing writtenPageBytes mWritten
@@ -477,6 +501,7 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
     (big 1 > 4000000000000000000, big 1 /= big 2) `shouldBe` (True, True)
   it "the shortest key any tree holds is minKeyBytes (the densest internal page, and so the largest overlay page, follows from it)" $ do
     let lengths = [BS.length (encodeKey (todoKey 5)), BS.length (fst (encodeFree 5 1)), BS.length (versionKey 5), BS.length (retiredKey (PageNo 5)), BS.length (encodeKey (runKey 1 1 1)), BS.length (encodeKey (linkKey (srcNode 1 1 1)))]
+          <> [BS.length (fst (areaEntries (tileAt 1 1 1) (3, 3, 3))), BS.length (encodeBound Content AxisX 1), BS.length (encodeWorkKey WorkProgress), BS.length (privatePageKey PageMade (PageNo 1))]
     minimum lengths `shouldBe` minKeyBytes
     maxPackedPayloadBytes `shouldBe` pagePayloadBytes + pagePayloadBytes `div` (1 + minKeyBytes + innerEntryTail)
   it "the worst overlay of a plan dominates the largest packed page, for every plan that writes up to a transaction's pages" $ do
@@ -511,12 +536,19 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
         (maxTypedReads * typedReadBytes + fixed <= txnRamLimit, (maxTypedReads + 1) * typedReadBytes + fixed > txnRamLimit) `shouldBe` (True, True)
       other → expectationFailure ("expected one typed-read row, found " <> show (length other))
   it "a Facts value of N read facts and N proof facts retains no more than factsRetainedBytes says (measured on one value, accounted on another)" $ do
-    let fingerprintOf salt = Fingerprint ident0 (fromInteger (big salt)) [(PageNo (fromInteger (big (salt + k))), fromInteger (big (salt + k))) | k ← [1 .. 5]] [(fromInteger (big (salt + 10 * q)), [(PageNo (fromInteger (big (salt + q + k))), fromInteger (big (salt + q + k))) | k ← [1 .. 3]]) | q ← [1 .. maxReaders]]
-        mkFacts salt = factsOf (fingerprintOf salt) [FactGone (fromInteger (big (i + salt))) (PageNo (fromInteger (big (i + salt + 1)))) | i ← [1 .. maxProofFacts]] (ReadSet [(KeyLink (SrcNode (compKey 3 (i + salt))), Just (RecChild (SrcNode (compKey 3 (i + salt + 7))))) | i ← ints nFacts] [] [] [] [])
+    let mkFacts salt = factsOf (worstFingerprint salt) [FactGone (fromInteger (big (i + salt))) (PageNo (fromInteger (big (i + salt + 1)))) | i ← [1 .. maxProofFacts]] (ReadSet [(KeyLink (SrcNode (compKey 3 (i + salt))), Just (RecChild (SrcNode (compKey 3 (i + salt + 7))))) | i ← ints nFacts] [] [] [] [])
     measured ← retainedPer 1 [()] (const 0) (\_ → pure (mkFacts 1)) (\fx → evaluate (factsRetainedBytes fx))
     let accounted = factsRetainedBytes (mkFacts 100000)
     printLine ("MEMORY a Facts value of " <> show nFacts <> " read facts and " <> show maxProofFacts <> " proof facts: retains " <> show (round measured ∷ Int) <> " B, accounted " <> show accounted <> " B")
     (measured <= fromIntegral accounted, accounted <= maxReadFactBytes + maxProofFacts * factBytes + fingerprintBytes) `shouldBe` (True, True)
+  it "a range read holds none of the entries it has passed: between two thousand of them the live heap grows by less than a parsed node" $ do
+    let tree = foldM (\root (k, v) → insertKey TreeRuns root k v) Nothing [(encodeKey (runKey 0 0 (100 * toInteger i)), encodeValue memPalette (runRec (100 * toInteger i + 3))) | i ← [1 .. 3000 ∷ Int]]
+    case runM (tree >>= \root → foldKeys TreeRuns root False BS.empty Nothing maxBound passing (Passed 0 0 0)) (newEdit maxBound (emptyWindow ident0 0)) of
+      Right (Passed n early late, _) → do
+        n `shouldBe` 3000
+        printLine ("MEMORY a range read between its 900th and its 2,900th entry: " <> show (toInteger late - toInteger early) <> " B")
+        toInteger late - toInteger early `shouldSatisfy` (< toInteger hotNodeBytes)
+      Left why → expectationFailure (show why)
   it "the read facts at their ceiling retain no more than the ceiling: N of them, near maxReadFactBytes, in total" $ do
     mTotal ← lazily "Memory.mTotal" (retainedPer 1 [()] (const 0) (\_ → pure (windowCheckpoint (factsOf (Fingerprint memIdent 1 [] []) [] (ReadSet [(KeyLink (SrcNode (compKey 3 i)), Just (RecChild (SrcNode (compKey 3 (i + 7))))) | i ← ints nFacts] [] [] [] [])) (emptyWindow memIdent 1))) (\w → evaluate (windowReadFactCount w)))
     printLine ("MEMORY read facts at the ceiling: " <> show nFacts <> " facts retain " <> show (round mTotal ∷ Int) <> " B of " <> show maxReadFactBytes)
@@ -524,6 +556,8 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
     unless (nFacts > 0) (expectationFailure "no facts")
   where
     ints n = [1 .. n] ∷ [Int]
+    -- a live build, with every reader on a version of its own
+    worstFingerprint salt = fingerprintOf ident0 (rootsOf True salt 0) [pinRecord True (salt + 100 * q) | q ← [1 .. maxReaders]]
     -- what the floor lookups of the core retain when they SUCCEED, one for each number with the given payload: the answer in its floor
     -- map (under the column and a level in the run) and the run it names in its record map (under its own key, the column and the lower
     -- end), and both maps again as the ascending lists the read set is handed over as, all alive together
@@ -559,10 +593,9 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
     factWeight f = case f of
       FactUnreachable (PageNo p) → fromIntegral p
       FactRetirable (PageNo p) → fromIntegral p
-      FactNotRetired (PageNo p) → fromIntegral p
-      FactNotFree (PageNo p) → fromIntegral p
+      FactReleasable (PageNo p) → fromIntegral p
       FactGone v (PageNo p) → fromIntegral (v + p)
-      FactOutOf (PageNo a) (PageNo b) → fromIntegral (a + b)
+      FactOutOf (PageNo a) owner (PageNo b) → (if owner == ByPath then 0 else 1) + fromIntegral (a + b)
       FactNotIndexed (PageNo p) → fromIntegral p
       FactChunk n → n
       FactEdge _ side (PageNo p) crc lo hi lvl → fromEnum side + fromIntegral p + fromIntegral crc + maybe 0 SBS.length lo + maybe 0 SBS.length hi + lvl
@@ -585,26 +618,48 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
             , rTodo = pg 3
             , rFree = pg 4
             , rRetire = pg 5
+            , rOrder = pg 15
+            , rPending = pg 16
+            , rHeld = fromInteger (big i)
+            , rFinished = fromInteger (big (i + 6))
+            , rWork = pg 17
+            , rPrivate = if full then Building (SBS.pack [fromIntegral (i + k) | k ← [1 .. 61]]) (pinRecord True i) (Just (Writing i (takenOne i))) else NoBuild
             , rHeader = headerOf i
             , rHw = fromInteger (big (i + 6))
             , rFreePages = fromInteger (big (i + 7))
             , rLivePages = fromInteger (big (i + 8))
             , rRetiredPages = fromInteger (big (i + 9))
             , rLoose = [PageNo (fromInteger (big (i * 2000 + j))) | j ← [1 .. loose]]
-            , rRootCrcs = if full then [(t, fromInteger (big (i + k))) | (k, t) ← zip [10 ..] [TreeRuns, TreeLinks, TreeTodo, TreeFree, TreeRetire]] else []
+            , rRootCrcs = rootCrcs (if full then [(t, fromInteger (big (i + k))) | (k, t) ← zip [10 ..] allTrees] else [])
             }
-    rootsWeight r = fromIntegral (rVersion r) + sum [fromIntegral q | PageNo q ← rLoose r] + sum [fromIntegral c | (_, c) ← rRootCrcs r] + length [() | Just _ ← [rRuns r, rLinks r, rTodo r, rFree r, rRetire r]] + hBytes (rHeader r) + fromIntegral (hHead (rHeader r))
+    -- a cursor past the one write of a finished preparation
+    takenOne ∷ Int → ClosureTaken
+    takenOne i =
+      let hdr = headerOf i
+          finished = ClosureProgress (hAuthority hdr) [] Complete 0 0 0 1 0 0 0 0 0
+          output = (WorkOutput (KeyLink (SrcNode (compKey 3 i))), WorkWrites Nothing)
+          private = WorkProvider (const (WorkFound (WorkState finished))) (const (WorkFound output))
+       in case closureOpen hdr private >>= closureOutput hdr private . snd of
+            Right (Just (_, taken)) → taken
+            other → error (show other)
+    privateWeight = \case
+      Building request p taken → SBS.length request + length [() | t ← allTrees, Just _ ← [pinRootOf t p]] + hBytes (pinHeader p) + maybe 0 (\case Opening → 0; Clearing n t → n + takenWrites t; Writing n t → n + takenWrites t + maybe 0 (BS.length . encodeKey) (takenAfter t)) taken
+      _ → 0
+    rootsWeight r = privateWeight (rPrivate r) + fromIntegral (rVersion r) + sum [fromIntegral q | PageNo q ← rLoose r] + sum [fromIntegral c | (_, c) ← crcList (rRootCrcs r)] + length [() | Just _ ← map (rootOf r) allTrees] + hBytes (rHeader r) + fromIntegral (hHead (rHeader r))
     headerOf i = Header (Authority (ArenaId (fromInteger (big i))) (Revision (fromInteger (big (i + 1)))) (Revision (fromInteger (big (i + 2)))) (Revision (fromInteger (big (i + 3))))) (fromInteger (big (i + 4))) (fromInteger (big (i + 5))) (fromInteger (big (i + 6))) False False (fromInteger (big (i + 7)))
     pinRecord full i =
       Pins
         { pinVersion = fromInteger (big i)
-        , pinRuns = if full then Just (PageNo (fromInteger (big (i + 1)))) else Nothing
-        , pinLinks = if full then Just (PageNo (fromInteger (big (i + 2)))) else Nothing
-        , pinTodo = if full then Just (PageNo (fromInteger (big (i + 3)))) else Nothing
-        , pinCrcs = if full then [(t, fromInteger (big (i + k))) | (k, t) ← zip [4 ..] [TreeRuns, TreeLinks, TreeTodo]] else []
+        , pinRunsRef = pinned full i 1
+        , pinLinksRef = pinned full i 2
+        , pinTodoRef = pinned full i 3
+        , pinOrderRef = pinned full i 4
+        , pinPendingRef = pinned full i 5
         , pinHw = fromInteger (big (i + 8))
         , pinHeader = Header (Authority (ArenaId (fromInteger (big i))) (Revision (fromInteger (big (i + 1)))) (Revision (fromInteger (big (i + 2)))) (Revision (fromInteger (big (i + 3))))) (fromInteger (big (i + 4))) (fromInteger (big (i + 5))) (fromInteger (big (i + 6))) True True (fromInteger (big (i + 7)))
+        , pinFinished = fromInteger (big (i + 9))
         }
+    pinned full i k = if full then RootRef (PageNo (fromInteger (big (i + k)))) (fromInteger (big (i + k + 5))) else NoRoot
     parsedNodeOf tree inner sup = either (error . show) id (parsedNode (Page tree (if inner then 1 else 0) (PageNo 1) (denseBodyOf tree inner sup)))
 
 data OverlayPair = OverlayPair !(IntMap.IntMap Stored) !(IntMap.IntMap Int)

@@ -16,6 +16,7 @@ module Test.TerrainRuntime.Store.Scenes
   , mixedWallA
   , mixedWallB
   , limitsWith
+  , limitsSpec
   , envFor
   , Run (..)
   , newRun
@@ -105,19 +106,20 @@ mixedWallA = [(1, 0, z) | z ← [5 .. 7]]
 mixedWallB = [(9, 0, z) | z ← [5 .. 7]]
 
 limitsWith ∷ Integer → DiscoveryLimits
-limitsWith batch = either (error . show) id (mkDiscoveryLimits spec)
-  where
-    spec =
-      DiscoverySpec
-        { specBatchUpdates = batch
-        , specInspectedRecords = 100000
-        , specDeltaRecords = 100000
-        , specDeltaBytes = 1048576
-        , specScratchBytes = 4194304
-        , specPendingObligations = 65536
-        , specRetainedBytes = 50331648
-        , specBoundaryFaces = 1024
-        }
+limitsWith = either (error . show) id . mkDiscoveryLimits . limitsSpec
+
+limitsSpec ∷ Integer → DiscoverySpec
+limitsSpec batch =
+  DiscoverySpec
+    { specBatchUpdates = batch
+    , specInspectedRecords = 100000
+    , specDeltaRecords = 100000
+    , specDeltaBytes = 1048576
+    , specScratchBytes = 4194304
+    , specPendingObligations = 65536
+    , specRetainedBytes = 50331648
+    , specBoundaryFaces = 1024
+    }
 
 envFor ∷ DiscoveryLimits → Scene → Env
 envFor limits scene = case mkSource defaultSourceLimits (sceneSpec scene) of
@@ -161,7 +163,7 @@ removeCell run tile = do
     (Right NoChange, NoWork) → Right run
     (Right (Staged cand), Planned plan) → do
       ref' ← either (Left . ("reference apply: " <>) . show) Right (applyCandidate cand (runRef run))
-      h' ← commitPlan h plan
+      h' ← commitPlan h plan >>= foldHeld
       let run' = run {runH = h', runRef = ref', runPlans = plan : runPlans run}
       compareRecords (retainedRecords ref') h'
       checkH h'
@@ -180,7 +182,7 @@ narrowCell run tile target = do
     (Right NarrowRefused, NoWork) → Right run
     (Right (NarrowStaged cand), Planned plan) → do
       ref' ← either (Left . ("reference apply: " <>) . show) Right (applyCandidate cand (runRef run))
-      h' ← commitPlan h plan
+      h' ← commitPlan h plan >>= foldHeld
       let run' = run {runH = h', runRef = ref', runPlans = plan : runPlans run}
       compareRecords (retainedRecords ref') h'
       checkH h'
@@ -208,7 +210,7 @@ batchStepWith planWith run0 = do
         Progress c _ → Right c
         other → Left ("reference did not progress: " <> show other)
       ref' ← either (Left . show) Right (applyCandidate cand (runRef run))
-      h' ← commitPlan h plan
+      h' ← commitPlan h plan >>= foldHeld
       compareRecords (retainedRecords ref') h'
       checkH h'
       Right (run {runH = h', runRef = ref', runPlans = plan : runPlans run}, True)
@@ -230,7 +232,7 @@ knowledgeThrough h q = go (storeWindow (hStore h)) (0 ∷ Int)
   where
     go w n
       | n > 500 = Left "query did not settle"
-      | otherwise = case either (const (Left (MissingRecord (KeyTodo 0)))) (\prov → observedValue (q prov)) (providerAt (hStore h) w) of
+      | otherwise = case either (const (Left (MissingRecord (LookupRecord (KeyTodo 0))))) (\prov → observedValue (q prov)) (providerAt (hStore h) w) of
           Right a → Right a
           Left (MissingRecord key) → case missingAt (hStore h) w key of
             Right (Right (Just p)) → case diskRead (hDisk h) p of
@@ -309,7 +311,7 @@ placeCells run entries = do
     (Right PlaceInvalid, PlacedInvalid) → Right NotPlanned
     (Right (PlaceStaged cand), PlacedBy (Planned plan)) → do
       ref' ← either (Left . ("reference apply: " <>) . show) Right (applyCandidate cand (runRef run))
-      h' ← commitPlan h plan
+      h' ← commitPlan h plan >>= foldHeld
       let run' = run {runH = h', runRef = ref', runPlans = plan : runPlans run}
       compareRecords (retainedRecords ref') h'
       if storeHeader (hStore h') == retainedHeader ref' then Right () else Left ("headers differ: " <> show (storeHeader (hStore h'), retainedHeader ref'))

@@ -32,10 +32,10 @@ import Hetoimasia.Terrain.Runtime.Storage.Internal.Native (NativeOp (..))
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Service (ReadMode (..))
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Types (Errno (..), WorkClass (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format (PageNo (..), TreeId (..))
-import Hetoimasia.Terrain.Runtime.Store.Internal.Model (Condition (..), Store, acquireReader, publish, storeConfig, storeRoots, storeVersion)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Model (Condition (..), Store, acquireReader, publish, storeConfig, storeRoots, storeVersion, upkeepOwed)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan (plPages)
-import Hetoimasia.Terrain.Runtime.Store.Internal.Protocol (narrowingPlanner, removalPlanner)
-import Hetoimasia.Terrain.Runtime.Store.Internal.State (maxReaders, rHw)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Protocol (maintenancePlanner, narrowingPlanner, removalPlanner)
+import Hetoimasia.Terrain.Runtime.Store.Internal.State (maxEditWrites, maxPendingEntries, maxReaders, rHeld, rHw)
 import Test.Hspec
 import Test.TerrainRuntime.Storage.Harness
   ( Act (..)
@@ -89,6 +89,21 @@ removeAndPublish io store tile = do
     Finished d → pure (Left d)
     Blocked _ → fail "settle returned a wait"
     More → fail "settle returned a step"
+
+-- | Remove one cell as the owner does: maintenance makes room for the next edit before anything else.
+removeMaintained ∷ Io → Store → TileCoord → IO Store
+removeMaintained io store0 tile = removeAndPublish io store0 tile >>= either (\d → fail ("a removal ended without publishing: " <> show d)) (maintained io)
+
+-- | Maintenance transactions until there is room for one more edit.
+maintained ∷ Io → Store → IO Store
+maintained io store
+  | not (upkeepOwed store) = pure store
+  | otherwise = do
+      (store', _, progress) ← settle io store (start store (maintenancePlanner store))
+      case progress of
+        ReadyToPublish tid _ → either (fail . show) (maintained io . snd) (publish tid store')
+        Finished d → fail ("maintenance ended as " <> show d)
+        _ → fail "settle returned a step or a wait"
 
 -- | Narrow one cell to a corner mask through the runner and publish when it is ready, as 'removeAndPublish' does.
 narrowAndPublish ∷ Io → Store → TileCoord → CornerMask → IO (Either Done Store)
@@ -186,6 +201,18 @@ spec = describe "the owner's transaction runner, through the production storage 
           isJust (runTxnId run) `shouldBe` True
           length (plPages plan) `shouldSatisfy` (> 0)
         other → expectationFailure ("not ready: " <> show (finishedOf other))
+  it "commits every edit in one transaction past the boundary changes one leaf holds, with the room for the largest edit made after each commit" $
+    withArena $ \_ io store0 → do
+      let edits store [] = pure (store, 0)
+          edits store (t : rest) = do
+            edited ← removeAndPublish io store t >>= either (\d → fail ("an edit ended as " <> show d)) pure
+            storeVersion edited `shouldBe` storeVersion store + 1
+            ready ← maintained io edited
+            maxPendingEntries - rHeld (storeRoots ready) `shouldSatisfy` (>= 14 * maxEditWrites)
+            fmap (+ (if upkeepOwed edited then 1 else 0)) <$> edits ready rest
+      (_, filled) ← edits store0 [tileAt (4 * i) (4 * i + 1) (-3 * i - 2) | i ← [0 .. 59]]
+      -- commits that left less room than that were followed by more edits
+      filled `shouldSatisfy` (> (1 ∷ Int))
   it "writes exactly the plan's pages to the file, at the plan's page numbers" $
     withArena $ \env io store → do
       (store', _, progress) ← settle io store (start store (removalPlanner sceneEnv store (tileAt 2 2 3)))
@@ -319,9 +346,9 @@ spec = describe "the owner's transaction runner, through the production storage 
             columns = [columnAt 3 2, columnAt 2 2, columnAt 9 9]
         (store, ref) ← foldM
           ( \(s, r) tile → do
-              out ← removeAndPublish io s tile
+              s' ← removeMaintained io s tile
               r' ← refRemove r tile
-              either (\d → fail ("a removal ended without publishing: " <> show d)) (\s' → pure (s', r')) out
+              pure (s', r')
           )
           (store0, newRetained (ArenaId 1))
           tiles
@@ -339,16 +366,16 @@ spec = describe "the owner's transaction runner, through the production storage 
           Right _ → expectationFailure "more readers than the store allows were taken"
     it "restarts a read that fills a small window with fewer records, and fails closed below what one lookup needs" $
       withArena $ \_ io store0 → do
-        let tiles = [tileAt x 2 3 | x ← [0 .. 999]]
+        let tiles = [tileAt x 2 3 | x ← [0 .. 599]]
         (store, ref) ← foldM
           ( \(s, r) tile → do
-              out ← removeAndPublish io s tile
+              s' ← removeMaintained io s tile
               r' ← refRemove r tile
-              either (\d → fail ("a removal ended without publishing: " <> show d)) (\s' → pure (s', r')) out
+              pure (s', r')
           )
           (store0, newRetained (ArenaId 1))
           tiles
-        let columns = [columnAt x 2 | x ← [0, 400, 999]]
+        let columns = [columnAt x 2 | x ← [0, 300, 599]]
         -- the pages a full-width ranged read touches when the reader may pin all it may
         (_, wide, widePeak) ← gatherRuns io gatherPinLimit store columns
         wide `shouldBe` Right (refRuns ref columns)
@@ -370,8 +397,7 @@ spec = describe "the owner's transaction runner, through the production storage 
     it "ends a column with no runs at the first key of a later column: the read keeps nothing and reads no more pages than a read of that later column" $
       withArena $ \env io store0 → do
         store ← foldM
-          ( \s tile → removeAndPublish io s tile >>= either (\d → fail ("a removal ended without publishing: " <> show d)) pure
-          )
+          (removeMaintained io)
           store0
           [tileAt x 2 3 | x ← [0 .. 519]]
         let readCount = atomically (countEvents (envProbe env) isRead)

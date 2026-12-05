@@ -476,8 +476,8 @@ spec = describe "pinned readers, retirement and reclamation" $ do
       other → expectationFailure ("a header-only plan was expected, got " <> take 200 (show other))
   it "charges the proof that a retired page is absent from the index at exactly its cost: one committed leaf, no neighbouring chain, no checkpoint" $ do
     -- a tree of one leaf has no neighbour to read, so the plan that replaces the leaf makes no memo: the facts it holds are proofs, each of a
-    -- known cost and a count the fixture knows without the ledger: one for the committed page it replaced (absent from the index), and for each
-    -- page it writes below the used space three (unreachable, not retired, not free) when the loose list supplies it, two when an extent does
+    -- known cost and a count the fixture knows without the ledger: one for each committed page it replaced (absent from the index), and one for
+    -- each page it writes below the used space (no owner but the allocator)
     let first = runKey 1 0 10
         keys = first : [runKey 1 (toInteger i) 10 | i ← [1 .. 4 ∷ Int]]
         commit hh ups = do
@@ -492,11 +492,11 @@ spec = describe "pinned readers, retirement and reclamation" $ do
     case planned of
       Planned pl → do
         let m = plMeasure pl
-        (cps, mReplacedRecord m) `shouldBe` (0, 1)
+        -- the leaf of the run and the leaf of the boundary changes
+        (cps, mReplacedRecord m) `shouldBe` (0, 2)
         -- the held facts are those proofs at their accounted cost, and the charge is exactly its parts
         let underUsed = length [() | (PageNo q, _) ← plPages pl, q < rHw (storeRoots (hStore h))]
-            fromLoose = length [() | (pg, _) ← plPages pl, pg `elem` rLoose (storeRoots (hStore h))]
-            proofs = mReplacedRecord m + 3 * fromLoose + 2 * (underUsed - fromLoose)
+            proofs = mReplacedRecord m + underUsed
         (underUsed > 0, mFactBytes m) `shouldBe` (True, factBytes * proofs)
         ramDecodedCopies (mRam m) `shouldBe` windowBytes w + windowProbesBytes w + factBytes * proofs + mOverlayBytes m
       other → expectationFailure ("a plan was expected, got " <> take 200 (show other))

@@ -130,6 +130,7 @@ accepted =
   , ("accepts and runs a client that validates limits and drives the residency model through its public interface", residencyClient, residencyOutput)
   , ("accepts and runs a client that validates limits and compiles source connectivity through its public interface", connectivityClient, connectivityOutput)
   , ("accepts and runs a client that stages a removal, runs discovery and reads knowledge through the public interface", discoveryClient, discoveryOutput)
+  , ("accepts and runs a client that prepares a closure and reads its candidate from the private records and the header", closureClient, closureOutputs)
   ]
 
 -- | The modules hidden inside the main library.
@@ -200,6 +201,8 @@ constructors =
   , ("Env", ["import Hetoimasia.Terrain.Discovery (Env (Env))"], [])
   , ("Candidate", ["import Hetoimasia.Terrain.Discovery (Candidate (Candidate))"], [])
   , ("Retained", ["import Hetoimasia.Terrain.Discovery (Retained (Retained))"], [])
+  , ("ClosureTaken", ["import Hetoimasia.Terrain.Discovery (ClosureTaken (ClosureTaken))"], [])
+  , ("WorkRecord", ["import Hetoimasia.Terrain.Discovery (WorkRecord (WorkState))"], [])
   ]
 
 -- | A value forged by applying a private constructor the client never imported.
@@ -585,6 +588,54 @@ discoveryClient =
     , "          other -> print other"
     , "    _ -> putStrLn \"unexpected\""
     ]
+
+-- | A shaft under open ground is plugged, one step at a time.
+closureClient :: String
+closureClient =
+  unlines
+    [ "module Main (main) where"
+    , ""
+    , "import Hetoimasia.Terrain.Cell"
+    , "import Hetoimasia.Terrain.Changes (CellReplacement (..))"
+    , "import Hetoimasia.Terrain.Connectivity (defaultConnectivityLimits, prepareConnectivity)"
+    , "import Hetoimasia.Terrain.Coordinate"
+    , "import Hetoimasia.Terrain.Discovery"
+    , "import Hetoimasia.Terrain.Residency (ArenaId (..))"
+    , "import Hetoimasia.Terrain.Shape (mkShapeId)"
+    , "import Hetoimasia.Terrain.Source"
+    , ""
+    , "main :: IO ()"
+    , "main = do"
+    , "  let definition = SourceSpec [\"stone\"] [LayerSpec Nothing (Just 4) \"stone\" 0] [PatchSpec 2 2 (-3) 4 SpecAir]"
+    , "  case (mkSource defaultSourceLimits definition, tileCoord 2 2 0, mkMaterialId \"stone\", mkShapeId 0) of"
+    , "    (Right source, Right plug, Right stone, Right block) -> case prepareConnectivity defaultConnectivityLimits source of"
+    , "      Left e -> print e"
+    , "      Right (compiled, _) -> do"
+    , "        let env = mkEnv defaultDiscoveryLimits source compiled"
+    , "            fresh = newRetained (ArenaId 1)"
+    , "            header = retainedHeader fresh"
+    , "            provider = retainedProvider fresh"
+    , "            allow = allowanceOf defaultDiscoveryLimits"
+    , "            candidate = closureCandidate header . backingProvider"
+    , "            go backing = case stepClosure env header provider (backingProvider backing) allow of"
+    , "              Right (ClosureAdvanced writes) -> go (applyWork writes backing)"
+    , "              Right ClosureFinished -> case candidate backing of"
+    , "                Left e -> print e"
+    , "                Right c -> case applyCandidate c fresh of"
+    , "                  Left e -> print e"
+    , "                  Right cut -> print (fmap (== Solid stone block) (observedValue (queryResolvedCell env (retainedProvider cut) plug)))"
+    , "              other -> print other"
+    , "        case beginClosure env header provider allow [CellReplacement plug Air (Solid stone block)] of"
+    , "          Right (ClosureBegun writes) -> do"
+    , "            let begun = applyWork writes emptyBacking"
+    , "            putStrLn (either show (const \"accepted\") (candidate begun))"
+    , "            go begun"
+    , "          other -> print other"
+    , "    _ -> putStrLn \"unexpected\""
+    ]
+
+closureOutputs :: [String]
+closureOutputs = ["ClosureNotFinished", "Right True"]
 
 discoveryOutput :: [String]
 discoveryOutput =

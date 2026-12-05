@@ -91,7 +91,7 @@ findExact256 h keys = case [r | off ← [0, 7, 13, 29, 41, 53, 3, 19, 31, 47], R
     planPages off k = (\(p, _, _) → p) <$> fillWith h (\w → planDeltaPinned relaxed (hCfg h) (hIdent h) (storeRoots (hStore h)) (pinnedRoots (hStore h)) w Ordinary (deltaFor (hStore h) True False 1 (spread keys 60 off k)))
     pagesFor off k = case planPages off k of
       Right (Planned p) → Right (mPagesWritten (plMeasure p), Just p)
-      Right (Refused (Capacity (TxnPagesExceeded n))) → Right (n, Nothing)
+      Right (Refused (Capacity (TxnPagesExceeded n _))) → Right (n, Nothing)
       other → Left (show other)
     -- the page count never decreases as writes are added: bisect for the first k past 256
     bisect off lo hi
@@ -208,11 +208,11 @@ spec = describe "transaction bounds, exactly and one past, and work independent 
     case run fitN of
       Planned p → ramTotal (mRam (plMeasure p)) `shouldSatisfy` (<= txnRamLimit)
       other → expectationFailure (show other)
-    run (fitN + 1) `shouldBe` Refused (Capacity (WindowBytesExceeded ((fitting + 1) * windowPageBytes)))
+    run (fitN + 1) `shouldBe` Refused (Capacity (WindowBytesExceeded ((fitting + 1) * windowPageBytes) maxWindowBytes))
     case tight (windowOf 5) Ordinary d of
       Planned _ → pure ()
       other → expectationFailure (show other)
-    tight (windowOf 6) Ordinary d `shouldBe` Refused (Capacity (WindowExceeded 6))
+    tight (windowOf 6) Ordinary d `shouldBe` Refused (Capacity (WindowExceeded 6 5))
   it "holds a window of dense pages in memory close to what it accounts" $ do
     enabled ← getRTSStatsEnabled
     enabled `shouldBe` True
@@ -250,7 +250,7 @@ spec = describe "transaction bounds, exactly and one past, and work independent 
         disk = foldl (\dk pg → diskWrite (pgNo pg) (either (error . show) id (encodePage ident0 pg)) dk) (hDisk h0) pages
         total = fromIntegral (length pages) ∷ Word64
         roots0 = storeRoots (hStore h0)
-        roots = roots0 {rVersion = 1, rRuns = Just (PageNo (fromIntegral leaves + 2)), rHw = total, rLivePages = total, rRootCrcs = [(TreeRuns, childCrc (childOf rootPage))]}
+        roots = roots0 {rVersion = 1, rRuns = Just (PageNo (fromIntegral leaves + 2)), rHw = total, rLivePages = total, rRootCrcs = rootCrcs [(TreeRuns, childCrc (childOf rootPage))]}
         store = storeFromRoots (hCfg h0) ident0 roots
         h = h0 {hStore = store, hDisk = disk}
         delta = deltaFor store True False 1 [(leafKey l 5, Just (runRec 509)) | l ← [0 .. leaves - 1]]
@@ -285,7 +285,7 @@ spec = describe "transaction bounds, exactly and one past, and work independent 
       other → expectationFailure ("192 no-op writes were not planned: " <> take 200 (show other))
     -- one more is outside the worst case: the typed, shrinkable refusal (it was handed to the admission unchecked)
     case plan (most + 1) of
-      Right (Refused why@(Capacity (TxnRamExceeded _))) → shrinkable why `shouldBe` True
+      Right (Refused why@(Capacity (TxnRamExceeded _ _))) → shrinkable why `shouldBe` True
       other → expectationFailure ("193 no-op writes were not refused as TxnRamExceeded: " <> take 200 (show other))
     -- a caller shrinks the candidate: both halves plan, and each is charged within the worst case
     forM_ [96, 97 ∷ Int] $ \n → case plan n of
@@ -411,8 +411,9 @@ spec = describe "transaction bounds, exactly and one past, and work independent 
         must (checkH h1)
         (length (rLoose (storeRoots (hStore h1))) <= looseCap) `shouldBe` True
       other → expectationFailure ("a removal at a full loose list was not planned: " <> take 200 (show other))
-    -- and maintenance has work with nothing to reclaim: it spills, each transaction lowering the list, until the soft cap
+    -- and maintenance is owed with nothing to reclaim: it spills, each transaction lowering the list, until the soft cap
     let spillAll h n
+          | not (maintenanceOwed (hStore h)) = Right h
           | n > (200 ∷ Int) = Left "the drain did not end"
           | otherwise = do
               (m, _, _) ← fillWith h (planMaintenance (hStore h))
@@ -421,10 +422,8 @@ spec = describe "transaction bounds, exactly and one past, and work independent 
                 Planned pl → do
                   h' ← commitPlan h pl
                   if mFreed (plMeasure pl) == 0 && length (rLoose (storeRoots (hStore h'))) < l then spillAll h' (n + 1) else Left ("a spill did not lower the list: " <> show (l, length (rLoose (storeRoots (hStore h')))))
-                NoWork → Right (h, n)
                 other → Left ("maintenance with nothing to reclaim answered " <> take 200 (show other))
-    (hDone, spills) ← must (spillAll hFull 0)
-    spills `shouldBe` (looseCap - looseSoftCap) `div` maxSpillPages
+    hDone ← must (spillAll hFull 0)
     length (rLoose (storeRoots (hStore hDone))) `shouldBe` looseSoftCap
     must (checkH hDone)
   it "fits the supported minimum removal at the format's worst-case height, in the smallest and default allowances" $ do
@@ -489,7 +488,7 @@ spec = describe "transaction bounds, exactly and one past, and work independent 
     let d = deltaFor (hStore (newH smallSpec ident0)) True False 1 [(runKey 0 0 1, Just (runRec 3))]
         manyProbes = foldl (\x i → windowProbe total (PageNo i) (BS.replicate pageSize 0) x) (uncheckedWindow ident0 0) [1 .. fromIntegral (maxWindowProbes + 1)]
     windowProbeCount manyProbes `shouldBe` maxWindowProbes + 1
-    planDelta cfg ident0 roots manyProbes Ordinary d `shouldBe` Refused (Capacity (ProbesExceeded (maxWindowProbes + 1)))
+    planDelta cfg ident0 roots manyProbes Ordinary d `shouldBe` Refused (Capacity (ProbesExceeded (maxWindowProbes + 1) maxWindowProbes))
     -- exactly the bound is accepted
     let atBound = foldl (\x i → windowProbe total (PageNo i) (BS.replicate pageSize 0) x) (uncheckedWindow ident0 0) [1 .. fromIntegral maxWindowProbes]
     case planDelta cfg ident0 roots atBound Ordinary d of

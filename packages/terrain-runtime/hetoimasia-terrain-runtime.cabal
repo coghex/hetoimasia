@@ -88,9 +88,11 @@ library store
         Hetoimasia.Terrain.Runtime.Store.Internal.Page
         Hetoimasia.Terrain.Runtime.Store.Internal.Plan
         Hetoimasia.Terrain.Runtime.Store.Internal.Protocol
+        Hetoimasia.Terrain.Runtime.Store.Internal.Ranges
         Hetoimasia.Terrain.Runtime.Store.Internal.Records
         Hetoimasia.Terrain.Runtime.Store.Internal.State
         Hetoimasia.Terrain.Runtime.Store.Internal.Tree
+        Hetoimasia.Terrain.Runtime.Store.Internal.WorkRecords
     build-depends:
         array >=0.5 && <0.6,
         base >=4.22 && <4.23,
@@ -243,6 +245,8 @@ test-suite terrain-runtime-tests
         Test.TerrainRuntime.Store.Allowance
         Test.TerrainRuntime.Store.Boundary
         Test.TerrainRuntime.Store.Bounds
+        Test.TerrainRuntime.Store.Building
+        Test.TerrainRuntime.Store.Closure
         Test.TerrainRuntime.Store.Codec
         Test.TerrainRuntime.Store.Cycles
         Test.TerrainRuntime.Store.Depth

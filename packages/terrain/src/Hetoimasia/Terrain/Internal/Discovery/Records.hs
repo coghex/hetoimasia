@@ -51,6 +51,7 @@ module Hetoimasia.Terrain.Internal.Discovery.Records
   , Authority (..)
   , Header (..)
   , pendingObligations
+  , Lookup (..)
   , Fetch (..)
   , Provider (..)
   , keyBytes
@@ -244,13 +245,23 @@ data Header = Header
 pendingObligations ∷ Header → Word64
 pendingObligations h = hTail h - hHead h - hConsumed h
 
--- | The answer to a record request: the record, a confirmed absence, or a
--- record the provider has not supplied. A missing record is never read as
+-- | One request of a 'Provider', as its function and its arguments: what a suspended operation
+-- waits for.
+data Lookup
+  = LookupRecord !RecordKey
+  | LookupFloor !Column !Int64
+  | LookupArea !TileCoord
+  | LookupNext !(Maybe RecordKey)
+  | LookupBound !Boundary !Axis !Bool !Int64
+  deriving stock (Eq, Ord, Show)
+
+-- | The answer to a record request: the record, a confirmed absence, or the lookup
+-- the provider cannot answer yet. A missing record is never read as
 -- absent, as air, as unknown fog or as proof that no connection exists.
 data Fetch a
   = Found !a
   | Absent
-  | Unavailable !RecordKey
+  | Unavailable !Lookup
   deriving stock (Eq, Show)
 
 -- | The bounded window through which an operation reads retained records.

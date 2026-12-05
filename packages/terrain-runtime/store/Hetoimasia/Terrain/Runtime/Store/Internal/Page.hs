@@ -59,6 +59,11 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Page
   , overlayNodeBytes
   , maxPackedPayloadBytes
   , encodePage
+  , PageHead (..)
+  , Shape (..)
+  , Entry (..)
+  , foldPage
+  , checkPage
   , decodePage
   , bodyOfValid
   , packBody
@@ -66,15 +71,20 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Page
   ) where
 
 import Data.ByteString (ByteString)
-import qualified Data.ByteString as BS
+import qualified Data.ByteString as BS hiding (head, index, last, uncons, unpack, unsnoc)
 import qualified Data.ByteString.Char8 as BC
+import Data.Bifunctor (bimap, first)
+import Data.Either (isRight)
+import Data.Maybe (isJust)
 import Data.Word (Word32, Word64, Word8)
 import Hetoimasia.Terrain.Discovery (RecordKey (..), recordRun, touchingRunsJoin)
 import Hetoimasia.Terrain.Palette (Palette)
 import Hetoimasia.Terrain.Residency (ArenaId (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Crc32c (crc32c)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format
+import Hetoimasia.Terrain.Runtime.Store.Internal.Ranges (Encoding (..), Field (..), changeRoom, heldAt, maxPendingEntries, pageAt, readAt, storedAt, tagAt, tagOf, within)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Records
+import Hetoimasia.Terrain.Runtime.Store.Internal.WorkRecords (decodeWorkKey, privatePageOf, validWorkEntry)
 
 -- | A child of an internal page: its page number and the checksum its page carries.
 data Child = Child
@@ -162,7 +172,7 @@ countOf (List _ ps) = length ps
 encodePage ∷ StoreIdentity → Page → Either PageError ByteString
 encodePage ident (Page tree level (PageNo no) body)
   | bodyBytes body > pagePayloadBytes = Left (EntryTooLarge (bodyBytes body))
-  | countOf body < 1 || countOf body > 65535 = Left (BadCount (countOf body))
+  | not (within EntryCount (countOf body)) = Left (BadCount (countOf body))
   | otherwise = do
       payload ← payloadOf body
       let used = pageHeaderBytes + BS.length payload
@@ -187,126 +197,157 @@ encodePage ident (Page tree level (PageNo no) body)
     payloadOf (Inner es) = BS.concat <$> traverse innerEntry es
     payloadOf (List v ps) = Right (BS.concat (le64 v : [le64 p | PageNo p ← ps]))
     leafEntry (k, v)
-      | BS.length k < 1 || BS.length k > maxKeyBytes = Left (KeyLength (BS.length k))
-      | BS.length v > maxValueBytes = Left (ValueLength (BS.length v))
+      | not (within KeyBytes (BS.length k)) = Left (KeyLength (BS.length k))
+      | not (within ValueBytes (BS.length v)) || 2 + BS.length k + BS.length v < minEntryBytes = Left (ValueLength (BS.length v))
       | otherwise = Right (BS.concat [BS.pack [fromIntegral (BS.length k), fromIntegral (BS.length v)], k, v])
     innerEntry (k, Child (PageNo c) crc)
-      | BS.length k < 1 || BS.length k > maxKeyBytes = Left (KeyLength (BS.length k))
+      | not (within KeyBytes (BS.length k)) = Left (KeyLength (BS.length k))
       | otherwise = Right (BS.concat [BS.singleton (fromIntegral (BS.length k)), k, le64 c, le32 crc])
 
--- | Decode and fully validate one page. The arguments are the identity the page
--- must be bound to, the number of pages in the page space (the bound of every
--- reference), the page number it was read for, and the bytes.
-decodePage ∷ StoreIdentity → Word64 → PageNo → ByteString → Either PageError Page
-decodePage ident total expected bs
+-- | What a page says of itself beside its entries.
+data PageHead = PageHead
+  { headTree ∷ !TreeId
+  , headLevel ∷ !Int
+  , headNo ∷ !PageNo
+  , headShape ∷ !Shape
+  , headEntries ∷ !Int
+  , headPayloadBytes ∷ !Int
+  }
+  deriving stock (Eq, Show)
+
+-- | The kind of a page's entries; a list page has the version of the retirement entry that names it.
+data Shape = LeafShape | InnerShape | ListShape !Word64
+  deriving stock (Eq, Show)
+
+-- | One entry of a page, its strings slices of the buffer.
+data Entry
+  = LeafEntry !ByteString !ByteString
+  | InnerEntry !ByteString !Child
+  | ListEntry !PageNo
+
+-- | What a check keeps between one entry and the next: the entry before, the room its boundary changes take, and the first fault by rank.
+data Seen = Seen !(Maybe Entry) !Int !(Maybe (Int, PageError))
+
+-- | Decode and fully validate one page, folding its entries into a result: the only decoder. The arguments are the identity the page must be
+-- bound to, the number of pages in the page space (the bound of every reference), the page number it was read for, and the bytes. The check keeps
+-- one entry, whatever the page holds. The result means nothing unless the page is whole, which is known when the fold ends.
+foldPage ∷ StoreIdentity → Word64 → PageNo → ByteString → (a → Entry → a) → a → Either PageError (PageHead, a)
+foldPage ident total expected bs step start
   | BS.length bs < pageSize = Left (ShortPage (BS.length bs))
   | BS.length bs > pageSize = Left (OversizedPage (BS.length bs))
   | stored /= actual = Left (BadChecksum stored actual)
   | BS.take 4 bs /= BC.pack "HTRP" = Left BadMagic
-  | version /= formatVersion = Left (UnsupportedVersion version)
   | otherwise = do
-      kind ← if rawKind >= 1 && rawKind <= 3 then Right rawKind else Left (UnsupportedKind rawKind)
-      tree ← maybe (Left (UnsupportedTree rawTree)) Right (treeFromCode rawTree)
+      _ ← first UnsupportedVersion (readAt FormatVersion Le16 bs 4)
+      kind ← first UnsupportedKind (readAt PageKind Byte bs 6)
+      code ← first UnsupportedTree (readAt TreeCode Byte bs 7)
+      tree ← maybe (Left (UnsupportedTree code)) Right (treeFromCode code)
       let ArenaId arena = siArena ident
-      if getLe64 bs 8 /= arena then Left WrongArena else Right ()
-      if getLe64 bs 16 /= siSource ident then Left WrongSource else Right ()
-      let no = PageNo (getLe64 bs 24)
+      if heldAt Expected Le64 bs 8 /= arena then Left WrongArena else Right ()
+      if heldAt Expected Le64 bs 16 /= siSource ident then Left WrongSource else Right ()
+      let no = PageNo (heldAt Expected Le64 bs 24)
       if no /= expected then Left (WrongPageNumber expected no) else Right ()
-      if BS.index bs 33 /= 0 || getLe16 bs 38 /= 0 then Left NonZeroReserved else Right ()
-      let level = fromIntegral (BS.index bs 32) ∷ Int
-          count = fromIntegral (getLe16 bs 34) ∷ Int
-          used = fromIntegral (getLe16 bs 36) ∷ Int
-      if used < pageHeaderBytes || used > pageChecksumOffset then Left (BadUsedBytes used) else Right ()
-      if count < 1 then Left (BadCount count) else Right ()
+      if tagAt bs 33 /= 0 || heldAt Expected Le16 bs 38 /= 0 then Left NonZeroReserved else Right ()
+      used ← first (BadUsedBytes . fromIntegral) (fromIntegral <$> readAt UsedBytes Le16 bs 36)
+      count ← first (BadCount . fromIntegral) (fromIntegral <$> readAt EntryCount Le16 bs 34) ∷ Either PageError Int
       if BS.any (/= 0) (BS.take (pageChecksumOffset - used) (BS.drop used bs)) then Left NonZeroPadding else Right ()
       let payload = BS.take (used - pageHeaderBytes) (BS.drop pageHeaderBytes bs)
-      body ← case kind of
-        1 → do
-          if level /= 0 then Left (BadLevel level) else Right ()
-          Leaf <$> leafEntries count payload
-        2 → do
-          if level < 1 || level > maxLevel then Left (BadLevel level) else Right ()
-          Inner <$> innerEntries no count payload
-        _ → do
-          if level /= 0 || tree /= TreeRetire then Left (BadLevel level) else Right ()
-          uncurry List <$> listEntries no count payload
-      let page = Page tree level no body
-      validateBody (siPalette ident) tree total page
-      Right page
+      (shape, entries) ← case kind of
+        1 → level LeafLevel >> Right (LeafShape, payload)
+        -- the changes held are one leaf
+        2 → level InnerLevel >>= \n → if tree == TreePending then Left (BadLevel n) else Right (InnerShape, payload)
+        _ → level LeafLevel >>= \n → if tree /= TreeRetire then Left (BadLevel n) else listed count payload
+      result ← go tree no shape count entries (Seen Nothing 0 Nothing) start
+      Right (PageHead tree (fromIntegral (heldAt InnerLevel Byte bs 32)) no shape count (BS.length payload), result)
   where
-    stored = getLe32 bs pageChecksumOffset
+    stored = heldAt Expected Le32 bs pageChecksumOffset
+    level field = bimap (BadLevel . fromIntegral) fromIntegral (readAt field Byte bs 32)
     actual = crc32c (BS.take pageChecksumOffset bs)
-    version = getLe16 bs 4
-    rawKind = BS.index bs 6
-    rawTree = BS.index bs 7
-    leafEntries n payload = go n payload []
+    listed count payload
+      | BS.length payload /= 8 + 8 * count = Left (BadLength (BS.length payload))
+      | otherwise = (\version → (ListShape version, BS.drop 8 payload)) <$> first (const MalformedValue) (readAt Version Le64 payload 0)
+    go tree no shape = loop
       where
-        go 0 rest acc
-          | BS.null rest = Right (reverse acc)
+        loop 0 rest seen acc
+          | BS.null rest = acc <$ soundEntries tree seen
           | otherwise = Left (BadLength (BS.length rest))
-        go k rest acc = case BS.unpack (BS.take 2 rest) of
-          [kl, vl]
-            | kl < 1 || fromIntegral kl > maxKeyBytes → Left (KeyLength (fromIntegral kl))
-            | fromIntegral vl > maxValueBytes → Left (ValueLength (fromIntegral vl))
-            | BS.length rest < 2 + fromIntegral kl + fromIntegral vl → Left (BadLength (BS.length rest))
-            | otherwise →
-                let body = BS.drop 2 rest
-                    key = BS.take (fromIntegral kl) body
-                    val = BS.take (fromIntegral vl) (BS.drop (fromIntegral kl) body)
-                 in go (k - 1 ∷ Int) (BS.drop (fromIntegral kl + fromIntegral vl) body) ((key, val) : acc)
-          _ → Left (BadLength (BS.length rest))
-    innerEntries self n payload = go n payload []
-      where
-        go 0 rest acc
-          | BS.null rest = Right (reverse acc)
-          | otherwise = Left (BadLength (BS.length rest))
-        go k rest acc = case BS.uncons rest of
-          Just (kl, body)
-            | kl < 1 || fromIntegral kl > maxKeyBytes → Left (KeyLength (fromIntegral kl))
-            | BS.length body < fromIntegral kl + innerEntryTail → Left (BadLength (BS.length rest))
-            | otherwise →
-                let key = BS.take (fromIntegral kl) body
-                    child = PageNo (getLe64 body (fromIntegral kl))
-                    crc = getLe32 body (fromIntegral kl + 8)
-                 in if refOk self child
-                      then go (k - 1 ∷ Int) (BS.drop (fromIntegral kl + innerEntryTail) body) ((key, Child child crc) : acc)
-                      else Left (BadReference child)
-          Nothing → Left (BadLength 0)
-    listEntries self n payload
-      | BS.length payload /= 8 + 8 * n = Left (BadLength (BS.length payload))
-      | getLe64 payload 0 < 1 = Left MalformedValue
-      | otherwise =
-          let ps = [PageNo (getLe64 payload (8 + 8 * i)) | i ← [0 .. n - 1]]
-           in case filter (not . refOk self) ps of
-                (bad : _) → Left (BadReference bad)
-                [] → Right (getLe64 payload 0, ps)
-    refOk self child@(PageNo c) = child /= self && c < total
+        loop n rest seen acc = do
+          (entry, rest') ← nextEntry total no shape rest
+          let !seen' = checkEntry (siPalette ident) tree total seen entry
+              !acc' = step acc entry
+          loop (n - 1 ∷ Int) rest' seen' acc'
+
+-- | The first entry of a page's remaining bytes, its lengths and references checked, and the bytes after it.
+nextEntry ∷ Word64 → PageNo → Shape → ByteString → Either PageError (Entry, ByteString)
+nextEntry total self shape rest = case shape of
+  LeafShape
+    | BS.length rest < 2 → Left (BadLength (BS.length rest))
+    | otherwise → do
+        kl ← fromIntegral <$> first (KeyLength . fromIntegral) (readAt KeyBytes Byte rest 0)
+        vl ← fromIntegral <$> first (ValueLength . fromIntegral) (readAt ValueBytes Byte rest 1)
+        let size = kl + vl
+            body = BS.drop 2 rest
+        if 2 + size < minEntryBytes then Left (ValueLength vl) else Right ()
+        if BS.length body < size then Left (BadLength (BS.length rest)) else Right ()
+        Right (LeafEntry (BS.take kl body) (BS.take vl (BS.drop kl body)), BS.drop size body)
+  InnerShape
+    | BS.null rest → Left (BadLength 0)
+    | otherwise → do
+        kl ← fromIntegral <$> first (KeyLength . fromIntegral) (readAt KeyBytes Byte rest 0)
+        let body = BS.drop 1 rest
+        if BS.length body < kl + innerEntryTail then Left (BadLength (BS.length rest)) else Right ()
+        child ← reference body kl
+        Right (InnerEntry (BS.take kl body) (Child child (heldAt Expected Le32 body (kl + 8))), BS.drop (kl + innerEntryTail) body)
+  ListShape _ → (\pg → (ListEntry pg, BS.drop 8 rest)) <$> reference rest 0
+  where
+    reference from off = do
+      child ← bimap (BadReference . PageNo) PageNo (pageAt total Le64 from off)
+      if child /= self then Right child else Left (BadReference child)
+
+-- | Decode one page whole, with the list of its entries.
+decodePage ∷ StoreIdentity → Word64 → PageNo → ByteString → Either PageError Page
+decodePage ident total expected bs = do
+  (page, entries) ← foldPage ident total expected bs (flip (:)) []
+  let !body = case headShape page of
+        LeafShape → let !es = inOrder (\case LeafEntry k v → Just (k, v); _ → Nothing) entries in Leaf es
+        InnerShape → let !es = inOrder (\case InnerEntry k child → Just (k, child); _ → Nothing) entries in Inner es
+        ListShape version → let !ps = inOrder (\case ListEntry pg → Just pg; _ → Nothing) entries in List version ps
+  Right (Page (headTree page) (headLevel page) (headNo page) body)
+  where
+    inOrder ofShape = foldl' (\es entry → maybe es (: es) (ofShape entry)) []
+
+-- | Decode and fully validate one page and keep none of its entries.
+checkPage ∷ StoreIdentity → Word64 → PageNo → ByteString → Either PageError PageHead
+checkPage ident total expected bs = fst <$> foldPage ident total expected bs const ()
 
 -- | The body of a page buffer that 'decodePage' already validated, parsed again without
 -- re-checking: a window keeps the validated buffer (4 KiB) and not a list of entries,
 -- so its memory is the page and not a pointer structure around it.
 bodyOfValid ∷ ByteString → Body
-bodyOfValid bs = case BS.index bs 6 of
+bodyOfValid bs = case heldAt PageKind Byte bs 6 of
   1 → Leaf (leaf count payload)
   2 → Inner (inner count payload)
-  _ → List (getLe64 payload 0) [PageNo (getLe64 payload (8 + 8 * i)) | i ← [0 .. count - 1]]
+  _ → List (heldAt Version Le64 payload 0) [PageNo (heldAt PageNumber Le64 payload (8 + 8 * i)) | i ← [0 .. count - 1]]
   where
-    count = fromIntegral (getLe16 bs 34) ∷ Int
-    used = fromIntegral (getLe16 bs 36) ∷ Int
+    count = fromIntegral (heldAt EntryCount Le16 bs 34) ∷ Int
+    used = fromIntegral (heldAt UsedBytes Le16 bs 36) ∷ Int
     payload = BS.take (used - pageHeaderBytes) (BS.drop pageHeaderBytes bs)
     leaf 0 _ = []
-    leaf n p = case BS.unpack (BS.take 2 p) of
-      [kl, vl] →
-        let body = BS.drop 2 p
-            k = BS.take (fromIntegral kl) body
-            v = BS.take (fromIntegral vl) (BS.drop (fromIntegral kl) body)
-         in (k, v) : leaf (n - 1 ∷ Int) (BS.drop (fromIntegral kl + fromIntegral vl) body)
-      _ → []
+    leaf n p = case leafParts p of
+      (k, v, rest) → (k, v) : leaf (n - 1 ∷ Int) rest
     inner 0 _ = []
-    inner n p = case BS.uncons p of
-      Just (kl, body) →
-        (BS.take (fromIntegral kl) body, Child (PageNo (getLe64 body (fromIntegral kl))) (getLe32 body (fromIntegral kl + 8))) : inner (n - 1 ∷ Int) (BS.drop (fromIntegral kl + innerEntryTail) body)
-      Nothing → []
+    inner n p =
+      let kl = fromIntegral (heldAt KeyBytes Byte p 0) ∷ Int
+          body = BS.drop 1 p
+       in (BS.take kl body, Child (PageNo (heldAt PageNumber Le64 body kl)) (heldAt Expected Le32 body (kl + 8))) : inner (n - 1 ∷ Int) (BS.drop (kl + innerEntryTail) body)
+
+-- | The first entry of a leaf's bytes, and the bytes after it.
+leafParts ∷ ByteString → (ByteString, ByteString, ByteString)
+leafParts p = (BS.take kl body, BS.take vl (BS.drop kl body), BS.drop (kl + vl) body)
+  where
+    kl = fromIntegral (heldAt KeyBytes Byte p 0) ∷ Int
+    vl = fromIntegral (heldAt ValueBytes Byte p 1) ∷ Int
+    body = BS.drop 2 p
 
 -- | A node's entries packed into one byte string (the form an overlay page is kept in):
 -- leaf entries as @keyLen valueLen key value@, internal entries as @keyLen key tag
@@ -324,56 +365,59 @@ unpackBody isLeaf count0 payload0
   | otherwise = Right (inner count0 payload0)
   where
     leaf 0 _ = []
-    leaf n p = case BS.unpack (BS.take 2 p) of
-      [kl, vl] →
-        let body = BS.drop 2 p
-            k = BS.take (fromIntegral kl) body
-            v = BS.take (fromIntegral vl) (BS.drop (fromIntegral kl) body)
-         in (k, v) : leaf (n - 1 ∷ Int) (BS.drop (fromIntegral kl + fromIntegral vl) body)
-      _ → []
+    leaf n p = case leafParts p of
+      (k, v, rest) → (k, v) : leaf (n - 1 ∷ Int) rest
     inner 0 _ = []
-    inner n p = case BS.uncons p of
-      Just (kl, body) →
-        let k = BS.take (fromIntegral kl) body
-            rest = BS.drop (fromIntegral kl) body
-         in case BS.uncons rest of
-              Just (t, tgt) → (k, (t, getLe64 tgt 0, getLe32 tgt 8)) : inner (n - 1 ∷ Int) (BS.drop 12 tgt)
-              Nothing → []
-      Nothing → []
+    inner n p =
+      let kl = fromIntegral (heldAt KeyBytes Byte p 0) ∷ Int
+          target = BS.drop (kl + 1) p
+       in (BS.take kl (BS.drop 1 p), (heldAt AnyNumber Byte target 0, heldAt PageNumber Le64 target 1, heldAt Expected Le32 target 9)) : inner (n - 1 ∷ Int) (BS.drop 13 target)
 
 -- | Whether an internal page's separator is a well-formed key of its tree: a record tree's
 -- key decodes (a column, level and category within the coordinate range), a free extent's key
 -- is a page number, a retirement tree's key is a version or a retired page's marker and number.
 -- A separator that is not would make a descent skip records that exist and answer absent.
-validateSeparator ∷ TreeId → ByteString → Either PageError ()
-validateSeparator tree k = case tree of
-  TreeFree → ok (BS.length k == 8)
-  TreeRetire → ok (BS.length k == retireKeyBytes && (BS.index k 0 == retireEntryTag || BS.index k 0 == retirePageTag))
+validateSeparator ∷ Word64 → TreeId → ByteString → Either PageError ()
+validateSeparator total tree k = case tree of
+  TreeFree → ok (BS.length k == 8 && isRight (pageAt total Be64 k 0))
+  TreeRetire → ok (BS.length k == retireKeyBytes && (tagAt k 0 == tagOf retireEntryTag && isJust (storedAt Version Be64 k 1) || tagAt k 0 == tagOf retirePageTag && isRight (pageAt total Be64 k 1)))
+  TreePending → ok (decodeBound k /= Nothing)
+  TreeOrder | not (isAreaKey k) → ok (decodeBound k /= Nothing || decodeAreaGroup k /= Nothing || isAreaCellKey k)
+  TreeWork → ok (decodeWorkKey k /= Nothing || privatePageOf total k /= Nothing)
   _ → ok (decodeKey tree k /= Nothing)
   where
     ok b = if b then Right () else Left MalformedKey
 
--- | The structure inside a decoded page: ordering and the checks that need only
--- the page itself.
-validateBody ∷ Palette → TreeId → Word64 → Page → Either PageError ()
-validateBody palette tree total (Page _ _ _ body) = case body of
-  Leaf es → do
-    increasing (map fst es)
-    mapM_ (uncurry (validateEntry palette tree total)) es
-    adjacent tree es
-  Inner es → do
-    increasing (map fst es)
-    -- a separator is a key of the tree it indexes (the least key its child may hold)
-    mapM_ (validateSeparator tree . fst) es
-  List _ ps → if and (zipWith (<) ps (drop 1 ps)) then Right () else Left KeyOrder
+-- | One entry against the page it is in and the entry before it. Of several faults the page's is the first of the lowest rank: the order of the
+-- keys (1), an entry in itself (2), then an entry beside its neighbour (3).
+checkEntry ∷ Palette → TreeId → Word64 → Seen → Entry → Seen
+checkEntry palette tree total (Seen before room fault) entry = Seen (Just entry) room' (note 3 beside (note 2 itself (note 1 increasing fault)))
   where
-    increasing ks = if and (zipWith (<) ks (drop 1 ks)) then Right () else Left KeyOrder
-    adjacent TreeRuns es = pairs runOk es
-    adjacent TreeFree es = pairs freeOk es
-    adjacent _ _ = Right ()
-    pairs f es = case es of
-      (a : b : rest) → f a b >> pairs f (b : rest)
+    note rank found held = case found of
+      Left why | maybe True ((> rank) . fst) held → Just (rank ∷ Int, why)
+      _ → held
+    ordered earlier later = if earlier < later then Right () else Left KeyOrder
+    increasing = case (before, entry) of
+      (Just (LeafEntry a _), LeafEntry b _) → ordered a b
+      (Just (InnerEntry a _), InnerEntry b _) → ordered a b
+      (Just (ListEntry a), ListEntry b) → ordered a b
       _ → Right ()
+    itself = case entry of
+      LeafEntry k v
+        | tree /= TreeWork → validateEntry palette tree total k v
+        | validWorkEntry palette total k v → Right ()
+        | otherwise → Left MalformedValue
+      -- a separator is a key of the tree it indexes (the least key its child may hold)
+      InnerEntry k _ → validateSeparator total tree k
+      ListEntry _ → Right ()
+    beside = case (before, entry) of
+      (Just (LeafEntry ka va), LeafEntry kb vb)
+        | tree == TreeRuns → runOk (ka, va) (kb, vb)
+        | tree == TreeFree → freeOk (ka, va) kb
+      _ → Right ()
+    !room' = case entry of
+      LeafEntry _ v | tree == TreePending → room + maybe 0 (changeRoom . toInteger) (decodeBoundChange v)
+      _ → room
     -- Runs of one column are disjoint, and two that touch carry different values, the cell payload and the node rule
     -- together: runs that agree in both are coalesced.
     runOk (ka, va) (kb, vb) = do
@@ -389,6 +433,13 @@ validateBody palette tree total (Page _ _ _ body) = case body of
               if lo2 < hi || (lo2 == hi && touchingRunsJoin True ca lo1 ra lo2 rb) then Left KeyOrder else Right ()
         _ → Right ()
     -- Free extents are disjoint and coalesced: a gap separates neighbours.
-    freeOk (ka, va) (kb, _) = case (decodeFree total ka va, BS.length kb == 8) of
-      (Just (s, l), True) | getBe64 kb 0 <= s + l → Left KeyOrder
+    freeOk (ka, va) kb = case (decodeFree total ka va, BS.length kb == 8) of
+      (Just (s, l), True) | heldAt PageNumber Be64 kb 0 <= s + l → Left KeyOrder
       _ → Right ()
+
+-- | The verdict on a page's entries once every one was seen.
+soundEntries ∷ TreeId → Seen → Either PageError ()
+soundEntries tree (Seen _ room fault) = case fault of
+  Just (_, why) → Left why
+  Nothing | tree == TreePending, room > maxPendingEntries → Left MalformedValue
+  Nothing → Right ()

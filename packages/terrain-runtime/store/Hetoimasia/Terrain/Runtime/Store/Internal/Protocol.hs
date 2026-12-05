@@ -166,7 +166,7 @@ data Step
     -- store's: the caller remakes it against the current store and plans again.
     Replan
   | -- | A refusal the driver cannot resolve, and its class. 'FailDisk' is the pause
-    -- @storage_full@, 'FailIntegrity' @storage_integrity@; none of them is a retry.
+    -- @storage_full@, 'FailIntegrity' @storage_integrity@; only 'FailBusy' is worth asking again unchanged, later.
     Refuse !PlanRefusal !Failure
   | -- | The protocol could not make progress. A defect, never a domain outcome.
     Stuck !Stall
@@ -283,34 +283,40 @@ refused refusal d = case refusal of
   Invalid _ → refuse
   Integrity _ → refuse
   Capacity why → case why of
-    WindowExceeded _ → shrink why
-    WindowBytesExceeded _ → shrink why
-    ProbesExceeded _ → shrink why
-    LooseExceeded _ → shrink why
+    WindowExceeded _ _ → shrink why
+    WindowBytesExceeded _ _ → shrink why
+    ProbesExceeded _ _ → shrink why
+    LooseExceeded _ _ → shrink why
+    UpkeepExceeded _ _ → shrink why
+    MaintenanceDue → (d, NeedMaintenance)
+    BuildActive → refuse
     DiskFull {} → refuse
-    TxnPagesExceeded _ → refuse
-    TxnRamExceeded _ → refuse
-    OverlayExceeded _ → refuse
+    TxnPagesExceeded _ _ → refuse
+    TxnRamExceeded _ _ → refuse
+    OverlayExceeded _ _ → refuse
     TreeTooTall _ → refuse
-    ListTooLarge _ → refuse
+    ListTooLarge _ _ → refuse
     RetirementBacklog _ _ → refuse
-    BookkeepingExceeded _ → refuse
+    BookkeepingExceeded _ _ → refuse
   where
     refuse = (d, Refuse refusal (classifyPlan refusal))
     shrink why
       | windowWork (dvWindow d) <= 1 = case why of
-          LooseExceeded _ → (d, NeedMaintenance)
-          WindowExceeded _ → (d, Stuck (UnitDidNotFit why))
-          WindowBytesExceeded _ → (d, Stuck (UnitDidNotFit why))
-          ProbesExceeded _ → (d, Stuck (UnitDidNotFit why))
+          LooseExceeded _ _ → (d, NeedMaintenance)
+          UpkeepExceeded _ _ → (d, Stuck (UnitDidNotFit why))
+          MaintenanceDue → (d, NeedMaintenance)
+          BuildActive → (d, Stuck (UnitDidNotFit why))
+          WindowExceeded _ _ → (d, Stuck (UnitDidNotFit why))
+          WindowBytesExceeded _ _ → (d, Stuck (UnitDidNotFit why))
+          ProbesExceeded _ _ → (d, Stuck (UnitDidNotFit why))
           DiskFull {} → (d, Stuck (UnitDidNotFit why))
-          TxnPagesExceeded _ → (d, Stuck (UnitDidNotFit why))
-          TxnRamExceeded _ → (d, Stuck (UnitDidNotFit why))
-          OverlayExceeded _ → (d, Stuck (UnitDidNotFit why))
+          TxnPagesExceeded _ _ → (d, Stuck (UnitDidNotFit why))
+          TxnRamExceeded _ _ → (d, Stuck (UnitDidNotFit why))
+          OverlayExceeded _ _ → (d, Stuck (UnitDidNotFit why))
           TreeTooTall _ → (d, Stuck (UnitDidNotFit why))
-          ListTooLarge _ → (d, Stuck (UnitDidNotFit why))
+          ListTooLarge _ _ → (d, Stuck (UnitDidNotFit why))
           RetirementBacklog _ _ → (d, Stuck (UnitDidNotFit why))
-          BookkeepingExceeded _ → (d, Stuck (UnitDidNotFit why))
+          BookkeepingExceeded _ _ → (d, Stuck (UnitDidNotFit why))
       | otherwise =
           ( d
               { dvWindow = reduceWork (dvWindow d) (storeWindow (dvStore d))

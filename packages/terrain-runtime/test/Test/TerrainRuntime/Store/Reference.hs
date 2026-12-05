@@ -60,9 +60,9 @@ import qualified Data.Map.Strict as Map
 import Data.Map.Strict (Map)
 import qualified Data.Set as Set
 import Data.Word (Word16, Word32, Word64, Word8)
-import Hetoimasia.Terrain.Runtime.Store.Internal.Format (PageNo (..), TreeId (..), underFull)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Format (PageNo (..), TreeId (..), allTrees, underFull)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Model
-import Hetoimasia.Terrain.Runtime.Store.Internal.State (Roots (..))
+import Hetoimasia.Terrain.Runtime.Store.Internal.State (Private (..), Roots (..), pinRootOf)
 
 -- ---------------------------------------------------------------------------
 -- Random
@@ -174,7 +174,7 @@ data RefPage = RefPage
   }
   deriving stock (Eq, Show)
 
--- | Parse a page by the documented layout: magic, version 3, kind, tree, the arena
+-- | Parse a page by the documented layout: magic, version 4, kind, tree, the arena
 -- and source identities, the page's own number, level, count, payload end and the
 -- checksum of the first 4,092 bytes.
 parsePage ∷ Word64 → Word64 → ByteString → Either String RefPage
@@ -182,7 +182,7 @@ parsePage arena source bs
   | BS.length bs /= 4096 = Left "length"
   | getLe32' bs 4092 /= refCrc32c (BS.take 4092 bs) = Left "checksum"
   | BS.take 4 bs /= BC.pack "HTRP" = Left "magic"
-  | getLe16' bs 4 /= 3 = Left "version"
+  | getLe16' bs 4 /= 4 = Left "version"
   | getLe64' bs 8 /= arena = Left "arena"
   | getLe64' bs 16 /= source = Left "source"
   | otherwise = do
@@ -291,7 +291,7 @@ ownership arena source store rd = Ownership live retired free loose violations h
   where
     roots = storeRoots store
     treeRoot t = (\(PageNo p) → p) <$> committedRoot store t
-    trees = [TreeRuns, TreeLinks, TreeTodo, TreeFree, TreeRetire]
+    trees = allTrees
     walks = [(t, walkTree arena source rd (treeRoot t)) | t ← trees]
     walkOf t = maybe (TreeWalk [] [] 0 []) id (lookup t walks)
     retireEntries = [(getBe64' k 1, getBe64' v 0, getLe16' v 8, getLe16' v 10) | (k, v) ← twLeaves (walkOf TreeRetire), BS.length k == 9, BS.index k 0 == 0, BS.length v == 12]
@@ -310,7 +310,25 @@ ownership arena source store rd = Ownership live retired free loose violations h
     retired = concat [ps | (_, Right ps) ← listWalk]
     free = concat [[s .. s + l - 1] | (k, v) ← twLeaves (walkOf TreeFree), BS.length k == 8, BS.length v == 8, let s = getBe64' k 0, let l = getBe64' v 0]
     loose = [p | PageNo p ← rLoose roots]
-    live = concatMap (twPages . snd) walks ++ listPages
+    live = concatMap (twPages . snd) walks ++ listPages ++ private
+    -- a build's pages, by their entries in its tree: those its candidate made (9) and those of the base it replaced (10)
+    marked tag = sortOn id [getBe64' k 1 | (k, _) ← twLeaves (walkOf TreeWork), BS.length k == 9, BS.head k == tag]
+    private = case rPrivate roots of
+      NoBuild → []
+      Building {} → marked 9
+      Discarded → marked 9
+      Switched _ → marked 10
+    -- the marks of a live build are exactly where its candidate's trees and the committed ones differ
+    recordPages = Set.fromList (concat [twPages (walkOf t) | t ← trees, t `notElem` [TreeFree, TreeRetire, TreeWork]])
+    candidateWalks next = [walkTree arena source rd ((\(PageNo p) → p) <$> pinRootOf t next) | t ← trees, t `notElem` [TreeFree, TreeRetire, TreeWork]]
+    privateViolations = case rPrivate roots of
+      Building _ next _ →
+        let walked = candidateWalks next
+            candidatePages = Set.fromList (concatMap twPages walked)
+         in concatMap twViolations walked
+              ++ [ "the pages a candidate made are not its entries" | Set.toAscList (Set.difference candidatePages recordPages) /= marked 9 ]
+              ++ [ "the pages a candidate replaced are not its entries" | Set.toAscList (Set.difference recordPages candidatePages) /= marked 10 ]
+      _ → []
     hw = rHw roots
     allPages = live ++ retired ++ free ++ loose
     dup = [p | (p, n) ← Map.toList (Map.fromListWith (+) [(p, 1 ∷ Int) | p ← allPages]), n > 1]
@@ -321,6 +339,7 @@ ownership arena source store rd = Ownership live retired free loose violations h
     extents = sortOn fst [(getBe64' k 0, getBe64' v 0) | (k, v) ← twLeaves (walkOf TreeFree), BS.length k == 8, BS.length v == 8]
     violations =
       concatMap (twViolations . snd) walks
+        ++ privateViolations
         ++ [e | (_, Left e) ← listWalk]
         ++ [ "the retired-page index does not match the retirement lists: " <> show (length indexed) <> " indexed, " <> show (length expectedIndex) <> " listed" | indexed /= expectedIndex ]
         ++ [ "page owned twice: " <> show p | p ← take 5 dup ]

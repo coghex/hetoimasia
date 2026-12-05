@@ -36,7 +36,7 @@
 --   'Planned' p      -> 'admit' p store, write 'planPages', report each outcome with
 --                       'dispatchWrite' and 'completeWrite', then 'publish' (or 'abortTransaction')
 --   'NoWork'         -> nothing to append
---   'Refused' ('Capacity' ('WindowExceeded' _ | 'WindowBytesExceeded' _ | 'ProbesExceeded' _))
+--   'Refused' ('Capacity' ('WindowExceeded' _ _ | 'WindowBytesExceeded' _ _ | 'ProbesExceeded' _))
 --                    -> the window outgrew its bounds while the plan read more than one unit of work
 --                       (the pages one maintenance transaction frees, the writes of one batch) needs:
 --                       build a fresh window for the same version, 'reduceWork' it from the old one
@@ -46,7 +46,7 @@
 --                       inspection for discovery ('windowWorkAtLeast'); a standalone removal is atomic
 --                       and reads no limit. The unit needs a bounded window, so the retry ends with
 --                       the work done and never in a refusal
---   'Refused' ('Capacity' ('LooseExceeded' _)) -> shrink like any other batch; at the smallest unit run
+--   'Refused' ('Capacity' ('LooseExceeded' _ _)) -> shrink like any other batch; at the smallest unit run
 --                       maintenance, then plan again
 --   'Refused' why    -> 'classifyPlan' (in "Hetoimasia.Terrain.Runtime.Store.Admission")
 -- @
@@ -240,7 +240,7 @@ import Data.Word (Word64)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Crc32c (crc32c)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format
 import Hetoimasia.Terrain.Runtime.Store.Internal.Model
-import Hetoimasia.Terrain.Runtime.Store.Internal.Page (Body (..), Page (..), bodyBytes, decodePage)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Page (PageHead (..), Shape (..), checkPage)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan
 import Hetoimasia.Terrain.Runtime.Store.Internal.State
 import Hetoimasia.Terrain.Runtime.Store.Internal.Tree (Facts, Window, limitWork, reduceWork, windowBytes, windowInsert, windowPageNumbers, windowProbe, windowCheckpoint, windowSize, windowVersion, windowWork)
@@ -317,9 +317,9 @@ data PageDescription = PageDescription
 -- refused with the reason and describes nothing.
 describePage ∷ StoreConfig → StoreIdentity → PageNo → ByteString → Either PageError PageDescription
 describePage cfg ident no bytes = do
-  Page tree level _ body ← decodePage ident (cfgTotalPages cfg) no bytes
-  let (kind, n) = case body of
-        Leaf es → (LeafPage, length es)
-        Inner es → (InternalPage, length es)
-        List _ ps → (ListPage, length ps)
-  Right (PageDescription tree level kind n (bodyBytes body))
+  page ← checkPage ident (cfgTotalPages cfg) no bytes
+  let kind = case headShape page of
+        LeafShape → LeafPage
+        InnerShape → InternalPage
+        ListShape _ → ListPage
+  Right (PageDescription (headTree page) (headLevel page) kind (headEntries page) (headPayloadBytes page))

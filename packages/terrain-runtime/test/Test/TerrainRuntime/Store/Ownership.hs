@@ -38,7 +38,7 @@ import Hetoimasia.Terrain.Runtime.Store.Internal.Page (Body (..), Child (..), Pa
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan
 import Hetoimasia.Terrain.Runtime.Store.Internal.Records (be64, isRetireEntryKey, versionKey)
 import Hetoimasia.Terrain.Runtime.Store.Internal.State
-import Hetoimasia.Terrain.Runtime.Store.Internal.Tree (Fact (..), Facts (..), windowCheckpoint, windowInsert, windowProbe)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Tree (Fact (..), Facts (..), Owner (..), windowCheckpoint, windowInsert, windowProbe)
 import Test.Hspec
 import Test.TerrainRuntime.Store.Harness
 import Test.TerrainRuntime.Store.Protocol (driveFrom)
@@ -137,7 +137,7 @@ refusedCorrupt what out = case out of
 
 -- | Every page the committed trees reach, by the independent traversal.
 livePages ∷ H → Set.Set Word64
-livePages h = Set.fromList (concatMap (twPages . walkOf) [TreeRuns, TreeLinks, TreeTodo, TreeFree, TreeRetire])
+livePages h = Set.fromList (concatMap (twPages . walkOf) allTrees)
   where
     walkOf t = walkTree (arenaOf h) (sourceOf h) (diskRead (hDisk h)) ((\(PageNo p) → p) <$> committedRoot (hStore h) t)
 
@@ -246,7 +246,7 @@ spec = describe "page ownership against forged records with valid checksums" $ d
       let h1 = h0 {hStore = s1}
       (h2, _, _) ← must (foldM (\s _ → churn s 30) (h1, ref0, g0) [1 .. 6 ∷ Int])
       pins ← maybe (expectationFailure "stale token" >> fail "pins") pure (either (const Nothing) Just (pinsOf (hStore h2) tok))
-      let walkPinned = walkTree (arenaOf h2) (sourceOf h2) (diskRead (hDisk h2)) ((\(PageNo p) → p) <$> pinRuns pins)
+      let walkPinned = walkTree (arenaOf h2) (sourceOf h2) (diskRead (hDisk h2)) ((\(PageNo p) → p) <$> pinRootOf TreeRuns pins)
           onlyPinned = [p | p ← twPages walkPinned, not (Set.member p (livePages h2))]
       onlyPinned `shouldSatisfy` (not . null)
       forM_ (take 3 onlyPinned) $ \v → do
@@ -283,7 +283,7 @@ spec = describe "page ownership against forged records with valid checksums" $ d
       (h6, _, _) ← churned (h5, r4, g4)
       let toks = [t1, t2, t3]
           walkPin t = case pinsOf (hStore h6) t of
-            Right pins → Set.fromList (twPages (walkTree (arenaOf h6) (sourceOf h6) (diskRead (hDisk h6)) ((\(PageNo p) → p) <$> pinRuns pins)))
+            Right pins → Set.fromList (twPages (walkTree (arenaOf h6) (sourceOf h6) (diskRead (hDisk h6)) ((\(PageNo p) → p) <$> pinRootOf TreeRuns pins)))
             Left _ → Set.empty
           walks = map walkPin toks
           exclusive i = Set.toAscList (Set.difference (walks !! i) (Set.unions (livePages h6 : [w | (j, w) ← zip [0 ∷ Int ..] walks, j /= i])))
@@ -306,7 +306,7 @@ spec = describe "page ownership against forged records with valid checksums" $ d
         v : _ → pure v
         [] → expectationFailure "the last pinned root reaches no page of its own" >> fail "exclusive"
       earlier ← either (const (expectationFailure "stale token" >> fail "pins")) pure
-        (sequence [pinRuns <$> pinsOf (hStore h6) t | t ← [t1, t2]])
+        (sequence [pinRootOf TreeRuns <$> pinsOf (hStore h6) t | t ← [t1, t2]])
       let forgedLast = withRoots h6 (\r → r {rLoose = PageNo lastOnly : rLoose r})
           total = cfgUsablePages (hCfg forgedLast)
           fetch p = maybe BS.empty id (diskRead (hDisk forgedLast) p)
@@ -328,7 +328,7 @@ spec = describe "page ownership against forged records with valid checksums" $ d
           tightest = narrowest lim
       (resumed, carried) ← must (resume (boundedTo tightest) (storeWindow (hStore forgedLast)) [] 0)
       refusedLive "a loose page only the last pinned root reaches, resumed from its checkpoints" lastOnly resumed
-      let carriedOut = [(f, r) | fs ← carried, f@(FactOutOf (PageNo q) (PageNo r)) ← fs, q == lastOnly]
+      let carriedOut = [(f, r) | fs ← carried, f@(FactOutOf (PageNo q) ByPath (PageNo r)) ← fs, q == lastOnly]
           earlierRoots = [r | Just (PageNo r) ← rRuns (storeRoots (hStore h6)) : earlier]
       -- some checkpoint holds the page's proof against an earlier root, part way, and none holds the page as unreachable
       (length carried, [r | (_, r) ← carriedOut, r `elem` earlierRoots]) `shouldSatisfy` (\(n, rs) → n > 0 && not (null rs))
@@ -751,7 +751,7 @@ spec = describe "page ownership against forged records with valid checksums" $ d
         other → expectationFailure ("a plan followed a reference past the used space: " <> take 300 (show other))
       -- a reader pinned before the space grew refuses a reference into the part added since
       pins ← maybe (expectationFailure "stale token" >> fail "pins") pure (either (const Nothing) Just (pinsOf (hStore h1) tok))
-      pinnedRoot ← maybe (expectationFailure "pinned root" >> fail "pinned") pure (pinRuns pins)
+      pinnedRoot ← maybe (expectationFailure "pinned root" >> fail "pinned") pure (pinRootOf TreeRuns pins)
       pinnedPage ← parsed h1 pinnedRoot
       pseps ← case rpBody pinnedPage of
         RefInner cs@(_ : _) → pure (map (\(k, _, _) → k) cs)
@@ -761,7 +761,7 @@ spec = describe "page ownership against forged records with valid checksums" $ d
       -- the reader's pin records the checksum of the root it pinned: a forger who wants the page read updates it too
       let PageNo pr = pinnedRoot
           forgedP = case diskRead (hDisk forgedP0) pinnedRoot of
-            Just bs → forgedP0 {hStore = modifyPins (\pn → if pinRuns pn == Just pinnedRoot then pn {pinCrcs = [(t', c') | (t', c') ← pinCrcs pn, t' /= TreeRuns] ++ [(TreeRuns, getLe32' bs 4092)]} else pn) (hStore forgedP0)}
+            Just bs → forgedP0 {hStore = modifyPins (\pn → if pinRootOf TreeRuns pn == Just pinnedRoot then pn {pinRunsRef = RootRef pinnedRoot (getLe32' bs 4092)} else pn) (hStore forgedP0)}
             Nothing → forgedP0
       pr `shouldSatisfy` (>= 0)
       case readAll forgedP tok of

@@ -314,6 +314,7 @@ module Hetoimasia.Terrain.Discovery
   , Authority (..)
   , Header (..)
   , pendingObligations
+  , Lookup (..)
   , Fetch (..)
   , Provider (..)
   , recordProvider
@@ -360,16 +361,20 @@ module Hetoimasia.Terrain.Discovery
   , closureOpen
   , ClosureTaken
   , takenAfter
+  , takenWrites
   , closureOutput
   , closureCandidate
   , beginClosure
   , beginClosureTraced
   , stepClosure
   , stepClosureTraced
+  , stepClosureWithin
   , stageClosure
   , WorkKey (..)
   , WorkRecord
+  , recordBounds
   , WorkFetch (..)
+  , WorkLookup (..)
   , WorkProvider (..)
   , WorkWrite
   , Backing
@@ -439,9 +444,11 @@ module Hetoimasia.Terrain.Discovery
 
 import Hetoimasia.Terrain.Internal.Discovery.Closure
 import Hetoimasia.Terrain.Internal.Discovery.Core
+import Hetoimasia.Terrain.Internal.Discovery.Grid (recordBounds)
 import Hetoimasia.Terrain.Internal.Discovery.Work
   ( Backing
   , WorkFetch (..)
+  , WorkLookup (..)
   , WorkKey (..)
   , WorkProvider (..)
   , WorkRecord

@@ -19,6 +19,7 @@ import Hetoimasia.Terrain.Changes (gatheredFoldBytes, gatheredOverheadBytes, gat
 import Hetoimasia.Terrain.Residency (ArenaId (..), RegionDemand (..), RegionInfo (..), Revision (..), coverageTile, modelRegions)
 import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Runtime.Settlement
+import Hetoimasia.Terrain.Runtime.Store.Internal.Tree (parsedNodesBytes)
 import Hetoimasia.Terrain.Runtime.Store.Admission (Ledger (..))
 import qualified Hetoimasia.Terrain.Runtime.Store.Internal.Admission as A
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan (RamCharge (..))
@@ -247,13 +248,19 @@ spec = describe "The backed terrain service" $ do
         Left (ConfigQueryKeep held _) → toInteger held `shouldSatisfy` (> allowed)
         other → expectationFailure ("expected the query limits refused for " <> show n <> ", got " <> either show (const "acceptance") other)
 
+  it "refuses an edit bank past the largest figure as it was configured, before the service takes its own share of it" $ do
+    let past = 2 ^ (40 ∷ Int) + 1
+    try (withService defaultConfig {configEditBank = A.defaultEditBankSpec {A.ebsEditBank = past}} (\_ → pure ())) >>= \case
+      Left (ConfigEditBank (A.EditBankUnrepresentable "edit bank" figure)) → figure `shouldBe` past
+      other → expectationFailure ("expected the edit bank refused, got " <> either show (const "acceptance") other)
+
   -- The control account must hold, beside the store's own minimum (the worst transaction's control
   -- records, every reader record, the queued descriptors), the storage service's records at their
   -- most (every job record at its largest, one backing record per arena, every kept failure).
   it "accepts the least control account that holds the storage service's records beside the store's minimum, and completes a removal with every arena's backing record held; one byte less is refused at construction" $ do
     let arenas = 2 ∷ Int
         readers = 2 ∷ Integer
-        need = A.controlNeedOf A.defaultEditBankSpec {A.ebsArenas = toInteger arenas, A.ebsReadersPerArena = readers} + toInteger (maxRecordControlBytes arenas)
+        need = A.controlNeedOf A.defaultEditBankSpec {A.ebsArenas = toInteger arenas, A.ebsReadersPerArena = readers} + toInteger (maxRecordControlBytes arenas) + toInteger parsedNodesBytes
         config control = defaultConfig {configMaxArenas = arenas, configEditBank = A.defaultEditBankSpec {A.ebsControl = control, A.ebsReadersPerArena = readers}}
     try (withService (config (need - 1)) (\_ → pure ())) >>= \case
       Left (ConfigEditBankReads "control" needed have) → (needed, have) `shouldBe` (need, need - 1)

@@ -12,12 +12,12 @@ module Test.TerrainRuntime.Store.Identity (spec) where
 
 import Control.Monad (forM_)
 import Data.Word (Word64)
-import Hetoimasia.Terrain.Discovery (Fetch (..), Header (..), Node (..), Provider (..), RecordKey (..))
+import Hetoimasia.Terrain.Discovery (Lookup (..), Fetch (..), Header (..), Node (..), Provider (..), RecordKey (..))
 import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format
 import Hetoimasia.Terrain.Runtime.Store.Internal.Model
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan
-import Hetoimasia.Terrain.Runtime.Store.Internal.Records (decodeKey)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Records (encodeKey, decodeKey)
 import Hetoimasia.Terrain.Runtime.Store.Internal.State
 import Hetoimasia.Terrain.Runtime.Store.Internal.Tree
 import Test.Hspec
@@ -41,9 +41,13 @@ firstPage h = case committedRoot (hStore h) TreeRuns of
   Nothing → error "no runs root"
 
 windowWith ∷ H → Either String Window
-windowWith h = case diskRead (hDisk h) (firstPage h) of
-  Nothing → Left "no page"
-  Just bs → either (Left . show) Right (windowInsert (cfgUsablePages (hCfg h)) (firstPage h) bs (storeWindow (hStore h)))
+windowWith = windowWith' TreeRuns
+
+-- | A window that holds a tree's root page.
+windowWith' ∷ TreeId → H → Either String Window
+windowWith' tree h = case committedRoot (hStore h) tree of
+  Just page | Just bytes ← diskRead (hDisk h) page → either (Left . show) Right (windowInsert (cfgUsablePages (hCfg h)) page bytes (storeWindow (hStore h)))
+  _ → Left "no root page"
 
 spec ∷ Spec
 spec = describe "windows, tokens and accounting bound to their store" $ do
@@ -51,17 +55,15 @@ spec = describe "windows, tokens and accounting bound to their store" $ do
     let h0 = newH smallSpec (identOf 1 7)
         zero = KeyLink (BornNode (Revision 0) (tileAt 1 2 3))
         one = KeyLink (BornNode (Revision 1) (tileAt 1 2 3))
-        d = deltaFor (hStore h0) True False 1 [(zero, Just (rootRec 1 True)), (one, Just (rootRec 1 True))]
-        h = either (error . show) fst (commitDelta h0 Ordinary d {dlNext = (dlNext d) {hReplaced = True}})
+        stores key = commitDelta h0 Ordinary (replaced (deltaFor (hStore h0) True False 1 [(key, Just (rootRec 1 True))]))
+        replaced d = d {dlNext = (dlNext d) {hReplaced = True}}
+    (unwritten, refused) ← must (stores zero)
+    (committedRoot (hStore unwritten) TreeLinks, decodeKey TreeLinks (encodeKey zero)) `shouldBe` (Nothing, Nothing)
+    refused `shouldSatisfy` \case Committed _ → False; _ → True
+    (h, _) ← must (stores one)
     (tok, store) ← must (either (Left . show) Right (acquireReader (hStore h)))
-    window ← case committedRoot (hStore h) TreeLinks of
-      Just page | Just bytes ← diskRead (hDisk h) page → must (either (Left . show) Right (windowInsert (cfgUsablePages (hCfg h)) page bytes (storeWindow (hStore h))))
-      _ → must (Left "no links page")
+    window ← must (windowWith' TreeLinks h)
     readerLookup store tok window one `shouldBe` Read (Just (rootRec 1 True))
-    readerLookup store tok window zero `shouldSatisfy` \case
-      Read (Just _) → False
-      Read Nothing → False
-      _ → True
   it "refuses a window of another arena or version at every read and planning entry" $ do
     let hA = oneRun 1 7
         hB = oneRun 2 3
@@ -77,7 +79,7 @@ spec = describe "windows, tokens and accounting bound to their store" $ do
     let w999 = emptyWindow (identOf 2 7) 999
     readerLookup sB tok w999 (runKey 0 0 1) `shouldBe` ReadWrongWindow (WindowOfAnotherVersion 999 1)
     either Just (const Nothing) (readerProviderFor sB tok wA) `shouldBe` Just (PinWindow WindowOfAnotherStore)
-    either Just (const Nothing) (readerMissing sB tok w999 (runKey 0 0 1)) `shouldBe` Just (PinWindow (WindowOfAnotherVersion 999 1))
+    either Just (const Nothing) (readerMissing sB tok w999 (LookupRecord (runKey 0 0 1))) `shouldBe` Just (PinWindow (WindowOfAnotherVersion 999 1))
     -- a void born by a replacement is a key like any other: absent on a healthy store, never refused
     let born = KeyLink (BornNode (Revision 3) (tileAt 1 2 3))
         storeB = hStore hB
@@ -85,7 +87,7 @@ spec = describe "windows, tokens and accounting bound to their store" $ do
     readerRange sB tok wB TreeLinks (RangeFrom born) 10 `shouldBe` Read []
     prov ← must (either (Left . show) Right (providerAt storeB wB))
     fetchRecord prov born `shouldBe` Absent
-    missingAt storeB wB born `shouldBe` Right (Right Nothing)
+    missingAt storeB wB (LookupRecord born) `shouldBe` Right (Right Nothing)
     either Just (const Nothing) (providerAt (hStore hB) wA) `shouldBe` Just WindowOfAnotherStore
     either Just (const Nothing) (providerAt (hStore hB) w999) `shouldBe` Just (WindowOfAnotherVersion 999 1)
     -- a plan refuses them before reading a page
@@ -177,7 +179,7 @@ spec = describe "windows, tokens and accounting bound to their store" $ do
               Left (Need (PageNo p)) → p `shouldBe` n0
               other → expectationFailure ("floor lookup should need the previous leaf: " <> show other)
             -- the suspension names it, instead of reporting a corrupt counter
-            missingPage wRootLeaf1 hdrIdentity rootFor sepKey `shouldBe` Right (Just (PageNo n0))
+            missingPage wRootLeaf1 hdrIdentity rootFor (LookupRecord sepKey) `shouldBe` Right (Just (PageNo n0))
             -- with it, the floor answers: the previous leaf's last run is in another column,
             -- so this column has no run at or below the level
             let wAll = addP wRootLeaf1 (PageNo n0)

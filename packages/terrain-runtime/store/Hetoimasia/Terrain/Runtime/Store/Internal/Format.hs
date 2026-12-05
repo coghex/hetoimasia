@@ -16,6 +16,7 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Format
   , formatVersion
   , maxKeyBytes
   , minKeyBytes
+  , minEntryBytes
   , worstUpdatePages
   , windowPageOverhead
   , retireKeyBytes
@@ -41,6 +42,7 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Format
   , treeCode
   , treeFromCode
   , StoreIdentity (..)
+  , evaluated
 
     -- * Failures
   , PageError (..)
@@ -70,12 +72,10 @@ pageChecksumOffset = pageSize - 4
 pagePayloadBytes ∷ Int
 pagePayloadBytes = pageChecksumOffset - pageHeaderBytes
 
--- | The only format version this implementation reads or writes. Version 3 replaces version 2 for every page of a
--- session file (one header version covers all five trees and the retirement lists): a run may hold an exact solid cell by
--- the arena palette's index and may name the void its levels keep, and a link may name a void born by a replacement. There
--- is no reader of version 2 and no mixed-version store; the file lives for one arena session.
+-- | The only format version this implementation reads or writes; one header version covers every tree and the retirement
+-- lists. There is no reader of an earlier version and no mixed-version store; the file lives for one arena session.
 formatVersion ∷ Word16
-formatVersion = 3
+formatVersion = 4
 
 -- | The most new pages one update of a tree of the given height writes: a copy of the path, a split at every level and a new
 -- root. The ONE definition: the bookkeeping reserve, the pages the worst removal and the smallest unit of discovery write, and
@@ -108,11 +108,15 @@ retireEntryValueBytes = 12
 windowPageOverhead ∷ Int
 windowPageOverhead = 192
 
--- | The shortest encoded key any tree holds: the 8-byte sequence of the todo tree and start of a free extent. Held by the suite's key
--- table (the minimum of the lengths it prints), because the densest internal page, and so the largest packed overlay page,
--- follows from it.
+-- | The shortest key a page holds: the 8-byte sequence of the todo tree and start of a free extent. No page is written or read with a
+-- shorter one, because the densest internal page, and so the largest packed overlay page, follows from it.
 minKeyBytes ∷ Int
 minKeyBytes = 8
+
+-- | The fewest bytes a leaf entry takes, with its two lengths: a held boundary change's. No page is written or read with a smaller one,
+-- because the densest leaf, and so what a node kept parsed retains, follows from it.
+minEntryBytes ∷ Int
+minEntryBytes = 2 + 9 + 4
 
 -- | The longest encoded key a page holds. The longest real key is 52 bytes (a
 -- source component node); the bound leaves room and is checked on decode.
@@ -179,8 +183,8 @@ underFull isRoot payload = not isRoot && payload < minNodeBytes
 newtype PageNo = PageNo Word64
   deriving stock (Eq, Ord, Show)
 
--- | The five indexes. The first three hold #661's logical record categories; the
--- last two are the allocator and the retirement work.
+-- | The indexes. The first three hold #661's logical record categories, the next two are the allocator
+-- and the retirement work, and the last two serve the ordered lookups.
 data TreeId
   = -- | Replacement runs: @KeyRun column lo → RecRun hi@ (air), @RecMaskRun hi mask@ or @RecRunWith hi run@ (an exact cell, or a run that names its void).
     TreeRuns
@@ -192,6 +196,12 @@ data TreeId
     TreeFree
   | -- | Retirement work: the version that replaced the pages → the list of them.
     TreeRetire
+  | -- | The areas a closure made and the boundaries the records name, each with how many records name it.
+    TreeOrder
+  | -- | Changes of those boundary counts not yet folded into 'TreeOrder': one leaf.
+    TreePending
+  | -- | The private records of a closure under construction, and the pages it made and replaced. No reader reads it.
+    TreeWork
   deriving stock (Eq, Ord, Show, Enum, Bounded)
 
 allTrees ∷ [TreeId]
@@ -199,11 +209,11 @@ allTrees = [minBound .. maxBound]
 
 -- | The trees a reader may traverse.
 recordTrees ∷ [TreeId]
-recordTrees = [TreeRuns, TreeLinks, TreeTodo]
+recordTrees = [TreeRuns, TreeLinks, TreeTodo, TreeOrder, TreePending]
 
--- | The owner-private allocator and retirement trees.
+-- | The owner-private trees: the allocator, the retirement work and a closure under construction.
 bookkeepingTrees ∷ [TreeId]
-bookkeepingTrees = [TreeFree, TreeRetire]
+bookkeepingTrees = [TreeFree, TreeRetire, TreeWork]
 
 -- | The tree's byte in a page header.
 treeCode ∷ TreeId → Word8
@@ -213,6 +223,11 @@ treeFromCode ∷ Word8 → Maybe TreeId
 treeFromCode c
   | fromIntegral c <= fromEnum (maxBound ∷ TreeId) = Just (toEnum (fromIntegral c))
   | otherwise = Nothing
+
+-- | A value with nothing left to evaluate. Whatever is kept past the plan that made it goes through here, so that it holds none of the plan's
+-- pages: comparing it with itself evaluates all of it.
+evaluated ∷ Eq a ⇒ a → a
+evaluated a = (a == a) `seq` a
 
 -- | What a decoded page must be bound to: the arena incarnation, the source
 -- identity the owner supplied and the arena's palette, which gives an exact cell its index. A page of another arena or

@@ -20,7 +20,7 @@ import Hetoimasia.Terrain.Runtime.Store.Internal.Format (PageNo (..), TreeId (..
 import Hetoimasia.Terrain.Runtime.Store.Internal.Model
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan (Bounds (..), CapacityWhy (..), Measure (..), PlanRefusal (..), Plan (..), Planned (..), ramTotal, standardBounds)
 import Hetoimasia.Terrain.Runtime.Store.Internal.State (Roots (..), bookkeepingReserve, cfgUsablePages, maxClaimPages, maxEditReads, maxEditWrites, maxRetiredPages, maxWindowBytes, reservePages, txnRamLimit, windowPageBytes)
-import Hetoimasia.Terrain.Runtime.Store.Internal.Tree (Window, windowInsert)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Tree (Window, readFactOverheadBytes, recordFactBytes, windowInsert)
 import Hetoimasia.Terrain.Shape (CornerMask, mkCornerMask, mkShapeId)
 import Hetoimasia.Terrain.Source (Source, defaultSourceLimits, mkSource)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan (Delta (..))
@@ -218,20 +218,31 @@ storeRetired = rRetiredPages . storeRoots . hStore . runH
 boundsSpec ∷ Spec
 boundsSpec = describe "the joint edit's bounds, counted from the one explicit-edit figure" $ do
   let w = maxEditWrites
-      pagesWritten = (17 * w + 69)
-      windowNeed = (30 * w + 65) * windowPageBytes + pagesWritten * probeBytes
-  it "is eight writes and 198 read facts for every explicit edit, the certified pair's 196 inside them, and 205 pages and a 1,360,320 B window" $ do
+      pagesWritten = (17 * w + 70)
+      windowNeed = (30 * w + 67) * windowPageBytes + pagesWritten * probeBytes
+  it "is ten writes and 198 read facts, every explicit edit inside them, and 240 pages and a 1,635,136 B window" $ do
     (worstPlaceWrites, worstPlaceReads) `shouldBe` (8, 196)
-    (maxEditWrites, maxEditReads) `shouldBe` (8, 198)
+    (maxEditWrites, maxEditReads) `shouldBe` (10, 198)
+    (worstEditWrites <= maxEditWrites, worstNarrowWrites <= maxEditWrites) `shouldBe` (True, True)
     (worstPlaceWrites <= maxEditWrites, worstPlaceReads <= maxEditReads) `shouldBe` (True, True)
     -- one definition of a tree update's pages: the formula's 17 pages a write is its two levels and a root, counted at the tallest tree
-    (pagesWritten, w * worstUpdatePages (maxLevel + 1) + 1 + bookkeepingReserve) `shouldBe` (205, 205)
+    (pagesWritten, w * worstUpdatePages (maxLevel + 1) + 2 + bookkeepingReserve) `shouldBe` (240, 240)
     minimumRemovalPages `shouldBe` pagesWritten
-    (windowNeed, pagesWritten <= maxTxnPages) `shouldBe` (1360320, True)
+    (windowNeed, pagesWritten <= maxTxnPages) `shouldBe` (1635136, True)
+  it "charges the reads it keeps at no less than the largest mix of them an edit can make" $ do
+    -- an answer's packed bytes: a floor leaves the run's record and the answer itself, and a link, an area and a successor leave one
+    let packed question answer = question + answer + readFactOverheadBytes
+        chain = (worstNarrowReads - 3) `div` 3
+        floors = packed 24 64 + packed 24 (8 + 64)
+        link = packed 52 53
+        area = packed 26 (2 + 25 + 57)
+        successor = packed (2 + 52) (2 + 52 + 53)
+        placement = placeCellReads * floors + 2 * chain * link + 2 * area + 12 * packed 24 64
+        narrowing = 3 * floors + 3 * chain * link
+    (recordFactBytes, maximum [link, area, successor, packed 24 64]) `shouldBe` (successor, successor)
+    (max placement narrowing <= maxEditReads * recordFactBytes) `shouldBe` True
   it "rests under the approved ceilings: the pages, the window bytes and the RAM stay at the values they have and each is the smallest 64 KiB step that holds its account" $ do
-    -- the delivered values, none raised
-    (maxTxnPages, maxWindowBytes, txnRamLimit) `shouldBe` (256, 1376256, 4194304)
-    (maxTxnPages <= 256, maxWindowBytes <= 1638400, txnRamLimit <= 4784128) `shouldBe` (True, True, True)
+    (maxTxnPages, maxWindowBytes, txnRamLimit) `shouldBe` (256, 1638400, 4784128)
     -- the window holds the account, and the step below it fails
     (windowNeed <= maxWindowBytes, maxWindowBytes - 64 * 1024 < windowNeed) `shouldBe` (True, True)
     -- the RAM of the minimum explicit edit, the certificate's buffers among its scratch, holds, and the step below it fails
@@ -286,7 +297,7 @@ boundsSpec = describe "the joint edit's bounds, counted from the one explicit-ed
     must (plan standardBounds {bdRamBytes = ceiling'}) >>= \case
       PlacedBy (Planned _) → pure ()
       other → expectationFailure ("not planned at the ceiling: " <> show other)
-    must (plan standardBounds {bdRamBytes = ceiling' - 1}) `shouldReturn` PlacedBy (Refused (Capacity (TxnRamExceeded ceiling')))
+    must (plan standardBounds {bdRamBytes = ceiling' - 1}) `shouldReturn` PlacedBy (Refused (Capacity (TxnRamExceeded ceiling' (ceiling' - 1))))
 
 -- | What the pages answer when a record or a boundary between leaves breaks the rules of the history that holds it: an integrity result at the read
 -- that meets it, never a cell, a void or the pristine source.
@@ -301,8 +312,7 @@ integritySpec = describe "records that break the rules of their history" $ do
             Authority a (Revision c) k (Revision st) = hAuthority hdr
             next = hdr {hAuthority = Authority a (Revision (c + 1)) k (Revision (st + 1)), hReplaced = replaced}
             delta = Delta (hAuthority hdr) next True False 1 writes
-        plan ← must (fillPlan h delta Plan.Ordinary >>= \case Plan.Planned p → Right p; other → Left ("not planned: " <> show other))
-        must (commitPlan h plan)
+        must (commitDelta h Plan.Ordinary delta >>= \case (h', Committed _) → Right h'; (_, other) → Left ("not committed: " <> show other))
       readTree h f = do
         (tok, s) ← must (either (Left . show) Right (acquireReader (hStore h)))
         let h' = h {hStore = s}

@@ -141,10 +141,11 @@ import Hetoimasia.Terrain.Runtime.Storage.Internal.Types (IoFailure (..), IoOp (
 import qualified Hetoimasia.Terrain.Runtime.Store.Internal.Admission as A
 import Hetoimasia.Terrain.Runtime.Store.Internal.Admission (Admission)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format (PageNo, StoreIdentity (..))
-import Hetoimasia.Terrain.Runtime.Store.Internal.Model (ActiveView (..), Condition (..), GrowthProposal, Store, activeView, storeConfig, TxnId, conditions, oldestPin, pauseFor, storeFromRoots, storeHeader, storeRoots, storeVersion)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Model (ActiveView (..), Condition (..), discoveryOwed, GrowthProposal, Store, activeView, storeConfig, TxnId, conditions, maintenanceOwed, oldestPin, pauseFor, storeFromRoots, storeRoots, storeVersion)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan (Plan, RamCharge (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Protocol (discoveryPlanner, maintenancePlanner, narrowingPlanner, removalPlanner, replacementPlanner)
 import Hetoimasia.Terrain.Runtime.Store.Internal.State (Roots (..), StoreConfig, emptyRoots, maxReaders, readStepPages, windowPageBytes)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Tree (parsedNodesBytes)
 import Hetoimasia.Terrain.Source (Source)
 
 -- ---------------------------------------------------------------------------
@@ -203,16 +204,24 @@ removalStagingChecked =
         reserved = cells * toInteger R.removalStagingBytes
     unless (need <= reserved) (Left (ConfigRemovalStaging need reserved))
 
-editBankChecked ∷ A.EditBankSpec → Either ConfigError ()
-editBankChecked spec
-  | cacheNeed > A.ebsCache spec = Left (ConfigEditBankReads "cache" cacheNeed (A.ebsCache spec))
-  | stagingNeed > A.ebsStaging spec = Left (ConfigEditBankReads "staging" stagingNeed (A.ebsStaging spec))
-  | controlNeed > A.ebsControl spec = Left (ConfigEditBankReads "control" controlNeed (A.ebsControl spec))
-  | otherwise = Right ()
+-- | The edit bank the service's grants draw on. The configured amounts are checked first, each in itself and then together, and only then is the
+-- bank made: those amounts less what the owner's thread holds, always, for the B-tree nodes its calls parse ('parsedNodesBytes'). One hold covers
+-- them all, a reader's or a transaction's, since 'stepSlot' and 'stepGatherTask' make every such call and the owner's loop
+-- ("Hetoimasia.Terrain.Runtime.Internal.Owner") is all that runs either.
+editBankChecked ∷ A.EditBankSpec → Either ConfigError A.EditBankConfig
+editBankChecked spec = do
+  _ ← bank spec
+  needs "cache" cacheNeed A.ebsCache
+  needs "staging" stagingNeed A.ebsStaging
+  needs "control" controlNeed A.ebsControl
+  bank spec {A.ebsControl = A.ebsControl spec - held, A.ebsEditBank = A.ebsEditBank spec - held}
   where
+    bank = either (Left . ConfigEditBank) Right . A.mkEditBankConfig
+    needs name need has = if need > has spec then Left (ConfigEditBankReads name need (has spec)) else Right ()
+    held = toInteger parsedNodesBytes
     w = A.worstTransactionCharge
     pins = A.ebsArenas spec * min (toInteger maxReaders) (A.ebsReadersPerArena spec)
-    controlNeed = A.controlNeedOf spec + toInteger (maxRecordControlBytes (fromInteger (A.ebsArenas spec)))
+    controlNeed = A.controlNeedOf spec + toInteger (maxRecordControlBytes (fromInteger (A.ebsArenas spec))) + held
     cacheNeed = toInteger (ramDecodedCopies w) + pins * toInteger A.readerPinnedCacheBytes + toInteger resultPageBytes
     stagingNeed = toInteger (ramIoBuffers w + ramKeys w + ramScratch w) + toInteger (transferBufferBytes 1)
 
@@ -978,11 +987,10 @@ contenders st = do
       | otherwise = [ContendReclaim aid | reclaimWanted aid arena] <> [ContendDiscovery aid | discoveryWanted aid arena]
     integrityPaused arena = CondIntegrity `elem` conditions (arenaStore arena)
     store = arenaStore
-    reclaimWanted aid arena = rootsRetired (store arena) > 0 && not (idle (aid, True) arena)
+    reclaimWanted aid arena = maintenanceOwed (store arena) && not (idle (aid, True) arena)
     discoveryWanted aid arena =
-      D.pendingObligations (storeHeader (store arena)) > 0 && not (idle (aid, False) arena)
+      discoveryOwed (store arena) && not (idle (aid, False) arena)
     idle key arena = Map.lookup key (stateInternalIdle st) == Just (storeVersion (store arena), oldestPin (store arena))
-    rootsRetired s = rRetiredPages (storeRoots s)
 
 -- | Grant the slot: the transaction's worst-case credits are reserved first (Foreground: the
 -- protected staging is its own; the cache it needs beside every reader pin is what the edit

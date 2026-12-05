@@ -205,7 +205,7 @@ import Hetoimasia.Terrain.Runtime.Storage.Internal.Volume
 import qualified Hetoimasia.Terrain.Runtime.Store.Internal.Admission as A
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format (PageNo (..), StoreIdentity (..), pageSize)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Model (TxnId, WriteOutcome (..), activePages, storeConfig, storeIdentity, Store)
-import Hetoimasia.Terrain.Runtime.Store.Internal.Page (decodePage)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Page (checkPage)
 import Hetoimasia.Terrain.Runtime.Store.Internal.State
   ( ConfigError (..)
   , StoreConfig
@@ -1663,7 +1663,8 @@ execRead svc jid j (ReadSpec cfg (PageNo first) count mode) = do
                       bytes ← BS.packCStringLen (castPtr (base `plusPtr` (i * pageSize)), pageSize)
                       case mode of
                         ReadProbe → go seam e ident base (i + 1) ((page, bytes) : acc)
-                        ReadValidated → case decodePage ident (cfgTotalPages cfg) page bytes of
+                        -- the check keeps none of the page's entries, so a worker needs no more than the buffer it was charged for
+                        ReadValidated → case checkPage ident (cfgTotalPages cfg) page bytes of
                           Left err → pure (Failed (StorageIntegrity (PageInvalid page off err)) [])
                           Right _ → go seam e ident base (i + 1) ((page, bytes) : acc)
 execWrite ∷ StorageService → Word64 → Job → StagedWrite → IO Outcome

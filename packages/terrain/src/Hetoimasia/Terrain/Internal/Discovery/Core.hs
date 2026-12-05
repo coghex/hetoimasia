@@ -194,7 +194,7 @@ import Hetoimasia.Terrain.Internal.Discovery.Grid
 import Hetoimasia.Terrain.Internal.Discovery.Limits
 import Hetoimasia.Terrain.Internal.Discovery.Records
 import Hetoimasia.Terrain.Internal.Discovery.Volume (solidAdded, voidAdded, voidsOverlap)
-import Hetoimasia.Terrain.Internal.Discovery.Work (Piece (..), WorkFetch (..), WorkKey (..), WorkProvider (..), WorkRecord, backingProvider, emptyBacking, workBytes, workKeyBytes)
+import Hetoimasia.Terrain.Internal.Discovery.Work (Piece (..), WorkFetch (..), WorkKey (..), WorkLookup (..), WorkProvider (..), WorkRecord, backingProvider, emptyBacking, workBytes, workKeyBytes)
 import Hetoimasia.Terrain.Internal.Source (Source)
 import Hetoimasia.Terrain.Geometry (FaceKind (..))
 import Hetoimasia.Terrain.Shape (Side (..))
@@ -316,7 +316,7 @@ data Refusal
 -- | Why a query could not answer. A record the provider has not supplied is
 -- pending data, never confirmed unknown.
 data Unresolved
-  = MissingRecord !RecordKey
+  = MissingRecord !Lookup
   | Inconsistent !Integrity
   | ReadLimit !Int
   | -- | A query's output or traversal state would overflow this resource.
@@ -334,14 +334,14 @@ data Observed a = Observed
 -- The step monad
 
 data Stop
-  = StopMissing !RecordKey
+  = StopMissing !Lookup
   | StopCorrupt !Integrity
   | -- | The resource and the figure the rejected charge would have reached.
     StopCapacity !Capacity !Int
   | -- | A sequence or revision that would wrap.
     StopOverflow
   | -- | A private record of a preparation the provider has not supplied.
-    StopWork !WorkKey
+    StopWork !WorkLookup
 
 -- | A stop with what the attempt had cost when it happened: the records the
 -- provider had been asked for and the peak accounted scratch. Both are read from
@@ -710,22 +710,28 @@ implicitRoot node = case node of
 findRoot ∷ Node → M (Node, Root)
 findRoot start = (\(node, root, _) → (node, root)) <$> walkToRoot start
 
--- | 'findRoot' with the number of links walked.
+-- | 'findRoot' with the number of links walked. The chain is held to what 'retainedFromRecords' requires of it: a class a closure made
+-- known ends at a known root, and in a history with a closure a root counts at least two to the power of the links beneath it.
 walkToRoot ∷ Node → M (Node, Root, Int)
 walkToRoot start = do
   rebuilt ← askRebuilt
-  go (if rebuilt then maxClosureChain else maxLinkChain) start (0 ∷ Int)
+  go rebuilt (if rebuilt then maxClosureChain else maxLinkChain) Nothing start (0 ∷ Int)
   where
-    go limit node depth
+    go rebuilt limit named node depth
       | depth > limit = corrupt (ChainTooLong start)
       | otherwise = do
           r ← getRec (KeyLink node)
+          -- the first name met that says its class is known
+          let known = case node of RebuiltNode _ _ True | isNothing named → Just node; _ → named
           case r of
             -- only the node asked for may be an implicit root: a child names a stored root, as 'retainedFromRecords' requires
             Nothing | depth == 0 → (\root → (node, root, 0)) <$> implicitRoot node
             Nothing → corrupt (MalformedRecord (KeyLink node))
-            Just (RecRoot root) → pure (node, root, depth)
-            Just (RecChild parent) → go limit parent (depth + 1)
+            Just (RecRoot root)
+              | rebuilt && toInteger (rootSize root) < 2 ^ depth → corrupt (ChainTooLong start)
+              | Just name ← known, not (rootKnown root) → corrupt (MalformedRecord (KeyLink name))
+              | otherwise → pure (node, root, depth)
+            Just (RecChild parent) → go rebuilt limit known parent (depth + 1)
             Just _ → corrupt (MalformedRecord (KeyLink node))
 
 -- | The result of joining two classes.
@@ -1075,7 +1081,7 @@ data StageOutcome
     Staged !Candidate
   | -- | A required record has not been supplied. Nothing was staged and the
     -- previous value stands.
-    EditSuspended !RecordKey
+    EditSuspended !Lookup
   deriving stock (Eq, Show)
 
 -- | The result of staging a narrowing.
@@ -1089,11 +1095,11 @@ data NarrowOutcome
   | -- | The complete paired delta, as for a removal.
     NarrowStaged !Candidate
   | -- | A required record has not been supplied. Nothing was staged.
-    NarrowSuspended !RecordKey
+    NarrowSuspended !Lookup
   deriving stock (Eq, Show)
 
 -- | The shared result of staging an edit.
-data EditOutcome = EditNothing | EditStaged !Candidate | EditWaits !RecordKey
+data EditOutcome = EditNothing | EditStaged !Candidate | EditWaits !Lookup
 
 -- | Stage the removal of one whole cell, ramp or narrowed cell included, together
 -- with its connection obligation. Removing air or a cell already removed is
@@ -1381,7 +1387,7 @@ data PlaceOutcome
   | -- | The complete delta: the runs, the obligations and the header, which apply together.
     PlaceStaged !Candidate
   | -- | A required record has not been supplied. Nothing was staged.
-    PlaceSuspended !RecordKey
+    PlaceSuspended !Lookup
   deriving stock (Eq, Show)
 
 -- | Stage the replacement of one or two observed cells by exact final cells, in one candidate.
@@ -1830,7 +1836,7 @@ data Halt
   | -- | No unfinished obligation remains.
     HaltDrained
   | -- | The next inspection needs a record the provider has not supplied.
-    HaltSuspended !RecordKey
+    HaltSuspended !Lookup
   | -- | The next inspection would overflow the resource; the work stays pending.
     HaltCapacity !Capacity
   deriving stock (Eq, Show)
@@ -1843,7 +1849,7 @@ data Step
     Progress !Candidate !Halt
   | -- | Not even one update could be made: the first inspection needs a record
     -- the provider has not supplied. The obligation is intact.
-    Stalled !RecordKey
+    Stalled !Lookup
   deriving stock (Eq, Show)
 
 data Acc = Acc

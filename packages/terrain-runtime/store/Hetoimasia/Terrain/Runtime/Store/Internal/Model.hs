@@ -79,11 +79,24 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Model
   , planNarrowingWith
   , Placed (..)
   , planReplacement
+  , planClosure
+  , planClosureWith
+  , BuildStep (..)
+  , planBuildStep
+  , planBuildStepWith
+  , planBuildStepThrough
+  , publicationReads
+  , candidateOpenReads
+  , closureStepUnits
+  , planAbandon
   , planReplacementWith
   , planDiscovery
   , planDiscoveryWith
   , planMaintenanceWith
   , planMaintenance
+  , maintenanceOwed
+  , discoveryOwed
+  , upkeepOwed
   , planWriteProbeFor
   , WindowRefusal (..)
   , storeWindow
@@ -136,6 +149,7 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Model
   , readerRangeFold
   , PinRefusal (..)
   , readerProviderFor
+  , readerCheckpoint
   , readerMissing
 
     -- * Growth
@@ -164,25 +178,32 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Model
   ) where
 
 import Data.ByteString (ByteString)
+import Data.ByteString.Short (ShortByteString)
 import Data.List (nub)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (isJust, isNothing)
+import Data.Maybe (isNothing, isJust)
 import Data.Set (Set)
 import qualified Data.Set as Set
 import Data.Word (Word64)
 import Hetoimasia.Terrain.Cell (Column)
-import Hetoimasia.Terrain.Changes (CellReplacement)
+import Hetoimasia.Terrain.Changes (CellReplacement (replaceFinal, replaceTile))
 import Hetoimasia.Terrain.Coordinate (TileCoord)
 import Hetoimasia.Terrain.Shape (CornerMask)
 import Hetoimasia.Terrain.Discovery
   ( Allowance (..)
   , Authority
   , Candidate
+  , ClosureMissing (..)
+  , ClosureOutcome (..)
+  , ClosureStep (..)
+  , ClosureUnfinished (..)
   , Env
+  , Fetch (..)
   , Header (..)
+  , Lookup (..)
   , NarrowOutcome (NarrowRefused, NarrowStaged, NarrowSuspended)
-  , Provider
+  , Provider (..)
   , ReadSet (..)
   , Record
   , RunValue
@@ -191,22 +212,29 @@ import Hetoimasia.Terrain.Discovery
   , Report (..)
   , StageOutcome (NoChange, EditSuspended)
   , Step (..)
+  , WorkWrite
   , allowanceOf
+  , beginClosureTraced
   , candidateReport
+  , closureOpen
+  , closureOutput
   , envLimits
   , stageNarrowingTraced
   , stageRemovalTraced
   , stageReplacementTraced
+  , stepClosureWithin
   , stepDiscoveryTraced
   , worstEdgeReads
   , worstEdgeWrites
   )
 import Data.Int (Int64)
 import qualified Hetoimasia.Terrain.Discovery as Discovery
+import qualified Hetoimasia.Terrain.Discovery.Stored as Stored
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan
 import Hetoimasia.Terrain.Runtime.Store.Internal.State
 import Hetoimasia.Terrain.Runtime.Store.Internal.Tree
+import Hetoimasia.Terrain.Runtime.Store.Internal.WorkRecords (encodeWork, packRequest)
 
 -- ---------------------------------------------------------------------------
 -- The store
@@ -288,18 +316,18 @@ newStore cfg ident =
 -- at their limit, that no sequence of public operations reaches in a test's time);
 -- it is not in the public interface and checks nothing about the roots.
 storeFromRoots ∷ StoreConfig → StoreIdentity → Roots → Store
-storeFromRoots cfg ident roots = (newStore cfg ident) {sRoots = roots}
+storeFromRoots cfg ident roots = (newStore cfg ident) {sRoots = evaluated roots}
 
 -- | The same store with every reader's pinned roots changed: the same kind of seam, to forge what a
 -- reader pinned. It checks nothing.
 modifyPins ∷ (Pins → Pins) → Store → Store
-modifyPins f s = s {sReaders = Map.map f (sReaders s)}
+modifyPins f s = s {sReaders = Map.map (evaluated . f) (sReaders s)}
 
 -- | The same store (its readers, transaction and pauses kept) over changed committed
 -- roots: another seam of the private library for the suite, to forge a root set a
 -- test then plans against. It checks nothing about the roots.
 modifyRoots ∷ (Roots → Roots) → Store → Store
-modifyRoots f s = s {sRoots = f (sRoots s)}
+modifyRoots f s = s {sRoots = evaluated (f (sRoots s))}
 
 storeConfig ∷ Store → StoreConfig
 storeConfig = sCfg
@@ -416,6 +444,24 @@ planEdit = planEditWith standardBounds
 planEditWith ∷ Bounds → Store → Window → Candidate → Planned
 planEditWith bounds s win = planDeltaPinned bounds (sCfg s) (sIdent s) (sRoots s) (pinnedRoots s) win Ordinary . deltaOf
 
+-- | Whether the boundary changes held leave no room for one more edit, the largest there is. Maintenance runs until they do, and no other
+-- transaction before it, so an edit commits in one transaction and is never refused for them.
+upkeepOwed ∷ Store → Bool
+upkeepOwed s = or [True | FoldChanges _ ← duties s]
+
+-- | Whether maintenance has work.
+maintenanceOwed ∷ Store → Bool
+maintenanceOwed = not . null . duties
+
+duties ∷ Store → [Duty]
+duties s = maintenanceDuties (sRoots s) (pinnedRoots s)
+
+-- | Whether discovery has work: obligations in its queue, those a closure finished included, or a header the next plan reports as corrupt.
+discoveryOwed ∷ Store → Bool
+discoveryOwed s = hHead hdr /= hTail hdr || not (headerAgrees (sRoots s))
+  where
+    hdr = rHeader (sRoots s)
+
 -- | Plan the reclamation of the oldest retired pages the readers no longer hold.
 planMaintenance ∷ Store → Window → Planned
 planMaintenance = planMaintenanceWith standardBounds
@@ -427,7 +473,7 @@ planWriteProbeFor s = planWriteProbe standardBounds (sCfg s) (sIdent s) (sRoots 
 
 -- | 'planMaintenance' under given bounds.
 planMaintenanceWith ∷ Bounds → Store → Window → Planned
-planMaintenanceWith bounds s = planReclaimPinned bounds (sCfg s) (sIdent s) (sRoots s) (pinnedRoots s)
+planMaintenanceWith bounds s = planMaintenancePinned bounds (sCfg s) (sIdent s) (sRoots s) (pinnedRoots s)
 
 -- | Why a window cannot be used for a store or a pinned version.
 data WindowRefusal
@@ -443,14 +489,17 @@ windowRefusal ident version win
   | windowVersion win /= version = Just (WindowOfAnotherVersion (windowVersion win) version)
   | otherwise = Nothing
 
--- | A window as the committed version reads it: no page at or past its used space.
+-- | The view of the store's state.
 below ∷ Store → Window → Window
-below s = windowBelow (rHw (sRoots s)) . windowTrust (rootTrust (sRoots s))
+below s = stateView (sIdent s) (sRoots s) (pinnedRoots s)
 
--- | A window as a reader's pinned version reads it: bounded by that version's used space and holding the
--- checksums its root pages must carry.
-pinView ∷ Pins → Window → Window
-pinView p = windowBelow (pinHw p) . windowTrust (pinTrust p)
+-- | A reader's view of its pinned version.
+pinView ∷ Store → Pins → Window → Window
+pinView s p = readView (readerFingerprint s p) (pinHw p) (pinTrust p)
+
+-- | The view of a live build's candidate, which nothing the committed roots answered is true of.
+candidateView ∷ Store → Pins → Window → Window
+candidateView s p = windowFactsFor (readerFingerprint s p) . below s
 
 -- | A window for the committed version of the store.
 storeWindow ∷ Store → Window
@@ -467,7 +516,7 @@ data MissingRefusal = MissingWindow !WindowRefusal
   deriving stock (Eq, Show)
 
 -- | Why a record is unavailable: the page to fetch, or an integrity failure.
-missingAt ∷ Store → Window → RecordKey → Either MissingRefusal (Either IntegrityWhy (Maybe PageNo))
+missingAt ∷ Store → Window → Lookup → Either MissingRefusal (Either IntegrityWhy (Maybe PageNo))
 missingAt s win key =
   maybe (Right (missingPage (below s win) (rHeader (sRoots s)) (committedRoot s) key)) (Left . MissingWindow) (windowRefusal (sIdent s) (rVersion (sRoots s)) win)
 
@@ -538,54 +587,252 @@ planReplacement = planReplacementWith standardBounds
 
 -- | 'planReplacement' under given bounds.
 planReplacementWith ∷ Bounds → Env → Store → Window → [CellReplacement] → Placed
-planReplacementWith bounds env s win0 entries = case withWindow s win0 (const NoWork) of
-  NoWork →
-    let (fp, win, prov) = readPhase s win0
-     in case stageReplacementTraced env (rHeader (sRoots s)) prov (readCapped bounds (editAllowance env)) entries of
-          (Left refusal, _) → PlacedBy (Refused (refusalOf refusal))
-          (Right Discovery.PlaceInvalid, _) → PlacedInvalid
-          (Right Discovery.PlaceStale, _) → PlacedStale
-          (Right Discovery.PlaceUnchanged, _) → PlacedBy NoWork
-          (Right Discovery.MaySeal, _) → PlacedMaySeal
-          (Right (Discovery.PlaceSuspended key), rs) → PlacedBy (suspendedReads bounds s fp win rs key)
-          (Right (Discovery.PlaceStaged cand), rs) → PlacedBy (settleReads bounds fp win rs (planEditWith bounds s win cand))
+planReplacementWith bounds env s win0 entries = inPhase s win0 $ \phase@(_, _, prov) →
+  case stageReplacementTraced env (rHeader (sRoots s)) prov (readCapped bounds (editAllowance env)) entries of
+    (Left refusal, _) → PlacedBy (Refused (refusalOf refusal))
+    (Right outcome, rs) → placed bounds s phase rs outcome
+
+-- | Answer from the store's read phase, if the window is one of the store's.
+inPhase ∷ Store → Window → ((Fingerprint, Window, Provider) → Placed) → Placed
+inPhase s win0 answer = case withWindow s win0 (const NoWork) of
+  NoWork → answer (readPhase s win0)
   refused → PlacedBy refused
+
+-- | What a staged replacement is for the store, with the records its read phase was answered.
+placed ∷ Bounds → Store → (Fingerprint, Window, Provider) → ReadSet → Discovery.PlaceOutcome → Placed
+placed bounds s (fp, win, _) rs = \case
+  Discovery.PlaceInvalid → PlacedInvalid
+  Discovery.PlaceStale → PlacedStale
+  Discovery.PlaceUnchanged → PlacedBy NoWork
+  Discovery.MaySeal → PlacedMaySeal
+  Discovery.PlaceSuspended key → PlacedBy (suspendedReads bounds s fp win rs key)
+  Discovery.PlaceStaged cand → PlacedBy (settleReads bounds fp win rs (planEditWith bounds s win cand))
+
+-- | Plan the replacement of one or two observed cells, a cut that may seal included. Every answer is 'planReplacement''s, except that
+-- a request it answers with 'PlacedMaySeal' begins a build: the plan writes the first private records of its closure.
+planClosure ∷ Env → Store → Window → [CellReplacement] → Placed
+planClosure = planClosureWith standardBounds
+
+-- | 'planClosure' under given bounds.
+planClosureWith ∷ Bounds → Env → Store → Window → [CellReplacement] → Placed
+planClosureWith bounds env s win0 entries = case rPrivate roots of
+  NoBuild | not (upkeepOwed s) → inPhase s win0 $ \phase@(fp, win, prov) →
+    -- the replacement is certified once, whether it begins a build or not
+    case beginClosureTraced env (rHeader roots) prov (readCapped bounds (editAllowance env)) entries of
+      (Right (ClosureBegun ws), rs) → PlacedBy (settleReads bounds fp win rs (prepare bounds s win (Preparation (CandidateBegins (requested s ws)) (workEntries s ws) Nothing [])))
+      (Right (ClosureDecided outcome), rs) → placed bounds s phase rs outcome
+      (Left refusal, _) → PlacedBy (Refused (refusalOf refusal))
+  Building {} → orWaits BuildActive
+  _ → orWaits MaintenanceDue
+  where
+    roots = sRoots s
+    -- only a request that may seal has to wait
+    orWaits why = case planReplacementWith bounds env s win0 entries of
+      PlacedMaySeal → PlacedBy (Refused (Capacity why))
+      decided → decided
+
+-- | What the next step of a build is.
+data BuildStep
+  = -- | No build is live: none began, or a publication that changed what it was pinned to ended it. Nothing was planned.
+    BuildEnded
+  | -- | The plan of the next step: private records, records the candidate takes, or the switch to the complete candidate, whose
+    -- effects say the terrain changed.
+    BuildBy !Planned
+  | -- | The backing cannot hold the build: the plan ends it, and maintenance gives its pages back. The figures are the step's.
+    BuildExhausted !CapacityWhy !Planned
+  deriving stock (Eq, Show)
+
+-- | Plan the next step of the live build from the committed roots and its private records alone.
+planBuildStep ∷ Env → Store → Window → BuildStep
+planBuildStep = planBuildStepWith standardBounds
+
+-- | 'planBuildStep' under given bounds.
+planBuildStepWith ∷ Bounds → Env → Store → Window → BuildStep
+planBuildStepWith = planBuildStepThrough id id
+
+-- | The same, reading the private records and the candidate's records through the functions given.
+planBuildStepThrough ∷ (Discovery.WorkProvider → Discovery.WorkProvider) → (Provider → Provider) → Bounds → Env → Store → Window → BuildStep
+planBuildStepThrough throughWork throughRecords bounds env s win0 = case rPrivate roots of
+  Building request next taken → case withWindow s win0 (const (maybe (work next) (publishing . takes request next) taken)) of
+    Refused (Capacity why@DiskFull {}) → case planDiscard bounds (sIdent s) roots (pinnedRoots s) win of
+      refused@(Refused _) → BuildBy refused
+      discard → BuildExhausted why discard
+    planned → BuildBy planned
+  _ → BuildEnded
+  where
+    roots = sRoots s
+    (fp, win, _) = readPhase s win0
+    -- the control record, read once, and the cursor it opens
+    private = held {Discovery.workRecord = \key → if key == Discovery.WorkProgress then control else Discovery.workRecord held key}
+      where
+        held = throughWork (workFor (below s win) roots)
+        control = Discovery.workRecord held Discovery.WorkProgress
+    opened = case rPrivate roots of
+      Building _ next _ → closureOpen (pinHeader next) private
+      _ → Left ClosureIncomplete
+    units = min closureStepUnits (windowWorkAtLeast 1 win0)
+    allow = readCapped bounds (editAllowance env)
+    -- publication never runs short of reads above this: a step that may read less is refused before it begins
+    publishing planned
+      | allowReads allow < publicationReads = Refused (refusalOf (Discovery.CapacityBlocked Discovery.CapacityReads publicationReads (allowReads allow)))
+      | otherwise = planned
+    contradiction = Refused (Integrity (RecordsContradict TreeWork))
+    -- the next private records, with the header the build is pinned to
+    work next =
+      let hdr = pinHeader next
+          prov = providerFacts (below s win) hdr (committedRoot s)
+          written rs ws = smaller (settleReads bounds fp win rs (prepare bounds s win (Preparation CandidateKept (workEntries s ws) (completed ws) [])))
+       in case stepClosureWithin units env hdr prov private allow {allowWrites = closureStepUnits} of
+            (Left refusal, _) → Refused (refusalOf refusal)
+            (Right (ClosureAdvanced ws), rs) → written rs ws
+            -- the units before it stand, so a full window writes them instead of waiting
+            (Right (ClosureSuspended missing ws), rs)
+              | windowFull bounds win, not (null ws) → written rs ws
+              | otherwise → case missing of
+                  MissingTerrain asked → waitingWith bounds fp win (readsAt s win rs asked) (missingAt' asked)
+                  MissingPrivate key → waiting bounds fp win rs (missingWork (below s win) roots key)
+            -- the roots say when the records are complete
+            (Right _, _) → contradiction
+    completed ws = if Stored.Complete `elem` [Stored.progressPhase p | (_, Just (Stored.WorkState p)) ← ws] then Just Opening else Nothing
+    missingAt' asked = missingPage (below s win) (rHeader roots) (committedRoot s) asked
+    -- the candidate's own trees take the next outputs, or fold the boundary changes they hold first
+    takes request next taken = case candidateHeld (candidateView s next win) (pinRootOf TreePending next) pendingSoftCap of
+      Left stop' → waiting bounds fp win noReads (stopWhy stop')
+      Right held
+        | held > pendingSoftCap → smaller (prepare bounds s win (Preparation (CandidateFolds (min foldUnitEntries units)) [] (Just taken) []))
+        | otherwise → case taken of
+            Opening → either unfinished (clear 0 [] units . snd) opened
+            Clearing grown t → clear grown [] units t
+            Writing grown t → go grown [] units t
+      where
+        -- the run outputs come first; each deletes what it replaces, and the writes begin once none is left, in a step of their own
+        clear grown acc n t
+          | n == 0 = taking acc (Clearing grown t)
+          | otherwise = case output t of
+              Right (Just ((key@(KeyRun _ _), _), t')) → clear grown ((key, Nothing) : acc) (n - 1) t'
+              Left why → short acc (Clearing grown t) why
+              _ → either (short acc (Clearing grown t)) (taking acc . Writing grown . snd) opened
+        go grown acc n t
+          | n == 0 = taking acc (Writing grown t)
+          | otherwise = case output t of
+              Right (Just (write, t')) → go grown (write : acc) (n - 1) t'
+              Left why → short acc (Writing grown t) why
+              Right Nothing
+                | null acc → either unfinished (switch grown . fst) opened
+                | otherwise → taking acc (Writing grown t)
+        output t = closureOutput (pinHeader next) private t
+        -- the build's request is the one it began with, and the candidate holds the cells it asks for, or its control record was not complete
+        switch grown hdr = case Discovery.workRecord private Discovery.WorkProgress of
+          Discovery.WorkFound (Stored.WorkState p) | packRequest (siPalette (sIdent s)) (Stored.progressEntries p) == request → holding (Stored.progressEntries p)
+          _ → contradiction
+          where
+            holding [] = planSwitch bounds (sIdent s) roots (pinnedRoots s) next grown hdr win0
+            holding (entry : rest) = case Discovery.observedValue (Discovery.queryResolvedCell env prov (replaceTile entry)) of
+              Right cell | cell == replaceFinal entry → holding rest
+              Left (Discovery.MissingRecord asked) → waiting bounds fp win noReads (missingPage (candidateView s next win) hdr (`pinRootOf` next) asked)
+              _ → contradiction
+            prov = throughRecords (providerFor (candidateView s next win) hdr (`pinRootOf` next))
+        -- a full window writes the outputs before a missing page instead of waiting for it
+        short acc at = \case
+          ClosureUnsupplied _ | not (null acc), windowFull bounds win → taking acc at
+          why → unfinished why
+        taking acc t = smaller (prepare bounds s win (Preparation (CandidateTakes (reverse acc)) [] (Just t) []))
+    unfinished = \case
+      ClosureUnsupplied key → waiting bounds fp win noReads (missingWork (below s win) roots key)
+      _ → contradiction
+    -- a step past a bound, or past the room on the disk, is planned again with half the work, through a checkpoint that releases what the
+    -- window held: only a step of one unit ends the build
+    smaller = \case
+      Refused why | shrinkable why || noRoom why, units > 1 → Checkpoint (Facts fp [FactChunk (units `div` 2)] noReadFacts)
+      other → other
+    noRoom = \case Capacity DiskFull {} → True; _ → False
+
+-- | The most lookups one step of a publication makes: one for each output it may take, and those that open the candidate. A switch takes no
+-- output: it opens the candidate, finds the end of the outputs and looks at the cells asked for, which are two at most.
+publicationReads ∷ Int
+publicationReads = closureStepUnits + candidateOpenReads
+
+-- | What opens a finished candidate: its control record and its first gain.
+candidateOpenReads ∷ Int
+candidateOpenReads = 2
+
+-- | Plan the end of the live build without its candidate. There is nothing to end when none is live.
+planAbandon ∷ Store → Window → Planned
+planAbandon s win = case rPrivate (sRoots s) of
+  Building {} → withWindow s win (const (planDiscard standardBounds (sIdent s) (sRoots s) (pinnedRoots s) win))
+  _ → NoWork
+
+-- | The most units a closure's step makes, and the most private records it writes. A step that does not fit is planned again with half the
+-- units, down to one, which writes at most five records.
+closureStepUnits ∷ Int
+closureStepUnits = 64
+
+-- | The request in the control record a build begins with, packed.
+requested ∷ Store → [WorkWrite] → ShortByteString
+requested s ws = packRequest (siPalette (sIdent s)) (concat [Stored.progressEntries p | (_, Just (Stored.WorkState p)) ← ws])
+
+prepare ∷ Bounds → Store → Window → Preparation → Planned
+prepare bounds s win p = planPreparation bounds (sCfg s) (sIdent s) (sRoots s) (pinnedRoots s) Ordinary p win
+
+workEntries ∷ Store → [WorkWrite] → [(ByteString, Maybe ByteString)]
+workEntries s = concatMap (uncurry (encodeWork (siPalette (sIdent s))))
+
+noReads ∷ ReadSet
+noReads = ReadSet [] [] [] [] []
+
+stopWhy ∷ Stop → Either IntegrityWhy (Maybe PageNo)
+stopWhy stop' = whyMissing [Left stop']
+
+-- | A read that waits: for its page, when the window can take it, else through a checkpoint of what was read.
+waiting ∷ Bounds → Fingerprint → Window → ReadSet → Either IntegrityWhy (Maybe PageNo) → Planned
+waiting bounds fp win rs = waitingWith bounds fp win (packReads (windowPalette win) rs)
+
+waitingWith ∷ Bounds → Fingerprint → Window → PackedReads → Either IntegrityWhy (Maybe PageNo) → Planned
+waitingWith bounds fp win reads' = \case
+  Right (Just p)
+    | windowFull bounds win → checkpointPacked bounds fp win reads'
+    | otherwise → Pending p
+  Right Nothing → Refused (Integrity CorruptCounters)
+  Left why → Refused (Integrity why)
 
 -- | The window as the read phase of a plan sees it (its read facts kept only for this very state), its fingerprint, and the
 -- provider over it: the facts first, then the pages.
 readPhase ∷ Store → Window → (Fingerprint, Window, Provider)
 readPhase s win0 =
   let fp = fingerprintOf (sIdent s) (sRoots s) (pinnedRoots s)
-      win = windowFactsFor fp win0
-   in (fp, win, providerFacts (below s win) (rHeader (sRoots s)) (committedRoot s))
+      win = below s win0
+   in (fp, win, providerFacts win (rHeader (sRoots s)) (committedRoot s))
 
--- | How many of the records a read phase resolved the window does not carry as facts yet.
+-- | How many of the answers a read phase was given the window does not carry as facts yet.
 newReadFacts ∷ Window → ReadSet → Int
-newReadFacts win (ReadSet rs fl _ _ _) =
-  length [() | (k, _) ← rs, isNothing (windowReadRecord k win)] + length [() | (q, _) ← fl, isNothing (windowReadFloor q win)]
+newReadFacts win rs = fst (packedReadsFresh (packReads (windowPalette win) rs) win)
 
 -- | A read phase's checkpoint: every record it resolved, as facts the next window carries. With no new fact it is the typed window
 -- result (the window cannot hold one read, so no retry helps); with more facts than the plan's RAM may hold it is the shrinkable
 -- 'TxnRamExceeded' (a discovery batch halves its work; a removal reads too few for it to happen).
 checkpointReads ∷ Bounds → Fingerprint → Window → ReadSet → Planned
-checkpointReads bounds fp win rs
-  | fresh == 0 = Refused (Capacity (if windowSize win + 1 > bdWindowPages bounds then WindowExceeded (windowSize win) else WindowBytesExceeded (windowBytes win)))
-  | windowReadFactBytes win + freshBytes > maxReadFactBytes = Refused (Capacity (TxnRamExceeded (windowReadFactBytes win + freshBytes)))
+checkpointReads bounds fp win = checkpointPacked bounds fp win . packReads (windowPalette win)
+
+checkpointPacked ∷ Bounds → Fingerprint → Window → PackedReads → Planned
+checkpointPacked bounds fp win packed
+  | fresh == 0 = Refused (Capacity (windowShort bounds win))
+  | windowReadFactBytes win + freshBytes > maxReadFactBytes = Refused (Capacity (TxnRamExceeded (windowReadFactBytes win + freshBytes) maxReadFactBytes))
   | otherwise = Checkpoint (Facts fp [] packed)
   where
-    -- packed HERE, at creation: nothing typed leaves the planner, and the ceiling counts the bytes the facts hold
-    packed = packReads (windowPalette win) rs
+    -- packed at creation: nothing typed leaves the planner, and the ceiling counts the bytes the facts hold
     (fresh, freshBytes) = packedReadsFresh packed win
 
+-- | What a plan read, and how far the lookup it waits for got when that is an area's.
+readsAt ∷ Store → Window → ReadSet → Lookup → PackedReads
+readsAt s win rs = \case
+  LookupArea tile | Just at ← areaProgress (below s win) (rHeader (sRoots s)) (committedRoot s) tile → withAreaProgress tile at packed
+  _ → packed
+  where
+    packed = packReads (windowPalette win) rs
+
 -- | A read phase that needs a page: the page when the window can take it, else a checkpoint of what was read.
-suspendedReads ∷ Bounds → Store → Fingerprint → Window → ReadSet → RecordKey → Planned
-suspendedReads bounds s fp win rs key = case missingAt s win key of
-  Right (Right (Just p))
-    | windowFull bounds win → checkpointReads bounds fp win rs
-    | otherwise → Pending p
-  Right (Right Nothing) → Refused (Integrity CorruptCounters)
-  Right (Left why) → Refused (Integrity why)
-  Left (MissingWindow _) → Refused (Stale ForeignWindow)
+suspendedReads ∷ Bounds → Store → Fingerprint → Window → ReadSet → Lookup → Planned
+suspendedReads bounds s fp win rs key = either (const (Refused (Stale ForeignWindow))) (waitingWith bounds fp win (readsAt s win rs key)) (missingAt s win key)
 
 -- | The end of a read phase: more read pages than the residue a promised bound leaves for the edit hand what was read on as facts,
 -- so the edit starts from an empty window; otherwise the edit goes on.
@@ -632,12 +879,14 @@ readCapped ∷ Bounds → Allowance → Allowance
 readCapped bounds a = a {allowReads = min (allowReads a) (bdMaxReads bounds)}
 
 -- | Run a planner over the committed provider, refusing a window of another store or
--- version before anything is read.
+-- version, or a header that miscounts its queue, before anything is read.
 withWindow ∷ Store → Window → (Provider → Planned) → Planned
 withWindow s win f = case windowRefusal (sIdent s) (rVersion (sRoots s)) win of
   Just WindowOfAnotherStore → Refused (Stale ForeignWindow)
   Just (WindowOfAnotherVersion a b) → Refused (Stale (StaleWindow a b))
-  Nothing → f (providerFor (below s win) (rHeader (sRoots s)) (committedRoot s))
+  Nothing
+    | headerAgrees (sRoots s) → f (providerFor (below s win) (rHeader (sRoots s)) (committedRoot s))
+    | otherwise → Refused (Integrity CorruptCounters)
 
 refusalOf ∷ Refusal → PlanRefusal
 refusalOf = refusalToPlan
@@ -774,11 +1023,10 @@ publish tid s = case sActive s of
       | plIdentity (acPlan a) /= PlanIdentity (sIdent s) (rVersion (sRoots s)) (hAuthority (rHeader (sRoots s))) → Left PublishStale
       | otherwise →
           let p = acPlan a
-              next = plNext p
-           in Right
-                ( Published (plEffects p) (rVersion next) (fromIntegral (mReplacedRecord (plMeasure p)))
-                , s {sRoots = next, sActive = Nothing}
-                )
+              next = evaluated (plNext p)
+              done = evaluated (Published (plEffects p) (rVersion next) (fromIntegral (mReplacedRecord (plMeasure p))))
+              s' = s {sRoots = next, sActive = Nothing}
+           in done `seq` s' `seq` Right (done, s')
     other → Left (PublishNotEligible other)
   _ → Left PublishNoSuchTransaction
 
@@ -796,7 +1044,7 @@ abortTransaction ∷ TxnId → Store → Either AbortRefusal Store
 abortTransaction tid s = case sActive s of
   Just a | acId a == tid →
     let inflight = length [() | (_, PsInFlight) ← Map.toList (acPages a)]
-     in if inflight > 0 then Left (AbortStillInFlight inflight) else Right s {sActive = Nothing}
+     in if inflight > 0 then Left (AbortStillInFlight inflight) else Right $! s {sActive = Nothing}
   _ → Left AbortNoSuchTransaction
 
 -- | The encoded pages the active transaction must write.
@@ -875,9 +1123,9 @@ acquireReader s
   | Map.size (sReaders s) >= maxReaders = Left (TooManyReaders maxReaders)
   | otherwise =
       let r = sRoots s
-          pins = Pins (rVersion r) (rRuns r) (rLinks r) (rTodo r) (rRootCrcs r) (rHw r) (rHeader r)
           n = sNextReader s
-       in Right (ReaderToken (sIdent s) n (rVersion r), s {sReaders = Map.insert n pins (sReaders s), sNextReader = n + 1})
+          s' = s {sReaders = Map.insert n (evaluated (pinsFrom r)) (sReaders s), sNextReader = n + 1}
+       in s' `seq` Right (ReaderToken (sIdent s) n (rVersion r), s')
 
 -- | Release a pin. Releasing twice, or a token of another store, changes nothing.
 releaseReader ∷ ReaderToken → Store → (EventResult, Store)
@@ -902,10 +1150,7 @@ readerWindow ∷ Store → ReaderToken → Either StaleReader Window
 readerWindow s tok = (\p → windowTrust (pinTrust p) (emptyWindow (sIdent s) (pinVersion p))) <$> pinsOf s tok
 
 rootsOfPins ∷ Pins → TreeId → Maybe PageNo
-rootsOfPins p TreeRuns = pinRuns p
-rootsOfPins p TreeLinks = pinLinks p
-rootsOfPins p TreeTodo = pinTodo p
-rootsOfPins _ _ = Nothing
+rootsOfPins p tree = pinRootOf tree p
 
 -- | What a bounded read through a window answered.
 data ReadOutcome a
@@ -930,8 +1175,8 @@ readOutcome (Left (Bad err p)) = ReadCorrupt (BadPage err p)
 readOutcome (Left (TooTall t)) = ReadCorrupt (BrokenInvariant t)
 readOutcome (Left (Contradiction t)) = ReadCorrupt (RecordsContradict t)
 readOutcome (Left (Invariant t)) = ReadCorrupt (BrokenInvariant t)
-readOutcome (Left (Over _)) = ReadCorrupt CorruptCounters
-readOutcome (Left (MemoOver _)) = ReadCorrupt CorruptCounters
+readOutcome (Left (Over _ _)) = ReadCorrupt CorruptCounters
+readOutcome (Left (MemoOver _ _)) = ReadCorrupt CorruptCounters
 
 -- | Run a read against a pinned version, refusing a dead token and a window of another
 -- store or version before any page is read.
@@ -944,20 +1189,20 @@ withPins s tok win f = case pinsOf s tok of
 
 -- | The pinned record for a key.
 readerLookup ∷ Store → ReaderToken → Window → RecordKey → ReadOutcome (Maybe Record)
-readerLookup s tok win key = withPins s tok win (\p → lookupRecord (pinView p win) (pinHeader p) (rootsOfPins p) key)
+readerLookup s tok win key = withPins s tok win (\p → lookupRecord (pinView s p win) (pinHeader p) (rootsOfPins p) key)
 
 -- | The pinned replacement run of a column at or below a level: its two ends and what it does to its levels.
 readerFloorRun ∷ Store → ReaderToken → Window → Column → Int64 → ReadOutcome (Maybe (Int64, Int64, RunValue))
-readerFloorRun s tok win col z = withPins s tok win (\p → floorRun (pinView p win) (pinHeader p) (rootsOfPins p) col z)
+readerFloorRun s tok win col z = withPins s tok win (\p → floorRun (pinView s p win) (pinHeader p) (rootsOfPins p) col z)
 
 -- | A bounded ordered read of one record tree from a start (a key, or strictly after
 -- one): at most 'maxRangeRecords' records, each costing one bounded successor lookup.
 readerRange ∷ Store → ReaderToken → Window → TreeId → RangeStart → Int → ReadOutcome [(RecordKey, Record)]
-readerRange s tok win tree start limit = withPins s tok win (\p → rangeRecords (pinView p win) (pinHeader p) (rootsOfPins p) tree start (min limit maxRangeRecords))
+readerRange s tok win tree start limit = withPins s tok win (\p → rangeRecords (pinView s p win) (pinHeader p) (rootsOfPins p) tree start (min limit maxRangeRecords))
 
 -- | 'readerRange' as a strict fold over the records ('rangeFold'): no list of decoded records is made.
 readerRangeFold ∷ Store → ReaderToken → Window → TreeId → RangeStart → Int → (a → RecordKey → Record → a) → a → ReadOutcome a
-readerRangeFold s tok win tree start limit step initial = withPins s tok win (\p → rangeFold (pinView p win) (pinHeader p) (rootsOfPins p) tree start (min limit maxRangeRecords) step initial)
+readerRangeFold s tok win tree start limit step initial = withPins s tok win (\p → rangeFold (pinView s p win) (pinHeader p) (rootsOfPins p) tree start (min limit maxRangeRecords) step initial)
 
 -- | The most records one ranged read returns.
 maxRangeRecords ∷ Int
@@ -971,13 +1216,41 @@ data PinRefusal = PinStale | PinWindow !WindowRefusal
 readerProviderFor ∷ Store → ReaderToken → Window → Either PinRefusal Provider
 readerProviderFor s tok win = do
   p ← either (const (Left PinStale)) Right (pinsOf s tok)
-  maybe (Right (providerFor (pinView p win) (pinHeader p) (rootsOfPins p))) (Left . PinWindow) (windowRefusal (sIdent s) (pinVersion p) win)
+  maybe (Right (providerFacts (pinView s p win) (pinHeader p) (rootsOfPins p))) (Left . PinWindow) (windowRefusal (sIdent s) (pinVersion p) win)
+
+-- | What the answers a reader's window carries were read from.
+readerFingerprint ∷ Store → Pins → Fingerprint
+readerFingerprint s p = Fingerprint (sIdent s) (pinVersion p) (pinTrust p) []
+
+-- | A reader's window with none of its pages, which carries its answers to these lookups; 'Nothing' when it carried each already or
+-- answers none. A read that fills its window goes on from what it was told.
+readerCheckpoint ∷ Store → ReaderToken → Window → [Lookup] → Either PinRefusal (Maybe Window)
+readerCheckpoint s tok win asked = do
+  p ← either (const (Left PinStale)) Right (pinsOf s tok)
+  prov ← readerProviderFor s tok win
+  let fp = readerFingerprint s p
+      answers =
+        ReadSet
+          [(k, a) | LookupRecord k ← asked, Just a ← [told (fetchRecord prov k)]]
+          [((c, z), a) | LookupFloor c z ← asked, Just a ← [told (fetchFloorRun prov c z)]]
+          [(t, a) | LookupArea t ← asked, Just a ← [told (fetchArea prov t)]]
+          [(k, a) | LookupNext k ← asked, Just a ← [told (fetchNext prov k)]]
+          [((kind, axis, up, v), a) | LookupBound kind axis up v ← asked, Just a ← [told (fetchBound prov kind axis up v)]]
+      packed = foldr (uncurry withAreaProgress) (packReads (windowPalette win) answers) [(t, at) | LookupArea t ← asked, isNothing (told (fetchArea prov t)), Just at ← [areaProgress (pinView s p win) (pinHeader p) (rootsOfPins p) t]]
+      seen = windowFactsFor fp win
+  pure (if fst (packedReadsFresh packed seen) == 0 then Nothing else Just (windowCheckpoint (Facts fp [] packed) win))
+  where
+    told ∷ Fetch a → Maybe (Maybe a)
+    told = \case
+      Found a → Just (Just a)
+      Absent → Just Nothing
+      Unavailable _ → Nothing
 
 -- | Why a pinned record is unavailable: the page to fetch, or an integrity failure.
-readerMissing ∷ Store → ReaderToken → Window → RecordKey → Either PinRefusal (Either IntegrityWhy (Maybe PageNo))
+readerMissing ∷ Store → ReaderToken → Window → Lookup → Either PinRefusal (Either IntegrityWhy (Maybe PageNo))
 readerMissing s tok win key = do
   p ← either (const (Left PinStale)) Right (pinsOf s tok)
-  maybe (Right (missingPage (pinView p win) (pinHeader p) (rootsOfPins p) key)) (Left . PinWindow) (windowRefusal (sIdent s) (pinVersion p) win)
+  maybe (Right (missingPage (pinView s p win) (pinHeader p) (rootsOfPins p) key)) (Left . PinWindow) (windowRefusal (sIdent s) (pinVersion p) win)
 
 -- ---------------------------------------------------------------------------
 -- Growth

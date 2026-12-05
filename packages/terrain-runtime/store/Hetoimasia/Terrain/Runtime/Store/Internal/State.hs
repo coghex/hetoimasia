@@ -102,6 +102,10 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.State
   , maintenanceUnitPages
   , discoveryUnitWrites
   , maxRetireInternals
+  , maxPendingEntries
+  , pendingSoftCap
+  , changeRoom
+  , foldUnitEntries
 
     -- * Configuration
   , StoreSpec (..)
@@ -124,17 +128,33 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.State
   , Roots (..)
   , rootOf
   , rootTrust
+  , withRecordRoots
   , pinTrust
   , emptyRoots
   , Pins (..)
+  , Private (..)
+  , pinsWith
+  , rootsFromPins
+  , Taking (..)
+  , RootCrcs (..)
+  , rootCrcs
+  , crcList
+  , headerAgrees
+  , RootRef (..)
+  , pinsFrom
+  , pinRef
+  , pinRootOf
   ) where
 
+import Data.ByteString.Short (ShortByteString)
+import Data.Maybe (fromMaybe)
 import Data.Word (Word32, Word64)
-import Hetoimasia.Terrain.Discovery (Authority (..), Header (..), headerBytes, maxBatchUpdates, worstEdgeWrites, worstEditReads, worstEditWrites, worstNarrowReads, worstNarrowWrites, worstPlaceReads, worstPlaceWrites)
+import Hetoimasia.Terrain.Discovery (Authority (..), ClosureTaken, Header (..), headerBytes, maxBatchUpdates, worstEdgeWrites, worstEditReads, worstNarrowReads, worstPlaceReads)
 import Hetoimasia.Terrain.Residency (ArenaId, Revision (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format
 import Hetoimasia.Terrain.Runtime.Store.Internal.Page (maxPackedPayloadBytes, overlayNodeBytes)
-import Hetoimasia.Terrain.Runtime.Store.Internal.Tree (factBytes, memoBaseBytes, memoBoundBytes, memoListCellBytes)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Ranges (changeRoom, maxPendingEntries)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Tree (factBytes, fingerprintBytes, parsedNodesBytes, memoBaseBytes, memoBoundBytes, memoListCellBytes)
 
 mib ∷ Word64
 mib = 1024 * 1024
@@ -202,17 +222,15 @@ maxWindowPages = 512
 windowPageBytes ∷ Int
 windowPageBytes = pageSize + windowPageOverhead
 
--- | The most accounted bytes a plan's window may hold: 1.3125 MiB (320 pages). The
+-- | The most accounted bytes a plan's window may hold: 1,638,400 (382 pages). The
 -- window keeps validated page buffers, not decoded entry lists, so this is the memory
 -- it really holds; a plan that needs more is refused with a typed result.
 --
--- The owner's approved figure (the amendment of the issue that raised it from 1.25 MiB, when the narrowing's eighth write did not fit),
--- and it holds: the whole pages the worst explicit edit holds at once at the tallest trees ('editWindowPages' of 'maxEditWrites': 304
--- pages, 1,303,552 bytes, with ONE proof of ONE root, a landing of the tallest tree) and its ownership probes ('removalWorstProbes',
--- 205 of 'probeBytes': 52,480 bytes) leave the rest to the read phase ('readResiduePages'). The 4 MiB of RAM, the 256 pages and
--- 1 MiB written per transaction and the 64 MiB edit bank are unchanged.
+-- The owner's approved figure, and it holds the whole pages the worst explicit edit holds at once at the tallest trees ('editWindowPages'
+-- of 'maxEditWrites', with ONE proof of ONE root, a landing of the tallest tree) and its ownership probes ('removalWorstProbes'), and
+-- leaves the rest to the read phase ('readResiduePages').
 maxWindowBytes ∷ Int
-maxWindowBytes = 1376256
+maxWindowBytes = 1638400
 
 -- | The most page probes a plan's window may hold: every page it writes below the used
 -- space is probed once ('maxTxnPages'), and a reclamation chunk probes the pages it
@@ -254,9 +272,9 @@ overlayWorstFor written = written * overlayPageWorstBytes
 overlayBudgetBookkeeping ∷ Int
 overlayBudgetBookkeeping = (bookkeepingReserve + 3) * overlayPageWorstBytes
 
--- | The RAM one transaction may reserve: 4 MiB.
+-- | The RAM one transaction may reserve: the owner's approved figure, 4,784,128 bytes.
 txnRamLimit ∷ Int
-txnRamLimit = 4 * 1024 * 1024
+txnRamLimit = 4784128
 
 -- | The readers one store may have pinned at once.
 maxReaders ∷ Int
@@ -278,11 +296,15 @@ pageListCellBytes = 48
 pageSetElemBytes ∷ Int
 pageSetElemBytes = 64
 
--- | The accounted bytes of the committed root record: its fixed fields (measured at most 123 bytes with the five tree checksums,
--- held to 512) and the loose list at its cap, a list of page numbers ('pageListCellBytes' each). A root set is retained whole
--- by the store and, as the next root set, by the plan that builds it.
+-- | The accounted bytes of the committed root record: its fixed fields, the request of a build and the loose list at its cap, a list of
+-- page numbers ('pageListCellBytes' each, more than a cell measures). The suite's @Memory@ regression measures it
+-- whole, with a build live and every page listed. A root set is retained whole by the store and, as the next root set, by the plan that builds it.
 rootRecordBytes ∷ Int
-rootRecordBytes = 512 + looseCap * pageListCellBytes
+rootRecordBytes = 512 + requestBytes + looseCap * pageListCellBytes
+
+-- | What the packed request of a build retains: 61 bytes, with the string and array headers (96), held to 128.
+requestBytes ∷ Int
+requestBytes = 128
 
 -- | What one entry of the active transaction's map of page states retains: a map node and the boxed page number (measured).
 pageStateEntryBytes ∷ Int
@@ -303,8 +325,8 @@ writeRetainedBytes ∷ Int
 writeRetainedBytes = 640
 
 -- | The most proof facts a plan's window carries: four for each page it may overwrite and one for each page a reclamation chunk consumes.
--- A page has at most three proofs (unreachable, not retired, not free), and the fourth covers the roots the proof of ONE page has
--- made when a checkpoint interrupts it, at most 'maxReaders' and one: 'FactOutOf' is dropped when the page's proof is complete.
+-- A page has one proof and, if it is replaced, one that the retired-page index does not hold it; the rest covers what the proof of ONE page has
+-- made when a checkpoint interrupts it: 'FactOutOf' is dropped when the page's proof is complete.
 maxProofFacts ∷ Int
 maxProofFacts = 4 * maxTxnPages + maxReclaimPages
 
@@ -408,12 +430,24 @@ maxRetireInternals = levels (ceilDiv leaves minChildren)
 workOneProbeBytes ∷ Int → Int → Int
 workOneProbeBytes hr hf = (3 * hr + 3 * hf + 2 + maxSpillPages) * probeBytes
 
--- | The most record writes one explicit edit stages: a removal's 'worstEditWrites' (7), in a history that holds narrowed cells a
--- narrowing's or a removal's 'worstNarrowWrites' (8: a run split in three or two coalesced, two unions and the obligation), or a
--- certified replacement of two cells, 'worstPlaceWrites' (8: three run records and one obligation for each). The ONE figure every
--- explicit-edit bound below is counted from.
+-- | The most record writes one transaction stages, the approved figure every explicit-edit bound below is counted from. The worst
+-- removal stages 'worstEditWrites' (7), the worst narrowing 'worstNarrowWrites' (8) and the worst certified replacement 'worstPlaceWrites' (8).
 maxEditWrites ∷ Int
-maxEditWrites = maximum [worstEditWrites, worstNarrowWrites, worstPlaceWrites]
+maxEditWrites = 10
+
+-- | The pages an edit writes beside its records' own paths: the leaf of boundary changes ('maxPendingEntries').
+upkeepPages ∷ Int
+upkeepPages = 1
+
+-- | The most boundary changes held when an edit is admitted, so that its own fit: a write changes at most 14 boundaries, the upper end a
+-- run had and has and the six of each name it wrote and writes. While more are held, the owner runs maintenance before anything else.
+pendingSoftCap ∷ Int
+pendingSoftCap = maxPendingEntries - 14 * maxEditWrites
+
+-- | The most changes one maintenance transaction folds: each is an update of the boundary order's own path, and a transaction that
+-- cannot hold them is planned again with half.
+foldUnitEntries ∷ Int
+foldUnitEntries = 64
 
 -- | The most records one explicit edit reads: 'worstNarrowReads' (198), which also bounds a removal and a replacement
 -- ('worstPlaceReads', 196).
@@ -421,7 +455,7 @@ maxEditReads ∷ Int
 maxEditReads = maximum [worstEditReads, worstNarrowReads, worstPlaceReads]
 
 -- | The pages a standalone explicit edit (a removal or a narrowing) holds at once. It cannot shrink (it is atomic): its edit is
--- held whole. At most 'maxEditWrites' writes (8) each read a path of @hrec@ pages and replace at most as many;
+-- held whole. At most 'maxEditWrites' writes each read a path of @hrec@ pages and replace at most as many;
 -- each replaced page is indexed in the retirement tree, which reads one leaf for each (at most 7 * hrec + 1) and
 -- the internal pages above them, at most @retireInternals@, which is 'maxRetireInternals': the store refuses a
 -- non-root page below a quarter of a payload when it descends to it ('UnderFull') and a root set that retires more
@@ -432,22 +466,27 @@ removalWindowPages ∷ Int → Int → Int → Int → Int
 removalWindowPages ri hf hrec pins = editWindowPages maxEditWrites ri hf hrec pins + readResiduePages
 
 -- | The most pages the supported worst explicit edit writes at the format bounds: its worst-case record writes
--- ('maxEditWrites': 8, 205 pages against 'maxTxnPages') each at the worst cost of an update on the tallest tree, one retirement list page and the bookkeeping
--- reserve. The ONE definition: the feasibility proof of "Model" and the probes below name it.
+-- ('maxEditWrites') each at the worst cost of an update on the tallest tree, the upkeep page, one retirement list page and the bookkeeping
+-- reserve: 'editPagesWritten'. The ONE definition: the feasibility proof of "Model" and the probes below name it.
 minimumRemovalPages ∷ Int
-minimumRemovalPages = maxEditWrites * worstUpdatePages (maxLevel + 1) + 1 + bookkeepingReserve
+minimumRemovalPages = editPagesWritten maxEditWrites
+
+-- | The pages an edit of the given record writes writes: each write at the worst cost of an update on the tallest tree, the upkeep page, one
+-- retirement list page and the bookkeeping reserve.
+editPagesWritten ∷ Int → Int
+editPagesWritten writes = writes * worstUpdatePages (maxLevel + 1) + upkeepPages + 1 + bookkeepingReserve
 
 -- | The most page probes the proof phase of a standalone removal holds at once ('workOneProbeBytes' counts them for maintenance).
 -- The proof phase classifies, once, each page the plan is about to write below the used space (a page taken from the loose list or
 -- from a free extent: 'maxWindowProbes' is that count for a plan of 'maxTxnPages'), so a plan holds no more probes than it writes
--- pages, and the worst removal writes 'minimumRemovalPages' (188). The window the proofs run in carries them in its bytes.
+-- pages, and the worst removal writes 'minimumRemovalPages'. The window the proofs run in carries them in its bytes.
 removalWorstProbes ∷ Int
 removalWorstProbes = minimumRemovalPages
 
 -- | The pages the smallest unit of discovery (one connection inspection, at most 'discoveryUnitWrites' record writes) writes at the
--- format bounds, counted like 'minimumRemovalPages': 120.
+-- format bounds, counted like 'minimumRemovalPages'.
 discoveryUnitPagesWritten ∷ Int
-discoveryUnitPagesWritten = discoveryUnitWrites * worstUpdatePages (maxLevel + 1) + 1 + bookkeepingReserve
+discoveryUnitPagesWritten = editPagesWritten discoveryUnitWrites
 
 -- | The most probes the proof phase of a discovery unit holds at once: no more than the pages it writes, by the argument of
 -- 'removalWorstProbes' (and below the removal's, which the residue of 'readResiduePages' is derived from, so that figure is an upper
@@ -491,7 +530,7 @@ readStepPages = 2 * readLandingPages (maxLevel + 1) - 1
 
 -- | The RAM the read facts of one plan may hold (as a retained continuation of its RAM charge): a read set past it is the typed,
 -- shrinkable 'TxnRamExceeded' of a discovery batch (the work halves). A standalone removal reads at most 'worstEditReads' records
--- and a discovery unit at most 'worstEdgeReads', each 'recordFactBytes' (30 KB and 20 KB): neither can reach it.
+-- and a discovery unit at most 'worstEdgeReads', each 'recordFactBytes' (57 KB and 38 KB): neither can reach it.
 maxReadFactBytes ∷ Int
 maxReadFactBytes = 1024 * 1024
 
@@ -507,9 +546,10 @@ writtenPageBytes = 4288
 typedReadBytes ∷ Int
 typedReadBytes = 704
 
--- | The fixed RAM beside the typed reads, the window and the facts of a read phase: the control records and the scratch floor.
+-- | The fixed RAM beside the typed reads, the window and the facts of a read phase: the control records, the fingerprint, the nodes a lookup
+-- holds parsed and the scratch floor.
 readPhaseFixedBytes ∷ Int
-readPhaseFixedBytes = rootRecordBytes + activeRecordBytes + headerBytes + 4096
+readPhaseFixedBytes = rootRecordBytes + activeRecordBytes + headerBytes + fingerprintBytes + parsedNodesBytes + 4096
 
 -- | The writes #661's staging has accumulated while it reads: up to three record writes for each of the 64 updates of a batch (the
 -- 192-write premise of the worst charge), each at 'writeRetainedBytes', which counts three copies of the write and so is
@@ -546,7 +586,10 @@ worstReplacedPerWrite hrec = max 0 (2 * hrec - 1)
 -- are not part of it: each root's proof is a unit of its own.
 editWindowPages ∷ Int → Int → Int → Int → Int → Int
 editWindowPages writes retireInternals hf hrec _pins =
-  writes * worstReplacedPerWrite hrec + (writes * worstReplacedPerWrite hrec + 1) + retireInternals + 3 * hf + max (readLandingPages hrec) (readLandingPages hf)
+  replaced + (replaced + 1) + retireInternals + 3 * hf + max (readLandingPages hrec) (readLandingPages hf)
+  where
+    -- the pages the records' paths and the upkeep page replace, each read, and each indexed in the retirement tree by a leaf of its own
+    replaced = writes * worstReplacedPerWrite hrec + upkeepPages
 
 -- | The pages the SMALLEST unit of a discovery batch holds at once: one connection inspection, at most 'discoveryUnitWrites'
 -- (3) record writes, an edit like a removal's but of fewer writes, so never more than 'removalWindowPages'.
@@ -702,18 +745,68 @@ data Roots = Roots
   , rTodo ∷ !(Maybe PageNo)
   , rFree ∷ !(Maybe PageNo)
   , rRetire ∷ !(Maybe PageNo)
+  , rOrder ∷ !(Maybe PageNo)
+  , rPending ∷ !(Maybe PageNo)
+  , rWork ∷ !(Maybe PageNo)
+  , rPrivate ∷ !Private
   , rHeader ∷ !Header
   , rHw ∷ !Word64
   , rFreePages ∷ !Word64
   , rLivePages ∷ !Word64
   , rRetiredPages ∷ !Word64
+  , rHeld ∷ !Int
+  -- ^ The boundary changes 'TreePending' holds.
+  , rFinished ∷ !Word64
+  -- ^ The obligations a closure finished that 'TreeTodo' still holds: the header counts the same ('headerAgrees').
   , rLoose ∷ [PageNo]
-  , rRootCrcs ∷ [(TreeId, Word32)]
+  , rRootCrcs ∷ !RootCrcs
   -- ^ The checksum each tree's root page must carry, as published with the root: the anchor of the
   -- checksum chain (an internal entry records its child's, the root record records the roots'). A tree
   -- with no entry here is read unchecked (a root set made by hand).
   }
   deriving stock (Eq, Show)
+
+-- | The checksums of a root set. Every part is strict, so one that exists holds the numbers themselves and nothing of the pages they were
+-- read from.
+data RootCrcs = NoCrcs | RootCrc !TreeId {-# UNPACK #-} !Word32 !RootCrcs
+  deriving stock (Eq, Show)
+
+rootCrcs ∷ [(TreeId, Word32)] → RootCrcs
+rootCrcs = foldr (uncurry RootCrc) NoCrcs
+
+crcList ∷ RootCrcs → [(TreeId, Word32)]
+crcList NoCrcs = []
+crcList (RootCrc t c more) = (t, c) : crcList more
+
+-- | What 'TreeWork' is for. There is one at a time: a build begins only when the last one's records are gone.
+data Private
+  = -- | The tree is empty.
+    NoBuild
+  | -- | A closure is prepared: the header it is pinned to with the candidate's record roots, and, once its records are complete, what
+    -- the candidate has taken of them. Only the committed roots are read; a publication that changes a record tree ends the build.
+    -- The request is the one the build began with: the build's own records cannot change it.
+    Building !ShortByteString !Pins !(Maybe Taking)
+  | -- | The build ended without a switch. Maintenance frees the pages it made and deletes its records.
+    Discarded
+  | -- | The candidate is committed: the last version that reached the pages it replaced. Maintenance frees them once no reader is at
+    -- that version or an earlier one, and deletes the records.
+    Switched {-# UNPACK #-} !Word64
+  deriving stock (Eq, Show)
+
+-- | What the candidate of a complete preparation has taken. Every run an output writes is cleared first, so what the candidate holds after
+-- any step is part of the base or part of the result, and can be read back. Each has the change in retained bytes its writes have made.
+data Taking
+  = -- | Nothing yet: the preparation is complete.
+    Opening
+  | Clearing !Int !ClosureTaken
+  | Writing !Int !ClosureTaken
+  deriving stock (Eq, Show)
+
+-- | Whether the header's queue is in order and counts the finished obligations the records hold.
+headerAgrees ∷ Roots → Bool
+headerAgrees r = hHead hdr <= hTail hdr && hConsumed hdr == rFinished r && hConsumed hdr <= hTail hdr - hHead hdr && (hRebuilt hdr || hConsumed hdr == 0) && (hReplaced hdr || not (hRebuilt hdr))
+  where
+    hdr = rHeader r
 
 -- | The root page of a tree.
 rootOf ∷ Roots → TreeId → Maybe PageNo
@@ -722,14 +815,24 @@ rootOf r TreeLinks = rLinks r
 rootOf r TreeTodo = rTodo r
 rootOf r TreeFree = rFree r
 rootOf r TreeRetire = rRetire r
+rootOf r TreeOrder = rOrder r
+rootOf r TreePending = rPending r
+rootOf r TreeWork = rWork r
+
+-- | The roots of the record trees, replaced by those a plan staged.
+withRecordRoots ∷ [(TreeId, Maybe PageNo)] → Roots → Roots
+withRecordRoots staged r =
+  r {rRuns = at TreeRuns, rLinks = at TreeLinks, rTodo = at TreeTodo, rOrder = at TreeOrder, rPending = at TreePending}
+  where
+    at t = maybe (rootOf r t) id (lookup t staged)
 
 -- | What a window must hold for a root set: the checksum each root page carries, by page number.
 rootTrust ∷ Roots → [(PageNo, Word32)]
-rootTrust r = [(p, c) | (t, c) ← rRootCrcs r, Just p ← [rootOf r t]]
+rootTrust r = [(p, c) | (t, c) ← crcList (rRootCrcs r), Just p ← [rootOf r t]] ++ (case rPrivate r of Building _ next _ → pinTrust next; _ → [])
 
 -- | The same for the record roots a reader pins.
 pinTrust ∷ Pins → [(PageNo, Word32)]
-pinTrust p = [(pg, c) | (t, c) ← pinCrcs p, Just pg ← [case t of TreeRuns → pinRuns p; TreeLinks → pinLinks p; TreeTodo → pinTodo p; _ → Nothing]]
+pinTrust p = [(page, crc) | t ← recordTrees, RootRef page crc ← [pinRef t p]]
 
 -- | The roots of a fresh arena incarnation: no page, no record, revisions zero.
 emptyRoots ∷ ArenaId → Roots
@@ -741,25 +844,86 @@ emptyRoots arena =
     , rTodo = Nothing
     , rFree = Nothing
     , rRetire = Nothing
+    , rOrder = Nothing
+    , rPending = Nothing
+    , rWork = Nothing
+    , rPrivate = NoBuild
     , rHeader = Header (Authority arena (Revision 0) (Revision 0) (Revision 0)) 0 0 0 False False 0
     , rHw = 0
     , rFreePages = 0
     , rLivePages = 0
     , rRetiredPages = 0
+    , rHeld = 0
+    , rFinished = 0
     , rLoose = []
-    , rRootCrcs = []
+    , rRootCrcs = NoCrcs
     }
+
+-- | One tree's root as a reader pins it: no root, or its page and, when the root record published one, the
+-- checksum that page must carry. Unpacked, so a pin record holds every record tree's root in its accounted bytes.
+data RootRef
+  = NoRoot
+  | RootUnchecked {-# UNPACK #-} !PageNo
+  | RootRef {-# UNPACK #-} !PageNo {-# UNPACK #-} !Word32
+  deriving stock (Eq, Show)
 
 -- | The record trees' roots a reader pins, with the version they belong to.
 data Pins = Pins
-  { pinVersion ∷ !Word64
-  , pinRuns ∷ !(Maybe PageNo)
-  , pinLinks ∷ !(Maybe PageNo)
-  , pinTodo ∷ !(Maybe PageNo)
-  , pinCrcs ∷ [(TreeId, Word32)]
-  , pinHw ∷ !Word64
+  { pinVersion ∷ {-# UNPACK #-} !Word64
+  , pinRunsRef ∷ !RootRef
+  , pinLinksRef ∷ !RootRef
+  , pinTodoRef ∷ !RootRef
+  , pinOrderRef ∷ !RootRef
+  , pinPendingRef ∷ !RootRef
+  , pinHw ∷ {-# UNPACK #-} !Word64
   -- ^ The used page space of the pinned version: no pinned tree reaches a page at or past it.
   , pinHeader ∷ !Header
   -- ^ The discovery header of the pinned version: what its records are checked against when a reader reads them.
+  , pinFinished ∷ {-# UNPACK #-} !Word64
+  -- ^ Its 'rFinished'.
   }
   deriving stock (Eq, Show)
+
+-- | What a reader of the committed roots pins.
+pinsFrom ∷ Roots → Pins
+pinsFrom r = Pins (rVersion r) (ref TreeRuns) (ref TreeLinks) (ref TreeTodo) (ref TreeOrder) (ref TreePending) (rHw r) (rHeader r) (rFinished r)
+  where
+    ref t = case rootOf r t of
+      Nothing → NoRoot
+      Just page → maybe (RootUnchecked page) (RootRef page) (lookup t (crcList (rRootCrcs r)))
+
+-- | Committed roots whose record roots are the pinned ones, with their checksums.
+rootsFromPins ∷ Pins → Roots → Roots
+rootsFromPins p r =
+  (withRecordRoots [(t, pinRootOf t p) | t ← recordTrees] r)
+    { rFinished = pinFinished p
+    , rRootCrcs = rootCrcs ([(t, c) | (t, c) ← crcList (rRootCrcs r), t `notElem` recordTrees] ++ [(t, c) | t ← recordTrees, RootRef _ c ← [pinRef t p]])
+    }
+
+-- | Pins whose record roots are those a step staged: a page the step wrote is found with its checksum, and any other is as it was.
+pinsWith ∷ (PageNo → Maybe RootRef) → [(TreeId, Maybe PageNo)] → Pins → Pins
+pinsWith written staged p =
+  p {pinRunsRef = at TreeRuns, pinLinksRef = at TreeLinks, pinTodoRef = at TreeTodo, pinOrderRef = at TreeOrder, pinPendingRef = at TreePending}
+  where
+    at t = case lookup t staged of
+      Just (Just page) → fromMaybe (pinRef t p) (written page)
+      _ → NoRoot
+
+-- | A tree's pinned root: none for a bookkeeping tree, which no reader reads.
+pinRef ∷ TreeId → Pins → RootRef
+pinRef t = case t of
+  TreeRuns → pinRunsRef
+  TreeLinks → pinLinksRef
+  TreeTodo → pinTodoRef
+  TreeOrder → pinOrderRef
+  TreePending → pinPendingRef
+  TreeFree → const NoRoot
+  TreeRetire → const NoRoot
+  TreeWork → const NoRoot
+
+-- | The root page a reader pins for a tree.
+pinRootOf ∷ TreeId → Pins → Maybe PageNo
+pinRootOf t p = case pinRef t p of
+  NoRoot → Nothing
+  RootUnchecked page → Just page
+  RootRef page _ → Just page

@@ -154,7 +154,7 @@ judge h tree ref pagesOfTree page offset mutated = (tallyOf verdicts, ["page " <
         | got == ceilRef k → [EqualAnswer]
         | touches (maybe [] pure got ++ maybe [] pure (ceilRef k)) || Set.member k allowed → [Excused]
         | otherwise → [Defect ("ceiling " <> show k)]
-    judgeRange k = case through h disk' (rangeKeys tree (Just rootRef) False k Nothing 12) of
+    judgeRange k = case through h disk' (keysFrom tree (Just rootRef) k 12) of
       Left _ → [IntegrityError]
       Right got →
         let want = take 12 [e | e ← ref, fst e >= k]
@@ -295,7 +295,7 @@ specAt depth = describe "a re-sealed byte of a live page, in each of the five tr
           (ref, treePages) = referenceOf h tree
           setRoot p r = r {rRuns = pick' TreeRuns (Just p) (rRuns r), rLinks = pick' TreeLinks (Just p) (rLinks r), rTodo = pick' TreeTodo (Just p) (rTodo r), rFree = pick' TreeFree (Just p) (rFree r), rRetire = pick' TreeRetire (Just p) (rRetire r)}
           pick' t v old = if tree == t then v else old
-          setCrc f r = r {rRootCrcs = [(t, if t == tree then f c else c) | (t, c) ← rRootCrcs r]}
+          setCrc f r = r {rRootCrcs = rootCrcs [(t, if t == tree then f c else c) | (t, c) ← crcList (rRootCrcs r)]}
           dead = [PageNo q | PageNo q ← rLoose roots, q < rHw roots]
           rootNo = fromMaybe (PageNo 0) (rootOf roots tree)
           -- one field of the root record: its checksum moved, or the page it names replaced by another page of the tree or a

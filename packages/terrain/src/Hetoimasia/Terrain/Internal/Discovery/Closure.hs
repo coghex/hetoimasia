@@ -46,12 +46,14 @@ module Hetoimasia.Terrain.Internal.Discovery.Closure
   , closureOpen
   , ClosureTaken
   , takenAfter
+  , takenWrites
   , closureOutput
   , closureCandidate
   , beginClosure
   , beginClosureTraced
   , stepClosure
   , stepClosureTraced
+  , stepClosureWithin
   , stageClosure
   ) where
 
@@ -105,8 +107,8 @@ data ClosureStep
 
 -- | The record a suspended step waits for.
 data ClosureMissing
-  = MissingTerrain !RecordKey
-  | MissingPrivate !WorkKey
+  = MissingTerrain !Lookup
+  | MissingPrivate !WorkLookup
   deriving stock (Eq, Show)
 
 -- | Why the private records hold no candidate for a header.
@@ -118,11 +120,11 @@ data ClosureUnfinished
   | -- | The outputs and gaining classes are not those the control record counts and digests.
     ClosureIncomplete
   | -- | A private record has not been supplied.
-    ClosureUnsupplied !WorkKey
+    ClosureUnsupplied !WorkLookup
   deriving stock (Eq, Show)
 
 -- | The control record of a finished preparation pinned to a header.
-completed ∷ Header → WorkProvider → Either ClosureUnfinished Progress
+completed ∷ Header → WorkProvider → Either ClosureUnfinished ClosureProgress
 completed hdr work = do
   progress ← case workRecord work WorkProgress of
     WorkFound (WorkState p) | progressPhase p == Complete → Right p
@@ -132,23 +134,28 @@ completed hdr work = do
   pure progress
 
 -- | The header a finished preparation's candidate leads to, and the cursor over its writes:
--- one lookup of its control record. The two belong to that preparation.
+-- its control record, and whether a class gained known void. The two belong to that preparation.
 closureOpen ∷ Header → WorkProvider → Either ClosureUnfinished (Header, ClosureTaken)
 closureOpen hdr work = do
   progress ← completed hdr work
-  next ← nextHeader hdr progress
+  gains ← case workAbove work belowGains of
+    WorkFound (WorkGain _, _) → Right True
+    WorkUnavailable k → Left (ClosureUnsupplied k)
+    _ → Right False
+  when (gains /= (progressGained progress > 0)) (Left ClosureIncomplete)
+  next ← nextHeader hdr gains progress
   pure (next, ClosureTaken (progressStamp progress) Nothing 0 0)
 
 -- | A hash of a finished preparation's control record.
-progressStamp ∷ Progress → Word64
+progressStamp ∷ ClosureProgress → Word64
 progressStamp = hashed . show
 
-nextHeader ∷ Header → Progress → Either ClosureUnfinished Header
-nextHeader hdr progress = do
+nextHeader ∷ Header → Bool → ClosureProgress → Either ClosureUnfinished Header
+nextHeader hdr gains progress = do
   let base = progressBase progress
       advance revision = either (const (Left ClosureStale)) Right (bump revision)
   content ← advance (authContent base)
-  knowledge ← if progressGains progress then advance (authKnowledge base) else Right (authKnowledge base)
+  knowledge ← if gains then advance (authKnowledge base) else Right (authKnowledge base)
   store ← advance (authStore base)
   pure
     hdr
@@ -160,15 +167,18 @@ nextHeader hdr progress = do
       }
 
 -- | What a publisher has taken of a finished candidate: the preparation it was opened on, the
--- key of its last write, how many it took and the sum of their hashes. Plain data, which a
--- publisher may keep to resume.
-data ClosureTaken = ClosureTaken
-  { takenOf ∷ !Word64
-  , takenAfter ∷ !(Maybe RecordKey)
-  , takenWrites ∷ !Int
-  , takenDigest ∷ !Word64
-  }
+-- key of its last write, how many it took and the sum of their hashes. A publisher may keep it
+-- to resume; only 'closureOpen' and 'closureOutput' make one.
+data ClosureTaken = ClosureTaken !Word64 !(Maybe RecordKey) !Int !Word64
   deriving stock (Eq, Show)
+
+-- | The key of the last write taken.
+takenAfter ∷ ClosureTaken → Maybe RecordKey
+takenAfter (ClosureTaken _ after _ _) = after
+
+-- | How many writes were taken.
+takenWrites ∷ ClosureTaken → Int
+takenWrites (ClosureTaken _ _ number _) = number
 
 -- | The next write of a finished candidate and what has then been taken, one lookup at a time.
 -- 'Nothing' once none is left, the control record is still the one the cursor was opened on and
@@ -186,6 +196,10 @@ closureOutput hdr work (ClosureTaken stamp after number digest) =
         then Right Nothing
         else Left ClosureIncomplete
 
+-- | Above every count and below every gaining class.
+belowGains ∷ WorkKey
+belowGains = WorkGain (BoxKey minBound minBound minBound)
+
 -- | Above every gaining class and below every output.
 belowOutputs ∷ WorkKey
 belowOutputs = WorkGain (BoxKey maxBound maxBound maxBound)
@@ -198,7 +212,7 @@ closureCandidate ∷ Header → WorkProvider → Either ClosureUnfinished Candid
 closureCandidate hdr work = do
   progress ← completed hdr work
   (next, opened) ← closureOpen hdr work
-  gained ← gains (WorkGain (BoxKey minBound minBound minBound)) []
+  gained ← gains belowGains []
   when
     (length gained /= progressGained progress || sum (map gainDigest gained) /= progressGainDigest progress)
     (Left ClosureIncomplete)
@@ -216,7 +230,7 @@ closureCandidate hdr work = do
           , reportNewlyKnown = [RebuiltNode (authContent (hAuthority next)) (boxTile anchor) True | anchor ← gained]
           , reportPendingAfter = pendingObligations next
           }
-  pure (Candidate (progressBase progress) next writes True (progressGains progress) report)
+  pure (Candidate (progressBase progress) next writes True (not (null gained)) report)
   where
     gains after acc = case workAbove work after of
       WorkFound (key@(WorkGain anchor), _) → gains key (anchor : acc)
@@ -261,7 +275,7 @@ beginClosureTraced env hdr prov allow entries = case stageReplacementTraced env 
       -- no revision a finished closure surely advances may wrap; knowledge is checked once it is
       -- known to advance
       mapM_ (bumped . ($ base)) [authContent, authStore]
-      let empty = Progress base (sortOn replaceTile resolved) (Seed 0 0 0) 0 0 0 0 0 0 0 0 0 False
+      let empty = ClosureProgress base (sortOn replaceTile resolved) (Seed 0 0 0) 0 0 0 0 0 0 0 0 0
           size = workBytes WorkProgress (WorkState empty)
           record = WorkState empty {progressBytes = size}
           retained = headerBytes + hBytes hdr + size
@@ -285,22 +299,26 @@ stepClosure env hdr prov work allow = fst (stepClosureTraced env hdr prov work a
 -- | 'stepClosure' and every terrain record the provider answered it, those of a unit that did not
 -- fit included.
 stepClosureTraced ∷ Env → Header → Provider → WorkProvider → Allowance → (Either Refusal ClosureStep, ReadSet)
-stepClosureTraced env hdr prov0 work allow = loop False (emptyS caps) {sBacking = work}
+stepClosureTraced = stepClosureWithin maxBound
+
+-- | 'stepClosureTraced' of at most so many units. None reads nothing and advances by no record.
+stepClosureWithin ∷ Int → Env → Header → Provider → WorkProvider → Allowance → (Either Refusal ClosureStep, ReadSet)
+stepClosureWithin most env hdr prov0 work allow = loop 0 (emptyS caps) {sBacking = work}
   where
     limits = envLimits env
     prov = prov0 {providerRebuilt = hRebuilt hdr}
     -- the private records and the candidate are checked against the retained limit by the units
     caps = (capsOf limits allow hdr) {capRetained = maxBound}
-    loop done s = case runM (unit env hdr) env prov s of
+    loop units s = if units >= most then (Right (advanced s), readSetOf s) else case runM (unit env hdr) env prov s of
       Right (result, s') → case result of
-        Worked → loop True s'
+        Worked → loop (units + 1) s'
         Outdated → (Right ClosureOutdated, readSetOf s')
         Ended
-          | done → (Right (advanced s), readSetOf s')
+          | units > 0 → (Right (advanced s), readSetOf s')
           | otherwise → (Right ClosureFinished, readSetOf s')
       Left (Failure why _ _ rs) → case why of
         StopCapacity capacity needed
-          | done → (Right (advanced s), rs)
+          | units > 0 → (Right (advanced s), rs)
           | otherwise → (Left (CapacityBlocked capacity needed (available capacity)), rs)
         StopMissing k → (Right (ClosureSuspended (MissingTerrain k) (written s)), rs)
         StopWork k → (Right (ClosureSuspended (MissingPrivate k) (written s)), rs)
@@ -330,7 +348,7 @@ stageClosure env hdr prov allow entries = beginClosure env hdr prov allow entrie
       ClosureSuspended (MissingTerrain k) _ → Right (PlaceSuspended k)
       _ → Left (Corrupt BadAccounting)
 
-readProgress ∷ M Progress
+readProgress ∷ M ClosureProgress
 readProgress = privateGet WorkProgress >>= \case
   Just (WorkState p) → pure p
   _ → corrupt BadAccounting
@@ -356,9 +374,9 @@ unit env hdr = do
 -- ---------------------------------------------------------------------------
 -- The unit monad: 'M' with the control record
 
-newtype U a = U (Progress → M (a, Progress))
+newtype U a = U (ClosureProgress → M (a, ClosureProgress))
 
-runU ∷ U a → Progress → M (a, Progress)
+runU ∷ U a → ClosureProgress → M (a, ClosureProgress)
 runU (U f) = f
 
 instance Functor U where
@@ -374,10 +392,10 @@ instance Monad U where
 lift ∷ M a → U a
 lift m = U (\p → fmap (,p) m)
 
-progressNow ∷ U Progress
+progressNow ∷ U ClosureProgress
 progressNow = U (\p → pure (p, p))
 
-modify ∷ (Progress → Progress) → U ()
+modify ∷ (ClosureProgress → ClosureProgress) → U ()
 modify f = U (\p → pure ((), f p))
 
 -- | Write or delete a private record, keeping the count of private bytes.
@@ -558,10 +576,6 @@ perform env hdr phase = case phase of
   Scan cursor → scan env cursor
   Label anchor head' tail' slot
     | head' == tail' → do
-        wget (WorkClass anchor) >>= \case
-          Just (WorkCounted tally) →
-            modify (\p → p {progressGains = progressGains p || (tallyKnown tally && tallyGains tally)})
-          _ → lift (corrupt BadAccounting)
         -- the record that keeps the class live
         name ← className hdr anchor
         case name of
