@@ -725,6 +725,9 @@ data Cmd
   | -- | A replacement that has settled with its answer and waits to be taken. Nothing of the request's entries or demand is
     -- kept, and the constructor allocates nothing, so the whole record the service holds fits its charge.
     CSettledReplace
+  | -- | A read of the model that has settled with its answer and waits to be taken: nothing of its command or demand is kept,
+    -- only how many regions it demands, which the model still charges it for until then.
+    CSettledRead !Int
   | -- | A replacement a content commit overtook ('overtakeSTM'): it can only settle @stale_view@. Nothing of its entries, demand
     -- or reservations is kept (its receipt slot, reserved under its request, is released with it), and the constructor
     -- allocates nothing.
@@ -733,7 +736,8 @@ data Cmd
     CAnswered
   | -- | What is known of a cell.
     CKnowledge !TileCoord
-  | -- | A regional snapshot of these regions, charged to this hold from admission to release.
+  | -- | A regional snapshot of these regions, charged to this hold from admission to release. Settled, it names no region: the
+    -- record keeps only the hold, to hand over or release.
     CRegions ![RegionCoord] !HoldId
   | -- | The creator's growth to an allowance (bytes, validated at admission).
     CGrow !Word64
@@ -861,9 +865,10 @@ data Req = Req
   { reqSeq ∷ !Word64
   , reqCmd ∷ !Cmd
   , reqEndpoint ∷ !Endpoint
-  , reqLease ∷ !(Maybe Word64)
+  , -- | The lease and arena are unpacked into the record, not boxed beside it: a settled read's record fits its charge.
+    reqLease ∷ {-# UNPACK #-} !(Maybe Word64)
   , reqClient ∷ !Word64
-  , reqArena ∷ !(Maybe ArenaId)
+  , reqArena ∷ {-# UNPACK #-} !(Maybe ArenaId)
   , reqPhase ∷ !ReqPhase
   , -- | Whether the accounting model holds this request's record and credits.
     reqModel ∷ !Bool

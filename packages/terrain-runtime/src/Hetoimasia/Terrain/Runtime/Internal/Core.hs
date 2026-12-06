@@ -115,6 +115,8 @@ module Hetoimasia.Terrain.Runtime.Internal.Core
   , buildOwnerOf
   , requestReads
   , settledEdit
+  , settledRead
+  , demandedRegions
   , retainedBankUse
   , orphanOpens
   , retireInFlightSTM
@@ -398,6 +400,7 @@ commandRanges surfaceWindow = \case
   CNarrow (TileCoord x y z) _ _ _ → [(Column x y, axisValue z - 1, axisValue z + 2)]
   CReplace request → replacementRanges (packedTiles request)
   CSettledReplace → []
+  CSettledRead {} → []
   COvertaken → []
   CAnswered → []
   CKnowledge _ → []
@@ -804,6 +807,30 @@ settledEdit req =
         CReplace {} → CSettledReplace
         other → other
     }
+
+-- | The record of a request that has just settled with its staged answer, as the service keeps it until it is taken. A read
+-- keeps nothing of its command or demand: of the model's reads only the count of regions demanded, of a regional snapshot only
+-- its hold. It runs in the settlement's transaction, so the count is read from the command in constant time, never from the
+-- demand: a cell, a surface and a cell's knowledge demand one region each.
+settledRead ∷ Req → Req
+settledRead req =
+  req
+    { reqPhase = Done
+    , reqDemand = []
+    , reqCmd = case reqCmd req of
+        CCell {} → CSettledRead 1
+        CColumn _ range → CSettledRead (columnRegionCount range)
+        CSurface {} → CSettledRead 1
+        CKnowledge {} → CSettledRead 1
+        CRegions _ hid → CRegions [] hid
+        other → other
+    }
+
+-- | How many regions a request demands of the model: those of its demand, or, of a settled read, the count it kept.
+demandedRegions ∷ Req → Int
+demandedRegions req = case reqCmd req of
+  CSettledRead n → n
+  _ → Set.size (Set.fromList (map R.demandRegion (reqDemand req)))
 
 -- | Whether a command can only ever leave the content as it is: a replacement whose final cells are all the observed ones.
 neverAdvances ∷ Cmd → Bool
