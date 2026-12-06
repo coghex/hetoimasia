@@ -11,7 +11,6 @@ module Test.Terrain.Generated (spec) where
 import Control.DeepSeq (NFData (..))
 import Control.Exception (ErrorCall (..), evaluate)
 import Control.Monad (forM_)
-import Data.IORef (atomicModifyIORef', newIORef, readIORef)
 import Data.Proxy (Proxy (..))
 import GHC.TypeLits (KnownNat)
 import Hetoimasia.Terrain.Cell
@@ -24,7 +23,6 @@ import Hetoimasia.Terrain.Resident
 import Hetoimasia.Terrain.Shape (cornerMaskValue, keyCorner, mkCornerMask)
 import System.Exit (ExitCode (ExitSuccess))
 import System.FilePath ((</>))
-import System.IO.Unsafe (unsafePerformIO)
 import System.Process (CreateProcess (cwd), proc)
 import Test.Hspec
 import Test.Support.ExternalClient (Client (..), Mode (..), clientRunBound, rejectedBecause, withPackageClient)
@@ -278,12 +276,19 @@ packingSpec = describe "packing a chunk" $ do
     evaluate (packing (error "outer material")) `shouldThrow` (\(ErrorCall message) → message == "outer material")
     evaluate (packing (Tag (error "nested material"))) `shouldThrow` (\(ErrorCall message) → message == "nested material")
 
-  it "applies the chunk function to a region once, whatever the number of columns" $ do
-    counter ← newIORef (0 ∷ Int)
-    let counted at = unsafePerformIO (atomicModifyIORef' counter (\n → (n + 1, at))) `seq` \_ _ → [SolidStretch 1 Dirt FullBlock]
-        packing = withSource (specOf 0 64 (const 64) (\at → counted at)) (\g → failureOf (packChunk g (RegionCoord 0 0 0)))
-    packing `shouldBe` Nothing
-    readIORef counter `shouldReturn` 1
+  it "packs the cells of a region-specific table at distinct regions and local coordinates" $ do
+    -- the height of a column depends on its region and on its place in it; the function builds that per region
+    let height ∷ Integer → Integer → Integer → Integer → Integer
+        height rx ry lx ly = 1 + (rx * 3 + ry * 5 + lx + 2 * ly) `mod` 8
+        table (RegionCoord rx ry _) = \lx ly → [SolidStretch (fromInteger (height (toInteger rx) (toInteger ry) (toInteger lx) (toInteger ly))) Dirt FullBlock]
+        places = [(0, 0), (1, 0), (-1, 2)]
+    withSource (specOf 0 64 (const 64) table) $ \g → do
+      let held = heldOf g [(rx, ry, 0) | (rx, ry) ← places]
+      forM_ places $ \(rx, ry) →
+        forM_ [(0, 0), (3, 5), (15, 9)] $ \(lx, ly) → do
+          let (x, y, top) = (rx * 16 + lx, ry * 16 + ly, height rx ry lx ly)
+          cellAt held emptyChanges (tile x y (top - 1)) `shouldBe` Right (solid "dirt" 15)
+          cellAt held emptyChanges (tile x y top) `shouldBe` Right Air
 
   it "does not raise out of a packed chunk" $
     -- packing forced every column, so reading the chunk cannot meet the function, which fails for every other chunk

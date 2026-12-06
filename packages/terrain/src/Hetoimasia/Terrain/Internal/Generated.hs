@@ -598,15 +598,20 @@ groundHighestOf held column ceilingMay = go bottomLevel (Right Nothing)
       let start = max from lo
           next = max from hi
           top = min (min start ceiling') airFrom
-          -- the ground between the last run and this one, read only if the answer comes to need it and some of it can hold a solid
-          lower = if from < top then above (between from top) found else found
+          -- the ground between the last run and this one, read only if the answer comes to need it
+          gapCanHoldGround = from < top
           inside = if hi > start then within start hi run else Right Nothing
        in case independent run of
             -- a run that fixes its own cells is read as it is passed: a solid in it settles all below, which is dropped unread
             Just _ → case inside of
-              Right Nothing → go next lower rest
+              Right Nothing
+                | gapCanHoldGround → go next (above (between from top) found) rest
+                -- nothing here or below the run can add to the answer: it is passed on as it is
+                | otherwise → go next found rest
               decided → go next decided rest
-            Nothing → go next (above inside lower) rest
+            Nothing
+              | gapCanHoldGround → go next (above inside (above (between from top) found)) rest
+              | otherwise → go next (above inside found) rest
     within lo hi = \case
       Tagged ReplaceAir → Right Nothing
       Tagged (ReplaceMask mask)
