@@ -22,7 +22,7 @@ roundTrip =
         , "  if t then print('opened', t.status) self.arena = t.value self.step = 1 self.q = api.terrain.cell(self.arena, {x = 0, y = 0, z = 0}) end"
         , "elseif self.step == 1 then"
         , "  local t = settle(api, self.q)"
-        , "  if t then print('cell', t.status, t.value.revision, t.value.air, t.value.material, t.value.shape) self.step = 2 self.q = api.terrain.column(self.arena, {x = 0, y = 0, z_min = -5, z_max = 3}) end"
+        , "  if t then print('cell', t.status, t.value.revision, t.value.air, t.value.material, t.value.corner_mask) self.step = 2 self.q = api.terrain.column(self.arena, {x = 0, y = 0, z_min = -5, z_max = 3}) end"
         , "elseif self.step == 2 then"
         , "  local t = settle(api, self.q)"
         , "  if t then"
@@ -50,7 +50,7 @@ expected ∷ [Text]
 expected =
   [ "open\ttrue"
   , "opened\tsuccess"
-  , "cell\tsuccess\t0\tfalse\tsoil\t0"
+  , "cell\tsuccess\t0\tfalse\tsoil\t15"
   , "column\tsuccess\t0\t-5:-3:false:stone,-3:1:false:soil,1:3:true:nil"
   , "surface\tsuccess\ttrue\t0\tsoil"
   , "remove\tsuccess\ttrue\t1"

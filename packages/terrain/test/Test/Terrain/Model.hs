@@ -17,13 +17,10 @@ module Test.Terrain.Model
   , mustRange
   , mustMaterial
   , cellOf
-  , solidSpec
   , layer
   , softLayer
   , patchAir
-  , patchSolid
   , patchCorner
-  , cornerLayer
   , cornerModel
   , soilOverStone
   , fromCell
@@ -62,48 +59,32 @@ mustRange lo hi = either (error . show) id (mkZRange lo hi)
 mustMaterial ∷ String → MaterialId
 mustMaterial = either (error . show) id . mkMaterialId
 
+-- | The corner solid of a material and a corner mask, @1..15@ (mask 15 is the full block).
 cellOf ∷ String → Int → Cell
-cellOf material shape = Solid (mustMaterial material) (either (error . show) id (mkShapeId shape))
+cellOf material mask = CornerSolid (mustMaterial material) (either (error . show) id (mkCornerMask mask))
 
--- | The model's reading of a library cell. A corner mask @m@ is the model value
--- @16 + m@, so a corner value never equals a side value: side 0 and corner 15 are
--- different model values.
+-- | The model's reading of a library cell: the material and the corner mask.
 fromCell ∷ Cell → Maybe (String, Int)
 fromCell Air = Nothing
-fromCell (Solid material shape) = Just (materialIdString material, shapeIdValue shape)
-fromCell (CornerSolid material mask) = Just (materialIdString material, cornerModelBase + cornerMaskValue mask)
-
--- | The model value of corner mask zero is none: corner zero is air.
-cornerModelBase ∷ Int
-cornerModelBase = 16
+fromCell (CornerSolid material mask) = Just (materialIdString material, cornerMaskValue mask)
 
 -- | The model's value of a corner mask: air for zero.
 cornerModel ∷ String → Int → Maybe (String, Int)
-cornerModel material mask = if mask == 0 then Nothing else Just (material, cornerModelBase + mask)
-
-solidSpec ∷ String → Int → CellSpec
-solidSpec = SpecSolid
+cornerModel material mask = if mask == 0 then Nothing else Just (material, mask)
 
 -- | A layer with both endpoints given.
 layer ∷ Integer → Integer → String → Int → LayerSpec
-layer lo hi = LayerSpec (Just lo) (Just hi)
+layer lo hi = CornerLayerSpec (Just lo) (Just hi)
 
 -- | A layer with the endpoints as given, possibly omitted.
 softLayer ∷ Maybe Integer → Maybe Integer → String → Int → LayerSpec
-softLayer = LayerSpec
+softLayer = CornerLayerSpec
 
 patchAir ∷ Integer → Integer → Integer → Integer → PatchSpec
 patchAir x y lo hi = PatchSpec x y lo hi SpecAir
 
 patchCorner ∷ Integer → Integer → Integer → Integer → String → Int → PatchSpec
 patchCorner x y lo hi material mask = PatchSpec x y lo hi (SpecCorner material mask)
-
--- | A corner layer with both endpoints given.
-cornerLayer ∷ Integer → Integer → String → Int → LayerSpec
-cornerLayer lo hi = CornerLayerSpec (Just lo) (Just hi)
-
-patchSolid ∷ Integer → Integer → Integer → Integer → String → Int → PatchSpec
-patchSolid x y lo hi material shape = PatchSpec x y lo hi (SpecSolid material shape)
 
 -- | The configured fixture: stone from the lowest level up to @-3@ and soil over
 -- it on @[-3, 1)@. The thickness and identifiers are ordinary parameters of the
@@ -112,7 +93,7 @@ soilOverStone ∷ SourceSpec
 soilOverStone =
   SourceSpec
     { specMaterials = ["soil", "stone"]
-    , specLayers = [softLayer Nothing (Just (-3)) "stone" 0, layer (-3) 1 "soil" 0]
+    , specLayers = [softLayer Nothing (Just (-3)) "stone" 15, layer (-3) 1 "soil" 15]
     , specPatches = []
     }
 
@@ -126,7 +107,6 @@ modelCell spec removals (x, y, z)
   | (value : _) ← [patchValue p | p ← specPatches spec, patchX p == x, patchY p == y, patchMin p <= z, z < patchMax p] =
       case value of
         SpecAir → Nothing
-        SpecSolid material shape → Just (material, shape)
         SpecCorner material mask → cornerModel material mask
   | (found : _) ←
       [ layerValue l
@@ -137,9 +117,7 @@ modelCell spec removals (x, y, z)
       found
   | otherwise = Nothing
   where
-    layerValue l = case l of
-      LayerSpec {} → Just (layerMaterial l, layerShape l)
-      CornerLayerSpec {} → cornerModel (layerMaterial l) (layerCorner l)
+    layerValue l = cornerModel (layerMaterial l) (layerCorner l)
 
 -- | The runs of @[lo, hi)@, level by level then grouped.
 modelRuns ∷ SourceSpec → [Removal] → Integer → Integer → Integer → Integer → [(Integer, Integer, Maybe (String, Int))]

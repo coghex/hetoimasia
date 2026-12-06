@@ -10,9 +10,9 @@ module Hetoimasia.Terrain.Internal.Packed
 
 import Data.Word (Word32)
 
--- | A 17-bit value: bit 16 is the family tag (set for a corner key, clear for a
--- side key), bits 4 to 15 a palette index and bits 0 to 3 the value within the
--- family. A clear tag leaves the historic 16-bit word, zero-extended. The
+-- | A 17-bit value: bit 16 is the family tag (set for every occupied cell), bits
+-- 4 to 15 a palette index and bits 0 to 3 the corner mask. A clear tag with a
+-- nonzero value is the retired side family and never a checked value. The
 -- constructor is private; the bits above 16 are always clear.
 newtype PackedCell = PackedCell Word32
   deriving stock (Eq, Ord, Show)

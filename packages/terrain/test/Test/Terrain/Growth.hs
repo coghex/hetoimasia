@@ -72,7 +72,7 @@ spec = describe "Growth with depth and gap width" $ do
     deep ← allocatedBy (repeatN 200 (ask (lowest + 5)))
     sameCost "deep range" shallow deep
   it "crosses an air gap of 2^20 levels and of 2^60 levels at the same cost" $ do
-    let gap width = mustSource soilOverStone {specPatches = [patchAir 1 1 (-width) 1, patchSolid 1 1 width (width + 1) "soil" 2]}
+    let gap width = mustSource soilOverStone {specPatches = [patchAir 1 1 (-width) 1, patchCorner 1 1 width (width + 1) "soil" 9]}
         narrow = gap (2 ^ (20 ∷ Int))
         wide = gap (2 ^ (60 ∷ Int))
         top source = evaluate (highestOccupied source emptyChanges (mustColumn 1 1) /= Nothing)

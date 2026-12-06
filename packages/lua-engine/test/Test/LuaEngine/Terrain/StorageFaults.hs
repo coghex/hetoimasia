@@ -33,7 +33,7 @@ storagePrelude =
   [ "local MIB = 1024 * 1024"
   , -- a valid source too complex to prepare: 1,024 one-level patches two levels apart in one column
     "local P = {}"
-  , "for k = 0, 1023 do P[#P + 1] = { x = 0, y = 0, z_min = 2 * k, z_max = 2 * k + 1, value = { material = 'soil', shape = 0 } } end"
+  , "for k = 0, 1023 do P[#P + 1] = { x = 0, y = 0, z_min = 2 * k, z_max = 2 * k + 1, value = { material = 'soil', corner_mask = 15 } } end"
   , "local COMPLEX = { materials = { 'soil' }, layers = {}, patches = P }"
   , "local function codes(list) return '{' .. table.concat(list, ',') .. '}' end"
   , "local function brief(v) return v.storage.state .. ' ' .. tostring(v.storage.reason) .. ' ' .. v.discovery.state end"

@@ -63,7 +63,7 @@ spec = describe "the RAM-only baseline beside the temporary store" $ do
     [arenaRetainedBytes a | a ← modelArenas m4] `shouldBe` [72]
   describe "the component key's inverse for the store's codec" $ do
     it "rebuilds every key of a layered source from its origin and parameters" $ do
-      let spec' = SourceSpec ["stone", "slab"] [LayerSpec Nothing (Just 8) "stone" 0] [PatchSpec x 0 5 6 SpecAir | x ← [2 .. 8]]
+      let spec' = SourceSpec ["stone", "slab"] [CornerLayerSpec Nothing (Just 8) "stone" 15] [PatchSpec x 0 5 6 SpecAir | x ← [2 .. 8]]
           c = compiled spec'
           keys = [k | x ← [-3 .. 12], z ← [3 .. 9], Just k ← [keyAt c (x, 0, z)]]
       length keys `shouldSatisfy` (> 5)

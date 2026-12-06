@@ -41,7 +41,7 @@ import Hetoimasia.Terrain.Runtime.Settlement
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Native (NativeOp (..))
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Types (Errno (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format (PageNo (..), pageSizeW)
-import Hetoimasia.Terrain.Shape (mkCornerMask, mkShapeId)
+import Hetoimasia.Terrain.Shape (mkCornerMask)
 import Hetoimasia.Terrain.Source (CellSpec (..), PatchSpec (..), SourceSpec)
 import Test.Hspec
 import Test.TerrainRuntime.Fixtures
@@ -57,7 +57,7 @@ tileOf ∷ At → TileCoord
 tileOf (x, y, z) = tile x y z
 
 soil, fraction ∷ Cell
-soil = Solid (either (error . show) id (mkMaterialId "soil")) (either (error . show) id (mkShapeId 0))
+soil = CornerSolid (either (error . show) id (mkMaterialId "soil")) (either (error . show) id (mkCornerMask 15))
 fraction = CornerSolid (either (error . show) id (mkMaterialId "soil")) (either (error . show) id (mkCornerMask 14))
 
 -- | Soil fills every column up to level 40 ('soilOverStone'): 'source' is the top soil cell on one side of a region seam,
@@ -160,7 +160,7 @@ carveDoorway svc lease = forM_ [(16, 0, 39), (16, 0, 38)] (void . removeCell' sv
 
 -- | Soil to level 40 with a closed gallery at level 36, from x = 20 to 24.
 gallerySource ∷ SourceSpec
-gallerySource = layered [(Nothing, Just 40, "soil", 0)] [PatchSpec x 0 36 37 SpecAir | x ← [20 .. 24]]
+gallerySource = layered [(Nothing, Just 40, "soil", 15)] [PatchSpec x 0 36 37 SpecAir | x ← [20 .. 24]]
 
 openWith ∷ Service → SourceSpec → IO ArenaLease
 openWith svc spec' = do
@@ -367,7 +367,7 @@ spec = describe "A conditional replacement through the live arena" $ do
           charged = map regionBytes . modelRegions <$> inspectModel svc
       full ← cellNow svc lease at
       cornered ← case full of
-        Solid material _ → pure (CornerSolid material (either (error . show) id (mkCornerMask 15)))
+        CornerSolid material _ → pure (CornerSolid material (either (error . show) id (mkCornerMask 12)))
         other → fail ("not a solid: " <> show other)
       let flipTo n (observed, final) = replaced svc lease n (asking (fromIntegral n - 1) [(at, observed, final)]) >>= (`shouldBe` Right (answer n (fromIntegral n) True))
       flipTo 1 (full, cornered)
@@ -435,7 +435,7 @@ spec = describe "A conditional replacement through the live arena" $ do
       settleChecks svc
 
   it "answers the read-only query with the refusal admission then gives, and with nothing for what admission takes or settles" $ do
-    let gravel = Solid (either (error . show) id (mkMaterialId "gravel")) (either (error . show) id (mkShapeId 0))
+    let gravel = CornerSolid (either (error . show) id (mkMaterialId "gravel")) (either (error . show) id (mkCornerMask 15))
         -- the query first: it holds no slot, and admission then answers as it said
         asked svc lease n request = do
           held ← atomically (inspectReceiptsSTM svc lease)

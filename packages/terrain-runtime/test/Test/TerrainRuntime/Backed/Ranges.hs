@@ -131,7 +131,7 @@ spec = describe "What a request keeps of a column" $ do
   it "keeps every removed run a column query's range holds, inside its pin credit, and answers one air run where an answer may return four" $ do
     windows ← newTVarIO []
     let config = defaultConfig {configQueryLimits = defaultQueryLimits {limitReturnedRuns = 4}}
-        source = layered [(Just 0, Just 24, "stone", 0)] [PatchSpec 3 3 (2 * k + 1) (2 * k + 2) SpecAir | k ← [0 .. 11]]
+        source = layered [(Just 0, Just 24, "stone", 15)] [PatchSpec 3 3 (2 * k + 1) (2 * k + 2) SpecAir | k ← [0 .. 11]]
     withServiceUsing config alwaysAdmitting (recordWindows windows) $ \svc → do
       client ← okOf (registerClient svc)
       lease ← okOf (openArena svc client "combed" source) >>= await svc >>= expectSuccess
@@ -148,7 +148,7 @@ spec = describe "What a request keeps of a column" $ do
   it "answers a surface whose first occupied cell lies several windows down, reading one window of at most the range limit at a time and keeping at most what it holds" $ do
     windows ← newTVarIO []
     let config = defaultConfig {configQueryLimits = defaultQueryLimits {limitRangeLevels = 8}}
-        source = layered [(Just 0, Just 48, "stone", 0)] [PatchSpec 4 4 (2 * k + 1) (2 * k + 2) SpecAir | k ← [0 .. 23]]
+        source = layered [(Just 0, Just 48, "stone", 15)] [PatchSpec 4 4 (2 * k + 1) (2 * k + 2) SpecAir | k ← [0 .. 23]]
     withServiceUsing config alwaysAdmitting (recordWindows windows) $ \svc → do
       client ← okOf (registerClient svc)
       lease ← okOf (openArena svc client "dug" source) >>= await svc >>= expectSuccess
@@ -171,7 +171,7 @@ spec = describe "What a request keeps of a column" $ do
     seen ← newTVarIO []
     svcRef ← newTVarIO Nothing
     let config = defaultConfig {configQueryLimits = defaultQueryLimits {limitRangeLevels = 8}}
-        source = layered [(Just 0, Just 48, "stone", 0)] [PatchSpec 4 4 (2 * k + 1) (2 * k + 2) SpecAir | k ← [0 .. 23]]
+        source = layered [(Just 0, Just 48, "stone", 15)] [PatchSpec 4 4 (2 * k + 1) (2 * k + 2) SpecAir | k ← [0 .. 23]]
         probe = Probe $ \case
           -- the request is about to be prepared again: the delivery that stored its window has ended
           PointPreparing _ → readTVarIO svcRef >>= mapM_ (\svc → do
@@ -202,7 +202,7 @@ spec = describe "What a request keeps of a column" $ do
   it "answers a surface across an empty gap below removed cells in as many reads whatever the gap's width, and goes on below a removed cell the gap ends at" $ do
     let readsFor patches = do
           windows ← newTVarIO []
-          let source = layered [(Just 0, Just 1, "stone", 0)] [PatchSpec 4 4 z (z + 1) (SpecSolid "stone" 0) | z ← patches]
+          let source = layered [(Just 0, Just 1, "stone", 15)] [PatchSpec 4 4 z (z + 1) (SpecCorner "stone" 15) | z ← patches]
           withServiceUsing defaultConfig alwaysAdmitting (recordWindows windows) $ \svc → do
             client ← okOf (registerClient svc)
             lease ← okOf (openArena svc client "far" source) >>= await svc >>= expectSuccess
@@ -243,7 +243,7 @@ spec = describe "What a request keeps of a column" $ do
     let spec' = LimitsSpec {specResidentBytes = 256 * 1048576, specEditBytes = 72, specStagingBytes = 128 * 1048576, specLoadJobs = 128, specQueuedCommands = 256, specPinsPerView = 2, specAgingQuanta = 8, specQueryRegions = 257, specExtentX = 16, specExtentY = 16, specExtentZ = 32, specHoldRegions = 256, specCameraRegions = 16384}
         config = defaultConfig {configLimits = either (error . show) id (mkLimits spec')}
         -- solid stone at every level 0 to 7, so each removal below changes a cell
-        source = layered [(Just 0, Just 8, "stone", 0)] []
+        source = layered [(Just 0, Just 8, "stone", 15)] []
     withServiceUsing config alwaysAdmitting (Probe (const (pure ()))) $ \svc → do
       client ← okOf (registerClient svc)
       lease ← okOf (openArena svc client "small" source) >>= await svc >>= expectSuccess
@@ -300,7 +300,7 @@ spec = describe "What a request keeps of a column" $ do
       ( \ending → do
           hold ← preparationHold fst
           let config = defaultConfig {configQueryLimits = defaultQueryLimits {limitRangeLevels = 8}}
-              source = layered [(Just 0, Just 48, "stone", 0)] [PatchSpec 4 4 (2 * k + 1) (2 * k + 2) SpecAir | k ← [0 .. 23]]
+              source = layered [(Just 0, Just 48, "stone", 15)] [PatchSpec 4 4 (2 * k + 1) (2 * k + 2) SpecAir | k ← [0 .. 23]]
           withServiceUsing config alwaysAdmitting (holdProbe hold) $ \svc → do
             holdService hold svc
             client ← okOf (registerClient svc)
@@ -332,8 +332,8 @@ spec = describe "What a request keeps of a column" $ do
       SourceSpec
         { specMaterials = ["soil", "stone"]
         , specLayers =
-            [ LayerSpec {layerMin = Nothing, layerMax = Just (-10), layerMaterial = "stone", layerShape = 0}
-            , LayerSpec {layerMin = Just 0, layerMax = Just 40, layerMaterial = "soil", layerShape = 0}
+            [ CornerLayerSpec {layerMin = Nothing, layerMax = Just (-10), layerMaterial = "stone", layerCorner = 15}
+            , CornerLayerSpec {layerMin = Just 0, layerMax = Just 40, layerMaterial = "soil", layerCorner = 15}
             ]
         , specPatches = []
         }

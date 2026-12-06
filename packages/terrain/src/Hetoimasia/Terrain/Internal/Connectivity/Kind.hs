@@ -1,10 +1,9 @@
 -- | The content kinds the connectivity compiler distinguishes, and the table of
 -- which pairs of face-adjacent kinds connect.
 --
--- A /kind/ is air or one occupied shape key: the sixteen side identities, whose
--- identity 0 is the full block, and the fifteen nonzero corner masks, whose mask
--- 15 is a second full block: 32 kinds. Materials never matter to connectivity. Every figure here is derived
--- from "Hetoimasia.Terrain.Opening", the one authority for where empty space can
+-- A /kind/ is air or one occupied shape key: the fifteen nonzero corner masks,
+-- whose mask 15 is the full block: 16 kinds. Materials never matter to
+-- connectivity. Every figure here is derived from "Hetoimasia.Terrain.Opening", the one authority for where empty space can
 -- pass: whether two neighbouring cells connect, whether a cell has any void, and
 -- whether its top face opens over positive area are all answered by asking that
 -- module about a representative pair of tiles. Nothing is hard-coded per shape
@@ -36,7 +35,7 @@ import Data.Array (Array, listArray, (!))
 import Hetoimasia.Terrain.Coordinate (tileCoord)
 import Hetoimasia.Terrain.Geometry (FaceKind (TopFace))
 import Hetoimasia.Terrain.Internal.Cell (Cell, cellShapeKey)
-import Hetoimasia.Terrain.Internal.Shape (ShapeKey (..), allShapeIds, allShapeKeys, cornerMaskValue, shapeIdValue)
+import Hetoimasia.Terrain.Internal.Shape (ShapeKey (..), allShapeKeys, cornerMaskValue)
 import Hetoimasia.Terrain.Opening
   ( CellOpenings
   , airOpenings
@@ -48,8 +47,8 @@ import Hetoimasia.Terrain.Opening
   )
 
 -- | A content kind: 0 for air and @1 + i@ for the key at index @i@ of
--- 'allShapeKeys', so side identity @n@ is @1 + n@ (identity 0 is the full block,
--- kind 1) and corner mask @m@ is @16 + m@.
+-- 'allShapeKeys', so corner mask @m@ is kind @m@ and the full block, mask 15, is
+-- kind 15.
 type Kind = Int
 
 -- | The number of kinds: air and every occupied shape key.
@@ -58,7 +57,7 @@ kindCount = 1 + length allShapeKeys
 
 kindAir, kindBlock ∷ Kind
 kindAir = 0
-kindBlock = 1
+kindBlock = 15
 
 -- | The kind of a cell, whatever its material.
 kindOfCell ∷ Cell → Kind
@@ -66,8 +65,7 @@ kindOfCell = maybe kindAir kindOfKey . cellShapeKey
 
 -- | The kind of an occupied shape key.
 kindOfKey ∷ ShapeKey → Kind
-kindOfKey (SideKey shape) = 1 + shapeIdValue shape
-kindOfKey (CornerKey mask) = length allShapeIds + cornerMaskValue mask
+kindOfKey (CornerKey mask) = cornerMaskValue mask
 
 openingsOf ∷ Kind → CellOpenings
 openingsOf 0 = airOpenings
@@ -94,7 +92,8 @@ unsupportedKind kind = kindVoidCount kind > 1
 kindTopOpens ∷ Kind → Bool
 kindTopOpens kind = any ((== TopFace) . portalFace) (cellPortals (openingsOf kind))
 
--- | The number of entries of the connection table: three axes, every kind twice.
+-- | The number of entries of the connection table: three axes, every kind twice
+-- (3 x 16 x 16 = 768).
 tableSize ∷ Int
 tableSize = 3 * kindCount * kindCount
 

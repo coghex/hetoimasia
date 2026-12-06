@@ -18,10 +18,10 @@ import Test.TerrainRuntime.Fixtures
 terrainSpec ∷ SourceSpec
 terrainSpec =
   layered
-    [(Nothing, Just 32, "stone", 0), (Just 32, Just 34, "soil", 0)]
+    [(Nothing, Just 32, "stone", 15), (Just 32, Just 34, "soil", 15)]
     [ PatchSpec 1 0 0 2 SpecAir
-    , PatchSpec 0 0 (-64) (-62) (SpecSolid "stone" 5)
-    , PatchSpec 16 0 32 34 (SpecSolid "soil" 5)
+    , PatchSpec 0 0 (-64) (-62) (SpecCorner "stone" 5)
+    , PatchSpec 16 0 32 34 (SpecCorner "soil" 5)
     ]
 
 -- | Every removal below sits in one of these regions; negative coordinates and a

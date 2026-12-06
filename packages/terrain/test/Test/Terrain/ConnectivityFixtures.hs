@@ -92,10 +92,10 @@ data Case = Case
   }
 
 stoneLayer ∷ Maybe Integer → Maybe Integer → LayerSpec
-stoneLayer lo hi = LayerSpec lo hi "stone" 0
+stoneLayer lo hi = CornerLayerSpec lo hi "stone" 15
 
 slabLayer ∷ Integer → Integer → Int → LayerSpec
-slabLayer lo hi = LayerSpec (Just lo) (Just hi) "slab"
+slabLayer lo hi = CornerLayerSpec (Just lo) (Just hi) "slab"
 
 clampPatch ∷ Integer → Integer → Integer → Integer → CellSpec → [PatchSpec]
 clampPatch x y lo hi value
@@ -104,7 +104,7 @@ clampPatch x y lo hi value
   | otherwise = [PatchSpec x y (max lowest lo) (min topEnd hi) value]
 
 block ∷ CellSpec
-block = SpecSolid "stone" 0
+block = SpecCorner "stone" 15
 
 randomContent ∷ R CellSpec
 randomContent = do
@@ -116,7 +116,7 @@ randomContent = do
         then pure block
         else do
           shape ← below 15
-          pure (SpecSolid "slab" (shape + 1))
+          pure (SpecCorner "slab" (shape + 1))
 
 -- | Random disjoint patches in the columns of a region, each a vertical
 -- interval of one content inside @[zLo, zHi)@.

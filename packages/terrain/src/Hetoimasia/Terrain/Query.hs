@@ -6,8 +6,8 @@
 -- resident, and the answer does not depend on the order or the history of
 -- earlier requests.
 --
--- * 'cellAt' answers one cell: 'Air' or a material with a shape of either
---   family; 'cellShapeKey' gives the cell's tagged key.
+-- * 'cellAt' answers one cell: 'Air' or a material with a corner mask;
+--   'cellShapeKey' gives the cell's key.
 --
 -- * 'columnRuns' answers a complete finite half-open range of one column as
 --   coalesced runs. The runs cover the whole requested interval, air included,
@@ -83,8 +83,7 @@ data Run = Run
   deriving stock (Eq, Show)
 
 -- | The highest solid cell of a column: its level, its material and its tagged
--- shape key, the key 'cellShapeKey' gives for that cell. A side solid and a
--- corner solid of one material are different keys.
+-- shape key, the key 'cellShapeKey' gives for that cell.
 data Occupied = Occupied
   { occupiedLevel ∷ !AxisCoord
   , occupiedMaterial ∷ !MaterialId

@@ -156,8 +156,9 @@ spec = describe "The retained reference defect" $ do
       (uLo, uHi) `shouldBe` (0, 6)
       (vLo, vHi) `shouldBe` (47 / 2, 27)
     it "has the N shape one quarter turn from the E shape, so the inverse turn goes from E to N" $ do
-      let shape n = either (error . show) id (mkShapeId n)
-      rotateShape (turns 1) (shape 1) `shouldBe` shape 2
+      -- N is the surface z = y, corner mask 12; E is z = 1 - x, corner mask 9.
+      let shape n = either (error . show) id (mkCornerMask n >>= maybe (Left (UnsupportedCornerMask n)) Right . resolveCorner)
+      rotateKey (turns 1) (shape 12) `shouldBe` shape 9
     it "finds every N texel enclosing that window transparent, eight rows or more clear of the first opaque row" $ do
       let columns = [max 0 (ceiling uLo - 1) .. floor uHi] ∷ [Int]
           rows = [ceiling vLo - 1 .. floor vHi] ∷ [Int]

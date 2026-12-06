@@ -14,8 +14,9 @@
 -- * __Exactness.__ Two empty spaces connect exactly when a chain of cells joins
 --   them in which every consecutive pair shares a face and their portals on it
 --   overlap over positive area, per "Hetoimasia.Terrain.Opening" (the one
---   geometric authority: shape 0 is the full block, ID 15 the central
---   half-height peak, no nonflat shape has a bottom opening of positive area).
+--   geometric authority: corner mask 15 is the full block, and a mask whose
+--   folded surface touches the cell floor over positive area, a lone corner,
+--   opens that part of its base to the air below).
 --   Edge and point contacts do not connect; there is no tolerance and no
 --   blanket 26-neighbour rule, so real diagonal paths through shaped voids
 --   exist exactly where face-by-face chains do. Bounding boxes, shape bits and

@@ -160,7 +160,7 @@ data MixedTexel = MixedClear | MixedKnown !Facet | MixedFog !Facet
 
 -- | The occupied corner masks, @1..15@, in mask order.
 occupiedMasks ∷ [CornerMask]
-occupiedMasks = [mask | key ← allShapeKeys, Just mask ← [keyCorner key]]
+occupiedMasks = map keyCorner allShapeKeys
 
 -- | Corner mask 15, the full block: the generic full fog and the full-block
 -- coverage reference of fog drawing and occlusion.

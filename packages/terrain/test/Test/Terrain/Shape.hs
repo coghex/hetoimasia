@@ -1,75 +1,60 @@
--- | Examples for the 16-shape catalog: identity, names, the mask and exact
--- quarter-turn rotation, including the view-facing selection.
+-- | Examples for the corner-shape catalog: the checked mask, the 15 occupied
+-- keys, the exact quarter-turn rotation and the view-facing selection.
 --
--- The expected tables come from "Test.Terrain.Fixtures", which the library
--- neither reads nor writes.
+-- The expected rotation is stated independently of the library, as the move of
+-- each set bit @i@ (north-west 0, north-east 1, south-east 2, south-west 3) to
+-- bit @(i + t) mod 4@ under @t@ positive turns.
 module Test.Terrain.Shape (spec) where
 
 import Control.Monad (forM_)
+import Data.Bits (shiftL, shiftR, testBit, (.&.), (.|.))
 import Data.List (nub)
+import Data.Maybe (mapMaybe)
 import Hetoimasia.Terrain.Shape
 import Test.Hspec
-import Test.QuickCheck
-import Test.Terrain.Fixtures
+import Test.QuickCheck hiding ((.&.))
 
-shape ∷ Int → ShapeId
-shape identity = either (error . show) id (mkShapeId identity)
+mask ∷ Int → CornerMask
+mask = either (error . show) id . mkCornerMask
 
-value ∷ ShapeId → Int
-value = shapeIdValue
+key ∷ Int → ShapeKey
+key bits = case resolveCorner (mask bits) of
+  Just k → k
+  Nothing → error "mask zero is air"
 
-letters ∷ [Side] → String
-letters = map letter
-  where
-    letter North = 'N'
-    letter East = 'E'
-    letter South = 'S'
-    letter West = 'W'
+value ∷ ShapeKey → Int
+value = cornerMaskValue . keyCorner
+
+-- | The mask after @count@ positive quarter turns, bit by bit.
+turnedMask ∷ Int → Int → Int
+turnedMask count m = sum [2 ^ ((bitNumber + count) `mod` 4) | bitNumber ← [0 .. 3], testBit m bitNumber]
 
 spec ∷ Spec
 spec = describe "Shapes" $ do
-  identitySpec
-  maskSpec
+  catalogSpec
   rotationSpec
   facingSpec
 
-identitySpec ∷ Spec
-identitySpec = describe "the catalog" $ do
-  it "supports exactly the identities 0 to 15" $
-    map (fmap shapeIdValue . mkShapeId) [0 .. 15] `shouldBe` map Right [0 .. 15]
-  it "refuses an unsupported identity instead of normalizing it to flat" $ do
-    mkShapeId 16 `shouldBe` Left (UnsupportedShapeId 16)
-    mkShapeId (-1) `shouldBe` Left (UnsupportedShapeId (-1))
-    mkShapeId 255 `shouldBe` Left (UnsupportedShapeId 255)
-    mkShapeId 256 `shouldBe` Left (UnsupportedShapeId 256)
-    mkShapeId minBound `shouldBe` Left (UnsupportedShapeId minBound)
-    mkShapeId maxBound `shouldBe` Left (UnsupportedShapeId maxBound)
-  it "lists all sixteen in identity order" $
-    map value allShapeIds `shouldBe` [0 .. 15]
-  it "names every identity canonically" $
-    map shapeName allShapeIds `shouldBe` shapeNameTable
-  it "keeps the authored identities 0 and 15 distinct" $ do
-    shape 0 `shouldNotBe` shape 15
-    shapeName (shape 0) `shouldNotBe` shapeName (shape 15)
-    shapeName (shape 15) `shouldBe` "NESW"
-  it "keeps NS and EW distinct" $ do
-    shape 5 `shouldNotBe` shape 10
-    (shapeName (shape 5), shapeName (shape 10)) `shouldBe` ("NS", "EW")
-  it "has sixteen distinct identities" $
-    length (nub (map value allShapeIds)) `shouldBe` 16
-
-maskSpec ∷ Spec
-maskSpec = describe "the mask" $ do
-  it "gives North, East, South and West the bits 1, 2, 4 and 8" $
-    map sideBit allSides `shouldBe` [1, 2, 4, 8]
-  it "orders the sides North, East, South, West" $
+catalogSpec ∷ Spec
+catalogSpec = describe "the catalog" $ do
+  it "supports exactly the masks 0 to 15" $
+    map (fmap cornerMaskValue . mkCornerMask) [0 .. 15] `shouldBe` map Right [0 .. 15]
+  it "refuses an unsupported mask instead of normalizing it to air" $ do
+    mkCornerMask 16 `shouldBe` Left (UnsupportedCornerMask 16)
+    mkCornerMask (-1) `shouldBe` Left (UnsupportedCornerMask (-1))
+    mkCornerMask 255 `shouldBe` Left (UnsupportedCornerMask 255)
+    mkCornerMask minBound `shouldBe` Left (UnsupportedCornerMask minBound)
+    mkCornerMask maxBound `shouldBe` Left (UnsupportedCornerMask maxBound)
+  it "gives mask zero no key: it is air" $
+    resolveCorner (mask 0) `shouldBe` Nothing
+  it "gives every other mask its own key, and takes the key back to the mask" $
+    forM_ [1 .. 15] $ \m → fmap keyCorner (resolveCorner (mask m)) `shouldBe` Just (mask m)
+  it "lists the fifteen occupied keys once each, in mask order" $ do
+    map value allShapeKeys `shouldBe` [1 .. 15]
+    length (nub (map value allShapeKeys)) `shouldBe` 15
+    mapMaybe (resolveCorner . mask) [1 .. 15] `shouldBe` allShapeKeys
+  it "orders the wall directions North, East, South, West" $
     allSides `shouldBe` [North, East, South, West]
-  it "names the sides each identity's bits select" $
-    map (letters . shapeSides) allShapeIds `shouldBe` shapeSidesTable
-  it "builds an identity back from its sides, and ignores the order and repeats given" $ do
-    forM_ allShapeIds $ \s → shapeFromSides (shapeSides s) `shouldBe` s
-    shapeFromSides [West, North, North] `shouldBe` shape 9
-    shapeFromSides [] `shouldBe` shape 0
 
 rotationSpec ∷ Spec
 rotationSpec = describe "quarter turns" $ do
@@ -77,18 +62,18 @@ rotationSpec = describe "quarter turns" $ do
     map (rotateSide (turns 1)) allSides `shouldBe` [East, South, West, North]
     map (rotateSide (turns 2)) allSides `shouldBe` [South, West, North, East]
     map (rotateSide (turns 3)) allSides `shouldBe` [West, North, East, South]
-  it "matches the independent table for every identity and every turn" $
-    forM_ (zip allShapeIds rotationTable) $ \(s, expected) →
-      map (\count → value (rotateShape (turns count) s)) [0 .. 3] `shouldBe` expected
-  it "restores the starting shape after four turns" $
-    forM_ allShapeIds $ \s → iterate (rotateShape (turns 1)) s !! 4 `shouldBe` s
-  it "leaves 0 and 15 fixed and exchanges NS with EW" $ do
-    forM_ [0 .. 3] $ \count → do
-      rotateShape (turns count) (shape 0) `shouldBe` shape 0
-      rotateShape (turns count) (shape 15) `shouldBe` shape 15
-    rotateShape (turns 1) (shape 5) `shouldBe` shape 10
-    rotateShape (turns 1) (shape 10) `shouldBe` shape 5
-    rotateShape (turns 2) (shape 5) `shouldBe` shape 5
+  it "matches the independent bit table for every key and every turn" $
+    forM_ allShapeKeys $ \k →
+      map (\count → value (rotateKey (turns count) k)) [0 .. 3] `shouldBe` map (\count → turnedMask count (value k)) [0 .. 3]
+  it "turns the single corners north-west, north-east, south-east and south-west in that order" $
+    map (\count → value (rotateKey (turns count) (key 1))) [0 .. 3] `shouldBe` [1, 2, 4, 8]
+  it "restores the starting key after four turns" $
+    forM_ allShapeKeys $ \k → iterate (rotateKey (turns 1)) k !! 4 `shouldBe` k
+  it "leaves the full block fixed and exchanges the two diagonal pairs" $ do
+    forM_ [0 .. 3] $ \count → rotateKey (turns count) (key 15) `shouldBe` key 15
+    rotateKey (turns 1) (key 5) `shouldBe` key 10
+    rotateKey (turns 1) (key 10) `shouldBe` key 5
+    rotateKey (turns 2) (key 5) `shouldBe` key 5
   it "normalizes turn counts, including negative ones" $ do
     turns 5 `shouldBe` turns 1
     turns (-1) `shouldBe` turns 3
@@ -97,28 +82,32 @@ rotationSpec = describe "quarter turns" $ do
     turnCount (addTurns (turns 3) (turns 2)) `shouldBe` 1
     inverseTurns (turns 1) `shouldBe` turns 3
   it "composes: turning by a then b is turning by their sum" $
-    property $ forAll ((,,) <$> choose (0, 15) <*> choose (-9, 9) <*> choose (-9, 9)) $ \(s, p, q) →
-      rotateShape (turns q) (rotateShape (turns p) (shape s)) === rotateShape (addTurns (turns p) (turns q)) (shape s)
-  it "preserves the number of set bits" $
-    forM_ allShapeIds $ \s →
+    property $ forAll ((,,) <$> choose (1, 15) <*> choose (-9, 9) <*> choose (-9, 9)) $ \(m, p, q) →
+      rotateKey (turns q) (rotateKey (turns p) (key m)) === rotateKey (addTurns (turns p) (turns q)) (key m)
+  it "preserves the number of set corners" $
+    forM_ allShapeKeys $ \k →
       forM_ [0 .. 3] $ \count →
-        length (shapeSides (rotateShape (turns count) s)) `shouldBe` length (shapeSides s)
+        popCount' (value (rotateKey (turns count) k)) `shouldBe` popCount' (value k)
+  where
+    popCount' m = length (filter (testBit m) [0 .. 3])
 
 facingSpec ∷ Spec
 facingSpec = describe "view facings" $ do
   it "turns South 0, West 3, North 2 and East 1 positive quarter turns" $
     map (turnCount . facingTurns) allViewFacings `shouldBe` [0, 3, 2, 1]
-  it "selects, for every identity, the mask the reference's view mapping selects" $
-    forM_ (zip allViewFacings viewTable) $ \(facing, (_, expected)) →
-      map (value . viewShape facing) allShapeIds `shouldBe` expected
-  it "turns an East mask into North at the West facing, West at North and South at East" $ do
-    value (viewShape FaceWest (shape 2)) `shouldBe` 1
-    value (viewShape FaceNorth (shape 2)) `shouldBe` 8
-    value (viewShape FaceEast (shape 2)) `shouldBe` 4
-  it "keeps the world identity: the view selection is undone exactly" $
+  it "selects, for every mask, the mask the reference's view mapping selects" $
+    forM_ (zip allViewFacings [0, 1, 2, 3]) $ \(facing, t) →
+      forM_ allShapeKeys $ \k →
+        -- ((bits >> t) | (bits << (4 - t))) & 15, the reference's viewSlopeId
+        value (rotateKey (facingTurns facing) k) `shouldBe` ((value k `shiftR` t) .|. (value k `shiftL` (4 - t))) .&. 15
+  it "turns an East-north corner into the north-west corner at the West facing, and onward at the others" $ do
+    -- the north-east corner (mask 2) is the north-west corner (1) at the West
+    -- facing, the south-west (8) at the North facing and the south-east (4) at the East facing
+    value (rotateKey (facingTurns FaceWest) (key 2)) `shouldBe` 1
+    value (rotateKey (facingTurns FaceNorth) (key 2)) `shouldBe` 8
+    value (rotateKey (facingTurns FaceEast) (key 2)) `shouldBe` 4
+  it "keeps the world key: the view selection is undone exactly" $
     forM_ allViewFacings $ \facing →
-      forM_ allShapeIds $ \s → worldShape facing (viewShape facing s) `shouldBe` s
-  it "selects 0 and 15 at every facing, so their identities survive a view change" $
-    forM_ allViewFacings $ \facing → do
-      viewShape facing (shape 0) `shouldBe` shape 0
-      viewShape facing (shape 15) `shouldBe` shape 15
+      forM_ allShapeKeys $ \k → rotateKey (inverseTurns (facingTurns facing)) (rotateKey (facingTurns facing) k) `shouldBe` k
+  it "selects the full block at every facing, so its key survives a view change" $
+    forM_ allViewFacings $ \facing → rotateKey (facingTurns facing) (key 15) `shouldBe` key 15

@@ -568,7 +568,7 @@ mkZRangeFor = mkZRange
 
 boundariesSpec ∷ Spec
 boundariesSpec = describe "the edges of the world" $ do
-  let spec' = SourceSpec ["stone"] [LayerSpec Nothing Nothing "stone" 0] []
+  let spec' = SourceSpec ["stone"] [CornerLayerSpec Nothing Nothing "stone" 15] []
       scene = Scene "edges" spec' (Window (0, 1) (0, 1) (0, 1)) Nothing
       w = worldOf scene
       env = worldEnv w
@@ -594,7 +594,7 @@ boundariesSpec = describe "the edges of the world" $ do
 
 refusalSpec ∷ Spec
 refusalSpec = describe "a narrowing the transition refuses" $ do
-  let w = world [PatchSpec 3 3 3 4 (SpecSolid "stone" 3)]
+  let w = world [PatchSpec 3 3 3 4 (SpecCorner "stone" 12)]
       env = worldEnv w
       narrowed = narrowTo env fresh (1, 1, 3) 5
       outcome ret cell m = stageNarrowing env (retainedHeader ret) (retainedProvider ret) (allowance env) (uncurry3 mustTile cell) (mask m)
@@ -608,8 +608,8 @@ refusalSpec = describe "a narrowing the transition refuses" $ do
     case stageNarrowing env (retainedHeader fresh) (delayedProvider (Delay (Set.singleton (columnOf 2 2)) Set.empty) (retainedProvider fresh)) (allowance env) (mustTile 2 2 3) (mask 1) of
       Right (NarrowSuspended _) → pure ()
       other → expectationFailure (show other)
-  it "narrows from corner 15 as it does from side 0, and leaves a refused cell as it was" $ do
-    let corner = SourceSpec ["stone"] [LayerSpec Nothing (Just 4) "stone" 0] [PatchSpec 2 2 3 4 (SpecCorner "stone" 15)]
+  it "narrows from corner 15, and leaves a refused cell as it was" $ do
+    let corner = SourceSpec ["stone"] [CornerLayerSpec Nothing (Just 4) "stone" 15] [PatchSpec 2 2 3 4 (SpecCorner "stone" 15)]
         wc = worldOf (Scene "corner" corner (Window (0, 5) (0, 5) (-2, 7)) (Just 4))
         ec = worldEnv wc
     case stageNarrowing ec (retainedHeader fresh) (retainedProvider fresh) (allowance ec) (mustTile 2 2 3) (mask 15) of

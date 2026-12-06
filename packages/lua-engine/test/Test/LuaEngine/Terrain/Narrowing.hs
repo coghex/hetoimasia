@@ -25,7 +25,7 @@ import Hetoimasia.Terrain.Cell (Cell (..), MaterialId, materialIdString, mkMater
 import Hetoimasia.Terrain.Coordinate (TileCoord, tileCoord)
 import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..))
 import Hetoimasia.Terrain.Runtime
-import Hetoimasia.Terrain.Shape (CornerMask, cornerMaskValue, mkCornerMask, shapeIdValue)
+import Hetoimasia.Terrain.Shape (CornerMask, cornerMaskValue, mkCornerMask)
 import Hetoimasia.Terrain.Source (LayerSpec (..), SourceSpec (..))
 import Test.Hspec
 import Test.LuaEngine.Facade.Support
@@ -36,11 +36,10 @@ import Test.Support.Bounded (bounded)
 
 -- The native side ---------------------------------------------------------------------------------------------
 
--- | What the scripts print of a cell: air, a side solid as @material:SHAPE@ and a corner solid as @material:cMASK@.
+-- | What the scripts print of a cell: air, or a corner solid as @material:cMASK@.
 cellKey ∷ Cell → Text
 cellKey = \case
   Air → "air"
-  Solid material shape → Text.pack (materialIdString material) <> ":" <> Text.pack (show (shapeIdValue shape))
   CornerSolid material corners → Text.pack (materialIdString material) <> ":c" <> Text.pack (show (cornerMaskValue corners))
 
 tileAt ∷ Integer → Integer → Integer → TileCoord
@@ -80,17 +79,17 @@ sceneDefinition =
     <> " } }"
   where
     cells =
-      [(x, "{ material = " <> Text.pack (show material) <> ", " <> shape <> " }") | (_, x, material, shape, _, _) ← chainCells]
+      [(x, "{ material = " <> Text.pack (show material) <> ", " <> corner <> " }") | (_, x, material, corner, _, _) ← chainCells]
         <> [(9, block 15), (10, block 15), (12, block 15), (13, block 15)]
     block mask = "{ material = 'slab', corner_mask = " <> Text.pack (show (mask ∷ Integer)) <> " }"
 
--- | A chain of narrowings of one cell: its label, column, material, the discriminator it starts with, the key it reads as, and each target
+-- | A chain of narrowings of one cell: its label, column, material, the corner_mask it starts with, the key it reads as, and each target
 -- it is narrowed to in turn, every one from what the last read found.
 type Chain = (Text, Integer, String, Text, Text, [Integer])
 
 chainCells ∷ [Chain]
 chainCells =
-  [ ("side", 0, "slab", "shape = 0", "slab:0", [14, 12, 8, 0])
+  [ ("full", 0, "slab", "corner_mask = 15", "slab:c15", [14, 12, 8, 0])
   , ("corner", 1, "slab", "corner_mask = 15", "slab:c15", [14, 12, 8, 0])
   , ("two bits", 2, "slab", "corner_mask = 15", "slab:c15", [5])
   , ("three bits", 3, "slab", "corner_mask = 11", "slab:c11", [3])
@@ -98,7 +97,7 @@ chainCells =
   , ("corner 2", 5, "slab", "corner_mask = 2", "slab:c2", [0])
   , ("corner 4", 6, "slab", "corner_mask = 4", "slab:c4", [0])
   , ("corner 8", 7, "slab", "corner_mask = 8", "slab:c8", [0])
-  , ("side to air", 8, "stone", "shape = 0", "stone:0", [0])
+  , ("full to air", 8, "stone", "corner_mask = 15", "stone:c15", [0])
   ]
 
 -- | The Lua the examples share: a cell of the row, the observation a cell read supplies (its material and the one discriminator it
@@ -106,8 +105,8 @@ chainCells =
 narrowPrelude ∷ [Text]
 narrowPrelude =
   [ "local function at(x) return {x = x, y = 0, z = 0} end"
-  , "local function obs(v) return {material = v.material, shape = v.shape, corner_mask = v.corner_mask} end"
-  , "local function key(v) if v.air then return 'air' end if v.corner_mask then return v.material .. ':c' .. v.corner_mask end return v.material .. ':' .. v.shape end"
+  , "local function obs(v) return {material = v.material, corner_mask = v.corner_mask} end"
+  , "local function key(v) if v.air then return 'air' end return v.material .. ':c' .. v.corner_mask end"
   , "local function ntext(v) return tostring(v.changed) .. ' ' .. v.revision end"
   , "local SCENE = " <> sceneDefinition
   ]
@@ -142,8 +141,8 @@ chainSteps prior (label, x, material, _, start, targets) = (steps, printed, prio
           | (k, t) ← zip [0 ∷ Int ..] targets
           ]
 
--- | Both full identities walked down to air one corner at a time, several corners cleared at once, each single corner reduced to air,
--- a side block taken straight to air, a repeated request, and then the whole row read again, by cell and as a region.
+-- | The full block walked down to air one corner at a time, several corners cleared at once, each single corner reduced to air,
+-- a full block taken straight to air, a repeated request, and then the whole row read again, by cell and as a region.
 identitySteps ∷ ([Step], [Text])
 identitySteps = (concatMap (\(s, _, _) → s) built <> duplicate <> finals, concatMap (\(_, p, _) → p) built <> duplicatePrinted <> finalPrinted)
   where
@@ -199,13 +198,13 @@ refusals =
   , Case "a whole cell read as the observation" "api.terrain.narrow(A, P, {revision = 0, air = false, material = 'slab', corner_mask = 15}, 14)" (Refused ["unknown field"])
   , Case "an observation with no material" "api.terrain.narrow(A, P, {corner_mask = 15}, 14)" (Refused ["material"])
   , Case "an observation with a stray field" "api.terrain.narrow(A, P, {material = 'slab', corner_mask = 15, tint = 1}, 14)" (Refused ["tint"])
-  , Case "shape 1" "api.terrain.narrow(A, P, {material = 'slab', shape = 1}, 0)" (Refused ["the observed shape must be 0"])
-  , Case "shape 15" "api.terrain.narrow(A, P, {material = 'slab', shape = 15}, 0)" (Refused ["the observed shape must be 0"])
-  , Case "shape a float" "api.terrain.narrow(A, P, {material = 'slab', shape = 0.0}, 0)" (Refused ["a float where an integer is declared"])
+  , Case "a legacy shape" "api.terrain.narrow(A, P, {material = 'slab', shape = 0}, 0)" (Refused ["shape"])
+  , Case "a legacy shape of 15" "api.terrain.narrow(A, P, {material = 'slab', shape = 15}, 0)" (Refused ["shape"])
+  , Case "a legacy shape a float" "api.terrain.narrow(A, P, {material = 'slab', shape = 0.0}, 0)" (Refused ["shape"])
   , Case "corner_mask 0" "api.terrain.narrow(A, P, {material = 'slab', corner_mask = 0}, 0)" (Refused ["the observed corner_mask must be 1 .. 15"])
   , Case "corner_mask 16" "api.terrain.narrow(A, P, {material = 'slab', corner_mask = 16}, 0)" (Refused ["the observed corner_mask must be 1 .. 15"])
-  , Case "both discriminators" "api.terrain.narrow(A, P, {material = 'slab', shape = 0, corner_mask = 15}, 0)" (Refused ["both a shape and a corner_mask"])
-  , Case "neither discriminator" "api.terrain.narrow(A, P, {material = 'slab'}, 0)" (Refused ["needs a shape or a corner_mask"])
+  , Case "a legacy shape beside a corner_mask" "api.terrain.narrow(A, P, {material = 'slab', shape = 0, corner_mask = 15}, 0)" (Refused ["shape"])
+  , Case "no corner_mask" "api.terrain.narrow(A, P, {material = 'slab'}, 0)" (Refused ["needs a corner_mask"])
   , Case "an empty material" "api.terrain.narrow(A, P, {material = '', corner_mask = 15}, 14)" (Refused ["is empty"])
   , Case "a material over 64 bytes" "api.terrain.narrow(A, P, {material = string.rep('a', 65), corner_mask = 15}, 14)" (Refused ["longer than 64 bytes"])
   , Case "a material with a control character" "api.terrain.narrow(A, P, {material = 'a\\1b', corner_mask = 15}, 14)" (Refused ["not a terrain material identifier"])
@@ -214,7 +213,6 @@ refusals =
   , Case "a target that is a float" "api.terrain.narrow(A, P, E15, 14.0)" (Refused ["a float where an integer is declared"])
   , Case "a target that is a string" "api.terrain.narrow(A, P, E15, '14')" (Refused ["expected integer"])
   , Case "a target equal to the observed corners" "api.terrain.narrow(A, P, {material = 'slab', corner_mask = 12}, 12)" (Refused ["equals the observed corners"])
-  , Case "side 0 to its own four corners" "api.terrain.narrow(A, P, {material = 'slab', shape = 0}, 15)" (Refused ["equals the observed corners"])
   , Case "a target that adds a corner" "api.terrain.narrow(A, P, {material = 'slab', corner_mask = 12}, 13)" (Refused ["sets a corner the observed solid does not have"])
   , Case "a target of other corners" "api.terrain.narrow(A, P, {material = 'slab', corner_mask = 12}, 3)" (Refused ["sets a corner the observed solid does not have"])
   , Case "an invalid pair at a cell that is air" "api.terrain.narrow(A, {x = 20, y = 0, z = 0}, {material = 'slab', corner_mask = 15}, 15)" (Refused ["equals the observed corners"])
@@ -252,7 +250,6 @@ staleSteps ∷ [Step]
 staleSteps =
   [ Step "undeclared material" (narrow 10 "{material = 'ghost', corner_mask = 15}" "14") "return 'ok'"
   , Step "other material" (narrow 10 "{material = 'stone', corner_mask = 15}" "14") "return 'ok'"
-  , Step "other family" (narrow 10 "{material = 'slab', shape = 0}" "14") "return 'ok'"
   , Step "other mask" (narrow 10 "{material = 'slab', corner_mask = 14}" "12") "return 'ok'"
   , Step "air cell" (narrow 11 "{material = 'slab', corner_mask = 15}" "14") "return 'ok'"
   , Step "unchanged" "return api.terrain.cell(A, at(10))" "return key(v) .. ' ' .. v.revision"
@@ -429,7 +426,7 @@ spec = describe "Terrain narrowing" $ do
       _ ← issuePick (rgPicks rig) "inst-2" (Precondition (ArenaId 0) (Revision 0))
       withRun rig (stepsScript "SCENE" narrowPrelude staleSteps) $ \world → do
         printed ← finished world
-        printed `shouldContain` ["undeclared material\tfailure\tstale_view", "other material\tfailure\tstale_view", "other family\tfailure\tstale_view", "other mask\tfailure\tstale_view", "air cell\tfailure\tstale_view"]
+        printed `shouldContain` ["undeclared material\tfailure\tstale_view", "other material\tfailure\tstale_view", "other mask\tfailure\tstale_view", "air cell\tfailure\tstale_view"]
         -- nothing was committed by any of them
         printed `shouldContain` ["unchanged\tsuccess\tslab:c15 0"]
         printed `shouldContain` ["stale pick\tfailure\tstale_view", "after the stale pick\tsuccess\tslab:c15 0"]

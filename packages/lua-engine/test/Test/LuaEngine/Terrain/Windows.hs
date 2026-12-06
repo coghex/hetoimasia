@@ -40,8 +40,8 @@ soilOverStoneSpec =
   SourceSpec
     { specMaterials = ["soil", "stone"]
     , specLayers =
-        [ LayerSpec {layerMin = Nothing, layerMax = Just (-3), layerMaterial = "stone", layerShape = 0}
-        , LayerSpec {layerMin = Just (-3), layerMax = Just 1, layerMaterial = "soil", layerShape = 0}
+        [ CornerLayerSpec {layerMin = Nothing, layerMax = Just (-3), layerMaterial = "stone", layerCorner = 15}
+        , CornerLayerSpec {layerMin = Just (-3), layerMax = Just 1, layerMaterial = "soil", layerCorner = 15}
         ]
     , specPatches = []
     }
@@ -297,7 +297,7 @@ manyLayers count =
     , scInit =
         [ "self.s = 0"
         , "local layers = {}"
-        , "for i = 0, " <> Text.pack (show (count - 1)) <> " do layers[#layers + 1] = { z_min = i, z_max = i + 1, material = 'soil', shape = 0 } end"
+        , "for i = 0, " <> Text.pack (show (count - 1)) <> " do layers[#layers + 1] = { z_min = i, z_max = i + 1, material = 'soil', corner_mask = 15 } end"
         , "local ok, q, e = pcall(api.terrain.open, 'many', { materials = { 'soil' }, layers = layers })"
         , "if not ok then print('raised', string.sub(tostring(q), 1, 120)) print('done') self.s = 2 else self.q = q end"
         ]
@@ -503,8 +503,8 @@ tightReads =
     { scPrelude =
         terrainPrelude
           <> [ "local ALT = { materials = { 'soil' }, layers = {"
-             , "  { z_min = 0, z_max = 1, material = 'soil', shape = 0 }, { z_min = 2, z_max = 3, material = 'soil', shape = 0 },"
-             , "  { z_min = 4, z_max = 5, material = 'soil', shape = 0 }, { z_min = 6, z_max = 7, material = 'soil', shape = 0 } } }"
+             , "  { z_min = 0, z_max = 1, material = 'soil', corner_mask = 15 }, { z_min = 2, z_max = 3, material = 'soil', corner_mask = 15 },"
+             , "  { z_min = 4, z_max = 5, material = 'soil', corner_mask = 15 }, { z_min = 6, z_max = 7, material = 'soil', corner_mask = 15 } } }"
              ]
     , scInit = ["self.s = 0", "self.q = api.terrain.open('tight', ALT)"]
     , scUpdate =

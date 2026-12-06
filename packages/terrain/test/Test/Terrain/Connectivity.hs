@@ -8,7 +8,7 @@
 --   spans of @2^20@ and @2^60@ so a per-member cost cannot hide;
 -- * deterministic generated comparisons against the independent flood model of
 --   "Test.Terrain.ConnectivityOracle" over sealed rooms, covered open worlds and
---   open-top worlds, covering all sixteen identities (and so all four rotations
+--   open-top worlds, covering all fifteen corner masks (and so all four rotations
 --   of every orientable shape) as the default layer and as patch content;
 -- * negative controls: deliberately wrong views of the same results (a family
 --   merged into one component, a side limit counted as exterior) that the
@@ -37,7 +37,7 @@ airPatch ∷ Integer → Integer → Integer → Integer → PatchSpec
 airPatch x y lo hi = PatchSpec x y lo hi SpecAir
 
 blockPatch ∷ Integer → Integer → Integer → Integer → PatchSpec
-blockPatch x y lo hi = PatchSpec x y lo hi (SpecSolid "stone" 0)
+blockPatch x y lo hi = PatchSpec x y lo hi (SpecCorner "stone" 15)
 
 -- | The magnitudes the fixtures are checked at.
 spans ∷ [Integer]
@@ -118,7 +118,7 @@ spec = describe "Source connectivity" $ do
           refused c alias
           componentContains c alias (tileOf (0, 0, 0)) `shouldBe` False
     forM_ spans $ \l → do
-      let c = compiled (world (cover 0 l 1) [])
+      let c = compiled (world (cover 0 l 12) [])
           mid = l `div` 2
       it ("accepts a valid reconstruction of a parameterized key and refuses its interior-origin alias, over " <> show l <> " levels") $
         case keyAt c (0, 3, mid) of
@@ -170,22 +170,22 @@ spec = describe "Source connectivity" $ do
       exteriorAt c (highest, 0, -1) `shouldBe` Just False
     it "gives a topmost full block no opening and a topmost shape its top portal" $ do
       let capped = compiled (world [stoneLayer (Just (topEnd - 1)) Nothing] [])
-          ramped = compiled (world [slabLayer (topEnd - 1) topEnd 1] [])
+          ramped = compiled (world [slabLayer (topEnd - 1) topEnd 12] [])
       exteriorAt capped (0, 0, topEnd - 2) `shouldBe` Just False
       voidAt capped (0, 0, highest) `shouldBe` NoVoid
       exteriorAt ramped (0, 0, highest) `shouldBe` Just True
       -- The air below the topmost ramp level meets only the ramp's closed bottom.
       exteriorAt ramped (4, 9, topEnd - 2) `shouldBe` Just False
     it "reads an omitted upper end as one past the highest level" $ do
-      let omitted = compiled (world [slabLayer 0 topEnd 1] [])
+      let omitted = compiled (world [slabLayer 0 topEnd 12] [])
       exteriorAt omitted (0, 0, highest) `shouldBe` Just True
       exteriorAt omitted (0, 0, highest - 1) `shouldBe` Just False
 
   describe "uniform ramp layers" $ do
     forM_ spans $ \levels → do
       let l = levels
-          rows = compiled (world (cover 0 l 1) [])
-          columns = compiled (world (cover 0 l 2) [])
+          rows = compiled (world (cover 0 l 12) [])
+          columns = compiled (world (cover 0 l 9) [])
           mid = l `div` 2
       it ("keeps separate row channels and levels in a layer of " <> show levels <> " N ramps") $ do
         sameKey rows (0, 3, mid) (-(10 ^ (12 ∷ Int)), 3, mid) `shouldBe` True
@@ -202,11 +202,11 @@ spec = describe "Source connectivity" $ do
         differ columns (3, 0, mid) (3, 0, mid + 1) `shouldBe` True
         fmap (map fst . keyParameters) (keyAt columns (3, 0, mid)) `shouldBe` Just [AxisX, AxisZ]
     it "describes layers of 2^20 and 2^60 levels with the same structure" $ do
-      let figures n = let s = statsOf (world (cover 0 n 1) []) in (workNodes s, workRelations s, workSteps s, workResultBytes s, workPeakBytes s)
+      let figures n = let s = statsOf (world (cover 0 n 12) []) in (workNodes s, workRelations s, workSteps s, workResultBytes s, workPeakBytes s)
       figures (2 ^ (20 ∷ Int)) `shouldBe` figures (2 ^ (60 ∷ Int))
     it "turns the channels with the ramp: S ramps run along X, W ramps along Y" $ do
-      let south = compiled (world (cover 0 100 4) [])
-          west = compiled (world (cover 0 100 8) [])
+      let south = compiled (world (cover 0 100 3) [])
+          west = compiled (world (cover 0 100 6) [])
       sameKey south (0, 3, 50) (99, 3, 50) `shouldBe` True
       differ south (0, 3, 50) (0, 4, 50) `shouldBe` True
       sameKey west (3, 0, 50) (3, 99, 50) `shouldBe` True
@@ -214,7 +214,7 @@ spec = describe "Source connectivity" $ do
     it "joins a ramp layer to the air above it level by level without joining the levels" $ do
       -- Stone below, ramps on [0, 4), air on [4, top): the air connects every
       -- row of the top ramp level (and only that level) to the sky.
-      let c = compiled (world [stoneLayer Nothing (Just 0), slabLayer 0 4 1] [])
+      let c = compiled (world [stoneLayer Nothing (Just 0), slabLayer 0 4 12] [])
       sameKey c (0, 3, 3) (50, -9, 100) `shouldBe` True
       sameKey c (50, -9, 3) (50, 9, 3) `shouldBe` True
       differ c (0, 3, 2) (0, 3, 3) `shouldBe` True
@@ -224,7 +224,7 @@ spec = describe "Source connectivity" $ do
 
   describe "patches" $ do
     forM_ spans $ \l → do
-      let base = cover 0 l 1
+      let base = cover 0 l 12
           y0 = 6
           x0 = 11
       it ("splits one ramp channel in two with a full block, leaving its neighbours, over " <> show l <> " levels") $ do
@@ -264,7 +264,7 @@ spec = describe "Source connectivity" $ do
         differ c (x0 - 3, y0, zb) (x0 - 3, y0, za) `shouldBe` True
         differ c (x0 - 3, y0 + 2, za) (x0 - 3, y0 + 1, za) `shouldBe` True
     it "places patches and portals across negative chunk and vertical-region boundaries" $ do
-      let base = cover (-70) 70 1
+      let base = cover (-70) 70 12
           c = compiled (world base [blockPatch (-1) (-1) (-33) (-31), airPatch (-16) 0 (-40) (-20)])
       differ c (-2, -1, -32) (0, -1, -32) `shouldBe` True
       sameKey c (-2, -1, -34) (0, -1, -34) `shouldBe` True
@@ -273,13 +273,13 @@ spec = describe "Source connectivity" $ do
       differ c (-30, 0, -42) (-30, 0, -33) `shouldBe` True
       sameKey c (-30, 0, -41) (-30, 0, -33) `shouldBe` True
     it "treats a patch that restates the layer as no change" $ do
-      let plain = compiled (world (cover 0 100 1) [])
-          restated = compiled (world (cover 0 100 1) [PatchSpec 5 5 10 20 (SpecSolid "slab" 1)])
+      let plain = compiled (world (cover 0 100 12) [])
+          restated = compiled (world (cover 0 100 12) [PatchSpec 5 5 10 20 (SpecCorner "slab" 12)])
       sameKey restated (0, 5, 15) (9, 5, 15) `shouldBe` True
       sameKey plain (0, 5, 15) (9, 5, 15) `shouldBe` True
 
   describe "the independent oracle" $ do
-    let kinds = Nothing : map Just [0 .. 15]
+    let kinds = Nothing : map Just [1 .. 15]
     forM_ (zip [0 ∷ Int ..] kinds) $ \(i, def) →
       it ("agrees on sealed rooms of default kind " <> maybe "air" show def) $
         forM_ [1 .. 6] $ \s →
@@ -297,11 +297,11 @@ spec = describe "Source connectivity" $ do
         agrees (openTop ("top " <> show s) (ox s, oy s) (4, 3, 2) (1 + s `mod` 3) (900 + s))
     it "agrees on sealed rooms at the coordinate extremes" $
       forM_ extremes $ \(label, origin, size) →
-        forM_ [1 .. 4] $ \s → agrees (sealedRoom label origin size (Just (s * 3 `mod` 16)) (50000 + s))
-    it "agrees on a hand-built all-sixteen-shape cavity" $ do
+        forM_ [1 .. 4] $ \s → agrees (sealedRoom label origin size (Just (s * 3 `mod` 15 + 1)) (50000 + s))
+    it "agrees on a hand-built all-fifteen-shape cavity" $ do
       let patches =
-            [ PatchSpec (toInteger (i `mod` 4)) (toInteger (i `div` 4)) 0 1 (SpecSolid "slab" i)
-            | i ← [0 .. 15]
+            [ PatchSpec (toInteger (i `mod` 4)) (toInteger (i `div` 4)) 0 1 (SpecCorner "slab" (i + 1))
+            | i ← [0 .. 14]
             ]
           ring =
             [ blockPatch x y (-3) 4
@@ -316,7 +316,7 @@ spec = describe "Source connectivity" $ do
     -- oracle accepts the real view, and must reject a view that gives the whole
     -- family one component, and one that calls a sealed slab exterior because it
     -- touches a side limit.
-    let family = Case "ramp family" (world (cover 0 4 1) []) (Window (-3, 3) (-3, 3) (-1, 5)) (const True)
+    let family = Case "ramp family" (world (cover 0 4 12) []) (Window (-3, 3) (-3, 3) (-1, 5)) (const True)
         slab = Case "limit slab" (world [stoneLayer Nothing (Just 0), stoneLayer (Just 4) Nothing] []) (Window (lowest, lowest + 4) (lowest, lowest + 4) (0, 4)) (const True)
         check view c = verify view (worldContent (caseSpec c)) (caseWindow c) (caseInner c)
     it "accepts the real views of both control cases" $ do

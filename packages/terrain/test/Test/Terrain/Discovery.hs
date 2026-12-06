@@ -122,8 +122,8 @@ ramps ∷ Scene
 ramps =
   groundScene "ramp and barrier" 8 (-3, 12) (-5, 6) 6 $
     caveRow 1 5 1 7
-      <> [PatchSpec 4 0 5 6 (SpecSolid "slab" 1)]
-      <> [PatchSpec 4 0 6 7 (SpecSolid "stone" 0)]
+      <> [PatchSpec 4 0 5 6 (SpecCorner "slab" 12)]
+      <> [PatchSpec 4 0 6 7 (SpecCorner "stone" 15)]
       <> [PatchSpec 2 (-3) 5 6 SpecAir, PatchSpec 2 (-2) 5 6 SpecAir]
 
 -- | A cave opened to the sky beside two sealed pockets that touch it along an
@@ -131,13 +131,13 @@ ramps =
 diagonal ∷ Scene
 diagonal =
   groundScene "edge and point contact" 8 (-3, 10) (-4, 5) 6 $
-    caveRow 0 5 2 4 <> [PatchSpec 5 0 5 6 (SpecSolid "stone" 0), PatchSpec 5 1 5 6 SpecAir, PatchSpec 5 (-1) 6 7 SpecAir]
+    caveRow 0 5 2 4 <> [PatchSpec 5 0 5 6 (SpecCorner "stone" 15), PatchSpec 5 1 5 6 SpecAir, PatchSpec 5 (-1) 6 7 SpecAir]
 
 -- | An N ramp beside an S ramp (a quarter-face overlap), reached by a shaft.
 rampPair ∷ Scene
 rampPair =
   groundScene "ramp pair" 8 (-3, 6) (-3, 4) 6 $
-    [PatchSpec 1 0 5 6 (SpecSolid "slab" 1), PatchSpec 2 0 5 6 (SpecSolid "slab" 4)]
+    [PatchSpec 1 0 5 6 (SpecCorner "slab" 12), PatchSpec 2 0 5 6 (SpecCorner "slab" 3)]
 
 -- ---------------------------------------------------------------------------
 -- Generated scenes
@@ -179,8 +179,8 @@ randomContent = do
     then pure SpecAir
     else
       if r < 6
-        then pure (SpecSolid "stone" 0)
-        else (\s → SpecSolid "slab" s) <$> pick 16
+        then pure (SpecCorner "stone" 15)
+        else (\s → SpecCorner "slab" (s + 1)) <$> pick 15
 
 -- ---------------------------------------------------------------------------
 
@@ -545,7 +545,7 @@ authoritySpecs = describe "authority" $ do
     let scene =
           Scene
             { sceneName = "extremes"
-            , sceneSpec = SourceSpec ["stone", "slab"] [LayerSpec Nothing Nothing "stone" 0] [PatchSpec (highest - 1) 0 (topEnd - 3) (topEnd - 2) SpecAir]
+            , sceneSpec = SourceSpec ["stone", "slab"] [CornerLayerSpec Nothing Nothing "stone" 15] [PatchSpec (highest - 1) 0 (topEnd - 3) (topEnd - 2) SpecAir]
             , sceneWindow = Window (highest - 4, highest + 1) (-3, 3) (topEnd - 6, topEnd)
             , sceneSky = Nothing
             }
@@ -572,8 +572,8 @@ rampFamily w =
     , sceneSpec =
         SourceSpec
           ["stone", "slab"]
-          [LayerSpec Nothing (Just 0) "stone" 0, LayerSpec (Just 0) (Just w) "slab" 1]
-          [PatchSpec 3 1 (w - 3) (w - 2) (SpecSolid "stone" 0)]
+          [CornerLayerSpec Nothing (Just 0) "stone" 15, CornerLayerSpec (Just 0) (Just w) "slab" 12]
+          [PatchSpec 3 1 (w - 3) (w - 2) (SpecCorner "stone" 15)]
     , sceneWindow = Window (-1, 5) (-1, 5) (w - 6, w + 3)
     , sceneSky = Just w
     }
@@ -933,7 +933,7 @@ accountingSpecs = describe "accounting before the work" $ do
     let withPatches n =
           Scene
             { sceneName = "structure " <> show n
-            , sceneSpec = SourceSpec ["stone"] [LayerSpec Nothing (Just 0) "stone" 0] [PatchSpec (3 * i) 0 3 4 (SpecSolid "stone" 0) | i ← [1 .. n]]
+            , sceneSpec = SourceSpec ["stone"] [CornerLayerSpec Nothing (Just 0) "stone" 15] [PatchSpec (3 * i) 0 3 4 (SpecCorner "stone" 15) | i ← [1 .. n]]
             , sceneWindow = Window (-1, 2) (-1, 2) (-3, 3)
             , sceneSky = Just 0
             }
@@ -1202,7 +1202,7 @@ allBoundaryPages env provider key = go boundaryStart (1000000 ∷ Int)
 boundarySpecs ∷ Spec
 boundarySpecs = describe "bounded boundary queries" $ do
   let patchedSource n =
-        SourceSpec ["stone"] [LayerSpec Nothing (Just 0) "stone" 0] [PatchSpec (3 * i) 0 3 4 (SpecSolid "stone" 0) | i ← [1 .. n]]
+        SourceSpec ["stone"] [CornerLayerSpec Nothing (Just 0) "stone" 15] [PatchSpec (3 * i) 0 3 4 (SpecCorner "stone" 15) | i ← [1 .. n]]
       sceneOf n = Scene {sceneName = "patched " <> show n, sceneSpec = patchedSource n, sceneWindow = Window (-1, 2) (-1, 2) (-3, 3), sceneSky = Just 0}
       small = either (error . show) id (mkDiscoveryLimits baseSpec {specBoundaryFaces = 64})
   it "pages a vast boundary within the limit and reproduces the whole description" $ do

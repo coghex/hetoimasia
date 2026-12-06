@@ -233,7 +233,7 @@ supportedClient =
     , "      logger = mkLogger defaultLogFilter (callbackSink (\\_ -> pure ()))"
     , "      ports = Ports alwaysAdmitting (standaloneSupervisor group) logger noProbe (storagePort group storage \".\")"
     , "      config = defaultConfig {configStore = defaultStoreSpec {specAllowanceBytes = toInteger minAllowanceBytes}}"
-    , "      definition = SourceSpec [\"soil\"] [LayerSpec Nothing (Just 10) \"soil\" 0] []"
+    , "      definition = SourceSpec [\"soil\"] [CornerLayerSpec Nothing (Just 10) \"soil\" 15] []"
     , "  withTerrainService config ports $ \\svc -> do"
     , "    Right client <- registerClient svc"
     , "    Right opened <- openArena svc client \"main\" definition"

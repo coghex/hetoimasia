@@ -149,4 +149,4 @@ spec = describe "Cancellation, staging and commit" $ do
         other → expectationFailure ("expected a provider defect first, got " <> show other)
       inspectInvariants svc >>= (`shouldBe` [])
   where
-    isSolid = \case Known (Solid {}) → True; _ → False
+    isSolid = \case Known (CornerSolid {}) → True; _ → False

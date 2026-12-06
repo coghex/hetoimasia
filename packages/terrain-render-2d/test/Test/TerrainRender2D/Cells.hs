@@ -32,15 +32,14 @@ import Hetoimasia.Terrain.Render2D.Assets
 import Hetoimasia.Terrain.Render2D.Camera (camRef)
 import Hetoimasia.Terrain.Render2D.CellPick
 import Hetoimasia.Terrain.Render2D.Cells
-import Hetoimasia.Terrain.Render2D.Facts (Availability (..), chunkOfColumn)
+import Hetoimasia.Terrain.Render2D.Facts (chunkOfColumn)
 import Hetoimasia.Terrain.Render2D.Knowledge
-import Hetoimasia.Terrain.Shape (ViewFacing (..), allViewFacings, mkShapeId, sideKey)
-import Hetoimasia.Terrain.Source (CellSpec (..), PatchSpec (..), SourceSpec (..))
+import Hetoimasia.Terrain.Shape (ViewFacing (..), allViewFacings)
 import System.FilePath ((</>))
 import Test.Hspec
 import Test.TerrainRender2D.Art (texturesDirectory)
 import Test.TerrainRender2D.CellFixtures
-import Test.TerrainRender2D.Fixtures (axis, maskNo, source, tileAt)
+import Test.TerrainRender2D.Fixtures (axis, maskNo, tileAt)
 
 spec ∷ Spec
 spec = describe "Cell quads (TRA-16)" $ do
@@ -48,7 +47,6 @@ spec = describe "Cell quads (TRA-16)" $ do
   checkedAssets
   beforeAll (loadAssets 5) $ do
     representation
-    sideKeys
     agreement
     exactOrder
     negativeControls
@@ -154,48 +152,6 @@ representation = describe "the whole-cell representation table, 15 corner masks 
             [ (PartFog, Nothing, ColourBlank, MapKey FogPart view)
             , (PartKnown, Just (tileAt 0 0 0), ColourMaterial stoneId, MapKey KnownPart view)
             ]
-
--- ---------------------------------------------------------------------------
--- Side keys
-
--- The map catalog is corner-only: a known side cell is refused with a typed error naming its key, and
--- no quad is produced for the request, while every corner mask draws as the table above states.
-sideKeys ∷ SpecWith AssetSnapshot
-sideKeys = describe "a side key against the corner-only map catalog" $ do
-  let sideScene facing know side =
-        sceneFrom facing 0 0 0 (source (SourceSpec ["stone"] [] [PatchSpec 0 0 0 1 (SpecSolid "stone" side)])) (knowledgeOf 1 CellDiscovered [(0, 0, 0, know)]) AllKnown
-      refusal assets scene = either Just (const Nothing) (planSceneWith assets scene)
-      sideKeyOf side = sideKey (either (error . show) id (mkShapeId side))
-  forM_ allViewFacings $ \facing → do
-    it ("refuses each of the 16 side identities as discovered or known solid at " <> show facing <> ", naming the key, with no plan") $ \assets →
-      forM_ [0 .. 15] $ \side → forM_ [CellDiscovered, CellSolidKnown] $ \know →
-        refusal assets (sideScene facing know side) `shouldBe` Just (CellUnsupportedShapeKey (sideKeyOf side))
-    it ("still covers an undiscovered side cell with generic full fog at " <> show facing <> ", whose truth is never read") $ \assets → do
-      let plan = planScene assets (sideScene facing CellUndiscovered 6)
-      map summary (cellPlanQuads plan) `shouldBe` [(PartFog, Nothing, ColourBlank, MapKey Ordinary (maskNo 15))]
-  it "refuses nothing for a side cell that is not drawn: one past the viewport edge leaves a visible block's plan as it was" $ \assets → do
-    let plan cell =
-          sceneFrom FaceSouth 0 0 0 (source (SourceSpec ["stone"] [] [PatchSpec 0 0 0 1 (SpecCorner "stone" 15), PatchSpec 3 (-2) 0 1 cell]))
-            (knowledgeOf 1 CellDiscovered [(0, 0, 0, CellDiscovered), (3, -2, 0, CellDiscovered)]) AllKnown
-        quads cell = map summary . cellPlanQuads <$> planSceneWith assets (plan cell)
-    quads (SpecSolid "stone" 1) `shouldBe` quads (SpecCorner "stone" 1)
-    quads (SpecSolid "stone" 1) `shouldSatisfy` either (const False) ((== 1) . length)
-  it "halts at an exhausted level or instance limit before a side cell's map is asked for, keeping the quads already admitted" $ \assets → do
-    let scene cell =
-          sceneFrom FaceSouth 0 0 0 (source (SourceSpec ["stone"] [] [PatchSpec 1 0 0 1 (SpecCorner "stone" 15), PatchSpec 0 0 0 1 cell]))
-            (knowledgeOf 1 CellDiscovered [(1, 0, 0, CellDiscovered), (0, 0, 0, CellDiscovered)]) AllKnown
-        limited f s = s {sceneConfig = (sceneConfig s) {ccLimits = f (ccLimits (sceneConfig s))}}
-        outcome limit cell = fmap (\plan → (cellPlanProgress plan, map summary (cellPlanQuads plan))) (planSceneWith assets (limited limit (scene cell)))
-    forM_ [("levels", \l → l {clLevels = 1}, HaltLevels), ("instances", \l → l {clInstances = 1}, HaltInstances)] $ \(_, limit, halt) → do
-      outcome limit (SpecSolid "stone" 1) `shouldBe` outcome limit (SpecCorner "stone" 1)
-      outcome limit (SpecSolid "stone" 1) `shouldSatisfy` either (const False) (\(progress, quads) → progress == Halted halt && length quads == 1)
-  it "refuses the whole request when one side cell shares it with corner cells, and leaves an all-corner request as it was" $ \assets → do
-    let mixed =
-          sceneFrom FaceSouth 0 0 0 (source (SourceSpec ["stone"] [] [PatchSpec 0 0 0 1 (SpecCorner "stone" 3), PatchSpec 1 0 0 1 (SpecSolid "stone" 9)]))
-            (knowledgeOf 1 CellDiscovered [(0, 0, 0, CellDiscovered), (1, 0, 0, CellDiscovered)]) AllKnown
-        corners = sceneOf FaceSouth 0 [OCell 0 0 0 3 KnownAll]
-    refusal assets mixed `shouldBe` Just (CellUnsupportedShapeKey (sideKeyOf 9))
-    map summary (cellPlanQuads (planScene assets corners)) `shouldBe` [(PartOrdinary, Just (tileAt 0 0 0), ColourMaterial stoneId, MapKey Ordinary (expectedViewShape FaceSouth (maskNo 3)))]
 
 -- ---------------------------------------------------------------------------
 -- Scenes

@@ -17,15 +17,15 @@ oneLayer fields = "{ materials = { 'soil', 'stone' }, layers = { " <> fields <> 
 -- | Each rejection of the validator, as the definition a script hands: the label, and the definition.
 semanticCases ∷ [(Text, Text)]
 semanticCases =
-  [ ("overlapping layers", oneLayer "{ z_min = 0, z_max = 5, material = 'soil', shape = 0 }, { z_min = 3, z_max = 8, material = 'stone', shape = 0 }")
-  , ("unordered layers", oneLayer "{ z_min = 5, z_max = 8, material = 'soil', shape = 0 }, { z_min = 0, z_max = 3, material = 'stone', shape = 0 }")
-  , ("unknown material", oneLayer "{ z_min = 0, z_max = 3, material = 'basalt', shape = 0 }")
-  , ("empty interval", oneLayer "{ z_min = 3, z_max = 3, material = 'soil', shape = 0 }")
-  , ("inverted interval", oneLayer "{ z_min = 5, z_max = 3, material = 'soil', shape = 0 }")
+  [ ("overlapping layers", oneLayer "{ z_min = 0, z_max = 5, material = 'soil', corner_mask = 15 }, { z_min = 3, z_max = 8, material = 'stone', corner_mask = 15 }")
+  , ("unordered layers", oneLayer "{ z_min = 5, z_max = 8, material = 'soil', corner_mask = 15 }, { z_min = 0, z_max = 3, material = 'stone', corner_mask = 15 }")
+  , ("unknown material", oneLayer "{ z_min = 0, z_max = 3, material = 'basalt', corner_mask = 15 }")
+  , ("empty interval", oneLayer "{ z_min = 3, z_max = 3, material = 'soil', corner_mask = 15 }")
+  , ("inverted interval", oneLayer "{ z_min = 5, z_max = 3, material = 'soil', corner_mask = 15 }")
   , ("duplicate materials", "{ materials = { 'soil', 'soil' }, layers = {} }")
   , ("control character in a material", "{ materials = { 'so\\1il' }, layers = {} }")
-  , ("overlapping patches", "{ materials = { 'soil' }, layers = {}, patches = { { x = 0, y = 0, z_min = 0, z_max = 5, value = { material = 'soil', shape = 0 } }, { x = 0, y = 0, z_min = 4, z_max = 6, value = { air = true } } } }")
-  , ("patch with an unknown material", "{ materials = { 'soil' }, layers = {}, patches = { { x = 0, y = 0, z_min = 0, z_max = 5, value = { material = 'basalt', shape = 0 } } } }")
+  , ("overlapping patches", "{ materials = { 'soil' }, layers = {}, patches = { { x = 0, y = 0, z_min = 0, z_max = 5, value = { material = 'soil', corner_mask = 15 } }, { x = 0, y = 0, z_min = 4, z_max = 6, value = { air = true } } } }")
+  , ("patch with an unknown material", "{ materials = { 'soil' }, layers = {}, patches = { { x = 0, y = 0, z_min = 0, z_max = 5, value = { material = 'basalt', corner_mask = 15 } } } }")
   ]
 
 -- | The script that opens each semantically bad definition in turn and prints what its request settled as.

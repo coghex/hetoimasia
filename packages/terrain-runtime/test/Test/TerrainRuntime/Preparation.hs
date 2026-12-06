@@ -41,7 +41,7 @@ definitionOf ∷ Int → Int → SourceSpec
 definitionOf n bytes =
   SourceSpec
     { specMaterials = materials
-    , specLayers = [LayerSpec {layerMin = Just 0, layerMax = Just 2, layerMaterial = first, layerShape = 0} | first ← take 1 materials]
+    , specLayers = [CornerLayerSpec {layerMin = Just 0, layerMax = Just 2, layerMaterial = first, layerCorner = 15} | first ← take 1 materials]
     , specPatches = []
     }
   where

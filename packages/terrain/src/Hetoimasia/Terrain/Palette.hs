@@ -1,23 +1,23 @@
 -- | The arena-local material palette and the 17-bit packed cell value.
 --
--- A packed cell is 17 bits. Bit 16 is the family tag: clear for a side key and
--- set for a corner key. Bits 4 to 15 are a palette index and bits 0 to 3 the
--- value within the family: a side identity (@0 .. 15@) or a nonzero corner mask
--- (@1 .. 15@). Index 0 is air and is encoded canonically as the all-zero value;
--- indices @1 .. 4095@ map to stable authored 'MaterialId's. A valid historic
--- 16-bit word is a side key with a clear tag, so it zero-extends to itself.
--- Every key survives packing: a solid with side 0 is a different value from
--- air, and side 0, side 15 and corner 15 stay distinct. A value that would
--- truncate or alias is refused with a 'PaletteError': a full palette, a
--- material the palette does not hold, an index it has not assigned, bits above
--- the tag, an air index carrying any other bit, or a corner value of zero.
+-- A packed cell is 17 bits. Bit 16 is the family tag, set for every occupied
+-- cell: corner shapes are the only family, and a clear tag with a nonzero
+-- value is the retired side family, which no decoder accepts. Bits 4 to 15 are
+-- a palette index and bits 0 to 3 a nonzero corner mask (@1 .. 15@). Index 0 is
+-- air and is encoded canonically as the all-zero value; indices @1 .. 4095@
+-- map to stable authored 'MaterialId's. Every key survives packing: a solid
+-- with mask 15 is a different value from air. A value that would truncate or
+-- alias is refused with a 'PaletteError': a full palette, a material the
+-- palette does not hold, an index it has not assigned, bits above the tag, an
+-- air index carrying any other bit, a corner value of zero, or a word of the
+-- retired side family ('LegacySideWord': every clear-tag word from @0x0010@
+-- to @0xFFFF@, such as @0x001f@, the old peak, and @0x0010@, the old full
+-- block, at palette index 1). Nothing maps a side word to a corner mask.
 --
--- 'unpackCell' decodes a side value to 'Solid' and a corner value to
--- 'CornerSolid'; 'unpackKey' decodes either family to its material and key. A
--- @'CornerSolid' _ 0@ is air and has no packed form, so 'packCell' refuses it
--- with 'PackedCornerZero'. The legacy 16-bit word ('packedWord') exists only
--- for a side value; a corner value has no such word, and 'packedBits' is the
--- full 17-bit value.
+-- 'unpackCell' decodes a value to 'CornerSolid'; 'unpackKey' decodes it to its
+-- material and key. A @'CornerSolid' _ 0@ is air and has no packed form, so
+-- 'packCell' refuses it with 'PackedCornerZero'. 'packedBits' is the full
+-- 17-bit value.
 --
 -- This packing is internal to terrain storage. It is not a Lua numeric
 -- identifier, a save-file format or a promise of compatibility with another
@@ -32,12 +32,10 @@ module Hetoimasia.Terrain.Palette
     PackedCell
   , packedAir
   , packedBits
-  , packedWord
   , mkPackedCell
   , mkPackedBits
   , packedIndex
   , packedShape
-  , packedIsCorner
 
     -- * Palette
   , Palette
@@ -70,7 +68,7 @@ import qualified Data.Map.Strict as Map
 import Data.Word (Word16, Word32)
 import Hetoimasia.Terrain.Cell
 import Hetoimasia.Terrain.Internal.Packed (PackedCell (..))
-import Hetoimasia.Terrain.Internal.Shape (CornerMask (..), ShapeId (..), ShapeKey (..))
+import Hetoimasia.Terrain.Internal.Shape (CornerMask (..), ShapeKey (..))
 import Hetoimasia.Terrain.Source (Source, sourceMaterials)
 import Hetoimasia.Terrain.Shape
 
@@ -79,29 +77,17 @@ packedAir ∷ PackedCell
 packedAir = PackedCell 0
 
 -- | The full 17-bit value, for payload accounting and encoding: the tag at bit
--- 16 over the 16-bit legacy word.
+-- 16 over the palette index and the mask.
 packedBits ∷ PackedCell → Word32
 packedBits (PackedCell w) = w
-
--- | The historic 16-bit word, for a side value or air. A corner value has no
--- such word and yields 'Nothing', so no caller truncates one.
-packedWord ∷ PackedCell → Maybe Word16
-packedWord packed@(PackedCell w)
-  | packedIsCorner packed = Nothing
-  | otherwise = Just (fromIntegral w)
 
 -- | The palette index, @0 .. 4095@.
 packedIndex ∷ PackedCell → Word16
 packedIndex (PackedCell w) = fromIntegral ((w .&. 0xFFFF) `shiftR` 4)
 
--- | The value within the family, @0 .. 15@: a side identity, or a corner mask
--- when 'packedIsCorner'.
+-- | The corner mask, @0 .. 15@; zero for air.
 packedShape ∷ PackedCell → Word16
 packedShape (PackedCell w) = fromIntegral (w .&. 15)
-
--- | Whether the family tag marks a corner key.
-packedIsCorner ∷ PackedCell → Bool
-packedIsCorner (PackedCell w) = testBit w cornerBit
 
 cornerBit ∷ Int
 cornerBit = 16
@@ -120,25 +106,29 @@ data PaletteError
     UnknownTagBits !Word32
   | -- | A corner value of zero, which is air and has no packed form.
     PackedCornerZero
+  | -- | A word of the retired side family: a nonzero palette index with the
+    -- family tag clear. The field is the whole value.
+    LegacySideWord !Word32
   deriving stock (Eq, Show)
 
 -- | The most materials a palette holds: the non-air indices of 12 bits.
 maxPaletteEntries ∷ Int
 maxPaletteEntries = maxAuthoredMaterials
 
--- | Check a historic 16-bit word for structural validity: an air index must
--- carry shape zero. The value is a side key and zero-extends. Whether a non-air
--- index is assigned is the palette's concern.
+-- | Check a historic 16-bit word. Every 16-bit word has the family tag clear, so
+-- only air, the zero word, is a value; every other word is a side word of the
+-- retired family and is refused as 'mkPackedBits' refuses it.
 mkPackedCell ∷ Word16 → Either PaletteError PackedCell
 mkPackedCell = mkPackedBits . fromIntegral
 
 -- | Check a raw 17-bit value for structural validity: no bit above the tag, an
--- air index carrying no other bit, and no corner value of zero. Whether a
--- non-air index is assigned is the palette's concern.
+-- air index carrying no other bit, no side word and no corner value of zero.
+-- Whether a non-air index is assigned is the palette's concern.
 mkPackedBits ∷ Word32 → Either PaletteError PackedCell
 mkPackedBits w
   | w `shiftR` (cornerBit + 1) /= 0 = Left (UnknownTagBits w)
   | (w .&. 0xFFFF) `shiftR` 4 == 0 && w /= 0 = Left (NonCanonicalAir w)
+  | not (testBit w cornerBit) && w /= 0 = Left (LegacySideWord w)
   | testBit w cornerBit && w .&. 15 == 0 = Left PackedCornerZero
   | otherwise = Right (PackedCell w)
 
@@ -196,16 +186,14 @@ internSourceMaterials source palette0 = go palette0 (sourceMaterials source)
 -- | Pack a cell against a palette that already holds its material.
 packCell ∷ Palette → Cell → Either PaletteError PackedCell
 packCell _ Air = Right packedAir
-packCell palette (Solid material shape) = packKey palette material (sideKey shape)
 packCell palette (CornerSolid material mask) = packCorner palette material mask
 
 -- | Pack a cell, interning its material first.
 internCell ∷ Cell → Palette → Either PaletteError (PackedCell, Palette)
 internCell Air palette = Right (packedAir, palette)
-internCell (Solid material shape) palette = internKey material (sideKey shape) palette
 internCell (CornerSolid material mask) palette = internCorner material mask palette
 
--- | Pack a material and a shape key of either family against a palette that
+-- | Pack a material and a shape key against a palette that
 -- already holds the material.
 packKey ∷ Palette → MaterialId → ShapeKey → Either PaletteError PackedCell
 packKey palette material key = case paletteIndex palette material of
@@ -240,7 +228,6 @@ packIndexed palette index key = case paletteMaterial palette index of
   Just _ → Right (pack index key)
 
 pack ∷ Word16 → ShapeKey → PackedCell
-pack index (SideKey (ShapeId shape)) = PackedCell (indexBits index .|. fromIntegral shape)
 pack index (CornerKey mask) = PackedCell ((1 `shiftL` cornerBit) .|. indexBits index .|. fromIntegral (cornerMaskValue mask))
 
 indexBits ∷ Word16 → Word32
@@ -252,23 +239,19 @@ indexBits index = fromIntegral index `shiftL` 4
 unpackKey ∷ Palette → PackedCell → Either PaletteError (Maybe (MaterialId, ShapeKey))
 unpackKey palette packed@(PackedCell w)
   | packedIndex packed == 0 = if w == 0 then Right Nothing else Left (NonCanonicalAir w)
-  | packedIsCorner packed && packedShape packed == 0 = Left PackedCornerZero
+  | not (testBit w cornerBit) = Left (LegacySideWord w)
+  | packedShape packed == 0 = Left PackedCornerZero
   | otherwise = case paletteMaterial palette (packedIndex packed) of
       Nothing → Left (UnassignedIndex (packedIndex packed))
       Just material → Right (Just (material, key))
   where
-    value = fromIntegral (packedShape packed)
-    key
-      | packedIsCorner packed = CornerKey (CornerMask value)
-      | otherwise = SideKey (ShapeId value)
+    key = CornerKey (CornerMask (fromIntegral (packedShape packed)))
 
--- | Decode a packed value against a palette to its 'Cell': a side value to
--- 'Solid' and a corner value to 'CornerSolid'. An index the palette has not
--- assigned and a noncanonical encoding are refused.
+-- | Decode a packed value against a palette to its 'Cell'. An index the palette
+-- has not assigned and a noncanonical encoding are refused.
 unpackCell ∷ Palette → PackedCell → Either PaletteError Cell
 unpackCell palette packed = do
   decoded ← unpackKey palette packed
   case decoded of
     Nothing → Right Air
-    Just (material, SideKey shape) → Right (Solid material shape)
     Just (material, CornerKey mask) → Right (CornerSolid material mask)

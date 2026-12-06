@@ -25,7 +25,7 @@ import Hetoimasia.Terrain.Residency
   ( ArenaId (..), LimitsSpec (..), RegionInfo (..), Revision (..), limitEditCells, mkLimits, modelLimits, modelRegions )
 import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Runtime.Receipt
-import Hetoimasia.Terrain.Shape (cornerMaskValue, mkCornerMask, mkShapeId, shapeIdValue)
+import Hetoimasia.Terrain.Shape (cornerMaskValue, mkCornerMask)
 import Hetoimasia.Terrain.Source (CellSpec (..), LayerSpec (..), PatchSpec (..), SourceSpec (..))
 import Test.Hspec
 import Test.LuaEngine.Facade.Support
@@ -42,8 +42,8 @@ yardSpec =
   SourceSpec
     { specMaterials = ["soil", "stone"]
     , specLayers =
-        [ LayerSpec {layerMin = Nothing, layerMax = Just (-3), layerMaterial = "stone", layerShape = 0}
-        , LayerSpec {layerMin = Just (-3), layerMax = Just 1, layerMaterial = "soil", layerShape = 0}
+        [ CornerLayerSpec {layerMin = Nothing, layerMax = Just (-3), layerMaterial = "stone", layerCorner = 15}
+        , CornerLayerSpec {layerMin = Just (-3), layerMax = Just 1, layerMaterial = "soil", layerCorner = 15}
         ]
     , specPatches = []
     }
@@ -57,11 +57,12 @@ doorwaySpec = yardSpec {specPatches = [PatchSpec 16 0 (-1) 1 SpecAir]}
 replacementPrelude ∷ [Text]
 replacementPrelude =
   [ "local AIR = {air = true}"
-  , "local SOIL = {material = 'soil', shape = 0}"
+  , "local SOIL = {material = 'soil', corner_mask = 15}"
+  , "local SLOPE = {material = 'soil', corner_mask = 12}"
   , "local function entry(x, z, observed, final) return {x = x, y = 0, z = z, observed = observed, final = final} end"
   , "local function asking(op, revision, cells) return {operation = op, incarnation = V.inc.incarnation, revision = revision, cells = cells} end"
   , "local function rtext(v) return v.operation .. ' ' .. v.incarnation .. ' ' .. v.revision .. ' ' .. tostring(v.changed) end"
-  , "local function key(v) if v.air then return 'air' end if v.corner_mask then return v.material .. ':c' .. v.corner_mask end return v.material .. ':' .. v.shape end"
+  , "local function key(v) if v.air then return 'air' end if v.shape ~= nil then return 'shape' end return v.material .. ':' .. v.corner_mask end"
   , "local CREDIT, TOTAL = {}, 0"
   , "local function credit(v) if not CREDIT[v.operation] then CREDIT[v.operation] = true TOTAL = TOTAL + 10 end return rtext(v) end"
   -- the two cells of both regions the pairs touch, as a regional read has them: terrain and knowledge, by their dense index
@@ -159,11 +160,11 @@ entered ∷ Rig → World → Text → IO ()
 entered rig world name = stepUntil world (elem ("entered " <> name) <$> readTVar (rgTrace rig))
 
 soil ∷ Cell
-soil = Solid (either (error . show) id (mkMaterialId "soil")) (either (error . show) id (mkShapeId 0))
+soil = CornerSolid (either (error . show) id (mkMaterialId "soil")) (either (error . show) id (mkCornerMask 15))
 
--- | The soil corner solid of mask 15: every corner high, and still not the side solid.
-fullCorners ∷ Cell
-fullCorners = CornerSolid (either (error . show) id (mkMaterialId "soil")) (either (error . show) id (mkCornerMask 15))
+-- | The soil corner solid of mask 12: the slope that rises to the south.
+slope ∷ Cell
+slope = CornerSolid (either (error . show) id (mkMaterialId "soil")) (either (error . show) id (mkCornerMask 12))
 
 -- | An entry of a native request: where, what was observed and what is asked.
 type Edit = (Integer, Integer, Cell, Cell)
@@ -193,8 +194,7 @@ nativeCell service lease x z = do
   answer ← await service asked >>= either (fail . show) pure
   pure $ case cellValue answer of
     Air → "air"
-    Solid material shape → Text.pack (materialIdString material) <> ":" <> number (toInteger (shapeIdValue shape))
-    CornerSolid material corners → Text.pack (materialIdString material) <> ":c" <> number (toInteger (cornerMaskValue corners))
+    CornerSolid material corners → Text.pack (materialIdString material) <> ":" <> number (toInteger (cornerMaskValue corners))
 
 nativeRemove ∷ Service → ArenaLease → Integer → Integer → IO ()
 nativeRemove service lease x z = do
@@ -324,17 +324,17 @@ staleSteps =
   [ replacing "stale destination" "asking(1, 0, {entry(15, 0, SOIL, AIR), entry(16, 1, SOIL, AIR)})"
   , replacing "stale revision" "asking(1, 7, {entry(15, 0, SOIL, AIR)})"
   , replacing "stale incarnation" "{operation = 1, incarnation = V.inc.incarnation + 1, revision = 0, cells = {entry(15, 0, SOIL, AIR)}}"
-  , replacing "corner 15 is not side 0" "asking(1, 0, {entry(15, 0, {material = 'soil', corner_mask = 15}, AIR)})"
+  , replacing "another mask" "asking(1, 0, {entry(15, 0, SLOPE, AIR)})"
   , Step "stale pick" "return api.terrain.replace(A, {operation = 1, cells = {entry(15, 0, SOIL, AIR)}}, TEST_PICK(2))" "return credit(v)"
   , cellStep "source kept" 15 0
   , cellStep "yard kept" 16 1
-  , Step "picked" "return api.terrain.replace(A, {operation = math.maxinteger, cells = {entry(15, 0, SOIL, {material = 'soil', corner_mask = 15})}}, TEST_PICK(1))" "return credit(v)"
-  , cellStep "corner" 15 0
-  , replacing "back to side" "asking(2, 1, {entry(15, 0, {material = 'soil', corner_mask = 15}, SOIL)})"
-  , cellStep "side" 15 0
+  , Step "picked" "return api.terrain.replace(A, {operation = math.maxinteger, cells = {entry(15, 0, SOIL, SLOPE)}}, TEST_PICK(1))" "return credit(v)"
+  , cellStep "slope" 15 0
+  , replacing "back to soil" "asking(2, 1, {entry(15, 0, SLOPE, SOIL)})"
+  , cellStep "soil" 15 0
   , replacing "conflict" "asking(2, 2, {entry(15, 0, SOIL, AIR)})"
   , -- the retry with the pick is the identical request, whatever has been edited since
-    Step "picked again" "return api.terrain.replace(A, {operation = math.maxinteger, cells = {entry(15, 0, SOIL, {material = 'soil', corner_mask = 15})}}, TEST_PICK(1))" "return credit(v)"
+    Step "picked again" "return api.terrain.replace(A, {operation = math.maxinteger, cells = {entry(15, 0, SOIL, SLOPE)}}, TEST_PICK(1))" "return credit(v)"
   , now "credited" "TOTAL"
   ]
 
@@ -353,11 +353,17 @@ refusals =
   , Case "one cell twice" "api.terrain.replace(A, R({cells = {E, E}}))" (Refused ["names one cell twice"])
   , Case "an unknown field" "api.terrain.replace(A, R({tint = 1}))" (Refused ["tint"])
   , Case "no final" "api.terrain.replace(A, R({cells = {{x = 0, y = 0, z = 0, observed = SOIL}}}))" (Refused ["final"])
-  , Case "both discriminators" "api.terrain.replace(A, R({cells = {entry(0, 0, {material = 'soil', shape = 0, corner_mask = 15}, AIR)}}))" (Refused ["both a shape and a corner_mask"])
-  , Case "air with a material" "api.terrain.replace(A, R({cells = {entry(0, 0, SOIL, {air = true, material = 'soil'})}}))" (Refused ["that is air carries no material"])
-  , Case "an undeclared material" "api.terrain.replace(A, R({cells = {entry(0, 0, SOIL, {material = 'ghost', shape = 0})}}))" (Refused ["material the arena does not hold"])
+  , Case "an observed shape" "api.terrain.replace(A, R({cells = {entry(0, 0, {material = 'soil', shape = 0}, AIR)}}))" (Refused ["shape"])
+  , Case "an observed shape beside a corner_mask" "api.terrain.replace(A, R({cells = {entry(0, 0, {material = 'soil', shape = 0, corner_mask = 15}, AIR)}}))" (Refused ["shape"])
+  , Case "a final shape" "api.terrain.replace(A, R({cells = {entry(0, 0, SOIL, {material = 'soil', shape = 0})}}))" (Refused ["shape"])
+  , Case "a final shape beside a corner_mask" "api.terrain.replace(A, R({cells = {entry(0, 0, SOIL, {material = 'soil', shape = 3, corner_mask = 12})}}))" (Refused ["shape"])
+  , Case "a shape in each cell of a pair" "api.terrain.replace(A, R({cells = {entry(0, 0, {material = 'soil', shape = 0}, SOIL), entry(1, 0, SOIL, {material = 'soil', shape = 0})}}))" (Refused ["shape"])
+  , Case "a shape in the second cell of a pair" "api.terrain.replace(A, R({cells = {entry(0, 0, SOIL, AIR), entry(1, 0, {material = 'soil', shape = 0}, AIR)}}))" (Refused ["shape"])
+  , Case "a final without a corner_mask" "api.terrain.replace(A, R({cells = {entry(0, 0, SOIL, {material = 'soil'})}}))" (Refused ["corner_mask"])
+  , Case "air with a material" "api.terrain.replace(A, R({cells = {entry(0, 0, SOIL, {air = true, material = 'soil'})}}))" (Refused ["that is air carries no material or corner_mask"])
+  , Case "an undeclared material" "api.terrain.replace(A, R({cells = {entry(0, 0, SOIL, {material = 'ghost', corner_mask = 15})}}))" (Refused ["material the arena does not hold"])
   , Case "a corner solid of mask 0" "api.terrain.replace(A, R({cells = {entry(0, 0, SOIL, {material = 'soil', corner_mask = 0})}}))" (Refused ["a solid with no corner"])
-  , Case "a material with a control character" "api.terrain.replace(A, R({cells = {entry(0, 0, SOIL, {material = 'a\\1b', shape = 0})}}))" (Refused ["not a terrain material identifier"])
+  , Case "a material with a control character" "api.terrain.replace(A, R({cells = {entry(0, 0, SOIL, {material = 'a\\1b', corner_mask = 15})}}))" (Refused ["not a terrain material identifier"])
   , Case "a cell outside the range" "api.terrain.replace(A, R({cells = {entry(1 << 62, 0, SOIL, AIR)}}))" (Refused ["outside the supported range"])
   , Case "a forged pick" "api.terrain.replace(A, {operation = 1, cells = {E}}, TEST_PICK(99))" (Refused ["a terrain_pick handle that has ended"])
   , Case "another instance's pick" "api.terrain.replace(A, {operation = 1, cells = {E}}, TEST_PICK(2))" (Refused ["belongs to another instance"])
@@ -520,12 +526,12 @@ spec = describe "Terrain replacement" $ do
         -- the script's ledger holds its two source edits and the replayed pair, each once; the pair whose reply it lost it never recorded
         printed `shouldContain` ["credited\t30", "ack native\tacknowledged", "ack again\tnot_retained", "ack never held\tnot_retained"]
         printed `shouldSatisfy` any ("west\tsuccess\tair/" `Text.isPrefixOf`)
-        printed `shouldSatisfy` any ("east\tsuccess\tsoil:0/" `Text.isPrefixOf`)
+        printed `shouldSatisfy` any ("east\tsuccess\tsoil:15/" `Text.isPrefixOf`)
         slots service lease `shouldReturn` Just (2, 0)
-        printed `shouldContain` ["source\tsuccess\tair 6", "yard\tsuccess\tsoil:0 6", "narrowed\tsuccess\tsoil:c14 6"]
+        printed `shouldContain` ["source\tsuccess\tair 6", "yard\tsuccess\tsoil:15 6", "narrowed\tsuccess\tsoil:14 6"]
         nativeCell service lease 15 0 `shouldReturn` "air"
-        nativeCell service lease 16 1 `shouldReturn` "soil:0"
-        nativeCell service lease 13 0 `shouldReturn` "soil:c14"
+        nativeCell service lease 16 1 `shouldReturn` "soil:15"
+        nativeCell service lease 13 0 `shouldReturn` "soil:14"
 
   it "commits the exchange into a sole doorway as the native client reads it, and recovers its lost reply natively after a later edit, crediting it once" $
     withRig $ \rig → do
@@ -559,25 +565,25 @@ spec = describe "Terrain replacement" $ do
         forM_ [("before", seen), ("after", sealed)] $ \(at, observed) →
           forM_ observed $ \(what, found) → printed `shouldContain` [at <> " " <> what <> "\tsuccess\t" <> found]
         nativeCell service lease 15 0 `shouldReturn` "air"
-        nativeCell service lease 16 0 `shouldReturn` "soil:0"
+        nativeCell service lease 16 0 `shouldReturn` "soil:15"
         slots service lease `shouldReturn` Just (2, 0)
 
-  it "settles stale_view for a stale cell, revision, incarnation or pick with neither cell changed, keeps air, side 0 and corner 15 apart, and keeps identities exact" $
+  it "settles stale_view for a stale cell, revision, incarnation or pick with neither cell changed, keeps air and every mask apart, and keeps identities exact" $
     withRig $ \rig → do
       let service = rgService rig
       _ ← issuePick (rgPicks rig) "inst-1" (Precondition (ArenaId 0) (Revision 0))
       _ ← issuePick (rgPicks rig) "inst-1" (Precondition (ArenaId 0) (Revision 5))
       withShared rig yardSpec staleSteps [] $ \lease world → do
         printed ← finished world
-        forM_ ["stale destination", "stale revision", "stale incarnation", "corner 15 is not side 0", "stale pick"] $ \label →
+        forM_ ["stale destination", "stale revision", "stale incarnation", "another mask", "stale pick"] $ \label →
           printed `shouldContain` [label <> "\tfailure\tstale_view"]
-        printed `shouldContain` ["source kept\tsuccess\tsoil:0 0", "yard kept\tsuccess\tair 0"]
-        printed `shouldContain` ["picked\tsuccess\t9223372036854775807 0 1 true", "corner\tsuccess\tsoil:c15 1"]
-        printed `shouldContain` ["back to side\tsuccess\t2 0 2 true", "side\tsuccess\tsoil:0 2"]
+        printed `shouldContain` ["source kept\tsuccess\tsoil:15 0", "yard kept\tsuccess\tair 0"]
+        printed `shouldContain` ["picked\tsuccess\t9223372036854775807 0 1 true", "slope\tsuccess\tsoil:12 1"]
+        printed `shouldContain` ["back to soil\tsuccess\t2 0 2 true", "soil\tsuccess\tsoil:15 2"]
         printed `shouldContain` ["conflict\tfailure\tidentity_conflict"]
         printed `shouldContain` ["picked again\tsuccess\t9223372036854775807 0 1 true", "credited\t20"]
         -- the native client names the pick's observation to be the identical request
-        nativeReplace service lease 9223372036854775807 (requestAt 0 [(15, 0, soil, fullCorners)])
+        nativeReplace service lease 9223372036854775807 (requestAt 0 [(15, 0, soil, slope)])
           `shouldReturn` Right (9223372036854775807, ArenaId 0, Revision 1, True)
         nativeAcknowledge service lease 9223372036854775807 `shouldReturn` Acknowledged
 
@@ -640,7 +646,7 @@ spec = describe "Terrain replacement" $ do
         printed `shouldContain` ["ack in flight\tnot_settled"]
         printed `shouldContain` ["identical in flight\tfailure\treceipt_capacity"]
         printed `shouldContain` ["cancel\tcancelled", "take\tcancelled"]
-        printed `shouldContain` ["source after\tsuccess\tsoil:0 0", "yard after\tsuccess\tair 0", "ack after\tnot_retained", "asked again\tsuccess\t7 0 1 true"]
+        printed `shouldContain` ["source after\tsuccess\tsoil:15 0", "yard after\tsuccess\tair 0", "ack after\tnot_retained", "asked again\tsuccess\t7 0 1 true"]
 
   it "settles storage_io for a replacement whose write fails, changes neither cell and keeps no receipt, and commits it after the retry" $ do
     faults ← newFaults
@@ -652,7 +658,7 @@ spec = describe "Terrain replacement" $ do
           addRule faults 1 isWrite (FailWith 5)
           signalRig rig "io"
           printed ← finished world
-          printed `shouldContain` ["io\tfailure\tstorage_io", "unchanged\tsuccess\tsoil:0 0", "retry\tsuccess\tready", "again\tsuccess\t2 0 1 true", "credited\t10"]
+          printed `shouldContain` ["io\tfailure\tstorage_io", "unchanged\tsuccess\tsoil:15 0", "retry\tsuccess\tready", "again\tsuccess\t2 0 1 true", "credited\t10"]
 
   it "commits a replacement that reaches the revision ceiling, answers an unchanged one and a replay there, and settles one that would pass it as the host's defect with nothing committed" $ do
     (_, ExceptionWithContext _ raised) ←
@@ -668,7 +674,7 @@ spec = describe "Terrain replacement" $ do
             printed `shouldContain` ["answer 1\tsuccess\t1 0 40 true", "answer 2\tsuccess\t2 0 40 false", "answer 3\tsuccess\t1 0 40 true"]
             void (awaitEnded control fvm)
             -- the host's own lease keeps the arena: the replacement that would have passed the ceiling changed nothing
-            nativeCell service lease 14 0 `shouldReturn` "soil:0"
+            nativeCell service lease 14 0 `shouldReturn` "soil:15"
             (fmap viewRevision <$> inspectArena service lease) `shouldReturn` Just (Revision 40)
     show (raised ∷ SomeException) `shouldSatisfy` Text.isInfixOf "ProviderDefect" . Text.pack
 
@@ -737,10 +743,10 @@ spec = describe "Terrain replacement" $ do
               ( "local n = 0 while api.terrain.cell(A, {x = 0, y = 0, z = 0}) do n = n + 1 end "
                   <> busy "valid" "asking(1, 0, {entry(15, 0, SOIL, AIR)})"
                   <> asked "oversized" ("asking(2, 0, " <> two <> ")")
-                  <> asked "unheld material" "asking(3, 0, {entry(15, 0, SOIL, {material = 'ghost', shape = 0})})"
+                  <> asked "unheld material" "asking(3, 0, {entry(15, 0, SOIL, {material = 'ghost', corner_mask = 15})})"
                   <> asked "no corner" "asking(4, 0, {entry(15, 0, SOIL, {material = 'soil', corner_mask = 0})})"
                   <> busy "held" ("asking(5, 0, " <> two <> ")")
-                  <> busy "held unheld material" "asking(5, 0, {entry(15, 0, SOIL, {material = 'ghost', shape = 0})})"
+                  <> busy "held unheld material" "asking(5, 0, {entry(15, 0, SOIL, {material = 'ghost', corner_mask = 15})})"
                   <> "return nil"
               )
               "return ''"
@@ -805,8 +811,8 @@ spec = describe "Terrain replacement" $ do
         filter (`elem` resident) [RegionCoord 0 0 0, RegionCoord 1 0 0] `shouldBe` []
         signalRig rig "evicted"
         printed ← finished world
-        forM_ ["moved\tsuccess\t1 0 1 true", "source reloaded\tsuccess\tair 1", "yard reloaded\tsuccess\tsoil:0 1", "replayed\tsuccess\t1 0 1 true"] $ \line →
+        forM_ ["moved\tsuccess\t1 0 1 true", "source reloaded\tsuccess\tair 1", "yard reloaded\tsuccess\tsoil:15 1", "replayed\tsuccess\t1 0 1 true"] $ \line →
           printed `shouldContain` [line]
         cells ← forM [(1, 0), (16, 1)] $ \(x, z) → nativeCell service lease x z
-        cells `shouldBe` ["air", "soil:0"]
+        cells `shouldBe` ["air", "soil:15"]
         nativeReplace service lease 1 (requestAt 0 [(16, 1, Air, soil), (1, 0, soil, Air)]) `shouldReturn` Right (1, ArenaId 0, Revision 1, True)

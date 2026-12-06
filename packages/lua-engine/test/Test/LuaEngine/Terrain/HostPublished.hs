@@ -46,8 +46,8 @@ soilOverStoneSpec =
   SourceSpec
     { specMaterials = ["soil", "stone"]
     , specLayers =
-        [ LayerSpec {layerMin = Nothing, layerMax = Just (-3), layerMaterial = "stone", layerShape = 0}
-        , LayerSpec {layerMin = Just (-3), layerMax = Just 1, layerMaterial = "soil", layerShape = 0}
+        [ CornerLayerSpec {layerMin = Nothing, layerMax = Just (-3), layerMaterial = "stone", layerCorner = 15}
+        , CornerLayerSpec {layerMin = Just (-3), layerMax = Just 1, layerMaterial = "soil", layerCorner = 15}
         ]
     , specPatches = []
     }
@@ -90,7 +90,6 @@ nativeDigests service lease = do
     revisionText (Revision w) = Text.pack (show w)
     materialOf = \case
       Air → "air"
-      Solid material _ → Text.pack (materialIdString material)
       CornerSolid material _ → Text.pack (materialIdString material)
     runText (Run zs cell) = Text.pack (show (toInteger (zRangeLo zs))) <> ":" <> Text.pack (show (toInteger (zRangeHi zs))) <> ":" <> materialOf cell
 

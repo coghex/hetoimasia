@@ -13,7 +13,7 @@ import Data.Functor ((<&>))
 import Data.Maybe (fromMaybe)
 import qualified Data.Text as Text
 import Hetoimasia.Terrain.Cell (Cell (..), MaterialId, maxMaterialIdBytes, mkMaterialId)
-import Hetoimasia.Terrain.Shape (mkCornerMask, mkShapeId)
+import Hetoimasia.Terrain.Shape (mkCornerMask)
 import Hetoimasia.Terrain.Coordinate (TileCoord, decomposeTile)
 import Hetoimasia.Terrain.Discovery (Capacity (..), DiscoveryLimits, DiscoverySpec (..), minimumRetainedBytes, mkDiscoveryLimits)
 import Hetoimasia.Terrain.Residency (ArenaId (..), LimitsSpec (..), Revision (..), modelRegions, regionCoord)
@@ -48,7 +48,7 @@ materialOf = either (error . show) id . mkMaterialId
 
 -- | A solid of a material no arena of these tests holds, well formed all the same.
 unknownSolid ∷ Cell
-unknownSolid = Solid (either (error . show) id (mkMaterialId "granite")) (either (error . show) id (mkShapeId 0))
+unknownSolid = CornerSolid (either (error . show) id (mkMaterialId "granite")) (either (error . show) id (mkCornerMask 15))
 
 -- | The entry that removes the cell the caller observed.
 removing ∷ At → Cell → ReceiptEntry
@@ -499,9 +499,9 @@ spec = describe "An arena's edit receipts" $ do
       client ← okOf (registerClient svc)
       let longA = replicate maxMaterialIdBytes 'a'
           longB = replicate maxMaterialIdBytes 'b'
-          source = layered [(Just 0, Just 10, longA, 0), (Just 10, Just 20, longB, 0)] []
+          source = layered [(Just 0, Just 10, longA, 15), (Just 10, Just 20, longB, 15)] []
           -- the identifiers are built here, independently of the arena's own
-          solidOf name = Solid (either (error . show) id (mkMaterialId name)) (either (error . show) id (mkShapeId 0))
+          solidOf name = CornerSolid (either (error . show) id (mkMaterialId name)) (either (error . show) id (mkCornerMask 15))
       lease ← okOf (openArena svc client "long" source) >>= await svc >>= expectSuccess
       let retained = fst <$> atomically (inspectRetainedChargesSTM svc)
           asked = requestOf 0 [ReceiptEntry (tileOf (0, 0, 5)) (solidOf longA) Air, holding (0, 0, 15) (solidOf longB)]

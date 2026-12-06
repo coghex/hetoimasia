@@ -136,7 +136,7 @@ import Hetoimasia.Terrain.Internal.Cell (ZRange (..))
 import Hetoimasia.Terrain.Internal.Changes
 import Hetoimasia.Terrain.Internal.Column
 import Hetoimasia.Terrain.Internal.Overlay (Builder, PackError (..), appendRun, finishBuilder, finishBuilderAtCapacity, newBuilder)
-import Hetoimasia.Terrain.Internal.Shape (CornerMask, cornerMaskValue, shapeIdValue)
+import Hetoimasia.Terrain.Internal.Shape (CornerMask, cornerMaskValue)
 import Hetoimasia.Terrain.Internal.Source (Source, sourceMaterialList)
 import Hetoimasia.Terrain.Palette (Palette)
 
@@ -299,12 +299,11 @@ removeCell limits source (TileCoord x y z) changes = case occupiedKey of
 -- the caller supplied and the cell they observed.
 data NarrowError
   = -- | The expected cell and target are not a narrowing: the expected cell is
-    -- air, a side identity other than 0, or a corner solid with mask 0, or the
-    -- target equals the observed corners or sets one they do not. Decided
+    -- air or a corner solid with mask 0, or the target equals the observed corners or sets one they do not. Decided
     -- before the current cell is read.
     InvalidNarrowing
   | -- | The pair is well formed, but the current cell differs from the
-    -- expected one in material, family or value.
+    -- expected one in material or value.
     StaleObservation
   | -- | The result would hold more runs than the limit; the field is the
     -- limit.
@@ -312,9 +311,7 @@ data NarrowError
   deriving stock (Eq, Show)
 
 -- | The cell a valid narrowing leaves, and 'Nothing' for an invalid pair. An
--- observed cell is side 0 or a corner solid with a nonzero mask; side 0 counts
--- as corners 15 for this check alone, so side 0 and corner 15 stay different
--- observations. The target must be a strict subset of the observed corners, and
+-- observed cell is a corner solid with a nonzero mask. The target must be a strict subset of the observed corners, and
 -- the result keeps the observed material: 'Air' for target 0, otherwise a
 -- corner solid.
 narrowedCell ∷ Cell → CornerMask → Maybe Cell
@@ -326,7 +323,6 @@ narrowedCell expected target = do
   where
     wanted = cornerMaskValue target
     observed = case expected of
-      Solid _ side | shapeIdValue side == 0 → Just 15
       CornerSolid _ mask | cornerMaskValue mask /= 0 → Just (cornerMaskValue mask)
       _ → Nothing
 
@@ -386,7 +382,7 @@ data ReplaceError
     -- any current cell is read.
     InvalidReplacement
   | -- | The request is well formed, but some observed cell differs from the
-    -- current cell in material, family or value; an observed cell naming an
+    -- current cell in material or value; an observed cell naming an
     -- undeclared material is such a difference. Neither cell changes.
     StaleReplacement
   | -- | The result would hold more runs than the limit; the field is the
@@ -405,8 +401,8 @@ data ReplaceOutcome = ReplaceOutcome
 
 -- | Give one or two observed cells their final cells together, while every
 -- observation still holds. The final cell is air, or a solid of a material the
--- source declares with a side of either family: side 0 and corner 15 are
--- distinct, and the material and shape need not be the source's. The entries are
+-- source declares with a corner mask; the material and shape need not be the
+-- source's. The entries are
 -- a set: their order changes neither the outcome nor the result. An invalid
 -- request is refused first, then a stale observation, then a result over the
 -- limit; each leaves the previous value untouched, and a refusal never applies
@@ -465,13 +461,12 @@ resolveReplacements source entries = case (shaped, traverse own entries) of
 ownCell ∷ Source → Cell → Maybe Cell
 ownCell source cell = case cell of
   Air → Just Air
-  Solid material shape → (`Solid` shape) <$> declared material
   CornerSolid material mask → (`CornerSolid` mask) <$> declared material
   where
     declared material = find (== material) (sourceMaterialList source)
 
 -- | Whether an entry's observation is stale against the cell now at its tile: the cell differs in
--- material, family or value, or the observed cell names a material the source does not declare.
+-- material or value, or the observed cell names a material the source does not declare.
 observationStale ∷ Source → CellReplacement → Cell → Bool
 observationStale source e current = current /= replaceObserved e || isNothing (ownCell source (replaceObserved e))
 

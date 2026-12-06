@@ -108,8 +108,8 @@ ramps =
   Fixture
     ( groundScene "ramps" 8 (-3, 12) (-5, 6) 6 $
         caveRow 1 5 1 7
-          <> [PatchSpec 4 0 5 6 (SpecSolid "slab" 1)]
-          <> [PatchSpec 4 0 6 7 (SpecSolid "stone" 0)]
+          <> [PatchSpec 4 0 5 6 (SpecCorner "slab" 12)]
+          <> [PatchSpec 4 0 6 7 (SpecCorner "stone" 15)]
           <> [PatchSpec 2 (-3) 5 6 SpecAir, PatchSpec 2 (-2) 5 6 SpecAir]
     )
     [(1, 1, 7), (1, 1, 6), (1, 1, 5)]
@@ -132,7 +132,7 @@ twoOpenings =
 -- | A covered stack of N ramps: stacked non-flat cells never connect between levels, so each level is
 -- its own component.
 rampStack ∷ Fixture
-rampStack = Fixture (groundScene "ramp stack" 8 (-2, 6) (-2, 6) 9 [PatchSpec 2 2 0 8 (SpecSolid "slab" 1)]) []
+rampStack = Fixture (groundScene "ramp stack" 8 (-2, 6) (-2, 6) 9 [PatchSpec 2 2 0 8 (SpecCorner "slab" 12)]) []
 
 -- | Apply a fixture's removals and drain its obligations.
 settle ∷ Fixture → Rig

@@ -31,14 +31,14 @@ import Test.Terrain.ConnectivityFixtures
 import Test.Terrain.Model
 
 cover ∷ Integer → Integer → Int → [LayerSpec]
-cover lo hi shape = [stoneLayer Nothing (Just lo), slabLayer lo hi shape, stoneLayer (Just hi) Nothing]
+cover lo hi mask = [stoneLayer Nothing (Just lo), slabLayer lo hi mask, stoneLayer (Just hi) Nothing]
 
 world ∷ [LayerSpec] → [PatchSpec] → SourceSpec
 world layers patches = SourceSpec {specMaterials = ["stone", "slab"], specLayers = layers, specPatches = patches}
 
 airPatch, blockPatch ∷ Integer → Integer → Integer → Integer → PatchSpec
 airPatch x y lo hi = PatchSpec x y lo hi SpecAir
-blockPatch x y lo hi = PatchSpec x y lo hi (SpecSolid "stone" 0)
+blockPatch x y lo hi = PatchSpec x y lo hi (SpecCorner "stone" 15)
 
 defaultSpec ∷ LimitsSpec
 defaultSpec =
@@ -57,13 +57,13 @@ limitsOf = either (error . ("limits refused: " <>) . show) id . mkConnectivityLi
 -- | A fixture with patches that split, join and repeat, small enough for many
 -- compilations.
 fixture ∷ SourceSpec
-fixture = world (cover 0 100 1) [airPatch 3 4 10 60, blockPatch 9 9 20 30, airPatch 12 4 30 40, airPatch (-5) 20 0 100]
+fixture = world (cover 0 100 12) [airPatch 3 4 10 60, blockPatch 9 9 20 30, airPatch 12 4 30 40, airPatch (-5) 20 0 100]
 
 -- | The recipe of the growth table: @n@ shafts and @n@ splits through a ramp
 -- layer of @levels@ levels.
 scaled ∷ Int → Integer → SourceSpec
 scaled n levels =
-  world (cover 0 levels 1) (concat [[airPatch (4 * i) (3 * i) 0 levels, blockPatch (4 * i + 2) (3 * i + 1) (levels `div` 4) (levels `div` 4 + 7)] | i ← map toInteger [1 .. n]])
+  world (cover 0 levels 12) (concat [[airPatch (4 * i) (3 * i) 0 levels, blockPatch (4 * i + 2) (3 * i + 1) (levels `div` 4) (levels `div` 4 + 7)] | i ← map toInteger [1 .. n]])
 
 bytesAllocated ∷ IO a → IO Word64
 bytesAllocated action = do
@@ -221,6 +221,17 @@ spec = describe "Source connectivity bounds" $ do
         Left (Complexity (Refusal resource _ _)) → resource `shouldBe` StructuralNodes
         other → expectationFailure ("unexpected " <> show (fmap snd other))
 
+  describe "the connection table" $ do
+    it "is forced first, one step for each of the 16 kinds and one for each of its 768 entries" $ do
+      -- 16 kind checks and 3 axes x 16 x 16 entries come before any source work: a budget of exactly that many steps is
+      -- exhausted by the first step of the source, and one fewer by the last entry of the table.
+      -- the result bytes are capped at the header's, so the first cut of the source is refused on them, and only once the table is paid for
+      let refusedWith steps = case prepareConnectivity (limitsOf defaultSpec {specWorkSteps = steps, specResultBytes = toInteger headerResultBytes}) (mustSource (world [] [])) of
+            Left (Complexity (Refusal resource _ _)) → resource
+            other → error ("unexpected " <> show (fmap snd other))
+      refusedWith (16 + 768 - 1) `shouldBe` WorkSteps
+      refusedWith (16 + 768) `shouldBe` ResultBytes
+
   describe "work stays inside the step that pays for it" $ do
     it "allocates a bounded amount in any one-step resume, whatever the size" $ do
       small ← worstStepAllocation (scaled 2 (2 ^ (60 ∷ Int)))
@@ -248,7 +259,7 @@ spec = describe "Source connectivity bounds" $ do
 
   describe "valid but excessive complexity" $ do
     let scattered :: Int -> SourceSpec
-        scattered n = world (cover 0 10 1) [airPatch (7 * i) (11 * i) 0 10 | i ← map toInteger [1 .. n]]
+        scattered n = world (cover 0 10 12) [airPatch (7 * i) (11 * i) 0 10 | i ← map toInteger [1 .. n]]
     it "refuses a source whose connectivity needs more than 65,536 nodes, with the typed resource" $ do
       case prepareConnectivity defaultConnectivityLimits (mustSource (scattered 120)) of
         Left (Complexity (Refusal resource figure limit)) → (resource, figure, limit) `shouldBe` (StructuralNodes, 65537, 65536)
@@ -321,7 +332,7 @@ spec = describe "Source connectivity bounds" $ do
       -- More authored complexity costs more.
       many `shouldSatisfy` (> few)
     it "allocates for a covered layer at the cost of its boxes, not its levels" $ do
-      let build levels = case prepareConnectivity defaultConnectivityLimits (mustSource (world (cover 0 levels 1) [])) of
+      let build levels = case prepareConnectivity defaultConnectivityLimits (mustSource (world (cover 0 levels 12) [])) of
             Right (c, _) → forceResult c
             Left e → error (show e)
       _ ← build 1000

@@ -373,7 +373,7 @@ racesSpec = describe "Terrain races" $ do
           mib = 1024 * 1024 ∷ Integer
       -- the host creates the arena (the creator's authority is what grows and retries it); the Lua client attaches
       Right client ← registerClient service
-      Right opening ← openArena service client (arenaName rig "modules-test" "shared") (SourceSpec ["soil"] [LayerSpec Nothing (Just 10) "soil" 0] [])
+      Right opening ← openArena service client (arenaName rig "modules-test" "shared") (SourceSpec ["soil"] [CornerLayerSpec Nothing (Just 10) "soil" 15] [])
       Right lease ← await service opening
       withWorld fixedM1Profile (Layout [("lua/main.lua", scriptSource sharedEditor)]) $ \world _ runtime →
         withFvm world runtime (presentationOver rig) $ \fvm → do

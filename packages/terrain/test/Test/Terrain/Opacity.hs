@@ -17,17 +17,21 @@
 -- boundary holding:
 --
 -- * the constructor of a checked value (an axis coordinate, a local offset, a
---   shape identity, a corner mask, a shape key, a rotation count, a convex
+--   corner mask, a shape key, a rotation count, a convex
 --   piece, a ray, a solid, an opening region, a cell's
 --   openings, a component, a portal, a placed portal, a component reference, a
 --   portal connection, validated limits, the residency model or a coverage)
 --   cannot be named, so a
---   client cannot build an out-of-range coordinate, an unsupported identity, an
---   unnormalized turn, a ray with no direction or a forged solid: @GHC-10237@
+--   client cannot build an out-of-range coordinate, an unsupported mask, an
+--   unnormalized turn, a ray with no direction or a forged opening: @GHC-10237@
 --   for an import, and @GHC-01928@ (an illegal term-level use of the type
 --   constructor) for a use of the constructor in an expression, and @GHC-88464@
---   for a shape key's own constructors, which share no name with the type;
--- * an exported accessor of a checked value (a solid, a convex piece or a ray) is a function,
+--   for a shape key's own constructor, which shares no name with the type;
+-- * the retired side family is gone from the interface: every name it had (the
+--   side shape identity and its operations, the side solid and its point and
+--   ray queries, the numeric layer constructor and its accessor) is refused
+--   as not exported, and a numeric layer constructor use as not in scope;
+-- * an exported accessor of a checked value (a convex piece or a ray) is a function,
 --   never a field label, and the fields of validated limits and of the model are
 --   not exported at all, so record-update syntax cannot rewrite one;
 -- * each private module is refused as a hidden module of the package's main
@@ -83,15 +87,36 @@ spec = describe "Terrain opacity across the package boundary" $ do
         clientOutput outcome `shouldContain` "Illegal term-level use of the type constructor"
         clientOutput outcome `shouldContain` name
 
-  -- A shape key has two constructors with names of their own, so a client that
-  -- imports only the type and applies one finds no such data constructor.
-  forM_ [("SideKey", "sideOf :: ShapeId → ShapeKey", "sideOf = SideKey"), ("CornerKey", "cornerOf :: CornerMask → ShapeKey", "cornerOf = CornerKey")] $ \(name, signature, definition) →
-    it ("rejects a client that forges a shape key with the constructor " <> name) $
-      withClient "Client.hs" (clientImporting ["import Hetoimasia.Terrain.Shape (CornerMask, ShapeId, ShapeKey)"] [signature, definition]) $ \compile → do
+  -- A shape key has a constructor with a name of its own, so a client that
+  -- imports only the type and applies it finds no such data constructor.
+  it "rejects a client that forges a shape key with the constructor CornerKey" $
+    withClient "Client.hs" (clientImporting ["import Hetoimasia.Terrain.Shape (CornerMask, ShapeKey)"] ["cornerOf :: CornerMask → ShapeKey", "cornerOf = CornerKey"]) $ \compile → do
+      outcome ← compile Typecheck
+      rejectedBecause outcome "GHC-88464"
+      clientOutput outcome `shouldContain` "Data constructor not in scope"
+      clientOutput outcome `shouldContain` "CornerKey"
+
+  forM_ removedNames $ \(name, imports) →
+    it ("rejects a client that imports the removed name " <> name) $
+      withClient "Client.hs" (clientImporting imports []) $ \compile → do
         outcome ← compile Typecheck
-        rejectedBecause outcome "GHC-88464"
-        clientOutput outcome `shouldContain` "Data constructor not in scope"
+        rejectedBecause outcome "GHC-61689"
         clientOutput outcome `shouldContain` name
+
+  -- The numeric layer constructor is gone: a layer with a shape number stops
+  -- compiling, whatever the number, and only the corner layer remains. The
+  -- type keeps its name, which is a type and not a term.
+  forM_
+    [ ("LayerSpec", "oldLayer = LayerSpec (Just 0) (Just 1) \"a\" 0", "GHC-01928", "Illegal term-level use of the type constructor")
+    , ("SpecSolid", "oldCell = SpecSolid \"a\" 0", "GHC-88464", "Data constructor not in scope")
+    ]
+    $ \(name, definition, code, message) →
+      it ("rejects a client that uses the removed constructor " <> name) $
+        withClient "Client.hs" (clientImporting ["import Hetoimasia.Terrain.Source (CellSpec (..), LayerSpec (..))"] [definition]) $ \compile → do
+          outcome ← compile Typecheck
+          rejectedBecause outcome code
+          clientOutput outcome `shouldContain` message
+          clientOutput outcome `shouldContain` name
 
   forM_ recordUpdates $ \(name, imports, source) →
     it ("rejects a client that rewrites " <> name <> " with record-update syntax") $
@@ -162,19 +187,31 @@ hidden =
 clientImporting ∷ [String] → [String] → String
 clientImporting imports body = unlines (["module Client () where", ""] <> imports <> [""] <> body)
 
+-- | Every name of the retired side family, imported from the module that
+-- exported it: the module no longer exports it.
+removedNames ∷ [(String, [String])]
+removedNames =
+  [ (name, ["import " <> module' <> " (" <> name <> ")"])
+  | (module', names) ←
+      [ ("Hetoimasia.Terrain.Shape", ["ShapeId", "mkShapeId", "shapeIdValue", "allShapeIds", "shapeName", "shapeSides", "shapeFromSides", "sideBit", "sideKey", "keySide", "rotateShape", "viewShape", "worldShape"])
+      , ("Hetoimasia.Terrain.Geometry", ["Solid", "shapeSolid", "classifyPoint", "castRay", "castSegment", "solidPlanes", "solidFaces", "solidVertices", "solidShape"])
+      , ("Hetoimasia.Terrain.Opening", ["shapeOpenings", "openingsShape"])
+      , ("Hetoimasia.Terrain.Source", ["layerShape"])
+      ]
+  , name ← names
+  ]
+
 -- | A constructor imported by name: the constructor is private, so the import
 -- is refused (the type is exported abstractly).
 constructors ∷ [(String, [String], [String])]
 constructors =
   [ ("AxisCoord", ["import Hetoimasia.Terrain.Coordinate (AxisCoord (AxisCoord))"], [])
   , ("LocalCoord", ["import Hetoimasia.Terrain.Coordinate (LocalCoord (LocalCoord))"], [])
-  , ("ShapeId", ["import Hetoimasia.Terrain.Shape (ShapeId (ShapeId))"], [])
   , ("CornerMask", ["import Hetoimasia.Terrain.Shape (CornerMask (CornerMask))"], [])
   , ("ShapeKey", ["import Hetoimasia.Terrain.Shape (ShapeKey (CornerKey))"], [])
   , ("Turns", ["import Hetoimasia.Terrain.Shape (Turns (Turns))"], [])
   , ("ConvexPiece", ["import Hetoimasia.Terrain.Geometry (ConvexPiece (ConvexPiece))"], [])
   , ("Ray", ["import Hetoimasia.Terrain.Geometry (Ray (Ray))"], [])
-  , ("Solid", ["import Hetoimasia.Terrain.Geometry (Solid (Solid))"], [])
   , ("Opening", ["import Hetoimasia.Terrain.Opening (Opening (Opening))"], [])
   , ("CellOpenings", ["import Hetoimasia.Terrain.Opening (CellOpenings (CellOpenings))"], [])
   , ("Component", ["import Hetoimasia.Terrain.Opening (Component (Component))"], [])
@@ -209,7 +246,6 @@ constructors =
 forged ∷ [(String, [String], [String])]
 forged =
   [ ("AxisCoord", ["import Hetoimasia.Terrain.Coordinate (AxisCoord, TileCoord (..))"], ["outOfRange :: TileCoord", "outOfRange = TileCoord (AxisCoord 4611686018427387904) (AxisCoord 0) (AxisCoord 0)"])
-  , ("ShapeId", ["import Hetoimasia.Terrain.Shape (ShapeId)"], ["unsupported :: ShapeId", "unsupported = ShapeId 99"])
   , ("CornerMask", ["import Hetoimasia.Terrain.Shape (CornerMask)"], ["unsupported :: CornerMask", "unsupported = CornerMask 99"])
   , ("Turns", ["import Hetoimasia.Terrain.Shape (Turns)"], ["unnormalized :: Turns", "unnormalized = Turns 7"])
   , ("ConvexPiece", ["import Hetoimasia.Terrain.Geometry (ConvexPiece)"], ["thin :: ConvexPiece", "thin = ConvexPiece [] []"])
@@ -250,11 +286,7 @@ forged =
 -- label. Each accessor is a function, so none can be updated.
 recordUpdates ∷ [(String, [String], [String])]
 recordUpdates =
-  [ ("solidPlanes", ["import Hetoimasia.Terrain.Geometry (Solid, solidPlanes)"], ["emptied :: Solid → Solid", "emptied s = s {solidPlanes = []}"])
-  , ("solidFaces", ["import Hetoimasia.Terrain.Geometry (Solid, solidFaces)"], ["emptied :: Solid → Solid", "emptied s = s {solidFaces = []}"])
-  , ("solidVertices", ["import Hetoimasia.Terrain.Geometry (Solid, solidVertices)"], ["emptied :: Solid → Solid", "emptied s = s {solidVertices = []}"])
-  , ("solidShape", ["import Hetoimasia.Terrain.Geometry (Solid, solidShape)"], ["swapped :: Solid → Solid", "swapped s = s {solidShape = solidShape s}"])
-  , ("piecePlanes", ["import Hetoimasia.Terrain.Geometry (ConvexPiece, piecePlanes)"], ["emptied :: ConvexPiece → ConvexPiece", "emptied p = p {piecePlanes = []}"])
+  [ ("piecePlanes", ["import Hetoimasia.Terrain.Geometry (ConvexPiece, piecePlanes)"], ["emptied :: ConvexPiece → ConvexPiece", "emptied p = p {piecePlanes = []}"])
   , -- Opening values are read through functions only: no field label rewrites an
     -- opening, a component, a portal or the area of a connection.
     ("portalOpening", ["import Hetoimasia.Terrain.Opening (Portal, portalOpening)"], ["widened :: Portal → Portal", "widened p = p {portalOpening = undefined}"])
@@ -304,8 +336,6 @@ supportedClient =
     , "main = do"
     , "  print (fmap axisValue (axisFromInteger 4611686018427387903))"
     , "  print (axisFromInteger 4611686018427387904)"
-    , "  print (fmap shapeIdValue (mkShapeId 15))"
-    , "  print (mkShapeId 16)"
     , "  print (mkCornerMask 16)"
     , "  case mkCornerMask 5 of"
     , "    Left e -> print e"
@@ -317,22 +347,21 @@ supportedClient =
     , "  case tileCoord (-1) 0 (-33) of"
     , "    Left e -> print e"
     , "    Right t -> let (RegionCoord rx _ rz, l) = decomposeTile t in print (rx, rz, localX l, localZ l)"
-    , "  case mkShapeId 3 of"
+    , "  case mkCornerMask 12 >>= maybe (Left (UnsupportedCornerMask 12)) Right . resolveCorner of"
     , "    Left e -> print e"
-    , "    Right s -> do"
-    , "      let solid = shapeSolid s"
-    , "      print (length (solidFaces solid))"
-    , "      print (classifyPoint solid (V3 (1/4) (3/4) (1/4)))"
-    , "      print (shapeName s, shapeName (rotateShape (turns 1) s))"
-    , "      print (fmap (fmap hitParameter . castRay solid) (mkRay (V3 (1/4) (3/4) 2) (V3 0 0 (-1))))"
-    , "  let definition = SourceSpec [\"soil\", \"stone\"] [LayerSpec Nothing (Just (-3)) \"stone\" 0, LayerSpec (Just (-3)) (Just 1) \"soil\" 5] []"
+    , "    Right key -> do"
+    , "      print (length (boundaryFaces key))"
+    , "      print (classifyKeyPoint key (V3 (1/4) (3/4) (1/4)))"
+    , "      print (cornerMaskValue (keyCorner (rotateKey (turns 1) key)))"
+    , "      print (fmap (fmap hitParameter . castKeyRay key) (mkRay (V3 (1/4) (3/4) 2) (V3 0 0 (-1))))"
+    , "  let definition = SourceSpec [\"soil\", \"stone\"] [CornerLayerSpec Nothing (Just (-3)) \"stone\" 15, CornerLayerSpec (Just (-3)) (Just 1) \"soil\" 5] []"
     , "  print (either show (const \"accepted\") (mkSource defaultSourceLimits definition {specMaterials = [\"a\", \"a\"]}))"
     , "  print (mkZRange 5 5)"
     , "  print (mkMaterialId \"\")"
     , "  case (mkSource defaultSourceLimits definition, tileCoord 0 0 (-1), mkColumn 0 0, mkZRange (-5) 3) of"
     , "    (Right source, Right t, Right column, Right range) -> do"
     , "      case cellAt source emptyChanges t of"
-    , "        Solid m s -> print (materialIdString m, shapeIdValue s)"
+    , "        CornerSolid m k -> print (materialIdString m, cornerMaskValue k)"
     , "        Air -> putStrLn \"air\""
     , "      case removeCell (ChangeLimits 4) source t emptyChanges of"
     , "        Right out -> do"
@@ -355,17 +384,15 @@ supportedOutput ∷ [String]
 supportedOutput =
   [ "Right 4611686018427387903"
   , "Left (AxisOutOfRange 4611686018427387904)"
-  , "Right 15"
-  , "Left (UnsupportedShapeId 16)"
   , "Left (UnsupportedCornerMask 16)"
   , "Just 2"
   , "Right (Just (0 % 1))"
   , "Left OutsideCellSquare"
-  , "31"
+  , "15"
   , "(-1,-2,15,31)"
-  , "5"
+  , "7"
   , "Interior"
-  , "(\"NE\",\"ES\")"
+  , "9"
   , "Right (Just (5 % 4))"
   , "\"DuplicateMaterialId 1 \\\"a\\\"\""
   , "Left (EmptyInterval 5 5)"
@@ -376,7 +403,7 @@ supportedOutput =
   , "Right [(-5,-3),(-3,-1),(-1,0),(0,1),(1,3)]"
   , "Just 0"
   , "2"
-  , "[(5,8),(3,6)]"
+  , "[(5,8),(3,7)]"
   ]
 
 -- | A client that reads the exact openings of the catalog, connects neighbors only
@@ -394,30 +421,31 @@ openingClient =
     , ""
     , "main :: IO ()"
     , "main = do"
-    , "  let shape n = either (error . show) id (mkShapeId n)"
+    , "  let key n = either (error . show) id (mkCornerMask n >>= maybe (Left (UnsupportedCornerMask n)) Right . resolveCorner)"
+    , "      ops = keyOpenings . key"
     , "      tile x y z = either (error . show) id (tileCoord x y z)"
     , "      faceArea ops face = sum [openingArea (portalOpening p) | p <- portalsOn face ops]"
     , "      areas a b = map connectionArea (connectCells (tile 0 0 0) a (tile 1 0 0) b)"
-    , "  print (map (faceArea (shapeOpenings (shape 15))) cellFaces)"
-    , "  print (length (cellComponents (shapeOpenings (shape 0))), length (cellComponents (shapeOpenings (shape 15))))"
-    , "  print (areas (shapeOpenings (shape 1)) (shapeOpenings (shape 4)))"
-    , "  print (areas (shapeOpenings (shape 1)) (shapeOpenings (shape 0)))"
+    , "  print (map (faceArea (ops 12)) cellFaces)"
+    , "  print (length (cellComponents (ops 15)), length (cellComponents (ops 12)))"
+    , "  print (areas (ops 12) (ops 3))"
+    , "  print (areas (ops 12) (ops 15))"
     , "  print (map connectionArea (connectCells (tile 0 0 0) airOpenings (tile 1 1 0) airOpenings))"
-    , "  print (classifyPoint (shapeSolid (shape 15)) (V3 (1/2) (1/2) (1/2)))"
-    , "  print (fmap (fmap hitParameter . castRay (shapeSolid (shape 15))) (mkRay (V3 (1/2) (1/2) 2) (V3 0 0 (-1))))"
-    , "  print (rotateOpenings (turns 4) (shapeOpenings (shape 1)) == shapeOpenings (shape 1))"
+    , "  print (classifyKeyPoint (key 15) (V3 (1/2) (1/2) (1/2)))"
+    , "  print (fmap (fmap hitParameter . castKeyRay (key 15)) (mkRay (V3 (1/2) (1/2) 2) (V3 0 0 (-1))))"
+    , "  print (rotateOpenings (turns 4) (ops 12) == ops 12)"
     , "  print (map componentIndex (cellComponents airOpenings))"
     ]
 
 openingOutput ∷ [String]
 openingOutput =
-  [ "[1 % 1,1 % 1,1 % 1,1 % 1,1 % 1,0 % 1]"
+  [ "[1 % 1,1 % 1,1 % 2,0 % 1,1 % 2,0 % 1]"
   , "(0,1)"
   , "[1 % 4]"
   , "[]"
   , "[]"
-  , "Boundary"
-  , "Right (Just (3 % 2))"
+  , "Interior"
+  , "Right (Just (1 % 1))"
   , "True"
   , "[0]"
   ]
@@ -494,7 +522,7 @@ connectivityClient =
     , "  putStrLn (either show (const \"valid\") (mkConnectivityLimits spec0 {specNodes = 0}))"
     , "  putStrLn (either show (const \"valid\") (mkConnectivityLimits spec0 {specQuantumSteps = 1025}))"
     , "  putStrLn (either show (const \"valid\") (mkConnectivityLimits spec0 {specPeakBytes = 999}))"
-    , "  let definition = SourceSpec [\"soil\", \"stone\"] [LayerSpec Nothing (Just (-3)) \"stone\" 0, LayerSpec (Just (-3)) (Just 1) \"soil\" 0] []"
+    , "  let definition = SourceSpec [\"soil\", \"stone\"] [CornerLayerSpec Nothing (Just (-3)) \"stone\" 15, CornerLayerSpec (Just (-3)) (Just 1) \"soil\" 15] []"
     , "  case (mkSource defaultSourceLimits definition, tileCoord 0 0 1, tileCoord 0 0 0) of"
     , "    (Right source, Right air, Right solid) -> do"
     , "      let start = startPreparation defaultConnectivityLimits source"
@@ -555,7 +583,7 @@ discoveryClient =
     , "  putStrLn (either show (const \"valid\") (mkDiscoveryLimits spec0 {specBatchUpdates = 0}))"
     , "  putStrLn (either show (const \"valid\") (mkDiscoveryLimits spec0 {specBatchUpdates = 65}))"
     , "  putStrLn (either show (const \"valid\") (mkDiscoveryLimits spec0 {specInspectedRecords = 1}))"
-    , "  let definition = SourceSpec [\"stone\"] [LayerSpec Nothing (Just 0) \"stone\" 0] []"
+    , "  let definition = SourceSpec [\"stone\"] [CornerLayerSpec Nothing (Just 0) \"stone\" 15] []"
     , "  case (mkSource defaultSourceLimits definition, tileCoord 0 0 (-1), tileCoord 0 0 (-2), tileCoord 3 3 (-3)) of"
     , "    (Right source, Right top, Right below, Right far) -> case prepareConnectivity defaultConnectivityLimits source of"
     , "      Left e -> print e"
@@ -601,13 +629,13 @@ closureClient =
     , "import Hetoimasia.Terrain.Coordinate"
     , "import Hetoimasia.Terrain.Discovery"
     , "import Hetoimasia.Terrain.Residency (ArenaId (..))"
-    , "import Hetoimasia.Terrain.Shape (mkShapeId)"
+    , "import Hetoimasia.Terrain.Shape (mkCornerMask)"
     , "import Hetoimasia.Terrain.Source"
     , ""
     , "main :: IO ()"
     , "main = do"
-    , "  let definition = SourceSpec [\"stone\"] [LayerSpec Nothing (Just 4) \"stone\" 0] [PatchSpec 2 2 (-3) 4 SpecAir]"
-    , "  case (mkSource defaultSourceLimits definition, tileCoord 2 2 0, mkMaterialId \"stone\", mkShapeId 0) of"
+    , "  let definition = SourceSpec [\"stone\"] [CornerLayerSpec Nothing (Just 4) \"stone\" 15] [PatchSpec 2 2 (-3) 4 SpecAir]"
+    , "  case (mkSource defaultSourceLimits definition, tileCoord 2 2 0, mkMaterialId \"stone\", mkCornerMask 15) of"
     , "    (Right source, Right plug, Right stone, Right block) -> case prepareConnectivity defaultConnectivityLimits source of"
     , "      Left e -> print e"
     , "      Right (compiled, _) -> do"
@@ -623,9 +651,9 @@ closureClient =
     , "                Left e -> print e"
     , "                Right c -> case applyCandidate c fresh of"
     , "                  Left e -> print e"
-    , "                  Right cut -> print (fmap (== Solid stone block) (observedValue (queryResolvedCell env (retainedProvider cut) plug)))"
+    , "                  Right cut -> print (fmap (== CornerSolid stone block) (observedValue (queryResolvedCell env (retainedProvider cut) plug)))"
     , "              other -> print other"
-    , "        case beginClosure env header provider allow [CellReplacement plug Air (Solid stone block)] of"
+    , "        case beginClosure env header provider allow [CellReplacement plug Air (CornerSolid stone block)] of"
     , "          Right (ClosureBegun writes) -> do"
     , "            let begun = applyWork writes emptyBacking"
     , "            putStrLn (either show (const \"accepted\") (candidate begun))"

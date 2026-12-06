@@ -528,28 +528,27 @@ terrainRegionRequestType = "terrain_region_request"
 terrainArenaValueSchema ∷ Schema
 terrainArenaValueSchema = SCapability terrainArenaType
 
--- | A cell: the content revision it was read at, and air or an authored material with its shape.
--- @{revision = INTEGER, air = BOOLEAN, material = TEXT?, shape = INTEGER?, corner_mask = INTEGER?}@; the material is present exactly
--- when @air@ is false, and then exactly one of the two discriminators is: @shape@ (@0..15@) for a side solid, @corner_mask@ (@1..15@)
--- for a corner solid. Air carries neither.
+-- | A cell: the content revision it was read at, and air or an authored material with its corner mask.
+-- @{revision = INTEGER, air = BOOLEAN, material = TEXT?, corner_mask = INTEGER?}@; the material and the @corner_mask@ (@1..15@) are
+-- present exactly when @air@ is false. Air carries neither. No reply has a @shape@ field.
 terrainCellValueSchema ∷ Schema
-terrainCellValueSchema = SRecord [("revision", SInteger), ("air", SBoolean), ("material", SOptional SText), ("shape", SOptional SInteger), ("corner_mask", SOptional SInteger)]
+terrainCellValueSchema = SRecord [("revision", SInteger), ("air", SBoolean), ("material", SOptional SText), ("corner_mask", SOptional SInteger)]
 
 -- | A column: the revision and the complete coalesced runs of the half-open range, air included, in ascending order.
--- @{revision = INTEGER, runs = LIST of {z_min = INTEGER, z_max = INTEGER, air = BOOLEAN, material = TEXT?, shape = INTEGER?,
--- corner_mask = INTEGER?}}@; a run's discriminators are those of a cell.
+-- @{revision = INTEGER, runs = LIST of {z_min = INTEGER, z_max = INTEGER, air = BOOLEAN, material = TEXT?, corner_mask = INTEGER?}}@; a
+-- run's fields are those of a cell.
 terrainColumnValueSchema ∷ Schema
 terrainColumnValueSchema =
   SRecord
     [ ("revision", SInteger)
-    , ("runs", SList (SRecord [("z_min", SInteger), ("z_max", SInteger), ("air", SBoolean), ("material", SOptional SText), ("shape", SOptional SInteger), ("corner_mask", SOptional SInteger)]))
+    , ("runs", SList (SRecord [("z_min", SInteger), ("z_max", SInteger), ("air", SBoolean), ("material", SOptional SText), ("corner_mask", SOptional SInteger)]))
     ]
 
 -- | A surface: the revision, and the highest occupied cell, explicitly absent for an empty column.
--- @{revision = INTEGER, occupied = BOOLEAN, z = INTEGER?, material = TEXT?, shape = INTEGER?, corner_mask = INTEGER?}@; an occupied
--- surface carries exactly one of the two discriminators, as a cell does.
+-- @{revision = INTEGER, occupied = BOOLEAN, z = INTEGER?, material = TEXT?, corner_mask = INTEGER?}@; an occupied surface carries its
+-- @corner_mask@, as a cell does.
 terrainSurfaceValueSchema ∷ Schema
-terrainSurfaceValueSchema = SRecord [("revision", SInteger), ("occupied", SBoolean), ("z", SOptional SInteger), ("material", SOptional SText), ("shape", SOptional SInteger), ("corner_mask", SOptional SInteger)]
+terrainSurfaceValueSchema = SRecord [("revision", SInteger), ("occupied", SBoolean), ("z", SOptional SInteger), ("material", SOptional SText), ("corner_mask", SOptional SInteger)]
 
 -- | A removal: whether anything changed and the committed content revision. @{changed = BOOLEAN, revision = INTEGER}@.
 terrainRemoveValueSchema ∷ Schema
@@ -614,15 +613,14 @@ terrainRetryValueSchema =
 -- @{content_revision = INTEGER, knowledge_revision = INTEGER, terrain = PART, knowledge = PART}@, where a part is
 -- @{state = "ready", cells = LIST}@ or @{state = "unavailable"}@. A list has 'terrainRegionCells' entries, in the order
 -- @1 + x + 16 * y + 256 * z@ of the zero-based local coordinates. A terrain cell is the stock cell without its revision,
--- @{air = BOOLEAN, material = TEXT?, shape = INTEGER?, corner_mask = INTEGER?}@ (the material and exactly one discriminator present
--- exactly when @air@ is false); a
+-- @{air = BOOLEAN, material = TEXT?, corner_mask = INTEGER?}@ (the material and the corner mask present exactly when @air@ is false); a
 -- knowledge cell is @{solid = KNOWN, void = KNOWN}@ with each of the two @"none"@, @"known"@ or @"unknown"@.
 terrainRegionValueSchema ∷ Schema
 terrainRegionValueSchema =
   SRecord
     [ ("content_revision", SInteger)
     , ("knowledge_revision", SInteger)
-    , ("terrain", part (SRecord [("air", SBoolean), ("material", SOptional SText), ("shape", SOptional SInteger), ("corner_mask", SOptional SInteger)]))
+    , ("terrain", part (SRecord [("air", SBoolean), ("material", SOptional SText), ("corner_mask", SOptional SInteger)]))
     , ("knowledge", part (SRecord [("solid", SText), ("void", SText)]))
     ]
   where
@@ -701,19 +699,16 @@ data TerrainLayer = TerrainLayer
   }
   deriving (Eq, Show)
 
--- | The family a solid's shape is selected from, and its value, as a script authored it: a side identity (@shape@, @0..15@, the
--- historic form) or a corner mask (@corner_mask@, @0..15@, NW = 1, NE = 2, SE = 4, SW = 8). The decode has checked the range and
--- that exactly one of the two was supplied; a corner mask of zero is air, which the terrain validator normalizes after it has checked
+-- | A solid's shape, as a script authored it: a corner mask (@corner_mask@, @0..15@, NW = 1, NE = 2, SE = 4, SW = 8), the only shape
+-- family. The decode has checked the range; a corner mask of zero is air, which the terrain validator normalizes after it has checked
 -- the record's material, interval and overlaps like any other solid's.
 data TerrainShape
-  = ShapeSide !Int64
-  | ShapeCorner !Int64
+  = ShapeCorner !Int64
   deriving (Eq, Show)
 
--- | The solid @api.terrain.narrow@'s caller observed: its material and exactly one shape selection, as the facade decoded them. The
--- decode has checked the material's length, that the selection is side @0@ ('ShapeSide' 0) or a corner mask @1..15@ ('ShapeCorner'),
--- and that the target mask is a strict subset of the observed high corners (side @0@ counts as all four, and stays a different
--- observation from corner mask @15@). Whether the material is a valid terrain identifier is the service's permanent fact.
+-- | The solid @api.terrain.narrow@'s caller observed: its material and its corner mask, as the facade decoded them. The decode has
+-- checked the material's length, that the mask is @1..15@ ('ShapeCorner'), and that the target mask is a strict subset of the observed
+-- high corners. Whether the material is a valid terrain identifier is the service's permanent fact.
 data TerrainExpected = TerrainExpected !Text !TerrainShape
   deriving (Eq, Show)
 

@@ -164,7 +164,7 @@ supportedClient =
     , "  let ident = StoreIdentity (ArenaId 1) 7 emptyPalette"
     , "      s0 = newStore cfg ident"
     , "  putStrLn (\"allowance \" <> show (usAllowanceBytes (usage s0)))"
-    , "  source ← either (fail . show) pure (mkSource defaultSourceLimits (SourceSpec [\"stone\", \"slab\"] [LayerSpec Nothing (Just 8) \"stone\" 0] []))"
+    , "  source ← either (fail . show) pure (mkSource defaultSourceLimits (SourceSpec [\"stone\", \"slab\"] [CornerLayerSpec Nothing (Just 8) \"stone\" 15] []))"
     , "  (conn, _) ← either (fail . show) pure (prepareConnectivity defaultConnectivityLimits source)"
     , "  limits ← either (fail . show) pure (mkDiscoveryLimits (DiscoverySpec 64 100000 100000 1048576 4194304 65536 50331648 1024))"
     , "  let env = mkEnv limits source conn"

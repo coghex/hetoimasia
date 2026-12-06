@@ -125,7 +125,7 @@ removeWith svc ep lease tile precondition = atomically (admit svc ep (SubRemove 
 
 -- | The conditional corner edit: clear corners of the solid the caller observed at a tile, while that cell is still current. Any live
 -- lease of the arena, creator or attached, may submit it, with the authority and lifecycle outcomes of 'removeWith'. A pair that is no
--- narrowing (air, a side identity other than 0, a corner solid of mask 0, a target that equals or adds to the observed corners) is
+-- narrowing (air, a corner solid of mask 0, a target that equals or adds to the observed corners) is
 -- refused ('RefusedInvalid') before anything is admitted; a well-formed pair whose cell is no longer the observed one, or whose
 -- precondition is stale, settles 'StaleView' with nothing changed.
 narrowWith ∷ Service → Endpoint → ArenaLease → TileCoord → Cell → CornerMask → Maybe Precondition → IO (Either Refused Request)

@@ -35,7 +35,7 @@ altPrelude =
   [ "local PATCHES = {}"
   -- 1,024 one-level runs of alternating materials (the air-and-soil form of 2,048 levels compiles to 8 bytes over
   -- #660's 16 MiB result bound, a source_complexity since #665)
-  , "for k = 0, 1023 do PATCHES[#PATCHES + 1] = { x = 0, y = 0, z_min = k, z_max = k + 1, value = { material = (k % 2 == 0) and 'soil' or 'stone', shape = 0 } } end"
+  , "for k = 0, 1023 do PATCHES[#PATCHES + 1] = { x = 0, y = 0, z_min = k, z_max = k + 1, value = { material = (k % 2 == 0) and 'soil' or 'stone', corner_mask = 15 } } end"
   , "local ALT = { materials = { 'soil', 'stone' }, layers = {}, patches = PATCHES }"
   ]
 
@@ -409,7 +409,7 @@ precedence =
   stepsScript
     "DEF"
     []
-    [ Step "both" "local ok, e = pcall(api.terrain.open, 'p', { materials = { 'a', 'a' }, layers = { { material = 'a', shape = 1.0 } } }) print('both layers', ok, string.find(tostring(e), 'float', 1, true) ~= nil) return nil" "return 'ok'"
+    [ Step "both" "local ok, e = pcall(api.terrain.open, 'p', { materials = { 'a', 'a' }, layers = { { material = 'a', corner_mask = 1.0 } } }) print('both layers', ok, string.find(tostring(e), 'float', 1, true) ~= nil) return nil" "return 'ok'"
     , Step "validator only" "return api.terrain.open('q', { materials = { 'a', 'a' }, layers = {} })" "return 'ok'"
     ]
 

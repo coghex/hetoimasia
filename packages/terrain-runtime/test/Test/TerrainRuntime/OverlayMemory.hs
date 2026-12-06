@@ -94,7 +94,7 @@ palette ∷ Palette
 palette = either (error . show) snd (internMaterial material emptyPalette)
 
 source ∷ Source
-source = either (error . show) id (mkSource defaultSourceLimits (SourceSpec ["stone"] [LayerSpec Nothing (Just 8192) "stone" 0] []))
+source = either (error . show) id (mkSource defaultSourceLimits (SourceSpec ["stone"] [CornerLayerSpec Nothing (Just 8192) "stone" 15] []))
 
 column ∷ Int → Int → Column
 column x y = either (error . show) id (mkColumn (toInteger x) (toInteger y))

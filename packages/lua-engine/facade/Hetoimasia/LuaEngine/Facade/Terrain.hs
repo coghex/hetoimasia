@@ -11,7 +11,7 @@
 -- is contiguous, a record has exactly its fields, nothing is copied past the bounds); then the caller (an instance of this
 -- facade, never a module's top level and never another instance's captured facade), its phase (acquisition and queries are
 -- refused in @shutdown@), the session's admission (a stopping or closed session takes no new work, and that is an error, never
--- @busy@); then the decode of the copied values: names and material identifiers (length), coordinate, shape and corner-mask ranges, and the
+-- @busy@); then the decode of the copied values: names and material identifiers (length), coordinate and corner-mask ranges, and the
 -- one place each interval endpoint may sit. Only then are the injected checks asked for the service's own permanent facts (a
 -- foreign, wrong-kind, forged or released handle, an ended owner).
 --
@@ -21,13 +21,15 @@
 -- ordinary error raised before admission, with no request, arena or credit left behind. They are: wrong arity or fields, a
 -- sparse list, a metatable, a cycle, a function, a value of the wrong type or of the float subtype, an invalid UTF-8 string, an
 -- arena name that is empty or over 128 characters, a material identifier that is empty or over 64 bytes, a cell coordinate outside
--- @[-2^62, 2^62 - 1]@, a lower interval endpoint outside it, an upper endpoint above @2^62@, a shape or a corner mask outside @0..15@,
--- a layer or patch value that supplies both a @shape@ and a @corner_mask@ or neither, a narrowing's observed solid that does the same or
--- whose @shape@ is not @0@ or whose @corner_mask@ is not @1..15@, a narrowing's target mask outside @0..15@, equal to the observed corners
--- or setting a corner they do not (side @0@ counts as all four), a replacement whose operation identity is below @1@, whose
+-- @[-2^62, 2^62 - 1]@, a lower interval endpoint outside it, an upper endpoint above @2^62@, a corner mask outside @0..15@,
+-- a legacy @shape@ field anywhere a solid is authored or observed (a layer, a patch value, a narrowing's observed solid, either cell of a
+-- replacement entry), alone or beside @corner_mask@: the schemas have no such field, so the copy refuses it as any record with a field its
+-- schema lacks, before admission, and nothing maps it to a corner mask; a layer or patch value that supplies no @corner_mask@, a narrowing's
+-- observed solid whose @corner_mask@ is not @1..15@, a narrowing's target mask outside @0..15@, equal to the observed corners
+-- or setting a corner they do not, a replacement whose operation identity is below @1@, whose
 -- incarnation or revision is negative or is missing without a pick or present with one, or whose entries are not one or two at
 -- distinct cells, an acknowledged operation identity below @1@, a @corner_mask@ without a @material@, an air patch
--- value that carries a @material@, @shape@ or @corner_mask@, an open's
+-- value that carries a @material@ or @corner_mask@, an open's
 -- options that are not @nil@ or a record of at most @storage_bytes@, an allowance (@storage_bytes@, @grow_storage@'s @new_bytes@)
 -- below 64 MiB or not a whole number of MiB, and a copy over the bounds of 'argumentLimits'. What is left to the terrain validator, and is the expected @definition@ failure when it
 -- refuses a definition that decoded completely: an empty or inverted interval, overlapping or unordered layers, overlapping
@@ -114,7 +116,6 @@ definitionSchema =
         [ ("z_min", SOptional SInteger)
         , ("z_max", SOptional SInteger)
         , ("material", SText)
-        , ("shape", SOptional SInteger)
         , ("corner_mask", SOptional SInteger)
         ]
     patchSchema =
@@ -123,7 +124,7 @@ definitionSchema =
         , ("y", SInteger)
         , ("z_min", SInteger)
         , ("z_max", SInteger)
-        , ("value", SRecord [("air", SOptional SBoolean), ("material", SOptional SText), ("shape", SOptional SInteger), ("corner_mask", SOptional SInteger)])
+        , ("value", SRecord [("air", SOptional SBoolean), ("material", SOptional SText), ("corner_mask", SOptional SInteger)])
         ]
 
 -- | A replacement: the operation identity, the observed incarnation and revision (left out with a pick) and the entries.
@@ -136,7 +137,7 @@ replaceSchema =
     , ("cells", SList (SRecord [("x", SInteger), ("y", SInteger), ("z", SInteger), ("observed", valueSchema), ("final", valueSchema)]))
     ]
   where
-    valueSchema = SRecord [("air", SOptional SBoolean), ("material", SOptional SText), ("shape", SOptional SInteger), ("corner_mask", SOptional SInteger)]
+    valueSchema = SRecord [("air", SOptional SBoolean), ("material", SOptional SText), ("corner_mask", SOptional SInteger)]
 
 cellSchema, columnSchema, surfaceSchema, regionSchema ∷ Schema
 regionSchema = SRecord [("x", SInteger), ("y", SInteger), ("z", SInteger)]
@@ -144,10 +145,10 @@ cellSchema = SRecord [("x", SInteger), ("y", SInteger), ("z", SInteger)]
 columnSchema = SRecord [("x", SInteger), ("y", SInteger), ("z_min", SInteger), ("z_max", SInteger)]
 surfaceSchema = SRecord [("x", SInteger), ("y", SInteger)]
 
--- | The solid a narrowing's caller observed: its material and exactly one of the two discriminators. A cell read's value carries more
--- fields (@revision@, @air@) and is refused like any record with a field its schema lacks.
+-- | The solid a narrowing's caller observed: its material and its corner mask. A cell read's value carries more fields (@revision@,
+-- @air@) and is refused like any record with a field its schema lacks.
 expectedSchema ∷ Schema
-expectedSchema = SRecord [("material", SText), ("shape", SOptional SInteger), ("corner_mask", SOptional SInteger)]
+expectedSchema = SRecord [("material", SText), ("corner_mask", SOptional SInteger)]
 
 -- The decode -------------------------------------------------------------------------------------------
 
@@ -191,25 +192,18 @@ upperEnd name value = do
     then Left (name <> " is above 2^62, one past the highest supported level")
     else Right found
 
-shapeId ∷ Text → Value → Either Text Int64
-shapeId name value = do
-  found ← integer name value
-  if found < 0 || found > 15 then Left (name <> " must be a shape identity 0 .. 15") else Right found
-
 -- | A corner mask: an integer in @0..15@ (NW = 1, NE = 2, SE = 4, SW = 8). Zero is air, which the terrain validator normalizes.
 cornerMask ∷ Text → Value → Either Text Int64
 cornerMask name value = do
   found ← integer name value
   if found < 0 || found > 15 then Left (name <> " must be a corner mask 0 .. 15") else Right found
 
--- | The family a solid record selects its shape from: exactly one of @shape@ and @corner_mask@, each checked for its own range.
--- The record is named for the message (@a layer@, @a patch's value@).
-solidShape ∷ Text → Maybe Value → Maybe Value → Either Text TerrainShape
-solidShape owner shape corner = case (shape, corner) of
-  (Just _, Just _) → Left (owner <> " supplies both a shape and a corner_mask: a solid names one family")
-  (Just found, Nothing) → ShapeSide <$> shapeId (owner <> "'s shape") found
-  (Nothing, Just found) → ShapeCorner <$> cornerMask (owner <> "'s corner_mask") found
-  (Nothing, Nothing) → Left (owner <> " needs a shape or a corner_mask")
+-- | The shape a solid record selects: its @corner_mask@, checked for its range. The record is named for the message (@a layer@, @a
+-- patch's value@).
+solidShape ∷ Text → Maybe Value → Either Text TerrainShape
+solidShape owner = \case
+  Just found → ShapeCorner <$> cornerMask (owner <> "'s corner_mask") found
+  Nothing → Left (owner <> " needs a corner_mask")
 
 materialId ∷ Text → Value → Either Text Text
 materialId name = \case
@@ -272,7 +266,7 @@ decodeDefinition = \case
         lo ← traverse (lowerEnd "a layer's z_min") (optionalField "z_min" fields)
         hi ← traverse (upperEnd "a layer's z_max") (optionalField "z_max" fields)
         material ← requiredField "material" fields >>= materialId "a layer's material"
-        shape ← solidShape "a layer" (optionalField "shape" fields) (optionalField "corner_mask" fields)
+        shape ← solidShape "a layer" (optionalField "corner_mask" fields)
         Right (TerrainLayer lo hi material shape)
       _ → Left "a layer must be a table"
     decodePatch = \case
@@ -286,22 +280,20 @@ decodeDefinition = \case
       _ → Left "a patch must be a table"
     decodePatchValue = decodeValue "a patch value" "a patch's material"
 
--- | A value is air (@{air = true}@) or a solid (@{material = TEXT, shape = INTEGER}@ or @{material = TEXT, corner_mask = INTEGER}@):
--- never both, never neither, a solid names exactly one family, and @air = false@ with no material is neither. The record and its
--- material are named for the message.
+-- | A value is air (@{air = true}@) or a solid (@{material = TEXT, corner_mask = INTEGER}@): never both, never neither, and
+-- @air = false@ with no material is neither. The record and its material are named for the message.
 decodeValue ∷ Text → Text → Value → Either Text TerrainPatchValue
 decodeValue what materialName = \case
   VRecord fields →
-    let shape = optionalField "shape" fields
-        corner = optionalField "corner_mask" fields
+    let corner = optionalField "corner_mask" fields
      in case (optionalField "air" fields, optionalField "material" fields) of
           (Just (VBoolean True), Nothing)
-            | shape == Nothing && corner == Nothing → Right PatchAir
-          (Just (VBoolean True), _) → Left (what <> " that is air carries no material, shape or corner_mask")
+            | corner == Nothing → Right PatchAir
+          (Just (VBoolean True), _) → Left (what <> " that is air carries no material or corner_mask")
           (air, Just material)
-            | air == Nothing || air == Just (VBoolean False) → PatchSolid <$> materialId materialName material <*> solidShape what shape corner
-            | otherwise → Left (what <> " is air or a material with a shape")
-          _ → Left (what <> " is {air = true}, {material = TEXT, shape = INTEGER} or {material = TEXT, corner_mask = INTEGER}")
+            | air == Nothing || air == Just (VBoolean False) → PatchSolid <$> materialId materialName material <*> solidShape what corner
+            | otherwise → Left (what <> " is air or a material with a corner_mask")
+          _ → Left (what <> " is {air = true} or {material = TEXT, corner_mask = INTEGER}")
   _ → Left (what <> " must be a table")
 
 -- | An operation identity: a Lua integer of at least 1, which is the whole of the native range.
@@ -352,24 +344,19 @@ decodeCell = \case
     Right (TerrainCell x y z)
   _ → Left "a cell must be a table with x, y and z"
 
--- | A narrowing's observed solid and its target mask. The solid is side @0@ or a corner mask @1..15@ of a material; the target is
--- @0..15@ and a strict subset of the observed high corners, side @0@ standing for all four. Every failure is a permanent fact of the
--- call, decided before any service is asked.
+-- | A narrowing's observed solid and its target mask. The solid is a corner mask @1..15@ of a material; the target is @0..15@ and a
+-- strict subset of the observed high corners. Every failure is a permanent fact of the call, decided before any service is asked.
 decodeNarrowing ∷ Value → Value → Either Text (TerrainExpected, Int64)
 decodeNarrowing expected target = do
   (observed, corners) ← case expected of
     VRecord fields → do
       material ← requiredField "material" fields >>= materialId "the observed material"
-      case (optionalField "shape" fields, optionalField "corner_mask" fields) of
-        (Just _, Just _) → Left "the observed solid supplies both a shape and a corner_mask: a solid names one family"
-        (Just found, Nothing) → do
-          side ← integer "the observed shape" found
-          if side == 0 then Right (TerrainExpected material (ShapeSide 0), 15) else Left "the observed shape must be 0: only a full side solid can be narrowed"
-        (Nothing, Just found) → do
+      case optionalField "corner_mask" fields of
+        Just found → do
           mask ← integer "the observed corner_mask" found
           if mask >= 1 && mask <= 15 then Right (TerrainExpected material (ShapeCorner mask), mask) else Left "the observed corner_mask must be 1 .. 15"
-        (Nothing, Nothing) → Left "the observed solid needs a shape or a corner_mask"
-    _ → Left "the observed solid must be a table with a material and a shape or a corner_mask"
+        Nothing → Left "the observed solid needs a corner_mask"
+    _ → Left "the observed solid must be a table with a material and a corner_mask"
   wanted ← cornerMask "the target mask" target
   if wanted .&. complement corners /= 0
     then Left "the target mask sets a corner the observed solid does not have"

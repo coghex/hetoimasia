@@ -23,7 +23,7 @@ import Data.Word (Word64, Word8)
 import Data.Bits (shiftR)
 import Hetoimasia.Terrain.Cell (Cell (..), mkMaterialId, MaterialId)
 import Hetoimasia.Terrain.Discovery (Area (..), Authority (..), Boundary (..), Header (..), Node (..), ReadSet (..), Record (..), RecordKey (..), Root (..), RunBody (..), RunValue (..), runRecord)
-import Hetoimasia.Terrain.Shape (mkCornerMask, mkShapeId)
+import Hetoimasia.Terrain.Shape (mkCornerMask)
 import Hetoimasia.Terrain.Connectivity (Axis (..), mkComponentKey)
 import Hetoimasia.Terrain.Coordinate (TileCoord (..), axisFromInteger)
 import Hetoimasia.Terrain.Palette (Palette, emptyPalette, internMaterial, packCell, packedBits)
@@ -688,7 +688,7 @@ spec = describe "the private page codec against independent bytes" $ do
         run = BS.concat [bias 0, bias 0, bias 5]
         retires page pages done = reads' 4 (versionKey 1) (BS.concat [be64' page, le16' pages, le16' done])
         area upper = reads' (treeCode TreeOrder) (BS.cons 0x10 (BS.concat [bias 0, bias 0, bias 0])) (BS.concat [bias 1, bias 1, bias upper, be64' 1, bias 0, bias 0, bias 0, BS.singleton 0])
-        request palette = controlReads palette id (\p → p {Stored.progressEntries = [asked {replaceFinal = Solid (material 1) (either (error . show) id (mkShapeId 0))}]})
+        request palette = controlReads palette id (\p → p {Stored.progressEntries = [asked {replaceFinal = CornerSolid (material 1) (either (error . show) id (mkCornerMask 15))}]})
         material ∷ Int → MaterialId
         material i = either (error . show) id (mkMaterialId ("m" <> show i))
     assigned ← either (fail . show) (pure . snd) (internMaterial (material 1) emptyPalette)
@@ -705,7 +705,7 @@ spec = describe "the private page codec against independent bytes" $ do
     [area 1, area 0] `shouldBe` [True, False]
   describe "a run being rebuilt" $
     it "is refused in a control record when it is exact air, as in a committed run, while a request for air is read" $ do
-      let solid = BodyExact (Solid (either (error . show) id (mkMaterialId "m1")) (either (error . show) id (mkShapeId 0)))
+      let solid = BodyExact (CornerSolid (either (error . show) id (mkMaterialId "m1")) (either (error . show) id (mkCornerMask 15)))
           open body = \p → p {Stored.progressPhase = Stored.Runs Nothing (Just (Stored.Open (columnAt 0 0) 0 1 (Stored.PieceRun (RunValue body Nothing))))}
       palette ← either (fail . show) (pure . snd) (internMaterial (either (error . show) id (mkMaterialId "m1")) emptyPalette)
       controlReads palette id (open (BodyExact Air)) `shouldBe` False
@@ -862,9 +862,8 @@ spec = describe "the private page codec against independent bytes" $ do
     let col = columnAt 3 (-4)
         material n = either (error . show) id (mkMaterialId n)
         pal = either (error . show) snd (internMaterial (material "slab") . snd =<< internMaterial (material "stone") emptyPalette)
-        side n = either (error . show) id (mkShapeId n)
         mask n = either (error . show) id (mkCornerMask n)
-        stoneSide = Solid (material "stone") (side 3)
+        stoneSide = CornerSolid (material "stone") (mask 12)
         slabCorner = CornerSolid (material "slab") (mask 9)
         born = BornNode (Revision 3) (tileAt 1 2 3)
         srcFull = srcNodeWith
@@ -901,15 +900,38 @@ spec = describe "the private page codec against independent bytes" $ do
       forM_ [RunNode col 9, CellNode col 9, srcNodeWith] $ \other → (encodeKey (KeyLink other) < encodeKey (KeyLink born)) `shouldBe` True
       (encodeKey (KeyLink (BornNode (Revision 3) (tileAt 1 2 3))) < encodeKey (KeyLink (BornNode (Revision 4) (tileAt 0 0 0)))) `shouldBe` True
       decodeValue pal (KeyLink (RunNode col 7)) (encodeValue pal (RecChild born)) `shouldBe` Just (RecChild born)
+    it "refuses every word of the retired side family at palette index 1, in a run and in a work record, and keeps the same bits with the tag set" $ do
+      -- the stone corner of mask 12 is the three bytes 01 00 1C; with the tag clear those are the retired side words 0x10 to 0x1F
+      let stoneBits = BS.pack [0x01, 0x00, 0x1c]
+          legacy w bytes = let (ahead, rest) = BS.breakSubstring stoneBits bytes in BS.concat [ahead, BS.pack [0x00, 0x00, w], BS.drop 3 rest]
+          run = encodeValue pal (RecRunWith 9 (RunValue (BodyExact stoneSide) Nothing))
+          fullStone = CornerSolid (material "stone") (mask 15)
+          record cell = Stored.ClosureProgress (Authority (ArenaId 1) (Revision 1) (Revision 0) (Revision 1)) [CellReplacement (tileAt 0 0 0) cell Air] Stored.Complete 480 0 0 0 0 0 0 0 0
+          work cell = BS.concat [v | (_, Just v) ← encodeWork pal D.WorkProgress (Just (Stored.WorkState (record cell)))]
+      BS.isInfixOf stoneBits run `shouldBe` True
+      BS.isInfixOf stoneBits (work stoneSide) `shouldBe` True
+      decodeValue pal key run `shouldBe` Just (RecRunWith 9 (RunValue (BodyExact stoneSide) Nothing))
+      decodeWork pal D.WorkProgress (work stoneSide) `shouldBe` Just (Stored.WorkState (record stoneSide))
+      forM_ [0x10 .. 0x1f] $ \w → do
+        decodeValue pal key (legacy w run) `shouldBe` Nothing
+        decodeWork pal D.WorkProgress (legacy w (work stoneSide)) `shouldBe` Nothing
+      -- mask 15 is the highest word of the family's range with the tag set, and it is a corner
+      decodeValue pal key (encodeValue pal (RecRunWith 9 (RunValue (BodyExact fullStone) Nothing))) `shouldBe` Just (RecRunWith 9 (RunValue (BodyExact fullStone) Nothing))
+      BS.isInfixOf (BS.pack [0x01, 0x00, 0x1f]) (encodeValue pal (RecRunWith 9 (RunValue (BodyExact fullStone) Nothing))) `shouldBe` True
+      -- and a stored request cell holds those same three bytes, at the position the mask 12 cell held: only the cell's bytes differ
+      let fullBits = BS.pack [0x01, 0x00, 0x1f]
+          (leading, trailing) = BS.breakSubstring stoneBits (work stoneSide)
+      work fullStone `shouldBe` BS.concat [leading, fullBits, BS.drop 3 trailing]
+      decodeWork pal D.WorkProgress (BS.concat [leading, fullBits, BS.drop 3 trailing]) `shouldBe` Just (Stored.WorkState (record fullStone))
     it "refuses what no run holds: a cell of a material the palette does not assign, air, a bare tag, a malformed cell or origin" $ do
-      let other = Solid (material "ice") (side 3)
+      let other = CornerSolid (material "ice") (mask 12)
           exact c = RecRunWith 9 (RunValue (BodyExact c) Nothing)
           bad v = decodeValue pal key v `shouldBe` Nothing
       storableRecord pal (exact other) `shouldBe` False
       storableRecord pal (exact Air) `shouldBe` False
       decodeValue pal key (encodeValue pal (exact other)) `shouldBe` Nothing
       -- an index the palette does not assign, a non-canonical air, a corner of mask zero, bits above the corner tag
-      bad (BS.concat [bias 9, BS.pack [2, 0, 0x01, 0x30]])
+      bad (BS.concat [bias 9, BS.pack [2, 0x01, 0x00, 0x3f]])
       bad (BS.concat [bias 9, BS.pack [2, 0, 0, 0]])
       bad (BS.concat [bias 9, BS.pack [2, 0x01, 0x00, 0x00]])
       bad (BS.concat [bias 9, BS.pack [2, 0x02, 0x00, 0x10]])
@@ -959,7 +981,7 @@ spec = describe "the private page codec against independent bytes" $ do
           planned p = p `shouldSatisfy` (\x → case x of Planned _ → True; _ → False)
       planned (go [(KeyRun col 5, Just (RecRunWith 6 (RunValue (BodyExact stoneSide) (Just born))))])
       planned (go [(KeyLink born, Just (RecRoot (Root 1 True)))])
-      refused (go [(KeyRun col 5, Just (RecRunWith 9 (RunValue (BodyExact (Solid (material "ice") (side 3))) Nothing)))])
+      refused (go [(KeyRun col 5, Just (RecRunWith 9 (RunValue (BodyExact (CornerSolid (material "ice") (mask 12))) Nothing)))])
     it "refuses a header that says its history holds a closure, even with no write" $ do
       let cfg = either (error . show) id (mkStoreConfig smallSpec)
           roots0 = storeRoots (hStore (newH smallSpec identPal))

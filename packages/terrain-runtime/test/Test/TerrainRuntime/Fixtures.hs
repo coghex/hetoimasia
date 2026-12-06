@@ -83,7 +83,7 @@ import Hetoimasia.Foundation.Worker (withWorkerGroup)
 import Data.Maybe (fromMaybe, listToMaybe)
 import Data.Text (Text)
 import Hetoimasia.Terrain.Cell (Cell (..), Column, ZRange, mkColumn, mkZRange, materialIdString)
-import Hetoimasia.Terrain.Shape (cornerMaskValue, shapeIdValue)
+import Hetoimasia.Terrain.Shape (cornerMaskValue)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord, tileCoord)
 import Control.Monad (forM_, void, when)
 import Hetoimasia.Terrain.Residency (BusyReason (..), Limits, LimitsSpec (..), RequestId, Revision (..), mkLimits)
@@ -160,8 +160,8 @@ soilOverStone =
   SourceSpec
     { specMaterials = ["soil", "stone"]
     , specLayers =
-        [ LayerSpec {layerMin = Nothing, layerMax = Just (-3), layerMaterial = "stone", layerShape = 0}
-        , LayerSpec {layerMin = Just (-3), layerMax = Just 40, layerMaterial = "soil", layerShape = 0}
+        [ CornerLayerSpec {layerMin = Nothing, layerMax = Just (-3), layerMaterial = "stone", layerCorner = 15}
+        , CornerLayerSpec {layerMin = Just (-3), layerMax = Just 40, layerMaterial = "soil", layerCorner = 15}
         ]
     , specPatches = []
     }
@@ -360,17 +360,15 @@ layered ∷ [(Maybe Integer, Maybe Integer, String, Int)] → [PatchSpec] → So
 layered layers patches =
   SourceSpec
     { specMaterials = foldr (\m acc → if m `elem` acc then acc else m : acc) [] [m | (_, _, m, _) ← layers]
-    , specLayers = [LayerSpec lo hi m shape | (lo, hi, m, shape) ← layers]
+    , specLayers = [CornerLayerSpec lo hi m shape | (lo, hi, m, shape) ← layers]
     , specPatches = patches
     }
 
--- | The material and shape of a cell, or nothing for air. A corner mask @m@ is the shape @16 + m@, so a
--- corner value never equals a side value.
+-- | The material and corner mask of a cell, or nothing for air.
 cellMaterial ∷ Cell → Maybe (String, Int)
 cellMaterial = \case
   Air → Nothing
-  Solid m s → Just (materialIdString m, shapeIdValue s)
-  CornerSolid m mask → Just (materialIdString m, 16 + cornerMaskValue mask)
+  CornerSolid m mask → Just (materialIdString m, cornerMaskValue mask)
 
 -- | What a cell should hold, worked out from the definition and the removed
 -- cells alone, sharing no code with the library.
@@ -379,15 +377,12 @@ expectedMaterial spec removed at'@(x, y, z)
   | at' `elem` removed = Nothing
   | otherwise = case [value | PatchSpec px py lo hi value ← specPatches spec, px == x, py == y, lo <= z, z < hi] of
       (SpecAir : _) → Nothing
-      (SpecSolid m shape : _) → Just (m, shape)
-      (SpecCorner m mask : _) → if mask == 0 then Nothing else Just (m, 16 + mask)
+      (SpecCorner m mask : _) → if mask == 0 then Nothing else Just (m, mask)
       [] → case [layerValue l | l ← specLayers spec, maybe True (<= z) (layerMin l), maybe True (z <) (layerMax l)] of
         (found : _) → found
         [] → Nothing
   where
-    layerValue l = case l of
-      LayerSpec {} → Just (layerMaterial l, layerShape l)
-      CornerLayerSpec {} → if layerCorner l == 0 then Nothing else Just (layerMaterial l, 16 + layerCorner l)
+    layerValue l = if layerCorner l == 0 then Nothing else Just (layerMaterial l, layerCorner l)
 
 -- | The four cells a tight extent of 2 x 1 x 2 allows in a region, as world tiles.
 localCells ∷ RegionCoord → [(Integer, Integer, Integer)]

@@ -1050,7 +1050,7 @@ decide editStep svc st rid = \case
                         let tiles = packedTiles request
                          in admitEdit lease (Just (replacePrecondition request)) (CReplace request) (editDemands tiles) (\here revision → R.SubmitReplacement rid here revision tiles)
                 _ → pure invalid
-  -- A NARROWING is refused before admission when the pair is no narrowing (air, a side identity other than 0, a corner solid of
+  -- A NARROWING is refused before admission when the pair is no narrowing (air, a corner solid of
   -- mask 0, a target that equals or adds to the observed corners): no request, credit or reservation. A well-formed pair is
   -- admitted like a removal, and whether the cell is still the observed one is decided where the content is read.
   SubNarrow lease tile expected target precondition → case liveArena lease of

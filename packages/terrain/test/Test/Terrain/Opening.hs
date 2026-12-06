@@ -3,12 +3,13 @@
 --
 -- Every expectation here is authored independently of the code under test:
 --
--- * the area of each face's opening for all sixteen identities is the hand table
---   'openingAreaTable' in "Test.Terrain.Fixtures";
--- * which points of a face are open air comes from 'topHeight', the height rule
---   stated from the mask bits alone, and from this module's own statement of the
---   face coordinates ('airAt'), sampled on a rational lattice that avoids every
---   boundary of every opening;
+-- * the area of each face's opening for every corner mask is the hand table
+--   'baseAreas' of one mask per rotation class, turned with the walls
+--   ('expectedAreas');
+-- * which points of a face are open air comes from 'topHeight', the reference
+--   height of "Test.Terrain.CornerOracle", and from this module's own statement
+--   of the face coordinates ('airAt'), sampled on a rational lattice that avoids
+--   every boundary of every opening;
 -- * the area two neighbors share is integrated here, exactly, from the two
 --   height functions along the shared edge ('sharedArea');
 -- * a quarter turn of a tile offset, of a face and of a point is restated here
@@ -20,22 +21,26 @@ module Test.Terrain.Opening (spec) where
 import Control.Monad (forM_)
 import Data.List (sort)
 import qualified Data.Map.Strict as Map
+import Data.Maybe (fromMaybe)
 import qualified Data.Set as Set
 import Hetoimasia.Terrain.Coordinate
 import Hetoimasia.Terrain.Geometry
 import Hetoimasia.Terrain.Opening
 import Hetoimasia.Terrain.Shape
 import Test.Hspec
-import Test.Terrain.Fixtures (openingAreaTable, topHeight)
+import Test.Terrain.CornerOracle (surfaceHeightReference)
 
 -- ---------------------------------------------------------------------------
 -- Small helpers
 
-shape ∷ Int → ShapeId
-shape value = either (error . show) id (mkShapeId value)
-
+-- | The openings of a corner mask, 1 to 15; mask 15 is the sealed block.
 openings ∷ Int → CellOpenings
-openings = shapeOpenings . shape
+openings = keyOpenings . cornerKey
+
+-- | The height of a corner mask's surface at a point of the cell, from the
+-- reference, stated from the mask bits alone.
+topHeight ∷ Int → Rational → Rational → Rational
+topHeight mask x y = fromMaybe (error "topHeight: air has no surface") (surfaceHeightReference mask x y)
 
 tile ∷ Integer → Integer → Integer → TileCoord
 tile x y z = either (error . show) id (tileCoord x y z)
@@ -54,6 +59,10 @@ only _ = error "expected exactly one element"
 -- West, bottom.
 faceOrder ∷ [FaceKind]
 faceOrder = [TopFace, WallFace North, WallFace East, WallFace South, WallFace West, BottomFace]
+
+-- | The position of a face in 'faceOrder'.
+faceIndex ∷ FaceKind → Int
+faceIndex face = length (takeWhile (/= face) faceOrder)
 
 -- | The total area of the portals of a cell on a face.
 faceArea ∷ CellOpenings → FaceKind → Rational
@@ -81,17 +90,17 @@ dropTo (WallFace East) (V3 _ y z) = (y, z)
 dropTo TopFace (V3 x y _) = (x, y)
 dropTo BottomFace (V3 x y _) = (x, y)
 
--- | Whether a face point is open air (strictly above the solid) for an identity,
+-- | Whether a face point is open air (strictly above the solid) for a mask,
 -- from the height rule alone. The top is open where the solid is below the cell's
--- top, and the bottom is never open.
+-- top, and the bottom is open where the solid has no thickness.
 airAt ∷ Int → FaceKind → P2 → Bool
-airAt identity face (u, v) = case face of
-  WallFace North → v > topHeight identity u 0
-  WallFace South → v > topHeight identity u 1
-  WallFace West → v > topHeight identity 0 u
-  WallFace East → v > topHeight identity 1 u
-  TopFace → topHeight identity u v < 1
-  BottomFace → False
+airAt mask face (u, v) = case face of
+  WallFace North → v > topHeight mask u 0
+  WallFace South → v > topHeight mask u 1
+  WallFace West → v > topHeight mask 0 u
+  WallFace East → v > topHeight mask 1 u
+  TopFace → topHeight mask u v < 1
+  BottomFace → topHeight mask u v == 0
 
 -- | Sample points of a face, none of them on any boundary a catalog opening can
 -- have: 16 odd multiples of 1/32 against 16 numerators of the form 4j + 3 over 64.
@@ -134,58 +143,52 @@ spec = describe "Openings" $ do
   cornerBankSpec
   cornerMatchingSpec
 
--- | The openings of all sixteen identities in all four orientations.
+-- | The openings of the corner masks in the four orientations.
 catalogSpec ∷ Spec
-catalogSpec = describe "the openings of the sixteen identities in the four orientations" $ do
+catalogSpec = describe "the openings of the corner masks in the four orientations" $ do
   it "lists the cell faces in the order the tables use" $
     cellFaces `shouldBe` faceOrder
-  forM_ [0 .. 15] $ \identity →
+  forM_ [1 .. 15] $ \mask →
     forM_ [0 .. 3] $ \count →
-      it ("opens identity " <> show identity <> " turned " <> show count <> " time(s) exactly as the independent tables and height rule say") $ do
-        let turned = rotateShape (turns count) (shape identity)
-            target = shapeIdValue turned
-            ops = shapeOpenings turned
-        -- The area of each face's opening is the table row of the turned identity,
-        -- and it is also the original identity's area on the face that turned into it.
-        map (faceArea ops) faceOrder `shouldBe` openingAreaTable !! target
+      it ("opens mask " <> show mask <> " turned " <> show count <> " time(s) exactly as the hand table and the reference height say") $ do
+        let target = turnMask count mask
+            ops = openings target
+        -- The area of each face's opening is the table row of the turned mask,
+        -- and it is also the original mask's area on the face that turned into it.
+        map (faceArea ops) faceOrder `shouldBe` expectedAreas target
         map (faceArea ops) faceOrder
-          `shouldBe` [openingAreaTable !! identity !! faceIndex (turnFace (4 - count) face) | face ← faceOrder]
-        -- The region itself is open air exactly where the height rule says.
+          `shouldBe` [expectedAreas mask !! faceIndex (turnFace (4 - count) face) | face ← faceOrder]
+        -- The region itself is open air exactly where the reference height says.
         [(face, p) | face ← faceOrder, p ← lattice, faceHolds ops face p /= airAt target face p] `shouldBe` []
-  it "gives a sealed block no portal at all, and every other identity a portal on its top" $
-    forM_ [0 .. 15] $ \identity → do
-      let ops = openings identity
-      null (cellPortals ops) `shouldBe` (identity == 0)
-      null (portalsOn TopFace ops) `shouldBe` (identity == 0)
-      -- No catalog shape has a bottom opening of positive area.
-      portalsOn BottomFace ops `shouldBe` []
-  it "keeps a selected side open above its base and an unselected side partly open or sealed by the height function" $ do
-    -- N (identity 1): fully open north, sealed south, triangular east and west of
+  it "gives the sealed block no portal at all, and every other mask a portal on its top" $
+    forM_ [1 .. 15] $ \mask → do
+      let ops = openings mask
+      null (cellPortals ops) `shouldBe` (mask == 15)
+      null (portalsOn TopFace ops) `shouldBe` (mask == 15)
+  it "keeps the lowered side of a slope open above its base and the raised side sealed" $ do
+    -- Mask 12 (the surface z = y): fully open north, sealed south, triangular east and west of
     -- area 1/2, top 1.
-    map (faceArea (openings 1)) [WallFace North, WallFace South, WallFace East, WallFace West, TopFace]
+    map (faceArea (openings 12)) [WallFace North, WallFace South, WallFace East, WallFace West, TopFace]
       `shouldBe` [1, 0, 1 / 2, 1 / 2, 1]
-    -- NS: the unselected east and west are partly open, not sealed.
-    map (faceArea (openings 5)) [WallFace East, WallFace West] `shouldBe` [3 / 4, 3 / 4]
-    -- ID 15: every side and the top fully open, the bottom not at all.
-    map (faceArea (openings 15)) faceOrder `shouldBe` [1, 1, 1, 1, 1, 0]
+    -- Mask 5 (the valley on the anti-diagonal): every side half open, the top fully open, no bottom opening.
+    map (faceArea (openings 5)) faceOrder `shouldBe` [1, 1 / 2, 1 / 2, 1 / 2, 1 / 2, 0]
+    -- Mask 15: nothing is open.
+    map (faceArea (openings 15)) faceOrder `shouldBe` replicate 6 0
   it "states the exact corners of simple openings" $ do
     let corners ops face = sort (map sort (openingPieces (portalOpening (single (portalsOn face ops)))))
         square = [(0, 0), (0, 1), (1, 0), (1, 1)]
-    -- N: the east and west openings are the triangle above z = y.
-    corners (openings 1) (WallFace East) `shouldBe` [[(0, 0), (0, 1), (1, 1)]]
-    corners (openings 1) (WallFace West) `shouldBe` [[(0, 0), (0, 1), (1, 1)]]
-    corners (openings 1) (WallFace North) `shouldBe` [square]
-    corners (openings 1) TopFace `shouldBe` [square]
-    -- NE: the south opening is the triangle above z = 1 - x.
-    corners (openings 3) (WallFace South) `shouldBe` [[(0, 1), (1, 0), (1, 1)]]
-    corners (openings 3) (WallFace West) `shouldBe` [[(0, 0), (0, 1), (1, 1)]]
-    -- ID 15: every side and the top is the whole face.
-    forM_ [WallFace North, WallFace East, WallFace South, WallFace West, TopFace] $ \face →
-      corners (openings 15) face `shouldBe` [square]
+    -- Mask 12 (z = y): the east and west openings are the triangle above z = y.
+    corners (openings 12) (WallFace East) `shouldBe` [[(0, 0), (0, 1), (1, 1)]]
+    corners (openings 12) (WallFace West) `shouldBe` [[(0, 0), (0, 1), (1, 1)]]
+    corners (openings 12) (WallFace North) `shouldBe` [square]
+    corners (openings 12) TopFace `shouldBe` [square]
+    -- Mask 9 (z = 1 - x): the south opening is the triangle above z = 1 - x.
+    corners (openings 9) (WallFace South) `shouldBe` [[(0, 1), (1, 0), (1, 1)]]
+    corners (openings 9) (WallFace East) `shouldBe` [square]
   it "splits every opening into convex pieces with area and no common interior" $
-    forM_ [0 .. 15] $ \identity →
+    forM_ [1 .. 15] $ \mask →
       forM_ faceOrder $ \face →
-        forM_ (portalsOn face (openings identity)) $ \portal → do
+        forM_ (portalsOn face (openings mask)) $ \portal → do
           let pieces = openingPieces (portalOpening portal)
           forM_ pieces $ \piece → do
             length piece `shouldSatisfy` (>= 3)
@@ -194,7 +197,6 @@ catalogSpec = describe "the openings of the sixteen identities in the four orien
           -- No sample point is in two pieces.
           [p | p ← lattice, length [() | piece ← pieces, inside piece p] > 1] `shouldBe` []
   where
-    faceIndex face = length (takeWhile (/= face) faceOrder)
     single (x : _) = x
     single [] = error "no portal on the face"
     signedArea piece = sum (zipWith (\(a, b) (c, d) → a * d - b * c) piece (drop 1 piece <> take 1 piece)) / 2
@@ -204,32 +206,32 @@ catalogSpec = describe "the openings of the sixteen identities in the four orien
 -- | Components are explicit and every portal belongs to one.
 componentSpec ∷ Spec
 componentSpec = describe "empty components" $ do
-  it "gives a sealed block no component and every other identity exactly one" $
-    map (length . cellComponents . openings) [0 .. 15] `shouldBe` 0 : replicate 15 1
+  it "gives the sealed block no component and every other mask exactly one" $
+    map (length . cellComponents . openings) [1 .. 15] `shouldBe` replicate 14 1 ++ [0]
   it "lists a component's portals, owned by that component, in face order" $
-    forM_ [1 .. 15] $ \identity →
-      forM_ (cellComponents (openings identity)) $ \component → do
+    forM_ [1 .. 15] $ \mask →
+      forM_ (cellComponents (openings mask)) $ \component → do
         map portalComponent (componentPortals component) `shouldSatisfy` all (== componentIndex component)
-        map portalFace (componentPortals component) `shouldBe` [face | face ← faceOrder, faceArea (openings identity) face > 0]
-        concatMap componentPortals (cellComponents (openings identity)) `shouldBe` cellPortals (openings identity)
-  it "has full air as one component open over the whole of all six faces, with no shape" $ do
+        map portalFace (componentPortals component) `shouldBe` [face | face ← faceOrder, faceArea (openings mask) face > 0]
+        concatMap componentPortals (cellComponents (openings mask)) `shouldBe` cellPortals (openings mask)
+  it "has full air as one component open over the whole of all six faces, with no key" $ do
     length (cellComponents airOpenings) `shouldBe` 1
-    openingsShape airOpenings `shouldBe` Nothing
+    openingsKey airOpenings `shouldBe` Nothing
     map (faceArea airOpenings) faceOrder `shouldBe` replicate 6 1
-    openingsShape (openings 7) `shouldBe` Just (shape 7)
-  it "is connected: the empty space above the solid is one region (a flood fill on an eighth-cell grid)" $
-    forM_ [1 .. 15] $ \identity →
-      componentsOfGrid identity `shouldBe` 1
+    openingsKey (openings 7) `shouldBe` Just (cornerKey 7)
+  it "is connected: the empty space above the solid is one region (a flood fill on an eighth-cell grid), and none above the full block" $
+    forM_ [1 .. 15] $ \mask →
+      componentsOfGrid mask `shouldBe` (if mask == 15 then 0 else 1)
   where
     -- Independent check of the one-component claim. The empty region is
     -- discretized into cubes of side 1/8 whose centers are strictly above the
     -- height function, and the face-sharing connected components are counted.
     componentsOfGrid ∷ Int → Int
-    componentsOfGrid identity = go (Set.fromList cubes) 0
+    componentsOfGrid mask = go (Set.fromList cubes) 0
       where
         n = 8 ∷ Int
         center i = (2 * fromIntegral i + 1) / (2 * fromIntegral n) ∷ Rational
-        cubes = [(i, j, k) | i ← [0 .. n - 1], j ← [0 .. n - 1], k ← [0 .. n - 1], center k > topHeight identity (center i) (center j)]
+        cubes = [(i, j, k) | i ← [0 .. n - 1], j ← [0 .. n - 1], k ← [0 .. n - 1], center k > topHeight mask (center i) (center j)]
         go remaining count = case Set.minView remaining of
           Nothing → count
           Just (start, rest) → go (flood rest [start]) (count + 1)
@@ -242,28 +244,28 @@ componentSpec = describe "empty components" $ do
 -- | Rotation of the openings and their face coordinates.
 rotationSpec ∷ Spec
 rotationSpec = describe "quarter turns of the openings" $ do
-  it "restores the original after four turns, for every identity and for air" $ do
-    forM_ [0 .. 15] $ \identity →
-      rotateOpenings (turns 4) (openings identity) `shouldBe` openings identity
-    forM_ [0 .. 15] $ \identity →
-      foldr (.) id (replicate 4 (rotateOpenings (turns 1))) (openings identity) `shouldBe` openings identity
+  it "restores the original after four turns, for every mask and for air" $ do
+    forM_ [1 .. 15] $ \mask →
+      observe (rotateOpenings (turns 4) (openings mask)) `shouldBe` observe (openings mask)
+    forM_ [1 .. 15] $ \mask →
+      observe (foldr (.) id (replicate 4 (rotateOpenings (turns 1))) (openings mask)) `shouldBe` observe (openings mask)
     rotateOpenings (turns 1) airOpenings `shouldBe` airOpenings
-  it "is the openings of the turned shape, and so adds up like the turns do" $
-    forM_ [0 .. 15] $ \identity →
+  it "is the openings of the turned key, and so adds up like the turns do" $
+    forM_ [1 .. 15] $ \mask →
       forM_ [0 .. 3] $ \count → do
-        rotateOpenings (turns count) (openings identity) `shouldBe` shapeOpenings (rotateShape (turns count) (shape identity))
-        rotateOpenings (turns 1) (rotateOpenings (turns count) (openings identity))
-          `shouldBe` rotateOpenings (turns (count + 1)) (openings identity)
+        observe (rotateOpenings (turns count) (openings mask)) `shouldBe` observe (keyOpenings (rotateKey (turns count) (cornerKey mask)))
+        observe (rotateOpenings (turns 1) (rotateOpenings (turns count) (openings mask)))
+          `shouldBe` observe (rotateOpenings (turns (count + 1)) (openings mask))
   it "moves a point of an opening to the same place on the turned face, using the tests' own turn" $
-    forM_ [0 .. 15] $ \identity →
+    forM_ [1 .. 15] $ \mask →
       forM_ [1 .. 3] $ \count →
         forM_ faceOrder $ \face → do
-          let turnedOps = rotateOpenings (turns count) (openings identity)
+          let turnedOps = rotateOpenings (turns count) (openings mask)
               turnedFace = turnFace count face
               move = dropTo turnedFace . (!! count) . iterate quarter . liftTo face
           [ p
             | p ← lattice
-            , faceHolds (openings identity) face p /= faceHolds turnedOps turnedFace (move p)
+            , faceHolds (openings mask) face p /= faceHolds turnedOps turnedFace (move p)
             ]
             `shouldBe` []
   it "turns the vertical order of the faces with the sides and leaves the top and bottom" $ do
@@ -272,38 +274,39 @@ rotationSpec = describe "quarter turns of the openings" $ do
     oppositeFace (WallFace East) `shouldBe` WallFace West
     forM_ faceOrder $ \face → oppositeFace (oppositeFace face) `shouldBe` face
     forM_ [0 .. 3] $ \count → forM_ faceOrder $ \face → rotateFace (turns count) face `shouldBe` turnFace count face
-  it "leaves the authored shape identity alone: a view facing selects the turned openings and the world's are recovered" $
+  it "leaves the world key alone: a view facing selects the turned openings and the world's are recovered" $
     forM_ allViewFacings $ \facing →
-      forM_ [0 .. 15] $ \identity → do
-        -- What a view at the facing sees is the openings of its selected mask ...
-        rotateOpenings (facingTurns facing) (openings identity) `shouldBe` shapeOpenings (viewShape facing (shape identity))
-        -- ... and the world shape, and with it every connection, is unchanged and recoverable.
-        rotateOpenings (inverseTurns (facingTurns facing)) (shapeOpenings (viewShape facing (shape identity)))
-          `shouldBe` openings identity
-        openingsShape (openings identity) `shouldBe` Just (shape identity)
+      forM_ [1 .. 15] $ \mask → do
+        let selected = rotateKey (facingTurns facing) (cornerKey mask)
+        -- What a view at the facing sees is the openings of its selected key ...
+        observe (rotateOpenings (facingTurns facing) (openings mask)) `shouldBe` observe (keyOpenings selected)
+        -- ... and the world key, and with it every connection, is unchanged and recoverable.
+        observe (rotateOpenings (inverseTurns (facingTurns facing)) (keyOpenings selected)) `shouldBe` observe (openings mask)
+        openingsKey (openings mask) `shouldBe` Just (cornerKey mask)
 
 -- ---------------------------------------------------------------------------
 -- Shared areas
 
--- | The height of an identity's solid at the point of a face with parameter @t@
+-- | The height of a mask's surface at the point of a face with parameter @t@
 -- along the shared edge, for the four sides.
 edgeHeight ∷ Int → FaceKind → Rational → Rational
-edgeHeight identity face t = case face of
-  WallFace North → topHeight identity t 0
-  WallFace South → topHeight identity t 1
-  WallFace West → topHeight identity 0 t
-  WallFace East → topHeight identity 1 t
+edgeHeight mask face t = case face of
+  WallFace North → topHeight mask t 0
+  WallFace South → topHeight mask t 1
+  WallFace West → topHeight mask 0 t
+  WallFace East → topHeight mask 1 t
   _ → error "not a side"
 
 -- | The exact area two neighbors' openings share across a side: the integral of
--- one less the higher of the two heights along the edge. Both heights are linear
--- on each half of the edge, as is their maximum, so the trapezoid rule on each
--- half is exact.
+-- one less the higher of the two heights along the edge. Each height is linear
+-- along an edge, from its corner at one end to its corner at the other, so their
+-- maximum is linear on each half of the edge (the two lines can cross only at its
+-- middle) and the trapezoid rule on each half is exact.
 sharedArea ∷ Int → FaceKind → Int → Rational
-sharedArea identity face other =
+sharedArea mask face other =
   sum [(g a + g b) / 2 * (b - a) | (a, b) ← [(0, 1 / 2), (1 / 2, 1)]]
   where
-    g t = 1 - max (edgeHeight identity face t) (edgeHeight other (oppositeSide face) t)
+    g t = 1 - max (edgeHeight mask face t) (edgeHeight other (oppositeSide face) t)
     oppositeSide f = case f of
       WallFace North → WallFace South
       WallFace South → WallFace North
@@ -322,14 +325,14 @@ at ∷ (Integer, Integer, Integer) → (Integer, Integer, Integer) → TileCoord
 at (x, y, z) (dx, dy, dz) = tile (x + dx) (y + dy) (z + dz)
 
 sharedAreaSpec ∷ Spec
-sharedAreaSpec = describe "connections between neighbors of every pair of identities" $ do
+sharedAreaSpec = describe "connections between neighbors of every pair of corner masks" $ do
   forM_ [WallFace North, WallFace East, WallFace South, WallFace West] $ \face →
-    it ("across the " <> show face <> " side the library finds exactly the area integrated independently, for all 256 pairs") $ do
+    it ("across the " <> show face <> " side the library finds exactly the area integrated independently, for all 225 pairs") $ do
       let origin = tile 0 0 0
           neighbour = at (0, 0, 0) (stepOf face)
           found a b = connectCells origin (openings a) neighbour (openings b)
-      forM_ [0 .. 15] $ \a →
-        forM_ [0 .. 15] $ \b → do
+      forM_ [1 .. 15] $ \a →
+        forM_ [1 .. 15] $ \b → do
           let expected = sharedArea a face b
               connections = found a b
           (a, b, map connectionArea connections) `shouldBe` (a, b, [expected | expected > 0])
@@ -339,17 +342,17 @@ sharedAreaSpec = describe "connections between neighbors of every pair of identi
             componentRefTile (connectionTo c) `shouldBe` neighbour
             connectionRegion c `shouldSatisfy` (not . null)
   it "connects across the top and the bottom only through the top opening of the lower cell and the bottom opening of the upper one" $
-    forM_ [0 .. 15] $ \lower →
-      forM_ [0 .. 15] $ \upper → do
-        let below = tile 0 0 0
-            above = tile 0 0 1
-        -- An occupied cell has no bottom opening, so two occupied cells never connect.
-        map connectionArea (connectCells below (openings lower) above (openings upper)) `shouldBe` []
-        map connectionArea (connectCells above (openings upper) below (openings lower)) `shouldBe` []
-        -- Air above an occupied cell meets its whole top opening; air below one never does.
-        map connectionArea (connectCells below (openings lower) above airOpenings) `shouldBe` [1 | lower /= 0]
-        map connectionArea (connectCells above airOpenings below (openings lower)) `shouldBe` [1 | lower /= 0]
-        map connectionArea (connectCells below airOpenings above (openings upper)) `shouldBe` []
+    forM_ [1 .. 15] $ \lower → do
+      let below = tile 0 0 0
+          above = tile 0 0 1
+      -- Air above an occupied cell meets its whole top opening; air below one meets its bottom opening and nothing else.
+      map connectionArea (connectCells below (openings lower) above airOpenings) `shouldBe` [a | a ← [faceArea (openings lower) TopFace], a > 0]
+      map connectionArea (connectCells above airOpenings below (openings lower)) `shouldBe` [a | a ← [faceArea (openings lower) TopFace], a > 0]
+      map connectionArea (connectCells above (openings lower) below airOpenings) `shouldBe` [a | a ← [faceArea (openings lower) BottomFace], a > 0]
+      map connectionArea (connectCells below airOpenings above (openings lower)) `shouldBe` [a | a ← [faceArea (openings lower) BottomFace], a > 0]
+      -- A sealed block above or below another sealed block never connects.
+      connectCells below (openings 15) above (openings lower) `shouldBe` []
+      connectCells above (openings lower) below (openings 15) `shouldBe` []
   it "joins air to air across all six directions with the whole shared face, naming the direction" $
     forM_ faceOrder $ \face → do
       let origin = tile 3 (-4) 5
@@ -374,15 +377,15 @@ sharedAreaSpec = describe "connections between neighbors of every pair of identi
 
 exampleSpec ∷ Spec
 exampleSpec = describe "worked examples with exact rational areas and regions" $ do
-  let ramp = 1
-      southRamp = 4
-      block = 0
+  let ramp = 12
+      southRamp = 3
+      block = 15
       across a b = connectCells (tile 0 0 0) (openings a) (tile 1 0 0) (openings b)
-  it "gives adjacent N and N cells across X a shared opening of area 1/2, the triangle above z = y" $ do
+  it "gives adjacent mask 12 cells across X a shared opening of area 1/2, the triangle above z = y" $ do
     let c = only (across ramp ramp)
     connectionArea c `shouldBe` 1 / 2
     map sort (connectionRegion c) `shouldBe` [sort [point 1 0 0, point 1 1 1, point 1 0 1]]
-  it "gives adjacent N and S cells across X an overlap of 1/4 although each opening has area 1/2" $ do
+  it "gives adjacent mask 12 and mask 3 cells across X an overlap of 1/4 although each opening has area 1/2" $ do
     faceArea (openings ramp) (WallFace East) `shouldBe` 1 / 2
     faceArea (openings southRamp) (WallFace West) `shouldBe` 1 / 2
     let c = only (across ramp southRamp)
@@ -399,15 +402,14 @@ exampleSpec = describe "worked examples with exact rational areas and regions" $
   it "meets air over the whole of a ramp's east opening" $
     map connectionArea (connectCells (tile 0 0 0) (openings ramp) (tile 1 0 0) airOpenings) `shouldBe` [1 / 2]
   it "meets air over the whole of the west opening of a ramp that is open there" $
-    map connectionArea (connectCells (tile 0 0 0) airOpenings (tile 1 0 0) (openings 8)) `shouldBe` [1]
+    map connectionArea (connectCells (tile 0 0 0) airOpenings (tile 1 0 0) (openings 6)) `shouldBe` [1]
   it "does not connect a face the ramp has sealed" $ do
-    -- E (identity 2) is as high as the cell on its west side: sealed to its west neighbor.
-    faceArea (openings 2) (WallFace West) `shouldBe` 0
-    connectCells (tile 0 0 0) airOpenings (tile 1 0 0) (openings 2) `shouldBe` []
-  it "keeps the connections of an ID 15 peak through all four sides and the top" $
+    -- Mask 9 (z = 1 - x) is as high as the cell on its west side: sealed to its west neighbor.
+    faceArea (openings 9) (WallFace West) `shouldBe` 0
+    connectCells (tile 0 0 0) airOpenings (tile 1 0 0) (openings 9) `shouldBe` []
+  it "keeps the sealed block's connections to nothing, through all six faces" $
     forM_ faceOrder $ \face →
-      map connectionArea (connectCells (tile 0 0 0) (openings 15) (at (0, 0, 0) (stepOf face)) airOpenings)
-        `shouldBe` [1 | face /= BottomFace]
+      connectCells (tile 0 0 0) (openings 15) (at (0, 0, 0) (stepOf face)) airOpenings `shouldBe` []
   it "reports the connection with exact world coordinates at the supported extremes" $ do
     let top = axisMaxValue
         a = tile (top - 1) (-5) 7
@@ -461,8 +463,8 @@ contactSpec = describe "zero-width contact" $ do
   it "does not connect a face of one axis with a face of another" $
     connectPortals (east (tile 0 0 0)) (airPortal (tile 1 0 0) (WallFace North)) `shouldBe` Nothing
   it "connects a partly open portal over exactly the overlap, and not when only its top edge touches the next level" $ do
-    -- The South portal of a W ramp is the triangle above z = x, of area 1/2.
-    let ramp t = only [p | p ← placePortals t (openings 8), portalFace (placedPortal p) == WallFace South]
+    -- The South portal of a mask 6 ramp is the triangle above z = x, of area 1/2.
+    let ramp t = only [p | p ← placePortals t (openings 6), portalFace (placedPortal p) == WallFace South]
         flat t = airPortal t (WallFace North)
     fmap connectionArea (connectPortals (ramp (tile 0 0 0)) (flat (tile 0 1 0))) `shouldBe` Just (1 / 2)
     -- One level up the whole North face of the air cell starts at z = 1, where the triangle's top edge ends.
@@ -476,11 +478,11 @@ data Content = Air | Shape Int
 
 contentOpenings ∷ Content → CellOpenings
 contentOpenings Air = airOpenings
-contentOpenings (Shape identity) = openings identity
+contentOpenings (Shape mask) = openings mask
 
 turnContent ∷ Int → Content → Content
 turnContent _ Air = Air
-turnContent count (Shape identity) = Shape (shapeIdValue (rotateShape (turns count) (shape identity)))
+turnContent count (Shape mask) = Shape (turnMask count mask)
 
 type Layout = [((Integer, Integer, Integer), Content)]
 
@@ -539,8 +541,8 @@ pathSpec = describe "paths through the empty space of neighboring cells" $ do
   let aOffset = (0, 0, 0)
       cOffset = (1, 1, 0)
       layoutWith b = [((0, 0, 0), Air), ((1, 0, 0), b), ((1, 1, 0), Air)]
-      -- W (identity 8): open to the west above the base, partly open to the south.
-      through = layoutWith (Shape 8)
+      -- Mask 6 (z = x): open to the west above the base, partly open to the south.
+      through = layoutWith (Shape 6)
       everywhere check = forM_ bases $ \base → forM_ [0 .. 3] $ \count → check base count
   it "turns through the empty region above a ramp into the diagonal cavity, in every orientation and placement" $
     everywhere $ \base count →
@@ -549,51 +551,51 @@ pathSpec = describe "paths through the empty space of neighboring cells" $ do
     connectCells (tile 0 0 0) airOpenings (tile 1 1 0) airOpenings `shouldBe` []
   it "is sealed by a full block in place of the ramp" $
     everywhere $ \base count →
-      reachesTurned base count (layoutWith (Shape 0)) aOffset cOffset `shouldBe` False
+      reachesTurned base count (layoutWith (Shape 15)) aOffset cOffset `shouldBe` False
   it "is blocked by a ramp whose open side faces away from A" $
     everywhere $ \base count →
-      -- E (identity 2) is as high as the cell on its west side.
-      reachesTurned base count (layoutWith (Shape 2)) aOffset cOffset `shouldBe` False
+      -- Mask 9 (z = 1 - x) is as high as the cell on its west side.
+      reachesTurned base count (layoutWith (Shape 9)) aOffset cOffset `shouldBe` False
   it "is blocked by the ramp turned so that its lowered side does not face A, whatever the facing" $
     everywhere $ \base count →
-      forM_ [0 .. 15] $ \identity → do
-        let openToA = faceArea (openings identity) (WallFace West) > 0
-            openToC = faceArea (openings identity) (WallFace South) > 0
-        reachesTurned base count (layoutWith (Shape identity)) aOffset cOffset `shouldBe` (openToA && openToC)
+      forM_ [1 .. 15] $ \mask → do
+        let openToA = faceArea (openings mask) (WallFace West) > 0
+            openToC = faceArea (openings mask) (WallFace South) > 0
+        reachesTurned base count (layoutWith (Shape mask)) aOffset cOffset `shouldBe` (openToA && openToC)
   it "does not take a missing tile for air: an unavailable ramp tile joins nothing, a known empty one does" $
     everywhere $ \base count → do
       reachesTurned base count [((0, 0, 0), Air), ((1, 1, 0), Air)] aOffset cOffset `shouldBe` False
       reachesTurned base count (layoutWith Air) aOffset cOffset `shouldBe` True
   it "does not pass between cavities that touch only along an edge, with the face neighbors sealed" $
     everywhere $ \base count →
-      reachesTurned base count [((0, 0, 0), Air), ((1, 0, 0), Shape 0), ((0, 1, 0), Shape 0), ((1, 1, 0), Air)] aOffset cOffset
+      reachesTurned base count [((0, 0, 0), Air), ((1, 0, 0), Shape 15), ((0, 1, 0), Shape 15), ((1, 1, 0), Air)] aOffset cOffset
         `shouldBe` False
   it "does not pass between cavities that touch only at a corner, with the face neighbors sealed" $
     everywhere $ \base count →
       reachesTurned
         base
         count
-        [((0, 0, 0), Air), ((1, 0, 0), Shape 0), ((0, 1, 0), Shape 0), ((0, 0, 1), Shape 0), ((1, 1, 0), Shape 0), ((0, 1, 1), Shape 0), ((1, 0, 1), Shape 0), ((1, 1, 1), Air)]
+        [((0, 0, 0), Air), ((1, 0, 0), Shape 15), ((0, 1, 0), Shape 15), ((0, 0, 1), Shape 15), ((1, 1, 0), Shape 15), ((0, 1, 1), Shape 15), ((1, 0, 1), Shape 15), ((1, 1, 1), Air)]
         aOffset
         (1, 1, 1)
         `shouldBe` False
-  -- Down through the open top of an ID 15 peak and out through its east side.
+  -- Down through the open top of a mask 12 slope and out through its east side.
   let down b = [((0, 0, 1), Air), ((0, 0, 0), b), ((1, 0, 0), Air)]
-  it "enters the empty space above a peak from above and leaves it through a side, across a vertical-region seam" $ do
+  it "enters the empty space above a slope from above and leaves it through a side, across a vertical-region seam" $ do
     forM_ bases $ \base → forM_ [0 .. 3] $ \count →
-      reachesTurned base count (down (Shape 15)) (0, 0, 1) (1, 0, 0) `shouldBe` True
+      reachesTurned base count (down (Shape 12)) (0, 0, 1) (1, 0, 0) `shouldBe` True
     -- The placement used really does cross a vertical region boundary and a chunk boundary.
     let (_, local0) = decomposeTile (tile 15 15 31)
         (_, local1) = decomposeTile (tile 16 15 32)
     (localZ local0, localZ local1) `shouldBe` (31, 0)
     (localX local0, localX local1) `shouldBe` (15, 0)
     regionOf (tile 15 15 31) `shouldNotBe` regionOf (tile 16 15 32)
-  it "is sealed from below: a peak has no bottom opening" $
+  it "is sealed from below: a mask 12 slope has no bottom opening" $
     forM_ bases $ \base → forM_ [0 .. 3] $ \count →
-      reachesTurned base count [((0, 0, -1), Air), ((0, 0, 0), Shape 15), ((1, 0, 0), Air)] (0, 0, -1) (1, 0, 0) `shouldBe` False
-  it "is sealed by a full block in place of the peak" $
+      reachesTurned base count [((0, 0, -1), Air), ((0, 0, 0), Shape 12), ((1, 0, 0), Air)] (0, 0, -1) (1, 0, 0) `shouldBe` False
+  it "is sealed by a full block in place of the slope" $
     forM_ bases $ \base → forM_ [0 .. 3] $ \count →
-      reachesTurned base count (down (Shape 0)) (0, 0, 1) (1, 0, 0) `shouldBe` False
+      reachesTurned base count (down (Shape 15)) (0, 0, 1) (1, 0, 0) `shouldBe` False
   where
     regionOf = fst . decomposeTile
 
@@ -602,68 +604,54 @@ pathSpec = describe "paths through the empty space of neighboring cells" $ do
 
 agreementSpec ∷ Spec
 agreementSpec = describe "agreement with point and ray queries" $ do
-  it "classifies a face point strictly inside a portal as exterior and a sealed one as boundary, for every identity" $
-    forM_ [0 .. 15] $ \identity →
+  it "classifies a face point strictly inside a portal as exterior and a sealed one as boundary, for every mask" $
+    forM_ [1 .. 15] $ \mask →
       forM_ faceOrder $ \face →
         [ (face, p, held)
           | p ← lattice
-          , let held = faceHolds (openings identity) face p
-          , classifyPoint (shapeSolid (shape identity)) (liftTo face p) /= (if held then Exterior else Boundary)
+          , let held = faceHolds (openings mask) face p
+          , classifyKeyPoint (cornerKey mask) (liftTo face p) /= (if held then Exterior else Boundary)
           ]
           `shouldBe` []
   it "agrees with the closed-solid classification on every point of every face, boundaries and seams included" $
     -- A face point is open air exactly when the solid calls the cell point exterior. The grid has step 1/8, so it
-    -- holds the face's edges and corners, the ramp and ridge lines, the base edge, the top edge, the diagonals and the
+    -- holds the face's edges and corners, the ramp and valley lines, the base edge, the top edge, the diagonals and the
     -- seams between the opening's convex pieces.
-    forM_ [0 .. 15] $ \identity →
+    forM_ [1 .. 15] $ \mask →
       forM_ faceOrder $ \face →
-        [ (identity, face, p, held)
+        [ (mask, face, p, held)
           | i ← [0 .. 8 ∷ Integer]
           , j ← [0 .. 8 ∷ Integer]
           , let p = (fromInteger i / 8, fromInteger j / 8)
-          , let held = faceHolds (openings identity) face p
-          , held /= (classifyPoint (shapeSolid (shape identity)) (liftTo face p) == Exterior)
+          , let held = faceHolds (openings mask) face p
+          , held /= (classifyKeyPoint (cornerKey mask) (liftTo face p) == Exterior)
           ]
           `shouldBe` []
-  it "keeps the solid's boundary out of the opening: ramp, ridge, top edge and base edge" $ do
-    let holds identity face p = faceHolds (openings identity) face p
-    -- N, east face: the ramp line z = y is solid boundary, above it is air, below it is sealed.
-    holds 1 (WallFace East) (1 / 2, 1 / 2) `shouldBe` False
-    holds 1 (WallFace East) (1 / 2, 51 / 100) `shouldBe` True
-    holds 1 (WallFace East) (1 / 2, 49 / 100) `shouldBe` False
-    -- NS, east face: the ridge point (1/2, 1/2) is boundary; the seam between the pieces is air.
+  it "keeps the solid's boundary out of the opening: ramp, valley, top edge and sealed block" $ do
+    let holds mask face p = faceHolds (openings mask) face p
+    -- Mask 12, east face: the ramp line z = y is solid boundary, above it is air, below it is sealed.
+    holds 12 (WallFace East) (1 / 2, 1 / 2) `shouldBe` False
+    holds 12 (WallFace East) (1 / 2, 51 / 100) `shouldBe` True
+    holds 12 (WallFace East) (1 / 2, 49 / 100) `shouldBe` False
+    -- Mask 5, east face: the valley's wall line z = y is boundary too, and a point above it is air.
     holds 5 (WallFace East) (1 / 2, 1 / 2) `shouldBe` False
     holds 5 (WallFace East) (1 / 4, 3 / 4) `shouldBe` True
-    holds 5 (WallFace East) (3 / 4, 3 / 4) `shouldBe` True
-    -- N, top face: the line y = 1 reaches the cell's top, so it is solid; the rest of the top is air.
-    holds 1 TopFace (1 / 2, 1) `shouldBe` False
-    holds 1 TopFace (1 / 2, 99 / 100) `shouldBe` True
-    -- ID 15, east face: the base edge z = 0 is solid; the apex's facets leave everything above it air.
-    holds 15 (WallFace East) (1 / 2, 0) `shouldBe` False
-    holds 15 (WallFace East) (1 / 2, 1 / 100) `shouldBe` True
+    holds 5 (WallFace East) (3 / 4, 1 / 4) `shouldBe` False
+    -- Mask 12, top face: the line y = 1 reaches the cell's top, so it is solid; the rest of the top is air.
+    holds 12 TopFace (1 / 2, 1) `shouldBe` False
+    holds 12 TopFace (1 / 2, 99 / 100) `shouldBe` True
     -- A sealed block is never air, and air always is, edges included.
-    holds 0 (WallFace East) (1 / 2, 1 / 2) `shouldBe` False
-    or [holds 0 face (0, 0) | face ← faceOrder] `shouldBe` False
+    or [holds 15 face p | face ← faceOrder, p ← boundaryGrid] `shouldBe` False
     and [faceHolds airOpenings face p | face ← faceOrder, p ← [(0, 0), (1, 1), (1 / 2, 1 / 2), (0, 1)]] `shouldBe` True
   it "lets a ray through an opening point miss a ramp that is lower there, and stops one at a sealed point" $ do
-    -- N, east face: open where z > y. At y = 3/4: z = 7/8 is open, z = 1/4 is sealed.
-    let solid = shapeSolid (shape 1)
+    -- Mask 12, east face: open where z > y. At y = 3/4: z = 7/8 is open, z = 1/4 is sealed.
+    let key = cornerKey 12
         ray o d = either (error . show) id (mkRay o d)
-    classifyPoint solid (point 1 (3 / 4) (7 / 8)) `shouldBe` Exterior
-    castRay solid (ray (point 2 (3 / 4) (7 / 8)) (point (-1) 0 0)) `shouldBe` Nothing
-    classifyPoint solid (point 1 (3 / 4) (1 / 4)) `shouldBe` Boundary
-    fmap (\h → (hitParameter h, hitPoint h, hitContact h)) (castRay solid (ray (point 2 (3 / 4) (1 / 4)) (point (-1) 0 0)))
+    classifyKeyPoint key (point 1 (3 / 4) (7 / 8)) `shouldBe` Exterior
+    castKeyRay key (ray (point 2 (3 / 4) (7 / 8)) (point (-1) 0 0)) `shouldBe` Nothing
+    classifyKeyPoint key (point 1 (3 / 4) (1 / 4)) `shouldBe` Boundary
+    fmap (\h → (hitParameter h, hitPoint h, hitContact h)) (castKeyRay key (ray (point 2 (3 / 4) (1 / 4)) (point (-1) 0 0)))
       `shouldBe` Just (1, point 1 (3 / 4) (1 / 4), Enters)
-  it "lets a ray through the peak's open side and meets a facet inside the cell" $ do
-    -- ID 15: the east face is open for z > 0, so (y, z) = (1/2, 1/4) is air; the ray meets the west-sloping facet at x = 3/4.
-    let solid = shapeSolid (shape 15)
-        ray o d = either (error . show) id (mkRay o d)
-    classifyPoint solid (point 1 (1 / 2) (1 / 4)) `shouldBe` Exterior
-    openingContains (portalOpening (only (portalsOn (WallFace East) (openings 15)))) (1 / 2, 1 / 4) `shouldBe` True
-    fmap (\h → (hitParameter h, hitPoint h)) (castRay solid (ray (point 2 (1 / 2) (1 / 4)) (point (-1) 0 0)))
-      `shouldBe` Just (5 / 4, point (3 / 4) (1 / 2) (1 / 4))
-    -- Above the apex the ray passes the whole cell.
-    castRay solid (ray (point 2 (1 / 2) (3 / 4)) (point (-1) 0 0)) `shouldBe` Nothing
 
 -- ---------------------------------------------------------------------------
 -- Corner keys (COR-2, #754): portals from the union of the solid's pieces
@@ -720,20 +708,15 @@ expectedAreas mask = case [row rep count | rep ← [1, 3, 5, 7], count ← [0 ..
   [] → error "expectedAreas: a mask outside 1..15"
   where
     row rep count = [baseAreas rep !! faceIndex (turnFace (4 - count) face) | face ← faceOrder]
-    faceIndex face = length (takeWhile (/= face) faceOrder)
 
 cornerCatalogSpec ∷ Spec
 cornerCatalogSpec = describe "the openings of the corner keys" $ do
-  it "gives every occupied key its openings, and a corner key its key rather than air" $ do
+  it "gives every occupied key its openings, and a key rather than air" $ do
     forM_ allShapeKeys $ \key → openingsKey (keyOpenings key) `shouldBe` Just key
     forM_ [1 .. 15] $ \mask → do
       openingsKey (cornerOps mask) `shouldBe` Just (cornerKey mask)
-      openingsShape (cornerOps mask) `shouldBe` Nothing
       cornerOps mask `shouldNotBe` airOpenings
     openingsKey airOpenings `shouldBe` Nothing
-    forM_ [0 .. 15] $ \identity → do
-      observe (keyOpenings (sideKey (shape identity))) `shouldBe` observe (openings identity)
-      openingsKey (openings identity) `shouldBe` Just (sideKey (shape identity))
   forM_ [1 .. 15] $ \mask →
     forM_ [0 .. 3] $ \count →
       it ("opens corner mask " <> show mask <> " turned " <> show count <> " time(s) with the hand areas and exactly the closed pieces' complement") $ do
@@ -775,11 +758,6 @@ cornerCatalogSpec = describe "the openings of the corner keys" $ do
           let turnedOps = rotateOpenings (turns count) (cornerOps mask)
               move = dropTo (turnFace count face) . (!! count) . iterate quarter . liftTo face
           [p | p ← lattice, faceHolds (cornerOps mask) face p /= faceHolds turnedOps (turnFace count face) (move p)] `shouldBe` []
-  it "opens the planar corner masks exactly as the side ramps they equal" $
-    forM_ [(3, 4), (6, 8), (9, 2), (12, 1)] $ \(mask, identity) → do
-      map (faceArea (cornerOps mask)) faceOrder `shouldBe` map (faceArea (openings identity)) faceOrder
-      [(face, p) | face ← faceOrder, p ← lattice <> boundaryGrid, faceHolds (cornerOps mask) face p /= faceHolds (openings identity) face p]
-        `shouldBe` []
   where
     signedArea piece = sum (zipWith (\(a, b) (c, d) → a * d - b * c) piece (drop 1 piece <> take 1 piece)) / 2
     strictlyInside piece p = all (\(a, b) → turnOf a b p > 0) (zip piece (drop 1 piece <> take 1 piece))
@@ -820,7 +798,7 @@ cornerBankSpec = describe "the corner bank, the valleys and the plateau" $ do
     -- ... and from the other side.
     map connectionArea (connectCells origin airOpenings above (cornerOps 1)) `shouldBe` [1 / 2]
   it "leaves the bank's bottom uncovered above a lower full block and forms no void-to-void connection" $
-    forM_ [openings 0, cornerOps 15] $ \block → do
+    forM_ [cornerOps 15] $ \block → do
       connectCells above (cornerOps 1) origin block `shouldBe` []
       connectCells origin block above (cornerOps 1) `shouldBe` []
       -- The uncovered part of the bank's bottom is the exposed part of the block's top.
@@ -876,13 +854,3 @@ cornerMatchingSpec = describe "connections of corner keys" $ do
               shared = [p | p ← lattice, openBy a face p, openBy b (oppositeFace face) p]
           (not (null found), face, a, b) `shouldBe` (not (null shared), face, a, b)
           forM_ found $ \connection → connectionArea connection `shouldSatisfy` (> 0)
-  it "connects a corner key to its side twin's every neighbour with the same areas, in all six directions and both orders" $
-    forM_ [(3, 4), (6, 8), (9, 2), (12, 1)] $ \(mask, identity) →
-      forM_ cellFaces $ \face →
-        forM_ neighbourKeys $ \other → do
-          let toward = at (0, 0, 0) (stepOf face)
-              summary found = sort [(connectionFace c, connectionArea c, componentRefIndex (connectionFrom c), componentRefIndex (connectionTo c)) | c ← found]
-          summary (connectCells origin (cornerOps mask) toward (opensOf other))
-            `shouldBe` summary (connectCells origin (openings identity) toward (opensOf other))
-          summary (connectCells toward (opensOf other) origin (cornerOps mask))
-            `shouldBe` summary (connectCells toward (opensOf other) origin (openings identity))

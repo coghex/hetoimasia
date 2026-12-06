@@ -21,7 +21,7 @@ import Hetoimasia.Terrain.Runtime.Store.Internal.Model
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan (Bounds (..), CapacityWhy (..), Measure (..), PlanRefusal (..), Plan (..), Planned (..), ramTotal, standardBounds)
 import Hetoimasia.Terrain.Runtime.Store.Internal.State (Roots (..), bookkeepingReserve, cfgUsablePages, maxClaimPages, maxEditReads, maxEditWrites, maxRetiredPages, maxWindowBytes, reservePages, txnRamLimit, windowPageBytes)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Tree (Window, readFactOverheadBytes, recordFactBytes, windowInsert)
-import Hetoimasia.Terrain.Shape (CornerMask, mkCornerMask, mkShapeId)
+import Hetoimasia.Terrain.Shape (CornerMask, mkCornerMask)
 import Hetoimasia.Terrain.Source (Source, defaultSourceLimits, mkSource)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan (Delta (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Records (decodeKey)
@@ -41,15 +41,15 @@ tile ∷ Integer → Integer → Integer → TileCoord
 tile x y z = either (error . show) id (tileCoord x y z)
 
 stone, slab ∷ Cell
-stone = Solid (either (error . show) id (mkMaterialId "stone")) (either (error . show) id (mkShapeId 0))
-slab = Solid (either (error . show) id (mkMaterialId "slab")) (either (error . show) id (mkShapeId 0))
+stone = CornerSolid (either (error . show) id (mkMaterialId "stone")) (either (error . show) id (mkCornerMask 15))
+slab = CornerSolid (either (error . show) id (mkMaterialId "slab")) (either (error . show) id (mkCornerMask 15))
 
 mask ∷ Int → CornerMask
 mask n = either (error . show) id (mkCornerMask n)
 
 stoneCorner ∷ Int → Cell
 stoneCorner n = case stone of
-  Solid m _ → CornerSolid m (mask n)
+  CornerSolid m _ → CornerSolid m (mask n)
   other → other
 
 -- | An entry observing the cell the pure overlay holds at the tile.

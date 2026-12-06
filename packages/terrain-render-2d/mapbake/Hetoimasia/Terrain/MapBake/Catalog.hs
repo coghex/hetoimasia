@@ -85,8 +85,8 @@ maskName mask = intercalate "_" [name | (bit, name) ← zip [0 ∷ Int ..] ["nw"
 
 -- | The mask a view at a facing selects for a world mask: the world mask turned.
 viewMask ∷ ViewFacing → CornerMask → CornerMask
-viewMask facing mask = case maskKey mask >>= keyCorner . rotateKey (facingTurns facing) of
-  Just turned → turned
+viewMask facing mask = case maskKey mask of
+  Just key → keyCorner (rotateKey (facingTurns facing) key)
   Nothing → mask
 
 -- | The role as the manifest spells it.

@@ -2,22 +2,23 @@
 -- compiler.
 --
 -- The oracle shares no code with the library. It reads a 'SourceSpec' as plain
--- data through the naive scan of "Test.Terrain.Model", derives each shape's top
--- height from the issue's stated rule (shape 0 the full block; any other
--- identity the minimum of its selected expressions @N = y@, @E = 1 - x@,
--- @S = 1 - y@, @W = x@; bits North 1, East 2, South 4, West 8), decides whether
--- two face-adjacent cells connect by testing exact rational sample points of
--- the shared face for membership in both open regions, and floods an explicit
+-- data through the naive scan of "Test.Terrain.Model", derives each shape's
+-- height from the approved folded-surface reference of
+-- "Test.Terrain.CornerOracle" (mask 15 the full block, mask 0 air), takes a
+-- cell's base to be open wherever that height is zero (so a lone corner opens
+-- half its base and two opposite corners open none), decides whether two
+-- face-adjacent cells connect by testing exact rational sample points of the
+-- shared face for membership in both open regions, and floods an explicit
 -- finite window cell by cell. Its expected topology therefore comes from
 -- authored geometry and the source expectations, never from the compiled result
 -- or from the production portal routine.
 --
 -- The sampling is a deliberate approximation of the exact overlap area: every
 -- open region here is a union of polygons whose corners lie on multiples of
--- @1/4@, so any overlap of positive area is at least @1/32@ of the face and
--- contains a sample centre of a 32 × 32 grid. Edge and point contacts contain no
--- sample centre, because centres are strictly interior to their grid cells and
--- open regions are strict inequalities.
+-- @1/2@, so any overlap of positive area is at least @1/32@ of the face and
+-- contains a sample of a 32 × 32 grid. Edge, point and crease contacts contain no
+-- sample, because the samples lie off every line through such corners (see
+-- 'samples').
 module Test.Terrain.ConnectivityOracle
   ( -- * Content
     Content (..)
@@ -47,7 +48,6 @@ module Test.Terrain.ConnectivityOracle
   ) where
 
 import qualified Data.Map.Lazy as Lazy
-import Data.Bits (testBit)
 import Control.Monad (join)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe, mapMaybe)
@@ -55,19 +55,22 @@ import qualified Data.Set as Set
 import Hetoimasia.Terrain.Connectivity
 import Hetoimasia.Terrain.Coordinate (TileCoord, tileCoord)
 import Hetoimasia.Terrain.Geometry (FaceKind (..))
-import Hetoimasia.Terrain.Shape (Side (..))
 import Hetoimasia.Terrain.Source (SourceSpec)
+import Hetoimasia.Terrain.Shape (Side (..))
+import Test.Terrain.CornerOracle (surfaceHeightReference)
 import Test.Terrain.Model (highest, lowest, modelCell, topEnd)
 
 -- | What a cell holds, as far as connectivity cares.
+-- A 'CShape' holds a corner mask from 1 to 14; the full block is 'CBlock'.
 data Content = CAir | CBlock | CShape Int
   deriving stock (Eq, Ord, Show)
 
 -- | The model's reading of a cell value.
 contentOf ∷ Maybe (String, Int) → Content
 contentOf Nothing = CAir
-contentOf (Just (_, 0)) = CBlock
-contentOf (Just (_, shape)) = CShape shape
+contentOf (Just (_, 15)) = CBlock
+contentOf (Just (_, 0)) = CAir
+contentOf (Just (_, mask)) = CShape mask
 
 -- | A cell by coordinates.
 type Cell3 = (Integer, Integer, Integer)
@@ -91,9 +94,7 @@ hasVoid _ = True
 topHeight ∷ Content → Rational → Rational → Maybe Rational
 topHeight CAir _ _ = Nothing
 topHeight CBlock _ _ = Just 1
-topHeight (CShape 0) _ _ = Just 1
-topHeight (CShape mask) x y =
-  Just (minimum [expr | (bit, expr) ← [(0, y), (1, 1 - x), (2, 1 - y), (3, x)], testBit mask bit])
+topHeight (CShape mask) x y = surfaceHeightReference mask x y
 
 -- | Whether a point of a cell face is open air. A face is named by its plane;
 -- coordinates are @(u, v)@ as in the issue: @(y, z)@ on East and West, @(x, z)@
@@ -105,14 +106,19 @@ openOn content face (u, v) = case face of
   WallFace North → above (topHeight content u 0) v
   WallFace South → above (topHeight content u 1) v
   TopFace → maybe True (< 1) (topHeight content u v)
-  BottomFace → content == CAir
+  BottomFace → maybe True (== 0) (topHeight content u v)
   where
     above Nothing _ = True
     above (Just h) z = z > h
 
--- | The sample centres of a 32 × 32 grid over the unit square.
+-- | The sample points of a 32 × 32 grid over the unit square: the centre of each
+-- grid cell in the first coordinate and a quarter of the way up in the second,
+-- so that no point lies on a line @x = c@, @y = c@, @x + y = c@ or @x - y = c@ for
+-- a multiple @c@ of @1/2@. A zero-thickness line (the crease of a diagonal
+-- pair of corners) therefore holds no sample, and a region bounded by such lines
+-- holds one only when it has area.
 samples ∷ [(Rational, Rational)]
-samples = [((fromIntegral a + 0.5) / 32, (fromIntegral b + 0.5) / 32) | a ← [0 .. 31 ∷ Int], b ← [0 .. 31 ∷ Int]]
+samples = [((fromIntegral a + 0.5) / 32, (fromIntegral b + 0.25) / 32) | a ← [0 .. 31 ∷ Int], b ← [0 .. 31 ∷ Int]]
 
 -- | Whether a lower cell connects to the cell one step up an axis (0 east, 1
 -- south, 2 up): some sample of the shared face is open air on both sides.
@@ -130,7 +136,7 @@ fromIndex 1 = CBlock
 fromIndex n = CShape (n - 1)
 
 connectTable ∷ Lazy.Map (Int, Int, Int) Bool
-connectTable = Lazy.fromList [((axis, a, b), compute axis (fromIndex a) (fromIndex b)) | axis ← [0, 1, 2], a ← [0 .. 16], b ← [0 .. 16]]
+connectTable = Lazy.fromList [((axis, a, b), compute axis (fromIndex a) (fromIndex b)) | axis ← [0, 1, 2], a ← [0 .. 15], b ← [0 .. 15]]
 
 compute ∷ Int → Content → Content → Bool
 compute axis lower upper
@@ -147,7 +153,7 @@ topOpens ∷ Content → Bool
 topOpens content = topTable Lazy.! index content
 
 topTable ∷ Lazy.Map Int Bool
-topTable = Lazy.fromList [(n, let c = fromIndex n in hasVoid c && any (openOn c TopFace) samples) | n ← [0 .. 16]]
+topTable = Lazy.fromList [(n, let c = fromIndex n in hasVoid c && any (openOn c TopFace) samples) | n ← [0 .. 15]]
 
 -- ---------------------------------------------------------------------------
 -- Flood
