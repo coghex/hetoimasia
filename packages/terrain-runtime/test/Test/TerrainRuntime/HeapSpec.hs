@@ -59,9 +59,11 @@ gated entered release = unsafePerformIO $ do
   pure (let !leaf = HeapLeaf 9 in HeapWide leaf leaf leaf leaf)
 {-# NOINLINE gated #-}
 
--- | A value that is another's, so that evaluating it is under way for as long as the other's is.
+-- | A value made from another's, so that evaluating it is under way for as long as the other's is. The
+-- fields are reversed so that this cannot compile to the other value itself: evaluating it would then be a
+-- tail call, and GHC would squeeze the two thunks into one.
 wrapping ∷ HeapWide → HeapWide
-wrapping (HeapWide a b c d) = HeapWide a b c d
+wrapping (HeapWide a b c d) = HeapWide d c b a
 {-# NOINLINE wrapping #-}
 
 counted ∷ a → IO Retained
