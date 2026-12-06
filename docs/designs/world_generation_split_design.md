@@ -7,10 +7,10 @@ decided what world generation should be. The first decision is the split: what
 belongs in hetoimasia, a generic engine, and what belongs in Widdershins, the
 game. This document says what exists, what the goal still needs, the four ways
 to split that were compared, and the split the owner chose on 2026-12-06 (D-1
-to D-13). It approves no cap, budget or issue, and does not design the
+to D-19). It approves no cap, budget or issue, and does not design the
 generator.
 
-Design state: `exploring`
+Design state: `ready for issue processing`
 
 Status legend: `[ ]` unprocessed · `[#N]` linked to issue N · `[no-issue]`
 reviewed and deliberately not tracked separately · `[deferred]` blocked on a
@@ -40,15 +40,18 @@ concrete precondition
   inside its memory budget, drops and rebuilds them, and stores only what
   changed.
 - **Done when:** an arena opens over a generator without generating its world;
-  ground is generated only where a view, a read or an edit needs it, and never
-  on the thread that commits edits; resident terrain stays inside its bank
+  ground is generated only where a view, a read, an edit or the reveal chain
+  needs it, and never on the thread that commits edits; the generator may
+  place empty space anywhere, open sky is known from the start, and covered
+  air becomes known through the reveal chain as chunks load, equally for
+  every load order, and stays known after its chunks are dropped; resident terrain stays inside its bank
   while a view crosses more ground than the bank holds; a chunk dropped and
   rebuilt reads the same, edits included, and no untouched ground reaches the
   disk; cell, column and surface reads, edits, discovery, snapshots and the
   render input answer over generated ground with the function's stacks and the
   stored changes applied on top; a generator naming an undefined material or
-  shape does not compile, and one whose stack passes its stated top, or that
-  throws, fails that load with a typed error; no enabled test's subject is the
+  shape does not compile, and one that puts solid above its stated sky level,
+  or that throws, fails that load with a typed error; no enabled test's subject is the
   recipe, and every other terrain test stands on a function.
 - **Users and operators:** Widdershins, through the native terrain service and
   through Lua on an arena its host opened.
@@ -332,13 +335,13 @@ is outside it and needs its own bound.
 - Removing the recipe code or `api.terrain.open`, and any new recipe feature
   (D-8). Moving Widdershins' yard onto a function is Widdershins' own tracker.
 - The support and falling rules of Widdershins 083.
-- Any new or raised cap, bank or budget figure (Q-8, Q-9).
+- Any new or raised cap, bank or budget figure: each comes to the owner under
+  the stop rules of D-17, D-18 and D-19.
 
 ## Proposals
 
 Not decisions. They are the engineering shape of D-1; the owner is taking them
-one at a time. P-1 to P-6 are settled; P-7 and P-8 follow from D-13 and await
-signoff.
+one at a time. All eight are settled.
 
 - **P-1. One source interface.** Approved 2026-12-06 as amended: see D-8.
 - **P-2. The generator states its bounds.** Approved 2026-12-06: see D-9.
@@ -351,22 +354,10 @@ signoff.
   what a tag is when it has a job.
 - **P-6. The open-sky form.** Approved 2026-12-06 as its consequence: see
   D-12. The form itself is D-11's return type.
-- **P-7. The chain's own fetches are not loads.** Awaiting signoff. To join
-  air across the face between two chunks the engine must see both sides. A
-  join is made when the second of the two chunks loads; if the first has left
-  memory, the engine fetches its ground again for the comparison only. That
-  fetch reveals nothing and starts no chain of its own. Without this
-  exception every load would count its neighbours as loaded, and theirs, and
-  one load would pull in and reveal every connected cave to its end.
-- **P-8. A chunk's covered air is the unit of knowledge.** Awaiting signoff.
-  Within one chunk the engine works out, from the function alone, which
-  covered air cells touch each other; each such pocket is one space with a
-  stable identity. The chain joins pockets across chunk faces and to the open
-  sky, and edits join and extend them, with the bookkeeping the discovery
-  model already has for joining spaces and marking them known (`T:853-916`,
-  `T:1186-1200` at `e23421ae`). A pocket plays the part a recipe's compiled
-  space plays today. Nothing is stored per cell, and a chunk with no covered
-  air stores nothing.
+- **P-7. The chain's own fetches are not loads.** Approved 2026-12-06: see
+  D-14.
+- **P-8. A chunk's covered air is the unit of knowledge.** Approved 2026-12-06
+  as revised: see D-15.
 
 ## Decisions
 
@@ -438,8 +429,7 @@ of the first revision.
   through it.
 - A test or hand-made arena is a simple function (a flat one, or flat with
   columns the game shapes inside its own function) plus terrain added and
-  removed by ordinary edits. Edits are the route for anything a function may
-  not produce under D-2: a buried cell removed by hand opens a space that
+  removed by ordinary edits. A buried cell removed by hand opens a space that
   stays hidden until discovery reaches it (`T:971-973`).
 - Layers-and-patches and `api.terrain.open` stay in the code so that existing
   playtests run. They are frozen (no new feature) and unsupported.
@@ -471,12 +461,13 @@ material is added after the open. Horizontal extent is not bounded by this.
 
 Owner, 2026-12-06, approving P-3 in these words: the generation function is
 only called from the one spot where terrain is generated. That spot is
-generation work off the thread that commits edits, a block of columns at a
-time. Loads, reads, edits, snapshots and the render input take generated
-ground from what it produced, and one that finds its block missing waits, as
-it waits today for a page that has not arrived. How many workers run that one
-spot is an engineering detail of WGS-4, not fixed here; a pure function is
-safe either way. The bank that pays is Q-8.
+generation work off the thread that commits edits, one chunk at a time (D-15;
+as first approved, a block of whole columns). Loads, reads, edits, snapshots
+and the render input take generated ground from what it produced, and one
+that finds its chunk missing waits, as it waits today for a page that has not
+arrived. How many workers run that one spot is an engineering detail of
+WGS-4, not fixed here; a pure function is safe either way. The budget that
+pays is D-17. This binds the engine only (D-18).
 
 ### D-11. What can be fixed at compile time is; the rest is checked while generating
 
@@ -488,7 +479,8 @@ generated ground.
   a material with its shape; air above the last stretch is implied. Disorder
   and overlap cannot be written. (As first approved the form was layers, one
   optional shaped cell, then air; D-13 generalised it so a function can place
-  empty space anywhere.)
+  empty space anywhere, and D-15 made the answer one chunk's 32 levels of each
+  column instead of the whole column.)
 - **Materials are the game's own type.** Widdershins defines its materials as
   a Haskell type and gives the engine one total mapping from it to material
   names. The engine's generator interface is written over that type, so a
@@ -496,9 +488,10 @@ generated ground.
   the declared list is derived from the type. A shape is an engine type
   holding exactly the full block and the 14 slopes.
 - **Checked while generating or loading, because they depend on computed
-  values:** more than 4,095 materials, once at open; a stack taller than the
-  stated top (D-9), one comparison per column as it is packed; a function
-  that throws, caught as today. Each fails that open or that load with a typed
+  values:** more than 4,095 materials, once at open; stretches that pass the
+  top of the chunk asked for, or solid above the column's stated sky level
+  (D-15), one comparison per column as it is packed; a function that throws,
+  caught as today. Each fails that open or that load with a typed
   error and never becomes air.
 - The Haskell mechanism (a class over a type parameter, a promoted kind or
   another) is WGS-2's to choose; the owner left the specifics to the engine.
@@ -513,7 +506,8 @@ arbitrary stacks with no check; materials as run-time handles issued at open.
 Owner, 2026-12-06, approving P-6, as amended the same day by D-13. Over a
 function source, air with nothing solid above it in its column is open sky:
 known to the player from the start, with no up-front pass, no flood and no
-call of the function. Opening a world costs the same however large it is.
+call of the chunk function. The engine learns where a column's sky starts from
+the generator's sky-level function (D-15). Opening a world costs the same however large it is.
 Air that has something above it is covered air, and D-13 says when it is
 known. (As first approved, all untouched air was open sky, because the form
 then allowed none below the surface.)
@@ -535,7 +529,7 @@ that loading grants no knowledge (`T:831-834` at `e23421ae`).
 - **"Loaded" is any reason** the engine brings a chunk's ground into memory:
   a view, a unit's path read, an edit's look at its neighbours. The owner
   accepts that mechanical incidentals then decide when a cave is revealed.
-  (P-7 proposes the one exception the chain needs in order to stop.)
+  (D-14 is the one exception the chain needs in order to stop.)
 - **Revealed stays revealed.** What the chain learns is stored with the edits,
   one small record per connected space and never per cell, and survives the
   chunk's unloading. The result depends on which chunks have ever been
@@ -550,6 +544,114 @@ that loading grants no knowledge (`T:831-834` at `e23421ae`).
 Rejected: no covered air in generated ground (D-2); caves named by the
 generator (it rules out raw 3D functions and puts the burden on the game);
 revealing only on a camera view; forgetting on unload.
+
+### D-14. A loading chunk is compared only with chunks that already exist
+
+Owner, 2026-12-06, approving P-7 and adding the last two points.
+
+- A connection across the boundary between two chunks is made when the second
+  of them loads. The loading chunk is compared only with neighbours that have
+  been loaded before; a neighbour never loaded is not fetched.
+- If such a neighbour has left memory, the engine fetches its ground again for
+  the comparison only. That fetch reveals nothing in it and starts no chain,
+  or one load would pull in and reveal every connected cave to its end.
+- The chain keeps going through covered air in the chunks that exist,
+  underground included.
+- A branch of the chain ends where it reaches open air: open sky is already
+  known and is never flooded.
+
+D-15 makes the chain active vertically; "never loaded is not fetched" is the
+rule for sideways neighbours.
+
+### D-15. The reveal chain works by chunk: active vertically, passive sideways
+
+Owner, 2026-12-06, approving P-8 as revised. **A chunk, everywhere in this
+design, is the engine's box of 16 × 16 columns and 32 levels** (`T:1439-1440`,
+where the contract calls it a region). It is not a full-height column as in
+Synarchy: a column of the world is a stack of chunks, each loaded, dropped and
+generated on its own. The owner fixed the word: chunk, never slab. He does not
+want a whole column generated at once.
+
+- **The unit of knowledge is a pocket:** touching covered air within one chunk,
+  worked out from the function's answer for that chunk, with a stable identity.
+  Storage is per pocket, never per cell; a chunk with no covered air stores
+  nothing. A pocket plays the part a recipe's compiled space plays today, and
+  joining and marking spaces known use the discovery model's existing
+  bookkeeping (`T:853-916`, `T:1186-1200` at `e23421ae`).
+- **Vertically the chain is active.** Where revealed air continues through
+  the top or bottom of a chunk, the chain loads the chunk above or below and
+  carries on, so a cave is followed to its full height and depth. That stays
+  inside one 16 × 16 footprint and the world's stated bounds (D-9). A chunk the
+  chain loads counts as loaded.
+- **Sideways the chain is passive** (D-14): it joins only to chunks that
+  already exist. A deeper cave that connects back only through ground nobody
+  has loaded stays hidden until that connection is found.
+- **The function answers for a chunk** (amending D-11): it returns each of the
+  chunk's 256 columns as stretches within its 32 levels. Chunks of solid rock,
+  and caves the chain never reaches, are never generated.
+- **The generator states where the sky starts** (amending D-9 and D-12): a
+  second, cheap function gives, for a column, the level above which
+  everything is air. Air above it is open sky and known by default; air below
+  it is covered air. A chunk answer with solid above its column's sky level
+  fails that load with a typed error, one comparison per column.
+
+Consequences: the first reveal of a tall cave generates every chunk it passes
+through. The sky level is the generator's promise, caught only where a chunk
+contradicts it. Rejected: the full-height footprint as the chunk (it needs
+whole columns generated).
+
+### D-16. Walling off a space never un-reveals or splits it
+
+Owner, 2026-12-06, answering Q-10. Over a function source a placed block that
+cuts an air space in two rebuilds nothing. Both parts of a known space stay
+known. A hidden space cut in two still counts as one, so digging into one
+half reveals both. Placing a block costs the same wherever it goes. Whether
+the player needs an opening to see what is going on belongs to the later
+fog-of-war design. Rejected: tracing the two halves exactly, whose cost
+follows the size of the space.
+
+### D-17. New chunks use the existing budgets; when they are full, old chunks go
+
+Owner, 2026-12-06, answering Q-8. A generated chunk is charged to the staging
+budget while it is generated and waiting, and to the resident budget once it
+is loaded, at today's figures. There is no generation budget and no figure
+rises. When the budget is exceeded, old chunks are dropped, as loading behaves
+today. Stop rule kept from Q-8: if WGS-4 measures that the existing figures
+cannot hold what a single request needs, it stops and brings the measured
+figure to the owner; it raises nothing itself.
+
+### D-18. A copy of chunks carries their generated ground
+
+Owner, 2026-12-06, answering Q-9. A regional copy over a function arena holds
+the generated ground of its chunks, shared with what is already loaded and
+never duplicated, so its readers call no function. The reason is cost, not
+correctness: a reader calling the pure function would get the right ground,
+but would generate again what the engine already holds, pay for it on its own
+thread, and need a cache of its own outside every budget. The most a copied
+chunk may hold rises above today's 66,832 bytes (`R:449`) so that the copies'
+budget counts that ground when the cache drops a chunk a copy still holds.
+Stop rule: WGS-6 measures the larger maximum and what it does to the 16 MiB
+budget, and brings the figures to the owner before it is filed.
+
+D-10 restricts the engine only. Widdershins owns its function and may call it
+anywhere in its own code: a world map, a preview, an estimate over ground that
+is not loaded.
+
+### D-19. The reveal records keep today's figures
+
+Owner, 2026-12-06, answering Q-11. The records of revealed space stay inside
+the arena's existing allowance and the discovery model's existing limit; no
+figure rises now. At a limit the arena reports it as it reports a full edit
+file and revealing pauses; nothing known is forgotten. If measurement shows
+ordinary play needs more, more is reserved then, by the owner: WGS-13
+measures the bytes per revealed chunk and brings the figure.
+
+A reveal that outruns the memory budget is not designed in this arc. The
+owner expects it only from a world built with huge underground spaces. His
+direction for when it happens: wrap around, dropping first the chunks the
+chain itself generated, farthest from the surface under the camera first,
+and keeping what was revealed. Until then D-17 applies to the chunks the chain
+loads as to any other.
 
 ## Open questions
 
@@ -640,20 +742,18 @@ Resolved by D-7: **yes**, and the engine answer is WGS-1.
 
 ### Q-8. Which bank pays for generated blocks, and does any figure rise?
 
-Deliberately open; it affects WGS-4. Generated blocks waiting to be used need
-memory that is charged somewhere. No new or raised figure is approved.
+It affects WGS-4. Generated chunks waiting to be used need memory that is
+charged somewhere. No new or raised figure is approved.
 
-- **(a)** Charge the existing banks (staging while a block is generated,
-  resident once it is a chunk) at today's figures.
+- **(a)** Charge the existing banks (staging while a chunk is generated,
+  resident once it is loaded) at today's figures.
 - **(b)** A new bank or a raised figure for generation.
 
-Recommendation: **(a)**. Stop and ask: WGS-4 is drafted on (a); if its
-drafting or its solver finds the existing figures cannot hold the largest
-block a request may need, it stops and brings the figure to the owner.
+Resolved by D-17: **(a)**.
 
 ### Q-9. Does a regional copy carry the generated ground it covers?
 
-Deliberately open; it affects WGS-6. A regional snapshot today holds the edits
+It affects WGS-6. A regional snapshot today holds the edits
 of its chunks and shares the recipe, and its reader looks cells up in the
 recipe. Over a generator that reader would call the game's function on its own
 thread.
@@ -663,12 +763,11 @@ thread.
   today's 66,832 bytes (`R:449`).
 - **(b)** Readers call the function themselves.
 
-Recommendation: **(a)**. Stop and ask: the raised per-chunk figure, and what
-it does to the 16 MiB snapshot bank, come to the owner before WGS-6 is filed.
+Resolved by D-18: **(a)**.
 
 ### Q-10. What happens to knowledge when the player walls off part of a space?
 
-Open; it affects WGS-3 and is asked before that slice is filed. Today a block
+It affects WGS-3. Today a block
 placed so that it may cut a space in two makes the engine rebuild that space
 from the recipe's regular boxes, at a cost that can span the arena
 (`T:1155-1159` at `e23421ae`). Generated ground has no such boxes.
@@ -680,20 +779,17 @@ from the recipe's regular boxes, at a cost that can span the arena
 - **(b) Work the two halves out exactly.** Accurate, and its cost follows the
   size of the space across every chunk it reaches.
 
-Recommendation: **(a)**.
+Resolved by D-16: **(a)**.
 
 ### Q-11. How much may the records of revealed space grow?
 
-Deliberately open; it affects WGS-13. Under D-13 the edit file gains a small
+It affects WGS-13. Under D-13 the edit file gains a small
 record for each pocket of covered air in each chunk ever loaded, so it grows
 with exploration, inside the arena's allowance (1 GiB by default) and the
 discovery model's retained limit (48 MiB by default, `T:1339-1347` at
 `e23421ae`). No figure is approved or raised.
 
-Recommendation: keep today's figures. When one is reached the arena reports
-it as it reports a full edit file, and revealing pauses; nothing known is
-forgotten. Stop and ask: WGS-13 measures the bytes per revealed chunk, and if
-ordinary play would reach a default figure it brings the figure to the owner.
+Resolved by D-19: keep today's figures.
 
 ## Verification strategy
 
@@ -710,8 +806,9 @@ Arc-level signals; issue acceptance is written during processing.
   over a generator whose calls are counted to show untouched ground was
   regenerated and never stored.
 - A generator naming an undefined material or shape fails to compile, shown by
-  the external-client harness. A stack past the stated top, and a function
-  that throws, fail that load with a typed error and leave the arena readable.
+  the external-client harness. Solid above the stated sky level, and a
+  function that throws, fail that load with a typed error and leave the arena
+  readable.
   No test asserts a checking pass, because none exists (D-11).
 - The recipe path keeps compiling and is changed by no slice. Nothing verifies
   it after WGS-8 (D-8).
@@ -798,25 +895,28 @@ for the manager's ordering:
 ### WGS-2. Add the generated source kind to the pure terrain kernel
 
 - **Outcome:** the pure kernel has the function source: the game's material
-  type, stated bounds and a function from a block of columns to their
+  type, stated bounds, a sky-level function and a function from a chunk to its
   columns in D-11's return form, behind the one source interface.
 - **Scope:** the source interface (D-8), the stated bounds (D-9), the return
-  form and the material and slope types (D-11), and cell, column, surface and
-  materialize answers from a generated block plus changes.
+  form and the material and shape types (D-11), the chunk as the unit asked for
+  and the sky level (D-15), and cell, column, surface and materialize answers
+  from generated chunks plus changes.
 - **Phase:** 2
 - **Depends on:** `none`
 - **Ordering:** `critical path`
-- **Relevant decisions:** D-1, D-8, D-9, D-11, D-13
+- **Relevant decisions:** D-1, D-8, D-9, D-11, D-13, D-15
 - **Acceptance signals:** over a flat function, one with shaped columns and
   one with an arch, a buried pocket and floating rock, cell, column-run and
   highest-occupied answers equal the values the test states, with and without
   changes; a client outside the package whose generator names a material its
   type lacks, or a shape the engine's type lacks, does not compile (the
   external-client harness shows it); a material type of more
-  than 4,095 values is refused when the source is made; a stack taller than
-  the stated top and a function that throws are typed failures naming the
-  column; a surface read stays inside the stated bounds without a call outside
-  them; no pass over a generated block exists beyond packing it.
+  than 4,095 values is refused when the source is made; stretches past the
+  top of the chunk asked for, solid above a column's stated sky level and a
+  function that throws are typed failures naming the column; a surface read
+  starts at the sky level, stays inside the stated bounds and asks for no chunk
+  it does not read; a column read over many chunks asks only for the chunks its
+  range meets; no pass over a generated chunk exists beyond packing it.
 - **Out of scope:** connectivity, discovery, the service, any thread; moving
   existing suites (WGS-9).
 - **Open questions:** `None`
@@ -827,21 +927,21 @@ for the manager's ordering:
   air is open sky, which covered air cells touch each other as pockets with
   stable identities, and where each pocket opens onto the chunk's six faces
   and onto the open sky.
-- **Scope:** open sky and covered air in a column (D-12); pockets by the
-  existing exact openings between neighbouring cells, worked by stretches and
-  never by cell (P-8); a pocket's identity from the function alone; bounded
-  work for a chunk.
+- **Scope:** open sky and covered air from the sky level (D-12, D-15); pockets
+  by the existing exact openings between neighbouring cells, worked by
+  stretches and never by cell; a pocket's identity from the function alone;
+  bounded work for a chunk.
 - **Phase:** 2
 - **Depends on:** WGS-2
 - **Ordering:** `critical path`
-- **Relevant decisions:** D-12, D-13
+- **Relevant decisions:** D-12, D-13, D-15
 - **Acceptance signals:** for an arch, an overhang, a sealed cave, a cave with
   a mouth, two caves that touch only along an edge (not one pocket), floating
   rock and slope cells under a ceiling, the pockets, their sky contact and
   their face openings equal the values the test states; a pocket's identity
-  does not depend on how its chunk's ground was requested; a chunk of solid
-  rock or of open sky has no pocket; structural counts show the work follows
-  the chunk's stretches, not its cells.
+  is the same every time its chunk is generated; a chunk of solid rock or of
+  open sky has no pocket; structural counts show the work follows the chunk's
+  stretches, not its cells.
 - **Out of scope:** joining across chunks; knowledge; edits.
 - **Open questions:** `None`
 
@@ -850,18 +950,26 @@ for the manager's ordering:
 - **Outcome:** the pure discovery model holds knowledge for a function source:
   open sky known from the start, pockets joined across chunk faces as chunks
   are processed, and edits joining and extending them.
-- **Scope:** a pocket as a space of the model beside its existing ones (P-8);
+- **Scope:** a pocket as a space of the model beside its existing ones (D-15);
   the step that processes one chunk, joining its pockets to the open sky and
-  to the pockets of chunks already processed (P-7); removal, narrowing and
-  replacement over generated ground; `queryCell`, `presentation` and regional
-  knowledge; the records a store keeps.
+  sideways to the pockets of chunks already processed (D-14), and naming the
+  chunk above or below that revealed air continues into, for its caller to
+  supply (D-15); removal, narrowing and replacement over generated ground;
+  `queryCell`, `presentation` and regional knowledge; the records a store
+  keeps.
 - **Phase:** 2
 - **Depends on:** WGS-2, WGS-12
 - **Ordering:** `critical path`
-- **Relevant decisions:** D-12, D-13
-- **Acceptance signals:** open sky is known with no step taken; a cave with a
+- **Relevant decisions:** D-12, D-13, D-14, D-15, D-16
+- **Acceptance signals:** a block that cuts a known space leaves both parts
+  known and one that cuts a hidden space leaves it one space, with no rebuild;
+  open sky is known with no step taken; a cave with a
   mouth is unknown until the chunks holding the mouth and the cave are
-  processed, then known as far as processed chunks reach and no further;
+  processed, then known sideways as far as processed chunks reach and no
+  further; a revealed shaft asks for each chunk below it down to its floor and
+  for none beside it; a deeper cave joined to a known one only through a chunk
+  never processed stays unknown until that chunk is processed; a hidden pocket
+  asks for no chunk;
   processing the same chunks in any order gives equal knowledge; a sealed cave
   stays unknown through any processing and becomes known when a dig joins it;
   a buried cell removed by hand stays unknown until a dig reaches it;
@@ -870,8 +978,8 @@ for the manager's ordering:
   states the measured records and work for a chunk of irregular ground.
 - **Out of scope:** the service; any change to recipe connectivity; moving
   existing suites (WGS-9).
-- **Open questions:** Q-10, to be answered before this slice is filed. The
-  measured cost is the arc's known risk: today's model compresses its answers
+- **Open questions:** `None`; D-16 settles what a sealing replacement does.
+  The measured cost is the arc's known risk: today's model compresses its answers
   by leaning on the recipe's regularity (`T:1231-1240`). If a chunk of
   irregular ground does not fit the model's existing figures, the slice stops
   and brings the figure to the owner.
@@ -897,26 +1005,27 @@ for the manager's ordering:
 
 - **Outcome:** a native host opens an arena over a generator; views load its
   chunks and reads answer over it, with generation off the owner thread.
-- **Scope:** the open; generation as bounded work
-  on workers and the one path to generated ground (D-10); chunk loads, eviction
-  and reload; cell, column and surface reads; the typed failure of a stack
-  past its top or a throwing function (D-11); the typed refusal of an edit
-  until WGS-5.
+- **Scope:** the open; generation as bounded work on workers, one chunk at a
+  time, and the one path to generated ground (D-10); chunk loads, eviction and
+  reload inside the existing budgets (D-17); cell, column and surface reads;
+  the typed failure of solid above the sky level or a throwing function (D-11,
+  D-15); the typed refusal of an edit until WGS-5.
 - **Phase:** 3
 - **Depends on:** WGS-2, WGS-3
 - **Ordering:** `critical path`
-- **Relevant decisions:** D-1, D-4, D-10, D-11
+- **Relevant decisions:** D-1, D-4, D-10, D-11, D-15, D-17
 - **Acceptance signals:** the open settles with no call of the function; a
   counting generator shows calls only for ground a view or read needed and
   none on the owner thread; a view crossing more ground than the resident
   bank holds keeps the bank within its figure; an evicted chunk reloads equal;
-  a stack past its top, and a throwing function, fail that load or read with a
-  typed error and the arena stays readable; a blocked generator call delays
-  only work that needs its block;
-  close and cancellation with generation in flight release every credit.
+  solid above the sky level, and a throwing function, fail that load or read
+  with a typed error and the arena stays readable; a generator call that does
+  not return delays only work that needs its chunk; close and cancellation
+  with generation in flight release every credit; the report states the
+  measured size of a generated chunk of irregular ground.
 - **Out of scope:** edits, snapshots, the render input, Lua, saves; revealing
   covered air (WGS-13).
-- **Open questions:** Q-8, deliberately open, with its stop-and-ask rule.
+- **Open questions:** `None`; D-17 carries a stop rule on the budgets.
 
 ### WGS-13. Run the reveal chain when a chunk loads
 
@@ -924,24 +1033,27 @@ for the manager's ordering:
   for any reason runs the reveal chain, stores what it learns in the edit file
   and advances the knowledge revision.
 - **Scope:** the chain as owner work at each load of a function arena (D-13);
-  the comparison fetch that is not a load (P-7); the store's records for
-  pockets and their joins; knowledge reads and status over them.
+  loading the chunk above or below that revealed air continues into (D-15);
+  the sideways comparison fetch that is not a load (D-14); the store's records
+  for pockets and their joins; knowledge reads and status over them.
 - **Phase:** 3
 - **Depends on:** WGS-3, WGS-4
 - **Ordering:** `critical path`
-- **Relevant decisions:** D-10, D-12, D-13
-- **Acceptance signals:** a view over a cave mouth reveals the cave through the
-  loaded chunks and no further, and loading the next chunk carries it on; an
-  explicit read reveals as a view does; evicting every chunk loses no
-  knowledge; loading the same chunks in different orders ends in equal
-  knowledge; a counting generator shows the chain fetched nothing beyond the
-  neighbours of loaded chunks; loading a chunk with no covered air writes
-  nothing to the edit file; the knowledge revision advances exactly when known
-  space grows; the report states the stored bytes per revealed chunk.
+- **Relevant decisions:** D-10, D-12, D-13, D-14, D-15
+- **Acceptance signals:** a view over a cave mouth reveals the cave to its
+  full height and depth and sideways through the loaded chunks and no further,
+  and loading the next chunk sideways carries it on; an explicit read reveals
+  as a view does; evicting every chunk loses no knowledge; loading the same
+  chunks in different orders ends in equal knowledge; a counting generator
+  shows the chain asked for the chunks revealed air runs through vertically,
+  for sideways neighbours loaded before, and for nothing else; loading a chunk
+  with no covered air writes nothing to the edit file; the knowledge revision
+  advances exactly when known space grows; the report states the stored bytes
+  per revealed chunk.
 - **Out of scope:** edits (WGS-5); any fog presentation; the player-facing fog
   of war.
-- **Open questions:** Q-8 and Q-11, deliberately open, with their stop-and-ask
-  rules.
+- **Open questions:** `None`; D-17 and D-19 carry stop rules on the budgets
+  and on the size of the records.
 
 ### WGS-5. Edit generated ground
 
@@ -996,7 +1108,8 @@ for the manager's ordering:
   input equals the values the test states; every enabled `terrain-render-2d`
   example stands on a function.
 - **Out of scope:** GPU work; Widdershins' own streaming.
-- **Open questions:** Q-9, deliberately open, with its stop-and-ask rule.
+- **Open questions:** `None`; D-18 carries a stop rule: the measured figures
+  go to the owner before this slice is filed.
 
 ### WGS-7. Read and edit a host-opened generated arena from Lua
 
