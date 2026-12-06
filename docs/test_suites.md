@@ -60,8 +60,9 @@ cabal test hetoimasia-tests --test-show-details=direct
   rule belongs there.
 - `terrain-tests` (`packages/terrain/test/`, group `test.terrain`, the CPU project) owns the pure terrain kernel. Its
   source-definition examples (`Test.Terrain.Source`) and connectivity examples (TRA-18: `Test.Terrain.Connectivity`,
-  `Test.Terrain.ConnectivityBounds`) are the frozen recipe's, apart from the oracle's three negative controls: they are disabled with `Test.Support.FrozenRecipe`, Hspec reports
-  them pending, and they count as no coverage. The independent flood oracle `Test.Terrain.ConnectivityOracle` and the
+  `Test.Terrain.ConnectivityBounds`) are the frozen recipe's: those whose only subject is the recipe are disabled with
+  `Test.Support.FrozenRecipe`, Hspec reports them pending, and they count as no coverage; an example that also asserts another outcome
+  (a read, a key's reconstruction, the oracle's own detection, a cleanup) stays enabled. The independent flood oracle `Test.Terrain.ConnectivityOracle` and the
   deterministic generators `Test.Terrain.ConnectivityFixtures` stay for the discovery examples. No new recipe rule is added.
   Its discovery examples (TRA-19: `Test.Terrain.Discovery`, with the explicit flood-and-knowledge oracle and driver
   `Test.Terrain.DiscoveryHarness`, which reuses `Test.Terrain.ConnectivityOracle`) own the knowledge model's contract:
@@ -104,8 +105,8 @@ cabal test hetoimasia-tests --test-show-details=direct
   trace, startup, cancellation and unexpected-exit lifecycles, and the external-client
   boundary. It drives the production service through controlled gates (`Probe`), so
   no example sleeps; every thread it starts is owned through `Test.Support.Owned` and
-  its waits are bounded. The compile account's own examples (`Test.TerrainRuntime.Backed.Compile`) are the frozen recipe's: they are disabled with
-  `Test.Support.FrozenRecipe` and count as no coverage. The temporary store's pure model (TRA-20) is in the same
+  its waits are bounded. The compile account's own examples (`Test.TerrainRuntime.Backed.Compile`) are the frozen recipe's: those that assert only the compile account are disabled with
+  `Test.Support.FrozenRecipe` and count as no coverage, and those that also assert service state stay enabled. The temporary store's pure model (TRA-20) is in the same
   suite (`Test.TerrainRuntime.Store.*`, with no file, thread or clock): its page codec
   and CRC32C against independent bytes, the copy-on-write indexes against a reference
   map and an independent page-ownership traversal, #661's removals and discovery
