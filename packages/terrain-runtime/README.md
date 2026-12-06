@@ -1554,9 +1554,12 @@ asked of the opened descriptor (`fstat`, `fstatfs`), never of a path.
 
 ### State, owner, thread and lifetime
 
-All service state is one record behind one `TVar`, with the shared edit-bank `Admission` the
-caller injects: a submission, a dispatch, a completion, a cancellation and a close are each one
-transaction on them, so no credit is taken twice or released twice.
+All service state is one record behind one `TVar` (the job numbers and the private files' names have a
+counter each beside it), with the shared edit-bank `Admission` the caller injects: a submission, a dispatch,
+a completion, a cancellation and a close are each one transaction on them, so no credit is taken twice or
+released twice. A waiting worker reads neither the record nor a job, which a blocked transaction would keep
+alive until the worker next ran: it waits for a new job number and, only while a queued read is unfunded,
+for admission that funds it.
 
 | State | Owner and writers | Readers | Thread | Bound | Release |
 | --- | --- | --- | --- | --- | --- |
