@@ -45,9 +45,9 @@ import Data.Word (Word64)
 import Hetoimasia.Foundation.Log (Component, logError, logInfo, unsafeComponent)
 import Hetoimasia.Foundation.Resource (Scoped, composeCleanup)
 import Hetoimasia.Foundation.Worker (StopToken, WorkerDefinition, stopRequested, workerDefinition)
-import Hetoimasia.Terrain.Cell (Cell (..), Column (..))
+import Hetoimasia.Terrain.Cell (Cell (..))
 import Hetoimasia.Terrain.Changes (CellReplacement (..), narrowedCell)
-import Hetoimasia.Terrain.Coordinate (axisValue, RegionCoord (..), decomposeTile, regionLevels)
+import Hetoimasia.Terrain.Coordinate (axisValue, decomposeTile)
 import qualified Hetoimasia.Terrain.Query as Q
 import qualified Hetoimasia.Terrain.Discovery as D
 import Hetoimasia.Terrain.Palette (Palette)
@@ -760,18 +760,18 @@ dispatchJob svc = do
        Right report
          | R.Dispatched jid (aid, region) cover <- R.reportDecision report → do
              startJobWork svc jid cover
-             case realPieces region cover of
+             case checkPieces region cover of
                Left why → pure (Just (jid, aid, region, Left why))
-               Right pieces → do
+               Right () → do
                  modifySt svc (\st → st {stateLoadJobs = Map.insert jid (aid, region, cover) (stateLoadJobs st)})
-                 pure (Just (jid, aid, region, Right (regionRanges (extentLevels (serviceConfig svc)) region [c | (c, _) ← pieces])))
+                 pure (Just (jid, aid, region, Right cover))
        _ → modifySt svc (\st → st {stateDispatchIdle = True}) >> pure Nothing
   forM_ dispatched $ \(jid, aid, region, planned) → do
     probe svc (PointJob aid region)
     started <- case planned of
       Left why → pure (Left why)
-      Right columns → do
-        ok <- atomically (startGatherFor svc (GatherJob jid) aid (ReadLoad columns))
+      Right cover → do
+        ok <- atomically (startGatherFor svc (GatherJob jid) aid (ReadLoad region cover))
         pure (if ok then Right () else Left "the arena of a dispatched load closed, or no pin was available")
     forM_ (either Just (const Nothing) started) $ \why → do
       defect <- atomically (forgetLoad svc jid >> finishJob svc jid (Left (SourceFailure (Text.pack why))))
@@ -786,23 +786,14 @@ regatherJob ∷ Service → R.JobId → IO ()
 regatherJob svc jid = do
   st <- atomically (readSt svc)
   forM_ (Map.lookup jid (stateLoadJobs st)) $ \(aid, region, cover) → do
-    started <- case realPieces region cover of
+    started <- case checkPieces region cover of
       Left why → pure (Left why)
-      Right pieces → do
-        ok <- atomically (startGatherFor svc (GatherJob jid) aid (ReadLoad (regionRanges (extentLevels (serviceConfig svc)) region [c | (c, _) ← pieces])))
+      Right () → do
+        ok <- atomically (startGatherFor svc (GatherJob jid) aid (ReadLoad region cover))
         pure (if ok then Right () else Left "the arena of a dispatched load closed, or no pin was available")
     forM_ (either Just (const Nothing) started) $ \why → do
       defect <- atomically (forgetLoad svc jid >> finishJob svc jid (Left (SourceFailure (Text.pack why))))
       forM_ defect $ \text → failWith svc (AccountingDefect text) []
-
--- | What a load job reads of its region's columns: every column it touches over the region's loadable
--- extent (@levels@ of the region's levels from its floor), not only its cells: what it makes resident
--- merges with the column's resident segments in the region, which are rebuilt with it, and those lie
--- only where something was loaded.
-regionRanges ∷ Int64 → RegionCoord → [Column] → [(Column, Int64, Int64)]
-regionRanges levels region columns =
-  let lo = fromIntegral (regionZ region) * fromIntegral regionLevels
-   in [(c, lo, lo + min levels (fromIntegral regionLevels)) | c ← Set.toList (Set.fromList columns)]
 
 forgetLoad ∷ Service → R.JobId → STM ()
 forgetLoad svc jid = modifySt svc (\st → st {stateLoadJobs = Map.delete jid (stateLoadJobs st)})

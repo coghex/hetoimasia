@@ -23,11 +23,12 @@ import GHC.Conc (getAllocationCounter)
 import GHC.Stats (GCDetails (..), RTSStats (..), getRTSStats)
 import Hetoimasia.Terrain.Cell (Cell (..), Column, MaterialId, mkColumn, mkMaterialId, mkZRange, zRangeHi, zRangeLo)
 import Hetoimasia.Terrain.Changes
-import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord, composeTile, mkLocalCoord, tileCoord)
+import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord, axisValue, composeTile, mkLocalCoord, tileCoord)
 import qualified Hetoimasia.Terrain.Discovery as D
 import Hetoimasia.Terrain.Palette (Palette, emptyPalette, internMaterial)
 import qualified Hetoimasia.Terrain.Query as Q
-import Hetoimasia.Terrain.Resident (emptyResident, materializeColumns)
+import Hetoimasia.Terrain.Resident (emptyResident, materializeColumns, residentSegments)
+import Hetoimasia.Terrain.Segment (segmentEnd, segmentStart)
 import Hetoimasia.Terrain.Runtime
   ( Answer (..)
   , CellAnswer (cellValue)
@@ -41,9 +42,10 @@ import Hetoimasia.Terrain.Runtime
   )
 import Hetoimasia.Terrain.Runtime.Settlement (TakeOutcome (..), arrivalEndpoint, columnWith, takeSTM)
 import qualified Hetoimasia.Terrain.Runtime.Store.Internal.Admission as A
-import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..))
+import Hetoimasia.Terrain.Residency (ArenaId (..), Cost (..), Revision (..), coverageBox, coverageUnion)
 import Hetoimasia.Terrain.Runtime.Backed.Backend (Closing (..))
 import Hetoimasia.Terrain.Runtime.Backed.Gather
+import Hetoimasia.Terrain.Runtime.Backed.LoadJob (checkPieces, columnsSegmentStats, realPieces, runJob)
 import Hetoimasia.Terrain.Runtime.Backed.RegionCopy
 import Hetoimasia.Terrain.Runtime.Backed.Surface (changesOfGathered, columnRunsGathered, surfaceHighest)
 import Hetoimasia.Terrain.Runtime.Backed.Txn (Io (..))
@@ -386,6 +388,69 @@ spec = describe "what a reader's overlay holds" $ do
       writing `shouldSatisfy` (<= fromIntegral reserved)
       gatheredOverlay ← retained 4 (const load)
       gatheredOverlay `shouldSatisfy` (<= fromIntegral reserved)
+
+  it "reads for a load each column its sparse coverage touches, over the loadable extent, as it reads them given one by one, and delivers only the covered intervals" $
+    H.withEnv $ \env → do
+      let ident = Scenes.identFor Scenes.yard
+          region = RegionCoord 1 (-1) 1
+          -- a column in each of the demand's four words, at both ends of two of them
+          named = [(0, 0), (3, 15), (4, 0), (7, 9), (8, 1), (11, 15), (12, 0), (15, 15)] ∷ [(Int, Int)]
+          twice = (7, 9)
+          at (lx, ly) = column (16 + lx) (ly - 16)
+          box (lx, ly) z0 z1 = either (error . show) id (coverageBox lx (lx + 1) ly (ly + 1) z0 z1)
+          -- the lowest level of every named column, and in one of them a second interval apart from it
+          cover = foldr coverageUnion (box twice 3 4) [box c 0 1 | c ← named]
+          -- records in every named column and in a column beside each, which a load must not read: below the region's
+          -- floor, in the configured eight levels from it (both beside the covered intervals), and above them
+          recorded = sort [(at (lx, ly'), level) | (lx, ly) ← named, ly' ← [ly, if ly < 15 then ly + 1 else ly - 1], level ← [2, 33, 39, 45]]
+          record n (c, level) = (D.KeyRun c level, Just (D.runRecord (level + 1) (D.RunValue (if even n then D.BodyAir else D.BodyMask (mask 3)) Nothing)))
+          chunked xs = case splitAt 60 xs of ([], _) → []; (now, later) → now : chunked later
+      backing ← H.openBacking env ident (hCfg (newH smallSpec ident))
+      let io = Io (H.envSvc env) backing ExplicitWork
+      (_, store) ← foldM (commitRecords env backing) (newH smallSpec ident, hStore (newH smallSpec ident)) (chunked (zipWith record [0 ∷ Int ..] recorded))
+      let gatheredBy started = do
+            (pinned, g0) ← either (fail . show) pure started
+            let loop g = do
+                  (g', p) ← stepGather io OwnerRunning pinned g
+                  case p of
+                    GMore → loop g'
+                    GBlocked wait → atomically wait >> loop g'
+                    GChanges changes count → pure (changes, count)
+                    _ → fail "the load's gather did not end with its overlay"
+            loop g0
+      listed ← gatheredBy (startGatherChanges store [(c, 32, 40) | c ← sort (map at named)])
+      marked ← gatheredBy (startGatherLoad 8 region cover store)
+      -- two runs of each of the eight columns: each column read once
+      (snd marked, changeColumnCount (fst marked)) `shouldBe` (16, 8)
+      marked `shouldBe` listed
+      (_, delivered, _) ← either fail pure (runJob source (fst marked) (siPalette ident) emptyResident region cover)
+      let segmentsOf c = [(toInteger (axisValue (segmentStart s)), segmentEnd s) | s ← residentSegments delivered c]
+      [segmentsOf (at c) | c ← named] `shouldBe` [if c == twice then [(32, 33), (35, 36)] else [(32, 33)] | c ← named]
+
+  it "does a load job's work a column at a time, with the palette, resident detail and cost of its pieces done together" $ do
+    let region = RegionCoord 0 0 0
+        box x z0 z1 = either (error . show) id (coverageBox x (x + 1) 0 1 z0 z1)
+        levels z0 z1 = either (error . show) id (mkZRange z0 z1)
+        -- the first column's piece joins its two resident segments into one, the second gains a segment, and the third,
+        -- with two intervals apart, gains two
+        cover = box 0 2 4 `coverageUnion` box 1 2 4 `coverageUnion` box 2 0 3 `coverageUnion` box 2 5 9
+        touched = [column x 0 | x ← [0, 1, 2]]
+    changes ← packed [(column x 0, z, masked z) | x ← [0 .. 2], z ← [1, 2, 7]]
+    pieces ← either fail pure (realPieces region cover)
+    (palette0, resident0) ← either (fail . show) pure (materializeColumns 32 source changes palette emptyResident [(column 0 0, levels 0 2), (column 0 0, levels 4 6), (column 9 0, levels 2 6)])
+    (palette1, resident1) ← either (fail . show) pure (materializeColumns 32 source changes palette0 resident0 pieces)
+    [(length (residentSegments resident0 c), length (residentSegments resident1 c)) | c ← touched] `shouldBe` [(2, 1), (0, 1), (0, 2)]
+    let (_, payload, _) = columnsSegmentStats resident0 touched
+        (_, payload', _) = columnsSegmentStats resident1 touched
+    -- the segments are what the region gained over all its columns, two, not the three its gaining columns gained
+    runJob source changes palette0 resident0 region cover `shouldBe` Right (palette1, resident1, Cost 3 2 (payload' - payload))
+
+  it "refuses for a load the coverages whose pieces cannot be made, as making them all refuses" $ do
+    let cover = either (error . show) id (coverageBox 0 2 0 2 0 1)
+        -- a region whose columns are columns, and one whose are past the last coordinate
+        regions = [RegionCoord 0 0 0, RegionCoord maxBound 0 0]
+    [checkPieces region cover | region ← regions] `shouldBe` [() <$ realPieces region cover | region ← regions]
+    [either (const False) (const True) (checkPieces region cover) | region ← regions] `shouldBe` [True, False]
 
   it "answers every cell of a full region of exact, masked and air cells from its packed runs, within the cost of its runs and columns" $ do
     let region = RegionCoord 0 0 0

@@ -9,7 +9,7 @@ module Hetoimasia.Terrain.Runtime.Internal.Content
     tileDemand
   , columnDemands
   , columnRegionCount
-  , realPieces
+  , checkPieces
 
     -- * Jobs
   , runJob
@@ -34,7 +34,6 @@ module Hetoimasia.Terrain.Runtime.Internal.Content
   ) where
 
 import Data.List (sort)
-import qualified Data.Set as Set
 import Data.Word (Word64)
 import Hetoimasia.Terrain.Cell
 import Hetoimasia.Terrain.Changes
@@ -47,10 +46,7 @@ import Hetoimasia.Terrain.Resident
 import Hetoimasia.Terrain.Segment (segmentMetadataBytes, segmentPayloadBytes)
 import Hetoimasia.Terrain.Shape (CornerMask, cornerMaskValue)
 import Hetoimasia.Terrain.Source (Source)
-
--- | The levels of one vertical region.
-regionLevelsInteger ∷ Integer
-regionLevelsInteger = 32
+import Hetoimasia.Terrain.Runtime.Backed.LoadJob (checkPieces, columnsSegmentStats, regionLevelsInteger, runJob)
 
 -- | The demand of one cell: its region and the one-cell coverage inside it.
 tileDemand ∷ TileCoord → RegionDemand
@@ -84,39 +80,6 @@ columnDemands column range = traverse piece [first .. final]
           ly = fromIntegral (localY local)
       cover ← either (Left . show) Right (coverageBox lx (lx + 1) ly (ly + 1) (fromInteger zLo) (fromInteger zHi))
       Right (RegionDemand (RegionCoord rx ry (fromInteger rz)) cover)
-
--- | The real columns and level ranges a region-local coverage names.
-realPieces ∷ RegionCoord → Coverage → Either String [(Column, ZRange)]
-realPieces (RegionCoord rx ry rz) cover =
-  sequence
-    [ (,) <$> either (Left . show) Right (mkColumn (toInteger rx * 16 + toInteger lx) (toInteger ry * 16 + toInteger ly))
-        <*> either (Left . show) Right (mkZRange (toInteger rz * 32 + toInteger lo) (toInteger rz * 32 + toInteger hi))
-    | ((lx, ly), intervals) ← coverageIntervals cover
-    , (lo, hi) ← intervals
-    ]
-
--- | Segment count and payload bytes of the given columns.
-columnsSegmentStats ∷ Resident → [Column] → (Word64, Word64, Word64)
-columnsSegmentStats resident columns =
-  ( fromIntegral (sum [length segs | segs ← per])
-  , fromIntegral (sum [segmentPayloadBytes s | segs ← per, s ← segs])
-  , fromIntegral (sum [segmentMetadataBytes s | segs ← per, s ← segs])
-  )
-  where
-    per = [residentSegments resident c | c ← columns]
-
--- | Do a load job's work on real resident detail and measure what it stored.
--- The cost attributes columns to the region (its own columns), never the shared
--- index's growth, as the residency model charges.
-runJob ∷ Source → Changes → Palette → Resident → RegionCoord → Coverage → Either String (Palette, Resident, Cost)
-runJob source changes palette0 resident0 region cover = do
-  pieces ← realPieces region cover
-  let columns = Set.toList (Set.fromList [c | (c, _) ← pieces])
-      (segmentsBefore, payloadBefore, _) = columnsSegmentStats resident0 columns
-  (palette, resident) ← either (Left . show) Right (materializeColumns (fromInteger regionLevelsInteger) source changes palette0 resident0 pieces)
-  let (segmentsAfter, payloadAfter, _) = columnsSegmentStats resident columns
-      grew a b = if a > b then a - b else 0
-  Right (palette, resident, Cost (coverageColumns cover) (grew segmentsAfter segmentsBefore) (grew payloadAfter payloadBefore))
 
 -- | The staged result of a removal, ready to publish. Nothing in it has been
 -- published: the owner publishes it, with the success settlement, in one
