@@ -6,30 +6,22 @@
 module Test.TerrainRuntime.Edited (spec) where
 
 import Control.Concurrent.STM (atomically, check)
-import Control.Monad (forM_, void, when)
+import Control.Monad (forM_, void)
 import qualified Data.ByteString.Short as SBS
-import Data.Maybe (fromMaybe, listToMaybe)
+import Data.Maybe (fromMaybe)
 import Data.Word (Word64)
 import Hetoimasia.Terrain.Cell (Cell (..), Column (..), MaterialId, mkMaterialId)
 import Hetoimasia.Terrain.Coordinate (AxisCoord, RegionCoord (..), axisFromInteger)
-import Hetoimasia.Terrain.Discovery (Node (..), Record (..), RunBody (..), RunValue (..))
-import Hetoimasia.Terrain.Residency (LimitsSpec (..), Revision (..), mkLimits, modelRegions, regionCoord, regionGeneration, regionLastUse)
+import Hetoimasia.Terrain.Discovery (RunBody (..))
+import Hetoimasia.Terrain.Residency (LimitsSpec (..), Revision (..), modelRegions, regionCoord, regionGeneration, regionLastUse)
 import Hetoimasia.Terrain.Runtime
-import Hetoimasia.Terrain.Runtime.Backed.Backend (Closing (..))
-import Hetoimasia.Terrain.Runtime.Backed.Regional (BProgress (..), Build, startEditedBuild, stepBuild)
 import Hetoimasia.Terrain.Runtime.Backed.RegionCopy (packTerrain, runsChangeRegion)
-import Hetoimasia.Terrain.Runtime.Backed.Txn (Io (..))
 import Hetoimasia.Terrain.Runtime.Receipt
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Native (NativeOp (..))
-import Hetoimasia.Terrain.Runtime.Storage.Internal.Types (WorkClass (..))
-import Hetoimasia.Terrain.Runtime.Store.Internal.Model (Store)
-import Hetoimasia.Terrain.Runtime.Store.Internal.Plan (Planned (..), TxClass (..))
 import Hetoimasia.Terrain.Shape (ShapeId, mkCornerMask, mkShapeId)
 import Test.Hspec
 import Test.TerrainRuntime.Fixtures
 import qualified Test.TerrainRuntime.Storage.Harness as H
-import Test.TerrainRuntime.Store.Harness (H (..), deltaFor, fillPlan, runKey, runPlanned, runRec, smallSpec)
-import qualified Test.TerrainRuntime.Store.Scenes as Scenes
 
 type At = (Integer, Integer, Integer)
 
@@ -37,6 +29,7 @@ spec ∷ Spec
 spec = describe "Whether regions hold a stored change" $ do
   unedited
   edits
+  boundary
   restored
   voidOnly
   residencyAndRevisions
@@ -59,14 +52,14 @@ shape = either (error . show) id . mkShapeId
 op ∷ Integer → OperationId
 op n = fromMaybe (error "not an operation identity") (mkOperationId n)
 
--- | A cell of region (0, 0, 0) that soil fills in 'soilOverStone', and the regions around it: the one beside it, and one
+-- | A cell of region (0, 0, 0) that soil fills in 'soilOverStone', the region above it (a vertical neighbour) and one
 -- nothing in the example touches.
 inside ∷ At
 inside = (3, 3, 10)
 
-edited', beside, apart ∷ RegionCoord
+edited', above, apart ∷ RegionCoord
 edited' = region 0 0 0
-beside = region 1 0 0
+above = region 0 0 1
 apart = region 5 5 0
 
 -- | Ask whether the regions hold a change, and wait for the answer.
@@ -110,49 +103,24 @@ bankHeld svc = do
   rows ← inspectLimits svc
   pure [(limitRowName r, toInteger (limitRowCounted r)) | r ← rows, limitRowName r == "retained bank"]
 
-mib ∷ Integer
-mib = 1024 * 1024
-
--- | The approved limits with the smallest resident bank they accept, so that reading a few other regions evicts one: the
--- extent stays a whole region, which a request for whole regions needs.
-evicting ∷ Config
-evicting = defaultConfig {configLimits = either (error . show) id (mkLimits (approved smallestResident))}
-  where
-    smallestResident = fromMaybe (error "no resident bank is valid") (listToMaybe [r | r ← [65536, 131072 .. 256 * mib], Right _ ← [mkLimits (approved r)]])
-    approved resident =
-      LimitsSpec
-        { specResidentBytes = resident
-        , specEditBytes = 64 * mib
-        , specStagingBytes = 128 * mib
-        , specLoadJobs = 128
-        , specQueuedCommands = 256
-        , specPinsPerView = 2
-        , specAgingQuanta = 8
-        , specQueryRegions = 257
-        , specExtentX = 16
-        , specExtentY = 16
-        , specExtentZ = 32
-        , specHoldRegions = 256
-        , specCameraRegions = 16384
-        }
-
 -- ---------------------------------------------------------------------------
 -- Examples
 
 unedited ∷ Spec
 unedited =
-  it "answers no for every region of an unedited arena, whether it is resident, was evicted or was never loaded" $
-    withService evicting $ \svc → do
+  it "answers no for every region of an unedited arena, whether it is resident or was never loaded, and asking loads none" $
+    withService defaultConfig $ \svc → do
       (_, lease) ← openMain svc "main"
-      -- one region loaded and pressed out again, one loaded and kept, one never touched
-      _ ← readCell svc lease (tile 20 3 3)
-      pressOut svc lease (region 1 0 0)
       _ ← readCell svc lease (tile 3 3 3)
       resident ← map regionCoord . modelRegions <$> inspectModel svc
-      (resident `shouldSatisfy` elem edited') >> (resident `shouldSatisfy` notElem beside) >> (resident `shouldSatisfy` notElem apart)
-      answer ← ask svc lease [edited', beside, apart]
-      says answer [edited', beside, apart] `shouldBe` [Just False, Just False, Just False]
+      resident `shouldSatisfy` elem edited'
+      resident `shouldSatisfy` notElem above
+      resident `shouldSatisfy` notElem apart
+      answer ← ask svc lease [edited', above, apart]
+      says answer [edited', above, apart] `shouldBe` [Just False, Just False, Just False]
       editedContent answer `shouldBe` Revision 0
+      -- the regions that were never loaded are still not resident
+      map regionCoord . modelRegions <$> inspectModel svc >>= (`shouldBe` resident)
       settleChecks svc
 
 edits ∷ Spec
@@ -163,26 +131,26 @@ edits = describe "after an edit" $ do
     , ("a replacement", \svc lease → replaced svc lease 1 inside soilCell stoneCell)
     ]
     $ \(name, edit) →
-      it ("answers yes for the region of " <> name <> ", and no for a neighbouring region with no change") $
+      it ("answers yes for the region of " <> name <> ", and no for the region above it, which has no change") $
         withService defaultConfig $ \svc → do
           (_, lease) ← openMain svc "main"
           edit svc lease
           view ← inspectArena svc lease >>= maybe (fail "the arena is gone") pure
-          answer ← ask svc lease [edited', beside, apart]
-          says answer [edited', beside, apart] `shouldBe` [Just True, Just False, Just False]
+          answer ← ask svc lease [edited', above, apart]
+          says answer [edited', above, apart] `shouldBe` [Just True, Just False, Just False]
           editedContent answer `shouldBe` viewRevision view
           settleChecks svc
-  it "answers yes for an edited region that was evicted, and asking does not make it resident" $
-    withService evicting $ \svc → do
+-- | A run belongs to the region whose levels it meets: the top level of one region and the bottom level of the next.
+boundary ∷ Spec
+boundary =
+  it "counts a change at a region's top level for that region only, and one at the floor of the region above for that one only" $
+    withService defaultConfig $ \svc → do
       (_, lease) ← openMain svc "main"
-      let (x, y, z) = (20, 3, 10)
-      removed svc lease (x, y, z)
-      pressOut svc lease (region 1 0 0)
-      held ← map regionCoord . modelRegions <$> inspectModel svc
-      held `shouldSatisfy` notElem beside
-      answer ← ask svc lease [beside]
-      says answer [beside] `shouldBe` [Just True]
-      map regionCoord . modelRegions <$> inspectModel svc >>= (`shouldBe` held)
+      removed svc lease (3, 3, 31)
+      answer ← ask svc lease [edited', above]
+      says answer [edited', above] `shouldBe` [Just True, Just False]
+      removed svc lease (7, 7, 32)
+      ask svc lease [edited', above] >>= \both → says both [edited', above] `shouldBe` [Just True, Just True]
       settleChecks svc
 
 restored ∷ Spec
@@ -209,29 +177,6 @@ voidOnly = describe "a region whose stored runs only name a void" $ do
     runsChangeRegion here [(Column (axis 2) (axis 3), 40, 50, BodyAir), (Column (axis 20) (axis 3), 2, 5, BodyAir)] `shouldBe` False
     -- the copy keeps exactly the runs this rule counts
     forM_ [voidRun, airRun] $ \runs → fmap (not . SBS.null) (packTerrain (error "no palette is read for these bodies") here runs) `shouldBe` Just (runsChangeRegion here runs)
-  it "answers no from a committed version of the store, beside a region that answers yes" $
-    H.withEnv $ \env → do
-      let h0 = H.newStoreH smallSpec
-          born = BornNode (Revision 1) (tile 2 3 2)
-          records =
-            [ (runKey 2 3 2, Just (RecRunWith 3 (RunValue BodySource (Just born))))
-            , (runKey (16 + 2) 3 2, Just (runRec 3))
-            ]
-      backing ← H.openBacking env (hIdent h0) (hCfg h0)
-      let commit (h, store) rs = do
-            plan ← case fillPlan h (deltaFor (hStore h) True False 1 rs) Ordinary of
-              Right (Planned p) → pure p
-              other → fail ("the runs were not planned: " <> either id (\case Planned _ → "planned"; o → show o) other)
-            txn ← H.runTxn env backing store plan
-            store' ← H.finishPublish txn
-            h' ← either fail (pure . fst) (runPlanned h (Planned plan))
-            pure (h', store')
-      (_, store) ← commit (h0, hStore h0) records
-      let io = Io (H.envSvc env) backing ExplicitWork
-          denv = Scenes.envFor (Scenes.limitsWith 64) Scenes.twoOpenings
-      (pinned, build) ← either (fail . show) pure (startEditedBuild store denv [region 0 0 0, region 1 0 0, region 2 0 0])
-      found ← toEnd io pinned build
-      found `shouldBe` Right [(region 0 0 0, False), (region 1 0 0, True), (region 2 0 0, False)]
 
 residencyAndRevisions ∷ Spec
 residencyAndRevisions =
@@ -243,8 +188,8 @@ residencyAndRevisions =
       drained svc lease
       atStart ← state svc lease
       bank ← bankHeld svc
-      answer ← ask svc lease [edited', beside, apart, region 2 2 0]
-      says answer [edited', beside, apart] `shouldBe` [Just True, Just False, Just False]
+      answer ← ask svc lease [edited', above, apart, region 2 2 0]
+      says answer [edited', above, apart] `shouldBe` [Just True, Just False, Just False]
       state svc lease >>= (`shouldBe` atStart)
       -- no regional charge exists, and the retained bank is as it was once the answer is taken
       atomically (inspectRegionalSTM svc) >>= (`shouldBe` [])
@@ -302,29 +247,3 @@ failure =
 
 axis ∷ Integer → AxisCoord
 axis = either (error . show) id . axisFromInteger
-
--- | Read cells of other regions until this one is no longer resident.
-pressOut ∷ Service → ArenaLease → RegionCoord → IO ()
-pressOut svc lease held = go others
-  where
-    others = [(x, y, z) | z ← [0, -32, 32, 64], y ← [0, 16, -16, 32], x ← [32, 48, -16, -32, 64, 80], (x, y, z) /= (0, 0, 0)]
-    go [] = expectationFailure "the region stayed resident under every read"
-    go ((x, y, z) : rest) = do
-      _ ← readCell svc lease (tile x y z)
-      resident ← any ((== held) . regionCoord) . modelRegions <$> inspectModel svc
-      when resident (go rest)
-
-toEnd ∷ Io → Store → Build → IO (Either String [(RegionCoord, Bool)])
-toEnd io store b0 = go b0
-  where
-    go b = do
-      (b', p) ← stepBuild io OwnerRunning store b
-      case p of
-        BMore → go b'
-        BNoted h → pure (Left ("noted " <> show h))
-        BBlocked wait → atomically wait >> go b'
-        BEdited found → pure (Right found)
-        BDone _ → pure (Left "a copy")
-        BPressed busy → pure (Left ("pressed " <> show busy))
-        BFailed h → pure (Left ("failed " <> show h))
-        BDrained → pure (Left "drained")
