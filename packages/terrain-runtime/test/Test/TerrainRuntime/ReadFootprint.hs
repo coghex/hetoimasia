@@ -12,7 +12,6 @@ import Hetoimasia.Terrain.Coordinate (RegionCoord)
 import Hetoimasia.Terrain.Residency (limitHoldRegions)
 import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Runtime.Settlement
-import System.Mem (performMajorGC)
 import Test.Hspec
 import Test.TerrainRuntime.Fixtures
 import Test.TerrainRuntime.Heap (Retained (..), retainedBy)
@@ -58,9 +57,6 @@ spec = describe "A settled read's record, untaken" $
           Succeeded _ → pure ()
           other → expectationFailure (name <> " settled as " <> show other)
         record ← maybe (fail (name <> ": no untaken record")) (evaluate . snd) found
-        -- collected first: until then an evaluated field can sit behind an indirection, which the walk takes for its target and so
-        -- does not enter
-        performMajorGC
         walked ← retainedBy ["Endpoint", "Done", "False", "True", "[]", "Nothing"] [] record
         printLine (name <> ": untaken record " <> show (retBytes walked) <> " B against " <> show charged <> " B charged")
         retThunks walked `shouldBe` 0
