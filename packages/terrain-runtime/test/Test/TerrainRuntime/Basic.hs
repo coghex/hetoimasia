@@ -9,7 +9,6 @@ import Hetoimasia.Terrain.Source (CellSpec (..), PatchSpec (..), SourceSpec (..)
 import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..))
 import Hetoimasia.Terrain.Runtime
 import Test.Hspec
-import Test.Support.FrozenRecipe (frozenRecipe)
 import Test.TerrainRuntime.Fixtures
 
 spec ∷ Spec
@@ -78,7 +77,7 @@ spec = describe "The terrain service" $ do
       length (columnAnswerRuns narrow) `shouldBe` 1000
       settleChecks svc
 
-  frozenRecipe $ it "answers a definition error as a settled definition failure and creates nothing" $
+  it "answers a definition error as a settled definition failure and creates nothing" $
     withService defaultConfig $ \svc → do
       client <- okOf (registerClient svc)
       let broken = soilOverStone {specMaterials = ["soil", "soil"]}

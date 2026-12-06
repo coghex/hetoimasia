@@ -184,19 +184,20 @@ spec = describe "Source connectivity bounds" $ frozenRecipe $ do
   describe "every bound at its exact boundary" $ do
     let (_, measured) = mustCompile defaultConnectivityLimits fixture
         figures =
-          [ ("structural nodes", StructuralNodes, workNodes measured, \s v → s {specNodes = v})
-          , ("portal relations", PortalRelations, workRelations measured, \s v → s {specRelations = v})
-          , ("total work", WorkSteps, workSteps measured, \s v → s {specWorkSteps = v})
-          , ("result bytes", ResultBytes, workResultBytes measured, \s v → s {specResultBytes = v})
-          , ("peak bytes", PeakBytes, workPeakBytes measured, \s v → s {specPeakBytes = v, specResultBytes = min v (specResultBytes s)})
+          [ ("structural nodes", "2494", StructuralNodes, workNodes measured, \s v → s {specNodes = v})
+          , ("portal relations", "2379", PortalRelations, workRelations measured, \s v → s {specRelations = v})
+          , ("total work", "16512", WorkSteps, workSteps measured, \s v → s {specWorkSteps = v})
+          , ("result bytes", "665296", ResultBytes, workResultBytes measured, \s v → s {specResultBytes = v})
+          , ("peak bytes", "1942224", PeakBytes, workPeakBytes measured, \s v → s {specPeakBytes = v, specResultBytes = min v (specResultBytes s)})
           ]
     it "measures a fixture with nodes, relations, temporaries and many steps" $ do
       workNodes measured `shouldSatisfy` (> 4)
       workRelations measured `shouldSatisfy` (> 4)
       workPeakBytes measured `shouldSatisfy` (> workResultBytes measured)
       workSteps measured `shouldSatisfy` (> 1024)
-    forM_ figures $ \(label, resource, needed, set) → do
-      it ("completes with exactly " <> show needed <> " " <> label) $ do
+    forM_ figures $ \(label, shown, resource, needed, set) → do
+      -- The shown figure is fixed display text, so listing the examples never compiles the fixture.
+      it ("completes with exactly " <> shown <> " " <> label) $ do
         let r = prepareConnectivity (limitsOf (set defaultSpec needed)) (mustSource fixture)
         fmap snd r `shouldBe` Right measured
       it ("refuses with " <> label <> " one short") $ do

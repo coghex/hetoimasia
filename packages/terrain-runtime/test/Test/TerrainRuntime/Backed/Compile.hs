@@ -68,7 +68,7 @@ spec = describe "The compile account" $ do
         other → expectationFailure ("expected source_complexity, got " <> show other)
       settleChecks svc
 
-  frozenRecipe $ it "refuses the baseline's 2,048-level alternating column as source_complexity at the compiled-result bound (16,777,224 against 16,777,216), publishes nothing and releases the name" $
+  it "refuses the baseline's 2,048-level alternating column as source_complexity at the compiled-result bound (16,777,224 against 16,777,216), publishes nothing and releases the name" $
     withService defaultConfig $ \svc → do
       client ← okOf (registerClient svc)
       -- the fixture the Lua column examples used before #665: 1,024 one-level soil patches two levels apart in air

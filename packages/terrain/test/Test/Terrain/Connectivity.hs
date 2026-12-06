@@ -58,8 +58,8 @@ agrees ∷ Case → Expectation
 agrees c = verify (compiledView (compiled (caseSpec c))) (worldContent (caseSpec c)) (caseWindow c) (caseInner c) `shouldBe` []
 
 spec ∷ Spec
-spec = describe "Source connectivity" $ frozenRecipe $ do
-  describe "the default flat source" $ do
+spec = describe "Source connectivity" $ do
+  frozenRecipe $ describe "the default flat source" $ do
     let c = compiled soilOverStone
     it "has one exterior component of unobstructed sky and no buried cell" $ do
       keyAt c (0, 0, 1) `shouldSatisfy` isJust
@@ -75,13 +75,13 @@ spec = describe "Source connectivity" $ frozenRecipe $ do
     it "answers a void index the cell does not have" $
       lookupVoid c (mustTile 0 0 1) 1 `shouldBe` NoSuchVoid
 
-  describe "wholly air terrain" $ do
+  frozenRecipe $ describe "wholly air terrain" $ do
     let c = compiled (world [] [])
     it "is one exterior component" $ do
       sameKey c (0, 0, 0) (lowest, highest, highest) `shouldBe` True
       exteriorAt c (3, 3, lowest) `shouldBe` Just True
 
-  describe "reconstructed component keys" $ do
+  frozenRecipe $ describe "reconstructed component keys" $ do
     let nudged key = do
           origin ← Just (keyOrigin key)
           x ← either (const Nothing) Just (axisFromInteger (toInteger (axisValue (tileX origin)) + 1))
@@ -146,7 +146,7 @@ spec = describe "Source connectivity" $ frozenRecipe $ do
                 origin = keyOrigin key
             forM_ [mkComponentKey origin [], mkComponentKey origin (take 1 (keyParameters key)), mkComponentKey origin ((AxisX, ax 0) : keyParameters key), mkComponentKey origin [(AxisY, ax 3), (AxisZ, ax (l + 5))]] $ \rebuilt →
               forM_ rebuilt (refused c)
-  describe "covered air" $ do
+  frozenRecipe $ describe "covered air" $ do
     forM_ spans $ \g → do
       let slab patches = compiled (world [stoneLayer Nothing (Just (negate g)), stoneLayer (Just g) Nothing] patches)
       it ("keeps a world-spanning slab of 2 * " <> show g <> " levels sealed") $ do
@@ -182,7 +182,7 @@ spec = describe "Source connectivity" $ frozenRecipe $ do
       exteriorAt omitted (0, 0, highest) `shouldBe` Just True
       exteriorAt omitted (0, 0, highest - 1) `shouldBe` Just False
 
-  describe "uniform ramp layers" $ do
+  frozenRecipe $ describe "uniform ramp layers" $ do
     forM_ spans $ \levels → do
       let l = levels
           rows = compiled (world (cover 0 l 12) [])
@@ -223,7 +223,7 @@ spec = describe "Source connectivity" $ frozenRecipe $ do
       exteriorAt c (0, 3, 3) `shouldBe` Just True
       exteriorAt c (0, 3, 2) `shouldBe` Just False
 
-  describe "patches" $ do
+  frozenRecipe $ describe "patches" $ do
     forM_ spans $ \l → do
       let base = cover 0 l 12
           y0 = 6
@@ -279,7 +279,7 @@ spec = describe "Source connectivity" $ frozenRecipe $ do
       sameKey restated (0, 5, 15) (9, 5, 15) `shouldBe` True
       sameKey plain (0, 5, 15) (9, 5, 15) `shouldBe` True
 
-  describe "the independent oracle" $ do
+  frozenRecipe $ describe "the independent oracle" $ do
     let kinds = Nothing : map Just [1 .. 15]
     forM_ (zip [0 ∷ Int ..] kinds) $ \(i, def) →
       it ("agrees on sealed rooms of default kind " <> maybe "air" show def) $
@@ -320,7 +320,7 @@ spec = describe "Source connectivity" $ frozenRecipe $ do
     let family = Case "ramp family" (world (cover 0 4 12) []) (Window (-3, 3) (-3, 3) (-1, 5)) (const True)
         slab = Case "limit slab" (world [stoneLayer Nothing (Just 0), stoneLayer (Just 4) Nothing] []) (Window (lowest, lowest + 4) (lowest, lowest + 4) (0, 4)) (const True)
         check view c = verify view (worldContent (caseSpec c)) (caseWindow c) (caseInner c)
-    it "accepts the real views of both control cases" $ do
+    frozenRecipe $ it "accepts the real views of both control cases" $ do
       check (compiledView (compiled (caseSpec family))) family `shouldBe` []
       check (compiledView (compiled (caseSpec slab))) slab `shouldBe` []
     it "rejects a view that merges a family into one component" $

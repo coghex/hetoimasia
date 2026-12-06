@@ -28,7 +28,7 @@ withPatches ps = base {specPatches = ps}
 
 spec ∷ Spec
 spec = describe "Source definition" $ do
-  frozenRecipe acceptanceSpec
+  acceptanceSpec
   materialSpec
   frozenRecipe layerSpec
   frozenRecipe patchSpec
@@ -41,16 +41,16 @@ acceptanceSpec = describe "accepting a definition" $ do
     sourceAuthoredRuns source `shouldBe` 0
     cellAt source emptyChanges (mustTile 3 4 5) `shouldBe` Air
     highestOccupied source emptyChanges (mustColumn 3 4) `shouldBe` Nothing
-  it "reports its authored records and materials" $ do
+  frozenRecipe $ it "reports its authored records and materials" $ do
     let source = mustSource soilOverStone {specPatches = [patchAir 1 1 0 1]}
     sourceLayerCount source `shouldBe` 2
     sourcePatchCount source `shouldBe` 1
     sourceAuthoredRuns source `shouldBe` 3
     map materialIdString (sourceMaterials source) `shouldBe` ["soil", "stone"]
-  it "accounts a definition with the stated fixed charges" $ do
+  frozenRecipe $ it "accounts a definition with the stated fixed charges" $ do
     -- 64 header + (16 + 4) soil + (16 + 5) stone + 2 layers * 24 + 1 patch * 40.
     sourceDefinitionBytes (mustSource soilOverStone {specPatches = [patchAir 1 1 0 1]}) `shouldBe` 64 + 20 + 21 + 48 + 40
-  it "holds the configured soil over stone as ordinary layers" $ do
+  frozenRecipe $ it "holds the configured soil over stone as ordinary layers" $ do
     let source = mustSource soilOverStone
         at z = fromCell (cellAt source emptyChanges (mustTile 0 0 z))
     at 1 `shouldBe` Nothing
@@ -58,7 +58,7 @@ acceptanceSpec = describe "accepting a definition" $ do
     at (-3) `shouldBe` Just ("soil", 15)
     at (-4) `shouldBe` Just ("stone", 15)
     at lowest `shouldBe` Just ("stone", 15)
-  it "uses the same mechanism for any thickness and identifiers" $ do
+  frozenRecipe $ it "uses the same mechanism for any thickness and identifiers" $ do
     let thick =
           mustSource
             base

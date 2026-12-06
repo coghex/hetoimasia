@@ -21,7 +21,6 @@ import Hetoimasia.Terrain.Shape (cornerMaskValue, keyCorner)
 import Test.Hspec
 import Test.LuaEngine.Facade.Support
 import Test.LuaEngine.Terrain.Support
-import Test.Support.FrozenRecipe (frozenRecipe)
 
 -- The native side ---------------------------------------------------------------------------------------------
 
@@ -290,7 +289,7 @@ spec = describe "Terrain corner masks" $ do
           native `shouldSatisfy` ("stone:7" `Text.isInfixOf`)
           native `shouldSatisfy` (not . ("shape" `Text.isInfixOf`))
 
-  frozenRecipe $ it "refuses every malformed corner definition as an ordinary error before admission, and leaves what was open as it was" $
+  it "refuses every malformed corner definition as an ordinary error before admission, and leaves what was open as it was" $
     withRig $ \rig →
       withRun rig refusalScript $ \world → do
         stepUntil world (elem "done" <$> outLinesSTM world)
