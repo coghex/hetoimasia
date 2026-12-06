@@ -131,7 +131,9 @@ class Ground g where
   -- ('mkZRange'), ascending and disjoint (as a store holds them), each consumed once, holding the answer so far and nothing
   -- of the runs, so a reader that keeps its runs packed builds no map to ask this. Levels at or above @Just ceiling@ that no
   -- run covers are air (a caller that has already read them as holding nothing); 'Nothing' reads the source at every level,
-  -- which is 'highestOccupied' of the overlay these runs make.
+  -- which is 'highestOccupied' of the overlay these runs make. That holds nothing of the runs only over a recipe source; over a
+  -- function source ("Hetoimasia.Terrain.Generated") it keeps one small record per run passed, so that the ground below a
+  -- run is read only when no run above it holds a solid cell.
   highestOccupiedOf ∷ g → Column → Maybe Int64 → [(ZRange, ChangeRun)] → Answer g (Maybe Occupied)
 
 -- | A recipe answers every read in full: nothing is ever missing.

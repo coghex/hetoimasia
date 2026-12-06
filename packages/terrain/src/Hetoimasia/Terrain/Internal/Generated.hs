@@ -569,7 +569,8 @@ groundHighest held column changes = highestWith (groundStep held column changes)
 
 -- | The highest solid cell of a column whose retained runs are a list (as 'Hetoimasia.Terrain.Query.highestOccupiedOf' takes
 -- them), under an optional ceiling: levels at or above @Just ceiling@ that no run covers are air. A part that cannot be read
--- (its ground is not held) fails the answer only when no higher part holds a solid cell: a solid cell above it decides first.
+-- (its ground is not held) fails the answer only when no higher part holds a solid cell: a solid cell above it decides first, and
+-- the ground below such a cell is not read. That keeps one small record per run passed, which the caller's own list already is.
 groundHighestOf ∷ HeldSource s → Column → Maybe Int64 → [(Int64, Int64, ChangeRun)] → Either GroundFailure (Maybe (Int64, Cell))
 groundHighestOf held column ceilingMay = go bottomLevel (Right Nothing)
   where
@@ -581,17 +582,15 @@ groundHighestOf held column ceilingMay = go bottomLevel (Right Nothing)
     above higher lower = case higher of
       Right Nothing → lower
       _ → higher
-    -- @found@ is the answer of everything below @from@, which no run reaches, and is always evaluated: a part is read once, as
-    -- it is passed, and what is kept of the parts below is one answer. A part that decides drops everything below it unread.
-    go !from !found [] = above (between from ceiling') found
-    go !from !found ((lo, hi, run) : rest) =
+    -- @found@ is the answer of everything below @from@, which no run reaches, and stays unread until a higher part leaves it
+    -- needed: the ground of a part is read only if no part above it holds a solid cell, so a function is called only for a level
+    -- the answer needs. What is kept of each run passed is one small record.
+    go !from found [] = above (between from ceiling') found
+    go !from found ((lo, hi, run) : rest) =
       let start = max from lo
-          next = max from hi
-       in case if hi > start then within start hi run else Right Nothing of
-            Right Nothing → case between from (min start ceiling') of
-              Right Nothing → go next found rest
-              decided → go next decided rest
-            decided → go next decided rest
+          gap = between from (min start ceiling')
+          inside = if hi > start then within start hi run else Right Nothing
+       in go (max from hi) (above inside (above gap found)) rest
     within lo hi = \case
       Tagged ReplaceAir → Right Nothing
       Tagged (ReplaceMask mask)

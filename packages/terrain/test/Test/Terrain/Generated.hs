@@ -376,6 +376,17 @@ demandSpec = describe "what a read asks the caller for" $ do
       fmap occupantOf (highestOccupiedOf h (col 3 4) Nothing (solidAt : [])) `shouldBe` Right (Just (90, "moss", 7))
       highestOccupiedOf h (col 3 4) Nothing removals `shouldBe` Left (ChunkNeeded (origin 1))
 
+  it "does not read the ground under a higher retained solid: the list form answers as the overlay form" $ do
+    -- the sky level of the column fails, so any read of ground between the stated levels would raise
+    let unread = flat {gSpec = specOf 0 64 (error "the sky-level function was called") (\_ _ _ → error "the chunk function was called")}
+        removal a = (rng a (a + 1), Tagged ReplaceAir)
+        stone = (rng 100 101, Exact stone15)
+    forM_ [[removal 4, stone], [removal 4, removal 10, removal 20, stone], [stone]] $ \retained → do
+      let changes = must (changesFromRuns limitless [(col 3 4, r, c) | (r, c) ← retained])
+      onHeld unread [] $ \h → do
+        fmap occupantOf (highestOccupiedOf h (col 3 4) Nothing retained) `shouldBe` Right (Just (100, "stone", 15))
+        fmap occupantOf (highestOccupied h changes (col 3 4)) `shouldBe` Right (Just (100, "stone", 15))
+
   it "takes a retained run that fixes its cells for the whole of its span, whatever the ground under it" $ do
     let unread = flat {gSpec = specOf 0 64 (error "the sky-level function was called") (\_ _ _ → error "the chunk function was called")}
         exact = must (changesFromRuns limitless [(col 3 4, rng 3 4, Exact (solid "moss" 7))])
