@@ -38,8 +38,9 @@ does not expose them, and the suite proves a client cannot import them.
 
 ## Dependencies and ownership
 
-The library depends on `base`, `containers` and `array` (a GHC boot library, for
-the unboxed segment payloads) alone. It imports no other local
+The library depends on `base`, `containers`, `array` (a GHC boot library, for
+the unboxed segment payloads) and `deepseq` (`>=1.5.1 && <1.6`, a GHC boot library, for
+forcing a generated source's materials) alone. It imports no other local
 package, so no Lua host, window, GLFW, renderer, GPU, runtime or concrete game
 reaches it, and it reads no file and no asset. The independent math package is
 not used: its Float vectors and right-handed rotation do not fit exact integer
@@ -480,17 +481,21 @@ bank or budget figure is added.
 
 ### What a caller supplies
 
-`mkGenerated` takes a `GeneratorSpec m`:
+`withGenerated` takes a `GeneratorSpec m` and a continuation, and makes the source for it:
 
 | Field | Meaning |
 | --- | --- |
-| `genMaterialName` | One total mapping from the caller's material type `m` (`Bounded`, `Enum`, consecutive) to material identifiers, by the identifier rules of a recipe's materials. The declared materials are every value of `m`, in the type's order, so the list never depends on what a chunk emits. |
+| `genMaterialName` | One total mapping from the caller's material type `m` (`Bounded`, `Enum`, consecutive, `NFData`) to material identifiers, by the identifier rules of a recipe's materials. The declared materials are every value of `m`, in the type's order, so the list never depends on what a chunk emits. |
 | `genBelowMaterial` | The one material of every cell below `genLowest`, as a full block. |
 | `genLowest`, `genHighest` | Below the lowest level everything is the named material; at and above the highest everything is air. The lowest is a supported level and the highest a supported level or one past the highest (an exclusive endpoint); the lowest is not above the highest. |
 | `genSkyLevel` | For a column, the level at and above which that column is air. |
 | `genChunk` | For a chunk and one of its columns (local x and y), the column's stretches. |
 
-Making a source calls neither function.
+Making a source calls neither function. The continuation receives the source under a type
+parameter `s` it cannot name, which `withGenerated` makes fresh for each source: the source,
+the chunks it packs, the chunks held and the held source all carry it, so a chunk packed by
+one source does not type-check against another's reads. A source lives as long as its
+continuation runs.
 
 ### Return form
 
@@ -506,7 +511,7 @@ that names a material its type lacks or a shape `GeneratedShape` lacks does not 
 
 | Where | Failure | When |
 | --- | --- | --- |
-| `mkGenerated` | `GeneratedTooManyMaterials` | More than 4,095 materials; counted before any is named |
+| `withGenerated` | `GeneratedTooManyMaterials` | More than 4,095 materials; counted before any is named |
 | | `GeneratedInvalidMaterialId`, `GeneratedDuplicateMaterialId` | The mapping yields an invalid or a repeated identifier, at that position of the type's values |
 | | `GeneratedBelowMaterialUnlisted` | The below material's `Enum` position is outside the declared list |
 | | `GeneratedLowestOutside`, `GeneratedHighestOutside`, `GeneratedLowestAboveHighest` | A lowest level that is not a supported level, a highest beyond one past the highest supported level, or the lowest above the highest |
@@ -520,7 +525,7 @@ that names a material its type lacks or a shape `GeneratedShape` lacks does not 
 | | `SkyLevelOutside column` | The read reached a level between the stated levels, and the column's sky level is outside them |
 
 A chunk that fails yields no cell, and none of it reads as air. The kernel catches
-nothing: `packChunk` forces the function's whole answer for the chunk, one
+nothing: `packChunk` forces the function's whole answer for the chunk, each material to normal form, one
 comparison per column and no separate pass, so a function that throws raises when the
 result of `packChunk` is evaluated and never later, out of a packed chunk. Turning the
 exception into a typed error belongs to the service that calls the function.
@@ -549,8 +554,8 @@ chunks:
   returns nothing when one of them needs a chunk that is not held.
 
 State, ownership and lifetime: none. A `GeneratedSource` and a `PackedChunk` are
-immutable; the caller owns the `Chunks` it holds, and a chunk is meaningful only against
-the source that packed it: a read refuses a chunk whose source declared other materials, another below material or other levels, and names it as missing (the function itself is not compared, so two sources declared alike must not share chunks). Connectivity and discovery over a function source are not
+immutable; the caller owns the `Chunks` it holds, and a chunk is held only by the source that
+packed it, by its type. Connectivity and discovery over a function source are not
 provided: the recipe compiler's input type is the recipe `Source`, which a function
 source is not.
 
