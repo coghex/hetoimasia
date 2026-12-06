@@ -21,7 +21,7 @@ concrete precondition
 - [x] EPIC. Open a terrain arena over a game-supplied generator — [#841]
 - [x] WGS-8. Freeze the recipe and disable its own tests — [#845]
 - [x] WGS-1. Answer "has anything here been edited?" from the edit file — [#842]
-- [ ] WGS-2. Add the generated source kind to the pure terrain kernel
+- [x] WGS-2. Add the generated source kind to the pure terrain kernel — [#846]
 - [ ] WGS-12. Find a chunk's pockets of covered air
 - [ ] WGS-3. Give a generated source its connectivity and discovery
 - [ ] WGS-9. Move the terrain kernel's suites onto function ground
@@ -893,6 +893,11 @@ for the manager's ordering:
 - **Open questions:** `None`
 
 ### WGS-2. Add the generated source kind to the pure terrain kernel
+
+> Filed as #846. The kernel stays pure and catches nothing: packing a chunk
+> forces the function's whole answer, so a throw surfaces at the packing, and
+> the typed error for a throwing function is WGS-4's (manager sign-off,
+> 2026-12-06).
 
 - **Outcome:** the pure kernel has the function source: the game's material
   type, stated bounds, a sky-level function and a function from a chunk to its
