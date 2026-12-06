@@ -441,10 +441,7 @@ is the unit a caller's own account counts.
 | Known partial solid, void undiscovered | two quads: fog (the mask's cover map, blank colour) then known (its known map, material colour) |
 | Terrain or retained knowledge unavailable | pending: no quad, no fabricated air, no newly forgotten fog |
 
-The catalog is corner-only: a known cell whose shape key is a side key, discovered or known solid, refuses the
-whole request with `CellUnsupportedShapeKey` naming the key and produces no quad, while an undiscovered side cell
-is covered by generic fog as any undiscovered cell is, and a side key a quad would not be drawn for (air, or
-beyond the cut or band) refuses nothing.
+The catalog is corner-only, and every terrain cell is a corner solid or air, so no known cell is refused for its shape.
 
 The map is the catalog's rotated lookup (`lookupFor`): South 0, West 3, North 2,
 East 1 positive quarter turns, world identities never change. At cut level `k`

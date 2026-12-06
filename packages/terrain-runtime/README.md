@@ -31,7 +31,7 @@ withWorkerGroup $ \group →
     Right opened ← openArena svc client "main" definition   -- a SourceSpec
     Right lease  ← await svc opened                          -- the creator's owner lease
     Right read   ← cellAt svc lease tile
-    Right answer ← await svc read                            -- air, or a material and shape, with revision
+    Right answer ← await svc read                            -- air, or a material and corner mask, with revision
     Right edit   ← removeAt svc lease tile Nothing
     Right done   ← await svc edit                            -- RemoveAnswer: changed flag, committed revision
     Right narrow ← narrowAt svc lease tile observed mask Nothing  -- clear corners of the observed solid; the answer is a RemoveAnswer
@@ -218,11 +218,11 @@ air, with nothing changed.
 
 A narrowing (`narrowAt`, `narrowWith`) is staged, decided and answered as a removal is, with a removal's
 authority (any live lease of the arena, creator or attached), pressure, lifecycle and storage outcomes. It names the
-tile, the cell the caller observed (side 0, or a corner solid of a nonzero mask) and the corners to keep, a
+tile, the cell the caller observed (a corner solid of a nonzero mask) and the corners to keep, a
 strict subset of the observed ones; the result keeps the observed material and is air for no corner. A pair that is no
-narrowing (air, a side identity other than 0, a corner solid of mask 0, a target that equals or adds a corner) is
+narrowing (air, a corner solid of mask 0, a target that equals or adds a corner) is
 `RefusedInvalid` before anything is admitted. A cell that is not the observed one when the narrowing's turn comes (a
-repeated request, a changed or removed cell, another material or family), after every earlier edit of the arena has committed,
+repeated request, a changed or removed cell, another material or mask), after every earlier edit of the arena has committed,
 and a precondition that does not hold settle `stale_view` with nothing changed; a narrowing whose precondition the arena has moved
 past settles before anything of it is read, planned or written. An unrelated edit that overtakes the staging makes the owner compute the narrowing
 again against the current contents: without a revision precondition it still succeeds if the observed cell is there. A
@@ -262,7 +262,7 @@ commit against the names that have settled, so a pending open is invisible to it
 
 A committed operation's receipt outlives the request that produced it, so a reply that is lost stays recoverable until the caller acknowledges the operation. Each arena owns one table of `receiptSlots` (8) slots; a slot holds an operation identity, the exact request and the receipt (incarnation, committed content revision, changed flag). The vocabulary is `Hetoimasia.Terrain.Runtime.Receipt`; the table is private.
 
-An `OperationId` is an integer from 1 to 9,223,372,036,854,775,807, so it round-trips through a Lua integer; zero, a negative integer and larger values cannot be built. A `ReceiptRequest` is the incarnation and content revision observed and one or two entries at distinct positions, each with its observed and final cell. Entry order is ignored; side 0 and corner 15 are different observations. For a free identity, a corner solid of mask 0, or a cell of a material the source does not declare, observed or final, is `RefusedInvalid`. For a held identity the identity is checked first, on the request as given, and such a request is a different one, an `IdentityConflict`. The lease and the host endpoint are no part of it.
+An `OperationId` is an integer from 1 to 9,223,372,036,854,775,807, so it round-trips through a Lua integer; zero, a negative integer and larger values cannot be built. A `ReceiptRequest` is the incarnation and content revision observed and one or two entries at distinct positions, each with its observed and final cell. Entry order is ignored. For a free identity, a corner solid of mask 0, or a cell of a material the source does not declare, observed or final, is `RefusedInvalid`. For a held identity the identity is checked first, on the request as given, and such a request is a different one, an `IdentityConflict`. The lease and the host endpoint are no part of it.
 
 | Condition | Outcome |
 | --- | --- |
@@ -629,7 +629,7 @@ the stores only after the borrowers finish.
 | An operation identity held for a different request; a fresh identity with no free receipt slot, or an identical request still in flight | `IdentityConflict` (settled); `RefusedBusy BusyReceipts` (see [Edit receipts](#edit-receipts)) |
 | Invalid source definition | `Definition` (settled), no name claimed |
 | Column answer over 1,024 runs | `TooLarge` (settled), never truncated |
-| A narrowing that is no narrowing: air, a side identity other than 0, a corner solid of mask 0, a target that equals or adds a corner | `RefusedInvalid` before admission |
+| A narrowing that is no narrowing: air, a corner solid of mask 0, a target that equals or adds a corner | `RefusedInvalid` before admission |
 | A narrowing or replacement whose observed cell is not the cell now, or whose precondition is stale | `StaleView` (settled), nothing changed |
 | A replacement that is no replacement: a corner solid of mask 0, or a cell of a material the source does not declare | `RefusedInvalid` before admission |
 | A replacement that adds solid where it could sever a way through | Not a failure: it [seals](#conditional-replacement). `MaySeal` is no longer produced |
