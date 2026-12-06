@@ -235,6 +235,7 @@ test-suite terrain-runtime-tests
         Test.TerrainRuntime.Heap
         Test.TerrainRuntime.Pass
         Test.TerrainRuntime.Preparation
+        Test.TerrainRuntime.ReadFootprint
         Test.TerrainRuntime.ReceiptFootprint
         Test.TerrainRuntime.Receipts
         Test.TerrainRuntime.Replacements
