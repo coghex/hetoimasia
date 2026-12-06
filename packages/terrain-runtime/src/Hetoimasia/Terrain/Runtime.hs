@@ -1088,7 +1088,7 @@ inspectCensusSTM svc = do
           ]
       requestRows ghost reqs =
         [ RequestCensus
-            (Set.size (Set.fromList (map R.demandRegion (reqDemand req))))
+            (demandedRegions req)
             (isEdit req)
             (reqModel req)
             (case reqPhase req of Done → True; _ → False)
