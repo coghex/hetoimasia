@@ -108,7 +108,7 @@ import Hetoimasia.Terrain.Runtime.Backed.Surface (changesOfGathered, editableCha
 import Hetoimasia.Terrain.Runtime.Backed.Query
 import Hetoimasia.Terrain.Runtime.Backed.Probe
 import Hetoimasia.Terrain.Runtime.Backed.RegionCopy (RegionCopy)
-import Hetoimasia.Terrain.Runtime.Backed.Regional (BProgress (..), buildDraining, buildRegionsDone, cancelBuild, endBuild, startBuild, stepBuild)
+import Hetoimasia.Terrain.Runtime.Backed.Regional (BProgress (..), buildDraining, buildRegionsDone, cancelBuild, endBuild, startBuild, startEditedBuild, stepBuild)
 import qualified Hetoimasia.Terrain.Runtime.Backed.Growth as Growth
 import Hetoimasia.Terrain.Runtime.Backed.Txn (Done (..), Io (..), Progress (..))
 import qualified Hetoimasia.Terrain.Runtime.Backed.Txn as Txn
@@ -629,6 +629,8 @@ data Gathered
   | -- | A regional snapshot's copied regions, read from one committed version, with that version's content
     -- and knowledge revisions and the residency generation read when it was pinned.
     GatheredRegions ![(RegionCoord, RegionCopy)] !Revision !Revision !Word64
+  | -- | Whether each region holds a change, read from one committed version, with that version's content and knowledge revisions.
+    GatheredEdited ![(RegionCoord, Bool)] !Revision !Revision
   | GatheredFailed !Handling
   | -- | Cancelled and drained: nothing to deliver.
     GatheredNothing
@@ -657,6 +659,8 @@ data ReadWhat
     ReadPages ![(PageNo, ReadMode)] ![Condition] !CreatorBasis
   | -- | a regional snapshot's build of these regions
     ReadRegions ![RegionCoord]
+  | -- | whether each of these regions holds a change, read from one pinned version
+    ReadEdited ![RegionCoord]
 
 startGatherFor ∷ Service → GatherFor → ArenaId → ReadWhat → STM Bool
 startGatherFor svc key aid what = do
@@ -683,6 +687,7 @@ startGatherFor svc key aid what = do
       -- ONE ROOT: the build's pin, and the revisions and the generation its snapshot is labelled with, are
       -- taken in this one transaction
       ReadRegions regions → fmap RegionalRead <$> startBuild (arenaStore arena) (arenaEnv arena) regions
+      ReadEdited regions → fmap RegionalRead <$> startEditedBuild (arenaStore arena) (arenaEnv arena) regions
 
 -- | WHAT A READ KEEPS IS CONTAINED IN ITS PIN CREDIT: a gather that may keep @cap@ runs of @columns@
 -- columns pins at most the reader's pin credit less those runs' bytes (by "Hetoimasia.Terrain.Changes"'s
@@ -793,6 +798,7 @@ stepGatherTask svc key deliver = do
               mark ← atomically (notePressure svc >> stateStoragePressure <$> readSt svc)
               pure (Left (WakeOn (maybe (pure ()) (pressureChanged svc) mark)))
             BDone copies → pure (Right (GatheredRegions copies (gatherRevision task) (gatherKnowledge task) (gatherGeneration task)))
+            BEdited edited → pure (Right (GatheredEdited edited (gatherRevision task) (gatherKnowledge task)))
             BFailed handling → pure (Right (GatheredFailed handling))
             BDrained → pure (Right GatheredNothing)
           pure (RegionalRead b', progress)

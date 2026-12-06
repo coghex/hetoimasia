@@ -19,6 +19,15 @@
 -- nothing of its reads, plan or answers survives it, so what a build retains between regions is its
 -- packed copies alone.
 --
+-- == Whether a region holds a change
+--
+-- 'startEditedBuild' is the same build with the copy left out: on the one pin it reads each region's 256 columns over
+-- the region's 32 levels alone, keeps whether any run meets them and does not name only a void
+-- ('runsChangeRegion'), and drops the runs. It reads no column beside a region, evaluates no knowledge and keeps no
+-- copy, so what it holds between regions is one flag for each region it has finished. A page that does not arrive
+-- keeps it waiting, as for a snapshot; a page that fails ends the build ('BFailed') instead of making the region
+-- unavailable, because an answer of yes or no cannot be made without it.
+--
 -- == Failures
 --
 -- A page that does not arrive keeps the build waiting ('BBlocked'), never answered from the source or as
@@ -41,6 +50,7 @@ module Hetoimasia.Terrain.Runtime.Backed.Regional
   ( Build
   , startBuild
   , startBuildWith
+  , startEditedBuild
   , stepBuild
   , cancelBuild
   , endBuild
@@ -67,7 +77,7 @@ import qualified Hetoimasia.Terrain.Discovery as D
 import Hetoimasia.Terrain.Runtime.Backed.Backend (Closing, Handling (..))
 import Hetoimasia.Terrain.Runtime.Backed.Gather (GProgress (..), Gather, GatherRefusal (..), GatherRun, PackedRuns, packedRunCount, packedRunList, cancelGather, gatherFetching, gatherOnPin, gatherPinLimit, gatherWindow, stepGather)
 import Hetoimasia.Terrain.Runtime.Backed.Query (QProgress (..), Query, cancelQuery, queryFetching, queryOnPin, queryWindow, stepQuery)
-import Hetoimasia.Terrain.Runtime.Backed.RegionCopy (PackedTerrain, RegionCopy (..), RegionWork (..), packKnowledge, packedTerrain, terrainBytes)
+import Hetoimasia.Terrain.Runtime.Backed.RegionCopy (PackedTerrain, RegionCopy (..), RegionWork (..), packKnowledge, packedTerrain, regionLevels, runsChangeRegion, terrainBytes)
 import Hetoimasia.Terrain.Runtime.Backed.Txn (Io)
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Types (BusyReason)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format (PageNo, StoreIdentity (..))
@@ -88,6 +98,10 @@ data Build = Build
   , bDraining ∷ !Bool
   , bPin ∷ !Int
   -- ^ The pages one read of the build may pin: 'gatherPinLimit' in production.
+  , bProbe ∷ !Bool
+  -- ^ Whether it asks only if each region holds a change ('startEditedBuild'), keeping no copy.
+  , bEdited ∷ ![(RegionCoord, Bool)]
+  -- ^ A probe's finished regions, newest first.
   }
 
 -- | The read a build is in. The window the build reads through is held in exactly one place: the read in
@@ -122,6 +136,8 @@ data BProgress
     BPressed !BusyReason
   | -- | Every region, ascending. The pin is still held: 'endBuild'.
     BDone ![(RegionCoord, RegionCopy)]
+  | -- | A probe's every region, ascending, with whether it holds a change. The pin is still held: 'endBuild'.
+    BEdited ![(RegionCoord, Bool)]
   | -- | A closure or a defect. The pin is still held: 'endBuild'.
     BFailed !Handling
   | -- | Cancelled and drained: nothing of the backend is held for it. The pin is still held: 'endBuild'.
@@ -134,10 +150,17 @@ startBuild = startBuildWith gatherPinLimit
 -- | The same with the pages one read may pin given: a build on a small store, or one whose reads must start afresh, can be
 -- made with fewer than the reader's credit. The production bound is 'gatherPinLimit'.
 startBuildWith ∷ Int → Store → D.Env → [RegionCoord] → Either GatherRefusal (Store, Build)
-startBuildWith pin store env regions = case acquireReader store of
+startBuildWith = startWith False
+
+-- | Pin the committed version and begin asking whether each region holds a change.
+startEditedBuild ∷ Store → D.Env → [RegionCoord] → Either GatherRefusal (Store, Build)
+startEditedBuild = startWith True gatherPinLimit
+
+startWith ∷ Bool → Int → Store → D.Env → [RegionCoord] → Either GatherRefusal (Store, Build)
+startWith probe pin store env regions = case acquireReader store of
   Left refusal → Left (NoPin refusal)
   Right (token, pinned) → case (readerWindow pinned token, readerVersion pinned token) of
-    (Right _, Right version) → Right (pinned, Build token version env regions Between [] Map.empty False pin)
+    (Right _, Right version) → Right (pinned, Build token version env regions Between [] Map.empty False pin probe [])
     _ → Left PinRefused
 
 -- | Release the build's pin (releasing twice changes nothing). Called once no read of it is in flight.
@@ -153,7 +176,7 @@ buildVersion = bVersion
 
 -- | How many regions the build has finished.
 buildRegionsDone ∷ Build → Int
-buildRegionsDone = length . bDone
+buildRegionsDone b = length (bDone b) + length (bEdited b)
 
 -- | The regions the build has finished, newest first (for verification: each is evaluated in full).
 buildCopies ∷ Build → [(RegionCoord, RegionCopy)]
@@ -179,14 +202,14 @@ stepBuild io closing store = go stepsPerQuantum
     go n b = do
       (b', p) ← stepOnce io closing store b
       case p of
-        BMore | n > 1, length (bDone b') == length (bDone b) → go (n - 1) b'
+        BMore | n > 1, buildRegionsDone b' == buildRegionsDone b → go (n - 1) b'
         _ → pure (b', p)
 
 -- | One step: one ranged read, one evaluation, or a transition between them.
 stepOnce ∷ Io → Closing → Store → Build → IO (Build, BProgress)
 stepOnce io closing store b = case bUnit b of
   Between → case bTodo b of
-    [] → pure (b, BDone (reverse (bDone b)))
+    [] → pure (b, if bProbe b then BEdited (reverse (bEdited b)) else BDone (reverse (bDone b)))
     -- EACH REGION STARTS FROM A FRESH WINDOW ON THE SAME PIN: what one region kept is dropped, so the
     -- window never holds more than one reader may pin whatever the build spans, and every window reads
     -- the one version the build pinned
@@ -198,6 +221,8 @@ stepOnce io closing store b = case bUnit b of
     case p of
       GMore → pure (b {bUnit = OwnRuns region g'}, BMore)
       GBlocked wait → pure (b {bUnit = OwnRuns region g'}, BBlocked wait)
+      -- a probe keeps one flag: the runs are dropped with the gather and the region's window with the unit
+      GDone own | bProbe b → let !changed = runsChangeRegion region (packedRunList own) in pure (b {bUnit = Between, bEdited = (region, changed) : bEdited b}, BMore)
       -- the gather's window passes to the next read; the gather is dropped with its runs
       GDone own → pure (b {bUnit = HaloRuns region own (haloGather (gatherWindow g') region)}, BMore)
       GFailed handling → failed handling (gatherFetching g) (gatherWindow g') (RegionCopy Nothing Nothing (RegionWork 256 0 0 0 0 0)) region (\w → OwnRuns region (ownGatherOf b w region))
@@ -261,6 +286,8 @@ stepOnce io closing store b = case bUnit b of
     -- either way, so only the restarted read holds a window.
     failed handling page window copy region restart = case handling of
       HandleRetryLater busy → pure (b {bUnit = restart window}, BPressed busy)
+      -- a probe cannot answer a region whose page it could not read
+      _ | bProbe b → pure (b, BFailed handling)
       HandlePause cause _ → unavailable cause
       HandlePausedFor cause → unavailable cause
       HandleDomain _ → unavailable CondIo
@@ -300,7 +327,7 @@ cancelBuild io b = case bUnit b of
 -- | The read of a region's own columns, on the build's pin and from this window.
 ownGatherOf ∷ Build → Window → RegionCoord → Gather
 ownGatherOf b window region =
-  let (lo, hi) = D.regionReadLevels region
+  let (lo, hi) = if bProbe b then regionLevels region else D.regionReadLevels region
       cols = [(c, lo, hi) | c ← D.regionColumns region]
    in gatherOnPin (bPin b) (bToken b) (bVersion b) window (bRefused b) (length cols * replacementRunsMeetingLevels (34 ∷ Int)) cols
 

@@ -53,6 +53,10 @@ module Hetoimasia.Terrain.Runtime.Backed.RegionCopy
   , workEvaluations
   , workPerLevelEvaluations
 
+    -- * Whether a region holds a change
+  , regionLevels
+  , runsChangeRegion
+
     -- * Packing
   , packTerrain
   , PackedTerrain (..)
@@ -248,6 +252,30 @@ workPerLevelEvaluations (RegionWork _ _ _ _ _ n) = n
 
 -- ---------------------------------------------------------------------------
 -- Packing
+
+-- ---------------------------------------------------------------------------
+-- Whether a region holds a change
+
+-- | The levels @[lo, hi)@ of a region: its 32.
+regionLevels ∷ RegionCoord → (Int64, Int64)
+regionLevels region = let (_, _, z0) = origin region in (z0, z0 + 32)
+
+-- | Whether any of these runs changes a cell of the region: a run that meets its 32 levels in one of its 256 columns and does
+-- not merely name a void ('bodyRetained'), which is the test 'packTerrain' applies to decide which runs a copy keeps. A
+-- run the store holds is a cell that differs from its source: a level restored to its source cell has no run.
+runsChangeRegion ∷ RegionCoord → [GatherRun] → Bool
+runsChangeRegion region runs =
+  or
+    [ True
+    | (Column x y, lo, hi, body) ← runs
+    , Just _ ← [bodyRetained body]
+    , let cx = axisValue x - x0
+          cy = axisValue y - y0
+    , cx >= 0 && cx < 16 && cy >= 0 && cy < 16
+    , hi > z0 && lo < z0 + 32
+    ]
+  where
+    (x0, y0, z0) = origin region
 
 -- | Pack a region's replacement runs (the runs of its own columns, @[lo, hi)@, as read over its levels
 -- and one beyond) clipped to its 32 levels: for each column with a run, ascending by its local index

@@ -220,6 +220,7 @@ finishBuild io pinned b = do
     BNoted _ → finishBuild io pinned b'
     BBlocked wait → atomically wait >> finishBuild io pinned b'
     BDone copies → pure copies
+    BEdited _ → fail "an edited probe"
     BPressed busy → fail ("pressed " <> show busy)
     BFailed handling → fail ("failed " <> show handling)
     BDrained → fail "drained"

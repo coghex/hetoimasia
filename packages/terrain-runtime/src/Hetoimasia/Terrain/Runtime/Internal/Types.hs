@@ -30,6 +30,7 @@ module Hetoimasia.Terrain.Runtime.Internal.Types
   , Answer (..)
   , GrowAnswer (..)
   , KnowledgeAnswer (..)
+  , EditedAnswer (..)
   , RetryAnswer (..)
   , CellAnswer (..)
   , ColumnAnswer (..)
@@ -344,6 +345,8 @@ data Answer
   | -- | A regional terrain-and-knowledge snapshot (#690), owned by the service until its holder takes
     -- it ('Hetoimasia.Terrain.Runtime.await', 'retire'), then by the holder until it releases it.
     ARegions !RegionBorrow
+  | -- | Whether any cell of each named region has a stored change, read from one committed version of the edit file.
+    AEdited !EditedAnswer
   deriving stock (Eq, Show)
 
 -- | A regional snapshot and the identity of the charge its holder releases. It grants no authority:
@@ -361,6 +364,16 @@ data KnowledgeAnswer = KnowledgeAnswer
   , knowledgeContent ∷ !Revision
   , knowledgeRevision ∷ !Revision
   , knowledgeValue ∷ !D.CellKnowledge
+  }
+  deriving stock (Eq, Show)
+
+-- | For each region a request named, whether the arena's edit file holds a run that changes a cell of it, as of one
+-- committed version. It holds one entry for each region named and nothing of the runs it was read from.
+data EditedAnswer = EditedAnswer
+  { editedIncarnation ∷ !ArenaId
+  , editedContent ∷ !Revision
+  -- ^ The content revision of the committed version the answer was read from.
+  , editedRegions ∷ !(Map RegionCoord Bool)
   }
   deriving stock (Eq, Show)
 
@@ -739,6 +752,9 @@ data Cmd
   | -- | A regional snapshot of these regions, charged to this hold from admission to release. Settled, it names no region: the
     -- record keeps only the hold, to hand over or release.
     CRegions ![RegionCoord] !HoldId
+  | -- | A read of whether any cell of each of these regions has a stored change. It holds no hold, no reservation and no
+    -- residency demand; settled, it names no region ('CSettledRead').
+    CEdited ![RegionCoord]
   | -- | The creator's growth to an allowance (bytes, validated at admission).
     CGrow !Word64
   | -- | The creator's explicit retry of a paused arena.

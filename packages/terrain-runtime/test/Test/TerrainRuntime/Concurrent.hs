@@ -46,6 +46,7 @@ import qualified Test.TerrainRuntime.Opacity as Opacity
 import qualified Test.TerrainRuntime.Oracle as Oracle
 import qualified Test.TerrainRuntime.Races as Races
 import qualified Test.TerrainRuntime.Preparation as Preparation
+import qualified Test.TerrainRuntime.Edited as Edited
 import qualified Test.TerrainRuntime.ReadFootprint as ReadFootprint
 import qualified Test.TerrainRuntime.ReceiptFootprint as ReceiptFootprint
 import qualified Test.TerrainRuntime.Receipts as Receipts
@@ -118,6 +119,7 @@ entries =
   , Entry "Offload" (Concurrent "the service across repeated eviction and reload") Offload.spec
   , Entry "Narrowing" (Concurrent "conditional corner edits through the owner, ordered by gates and grants, and across eviction") Narrowing.spec
   , Entry "Receipts" (Concurrent "the arena's receipt table through the owner: settlement, replay and acknowledgment, ordered by gates and grants") Receipts.spec
+  , Entry "Edited" (Concurrent "whether regions hold a stored change, read through the owner at one committed version, across eviction") Edited.spec
   , Entry "Replacements" (Concurrent "conditional replacements through the owner, ordered by gates and grants, and across eviction and reopening") Replacements.spec
   , Entry "Sealing" (Concurrent "sealing replacements through the owner's builds, ordered by gates and grants") Sealing.spec
   , Entry "ReceiptFootprint" (Alone "measures the heap a full table keeps, which is valid on one capability only") ReceiptFootprint.spec
