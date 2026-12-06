@@ -19,7 +19,7 @@ concrete precondition
 ## Processing status
 
 - [x] EPIC. Open a terrain arena over a game-supplied generator — [#841]
-- [ ] WGS-8. Freeze the recipe and disable its own tests
+- [x] WGS-8. Freeze the recipe and disable its own tests — [#845]
 - [x] WGS-1. Answer "has anything here been edited?" from the edit file — [#842]
 - [ ] WGS-2. Add the generated source kind to the pure terrain kernel
 - [ ] WGS-12. Find a chunk's pockets of covered air
