@@ -18,7 +18,7 @@ concrete precondition
 
 ## Processing status
 
-- [ ] EPIC. Open a terrain arena over a game-supplied generator
+- [x] EPIC. Open a terrain arena over a game-supplied generator — [#841]
 - [ ] WGS-8. Freeze the recipe and disable its own tests
 - [ ] WGS-1. Answer "has anything here been edited?" from the edit file
 - [ ] WGS-2. Add the generated source kind to the pure terrain kernel
