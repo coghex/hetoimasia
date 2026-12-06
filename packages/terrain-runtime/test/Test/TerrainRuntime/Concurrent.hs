@@ -35,6 +35,7 @@ import qualified Test.TerrainRuntime.ClientBatchSpec as ClientBatchSpec
 import qualified Test.TerrainRuntime.Closure as Closure
 import qualified Test.TerrainRuntime.Credits as Credits
 import qualified Test.TerrainRuntime.Hardening as Hardening
+import qualified Test.TerrainRuntime.HeapSpec as HeapSpec
 import qualified Test.TerrainRuntime.Interleaving as Interleaving
 import qualified Test.TerrainRuntime.HostPublished as HostPublished
 import qualified Test.TerrainRuntime.Lifecycle as Lifecycle
@@ -132,6 +133,8 @@ entries =
   , Entry "Interleaving" (Concurrent "orders of the owner's work, ordered by gates") Interleaving.spec
   , Entry "Closure" (Concurrent "closure against pending work, ordered by gates") Closure.spec
   , Entry "HostPublished" (Concurrent "an attachment issued through a creator lease, against closure and cancellation, ordered by a host that is not yet eligible") HostPublished.spec
+  , Entry "HeapSpec" (Alone "the oracle of the heap walk: values of its own; no thread, clock or gate") HeapSpec.spec
+  , Entry "HeapSpec (gated)" (Concurrent "a walk of thunks a gated, owned thread holds under evaluation") HeapSpec.gatedSpec
   , Entry "Store.Codec" (Alone pureStore) StoreCodec.spec
   , Entry "Store.Replay" (Alone pureStore) StoreReplay.spec
   , Entry "Store.Placement" (Alone pureStore) StorePlacement.spec

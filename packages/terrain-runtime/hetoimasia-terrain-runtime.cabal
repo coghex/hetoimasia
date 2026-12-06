@@ -233,6 +233,7 @@ test-suite terrain-runtime-tests
         Test.TerrainRuntime.OutputSpec
         Test.TerrainRuntime.Parallel
         Test.TerrainRuntime.Heap
+        Test.TerrainRuntime.HeapSpec
         Test.TerrainRuntime.Pass
         Test.TerrainRuntime.Preparation
         Test.TerrainRuntime.ReadFootprint
