@@ -1368,6 +1368,8 @@ module. Every call is a dot call with exactly its declared arguments; a request-
 | `api.terrain.retry_storage(arena)` | creator lease only: one explicit, bounded re-test of what paused the arena; a ready arena is an idempotent success |
 | `api.terrain.release(arena)` | non-waiting release of this instance's lease through the host's release path: `done`, `retiring` or `already_released`, repeatable |
 
+`api.terrain.open` and the definition record it decodes (see **Definitions** below) are frozen legacy: they gain no feature, are unsupported, have no enabled test of its own, and are kept so that existing content runs.
+
 **Results** (`api.request.take`, `{status = "success", value = V}`; a failure is `{status = "failure", error = {code, message}}`;
 the kinds are `terrain_arena`, `terrain_cell`, `terrain_column`, `terrain_surface`, `terrain_remove`, `terrain_narrow`, `terrain_replace`,
 `terrain_incarnation`, `terrain_status`, `terrain_grow`, `terrain_retry` and `terrain_region`, each with its own handle type, so `ready`, `take`, `cancel` and `wait` dispatch by kind as for every
@@ -2255,7 +2257,7 @@ mechanism is tested in its own suites); the request adapter's examples start rea
 supervised owner, with controlled fake providers, and no window or GPU; the raw-data provider's examples do the same over a real
 content root, inventory and read pool (see above), the module coordinator's run real modules through real VMs over the
 same (see above), and the texture pipeline's over that and the real bounded PNG decoder with an
-injected upload backend (see above). It covers the accepted
+injected upload backend (see above). The terrain examples whose subject is the decoding of a definition table (what it accepts or refuses, and its limits) are disabled with `Test.Support.FrozenRecipe.frozenRecipe`: Hspec reports them pending, their bodies do not run, and they count as no coverage; an example that asserts one of those outcomes beside another stays enabled. It covers the accepted
 examples, every syntax and schema refusal with the limits at their boundary and
 one past, the exact tick endpoints and forbidden forms, every fixed value against
 an independently written expectation, valid smaller profiles and refused ones,
