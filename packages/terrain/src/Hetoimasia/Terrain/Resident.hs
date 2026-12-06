@@ -1,3 +1,5 @@
+{-# LANGUAGE TypeFamilies #-}
+
 -- | Sparse resident detail: the known column segments, independent of the
 -- source and of the retained changes.
 --
@@ -36,8 +38,7 @@ module Hetoimasia.Terrain.Resident
   ( Resident
   , emptyResident
   , ResidentError (..)
-  , materialize
-  , materializeColumns
+  , Materializing (..)
   , removeResidentCell
   , replaceResidentCell
   , discardRange
@@ -57,6 +58,7 @@ module Hetoimasia.Terrain.Resident
   , columnIndexBytes
   ) where
 
+import Data.Functor.Identity (Identity (..))
 import Data.Int (Int64)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
@@ -64,9 +66,10 @@ import Hetoimasia.Terrain.Cell
 import Hetoimasia.Terrain.Changes (Changes)
 import Hetoimasia.Terrain.Coordinate
 import Hetoimasia.Terrain.Internal.Cell (ZRange (..))
-import Hetoimasia.Terrain.Internal.Column
 import Hetoimasia.Terrain.Internal.Coordinate (AxisCoord (..))
 import Hetoimasia.Terrain.Palette
+import Hetoimasia.Terrain.Internal.Generated (HeldSource)
+import Hetoimasia.Terrain.Query (Answer, Ground (..))
 import Hetoimasia.Terrain.Segment
 import Hetoimasia.Terrain.Source (Source)
 
@@ -97,34 +100,62 @@ pieces a hi
   | a >= hi = []
   | otherwise = let stop = min hi ((a `div` regionLevelsInt + 1) * regionLevelsInt) in (a, stop) : pieces stop hi
 
--- | Make the requested levels of a column known, from the source plus all
--- retained removals. @maxLevels@ bounds the range. The palette grows by the
--- materials first met; on any refusal nothing is returned.
-materialize ∷ Int → Source → Changes → Palette → Resident → Column → ZRange → Either ResidentError (Palette, Resident)
-materialize maxLevels source changes palette0 (Resident columns) column range@(ZRange lo hi)
-  | zRangeLevels range > toInteger maxLevels = Left (MaterializeTooLarge (zRangeLevels range) maxLevels)
-  | otherwise = do
-      (palette, segments) ← foldlM' piece (palette0, Map.findWithDefault Map.empty column columns) (pieces lo hi)
-      pure (palette, Resident (Map.insert column segments columns))
+-- | A source whose levels 'materialize' makes known. Over a recipe the answer is the value; over a function source
+-- ("Hetoimasia.Terrain.Generated") it is also a failure when a level to make known needs a chunk the caller does not hold,
+-- which it names, and nothing is returned then either.
+class Ground g ⇒ Materializing g where
+  -- | Make the requested levels of a column known, from the source plus all
+  -- retained removals. @maxLevels@ bounds the range. The palette grows by the
+  -- materials first met; on any refusal nothing is returned.
+  materialize ∷ Int → g → Changes → Palette → Resident → Column → ZRange → Answer g (Either ResidentError (Palette, Resident))
+
+  -- | 'materialize' of each column's range in turn, as a load does its region's: a piece is taken from the list only when
+  -- the one before it is resident. On a refusal nothing is returned.
+  materializeColumns ∷ Int → g → Changes → Palette → Resident → [(Column, ZRange)] → Answer g (Either ResidentError (Palette, Resident))
+
+instance Materializing Source where
+  materialize maxLevels source changes palette resident column range =
+    runIdentity (materializeIn (\lo hi → Identity (columnCells source changes column lo hi)) maxLevels palette resident column range)
+  materializeColumns maxLevels source changes palette resident requests =
+    runIdentity (materializeColumnsIn (\column lo hi → Identity (columnCells source changes column lo hi)) maxLevels palette resident requests)
+
+instance Materializing HeldSource where
+  materialize maxLevels held changes palette resident column range =
+    materializeIn (columnCells held changes column) maxLevels palette resident column range
+  materializeColumns maxLevels held changes palette resident requests =
+    materializeColumnsIn (\column lo hi → columnCells held changes column lo hi) maxLevels palette resident requests
+
+-- | 'materialize' over any way of reading the runs of a range, in the monad that read answers in.
+materializeIn ∷ Monad m ⇒ (Int64 → Int64 → m [(Int64, Int64, Cell)]) → Int → Palette → Resident → Column → ZRange → m (Either ResidentError (Palette, Resident))
+materializeIn cellsOf maxLevels palette0 (Resident columns) column range@(ZRange lo hi)
+  | zRangeLevels range > toInteger maxLevels = pure (Left (MaterializeTooLarge (zRangeLevels range) maxLevels))
+  | otherwise = go (pieces lo hi) palette0 (Map.findWithDefault Map.empty column columns)
   where
-    view = columnView source changes column
-    piece (palette, segments) (a, b) = do
+    go [] palette segments = pure (Right (palette, Resident (Map.insert column segments columns)))
+    go ((a, b) : rest) palette segments = do
       let region = a `div` regionLevelsInt * regionLevelsInt
           inRegion = Map.takeWhileAntitone (< region + regionLevelsInt) (Map.dropWhileAntitone (< region) segments)
           touching = Map.filter (\s → toInteger a <= segmentEnd s && segStart s <= b) inRegion
           start = minimum (a : map segStart (Map.elems touching))
           end = maximum (b : map (fromInteger . segmentEnd) (Map.elems touching))
-      (cells, palette') ← packRuns palette (runsIn view start end)
-      built ← either (Left . ResidentSegment) Right (buildSegment (AxisCoord start) cells)
-      pure (palette', Map.insert start built (Map.difference segments touching))
+      runs ← cellsOf start end
+      case packRuns palette runs of
+        Left refusal → pure (Left refusal)
+        Right (cells, palette') → case buildSegment (AxisCoord start) cells of
+          Left refusal → pure (Left (ResidentSegment refusal))
+          Right built → go rest palette' (Map.insert start built (Map.difference segments touching))
     segStart = (\(AxisCoord z) → z) . segmentStart
 
--- | 'materialize' of each column's range in turn, as a load does its region's: a piece is taken from the list only when
--- the one before it is resident. On a refusal nothing is returned.
-materializeColumns ∷ Int → Source → Changes → Palette → Resident → [(Column, ZRange)] → Either ResidentError (Palette, Resident)
-materializeColumns maxLevels source changes palette0 resident0 = foldlM' piece (palette0, resident0)
+-- | 'materializeColumns' over any way of reading the runs of a column's range.
+materializeColumnsIn ∷ Monad m ⇒ (Column → Int64 → Int64 → m [(Int64, Int64, Cell)]) → Int → Palette → Resident → [(Column, ZRange)] → m (Either ResidentError (Palette, Resident))
+materializeColumnsIn cellsOf maxLevels = go
   where
-    piece (palette, resident) (column, range) = materialize maxLevels source changes palette resident column range
+    go palette resident [] = pure (Right (palette, resident))
+    go palette resident ((column, range) : rest) = do
+      done ← materializeIn (cellsOf column) maxLevels palette resident column range
+      case done of
+        Left refusal → pure (Left refusal)
+        Right (palette', resident') → go palette' resident' rest
 
 -- | One cell of a column made air in the detail that is resident, as a removal of a whole cell makes
 -- it: see 'replaceResidentCell', which this is for the air cell.
@@ -148,10 +179,6 @@ replaceResidentCell (Resident columns) column level value = case Map.lookup colu
           built ← either (Left . ResidentSegment) Right (buildSegment (AxisCoord start) cells)
           Right (Resident (Map.insert column (Map.insert start built segments) columns))
     _ → Right (Resident columns)
-
-foldlM' ∷ (b → a → Either e b) → b → [a] → Either e b
-foldlM' _ acc [] = Right acc
-foldlM' f acc (x : xs) = f acc x >>= \acc' → foldlM' f acc' xs
 
 packRuns ∷ Palette → [(Int64, Int64, Cell)] → Either ResidentError ([PackedCell], Palette)
 packRuns palette0 = go palette0 []

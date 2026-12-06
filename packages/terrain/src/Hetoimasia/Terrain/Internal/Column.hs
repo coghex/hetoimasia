@@ -17,6 +17,7 @@ module Hetoimasia.Terrain.Internal.Column
   , columnView
   , step
   , sourceCellIn
+  , replacedCell
   , cellIn
   , runsIn
   , runsUnder
