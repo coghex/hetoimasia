@@ -34,28 +34,20 @@ import Hetoimasia.Terrain.Internal.Coordinate
 import Hetoimasia.Terrain.Internal.Interval
 import Hetoimasia.Terrain.Internal.Shape
 
--- | What a patch holds: air, a declared material with a side identity, or a
--- declared material with a corner mask. Corner mask zero is air.
+-- | What a patch holds: air, or a declared material with a corner mask. Corner
+-- mask zero is air.
 data CellSpec
   = SpecAir
-  | SpecSolid String Int
   | SpecCorner String Int
   deriving stock (Eq, Show)
 
 -- | A base layer shared by every column: @[layerMin, layerMax)@ of one
 -- material and shape. An omitted lower end means the lowest supported level;
 -- an omitted upper end means one past the highest, so the last supported cell
--- is covered. 'LayerSpec' selects a side identity (@0..15@) with
--- 'layerShape'; 'CornerLayerSpec' selects a corner mask (@0..15@) with
+-- is covered. 'CornerLayerSpec' selects a corner mask (@0..15@) with
 -- 'layerCorner', and mask zero is air.
 data LayerSpec
-  = LayerSpec
-      { layerMin ∷ Maybe Integer
-      , layerMax ∷ Maybe Integer
-      , layerMaterial ∷ String
-      , layerShape ∷ Int
-      }
-  | CornerLayerSpec
+  = CornerLayerSpec
       { layerMin ∷ Maybe Integer
       , layerMax ∷ Maybe Integer
       , layerMaterial ∷ String
@@ -119,8 +111,6 @@ data SourceError
     DuplicateMaterialId !Int String
   | -- | A layer or patch names a material the definition does not declare.
     UnknownMaterial !RecordRef String
-  | -- | A shape identity outside @0..15@.
-    InvalidShape !RecordRef !Int
   | -- | A corner mask outside @0..15@.
     InvalidCornerMask !RecordRef !Int
   | InvalidInterval !RecordRef !IntervalError
@@ -152,7 +142,8 @@ definitionHeaderBytes = 64
 materialRecordBytes ∷ Int
 materialRecordBytes = 16
 
--- | Bytes charged to one layer: two endpoints, a material reference and a shape.
+-- | Bytes charged to one layer: two endpoints, a material reference and a corner
+-- mask.
 layerRecordBytes ∷ Int
 layerRecordBytes = 24
 
@@ -224,14 +215,6 @@ resolveMaterial table ref material = do
     then Right identifier
     else Left (UnknownMaterial ref material)
 
--- | The cell of a side identity. The shape is checked before the material, as
--- it always was.
-resolveCell ∷ MaterialTable → RecordRef → String → Int → Either SourceError Cell
-resolveCell table ref material shape = do
-  shapeId ← either (const (Left (InvalidShape ref shape))) Right (mkShapeId shape)
-  identifier ← resolveMaterial table ref material
-  pure (Solid identifier shapeId)
-
 -- | The cell of a corner mask: air for mask zero, which still names a declared
 -- material and so is validated like any other record.
 resolveCornerCell ∷ MaterialTable → RecordRef → String → Int → Either SourceError Cell
@@ -248,9 +231,7 @@ buildLayers table specs = fst <$> foldM step (Map.empty, Nothing) (zip [0 ..] sp
           lo = fromMaybe axisMinValue (layerMin layer)
           hi = fromMaybe (axisMaxValue + 1) (layerMax layer)
       range ← either (Left . InvalidInterval ref) Right (mkZRange lo hi)
-      cell ← case layer of
-        LayerSpec {} → resolveCell table ref (layerMaterial layer) (layerShape layer)
-        CornerLayerSpec {} → resolveCornerCell table ref (layerMaterial layer) (layerCorner layer)
+      cell ← resolveCornerCell table ref (layerMaterial layer) (layerCorner layer)
       let ZRange l h = range
       case previous of
         Just (prevLo, prevHi)
@@ -268,7 +249,6 @@ buildPatches table = foldM step Map.empty . zip [0 ..]
       ZRange l h ← either (Left . InvalidInterval ref) Right (mkZRange (patchMin patch) (patchMax patch))
       cell ← case patchValue patch of
         SpecAir → Right Air
-        SpecSolid material shape → resolveCell table ref material shape
         SpecCorner material mask → resolveCornerCell table ref material mask
       let existing = Map.findWithDefault Map.empty column acc
       case insertDisjoint l h cell existing of

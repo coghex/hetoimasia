@@ -17,22 +17,20 @@ import Hetoimasia.Terrain.Cell (Cell (..), materialIdString, mkColumn, mkZRange,
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord, axisValue, composeTile, mkLocalCoord, tileCoord)
 import Hetoimasia.Terrain.Query (Occupied (..), Run (..))
 import Hetoimasia.Terrain.Runtime
-import Hetoimasia.Terrain.Shape (cornerMaskValue, keyCorner, keySide, shapeIdValue)
+import Hetoimasia.Terrain.Shape (cornerMaskValue, keyCorner)
 import Test.Hspec
 import Test.LuaEngine.Facade.Support
 import Test.LuaEngine.Terrain.Support
 
 -- The native side ---------------------------------------------------------------------------------------------
 
--- | What the scripts print of a cell, from the native cell: air, a side solid as @material:SHAPE@ and a corner solid as
--- @material:cMASK@.
+-- | What the scripts print of a cell, from the native cell: air, and a solid as @material:MASK@.
 cellKey ∷ Cell → Text
 cellKey = \case
   Air → "air"
-  Solid material shape → Text.pack (materialIdString material) <> ":" <> Text.pack (show (shapeIdValue shape))
-  CornerSolid material corners → Text.pack (materialIdString material) <> ":c" <> Text.pack (show (cornerMaskValue corners))
+  CornerSolid material corners → Text.pack (materialIdString material) <> ":" <> Text.pack (show (cornerMaskValue corners))
 
--- | The keys a cell reply holds: the revision and @air@, and for a solid its material and exactly one discriminator.
+-- | The keys a cell reply holds: the revision and @air@, and for a solid its material and its corner mask.
 replyKeys ∷ Cell → Text
 replyKeys = \case
   Air → "2"
@@ -75,10 +73,7 @@ nativeSurface svc lease (x, y) = do
   pure $ case surfaceTop answer of
     Nothing → "empty"
     Just (Occupied level material key) →
-      Text.pack (show (axisValue level)) <> ":" <> Text.pack (materialIdString material) <> case (keySide key, keyCorner key) of
-        (Just shape, _) → ":" <> Text.pack (show (shapeIdValue shape))
-        (_, Just corners) → ":c" <> Text.pack (show (cornerMaskValue corners))
-        _ → ":missing"
+      Text.pack (show (axisValue level)) <> ":" <> Text.pack (materialIdString material) <> ":" <> Text.pack (show (cornerMaskValue (keyCorner key)))
 
 -- | The cells of a region in the order of the Lua index @1 + x + 16 * y + 256 * z@.
 tilesOf ∷ RegionCoord → [TileCoord]
@@ -104,11 +99,12 @@ nativeRegion svc lease region =
 -- The scripts -------------------------------------------------------------------------------------------------
 
 -- | The Lua the examples share: the text of a cell, a column's runs, a surface and one region's terrain, each as 'cellKey' and its
--- siblings make it, and whether a region's cells carry exactly the keys the contract names.
+-- siblings make it, and whether a region's cells carry exactly the keys the contract names: a solid has a material and a
+-- corner_mask and never a shape.
 cornerPrelude ∷ [Text]
 cornerPrelude =
   [ "local function nkeys(t) local n = 0 for _ in pairs(t) do n = n + 1 end return n end"
-  , "local function tkey(c) if c.air then return 'air' end if c.corner_mask then return c.material .. ':c' .. c.corner_mask end return c.material .. ':' .. c.shape end"
+  , "local function tkey(c) if c.air then return 'air' end if c.shape ~= nil then return 'shape' end return c.material .. ':' .. c.corner_mask end"
   , "local function ctext(v) return tkey(v) .. ' ' .. nkeys(v) end"
   , "local function runtext(v)"
   , "  local out = {}"
@@ -121,7 +117,7 @@ cornerPrelude =
   , "  local out, prev, n, ok = {}, nil, 0, true"
   , "  for i = 1, #cells do"
   , "    local c = cells[i]"
-  , "    if nkeys(c) ~= (c.air and 1 or 3) or (not c.air and (c.shape == nil) == (c.corner_mask == nil)) then ok = false end"
+  , "    if nkeys(c) ~= (c.air and 1 or 3) or (not c.air and (c.shape ~= nil or c.corner_mask == nil)) then ok = false end"
   , "    local k = tkey(c)"
   , "    if k == prev then n = n + 1 else"
   , "      if prev then out[#out + 1] = n .. 'x' .. prev end"
@@ -134,58 +130,57 @@ cornerPrelude =
   , "end"
   ]
 
--- | Stone below level 8 (a side-family layer), a corner-family layer of slab at level 8, an all-low layer of glass at level 9 (air),
--- and over them, one cell each: a corner slope, a side slope, a corner block, a side block, an all-low patch (air) and an explicit air
--- patch in row 5; a column at (3, 6) that alternates side 0, corner 15, side 15 and corner 15; a side solid at (9, 9) that tops its
--- column; and an all-low patch at (10, 10) over the corner layer.
+-- | Stone below level 8, a layer of slab at level 8, an all-low layer of glass at level 9 (air), and over them, one cell each in row 5:
+-- two slopes, a block, a diagonal pair, an all-low patch (air) and an explicit air patch; a column at (3, 6) that alternates a block,
+-- a slope, another slope and a block; a stone solid at (9, 9) that tops its column; and an all-low patch at (10, 10) over the slab layer.
 sceneDefinition ∷ Text
 sceneDefinition =
   Text.unwords
     [ "{ materials = { 'stone', 'slab', 'glass' },"
     , "  layers = {"
-    , "    { z_max = 8, material = 'stone', shape = 0 },"
+    , "    { z_max = 8, material = 'stone', corner_mask = 15 },"
     , "    { z_min = 8, z_max = 9, material = 'slab', corner_mask = 15 },"
     , "    { z_min = 9, z_max = 10, material = 'glass', corner_mask = 0 } },"
     , "  patches = {"
     , "    { x = 3, y = 5, z_min = 5, z_max = 6, value = { material = 'slab', corner_mask = 9 } },"
-    , "    { x = 4, y = 5, z_min = 5, z_max = 6, value = { material = 'slab', shape = 3 } },"
+    , "    { x = 4, y = 5, z_min = 5, z_max = 6, value = { material = 'slab', corner_mask = 3 } },"
     , "    { x = 5, y = 5, z_min = 5, z_max = 6, value = { material = 'slab', corner_mask = 15 } },"
-    , "    { x = 6, y = 5, z_min = 5, z_max = 6, value = { material = 'slab', shape = 0 } },"
+    , "    { x = 6, y = 5, z_min = 5, z_max = 6, value = { material = 'slab', corner_mask = 5 } },"
     , "    { x = 7, y = 5, z_min = 5, z_max = 6, value = { material = 'slab', corner_mask = 0 } },"
     , "    { x = 8, y = 5, z_min = 5, z_max = 6, value = { air = true } },"
-    , "    { x = 3, y = 6, z_min = 5, z_max = 6, value = { material = 'slab', shape = 0 } },"
-    , "    { x = 3, y = 6, z_min = 6, z_max = 7, value = { material = 'slab', corner_mask = 15 } },"
-    , "    { x = 3, y = 6, z_min = 7, z_max = 8, value = { material = 'slab', shape = 15 } },"
+    , "    { x = 3, y = 6, z_min = 5, z_max = 6, value = { material = 'slab', corner_mask = 15 } },"
+    , "    { x = 3, y = 6, z_min = 6, z_max = 7, value = { material = 'slab', corner_mask = 9 } },"
+    , "    { x = 3, y = 6, z_min = 7, z_max = 8, value = { material = 'slab', corner_mask = 3 } },"
     , "    { x = 3, y = 6, z_min = 8, z_max = 9, value = { material = 'slab', corner_mask = 15 } },"
-    , "    { x = 9, y = 9, z_min = 8, z_max = 9, value = { material = 'stone', shape = 15 } },"
+    , "    { x = 9, y = 9, z_min = 8, z_max = 9, value = { material = 'stone', corner_mask = 7 } },"
     , "    { x = 10, y = 10, z_min = 8, z_max = 9, value = { material = 'slab', corner_mask = 0 } } } }"
     ]
 
--- | The cells the scene reads, each with the text it must come to: the family a solid reports is the family it was authored in.
+-- | The cells the scene reads, each with the text it must come to: a solid reports its material and its corner mask and nothing else.
 cellReads ∷ [(Text, (Integer, Integer, Integer), Text)]
 cellReads =
-  [ ("corner slope", (3, 5, 5), "slab:c9 4")
-  , ("side slope", (4, 5, 5), "slab:3 4")
-  , ("corner block", (5, 5, 5), "slab:c15 4")
-  , ("side block", (6, 5, 5), "slab:0 4")
+  [ ("slope", (3, 5, 5), "slab:9 4")
+  , ("second slope", (4, 5, 5), "slab:3 4")
+  , ("block", (5, 5, 5), "slab:15 4")
+  , ("diagonal pair", (6, 5, 5), "slab:5 4")
   , ("all-low patch", (7, 5, 5), "air 2")
   , ("air patch", (8, 5, 5), "air 2")
-  , ("corner layer", (0, 0, 8), "slab:c15 4")
+  , ("slab layer", (0, 0, 8), "slab:15 4")
   , ("all-low layer", (0, 0, 9), "air 2")
-  , ("side layer", (0, 0, 0), "stone:0 4")
+  , ("stone layer", (0, 0, 0), "stone:15 4")
   ]
 
 columnReads ∷ [(Text, (Integer, Integer), (Integer, Integer), Text)]
 columnReads =
-  [ ("mixed column", (3, 6), (4, 12), "4-5:stone:0 5-6:slab:0 6-7:slab:c15 7-8:slab:15 8-9:slab:c15 9-12:air")
-  , ("layered column", (0, 0), (6, 12), "6-8:stone:0 8-9:slab:c15 9-12:air")
+  [ ("mixed column", (3, 6), (4, 12), "4-5:stone:15 5-6:slab:15 6-7:slab:9 7-8:slab:3 8-9:slab:15 9-12:air")
+  , ("layered column", (0, 0), (6, 12), "6-8:stone:15 8-9:slab:15 9-12:air")
   ]
 
 surfaceReads ∷ [(Text, (Integer, Integer), Text)]
 surfaceReads =
-  [ ("corner surface", (0, 0), "8:slab:c15")
-  , ("side surface", (9, 9), "8:stone:15")
-  , ("all-low surface", (10, 10), "7:stone:0")
+  [ ("slab surface", (0, 0), "8:slab:15")
+  , ("stone surface", (9, 9), "8:stone:7")
+  , ("all-low surface", (10, 10), "7:stone:15")
   ]
 
 sceneSteps ∷ [Step]
@@ -218,26 +213,29 @@ refusals =
   , Case "layer corner_mask a float" (open (layer "material = 'soil', corner_mask = 1.0")) (Refused ["a float where an integer is declared"])
   , Case "layer corner_mask a string" (open (layer "material = 'soil', corner_mask = '1'")) (Refused ["expected integer"])
   , Case "layer corner_mask a boolean" (open (layer "material = 'soil', corner_mask = true")) (Refused ["expected integer"])
-  , Case "layer shape and corner_mask" (open (layer "material = 'soil', shape = 0, corner_mask = 15")) (Refused ["both a shape and a corner_mask"])
-  , Case "layer zero shape and zero corner_mask" (open (layer "material = 'soil', shape = 0, corner_mask = 0")) (Refused ["both a shape and a corner_mask"])
-  , Case "layer neither" (open (layer "material = 'soil'")) (Refused ["shape", "corner_mask"])
+  , Case "layer shape alone" (open (layer "material = 'soil', shape = 0")) (Refused ["shape"])
+  , Case "layer shape and corner_mask" (open (layer "material = 'soil', shape = 0, corner_mask = 15")) (Refused ["shape"])
+  , Case "layer zero shape and zero corner_mask" (open (layer "material = 'soil', shape = 0, corner_mask = 0")) (Refused ["shape"])
+  , Case "layer a nonzero shape and corner_mask" (open (layer "material = 'soil', shape = 3, corner_mask = 12")) (Refused ["shape"])
+  , Case "layer neither" (open (layer "material = 'soil'")) (Refused ["corner_mask"])
   , Case "layer corner_mask without a material" (open (layer "corner_mask = 15")) (Refused ["material"])
   , Case "layer corner_mask a stray field" (open (layer "material = 'soil', corner_mask = 15, tint = 1")) (Refused ["tint"])
   , Case "patch corner_mask 16" (open (patch "{ material = 'soil', corner_mask = 16 }")) (Refused ["corner mask 0 .. 15"])
   , Case "patch corner_mask -1" (open (patch "{ material = 'soil', corner_mask = -1 }")) (Refused ["corner mask 0 .. 15"])
   , Case "patch corner_mask a float" (open (patch "{ material = 'soil', corner_mask = 3.0 }")) (Refused ["a float where an integer is declared"])
   , Case "patch corner_mask a string" (open (patch "{ material = 'soil', corner_mask = '3' }")) (Refused ["expected integer"])
-  , Case "patch shape and corner_mask" (open (patch "{ material = 'soil', shape = 0, corner_mask = 3 }")) (Refused ["both a shape and a corner_mask"])
-  , Case "patch material alone" (open (patch "{ material = 'soil' }")) (Refused ["shape", "corner_mask"])
+  , Case "patch shape alone" (open (patch "{ material = 'soil', shape = 0 }")) (Refused ["shape"])
+  , Case "patch shape and corner_mask" (open (patch "{ material = 'soil', shape = 0, corner_mask = 3 }")) (Refused ["shape"])
+  , Case "patch material alone" (open (patch "{ material = 'soil' }")) (Refused ["corner_mask"])
   , Case "patch corner_mask without a material" (open (patch "{ corner_mask = 3 }")) (Refused ["patch value"])
-  , Case "patch shape without a material" (open (patch "{ shape = 3 }")) (Refused ["patch value"])
+  , Case "patch shape without a material" (open (patch "{ shape = 3 }")) (Refused ["shape"])
   , Case "patch air false alone" (open (patch "{ air = false }")) (Refused ["patch value"])
-  , Case "patch air and a corner_mask" (open (patch "{ air = true, corner_mask = 3 }")) (Refused ["air carries no material, shape or corner_mask"])
-  , Case "patch air and a zero corner_mask" (open (patch "{ air = true, corner_mask = 0 }")) (Refused ["air carries no material, shape or corner_mask"])
-  , Case "patch air and a shape" (open (patch "{ air = true, shape = 3 }")) (Refused ["air carries no material, shape or corner_mask"])
-  , Case "patch air and a material" (open (patch "{ air = true, material = 'soil' }")) (Refused ["air carries no material, shape or corner_mask"])
-  , Case "patch air and a material and a corner_mask" (open (patch "{ air = true, material = 'soil', corner_mask = 3 }")) (Refused ["air carries no material, shape or corner_mask"])
-  , Case "patch solid and air = true and a corner_mask" (open (patch "{ air = true, material = 'soil', corner_mask = 3, shape = 1 }")) (Refused ["air carries no material, shape or corner_mask"])
+  , Case "patch air and a corner_mask" (open (patch "{ air = true, corner_mask = 3 }")) (Refused ["air carries no material or corner_mask"])
+  , Case "patch air and a zero corner_mask" (open (patch "{ air = true, corner_mask = 0 }")) (Refused ["air carries no material or corner_mask"])
+  , Case "patch air and a shape" (open (patch "{ air = true, shape = 3 }")) (Refused ["shape"])
+  , Case "patch air and a material" (open (patch "{ air = true, material = 'soil' }")) (Refused ["air carries no material or corner_mask"])
+  , Case "patch air and a material and a corner_mask" (open (patch "{ air = true, material = 'soil', corner_mask = 3 }")) (Refused ["air carries no material or corner_mask"])
+  , Case "patch air, a material, a corner_mask and a shape" (open (patch "{ air = true, material = 'soil', corner_mask = 3, shape = 1 }")) (Refused ["shape"])
   ]
   where
     open definition = "api.terrain.open('refused', " <> definition <> ")"
@@ -249,7 +247,7 @@ refusals =
 probes ∷ [(Text, Text)]
 probes =
   [ ("zero mask with an undeclared material", "{ materials = { 'stone' }, layers = { { material = 'ghost', corner_mask = 0 } } }")
-  , ("zero mask layers overlapping", "{ materials = { 'stone' }, layers = { { z_max = 4, material = 'stone', shape = 0 }, { z_min = 2, z_max = 6, material = 'stone', corner_mask = 0 } } }")
+  , ("zero mask layers overlapping", "{ materials = { 'stone' }, layers = { { z_max = 4, material = 'stone', corner_mask = 15 }, { z_min = 2, z_max = 6, material = 'stone', corner_mask = 0 } } }")
   , ("zero mask with an empty interval", "{ materials = { 'stone' }, layers = { { z_min = 3, z_max = 3, material = 'stone', corner_mask = 0 } } }")
   , ("zero mask patches overlapping an air patch", "{ materials = { 'stone' }, layers = {}, patches = { { x = 0, y = 0, z_min = 0, z_max = 2, value = { material = 'stone', corner_mask = 0 } }, { x = 0, y = 0, z_min = 1, z_max = 3, value = { air = true } } } }")
   , ("zero mask patch with an undeclared material", "{ materials = { 'stone' }, layers = {}, patches = { { x = 0, y = 0, z_min = 0, z_max = 1, value = { material = 'ghost', corner_mask = 0 } } } }")
@@ -262,7 +260,7 @@ allLowDefinition =
 
 spec ∷ Spec
 spec = describe "Terrain corner masks" $ do
-  it "authors a layer, patches, an all-low record and a mixed-family scene from Lua, and every read agrees with the native read" $
+  it "authors a layer, patches, an all-low record and a scene of masks from Lua, and every read agrees with the native read" $
     withRig $ \rig →
       withRun rig (stepsScript "SCENE" (["local SCENE = " <> sceneDefinition] <> cornerPrelude) sceneSteps) $ \world → do
         printed ← finished world
@@ -283,11 +281,13 @@ spec = describe "Terrain corner masks" $ do
             printed `shouldContain` [line label native]
           native ← nativeRegion svc lease (RegionCoord 0 0 0)
           printed `shouldContain` [line "region" native]
-          -- the region holds every family the scene authored
-          native `shouldSatisfy` ("slab:c9" `Text.isInfixOf`)
-          native `shouldSatisfy` ("slab:c15" `Text.isInfixOf`)
+          -- the region holds every mask the scene authored
+          native `shouldSatisfy` ("slab:9" `Text.isInfixOf`)
+          native `shouldSatisfy` ("slab:15" `Text.isInfixOf`)
           native `shouldSatisfy` ("slab:3" `Text.isInfixOf`)
-          native `shouldSatisfy` ("stone:15" `Text.isInfixOf`)
+          native `shouldSatisfy` ("slab:5" `Text.isInfixOf`)
+          native `shouldSatisfy` ("stone:7" `Text.isInfixOf`)
+          native `shouldSatisfy` (not . ("shape" `Text.isInfixOf`))
 
   it "refuses every malformed corner definition as an ordinary error before admission, and leaves what was open as it was" $
     withRig $ \rig →

@@ -11,12 +11,10 @@
 -- = The empty region and its components
 --
 -- An occupied key's empty region is the unit-cell space outside the union of the
--- closed convex pieces of its solid. For a side key that is the space strictly
--- above its top height @h@ (see "Hetoimasia.Terrain.Geometry"), and identity 0
--- (@h = 1@) has none. For a corner key it is the space strictly above the folded
--- surface, except that a bank's flat half, which has no piece, is open down to the
--- base. Corner mask 15 has none. Every other key has exactly one connected empty
--- component: the region lies above a graph, so every empty point is joined
+-- closed convex pieces of its solid: the space strictly above the folded
+-- surface (see "Hetoimasia.Terrain.Geometry"), except that a bank's flat half,
+-- which has no piece, is open down to the base. Corner mask 15 has none. Every
+-- other key has exactly one connected empty component: the region lies above a graph, so every empty point is joined
 -- straight up to the top face, and the top face's open part is connected.
 -- Component membership is
 -- nevertheless explicit ('cellComponents'): a 'Component' lists the portals it
@@ -31,15 +29,12 @@
 -- coordinates are @(y, z)@ on the East and West faces, @(x, z)@ on the North and
 -- South faces and @(x, y)@ on the Top and Bottom faces, each in @[0, 1]@, so a
 -- face shared by two neighbors has the same coordinates seen from either cell.
--- A side key's horizontal face opening is its portion with @z > h@; its top
--- opening is where @h < 1@, and no side key has a bottom opening of positive area.
--- A selected side is open above the base, and an unselected side may be partly
--- open or sealed according to the same height function: nothing here equates an
--- unset bit with a sealed side. A corner key's single-high bank opens its base
--- over the half of the footprint under its flat half, and both opposite-high
--- valleys open no bottom area, because their creases are covered. Full air
+-- A key's single-high bank opens its base over the half of the footprint under
+-- its flat half, and both opposite-high valleys open no bottom area, because
+-- their creases are covered. A side may be partly open or sealed according to
+-- the height function: nothing here equates an unset corner with a sealed side. Full air
 -- ('airOpenings') is one component open over the whole of all six faces; it is not
--- a shape identity.
+-- a shape.
 --
 -- The opening of a face is the unit square less the union of the sections by the
 -- face's plane of the solid's closed convex pieces. Each section is the hull of
@@ -55,12 +50,12 @@
 -- = Connections
 --
 -- Two neighboring cells' components connect through a shared face exactly when
--- the two portals on it overlap over positive area, whatever family either key
--- belongs to, computed exactly after both
+-- the two portals on it overlap over positive area, computed exactly after both
 -- are placed in world coordinates ('placePortals', 'connectPortals',
 -- 'connectCells'). Comparing the two areas, or asking whether both sides are
--- nonempty, is not enough: an N ramp and an S ramp across X each open half of
--- the shared face but overlap over a quarter of it. Edge-only and point-only
+-- nonempty, is not enough: a bank rising to the north and one rising to the
+-- south, across X, each open half of the shared face but overlap over a quarter
+-- of it. Edge-only and point-only
 -- contact has area zero and never connects; there is no tolerance. Only the six
 -- face directions connect, so cells that touch along an edge or at a corner are
 -- not linked, and a cell carrying a solid material is not automatically a sealed
@@ -92,11 +87,9 @@ module Hetoimasia.Terrain.Opening
 
     -- * The openings of a cell
   , CellOpenings
-  , shapeOpenings
   , keyOpenings
   , airOpenings
   , rotateOpenings
-  , openingsShape
   , openingsKey
   , Component
   , cellComponents
@@ -144,14 +137,12 @@ import Hetoimasia.Terrain.Geometry (FaceKind (..), V3 (..), cellWorldPoint, conv
 import Hetoimasia.Terrain.Internal.Polygon
 import Hetoimasia.Terrain.Internal.Polytope (polytopeVertices)
 import Hetoimasia.Terrain.Internal.Shape
-  ( ShapeId
-  , ShapeKey (..)
+  ( ShapeKey
   , Side (..)
   , Turns
   , allShapeKeys
   , rotateKey
   , rotateSide
-  , sideKey
   , turns
   )
 
@@ -258,7 +249,7 @@ openingIsEmpty (Opening pieces _) = null pieces
 -- | Whether a face point is open air: in the region and not on the solid. The
 -- solid is closed, so every point of the section by the face of any of its
 -- convex pieces, edges and corners included, belongs to it and is not air
--- (@classifyPoint@ calls the corresponding cell point a boundary point of a side
+-- (@classifyKeyPoint@ calls the corresponding cell point a boundary point of the
 -- solid). A point of the region off the solid, including one on the seam between
 -- two pieces or on the edge of the face itself, is exactly a point the solid
 -- classifies as exterior. The pieces are closed polygons, which serve the area;
@@ -285,20 +276,14 @@ data Component = Component !Int ![Portal]
 data Portal = Portal !FaceKind !Int !Opening
   deriving stock (Eq, Show)
 
--- | The side shape these openings were derived from; 'Nothing' for full air and
--- for the openings of a corner key (see 'openingsKey').
-openingsShape ∷ CellOpenings → Maybe ShapeId
-openingsShape (CellOpenings (Just (SideKey shape)) _) = Just shape
-openingsShape _ = Nothing
-
--- | The key these openings were derived from, of either family; 'Nothing' for
--- full air. A corner cell's openings carry their key, so they are never mistaken
--- for air and they turn with 'rotateOpenings'.
+-- | The key these openings were derived from; 'Nothing' for full air. A
+-- cell's openings carry their key, so they are never mistaken for air and they
+-- turn with 'rotateOpenings'.
 openingsKey ∷ CellOpenings → Maybe ShapeKey
 openingsKey (CellOpenings key _) = key
 
 -- | The cell's empty components: none for a sealed block, one for every other
--- catalog shape and for air, and in general any number.
+-- key and for air, and in general any number.
 cellComponents ∷ CellOpenings → [Component]
 cellComponents (CellOpenings _ components) = components
 
@@ -335,12 +320,7 @@ portalOpening (Portal _ _ opening) = opening
 airOpenings ∷ CellOpenings
 airOpenings = CellOpenings Nothing [Component 0 [Portal face 0 (Opening [unitSquare] []) | face ← cellFaces]]
 
--- | The openings of a side shape in its authored orientation.
-shapeOpenings ∷ ShapeId → CellOpenings
-shapeOpenings = keyOpenings . sideKey
-
--- | The openings of any occupied key, side or corner, in its authored
--- orientation. Air has none of its own: it is 'airOpenings'.
+-- | The openings of any occupied key in its authored orientation. Air has none of its own: it is 'airOpenings'.
 keyOpenings ∷ ShapeKey → CellOpenings
 keyOpenings key = fromMaybe (error "Terrain.Opening.keyOpenings: a key outside allShapeKeys") (Map.lookup key catalog)
 

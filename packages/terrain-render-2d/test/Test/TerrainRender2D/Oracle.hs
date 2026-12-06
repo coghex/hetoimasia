@@ -1,6 +1,6 @@
 -- | An independent visibility oracle: the nearest face a line of sight meets in
 -- a scene of cells, found by exact ray casting against the shared terrain
--- solids ('castRay'). It shares no code with the planner: it does not project
+-- shape keys ('castKeyRay'). It shares no code with the planner: it does not project
 -- faces, order them or intersect polygons.
 module Test.TerrainRender2D.Oracle
   ( Cell3
@@ -15,11 +15,11 @@ import Data.Ord (comparing)
 import Hetoimasia.Terrain.Coordinate (TileCoord)
 import Hetoimasia.Terrain.Geometry
 import Hetoimasia.Terrain.Render2D.Projection (viewOffset)
-import Hetoimasia.Terrain.Shape (ViewFacing, mkShapeId, viewShape)
+import Hetoimasia.Terrain.Shape (ViewFacing, facingTurns, mkCornerMask, resolveCorner, rotateKey)
 import Hetoimasia.Terrain.Source
 import Test.TerrainRender2D.Fixtures (source, tileAt)
 
--- | A world cell: tile coordinates and a world shape identity.
+-- | A world cell: tile coordinates and a world corner mask (1 to 15).
 type Cell3 = (Integer, Integer, Integer, Int)
 
 -- | A source holding exactly these cells, one patch each.
@@ -29,7 +29,7 @@ sceneSource cells =
     SourceSpec
       { specMaterials = ["stone"]
       , specLayers = []
-      , specPatches = [PatchSpec x y z (z + 1) (SpecSolid "stone" shape) | (x, y, z, shape) ← cells]
+      , specPatches = [PatchSpec x y z (z + 1) (SpecCorner "stone" shape) | (x, y, z, shape) ← cells]
       }
 
 -- | The world tile of every cell of a scene.
@@ -60,8 +60,9 @@ sceneHit facing ref cut cells (sx, sy) = case hits of
       , let V3 ox oy oz = origin
       , let local = V3 (ox - (fromInteger vx - 1 / 2)) (oy - (fromInteger vy - 1 / 2)) (oz - fromInteger (z - ref))
       , Right ray ← [mkRay local direction]
-      , Right sid ← [mkShapeId shape]
-      , Just hit ← [castRay (shapeSolid (viewShape facing sid)) ray]
+      , Right corner ← [mkCornerMask shape]
+      , Just key ← [resolveCorner corner]
+      , Just hit ← [castKeyRay (rotateKey (facingTurns facing) key) ray]
       , hitContact hit `elem` [Enters, StartsInside]
       , Just face ← [hitFace hit]
       , let kind = faceKind face

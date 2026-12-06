@@ -59,8 +59,7 @@ mkOperationId n
   | n >= 1 && n <= maxOperationId = Just (OperationId (fromInteger n))
   | otherwise = Nothing
 
--- | One position of a request, with the cell the caller observed there and the cell it asks for. Side 0 and corner 15
--- are distinct observations, so they are different input.
+-- | One position of a request, with the cell the caller observed there and the cell it asks for.
 data ReceiptEntry = ReceiptEntry
   { entryTile ∷ !TileCoord
   , entryObserved ∷ !Cell

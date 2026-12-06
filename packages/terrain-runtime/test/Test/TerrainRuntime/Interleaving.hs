@@ -52,7 +52,7 @@ tiles = [(x, 0, z) | x ← [0, 1, 16, 17, -16], z ← [0, 1, 32]]
 -- edited down to -1, which is outside the tight extent, so a surface query that an
 -- edit supersedes can be refused permanently when it is admitted again.
 thinSoil ∷ SourceSpec
-thinSoil = layered [(Just (-5), Just 0, "stone", 0), (Just 0, Just 2, "soil", 0)] []
+thinSoil = layered [(Just (-5), Just 0, "stone", 15), (Just 0, Just 2, "soil", 15)] []
 
 spec ∷ Spec
 spec = describe "A randomized interleaving over the service" $ do

@@ -92,7 +92,7 @@ data Fixture = Fixture
 
 -- | Stone up to a sky at level 8, air above, with patches.
 ground ∷ [PatchSpec] → SourceSpec
-ground = SourceSpec ["stone", "slab"] [LayerSpec Nothing (Just 8) "stone" 0]
+ground = SourceSpec ["stone", "slab"] [CornerLayerSpec Nothing (Just 8) "stone" 15]
 
 caveRow ∷ Integer → Integer → Integer → Integer → [PatchSpec]
 caveRow y z x0 x1 = [PatchSpec x y z (z + 1) SpecAir | x ← [x0 .. x1]]
@@ -108,7 +108,7 @@ ramp =
     "a ramp beside an undiscovered void"
     ( ground $
         caveRow 1 5 1 7
-          <> [PatchSpec 4 0 5 6 (SpecSolid "slab" 1), PatchSpec 4 0 6 7 (SpecSolid "stone" 0)]
+          <> [PatchSpec 4 0 5 6 (SpecCorner "slab" 12), PatchSpec 4 0 6 7 (SpecCorner "stone" 15)]
           <> [PatchSpec 2 (-3) 5 6 SpecAir, PatchSpec 2 (-2) 5 6 SpecAir]
     )
     [(1, 1, 7), (1, 1, 6), (1, 1, 5)]
@@ -148,7 +148,7 @@ together =
         caveRow 0 5 2 6
           <> caveRow 3 5 2 8
           <> caveRow 7 5 1 7
-          <> [PatchSpec 4 6 5 6 (SpecSolid "slab" 1), PatchSpec 12 9 5 6 SpecAir, PatchSpec 12 10 5 6 SpecAir]
+          <> [PatchSpec 4 6 5 6 (SpecCorner "slab" 12), PatchSpec 12 9 5 6 SpecAir, PatchSpec 12 10 5 6 SpecAir]
           <> caveRow 12 5 2 8
           <> [PatchSpec 5 y 5 6 SpecAir | y ← [13 .. 15]]
     )
@@ -558,7 +558,7 @@ compressionSpec = describe "compression" $ do
   it "evaluates every level of a box whose components keep the level, and counts those evaluations apart" $
     withService defaultConfig $ \svc → guarded svc $ \taken → do
       -- a covered stack of N ramps: stacked non-flat cells never connect between levels
-      let definition = ground [PatchSpec 2 2 0 8 (SpecSolid "slab" 1)]
+      let definition = ground [PatchSpec 2 2 0 8 (SpecCorner "slab" 12)]
       (_, lease) ← openWith svc definition []
       borrow ← borrowOf taken lease [region 0 0 0]
       let snapshot = regionBorrowSnapshot borrow
@@ -682,7 +682,7 @@ coherenceSpec = describe "coherence" $ do
         borrow ← await svc pending >>= expectSuccess >>= keep taken
         let snapshot = regionBorrowSnapshot borrow
         regionSnapshotContentRevision snapshot `shouldBe` Revision 1
-        fmap cellMaterial (regionCell snapshot (tile 100 88 (-16))) `shouldBe` PartReady (Just ("stone", 0))
+        fmap cellMaterial (regionCell snapshot (tile 100 88 (-16))) `shouldBe` PartReady (Just ("stone", 15))
         expectationMismatches (ground []) [(88, 88, -16)] snapshot `shouldBe` []
         releaseRegionBorrow svc borrow
       settleChecks svc

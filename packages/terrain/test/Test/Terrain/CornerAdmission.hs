@@ -1,8 +1,8 @@
 -- | Corner cells admitted through the source, the queries, connectivity and
 -- discovery.
 --
--- A stored cell reads as the tagged key the geometry table lists; the two
--- families never alias; and the three authorities that decide where empty space
+-- A stored cell reads as the key the geometry table lists; masks of one
+-- material never alias; and the three authorities that decide where empty space
 -- passes (the opening geometry, the connectivity compiler and discovery) agree
 -- on every corner shape beside air, with the worked lower-block case and both
 -- sealed valleys checked against literals.
@@ -24,21 +24,15 @@ import Test.Hspec
 import Test.Terrain.ConnectivityFixtures (compiled, keyAt)
 import Test.Terrain.Model
 
--- | The source cell spec that authors a key: its side identity or its corner mask.
+-- | The source cell spec that authors a key: its corner mask.
 keySpec ∷ String → ShapeKey → CellSpec
-keySpec material key = case (keySide key, keyCorner key) of
-  (Just shape, _) → SpecSolid material (shapeIdValue shape)
-  (Nothing, Just mask) → SpecCorner material (cornerMaskValue mask)
-  (Nothing, Nothing) → SpecAir
+keySpec material key = SpecCorner material (cornerMaskValue (keyCorner key))
 
 mustMask ∷ Int → CornerMask
 mustMask = either (error . show) id . mkCornerMask
 
 cornerKey ∷ Int → ShapeKey
 cornerKey = fromMaybe (error "corner zero") . resolveCorner . mustMask
-
-sideK ∷ Int → ShapeKey
-sideK = sideKey . either (error . show) id . mkShapeId
 
 -- | One column at the origin holding the given cells from level 0 up, nothing else.
 columnSpec ∷ [CellSpec] → SourceSpec
@@ -71,9 +65,9 @@ spec = describe "Corner cells through source and reads" $ do
   agreement
 
 taggedReads ∷ Spec
-taggedReads = describe "a stored cell's tagged key" $ do
-  it "equals the geometry table's key for each of the 31 occupied keys, and air has none" $ do
-    length allShapeKeys `shouldBe` 31
+taggedReads = describe "a stored cell's key" $ do
+  it "equals the geometry table's key for each of the 15 occupied keys, and air has none" $ do
+    length allShapeKeys `shouldBe` 15
     forM_ allShapeKeys $ \key → do
       let cell = readAt (columnSource [keySpec "stone" key]) 0
       cellShapeKey cell `shouldBe` Just key
@@ -81,7 +75,7 @@ taggedReads = describe "a stored cell's tagged key" $ do
     cellShapeKey Air `shouldBe` Nothing
     cellShapeKey (readAt (columnSource [SpecAir]) 0) `shouldBe` Nothing
     cellShapeKey (readAt (columnSource []) 5) `shouldBe` Nothing
-  it "is what the highest occupied cell reports with its material, for either family" $
+  it "is what the highest occupied cell reports with its material" $
     forM_ allShapeKeys $ \key → do
       let source = columnSource [SpecAir, keySpec "stone" key, SpecAir]
       fmap (\o → (toInteger (axisValue (occupiedLevel o)), materialIdString (occupiedMaterial o), occupiedShape o)) (highestOccupied source emptyChanges (mustColumn 0 0))
@@ -89,11 +83,6 @@ taggedReads = describe "a stored cell's tagged key" $ do
 
 sourceForms ∷ Spec
 sourceForms = describe "the explicit corner forms" $ do
-  it "keep the numeric side inputs and their refusals" $ do
-    mkSource defaultSourceLimits (columnSpec [SpecSolid "stone" 3]) `shouldSatisfy` isRight'
-    mkSource defaultSourceLimits (columnSpec [SpecSolid "stone" 16]) `shouldBe` Left (InvalidShape (PatchRecord 0) 16)
-    mkSource defaultSourceLimits (SourceSpec ["stone"] [LayerSpec Nothing Nothing "stone" (-1)] []) `shouldBe` Left (InvalidShape (LayerRecord 0) (-1))
-    readAt (columnSource [SpecSolid "stone" 3]) 0 `shouldBe` cellOf "stone" 3
   it "refuse an out-of-range mask for a patch or a layer, whole, with no partial source" $ do
     mkSource defaultSourceLimits (columnSpec [SpecCorner "stone" 16]) `shouldBe` Left (InvalidCornerMask (PatchRecord 0) 16)
     mkSource defaultSourceLimits (columnSpec [SpecCorner "stone" (-1)]) `shouldBe` Left (InvalidCornerMask (PatchRecord 0) (-1))
@@ -101,59 +90,57 @@ sourceForms = describe "the explicit corner forms" $ do
     mkSource defaultSourceLimits (SourceSpec ["stone"] [CornerLayerSpec Nothing (Just 0) "stone" 16] []) `shouldBe` Left (InvalidCornerMask (LayerRecord 0) 16)
     mkSource defaultSourceLimits (SourceSpec ["stone"] [CornerLayerSpec Nothing (Just 0) "stone" 5] []) `shouldSatisfy` isRight'
   it "read a layer or a patch of a nonzero mask as that corner solid" $ do
-    let source = mustSource (SourceSpec ["stone", "slab"] [cornerLayer 0 2 "slab" 6] [patchCorner 1 0 0 1 "stone" 9])
+    let source = mustSource (SourceSpec ["stone", "slab"] [layer 0 2 "slab" 6] [patchCorner 1 0 0 1 "stone" 9])
     readAt source 1 `shouldBe` CornerSolid (mustMaterial "slab") (mustMask 6)
     cellAt source emptyChanges (mustTile 1 0 0) `shouldBe` CornerSolid (mustMaterial "stone") (mustMask 9)
     cellAt source emptyChanges (mustTile 1 0 1) `shouldBe` CornerSolid (mustMaterial "slab") (mustMask 6)
   it "treat mask zero as air that is still a validated, counted record" $ do
-    let spec0 = SourceSpec ["stone"] [stoneBelow 0, cornerLayer 0 5 "stone" 0] [patchCorner 0 0 7 8 "stone" 0]
+    let spec0 = SourceSpec ["stone"] [stoneBelow 0, layer 0 5 "stone" 0] [patchCorner 0 0 7 8 "stone" 0]
         source = mustSource spec0
     sourceAuthoredRuns source `shouldBe` 3
-    mkSource defaultSourceLimits (SourceSpec ["stone"] [cornerLayer 0 5 "ghost" 0] []) `shouldBe` Left (UnknownMaterial (LayerRecord 0) "ghost")
-    mkSource defaultSourceLimits (SourceSpec ["stone"] [cornerLayer 0 5 "stone" 0, cornerLayer 4 6 "stone" 0] []) `shouldBe` Left (OverlappingLayers 1)
-    mkSource defaultSourceLimits (SourceSpec ["stone"] [cornerLayer 5 5 "stone" 0] []) `shouldSatisfy` isLeft'
+    mkSource defaultSourceLimits (SourceSpec ["stone"] [layer 0 5 "ghost" 0] []) `shouldBe` Left (UnknownMaterial (LayerRecord 0) "ghost")
+    mkSource defaultSourceLimits (SourceSpec ["stone"] [layer 0 5 "stone" 0, layer 4 6 "stone" 0] []) `shouldBe` Left (OverlappingLayers 1)
+    mkSource defaultSourceLimits (SourceSpec ["stone"] [layer 5 5 "stone" 0] []) `shouldSatisfy` isLeft'
     mkSource defaultSourceLimits (SourceSpec ["stone"] [] [PatchSpec 0 0 0 1 (SpecCorner "stone" 0), PatchSpec 0 0 0 1 SpecAir]) `shouldBe` Left (OverlappingPatches 1)
     -- its covered cells read as air, join the air around them, and are never occupied
     readAt source 2 `shouldBe` Air
     cellShapeKey (readAt source 7) `shouldBe` Nothing
-    runsOver source (-1) 9 `shouldBe` [(-1, 0, cellOf "stone" 0), (0, 9, Air)]
+    runsOver source (-1) 9 `shouldBe` [(-1, 0, cellOf "stone" 15), (0, 9, Air)]
     fmap (toInteger . axisValue . occupiedLevel) (highestOccupied source emptyChanges (mustColumn 0 0)) `shouldBe` Just (-1)
-    highestOccupied (mustSource (SourceSpec ["stone"] [cornerLayer 0 5 "stone" 0] [])) emptyChanges (mustColumn 0 0) `shouldBe` Nothing
+    highestOccupied (mustSource (SourceSpec ["stone"] [layer 0 5 "stone" 0] [])) emptyChanges (mustColumn 0 0) `shouldBe` Nothing
   where
     isRight' = either (const False) (const True)
     isLeft' = either (const True) (const False)
-    stoneBelow hi = LayerSpec Nothing (Just hi) "stone" 0
+    stoneBelow hi = CornerLayerSpec Nothing (Just hi) "stone" 15
 
 distinctFamilies ∷ Spec
-distinctFamilies = describe "side and corner keys of one material" $ do
-  it "never coalesce into one run: side 0, corner 15 and side 15 stay apart in a column read" $ do
-    let source = columnSource [SpecSolid "stone" 0, SpecCorner "stone" 15, SpecCorner "stone" 15, SpecSolid "stone" 15, SpecSolid "stone" 0, SpecSolid "stone" 0]
+distinctFamilies = describe "corner keys of one material" $ do
+  it "never coalesce into one run: differing masks stay apart in a column read" $ do
+    let source = columnSource [SpecCorner "stone" 15, SpecCorner "stone" 15, SpecCorner "stone" 15, SpecCorner "stone" 12, SpecCorner "stone" 15, SpecCorner "stone" 15]
     runsOver source 0 6
-      `shouldBe` [ (0, 1, cellOf "stone" 0)
-                 , (1, 3, CornerSolid (mustMaterial "stone") (mustMask 15))
-                 , (3, 4, cellOf "stone" 15)
-                 , (4, 6, cellOf "stone" 0)
+      `shouldBe` [ (0, 3, cellOf "stone" 15)
+                 , (3, 4, cellOf "stone" 12)
+                 , (4, 6, cellOf "stone" 15)
                  ]
   it "read as distinct keys in a cell, in the highest occupied cell and in a layer pair" $ do
-    cellShapeKey (readAt (columnSource [SpecSolid "stone" 0]) 0) `shouldBe` Just (sideK 0)
     cellShapeKey (readAt (columnSource [SpecCorner "stone" 15]) 0) `shouldBe` Just (cornerKey 15)
-    sideK 0 `shouldSatisfy` (/= cornerKey 15)
-    sideK 15 `shouldSatisfy` (/= cornerKey 15)
+    cellShapeKey (readAt (columnSource [SpecCorner "stone" 12]) 0) `shouldBe` Just (cornerKey 12)
+    cornerKey 12 `shouldSatisfy` (/= cornerKey 15)
     let top spec' = fmap occupiedShape (highestOccupied (mustSource spec') emptyChanges (mustColumn 0 0))
-    top (SourceSpec ["stone"] [LayerSpec Nothing (Just 4) "stone" 0] []) `shouldBe` Just (sideK 0)
     top (SourceSpec ["stone"] [CornerLayerSpec Nothing (Just 4) "stone" 15] []) `shouldBe` Just (cornerKey 15)
-    runsOver (mustSource (SourceSpec ["stone"] [LayerSpec Nothing (Just 2) "stone" 0, CornerLayerSpec (Just 2) (Just 4) "stone" 15] [])) 0 4
-      `shouldBe` [(0, 2, cellOf "stone" 0), (2, 4, CornerSolid (mustMaterial "stone") (mustMask 15))]
+    top (SourceSpec ["stone"] [CornerLayerSpec Nothing (Just 4) "stone" 12] []) `shouldBe` Just (cornerKey 12)
+    runsOver (mustSource (SourceSpec ["stone"] [CornerLayerSpec Nothing (Just 2) "stone" 15, CornerLayerSpec (Just 2) (Just 4) "stone" 12] [])) 0 4
+      `shouldBe` [(0, 2, cellOf "stone" 15), (2, 4, CornerSolid (mustMaterial "stone") (mustMask 12))]
 
 removals ∷ Spec
 removals = describe "removing a corner cell" $ do
-  it "retains the removal as for a side cell, and the cell then reads as air" $ do
-    let source = columnSource [SpecCorner "stone" 6, SpecSolid "stone" 6, SpecCorner "stone" 9]
+  it "retains the removal, and the cell then reads as air" $ do
+    let source = columnSource [SpecCorner "stone" 6, SpecCorner "stone" 7, SpecCorner "stone" 9]
         first = removeAt source emptyChanges 2
     removeChanged first `shouldBe` True
     cellAt source (removeResult first) (mustTile 0 0 2) `shouldBe` Air
-    cellShapeKey (cellAt source (removeResult first) (mustTile 0 0 1)) `shouldBe` Just (sideK 6)
-    fmap occupiedShape (highestOccupied source (removeResult first) (mustColumn 0 0)) `shouldBe` Just (sideK 6)
+    cellShapeKey (cellAt source (removeResult first) (mustTile 0 0 1)) `shouldBe` Just (cornerKey 7)
+    fmap occupiedShape (highestOccupied source (removeResult first) (mustColumn 0 0)) `shouldBe` Just (cornerKey 7)
     removeChanged (removeAt source (removeResult first) 2) `shouldBe` False
   it "records nothing for a corner-zero cell, which is air" $ do
     let source = columnSource [SpecCorner "stone" 0]
@@ -161,11 +148,9 @@ removals = describe "removing a corner cell" $ do
 
 admission ∷ Spec
 admission = describe "connectivity" $ do
-  it "compiles a source holding every corner mask beside side shapes" $ do
-    let patches =
-          [PatchSpec m 0 0 1 (SpecCorner "stone" (fromInteger m)) | m ← [1 .. 15]]
-            <> [PatchSpec (20 + s) 0 0 1 (SpecSolid "stone" (fromInteger s)) | s ← [0 .. 15]]
-        world = SourceSpec ["stone"] [LayerSpec Nothing (Just 0) "stone" 0] patches
+  it "compiles a source holding every corner mask" $ do
+    let patches = [PatchSpec m 0 0 1 (SpecCorner "stone" (fromInteger m)) | m ← [1 .. 15]]
+        world = SourceSpec ["stone"] [CornerLayerSpec Nothing (Just 0) "stone" 15] patches
     prepareConnectivity defaultConnectivityLimits (mustSource world) `shouldSatisfy` either (const False) (const True)
 
 -- | Stone below level 2, with the cell at level 1 of the origin column a corner
@@ -174,7 +159,7 @@ bankWorld ∷ Int → CellSpec → SourceSpec
 bankWorld mask below =
   SourceSpec
     ["stone"]
-    [LayerSpec Nothing (Just 2) "stone" 0]
+    [CornerLayerSpec Nothing (Just 2) "stone" 15]
     [PatchSpec 0 0 0 1 below, PatchSpec 0 0 1 2 (SpecCorner "stone" mask)]
 
 discoveryOf ∷ SourceSpec → (TileCoordLike → Observed CellKnowledge)
@@ -194,7 +179,7 @@ knownOf at tile = case observedValue (at tile) of
 agreement ∷ Spec
 agreement = describe "the opening geometry, the compiler and discovery" $ do
   it "expose the lower solid under a NW-high bank over x+y>1 and discover it known" $
-    forM_ [SpecSolid "stone" 0, SpecCorner "stone" 15] $ \block → do
+    forM_ [SpecCorner "stone" 15] $ \block → do
       let at = discoveryOf (bankWorld 1 block)
       snd (knownOf at (0, 0, 1)) `shouldBe` VoidKnown
       fst (knownOf at (0, 0, 0)) `shouldBe` SolidKnown
@@ -207,7 +192,7 @@ agreement = describe "the opening geometry, the compiler and discovery" $ do
     sum (map connectionArea (connectCells (mustTile 0 0 0) airOpenings (mustTile 0 0 1) (keyOpenings (cornerKey 1)))) `shouldBe` (1 / 2)
   it "open no route and expose no solid through either low-diagonal valley's base" $
     forM_ [5, 10] $ \mask → do
-      let sealedBelow = discoveryOf (bankWorld mask (SpecSolid "stone" 0))
+      let sealedBelow = discoveryOf (bankWorld mask (SpecCorner "stone" 15))
           airBelow = bankWorld mask SpecAir
           c = compiled airBelow
       snd (knownOf sealedBelow (0, 0, 1)) `shouldBe` VoidKnown
@@ -220,7 +205,7 @@ agreement = describe "the opening geometry, the compiler and discovery" $ do
       let world =
             SourceSpec
               ["stone"]
-              [LayerSpec Nothing (Just 2) "stone" 0]
+              [CornerLayerSpec Nothing (Just 2) "stone" 15]
               [PatchSpec 0 0 0 1 SpecAir, PatchSpec 0 0 1 2 (keySpec "stone" key)]
           joined = not (null (connectCells (mustTile 0 0 0) airOpenings (mustTile 0 0 1) (keyOpenings key)))
           c = compiled world

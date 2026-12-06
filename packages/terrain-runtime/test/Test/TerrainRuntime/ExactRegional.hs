@@ -20,7 +20,7 @@ import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord, axisValue, de
 import qualified Hetoimasia.Terrain.Discovery as D
 import qualified Hetoimasia.Terrain.Query as Q
 import Hetoimasia.Terrain.Query (cellAt)
-import Hetoimasia.Terrain.Shape (mkCornerMask, mkShapeId)
+import Hetoimasia.Terrain.Shape (mkCornerMask)
 import Hetoimasia.Terrain.Source (Source, defaultSourceLimits, mkSource)
 import Hetoimasia.Terrain.Runtime.Backed.Backend (Closing (..))
 import Hetoimasia.Terrain.Runtime.Backed.RegionCopy (RegionCopy (..), unpackKnowledge, unpackTerrain)
@@ -57,7 +57,7 @@ tile ∷ Integer → Integer → Integer → TileCoord
 tile x y z = either (error . show) id (tileCoord x y z)
 
 stone, stoneCorner, slab ∷ Cell
-stone = Solid (either (error . show) id (mkMaterialId "stone")) (either (error . show) id (mkShapeId 0))
+stone = CornerSolid (either (error . show) id (mkMaterialId "stone")) (either (error . show) id (mkCornerMask 15))
 stoneCorner = CornerSolid (either (error . show) id (mkMaterialId "stone")) (either (error . show) id (mkCornerMask 7))
 slab = CornerSolid (either (error . show) id (mkMaterialId "slab")) (either (error . show) id (mkCornerMask 9))
 

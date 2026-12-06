@@ -23,7 +23,7 @@ import Hetoimasia.Terrain.Runtime.Backed.Port (StoragePort (..))
 import Hetoimasia.Terrain.Runtime.Store (CapacityWhy (..))
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Native (NativeOp (..))
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Types (Errno (..))
-import Hetoimasia.Terrain.Shape (mkShapeId)
+import Hetoimasia.Terrain.Shape (mkCornerMask)
 import Hetoimasia.Terrain.Source (CellSpec (..), LayerSpec (..), PatchSpec (..), SourceSpec (..))
 import Test.Hspec
 import Test.TerrainRuntime.Fixtures hiding (limitsWith)
@@ -33,11 +33,11 @@ import Hetoimasia.Terrain.Runtime.Store.Internal.Model (Usage (..))
 import qualified Test.TerrainRuntime.Storage.Harness as H
 
 stone ∷ Cell
-stone = Solid (either (error . show) id (mkMaterialId "stone")) (either (error . show) id (mkShapeId 0))
+stone = CornerSolid (either (error . show) id (mkMaterialId "stone")) (either (error . show) id (mkCornerMask 15))
 
 -- | Stone below level 8 and sky above it, with corridors at level 5 over the given tiles.
 cave ∷ [(Integer, Integer)] → SourceSpec
-cave air = SourceSpec ["stone"] [LayerSpec Nothing (Just 8) "stone" 0] [PatchSpec x y 5 6 SpecAir | (x, y) ← air]
+cave air = SourceSpec ["stone"] [CornerLayerSpec Nothing (Just 8) "stone" 15] [PatchSpec x y 5 6 SpecAir | (x, y) ← air]
 
 -- | One corridor along x from 12 to 20; a second at x 40 to 44, walled at 42, that never reaches the sky.
 corridor, distant, bypass ∷ [(Integer, Integer)]
@@ -192,7 +192,7 @@ smallBank = case [limits | bytes ← [4096, 8192 .. 16 * 1024 * 1024], Right lim
 
 -- | The corridor again at x 12 to 20, row 1 and level 2.
 lowCorridor ∷ SourceSpec
-lowCorridor = SourceSpec ["stone"] [LayerSpec Nothing (Just 8) "stone" 0] [PatchSpec x 1 2 3 SpecAir | x ← [12 .. 20]]
+lowCorridor = SourceSpec ["stone"] [CornerLayerSpec Nothing (Just 8) "stone" 15] [PatchSpec x 1 2 3 SpecAir | x ← [12 .. 20]]
 
 spec ∷ Spec
 spec = describe "A sealing replacement through the live arena" $ do

@@ -272,7 +272,7 @@ spec = describe "The accounting oracle and its controls" $ do
         either (expectationFailure . show) pure outcome
     -- The retained bank charges each outstanding snapshot its backing. The service records what the
   -- snapshot it hands out backs, read from the snapshot value at hand-out (one column index entry,
-  -- 48, and one uniform segment, 32 of metadata and 2 of payload, for one cell read: 82), and the
+  -- 48, and one uniform segment, 32 of metadata and 3 of payload, for one solid cell read: 83), and the
   -- comparison with the bank's charge holds while the borrow is held, in a live arena and in a closed
   -- one that is retiring behind the borrow.
   describe "a snapshot's backing in the retained bank" $ do
@@ -288,10 +288,10 @@ spec = describe "The accounting oracle and its controls" $ do
     it "is recorded from the snapshot handed out, and the honest bank charges at least that" $
       withBorrow $ \svc _ → do
         (_, held, charged) <- look svc
-        [(n, bytes) | (_, n, bytes) ← heldHolds held] `shouldBe` [(1, 82)]
+        [(n, bytes) | (_, n, bytes) ← heldHolds held] `shouldBe` [(1, 83)]
         disagreements held charged `shouldBe` []
-        fmap (map snd . snd) (cRetained charged) `shouldBe` Just [82]
-    it "fails the comparison when the snapshot's charge is zeroed, or one byte short (82 to 81), while the borrow is held" $
+        fmap (map snd . snd) (cRetained charged) `shouldBe` Just [83]
+    it "fails the comparison when the snapshot's charge is zeroed, or one byte short (83 to 82), while the borrow is held" $
       withBorrow $ \svc _ → do
         (_, held, charged) <- look svc
         let (_, _, zero) = withCharges zeroed (undefined, held, charged)
@@ -303,7 +303,7 @@ spec = describe "The accounting oracle and its controls" $ do
         mentions "backing" foundShort `shouldBe` True
         mentions "retained bank" foundShort `shouldBe` True
         -- and a bank that forgot the snapshot altogether
-        mentions "charges nothing" (disagreements held charged {cRetained = fmap (\(total, _) → (total - 82, [])) (cRetained charged)}) `shouldBe` True
+        mentions "charges nothing" (disagreements held charged {cRetained = fmap (\(total, _) → (total - 83, [])) (cRetained charged)}) `shouldBe` True
     it "fails the comparison when only the bank's total is one byte short, whatever each snapshot is charged" $
       withBorrow $ \svc _ → do
         (_, held, charged) <- look svc
@@ -315,15 +315,15 @@ spec = describe "The accounting oracle and its controls" $ do
     it "includes a live arena's receipt table in the bank it expects, beside the borrow's backing" $
       withBorrow $ \svc _ → do
         (_, held, charged) <- look svc
-        fmap fst (cRetained charged) `shouldBe` Just (82 + receiptTableBytes)
+        fmap fst (cRetained charged) `shouldBe` Just (83 + receiptTableBytes)
         -- a total that omits the table is short by exactly it
-        mentions "receipt tables" (disagreements held charged {cRetained = fmap (\(_, per) → (82, per)) (cRetained charged)}) `shouldBe` True
+        mentions "receipt tables" (disagreements held charged {cRetained = fmap (\(_, per) → (83, per)) (cRetained charged)}) `shouldBe` True
     it "is still recorded and compared after the arena is closed, while the borrower keeps it retiring" $
       withBorrow $ \svc lease → do
         releaseLease svc lease >>= (`shouldBe` Right ())
         (m, held, charged) <- look svc
         map haRetiring (heldArenas held) `shouldSatisfy` or
-        [bytes | (_, _, bytes) ← heldHolds held] `shouldBe` [82]
+        [bytes | (_, _, bytes) ← heldHolds held] `shouldBe` [83]
         disagreements held charged `shouldBe` []
         let (_, _, short) = withCharges (reduced 1) (m, held, charged)
         mentions "backing" (disagreements held short) `shouldBe` True

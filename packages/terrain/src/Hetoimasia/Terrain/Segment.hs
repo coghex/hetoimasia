@@ -4,9 +4,10 @@
 -- A segment covers @[start, start + length)@ with @1 <= length <= 32@, entirely
 -- inside one vertical region (a 32-level, 32-aligned stretch of Z). It stores
 -- only those cells; what lies above or below is not in it. A packed cell is 17
--- bits (see "Hetoimasia.Terrain.Palette"): a 16-bit word and a family tag. For
--- @N@ cells, @R@ runs of equal adjacent values (the tag is part of the value, so
--- side 15 and corner 15 of one material are two runs) and @D@ the dense payload
+-- bits (see "Hetoimasia.Terrain.Palette"): a 16-bit word and a family tag that
+-- every occupied cell sets, so air is the only value without it. For
+-- @N@ cells, @R@ runs of equal adjacent values (the tag is part of the value)
+-- and @D@ the dense payload
 -- ('segmentPayloadBytes' of the dense form: @2 * N@ bytes, and @ceil (N / 8)@
 -- more for the tag bits when some cell is a corner), the value encoding is
 -- chosen once, when the segment is built, by exactly this rule:

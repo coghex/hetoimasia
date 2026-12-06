@@ -20,7 +20,7 @@ spec = describe "The terrain service" $ do
       atFirst <- okOf (cellAt svc lease (tile 3 4 5)) >>= await svc >>= expectSuccess
       cellRevision atFirst `shouldBe` Revision 0
       case cellValue atFirst of
-        Solid {} → pure ()
+        CornerSolid {} → pure ()
         other → expectationFailure ("expected a solid cell, got " <> show other)
       removed <- okOf (removeAt svc lease (tile 3 4 5) Nothing) >>= await svc >>= expectSuccess
       removed `shouldBe` RemoveAnswer (cellIncarnation atFirst) (Revision 1) True
@@ -40,12 +40,12 @@ spec = describe "The terrain service" $ do
       client <- okOf (registerClient svc)
       let definition =
             layered
-              [(Just (-10), Just (-3), "stone", 0), (Just (-3), Just 40, "soil", 0)]
+              [(Just (-10), Just (-3), "stone", 15), (Just (-3), Just 40, "soil", 15)]
               [PatchSpec 5 5 (-100) 100 SpecAir]
       lease <- okOf (openArena svc client "columns" definition) >>= await svc >>= expectSuccess
       runs <- okOf (columnAt svc lease (column 0 0) (range (-5) 3)) >>= await svc >>= expectSuccess
       [(zRangeLo (runRange r), zRangeHi (runRange r), cellMaterial (runCell r)) | r <- columnAnswerRuns runs]
-        `shouldBe` [(-5, -3, Just ("stone", 0)), (-3, 3, Just ("soil", 0))]
+        `shouldBe` [(-5, -3, Just ("stone", 15)), (-3, 3, Just ("soil", 15))]
       top <- okOf (surfaceAt svc lease (column 0 0)) >>= await svc >>= expectSuccess
       fmap occupiedLevel (surfaceTop top) `shouldBe` Just (axis 39)
       -- Remove the top and a cell in the middle: the answers follow the edits.
@@ -55,7 +55,7 @@ spec = describe "The terrain service" $ do
       (fmap occupiedLevel (surfaceTop edited), surfaceRevision edited) `shouldBe` (Just (axis 38), Revision 2)
       gapped <- okOf (columnAt svc lease (column 0 0) (range (-2) 3)) >>= await svc >>= expectSuccess
       [(zRangeLo (runRange r), zRangeHi (runRange r), cellMaterial (runCell r)) | r <- columnAnswerRuns gapped]
-        `shouldBe` [(-2, 0, Just ("soil", 0)), (0, 1, Nothing), (1, 3, Just ("soil", 0))]
+        `shouldBe` [(-2, 0, Just ("soil", 15)), (0, 1, Nothing), (1, 3, Just ("soil", 15))]
       columnRevision gapped `shouldBe` Revision 2
       -- An authored empty column explicitly answers absent; it is not unknown.
       empty <- okOf (surfaceAt svc lease (column 5 5)) >>= await svc >>= expectSuccess
@@ -66,7 +66,7 @@ spec = describe "The terrain service" $ do
     withService defaultConfig $ \svc → do
       client <- okOf (registerClient svc)
       let alternating = [PatchSpec 0 0 (2 * k) (2 * k + 1) SpecAir | k ← [0 .. 599]]
-          definition = layered [(Just 0, Just 2000, "stone", 0)] alternating
+          definition = layered [(Just 0, Just 2000, "stone", 15)] alternating
       lease <- okOf (openArena svc client "busy" definition) >>= await svc >>= expectSuccess
       okOf (columnAt svc lease (column 0 0) (range 0 1200)) >>= await svc
         >>= (`shouldBe` Left (Failed (TooLarge (TooManyRuns 1024))))

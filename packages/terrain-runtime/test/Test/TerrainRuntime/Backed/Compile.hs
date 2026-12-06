@@ -71,7 +71,7 @@ spec = describe "The compile account" $ do
     withService defaultConfig $ \svc → do
       client ← okOf (registerClient svc)
       -- the fixture the Lua column examples used before #665: 1,024 one-level soil patches two levels apart in air
-      let alternating = SourceSpec ["soil"] [] [PatchSpec 0 0 (2 * k) (2 * k + 1) (SpecSolid "soil" 0) | k ← [0 .. 1023]]
+      let alternating = SourceSpec ["soil"] [] [PatchSpec 0 0 (2 * k) (2 * k + 1) (SpecCorner "soil" 15) | k ← [0 .. 1023]]
       outcome ← okOf (openArena svc client "alt" alternating) >>= await svc
       case outcome of
         Left (Failed (StorageFailed (FaultComplexity resource needed limit))) →

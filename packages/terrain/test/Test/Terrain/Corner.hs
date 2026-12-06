@@ -29,9 +29,6 @@ cornerMask value = either (error . show) id (mkCornerMask value)
 occupied ∷ Int → ShapeKey
 occupied value = fromMaybe (error "mask zero is air") (resolveCorner (cornerMask value))
 
-sideId ∷ Int → ShapeId
-sideId value = either (error . show) id (mkShapeId value)
-
 -- | A mask with its corners moved one place, north-west to north-east to
 -- south-east to south-west, written bit by bit.
 movedOnce ∷ Int → Int
@@ -197,9 +194,8 @@ maskSpec = describe "the checked mask" $ do
   it "refuses a mask outside 0 to 15 with the value it was given" $
     forM_ [-1, 16, 255, 256, minBound, maxBound] $ \value →
       mkCornerMask value `shouldBe` Left (UnsupportedCornerMask value)
-  it "leaves the side identity refusal as it was" $ do
-    mkShapeId 16 `shouldBe` Left (UnsupportedShapeId 16)
-    show (mkShapeId 16) `shouldBe` "Left (UnsupportedShapeId 16)"
+  it "shows a refusal as it was reported" $
+    show (mkCornerMask 16) `shouldBe` "Left (UnsupportedCornerMask 16)"
 
 keySpec ∷ Spec
 keySpec = describe "shape keys" $ do
@@ -208,21 +204,15 @@ keySpec = describe "shape keys" $ do
     let keys = [resolveCorner (cornerMask value) | value ← [1 .. 15]]
     all isJust keys `shouldBe` True
     length (nub keys) `shouldBe` 15
-  it "enumerates the 31 occupied keys once each: 16 sides and 15 nonzero corner masks" $ do
-    length allShapeKeys `shouldBe` 31
-    length (nub allShapeKeys) `shouldBe` 31
-    sort allShapeKeys
-      `shouldBe` sort (map (sideKey . sideId) [0 .. 15] <> map occupied [1 .. 15])
-  it "keeps side 0 and corner mask 15 as different full blocks" $ do
-    sideKey (sideId 0) `shouldNotBe` occupied 15
-    forM_ grid $ \(x, y) → do
-      heightOf (Just (sideKey (sideId 0))) x y `shouldBe` Right (Just 1)
-      heightOf (Just (occupied 15)) x y `shouldBe` Right (Just 1)
-  it "never equates a side key with a corner key, whatever the numbers" $
-    forM_ [1 .. 15] $ \value → sideKey (sideId value) `shouldNotBe` occupied value
+  it "enumerates the 15 occupied keys once each, one per nonzero corner mask" $ do
+    length allShapeKeys `shouldBe` 15
+    length (nub allShapeKeys) `shouldBe` 15
+    sort allShapeKeys `shouldBe` sort (map occupied [1 .. 15])
+  it "makes corner mask 15 the full block, whose height is 1 everywhere" $
+    forM_ grid $ \(x, y) → heightOf (Just (occupied 15)) x y `shouldBe` Right (Just 1)
   it "associates every occupied key with its pieces and facets, found again through the key a mask resolves to" $ do
     let table = Map.fromList [(key, (convexPieces key, boundaryFaces key)) | key ← allShapeKeys]
-    Map.size table `shouldBe` 31
+    Map.size table `shouldBe` 15
     forM_ [1 .. 15] $ \value → do
       let (pieces, facets) = table Map.! occupied value
       pieces `shouldSatisfy` (not . null)
@@ -239,10 +229,6 @@ rotationSpec = describe "quarter turns" $ do
     forM_ allShapeKeys $ \key → do
       rotateKey (turns 4) key `shouldBe` key
       rotateKey (turns 1) (rotateKey (turns 2) key) `shouldBe` rotateKey (turns 3) key
-  it "rotate a side key as the side shape rotates" $
-    forM_ [0 .. 15] $ \value →
-      forM_ [0 .. 3] $ \count →
-        rotateKey (turns count) (sideKey (sideId value)) `shouldBe` sideKey (rotateShape (turns count) (sideId value))
   it "keep the reference itself consistent with the clockwise turn at every input" $
     [ (value, x, y)
     | value ← referenceMasks
@@ -280,21 +266,18 @@ heightSpec = describe "the surface height" $ do
     heightOf (Just (occupied 1)) (3 / 4) (3 / 4) `shouldBe` Right (Just 0)
     heightOf (Just (occupied 5)) (1 / 2) (1 / 2) `shouldBe` Right (Just 0)
     heightOf (Just (occupied 10)) (1 / 4) (1 / 4) `shouldBe` Right (Just 0)
-  it "reports the top of a side solid: 1 for side 0, a ramp for a single side, one half at the apex of side 15" $ do
-    heightOf (Just (sideKey (sideId 0))) (1 / 3) (2 / 3) `shouldBe` Right (Just 1)
-    heightOf (Just (sideKey (sideId 1))) (1 / 3) (2 / 3) `shouldBe` Right (Just (2 / 3))
-    heightOf (Just (sideKey (sideId 4))) (1 / 3) (2 / 3) `shouldBe` Right (Just (1 / 3))
-    heightOf (Just (sideKey (sideId 15))) (1 / 2) (1 / 2) `shouldBe` Right (Just (1 / 2))
-    heightOf (Just (sideKey (sideId 15))) 0 (1 / 2) `shouldBe` Right (Just 0)
-  it "equals the height at which a vertical ray enters the solid of every side shape" $
+  it "reports the top of the full block and of the single-side slopes: 1 for mask 15, a plane for 12 and 3" $ do
+    heightOf (Just (occupied 15)) (1 / 3) (2 / 3) `shouldBe` Right (Just 1)
+    heightOf (Just (occupied 12)) (1 / 3) (2 / 3) `shouldBe` Right (Just (2 / 3))
+    heightOf (Just (occupied 3)) (1 / 3) (2 / 3) `shouldBe` Right (Just (1 / 3))
+  it "equals the height at which a vertical ray enters the solid of every key, where the solid has thickness" $
     [ (value, x, y, got, want)
-    | value ← [0 .. 15]
+    | value ← [1 .. 15]
     , (x, y) ← grid
-    , let got = heightOf (Just (sideKey (sideId value))) x y
-          want = case mkRay (V3 x y 2) (V3 0 0 (-1)) of
-            Right ray → Right (fmap (\hit → let V3 _ _ z = hitPoint hit in z) (castRay (shapeSolid (sideId value)) ray))
-            Left e → Left e
-    , got /= want
+    , Just want ← [surfaceHeightReference value x y]
+    , want > 0
+    , let got = fmap (\hit → let V3 _ _ z = hitPoint hit in z) (castFrom (occupied value) (V3 x y 2) (V3 0 0 (-1)))
+    , got /= Just want
     ]
       `shouldBe` []
 
@@ -313,11 +296,6 @@ squareSpec = describe "a sample outside the closed unit square" $ do
 
 pieceSpec ∷ Spec
 pieceSpec = describe "convex pieces" $ do
-  it "give a side key its one convex solid, planes and facets unchanged" $
-    forM_ [0 .. 15] $ \value → do
-      let key = sideKey (sideId value)
-      map piecePlanes (convexPieces key) `shouldBe` [solidPlanes (shapeSolid (sideId value))]
-      boundaryFaces key `shouldBe` solidFaces (shapeSolid (sideId value))
   it "give a bank one piece and a valley two, leaving the flat half of a bank empty" $ do
     forM_ [1, 2, 4, 8] $ \value → length (convexPieces (occupied value)) `shouldBe` 1
     forM_ [5, 10] $ \value → length (convexPieces (occupied value)) `shouldBe` 2
@@ -497,18 +475,6 @@ clippingSpec = describe "clipping against the union of the pieces" $ do
 
 keyQuerySpec ∷ Spec
 keyQuerySpec = describe "point and ray queries of a key" $ do
-  it "leave a side key to the queries of its solid" $
-    take 5
-    [ (value, point, direction)
-    | value ← [0 .. 15]
-    , let key = sideKey (sideId value)
-          solid = shapeSolid (sideId value)
-    , point ← probePoints
-    , direction ← [V3 0 0 (-1), V3 1 0 0, V3 (-1) 1 (-1)]
-    , classifyKeyPoint key point /= classifyPoint solid point
-        || castFrom key point direction /= either (const Nothing) (castRay solid) (mkRay point direction)
-    ]
-      `shouldBe` []
   it "classify every corner key as the reference solid does, a point of the solid being interior or boundary" $
     take
       5
@@ -542,24 +508,13 @@ keyQuerySpec = describe "point and ray queries of a key" $ do
       `shouldBe` Just (1 / 4, V3 (1 / 4) (1 / 2) (1 / 4), Enters, Just (TopFace, V3 1 1 1))
     -- The two wedges touch at one point of the base, which a ray touches and does not enter.
     fmap hitContact (castFrom key (V3 (1 / 2) (1 / 2) 1) (V3 0 0 (-1))) `shouldBe` Just Grazes
-  it "see no surface at a partition inside the full block, and agree with the side block everywhere else" $ do
+  it "see no surface at a partition inside the full block" $ do
     let key = occupied 15
         centre = V3 (1 / 2) (1 / 2) (1 / 2)
     classifyKeyPoint key centre `shouldBe` Interior
     hitSummary (castFrom key centre (V3 0 0 1)) `shouldBe` Just (0, centre, StartsInside, Nothing)
     hitSummary (castFrom key (V3 (1 / 2) (1 / 2) 2) (V3 0 0 (-1)))
       `shouldBe` Just (1, V3 (1 / 2) (1 / 2) 1, Enters, Just (TopFace, V3 0 0 1))
-    take 5 [point | point ← probePoints, classifyKeyPoint key point /= classifyPoint (shapeSolid (sideId 0)) point]
-      `shouldBe` []
-    take
-      5
-      [ (origin, direction)
-      | origin ← probePoints
-      , direction ← directions
-      , hitSummary (castFrom key origin direction)
-          /= hitSummary (either (const Nothing) (castRay (shapeSolid (sideId 0))) (mkRay origin direction))
-      ]
-      `shouldBe` []
   it "meet each corner key exactly where the union of its pieces is met, from the first parameter" $
     take
       5

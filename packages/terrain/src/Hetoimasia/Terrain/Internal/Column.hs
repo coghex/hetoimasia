@@ -140,5 +140,4 @@ highestBetween view bottom = go
               (lo, _, cell) = step view z
            in case cell of
                 Air → go lo
-                Solid {} → Just (z, cell)
                 CornerSolid {} → Just (z, cell)

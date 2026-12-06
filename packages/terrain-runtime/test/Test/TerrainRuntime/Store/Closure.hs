@@ -404,7 +404,7 @@ spec = describe "closures through the page-resident store" $ do
     through' (\p → queryNodeClass env p node)
 
   it "answers for a component whose last empty cell is filled as the in-memory provider does: it has no parts left" $ do
-    let pocket = Scene "pocket" (SourceSpec ["stone", "slab"] [LayerSpec Nothing Nothing "stone" 0] [PatchSpec 8 8 4 5 SpecAir])
+    let pocket = Scene "pocket" (SourceSpec ["stone", "slab"] [CornerLayerSpec Nothing Nothing "stone" 15] [PatchSpec 8 8 4 5 SpecAir])
         hole = tile 8 8 4
         run = newRun smallSpec pocket 64
     key ← case observedValue (queryCellClass (runEnv run) (retainedProvider (runRef run)) hole) of

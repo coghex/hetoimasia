@@ -170,8 +170,7 @@ data FKind
     FUnknown
   | -- | Known air.
     FAir
-  | -- | Known solid of a material and a /world/ shape key, of either family:
-    -- side 0 and corner 15 are different kinds and never coalesce.
+  | -- | Known solid of a material and a /world/ shape key.
     FSolid !MaterialId !ShapeKey
   deriving stock (Eq, Show)
 

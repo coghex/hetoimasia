@@ -1087,7 +1087,7 @@ data StageOutcome
 -- | The result of staging a narrowing.
 data NarrowOutcome
   = -- | The cell the model resolves from its own records and the target are not a
-    -- narrowing: the cell is air, a side identity other than 0, a corner solid
+    -- narrowing: the cell is air, a corner solid
     -- with mask 0, or the target equals its corners or sets one it does not have.
     -- Nothing was staged: no record, obligation or revision, and not a
     -- suspension.

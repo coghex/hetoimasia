@@ -8,7 +8,7 @@ import Hetoimasia.Terrain.Changes
 import Hetoimasia.Terrain.Coordinate (TileCoord, tileCoord)
 import Hetoimasia.Terrain.Palette (Palette, emptyPalette, internMaterial)
 import Hetoimasia.Terrain.Query
-import Hetoimasia.Terrain.Shape (mkCornerMask, mkShapeId)
+import Hetoimasia.Terrain.Shape (CornerMask, mkCornerMask)
 import Hetoimasia.Terrain.Source
 import Test.Hspec
 import Test.Hspec.QuickCheck (modifyMaxSuccess, prop)
@@ -28,7 +28,7 @@ palette = either (error . show) id (internMaterial stone emptyPalette >>= intern
 source ∷ Source
 source =
   either (error . show) id $
-    mkSource defaultSourceLimits (SourceSpec ["stone", "soil"] [LayerSpec Nothing (Just 6) "stone" 0, LayerSpec (Just 9) (Just 12) "soil" 3] [])
+    mkSource defaultSourceLimits (SourceSpec ["stone", "soil"] [CornerLayerSpec Nothing (Just 6) "stone" 15, CornerLayerSpec (Just 9) (Just 12) "soil" 3] [])
 
 column ∷ Integer → Integer → Column
 column x y = either (error . show) id (mkColumn x y)
@@ -38,6 +38,9 @@ places = [(-3, 2), (0, 0), (0, 1), (5, -4)]
 
 columns ∷ [Column]
 columns = map (uncurry column) places
+
+mask ∷ Int → CornerMask
+mask n = either (error . show) id (mkCornerMask n)
 
 -- | A column's run from a generated choice, including the two that hold air under another name.
 values ∷ [ChangeRun]
@@ -49,12 +52,9 @@ values =
   , Exact Air
   , Exact (CornerSolid soil (mask 0))
   , Exact (CornerSolid soil (mask 9))
-  , Exact (Solid stone (shape 0))
-  , Exact (Solid soil (shape 15))
+  , Exact (CornerSolid stone (mask 15))
+  , Exact (CornerSolid soil (mask 12))
   ]
-  where
-    mask n = either (error . show) id (mkCornerMask n)
-    shape n = either (error . show) id (mkShapeId n)
 
 range ∷ Integer → Integer → ZRange
 range lo hi = either (error . show) id (mkZRange lo hi)
@@ -130,7 +130,7 @@ spec = describe "the packed form of an overlay" $ do
         air = Tagged ReplaceAir
     packChanges palette [(c, range 4 6, air), (c, range 5 7, air)] `shouldBe` Left PackUnordered
     packChanges palette [(c, range 0 1, air), (column 1 1, range 0 1, air), (c, range 4 5, air)] `shouldBe` Left PackUnordered
-    packChanges palette [(c, range 0 1, Exact (Solid strange (either (error . show) id (mkShapeId 0))))] `shouldBe` Left PackUnpackable
+    packChanges palette [(c, range 0 1, Exact (CornerSolid strange (mask 15)))] `shouldBe` Left PackUnpackable
     forM_ [(0, 1, 0), (1, 0, 0), (maxBound, 1, 0), (1, maxBound, 0), (1, 0, maxBound)] $ \(columnCap, airCap, otherCap) →
       runST
         ( newChangesBuilder palette columnCap airCap otherCap >>= \case

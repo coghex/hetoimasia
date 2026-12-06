@@ -158,7 +158,7 @@ spec = describe "Accounting and lifetime hardening" $ do
       inspectInvariants svc >>= (`shouldBe` [])
 
   it "charges every outstanding snapshot's backing, across revisions, until it is released" $ do
-    -- A one-cell region's backing is 82 accounted bytes; an edit's untaken result 160; the arena's receipt table is charged
+    -- A one-cell region's backing is 83 accounted bytes when its cell is solid and 82 when it is air; an edit's untaken result 160; the arena's receipt table is charged
     -- beside them, and the bank is sized to hold it.
     -- The bank holds three snapshots and the edits between them, not a fourth.
     let config = (tightConfig (2, 1, 2) 2 4096) {configRetainedBytes = 325 + receiptTableBytes}
@@ -168,13 +168,13 @@ spec = describe "Accounting and lifetime hardening" $ do
           borrow k = withSnapshot svc lease [held] k
       _ <- readCell svc lease (tile 0 0 0)
       outcome <- borrow $ \first' → do
-        inspectRetained svc >>= (`shouldBe` (receiptTableBytes + 82, receiptTableBytes + 325))
+        inspectRetained svc >>= (`shouldBe` (receiptTableBytes + 83, receiptTableBytes + 325))
         removeCell' svc lease (tile 0 0 0) >>= (`shouldSatisfy` removeChangedFlag)
         _ <- borrow $ \second → do
-          inspectRetained svc >>= (`shouldBe` (receiptTableBytes + 164, receiptTableBytes + 325))
+          inspectRetained svc >>= (`shouldBe` (receiptTableBytes + 165, receiptTableBytes + 325))
           removeCell' svc lease (tile 1 0 0) >>= (`shouldSatisfy` removeChangedFlag)
           _ <- borrow $ \third → do
-            inspectRetained svc >>= (`shouldBe` (receiptTableBytes + 246, receiptTableBytes + 325))
+            inspectRetained svc >>= (`shouldBe` (receiptTableBytes + 247, receiptTableBytes + 325))
             -- A fourth borrow would retain a further version beside three: refused.
             fourth <- borrow (\_ → pure ())
             fourth `shouldBe` Left (RefusedBusy BusyRetained)
@@ -505,7 +505,7 @@ spec = describe "Accounting and lifetime hardening" $ do
   it "ends a superseded request with a typed failure when its readmission is permanently refused" $
     withService (tightConfig (2, 1, 2) 3 4096) $ \svc → do
       client <- okOf (registerClient svc)
-      let definition = layered [(Just (-5), Just 0, "stone", 0), (Just 0, Just 2, "soil", 0)] []
+      let definition = layered [(Just (-5), Just 0, "stone", 15), (Just 0, Just 2, "soil", 15)] []
       lease <- okOf (openArena svc client "edge" definition) >>= await svc >>= expectSuccess
       host <- newHost False
       _ <- okOf (surfaceWith svc (hostEndpoint svc Nothing host) lease (column 0 0))
@@ -532,7 +532,7 @@ spec = describe "Accounting and lifetime hardening" $ do
     -- keeper and one more read; the baseline's two had no keeper.)
     withServiceUsing (microConfigSlots 3) alwaysAdmitting noProbe $ \svc → do
       client <- okOf (registerClient svc)
-      let definition = layered [(Just 0, Just 2, "soil", 0), (Just 32, Just 34, "stone", 0)] [] ∷ SourceSpec
+      let definition = layered [(Just 0, Just 2, "soil", 15), (Just 32, Just 34, "stone", 15)] [] ∷ SourceSpec
       lease <- okOf (openArena svc client "waits" definition) >>= await svc >>= expectSuccess
       surfaceHost <- newHost False
       _ <- okOf (surfaceWith svc (hostEndpoint svc Nothing surfaceHost) lease (column 0 0))
@@ -563,7 +563,7 @@ spec = describe "Accounting and lifetime hardening" $ do
     -- room the waiting query will need.
     withServiceUsing ((microConfigSlots 6) {configRetainedBytes = 320 + receiptTableBytes}) alwaysAdmitting noProbe $ \svc → do
       client <- okOf (registerClient svc)
-      let definition = layered [(Just 0, Just 2, "soil", 0), (Just 32, Just 34, "stone", 0)] [] ∷ SourceSpec
+      let definition = layered [(Just 0, Just 2, "soil", 15), (Just 32, Just 34, "stone", 15)] [] ∷ SourceSpec
       lease <- okOf (openArena svc client "full" definition) >>= await svc >>= expectSuccess
       surfaceHost <- newHost False
       _ <- okOf (surfaceWith svc (hostEndpoint svc Nothing surfaceHost) lease (column 0 0))

@@ -50,7 +50,7 @@ coverageSpec ∷ Spec
 coverageSpec = describe "explicit coverage" $ do
   it "keeps an unrequested cell unmaterialized, never air" $ do
     let (palette, resident) = demand soil emptyChanges start (0, 0, 0, 1)
-    cellsOf palette resident 0 0 [0] `shouldBe` [Just (Just ("soil", 0))]
+    cellsOf palette resident 0 0 [0] `shouldBe` [Just (Just ("soil", 15))]
     cellsOf palette resident 0 0 [1, -1, 31, -4, lowest, highest] `shouldBe` replicate 6 Nothing
     cellsOf palette resident 1 0 [0] `shouldBe` [Nothing]
   it "materializes air when air was requested, as a known value" $ do
@@ -59,13 +59,13 @@ coverageSpec = describe "explicit coverage" $ do
   it "creates one known cell for a top-only request, not a 32-cell region" $ do
     let (_, resident) = demand soil emptyChanges start (0, 0, 0, 1)
         stats = residentStats resident
-    (statColumns stats, statSegments stats, statKnownCells stats, statPayloadBytes stats) `shouldBe` (1, 1, 1, 2)
+    (statColumns stats, statSegments stats, statKnownCells stats, statPayloadBytes stats) `shouldBe` (1, 1, 1, 3)
     map segmentLength (residentSegments resident (mustColumn 0 0)) `shouldBe` [1]
   it "creates a one-cell segment at great depth and does not fill the buried cells" $ do
     let (palette, resident) = demand soil emptyChanges start (0, 0, lowest + 5, lowest + 6)
         stats = residentStats resident
-    (statSegments stats, statKnownCells stats, statPayloadBytes stats) `shouldBe` (1, 1, 2)
-    cellsOf palette resident 0 0 [lowest + 4, lowest + 5, lowest + 6] `shouldBe` [Nothing, Just (Just ("stone", 0)), Nothing]
+    (statSegments stats, statKnownCells stats, statPayloadBytes stats) `shouldBe` (1, 1, 3)
+    cellsOf palette resident 0 0 [lowest + 4, lowest + 5, lowest + 6] `shouldBe` [Nothing, Just (Just ("stone", 15)), Nothing]
   it "does not materialize the gap between widely separated known segments" $ do
     let steps = [(0, 0, 0, 1), (0, 0, -(2 ^ (50 ∷ Int)), -(2 ^ (50 ∷ Int)) + 1), (0, 0, 2 ^ (60 ∷ Int), 2 ^ (60 ∷ Int) + 3), (0, 0, lowest, lowest + 1)]
         (palette, resident) = foldl (demand soil emptyChanges) start steps
@@ -81,7 +81,7 @@ coverageSpec = describe "explicit coverage" $ do
     let (palette, resident) = demand soil emptyChanges start (0, 0, -3, 4)
         lengthsOf col = map (\s → (axisValue (segmentStart s), segmentLength s)) (residentSegments resident col)
     lengthsOf (mustColumn 0 0) `shouldBe` [(-3, 3), (0, 4)]
-    cellsOf palette resident 0 0 [-3, -1, 0, 3] `shouldBe` [Just (Just ("soil", 0)), Just (Just ("soil", 0)), Just (Just ("soil", 0)), Just Nothing]
+    cellsOf palette resident 0 0 [-3, -1, 0, 3] `shouldBe` [Just (Just ("soil", 15)), Just (Just ("soil", 15)), Just (Just ("soil", 15)), Just Nothing]
     let (_, deep) = demand soil emptyChanges start (0, 0, -33, -31)
     map (\s → (axisValue (segmentStart s), segmentLength s)) (residentSegments deep (mustColumn 0 0)) `shouldBe` [(-33, 1), (-32, 1)]
   it "makes a full 32-level region a 32-cell segment" $ do
@@ -95,12 +95,12 @@ coverageSpec = describe "explicit coverage" $ do
     materialize 8192 soil emptyChanges palette resident (mustColumn 0 0) (mustRange 0 8192) `shouldSatisfy` isRight'
     let full = foldl (\p i → either (error . show) snd (internMaterial (mustMaterial ("x" <> show i)) p)) emptyPalette [1 .. 4095 ∷ Int]
     materialize 8192 soil emptyChanges full emptyResident (mustColumn 0 0) (mustRange 0 1) `shouldBe` Left (ResidentPalette PaletteFull)
-    cellsOf palette resident 0 0 [0] `shouldBe` [Just (Just ("soil", 0))]
+    cellsOf palette resident 0 0 [0] `shouldBe` [Just (Just ("soil", 15))]
   it "reports payload, segment metadata and column index separately" $ do
     let (_, resident) = foldl (demand soil emptyChanges) start [(0, 0, 0, 1), (0, 0, -32, 0), (1, 1, 0, 1)]
         stats = residentStats resident
     (statColumns stats, statSegments stats, statKnownCells stats) `shouldBe` (2, 3, 34)
-    statPayloadBytes stats `shouldBe` 2 + 8 + 2
+    statPayloadBytes stats `shouldBe` 3 + 8 + 3
     statMetadataBytes stats `shouldBe` 3 * 32 + 2 * columnIndexBytes
   where
     isRight' = either (const False) (const True)
@@ -110,7 +110,7 @@ reconstructionSpec = describe "reconstruction from source plus retained removals
   it "shows a cell removed while it was not resident as absent when materialized later" $ do
     let changes = remove soil emptyChanges (0, 0, 0)
         (palette, resident) = demand soil changes start (0, 0, -1, 1)
-    cellsOf palette resident 0 0 [-1, 0] `shouldBe` [Just (Just ("soil", 0)), Just Nothing]
+    cellsOf palette resident 0 0 [-1, 0] `shouldBe` [Just (Just ("soil", 15)), Just Nothing]
   it "keeps every change when resident detail is discarded, then reconstructs the same answer" $ do
     let changes0 = remove soil emptyChanges (0, 0, 0)
         first = demand soil changes0 start (0, 0, -3, 2)
@@ -119,7 +119,7 @@ reconstructionSpec = describe "reconstruction from source plus retained removals
         second = demand soil changes1 dropped (0, 0, -3, 2)
     residentColumns (snd dropped) `shouldBe` []
     cellsOf (fst second) (snd second) 0 0 [-3 .. 1]
-      `shouldBe` [Just (Just ("soil", 0)), Just (Just ("soil", 0)), Just Nothing, Just Nothing, Just Nothing]
+      `shouldBe` [Just (Just ("soil", 15)), Just (Just ("soil", 15)), Just Nothing, Just Nothing, Just Nothing]
   it "survives repeated materialize / remove / discard / reconstruct cycles without resurrecting terrain" $ do
     let cycleStep (palette, resident, changes) z =
           let removed = remove soil changes (0, 0, z)
@@ -130,28 +130,28 @@ reconstructionSpec = describe "reconstruction from source plus retained removals
         (palette2, resident2) = demand soil final (palette1, resident1) (0, 0, -6, 2)
     residentColumns resident1 `shouldBe` []
     cellsOf palette2 resident2 0 0 [-6 .. 1]
-      `shouldBe` [Just (Just ("stone", 0)), Just (Just ("stone", 0)), Just (Just ("stone", 0)), Just (Just ("soil", 0)), Just Nothing, Just Nothing, Just Nothing, Just Nothing]
+      `shouldBe` [Just (Just ("stone", 15)), Just (Just ("stone", 15)), Just (Just ("stone", 15)), Just (Just ("soil", 15)), Just Nothing, Just Nothing, Just Nothing, Just Nothing]
   it "starts a fresh session with no inherited change" $ do
     let dirty = remove soil emptyChanges (0, 0, 0)
         (pOld, rOld) = demand soil dirty start (0, 0, 0, 1)
         (pNew, rNew) = demand soil emptyChanges start (0, 0, 0, 1)
     cellsOf pOld rOld 0 0 [0] `shouldBe` [Just Nothing]
-    cellsOf pNew rNew 0 0 [0] `shouldBe` [Just (Just ("soil", 0))]
+    cellsOf pNew rNew 0 0 [0] `shouldBe` [Just (Just ("soil", 15))]
   it "reconstructs only the requested cells of a region" $ do
     let (palette, resident) = demand soil emptyChanges start (3, 3, -32, -31)
     statKnownCells (residentStats resident) `shouldBe` 1
-    cellsOf palette resident 3 3 [-32, -31, -1, 0] `shouldBe` [Just (Just ("stone", 0)), Nothing, Nothing, Nothing]
+    cellsOf palette resident 3 3 [-32, -31, -1, 0] `shouldBe` [Just (Just ("stone", 15)), Nothing, Nothing, Nothing]
   it "discards a region's detail and nothing else" $ do
     let (palette, resident) = foldl (demand soil emptyChanges) start [(0, 0, 0, 1), (15, 15, -1, 0), (16, 0, 0, 1), (0, 0, 40, 41)]
         trimmed = discardRegion (RegionCoord 0 0 0) resident
     cellsOf palette trimmed 0 0 [0, 40] `shouldBe` [Nothing, Just Nothing]
-    cellsOf palette trimmed 15 15 [-1] `shouldBe` [Just (Just ("soil", 0))]
-    cellsOf palette trimmed 16 0 [0] `shouldBe` [Just (Just ("soil", 0))]
+    cellsOf palette trimmed 15 15 [-1] `shouldBe` [Just (Just ("soil", 15))]
+    cellsOf palette trimmed 16 0 [0] `shouldBe` [Just (Just ("soil", 15))]
     discardRegion (RegionCoord maxBound maxBound maxBound) resident `shouldBe` resident
   it "trims a segment that straddles a discarded interval" $ do
     let (palette, resident) = demand soil emptyChanges start (0, 0, -3, 5)
         trimmed = discardRange (mustColumn 0 0) (mustRange 0 2) resident
-    cellsOf palette trimmed 0 0 [-3, -1, 0, 1, 2, 4] `shouldBe` [Just (Just ("soil", 0)), Just (Just ("soil", 0)), Nothing, Nothing, Just Nothing, Just Nothing]
+    cellsOf palette trimmed 0 0 [-3, -1, 0, 1, 2, 4] `shouldBe` [Just (Just ("soil", 15)), Just (Just ("soil", 15)), Nothing, Nothing, Just Nothing, Just Nothing]
     map (\s → (axisValue (segmentStart s), segmentLength s)) (residentSegments trimmed (mustColumn 0 0)) `shouldBe` [(-3, 3), (2, 3)]
     discardColumn (mustColumn 0 0) trimmed `shouldBe` emptyResident
   it "yields the same known values whatever order the demands arrive in" $ do

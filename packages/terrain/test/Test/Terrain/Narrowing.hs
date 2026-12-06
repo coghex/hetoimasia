@@ -12,7 +12,7 @@ import Hetoimasia.Terrain.Coordinate (TileCoord, axisValue)
 import Hetoimasia.Terrain.Palette
 import Hetoimasia.Terrain.Query
 import Hetoimasia.Terrain.Resident
-import Hetoimasia.Terrain.Shape (CornerMask, cornerMaskValue, mkCornerMask, mkShapeId)
+import Hetoimasia.Terrain.Shape (CornerMask, cornerMaskValue, mkCornerMask)
 import Hetoimasia.Terrain.Source
 import Test.Hspec
 import Test.QuickCheck hiding ((.&.))
@@ -27,28 +27,24 @@ mask = either (error . show) id . mkCornerMask
 corner ∷ String → Int → Cell
 corner material value = CornerSolid (mustMaterial material) (mask value)
 
-side ∷ String → Int → Cell
-side material value = Solid (mustMaterial material) (either (error . show) id (mkShapeId value))
-
--- | Side 0 at level 0, corner 15 of @a@ on levels 1 to 3 and of @b@ on levels 4
--- and 5 (so a run over levels 3 to 5 crosses a material boundary), and side 15
--- at level 10. Every other level is air.
+-- | Corner 15 of @a@ on levels 0 to 3 and of @b@ on levels 4 and 5 (so a run over
+-- levels 3 to 5 crosses a material boundary), and corner 12 of @a@ at level 10.
+-- Every other level is air.
 fixture ∷ Source
 fixture =
   mustSource
     ( SourceSpec
         ["a", "b"]
-        [layer 0 1 "a" 0, cornerLayer 1 4 "a" 15, cornerLayer 4 6 "b" 15, layer 10 11 "a" 15]
+        [layer 0 4 "a" 15, layer 4 6 "b" 15, layer 10 11 "a" 12]
         []
     )
 
 -- | What the source holds at a level of column (0, 0).
 base ∷ Integer → Cell
 base z
-  | z == 0 = side "a" 0
-  | 1 <= z && z <= 3 = corner "a" 15
+  | 0 <= z && z <= 3 = corner "a" 15
   | z == 4 || z == 5 = corner "b" 15
-  | z == 10 = side "a" 15
+  | z == 10 = corner "a" 12
   | otherwise = Air
 
 levels ∷ [Integer]
@@ -122,8 +118,8 @@ spec = describe "Tagged replacements" $ do
 
 narrowingSpec ∷ Spec
 narrowingSpec = describe "conditional narrowing" $ do
-  it "takes each full identity through 14, 12, 8 and air, keeping its material and every neighbour" $
-    forM_ [(0, side "a" 0, "a"), (1, corner "a" 15, "a"), (4, corner "b" 15, "b")] $ \(z, full, material) → do
+  it "takes each full cell through 14, 12, 8 and air, keeping its material and every neighbour" $
+    forM_ [(0, corner "a" 15, "a"), (1, corner "a" 15, "a"), (4, corner "b" 15, "b")] $ \(z, full, material) → do
       let go (changes, observed) target = do
             let resulting = if target == 0 then Air else corner material target
                 next = must (narrowAt changes z observed target)
@@ -138,30 +134,27 @@ narrowingSpec = describe "conditional narrowing" $ do
     readsAgree firstEdit [(1, corner "a" 14)]
   it "clears several corners in one edit" $ do
     readsAgree (must (narrowAt emptyChanges 1 (corner "a" 15) 3)) [(1, corner "a" 3)]
-    readsAgree (must (narrowAt emptyChanges 0 (side "a" 0) 5)) [(0, corner "a" 5)]
+    readsAgree (must (narrowAt emptyChanges 0 (corner "a" 15) 5)) [(0, corner "a" 5)]
     readsAgree (must (narrowAt emptyChanges 4 (corner "b" 15) 0)) [(4, Air)]
     readsAgree (must (narrowAt (must (narrowAt emptyChanges 1 (corner "a" 15) 14)) 1 (corner "a" 14) 2)) [(1, corner "a" 2)]
-  it "reports a different material, family, value or a removed cell as stale" $ do
+  it "reports a different material, value or a removed cell as stale" $ do
     narrowAt emptyChanges 4 (corner "a" 15) 14 `shouldBe` Left StaleObservation
-    narrowAt emptyChanges 0 (corner "a" 15) 14 `shouldBe` Left StaleObservation
-    narrowAt emptyChanges 1 (side "a" 0) 14 `shouldBe` Left StaleObservation
+    narrowAt emptyChanges 0 (corner "b" 15) 14 `shouldBe` Left StaleObservation
     narrowAt emptyChanges 1 (corner "a" 14) 12 `shouldBe` Left StaleObservation
-    narrowAt emptyChanges 10 (side "a" 0) 14 `shouldBe` Left StaleObservation
+    narrowAt emptyChanges 10 (corner "a" 15) 14 `shouldBe` Left StaleObservation
     narrowAt (removeAt emptyChanges 1) 1 (corner "a" 15) 14 `shouldBe` Left StaleObservation
     narrowAt emptyChanges 7 (corner "a" 15) 14 `shouldBe` Left StaleObservation
   it "refuses an invalid pair as invalid, whatever the cell holds" $ do
-    forM_ [1, 3, 5, 7, 11, 15] $ \v → narrowAt emptyChanges 10 (side "a" v) 0 `shouldBe` Left InvalidNarrowing
     narrowAt emptyChanges 7 Air 0 `shouldBe` Left InvalidNarrowing
     narrowAt emptyChanges 1 (corner "a" 0) 0 `shouldBe` Left InvalidNarrowing
     narrowAt emptyChanges 1 (corner "a" 15) 15 `shouldBe` Left InvalidNarrowing
-    narrowAt emptyChanges 0 (side "a" 0) 15 `shouldBe` Left InvalidNarrowing
     narrowAt emptyChanges 1 (corner "a" 12) 13 `shouldBe` Left InvalidNarrowing
     narrowAt emptyChanges 1 (corner "a" 12) 3 `shouldBe` Left InvalidNarrowing
     narrowAt emptyChanges 4 (corner "a" 12) 12 `shouldBe` Left InvalidNarrowing
     forM_ [(a, b) | a ← [1 .. 15], b ← [0 .. 15 ∷ Int]] $ \(a, b) →
       (narrowedCell (corner "a" a) (mask b) /= Nothing) `shouldBe` (b /= a && b .&. complement a == 0)
   it "names the cell a valid narrowing leaves" $ do
-    narrowedCell (side "a" 0) (mask 14) `shouldBe` Just (corner "a" 14)
+    narrowedCell (corner "a" 15) (mask 14) `shouldBe` Just (corner "a" 14)
     narrowedCell (corner "b" 15) (mask 0) `shouldBe` Just Air
 
 -- | Narrow levels 2, 3 and 4 (material @a@, @a@, @b@) to corners 12: one run.
@@ -221,7 +214,7 @@ runSpec = describe "runs" $ do
     tags (built [(0, 3, ReplaceMask (mask 12)), (3, 6, ReplaceMask (mask 0))]) `shouldBe` [(0, 3, ReplaceMask (mask 12)), (3, 6, ReplaceAir)]
   it "gives a replacement no material of its own: a level whose source cell is air reads as air" $ do
     let openedAbove =
-          mustSource (SourceSpec ["a", "b"] [layer 0 1 "a" 0, cornerLayer 1 4 "a" 15, cornerLayer 4 6 "b" 15] [patchAir 0 0 3 10])
+          mustSource (SourceSpec ["a", "b"] [layer 0 1 "a" 15, layer 1 4 "a" 15, layer 4 6 "b" 15] [patchAir 0 0 3 10])
     map (\z → cellAt openedAbove crossRun (tile z)) [2, 3, 4, 5] `shouldBe` [corner "a" 12, Air, Air, Air]
     case highestOccupied openedAbove crossRun (mustColumn 0 0) of
       Just o →
@@ -235,7 +228,7 @@ runSpec = describe "runs" $ do
 tagPreservingSpec ∷ Spec
 tagPreservingSpec = describe "narrowing a loaded mask" $
   it "keeps the narrowed tag at the source's own mask, so a later merge still meets bitwise" $ do
-    let source = mustSource (SourceSpec ["a"] [cornerLayer 0 1 "a" 3] [])
+    let source = mustSource (SourceSpec ["a"] [layer 0 1 "a" 3] [])
         col0 = mustColumn 0 0
         loaded tag = must (either (Left . show) Right (changesFromReplacements limitless [(col0, mustRange 0 1, tag)]))
         narrowed = must (narrowCell limitless source (tile 0) (corner "a" 7) (mask 3) (loaded (ReplaceMask (mask 7))))
@@ -309,7 +302,7 @@ instance Arbitrary Edit where
 -- | The source of the property: corner 15 of @a@ on levels 0 to 3 and of @b@ on
 -- 4 to 7.
 propertySource ∷ Source
-propertySource = mustSource (SourceSpec ["a", "b"] [cornerLayer 0 4 "a" 15, cornerLayer 4 8 "b" 15] [])
+propertySource = mustSource (SourceSpec ["a", "b"] [layer 0 4 "a" 15, layer 4 8 "b" 15] [])
 
 propertyBase ∷ Integer → Cell
 propertyBase z = corner (if z < 4 then "a" else "b") 15

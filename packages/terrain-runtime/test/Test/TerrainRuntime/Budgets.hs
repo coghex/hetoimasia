@@ -105,7 +105,7 @@ spec = describe "Budgets against real owned data" $ do
         regions <- map regionCoord . modelRegions <$> inspectModel svc
         held `elem` regions `shouldBe` True
         -- The snapshot still shows the cell as it was; the live arena shows air.
-        snapshotCell snapshot (tile 0 0 0) `shouldSatisfy` \c → case c of Known (Solid {}) → True; _ → False
+        snapshotCell snapshot (tile 0 0 0) `shouldSatisfy` \c → case c of Known (CornerSolid {}) → True; _ → False
         (snapshotRevision snapshot) `shouldBe` Revision 0
         live <- readCell svc lease (tile 0 0 0)
         (cellRevision live, cellIs live) `shouldBe` (Revision 1, True)

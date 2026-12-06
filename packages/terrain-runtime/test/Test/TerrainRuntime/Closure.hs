@@ -335,7 +335,7 @@ spec = describe "Closure and authority" $ do
         winning <- newHost False
         wrong <- newHost False
         advancing <- okOf (narrowWith svc (hostEndpoint svc Nothing winning) lease (tile nx ny nz) full (mask 14) Nothing)
-        mismatched <- okOf (narrowWith svc (hostEndpoint svc Nothing wrong) lease (tile nx ny nz) (CornerSolid material (mask 15)) (mask 7) Nothing)
+        mismatched <- okOf (narrowWith svc (hostEndpoint svc Nothing wrong) lease (tile nx ny nz) (CornerSolid material (mask 12)) (mask 4) Nothing)
         bounded (atomically (readTVar (hostReady winning) >>= check . (>= 1)))
         bounded (atomically (readTVar (hostReady wrong) >>= check . (>= 1)))
         staged svc advancing (Just StagedAdvances) (Just True)

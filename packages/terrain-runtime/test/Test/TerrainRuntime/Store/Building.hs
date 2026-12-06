@@ -47,7 +47,7 @@ import Hetoimasia.Terrain.Runtime.Store.Internal.Plan
 import Hetoimasia.Terrain.Runtime.Store.Internal.State (Taking (..), StoreSpec, Private (..), Roots (rPrivate, rRetiredPages, rWork), cfgUsablePages)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Tree
 import Hetoimasia.Terrain.Source (CellSpec (..), LayerSpec (..), PatchSpec (..), SourceSpec (..))
-import Hetoimasia.Terrain.Shape (mkShapeId)
+import Hetoimasia.Terrain.Shape (mkCornerMask)
 import Data.Word (Word64)
 import Test.Hspec hiding (after)
 import Test.TerrainRuntime.Store.Harness
@@ -61,8 +61,8 @@ tile ∷ Integer → Integer → Integer → TileCoord
 tile x y z = either (error . show) id (tileCoord x y z)
 
 stone, slab ∷ Cell
-stone = Solid (either (error . show) id (mkMaterialId "stone")) (either (error . show) id (mkShapeId 0))
-slab = Solid (either (error . show) id (mkMaterialId "slab")) (either (error . show) id (mkShapeId 0))
+stone = CornerSolid (either (error . show) id (mkMaterialId "stone")) (either (error . show) id (mkCornerMask 15))
+slab = CornerSolid (either (error . show) id (mkMaterialId "slab")) (either (error . show) id (mkCornerMask 15))
 
 -- | The request that replaces cells, observing what the reference holds.
 entriesOf ∷ Run → [(TileCoord, Cell)] → [CellReplacement]
@@ -184,7 +184,7 @@ seal pace run cells = do
 -- | A six-way junction at (8, 8, 4) with an arm of three cells each way, in rock to the top of the world.
 junction ∷ Scene
 junction =
-  Scene "junction" . SourceSpec ["stone", "slab"] [LayerSpec Nothing Nothing "stone" 0] $
+  Scene "junction" . SourceSpec ["stone", "slab"] [CornerLayerSpec Nothing Nothing "stone" 15] $
     [PatchSpec x 8 4 5 SpecAir | x ← [5 .. 11]]
       <> [PatchSpec 8 y 4 5 SpecAir | y ← [5 .. 7] <> [9 .. 11]]
       <> [PatchSpec 8 8 1 4 SpecAir, PatchSpec 8 8 5 8 SpecAir]

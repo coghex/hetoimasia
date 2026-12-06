@@ -34,7 +34,7 @@ must = either (\e → expectationFailure e >> fail e) pure
 -- | Full cubes of stone below level 10 and of slab from 10 up to 300, open to the sky: one column's levels change source material
 -- at 10, and a column can hold a run for every level.
 tagged ∷ Scene
-tagged = Scene "tagged" (SourceSpec ["stone", "slab"] [LayerSpec Nothing (Just 10) "stone" 0, LayerSpec (Just 10) (Just 1000) "slab" 0] [])
+tagged = Scene "tagged" (SourceSpec ["stone", "slab"] [CornerLayerSpec Nothing (Just 10) "stone" 15, CornerLayerSpec (Just 10) (Just 1000) "slab" 15] [])
 
 sourceOf ∷ Scene → Source
 sourceOf scene = either (error . show) id (mkSource defaultSourceLimits (sceneSpec scene))

@@ -38,7 +38,7 @@ world layers patches = SourceSpec {specMaterials = ["stone", "slab"], specLayers
 
 airPatch, blockPatch ∷ Integer → Integer → Integer → Integer → PatchSpec
 airPatch x y lo hi = PatchSpec x y lo hi SpecAir
-blockPatch x y lo hi = PatchSpec x y lo hi (SpecSolid "stone" 0)
+blockPatch x y lo hi = PatchSpec x y lo hi (SpecCorner "stone" 15)
 
 defaultSpec ∷ LimitsSpec
 defaultSpec =
@@ -220,6 +220,16 @@ spec = describe "Source connectivity bounds" $ do
       case prepareConnectivity tight (mustSource fixture) of
         Left (Complexity (Refusal resource _ _)) → resource `shouldBe` StructuralNodes
         other → expectationFailure ("unexpected " <> show (fmap snd other))
+
+  describe "the connection table" $ do
+    it "is forced first, one step for each of the 16 kinds and one for each of its 768 entries" $ do
+      -- 16 kind checks and 3 axes x 16 x 16 entries come before any source work: a budget of exactly that many steps is
+      -- exhausted by the first step of the source, and one fewer by the last entry of the table.
+      let refusedWith steps = case prepareConnectivity (limitsOf defaultSpec {specWorkSteps = steps}) (mustSource (world [] [])) of
+            Left (Complexity (Refusal resource figure limit)) → Just (resource, figure, limit)
+            other → error ("unexpected " <> show (fmap snd other))
+      refusedWith (16 + 768 - 1) `shouldBe` Just (WorkSteps, 16 + 768, 16 + 768 - 1)
+      fmap (\(resource, figure, limit) → (resource, figure > limit, limit)) (refusedWith (16 + 768)) `shouldBe` Just (WorkSteps, True, 16 + 768)
 
   describe "work stays inside the step that pays for it" $ do
     it "allocates a bounded amount in any one-step resume, whatever the size" $ do

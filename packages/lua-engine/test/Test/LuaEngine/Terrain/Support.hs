@@ -231,7 +231,7 @@ awaitOfferFixture facade =
 
 -- | Lua for the soil-over-stone definition the examples share: stone below level -3, four soil levels from -3 to 1.
 soilOverStone ∷ Text
-soilOverStone = "{ materials = { 'soil', 'stone' }, layers = { { z_max = -3, material = 'stone', shape = 0 }, { z_min = -3, z_max = 1, material = 'soil', shape = 0 } } }"
+soilOverStone = "{ materials = { 'soil', 'stone' }, layers = { { z_max = -3, material = 'stone', corner_mask = 15 }, { z_min = -3, z_max = 1, material = 'soil', corner_mask = 15 } } }"
 
 -- | Lua every terrain example begins with: @DEF@, the shared definition, and @settle(api, request)@, which answers the taken record
 -- of a request that is ready and nothing otherwise.
@@ -494,4 +494,4 @@ observeCell rig key (x, y, z) = do
   Right answer ← await service reading
   endClient service client
   let Revision revision = cellRevision answer
-  pure (toInteger revision, case cellValue answer of Air → Nothing; Solid material _ → Just (materialIdString material); CornerSolid material _ → Just (materialIdString material))
+  pure (toInteger revision, case cellValue answer of Air → Nothing; CornerSolid material _ → Just (materialIdString material))

@@ -116,7 +116,7 @@ groundScene ∷ String → Integer → (Integer, Integer) → (Integer, Integer)
 groundScene name sky (x0, x1) (y0, y1) depth patches =
   Scene
     { sceneName = name
-    , sceneSpec = SourceSpec ["stone", "slab"] [LayerSpec Nothing (Just sky) "stone" 0] patches
+    , sceneSpec = SourceSpec ["stone", "slab"] [CornerLayerSpec Nothing (Just sky) "stone" 15] patches
     , sceneWindow = Window (x0, x1) (y0, y1) (sky - depth, sky + 3)
     , sceneSky = Just sky
     }
@@ -222,10 +222,10 @@ exposedTable =
   Lazy.fromList
     ( [ ((i, a, b), any (\p → openOn (fromContentIndex b) theirs p && not (openOn (fromContentIndex a) mine p)) samples)
       | (i, mine, theirs, _) ← directions
-      , a ← [0 .. 16]
-      , b ← [0 .. 16]
+      , a ← [0 .. 15]
+      , b ← [0 .. 15]
       ]
-        <> [((6, a, 0), any (\p → not (openOn (fromContentIndex a) TopFace p)) samples) | a ← [0 .. 16]]
+        <> [((6, a, 0), any (\p → not (openOn (fromContentIndex a) TopFace p)) samples) | a ← [0 .. 15]]
     )
 
 -- | What the production queries say of a cell: void known, solid known.

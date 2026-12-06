@@ -34,10 +34,10 @@ import qualified Test.TerrainRuntime.Storage.Harness as H
 narrowSource ∷ SourceSpec
 narrowSource =
   layered
-    [(Nothing, Just 32, "stone", 0), (Just 32, Just 40, "soil", 0)]
+    [(Nothing, Just 32, "stone", 15), (Just 32, Just 40, "soil", 15)]
     [ PatchSpec 0 0 6 40 SpecAir
     , PatchSpec 1 0 0 1 (SpecCorner "stone" 15)
-    , PatchSpec 2 0 0 1 (SpecSolid "stone" 5)
+    , PatchSpec 2 0 0 1 (SpecCorner "stone" 5)
     ]
 
 type At = (Integer, Integer, Integer)
@@ -118,7 +118,7 @@ spec = describe "A conditional corner edit through the live arena" $ do
     withService defaultConfig $ \svc → do
       (_, lease) ← openMain' svc
       full ← cellNow svc lease (0, 0, 5)
-      cellMaterial full `shouldBe` Just ("stone", 0)
+      cellMaterial full `shouldBe` Just ("stone", 15)
       (_, topBefore) ← topOf svc lease (column 0 0)
       level ← maybe (fail "no surface") (pure . occupiedLevel) topBefore
       agreeAll ← views svc lease (0, 0, 5)
@@ -147,7 +147,7 @@ spec = describe "A conditional corner edit through the live arena" $ do
       boundary ← cellNow svc lease (3, 0, 32)
       below ← cellNow svc lease (3, 0, 31)
       side ← cellNow svc lease (0, 0, 4)
-      cellMaterial boundary `shouldBe` Just ("soil", 0)
+      cellMaterial boundary `shouldBe` Just ("soil", 15)
       narrow svc lease (1, 0, 0) corner 7 Nothing >>= (`shouldBe` Right (RemoveAnswer (ArenaId 0) (Revision 1) True))
       agreeCorner ← views svc lease (1, 0, 0)
       agree agreeCorner 1 (left corner 7)
@@ -167,22 +167,21 @@ spec = describe "A conditional corner edit through the live arena" $ do
       (_, lease) ← openMain' svc
       full ← cellNow svc lease (0, 0, 3)
       soil ← cellNow svc lease (3, 0, 32)
-      corner ← cellNow svc lease (1, 0, 0)
       slope ← cellNow svc lease (2, 0, 0)
       first' ← narrow svc lease (0, 0, 3) full 14 Nothing >>= expectSuccess
       first' `shouldBe` RemoveAnswer (ArenaId 0) (Revision 1) True
-      -- the same request again, the cell as it was, another material and another family are no longer the cell
+      -- the same request again, the cell as it was, another material and another mask are no longer the cell
       narrow svc lease (0, 0, 3) full 14 Nothing >>= (`shouldBe` Left (Failed StaleView))
       narrow svc lease (0, 0, 3) full 12 Nothing >>= (`shouldBe` Left (Failed StaleView))
       narrow svc lease (0, 0, 4) soil 14 Nothing >>= (`shouldBe` Left (Failed StaleView))
-      narrow svc lease (0, 0, 4) corner 7 Nothing >>= (`shouldBe` Left (Failed StaleView))
+      narrow svc lease (0, 0, 4) slope 4 Nothing >>= (`shouldBe` Left (Failed StaleView))
       -- a pick built from an earlier revision, or from another incarnation, is stale; the current one narrows
       narrow svc lease (0, 0, 4) full 14 (Just (Precondition (ArenaId 0) (Revision 0))) >>= (`shouldBe` Left (Failed StaleView))
       narrow svc lease (0, 0, 4) full 14 (Just (Precondition (ArenaId 9) (Revision 1))) >>= (`shouldBe` Left (Failed StaleView))
       unchanged ← views svc lease (0, 0, 4)
       agree unchanged 1 full
       narrow svc lease (0, 0, 4) full 14 (Just (Precondition (ArenaId 0) (Revision 1))) >>= (`shouldBe` Right (RemoveAnswer (ArenaId 0) (Revision 2) True))
-      -- what is no narrowing is refused before anything is admitted: air, a side identity other than 0, a corner solid of
+      -- what is no narrowing is refused before anything is admitted: air, a corner solid of
       -- mask 0, a target that equals the observed corners and one that adds a corner
       let material = maybe (error "not solid") fst (cellOccupant full)
           refused observed target = refusedWith <$> narrowAt svc lease (tileOf (0, 0, 2)) observed (mask target) Nothing
@@ -452,6 +451,11 @@ spec = describe "A conditional corner edit through the live arena" $ do
       unpackTerrain pal held (SBS.pack [0, 2, 0, 1, 1]) `shouldBe` Nothing
       unpackTerrain pal held (SBS.pack [0, 1, 0, 1, 16, 0x00, 0x30, 0x10]) `shouldBe` Nothing
       unpackTerrain pal held (SBS.pack [0, 1, 0, 1, 16, 0x00, 0x00, 0x00]) `shouldBe` Nothing
+      -- the retired side family: every clear-tag word at palette index 1 is refused, and the same low bits with the tag set are corners
+      forM_ [0x10 .. 0x1f] $ \w → unpackTerrain pal held (SBS.pack [0, 1, 0, 1, 16, 0x00, 0x00, w]) `shouldBe` Nothing
+      let full = CornerSolid (either (error . show) id (mkMaterialId "slab")) (mask 15)
+      packTerrain pal held [(column 0 0, 0, 1, D.BodyExact full)] `shouldBe` Just (SBS.pack [0, 1, 0, 1, 16, 0x01, 0x00, 0x1f])
+      fmap length (unpackTerrain pal held (SBS.pack [0, 1, 0, 1, 16, 0x01, 0x00, 0x1f])) `shouldBe` Just 1
       unpackTerrain pal held (SBS.pack [0, 1, 0, 1, 16, 0x00, 0x00]) `shouldBe` Nothing
       -- a run that is empty, or ends beyond the region's 32 levels, is not a region's
       unpackTerrain pal held (SBS.pack [0, 1, 5, 5, 0]) `shouldBe` Nothing

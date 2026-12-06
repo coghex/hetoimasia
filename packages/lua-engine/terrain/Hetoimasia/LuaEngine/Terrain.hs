@@ -229,7 +229,7 @@ import Hetoimasia.Terrain.Runtime.Settlement
   , surfaceWith
   , takeSTM
   )
-import Hetoimasia.Terrain.Shape (CornerMask, ShapeId, ShapeKey, cornerMaskValue, keyCorner, keySide, mkCornerMask, mkShapeId, shapeIdValue)
+import Hetoimasia.Terrain.Shape (CornerMask, ShapeKey, cornerMaskValue, keyCorner, mkCornerMask)
 import Hetoimasia.Terrain.Source (CellSpec (..), LayerSpec (..), PatchSpec (..), SourceLimits (..), SourceSpec (..), defaultSourceLimits)
 import Hetoimasia.Terrain.Runtime.Store (StoreSpec (..), allowanceUnitBytes, minAllowanceBytes, mkStoreConfig)
 
@@ -1134,22 +1134,20 @@ pickPrecondition env identity = \case
 
 -- Conversions ----------------------------------------------------------------------------------------------------
 
--- | The native observation and target of a narrowing, from what the facade decoded: the expected cell keeps side @0@ and corner @15@
--- apart, and the target is a mask whose zero the service resolves to air. A material that cannot be a terrain material identifier
+-- | The native observation and target of a narrowing, from what the facade decoded: the expected cell is a corner solid, and the target
+-- is a mask whose zero the service resolves to air. A material that cannot be a terrain material identifier
 -- (the facade checks only its length) is refused for good, as the native constructor refuses it.
 narrowingOf ∷ TerrainExpected → Int64 → Either Text (Cell, CornerMask)
 narrowingOf (TerrainExpected material shape) target = do
   identifier ← either (const (Left "the observed material is not a terrain material identifier")) Right (mkMaterialId (Text.unpack material))
   expected ← case shape of
-    ShapeSide side → Solid identifier <$> shapeOf side
     ShapeCorner corners → CornerSolid identifier <$> maskOf corners
   corners ← maskOf target
   Right (expected, corners)
   where
-    shapeOf found = either (const (Left "the observed shape is not a shape identity")) Right (mkShapeId (fromIntegral found))
     maskOf found = either (const (Left "a corner mask is not 0 .. 15")) Right (mkCornerMask (fromIntegral found))
 
--- | The native cell of an observed or final value: air, a side solid or a corner solid, each kept as the family it names. Whether the
+-- | The native cell of an observed or final value: air or a corner solid. Whether the
 -- arena declares the material, and whether a corner mask of @0@ is a solid, are the service's to say.
 cellOfValue ∷ TerrainPatchValue → Either Text Cell
 cellOfValue = \case
@@ -1157,7 +1155,6 @@ cellOfValue = \case
   PatchSolid material shape → do
     identifier ← either (const (Left "a material is not a terrain material identifier")) Right (mkMaterialId (Text.unpack material))
     case shape of
-      ShapeSide side → Solid identifier <$> either (const (Left "a shape is not a shape identity")) Right (mkShapeId (fromIntegral side))
       ShapeCorner corners → CornerSolid identifier <$> either (const (Left "a corner mask is not 0 .. 15")) Right (mkCornerMask (fromIntegral corners))
 
 entriesOf ∷ TerrainReplacement → Either Text [ReceiptEntry]
@@ -1252,12 +1249,10 @@ sourceSpec definition =
     }
   where
     layer l = case tlShape l of
-      ShapeSide shape → LayerSpec (toInteger <$> tlMin l) (toInteger <$> tlMax l) (Text.unpack (tlMaterial l)) (fromIntegral shape)
       ShapeCorner corners → CornerLayerSpec (toInteger <$> tlMin l) (toInteger <$> tlMax l) (Text.unpack (tlMaterial l)) (fromIntegral corners)
     patch p = PatchSpec (toInteger (tpX p)) (toInteger (tpY p)) (toInteger (tpMin p)) (toInteger (tpMax p)) (value (tpValue p))
     value = \case
       PatchAir → SpecAir
-      PatchSolid material (ShapeSide shape) → SpecSolid (Text.unpack material) (fromIntegral shape)
       PatchSolid material (ShapeCorner corners) → SpecCorner (Text.unpack material) (fromIntegral corners)
 
 tileOf ∷ TerrainCell → Either Text TileCoord
@@ -1427,26 +1422,20 @@ revisionOf ceiling' (Revision w)
   | w <= min ceiling' (fromIntegral (maxBound ∷ Int64)) = Just (fromIntegral w)
   | otherwise = Nothing
 
--- | The fields of a cell. Air has neither discriminator. A side solid has @material@ and @shape@ (@0..15@) and no @corner_mask@; a corner
--- solid has @material@ and @corner_mask@ (its authored mask, @1..15@) and no @shape@, so every solid keeps three keys.
+-- | The fields of a cell. Air has no discriminator. A solid has @material@ and @corner_mask@ (its authored mask, @1..15@), so every solid keeps
+-- three keys; no reply carries a @shape@ field.
 cellFields ∷ Cell → [(Text, Value)]
 cellFields = \case
   Air → [("air", VBoolean True)]
-  Solid material shape → [("air", VBoolean False), ("material", VText (materialText material)), shapeField (Left shape)]
-  CornerSolid material corners → [("air", VBoolean False), ("material", VText (materialText material)), shapeField (Right corners)]
+  CornerSolid material corners → [("air", VBoolean False), ("material", VText (materialText material)), cornerField corners]
 
--- | The one discriminator field of a solid's shape: @shape@ for a side identity and @corner_mask@ for a corner mask.
-shapeField ∷ Either ShapeId CornerMask → (Text, Value)
-shapeField = \case
-  Left shape → ("shape", VInteger (fromIntegral (shapeIdValue shape)))
-  Right corners → ("corner_mask", VInteger (fromIntegral (cornerMaskValue corners)))
+-- | The discriminator field of a solid: @corner_mask@, its authored mask.
+cornerField ∷ CornerMask → (Text, Value)
+cornerField corners = ("corner_mask", VInteger (fromIntegral (cornerMaskValue corners)))
 
--- | The discriminator field of a tagged shape key. A key is a side identity or a nonzero corner mask, never neither.
+-- | The discriminator field of a shape key: its nonzero corner mask.
 keyField ∷ ShapeKey → [(Text, Value)]
-keyField key = case (keySide key, keyCorner key) of
-  (Just shape, _) → [shapeField (Left shape)]
-  (Nothing, Just corners) → [shapeField (Right corners)]
-  (Nothing, Nothing) → []
+keyField key = [cornerField (keyCorner key)]
 
 materialText ∷ MaterialId → Text
 materialText = Text.pack . materialIdString
@@ -1775,8 +1764,8 @@ submitToService env submission found settling = do
           , workRetirement = retirement env link
           }
 
--- | The widest discriminator a solid can carry: the larger of the side @shape@ and the corner @corner_mask@ encodings. Both are one integer at
--- the greatest value, and the corner key is the longer name, so every corner reply fits what admission judged for this one.
+-- | The widest discriminator a solid can carry: the @corner_mask@ field at the greatest integer, so every reply fits what admission judged
+-- for this one.
 widestShapeField ∷ (Text, Value)
 widestShapeField = ("corner_mask", VInteger maxBound)
 

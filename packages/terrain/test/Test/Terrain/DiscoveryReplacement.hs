@@ -53,13 +53,10 @@ mask = either (error . show) id . mkCornerMask
 corner ∷ String → Int → Cell
 corner material m = CornerSolid (cellMaterial material) (mask m)
 
-side ∷ String → Int → Cell
-side = cellOf
-
 -- | The identifier the source gives a material.
 cellMaterial ∷ String → MaterialId
-cellMaterial name = case cellOf name 0 of
-  Solid m _ → m
+cellMaterial name = case cellOf name 15 of
+  CornerSolid m _ → m
   _ → error "material"
 
 fresh ∷ Retained
@@ -78,7 +75,7 @@ rooms doors = worldOf (Scene "rooms" built (Window (0, 11) (0, 15) (0, 5)) Nothi
     built =
       SourceSpec
         ["stone", "slab"]
-        [LayerSpec Nothing Nothing "stone" 0]
+        [CornerLayerSpec Nothing Nothing "stone" 15]
         ([PatchSpec x y 2 3 SpecAir | x ← [1 .. 4] <> [6 .. 9], y ← [1 .. 13]] <> [PatchSpec 5 y 2 3 SpecAir | y ← doors])
 
 -- | Stone below level 4 with open sky above, a column of air at (4, 3), and at (3, 3): a ramp at level 0, air at level 1,
@@ -89,8 +86,8 @@ ramps = worldOf (Scene "ramps" built (Window (1, 7) (1, 6) (-1, 7)) (Just 4))
     built =
       SourceSpec
         ["stone", "slab"]
-        [LayerSpec Nothing (Just 4) "stone" 0]
-        [PatchSpec 4 3 0 4 SpecAir, PatchSpec 3 3 0 1 (SpecSolid "stone" 1), PatchSpec 3 3 1 2 SpecAir, PatchSpec 3 3 3 4 (SpecSolid "stone" 1)]
+        [CornerLayerSpec Nothing (Just 4) "stone" 15]
+        [PatchSpec 4 3 0 4 SpecAir, PatchSpec 3 3 0 1 (SpecCorner "stone" 12), PatchSpec 3 3 1 2 SpecAir, PatchSpec 3 3 3 4 (SpecCorner "stone" 12)]
 
 -- | The cell a scene's pairs are taken around: the pile and the doorways.
 focusOf ∷ World → Cell3
@@ -106,7 +103,7 @@ edgeBypass = worldOf (Scene "edge" built (Window (2, 9) (1, 7) (0, 5)) Nothing)
     built =
       SourceSpec
         ["stone", "slab"]
-        [LayerSpec Nothing Nothing "stone" 0]
+        [CornerLayerSpec Nothing Nothing "stone" 15]
         [PatchSpec x y 2 3 SpecAir | (x, y) ← [(4, 3), (5, 3), (6, 3), (5, 4), (6, 4)]]
 
 -- | Stone to the top of the world, with the top two levels open at the given columns, and a passage at
@@ -118,7 +115,7 @@ topShafts columns = worldOf (Scene "top" built (Window (1, 8) (2, 5) (-1, 4)) No
     built =
       SourceSpec
         ["stone", "slab"]
-        [LayerSpec Nothing Nothing "stone" 0]
+        [CornerLayerSpec Nothing Nothing "stone" 15]
         ( [PatchSpec x 3 (topEnd - 2) topEnd SpecAir | x ← columns]
             <> [PatchSpec x 3 (topEnd - 2) (topEnd - 1) SpecAir | x ← [minimum columns .. maximum columns], x `notElem` columns]
         )
@@ -295,12 +292,12 @@ classify r = case r of
   Left e → "refused " <> show e
 
 stoneFull, slabFull ∷ Cell
-stoneFull = side "stone" 0
-slabFull = side "slab" 0
+stoneFull = corner "stone" 15
+slabFull = corner "slab" 15
 
 -- | The final cells the requests of the matrix give a cell.
 finals ∷ [Cell]
-finals = [Air, stoneFull, slabFull, side "stone" 1, side "stone" 5, side "stone" 15, corner "stone" 7, corner "stone" 13, corner "stone" 1, corner "stone" 5, corner "stone" 14]
+finals = [Air, stoneFull, slabFull, corner "stone" 12, corner "stone" 6, corner "stone" 3, corner "stone" 7, corner "stone" 13, corner "stone" 1, corner "stone" 5, corner "stone" 14]
 
 orders ∷ [a] → [[a]]
 orders [a, b] = [[a, b], [b, a]]
@@ -388,7 +385,7 @@ certificateSpecs = describe "the local detour test" $ do
         built =
           SourceSpec
             ["stone", "slab"]
-            [LayerSpec Nothing Nothing "stone" 0]
+            [CornerLayerSpec Nothing Nothing "stone" 15]
             [PatchSpec x y 2 3 SpecAir | (x, y) ← [(4, 3), (5, 3), (6, 3), (4, 4), (5, 4), (6, 4)]]
     classify (stage joined fresh [entry joined (5, 3, 2) stoneFull]) `shouldBe` "staged"
   it "answers like the oracle for every final cell at every cell of each scene, in both orders for pairs" $ do
@@ -706,9 +703,9 @@ historySpecs = describe "a history of ordinary edits and replacements" $ do
   it "gives stacked ramps distinct voids until discovery joins them" $ do
     let w = field
         col = columnAt' 3 3
-    st ← history w [Place [((3, 3, 1), side "stone" 1), ((3, 3, 3), side "stone" 1)]]
+    st ← history w [Place [((3, 3, 1), corner "stone" 12), ((3, 3, 3), corner "stone" 12)]]
     let ret = stateRetained st
-        origins = [origin | (KeyRun c _, record) ← retainedRecords ret, c == col, Just (_, RunValue (BodyExact _) (Just origin)) ← [recordRun record]]
+        origins = [origin | (KeyRun c _, record) ← retainedRecords ret, c == col, Just (_, RunValue body (Just origin)) ← [recordRun record], body /= BodySource]
         revision = authContent (hAuthority (retainedHeader ret))
     -- each ramp's void is born by the edit, under its own cell
     origins `shouldBe` [BornNode revision (mustTile 3 3 1), BornNode revision (mustTile 3 3 3)]
@@ -755,7 +752,7 @@ historySpecs = describe "a history of ordinary edits and replacements" $ do
   it "keeps the origin of a void that survives an ordinary removal beside an air run that names another" $ do
     let w = field
         col = columnAt' 3 3
-    st ← history w [Place [((3, 3, 2), Air), ((3, 3, 3), side "stone" 1)], Remove (3, 3, 3)]
+    st ← history w [Place [((3, 3, 2), Air), ((3, 3, 3), corner "stone" 12)], Remove (3, 3, 3)]
     let ret = stateRetained st
         revision = Revision 1
     [(lo, recordRun record) | (KeyRun c lo, record) ← retainedRecords ret, c == col]
@@ -852,14 +849,14 @@ identitySpecs = describe "the header and the records of a replacement" $ do
   it "records no replacement until one is staged and names a void a replacement opens by its birth" $ do
     let w = field
         ret0 = fresh
-        ret1 = place w ret0 [entry w (3, 3, 4) (side "stone" 1)]
+        ret1 = place w ret0 [entry w (3, 3, 4) (corner "stone" 12)]
     hReplaced (retainedHeader ret0) `shouldBe` False
     hReplaced (retainedHeader ret1) `shouldBe` True
     authContent (hAuthority (retainedHeader ret1)) `shouldBe` authContentNext (retainedHeader ret0)
     retainedExactRuns ret1 `shouldSatisfy` (not . null)
   it "refuses a state that holds what a replacement makes under a header that records none" $ do
     let w = field
-        ret = place w fresh [entry w (3, 3, 4) (side "stone" 1)]
+        ret = place w fresh [entry w (3, 3, 4) (corner "stone" 12)]
     retainedFromRecords ((retainedHeader ret) {hReplaced = False}) (retainedRecords ret) `shouldSatisfy` (\r → case r of Left (MalformedRecord _) → True; _ → False)
   where
     authContentNext h = let Revision n = authContent (hAuthority h) in Revision (n + 1)
@@ -869,7 +866,7 @@ identitySpecs = describe "the header and the records of a replacement" $ do
 
 -- | Every cell of the catalog of one material.
 catalog ∷ [Cell]
-catalog = Air : [side "stone" n | n ← [0 .. 15]] <> [corner "stone" m | m ← [1 .. 15]]
+catalog = Air : [corner "stone" m | m ← [1 .. 15]]
 
 cellHasVoid ∷ Cell → Bool
 cellHasVoid = not . null . cellComponents . openingsOf
@@ -974,13 +971,13 @@ integritySpecs = describe "obligations and the facts a replacement reads" $ do
     let w = field
         one = rigEnv (newRig limitedFrontier (worldScene w))
         base = removeAt w fresh (1, 1, 3)
-        request = [entryFrom w base (3, 3, 5) (side "stone" 1)]
+        request = [entryFrom w base (3, 3, 5) (corner "stone" 12)]
     pendingObligations (retainedHeader base) `shouldBe` 1
     stageReplacement one (retainedHeader base) (retainedProvider base) (allowanceOf limitedFrontier) request
       `shouldBe` Left (CapacityBlocked CapacityObligations 2 1)
     -- one of two entries changes only a material, so one obligation is needed
-    let placed = place w fresh [entry w (3, 3, 5) (side "stone" 1)]
-        both = [entryFrom w placed (3, 3, 5) (side "slab" 1), entryFrom w placed (4, 3, 5) (side "stone" 1)]
+    let placed = place w fresh [entry w (3, 3, 5) (corner "stone" 12)]
+        both = [entryFrom w placed (3, 3, 5) (corner "slab" 12), entryFrom w placed (4, 3, 5) (corner "stone" 12)]
         roomy = rigEnv (newRig limitedFrontier (worldScene w))
     stageReplacement roomy (retainedHeader placed) (retainedProvider placed) (allowanceOf limitedFrontier) both
       `shouldBe` Left (CapacityBlocked CapacityObligations 2 1)
@@ -1042,7 +1039,7 @@ integritySpecs = describe "obligations and the facts a replacement reads" $ do
         -- the ramp lies over source stone, so removing it opens a void that joins both neighbours' voids
         runs =
           [ (KeyRun col 1, RecRunWith 2 (RunValue BodyAir (Just (RunNode (columnAt' 5 5) 1000))))
-          , (KeyRun col 2, RecRunWith 3 (RunValue (BodyExact (side "stone" 1)) (Just (RunNode (columnAt' 6 6) 1000))))
+          , (KeyRun col 2, RecRunWith 3 (RunValue (BodyExact (corner "stone" 12)) (Just (RunNode (columnAt' 6 6) 1000))))
           , (KeyRun col 3, RecRunWith 4 (RunValue BodyAir (Just (RunNode (columnAt' 7 7) 1000))))
           ]
         records = runs <> concatMap chain chainCols

@@ -116,7 +116,6 @@ test-suite terrain-tests
         Test.Terrain.DiscoveryClosure
         Test.Terrain.DiscoveryReplacement
         Test.Terrain.DiscoveryRegion
-        Test.Terrain.Fixtures
         Test.Terrain.Geometry
         Test.Terrain.Growth
         Test.Terrain.Model

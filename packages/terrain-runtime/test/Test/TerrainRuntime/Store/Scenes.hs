@@ -67,7 +67,7 @@ twoOpenings =
   Scene "two openings" $
     SourceSpec
       ["stone", "slab"]
-      [LayerSpec Nothing (Just 8) "stone" 0]
+      [CornerLayerSpec Nothing (Just 8) "stone" 15]
       ([PatchSpec x 0 5 6 SpecAir | x ← [2 .. 8]] <> [PatchSpec 5 y 5 6 SpecAir | y ← [1 .. 3]])
 
 openingA, openingB ∷ [(Integer, Integer, Integer)]
@@ -77,7 +77,7 @@ openingB = [(9, 0, z) | z ← [5 .. 7]]
 -- | Solid ground to a sky at level 8 with no cave: a stack of cells removed in one
 -- column makes a shaft that joins runs.
 sealedStack ∷ Scene
-sealedStack = Scene "sealed stack" (SourceSpec ["stone", "slab"] [LayerSpec Nothing (Just 8) "stone" 0] [])
+sealedStack = Scene "sealed stack" (SourceSpec ["stone", "slab"] [CornerLayerSpec Nothing (Just 8) "stone" 15] [])
 
 -- | The cave of 'twoOpenings' with both families authored into its walls and floor: a corner block, a
 -- side ramp and a corner slope in the west wall, a corner slope and an authored corner zero (air) in the
@@ -87,11 +87,11 @@ mixedFamilies =
   Scene "mixed families" $
     SourceSpec
       ["stone", "slab"]
-      [LayerSpec Nothing (Just 8) "stone" 0]
+      [CornerLayerSpec Nothing (Just 8) "stone" 15]
       ( [PatchSpec x 0 5 6 SpecAir | x ← [2 .. 8]]
           <> [PatchSpec 5 y 5 6 SpecAir | y ← [1 .. 3]]
           <> [ PatchSpec 1 0 5 6 (SpecCorner "stone" 15)
-             , PatchSpec 1 0 6 7 (SpecSolid "slab" 3)
+             , PatchSpec 1 0 6 7 (SpecCorner "slab" 3)
              , PatchSpec 1 0 7 8 (SpecCorner "slab" 9)
              , PatchSpec 9 0 6 7 (SpecCorner "slab" 6)
              , PatchSpec 9 0 7 8 (SpecCorner "slab" 0)
@@ -254,12 +254,12 @@ compareKnowledge run tiles = foldM one () tiles
 
 -- | Stone below level 4 and open sky above it: a flat yard where a pile can stand anywhere.
 yard ∷ Scene
-yard = Scene "yard" (SourceSpec ["stone", "slab"] [LayerSpec Nothing (Just 4) "stone" 0] [])
+yard = Scene "yard" (SourceSpec ["stone", "slab"] [CornerLayerSpec Nothing (Just 4) "stone" 15] [])
 
 -- | Two rooms of one level at level 2, x 1 to 4 and x 6 to 9, over y 1 to 13, joined through the wall at x 5 by the doorways given by
 -- their y. Everything else is stone, up to the top of the world.
 rooms ∷ [Integer] → Scene
-rooms doors = Scene "rooms" (SourceSpec ["stone", "slab"] [LayerSpec Nothing Nothing "stone" 0] ([PatchSpec x y 2 3 SpecAir | x ← [1 .. 4] <> [6 .. 9], y ← [1 .. 13]] <> [PatchSpec 5 y 2 3 SpecAir | y ← doors]))
+rooms doors = Scene "rooms" (SourceSpec ["stone", "slab"] [CornerLayerSpec Nothing Nothing "stone" 15] ([PatchSpec x y 2 3 SpecAir | x ← [1 .. 4] <> [6 .. 9], y ← [1 .. 13]] <> [PatchSpec 5 y 2 3 SpecAir | y ← doors]))
 
 -- | What a request to replace observed cells came to, on the reference and on the store alike.
 data Placement

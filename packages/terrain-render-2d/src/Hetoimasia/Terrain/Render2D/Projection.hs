@@ -6,10 +6,10 @@
 -- * /World/: tile coordinates, X east, Y south, Z up ('TileCoord'). Exact.
 -- * /View frame/: the world turned by the facing's quarter turns about the
 --   centre of the anchor tile (the same compass turn as
---   'Hetoimasia.Terrain.Shape.rotateShape'), so a view looks along a fixed
+--   'Hetoimasia.Terrain.Shape.rotateKey'), so a view looks along a fixed
 --   direction whatever the facing. A cell keeps its authored world tile and
---   shape identity; only its offset from the anchor and the shape it presents
---   ('viewShape') turn.
+--   shape key; only its offset from the anchor and the key it presents
+--   ('Hetoimasia.Terrain.Shape.facingTurns') turn.
 -- * /Relative frame/: view-frame coordinates measured from the centre of the
 --   anchor tile horizontally and from the camera's vertical reference
 --   elevation ('anchorRef') vertically. Every difference is taken in 'Integer'

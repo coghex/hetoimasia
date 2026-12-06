@@ -62,7 +62,7 @@ worldOf scene =
 -- finite and inside the window.
 sealedWorld ∷ String → Window → [PatchSpec] → World
 sealedWorld name window patches =
-  worldOf (Scene name (SourceSpec ["stone", "slab"] [LayerSpec Nothing Nothing "stone" 0] patches) window Nothing)
+  worldOf (Scene name (SourceSpec ["stone", "slab"] [CornerLayerSpec Nothing Nothing "stone" 15] patches) window Nothing)
 
 -- | Two rooms at level 2 joined by two one-cell passages far enough apart that neither is seen from
 -- the other: x 1 to 3 and x 5 to 7 over y 1 to 9, with passages at x 4, y 2 and y 8.
@@ -81,7 +81,7 @@ tunnel = sealedWorld "tunnel" (Window (0, 9) (0, 5) (0, 5)) (caveRow 2 2 1 7)
 stacked ∷ World
 stacked =
   sealedWorld "stacked" (Window (0, 8) (0, 5) (-1, 8)) $
-    [PatchSpec 3 2 1 6 (SpecSolid "stone" 1), PatchSpec 4 2 1 6 SpecAir, PatchSpec 6 2 1 6 (SpecSolid "stone" 1)]
+    [PatchSpec 3 2 1 6 (SpecCorner "stone" 12), PatchSpec 4 2 1 6 SpecAir, PatchSpec 6 2 1 6 (SpecCorner "stone" 12)]
 
 -- | Rock below level 4 and sky above, with a shaft at (2, 2) down to a tunnel at level 1.
 shaftWorld ∷ World
@@ -99,7 +99,7 @@ buriedRooms =
 openStack ∷ World
 openStack =
   worldOf . groundScene "open stack" 4 (0, 8) (0, 5) 5 $
-    [PatchSpec 3 2 0 3 (SpecSolid "stone" 1), PatchSpec 4 2 0 4 SpecAir]
+    [PatchSpec 3 2 0 3 (SpecCorner "stone" 12), PatchSpec 4 2 0 4 SpecAir]
 
 -- | Rock to the top of the world, with a shaft of four cells open at the top.
 skyShaft ∷ World
@@ -115,13 +115,13 @@ mask ∷ Int → CornerMask
 mask = either (error . show) id . mkCornerMask
 
 stone ∷ MaterialId
-stone = case cellOf "stone" 0 of
-  Solid material _ → material
+stone = case cellOf "stone" 15 of
+  CornerSolid material _ → material
   _ → error "stone"
 
 rock, ramp ∷ Cell
-rock = cellOf "stone" 0
-ramp = cellOf "stone" 1
+rock = cellOf "stone" 15
+ramp = cellOf "stone" 12
 
 -- ---------------------------------------------------------------------------
 -- The oracle
@@ -359,7 +359,6 @@ operate w (ret, truth) op = case op of
     -- a refused edit leaves the model as it was; an applied one has the oracle's own result
     follow c final next = (next, if next == ret then truth else change w [(c, final)] truth, False)
     narrowed cell m = case cell of
-      Solid material _ → corner material m
       CornerSolid material _ → corner material m
       Air → Air
     corner material m = if m == 0 then Air else CornerSolid material (mask m)
@@ -474,7 +473,7 @@ shaftCost ∷ Integer → (Int, Int, Int, Int, VoidKnowledge)
 shaftCost depth = unsafePerformIO $ do
   reads' ← newIORef 0
   private ← newIORef 0
-  let w = worldOf (Scene "deep" (SourceSpec ["stone", "slab"] [LayerSpec Nothing (Just 4) "stone" 0] [PatchSpec 2 2 (negate depth) 4 SpecAir]) (Window (0, 5) (0, 5) (-2, 6)) (Just 4))
+  let w = worldOf (Scene "deep" (SourceSpec ["stone", "slab"] [CornerLayerSpec Nothing (Just 4) "stone" 15] [PatchSpec 2 2 (negate depth) 4 SpecAir]) (Window (0, 5) (0, 5) (-2, 6)) (Just 4))
       provider = countingProvider reads' (retainedProvider fresh)
       env = worldEnv w
       header = retainedHeader fresh
@@ -1198,7 +1197,7 @@ spec = describe "DiscoveryClosure" $ do
 
   describe "a component under a run whose levels are voids of their own" $
     it "reports the class of every level, as a point query does" $ do
-      let w = sealedWorld "ramps" (Window (0, 5) (0, 5) (0, 12)) [PatchSpec 2 2 1 11 (SpecSolid "stone" 1), PatchSpec 3 2 1 11 SpecAir]
+      let w = sealedWorld "ramps" (Window (0, 5) (0, 5) (0, 12)) [PatchSpec 2 2 1 11 (SpecCorner "stone" 12), PatchSpec 3 2 1 11 SpecAir]
           records = [(KeyRun (mustColumn 2 2) 1, RecMaskRun 11 (mask 7))]
           ret = either (error . show) id (retainedFromRecords (forgedHeader False records) {hReplaced = True} records)
           key = componentAt w (3, 2, 5)
@@ -1219,7 +1218,7 @@ spec = describe "DiscoveryClosure" $ do
       ]
       $ \(kind, nameIn) →
         it ("refuses to delete " <> kind <> " name while a void outside the rebuild is held under it") $ do
-          let w = worldOf (Scene "apart" (SourceSpec ["stone", "slab"] [LayerSpec Nothing Nothing "stone" 0] (caveRow 2 2 1 7 <> [PatchSpec 3 5 2 3 SpecAir])) (Window (0, 9) (0, 7) (0, 5)) Nothing)
+          let w = worldOf (Scene "apart" (SourceSpec ["stone", "slab"] [CornerLayerSpec Nothing Nothing "stone" 15] (caveRow 2 2 1 7 <> [PatchSpec 3 5 2 3 SpecAir])) (Window (0, 9) (0, 7) (0, 5)) Nothing)
               name = nameIn w
               written y = (KeyRun (mustColumn 3 y) 2, RecRunWith 3 (RunValue BodyAir (Just name)))
               records = [(KeyLink name, RecRoot (Root 1 True)), written 2, written 5]
@@ -1284,13 +1283,13 @@ spec = describe "DiscoveryClosure" $ do
       -- thirty-two levels above the tunnel in n layers of two materials by turns
       let layered n material =
             let thickness = 32 `div` n
-                band i = LayerSpec (Just (100 + thickness * i)) (Just (100 + thickness * (i + 1))) (material i) 0
+                band i = CornerLayerSpec (Just (100 + thickness * i)) (Just (100 + thickness * (i + 1))) (material i) 15
              in worldOf $
                   Scene
                     "layers"
                     ( SourceSpec
                         ["stone", "slab"]
-                        (LayerSpec Nothing (Just 100) "stone" 0 : map band [0 .. n - 1] <> [LayerSpec (Just 132) Nothing "stone" 0])
+                        (CornerLayerSpec Nothing (Just 100) "stone" 15 : map band [0 .. n - 1] <> [CornerLayerSpec (Just 132) Nothing "stone" 15])
                         (caveRow 2 2 1 7)
                     )
                     (Window (0, 12) (0, 8) (0, 5))
@@ -1311,13 +1310,13 @@ spec = describe "DiscoveryClosure" $ do
       -- a mask run of 2048 levels over n layers of one stone
       let tall n =
             let thickness = 2048 `div` n
-                band i = LayerSpec (Just (100 + thickness * i)) (Just (100 + thickness * (i + 1))) "stone" 0
+                band i = CornerLayerSpec (Just (100 + thickness * i)) (Just (100 + thickness * (i + 1))) "stone" 15
              in worldOf $
                   Scene
                     "equal layers"
                     ( SourceSpec
                         ["stone", "slab"]
-                        (LayerSpec Nothing (Just 100) "stone" 0 : map band [0 .. n - 1] <> [LayerSpec (Just 2148) Nothing "stone" 0])
+                        (CornerLayerSpec Nothing (Just 100) "stone" 15 : map band [0 .. n - 1] <> [CornerLayerSpec (Just 2148) Nothing "stone" 15])
                         (caveRow 2 2 1 7)
                     )
                     (Window (0, 12) (0, 8) (0, 5))
@@ -1350,11 +1349,11 @@ spec = describe "DiscoveryClosure" $ do
         layered ∷ [String] → World
         layered materials =
           let top = 100 + fromIntegral (length materials)
-              bands = [LayerSpec (Just z) (Just (z + 1)) material 0 | (z, material) ← zip [100 ..] materials]
+              bands = [CornerLayerSpec (Just z) (Just (z + 1)) material 15 | (z, material) ← zip [100 ..] materials]
            in worldOf $
                 Scene
                   "layers beside the cut"
-                  (SourceSpec ["stone", "slab"] (LayerSpec Nothing (Just 100) "stone" 0 : bands <> [LayerSpec (Just top) Nothing "stone" 0]) (caveRow 2 2 1 7))
+                  (SourceSpec ["stone", "slab"] (CornerLayerSpec Nothing (Just 100) "stone" 15 : bands <> [CornerLayerSpec (Just top) Nothing "stone" 15]) (caveRow 2 2 1 7))
                   (Window (0, 12) (0, 8) (0, 5))
                   Nothing
 
@@ -1445,7 +1444,7 @@ spec = describe "DiscoveryClosure" $ do
             worldOf $
               Scene
                 "ramp family"
-                (SourceSpec ["stone", "slab"] [LayerSpec Nothing (Just 0) "stone" 0, LayerSpec (Just 0) (Just 300) "slab" 1] [])
+                (SourceSpec ["stone", "slab"] [CornerLayerSpec Nothing (Just 0) "stone" 15, CornerLayerSpec (Just 0) (Just 300) "slab" 12] [])
                 (Window (-1, 5) (-1, 5) (95, 105))
                 Nothing
           few =
@@ -1643,7 +1642,7 @@ spec = describe "DiscoveryClosure" $ do
         other → expectationFailure (show other)
 
     it "drop a replaced name where a mask is ineffective, and close as if the run started above it" $ do
-      let w = worldOf (Scene "pocket under a mask" (SourceSpec ["stone", "slab"] [LayerSpec Nothing Nothing "stone" 0] (caveRow 2 2 1 7 <> [PatchSpec 3 5 2 3 SpecAir])) (Window (0, 9) (0, 7) (0, 5)) Nothing)
+      let w = worldOf (Scene "pocket under a mask" (SourceSpec ["stone", "slab"] [CornerLayerSpec Nothing Nothing "stone" 15] (caveRow 2 2 1 7 <> [PatchSpec 3 5 2 3 SpecAir])) (Window (0, 9) (0, 7) (0, 5)) Nothing)
           named = RebuiltNode (Revision 1) (tileOf (3, 5, 3)) True
           forged low =
             let records = [(KeyLink named, RecRoot (Root 1 True)), (KeyRun (mustColumn 3 5) low, RecRunWith 4 (RunValue (BodyMask (mask 7)) (Just named)))]
@@ -1657,7 +1656,7 @@ spec = describe "DiscoveryClosure" $ do
       forM_ (innerOf w) $ \c → observe w overAir c `shouldBe` observe w above c
 
     it "refuse a replaced class that still names a void the rebuild does not reach, in any form" $ do
-      let w = worldOf (Scene "apart" (SourceSpec ["stone", "slab"] [LayerSpec Nothing Nothing "stone" 0] (caveRow 2 2 1 7 <> [PatchSpec 3 5 2 3 SpecAir])) (Window (0, 9) (0, 7) (0, 5)) Nothing)
+      let w = worldOf (Scene "apart" (SourceSpec ["stone", "slab"] [CornerLayerSpec Nothing Nothing "stone" 15] (caveRow 2 2 1 7 <> [PatchSpec 3 5 2 3 SpecAir])) (Window (0, 9) (0, 7) (0, 5)) Nothing)
           named = RebuiltNode (Revision 1) (tileOf (1, 2, 2)) True
           ownName = RunNode (mustColumn 3 2) 3
           forged records = either (error . show) id (retainedFromRecords (forgedHeader True records) records)
@@ -1758,7 +1757,7 @@ spec = describe "DiscoveryClosure" $ do
   describe "a rebuilt boundary page" $ do
     it "lists the layer of tiles that touches each face, under a column of closed ramps" $ do
       -- a buried cell under five levels of closed ramps, reached from a shaft dug beside it
-      let w = worldOf (groundScene "tall" 8 (0, 9) (0, 5) 9 (PatchSpec 6 2 1 2 SpecAir : PatchSpec 6 2 2 7 (SpecSolid "stone" 1) : caveRow 2 1 1 3))
+      let w = worldOf (groundScene "tall" 8 (0, 9) (0, 5) 9 (PatchSpec 6 2 1 2 SpecAir : PatchSpec 6 2 2 7 (SpecCorner "stone" 12) : caveRow 2 1 1 3))
           steps = Replace [((2, 2, 1), rock)] : [Dig (5, 2, z) | z ← [7, 6, 5, 4, 3, 2, 1]]
           (ret, truth) = run w steps
           key = componentAt w (6, 2, 1)

@@ -43,7 +43,7 @@ deepSoil ∷ SourceSpec
 deepSoil =
   SourceSpec
     { specMaterials = ["soil", "stone"]
-    , specLayers = [softLayer Nothing (Just (-3)) "stone" 0, layer (-3) 40 "soil" 0]
+    , specLayers = [softLayer Nothing (Just (-3)) "stone" 15, layer (-3) 40 "soil" 15]
     , specPatches = []
     }
 
@@ -237,66 +237,66 @@ spec = describe "Residency over the real data layer" $ do
     let reserved = [jobActive j | j ← modelJobs m]
     length (admissionJobs (admission' report)) `shouldBe` 1
     w1 ← drain w0 {wModel = m}
-    -- 256 metadata + 48 column + 3 x 32 segments + 3 x 2 payload = 406 actually
+    -- 256 metadata + 48 column + 3 x 32 segments + 3 x 3 payload = 409 actually
     -- stored: the three cells do not merge into one segment. The reservation is the
     -- payload bound, 68 bytes for each of the three intervals.
     let stats = residentStats (wResident w1)
     (statColumns stats, statSegments stats, statKnownCells stats) `shouldBe` (1, 3, 3)
-    map regionBytes (modelRegions (wModel w1)) `shouldBe` [256 + 48 + 3 * 32 + 3 * 2]
+    map regionBytes (modelRegions (wModel w1)) `shouldBe` [256 + 48 + 3 * 32 + 3 * 3]
     -- The reservation covered it (and was larger, by the payload bound).
     reserved `shouldBe` [256 + 48 + 3 * 32 + 3 * 68]
   it "reserves the growth of a compressed segment and reconciles it with the real rebuilt segment" $ do
     -- A column of 32 levels: a region stores at most 256 + 48 + 32 x 35 = 1,424 bytes
     -- and a job beyond it reserves 1,648, so one region per query needs 3,072 bytes.
-    -- Eight pinned one-cell regions (8 x 338) and the uniform segment (338) leave
-    -- exactly 132 of 3,174: room for two removals' growth (66 each).
-    w00 ← initialWith (limitsWith $ \s → s {specResidentBytes = 3174, specStagingBytes = 4400, specQueuedCommands = 16, specQueryRegions = 1, specExtentZ = 32})
+    -- Eight pinned one-cell regions (8 x 339) and the uniform segment (339) leave
+    -- exactly 132 of 3,183: room for two removals' growth (66 each).
+    w00 ← initialWith (limitsWith $ \s → s {specResidentBytes = 3183, specStagingBytes = 4400, specQueuedCommands = 16, specQueryRegions = 1, specExtentZ = 32})
     w0 ← foldM (\w i → submit w (SubmitQuery (RequestId (fromInteger i)) a1 rev0 [demand (reg (10 + i) 0 0) (cell 0 0 0)]) >>= drain) w00 [11 .. 18]
-    -- Region (0,0,-2) is levels -64..-33: all stone, one uniform segment of 2 bytes.
+    -- Region (0,0,-2) is levels -64..-33: all stone, one uniform segment of 3 bytes.
     w1 ← submit w0 (SubmitQuery (RequestId 1) a1 rev0 [demand (reg 0 0 (-2)) (box 0 1 0 1 0 32)]) >>= drain >>= \w → settle w 1
-    map regionBytes [r | r ← modelRegions (wModel w1), regionCoord r == reg 0 0 (-2)] `shouldBe` [338]
+    map regionBytes [r | r ← modelRegions (wModel w1), regionCoord r == reg 0 0 (-2)] `shouldBe` [339]
     map segmentLength (residentSegments (wResident w1) (mustColumn 0 0)) `shouldBe` [32]
     let tile = mustTile 0 0 (-50)
         (region, cover) = regionOf 0 0 (-50)
     (w2, accepted) ← submitAdmission w1 (SubmitRemoval (RequestId 2) a1 rev0 tile)
     -- The cell is resident: no job, and the growth is reserved from the free 66.
     admissionJobs accepted `shouldBe` []
-    ledgersOf (wModel w2) `shouldBe` Ledgers (3042, 66) (0, 72) (2016, 576)
+    ledgersOf (wModel w2) `shouldBe` Ledgers (3051, 66) (0, 72) (2016, 576)
     -- A second removal takes the other 66; a third finds the bank full: busy,
     -- since nothing may be evicted (every other region is pinned).
     (w2b, _) ← submitAdmission w2 (SubmitRemoval (RequestId 3) a1 rev0 (mustTile 0 0 (-51)))
-    ledgersOf (wModel w2b) `shouldBe` Ledgers (3042, 132) (0, 144) (2240, 1152)
+    ledgersOf (wModel w2b) `shouldBe` Ledgers (3051, 132) (0, 144) (2240, 1152)
     refusal ← stepRefused (wModel w2b) (SubmitRemoval (RequestId 5) a1 rev0 (mustTile 0 0 (-52)))
     case refusal of
       Busy (NoEligibleEviction 66 0 _) → pure ()
       other → expectationFailure ("expected a busy refusal for the growth, got " <> show other)
     -- Abandoning the second returns its reservations.
     w2c ← settle w2b 3
-    -- The real removal splits the uniform segment into three runs: 2 -> 12 bytes.
+    -- The real removal splits the uniform segment into three runs: 3 -> 12 bytes.
     outcome ← either (fail . show) pure (removeCell changeLimits source tile (wChanges w2c))
     let changes' = removeResult outcome
     (w3, _) ← realMaterialize w2c {wChanges = changes'} region cover
     let regrown = realBytes w3 - realBytes w2c
-    regrown `shouldBe` 10
+    regrown `shouldBe` 9
     (m4, committed) ← stepOk (wModel w3) (RemovalCommitted (RequestId 2) (Revision 1) (fromIntegral (changesBytes changes')) (fromIntegral regrown))
     reportDecision committed `shouldBe` Committed (Revision 1) (72 - fromIntegral (changesBytes changes')) [] [] []
     -- Occupied now includes the growth; the unused 56 of the reservation returned.
-    ledgersOf m4 `shouldBe` Ledgers (3052, 0) (64, 0) (1792, 0)
+    ledgersOf m4 `shouldBe` Ledgers (3060, 0) (64, 0) (1792, 0)
     assertCharged w3 {wModel = m4}
-    -- The segment now occupies 348 bytes: another removal's 66 still fits (122 free).
+    -- The segment now occupies 348 bytes: another removal's 66 still fits (123 free).
     (w4, again) ← submitAdmission w3 {wModel = m4, wChanges = changes'} (SubmitRemoval (RequestId 4) a1 (Revision 1) (mustTile 0 0 (-51)))
     admissionJobs again `shouldBe` []
-    ledgersOf (wModel w4) `shouldBe` Ledgers (3052, 66) (64, 72) (2016, 576)
+    ledgersOf (wModel w4) `shouldBe` Ledgers (3060, 66) (64, 72) (2016, 576)
   it "keeps a region's accumulated charge within the configured stored maximum as separate jobs fill it" $ do
     -- One 32-level column per region, one region per query, the least bank the
     -- configuration allows (a region stores at most 256 + 48 + 32 x 35 = 1,424 bytes and
     -- a job beyond it reserves 1,648: 3,072). Sixteen separate queries load levels 0, 2,
     -- ..., 30 of the column, each completed with the real net growth and withdrawn: the
-    -- column entry is charged once, so the region holds the 848 bytes the real detail
-    -- needs (256 + 48 + 16 x 34), not a column entry for every job.
+    -- column entry is charged once, so the region holds the 864 bytes the real detail
+    -- needs (256 + 48 + 16 x 35), not a column entry for every job.
     w0 ← initialWith (limitsWith $ \s → s {specResidentBytes = 3072, specStagingBytes = 4096, specQueryRegions = 1, specExtentZ = 32})
     evens ← foldM (\w z → submit w (SubmitQuery (RequestId (fromInteger z + 1)) a1 rev0 [demand (reg 0 0 0) (cell 0 0 z)]) >>= drain >>= \x → settle x (z + 1)) w0 [0, 2 .. 30]
-    map regionBytes (modelRegions (wModel evens)) `shouldBe` [848]
+    map regionBytes (modelRegions (wModel evens)) `shouldBe` [864]
     assertCharged evens
     -- The levels in between are one job of sixteen separate intervals, which the bank still holds.
     let odds = foldr1 coverageUnion [cell 0 0 z | z ← [1, 3 .. 31]]
@@ -318,7 +318,7 @@ spec = describe "Residency over the real data layer" $ do
           w1 ← submit w0 {wChanges = changes} (SubmitQuery (RequestId 1) a1 rev0 [demand (reg 0 0 0) (box 0 1 0 1 0 31)]) >>= drain >>= \w → settle w 1
           map segmentLength (residentSegments (wResident w1) column) `shouldBe` [31]
           (m2, _) ← stepOk (wModel w1) (SubmitQuery (RequestId 2) a1 rev0 [demand (reg 1 0 0) (cell 0 0 0)])
-          ledgersOf m2 `shouldBe` Ledgers (398, 404) (0, 0) (224, 1200)
+          ledgersOf m2 `shouldBe` Ledgers (402, 404) (0, 0) (224, 1200)
           pure w1 {wModel = m2}
         extend w = stepOk (wModel w) (SubmitQuery (RequestId 3) a1 rev0 [demand (reg 0 0 0) (cell 0 0 31)])
     -- One byte short: refused, and the resident segment is untouched.
@@ -329,7 +329,7 @@ spec = describe "Residency over the real data layer" $ do
     -- At the boundary: admitted with the 1,200 charged, and the real rebuild is the 32-cell dense segment.
     exact ← scenario 2848
     (m3, accepted) ← extend exact
-    ledgersOf m3 `shouldBe` Ledgers (398, 552) (0, 0) (448, 2400)
+    ledgersOf m3 `shouldBe` Ledgers (402, 552) (0, 0) (448, 2400)
     w4 ← drain exact {wModel = m3}
     map segmentLength (residentSegments (wResident w4) column) `shouldBe` [32]
     assertCharged w4
@@ -337,18 +337,18 @@ spec = describe "Residency over the real data layer" $ do
   it "keeps a surviving region charged for the shared column index after each individual release" $ do
     -- Two vertical regions of one column share one real column index entry; each
     -- is charged for its own column, so evicting either leaves the other charged.
-    w0 ← initialWith (limitsWith $ \s → s {specResidentBytes = 974})
+    w0 ← initialWith (limitsWith $ \s → s {specResidentBytes = 976})
     w1 ← submit w0 (SubmitQuery (RequestId 1) a1 rev0 [demand (reg 0 0 0) (cell 0 0 0)]) >>= drain >>= \w → settle w 1
     w2 ← submit w1 (SubmitQuery (RequestId 2) a1 rev0 [demand (reg 0 0 1) (cell 0 0 0)]) >>= drain >>= \w → settle w 2
     statColumns (residentStats (wResident w2)) `shouldBe` 1
-    map regionBytes (modelRegions (wModel w2)) `shouldBe` [338, 338]
+    map regionBytes (modelRegions (wModel w2)) `shouldBe` [339, 339]
     assertCharged w2
     -- Another region needs room: the older region is released first, and the check
-    -- inside the release sees the survivor still charged its own 338 bytes.
+    -- inside the release sees the survivor still charged its own 339 bytes.
     w3 ← submit w2 (SubmitQuery (RequestId 3) a1 rev0 [demand (reg 40 0 0) (cell 0 0 0)]) >>= drain
     sort [regionCoord r | r ← modelRegions (wModel w3)] `shouldBe` sort [reg 0 0 1, reg 40 0 0]
     assertCharged w3
-    map regionBytes [r | r ← modelRegions (wModel w3), regionCoord r == reg 0 0 1] `shouldBe` [338]
+    map regionBytes [r | r ← modelRegions (wModel w3), regionCoord r == reg 0 0 1] `shouldBe` [339]
   where
     submitAdmission w event = do
       (m, report) ← stepOk (wModel w) event
