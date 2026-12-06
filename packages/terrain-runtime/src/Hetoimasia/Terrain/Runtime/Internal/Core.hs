@@ -810,22 +810,21 @@ settledEdit req =
 
 -- | The record of a request that has just settled with its staged answer, as the service keeps it until it is taken. A read
 -- keeps nothing of its command or demand: of the model's reads only the count of regions demanded, of a regional snapshot only
--- its hold.
+-- its hold. It runs in the settlement's transaction, so the count is read from the command in constant time, never from the
+-- demand: a cell, a surface and a cell's knowledge demand one region each.
 settledRead ∷ Req → Req
 settledRead req =
   req
     { reqPhase = Done
     , reqDemand = []
     , reqCmd = case reqCmd req of
-        CCell {} → counted
-        CColumn {} → counted
-        CSurface {} → counted
-        CKnowledge {} → counted
+        CCell {} → CSettledRead 1
+        CColumn _ range → CSettledRead (columnRegionCount range)
+        CSurface {} → CSettledRead 1
+        CKnowledge {} → CSettledRead 1
         CRegions _ hid → CRegions [] hid
         other → other
     }
-  where
-    counted = CSettledRead (demandedRegions req)
 
 -- | How many regions a request demands of the model: those of its demand, or, of a settled read, the count it kept.
 demandedRegions ∷ Req → Int

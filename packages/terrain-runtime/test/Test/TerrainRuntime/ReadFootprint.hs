@@ -28,7 +28,7 @@ spec = describe "A settled read's record, untaken" $
         rows =
           [ ("cell", \svc ep lease → cellWith svc ep lease (tile 3 3 0), 160, 1)
           , ("column of one region", \svc ep lease → columnWith svc ep lease (column 3 3) (range 0 8), 160, 1)
-          , ("column of four regions", \svc ep lease → columnWith svc ep lease (column 3 3) (range (-64) 64), 256, 4)
+          , ("column of four regions", \svc ep lease → columnWith svc ep lease (column 3 3) (range (-40) 40), 256, 4)
           , ("surface", \svc ep lease → surfaceWith svc ep lease (column 3 3), 160, 1)
           , ("knowledge", \svc ep lease → knowledgeWith svc ep lease (tile 3 3 0), 160, 1)
           , ("regional snapshot of " <> show cap <> " regions", \svc ep lease → regionsWith svc ep lease (regions cap), 160, 0)
@@ -51,7 +51,7 @@ spec = describe "A settled read's record, untaken" $
         (endpoint, box) ← arrivalEndpoint
         request ← okOf (submit svc endpoint lease)
         -- settled and not taken: the settlement, the record and what the service says it holds, read in one transaction
-        (settlement, found, held, disagreed) ← waitDrain $ do
+        (settlement, found, held, disagreed) ← waitFor $ do
           settlement ← readTMVar box
           (,,,) settlement <$> inspectRequestSTM svc request <*> inspectCensusSTM svc <*> usageSTM svc
         case settlement of
@@ -81,7 +81,7 @@ spec = describe "A settled read's record, untaken" $
             atStart ← bankHeld svc
             (discarding, discarded) ← arrivalEndpoint
             untaken ← okOf (submit svc discarding lease)
-            _ ← waitDrain (readTMVar discarded)
+            _ ← waitFor (readTMVar discarded)
             atomically (borrowHeldSTM svc untaken) >>= (`shouldBe` True)
             retire svc untaken
             atomically (borrowHeldSTM svc untaken) >>= (`shouldBe` False)

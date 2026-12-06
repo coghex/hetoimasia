@@ -8,6 +8,7 @@ module Hetoimasia.Terrain.Runtime.Internal.Content
   ( -- * Demands
     tileDemand
   , columnDemands
+  , columnRegionCount
   , realPieces
 
     -- * Jobs
@@ -55,6 +56,14 @@ regionLevelsInteger = 32
 tileDemand ∷ TileCoord → RegionDemand
 tileDemand tile = let (region, local) = decomposeTile tile in RegionDemand region (coverageTile local)
 
+-- | The lowest and highest vertical region a finite half-open range of one column spans.
+columnRegionSpan ∷ ZRange → (Integer, Integer)
+columnRegionSpan range = (zRangeLo range `div` regionLevelsInteger, (zRangeHi range - 1) `div` regionLevelsInteger)
+
+-- | How many regions 'columnDemands' demands of a range, from its ends alone.
+columnRegionCount ∷ ZRange → Int
+columnRegionCount range = let (first, final) = columnRegionSpan range in fromInteger (final - first + 1)
+
 -- | The regions a finite half-open range of one column spans, each with the
 -- column's levels inside it. A range is at most the caller's level limit, so
 -- the list is short.
@@ -63,8 +72,7 @@ columnDemands column range = traverse piece [first .. final]
   where
     lo = zRangeLo range
     hi = zRangeHi range
-    first = lo `div` regionLevelsInteger
-    final = (hi - 1) `div` regionLevelsInteger
+    (first, final) = columnRegionSpan range
     x = toInteger (axisValue (columnX column))
     y = toInteger (axisValue (columnY column))
     piece rz = do
