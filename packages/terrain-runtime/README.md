@@ -740,7 +740,7 @@ count against the entities that hold it (retiring arenas included).
 cabal test --project-file cabal.project.cpu hetoimasia-terrain-runtime:terrain-runtime-tests --test-show-details=direct
 ```
 
-The examples whose subject is the frozen recipe (the compile account's own examples in `Test.TerrainRuntime.Backed.Compile`, and the service's refusal of an invalid definition in `Test.TerrainRuntime.Basic`) are disabled with `Test.Support.FrozenRecipe.frozenRecipe`: Hspec reports them pending, their bodies do not run, and they count as no coverage. An example that asserts a compile outcome beside another outcome stays enabled.
+The examples whose subject is the frozen recipe (the compile account's own examples in `Test.TerrainRuntime.Backed.Compile`) are disabled with `Test.Support.FrozenRecipe.frozenRecipe`: Hspec reports them pending, their bodies do not run, and they count as no coverage. An example that asserts a compile outcome beside another outcome stays enabled.
 
 The store's long families run at bounded representatives, the pure ones in parallel, and a large fixture is built by the
 first example that reads it; the rule, the time budget and the optional full-depth probe
