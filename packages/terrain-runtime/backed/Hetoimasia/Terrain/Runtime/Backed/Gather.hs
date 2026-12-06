@@ -45,6 +45,7 @@ module Hetoimasia.Terrain.Runtime.Backed.Gather
   , startGatherFloored
   , startGatherChanges
   , observingWrites
+  , WriteHeld (..)
   , gatherOnPin
   , gatherWindow
   , stepGather
@@ -190,14 +191,18 @@ data Gather = Gather
   , gFloored ∷ !Bool
   -- ^ Whether each range also keeps the run at or below its lower end when that run ends before it: the nearest run
   -- below the range, which a surface read steps down to. 'startGatherFloored'.
-  , gObserve ∷ !(IO ())
+  , gObserve ∷ !(WriteHeld → IO ())
   -- ^ For a suite: run while a load's step holds both the runs it decoded and the overlay it writes them to.
   -- 'observingWrites'; nothing otherwise.
   }
 
+-- | What a load's gather holds beside its overlay as a step is about to write: the window of pages it reads through,
+-- and what the step has in flight, its decoded runs among it, opaque for a suite to walk on the heap.
+data WriteHeld = ∀ step. WriteHeld !Window step
+
 -- | A gather that runs the action each time a load's step is about to write its decoded runs into the overlay, both
 -- then live, for a suite to read the heap there. It changes nothing the gather does.
-observingWrites ∷ IO () → Gather → Gather
+observingWrites ∷ (WriteHeld → IO ()) → Gather → Gather
 observingWrites action g = g {gObserve = action}
 
 -- | The packed overlay a load's gather writes as it reads. Its arrays are allocated once, at its first step, for the
@@ -291,7 +296,7 @@ startGatherWhere ∷ Bool → Int → Int → Store → [(Column, Int64, Int64)]
 startGatherWhere floored pin cap store columns = case acquireReader store of
   Left refusal → Left (NoPin refusal)
   Right (token, pinned) → case (readerWindow pinned token, readerVersion pinned token) of
-    (Right window, Right version) → Right (pinned, Gather token window columns Nothing pin maxRangeRecords 0 0 [] Nothing cap 0 columns Nothing version False Map.empty floored (pure ()))
+    (Right window, Right version) → Right (pinned, Gather token window columns Nothing pin maxRangeRecords 0 0 [] Nothing cap 0 columns Nothing version False Map.empty floored (\_ → pure ()))
     _ → Left PinRefused
 
 -- | A gather on a pin its caller already holds and keeps (a regional build's one committed version):
@@ -300,7 +305,7 @@ startGatherWhere floored pin cap store columns = case acquireReader store of
 -- takes the window back with 'gatherWindow' for its next read on the same pin. Its window may pin the
 -- pages it is given (the reader's whole credit, 'gatherPinLimit', in production): what it keeps is charged to its caller's reservation, as a load's is.
 gatherOnPin ∷ Int → ReaderToken → Word64 → Window → Map PageNo Condition → Int → [(Column, Int64, Int64)] → Gather
-gatherOnPin pin token version window refused cap columns = Gather token window columns Nothing pin maxRangeRecords 0 0 [] Nothing cap 0 columns Nothing version False refused False (pure ())
+gatherOnPin pin token version window refused cap columns = Gather token window columns Nothing pin maxRangeRecords 0 0 [] Nothing cap 0 columns Nothing version False refused False (\_ → pure ())
 
 -- | The window the gather reads through, for the next read on the same pin.
 gatherWindow ∷ Gather → Window
@@ -411,7 +416,7 @@ stepGather io closing store g = case gFetch g of
                                 opened sink >>= \case
                                   Left why → pure (g, GFailed (unpackable why))
                                   Right builder →
-                                    gObserve g >> sinkRuns builder column (reverse (stGroup done)) >>= \case
+                                    gObserve g (WriteHeld (gWindow g) done) >> sinkRuns builder column (reverse (stGroup done)) >>= \case
                                       Right () → pure (advanced g' {gSink = Just (Open builder)})
                                       Left why → pure (g, GFailed (unpackable why))
                 ReadNeeds page

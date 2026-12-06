@@ -10,7 +10,7 @@ module Test.TerrainRuntime.OverlayMemory (spec) where
 
 import Control.Concurrent.STM (atomically, check, readTMVar)
 import Control.Exception (evaluate)
-import Control.Monad (foldM, forM, forM_)
+import Control.Monad (foldM, forM, forM_, unless)
 import Control.Monad.ST (stToIO)
 import qualified Data.ByteString.Short as SBS
 import Data.IORef (modifyIORef', newIORef, readIORef, writeIORef)
@@ -27,7 +27,7 @@ import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord, composeTile, 
 import qualified Hetoimasia.Terrain.Discovery as D
 import Hetoimasia.Terrain.Palette (Palette, emptyPalette, internMaterial)
 import qualified Hetoimasia.Terrain.Query as Q
-import Hetoimasia.Terrain.Resident (emptyResident, materializeColumns)
+import Hetoimasia.Terrain.Resident (emptyResident, materializeColumns, residentSegments)
 import Hetoimasia.Terrain.Runtime
   ( Answer (..)
   , CellAnswer (cellValue)
@@ -41,9 +41,10 @@ import Hetoimasia.Terrain.Runtime
   )
 import Hetoimasia.Terrain.Runtime.Settlement (TakeOutcome (..), arrivalEndpoint, columnWith, takeSTM)
 import qualified Hetoimasia.Terrain.Runtime.Store.Internal.Admission as A
-import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..))
+import Hetoimasia.Terrain.Residency (ArenaId (..), Cost (..), Revision (..), coverageBox, scratchBytes)
 import Hetoimasia.Terrain.Runtime.Backed.Backend (Closing (..))
 import Hetoimasia.Terrain.Runtime.Backed.Gather
+import Hetoimasia.Terrain.Runtime.Backed.LoadJob (realPieces, runJobWatching)
 import Hetoimasia.Terrain.Runtime.Backed.RegionCopy
 import Hetoimasia.Terrain.Runtime.Backed.Surface (changesOfGathered, columnRunsGathered, surfaceHighest)
 import Hetoimasia.Terrain.Runtime.Backed.Txn (Io (..))
@@ -58,6 +59,7 @@ import Test.TerrainRuntime.ExactRegional (commitRecords)
 import qualified Test.TerrainRuntime.Fixtures as F
 import Test.TerrainRuntime.Heap (Retained (..), retainedBy)
 import Test.TerrainRuntime.Isolation (assertSequential)
+import Test.TerrainRuntime.Output (printLine)
 import qualified Test.TerrainRuntime.Storage.Harness as H
 import Test.TerrainRuntime.Store.Harness (H (..), newH, smallSpec)
 import qualified Test.TerrainRuntime.Store.Scenes as Scenes
@@ -322,7 +324,7 @@ spec = describe "what a reader's overlay holds" $ do
       cells ← forM [0 .. 7] $ \z → cellValue <$> F.readCell svc lease (F.tile 3 3 z)
       [Q.runCell run | z ← [0 .. 7 ∷ Integer], run ← runs, z >= zRangeLo (Q.runRange run), z < zRangeHi (Q.runRange run)] `shouldBe` cells
 
-  it "holds a load of 16 x 16 x 1, as its gather writes it, within the 18,432 bytes of runs its scratch reserves" $
+  it "holds each phase of a load of 16 x 16 x 1 within its own reservation: the gather's overlay, and the job scratch as it delivers" $
     H.withEnv $ \env → do
       let ident = Scenes.identFor Scenes.yard
           columns = [column x y | x ← [0 .. 15], y ← [0 .. 15]]
@@ -331,65 +333,96 @@ spec = describe "what a reader's overlay holds" $ do
           ranges = [(c, 0, 1) | c ← columns] ∷ [(Column, Int64, Int64)]
           -- what a load's scratch reserves for its runs: a run for the one level and an entry, for each column
           reserved = 256 * (replacementRunBytes + changeColumnBytes)
-      reserved `shouldBe` 18432
+          -- the job's whole scratch, those runs among it: its frame and four bytes a decoded cell beside them
+          region = RegionCoord 0 0 0
+          cover = either (error . show) id (coverageBox 0 16 0 16 0 1)
+          scratch = fromIntegral (scratchBytes 1 cover) ∷ Int
+          arrays = 256 * 32 + 256 * 24
+      (reserved, scratch) `shouldBe` (18432, 19712)
+      fmap (map fst) (realPieces region cover) `shouldBe` Right columns
       backing ← H.openBacking env ident (hCfg (newH smallSpec ident))
       let io = Io (H.envSvc env) backing ExplicitWork
       (_, store) ← foldM (commitRecords env backing) (newH smallSpec ident, hStore (newH smallSpec ident)) (chunked (zipWith record [0 ∷ Int ..] columns))
-      let load = do
+      let load observe = do
             (pinned, g0) ← either (fail . show) pure (startGatherChanges store ranges)
             let loop g = do
                   (g', p) ← stepGather io OwnerRunning pinned g
                   case p of
                     GMore → loop g'
                     GBlocked wait → atomically wait >> loop g'
-                    GChanges changes _ → pure changes
+                    GChanges changes _ → do
+                      -- ended as the owner ends it, before anything is delivered
+                      _ ← evaluate (endGather pinned g')
+                      pure changes
                     _ → fail "the load's gather did not end with its overlay"
-            loop g0
-      overlay ← load
+            loop (observingWrites observe g0)
+      overlay ← load (\_ → pure ())
       (changeIntervalCount overlay, changeColumnCount overlay) `shouldBe` (256, 256)
       -- the arrays the gather allocates at its first step and holds while it reads, at the capacities it gives them
       writing ← retained 8 (\_ → stToIO (newChangesBuilder (siPalette ident) 256 0 256))
-      -- LIVE BYTES WHILE EACH PHASE'S INPUT AND OUTPUT COEXIST, against the reservations held then: the reader's credit and
-      -- the job's scratch (its frame, four bytes a decoded cell and the runs)
-      let credits = fromIntegral readerPinnedCacheBytes + fromIntegral (256 + 4 * 256 + reserved) ∷ Double
+      -- the bytes reachable from some values and not from what was live before the load
+      let skipped = ["[]", "True", "False", "Nothing", "Tip", "BodyAir"]
+          walked ∷ a → IO Int
+          -- forced here: an unforced count keeps everything its walk visited alive into the next reading
+          walked value = performMajorGC >> retainedBy skipped [] value >>= evaluate . retBytes
+          inputs = (store, ranges, ident)
+      unheld ← walked (inputs, (), ())
       unstarted ← live
-      let grownSince = subtract (fromIntegral unstarted) . fromIntegral <$> (live ∷ IO Word64)
-      -- the gather, read in every step with its decoded runs and its overlay both live
-      writes ← newIORef (0 ∷ Int, 0 ∷ Double)
-      let observed = grownSince >>= \now → modifyIORef' writes (\(n, worst) → (n + 1, max worst now))
-      (pinned, g0) ← either (fail . show) pure (startGatherChanges store ranges)
-      state ← newIORef (observingWrites observed g0, Nothing)
-      let stepping = do
-            g ← fst <$> readIORef state
-            (g', p) ← stepGather io OwnerRunning pinned g
-            writeIORef state (g', case p of GChanges changes _ → Just changes; _ → Nothing)
-            case p of
-              GMore → stepping
-              GBlocked wait → atomically wait >> stepping
-              GChanges _ _ → pure ()
-              _ → fail "the load's gather did not end with its overlay"
-      stepping
-      (written, gathering) ← readIORef writes
+      let grownSince = subtract (fromIntegral unstarted) . fromIntegral <$> (live ∷ IO Word64) ∷ IO Int
+      -- THE GATHER, read in every step with its decoded runs and its overlay both live. Of each reading, the window's
+      -- pages and the step in flight are the reader's credit: walked at that same sample, and only what they hold is
+      -- taken off. What is left is held to the overlay's reservation, the sample with the most left over kept
+      writes ← newIORef (0 ∷ Int, (0, 0, 0) ∷ (Int, Int, Int))
+      let left (gross, paged, stepped) = gross - paged - stepped
+          observed (WriteHeld window step) = do
+            gross ← grownSince >>= evaluate
+            windowed ← walked (inputs, window, ())
+            both ← walked (inputs, window, step)
+            !paged ← pure (windowed - unheld)
+            !stepped ← pure (both - windowed)
+            (n, worst) ← readIORef writes
+            let sample = (gross, paged, stepped)
+            !kept ← evaluate (if n == 0 || left sample > left worst then sample else worst)
+            !counted ← evaluate (n + 1)
+            writeIORef writes (counted, kept)
+      changes ← load observed
+      (written, (gross, paged, stepped)) ← readIORef writes
       written `shouldSatisfy` (>= 256)
-      -- the overlay's arrays are in the reading
-      gathering `shouldSatisfy` (>= 256 * 32 + 256 * 24)
-      gathering `shouldSatisfy` (<= credits)
-      -- delivery: the load job's own fold of its pieces into resident detail, read half way through them
-      changes ← readIORef state >>= maybe (fail "no overlay was gathered") pure . snd
-      halfway ← newIORef (0 ∷ Double)
-      let pieces !n (c : rest)
-            | n == (128 ∷ Int) = unsafePerformIO (grownSince >>= \now → writeIORef halfway now >> pure (piece c : pieces (n + 1) rest))
-            | otherwise = piece c : pieces (n + 1) rest
-          pieces _ [] = []
-          piece c = (c, either (error . show) id (mkZRange 0 1))
-      delivered ← either (fail . show) (evaluate . snd) (materializeColumns 32 source changes (siPalette ident) emptyResident (pieces 0 columns))
-      delivering ← readIORef halfway
-      _ ← evaluate delivered
-      _ ← readIORef state
-      delivering `shouldSatisfy` (>= 256 * 32 + 256 * 24)
-      delivering `shouldSatisfy` (<= credits)
+      -- DELIVERY: the owner's own job over that overlay, read as it takes the piece after its 128th column, the overlay
+      -- and the resident detail made so far both live. Nothing of the reader's credit is taken off: the gather has ended
+      halfway ← newIORef Nothing
+      let watching !n (piece : rest)
+            | n == (128 ∷ Int) = unsafePerformIO (grownSince >>= \now → writeIORef halfway (Just now) >> pure (piece : watching (n + 1) rest))
+            | otherwise = piece : watching (n + 1) rest
+          watching _ [] = []
+      (_, delivered, cost) ← either fail pure =<< evaluate (runJobWatching (watching 0) source changes (siPalette ident) emptyResident region cover)
+      delivering ← readIORef halfway >>= maybe (fail "the job never took its 129th piece") pure
+      costColumns cost `shouldBe` 256
+      -- the resident output live there, made again from the job's own first 128 pieces and walked, then checked to be
+      -- what the job delivered for those columns and nothing more
+      pieces ← either fail pure (realPieces region cover)
+      partial ← either (fail . show) pure (materializeColumns 32 source changes (siPalette ident) emptyResident (take 128 pieces))
+      let given = (source, ident, changes)
+      resident ← (-) <$> walked (given, partial) <*> walked (given, ())
+      [residentSegments (snd partial) c | c ← columns] `shouldBe` [if n < 128 then residentSegments delivered c else [] | (n, c) ← zip [0 ∷ Int ..] columns]
+      overlayHeld ← retBytes <$> retainedBy ["Palette"] [] changes
+      -- a walk reads the runs array at the length its 128 air and 128 mask runs shortened it to, not at its capacity
+      overlayHeld `shouldSatisfy` (>= 256 * 32 + 128 * 16 + 128 * 24)
+      -- each phase against its own reservation, every figure it is made of told, and both told when either fails
+      let phase name total deductions bound =
+            let rest = total - sum (map snd deductions)
+                told = name <> ": gross live growth " <> show total <> " B" <> concat [", less " <> what <> " " <> show n <> " B" | (what, n) ← deductions] <> ", leaves " <> show rest <> " B, to be at least " <> show arrays <> " and at most " <> show bound <> " B"
+             in (told, rest >= arrays && rest <= bound)
+          phases =
+            [ phase "gather, the overlay" gross [("the page window", paged), ("the step in flight", stepped)] reserved
+            , phase "delivery, the job scratch" delivering [("the resident output", resident)] scratch
+            ]
+      mapM_ (printLine . fst) phases
+      unless (all snd phases) $ expectationFailure (unlines (map fst phases))
+      -- the overlay and the partial resident detail were both in the delivery's reading
+      (delivering, overlayHeld, resident) `shouldSatisfy` (\(total, held, made) → made > 0 && total >= held + made)
       writing `shouldSatisfy` (<= fromIntegral reserved)
-      gatheredOverlay ← retained 4 (const load)
+      gatheredOverlay ← retained 4 (const (load (\_ → pure ())))
       gatheredOverlay `shouldSatisfy` (<= fromIntegral reserved)
 
   it "answers every cell of a full region of exact, masked and air cells from its packed runs, within the cost of its runs and columns" $ do
