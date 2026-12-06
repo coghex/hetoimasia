@@ -569,7 +569,7 @@ Owner, 2026-12-06, approving P-8 as revised. **A chunk, everywhere in this
 design, is the engine's box of 16 × 16 columns and 32 levels** (`T:1439-1440`,
 where the contract calls it a region). It is not a full-height column as in
 Synarchy: a column of the world is a stack of chunks, each loaded, dropped and
-generated on its own. The owner fixed the word: chunk, never slab. He does not
+generated on its own. The owner fixed the word: chunk, never slab. The owner does not
 want a whole column generated at once.
 
 - **The unit of knowledge is a pocket:** touching covered air within one chunk,
@@ -647,7 +647,7 @@ ordinary play needs more, more is reserved then, by the owner: WGS-13
 measures the bytes per revealed chunk and brings the figure.
 
 A reveal that outruns the memory budget is not designed in this arc. The
-owner expects it only from a world built with huge underground spaces. His
+owner expects it only from a world built with huge underground spaces. The owner's
 direction for when it happens: wrap around, dropping first the chunks the
 chain itself generated, farthest from the surface under the camera first,
 and keeping what was revealed. Until then D-17 applies to the chunks the chain
