@@ -51,7 +51,7 @@ import Hetoimasia.Terrain.Runtime.Store.Internal.WorkRecords (encodeWorkKey, Pri
 import System.IO.Unsafe (unsafePerformIO)
 import System.Mem (performMajorGC)
 import Test.Hspec
-import Test.TerrainRuntime.Heap (Retained (..), retainedBy)
+import Test.TerrainRuntime.Heap (Retained (..), retainedEach, walkOf)
 import Test.TerrainRuntime.Isolation (assertSequential)
 import Test.TerrainRuntime.Store.Depth (lazily)
 import Test.TerrainRuntime.Store.Harness
@@ -80,22 +80,24 @@ retainedPer n inputs sizeOf build force = do
   pure (fromIntegral (heapAfter - heapBefore) / fromIntegral n)
 {-# NOINLINE retainedPer #-}
 
--- | The bytes one element of a structure retains, counted closure by closure ('retainedBy'): what is reachable from the structure of
+-- | The bytes one element of a structure retains, counted closure by closure ('retainedEach'): what is reachable from the structure of
 -- @n@ elements beyond what is reachable from the same structure of none (its fixed part), divided by @n@. Each closure is counted
 -- once, so a value two places share is one copy and a second copy shows; a page buffer a structure keeps is counted whole; nothing
 -- else in the process is counted. @force@ reads only what the structure is to be measured as evaluated.
 walkedPer ∷ Int → ([Int] → a) → (a → Int) → IO Double
 walkedPer n build force = do
-  filled ← walked (build [1 .. n])
-  fixed ← walked (build [])
-  pure (fromIntegral (filled - fixed) / fromIntegral n)
+  filled ← forced (build [1 .. n])
+  fixed ← forced (build [])
+  -- one sample of the two: its collection removes the indirections the evaluation left, which are not part of what is retained
+  walked ← retainedEach [walkOf [] [] filled, walkOf [] [] fixed]
+  case map retBytes walked of
+    [full, none] → pure (fromIntegral (full - none) / fromIntegral n)
+    _ → fail "a walk of two structures did not answer for two"
   where
-    walked made = do
+    forced made = do
       structure ← evaluate made
       _ ← evaluate (force structure)
-      -- the collection removes the indirections the evaluation left, which are not part of what is retained
-      performMajorGC
-      retBytes <$> retainedBy [] [] structure
+      pure structure
 {-# NOINLINE walkedPer #-}
 
 -- | How many entries a range read passed, and the live heap at its 900th and its 2,900th.

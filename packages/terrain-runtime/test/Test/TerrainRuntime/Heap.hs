@@ -5,8 +5,12 @@
 module Test.TerrainRuntime.Heap
   ( Retained (..)
   , retainedBy
+  , Root
+  , walkOf
+  , retainedEach
   ) where
 
+import Control.Exception (evaluate)
 import Control.Monad (foldM)
 import Data.IntMap.Strict (IntMap)
 import qualified Data.IntMap.Strict as IntMap
@@ -30,6 +34,13 @@ data Retained = Retained
   }
   deriving stock (Eq, Show)
 
+-- | A value to walk, with the constructors its walk skips and counts.
+data Root = Root [String] [String] !Box
+
+-- | A root of a sample, skipping and counting as 'retainedBy' does. Nothing of the value is forced.
+walkOf ∷ [String] → [String] → a → Root
+walkOf skip count value = Root skip count (asBox value)
+
 -- | Perform a major collection, then walk everything reachable from a value, counting each closure once.
 -- A forwarding indirection (what an updated thunk leaves; the collection removes most, not the one of an
 -- evaluated top-level value) is neither counted nor stopped at: its target is. A thunk still under
@@ -39,9 +50,22 @@ data Retained = Retained
 -- shares with the value and does not measure, such as a discovery environment); the constructors named
 -- in @count@ are counted.
 retainedBy ∷ [String] → [String] → a → IO Retained
-retainedBy skip count value = do
+retainedBy skip count value = performMajorGC >> walk (walkOf skip count value)
+
+-- | One sample of several values that are all ready to be read: one major collection, then each walked as
+-- 'retainedBy' walks it. A walk forces nothing and each counts on its own, so a closure two roots share is
+-- counted in both. Every root's value is held before the collection. A value that is ready only after the
+-- caller evaluates something more, or the service moves on, belongs to a later sample.
+retainedEach ∷ [Root] → IO [Retained]
+retainedEach roots = do
+  ready ← mapM evaluate roots
   performMajorGC
-  (_, _, r) ← go (IntMap.empty, [], Retained 0 0 0 Map.empty) (asBox value)
+  mapM walk ready
+
+-- | The walk of one root, after its sample's collection.
+walk ∷ Root → IO Retained
+walk (Root skip count start) = do
+  (_, _, r) ← go (IntMap.empty, [], Retained 0 0 0 Map.empty) start
   pure r
   where
     -- the closures seen by stable name, the thunks under evaluation seen by address, and the figures

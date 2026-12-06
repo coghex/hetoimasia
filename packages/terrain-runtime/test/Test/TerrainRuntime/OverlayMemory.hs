@@ -58,7 +58,7 @@ import System.Mem (performMajorGC)
 import Test.Hspec
 import Test.TerrainRuntime.ExactRegional (commitRecords)
 import qualified Test.TerrainRuntime.Fixtures as F
-import Test.TerrainRuntime.Heap (Retained (..), retainedBy)
+import Test.TerrainRuntime.Heap (Retained (..), retainedBy, retainedEach, walkOf)
 import Test.TerrainRuntime.Isolation (assertSequential)
 import qualified Test.TerrainRuntime.Storage.Harness as H
 import Test.TerrainRuntime.Store.Harness (H (..), newH, smallSpec)
@@ -187,11 +187,14 @@ spec = describe "what a reader's overlay holds" $ do
   it "takes at most its fixed cost for each run and column and one fixed overhead, whatever its shape" $ do
     -- each value walked on the heap, exact to the byte on every platform: its record and its two arrays with their
     -- headers, the shared palette skipped
-    found ← forM shapes $ \(Shape name airs others columns runs) → do
+    made ← forM shapes $ \(Shape name airs others columns runs) → do
       let cost = airs * changeIntervalBytes + others * replacementRunBytes + columns * changeColumnBytes
       one ← packed (runs 0)
       (name, changeIntervalCount one, changeColumnCount one, changesBytes one) `shouldBe` (name, airs + others, columns, cost)
-      held ← retBytes <$> retainedBy ["Palette"] [] one
+      pure (name, airs, others, cost, one)
+    walked ← retainedEach [walkOf ["Palette"] [] one | (_, _, _, _, one) ← made]
+    found ← forM (zip made walked) $ \((name, airs, others, cost, _), retained') → do
+      let held = retBytes retained'
       putStrLn (name <> ": " <> show held <> " B held, at most " <> show (cost + packedOverlayBytes))
       pure (name, held, airs * changeIntervalBytes + others * replacementRunBytes, cost + packedOverlayBytes)
     -- every shape that is over its bound, or reads less than its runs alone, named at once
@@ -303,12 +306,11 @@ spec = describe "what a reader's overlay holds" $ do
         other → fail ("the column read settled as " <> show other)
       -- a gather's own constructors, which the walk does find in a gather
       let gatherNames = ["PackedRuns", "Chunk", "NoChunk"]
-      control ← gathered [(column 3 3, 0, air 0)] >>= retainedBy [] gatherNames
-      retConstructors control `shouldSatisfy` (not . Map.null)
+      control ← gathered [(column 3 3, 0, air 0)]
       -- BOTH WALKS BEFORE ANYTHING LOOKS INTO THE ANSWER. The whole record, its host's endpoint included, and the answer as
       -- the box holds it reach no gather
-      ofWhole ← retainedBy [] gatherNames record
-      ofAnswer ← retainedBy [] gatherNames answer
+      [ofControl, ofWhole, ofAnswer] ← retainedEach [walkOf [] gatherNames control, walkOf [] gatherNames record, walkOf [] gatherNames answer]
+      retConstructors ofControl `shouldSatisfy` (not . Map.null)
       let runs = columnAnswerRuns answer
       putStrLn ("untaken column read: record whole " <> show (retBytes ofWhole) <> " B; answer " <> show (retBytes ofAnswer) <> " B in " <> show (length runs) <> " runs")
       (retConstructors ofWhole, retConstructors ofAnswer) `shouldBe` (Map.empty, Map.empty)
