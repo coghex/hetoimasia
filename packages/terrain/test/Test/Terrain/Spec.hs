@@ -17,6 +17,7 @@ import qualified Test.Terrain.Growth as Growth
 import qualified Test.Terrain.Narrowing as Narrowing
 import qualified Test.Terrain.Opacity as Opacity
 import qualified Test.Terrain.Opening as Opening
+import qualified Test.Terrain.Packed as Packed
 import qualified Test.Terrain.Query as Query
 import qualified Test.Terrain.Reference as Reference
 import qualified Test.Terrain.Replacement as Replacement
@@ -43,6 +44,7 @@ spec = describe "Terrain" $ do
   Query.spec
   Narrowing.spec
   Replacement.spec
+  Packed.spec
   Connectivity.spec
   ConnectivityBounds.spec
   Discovery.spec

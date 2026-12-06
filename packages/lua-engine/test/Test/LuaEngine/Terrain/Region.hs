@@ -22,11 +22,12 @@ import qualified Data.Text as Text
 import Data.Word (Word64)
 import Hetoimasia.LuaEngine.Profile (Count (Count), CountLimit (CopiedValueElements, LuaIntegerMaximum, SceneSprites), Profile, ProfileSpec (specCounts), fixedM1Profile, profileSpec, validateProfile)
 import Hetoimasia.LuaEngine.Terrain (TerrainHooks (hookAdmitted), noTerrainHooks, terrainCodesFor)
-import Hetoimasia.Terrain.Cell (Cell (..), cellOccupant, cornerCell, materialIdString)
+import Hetoimasia.Terrain.Cell (Cell (..), cellOccupant, cornerCell, materialIdString, mkMaterialId)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord, composeTile, mkLocalCoord, tileCoord)
 import qualified Hetoimasia.Terrain.Discovery as D
-import Hetoimasia.Terrain.Residency (LimitsSpec (..), Revision (..), mkLimits)
+import Hetoimasia.Terrain.Residency (ArenaId (..), LimitsSpec (..), Revision (..), mkLimits)
 import Hetoimasia.Terrain.Runtime
+import Hetoimasia.Terrain.Runtime.Receipt
 import Hetoimasia.Terrain.Runtime.Testing (NativeOp (OpReadAt))
 import Hetoimasia.Terrain.Shape (cornerMaskValue, mkCornerMask, shapeIdValue)
 import Hetoimasia.Terrain.Source (CellSpec (..), LayerSpec (..), PatchSpec (..), SourceSpec (..))
@@ -245,6 +246,7 @@ spec = describe "Lua regional read" $ do
   copySpec
   narrowSpec
   cornerSpec
+  overlaidSpec
   unavailableSpec
   limitsSpec
   refusalSpec
@@ -419,6 +421,46 @@ cornerPrelude =
   , "end"
   , "local function stext(v) return tostring(v.occupied) .. ' ' .. tostring(v.z) .. ' ' .. tostring(v.material) .. ' ' .. tostring(v.shape) .. ' ' .. tostring(v.corner_mask) .. ' ' .. nkeys(v) end"
   ]
+
+-- | An exact cell, a masked cell and an air cell the edits retained, each at coordinates that differ along every axis, so
+-- that the copy's runs reach Lua's dense array in its own order: x fastest, then y, then z.
+overlaidSpec ∷ Spec
+overlaidSpec =
+  it "copies exact, masked and air cells the edits retained to their places in the dense array, x fastest" $
+    withRig $ \rig → do
+      let svc = rgService rig
+          place ∷ Integer → Integer → Integer → TileCoord
+          place x y z = either (error . show) id (tileCoord x y z)
+          index ∷ Int → Int → Int → Text
+          index x y z = "tkey(v.terrain.cells[" <> Text.pack (show (1 + x + 16 * y + 256 * z)) <> "])"
+          slab = either (error . show) id (mkMaterialId "slab")
+          mask n = either (error . show) id (mkCornerMask n)
+          operation = maybe (error "not an operation identity") id (mkOperationId 1)
+          request =
+            either (error . show) id $
+              mkReceiptRequest (ArenaId 0) (Revision 0) [ReceiptEntry (place 3 5 20) Air (cornerCell slab (mask 9))]
+          steps =
+            stepsScript
+              "nil"
+              (reportPrelude <> cornerPrelude)
+              [ quietStep "edited"
+              , Step
+                  "region"
+                  "return api.terrain.region(A, {x = 0, y = 0, z = 0})"
+                  ("return report(v) .. ' ' .. " <> index 3 5 20 <> " .. ' ' .. " <> index 6 2 7 <> " .. ' ' .. " <> index 9 4 7 <> " .. ' ' .. " <> index 5 3 20)
+              ]
+      withHostedArena rig cornerSource steps $ \world creator → do
+        let go = stepUntil world
+        native ← atWait rig go "edited" $ do
+          _ ← settledNative svc (replaceAt svc creator operation request)
+          observed ← cellValue <$> settledNative svc (cellAt svc creator (place 6 2 7))
+          _ ← settledNative svc (narrowAt svc creator (place 6 2 7) observed (mask 14) Nothing)
+          _ ← settledNative svc (removeAt svc creator (place 9 4 7) Nothing)
+          -- discovery drains what the edits opened: both sides read one knowledge revision
+          quiescent svc
+          digestOfRegion svc creator (RegionCoord 0 0 0)
+        printed ← go (elem "done" <$> outLinesSTM world) >> outLines world
+        printed `shouldContain` [readLine "region" native <> " slab:c9 stone:c14 air air"]
 
 -- | A failed page makes unavailable each part that needed it, independently of the other, in the copy as in the native snapshot.
 unavailableSpec ∷ Spec

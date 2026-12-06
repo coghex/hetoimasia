@@ -15,7 +15,7 @@ import Control.Monad (forM, forM_, replicateM_, void, when)
 import Hetoimasia.Terrain.Coordinate (decomposeTile, mkLocalCoord)
 import Hetoimasia.Terrain.Query (QueryLimits (..), defaultQueryLimits)
 import Hetoimasia.Terrain.Cell (Cell (..))
-import Hetoimasia.Terrain.Changes (gatheredFoldBytes, gatheredOverheadBytes, gatheredStepBytes)
+import Hetoimasia.Terrain.Changes (gatheredColumnFoldBytes, gatheredOverheadBytes, gatheredStepBytes)
 import Hetoimasia.Terrain.Residency (ArenaId (..), RegionDemand (..), RegionInfo (..), Revision (..), coverageTile, modelRegions)
 import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Runtime.Settlement
@@ -223,14 +223,14 @@ spec = describe "The backed terrain service" $ do
   -- READS keeps the most (the 24 bytes of each of its levels + 1 runs, the 48 of a column, 48 for each chunk of at most 64 runs and one more for the column,
   -- and the step in flight, 57,344), which must leave the 43 pages one read step needs (two landings, each the path to a leaf, at most 8 pages, and the
   -- extreme paths of the neighbouring subtrees either side, at most 7 each; the root is shared). A COLUMN THROUGH ITS DELIVERY, which holds the credit, holds
-  -- the packed runs of its levels and the overlay built from them (24 bytes a run and 48 a column in each, and the run a fold decodes). A surface's delivery
-  -- builds no overlay, so it holds less than its read. The default 8,192 levels meet both with room.
+  -- the packed runs of its levels, what their fold holds and the answer of at most the returned-run limit. A surface's delivery holds less than its read.
+  -- Neither builds an overlay. The default limits meet both with room.
   it "refuses at construction query limits under which a read keeps more than its pin credit holds, while it reads beside one read step's pages or through its delivery, and accepts the largest that fits both" $ do
     let config n = defaultConfig {configQueryLimits = defaultQueryLimits {limitRangeLevels = n}}
         credit = fromIntegral A.readerPinnedCacheBytes ∷ Integer
         keptBy runs = runs * 24 + 48 + gatheredOverheadBytes runs 1 ∷ Integer
         surfaceReads levels = keptBy (levels + 1)
-        columnDelivers levels = keptBy levels - gatheredStepBytes + levels * 24 + 48 + gatheredFoldBytes ∷ Integer
+        columnDelivers levels = keptBy levels - gatheredStepBytes + gatheredColumnFoldBytes + 1024 * 96 ∷ Integer
         allowed = credit - 43 * 4288
         fits n = surfaceReads n <= allowed && columnDelivers n <= credit
         largest = last (takeWhile fits [8192 ..]) ∷ Integer
@@ -247,6 +247,18 @@ spec = describe "The backed terrain service" $ do
       try (withService (config n) (\_ → pure ())) >>= \case
         Left (ConfigQueryKeep held _) → toInteger held `shouldSatisfy` (> allowed)
         other → expectationFailure ("expected the query limits refused for " <> show n <> ", got " <> either show (const "acceptance") other)
+
+  it "refuses at construction a returned-run limit whose answer does not fit the reader credit beside the column's runs, and accepts the largest that does" $ do
+    let config n = defaultConfig {configQueryLimits = defaultQueryLimits {limitReturnedRuns = n}}
+        credit = fromIntegral A.readerPinnedCacheBytes ∷ Integer
+        -- the runs of the default 8,192 levels and what their fold holds; each returned run takes 96 bytes more
+        beside = 8192 * 24 + 48 + gatheredOverheadBytes 8192 1 - gatheredStepBytes + gatheredColumnFoldBytes ∷ Integer
+        largest = (credit - beside) `div` 96
+    (largest, beside + largest * 96, beside + (largest + 1) * 96) `shouldBe` (2868, 480224, 480320)
+    withService (config (fromInteger largest)) (\_ → pure ())
+    try (withService (config (fromInteger largest + 1)) (\_ → pure ())) >>= \case
+      Left (ConfigQueryKeep held limit) → (toInteger held, toInteger limit) `shouldBe` (beside + (largest + 1) * 96, credit)
+      other → expectationFailure ("expected the returned-run limit refused, got " <> either show (const "acceptance") other)
 
   it "refuses an edit bank past the largest figure as it was configured, before the service takes its own share of it" $ do
     let past = 2 ^ (40 ∷ Int) + 1

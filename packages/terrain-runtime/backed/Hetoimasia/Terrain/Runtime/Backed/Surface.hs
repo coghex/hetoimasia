@@ -13,18 +13,21 @@ module Hetoimasia.Terrain.Runtime.Backed.Surface
   , surfaceHighest
   , surfaceCursorAt
   , changesOfGathered
+  , columnRunsGathered
+  , editableChangesOfGathered
   ) where
 
+import Control.Monad.ST (runST)
 import Data.Int (Int64)
 import Data.Text (Text)
 import qualified Data.Text as Text
-import Hetoimasia.Terrain.Cell (Column, mkZRange)
-import Hetoimasia.Terrain.Changes (ChangeLimits (..), Changes, changesFromRuns, emptyChanges)
+import Hetoimasia.Terrain.Cell (Column, ZRange, mkZRange)
+import Hetoimasia.Terrain.Changes (ChangeLimits (..), ChangeRun, Changes, appendChangeRun, changesFromRuns, emptyChanges, finishChanges, newChangesBuilder)
 import Hetoimasia.Terrain.Coordinate (axisValue)
 import Hetoimasia.Terrain.Discovery (bodyRetained)
 import Hetoimasia.Terrain.Residency (Revision)
 import qualified Hetoimasia.Terrain.Query as Q
-import Hetoimasia.Terrain.Runtime.Backed.Gather (PackedRuns, packedRunList)
+import Hetoimasia.Terrain.Runtime.Backed.Gather (PackedRuns, packedRunColumns, packedRunKinds, packedRunList, packedRunPalette)
 import Hetoimasia.Terrain.Source (Source)
 
 -- | The range of a surface's first read: the topmost level, whose floor lookup finds the column's last run.
@@ -61,11 +64,12 @@ surfaceStepDown found lo runs = case found of
 -- already read held no occupied cell (the levels no run covers there are air); 'Nothing' is the first read, which reads the source at every level. The runs
 -- are one column's, ascending, and one that only names a void changes no cell.
 surfaceHighest ∷ Source → Column → Maybe Int64 → PackedRuns → Maybe Q.Occupied
-surfaceHighest source column ceiling' packed =
-  Q.highestOccupiedOf source column ceiling' [(range lo hi, run) | (_, lo, hi, body) ← packedRunList packed, Just run ← [bodyRetained body]]
-  where
-    -- a gathered run's ends were checked when the store read it
-    range lo hi = either (error . show) id (mkZRange (toInteger lo) (toInteger hi))
+surfaceHighest source column ceiling' packed = Q.highestOccupiedOf source column ceiling' (columnRunsGathered packed)
+
+-- | The runs of a one-column gather that change a cell, as a fold over the column takes them: decoded afresh at each
+-- use, as they are consumed.
+columnRunsGathered ∷ PackedRuns → [(ZRange, ChangeRun)]
+columnRunsGathered packed = [(range, run) | (_, range, run) ← retainedRuns packed]
 
 -- | The window a surface read goes on with, from the one its predecessor made and the content revision that predecessor was read at: the window
 -- is read now only at that same revision. At another (a version committed between two windows, which can place a solid above the saved
@@ -75,11 +79,27 @@ surfaceCursorAt revision = \case
   Just (made, window) | made == revision → Just window
   _ → Nothing
 
--- | The runs a gather read, air, a corner mask or an exact cell, as the pure terrain model's changes. A run that only names a void changes
--- no cell and is left out.
+-- | The runs a gather read, air, a corner mask or an exact cell, as the pure terrain model's changes in their packed
+-- form, which an answer is read from: 16 bytes an air run, 24 another and 32 a column, in arrays sized from the kept
+-- runs and filled as they are decoded, with no node for either and no list held. A run that only names a void changes no
+-- cell and is left out. Each column's runs are read once, as a gather of distinct columns reads them; an edit, which may
+-- read a column twice, uses 'editableChangesOfGathered'.
 changesOfGathered ∷ PackedRuns → Either Text Changes
-changesOfGathered packed = either (Left . Text.pack . show) Right (changesFromRuns (ChangeLimits maxBound) kept)
-  where
-    -- one pass over the runs, as they are decoded: no length and no second walk. The count was held to the gather's cap at every step it kept runs (a gather
-    -- that would keep more fails), and coalescing never adds a run, so the limit here would only repeat it.
-    kept = [(column, range, run) | (column, lo, hi, body) ← packedRunList packed, Just run ← [bodyRetained body], let range = either (error . show) id (mkZRange (toInteger lo) (toInteger hi))]
+changesOfGathered packed = either (Left . Text.pack . show) Right $ runST $ do
+  let (air, others) = packedRunKinds packed
+  newChangesBuilder (packedRunPalette packed) (packedRunColumns packed) air others >>= \case
+    Left why → pure (Left why)
+    Right builder → do
+      let go [] = finishChanges builder
+          go ((column, range, run) : rest) = appendChangeRun builder column range run >>= either (pure . Left) (const (go rest))
+      go (retainedRuns packed)
+
+-- | The same changes in the map form an edit rewrites, from reads in any order: a later run replaces what an earlier
+-- one set at the same levels.
+editableChangesOfGathered ∷ PackedRuns → Either Text Changes
+editableChangesOfGathered packed = either (Left . Text.pack . show) Right (changesFromRuns (ChangeLimits maxBound) (retainedRuns packed))
+
+-- | The runs that change a cell, decoded as they are consumed: one pass, no length and no second walk. The count was held
+-- to the gather's cap at every step it kept runs (a gather that would keep more fails), and coalescing never adds a run.
+retainedRuns ∷ PackedRuns → [(Column, ZRange, ChangeRun)]
+retainedRuns packed = [(column, range, run) | (column, lo, hi, body) ← packedRunList packed, Just run ← [bodyRetained body], let range = either (error . show) id (mkZRange (toInteger lo) (toInteger hi))]

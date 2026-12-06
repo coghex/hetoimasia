@@ -37,6 +37,8 @@ module Hetoimasia.Terrain.Query
   , Occupied (..)
   , cellAt
   , columnRuns
+  , columnRunsOf
+  , returnedRunBytes
   , highestOccupied
   , highestOccupiedOf
   ) where
@@ -47,6 +49,7 @@ import Hetoimasia.Terrain.Cell
 import Hetoimasia.Terrain.Changes (ChangeRun (..), Changes, Replacement (..), emptyChanges)
 import Hetoimasia.Terrain.Coordinate
 import Hetoimasia.Terrain.Internal.Cell (ZRange (..), bottomLevel, topExclusive)
+import Hetoimasia.Terrain.Internal.Changes (canonicalRun)
 import Hetoimasia.Terrain.Internal.Column
 import Hetoimasia.Terrain.Internal.Coordinate (AxisCoord (..))
 import Hetoimasia.Terrain.Internal.Source (Source)
@@ -100,13 +103,36 @@ columnRuns ∷ QueryLimits → Source → Changes → Column → ZRange → Eith
 columnRuns limits source changes column range@(ZRange lo hi)
   | zRangeLevels range > toInteger (limitRangeLevels limits) =
       Left (RangeTooLarge (zRangeLevels range) (limitRangeLevels limits))
-  | not (null (drop bound runs)) = Left (TooManyRuns bound)
-  | otherwise = Right [Run (ZRange a b) c | (a, b, c) ← runs]
+  | otherwise = answerRuns (limitReturnedRuns limits) (runsIn (columnView source changes column) lo hi)
+
+-- | 'columnRuns' of a column whose retained runs are given as a list instead of an overlay, as 'highestOccupiedOf' takes
+-- them: checked ranges, ascending and disjoint, each consumed once. The answer and the refusals are 'columnRuns' of the
+-- overlay these runs make. A reader that keeps its runs packed builds no overlay and holds only the answer so far: at
+-- most the returned-run limit, and nothing of the runs once it returns.
+columnRunsOf ∷ QueryLimits → Source → Column → ZRange → [(ZRange, ChangeRun)] → Either QueryError [Run]
+columnRunsOf limits source column range@(ZRange lo hi) retained
+  | zRangeLevels range > toInteger (limitRangeLevels limits) =
+      Left (RangeTooLarge (zRangeLevels range) (limitRangeLevels limits))
+  | otherwise =
+      answerRuns (limitReturnedRuns limits) (runsUnder (columnView source emptyChanges column) lo hi [(a, b, canonicalRun run) | (ZRange a b, run) ← retained])
+
+-- | The answer of the coalesced runs of a column, refused at the first run past the returned-run limit. Every run is
+-- built before the answer is, so it holds nothing of the view, overlay or list it was read from. It is gathered
+-- backwards in a loop and reversed, so it holds 'returnedRunBytes' a run at its fullest, with no stack behind it.
+answerRuns ∷ Int → [(Int64, Int64, Cell)] → Either QueryError [Run]
+answerRuns limit = collect 0 []
   where
-    -- Never @bound + 1@: a limit of 'maxBound' must not wrap. Dropping @bound@
-    -- runs pulls at most one more than the limit before it stops.
-    bound = max 0 (limitReturnedRuns limits)
-    runs = runsIn (columnView source changes column) lo hi
+    bound = max 0 limit
+    collect ∷ Int → [Run] → [(Int64, Int64, Cell)] → Either QueryError [Run]
+    collect !_ found [] = Right $! reverse found
+    collect !count found ((a, b, c) : rest)
+      | count >= bound = Left (TooManyRuns bound)
+      | otherwise = let !run = Run (ZRange a b) c in collect (count + 1) (run : found) rest
+
+-- | The most bytes one run of a column answer holds: its list cell, the run, its range and its cell, three words each. A
+-- material's name is the source's or the palette's, shared.
+returnedRunBytes ∷ Int
+returnedRunBytes = 96
 
 -- | 'highestOccupied' of a column whose retained runs are given as a list instead of an overlay: checked ranges ('mkZRange'), ascending and disjoint (as a store holds them), each
 -- consumed once, holding the answer so far and nothing of the runs, so a reader that keeps its runs packed builds no map to ask this. Levels at or above

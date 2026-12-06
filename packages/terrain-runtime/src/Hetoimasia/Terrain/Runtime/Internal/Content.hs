@@ -105,14 +105,10 @@ runJob source changes palette0 resident0 region cover = do
   pieces ← realPieces region cover
   let columns = Set.toList (Set.fromList [c | (c, _) ← pieces])
       (segmentsBefore, payloadBefore, _) = columnsSegmentStats resident0 columns
-  (palette, resident) ← foldlE materializePiece (palette0, resident0) pieces
+  (palette, resident) ← either (Left . show) Right (materializeColumns (fromInteger regionLevelsInteger) source changes palette0 resident0 pieces)
   let (segmentsAfter, payloadAfter, _) = columnsSegmentStats resident columns
       grew a b = if a > b then a - b else 0
   Right (palette, resident, Cost (coverageColumns cover) (grew segmentsAfter segmentsBefore) (grew payloadAfter payloadBefore))
-  where
-    materializePiece (p, r) (column, range) =
-      either (Left . show) Right (materialize (fromInteger regionLevelsInteger) source changes p r column range)
-    foldlE f z xs = foldl (\acc x → acc >>= \a → f a x) (Right z) xs
 
 -- | The staged result of a removal, ready to publish. Nothing in it has been
 -- published: the owner publishes it, with the success settlement, in one

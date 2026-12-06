@@ -37,6 +37,7 @@ module Hetoimasia.Terrain.Resident
   , emptyResident
   , ResidentError (..)
   , materialize
+  , materializeColumns
   , removeResidentCell
   , replaceResidentCell
   , discardRange
@@ -117,6 +118,13 @@ materialize maxLevels source changes palette0 (Resident columns) column range@(Z
       built ← either (Left . ResidentSegment) Right (buildSegment (AxisCoord start) cells)
       pure (palette', Map.insert start built (Map.difference segments touching))
     segStart = (\(AxisCoord z) → z) . segmentStart
+
+-- | 'materialize' of each column's range in turn, as a load does its region's: a piece is taken from the list only when
+-- the one before it is resident. On a refusal nothing is returned.
+materializeColumns ∷ Int → Source → Changes → Palette → Resident → [(Column, ZRange)] → Either ResidentError (Palette, Resident)
+materializeColumns maxLevels source changes palette0 resident0 = foldlM' piece (palette0, resident0)
+  where
+    piece (palette, resident) (column, range) = materialize maxLevels source changes palette resident column range
 
 -- | One cell of a column made air in the detail that is resident, as a removal of a whole cell makes
 -- it: see 'replaceResidentCell', which this is for the air cell.

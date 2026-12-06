@@ -57,7 +57,7 @@ import Hetoimasia.Terrain.Resident (Resident, discardRegion, emptyResident)
 import Hetoimasia.Terrain.Runtime.Backed.Backend (Handling (..))
 import Hetoimasia.Terrain.Runtime.Backed.Txn (Done (..), runDraining, runTicket)
 import Hetoimasia.Terrain.Runtime.Backed.Gather (PackedRuns, gatherDraining, packedRunCount)
-import Hetoimasia.Terrain.Runtime.Backed.Surface (surfaceCursorAt, surfaceHighest, surfaceProbeTop, surfaceStepDown)
+import Hetoimasia.Terrain.Runtime.Backed.Surface (columnRunsGathered, surfaceCursorAt, surfaceHighest, surfaceProbeTop, surfaceStepDown)
 import Hetoimasia.Terrain.Runtime.Backed.Query (queryDraining)
 import Hetoimasia.Terrain.Runtime.Backed.Probe (probeDraining)
 import Hetoimasia.Terrain.Runtime.Backed.Growth (growthDraining)
@@ -985,7 +985,9 @@ stageFromRuns svc rid runs revision readAt = do
                                     }
                             _ → s
                     _ → answer req aid (surfaceAnswer aid revision column found)
-        cmd → case changesOfRuns config runs of
+        -- A COLUMN BUILDS NO OVERLAY EITHER: its answer is folded from the packed runs and the source
+        CColumn column range → answer req aid (columnAnswer config aid revision source column range (columnRunsGathered runs))
+        cmd → case changesOfRuns config (editing cmd) runs of
           Left why → atomically (terminate svc rid (Failed (HostFailure ("the removed runs a read gathered are not valid changes: " <> why))))
           -- The preparation runs under the request's credits (R1): from here to its safe point nothing the
           -- request holds is released, whoever cancels it or closes its arena meanwhile.
@@ -1012,9 +1014,14 @@ stageFromRuns svc rid runs revision readAt = do
                 Nothing → pure ()
                 Just (Left failure) → atomically (terminate svc rid (Failed (HostFailure (Text.pack ("preparation failed: " <> show failure)))))
                 Just (Right verdict) → void $ stage svc rid (Just aid) revision (StagedReplacement verdict readAt)
-            _ → answer req aid (readAnswer config aid revision (arenaSource arena) changes cmd)
+            _ → answer req aid (readAnswer aid revision (arenaSource arena) changes cmd)
   where
     config = serviceConfig svc
+    editing = \case
+      CRemove {} → True
+      CNarrow {} → True
+      CReplace {} → True
+      _ → False
     -- publish a read's answer, computed under the request's credits (the surface window it kept is dropped with it)
     answer req aid work =
       running svc rid (atomically (modifySt svc (\s → s {stateSurfaceWindow = Map.delete rid (stateSurfaceWindow s)})) >> probe svc (PointCaptured rid aid revision) >> evaluate work) >>= \case

@@ -93,7 +93,7 @@ import Data.Maybe (isJust, isNothing)
 import qualified Data.Text as Text
 import Data.Word (Word64)
 import Hetoimasia.Terrain.Cell (Column (..))
-import Hetoimasia.Terrain.Changes (ChangeLimits (..), Changes, changeColumnBytes, gatheredFoldBytes, gatheredOverheadBytes, gatheredStepBytes, replacementRunBytes)
+import Hetoimasia.Terrain.Changes (ChangeLimits (..), Changes, changeColumnBytes, gatheredColumnFoldBytes, gatheredOverheadBytes, gatheredStepBytes, replacementRunBytes)
 import qualified Hetoimasia.Terrain.Query as Q
 import Hetoimasia.Terrain.Segment (decodedCellBytes, maxSegmentLevels, maxSegmentPayloadBytes)
 import qualified Hetoimasia.Terrain.Connectivity as C
@@ -104,7 +104,7 @@ import Hetoimasia.Terrain.Residency (ArenaId (..), RequestId, Revision (..))
 import Hetoimasia.Terrain.Runtime.Backed.Backend
 import Hetoimasia.Terrain.Runtime.Backed.Fault
 import Hetoimasia.Terrain.Runtime.Backed.Gather
-import Hetoimasia.Terrain.Runtime.Backed.Surface (changesOfGathered)
+import Hetoimasia.Terrain.Runtime.Backed.Surface (changesOfGathered, editableChangesOfGathered)
 import Hetoimasia.Terrain.Runtime.Backed.Query
 import Hetoimasia.Terrain.Runtime.Backed.Probe
 import Hetoimasia.Terrain.Runtime.Backed.RegionCopy (RegionCopy)
@@ -290,9 +290,11 @@ putStore aid store st =
     , stateClosing = Map.adjust (\c → c {closingStore = store}) aid (stateClosing st)
     }
 
--- | The runs a gather read as the pure terrain model's changes ('changesOfGathered').
-changesOfRuns ∷ Config → PackedRuns → Either Text Changes
-changesOfRuns _ = changesOfGathered
+-- | The runs a gather read as the pure terrain model's changes: packed for an answer ('changesOfGathered'), and in the
+-- map form for an edit ('editableChangesOfGathered'), whose reads may name a column twice and whose preparation
+-- rewrites them.
+changesOfRuns ∷ Config → Bool → PackedRuns → Either Text Changes
+changesOfRuns _ edit = if edit then editableChangesOfGathered else changesOfGathered
 
 -- ---------------------------------------------------------------------------
 -- Pause
@@ -700,16 +702,16 @@ keptRunsBytes cap columns = fromInteger (keptRunsBytesI (toInteger cap) (toInteg
 keptRunsBytesI ∷ Integer → Integer → Integer
 keptRunsBytesI cap columns = cap * toInteger replacementRunBytes + columns * toInteger changeColumnBytes + gatheredOverheadBytes cap columns
 
--- | What a column read's runs hold from the last step's end to the end of their delivery: the packed runs and the overlay built from them, both at the tagged-run figures
--- (the chunks beside the packed runs, no step in flight) and the run a fold decodes beside them. The credit is held through the delivery, so this is what it must cover.
-deliveryBytesI ∷ Integer → Integer → Integer
-deliveryBytesI cap columns =
-  cap * toInteger replacementRunBytes + columns * toInteger changeColumnBytes + gatheredOverheadBytes cap columns - gatheredStepBytes
-    + cap * toInteger replacementRunBytes + columns * toInteger changeColumnBytes
-    + gatheredFoldBytes
+-- | What a column read holds from the last step's end to the end of its delivery: the packed runs (the chunks beside
+-- them, no step in flight), what the fold holds beside them ('gatheredColumnFoldBytes'), and the answer folded from them, at most the returned-run
+-- limit of 'Q.returnedRunBytes' each. No overlay is built for it. The credit is held through the delivery, so this is
+-- what it must cover.
+deliveryBytesI ∷ Integer → Integer → Integer → Integer
+deliveryBytesI cap columns returned =
+  keptRunsBytesI cap columns - gatheredStepBytes + gatheredColumnFoldBytes + max 0 returned * toInteger Q.returnedRunBytes
 
 -- | The query limits leave every read kind the pages one read step needs beside what it keeps, and what it holds through its delivery fits the credit: each
--- kind over the range limit (a column query, 'rangeKeep' of it with the overlay of its runs; a surface's window, one run more and no overlay) is refused at
+-- kind over the range limit (a column query, 'rangeKeep' of it with the returned-run limit's answer; a surface's window, one run more) is refused at
 -- construction otherwise.
 queryKeepChecked ∷ Config → Either ConfigError ()
 queryKeepChecked config
@@ -720,10 +722,10 @@ queryKeepChecked config
     -- in 'Integer': the public range limit is never multiplied in a fixed width, and the load's
     -- unbounded cap is not this check's
     levels = max 0 (toInteger (Q.limitRangeLevels (configQueryLimits config)))
-    -- each kind of read for what it holds: a surface's window keeps one run more than its levels (the nearest run below it) while it reads, and builds
-    -- no overlay; a column query builds the overlay of its runs, which it holds through its delivery
+    -- each kind of read for what it holds: a surface's window keeps one run more than its levels (the nearest run below it) while it reads; a column
+    -- query holds through its delivery its runs and the answer it returns
     kept = keptRunsBytesI (levels + 1) 1
-    delivered = deliveryBytesI levels 1
+    delivered = deliveryBytesI levels 1 (toInteger (Q.limitReturnedRuns (configQueryLimits config)))
     allowed = toInteger A.readerPinnedCacheBytes - toInteger readStepPages * toInteger windowPageBytes
 
 -- | One step of a pinned read. When it ends, its pin and credit are released in the transaction

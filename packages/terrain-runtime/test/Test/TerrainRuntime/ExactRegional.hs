@@ -6,7 +6,7 @@
 -- version for each, and a build is driven directly over each version's store, as a reader pins it. A copy's runs, read back with the
 -- arena's palette, and its knowledge are compared with the overlay and with 'queryCell' of the reference, tile by tile over a window
 -- that holds the boundaries between regions on each axis.
-module Test.TerrainRuntime.ExactRegional (spec) where
+module Test.TerrainRuntime.ExactRegional (spec, commitRecords) where
 
 import Control.Concurrent.STM (atomically)
 import Control.Monad (foldM, forM, forM_)
@@ -24,7 +24,7 @@ import Hetoimasia.Terrain.Shape (mkCornerMask, mkShapeId)
 import Hetoimasia.Terrain.Source (Source, defaultSourceLimits, mkSource)
 import Hetoimasia.Terrain.Runtime.Backed.Backend (Closing (..))
 import Hetoimasia.Terrain.Runtime.Backed.RegionCopy (RegionCopy (..), unpackKnowledge, unpackTerrain)
-import Hetoimasia.Terrain.Runtime.Backed.Gather (GProgress (..), PackedRuns (..), chunkRuns, gatherPinLimit, keepRuns, packedRunCount, packedRunList, startGatherChanges, startGatherFloored, stepGather)
+import Hetoimasia.Terrain.Runtime.Backed.Gather (GProgress (..), PackedRuns (..), chunkRuns, gatherPinLimit, chunkList, keepRuns, packedRunCount, packedRunList, startGatherChanges, startGatherFloored, stepGather)
 import Hetoimasia.Terrain.Runtime.Backed.Query (QProgress (..), queryCharge, queryOnPin, queryWindow, stepQuery)
 import Hetoimasia.Terrain.Runtime.Backed.Regional (BProgress (..), Build, startBuild, stepBuild)
 import Hetoimasia.Terrain.Runtime.Backed.Surface (changesOfGathered, surfaceCursorAt, surfaceHighest, surfaceProbe, surfaceProbeTop, surfaceStepDown)
@@ -428,7 +428,7 @@ chunkSpec = describe "the chunks a gather keeps its runs in" $
       -- every run is there, in order, whatever the batches were
       packedRunList packed `shouldBe` concatMap runsOf columns
       packedRunCount packed `shouldBe` length columns * n
-      forM_ kept $ \(_, chunks) → do
+      forM_ (map (fmap chunkList) kept) $ \(_, chunks) → do
         -- at most ceiling (n / 64) chunks for a column, none above 64 runs (1,536 bytes), and none empty
         length chunks `shouldSatisfy` (<= (n + chunkRuns - 1) `div` chunkRuns)
         map SBS.length chunks `shouldSatisfy` all (\bytes → bytes > 0 && bytes <= 24 * chunkRuns)

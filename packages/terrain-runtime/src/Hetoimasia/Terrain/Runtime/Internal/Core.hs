@@ -39,6 +39,7 @@ module Hetoimasia.Terrain.Runtime.Internal.Core
   , admit
   , replacementRefusalSTM
   , readAnswer
+  , columnAnswer
   , surfaceAnswer
   , demandFor
   , commandRanges
@@ -140,7 +141,7 @@ import qualified Data.Text as Text
 import Data.Word (Word64)
 import Hetoimasia.Foundation.Failure (catchSTMRestarting)
 import Hetoimasia.Terrain.Cell
-import Hetoimasia.Terrain.Changes (CellReplacement (..), Changes, changeColumnBytes, emptyChanges, narrowedCell, replacementRunBytes, replacementRunsMeetingLevels, resolveReplacements)
+import Hetoimasia.Terrain.Changes (CellReplacement (..), ChangeRun, Changes, changeColumnBytes, emptyChanges, narrowedCell, replacementRunBytes, replacementRunsMeetingLevels, resolveReplacements)
 import Hetoimasia.Terrain.Palette (Palette)
 import Hetoimasia.Terrain.Shape (CornerMask)
 import Hetoimasia.Terrain.Coordinate
@@ -465,19 +466,24 @@ extentLevels config = let (_, _, z) = R.limitExtent (configLimits config) in fro
 surfaceWindowLevels ∷ Int64
 surfaceWindowLevels = fromIntegral regionLevels
 
--- | The answer of a read from an arena's source and the removals of the columns it reads
+-- | The answer of a cell or surface read from an arena's source and the removals of the columns it reads
 -- (gathered from one committed version), with the demand that answer needs resident. It is
 -- pure and is recomputed whenever the content revision it was computed at is superseded.
-readAnswer ∷ Config → ArenaId → Revision → Source → Changes → Cmd → Either Failure (Answer, [RegionDemand])
-readAnswer config aid rev source changes cmd = case cmd of
-  CCell tile → Right (ACell (CellAnswer aid rev (Q.cellAt source changes tile)), [tileDemand tile])
-  CColumn column range → case Q.columnRuns (configQueryLimits config) source changes column range of
-    Left err → Left (TooLarge err)
-    Right runs → do
+readAnswer ∷ ArenaId → Revision → Source → Changes → Cmd → Either Failure (Answer, [RegionDemand])
+readAnswer aid rev source changes cmd = case cmd of
+  -- each answer is found before this returns: what is staged holds nothing of the changes it was read from
+  CCell tile → let !value = Q.cellAt source changes tile in Right (ACell (CellAnswer aid rev value), [tileDemand tile])
+  CSurface column → let !found = Q.highestOccupied source changes column in surfaceAnswer aid rev column found
+  _ → Left (HostFailure "not a read")
+
+-- | A column's answer from the runs its read gathered, folded with no overlay built for them, and the demand it needs
+-- resident. The answer is built before this returns and keeps nothing of the runs.
+columnAnswer ∷ Config → ArenaId → Revision → Source → Column → ZRange → [(ZRange, ChangeRun)] → Either Failure (Answer, [RegionDemand])
+columnAnswer config aid rev source column range retained = case Q.columnRunsOf (configQueryLimits config) source column range retained of
+  Left err → Left (TooLarge err)
+  Right !runs → do
       demands <- either (Left . SourceFailure . Text.pack) Right (columnDemands column range)
       Right (AColumn (ColumnAnswer aid rev runs), demands)
-  CSurface column → surfaceAnswer aid rev column (Q.highestOccupied source changes column)
-  _ → Left (HostFailure "not a read")
 
 -- | A surface's answer from the highest solid cell its read found, with the demand it needs resident ('demandAt').
 surfaceAnswer ∷ ArenaId → Revision → Column → Maybe Q.Occupied → Either Failure (Answer, [RegionDemand])
