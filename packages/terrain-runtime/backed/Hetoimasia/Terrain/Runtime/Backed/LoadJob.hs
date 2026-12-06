@@ -1,9 +1,11 @@
 -- | The real work of a load job: what its pieces make resident from the source and the replacements its gather read.
 --
 -- Pure: no state, thread or disposal. The terrain owner runs 'runJob' between its transactions. It lives in this private
--- library, which no client reaches, so that this package's suite can run that same work.
+-- library, which no client reaches, so that this package's suite can run that same work and watch it take its pieces
+-- ('runJobWatching').
 module Hetoimasia.Terrain.Runtime.Backed.LoadJob
   ( runJob
+  , runJobWatching
   , realPieces
   , checkPieces
   , columnsSegmentStats
@@ -57,7 +59,12 @@ columnsSegmentStats resident = totals . foldl' column (Totals 0 0 0)
 -- WHAT IT HOLDS IS WHAT IS CHARGED: one column's pieces at a time, made as the column is reached and held by nothing
 -- after it is resident, and four running sums for the cost. No list of the region's pieces or columns is made.
 runJob ∷ Source → Changes → Palette → Resident → RegionCoord → Coverage → Either String (Palette, Resident, Cost)
-runJob source changes palette0 resident0 region cover = go (Stored 0 0) (Stored 0 0) palette0 resident0 (coverageIntervals cover)
+runJob = runJobWatching id
+
+-- | 'runJob', the coverage's columns passed through @watch@ on their way to being made resident, for a suite to read the
+-- heap as one of them is taken. The production owner runs 'runJob'.
+runJobWatching ∷ ([((Int, Int), [(Int, Int)])] → [((Int, Int), [(Int, Int)])]) → Source → Changes → Palette → Resident → RegionCoord → Coverage → Either String (Palette, Resident, Cost)
+runJobWatching watch source changes palette0 resident0 region cover = go (Stored 0 0) (Stored 0 0) palette0 resident0 (watch (coverageIntervals cover))
   where
     go !(Stored segmentsBefore payloadBefore) !(Stored segmentsAfter payloadAfter) !palette !resident = \case
       [] → Right (palette, resident, Cost (coverageColumns cover) (grew segmentsAfter segmentsBefore) (grew payloadAfter payloadBefore))

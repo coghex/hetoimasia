@@ -5,6 +5,7 @@
 module Test.TerrainRuntime.Heap
   ( Retained (..)
   , retainedBy
+  , retainedInTurn
   ) where
 
 import Control.Monad (foldM)
@@ -41,8 +42,25 @@ data Retained = Retained
 retainedBy ∷ [String] → [String] → a → IO Retained
 retainedBy skip count value = do
   performMajorGC
-  (_, _, r) ← go (IntMap.empty, [], Retained 0 0 0 Map.empty) (asBox value)
+  (_, _, r) ← walk skip count (IntMap.empty, [], nothingRetained) (asBox value)
   pure r
+
+-- | The bytes each of some values adds to what the values before it already reach: one major collection, then one walk
+-- over them all as 'retainedBy' makes it, so a closure two of them reach is counted once, under the first.
+retainedInTurn ∷ [String] → [Box] → IO [Int]
+retainedInTurn skip roots = performMajorGC >> next (IntMap.empty, []) roots
+  where
+    next _ [] = pure []
+    next (seen, claimed) (root : later) = do
+      (seen', claimed', r) ← walk skip [] (seen, claimed, nothingRetained) root
+      (retBytes r :) <$> next (seen', claimed') later
+
+nothingRetained ∷ Retained
+nothingRetained = Retained 0 0 0 Map.empty
+
+-- | Walk what a box reaches that has not been seen, adding it to the figures.
+walk ∷ [String] → [String] → (IntMap [StableName Any], [Box], Retained) → Box → IO (IntMap [StableName Any], [Box], Retained)
+walk skip count = go
   where
     -- the closures seen by stable name, the thunks under evaluation seen by address, and the figures
     go ∷ (IntMap [StableName Any], [Box], Retained) → Box → IO (IntMap [StableName Any], [Box], Retained)
