@@ -64,7 +64,7 @@ column ∷ Integer → Integer → Column
 column x y = must (mkColumn x y)
 
 layer ∷ Integer → Integer → String → LayerSpec
-layer lo hi m = CornerLayerSpec (Just lo) (Just hi) m 0
+layer lo hi m = CornerLayerSpec (Just lo) (Just hi) m 15
 
 stoneBelow ∷ Integer → LayerSpec
 stoneBelow hi = CornerLayerSpec Nothing (Just hi) "stone" 15
@@ -195,9 +195,9 @@ operations name source palette = do
 -- dense back to uniform (every even cell restored).
 transitions ∷ IO ()
 transitions = do
-  let cell n = either (error . show) id (mkPackedCell n)
-      a = cell 16
-      b = cell 32
+  let cell n = either (error . show) id (mkPackedBits n)
+      a = cell 0x1001f
+      b = cell 0x1002f
       uniform = must (buildSegment (axis 0) (replicate 32 a))
       runs = must (updateSegment uniform [(axis 10, b)])
       dense = must (updateSegment uniform [(axis (toInteger i), b) | i ← [0, 2 .. 30 ∷ Int]])

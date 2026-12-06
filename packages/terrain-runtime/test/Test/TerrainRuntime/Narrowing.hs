@@ -12,7 +12,7 @@ import Control.Monad (foldM, forM_, void, when)
 import qualified Data.ByteString.Short as SBS
 import Data.Maybe (fromMaybe)
 import Data.Word (Word64)
-import Hetoimasia.Terrain.Cell (Cell (..), Column, cellOccupant, mkMaterialId)
+import Hetoimasia.Terrain.Cell (Cell (..), Column, cellOccupant, mkMaterialId, mkZRange)
 import Hetoimasia.Terrain.Changes (ChangeRun (..), Replacement (..), narrowedCell)
 import Hetoimasia.Terrain.Coordinate (TileCoord, decomposeTile)
 import qualified Hetoimasia.Terrain.Discovery as D
@@ -455,7 +455,9 @@ spec = describe "A conditional corner edit through the live arena" $ do
       forM_ [0x10 .. 0x1f] $ \w → unpackTerrain pal held (SBS.pack [0, 1, 0, 1, 16, 0x00, 0x00, w]) `shouldBe` Nothing
       let full = CornerSolid (either (error . show) id (mkMaterialId "slab")) (mask 15)
       packTerrain pal held [(column 0 0, 0, 1, D.BodyExact full)] `shouldBe` Just (SBS.pack [0, 1, 0, 1, 16, 0x01, 0x00, 0x1f])
-      fmap length (unpackTerrain pal held (SBS.pack [0, 1, 0, 1, 16, 0x01, 0x00, 0x1f])) `shouldBe` Just 1
+      let lowest = either (error . show) id (mkZRange 0 1)
+          retainedFull = fromMaybe (error "a run that changes a cell") (D.bodyRetained (D.BodyExact full))
+      unpackTerrain pal held (SBS.pack [0, 1, 0, 1, 16, 0x01, 0x00, 0x1f]) `shouldBe` Just [(column 0 0, lowest, retainedFull)]
       unpackTerrain pal held (SBS.pack [0, 1, 0, 1, 16, 0x00, 0x00]) `shouldBe` Nothing
       -- a run that is empty, or ends beyond the region's 32 levels, is not a region's
       unpackTerrain pal held (SBS.pack [0, 1, 5, 5, 0]) `shouldBe` Nothing

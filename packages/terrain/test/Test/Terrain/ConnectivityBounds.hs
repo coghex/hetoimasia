@@ -225,11 +225,12 @@ spec = describe "Source connectivity bounds" $ do
     it "is forced first, one step for each of the 16 kinds and one for each of its 768 entries" $ do
       -- 16 kind checks and 3 axes x 16 x 16 entries come before any source work: a budget of exactly that many steps is
       -- exhausted by the first step of the source, and one fewer by the last entry of the table.
-      let refusedWith steps = case prepareConnectivity (limitsOf defaultSpec {specWorkSteps = steps}) (mustSource (world [] [])) of
-            Left (Complexity (Refusal resource figure limit)) → Just (resource, figure, limit)
+      -- the result bytes are capped at the header's, so the first cut of the source is refused on them, and only once the table is paid for
+      let refusedWith steps = case prepareConnectivity (limitsOf defaultSpec {specWorkSteps = steps, specResultBytes = toInteger headerResultBytes}) (mustSource (world [] [])) of
+            Left (Complexity (Refusal resource _ _)) → resource
             other → error ("unexpected " <> show (fmap snd other))
-      refusedWith (16 + 768 - 1) `shouldBe` Just (WorkSteps, 16 + 768, 16 + 768 - 1)
-      fmap (\(resource, figure, limit) → (resource, figure > limit, limit)) (refusedWith (16 + 768)) `shouldBe` Just (WorkSteps, True, 16 + 768)
+      refusedWith (16 + 768 - 1) `shouldBe` WorkSteps
+      refusedWith (16 + 768) `shouldBe` ResultBytes
 
   describe "work stays inside the step that pays for it" $ do
     it "allocates a bounded amount in any one-step resume, whatever the size" $ do
