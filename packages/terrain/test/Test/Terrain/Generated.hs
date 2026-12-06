@@ -11,6 +11,7 @@ module Test.Terrain.Generated (spec) where
 import Control.DeepSeq (NFData (..))
 import Control.Exception (ErrorCall (..), evaluate)
 import Control.Monad (forM_)
+import Data.IORef (atomicModifyIORef', newIORef, readIORef)
 import Data.Proxy (Proxy (..))
 import GHC.TypeLits (KnownNat)
 import Hetoimasia.Terrain.Cell
@@ -23,6 +24,7 @@ import Hetoimasia.Terrain.Resident
 import Hetoimasia.Terrain.Shape (cornerMaskValue, keyCorner, mkCornerMask)
 import System.Exit (ExitCode (ExitSuccess))
 import System.FilePath ((</>))
+import System.IO.Unsafe (unsafePerformIO)
 import System.Process (CreateProcess (cwd), proc)
 import Test.Hspec
 import Test.Support.ExternalClient (Client (..), Mode (..), clientRunBound, rejectedBecause, withPackageClient)
@@ -276,6 +278,13 @@ packingSpec = describe "packing a chunk" $ do
     evaluate (packing (error "outer material")) `shouldThrow` (\(ErrorCall message) → message == "outer material")
     evaluate (packing (Tag (error "nested material"))) `shouldThrow` (\(ErrorCall message) → message == "nested material")
 
+  it "applies the chunk function to a region once, whatever the number of columns" $ do
+    counter ← newIORef (0 ∷ Int)
+    let counted at = unsafePerformIO (atomicModifyIORef' counter (\n → (n + 1, at))) `seq` \_ _ → [SolidStretch 1 Dirt FullBlock]
+        packing = withSource (specOf 0 64 (const 64) (\at → counted at)) (\g → failureOf (packChunk g (RegionCoord 0 0 0)))
+    packing `shouldBe` Nothing
+    readIORef counter `shouldReturn` 1
+
   it "does not raise out of a packed chunk" $
     -- packing forced every column, so reading the chunk cannot meet the function, which fails for every other chunk
     withSource (specOf 0 64 (const 11) (\r _ _ → if r == RegionCoord 0 0 0 then [SolidStretch 10 Dirt FullBlock] else error "the chunk function was called again")) $ \g → do
@@ -381,6 +390,12 @@ demandSpec = describe "what a read asks the caller for" $ do
     let unread = flat {gSpec = specOf 0 64 (error "the sky-level function was called") (\_ _ _ → error "the chunk function was called")}
         removal a = (rng a (a + 1), Tagged ReplaceAir)
         stone = (rng 100 101, Exact stone15)
+        -- many runs above the declared highest, each a removal or a solid, with a last solid after them all
+        above' = concat [[(rng (200 + 4 * i) (201 + 4 * i), Tagged ReplaceAir), (rng (202 + 4 * i) (203 + 4 * i), Exact (solid "moss" 7))] | i ← [0 .. 4999]]
+        last' = (rng 100000 100001, Exact (solid "grass" 3))
+    onHeld unread [] $ \h → do
+      fmap occupantOf (highestOccupiedOf h (col 3 4) Nothing (removal 4 : stone : above' <> [last'])) `shouldBe` Right (Just (100000, "grass", 3))
+      fmap occupantOf (highestOccupiedOf h (col 3 4) Nothing (removal 4 : stone : above')) `shouldBe` Right (Just (200 + 4 * 4999 + 2, "moss", 7))
     forM_ [[removal 4, stone], [removal 4, removal 10, removal 20, stone], [stone]] $ \retained → do
       let changes = must (changesFromRuns limitless [(col 3 4, r, c) | (r, c) ← retained])
       onHeld unread [] $ \h → do

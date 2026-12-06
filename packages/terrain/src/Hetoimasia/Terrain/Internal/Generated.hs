@@ -152,6 +152,8 @@ data GeneratorSpec m = GeneratorSpec
   -- ^ For a column, the level at and above which that column is air.
   , genChunk ∷ RegionCoord → Word8 → Word8 → [Stretch m]
   -- ^ For a chunk and one of its columns, given by its local x and y (0 to 15), the column's stretches from the chunk's bottom up.
+  -- Packing applies it to the region once, and its 256 columns share the function that gives, so what they have in common can be
+  -- built when it is applied to the region.
   }
 
 -- | Why a function source was refused when made. Nothing partial is returned.
@@ -184,6 +186,7 @@ data GeneratedSource s = GeneratedSource
   , gsHighest ∷ !Int64
   , gsSky ∷ Column → Integer
   , gsChunk ∷ RegionCoord → Word8 → Word8 → [RawStretch]
+  -- ^ Applied to a region once per packed chunk: the function it gives is that chunk's, shared by its 256 columns.
   }
 
 type role GeneratedSource nominal
@@ -235,7 +238,7 @@ mkGenerated spec = do
       , gsLowest = lowest
       , gsHighest = highest
       , gsSky = genSkyLevel spec
-      , gsChunk = \region x y → map (raw position) (genChunk spec region x y)
+      , gsChunk = \region → let column = genChunk spec region in \x y → map (raw position) (column x y)
       }
   where
     identify = go Set.empty []
@@ -323,19 +326,21 @@ packChunk g region@(RegionCoord rx ry rz)
   | otherwise = columns 0 []
   where
     base = toInteger rz * 32
+    -- the caller's function for this region, applied once: a generator may build what its columns share when it is applied
+    chunkColumn = gsChunk g region
     columns ∷ Int → [Runs] → Either ChunkFailure (PackedChunk s)
     columns !index acc
       | index == 256 = Right $! PackedChunk region (listArray (0, 255) (reverse acc))
       | otherwise = do
           let (lx, ly) = index `divMod` 16
               column = Column (AxisCoord (rx * 16 + fromIntegral lx)) (AxisCoord (ry * 16 + fromIntegral ly))
-          runs ← packColumn g base region column (fromIntegral lx) (fromIntegral ly)
+          runs ← packColumn g base chunkColumn column (fromIntegral lx) (fromIntegral ly)
           columns (index + 1) (runs : acc)
 
-packColumn ∷ GeneratedSource s → Integer → RegionCoord → Column → Word8 → Word8 → Either ChunkFailure Runs
-packColumn g base region column lx ly
+packColumn ∷ GeneratedSource s → Integer → (Word8 → Word8 → [RawStretch]) → Column → Word8 → Word8 → Either ChunkFailure Runs
+packColumn g base chunkColumn column lx ly
   | sky < lowest || sky > highest = Left (SkyOutsideLevels column)
-  | otherwise = walk 0 0 [] (gsChunk g region lx ly)
+  | otherwise = walk 0 0 [] (chunkColumn lx ly)
   where
     !sky = gsSky g column
     lowest = toInteger (gsLowest g)
@@ -585,12 +590,23 @@ groundHighestOf held column ceilingMay = go bottomLevel (Right Nothing)
     -- @found@ is the answer of everything below @from@, which no run reaches, and stays unread until a higher part leaves it
     -- needed: the ground of a part is read only if no part above it holds a solid cell, so a function is called only for a level
     -- the answer needs. What is kept of each run passed is one small record.
-    go !from found [] = above (between from ceiling') found
+    HeldSource generated _ = held
+    -- levels at and above the declared highest are air, whatever is read
+    airFrom = gsHighest generated
+    go !from found [] = above (between from (min ceiling' airFrom)) found
     go !from found ((lo, hi, run) : rest) =
       let start = max from lo
-          gap = between from (min start ceiling')
+          next = max from hi
+          top = min (min start ceiling') airFrom
+          -- the ground between the last run and this one, read only if the answer comes to need it and some of it can hold a solid
+          lower = if from < top then above (between from top) found else found
           inside = if hi > start then within start hi run else Right Nothing
-       in go (max from hi) (above inside (above gap found)) rest
+       in case independent run of
+            -- a run that fixes its own cells is read as it is passed: a solid in it settles all below, which is dropped unread
+            Just _ → case inside of
+              Right Nothing → go next lower rest
+              decided → go next decided rest
+            Nothing → go next (above inside lower) rest
     within lo hi = \case
       Tagged ReplaceAir → Right Nothing
       Tagged (ReplaceMask mask)
