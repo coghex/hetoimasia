@@ -6,12 +6,13 @@ import Control.Concurrent (killThread, throwTo, yield)
 import Control.Concurrent.MVar
 import Control.Concurrent.STM
 import Control.Exception (ErrorCall (..), ExceptionWithContext (..), Exception (..), SomeException, asyncExceptionFromException, asyncExceptionToException, catch, finally, fromException, throwIO, try)
-import Data.IORef (modifyIORef', newIORef, readIORef, writeIORef)
+import Data.IORef (atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
 import Data.List (find)
+import qualified Data.Map.Strict as Map
 import Control.Monad (forM, forM_, void, when)
 import qualified Data.Text as T
 import Hetoimasia.Foundation.Failure (catchSTMRestarting)
-import Hetoimasia.Foundation.Log (LogEntry (..), callbackSink, defaultLogFilter, mkLogger)
+import Hetoimasia.Foundation.Log (LogEntry (..), LogLevel (..), callbackSink, defaultLogFilter, mkLogger, unsafeComponent)
 import Hetoimasia.Terrain.Cell (zRangeLo)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), decomposeTile, mkLocalCoord)
 import Hetoimasia.Terrain.Residency
@@ -884,6 +885,37 @@ spec = describe "Accounting and lifetime hardening" $ do
       removed `shouldSatisfy` either (const False) (const True)
       retire svc b
       settleChecks svc
+  it "logs an arena opening once, and nothing for reads or other operations on the open arena" $ do
+    logged <- newIORef []
+    let capturing = mkLogger defaultLogFilter (callbackSink (\entry → atomicModifyIORef' logged (\es → (entry : es, ()))))
+    arena <- withServiceLogged capturing defaultConfig alwaysAdmitting noProbe $ \svc → do
+      (_, lease) <- openMain svc "main"
+      top <- okOf (surfaceAt svc lease (column 0 0)) >>= await svc >>= expectSuccess
+      forM_ [1, 0] $ \x → okOf (surfaceAt svc lease (column x 0)) >>= await svc >>= expectSuccess
+      forM_ [1 :: Int, 2] $ \_ → do
+        borrow <- okOf (requestRegionSnapshot svc lease [region 0 0 0]) >>= await svc >>= expectSuccess
+        releaseRegionBorrow svc borrow
+      _ <- okOf (cellAt svc lease (tile 0 0 0)) >>= await svc >>= expectSuccess
+      _ <- okOf (columnAt svc lease (column 0 0) (range 0 4)) >>= await svc >>= expectSuccess
+      _ <- okOf (knowledgeAt svc lease (tile 0 0 0)) >>= await svc >>= expectSuccess
+      -- removing air changes nothing; a retry has nothing to clear
+      removed <- okOf (removeAt svc lease (tile 0 0 100) Nothing) >>= await svc >>= expectSuccess
+      removeChangedFlag removed `shouldBe` False
+      _ <- okOf (retryArena svc lease) >>= await svc >>= expectSuccess
+      settleChecks svc
+      pure (surfaceIncarnation top)
+    -- read after the service has returned: a settlement is delivered before its diagnostic
+    entries <- readIORef logged
+    let runtime = unsafeComponent "terrain.runtime"
+        line message fields = (Info, runtime, message, Map.fromList fields)
+    [(entryLevel e, entryComponent e, entryMessage e, entryFields e) | e ← entries, entryComponent e == runtime]
+      `shouldMatchList` [ line "terrain owner started" []
+                        , line "arena opened" [("arena", T.pack (show arena))]
+                        , line "terrain owner stopped" []
+                        ]
+    -- the storage backend reports through the same logger; its sizes are the filesystem's
+    [(entryLevel e, entryComponent e, entryMessage e) | e ← entries, entryComponent e /= runtime]
+      `shouldMatchList` [(Info, unsafeComponent "terrain.storage", message) | message ← ["Backing opened", "Backing closed"]]
   it "never hangs when the owner's startup log fails, and returns only after its last log" $ do
     -- A logger that fails on the owner's first record: the cleanup still runs.
     let failing = mkLogger defaultLogFilter (callbackSink (\entry → if entryMessage entry == "terrain owner started" then throwIO (ErrorCall "sink failed") else pure ()))
