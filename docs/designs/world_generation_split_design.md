@@ -7,7 +7,7 @@ decided what world generation should be. The first decision is the split: what
 belongs in hetoimasia, a generic engine, and what belongs in Widdershins, the
 game. This document says what exists, what the goal still needs, the four ways
 to split that were compared, and the split the owner chose on 2026-12-06 (D-1
-to D-7). It approves no cap, budget or issue, and does not design the
+to D-8). It approves no cap, budget or issue, and does not design the
 generator.
 
 Design state: `exploring`
@@ -19,13 +19,17 @@ concrete precondition
 ## Processing status
 
 - [ ] EPIC. Open a terrain arena over a game-supplied generator
+- [ ] WGS-8. Freeze the recipe and disable its own tests
 - [ ] WGS-1. Answer "has anything here been edited?" from the edit file
 - [ ] WGS-2. Add the generated source kind to the pure terrain kernel
 - [ ] WGS-3. Give a generated source its connectivity and discovery
+- [ ] WGS-9. Move the terrain kernel's suites onto function ground
 - [ ] WGS-4. Open, read and load an arena over a generator
 - [ ] WGS-5. Edit generated ground
+- [ ] WGS-10. Move the terrain service's suites onto function ground
 - [ ] WGS-6. Copy and draw generated ground
 - [ ] WGS-7. Read and edit a host-opened generated arena from Lua
+- [ ] WGS-11. Move the Lua terrain suites onto a host-opened function arena
 
 ## Epic contract
 
@@ -39,9 +43,10 @@ concrete precondition
   while a view crosses more ground than the bank holds; a chunk dropped and
   rebuilt reads the same, edits included, and no untouched ground reaches the
   disk; cell, column and surface reads, edits, discovery, snapshots and the
-  render input answer over generated ground as they do over a recipe that
-  describes the same ground; a bad generator answer fails its load with a typed
-  error; the arena reports the generator's tag.
+  render input answer over generated ground with the function's stacks and the
+  stored changes applied on top; a bad generator answer fails its load with a
+  typed error; the arena reports the generator's tag; no enabled test's
+  subject is the recipe, and every other terrain test stands on a function.
 - **Users and operators:** Widdershins, through the native terrain service and
   through Lua on an arena its host opened.
 - **Arc label:** None proposed.
@@ -283,8 +288,8 @@ Widdershins, where they can change without an engine change. C puts game
 design into the engine. D throws away the terrain service. A is the status quo
 and cannot reach a big world.
 
-The recipe stays. It becomes the simplest kind of source, for arenas, tests and
-Lua, beside the generated kind.
+Function plus changes is the system (D-8). The recipe stays in the code,
+frozen and unsupported, only so that existing playtests keep running.
 
 Two things from Synarchy should be carried over deliberately, and neither
 belongs in the engine: the two-stage shape (a compact foundation, then a pure
@@ -296,8 +301,10 @@ is outside it and needs its own bound.
 
 ### In scope
 
-- A generated kind of terrain source beside the recipe, in the pure kernel and
-  the terrain service.
+- A function source in the pure kernel and the terrain service, as the
+  supported kind (D-8).
+- Freezing the recipe: its own tests disabled, its contracts marked frozen and
+  unsupported, and every other terrain test moved onto a function.
 - Connectivity and discovery over it under D-2.
 - Generation as bounded work off the owner thread, and every read, edit,
   snapshot and render input over generated ground.
@@ -312,17 +319,17 @@ is outside it and needs its own bound.
 - A disk cache of generated chunks (D-4), engine generation helpers (D-5),
   generators written in Lua (D-6).
 - Sealed caves, overhangs and cave mouths in untouched generated ground (D-2).
+- Removing the recipe code or `api.terrain.open`, and any new recipe feature
+  (D-8). Moving Widdershins' yard onto a function is Widdershins' own tracker.
 - The support and falling rules of Widdershins 083.
 - Any new or raised cap, bank or budget figure (Q-8, Q-9).
 
 ## Proposals
 
-Not decisions. They are the engineering shape of D-1 and wait for the owner's
-signoff with readiness.
+Not decisions. They are the engineering shape of D-1; the owner is taking them
+one at a time. P-2 to P-6 await signoff.
 
-- **P-1. One source interface, two kinds.** A source answers "what is this
-  column's stack"; the recipe and a generator are the two kinds. Every read
-  path keeps one rule.
+- **P-1. One source interface.** Approved 2026-12-06 as amended: see D-8.
 - **P-2. The generator states its bounds.** The lowest and highest levels
   where anything varies, and its materials, up front. Reads that walk a column
   or look for a surface stay bounded without calling the function to find out.
@@ -353,8 +360,8 @@ Option B. Widdershins owns the generator, its seed, content, any foundation
 pass and its memory. The engine calls the function for the ground something
 needs and keeps the budget, drop and rebuild, and the edit file. The game
 promises that one tag always gives the same answer for the same column and
-that the function finishes. The recipe stays as the simple kind of source.
-A, C and D lost for the reasons under "Options".
+that the function finishes. What becomes of the recipe is D-8. A, C and D lost
+for the reasons under "Options".
 
 ### D-2. Untouched generated ground hides no sealed space
 
@@ -384,14 +391,44 @@ when a second consumer wants them.
 
 ### D-6. Only the game's Haskell code supplies a generator
 
-Lua and mods keep recipe tables. Lua may still read and edit a generated arena
-its host opened.
+Lua cannot supply a function. Its supported path is to read and edit an arena
+its host opened. `api.terrain.open` with a recipe table stays as frozen legacy
+(D-8).
 
 ### D-7. The engine answers "has anything here been edited?"
 
 Cheaply and whatever is loaded. Whether untouched generated ground counts as
 grounded is Widdershins' rule in 083; the owner's answer there is yes, and
 under D-2 it is sound by construction.
+
+### D-8. Function plus changes is the system; the recipe is frozen legacy
+
+Owner, 2026-12-06, approving P-1 as amended. Supersedes the "two kinds" wording
+of the first revision.
+
+- Every reader sees the function's stack for a column with the stored changes
+  applied on top. There is one source interface and every read path goes
+  through it.
+- A test or hand-made arena is a simple function (a flat one, or flat with
+  columns the game shapes inside its own function) plus terrain added and
+  removed by ordinary edits. Edits are the route for anything a function may
+  not produce under D-2: a buried cell removed by hand opens a space that
+  stays hidden until discovery reaches it (`T:971-973`).
+- Layers-and-patches and `api.terrain.open` stay in the code so that existing
+  playtests run. They are frozen (no new feature) and unsupported.
+- Tests whose subject is the recipe are disabled now: recipe validation and
+  limits, the up-front connectivity pass, Lua's recipe-table decoding. Every
+  other terrain test moves onto a function for its ground, as its path gains
+  function support.
+- No slice uses the recipe as its yardstick. Each proves its outcomes against
+  values its tests state.
+
+Rejected: keeping the recipe as a supported second kind; disabling every test
+that touches a recipe (most terrain coverage would be gone until rewritten);
+waiting until the arc's end to disable; removing `api.terrain.open`.
+
+Consequence: nothing verifies the recipe path after WGS-8 except a playtest
+that still uses it.
 
 ## Open questions
 
@@ -511,36 +548,85 @@ it does to the 16 MiB snapshot bank, come to the owner before WGS-6 is filed.
 
 Arc-level signals; issue acceptance is written during processing.
 
-- Equivalence: a recipe and a generator that describe the same ground give the
-  same cell, column, surface, snapshot and knowledge answers.
+- Each slice states the ground its test function makes and asserts the cell,
+  column, surface, snapshot and knowledge answers against values the test
+  states. The recipe is no yardstick (D-8).
 - Drop and rebuild: a chunk dropped and rebuilt reads the same, edits included,
   over a generator whose calls are counted to show untouched ground was
   regenerated and never stored.
 - A bad generator answer fails its load with a typed error and leaves the
   arena readable.
 - The arena reports the tag it was opened with.
-- A recipe arena behaves and costs as it does today at every slice.
+- The recipe path keeps compiling and is changed by no slice. Nothing verifies
+  it after WGS-8 (D-8).
 - Pure parts in `hetoimasia-terrain`'s suite, service parts in
-  `terrain-runtime`'s; test generators are small labelled fixtures, never game
-  content. Tests assert outcomes; generation time is reported, never asserted.
+  `terrain-runtime`'s; test functions are small labelled fixtures beside their
+  suite, never game content. Tests assert outcomes; generation time is
+  reported, never asserted.
+- A disabled test stays in the tree, names D-8 as its reason, and is not
+  counted as passing. The validation catalog and the quruntul adapter stay in
+  step with what is enabled.
 - Each slice updates the contract it changes (`T`, `R`, the Lua and render
   READMEs) and lands it with `docs-push`. No save format, migration or
   persisted compatibility is involved: the edit file is session-only.
 
 ## Delivery plan
 
-Order: WGS-1 can land at any time. WGS-2 to WGS-5 are the critical path, in
-order. WGS-6 and WGS-7 follow WGS-5 and are independent of each other. Until
-WGS-5, an edit of a generated arena is refused with a typed error, so every
-intermediate state is coherent.
+Order: WGS-1 can land at any time, and WGS-8 as soon as #836 has merged (see
+below). WGS-2, WGS-3, WGS-4 and WGS-5 are
+the critical path, in order. Each suite migration (WGS-9, WGS-10, WGS-11)
+follows the slices that give its package function support. WGS-6 and WGS-7
+follow WGS-5 and are independent of each other. Until WGS-5, an edit of a
+function arena is refused with a typed error, so every intermediate state is
+coherent. Slice identifiers are stable; WGS-8 to WGS-11 were added by D-8 and
+sit in work order, not numeric order.
+
+Interaction with the shape retirement in flight (#837, then #838, then #836),
+for the manager's ordering:
+
+- **#837** (corner point and ray queries) touches geometry only. No
+  interaction.
+- **#836** (remove the side shapes) changes recipe validation, cells,
+  replacements and Lua's recipe decoding, and its acceptance rests on the
+  recipe's own tests. WGS-8 disables exactly those tests, so WGS-8 lands
+  after #836 merges; before it, #836 would be changing code nothing checks.
+  #836 is a removal approved before the freeze, not a new recipe feature.
+- **WGS-2** edits the same cell and source modules as #836 and assumes corner
+  shapes only. It is cleanest after #836; before it, the two conflict in text,
+  not in meaning.
+- **#838** (draw corner shapes) rewrites `terrain-render-2d`'s catalog and
+  examples. WGS-6 moves those examples onto function ground and comes after
+  it.
+- **WGS-9, WGS-10, WGS-11** rewrite fixtures #836 also rewrites (side shapes
+  out of every fixture). They come after #836.
+- **WGS-1** touches none of these paths and can run beside the retirement.
+
+### WGS-8. Freeze the recipe and disable its own tests
+
+- **Outcome:** the recipe is marked frozen and unsupported, and no enabled test
+  has it as its subject.
+- **Scope:** disable the examples whose subject is recipe validation and
+  limits, the up-front connectivity pass and Lua's recipe-table decoding; mark
+  "Layered source", "Source connectivity" and `api.terrain.open` frozen legacy
+  in their contracts; keep the catalog, the planner and the quruntul adapter
+  in step. No recipe code changes.
+- **Phase:** 1
+- **Depends on:** `none` in this arc; lands after #836 merges
+- **Ordering:** `can land first`
+- **Relevant decisions:** D-8
+- **Acceptance signals:** the listed examples are reported disabled with D-8
+  as the reason, not as passing; every other terrain example still runs and
+  passes on its recipe fixture; the contracts say frozen and unsupported; the
+  recipe modules and the Lua open are byte-for-byte unchanged.
+- **Out of scope:** moving any fixture; removing code.
+- **Open questions:** `None`
 
 ### WGS-1. Answer "has anything here been edited?" from the edit file
 
 - **Outcome:** a game asks whether any cell of a set of chunks or columns has a
   stored change and gets an answer that does not depend on what is loaded.
-- **Scope:** one read of the terrain service over the committed edit file, for
-  a recipe arena today and any source later; bounded like a regional copy's
-  request.
+- **Scope:** one read of the terrain service over the committed edit file,
+  whatever the arena's source; bounded like a regional copy's request.
 - **Phase:** 1
 - **Depends on:** `none`
 - **Ordering:** `can land first`
@@ -554,22 +640,24 @@ intermediate state is coherent.
 
 ### WGS-2. Add the generated source kind to the pure terrain kernel
 
-- **Outcome:** the pure kernel has a second kind of source: a tag, a material
-  list, stated bounds and a function from a block of columns to their stacks.
-- **Scope:** the source interface (P-1), the stated bounds (P-2), the check of
+- **Outcome:** the pure kernel has the function source: a tag, a material
+  list, stated bounds and a function from a block of columns to their stacks,
+  behind the one source interface.
+- **Scope:** the source interface (D-8), the stated bounds (P-2), the check of
   an answer including the open-sky form (P-4, P-6), and cell, column, surface
   and materialize answers from a checked block plus changes.
 - **Phase:** 2
 - **Depends on:** `none`
 - **Ordering:** `critical path`
-- **Relevant decisions:** D-1, D-2, D-6
-- **Acceptance signals:** a generator and a recipe describing the same ground
-  give equal cell, column-run and highest-occupied answers, with and without
-  changes; each kind of bad answer (unknown material, invalid mask, unordered
-  or out-of-bounds stack, solid above a shaped cell or above air) is a typed
-  refusal naming the column; a surface read stays inside the stated bounds
-  without a call outside them; recipe behaviour is unchanged.
-- **Out of scope:** connectivity, discovery, the service, any thread.
+- **Relevant decisions:** D-1, D-2, D-8
+- **Acceptance signals:** over a flat function and one with shaped columns,
+  cell, column-run and highest-occupied answers equal the values the test
+  states, with and without changes; each kind of bad answer (unknown material,
+  invalid mask, unordered or out-of-bounds stack, solid above a shaped cell or
+  above air) is a typed refusal naming the column; a surface read stays inside
+  the stated bounds without a call outside them.
+- **Out of scope:** connectivity, discovery, the service, any thread; moving
+  existing suites (WGS-9).
 - **Open questions:** `None`
 
 ### WGS-3. Give a generated source its connectivity and discovery
@@ -583,17 +671,37 @@ intermediate state is coherent.
 - **Depends on:** WGS-2
 - **Ordering:** `critical path`
 - **Relevant decisions:** D-2
-- **Acceptance signals:** over a generator and a recipe describing the same
-  open-sky ground, `queryCell`, `presentation` and regional knowledge agree
-  before and after the same edits, a sealing replacement and its closure
-  included; preparing a generated source's connectivity calls the function
-  for no column; the report states the measured cost of a regional knowledge
-  plan over ground whose every column differs.
-- **Out of scope:** declared caves; any change to recipe connectivity.
+- **Acceptance signals:** over a function's open-sky ground, all untouched air
+  is known from the start; `queryCell`, `presentation` and regional knowledge
+  equal the values the test states before and after edits: a dig from the
+  surface, a buried cell removed by hand that stays unknown until a dig
+  reaches it, and a sealing replacement with its closure; preparing a function
+  source's connectivity calls the function for no column; the report states
+  the measured cost of a regional knowledge plan over ground whose every
+  column differs.
+- **Out of scope:** declared caves; any change to recipe connectivity; moving
+  existing suites (WGS-9).
 - **Open questions:** `None`. The cost above is the arc's known risk:
   discovery compresses its answers by leaning on the recipe's regularity
   (`T:1231-1240`). If the measurement shows a regional plan no longer fits its
   existing figures, the slice stops and brings the figure to the owner.
+
+### WGS-9. Move the terrain kernel's suites onto function ground
+
+- **Outcome:** every enabled example of `hetoimasia-terrain`'s suites stands on
+  a function source.
+- **Scope:** the query, changes, resident-detail, residency and discovery
+  examples that used a recipe as their ground; a sealed space a fixture
+  authored in its recipe is carved by the model's edits instead.
+- **Phase:** 2
+- **Depends on:** WGS-2, WGS-3, WGS-8
+- **Ordering:** `not on the critical path`
+- **Relevant decisions:** D-8
+- **Acceptance signals:** no enabled example of the package builds a recipe;
+  every example enabled before the slice is enabled after it and passes, or
+  is listed in the pull request as recipe-subject with its reason.
+- **Out of scope:** new behaviour; the service's suites.
+- **Open questions:** `None`
 
 ### WGS-4. Open, read and load an arena over a generator
 
@@ -628,14 +736,31 @@ intermediate state is coherent.
 - **Depends on:** WGS-4
 - **Ordering:** `critical path`
 - **Relevant decisions:** D-1, D-2
-- **Acceptance signals:** over a generator and a recipe describing the same
-  ground, the same edits give equal answers, receipts, revisions and knowledge;
-  an edited chunk evicted and reloaded reads equal; a cell restored to its
-  generated value leaves no stored run; no untouched ground is written to the
-  edit file.
+- **Acceptance signals:** over a function arena, a removal, a narrowing and a
+  replacement give the answers, receipts, revisions and knowledge the test
+  states; a flat arena shaped by hand through edits reads as built; an edited
+  chunk evicted and reloaded reads equal; a cell restored to its generated
+  value leaves no stored run; no untouched ground is written to the edit file.
 - **Out of scope:** the group replacement of the falling-groups design, which
-  inherits this path when it lands.
+  inherits this path when it lands; moving existing suites (WGS-10).
 - **Open questions:** `None`
+
+### WGS-10. Move the terrain service's suites onto function ground
+
+- **Outcome:** every enabled example of `hetoimasia-terrain-runtime`'s suites
+  stands on a function arena.
+- **Scope:** the service, store, storage and test-seam examples that opened a
+  recipe arena as their ground.
+- **Phase:** 3
+- **Depends on:** WGS-5, WGS-8
+- **Ordering:** `not on the critical path`
+- **Relevant decisions:** D-8
+- **Acceptance signals:** no enabled example of the package opens a recipe
+  arena; every example enabled before the slice is enabled after it and
+  passes, or is listed in the pull request as recipe-subject with its reason.
+- **Out of scope:** new behaviour.
+- **Open questions:** `None`. If the suite is too large for one reviewable
+  pull request, processing splits this slice by suite before filing.
 
 ### WGS-6. Copy and draw generated ground
 
@@ -650,7 +775,8 @@ intermediate state is coherent.
 - **Acceptance signals:** a regional copy of generated ground, edited and not,
   answers every cell as `cellAt` does at its revision; a counting generator
   shows no call from a reader of the copy or of the render input; the render
-  input equals that of a recipe describing the same ground.
+  input equals the values the test states; every enabled `terrain-render-2d`
+  example stands on a function.
 - **Out of scope:** GPU work; Widdershins' own streaming.
 - **Open questions:** Q-9, deliberately open, with its stop-and-ask rule.
 
@@ -658,14 +784,31 @@ intermediate state is coherent.
 
 - **Outcome:** a Lua instance attached to an arena its host opened over a
   generator reads and edits it through `api.terrain` unchanged.
-- **Scope:** the Lua terrain adapter over a generated arena; `api.terrain.open`
-  still takes only a recipe table.
+- **Scope:** the Lua terrain adapter over a host-published function arena;
+  `api.terrain.open` is untouched.
 - **Phase:** 4
 - **Depends on:** WGS-5
 - **Ordering:** `not on the critical path`
-- **Relevant decisions:** D-6
-- **Acceptance signals:** the adapter's read, edit and region examples pass
-  over a host-published generated arena; a Lua open with anything but a recipe
-  table is refused as today.
-- **Out of scope:** generators written in Lua.
+- **Relevant decisions:** D-6, D-8
+- **Acceptance signals:** new read, edit and region examples pass over a
+  host-published function arena, against values the tests state.
+- **Out of scope:** generators written in Lua; moving existing suites
+  (WGS-11).
+- **Open questions:** `None`
+
+### WGS-11. Move the Lua terrain suites onto a host-opened function arena
+
+- **Outcome:** every enabled Lua terrain example reaches its arena by
+  attaching to one the host opened over a function.
+- **Scope:** the `lua-engine` terrain examples that opened their arena with a
+  recipe table.
+- **Phase:** 4
+- **Depends on:** WGS-7, WGS-8
+- **Ordering:** `not on the critical path`
+- **Relevant decisions:** D-6, D-8
+- **Acceptance signals:** no enabled Lua terrain example calls
+  `api.terrain.open`; every example enabled before the slice is enabled after
+  it and passes, or is listed in the pull request as recipe-subject (the
+  open's own admission, naming and decoding) with its reason.
+- **Out of scope:** changing or removing `api.terrain.open`.
 - **Open questions:** `None`
