@@ -143,6 +143,7 @@ library backed
         Hetoimasia.Terrain.Runtime.Backed.Fault
         Hetoimasia.Terrain.Runtime.Backed.Gather
         Hetoimasia.Terrain.Runtime.Backed.Growth
+        Hetoimasia.Terrain.Runtime.Backed.LoadJob
         Hetoimasia.Terrain.Runtime.Backed.Port
         Hetoimasia.Terrain.Runtime.Backed.Probe
         Hetoimasia.Terrain.Runtime.Backed.Query

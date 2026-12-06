@@ -15,7 +15,7 @@ import Control.Monad.ST (stToIO)
 import qualified Data.ByteString.Short as SBS
 import Data.IORef (modifyIORef', newIORef, readIORef, writeIORef)
 import Data.Int (Int64)
-import Data.List (sort)
+import Data.List (nub, sort)
 import qualified Data.Map.Strict as Map
 import Data.Word (Word64)
 import System.IO.Unsafe (unsafePerformIO)
@@ -41,9 +41,10 @@ import Hetoimasia.Terrain.Runtime
   )
 import Hetoimasia.Terrain.Runtime.Settlement (TakeOutcome (..), arrivalEndpoint, columnWith, takeSTM)
 import qualified Hetoimasia.Terrain.Runtime.Store.Internal.Admission as A
-import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..))
+import Hetoimasia.Terrain.Residency (ArenaId (..), Cost (..), Revision (..), coverageBox, coverageUnion)
 import Hetoimasia.Terrain.Runtime.Backed.Backend (Closing (..))
 import Hetoimasia.Terrain.Runtime.Backed.Gather
+import Hetoimasia.Terrain.Runtime.Backed.LoadJob (columnsSegmentStats, realPieces, runJob)
 import Hetoimasia.Terrain.Runtime.Backed.RegionCopy
 import Hetoimasia.Terrain.Runtime.Backed.Surface (changesOfGathered, columnRunsGathered, surfaceHighest)
 import Hetoimasia.Terrain.Runtime.Backed.Txn (Io (..))
@@ -386,6 +387,50 @@ spec = describe "what a reader's overlay holds" $ do
       writing `shouldSatisfy` (<= fromIntegral reserved)
       gatheredOverlay ← retained 4 (const load)
       gatheredOverlay `shouldSatisfy` (<= fromIntegral reserved)
+
+  it "reads for a load the columns its coverage names, wherever its region is, as it reads them given one by one" $
+    H.withEnv $ \env → do
+      let ident = Scenes.identFor Scenes.yard
+          region = RegionCoord 1 (-1) 0
+          -- a column in each of the demand's four words, at both ends of two of them
+          named = [(0, 0), (3, 15), (4, 0), (7, 9), (8, 1), (11, 15), (12, 0), (15, 15)] ∷ [(Int, Int)]
+          at (lx, ly) = column (16 + lx) (ly - 16)
+          cover = foldr1 coverageUnion [either (error . show) id (coverageBox lx (lx + 1) ly (ly + 1) 0 1) | (lx, ly) ← named]
+          -- a record in every named column and in a column beside each, which a load must not read
+          recorded = [at (lx, ly') | (lx, ly) ← named, ly' ← [ly, if ly < 15 then ly + 1 else ly - 1]]
+          record n c = (D.KeyRun c 0, Just (D.runRecord 1 (D.RunValue (if even n then D.BodyAir else D.BodyMask (mask 3)) Nothing)))
+      backing ← H.openBacking env ident (hCfg (newH smallSpec ident))
+      let io = Io (H.envSvc env) backing ExplicitWork
+      (_, store) ← commitRecords env backing (newH smallSpec ident, hStore (newH smallSpec ident)) (zipWith record [0 ∷ Int ..] (sort recorded))
+      let gatheredBy started = do
+            (pinned, g0) ← either (fail . show) pure started
+            let loop g = do
+                  (g', p) ← stepGather io OwnerRunning pinned g
+                  case p of
+                    GMore → loop g'
+                    GBlocked wait → atomically wait >> loop g'
+                    GChanges changes count → pure (changes, count)
+                    _ → fail "the load's gather did not end with its overlay"
+            loop g0
+      listed ← gatheredBy (startGatherChanges store [(at c, 0, 1) | c ← named])
+      marked ← gatheredBy (startGatherLoad 1 region cover store)
+      (snd marked, changeColumnCount (fst marked)) `shouldBe` (8, 8)
+      marked `shouldBe` listed
+
+  it "does a load job's work a column at a time, with the resident detail and the cost of its pieces done together" $ do
+    let region = RegionCoord 0 0 0
+        box x0 x1 z0 z1 = either (error . show) id (coverageBox x0 x1 0 2 z0 z1)
+        -- two columns hold two intervals each and two hold one
+        cover = box 0 2 0 3 `coverageUnion` box 0 1 5 9 `coverageUnion` box 2 3 4 6
+    changes ← packed [(column x y, z, masked z) | x ← [0 .. 2], y ← [0, 1], z ← [1, 2, 7]]
+    pieces ← either fail pure (realPieces region cover)
+    -- detail already resident in some of those columns, and in one the job does not touch
+    (palette0, resident0) ← either (fail . show) pure (materializeColumns 32 source changes palette emptyResident [(column x 0, either (error . show) id (mkZRange 2 6)) | x ← [0, 2, 9]])
+    (palette1, resident1) ← either (fail . show) pure (materializeColumns 32 source changes palette0 resident0 pieces)
+    let touched = nub (map fst pieces)
+        (segments, payload, _) = columnsSegmentStats resident0 touched
+        (segments', payload', _) = columnsSegmentStats resident1 touched
+    runJob source changes palette0 resident0 region cover `shouldBe` Right (palette1, resident1, Cost (fromIntegral (length touched)) (segments' - segments) (payload' - payload))
 
   it "answers every cell of a full region of exact, masked and air cells from its packed runs, within the cost of its runs and columns" $ do
     let region = RegionCoord 0 0 0
