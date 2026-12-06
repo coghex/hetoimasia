@@ -467,7 +467,7 @@ stepGather io closing store g = case gFetch g of
           -- floor (a run that began below it may reach into it), up to the first run that starts at or past
           -- its top; only the runs that meet the range are kept
           let start = maybe (RangeFloor (KeyRun column from)) id (gStart g)
-           in case (if gProbe g then readerRangeFoldIn column store (gToken g) (gWindow g) start (gLimit g) else readerRangeFold store (gToken g) (gWindow g) TreeRuns start (gLimit g)) (absorb column from to) (steppedFrom g) of
+           in case (if gProbe g then readerRangeFoldIn column to store (gToken g) (gWindow g) start (gLimit g) else readerRangeFold store (gToken g) (gWindow g) TreeRuns start (gLimit g)) (absorb column from to) (steppedFrom g) of
                 Read stepped →
                   let done = if isNothing (gSink g) then flush column stepped else stepped
                       -- the column ends at the first record of another column after it, at a run past its range,

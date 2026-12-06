@@ -390,7 +390,7 @@ integritySpec = describe "records that break the rules of their history" $ do
       readTree h2 (\s tok w → readerRange s tok w TreeRuns (Plan.RangeFloor (KeyRun col z)) 4) >>= (`shouldSatisfy` refusedRead)
     readTree h2 (\s tok w → readerRange s tok w TreeRuns (Plan.RangeFrom (KeyRun col sepLo)) 4) >>= (`shouldSatisfy` refusedRead)
     -- the read of one column alone meets the same overlap, one record at a time, from either side of the boundary, and reads the sound tree sound
-    let scoped h start = readTree h (\s tok w → readerRangeFoldIn col s tok w start 1 (\acc key _ → key : acc) [])
+    let scoped h start = readTree h (\s tok w → readerRangeFoldIn col 10000 s tok w start 1 (\acc key _ → key : acc) [])
     scoped h1 (Plan.RangeFrom (KeyRun col (sepLo - 10))) >>= (`shouldBe` Right [KeyRun col (sepLo - 10)])
     scoped h2 (Plan.RangeFrom (KeyRun col (sepLo - 10))) >>= (`shouldSatisfy` refusedRead)
     scoped h2 (Plan.RangeFloor (KeyRun col (sepLo + 1))) >>= (`shouldSatisfy` refusedRead)
@@ -399,7 +399,7 @@ integritySpec = describe "records that break the rules of their history" $ do
         colAfter = either (error . show) id (mkColumn 3 4)
         -- two air runs that touch and name no void: one run left unjoined, before any replacement
         unjoined c = [(KeyRun c 0, Just (RecRun 1)), (KeyRun c 1, Just (RecRun 2))]
-        scoped h start = readTree h (\s tok w → readerRangeFoldIn col s tok w start 1 (\acc key _ → key : acc) [])
+        scoped h start = readTree h (\s tok w → readerRangeFoldIn col 100 s tok w start 1 (\acc key _ → key : acc) [])
         plain h start = readTree h (\s tok w → readerRangeFold s tok w TreeRuns start 1 (\acc key _ → key : acc) [])
     -- after: the requested column holds nothing and the only runs sorted past it are the broken pair
     h ← commitWith False (newH smallSpec ident) (unjoined colAfter)
@@ -410,6 +410,20 @@ integritySpec = describe "records that break the rules of their history" $ do
     plain h2 (Plan.RangeFloor (KeyRun col 10)) >>= (`shouldSatisfy` refusedRead)
     scoped h2 (Plan.RangeFloor (KeyRun col 10)) >>= (`shouldBe` Right [KeyRun col 40])
     -- the pair is still refused by a read that names its own column
-    readTree h (\s tok w → readerRangeFoldIn colAfter s tok w (Plan.RangeFrom (KeyRun colAfter 1)) 1 (\acc key _ → key : acc) []) >>= (`shouldSatisfy` refusedRead)
+    readTree h (\s tok w → readerRangeFoldIn colAfter 32 s tok w (Plan.RangeFrom (KeyRun colAfter 1)) 1 (\acc key _ → key : acc) []) >>= (`shouldSatisfy` refusedRead)
+  it "reads one column below a level ceiling: a pair wholly above it is not looked at, and the run after the last one read is" $ do
+    let scoped ceil h start = readTree h (\s tok w → readerRangeFoldIn col ceil s tok w start 1 (\acc key _ → key : acc) [])
+        -- two air runs that touch and name no void, above the levels asked for
+        above = [(KeyRun col 64, Just (RecRun 65)), (KeyRun col 65, Just (RecRun 66))]
+    h ← commitWith False (newH smallSpec ident) ([(KeyRun col 4, Just (RecRun 8))] <> above)
+    -- the pair is refused when it is read: by the plain read from its own start and by a ceiling above it
+    readTree h (\s tok w → readerRangeFold s tok w TreeRuns (Plan.RangeFrom (KeyRun col 64)) 1 (\acc key _ → key : acc) []) >>= (`shouldSatisfy` refusedRead)
+    scoped 66 h (Plan.RangeAfter (KeyRun col 4)) >>= (`shouldSatisfy` refusedRead)
+    -- below a ceiling under it, the read ends before it, from the floor and after the run read
+    scoped 32 h (Plan.RangeFloor (KeyRun col 0)) >>= (`shouldBe` Right [KeyRun col 4])
+    scoped 32 h (Plan.RangeAfter (KeyRun col 4)) >>= (`shouldBe` Right [])
+    -- a run below the ceiling that touches the next run, which is above it, is still checked against it: one run left unjoined
+    h2 ← commitWith False (newH smallSpec ident) [(KeyRun col 30, Just (RecRun 32)), (KeyRun col 32, Just (RecRun 33))]
+    scoped 32 h2 (Plan.RangeFloor (KeyRun col 31)) >>= (`shouldSatisfy` refusedRead)
   where
     treeOfKeyFor = \case KeyRun _ _ → TreeRuns; KeyLink _ → TreeLinks; KeyTodo _ → TreeTodo; KeyArea _ → error "no tree holds an area"

@@ -1916,20 +1916,19 @@ rangeRecords win hdr rootFor tree start limit = reverse <$> rangeFold win hdr ro
 rangeFold ∷ Window → Header → (TreeId → Maybe PageNo) → TreeId → RangeStart → Int → (a → RecordKey → Record → a) → a → Either Stop a
 rangeFold = rangeFoldIn Nothing
 
--- | 'rangeFold' of the runs of ONE column ('Just'): the read looks at no record of another column, so a contradiction among the runs
--- of one before it or after it cannot touch the answer. A floor that lands on another column's last run is not the start: the
--- read then starts at the column's own first key at or above the level. The read ends before the column's successor, so a record
--- past the last the step asks for in the column is still the lookahead that checks it, across a boundary between leaves as in
--- 'rangeFold'.
-rangeFoldIn ∷ Maybe Column → Window → Header → (TreeId → Maybe PageNo) → TreeId → RangeStart → Int → (a → RecordKey → Record → a) → a → Either Stop a
+-- | 'rangeFold' of the runs of ONE column below a level ceiling ('Just' the column and the exclusive ceiling): the read looks at no record
+-- of another column, and none that starts at or above the ceiling, so a contradiction among the runs of one before it or after it, or wholly
+-- above the levels asked for, cannot touch the answer. A floor that lands on another column's last run is not the start: the read then
+-- starts at the column's own first key at or above the level. A record past the last the step asks for, below the ceiling, is still the
+-- lookahead that checks it; when the ceiling ends the read first, the run after the last one handed on is read and checked against it
+-- alone ('followsFit'), across a boundary between leaves as in 'rangeFold'.
+rangeFoldIn ∷ Maybe (Column, Int64) → Window → Header → (TreeId → Maybe PageNo) → TreeId → RangeStart → Int → (a → RecordKey → Record → a) → a → Either Stop a
 rangeFoldIn scope win hdr rootFor tree start limit step initial = do
   -- the boundary order also holds what indexes its areas
   let isRecord k = tree /= TreeOrder || isAreaKey k
-      inScope k = maybe True (\c → BS.take 16 k == columnBytes c) scope
-      -- the first key past the column's: its 16 leading bytes, one greater
-      columnEnd = scope >>= \c →
-        let (low, ones) = BS.spanEnd (== 0xFF) (columnBytes c)
-         in if BS.null low then Nothing else Just (BS.concat [BS.init low, BS.singleton (BS.last low + 1), BS.map (const 0) ones])
+      inScope k = maybe True (\(c, _) → BS.take 16 k == columnBytes c) scope
+      -- the first key that is not the column's below the ceiling: the ceiling's own key, which no run below it reaches
+      columnEnd = scope >>= \(c, ceiling') → Just (encodeKey (KeyRun c ceiling'))
   (strict, from) ← case start of
     RangeFrom k → pure (False, encodeKey k)
     RangeAfter k → pure (True, encodeKey k)
@@ -1938,7 +1937,11 @@ rangeFoldIn scope win hdr rootFor tree start limit step initial = do
       pure (False, maybe (encodeKey k) fst (mfilter (\(fk, _) → isRecord fk && inScope fk) floorAt))
   -- one entry past the limit is walked to, for the runs tree: it is only checked against the last record handed to the step
   let wanted = if limit <= 0 then 0 else if tree == TreeRuns then limit + 1 else limit
-  (Scan _ _ folded, _) ← runM (foldKeys tree (fmap Disk (rootFor tree)) strict from (if tree == TreeOrder then Just (BS.singleton (areaTag + 1)) else columnEnd) wanted entry (Scan 0 Nothing initial)) (newEdit 0 win)
+  (Scan seen lastRun folded, _) ← runM (foldKeys tree (fmap Disk (rootFor tree)) strict from (if tree == TreeOrder then Just (BS.singleton (areaTag + 1)) else columnEnd) wanted entry (Scan 0 Nothing initial)) (newEdit 0 win)
+  -- no lookahead was read: the ceiling, or the end of the column or tree, ended the read before it, and the run after the last is checked alone
+  case (scope, lastRun) of
+    (Just _, Just (col, run)) | seen <= limit → followsFit win hdr rootFor col run
+    _ → Right ()
   Right folded
   where
     entry (Scan n previous acc) k v

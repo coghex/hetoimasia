@@ -1416,7 +1416,7 @@ data St = St
     -- ends the build to the end of its delivery (the snapshot staged or dropped). Written by the owner
     -- thread only; read by whatever ends the request (cancellation, retirement, a client's end, a
     -- closure), which leaves the borrow to the owner while it is here. Emptied when the owner ends.
-    stateDelivering ∷ !(Set RequestId)
+    stateDelivering ∷ !(Map RequestId (Maybe Int))
   , -- | The pin credits of reads whose runs are being delivered: a read's credit is held until its delivery ends, after the gather itself is gone. Owner thread
     -- only; every one is released by the 'finally' that ends its delivery. Emptied when the owner ends.
     stateDeliveryGrants ∷ !Int
@@ -1533,7 +1533,7 @@ initialState config limits =
     , stateBorrowers = 0
     , stateSnapshots = Map.empty
     , stateRegional = Map.empty
-    , stateDelivering = Set.empty
+    , stateDelivering = Map.empty
     , stateDeliveryGrants = 0
     , stateFreed = False
     , stateDispatchIdle = False

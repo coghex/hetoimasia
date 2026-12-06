@@ -177,7 +177,7 @@ retireBackedSTM svc = do
       , stateOpens = Map.empty
       , stateCompiling = Nothing
       , stateLoadJobs = Map.empty
-      , stateDelivering = Set.empty
+      , stateDelivering = Map.empty
       , stateDeliveryGrants = 0
       }
   -- the builds and deliveries are forgotten: a regional borrow whose request ended while either ran is

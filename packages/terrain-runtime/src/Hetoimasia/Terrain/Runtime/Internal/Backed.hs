@@ -831,9 +831,10 @@ stepGatherTask svc key deliver = do
                 GatheredChanges {} → True
                 _ → False
               delivering = case (key, result) of
-                (GatherRequest rid, GatheredRegions {}) → Just rid
+                (GatherRequest rid, GatheredRegions {}) → Just (rid, Nothing)
                 -- an edited read's flags are delivered under its request's record as well
-                (GatherRequest rid, GatheredEdited {}) → Just rid
+                -- with the number of regions it answers for, which its record in the retained bank is charged for
+                (GatherRequest rid, GatheredEdited edited _ _) → Just (rid, Just (length edited))
                 _ → Nothing
           atomically $ do
             s ← readSt svc
@@ -848,14 +849,14 @@ stepGatherTask svc key deliver = do
             -- a regional borrow whose request ended while this build ran is released now it has drained, or
             -- once its delivery ends
             case (key, delivering) of
-              (_, Just rid) → modifySt svc (\s' → s' {stateDelivering = Set.insert rid (stateDelivering s')})
+              (_, Just (rid, regions)) → modifySt svc (\s' → s' {stateDelivering = Map.insert rid regions (stateDelivering s')})
               (GatherRequest rid, Nothing) → releaseOrphanedSTM svc rid
               (GatherJob _, Nothing) → pure ()
             markFreed svc
-          deliver result `finally` (forM_ delivering (\rid → atomically (endDelivery rid)) >> when holdsGrant (atomically (modifySt svc (\s' → s' {stateDeliveryGrants = stateDeliveryGrants s' - 1}) >> modifyTVar' (serviceEditBank svc) (releaseCredit (gatherGrant task)) >> markFreed svc)))
+          deliver result `finally` (forM_ delivering (\(rid, _) → atomically (endDelivery rid)) >> when holdsGrant (atomically (modifySt svc (\s' → s' {stateDeliveryGrants = stateDeliveryGrants s' - 1}) >> modifyTVar' (serviceEditBank svc) (releaseCredit (gatherGrant task)) >> markFreed svc)))
   where
     endDelivery rid = do
-      modifySt svc (\s → s {stateDelivering = Set.delete rid (stateDelivering s)})
+      modifySt svc (\s → s {stateDelivering = Map.delete rid (stateDelivering s)})
       releaseOrphanedSTM svc rid
       markFreed svc
     persists conds = \case

@@ -1200,7 +1200,7 @@ releaseReq svc rid req = do
 editedRequestEnded ∷ Service → RequestId → Req → STM ()
 editedRequestEnded svc rid req = do
   st <- readSt svc
-  when (Map.member (GatherRequest rid) (stateGathers st) || Set.member rid (stateDelivering st)) $
+  when (Map.member (GatherRequest rid) (stateGathers st) || Map.member rid (stateDelivering st)) $
     modifySt svc (\s → s {stateEditedHeld = Map.insert rid (recordBytesOf (reqCmd req)) (stateEditedHeld s)})
 
 -- | A regional snapshot's request has left the table. A borrow its request still owns (pending, or a
@@ -1213,7 +1213,7 @@ regionalRequestEnded svc rid hid = do
   forM_ (Map.lookup hid (stateRegional st)) $ \rec → case regionalOwner rec of
     OwnedByRequest owner
       | owner == rid →
-          if Map.member (GatherRequest rid) (stateGathers st) || Set.member rid (stateDelivering st)
+          if Map.member (GatherRequest rid) (stateGathers st) || Map.member rid (stateDelivering st)
             then modifySt svc (\s → s {stateRegional = Map.insert hid rec {regionalOwner = Orphaned rid} (stateRegional s)})
             else releaseRegionalSTM svc hid
     _ → pure ()
@@ -1747,12 +1747,12 @@ releaseSnapshotSTM svc hid =
 -- and holds to the accounting model. An empty list means the state is coherent.
 -- | The records a cancelled edited read still owes the retained bank, from what holds them and not from what was charged: each
 -- outstanding build of regions whose request has left the table owes the record of the regions it was asked about, and each
--- delivery of such a request, whose flags are held by the owner, owes one the amount of which only its charge knows ('Nothing').
-editedRecordsOwed ∷ St → Map.Map RequestId (Maybe Word64)
+-- delivery of such a request, which carries the number of regions whose flags the owner holds, owes the record of that many.
+editedRecordsOwed ∷ St → Map.Map RequestId Word64
 editedRecordsOwed st =
   Map.union
     ( Map.fromList
-        [ (rid, Just (R.commandRecordBytes (4 * fromIntegral (buildRegionCount b))))
+        [ (rid, R.commandRecordBytes (4 * fromIntegral (buildRegionCount b)))
         | (GatherRequest rid, task) ← Map.toList (stateGathers st)
         , RegionalRead b ← [gatherRun task]
         , buildProbing b
@@ -1760,18 +1760,15 @@ editedRecordsOwed st =
         ]
     )
     ( Map.fromList
-        [ (rid, Nothing)
-        | rid ← Set.toList (stateDelivering st)
+        [ (rid, R.commandRecordBytes (4 * fromIntegral regions))
+        | (rid, Just regions) ← Map.toList (stateDelivering st)
         , not (Map.member rid (stateRequests st))
-        , not (any (\rec → regionalOwner rec == Orphaned rid) (Map.elems (stateRegional st)))
         ]
     )
 
 -- | Whether the records held for cancelled edited reads are exactly the ones their builds and deliveries owe.
-editedHeldAgrees ∷ St → Map.Map RequestId (Maybe Word64) → Bool
-editedHeldAgrees st owed =
-  Map.keysSet (stateEditedHeld st) == Map.keysSet owed
-    && and [maybe True (== held) amount | (rid, amount) ← Map.toList owed, Just held ← [Map.lookup rid (stateEditedHeld st)]]
+editedHeldAgrees ∷ St → Map.Map RequestId Word64 → Bool
+editedHeldAgrees st owed = stateEditedHeld st == owed
 
 invariants ∷ Config → St → [String]
 invariants config st =
@@ -1847,7 +1844,7 @@ invariants config st =
        | (hid, rec) <- Map.toList (stateRegional st)
        , case regionalOwner rec of
            OwnedByRequest rid → maybe True (\req → case reqCmd req of CRegions _ h → h /= hid; _ → True) (Map.lookup rid (stateRequests st))
-           Orphaned rid → Map.member rid (stateRequests st) || not (Map.member (GatherRequest rid) (stateGathers st) || Set.member rid (stateDelivering st))
+           Orphaned rid → Map.member rid (stateRequests st) || not (Map.member (GatherRequest rid) (stateGathers st) || Map.member rid (stateDelivering st))
            OwnedByHolder → isNothing (regionalFootprint rec)
        ]
   where
