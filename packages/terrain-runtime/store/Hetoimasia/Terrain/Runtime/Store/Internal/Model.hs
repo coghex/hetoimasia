@@ -149,7 +149,6 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Model
   , readerFloorRun
   , readerRange
   , readerRangeFold
-  , readerRangeFoldBelow
   , PinRefusal (..)
   , readerProviderFor
   , readerCheckpoint
@@ -1217,10 +1216,6 @@ readerRange s tok win tree start limit = withPins s tok win (\p → rangeRecords
 -- | 'readerRange' as a strict fold over the records ('rangeFold'): no list of decoded records is made.
 readerRangeFold ∷ Store → ReaderToken → Window → TreeId → RangeStart → Int → (a → RecordKey → Record → a) → a → ReadOutcome a
 readerRangeFold s tok win tree start limit step initial = withPins s tok win (\p → rangeFold (pinView s p win) (pinHeader p) (rootsOfPins p) tree start (min limit maxRangeRecords) step initial)
-
--- | 'readerRangeFold' that stops before a key ('rangeFoldBelow').
-readerRangeFoldBelow ∷ Store → ReaderToken → Window → TreeId → RangeStart → RecordKey → Int → (a → RecordKey → Record → a) → a → ReadOutcome a
-readerRangeFoldBelow s tok win tree start end limit step initial = withPins s tok win (\p → rangeFoldBelow (Just end) (pinView s p win) (pinHeader p) (rootsOfPins p) tree start (min limit maxRangeRecords) step initial)
 
 -- | The most records one ranged read returns.
 maxRangeRecords ∷ Int

@@ -669,6 +669,7 @@ startGatherFor svc key aid what = do
   case Map.lookup aid (stateArenas st) of
     Just arena
       | not (Map.member key (stateGathers st))
+      , liveRequest st
       , canStartGather (gathersPerArena (serviceConfig svc)) st adm aid
       , Right (grant, adm') ← A.reserve A.Foreground (pinCredits aid) adm
       , Right (store', run) ← begin arena → do
@@ -678,6 +679,12 @@ startGatherFor svc key aid what = do
           pure True
     _ → pure False
   where
+    -- a read of whether regions hold a change is installed only for a request the table still holds, decided in this very
+    -- transaction: one cancelled since the owner chose it would otherwise start a build holding the regions it names with no
+    -- charge for them ('editedRequestEnded' charges only what it finds installed)
+    liveRequest st = case (key, what) of
+      (GatherRequest rid, ReadEdited _) → Map.member rid (stateRequests st)
+      _ → True
     begin arena = case what of
       ReadRuns columns cap → fmap RunsRead <$> startGatherCapped (keptPinLimit cap (length columns)) cap (arenaStore arena) columns
       ReadLoad region cover → fmap RunsRead <$> startGatherLoad (extentLevels (serviceConfig svc)) region cover (arenaStore arena)
@@ -825,6 +832,8 @@ stepGatherTask svc key deliver = do
                 _ → False
               delivering = case (key, result) of
                 (GatherRequest rid, GatheredRegions {}) → Just rid
+                -- an edited read's flags are delivered under its request's record as well
+                (GatherRequest rid, GatheredEdited {}) → Just rid
                 _ → Nothing
           atomically $ do
             s ← readSt svc

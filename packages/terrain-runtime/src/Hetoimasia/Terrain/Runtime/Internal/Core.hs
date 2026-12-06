@@ -680,7 +680,7 @@ limitRows config st =
   , LimitRow "views" (w (configMaxViews config)) (w (Map.size (stateViews st))) (sum [w (Set.size (clientViews c)) | c ← Map.elems (stateClients st)])
   , LimitRow "clients" (w (configMaxClients config)) (w (Map.size (stateClients st))) (w (length (Map.keys (stateClients st))))
   , LimitRow "command slots" slotLimit (fromIntegral (R.slotInUse model R.CommandSlot) + w (slotsHeldHere st)) (w (length [() | req ← requestsAndGhosts, reqModel req]) + sum (map slotOf requestsAndGhosts))
-  , LimitRow "retained bank" (configRetainedBytes config) (retainedBankUse st) (sum [bytes | (_, bytes) ← Map.elems (rwHolds (stateWork st))] + sum [bytes | (_, bytes) ← Map.elems (rwRegional (stateWork st))] + sum (map recordOf requestsAndGhosts) + receiptHeld)
+  , LimitRow "retained bank" (configRetainedBytes config) (retainedBankUse st) (sum [bytes | (_, bytes) ← Map.elems (rwHolds (stateWork st))] + sum [bytes | (_, bytes) ← Map.elems (rwRegional (stateWork st))] + sum (Map.elems (stateEditedHeld st)) + sum (map recordOf requestsAndGhosts) + receiptHeld)
   ]
   where
     model = stateModel st

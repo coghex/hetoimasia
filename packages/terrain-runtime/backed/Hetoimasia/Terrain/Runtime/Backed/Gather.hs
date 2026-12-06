@@ -126,7 +126,6 @@ import Hetoimasia.Terrain.Runtime.Store.Internal.Model
   , acquireReader
   , maxRangeRecords
   , readerRangeFold
-  , readerRangeFoldBelow
   , readerVersion
   , readerWindow
   , releaseReader
@@ -372,10 +371,11 @@ gatherOnPin ∷ Int → ReaderToken → Word64 → Window → Map PageNo Conditi
 gatherOnPin pin token version window refused cap columns = Gather token window (Listed columns) Nothing pin maxRangeRecords 0 0 [] Nothing cap 0 columns Nothing version False refused False False (pure ())
 
 -- | A gather on a pin its caller already holds, asking only whether any of the columns holds a run that changes a cell within its
--- levels. It reads ONE RECORD A STEP, so it decodes no record it does not need: the run at or below the range's floor (which may
--- reach into it), then each next record until one starts at or past the range's top or another column begins. It keeps the first
--- run that changes a cell, alone, and then reads no further: what it holds is one run, whatever the columns hold. The window it
--- is given may pin @pin@ pages, which the caller makes the reader's credit less that one run.
+-- levels. It reads ONE RECORD A STEP through the fold every other column read uses, so it validates exactly what they validate:
+-- the run at or below the range's floor (which may reach into it), then each next record until one starts at or past the range's
+-- top or another column begins. It keeps the first run that changes a cell, alone, and then reads no further: what it holds is
+-- one run, whatever the columns hold. The window it is given may pin @pin@ pages, which the caller makes the reader's credit less
+-- that one run.
 probeOnPin ∷ Int → ReaderToken → Word64 → Window → Map PageNo Condition → [(Column, Int64, Int64)] → Gather
 probeOnPin pin token version window refused columns = (gatherOnPin pin token version window refused 1 columns) {gProbe = True, gLimit = 1}
 
@@ -466,7 +466,7 @@ stepGather io closing store g = case gFetch g of
           -- floor (a run that began below it may reach into it), up to the first run that starts at or past
           -- its top; only the runs that meet the range are kept
           let start = maybe (RangeFloor (KeyRun column from)) id (gStart g)
-           in case (if gProbe g then readerRangeFoldBelow store (gToken g) (gWindow g) TreeRuns start (KeyRun column to) (gLimit g) else readerRangeFold store (gToken g) (gWindow g) TreeRuns start (gLimit g)) (absorb column from to) (steppedFrom g) of
+           in case readerRangeFold store (gToken g) (gWindow g) TreeRuns start (gLimit g) (absorb column from to) (steppedFrom g) of
                 Read stepped →
                   let done = if isNothing (gSink g) then flush column stepped else stepped
                       -- the column ends at the first record of another column after it, at a run past its range,

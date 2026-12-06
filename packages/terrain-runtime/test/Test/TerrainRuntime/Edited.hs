@@ -281,7 +281,7 @@ heldAtCap =
 
 -- | What a cancelled read's build still holds stays charged until the build has drained.
 cancelled ∷ Spec
-cancelled =
+cancelled = describe "a cancelled read" $ do
   it "decides a cancellation at once but keeps the request's record charged until its read in flight has drained" $ do
     storage ← H.newProbe
     withServiceSeam quiet defaultConfig alwaysAdmitting noProbe (H.seamFor storage) $ \svc → do
@@ -298,10 +298,35 @@ cancelled =
         settledOf host >>= (`shouldBe` [Cancelled])
         -- decided; the read still holds the regions it names and what it has found, so its record stays charged
         sum . map snd <$> bankHeld svc >>= (`shouldBe` base + 128 + 32 * 4 * 2)
+        inspectInvariants svc >>= (`shouldBe` [])
         H.openGate firstRead
         waitDrain (backedAtRestSTM svc >>= check)
         sum . map snd <$> bankHeld svc >>= (`shouldBe` base)
         settledOf host >>= (`shouldBe` [Cancelled])
+      settleChecks svc
+  it "keeps the record charged while the owner delivers the flags it found, and returns it once the delivery has ended" $ do
+    gate ← newDisarmedGate
+    let delivering = \case PointGathered {} → True; _ → False
+    withGatedServiceUsing (gatedProbe delivering gate) gate $ \svc → do
+      (_, lease) ← openMain svc "main"
+      removed svc lease inside
+      drained svc lease
+      base ← sum . map snd <$> bankHeld svc
+      armGate gate
+      host ← newHost True
+      request ← okOf (editedWith svc (hostEndpoint svc Nothing host) lease [edited', above])
+      -- the read has ended and the owner holds its flags, before it stages them
+      awaitReached gate
+      cancel svc request >>= (`shouldBe` CancelWon)
+      settledOf host >>= (`shouldBe` [Cancelled])
+      sum . map snd <$> bankHeld svc >>= (`shouldBe` base + 128 + 32 * 4 * 2)
+      inspectInvariants svc >>= (`shouldBe` [])
+      disarmGate gate
+      openGate gate
+      -- the delivery ends after the read has left the table of gathers: wait for the bank itself
+      waitDrain (inspectRetainedChargesSTM svc >>= \(use, _) → check (toInteger use == base))
+      sum . map snd <$> bankHeld svc >>= (`shouldBe` base)
+      settledOf host >>= (`shouldBe` [Cancelled])
       settleChecks svc
 
 residencyAndRevisions ∷ Spec
