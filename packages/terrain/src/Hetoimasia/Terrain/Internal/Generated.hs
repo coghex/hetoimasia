@@ -51,17 +51,19 @@ module Hetoimasia.Terrain.Internal.Generated
   , groundRuns
   , groundRunsUnder
   , Stream (..)
+  , streamList
   , groundHighest
   , groundHighestOf
   ) where
 
-import Control.Applicative ((<|>))
 import Data.Array (Array, bounds, listArray, (!))
+import Data.Bits (xor)
+import Data.Char (ord)
 import Data.Int (Int64)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
-import Data.Word (Word8)
+import Data.Word (Word64, Word8)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..))
 import Hetoimasia.Terrain.Internal.Cell
 import Hetoimasia.Terrain.Internal.Changes (ChangeRun (..), Changes, Replacement (..), replacedIn, replacedSpan)
@@ -174,6 +176,8 @@ data GeneratedSource = GeneratedSource
   , gsBelow ∷ !Cell
   , gsLowest ∷ !Int64
   , gsHighest ∷ !Int64
+  , gsFingerprint ∷ !Word64
+  -- ^ What a packed chunk must carry to be this source's: its declared materials, below material and levels.
   , gsSky ∷ Column → Integer
   , gsChunk ∷ RegionCoord → Word8 → Word8 → [RawStretch]
   }
@@ -206,8 +210,9 @@ mkGenerated spec = do
       position material = fromEnum material - fromEnum (minBound ∷ m)
       listed index = index >= 0 && index < count
   if listed (position (genBelowMaterial spec)) then pure () else Left GeneratedBelowMaterialUnlisted
-  lowest ← level GeneratedLowestOutside (genLowest spec)
-  highest ← level GeneratedHighestOutside (genHighest spec)
+  lowest ← level axisMaxValue GeneratedLowestOutside (genLowest spec)
+  -- the highest level is an exclusive endpoint: one past the top supported level leaves the top level free to hold a solid
+  highest ← level (axisMaxValue + 1) GeneratedHighestOutside (genHighest spec)
   if lowest > highest then Left (GeneratedLowestAboveHighest (genLowest spec) (genHighest spec)) else pure ()
   pure
     GeneratedSource
@@ -216,6 +221,7 @@ mkGenerated spec = do
       , gsBelow = CornerSolid (table ! position (genBelowMaterial spec)) (keyCorner (generatedShapeKey FullBlock))
       , gsLowest = lowest
       , gsHighest = highest
+      , gsFingerprint = declarationFingerprint identifiers (table ! position (genBelowMaterial spec)) lowest highest
       , gsSky = genSkyLevel spec
       , gsChunk = \region x y → map (raw position) (genChunk spec region x y)
       }
@@ -229,13 +235,19 @@ mkGenerated spec = do
           if Set.member identifier seen
             then Left (GeneratedDuplicateMaterialId index text)
             else go (Set.insert identifier seen) (identifier : acc) rest
-    -- Both ends may be one past the highest supported level.
-    level refuse value
-      | value < axisMinValue || value > axisMaxValue + 1 = Left (refuse value)
+    level top refuse value
+      | value < axisMinValue || value > top = Left (refuse value)
       | otherwise = Right (fromInteger value ∷ Int64)
     raw position = \case
       AirStretch thickness → RawAir thickness
-      SolidStretch thickness material shape → RawSolid thickness (position material) (generatedShapeKey shape)
+      SolidStretch thickness material shape → material `seq` RawSolid thickness (position material) (generatedShapeKey shape)
+
+-- | A hash of what makes a chunk this source's: FNV-1a over the declared identifiers, the below material and the levels.
+declarationFingerprint ∷ [MaterialId] → MaterialId → Int64 → Int64 → Word64
+declarationFingerprint materials below lowest highest = foldl' step 14695981039346656037 text
+  where
+    text = concatMap ((<> "\0") . materialIdString) materials <> materialIdString below <> "\0" <> show (lowest, highest)
+    step h c = (h `xor` fromIntegral (ord c)) * 1099511628211
 
 -- ---------------------------------------------------------------------------
 -- Packed chunks
@@ -248,6 +260,7 @@ data Runs = NoRuns | Runs !Int !Cell !Runs
 -- after the checks of 'packChunk'; air above a column's last stretch is a run of air.
 data PackedChunk = PackedChunk
   { chunkRegion ∷ !RegionCoord
+  , chunkFingerprint ∷ !Word64
   , chunkColumns ∷ !(Array Int Runs)
   }
 
@@ -304,7 +317,7 @@ packChunk g region@(RegionCoord rx ry rz)
     base = toInteger rz * 32
     columns ∷ Int → [Runs] → Either ChunkFailure PackedChunk
     columns !index acc
-      | index == 256 = Right $! PackedChunk region (listArray (0, 255) (reverse acc))
+      | index == 256 = Right $! PackedChunk region (gsFingerprint g) (listArray (0, 255) (reverse acc))
       | otherwise = do
           let (lx, ly) = index `divMod` 16
               column = Column (AxisCoord (rx * 16 + fromIntegral lx)) (AxisCoord (ry * 16 + fromIntegral ly))
@@ -407,7 +420,10 @@ baseStep v z
   | z >= skyLevel = (skyLevel, topExclusive, Got Air)
   | otherwise = case Map.lookup region held of
       Nothing → (chunkBase, chunkBase + 32, Blocked (ChunkNeeded region))
-      Just chunk → runAt chunkBase (chunkColumns chunk ! viewIndex v)
+      Just chunk
+        | chunkFingerprint chunk == gsFingerprint g → runAt chunkBase (chunkColumns chunk ! viewIndex v)
+        -- a chunk another source packed is not this source's chunk
+        | otherwise → (chunkBase, chunkBase + 32, Blocked (ChunkNeeded region))
   where
     g = viewGenerated v
     Chunks held = viewChunks v
@@ -443,10 +459,21 @@ groundStep ∷ HeldSource → Column → Changes → Int64 → (Int64, Int64, Gr
 groundStep held column changes = stepWith (view held column) (replacedSpan (replacedIn changes column))
 
 stepWith ∷ View → (Int64 → Span ChangeRun) → Int64 → (Int64, Int64, GroundCell)
-stepWith v retained z = (max blo (spanLo r), min bhi (spanHi r), maybe source (resolve source) (spanValue r))
+stepWith v retained z = case spanValue r >>= independent of
+  -- a retained run that fixes its own cell ends where it ends, whatever the ground under it
+  Just cell → (spanLo r, spanHi r, Got cell)
+  Nothing → (max blo (spanLo r), min bhi (spanHi r), maybe source (resolve source) (spanValue r))
   where
     (blo, bhi, source) = baseStep v z
     r = retained z
+
+-- | The cell a retained run gives whatever the ground under it holds, if it is one that does not read the ground.
+independent ∷ ChangeRun → Maybe Cell
+independent = \case
+  Tagged ReplaceAir → Just Air
+  Tagged (ReplaceMask mask) | cornerMaskValue mask == 0 → Just Air
+  Tagged (ReplaceMask _) → Nothing
+  Exact exact → Just exact
 
 answer ∷ GroundCell → Either GroundFailure Cell
 answer = \case
@@ -495,12 +522,20 @@ groundRunsUnder held column lo hi = coalesceStream . go lo
           let (_, stop, source) = baseStep v z
            in case dropWhile (\(_, end, _) → end <= z) runs of
                 remaining@((from, to, run) : _)
+                  | from <= z, Just cell ← independent run → emit z (min to hi) (Got cell) remaining
                   | from <= z → emit z (minimum [stop, to, hi]) (resolve source run) remaining
                   | otherwise → emit z (minimum [stop, from, hi]) source remaining
                 [] → emit z (min stop hi) source []
     emit z end ground remaining = case ground of
       Got cell → Emit z end cell (go end remaining)
       Blocked failure → Halt failure
+
+-- | The runs of a stream, or the failure that ended it.
+streamList ∷ Stream → Either GroundFailure [(Int64, Int64, Cell)]
+streamList = \case
+  Done → Right []
+  Halt failure → Left failure
+  Emit a b c rest → ((a, b, c) :) <$> streamList rest
 
 -- | The highest level holding a solid cell of @[bottom, ceiling)@, searched downward one run at a time from the ceiling.
 highestWith ∷ (Int64 → (Int64, Int64, GroundCell)) → Int64 → Int64 → Either GroundFailure (Maybe (Int64, Cell))
@@ -521,28 +556,32 @@ groundHighest ∷ HeldSource → Column → Changes → Either GroundFailure (Ma
 groundHighest held column changes = highestWith (groundStep held column changes) bottomLevel topExclusive
 
 -- | The highest solid cell of a column whose retained runs are a list (as 'Hetoimasia.Terrain.Query.highestOccupiedOf' takes
--- them), under an optional ceiling: levels at or above @Just ceiling@ that no run covers are air.
+-- them), under an optional ceiling: levels at or above @Just ceiling@ that no run covers are air. A part that cannot be read
+-- (its ground is not held) fails the answer only when no higher part holds a solid cell: a solid cell above it decides first.
 groundHighestOf ∷ HeldSource → Column → Maybe Int64 → [(Int64, Int64, ChangeRun)] → Either GroundFailure (Maybe (Int64, Cell))
-groundHighestOf held column ceilingMay = go bottomLevel Nothing
+groundHighestOf held column ceilingMay = go bottomLevel (Right Nothing)
   where
     ceiling' = maybe topExclusive (min topExclusive) ceilingMay
     v = view held column
-    plain z = stepWith v (const (Span bottomLevel topExclusive Nothing)) z
+    plain = stepWith v (const (Span bottomLevel topExclusive Nothing))
     between = highestWith plain
-    go from found [] = do
-      gap ← between from ceiling'
-      pure (gap <|> found)
-    go from found ((lo, hi, run) : rest) = do
+    -- the answer of a higher part, or of the lower ones when it holds nothing
+    above higher lower = case higher of
+      Right Nothing → lower
+      _ → higher
+    -- @found@ is the answer of everything below @from@, which no run reaches
+    go from found [] = above (between from ceiling') found
+    go from found ((lo, hi, run) : rest) =
       let start = max from lo
-      gap ← between from (min start ceiling')
-      inside ← if hi > start then within start hi run else pure Nothing
-      go (max from hi) (inside <|> gap <|> found) rest
+          gap = between from (min start ceiling')
+          inside = if hi > start then within start hi run else Right Nothing
+       in go (max from hi) (above inside (above gap found)) rest
     within lo hi = \case
       Tagged ReplaceAir → Right Nothing
       Tagged (ReplaceMask mask)
         | cornerMaskValue mask == 0 → Right Nothing
         | otherwise → do
-            found ← between' lo hi
+            found ← between lo hi
             pure $ do
               (level, under) ← found
               (material, _) ← cellOccupant under
@@ -551,5 +590,3 @@ groundHighestOf held column ceilingMay = go bottomLevel Nothing
         Air → Nothing
         CornerSolid _ mask | cornerMaskValue mask == 0 → Nothing
         _ → Just (hi - 1, exact)
-    between' lo hi = highestWith plain lo hi
-

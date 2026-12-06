@@ -134,10 +134,6 @@ class Ground g where
   -- which is 'highestOccupied' of the overlay these runs make.
   highestOccupiedOf ∷ g → Column → Maybe Int64 → [(ZRange, ChangeRun)] → Answer g (Maybe Occupied)
 
-  -- | The runs of @[lo, hi)@ of a column in ascending order, not coalesced across the steps that end at a boundary of the
-  -- source or of a retained run. It is what a materialization makes known.
-  columnCells ∷ g → Changes → Column → Int64 → Int64 → Answer g [(Int64, Int64, Cell)]
-
 -- | A recipe answers every read in full: nothing is ever missing.
 instance Ground Source where
   type Answer Source a = a
@@ -191,7 +187,6 @@ instance Ground Source where
         (material, key) ← cellOccupant cell
         Just (Occupied (AxisCoord level) material key)
 
-  columnCells source changes column = runsIn (columnView source changes column)
 
 -- | A function source answers from the chunks its caller holds, and names the chunk it lacks.
 instance Ground HeldSource where
@@ -215,7 +210,6 @@ instance Ground HeldSource where
   highestOccupiedOf held column ceilingMay retained =
     occupiedOf <$> groundHighestOf held column ceilingMay [(a, b, run) | (ZRange a b, run) ← retained]
 
-  columnCells held changes column lo hi = streamList (groundRuns held column changes lo hi)
 
 -- | The occupant of a found solid cell.
 occupiedOf ∷ Maybe (Int64, Cell) → Maybe Occupied
@@ -223,13 +217,6 @@ occupiedOf found = do
   (level, cell) ← found
   (material, key) ← cellOccupant cell
   Just (Occupied (AxisCoord level) material key)
-
--- | The runs of a stream, or the failure that ended it.
-streamList ∷ Stream → Either GroundFailure [(Int64, Int64, Cell)]
-streamList = \case
-  Done → Right []
-  Halt failure → Left failure
-  Emit a b c rest → ((a, b, c) :) <$> streamList rest
 
 -- | 'answerRuns' of a stream that may end in a failure: the first of a run past the limit and a level that cannot be answered,
 -- in ascending order, decides.

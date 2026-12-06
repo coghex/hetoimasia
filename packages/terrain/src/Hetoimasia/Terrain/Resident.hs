@@ -68,7 +68,8 @@ import Hetoimasia.Terrain.Coordinate
 import Hetoimasia.Terrain.Internal.Cell (ZRange (..))
 import Hetoimasia.Terrain.Internal.Coordinate (AxisCoord (..))
 import Hetoimasia.Terrain.Palette
-import Hetoimasia.Terrain.Internal.Generated (HeldSource)
+import Hetoimasia.Terrain.Internal.Column (columnView, runsIn)
+import Hetoimasia.Terrain.Internal.Generated (HeldSource, groundRuns, streamList)
 import Hetoimasia.Terrain.Query (Answer, Ground (..))
 import Hetoimasia.Terrain.Segment
 import Hetoimasia.Terrain.Source (Source)
@@ -115,15 +116,15 @@ class Ground g ⇒ Materializing g where
 
 instance Materializing Source where
   materialize maxLevels source changes palette resident column range =
-    runIdentity (materializeIn (\lo hi → Identity (columnCells source changes column lo hi)) maxLevels palette resident column range)
+    runIdentity (materializeIn (\lo hi → Identity (runsIn (columnView source changes column) lo hi)) maxLevels palette resident column range)
   materializeColumns maxLevels source changes palette resident requests =
-    runIdentity (materializeColumnsIn (\column lo hi → Identity (columnCells source changes column lo hi)) maxLevels palette resident requests)
+    runIdentity (materializeColumnsIn (\column lo hi → Identity (runsIn (columnView source changes column) lo hi)) maxLevels palette resident requests)
 
 instance Materializing HeldSource where
   materialize maxLevels held changes palette resident column range =
-    materializeIn (columnCells held changes column) maxLevels palette resident column range
+    materializeIn (\lo hi → streamList (groundRuns held column changes lo hi)) maxLevels palette resident column range
   materializeColumns maxLevels held changes palette resident requests =
-    materializeColumnsIn (\column lo hi → columnCells held changes column lo hi) maxLevels palette resident requests
+    materializeColumnsIn (\column lo hi → streamList (groundRuns held column changes lo hi)) maxLevels palette resident requests
 
 -- | 'materialize' over any way of reading the runs of a range, in the monad that read answers in.
 materializeIn ∷ Monad m ⇒ (Int64 → Int64 → m [(Int64, Int64, Cell)]) → Int → Palette → Resident → Column → ZRange → m (Either ResidentError (Palette, Resident))

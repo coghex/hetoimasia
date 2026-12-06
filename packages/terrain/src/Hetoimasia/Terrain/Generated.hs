@@ -16,9 +16,9 @@
 -- == What is refused or checked, and when
 --
 -- * 'mkGenerated' refuses, with a 'GeneratedError': more than 'Hetoimasia.Terrain.Cell.maxAuthoredMaterials' materials, an
---   invalid or duplicate identifier (the identifier rules of a recipe's materials), a lowest level above the highest and either
---   level outside the supported levels, which for each is @minBound .. maxBound + 1@ of a level. Making a source calls neither
---   the sky-level function nor the chunk function.
+--   invalid or duplicate identifier (the identifier rules of a recipe's materials), a lowest level above the highest, a
+--   lowest level that is not a supported level, and a highest level beyond one past the highest supported level (the highest is an
+--   exclusive endpoint). Making a source calls neither the sky-level function nor the chunk function.
 --
 -- * 'packChunk', the one step that calls the chunk function, checks each column as it reads it, with no separate pass, and
 --   returns a 'ChunkFailure' naming the column when: its sky level is below the lowest level or above the highest; its stretches
@@ -40,7 +40,9 @@
 -- back as changed. See "Hetoimasia.Terrain.Query" for what each read asks for.
 --
 -- State, ownership and lifetime: none. Every value is immutable and every function pure; the caller owns the 'Chunks' it holds,
--- and a chunk is meaningful only against the source that packed it.
+-- and a chunk is meaningful only against the source that packed it. A read checks a held chunk against its source's declaration:
+-- the declared materials, the named material and the stated levels. A chunk another source with a different declaration packed is not
+-- read; the function itself is not compared, so two sources declared alike and generating different ground must not share chunks.
 module Hetoimasia.Terrain.Generated
   ( -- * What a generator names
     GeneratedShape (..)

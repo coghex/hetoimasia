@@ -37,6 +37,14 @@ spec = describe "Function source" $ do
   changesSpec
   clientSpec
 
+-- | A material type whose 'Enum' ignores its argument, so the position of a material does not force the material.
+data Lone = Lone
+  deriving stock (Bounded)
+
+instance Enum Lone where
+  fromEnum _ = 0
+  toEnum _ = Lone
+
 limitless ∷ ChangeLimits
 limitless = ChangeLimits 1000000
 
@@ -154,6 +162,10 @@ makingSpec = describe "making a source" $ do
     refusal (mkGenerated plain {genLowest = axisMinValue - 1}) `shouldBe` Just (GeneratedLowestOutside (axisMinValue - 1))
     refusal (mkGenerated plain {genLowest = 0, genHighest = past + 1}) `shouldBe` Just (GeneratedHighestOutside (past + 1))
     refusal (mkGenerated plain {genLowest = past + 1, genHighest = past + 1}) `shouldBe` Just (GeneratedLowestOutside (past + 1))
+    -- the lowest level is the first that may vary, so it is a supported level; the highest is an exclusive endpoint
+    refusal (mkGenerated plain {genLowest = past, genHighest = past}) `shouldBe` Just (GeneratedLowestOutside past)
+    fmap (\g → (generatedLowest g, generatedHighest g)) (mkGenerated plain {genLowest = axisMaxValue, genHighest = past})
+      `shouldBe` Right (axisMaxValue, past)
     fmap (\g → (generatedLowest g, generatedHighest g)) (mkGenerated plain {genLowest = axisMinValue, genHighest = past})
       `shouldBe` Right (axisMinValue, past)
 
@@ -241,6 +253,19 @@ packingSpec = describe "packing a chunk" $ do
     let g = source (specOf 0 64 (const 0) (\_ lx _ → if lx == 2 then [SolidStretch 1 (error "no material here") FullBlock] else []))
     evaluate (packChunk g (RegionCoord 0 0 1)) `shouldThrow` (\(ErrorCall message) → message == "no material here")
 
+  it "forces a stretch's material even where the type's Enum ignores its argument" $ do
+    let lone =
+          must . mkGenerated $
+            GeneratorSpec
+              { genMaterialName = const "lone"
+              , genBelowMaterial = Lone
+              , genLowest = 0
+              , genHighest = 64
+              , genSkyLevel = const 64
+              , genChunk = \_ _ _ → [SolidStretch 1 (error "material unavailable") FullBlock]
+              }
+    evaluate (packChunk lone (RegionCoord 0 0 0)) `shouldThrow` (\(ErrorCall message) → message == "material unavailable")
+
   it "does not raise out of a packed chunk" $ do
     -- packing forced every column, so reading the chunk cannot meet the function, which fails for every other chunk
     let g = source (specOf 0 64 (const 11) (\r _ _ → if r == RegionCoord 0 0 0 then [SolidStretch 10 Dirt FullBlock] else error "the chunk function was called again"))
@@ -312,6 +337,47 @@ demandSpec = describe "what a read asks the caller for" $ do
     cellAt held emptyChanges (tile 6 6 64) `shouldBe` Right Air
     cellAt held emptyChanges (tile 6 6 10) `shouldBe` Left (SkyLevelOutside column)
     highestOccupied held emptyChanges column `shouldBe` Left (SkyLevelOutside column)
+
+  it "does not read a chunk another source packed" $ do
+    let ours = source (gSpec tall)
+        renamed = source ((gSpec tall) {genMaterialName = \m → "other-" <> matName m})
+        relevelled = source ((gSpec tall) {genHighest = 129})
+    forM_ [(renamed, "other-stone"), (relevelled, "stone")] $ \(other, name) → do
+      let theirs = holdAll other [key 0 0 0]
+      cellAt (holding ours theirs) emptyChanges (tile 3 4 30) `shouldBe` Left (ChunkNeeded (origin 0))
+      cellAt (holding other theirs) emptyChanges (tile 3 4 30) `shouldBe` Right (solid name 15)
+
+  it "lets a retained solid above the sky level decide, before the ground under it is asked for" $ do
+    let retained = [(rng 100 101, Exact (solid "moss" 7))]
+        changes = must (changesFromRuns limitless [(col 3 4, rng 100 101, Exact (solid "moss" 7))])
+    fmap occupantOf (highestOccupiedOf (heldOf gTall []) (col 3 4) Nothing retained) `shouldBe` Right (Just (100, "moss", 7))
+    fmap occupantOf (highestOccupiedOf (heldOf gTall []) (col 3 4) (Just 64) retained) `shouldBe` Right (Just (100, "moss", 7))
+    fmap occupantOf (highestOccupied (heldOf gTall []) changes (col 3 4)) `shouldBe` Right (Just (100, "moss", 7))
+    -- below it the ground is still asked for, and the solid does not hide a lower chunk's absence from a read that needs it
+    cellAt (heldOf gTall []) changes (tile 3 4 40) `shouldBe` Left (ChunkNeeded (origin 1))
+
+  it "takes a retained run that fixes its cells for the whole of its span, whatever the ground under it" $ do
+    let g = source (specOf 0 64 (error "the sky-level function was called") (\_ _ _ → error "the chunk function was called"))
+        held = heldOf g []
+        exact = must (changesFromRuns limitless [(col 3 4, rng 3 4, Exact (solid "moss" 7))])
+        cleared = [(rng 0 64, Tagged ReplaceAir)]
+    fmap (fmap runsOf) (columnRuns defaultQueryLimits held exact (col 3 4) (rng 3 4)) `shouldBe` Right (Right [(3, 4, solid "moss" 7)])
+    fmap (fmap runsOf) (columnRunsOf defaultQueryLimits held (col 3 4) (rng 0 64) cleared) `shouldBe` Right (Right [(0, 64, Air)])
+    -- a removal over 64 levels is not walked chunk by chunk: the highest cell under it is the named material
+    fmap occupantOf (highestOccupiedOf held (col 3 4) (Just 64) cleared) `shouldBe` Right (Just (-1, "stone", 15))
+
+  it "materializes sparsely: a column that needs an absent chunk names it and returns nothing" $ do
+    let requests = [(col 3 4, rng 0 10), (col 3 4, rng 40 50)]
+        materializeWith held = materializeColumns 256 held emptyChanges emptyPalette emptyResident requests
+    case materializeWith (heldOf gTall [key 0 0 0]) of
+      Left failure → failure `shouldBe` ChunkNeeded (origin 1)
+      Right _ → expectationFailure "the second column needed a chunk that is not held"
+    case materializeWith (heldOf gTall [key 0 0 0, key 0 0 1]) of
+      Right (Right (palette, resident)) → do
+        forM_ ([0 .. 9] <> [40 .. 49]) $ \z → residentCell palette resident (tile 3 4 z) `shouldBe` Right (Just stone15)
+        -- only the requested levels became resident
+        forM_ [-1, 10, 39, 50] $ \z → residentCell palette resident (tile 3 4 z) `shouldBe` Right Nothing
+      other → expectationFailure ("the materialization did not answer: " <> either show (either show (const "answered")) other)
 
   it "answers the list forms of a column read and of the surface as the overlay forms" $ do
     let held = heldOf (source (gSpec flat)) [key 0 0 (-1), key 0 0 0]
