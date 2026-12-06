@@ -335,7 +335,7 @@ packChunk g region@(RegionCoord rx ry rz)
 packColumn ∷ GeneratedSource s → Integer → RegionCoord → Column → Word8 → Word8 → Either ChunkFailure Runs
 packColumn g base region column lx ly
   | sky < lowest || sky > highest = Left (SkyOutsideLevels column)
-  | otherwise = walk 0 [] (gsChunk g region lx ly)
+  | otherwise = walk 0 0 [] (gsChunk g region lx ly)
   where
     !sky = gsSky g column
     lowest = toInteger (gsLowest g)
@@ -343,31 +343,33 @@ packColumn g base region column lx ly
     table = gsTable g
     below = gsBelow g
     top = 32 ∷ Int
-    -- @offset@ is the number of levels already covered; @acc@ the runs so far, newest first
-    walk ∷ Int → [(Int, Cell)] → [RawStretch] → Either ChunkFailure Runs
-    walk !offset acc [] = do
+    -- @offset@ is the number of levels already covered, @solidTop@ the end of the last solid stretch (0 for none), which is the
+    -- highest solid of the column; @acc@ the runs so far, newest first
+    walk ∷ Int → Int → [(Int, Cell)] → [RawStretch] → Either ChunkFailure Runs
+    walk !offset !solidTop acc [] = do
       -- Air above the last stretch is implied; it is a stretch too, as far as the levels below the lowest are concerned.
       if offset < top && base + toInteger offset < lowest then Left (ContradictsLevels column) else pure ()
+      -- the one comparison with the sky level: no solid of the column ends above it if the highest does not
+      if solidTop > 0 && base + toInteger solidTop > sky then Left (SolidAboveSky column) else pure ()
       pure $! finish (if offset < top then push top Air acc else acc)
-    walk !offset acc (stretch : rest) = case stretch of
+    walk !offset !solidTop acc (stretch : rest) = case stretch of
       RawAir thickness
         | thickness > fromIntegral (top - offset) → Left (StretchesPastTop column)
-        | thickness == 0 → walk offset acc rest
+        | thickness == 0 → walk offset solidTop acc rest
         | otherwise → do
             let end = offset + fromIntegral thickness
             if base + toInteger offset < lowest then Left (ContradictsLevels column) else pure ()
-            walk end (push end Air acc) rest
+            walk end solidTop (push end Air acc) rest
       RawSolid thickness position key
         | thickness > fromIntegral (top - offset) → Left (StretchesPastTop column)
-        | thickness == 0 → walk offset acc rest
+        | thickness == 0 → walk offset solidTop acc rest
         | position < 0 || position > snd (bounds table) → Left (MaterialUnlisted column)
         | otherwise → do
             let end = offset + fromIntegral thickness
                 cell = CornerSolid (table ! position) (keyCorner key)
             if base + toInteger offset < lowest && cell /= below then Left (ContradictsLevels column) else pure ()
             if base + toInteger end > highest then Left (ContradictsLevels column) else pure ()
-            if base + toInteger end > sky then Left (SolidAboveSky column) else pure ()
-            walk end (push end cell acc) rest
+            walk end end (push end cell acc) rest
     -- Equal neighbours are one run.
     push end cell acc = case acc of
       (_, previous) : older | previous == cell → (end, cell) : older

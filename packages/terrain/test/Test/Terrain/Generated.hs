@@ -211,6 +211,10 @@ packingSpec = describe "packing a chunk" $ do
     withColumn 0 64 10 [SolidStretch 10 Dirt FullBlock] 0 `shouldBe` Nothing
     withColumn 0 64 10 [SolidStretch 11 Dirt FullBlock] 0 `shouldBe` Just (SolidAboveSky columnOf)
     withColumn 0 64 5 [AirStretch 5, SolidStretch 1 Dirt FullBlock] 0 `shouldBe` Just (SolidAboveSky columnOf)
+    -- the highest solid decides, however many stretches the column is made of
+    withColumn 0 64 32 (replicate 32 (SolidStretch 1 Dirt FullBlock)) 0 `shouldBe` Nothing
+    withColumn 0 64 12 (replicate 13 (SolidStretch 1 Dirt FullBlock)) 0 `shouldBe` Just (SolidAboveSky columnOf)
+    withColumn 0 64 12 (replicate 12 (SolidStretch 1 Dirt FullBlock) <> [AirStretch 5, SolidStretch 1 Stone FullBlock]) 0 `shouldBe` Just (SolidAboveSky columnOf)
 
   it "accepts the sky level at the stated levels and fails one outside them" $ do
     withColumn 0 64 0 [] 0 `shouldBe` Nothing
