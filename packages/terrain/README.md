@@ -489,7 +489,7 @@ bank or budget figure is added.
 | `genBelowMaterial` | The one material of every cell below `genLowest`, as a full block. |
 | `genLowest`, `genHighest` | Below the lowest level everything is the named material; at and above the highest everything is air. The lowest is a supported level and the highest a supported level or one past the highest (an exclusive endpoint); the lowest is not above the highest. |
 | `genSkyLevel` | For a column, the level at and above which that column is air. |
-| `genChunk` | For a chunk and one of its columns (local x and y), the column's stretches. |
+| `genChunk` | For a chunk and one of its columns (local x and y), the column's stretches. Packing applies it to the region once and the 256 columns share the function that gives, so what they have in common can be built at that application. |
 
 Making a source calls neither function. The continuation receives the source under a type
 parameter `s` it cannot name, which `withGenerated` makes fresh for each source: the source,
