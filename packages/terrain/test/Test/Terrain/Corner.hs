@@ -149,6 +149,24 @@ unionIntervals = reverse . foldl merge [] . sort
 pieceIntervals ∷ ShapeKey → V3 → V3 → [Interval]
 pieceIntervals key origin direction = mapMaybe (\piece → pieceInterval piece origin direction) (convexPieces key)
 
+-- | The first contact of a ray from @origin@ along @direction@ with a key's solid.
+castFrom ∷ ShapeKey → V3 → V3 → Maybe RayHit
+castFrom key origin direction = case mkRay origin direction of
+  Right ray → castKeyRay key ray
+  Left problem → error (show problem)
+
+-- | What two hits must agree on when the facets differ in shape: the parameter,
+-- the point, the contact, and the kind and outward normal of the face.
+hitSummary ∷ Maybe RayHit → Maybe (Rational, V3, Contact, Maybe (FaceKind, V3))
+hitSummary = fmap summary
+  where
+    summary hit =
+      ( hitParameter hit
+      , hitPoint hit
+      , hitContact hit
+      , fmap (\face → (faceKind face, planeNormal (facePlane face))) (hitFace hit)
+      )
+
 -- | The reference's solid: below its surface, above the base, over the square.
 insideReference ∷ Int → V3 → Bool
 insideReference value (V3 x y z) =
@@ -170,6 +188,7 @@ spec = describe "Corner masks" $ do
   planeSpec
   facetSpec
   clippingSpec
+  keyQuerySpec
 
 maskSpec ∷ Spec
 maskSpec = describe "the checked mask" $ do
@@ -475,3 +494,91 @@ clippingSpec = describe "clipping against the union of the pieces" $ do
     , if want == [] then any (\(lo, hi) → lo /= hi) got else got /= want
     ]
       `shouldBe` []
+
+keyQuerySpec ∷ Spec
+keyQuerySpec = describe "point and ray queries of a key" $ do
+  it "leave a side key to the queries of its solid" $
+    take 5
+    [ (value, point, direction)
+    | value ← [0 .. 15]
+    , let key = sideKey (sideId value)
+          solid = shapeSolid (sideId value)
+    , point ← probePoints
+    , direction ← [V3 0 0 (-1), V3 1 0 0, V3 (-1) 1 (-1)]
+    , classifyKeyPoint key point /= classifyPoint solid point
+        || castFrom key point direction /= either (const Nothing) (castRay solid) (mkRay point direction)
+    ]
+      `shouldBe` []
+  it "classify every corner key as the reference solid does, a point of the solid being interior or boundary" $
+    take
+      5
+      [ (value, point, got)
+      | value ← [1 .. 15]
+      , point@(V3 x y z) ← probePoints
+      -- The reference counts the base under a height of zero, which the engine leaves empty.
+      , z /= 0 || x < 0 || x > 1 || y < 0 || y > 1 || maybe True (> 0) (surfaceHeightReference value x y)
+      , let got = classifyKeyPoint (occupied value) point
+      , (got /= Exterior) /= insideReference value point
+      ]
+      `shouldBe` []
+  it "find the empty half of a bank exterior, and a vertical line through it a miss" $ do
+    let key = occupied 1
+    classifyKeyPoint key (V3 (3 / 4) (3 / 4) 0) `shouldBe` Exterior
+    classifyKeyPoint key (V3 (3 / 4) (3 / 4) (1 / 8)) `shouldBe` Exterior
+    castFrom key (V3 (3 / 4) (3 / 4) 0) (V3 0 0 1) `shouldBe` Nothing
+    castFrom key (V3 (3 / 4) (3 / 4) 2) (V3 0 0 (-1)) `shouldBe` Nothing
+    -- The raised half beside it is a solid with a surface.
+    classifyKeyPoint key (V3 (1 / 8) (1 / 8) (1 / 8)) `shouldBe` Interior
+    classifyKeyPoint key (V3 (1 / 8) (1 / 8) (3 / 4)) `shouldBe` Boundary
+    hitSummary (castFrom key (V3 (1 / 8) (1 / 8) 2) (V3 0 0 (-1)))
+      `shouldBe` Just (5 / 4, V3 (1 / 8) (1 / 8) (3 / 4), Enters, Just (TopFace, V3 1 1 1))
+  it "enter a folded shape through the face the ray reaches first, with that face's normal" $ do
+    let key = occupied 5
+        gap = V3 (1 / 2) (1 / 2) (1 / 4)
+    classifyKeyPoint key gap `shouldBe` Exterior
+    hitSummary (castFrom key gap (V3 1 0 0))
+      `shouldBe` Just (1 / 4, V3 (3 / 4) (1 / 2) (1 / 4), Enters, Just (TopFace, V3 (-1) (-1) 1))
+    hitSummary (castFrom key gap (V3 (-1) 0 0))
+      `shouldBe` Just (1 / 4, V3 (1 / 4) (1 / 2) (1 / 4), Enters, Just (TopFace, V3 1 1 1))
+    -- The two wedges touch at one point of the base, which a ray touches and does not enter.
+    fmap hitContact (castFrom key (V3 (1 / 2) (1 / 2) 1) (V3 0 0 (-1))) `shouldBe` Just Grazes
+  it "see no surface at a partition inside the full block, and agree with the side block everywhere else" $ do
+    let key = occupied 15
+        centre = V3 (1 / 2) (1 / 2) (1 / 2)
+    classifyKeyPoint key centre `shouldBe` Interior
+    hitSummary (castFrom key centre (V3 0 0 1)) `shouldBe` Just (0, centre, StartsInside, Nothing)
+    hitSummary (castFrom key (V3 (1 / 2) (1 / 2) 2) (V3 0 0 (-1)))
+      `shouldBe` Just (1, V3 (1 / 2) (1 / 2) 1, Enters, Just (TopFace, V3 0 0 1))
+    take 5 [point | point ← probePoints, classifyKeyPoint key point /= classifyPoint (shapeSolid (sideId 0)) point]
+      `shouldBe` []
+    take
+      5
+      [ (origin, direction)
+      | origin ← probePoints
+      , direction ← directions
+      , hitSummary (castFrom key origin direction)
+          /= hitSummary (either (const Nothing) (castRay (shapeSolid (sideId 0))) (mkRay origin direction))
+      ]
+      `shouldBe` []
+  it "meet each corner key exactly where the union of its pieces is met, from the first parameter" $
+    take
+      5
+      [ (value, origin, direction, got)
+      | value ← [1 .. 15]
+      , origin ← rayOrigins
+      , direction ← directions
+      , let got = fmap hitParameter (castFrom (occupied value) origin direction)
+            -- The helper clips a whole line; a ray keeps the part from zero on.
+            ahead = [(max 0 lo, hi) | (lo, hi) ← unionIntervals (pieceIntervals (occupied value) origin direction), hi >= 0]
+            want = case ahead of
+              (lo, _) : _ → Just lo
+              [] → Nothing
+      , got /= want
+      ]
+      `shouldBe` []
+  where
+    -- Eighths and halves reach the creases, the apex and the base of every key.
+    probeCoordinates = [-1 / 2, 0, 1 / 8, 1 / 4, 1 / 2, 3 / 4, 1, 3 / 2]
+    probePoints = [V3 x y z | x ← probeCoordinates, y ← probeCoordinates, z ← probeCoordinates]
+    rayOrigins = [V3 x y z | x ← [-1 / 2, 1 / 4, 1 / 2, 1], y ← [-1 / 2, 1 / 4, 1 / 2, 1], z ← [-1 / 2, 0, 1 / 4, 1 / 2, 1, 3 / 2]]
+    directions = [V3 dx dy dz | dx ← [-1, 0, 1], dy ← [-1, 0, 1], dz ← [-1, 0, 1], (dx, dy, dz) /= (0, 0, 0)]
