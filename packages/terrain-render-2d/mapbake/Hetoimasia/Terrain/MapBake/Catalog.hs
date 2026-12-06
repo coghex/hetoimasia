@@ -1,20 +1,20 @@
 -- | The bounded shared catalog of baked maps and its rotated lookup (TRA-14).
 --
--- The catalog is the sixteen ordinary shape maps plus two complementary
--- mixed-knowledge parts, known solid and cover, for each of the fifteen
--- nonflat shapes: 46 authored maps, never a map per world cell. Generic
--- full-cell fog is identity 0's ordinary map, not a map of its own. Every
--- authored identity is kept even when two maps happen to share their bytes (the
--- cover of a shape whose east and south walls are lowered to the base is the
--- full cover), so a lookup never depends on deduplication.
+-- The catalog is the fifteen ordinary corner-mask maps (masks @1..15@) plus two
+-- complementary mixed-knowledge parts, known solid and cover, for each of the
+-- fourteen masks that leave a void (@1..14@): 43 authored maps, never a map per
+-- world cell. Mask 15 is the full block, so its ordinary map is the generic
+-- full-cell fog and the full-block coverage reference; it has no mixed pair.
+-- Mask 0 is air and has no entry. Every authored identity is kept even when two
+-- maps happen to share their bytes, so a lookup never depends on deduplication.
 --
--- World shape identities never change when the view turns; only the catalog
--- entry a view selects does. A view at a facing selects the entry of the shape
--- turned by 'facingTurns' (South 0, West 3, North 2, East 1 positive quarter
--- turns, North to East to South to West), which is
--- "Hetoimasia.Terrain.Shape".'viewShape': each facing is a permutation of the
--- sixteen identities, four turns restore the starting identity, and no
--- independent shape is baked per camera.
+-- World corner masks never change when the view turns; only the catalog entry a
+-- view selects does. A view at a facing selects the entry of the mask turned by
+-- 'facingTurns' (South 0, West 3, North 2, East 1 positive quarter turns, each
+-- set corner moving north-west to north-east to south-east to south-west),
+-- which is 'Hetoimasia.Terrain.Shape.rotateKey' by those turns: each facing is
+-- a permutation of the fifteen masks, four turns restore the starting mask, and
+-- no independent shape is baked per camera.
 --
 -- State, ownership and lifetime: none. Pure, immutable values.
 module Hetoimasia.Terrain.MapBake.Catalog
@@ -23,6 +23,8 @@ module Hetoimasia.Terrain.MapBake.Catalog
   , MapKey (..)
   , catalogKeys
   , catalogBound
+  , maskName
+  , viewMask
   , mapIdentifier
   , mapFileName
   , mapBytes
@@ -35,16 +37,17 @@ module Hetoimasia.Terrain.MapBake.Catalog
   , facingName
   ) where
 
-import Data.Char (toLower)
-import Hetoimasia.Terrain.MapBake.Bake (RgbaBytes, fogBytes, knownBytes, ordinaryBytes)
+import Data.Bits (testBit)
+import Data.List (intercalate)
+import Hetoimasia.Terrain.MapBake.Bake (RgbaBytes, fogBytes, fullBlockMask, knownBytes, maskKey, occupiedMasks, ordinaryBytes)
 import Hetoimasia.Terrain.Shape
-  ( ShapeId
+  ( CornerMask
   , ViewFacing (..)
-  , allShapeIds
   , allViewFacings
-  , shapeIdValue
-  , shapeName
-  , viewShape
+  , cornerMaskValue
+  , facingTurns
+  , keyCorner
+  , rotateKey
   )
 
 -- | What a catalog map shows.
@@ -57,23 +60,34 @@ data MapRole
     FogPart
   deriving stock (Eq, Ord, Show, Enum, Bounded)
 
--- | A catalog map: its role and the catalog shape it belongs to.
+-- | A catalog map: its role and the corner mask it belongs to.
 data MapKey = MapKey
   { mapRole ∷ !MapRole
-  , mapShape ∷ !ShapeId
+  , mapMask ∷ !CornerMask
   }
   deriving stock (Eq, Ord, Show)
 
 -- | The most maps the catalog may hold before any deduplication.
 catalogBound ∷ Int
-catalogBound = 16 + 2 * 15
+catalogBound = 15 + 2 * 14
 
--- | Every authored map in catalog order: the sixteen ordinary maps, then each
--- nonflat shape's known and cover parts.
+-- | Every authored map in catalog order: the fifteen ordinary maps, then each
+-- partial mask's known and cover parts.
 catalogKeys ∷ [MapKey]
 catalogKeys =
-  [MapKey Ordinary shape | shape ← allShapeIds]
-    <> concat [[MapKey KnownPart shape, MapKey FogPart shape] | shape ← allShapeIds, shapeIdValue shape /= 0]
+  [MapKey Ordinary mask | mask ← occupiedMasks]
+    <> concat [[MapKey KnownPart mask, MapKey FogPart mask] | mask ← occupiedMasks, mask /= fullBlockMask]
+
+-- | The corners a mask sets, north-west first, as a lowercase name such as
+-- @nw_se@; mask 15 is @nw_ne_se_sw@.
+maskName ∷ CornerMask → String
+maskName mask = intercalate "_" [name | (bit, name) ← zip [0 ∷ Int ..] ["nw", "ne", "se", "sw"], testBit (cornerMaskValue mask) bit]
+
+-- | The mask a view at a facing selects for a world mask: the world mask turned.
+viewMask ∷ ViewFacing → CornerMask → CornerMask
+viewMask facing mask = case maskKey mask >>= keyCorner . rotateKey (facingTurns facing) of
+  Just turned → turned
+  Nothing → mask
 
 -- | The role as the manifest spells it.
 roleName ∷ MapRole → String
@@ -84,66 +98,70 @@ roleName FogPart = "mixed-fog"
 two ∷ Int → String
 two n = (if n < 10 then "0" else "") <> show n
 
--- | The stable identifier of a map, e.g. @shape.15@ or @mixed.03.fog@.
+-- | The stable identifier of a map, e.g. @corner.15@ or @corner.03.fog@.
 mapIdentifier ∷ MapKey → String
-mapIdentifier (MapKey role shape) = case role of
-  Ordinary → "shape." <> two (shapeIdValue shape)
-  KnownPart → "mixed." <> two (shapeIdValue shape) <> ".known"
-  FogPart → "mixed." <> two (shapeIdValue shape) <> ".fog"
+mapIdentifier (MapKey role mask) = case role of
+  Ordinary → "corner." <> two (cornerMaskValue mask)
+  KnownPart → "corner." <> two (cornerMaskValue mask) <> ".known"
+  FogPart → "corner." <> two (cornerMaskValue mask) <> ".fog"
 
--- | The map's file name, e.g. @shape_15_nesw.png@ or @mixed_03_ne_fog.png@.
+-- | The map's file name, e.g. @corner_15_nw_ne_se_sw.png@ or
+-- @corner_03_nw_ne_fog.png@.
 mapFileName ∷ MapKey → FilePath
-mapFileName (MapKey role shape) =
-  prefix <> "_" <> two (shapeIdValue shape) <> "_" <> map toLower (shapeName shape) <> suffix <> ".png"
+mapFileName (MapKey role mask) =
+  "corner_" <> two (cornerMaskValue mask) <> "_" <> maskName mask <> suffix <> ".png"
   where
-    (prefix, suffix) = case role of
-      Ordinary → ("shape", "")
-      KnownPart → ("mixed", "_known")
-      FogPart → ("mixed", "_fog")
+    suffix = case role of
+      Ordinary → ""
+      KnownPart → "_known"
+      FogPart → "_fog"
 
--- | The baked RGBA8 canvas of a map.
-mapBytes ∷ MapKey → RgbaBytes
-mapBytes (MapKey role shape) = case role of
-  Ordinary → ordinaryBytes shape
-  KnownPart → knownBytes shape
-  FogPart → fogBytes shape
+-- | The baked RGBA8 canvas of a map, or 'Nothing' for a key the catalog does not
+-- hold (the air mask, or a mixed part of the full block).
+mapBytes ∷ MapKey → Maybe RgbaBytes
+mapBytes (MapKey role mask) = case role of
+  Ordinary → ordinaryBytes mask
+  KnownPart → knownBytes mask
+  FogPart → fogBytes mask
 
 -- | The catalog entries a world shape selects at one view facing.
 data Lookup = Lookup
   { lookupFacing ∷ !ViewFacing
-  , lookupWorld ∷ !ShapeId
-  , lookupView ∷ !ShapeId
-  -- ^ The catalog shape the facing selects: the world shape turned.
+  , lookupWorld ∷ !CornerMask
+  , lookupView ∷ !CornerMask
+  -- ^ The catalog mask the facing selects: the world mask turned.
   , lookupOrdinary ∷ !MapKey
   , lookupMixed ∷ !(Maybe (MapKey, MapKey))
-  -- ^ The known and cover parts; 'Nothing' for identity 0, which has no void.
+  -- ^ The known and cover parts; 'Nothing' for mask 15, which has no void.
   , lookupFullFog ∷ !MapKey
-  -- ^ Generic full-cell fog: identity 0's ordinary map for every shape.
+  -- ^ Generic full-cell fog: mask 15's ordinary map for every mask.
   }
   deriving stock (Eq, Show)
 
--- | The entries a world shape selects at a facing.
-lookupFor ∷ ViewFacing → ShapeId → Lookup
-lookupFor facing world =
-  Lookup
-    { lookupFacing = facing
-    , lookupWorld = world
-    , lookupView = view
-    , lookupOrdinary = MapKey Ordinary view
-    , lookupMixed
-    , lookupFullFog = case allShapeIds of
-        flat : _ → MapKey Ordinary flat
-        [] → MapKey Ordinary view
-    }
+-- | The entries a world mask selects at a facing, or 'Nothing' for the air mask,
+-- which the catalog does not hold.
+lookupFor ∷ ViewFacing → CornerMask → Maybe Lookup
+lookupFor facing world
+  | world `notElem` occupiedMasks = Nothing
+  | otherwise =
+      Just
+        Lookup
+          { lookupFacing = facing
+          , lookupWorld = world
+          , lookupView = view
+          , lookupOrdinary = MapKey Ordinary view
+          , lookupMixed
+          , lookupFullFog = MapKey Ordinary fullBlockMask
+          }
   where
-    view = viewShape facing world
+    view = viewMask facing world
     lookupMixed
-      | shapeIdValue view == 0 = Nothing
+      | view == fullBlockMask = Nothing
       | otherwise = Just (MapKey KnownPart view, MapKey FogPart view)
 
--- | Every world shape at every facing, facing-major.
+-- | Every world mask at every facing, facing-major: 60 lookups.
 allLookups ∷ [Lookup]
-allLookups = [lookupFor facing world | facing ← allViewFacings, world ← allShapeIds]
+allLookups = [entry | facing ← allViewFacings, world ← occupiedMasks, Just entry ← [lookupFor facing world]]
 
 -- | The facing as the manifest spells it.
 facingName ∷ ViewFacing → String

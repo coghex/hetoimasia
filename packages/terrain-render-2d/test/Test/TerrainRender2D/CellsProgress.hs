@@ -28,12 +28,12 @@ import Hetoimasia.Terrain.Render2D.Facts
 import Hetoimasia.Terrain.Render2D.Knowledge
 import Hetoimasia.Terrain.Render2D.Projection (ViewSetup (..))
 import Hetoimasia.Terrain.MapBake.Catalog (lookupFor, lookupOrdinary)
-import Hetoimasia.Terrain.Shape (ViewFacing (..), allViewFacings, mkShapeId)
+import Hetoimasia.Terrain.Shape (ViewFacing (..), allViewFacings)
 import Hetoimasia.Terrain.Source
 import Hetoimasia.Render.TwoD.Snapshot (Viewport (..))
 import Test.Hspec
 import Test.TerrainRender2D.CellFixtures
-import Test.TerrainRender2D.Fixtures (axis, factsOf, flatWorld, followCamera, setup, source, tileAt)
+import Test.TerrainRender2D.Fixtures (axis, factsOf, flatWorld, followCamera, maskNo, setup, source, tileAt)
 
 spec ∷ Spec
 spec = describe "Cell planning delivery (TRA-16)" $ beforeAll (loadAssets 5) $ do
@@ -68,7 +68,7 @@ withLimits f = withConfig (\c → c {ccLimits = f (ccLimits c)})
 -- ---------------------------------------------------------------------------
 
 pair ∷ [OCell]
-pair = [OCell 0 0 0 0 KnownAll, OCell 1 1 3 0 KnownAll]
+pair = [OCell 0 0 0 15 KnownAll, OCell 1 1 3 15 KnownAll]
 
 pendingScene ∷ Knowledge → Availability → Scene
 pendingScene = sceneFrom FaceSouth 3 0 0 (sourceOf pair)
@@ -129,7 +129,7 @@ reveals = describe "reveal updates, offload and reload, and late knowledge" $ do
         (p3, _) = viewOf assets ramp 3 CellDiscovered AllKnown
     (parts p1, parts p2, parts p3) `shouldBe` ([PartFog], [PartFog, PartKnown], [PartOrdinary])
   it "follows two supplied reveal updates, each a new coherent plan" $ \assets → do
-    let two = sourceOf [OCell 0 0 0 0 KnownAll, OCell 3 0 0 5 KnownAll]
+    let two = sourceOf [OCell 0 0 0 15 KnownAll, OCell 3 0 0 5 KnownAll]
         at revision a c = planScene assets (sceneFrom FaceSouth 0 0 0 two (knowledgeOf revision CellDiscovered [(0, 0, 0, a), (3, 0, 0, c)]) AllKnown)
         known p = [quadCell q | q ← cellPlanQuads p, quadPart q /= PartFog]
     map known [at 1 CellUndiscovered CellUndiscovered, at 2 CellDiscovered CellUndiscovered, at 3 CellDiscovered CellDiscovered]
@@ -167,7 +167,7 @@ reveals = describe "reveal updates, offload and reload, and late knowledge" $ do
 
 identities ∷ SpecWith AssetSnapshot
 identities = describe "plan identity" $ do
-  let base = sceneOf FaceSouth 0 [OCell 0 0 0 0 KnownAll]
+  let base = sceneOf FaceSouth 0 [OCell 0 0 0 15 KnownAll]
   it "rejects a stale camera, knowledge, asset, metrics and configuration identity, and a mixed version set" $ \assets → do
     newerAssets ← loadAssets 6
     let plan = planScene assets base
@@ -196,7 +196,7 @@ isRight' _ = False
 
 capacity ∷ SpecWith AssetSnapshot
 capacity = describe "capacity and atomic admission" $ do
-  let cells = [OCell 0 0 0 5 KnownSolid, OCell 3 0 0 0 KnownAll, OCell 0 3 0 12 KnownSolid, OCell 3 3 0 0 Undisc]
+  let cells = [OCell 0 0 0 5 KnownSolid, OCell 3 0 0 15 KnownAll, OCell 0 3 0 12 KnownSolid, OCell 3 3 0 15 Undisc]
       scene = sceneOf FaceSouth 0 cells
       sibling q = let CellKey a z x y _ = quadKey q in (a, z, x, y)
   it "never splits a mixed cell's parts under one-instance and one-key pressure, and ranks them distinctly below the limit" $ \assets → do
@@ -226,7 +226,7 @@ capacity = describe "capacity and atomic admission" $ do
     planSceneWith assets (withLimits (\l → l {clInstances = 2 ^ (24 ∷ Int) + 1}) scene) `shouldSatisfy` (\r → case r of Left CellInvalidConfig → True; _ → False)
 
   it "does no per-view work when preparation starts, keeps at most clProofs drawn-rectangle verdicts, and plans the same at any cache size" $ \assets → do
-    let block = sceneOf FaceSouth 4 [OCell x y z 0 KnownAll | x ← [0 .. 4], y ← [0 .. 4], z ← [0 .. 4]]
+    let block = sceneOf FaceSouth 4 [OCell x y z 15 KnownAll | x ← [0 .. 4], y ← [0 .. 4], z ← [0 .. 4]]
         starved = withLimits (\l → l {clColumns = 0, clLevels = 0, clInstances = 0, clPending = 0}) (withConfig (\c → c {ccMargin = 4800}) block)
         proofsOf inputs prep = cellStatProofs (cellPlanStats (either (error . show) id (cellPlanOf inputs prep)))
         startedFor sc = let inputs = inputsOf assets sc in (inputs, either (error . show) id (startCells inputs))
@@ -251,7 +251,7 @@ capacity = describe "capacity and atomic admission" $ do
 
 progress ∷ SpecWith AssetSnapshot
 progress = describe "bounded, resumable preparation" $ do
-  let cells = [OCell x y 0 (fromInteger ((x + y) `mod` 16)) KnownAll | x ← [0 .. 5], y ← [0 .. 5]]
+  let cells = [OCell x y 0 (fromInteger ((x + y) `mod` 15 + 1)) KnownAll | x ← [0 .. 5], y ← [0 .. 5]]
       scene = sceneOf FaceSouth 0 cells
       tiny = withLimits (\l → l {clStepCandidates = 3, clStepLevels = 40}) scene
       stepsOf inputs prep acc = case cellPrepProgress prep of
@@ -274,7 +274,7 @@ progress = describe "bounded, resumable preparation" $ do
     cellPlanDemand settled `shouldBe` cellPlanDemand once
     cellPlanUnresolved settled `shouldSatisfy` isNothing
   it "bounds the levels of every step, inside a column too, without splitting a mixed cell" $ \assets → do
-    let stack = sceneOf FaceSouth 0 ([OCell 0 0 z 0 KnownAll | z ← [-40 .. 0]] <> [OCell 3 0 0 5 KnownSolid, OCell 0 3 0 12 KnownSolid])
+    let stack = sceneOf FaceSouth 0 ([OCell 0 0 z 15 KnownAll | z ← [-40 .. 0]] <> [OCell 3 0 0 5 KnownSolid, OCell 0 3 0 12 KnownSolid])
         oneLevel = withLimits (\l → l {clStepLevels = 1}) stack
         inputs = inputsOf assets oneLevel
         start = either (error . show) id (startCells inputs)
@@ -458,7 +458,7 @@ summaries = describe "compressed summaries and bounded scratch" $ do
         poisoned = [(2 * k, error "a readiness interval below the band was visited") | k ← [0 .. 19999 ∷ Integer]]
         near = [(99000, 99100), (100000, 100005), (100010, 100020)]
         availability = KnownIntervals (Map.singleton key (LazyMap.fromDistinctAscList (poisoned <> near)))
-        scene = sceneFrom FaceSouth cut 0 0 (sourceOf [OCell 0 0 cut 0 KnownAll]) (knowledgeOf 1 CellDiscovered []) availability
+        scene = sceneFrom FaceSouth cut 0 0 (sourceOf [OCell 0 0 cut 15 KnownAll]) (knowledgeOf 1 CellDiscovered []) availability
         tiny = withLimits (\l → l {clStepCandidates = 1, clStepLevels = 1}) scene
         inputs = inputsOf assets tiny
         start = either (error . show) id (startCells inputs)
@@ -481,7 +481,7 @@ privacy = describe "fog hides the terrain behind it" $ do
   let fogged = [(x, y, z, CellUndiscovered) | x ← [0 .. 2], y ← [0 .. 2], z ← [0 .. 1]]
       truths =
         [ ("air", sourceOf [])
-        , ("full stone", sourceOf [OCell x y z 0 KnownAll | x ← [0 .. 2], y ← [0 .. 2], z ← [0 .. 1]])
+        , ("full stone", sourceOf [OCell x y z 15 KnownAll | x ← [0 .. 2], y ← [0 .. 2], z ← [0 .. 1]])
         , ("ramps of another material", sourceOf [OCell x y z (fromInteger ((x * 3 + y + z) `mod` 15 + 1)) KnownAll | x ← [0 .. 2], y ← [0 .. 2], z ← [0 .. 1]])
         ]
       planFor assets truth = planScene assets (sceneFrom FaceSouth 1 0 0 truth (knowledgeOf 1 CellDiscovered fogged) AllKnown)
@@ -499,14 +499,14 @@ privacy = describe "fog hides the terrain behind it" $ do
       `shouldSatisfy` all (\(c, m, col) → c == Nothing && m == Nothing && col == ColourBlank)
   it "stops a pick at fog even where a known cell lies behind it, and lets a known cell in front of fog be picked" $ \assets → do
     let behind = tileAt 0 0 0
-        scene = sceneOf FaceSouth 3 [OCell 0 0 0 0 KnownAll, OCell 1 1 3 0 Undisc]
+        scene = sceneOf FaceSouth 3 [OCell 0 0 0 15 KnownAll, OCell 1 1 3 15 Undisc]
         plan = planScene assets scene
-        reversedScene = sceneOf FaceSouth 3 [OCell 0 0 0 0 Undisc, OCell 1 1 3 0 KnownAll]
+        reversedScene = sceneOf FaceSouth 3 [OCell 0 0 0 15 Undisc, OCell 1 1 3 15 KnownAll]
         reversed = planScene assets reversedScene
     pickPixel plan (centrePixel plan behind `seq` centrePixelOfFog plan) `shouldBe` CellPickNoHit
     fmap hitCell (hitOf (pickPixel reversed (centrePixel reversed (tileAt 1 1 3)))) `shouldBe` Just (tileAt 1 1 3)
   it "does not depend on the order the source or knowledge are enumerated in" $ \assets → do
-    let cells = [OCell x y z (fromInteger ((x + 2 * y + z) `mod` 16)) KnownAll | x ← [0 .. 3], y ← [0 .. 3], z ← [0 .. 2]]
+    let cells = [OCell x y z (fromInteger ((x + 2 * y + z) `mod` 15 + 1)) KnownAll | x ← [0 .. 3], y ← [0 .. 3], z ← [0 .. 2]]
         viewIn order = map fullView (cellPlanQuads (planScene assets (sceneOf FaceWest 2 order)))
     viewIn (reverse cells) `shouldBe` viewIn cells
     viewIn (rotate 17 cells) `shouldBe` viewIn cells
@@ -522,12 +522,12 @@ privacy = describe "fog hides the terrain behind it" $ do
 
 refusals ∷ SpecWith AssetSnapshot
 refusals = describe "explicit refusals" $ do
-  let base = sceneOf FaceSouth 0 [OCell 0 0 0 0 KnownAll]
+  let base = sceneOf FaceSouth 0 [OCell 0 0 0 15 KnownAll]
   it "refuses a solid known where the terrain holds air" $ \assets →
     planSceneWith assets (sceneFrom FaceSouth 0 0 0 (sourceOf []) (knowledgeOf 1 CellDiscovered [(0, 0, 0, CellSolidKnown)]) AllKnown)
       `shouldSatisfy` (\r → case r of Left (CellInconsistentKnowledge _ _) → True; _ → False)
   it "refuses a material whose colour is not in the adopted assets" $ \assets → do
-    let ore = source SourceSpec {specMaterials = ["ore"], specLayers = [], specPatches = [PatchSpec 0 0 0 1 (SpecSolid "ore" 0)]}
+    let ore = source SourceSpec {specMaterials = ["ore"], specLayers = [], specPatches = [PatchSpec 0 0 0 1 (SpecCorner "ore" 15)]}
     planSceneWith assets (sceneFrom FaceSouth 0 0 0 ore (knowledgeOf 1 CellDiscovered []) AllKnown)
       `shouldSatisfy` (\r → case r of Left (CellMissingMaterialColour _) → True; _ → False)
   it "refuses an unusable configuration and a snap view that would crack the quads" $ \assets → do
@@ -547,21 +547,20 @@ refusals = describe "explicit refusals" $ do
       [ (denominator l, denominator t) | q ← cellPlanQuads plan, let TargetRect l t _ _ = quadTarget q ] `shouldBe` [(1, 1)]
   it "omits a hidden cell only on a valid coverage proof: a colour with a hole proves nothing" $ \assets → do
     holey ← loadAssetsWith 5 [(AssetColour (ColourMaterial stoneId), planeFromFormula (\x y → not (x == 48 && y == 30)))]
-    let block = sceneOf FaceSouth 2 [OCell x y z 0 KnownAll | x ← [0 .. 2], y ← [0 .. 2], z ← [0 .. 2]]
+    let block = sceneOf FaceSouth 2 [OCell x y z 15 KnownAll | x ← [0 .. 2], y ← [0 .. 2], z ← [0 .. 2]]
         tiles p = Set.fromList [t | q ← cellPlanQuads p, Just t ← [quadCell q]]
     colourCoversHexagon assets (ColourMaterial stoneId) `shouldBe` True
     colourCoversHexagon holey (ColourMaterial stoneId) `shouldBe` False
     tiles (planScene assets block) `shouldSatisfy` (not . Set.member (tileAt 1 1 1))
     tiles (planScene holey block) `shouldSatisfy` Set.member (tileAt 1 1 1)
   it "omits a hidden cell only on a valid coverage proof: a hole in the supplied full-block map proves nothing" $ \assets → do
-    let shape0 = either (error . show) id (mkShapeId 0)
-        blockKey = lookupOrdinary (lookupFor FaceSouth shape0)
+    let blockKey = maybe (error "no entry for the full block") lookupOrdinary (lookupFor FaceSouth (maskNo 15))
     real ← maybe (fail "the adopted style has no full-block map") pure (mapCoverage assets blockKey)
     holey ←
       loadAssetsWith
         5
         [(AssetMap blockKey, planeFromFormula (\x y → regionViewCoverageAt real (fromIntegral x) (fromIntegral y) == Just True && not (x == 48 && y == 48)))]
-    let cluster = sceneOf FaceSouth 1 [OCell 0 0 0 0 KnownAll, OCell 0 0 1 0 KnownAll, OCell 1 0 0 0 KnownAll, OCell 0 1 0 0 KnownAll]
+    let cluster = sceneOf FaceSouth 1 [OCell 0 0 0 15 KnownAll, OCell 0 0 1 15 KnownAll, OCell 1 0 0 15 KnownAll, OCell 0 1 0 15 KnownAll]
         tiles p = Set.fromList [t | q ← cellPlanQuads p, Just t ← [quadCell q]]
     mapCoversHexagon assets blockKey `shouldBe` True
     mapCoversHexagon holey blockKey `shouldBe` False

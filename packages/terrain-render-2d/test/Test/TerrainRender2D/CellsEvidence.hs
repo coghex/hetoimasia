@@ -78,7 +78,7 @@ renderEvidence commit identities assets =
     ]
       <> ["| `" <> path <> "` | " <> hash <> " |" | (path, hash) ← identities]
       <> [ ""
-         , "The asset snapshot used is version 5, built from the committed catalog (46 maps), the blank colour and"
+         , "The asset snapshot used is version 5, built from the committed catalog (43 maps), the blank colour and"
          , "the loam (`stone`) and granite (`soil`) artwork above, each with texture version 5 and coverage version 5."
          , "Its identity is a fixed-size digest of those versions, taken once when the snapshot is built: `" <> show (assetIdentity assets) <> "`."
          , ""
@@ -105,7 +105,7 @@ renderEvidence commit identities assets =
       <> [ ""
          , "## Capacity pressure"
          , ""
-         , "Scene: a mixed ramp, a full block, a mixed ramp (identity 12) and an undiscovered block (six quads)."
+         , "Scene: a mixed bank, a full block, a mixed bank (corner mask 12) and an undiscovered block (six quads)."
          , "`clInstances` is the instance limit. A column is admitted whole or left unresolved, so a mixed cell's fog and"
          , "known parts are never split; ranks are distinct and below the limit."
          , ""
@@ -135,7 +135,7 @@ renderEvidence commit identities assets =
             <> intercalate " | " [sceneName scene, show (cellStatColumns stats), show (cellStatLevels stats), show (cellStatInstances stats), show (cellStatPending stats), show (length (cellPlanAssets plan)), show (cellPlanProgress plan)]
             <> " |"
     capacityRow limit =
-      let cells = [OCell 0 0 0 5 KnownSolid, OCell 3 0 0 0 KnownAll, OCell 0 3 0 12 KnownSolid, OCell 3 3 0 0 Undisc]
+      let cells = [OCell 0 0 0 5 KnownSolid, OCell 3 0 0 15 KnownAll, OCell 0 3 0 12 KnownSolid, OCell 3 3 0 15 Undisc]
           scene = (sceneOf FaceSouth 0 cells)
           limited = scene {sceneConfig = (sceneConfig scene) {ccLimits = (ccLimits (sceneConfig scene)) {clInstances = limit}}}
           plan = planScene assets limited

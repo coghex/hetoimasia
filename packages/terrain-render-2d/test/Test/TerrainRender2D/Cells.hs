@@ -5,7 +5,7 @@
 --
 -- The synthetic planes in "Test.TerrainRender2D.CellsCoverage" are technical
 -- test fixtures, labelled as such; they never stand in for the qualified
--- catalog in the all-16-ID, four-facing groups below.
+-- catalog in the all-15-mask, four-facing groups below.
 module Test.TerrainRender2D.Cells
   ( spec
   , AScene (..)
@@ -34,17 +34,13 @@ import Hetoimasia.Terrain.Render2D.CellPick
 import Hetoimasia.Terrain.Render2D.Cells
 import Hetoimasia.Terrain.Render2D.Facts (Availability (..), chunkOfColumn)
 import Hetoimasia.Terrain.Render2D.Knowledge
-import Hetoimasia.Terrain.Shape (ShapeId, ViewFacing (..), allShapeKeys, allViewFacings, keyCorner, mkShapeId)
-import Hetoimasia.Terrain.Shape (cornerMaskValue)
+import Hetoimasia.Terrain.Shape (ViewFacing (..), allViewFacings, mkShapeId, sideKey)
 import Hetoimasia.Terrain.Source (CellSpec (..), PatchSpec (..), SourceSpec (..))
 import System.FilePath ((</>))
 import Test.Hspec
 import Test.TerrainRender2D.Art (texturesDirectory)
 import Test.TerrainRender2D.CellFixtures
-import Test.TerrainRender2D.Fixtures (axis, source, tileAt)
-
-shapeNo ∷ Int → ShapeId
-shapeNo n = either (error . show) id (mkShapeId n)
+import Test.TerrainRender2D.Fixtures (axis, maskNo, source, tileAt)
 
 spec ∷ Spec
 spec = describe "Cell quads (TRA-16)" $ do
@@ -52,7 +48,7 @@ spec = describe "Cell quads (TRA-16)" $ do
   checkedAssets
   beforeAll (loadAssets 5) $ do
     representation
-    cornerKeys
+    sideKeys
     agreement
     exactOrder
     negativeControls
@@ -114,8 +110,8 @@ checkedAssets = describe "checked supplied assets" $ do
   it "refuses a plane that is not 96 x 64, mismatched versions and a map without its checked profile" $ do
     mkColourAsset ColourBlank 1 1 (wholeImageView 1 short) `shouldSatisfy` isLeft
     mkColourAsset ColourBlank 1 2 (wholeImageView 1 full) `shouldSatisfy` isLeft
-    mkMapAsset (MapKey Ordinary (shapeNo 0)) 1 1 Nothing (wholeImageView 1 full) `shouldSatisfy` isLeft
-    mkMapAsset (MapKey Ordinary (shapeNo 0)) 3 4 (Just UnitNormalRgbV1) (wholeImageView 3 full) `shouldSatisfy` isLeft
+    mkMapAsset (MapKey Ordinary (maskNo 15)) 1 1 Nothing (wholeImageView 1 full) `shouldSatisfy` isLeft
+    mkMapAsset (MapKey Ordinary (maskNo 15)) 3 4 (Just UnitNormalRgbV1) (wholeImageView 3 full) `shouldSatisfy` isLeft
     -- A region view built for parent version 1, adopted beside coverage 2, is a stale region.
     mkColourAsset ColourBlank 2 2 (wholeImageView 1 full) `shouldBe` Left (AssetStaleRegion (AssetColour ColourBlank) 1 2)
   it "refuses a catalog that lacks an authored map and a duplicate asset, so no plan can be asked for" $ do
@@ -137,9 +133,9 @@ summary ∷ CellQuad → QuadSummary
 summary q = (quadPart q, quadCell q, quadColour q, quadMap q)
 
 representation ∷ SpecWith AssetSnapshot
-representation = describe "the whole-cell representation table, 16 identities at four facings" $
-  forM_ allViewFacings $ \facing → forM_ [0 .. 15] $ \shape → do
-    let view = expectedViewShape facing (shapeNo shape)
+representation = describe "the whole-cell representation table, 15 corner masks at four facings" $
+  forM_ allViewFacings $ \facing → forM_ [1 .. 15] $ \shape → do
+    let view = expectedViewShape facing (maskNo shape)
         label what = what <> " " <> show shape <> " at " <> show facing
     it (label "draws a discovered shape as its ordinary map:") $ \assets → do
       let plan = planScene assets (sceneOf facing 0 [OCell 0 0 0 shape KnownAll])
@@ -148,11 +144,11 @@ representation = describe "the whole-cell representation table, 16 identities at
     it (label "covers an undiscovered shape with generic full fog:") $ \assets → do
       let plan = planScene assets (sceneOf facing 0 [OCell 0 0 0 shape Undisc])
       map summary (cellPlanQuads plan)
-        `shouldBe` [(PartFog, Nothing, ColourBlank, MapKey Ordinary (shapeNo 0))]
+        `shouldBe` [(PartFog, Nothing, ColourBlank, MapKey Ordinary (maskNo 15))]
     it (label "splits a known shape whose void is undiscovered into fog then known:") $ \assets → do
       let plan = planScene assets (sceneOf facing 0 [OCell 0 0 0 shape KnownSolid])
       map summary (cellPlanQuads plan)
-        `shouldBe` if shape == 0
+        `shouldBe` if shape == 15
           then [(PartOrdinary, Just (tileAt 0 0 0), ColourMaterial stoneId, MapKey Ordinary view)]
           else
             [ (PartFog, Nothing, ColourBlank, MapKey FogPart view)
@@ -160,48 +156,46 @@ representation = describe "the whole-cell representation table, 16 identities at
             ]
 
 -- ---------------------------------------------------------------------------
--- Corner keys
+-- Side keys
 
--- The map catalog is side-only: a known corner cell is refused with a typed error naming its key, and
--- no quad is produced for the request, while every side identity keeps drawing as it did.
-cornerKeys ∷ SpecWith AssetSnapshot
-cornerKeys = describe "a corner key against the side-only map catalog" $ do
-  let cornerScene facing know mask =
-        sceneFrom facing 0 0 0 (source (SourceSpec ["stone"] [] [PatchSpec 0 0 0 1 (SpecCorner "stone" mask)])) (knowledgeOf 1 CellDiscovered [(0, 0, 0, know)]) AllKnown
+-- The map catalog is corner-only: a known side cell is refused with a typed error naming its key, and
+-- no quad is produced for the request, while every corner mask draws as the table above states.
+sideKeys ∷ SpecWith AssetSnapshot
+sideKeys = describe "a side key against the corner-only map catalog" $ do
+  let sideScene facing know side =
+        sceneFrom facing 0 0 0 (source (SourceSpec ["stone"] [] [PatchSpec 0 0 0 1 (SpecSolid "stone" side)])) (knowledgeOf 1 CellDiscovered [(0, 0, 0, know)]) AllKnown
       refusal assets scene = either Just (const Nothing) (planSceneWith assets scene)
-      cornerKeyOf mask = case [key | key ← allShapeKeys, fmap cornerMaskValue (keyCorner key) == Just mask] of
-        [key] → key
-        _ → error "no such corner key"
+      sideKeyOf side = sideKey (either (error . show) id (mkShapeId side))
   forM_ allViewFacings $ \facing → do
-    it ("refuses each of the 15 corner masks as discovered or known solid at " <> show facing <> ", naming the key, with no plan") $ \assets →
-      forM_ [1 .. 15] $ \mask → forM_ [CellDiscovered, CellSolidKnown] $ \know →
-        refusal assets (cornerScene facing know mask) `shouldBe` Just (CellUnsupportedShapeKey (cornerKeyOf mask))
-    it ("still covers an undiscovered corner cell with generic full fog at " <> show facing <> ", whose truth is never read") $ \assets → do
-      let plan = planScene assets (cornerScene facing CellUndiscovered 6)
-      map summary (cellPlanQuads plan) `shouldBe` [(PartFog, Nothing, ColourBlank, MapKey Ordinary (shapeNo 0))]
-  it "refuses nothing for a corner cell that is not drawn: one past the viewport edge leaves a visible side block's plan as it was" $ \assets → do
+    it ("refuses each of the 16 side identities as discovered or known solid at " <> show facing <> ", naming the key, with no plan") $ \assets →
+      forM_ [0 .. 15] $ \side → forM_ [CellDiscovered, CellSolidKnown] $ \know →
+        refusal assets (sideScene facing know side) `shouldBe` Just (CellUnsupportedShapeKey (sideKeyOf side))
+    it ("still covers an undiscovered side cell with generic full fog at " <> show facing <> ", whose truth is never read") $ \assets → do
+      let plan = planScene assets (sideScene facing CellUndiscovered 6)
+      map summary (cellPlanQuads plan) `shouldBe` [(PartFog, Nothing, ColourBlank, MapKey Ordinary (maskNo 15))]
+  it "refuses nothing for a side cell that is not drawn: one past the viewport edge leaves a visible block's plan as it was" $ \assets → do
     let plan cell =
-          sceneFrom FaceSouth 0 0 0 (source (SourceSpec ["stone"] [] [PatchSpec 0 0 0 1 (SpecSolid "stone" 0), PatchSpec 3 (-2) 0 1 cell]))
+          sceneFrom FaceSouth 0 0 0 (source (SourceSpec ["stone"] [] [PatchSpec 0 0 0 1 (SpecCorner "stone" 15), PatchSpec 3 (-2) 0 1 cell]))
             (knowledgeOf 1 CellDiscovered [(0, 0, 0, CellDiscovered), (3, -2, 0, CellDiscovered)]) AllKnown
         quads cell = map summary . cellPlanQuads <$> planSceneWith assets (plan cell)
-    quads (SpecCorner "stone" 1) `shouldBe` quads (SpecSolid "stone" 0)
-    quads (SpecCorner "stone" 1) `shouldSatisfy` either (const False) ((== 1) . length)
-  it "halts at an exhausted level or instance limit before a corner cell's map is asked for, keeping the quads already admitted" $ \assets → do
+    quads (SpecSolid "stone" 1) `shouldBe` quads (SpecCorner "stone" 1)
+    quads (SpecSolid "stone" 1) `shouldSatisfy` either (const False) ((== 1) . length)
+  it "halts at an exhausted level or instance limit before a side cell's map is asked for, keeping the quads already admitted" $ \assets → do
     let scene cell =
-          sceneFrom FaceSouth 0 0 0 (source (SourceSpec ["stone"] [] [PatchSpec 1 0 0 1 (SpecSolid "stone" 0), PatchSpec 0 0 0 1 cell]))
+          sceneFrom FaceSouth 0 0 0 (source (SourceSpec ["stone"] [] [PatchSpec 1 0 0 1 (SpecCorner "stone" 15), PatchSpec 0 0 0 1 cell]))
             (knowledgeOf 1 CellDiscovered [(1, 0, 0, CellDiscovered), (0, 0, 0, CellDiscovered)]) AllKnown
         limited f s = s {sceneConfig = (sceneConfig s) {ccLimits = f (ccLimits (sceneConfig s))}}
         outcome limit cell = fmap (\plan → (cellPlanProgress plan, map summary (cellPlanQuads plan))) (planSceneWith assets (limited limit (scene cell)))
     forM_ [("levels", \l → l {clLevels = 1}, HaltLevels), ("instances", \l → l {clInstances = 1}, HaltInstances)] $ \(_, limit, halt) → do
-      outcome limit (SpecCorner "stone" 1) `shouldBe` outcome limit (SpecSolid "stone" 0)
-      outcome limit (SpecCorner "stone" 1) `shouldSatisfy` either (const False) (\(progress, quads) → progress == Halted halt && length quads == 1)
-  it "refuses the whole request when one corner cell shares it with side cells, and leaves an all-side request as it was" $ \assets → do
+      outcome limit (SpecSolid "stone" 1) `shouldBe` outcome limit (SpecCorner "stone" 1)
+      outcome limit (SpecSolid "stone" 1) `shouldSatisfy` either (const False) (\(progress, quads) → progress == Halted halt && length quads == 1)
+  it "refuses the whole request when one side cell shares it with corner cells, and leaves an all-corner request as it was" $ \assets → do
     let mixed =
-          sceneFrom FaceSouth 0 0 0 (source (SourceSpec ["stone"] [] [PatchSpec 0 0 0 1 (SpecSolid "stone" 3), PatchSpec 1 0 0 1 (SpecCorner "stone" 9)]))
+          sceneFrom FaceSouth 0 0 0 (source (SourceSpec ["stone"] [] [PatchSpec 0 0 0 1 (SpecCorner "stone" 3), PatchSpec 1 0 0 1 (SpecSolid "stone" 9)]))
             (knowledgeOf 1 CellDiscovered [(0, 0, 0, CellDiscovered), (1, 0, 0, CellDiscovered)]) AllKnown
-        sides = sceneOf FaceSouth 0 [OCell 0 0 0 3 KnownAll]
-    refusal assets mixed `shouldBe` Just (CellUnsupportedShapeKey (cornerKeyOf 9))
-    map summary (cellPlanQuads (planScene assets sides)) `shouldBe` [(PartOrdinary, Just (tileAt 0 0 0), ColourMaterial stoneId, MapKey Ordinary (expectedViewShape FaceSouth (shapeNo 3)))]
+        corners = sceneOf FaceSouth 0 [OCell 0 0 0 3 KnownAll]
+    refusal assets mixed `shouldBe` Just (CellUnsupportedShapeKey (sideKeyOf 9))
+    map summary (cellPlanQuads (planScene assets corners)) `shouldBe` [(PartOrdinary, Just (tileAt 0 0 0), ColourMaterial stoneId, MapKey Ordinary (expectedViewShape FaceSouth (maskNo 3)))]
 
 -- ---------------------------------------------------------------------------
 -- Scenes
@@ -218,18 +212,18 @@ shifted ∷ (Integer, Integer, Integer) → [OCell] → [OCell]
 shifted (dx, dy, dz) cells = [OCell (x + dx) (y + dy) (z + dz) s k | OCell x y z s k ← cells]
 
 blockOf ∷ [OCell]
-blockOf = [OCell x y z 0 KnownAll | x ← [0 .. 2], y ← [0 .. 2], z ← [0 .. 1], (x, y, z) /= (1, 1, 0)] <> [OCell 1 1 2 0 KnownAll]
+blockOf = [OCell x y z 15 KnownAll | x ← [0 .. 2], y ← [0 .. 2], z ← [0 .. 1], (x, y, z) /= (1, 1, 0)] <> [OCell 1 1 2 15 KnownAll]
 
 agreementScenes ∷ [AScene]
 agreementScenes =
-  [ AScene "a 4 x 4 grid of every identity, knowledge cycling" (0, 0) 0 [OCell x y 0 (fromInteger (4 * y + x)) (cycleKnow (4 * y + x)) | y ← [0 .. 3], x ← [0 .. 3]]
+  [ AScene "a 4 x 4 grid of every corner mask, knowledge cycling" (0, 0) 0 [OCell x y 0 (fromInteger ((4 * y + x) `mod` 15 + 1)) (cycleKnow (4 * y + x)) | y ← [0 .. 3], x ← [0 .. 3]]
   , AScene "a roof over a cavity with ramps at the rim" (0, 0) 2 (blockOf <> [OCell 3 1 0 3 KnownAll, OCell 1 3 0 12 KnownSolid, OCell 3 3 0 5 Undisc])
-  , AScene "stacked disconnected spans and a steep depth separation" (0, 0) 100 ([OCell 0 0 z s KnownAll | (z, s) ← [(100, 0), (97, 5), (91, 0), (70, 15)]] <> [OCell 1 1 103 0 KnownAll, OCell (-20) (-20) 40 0 KnownAll, OCell (-40) (-40) (-20) 5 KnownAll, OCell (-1) (-1) 97 0 Undisc, OCell 2 0 98 9 KnownSolid])
-  , AScene "cutaway through undiscovered air, cut above" (0, 0) 1 [OCell 0 0 0 0 KnownAll, OCell 1 0 0 5 KnownAll, OCell 0 0 1 0 Undisc, OCell 1 0 1 0 Undisc, OCell 0 0 2 0 KnownAll]
-  , AScene "cutaway through undiscovered air, cut at the known cells" (0, 0) 0 [OCell 0 0 0 0 KnownAll, OCell 1 0 0 5 KnownAll, OCell 0 0 1 0 Undisc, OCell 1 0 1 0 Undisc, OCell 0 0 2 0 KnownAll]
-  , AScene "a known ramp side beside an unrevealed void and fog behind it" (0, 0) 1 [OCell 0 0 0 5 KnownSolid, OCell 1 1 3 0 Undisc, OCell 1 1 1 0 KnownAll, OCell 0 1 0 12 KnownSolid, OCell 1 0 0 3 KnownAll, OCell 0 0 2 0 KnownAll]
+  , AScene "stacked disconnected spans and a steep depth separation" (0, 0) 100 ([OCell 0 0 z s KnownAll | (z, s) ← [(100, 15), (97, 5), (91, 15), (70, 10)]] <> [OCell 1 1 103 15 KnownAll, OCell (-20) (-20) 40 15 KnownAll, OCell (-40) (-40) (-20) 5 KnownAll, OCell (-1) (-1) 97 15 Undisc, OCell 2 0 98 9 KnownSolid])
+  , AScene "cutaway through undiscovered air, cut above" (0, 0) 1 [OCell 0 0 0 15 KnownAll, OCell 1 0 0 5 KnownAll, OCell 0 0 1 15 Undisc, OCell 1 0 1 15 Undisc, OCell 0 0 2 15 KnownAll]
+  , AScene "cutaway through undiscovered air, cut at the known cells" (0, 0) 0 [OCell 0 0 0 15 KnownAll, OCell 1 0 0 5 KnownAll, OCell 0 0 1 15 Undisc, OCell 1 0 1 15 Undisc, OCell 0 0 2 15 KnownAll]
+  , AScene "a known ramp side beside an unrevealed void and fog behind it" (0, 0) 1 [OCell 0 0 0 5 KnownSolid, OCell 1 1 3 15 Undisc, OCell 1 1 1 15 KnownAll, OCell 0 1 0 12 KnownSolid, OCell 1 0 0 3 KnownAll, OCell 0 0 2 15 KnownAll]
   , AScene "a chunk seam in X and Y" (15, 15) 1 (shifted (14, 14, 0) blockOf <> shifted (14, 14, 0) [OCell 3 1 0 3 KnownAll, OCell 1 3 0 12 KnownSolid])
-  , AScene "a vertical region seam" (0, 0) 33 [OCell x y z (fromInteger ((x + y + z) `mod` 16)) (cycleKnow (x + y + z)) | z ← [30 .. 33], x ← [0, 1], y ← [0, 1]]
+  , AScene "a vertical region seam" (0, 0) 33 [OCell x y z (fromInteger ((x + y + z) `mod` 15 + 1)) (cycleKnow (x + y + z)) | z ← [30 .. 33], x ← [0, 1], y ← [0, 1]]
   , AScene "the greatest legal coordinates" (hi - 3, hi - 3) 0 (shifted (hi - 3, hi - 3, 0) (blockOf <> [OCell 3 0 0 5 KnownAll]))
   , AScene "the least legal coordinates" (lo, lo) 0 (shifted (lo, lo, 0) (blockOf <> [OCell 3 0 0 12 KnownSolid, OCell 0 3 0 3 Undisc]))
   ]
@@ -355,11 +349,11 @@ negativeControls = describe "negative controls" $ do
     let plan = planScene assets (sceneOfAt FaceSouth (sceneAnchor grid) (sceneCut grid) (sceneCells grid))
     length (disagreementsPick plan FaceWest grid (productionClass plan)) `shouldSatisfy` (> 0)
   it "swapped masks disagree with the oracle" $ \_ → do
-    let key n = MapKey Ordinary (shapeNo n)
+    let key n = MapKey Ordinary (maskNo n)
         load n = catalogPlane (texturesDirectory </> "facemap" </> mapFileName (key n))
-    five ← load 5
-    nine ← load 9
-    swapped ← loadAssetsWith 5 [(AssetMap (key 5), nine), (AssetMap (key 9), five)]
+    five ← load 4
+    nine ← load 10
+    swapped ← loadAssetsWith 5 [(AssetMap (key 4), nine), (AssetMap (key 10), five)]
     let plan = planScene swapped (sceneOfAt FaceSouth (sceneAnchor grid) (sceneCut grid) (sceneCells grid))
     length (disagreementsPick plan FaceSouth grid (productionClass plan)) `shouldSatisfy` (> 0)
   it "a floating key x + y + 0.001 z at extreme coordinates orders cells wrongly" $ \assets → do

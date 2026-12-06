@@ -16,6 +16,7 @@ module Test.TerrainRender2D.Fixtures
   , column
   , tileAt
   , allFacings
+  , maskNo
   ) where
 
 import Hetoimasia.Math.Vector (V2 (..))
@@ -28,21 +29,25 @@ import Hetoimasia.Terrain.Coordinate (AxisCoord, TileCoord (..), axisFromInteger
 import Hetoimasia.Terrain.Render2D.Camera
 import Hetoimasia.Terrain.Render2D.Facts
 import Hetoimasia.Terrain.Render2D.Projection (ViewSetup (..))
-import Hetoimasia.Terrain.Shape (ViewFacing, allViewFacings)
+import Hetoimasia.Terrain.Shape (CornerMask, ViewFacing, allViewFacings, mkCornerMask)
 import Hetoimasia.Terrain.Source
 
 source ∷ SourceSpec → Source
 source spec = either (\e → error ("fixture source refused: " <> show e)) id (mkSource defaultSourceLimits spec)
 
--- | One cell of the given shape at the origin in an otherwise empty world.
+-- | One cell of the given corner mask at the origin in an otherwise empty world.
 isolated ∷ Int → Source
-isolated shape =
+isolated mask =
   source
     SourceSpec
       { specMaterials = ["stone"]
       , specLayers = []
-      , specPatches = [PatchSpec 0 0 0 1 (SpecSolid "stone" shape)]
+      , specPatches = [PatchSpec 0 0 0 1 (SpecCorner "stone" mask)]
       }
+
+-- | A checked corner mask, @0..15@.
+maskNo ∷ Int → CornerMask
+maskNo n = either (error . show) id (mkCornerMask n)
 
 -- | Stone below level 1 everywhere: every column's highest solid cell is 0.
 flatWorld ∷ Source
@@ -50,7 +55,7 @@ flatWorld =
   source
     SourceSpec
       { specMaterials = ["stone"]
-      , specLayers = [LayerSpec Nothing (Just 1) "stone" 0]
+      , specLayers = [CornerLayerSpec Nothing (Just 1) "stone" 15]
       , specPatches = []
       }
 

@@ -64,6 +64,7 @@ import Hetoimasia.Terrain.Coordinate
   , axisFromInteger
   , axisValue
   )
+import Hetoimasia.Terrain.MapBake.Bake (fullBlockMask)
 import Hetoimasia.Terrain.MapBake.Catalog (Lookup (..), MapKey, lookupFor)
 import Hetoimasia.Terrain.Query (QueryError, QueryLimits)
 import Hetoimasia.Terrain.Render2D.Assets
@@ -71,7 +72,7 @@ import Hetoimasia.Terrain.Render2D.Camera
 import Hetoimasia.Terrain.Render2D.Facts
 import Hetoimasia.Terrain.Render2D.Knowledge
 import Hetoimasia.Terrain.Render2D.Projection
-import Hetoimasia.Terrain.Shape (ShapeId, ShapeKey, ViewFacing, keySide, mkShapeId)
+import Hetoimasia.Terrain.Shape (CornerMask, ShapeKey, ViewFacing, keyCorner)
 
 -- ---------------------------------------------------------------------------
 -- Configuration
@@ -329,10 +330,11 @@ data CellError
     CellMissingMaterialColour !MaterialId
   | -- | Knowledge says a solid is known where the terrain holds air.
     CellInconsistentKnowledge !Column !Integer
-  | -- | Known solid whose shape key the side-only map catalog has no entry
-    -- for, a corner key; drawing such a cell produces no quad and refuses the request, while a corner cell that is not drawn, or is
-    -- only a neighbour whose occlusion is asked about, refuses nothing. The map keeps
-    -- its side entries, so a side key never raises this.
+  | -- | Known solid whose shape key the corner-only map catalog has no entry
+    -- for, a side key; drawing such a cell produces no quad and refuses the
+    -- request, while a side cell that is not drawn, or is only a neighbour
+    -- whose occlusion is asked about, refuses nothing. The corner masks keep
+    -- their entries, so a corner key never raises this.
     CellUnsupportedShapeKey !ShapeKey
   | -- | A value could not be represented in the target.
     CellUnrepresentable !String
@@ -587,10 +589,10 @@ data CState
   = SAir
   | SFog
   | SPend
-  | SOrd !MaterialId !ShapeId
-  | SMix !MaterialId !ShapeId
-  | -- A known solid whose key the side-only catalog has no map for: it proves no occlusion, and is refused only
-    -- where a quad of it would be drawn.
+  | SOrd !MaterialId !CornerMask
+  | SMix !MaterialId !CornerMask
+  | -- A known solid whose key the corner-only catalog has no map for, a side key: it proves no occlusion, and is
+    -- refused only where a quad of it would be drawn.
     SUnsupported !ShapeKey
   deriving stock (Eq, Show)
 
@@ -766,10 +768,12 @@ emits _ = False
 -- the cells behind it are hidden. A colour with a hole proves nothing, and a
 -- mixed cell is conservatively not a proof.
 opaqueState ∷ AssetSnapshot → ViewFacing → CState → Bool
-opaqueState assets facing SFog =
-  mapCoversHexagon assets (lookupFullFog (lookupFor facing fogShape)) && colourCoversHexagon assets ColourBlank
-opaqueState assets facing (SOrd material shape) =
-  mapCoversHexagon assets (lookupOrdinary (lookupFor facing shape)) && colourCoversHexagon assets (ColourMaterial material)
+opaqueState assets facing SFog = case lookupFor facing fullBlockMask of
+  Just entry → mapCoversHexagon assets (lookupFullFog entry) && colourCoversHexagon assets ColourBlank
+  Nothing → False
+opaqueState assets facing (SOrd material shape) = case lookupFor facing shape of
+  Just entry → mapCoversHexagon assets (lookupOrdinary entry) && colourCoversHexagon assets (ColourMaterial material)
+  Nothing → False
 opaqueState _ _ _ = False
 
 opaqueIntervals ∷ (CState → Bool) → [SRun] → [(Integer, Integer)]
@@ -841,11 +845,11 @@ statesOf inputs camera offset lo hi
     classify _ _ (FRun a b FUnknown) = Right (SRun a b SPend)
     classify _ CellDiscovered (FRun a b FAir) = Right (SRun a b SAir)
     classify column _ (FRun a _ FAir) = Left (CellInconsistentKnowledge column a)
-    classify _ state (FRun a b (FSolid m key)) = case keySide key of
+    classify _ state (FRun a b (FSolid m key)) = case keyCorner key of
       Nothing → Right (SRun a b (SUnsupported key))
       Just s
         | state == CellDiscovered → Right (SRun a b (SOrd m s))
-        | otherwise → Right (SRun a b (if isJust (lookupMixed (lookupFor facing s)) then SMix m s else SOrd m s))
+        | otherwise → Right (SRun a b (if maybe False (isJust . lookupMixed) (lookupFor facing s) then SMix m s else SOrd m s))
 
 coalesceStates ∷ [SRun] → [SRun]
 coalesceStates (SRun a b s : SRun c d t : rest)
@@ -856,22 +860,18 @@ coalesceStates [] = []
 -- ---------------------------------------------------------------------------
 -- Quads
 
--- The shape whose ordinary map is the generic full-cell fog: identity 0.
-fogShape ∷ ShapeId
-fogShape = either (error . ("Hetoimasia.Terrain.Render2D.Cells: " <>) . show) id (mkShapeId 0)
-
 -- The quads of one cell level.
 partsOf ∷ CellInputs → CellPrep → Envelope → Offset → (Integer, CState) → Either CellError [RawQuad]
 partsOf inputs st env (rx, ry) (z, state) = case state of
-  SFog → one PartFog Nothing ColourBlank (lookupFullFog (lookupFor facing fogShape)) 0
+  SFog → forEntry fullBlockMask $ \entry → one PartFog Nothing ColourBlank (lookupFullFog entry) 0
   SUnsupported key → Left (CellUnsupportedShapeKey key)
-  SOrd m shape → do
+  SOrd m shape → forEntry shape $ \entry → do
     needColour m
-    one PartOrdinary (Just m) (ColourMaterial m) (lookupOrdinary (lookupFor facing shape)) 1
-  SMix m shape → do
+    one PartOrdinary (Just m) (ColourMaterial m) (lookupOrdinary entry) 1
+  SMix m shape → forEntry shape $ \entry → do
     needColour m
-    case lookupMixed (lookupFor facing shape) of
-      Nothing → one PartOrdinary (Just m) (ColourMaterial m) (lookupOrdinary (lookupFor facing shape)) 1
+    case lookupMixed entry of
+      Nothing → one PartOrdinary (Just m) (ColourMaterial m) (lookupOrdinary entry) 1
       Just (knownKey, coverKey) → do
         cover ← quad PartFog Nothing ColourBlank coverKey 0
         known ← quad PartKnown (Just m) (ColourMaterial m) knownKey 1
@@ -880,6 +880,8 @@ partsOf inputs st env (rx, ry) (z, state) = case state of
   _ → Right []
   where
     camera = crCamera (inputsRequest inputs)
+    -- The air mask has no catalog entry and draws nothing.
+    forEntry mask draw = maybe (Right []) draw (lookupFor facing mask)
     facing = camFacing camera
     one part material colour mapKey order = (: []) <$> quad part material colour mapKey order
     origin = (48 * (rx - ry), 24 * (rx + ry - 1) - 16 * (z - envRef env))

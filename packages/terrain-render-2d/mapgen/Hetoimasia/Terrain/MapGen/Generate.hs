@@ -1,7 +1,7 @@
 -- | Generating, writing and checking the committed map catalog (TRA-14).
 --
 -- 'generate' is a pure function of the baked maps and the verified inputs: the
--- 46 PNG canvases and one machine-readable @manifest.json@, with no timestamp,
+-- 43 PNG canvases and one machine-readable @manifest.json@, with no timestamp,
 -- absolute path or random seed in any byte. 'writeCatalog' puts exactly those
 -- files into an explicit directory. 'checkCatalog' regenerates into temporary
 -- storage and compares it with a committed directory, reporting by identity and
@@ -39,12 +39,13 @@ import Hetoimasia.Terrain.MapBake.Catalog
   , mapBytes
   , mapFileName
   , mapIdentifier
+  , maskName
   , roleName
   )
 import Hetoimasia.Terrain.MapGen.Inputs (ColourArt (..), Inputs (..), sha256Hex, sourceRevision)
 import Hetoimasia.Terrain.MapGen.Json (Json (..), renderJson)
 import Hetoimasia.Terrain.MapGen.Png (encodeRgba)
-import Hetoimasia.Terrain.Shape (shapeIdValue, shapeName)
+import Hetoimasia.Terrain.Shape (cornerMaskValue)
 import System.Directory (createDirectoryIfMissing, doesDirectoryExist, doesFileExist, listDirectory)
 import System.FilePath ((</>))
 import System.IO.Temp (withSystemTempDirectory)
@@ -52,7 +53,7 @@ import System.IO.Temp (withSystemTempDirectory)
 -- | The generator recipe: any change to the bake, the encoding or the layout of
 -- the generated files raises it.
 recipeVersion ∷ String
-recipeVersion = "terrain-mapgen/1"
+recipeVersion = "terrain-mapgen/2"
 
 -- | The manifest's file name in the catalog directory.
 manifestName ∷ FilePath
@@ -63,7 +64,7 @@ manifestName = "manifest.json"
 generate ∷ Inputs → [(FilePath, ByteString)]
 generate inputs = pngs <> [(manifestName, renderJson (manifest inputs pngs))]
   where
-    pngs = [(mapFileName key, encodeRgba canvasWidth canvasHeight (mapBytes key)) | key ← catalogKeys]
+    pngs = [(mapFileName key, encodeRgba canvasWidth canvasHeight bytes) | key ← catalogKeys, Just bytes ← [mapBytes key]]
 
 opaqueTexels ∷ ByteString → Integer
 opaqueTexels bytes = toInteger (length (filter (== 255) [ByteString.index bytes i | i ← [3, 7 .. ByteString.length bytes - 1]]))
@@ -71,7 +72,7 @@ opaqueTexels bytes = toInteger (length (filter (== 255) [ByteString.index bytes 
 manifest ∷ Inputs → [(FilePath, ByteString)] → Json
 manifest inputs pngs =
   JObject
-    [ ("schema", JString "hetoimasia.facemap-manifest/1")
+    [ ("schema", JString "hetoimasia.facemap-manifest/2")
     , ("recipe", JString recipeVersion)
     , ("profile", JString normalProfile)
     , ("kind", JString "data")
@@ -80,7 +81,7 @@ manifest inputs pngs =
     , ("consumers", JString "load as kind data, coverage binary, normal_encoding unit-normal-rgb-v1: raw linear bytes, no gamma, no premultiplication")
     , ("canvas", JObject [("width", JNumber (toInteger canvasWidth)), ("height", JNumber (toInteger canvasHeight))])
     , ("projection", JString "u = 48 + 48 (x - y); v = 16 + 24 (x + y) - 16 z; X east, Y south, Z up; frontmost along (1, 1, 3)")
-    , ("sampling", JString "texel centres (i + 1/2, j + 1/2); closed solid; ties to the first camera-facing facet in canonical order")
+    , ("sampling", JString "texel centres (i + 1/2, j + 1/2); closed corner solid; ties to the first facet of the key in canonical order")
     , ("bound", JNumber (toInteger catalogBound))
     , ("maps", JArray (map mapEntry catalogKeys))
     , ("sharedBytes", JArray [JObject [("sha256", JString digest), ("maps", JArray (map JString ids))] | (digest, ids) ← shared])
@@ -91,16 +92,16 @@ manifest inputs pngs =
   where
     fileBytes = Map.fromList pngs
     digestOf key = maybe "" sha256Hex (Map.lookup (mapFileName key) fileBytes)
-    mapEntry key@(MapKey role shape) =
+    mapEntry key@(MapKey role mask) =
       JObject
         [ ("id", JString (mapIdentifier key))
         , ("role", JString (roleName role))
-        , ("shape", JNumber (toInteger (shapeIdValue shape)))
-        , ("name", JString (shapeName shape))
+        , ("mask", JNumber (toInteger (cornerMaskValue mask)))
+        , ("name", JString (maskName mask))
         , ("path", JString (mapFileName key))
         , ("width", JNumber (toInteger canvasWidth))
         , ("height", JNumber (toInteger canvasHeight))
-        , ("opaqueTexels", JNumber (opaqueTexels (mapBytes key)))
+        , ("opaqueTexels", JNumber (maybe 0 opaqueTexels (mapBytes key)))
         , ("sha256", JString (digestOf key))
         ]
     shared =
@@ -111,8 +112,8 @@ manifest inputs pngs =
     lookupEntry entry =
       JObject $
         [ ("facing", JString (facingName (lookupFacing entry)))
-        , ("world", JNumber (toInteger (shapeIdValue (lookupWorld entry))))
-        , ("view", JNumber (toInteger (shapeIdValue (lookupView entry))))
+        , ("world", JNumber (toInteger (cornerMaskValue (lookupWorld entry))))
+        , ("view", JNumber (toInteger (cornerMaskValue (lookupView entry))))
         , ("ordinary", JString (mapIdentifier (lookupOrdinary entry)))
         ]
           <> maybe [] (\(known, fog) → [("known", JString (mapIdentifier known)), ("fog", JString (mapIdentifier fog))]) (lookupMixed entry)

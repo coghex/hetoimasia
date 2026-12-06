@@ -1,4 +1,4 @@
--- | The offline bake of one catalog shape's cutout and unit-normal map (TRA-14).
+-- | The offline bake of one catalog corner mask's cutout and unit-normal map (TRA-14).
 --
 -- Every map is a full @96 × 64@ canvas of RGBA8 texels, top row first. The
 -- canvas is the native whole-cell sprite: a unit cell point @(x, y, z)@ (X east,
@@ -15,28 +15,30 @@
 -- = What one texel holds
 --
 -- The ray through a texel centre @(i + 1/2, j + 1/2)@ is cast, in exact
--- 'Rational' arithmetic, at the shared canonical 'Solid' of
--- "Hetoimasia.Terrain.Geometry": this module defines no second shape. A miss is
+-- 'Rational' arithmetic, at the shared canonical solid of the corner key in
+-- "Hetoimasia.Terrain.Geometry" ('castKeyRay'), the exact query against the
+-- external boundary of the union of its convex pieces: this module defines no
+-- second shape. A miss is
 -- the transparent texel @(0, 0, 0, 0)@. A contact is an opaque texel (alpha 255)
 -- whose RGB is the unit outward normal of the facet it meets, encoded as the
 -- @unit-normal-rgb-v1@ profile: @round (128 + 127 n)@ per component. Hard
 -- creases stay hard: a texel carries one facet's normal and nothing is averaged
--- or antialiased.
+-- or antialiased. The half of a bank's footprint that holds no solid stays
+-- clear, and a valley shows its two external wedge surfaces.
 --
 -- = The tie rule
 --
 -- The solid is closed, so a ray that only touches it (a silhouette edge or a
 -- vertex) is covered. A point shared by several facets belongs to the first,
--- in 'Hetoimasia.Terrain.Geometry.castRay's canonical order, of those that face
--- the camera (outward normal against @(1, 1, 3)@ positive): the top facets in
--- the order of the shape's set bits N, E, S, W, then the walls North, East,
--- South, West. A ray that touches without entering takes the first facet
+-- in 'Hetoimasia.Terrain.Geometry.castKeyRay's canonical order
+-- ('Hetoimasia.Terrain.Geometry.boundaryFaces'), of those the ray moves
+-- against. A ray that touches without entering takes the first facet
 -- containing the contact, in the same order. No tolerance is involved. By
--- construction no texel centre lies on any projected facet, ridge, wall or
--- silhouette edge (every vertex of every solid projects to a whole canvas
--- point and every edge has slope @0@, @±1/2@, @±1/6@ or @±5/6@ through one, so
--- a centre's offset never has fractional part @1/2@), so the rule decides no
--- baked texel; the tests evaluate it at exact rational boundary points.
+-- construction no texel centre lies on any projected facet, ridge, crease, wall
+-- or silhouette edge (every vertex of every corner solid is a corner of the
+-- unit cube and projects to a whole canvas point, and every edge has slope
+-- @0@, vertical, @±1/2@, @±1/6@ or @±5/6@ through one, so a centre's offset
+-- never has fractional part @1/2@), so the rule decides no baked texel.
 --
 -- = The mixed-knowledge parts
 --
@@ -68,6 +70,9 @@ module Hetoimasia.Terrain.MapBake.Bake
   , Facet (..)
   , Texel (..)
   , MixedTexel (..)
+  , occupiedMasks
+  , fullBlockMask
+  , maskKey
   , ordinaryAt
   , mixedAt
 
@@ -97,13 +102,12 @@ import Hetoimasia.Terrain.Geometry
   , PointClass (..)
   , RayHit (..)
   , V3 (..)
-  , castRay
-  , classifyPoint
+  , castKeyRay
+  , classifyKeyPoint
   , mkRay
-  , shapeSolid
   )
 import qualified Hetoimasia.Terrain.Geometry as Geometry
-import Hetoimasia.Terrain.Shape (ShapeId, allShapeIds, shapeFromSides, shapeIdValue)
+import Hetoimasia.Terrain.Shape (CornerMask, ShapeKey, allShapeKeys, keyCorner, resolveCorner)
 
 -- | The canvas width in texels.
 canvasWidth ∷ Int
@@ -154,22 +158,44 @@ data Texel = Clear | Surface !Facet
 data MixedTexel = MixedClear | MixedKnown !Facet | MixedFog !Facet
   deriving stock (Eq, Show)
 
--- | The frontmost facet of a shape's closed solid at a canvas position.
-ordinaryAt ∷ ShapeId → (Rational, Rational) → Texel
-ordinaryAt shape point = case canvasRay point >>= castRay (shapeSolid shape) of
-  Just RayHit {hitFace = Just face} → Surface (facetOf face)
+-- | The occupied corner masks, @1..15@, in mask order.
+occupiedMasks ∷ [CornerMask]
+occupiedMasks = [mask | key ← allShapeKeys, Just mask ← [keyCorner key]]
+
+-- | Corner mask 15, the full block: the generic full fog and the full-block
+-- coverage reference of fog drawing and occlusion.
+fullBlockMask ∷ CornerMask
+fullBlockMask = case reverse occupiedMasks of
+  mask : _ → mask
+  [] → error "Hetoimasia.Terrain.MapBake.Bake: no corner masks"
+
+-- | The shape key of an occupied corner mask, or 'Nothing' for the air mask
+-- (zero), which has no solid and no map.
+maskKey ∷ CornerMask → Maybe ShapeKey
+maskKey = resolveCorner
+
+-- | The shape key of the full block.
+fullBlockKey ∷ ShapeKey
+fullBlockKey = case maskKey fullBlockMask of
+  Just key → key
+  Nothing → error "Hetoimasia.Terrain.MapBake.Bake: the full block has no key"
+
+-- | The frontmost facet of a corner mask's closed solid at a canvas position;
+-- the air mask has no solid and is always 'Clear'.
+ordinaryAt ∷ CornerMask → (Rational, Rational) → Texel
+ordinaryAt mask point = case (maskKey mask, canvasRay point) of
+  (Just key, Just ray) | Just RayHit {hitFace = Just face} ← castKeyRay key ray → Surface (facetOf face)
   _ → Clear
 
--- | The part of the frontmost surface of the shape's solid-plus-cover cube at a
--- canvas position.
-mixedAt ∷ ShapeId → (Rational, Rational) → MixedTexel
-mixedAt shape point = case canvasRay point >>= castRay (shapeSolid flat) of
+-- | The part of the frontmost surface of the corner solid-plus-cover cube (the
+-- full block) at a canvas position. The air mask has no solid, so the whole
+-- cube is cover.
+mixedAt ∷ CornerMask → (Rational, Rational) → MixedTexel
+mixedAt mask point = case canvasRay point >>= castKeyRay fullBlockKey of
   Just RayHit {hitPoint = at, hitFace = Just face}
-    | classifyPoint (shapeSolid shape) at /= Exterior → MixedKnown (facetOf face)
+    | maybe False (\key → classifyKeyPoint key at /= Exterior) (maskKey mask) → MixedKnown (facetOf face)
     | otherwise → MixedFog (facetOf face)
   _ → MixedClear
-  where
-    flat = shapeFromSides []
 
 -- | The profile every normal map declares.
 normalProfile ∷ String
@@ -252,32 +278,35 @@ bake texelAt =
     texel Nothing = [0, 0, 0, 0]
     texel (Just facet) = let (r, g, b) = facetBytes facet in [r, g, b, 255]
 
--- | The ordinary map of a shape. The sixteen are baked once.
-ordinaryBytes ∷ ShapeId → RgbaBytes
-ordinaryBytes shape = ordinaryTable !! shapeIdValue shape
+-- | The ordinary map of a corner mask, or 'Nothing' for the air mask, which has
+-- none. The fifteen are baked once.
+ordinaryBytes ∷ CornerMask → Maybe RgbaBytes
+ordinaryBytes mask = lookup mask ordinaryTable
 
-ordinaryTable ∷ [RgbaBytes]
-ordinaryTable = [bake (surfaceOf . ordinaryAt shape) | shape ← allShapeIds]
+ordinaryTable ∷ [(CornerMask, RgbaBytes)]
+ordinaryTable = [(mask, bake (surfaceOf . ordinaryAt mask)) | mask ← occupiedMasks]
   where
     surfaceOf (Surface facet) = Just facet
     surfaceOf Clear = Nothing
 
--- | The known-solid map of a shape's mixed pair.
-knownBytes ∷ ShapeId → RgbaBytes
-knownBytes shape = knownTable !! shapeIdValue shape
+-- | The known-solid map of a mask's mixed pair (masks @1..14@); 'Nothing' for
+-- air and for the full block, which has no void and so no pair.
+knownBytes ∷ CornerMask → Maybe RgbaBytes
+knownBytes mask = lookup mask knownTable
 
--- | The cover map of a shape's mixed pair.
-fogBytes ∷ ShapeId → RgbaBytes
-fogBytes shape = fogTable !! shapeIdValue shape
+-- | The cover map of a mask's mixed pair (masks @1..14@); 'Nothing' for air and
+-- for the full block.
+fogBytes ∷ CornerMask → Maybe RgbaBytes
+fogBytes mask = lookup mask fogTable
 
-knownTable ∷ [RgbaBytes]
-knownTable = [bake (known . mixedAt shape) | shape ← allShapeIds]
+knownTable ∷ [(CornerMask, RgbaBytes)]
+knownTable = [(mask, bake (known . mixedAt mask)) | mask ← occupiedMasks, mask /= fullBlockMask]
   where
     known (MixedKnown facet) = Just facet
     known _ = Nothing
 
-fogTable ∷ [RgbaBytes]
-fogTable = [bake (fog . mixedAt shape) | shape ← allShapeIds]
+fogTable ∷ [(CornerMask, RgbaBytes)]
+fogTable = [(mask, bake (fog . mixedAt mask)) | mask ← occupiedMasks, mask /= fullBlockMask]
   where
     fog (MixedFog facet) = Just facet
     fog _ = Nothing

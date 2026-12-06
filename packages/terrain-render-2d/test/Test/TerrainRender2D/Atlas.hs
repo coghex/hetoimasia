@@ -4,7 +4,7 @@
 -- The committed atlas PNGs under @packages/terrain-render-2d/test-data/content/textures/terrain-atlas/@ are decoded
 -- with JuicyPixels (not the packer's own lookup), and each manifest rectangle is cropped and
 -- compared byte for byte with the independently decoded source image it was extracted from, for
--- the three colour sources and all 46 catalog maps. A matching regenerated hash alone is never
+-- the three colour sources and all 43 catalog maps. A matching regenerated hash alone is never
 -- the evidence of pixel correctness. Every packer example is stated by hand, and every
 -- manifest negative control changes a copy of the committed text, never a committed file.
 module Test.TerrainRender2D.Atlas (spec) where
@@ -126,25 +126,25 @@ crop width texels (x, y, w, h) = ByteString.concat [ByteString.take (4 * w) (Byt
 
 committedSpec ∷ Spec
 committedSpec = describe "the committed atlases" $ do
-  it "has the three colour regions and all 46 catalog maps, at the stated landmark rectangles" $ do
+  it "has the three colour regions and all 43 catalog maps, at the stated landmark rectangles" $ do
     manifest ← loadManifest
     map atlasName (manifestAtlases manifest) `shouldBe` ["colour", "normal"]
     let rectangle identity = (\(_, r) → (regionX r, regionY r, regionW r, regionH r)) <$> findRegion manifest identity
     -- Colour: loam, granite, blank side by side. Normal: eight maps to a row, in catalog order,
-    -- the sixteen ordinary shapes first (shape.07 ends the first row, shape.08 starts the
-    -- second) and then each nonflat shape's known and cover parts, 46 in all, the last at
-    -- index 45: column 5 of row 5.
+    -- the fifteen ordinary corner masks first (corner.08 ends the first row, corner.09 starts the
+    -- second) and then each partial mask's known and cover parts, 43 in all, the last at
+    -- index 42: column 2 of row 5.
     rectangle "colour.loam" `shouldBe` Just (0, 0, 96, 64)
     rectangle "colour.granite" `shouldBe` Just (96, 0, 96, 64)
     rectangle "colour.blanktexture" `shouldBe` Just (192, 0, 96, 64)
-    rectangle "shape.00" `shouldBe` Just (0, 0, 96, 64)
-    rectangle "shape.07" `shouldBe` Just (672, 0, 96, 64)
-    rectangle "shape.08" `shouldBe` Just (0, 64, 96, 64)
-    rectangle "shape.15" `shouldBe` Just (672, 64, 96, 64)
-    rectangle "mixed.01.known" `shouldBe` Just (0, 128, 96, 64)
-    rectangle "mixed.15.fog" `shouldBe` Just (480, 320, 96, 64)
+    rectangle "corner.01" `shouldBe` Just (0, 0, 96, 64)
+    rectangle "corner.08" `shouldBe` Just (672, 0, 96, 64)
+    rectangle "corner.09" `shouldBe` Just (0, 64, 96, 64)
+    rectangle "corner.15" `shouldBe` Just (576, 64, 96, 64)
+    rectangle "corner.01.known" `shouldBe` Just (672, 64, 96, 64)
+    rectangle "corner.14.fog" `shouldBe` Just (192, 320, 96, 64)
     [(atlasWidth a, atlasHeight a) | a ← manifestAtlases manifest] `shouldBe` [(288, 64), (768, 384)]
-    map (length . atlasRegions) (manifestAtlases manifest) `shouldBe` [3, 46]
+    map (length . atlasRegions) (manifestAtlases manifest) `shouldBe` [3, 43]
   it "recovers every source image's decoded RGBA exactly from its rectangle, independently of the packer" $ do
     manifest ← loadManifest
     forM_ (manifestAtlases manifest) $ \atlas → do
@@ -177,7 +177,7 @@ committedSpec = describe "the committed atlases" $ do
     manifestLayout manifest `shouldBe` layoutIdentity (manifestAtlases manifest)
   it "changes the layout identity when one rectangle changes on the same parent" $ do
     manifest ← loadManifest
-    let moved = [a {atlasRegions = [if regionId r == "shape.01" then r {regionX = regionX r + 1} else r | r ← atlasRegions a]} | a ← manifestAtlases manifest]
+    let moved = [a {atlasRegions = [if regionId r == "corner.02" then r {regionX = regionX r + 1} else r | r ← atlasRegions a]} | a ← manifestAtlases manifest]
     layoutIdentity moved `shouldNotBe` layoutIdentity (manifestAtlases manifest)
   it "regenerates the same files the repository commits" $ do
     sample ← findUpwards fixtureDirectory
@@ -230,27 +230,27 @@ manifestSpec = describe "the manifest's checks" $ do
   it "accepts the committed manifest" $ do
     bytes ← loadFile (atlasDirectory </> "manifest.json")
     parseManifest bytes `shouldSatisfy` isRight
-  it "refuses a missing identity" $ refuses [("{\"id\": \"shape.07\"", "{\"id\": \"shape.99\"")] "lacks identity shape.07"
-  it "refuses an identity the atlas should not hold" $ refuses [("{\"id\": \"shape.07\"", "{\"id\": \"shape.99\"")] "unexpected identity \"shape.99\""
-  it "refuses a duplicate identity" $ refuses [("{\"id\": \"shape.07\"", "{\"id\": \"shape.06\"")] "identity shape.06 is listed more than once"
-  it "refuses a zero-width rectangle" $ refuses [("\"id\": \"shape.01\", \"x\": 96, \"y\": 0, \"width\": 96", "\"id\": \"shape.01\", \"x\": 96, \"y\": 0, \"width\": 0")] "needs a positive extent"
-  it "refuses a negative coordinate rather than wrapping it" $ refuses [("\"id\": \"shape.01\", \"x\": 96", "\"id\": \"shape.01\", \"x\": -96")] "not an unsigned 32-bit integer"
-  it "refuses a coordinate beyond 32 bits" $ refuses [("\"id\": \"shape.01\", \"x\": 96", "\"id\": \"shape.01\", \"x\": 4294967296")] "not an unsigned 32-bit integer"
-  it "refuses a rectangle whose far edge overflows 32 bits" $ refuses [("\"id\": \"shape.01\", \"x\": 96", "\"id\": \"shape.01\", \"x\": 4294967295")] "overflows 32 bits"
-  it "refuses a rectangle outside its atlas" $ refuses [("\"id\": \"shape.01\", \"x\": 96", "\"id\": \"shape.01\", \"x\": 700")] "lies outside atlas normal"
-  it "refuses a terrain region that is not 96 x 64" $ refuses [("\"id\": \"shape.01\", \"x\": 96, \"y\": 0, \"width\": 96", "\"id\": \"shape.01\", \"x\": 96, \"y\": 0, \"width\": 95")] "is 95 x 64, not 96 x 64"
-  it "refuses overlapping rectangles" $ refuses [("\"id\": \"shape.01\", \"x\": 96", "\"id\": \"shape.01\", \"x\": 48")] "shape.00 and shape.01 overlap in atlas normal"
+  it "refuses a missing identity" $ refuses [("{\"id\": \"corner.07\"", "{\"id\": \"corner.99\"")] "lacks identity corner.07"
+  it "refuses an identity the atlas should not hold" $ refuses [("{\"id\": \"corner.07\"", "{\"id\": \"corner.99\"")] "unexpected identity \"corner.99\""
+  it "refuses a duplicate identity" $ refuses [("{\"id\": \"corner.07\"", "{\"id\": \"corner.06\"")] "identity corner.06 is listed more than once"
+  it "refuses a zero-width rectangle" $ refuses [("\"id\": \"corner.02\", \"x\": 96, \"y\": 0, \"width\": 96", "\"id\": \"corner.02\", \"x\": 96, \"y\": 0, \"width\": 0")] "needs a positive extent"
+  it "refuses a negative coordinate rather than wrapping it" $ refuses [("\"id\": \"corner.02\", \"x\": 96", "\"id\": \"corner.02\", \"x\": -96")] "not an unsigned 32-bit integer"
+  it "refuses a coordinate beyond 32 bits" $ refuses [("\"id\": \"corner.02\", \"x\": 96", "\"id\": \"corner.02\", \"x\": 4294967296")] "not an unsigned 32-bit integer"
+  it "refuses a rectangle whose far edge overflows 32 bits" $ refuses [("\"id\": \"corner.02\", \"x\": 96", "\"id\": \"corner.02\", \"x\": 4294967295")] "overflows 32 bits"
+  it "refuses a rectangle outside its atlas" $ refuses [("\"id\": \"corner.02\", \"x\": 96", "\"id\": \"corner.02\", \"x\": 700")] "lies outside atlas normal"
+  it "refuses a terrain region that is not 96 x 64" $ refuses [("\"id\": \"corner.02\", \"x\": 96, \"y\": 0, \"width\": 96", "\"id\": \"corner.02\", \"x\": 96, \"y\": 0, \"width\": 95")] "is 95 x 64, not 96 x 64"
+  it "refuses overlapping rectangles" $ refuses [("\"id\": \"corner.02\", \"x\": 96", "\"id\": \"corner.02\", \"x\": 48")] "corner.01 and corner.02 overlap in atlas normal"
   it "refuses the wrong image kind" $ refuses [("\"kind\": \"data\"", "\"kind\": \"colour\"")] "atlas normal has kind \"colour\""
   it "refuses the wrong profile" $ refuses [("\"profile\": \"unit-normal-rgb-v1\"", "\"profile\": \"srgb-colour-premultiplied\"")] "atlas normal has profile"
-  it "refuses an identity in the wrong parent atlas" $ refuses [("\"id\": \"colour.blanktexture\"", "\"id\": \"shape.00\"")] "identity shape.00 is in atlas colour, which is not its parent"
+  it "refuses an identity in the wrong parent atlas" $ refuses [("\"id\": \"colour.blanktexture\"", "\"id\": \"corner.01\"")] "identity corner.01 is in atlas colour, which is not its parent"
   it "refuses an unexpected atlas" $ refuses [("\"name\": \"normal\"", "\"name\": \"extra\"")] "atlas \"extra\" is not one the manifest may hold"
   it "refuses a missing atlas" $ refuses [("\"name\": \"normal\"", "\"name\": \"extra\"")] "atlas normal is missing"
   it "refuses a stale layout identity on the same parent" $
     -- The rectangles are untouched but the stated identity is not the one they digest to.
-    refuses [("\"layoutIdentity\": \"263cb64032502aa0\"", "\"layoutIdentity\": \"263cb64032502aa1\"")] "layout identity is 263cb64032502aa1"
+    refuses [("\"layoutIdentity\": \"bc432c44178be46b\"", "\"layoutIdentity\": \"bc432c44178be46c\"")] "layout identity is bc432c44178be46c"
   it "refuses a digest that is not lowercase hexadecimal of the right length" $ do
     refuses [("\"sha256\": \"96c53814636e77b5cc822b5ebe93acd945640c7502c0d2d02b4eb112601bc29f\"", "\"sha256\": \"96C5\"")] "is not 64 lowercase hexadecimal digits"
-    refuses [("\"layoutIdentity\": \"263cb64032502aa0\"", "\"layoutIdentity\": \"263CB64032502AA0\"")] "is not 16 lowercase hexadecimal digits"
+    refuses [("\"layoutIdentity\": \"bc432c44178be46b\"", "\"layoutIdentity\": \"BC432C44178BE46B\"")] "is not 16 lowercase hexadecimal digits"
   it "refuses a wrong schema and an unknown key" $ do
     refuses [("hetoimasia.terrain-atlas-manifest/1", "hetoimasia.terrain-atlas-manifest/2")] "schema is"
     refuses [("\"recipe\":", "\"surprise\": 1,\n  \"recipe\":")] "unexpected key"
@@ -265,7 +265,7 @@ manifestSpec = describe "the manifest's checks" $ do
   it "bounds the work: too many regions or atlases are refused before any per-region walk" $ do
     manifest ← loadManifest
     let entryOf = head' (manifestAtlases manifest)
-        many = [RegionEntry ("shape." <> show i) 0 0 96 64 "" (replicate 64 'a') | i ← [1 .. maxRegionsPerAtlas + 1]]
+        many = [RegionEntry ("corner." <> show i) 0 0 96 64 "" (replicate 64 'a') | i ← [1 .. maxRegionsPerAtlas + 1]]
     validateManifest manifest {manifestAtlases = [entryOf {atlasRegions = many}]} `shouldBe` [TooManyRegions "colour" (maxRegionsPerAtlas + 1)]
     validateManifest manifest {manifestAtlases = replicate (maxAtlases + 1) entryOf} `shouldBe` [TooManyAtlases (maxAtlases + 1)]
   it "refuses an atlas beyond the decoder's per-axis limit" $

@@ -126,7 +126,7 @@ supportedClient =
     , ""
     , "main :: IO ()"
     , "main = do"
-    , "  let spec = SourceSpec [\"stone\"] [] [PatchSpec 0 0 0 1 (SpecSolid \"stone\" 0)]"
+    , "  let spec = SourceSpec [\"stone\"] [] [PatchSpec 0 0 0 1 (SpecCorner \"stone\" 15)]"
     , "      opaquePlane = either (error . show) id (buildBinaryCoverage 96 64 (ByteString.replicate (96 * 64 * 4) 255))"
     , "      opaque = either (error . show) id (fullImageView 3 opaquePlane)"
     , "  case (mkSource defaultSourceLimits spec, axisFromInteger 0, mkMaterialId \"stone\") of"

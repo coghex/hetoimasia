@@ -1,7 +1,7 @@
 -- | Generating, writing and checking the committed terrain atlases (TRA-17).
 --
 -- 'generateAtlases' is a pure function of the baked maps and the verified colour inputs: one
--- colour atlas (loam, granite, blank), one numeric normal atlas (the 46 catalog maps) and the
+-- colour atlas (loam, granite, blank), one numeric normal atlas (the 43 catalog maps) and the
 -- region manifest that places every logical identity, with no timestamp, absolute path or random
 -- seed in any byte. The derivatives are the deliverable; the original whole-canvas maps and
 -- colour art stay the authored sources, byte for byte, and are never read from or changed here.
@@ -39,7 +39,7 @@ import System.IO.Temp (withSystemTempDirectory)
 
 -- | The atlas recipe: any change to the layout, the packing or the manifest's text raises it.
 atlasRecipeVersion ∷ String
-atlasRecipeVersion = "terrain-mapgen/atlas-2"
+atlasRecipeVersion = "terrain-mapgen/atlas-3"
 
 -- | The committed atlas directory under the fixture directory, beside the facemap catalog.
 atlasDirectoryRelative ∷ FilePath
@@ -76,7 +76,7 @@ atlasManifestOf inputs = do
   where
     colourCanvases = [Canvas (colourRegionId (artName art)) texels | (art, _, texels) ← inputColour inputs]
     colourSources = Map.fromList [(colourRegionId (artName art), (fixtureTextures <> artFile art, artSha256 art)) | (art, _, _) ← inputColour inputs]
-    normalCanvases = [Canvas (mapIdentifier key) (mapBytes key) | key ← catalogKeys]
+    normalCanvases = [Canvas (mapIdentifier key) bytes | key ← catalogKeys, Just bytes ← [mapBytes key]]
     facemapPngs = Map.fromList (generate inputs)
     normalSources =
       Map.fromList
