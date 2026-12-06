@@ -1478,6 +1478,7 @@ answerReply ceiling' = \case
   AGrown _ → ProviderFailure "terrain: a growth answer reached the value conversion without its arena's status"
   ARetried _ → ProviderFailure "terrain: a retry answer reached the value conversion without its arena's status"
   AKnowledge _ → ProviderFailure "terrain: a knowledge answer reached the value conversion (no Lua schema in this slice)"
+  AEdited _ → ProviderFailure "terrain: an edited-regions answer reached the value conversion (no Lua schema in this slice)"
   ARegions borrow → regionReply ceiling' (regionBorrowSnapshot borrow)
   AAttached _ → ProviderFailure "terrain: a lease answer reached the value conversion"
   where
