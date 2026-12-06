@@ -135,7 +135,7 @@ mixedScene facing =
       , sceneFogOnly = [(3, 1, 0)]
       }
   where
-    cells = [Cell 0 0 0 1 5 "loam", Cell 1 0 0 1 9 "granite", Cell 2 0 0 1 3 "loam", Cell 1 2 0 1 12 "granite", Cell 1 1 0 1 0 "loam"]
+    cells = [Cell 0 0 0 1 5 "loam", Cell 1 0 0 1 9 "granite", Cell 2 0 0 1 3 "loam", Cell 1 2 0 1 12 "granite", Cell 1 1 0 1 15 "loam"]
 
 data Judged = Judged
   { jCompared ∷ !Int

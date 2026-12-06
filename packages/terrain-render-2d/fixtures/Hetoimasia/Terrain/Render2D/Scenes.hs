@@ -477,7 +477,7 @@ pendingScene facing =
       }
   where
     cells =
-      [ Cell 0 0 0 1 5 loam
+      [ Cell 0 0 0 1 6 loam
       , Cell 1 1 0 1 12 loam
       , Cell 2 2 0 1 9 granite
       , Cell 3 0 0 1 3 granite

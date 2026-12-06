@@ -335,14 +335,14 @@ mixedScene facing =
       , sceneFogOnly = [(3, 1, 0)]
       }
   where
-    cells = [Cell 0 0 0 1 5 "loam", Cell 1 0 0 1 9 "granite", Cell 2 0 0 1 3 "loam", Cell 1 2 0 1 12 "granite", Cell 1 1 0 1 0 "loam"]
+    cells = [Cell 0 0 0 1 5 "loam", Cell 1 0 0 1 9 "granite", Cell 2 0 0 1 3 "loam", Cell 1 2 0 1 12 "granite", Cell 1 1 0 1 15 "loam"]
 
 -- | A confirmed undiscovered cell in front of a known solid on one view ray, so a pick that passes
 -- through the fog has a known cell to land on.
 fogOverKnown ∷ ViewFacing → Scene
 fogOverKnown facing =
   atZoom 0.25 $
-    (newScene ("fog-over-known-" <> show facing) [Cell 0 0 0 1 0 "loam", Cell 1 1 0 1 0 "granite", Cell 1 1 1 2 0 "loam"] (64, 64))
+    (newScene ("fog-over-known-" <> show facing) [Cell 0 0 0 1 15 "loam", Cell 1 1 0 1 15 "granite", Cell 1 1 1 2 15 "loam"] (64, 64))
       { sceneFacing = facing
       , sceneAnchor = (0, 0)
       , sceneMode = ManualAt 1 1
