@@ -150,7 +150,7 @@ values.
 | View demand registrations | The port | The owner (`Service` quantum) | Any | Eight views; latest-value descriptions | Cleared by `closeView`, `endClient`, arena or service closure |
 | Snapshot holds and the borrower count | The port acquires and releases | The owner (for closure) | Any | `specHoldRegions` per hold | Released on every exit of `withSnapshot`; closure waits for the count to reach zero |
 | Regional snapshot borrows (`stateRegional`): a copied hold, a retained-bank charge and a borrower each | The port admits, takes and releases; the owner settles (the charge becomes the footprint) and releases a borrow orphaned by its build | Inspection; the owner (closure) | Any | `specHoldRegions` regions each; the retained bank | Released exactly once, by whoever owns it then (see [Regional snapshots](#regional-snapshots)); closure waits for the borrower count |
-| Edited-region reads (`CEdited`): a command slot and the request's record (the command's and two entries for each region it names, until the answer is taken), and a reader pin for the read's life | The port admits and settles; the owner reads | Inspection | Any | `specHoldRegions` regions each; no bank beyond the request's record | Settled with the version it read; the pin and its credit are released on every exit (see [Edited regions](#edited-regions)) |
+| Edited-region reads (`CEdited`): a command slot and the request's record (the command's and 128 bytes for each region it names, until the answer is taken, or, once cancelled, until its read has drained), and a reader pin for the read's life | The port admits and settles; the owner reads | Inspection | Any | `specHoldRegions` regions each; no bank beyond the request's record | Settled with the version it read; the pin and its credit are released on every exit (see [Edited regions](#edited-regions)) |
 | Regional deliveries (`stateDelivering`): the requests whose copies the owner is turning into a snapshot | The owner (from the transaction that ends the build to the end of the delivery) | Whatever ends the request (it leaves the borrow to the owner) | Owner | One per regional build | Emptied when the owner ends; an orphaned borrow is released at the delivery's end |
 | Victim queue | The port appends (from admission decisions); the owner drains | The owner | Port, owner | Bounded by the banks | Drained by the owner, which discards the detail and then reports the release |
 | Defect record | Any thread that detects one | Inspection | Any | The latest 16 | Kept for the life of the service |
@@ -486,8 +486,8 @@ the one committed version it was read from (`editedContent`) and one yes or no f
   revision.
 * **Admission** is the regional snapshot's, for its set: `RefusedInvalid` for an empty set, a duplicate region, a region of unsupported
   coordinates, more than `specHoldRegions` regions or any set under an extent smaller than a region, and the usual authority and closure
-  refusals. It takes a command slot and the request's record, which grows with the regions named (the list it keeps and the entry each answer
-  holds), and no hold, reservation or retained-bank charge for copied content; it adds no limit of its own.
+  refusals. It takes a command slot and the request's record, which grows with the regions named (128 bytes each: the coordinate and list cell it keeps and the map node its
+  answer holds) and stays charged until its read has drained even when it is cancelled, and no hold, reservation or retained-bank charge for copied content; it adds no limit of its own.
 * **The read** is a pinned read on one reader pin, like a regional build's own columns but narrower: for each region in turn it reads the
   runs of the region's 256 columns over its 32 levels one record at a time, stops at the first run that changes a cell, and keeps that
   one run and nothing else (`startEditedBuild`). Its work follows
