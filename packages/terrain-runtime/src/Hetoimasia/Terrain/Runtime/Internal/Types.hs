@@ -766,7 +766,8 @@ data Cmd
     CConflicted
 
 -- | The accounted bytes the service's own record of a request holds, charged to the retained bank until it is taken, discarded
--- or cancelled: a one-region command record, and the two-region one for every request about a replacement (of one cell or two,
+-- or cancelled: a one-region command record (for a request whether regions hold a change, one that grows with the regions it
+-- names: two entries each, the region and its answer), and the two-region one for every request about a replacement (of one cell or two,
 -- in every state, its replay and its identity conflict), so that whatever the bank admits to commit it can admit to replay.
 recordBytesOf ∷ Cmd → Word64
 recordBytesOf = \case
@@ -776,6 +777,8 @@ recordBytesOf = \case
   CReplayed {} → replacementRecordBytes
   CConflicted → replacementRecordBytes
   CAnswered → replacementRecordBytes
+  -- the regions it names, and the answer's entry for each, are kept until the answer is taken
+  CEdited regions → commandRecordBytes (2 * fromIntegral (length regions))
   _ → commandRecordBytes 1
 
 -- | The record of a request about a replacement, the largest a replay needs.

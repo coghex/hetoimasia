@@ -47,6 +47,7 @@ module Hetoimasia.Terrain.Runtime.Backed.Gather
   , startGatherLoad
   , observingWrites
   , gatherOnPin
+  , probeOnPin
   , gatherWindow
   , stepGather
   , cancelGather
@@ -70,7 +71,7 @@ module Hetoimasia.Terrain.Runtime.Backed.Gather
 import Control.Concurrent.STM (STM, atomically)
 import Control.Monad.ST (RealWorld, stToIO)
 import Data.Int (Int64)
-import Data.Maybe (fromMaybe, isNothing)
+import Data.Maybe (fromMaybe, isJust, isNothing)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Bits (countTrailingZeros, popCount, shiftL, shiftR, (.&.), (.|.))
@@ -193,6 +194,9 @@ data Gather = Gather
   , gFloored ∷ !Bool
   -- ^ Whether each range also keeps the run at or below its lower end when that run ends before it: the nearest run
   -- below the range, which a surface read steps down to. 'startGatherFloored'.
+  , gProbe ∷ !Bool
+  -- ^ A probe of whether the ranges hold a run that changes a cell ('probeOnPin'): it reads one record at a time, keeps nothing
+  -- but the first such run, and ends there. A run that only names a void is passed over.
   , gObserve ∷ !(IO ())
   -- ^ For a suite: run while a load's step holds both the runs it decoded and the overlay it writes them to.
   -- 'observingWrites'; nothing otherwise.
@@ -355,7 +359,7 @@ startGatherOf ∷ Bool → Int → Int → Store → Demand → [(Column, Int64,
 startGatherOf floored pin cap store demand asked = case acquireReader store of
   Left refusal → Left (NoPin refusal)
   Right (token, pinned) → case (readerWindow pinned token, readerVersion pinned token) of
-    (Right window, Right version) → Right (pinned, Gather token window demand Nothing pin maxRangeRecords 0 0 [] Nothing cap 0 asked Nothing version False Map.empty floored (pure ()))
+    (Right window, Right version) → Right (pinned, Gather token window demand Nothing pin maxRangeRecords 0 0 [] Nothing cap 0 asked Nothing version False Map.empty floored False (pure ()))
     _ → Left PinRefused
 
 -- | A gather on a pin its caller already holds and keeps (a regional build's one committed version):
@@ -364,7 +368,15 @@ startGatherOf floored pin cap store demand asked = case acquireReader store of
 -- takes the window back with 'gatherWindow' for its next read on the same pin. Its window may pin the
 -- pages it is given (the reader's whole credit, 'gatherPinLimit', in production): what it keeps is charged to its caller's reservation, as a load's is.
 gatherOnPin ∷ Int → ReaderToken → Word64 → Window → Map PageNo Condition → Int → [(Column, Int64, Int64)] → Gather
-gatherOnPin pin token version window refused cap columns = Gather token window (Listed columns) Nothing pin maxRangeRecords 0 0 [] Nothing cap 0 columns Nothing version False refused False (pure ())
+gatherOnPin pin token version window refused cap columns = Gather token window (Listed columns) Nothing pin maxRangeRecords 0 0 [] Nothing cap 0 columns Nothing version False refused False False (pure ())
+
+-- | A gather on a pin its caller already holds, asking only whether any of the columns holds a run that changes a cell within its
+-- levels. It reads ONE RECORD A STEP, so it decodes no record it does not need: the run at or below the range's floor (which may
+-- reach into it), then each next record until one starts at or past the range's top or another column begins. It keeps the first
+-- run that changes a cell, alone, and then reads no further: what it holds is one run, whatever the columns hold. The window it
+-- is given may pin @pin@ pages, which the caller makes the reader's credit less that one run.
+probeOnPin ∷ Int → ReaderToken → Word64 → Window → Map PageNo Condition → [(Column, Int64, Int64)] → Gather
+probeOnPin pin token version window refused columns = (gatherOnPin pin token version window refused 1 columns) {gProbe = True, gLimit = 1}
 
 -- | The window the gather reads through, for the next read on the same pin.
 gatherWindow ∷ Gather → Window
@@ -413,7 +425,9 @@ data Phase = Before | Within | After
 -- | The records a ranged read of this gather asks for at the most: a load's step keeps its runs unpacked until the
 -- step ends, so it reads no more than one group holds.
 stepRecords ∷ Gather → Int
-stepRecords g = maybe maxRangeRecords (const chunkRuns) (gSink g)
+stepRecords g
+  | gProbe g = 1
+  | otherwise = maybe maxRangeRecords (const chunkRuns) (gSink g)
 
 -- | Take ONE step: take a finished read's outcome, or make one ranged read of the store (which may ask for
 -- one page). The owner calls it masked. A step is bounded by one ranged read: at most 'maxRangeRecords'
@@ -459,6 +473,8 @@ stepGather io closing store g = case gFetch g of
                       ended = stEnded done || stSeen done < gLimit g
                       g' = g {gRuns = stRuns done, gKept = gKept g + stKept done, gStrikes = 0, gPeak = max (gPeak g) (windowSize (gWindow g))}
                       advanced sunk
+                        -- a probe has its answer at its first run that changes a cell: no column after it is read
+                        | gProbe sunk && stKept done > 0 = (sunk {gColumns = Listed []}, GMore)
                         | ended = (sunk {gColumns = rest, gStart = Nothing, gLimit = stepRecords sunk}, GMore)
                         | otherwise = (sunk {gStart = RangeAfter <$> stLast done}, GMore)
                    in -- WHAT IS KEPT NEVER PASSES THE CAP, at any step: the cap is what the ranges can hold
@@ -525,7 +541,9 @@ stepGather io closing store g = case gFetch g of
                   let -- the nearest run below the range, when the gather is floored and this is the column's first read
                       nearest = gFloored g && isNothing (gStart g) && not (stRanged seen) && lo <= from && hi <= from
                       within = seen {stPhase = Within, stRanged = True, stEnded = stEnded seen || lo >= to}
-                   in if nearest || (hi > from && lo < to) then emit column within lo hi body else within
+                   in if gProbe g
+                        then if hi > from && lo < to && isJust (bodyRetained body) then emit column within lo hi body else within
+                        else if nearest || (hi > from && lo < to) then emit column within lo hi body else within
             _ → seen {stPhase = After, stEnded = True}
     emit column st !lo !hi !body =
       let !item = (lo, hi, body)

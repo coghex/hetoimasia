@@ -827,8 +827,7 @@ settledRead req =
         CSurface {} → CSettledRead 1
         CKnowledge {} → CSettledRead 1
         CRegions _ hid → CRegions [] hid
-        -- it demands no region of the model, and names none once settled
-        CEdited {} → CSettledRead 0
+        -- it demands no region of the model; it keeps the regions it names, which its record is charged for, until it is taken
         other → other
     }
 
@@ -987,13 +986,14 @@ decide editStep svc st rid = \case
   -- result can hold, in the retained bank; then the model's copied borrow of its regions (a hold that
   -- needs none of them resident). All of it is charged from here until the borrow's release.
   -- WHETHER THE EDIT FILE HOLDS A CHANGE IN SOME REGIONS is admitted or refused at once like a regional snapshot, by the same
-  -- bounds on its set, and creates nothing beyond its request: a command slot and a record, with no hold, no reservation and
-  -- no demand of the model, because it loads no region and copies no content.
+  -- bounds on its set, and creates nothing beyond its request: a command slot and a record that grows with the regions it names
+  -- (the list it keeps and the entry each answer holds), with no hold, no reservation and no demand of the model, because it
+  -- loads no region and copies no content.
   SubEdited lease regions → case liveArena lease of
     Left short → pure (Left short)
     Right (lid, ls, aid, _) → case regionsInvalid regions of
       Just why → pure (Left (ShortRefused (RefusedInvalid why)))
-      Nothing → pure $ case capacityRefusal config st True of
+      Nothing → pure $ case recordRefusal config st (recordBytesOf (CEdited regions)) of
         Just refusal → Left (busyWhy refusal)
         Nothing → Right (Insertion (CEdited regions) (Just lid) (leaseClient ls) (Just aid) False [] Nothing)
   SubRegions lease regions → case liveArena lease of

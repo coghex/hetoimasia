@@ -687,7 +687,7 @@ startGatherFor svc key aid what = do
       -- ONE ROOT: the build's pin, and the revisions and the generation its snapshot is labelled with, are
       -- taken in this one transaction
       ReadRegions regions → fmap RegionalRead <$> startBuild (arenaStore arena) (arenaEnv arena) regions
-      ReadEdited regions → fmap RegionalRead <$> startEditedBuild (arenaStore arena) (arenaEnv arena) regions
+      ReadEdited regions → fmap RegionalRead <$> startEditedBuild (keptPinLimit 1 1) (arenaStore arena) (arenaEnv arena) regions
 
 -- | WHAT A READ KEEPS IS CONTAINED IN ITS PIN CREDIT: a gather that may keep @cap@ runs of @columns@
 -- columns pins at most the reader's pin credit less those runs' bytes (by "Hetoimasia.Terrain.Changes"'s

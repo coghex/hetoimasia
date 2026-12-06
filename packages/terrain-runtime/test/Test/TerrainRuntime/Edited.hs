@@ -5,7 +5,8 @@
 -- never an order, a time or a step count. Each builds its own service; nothing sleeps.
 module Test.TerrainRuntime.Edited (spec) where
 
-import Control.Concurrent.STM (atomically, check)
+import Control.Concurrent.STM (atomically, check, readTVar)
+import Control.Exception (finally)
 import Control.Monad (forM_, void)
 import qualified Data.ByteString.Short as SBS
 import Data.Maybe (fromMaybe)
@@ -17,6 +18,7 @@ import Hetoimasia.Terrain.Residency (LimitsSpec (..), Revision (..), modelRegion
 import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Runtime.Backed.RegionCopy (packTerrain, runsChangeRegion)
 import Hetoimasia.Terrain.Runtime.Receipt
+import Hetoimasia.Terrain.Runtime.Settlement
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Native (NativeOp (..))
 import Hetoimasia.Terrain.Shape (ShapeId, mkCornerMask, mkShapeId)
 import Test.Hspec
@@ -34,6 +36,7 @@ spec = describe "Whether regions hold a stored change" $ do
   voidOnly
   coherence
   retainedBank
+  heldAtCap
   residencyAndRevisions
   refusals
   failure
@@ -144,16 +147,33 @@ edits = describe "after an edit" $ do
           settleChecks svc
 -- | A run belongs to the region whose levels it meets: the top level of one region and the bottom level of the next.
 boundary ∷ Spec
-boundary =
-  it "counts a change at a region's top level for that region only, and one at the floor of the region above for that one only" $
+boundary = describe "at the boundary between two regions" $ do
+  it "counts a change at a region's top level for that region only" $
     withService defaultConfig $ \svc → do
       (_, lease) ← openMain svc "main"
       removed svc lease (3, 3, 31)
       answer ← ask svc lease [edited', above]
       says answer [edited', above] `shouldBe` [Just True, Just False]
-      removed svc lease (7, 7, 32)
-      ask svc lease [edited', above] >>= \both → says both [edited', above] `shouldBe` [Just True, Just True]
       settleChecks svc
+  it "counts a change at the floor of the region above for that one only" $
+    withService defaultConfig $ \svc → do
+      (_, lease) ← openMain svc "main"
+      removed svc lease (7, 7, 32)
+      answer ← ask svc lease [edited', above]
+      says answer [edited', above] `shouldBe` [Just False, Just True]
+      settleChecks svc
+  it "counts both levels of one column for both regions, the upper one reading from below its floor when the store holds them as one run" $
+    withService defaultConfig $ \svc → do
+      (_, lease) ← openMain svc "main"
+      removed svc lease (3, 3, 31)
+      removed svc lease (3, 3, 32)
+      answer ← ask svc lease [edited', above]
+      says answer [edited', above] `shouldBe` [Just True, Just True]
+      settleChecks svc
+  it "counts a run that spans a region's floor for both regions, and one that starts at the floor for the upper only" $ do
+    let here = Column (axis 3) (axis 3)
+    (runsChangeRegion edited' [(here, 31, 33, BodyAir)], runsChangeRegion above [(here, 31, 33, BodyAir)]) `shouldBe` (True, True)
+    (runsChangeRegion edited' [(here, 32, 33, BodyAir)], runsChangeRegion above [(here, 32, 33, BodyAir)]) `shouldBe` (False, True)
 
 restored ∷ Spec
 restored =
@@ -180,48 +200,54 @@ voidOnly = describe "a region whose stored runs only name a void" $ do
     -- the copy keeps exactly the runs this rule counts
     forM_ [voidRun, airRun] $ \runs → fmap (not . SBS.null) (packTerrain (error "no palette is read for these bodies") here runs) `shouldBe` Just (runsChangeRegion here runs)
 
--- | The answer is one committed state: a removal committed while the read is held at its first step is in none of its flags.
+-- | The answer is one committed state: a removal committed while the read waits on a page for its second region is in none of
+-- its flags, and the read is labelled with the revision it pinned.
 coherence ∷ Spec
 coherence =
-  it "reports the revision it pinned and every flag of that one state, while an edit commits between its admission and its settlement" $ do
+  it "reports the revision it pinned and every flag of that one state, while a removal commits during its read of the second region" $ do
+    storage ← H.newProbe
     gate ← newDisarmedGate
-    withGatedService defaultConfig alwaysAdmitting (\case PointRegionStep {} → True; _ → False) gate $ \svc → do
+    let secondRegion = \case PointRegionStep _ 1 → True; _ → False
+    withServiceSeam quiet defaultConfig alwaysAdmitting (gatedProbe secondRegion gate) (H.seamFor storage) $ \svc → flip finally (openGate gate) $ do
       (_, lease) ← openMain svc "main"
       removed svc lease inside
       drained svc lease
-      pinned ← revisionOf svc lease
+      pinned ← maybe (fail "the arena is gone") (pure . viewRevision) =<< inspectArena svc lease
       armGate gate
       asked ← okOf (editedIn svc lease [edited', above])
-      -- the read has pinned its version and is held before its first quantum
+      -- the first region is read; the owner is held before the second region's first quantum
       awaitReached gate
-      -- a removal in the second region commits meanwhile, and the read then goes on
-      later ← okOf (removeAt svc lease (tile 3 3 33) Nothing)
-      disarmGate gate
-      openGate gate
-      removal ← await svc later >>= expectSuccess
-      answer ← await svc asked >>= expectSuccess
-      removeRevision removal `shouldSatisfy` (> pinned)
-      (editedContent answer, says answer [edited', above]) `shouldBe` (pinned, [Just True, Just False])
-      -- a read made afterwards sees the later state, at its revision
-      fresh ← ask svc lease [edited', above]
-      (editedContent fresh, says fresh [edited', above]) `shouldBe` (removeRevision removal, [Just True, Just True])
-      settleChecks svc
-  where
-    revisionOf svc lease = maybe (fail "the arena is gone") (pure . viewRevision) =<< inspectArena svc lease
+      nextRead ← H.addGateOnce storage (\case OpReadAt {} → True; _ → False)
+      flip finally (H.openGate nextRead) $ do
+        disarmGate gate
+        openGate gate
+        -- the second region's fresh window needs a page of the pinned version: the read waits for it
+        H.awaitReached nextRead 1
+        -- meanwhile a removal in the second region commits, and is awaited
+        removal ← removeCell' svc lease (tile 3 3 33)
+        removeRevision removal `shouldSatisfy` (> pinned)
+        H.openGate nextRead
+        answer ← await svc asked >>= expectSuccess
+        (editedContent answer, says answer [edited', above]) `shouldBe` (pinned, [Just True, Just False])
+        -- a read made afterwards sees the later state, at its revision
+        fresh ← ask svc lease [edited', above]
+        (editedContent fresh, says fresh [edited', above]) `shouldBe` (removeRevision removal, [Just True, Just True])
+        settleChecks svc
 
 -- | The read's own charge is its request and the reader's accounting alone: a bank with room for that and too little for a
 -- regional copy of the same request still answers it.
 retainedBank ∷ Spec
 retainedBank =
   it "succeeds when the retained bank cannot hold a regional copy of the same request, and holds no copy or reservation" $ do
-    let record = 160
+    -- the request's record: the command's and, for each region it names, two entries ('commandRecordBytes')
+    let record = 128 + 32 * 2
         setup svc = do
           (_, lease) ← openMain svc "main"
           removed svc lease inside
           drained svc lease
           pure lease
     base ← withService defaultConfig $ \svc → setup svc >> bankHeld svc
-    let room = fromInteger (sum (map snd base)) + record + regionSnapshotReservation 1 - 1
+    let room = fromInteger (sum (map snd base)) + record
     withService defaultConfig {configRetainedBytes = room} $ \svc → do
       lease ← setup svc
       bankHeld svc >>= (`shouldBe` base)
@@ -230,6 +256,33 @@ retainedBank =
       says answer [edited'] `shouldBe` [Just True]
       atomically (inspectRegionalSTM svc) >>= (`shouldBe` [])
       bankHeld svc >>= (`shouldBe` base)
+      settleChecks svc
+
+-- | A request that names as many regions as one may is charged for them from its admission, whatever its host does.
+heldAtCap ∷ Spec
+heldAtCap =
+  it "charges a request at the region cap for the regions it names and the answer it holds, until its answer is taken" $
+    withService defaultConfig $ \svc → do
+      (_, lease) ← openMain svc "main"
+      base ← sum . map snd <$> bankHeld svc
+      let regions = [region x y 0 | x ← [0 .. 15], y ← [0 .. 15]]
+      length regions `shouldBe` 256
+      host ← newHost False
+      request ← okOf (editedWith svc (hostEndpoint svc Nothing host) lease regions)
+      -- its answer is built and staged, and its settlement is withheld
+      waitFor (readTVar (hostReady host) >>= check . (>= 1))
+      settledOf host >>= (`shouldBe` [])
+      held ← sum . map snd <$> bankHeld svc
+      held - base `shouldBe` 128 + 32 * 2 * 256
+      grant host
+      waitFor (readTVar (hostSettled host) >>= check . not . null)
+      settledOf host >>= \settled → case settled of
+        [Succeeded (AEdited answer)] → says answer regions `shouldBe` replicate 256 (Just False)
+        other → expectationFailure ("a settlement of the request: " <> show (length other))
+      -- settled and untaken, it still holds the regions and the answer it names
+      sum . map snd <$> bankHeld svc >>= (`shouldBe` held)
+      atomically (takeSTM svc request) >>= (`shouldBe` Taken)
+      sum . map snd <$> bankHeld svc >>= (`shouldBe` base)
       settleChecks svc
 
 residencyAndRevisions ∷ Spec

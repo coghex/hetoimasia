@@ -75,7 +75,7 @@ import Hetoimasia.Terrain.Changes (replacementRunsMeetingLevels)
 import Hetoimasia.Terrain.Coordinate (RegionCoord, TileCoord)
 import qualified Hetoimasia.Terrain.Discovery as D
 import Hetoimasia.Terrain.Runtime.Backed.Backend (Closing, Handling (..))
-import Hetoimasia.Terrain.Runtime.Backed.Gather (GProgress (..), Gather, GatherRefusal (..), GatherRun, PackedRuns, packedRunCount, packedRunList, cancelGather, gatherFetching, gatherOnPin, gatherPinLimit, gatherWindow, stepGather)
+import Hetoimasia.Terrain.Runtime.Backed.Gather (GProgress (..), Gather, GatherRefusal (..), GatherRun, PackedRuns, packedRunCount, packedRunList, cancelGather, gatherFetching, gatherOnPin, gatherPinLimit, gatherWindow, probeOnPin, stepGather)
 import Hetoimasia.Terrain.Runtime.Backed.Query (QProgress (..), Query, cancelQuery, queryFetching, queryOnPin, queryWindow, stepQuery)
 import Hetoimasia.Terrain.Runtime.Backed.RegionCopy (PackedTerrain, RegionCopy (..), RegionWork (..), packKnowledge, packedTerrain, regionLevels, runsChangeRegion, terrainBytes)
 import Hetoimasia.Terrain.Runtime.Backed.Txn (Io)
@@ -152,9 +152,10 @@ startBuild = startBuildWith gatherPinLimit
 startBuildWith ∷ Int → Store → D.Env → [RegionCoord] → Either GatherRefusal (Store, Build)
 startBuildWith = startWith False
 
--- | Pin the committed version and begin asking whether each region holds a change.
-startEditedBuild ∷ Store → D.Env → [RegionCoord] → Either GatherRefusal (Store, Build)
-startEditedBuild = startWith True gatherPinLimit
+-- | Pin the committed version and begin asking whether each region holds a change, each read through at most this many
+-- pages: the reader's credit less the one run a probe keeps.
+startEditedBuild ∷ Int → Store → D.Env → [RegionCoord] → Either GatherRefusal (Store, Build)
+startEditedBuild = startWith True
 
 startWith ∷ Bool → Int → Store → D.Env → [RegionCoord] → Either GatherRefusal (Store, Build)
 startWith probe pin store env regions = case acquireReader store of
@@ -221,7 +222,7 @@ stepOnce io closing store b = case bUnit b of
     case p of
       GMore → pure (b {bUnit = OwnRuns region g'}, BMore)
       GBlocked wait → pure (b {bUnit = OwnRuns region g'}, BBlocked wait)
-      -- a probe keeps one flag: the runs are dropped with the gather and the region's window with the unit
+      -- a probe keeps one flag, and the one run that set it: both are dropped with the gather and the region's window with the unit
       GDone own | bProbe b → let !changed = runsChangeRegion region (packedRunList own) in pure (b {bUnit = Between, bEdited = (region, changed) : bEdited b}, BMore)
       -- the gather's window passes to the next read; the gather is dropped with its runs
       GDone own → pure (b {bUnit = HaloRuns region own (haloGather (gatherWindow g') region)}, BMore)
@@ -329,7 +330,9 @@ ownGatherOf ∷ Build → Window → RegionCoord → Gather
 ownGatherOf b window region =
   let (lo, hi) = if bProbe b then regionLevels region else D.regionReadLevels region
       cols = [(c, lo, hi) | c ← D.regionColumns region]
-   in gatherOnPin (bPin b) (bToken b) (bVersion b) window (bRefused b) (length cols * replacementRunsMeetingLevels (34 ∷ Int)) cols
+   in if bProbe b
+        then probeOnPin (bPin b) (bToken b) (bVersion b) window (bRefused b) cols
+        else gatherOnPin (bPin b) (bToken b) (bVersion b) window (bRefused b) (length cols * replacementRunsMeetingLevels (34 ∷ Int)) cols
 
 -- | The runs of each column, of every kind, for a plan.
 runsByColumn ∷ [GatherRun] → Map Column [(Int64, Int64, D.RunValue)]
