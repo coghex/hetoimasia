@@ -1,16 +1,17 @@
 -- | The heap walk ("Test.TerrainRuntime.Heap") against values whose every closure is known: two paths to one
--- node and its leaf, counted once each however the node was reached, and thunks held under evaluation.
-module Test.TerrainRuntime.HeapSpec (spec) where
+-- node and its leaf, counted once each however the node was reached ('spec'), and thunks a gated thread
+-- holds under evaluation ('gatedSpec').
+module Test.TerrainRuntime.HeapSpec (spec, gatedSpec) where
 
-import Control.Concurrent (forkIO)
-import Control.Concurrent.MVar (MVar, newEmptyMVar, putMVar, takeMVar)
-import Control.Exception (evaluate, finally)
+import Control.Concurrent.MVar (MVar, newEmptyMVar, putMVar, takeMVar, tryPutMVar)
+import Control.Exception (evaluate)
 import Control.Monad (forM_, void)
 import qualified Data.Map.Strict as Map
 import System.IO.Unsafe (unsafePerformIO)
 import System.Mem (performMajorGC)
 import Test.Hspec
 import Test.Support.Bounded (bounded)
+import Test.Support.Owned (withOwnedThreadOpening)
 import Test.TerrainRuntime.Heap (Retained (..), retainedBy)
 
 -- Lazy fields, so that no node or leaf is unpacked into what holds it.
@@ -82,16 +83,17 @@ spec = describe "the heap walk" $ do
     (retThunks first, Map.lookup "HeapNode" (retConstructors first)) `shouldBe` (1, Nothing)
     again `shouldBe` first
 
+gatedSpec ∷ Spec
+gatedSpec = describe "the heap walk" $
   it "counts a thunk under evaluation and its thread once each" $ do
     entered ← newEmptyMVar
     release ← newEmptyMVar
-    done ← newEmptyMVar
     let inner = gated entered release
         outer = wrapping inner
     -- the outer node first and the inner one twice: two thunks one thread is evaluating
     root ← evaluate (HeapHeld outer inner inner)
-    _ ← forkIO (void (evaluate outer) `finally` putMVar done ())
-    bounded (takeMVar entered)
-    found ← counted root `finally` (putMVar release () >> bounded (takeMVar done))
+    found ← withOwnedThreadOpening (void (tryPutMVar release ())) (void (evaluate outer)) $ \_ _ → do
+      bounded (takeMVar entered)
+      counted root
     -- the root, the two thunks and the one thread
     (retClosures found, retThunks found, retConstructors found) `shouldBe` (4, 2, Map.empty)
