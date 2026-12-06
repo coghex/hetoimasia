@@ -122,6 +122,7 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Plan
   , RangeStart (..)
   , rangeRecords
   , rangeFold
+  , rangeFoldIn
   , refusalToPlan
   ) where
 
@@ -1874,9 +1875,15 @@ followsFit win hdr rootFor col run@(lo, _, _) = do
 
 -- | 'surroundsFit' of a run read in a range.
 surroundsHold ∷ Window → Header → (TreeId → Maybe PageNo) → Column → (Int64, Int64, RunValue) → Either Stop ()
-surroundsHold win hdr rootFor col run@(lo, _, _) = do
-  (around, _) ← runM (aroundM (fmap Disk (rootFor TreeRuns)) (encodeKey (KeyRun col lo))) (newEdit 0 win)
-  surroundsFit win hdr col run around
+surroundsHold = surroundsHoldIn False
+
+-- | 'surroundsHold' that, when asked (a read of one column alone, 'rangeFoldIn'), decodes only the neighbours that are runs of the column:
+-- the rule every check of it applies is between runs of one column, and another column's runs are checked by the reads of that column.
+surroundsHoldIn ∷ Bool → Window → Header → (TreeId → Maybe PageNo) → Column → (Int64, Int64, RunValue) → Either Stop ()
+surroundsHoldIn alone win hdr rootFor col run@(lo, _, _) = do
+  ((before, first, prior), _) ← runM (aroundM (fmap Disk (rootFor TreeRuns)) (encodeKey (KeyRun col lo))) (newEdit 0 win)
+  let own = if alone then mfilter (\(k, _) → BS.take 16 k == columnBytes col) else id
+  surroundsFit win hdr col run (own before, own first, own prior)
 
 -- | The run an entry of the runs tree holds, with its column.
 decodeRun ∷ Window → Header → (ByteString, ByteString) → Either Stop (Column, (Int64, Int64, RunValue))
@@ -1907,18 +1914,31 @@ rangeRecords win hdr rootFor tree start limit = reverse <$> rangeFold win hdr ro
 -- exists. The runs of a column read in one range, and the run before the first, keep to the rule of the leaf across any boundary between leaves: each is
 -- checked against the one before it as it passes, and the first against what surrounds it. A contradiction anywhere ends the read, whatever was folded.
 rangeFold ∷ Window → Header → (TreeId → Maybe PageNo) → TreeId → RangeStart → Int → (a → RecordKey → Record → a) → a → Either Stop a
-rangeFold win hdr rootFor tree start limit step initial = do
+rangeFold = rangeFoldIn Nothing
+
+-- | 'rangeFold' of the runs of ONE column ('Just'): the read looks at no record of another column, so a contradiction among the runs
+-- of one before it or after it cannot touch the answer. A floor that lands on another column's last run is not the start: the
+-- read then starts at the column's own first key at or above the level. The read ends before the column's successor, so a record
+-- past the last the step asks for in the column is still the lookahead that checks it, across a boundary between leaves as in
+-- 'rangeFold'.
+rangeFoldIn ∷ Maybe Column → Window → Header → (TreeId → Maybe PageNo) → TreeId → RangeStart → Int → (a → RecordKey → Record → a) → a → Either Stop a
+rangeFoldIn scope win hdr rootFor tree start limit step initial = do
   -- the boundary order also holds what indexes its areas
   let isRecord k = tree /= TreeOrder || isAreaKey k
+      inScope k = maybe True (\c → BS.take 16 k == columnBytes c) scope
+      -- the first key past the column's: its 16 leading bytes, one greater
+      columnEnd = scope >>= \c →
+        let (low, ones) = BS.spanEnd (== 0xFF) (columnBytes c)
+         in if BS.null low then Nothing else Just (BS.concat [BS.init low, BS.singleton (BS.last low + 1), BS.map (const 0) ones])
   (strict, from) ← case start of
     RangeFrom k → pure (False, encodeKey k)
     RangeAfter k → pure (True, encodeKey k)
     RangeFloor k → do
       (floorAt, _) ← runM (floorKey tree (fmap Disk (rootFor tree)) (encodeKey k)) (newEdit 0 win)
-      pure (False, maybe (encodeKey k) fst (mfilter (isRecord . fst) floorAt))
+      pure (False, maybe (encodeKey k) fst (mfilter (\(fk, _) → isRecord fk && inScope fk) floorAt))
   -- one entry past the limit is walked to, for the runs tree: it is only checked against the last record handed to the step
   let wanted = if limit <= 0 then 0 else if tree == TreeRuns then limit + 1 else limit
-  (Scan _ _ folded, _) ← runM (foldKeys tree (fmap Disk (rootFor tree)) strict from (if tree == TreeOrder then Just (BS.singleton (areaTag + 1)) else Nothing) wanted entry (Scan 0 Nothing initial)) (newEdit 0 win)
+  (Scan _ _ folded, _) ← runM (foldKeys tree (fmap Disk (rootFor tree)) strict from (if tree == TreeOrder then Just (BS.singleton (areaTag + 1)) else columnEnd) wanted entry (Scan 0 Nothing initial)) (newEdit 0 win)
   Right folded
   where
     entry (Scan n previous acc) k v
@@ -1933,7 +1953,7 @@ rangeFold win hdr rootFor tree start limit step initial = do
             (True, KeyRun col lo, Just (hi, run)) → do
               let here = (lo, hi, run)
               case previous of
-                Nothing → surroundsHold win hdr rootFor col here
+                Nothing → surroundsHoldIn (isJust scope) win hdr rootFor col here
                 Just (before, prior)
                   | before == col, not (runsFit hdr col [prior, here]) → Left (Contradiction TreeRuns)
                   | otherwise → Right ()

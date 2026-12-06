@@ -389,5 +389,27 @@ integritySpec = describe "records that break the rules of their history" $ do
       readTree h2 (\s tok w → readerFloorRun s tok w col z) >>= (`shouldSatisfy` refusedRead)
       readTree h2 (\s tok w → readerRange s tok w TreeRuns (Plan.RangeFloor (KeyRun col z)) 4) >>= (`shouldSatisfy` refusedRead)
     readTree h2 (\s tok w → readerRange s tok w TreeRuns (Plan.RangeFrom (KeyRun col sepLo)) 4) >>= (`shouldSatisfy` refusedRead)
+    -- the read of one column alone meets the same overlap, one record at a time, from either side of the boundary, and reads the sound tree sound
+    let scoped h start = readTree h (\s tok w → readerRangeFoldIn col s tok w start 1 (\acc key _ → key : acc) [])
+    scoped h1 (Plan.RangeFrom (KeyRun col (sepLo - 10))) >>= (`shouldBe` Right [KeyRun col (sepLo - 10)])
+    scoped h2 (Plan.RangeFrom (KeyRun col (sepLo - 10))) >>= (`shouldSatisfy` refusedRead)
+    scoped h2 (Plan.RangeFloor (KeyRun col (sepLo + 1))) >>= (`shouldSatisfy` refusedRead)
+  it "reads one column alone: the runs of another column before or after it, broken as they may be, are not looked at" $ do
+    let colBefore = either (error . show) id (mkColumn 3 2)
+        colAfter = either (error . show) id (mkColumn 3 4)
+        -- two air runs that touch and name no void: one run left unjoined, before any replacement
+        unjoined c = [(KeyRun c 0, Just (RecRun 1)), (KeyRun c 1, Just (RecRun 2))]
+        scoped h start = readTree h (\s tok w → readerRangeFoldIn col s tok w start 1 (\acc key _ → key : acc) [])
+        plain h start = readTree h (\s tok w → readerRangeFold s tok w TreeRuns start 1 (\acc key _ → key : acc) [])
+    -- after: the requested column holds nothing and the only runs sorted past it are the broken pair
+    h ← commitWith False (newH smallSpec ident) (unjoined colAfter)
+    plain h (Plan.RangeFrom (KeyRun col 0)) >>= (`shouldSatisfy` refusedRead)
+    scoped h (Plan.RangeFloor (KeyRun col 0)) >>= (`shouldBe` Right [])
+    -- before: the floor of the requested level lands on the broken pair's last run, which is not the column's
+    h2 ← commitWith False (newH smallSpec ident) (unjoined colBefore <> [(KeyRun col 40, Just (RecRun 45))])
+    plain h2 (Plan.RangeFloor (KeyRun col 10)) >>= (`shouldSatisfy` refusedRead)
+    scoped h2 (Plan.RangeFloor (KeyRun col 10)) >>= (`shouldBe` Right [KeyRun col 40])
+    -- the pair is still refused by a read that names its own column
+    readTree h (\s tok w → readerRangeFoldIn colAfter s tok w (Plan.RangeFrom (KeyRun colAfter 1)) 1 (\acc key _ → key : acc) []) >>= (`shouldSatisfy` refusedRead)
   where
     treeOfKeyFor = \case KeyRun _ _ → TreeRuns; KeyLink _ → TreeLinks; KeyTodo _ → TreeTodo; KeyArea _ → error "no tree holds an area"

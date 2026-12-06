@@ -164,6 +164,7 @@ import Hetoimasia.Terrain.Runtime.Internal.Types
 import Hetoimasia.Terrain.Runtime.Backed.Fault (StorageFault)
 import Hetoimasia.Terrain.Runtime.Backed.Surface (surfaceProbe)
 import Hetoimasia.Terrain.Runtime.Backed.RegionCopy (regionReservation)
+import Hetoimasia.Terrain.Runtime.Backed.Regional (buildProbing, buildRegionCount)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Model (Condition (..), GrowthDecision (..), buildLive, conditions, proposeGrowth, storeVersion)
 import Hetoimasia.Terrain.Runtime.Store.Internal.State (StoreConfig)
 import Hetoimasia.Terrain.Source (Source, SourceError)
@@ -1744,6 +1745,34 @@ releaseSnapshotSTM svc hid =
 
 -- | Every structural rule that ties the request table, leases, names, arenas
 -- and holds to the accounting model. An empty list means the state is coherent.
+-- | The records a cancelled edited read still owes the retained bank, from what holds them and not from what was charged: each
+-- outstanding build of regions whose request has left the table owes the record of the regions it was asked about, and each
+-- delivery of such a request, whose flags are held by the owner, owes one the amount of which only its charge knows ('Nothing').
+editedRecordsOwed ∷ St → Map.Map RequestId (Maybe Word64)
+editedRecordsOwed st =
+  Map.union
+    ( Map.fromList
+        [ (rid, Just (R.commandRecordBytes (4 * fromIntegral (buildRegionCount b))))
+        | (GatherRequest rid, task) ← Map.toList (stateGathers st)
+        , RegionalRead b ← [gatherRun task]
+        , buildProbing b
+        , not (Map.member rid (stateRequests st))
+        ]
+    )
+    ( Map.fromList
+        [ (rid, Nothing)
+        | rid ← Set.toList (stateDelivering st)
+        , not (Map.member rid (stateRequests st))
+        , not (any (\rec → regionalOwner rec == Orphaned rid) (Map.elems (stateRegional st)))
+        ]
+    )
+
+-- | Whether the records held for cancelled edited reads are exactly the ones their builds and deliveries owe.
+editedHeldAgrees ∷ St → Map.Map RequestId (Maybe Word64) → Bool
+editedHeldAgrees st owed =
+  Map.keysSet (stateEditedHeld st) == Map.keysSet owed
+    && and [maybe True (== held) amount | (rid, amount) ← Map.toList owed, Just held ← [Map.lookup rid (stateEditedHeld st)]]
+
 invariants ∷ Config → St → [String]
 invariants config st =
   map ("model: " <>) (R.modelInvariants model)
@@ -1764,6 +1793,10 @@ invariants config st =
     <> [ "a ghost or a deferred retirement exists while no preparation is running"
        | stateRunning st == Nothing
        , not (Map.null (stateGhosts st)) || not (Set.null (stateDeferredRetire st))
+       ]
+    <> [ "the records held for cancelled edited reads are " <> show (Map.toList (stateEditedHeld st)) <> ", those their outstanding builds and deliveries owe are " <> show (Map.toList owed)
+       | let owed = editedRecordsOwed st
+       , not (editedHeldAgrees st owed)
        ]
     <> [ "lease " <> show lid <> " is live but its arena is not"
        | (lid, ls) <- Map.toList (stateLeases st)
