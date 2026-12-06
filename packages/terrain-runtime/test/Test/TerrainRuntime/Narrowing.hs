@@ -449,7 +449,7 @@ spec = describe "A conditional corner edit through the live arena" $ do
       -- a tag past an exact cell, a cell the palette does not assign, air as a cell, a truncated cell
       unpackTerrain pal held (SBS.pack [0, 1, 0, 1, 17]) `shouldBe` Nothing
       unpackTerrain pal held (SBS.pack [0, 2, 0, 1, 1]) `shouldBe` Nothing
-      unpackTerrain pal held (SBS.pack [0, 1, 0, 1, 16, 0x00, 0x30, 0x10]) `shouldBe` Nothing
+      unpackTerrain pal held (SBS.pack [0, 1, 0, 1, 16, 0x01, 0x00, 0x2f]) `shouldBe` Nothing
       unpackTerrain pal held (SBS.pack [0, 1, 0, 1, 16, 0x00, 0x00, 0x00]) `shouldBe` Nothing
       -- the retired side family: every clear-tag word at palette index 1 is refused, and the same low bits with the tag set are corners
       forM_ [0x10 .. 0x1f] $ \w → unpackTerrain pal held (SBS.pack [0, 1, 0, 1, 16, 0x00, 0x00, w]) `shouldBe` Nothing

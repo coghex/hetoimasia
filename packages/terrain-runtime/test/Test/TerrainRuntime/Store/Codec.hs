@@ -931,7 +931,7 @@ spec = describe "the private page codec against independent bytes" $ do
       storableRecord pal (exact Air) `shouldBe` False
       decodeValue pal key (encodeValue pal (exact other)) `shouldBe` Nothing
       -- an index the palette does not assign, a non-canonical air, a corner of mask zero, bits above the corner tag
-      bad (BS.concat [bias 9, BS.pack [2, 0, 0x01, 0x30]])
+      bad (BS.concat [bias 9, BS.pack [2, 0x01, 0x00, 0x3f]])
       bad (BS.concat [bias 9, BS.pack [2, 0, 0, 0]])
       bad (BS.concat [bias 9, BS.pack [2, 0x01, 0x00, 0x00]])
       bad (BS.concat [bias 9, BS.pack [2, 0x02, 0x00, 0x10]])
