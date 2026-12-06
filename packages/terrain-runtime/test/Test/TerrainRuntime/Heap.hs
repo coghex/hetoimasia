@@ -13,7 +13,7 @@ import qualified Data.IntMap.Strict as IntMap
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import GHC.Exts (Any)
-import GHC.Exts.Heap (Box (..), GenClosure (..), allClosures, asBox, getBoxedClosureData)
+import GHC.Exts.Heap (Box (..), ClosureType (BLOCKING_QUEUE, TSO), GenClosure (..), StgInfoTable (tipe), allClosures, areBoxesEqual, asBox, getBoxedClosureData)
 import GHC.Exts.Heap.Closures (closureSize)
 import System.Mem (performMajorGC)
 import System.Mem.StableName (StableName, eqStableName, hashStableName, makeStableName)
@@ -22,7 +22,7 @@ import System.Mem.StableName (StableName, eqStableName, hashStableName, makeStab
 data Retained = Retained
   { retClosures ∷ !Int
   , retThunks ∷ !Int
-  -- ^ Closures not yet evaluated (thunks, applications, selectors).
+  -- ^ Closures not yet evaluated (thunks, applications, selectors, and a thunk still under evaluation).
   , retBytes ∷ !Int
   -- ^ The bytes of every closure reachable, headers included.
   , retConstructors ∷ !(Map String Int)
@@ -32,49 +32,64 @@ data Retained = Retained
 
 -- | Perform a major collection, then walk everything reachable from a value, counting each closure once.
 -- A forwarding indirection (what an updated thunk leaves; the collection removes most, not the one of an
--- evaluated top-level value) is neither counted nor stopped at: its target is. Nothing is forced. A
--- closure whose fields "GHC.Exts.Heap" cannot read, a @TVar@ for one, is counted and not entered.
+-- evaluated top-level value) is neither counted nor stopped at: its target is. A thunk still under
+-- evaluation has no value yet: it is counted, and so is the thread or blocking queue it points to.
+-- Nothing is forced. A closure whose fields "GHC.Exts.Heap" cannot read, a @TVar@ for one, is counted and not entered.
 -- Closures of the constructors named in @skip@ are neither counted nor entered (something the caller
 -- shares with the value and does not measure, such as a discovery environment); the constructors named
 -- in @count@ are counted.
 retainedBy ∷ [String] → [String] → a → IO Retained
 retainedBy skip count value = do
   performMajorGC
-  (_, r) ← go (IntMap.empty, Retained 0 0 0 Map.empty) (asBox value)
+  (_, _, r) ← go (IntMap.empty, [], Retained 0 0 0 Map.empty) (asBox value)
   pure r
   where
-    go ∷ (IntMap [StableName Any], Retained) → Box → IO (IntMap [StableName Any], Retained)
-    go (seen, r) box@(Box x) = do
-      -- an indirection's stable name is its target's, so the two are one closure here
-      sn ← makeStableName x
-      let key = hashStableName sn
-      if any (eqStableName sn) (IntMap.findWithDefault [] key seen)
-        then pure (seen, r)
-        else do
-          (target, closure) ← forwarded box
-          let seen' = IntMap.insertWith (<>) key [sn] seen
-              descend seenNow r' =
-                foldM go (seenNow, r' {retClosures = retClosures r' + 1, retBytes = retBytes r' + 8 * closureSize target}) (allClosures closure)
+    -- the closures seen by stable name, the thunks under evaluation seen by address, and the figures
+    go ∷ (IntMap [StableName Any], [Box], Retained) → Box → IO (IntMap [StableName Any], [Box], Retained)
+    go (seen, claimed, r) box = do
+      (target@(Box x), closure) ← forwarded box
+      case closure of
+        -- a thunk under evaluation: its stable name is its thread's (or blocking queue's), so only its
+        -- address tells the two apart
+        BlackholeClosure {} → do
+          again ← or <$> mapM (areBoxesEqual target) claimed
+          if again then pure (seen, claimed, r) else enter seen (target : claimed) target closure
+        _ → do
+          sn ← makeStableName x
+          let key = hashStableName sn
+          if any (eqStableName sn) (IntMap.findWithDefault [] key seen)
+            then pure (seen, claimed, r)
+            else enter (IntMap.insertWith (<>) key [sn] seen) claimed target closure
+      where
+        enter seen' claimed' target closure =
           case closure of
             ConstrClosure {name = con}
-              | con `elem` skip → pure (seen', r)
+              | con `elem` skip → pure (seen', claimed', r)
               | otherwise →
-                  descend seen' r {retConstructors = if con `elem` count then Map.insertWith (+) con 1 (retConstructors r) else retConstructors r}
-            _ → descend seen' r {retThunks = retThunks r + if unevaluated closure then 1 else 0}
-    -- the closure a box stands for, past any forwarding indirections
+                  descend r {retConstructors = if con `elem` count then Map.insertWith (+) con 1 (retConstructors r) else retConstructors r}
+            _ → descend r {retThunks = retThunks r + if unevaluated closure then 1 else 0}
+          where
+            descend r' =
+              foldM go (seen', claimed', r' {retClosures = retClosures r' + 1, retBytes = retBytes r' + 8 * closureSize target}) (allClosures closure)
+    -- the closure a box stands for, past any forwarding indirections: a blackhole is returned only while
+    -- its thunk is under evaluation
     forwarded ∷ Box → IO (Box, GenClosure Box)
     forwarded box = getBoxedClosureData box >>= \case
       IndClosure {indirectee = next} → forwarded next
       closure@BlackholeClosure {indirectee = next} →
-        getBoxedClosureData next >>= \case
-          -- still under evaluation: it holds its evaluating thread, not a value
-          TSOClosure {} → pure (box, closure)
-          BlockingQueueClosure {} → pure (box, closure)
-          _ → forwarded next
+        getBoxedClosureData next >>= \held →
+          if evaluating held then pure (box, closure) else forwarded next
       closure → pure (box, closure)
+    -- what a thunk under evaluation points to; "GHC.Exts.Heap" reads a live thread as unsupported
+    evaluating = \case
+      TSOClosure {} → True
+      BlockingQueueClosure {} → True
+      UnsupportedClosure {info = table} → tipe table `elem` [TSO, BLOCKING_QUEUE]
+      _ → False
     unevaluated = \case
       ThunkClosure {} → True
       APClosure {} → True
       APStackClosure {} → True
       SelectorClosure {} → True
+      BlackholeClosure {} → True
       _ → False

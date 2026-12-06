@@ -131,7 +131,7 @@ entries =
   , Entry "Interleaving" (Concurrent "orders of the owner's work, ordered by gates") Interleaving.spec
   , Entry "Closure" (Concurrent "closure against pending work, ordered by gates") Closure.spec
   , Entry "HostPublished" (Concurrent "an attachment issued through a creator lease, against closure and cancellation, ordered by a host that is not yet eligible") HostPublished.spec
-  , Entry "HeapSpec" (Alone "the oracle of the heap walk: values of its own; no thread, clock or gate") HeapSpec.spec
+  , Entry "HeapSpec" (Alone "the oracle of the heap walk: values of its own, one held under evaluation by a gated thread") HeapSpec.spec
   , Entry "Store.Codec" (Alone pureStore) StoreCodec.spec
   , Entry "Store.Replay" (Alone pureStore) StoreReplay.spec
   , Entry "Store.Placement" (Alone pureStore) StorePlacement.spec

@@ -1,12 +1,16 @@
 -- | The heap walk ("Test.TerrainRuntime.Heap") against values whose every closure is known: two paths to one
--- node and its leaf, counted once each however the node was reached.
+-- node and its leaf, counted once each however the node was reached, and thunks held under evaluation.
 module Test.TerrainRuntime.HeapSpec (spec) where
 
-import Control.Exception (evaluate)
-import Control.Monad (forM_)
+import Control.Concurrent (forkIO)
+import Control.Concurrent.MVar (MVar, newEmptyMVar, putMVar, takeMVar)
+import Control.Exception (evaluate, finally)
+import Control.Monad (forM_, void)
 import qualified Data.Map.Strict as Map
+import System.IO.Unsafe (unsafePerformIO)
 import System.Mem (performMajorGC)
 import Test.Hspec
+import Test.Support.Bounded (bounded)
 import Test.TerrainRuntime.Heap (Retained (..), retainedBy)
 
 -- Lazy fields, so that no node or leaf is unpacked into what holds it.
@@ -40,7 +44,19 @@ standing ∷ HeapNode
 standing = nodeOf 7
 {-# NOINLINE standing #-}
 
-counted ∷ HeapPair → IO Retained
+data HeapHeld = HeapHeld HeapNode HeapNode HeapNode
+
+-- | A node whose evaluation says it has begun and then waits to be released.
+gated ∷ MVar () → MVar () → HeapNode
+gated entered release = unsafePerformIO (putMVar entered () >> takeMVar release >> pure (nodeOf 9))
+{-# NOINLINE gated #-}
+
+-- | A node that is another's value, so that evaluating it is under way for as long as the other's is.
+wrapping ∷ HeapNode → HeapNode
+wrapping (HeapNode leaf) = HeapNode leaf
+{-# NOINLINE wrapping #-}
+
+counted ∷ a → IO Retained
 counted = retainedBy [] ["HeapPair", "HeapNode", "HeapLeaf"]
 
 spec ∷ Spec
@@ -65,3 +81,17 @@ spec = describe "the heap walk" $ do
     again ← counted pair
     (retThunks first, Map.lookup "HeapNode" (retConstructors first)) `shouldBe` (1, Nothing)
     again `shouldBe` first
+
+  it "counts a thunk under evaluation and its thread once each" $ do
+    entered ← newEmptyMVar
+    release ← newEmptyMVar
+    done ← newEmptyMVar
+    let inner = gated entered release
+        outer = wrapping inner
+    -- the outer node first and the inner one twice: two thunks one thread is evaluating
+    root ← evaluate (HeapHeld outer inner inner)
+    _ ← forkIO (void (evaluate outer) `finally` putMVar done ())
+    bounded (takeMVar entered)
+    found ← counted root `finally` (putMVar release () >> bounded (takeMVar done))
+    -- the root, the two thunks and the one thread
+    (retClosures found, retThunks found, retConstructors found) `shouldBe` (4, 2, Map.empty)
