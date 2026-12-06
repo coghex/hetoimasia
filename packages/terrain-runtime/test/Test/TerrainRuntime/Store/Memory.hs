@@ -88,16 +88,20 @@ walkedOver n inputs sizeOf build force = do
 walkedPer ∷ Int → ([Int] → a) → (a → Int) → IO Double
 walkedPer n build force = walkedOver n [1 .. n] id (pure . build) (evaluate . force)
 
--- | 'walkedOver' for a structure that is built from page buffers a window holds, and leaves those buffers out. The fixture keeps the
--- buffers (the inputs) alive outside the measured structure, as the window does; what is counted is what the structure reaches beyond
--- what the inputs already reach, so a buffer the structure shares with an input is not counted, and a copy it makes of one is. Both
--- samples are taken in one collection: the structure with the inputs, and the inputs alone, for the structure of @n@ and of none.
-walkedBeyond ∷ Int → [a] → (a → Int) → ([a] → IO b) → (b → IO Int) → IO Double
-walkedBeyond n inputs sizeOf build force = do
+-- | 'walkedOver' for a structure built from page buffers a window holds, which leaves those buffers out. The fixture holds the buffers
+-- (@kept@ of each input, forced) outside the measured structure, as the window does; what is counted is what the structure reaches
+-- beyond what the buffers alone reach: the walk of the structure together with the buffers, less the walk of the buffers alone, for
+-- the structure of @n@ and of none. A buffer the structure shares with them is not counted; a slice's own header, a number or a
+-- list cell of the structure, and a copy of the bytes the structure makes, are. Everything is taken in one sample.
+walkedBeyond ∷ Int → [a] → (a → Int) → (a → BS.ByteString) → ([a] → IO b) → (b → IO Int) → IO Double
+walkedBeyond n inputs sizeOf kept build force = do
   _ ← evaluate (sum (map sizeOf inputs))
+  let buffers = map kept inputs
+  -- the buffers alone, evaluated down to the buffer: nothing of the inputs (a page number beside a buffer) is reachable from them
+  _ ← evaluate (sum (map BS.length buffers))
   filled ← built inputs
   fixed ← built []
-  walked ← retainedEach [walkOf [] [] (filled, inputs), walkOf [] [] inputs, walkOf [] [] (fixed, [] ∷ [a]), walkOf [] [] ([] ∷ [a])]
+  walked ← retainedEach [walkOf [] [] (filled, buffers), walkOf [] [] buffers, walkOf [] [] (fixed, [] ∷ [BS.ByteString]), walkOf [] [] ([] ∷ [BS.ByteString])]
   case map retBytes walked of
     [together, held, none, nothing] → pure (fromIntegral ((together - held) - (none - nothing)) / fromIntegral n)
     _ → fail "a walk of four values did not answer for four"
@@ -290,8 +294,9 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
       entriesOf bs = either (error . show) (\pg → case pgBody pg of Leaf es → length es; Inner es → length es; List _ ps → length ps) (decodePage ident0 total (PageNo 1) bs)
       nFacts = maxReadFactBytes `div` recordFactBytes
   rows ← runIO $ do
-    -- WINDOW PAGE: a validated 4,096-byte buffer; what the page says does not change what a window keeps. The walk counts each buffer
-    -- whole: the window keeps the very buffer it was given, with the map entry that holds it
+    -- WINDOW PAGE: a validated 4,096-byte buffer; what the page says does not change what a window keeps. The walk counts the window's own
+    -- 4,096-byte copy of each page ('windowInsert' copies the bytes it is given) with the map entry that holds it; the caller's buffer
+    -- is outside what the window retains
     mPage ← lazily "Memory.mPage" $ sequence
       [ do
           let page = densePage tree inner sup
@@ -433,7 +438,7 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
           let sup' = take 400 sup
               bs0 = densePage tree inner sup' 1
               pages = [(fromIntegral i, densePage tree inner sup' (fromIntegral i)) | i ← ints 300]
-          v ← walkedBeyond 300 pages (BS.length . snd) (\bufs → pure [(PageNo pno, either (error . show) id (decodePage ident0 total (PageNo pno) bs >>= parsedNode)) | (pno, bs) ← bufs]) (\ns → evaluate (sum [parsedNodeWeight n | (_, n) ← ns]))
+          v ← walkedBeyond 300 pages (BS.length . snd) snd (\bufs → pure [(PageNo pno, either (error . show) id (decodePage ident0 total (PageNo pno) bs >>= parsedNode)) | (pno, bs) ← bufs]) (\ns → evaluate (sum [parsedNodeWeight n | (_, n) ← ns]))
           pure (Variant (nm <> (if inner then ", internal, " else ", leaf, ") <> show (entriesOf bs0) <> " entries") v Nothing)
       | (tree, nm, sup, inner) ← pageShapes
       ]
@@ -594,7 +599,9 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
   it "a Facts value of N read facts and N proof facts retains no more than factsRetainedBytes says (measured on one value, accounted on another)" $ do
     let mkFacts salt = factsOf (worstFingerprint salt) [FactGone (fromInteger (big (i + salt))) (PageNo (fromInteger (big (i + salt + 1)))) | i ← [1 .. maxProofFacts]] (ReadSet [(KeyLink (SrcNode (compKey 3 (i + salt))), Just (RecChild (SrcNode (compKey 3 (i + salt + 7))))) | i ← ints nFacts] [] [] [] [])
     -- the whole value, counted closure by closure: everything reachable from it, nothing taken off
-    measured ← walkedWhole (pure (mkFacts 1)) (\fx → evaluate (factsRetainedBytes fx))
+    -- the fingerprint's lists are lazy: its roots, versions and checksums are forced (as the fingerprint row forces them), so the walk
+    -- counts what they are and not the thunks that make them
+    measured ← walkedWhole (pure (mkFacts 1)) (\fx@(Facts (Fingerprint _ ver rs pins) proofs _) → evaluate (factsRetainedBytes fx + fromIntegral ver + sum [fromIntegral n + fromIntegral c | (PageNo n, c) ← rs] + sum [fromIntegral v' + sum [fromIntegral n + fromIntegral c | (PageNo n, c) ← ps] | (v', ps) ← pins] + sum (map factWeight proofs)))
     let accounted = factsRetainedBytes (mkFacts 100000)
     printLine ("MEMORY a Facts value of " <> show nFacts <> " read facts and " <> show maxProofFacts <> " proof facts: retains " <> show measured <> " B, accounted " <> show accounted <> " B")
     (measured <= accounted, accounted <= maxReadFactBytes + maxProofFacts * factBytes + fingerprintBytes) `shouldBe` (True, True)
