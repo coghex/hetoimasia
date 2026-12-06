@@ -2,11 +2,10 @@
 
 Checked terrain tile identity, the canonical geometry of every terrain shape,
 and the pure source, storage and query kernel of the terrain arena arc (epic
-#636). TRA-1 supplied pure coordinates, region keys, a 16-shape catalog with
+#636). TRA-1 supplied pure coordinates, region keys, the 15 corner shapes with
 exact rotation, and the one geometric authority that face generation, cutaway
-coverage and picking will share; TRA-13 corrected identity 15 to the approved
-central peak and added the exact empty-space openings and their connections
-between neighboring cells. TRA-2 adds the immutable layered source, the
+coverage and picking will share; TRA-13 added the exact empty-space openings and
+their connections between neighboring cells. TRA-2 adds the immutable layered source, the
 packed sparse resident-detail representation and the retained-removal overlay
 with the queries over them, TRA-3 the pure residency and admission model
 over them, TRA-18 the bounded symbolic compiler of the source's empty-space
@@ -18,8 +17,8 @@ transactional ownership, revisions and live offload (TRA-4), Lua copying
 | Module | Purpose |
 | --- | --- |
 | `Hetoimasia.Terrain.Coordinate` | Checked tile identity, region/local decomposition, cutaway |
-| `Hetoimasia.Terrain.Shape` | The 16-shape side catalog, corner masks and shape keys, sides, quarter turns, view facings |
-| `Hetoimasia.Terrain.Geometry` | The canonical unit-cell solid, face coverage, membership, ray and segment queries, and the convex pieces, external facets and surface height of every shape key |
+| `Hetoimasia.Terrain.Shape` | The corner masks and the 15 shape keys, wall directions, quarter turns, view facings |
+| `Hetoimasia.Terrain.Geometry` | The canonical unit-cell solid, face coverage, membership and ray queries, and the convex pieces, external facets and surface height of every shape key |
 | `Hetoimasia.Terrain.Opening` | The exact empty components of a cell, their portals on the six faces, and the connections between neighbors |
 | `Hetoimasia.Terrain.Connectivity` | The exact, bounded, resumable compilation of a source's empty-space connectivity: component families, canonical keys, ranges, portal relations, compressed boundaries, initial upper-Z exterior |
 | `Hetoimasia.Terrain.Discovery` | The pure discovery model: retained removed runs, a connectivity forest with known/unknown classes, paired removal-plus-obligation candidates, bounded resumable discovery batches, knowledge queries, replay from records, validated limits and allowances |
@@ -106,80 +105,58 @@ and its clipping plane is at elevation `k + 1` (`cutawayPlaneElevation`, an exac
 
 ## Shapes
 
-A world shape identity is `0..15` and is the four-bit mask of the reference
-slope set: North 1, East 2, South 4, West 8, with North toward negative Y and
-East toward positive X.
-
-| ID | Name | ID | Name | ID | Name | ID | Name |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| 0 | Flat | 4 | S | 8 | W | 12 | SW |
-| 1 | N | 5 | NS | 9 | NW | 13 | NSW |
-| 2 | E | 6 | ES | 10 | EW | 14 | ESW |
-| 3 | NE | 7 | NES | 11 | NEW | 15 | NESW |
-
-- `mkShapeId` refuses every identity outside `0..15`. An unsupported identity
-  is never normalized to flat, and the rejected thirteen-shape catalog is not
-  substituted.
-- Identities 0 and 15 are distinct authored identities with distinct solids:
-  0 is the full block and 15 the central half-height peak. NS and EW are distinct
-  opposite-direction forms.
-- The side catalog is closed. Arbitrary fractional slabs and new side
-  identities need a later, explicit extension; corner masks are a separate
-  family (below), never a side identity.
+Every terrain cell is air or a corner solid: a material and a corner mask `1..15`.
+Mask 0 has no solid and is air. The catalog is closed and has no other family; a
+stored word of the retired side family is refused, never mapped (see
+[Cell value and palette](#cell-value-and-palette)).
 
 ### Quarter turns
 
-Rotation permutes the four mask bits. **One positive quarter turn takes North to
-East to South to West to North.** This is a compass mapping, never inferred from
-an angle sign: with North toward -Y, East toward +X and Z as elevation the axes
-are left-handed compared with the math package's "a quarter turn about +Z takes
-+X to +Y", so reusing that package's `rotation` sign would reverse the facing
-order. Four turns restore the starting shape; 0 and 15 are fixed (each is
-symmetric about the cell's vertical axis) and NS and EW exchange under a single
-turn. `turns` normalizes any count, including a negative
-one, to `0..3`.
+Rotation moves the wall directions and the corners. **One positive quarter turn
+takes North to East to South to West to North** (`rotateSide`, for wall
+directions) **and each set corner north-west to north-east to south-east to
+south-west**, the left rotation of the four-bit mask (`rotateKey`). This is a
+compass mapping, never inferred from an angle sign: with North toward -Y, East
+toward +X and Z as elevation the axes are left-handed compared with the math
+package's "a quarter turn about +Z takes +X to +Y", so reusing that package's
+`rotation` sign would reverse the facing order. Four turns restore the starting
+key, mask 15 is fixed, the diagonal masks 5 and 10 exchange under a single turn
+and a rotation preserves the number of set corners. `turns` normalizes any count,
+including a negative one, to `0..3`.
 
 A local point turns with its shape: `rotatePoint (turns 1)` takes `(x, y, z)` to
-`(1 - y, x, z)`, and the solid of `s` rotated by `t` is the solid of
-`rotateShape t s`.
+`(1 - y, x, z)`.
 
-### View facings and stable world identities
+### View facings and stable world keys
 
-The world identity never changes when a view changes facing. Only the mask a view
-selects does (`viewShape`; `worldShape` undoes it). `ViewFacing` carries the
-reference's names in the reference's order, and `facingTurns` gives the positive
-quarter turns each applies:
+The world key never changes when a view changes facing. Only the key a view
+selects does (`rotateKey (facingTurns facing)`; `inverseTurns` undoes it).
+`ViewFacing` carries the reference's names in the reference's order, and
+`facingTurns` gives the positive quarter turns each applies:
 
-| Facing | Turns | An East mask becomes |
+| Facing | Turns | The north-east corner (mask 2) becomes |
 | --- | --- | --- |
-| `FaceSouth` | 0 | East |
-| `FaceWest` | 3 | North |
-| `FaceNorth` | 2 | West |
-| `FaceEast` | 1 | South |
+| `FaceSouth` | 0 | north-east (2) |
+| `FaceWest` | 3 | north-west (1) |
+| `FaceNorth` | 2 | south-west (8) |
+| `FaceEast` | 1 | south-east (4) |
 
-This is checked against the reference's own view mapping (below) for all 16
-identities in all four facings.
+This is checked against the reference's own view mapping (below) for all 15
+masks in all four facings.
 
 ### Corner masks and shape keys
 
 A `CornerMask` is `0..15`. Each set bit is a corner of the cell that reaches
 the next level, with X east and Y south: north-west 1, north-east 2, south-east
 4, south-west 8. `mkCornerMask` refuses any other value with
-`UnsupportedCornerMask`, and `mkShapeId` keeps refusing a side identity outside
-`0..15` with `UnsupportedShapeId`. Both constructors are private.
+`UnsupportedCornerMask`, and is never normalized to air. The constructor is
+private.
 
-A `ShapeKey` identifies one occupied shape by family and value: `sideKey` of a
-side identity, or the key `resolveCorner` returns for a nonzero mask. Mask 0 has
-no solid and resolves to `Nothing`, which is air. `allShapeKeys` lists the 31
-occupied keys, the 16 side identities and the 15 nonzero masks, once each; its
-order carries no identity, so a consumer keys its tables by `ShapeKey`. A side
-key never equals a corner key: side 0 and corner mask 15 are different full
-blocks, and side 15 keeps its apex at height one half.
-
-One positive quarter turn moves each set corner north-west to north-east to
-south-east to south-west, the left rotation of the four-bit mask, and
-`rotateKey` applies it. It is `rotateShape` on a side key, four turns restore a
-key, and a local point turns as `rotatePoint` says.
+A `ShapeKey` identifies one occupied shape: the key `resolveCorner` returns for a
+nonzero mask, and `keyCorner` gives the mask back. Mask 0 has no solid and
+resolves to `Nothing`, which is air. `allShapeKeys` lists the 15 occupied keys
+once each, in mask order; the order carries no identity, so a consumer keys its
+tables by `ShapeKey`. Mask 15 is the full block.
 
 ## Geometry
 
@@ -191,70 +168,41 @@ disagree.
 ### Frame and solid
 
 A cell's local frame has X east, Y south (North is toward -Y) and Z up. The cell
-occupies `[0, 1]^3` and its base is its tile's elevation. A shape's solid is the
-closed convex region
+occupies `[0, 1]^3` and its base is its tile's elevation. A key's solid is the
+closed region `0 <= x <= 1`, `0 <= y <= 1`, `0 <= z <= h(x, y)` under the folded
+surface of [Corner solids](#corner-solids); mask 15 has `h = 1` and is the full
+block. A lowered corner leaves a zero-thickness edge, which is no face, and no key
+is reshaped when a neighboring tile is removed.
 
-`0 <= x <= 1`, `0 <= y <= 1`, `z >= 0`, under the top surface,
-
-where the top is a flat `z <= 1` for identity 0 and otherwise one full-width
-45-degree ramp per set bit, each 0 high on its own side and 1 high on the
-opposite side:
-
-| Set bit | Ramp |
-| --- | --- |
-| North | `z <= y` |
-| East | `z <= 1 - x` |
-| South | `z <= 1 - y` |
-| West | `z <= x` |
-
-A set bit lowers its own side to the base, where the neighbor one level lower
-meets it, and the solid is the intersection of every ramp. It is therefore always
-a convex polytope with piecewise-planar faces: a corner form (NE, ES, NW, SW) is
-a square pyramid with its apex over the opposite corner, an opposite pair (NS,
-EW) is a tent with a half-height ridge along the other axis, and a three-side
-form peaks at half height on the edge of its open side. A lowered side leaves a
-zero-thickness edge, which is no face. Written as a height field, with `N = y`,
-`E = 1 - x`, `S = 1 - y` and `W = x`, the solid is `0 <= z <= h(x, y)` where `h = 1`
-for identity 0 and otherwise the minimum of the expressions its bits name.
-**Identity 15 takes all four**: `h = min(N, E, S, W)`, a central four-sided peak
-whose apex is `(1/2, 1/2, 1/2)`. It has four sloping top facets and a full base,
-no wall of positive area (every side meets the base along an edge), and its four
-base corners stay in the solid. It is not a full block and not a lowered flat
-slab (owner decision D-49, which replaced the earlier flat-top alias; the old
-identity-15-is-identity-0 expectations were reversed on purpose, not preserved
-as a second authority). IDs 0 to 14 keep their lower-envelope solids, and no
-identity is reshaped when a neighboring tile is removed.
-
-`solidVertices`, `solidFaces` and `solidPlanes` give the exact vertices, faces
-and bounding half-spaces. A `Face` has a kind (`TopFace`, `WallFace side`,
-`BottomFace`), its plane with the normal pointing out of the solid, and its
-corners counter-clockwise seen from outside. Faces are listed in canonical order:
-top surfaces (in the order of the shape's ramps), then the walls North, East,
-South, West, then the bottom.
+`boundaryFaces` gives the exact external facets. A `Face` has a kind (`TopFace`,
+`WallFace side`, `BottomFace`), its plane with the normal pointing out of the
+solid, and its corners counter-clockwise seen from outside. Facets are listed in
+canonical order: top surfaces, then the walls North, East, South, West, then the
+bottom.
 
 ### Face coverage
 
-`sideCoverageArea shape side` is the exact area of a cell side's wall, and
+`sideCoverageArea key side` is the exact area of a cell side's wall, and
 `sideCoverage` classifies it as none, partial or full. This is what a later face
 generator needs to decide which neighbor-facing walls can be hidden: a side is
-fully covered only opposite a lowered side, or on the flat identity 0. The peak
-covers no side at all. The top faces
-together always cover the whole footprint (`faceFootprintArea` sums to 1), and
-the bottom is one full face.
+fully covered only where both corners on it are high, and mask 15 covers every
+side in full. The top faces together cover the whole footprint wherever the
+solid reaches it, and the bottom face covers the footprint under the solid
+(`faceFootprintArea`).
 
 ### Membership
 
-`classifyPoint` distinguishes `Interior` (every half-space holds strictly),
-`Boundary` (on a face, an edge or a vertex) and `Exterior`. The solid is closed:
+`classifyKeyPoint` distinguishes `Interior`, `Boundary` (on a face, an edge or a
+vertex) and `Exterior`. The solid is closed:
 its boundary belongs to it, so two cells that share a face, edge or vertex touch,
 and a lowered side's zero-thickness edge is on the boundary while the air above it
 is exterior.
 
 ### Rays and segments
 
-`castRay` takes a ray (an origin and a nonzero direction, `t >= 0`) and
-`castSegment` a segment (`t` in `[0, 1]`). Each returns the first contact: the
-parameter, the point, the face and how it met the solid.
+`castKeyRay` takes a ray (an origin and a nonzero direction, `t >= 0`) and
+returns the first contact: the parameter, the point, the face and how it met the
+solid.
 
 | Contact | Meaning |
 | --- | --- |
@@ -274,8 +222,6 @@ Tie-breaking is by fixed rules, not tolerance:
   enters the interior it `Grazes`, reporting the first face, in canonical order,
   that contains the first contact point. This covers a ray along an edge, along a
   ridge, along a face, and one that touches only a vertex.
-- A segment that ends exactly on the boundary `Grazes` there; one that stops short
-  misses.
 
 ### Corner solids
 
@@ -298,19 +244,16 @@ north-west mask.
 | `piecePlanes piece` | The piece's half-spaces `n . p <= d`, normals pointing out |
 | `boundaryFaces key` | The external facets, each with its plane and corners counter-clockwise from outside |
 
-A side key has one piece, the convex solid of `shapeSolid`, and its facets are
-`solidFaces`. A corner key has one piece for each triangle with a corner above
-the base: one for a bank, two for a valley or a three-high mask. No piece lies
+A key has one piece for each triangle with a corner above the base: one for a
+bank, two for a valley or a three-high mask, and the full block is one. No piece lies
 under the flat half of a bank, so a ray cannot meet a phantom floor there, and
 `surfaceHeight` still reports zero. The pieces are never merged, so the
 partition two pieces share is internal: it is in no facet, and neither is a
 face of no area. The top facets of two pieces in one plane stay two facets.
 
 `classifyKeyPoint key point` and `castKeyRay key ray` are the point and ray
-queries of a key of either family. A side key answers as `classifyPoint` and
-`castRay` do on its `Solid`. A corner key answers against the union of its
-pieces, exactly and with no tolerance, and only its external boundary is a
-surface: a partition between two pieces is neither `Boundary` nor a face, and the
+queries of a key. A key answers against the union of its pieces, exactly and
+with no tolerance, and only its external boundary is a surface: a partition between two pieces is neither `Boundary` nor a face, and the
 base under the flat half of a bank is exterior.
 
 - A point is `Exterior` when no piece holds it, `Boundary` when it lies on an
@@ -324,16 +267,13 @@ base under the flat half of a bank is exterior.
   at that one parameter; its face is the first facet of `boundaryFaces` that
   contains the point and that the ray moves against. `Grazes` reports the first
   facet of `boundaryFaces` that contains the point. Facets that share a plane are
-  told apart by their polygons. The face is a facet of `boundaryFaces`, so mask 15
-  agrees with identity 0 in kind and normal, not in vertices.
+  told apart by their polygons. The face is a facet of `boundaryFaces`.
 - A ray that crosses a partition meets neither an exit nor a re-entry, and a ray
   in a partition's plane is inside the solid.
 
 The engine owns the geometric contact and no hit policy: whether a contact counts
 as a pick, a shadow or a collision is the application's. A consumer that needs a
-line's whole extent inside the union can still read it from `piecePlanes`. For a
-side key `surfaceHeight` is the top of its solid: 1 for identity 0 and otherwise
-the lowest ramp its bits name, so identity 15 is one half at the centre.
+line's whole extent inside the union can still read it from `piecePlanes`.
 
 | Input | Result |
 | --- | --- |
@@ -361,17 +301,14 @@ local point as rationals.
 from the same closed convex pieces (`convexPieces`) as the geometry above, so a
 portal, a point query and a ray query cannot disagree; it owns no state and does
 not traverse a world, inspect residency or turn missing data into air.
-`keyOpenings` gives the openings of every occupied `ShapeKey`, side or corner, and
-`shapeOpenings` keeps its side-only type and results. `openingsKey` names the key
-the openings came from (`Nothing` only for air), so a corner cell is never
-mistaken for air; `openingsShape` stays the side identity, `Nothing` for a corner
-key.
+`keyOpenings` gives the openings of every occupied `ShapeKey`. `openingsKey` names
+the key the openings came from (`Nothing` only for air), so a solid cell is never
+mistaken for air.
 
 - *The empty region.* An occupied key's empty region is the unit-cell space
-  outside the union of the closed convex pieces of its solid. For a side key that
-  is the space strictly above `h`, and identity 0 has none. For a corner key it is
-  the space above the folded surface, except that the flat half of a bank has no
-  piece and is open down to the base; mask 15 has none. Every other key has
+  outside the union of the closed convex pieces of its solid: the space above the
+  folded surface, except that the flat half of a bank has no piece and is open
+  down to the base; mask 15 has none. Every other key has
   exactly one connected component (the region lies above a graph, so every point
   is joined straight up to the top face, whose open part is connected).
   Membership is nonetheless explicit
@@ -383,18 +320,14 @@ key.
   common interior, `openingArea`, `openingContains`) on one of the six faces
   (`TopFace`, `WallFace side`, `BottomFace`). Face coordinates are `(y, z)` on
   East and West, `(x, z)` on North and South and `(x, y)` on top and bottom, each
-  in `[0, 1]`, so a shared face has the same coordinates from either cell. A side
-  key's horizontal face opening is its portion with `z > h`; its top opening is
-  where `h < 1`; no side key has a bottom opening of positive area. A single-high
-  bank's bottom opening is the half of the footprint under its flat half (for the
-  north-west mask, `x + y > 1`, area 1/2), and both opposite-high valleys have no
-  bottom opening, because their crease at the base is covered. A selected
-  side is open above its base and an unselected one may be partly open or sealed
-  according to the same height function. N, for example, is fully open to the
-  north, sealed to the south, triangular (area 1/2) to the east and west, and open
-  over the whole top; identity 15 is open over all four sides and the top, and not
-  at all below. Full air (`airOpenings`) is one component open over all six faces;
-  it is not a seventeenth shape.
+  in `[0, 1]`, so a shared face has the same coordinates from either cell. A key's
+  horizontal face opening is its portion with `z > h`; its top opening is where
+  `h < 1`. Only a single-high bank has a bottom opening of positive area: the
+  half of the footprint under its flat half (for the north-west mask, `x + y > 1`,
+  area 1/2). Both opposite-high valleys have none, because their crease at the base
+  is covered, and neither does any other key. Each face is open exactly where the height
+  function leaves it above the solid, and mask 15 is sealed on every face. Full air
+  (`airOpenings`) is one component open over all six faces; it is not a shape.
 - *How an opening is computed.* The opening of a face is the unit square less the
   union of the sections, by that face's plane, of the solid's closed convex
   pieces. A piece's section is the convex hull of its vertices on the plane, and
@@ -427,8 +360,8 @@ key.
 - *Boundary convention.* The closed-solid convention is unchanged: a boundary point
   belongs to the solid and is not air. `openingContains` is true to it: a face point
   is in an opening exactly when no closed piece of the solid contains the
-  corresponding cell point, which for a side key is what `classifyPoint` calls
-  `Exterior`. The sections of every piece by the face (the ramp line, the ridge,
+  corresponding cell point, which is what `classifyKeyPoint` calls
+  `Exterior`. The sections of every piece by the face (the ridge,
   the base edge, the top edge, a valley's crease and the corners, even where a
   section has no area) are excluded, while the cell face's own edges, and the artificial seams between an
   opening's convex pieces, are air wherever the solid is not. The pieces
@@ -440,7 +373,7 @@ key.
 A `SourceSpec` is plain data: a list of unique authored material identifiers, a
 sorted list of non-overlapping half-open `[z_min, z_max)` layers shared by every
 column, and a list of `(x, y, z_min, z_max, value)` patches that override the
-base with air or a material and shape of either family. A level no layer or patch covers is air.
+base with air or a material and corner mask. A level no layer or patch covers is air.
 An omitted layer lower end is the lowest supported level and an omitted upper end
 is one past the highest, so the last supported cell is covered. There is no
 callback, Lua value, random stream or game-specific generator, and soil over
@@ -453,16 +386,13 @@ refusal; no partial source exists. It refuses an overlapping layer
 (`OverlappingLayers`) and a layer that begins before its predecessor
 (`LayersOutOfOrder`: the format requires sorted layers), overlapping patches in
 one column, an invalid interval, a coordinate outside the supported range, a
-duplicate or unknown material, an invalid material identifier, a side identity
-outside `0..15` (`InvalidShape`), a corner mask outside `0..15`
-(`InvalidCornerMask`) and an oversized definition. Creating a source
+duplicate or unknown material, an invalid material identifier, a corner mask
+outside `0..15` (`InvalidCornerMask`) and an oversized definition. Creating a source
 instantiates no column and no buried cell; it stores the authored records only.
 
-A layer or patch names its shape in one of two families. The historic forms,
-`LayerSpec` and `SpecSolid`, take a numeric side identity and keep their meaning
-and refusals. The explicit corner forms, `CornerLayerSpec` and `SpecCorner`, take
-a corner mask `0..15`: a nonzero mask is a `CornerSolid` cell and mask zero is
-air. A corner-zero record is validated like any other (interval, order, overlap
+A layer or patch names its shape by corner mask: `CornerLayerSpec` and
+`SpecCorner` take a corner mask `0..15`, a nonzero mask is a `CornerSolid` cell
+and mask zero is air. A corner-zero record is validated like any other (interval, order, overlap
 and declared material) and counts as an authored run; its cells read as `Air`,
 join the air beside them in a column read, are never reported by
 `highestOccupied` and connect and discover exactly as air does. An out-of-range
@@ -511,11 +441,8 @@ tested accepting exactly at the limit and refusing one past it.
 (`emptyChanges` for the source alone), so a query consults retained changes
 whether or not any cell is resident and does not depend on request order.
 
-- `cellAt` answers `Air`, `Solid material side` or `CornerSolid material mask`.
-  `cellShapeKey` gives a stored cell the tagged `ShapeKey` the geometry table
-  lists for it (`Nothing` for air), so a side and a corner cell never share a key:
-  side 0 and corner 15 are different full blocks, and vertically adjacent cells
-  of one material that differ only in family never coalesce into one run.
+- `cellAt` answers `Air` or `CornerSolid material mask`. `cellShapeKey` gives a
+  stored cell the `ShapeKey` the geometry table lists for it (`Nothing` for air).
 - `columnRuns` answers a complete finite half-open range of one column as
   coalesced runs: the runs cover the whole interval, air included, with no gap
   and no two adjacent equal runs. A range longer than `limitRangeLevels` (8,192
@@ -546,8 +473,7 @@ limits each of its levels to that mask of the level's own source material, so a
 run across a material boundary reads each level with its own material, and a
 level whose source cell is air stays air under a tag. An exact run reads its own
 cell at every level it covers: a solid inside a source-air span or above the
-source's top, a material the source has at that level, a side or corner family it
-lacks. Every read of a cell, column range, surface or materialization resolves
+source's top, a material the source has at that level, a mask it lacks. Every read of a cell, column range, surface or materialization resolves
 the same effective cell.
 
 One rule retains the final cell of `replaceCells`, and of a removal or narrowing
@@ -560,15 +486,14 @@ has. An exact run keeps the source's own identifier for its material.
 
 `replaceCells limits source entries changes` is the conditional exchange. An entry
 is a tile, the cell the caller observed there and the exact final cell: air, or a
-solid of a material the source declares (`sourceMaterials`) with a side or a
-corner mask of either family. Side 0 and corner 15 are distinct observations and
-distinct final cells. The entries are a set of one or two distinct tiles; their
+solid of a material the source declares (`sourceMaterials`) with a corner mask
+`1..15`. The entries are a set of one or two distinct tiles; their
 order changes neither the outcome nor the result. The outcomes are:
 
 | Condition | Result |
 | --- | --- |
 | No entry, more than two, two naming one tile, a corner solid with mask 0 as an observed or final cell, a final cell naming an undeclared material | `InvalidReplacement`, decided from the request alone |
-| Some observed cell differs from the current cell in material, family or value, an observed undeclared material included | `StaleReplacement`; neither cell changes |
+| Some observed cell differs from the current cell in material or mask, an observed undeclared material included | `StaleReplacement`; neither cell changes |
 | The result, the value passed in included, would hold more runs than the limit | `ReplaceTooManyRuns` |
 | Every comparison passes | `ReplaceOutcome`: both cells apply together; `replaceChanged` is false, and the result is the value passed in, when no final cell differs from its observed cell |
 
@@ -582,14 +507,12 @@ air or a cell already removed returns `removeChanged = False` and the very value
 that was passed in.
 
 `narrowCell limits source tile expected target changes` is the conditional edit.
-The expected cell is side 0 or a corner solid with a nonzero mask; side 0 counts
-as corners 15 for the subset check alone, so side 0 and corner 15 stay different
-observations. The target must be a strict subset of the observed corners, and
+The expected cell is a corner solid with a nonzero mask. The target must be a strict subset of the observed corners, and
 the result keeps the observed material: air for target 0, otherwise a corner
 solid (`narrowedCell` names it), including an exact cell in a source-air span or
 of a material other than the source's. A pair that is no narrowing is
 `InvalidNarrowing`, decided before the current cell is read. A well-formed pair
-whose expected cell differs from the current one in material, family or value, a
+whose expected cell differs from the current one in material or mask, a
 removed cell and a repeated request included, is `StaleObservation`. A result over
 the limit is `NarrowTooManyRuns`. Every refusal leaves the previous value
 untouched, and a success always changes the cell.
@@ -651,14 +574,13 @@ is what a later service keeps beside it.
 
 Two empty spaces connect exactly when a chain of cells joins them in which every
 consecutive pair shares a face and their portals on it overlap over positive
-area, as [Openings and connections](#openings-and-connections) defines (shape 0
-the full block, identity 15 the central half-height peak, no nonflat shape with a
-bottom opening of positive area). Edge and point contact never connects, there is
+area, as [Openings and connections](#openings-and-connections) defines (mask 15
+the full block; only a single-high bank has a bottom opening of positive area). Edge and point contact never connects, there is
 no tolerance and no blanket 26-neighbour rule, so a real diagonal path through
 shaped voids exists exactly where a face-by-face chain does. The compiler never
 asks about bounding boxes, shape bits or rendered alpha. It derives every fact
-from `Opening`: which pairs of the 32 content kinds (air, the 16 side
-identities and the 15 nonzero corner masks) connect along each axis, whether a kind has any void and whether its top face
+from `Opening`: which pairs of the 16 content kinds (air and the 15 corner masks)
+connect along each axis (a table of 3 axes x 16 x 16 = 768 entries, forced first), whether a kind has any void and whether its top face
 opens, by asking about a representative pair of tiles.
 
 ### Representation: boxes, parameters and classes
@@ -672,10 +594,11 @@ cells. A box with void is a *node*; a full block is no node.
 
 A node has no parameter on an axis along which its cells connect. An axis along
 which they do not keeps the cell's coordinate as a *parameter* of the component.
-A covered uniform N-ramp layer is therefore one node whose components are
-indexed by row and by level (the south face is sealed and the north face open, so
-rows never join, and no nonflat shape opens at the bottom, so levels never join);
-the same layer of E ramps is indexed by column and level; a plane family of
+A covered uniform layer of mask 12, the ramp that rises to the south, is therefore
+one node whose components are indexed by row and by level (the south face is sealed
+and the north face open, so rows never join, and a ramp does not open at the
+bottom, so levels never join); the same layer of mask 9, rising to the west, is
+indexed by column and level; a plane family of
 connected shapes by level alone. A parameter spanning many members never claims
 those members are mutually connected.
 
@@ -959,7 +882,7 @@ solid beside an unknown void discovers it only through actual new connectivity.
 candidate for a cell limited to the corner mask `target`. Whether the pair is a
 narrowing is decided by `narrowedCell` on the cell the model resolves for the tile
 from the source and its own records, never on a cell the caller supplies. A cell
-the transition refuses (air, a side identity other than 0, an equal target, a bit
+the transition refuses (air, an equal target, a bit
 the cell does not have) is `NarrowRefused`: no record, obligation or revision, and
 different from `NarrowSuspended`, which is a record the provider has not supplied.
 A target of mask 0 is air, and then the retained runs, joins, obligation and
@@ -991,8 +914,8 @@ class.
 `stageReplacement env header provider allowance entries` gives one cell, or two
 cells of distinct tiles, their exact final cells as one candidate. An entry
 (`CellReplacement`) is a tile, the cell the caller observed there and the final
-cell: air, or a solid of a material the source declares, of either shape family
-(side 0 and corner 15 are distinct). The entries are a set: both are resolved
+cell: air, or a solid of a material the source declares with a corner mask. The
+entries are a set: both are resolved
 against one base, in tile order, whatever order the request names them, and each
 current cell is resolved from the source and the model's own records
 (`queryResolvedCell`), never from a caller's copy.
@@ -1390,26 +1313,24 @@ a batch. This module starts no thread, allocates no identity and owns no resourc
 
 ### Cell value and palette
 
-A packed cell is 17 bits. Bit 16 is the family tag, clear for a side key and set
-for a corner key; bits 4 to 15 are a 12-bit palette index and bits 0 to 3 the value
-within the family (a side identity `0..15`, or a nonzero corner mask `1..15`). A
-valid historic 16-bit word is a side key with a clear tag, so it zero-extends to
-itself and keeps its meaning. Index 0 is air, canonically the all-zero value, so a
-solid of side 0 is distinct from air; indices `1..4095` map to stable authored
-identifiers, and side 0, side 15 and corner 15 of one material stay distinct
-occupied keys. Packing refuses rather than truncates: a full palette
-(`PaletteFull`), a material not in the palette, an unassigned index, an air index
-carrying any other bit (`NonCanonicalAir`), a bit above the tag (`UnknownTagBits`)
-and a corner value of zero (`PackedCornerZero`). `mkPackedCell` checks a historic
-word and `mkPackedBits` a 17-bit value; `packKey`, `internKey`, `packCorner`,
-`internCorner` and `packIndexed` build a cell of either family, and `unpackKey`
-decodes one to its material and `ShapeKey`. `unpackCell` (and `residentCell`)
-decodes a side value to `Solid` and a corner value to `CornerSolid`, and
-`packCell` refuses a `CornerSolid` of mask zero, which is air, with
-`PackedCornerZero`. `packedWord`, the historic word, is `Nothing` for a corner
-value; `packedBits` is the whole 17-bit value. Assigned indices are never
-reassigned. This packing is internal: it is not a Lua numeric identifier or a
-save-format promise, and the v1 page store never serializes a packed word.
+A packed cell is 17 bits. Bit 16 is the corner tag, set for every solid; bits 4
+to 15 are a 12-bit palette index and bits 0 to 3 the corner mask `1..15`. Index 0
+is air, canonically the all-zero value; indices `1..4095` map to stable authored
+identifiers. A word of the retired side family, a clear tag over a nonzero index
+(every word from `0x0010` up), is refused (`LegacySideWord`) and never mapped to
+a corner; the same low bits with the tag set are the corner values they always
+were. Packing refuses rather than truncates: a full palette (`PaletteFull`), a
+material not in the palette, an unassigned index, an air index carrying any other
+bit (`NonCanonicalAir`), a bit above the tag (`UnknownTagBits`) and a corner value
+of zero (`PackedCornerZero`). `mkPackedCell` checks a 16-bit word and
+`mkPackedBits` a 17-bit value; `packKey`, `internKey`, `packCorner`,
+`internCorner` and `packIndexed` build a solid cell, and `unpackKey` decodes one
+to its material and `ShapeKey`. `unpackCell` (and `residentCell`) decodes a value
+to `CornerSolid`, and `packCell` refuses a `CornerSolid` of mask zero, which is
+air, with `PackedCornerZero`. `packedBits` is the whole 17-bit value. Assigned
+indices are never reassigned. This packing is internal: it is not a Lua numeric
+identifier or a save-format promise, and the v1 page store never serializes a
+packed word.
 
 ### Segments and encodings
 
@@ -1419,19 +1340,15 @@ adjacent values the encoding is chosen once, by:
 
 | Condition | Encoding | Payload bytes |
 | --- | --- | --- |
-| `R = 1` | Uniform: one value | 2 (3 for a corner) |
+| `R = 1` | Uniform: one value | 2 for air, 3 for a solid |
 | otherwise `4R < D` | Runs: one 32-bit word per run, the exclusive end offset from bit 17 up and the 17-bit value, tag included, below it, ascending and coalesced | `4R` |
-| otherwise | Dense: the `N` 16-bit words and, only when some cell is a corner, one tag bit per cell (a tie goes to direct indexing) | `D = 2N`, or `2N + ceil(N / 8)` with a corner |
+| otherwise | Dense: the `N` 16-bit words and one tag bit per cell (a tie goes to direct indexing) | `D = 2N + ceil(N / 8)` |
 
-The tag is part of the value, so side 15 and corner 15 of one material are two
-runs. A segment holding no corner is encoded and charged as it was when a cell was
-16 bits. A segment stores exactly the bytes it charges: a uniform value or a dense payload is a byte array of that length (16-bit words little-endian, then the tag bits), not a wider field. The most any segment holds is `maxSegmentPayloadBytes`, 68: a dense
-32-cell segment with a corner. Uniform and dense lookups index directly; runs use
-binary search, with at most 15 runs in a nonuniform side-only 32-cell segment and 16
-with a corner. The suite pins one requested surface cell at 2 bytes, 32 identical
-cells at 2 (3 for a corner), two runs at 8, three runs at 12, 15 runs at 60, 16
-runs or 32 alternating cells at 64 (side only) or 16 runs at 64 and 17 or 32
-alternating cells at 68 (with a corner). `segmentRunWords` exposes the run layout above. Payload bytes count the values
+The tag is part of the value. A segment stores exactly the bytes it charges: a uniform value or a dense payload is a byte array of that length (16-bit words little-endian, then the tag bits), not a wider field. The most any segment holds is `maxSegmentPayloadBytes`, 68: a dense
+32-cell segment. Uniform and dense lookups index directly; runs use
+binary search, with at most 16 runs in a nonuniform 32-cell segment. The suite pins
+a uniform air segment at 2 bytes and a uniform solid one at 3, two runs at 8, three
+runs at 12, 15 runs at 60, 16 runs at 64, and 17 or 32 alternating cells at 68. `segmentRunWords` exposes the run layout above. Payload bytes count the values
 only: the segment's start, length and tag are metadata (`segmentMetadataBytes`,
 32 accounted bytes), and the Haskell heap costs are neither, so they are
 measured, not read from these figures. `updateSegment` decodes at most 32 values
@@ -1684,11 +1601,11 @@ A region count or payload-only estimate is never enough: because region
 metadata is charged, vertical regions holding almost no cells still consume the
 resident bank, and descending cannot grow residency without bound while the
 horizontal column count stays fixed. A one-cell job therefore reserves 256 + 48 +
-32 + 68 = 404 resident bytes and, when its cell needs two payload bytes, stores 338.
+32 + 68 = 404 resident bytes and, when its cell is air and needs two payload bytes, stores 338.
 
 The reservation bounds the growth whatever else is or becomes known in the region
 and in whatever order other work completes or is canceled: merging cells into an
-existing segment can raise that segment's payload (a uniform 31-cell segment is two
+existing segment can raise that segment's payload (a uniform air 31-cell segment is two
 bytes, the merged dense segment 68), so a figure proportional to the new cells alone
 would not bound it, and a job never depends on another job to fund its column. The
 data layer keeps one index entry per column across all vertical regions; the model
@@ -1892,59 +1809,17 @@ the reference's relevant arithmetic is restated in the fixtures with provenance.
 
 **What the reference fixes**
 
-- *The bit semantics and neighbor axes.* `src/World/Slope/Compute.hs:116-119`
-  take the N, E, S, W neighbors at `ly - 1`, `lx + 1`, `ly + 1`, `lx - 1`, and
-  `:135-143` assemble `rawSlope` with N = 1, E = 2, S = 4, W = 8.
-- *Which side a set bit lowers.* `slopeBit` (`:188-217`) sets a bit when the
-  neighbor on that side is exactly one level lower (`diff == 1`, for dry land),
-  so a tile slopes down toward the side whose bit is set. This is the source of
-  "a set bit lowers its own side".
-- *The identity set and its names.* `src/World/Render/Textures.hs:39-56` selects
-  one face map for each of 16 slope IDs 0 to 15, `0` flat and `15` NESW, with the
-  names this package uses.
+- *The corner bit semantics.* The reference's slope bits are the four neighbor
+  sides (`src/World/Slope/Compute.hs:116-119`, `:135-143`); this package's corner
+  masks are its own four-bit family, north-west 1, north-east 2, south-east 4,
+  south-west 8.
 - *The view mapping.* `Textures.hs:27-37` (`viewSlopeId`) rotates the four bits
   by `0`, `1`, `2`, `3` places for the South, West, North and East facings, which
   is the table above.
-- *Slope 15 in generation.* `Compute.hs:158` and `:164` turn a raw slope of 15 into
-  0: the reference never generates a distinct sloped form for 15 and its mask is a
-  flat treatment. Hetoimasia **departs from this on purpose**: owner decision D-49
-  makes identity 15 the central half-height peak. The earlier flat-block alias of
-  this package (identity 15 as identity 0) is gone; the reference's treatment is
-  evidence of what its sprites do, not the shape definition.
 
-**What this package selects, because the reference leaves it open**
-
-- The *solid* behind each mask: a full-width 45-degree ramp per set bit, the
-  intersection of the ramps, flat top for 0 alone (15 is the four-ramp peak).
-- The *interior profile of NS and EW*: a tent with a half-height ridge.
-- The *interior form of the three-side identities* (7, 11, 13, 14): the lower
-  envelope of three ramps, peaking at half height on the open side's edge.
-- The *corner forms* (3, 6, 9, 12) as pyramids whose crease follows the diagonal.
-- *Silhouette and visible faces.* The reference's sprites were inspected only to
-  confirm orientation; no silhouette-for-silhouette match is claimed. Matching the
-  full 16-identity visual matrix in all four facings belongs to TRA-7/TRA-8 under
-  the Q-13 renderer gate. If a reference silhouette cannot be matched by any
-  consistent solid, that is the escalation case for the owner; it is not resolved
-  by changing the catalog here.
-
-| ID | Name | Reference evidence (`Textures.hs`; bits per `Compute.hs`) | The solid this package selects |
-| --- | --- | --- | --- |
-| 0 | Flat | `:41` selects the flat map; no bits (`Compute.hs:158`, `:164`) | the unit cube |
-| 1 | N | `:42`; bit 1, North neighbor lower (`:135`) | wedge, `z <= y` |
-| 2 | E | `:43`; bit 2 | wedge, `z <= 1 - x` |
-| 3 | NE | `:44`; bits 1 and 2 | pyramid, apex `(0, 1, 1)`, `z <= y` and `z <= 1 - x` |
-| 4 | S | `:45`; bit 4 | wedge, `z <= 1 - y` |
-| 5 | NS | `:46`; bits 1 and 4, opposite sides | tent, ridge `y = 1/2` at height 1/2 |
-| 6 | ES | `:47`; bits 2 and 4 | pyramid, apex `(0, 0, 1)` |
-| 7 | NES | `:48`; bits 1, 2 and 4 | lower envelope of the three ramps, open to the West |
-| 8 | W | `:49`; bit 8 | wedge, `z <= x` |
-| 9 | NW | `:50`; bits 1 and 8 | pyramid, apex `(1, 1, 1)` |
-| 10 | EW | `:51`; bits 2 and 8, opposite sides | tent, ridge `x = 1/2` at height 1/2 |
-| 11 | NEW | `:52`; bits 1, 2 and 8 | lower envelope, open to the South |
-| 12 | SW | `:53`; bits 4 and 8 | pyramid, apex `(1, 0, 1)` |
-| 13 | NSW | `:54`; bits 1, 4 and 8 | lower envelope, open to the East |
-| 14 | ESW | `:55`; bits 2, 4 and 8 | lower envelope, open to the North |
-| 15 | NESW | `:56`; bits 1, 2, 4 and 8; the reference treats a raw slope 15 as flat (`Compute.hs:158`, `:164`) | the central peak, apex `(1/2, 1/2, 1/2)` (D-49; not the cube) |
+The reference's sixteen slope identities, its face maps and its treatment of a raw
+slope 15 are evidence of what its sprites do. They are not a shape definition of
+this package, which has the 15 corner shapes only.
 
 ### The retained reference defect
 
@@ -1975,9 +1850,9 @@ cabal test --project-file cabal.project.cpu hetoimasia-terrain:terrain-tests --t
 ```
 
 It is deterministic, starts no thread of its own and sleeps nowhere. Expected geometry is an
-independently authored matrix of vertices and faces for all 16 identities, with
+independently authored matrix of vertices and faces for all 15 masks, with
 exact rotation checked in four facings against the tests' own turn. The opening
-examples check the portals of every identity in all four orientations against a hand
+examples check the portals of every mask in all four orientations against a hand
 table of areas and a height-rule oracle sampled on a lattice that avoids every
 boundary, integrate the area two neighbors share across each side independently,
 exercise all six directions, edge-only and point-only contact, and diagonal paths and
@@ -2003,7 +1878,7 @@ examples (TRA-18) compare the compiler with an independent flood model
 shape's top from the stated height rule, decides whether two cells connect by exact
 rational sampling of the shared face, and floods a finite window cell by cell. The
 generated comparisons (`Test.Terrain.ConnectivityFixtures`, SplitMix64 seeds named in
-each example) cover sealed rooms of every default kind (air and all 16 identities,
+each example) cover sealed rooms of every default kind (air and all 15 masks,
 hence all four rotations of each orientable shape) with random air, block and shape
 patches, covered open worlds whose window reproduces the unbounded plane around
 them, open-top worlds whose air reaches the real upper limit, and rooms at the
@@ -2035,7 +1910,7 @@ between the oracle after the removals whose obligations are finished and the ora
 after every removal, and equal the latter when the obligations are drained. The cases
 cover both opening orders and every interleaving of two openings with batches of 1, 2,
 3 and 64 updates, raw buried and long coalesced removals, known solid against unknown
-void, edge-only and point-only controls, 48 generated traces (all 16 identities, four
+void, edge-only and point-only controls, 48 generated traces (all 15 masks, four
 origins across negative region seams), huge ramp families at `2^20` and `2^60`, a
 bounded working window while retained history grows, a record withheld and restored,
 exact and insufficient allowances, stale and foreign candidates, overflow, and
@@ -2067,5 +1942,5 @@ the overlay and the oracle.
 
 TRA-4 builds the transactional service on the sparse representation, the removal
 overlay and the residency model. TRA-5 copies values across the Lua
-boundary. TRA-7 builds camera projection, picking and visible-face planning on `Solid`,
-`sideCoverage`, `castRay` and `castSegment`; TRA-8 compares the visual matrix.
+boundary. TRA-7 builds camera projection, picking and visible-face planning on `ShapeKey`,
+`sideCoverage` and `castKeyRay`; TRA-8 compares the visual matrix.
