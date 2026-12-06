@@ -688,6 +688,31 @@ chargeClass = describe "(D) every charge is released on every path" $ do
       awaitOutcome env t >>= (`shouldSatisfy` \o -> case o of Pages _ -> True; _ -> False)
       (svWaitingForCache <$> view env) >>= (`shouldBe` 0)
 
+  it "still wakes for the read that stays queued when another read waiting for the owner's cache copies is withdrawn" $
+    withEnv $ \env -> do
+      b <- openBacking env ident (hCfg h0)
+      (grant, entry) <- atomically $ do
+        a <- readTVar (envAdmission env)
+        (gr, a') <- either (const (error "owner cache")) pure (A.reserve A.Foreground [A.CacheCredit (siArena ident) (48 * mib - 2048) A.Backed False] a)
+        writeTVar (envAdmission env) a'
+        pure (gr, firstEntry gr)
+      withdrawn <- submitRead (envSvc env) b ExplicitWork (hCfg h0) (PageNo 5) 1 ReadProbe >>= either (fail . show) pure
+      kept <- submitRead (envSvc env) b ExplicitWork (hCfg h0) (PageNo 6) 1 ReadProbe >>= either (fail . show) pure
+      -- both reads have been offered and refused once a job that needs no credit, queued after them, has finished
+      noop <- submitGrowth (envSvc env) b (64 * mib) (64 * mib) >>= either (fail . show) pure
+      awaitOutcome env noop >>= (`shouldBe` GrowthNoChange)
+      (svWaitingForCache <$> view env) >>= (`shouldBe` 2)
+      -- one of them leaves the queue unfunded: the other is still waiting, and the worker idles on it
+      cancelTicket (envSvc env) withdrawn >>= (`shouldBe` CancelledBeforeDispatch)
+      awaitOutcome env withdrawn >>= (`shouldBe` Cancelled [])
+      v <- view env
+      (svQueued v, svRunning v) `shouldBe` (1, 0)
+      -- the owner releases its copy: the read that stayed goes
+      atomically (modifyTVar' (envAdmission env) (\a -> either (const a) id (A.dropEntry entry a)))
+      atomically (modifyTVar' (envAdmission env) (A.release grant))
+      awaitOutcome env kept >>= (`shouldSatisfy` \o -> case o of Pages _ -> True; _ -> False)
+      (svWaitingForCache <$> view env) >>= (`shouldBe` 0)
+
   it "takes no new borrower of a closing backing, so a caller cannot hold the close open" $
     withEnv $ \env -> do
       b <- openBacking env ident (hCfg h0)

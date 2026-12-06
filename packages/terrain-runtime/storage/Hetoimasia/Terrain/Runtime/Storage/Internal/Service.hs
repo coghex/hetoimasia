@@ -3,7 +3,9 @@
 --
 -- = State, owner, thread and lifetime
 --
--- All mutable service state is one record ('St') behind one 'TVar'. Every
+-- All mutable service state is one record ('St') behind one 'TVar', beside two
+-- counters with a variable each: the private files' names ('svNames') and the
+-- changes of the queue ('svQueueTurn'). Every
 -- decision that races (admission of a job, its dispatch, its completion, a
 -- cancellation, a close) is one transaction on it, together with the shared
 -- edit-bank 'Admission' the caller injected, so there is no second slot that can
@@ -17,7 +19,10 @@
 --   masked (a @safe@ call is never interrupted, and an asynchronous exception
 --   never lands between a native step and the bookkeeping that records it), and
 --   completes it in a transaction. The wait for work is the only interruptible
---   point.
+--   point. A waiting worker reads neither 'St' nor any job: a blocked
+--   transaction keeps what it read alive until its thread runs again, so it
+--   watches the count of queue changes and, only while a queued job is unfunded,
+--   the shared admission ('awaitDispatch').
 -- * __The descriptor__ belongs to its backing entry from the open job's success
 --   to 'closeBacking', which closes it once. No other function closes one, and a
 --   handle is an opaque number the service resolves: a stale or foreign handle
@@ -699,6 +704,11 @@ data StorageService = StorageService
   , svAdmission ∷ !(TVar A.Admission)
   , svLogger ∷ !Logger
   , svNames ∷ !(TVar Word64)
+  , svQueueTurn ∷ !(TVar Word64)
+  -- ^ How many times 'stQueue' has changed. Writers: 'queueChanged', in the same transaction as every change of the
+  -- queue (a job queued, withdrawn or dispatched). Readers: the workers, for which a changed count means that what
+  -- they last found in the queue is stale. Outside 'St' so that a waiting worker holds this and not the state. Any
+  -- thread; lives as long as the service.
   }
 
 serviceSeam ∷ StorageService → Seam
@@ -749,7 +759,8 @@ withStorageService ports body = do
   sid ← newUnique
   st ← newTVarIO emptySt
   names ← newTVarIO 0
-  let svc = StorageService sid (portSeam ports) (portConfig ports) st (portAdmission ports) (portLogger ports) names
+  turn ← newTVarIO 0
+  let svc = StorageService sid (portSeam ports) (portConfig ports) st (portAdmission ports) (portLogger ports) names turn
   mask $ \restore → do
     workers ← startWorkers svc (portGroup ports)
     -- the body is the caller's: the service commits nothing inside this unmasked region (every service transaction
@@ -1008,7 +1019,11 @@ stopService svc why0 = do
   closeAdmission svc
 
 dequeue ∷ StorageService → Word64 → STM ()
-dequeue svc jid = modifyTVar' (svState svc) (\s → s {stQueue = Map.map (Seq.filter (/= jid)) (stQueue s)})
+dequeue svc jid = queueChanged svc >> modifyTVar' (svState svc) (\s → s {stQueue = Map.map (Seq.filter (/= jid)) (stQueue s)})
+
+-- | Count a change of the queue, in the transaction that makes it.
+queueChanged ∷ StorageService → STM ()
+queueChanged svc = modifyTVar' (svQueueTurn svc) (+ 1)
 
 -- ---------------------------------------------------------------------------
 -- Accounting
@@ -1073,6 +1088,7 @@ admitJob svc target cls work = do
         Right grant → do
           let jid = stNextJob s
               job = Job (case owned of Nothing → Nothing; Just n → n `seq` Just n) ident cls work JQueued False grant Nothing 0 False False (jobCharge work)
+          queueChanged svc
           writeTVar (svState svc) s
             { stNextJob = jid + 1
             , stJobs = Map.insert jid job (stJobs s)
@@ -1511,10 +1527,28 @@ dispatchCredits j = case jWork j of
      in Just (cls, [A.StagingCredit (transferBufferBytes n), A.CacheCredit (siArena (jIdent j)) (fromIntegral n * resultPageBytes) A.Backed True])
   _ → Nothing
 
+-- | The reservation that funds a dispatch charge now, and the admission after it.
+-- The service never evicts what another consumer caches: a dispatch that would
+-- need that is not funded until the owner has released (dropped) enough, and the
+-- reservation made for it is discarded.
+fundDispatch ∷ (A.Class, [A.Credit]) → A.Admission → Maybe (A.Grant, A.Admission)
+fundDispatch (cls, credits) a = case A.reserve cls credits a of
+  Right (g, a') | null (A.grantEvicted g) → Just (g, a')
+  _ → Nothing
+
+-- | What one scheduling pass came to.
+data Pass
+  = -- | A job taken: it is running.
+    Dispatched !Word64
+  | -- | Nothing queued can run now: the count of queue changes as the pass saw it, and the dispatch charges of the
+    -- queued jobs it could not fund, fully evaluated, so that neither holds anything of the state it was read from.
+    Idle !Word64 ![(A.Class, [A.Credit])]
+
 -- | Take the next dispatchable job: the first queued job, in the offered order,
 -- whose dispatch charge is funded. A job that cannot be funded now stays queued
--- and a later one may run; none waits on a job that waits on it.
-dispatchNext ∷ StorageService → STM Word64
+-- and a later one may run; none waits on a job that waits on it. It never
+-- waits: 'awaitDispatch' does.
+dispatchNext ∷ StorageService → STM Pass
 dispatchNext svc = do
   s ← readTVar (svState svc)
   a ← readTVar (svAdmission svc)
@@ -1524,14 +1558,17 @@ dispatchNext svc = do
         Nothing → try' rest
         Just j → case dispatchCredits j of
           Nothing → Just (c, jid, Nothing, a)
-          Just (cls, credits) → case A.reserve cls credits a of
-            -- the service never evicts what another consumer caches: a dispatch that would need that waits
-            -- until the owner has released (dropped) enough, and the reservation made for it is discarded
-            Right (g, a') | null (A.grantEvicted g) → Just (c, jid, Just g, a')
-            _ → try' rest
+          Just charge → case fundDispatch charge a of
+            Just (g, a') → Just (c, jid, Just g, a')
+            Nothing → try' rest
   case try' candidates of
-    Nothing → retry
+    Nothing → do
+      seen ← readTVar (svQueueTurn svc)
+      let unfunded = [charge | (_, jid) ← candidates, Just j ← [Map.lookup jid (stJobs s)], Just charge ← [dispatchCredits j]]
+          evaluated = foldr (\(cls, credits) k → cls `seq` foldr seq k credits) () unfunded
+      evaluated `seq` pure (Idle seen unfunded)
     Just (c, jid, grant, a') → do
+      queueChanged svc
       writeTVar (svAdmission svc) a'
       let advance (Fair m cm) = case c of
             ExplicitWork → Fair (m + bump MaintenanceWork) (cm + bump CameraWork)
@@ -1544,7 +1581,21 @@ dispatchNext svc = do
         , stRunning = stRunning s + 1
         , stFair = advance (stFair s)
         }
-      pure jid
+      pure (Dispatched jid)
+
+-- | Wait until a pass that found nothing may be stale: the queue has changed
+-- since it, or one of the charges it could not fund can be funded now, by
+-- whoever released shared credit. A queued job that leaves changes the queue, so
+-- no charge is watched for a job that has gone. With no unfunded charge the
+-- admission is not read at all, so only the queue wakes the worker and it holds
+-- nothing of the admission either.
+awaitDispatch ∷ StorageService → Word64 → [(A.Class, [A.Credit])] → STM ()
+awaitDispatch svc seen unfunded = do
+  turn ← readTVar (svQueueTurn svc)
+  when (turn == seen) $
+    if null unfunded
+      then retry
+      else readTVar (svAdmission svc) >>= \a → check (any (\charge → isJust (fundDispatch charge a)) unfunded)
 
 -- | The worker. The cooperative stop its token carries is the ONLY normal way out; every other way out (an exception
 -- out of the dispatch wait, a cancellation or a defect out of a job, a remembered cancellation delivered after a job
@@ -1560,15 +1611,16 @@ workerLoop svc token = mask_ $ do
       rethrowIO ewc
   where
     -- THE DISPATCH IS MASKED, with no unmasked region around it. Under 'mask', 'atomically' is interruptible exactly
-    -- while it is blocked in a retry (the wait for work or for the stop) and at no other point, so the wait can still
-    -- be cancelled, and a transaction that committed (the job is running, 'stRunning' counted) is always followed by
+    -- while it is blocked in a retry (the wait for work or for the stop, a transaction of its own after a pass that
+    -- found nothing) and at no other point, so the wait can still be cancelled, and a transaction that committed (the job is running, 'stRunning' counted) is always followed by
     -- 'runJob': an unmasked region around it would let a cancellation land between the commit and the run, leaving a
     -- job running for ever with no worker, a close waiting on it and the service's end hanging.
-    loop = do
-      next ← atomically ((Just <$> dispatchNext svc) `orElse` (awaitStopRequest token >> pure Nothing))
-      case next of
-        Nothing → pure ()
-        Just jid → runJob svc jid >> loop
+    loop =
+      atomically (dispatchNext svc) >>= \case
+        Dispatched jid → runJob svc jid >> loop
+        Idle seen unfunded → do
+          again ← atomically ((awaitDispatch svc seen unfunded >> pure True) `orElse` (awaitStopRequest token >> pure False))
+          when again loop
 
 -- | Run one dispatched job and record its outcome. A defect (an exception that is
 -- not an expected storage result) is recorded, completes the job as a host
