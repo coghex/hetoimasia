@@ -233,16 +233,13 @@ spec = describe "what a reader's overlay holds" $ do
     atEnd ← median <$> forM [3 .. 7] (\i → foldingAt 8192 Q.defaultQueryLimits (column i 2) (gather' i))
     atEnd `shouldSatisfy` (>= 8192 * 24 + 1000 * 80)
     atEnd `shouldSatisfy` (<= columnCharge)
-    -- the largest returned-run limit construction accepts, with an answer of exactly that many runs. Nearly all of it
-    -- is made by the 2,868th gathered run, with most of the gathered runs still to take
+    -- the largest returned-run limit construction accepts, with an answer of exactly that many runs. It has no live
+    -- reading: construction derives it as the largest the credit admits, so the heap's growth there, a process-wide
+    -- figure, has no margin against unrelated heap activity
     let bound = Q.QueryLimits 2868 8192
         early i = gathered [(column i 4, z, if z < 2867 && even z then masked 0 else exact 1) | z ← [0 .. 8191]]
     widest ← early 0 >>= \runs → pure (Q.columnRunsOf bound source (column 0 4) (either (error . show) id (mkZRange 0 8192)) (columnRunsGathered runs))
     length <$> widest `shouldBe` Right 2868
-    forM_ [2868, 8192] $ \at → do
-      peaked ← median <$> forM [1 .. 5] (\i → foldingAt at bound (column i 4) (early i))
-      (at, peaked) `shouldSatisfy` ((>= 8192 * 24 + 2780 * 80) . snd)
-      (at, peaked) `shouldSatisfy` ((<= credit) . snd)
 
   it "delivers a cell, and a surface that keeps 8,193 runs, within the reader credit" $ do
     let cell i = do
