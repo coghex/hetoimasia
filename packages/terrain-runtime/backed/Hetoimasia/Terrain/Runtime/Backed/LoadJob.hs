@@ -5,10 +5,12 @@
 module Hetoimasia.Terrain.Runtime.Backed.LoadJob
   ( runJob
   , realPieces
+  , checkPieces
   , columnsSegmentStats
   , regionLevelsInteger
   ) where
 
+import Data.Foldable (traverse_)
 import Data.Word (Word64)
 import Hetoimasia.Terrain.Cell
 import Hetoimasia.Terrain.Changes
@@ -27,6 +29,11 @@ regionLevelsInteger = 32
 realPieces ∷ RegionCoord → Coverage → Either String [(Column, ZRange)]
 realPieces region cover = concat <$> traverse (columnPieces region) (coverageIntervals cover)
 
+-- | Whether 'realPieces' would answer them, with the same refusal if not: each column's pieces are made, looked at and
+-- dropped before the next, so nothing of the coverage is held to answer.
+checkPieces ∷ RegionCoord → Coverage → Either String ()
+checkPieces region cover = traverse_ (columnPieces region) (coverageIntervals cover)
+
 -- | The pieces of one column of a coverage: the column, over each of its intervals.
 columnPieces ∷ RegionCoord → ((Int, Int), [(Int, Int)]) → Either String [(Column, ZRange)]
 columnPieces (RegionCoord rx ry rz) ((lx, ly), intervals) = do
@@ -35,13 +42,13 @@ columnPieces (RegionCoord rx ry rz) ((lx, ly), intervals) = do
 
 -- | Segment count and payload bytes of the given columns.
 columnsSegmentStats ∷ Resident → [Column] → (Word64, Word64, Word64)
-columnsSegmentStats resident columns =
-  ( fromIntegral (sum [length segs | segs ← per])
-  , fromIntegral (sum [segmentPayloadBytes s | segs ← per, s ← segs])
-  , fromIntegral (sum [segmentMetadataBytes s | segs ← per, s ← segs])
-  )
+columnsSegmentStats resident = totals . foldl' column (Totals 0 0 0)
   where
-    per = [residentSegments resident c | c ← columns]
+    -- one pass of each column's segments, all its regions', so that no list of them is held
+    column before c = foldl' segment before (residentSegments resident c)
+    segment (Totals segments payload metadata) s =
+      Totals (segments + 1) (payload + fromIntegral (segmentPayloadBytes s)) (metadata + fromIntegral (segmentMetadataBytes s))
+    totals (Totals segments payload metadata) = (segments, payload, metadata)
 
 -- | Do a load job's work on real resident detail and measure what it stored.
 -- The cost attributes columns to the region (its own columns), never the shared
@@ -65,3 +72,6 @@ runJob source changes palette0 resident0 region cover = go (Stored 0 0) (Stored 
 
 -- | Segments and payload bytes, summed over a job's columns.
 data Stored = Stored !Word64 !Word64
+
+-- | Segments, payload bytes and metadata bytes, summed as segments are read.
+data Totals = Totals !Word64 !Word64 !Word64

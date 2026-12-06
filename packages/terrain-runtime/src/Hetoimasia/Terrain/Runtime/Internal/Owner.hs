@@ -760,9 +760,9 @@ dispatchJob svc = do
        Right report
          | R.Dispatched jid (aid, region) cover <- R.reportDecision report → do
              startJobWork svc jid cover
-             case realPieces region cover of
+             case checkPieces region cover of
                Left why → pure (Just (jid, aid, region, Left why))
-               Right _ → do
+               Right () → do
                  modifySt svc (\st → st {stateLoadJobs = Map.insert jid (aid, region, cover) (stateLoadJobs st)})
                  pure (Just (jid, aid, region, Right cover))
        _ → modifySt svc (\st → st {stateDispatchIdle = True}) >> pure Nothing
@@ -786,9 +786,9 @@ regatherJob ∷ Service → R.JobId → IO ()
 regatherJob svc jid = do
   st <- atomically (readSt svc)
   forM_ (Map.lookup jid (stateLoadJobs st)) $ \(aid, region, cover) → do
-    started <- case realPieces region cover of
+    started <- case checkPieces region cover of
       Left why → pure (Left why)
-      Right _ → do
+      Right () → do
         ok <- atomically (startGatherFor svc (GatherJob jid) aid (ReadLoad region cover))
         pure (if ok then Right () else Left "the arena of a dispatched load closed, or no pin was available")
     forM_ (either Just (const Nothing) started) $ \why → do

@@ -9,7 +9,7 @@ module Hetoimasia.Terrain.Runtime.Internal.Content
     tileDemand
   , columnDemands
   , columnRegionCount
-  , realPieces
+  , checkPieces
 
     -- * Jobs
   , runJob
@@ -46,7 +46,7 @@ import Hetoimasia.Terrain.Resident
 import Hetoimasia.Terrain.Segment (segmentMetadataBytes, segmentPayloadBytes)
 import Hetoimasia.Terrain.Shape (CornerMask, cornerMaskValue)
 import Hetoimasia.Terrain.Source (Source)
-import Hetoimasia.Terrain.Runtime.Backed.LoadJob (columnsSegmentStats, realPieces, regionLevelsInteger, runJob)
+import Hetoimasia.Terrain.Runtime.Backed.LoadJob (checkPieces, columnsSegmentStats, regionLevelsInteger, runJob)
 
 -- | The demand of one cell: its region and the one-cell coverage inside it.
 tileDemand ∷ TileCoord → RegionDemand

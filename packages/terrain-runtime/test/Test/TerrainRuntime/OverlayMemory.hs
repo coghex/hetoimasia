@@ -45,7 +45,7 @@ import qualified Hetoimasia.Terrain.Runtime.Store.Internal.Admission as A
 import Hetoimasia.Terrain.Residency (ArenaId (..), Cost (..), Revision (..), coverageBox, coverageUnion)
 import Hetoimasia.Terrain.Runtime.Backed.Backend (Closing (..))
 import Hetoimasia.Terrain.Runtime.Backed.Gather
-import Hetoimasia.Terrain.Runtime.Backed.LoadJob (columnsSegmentStats, realPieces, runJob)
+import Hetoimasia.Terrain.Runtime.Backed.LoadJob (checkPieces, columnsSegmentStats, realPieces, runJob)
 import Hetoimasia.Terrain.Runtime.Backed.RegionCopy
 import Hetoimasia.Terrain.Runtime.Backed.Surface (changesOfGathered, columnRunsGathered, surfaceHighest)
 import Hetoimasia.Terrain.Runtime.Backed.Txn (Io (..))
@@ -444,6 +444,13 @@ spec = describe "what a reader's overlay holds" $ do
         (_, payload', _) = columnsSegmentStats resident1 touched
     -- the segments are what the region gained over all its columns, two, not the three its gaining columns gained
     runJob source changes palette0 resident0 region cover `shouldBe` Right (palette1, resident1, Cost 3 2 (payload' - payload))
+
+  it "refuses for a load the coverages whose pieces cannot be made, as making them all refuses" $ do
+    let cover = either (error . show) id (coverageBox 0 2 0 2 0 1)
+        -- a region whose columns are columns, and one whose are past the last coordinate
+        regions = [RegionCoord 0 0 0, RegionCoord maxBound 0 0]
+    [checkPieces region cover | region ← regions] `shouldBe` [() <$ realPieces region cover | region ← regions]
+    [either (const False) (const True) (checkPieces region cover) | region ← regions] `shouldBe` [True, False]
 
   it "answers every cell of a full region of exact, masked and air cells from its packed runs, within the cost of its runs and columns" $ do
     let region = RegionCoord 0 0 0

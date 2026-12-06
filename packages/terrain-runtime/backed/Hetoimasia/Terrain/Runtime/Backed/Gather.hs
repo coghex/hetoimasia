@@ -320,7 +320,7 @@ startGatherChanges store columns =
 -- | 'startGatherChanges' of what a load job reads of its region: every column its coverage touches, each over the
 -- region's loadable extent (@levels@ of the region's levels from its floor), not only its cells: what it makes resident
 -- merges with the column's resident segments in the region, which are rebuilt with it, and those lie only where
--- something was loaded. The coverage's columns must be columns, as 'Hetoimasia.Terrain.Runtime.Backed.LoadJob.realPieces'
+-- something was loaded. The coverage's columns must be columns, as 'Hetoimasia.Terrain.Runtime.Backed.LoadJob.checkPieces'
 -- checks. The gather keeps neither the coverage nor a list of its columns.
 startGatherLoad ∷ Int64 → RegionCoord → Coverage → Store → Either GatherRefusal (Store, Gather)
 startGatherLoad levels (RegionCoord rx ry rz) cover store =
