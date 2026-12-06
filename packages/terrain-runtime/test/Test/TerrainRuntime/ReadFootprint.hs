@@ -6,7 +6,7 @@
 module Test.TerrainRuntime.ReadFootprint (spec) where
 
 import Control.Concurrent.STM
-import Control.Exception (evaluate)
+import Control.Exception (evaluate, finally)
 import Data.IORef (atomicModifyIORef', newIORef, readIORef)
 import Hetoimasia.Terrain.Coordinate (RegionCoord)
 import Hetoimasia.Terrain.Residency (limitHoldRegions)
@@ -70,13 +70,11 @@ spec = describe "A settled read's record, untaken" $
         inspectInvariants svc >>= (`shouldBe` [])
         -- a read of a region with no resident detail was served by loading it
         readIORef loads >>= (`shouldSatisfy` if demanded == 0 then (== 0) else (>= demanded))
-        taken ← atomically (takeSTM svc request)
-        taken `shouldBe` Taken
+        let takes = atomically (takeSTM svc request) >>= (`shouldBe` Taken)
         case settlement of
           Succeeded (ARegions borrow) → do
-            -- taken, the borrow is its holder's to release
-            atomically (borrowHeldSTM svc request) >>= (`shouldBe` False)
-            releaseRegionBorrow svc borrow
+            -- taken, the borrow is its holder's to release: released on every exit, or the service could never close
+            (takes >> atomically (borrowHeldSTM svc request) >>= (`shouldBe` False)) `finally` releaseRegionBorrow svc borrow
             -- and one retired untaken is released with its request
             atStart ← bankHeld svc
             (discarding, discarded) ← arrivalEndpoint
@@ -86,7 +84,7 @@ spec = describe "A settled read's record, untaken" $
             retire svc untaken
             atomically (borrowHeldSTM svc untaken) >>= (`shouldBe` False)
             bankHeld svc >>= (`shouldBe` atStart)
-          _ → pure ()
+          _ → takes
         settleChecks svc
         pure (name, retBytes walked, charged)
 
