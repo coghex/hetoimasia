@@ -11,7 +11,6 @@ module Hetoimasia.Terrain.Runtime.Backed.LoadJob
   , regionLevelsInteger
   ) where
 
-import qualified Data.Set as Set
 import Data.Word (Word64)
 import Hetoimasia.Terrain.Cell
 import Hetoimasia.Terrain.Changes
@@ -28,13 +27,13 @@ regionLevelsInteger = 32
 
 -- | The real columns and level ranges a region-local coverage names.
 realPieces ∷ RegionCoord → Coverage → Either String [(Column, ZRange)]
-realPieces (RegionCoord rx ry rz) cover =
-  sequence
-    [ (,) <$> either (Left . show) Right (mkColumn (toInteger rx * 16 + toInteger lx) (toInteger ry * 16 + toInteger ly))
-        <*> either (Left . show) Right (mkZRange (toInteger rz * 32 + toInteger lo) (toInteger rz * 32 + toInteger hi))
-    | ((lx, ly), intervals) ← coverageIntervals cover
-    , (lo, hi) ← intervals
-    ]
+realPieces region cover = concat <$> traverse (columnPieces region) (coverageIntervals cover)
+
+-- | The pieces of one column of a coverage: the column, over each of its intervals.
+columnPieces ∷ RegionCoord → ((Int, Int), [(Int, Int)]) → Either String [(Column, ZRange)]
+columnPieces (RegionCoord rx ry rz) ((lx, ly), intervals) = do
+  column ← either (Left . show) Right (mkColumn (toInteger rx * 16 + toInteger lx) (toInteger ry * 16 + toInteger ly))
+  traverse (\(lo, hi) → (,) column <$> either (Left . show) Right (mkZRange (toInteger rz * 32 + toInteger lo) (toInteger rz * 32 + toInteger hi))) intervals
 
 -- | Segment count and payload bytes of the given columns.
 columnsSegmentStats ∷ Resident → [Column] → (Word64, Word64, Word64)
@@ -49,17 +48,27 @@ columnsSegmentStats resident columns =
 -- | Do a load job's work on real resident detail and measure what it stored.
 -- The cost attributes columns to the region (its own columns), never the shared
 -- index's growth, as the residency model charges.
+--
+-- WHAT IT HOLDS IS WHAT IS CHARGED: one column's pieces at a time, made as the column is reached and held by nothing
+-- after it is resident, and four running sums for the cost. No list of the region's pieces or columns is made.
 runJob ∷ Source → Changes → Palette → Resident → RegionCoord → Coverage → Either String (Palette, Resident, Cost)
 runJob = runJobWatching id
 
--- | 'runJob', its pieces passed through @watch@ on their way to being made resident, for a suite to read the heap as one
--- of them is taken. The production owner runs 'runJob'.
-runJobWatching ∷ ([(Column, ZRange)] → [(Column, ZRange)]) → Source → Changes → Palette → Resident → RegionCoord → Coverage → Either String (Palette, Resident, Cost)
-runJobWatching watch source changes palette0 resident0 region cover = do
-  pieces ← realPieces region cover
-  let columns = Set.toList (Set.fromList [c | (c, _) ← pieces])
-      (segmentsBefore, payloadBefore, _) = columnsSegmentStats resident0 columns
-  (palette, resident) ← either (Left . show) Right (materializeColumns (fromInteger regionLevelsInteger) source changes palette0 resident0 (watch pieces))
-  let (segmentsAfter, payloadAfter, _) = columnsSegmentStats resident columns
-      grew a b = if a > b then a - b else 0
-  Right (palette, resident, Cost (coverageColumns cover) (grew segmentsAfter segmentsBefore) (grew payloadAfter payloadBefore))
+-- | 'runJob', the coverage's columns passed through @watch@ on their way to being made resident, for a suite to read the
+-- heap as one of them is taken. The production owner runs 'runJob'.
+runJobWatching ∷ ([((Int, Int), [(Int, Int)])] → [((Int, Int), [(Int, Int)])]) → Source → Changes → Palette → Resident → RegionCoord → Coverage → Either String (Palette, Resident, Cost)
+runJobWatching watch source changes palette0 resident0 region cover = go (Stored 0 0) (Stored 0 0) palette0 resident0 (watch (coverageIntervals cover))
+  where
+    go !(Stored segmentsBefore payloadBefore) !(Stored segmentsAfter payloadAfter) !palette !resident = \case
+      [] → Right (palette, resident, Cost (coverageColumns cover) (grew segmentsAfter segmentsBefore) (grew payloadAfter payloadBefore))
+      next : rest → do
+        pieces ← columnPieces region next
+        let columns = take 1 (map fst pieces)
+            (segments, payload, _) = columnsSegmentStats resident columns
+        (palette', resident') ← either (Left . show) Right (materializeColumns (fromInteger regionLevelsInteger) source changes palette resident pieces)
+        let (segments', payload', _) = columnsSegmentStats resident' columns
+        go (Stored (segmentsBefore + segments) (payloadBefore + payload)) (Stored (segmentsAfter + segments') (payloadAfter + payload')) palette' resident' rest
+    grew a b = if a > b then a - b else 0
+
+-- | Segments and payload bytes, summed over a job's columns.
+data Stored = Stored !Word64 !Word64

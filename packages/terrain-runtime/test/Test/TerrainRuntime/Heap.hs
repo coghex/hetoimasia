@@ -5,6 +5,7 @@
 module Test.TerrainRuntime.Heap
   ( Retained (..)
   , retainedBy
+  , retainedInTurn
   ) where
 
 import Control.Monad (foldM)
@@ -15,6 +16,7 @@ import qualified Data.Map.Strict as Map
 import GHC.Exts (Any)
 import GHC.Exts.Heap (Box (..), GenClosure (..), allClosures, asBox, getBoxedClosureData)
 import GHC.Exts.Heap.Closures (closureSize)
+import System.Mem (performMajorGC)
 import System.Mem.StableName (StableName, eqStableName, hashStableName, makeStableName)
 
 -- | What a value retains.
@@ -33,6 +35,29 @@ data Retained = Retained
 -- constructors named in @skip@ are neither counted nor entered (something the caller shares with the
 -- value and does not measure, such as a discovery environment); the constructors named in @count@ are
 -- counted.
+-- | The bytes each of some values adds to what the values before it already reach: one major collection, then one walk
+-- over them all, so a closure two of them reach is counted once, under the first. Closures of the constructors named in
+-- @skip@ are neither counted nor entered.
+retainedInTurn ∷ [String] → [Box] → IO [Int]
+retainedInTurn skip roots = performMajorGC >> walk IntMap.empty roots
+  where
+    walk _ [] = pure []
+    walk seen (root : later) = do
+      (seen', total) ← go (seen, 0) root
+      (total :) <$> walk seen' later
+    go ∷ (IntMap [StableName Any], Int) → Box → IO (IntMap [StableName Any], Int)
+    go (seen, !total) box@(Box x) = do
+      sn ← makeStableName x
+      let key = hashStableName sn
+      if any (eqStableName sn) (IntMap.findWithDefault [] key seen)
+        then pure (seen, total)
+        else do
+          closure ← getBoxedClosureData box
+          let seen' = IntMap.insertWith (<>) key [sn] seen
+          case closure of
+            ConstrClosure {name = con} | con `elem` skip → pure (seen', total)
+            _ → foldM go (seen', total + 8 * closureSize box) (allClosures closure)
+
 retainedBy ∷ [String] → [String] → a → IO Retained
 retainedBy skip count value = do
   (_, r) ← go (IntMap.empty, Retained 0 0 0 Map.empty) (asBox value)

@@ -44,6 +44,7 @@ module Hetoimasia.Terrain.Runtime.Backed.Gather
   , startGatherCapped
   , startGatherFloored
   , startGatherChanges
+  , startGatherLoad
   , observingWrites
   , WriteHeld (..)
   , gatherOnPin
@@ -73,7 +74,7 @@ import Data.Int (Int64)
 import Data.Maybe (fromMaybe, isNothing)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
-import Data.Bits (shiftL, shiftR, (.&.), (.|.))
+import Data.Bits (countTrailingZeros, popCount, shiftL, shiftR, (.&.), (.|.))
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Builder as BB
 import qualified Data.ByteString.Lazy as BL
@@ -81,7 +82,9 @@ import Data.ByteString.Short (ShortByteString)
 import qualified Data.ByteString.Short as SBS
 import Data.Word (Word64)
 import qualified Data.Text as Text
-import Hetoimasia.Terrain.Cell (Cell (..), Column, mkZRange)
+import Hetoimasia.Terrain.Cell (Cell (..), Column, mkColumn, mkZRange)
+import Hetoimasia.Terrain.Coordinate (RegionCoord (..), regionLevels)
+import Hetoimasia.Terrain.Residency (Coverage, coverageIntervals)
 import Hetoimasia.Terrain.Changes
   ( Changes
   , ChangesBuilder
@@ -153,7 +156,7 @@ loadPinLimit = fromIntegral ((readerPinnedCacheBytes - gatheredStepBytes) `div` 
 data Gather = Gather
   { gToken ∷ !ReaderToken
   , gWindow ∷ !Window
-  , gColumns ∷ ![(Column, Int64, Int64)]
+  , gColumns ∷ !Demand
   -- ^ Columns still to read (the one in progress first), each with the levels its request needs,
   -- @[lo, hi)@: only the runs that meet them are read on to and kept.
   , gStart ∷ !(Maybe RangeStart)
@@ -179,7 +182,7 @@ data Gather = Gather
   , gKept ∷ !Int
   -- ^ How many runs 'gRuns' holds.
   , gAsked ∷ ![(Column, Int64, Int64)]
-  -- ^ The columns and levels the gather was asked to read (for the evidence of its cap).
+  -- ^ The columns and levels the gather was asked to read (for the evidence of its cap); none for a load, which has no cap.
   , gFetch ∷ !(Maybe (PageNo, Ticket))
   , gVersion ∷ !Word64
   -- ^ The committed version the pin holds.
@@ -199,6 +202,34 @@ data Gather = Gather
 -- | What a load's gather holds beside its overlay as a step is about to write: the window of pages it reads through,
 -- and what the step has in flight, its decoded runs among it, opaque for a suite to walk on the heap.
 data WriteHeld = ∀ step. WriteHeld !Window step
+
+-- | The columns a gather has still to read, ascending by column, each with the levels its request needs.
+data Demand
+  = -- | Given one by one.
+    Listed ![(Column, Int64, Int64)]
+  | -- | A load's: columns of one region, all over the levels @[lo, hi)@. It is where the region's columns begin, those
+    -- levels, and a bit for each column still to read, bit @16 x + y@ of the region's, in four words. It holds no column:
+    -- each is made as it is read, so a load's demand takes the same few words however many columns it has.
+    Marked !Int64 !Int64 !Int64 !Int64 !Word64 !Word64 !Word64 !Word64
+
+-- | The column to read next and what remains after it.
+nextDemand ∷ Demand → Maybe ((Column, Int64, Int64), Demand)
+nextDemand = \case
+  Listed [] → Nothing
+  Listed (first : more) → Just (first, Listed more)
+  Marked x y lo hi a b c d
+    | a /= 0 → Just (marked 0 a, Marked x y lo hi (cleared a) b c d)
+    | b /= 0 → Just (marked 64 b, Marked x y lo hi a (cleared b) c d)
+    | c /= 0 → Just (marked 128 c, Marked x y lo hi a b (cleared c) d)
+    | d /= 0 → Just (marked 192 d, Marked x y lo hi a b c (cleared d))
+    | otherwise → Nothing
+    where
+      cleared word = word .&. (word - 1)
+      marked base word =
+        let (lx, ly) = (base + countTrailingZeros word) `divMod` 16
+            -- a load's columns were checked as columns when it was dispatched ('startGatherLoad')
+            column = either (error . show) id (mkColumn (toInteger x + toInteger lx) (toInteger y + toInteger ly))
+         in (column, lo, hi)
 
 -- | A gather that runs the action each time a load's step is about to write its decoded runs into the overlay, both
 -- then live, for a suite to read the heap there. It changes nothing the gather does.
@@ -284,19 +315,52 @@ startGatherFloored ∷ Int → Int → Store → [(Column, Int64, Int64)] → Ei
 startGatherFloored = startGatherWhere True
 
 -- | A gather for a load: it keeps no runs, only the packed overlay they make, written as each batch is read, so it holds what the load's scratch is reserved
--- for (24 bytes a run and 48 a column its ranges can hold, allocated at the first step) and nothing else. Each column is given once. It pins the reader's
--- credit less the step in flight ('loadPinLimit') and has no cap.
+-- for (24 bytes a run and 48 a column its ranges can hold, allocated at the first step) and its demand. It pins the reader's
+-- credit less the step in flight ('loadPinLimit') and has no cap. Here the columns are given one by one, each once.
 startGatherChanges ∷ Store → [(Column, Int64, Int64)] → Either GatherRefusal (Store, Gather)
-startGatherChanges store columns = (\(s, g) → (s, g {gSink = Just sink, gLimit = chunkRuns})) <$> startGatherWhere False loadPinLimit maxBound store columns
+startGatherChanges store columns =
+  -- a column's ranges hold at most a run for each of their levels
+  loading (length columns) (sum [replacementRunsMeetingLevels (fromIntegral (hi - lo)) | (_, lo, hi) ← columns]) <$> startGatherOf False loadPinLimit maxBound store (Listed columns) []
+
+-- | 'startGatherChanges' of what a load job reads of its region: every column its coverage touches, each over the
+-- region's loadable extent (@levels@ of the region's levels from its floor), not only its cells: what it makes resident
+-- merges with the column's resident segments in the region, which are rebuilt with it, and those lie only where
+-- something was loaded. The coverage's columns must be columns, as 'Hetoimasia.Terrain.Runtime.Backed.LoadJob.realPieces'
+-- checks. The gather keeps neither the coverage nor a list of its columns.
+startGatherLoad ∷ Int64 → RegionCoord → Coverage → Store → Either GatherRefusal (Store, Gather)
+startGatherLoad levels (RegionCoord rx ry rz) cover store =
+  loading count (count * replacementRunsMeetingLevels (fromIntegral height)) <$> startGatherOf False loadPinLimit maxBound store demand []
   where
-    -- a column's ranges hold at most a run for each of their levels
-    sink = Unopened (length columns) (sum [replacementRunsMeetingLevels (fromIntegral (hi - lo)) | (_, lo, hi) ← columns])
+    count = popCount a + popCount b + popCount c + popCount d
+    height = min levels (fromIntegral regionLevels)
+    bottom = fromIntegral rz * fromIntegral regionLevels
+    demand = Marked (fromIntegral rx * 16) (fromIntegral ry * 16) bottom (bottom + height) a b c d
+    Bits4 a b c d = foldl' mark (Bits4 0 0 0 0) (map fst (coverageIntervals cover))
+    mark (Bits4 p q r t) (lx, ly) =
+      let (word, bit) = (16 * lx + ly) `divMod` 64
+          set = (.|. (1 `shiftL` bit))
+       in case word of
+            0 → Bits4 (set p) q r t
+            1 → Bits4 p (set q) r t
+            2 → Bits4 p q (set r) t
+            _ → Bits4 p q r (set t)
+
+-- | The four words of a demand's columns as they are marked.
+data Bits4 = Bits4 !Word64 !Word64 !Word64 !Word64
+
+-- | A pinned gather made to write the overlay of at most these columns and runs.
+loading ∷ Int → Int → (Store, Gather) → (Store, Gather)
+loading !columns !runs (store, g) = (store, g {gSink = Just (Unopened columns runs), gLimit = chunkRuns})
 
 startGatherWhere ∷ Bool → Int → Int → Store → [(Column, Int64, Int64)] → Either GatherRefusal (Store, Gather)
-startGatherWhere floored pin cap store columns = case acquireReader store of
+startGatherWhere floored pin cap store columns = startGatherOf floored pin cap store (Listed columns) columns
+
+-- | Pin the committed version for a gather of this demand, keeping @asked@ as what it was asked to read.
+startGatherOf ∷ Bool → Int → Int → Store → Demand → [(Column, Int64, Int64)] → Either GatherRefusal (Store, Gather)
+startGatherOf floored pin cap store demand asked = case acquireReader store of
   Left refusal → Left (NoPin refusal)
   Right (token, pinned) → case (readerWindow pinned token, readerVersion pinned token) of
-    (Right window, Right version) → Right (pinned, Gather token window columns Nothing pin maxRangeRecords 0 0 [] Nothing cap 0 columns Nothing version False Map.empty floored (\_ → pure ()))
+    (Right window, Right version) → Right (pinned, Gather token window demand Nothing pin maxRangeRecords 0 0 [] Nothing cap 0 asked Nothing version False Map.empty floored (\_ → pure ()))
     _ → Left PinRefused
 
 -- | A gather on a pin its caller already holds and keeps (a regional build's one committed version):
@@ -305,7 +369,7 @@ startGatherWhere floored pin cap store columns = case acquireReader store of
 -- takes the window back with 'gatherWindow' for its next read on the same pin. Its window may pin the
 -- pages it is given (the reader's whole credit, 'gatherPinLimit', in production): what it keeps is charged to its caller's reservation, as a load's is.
 gatherOnPin ∷ Int → ReaderToken → Word64 → Window → Map PageNo Condition → Int → [(Column, Int64, Int64)] → Gather
-gatherOnPin pin token version window refused cap columns = Gather token window columns Nothing pin maxRangeRecords 0 0 [] Nothing cap 0 columns Nothing version False refused False (\_ → pure ())
+gatherOnPin pin token version window refused cap columns = Gather token window (Listed columns) Nothing pin maxRangeRecords 0 0 [] Nothing cap 0 columns Nothing version False refused False (\_ → pure ())
 
 -- | The window the gather reads through, for the next read on the same pin.
 gatherWindow ∷ Gather → Window
@@ -376,8 +440,8 @@ stepGather io closing store g = case gFetch g of
               Just (Right window) → pure (g {gWindow = window, gFetch = Nothing}, GMore)
   Nothing
     | gDraining g → pure (g, GDrained)
-    | otherwise → case gColumns g of
-        [] → case gSink g of
+    | otherwise → case nextDemand (gColumns g) of
+        Nothing → case gSink g of
           Nothing → pure (g, GDone (PackedRuns palette (gRuns g)))
           Just sink →
             opened sink >>= \case
@@ -387,7 +451,7 @@ stepGather io closing store g = case gFetch g of
                 stToIO (finishChangesAtCapacity builder) >>= \case
                   Right changes → pure (g {gSink = Just (Open builder)}, GChanges changes (gKept g))
                   Left why → pure (g, GFailed (unpackable why))
-        (column, from, to) : rest →
+        Just ((column, from, to), rest) →
           -- A COLUMN IS READ ONLY OVER THE LEVELS ITS REQUEST NEEDS: from the run at or below the range's
           -- floor (a run that began below it may reach into it), up to the first run that starts at or past
           -- its top; only the runs that meet the range are kept

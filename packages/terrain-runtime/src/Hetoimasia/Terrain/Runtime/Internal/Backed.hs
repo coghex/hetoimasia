@@ -647,8 +647,9 @@ canStartGather cap st adm aid =
 data ReadWhat
   = -- | The columns' runs over their ranges, keeping at most this many.
     ReadRuns ![(Column, Int64, Int64)] !Int
-  | -- | a load's read of these columns over their ranges: it keeps the overlay of their runs as it reads, and no runs
-    ReadLoad ![(Column, Int64, Int64)]
+  | -- | a load's read of the columns its coverage of a region touches, over the loadable extent: it keeps the overlay of
+    -- their runs as it reads, and no runs
+    ReadLoad !RegionCoord !R.Coverage
   | -- | a surface's window, which also keeps the nearest run below it
     ReadSurface ![(Column, Int64, Int64)] !Int
   | ReadKnowledge !TileCoord
@@ -675,7 +676,7 @@ startGatherFor svc key aid what = do
   where
     begin arena = case what of
       ReadRuns columns cap → fmap RunsRead <$> startGatherCapped (keptPinLimit cap (length columns)) cap (arenaStore arena) columns
-      ReadLoad columns → fmap RunsRead <$> startGatherChanges (arenaStore arena) columns
+      ReadLoad region cover → fmap RunsRead <$> startGatherLoad (extentLevels (serviceConfig svc)) region cover (arenaStore arena)
       ReadSurface columns cap → fmap RunsRead <$> startGatherFloored (keptPinLimit cap (length columns)) cap (arenaStore arena) columns
       ReadKnowledge tile → fmap KnowledgeRead <$> startQuery (arenaStore arena) (\provider → D.queryCell (arenaEnv arena) provider tile)
       ReadPages pages conds basis → Right (arenaStore arena, ProbeRead (startProbe pages) conds basis)
