@@ -32,6 +32,8 @@ spec = describe "Whether regions hold a stored change" $ do
   boundary
   restored
   voidOnly
+  coherence
+  retainedBank
   residencyAndRevisions
   refusals
   failure
@@ -177,6 +179,58 @@ voidOnly = describe "a region whose stored runs only name a void" $ do
     runsChangeRegion here [(Column (axis 2) (axis 3), 40, 50, BodyAir), (Column (axis 20) (axis 3), 2, 5, BodyAir)] `shouldBe` False
     -- the copy keeps exactly the runs this rule counts
     forM_ [voidRun, airRun] $ \runs → fmap (not . SBS.null) (packTerrain (error "no palette is read for these bodies") here runs) `shouldBe` Just (runsChangeRegion here runs)
+
+-- | The answer is one committed state: a removal committed while the read is held at its first step is in none of its flags.
+coherence ∷ Spec
+coherence =
+  it "reports the revision it pinned and every flag of that one state, while an edit commits between its admission and its settlement" $ do
+    gate ← newDisarmedGate
+    withGatedService defaultConfig alwaysAdmitting (\case PointRegionStep {} → True; _ → False) gate $ \svc → do
+      (_, lease) ← openMain svc "main"
+      removed svc lease inside
+      drained svc lease
+      pinned ← revisionOf svc lease
+      armGate gate
+      asked ← okOf (editedIn svc lease [edited', above])
+      -- the read has pinned its version and is held before its first quantum
+      awaitReached gate
+      -- a removal in the second region commits meanwhile, and the read then goes on
+      later ← okOf (removeAt svc lease (tile 3 3 33) Nothing)
+      disarmGate gate
+      openGate gate
+      removal ← await svc later >>= expectSuccess
+      answer ← await svc asked >>= expectSuccess
+      removeRevision removal `shouldSatisfy` (> pinned)
+      (editedContent answer, says answer [edited', above]) `shouldBe` (pinned, [Just True, Just False])
+      -- a read made afterwards sees the later state, at its revision
+      fresh ← ask svc lease [edited', above]
+      (editedContent fresh, says fresh [edited', above]) `shouldBe` (removeRevision removal, [Just True, Just True])
+      settleChecks svc
+  where
+    revisionOf svc lease = maybe (fail "the arena is gone") (pure . viewRevision) =<< inspectArena svc lease
+
+-- | The read's own charge is its request and the reader's accounting alone: a bank with room for that and too little for a
+-- regional copy of the same request still answers it.
+retainedBank ∷ Spec
+retainedBank =
+  it "succeeds when the retained bank cannot hold a regional copy of the same request, and holds no copy or reservation" $ do
+    let record = 160
+        setup svc = do
+          (_, lease) ← openMain svc "main"
+          removed svc lease inside
+          drained svc lease
+          pure lease
+    base ← withService defaultConfig $ \svc → setup svc >> bankHeld svc
+    let room = fromInteger (sum (map snd base)) + record + regionSnapshotReservation 1 - 1
+    withService defaultConfig {configRetainedBytes = room} $ \svc → do
+      lease ← setup svc
+      bankHeld svc >>= (`shouldBe` base)
+      requestRegionSnapshot svc lease [edited'] >>= \refused → refusedWith refused `shouldBe` Just (RefusedBusy BusyRetained)
+      answer ← ask svc lease [edited']
+      says answer [edited'] `shouldBe` [Just True]
+      atomically (inspectRegionalSTM svc) >>= (`shouldBe` [])
+      bankHeld svc >>= (`shouldBe` base)
+      settleChecks svc
 
 residencyAndRevisions ∷ Spec
 residencyAndRevisions =
