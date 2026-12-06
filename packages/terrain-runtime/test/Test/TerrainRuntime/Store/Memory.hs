@@ -4,7 +4,8 @@
 -- size, it counted the wrong thing whenever the thing retained is a Haskell heap structure (the read facts: 152 charged for 576
 -- retained). Each constant is therefore measured against the LARGEST valid instance of what it stands for, forced and held, by the
 -- live heap a major collection leaves (the method of the suite's allocation evidence): the measured bytes per instance must not
--- exceed what is accounted for it.
+-- exceed what is accounted for it. The memo row is counted closure by closure instead ('walkedPer'): its charges leave a few
+-- bytes of an instance, which a reading of the whole process's live heap cannot tell apart from other things that came or went.
 --
 -- "Largest valid instance" is a claim about a TYPE, so it is checked, not assumed. A row measures EVERY variant of the type (each
 -- constructor, each optional field populated and not, each list at its cap, numbers at the largest magnitude the codec admits: all
@@ -50,6 +51,7 @@ import Hetoimasia.Terrain.Runtime.Store.Internal.WorkRecords (encodeWorkKey, Pri
 import System.IO.Unsafe (unsafePerformIO)
 import System.Mem (performMajorGC)
 import Test.Hspec
+import Test.TerrainRuntime.Heap (Retained (..), retainedBy)
 import Test.TerrainRuntime.Isolation (assertSequential)
 import Test.TerrainRuntime.Store.Depth (lazily)
 import Test.TerrainRuntime.Store.Harness
@@ -77,6 +79,24 @@ retainedPer n inputs sizeOf build force = do
   _ ← evaluate (length inputs)
   pure (fromIntegral (heapAfter - heapBefore) / fromIntegral n)
 {-# NOINLINE retainedPer #-}
+
+-- | The bytes one element of a structure retains, counted closure by closure ('retainedBy'): what is reachable from the structure of
+-- @n@ elements beyond what is reachable from the same structure of none (its fixed part), divided by @n@. Each closure is counted
+-- once, so a value two places share is one copy and a second copy shows; a page buffer a structure keeps is counted whole; nothing
+-- else in the process is counted. @force@ reads only what the structure is to be measured as evaluated.
+walkedPer ∷ Int → ([Int] → a) → (a → Int) → IO Double
+walkedPer n build force = do
+  filled ← walked (build [1 .. n])
+  fixed ← walked (build [])
+  pure (fromIntegral (filled - fixed) / fromIntegral n)
+  where
+    walked made = do
+      structure ← evaluate made
+      _ ← evaluate (force structure)
+      -- the collection removes the indirections the evaluation left, which are not part of what is retained
+      performMajorGC
+      retBytes <$> retainedBy [] [] structure
+{-# NOINLINE walkedPer #-}
 
 -- | How many entries a range read passed, and the live heap at its 900th and its 2,900th.
 data Passed = Passed !Int !Word64 !Word64
@@ -323,25 +343,25 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
     -- list would hold the units until something forced it)
     mMemo ← lazily "Memory.mMemo" $ sequence $
       [ do
-          v ← retainedPer 20000 (ints 20000) id (\is → pure (Set.fromList [memoOf len i | i ← is])) (\st → evaluate (Set.foldl' (\acc f → acc + factWeight f) (0 ∷ Int) st))
+          v ← walkedPer 20000 (\is → Set.fromList [memoOf len i | i ← is]) (Set.foldl' (\acc f → acc + factWeight f) (0 ∷ Int))
           pure (Variant ("memo of a chain, bounds of " <> show len <> " bytes") v (Just (factBytesOf (memoOf len 1))))
       | len ← [8, retireKeyBytes, maxKeyBytes]
       ]
         -- a memo the window carries and an edit uses again is held ONCE by both: the edit keeps the window's value, not the copy the lookup
         -- built to ask for it (measured with the window and the edit alive together, the asking copies dropped)
         <> [ do
-               v ← retainedPer 400 (ints 400) id (\is → pure (sharedMemos is)) (\(w, e) → evaluate (windowFactCount w + length (editFacts e)))
+               v ← walkedPer 400 sharedMemos (\(w, e) → windowFactCount w + length (editFacts e))
                -- against what the PRODUCTION ledger charges for the same structures: the window's set entry and the edit's list cell of each
                pure (Variant "memos a window carries and an edit has used, held together (one copy of each)" v (Just (editHeldMemoBytes (snd (sharedMemos [1])))))
            ]
         -- the bounds are slices of a 4 KiB page buffer when the memo is made: the memo copies them (and forces the copies), so it keeps nothing
         -- of the buffer, measured with the buffers dropped and the bounds NOT read before the measurement
         <> [ do
-               v ← retainedPer 400 (ints 400) id (\is → pure (Set.fromList [edgeFact TreeRetire True (PageNo (fromInteger (big i))) (fromIntegral i) (Just (BS.take retireKeyBytes (BS.drop 100 (page4k i)))) (Just (BS.take retireKeyBytes (BS.drop 2000 (page4k i)))) (Just 1) | i ← is])) (\st → evaluate (Set.foldl' (\acc f → acc + pageOf f) (0 ∷ Int) st))
+               v ← walkedPer 400 (Set.fromList . map slicedMemo) (Set.foldl' (\acc f → acc + pageOf f) (0 ∷ Int))
                pure (Variant "memo made from slices of page buffers, the buffers dropped (bounds not read)" v (Just (factBytesOf (memoOf retireKeyBytes 1))))
            ]
         <> [ do
-               v ← retainedPer 400 (ints 400) id (\is → pure (foldl' (\e i → recordProof (FactUnreachable (PageNo (fromInteger (big i)))) (PageNo (fromInteger (big i))) (foldl' (\e' r → recordFact (FactOutOf (PageNo (fromInteger (big i))) ByPath (PageNo (fromInteger (big (i + r))))) e') e [1 .. 16])) (newEdit 0 (emptyWindow memIdent 1)) is)) (\e → evaluate (editFreshBytes e))
+               v ← walkedPer 400 (foldl' (\e i → recordProof (FactUnreachable (PageNo (fromInteger (big i)))) (PageNo (fromInteger (big i))) (foldl' (\e' r → recordFact (FactOutOf (PageNo (fromInteger (big i))) ByPath (PageNo (fromInteger (big (i + r))))) e') e [1 .. 16])) (newEdit 0 (emptyWindow memIdent 1))) editFreshBytes
                pure (Variant "the proofs of completed pages: one fact each, their 16 root units dropped (read before the facts are forced)" v (Just (factBytes + 24)))
            ]
     -- LISTS AND SETS OF PAGE NUMBERS: the replaced pages of an edit are a set, the supply and the loose pages are lists
@@ -486,7 +506,7 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
     printLine "MEMORY ledger terms (no store heap structure): ramPagePins (16 per window page), ramContinuation (1,024 + 8 per window page), the 4,096-byte scratch, descriptorRecordBytes (queued I/O descriptors of the admission)"
   forM_ rows $ \r → do
     it ("every variant retains no more than it is charged: " <> rowName r) $
-      forM_ (rowVariants r) $ \v → (varName v, varMeasured v <= fromIntegral (fromMaybe (rowAccounted r) (varBudget v))) `shouldBe` (varName v, True)
+      forM_ (rowVariants r) $ \v → (varName v, varMeasured v, varMeasured v <= fromIntegral (fromMaybe (rowAccounted r) (varBudget v))) `shouldBe` (varName v, varMeasured v, True)
     case rowExpect r of
       Nothing → pure ()
       Just nm → it ("the variant named the largest is the largest measured: " <> rowName r) $ do
@@ -608,6 +628,13 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
       let w = windowCheckpoint (Facts (Fingerprint memIdent 1 [] []) [memoOf retireKeyBytes i | i ← is] noReadFacts) (emptyWindow memIdent 1)
        in (w, foldl' (\e i → useMemo (memoOf retireKeyBytes i) e) (newEdit 0 w) is)
     page4k i = BS.pack [fromIntegral (i + j) | j ← [1 .. pageSize]]
+    -- a memo made as a lookup makes it: from two slices of a page that is already loaded (the page is allocated and both slices
+    -- evaluated before the memo is made, so a memo that kept either slice would keep the page)
+    slicedMemo i =
+      let !page = page4k i
+          !lo = BS.take retireKeyBytes (BS.drop 100 page)
+          !hi = BS.take retireKeyBytes (BS.drop 2000 page)
+       in edgeFact TreeRetire True (PageNo (fromInteger (big i))) (fromIntegral i) (Just lo) (Just hi) (Just 1)
     pageOf f = case f of
       FactEdge _ _ (PageNo p) _ _ _ _ → fromIntegral p
       _ → 0
