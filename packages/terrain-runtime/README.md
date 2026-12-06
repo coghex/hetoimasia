@@ -150,6 +150,7 @@ values.
 | View demand registrations | The port | The owner (`Service` quantum) | Any | Eight views; latest-value descriptions | Cleared by `closeView`, `endClient`, arena or service closure |
 | Snapshot holds and the borrower count | The port acquires and releases | The owner (for closure) | Any | `specHoldRegions` per hold | Released on every exit of `withSnapshot`; closure waits for the count to reach zero |
 | Regional snapshot borrows (`stateRegional`): a copied hold, a retained-bank charge and a borrower each | The port admits, takes and releases; the owner settles (the charge becomes the footprint) and releases a borrow orphaned by its build | Inspection; the owner (closure) | Any | `specHoldRegions` regions each; the retained bank | Released exactly once, by whoever owns it then (see [Regional snapshots](#regional-snapshots)); closure waits for the borrower count |
+| Edited-region reads (`CEdited`): a command slot and the request's record, and a reader pin for the read's life | The port admits and settles; the owner reads | Inspection | Any | `specHoldRegions` regions each; no bank beyond the request's record | Settled with the version it read; the pin and its credit are released on every exit (see [Edited regions](#edited-regions)) |
 | Regional deliveries (`stateDelivering`): the requests whose copies the owner is turning into a snapshot | The owner (from the transaction that ends the build to the end of the delivery) | Whatever ends the request (it leaves the borrow to the owner) | Owner | One per regional build | Emptied when the owner ends; an orphaned borrow is released at the delivery's end |
 | Victim queue | The port appends (from admission decisions); the owner drains | The owner | Port, owner | Bounded by the banks | Drained by the owner, which discards the detail and then reports the release |
 | Defect record | Any thread that detects one | Inspection | Any | The latest 16 | Kept for the life of the service |
@@ -471,6 +472,31 @@ request over, because the request's own record can be gone while its charge is n
 A release is idempotent: the borrow is found and released once, in one place (`releaseRegionalSTM`),
 whichever path finds it first.
 
+### Edited regions
+
+`editedIn svc lease regions` (`editedWith` on the settlement seam) asks, for each of at most `specHoldRegions` whole regions
+(16 × 16 × 32), whether any cell of it has a stored change, and answers an `EditedAnswer`: the arena incarnation, the content revision of
+the one committed version it was read from (`editedContent`) and one yes or no for each region named (`editedRegions`, `regionEdited`).
+
+* **What counts.** A stored run that changes a cell of the region: a removed, narrowed, placed or replaced cell that differs from its
+  source cell. A run that only names a void and discovery state change no cell and do not count, the rule a regional snapshot copies by
+  (`runsChangeRegion`). A level restored to its source cell has no run, so a region answers no again once every changed cell is back.
+* **Residency is not asked.** The answer is read from the edit file alone, so it is the same for a region that is resident, was evicted or
+  was never loaded. The read demands nothing of the model: it loads no region, discovers nothing, and changes no residency, recency or
+  revision.
+* **Admission** is the regional snapshot's, for its set: `RefusedInvalid` for an empty set, a duplicate region, a region of unsupported
+  coordinates, more than `specHoldRegions` regions or any set under an extent smaller than a region, and the usual authority and closure
+  refusals. It takes a command slot and the request's record, and no hold, reservation or retained-bank charge for copied content; it adds
+  no limit of its own.
+* **The read** is a pinned read on one reader pin, like a regional build's own columns but narrower: for each region in turn it reads the
+  runs of the region's 256 columns over its 32 levels, keeps whether any counts, and drops the runs (`startEditedBuild`). Its work follows
+  the regions named, never the changes the arena holds elsewhere. A quantum ends at a wait and at the end of a region; a page that has not
+  arrived keeps the request pending, and temporary pressure keeps the read to start again once it has changed.
+* **Failure.** A page that fails or reads back invalid fails the request with the storage failure and pauses the arena for its cause, as for
+  any read; it is never answered no.
+* **Settlement.** The answer is labelled with the version it read and is never recomputed: a version committed during the read is wholly
+  excluded, and staleness is the consumer's to judge. The request is removed with its result like any read's.
+
 ## Closure and shutdown
 
 Closure order: close admission first, withdraw demand, settle or cancel pending
@@ -608,7 +634,8 @@ the stores only after the borrowers finish.
 | A replacement that adds solid where it could sever a way through | Not a failure: it [seals](#conditional-replacement). `MaySeal` is no longer produced |
 | A removal, narrowing or replacement whose published change would not fit what is left of a discovery limit (pending obligations, retained bytes) | `AtCapacity` (settled) naming the resource: nothing changed, its credits and receipt reservation released, no pause. The service never retries it; the caller may submit the edit again. It counts as an explicit grant of the writer, so queued edits do not keep discovery from its turn. Internal work that does not fit stays pending until the committed version moves |
 | Column range over 8,192 levels (refused in constant time, before any region is enumerated), a name that is empty or over 256 characters, a borrow naming more regions than a hold may, coordinates outside the extent | `RefusedInvalid` before admission |
-| A regional snapshot naming no region, a region twice, a region of unsupported coordinates or more regions than a hold may | `RefusedInvalid` before admission |
+| A regional snapshot or an edited-regions read naming no region, a region twice, a region of unsupported coordinates or more regions than a hold may | `RefusedInvalid` before admission |
+| A page an edited-regions read needs fails or reads back invalid | The request fails with the storage failure and the arena pauses for the cause; never a region answered no |
 | A page a regional snapshot's build needs fails or reads back invalid | The parts that needed it `PartUnavailable` (never air, fog or the source), the arena paused for the cause as for any read, the snapshot settled; other regions unaffected |
 | Forged, foreign, released or wrong-service authority | `RefusedAuthority` before admission |
 | Bank, slot, arena, lease or view cap | `RefusedBusy`, nothing created |
