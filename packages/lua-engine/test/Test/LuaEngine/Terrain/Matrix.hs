@@ -27,6 +27,7 @@ import Test.Hspec
 import Test.LuaEngine.Facade.Support
 import Test.LuaEngine.Request.Profiles (counts)
 import Test.LuaEngine.Terrain.Support
+import Test.Support.FrozenRecipe (frozenRecipe)
 
 -- | An arena whose column (0, 0) alternates solid and air from level 0 for a thousand levels: a column answer over two thousand levels
 -- has more than the 1,024 runs the service returns.
@@ -853,7 +854,7 @@ spec = describe "Terrain matrices" $ do
           printed `shouldSatisfy` any (\line → "second release\t" `Text.isPrefixOf` line && any (`Text.isSuffixOf` line) ["retiring", "already_released"])
           printed `shouldContain` ["late release\talready_released"]
 
-  it "refuses, as an ordinary error before anything is admitted, a definition both layers could reject, and settles a definition only the validator rejects" $
+  frozenRecipe $ it "refuses, as an ordinary error before anything is admitted, a definition both layers could reject, and settles a definition only the validator rejects" $
     withRig $ \rig →
       withWorld fixedM1Profile (Layout [("lua/main.lua", scriptSource precedence)]) $ \world _ runtime →
         withFvm world runtime (presentationOver rig) $ \fvm → do
@@ -864,7 +865,7 @@ spec = describe "Terrain matrices" $ do
           -- the refused call reached no request: only the validator-only open did, and it left no arena
           limitHeld (rgService rig) "arenas" `shouldReturn` 1
 
-  it "accepts a definition of exactly the validator's 256 KiB and settles one byte-accounted past it as a definition failure" $ do
+  frozenRecipe $ it "accepts a definition of exactly the validator's 256 KiB and settles one byte-accounted past it as a definition failure" $ do
     mostWithin256KiB `shouldSatisfy` (< 4095)
     withRig $ \rig →
       withWorld fixedM1Profile (Layout [("lua/main.lua", scriptSource bounded256)]) $ \world _ runtime →
@@ -874,7 +875,7 @@ spec = describe "Terrain matrices" $ do
           printed ← outLines world
           printed `shouldContain` ["at the bound\tsuccess\tok", "past the bound\tfailure\tdefinition"]
 
-  it "accepts a definition of exactly the validator's 4,095 materials and settles one more as a definition failure, a cap no configuration reaches" $
+  frozenRecipe $ it "accepts a definition of exactly the validator's 4,095 materials and settles one more as a definition failure, a cap no configuration reaches" $
     withRig $ \rig →
       withWorld fixedM1Profile (Layout [("lua/main.lua", scriptSource bounded4095)]) $ \world _ runtime →
         withFvm world runtime (presentationOver rig) $ \fvm → do
@@ -889,7 +890,7 @@ spec = describe "Terrain matrices" $ do
     -- more than its pin credit)
     refusesComposition defaultConfig {configQueryLimits = defaultQueryLimits {limitRangeLevels = 9000}} "limitRangeLevels"
 
-  it "enforces a service's smaller definition limit through Lua: a definition within 256 KiB but over the service's limit is a definition failure" $
+  frozenRecipe $ it "enforces a service's smaller definition limit through Lua: a definition within 256 KiB but over the service's limit is a definition failure" $
     withRigConfig defaultConfig {configSourceLimits = defaultSourceLimits {limitDefinitionBytes = 128 * 1024}} $ \rig →
       withWorld fixedM1Profile (Layout [("lua/main.lua", scriptSource bounded256)]) $ \world _ runtime →
         withFvm world runtime (presentationOver rig) $ \fvm → do

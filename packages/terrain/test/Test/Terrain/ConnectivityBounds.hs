@@ -27,6 +27,7 @@ import Hetoimasia.Terrain.Connectivity
 import Hetoimasia.Terrain.Source (CellSpec (..), LayerSpec (..), PatchSpec (..), SourceSpec (..), sourceDefinitionBytes)
 import System.Mem (performMajorGC)
 import Test.Hspec
+import Test.Support.FrozenRecipe (frozenRecipe)
 import Test.Terrain.ConnectivityFixtures
 import Test.Terrain.Model
 
@@ -111,7 +112,7 @@ worstStepAllocation source = go (startPreparation defaultConnectivityLimits (mus
         _ → pure (max worst used)
 
 spec ∷ Spec
-spec = describe "Source connectivity bounds" $ do
+spec = describe "Source connectivity bounds" $ frozenRecipe $ do
   describe "limit validation" $ do
     it "accepts the approved initial bounds" $ do
       let l = defaultConnectivityLimits

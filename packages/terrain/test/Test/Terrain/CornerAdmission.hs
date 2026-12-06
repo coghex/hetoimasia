@@ -21,6 +21,7 @@ import Hetoimasia.Terrain.Residency (ArenaId (..))
 import Hetoimasia.Terrain.Shape
 import Hetoimasia.Terrain.Source
 import Test.Hspec
+import Test.Support.FrozenRecipe (frozenRecipe)
 import Test.Terrain.ConnectivityFixtures (compiled, keyAt)
 import Test.Terrain.Model
 
@@ -83,7 +84,7 @@ taggedReads = describe "a stored cell's key" $ do
 
 sourceForms ∷ Spec
 sourceForms = describe "the explicit corner forms" $ do
-  it "refuse an out-of-range mask for a patch or a layer, whole, with no partial source" $ do
+  frozenRecipe $ it "refuse an out-of-range mask for a patch or a layer, whole, with no partial source" $ do
     mkSource defaultSourceLimits (columnSpec [SpecCorner "stone" 16]) `shouldBe` Left (InvalidCornerMask (PatchRecord 0) 16)
     mkSource defaultSourceLimits (columnSpec [SpecCorner "stone" (-1)]) `shouldBe` Left (InvalidCornerMask (PatchRecord 0) (-1))
     mkSource defaultSourceLimits (columnSpec [SpecAir, SpecCorner "stone" 3, SpecCorner "stone" 99]) `shouldBe` Left (InvalidCornerMask (PatchRecord 2) 99)
@@ -147,7 +148,7 @@ removals = describe "removing a corner cell" $ do
     removeChanged (removeAt source emptyChanges 0) `shouldBe` False
 
 admission ∷ Spec
-admission = describe "connectivity" $ do
+admission = describe "connectivity" $ frozenRecipe $ do
   it "compiles a source holding every corner mask" $ do
     let patches = [PatchSpec m 0 0 1 (SpecCorner "stone" (fromInteger m)) | m ← [1 .. 15]]
         world = SourceSpec ["stone"] [CornerLayerSpec Nothing (Just 0) "stone" 15] patches

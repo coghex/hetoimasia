@@ -22,6 +22,7 @@ import Hetoimasia.Terrain.Connectivity
 import Hetoimasia.Terrain.Coordinate (TileCoord (..), axisFromInteger, axisValue)
 import Hetoimasia.Terrain.Source (CellSpec (..), LayerSpec (..), PatchSpec (..), SourceSpec (..))
 import Test.Hspec
+import Test.Support.FrozenRecipe (frozenRecipe)
 import Test.Terrain.ConnectivityFixtures
 import Test.Terrain.ConnectivityOracle
 import Test.Terrain.Model
@@ -57,7 +58,7 @@ agrees ∷ Case → Expectation
 agrees c = verify (compiledView (compiled (caseSpec c))) (worldContent (caseSpec c)) (caseWindow c) (caseInner c) `shouldBe` []
 
 spec ∷ Spec
-spec = describe "Source connectivity" $ do
+spec = describe "Source connectivity" $ frozenRecipe $ do
   describe "the default flat source" $ do
     let c = compiled soilOverStone
     it "has one exterior component of unobstructed sky and no buried cell" $ do

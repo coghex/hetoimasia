@@ -18,6 +18,7 @@ import Hetoimasia.Terrain.Query (Run (..))
 import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Source (CellSpec (..), PatchSpec (..), SourceSpec (..), defaultSourceLimits, mkSource)
 import Test.Hspec
+import Test.Support.FrozenRecipe (frozenRecipe)
 import Test.TerrainRuntime.Fixtures
 
 -- | The compiler's figures for the fixture source, at the default limits.
@@ -46,11 +47,11 @@ limitsOf bytes peak nodes =
 
 spec ∷ Spec
 spec = describe "The compile account" $ do
-  it "pins the per-arena bound and the account at the approved default limits: 18 MiB and 102 MiB for four arenas" $ do
+  frozenRecipe $ it "pins the per-arena bound and the account at the approved default limits: 18 MiB and 102 MiB for four arenas" $ do
     perArenaBound C.defaultConnectivityLimits `shouldBe` 16 * 1024 * 1024 + 32 * 65536
     compileAccountFor 4 C.defaultConnectivityLimits `shouldBe` 3 * (16 * 1024 * 1024 + 32 * 65536) + 48 * 1024 * 1024
 
-  it "opens an arena whose connectivity is exactly the result bound, and refuses one byte less as source_complexity naming the bound" $ do
+  frozenRecipe $ it "opens an arena whose connectivity is exactly the result bound, and refuses one byte less as source_complexity naming the bound" $ do
     stats ← fixtureStats
     let exact = C.workResultBytes stats
     withService defaultConfig {configConnectivity = withResult exact} $ \svc → do
@@ -67,7 +68,7 @@ spec = describe "The compile account" $ do
         other → expectationFailure ("expected source_complexity, got " <> show other)
       settleChecks svc
 
-  it "refuses the baseline's 2,048-level alternating column as source_complexity at the compiled-result bound (16,777,224 against 16,777,216), publishes nothing and releases the name" $
+  frozenRecipe $ it "refuses the baseline's 2,048-level alternating column as source_complexity at the compiled-result bound (16,777,224 against 16,777,216), publishes nothing and releases the name" $
     withService defaultConfig $ \svc → do
       client ← okOf (registerClient svc)
       -- the fixture the Lua column examples used before #665: 1,024 one-level soil patches two levels apart in air
@@ -82,7 +83,7 @@ spec = describe "The compile account" $ do
       _ ← readCell svc lease (tile 0 0 0)
       settleChecks svc
 
-  it "constructs a service whose compile account holds every arena the cap admits at its bound exactly, and refuses one byte of peak less at construction" $ do
+  frozenRecipe $ it "constructs a service whose compile account holds every arena the cap admits at its bound exactly, and refuses one byte of peak less at construction" $ do
     let result = 1024 * 1024
         nodes = 1024
         bound = result + 32 * nodes

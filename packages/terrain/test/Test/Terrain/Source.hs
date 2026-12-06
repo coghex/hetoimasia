@@ -11,6 +11,7 @@ import Hetoimasia.Terrain.Changes (emptyChanges)
 import Hetoimasia.Terrain.Query
 import Hetoimasia.Terrain.Source
 import Test.Hspec
+import Test.Support.FrozenRecipe (frozenRecipe)
 import Test.Terrain.Model
 
 refusal ∷ SourceSpec → Maybe SourceError
@@ -27,11 +28,11 @@ withPatches ps = base {specPatches = ps}
 
 spec ∷ Spec
 spec = describe "Source definition" $ do
-  acceptanceSpec
+  frozenRecipe acceptanceSpec
   materialSpec
-  layerSpec
-  patchSpec
-  limitSpec
+  frozenRecipe layerSpec
+  frozenRecipe patchSpec
+  frozenRecipe limitSpec
 
 acceptanceSpec ∷ Spec
 acceptanceSpec = describe "accepting a definition" $ do
@@ -75,11 +76,11 @@ acceptanceSpec = describe "accepting a definition" $ do
 
 materialSpec ∷ Spec
 materialSpec = describe "materials" $ do
-  it "refuses a duplicate identifier, naming its index" $
+  frozenRecipe $ it "refuses a duplicate identifier, naming its index" $
     refusal (base {specMaterials = ["a", "b", "a"]}) `shouldBe` Just (DuplicateMaterialId 2 "a")
-  it "refuses an empty identifier" $
+  frozenRecipe $ it "refuses an empty identifier" $
     refusal (base {specMaterials = ["a", ""]}) `shouldBe` Just (InvalidMaterialId 1 EmptyMaterialId)
-  it "refuses a control character and a surrogate code point" $ do
+  frozenRecipe $ it "refuses a control character and a surrogate code point" $ do
     refusal (base {specMaterials = ["a\nb"]}) `shouldBe` Just (InvalidMaterialId 0 (InvalidMaterialChar '\n'))
     refusal (base {specMaterials = ["a\0"]}) `shouldBe` Just (InvalidMaterialId 0 (InvalidMaterialChar '\0'))
     refusal (base {specMaterials = ["a\xD800"]}) `shouldBe` Just (InvalidMaterialId 0 (InvalidMaterialChar '\xD800'))
@@ -92,16 +93,16 @@ materialSpec = describe "materials" $ do
     fmap materialIdBytes (mkMaterialId (replicate 21 '\x20AC')) `shouldBe` Right 63
     mkMaterialId (replicate 22 '\x20AC') `shouldBe` Left (MaterialIdTooLong 64)
     fmap materialIdBytes (mkMaterialId "\x1F600") `shouldBe` Right 4
-  it "accepts 4,095 materials and refuses 4,096" $ do
+  frozenRecipe $ it "accepts 4,095 materials and refuses 4,096" $ do
     let names n = ["m" <> show i | i ← [1 .. n ∷ Int]]
     sourceAuthoredRuns <$> mkSource defaultSourceLimits base {specMaterials = names 4095} `shouldBe` Right 0
     refusal base {specMaterials = names 4096} `shouldBe` Just (TooManyMaterials 4095)
-  it "refuses a layer or patch naming an undeclared material" $ do
+  frozenRecipe $ it "refuses a layer or patch naming an undeclared material" $ do
     refusal (withLayers [layer 0 1 "zzz" 15]) `shouldBe` Just (UnknownMaterial (LayerRecord 0) "zzz")
     refusal (withPatches [patchAir 0 0 0 1, patchCorner 0 0 5 6 "zzz" 15]) `shouldBe` Just (UnknownMaterial (PatchRecord 1) "zzz")
-  it "refuses an invalid identifier named by a layer rather than passing it through" $
+  frozenRecipe $ it "refuses an invalid identifier named by a layer rather than passing it through" $
     refusal (withLayers [layer 0 1 "" 0]) `shouldBe` Just (UnknownMaterial (LayerRecord 0) "")
-  it "refuses a corner mask outside 0..15, and keeps all fifteen occupied masks" $ do
+  frozenRecipe $ it "refuses a corner mask outside 0..15, and keeps all fifteen occupied masks" $ do
     refusal (withLayers [layer 0 1 "a" 16]) `shouldBe` Just (InvalidCornerMask (LayerRecord 0) 16)
     refusal (withLayers [layer 0 1 "a" (-1)]) `shouldBe` Just (InvalidCornerMask (LayerRecord 0) (-1))
     refusal (withPatches [patchCorner 0 0 0 1 "a" 99]) `shouldBe` Just (InvalidCornerMask (PatchRecord 0) 99)

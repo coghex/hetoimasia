@@ -9,6 +9,7 @@ import Hetoimasia.LuaEngine.Profile (fixedM1Profile)
 import Test.Hspec
 import Test.LuaEngine.Facade.Support
 import Test.LuaEngine.Terrain.Support
+import Test.Support.FrozenRecipe (frozenRecipe)
 
 -- | A definition whose one run is these fields, for a case that varies one thing.
 oneLayer ∷ Text → Text
@@ -49,7 +50,7 @@ semantic =
     }
 
 spec ∷ Spec
-spec = describe "Terrain domain failures" $ do
+spec = describe "Terrain domain failures" $ frozenRecipe $ do
   it "settles every validator rejection of a decoded definition as the expected definition failure, with no arena and no name left" $
     withRig $ \rig →
       withWorld fixedM1Profile (Layout [("lua/main.lua", scriptSource semantic)]) $ \world _ runtime →
