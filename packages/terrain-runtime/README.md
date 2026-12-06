@@ -480,7 +480,7 @@ the one committed version it was read from (`editedContent`) and one yes or no f
 
 * **What counts.** A stored run that changes a cell of the region: a removed, narrowed, placed or replaced cell that differs from its
   source cell. A run that only names a void and discovery state change no cell and do not count, the rule a regional snapshot copies by
-  (`runsChangeRegion`). A level restored to its source cell has no run, so a region answers no again once every changed cell is back.
+  (`runsChangeRegion`). Restoring a cell to its source cell removes its terrain change, though a run may still name the void it left; a region answers no when none of its runs changes a cell.
 * **Residency is not asked.** The answer is read from the edit file alone, so it is the same for a region that is resident, was evicted or
   was never loaded. The read demands nothing of the model: it loads no region, discovers nothing, and changes no residency, recency or
   revision.
