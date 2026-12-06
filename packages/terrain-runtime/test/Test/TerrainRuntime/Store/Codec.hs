@@ -918,6 +918,11 @@ spec = describe "the private page codec against independent bytes" $ do
       -- mask 15 is the highest word of the family's range with the tag set, and it is a corner
       decodeValue pal key (encodeValue pal (RecRunWith 9 (RunValue (BodyExact fullStone) Nothing))) `shouldBe` Just (RecRunWith 9 (RunValue (BodyExact fullStone) Nothing))
       BS.isInfixOf (BS.pack [0x01, 0x00, 0x1f]) (encodeValue pal (RecRunWith 9 (RunValue (BodyExact fullStone) Nothing))) `shouldBe` True
+      -- and a stored request cell holds those same three bytes, at the position the mask 12 cell held: only the cell's bytes differ
+      let fullBits = BS.pack [0x01, 0x00, 0x1f]
+          (leading, trailing) = BS.breakSubstring stoneBits (work stoneSide)
+      work fullStone `shouldBe` BS.concat [leading, fullBits, BS.drop 3 trailing]
+      decodeWork pal D.WorkProgress (BS.concat [leading, fullBits, BS.drop 3 trailing]) `shouldBe` Just (Stored.WorkState (record fullStone))
     it "refuses what no run holds: a cell of a material the palette does not assign, air, a bare tag, a malformed cell or origin" $ do
       let other = CornerSolid (material "ice") (mask 12)
           exact c = RecRunWith 9 (RunValue (BodyExact c) Nothing)
