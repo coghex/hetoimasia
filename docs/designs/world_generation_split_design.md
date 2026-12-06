@@ -7,7 +7,7 @@ decided what world generation should be. The first decision is the split: what
 belongs in hetoimasia, a generic engine, and what belongs in Widdershins, the
 game. This document says what exists, what the goal still needs, the four ways
 to split that were compared, and the split the owner chose on 2026-12-06 (D-1
-to D-8). It approves no cap, budget or issue, and does not design the
+to D-13). It approves no cap, budget or issue, and does not design the
 generator.
 
 Design state: `exploring`
@@ -22,9 +22,11 @@ concrete precondition
 - [ ] WGS-8. Freeze the recipe and disable its own tests
 - [ ] WGS-1. Answer "has anything here been edited?" from the edit file
 - [ ] WGS-2. Add the generated source kind to the pure terrain kernel
+- [ ] WGS-12. Find a chunk's pockets of covered air
 - [ ] WGS-3. Give a generated source its connectivity and discovery
 - [ ] WGS-9. Move the terrain kernel's suites onto function ground
 - [ ] WGS-4. Open, read and load an arena over a generator
+- [ ] WGS-13. Run the reveal chain when a chunk loads
 - [ ] WGS-5. Edit generated ground
 - [ ] WGS-10. Move the terrain service's suites onto function ground
 - [ ] WGS-6. Copy and draw generated ground
@@ -44,9 +46,10 @@ concrete precondition
   rebuilt reads the same, edits included, and no untouched ground reaches the
   disk; cell, column and surface reads, edits, discovery, snapshots and the
   render input answer over generated ground with the function's stacks and the
-  stored changes applied on top; a bad generator answer fails its load with a
-  typed error; the arena reports the generator's tag; no enabled test's
-  subject is the recipe, and every other terrain test stands on a function.
+  stored changes applied on top; a generator naming an undefined material or
+  shape does not compile, and one whose stack passes its stated top, or that
+  throws, fails that load with a typed error; no enabled test's subject is the
+  recipe, and every other terrain test stands on a function.
 - **Users and operators:** Widdershins, through the native terrain service and
   through Lua on an arena its host opened.
 - **Arc label:** None proposed.
@@ -181,6 +184,10 @@ arenas only with a recipe table (`packages/lua-engine/README.md:1354`).
 
 ## Options
 
+This section is the comparison as it was put to the owner, kept as the record
+of what lost and why. Where it differs from the Decisions (the tag, the
+checking of answers, the recipe as a second kind), the Decisions govern.
+
 In every option the engine keeps what it has: the edit file, the memory
 budget, drop and rebuild, snapshots, rendering input. The options differ in
 who makes untouched ground and what the engine is told about it.
@@ -305,20 +312,23 @@ is outside it and needs its own bound.
   supported kind (D-8).
 - Freezing the recipe: its own tests disabled, its contracts marked frozen and
   unsupported, and every other terrain test moved onto a function.
-- Connectivity and discovery over it under D-2.
+- Empty space anywhere in generated ground, and the reveal chain through
+  loaded chunks (D-12, D-13).
 - Generation as bounded work off the owner thread, and every read, edit,
   snapshot and render input over generated ground.
-- The generator's tag carried and reported by the arena.
 - The "has anything here been edited?" answer (D-7).
 
 ### Out of scope
 
 - The generator itself, its seed, content, foundation pass and memory:
   Widdershins' (D-1). Adopting the engine change is Widdershins' own tracker.
-- Saves across runs, and comparing a tag at load: a separate arc (D-3).
+- Saves across runs, and the tag a save will carry: a separate arc (D-3). This
+  arc hands the engine no tag.
 - A disk cache of generated chunks (D-4), engine generation helpers (D-5),
   generators written in Lua (D-6).
-- Sealed caves, overhangs and cave mouths in untouched generated ground (D-2).
+- The player-facing fog of war, cleared only by player-controlled units, and
+  with it the reconciliation of D-13 with the vision's determinism
+  requirement: a later design.
 - Removing the recipe code or `api.terrain.open`, and any new recipe feature
   (D-8). Moving Widdershins' yard onto a function is Widdershins' own tracker.
 - The support and falling rules of Widdershins 083.
@@ -327,27 +337,36 @@ is outside it and needs its own bound.
 ## Proposals
 
 Not decisions. They are the engineering shape of D-1; the owner is taking them
-one at a time. P-2 to P-6 await signoff.
+one at a time. P-1 to P-6 are settled; P-7 and P-8 follow from D-13 and await
+signoff.
 
 - **P-1. One source interface.** Approved 2026-12-06 as amended: see D-8.
-- **P-2. The generator states its bounds.** The lowest and highest levels
-  where anything varies, and its materials, up front. Reads that walk a column
-  or look for a surface stay bounded without calling the function to find out.
-- **P-3. One path to generated ground.** The function is called only by
-  bounded generation work off the owner thread, for a block of columns at a
-  time. Loads, reads, edits and snapshots all take generated stacks from that
-  one place, and one that finds its block missing waits as it waits today for
-  a page that has not arrived. No consumer calls the function itself.
-- **P-4. The engine checks every answer** (known materials, valid shapes,
-  ordered stacks, inside the stated bounds, the D-2 form) and fails that
-  load with a typed error. It never substitutes air or the recipe.
-- **P-5. The engine never interprets the tag.** It is opaque bytes from the
-  game, kept with the arena and handed back on request.
-- **P-6. The open-sky form, as the engine checks it.** In each column, from
-  the bottom: full blocks, then at most one shaped cell, then air to the top.
-  Every shaped cell's empty part reaches its own top face (`T:353-355`), so
-  all the air of such a world is one space open to the sky, and the engine
-  needs no up-front pass to know it.
+- **P-2. The generator states its bounds.** Approved 2026-12-06: see D-9.
+- **P-3. One path to generated ground.** Approved 2026-12-06: see D-10.
+- **P-4. The engine checks every answer.** Rejected as written on 2026-12-06
+  (a checking pass over everything loaded, for mistakes a type can rule out);
+  replaced by D-11.
+- **P-5. The engine never interprets the tag.** Withdrawn 2026-12-06: the
+  owner left the tag out of this arc (D-3 as amended). The saves arc decides
+  what a tag is when it has a job.
+- **P-6. The open-sky form.** Approved 2026-12-06 as its consequence: see
+  D-12. The form itself is D-11's return type.
+- **P-7. The chain's own fetches are not loads.** Awaiting signoff. To join
+  air across the face between two chunks the engine must see both sides. A
+  join is made when the second of the two chunks loads; if the first has left
+  memory, the engine fetches its ground again for the comparison only. That
+  fetch reveals nothing and starts no chain of its own. Without this
+  exception every load would count its neighbours as loaded, and theirs, and
+  one load would pull in and reveal every connected cave to its end.
+- **P-8. A chunk's covered air is the unit of knowledge.** Awaiting signoff.
+  Within one chunk the engine works out, from the function alone, which
+  covered air cells touch each other; each such pocket is one space with a
+  stable identity. The chain joins pockets across chunk faces and to the open
+  sky, and edits join and extend them, with the bookkeeping the discovery
+  model already has for joining spaces and marking them known (`T:853-916`,
+  `T:1186-1200` at `e23421ae`). A pocket plays the part a recipe's compiled
+  space plays today. Nothing is stored per cell, and a chunk with no covered
+  air stores nothing.
 
 ## Decisions
 
@@ -359,11 +378,15 @@ recommendations of Q-1 to Q-7.
 Option B. Widdershins owns the generator, its seed, content, any foundation
 pass and its memory. The engine calls the function for the ground something
 needs and keeps the budget, drop and rebuild, and the edit file. The game
-promises that one tag always gives the same answer for the same column and
-that the function finishes. What becomes of the recipe is D-8. A, C and D lost
+promises that the function it hands over always gives the same answer for the
+same column and that it finishes. What becomes of the recipe is D-8. A, C and D lost
 for the reasons under "Options".
 
-### D-2. Untouched generated ground hides no sealed space
+### D-2. Untouched generated ground hides no sealed space (superseded by D-13)
+
+Superseded on 2026-12-06: the owner wants the function free to place empty
+space (an arch, a natural cave), which this decision excluded. Kept as the
+record of what was first chosen.
 
 Generated ground is solid from the bottom up to its surface and open to the
 sky above; all its air is known from the start. Hidden rooms and vaults are
@@ -375,9 +398,12 @@ this arc; working sealed space out from loaded chunks (Q-2 c) is rejected.
 
 Untouched ground costs nothing in a save. A changed generator gets a new tag,
 and an old save opens only with its old generator, which the game keeps for as
-long as it wants old saves to load. Saves are a separate arc. This arc makes
-the arena carry and report the tag and compares nothing, because no stored
-edit file outlives its run yet.
+long as it wants old saves to load. Saves are a separate arc.
+
+Amended by the owner on 2026-12-06: this arc carries no tag at all. Until a
+stored edit file outlives its run there is nothing to mismatch, and a tag
+would only be a label. The seed lives inside the game's function. The saves
+arc adds the tag, and decides what it is, when it defines what a save holds.
 
 ### D-4. A dropped chunk is rebuilt, not kept on disk
 
@@ -398,8 +424,9 @@ its host opened. `api.terrain.open` with a recipe table stays as frozen legacy
 ### D-7. The engine answers "has anything here been edited?"
 
 Cheaply and whatever is loaded. Whether untouched generated ground counts as
-grounded is Widdershins' rule in 083; the owner's answer there is yes, and
-under D-2 it is sound by construction.
+grounded is Widdershins' rule in 083; the owner's answer there is yes. Since
+D-13 it is a rule and not a guarantee: a function may make floating rock, and
+the rule holds it up until something touches it.
 
 ### D-8. Function plus changes is the system; the recipe is frozen legacy
 
@@ -429,6 +456,100 @@ waiting until the arc's end to disable; removing `api.terrain.open`.
 
 Consequence: nothing verifies the recipe path after WGS-8 except a playtest
 that still uses it.
+
+### D-9. The generator states its bounds and materials at open
+
+Owner, 2026-12-06, approving P-2. With the function the game states the lowest
+level where anything varies (everything below is one named solid material),
+the highest (everything above is air) and its full material list, at most
+4,095. Reads that walk a column or look for a surface stop at the bounds
+without calling the function, and an answer outside them is refused. The
+bounds limit untouched ground only: edits above and below them work. No
+material is added after the open. Horizontal extent is not bounded by this.
+
+### D-10. The function is called in one place only
+
+Owner, 2026-12-06, approving P-3 in these words: the generation function is
+only called from the one spot where terrain is generated. That spot is
+generation work off the thread that commits edits, a block of columns at a
+time. Loads, reads, edits, snapshots and the render input take generated
+ground from what it produced, and one that finds its block missing waits, as
+it waits today for a page that has not arrived. How many workers run that one
+spot is an engineering detail of WGS-4, not fixed here; a pure function is
+safe either way. The bank that pays is Q-8.
+
+### D-11. What can be fixed at compile time is; the rest is checked while generating
+
+Owner, 2026-12-06, replacing P-4. The engine runs no checking pass over
+generated ground.
+
+- **The return form cannot express a malformed column.** A column is a
+  sequence of stretches from the bottom up, each a thickness and either air or
+  a material with its shape; air above the last stretch is implied. Disorder
+  and overlap cannot be written. (As first approved the form was layers, one
+  optional shaped cell, then air; D-13 generalised it so a function can place
+  empty space anywhere.)
+- **Materials are the game's own type.** Widdershins defines its materials as
+  a Haskell type and gives the engine one total mapping from it to material
+  names. The engine's generator interface is written over that type, so a
+  generator naming a material the game did not define does not compile, and
+  the declared list is derived from the type. A shape is an engine type
+  holding exactly the full block and the 14 slopes.
+- **Checked while generating or loading, because they depend on computed
+  values:** more than 4,095 materials, once at open; a stack taller than the
+  stated top (D-9), one comparison per column as it is packed; a function
+  that throws, caught as today. Each fails that open or that load with a typed
+  error and never becomes air.
+- The Haskell mechanism (a class over a type parameter, a promoted kind or
+  another) is WGS-2's to choose; the owner left the specifics to the engine.
+
+Consequences: adding a material to generated ground means changing the game's
+type and recompiling. Lua and mods cannot add one (D-6). Edits keep naming
+materials as they do today. Rejected: arbitrary stacks with a checking pass;
+arbitrary stacks with no check; materials as run-time handles issued at open.
+
+### D-12. Anything under open sky is revealed by default
+
+Owner, 2026-12-06, approving P-6, as amended the same day by D-13. Over a
+function source, air with nothing solid above it in its column is open sky:
+known to the player from the start, with no up-front pass, no flood and no
+call of the function. Opening a world costs the same however large it is.
+Air that has something above it is covered air, and D-13 says when it is
+known. (As first approved, all untouched air was open sky, because the form
+then allowed none below the surface.)
+
+### D-13. The function may place empty space; covered air is revealed by a chain through loaded chunks
+
+Owner, 2026-12-06. Supersedes D-2 and reverses, for function arenas, the rule
+that loading grants no knowledge (`T:831-834` at `e23421ae`).
+
+- **Any empty space.** The function may return air anywhere in a column:
+  under an arch or an overhang, in a cave, around floating rock. Nothing is
+  named or declared by the generator.
+- **The reveal chain.** Covered air becomes known when touching air connects
+  it to known air. The chain runs when a chunk loads and when an edit opens a
+  connection. It reveals every connected air cell it can reach through chunks
+  that have been loaded, stops at the edge of what has been loaded, and
+  carries on when the next chunk loads. A cave with no opening stays hidden
+  until a dig breaks into it; then the same chain runs.
+- **"Loaded" is any reason** the engine brings a chunk's ground into memory:
+  a view, a unit's path read, an edit's look at its neighbours. The owner
+  accepts that mechanical incidentals then decide when a cave is revealed.
+  (P-7 proposes the one exception the chain needs in order to stop.)
+- **Revealed stays revealed.** What the chain learns is stored with the edits,
+  one small record per connected space and never per cell, and survives the
+  chunk's unloading. The result depends on which chunks have ever been
+  loaded, not on the order they loaded in.
+- **Rules may read it, for now.** A unit may be allowed onto a cell only
+  because a camera move loaded a chunk that revealed it. That makes simulation
+  results depend on what was loaded, which the vision's determinism
+  requirement (`docs/vision.md:231-241`) does not allow. The owner accepts
+  this for the present mechanics stage: a player-facing fog of war, cleared
+  only by player-controlled units, will be designed later and settles it.
+
+Rejected: no covered air in generated ground (D-2); caves named by the
+generator (it rules out raw 3D functions and puts the burden on the game);
+revealing only on a camera view; forgetting on unload.
 
 ## Open questions
 
@@ -460,7 +581,8 @@ cannot do that with a function.
 - **(c) Work it out from loaded chunks.** Rejected: what the player knows
   would depend on which chunks happened to be loaded.
 
-Resolved by D-2: **(a) now**, with (b) left possible later. It is the
+Reopened by the owner and resolved by D-13: **(c)**, which this document first
+rejected. Before that, resolved by D-2: **(a) now**, with (b) left possible later. It is the
 difference between a world with surface terrain plus placed underground sites,
 and a world with natural cave networks to break into. Overhangs and open cave
 mouths are a generator question for later; (a) as worded excludes them.
@@ -537,12 +659,41 @@ recipe. Over a generator that reader would call the game's function on its own
 thread.
 
 - **(a)** The copy carries the generated stacks of its chunks, so no reader
-  calls the function (P-3). The most a copied chunk may hold rises above
+  calls the function (D-10). The most a copied chunk may hold rises above
   today's 66,832 bytes (`R:449`).
 - **(b)** Readers call the function themselves.
 
 Recommendation: **(a)**. Stop and ask: the raised per-chunk figure, and what
 it does to the 16 MiB snapshot bank, come to the owner before WGS-6 is filed.
+
+### Q-10. What happens to knowledge when the player walls off part of a space?
+
+Open; it affects WGS-3 and is asked before that slice is filed. Today a block
+placed so that it may cut a space in two makes the engine rebuild that space
+from the recipe's regular boxes, at a cost that can span the arena
+(`T:1155-1159` at `e23421ae`). Generated ground has no such boxes.
+
+- **(a) Revealed stays revealed, and a hidden space cut in two stays one
+  space.** Walling off part of a known cave leaves both parts known. Walling
+  a hidden cave in two and then digging into one half reveals both halves.
+  Nothing is rebuilt.
+- **(b) Work the two halves out exactly.** Accurate, and its cost follows the
+  size of the space across every chunk it reaches.
+
+Recommendation: **(a)**.
+
+### Q-11. How much may the records of revealed space grow?
+
+Deliberately open; it affects WGS-13. Under D-13 the edit file gains a small
+record for each pocket of covered air in each chunk ever loaded, so it grows
+with exploration, inside the arena's allowance (1 GiB by default) and the
+discovery model's retained limit (48 MiB by default, `T:1339-1347` at
+`e23421ae`). No figure is approved or raised.
+
+Recommendation: keep today's figures. When one is reached the arena reports
+it as it reports a full edit file, and revealing pauses; nothing known is
+forgotten. Stop and ask: WGS-13 measures the bytes per revealed chunk, and if
+ordinary play would reach a default figure it brings the figure to the owner.
 
 ## Verification strategy
 
@@ -551,12 +702,17 @@ Arc-level signals; issue acceptance is written during processing.
 - Each slice states the ground its test function makes and asserts the cell,
   column, surface, snapshot and knowledge answers against values the test
   states. The recipe is no yardstick (D-8).
+- The reveal chain: knowledge after loading a set of chunks is the same in
+  every load order, never reaches past loaded chunks, and survives eviction.
+  Tests state which chunks they load; none asserts when or in what order the
+  chain did its work.
 - Drop and rebuild: a chunk dropped and rebuilt reads the same, edits included,
   over a generator whose calls are counted to show untouched ground was
   regenerated and never stored.
-- A bad generator answer fails its load with a typed error and leaves the
-  arena readable.
-- The arena reports the tag it was opened with.
+- A generator naming an undefined material or shape fails to compile, shown by
+  the external-client harness. A stack past the stated top, and a function
+  that throws, fail that load with a typed error and leave the arena readable.
+  No test asserts a checking pass, because none exists (D-11).
 - The recipe path keeps compiling and is changed by no slice. Nothing verifies
   it after WGS-8 (D-8).
 - Pure parts in `hetoimasia-terrain`'s suite, service parts in
@@ -573,13 +729,14 @@ Arc-level signals; issue acceptance is written during processing.
 ## Delivery plan
 
 Order: WGS-1 can land at any time, and WGS-8 as soon as #836 has merged (see
-below). WGS-2, WGS-3, WGS-4 and WGS-5 are
-the critical path, in order. Each suite migration (WGS-9, WGS-10, WGS-11)
-follows the slices that give its package function support. WGS-6 and WGS-7
-follow WGS-5 and are independent of each other. Until WGS-5, an edit of a
-function arena is refused with a typed error, so every intermediate state is
-coherent. Slice identifiers are stable; WGS-8 to WGS-11 were added by D-8 and
-sit in work order, not numeric order.
+below). WGS-2, WGS-12, WGS-3, WGS-4, WGS-13 and WGS-5 are the critical path,
+in order. Each suite migration (WGS-9, WGS-10, WGS-11) follows the slices that
+give its package function support. WGS-6 and WGS-7 follow WGS-5 and are
+independent of each other. Every intermediate state is coherent: until WGS-13
+no load reveals covered air, which stays unknown, and until WGS-5 an edit of a
+function arena is refused with a typed error. Slice identifiers are stable;
+WGS-8 to WGS-11 were added by D-8 and WGS-12 and WGS-13 by D-13, and all sit in
+work order, not numeric order.
 
 Interaction with the shape retirement in flight (#837, then #838, then #836),
 for the manager's ordering:
@@ -640,51 +797,84 @@ for the manager's ordering:
 
 ### WGS-2. Add the generated source kind to the pure terrain kernel
 
-- **Outcome:** the pure kernel has the function source: a tag, a material
-  list, stated bounds and a function from a block of columns to their stacks,
-  behind the one source interface.
-- **Scope:** the source interface (D-8), the stated bounds (P-2), the check of
-  an answer including the open-sky form (P-4, P-6), and cell, column, surface
-  and materialize answers from a checked block plus changes.
+- **Outcome:** the pure kernel has the function source: the game's material
+  type, stated bounds and a function from a block of columns to their
+  columns in D-11's return form, behind the one source interface.
+- **Scope:** the source interface (D-8), the stated bounds (D-9), the return
+  form and the material and slope types (D-11), and cell, column, surface and
+  materialize answers from a generated block plus changes.
 - **Phase:** 2
 - **Depends on:** `none`
 - **Ordering:** `critical path`
-- **Relevant decisions:** D-1, D-2, D-8
-- **Acceptance signals:** over a flat function and one with shaped columns,
-  cell, column-run and highest-occupied answers equal the values the test
-  states, with and without changes; each kind of bad answer (unknown material,
-  invalid mask, unordered or out-of-bounds stack, solid above a shaped cell or
-  above air) is a typed refusal naming the column; a surface read stays inside
-  the stated bounds without a call outside them.
+- **Relevant decisions:** D-1, D-8, D-9, D-11, D-13
+- **Acceptance signals:** over a flat function, one with shaped columns and
+  one with an arch, a buried pocket and floating rock, cell, column-run and
+  highest-occupied answers equal the values the test states, with and without
+  changes; a client outside the package whose generator names a material its
+  type lacks, or a shape the engine's type lacks, does not compile (the
+  external-client harness shows it); a material type of more
+  than 4,095 values is refused when the source is made; a stack taller than
+  the stated top and a function that throws are typed failures naming the
+  column; a surface read stays inside the stated bounds without a call outside
+  them; no pass over a generated block exists beyond packing it.
 - **Out of scope:** connectivity, discovery, the service, any thread; moving
   existing suites (WGS-9).
 - **Open questions:** `None`
 
-### WGS-3. Give a generated source its connectivity and discovery
+### WGS-12. Find a chunk's pockets of covered air
 
-- **Outcome:** the discovery model works over a generated source with no
-  up-front pass: all untouched air is one known exterior space.
-- **Scope:** the connectivity of a generated source under D-2; initial
-  knowledge; removal, narrowing, replacement, closures and the regional
-  knowledge plan over it.
+- **Outcome:** for one chunk of generated ground the pure kernel says which
+  air is open sky, which covered air cells touch each other as pockets with
+  stable identities, and where each pocket opens onto the chunk's six faces
+  and onto the open sky.
+- **Scope:** open sky and covered air in a column (D-12); pockets by the
+  existing exact openings between neighbouring cells, worked by stretches and
+  never by cell (P-8); a pocket's identity from the function alone; bounded
+  work for a chunk.
 - **Phase:** 2
 - **Depends on:** WGS-2
 - **Ordering:** `critical path`
-- **Relevant decisions:** D-2
-- **Acceptance signals:** over a function's open-sky ground, all untouched air
-  is known from the start; `queryCell`, `presentation` and regional knowledge
-  equal the values the test states before and after edits: a dig from the
-  surface, a buried cell removed by hand that stays unknown until a dig
-  reaches it, and a sealing replacement with its closure; preparing a function
-  source's connectivity calls the function for no column; the report states
-  the measured cost of a regional knowledge plan over ground whose every
-  column differs.
-- **Out of scope:** declared caves; any change to recipe connectivity; moving
+- **Relevant decisions:** D-12, D-13
+- **Acceptance signals:** for an arch, an overhang, a sealed cave, a cave with
+  a mouth, two caves that touch only along an edge (not one pocket), floating
+  rock and slope cells under a ceiling, the pockets, their sky contact and
+  their face openings equal the values the test states; a pocket's identity
+  does not depend on how its chunk's ground was requested; a chunk of solid
+  rock or of open sky has no pocket; structural counts show the work follows
+  the chunk's stretches, not its cells.
+- **Out of scope:** joining across chunks; knowledge; edits.
+- **Open questions:** `None`
+
+### WGS-3. Give a generated source its connectivity and discovery
+
+- **Outcome:** the pure discovery model holds knowledge for a function source:
+  open sky known from the start, pockets joined across chunk faces as chunks
+  are processed, and edits joining and extending them.
+- **Scope:** a pocket as a space of the model beside its existing ones (P-8);
+  the step that processes one chunk, joining its pockets to the open sky and
+  to the pockets of chunks already processed (P-7); removal, narrowing and
+  replacement over generated ground; `queryCell`, `presentation` and regional
+  knowledge; the records a store keeps.
+- **Phase:** 2
+- **Depends on:** WGS-2, WGS-12
+- **Ordering:** `critical path`
+- **Relevant decisions:** D-12, D-13
+- **Acceptance signals:** open sky is known with no step taken; a cave with a
+  mouth is unknown until the chunks holding the mouth and the cave are
+  processed, then known as far as processed chunks reach and no further;
+  processing the same chunks in any order gives equal knowledge; a sealed cave
+  stays unknown through any processing and becomes known when a dig joins it;
+  a buried cell removed by hand stays unknown until a dig reaches it;
+  knowledge rebuilt from the records alone equals the knowledge that wrote
+  them; processing a chunk with no covered air writes no record; the report
+  states the measured records and work for a chunk of irregular ground.
+- **Out of scope:** the service; any change to recipe connectivity; moving
   existing suites (WGS-9).
-- **Open questions:** `None`. The cost above is the arc's known risk:
-  discovery compresses its answers by leaning on the recipe's regularity
-  (`T:1231-1240`). If the measurement shows a regional plan no longer fits its
-  existing figures, the slice stops and brings the figure to the owner.
+- **Open questions:** Q-10, to be answered before this slice is filed. The
+  measured cost is the arc's known risk: today's model compresses its answers
+  by leaning on the recipe's regularity (`T:1231-1240`). If a chunk of
+  irregular ground does not fit the model's existing figures, the slice stops
+  and brings the figure to the owner.
 
 ### WGS-9. Move the terrain kernel's suites onto function ground
 
@@ -694,7 +884,7 @@ for the manager's ordering:
   examples that used a recipe as their ground; a sealed space a fixture
   authored in its recipe is carved by the model's edits instead.
 - **Phase:** 2
-- **Depends on:** WGS-2, WGS-3, WGS-8
+- **Depends on:** WGS-2, WGS-12, WGS-3, WGS-8
 - **Ordering:** `not on the critical path`
 - **Relevant decisions:** D-8
 - **Acceptance signals:** no enabled example of the package builds a recipe;
@@ -707,35 +897,63 @@ for the manager's ordering:
 
 - **Outcome:** a native host opens an arena over a generator; views load its
   chunks and reads answer over it, with generation off the owner thread.
-- **Scope:** the open and its tag in `arenaStatus`; generation as bounded work
-  on workers and the one path to generated ground (P-3); chunk loads, eviction
-  and reload; cell, column and surface reads; the typed failure of a bad
-  answer (P-4); the typed refusal of an edit until WGS-5.
+- **Scope:** the open; generation as bounded work
+  on workers and the one path to generated ground (D-10); chunk loads, eviction
+  and reload; cell, column and surface reads; the typed failure of a stack
+  past its top or a throwing function (D-11); the typed refusal of an edit
+  until WGS-5.
 - **Phase:** 3
 - **Depends on:** WGS-2, WGS-3
 - **Ordering:** `critical path`
-- **Relevant decisions:** D-1, D-3, D-4
+- **Relevant decisions:** D-1, D-4, D-10, D-11
 - **Acceptance signals:** the open settles with no call of the function; a
   counting generator shows calls only for ground a view or read needed and
   none on the owner thread; a view crossing more ground than the resident
   bank holds keeps the bank within its figure; an evicted chunk reloads equal;
-  a bad answer fails that load or read with a typed error and the arena stays
-  readable; a blocked generator call delays only work that needs its block;
-  close and cancellation with generation in flight release every credit;
-  `arenaStatus` reports the tag.
-- **Out of scope:** edits, snapshots, the render input, Lua, saves.
+  a stack past its top, and a throwing function, fail that load or read with a
+  typed error and the arena stays readable; a blocked generator call delays
+  only work that needs its block;
+  close and cancellation with generation in flight release every credit.
+- **Out of scope:** edits, snapshots, the render input, Lua, saves; revealing
+  covered air (WGS-13).
 - **Open questions:** Q-8, deliberately open, with its stop-and-ask rule.
+
+### WGS-13. Run the reveal chain when a chunk loads
+
+- **Outcome:** in the terrain service, bringing a chunk's ground into memory
+  for any reason runs the reveal chain, stores what it learns in the edit file
+  and advances the knowledge revision.
+- **Scope:** the chain as owner work at each load of a function arena (D-13);
+  the comparison fetch that is not a load (P-7); the store's records for
+  pockets and their joins; knowledge reads and status over them.
+- **Phase:** 3
+- **Depends on:** WGS-3, WGS-4
+- **Ordering:** `critical path`
+- **Relevant decisions:** D-10, D-12, D-13
+- **Acceptance signals:** a view over a cave mouth reveals the cave through the
+  loaded chunks and no further, and loading the next chunk carries it on; an
+  explicit read reveals as a view does; evicting every chunk loses no
+  knowledge; loading the same chunks in different orders ends in equal
+  knowledge; a counting generator shows the chain fetched nothing beyond the
+  neighbours of loaded chunks; loading a chunk with no covered air writes
+  nothing to the edit file; the knowledge revision advances exactly when known
+  space grows; the report states the stored bytes per revealed chunk.
+- **Out of scope:** edits (WGS-5); any fog presentation; the player-facing fog
+  of war.
+- **Open questions:** Q-8 and Q-11, deliberately open, with their stop-and-ask
+  rules.
 
 ### WGS-5. Edit generated ground
 
 - **Outcome:** removal, narrowing and replacement commit over generated ground
   as they do over a recipe.
 - **Scope:** edit preparation and the detour test from generated stacks through
-  the one path; receipts; discovery after an edit; reload of edited chunks.
+  the one path; receipts; discovery after an edit, the chain included; reload
+  of edited chunks.
 - **Phase:** 3
-- **Depends on:** WGS-4
+- **Depends on:** WGS-4, WGS-13
 - **Ordering:** `critical path`
-- **Relevant decisions:** D-1, D-2
+- **Relevant decisions:** D-1, D-13
 - **Acceptance signals:** over a function arena, a removal, a narrowing and a
   replacement give the answers, receipts, revisions and knowledge the test
   states; a flat arena shaped by hand through edits reads as built; an edited
