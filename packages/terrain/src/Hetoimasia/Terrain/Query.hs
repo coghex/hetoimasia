@@ -189,8 +189,8 @@ instance Ground Source where
 
 
 -- | A function source answers from the chunks its caller holds, and names the chunk it lacks.
-instance Ground HeldSource where
-  type Answer HeldSource a = Either GroundFailure a
+instance Ground (HeldSource s) where
+  type Answer (HeldSource s) a = Either GroundFailure a
 
   cellAt held changes (TileCoord x y z) = groundCellAt held changes (Column x y) (axisValue z)
 

@@ -1,3 +1,5 @@
+{-# LANGUAGE RoleAnnotations #-}
+
 -- | The function source behind "Hetoimasia.Terrain.Generated": the made source, a packed chunk, and
 -- every answer read from packed chunks the caller holds.
 --
@@ -14,6 +16,10 @@
 -- no base chunk, so it answers even over a chunk that is not held. Each read below is that step
 -- repeated, ascending or descending, and stops at the first level it cannot answer.
 --
+-- A source, its chunks and the chunks it holds carry one type parameter @s@, the source's own brand: 'withGenerated' gives the
+-- caller a source whose @s@ is fresh and unnameable, so a chunk packed by one source cannot be held by another, and a read
+-- needs no check that a chunk is the source's.
+--
 -- State, ownership and lifetime: none. A 'GeneratedSource' and a 'PackedChunk' are immutable and
 -- pure; 'Chunks' is the caller's own value, and a read keeps nothing of it.
 module Hetoimasia.Terrain.Internal.Generated
@@ -27,6 +33,7 @@ module Hetoimasia.Terrain.Internal.Generated
   , GeneratedError (..)
   , GeneratedSource
   , mkGenerated
+  , withGenerated
   , generatedMaterialList
   , generatedLowest
   , generatedHighest
@@ -56,14 +63,13 @@ module Hetoimasia.Terrain.Internal.Generated
   , groundHighestOf
   ) where
 
+import Control.DeepSeq (NFData, deepseq)
 import Data.Array (Array, bounds, listArray, (!))
-import Data.Bits (xor)
-import Data.Char (ord)
 import Data.Int (Int64)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
-import Data.Word (Word64, Word8)
+import Data.Word (Word8)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..))
 import Hetoimasia.Terrain.Internal.Cell
 import Hetoimasia.Terrain.Internal.Changes (ChangeRun (..), Changes, Replacement (..), replacedIn, replacedSpan)
@@ -170,37 +176,44 @@ data GeneratedError
 data RawStretch = RawAir !Word | RawSolid !Word !Int !ShapeKey
 
 -- | A made function source. It holds the caller's two functions unevaluated.
-data GeneratedSource = GeneratedSource
+data GeneratedSource s = GeneratedSource
   { gsMaterials ∷ ![MaterialId]
   , gsTable ∷ !(Array Int MaterialId)
   , gsBelow ∷ !Cell
   , gsLowest ∷ !Int64
   , gsHighest ∷ !Int64
-  , gsFingerprint ∷ !Word64
-  -- ^ What a packed chunk must carry to be this source's: its declared materials, below material and levels.
   , gsSky ∷ Column → Integer
   , gsChunk ∷ RegionCoord → Word8 → Word8 → [RawStretch]
   }
 
-instance Show GeneratedSource where
+type role GeneratedSource nominal
+
+instance Show (GeneratedSource s) where
   show g = "GeneratedSource {materials = " <> show (length (gsMaterials g)) <> ", lowest = " <> show (gsLowest g) <> ", highest = " <> show (gsHighest g) <> "}"
 
 -- | The declared materials: every value of the type, in the type's order.
-generatedMaterialList ∷ GeneratedSource → [MaterialId]
+generatedMaterialList ∷ GeneratedSource s → [MaterialId]
 generatedMaterialList = gsMaterials
 
 -- | The lowest level where anything varies.
-generatedLowest ∷ GeneratedSource → Integer
+generatedLowest ∷ GeneratedSource s → Integer
 generatedLowest = toInteger . gsLowest
 
 -- | The level at and above which every cell is air.
-generatedHighest ∷ GeneratedSource → Integer
+generatedHighest ∷ GeneratedSource s → Integer
 generatedHighest = toInteger . gsHighest
+
+-- | Make a function source, or the first refusal, and give it to the continuation under a brand of its own: a type @s@ that
+-- the continuation cannot name, so what it makes with the source ('packChunk', 'holdChunk', 'holding') cannot be mixed with another
+-- source's. See 'mkGenerated' for the refusals.
+withGenerated ∷ (Bounded m, Enum m, NFData m) ⇒ GeneratorSpec m → (GeneratedError → r) → (∀ s. GeneratedSource s → r) → r
+withGenerated spec refused made = either refused made (mkGenerated spec)
 
 -- | Make a function source, or the first refusal. The materials are every value of @m@ from 'minBound' to 'maxBound', counted
 -- before any is named, so a type with more than 4,095 values is refused without mapping them. The type's @Enum@ must number
--- its values consecutively. Neither the sky-level function nor the chunk function is called.
-mkGenerated ∷ ∀ m. (Bounded m, Enum m) ⇒ GeneratorSpec m → Either GeneratedError GeneratedSource
+-- its values consecutively. Neither the sky-level function nor the chunk function is called. The brand @s@ is the caller's to
+-- choose here; "Hetoimasia.Terrain.Generated" offers only 'withGenerated', which chooses it fresh.
+mkGenerated ∷ ∀ m s. (Bounded m, Enum m, NFData m) ⇒ GeneratorSpec m → Either GeneratedError (GeneratedSource s)
 mkGenerated spec = do
   let values = take (maxAuthoredMaterials + 1) [minBound .. maxBound ∷ m]
   if length values > maxAuthoredMaterials then Left (GeneratedTooManyMaterials maxAuthoredMaterials) else pure ()
@@ -221,7 +234,6 @@ mkGenerated spec = do
       , gsBelow = CornerSolid (table ! position (genBelowMaterial spec)) (keyCorner (generatedShapeKey FullBlock))
       , gsLowest = lowest
       , gsHighest = highest
-      , gsFingerprint = declarationFingerprint identifiers (table ! position (genBelowMaterial spec)) lowest highest
       , gsSky = genSkyLevel spec
       , gsChunk = \region x y → map (raw position) (genChunk spec region x y)
       }
@@ -240,14 +252,7 @@ mkGenerated spec = do
       | otherwise = Right (fromInteger value ∷ Int64)
     raw position = \case
       AirStretch thickness → RawAir thickness
-      SolidStretch thickness material shape → material `seq` RawSolid thickness (position material) (generatedShapeKey shape)
-
--- | A hash of what makes a chunk this source's: FNV-1a over the declared identifiers, the below material and the levels.
-declarationFingerprint ∷ [MaterialId] → MaterialId → Int64 → Int64 → Word64
-declarationFingerprint materials below lowest highest = foldl' step 14695981039346656037 text
-  where
-    text = concatMap ((<> "\0") . materialIdString) materials <> materialIdString below <> "\0" <> show (lowest, highest)
-    step h c = (h `xor` fromIntegral (ord c)) * 1099511628211
+      SolidStretch thickness material shape → material `deepseq` RawSolid thickness (position material) (generatedShapeKey shape)
 
 -- ---------------------------------------------------------------------------
 -- Packed chunks
@@ -258,25 +263,28 @@ data Runs = NoRuns | Runs !Int !Cell !Runs
 
 -- | One chunk's 256 columns as the runs of their stretches, with the chunk's region. The runs are the chunk function's answer
 -- after the checks of 'packChunk'; air above a column's last stretch is a run of air.
-data PackedChunk = PackedChunk
+data PackedChunk s = PackedChunk
   { chunkRegion ∷ !RegionCoord
-  , chunkFingerprint ∷ !Word64
   , chunkColumns ∷ !(Array Int Runs)
   }
 
+type role PackedChunk nominal
+
 -- | The packed chunks a caller holds, by region.
-newtype Chunks = Chunks (Map RegionCoord PackedChunk)
+newtype Chunks s = Chunks (Map RegionCoord (PackedChunk s))
+
+type role Chunks nominal
 
 -- | No chunk held.
-noChunks ∷ Chunks
+noChunks ∷ Chunks s
 noChunks = Chunks Map.empty
 
 -- | Hold a packed chunk; a chunk already held for its region is replaced.
-holdChunk ∷ PackedChunk → Chunks → Chunks
+holdChunk ∷ PackedChunk s → Chunks s → Chunks s
 holdChunk chunk (Chunks held) = Chunks (Map.insert (chunkRegion chunk) chunk held)
 
 -- | The regions held, ascending.
-heldRegions ∷ Chunks → [RegionCoord]
+heldRegions ∷ Chunks s → [RegionCoord]
 heldRegions (Chunks held) = Map.keys held
 
 -- | Why a chunk was not packed. Every failure but the first two names the column of the chunk, as a world column; a chunk that fails yields no cells.
@@ -309,22 +317,22 @@ regionSupported (RegionCoord rx ry rz) = inside 16 rx && inside 16 ry && inside 
 -- at or above the highest, and when it holds a solid at or above its sky level. The first failure is returned and no cell of the
 -- chunk exists. The whole answer of the function for the chunk is forced before a result returns, so an exception it throws
 -- surfaces at this call.
-packChunk ∷ GeneratedSource → RegionCoord → Either ChunkFailure PackedChunk
+packChunk ∷ GeneratedSource s → RegionCoord → Either ChunkFailure (PackedChunk s)
 packChunk g region@(RegionCoord rx ry rz)
   | not (regionSupported region) = Left (ChunkOutsideSupported region)
   | otherwise = columns 0 []
   where
     base = toInteger rz * 32
-    columns ∷ Int → [Runs] → Either ChunkFailure PackedChunk
+    columns ∷ Int → [Runs] → Either ChunkFailure (PackedChunk s)
     columns !index acc
-      | index == 256 = Right $! PackedChunk region (gsFingerprint g) (listArray (0, 255) (reverse acc))
+      | index == 256 = Right $! PackedChunk region (listArray (0, 255) (reverse acc))
       | otherwise = do
           let (lx, ly) = index `divMod` 16
               column = Column (AxisCoord (rx * 16 + fromIntegral lx)) (AxisCoord (ry * 16 + fromIntegral ly))
           runs ← packColumn g base region column (fromIntegral lx) (fromIntegral ly)
           columns (index + 1) (runs : acc)
 
-packColumn ∷ GeneratedSource → Integer → RegionCoord → Column → Word8 → Word8 → Either ChunkFailure Runs
+packColumn ∷ GeneratedSource s → Integer → RegionCoord → Column → Word8 → Word8 → Either ChunkFailure Runs
 packColumn g base region column lx ly
   | sky < lowest || sky > highest = Left (SkyOutsideLevels column)
   | otherwise = walk 0 [] (gsChunk g region lx ly)
@@ -378,16 +386,18 @@ data GroundFailure
   deriving stock (Eq, Show)
 
 -- | A function source together with the chunks its caller holds: what a read takes in place of a recipe's 'Source'.
-data HeldSource = HeldSource !GeneratedSource !Chunks
+data HeldSource s = HeldSource !(GeneratedSource s) !(Chunks s)
+
+type role HeldSource nominal
 
 -- | What one level of ground holds: a cell, or the failure that keeps it from being known.
 data GroundCell = Got !Cell | Blocked !GroundFailure
 
 -- | One column of a held source: where its chunks are and its sky level, which is the function's own answer and is read
 -- only by a level between the stated levels.
-data View = View
-  { viewGenerated ∷ !GeneratedSource
-  , viewChunks ∷ !Chunks
+data View s = View
+  { viewGenerated ∷ !(GeneratedSource s)
+  , viewChunks ∷ !(Chunks s)
   , viewColumn ∷ !Column
   , viewRegionX ∷ !Int64
   , viewRegionY ∷ !Int64
@@ -395,7 +405,7 @@ data View = View
   , viewSky ∷ Integer
   }
 
-view ∷ HeldSource → Column → View
+view ∷ HeldSource s → Column → View s
 view (HeldSource g chunks) column@(Column (AxisCoord x) (AxisCoord y)) =
   View
     { viewGenerated = g
@@ -412,7 +422,7 @@ view (HeldSource g chunks) column@(Column (AxisCoord x) (AxisCoord y)) =
 
 -- | The untouched ground around level @z@: @(lo, hi, ground)@ with @lo <= z < hi@, and the cells of that run all equal. Below the
 -- lowest level, at or above the highest and at or above the sky level the run is answered without a chunk.
-baseStep ∷ View → Int64 → (Int64, Int64, GroundCell)
+baseStep ∷ View s → Int64 → (Int64, Int64, GroundCell)
 baseStep v z
   | z < lowest = (bottomLevel, lowest, Got (gsBelow g))
   | z >= highest = (highest, topExclusive, Got Air)
@@ -420,10 +430,7 @@ baseStep v z
   | z >= skyLevel = (skyLevel, topExclusive, Got Air)
   | otherwise = case Map.lookup region held of
       Nothing → (chunkBase, chunkBase + 32, Blocked (ChunkNeeded region))
-      Just chunk
-        | chunkFingerprint chunk == gsFingerprint g → runAt chunkBase (chunkColumns chunk ! viewIndex v)
-        -- a chunk another source packed is not this source's chunk
-        | otherwise → (chunkBase, chunkBase + 32, Blocked (ChunkNeeded region))
+      Just chunk → runAt chunkBase (chunkColumns chunk ! viewIndex v)
   where
     g = viewGenerated v
     Chunks held = viewChunks v
@@ -455,10 +462,10 @@ resolve source = \case
 
 -- | One level of a column under the retained runs of a 'Replaced': the run of constant content around it, ending at the nearest
 -- boundary of the ground and of the retained runs.
-groundStep ∷ HeldSource → Column → Changes → Int64 → (Int64, Int64, GroundCell)
+groundStep ∷ HeldSource s → Column → Changes → Int64 → (Int64, Int64, GroundCell)
 groundStep held column changes = stepWith (view held column) (replacedSpan (replacedIn changes column))
 
-stepWith ∷ View → (Int64 → Span ChangeRun) → Int64 → (Int64, Int64, GroundCell)
+stepWith ∷ View s → (Int64 → Span ChangeRun) → Int64 → (Int64, Int64, GroundCell)
 stepWith v retained z = case spanValue r >>= independent of
   -- a retained run that fixes its own cell ends where it ends, whatever the ground under it
   Just cell → (spanLo r, spanHi r, Got cell)
@@ -481,24 +488,27 @@ answer = \case
   Blocked failure → Left failure
 
 -- | The cell at a tile's level.
-groundCellAt ∷ HeldSource → Changes → Column → Int64 → Either GroundFailure Cell
+groundCellAt ∷ HeldSource s → Changes → Column → Int64 → Either GroundFailure Cell
 groundCellAt held changes column z = let (_, _, ground) = groundStep held column changes z in answer ground
 
 -- | A run answer so far: ascending runs, ended by 'Done' or by the level that cannot be answered. Runs are produced one at a time.
-data Stream = Done | Emit !Int64 !Int64 !Cell Stream | Halt !GroundFailure
+-- The end of a run is not forced until it is read: a consumer that refuses a run at its first level, as one past the run limit,
+-- never evaluates the levels after it.
+data Stream = Done | Emit !Int64 Int64 !Cell Stream | Halt !GroundFailure
 
--- | Adjacent runs of one cell, joined.
+-- | Adjacent runs of one cell, joined. A run's head is known as soon as its first level is; where it ends is found only when it
+-- is asked for.
 coalesceStream ∷ Stream → Stream
 coalesceStream = \case
-  Emit a b c later → join a b c later
+  Emit a b c later → let (end, rest) = extend b c later in Emit a end c (coalesceStream rest)
   other → other
   where
-    join a b c later = case later of
-      Emit b' e c' rest | b == b' && c == c' → join a e c rest
-      _ → Emit a b c (coalesceStream later)
+    extend b c later = case later of
+      Emit b' e c' rest | b == b' && c == c' → extend e c rest
+      _ → (b, later)
 
 -- | The coalesced runs covering @[lo, hi)@ of a column under a 'Changes', ascending.
-groundRuns ∷ HeldSource → Column → Changes → Int64 → Int64 → Stream
+groundRuns ∷ HeldSource s → Column → Changes → Int64 → Int64 → Stream
 groundRuns held column changes lo hi = coalesceStream (go lo)
   where
     step = groundStep held column changes
@@ -512,7 +522,7 @@ groundRuns held column changes lo hi = coalesceStream (go lo)
 type Retained = [(Int64, Int64, ChangeRun)]
 
 -- | 'groundRuns' under retained runs given as a list instead of a 'Changes'.
-groundRunsUnder ∷ HeldSource → Column → Int64 → Int64 → Retained → Stream
+groundRunsUnder ∷ HeldSource s → Column → Int64 → Int64 → Retained → Stream
 groundRunsUnder held column lo hi = coalesceStream . go lo
   where
     v = view held column
@@ -552,13 +562,13 @@ highestWith step bottom = go
                 Got cell → Right (Just (z, cell))
 
 -- | The highest solid cell of a column under a 'Changes'.
-groundHighest ∷ HeldSource → Column → Changes → Either GroundFailure (Maybe (Int64, Cell))
+groundHighest ∷ HeldSource s → Column → Changes → Either GroundFailure (Maybe (Int64, Cell))
 groundHighest held column changes = highestWith (groundStep held column changes) bottomLevel topExclusive
 
 -- | The highest solid cell of a column whose retained runs are a list (as 'Hetoimasia.Terrain.Query.highestOccupiedOf' takes
 -- them), under an optional ceiling: levels at or above @Just ceiling@ that no run covers are air. A part that cannot be read
 -- (its ground is not held) fails the answer only when no higher part holds a solid cell: a solid cell above it decides first.
-groundHighestOf ∷ HeldSource → Column → Maybe Int64 → [(Int64, Int64, ChangeRun)] → Either GroundFailure (Maybe (Int64, Cell))
+groundHighestOf ∷ HeldSource s → Column → Maybe Int64 → [(Int64, Int64, ChangeRun)] → Either GroundFailure (Maybe (Int64, Cell))
 groundHighestOf held column ceilingMay = go bottomLevel (Right Nothing)
   where
     ceiling' = maybe topExclusive (min topExclusive) ceilingMay
@@ -569,13 +579,17 @@ groundHighestOf held column ceilingMay = go bottomLevel (Right Nothing)
     above higher lower = case higher of
       Right Nothing → lower
       _ → higher
-    -- @found@ is the answer of everything below @from@, which no run reaches
-    go from found [] = above (between from ceiling') found
-    go from found ((lo, hi, run) : rest) =
+    -- @found@ is the answer of everything below @from@, which no run reaches, and is always evaluated: a part is read once, as
+    -- it is passed, and what is kept of the parts below is one answer. A part that decides drops everything below it unread.
+    go !from !found [] = above (between from ceiling') found
+    go !from !found ((lo, hi, run) : rest) =
       let start = max from lo
-          gap = between from (min start ceiling')
-          inside = if hi > start then within start hi run else Right Nothing
-       in go (max from hi) (above inside (above gap found)) rest
+          next = max from hi
+       in case if hi > start then within start hi run else Right Nothing of
+            Right Nothing → case between from (min start ceiling') of
+              Right Nothing → go next found rest
+              decided → go next decided rest
+            decided → go next decided rest
     within lo hi = \case
       Tagged ReplaceAir → Right Nothing
       Tagged (ReplaceMask mask)

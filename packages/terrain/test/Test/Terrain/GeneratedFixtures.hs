@@ -24,7 +24,9 @@ module Test.Terrain.GeneratedFixtures
 
     -- * Making and holding
   , specOf
-  , source
+  , withSource
+  , made
+  , onHeld
   , pack
   , holdAll
   , heldOf
@@ -39,6 +41,7 @@ module Test.Terrain.GeneratedFixtures
   , cellsToRuns
   ) where
 
+import Control.DeepSeq (NFData (..))
 import Data.Proxy (Proxy (..))
 import Data.Word (Word8)
 import GHC.TypeLits (KnownNat, Nat, natVal)
@@ -51,6 +54,9 @@ import Hetoimasia.Terrain.Shape (mkCornerMask)
 -- | The game's own material type of the examples.
 data Mat = Stone | Dirt | Grass | Moss
   deriving stock (Eq, Show, Bounded, Enum)
+
+instance NFData Mat where
+  rnf material = material `seq` ()
 
 -- | The mapping a game supplies: one identifier per material.
 matName ∷ Mat → String
@@ -67,6 +73,9 @@ newtype Wide (n ∷ Nat) = Wide Int
 instance KnownNat n ⇒ Bounded (Wide n) where
   minBound = Wide 0
   maxBound = Wide (fromIntegral (natVal (Proxy ∷ Proxy n)) - 1)
+
+instance NFData (Wide n) where
+  rnf (Wide i) = rnf i
 
 instance Enum (Wide n) where
   toEnum = Wide
@@ -113,12 +122,20 @@ specOf lowest highest sky chunk =
     , genChunk = chunk
     }
 
--- | The source of a spec, or the failure of the example.
-source ∷ GeneratorSpec Mat → GeneratedSource
-source = must . mkGenerated
+-- | What the continuation makes of the source of a spec, or the failure of the example.
+withSource ∷ ∀ r. GeneratorSpec Mat → (∀ s. GeneratedSource s → r) → r
+withSource spec = withGenerated spec (error . ("the source was refused: " <>) . show)
+
+-- | What the continuation makes of the source of a spec, or why the source was refused.
+made ∷ ∀ r. GeneratorSpec Mat → (∀ s. GeneratedSource s → r) → Either GeneratedError r
+made spec k = withGenerated spec Left (Right . k)
+
+-- | What the continuation makes of the source of a generator, held with the chunks of these regions.
+onHeld ∷ ∀ r. Gen → [(Integer, Integer, Integer)] → (∀ s. HeldSource s → r) → r
+onHeld gen regions k = withSource (gSpec gen) (\g → k (heldOf g regions))
 
 -- | Pack one chunk, or the failure of the example.
-pack ∷ GeneratedSource → (Integer, Integer, Integer) → PackedChunk
+pack ∷ GeneratedSource s → (Integer, Integer, Integer) → PackedChunk s
 pack g (rx, ry, rz) = must (packChunk g (RegionCoord (fromInteger rx) (fromInteger ry) (fromInteger rz)))
 
 -- | The region of a world column and level.
@@ -126,11 +143,11 @@ regionOf ∷ Integer → Integer → Integer → (Integer, Integer, Integer)
 regionOf x y z = (x `div` 16, y `div` 16, z `div` 32)
 
 -- | The chunks of these regions, packed and held.
-holdAll ∷ GeneratedSource → [(Integer, Integer, Integer)] → Chunks
+holdAll ∷ GeneratedSource s → [(Integer, Integer, Integer)] → Chunks s
 holdAll g = foldr (holdChunk . pack g) noChunks
 
 -- | A source with the chunks of these regions held.
-heldOf ∷ GeneratedSource → [(Integer, Integer, Integer)] → HeldSource
+heldOf ∷ GeneratedSource s → [(Integer, Integer, Integer)] → HeldSource s
 heldOf g regions = holding g (holdAll g regions)
 
 -- | The chunk of a level below the lowest level 0: 32 levels of the named full block.

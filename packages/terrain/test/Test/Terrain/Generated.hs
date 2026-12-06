@@ -8,6 +8,7 @@
 -- the harness in "Test.Support.ExternalClient".
 module Test.Terrain.Generated (spec) where
 
+import Control.DeepSeq (NFData (..))
 import Control.Exception (ErrorCall (..), evaluate)
 import Control.Monad (forM_)
 import Data.Proxy (Proxy (..))
@@ -37,13 +38,16 @@ spec = describe "Function source" $ do
   changesSpec
   clientSpec
 
--- | A material type whose 'Enum' ignores its argument, so the position of a material does not force the material.
-data Lone = Lone
+-- | A material type whose 'Enum' ignores its payload, so the position of a material forces none of it.
+data Tag = Tag ()
   deriving stock (Bounded)
 
-instance Enum Lone where
+instance Enum Tag where
   fromEnum _ = 0
-  toEnum _ = Lone
+  toEnum _ = Tag ()
+
+instance NFData Tag where
+  rnf (Tag payload) = rnf payload
 
 limitless ∷ ChangeLimits
 limitless = ChangeLimits 1000000
@@ -83,55 +87,62 @@ highestStated at lo hi =
 groundSpec ∷ Spec
 groundSpec = describe "answers from held chunks" $
   forM_ [flat, shaped, features] $ \gen → describe (gName gen) $ do
-    let g = source (gSpec gen)
-        columns = [(0, 0), (5, 7), (-1, 17), (35, -20), (2, 3)]
-        held = heldOf g [regionOf x y z | (x, y) ← columns, z ← [-1, 0]]
+    let columns = [(0, 0), (5, 7), (-1, 17), (35, -20), (2, 3)]
         (lo, hi) = (-4, 101)
         levels = [lo .. hi - 1]
+        -- each example reads one source, held with the chunks of every column it reads
+        held ∷ ∀ r. (∀ s. HeldSource s → r) → r
+        held = onHeld gen [regionOf x y z | (x, y) ← columns, z ← [-1, 0]]
 
     forM_ [("without changes", emptyChanges, const id), ("with changes", touched columns, touchedAt)] $ \(label, changes, effect) →
       describe label $ do
         let stated x y z = effect z (gAt gen x y z)
 
         it "answers each cell with the stated cell" $
-          forM_ columns $ \(x, y) →
-            forM_ levels $ \z →
-              (z, cellAt held changes (tile x y z)) `shouldBe` (z, Right (stated x y z))
+          held $ \h →
+            forM_ columns $ \(x, y) →
+              forM_ levels $ \z →
+                (z, cellAt h changes (tile x y z)) `shouldBe` (z, Right (stated x y z))
 
         it "answers a column range with the stated cells, coalesced" $
-          forM_ columns $ \(x, y) →
-            fmap (fmap runsOf) (columnRuns defaultQueryLimits held changes (col x y) (rng lo hi))
-              `shouldBe` Right (Right (cellsToRuns [(z, stated x y z) | z ← levels]))
+          held $ \h →
+            forM_ columns $ \(x, y) →
+              fmap (fmap runsOf) (columnRuns defaultQueryLimits h changes (col x y) (rng lo hi))
+                `shouldBe` Right (Right (cellsToRuns [(z, stated x y z) | z ← levels]))
 
         it "answers the highest occupied cell" $
-          forM_ columns $ \(x, y) →
-            fmap occupantOf (highestOccupied held changes (col x y)) `shouldBe` Right (highestStated (stated x y) lo hi)
+          held $ \h →
+            forM_ columns $ \(x, y) →
+              fmap occupantOf (highestOccupied h changes (col x y)) `shouldBe` Right (highestStated (stated x y) lo hi)
 
         it "materializes the stated cells" $
-          forM_ columns $ \(x, y) →
-            case materialize 256 held changes emptyPalette emptyResident (col x y) (rng lo hi) of
-              Right (Right (palette, resident)) →
-                forM_ levels $ \z →
-                  (z, residentCell palette resident (tile x y z)) `shouldBe` (z, Right (Just (stated x y z)))
-              other → expectationFailure ("materialize did not answer: " <> either show (either show (const "answered")) other)
+          held $ \h →
+            forM_ columns $ \(x, y) →
+              case materialize 256 h changes emptyPalette emptyResident (col x y) (rng lo hi) of
+                Right (Right (palette, resident)) →
+                  forM_ levels $ \z →
+                    (z, residentCell palette resident (tile x y z)) `shouldBe` (z, Right (Just (stated x y z)))
+                other → expectationFailure ("materialize did not answer: " <> either show (either show (const "answered")) other)
 
 makingSpec ∷ Spec
 makingSpec = describe "making a source" $ do
   let plain = specOf 0 64 (const 10) (\_ _ _ → [])
+      refusal ∷ Either e a → Maybe e
       refusal = either Just (const Nothing)
       past = axisMaxValue + 1
+      levelsOf source = made source (\g → (generatedLowest g, generatedHighest g))
 
   it "declares every value of the material type, in the type's order" $
-    fmap generatedMaterials (mkGenerated plain) `shouldBe` Right (map (must . mkMaterialId) ["stone", "dirt", "grass", "moss"])
+    made plain generatedMaterials `shouldBe` Right (map (must . mkMaterialId) ["stone", "dirt", "grass", "moss"])
 
   it "calls neither the sky-level function nor the chunk function" $ do
     let calling = specOf 0 64 (error "the sky-level function was called") (error "the chunk function was called")
-    refusal (mkGenerated calling) `shouldBe` Nothing
+    refusal (made calling (const ())) `shouldBe` Nothing
 
   it "accepts 4,095 materials and refuses 4,096" $ do
-    let wide ∷ ∀ n. KnownNat n ⇒ Proxy n → Either GeneratedError GeneratedSource
+    let wide ∷ ∀ n. KnownNat n ⇒ Proxy n → Either GeneratedError Int
         wide _ =
-          mkGenerated
+          withGenerated
             GeneratorSpec
               { genMaterialName = named
               , genBelowMaterial = Wide 0
@@ -140,34 +151,34 @@ makingSpec = describe "making a source" $ do
               , genSkyLevel = const 0
               , genChunk = \_ _ _ → []
               }
+            Left
+            (Right . length . generatedMaterials)
           where
             named ∷ Wide n → String
             named (Wide i) = "material" <> show i
-    fmap (length . generatedMaterials) (wide (Proxy ∷ Proxy 4095)) `shouldBe` Right 4095
+    wide (Proxy ∷ Proxy 4095) `shouldBe` Right 4095
     refusal (wide (Proxy ∷ Proxy 4096)) `shouldBe` Just (GeneratedTooManyMaterials 4095)
 
   it "refuses a mapping that yields an invalid identifier" $
-    refusal (mkGenerated plain {genMaterialName = \m → if m == Dirt then "" else matName m}) `shouldBe` Just (GeneratedInvalidMaterialId 1 EmptyMaterialId)
+    refusal (made plain {genMaterialName = \m → if m == Dirt then "" else matName m} (const ())) `shouldBe` Just (GeneratedInvalidMaterialId 1 EmptyMaterialId)
 
   it "refuses a mapping that yields a duplicate identifier" $
-    refusal (mkGenerated plain {genMaterialName = \m → if m == Moss then "dirt" else matName m}) `shouldBe` Just (GeneratedDuplicateMaterialId 3 "dirt")
+    refusal (made plain {genMaterialName = \m → if m == Moss then "dirt" else matName m} (const ())) `shouldBe` Just (GeneratedDuplicateMaterialId 3 "dirt")
 
   it "refuses a lowest level above the highest" $
-    refusal (mkGenerated plain {genLowest = 5, genHighest = 4}) `shouldBe` Just (GeneratedLowestAboveHighest 5 4)
+    refusal (made plain {genLowest = 5, genHighest = 4} (const ())) `shouldBe` Just (GeneratedLowestAboveHighest 5 4)
 
   it "accepts a lowest level equal to the highest" $
-    fmap generatedLowest (mkGenerated plain {genLowest = 5, genHighest = 5}) `shouldBe` Right 5
+    made plain {genLowest = 5, genHighest = 5} generatedLowest `shouldBe` Right 5
 
   it "refuses a level outside the supported levels, and accepts the supported extremes" $ do
-    refusal (mkGenerated plain {genLowest = axisMinValue - 1}) `shouldBe` Just (GeneratedLowestOutside (axisMinValue - 1))
-    refusal (mkGenerated plain {genLowest = 0, genHighest = past + 1}) `shouldBe` Just (GeneratedHighestOutside (past + 1))
-    refusal (mkGenerated plain {genLowest = past + 1, genHighest = past + 1}) `shouldBe` Just (GeneratedLowestOutside (past + 1))
+    refusal (made plain {genLowest = axisMinValue - 1} (const ())) `shouldBe` Just (GeneratedLowestOutside (axisMinValue - 1))
+    refusal (made plain {genLowest = 0, genHighest = past + 1} (const ())) `shouldBe` Just (GeneratedHighestOutside (past + 1))
+    refusal (made plain {genLowest = past + 1, genHighest = past + 1} (const ())) `shouldBe` Just (GeneratedLowestOutside (past + 1))
     -- the lowest level is the first that may vary, so it is a supported level; the highest is an exclusive endpoint
-    refusal (mkGenerated plain {genLowest = past, genHighest = past}) `shouldBe` Just (GeneratedLowestOutside past)
-    fmap (\g → (generatedLowest g, generatedHighest g)) (mkGenerated plain {genLowest = axisMaxValue, genHighest = past})
-      `shouldBe` Right (axisMaxValue, past)
-    fmap (\g → (generatedLowest g, generatedHighest g)) (mkGenerated plain {genLowest = axisMinValue, genHighest = past})
-      `shouldBe` Right (axisMinValue, past)
+    refusal (made plain {genLowest = past, genHighest = past} (const ())) `shouldBe` Just (GeneratedLowestOutside past)
+    levelsOf plain {genLowest = axisMaxValue, genHighest = past} `shouldBe` Right (axisMaxValue, past)
+    levelsOf plain {genLowest = axisMinValue, genHighest = past} `shouldBe` Right (axisMinValue, past)
 
 -- | The failure of packing a chunk, if any.
 failureOf ∷ Either ChunkFailure a → Maybe ChunkFailure
@@ -177,250 +188,259 @@ packingSpec ∷ Spec
 packingSpec = describe "packing a chunk" $ do
   let region rz = RegionCoord 1 (-1) (fromInteger rz)
       columnOf = col 19 (-11)
-      -- The chunk of region (1, -1, rz) with its column at local (3, 5) given by the example; every other column holds
-      -- only what the stated levels require.
+      -- The failure of packing the chunk of region (1, -1, rz), with its column at local (3, 5) given by the example; every
+      -- other column holds only what the stated levels require.
+      withColumn ∷ Integer → Integer → Integer → [Stretch Mat] → Integer → Maybe ChunkFailure
       withColumn lowest highest sky stretches rz =
-        packChunk
-          ( source
-              ( specOf
-                  lowest
-                  highest
-                  (\c → if c == columnOf then sky else lowest)
-                  (\_ lx ly → if (lx, ly) == (3, 5) then stretches else required lowest rz)
-              )
-          )
-          (region rz)
+        withSource
+          (specOf lowest highest (\c → if c == columnOf then sky else lowest) (\_ lx ly → if (lx, ly) == (3, 5) then stretches else required lowest rz))
+          (\g → failureOf (packChunk g (region rz)))
       required lowest rz = case max 0 (min 32 (lowest - rz * 32)) of
         0 → []
         n → [SolidStretch (fromInteger n) Stone FullBlock]
       belowGround = [SolidStretch 32 Stone FullBlock]
 
   it "accepts a column whose stretches fill the chunk exactly" $
-    failureOf (withColumn 0 64 32 [SolidStretch 20 Dirt FullBlock, SolidStretch 12 Stone FullBlock] 0) `shouldBe` Nothing
+    withColumn 0 64 32 [SolidStretch 20 Dirt FullBlock, SolidStretch 12 Stone FullBlock] 0 `shouldBe` Nothing
 
   it "fails a column whose stretches pass the top of the chunk, naming the column" $ do
-    failureOf (withColumn 0 64 40 [SolidStretch 20 Dirt FullBlock, AirStretch 13] 0) `shouldBe` Just (StretchesPastTop columnOf)
-    failureOf (withColumn 0 64 40 [AirStretch maxBound, AirStretch 1] 0) `shouldBe` Just (StretchesPastTop columnOf)
+    withColumn 0 64 40 [SolidStretch 20 Dirt FullBlock, AirStretch 13] 0 `shouldBe` Just (StretchesPastTop columnOf)
+    withColumn 0 64 40 [AirStretch maxBound, AirStretch 1] 0 `shouldBe` Just (StretchesPastTop columnOf)
 
   it "accepts a solid that ends at the sky level and fails one above it" $ do
-    failureOf (withColumn 0 64 10 [SolidStretch 10 Dirt FullBlock] 0) `shouldBe` Nothing
-    failureOf (withColumn 0 64 10 [SolidStretch 11 Dirt FullBlock] 0) `shouldBe` Just (SolidAboveSky columnOf)
-    failureOf (withColumn 0 64 5 [AirStretch 5, SolidStretch 1 Dirt FullBlock] 0) `shouldBe` Just (SolidAboveSky columnOf)
+    withColumn 0 64 10 [SolidStretch 10 Dirt FullBlock] 0 `shouldBe` Nothing
+    withColumn 0 64 10 [SolidStretch 11 Dirt FullBlock] 0 `shouldBe` Just (SolidAboveSky columnOf)
+    withColumn 0 64 5 [AirStretch 5, SolidStretch 1 Dirt FullBlock] 0 `shouldBe` Just (SolidAboveSky columnOf)
 
   it "accepts the sky level at the stated levels and fails one outside them" $ do
-    failureOf (withColumn 0 64 0 [] 0) `shouldBe` Nothing
-    failureOf (withColumn 0 64 64 [] 0) `shouldBe` Nothing
-    failureOf (withColumn 0 64 (-1) [] 0) `shouldBe` Just (SkyOutsideLevels columnOf)
-    failureOf (withColumn 0 64 65 [] 0) `shouldBe` Just (SkyOutsideLevels columnOf)
+    withColumn 0 64 0 [] 0 `shouldBe` Nothing
+    withColumn 0 64 64 [] 0 `shouldBe` Nothing
+    withColumn 0 64 (-1) [] 0 `shouldBe` Just (SkyOutsideLevels columnOf)
+    withColumn 0 64 65 [] 0 `shouldBe` Just (SkyOutsideLevels columnOf)
 
   it "accepts the named material as a full block below the lowest level" $
-    failureOf (withColumn 0 64 0 belowGround (-1)) `shouldBe` Nothing
+    withColumn 0 64 0 belowGround (-1) `shouldBe` Nothing
 
   it "fails anything else below the lowest level, naming the column" $ do
-    failureOf (withColumn 0 64 0 [SolidStretch 31 Stone FullBlock] (-1)) `shouldBe` Just (ContradictsLevels columnOf)
-    failureOf (withColumn 0 64 0 [SolidStretch 32 Dirt FullBlock] (-1)) `shouldBe` Just (ContradictsLevels columnOf)
-    failureOf (withColumn 0 64 0 [SolidStretch 32 Stone RampN] (-1)) `shouldBe` Just (ContradictsLevels columnOf)
-    failureOf (withColumn 0 64 0 [AirStretch 32] (-1)) `shouldBe` Just (ContradictsLevels columnOf)
-    failureOf (withColumn 0 64 0 [] (-1)) `shouldBe` Just (ContradictsLevels columnOf)
+    withColumn 0 64 0 [SolidStretch 31 Stone FullBlock] (-1) `shouldBe` Just (ContradictsLevels columnOf)
+    withColumn 0 64 0 [SolidStretch 32 Dirt FullBlock] (-1) `shouldBe` Just (ContradictsLevels columnOf)
+    withColumn 0 64 0 [SolidStretch 32 Stone RampN] (-1) `shouldBe` Just (ContradictsLevels columnOf)
+    withColumn 0 64 0 [AirStretch 32] (-1) `shouldBe` Just (ContradictsLevels columnOf)
+    withColumn 0 64 0 [] (-1) `shouldBe` Just (ContradictsLevels columnOf)
 
   it "checks the promise below the lowest level in a chunk that straddles it, the implied air included" $ do
-    failureOf (withColumn 10 64 20 [SolidStretch 10 Stone FullBlock, SolidStretch 5 Dirt FullBlock] 0) `shouldBe` Nothing
-    failureOf (withColumn 10 64 20 [SolidStretch 8 Stone FullBlock] 0) `shouldBe` Just (ContradictsLevels columnOf)
-    failureOf (withColumn 10 64 20 [AirStretch 3, SolidStretch 10 Stone FullBlock] 0) `shouldBe` Just (ContradictsLevels columnOf)
+    withColumn 10 64 20 [SolidStretch 10 Stone FullBlock, SolidStretch 5 Dirt FullBlock] 0 `shouldBe` Nothing
+    withColumn 10 64 20 [SolidStretch 8 Stone FullBlock] 0 `shouldBe` Just (ContradictsLevels columnOf)
+    withColumn 10 64 20 [AirStretch 3, SolidStretch 10 Stone FullBlock] 0 `shouldBe` Just (ContradictsLevels columnOf)
 
   it "fails a solid at or above the highest level, naming the column" $ do
-    failureOf (withColumn 0 10 10 [SolidStretch 10 Dirt FullBlock] 0) `shouldBe` Nothing
-    failureOf (withColumn 0 10 10 [SolidStretch 11 Dirt FullBlock] 0) `shouldBe` Just (ContradictsLevels columnOf)
-    failureOf (withColumn 0 10 10 [AirStretch 10, SolidStretch 1 Dirt FullBlock] 0) `shouldBe` Just (ContradictsLevels columnOf)
+    withColumn 0 10 10 [SolidStretch 10 Dirt FullBlock] 0 `shouldBe` Nothing
+    withColumn 0 10 10 [SolidStretch 11 Dirt FullBlock] 0 `shouldBe` Just (ContradictsLevels columnOf)
+    withColumn 0 10 10 [AirStretch 10, SolidStretch 1 Dirt FullBlock] 0 `shouldBe` Just (ContradictsLevels columnOf)
 
   it "fails a chunk outside the supported levels" $ do
     let outside = RegionCoord 0 0 (2 ^ (57 ∷ Int))
-    failureOf (packChunk (source (specOf 0 64 (const 0) (\_ _ _ → []))) outside) `shouldBe` Just (ChunkOutsideSupported outside)
+    withSource (specOf 0 64 (const 0) (\_ _ _ → [])) (\g → failureOf (packChunk g outside)) `shouldBe` Just (ChunkOutsideSupported outside)
 
-  it "yields no cell of a chunk that failed: a read names the chunk it lacks" $ do
-    let g = source (specOf 0 64 (const 5) (\_ lx ly → if (lx, ly) == (3, 5) then [SolidStretch 10 Dirt FullBlock] else []))
-        failed = packChunk g (region 0)
-        chunks = either (const noChunks) (`holdChunk` noChunks) failed
-    failureOf failed `shouldBe` Just (SolidAboveSky columnOf)
-    cellAt (holding g chunks) emptyChanges (tile 19 (-11) 2) `shouldBe` Left (ChunkNeeded (region 0))
-    cellAt (holding g chunks) emptyChanges (tile 20 (-11) 2) `shouldBe` Left (ChunkNeeded (region 0))
+  it "yields no cell of a chunk that failed: a read names the chunk it lacks" $
+    withSource (specOf 0 64 (const 5) (\_ lx ly → if (lx, ly) == (3, 5) then [SolidStretch 10 Dirt FullBlock] else [])) $ \g → do
+      let failed = packChunk g (region 0)
+          chunks = either (const noChunks) (`holdChunk` noChunks) failed
+      failureOf failed `shouldBe` Just (SolidAboveSky columnOf)
+      cellAt (holding g chunks) emptyChanges (tile 19 (-11) 2) `shouldBe` Left (ChunkNeeded (region 0))
+      cellAt (holding g chunks) emptyChanges (tile 20 (-11) 2) `shouldBe` Left (ChunkNeeded (region 0))
 
   it "raises at the packing when the function throws for one column" $ do
-    let g = source (specOf 0 64 (const 0) (\_ lx ly → if (lx, ly) == (7, 9) then error "no ground here" else []))
-    evaluate (packChunk g (RegionCoord 0 0 1)) `shouldThrow` (\(ErrorCall message) → message == "no ground here")
+    let packing = withSource (specOf 0 64 (const 0) (\_ lx ly → if (lx, ly) == (7, 9) then error "no ground here" else [])) (\g → failureOf (packChunk g (RegionCoord 0 0 1)))
+    evaluate packing `shouldThrow` (\(ErrorCall message) → message == "no ground here")
 
   it "raises at the packing when a stretch names its material by a failing value" $ do
-    let g = source (specOf 0 64 (const 0) (\_ lx _ → if lx == 2 then [SolidStretch 1 (error "no material here") FullBlock] else []))
-    evaluate (packChunk g (RegionCoord 0 0 1)) `shouldThrow` (\(ErrorCall message) → message == "no material here")
+    let packing = withSource (specOf 0 64 (const 0) (\_ lx _ → if lx == 2 then [SolidStretch 1 (error "no material here") FullBlock] else [])) (\g → failureOf (packChunk g (RegionCoord 0 0 1)))
+    evaluate packing `shouldThrow` (\(ErrorCall message) → message == "no material here")
 
-  it "forces a stretch's material even where the type's Enum ignores its argument" $ do
-    let lone =
-          must . mkGenerated $
-            GeneratorSpec
-              { genMaterialName = const "lone"
-              , genBelowMaterial = Lone
-              , genLowest = 0
-              , genHighest = 64
-              , genSkyLevel = const 64
-              , genChunk = \_ _ _ → [SolidStretch 1 (error "material unavailable") FullBlock]
-              }
-    evaluate (packChunk lone (RegionCoord 0 0 0)) `shouldThrow` (\(ErrorCall message) → message == "material unavailable")
+  it "forces a stretch's whole material, though the type's Enum ignores all of it" $ do
+    let tagged material =
+          GeneratorSpec
+            { genMaterialName = const "tag"
+            , genBelowMaterial = Tag ()
+            , genLowest = 0
+            , genHighest = 64
+            , genSkyLevel = const 64
+            , genChunk = \_ _ _ → [SolidStretch 1 material FullBlock]
+            }
+        packing material = withGenerated (tagged material) (error . show) (\g → failureOf (packChunk g (RegionCoord 0 0 0)))
+    evaluate (packing (error "outer material")) `shouldThrow` (\(ErrorCall message) → message == "outer material")
+    evaluate (packing (Tag (error "nested material"))) `shouldThrow` (\(ErrorCall message) → message == "nested material")
 
-  it "does not raise out of a packed chunk" $ do
+  it "does not raise out of a packed chunk" $
     -- packing forced every column, so reading the chunk cannot meet the function, which fails for every other chunk
-    let g = source (specOf 0 64 (const 11) (\r _ _ → if r == RegionCoord 0 0 0 then [SolidStretch 10 Dirt FullBlock] else error "the chunk function was called again"))
-        chunk = must (packChunk g (RegionCoord 0 0 0))
-    cellAt (holding g (holdChunk chunk noChunks)) emptyChanges (tile 15 15 9) `shouldBe` Right (solid "dirt" 15)
-    cellAt (holding g (holdChunk chunk noChunks)) emptyChanges (tile 15 15 10) `shouldBe` Right Air
+    withSource (specOf 0 64 (const 11) (\r _ _ → if r == RegionCoord 0 0 0 then [SolidStretch 10 Dirt FullBlock] else error "the chunk function was called again")) $ \g → do
+      let chunk = must (packChunk g (RegionCoord 0 0 0))
+      cellAt (holding g (holdChunk chunk noChunks)) emptyChanges (tile 15 15 9) `shouldBe` Right (solid "dirt" 15)
+      cellAt (holding g (holdChunk chunk noChunks)) emptyChanges (tile 15 15 10) `shouldBe` Right Air
 
 demandSpec ∷ Spec
 demandSpec = describe "what a read asks the caller for" $ do
-  let gTall = source (gSpec tall)
-      key x y z = (x, y, z)
+  let key x y z = (x, y, z)
       origin = RegionCoord 0 0
-      -- the same ground, with a chunk function that fails for any chunk but those listed
-      guarded gen listed = source (gSpec (forbidding listed gen))
+      limit1 = defaultQueryLimits {limitReturnedRuns = 1}
 
   it "names exactly the chunk a cell needs" $ do
-    cellAt (heldOf gTall [key 0 0 0]) emptyChanges (tile 3 4 40) `shouldBe` Left (ChunkNeeded (origin 1))
-    cellAt (heldOf gTall [key 0 0 0]) emptyChanges (tile 3 4 30) `shouldBe` Right stone15
-    cellAt (heldOf gTall [key 1 0 0]) emptyChanges (tile 3 4 30) `shouldBe` Left (ChunkNeeded (origin 0))
-    cellAt (heldOf gTall []) emptyChanges (tile (-1) 40 10) `shouldBe` Left (ChunkNeeded (RegionCoord (-1) 2 0))
+    onHeld tall [key 0 0 0] $ \h → do
+      cellAt h emptyChanges (tile 3 4 40) `shouldBe` Left (ChunkNeeded (origin 1))
+      cellAt h emptyChanges (tile 3 4 30) `shouldBe` Right stone15
+    onHeld tall [key 1 0 0] $ \h → cellAt h emptyChanges (tile 3 4 30) `shouldBe` Left (ChunkNeeded (origin 0))
+    onHeld tall [] $ \h → cellAt h emptyChanges (tile (-1) 40 10) `shouldBe` Left (ChunkNeeded (RegionCoord (-1) 2 0))
 
-  it "answers cells below the lowest level, at or above the highest and at or above the sky with no chunk" $ do
-    let held = heldOf (guarded tall []) []
-    forM_ [(-40, stone15), (-1, stone15), (64, Air), (100, Air), (127, Air), (128, Air), (5000, Air)] $ \(z, cell) →
-      (z, cellAt held emptyChanges (tile 9 9 z)) `shouldBe` (z, Right cell)
+  it "answers cells below the lowest level, at or above the highest and at or above the sky with no chunk" $
+    onHeld (forbidding [] tall) [] $ \h →
+      forM_ [(-40, stone15), (-1, stone15), (64, Air), (100, Air), (127, Air), (128, Air), (5000, Air)] $ \(z, cell) →
+        (z, cellAt h emptyChanges (tile 9 9 z)) `shouldBe` (z, Right cell)
 
   it "asks for a column read only the chunks its range meets below the sky level and inside the stated levels" $ do
-    let g = guarded tall [key 0 0 0, key 0 0 1]
-        runsOver held lo hi = fmap (fmap runsOf) (columnRuns defaultQueryLimits held emptyChanges (col 3 4) (rng lo hi))
-    runsOver (heldOf g [key 0 0 0, key 0 0 1]) (-10) 100 `shouldBe` Right (Right [(-10, 64, stone15), (64, 100, Air)])
-    runsOver (heldOf g [key 0 0 0, key 0 0 1]) 40 50 `shouldBe` Right (Right [(40, 50, stone15)])
+    let guarded = forbidding [key 0 0 0, key 0 0 1] tall
+        runsOver regions lo hi = onHeld guarded regions (\h → fmap (fmap runsOf) (columnRuns defaultQueryLimits h emptyChanges (col 3 4) (rng lo hi)))
+    runsOver [key 0 0 0, key 0 0 1] (-10) 100 `shouldBe` Right (Right [(-10, 64, stone15), (64, 100, Air)])
+    runsOver [key 0 0 0, key 0 0 1] 40 50 `shouldBe` Right (Right [(40, 50, stone15)])
     -- a range that meets a chunk the caller does not hold names it: the first one missing, going up
-    runsOver (heldOf g [key 0 0 0]) (-10) 100 `shouldBe` Left (ChunkNeeded (origin 1))
-    runsOver (heldOf g [key 0 0 1]) (-10) 100 `shouldBe` Left (ChunkNeeded (origin 0))
-    runsOver (heldOf g [key 0 0 0]) 0 32 `shouldBe` Right (Right [(0, 32, stone15)])
+    runsOver [key 0 0 0] (-10) 100 `shouldBe` Left (ChunkNeeded (origin 1))
+    runsOver [key 0 0 1] (-10) 100 `shouldBe` Left (ChunkNeeded (origin 0))
+    runsOver [key 0 0 0] 0 32 `shouldBe` Right (Right [(0, 32, stone15)])
 
-  it "joins equal runs across a chunk boundary before it applies the run limit" $ do
-    let held = heldOf gTall [key 0 0 0, key 0 0 1]
-        limit1 = defaultQueryLimits {limitReturnedRuns = 1}
-    fmap (fmap runsOf) (columnRuns limit1 held emptyChanges (col 3 4) (rng 0 64)) `shouldBe` Right (Right [(0, 64, stone15)])
-    fmap (fmap runsOf) (columnRuns limit1 held emptyChanges (col 3 4) (rng 0 70)) `shouldBe` Right (Left (TooManyRuns 1))
+  it "joins equal runs across a chunk boundary before it applies the run limit" $
+    onHeld tall [key 0 0 0, key 0 0 1] $ \h → do
+      fmap (fmap runsOf) (columnRuns limit1 h emptyChanges (col 3 4) (rng 0 64)) `shouldBe` Right (Right [(0, 64, stone15)])
+      fmap (fmap runsOf) (columnRuns limit1 h emptyChanges (col 3 4) (rng 0 70)) `shouldBe` Right (Left (TooManyRuns 1))
+
+  it "refuses a run past the run limit where it begins, without reading the levels after it" $ do
+    -- the levels 0 and 1 are fixed by retained cells; level 2 would read the sky level, which fails
+    let unread = flat {gSpec = specOf 0 64 (error "the sky-level function was called") (\_ _ _ → error "the chunk function was called")}
+        retained = [(rng 0 1, Exact (solid "moss" 7)), (rng 1 2, Exact (solid "grass" 3))]
+        changes = must (changesFromRuns limitless [(col 3 4, r, c) | (r, c) ← retained])
+    onHeld unread [] $ \h → do
+      fmap (fmap runsOf) (columnRuns limit1 h changes (col 3 4) (rng 0 3)) `shouldBe` Right (Left (TooManyRuns 1))
+      fmap (fmap runsOf) (columnRunsOf limit1 h (col 3 4) (rng 0 3) retained) `shouldBe` Right (Left (TooManyRuns 1))
 
   it "refuses an oversized range with no chunk held" $
-    columnRuns defaultQueryLimits (heldOf gTall []) emptyChanges (col 0 0) (rng 0 8193) `shouldBe` Right (Left (RangeTooLarge 8193 8192))
+    onHeld tall [] $ \h → columnRuns defaultQueryLimits h emptyChanges (col 0 0) (rng 0 8193) `shouldBe` Right (Left (RangeTooLarge 8193 8192))
 
   it "starts a highest-occupied read at the sky level and asks for one chunk at a time" $ do
     -- the sky is at level 64, the first level of chunk 2: the chunk holding level 63 is chunk 1
-    highestOccupied (heldOf gTall []) emptyChanges (col 3 4) `shouldBe` Left (ChunkNeeded (origin 1))
-    occupantOf <$> highestOccupied (heldOf (guarded tall [key 0 0 1]) [key 0 0 1]) emptyChanges (col 3 4) `shouldBe` Right (Just (63, "stone", 15))
-    let open = source (gSpec tallOpen)
-    highestOccupied (heldOf open [key 0 0 1]) emptyChanges (col 3 4) `shouldBe` Left (ChunkNeeded (origin 0))
-    occupantOf <$> highestOccupied (heldOf open [key 0 0 0, key 0 0 1]) emptyChanges (col 3 4) `shouldBe` Right (Just (31, "stone", 15))
+    onHeld tall [] $ \h → highestOccupied h emptyChanges (col 3 4) `shouldBe` Left (ChunkNeeded (origin 1))
+    onHeld (forbidding [key 0 0 1] tall) [key 0 0 1] $ \h →
+      occupantOf <$> highestOccupied h emptyChanges (col 3 4) `shouldBe` Right (Just (63, "stone", 15))
+    onHeld tallOpen [key 0 0 1] $ \h → highestOccupied h emptyChanges (col 3 4) `shouldBe` Left (ChunkNeeded (origin 0))
+    onHeld tallOpen [key 0 0 0, key 0 0 1] $ \h →
+      occupantOf <$> highestOccupied h emptyChanges (col 3 4) `shouldBe` Right (Just (31, "stone", 15))
 
   it "ends a highest-occupied read at the lowest level, where the named material answers" $ do
-    let held = heldOf (guarded allAir []) []
-        removeAt z = must (changesFromRuns limitless [(col 3 4, rng z (z + 1), Tagged ReplaceAir)])
-    occupantOf <$> highestOccupied held emptyChanges (col 3 4) `shouldBe` Right (Just (-1, "stone", 15))
-    occupantOf <$> highestOccupied held (removeAt (-1)) (col 3 4) `shouldBe` Right (Just (-2, "stone", 15))
+    let removeAt z = must (changesFromRuns limitless [(col 3 4, rng z (z + 1), Tagged ReplaceAir)])
+    onHeld (forbidding [] allAir) [] $ \h → do
+      occupantOf <$> highestOccupied h emptyChanges (col 3 4) `shouldBe` Right (Just (-1, "stone", 15))
+      occupantOf <$> highestOccupied h (removeAt (-1)) (col 3 4) `shouldBe` Right (Just (-2, "stone", 15))
 
   it "finds no occupied cell in a column that has nothing below its lowest level to fall back on" $ do
     let bottom = axisMinValue
-        bare = source (specOf bottom 64 (const bottom) (\_ _ _ → error "no chunk is needed"))
-    highestOccupied (heldOf bare []) emptyChanges (col 3 4) `shouldBe` Right Nothing
+        bare = flat {gSpec = specOf bottom 64 (const bottom) (\_ _ _ → error "no chunk is needed")}
+    onHeld bare [] $ \h → highestOccupied h emptyChanges (col 3 4) `shouldBe` Right Nothing
 
   it "uses a sky level outside the stated levels for no level that does not depend on it" $ do
-    let held = heldOf (source ((gSpec flat) {genSkyLevel = const 100})) []
+    let high = flat {gSpec = (gSpec flat) {genSkyLevel = const 100}}
         column = col 6 6
-    cellAt held emptyChanges (tile 6 6 (-1)) `shouldBe` Right stone15
-    cellAt held emptyChanges (tile 6 6 64) `shouldBe` Right Air
-    cellAt held emptyChanges (tile 6 6 10) `shouldBe` Left (SkyLevelOutside column)
-    highestOccupied held emptyChanges column `shouldBe` Left (SkyLevelOutside column)
-
-  it "does not read a chunk another source packed" $ do
-    let ours = source (gSpec tall)
-        renamed = source ((gSpec tall) {genMaterialName = \m → "other-" <> matName m})
-        relevelled = source ((gSpec tall) {genHighest = 129})
-    forM_ [(renamed, "other-stone"), (relevelled, "stone")] $ \(other, name) → do
-      let theirs = holdAll other [key 0 0 0]
-      cellAt (holding ours theirs) emptyChanges (tile 3 4 30) `shouldBe` Left (ChunkNeeded (origin 0))
-      cellAt (holding other theirs) emptyChanges (tile 3 4 30) `shouldBe` Right (solid name 15)
+    onHeld high [] $ \h → do
+      cellAt h emptyChanges (tile 6 6 (-1)) `shouldBe` Right stone15
+      cellAt h emptyChanges (tile 6 6 64) `shouldBe` Right Air
+      cellAt h emptyChanges (tile 6 6 10) `shouldBe` Left (SkyLevelOutside column)
+      highestOccupied h emptyChanges column `shouldBe` Left (SkyLevelOutside column)
 
   it "lets a retained solid above the sky level decide, before the ground under it is asked for" $ do
     let retained = [(rng 100 101, Exact (solid "moss" 7))]
         changes = must (changesFromRuns limitless [(col 3 4, rng 100 101, Exact (solid "moss" 7))])
-    fmap occupantOf (highestOccupiedOf (heldOf gTall []) (col 3 4) Nothing retained) `shouldBe` Right (Just (100, "moss", 7))
-    fmap occupantOf (highestOccupiedOf (heldOf gTall []) (col 3 4) (Just 64) retained) `shouldBe` Right (Just (100, "moss", 7))
-    fmap occupantOf (highestOccupied (heldOf gTall []) changes (col 3 4)) `shouldBe` Right (Just (100, "moss", 7))
-    -- below it the ground is still asked for, and the solid does not hide a lower chunk's absence from a read that needs it
-    cellAt (heldOf gTall []) changes (tile 3 4 40) `shouldBe` Left (ChunkNeeded (origin 1))
+    onHeld tall [] $ \h → do
+      fmap occupantOf (highestOccupiedOf h (col 3 4) Nothing retained) `shouldBe` Right (Just (100, "moss", 7))
+      fmap occupantOf (highestOccupiedOf h (col 3 4) (Just 64) retained) `shouldBe` Right (Just (100, "moss", 7))
+      fmap occupantOf (highestOccupied h changes (col 3 4)) `shouldBe` Right (Just (100, "moss", 7))
+      -- below it the ground is still asked for
+      cellAt h changes (tile 3 4 40) `shouldBe` Left (ChunkNeeded (origin 1))
+
+  it "lets a higher retained run decide among many, and names the missing ground only when none above holds a solid" $ do
+    -- disjoint removals, one exact solid among them, over ground that is not held
+    let removals = [(rng (2 * i) (2 * i + 1), Tagged ReplaceAir) | i ← [50 .. 59]]
+        solidAt = (rng 90 91, Exact (solid "moss" 7))
+    onHeld tall [] $ \h → do
+      fmap occupantOf (highestOccupiedOf h (col 3 4) Nothing (solidAt : removals)) `shouldBe` Right (Just (90, "moss", 7))
+      fmap occupantOf (highestOccupiedOf h (col 3 4) Nothing (solidAt : [])) `shouldBe` Right (Just (90, "moss", 7))
+      highestOccupiedOf h (col 3 4) Nothing removals `shouldBe` Left (ChunkNeeded (origin 1))
 
   it "takes a retained run that fixes its cells for the whole of its span, whatever the ground under it" $ do
-    let g = source (specOf 0 64 (error "the sky-level function was called") (\_ _ _ → error "the chunk function was called"))
-        held = heldOf g []
+    let unread = flat {gSpec = specOf 0 64 (error "the sky-level function was called") (\_ _ _ → error "the chunk function was called")}
         exact = must (changesFromRuns limitless [(col 3 4, rng 3 4, Exact (solid "moss" 7))])
         cleared = [(rng 0 64, Tagged ReplaceAir)]
-    fmap (fmap runsOf) (columnRuns defaultQueryLimits held exact (col 3 4) (rng 3 4)) `shouldBe` Right (Right [(3, 4, solid "moss" 7)])
-    fmap (fmap runsOf) (columnRunsOf defaultQueryLimits held (col 3 4) (rng 0 64) cleared) `shouldBe` Right (Right [(0, 64, Air)])
-    -- a removal over 64 levels is not walked chunk by chunk: the highest cell under it is the named material
-    fmap occupantOf (highestOccupiedOf held (col 3 4) (Just 64) cleared) `shouldBe` Right (Just (-1, "stone", 15))
+    onHeld unread [] $ \h → do
+      fmap (fmap runsOf) (columnRuns defaultQueryLimits h exact (col 3 4) (rng 3 4)) `shouldBe` Right (Right [(3, 4, solid "moss" 7)])
+      fmap (fmap runsOf) (columnRunsOf defaultQueryLimits h (col 3 4) (rng 0 64) cleared) `shouldBe` Right (Right [(0, 64, Air)])
+      -- a removal over 64 levels is not walked chunk by chunk: the highest cell under it is the named material
+      fmap occupantOf (highestOccupiedOf h (col 3 4) (Just 64) cleared) `shouldBe` Right (Just (-1, "stone", 15))
 
-  it "materializes sparsely: a column that needs an absent chunk names it and returns nothing" $ do
-    let requests = [(col 3 4, rng 0 10), (col 3 4, rng 40 50)]
-        materializeWith held = materializeColumns 256 held emptyChanges emptyPalette emptyResident requests
-    case materializeWith (heldOf gTall [key 0 0 0]) of
-      Left failure → failure `shouldBe` ChunkNeeded (origin 1)
+  it "materializes sparsely: the column that needs an absent chunk names it, and nothing is returned" $ do
+    -- the two columns are in different horizontal regions and have different ground
+    let requests = [(col 3 4, rng 0 10), (col 16 4, rng 0 10)]
+        materializeWith h = materializeColumns 256 h emptyChanges emptyPalette emptyResident requests
+    onHeld features [key 0 0 0] $ \h → case materializeWith h of
+      Left failure → failure `shouldBe` ChunkNeeded (RegionCoord 1 0 0)
       Right _ → expectationFailure "the second column needed a chunk that is not held"
-    case materializeWith (heldOf gTall [key 0 0 0, key 0 0 1]) of
-      Right (Right (palette, resident)) → do
-        forM_ ([0 .. 9] <> [40 .. 49]) $ \z → residentCell palette resident (tile 3 4 z) `shouldBe` Right (Just stone15)
-        -- only the requested levels became resident
-        forM_ [-1, 10, 39, 50] $ \z → residentCell palette resident (tile 3 4 z) `shouldBe` Right Nothing
+    onHeld features [key 0 0 0, key 1 0 0] $ \h → case materializeWith h of
+      Right (Right (palette, resident)) →
+        forM_ [(3, 4), (16, 4)] $ \(x, y) → do
+          forM_ [0 .. 9] $ \z → residentCell palette resident (tile x y z) `shouldBe` Right (Just (gAt features x y z))
+          -- only the requested levels became resident
+          forM_ [-1, 10] $ \z → residentCell palette resident (tile x y z) `shouldBe` Right Nothing
       other → expectationFailure ("the materialization did not answer: " <> either show (either show (const "answered")) other)
 
   it "answers the list forms of a column read and of the surface as the overlay forms" $ do
-    let held = heldOf (source (gSpec flat)) [key 0 0 (-1), key 0 0 0]
-        retained = [(rng 3 5, Tagged ReplaceAir), (rng 20 22, Exact (solid "moss" 3))]
+    let retained = [(rng 3 5, Tagged ReplaceAir), (rng 20 22, Exact (solid "moss" 3))]
         changes = must (changesFromRuns limitless [(col 3 4, r, c) | (r, c) ← retained])
-    columnRunsOf defaultQueryLimits held (col 3 4) (rng (-2) 30) retained `shouldBe` columnRuns defaultQueryLimits held changes (col 3 4) (rng (-2) 30)
-    fmap occupantOf (highestOccupiedOf held (col 3 4) Nothing retained) `shouldBe` Right (Just (21, "moss", 3))
-    fmap occupantOf (highestOccupiedOf held (col 3 4) (Just 8) []) `shouldBe` Right (Just (7, "dirt", 15))
-    fmap occupantOf (highestOccupiedOf held (col 3 4) (Just 8) [(rng 6 8, Tagged ReplaceAir)]) `shouldBe` Right (Just (5, "dirt", 15))
+    onHeld flat [key 0 0 (-1), key 0 0 0] $ \h → do
+      columnRunsOf defaultQueryLimits h (col 3 4) (rng (-2) 30) retained `shouldBe` columnRuns defaultQueryLimits h changes (col 3 4) (rng (-2) 30)
+      fmap occupantOf (highestOccupiedOf h (col 3 4) Nothing retained) `shouldBe` Right (Just (21, "moss", 3))
+      fmap occupantOf (highestOccupiedOf h (col 3 4) (Just 8) []) `shouldBe` Right (Just (7, "dirt", 15))
+      fmap occupantOf (highestOccupiedOf h (col 3 4) (Just 8) [(rng 6 8, Tagged ReplaceAir)]) `shouldBe` Right (Just (5, "dirt", 15))
 
 changesSpec ∷ Spec
 changesSpec = describe "changes outside the stated levels" $ do
-  let g = source (gSpec tall)
-      noGround = heldOf (source (gSpec (forbidding [] tall))) []
+  let noGround = onHeld (forbidding [] tall) []
       column = col 3 4
 
   it "reads back a solid placed at or above the highest level, and above the sky level" $ do
     let changes = must (changesFromRuns limitless [(column, rng 128 130, Exact (solid "moss" 7)), (column, rng 100 101, Exact (solid "grass" 3))])
-    cellAt noGround changes (tile 3 4 128) `shouldBe` Right (solid "moss" 7)
-    cellAt noGround changes (tile 3 4 100) `shouldBe` Right (solid "grass" 3)
-    cellAt noGround changes (tile 3 4 130) `shouldBe` Right Air
-    occupantOf <$> highestOccupied noGround changes column `shouldBe` Right (Just (129, "moss", 7))
-    fmap (fmap runsOf) (columnRuns defaultQueryLimits noGround changes column (rng 99 131))
-      `shouldBe` Right (Right [(99, 100, Air), (100, 101, solid "grass" 3), (101, 128, Air), (128, 130, solid "moss" 7), (130, 131, Air)])
+    noGround $ \h → do
+      cellAt h changes (tile 3 4 128) `shouldBe` Right (solid "moss" 7)
+      cellAt h changes (tile 3 4 100) `shouldBe` Right (solid "grass" 3)
+      cellAt h changes (tile 3 4 130) `shouldBe` Right Air
+      occupantOf <$> highestOccupied h changes column `shouldBe` Right (Just (129, "moss", 7))
+      fmap (fmap runsOf) (columnRuns defaultQueryLimits h changes column (rng 99 131))
+        `shouldBe` Right (Right [(99, 100, Air), (100, 101, solid "grass" 3), (101, 128, Air), (128, 130, solid "moss" 7), (130, 131, Air)])
 
   it "reads back a cell removed below the lowest level" $ do
     let changes = must (changesFromRuns limitless [(column, rng (-3) 0, Tagged ReplaceAir)])
-    cellAt noGround changes (tile 3 4 (-1)) `shouldBe` Right Air
-    cellAt noGround changes (tile 3 4 (-4)) `shouldBe` Right stone15
-    fmap (fmap runsOf) (columnRuns defaultQueryLimits noGround changes column (rng (-5) 0)) `shouldBe` Right (Right [(-5, -3, stone15), (-3, 0, Air)])
+    noGround $ \h → do
+      cellAt h changes (tile 3 4 (-1)) `shouldBe` Right Air
+      cellAt h changes (tile 3 4 (-4)) `shouldBe` Right stone15
+      fmap (fmap runsOf) (columnRuns defaultQueryLimits h changes column (rng (-5) 0)) `shouldBe` Right (Right [(-5, -3, stone15), (-3, 0, Air)])
 
   it "needs no chunk where a retained run fixes its own cell, and names the chunk where it needs the ground under it" $ do
     let exact = must (changesFromRuns limitless [(column, rng 3 4, Exact (solid "moss" 7))])
         cleared = must (changesFromRuns limitless [(column, rng 3 4, Tagged ReplaceAir)])
         narrowed = must (changesFromRuns limitless [(column, rng 3 4, Tagged (ReplaceMask (must (mkCornerMask 7))))])
-    cellAt (heldOf g []) exact (tile 3 4 3) `shouldBe` Right (solid "moss" 7)
-    cellAt (heldOf g []) cleared (tile 3 4 3) `shouldBe` Right Air
-    cellAt (heldOf g []) narrowed (tile 3 4 3) `shouldBe` Left (ChunkNeeded (RegionCoord 0 0 0))
-    cellAt (heldOf g [(0, 0, 0)]) narrowed (tile 3 4 3) `shouldBe` Right (solid "stone" 7)
+    onHeld tall [] $ \h → do
+      cellAt h exact (tile 3 4 3) `shouldBe` Right (solid "moss" 7)
+      cellAt h cleared (tile 3 4 3) `shouldBe` Right Air
+      cellAt h narrowed (tile 3 4 3) `shouldBe` Left (ChunkNeeded (RegionCoord 0 0 0))
+    onHeld tall [(0, 0, 0)] $ \h → cellAt h narrowed (tile 3 4 3) `shouldBe` Right (solid "stone" 7)
 
 clientSpec ∷ Spec
 clientSpec = describe "a client outside the package" $ do
-  let withClient = withPackageClient ["base", "hetoimasia-terrain"]
+  let withClient = withPackageClient ["base", "deepseq", "hetoimasia-terrain"]
       header =
         [ "module Client () where"
         , ""
@@ -459,12 +479,51 @@ clientSpec = describe "a client outside the package" $ do
       outcome ← compile Typecheck
       rejectedBecause outcome "GHC-83865"
 
+  it "rejects giving the chunk one source packed to the reads of another" $
+    withClient "Client.hs" (mixingClient "b") $ \compile → do
+      outcome ← compile Typecheck
+      clientStatus outcome `shouldNotBe` ExitSuccess
+      clientOutput outcome `shouldContain` "rigid type variable"
+
+  it "accepts the same chunk in the reads of the source that packed it" $
+    withClient "Client.hs" (mixingClient "a") $ \compile → do
+      outcome ← compile Typecheck
+      case clientStatus outcome of
+        ExitSuccess → pure ()
+        status → expectationFailure ("the client must compile, but the compiler exited with " <> show status <> ":\n" <> clientOutput outcome)
+
+-- | A client that packs a chunk with source @a@ and holds it for the reads of the named source: @a@ itself, or @b@ made apart.
+mixingClient ∷ String → String
+mixingClient holder =
+  unlines
+    [ "module Client () where"
+    , ""
+    , "import Control.DeepSeq (NFData (..))"
+    , "import Hetoimasia.Terrain.Coordinate"
+    , "import Hetoimasia.Terrain.Generated"
+    , ""
+    , "data Rock = Granite deriving (Bounded, Enum)"
+    , ""
+    , "instance NFData Rock where"
+    , "  rnf Granite = ()"
+    , ""
+    , "generator :: GeneratorSpec Rock"
+    , "generator = GeneratorSpec (const \"granite\") Granite 0 64 (const 10) (\\_ _ _ -> [])"
+    , ""
+    , "mixed :: Either GeneratedError ()"
+    , "mixed = withGenerated generator Left $ \\a -> withGenerated generator Left $ \\b ->"
+    , "  case packChunk a (RegionCoord 0 0 0) of"
+    , "    Left _ -> Right ()"
+    , "    Right chunk -> Right (const () (holding " <> holder <> " (holdChunk chunk noChunks)))"
+    ]
+
 -- | A supported client: it makes a source over its own material type, packs a chunk and reads cells from it.
 definedClient ∷ String
 definedClient =
   unlines
     [ "module Main (main) where"
     , ""
+    , "import Control.DeepSeq (NFData (..))"
     , "import Hetoimasia.Terrain.Cell"
     , "import Hetoimasia.Terrain.Changes (emptyChanges)"
     , "import Hetoimasia.Terrain.Coordinate"
@@ -474,6 +533,10 @@ definedClient =
     , ""
     , "data Rock = Granite | Clay deriving (Bounded, Enum)"
     , ""
+    , "instance NFData Rock where"
+    , "  rnf Granite = ()"
+    , "  rnf Clay = ()"
+    , ""
     , "name :: Rock -> String"
     , "name Granite = \"granite\""
     , "name Clay = \"clay\""
@@ -482,17 +545,15 @@ definedClient =
     , "chunk _ _ _ = [SolidStretch 8 Granite FullBlock, SolidStretch 1 Clay RampN]"
     , ""
     , "main :: IO ()"
-    , "main = case mkGenerated (GeneratorSpec name Granite 0 64 (const 10) chunk) of"
-    , "  Left e -> print e"
-    , "  Right g -> do"
-    , "    print (map materialIdString (generatedMaterials g))"
-    , "    case packChunk g (RegionCoord 0 0 0) of"
-    , "      Left e -> print e"
-    , "      Right packed -> do"
-    , "        let held = holding g (holdChunk packed noChunks)"
-    , "        mapM_ (print . cellKey held) [5, 8, 20]"
+    , "main = withGenerated (GeneratorSpec name Granite 0 64 (const 10) chunk) print $ \\g -> do"
+    , "  print (map materialIdString (generatedMaterials g))"
+    , "  case packChunk g (RegionCoord 0 0 0) of"
+    , "    Left e -> print e"
+    , "    Right packed -> do"
+    , "      let held = holding g (holdChunk packed noChunks)"
+    , "      mapM_ (print . cellKey held) [5, 8, 20]"
     , ""
-    , "cellKey :: HeldSource -> Integer -> Either GroundFailure (Maybe (String, Int))"
+    , "cellKey :: HeldSource s -> Integer -> Either GroundFailure (Maybe (String, Int))"
     , "cellKey held z = case tileCoord 1 2 z of"
     , "  Left _ -> Right Nothing"
     , "  Right t -> fmap (fmap (\\(m, k) -> (materialIdString m, cornerMaskValue (keyCorner k))) . cellOccupant) (cellAt held emptyChanges t)"

@@ -120,7 +120,7 @@ instance Materializing Source where
   materializeColumns maxLevels source changes palette resident requests =
     runIdentity (materializeColumnsIn (\column lo hi → Identity (runsIn (columnView source changes column) lo hi)) maxLevels palette resident requests)
 
-instance Materializing HeldSource where
+instance Materializing (HeldSource s) where
   materialize maxLevels held changes palette resident column range =
     materializeIn (\lo hi → streamList (groundRuns held column changes lo hi)) maxLevels palette resident column range
   materializeColumns maxLevels held changes palette resident requests =
