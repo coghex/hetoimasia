@@ -306,13 +306,34 @@ under the flat half of a bank, so a ray cannot meet a phantom floor there, and
 partition two pieces share is internal: it is in no facet, and neither is a
 face of no area. The top facets of two pieces in one plane stay two facets.
 
-A consumer clips a line against the union. It computes each piece's parameter
-interval from `piecePlanes`, unions the intervals of all pieces, merging those
-that touch, and reads entry and exit from the union: a line that crosses a
-partition has one interval, not an exit and a re-entry. The engine owns no hit
-policy. For a side key `surfaceHeight` is the top of its solid: 1 for identity 0
-and otherwise the lowest ramp its bits name, so identity 15 is one half at the
-centre.
+`classifyKeyPoint key point` and `castKeyRay key ray` are the point and ray
+queries of a key of either family. A side key answers as `classifyPoint` and
+`castRay` do on its `Solid`. A corner key answers against the union of its
+pieces, exactly and with no tolerance, and only its external boundary is a
+surface: a partition between two pieces is neither `Boundary` nor a face, and the
+base under the flat half of a bank is exterior.
+
+- A point is `Exterior` when no piece holds it, `Boundary` when it lies on an
+  external plane of a piece that holds it, and `Interior` otherwise, which
+  includes a point on a partition.
+- `castKeyRay` applies the contact rules above to the closed union. The first
+  contact is the earliest parameter at which any piece is met. `StartsInside`
+  is an origin that is `Interior`, a point on a partition included. `Enters`
+  is a ray that goes on into the interior from the first contact, which it does
+  unless it lies in the plane of an external facet there or touches the union
+  at that one parameter; its face is the first facet of `boundaryFaces` that
+  contains the point and that the ray moves against. `Grazes` reports the first
+  facet of `boundaryFaces` that contains the point. Facets that share a plane are
+  told apart by their polygons. The face is a facet of `boundaryFaces`, so mask 15
+  agrees with identity 0 in kind and normal, not in vertices.
+- A ray that crosses a partition meets neither an exit nor a re-entry, and a ray
+  in a partition's plane is inside the solid.
+
+The engine owns the geometric contact and no hit policy: whether a contact counts
+as a pick, a shadow or a collision is the application's. A consumer that needs a
+line's whole extent inside the union can still read it from `piecePlanes`. For a
+side key `surfaceHeight` is the top of its solid: 1 for identity 0 and otherwise
+the lowest ramp its bits name, so identity 15 is one half at the centre.
 
 | Input | Result |
 | --- | --- |
