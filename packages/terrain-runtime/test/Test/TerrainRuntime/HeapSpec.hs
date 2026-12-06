@@ -45,16 +45,23 @@ standing ∷ HeapNode
 standing = nodeOf 7
 {-# NOINLINE standing #-}
 
-data HeapHeld = HeapHeld HeapNode HeapNode HeapNode
+-- Wider than the two words of a thunk under evaluation, so that a size read after the value has taken the
+-- thunk's place differs from the one read at the visit.
+data HeapWide = HeapWide HeapLeaf HeapLeaf HeapLeaf HeapLeaf
 
--- | A node whose evaluation says it has begun and then waits to be released.
-gated ∷ MVar () → MVar () → HeapNode
-gated entered release = unsafePerformIO (putMVar entered () >> takeMVar release >> pure (nodeOf 9))
+data HeapHeld = HeapHeld HeapWide HeapWide HeapWide
+
+-- | A value whose evaluation says it has begun and then waits to be released.
+gated ∷ MVar () → MVar () → HeapWide
+gated entered release = unsafePerformIO $ do
+  putMVar entered ()
+  takeMVar release
+  pure (let !leaf = HeapLeaf 9 in HeapWide leaf leaf leaf leaf)
 {-# NOINLINE gated #-}
 
--- | A node that is another's value, so that evaluating it is under way for as long as the other's is.
-wrapping ∷ HeapNode → HeapNode
-wrapping (HeapNode leaf) = HeapNode leaf
+-- | A value that is another's, so that evaluating it is under way for as long as the other's is.
+wrapping ∷ HeapWide → HeapWide
+wrapping (HeapWide a b c d) = HeapWide a b c d
 {-# NOINLINE wrapping #-}
 
 counted ∷ a → IO Retained
@@ -90,7 +97,7 @@ gatedSpec = describe "the heap walk" $
     release ← newEmptyMVar
     let inner = gated entered release
         outer = wrapping inner
-    -- the outer node first and the inner one twice: two thunks one thread is evaluating
+    -- the outer value first and the inner one twice: two thunks one thread is evaluating
     root ← evaluate (HeapHeld outer inner inner)
     (found, later) ← withOwnedThreadOpening (void (tryPutMVar release ())) (void (evaluate outer)) $ \_ ended → do
       bounded (takeMVar entered)
