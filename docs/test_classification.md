@@ -117,11 +117,13 @@ the owner never chooses the same work again with nothing changed.
 
 ### The suite's budget and its parallel group
 
-`terrain-runtime-tests` has a stated time budget; this document states none for any other suite, and a project-wide budget
-is the owner's. The whole process, from launch to exit and fixture construction included, takes at most 240 s on the
-machine that produced the baseline figures; the group's own "Finished in" line takes at most 540 s in CI (the owner's figure of 2026-12-05 on #806; the multi-capability pass below stays, by the owner's decision of 2026-11-15 on #685); a run that
-selects no example takes at most 10 s. The CI figure is judged on a runner whose other groups ran in their usual range;
-a figure from a runner slow across every group is recorded beside that slowdown and is not a breach (owner decision of
+`terrain-runtime-tests` has stated time figures; this document states none for any other suite, and a project-wide budget
+is the owner's. The figures are reported, never pass conditions: no review, acceptance or merge waits on them, and an agent
+that sees one exceeded tells the owner, with the figure, the run and the phase markers (owner decision of 2026-12-06). The
+whole process, from launch to exit and fixture construction included, is meant to take at most 240 s on the machine that
+produced the baseline figures; the group's own "Finished in" line at most 540 s in CI (the owner's figure of 2026-12-05 on
+#806; the multi-capability pass below stays, by the owner's decision of 2026-11-15 on #685); a run that selects no example
+at most 10 s. A figure from a runner slow across every group is recorded beside that slowdown (owner decision of
 2026-11-15 on #690). The figures were set against the neighbouring suites (`terrain-tests` 55.7 s and
 `terrain-render-2d-tests` 104.5 s locally; CI runs about 1.2 times local) and are fixed here, not renegotiated by a change.
 A large fixture is built by the first example that reads it and no construction work happens while the spec tree is built,
