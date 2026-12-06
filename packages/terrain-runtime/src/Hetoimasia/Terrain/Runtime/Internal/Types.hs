@@ -767,7 +767,7 @@ data Cmd
 
 -- | The accounted bytes the service's own record of a request holds, charged to the retained bank until it is taken, discarded
 -- or cancelled: a one-region command record (for a request whether regions hold a change, one that grows with the regions it
--- names: two entries each, the region and its answer), and the two-region one for every request about a replacement (of one cell or two,
+-- names: its coordinate, its list cell and its answer's map node), and the two-region one for every request about a replacement (of one cell or two,
 -- in every state, its replay and its identity conflict), so that whatever the bank admits to commit it can admit to replay.
 recordBytesOf ∷ Cmd → Word64
 recordBytesOf = \case
@@ -777,8 +777,8 @@ recordBytesOf = \case
   CReplayed {} → replacementRecordBytes
   CConflicted → replacementRecordBytes
   CAnswered → replacementRecordBytes
-  -- the regions it names, and the answer's entry for each, are kept until the answer is taken
-  CEdited regions → commandRecordBytes (2 * fromIntegral (length regions))
+  -- the regions it names, and the answer's entry for each (a coordinate, a list cell and a map node: 104 bytes of a region's 128), are kept until the answer is taken
+  CEdited regions → commandRecordBytes (4 * fromIntegral (length regions))
   _ → commandRecordBytes 1
 
 -- | The record of a request about a replacement, the largest a replay needs.
@@ -1436,6 +1436,10 @@ data St = St
     -- longer has them, but the model still holds their record and every credit it
     -- owns, and the service still holds their reserved record, until the safe point.
     stateGhosts ∷ !(Map RequestId Req)
+  , -- | The record bytes of a request whether regions hold a change that ended while its build or its delivery still holds what
+    -- it read (the regions it names and the flags it has found): charged in the retained bank until the build has drained and
+    -- its delivery has ended, the owner's safe point for it ('releaseOrphanedSTM').
+    stateEditedHeld ∷ !(Map RequestId Word64)
   , -- | Arenas closed while a preparation of theirs was running: the model retires
     -- them at the safe point.
     stateDeferredRetire ∷ !(Set ArenaId)
@@ -1538,6 +1542,7 @@ initialState config limits =
     , stateTurn = TurnPrepare
     , stateRunning = Nothing
     , stateGhosts = Map.empty
+    , stateEditedHeld = Map.empty
     , stateDeferredRetire = Set.empty
     , stateWork = noRunningWork
     , stateOpens = Map.empty

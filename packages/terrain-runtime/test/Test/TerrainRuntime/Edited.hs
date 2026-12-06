@@ -37,6 +37,7 @@ spec = describe "Whether regions hold a stored change" $ do
   coherence
   retainedBank
   heldAtCap
+  cancelled
   residencyAndRevisions
   refusals
   failure
@@ -200,33 +201,26 @@ voidOnly = describe "a region whose stored runs only name a void" $ do
     -- the copy keeps exactly the runs this rule counts
     forM_ [voidRun, airRun] $ \runs → fmap (not . SBS.null) (packTerrain (error "no palette is read for these bodies") here runs) `shouldBe` Just (runsChangeRegion here runs)
 
--- | The answer is one committed state: a removal committed while the read waits on a page for its second region is in none of
--- its flags, and the read is labelled with the revision it pinned.
+-- | The answer is one committed state: a removal committed while the read waits on its first page is in none of its flags, so
+-- the read took its pin before the removal and kept it for every region.
 coherence ∷ Spec
 coherence =
-  it "reports the revision it pinned and every flag of that one state, while a removal commits during its read of the second region" $ do
+  it "reports the revision it pinned and every flag of that one state, while a removal commits during its read of the first region" $ do
     storage ← H.newProbe
-    gate ← newDisarmedGate
-    let secondRegion = \case PointRegionStep _ 1 → True; _ → False
-    withServiceSeam quiet defaultConfig alwaysAdmitting (gatedProbe secondRegion gate) (H.seamFor storage) $ \svc → flip finally (openGate gate) $ do
+    withServiceSeam quiet defaultConfig alwaysAdmitting noProbe (H.seamFor storage) $ \svc → do
       (_, lease) ← openMain svc "main"
       removed svc lease inside
       drained svc lease
       pinned ← maybe (fail "the arena is gone") (pure . viewRevision) =<< inspectArena svc lease
-      armGate gate
-      asked ← okOf (editedIn svc lease [edited', above])
-      -- the first region is read; the owner is held before the second region's first quantum
-      awaitReached gate
-      nextRead ← H.addGateOnce storage (\case OpReadAt {} → True; _ → False)
-      flip finally (H.openGate nextRead) $ do
-        disarmGate gate
-        openGate gate
-        -- the second region's fresh window needs a page of the pinned version: the read waits for it
-        H.awaitReached nextRead 1
+      firstRead ← H.addGateOnce storage (\case OpReadAt {} → True; _ → False)
+      flip finally (H.openGate firstRead) $ do
+        asked ← okOf (editedIn svc lease [edited', above])
+        -- the read has pinned its version and waits for the first page of the first region
+        H.awaitReached firstRead 1
         -- meanwhile a removal in the second region commits, and is awaited
         removal ← removeCell' svc lease (tile 3 3 33)
         removeRevision removal `shouldSatisfy` (> pinned)
-        H.openGate nextRead
+        H.openGate firstRead
         answer ← await svc asked >>= expectSuccess
         (editedContent answer, says answer [edited', above]) `shouldBe` (pinned, [Just True, Just False])
         -- a read made afterwards sees the later state, at its revision
@@ -239,8 +233,8 @@ coherence =
 retainedBank ∷ Spec
 retainedBank =
   it "succeeds when the retained bank cannot hold a regional copy of the same request, and holds no copy or reservation" $ do
-    -- the request's record: the command's and, for each region it names, two entries ('commandRecordBytes')
-    let record = 128 + 32 * 2
+    -- the request's record: the command's and, for each region it names, 128 bytes ('commandRecordBytes')
+    let record = 128 + 32 * 4
         setup svc = do
           (_, lease) ← openMain svc "main"
           removed svc lease inside
@@ -273,7 +267,7 @@ heldAtCap =
       waitFor (readTVar (hostReady host) >>= check . (>= 1))
       settledOf host >>= (`shouldBe` [])
       held ← sum . map snd <$> bankHeld svc
-      held - base `shouldBe` 128 + 32 * 2 * 256
+      held - base `shouldBe` 128 + 32 * 4 * 256
       grant host
       waitFor (readTVar (hostSettled host) >>= check . not . null)
       settledOf host >>= \settled → case settled of
@@ -283,6 +277,31 @@ heldAtCap =
       sum . map snd <$> bankHeld svc >>= (`shouldBe` held)
       atomically (takeSTM svc request) >>= (`shouldBe` Taken)
       sum . map snd <$> bankHeld svc >>= (`shouldBe` base)
+      settleChecks svc
+
+-- | What a cancelled read's build still holds stays charged until the build has drained.
+cancelled ∷ Spec
+cancelled =
+  it "decides a cancellation at once but keeps the request's record charged until its read in flight has drained" $ do
+    storage ← H.newProbe
+    withServiceSeam quiet defaultConfig alwaysAdmitting noProbe (H.seamFor storage) $ \svc → do
+      (_, lease) ← openMain svc "main"
+      removed svc lease inside
+      drained svc lease
+      base ← sum . map snd <$> bankHeld svc
+      firstRead ← H.addGateOnce storage (\case OpReadAt {} → True; _ → False)
+      flip finally (H.openGate firstRead) $ do
+        host ← newHost True
+        request ← okOf (editedWith svc (hostEndpoint svc Nothing host) lease [edited', above])
+        H.awaitReached firstRead 1
+        cancel svc request >>= (`shouldBe` CancelWon)
+        settledOf host >>= (`shouldBe` [Cancelled])
+        -- decided; the read still holds the regions it names and what it has found, so its record stays charged
+        sum . map snd <$> bankHeld svc >>= (`shouldBe` base + 128 + 32 * 4 * 2)
+        H.openGate firstRead
+        waitDrain (backedAtRestSTM svc >>= check)
+        sum . map snd <$> bankHeld svc >>= (`shouldBe` base)
+        settledOf host >>= (`shouldBe` [Cancelled])
       settleChecks svc
 
 residencyAndRevisions ∷ Spec

@@ -122,6 +122,7 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Plan
   , RangeStart (..)
   , rangeRecords
   , rangeFold
+  , rangeFoldBelow
   , refusalToPlan
   ) where
 
@@ -1907,7 +1908,12 @@ rangeRecords win hdr rootFor tree start limit = reverse <$> rangeFold win hdr ro
 -- exists. The runs of a column read in one range, and the run before the first, keep to the rule of the leaf across any boundary between leaves: each is
 -- checked against the one before it as it passes, and the first against what surrounds it. A contradiction anywhere ends the read, whatever was folded.
 rangeFold ∷ Window → Header → (TreeId → Maybe PageNo) → TreeId → RangeStart → Int → (a → RecordKey → Record → a) → a → Either Stop a
-rangeFold win hdr rootFor tree start limit step initial = do
+rangeFold = rangeFoldBelow Nothing
+
+-- | 'rangeFold' that stops before a key: no record at or past it of the runs tree is decoded or checked, the one a read needs only to
+-- know the range has ended included.
+rangeFoldBelow ∷ Maybe RecordKey → Window → Header → (TreeId → Maybe PageNo) → TreeId → RangeStart → Int → (a → RecordKey → Record → a) → a → Either Stop a
+rangeFoldBelow end win hdr rootFor tree start limit step initial = do
   -- the boundary order also holds what indexes its areas
   let isRecord k = tree /= TreeOrder || isAreaKey k
   (strict, from) ← case start of
@@ -1918,7 +1924,7 @@ rangeFold win hdr rootFor tree start limit step initial = do
       pure (False, maybe (encodeKey k) fst (mfilter (isRecord . fst) floorAt))
   -- one entry past the limit is walked to, for the runs tree: it is only checked against the last record handed to the step
   let wanted = if limit <= 0 then 0 else if tree == TreeRuns then limit + 1 else limit
-  (Scan _ _ folded, _) ← runM (foldKeys tree (fmap Disk (rootFor tree)) strict from (if tree == TreeOrder then Just (BS.singleton (areaTag + 1)) else Nothing) wanted entry (Scan 0 Nothing initial)) (newEdit 0 win)
+  (Scan _ _ folded, _) ← runM (foldKeys tree (fmap Disk (rootFor tree)) strict from (if tree == TreeOrder then Just (BS.singleton (areaTag + 1)) else encodeKey <$> end) wanted entry (Scan 0 Nothing initial)) (newEdit 0 win)
   Right folded
   where
     entry (Scan n previous acc) k v

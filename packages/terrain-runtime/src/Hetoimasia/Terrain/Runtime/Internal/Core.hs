@@ -605,7 +605,7 @@ resultRecordBytes = 160
 -- | Bytes the retained bank holds: outstanding snapshots' backing, untaken
 -- results and the arenas' receipt tables.
 retainedBankUse ∷ St → Word64
-retainedBankUse st = sum (Map.elems (stateSnapshots st)) + sum (map regionalCharge (Map.elems (stateRegional st))) + retainedRecordBytes st + receiptTableBytes * fromIntegral (receiptTables st)
+retainedBankUse st = sum (Map.elems (stateSnapshots st)) + sum (map regionalCharge (Map.elems (stateRegional st))) + sum (Map.elems (stateEditedHeld st)) + retainedRecordBytes st + receiptTableBytes * fromIntegral (receiptTables st)
 
 -- | The receipt tables the service holds, each charged 'receiptTableBytes' in the retained bank from the admission of the open that
 -- creates its arena until the arena closes: every live arena, every pending open and every open that ended while its task still
@@ -1189,8 +1189,18 @@ releaseReq svc rid req = do
   when (reqModel req) (withdrawRecord svc rid req)
   case reqCmd req of
     CRegions _ hid → regionalRequestEnded svc rid hid
+    CEdited {} → editedRequestEnded svc rid req
     _ → pure ()
   markFreed svc
+
+-- | A request whether regions hold a change has left the table. While its build still holds the regions it names and the flags it
+-- has found, or its delivery holds its answer, its record stays charged in the retained bank: until the build has drained and the
+-- delivery has ended ('releaseOrphanedSTM'), so another request cannot spend bytes the owner has yet to drop.
+editedRequestEnded ∷ Service → RequestId → Req → STM ()
+editedRequestEnded svc rid req = do
+  st <- readSt svc
+  when (Map.member (GatherRequest rid) (stateGathers st) || Set.member rid (stateDelivering st)) $
+    modifySt svc (\s → s {stateEditedHeld = Map.insert rid (recordBytesOf (reqCmd req)) (stateEditedHeld s)})
 
 -- | A regional snapshot's request has left the table. A borrow its request still owns (pending, or a
 -- result nobody took) is the service's to release: now, or, while its build still holds what it read or
@@ -1246,6 +1256,7 @@ releaseRegionBorrowSTM svc (RegionBorrow tag hid _)
 releaseOrphanedSTM ∷ Service → RequestId → STM ()
 releaseOrphanedSTM svc rid = do
   st <- readSt svc
+  when (Map.member rid (stateEditedHeld st)) (modifySt svc (\s → s {stateEditedHeld = Map.delete rid (stateEditedHeld s)}) >> markFreed svc)
   forM_ [hid | (hid, rec) ← Map.toList (stateRegional st), regionalOwner rec == Orphaned rid] (releaseRegionalSTM svc)
 
 -- | Every borrow whose request ended while its build ran, once the owner has forgotten its builds (its
@@ -1253,6 +1264,7 @@ releaseOrphanedSTM svc rid = do
 releaseAllOrphansSTM ∷ Service → STM ()
 releaseAllOrphansSTM svc = do
   st <- readSt svc
+  modifySt svc (\s → s {stateEditedHeld = Map.empty})
   forM_ [hid | (hid, rec) ← Map.toList (stateRegional st), Orphaned _ ← [regionalOwner rec]] (releaseRegionalSTM svc)
 
 -- | What a regional borrow is charged in the retained bank: its reservation while it is built, then
