@@ -832,9 +832,10 @@ isMemo _ = False
 recordFact ∷ Fact → Edit → Edit
 recordFact f e = e {eFacts = f : eFacts e}
 
--- | Note that a page's proof against every root is complete: its fact, and none of the progress that led to it.
+-- | Note that a page's proof against every root is complete: its fact, and none of the progress that led to it. The fact is held evaluated,
+-- as the facts kept are: the charge of a fact assumes the fact, not a computation that would make it.
 recordProof ∷ Fact → PageNo → Edit → Edit
-recordProof f pg e = let kept = [x | x ← eFacts e, not (partOf x)] in foldr seq () kept `seq` e {eFacts = f : kept}
+recordProof f pg e = let kept = [x | x ← eFacts e, not (partOf x)] in f `seq` foldr seq () kept `seq` e {eFacts = f : kept}
   where
     partOf (FactOutOf p _ _) = p == pg
     partOf _ = False
