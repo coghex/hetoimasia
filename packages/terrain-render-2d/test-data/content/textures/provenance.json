@@ -227,9 +227,9 @@
   "generatedMaps": {
     "directory": "content/textures/facemap/",
     "manifest": "content/textures/facemap/manifest.json",
-    "recipe": "terrain-mapgen/1",
+    "recipe": "terrain-mapgen/2",
     "profile": "unit-normal-rgb-v1",
     "reproduce": "cabal run --project-file cabal.project.cpu exe:terrain-mapgen -- --check --fixtures packages/terrain-render-2d/test-data (from the repository root); --output DIR --fixtures DIR regenerates into an explicit directory; every mode requires --fixtures",
-    "note": "at most 46 maps (16 ordinary + 2 per nonflat shape); every authored identity is kept even when bytes are shared"
+    "note": "43 maps (15 ordinary corner masks + 2 per partial mask 1 to 14); every authored identity is kept even when bytes are shared"
   }
 }

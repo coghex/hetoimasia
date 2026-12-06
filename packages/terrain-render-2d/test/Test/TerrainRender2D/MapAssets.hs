@@ -40,11 +40,12 @@ import Hetoimasia.Terrain.MapBake.Catalog
   , catalogBound
   , catalogKeys
   , lookupFor
+  , mapBytes
   , mapFileName
   , mapIdentifier
   )
 import Hetoimasia.Terrain.MapGen.Cli (Outcome (..), runCli)
-import Hetoimasia.Terrain.MapGen.Evidence (JoinedView (..), evidenceFiles, joinedTitleLines, textWidth)
+import Hetoimasia.Terrain.MapGen.Evidence (JoinedView (..), evidenceFiles, joinedTitleLines, knownAndFogKeys, textWidth)
 import Hetoimasia.Terrain.MapGen.Generate (Discrepancy (..), compareCatalog, describeDiscrepancy, generate)
 import Hetoimasia.Terrain.MapGen.Inputs (loadInputs)
 import Hetoimasia.Terrain.MapGen.Png (decodeRgba, encodeRgba)
@@ -54,6 +55,7 @@ import Hetoimasia.Terrain.Shape
   , ViewFacing (..)
   , allViewFacings
   , cornerMaskValue
+  , mkCornerMask
   )
 import System.Directory (copyFile, createDirectoryIfMissing, doesFileExist, listDirectory, removeFile)
 import System.FilePath ((</>))
@@ -99,6 +101,10 @@ centre i j = (fromIntegral i + 1 / 2, fromIntegral j + 1 / 2)
 
 maskValue ∷ CornerMask → Int
 maskValue = cornerMaskValue
+
+-- | The catalog entry of an occupied mask at a facing.
+lookupAt ∷ ViewFacing → CornerMask → Lookup
+lookupAt facing mask = fromMaybe (error ("no catalog entry for mask " <> show (cornerMaskValue mask))) (lookupFor facing mask)
 
 -- | The reference's frontmost facet at every texel centre, per corner mask @1..15@, computed once.
 refOrdinaryTables ∷ [Map.Map (Int, Int) (Maybe RefHit)]
@@ -171,7 +177,7 @@ catalogSpec = describe "the catalog and its lookup" $ do
 
   it "selects, for every world mask and facing, the catalog entry of the mask turned by the facing's quarter turns" $
     forM_ allViewFacings $ \facing → forM_ [1 .. 15] $ \world → do
-      let entry = lookupFor facing (maskNo world)
+      let entry = lookupAt facing (maskNo world)
           view = expectedView facing world
       maskValue (lookupView entry) `shouldBe` view
       lookupOrdinary entry `shouldBe` MapKey Ordinary (maskNo view)
@@ -181,7 +187,7 @@ catalogSpec = describe "the catalog and its lookup" $ do
 
   it "turns the fifteen world masks as a bijection at every facing, and four quarter turns restore each" $ do
     forM_ allViewFacings $ \facing →
-      sort [maskValue (lookupView (lookupFor facing (maskNo w))) | w ← [1 .. 15]] `shouldBe` [1 .. 15]
+      sort [maskValue (lookupView (lookupAt facing (maskNo w))) | w ← [1 .. 15]] `shouldBe` [1 .. 15]
     forM_ [1 .. 15] $ \world → do
       iterate turnMask world !! 4 `shouldBe` world
       -- East is one turn and West three: selecting through one after the other is the identity.
@@ -189,10 +195,29 @@ catalogSpec = describe "the catalog and its lookup" $ do
       expectedView FaceWest east `shouldBe` world
     length allLookups `shouldBe` 60
 
+  it "holds no map for air or for the full block's mixed pair, and says so instead of returning an empty canvas" $ do
+    let air = either (error . show) id (mkCornerMask 0)
+    forM_ allViewFacings $ \facing → lookupFor facing air `shouldBe` Nothing
+    mapBytes (MapKey Ordinary air) `shouldBe` Nothing
+    mapBytes (MapKey KnownPart air) `shouldBe` Nothing
+    mapBytes (MapKey KnownPart (maskNo 15)) `shouldBe` Nothing
+    mapBytes (MapKey FogPart (maskNo 15)) `shouldBe` Nothing
+    fmap ByteString.length (mapBytes (MapKey Ordinary (maskNo 15))) `shouldBe` Just (4 * 96 * 64)
+    -- The bake itself is total: air is clear, and its cover is everywhere the cube is.
+    ordinaryAt air (48, 32) `shouldBe` Clear
+    mixedAt air (48, 32) `shouldSatisfy` (\t → case t of MixedFog _ → True; _ → False)
+    -- The evidence composite of the full block shows its ordinary map as the known part and no cover.
+    forM_ allViewFacings $ \facing → case lookupFor facing (maskNo 15) of
+      Just entry → knownAndFogKeys entry `shouldBe` (MapKey Ordinary (maskNo 15), Nothing)
+      Nothing → expectationFailure "the full block has no entry"
+    case lookupFor FaceSouth (maskNo 3) of
+      Just entry → knownAndFogKeys entry `shouldBe` (MapKey KnownPart (maskNo 3), Just (MapKey FogPart (maskNo 3)))
+      Nothing → expectationFailure "mask 3 has no entry"
+
   it "keeps mask 15 fixed under every facing, as the full block the generic fog is" $
     forM_ allViewFacings $ \facing → do
-      maskValue (lookupView (lookupFor facing (maskNo 15))) `shouldBe` 15
-      lookupMixed (lookupFor facing (maskNo 15)) `shouldBe` Nothing
+      maskValue (lookupView (lookupAt facing (maskNo 15))) `shouldBe` 15
+      lookupMixed (lookupAt facing (maskNo 15)) `shouldBe` Nothing
 
 -- ---------------------------------------------------------------------------
 -- Every committed map against the independent reference
@@ -354,7 +379,7 @@ normalsSpec = describe "the encoded normals" $ do
 
   it "keep the same world-fixed surface under all four facings: back-rotated, the top normals of a view are those of the world mask" $ \loaded →
     forM_ allViewFacings $ \facing → forM_ [1 .. 15] $ \world → do
-      let entry = lookupFor facing (maskNo world)
+      let entry = lookupAt facing (maskNo world)
           view = maskValue (lookupView entry)
           tops mask = nub [(r - 128, g - 128, b - 128) | (i, j) ← allTexelCoordinates, let (r, g, b, a) = texel (mapOf loaded Ordinary mask) i j, a == 255, b > 128]
           back (x, y, z) =
@@ -869,6 +894,14 @@ provenanceSpec = describe "the manifest and provenance record" $ do
       other → expectationFailure ("malformed reference mask entry: " <> show other)
     (field "referenceOnlyMasks" provenance >>= field "label") `shouldSatisfy` maybe False (\l → case l of JString s → "not unit-normal-rgb-v1" `isInfixOf'` s; _ → False)
     (field "source" provenance >>= field "revision") `shouldBe` Just (JString "3777d437ea00e1302bf55162ad5693fee4879187")
+    -- The structured record names the recipe and count the generated manifest does.
+    generated ← maybe (expectationFailure "no generatedMaps" >> pure (JObject [])) pure (field "generatedMaps" provenance)
+    generatedManifest ← parseOrFail manifestBytes
+    field "recipe" generated `shouldBe` field "recipe" generatedManifest
+    let recipeText = case field "recipe" generatedManifest of Just (JString r) → r; _ → ""
+    recipeText `shouldSatisfy` (not . null)
+    (field "kinds" provenance >>= field "generatedMaps") `shouldSatisfy` maybe False (\k → case k of JString t → recipeText `isInfixOf'` t; _ → False)
+    field "note" generated `shouldSatisfy` maybe False (\n → case n of JString t → "43 maps" `isInfixOf'` t; _ → False)
 
   it "is 96 x 64 with binary alpha and the pinned opaque RGB, as colour art kept apart from the normal data" $ do
     blank ← loadPlain (texturesDirectory </> "blanktexture.png")

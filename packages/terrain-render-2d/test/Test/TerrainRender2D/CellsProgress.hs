@@ -554,7 +554,7 @@ refusals = describe "explicit refusals" $ do
     tiles (planScene assets block) `shouldSatisfy` (not . Set.member (tileAt 1 1 1))
     tiles (planScene holey block) `shouldSatisfy` Set.member (tileAt 1 1 1)
   it "omits a hidden cell only on a valid coverage proof: a hole in the supplied full-block map proves nothing" $ \assets → do
-    let blockKey = lookupOrdinary (lookupFor FaceSouth (maskNo 15))
+    let blockKey = maybe (error "no entry for the full block") lookupOrdinary (lookupFor FaceSouth (maskNo 15))
     real ← maybe (fail "the adopted style has no full-block map") pure (mapCoverage assets blockKey)
     holey ←
       loadAssetsWith

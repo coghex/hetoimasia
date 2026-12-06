@@ -94,7 +94,6 @@ module Hetoimasia.Terrain.MapBake.Bake
 
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as ByteString
-import Data.Maybe (fromMaybe)
 import Data.Word (Word8)
 import Hetoimasia.Terrain.Geometry
   ( Face (..)
@@ -170,24 +169,31 @@ fullBlockMask = case reverse occupiedMasks of
   mask : _ → mask
   [] → error "Hetoimasia.Terrain.MapBake.Bake: no corner masks"
 
--- | The shape key of an occupied corner mask.
-maskKey ∷ CornerMask → ShapeKey
-maskKey mask = case resolveCorner mask of
-  Just key → key
-  Nothing → error "Hetoimasia.Terrain.MapBake.Bake: the air mask has no key"
+-- | The shape key of an occupied corner mask, or 'Nothing' for the air mask
+-- (zero), which has no solid and no map.
+maskKey ∷ CornerMask → Maybe ShapeKey
+maskKey = resolveCorner
 
--- | The frontmost facet of a corner key's closed solid at a canvas position.
+-- | The shape key of the full block.
+fullBlockKey ∷ ShapeKey
+fullBlockKey = case maskKey fullBlockMask of
+  Just key → key
+  Nothing → error "Hetoimasia.Terrain.MapBake.Bake: the full block has no key"
+
+-- | The frontmost facet of a corner mask's closed solid at a canvas position;
+-- the air mask has no solid and is always 'Clear'.
 ordinaryAt ∷ CornerMask → (Rational, Rational) → Texel
-ordinaryAt mask point = case canvasRay point >>= castKeyRay (maskKey mask) of
-  Just RayHit {hitFace = Just face} → Surface (facetOf face)
+ordinaryAt mask point = case (maskKey mask, canvasRay point) of
+  (Just key, Just ray) | Just RayHit {hitFace = Just face} ← castKeyRay key ray → Surface (facetOf face)
   _ → Clear
 
 -- | The part of the frontmost surface of the corner solid-plus-cover cube (the
--- full block) at a canvas position.
+-- full block) at a canvas position. The air mask has no solid, so the whole
+-- cube is cover.
 mixedAt ∷ CornerMask → (Rational, Rational) → MixedTexel
-mixedAt mask point = case canvasRay point >>= castKeyRay (maskKey fullBlockMask) of
+mixedAt mask point = case canvasRay point >>= castKeyRay fullBlockKey of
   Just RayHit {hitPoint = at, hitFace = Just face}
-    | classifyKeyPoint (maskKey mask) at /= Exterior → MixedKnown (facetOf face)
+    | maybe False (\key → classifyKeyPoint key at /= Exterior) (maskKey mask) → MixedKnown (facetOf face)
     | otherwise → MixedFog (facetOf face)
   _ → MixedClear
 
@@ -272,9 +278,10 @@ bake texelAt =
     texel Nothing = [0, 0, 0, 0]
     texel (Just facet) = let (r, g, b) = facetBytes facet in [r, g, b, 255]
 
--- | The ordinary map of a corner mask. The fifteen are baked once.
-ordinaryBytes ∷ CornerMask → RgbaBytes
-ordinaryBytes mask = fromMaybe ByteString.empty (lookup mask ordinaryTable)
+-- | The ordinary map of a corner mask, or 'Nothing' for the air mask, which has
+-- none. The fifteen are baked once.
+ordinaryBytes ∷ CornerMask → Maybe RgbaBytes
+ordinaryBytes mask = lookup mask ordinaryTable
 
 ordinaryTable ∷ [(CornerMask, RgbaBytes)]
 ordinaryTable = [(mask, bake (surfaceOf . ordinaryAt mask)) | mask ← occupiedMasks]
@@ -282,13 +289,15 @@ ordinaryTable = [(mask, bake (surfaceOf . ordinaryAt mask)) | mask ← occupiedM
     surfaceOf (Surface facet) = Just facet
     surfaceOf Clear = Nothing
 
--- | The known-solid map of a mask's mixed pair (masks @1..14@).
-knownBytes ∷ CornerMask → RgbaBytes
-knownBytes mask = fromMaybe ByteString.empty (lookup mask knownTable)
+-- | The known-solid map of a mask's mixed pair (masks @1..14@); 'Nothing' for
+-- air and for the full block, which has no void and so no pair.
+knownBytes ∷ CornerMask → Maybe RgbaBytes
+knownBytes mask = lookup mask knownTable
 
--- | The cover map of a mask's mixed pair (masks @1..14@).
-fogBytes ∷ CornerMask → RgbaBytes
-fogBytes mask = fromMaybe ByteString.empty (lookup mask fogTable)
+-- | The cover map of a mask's mixed pair (masks @1..14@); 'Nothing' for air and
+-- for the full block.
+fogBytes ∷ CornerMask → Maybe RgbaBytes
+fogBytes mask = lookup mask fogTable
 
 knownTable ∷ [(CornerMask, RgbaBytes)]
 knownTable = [(mask, bake (known . mixedAt mask)) | mask ← occupiedMasks, mask /= fullBlockMask]

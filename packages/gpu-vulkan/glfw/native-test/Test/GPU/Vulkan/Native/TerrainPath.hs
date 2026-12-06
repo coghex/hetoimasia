@@ -837,7 +837,12 @@ otherFacing = \case
 -- broken draw.
 broken ∷ Variant → ViewFacing → Ctx → Adapted → Adapted
 broken variant facing ctx adapted = case variant of
-  WholeCellMask → withWords (\ws → take 6 ws <> [0, 0, 96, 64, 768, 384] <> drop 12 ws)
+  -- Every cell's map becomes the full block's: the region of `corner.15` in the normal atlas.
+  WholeCellMask →
+    let (fullX, fullY) = case [(regionX r, regionY r) | a ← manifestAtlases (styleManifest (ctxStyle ctx)), atlasName a == "normal", r ← atlasRegions a, regionId r == "corner.15"] of
+          origin : _ → origin
+          [] → error "WholeCellMask: the normal atlas holds no corner.15"
+     in withWords (\ws → take 6 ws <> [fromIntegral fullX, fromIntegral fullY, 96, 64, 768, 384] <> drop 12 ws)
   WholeAtlasRegion → withWords (\ws → take 6 ws <> [0, 0, 768, 384] <> drop 10 ws)
   DepthReset → withWords (\ws → take 12 ws <> [0])
   SwappedColourOrigins → withWords (\ws → case ws of x : rest → (if x == 96 then 0 else if x == 0 then 96 else x) : rest; [] → [])

@@ -64,7 +64,7 @@ manifestName = "manifest.json"
 generate ∷ Inputs → [(FilePath, ByteString)]
 generate inputs = pngs <> [(manifestName, renderJson (manifest inputs pngs))]
   where
-    pngs = [(mapFileName key, encodeRgba canvasWidth canvasHeight (mapBytes key)) | key ← catalogKeys]
+    pngs = [(mapFileName key, encodeRgba canvasWidth canvasHeight bytes) | key ← catalogKeys, Just bytes ← [mapBytes key]]
 
 opaqueTexels ∷ ByteString → Integer
 opaqueTexels bytes = toInteger (length (filter (== 255) [ByteString.index bytes i | i ← [3, 7 .. ByteString.length bytes - 1]]))
@@ -101,7 +101,7 @@ manifest inputs pngs =
         , ("path", JString (mapFileName key))
         , ("width", JNumber (toInteger canvasWidth))
         , ("height", JNumber (toInteger canvasHeight))
-        , ("opaqueTexels", JNumber (opaqueTexels (mapBytes key)))
+        , ("opaqueTexels", JNumber (maybe 0 opaqueTexels (mapBytes key)))
         , ("sha256", JString (digestOf key))
         ]
     shared =

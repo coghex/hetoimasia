@@ -85,7 +85,7 @@ maskName mask = intercalate "_" [name | (bit, name) ← zip [0 ∷ Int ..] ["nw"
 
 -- | The mask a view at a facing selects for a world mask: the world mask turned.
 viewMask ∷ ViewFacing → CornerMask → CornerMask
-viewMask facing mask = case keyCorner (rotateKey (facingTurns facing) (maskKey mask)) of
+viewMask facing mask = case maskKey mask >>= keyCorner . rotateKey (facingTurns facing) of
   Just turned → turned
   Nothing → mask
 
@@ -116,8 +116,9 @@ mapFileName (MapKey role mask) =
       KnownPart → "_known"
       FogPart → "_fog"
 
--- | The baked RGBA8 canvas of a map.
-mapBytes ∷ MapKey → RgbaBytes
+-- | The baked RGBA8 canvas of a map, or 'Nothing' for a key the catalog does not
+-- hold (the air mask, or a mixed part of the full block).
+mapBytes ∷ MapKey → Maybe RgbaBytes
 mapBytes (MapKey role mask) = case role of
   Ordinary → ordinaryBytes mask
   KnownPart → knownBytes mask
@@ -137,17 +138,21 @@ data Lookup = Lookup
   }
   deriving stock (Eq, Show)
 
--- | The entries a world mask selects at a facing.
-lookupFor ∷ ViewFacing → CornerMask → Lookup
-lookupFor facing world =
-  Lookup
-    { lookupFacing = facing
-    , lookupWorld = world
-    , lookupView = view
-    , lookupOrdinary = MapKey Ordinary view
-    , lookupMixed
-    , lookupFullFog = MapKey Ordinary fullBlockMask
-    }
+-- | The entries a world mask selects at a facing, or 'Nothing' for the air mask,
+-- which the catalog does not hold.
+lookupFor ∷ ViewFacing → CornerMask → Maybe Lookup
+lookupFor facing world
+  | world `notElem` occupiedMasks = Nothing
+  | otherwise =
+      Just
+        Lookup
+          { lookupFacing = facing
+          , lookupWorld = world
+          , lookupView = view
+          , lookupOrdinary = MapKey Ordinary view
+          , lookupMixed
+          , lookupFullFog = MapKey Ordinary fullBlockMask
+          }
   where
     view = viewMask facing world
     lookupMixed
@@ -156,7 +161,7 @@ lookupFor facing world =
 
 -- | Every world mask at every facing, facing-major: 60 lookups.
 allLookups ∷ [Lookup]
-allLookups = [lookupFor facing world | facing ← allViewFacings, world ← occupiedMasks]
+allLookups = [entry | facing ← allViewFacings, world ← occupiedMasks, Just entry ← [lookupFor facing world]]
 
 -- | The facing as the manifest spells it.
 facingName ∷ ViewFacing → String

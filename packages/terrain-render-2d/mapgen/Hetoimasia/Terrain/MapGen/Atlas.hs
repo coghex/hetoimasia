@@ -76,7 +76,7 @@ atlasManifestOf inputs = do
   where
     colourCanvases = [Canvas (colourRegionId (artName art)) texels | (art, _, texels) ← inputColour inputs]
     colourSources = Map.fromList [(colourRegionId (artName art), (fixtureTextures <> artFile art, artSha256 art)) | (art, _, _) ← inputColour inputs]
-    normalCanvases = [Canvas (mapIdentifier key) (mapBytes key) | key ← catalogKeys]
+    normalCanvases = [Canvas (mapIdentifier key) bytes | key ← catalogKeys, Just bytes ← [mapBytes key]]
     facemapPngs = Map.fromList (generate inputs)
     normalSources =
       Map.fromList

@@ -768,10 +768,12 @@ emits _ = False
 -- the cells behind it are hidden. A colour with a hole proves nothing, and a
 -- mixed cell is conservatively not a proof.
 opaqueState ∷ AssetSnapshot → ViewFacing → CState → Bool
-opaqueState assets facing SFog =
-  mapCoversHexagon assets (lookupFullFog (lookupFor facing fullBlockMask)) && colourCoversHexagon assets ColourBlank
-opaqueState assets facing (SOrd material shape) =
-  mapCoversHexagon assets (lookupOrdinary (lookupFor facing shape)) && colourCoversHexagon assets (ColourMaterial material)
+opaqueState assets facing SFog = case lookupFor facing fullBlockMask of
+  Just entry → mapCoversHexagon assets (lookupFullFog entry) && colourCoversHexagon assets ColourBlank
+  Nothing → False
+opaqueState assets facing (SOrd material shape) = case lookupFor facing shape of
+  Just entry → mapCoversHexagon assets (lookupOrdinary entry) && colourCoversHexagon assets (ColourMaterial material)
+  Nothing → False
 opaqueState _ _ _ = False
 
 opaqueIntervals ∷ (CState → Bool) → [SRun] → [(Integer, Integer)]
@@ -847,7 +849,7 @@ statesOf inputs camera offset lo hi
       Nothing → Right (SRun a b (SUnsupported key))
       Just s
         | state == CellDiscovered → Right (SRun a b (SOrd m s))
-        | otherwise → Right (SRun a b (if isJust (lookupMixed (lookupFor facing s)) then SMix m s else SOrd m s))
+        | otherwise → Right (SRun a b (if maybe False (isJust . lookupMixed) (lookupFor facing s) then SMix m s else SOrd m s))
 
 coalesceStates ∷ [SRun] → [SRun]
 coalesceStates (SRun a b s : SRun c d t : rest)
@@ -861,15 +863,15 @@ coalesceStates [] = []
 -- The quads of one cell level.
 partsOf ∷ CellInputs → CellPrep → Envelope → Offset → (Integer, CState) → Either CellError [RawQuad]
 partsOf inputs st env (rx, ry) (z, state) = case state of
-  SFog → one PartFog Nothing ColourBlank (lookupFullFog (lookupFor facing fullBlockMask)) 0
+  SFog → forEntry fullBlockMask $ \entry → one PartFog Nothing ColourBlank (lookupFullFog entry) 0
   SUnsupported key → Left (CellUnsupportedShapeKey key)
-  SOrd m shape → do
+  SOrd m shape → forEntry shape $ \entry → do
     needColour m
-    one PartOrdinary (Just m) (ColourMaterial m) (lookupOrdinary (lookupFor facing shape)) 1
-  SMix m shape → do
+    one PartOrdinary (Just m) (ColourMaterial m) (lookupOrdinary entry) 1
+  SMix m shape → forEntry shape $ \entry → do
     needColour m
-    case lookupMixed (lookupFor facing shape) of
-      Nothing → one PartOrdinary (Just m) (ColourMaterial m) (lookupOrdinary (lookupFor facing shape)) 1
+    case lookupMixed entry of
+      Nothing → one PartOrdinary (Just m) (ColourMaterial m) (lookupOrdinary entry) 1
       Just (knownKey, coverKey) → do
         cover ← quad PartFog Nothing ColourBlank coverKey 0
         known ← quad PartKnown (Just m) (ColourMaterial m) knownKey 1
@@ -878,6 +880,8 @@ partsOf inputs st env (rx, ry) (z, state) = case state of
   _ → Right []
   where
     camera = crCamera (inputsRequest inputs)
+    -- The air mask has no catalog entry and draws nothing.
+    forEntry mask draw = maybe (Right []) draw (lookupFor facing mask)
     facing = camFacing camera
     one part material colour mapKey order = (: []) <$> quad part material colour mapKey order
     origin = (48 * (rx - ry), 24 * (rx + ry - 1) - 16 * (z - envRef env))

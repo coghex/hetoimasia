@@ -24,6 +24,7 @@ module Hetoimasia.Terrain.MapGen.Evidence
   , evidenceFiles
   , JoinedView (..)
   , joinedTitleLines
+  , knownAndFogKeys
   , textWidth
   ) where
 
@@ -89,7 +90,14 @@ colourSource inputs name =
   sourceOf (fromMaybe ByteString.empty (fmap (\(_, _, texels) → texels) (find (\(art, _, _) → artName art == name) (inputColour inputs))))
 
 mapSource ∷ MapKey → Source
-mapSource = sourceOf . mapBytes
+mapSource key = sourceOf (fromMaybe (ByteString.replicate (4 * canvasWidth * canvasHeight) 0) (mapBytes key))
+
+-- | The maps the known/fog composite of an entry shows: the pair of a partial mask, and for the full
+-- block, which has no void, its ordinary map as the known part and no cover.
+knownAndFogKeys ∷ Lookup → (MapKey, Maybe MapKey)
+knownAndFogKeys entry = case lookupMixed entry of
+  Just (known, fog) → (known, Just fog)
+  Nothing → (lookupOrdinary entry, Nothing)
 
 -- ---------------------------------------------------------------------------
 -- A tiny canvas: a mutable RGBA image with rectangles, scaled sprites and text
@@ -225,12 +233,11 @@ comparisonSheet inputs facing = runST $ do
       if sourceAlpha corrected x y == 0 then Nothing else Just (sourceRgb corrected x y)
     sprite canvas (column 1) (top + 12) cell $ \x y →
       if sourceAlpha corrected x y /= 0 && sourceAlpha loam x y /= 0 then Just (sourceRgb loam x y) else Nothing
-    let mixed = case lookupMixed entry of
-          Just (known, fog) → (mapSource known, mapSource fog)
-          Nothing → (sourceOf (ByteString.replicate (4 * canvasWidth * canvasHeight) 0), mapSource (lookupFullFog entry))
-        (knownMap, fogMap) = mixed
+    let (knownKey, fogKey) = knownAndFogKeys entry
+        knownMap = mapSource knownKey
+        fogCovers x y = maybe False (\key → sourceAlpha (mapSource key) x y /= 0) fogKey
     sprite canvas (column 2) (top + 12) cell $ \x y →
-      if sourceAlpha fogMap x y /= 0 && sourceAlpha blank x y /= 0
+      if fogCovers x y && sourceAlpha blank x y /= 0
         then Just (sourceRgb blank x y)
         else
           if sourceAlpha knownMap x y /= 0 && sourceAlpha loam x y /= 0
