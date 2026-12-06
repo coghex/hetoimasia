@@ -1365,7 +1365,7 @@ commitStaged svc st rid req sg = case (reqCmd req, stagedWork sg) of
     let footprint = snapshotFootprint snapshot
     modifySt svc $ \s →
       s
-        { stateRequests = Map.insert rid req {reqPhase = Done} (stateRequests s)
+        { stateRequests = Map.insert rid (settledRead req) (stateRequests s)
         , stateRegional = Map.adjust (\r → r {regionalFootprint = Just footprint}) hid (stateRegional s)
         , stateWork = (stateWork s) {rwRegional = Map.adjust (\(n, _) → (n, footprint)) hid (rwRegional (stateWork s))}
         }
@@ -1373,7 +1373,7 @@ commitStaged svc st rid req sg = case (reqCmd req, stagedWork sg) of
     settleAnswer answer
     pure CommitSettled
   (_, StagedAnswer answer) → withFresh $ \_ _ → do
-    modifySt svc (\s → s {stateRequests = Map.insert rid req {reqPhase = Done} (stateRequests s)})
+    modifySt svc (\s → s {stateRequests = Map.insert rid (settledRead req) (stateRequests s)})
     settleAnswer answer
     pure CommitSettled
   (CRetry, StagedRetry certified) → withFresh (commitRetry certified)

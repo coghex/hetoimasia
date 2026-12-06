@@ -307,13 +307,8 @@ spec = describe "what a reader's overlay holds" $ do
       -- the box holds it reach no gather
       ofWhole ← retainedBy [] gatherNames record
       ofAnswer ← retainedBy [] gatherNames answer
-      -- the service's own portion, printed beside its charge and not held to it: not the host's endpoint, nor the
-      -- constants every record shares
-      owned ← retainedBy ["Endpoint", "Done", "False", "True", "[]", "Nothing"] [] record
       let runs = columnAnswerRuns answer
-          -- the command record charged for the one region this read's demand names
-          charged = 128 + 32 ∷ Int
-      putStrLn ("untaken column read: record whole " <> show (retBytes ofWhole) <> " B, service-owned " <> show (retBytes owned) <> " B against " <> show charged <> " B charged; answer " <> show (retBytes ofAnswer) <> " B in " <> show (length runs) <> " runs")
+      putStrLn ("untaken column read: record whole " <> show (retBytes ofWhole) <> " B; answer " <> show (retBytes ofAnswer) <> " B in " <> show (length runs) <> " runs")
       (retConstructors ofWhole, retConstructors ofAnswer) `shouldBe` (Map.empty, Map.empty)
       length runs `shouldSatisfy` (>= 8)
       retThunks ofAnswer `shouldBe` 0
