@@ -377,49 +377,55 @@ spec = describe "what a reader's overlay holds" $ do
           -- is in one
           reading = H.clearEvents (H.envProbe env) >> live
       heldBefore ← storageHeld
+      -- the baseline's holdings stay live until the last reading made against it, as they were when it was made
+      baseline ← newIORef heldBefore
       unstarted ← reading
       let grownSince = subtract (fromIntegral unstarted) . fromIntegral <$> reading >>= evaluate ∷ IO Int
       -- THE GATHER, read in every step with its decoded runs and its overlay both live. Of each reading, the window's
       -- pages and the step in flight are the reader's credit, and so is what the storage workers hold of a read: all
-      -- walked at that same sample, once each, and only what is reached is taken off. What is left is held to the
-      -- overlay's reservation, the sample with the most left over kept
-      writes ← newIORef (0 ∷ Int, (0, 0, 0, 0) ∷ (Int, Int, Int, Int))
-      let left (gross, paged, stepped, stored) = gross - paged - stepped - stored
+      -- walked at that same sample, once each, and only what is reached is taken off. The workers' holdings are captured
+      -- before the reading and held across it, so that a worker cannot drop between the two something the reading
+      -- counts; the capture's own cells are in the reading, and are walked and taken off too. What is left is held to
+      -- the overlay's reservation, the sample with the most left over kept
+      writes ← newIORef (0 ∷ Int, (0, 0, 0, 0, 0) ∷ (Int, Int, Int, Int, Int))
+      let left (gross, paged, stepped, stored, captured) = gross - paged - stepped - stored - captured
           observed (WriteHeld window step) = do
-            gross ← grownSince
-            -- each value the workers hold is walked as itself: what gathers them here is the suite's, made after the
-            -- reading, and is not taken off
             (state, stacked) ← storageHeld
-            claimed ← retainedInTurn skipped ([asBox (inputs, heldBefore), asBox window, asBox step, asBox state] <> stacked)
-            (paged, stepped, stored) ← case claimed of
-              _ : paged : stepped : held → (,,) paged stepped <$> evaluate (sum held)
+            gross ← grownSince
+            earlier ← readIORef baseline
+            -- each value the workers hold is walked as itself, then the list that gathered them: all it adds is the
+            -- capture's own
+            claimed ← retainedInTurn skipped ([asBox (inputs, earlier), asBox window, asBox step, asBox state] <> stacked <> [asBox stacked])
+            (paged, stepped, stored, captured) ← case claimed of
+              _ : paged : stepped : rest@(_ : _) → (,,,) paged stepped <$> evaluate (sum (init rest)) <*> evaluate (last rest)
               _ → fail "the walk did not answer for each of its values"
             (n, worst) ← readIORef writes
-            let sample = (gross, paged, stepped, stored)
+            let sample = (gross, paged, stepped, stored, captured)
             !kept ← evaluate (if n == 0 || left sample > left worst then sample else worst)
             !counted ← evaluate (n + 1)
             writeIORef writes (counted, kept)
       changes ← load observed
-      (written, (gross, paged, stepped, stored)) ← readIORef writes
+      (written, (gross, paged, stepped, stored, captured)) ← readIORef writes
       written `shouldSatisfy` (>= 256)
-      -- DELIVERY: the owner's own job over that overlay, read as it reaches the column after its 128th, the overlay and
-      -- the resident detail made so far both live. Nothing of the reader's credit is taken off: the gather has ended
+      -- DELIVERY: the owner's own job over that overlay, read after its 128th column, the overlay and the resident
+      -- detail made so far both live. That detail is the job's own, walked there past the inputs. Nothing of the
+      -- reader's credit is taken off: the gather has ended
       halfway ← newIORef Nothing
-      let watching !n (next : rest)
-            | n == (128 ∷ Int) = unsafePerformIO (grownSince >>= \now → writeIORef halfway (Just now) >> pure (next : watching (n + 1) rest))
-            | otherwise = next : watching (n + 1) rest
-          watching _ [] = []
-      (_, delivered, cost) ← either fail pure =<< evaluate (runJobWatching (watching 0) source changes (siPalette ident) emptyResident region cover)
-      delivering ← readIORef halfway >>= maybe (fail "the job never reached its 129th column") pure
+      -- the columns done are counted from the detail itself: the job's list of the rest is made as it is taken, and
+      -- looking into it would hold it
+      let watching palette' partial remaining
+            | length [() | c ← columns, not (null (residentSegments partial c))] == 128 = unsafePerformIO $ do
+                now ← grownSince
+                made ← retainedInTurn skipped [asBox (source, ident, changes), asBox palette', asBox partial]
+                output ← evaluate (sum (drop 1 made))
+                writeIORef halfway (Just (now, output, partial))
+                pure remaining
+            | otherwise = remaining
+      (_, delivered, cost) ← either fail pure =<< evaluate (runJobWatching watching source changes (siPalette ident) emptyResident region cover)
+      (delivering, resident, partial) ← readIORef halfway >>= maybe (fail "the job never had 128 columns done") pure
+      _ ← readIORef baseline >>= evaluate . length . snd
       costColumns cost `shouldBe` 256
-      -- the resident output live there, made again from the job's own first 128 pieces and walked, then checked to be
-      -- what the job delivered for those columns and nothing more
-      pieces ← either fail pure (realPieces region cover)
-      partial ← either (fail . show) pure (materializeColumns 32 source changes (siPalette ident) emptyResident (take 128 pieces))
-      resident ← retainedInTurn skipped [asBox (source, ident, changes), asBox partial] >>= \case
-        [_, made] → pure made
-        _ → fail "the walk did not answer for each of its values"
-      [residentSegments (snd partial) c | c ← columns] `shouldBe` [if n < 128 then residentSegments delivered c else [] | (n, c) ← zip [0 ∷ Int ..] columns]
+      [residentSegments partial c | c ← columns] `shouldBe` [if n < 128 then residentSegments delivered c else [] | (n, c) ← zip [0 ∷ Int ..] columns]
       performMajorGC
       overlayHeld ← retainedBy ["Palette"] [] changes >>= evaluate . retBytes
       -- a walk reads the runs array at the length its 128 air and 128 mask runs shortened it to, not at its capacity
@@ -430,7 +436,7 @@ spec = describe "what a reader's overlay holds" $ do
                 told = name <> ": gross live growth " <> show total <> " B" <> concat [", less " <> what <> " " <> show n <> " B" | (what, n) ← deductions] <> ", leaves " <> show rest <> " B, to be at least " <> show arrays <> " and at most " <> show bound <> " B"
              in (told, rest >= arrays && rest <= bound)
           phases =
-            [ phase "gather, the overlay" gross [("the page window", paged), ("the step in flight", stepped), ("the storage workers' hold of a read", stored)] reserved
+            [ phase "gather, the overlay" gross [("the page window", paged), ("the step in flight", stepped), ("the storage workers' hold of a read", stored), ("the capture of that hold", captured)] reserved
             , phase "delivery, the job scratch" delivering [("the resident output", resident)] scratch
             ]
       mapM_ (printLine . fst) phases

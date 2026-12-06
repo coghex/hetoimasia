@@ -1,7 +1,7 @@
 -- | The real work of a load job: what its pieces make resident from the source and the replacements its gather read.
 --
 -- Pure: no state, thread or disposal. The terrain owner runs 'runJob' between its transactions. It lives in this private
--- library, which no client reaches, so that this package's suite can run that same work and watch it take its pieces
+-- library, which no client reaches, so that this package's suite can run that same work and watch it between columns
 -- ('runJobWatching').
 module Hetoimasia.Terrain.Runtime.Backed.LoadJob
   ( runJob
@@ -59,12 +59,14 @@ columnsSegmentStats resident = totals . foldl' column (Totals 0 0 0)
 -- WHAT IT HOLDS IS WHAT IS CHARGED: one column's pieces at a time, made as the column is reached and held by nothing
 -- after it is resident, and four running sums for the cost. No list of the region's pieces or columns is made.
 runJob ∷ Source → Changes → Palette → Resident → RegionCoord → Coverage → Either String (Palette, Resident, Cost)
-runJob = runJobWatching id
+runJob = runJobWatching (\_ _ remaining → remaining)
 
--- | 'runJob', the coverage's columns passed through @watch@ on their way to being made resident, for a suite to read the
--- heap as one of them is taken. The production owner runs 'runJob'.
-runJobWatching ∷ ([((Int, Int), [(Int, Int)])] → [((Int, Int), [(Int, Int)])]) → Source → Changes → Palette → Resident → RegionCoord → Coverage → Either String (Palette, Resident, Cost)
-runJobWatching watch source changes palette0 resident0 region cover = go (Stored 0 0) (Stored 0 0) palette0 resident0 (watch (coverageIntervals cover))
+-- | 'runJob' passing the columns still to do through @watch@, with the palette and resident detail made so far, before
+-- the first column and after each, for a suite to read the heap there. The columns still to do are made as they are
+-- taken, so a watcher that looks into them holds what the job would not. The production owner runs 'runJob', which
+-- watches nothing.
+runJobWatching ∷ (Palette → Resident → [((Int, Int), [(Int, Int)])] → [((Int, Int), [(Int, Int)])]) → Source → Changes → Palette → Resident → RegionCoord → Coverage → Either String (Palette, Resident, Cost)
+runJobWatching watch source changes palette0 resident0 region cover = go (Stored 0 0) (Stored 0 0) palette0 resident0 (watch palette0 resident0 (coverageIntervals cover))
   where
     go !(Stored segmentsBefore payloadBefore) !(Stored segmentsAfter payloadAfter) !palette !resident = \case
       [] → Right (palette, resident, Cost (coverageColumns cover) (grew segmentsAfter segmentsBefore) (grew payloadAfter payloadBefore))
@@ -74,7 +76,7 @@ runJobWatching watch source changes palette0 resident0 region cover = go (Stored
             (segments, payload, _) = columnsSegmentStats resident columns
         (palette', resident') ← either (Left . show) Right (materializeColumns (fromInteger regionLevelsInteger) source changes palette resident pieces)
         let (segments', payload', _) = columnsSegmentStats resident' columns
-        go (Stored (segmentsBefore + segments) (payloadBefore + payload)) (Stored (segmentsAfter + segments') (payloadAfter + payload')) palette' resident' rest
+        go (Stored (segmentsBefore + segments) (payloadBefore + payload)) (Stored (segmentsAfter + segments') (payloadAfter + payload')) palette' resident' (watch palette' resident' rest)
     grew a b = if a > b then a - b else 0
 
 -- | Segments and payload bytes, summed over a job's columns.
