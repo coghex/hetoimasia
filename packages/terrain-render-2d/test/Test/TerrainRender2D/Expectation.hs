@@ -43,13 +43,13 @@ spec = describe "Expectation" $ do
             <> [mixedScene facing | facing ← facings]
             -- Pixel centres exactly on a quad's edges and shared diagonal, and snapped scenes at the
             -- fractional scales: the picker agrees with the exact hand model at every pixel.
-            <> [edgeScene zoom shape facing | (zoom, shape, facing) ← [(0.125, 0, FaceSouth), (0.125, 15, FaceEast), (0.5, 0, FaceSouth), (0.5, 9, FaceWest), (1, 0, FaceSouth), (1, 5, FaceNorth)]]
+            <> [edgeScene zoom shape facing | (zoom, shape, facing) ← [(0.125, 15, FaceSouth), (0.125, 3, FaceEast), (0.5, 15, FaceSouth), (0.5, 9, FaceWest), (1, 15, FaceSouth), (1, 5, FaceNorth)]]
             <> [snapped {sceneName = "snapped@1", sceneZoom = 1}]
             <> [snappedAt (show zoom) zoom | zoom ← [0.125, 1.125, 1.25, 7.875, 8]]
             -- Seams across the region lattice, the zero seam and the legal coordinate extremes.
             <> [pendingScene facing | facing ← facings]
             -- Every applicable mixed known/fog map in every facing, and full fog.
-            <> [atZoom 0.25 (mixedShapeCell shape facing) | shape ← [1 .. 15], facing ← facings]
+            <> [atZoom 0.25 (mixedShapeCell shape facing) | shape ← [1 .. 14], facing ← facings]
             <> [fogShapes facing | facing ← facings]
             <> [seamScene facing | facing ← facings]
             <> [seamScenesNegative facing | facing ← facings]
@@ -110,7 +110,7 @@ spec = describe "Expectation" $ do
     eligible 4 (atZoom 0.125 (rampsCorners FaceEast)) >>= (`shouldBe` True)
     -- Fully decided: snapped scenes, and scenes whose every vertex is on the grid (whole or half pixels).
     mapM_ (\sc → eligible 4 sc >>= (`shouldBe` False)) [snappedAt "9-8" 1.125, snappedAt "63-8" 7.875, snappedAt "8" 8]
-    mapM_ (\(zoom, shape, facing) → eligible 4 (edgeScene zoom shape facing) >>= (`shouldBe` False)) [(0.125, 0, FaceSouth), (0.5, 0, FaceSouth), (1, 5, FaceNorth)]
+    mapM_ (\(zoom, shape, facing) → eligible 4 (edgeScene zoom shape facing) >>= (`shouldBe` False)) [(0.125, 15, FaceSouth), (0.5, 15, FaceSouth), (1, 5, FaceNorth)]
   it "answers loading exactly where a pending cell could lie in front, and not where it is proved behind" $ do
     (manifest, assets, art) ← setupAll
     verdicts ← forM facings $ \facing → judge manifest assets art (pendingScene facing)
@@ -135,7 +135,7 @@ mixedScene facing =
       , sceneFogOnly = [(3, 1, 0)]
       }
   where
-    cells = [Cell 0 0 0 1 5 "loam", Cell 1 0 0 1 9 "granite", Cell 2 0 0 1 3 "loam", Cell 1 2 0 1 12 "granite", Cell 1 1 0 1 0 "loam"]
+    cells = [Cell 0 0 0 1 5 "loam", Cell 1 0 0 1 9 "granite", Cell 2 0 0 1 3 "loam", Cell 1 2 0 1 12 "granite", Cell 1 1 0 1 15 "loam"]
 
 data Judged = Judged
   { jCompared ∷ !Int
@@ -177,8 +177,8 @@ loadArt manifest = do
 
 mapIdentifiers ∷ [String]
 mapIdentifiers =
-  ["shape." <> two n | n ← [0 .. 15 ∷ Int]]
-    <> concat [["mixed." <> two n <> ".known", "mixed." <> two n <> ".fog"] | n ← [1 .. 15 ∷ Int]]
+  ["corner." <> two n | n ← [1 .. 15 ∷ Int]]
+    <> concat [["corner." <> two n <> ".known", "corner." <> two n <> ".fog"] | n ← [1 .. 14 ∷ Int]]
   where
     two n = (if n < 10 then "0" else "") <> show n
 

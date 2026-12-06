@@ -4,7 +4,7 @@
 -- Every plane in this module is a technical test fixture, labelled as such
 -- (AGENTS.md: asset placeholders used for an explicit technical experiment are
 -- labelled). None stands in for #656's qualified catalog, which the
--- all-16-identity, four-facing acceptance cases in "Test.TerrainRender2D.Cells"
+-- all-15-mask, four-facing acceptance cases in "Test.TerrainRender2D.Cells"
 -- use. The texel an expectation selects is computed here with exact
 -- rationals from the drawn rectangle; the production bit lookup is not called.
 module Test.TerrainRender2D.CellsCoverage (spec) where
@@ -26,7 +26,7 @@ import Hetoimasia.Terrain.Render2D.Cells
 import Hetoimasia.Terrain.Render2D.Facts
 import Hetoimasia.Terrain.Render2D.Knowledge
 import Hetoimasia.Terrain.Render2D.Projection (ViewSetup (..))
-import Hetoimasia.Terrain.Shape (ViewFacing (..), mkShapeId)
+import Hetoimasia.Terrain.Shape (ViewFacing (..))
 import qualified Data.Set as Set
 import Data.Bits (shiftR)
 import Data.Word (Word64)
@@ -35,7 +35,7 @@ import System.FilePath ((</>))
 import Test.Hspec
 import Test.TerrainRender2D.Art (texturesDirectory)
 import Test.TerrainRender2D.CellFixtures
-import Test.TerrainRender2D.Fixtures (factsOf, flatWorld, source, tileAt)
+import Test.TerrainRender2D.Fixtures (factsOf, flatWorld, maskNo, source, tileAt)
 
 spec ∷ Spec
 spec = describe "Cell picking coverage conventions (TRA-16)" $ do
@@ -46,7 +46,7 @@ spec = describe "Cell picking coverage conventions (TRA-16)" $ do
   fractionalOcclusion
 
 fullShape ∷ MapKey
-fullShape = MapKey Ordinary (either (error . show) id (mkShapeId 0))
+fullShape = MapKey Ordinary (maskNo 15)
 
 stoneColour ∷ AssetKey
 stoneColour = AssetColour (ColourMaterial stoneId)
@@ -56,7 +56,7 @@ allOn = planeFromFormula (\_ _ → True)
 
 -- A single full block at the origin.
 oneBlock ∷ Scene
-oneBlock = sceneOf FaceSouth 0 [OCell 0 0 0 0 KnownAll]
+oneBlock = sceneOf FaceSouth 0 [OCell 0 0 0 15 KnownAll]
 
 onlyQuad ∷ CellPlan → CellQuad
 onlyQuad plan = case cellPlanQuads plan of
@@ -139,7 +139,7 @@ rearCandidates = describe "a hole lets a rearward candidate be considered" $ do
           SourceSpec
             { specMaterials = ["stone", "soil"]
             , specLayers = []
-            , specPatches = [PatchSpec 0 0 0 1 (SpecSolid "stone" 0), PatchSpec 1 1 3 4 (SpecSolid "soil" 0)]
+            , specPatches = [PatchSpec 0 0 0 1 (SpecCorner "stone" 15), PatchSpec 1 1 3 4 (SpecCorner "soil" 15)]
             }
       scene = sceneFrom FaceSouth 3 0 0 twoMaterials (knowledgeOf 1 CellDiscovered []) AllKnown
       inHole x y = x >= 30 && x < 60 && y >= 20 && y < 40
@@ -169,8 +169,8 @@ rearCandidates = describe "a hole lets a rearward candidate be considered" $ do
   it "picks the cell behind a map hole where a nearer ramp's cutout leaves the cell uncovered" $ do
     assets ← loadAssets 5
     full ← catalogPlane (texturesDirectory </> "facemap" </> mapFileName fullShape)
-    ramp ← catalogPlane (texturesDirectory </> "facemap" </> mapFileName (MapKey Ordinary (either (error . show) id (mkShapeId 5))))
-    let rampOver = source SourceSpec {specMaterials = ["stone"], specLayers = [], specPatches = [PatchSpec 0 0 0 1 (SpecSolid "stone" 0), PatchSpec 1 1 3 4 (SpecSolid "stone" 5)]}
+    ramp ← catalogPlane (texturesDirectory </> "facemap" </> mapFileName (MapKey Ordinary (maskNo 1)))
+    let rampOver = source SourceSpec {specMaterials = ["stone"], specLayers = [], specPatches = [PatchSpec 0 0 0 1 (SpecCorner "stone" 15), PatchSpec 1 1 3 4 (SpecCorner "stone" 1)]}
         plan = planScene assets (sceneFrom FaceSouth 3 0 0 rampOver (knowledgeOf 1 CellDiscovered []) AllKnown)
         quadOf tile = case [q | q ← cellPlanQuads plan, quadCell q == Just tile] of
           q : _ → q
@@ -191,7 +191,7 @@ rearCandidates = describe "a hole lets a rearward candidate be considered" $ do
 -- diagonals and their texel boundaries.
 rasterEdges ∷ Spec
 rasterEdges = describe "raster edge ownership on exact boundaries" $ do
-  let pair = withCamera halfPixelPan (sceneOf FaceSouth 0 [OCell 1 0 0 0 KnownAll, OCell 0 1 0 0 KnownAll])
+  let pair = withCamera halfPixelPan (sceneOf FaceSouth 0 [OCell 1 0 0 15 KnownAll, OCell 0 1 0 15 KnownAll])
       left = tileAt 0 1 0
       right = tileAt 1 0 0
       stripes = planeFromFormula (\x _ → even x)
@@ -245,7 +245,7 @@ rasterEdges = describe "raster edge ownership on exact boundaries" $ do
 
 -- A window of full blocks to pick through.
 lattice ∷ [OCell]
-lattice = [OCell x y 0 0 KnownAll | x ← [-6 .. 6], y ← [-6 .. 6]]
+lattice = [OCell x y 0 15 KnownAll | x ← [-6 .. 6], y ← [-6 .. 6]]
 
 viewportAndScale ∷ Spec
 viewportAndScale = describe "viewport, scale, snapping and extents" $ do
@@ -272,7 +272,7 @@ viewportAndScale = describe "viewport, scale, snapping and extents" $ do
     pickPixel plan (241, 100) `shouldBe` CellPickNoHit
   it "maps a cursor through the framebuffer scale to its physical pixel and tests that pixel's centre" $ do
     assets ← loadAssetsWith 5 [(stoneColour, planeFromFormula (\x _ → even x)), (AssetMap fullShape, allOn)]
-    let base = sceneOf FaceSouth 0 [OCell 0 0 0 0 KnownAll]
+    let base = sceneOf FaceSouth 0 [OCell 0 0 0 15 KnownAll]
         scaled = base {sceneSetup = (sceneSetup base) {setupMetrics = TargetMetrics (PixelExtent 160 120) (PixelExtent 320 240) 2 2}}
         plan = planScene assets scaled
         (l, t, _, _) = rectOf (onlyQuad plan)
@@ -310,7 +310,7 @@ viewportAndScale = describe "viewport, scale, snapping and extents" $ do
     pickPixel plan (floor l - 1, floor t) `shouldBe` CellPickNoHit
   it "picks only inside the intersection of the viewport and the framebuffer: an oversized viewport" $ do
     assets ← loadAssets 5
-    let wide fb = (sceneOf FaceSouth 0 [OCell 0 0 0 0 KnownAll]) {sceneSetup = (sceneSetup oneBlock) {setupViewport = Viewport (V2 0 0) (V2 640 480), setupMetrics = TargetMetrics (PixelExtent fb fb') (PixelExtent fb fb') 1 1}}
+    let wide fb = (sceneOf FaceSouth 0 [OCell 0 0 0 15 KnownAll]) {sceneSetup = (sceneSetup oneBlock) {setupViewport = Viewport (V2 0 0) (V2 640 480), setupMetrics = TargetMetrics (PixelExtent fb fb') (PixelExtent fb fb') 1 1}}
           where fb' = fb * 3 `div` 4
         at plan x y = pickCells plan (CellPickQuery (cellPlanIdentity plan) (V2 x y))
         small = planScene assets (wide 320)
@@ -323,7 +323,7 @@ viewportAndScale = describe "viewport, scale, snapping and extents" $ do
     fmap isHit (at large 330.5 230.5) `shouldBe` Right True
   it "picks only inside the intersection of the viewport and the framebuffer: a negative-origin viewport" $ do
     assets ← loadAssets 5
-    let scene = (sceneOf FaceSouth 0 [OCell 0 0 0 0 KnownAll]) {sceneSetup = (sceneSetup oneBlock) {setupViewport = Viewport (V2 (-320) (-240)) (V2 640 480)}}
+    let scene = (sceneOf FaceSouth 0 [OCell 0 0 0 15 KnownAll]) {sceneSetup = (sceneSetup oneBlock) {setupViewport = Viewport (V2 (-320) (-240)) (V2 640 480)}}
         plan = planScene assets scene
         at x y = pickCells plan (CellPickQuery (cellPlanIdentity plan) (V2 x y))
     -- The block is drawn around the origin; the part at negative pixels is not on the framebuffer.
@@ -334,7 +334,7 @@ viewportAndScale = describe "viewport, scale, snapping and extents" $ do
     at (-10.5) (-10.5) `shouldBe` Right CellPickNoHit
   it "has no hit in a zero extent and refuses a non-finite point and a stale identity" $ do
     assets ← loadAssets 5
-    let zero = (sceneOf FaceSouth 0 [OCell 0 0 0 0 KnownAll]) {sceneSetup = (setupZero (sceneSetup oneBlock))}
+    let zero = (sceneOf FaceSouth 0 [OCell 0 0 0 15 KnownAll]) {sceneSetup = (setupZero (sceneSetup oneBlock))}
         plan = planScene assets zero
         full = planScene assets oneBlock
     cellPlanQuads plan `shouldBe` []
@@ -355,7 +355,7 @@ viewportAndScale = describe "viewport, scale, snapping and extents" $ do
 -- on the wrong side of a shared edge.
 fractionalOcclusion ∷ Spec
 fractionalOcclusion = describe "omission of hidden cells under the transforms as drawn" $ do
-  let cluster = sceneOf FaceSouth 1 [OCell 0 0 0 0 KnownAll, OCell 0 0 1 0 KnownAll, OCell 1 0 0 0 KnownAll, OCell 0 1 0 0 KnownAll]
+  let cluster = sceneOf FaceSouth 1 [OCell 0 0 0 15 KnownAll, OCell 0 0 1 15 KnownAll, OCell 1 0 0 15 KnownAll, OCell 0 1 0 15 KnownAll]
       rear = tileAt 0 0 0
       tilesOf plan = Set.fromList [t | q ← cellPlanQuads plan, Just t ← [quadCell q]]
       zoomed z = withCamera (command (SetZoom z))
@@ -364,7 +364,7 @@ fractionalOcclusion = describe "omission of hidden cells under the transforms as
   it "keeps the rear block where a pixel centre falls on a rounded shared edge, and answers there as the plan that omits nothing does" $ do
     assets ← loadAssets 5
     -- A style whose catalog proves nothing keeps every cell: its plan is the one that omits nothing.
-    unproved ← loadAssetsWith 5 [(AssetMap (MapKey Ordinary (either (error . show) id (mkShapeId 5))), allOn)]
+    unproved ← loadAssetsWith 5 [(AssetMap (MapKey Ordinary (maskNo 5)), allOn)]
     let scene = panned (5 / 48) (5 / 144) (zoomed 0.15 cluster)
         plan = planScene assets scene
         full = planScene unproved scene
@@ -378,7 +378,7 @@ fractionalOcclusion = describe "omission of hidden cells under the transforms as
     assets ← loadAssets 5
     -- A style whose catalog holds a map that reaches outside the full block proves
     -- nothing, so its plan keeps every cell; the planes the scene draws are the same.
-    unproved ← loadAssetsWith 5 [(AssetMap (MapKey Ordinary (either (error . show) id (mkShapeId 5))), allOn)]
+    unproved ← loadAssetsWith 5 [(AssetMap (MapKey Ordinary (maskNo 5)), allOn)]
     mapCoversHexagon unproved fullShape `shouldBe` False
     let variants =
           [ (zoom, (dx, dy), snap)
@@ -403,7 +403,7 @@ fractionalOcclusion = describe "omission of hidden cells under the transforms as
 
   it "answers the pixels on rounded edges as the plan that omits nothing does, over a grid of exact-rational zooms and pans" $ do
     assets ← loadAssets 5
-    unproved ← loadAssetsWith 5 [(AssetMap (MapKey Ordinary (either (error . show) id (mkShapeId 5))), allOn)]
+    unproved ← loadAssetsWith 5 [(AssetMap (MapKey Ordinary (maskNo 5)), allOn)]
     let grid = [(m, k, l) | m ← [1 .. 6 ∷ Int], k ← [0, 3, 5, 7 ∷ Int], l ← [0, 3, 5, 7 ∷ Int]]
         outcome (m, k, l) =
           let scene = panned (fromIntegral k / 48) (fromIntegral l / 144) (zoomed (fromIntegral m * 3 / 20) cluster)
@@ -413,10 +413,10 @@ fractionalOcclusion = describe "omission of hidden cells under the transforms as
     [c | c ← grid, not (null (outcome c))] `shouldBe` []
   it "answers every sampled pixel as the plan that omits nothing does, over generated zooms, pans, facings, cuts and discovered sets" $ do
     assets ← loadAssets 5
-    unproved ← loadAssetsWith 5 [(AssetMap (MapKey Ordinary (either (error . show) id (mkShapeId 5))), allOn)]
+    unproved ← loadAssetsWith 5 [(AssetMap (MapKey Ordinary (maskNo 5)), allOn)]
     let cases = take 160 (generated 20261108)
         outcome (facing, cut, zoom, (dx, dy), snap, cells) =
-          let scene0 = sceneOf facing cut [OCell x y z 0 KnownAll | (x, y, z) ← cells]
+          let scene0 = sceneOf facing cut [OCell x y z 15 KnownAll | (x, y, z) ← cells]
               scene = (if snap then snapped else id) (panned dx dy (zoomed zoom scene0))
               plan = planScene assets scene
               kept = planScene unproved scene

@@ -21,10 +21,10 @@ variedSource =
   source
     SourceSpec
       { specMaterials = ["stone", "soil"]
-      , specLayers = [LayerSpec Nothing (Just 1) "stone" 0]
+      , specLayers = [CornerLayerSpec Nothing (Just 1) "stone" 15]
       , specPatches =
-          [ PatchSpec 1 0 1 5 (SpecSolid "soil" 0)
-          , PatchSpec 2 0 1 3 (SpecSolid "soil" 0)
+          [ PatchSpec 1 0 1 5 (SpecCorner "soil" 15)
+          , PatchSpec 2 0 1 3 (SpecCorner "soil" 15)
           , PatchSpec 3 0 (-5) 1 SpecAir
           , PatchSpec 4 0 (-4611686018427387904) 1 SpecAir
           ]

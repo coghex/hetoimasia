@@ -20,10 +20,10 @@
 --
 -- == Which representation a cell has
 --
--- > confirmed undiscovered cell           generic full-cell fog (identity-0 map, blank colour);
+-- > confirmed undiscovered cell           generic full-cell fog (corner-mask-15 map, blank colour);
 -- >                                       its terrain is not read for display
 -- > discovered whole air                  no quad
--- > known solid, void discovered/absent   one quad: the view-turned shape's ordinary map
+-- > known solid, void discovered/absent   one quad: the view-turned corner mask's ordinary map
 -- > known shaped solid, void undiscovered a fog part then a known part (complementary masks)
 -- > terrain or knowledge unavailable      pending: neither air nor fog nor a target
 --

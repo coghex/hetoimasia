@@ -41,7 +41,7 @@ spec = describe "Cell planning work meter (TRA-16)" $ beforeAll (loadAssets 5) $
 
 meterBound ∷ SpecWith AssetSnapshot
 meterBound = describe "the meter" $ do
-  let cells = [OCell x y z 0 KnownAll | x ← [0 .. 3], y ← [0 .. 3], z ← [-3 .. 0]]
+  let cells = [OCell x y z 15 KnownAll | x ← [0 .. 3], y ← [0 .. 3], z ← [-3 .. 0]]
       scene = sceneOf FaceSouth 0 cells
       withWork n s = s {sceneConfig = (sceneConfig s) {ccLimits = (ccLimits (sceneConfig s)) {clStepWork = n}}}
       stepsOf inputs prep acc = case cellPrepProgress prep of
@@ -122,7 +122,7 @@ markedSource (x, y) extra =
     SourceSpec
       { specMaterials = ["stone"]
       , specLayers = []
-      , specPatches = PatchSpec x y (-8) 1 (SpecSolid "stone" 0) : extra
+      , specPatches = PatchSpec x y (-8) 1 (SpecCorner "stone" 15) : extra
       }
 
 -- A scene with a solid column where the first step looks, over the given facts.
@@ -186,8 +186,8 @@ patchesDimension assets g = pure (assets, scene)
     n = 25 * g
     (x, y) = firstColumn assets base
     patches =
-      [PatchSpec x y (far i) (far i + 2) (SpecSolid "stone" 0) | i ← [0 .. n - 1]]
-        <> [PatchSpec (100 + toInteger i) (100 + toInteger i) 0 1 (SpecSolid "stone" 0) | i ← [0 .. n - 1]]
+      [PatchSpec x y (far i) (far i + 2) (SpecCorner "stone" 15) | i ← [0 .. n - 1]]
+        <> [PatchSpec (100 + toInteger i) (100 + toInteger i) 0 1 (SpecCorner "stone" 15) | i ← [0 .. n - 1]]
     scene = markedScene assets withSource patches
 
 removalsDimension assets g = pure (assets, scene)

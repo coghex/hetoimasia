@@ -3,8 +3,8 @@
 --
 -- The committed PNGs under @packages/terrain-render-2d/test-data/content/textures/facemap/@ are
 -- decoded and compared texel by texel with "Test.TerrainRender2D.MapAssets.Reference",
--- which works from the P-9 height table by its own method and states every
--- expected byte by hand. The baker's pure evaluation is compared with it at
+-- which works from a hand-stated height function per corner mask by its own method and
+-- states every expected byte by hand. The baker's pure evaluation is compared with it at
 -- exact rational boundary points, where the tie rule decides. The generator is
 -- driven through its command-line function over temporary directories, and its
 -- negative controls change copies, never the committed files.
@@ -20,7 +20,7 @@ import Data.Char (toUpper)
 import Data.List (nub, sort, sortOn)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe)
-import Hetoimasia.Terrain.Geometry (Coverage (..), FaceKind (..), V3 (..), sideCoverage)
+import Hetoimasia.Terrain.Geometry (FaceKind (..), V3 (..))
 import Hetoimasia.Terrain.MapBake.Bake
   ( Facet (..)
   , MapProblem (..)
@@ -40,32 +40,29 @@ import Hetoimasia.Terrain.MapBake.Catalog
   , catalogBound
   , catalogKeys
   , lookupFor
+  , mapBytes
   , mapFileName
   , mapIdentifier
   )
 import Hetoimasia.Terrain.MapGen.Cli (Outcome (..), runCli)
-import Hetoimasia.Terrain.MapGen.Evidence (JoinedView (..), evidenceFiles, joinedTitleLines, textWidth)
+import Hetoimasia.Terrain.MapGen.Evidence (JoinedView (..), evidenceFiles, joinedTitleLines, knownAndFogKeys, textWidth)
 import Hetoimasia.Terrain.MapGen.Generate (Discrepancy (..), compareCatalog, describeDiscrepancy, generate)
 import Hetoimasia.Terrain.MapGen.Inputs (loadInputs)
 import Hetoimasia.Terrain.MapGen.Png (decodeRgba, encodeRgba)
-import Hetoimasia.Terrain.Opening (airOpenings, connectCells, shapeOpenings)
-import Hetoimasia.Terrain.Coordinate (tileCoord)
 import Hetoimasia.Terrain.Shape
-  ( ShapeId
+  ( CornerMask
   , Side (..)
   , ViewFacing (..)
-  , allShapeIds
   , allViewFacings
-  , mkShapeId
-  , shapeFromSides
-  , shapeIdValue
-  , viewShape
+  , cornerMaskValue
+  , mkCornerMask
   )
 import System.Directory (copyFile, createDirectoryIfMissing, doesFileExist, listDirectory, removeFile)
 import System.FilePath ((</>))
 import System.IO.Temp (withSystemTempDirectory)
 import Test.Hspec
 import Test.TerrainRender2D.Art (Json (..), field, findUpwards, fixtureDirectory, loadFile, loadFixture, parseJson, sha256Hex, texturesDirectory)
+import Test.TerrainRender2D.Fixtures (maskNo)
 import Test.TerrainRender2D.MapAssets.Reference
 
 -- ---------------------------------------------------------------------------
@@ -102,22 +99,27 @@ loadPlain relative = loadFile relative >>= decodeTexels relative
 centre ∷ Int → Int → (Rational, Rational)
 centre i j = (fromIntegral i + 1 / 2, fromIntegral j + 1 / 2)
 
-shapeNamed ∷ Int → ShapeId
-shapeNamed n = either (error . show) id (mkShapeId n)
+maskValue ∷ CornerMask → Int
+maskValue = cornerMaskValue
 
--- | The reference's frontmost facet at every texel centre, per shape, computed once.
+-- | The catalog entry of an occupied mask at a facing.
+lookupAt ∷ ViewFacing → CornerMask → Lookup
+lookupAt facing mask = fromMaybe (error ("no catalog entry for mask " <> show (cornerMaskValue mask))) (lookupFor facing mask)
+
+-- | The reference's frontmost facet at every texel centre, per corner mask @1..15@, computed once.
 refOrdinaryTables ∷ [Map.Map (Int, Int) (Maybe RefHit)]
 refOrdinaryTables =
-  [Map.fromList [((i, j), refFrontmost (solidConstraints shape) (centre i j)) | (i, j) ← allTexelCoordinates] | shape ← allShapeIds]
+  [Map.fromList [((i, j), refFrontmost mask (centre i j)) | (i, j) ← allTexelCoordinates] | mask ← [1 .. 15]]
 
+-- | The reference's mixed part at every texel centre, per corner mask @1..14@, computed once.
 refMixedTables ∷ [Map.Map (Int, Int) RefMixed]
-refMixedTables = [Map.fromList [((i, j), refMixed shape (centre i j)) | (i, j) ← allTexelCoordinates] | shape ← allShapeIds]
+refMixedTables = [Map.fromList [((i, j), refMixed mask (centre i j)) | (i, j) ← allTexelCoordinates] | mask ← [1 .. 14]]
 
-refOrdinary ∷ ShapeId → Map.Map (Int, Int) (Maybe RefHit)
-refOrdinary shape = refOrdinaryTables !! shapeIdValue shape
+refOrdinary ∷ Int → Map.Map (Int, Int) (Maybe RefHit)
+refOrdinary mask = refOrdinaryTables !! (mask - 1)
 
-refMixedAt ∷ ShapeId → Map.Map (Int, Int) RefMixed
-refMixedAt shape = refMixedTables !! shapeIdValue shape
+refMixedAt ∷ Int → Map.Map (Int, Int) RefMixed
+refMixedAt mask = refMixedTables !! (mask - 1)
 
 bytesOf ∷ RefFacet → (Int, Int, Int, Int)
 bytesOf facet = let (r, g, b) = expectedBytes facet in (r, g, b, 255)
@@ -137,16 +139,16 @@ spec = describe "TRA-14 canonical cutout and normal-map assets" $ do
   tieSpec
   beforeAll (forM catalogKeys (\key → (,) key <$> loadMap key)) $ do
     joinedSpec
-    openingSpec
+    wallSpec
   samplingSpec
-  defectSpec
   generatorSpec
   provenanceSpec
 
 -- ---------------------------------------------------------------------------
 -- The catalog and its rotated lookup
 
--- | One positive quarter turn of a four-bit mask: N→E→S→W→N, written by hand.
+-- | One positive quarter turn of a four-bit corner mask: each raised corner moves
+-- north-west to north-east to south-east to south-west to north-west, written by hand.
 turnMask ∷ Int → Int
 turnMask b = (b * 2) `mod` 16 + b `div` 8
 
@@ -164,40 +166,58 @@ two n = (if n < 10 then "0" else "") <> show n
 
 catalogSpec ∷ Spec
 catalogSpec = describe "the catalog and its lookup" $ do
-  it "holds exactly the 46 authored maps: 16 ordinary and a known/cover pair for each of the 15 nonflat shapes" $ do
-    length catalogKeys `shouldBe` 46
-    catalogBound `shouldBe` 46
-    length [() | MapKey Ordinary _ ← catalogKeys] `shouldBe` 16
-    sort [shapeIdValue s | MapKey KnownPart s ← catalogKeys] `shouldBe` [1 .. 15]
-    sort [shapeIdValue s | MapKey FogPart s ← catalogKeys] `shouldBe` [1 .. 15]
-    length (nub (map mapIdentifier catalogKeys)) `shouldBe` 46
-    length (nub (map mapFileName catalogKeys)) `shouldBe` 46
+  it "holds exactly the 43 authored maps: 15 ordinary and a known/cover pair for each of the 14 partial masks" $ do
+    length catalogKeys `shouldBe` 43
+    catalogBound `shouldBe` 43
+    sort [maskValue m | MapKey Ordinary m ← catalogKeys] `shouldBe` [1 .. 15]
+    sort [maskValue m | MapKey KnownPart m ← catalogKeys] `shouldBe` [1 .. 14]
+    sort [maskValue m | MapKey FogPart m ← catalogKeys] `shouldBe` [1 .. 14]
+    length (nub (map mapIdentifier catalogKeys)) `shouldBe` 43
+    length (nub (map mapFileName catalogKeys)) `shouldBe` 43
 
-  it "selects, for every world shape and facing, the catalog entry of the shape turned by the facing's quarter turns" $
-    forM_ allViewFacings $ \facing → forM_ [0 .. 15] $ \world → do
-      let entry = lookupFor facing (shapeNamed world)
+  it "selects, for every world mask and facing, the catalog entry of the mask turned by the facing's quarter turns" $
+    forM_ allViewFacings $ \facing → forM_ [1 .. 15] $ \world → do
+      let entry = lookupAt facing (maskNo world)
           view = expectedView facing world
-      shapeIdValue (lookupView entry) `shouldBe` view
-      lookupOrdinary entry `shouldBe` MapKey Ordinary (shapeNamed view)
-      lookupFullFog entry `shouldBe` MapKey Ordinary (shapeNamed 0)
+      maskValue (lookupView entry) `shouldBe` view
+      lookupOrdinary entry `shouldBe` MapKey Ordinary (maskNo view)
+      lookupFullFog entry `shouldBe` MapKey Ordinary (maskNo 15)
       fmap (\(k, f) → (mapIdentifier k, mapIdentifier f)) (lookupMixed entry)
-        `shouldBe` (if view == 0 then Nothing else Just ("mixed." <> two view <> ".known", "mixed." <> two view <> ".fog"))
+        `shouldBe` (if view == 15 then Nothing else Just ("corner." <> two view <> ".known", "corner." <> two view <> ".fog"))
 
-  it "turns the sixteen world identities as a bijection at every facing, and four quarter turns restore each" $ do
+  it "turns the fifteen world masks as a bijection at every facing, and four quarter turns restore each" $ do
     forM_ allViewFacings $ \facing →
-      sort [shapeIdValue (lookupView (lookupFor facing (shapeNamed w))) | w ← [0 .. 15]] `shouldBe` [0 .. 15]
-    forM_ [0 .. 15] $ \world → do
+      sort [maskValue (lookupView (lookupAt facing (maskNo w))) | w ← [1 .. 15]] `shouldBe` [1 .. 15]
+    forM_ [1 .. 15] $ \world → do
       iterate turnMask world !! 4 `shouldBe` world
       -- East is one turn and West three: selecting through one after the other is the identity.
-      let east = shapeIdValue (viewShape FaceEast (shapeNamed world))
-      shapeIdValue (viewShape FaceWest (shapeNamed east)) `shouldBe` world
-    length allLookups `shouldBe` 64
+      let east = expectedView FaceEast world
+      expectedView FaceWest east `shouldBe` world
+    length allLookups `shouldBe` 60
 
-  it "keeps identities 0 and 15 fixed under every facing and distinct from each other" $
+  it "holds no map for air or for the full block's mixed pair, and says so instead of returning an empty canvas" $ do
+    let air = either (error . show) id (mkCornerMask 0)
+    forM_ allViewFacings $ \facing → lookupFor facing air `shouldBe` Nothing
+    mapBytes (MapKey Ordinary air) `shouldBe` Nothing
+    mapBytes (MapKey KnownPart air) `shouldBe` Nothing
+    mapBytes (MapKey KnownPart (maskNo 15)) `shouldBe` Nothing
+    mapBytes (MapKey FogPart (maskNo 15)) `shouldBe` Nothing
+    fmap ByteString.length (mapBytes (MapKey Ordinary (maskNo 15))) `shouldBe` Just (4 * 96 * 64)
+    -- The bake itself is total: air is clear, and its cover is everywhere the cube is.
+    ordinaryAt air (48, 32) `shouldBe` Clear
+    mixedAt air (48, 32) `shouldSatisfy` (\t → case t of MixedFog _ → True; _ → False)
+    -- The evidence composite of the full block shows its ordinary map as the known part and no cover.
+    forM_ allViewFacings $ \facing → case lookupFor facing (maskNo 15) of
+      Just entry → knownAndFogKeys entry `shouldBe` (MapKey Ordinary (maskNo 15), Nothing)
+      Nothing → expectationFailure "the full block has no entry"
+    case lookupFor FaceSouth (maskNo 3) of
+      Just entry → knownAndFogKeys entry `shouldBe` (MapKey KnownPart (maskNo 3), Just (MapKey FogPart (maskNo 3)))
+      Nothing → expectationFailure "mask 3 has no entry"
+
+  it "keeps mask 15 fixed under every facing, as the full block the generic fog is" $
     forM_ allViewFacings $ \facing → do
-      shapeIdValue (lookupView (lookupFor facing (shapeNamed 0))) `shouldBe` 0
-      shapeIdValue (lookupView (lookupFor facing (shapeNamed 15))) `shouldBe` 15
-      lookupOrdinary (lookupFor facing (shapeNamed 15)) `shouldNotBe` lookupOrdinary (lookupFor facing (shapeNamed 0))
+      maskValue (lookupView (lookupAt facing (maskNo 15))) `shouldBe` 15
+      lookupMixed (lookupAt facing (maskNo 15)) `shouldBe` Nothing
 
 -- ---------------------------------------------------------------------------
 -- Every committed map against the independent reference
@@ -205,7 +225,14 @@ catalogSpec = describe "the catalog and its lookup" $ do
 type Loaded = [(MapKey, Texels)]
 
 mapOf ∷ Loaded → MapRole → Int → Texels
-mapOf loaded role shape = fromMaybe ByteString.empty (lookup (MapKey role (shapeNamed shape)) loaded)
+mapOf loaded role mask = fromMaybe ByteString.empty (lookup (MapKey role (maskNo mask)) loaded)
+
+-- | The colours of a map's opaque texels, sorted and without repeats.
+coloursOf ∷ Texels → [(Int, Int, Int)]
+coloursOf t = sort (nub [(r, g, b) | (i, j) ← allTexelCoordinates, let (r, g, b, a) = texel t i j, a == 255])
+
+opaqueCount ∷ Texels → Int
+opaqueCount t = length [() | (i, j) ← allTexelCoordinates, let (_, _, _, a) = texel t i j, a == 255]
 
 referenceSpec ∷ SpecWith Loaded
 referenceSpec = describe "the committed maps against the independent reference" $ do
@@ -221,34 +248,50 @@ referenceSpec = describe "the committed maps against the independent reference" 
       canvasProblems texels `shouldBe` []
 
   it "match, at every texel of every ordinary map, the frontmost facet the reference finds and its hand-stated normal bytes" $ \loaded →
-    forM_ [0 .. 15] $ \shape → do
-      let texels = mapOf loaded Ordinary shape
-          table = refOrdinary (shapeNamed shape)
+    forM_ [1 .. 15] $ \mask → do
+      let texels = mapOf loaded Ordinary mask
+          table = refOrdinary mask
           mismatches =
-            [ (shape, i, j, texel texels i j, expected)
+            [ (mask, i, j, texel texels i j, expected)
             | (i, j) ← allTexelCoordinates
             , let expected = maybe clear (bytesOf . refFacet) (fromMaybe Nothing (Map.lookup (i, j) table))
             , texel texels i j /= expected
             ]
       take 3 mismatches `shouldBe` []
 
-  it "have no texel centre on a facet, ridge, wall or silhouette edge: every ray strictly misses or crosses one facet's interior" $ \_ →
-    forM_ [0 .. 15] $ \shape →
-      forM_ (Map.toList (refOrdinary (shapeNamed shape))) $ \((i, j), hit) →
+  it "have no texel centre on a facet, ridge, crease, wall or silhouette edge: every ray strictly misses or crosses one facet's interior" $ \_ →
+    forM_ [1 .. 15] $ \mask →
+      forM_ (Map.toList (refOrdinary mask)) $ \((i, j), hit) →
         case hit of
           Nothing → pure ()
           Just h → do
-            (shape, i, j, refTight h) `shouldBe` (shape, i, j, 1)
+            (mask, i, j, refTight h) `shouldBe` (mask, i, j, 1)
             fst (refSpan h) < snd (refSpan h) `shouldBe` True
 
-  it "draw ID 15 as the four-faced half-height peak, not the old flat alias" $ \loaded → do
-    let peak = mapOf loaded Ordinary 15
-        flat = mapOf loaded Ordinary 0
-        colours t = sort (nub [(r, g, b) | (i, j) ← allTexelCoordinates, let (r, g, b, a) = texel t i j, a == 255])
-    colours peak `shouldBe` sort [(128, 38, 218), (218, 128, 218), (128, 218, 218), (38, 128, 218)]
-    peak `shouldNotBe` flat
-    -- The opaque area is the cube's hexagon less the walls: the peak's silhouette is the diamond.
-    length [() | (i, j) ← allTexelCoordinates, let (_, _, _, a) = texel peak i j, a == 255] `shouldSatisfy` (< length [() | (i, j) ← allTexelCoordinates, let (_, _, _, a) = texel flat i j, a == 255])
+  it "leave the zero-volume half of a single high corner clear: no opaque texel where the mask's own flat half projects" $ \loaded → do
+    let opaqueAt mask = [(i, j) | (i, j) ← allTexelCoordinates, let (_, _, _, a) = texel (mapOf loaded Ordinary mask) i j, a == 255]
+    -- The north-west bank is a wedge above the diagonal v = 40, and the south-east bank one below it.
+    [p | p@(_, j) ← opaqueAt 1, j >= 40] `shouldBe` []
+    [p | p@(_, j) ← opaqueAt 4, j < 40] `shouldBe` []
+    -- The north-east bank is a wedge right of the vertical u = 48, and the south-west bank one left of it.
+    [p | p@(i, _) ← opaqueAt 2, i < 48] `shouldBe` []
+    [p | p@(i, _) ← opaqueAt 8, i >= 48] `shouldBe` []
+    forM_ [1, 2, 4, 8] $ \mask → opaqueAt mask `shouldSatisfy` (not . null)
+
+  it "show the external wedge surfaces of the opposite-high masks 5 and 10, each plane's own normal and the walls" $ \loaded → do
+    -- NW and SE high: the planes z = 1 - x - y (normal (1,1,1)) and z = x + y - 1 (normal (-1,-1,1)).
+    coloursOf (mapOf loaded Ordinary 5) `shouldBe` sort [(201, 201, 201), (55, 55, 201), (255, 128, 128), (128, 255, 128)]
+    -- NE and SW high: the planes z = x - y (normal (-1,1,1)) and z = y - x (normal (1,-1,1)).
+    coloursOf (mapOf loaded Ordinary 10) `shouldBe` sort [(55, 201, 201), (201, 55, 201), (255, 128, 128), (128, 255, 128)]
+    opaqueCount (mapOf loaded Ordinary 5) `shouldSatisfy` (> 0)
+
+  it "draw mask 15 as the whole cube, distinct from every partial mask" $ \loaded → do
+    let full = mapOf loaded Ordinary 15
+    coloursOf full `shouldBe` sort [(128, 128, 255), (255, 128, 128), (128, 255, 128)]
+    forM_ [1 .. 14] $ \mask → do
+      mapOf loaded Ordinary mask `shouldNotBe` full
+      -- A partial mask never draws beyond the full block's silhouette.
+      opaqueCount (mapOf loaded Ordinary mask) `shouldSatisfy` (<= opaqueCount full)
 
 -- ---------------------------------------------------------------------------
 -- The mixed pairs
@@ -256,134 +299,111 @@ referenceSpec = describe "the committed maps against the independent reference" 
 mixedSpec ∷ SpecWith Loaded
 mixedSpec = describe "the mixed known-solid and cover maps" $ do
   it "match the independent reference of the solid-plus-cover cube at every texel" $ \loaded →
-    forM_ [1 .. 15] $ \shape → do
-      let known = mapOf loaded KnownPart shape
-          fog = mapOf loaded FogPart shape
-          table = refMixedAt (shapeNamed shape)
+    forM_ [1 .. 14] $ \mask → do
+      let known = mapOf loaded KnownPart mask
+          fog = mapOf loaded FogPart mask
+          table = refMixedAt mask
           expectKnown (RefKnown f) = bytesOf f
           expectKnown _ = clear
           expectFog (RefFog f) = bytesOf f
           expectFog _ = clear
-      take 3 [(shape, i, j) | (i, j) ← allTexelCoordinates, let r = fromMaybe RefClear (Map.lookup (i, j) table), texel known i j /= expectKnown r || texel fog i j /= expectFog r] `shouldBe` []
+      take 3 [(mask, i, j) | (i, j) ← allTexelCoordinates, let r = fromMaybe RefClear (Map.lookup (i, j) table), texel known i j /= expectKnown r || texel fog i j /= expectFog r] `shouldBe` []
 
-  it "have disjoint alpha masks whose union is the full-cell cover, identity 0's map, at every texel" $ \loaded → do
-    let full = mapOf loaded Ordinary 0
-    forM_ [1 .. 15] $ \shape → do
-      let known = mapOf loaded KnownPart shape
-          fog = mapOf loaded FogPart shape
+  it "have disjoint alpha masks whose union is the full-cell cover, mask 15's map, at every texel" $ \loaded → do
+    let full = mapOf loaded Ordinary 15
+    forM_ [1 .. 14] $ \mask → do
+      let known = mapOf loaded KnownPart mask
+          fog = mapOf loaded FogPart mask
           alpha t i j = let (_, _, _, a) = texel t i j in a
-      [(shape, i, j) | (i, j) ← allTexelCoordinates, alpha known i j == 255, alpha fog i j == 255] `shouldBe` []
-      [(shape, i, j) | (i, j) ← allTexelCoordinates, max (alpha known i j) (alpha fog i j) /= alpha full i j] `shouldBe` []
+      [(mask, i, j) | (i, j) ← allTexelCoordinates, alpha known i j == 255, alpha fog i j == 255] `shouldBe` []
+      [(mask, i, j) | (i, j) ← allTexelCoordinates, max (alpha known i j) (alpha fog i j) /= alpha full i j] `shouldBe` []
 
-  it "show the known solid only on the camera-facing walls and never through the cover, with the cover's own normals" $ \loaded →
-    forM_ [1 .. 15] $ \shape → do
-      let known = mapOf loaded KnownPart shape
-          fog = mapOf loaded FogPart shape
-          ordinary = mapOf loaded Ordinary shape
-          wallBytes = [(255, 128, 128), (128, 255, 128)]
-          rgb t i j = let (r, g, b, _) = texel t i j in (r, g, b)
-      -- Known texels are walls, and the ordinary map shows the same wall there.
-      [ (shape, i, j)
-        | (i, j) ← allTexelCoordinates
-        , let (_, _, _, a) = texel known i j
-        , a == 255
-        , rgb known i j `notElem` wallBytes || texel known i j /= texel ordinary i j
-        ]
-        `shouldBe` []
-      -- The cover carries only the cube's top and two walls.
-      sort (nub [rgb fog i j | (i, j) ← allTexelCoordinates, let (_, _, _, a) = texel fog i j, a == 255])
-        `shouldSatisfy` all (`elem` [(128, 128, 255), (255, 128, 128), (128, 255, 128)])
+  it "carry only the block's facet normals, the cover's own, and show the known solid only where the ordinary map is opaque" $ \loaded →
+    forM_ [1 .. 14] $ \mask → do
+      let known = mapOf loaded KnownPart mask
+          fog = mapOf loaded FogPart mask
+          ordinary = mapOf loaded Ordinary mask
+          block = [(128, 128, 255), (255, 128, 128), (128, 255, 128)]
+          alphaOf t i j = let (_, _, _, a) = texel t i j in a
+      coloursOf known `shouldSatisfy` all (`elem` block)
+      coloursOf fog `shouldSatisfy` all (`elem` block)
+      -- A known texel is a texel of the solid itself, so the ordinary map is opaque there.
+      [(mask, i, j) | (i, j) ← allTexelCoordinates, alphaOf known i j == 255, alphaOf ordinary i j /= 255] `shouldBe` []
 
-  it "have empty known parts and a cover equal to identity 0 for shapes whose east and south walls are lowered to the base; other shapes show both" $ \loaded → do
-    let opaque t = length [() | (i, j) ← allTexelCoordinates, let (_, _, _, a) = texel t i j, a == 255]
-    forM_ [6, 7, 14, 15] $ \shape → do
-      opaque (mapOf loaded KnownPart shape) `shouldBe` 0
-      mapOf loaded FogPart shape `shouldBe` mapOf loaded Ordinary 0
-    forM_ ([1 .. 15] `without` [6, 7, 14, 15]) $ \shape → do
-      opaque (mapOf loaded KnownPart shape) `shouldSatisfy` (> 0)
-      opaque (mapOf loaded FogPart shape) `shouldSatisfy` (> 0)
-  where
-    without xs ys = [x | x ← xs, x `notElem` ys]
+  it "have an empty known part and a cover equal to mask 15's map for the north-west bank, whose walls have no volume; every other partial mask shows both" $ \loaded → do
+    opaqueCount (mapOf loaded KnownPart 1) `shouldBe` 0
+    mapOf loaded FogPart 1 `shouldBe` mapOf loaded Ordinary 15
+    forM_ [2 .. 14] $ \mask → do
+      opaqueCount (mapOf loaded KnownPart mask) `shouldSatisfy` (> 0)
+      opaqueCount (mapOf loaded FogPart mask) `shouldSatisfy` (> 0)
 
 -- ---------------------------------------------------------------------------
 -- Normals
 
 normalsSpec ∷ SpecWith Loaded
 normalsSpec = describe "the encoded normals" $ do
-  it "encode the stated actual orientations: flat-up (128,128,255), the W ramp (38,128,218) decoding to (-1,0,1)/sqrt 2, and the cardinal walls" $ \_ → do
-    expectedBytes (RefTop Nothing) `shouldBe` (128, 128, 255)
-    expectedBytes (RefTop (Just West)) `shouldBe` (38, 128, 218)
+  it "encode the stated actual orientations: flat-up (128,128,255), the west-facing ramp (38,128,218) decoding to (-1,0,1)/sqrt 2, the corner planes and the cardinal walls" $ \_ → do
+    expectedBytes (RefTop (0, 0)) `shouldBe` (128, 128, 255)
+    expectedBytes (RefTop (1, 0)) `shouldBe` (38, 128, 218)
+    expectedBytes (RefTop (-1, -1)) `shouldBe` (201, 201, 201)
     case decodeNormal (38, 128, 218) of
       Just (x, y, z) → do
         abs (x + sqrt 0.5) < 1e-12 `shouldBe` True
         y `shouldBe` 0
         abs (z - sqrt 0.5) < 1e-12 `shouldBe` True
-      Nothing → expectationFailure "the W ramp bytes decode to no vector"
+      Nothing → expectationFailure "the ramp bytes decode to no vector"
     decodeNormal (128, 128, 128) `shouldBe` Nothing
     -- Every hand-stated byte triple decodes to its facet's exact unit normal, within the quantization of the profile.
-    forM_ [RefTop Nothing, RefTop (Just North), RefTop (Just East), RefTop (Just South), RefTop (Just West), RefWall East, RefWall South] $ \facet → do
+    forM_ ([RefTop (a, b) | a ← [-1, 0, 1], b ← [-1, 0, 1]] <> [RefWallEast, RefWallSouth]) $ \facet → do
       let (a, b, c) = refNormal facet
           len = sqrt (fromRational (a * a + b * b + c * c)) ∷ Double
           (r, g, bl) = expectedBytes facet
       case decodeNormal (fromIntegral r, fromIntegral g, fromIntegral bl) of
         Just (x, y, z) → do
-          abs (x - fromRational a / len) < 1e-9 `shouldBe` True
-          abs (y - fromRational b / len) < 1e-9 `shouldBe` True
-          abs (z - fromRational c / len) < 1e-9 `shouldBe` True
+          abs (x - fromRational a / len) < 1e-2 `shouldBe` True
+          abs (y - fromRational b / len) < 1e-2 `shouldBe` True
+          abs (z - fromRational c / len) < 1e-2 `shouldBe` True
         Nothing → expectationFailure ("undecodable " <> show facet)
 
-  it "carry exactly the facets each catalog shape's solid shows, with no averaged or smoothed colour" $ \loaded → do
-    let colours shape = sort (nub [(r, g, b) | (i, j) ← allTexelCoordinates, let (r, g, b, a) = texel (mapOf loaded Ordinary shape) i j, a == 255])
-        e = (255, 128, 128)
+  it "carry exactly the facets each catalog mask's solid shows, with no averaged or smoothed colour" $ \loaded → do
+    let e = (255, 128, 128)
         s = (128, 255, 128)
         up = (128, 128, 255)
-        n' = (128, 38, 218)
-        e' = (218, 128, 218)
-        s' = (128, 218, 218)
-        w' = (38, 128, 218)
-    colours 0 `shouldBe` sort [up, e, s]
-    colours 1 `shouldBe` sort [n', e, s]
-    colours 8 `shouldBe` sort [w', e, s]
-    colours 5 `shouldBe` sort [n', s', e]
-    colours 10 `shouldBe` sort [e', w', s]
-    colours 15 `shouldBe` sort [n', e', s', w']
+    coloursOf (mapOf loaded Ordinary 15) `shouldBe` sort [up, e, s]
+    -- A north-west bank shows its one sloped face only; its east and south walls have no volume.
+    coloursOf (mapOf loaded Ordinary 1) `shouldBe` [(201, 201, 201)]
+    -- A north edge raised: the plane z = 1 - y (normal (0,1,1)) and the east wall.
+    coloursOf (mapOf loaded Ordinary 3) `shouldBe` sort [(128, 218, 218), e]
+    -- A north-west corner lowered: the flat top, the ramp z = x + y (normal (-1,-1,1)) and both walls.
+    coloursOf (mapOf loaded Ordinary 14) `shouldBe` sort [up, (55, 55, 201), e, s]
 
-  it "keep the same world-fixed surface under all four facings: back-rotated, the ramp normals of a view are those of the world shape" $ \loaded →
-    forM_ allViewFacings $ \facing → forM_ [0 .. 15] $ \world → do
-      let entry = lookupFor facing (shapeNamed world)
-          view = shapeIdValue (lookupView entry)
-          texels = mapOf loaded Ordinary view
-          -- Ramp and flat tops carry a positive Z; decode, turn the XY part back, round to the lattice.
-          viewTops = nub [(r, g, b) | (i, j) ← allTexelCoordinates, let (r, g, b, a) = texel texels i j, a == 255, b == 218 || b == 255 && r == 128 && g == 128]
-          back (r, g, b) =
-            let (x, y) = (r - 128, g - 128)
-                turnsBack = (4 - facingTurnsExpected facing) `mod` 4
+  it "keep the same world-fixed surface under all four facings: back-rotated, the top normals of a view are those of the world mask" $ \loaded →
+    forM_ allViewFacings $ \facing → forM_ [1 .. 15] $ \world → do
+      let entry = lookupAt facing (maskNo world)
+          view = maskValue (lookupView entry)
+          tops mask = nub [(r - 128, g - 128, b - 128) | (i, j) ← allTexelCoordinates, let (r, g, b, a) = texel (mapOf loaded Ordinary mask) i j, a == 255, b > 128]
+          back (x, y, z) =
+            let turnsBack = (4 - facingTurnsExpected facing) `mod` 4
                 (x', y') = iterate (\(a, c) → (negate c, a)) (x, y) !! turnsBack
-             in (x', y', b - 128)
-          expectedWorld =
-            sort
-              ( if world == 0
-                  then [(0, 0, 127)]
-                  else [ramp side | (side, mask) ← [(North, 1), (East, 2), (South, 4), (West, 8)], world `div` mask `mod` 2 == 1]
-              )
-          ramp North = (0, -90, 90)
-          ramp East = (90, 0, 90)
-          ramp South = (0, 90, 90)
-          ramp West = (-90, 0, 90)
-      sort (nub (map back viewTops)) `shouldBe` expectedWorld
+             in (x', y', z)
+      sort (nub (map back (tops view))) `shouldBe` sort (tops world)
 
 -- ---------------------------------------------------------------------------
 -- The tie rule
 
+-- | Whether a facet the baker found is one the reference says holds the point.
 sameFacet ∷ Facet → RefFacet → Bool
-sameFacet (Facet kind (V3 a b c)) facet = kindOf facet == kind && refNormal facet == (a, b, c)
+sameFacet (Facet kind (V3 a b c)) facet = refNormal facet == (a, b, c) && kindOf facet == kind
   where
     kindOf (RefTop _) = TopFace
-    kindOf (RefWall side) = WallFace side
+    kindOf RefWallEast = WallFace East
+    kindOf RefWallSouth = WallFace South
+    kindOf RefWallNorth = WallFace North
+    kindOf RefWallWest = WallFace West
     kindOf RefBottom = BottomFace
 
 -- | Canvas positions of the lattice @{0, 1/4, 1/2, 3/4, 1}^3@ of every unit-cell
--- point: vertices, edge and facet midpoints, ridge points and boundary points.
+-- point: vertices, edge and facet midpoints, crease points and boundary points.
 latticeCanvas ∷ [(Rational, Rational)]
 latticeCanvas =
   nub
@@ -397,59 +417,56 @@ latticeCanvas =
 
 tieSpec ∷ Spec
 tieSpec = describe "the closed-solid shared-edge and facet tie rule" $ do
-  it "gives the baker and the independent reference the same facet at every lattice boundary and interior point, for ordinary maps" $
-    forM_ allShapeIds $ \shape → do
+  it "gives the baker, at every lattice boundary and interior point, a facet the independent reference says holds the point, for ordinary maps" $
+    forM_ [1 .. 15] $ \mask → do
       let disagreements =
-            [ (shapeIdValue shape, point, found, expected)
+            [ (mask, point, found, expected)
             | point ← latticeCanvas
-            , let found = ordinaryAt shape point
-            , let expected = fmap refFacet (refFrontmost (solidConstraints shape) point)
+            , let found = ordinaryAt (maskNo mask) point
+            , let expected = refFrontmost mask point
             , not (agrees found expected)
             ]
+          -- Where the reference finds a point only on the zero-volume part, it finds nothing, and so does the baker.
           agrees Clear Nothing = True
-          agrees (Surface facet) (Just ref) = sameFacet facet ref
+          agrees (Surface facet) (Just ref) = any (sameFacet facet) (refFacets ref)
           agrees _ _ = False
       take 3 disagreements `shouldBe` []
-      -- Not vacuous: boundary points where more than one facet is tight, or the line only touches.
-      let ties = [() | point ← latticeCanvas, Just hit ← [refFrontmost (solidConstraints shape) point], refTight hit > 1]
+      -- Not vacuous: boundary points where more than one facet holds the point, or the line only touches.
+      let ties = [() | point ← latticeCanvas, Just hit ← [refFrontmost mask point], refTight hit > 1]
       length ties `shouldSatisfy` (> 10)
 
-  it "gives the baker and the independent reference the same known/cover part and facet at every lattice point, for mixed pairs" $
-    forM_ (filter ((/= 0) . shapeIdValue) allShapeIds) $ \shape → do
+  it "gives the baker and the independent reference the same known/cover part at every lattice point, for mixed pairs" $
+    forM_ [1 .. 14] $ \mask → do
       let disagreements =
-            [ (shapeIdValue shape, point, found, expected)
+            [ (mask, point, found, expected)
             | point ← latticeCanvas
-            , let found = mixedAt shape point
-            , let expected = refMixed shape point
-            , not (agrees found expected)
+            , let found = mixedAt (maskNo mask) point
+            , let expected = refMixed mask point
+            , not (agrees point found expected)
             ]
-          agrees MixedClear RefClear = True
-          agrees (MixedKnown f) (RefKnown r) = sameFacet f r
-          agrees (MixedFog f) (RefFog r) = sameFacet f r
-          agrees _ _ = False
+          agrees _ MixedClear RefClear = True
+          agrees point (MixedKnown f) (RefKnown _) = held point f
+          agrees point (MixedFog f) (RefFog _) = held point f
+          agrees _ _ _ = False
+          held point f = any (sameFacet f) (refCubeFacets point)
       take 3 disagreements `shouldBe` []
 
-  it "resolves hand-stated shared edges: a ridge to the first ramp, a ramp/wall edge to the ramp, a touched corner to the first wall" $ do
+  it "resolves hand-stated shared edges: the nearest bottom corner of the block to its first wall, a top and wall edge to the top, and a touched solid edge to the closed solid" $ do
     let at (x, y, z) = (48 + 48 * (x - y), 16 + 24 * (x + y) - 16 * z) ∷ (Rational, Rational)
-        expectFacet shape point facet = do
-          fmap refFacet (refFrontmost (solidConstraints (shapeNamed shape)) point) `shouldBe` Just facet
-          case ordinaryAt (shapeNamed shape) point of
-            Surface found → sameFacet found facet `shouldBe` True
-            Clear → expectationFailure "the baker found nothing"
-    -- NS: the ridge z = y = 1 - y meets the N and S ramps; the first in canonical order is N.
-    expectFacet 5 (at (1 / 2, 1 / 2, 1 / 2)) (RefTop (Just North))
-    -- W: z = x meets the east wall at its top edge; a top face precedes a wall.
-    expectFacet 8 (at (1, 1 / 2, 1)) (RefTop (Just West))
-    -- The cube's nearest bottom corner is touched by the line alone; the walls precede the base, East first.
-    expectFacet 0 (at (1, 1, 0)) (RefWall East)
+    -- The block's nearest bottom corner is touched by the line alone; the walls precede the base, East first.
+    case ordinaryAt (maskNo 15) (at (1, 1, 0)) of
+      Surface found → sameFacet found RefWallEast `shouldBe` True
+      Clear → expectationFailure "the baker found nothing"
     -- The flat top meets the south wall along an edge: the top.
-    expectFacet 0 (at (1 / 2, 1, 1)) (RefTop Nothing)
-    -- Mixed W: the solid's wall at (1/2, 1, 1/2) lies on the ramp's edge; the closed solid owns it.
-    mixedAt (shapeNamed 8) (at (1 / 2, 1, 1 / 2)) `shouldSatisfy` isKnown
-    refMixed (shapeNamed 8) (at (1 / 2, 1, 1 / 2)) `shouldSatisfy` isRefKnown
+    case ordinaryAt (maskNo 15) (at (1 / 2, 1, 1)) of
+      Surface found → sameFacet found (RefTop (0, 0)) `shouldBe` True
+      Clear → expectationFailure "the baker found nothing"
+    -- Mixed east-high (mask 6, h = x): the solid's south wall at (1/2, 1, 1/2) lies on its top's edge; the closed solid owns it.
+    mixedAt (maskNo 6) (at (1 / 2, 1, 1 / 2)) `shouldSatisfy` isKnown
+    refMixed 6 (at (1 / 2, 1, 1 / 2)) `shouldSatisfy` isRefKnown
     -- Just above it, the cover.
-    mixedAt (shapeNamed 8) (at (1 / 2, 1, 3 / 4)) `shouldSatisfy` isFog
-    refMixed (shapeNamed 8) (at (1 / 2, 1, 3 / 4)) `shouldSatisfy` isRefFog
+    mixedAt (maskNo 6) (at (1 / 2, 1, 3 / 4)) `shouldSatisfy` isFog
+    refMixed 6 (at (1 / 2, 1, 3 / 4)) `shouldSatisfy` isRefFog
   where
     isKnown (MixedKnown _) = True
     isKnown _ = False
@@ -463,7 +480,7 @@ tieSpec = describe "the closed-solid shared-edge and facet tie rule" $ do
 -- ---------------------------------------------------------------------------
 -- Joined cells
 
--- | A scene of cells at view-frame offsets, each a catalog shape in the view
+-- | A scene of cells at view-frame offsets, each a catalog mask in the view
 -- frame at level 0.
 type Scene = [((Int, Int), Int)]
 
@@ -488,19 +505,19 @@ paintedAgainstTruth loaded scene =
     maxV = maximum [snd (origin p) + 63 | (p, _) ← scene]
     local p u v = (u - fst (origin p), v - snd (origin p))
     inside (i, j) = i >= 0 && i < 96 && j >= 0 && j < 64
-    paint u v below (p, shape) =
+    paint u v below (p, mask) =
       let (i, j) = local p u v
-          t = texel (mapOf loaded Ordinary shape) i j
+          t = texel (mapOf loaded Ordinary mask) i j
        in if inside (i, j) && (\(_, _, _, a) → a == 255) t then t else below
     -- The truth: for each cell whose canvas covers the pixel, the reference's frontmost
     -- point of that cell's solid; the highest height along the shared line is nearest the camera.
     frontmost u v =
       case sortOn (negate . fst)
         [ (z, bytesOf (refFacet h))
-        | (p, shape) ← scene
+        | (p, mask) ← scene
         , let (i, j) = local p u v
         , inside (i, j)
-        , Just h ← [fromMaybe Nothing (Map.lookup (i, j) (refOrdinary (shapeNamed shape)))]
+        , Just h ← [fromMaybe Nothing (Map.lookup (i, j) (refOrdinary mask))]
         , let (_, _, z) = refPoint h
         ] of
         (_, bytes) : _ → bytes
@@ -510,49 +527,31 @@ joinedSpec ∷ SpecWith Loaded
 joinedSpec = describe "joined cells composed by the planner's far-to-near key" $ do
   let scenes ∷ [(String, Scene)]
       scenes =
-        [ ("a ramp, a block and a peak side by side", [((0, 0), 8), ((1, 0), 0), ((2, 0), 15), ((0, 1), 1), ((1, 1), 4)])
-        , ("opposing ramps and the diagonal ridge forms", [((0, 0), 2), ((1, 0), 8), ((0, 1), 5), ((1, 1), 10), ((2, 1), 3)])
+        [ ("a bank, a block and a valley side by side", [((0, 0), 1), ((1, 0), 15), ((2, 0), 5), ((0, 1), 3), ((1, 1), 14)])
+        , ("opposing edges and the diagonal wedge forms", [((0, 0), 6), ((1, 0), 9), ((0, 1), 10), ((1, 1), 4), ((2, 1), 11)])
         ]
   forM_ scenes $ \(name, scene) →
     it ("paints " <> name <> " to the same frontmost surface as the solids' own geometry") $ \loaded →
       take 3 (paintedAgainstTruth loaded scene) `shouldBe` []
 
-openingSpec ∷ SpecWith Loaded
-openingSpec = describe "the logical catalog's openings and closed controls agree with the maps" $ do
-  it "show a camera-facing wall in full exactly where the logical side is closed, and less of it where the side opens to air" $ \loaded → do
+wallSpec ∷ SpecWith Loaded
+wallSpec = describe "the camera-facing walls agree with the corners a mask raises" $ do
+  it "show a wall in full exactly where both of its corners are raised, none where neither is, and some of it where one is" $ \loaded → do
     let wallCount t colour = length [() | (i, j) ← allTexelCoordinates, let (r, g, bl, a) = texel t i j, a == 255, (r, g, bl) == colour]
-        fullEast = wallCount (mapOf loaded Ordinary 0) (255, 128, 128)
-        fullSouth = wallCount (mapOf loaded Ordinary 0) (128, 255, 128)
-        tileAt x y z = either (error . show) id (tileCoord x y z)
-        b = tileAt 1 0 0
-        east = tileAt 2 0 0
-        south = tileAt 1 1 0
-    forM_ [0 .. 15] $ \shape → do
-      let t = mapOf loaded Ordinary shape
-          openings = shapeOpenings (shapeNamed shape)
-          opensEast = not (null (connectCells b openings east airOpenings))
-          opensSouth = not (null (connectCells b openings south airOpenings))
-      -- Logical: a side opens to air exactly where its wall coverage is below full.
-      opensEast `shouldBe` (sideCoverage (shapeNamed shape) East /= FullCoverage)
-      opensSouth `shouldBe` (sideCoverage (shapeNamed shape) South /= FullCoverage)
-      -- Visual: the map shows the whole wall only for a closed side.
-      (wallCount t (255, 128, 128) == fullEast) `shouldBe` not opensEast
-      (wallCount t (128, 255, 128) == fullSouth) `shouldBe` not opensSouth
-      -- A side with no wall at all is a lowered edge.
-      (wallCount t (255, 128, 128) == 0) `shouldBe` (sideCoverage (shapeNamed shape) East == NoCoverage)
-      (wallCount t (128, 255, 128) == 0) `shouldBe` (sideCoverage (shapeNamed shape) South == NoCoverage)
-
-  it "treat the full block as the closed control and the diagonal path through a west ramp as open" $ \loaded → do
-    let tileAt x y z = either (error . show) id (tileCoord x y z)
-        a = tileAt 0 0 0
-        b = tileAt 1 0 0
-        c = tileAt 1 1 0
-        throughRamp shape = not (null (connectCells a airOpenings b (shapeOpenings shape))) && not (null (connectCells b (shapeOpenings shape) c airOpenings))
-    throughRamp (shapeNamed 8) `shouldBe` True
-    throughRamp (shapeNamed 0) `shouldBe` False
-    -- The closed control's map is the whole cube, with both camera-facing walls in full.
-    sort (nub [(r, g, bl) | (i, j) ← allTexelCoordinates, let (r, g, bl, al) = texel (mapOf loaded Ordinary 0) i j, al == 255])
-      `shouldBe` [(128, 128, 255), (128, 255, 128), (255, 128, 128)]
+        fullEast = wallCount (mapOf loaded Ordinary 15) (255, 128, 128)
+        fullSouth = wallCount (mapOf loaded Ordinary 15) (128, 255, 128)
+        raised mask bit = mask `div` bit `mod` 2 == 1
+        -- The east wall runs between the north-east (2) and south-east (4) corners, the south wall between
+        -- the south-east (4) and south-west (8) corners. Nothing stands before a wall of the nearest sides,
+        -- so its count is its whole area.
+        expected full lo hi mask = case (raised mask lo, raised mask hi) of
+          (True, True) → (== full)
+          (False, False) → (== 0)
+          _ → \n → n > 0 && n < full
+    forM_ [1 .. 15] $ \mask → do
+      let t = mapOf loaded Ordinary mask
+      (mask, wallCount t (255, 128, 128)) `shouldSatisfy` (\(_, n) → expected fullEast 2 4 mask n)
+      (mask, wallCount t (128, 255, 128)) `shouldSatisfy` (\(_, n) → expected fullSouth 4 8 mask n)
 
 -- ---------------------------------------------------------------------------
 -- Sampling, and colour against map coverage
@@ -582,7 +581,7 @@ samplingSpec = describe "downstream sampling, colour coverage and the cover colo
 
   it "leaves the imported loam, granite and blank bytes untouched and has every map inside the loam, so the product equals the cutout (the art is a superset by 96 edge texels)" $ do
     loam ← loadPlain (texturesDirectory </> "loam.png")
-    flat ← loadMap (MapKey Ordinary (shapeNamed 0))
+    flat ← loadMap (MapKey Ordinary (maskNo 15))
     forM_ catalogKeys $ \key → do
       texels ← loadMap key
       [ (key, i, j)
@@ -598,7 +597,7 @@ samplingSpec = describe "downstream sampling, colour coverage and the cover colo
     blankBytes ← loadFile (texturesDirectory </> "blanktexture.png")
     sha256Hex blankBytes `shouldBe` "c747223e0f788c942d1e8699735ac4a26a011599b6442c707b91c29f42f2f90e"
     blank ← decodeTexels "blanktexture.png" blankBytes
-    forM_ ([MapKey Ordinary (shapeNamed 0)] <> [MapKey FogPart (shapeNamed n) | n ← [1 .. 15]]) $ \key → do
+    forM_ ([MapKey Ordinary (maskNo 15)] <> [MapKey FogPart (maskNo n) | n ← [1 .. 14]]) $ \key → do
       texels ← loadMap key
       [ (key, i, j, texel blank i j)
         | (i, j) ← allTexelCoordinates
@@ -617,8 +616,8 @@ samplingSpec = describe "downstream sampling, colour coverage and the cover colo
     legacyE ← loadPlain (referenceMaskPath "isoface_slope_e.png")
     texel legacyE 48 2 `shouldBe` (0, 255, 0, 255)
     canvasProblems legacyE `shouldSatisfy` (not . null)
-    forM_ allShapeIds $ \shape → do
-      let name = legacyFile (shapeIdValue shape)
+    forM_ [0 .. 15] $ \legacyIdentity → do
+      let name = legacyFile legacyIdentity
       legacy ← loadPlain (referenceMaskPath name)
       canvasProblems legacy `shouldSatisfy` (not . null)
 
@@ -629,45 +628,6 @@ referenceMaskPath name = fixtureDirectory </> "reference" </> "synarchy-3777d437
 legacyFile ∷ Int → FilePath
 legacyFile 0 = "isoface.png"
 legacyFile n = "isoface_slope_" <> (["n", "e", "ne", "s", "ns", "es", "nes", "w", "nw", "ew", "new", "sw", "nsw", "esw", "nesw"] !! (n - 1)) <> ".png"
-
--- ---------------------------------------------------------------------------
--- The reproduced reference defect
-
-defectSpec ∷ Spec
-defectSpec = describe "the reproduced reference defect (issue #655's N/E counterexample)" $ do
-  it "has the pinned E and N masks, E texel (48,2) opaque face-weight green and N's first opaque rows 39,39,38,38,37,37,36,36" $ do
-    eBytes ← loadFile (referenceMaskPath "isoface_slope_e.png")
-    nBytes ← loadFile (referenceMaskPath "isoface_slope_n.png")
-    sha256Hex eBytes `shouldBe` "b63967d34e447e487a504ddf97b723d4c4f7cd642b1a319f44fe88eb55ab2c1d"
-    sha256Hex nBytes `shouldBe` "1e0d2e7e559a004821d3b02150ed650ebfa6360fd77648164010efb9fb3c6310"
-    e ← decodeTexels "e" eBytes
-    n ← decodeTexels "n" nBytes
-    texel e 48 2 `shouldBe` (0, 255, 0, 255)
-    [head' [j | j ← [0 .. 63], let (_, _, _, a) = texel n c j, a == 255] | c ← [0 .. 7]] `shouldBe` [39, 39, 38, 38, 37, 37, 36, 36]
-
-  it "has the unit-cell surface E shows at texel (48,2), turned three quarter turns, fall in N's projection [0,6] x [23.5,27] where N is transparent" $ do
-    nBytes ← loadFile (referenceMaskPath "isoface_slope_n.png")
-    n ← decodeTexels "n" nBytes
-    let eShape = shapeFromSides [East]
-        samples = [(48 + fromIntegral a / 4, 2 + fromIntegral b / 4) | a ← [0 .. 4 ∷ Int], b ← [0 .. 4 ∷ Int]] ∷ [(Rational, Rational)]
-        turnOnce (x, y) = (1 - y, x)
-        turnThrice p = turnOnce (turnOnce (turnOnce p))
-        project (x, y, z) = (48 + 48 * (x - y), 16 + 24 * (x + y) - 16 * z)
-        landed =
-          [ project (x', y', z)
-          | pos ← samples
-          , Just hit ← [refFrontmost (solidConstraints eShape) pos]
-          , refFacet hit == RefTop (Just East)
-          , let (x, y, z) = refPoint hit
-          , let (x', y') = turnThrice (x, y)
-          ]
-    length landed `shouldBe` 25
-    forM_ landed $ \(u, v) → do
-      (u >= 0 && u <= 6 && v >= 23.5 && v <= 27) `shouldBe` True
-      let (_, _, _, a) = texel n (floor u) (floor v)
-      a `shouldBe` 0
-  where
-    head' xs = case xs of x : _ → x; [] → -1 ∷ Int
 
 -- ---------------------------------------------------------------------------
 -- The generator
@@ -710,7 +670,7 @@ generatorSpec = describe "the generator" $ do
       a `shouldBe` b
       committed ← findUpwards catalogDirectory >>= readAll
       a `shouldBe` committed
-      length a `shouldBe` 47
+      length a `shouldBe` 44
       -- The reports differ only in the first line, which names each run's own directory.
       drop 1 (outcomeOut one) `shouldBe` drop 1 (outcomeOut two')
 
@@ -729,7 +689,7 @@ generatorSpec = describe "the generator" $ do
             let titles = joinedTitleLines facing view
                 imageWidth = width ("joined-" <> name <> "-" <> suffix <> ".png")
             imageWidth `shouldSatisfy` (>= 16 + maximum (map (textWidth 2) titles))
-          width ("comparison-" <> name <> ".png") `shouldSatisfy` (>= 16 + textWidth 2 ("CPU GENERATED IMAGE EVIDENCE - NOT AN ENGINE SCREENSHOT - FACING " <> map toUpper name <> " - terrain-mapgen/1"))
+          width ("comparison-" <> name <> ".png") `shouldSatisfy` (>= 16 + textWidth 2 ("CPU GENERATED IMAGE EVIDENCE - NOT AN ENGINE SCREENSHOT - FACING " <> map toUpper name <> " - terrain-mapgen/2"))
         map fst files `shouldSatisfy` ("evidence-index.json" `elem`)
         evidenceFiles inputs `shouldBe` files
 
@@ -769,24 +729,24 @@ generatorSpec = describe "the generator" $ do
       sample ← sampleDirectory
       copyCatalog directory
       -- A changed map: one shape's PNG swapped for another's.
-      swapped ← ByteString.readFile (directory </> "shape_03_ne.png")
-      ByteString.writeFile (directory </> "shape_05_ns.png") swapped
+      swapped ← ByteString.readFile (directory </> "corner_03_nw_ne.png")
+      ByteString.writeFile (directory </> "corner_05_nw_se.png") swapped
       -- A missing map.
-      removeFile (directory </> "shape_09_nw.png")
+      removeFile (directory </> "corner_09_nw_sw.png")
       -- An unexpected file.
-      ByteString.writeFile (directory </> "shape_99_extra.png") (ByteString.pack [1, 2, 3])
+      ByteString.writeFile (directory </> "corner_99_extra.png") (ByteString.pack [1, 2, 3])
       -- A changed manifest entry.
       manifest ← ByteString.readFile (directory </> "manifest.json")
-      ByteString.writeFile (directory </> "manifest.json") (replaceBytes "\"id\": \"shape.03\"" "\"id\": \"shape.33\"" manifest)
+      ByteString.writeFile (directory </> "manifest.json") (replaceBytes "\"id\": \"corner.03\"" "\"id\": \"corner.33\"" manifest)
       filesBefore ← readAll directory
       outcome ← runCli ["--check", "--catalog", directory, "--fixtures", sample]
       outcomeExit outcome `shouldBe` 1
       let report = unlines (outcomeErr outcome)
-      report `shouldContain` "changed: shape_05_ns.png"
-      report `shouldContain` "missing: shape_09_nw.png"
-      report `shouldContain` "unexpected: shape_99_extra.png"
+      report `shouldContain` "changed: corner_05_nw_se.png"
+      report `shouldContain` "missing: corner_09_nw_sw.png"
+      report `shouldContain` "unexpected: corner_99_extra.png"
       report `shouldContain` "changed: manifest.json"
-      report `shouldContain` "shape.33"
+      report `shouldContain` "corner.33"
       filesAfter ← readAll directory
       filesAfter `shouldBe` filesBefore
 
@@ -794,10 +754,10 @@ generatorSpec = describe "the generator" $ do
     withSystemTempDirectory "tra14-fixture" $ \directory → do
       sample ← sampleDirectory
       copyCatalog directory
-      good ← loadMap (MapKey Ordinary (shapeNamed 8))
+      good ← loadMap (MapKey Ordinary (maskNo 8))
       let at i j = 4 * (j * 96 + i)
           setTexel i j rgba = ByteString.concat [ByteString.take (at i j) good, ByteString.pack rgba, ByteString.drop (at i j + 4) good]
-          -- (50, 40) is opaque in the W map.
+          -- (50, 40) is opaque in the south-west bank's map.
           zeroChannel = setTexel 50 40 [0, 128, 218, 255]
           halfAlpha = setTexel 50 40 [38, 128, 218, 128]
           zeroVector = setTexel 50 40 [128, 128, 128, 255]
@@ -809,10 +769,10 @@ generatorSpec = describe "the generator" $ do
       -- A transparent texel's RGB is ignored.
       canvasProblems (setTexel 0 0 [9, 9, 9, 0]) `shouldBe` []
       -- The same fixture as a committed file is a changed file.
-      ByteString.writeFile (directory </> "shape_08_w.png") (encodeRgba 96 64 zeroChannel)
+      ByteString.writeFile (directory </> "corner_08_sw.png") (encodeRgba 96 64 zeroChannel)
       outcome ← runCli ["--check", "--catalog", directory, "--fixtures", sample]
       outcomeExit outcome `shouldBe` 1
-      unlines (outcomeErr outcome) `shouldContain` "changed: shape_08_w.png"
+      unlines (outcomeErr outcome) `shouldContain` "changed: corner_08_sw.png"
 
   it "refuses an input that is missing or has another hash, naming it, and writes nothing" $
     withSystemTempDirectory "tra14-inputs" $ \directory → do
@@ -838,8 +798,8 @@ generatorSpec = describe "the generator" $ do
       Right inputs → do
         let files = generate inputs
         compareCatalog files files `shouldBe` []
-        let changed = [(n, if n == "shape_00_flat.png" then ByteString.pack [0] else b) | (n, b) ← files]
-        map describeDiscrepancy (compareCatalog files changed) `shouldSatisfy` all (\d → "shape_00_flat.png" `isInfixOf'` d)
+        let changed = [(n, if n == "corner_15_nw_ne_se_sw.png" then ByteString.pack [0] else b) | (n, b) ← files]
+        map describeDiscrepancy (compareCatalog files changed) `shouldSatisfy` all (\d → "corner_15_nw_ne_se_sw.png" `isInfixOf'` d)
         compareCatalog files (drop 1 files) `shouldSatisfy` (\ds → length ds == 1 && all isMissing ds)
   where
     isMissing (Missing _) = True
@@ -872,11 +832,11 @@ provenanceSpec = describe "the manifest and provenance record" $ do
   it "lists every authored map with its dimensions, role, SHA-256 and opaque count, the bound, the profile and the rotated lookup" $ do
     manifest ← loadFile (catalogDirectory </> "manifest.json") >>= parseOrFail
     (field "profile" manifest, field "kind" manifest, field "coverage" manifest) `shouldBe` (Just (JString "unit-normal-rgb-v1"), Just (JString "data"), Just (JString "binary"))
-    field "bound" manifest `shouldBe` Just (JNumber 46)
+    field "bound" manifest `shouldBe` Just (JNumber 43)
     entries ← case field "maps" manifest of
       Just (JArray es) → pure es
       _ → expectationFailure "no maps" >> pure []
-    length entries `shouldBe` 46
+    length entries `shouldBe` 43
     forM_ (zip catalogKeys entries) $ \(key, entry) → do
       bytes ← loadFile (catalogDirectory </> mapFileName key)
       texels ← decodeTexels (mapFileName key) bytes
@@ -885,21 +845,21 @@ provenanceSpec = describe "the manifest and provenance record" $ do
       field "sha256" entry `shouldBe` Just (JString (sha256Hex bytes))
       field "width" entry `shouldBe` Just (JNumber 96)
       field "height" entry `shouldBe` Just (JNumber 64)
-      field "shape" entry `shouldBe` Just (JNumber (toInteger (shapeIdValue (mapShape key))))
+      field "mask" entry `shouldBe` Just (JNumber (toInteger (cornerMaskValue (mapMask key))))
       field "opaqueTexels" entry `shouldBe` Just (JNumber (toInteger (length [() | (i, j) ← allTexelCoordinates, let (_, _, _, a) = texel texels i j, a == 255])))
     lookups ← case field "lookup" manifest of
       Just (JArray ls) → pure ls
       _ → expectationFailure "no lookup" >> pure []
-    length lookups `shouldBe` 64
-    forM_ (zip [(f, w) | f ← [("south", FaceSouth), ("west", FaceWest), ("north", FaceNorth), ("east", FaceEast)], w ← [0 .. 15 ∷ Int]] lookups) $ \(((name, facing), world), entry) → do
+    length lookups `shouldBe` 60
+    forM_ (zip [(f, w) | f ← [("south", FaceSouth), ("west", FaceWest), ("north", FaceNorth), ("east", FaceEast)], w ← [1 .. 15 ∷ Int]] lookups) $ \(((name, facing), world), entry) → do
       let view = expectedView facing world
       field "facing" entry `shouldBe` Just (JString name)
       field "world" entry `shouldBe` Just (JNumber (toInteger world))
       field "view" entry `shouldBe` Just (JNumber (toInteger view))
-      field "ordinary" entry `shouldBe` Just (JString ("shape." <> two view))
-      field "known" entry `shouldBe` (if view == 0 then Nothing else Just (JString ("mixed." <> two view <> ".known")))
-      field "fog" entry `shouldBe` (if view == 0 then Nothing else Just (JString ("mixed." <> two view <> ".fog")))
-      field "fullFog" entry `shouldBe` Just (JString "shape.00")
+      field "ordinary" entry `shouldBe` Just (JString ("corner." <> two view))
+      field "known" entry `shouldBe` (if view == 15 then Nothing else Just (JString ("corner." <> two view <> ".known")))
+      field "fog" entry `shouldBe` (if view == 15 then Nothing else Just (JString ("corner." <> two view <> ".fog")))
+      field "fullFog" entry `shouldBe` Just (JString "corner.15")
 
   it "groups maps that share bytes, so deduplication never loses an authored identity" $ do
     manifest ← loadFile (catalogDirectory </> "manifest.json") >>= parseOrFail
@@ -909,8 +869,8 @@ provenanceSpec = describe "the manifest and provenance record" $ do
       Just (JArray listed) →
         sort [(h, [i | JString i ← is]) | l ← listed, Just (JString h) ← [field "sha256" l], Just (JArray is) ← [field "maps" l]] `shouldBe` sort groups
       _ → expectationFailure "no sharedBytes"
-    -- The cover of every shape with no known part is the full cover, as one shared group.
-    concatMap snd groups `shouldSatisfy` (\ids → all (`elem` ids) ["mixed.06.fog", "mixed.07.fog", "mixed.14.fog", "mixed.15.fog", "shape.00"])
+    -- The cover of the one mask with no known part is the full cover, as one shared group.
+    concatMap snd groups `shouldSatisfy` (\ids → all (`elem` ids) ["corner.01.fog", "corner.15"])
 
   it "records the unchanged loam and granite, the imported blank, the sixteen reference-only masks and the generated maps, and resolves no reference mask as a normal map" $ do
     provenance ← loadFile (texturesDirectory </> "provenance.json") >>= parseOrFail
@@ -934,6 +894,14 @@ provenanceSpec = describe "the manifest and provenance record" $ do
       other → expectationFailure ("malformed reference mask entry: " <> show other)
     (field "referenceOnlyMasks" provenance >>= field "label") `shouldSatisfy` maybe False (\l → case l of JString s → "not unit-normal-rgb-v1" `isInfixOf'` s; _ → False)
     (field "source" provenance >>= field "revision") `shouldBe` Just (JString "3777d437ea00e1302bf55162ad5693fee4879187")
+    -- The structured record names the recipe and count the generated manifest does.
+    generated ← maybe (expectationFailure "no generatedMaps" >> pure (JObject [])) pure (field "generatedMaps" provenance)
+    generatedManifest ← parseOrFail manifestBytes
+    field "recipe" generated `shouldBe` field "recipe" generatedManifest
+    let recipeText = case field "recipe" generatedManifest of Just (JString r) → r; _ → ""
+    recipeText `shouldSatisfy` (not . null)
+    (field "kinds" provenance >>= field "generatedMaps") `shouldSatisfy` maybe False (\k → case k of JString t → recipeText `isInfixOf'` t; _ → False)
+    field "note" generated `shouldSatisfy` maybe False (\n → case n of JString t → "43 maps" `isInfixOf'` t; _ → False)
 
   it "is 96 x 64 with binary alpha and the pinned opaque RGB, as colour art kept apart from the normal data" $ do
     blank ← loadPlain (texturesDirectory </> "blanktexture.png")

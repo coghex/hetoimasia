@@ -66,7 +66,7 @@ adaptedOf style = case scenePlan (styleAssets style) scene of
   Left refused → error (show refused)
   Right plan → either (error . describeMaterialRefusal) id (adaptCells (texturesOf style) defaultLightSettings (styleAssets style) plan)
   where
-    scene = (newScene "vulkan" [Cell 0 0 0 1 0 "loam", Cell 2 0 0 1 3 "granite", Cell 0 2 0 1 5 "loam"] (400, 320)) {sceneMode = ManualAt 1 1, sceneKnow = [((0, 2, 0), KnownSolid)]}
+    scene = (newScene "vulkan" [Cell 0 0 0 1 15 "loam", Cell 2 0 0 1 3 "granite", Cell 0 2 0 1 5 "loam"] (400, 320)) {sceneMode = ManualAt 1 1, sceneKnow = [((0, 2, 0), KnownSolid)]}
 
 spec ∷ Spec
 spec = describe "Terrain material, device-free (TRA-17)" $ do

@@ -75,15 +75,15 @@ recoverySpec = describe "regions of the committed packed atlases" $ do
           [] → error "catalog"
     blank ← maybe (fail "blank") pure (colourCoverage assets ColourBlank)
     first' ← viewOf (keyOf 0)
-    last' ← viewOf (keyOf 45)
+    last' ← viewOf (keyOf 42)
     -- The colour parent is 288 x 64 and the normal parent 768 x 384: unequal in both dimensions.
     regionViewParentExtent blank `shouldBe` (288, 64)
     regionViewParentExtent first' `shouldBe` (768, 384)
     -- Every map is a view of the one normal plane, which is held once, not copied per region.
     regionViewParent first' `shouldBe` regionViewParent last'
-    -- shape.00 is the first cell of the grid; the last catalog map is at column 5 of row 5.
+    -- corner.01 is the first cell of the grid; the last catalog map is at column 2 of row 5.
     (regionOriginX (regionViewRegion first'), regionOriginY (regionViewRegion first')) `shouldBe` (0, 0)
-    (regionOriginX (regionViewRegion last'), regionOriginY (regionViewRegion last')) `shouldBe` (480, 320)
+    (regionOriginX (regionViewRegion last'), regionOriginY (regionViewRegion last')) `shouldBe` (192, 320)
     -- The blank colour is the third colour region: origin (192, 0).
     (regionOriginX (regionViewRegion blank), regionOriginY (regionViewRegion blank)) `shouldBe` (192, 0)
   it "gives distinct identities to different style versions of the same regions" $ do
@@ -165,7 +165,7 @@ syntheticSnapshot version stone normalOrigin =
 
 syntheticSpec ∷ Spec
 syntheticSpec = describe "synthetic parents with nonzero origins, neighbours and transparent padding" $ do
-  let oneCell = sceneOf FaceSouth 0 [OCell 0 0 0 0 KnownAll]
+  let oneCell = sceneOf FaceSouth 0 [OCell 0 0 0 15 KnownAll]
       pixelsOf plan = case cellPlanQuads plan of
         [q] → let TargetRect l t r b = quadTarget q in ((floor l, floor t), (r - l, b - t))
         other → error ("expected one quad, found " <> show (length other))
@@ -229,14 +229,14 @@ refusalSpec = describe "adapting the loaded atlases refuses an unusable style wh
     let swap atlas
           | atlasName atlas == normalAtlasName = atlas {atlasRegions = map move (atlasRegions atlas)}
           | otherwise = atlas
-        a0 = region "shape.00"
-        a1 = region "shape.01"
+        a0 = region "corner.01"
+        a1 = region "corner.02"
         region identity = case findRegion manifest identity of
           Just (_, r) → r
           Nothing → error identity
         move r
-          | regionId r == "shape.00" = r {regionX = regionX a1, regionY = regionY a1}
-          | regionId r == "shape.01" = r {regionX = regionX a0, regionY = regionY a0}
+          | regionId r == "corner.01" = r {regionX = regionX a1, regionY = regionY a1}
+          | regionId r == "corner.02" = r {regionX = regionX a0, regionY = regionY a0}
           | otherwise = r
         atlases = map swap (manifestAtlases manifest)
         swapped = manifest {manifestAtlases = atlases, manifestLayout = layoutIdentity atlases}
@@ -245,9 +245,9 @@ refusalSpec = describe "adapting the loaded atlases refuses an unusable style wh
     assetIdentity original `shouldSatisfy` (/= assetIdentity exchanged)
   it "refuses a layout identity that was not recomputed after a rectangle moved" $ do
     (manifest, colour, normal) ← loadAtlasParents 3
-    -- mixed.15.fog moves from (480, 320) to the unused grid cell at (576, 320): a rectangle that
+    -- corner.14.fog moves from (192, 320) to the unused grid cell at (288, 320): a rectangle that
     -- fits, overlaps nothing and leaves the stated layout identity stale.
-    let move atlas = atlas {atlasRegions = [if regionId r == "mixed.15.fog" then r {regionX = 576} else r | r ← atlasRegions atlas]}
+    let move atlas = atlas {atlasRegions = [if regionId r == "corner.14.fog" then r {regionX = 288} else r | r ← atlasRegions atlas]}
         stale = manifest {manifestAtlases = map (\a → if atlasName a == normalAtlasName then move a else a) (manifestAtlases manifest)}
     case build stale colour normal of
       Left (AtlasManifestInvalid [LayoutMismatch _ _]) → pure ()

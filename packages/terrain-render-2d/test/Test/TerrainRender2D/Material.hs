@@ -336,7 +336,7 @@ adaptationSpec = describe "adapting a cell plan" $ do
   it "gives every quad a record that names both atlases, the quad's two regions and its depth below the cut" $ do
     (style, textures) ← boundStyle 5
     let assets = styleAssets style
-        scene = sceneOf FaceSouth 2 [OCell 0 0 0 0 KnownAll, OCell 0 0 2 0 KnownAll]
+        scene = sceneOf FaceSouth 2 [OCell 0 0 0 15 KnownAll, OCell 0 0 2 15 KnownAll]
         plan = planScene assets scene
     case adaptCells textures defaultLightSettings assets plan of
       Left why → expectationFailure (describeMaterialRefusal why)
@@ -351,7 +351,7 @@ adaptationSpec = describe "adapting a cell plan" $ do
   it "shares one record between quads that need the same regions and depth" $ do
     (style, textures) ← boundStyle 5
     let assets = styleAssets style
-        scene = sceneOf FaceSouth 0 [OCell 0 0 0 0 KnownAll, OCell 3 0 0 0 KnownAll, OCell 0 3 0 0 KnownAll]
+        scene = sceneOf FaceSouth 0 [OCell 0 0 0 15 KnownAll, OCell 3 0 0 15 KnownAll, OCell 0 3 0 15 KnownAll]
         plan = planScene assets scene
     case adaptCells textures defaultLightSettings assets plan of
       Left why → expectationFailure (describeMaterialRefusal why)
@@ -363,14 +363,14 @@ adaptationSpec = describe "adapting a cell plan" $ do
     (style, textures) ← boundStyle 5
     let assets = styleAssets style
     forM_ [FaceSouth, FaceWest, FaceNorth, FaceEast] $ \facing → do
-      let plan = planScene assets (sceneOf facing 0 [OCell 0 0 0 0 KnownAll])
+      let plan = planScene assets (sceneOf facing 0 [OCell 0 0 0 15 KnownAll])
       case adaptCells textures defaultLightSettings assets plan of
         Left why → expectationFailure (describeMaterialRefusal why)
         Right adapted → adaptedPush adapted `shouldBe` pushBytes facing defaultLightSettings
   it "draws each instance with the colour atlas as its primary texture, nearest sampling and opaque white" $ do
     (style, textures) ← boundStyle 5
     let assets = styleAssets style
-        plan = planScene assets (sceneOf FaceSouth 0 [OCell 0 0 0 0 KnownAll])
+        plan = planScene assets (sceneOf FaceSouth 0 [OCell 0 0 0 15 KnownAll])
     case adaptCells textures defaultLightSettings assets plan of
       Left why → expectationFailure (describeMaterialRefusal why)
       Right adapted → forM_ (adaptedQuads adapted) $ \quad → do
@@ -395,8 +395,8 @@ adaptationSpec = describe "adapting a cell plan" $ do
   it "refuses a view paired with an adaptation of another plan" $ do
     (style, textures) ← boundStyle 5
     let assets = styleAssets style
-        planA = planScene assets (sceneOf FaceSouth 0 [OCell 0 0 0 0 KnownAll])
-        planB = planScene assets (sceneOf FaceWest 0 [OCell 0 0 0 0 KnownAll])
+        planA = planScene assets (sceneOf FaceSouth 0 [OCell 0 0 0 15 KnownAll])
+        planB = planScene assets (sceneOf FaceWest 0 [OCell 0 0 0 15 KnownAll])
     case adaptCells textures defaultLightSettings assets planA of
       Left why → expectationFailure (describeMaterialRefusal why)
       Right adapted → do
@@ -406,13 +406,13 @@ adaptationSpec = describe "adapting a cell plan" $ do
     it "refuses a plan whose region's parent has no bound texture, naming the parent" $ do
       (style, textures) ← boundStyle 5
       let assets = styleAssets style
-          plan = planScene assets (sceneOf FaceSouth 0 [OCell 0 0 0 0 KnownAll])
+          plan = planScene assets (sceneOf FaceSouth 0 [OCell 0 0 0 15 KnownAll])
       adaptCells textures {atlasNormal = []} defaultLightSettings assets plan `shouldBe` Left (NoTextureForParent "normal" 5 (768, 384))
       adaptCells textures {atlasColour = []} defaultLightSettings assets plan `shouldBe` Left (NoTextureForParent "colour" 5 (288, 64))
     it "refuses a binding whose identity is another parent's: a texture bound to the colour parent is not found for the normal regions" $ do
       (style, textures) ← boundStyle 5
       let assets = styleAssets style
-          plan = planScene assets (sceneOf FaceSouth 0 [OCell 0 0 0 0 KnownAll])
+          plan = planScene assets (sceneOf FaceSouth 0 [OCell 0 0 0 15 KnownAll])
           swapped = textures {atlasColour = atlasNormal textures, atlasNormal = atlasColour textures}
       adaptCells swapped defaultLightSettings assets plan `shouldSatisfy` isLeft
     it "binds a parent only as the kind it was decoded as, with one level and the checked profile" $ do
@@ -429,7 +429,7 @@ adaptationSpec = describe "adapting a cell plan" $ do
       build (styleColour style) {parentKind = DataParent} (styleNormal style) `shouldBe` Left (AtlasParentKind "colour" DataParent)
     it "tells two different parents of one version and extent apart by their content, and refuses swapped or ambiguous bindings" $ do
       (assets, textures, handles) ← loadSingleImageStyle 5 [("stone", "colour.loam"), ("soil", "colour.granite")]
-      let plan = planScene assets (sceneOf FaceSouth 0 [OCell 0 0 0 0 KnownAll])
+      let plan = planScene assets (sceneOf FaceSouth 0 [OCell 0 0 0 15 KnownAll])
           loamT = [t | t ← atlasColour textures, Just (ptHandle t) == Map.lookup "colour.loam" handles]
           graniteT = [t | t ← atlasColour textures, Just (ptHandle t) == Map.lookup "colour.granite" handles]
       -- Same extent (96 x 64), different images: their digests differ.
@@ -465,10 +465,10 @@ adaptationSpec = describe "adapting a cell plan" $ do
     it "gives every region of a single-image style the handle of its own image: distinct images never share a handle" $ do
       (assets, textures, handles) ← loadSingleImageStyle 5 [("stone", "colour.loam"), ("soil", "colour.granite")]
       let scenes =
-            [ sceneOf facing 1 [OCell 0 0 0 shape know, OCell 2 0 0 (15 - shape) KnownAll]
+            [ sceneOf facing 1 [OCell 0 0 0 shape know, OCell 2 0 0 (16 - shape) KnownAll]
             | facing ← [FaceSouth, FaceWest, FaceNorth, FaceEast]
-            , shape ← [0 .. 15]
-            , know ← [KnownAll, Undisc] <> [KnownSolid | shape /= 0]
+            , shape ← [1 .. 15]
+            , know ← [KnownAll, Undisc] <> [KnownSolid | shape /= 15]
             ]
       forM_ scenes $ \scene → do
         let plan = planScene assets scene
@@ -535,7 +535,7 @@ adaptationSpec = describe "adapting a cell plan" $ do
       (style, textures) ← boundStyle 5
       let assets = styleAssets style
           -- Three levels of one shape: three distinct depth words, so three records.
-          plan = planScene assets (sceneOf FaceSouth 2 [OCell 0 0 0 0 KnownAll, OCell 0 0 1 0 KnownAll, OCell 0 0 2 0 KnownAll])
+          plan = planScene assets (sceneOf FaceSouth 2 [OCell 0 0 0 15 KnownAll, OCell 0 0 1 15 KnownAll, OCell 0 0 2 15 KnownAll])
       adaptCellsWith 2 textures defaultLightSettings assets plan `shouldBe` Left (TooManyRecords 2)
       fmap (length . adaptedRecords) (adaptCellsWith 3 textures defaultLightSettings assets plan) `shouldBe` Right 3
       -- The documented bound is never exceeded by a caller's larger request.

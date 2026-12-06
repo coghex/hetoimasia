@@ -6,7 +6,7 @@
 --
 -- The scenes, and what each distinguishes:
 --
--- * 'shapeMatrix', 'singleShape': all 16 shape identities in a facing, each in a
+-- * 'shapeMatrix', 'singleShape': all 15 corner masks in a facing, each in a
 --   cell of its own, with the two materials alternating, so every silhouette
 --   and face orientation can be read and compared;
 -- * 'roofOverCavity': a floor, a ring of walls and a roof over a cavity, cut at
@@ -66,12 +66,13 @@ loam = "loam"
 granite = "granite"
 
 flat ∷ Integer → Integer → Integer → Integer → String → Cell
-flat x y z0 z1 = Cell x y z0 z1 0
+flat x y z0 z1 = Cell x y z0 z1 15
 
 -- ---------------------------------------------------------------------------
 -- The matrix
 
--- | The sixteen shape identities, shape @4 r + c@ in row @r@ and column @c@, in
+-- | The fifteen corner masks, mask @4 r + c@ in row @r@ and column @c@ (mask 0 is air, so the
+-- first position is empty), in
 -- staggered rows of four whose hexagons touch but never overlap (rows 72 pixels
 -- apart, every other row half a tile off), loam and granite alternating by row.
 -- Sized and centred on its own hexagons.
@@ -88,12 +89,13 @@ shapeMatrix facing zoom =
       [ Cell x y 0 1 (fromInteger (4 * r + c)) (if even r then loam else granite)
       | r ← [0 .. 3]
       , c ← [0 .. 3]
+      , 4 * r + c /= 0
       , let s = r `mod` 2
       , let x = (3 * r + 2 * c + s) `div` 2
       , let y = (3 * r - 2 * c - s) `div` 2
       ]
 
--- | One cell of a shape in a facing, in a target sized to its hexagon.
+-- | One cell of a corner mask in a facing, in a target sized to its hexagon.
 singleShape ∷ Int → ViewFacing → Scene
 singleShape shape facing =
   fitScene 4 $
@@ -158,7 +160,7 @@ rampsCorners facing =
       , Cell 1 0 0 1 1 granite
       , Cell 2 0 0 1 9 loam
       , Cell 0 1 0 1 8 granite
-      , Cell 1 1 0 2 0 loam
+      , Cell 1 1 0 2 15 loam
       , Cell 2 1 0 1 2 granite
       , Cell 0 2 0 1 12 loam
       , Cell 1 2 0 1 4 granite
@@ -227,8 +229,8 @@ diagnosticOverlap facing =
       }
   where
     cells =
-      [ Cell 0 0 0 1 0 "diagnostic"
-      , Cell 0 0 2 3 0 "diagnostic"
+      [ Cell 0 0 0 1 15 "diagnostic"
+      , Cell 0 0 2 3 15 "diagnostic"
       , Cell 1 1 1 2 3 "diagnostic"
       , Cell (-1) 1 0 1 5 "diagnostic"
       , Cell 2 0 1 2 9 "diagnostic"
@@ -381,11 +383,11 @@ edgeScene zoom shape facing =
 
 
 -- | A scene of cells at one column at levels 0 to 8, the cut at the top, for the depth effects:
--- every level a loam cell of shape 0, so nearer levels overlap farther ones along the view.
+-- every level a loam cell of the full block (corner mask 15), so nearer levels overlap farther ones along the view.
 depthStack ∷ ViewFacing → Scene
 depthStack facing =
   atZoom 0.25 $
-    (newScene ("depth-stack-" <> show facing) [Cell x 0 z (z + 1) 5 (if even z then "loam" else "granite") | (x, z) ← zip [0 .. 8] [0 .. 8]] (64, 64))
+    (newScene ("depth-stack-" <> show facing) [Cell x 0 z (z + 1) 15 (if even z then "loam" else "granite") | (x, z) ← zip [0 .. 8] [0 .. 8]] (64, 64))
       { sceneFacing = facing
       , sceneMode = ManualAt 8 8
       , sceneAnchor = (4, 0)
@@ -409,7 +411,7 @@ seamScene facing =
       [ Cell 15 15 30 34 5 loam
       , Cell 16 15 31 34 9 granite
       , Cell 15 16 31 34 12 loam
-      , Cell 16 16 28 35 0 granite
+      , Cell 16 16 28 35 15 granite
       , Cell 14 14 29 33 3 granite
       , Cell 17 17 30 32 6 loam
       ]
@@ -428,7 +430,7 @@ seamScenesNegative facing =
       [ Cell (-1) (-1) (-2) 2 5 loam
       , Cell 0 (-1) (-1) 2 9 granite
       , Cell (-1) 0 (-1) 2 12 loam
-      , Cell 0 0 (-3) 3 0 granite
+      , Cell 0 0 (-3) 3 15 granite
       ]
 
 -- | Cells at the legal coordinate extremes (@axisMaxValue@ and @axisMinValue@ on every axis, levels
@@ -452,7 +454,7 @@ extremeScene high facing =
       [ Cell ax ax z0 (z0 + 4) 5 loam
       , Cell (ax + 1) ax (z0 + 1) (z0 + 4) 9 granite
       , Cell ax (ax + 1) (z0 + 1) (z0 + 4) 12 loam
-      , Cell (ax + 2) (ax + 1) z0 (z0 + 3) 0 granite
+      , Cell (ax + 2) (ax + 1) z0 (z0 + 3) 15 granite
       ]
 
 -- | A scene with its pan moved by this much (tiles, on the world axes), its target and cells as they are.
@@ -475,11 +477,11 @@ pendingScene facing =
       }
   where
     cells =
-      [ Cell 0 0 0 1 5 loam
+      [ Cell 0 0 0 1 6 loam
       , Cell 1 1 0 1 12 loam
       , Cell 2 2 0 1 9 granite
       , Cell 3 0 0 1 3 granite
-      , Cell 0 2 0 1 0 loam
+      , Cell 0 2 0 1 15 loam
       ]
 
 
@@ -499,8 +501,8 @@ snappedAt label zoom = (if zoom >= 4 then shiftPan (dx, dy) else id) snapped {sc
 
 
 -- | One cell of a shape whose solid is KNOWN beside an undiscovered void: the mixed cell, a known part and
--- a fog part each with its own map, for the shape in the facing (shape 0, the full block, has no mixed
--- form and is an ordinary cell). Every shape, every facing.
+-- a fog part each with its own map, for the corner mask in the facing (mask 15, the full block, has no mixed
+-- form and is an ordinary cell). Every mask, every facing.
 mixedShapeCell ∷ Int → ViewFacing → Scene
 mixedShapeCell shape facing =
   (singleShape shape facing)
@@ -508,7 +510,7 @@ mixedShapeCell shape facing =
     , sceneKnow = [((0, 0, 0), KnownSolid)]
     }
 
--- | The sixteen shapes of the matrix, every cell confirmed undiscovered: full fog, the generic fog quad
+-- | The fifteen masks of the matrix, every cell confirmed undiscovered: full fog, the generic fog quad
 -- (blank colour, the generic map) in the facing, whatever shape the terrain holds.
 fogShapes ∷ ViewFacing → Scene
 fogShapes facing =

@@ -10,7 +10,7 @@
 -- 96 x 64 logical canvas, shared by every cell that uses the asset and never
 -- copied per cell. Every texture is an atlas (TRA-17): an asset is a checked
 -- 'RegionView' of one parent image's single coverage plane, so the three
--- colour canvases share one plane and the 46 maps share another, and a single
+-- colour canvases share one plane and the 43 maps share another, and a single
 -- image is the same contract with one full-image region. An 'AssetSnapshot'
 -- holds, for one adopted style, the region of each material's colour artwork,
 -- of the generic blank (fog) colour and of the catalog's maps, each with the
@@ -29,7 +29,7 @@
 -- * a map without the checked normal profile 'UnitNormalRgbV1' (the plane is
 --   binary by construction, but a map whose numeric profile was not verified is
 --   not a catalog map);
--- * a catalog that does not hold every authored map (the 46 maps of
+-- * a catalog that does not hold every authored map (the 43 maps of
 --   "Hetoimasia.Terrain.MapBake.Catalog"), or holds one twice.
 --
 -- A plan additionally refuses a material whose colour is absent. Nothing is
@@ -102,8 +102,8 @@ import Hetoimasia.Asset.Image.Region
   , regionWidth
   )
 import Hetoimasia.Terrain.Cell (MaterialId)
+import Hetoimasia.Terrain.MapBake.Bake (fullBlockMask)
 import Hetoimasia.Terrain.MapBake.Catalog (MapKey (..), MapRole (..), catalogKeys)
-import Hetoimasia.Terrain.Shape (allShapeIds)
 
 -- | The width, in texels, of every colour and map canvas.
 canvasWidth ∷ Word32
@@ -248,15 +248,12 @@ mkAssetSnapshot version blank materials maps = do
           | Map.member (key x) acc = Left (AssetDuplicate (wrap (key x)))
           | otherwise = go (Map.insert (key x) x acc) xs
 
--- The plane of the full-block map: the hexagon the identity-0 ordinary map
+-- The plane of the full-block map: the hexagon corner mask 15's ordinary map
 -- covers. The catalog check has already shown it exists.
 hexagonOf ∷ Map.Map MapKey (MapKey, MapAsset) → RegionView
-hexagonOf maps = case [maView a | (MapKey Ordinary shape, (_, a)) ← Map.toList maps, shape == head' allShapeIds] of
+hexagonOf maps = case [maView a | (MapKey Ordinary mask, (_, a)) ← Map.toList maps, mask == fullBlockMask] of
   plane : _ → plane
   [] → error "Hetoimasia.Terrain.Render2D.Assets: the catalog check guarantees the full-block map"
-  where
-    head' (x : _) = x
-    head' [] = error "Hetoimasia.Terrain.Render2D.Assets: no shape identities"
 
 -- Whether the supplied full-block plane can serve as an occlusion proof, checked
 -- from the planes themselves and not from a geometric ideal. A cell is omitted

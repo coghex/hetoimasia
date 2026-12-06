@@ -41,7 +41,7 @@ spec = describe "TRA-17 the pure material model at every pixel of the fractional
         scenes =
           [ fractionalCamera
           , viewportOffset 0.125
-          , -- The native evidence's own fixture `fractional@0.1875` (round-5 review): 136 banded pixels there.
+          , -- The native evidence's own fixture `fractional@0.1875` (round-5 review): 169 banded pixels there with the corner catalog.
             atZoom 0.1875 fractionalCamera
           ]
             <> [atZoom z (rampsCorners FaceSouth) | z ← [0.125, 0.1875, 0.25, 0.375]]
@@ -55,9 +55,9 @@ spec = describe "TRA-17 the pure material model at every pixel of the fractional
       (sceneName scene, bandedCompared) `shouldBe` (sceneName scene, banded)
     -- The fractional fixtures really do have exempted pixels, and the model was compared at all of them.
     sum [banded | Result _ _ banded _ _ ← results] `shouldSatisfy` (> 0)
-    -- The native fixture's own count: 136 banded pixels at zoom 3/16 (the evidence's `fractional@0.1875`).
+    -- The native fixture's own count: 169 banded pixels at zoom 3/16 (the evidence's `fractional@0.1875`).
     [banded | (scene, Result _ _ banded _ _) ← zip scenes results, sceneName scene == sceneName (atZoom 0.1875 fractionalCamera)]
-      `shouldBe` [136]
+      `shouldBe` [169]
 
 -- | What the model was compared on: covered pixels compared, the first mismatches, the pixels the device band (at
 -- b = 8) leaves undecided, how many of those were model-compared, and the covered pixels that could not be evaluated

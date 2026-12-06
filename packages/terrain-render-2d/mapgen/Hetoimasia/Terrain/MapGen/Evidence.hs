@@ -1,21 +1,17 @@
--- | The CPU comparison evidence of the generated catalog (TRA-14).
+-- | The CPU evidence sheets of the generated catalog (TRA-14).
 --
--- 'evidenceFiles' draws, from the regenerated catalog and the retained
--- reference-only masks, labeled comparison sheets and an index, all
--- deterministic bytes:
+-- 'evidenceFiles' draws, from the regenerated catalog, labeled sheets and an
+-- index, all deterministic bytes:
 --
--- * @comparison-<facing>.png@: for every world shape at one facing, the original
---   legacy face-weight mask the reference selects, the corrected unit-normal map,
---   the alpha change between them, the corrected cutout over the unchanged loam
---   artwork, and the known solid (loam) with its cover (blank) side by side,
---   with the shape's name, the catalog shape the facing selects and the wall
---   coverage of that shape. Matched scale (2x, nearest).
--- * @joined-<facing>-normals.png@ and @joined-<facing>-art.png@: the sixteen
---   shapes as one joined block of cells, drawn far to near by the exact key
+-- * @comparison-<facing>.png@: for every world corner mask at one facing, the
+--   catalog's unit-normal map, its cutout over the unchanged loam artwork, and
+--   the known solid (loam) with its cover (blank) side by side, with the mask's
+--   name and the catalog mask the facing selects. Matched scale (2x, nearest).
+-- * @joined-<facing>-normals.png@ and @joined-<facing>-art.png@: the fifteen
+--   masks as one joined block of cells, drawn far to near by the exact key
 --   @(viewX + viewY, viewX, viewY)@, as normals and as cutout loam.
--- * @evidence-index.json@: every file's SHA-256, the recipe, the reproduced
---   reference defect with its coordinates and hashes, and for every shape and
---   facing the alpha texels the correction changes.
+-- * @evidence-index.json@: every file's SHA-256, the recipe, and for every mask
+--   and facing the opaque texels of its ordinary map.
 --
 -- Every image is CPU generated-image evidence. None is an engine screenshot, a
 -- shader output or GPU qualification, and no lighting is applied: the normal
@@ -26,9 +22,9 @@
 module Hetoimasia.Terrain.MapGen.Evidence
   ( writeEvidence
   , evidenceFiles
-  , defectRecord
   , JoinedView (..)
   , joinedTitleLines
+  , knownAndFogKeys
   , textWidth
   ) where
 
@@ -42,15 +38,13 @@ import qualified Data.ByteString.Lazy as Lazy
 import Data.Char (toUpper)
 import Data.List (find, sortOn)
 import Data.Maybe (fromMaybe)
-import Data.Ratio (denominator, numerator)
 import Data.Word (Word8)
-import Hetoimasia.Terrain.Geometry (Coverage (..), V3 (..), rotatePoint, sideCoverage)
 import Hetoimasia.Terrain.MapBake.Bake (canvasHeight, canvasWidth)
-import Hetoimasia.Terrain.MapBake.Catalog (Lookup (..), MapKey, allLookups, facingName, mapBytes)
+import Hetoimasia.Terrain.MapBake.Catalog (Lookup (..), MapKey, allLookups, facingName, mapBytes, maskName)
 import Hetoimasia.Terrain.MapGen.Generate (inventory, recipeVersion)
-import Hetoimasia.Terrain.MapGen.Inputs (ColourArt (..), Inputs (..), ReferenceMask (..), sha256Hex, sourceRevision)
+import Hetoimasia.Terrain.MapGen.Inputs (ColourArt (..), Inputs (..), sha256Hex)
 import Hetoimasia.Terrain.MapGen.Json (Json (..), renderJson)
-import Hetoimasia.Terrain.Shape (ShapeId, Side (..), ViewFacing, allViewFacings, facingTurns, shapeFromSides, shapeIdValue, shapeName, turnCount, turns)
+import Hetoimasia.Terrain.Shape (ViewFacing, allViewFacings, cornerMaskValue, facingTurns, turnCount)
 import System.Directory (createDirectoryIfMissing)
 import System.FilePath ((</>))
 
@@ -64,7 +58,7 @@ writeEvidence inputs directory = do
 
 -- | Every evidence file by name, images first, then the index.
 evidenceFiles ∷ Inputs → [(FilePath, ByteString)]
-evidenceFiles inputs = images <> [("evidence-index.json", renderJson (evidenceIndex inputs images))]
+evidenceFiles inputs = images <> [("evidence-index.json", renderJson (evidenceIndex images))]
   where
     images =
       [("comparison-" <> facingName facing <> ".png", png (comparisonSheet inputs facing)) | facing ← allViewFacings]
@@ -95,12 +89,15 @@ colourSource ∷ Inputs → String → Source
 colourSource inputs name =
   sourceOf (fromMaybe ByteString.empty (fmap (\(_, _, texels) → texels) (find (\(art, _, _) → artName art == name) (inputColour inputs))))
 
-legacySource ∷ Inputs → ShapeId → Source
-legacySource inputs shape =
-  sourceOf (fromMaybe ByteString.empty (fmap (\(_, _, texels) → texels) (find (\(mask, _, _) → referenceShape mask == shapeIdValue shape) (inputReference inputs))))
-
 mapSource ∷ MapKey → Source
-mapSource = sourceOf . mapBytes
+mapSource key = sourceOf (fromMaybe (ByteString.replicate (4 * canvasWidth * canvasHeight) 0) (mapBytes key))
+
+-- | The maps the known/fog composite of an entry shows: the pair of a partial mask, and for the full
+-- block, which has no void, its ordinary map as the known part and no cover.
+knownAndFogKeys ∷ Lookup → (MapKey, Maybe MapKey)
+knownAndFogKeys entry = case lookupMixed entry of
+  Just (known, fog) → (known, Just fog)
+  Nothing → (lookupOrdinary entry, Nothing)
 
 -- ---------------------------------------------------------------------------
 -- A tiny canvas: a mutable RGBA image with rectangles, scaled sprites and text
@@ -212,63 +209,41 @@ spriteH = canvasHeight * cell
 margin = 8
 rowHeight = 22 + spriteH + margin
 headerHeight = 44
-columns = 5
+columns = 3
 
 comparisonSheet ∷ Inputs → ViewFacing → Image PixelRGBA8
 comparisonSheet inputs facing = runST $ do
-  let width = margin + columns * (spriteW + margin)
-      height = headerHeight + 16 * rowHeight
+  let title = "CPU GENERATED IMAGE EVIDENCE - NOT AN ENGINE SCREENSHOT - FACING " <> map toUpper (facingName facing) <> " - " <> recipeVersion
+      width = max (margin + columns * (spriteW + margin)) (2 * margin + textWidth 2 title)
+      height = headerHeight + 15 * rowHeight
   canvas ← createMutableImage width height background
-  text canvas margin 6 2 ("CPU GENERATED IMAGE EVIDENCE - NOT AN ENGINE SCREENSHOT - FACING " <> map toUpper (facingName facing) <> " - " <> recipeVersion)
-  forM_ (zip [0 ..] ["ORIGINAL LEGACY", "CORRECTED NORMALS", "CHANGE", "CUTOUT ON LOAM", "KNOWN LOAM + FOG BLANK"]) $ \(n, title) →
-    text canvas (margin + n * (spriteW + margin)) 26 2 title
+  text canvas margin 6 2 title
+  forM_ (zip [0 ..] ["NORMALS", "CUTOUT ON LOAM", "KNOWN LOAM + FOG BLANK"]) $ \(n, heading) →
+    text canvas (margin + n * (spriteW + margin)) 26 2 heading
   forM_ (zip [0 ..] (filter ((== facing) . lookupFacing) allLookups)) $ \(row, entry) → do
     let top = headerHeight + row * rowHeight
         view = lookupView entry
-        legacy = legacySource inputs view
         corrected = mapSource (lookupOrdinary entry)
         loam = colourSource inputs "loam"
         blank = colourSource inputs "blanktexture"
         column n = margin + n * (spriteW + margin)
-    text canvas margin top 2 ("ID " <> show (shapeIdValue (lookupWorld entry)) <> " " <> shapeName (lookupWorld entry) <> " -> VIEW " <> show (shapeIdValue view) <> " " <> shapeName view <> "  WALLS " <> wallCoverage view)
+    text canvas margin top 2 ("MASK " <> show (cornerMaskValue (lookupWorld entry)) <> " " <> maskName (lookupWorld entry) <> " -> VIEW " <> show (cornerMaskValue view) <> " " <> maskName view)
     forM_ [0 .. columns - 1] $ \n → fillRect canvas (column n) (top + 12) spriteW spriteH panel
     sprite canvas (column 0) (top + 12) cell $ \x y →
-      if sourceAlpha legacy x y == 0 then Nothing else Just (sourceRgb legacy x y)
-    sprite canvas (column 1) (top + 12) cell $ \x y →
       if sourceAlpha corrected x y == 0 then Nothing else Just (sourceRgb corrected x y)
-    sprite canvas (column 2) (top + 12) cell $ \x y →
-      case (sourceAlpha legacy x y /= 0, sourceAlpha corrected x y /= 0) of
-        (True, True) → Just (120, 120, 120)
-        (True, False) → Just (255, 0, 255)
-        (False, True) → Just (0, 255, 255)
-        (False, False) → Nothing
-    sprite canvas (column 3) (top + 12) cell $ \x y →
+    sprite canvas (column 1) (top + 12) cell $ \x y →
       if sourceAlpha corrected x y /= 0 && sourceAlpha loam x y /= 0 then Just (sourceRgb loam x y) else Nothing
-    let mixed = case lookupMixed entry of
-          Just (known, fog) → (mapSource known, mapSource fog)
-          Nothing → (sourceOf (ByteString.replicate (4 * canvasWidth * canvasHeight) 0), mapSource (lookupFullFog entry))
-        (knownMap, fogMap) = mixed
-    sprite canvas (column 4) (top + 12) cell $ \x y →
-      if sourceAlpha fogMap x y /= 0 && sourceAlpha blank x y /= 0
+    let (knownKey, fogKey) = knownAndFogKeys entry
+        knownMap = mapSource knownKey
+        fogCovers x y = maybe False (\key → sourceAlpha (mapSource key) x y /= 0) fogKey
+    sprite canvas (column 2) (top + 12) cell $ \x y →
+      if fogCovers x y && sourceAlpha blank x y /= 0
         then Just (sourceRgb blank x y)
         else
           if sourceAlpha knownMap x y /= 0 && sourceAlpha loam x y /= 0
             then Just (sourceRgb loam x y)
             else Nothing
   freezeImage canvas
-
--- | The coverage of each wall of a shape as the logical catalog states it:
--- none (-), partial (P) or full (F).
-wallCoverage ∷ ShapeId → String
-wallCoverage shape = unwords [letter side : ':' : [mark (sideCoverage shape side)] | side ← [North, East, South, West]]
-  where
-    letter North = 'N'
-    letter East = 'E'
-    letter South = 'S'
-    letter West = 'W'
-    mark NoCoverage = '-'
-    mark PartialCoverage = 'P'
-    mark FullCoverage = 'F'
 
 -- ---------------------------------------------------------------------------
 -- The joined sheet
@@ -324,83 +299,21 @@ turnedOffset facing offset = iterate quarter offset !! turnCount (facingTurns fa
 -- ---------------------------------------------------------------------------
 -- The index
 
-evidenceIndex ∷ Inputs → [(FilePath, ByteString)] → Json
-evidenceIndex inputs images =
+evidenceIndex ∷ [(FilePath, ByteString)] → Json
+evidenceIndex images =
   JObject
-    [ ("schema", JString "hetoimasia.facemap-evidence/1")
+    [ ("schema", JString "hetoimasia.facemap-evidence/2")
     , ("label", JString "CPU generated-image evidence, not engine screenshots, shader output or GPU qualification")
     , ("recipe", JString recipeVersion)
-    , ("referenceRevision", JString sourceRevision)
     , ("images", JArray [JObject [("path", JString name), ("sha256", JString (sha256Hex bytes))] | (name, bytes) ← images])
-    , ("defect", defectRecord inputs)
-    , ("changes", JArray (map change allLookups))
+    , ("lookups", JArray (map lookupRecord allLookups))
     ]
   where
-    change entry =
-      let legacy = legacySource inputs (lookupView entry)
-          corrected = mapSource (lookupOrdinary entry)
-          counted p = toInteger (length [() | y ← [0 .. canvasHeight - 1], x ← [0 .. canvasWidth - 1], p (sourceAlpha legacy x y /= 0) (sourceAlpha corrected x y /= 0)])
+    lookupRecord entry =
+      let corrected = mapSource (lookupOrdinary entry)
        in JObject
             [ ("facing", JString (facingName (lookupFacing entry)))
-            , ("world", JNumber (toInteger (shapeIdValue (lookupWorld entry))))
-            , ("view", JNumber (toInteger (shapeIdValue (lookupView entry))))
-            , ("legacyOpaque", JNumber (counted (\l _ → l)))
-            , ("correctedOpaque", JNumber (counted (\_ c → c)))
-            , ("removed", JNumber (counted (\l c → l && not c)))
-            , ("added", JNumber (counted (\l c → c && not l)))
+            , ("world", JNumber (toInteger (cornerMaskValue (lookupWorld entry))))
+            , ("view", JNumber (toInteger (cornerMaskValue (lookupView entry))))
+            , ("opaqueTexels", JNumber (toInteger (length [() | y ← [0 .. canvasHeight - 1], x ← [0 .. canvasWidth - 1], sourceAlpha corrected x y /= 0])))
             ]
-
--- | The reproduced reference defect (issue #655's N/E counterexample): E's
--- texel @(48, 2)@ is opaque face-weight green, the unit-cell surface it shows
--- turned three quarter turns lands in N's projection where N's own texels are
--- transparent, and N's first opaque rows are listed. Everything is computed from
--- the retained, hash-checked masks and exact rational arithmetic.
-defectRecord ∷ Inputs → Json
-defectRecord inputs =
-  JObject
-    [ ("eMask", maskEntry 2)
-    , ("nMask", maskEntry 1)
-    , ("eTexel", JArray [JNumber 48, JNumber 2])
-    , ("eTexelRgba", JArray (map (JNumber . toInteger) [er, eg, eb, ea]))
-    , ("surface", JString "E solid top z = 1 - x, texel footprint u in [48,49], v in [2,3]")
-    , ("regionVerticesXY", JArray [JString (pair (x, y)) | (x, y) ← region])
-    , ("rotationTurns", JNumber 3)
-    , ("nProjectionU", JString (range us))
-    , ("nProjectionV", JString (range vs))
-    , ("nEnclosingTexelColumns", JArray (map JNumber [floorR (minimum us) .. ceilR (maximum us) - 1]))
-    , ("nEnclosingTexelRows", JArray (map JNumber [floorR (minimum vs) .. ceilR (maximum vs) - 1]))
-    , ("nEnclosingTexelsAllTransparent", JString (if all (\(c, r) → sourceAlpha nMask (fromInteger c) (fromInteger r) == 0) enclosing then "yes" else "no"))
-    , ("nFirstOpaqueRowsColumns0To7", JArray [JNumber (firstOpaque c) | c ← [0 .. 7]])
-    ]
-  where
-    maskEntry shapeValue = case find (\(mask, _, _) → referenceShape mask == shapeValue) (inputReference inputs) of
-      Just (mask, bytes, _) → JObject [("file", JString (referenceFile mask)), ("blob", JString (referenceBlob mask)), ("sha256", JString (sha256Hex bytes))]
-      Nothing → JObject []
-    eMask = legacySource inputs (shapeFromSidesE)
-    nMask = legacySource inputs (shapeFromSides [North])
-    shapeFromSidesE = shapeFromSides [East]
-    (er, eg, eb) = sourceRgb eMask 48 2
-    ea = sourceAlpha eMask 48 2
-    -- Corners of the unit-cell region of the E ramp (z = 1 - x) that projects to
-    -- the texel: x - y in [0, 1/48] and 40 x + 24 y in [2, 3].
-    region = [solve d m | d ← [0, 1 / 48], m ← [2, 3]]
-    solve d m = let y = (m - 40 * d) / 64 in (y + d, y)
-    -- Three positive quarter turns, then N's projection.
-    turned = [rotateThrice (V3 x y (1 - x)) | (x, y) ← region]
-    rotateThrice p = rotatePoint (turns 3) p
-    projected = [(48 + 48 * (x - y), 16 + 24 * (x + y) - 16 * z) | V3 x y z ← turned]
-    us = map fst projected
-    vs = map snd projected
-    enclosing = [(c, r) | c ← [floorR (minimum us) .. ceilR (maximum us) - 1], r ← [floorR (minimum vs) .. ceilR (maximum vs) - 1]]
-    firstOpaque c = case [r | r ← [0 .. canvasHeight - 1], sourceAlpha nMask (fromInteger c) r /= 0] of
-      r : _ → toInteger r
-      [] → -1
-    floorR ∷ Rational → Integer
-    floorR = floor
-    ceilR ∷ Rational → Integer
-    ceilR = ceiling
-    pair (a, b) = ratio a <> "," <> ratio b
-    range values = ratio (minimum values) <> ".." <> ratio (maximum values)
-    ratio value = case denominator value of
-      1 → show (numerator value)
-      d → show (numerator value) <> "/" <> show d

@@ -3,7 +3,7 @@
 -- Every terrain texture is an atlas: a small number of parent images per content family, each
 -- holding logical 96 x 64 canvases at integer rectangles. The offline generator
 -- (@terrain-mapgen --atlas-output@) writes one colour atlas (loam, granite, blank) and one
--- numeric normal atlas (the 46 catalog maps) and this manifest. Runtime packs nothing: it loads
+-- numeric normal atlas (the 43 catalog maps) and this manifest. Runtime packs nothing: it loads
 -- the two parent images through the bounded decoder and reads this manifest for where each
 -- logical identity lives.
 --
@@ -119,7 +119,7 @@ normalProfile = "unit-normal-rgb-v1"
 colourRegionId ∷ String → String
 colourRegionId name = "colour." <> name
 
--- | The logical identity of a catalog map, e.g. @shape.15@ or @mixed.03.fog@.
+-- | The logical identity of a catalog map, e.g. @corner.15@ or @corner.03.fog@.
 normalRegionId ∷ String → String
 normalRegionId = id
 
@@ -127,7 +127,7 @@ normalRegionId = id
 colourRegionIds ∷ [String]
 colourRegionIds = map colourRegionId ["loam", "granite", "blanktexture"]
 
--- | The identities of the 46 catalog maps, in catalog (and packing) order.
+-- | The identities of the 43 catalog maps, in catalog (and packing) order.
 normalRegionIds ∷ [String]
 normalRegionIds = map (normalRegionId . mapIdentifier) catalogKeys
 

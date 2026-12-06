@@ -73,8 +73,7 @@ module Hetoimasia.Terrain.Render2D.Evidence
   , loadingAt
   , pendingCells
   , expectedImage
-  , handSides
-  , handTurnSide
+  , handCorners
   , handViewShape
   , turnsOf
   , pixelWorldPoint
@@ -110,7 +109,7 @@ import Hetoimasia.Terrain.Source
 -- ---------------------------------------------------------------------------
 -- Scenes
 
--- | A run of levels @[cellZ0, cellZ1)@ of one shape and material at a column.
+-- | A run of levels @[cellZ0, cellZ1)@ of one corner mask (@1..15@) and material at a column.
 data Cell = Cell
   { cellX ∷ !Integer
   , cellY ∷ !Integer
@@ -193,7 +192,7 @@ sceneSource sc =
       SourceSpec
         { specMaterials = sceneMaterials sc
         , specLayers = []
-        , specPatches = [PatchSpec (cellX c) (cellY c) (cellZ0 c) (cellZ1 c) (SpecSolid (cellMaterial c) (cellShape c)) | c ← sceneCells sc]
+        , specPatches = [PatchSpec (cellX c) (cellY c) (cellZ0 c) (cellZ1 c) (SpecCorner (cellMaterial c) (cellShape c)) | c ← sceneCells sc]
         }
 
 sceneFacts ∷ Scene → TerrainFacts
@@ -297,7 +296,7 @@ scenePlan assets = planCells . sceneInputs assets
 type Rgba = (Word8, Word8, Word8, Word8)
 
 -- | The independently decoded source images a caller supplies: a colour canvas by its authored
--- material name (@blanktexture@ for fog) and a map by its identifier (@shape.07@, @mixed.07.known@),
+-- material name (@blanktexture@ for fog) and a map by its identifier (@corner.07@, @corner.07.known@),
 -- each as the texel at a column and a row of its 96 x 64 canvas.
 data ArtSource = ArtSource
   { artColour ∷ String → Int → Int → Rgba
@@ -307,20 +306,15 @@ data ArtSource = ArtSource
 -- ---------------------------------------------------------------------------
 -- The independent model
 
--- | The lowered sides of a stored shape identity, by hand: bit 1 north, 2 east, 4 south, 8 west.
-handSides ∷ Int → [Char]
-handSides shape = [name | (bit, name) ← [(1, 'N'), (2, 'E'), (4, 'S'), (8, 'W')], shape `div` bit `mod` 2 == 1]
+-- | The raised corners of a corner mask, by hand: bit 1 is the north-west corner (position 0), 2 the
+-- north-east (1), 4 the south-east (2) and 8 the south-west (3).
+handCorners ∷ Int → [Int]
+handCorners mask = [position | position ← [0 .. 3], mask `div` (2 ^ position) `mod` 2 == 1]
 
--- | A side after a number of positive quarter turns: north to east to south to west to north.
-handTurnSide ∷ Int → Char → Char
-handTurnSide count side = order !! ((index + count) `mod` 4)
-  where
-    order = "NESW"
-    index = length (takeWhile (/= side) order)
-
--- | The shape identity a view shows: the lowered sides turned, by hand.
+-- | The mask a view shows: each raised corner moved the given positive quarter turns, north-west to
+-- north-east to south-east to south-west, by hand.
 handViewShape ∷ Int → Int → Int
-handViewShape count shape = sum [bit | side ← map (handTurnSide count) (handSides shape), (bit, name) ← [(1, 'N'), (2, 'E'), (4, 'S'), (8, 'W')], name == side]
+handViewShape count mask = sum [2 ^ ((position + count) `mod` 4) | position ← handCorners mask]
 
 -- | The positive quarter turns a facing applies: south 0, west 3, north 2, east 1.
 turnsOf ∷ ViewFacing → Int
@@ -417,13 +411,13 @@ handQuads sc camera = concatMap quadsOf cells
           (Undisc, _) → [fog p FullFog 0]
           (KnownAll, Just (shape, material)) → [known p Ordinary material (ordinaryMap shape) 1]
           (KnownSolid, Just (shape, material))
-            | shape == 0 → [known p Ordinary material (ordinaryMap shape) 1]
+            | shape == 15 → [known p Ordinary material (ordinaryMap shape) 1]
             | otherwise →
-                [ fog p MixedFog 0 `withMap` ("mixed." <> two (handViewShape count shape) <> ".fog")
-                , known p MixedKnown material ("mixed." <> two (handViewShape count shape) <> ".known") 1
+                [ fog p MixedFog 0 `withMap` ("corner." <> two (handViewShape count shape) <> ".fog")
+                , known p MixedKnown material ("corner." <> two (handViewShape count shape) <> ".known") 1
                 ]
           _ → []
-    ordinaryMap shape = "shape." <> two (handViewShape count shape)
+    ordinaryMap shape = "corner." <> two (handViewShape count shape)
     withMap q m = q {hqMap = m}
     known p role material mapId part =
       let (cx, cy, vx, vy) = corner p
@@ -432,7 +426,7 @@ handQuads sc camera = concatMap quadsOf cells
     fog p role part =
       let (cx, cy, vx, vy) = corner p
           (_, _, z) = p
-       in HandQuad p role "blanktexture" "shape.00" (cx, cy) (vx + vy, z, vx, vy, part) (clip - z)
+       in HandQuad p role "blanktexture" "corner.15" (cx, cy) (vx + vy, z, vx, vy, part) (clip - z)
 
 -- | What a pixel centre shows.
 data Expected
