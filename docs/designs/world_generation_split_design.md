@@ -5,9 +5,10 @@ needed, held in memory within a budget, dropped when the budget is full and
 rebuilt on demand (request `user-het-worldgen-20261206`). The owner has not
 decided what world generation should be. The first decision is the split: what
 belongs in hetoimasia, a generic engine, and what belongs in Widdershins, the
-game. This document says what exists, what the goal still needs, four ways to
-split, a recommendation and the questions only the owner can answer. It decides
-nothing, approves no cap, budget or issue, and does not design the generator.
+game. This document says what exists, what the goal still needs, the four ways
+to split that were compared, and the split the owner chose on 2026-12-06 (D-1
+to D-7). It approves no cap, budget or issue, and does not design the
+generator.
 
 Design state: `exploring`
 
@@ -18,23 +19,31 @@ concrete precondition
 ## Processing status
 
 - [ ] EPIC. Open a terrain arena over a game-supplied generator
-
-The epic's title and every slice wait for Q-1 to Q-3; the title above assumes
-the recommended option B.
+- [ ] WGS-1. Answer "has anything here been edited?" from the edit file
+- [ ] WGS-2. Add the generated source kind to the pure terrain kernel
+- [ ] WGS-3. Give a generated source its connectivity and discovery
+- [ ] WGS-4. Open, read and load an arena over a generator
+- [ ] WGS-5. Edit generated ground
+- [ ] WGS-6. Copy and draw generated ground
+- [ ] WGS-7. Read and edit a host-opened generated arena from Lua
 
 ## Epic contract
-
-Provisional: it assumes option B and is rewritten if Q-1 chooses otherwise.
 
 - **Goal:** a game opens a world whose untouched ground comes from a generator
   the game supplies. The engine produces chunks from it on demand, keeps them
   inside its memory budget, drops and rebuilds them, and stores only what
   changed.
-- **Done when:** a world too large to write out opens without generating it;
-  travelling across it keeps resident terrain at the budget; a chunk dropped
-  and rebuilt reads the same, edits included; discovery, edits, snapshots and
-  rendering behave over generated ground as they do over a recipe today.
-- **Users and operators:** Widdershins, through the native terrain service.
+- **Done when:** an arena opens over a generator without generating its world;
+  ground is generated only where a view, a read or an edit needs it, and never
+  on the thread that commits edits; resident terrain stays inside its bank
+  while a view crosses more ground than the bank holds; a chunk dropped and
+  rebuilt reads the same, edits included, and no untouched ground reaches the
+  disk; cell, column and surface reads, edits, discovery, snapshots and the
+  render input answer over generated ground as they do over a recipe that
+  describes the same ground; a bad generator answer fails its load with a typed
+  error; the arena reports the generator's tag.
+- **Users and operators:** Widdershins, through the native terrain service and
+  through Lua on an arena its host opened.
 - **Arc label:** None proposed.
 
 ## Given with the request
@@ -44,9 +53,9 @@ Owner direction relayed by the hetoimasia manager; none of it is reopened here.
 - Big worlds. Chunks are produced when needed, held within a budget, offloaded
   when it is full and reloaded on demand. Writing the whole world out at
   generation does not work.
-- The owner's starting idea (2026-12-06) is a candidate, not a decision:
-  Widdershins assembles a pure function describing the base terrain, and
-  hetoimasia accepts it and defines the tile data from it.
+- The owner's starting idea (2026-12-06), given as a candidate and since
+  chosen (D-1): Widdershins assembles a pure function describing the base
+  terrain, and hetoimasia accepts it and defines the tile data from it.
 - Generic engine: no game content or rules in hetoimasia; game code depends on
   engine interfaces, never the reverse.
 - One uniform rule beats per-path budgets. Time figures are reported, never
@@ -110,6 +119,11 @@ The loop is built. What is missing is around it:
    `R:1034-1035`, `R:2755-2757`). The engine has no save across runs at all.
    That is a separate arc. This design has to say only what a save must
    remember about the generator.
+5. **Reads that do not call the generator each time.** A cell read, an edit's
+   preparation and a snapshot's consumer each look the recipe up directly
+   (`Rs/Owner.hs:987-1008`, `Rs/Owner.hs:874`;
+   `packages/terrain-render-2d/src/Hetoimasia/Terrain/Render2D/Cells.hs`).
+   A list lookup can be repeated freely. A generator call cannot.
 
 ### Discovery and connectivity today
 
@@ -197,7 +211,8 @@ who makes untouched ground and what the engine is told about it.
   answer and reports a bad one as a failed load, never as air; untouched
   ground is never written to disk; every read, snapshot and drawn chunk sees
   generator plus edits identically whether or not a chunk was dropped in
-  between; a stored edit file is never opened over a different tag.
+  between; the arena carries the tag, so that a save, once saves exist, is
+  never opened over a different one.
 - **What it implies:** it works, and it is the smallest change that reaches
   the goal, because the loop above already treats untouched ground as
   "recompute from the source". One column's read already touches only that
@@ -258,9 +273,9 @@ search can stop the moment it reaches a column nothing has edited. That rule
 is Widdershins' to choose in 083; this split only determines whether the
 engine can supply the answer it needs.
 
-## Recommendation
+## The chosen split
 
-**Option B, the owner's idea, with an explicit contract.** The engine already
+**Option B, the owner's idea, with an explicit contract** (D-1). The engine already
 owns the hard half (budget, drop, rebuild, edits on disk) and already treats
 untouched ground as something to recompute. B replaces only what is
 recomputed. The generator, its seed, its content and its memory stay in
@@ -277,9 +292,33 @@ function per chunk), and the warning that the foundation, not the chunks, was
 the memory problem. The engine's budget covers chunks. Widdershins' foundation
 is outside it and needs its own bound.
 
+## Scope
+
+### In scope
+
+- A generated kind of terrain source beside the recipe, in the pure kernel and
+  the terrain service.
+- Connectivity and discovery over it under D-2.
+- Generation as bounded work off the owner thread, and every read, edit,
+  snapshot and render input over generated ground.
+- The generator's tag carried and reported by the arena.
+- The "has anything here been edited?" answer (D-7).
+
+### Out of scope
+
+- The generator itself, its seed, content, foundation pass and memory:
+  Widdershins' (D-1). Adopting the engine change is Widdershins' own tracker.
+- Saves across runs, and comparing a tag at load: a separate arc (D-3).
+- A disk cache of generated chunks (D-4), engine generation helpers (D-5),
+  generators written in Lua (D-6).
+- Sealed caves, overhangs and cave mouths in untouched generated ground (D-2).
+- The support and falling rules of Widdershins 083.
+- Any new or raised cap, bank or budget figure (Q-8, Q-9).
+
 ## Proposals
 
-Not decisions. Each stands only if Q-1 chooses B.
+Not decisions. They are the engineering shape of D-1 and wait for the owner's
+signoff with readiness.
 
 - **P-1. One source interface, two kinds.** A source answers "what is this
   column's stack"; the recipe and a generator are the two kinds. Every read
@@ -287,19 +326,72 @@ Not decisions. Each stands only if Q-1 chooses B.
 - **P-2. The generator states its bounds.** The lowest and highest levels
   where anything varies, and its materials, up front. Reads that walk a column
   or look for a surface stay bounded without calling the function to find out.
-- **P-3. Generation runs as bounded load work off the owner thread**, charged
-  to the existing banks like a storage read. No separate budget for it.
+- **P-3. One path to generated ground.** The function is called only by
+  bounded generation work off the owner thread, for a block of columns at a
+  time. Loads, reads, edits and snapshots all take generated stacks from that
+  one place, and one that finds its block missing waits as it waits today for
+  a page that has not arrived. No consumer calls the function itself.
 - **P-4. The engine checks every answer** (known materials, valid shapes,
-  ordered stacks, inside the stated bounds, the Q-2 promise) and fails that
+  ordered stacks, inside the stated bounds, the D-2 form) and fails that
   load with a typed error. It never substitutes air or the recipe.
-- **P-5. The tag is recorded with the arena** and compared at every later open
-  of stored edits. The engine never interprets it.
-- **P-6. Native only.** A generator is a Haskell value the game's host passes
-  at open. Lua keeps recipe tables (Q-6).
+- **P-5. The engine never interprets the tag.** It is opaque bytes from the
+  game, kept with the arena and handed back on request.
+- **P-6. The open-sky form, as the engine checks it.** In each column, from
+  the bottom: full blocks, then at most one shaped cell, then air to the top.
+  Every shaped cell's empty part reaches its own top face (`T:353-355`), so
+  all the air of such a world is one space open to the sky, and the engine
+  needs no up-front pass to know it.
 
 ## Decisions
 
-None yet.
+Signed off by the owner on 2026-12-06, in the designer's session, as the
+recommendations of Q-1 to Q-7.
+
+### D-1. The game supplies a pure terrain function; the engine calls it
+
+Option B. Widdershins owns the generator, its seed, content, any foundation
+pass and its memory. The engine calls the function for the ground something
+needs and keeps the budget, drop and rebuild, and the edit file. The game
+promises that one tag always gives the same answer for the same column and
+that the function finishes. The recipe stays as the simple kind of source.
+A, C and D lost for the reasons under "Options".
+
+### D-2. Untouched generated ground hides no sealed space
+
+Generated ground is solid from the bottom up to its surface and open to the
+sky above; all its air is known from the start. Hidden rooms and vaults are
+placed as authored features over it. Digging reveals and sealing hides exactly
+as today. Declared natural caves (Q-2 b) stay possible later and are not in
+this arc; working sealed space out from loaded chunks (Q-2 c) is rejected.
+
+### D-3. A save remembers the tag and the edits
+
+Untouched ground costs nothing in a save. A changed generator gets a new tag,
+and an old save opens only with its old generator, which the game keeps for as
+long as it wants old saves to load. Saves are a separate arc. This arc makes
+the arena carry and report the tag and compares nothing, because no stored
+edit file outlives its run yet.
+
+### D-4. A dropped chunk is rebuilt, not kept on disk
+
+A disk cache of generated chunks is added only if a measurement of the real
+generator shows rebuilds are too slow.
+
+### D-5. The engine ships no generation helpers in this arc
+
+Widdershins writes what it needs. Generic pieces are lifted into the engine
+when a second consumer wants them.
+
+### D-6. Only the game's Haskell code supplies a generator
+
+Lua and mods keep recipe tables. Lua may still read and edit a generated arena
+its host opened.
+
+### D-7. The engine answers "has anything here been edited?"
+
+Cheaply and whatever is loaded. Whether untouched generated ground counts as
+grounded is Widdershins' rule in 083; the owner's answer there is yes, and
+under D-2 it is sound by construction.
 
 ## Open questions
 
@@ -310,7 +402,7 @@ None yet.
 - **C.** The engine, from parameters the game supplies.
 - **D.** The game, and it also stores and streams chunks itself.
 
-Recommendation: **B.** Every other question below assumes it.
+Resolved by D-1: **B.**
 
 ### Q-2. Can untouched generated ground hide sealed caves?
 
@@ -331,10 +423,10 @@ cannot do that with a function.
 - **(c) Work it out from loaded chunks.** Rejected: what the player knows
   would depend on which chunks happened to be loaded.
 
-Recommendation: **(a) now**, with (b) left possible later. It is the difference
-between a world with surface terrain plus placed underground sites, and a
-world with natural cave networks to break into. Overhangs and open cave mouths
-are a generator question for later; (a) as worded excludes them.
+Resolved by D-2: **(a) now**, with (b) left possible later. It is the
+difference between a world with surface terrain plus placed underground sites,
+and a world with natural cave networks to break into. Overhangs and open cave
+mouths are a generator question for later; (a) as worded excludes them.
 
 ### Q-3. What should a saved game remember about the generator?
 
@@ -349,8 +441,7 @@ The engine has no saves across runs yet. Whenever they arrive:
   after an update is made by the new generator, so seams appear at the edge of
   what was explored.
 
-Recommendation: **(a)**, and saves themselves stay a separate arc. This arc
-only records the tag so that arc is not blocked.
+Resolved by D-3: **(a)**, and saves themselves stay a separate arc.
 
 ### Q-4. Rebuild a dropped chunk every time, or keep generated chunks on disk?
 
@@ -359,9 +450,8 @@ only records the tag so that arc is not blocked.
 - **(b) Keep a disk cache of generated chunks.** Faster returns, more disk, and
   a second copy that can disagree with the generator.
 
-Recommendation: **(a)**. Add (b) only if a measurement of the real generator
-shows rebuilds are too slow. Synarchy designed (b), then withdrew it for want
-of that measurement.
+Resolved by D-4: **(a)**. Synarchy designed (b), then withdrew it for want of
+a measurement.
 
 ### Q-5. Should the engine offer generation helpers?
 
@@ -369,9 +459,8 @@ Seeded noise and random streams are generic, and the vision already asks for
 owned seeded streams. The engine could ship them as an optional library that a
 game's function uses.
 
-Recommendation: **not in this arc.** Widdershins writes what it needs. If a
-second consumer wants the same pieces, lift them then. This is not option C:
-the function stays the game's.
+Resolved by D-5: **not in this arc.** This is not option C: the function stays
+the game's.
 
 ### Q-6. Who may write a generator?
 
@@ -379,7 +468,7 @@ the function stays the game's.
 - **(b) Lua too.** A Lua function cannot be called from the terrain threads
   and cannot be trusted to repeat itself, so this needs its own design.
 
-Recommendation: **(a)**.
+Resolved by D-6: **(a)**.
 
 ### Q-7. Does untouched generated ground count as grounded?
 
@@ -388,11 +477,39 @@ engine for one new answer: "has anything in this area been edited?", cheap and
 independent of what is loaded. Under Q-2 (a) the rule is sound by
 construction.
 
-Recommendation: **yes**, and the engine answer is a slice of this arc.
+Resolved by D-7: **yes**, and the engine answer is WGS-1.
+
+### Q-8. Which bank pays for generated blocks, and does any figure rise?
+
+Deliberately open; it affects WGS-4. Generated blocks waiting to be used need
+memory that is charged somewhere. No new or raised figure is approved.
+
+- **(a)** Charge the existing banks (staging while a block is generated,
+  resident once it is a chunk) at today's figures.
+- **(b)** A new bank or a raised figure for generation.
+
+Recommendation: **(a)**. Stop and ask: WGS-4 is drafted on (a); if its
+drafting or its solver finds the existing figures cannot hold the largest
+block a request may need, it stops and brings the figure to the owner.
+
+### Q-9. Does a regional copy carry the generated ground it covers?
+
+Deliberately open; it affects WGS-6. A regional snapshot today holds the edits
+of its chunks and shares the recipe, and its reader looks cells up in the
+recipe. Over a generator that reader would call the game's function on its own
+thread.
+
+- **(a)** The copy carries the generated stacks of its chunks, so no reader
+  calls the function (P-3). The most a copied chunk may hold rises above
+  today's 66,832 bytes (`R:449`).
+- **(b)** Readers call the function themselves.
+
+Recommendation: **(a)**. Stop and ask: the raised per-chunk figure, and what
+it does to the 16 MiB snapshot bank, come to the owner before WGS-6 is filed.
 
 ## Verification strategy
 
-Arc-level signals, assuming B; issue acceptance is written during processing.
+Arc-level signals; issue acceptance is written during processing.
 
 - Equivalence: a recipe and a generator that describe the same ground give the
   same cell, column, surface, snapshot and knowledge answers.
@@ -401,19 +518,154 @@ Arc-level signals, assuming B; issue acceptance is written during processing.
   regenerated and never stored.
 - A bad generator answer fails its load with a typed error and leaves the
   arena readable.
-- A mismatched tag is refused at open.
+- The arena reports the tag it was opened with.
+- A recipe arena behaves and costs as it does today at every slice.
 - Pure parts in `hetoimasia-terrain`'s suite, service parts in
   `terrain-runtime`'s; test generators are small labelled fixtures, never game
-  content. Generation time is reported, never asserted.
+  content. Tests assert outcomes; generation time is reported, never asserted.
+- Each slice updates the contract it changes (`T`, `R`, the Lua and render
+  READMEs) and lands it with `docs-push`. No save format, migration or
+  persisted compatibility is involved: the edit file is session-only.
 
 ## Delivery plan
 
-Not sliced. Slices wait for Q-1 to Q-3. Expected shape under B, as orientation
-only: the source interface and bounds in the pure kernel; discovery over a
-generated source under the Q-2 answer; generation as load work off the owner
-thread; the tag recorded and compared; the "edited here?" answer. Writing the
-generator and adopting it are Widdershins' own tracker.
+Order: WGS-1 can land at any time. WGS-2 to WGS-5 are the critical path, in
+order. WGS-6 and WGS-7 follow WGS-5 and are independent of each other. Until
+WGS-5, an edit of a generated arena is refused with a typed error, so every
+intermediate state is coherent.
 
-Risk to carry into slicing: discovery compresses its answers by leaning on the
-recipe's regularity (`T:1231-1240`). Over generated ground every column
-differs, so its cost per chunk needs measuring before a figure is promised.
+### WGS-1. Answer "has anything here been edited?" from the edit file
+
+- **Outcome:** a game asks whether any cell of a set of chunks or columns has a
+  stored change and gets an answer that does not depend on what is loaded.
+- **Scope:** one read of the terrain service over the committed edit file, for
+  a recipe arena today and any source later; bounded like a regional copy's
+  request.
+- **Phase:** 1
+- **Depends on:** `none`
+- **Ordering:** `can land first`
+- **Relevant decisions:** D-7
+- **Acceptance signals:** untouched chunks answer no, resident or evicted; a
+  chunk answers yes after a removal, a narrowing and a replacement, and no
+  again once every changed cell is restored to its source cell; the answer
+  loads no chunk and discovers nothing.
+- **Out of scope:** any support, grounding or falling rule; the generator.
+- **Open questions:** `None`
+
+### WGS-2. Add the generated source kind to the pure terrain kernel
+
+- **Outcome:** the pure kernel has a second kind of source: a tag, a material
+  list, stated bounds and a function from a block of columns to their stacks.
+- **Scope:** the source interface (P-1), the stated bounds (P-2), the check of
+  an answer including the open-sky form (P-4, P-6), and cell, column, surface
+  and materialize answers from a checked block plus changes.
+- **Phase:** 2
+- **Depends on:** `none`
+- **Ordering:** `critical path`
+- **Relevant decisions:** D-1, D-2, D-6
+- **Acceptance signals:** a generator and a recipe describing the same ground
+  give equal cell, column-run and highest-occupied answers, with and without
+  changes; each kind of bad answer (unknown material, invalid mask, unordered
+  or out-of-bounds stack, solid above a shaped cell or above air) is a typed
+  refusal naming the column; a surface read stays inside the stated bounds
+  without a call outside them; recipe behaviour is unchanged.
+- **Out of scope:** connectivity, discovery, the service, any thread.
+- **Open questions:** `None`
+
+### WGS-3. Give a generated source its connectivity and discovery
+
+- **Outcome:** the discovery model works over a generated source with no
+  up-front pass: all untouched air is one known exterior space.
+- **Scope:** the connectivity of a generated source under D-2; initial
+  knowledge; removal, narrowing, replacement, closures and the regional
+  knowledge plan over it.
+- **Phase:** 2
+- **Depends on:** WGS-2
+- **Ordering:** `critical path`
+- **Relevant decisions:** D-2
+- **Acceptance signals:** over a generator and a recipe describing the same
+  open-sky ground, `queryCell`, `presentation` and regional knowledge agree
+  before and after the same edits, a sealing replacement and its closure
+  included; preparing a generated source's connectivity calls the function
+  for no column; the report states the measured cost of a regional knowledge
+  plan over ground whose every column differs.
+- **Out of scope:** declared caves; any change to recipe connectivity.
+- **Open questions:** `None`. The cost above is the arc's known risk:
+  discovery compresses its answers by leaning on the recipe's regularity
+  (`T:1231-1240`). If the measurement shows a regional plan no longer fits its
+  existing figures, the slice stops and brings the figure to the owner.
+
+### WGS-4. Open, read and load an arena over a generator
+
+- **Outcome:** a native host opens an arena over a generator; views load its
+  chunks and reads answer over it, with generation off the owner thread.
+- **Scope:** the open and its tag in `arenaStatus`; generation as bounded work
+  on workers and the one path to generated ground (P-3); chunk loads, eviction
+  and reload; cell, column and surface reads; the typed failure of a bad
+  answer (P-4); the typed refusal of an edit until WGS-5.
+- **Phase:** 3
+- **Depends on:** WGS-2, WGS-3
+- **Ordering:** `critical path`
+- **Relevant decisions:** D-1, D-3, D-4
+- **Acceptance signals:** the open settles with no call of the function; a
+  counting generator shows calls only for ground a view or read needed and
+  none on the owner thread; a view crossing more ground than the resident
+  bank holds keeps the bank within its figure; an evicted chunk reloads equal;
+  a bad answer fails that load or read with a typed error and the arena stays
+  readable; a blocked generator call delays only work that needs its block;
+  close and cancellation with generation in flight release every credit;
+  `arenaStatus` reports the tag.
+- **Out of scope:** edits, snapshots, the render input, Lua, saves.
+- **Open questions:** Q-8, deliberately open, with its stop-and-ask rule.
+
+### WGS-5. Edit generated ground
+
+- **Outcome:** removal, narrowing and replacement commit over generated ground
+  as they do over a recipe.
+- **Scope:** edit preparation and the detour test from generated stacks through
+  the one path; receipts; discovery after an edit; reload of edited chunks.
+- **Phase:** 3
+- **Depends on:** WGS-4
+- **Ordering:** `critical path`
+- **Relevant decisions:** D-1, D-2
+- **Acceptance signals:** over a generator and a recipe describing the same
+  ground, the same edits give equal answers, receipts, revisions and knowledge;
+  an edited chunk evicted and reloaded reads equal; a cell restored to its
+  generated value leaves no stored run; no untouched ground is written to the
+  edit file.
+- **Out of scope:** the group replacement of the falling-groups design, which
+  inherits this path when it lands.
+- **Open questions:** `None`
+
+### WGS-6. Copy and draw generated ground
+
+- **Outcome:** a regional snapshot and the 2D terrain render input read
+  generated ground without calling the game's function.
+- **Scope:** `RegionSnapshot` over a generated arena; `regionCell` and the
+  `terrain-render-2d` cell and fact readers over it.
+- **Phase:** 4
+- **Depends on:** WGS-5
+- **Ordering:** `independent`
+- **Relevant decisions:** D-1
+- **Acceptance signals:** a regional copy of generated ground, edited and not,
+  answers every cell as `cellAt` does at its revision; a counting generator
+  shows no call from a reader of the copy or of the render input; the render
+  input equals that of a recipe describing the same ground.
+- **Out of scope:** GPU work; Widdershins' own streaming.
+- **Open questions:** Q-9, deliberately open, with its stop-and-ask rule.
+
+### WGS-7. Read and edit a host-opened generated arena from Lua
+
+- **Outcome:** a Lua instance attached to an arena its host opened over a
+  generator reads and edits it through `api.terrain` unchanged.
+- **Scope:** the Lua terrain adapter over a generated arena; `api.terrain.open`
+  still takes only a recipe table.
+- **Phase:** 4
+- **Depends on:** WGS-5
+- **Ordering:** `not on the critical path`
+- **Relevant decisions:** D-6
+- **Acceptance signals:** the adapter's read, edit and region examples pass
+  over a host-published generated arena; a Lua open with anything but a recipe
+  table is refused as today.
+- **Out of scope:** generators written in Lua.
+- **Open questions:** `None`
