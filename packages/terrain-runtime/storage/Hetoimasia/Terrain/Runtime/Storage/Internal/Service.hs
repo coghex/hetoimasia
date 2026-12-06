@@ -58,8 +58,6 @@ module Hetoimasia.Terrain.Runtime.Storage.Internal.Service
   , StartFailure (..)
   , withStorageService
   , serviceSeam
-  , ServiceHeld
-  , serviceHeld
 
     -- * Handles
   , Backing (..)
@@ -715,12 +713,6 @@ data StorageService = StorageService
 
 serviceSeam ∷ StorageService → Seam
 serviceSeam = svSeam
-
--- | The service's state as it is now, opaque: for a suite to walk on the heap what the service holds.
-newtype ServiceHeld = ServiceHeld St
-
-serviceHeld ∷ StorageService → IO ServiceHeld
-serviceHeld svc = ServiceHeld <$> readTVarIO (svState svc)
 
 -- | What the service borrows: the shared edit-bank admission (a variable the
 -- terrain owner also reserves its transactions' credits from), the worker group

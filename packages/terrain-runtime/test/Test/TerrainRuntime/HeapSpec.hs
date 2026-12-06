@@ -12,7 +12,7 @@ import System.Mem (performMajorGC)
 import Test.Hspec
 import Test.Support.Bounded (bounded)
 import Test.Support.Owned (withOwnedThreadOpening)
-import Test.TerrainRuntime.Heap (Retained (..), retainedBy)
+import Test.TerrainRuntime.Heap (Retained (..), retainedBy, retainedEach, walkOf)
 
 -- Lazy fields, so that no node or leaf is unpacked into what holds it.
 data HeapPair = HeapPair HeapNode HeapNode
@@ -67,7 +67,10 @@ wrapping (HeapWide a b c d) = HeapWide d c b a
 {-# NOINLINE wrapping #-}
 
 counted ∷ a → IO Retained
-counted = retainedBy [] ["HeapPair", "HeapNode", "HeapLeaf"]
+counted = retainedBy [] names
+
+names ∷ [String]
+names = ["HeapPair", "HeapNode", "HeapLeaf"]
 
 spec ∷ Spec
 spec = describe "the heap walk" $ do
@@ -84,6 +87,16 @@ spec = describe "the heap walk" $ do
       evaluate (HeapPair standing standing) >>= counted
     forM_ [("walked as forced" ∷ String, fresh), ("walked after a collection", collected), ("through a top-level value", static)] $ \(history, found) →
       (history, found) `shouldBe` (history, expected)
+
+  it "walks each root of one sample on its own, a closure two roots share counted in both" $ do
+    let node = nodeOf 11
+    pair ← evaluate (HeapPair node node)
+    _ ← evaluate node
+    found ← retainedEach [walkOf [] names pair, walkOf [] names node]
+    found
+      `shouldBe` [ Retained 3 0 (8 * (3 + 2 + 2)) (Map.fromList [("HeapPair", 1), ("HeapNode", 1), ("HeapLeaf", 1)])
+                 , Retained 2 0 (8 * (2 + 2)) (Map.fromList [("HeapNode", 1), ("HeapLeaf", 1)])
+                 ]
 
   it "counts an unevaluated node as a thunk and leaves it unevaluated" $ do
     pair ← unforced 5

@@ -40,7 +40,7 @@ import Hetoimasia.Terrain.Runtime.Backed.Regional (BProgress (..), Build, buildC
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan (Planned (..), TxClass (..))
 import Hetoimasia.Terrain.Source (defaultSourceLimits, mkSource)
 import qualified Data.ByteString.Short as SBS
-import Test.TerrainRuntime.Heap (Retained (..), retainedBy)
+import Test.TerrainRuntime.Heap (Retained (..), retainedBy, retainedEach, walkOf)
 import Hetoimasia.Terrain.Runtime.Backed.Txn (Io (..))
 import qualified Hetoimasia.Terrain.Runtime.Storage.Internal.Service as Storage
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Types (WorkClass (..))
@@ -966,8 +966,7 @@ retentionSpec = describe "what a regional build retains" $ do
       (b', done) ← driveBuild io pinned b $ \_ now → do
         before ← length <$> readIORef seen
         when (buildRegionsDone now > before) $ do
-          copies ← retainedBy ["Env"] [] (buildCopies now)
-          whole ← retainedBy ["Env"] [] now
+          [copies, whole] ← retainedEach [walkOf ["Env"] [] (buildCopies now), walkOf ["Env"] [] now]
           modifyIORef' seen ((buildRegionsDone now, retThunks copies, retThunks whole, retBytes whole, sum [accounted c | (_, c) ← buildCopies now]) :)
       _ ← pure (endBuild pinned b')
       copied ← either fail pure done
@@ -1000,11 +999,14 @@ retentionSpec = describe "what a regional build retains" $ do
       fmap (length . D.regionKnowledgeClasses) (regionKnowledge worstSnapshot worn) `shouldSatisfy` \case
         PartReady classes → classes > 4
         _ → False
-      rows ← forM [("one region" ∷ String, one), ("sixteen regions", many), ("a worn region", worst)] $ \(label, borrow) → do
-        -- the evaluated value as delivered, walked whole but for the incarnation's shared source
-        snapshot ← evaluate (regionBorrowSnapshot borrow)
-        retained ← retainedBy ["Source", "Palette"] [] snapshot
-        pure (label, retThunks retained, fromIntegral (retBytes retained), regionSnapshotFootprint snapshot, regionSnapshotReservation (length (regionSnapshotRegions snapshot)))
+      delivered ← forM [("one region" ∷ String, one), ("sixteen regions", many), ("a worn region", worst)] $ \(label, borrow) →
+        (label,) <$> evaluate (regionBorrowSnapshot borrow)
+      -- each evaluated value as delivered, walked whole but for the incarnation's shared source
+      walked ← retainedEach [walkOf ["Source", "Palette"] [] snapshot | (_, snapshot) ← delivered]
+      let rows =
+            [ (label, retThunks retained, fromIntegral (retBytes retained), regionSnapshotFootprint snapshot, regionSnapshotReservation (length (regionSnapshotRegions snapshot)))
+            | ((label, snapshot), retained) ← zip delivered walked
+            ]
       -- (label, thunks, bytes retained, footprint, reservation)
       rows `shouldSatisfy` all (\(_, thunks, measured, charged, reserved) → thunks == 0 && measured <= charged && charged <= reserved)
       mapM_ (releaseRegionBorrow svc) [one, many, worst]
