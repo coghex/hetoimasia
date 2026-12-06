@@ -464,7 +464,7 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
     -- The walk counts each buffer whole, as the list keeps it
     mWritten ← lazily "Memory.mWritten" $ sequence
       [ do
-          v ← walkedOver 3000 (ints 3000) id (\is → pure [(PageNo (fromIntegral i), mk i) | i ← is]) (\ps → evaluate (sum [BS.length b | (_, b) ← ps]))
+          v ← walkedOver 3000 (ints 3000) id (\is → pure [(PageNo (fromIntegral i), mk i) | i ← is]) (\ps → evaluate (sum [fromIntegral q + BS.length b | (PageNo q, b) ← ps]))
           pure (Variant nm v Nothing)
       | (nm, mk) ←
           [ ("tree page, leaf (runs, densest)", let page = densePage TreeRuns False runsSupply in page . fromIntegral)
@@ -505,7 +505,7 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
                pure (Variant "floor query that found an exact cell naming a source node (both maps, each with its list)" v Nothing)
            ]
         <> [ do
-               v ← walkedOver 3000 (ints 3000) id (\is → pure (let m = Map.fromList [((columnAt (big i) (big (i + 1)), fromInteger (big (i + 2)) ∷ Int64), Nothing ∷ Maybe (Int64, Int64, RunValue)) | i ← is] in (m, Map.toAscList m))) (\(m, l) → evaluate (Map.size m + length l))
+               v ← walkedOver 3000 (ints 3000) id (\is → pure (let m = Map.fromList [((columnAt (big i) (big (i + 1)), fromInteger (big (i + 2)) ∷ Int64), Nothing ∷ Maybe (Int64, Int64, RunValue)) | i ← is] in (m, Map.toAscList m))) (\(m, l) → evaluate (Map.size m + length l + floorLevels l))
                pure (Variant "floor query with no run below the level (the absent answer, measured apart)" v Nothing)
            ]
     -- DISCOVERY HEADER: the always-resident control record (an authority and three counters), every field at its largest
@@ -631,6 +631,8 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
           floors = Map.fromList [((col, hi - 1), Just run) | (col, run@(_, hi, _)) ← runs]
           cache = Map.fromList [(KeyRun col lo, Just (floorRecord run)) | (col, run@(lo, _, _)) ← runs]
        in (floors, cache, Map.toAscList floors, Map.toAscList cache)
+    -- the level each floor query was asked at (the second part of its key), which a lookup evaluates and a comparison of columns alone does not
+    floorLevels floorList = sum [fromIntegral lvl | ((_, lvl), _) ← floorList]
     floorReadsOfExact is =
       let widest i = RunValue (BodyExact (cellOf i)) (Just (SrcNode (compKey 3 (i + 9))))
           lowEnd i = fromInteger (big (i + 2)) ∷ Int64
@@ -639,12 +641,12 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
           cache = Map.fromList [(KeyRun col lo, Just (RecRunWith hi value)) | (col, (lo, hi, value), _) ← runs]
        in (floors, cache, Map.toAscList floors, Map.toAscList cache)
     floorReadWeightExact (floors, cache, floorList, cacheList) =
-      Map.size floors + Map.size cache + length floorList + length cacheList
+      Map.size floors + Map.size cache + length floorList + length cacheList + floorLevels floorList
         + sum [fromIntegral lo + fromIntegral hi + BS.length (encodeValue memPalette (RecRunWith hi value)) | (_, Just (lo, hi, value)) ← floorList]
         + sum (map recordWeight cacheList)
     -- forces every field the lookup holds: the ends, the mask (a lazy field would measure as a thunk), the run record's bytes
     floorReadWeight (floors, cache, floorList, cacheList) =
-      Map.size floors + Map.size cache + length floorList + length cacheList
+      Map.size floors + Map.size cache + length floorList + length cacheList + floorLevels floorList
         + sum [fromIntegral lo + fromIntegral hi + BS.length (encodeValue memPalette (runRecord hi p)) | (_, Just (lo, hi, p)) ← floorList]
         + sum (map recordWeight cacheList)
     typedReadsOf kf rf is =
@@ -717,7 +719,7 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
     privateWeight = \case
       Building request p taken → SBS.length request + length [() | t ← allTrees, Just _ ← [pinRootOf t p]] + hBytes (pinHeader p) + maybe 0 (\case Opening → 0; Clearing n t → n + takenWrites t; Writing n t → n + takenWrites t + maybe 0 (BS.length . encodeKey) (takenAfter t)) taken
       _ → 0
-    rootsWeight r = privateWeight (rPrivate r) + fromIntegral (rVersion r) + sum [fromIntegral q | PageNo q ← rLoose r] + sum [fromIntegral c | (_, c) ← crcList (rRootCrcs r)] + length [() | Just _ ← map (rootOf r) allTrees] + hBytes (rHeader r) + fromIntegral (hHead (rHeader r))
+    rootsWeight r = privateWeight (rPrivate r) + fromIntegral (rVersion r) + sum [fromIntegral q | PageNo q ← rLoose r] + sum [fromIntegral c | (_, c) ← crcList (rRootCrcs r)] + sum [1 + fromIntegral q | Just (PageNo q) ← map (rootOf r) allTrees] + hBytes (rHeader r) + fromIntegral (hHead (rHeader r))
     headerOf i = Header (Authority (ArenaId (fromInteger (big i))) (Revision (fromInteger (big (i + 1)))) (Revision (fromInteger (big (i + 2)))) (Revision (fromInteger (big (i + 3))))) (fromInteger (big (i + 4))) (fromInteger (big (i + 5))) (fromInteger (big (i + 6))) False False (fromInteger (big (i + 7)))
     pinRecord full i =
       Pins
