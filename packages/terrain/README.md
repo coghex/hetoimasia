@@ -547,7 +547,11 @@ chunks:
 - A highest-occupied read starts at the sky level (or at the highest retained run
   above it), goes down one run and one chunk at a time, and stops at the first solid
   cell, or at the lowest level where the named material answers; it asks for no chunk it
-  does not read. A removal of that cell moves the answer one level down.
+  does not read. A removal of that cell moves the answer one level down. Given its retained
+  runs as a list (`highestOccupiedOf`), it reads the ground below a run only when no run
+  above holds a solid cell, so it calls no function for a level the answer does not need;
+  that keeps one small record per run passed. The list form's bound of holding nothing of
+  the runs is the recipe source's alone.
 - A change above the highest or the sky level, and a removal below the lowest level, read
   back as changed: the stated levels limit untouched ground only.
 - `materialize` makes known exactly the levels it is asked for, from the same reads, and
