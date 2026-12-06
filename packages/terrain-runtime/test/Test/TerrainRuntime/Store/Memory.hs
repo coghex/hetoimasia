@@ -14,6 +14,11 @@
 -- values near 2^62 so no box is shared the way a small @Int@ is), asserts that EVERY variant is within the accounted figure, and
 -- asserts that the variant the row names as the largest is the largest measured. A row's accounted figure is the maximum over its
 -- variants with a stated margin.
+--
+-- A row measures a sample of a few hundred elements. The walk is exact and the structure of none is subtracted, so the bytes per
+-- element do not depend on how many there are: a larger sample only averaged out the noise a live-heap reading carried. A size that is
+-- itself the claim is kept: the read facts at their ceiling (@nFacts@) in the two single-value checks, the loose list at its cap in the
+-- root set, and the range read's three thousand entries.
 module Test.TerrainRuntime.Store.Memory (spec) where
 
 import Test.TerrainRuntime.Output (printLine)
@@ -317,8 +322,8 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
     mPage ← lazily "Memory.mPage" $ sequence
       [ do
           let page = densePage tree inner sup
-              pages = [(fromIntegral i, page (fromIntegral i)) | i ← ints 2000]
-          v ← walkedOver ("Memory.mPage: " <> (nm <> (if inner then ", internal" else ", leaf"))) 2000 pages (BS.length . snd) (\ps → pure (foldl' (\w (p, bs) → either (error . show) id (windowInsert total (PageNo p) bs w)) (emptyWindow ident0 0) ps)) (\w → evaluate (windowSize w + windowPayloadBytes w))
+              pages = [(fromIntegral i, page (fromIntegral i)) | i ← ints 200]
+          v ← walkedOver ("Memory.mPage: " <> (nm <> (if inner then ", internal" else ", leaf"))) 200 pages (BS.length . snd) (\ps → pure (foldl' (\w (p, bs) → either (error . show) id (windowInsert total (PageNo p) bs w)) (emptyWindow ident0 0) ps)) (\w → evaluate (windowSize w + windowPayloadBytes w))
           pure (Variant (nm <> (if inner then ", internal" else ", leaf")) v Nothing)
       | (tree, nm, sup, inner) ← pageShapes
       ]
@@ -326,7 +331,7 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
     -- links tree's 52 bytes, and the bound a page could carry at all is 'maxKeyBytes' (64), measured as well
     mProbe ← lazily "Memory.mProbe" $ sequence
       [ do
-          v ← walkedOver ("Memory.mProbe: " <> nm) 5000 (ints 5000) id (\is → pure (Map.fromList [(PageNo (fromIntegral i), mk i) | i ← is])) (\m → evaluate (Map.size m + sum [case pr of ProbeTree _ l k → l + SBS.length k; ProbeList w → fromIntegral w; ProbeNone → 0 | pr ← Map.elems m]))
+          v ← walkedOver ("Memory.mProbe: " <> nm) 400 (ints 400) id (\is → pure (Map.fromList [(PageNo (fromIntegral i), mk i) | i ← is])) (\m → evaluate (Map.size m + sum [case pr of ProbeTree _ l k → l + SBS.length k; ProbeList w → fromIntegral w; ProbeNone → 0 | pr ← Map.elems m]))
           pure (Variant nm v Nothing)
       | (nm, mk) ←
           [ ("key of " <> show len <> " bytes", \i → ProbeTree TreeLinks 3 (toShort (BS.pack [fromIntegral (i + j) | j ← [1 .. len]]))) | len ← [8, 24, 25, 52, maxKeyBytes]
@@ -337,13 +342,13 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
     -- answer (17 bytes, of either tag), an absent answer (empty); and the bound itself: a 64-byte key with a 64-byte value, which no valid record reaches
     mFact ← lazily "Memory.mFact" $ sequence $
       [ do
-          v ← walkedOver ("Memory.mFact: " <> nm) nFacts (ints nFacts) id (\is → pure (windowCheckpoint (factsOf (Fingerprint memIdent 1 [] []) [] (ReadSet [(kf i, Just (rf i)) | i ← is] [] [] [] [])) (emptyWindow memIdent 1))) (\w → evaluate (windowReadFactCount w))
+          v ← walkedOver ("Memory.mFact: " <> nm) 400 (ints 400) id (\is → pure (windowCheckpoint (factsOf (Fingerprint memIdent 1 [] []) [] (ReadSet [(kf i, Just (rf i)) | i ← is] [] [] [] [])) (emptyWindow memIdent 1))) (\w → evaluate (windowReadFactCount w))
           -- each variant against ITS OWN charge: its key and value lengths and the fixed entry overhead
           pure (Variant nm v (Just (BS.length (encodeKey (kf 1)) + BS.length (encodeValue memPalette (rf 1)) + readFactOverheadBytes)))
       | (nm, kf, rf) ← validPairs
       ]
         <> [ do
-               v ← walkedOver ("Memory.mFact: " <> "floor answer (17 bytes, an air or a mask run) or absent") nFacts (ints nFacts) id (\is → pure (windowCheckpoint (factsOf (Fingerprint memIdent 1 [] []) [] (ReadSet [] [((columnAt (big i) (big (i + 1)), fromInteger (big (i + 2))), if odd i then Just (floorRunAnswer i) else Nothing) | i ← is] [] [] [])) (emptyWindow memIdent 1))) (\w → evaluate (windowReadFactCount w))
+               v ← walkedOver ("Memory.mFact: " <> "floor answer (17 bytes, an air or a mask run) or absent") 400 (ints 400) id (\is → pure (windowCheckpoint (factsOf (Fingerprint memIdent 1 [] []) [] (ReadSet [] [((columnAt (big i) (big (i + 1)), fromInteger (big (i + 2))), if odd i then Just (floorRunAnswer i) else Nothing) | i ← is] [] [] [])) (emptyWindow memIdent 1))) (\w → evaluate (windowReadFactCount w))
                pure (Variant "floor answer (17 bytes, an air or a mask run) or absent" v (Just (BS.length (encodeKey (runKey 1 1 1)) + 17 + readFactOverheadBytes)))
            , do
                -- the widest floor answer: one level of an exact cell that names a source node, held in BOTH maps as a plan holds it (the record the
@@ -353,7 +358,7 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
                    lowEnd i = fromInteger (big (i + 2)) ∷ Int64
                    record i = RecRunWith (lowEnd i + 1) (widest i)
                    facts is = ReadSet [(KeyRun (column' i) (lowEnd i), Just (record i)) | i ← is] [((column' i, lowEnd i), Just (lowEnd i, lowEnd i + 1, widest i)) | i ← is] [] [] []
-               v ← walkedOver ("Memory.mFact: " <> "an exact floor answer with the widest origin, through both maps (a 72-byte floor value)") nFacts (ints nFacts) id (\is → pure (windowCheckpoint (factsOf (Fingerprint memIdent 1 [] []) [] (facts is)) (emptyWindow memIdent 1))) (\w → evaluate (windowReadFactCount w))
+               v ← walkedOver ("Memory.mFact: " <> "an exact floor answer with the widest origin, through both maps (a 72-byte floor value)") 400 (ints 400) id (\is → pure (windowCheckpoint (factsOf (Fingerprint memIdent 1 [] []) [] (facts is)) (emptyWindow memIdent 1))) (\w → evaluate (windowReadFactCount w))
                let keyBytes' = BS.length (encodeKey (runKey 1 1 1))
                    recordBytes' = BS.length (encodeValue memPalette (record 1))
                -- charged beside each other: the record fact and the floor fact (a lower end and the same encoded value)
@@ -362,16 +367,16 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
                -- the largest answer a window keeps: the link after a link
                let link i = KeyLink (SrcNode (compKey 3 i))
                    child i = RecChild (SrcNode (compKey 3 (i + 7)))
-               v ← walkedOver ("Memory.mFact: " <> "the link after a link, with its child (the largest answer)") nFacts (ints nFacts) id (\is → pure (windowCheckpoint (factsOf (Fingerprint memIdent 1 [] []) [] (ReadSet [] [] [] [(Just (link i), Just (link (i + 3), child i)) | i ← is] [])) (emptyWindow memIdent 1))) (\w → evaluate (windowReadFactCount w))
+               v ← walkedOver ("Memory.mFact: " <> "the link after a link, with its child (the largest answer)") 400 (ints 400) id (\is → pure (windowCheckpoint (factsOf (Fingerprint memIdent 1 [] []) [] (ReadSet [] [] [] [(Just (link i), Just (link (i + 3), child i)) | i ← is] [])) (emptyWindow memIdent 1))) (\w → evaluate (windowReadFactCount w))
                pure (Variant "the link after a link, with its child (the largest answer)" v (Just recordFactBytes))
            , do
-               v ← walkedOver ("Memory.mFact: " <> "the bound: a 64-byte key with a 64-byte value (not reachable by a valid record)") nFacts (ints nFacts) id (\is → pure (Map.fromList [(toShort (BS.append (be64 (fromIntegral i)) (BS.pack [fromIntegral (i + j) | j ← [1 .. maxKeyBytes - 8]])), toShort (BS.pack [fromIntegral (i + j + 3) | j ← [1 .. maxValueBytes]])) | i ← is])) (\m → evaluate (Map.size m))
+               v ← walkedOver ("Memory.mFact: " <> "the bound: a 64-byte key with a 64-byte value (not reachable by a valid record)") 400 (ints 400) id (\is → pure (Map.fromList [(toShort (BS.append (be64 (fromIntegral i)) (BS.pack [fromIntegral (i + j) | j ← [1 .. maxKeyBytes - 8]])), toShort (BS.pack [fromIntegral (i + j + 3) | j ← [1 .. maxValueBytes]])) | i ← is])) (\m → evaluate (Map.size m))
                pure (Variant "the bound: a 64-byte key with a 64-byte value (not reachable by a valid record)" v (Just (maxKeyBytes + maxValueBytes + readFactOverheadBytes)))
            ]
     -- PROOF FACT: a member of the window's set of proofs; every constructor, the largest carries a version and a page
     mProof ← lazily "Memory.mProof" $ sequence $
       [ do
-          v ← walkedOver ("Memory.mProof: " <> nm) 20000 (ints 20000) id (\is → pure (Set.fromList [mk i | i ← is])) (\st → evaluate (Set.foldl' (\acc f → acc + factWeight f) (0 ∷ Int) st))
+          v ← walkedOver ("Memory.mProof: " <> nm) 400 (ints 400) id (\is → pure (Set.fromList [mk i | i ← is])) (\st → evaluate (Set.foldl' (\acc f → acc + factWeight f) (0 ∷ Int) st))
           pure (Variant nm v Nothing)
       | (nm, mk) ←
           [ ("unreachable", \i → FactUnreachable (PageNo (fromInteger (big i))))
@@ -388,7 +393,7 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
     -- list would hold the units until something forced it)
     mMemo ← lazily "Memory.mMemo" $ sequence $
       [ do
-          v ← walkedPer ("Memory.mMemo: " <> ("memo of a chain, bounds of " <> show len <> " bytes")) 20000 (\is → Set.fromList [memoOf len i | i ← is]) (Set.foldl' (\acc f → acc + factWeight f) (0 ∷ Int))
+          v ← walkedPer ("Memory.mMemo: " <> ("memo of a chain, bounds of " <> show len <> " bytes")) 400 (\is → Set.fromList [memoOf len i | i ← is]) (Set.foldl' (\acc f → acc + factWeight f) (0 ∷ Int))
           pure (Variant ("memo of a chain, bounds of " <> show len <> " bytes") v (Just (factBytesOf (memoOf len 1))))
       | len ← [8, retireKeyBytes, maxKeyBytes]
       ]
@@ -412,10 +417,10 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
     -- LISTS AND SETS OF PAGE NUMBERS: the replaced pages of an edit are a set, the supply and the loose pages are lists
     mCell ← lazily "Memory.mCell" $ sequence
       [ do
-          v ← walkedOver ("Memory.mCell: " <> "a list of page numbers (supply, loose pages)") 200000 (ints 200000) id (\is → pure (map (\i → PageNo (fromInteger (big i))) is)) (\ps → evaluate (foldl' (\acc (PageNo q) → acc + fromIntegral q) (0 ∷ Int) ps))
+          v ← walkedOver ("Memory.mCell: " <> "a list of page numbers (supply, loose pages)") 400 (ints 400) id (\is → pure (map (\i → PageNo (fromInteger (big i))) is)) (\ps → evaluate (foldl' (\acc (PageNo q) → acc + fromIntegral q) (0 ∷ Int) ps))
           pure (Variant "a list of page numbers (supply, loose pages)" v Nothing)
       , do
-          v ← walkedOver ("Memory.mCell: " <> "a set of page numbers (the replaced pages of an edit)") 200000 (ints 200000) id (\is → pure (Set.fromList (map (\i → PageNo (fromInteger (big i))) is))) (\st → evaluate (Set.foldl' (\acc (PageNo q) → acc + fromIntegral q) (0 ∷ Int) st))
+          v ← walkedOver ("Memory.mCell: " <> "a set of page numbers (the replaced pages of an edit)") 400 (ints 400) id (\is → pure (Set.fromList (map (\i → PageNo (fromInteger (big i))) is))) (\st → evaluate (Set.foldl' (\acc (PageNo q) → acc + fromIntegral q) (0 ∷ Int) st))
           pure (Variant "a set of page numbers (the replaced pages of an edit)" v Nothing)
       ]
     -- ROOT SET: every root present, the largest header, five checksums and the loose list at its cap (every cell a distinct number)
@@ -432,7 +437,7 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
     -- READER PIN: the entry of the map of readers (a key and the pins), every pinned root and checksum present
     mPin ← lazily "Memory.mPin" $ sequence
       [ do
-          v ← walkedOver ("Memory.mPin: " <> nm) 1000 (ints 1000) id (\is → pure (Map.fromList [(fromIntegral (big i) ∷ Word64, pinRecord full i) | i ← is])) (\m → evaluate (sum [fromIntegral (pinVersion p) + sum [fromIntegral c | (_, c) ← pinTrust p] | p ← Map.elems m]))
+          v ← walkedOver ("Memory.mPin: " <> nm) 400 (ints 400) id (\is → pure (Map.fromList [(fromIntegral (big i) ∷ Word64, pinRecord full i) | i ← is])) (\m → evaluate (sum [fromIntegral (pinVersion p) + sum [fromIntegral c | (_, c) ← pinTrust p] | p ← Map.elems m]))
           pure (Variant nm v Nothing)
       | (nm, full) ← [("every record root pinned with its checksum", True), ("no root pinned", False)]
       ]
@@ -440,7 +445,7 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
     -- every pairing of key and record it accepts is measured, and the populated source-node key and child is the largest
     mWrite ← lazily "Memory.mWrite" $ sequence
       [ do
-          v ← walkedOver ("Memory.mWrite: " <> nm) 3000 (ints 3000) id (\is → pure (writesOf kf rf is)) (\(ws, m, canon) → evaluate (sum (map recordWeight canon) + Map.size m + length ws))
+          v ← walkedOver ("Memory.mWrite: " <> nm) 400 (ints 400) id (\is → pure (writesOf kf rf is)) (\(ws, m, canon) → evaluate (sum (map recordWeight canon) + Map.size m + length ws))
           pure (Variant nm v Nothing)
       | (nm, kf, rf) ← validPairs
       ]
@@ -462,7 +467,7 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
     -- PAGE STATE: an entry of the active transaction's map; the states are nullary, so every one costs the same
     mState ← lazily "Memory.mState" $ sequence
       [ do
-          v ← walkedOver ("Memory.mState: " <> nm) 25600 (ints 25600) id (\is → pure (Map.fromList [(PageNo (fromInteger (big i)), st) | i ← is])) (\m → evaluate (Map.size m))
+          v ← walkedOver ("Memory.mState: " <> nm) 400 (ints 400) id (\is → pure (Map.fromList [(PageNo (fromInteger (big i)), st) | i ← is])) (\m → evaluate (Map.size m))
           pure (Variant nm v Nothing)
       | (nm, st) ← [("staged", PsStaged), ("in flight", PsInFlight), ("written", PsWritten), ("failed", PsFailed)]
       ]
@@ -472,7 +477,7 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
       [ do
           let node = parsedNodeOf tree inner (take 400 sup)
               acc = packedBytes node
-          v ← walkedOver ("Memory.mOverlay: " <> (nm <> (if inner then ", internal, " else ", leaf, ") <> show (acc - overlayOverheadBytes) <> " packed payload bytes")) 4000 (ints 4000) id (\is → pure (OverlayPair (IntMap.fromList [(i, packParsedNode i node) | i ← is]) (IntMap.fromList [(i, acc + i `mod` 3) | i ← is]))) (\(OverlayPair a b) → evaluate (sum (map storedPayload (IntMap.elems a)) + sum (IntMap.elems b)))
+          v ← walkedOver ("Memory.mOverlay: " <> (nm <> (if inner then ", internal, " else ", leaf, ") <> show (acc - overlayOverheadBytes) <> " packed payload bytes")) 400 (ints 400) id (\is → pure (OverlayPair (IntMap.fromList [(i, packParsedNode i node) | i ← is]) (IntMap.fromList [(i, acc + i `mod` 3) | i ← is]))) (\(OverlayPair a b) → evaluate (sum (map storedPayload (IntMap.elems a)) + sum (IntMap.elems b)))
           pure (Variant (nm <> (if inner then ", internal, " else ", leaf, ") <> show (acc - overlayOverheadBytes) <> " packed payload bytes") v (Just acc))
       | (tree, nm, sup) ← [t | t@(tr, _, _) ← treeSupplies, tr `elem` [TreeFree, TreeRetire, TreeRuns]]
       , inner ← [False, True]
@@ -481,7 +486,7 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
     -- The walk counts each buffer whole, as the list keeps it
     mWritten ← lazily "Memory.mWritten" $ sequence
       [ do
-          v ← walkedOver ("Memory.mWritten: " <> nm) 3000 (ints 3000) id (\is → pure [(PageNo (fromIntegral i), mk i) | i ← is]) (\ps → evaluate (sum [fromIntegral q + BS.length b | (PageNo q, b) ← ps]))
+          v ← walkedOver ("Memory.mWritten: " <> nm) 400 (ints 400) id (\is → pure [(PageNo (fromIntegral i), mk i) | i ← is]) (\ps → evaluate (sum [fromIntegral q + BS.length b | (PageNo q, b) ← ps]))
           pure (Variant nm v Nothing)
       | (nm, mk) ←
           [ ("tree page, leaf (runs, densest)", let page = densePage TreeRuns False runsSupply in page . fromIntegral)
@@ -493,10 +498,10 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
     -- is in it; the proof facts are a LIST there (not the window's Set); the fingerprint holds the roots and the pinned versions
     mFacts ← lazily "Memory.mFacts" $ sequence
       [ do
-          v ← walkedOver ("Memory.mFacts: " <> "N packed read facts, the largest kind (a source key and a source child)") nFacts (ints nFacts) id (\is → pure (factsOf (Fingerprint memIdent 1 [] []) [] (ReadSet [(KeyLink (SrcNode (compKey 3 i)), Just (RecChild (SrcNode (compKey 3 (i + 7))))) | i ← is] [] [] [] []))) (\fx → evaluate (factsRetainedBytes fx))
+          v ← walkedOver ("Memory.mFacts: " <> "N packed read facts, the largest kind (a source key and a source child)") 400 (ints 400) id (\is → pure (factsOf (Fingerprint memIdent 1 [] []) [] (ReadSet [(KeyLink (SrcNode (compKey 3 i)), Just (RecChild (SrcNode (compKey 3 (i + 7))))) | i ← is] [] [] [] []))) (\fx → evaluate (factsRetainedBytes fx))
           pure (Variant "N packed read facts, the largest kind (a source key and a source child)" v (Just (BS.length (encodeKey (KeyLink (SrcNode (compKey 3 1)))) + BS.length (encodeValue memPalette (RecChild (SrcNode (compKey 3 8)))) + readFactOverheadBytes)))
       , do
-          v ← walkedOver ("Memory.mFacts: " <> "N proof facts, a list (the largest constructor)") 20000 (ints 20000) id (\is → pure (factsOf (Fingerprint memIdent 1 [] []) [FactOutOf (PageNo (fromInteger (big i))) ByPath (PageNo (fromInteger (big (i + 1)))) | i ← is] (ReadSet [] [] [] [] []))) (\fx → evaluate (factsRetainedBytes fx))
+          v ← walkedOver ("Memory.mFacts: " <> "N proof facts, a list (the largest constructor)") 400 (ints 400) id (\is → pure (factsOf (Fingerprint memIdent 1 [] []) [FactOutOf (PageNo (fromInteger (big i))) ByPath (PageNo (fromInteger (big (i + 1)))) | i ← is] (ReadSet [] [] [] [] []))) (\fx → evaluate (factsRetainedBytes fx))
           pure (Variant "N proof facts, a list (the largest constructor)" v (Just factBytes))
       , do
           v ← walkedOver ("Memory.mFacts: " <> "the fingerprint of a live build with every reader on a version of its own") 200 (ints 200) id (\is → pure (map worstFingerprint is)) (\fs → evaluate (sum [fromIntegral ver + sum [fromIntegral n + fromIntegral c | (PageNo n, c) ← rs] + sum [fromIntegral v' + sum [fromIntegral n + fromIntegral c | (PageNo n, c) ← ps] | (v', ps) ← pins] | Fingerprint _ ver rs pins ← fs]))
@@ -506,27 +511,27 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
     -- ascending list it is handed over as, all alive together
     mTypedRead ← lazily "Memory.mTypedRead" $ sequence $
       [ do
-          v ← walkedOver ("Memory.mTypedRead: " <> nm) 3000 (ints 3000) id (\is → pure (typedReadsOf kf rf is)) (\(m, l) → evaluate (sum (map recordWeight l) + Map.size m))
+          v ← walkedOver ("Memory.mTypedRead: " <> nm) 400 (ints 400) id (\is → pure (typedReadsOf kf rf is)) (\(m, l) → evaluate (sum (map recordWeight l) + Map.size m))
           pure (Variant nm v Nothing)
       | (nm, kf, rf) ← validPairs
       ]
         <> [ do
-               v ← walkedOver ("Memory.mTypedRead: " <> ("floor query that found " <> nm <> " (the floor map's answer and the run's record, each with its list)")) 3000 (ints 3000) id (\is → pure (floorReadsOf payload is)) (evaluate . floorReadWeight)
+               v ← walkedOver ("Memory.mTypedRead: " <> ("floor query that found " <> nm <> " (the floor map's answer and the run's record, each with its list)")) 400 (ints 400) id (\is → pure (floorReadsOf payload is)) (evaluate . floorReadWeight)
                pure (Variant ("floor query that found " <> nm <> " (the floor map's answer and the run's record, each with its list)") v Nothing)
            | (nm, payload) ← [("an air run", const (RunValue BodyAir Nothing)), ("a mask run", \i → RunValue (BodyMask (maskOf i)) Nothing)]
            ]
         <> [ do
                -- the widest floor answer a plan holds: one level of an exact cell that names a source node, in the floor map and as its record, each with its
                -- list, every entry with a cell of its own and the palette's material shared
-               v ← walkedOver ("Memory.mTypedRead: " <> "floor query that found an exact cell naming a source node (both maps, each with its list)") 3000 (ints 3000) id (\is → pure (floorReadsOfExact is)) (evaluate . floorReadWeightExact)
+               v ← walkedOver ("Memory.mTypedRead: " <> "floor query that found an exact cell naming a source node (both maps, each with its list)") 400 (ints 400) id (\is → pure (floorReadsOfExact is)) (evaluate . floorReadWeightExact)
                pure (Variant "floor query that found an exact cell naming a source node (both maps, each with its list)" v Nothing)
            ]
         <> [ do
-               v ← walkedOver ("Memory.mTypedRead: " <> "floor query with no run below the level (the absent answer, measured apart)") 3000 (ints 3000) id (\is → pure (let m = Map.fromList [((columnAt (big i) (big (i + 1)), fromInteger (big (i + 2)) ∷ Int64), Nothing ∷ Maybe (Int64, Int64, RunValue)) | i ← is] in (m, Map.toAscList m))) (\(m, l) → evaluate (Map.size m + length l + floorLevels l))
+               v ← walkedOver ("Memory.mTypedRead: " <> "floor query with no run below the level (the absent answer, measured apart)") 400 (ints 400) id (\is → pure (let m = Map.fromList [((columnAt (big i) (big (i + 1)), fromInteger (big (i + 2)) ∷ Int64), Nothing ∷ Maybe (Int64, Int64, RunValue)) | i ← is] in (m, Map.toAscList m))) (\(m, l) → evaluate (Map.size m + length l + floorLevels l))
                pure (Variant "floor query with no run below the level (the absent answer, measured apart)" v Nothing)
            ]
     -- DISCOVERY HEADER: the always-resident control record (an authority and three counters), every field at its largest
-    mHeader ← lazily "Memory.mHeader" (walkedOver "Memory.mHeader: header" 1000 (ints 1000) id (\is → pure [headerOf i | i ← is]) (\hs → evaluate (sum [fromIntegral (hHead h) + fromIntegral (hTail h) + hBytes h | h ← hs])))
+    mHeader ← lazily "Memory.mHeader" (walkedOver "Memory.mHeader: header" 400 (ints 400) id (\is → pure [headerOf i | i ← is]) (\hs → evaluate (sum [fromIntegral (hHead h) + fromIntegral (hTail h) + hBytes h | h ← hs])))
     pure
       [ Row "window page (buffer + map entry)" "a 4,096-byte validated buffer whatever the page says: every tree, leaf and internal, measured; they differ by no more than their map entry" Nothing windowPageBytes mPage
       , Row "probe (map entry + key)" "the longest key a valid page holds is 52 bytes (the links tree); the bound a page could carry is 64 (maxKeyBytes), measured too" (Just "key of 64 bytes") probeBytes mProbe
