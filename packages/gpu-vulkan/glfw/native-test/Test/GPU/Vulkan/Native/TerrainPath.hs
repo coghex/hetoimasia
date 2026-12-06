@@ -204,7 +204,7 @@ data Variant
     WholeAtlasRegion
   | -- | A control: the normal atlas is bound as colour (sRGB, decoded on sampling).
     WrongTreatment
-  | -- | The same terrain drawn from 49 single images, each a full-image parent bound to its own
+  | -- | The same terrain drawn from 46 single images, each a full-image parent bound to its own
     -- texture, instead of the two packed atlases: it must draw and pick as the packed style does.
     FromSingleImages
   | -- | A control: the region coordinate interpolated between half-texel-inset endpoints, which
@@ -374,7 +374,7 @@ depthLights =
 specs ∷ Profile → [Spec]
 specs profile = case profile of
   Bounded →
-    [specMany ("matrix-FaceSouth-0.25") [Foreground, Varies] [shapeMatrixCell shape FaceSouth 0.25 | shape ← [0 .. 15]]]
+    [specMany ("matrix-FaceSouth-0.25") [Foreground, Varies] [shapeMatrixCell shape FaceSouth 0.25 | shape ← [1 .. 15]]]
       <> [spec defaultLight [Foreground, Varies] Dynamic (mixedScene FaceSouth)]
       <> [spec defaultLight [Foreground, Varies] FromSingleImages (mixedScene FaceSouth)]
       <> [spec defaultLight [Foreground, Overlap] variant (atZoom 0.125 (roofOverCavity 1 FaceWest)) | variant ← [Dynamic, Scrambled, TwoMaterials, Retained, OrderedWrapper]]
@@ -382,11 +382,11 @@ specs profile = case profile of
       <> [spec (mkLight "black-under-haze" 225 45 0 0 4 0 0.8 (0.72, 0.85, 0.95)) [Foreground, Varies] Dynamic (depthStack FaceSouth)]
       <> [spec defaultLight [Foreground, Overlap] ReversedKeys (atZoom 0.125 (disconnectedSpans FaceSouth))]
   Full →
-    [specMany ("matrix-" <> show facing <> "-0.25") [Foreground, Varies] [shapeMatrixCell shape facing 0.25 | shape ← [0 .. 15]] | facing ← allViewFacings]
-      <> [specMany "native-scale-FaceSouth-1" [Foreground] [shapeMatrixCell shape FaceSouth 1 | shape ← [0, 7]]]
+    [specMany ("matrix-" <> show facing <> "-0.25") [Foreground, Varies] [shapeMatrixCell shape facing 0.25 | shape ← [1 .. 15]] | facing ← allViewFacings]
+      <> [specMany "native-scale-FaceSouth-1" [Foreground] [shapeMatrixCell shape FaceSouth 1 | shape ← [15, 7]]]
       <> [spec defaultLight [Foreground, Varies] Dynamic (mixedScene facing) | facing ← allViewFacings]
       -- The same shapes and roles from single images: every identity its own parent and texture.
-      <> [(specMany ("matrix-" <> show facing <> "-0.25-single-images") [Foreground, Varies] [shapeMatrixCell shape facing 0.25 | shape ← [0 .. 15]]) {specVariant = FromSingleImages} | facing ← allViewFacings]
+      <> [(specMany ("matrix-" <> show facing <> "-0.25-single-images") [Foreground, Varies] [shapeMatrixCell shape facing 0.25 | shape ← [1 .. 15]]) {specVariant = FromSingleImages} | facing ← allViewFacings]
       <> [spec defaultLight [Foreground, Varies] FromSingleImages (mixedScene facing) | facing ← allViewFacings]
       <> [ spec defaultLight [Foreground, Overlap] Dynamic (atZoom 0.125 (roofOverCavity 2 FaceSouth))
          , spec defaultLight [Foreground, Overlap] Dynamic (atZoom 0.125 (roofOverCavity 1 FaceSouth))
@@ -477,16 +477,16 @@ staleBiasScenes = take 2 (drop 1 snappedScenes)
 -- edge scene.
 edgeFixture ∷ Float → Int → ViewFacing → Spec
 edgeFixture zoom shape facing =
-  Spec (sceneName sc <> "-beside-ordinary") [shapeMatrixCell 0 FaceSouth 1, sc] Dynamic defaultLight [Foreground] [] Nothing
+  Spec (sceneName sc <> "-beside-ordinary") [shapeMatrixCell 15 FaceSouth 1, sc] Dynamic defaultLight [Foreground] [] Nothing
   where
     sc = edgeScene zoom shape facing
 
 -- | The scales and shapes of the edge fixtures: the minified endpoint 1/8, 1/2 and native scale.
 edgeCases ∷ [(Float, Int, ViewFacing)]
-edgeCases = [(0.125, 0, FaceSouth), (0.125, 15, FaceEast), (0.5, 0, FaceSouth), (0.5, 9, FaceWest), (1, 0, FaceSouth), (1, 5, FaceNorth)]
+edgeCases = [(0.125, 15, FaceSouth), (0.125, 3, FaceEast), (0.5, 15, FaceSouth), (0.5, 9, FaceWest), (1, 15, FaceSouth), (1, 5, FaceNorth)]
 staleBiasFixture ∷ Scene → Spec
 staleBiasFixture sc =
-  Spec (sceneName sc <> "-beside-ordinary" <> suffixOf StaleBias) [shapeMatrixCell 0 FaceSouth 1, sc] StaleBias defaultLight [Foreground] [] Nothing
+  Spec (sceneName sc <> "-beside-ordinary" <> suffixOf StaleBias) [shapeMatrixCell 15 FaceSouth 1, sc] StaleBias defaultLight [Foreground] [] Nothing
 
 -- | Seams across the region lattice, legal-coordinate extremes and coherent supplied snapshot sequences
 -- (the issue's matrix beyond the shapes): every pass is judged by the independent exact expectation, the
@@ -499,12 +499,12 @@ matrixExtensions =
     <> [spec defaultLight [Foreground, Varies] Dynamic (pendingScene facing) | facing ← allViewFacings]
     -- Transparent holes in the colour art, independent of the maps' holes: native scale for visible holes,
     -- the matrix, ramps and mixed parts at the usual scales.
-    <> [spec defaultLight [Foreground, Varies] ColourHoles (shapeMatrixCell shape facing 1) | (shape, facing) ← [(5, FaceSouth), (9, FaceWest), (0, FaceEast)]]
-    <> [(specMany "matrix-FaceSouth-0.25-colour-holes" [Foreground, Varies] [shapeMatrixCell shape FaceSouth 0.25 | shape ← [0 .. 15]]) {specVariant = ColourHoles}]
+    <> [spec defaultLight [Foreground, Varies] ColourHoles (shapeMatrixCell shape facing 1) | (shape, facing) ← [(5, FaceSouth), (9, FaceWest), (15, FaceEast)]]
+    <> [(specMany "matrix-FaceSouth-0.25-colour-holes" [Foreground, Varies] [shapeMatrixCell shape FaceSouth 0.25 | shape ← [1 .. 15]]) {specVariant = ColourHoles}]
     <> [spec defaultLight [Foreground, Varies] ColourHoles (atZoom 0.125 (rampsCorners FaceSouth)), spec defaultLight [Foreground, Varies] ColourHoles (mixedScene FaceSouth)]
     -- The full shape x facing x role matrix on the device, packed and single-image: every ordinary shape
-    -- (above), every applicable MIXED known/fog map (15 shapes, shape 0 has none) and full fog, per facing.
-    <> [ (specMany ("matrix-mixed-" <> show facing <> "-0.25" <> suffix) [Foreground, Varies] [atZoom 0.25 (mixedShapeCell shape facing) | shape ← [1 .. 15]]) {specVariant = variant}
+    -- (above), every applicable MIXED known/fog map (14 masks, mask 15 has none) and full fog, per facing.
+    <> [ (specMany ("matrix-mixed-" <> show facing <> "-0.25" <> suffix) [Foreground, Varies] [atZoom 0.25 (mixedShapeCell shape facing) | shape ← [1 .. 14]]) {specVariant = variant}
        | facing ← allViewFacings
        , (suffix, variant) ← [("", Dynamic), ("-single-images", FromSingleImages)]
        ]
@@ -543,7 +543,7 @@ revealStages sc =
 
 -- | The shapes and facings of the exact-boundary fixtures and of their negative control.
 exactBoundaryCases ∷ [(Int, ViewFacing)]
-exactBoundaryCases = [(0, FaceSouth), (5, FaceSouth), (15, FaceWest), (9, FaceEast)]
+exactBoundaryCases = [(15, FaceSouth), (5, FaceSouth), (3, FaceWest), (9, FaceEast)]
 
 -- | A fixture of two passes: the first an ordinary scene whose named probes the oracle decides, the
 -- second the exact-boundary scene the oracle cannot decide and the independent expectation does.
@@ -554,7 +554,7 @@ exactBoundaryFixture = exactBoundaryWith Dynamic
 -- must be rejected on the exact-boundary pass on the device where the counterexample was measured.
 exactBoundaryWith ∷ Variant → Int → ViewFacing → Spec
 exactBoundaryWith variant shape facing =
-  Spec ("exact-boundary-" <> show shape <> "-" <> show facing <> "-beside-ordinary" <> suffixOf variant) [shapeMatrixCell 0 FaceSouth 1, exactBoundary shape facing] variant defaultLight [Foreground] [] Nothing
+  Spec ("exact-boundary-" <> show shape <> "-" <> show facing <> "-beside-ordinary" <> suffixOf variant) [shapeMatrixCell 15 FaceSouth 1, exactBoundary shape facing] variant defaultLight [Foreground] [] Nothing
 
 -- | One cell of a shape in a facing at a zoom, in a target sized to its hexagon.
 shapeMatrixCell ∷ Int → ViewFacing → Float → Scene
@@ -614,7 +614,7 @@ data Ctx = Ctx
   }
 
 -- | The renderer's configuration for this case: the shared one with a texture table of 128 slots,
--- because the single-image style registers two atlases, two control registrations and 49 images at
+-- because the single-image style registers two atlases, two control registrations and 46 images at
 -- once. This is the harness's table capacity for the case, not a texture-admission bank.
 terrainConfiguration ∷ Render.Configuration
 terrainConfiguration = configuration {Render.configurationTable = either (error . show) id (validateTableConfig 128 8 4)}

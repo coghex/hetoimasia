@@ -52,7 +52,7 @@ spec = describe "judging a readback that is not there (the terrain scenario)" $ 
     take 1 (indMismatches judged) `shouldBe` ["pixel (0,0) was not read"]
 
   describe "the independent judge's decisions (the terrain scenario)" $ do
-    let quad = HandQuad (0, 0, 0) Ordinary "loam" "shape.00" (0, 0) (0, 0, 0, 0, 0) 0
+    let quad = HandQuad (0, 0, 0) Ordinary "loam" "corner.15" (0, 0) (0, 0, 0, 0, 0) 0
         -- Linear 0.5 encodes to sRGB byte 188 (1.055 * 0.5 ^ (1 / 2.4) - 0.055 = 0.7354, times 255).
         hit = ExpectedHit {expectedFront = quad, expectedSkipped = [quad], expectedBehind = [], expectedLinear = (0.5, 0.5, 0.5), expectedTexel = (0, 0)}
         reading r = \_ _ → Just (Rgba8 r r r 255)

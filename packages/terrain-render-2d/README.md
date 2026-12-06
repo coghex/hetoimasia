@@ -80,9 +80,9 @@ and begins at elevation `z`.
 2. The world is *turned* by the facing's quarter turns about the centre of the
    anchor tile (the view frame). One positive turn takes `(dx, dy)` to
    `(-dy, dx)` between tile centres, a compass turn taking East to South, as
-   `rotateShape` does for masks. The facing `FaceSouth` is 0 turns, `FaceWest` 3,
-   `FaceNorth` 2, `FaceEast` 1. A cell keeps its authored world tile and shape
-   identity; only its offset and the mask it presents (`viewShape`) turn.
+   `rotateKey` does for corner masks. The facing `FaceSouth` is 0 turns, `FaceWest` 3,
+   `FaceNorth` 2, `FaceEast` 1. A cell keeps its authored world tile and corner
+   mask; only its offset and the mask it presents (`rotateKey`) turn.
 3. *Relative frame*: view-frame coordinates from the anchor tile's centre
    horizontally and from `camRef` vertically, computed in `Integer` from exact
    tile values, so differences, rotated offsets, cut planes and projected bounds
@@ -207,7 +207,7 @@ full-image region. `terrain-mapgen --atlas-output DIR --fixtures FIXTURES` reads
 colour art and reference masks from `FIXTURES` (`test-data`, the package-owned engine
 test fixtures) and writes, deterministically and into `DIR`,
 without altering any 96 x 64 canvas, one **colour atlas** (`colour.png`: loam,
-granite, blank; 288 x 64) and one **normal atlas** (`normal.png`: the 46 catalog
+granite, blank; 288 x 64) and one **normal atlas** (`normal.png`: the 43 catalog
 maps, eight to a row in catalog order; 768 x 384) and a versioned region manifest
 (`manifest.json`); the committed copy is `test-data/content/textures/terrain-atlas/`.
 `--check-atlases --fixtures FIXTURES` regenerates in temporary storage and compares without writing,
@@ -287,14 +287,14 @@ visual acceptance of a whole game view are the consumer's.
 
 `terrain-mapgen` bakes, offline and deterministically, the shared catalog of
 cutout and unit-normal maps the later amended renderer samples. It consumes the
-canonical solids of `hetoimasia-terrain` (`shapeSolid`, `castRay`): there is no
+canonical solids of `hetoimasia-terrain` (`castKeyRay`, `classifyKeyPoint`): there is no
 second shape definition. It delivers assets and proof only; the bounded loader
 (TRA-15), the cell-quad planner and alpha picker (TRA-16) and the material,
 lighting and GPU qualification (TRA-17) are separate slices.
 
 | Component | Source dir | Role |
 | --- | --- | --- |
-| `terrain-mapbake` (public) | `mapbake/` | Pure: the frontmost-facet evaluation at a canvas position, the 96 x 64 RGBA8 maps, the `unit-normal-rgb-v1` codec and validator (`canvasProblems`), the catalog of 46 maps and the rotated lookup. Reads no file. |
+| `terrain-mapbake` (public) | `mapbake/` | Pure: the frontmost-facet evaluation at a canvas position, the 96 x 64 RGBA8 maps, the `unit-normal-rgb-v1` codec and validator (`canvasProblems`), the catalog of 43 maps and the rotated lookup. Reads no file. |
 | `terrain-mapgen-core` (public) | `mapgen/` | The pinned inputs (SHA-256 checked), PNG and manifest bytes, writing and read-only checking of the committed catalog, the CPU evidence sheets and the command line as a function (`runCli`). |
 | `terrain-mapgen` (executable) | `tool/` | A thin shell over `runCli`. |
 
@@ -315,18 +315,20 @@ never writes to the committed directory. Exactly one mode is accepted.
 
 **The maps.** Each is a full 96 x 64 RGBA8 PNG, top row first, under
 `test-data/content/textures/facemap/` (`manifest.json` describes them):
-the 16 ordinary shape maps (`shape_NN_name.png`) and, for each of the 15 nonflat
-shapes, a known-solid and a cover part (`mixed_NN_name_known.png`, `_fog.png`).
-That is at most 46 authored maps, never one per cell; generic full-cell fog is
-identity 0's ordinary map, and every authored identity is kept even where two maps
-share bytes (the cover of shapes 6, 7, 14 and 15, which have no visible known
-part). The canvas projects a unit-cell point `(x, y, z)` (X east, Y south, Z up)
+the 15 ordinary corner-mask maps (`corner_NN_<corners>.png`, the mask `NN` 1 to 15 with bit 1
+the north-west corner, 2 north-east, 4 south-east and 8 south-west, named by its raised
+corners) and, for each of the 14 partial masks, a known-solid and a cover part
+(`corner_NN_<corners>_known.png`, `_fog.png`). That is 43 authored maps, never one per
+cell: mask 15, the full block, is the generic full-cell fog map and has no mixed form, and
+every authored identity is kept even where two maps share bytes (the cover of mask 1,
+which has no visible known part). A corner mask is the only shape the catalog draws; mask 0
+is air and has no map. The canvas projects a unit-cell point `(x, y, z)` (X east, Y south, Z up)
 to `u = 48 + 48 (x - y)`, `v = 16 + 24 (x + y) - 16 z`, the planner's
 `isoProject` for a cell at `(48, 16)`; the frontmost surface along `(1, 1, 3)`
 (larger multiples are nearer) is baked at each texel centre. Outside the
 silhouette alpha is 0 and RGB is written as 0; inside it alpha is 255 and RGB is
 the unit outward normal of the facet shown, `round (128 + 127 n)` per component
-(flat-up `(128,128,255)`, the W ramp `(38,128,218)` = `(-1,0,1)/sqrt 2`), raw
+(flat-up `(128,128,255)`, a west-facing ramp `(38,128,218)` = `(-1,0,1)/sqrt 2`), raw
 linear data with no gamma, no premultiplication and no averaging across creases.
 Consumers load them as `kind="data"`, `coverage="binary"`,
 `normal_encoding="unit-normal-rgb-v1"` (TRA-15). The legacy face-weight masks of
@@ -336,32 +338,32 @@ is refused as a normal because its R is 0).
 
 **The tie rule.** The solid is closed, so a ray that only touches it is covered. A
 point shared by several facets belongs to the first, of those facing the camera
-(outward normal with positive dot against `(1, 1, 3)`), in `castRay`'s canonical
-order: the top facets in the order of the shape's set bits N, E, S, W, then the
-walls North, East, South, West. A ray that touches without entering takes the
-first facet containing the contact in the same order. No tolerance is involved.
-By construction no baked texel centre lies on any projected facet, ridge, wall or
-silhouette edge: every vertex of every solid projects to a whole canvas point and
-every projected edge is vertical or has slope 1/2, 1/6 or 5/6 in magnitude through
-one, so `(k + 1/2) * slope` never has fractional part 1/2. The rule therefore
+(outward normal with positive dot against `(1, 1, 3)`), in `castKeyRay`'s canonical
+facet order (`boundaryFaces`); the rule is applied to the closed union of a mask's convex
+pieces, not to a piece, so a partition between pieces is no facet. A ray that touches
+without entering takes the first facet containing the contact in the same order. No
+tolerance is involved. By construction no baked texel centre lies on any projected facet,
+ridge, crease, wall or silhouette edge: every vertex of every corner solid projects to a
+whole canvas point and every projected edge is vertical or has slope 0, 1/2, 1/6 or 5/6
+in magnitude through one, so `(k + 1/2) * slope` never has fractional part 1/2. The rule therefore
 decides no baked texel; the suite evaluates it at exact rational boundary points.
 
 **Mixed knowledge.** A cell whose solid is known but whose empty component above it
 is not yet discovered is the solid plus opaque cover filling that void to the cell's
 top, i.e. the unit cube. The known map holds the texels whose frontmost cube point
 lies in the closed solid, the fog map the rest, each with the cube facet's normal
-(the cover's own, never the hidden ramp's). They are disjoint and their union is
-identity 0's map. Along `(1, 1, 3)` the quantity `z - h(x, y)` grows by
+(the cover's own, never the hidden surface's). They are disjoint and their union is
+mask 15's map. Along `(1, 1, 3)` the quantity `z - h(x, y)` grows by
 `3 - (h_x + h_y)`, which is 2, 3 or 4 for every catalog facet, so a ray cannot pass
 from void into nearer solid inside the cell. Removing the cover selects the ordinary
-sloped map; no cap is generated.
+corner map; no cap is generated.
 
-**Rotation.** World shape identities never change when the view turns. The view at a
-facing selects the catalog entry of the shape turned by South 0, West 3, North 2,
-East 1 positive quarter turns (`viewShape`; North to East to South to West;
-`(x, y, z) -> (1 - y, x, z)`). `manifest.json` carries the checked lookup of all 16
-world identities under all four facings (ordinary, known, cover and full-fog
-entries); nothing is baked per camera.
+**Rotation.** World corner masks never change when the view turns. The view at a
+facing selects the catalog entry of the mask turned by South 0, West 3, North 2,
+East 1 positive quarter turns (`rotateKey`; North to East to South to West;
+`(x, y, z) -> (1 - y, x, z)`, a left rotation of the mask's bits). `manifest.json` carries
+the checked lookup of all 15 world masks under all four facings, 60 entries (ordinary,
+known, cover and full-fog entries); nothing is baked per camera.
 
 **Inputs and provenance.** Everything the tests and the generator read lives in `test-data/`, the package-owned engine test fixtures: not production or game art, which belongs to the consumer. `loam.png` and `granite.png` are unchanged; the generic
 `blanktexture.png` (the fog cover colour, opaque `(66,63,64)`) is a byte copy of
@@ -416,7 +418,7 @@ terrain is **not read** for display.
 
 `mkAssetSnapshot` refuses a plane that is not 96 x 64, a texture version that
 differs from its coverage version, a map without the checked
-`unit-normal-rgb-v1` profile, a catalog that lacks any of the 46 authored maps and
+`unit-normal-rgb-v1` profile, a catalog that lacks any of the 43 authored maps and
 a duplicate; a plan additionally refuses a material with no colour
 (`CellMissingMaterialColour`). Nothing is thresholded, resized or substituted.
 `assetIdentity` is the snapshot's version with every texture and coverage version, as
@@ -433,15 +435,16 @@ is the unit a caller's own account counts.
 
 | Supplied knowledge and detail | Representation |
 | --- | --- |
-| Confirmed undiscovered, whatever its hidden contents | one generic fog quad: blank colour, identity 0's map; no hidden lookup |
+| Confirmed undiscovered, whatever its hidden contents | one generic fog quad: blank colour, mask 15's map; no hidden lookup |
 | Discovered whole air | no quad |
-| Known solid, void discovered or absent (identity 0) | one quad: the view-turned shape's ordinary map, the material colour |
-| Known shaped solid, void undiscovered | two quads: fog (the shape's cover map, blank colour) then known (its known map, material colour) |
+| Known solid, void discovered or absent (mask 15) | one quad: the view-turned mask's ordinary map, the material colour |
+| Known partial solid, void undiscovered | two quads: fog (the mask's cover map, blank colour) then known (its known map, material colour) |
 | Terrain or retained knowledge unavailable | pending: no quad, no fabricated air, no newly forgotten fog |
 
-The catalog is side-only: a known cell whose shape key is a corner key, discovered or known solid, refuses the
-whole request with `CellUnsupportedShapeKey` naming the key and produces no quad, while an undiscovered corner cell
-is covered by generic fog as any undiscovered cell is, and every side identity keeps its map and file name.
+The catalog is corner-only: a known cell whose shape key is a side key, discovered or known solid, refuses the
+whole request with `CellUnsupportedShapeKey` naming the key and produces no quad, while an undiscovered side cell
+is covered by generic fog as any undiscovered cell is, and a side key a quad would not be drawn for (air, or
+beyond the cut or band) refuses nothing.
 
 The map is the catalog's rotated lookup (`lookupFor`): South 0, West 3, North 2,
 East 1 positive quarter turns, world identities never change. At cut level `k`
@@ -623,13 +626,13 @@ cabal test --project-file cabal.project.cpu hetoimasia-terrain-render-2d:terrain
 Its TRA-16 groups (`Test.TerrainRender2D.Cells`, `CellsCoverage`, `CellsProgress`,
 `CellsWork`, `CellsClient`, `CellsEvidence`) check the cell-quad path against an independent
 exact view-ray oracle (`CellFixtures`) that shares no code with the planner or the
-picker, over the committed catalog for all 16 identities at all four facings in
+picker, over the committed catalog for all 15 corner masks at all four facings in
 ordinary, fogged and mixed states, with synthetic technical-fixture planes for the
 texel and edge conventions. Their negative controls were broken once locally and
 caught; none is committed.
 
 Its TRA-17 groups are `Test.TerrainRender2D.Atlas` (deterministic generation and
-exact per-region recovery of the three colour sources and all 46 maps against their
+exact per-region recovery of the three colour sources and all 43 maps against their
 independently decoded sources, the manifest's refusals, the generator's atlas
 modes), `AtlasAssets` (shared region views, packed and single-image assets planning
 and picking alike, adaptation refusals), `Material` (the settings' ranges, the push
@@ -637,7 +640,7 @@ block, the model's region sampling, lighting and depth numbers worked out by han
 the adaptation) and `Expectation` (the independent hand model of the quad contract,
 which reads the decoded source images and shares no code with the planner, the
 picker, the atlas adaptation or the material, agreeing with the picker over the
-16-shape by 4-facing matrix, mixed and fog cells, roofs, spans, ramps and cutaways).
+15-mask by 4-facing matrix, mixed and fog cells, roofs, spans, ramps and cutaways).
 
 It is deterministic, starts no thread and sleeps nowhere; its generator groups read the committed assets from the repository and write only to temporary directories. Projection, camera and
 planning expectations are hand-stated from the equations above and small explicit

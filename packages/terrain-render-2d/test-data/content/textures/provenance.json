@@ -1,6 +1,6 @@
 {
   "schema": "hetoimasia.provenance/1",
-  "purpose": "Engine test fixtures for hetoimasia-terrain-render-2d, not production or game art: the loam and granite colour textures and the generic blank copied byte for byte from Synarchy, the sixteen reference-only legacy masks, and the maps and atlases that terrain-mapgen generates from them. Every destination below is relative to this fixture directory (packages/terrain-render-2d/test-data); nothing reads them at run time from Synarchy.",
+  "purpose": "Engine test fixtures for hetoimasia-terrain-render-2d, not production or game art: the loam and granite colour textures and the generic blank copied byte for byte from Synarchy, the sixteen reference-only legacy masks, and the maps and atlases that terrain-mapgen generates from the shared corner solids. Every destination below is relative to this fixture directory (packages/terrain-render-2d/test-data); nothing reads them at run time from Synarchy.",
   "source": {
     "repository": "Synarchy (the owner's local checkout, ~/work/synarchy; no runtime or build dependency on it)",
     "revision": "3777d437ea00e1302bf55162ad5693fee4879187"
@@ -34,8 +34,8 @@
   },
   "kinds": {
     "importedColourArt": "loam, granite and blanktexture: authored colour art copied byte for byte from Synarchy, sRGB, binary alpha. Never normal data.",
-    "referenceOnlyMasks": "the sixteen legacy face-weight masks, retained only so the original comparison sheets and the N/E defect reproduce offline. Their RGB is a right/top/left brightness weight, not a normal: they are never listed in the generated catalog or resolved as unit-normal-rgb-v1.",
-    "generatedMaps": "the 46 cutout and unit-normal maps under content/textures/facemap/, produced by `terrain-mapgen` (recipe terrain-mapgen/1) from the shared canonical solids; described by facemap/manifest.json, which records each file's dimensions, role, SHA-256 and the profile unit-normal-rgb-v1."
+    "referenceOnlyMasks": "the sixteen legacy face-weight masks, retained as pinned history of the original side-identity comparison (docs/evidence/terrain/tra14); nothing generates from them. Their RGB is a right/top/left brightness weight, not a normal: they are never listed in the generated catalog or resolved as unit-normal-rgb-v1.",
+    "generatedMaps": "the 43 cutout and unit-normal maps under content/textures/facemap/ (fifteen corner-mask ordinary maps and the known and cover parts of masks 1 to 14), produced by `terrain-mapgen` (recipe terrain-mapgen/2) from the shared canonical corner solids; described by facemap/manifest.json, which records each file's dimensions, role, SHA-256 and the profile unit-normal-rgb-v1."
   },
   "importedBlank": {
     "name": "blanktexture",
@@ -53,7 +53,7 @@
     "treatment": "colour data, sRGB; binary alpha (0 or 255); the generic fog cover colour (P-14). Colour art, separate from normal data."
   },
   "referenceOnlyMasks": {
-    "label": "reference only: legacy face-weight RGB, not unit-normal-rgb-v1; retained for the original comparison sheets and the N/E defect reproduction",
+    "label": "reference only: legacy face-weight RGB, not unit-normal-rgb-v1; retained as pinned history of the original side-identity comparison",
     "revision": "3777d437ea00e1302bf55162ad5693fee4879187",
     "directory": "reference/synarchy-3777d437/facemap/",
     "selection": {

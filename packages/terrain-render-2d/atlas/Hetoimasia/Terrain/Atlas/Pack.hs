@@ -78,7 +78,7 @@ describePackError = \case
   PackTooLarge w h → "a " <> show w <> " x " <> show h <> " atlas exceeds the bounded image limits"
 
 -- | The columns of the colour atlas (loam, granite, blank in one row) and of the normal atlas
--- (the 46 catalog maps, eight to a row over six rows). Fixed here so the layout is a decision
+-- (the 43 catalog maps, eight to a row over six rows). Fixed here so the layout is a decision
 -- of the recipe, not of an input.
 colourColumns, normalColumns ∷ Int
 colourColumns = 3

@@ -68,7 +68,7 @@ import Hetoimasia.Render.TwoD.Mapping (targetToWorld)
 import Hetoimasia.Terrain.Cell (Column (..), MaterialId, mkMaterialId)
 import Hetoimasia.Terrain.Changes (emptyChanges)
 import Hetoimasia.Terrain.Coordinate (TileCoord)
-import Hetoimasia.Terrain.Geometry (V3 (..), castRay, hitParameter, mkRay, shapeSolid)
+import Hetoimasia.Terrain.Geometry (V3 (..), castKeyRay, hitParameter, mkRay)
 import Hetoimasia.Terrain.MapBake.Catalog (catalogKeys, mapFileName)
 import Hetoimasia.Terrain.Render2D.Assets
 import Hetoimasia.Terrain.Render2D.CellPick
@@ -78,13 +78,13 @@ import Hetoimasia.Terrain.Render2D.Facts
 import Hetoimasia.Terrain.Render2D.Knowledge
 import Hetoimasia.Terrain.Render2D.Projection (ViewSetup (..), rvMapping)
 import Hetoimasia.Terrain.Shape
-  ( ShapeId
-  , Side (..)
+  ( CornerMask
   , ViewFacing (..)
-  , mkShapeId
-  , shapeFromSides
-  , shapeSides
-  , viewShape
+  , cornerMaskValue
+  , mkCornerMask
+  , resolveCorner
+  , rotateKey
+  , turns
   )
 import Hetoimasia.Terrain.MapGen.Png (decodeRgba)
 import Hetoimasia.Terrain.Source
@@ -196,7 +196,7 @@ data Know
     Undisc
   deriving stock (Eq, Show)
 
--- | A cell of a scene: world tile, world shape identity and what is known.
+-- | A cell of a scene: world tile, world corner mask (1..15) and what is known.
 data OCell = OCell !Integer !Integer !Integer !Int !Know
   deriving stock (Eq, Show)
 
@@ -253,7 +253,7 @@ sourceOf cells =
     SourceSpec
       { specMaterials = ["stone"]
       , specLayers = []
-      , specPatches = [PatchSpec x y z (z + 1) (SpecSolid "stone" shape) | OCell x y z shape _ ← cells]
+      , specPatches = [PatchSpec x y z (z + 1) (SpecCorner "stone" shape) | OCell x y z shape _ ← cells]
       }
 
 -- | A scene from a source, knowledge and availability, looking at a column.
@@ -331,16 +331,11 @@ turnsOf FaceEast = 1
 turn ∷ Int → (Integer, Integer) → (Integer, Integer)
 turn n offset = iterate (\(dx, dy) → (negate dy, dx)) offset !! (n `mod` 4)
 
--- | The shape a facing presents for a world shape, by rotating its sides: North
--- to East to South to West.
-expectedViewShape ∷ ViewFacing → ShapeId → ShapeId
-expectedViewShape facing world = shapeFromSides (map rot (shapeSides world))
-  where
-    rot side = iterate next side !! turnsOf facing
-    next North = East
-    next East = South
-    next South = West
-    next West = North
+-- | The mask a facing presents for a world mask, by moving each raised corner one
+-- place per positive quarter turn: north-west (bit 1) to north-east (2) to
+-- south-east (4) to south-west (8) to north-west, stated here by hand.
+expectedViewShape ∷ ViewFacing → CornerMask → CornerMask
+expectedViewShape facing world = either (error . show) id (mkCornerMask (sum [2 ^ ((position + turnsOf facing) `mod` 4) | position ← [0 .. 3], cornerMaskValue world `div` (2 ^ position) `mod` 2 == 1]))
 
 -- | The first thing a line of sight meets at a render-world point, in the
 -- relative frame about an anchor column and a reference elevation, for cells at
@@ -366,7 +361,10 @@ rawHits facing (ax, ay) ref cut cells (sx, sy) = hits
     far = 400
     origin = V3 (a + far) (b + far) (3 * far)
     direction = V3 (-1) (-1) (-3)
-    fullShape = either (error . show) id (mkShapeId 0)
+    keyOf mask = case mkCornerMask mask >>= maybe (Left (error "the air mask has no key")) Right . resolveCorner of
+      Right key → key
+      Left e → error (show e)
+    fullKey = keyOf 15
     hits =
       [ (t, result)
       | OCell x y z shape know ← cells
@@ -380,16 +378,15 @@ rawHits facing (ax, ay) ref cut cells (sx, sy) = hits
       , let V3 ox oy oz = origin
       , let local = V3 (ox - (fromInteger vx - 1 / 2)) (oy - (fromInteger vy - 1 / 2)) (oz - fromInteger (z - ref))
       , Right ray ← [mkRay local direction]
-      , let world = either (error . show) id (mkShapeId shape)
       , let tileHere = tileAt x y z
-      , let cast s = hitParameter <$> castRay (shapeSolid s) ray
-      , let cubeHit = cast fullShape
-      , let solidHit = cast (viewShape facing world)
+      , let cast key = hitParameter <$> castKeyRay key ray
+      , let cubeHit = cast fullKey
+      , let solidHit = cast (rotateKey (turns (turnsOf facing)) (keyOf shape))
       , (t, result) ← case know of
           KnownAll → [(t', OKnown tileHere) | Just t' ← [solidHit]]
           Undisc → [(t', OFog) | Just t' ← [cubeHit]]
           KnownSolid
-            | shape == 0 → [(t', OKnown tileHere) | Just t' ← [solidHit]]
+            | shape == 15 → [(t', OKnown tileHere) | Just t' ← [solidHit]]
             | otherwise → case (cubeHit, solidHit) of
                 (Just c, Just s) | c == s → [(c, OKnown tileHere)]
                 (Just c, _) → [(c, OFog)]
