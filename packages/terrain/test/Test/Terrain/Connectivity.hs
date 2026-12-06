@@ -81,7 +81,7 @@ spec = describe "Source connectivity" $ do
       sameKey c (0, 0, 0) (lowest, highest, highest) `shouldBe` True
       exteriorAt c (3, 3, lowest) `shouldBe` Just True
 
-  frozenRecipe $ describe "reconstructed component keys" $ do
+  describe "reconstructed component keys" $ do
     let nudged key = do
           origin ← Just (keyOrigin key)
           x ← either (const Nothing) Just (axisFromInteger (toInteger (axisValue (tileX origin)) + 1))
@@ -320,7 +320,7 @@ spec = describe "Source connectivity" $ do
     let family = Case "ramp family" (world (cover 0 4 12) []) (Window (-3, 3) (-3, 3) (-1, 5)) (const True)
         slab = Case "limit slab" (world [stoneLayer Nothing (Just 0), stoneLayer (Just 4) Nothing] []) (Window (lowest, lowest + 4) (lowest, lowest + 4) (0, 4)) (const True)
         check view c = verify view (worldContent (caseSpec c)) (caseWindow c) (caseInner c)
-    frozenRecipe $ it "accepts the real views of both control cases" $ do
+    it "accepts the real views of both control cases" $ do
       check (compiledView (compiled (caseSpec family))) family `shouldBe` []
       check (compiledView (compiled (caseSpec slab))) slab `shouldBe` []
     it "rejects a view that merges a family into one component" $

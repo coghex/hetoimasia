@@ -30,8 +30,8 @@ spec ∷ Spec
 spec = describe "Source definition" $ do
   acceptanceSpec
   materialSpec
-  frozenRecipe layerSpec
-  frozenRecipe patchSpec
+  layerSpec
+  patchSpec
   frozenRecipe limitSpec
 
 acceptanceSpec ∷ Spec
@@ -50,7 +50,7 @@ acceptanceSpec = describe "accepting a definition" $ do
   frozenRecipe $ it "accounts a definition with the stated fixed charges" $ do
     -- 64 header + (16 + 4) soil + (16 + 5) stone + 2 layers * 24 + 1 patch * 40.
     sourceDefinitionBytes (mustSource soilOverStone {specPatches = [patchAir 1 1 0 1]}) `shouldBe` 64 + 20 + 21 + 48 + 40
-  frozenRecipe $ it "holds the configured soil over stone as ordinary layers" $ do
+  it "holds the configured soil over stone as ordinary layers" $ do
     let source = mustSource soilOverStone
         at z = fromCell (cellAt source emptyChanges (mustTile 0 0 z))
     at 1 `shouldBe` Nothing
@@ -58,7 +58,7 @@ acceptanceSpec = describe "accepting a definition" $ do
     at (-3) `shouldBe` Just ("soil", 15)
     at (-4) `shouldBe` Just ("stone", 15)
     at lowest `shouldBe` Just ("stone", 15)
-  frozenRecipe $ it "uses the same mechanism for any thickness and identifiers" $ do
+  it "uses the same mechanism for any thickness and identifiers" $ do
     let thick =
           mustSource
             base
@@ -102,7 +102,7 @@ materialSpec = describe "materials" $ do
     refusal (withPatches [patchAir 0 0 0 1, patchCorner 0 0 5 6 "zzz" 15]) `shouldBe` Just (UnknownMaterial (PatchRecord 1) "zzz")
   frozenRecipe $ it "refuses an invalid identifier named by a layer rather than passing it through" $
     refusal (withLayers [layer 0 1 "" 0]) `shouldBe` Just (UnknownMaterial (LayerRecord 0) "")
-  frozenRecipe $ it "refuses a corner mask outside 0..15, and keeps all fifteen occupied masks" $ do
+  it "refuses a corner mask outside 0..15, and keeps all fifteen occupied masks" $ do
     refusal (withLayers [layer 0 1 "a" 16]) `shouldBe` Just (InvalidCornerMask (LayerRecord 0) 16)
     refusal (withLayers [layer 0 1 "a" (-1)]) `shouldBe` Just (InvalidCornerMask (LayerRecord 0) (-1))
     refusal (withPatches [patchCorner 0 0 0 1 "a" 99]) `shouldBe` Just (InvalidCornerMask (PatchRecord 0) 99)
@@ -114,13 +114,13 @@ materialSpec = describe "materials" $ do
 
 layerSpec ∷ Spec
 layerSpec = describe "layers" $ do
-  it "accepts touching layers and refuses an overlap" $ do
+  frozenRecipe $ it "accepts touching layers and refuses an overlap" $ do
     mkSource defaultSourceLimits (withLayers [layer 0 5 "a" 15, layer 5 9 "b" 15]) `shouldSatisfy` ok
     refusal (withLayers [layer 0 5 "a" 15, layer 4 9 "b" 15]) `shouldBe` Just (OverlappingLayers 1)
     refusal (withLayers [layer 0 5 "a" 15, layer 0 5 "b" 15]) `shouldBe` Just (OverlappingLayers 1)
-  it "refuses a layer that begins before the previous one" $
+  frozenRecipe $ it "refuses a layer that begins before the previous one" $
     refusal (withLayers [layer 5 9 "a" 15, layer 0 2 "b" 15]) `shouldBe` Just (LayersOutOfOrder 1)
-  it "refuses empty and inverted intervals" $ do
+  frozenRecipe $ it "refuses empty and inverted intervals" $ do
     refusal (withLayers [layer 3 3 "a" 15]) `shouldBe` Just (InvalidInterval (LayerRecord 0) (EmptyInterval 3 3))
     refusal (withLayers [layer 4 3 "a" 15]) `shouldBe` Just (InvalidInterval (LayerRecord 0) (EmptyInterval 4 3))
   it "treats an omitted lower end as the lowest level and an omitted upper end as one past the highest" $ do
@@ -138,7 +138,7 @@ layerSpec = describe "layers" $ do
     at explicit highest `shouldBe` Just ("a", 15)
     at belowTop highest `shouldBe` Nothing
     at belowTop (highest - 1) `shouldBe` Just ("a", 15)
-  it "tests each endpoint at the exact boundary, one past it and at the lower limit" $ do
+  frozenRecipe $ it "tests each endpoint at the exact boundary, one past it and at the lower limit" $ do
     mkSource defaultSourceLimits (withLayers [layer lowest (lowest + 1) "a" 15]) `shouldSatisfy` ok
     mkSource defaultSourceLimits (withLayers [layer highest topEnd "a" 15]) `shouldSatisfy` ok
     refusal (withLayers [layer (lowest - 1) 0 "a" 15]) `shouldBe` Just (InvalidInterval (LayerRecord 0) (LowerOutOfRange (lowest - 1)))
@@ -148,24 +148,24 @@ layerSpec = describe "layers" $ do
     refusal (withLayers [softLayer (Just highest) (Just highest) "a" 15]) `shouldBe` Just (InvalidInterval (LayerRecord 0) (EmptyInterval highest highest))
     refusal (withLayers [softLayer (Just (highest + 1)) Nothing "a" 15]) `shouldBe` Just (InvalidInterval (LayerRecord 0) (LowerOutOfRange topEnd))
     refusal (withLayers [softLayer Nothing (Just lowest) "a" 15]) `shouldBe` Just (InvalidInterval (LayerRecord 0) (EmptyInterval lowest lowest))
-  it "validates the whole definition: a late fault leaves no source" $
+  frozenRecipe $ it "validates the whole definition: a late fault leaves no source" $
     refusal (withLayers [layer 0 1 "a" 15, layer 1 2 "b" 15, layer 2 3 "a" 40]) `shouldBe` Just (InvalidCornerMask (LayerRecord 2) 40)
   where
     ok = either (const False) (const True)
 
 patchSpec ∷ Spec
 patchSpec = describe "patches" $ do
-  it "refuses overlapping patches in one column and accepts them in different columns or touching" $ do
+  frozenRecipe $ it "refuses overlapping patches in one column and accepts them in different columns or touching" $ do
     refusal (withPatches [patchAir 1 2 0 5, patchAir 1 2 4 9]) `shouldBe` Just (OverlappingPatches 1)
     refusal (withPatches [patchAir 1 2 0 5, patchCorner 1 2 4 5 "a" 15]) `shouldBe` Just (OverlappingPatches 1)
     refusal (withPatches [patchAir 1 2 4 9, patchAir 1 2 0 5]) `shouldBe` Just (OverlappingPatches 1)
     refusal (withPatches [patchAir 1 2 0 5, patchAir 2 1 0 5, patchAir 1 2 5 9]) `shouldBe` Nothing
     refusal (withPatches [patchAir 1 2 0 5, patchAir 1 2 0 5]) `shouldBe` Just (OverlappingPatches 1)
-  it "refuses a coordinate outside the supported range, on each axis" $ do
+  frozenRecipe $ it "refuses a coordinate outside the supported range, on each axis" $ do
     refusal (withPatches [patchAir (highest + 1) 0 0 1]) `shouldBe` Just (InvalidPatchCoordinate 0 (AxisOutOfRange (highest + 1)))
     refusal (withPatches [patchAir 0 (lowest - 1) 0 1]) `shouldBe` Just (InvalidPatchCoordinate 0 (AxisOutOfRange (lowest - 1)))
     refusal (withPatches [patchAir highest lowest 0 1]) `shouldBe` Nothing
-  it "tests the patch interval at the exact boundary, one past it and at the lower limit" $ do
+  frozenRecipe $ it "tests the patch interval at the exact boundary, one past it and at the lower limit" $ do
     refusal (withPatches [patchAir 0 0 highest topEnd]) `shouldBe` Nothing
     refusal (withPatches [patchAir 0 0 lowest (lowest + 1)]) `shouldBe` Nothing
     refusal (withPatches [patchAir 0 0 0 (topEnd + 1)]) `shouldBe` Just (InvalidInterval (PatchRecord 0) (UpperOutOfRange (topEnd + 1)))

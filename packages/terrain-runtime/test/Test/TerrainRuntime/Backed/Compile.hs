@@ -51,7 +51,7 @@ spec = describe "The compile account" $ do
     perArenaBound C.defaultConnectivityLimits `shouldBe` 16 * 1024 * 1024 + 32 * 65536
     compileAccountFor 4 C.defaultConnectivityLimits `shouldBe` 3 * (16 * 1024 * 1024 + 32 * 65536) + 48 * 1024 * 1024
 
-  frozenRecipe $ it "opens an arena whose connectivity is exactly the result bound, and refuses one byte less as source_complexity naming the bound" $ do
+  it "opens an arena whose connectivity is exactly the result bound, and refuses one byte less as source_complexity naming the bound" $ do
     stats ← fixtureStats
     let exact = C.workResultBytes stats
     withService defaultConfig {configConnectivity = withResult exact} $ \svc → do

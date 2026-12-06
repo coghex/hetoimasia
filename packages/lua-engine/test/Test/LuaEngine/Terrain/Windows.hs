@@ -821,7 +821,7 @@ spec = describe "Terrain windows and banks" $ do
       )
       [(40, False), (41, True)]
 
-  frozenRecipe $ it "accepts a definition of exactly the validator's 8,192 authored runs through Lua and refuses one more as a definition failure, leaving no arena" $ do
+  it "accepts a definition of exactly the validator's 8,192 authored runs through Lua and refuses one more as a definition failure, leaving no arena" $ do
     withRig $ \rig →
       withWorld fixedM1Profile (Layout [("lua/main.lua", scriptSource (manyLayers 8192))]) $ \world _ runtime →
         withFvm world runtime (presentationOver rig) $ \fvm → do
@@ -840,7 +840,7 @@ spec = describe "Terrain windows and banks" $ do
   frozenRecipe $ it "refuses at composition a service configured above 8,192 authored runs, so that no definition of 8,193 layers can be accepted" $
     refusesComposition defaultConfig {configSourceLimits = defaultSourceLimits {limitAuthoredRuns = 16384}} "limitAuthoredRuns"
 
-  frozenRecipe $ it "enforces a service's smaller authored-run limit through Lua: 8,192 layers are a definition failure there" $
+  it "enforces a service's smaller authored-run limit through Lua: 8,192 layers are a definition failure there" $
     withRigConfig defaultConfig {configSourceLimits = defaultSourceLimits {limitAuthoredRuns = 4096}} $ \rig →
       withWorld fixedM1Profile (Layout [("lua/main.lua", scriptSource (manyLayers 8192))]) $ \world _ runtime →
         withFvm world runtime (presentationOver rig) $ \fvm → do

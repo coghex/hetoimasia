@@ -854,7 +854,7 @@ spec = describe "Terrain matrices" $ do
           printed `shouldSatisfy` any (\line → "second release\t" `Text.isPrefixOf` line && any (`Text.isSuffixOf` line) ["retiring", "already_released"])
           printed `shouldContain` ["late release\talready_released"]
 
-  frozenRecipe $ it "refuses, as an ordinary error before anything is admitted, a definition both layers could reject, and settles a definition only the validator rejects" $
+  it "refuses, as an ordinary error before anything is admitted, a definition both layers could reject, and settles a definition only the validator rejects" $
     withRig $ \rig →
       withWorld fixedM1Profile (Layout [("lua/main.lua", scriptSource precedence)]) $ \world _ runtime →
         withFvm world runtime (presentationOver rig) $ \fvm → do
