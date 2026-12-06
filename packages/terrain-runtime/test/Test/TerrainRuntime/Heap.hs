@@ -34,7 +34,7 @@ data Retained = Retained
 -- A forwarding indirection (what an updated thunk leaves; the collection removes most, not the one of an
 -- evaluated top-level value) is neither counted nor stopped at: its target is. A thunk still under
 -- evaluation has no value yet: it is counted, and so is the thread or blocking queue it points to.
--- Nothing is forced. A closure whose fields "GHC.Exts.Heap" cannot read, a @TVar@ for one, is counted and not entered.
+-- Nothing is forced, and the figures are complete when they are returned. A closure whose fields "GHC.Exts.Heap" cannot read, a @TVar@ for one, is counted and not entered.
 -- Closures of the constructors named in @skip@ are neither counted nor entered (something the caller
 -- shares with the value and does not measure, such as a discovery environment); the constructors named
 -- in @count@ are counted.
@@ -69,8 +69,11 @@ retainedBy skip count value = do
                   descend r {retConstructors = if con `elem` count then Map.insertWith (+) con 1 (retConstructors r) else retConstructors r}
             _ → descend r {retThunks = retThunks r + if unevaluated closure then 1 else 0}
           where
-            descend r' =
-              foldM go (seen', claimed', r' {retClosures = retClosures r' + 1, retBytes = retBytes r' + 8 * closureSize target}) (allClosures closure)
+            -- the figures are made here, at the visit: left lazy, a closure's size would be read whenever the
+            -- caller asked, perhaps after it had changed
+            descend r' = do
+              let !visited = r' {retClosures = retClosures r' + 1, retBytes = retBytes r' + 8 * closureSize target}
+              foldM go (seen', claimed', visited) (allClosures closure)
     -- the closure a box stands for, past any forwarding indirections: a blackhole is returned only while
     -- its thunk is under evaluation
     forwarded ∷ Box → IO (Box, GenClosure Box)

@@ -92,8 +92,15 @@ gatedSpec = describe "the heap walk" $
         outer = wrapping inner
     -- the outer node first and the inner one twice: two thunks one thread is evaluating
     root ← evaluate (HeapHeld outer inner inner)
-    found ← withOwnedThreadOpening (void (tryPutMVar release ())) (void (evaluate outer)) $ \_ _ → do
+    (found, later) ← withOwnedThreadOpening (void (tryPutMVar release ())) (void (evaluate outer)) $ \_ ended → do
       bounded (takeMVar entered)
-      counted root
+      found ← counted root >>= evaluate
+      -- left as it came back until the thunks have their values and the thread has ended
+      later ← counted root
+      _ ← tryPutMVar release ()
+      bounded ended
+      pure (found, later)
+    performMajorGC
+    later `shouldBe` found
     -- the root, the two thunks and the one thread
     (retClosures found, retThunks found, retConstructors found) `shouldBe` (4, 2, Map.empty)
