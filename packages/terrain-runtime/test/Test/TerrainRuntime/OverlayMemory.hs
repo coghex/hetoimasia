@@ -8,6 +8,7 @@
 -- instances or kept from before the first reading.
 module Test.TerrainRuntime.OverlayMemory (spec) where
 
+import Control.Concurrent (yield)
 import Control.Concurrent.STM (atomically, check, readTMVar)
 import Control.Exception (evaluate)
 import Control.Monad (foldM, forM, forM_, unless)
@@ -19,7 +20,7 @@ import Data.List (nub, sort)
 import qualified Data.Map.Strict as Map
 import Data.Word (Word64)
 import System.IO.Unsafe (unsafePerformIO)
-import GHC.Conc (getAllocationCounter)
+import GHC.Conc (BlockReason (..), ThreadStatus (..), getAllocationCounter, threadStatus)
 import GHC.Exts.Heap (Box, asBox)
 import GHC.Exts.Stack (decodeStack)
 import GHC.Stack.CloneStack (cloneThreadStack)
@@ -51,13 +52,14 @@ import Hetoimasia.Terrain.Runtime.Backed.LoadJob (columnsSegmentStats, realPiece
 import Hetoimasia.Terrain.Runtime.Backed.RegionCopy
 import Hetoimasia.Terrain.Runtime.Backed.Surface (changesOfGathered, columnRunsGathered, surfaceHighest)
 import Hetoimasia.Terrain.Runtime.Backed.Txn (Io (..))
-import Hetoimasia.Terrain.Runtime.Storage.Internal.Service (serviceHeld)
+import Hetoimasia.Terrain.Runtime.Storage.Internal.Service (Snapshot (..), serviceHeld, snapshotOf)
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Types (WorkClass (..))
 import Hetoimasia.Terrain.Runtime.Store.Admission (readerPinnedCacheBytes)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format (StoreIdentity (..))
 import Hetoimasia.Terrain.Shape (CornerMask, mkCornerMask)
 import Hetoimasia.Terrain.Source (LayerSpec (..), Source, SourceSpec (..), defaultSourceLimits, mkSource)
 import System.Mem (performMajorGC)
+import Test.Support.Bounded (bounded)
 import Test.Hspec
 import Test.TerrainRuntime.ExactRegional (commitRecords)
 import qualified Test.TerrainRuntime.Fixtures as F
@@ -375,6 +377,21 @@ spec = describe "what a reader's overlay holds" $ do
           -- the harness's record of every native operation is its own, and is emptied before each reading: nothing of it
           -- is in one
           reading = H.clearEvents (H.envProbe env) >> live
+          -- both storage workers have run since the storage's state last changed and blocked again: nothing queued or
+          -- running in that state, and each worker blocked in its transaction. A worker woken but not yet run still
+          -- keeps what it read before it blocked, so a reading taken then also holds a superseded state of the storage,
+          -- which is the step's for that long and not the overlay's. Nothing sleeps: this thread yields, which lets the
+          -- woken workers run, until both are blocked
+          settled = bounded wait
+          wait = do
+            yield
+            workers ← H.workerThreads (H.envProbe env)
+            length workers `shouldBe` 2
+            mapM_ H.awaitBlockedInStm workers
+            state ← atomically (snapshotOf (H.envSvc env))
+            statuses ← mapM threadStatus workers
+            unless (snQueued state == 0 && snRunning state == 0 && all (== ThreadBlocked BlockedOnSTM) statuses) wait
+      settled
       heldBefore ← storageHeld
       unstarted ← reading
       let grownSince = subtract (fromIntegral unstarted) . fromIntegral <$> reading >>= evaluate ∷ IO Int
@@ -385,6 +402,7 @@ spec = describe "what a reader's overlay holds" $ do
       writes ← newIORef (0 ∷ Int, (0, 0, 0, 0) ∷ (Int, Int, Int, Int))
       let left (gross, paged, stepped, stored) = gross - paged - stepped - stored
           observed (WriteHeld window step) = do
+            settled
             gross ← grownSince
             -- each value the workers hold is walked as itself: what gathers them here is the suite's, made after the
             -- reading, and is not taken off
