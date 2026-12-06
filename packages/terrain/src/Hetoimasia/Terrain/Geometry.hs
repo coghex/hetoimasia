@@ -57,6 +57,12 @@
 -- cannot meet a phantom floor under the flat half of a bank. The query
 -- 'surfaceHeight' still reports height zero there.
 --
+-- 'classifyKeyPoint' and 'castKeyRay' are the point and ray queries of a key of
+-- either family, exact against the external boundary of the union. A side key
+-- answers as 'classifyPoint' and 'castRay' do on its 'Solid'. For a corner key a
+-- point on a partition between two pieces is 'Interior', not 'Boundary', and a
+-- ray crossing one neither exits nor re-enters.
+--
 -- = Exactness and conventions
 --
 -- Every value is an exact 'Rational'; there is no floating-point arithmetic
@@ -104,6 +110,7 @@ module Hetoimasia.Terrain.Geometry
     -- * Membership
   , PointClass (..)
   , classifyPoint
+  , classifyKeyPoint
 
     -- * Ray and segment queries
   , Ray
@@ -114,12 +121,13 @@ module Hetoimasia.Terrain.Geometry
   , Contact (..)
   , RayHit (..)
   , castRay
+  , castKeyRay
   , castSegment
   ) where
 
 import Data.List (sortOn)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (listToMaybe)
+import Data.Maybe (isJust, listToMaybe, mapMaybe)
 import Hetoimasia.Terrain.Coordinate (TileCoord (..), axisValue)
 import Hetoimasia.Terrain.Internal.Corner
 import Hetoimasia.Terrain.Internal.Polytope
@@ -292,7 +300,32 @@ pieceTable = Map.fromList [(key, build key) | key ← allShapeKeys]
 -- partition between two pieces is internal and is not returned, and neither is a
 -- face of no area. The top faces of two pieces in one plane stay two faces.
 boundaryFaces ∷ ShapeKey → [Face]
-boundaryFaces = sortOn faceKind . concatMap pieceFaces . convexPieces
+boundaryFaces = map fst . externalFacets
+
+-- | The external facets of a key in 'boundaryFaces' order, each with the piece
+-- it bounds, so that a point is on a facet exactly when it lies in that piece
+-- and on the facet's plane.
+externalFacets ∷ ShapeKey → [(Face, ConvexPiece)]
+externalFacets key = Map.findWithDefault [] key facetTable
+
+facetTable ∷ Map.Map ShapeKey [(Face, ConvexPiece)]
+facetTable =
+  Map.fromList
+    [ (key, sortOn (faceKind . fst) [(face, piece) | piece ← convexPieces key, face ← pieceFaces piece])
+    | key ← allShapeKeys
+    ]
+
+-- | Whether a point lies in the closed piece.
+pieceContains ∷ ConvexPiece → V3 → Bool
+pieceContains piece point = all (\plane → planeValue plane point <= 0) (piecePlanes piece)
+
+-- | Whether a point of the closed piece lies on one of its external planes. A
+-- piece has at most one partition, so a point on a face of no area is on a
+-- face of positive area as well, and every such point is on the solid's
+-- external boundary.
+pieceOnSurface ∷ ConvexPiece → V3 → Bool
+pieceOnSurface (ConvexPiece tagged _) point =
+  any (\(kind, plane) → isJust kind && planeValue plane point == 0) tagged
 
 -- | The exact height of a key's surface, normalized so the level is one, at a
 -- footprint point @(x, y)@ of the closed unit square. A point outside the square
@@ -354,6 +387,20 @@ classifyPoint solid point
   | otherwise = Boundary
   where
     values = map (`planeValue` point) (solidPlanes solid)
+
+-- | 'classifyPoint' for a key of either family. A side key is classified
+-- against its 'Solid'. A corner key is classified against the union of its
+-- pieces: exterior when no piece holds the point, boundary when it lies on a
+-- piece's external plane, and interior otherwise, which includes a point on a
+-- partition between two pieces.
+classifyKeyPoint ∷ ShapeKey → V3 → PointClass
+classifyKeyPoint (SideKey shape) point = classifyPoint (shapeSolid shape) point
+classifyKeyPoint key@(CornerKey _) point
+  | null holding = Exterior
+  | any (`pieceOnSurface` point) holding = Boundary
+  | otherwise = Interior
+  where
+    holding = filter (`pieceContains` point) (convexPieces key)
 
 -- | A ray: an origin and a nonzero direction. Obtain one with 'mkRay'.
 --
@@ -434,29 +481,95 @@ castSegment solid start end
   | start == end = Left ZeroLengthDirection
   | otherwise = Right (cast solid start (end `minus` start) (Just 1))
 
-cast ∷ Solid → V3 → V3 → Maybe Rational → Maybe RayHit
-cast solid origin direction limit
+-- | For each plane: the value at the origin and its rate along the direction.
+planeRates ∷ [Plane] → V3 → V3 → [(Rational, Rational)]
+planeRates planes origin direction = [(planeValue plane origin, dot (planeNormal plane) direction) | plane ← planes]
+
+-- | The parameters, over @t >= 0@ and up to the limit if any, at which a ray is
+-- inside every closed half-space of a bounded convex region: the first and the
+-- last, or 'Nothing' when the ray misses it.
+rayInterval ∷ [Plane] → V3 → V3 → Maybe Rational → Maybe (Rational, Rational)
+rayInterval planes origin direction limit
   | any outsideParallel constraints = Nothing
   | enter > leave = Nothing
-  | otherwise = Just (RayHit enter point face contact)
+  | otherwise = Just (enter, leave)
   where
-    -- For each plane: value at the origin and its rate along the direction.
-    constraints = [(planeValue plane origin, dot (planeNormal plane) direction) | plane ← solidPlanes solid]
+    constraints = planeRates planes origin direction
     outsideParallel (c, s) = s == 0 && c > 0
     entries = [negate c / s | (c, s) ← constraints, s < 0]
     exits = [negate c / s | (c, s) ← constraints, s > 0] <> maybe [] pure limit
     enter = maximum (0 : entries)
     leave = if null exits then enter else minimum exits
-    point = origin `plus` scaleBy enter direction
+
+cast ∷ Solid → V3 → V3 → Maybe Rational → Maybe RayHit
+cast solid origin direction limit = fmap hit (rayInterval (solidPlanes solid) origin direction limit)
+  where
+    constraints = planeRates (solidPlanes solid) origin direction
     inPlane = any (\(c, s) → s == 0 && c == 0) constraints
-    startsInside = enter == 0 && all (\(c, _) → c < 0) constraints
-    contact
-      | startsInside = StartsInside
-      | enter < leave && not inPlane = Enters
-      | otherwise = Grazes
-    containing = [candidate | candidate ← solidFaces solid, planeValue (facePlane candidate) point == 0]
-    facing candidate = dot (planeNormal (facePlane candidate)) direction < 0
-    face = case contact of
-      StartsInside → Nothing
-      Enters → listToMaybe (filter facing containing)
-      Grazes → listToMaybe containing
+    hit (enter, leave) = RayHit enter point face contact
+      where
+        point = origin `plus` scaleBy enter direction
+        startsInside = enter == 0 && all (\(c, _) → c < 0) constraints
+        contact
+          | startsInside = StartsInside
+          | enter < leave && not inPlane = Enters
+          | otherwise = Grazes
+        containing = [candidate | candidate ← solidFaces solid, planeValue (facePlane candidate) point == 0]
+        facing candidate = dot (planeNormal (facePlane candidate)) direction < 0
+        face = case contact of
+          StartsInside → Nothing
+          Enters → listToMaybe (filter facing containing)
+          Grazes → listToMaybe containing
+
+-- | 'castRay' for a key of either family. A side key is cast against its
+-- 'Solid'. A corner key is cast against the union of its pieces, with the same
+-- rules applied to the closed union and not to a piece:
+--
+-- * The first contact is the earliest parameter at which any piece is met. An
+--   origin strictly inside the union, a point on a partition included, is
+--   'StartsInside' at @t = 0@.
+-- * The contact is 'Enters' when the ray goes on into the interior of the union
+--   from the first contact, which it does unless it lies in the plane of an
+--   external facet there, or touches the union at that one parameter. The face
+--   is the first facet of 'boundaryFaces' that contains the point and that the
+--   ray moves against. Two facets in one plane are told apart by the polygon,
+--   not by the plane.
+-- * Otherwise it 'Grazes', reporting the first facet of 'boundaryFaces' that
+--   contains the point.
+--
+-- A partition between pieces is no facet: a ray crossing one meets neither an
+-- exit nor an entry, and a ray in its plane is inside the solid.
+castKeyRay ∷ ShapeKey → Ray → Maybe RayHit
+castKeyRay (SideKey shape) ray = castRay (shapeSolid shape) ray
+castKeyRay key (Ray origin direction) = case sortOn fst (mapMaybe interval (convexPieces key)) of
+  [] → Nothing
+  (enter, firstLeave) : later → Just (hit enter (mergedEnd firstLeave later))
+  where
+    interval piece = rayInterval (piecePlanes piece) origin direction Nothing
+    -- The last parameter of the run of intervals that touch the first.
+    mergedEnd leave ((start, end) : rest) | start <= leave = mergedEnd (max leave end) rest
+    mergedEnd leave _ = leave
+    hit enter leave = RayHit enter point face contact
+      where
+        point = origin `plus` scaleBy enter direction
+        facets = externalFacets key
+        contact
+          | enter == 0 && classifyKeyPoint key origin == Interior = StartsInside
+          | enter < leave && not (any slidesFrom facets) = Enters
+          | otherwise = Grazes
+        -- The ray lies in the facet's plane and along the facet from the hit.
+        slidesFrom (candidate, piece) =
+          dot (planeNormal (facePlane candidate)) direction == 0
+            && planeValue (facePlane candidate) origin == 0
+            && maybe False (\(start, end) → start <= enter && enter < end) (interval piece)
+        containing =
+          [ candidate
+          | (candidate, piece) ← facets
+          , planeValue (facePlane candidate) point == 0
+          , pieceContains piece point
+          ]
+        facing candidate = dot (planeNormal (facePlane candidate)) direction < 0
+        face = case contact of
+          StartsInside → Nothing
+          Enters → listToMaybe (filter facing containing)
+          Grazes → listToMaybe containing
