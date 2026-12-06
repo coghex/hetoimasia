@@ -486,7 +486,7 @@ bank or budget figure is added.
 | --- | --- |
 | `genMaterialName` | One total mapping from the caller's material type `m` (`Bounded`, `Enum`, consecutive) to material identifiers, by the identifier rules of a recipe's materials. The declared materials are every value of `m`, in the type's order, so the list never depends on what a chunk emits. |
 | `genBelowMaterial` | The one material of every cell below `genLowest`, as a full block. |
-| `genLowest`, `genHighest` | Below the lowest level everything is the named material; at and above the highest everything is air. Both are in the supported levels (a level or one past the highest) and the lowest is not above the highest. |
+| `genLowest`, `genHighest` | Below the lowest level everything is the named material; at and above the highest everything is air. The lowest is a supported level and the highest a supported level or one past the highest (an exclusive endpoint); the lowest is not above the highest. |
 | `genSkyLevel` | For a column, the level at and above which that column is air. |
 | `genChunk` | For a chunk and one of its columns (local x and y), the column's stretches. |
 
@@ -509,7 +509,7 @@ that names a material its type lacks or a shape `GeneratedShape` lacks does not 
 | `mkGenerated` | `GeneratedTooManyMaterials` | More than 4,095 materials; counted before any is named |
 | | `GeneratedInvalidMaterialId`, `GeneratedDuplicateMaterialId` | The mapping yields an invalid or a repeated identifier, at that position of the type's values |
 | | `GeneratedBelowMaterialUnlisted` | The below material's `Enum` position is outside the declared list |
-| | `GeneratedLowestOutside`, `GeneratedHighestOutside`, `GeneratedLowestAboveHighest` | A level outside the supported levels, or the lowest above the highest |
+| | `GeneratedLowestOutside`, `GeneratedHighestOutside`, `GeneratedLowestAboveHighest` | A lowest level that is not a supported level, a highest beyond one past the highest supported level, or the lowest above the highest |
 | `packChunk` | `ChunkOutsideSupported` | The region is outside the supported levels or columns |
 | (each names the column, in column order, the first one failing) | `SkyOutsideLevels` | The column's sky level is below the lowest or above the highest level |
 | | `StretchesPastTop` | The stretches pass the chunk's 32 levels |
@@ -550,7 +550,7 @@ chunks:
 
 State, ownership and lifetime: none. A `GeneratedSource` and a `PackedChunk` are
 immutable; the caller owns the `Chunks` it holds, and a chunk is meaningful only against
-the source that packed it. Connectivity and discovery over a function source are not
+the source that packed it: a read refuses a chunk whose source declared other materials, another below material or other levels, and names it as missing (the function itself is not compared, so two sources declared alike must not share chunks). Connectivity and discovery over a function source are not
 provided: the recipe compiler's input type is the recipe `Source`, which a function
 source is not.
 
