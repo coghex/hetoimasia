@@ -41,6 +41,9 @@ module Test.TerrainRuntime.Store.Harness
   , reclaimAll
   , reclaimAllWithin
   , checkH
+  , marksH
+  , candidateMarksH
+  , markedAt
 
     -- * Records
   , readAll
@@ -65,10 +68,11 @@ module Test.TerrainRuntime.Store.Harness
 import Control.Monad (foldM)
 import qualified Data.ByteString as BS
 import qualified Data.Map.Strict as Map
+import qualified Data.Set as Set
 import Data.Word (Word64, Word8)
 import Hetoimasia.Terrain.Cell (Column, mkColumn)
 import Hetoimasia.Terrain.Connectivity (mkComponentKey)
-import Hetoimasia.Terrain.Coordinate (TileCoord, tileCoord)
+import Hetoimasia.Terrain.Coordinate (RegionCoord, TileCoord, tileCoord)
 import Hetoimasia.Terrain.Discovery
   ( Authority (..)
   , Header (..)
@@ -261,13 +265,51 @@ commitDelta h cls d = do
     _ → Right (h', out)
 
 -- | The caller's protocol after a commit: maintenance until there is room for one more edit.
+-- A fold or a spill changes no region's mark: each is checked against the marks before it.
 foldHeld ∷ H → Either String H
 foldHeld h
   | not (upkeepOwed (hStore h)) = Right h
   | otherwise =
       fillWith h (planMaintenance (hStore h)) >>= \case
-        (Planned plan, _, _) → commitPlan h plan >>= foldHeld
+        (Planned plan, _, _) → commitPlan h plan >>= \h' → sameMarks "maintenance" h h' >> foldHeld h'
         (other, _, _) → Left ("no maintenance made room for an edit: " <> take 300 (show other))
+
+-- | The marks of two committed versions are the same. A store a test has damaged on purpose, which the reference cannot walk, is
+-- for that test's own checks.
+sameMarks ∷ String → H → H → Either String ()
+sameMarks what h h' = case (marksH h, marksH h') of
+  (Right before, Right after)
+    | before /= after → Left (what <> " changed the marks of the regions from " <> show (Set.toList before) <> " to " <> show (Set.toList after))
+  _ → Right ()
+
+-- | The regions the committed version marks, walked over the disk's pages by the reference parser.
+marksH ∷ H → Either String (Set.Set (Integer, Integer, Integer))
+marksH h = markedRegionsAt a (siSource (hIdent h)) (diskRead (hDisk h)) (committedRoot (hStore h) TreeLinks)
+  where
+    ArenaId a = siArena (hIdent h)
+
+-- | The regions a live build's private candidate marks, or 'Nothing' when no build is live.
+candidateMarksH ∷ H → Maybe (Either String (Set.Set (Integer, Integer, Integer)))
+candidateMarksH h = case rPrivate (storeRoots (hStore h)) of
+  Building _ next _ → Just (markedRegionsAt a (siSource (hIdent h)) (diskRead (hDisk h)) (pinRootOf TreeLinks next))
+  _ → Nothing
+  where
+    ArenaId a = siArena (hIdent h)
+
+-- | Whether a region is marked at the version a reader pinned: the production point lookup, the window filling one page at a time from the
+-- disk.
+markedAt ∷ H → ReaderToken → RegionCoord → Either String Bool
+markedAt h tok region = either (const (Left "the reader is stale")) (\w → go w (0 ∷ Int)) (readerWindow (hStore h) tok)
+  where
+    total = cfgUsablePages (hCfg h)
+    go w n
+      | n > 200 = Left "the read did not settle"
+      | otherwise = case readerRegionMarked (hStore h) tok w region of
+          Read c → Right c
+          ReadNeeds p → case diskRead (hDisk h) p of
+            Nothing → Left ("page not on disk " <> show p)
+            Just bs → either (Left . ("refused " <>) . show) (\w' → go w' (n + 1)) (windowInsert total p bs w)
+          other → Left (show other)
 
 runPlanned ∷ H → Planned → Either String (H, Outcome)
 runPlanned h p = case p of
@@ -293,7 +335,7 @@ reclaimAllWithin limit = go 0
       | otherwise = do
           (p, _, _) ← fillWith h (planMaintenance (hStore h))
           case p of
-            Planned plan → commitPlan h plan >>= \h' → go (n + 1) h'
+            Planned plan → commitPlan h plan >>= \h' → sameMarks "reclamation" h h' >> go (n + 1) h'
             NoWork → Right (h, n)
             BlockedByReader {} → Right (h, n)
             Refused r → Left ("reclaim refused: " <> show r)

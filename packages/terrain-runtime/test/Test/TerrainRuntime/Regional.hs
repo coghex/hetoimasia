@@ -847,6 +847,7 @@ buildPressureSpec =
               BNoted h → pure (b', Left ("noted " <> show h))
               BBlocked wait → atomically wait >> toEnd st b'
               BDone copies → pure (b', Right copies)
+              BEdited _ → pure (b', Left "an edited probe")
               BPressed busy → pure (b', Left ("pressed " <> show busy))
               BFailed h → pure (b', Left ("failed " <> show h))
               BDrained → pure (b', Left "drained")
@@ -888,6 +889,7 @@ buildPressureSpec =
       BBlocked _ → "blocked"
       BPressed b → "pressed " <> show b
       BDone _ → "done"
+      BEdited _ → "edited"
       BFailed h → "failed " <> show h
       BDrained → "drained"
 
@@ -947,6 +949,7 @@ driveBuild io st b0 look = go b0
         BNoted _ → go b'
         BBlocked wait → atomically wait >> go b'
         BDone copies → pure (b', Right copies)
+        BEdited _ → pure (b', Left "an edited probe")
         BPressed busy → pure (b', Left ("pressed " <> show busy))
         BFailed h → pure (b', Left ("failed " <> show h))
         BDrained → pure (b', Left "drained")

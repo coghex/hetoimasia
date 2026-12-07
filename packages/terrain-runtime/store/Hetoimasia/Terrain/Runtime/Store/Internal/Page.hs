@@ -384,6 +384,8 @@ validateSeparator total tree k = case tree of
   TreePending → ok (decodeBound k /= Nothing)
   TreeOrder | not (isAreaKey k) → ok (decodeBound k /= Nothing || decodeAreaGroup k /= Nothing || isAreaCellKey k)
   TreeWork → ok (decodeWorkKey k /= Nothing || privatePageOf total k /= Nothing)
+  -- the links tree's keys are a node's or a region's mark's
+  TreeLinks → ok (decodeKey tree k /= Nothing || decodeMarkKey k /= Nothing)
   _ → ok (decodeKey tree k /= Nothing)
   where
     ok b = if b then Right () else Left MalformedKey

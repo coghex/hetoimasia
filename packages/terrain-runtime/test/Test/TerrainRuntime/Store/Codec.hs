@@ -25,7 +25,7 @@ import Hetoimasia.Terrain.Cell (Cell (..), mkMaterialId, MaterialId)
 import Hetoimasia.Terrain.Discovery (Area (..), Authority (..), Boundary (..), Header (..), Node (..), ReadSet (..), Record (..), RecordKey (..), Root (..), RunBody (..), RunValue (..), runRecord)
 import Hetoimasia.Terrain.Shape (mkCornerMask)
 import Hetoimasia.Terrain.Connectivity (Axis (..), mkComponentKey)
-import Hetoimasia.Terrain.Coordinate (TileCoord (..), axisFromInteger)
+import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord (..), axisFromInteger)
 import Hetoimasia.Terrain.Palette (Palette, emptyPalette, internMaterial, packCell, packedBits)
 import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Crc32c (crc32c)
@@ -39,7 +39,7 @@ import qualified Hetoimasia.Terrain.Discovery as D
 import qualified Hetoimasia.Terrain.Discovery.Stored as Stored
 import Hetoimasia.Terrain.Runtime.Store.Internal.Ranges (Field (..), fieldRange)
 import Hetoimasia.Terrain.Runtime.Store.Internal.WorkRecords (decodeWork, encodeWork)
-import Hetoimasia.Terrain.Runtime.Store.Internal.Records (decodeKey, decodeValue, encodeBound, encodeKey, encodeValue, levelMaxExclusive, levelMin, retiredKey, storableRecord, treeOfKey, versionKey)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Records (decodeKey, decodeMarkKey, decodeMarkValue, decodeValue, encodeBound, encodeKey, encodeValue, levelMaxExclusive, markKey, markValue, levelMin, retiredKey, storableRecord, treeOfKey, versionKey)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Tree
 import Test.Hspec
 import Test.TerrainRuntime.Store.Harness
@@ -57,6 +57,10 @@ airV hi = BS.snoc (bias hi) 0
 maskV ∷ Integer → Word8 → ByteString
 maskV hi m = BS.append (bias hi) (BS.pack [1, m])
 
+-- | The key of a region's mark from the documented layout: the tag 0xFF, the region's three coordinates and zeros to a link key's 52 bytes.
+markK ∷ Integer → Integer → Integer → ByteString
+markK x y z = BS.concat [BS.singleton 0xFF, bias x, bias y, bias z, BS.replicate 27 0]
+
 -- | A page, built from the documented layout alone.
 buildPage ∷ Word64 → Word64 → Word64 → Word8 → Word8 → Word8 → Int → ByteString → ByteString
 buildPage arena source no kind tree level count payload =
@@ -64,7 +68,7 @@ buildPage arena source no kind tree level count payload =
       header =
         BS.concat
           [ BC.pack "HTRP"
-          , le16' 4
+          , le16' 5
           , BS.pack [kind, tree]
           , le64' arena
           , le64' source
@@ -171,6 +175,8 @@ holding palette field = case field of
   ClassMembers → [\n → leaf 1 (BS.concat [BS.singleton 1, bias 0, bias 0, bias 0, BS.replicate 27 0]) (BS.concat [BS.singleton 0, be64' (fromInteger n), BS.singleton 0])]
   BoundaryCount → [\n → leaf order (BS.cons 2 (bias 0)) (be64' (fromInteger n)), \n → leaf order (BS.pack [8, 0, 0, 0, 0, 0, 0, 0, 0]) (be64' (fromInteger n))]
   BoundaryChange → [\n → leaf held (BS.cons 2 (bias 0)) (le32' (fromInteger n))]
+  RegionColumn → [\n → leaf 1 (markK n 0 0) BS.empty, \n → leaf 1 (markK 0 n 0) BS.empty, \n → parts 1 (markK n 0 0), \n → parts 1 (markK 0 n 0)]
+  RegionLevel → [\n → leaf 1 (markK 0 0 n) BS.empty, \n → parts 1 (markK 0 0 n)]
   CountedLinks → [\n → leaf work (BS.concat [BS.pack [5, 1], bias 0, bias 0, bias 0, BS.replicate 27 0]) (be64' (fromInteger n))]
   ProgressChunk → [\n → leaf work (BS.cons 0 (be64' (fromInteger n))) (BS.replicate 64 0)]
   QueuePlace → [\n → leaf work (BS.cons 3 (be64' (fromInteger n))) (BS.concat [bias 0, bias 0, bias 0]), \n → at (Stored.Walk 0 (fromInteger n) 0), \n → at (Stored.Seed 0 0 (fromInteger n))]
@@ -250,7 +256,7 @@ spec = describe "the private page codec against independent bytes" $ do
       BS.length runPage `shouldBe` 4096
       -- header fields at their documented offsets
       BS.take 4 runPage `shouldBe` BC.pack "HTRP"
-      getLe16' runPage 4 `shouldBe` 4
+      getLe16' runPage 4 `shouldBe` 5
       (BS.index runPage 6, BS.index runPage 7, BS.index runPage 32) `shouldBe` (1, 0, 0)
       (getLe64' runPage 8, getLe64' runPage 16, getLe64' runPage 24) `shouldBe` (1, 7, 0)
       (getLe16' runPage 34, getLe16' runPage 36) `shouldBe` (1, 40 + 2 + 24 + 9)
@@ -293,6 +299,33 @@ spec = describe "the private page codec against independent bytes" $ do
           links = [KeyLink (srcNodeWith), KeyLink (RunNode (columnAt 0 0) 0), KeyLink (RunNode (columnAt 0 0) (-1)), KeyLink (RunNode (columnAt (-1) 5) 3)]
       forM_ [runs, todos, links] $ \ks →
         map snd (sort [(encodeKey k, k) | k ← ks]) `shouldBe` sort ks
+  describe "a region's mark" $
+    it "is a 52-byte key of the tag 0xFF that a leaf and an internal page both hold for a supported region, with an empty value and nothing else" $ do
+      let ok = either (const False) (const True)
+          page = decodePage ident0 total (PageNo 5)
+          asLeaf k v = ok (page (buildPage 1 7 5 1 1 0 1 (leafPayload [(k, v)])))
+          asSeparator k = ok (page (buildPage 1 7 5 2 1 1 1 (BS.concat [BS.singleton (fromIntegral (BS.length k)), k, le64' 9, le32' 0])))
+          wide = 2 ^ (58 ∷ Int)
+          high = 2 ^ (57 ∷ Int)
+          supported = [(0, 0, 0), (-1, -1, -1), (wide - 1, wide - 1, high - 1), (negate wide, negate wide, negate high)]
+          unsupported = [(wide, 0, 0), (0, wide, 0), (0, 0, high), (negate wide - 1, 0, 0), (0, negate wide - 1, 0), (0, 0, negate high - 1)]
+          here = markK 0 0 0
+      -- a supported region is a key both where a leaf holds it and where an internal page separates by it
+      [(asLeaf (markK x y z) BS.empty, asSeparator (markK x y z)) | (x, y, z) ← supported] `shouldBe` replicate 4 (True, True)
+      -- a mark carries no value
+      [asLeaf here v | v ← [BS.pack [0], BS.pack [1], le16' 1]] `shouldBe` [False, False, False]
+      -- a region with a cell that is no tile is refused in both places
+      [(asLeaf (markK x y z) BS.empty, asSeparator (markK x y z)) | (x, y, z) ← unsupported] `shouldBe` replicate 6 (False, False)
+      -- so is a key of another length, or a nonzero byte in the padding after the coordinates
+      let malformed = [BS.take 51 here, BS.snoc here 0, BS.concat [BS.take 51 here, BS.singleton 1], BS.concat [BS.take 25 here, BS.singleton 1, BS.drop 26 here]]
+      [(asLeaf k BS.empty, asSeparator k) | k ← malformed] `shouldBe` replicate 4 (False, False)
+      -- the key sorts after every key of a node
+      [BS.cons t (BS.replicate 51 0xFF) < here | t ← [0 .. 4]] `shouldBe` replicate 5 True
+      -- the store's own codec agrees with the layout and round-trips a mark
+      markKey (RegionCoord 3 (-4) 5) `shouldBe` markK 3 (-4) 5
+      decodeMarkKey (markK 3 (-4) 5) `shouldBe` Just (RegionCoord 3 (-4) 5)
+      (decodeMarkValue markValue, BS.null markValue) `shouldBe` (Just (), True)
+      map decodeMarkKey malformed `shouldBe` replicate 4 Nothing
   describe "boundary-sized valid encodings" $ do
     it "fills a page to exactly its payload and refuses one byte more" $ do
       let entry k = (BS.concat [BS.singleton 1, bias 0, bias 0, bias (fromIntegral k), BS.replicate 27 0], BS.concat [BS.singleton 0, be64' 1, BS.singleton 0])
@@ -333,8 +366,11 @@ spec = describe "the private page codec against independent bytes" $ do
       let check ∷ String → ByteString → PageError → Expectation
           check name bs e = (name, decode (reseal bs)) `shouldBe` (name, Left e)
       check "magic" (mutate 0 (+ 1) runPage) BadMagic
-      -- version 4 replaces version 3 for every page: the old version and an unknown one are refused, with no reader of either
-      forM_ [0, 1, 2, 3, 5, 65535] $ \v → check ("version " <> show v) (setBytes 4 (le16' v) runPage) (UnsupportedVersion v)
+      -- the independent parser agrees: the page of this version, and the same page re-sealed as version 4, which it refuses
+      either id (const "accepted") (parsePage 1 7 runPage) `shouldBe` "accepted"
+      either id (const "accepted") (parsePage 1 7 (reseal (setBytes 4 (le16' 4) runPage))) `shouldBe` "version"
+      -- version 5 replaces version 4 for every page: the old version and an unknown one are refused, with no reader of either
+      forM_ [0, 1, 2, 3, 4, 6, 65535] $ \v → check ("version " <> show v) (setBytes 4 (le16' v) runPage) (UnsupportedVersion v)
       check "kind" (mutate 6 (const 9) runPage) (UnsupportedKind 9)
       check "kind zero" (mutate 6 (const 0) runPage) (UnsupportedKind 0)
       check "tree" (mutate 7 (const 9) runPage) (UnsupportedTree 9)

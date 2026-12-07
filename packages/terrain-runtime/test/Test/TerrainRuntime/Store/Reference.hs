@@ -47,6 +47,10 @@ module Test.TerrainRuntime.Store.Reference
     -- * Traversal
   , TreeWalk (..)
   , walkTree
+
+    -- * The regions an explicit edit has marked
+  , markedRegions
+  , markedRegionsAt
   , Ownership (..)
   , ownership
   ) where
@@ -174,7 +178,7 @@ data RefPage = RefPage
   }
   deriving stock (Eq, Show)
 
--- | Parse a page by the documented layout: magic, version 4, kind, tree, the arena
+-- | Parse a page by the documented layout: magic, version 5, kind, tree, the arena
 -- and source identities, the page's own number, level, count, payload end and the
 -- checksum of the first 4,092 bytes.
 parsePage ∷ Word64 → Word64 → ByteString → Either String RefPage
@@ -182,7 +186,7 @@ parsePage arena source bs
   | BS.length bs /= 4096 = Left "length"
   | getLe32' bs 4092 /= refCrc32c (BS.take 4092 bs) = Left "checksum"
   | BS.take 4 bs /= BC.pack "HTRP" = Left "magic"
-  | getLe16' bs 4 /= 4 = Left "version"
+  | getLe16' bs 4 /= 5 = Left "version"
   | getLe64' bs 8 /= arena = Left "arena"
   | getLe64' bs 16 /= source = Left "source"
   | otherwise = do
@@ -271,6 +275,28 @@ walkTree arena source rd (Just root) = go root Nothing Nothing Nothing True
     nextSep i es hi = if i + 1 < length es then Just (fst (es !! (i + 1))) else hi
     strictly ks = and (zipWith (<) ks (drop 1 ks))
     inside lo hi ks = all (\k → maybe True (<= k) lo && maybe True (k <) hi) ks
+
+-- | The regions a links tree's leaves mark, read by the documented layout alone: its keys of the tag 0xFF, a region's three biased
+-- coordinates and zeros to a link key's 52 bytes, each with an empty value. Any other key of that tag is a violation.
+markedRegions ∷ [(ByteString, ByteString)] → Either String (Set.Set (Integer, Integer, Integer))
+markedRegions links = Set.fromList <$> sequence [mark k v | (k, v) ← links, not (BS.null k), BS.index k 0 == 0xFF]
+  where
+    mark k v
+      | BS.length k /= 52 = Left ("a mark key of " <> show (BS.length k) <> " bytes")
+      | BS.any (/= 0) (BS.drop 25 k) = Left "a mark key that does not end in zeros"
+      | not (BS.null v) = Left ("a mark with a value of " <> show (BS.length v) <> " bytes")
+      | otherwise = Right (biased 1, biased 9, biased 17)
+      where
+        biased o = toInteger (getBe64' k o) - 2 ^ (63 ∷ Int)
+
+-- | 'markedRegions' of the links tree under a root, walked over the pages the disk holds. A tree that cannot be walked (a missing or
+-- unparsable page) is a violation, never an empty set.
+markedRegionsAt ∷ Word64 → Word64 → (PageNo → Maybe ByteString) → Maybe PageNo → Either String (Set.Set (Integer, Integer, Integer))
+markedRegionsAt arena source rd root = case twViolations walked of
+  [] → markedRegions (twLeaves walked)
+  vs → Left (unlines (take 4 vs))
+  where
+    walked = walkTree arena source rd ((\(PageNo p) → p) <$> root)
 
 -- | The partition of the page space the store claims, found from the disk.
 data Ownership = Ownership

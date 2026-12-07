@@ -336,6 +336,7 @@ module Hetoimasia.Terrain.Discovery
   , candidateKnowledge
   , candidateFrontierOnly
   , candidateReport
+  , candidateEdited
   , Report (..)
   , StageOutcome (..)
   , stageRemoval
@@ -370,6 +371,7 @@ module Hetoimasia.Terrain.Discovery
   , stepClosureTraced
   , stepClosureWithin
   , stageClosure
+  , sealingEdited
   , WorkKey (..)
   , WorkRecord
   , recordBounds

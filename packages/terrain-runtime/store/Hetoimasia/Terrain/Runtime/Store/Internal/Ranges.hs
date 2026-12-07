@@ -90,6 +90,10 @@ data Field
     BoundaryCount
   | -- | A change of such a count that is held.
     BoundaryChange
+  | -- | The x or y of a region a mark names: each of its 16 columns a supported one ('decodeMarkKey').
+    RegionColumn
+  | -- | The z of a region a mark names: each of its 32 levels a supported one.
+    RegionLevel
   | -- | The link records counted for a class.
     CountedLinks
   | -- | A value of a build's control record.
@@ -152,6 +156,8 @@ fieldRange = \case
   ClassMembers → (1, maxRecords)
   BoundaryCount → (1, maxRecords)
   BoundaryChange → (negate maxChange, maxChange)
+  RegionColumn → (negate (worldEnd `div` 16), worldEnd `div` 16 - 1)
+  RegionLevel → (negate (worldEnd `div` 32), worldEnd `div` 32 - 1)
   CountedLinks → (1, maxRecords)
   ProgressChunk → (0, 4)
   QueuePlace → (0, maxRecords)

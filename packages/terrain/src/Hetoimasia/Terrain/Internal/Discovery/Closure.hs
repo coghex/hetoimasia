@@ -55,6 +55,7 @@ module Hetoimasia.Terrain.Internal.Discovery.Closure
   , stepClosureTraced
   , stepClosureWithin
   , stageClosure
+  , sealingEdited
   ) where
 
 import Control.Monad (ap, forM_, when)
@@ -230,7 +231,9 @@ closureCandidate hdr work = do
           , reportNewlyKnown = [RebuiltNode (authContent (hAuthority next)) (boxTile anchor) True | anchor ← gained]
           , reportPendingAfter = pendingObligations next
           }
-  pure (Candidate (progressBase progress) next writes True (not (null gained)) report)
+  -- an entry changes its cell exactly when its final cell is not the one observed: a preparation begins only for a request
+  -- whose every observation is the cell the records resolve
+  pure (Candidate (progressBase progress) next writes True (not (null gained)) report (sealingEdited (progressEntries progress)))
   where
     gains after acc = case workAbove work after of
       WorkFound (key@(WorkGain anchor), _) → gains key (anchor : acc)
@@ -240,6 +243,12 @@ closureCandidate hdr work = do
       closureOutput hdr work taken >>= \case
         Just (write, further) → outputs further (write : acc)
         Nothing → Right (reverse acc)
+
+-- | The tiles a sealing replacement changes, in tile order: the entries whose final cell is not the cell observed. A preparation
+-- begins only for a request whose every observation is exactly the cell the records resolve at its base ('stageReplacement'
+-- answers any other stale), so an entry changes its cell exactly when its final cell differs from its observation.
+sealingEdited ∷ [CellReplacement] → [TileCoord]
+sealingEdited entries = [replaceTile e | e ← sortOn replaceTile entries, replaceFinal e /= replaceObserved e]
 
 -- | The digest of one write and of one gaining class: a hash of what is written. The control
 -- record holds their sums, which bind a finished preparation to exactly its outputs.

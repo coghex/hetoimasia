@@ -91,6 +91,7 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Plan
   , planDelta
   , planDeltaWith
   , planDeltaPinned
+  , planDeltaMarking
   , planReclaimWith
   , planReclaimPinned
   , planMaintenancePinned
@@ -118,6 +119,7 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Plan
   , missingPage
   , areaProgress
   , lookupRecord
+  , regionMarked
   , floorRun
   , RangeStart (..)
   , rangeRecords
@@ -137,7 +139,7 @@ import qualified Data.Set as Set
 import Data.Word (Word16, Word32, Word64)
 import Hetoimasia.Terrain.Cell (Column)
 import Hetoimasia.Terrain.Connectivity (Axis)
-import Hetoimasia.Terrain.Coordinate (TileCoord (..), axisValue)
+import Hetoimasia.Terrain.Coordinate (RegionCoord, TileCoord (..), axisValue)
 import qualified Hetoimasia.Terrain.Discovery as Discovery (entryBytes)
 import Hetoimasia.Terrain.Discovery
   ( Area (..)
@@ -823,11 +825,15 @@ planDeltaWith bounds cfg ident roots = planDeltaPinned bounds cfg ident roots []
 -- page the plan is about to write is proven unreachable from the committed roots and
 -- from every one of these before it is numbered into the plan.
 planDeltaPinned ∷ Bounds → StoreConfig → StoreIdentity → Roots → [Pins] → Window → TxClass → Delta → Planned
-planDeltaPinned bounds cfg ident roots pins = planRecords bounds cfg ident roots pins ApplyWrites
+planDeltaPinned bounds cfg ident roots pins = planDeltaMarking bounds cfg ident roots pins []
 
--- | What a plan stages: the committed record trees by a delta's writes or by folding held boundary changes into the order, or a step of
--- a closure's preparation, which changes no committed record tree.
-data Staging = ApplyWrites | FoldPending !Int | Prepare !Preparation
+-- | 'planDeltaPinned' of an explicit edit, which also marks the regions of the cells it changes ('markRegions').
+planDeltaMarking ∷ Bounds → StoreConfig → StoreIdentity → Roots → [Pins] → [RegionCoord] → Window → TxClass → Delta → Planned
+planDeltaMarking bounds cfg ident roots pins marks = planRecords bounds cfg ident roots pins (ApplyWrites marks)
+
+-- | What a plan stages: the committed record trees by a delta's writes, with the marks of the regions an explicit edit changes a cell
+-- of, or by folding held boundary changes into the order, or a step of a closure's preparation, which changes no committed record tree.
+data Staging = ApplyWrites ![RegionCoord] | FoldPending !Int | Prepare !Preparation
 
 -- | One step of a preparation: what the candidate's record trees take, the entries it writes or deletes in 'TreeWork', what it has then
 -- taken of the private records, and the pages an ended build gives back.
@@ -838,8 +844,9 @@ data Preparation = Preparation
   , prepReleased ∷ [PageNo]
   }
 
--- | What a step does to the candidate. The first begins it for a request.
-data CandidateStep = CandidateBegins ShortByteString | CandidateKept | CandidateTakes [(RecordKey, Maybe Record)] | CandidateFolds !Int
+-- | What a step does to the candidate. The first begins it for a request, and writes into the candidate the marks of the regions the
+-- request changes a cell of, so that the switch publishes them with its cells and writes no page.
+data CandidateStep = CandidateBegins ShortByteString ![RegionCoord] | CandidateKept | CandidateTakes [(RecordKey, Maybe Record)] | CandidateFolds !Int
 
 -- | The roots a build adds to those a page must not be reachable from.
 privatePins ∷ Roots → [Pins]
@@ -880,17 +887,20 @@ planRecords bounds cfg ident roots pins staging win0 cls cand = settleAt bounds 
   -- The record trees.
   let edit0 = planEdit bounds overlayBudgetRecord win
       roots0 = Map.fromList [(t, Disk <$> maybe (rootOf roots t) (pinRootOf t) candidate) | t ← recordTrees]
-  (rootsRec, editR, (finished, grown)) ← case staging of
-    ApplyWrites → case applyWrites palette (hRebuilt hdr) edit0 roots0 writes of
+  (rootsApplied, editA, (finished, grown)) ← case staging of
+    ApplyWrites _ → case applyWrites palette (hRebuilt hdr) edit0 roots0 writes of
       -- an admitted edit has room, unless the leaf holds what no edit left there
       Left (OutRefuse (Capacity (UpkeepExceeded _ _))) | rHeld roots <= pendingSoftCap → refuse (Integrity (RecordsContradict TreePending))
       applied → applied
     FoldPending n → unfinished <$> foldPending n edit0 roots0
     Prepare p → case prepCandidate p of
-      CandidateBegins _ → Right (roots0, edit0, (0, 0))
+      CandidateBegins _ _ → Right (roots0, edit0, (0, 0))
       CandidateKept → Right (roots0, edit0, (0, 0))
       CandidateTakes ws → canonicalWrites palette ws >>= applyWrites palette True edit0 roots0
       CandidateFolds n → unfinished <$> foldPending n edit0 roots0
+  -- the marks of the regions an explicit edit changes a cell of, in the transaction that changes it: the edit's own, or a sealing
+  -- replacement's, written into its candidate when the build begins
+  (rootsRec, editR, markWrites) ← markRegions marking rootsApplied editA
   finished' ← counted (maybe (rFinished roots) pinFinished candidate) finished
   -- an edit's header counts the finished obligations its writes leave
   if isNothing preparation && hConsumed next /= finished' then refuse (Invalid UnsupportedRecordKind) else pure ()
@@ -1020,7 +1030,7 @@ planRecords bounds cfg ident roots pins staging win0 cls cand = settleAt bounds 
                 taken = case prepCandidate <$> preparation of
                   Just (CandidateTakes ws) → length ws
                   _ → 0
-            ram ← chargeFor bounds windowN (windowBytes win + windowProbesBytes win + editHeldFactBytes releasedEdit) (editFreshBytes edit1 + editFreshBytes releasedEdit) written (length writes + taken + length entries) (length replacedAll + length replBk) m (windowReadFactBytes win)
+            ram ← chargeFor bounds windowN (windowBytes win + windowProbesBytes win + editHeldFactBytes releasedEdit) (editFreshBytes edit1 + editFreshBytes releasedEdit) written (length writes + taken + markWrites + length entries) (length replacedAll + length replBk) m (windowReadFactBytes win)
             let measure =
                   Measure
                     { mPagesWritten = written
@@ -1036,12 +1046,12 @@ planRecords bounds cfg ident roots pins staging win0 cls cand = settleAt bounds 
                     , mWindowPages = windowN
                     , mRam = ram
                     , mUpdates = dlUpdates cand
-                    , mRecordWrites = length writes
+                    , mRecordWrites = length writes + markWrites
                     , mFreed = length given
                     , mFactBytes = editHeldFactBytes releasedEdit
                     , mOverlayBytes = editFreshBytes edit1 + editFreshBytes releasedEdit
                     }
-            pure (Just (finishPlan ident cls (case staging of ApplyWrites → KindCandidate; _ → KindReclaim) base next' cand encoded measure expected version'))
+            pure (Just (finishPlan ident cls (case staging of ApplyWrites _ → KindCandidate; _ → KindReclaim) base next' cand encoded measure expected version'))
           -- a short reserve is answered by a larger supply, a bounded number of times, then by a shrinkable
           -- capacity result: a legitimate batch is never reported as corruption
           retry ∷ Int → Int → P (Maybe Plan)
@@ -1058,6 +1068,10 @@ planRecords bounds cfg ident roots pins staging win0 cls cand = settleAt bounds 
     protectedFor Ordinary = reservePages
     protectedFor Maintenance = 0
     preparation = case staging of Prepare p → Just p; _ → Nothing
+    marking = case staging of
+      ApplyWrites marks → marks
+      Prepare Preparation {prepCandidate = CandidateBegins _ marks} → marks
+      _ → []
     changesOrder = case staging of FoldPending _ → True; _ → False
     candidate = case (preparation, rPrivate roots) of
       (Just _, Building _ next _) → Just next
@@ -1079,7 +1093,8 @@ planRecords bounds cfg ident roots pins staging win0 cls cand = settleAt bounds 
     prepared p finished' grown work' recRoots encoded = roots
       { rPrivate = case (work', rPrivate roots) of
           (Nothing, _) → NoBuild
-          (_, NoBuild) → Building (case prepCandidate p of CandidateBegins request → request; _ → mempty) (pinsFrom roots) Nothing
+          -- a build begins pinned to the committed roots, with the marks its first step wrote into the candidate
+          (_, NoBuild) → Building (case prepCandidate p of CandidateBegins request _ → request; _ → mempty) (pinsWith (refOf encoded) recRoots (pinsFrom roots)) Nothing
           (_, Building request next taken) → Building request (pinsWith (refOf encoded) recRoots next) {pinFinished = finished'} (maybe taken (Just . counting) (prepTaken p))
           (_, ended) → ended
       }
@@ -1318,6 +1333,24 @@ applyWrites palette rebuilt edit0 roots0 writes = do
           size = maybe 0 (Discovery.entryBytes key)
           totals@(finished', grown') = (finished + isFinished mrec - isFinished old, grown + size mrec - size old)
       foldr seq () changes' `seq` finished' `seq` grown' `seq` Right (Map.insert tree root' roots, edit2, changes', totals)
+
+-- | Mark the regions an explicit edit changes a cell of: each region's mark is looked up, and written where there is none. A mark is
+-- never deleted while the arena is open, so a region marked once stays marked. The roots, the edit and how many marks were written.
+-- A value under a mark's key that is not a mark's contradicts the records.
+markRegions ∷ [RegionCoord] → RecordRoots → Edit → P (RecordRoots, Edit, Int)
+markRegions regions roots0 edit0 = foldM mark (roots0, edit0, 0) (Set.toAscList (Set.fromList regions))
+  where
+    mark (roots, edit, n) region = do
+      let root = join (Map.lookup TreeLinks roots)
+          kb = markKey region
+      (before, edit1) ← phase edit (lookupKeyWith True TreeLinks root kb)
+      case before of
+        Just v
+          | isJust (decodeMarkValue v) → Right (roots, edit1, n)
+          | otherwise → refuse (Integrity (RecordsContradict TreeLinks))
+        Nothing → do
+          (root', edit2) ← phase edit1 (insertAbsentKey TreeLinks root kb markValue)
+          Right (Map.insert TreeLinks root' roots, edit2, n + 1)
 
 -- | Move an area's entries in the boundary order to where its new ends put them. Only a closure writes an area.
 indexArea ∷ TileCoord → Maybe Record → Maybe Record → (Maybe Ref, Edit) → P (Maybe Ref, Edit)
@@ -1798,6 +1831,16 @@ recordAllowed hdr key record = keyOk && recordOk
       _ → True
     generation made = made > Revision 0 && made <= authContent (hAuthority hdr)
 
+-- | Whether a region's mark is present, through a window of the committed or pinned roots: a mark, a confirmed absence (no explicit edit
+-- has changed a cell of the region), or the page it needs. A lookup that finds none reads the nearest leaf on each side before it says so.
+-- A value under a mark's key that is not a mark's contradicts the records.
+regionMarked ∷ Window → (TreeId → Maybe PageNo) → RegionCoord → Either Stop Bool
+regionMarked win rootFor region = do
+  (mv, _) ← runM (lookupKey TreeLinks (fmap Disk (rootFor TreeLinks)) (markKey region)) (newEdit 0 win)
+  case mv of
+    Nothing → Right False
+    Just v → maybe (Left (Contradiction TreeLinks)) (const (Right True)) (decodeMarkValue v)
+
 -- | The replacement run of a column with the greatest lower end at or below a level: its two ends and what it does to its
 -- levels. The boundary between its leaf and the leaf before it is read with it ('boundaryHolds'): runs that overlap there, or that touch and are one
 -- run left unjoined, are an integrity failure at the read that meets them, never an answer.
@@ -1918,7 +1961,8 @@ rangeFold win hdr rootFor tree start limit step initial = do
       pure (False, maybe (encodeKey k) fst (mfilter (isRecord . fst) floorAt))
   -- one entry past the limit is walked to, for the runs tree: it is only checked against the last record handed to the step
   let wanted = if limit <= 0 then 0 else if tree == TreeRuns then limit + 1 else limit
-  (Scan _ _ folded, _) ← runM (foldKeys tree (fmap Disk (rootFor tree)) strict from (if tree == TreeOrder then Just (BS.singleton (areaTag + 1)) else Nothing) wanted entry (Scan 0 Nothing initial)) (newEdit 0 win)
+  -- the links end at the first region's mark: the marks are the store's own and no logical record
+  (Scan _ _ folded, _) ← runM (foldKeys tree (fmap Disk (rootFor tree)) strict from (if tree == TreeOrder then Just (BS.singleton (areaTag + 1)) else if tree == TreeLinks then Just (BS.singleton markTag) else Nothing) wanted entry (Scan 0 Nothing initial)) (newEdit 0 win)
   Right folded
   where
     entry (Scan n previous acc) k v
@@ -1982,6 +2026,8 @@ nextAfter win hdr rootFor after = go (maybe [(TreeRuns, False, BS.empty)] (\k �
       (found, _) ← runM (ceilKey tree strict (fmap Disk (rootFor tree)) from) (newEdit 0 win)
       case found of
         Nothing → go rest
+        -- the regions' marks sort after every link: the last link has passed, and they are the store's own
+        Just (k, _) | tree == TreeLinks, isMarkKey k → go rest
         Just (k, _) → do
           key ← maybe (Left (Contradiction tree)) Right (decodeKey tree k)
           record ← lookupRecord win hdr rootFor key >>= maybe (Left (Contradiction tree)) Right

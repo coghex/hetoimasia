@@ -431,7 +431,8 @@ workOneProbeBytes ∷ Int → Int → Int
 workOneProbeBytes hr hf = (3 * hr + 3 * hf + 2 + maxSpillPages) * probeBytes
 
 -- | The most record writes one transaction stages, the approved figure every explicit-edit bound below is counted from. The worst
--- removal stages 'worstEditWrites' (7), the worst narrowing 'worstNarrowWrites' (8) and the worst certified replacement 'worstPlaceWrites' (8).
+-- removal stages 'worstEditWrites' (7) and the mark of its one region (8), the worst narrowing 'worstNarrowWrites' (8) and the mark of its one
+-- region (9) and the worst certified replacement 'worstPlaceWrites' (8) and the marks of its two regions (10).
 maxEditWrites ∷ Int
 maxEditWrites = 10
 
@@ -449,10 +450,10 @@ pendingSoftCap = maxPendingEntries - 14 * maxEditWrites
 foldUnitEntries ∷ Int
 foldUnitEntries = 64
 
--- | The most records one explicit edit reads: 'worstNarrowReads' (198), which also bounds a removal and a replacement
--- ('worstPlaceReads', 196).
+-- | The most records one explicit edit reads: each region's mark it writes is read first, so a removal reads 'worstEditReads' and one
+-- (198), a narrowing 'worstNarrowReads' and one (199) and a replacement 'worstPlaceReads' and two (198). The most is 199.
 maxEditReads ∷ Int
-maxEditReads = maximum [worstEditReads, worstNarrowReads, worstPlaceReads]
+maxEditReads = maximum [worstEditReads + 1, worstNarrowReads + 1, worstPlaceReads + 2]
 
 -- | The pages a standalone explicit edit (a removal or a narrowing) holds at once. It cannot shrink (it is atomic): its edit is
 -- held whole. At most 'maxEditWrites' writes each read a path of @hrec@ pages and replace at most as many;
