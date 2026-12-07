@@ -75,6 +75,9 @@ module Hetoimasia.Terrain.Internal.Discovery.Core
   , NarrowOutcome (..)
   , stageNarrowing
   , stageNarrowingTraced
+  , ChunkOutcome (..)
+  , stageChunk
+  , stageChunkTraced
   , Halt (..)
   , Step (..)
   , stepDiscovery
@@ -156,13 +159,18 @@ module Hetoimasia.Terrain.Internal.Discovery.Core
   , queryCellClass
   , ObligationState (..)
   , queryObligation
+  , ChunkState (..)
+  , queryChunk
+  , WantedPage (..)
+  , queryWanted
   ) where
 
 import Control.Monad (ap, foldM)
 import Control.Monad.ST (ST)
-import Data.Bits (shiftL, (.&.), (.>>.), (.|.))
+import Data.Bits (clearBit, complement, countTrailingZeros, shiftL, (.&.), (.>>.), (.|.))
 import Data.Array.ST (STUArray, newArray, readArray, runSTUArray, writeArray)
 import Data.Array.Unboxed (Array, UArray, accumArray, elems, listArray, (!))
+import Data.Functor ((<&>))
 import Data.Functor.Identity (Identity (..))
 import Data.Int (Int64)
 import Data.IntMap.Strict (IntMap)
@@ -183,7 +191,7 @@ import Hetoimasia.Terrain.Internal.Changes (Rewrite (..), retainFinal)
 import Hetoimasia.Terrain.Internal.Cell (bottomLevel, topExclusive)
 import Hetoimasia.Terrain.Changes (emptyChanges)
 import Hetoimasia.Terrain.Internal.Shape (CornerMask, ShapeKey, allShapeKeys, cornerMaskValue, resolveCorner)
-import Hetoimasia.Terrain.Coordinate (LocalCoord, RegionCoord, TileCoord (..), axisValue, decomposeTile, localX, localY, localZ, translateTile)
+import Hetoimasia.Terrain.Coordinate (LocalCoord, RegionCoord (..), TileCoord (..), axisValue, decomposeTile, localX, localY, localZ, translateTile)
 import Hetoimasia.Terrain.Internal.Connectivity.Index
   ( Across (..)
   , AcrossKind (..)
@@ -202,12 +210,13 @@ import Hetoimasia.Terrain.Internal.Connectivity.Index
   )
 import Hetoimasia.Terrain.Internal.Coordinate (AxisCoord (..))
 import Hetoimasia.Terrain.Internal.Discovery.Areas
+import Hetoimasia.Terrain.Internal.Discovery.Faces (chunkAcross, facePairs, openingFaceBits, settledPockets)
 import Hetoimasia.Terrain.Internal.Discovery.Grid
 import Hetoimasia.Terrain.Internal.Discovery.Limits
 import Hetoimasia.Terrain.Internal.Discovery.Records
 import Hetoimasia.Terrain.Internal.Discovery.Volume (solidAdded, voidAdded, voidsOverlap)
 import Hetoimasia.Terrain.Internal.Discovery.Work (Piece (..), WorkFetch (..), WorkKey (..), WorkLookup (..), WorkProvider (..), WorkRecord, backingProvider, emptyBacking, workBytes, workKeyBytes)
-import Hetoimasia.Terrain.Internal.Generated (Chunks, GeneratedSource, HeldSource (..), PackedChunk, chunkRegion, generatedHighest, generatedLowest, generatedMaterialList, generatedSky, groundCellAt, heldRegions, holdChunk, noChunks)
+import Hetoimasia.Terrain.Internal.Generated (Chunks, GeneratedSource, HeldSource (..), PackedChunk, chunkRegion, generatedHighest, generatedLowest, generatedMaterialList, generatedSky, groundCellAt, heldRegions, holdChunk, noChunks, regionSupported)
 import Hetoimasia.Terrain.Internal.Pockets (CellClass (..), ChunkPockets, PocketId (..), Pocket (..), cellClass, chunkPockets, pocketList)
 import Hetoimasia.Terrain.Internal.Source (Source, sourceMaterialList)
 import Hetoimasia.Terrain.Geometry (FaceKind (..))
@@ -436,6 +445,8 @@ data Stop
     StopOverflow
   | -- | A private record of a preparation the provider has not supplied.
     StopWork !WorkLookup
+  | -- | A step held to the retained limit once, against what it leaves ('netRetained'), would leave this many bytes.
+    StopRetained !Int
 
 -- | A stop with what the attempt had cost when it happened: the records the
 -- provider had been asked for and the peak accounted scratch. Both are read from
@@ -674,7 +685,32 @@ attempt (M f) = M $ \env p s → case f env p s of
   Right (a, s') → Right (Just a, s')
   -- the provider was asked for what was read before the stop, so those reads stay counted, and the ground read stays traced
   Left (Failure (StopCapacity _ _) reads' _ rs) → Right (Nothing, s {sReads = reads', sChunks = sChunks s <> Set.fromList (readChunks rs)})
+  Left (Failure (StopRetained _) reads' _ rs) → Right (Nothing, s {sReads = reads', sChunks = sChunks s <> Set.fromList (readChunks rs)})
   Left other → Left other
+
+-- | Run a step with the retained limit lifted, then hold the step to it once, against what the candidate leaves: a step that frees
+-- as much as it adds fits a limit already full, and one that grows past it is stopped naming the total it would leave
+-- ('StopRetained'), which a caller can fund. Every other figure is checked at each charge as before. Only a chunk's steps use it.
+netRetained ∷ M a → M a
+netRetained step = retainedLifted step <* holdRetained StopRetained
+
+-- | Run something with the retained limit lifted, every other figure checked at each charge, and the limit restored after it,
+-- unchecked: the caller holds what follows to it.
+retainedLifted ∷ M a → M a
+retainedLifted (M f) = M $ \env p s →
+  let caps = sCaps s
+   in case f env p s {sCaps = caps {capRetained = maxBound}} of
+        Left stop → Left stop
+        Right (a, s') → Right (a, s' {sCaps = caps})
+
+-- | Hold what the candidate leaves to the retained limit now, stopping with the total when it is over.
+holdRetained ∷ (Int → Stop) → M ()
+holdRetained stop = M $ \_ _ s →
+  let caps = sCaps s
+      retained = capBase caps + snd (settleWrites s)
+   in if capRetained caps /= maxBound && retained > capRetained caps
+        then Left (failure (stop retained) s)
+        else Right ((), s)
 
 -- | The record of the least key above a key: one read, ignoring staged writes.
 nextRecord ∷ Maybe RecordKey → M (Maybe (RecordKey, Record))
@@ -1265,7 +1301,8 @@ settleWrites s = (writes, added - removed)
 -- value, or a mask run's.
 tombstoneBytes ∷ S → RecordKey → Int
 tombstoneBytes s k = keyBytes k + entryOverheadBytes + case k of
-  KeyTodo _ → 40
+  -- an obligation is read before it is deleted: an edit's costs 40, a chunk's what its record did
+  KeyTodo _ → maybe 40 recordBytes (join (Map.lookup k (sCache s)))
   KeyRun _ _ → maybe 8 recordBytes (join (Map.lookup k (sCache s)))
   KeyArea _ → 80
   _ → 8
@@ -1458,6 +1495,7 @@ stageEdit work decide env hdr prov0 allow tile@(TileCoord ax ay az) =
     Left (Failure (StopCorrupt i) _ _ rs) → (Left (Corrupt i), rs)
     Left (Failure StopOverflow _ _ rs) → (Left AuthorityOverflow, rs)
     Left (Failure (StopWork _) _ _ rs) → (Left (Corrupt BadAccounting), rs)
+    Left (Failure (StopRetained _) _ _ rs) → (Left (uncurry (CapacityBlocked CapacityRetainedBytes) (editFigures CapacityRetainedBytes)), rs)
     Right (Nothing, s) → (Right EditNothing, readSetOf s)
     Right (Just (flips, joins), s) → (finish s flips joins, readSetOf s)
   where
@@ -1661,6 +1699,7 @@ stageReplacementTraced env hdr prov0 allow entries = case resolveReplacementsOve
     Left (Failure (StopCorrupt i) _ _ rs) → (Left (Corrupt i), placeFacts rs)
     Left (Failure StopOverflow _ _ rs) → (Left AuthorityOverflow, placeFacts rs)
     Left (Failure (StopWork _) _ _ rs) → (Left (Corrupt BadAccounting), placeFacts rs)
+    Left (Failure (StopRetained _) _ _ rs) → (Left (uncurry (CapacityBlocked CapacityRetainedBytes) (figures CapacityRetainedBytes)), placeFacts rs)
     Right (Left (Decided outcome), s) → (Right outcome, placeReadSet s)
     Right (Left (NeedsObligations n), s) → (Left (CapacityBlocked CapacityObligations (fromIntegral (pendingObligations hdr) + n) (limitPendingObligations limits)), placeReadSet s)
     Right (Right placed, s) → (finishPlace caps hdr s placed, placeReadSet s)
@@ -2074,6 +2113,193 @@ editColumn col levels = do
   forM_ news $ \run@(lo, hi, q) → unless (run `elem` olds) (putRec (KeyRun col lo) (runRecord hi q))
 
 -- ---------------------------------------------------------------------------
+-- Processing a chunk
+
+-- | The result of processing a chunk of a function source.
+data ChunkOutcome
+  = -- | Nothing to record: the chunk is recorded as processed already, or none of its pockets has an opening on a face and it
+    -- was not wanted. No candidate, obligation or revision.
+    ChunkUnchanged
+  | -- | The chunk recorded as processed and its want removed, with the obligation that compares its faces and settles its
+    -- pockets when it has either to do. Terrain and knowledge are unchanged.
+    ChunkStaged !Candidate
+  | -- | The chunk's ground, or a record, has not been supplied. Nothing was staged.
+    ChunkSuspended !Lookup
+  | -- | The environment reads a recipe, which has no chunks to process. Nothing was staged.
+    ChunkOverRecipe
+  deriving stock (Eq, Show)
+
+-- | Process one chunk of a function source, staged like an edit. The chunk is recorded as processed when one of its pockets
+-- has an opening on a face, or when it was wanted; its want is then removed. A face it shares with a chunk recorded as processed
+-- before, which has an opening on that face too, is to be compared, and its pockets that open onto the chunk above or below,
+-- where that chunk is not recorded as processed, are to be settled: when there is either, the candidate holds an obligation
+-- naming the chunk, which 'stepDiscovery' works. Only the chunk's own ground and its neighbours' records are read; the
+-- neighbours' ground is read by the obligation. A chunk recorded as processed already, or one with no opening that was not
+-- wanted, is 'ChunkUnchanged'.
+stageChunk ∷ Env → Header → Provider → Allowance → RegionCoord → Either Refusal ChunkOutcome
+stageChunk env hdr prov allow region = fst (stageChunkTraced env hdr prov allow region)
+
+-- | 'stageChunk' and the records the provider answered it, with the chunks it read.
+stageChunkTraced ∷ Env → Header → Provider → Allowance → RegionCoord → (Either Refusal ChunkOutcome, ReadSet)
+stageChunkTraced env hdr prov0 allow region
+  | not (isFunctionEnv env) = (Right ChunkOverRecipe, noReads)
+  | otherwise = case runM (netRetained chunkM) env prov (emptyS caps) of
+      Left (Failure (StopCapacity cap _) _ _ rs) → (Left (uncurry (CapacityBlocked cap) (figures cap)), rs)
+      Left (Failure (StopRetained needed) _ _ rs) → (Left (CapacityBlocked CapacityRetainedBytes needed (capRetained caps)), rs)
+      Left (Failure (StopMissing k) _ _ rs) → (Right (ChunkSuspended k), rs)
+      Left (Failure (StopCorrupt i) _ _ rs) → (Left (Corrupt i), rs)
+      Left (Failure StopOverflow _ _ rs) → (Left AuthorityOverflow, rs)
+      Left (Failure (StopWork _) _ _ rs) → (Left (Corrupt BadAccounting), rs)
+      Right (Nothing, s) → (Right ChunkUnchanged, readSetOf s)
+      Right (Just queued, s) → (finish s queued, readSetOf s)
+  where
+    limits = envLimitsField env
+    prov = prov0 {providerRebuilt = hRebuilt hdr}
+    caps = capsOf limits allow hdr
+    -- staging a chunk is held to an edit's figures
+    figures CapacityObligations = (fromIntegral (pendingObligations hdr) + 1, limitPendingObligations limits)
+    figures cap = capacityFigures WorkRemoval limits caps cap
+    tailSeq = hTail hdr
+    settleBit TopFace = settleTop
+    settleBit BottomFace = settleBottom
+    settleBit _ = 0
+    chunkM ∷ M (Maybe Bool)
+    chunkM =
+      askEnv >>= \e → case envGround e of
+        RecipeGround _ → corrupt RecipeOnly
+        FunctionGround _ ground → do
+          gc ← suppliedChunk ground region
+          let opens = openingFaceBits (gcPockets gc)
+          getRec (KeyProcessed region) >>= \case
+            Just (RecProcessed _) → pure Nothing
+            Just _ → corrupt (MalformedRecord (KeyProcessed region))
+            Nothing → do
+              wanted ← getRec (KeyWanted region) >>= \case
+                Nothing → pure False
+                Just RecWanted → pure True
+                Just _ → corrupt (MalformedRecord (KeyWanted region))
+              if opens == 0 && not wanted
+                then pure Nothing
+                else do
+                  -- each face it opens on: compared when the chunk across was processed with an opening on it, settled when that
+                  -- chunk is above or below and was not processed
+                  work ← forM [face | face ← cellFaces, opens .&. faceBit face /= 0] $ \face → case chunkAcross face region of
+                    Nothing → pure 0
+                    Just across →
+                      getRec (KeyProcessed across) >>= \case
+                        Just (RecProcessed theirs) → pure (if theirs .&. faceBit (oppositeFace face) /= 0 then faceBit face else 0)
+                        Nothing → pure (settleBit face)
+                        Just _ → corrupt (MalformedRecord (KeyProcessed across))
+                  let faces = foldr (.|.) 0 work
+                  when wanted (delRec (KeyWanted region))
+                  queued ←
+                    if faces == 0
+                      then pure False
+                      else do
+                        when (pendingObligations hdr >= fromIntegral (limitPendingObligations limits)) (stopWith (StopCapacity CapacityObligations 0))
+                        when (tailSeq == maxBound) (stopWith StopOverflow)
+                        putRec (KeyTodo tailSeq) (RecChunkTodo (ChunkTodo region faces (compareBits faces) 0))
+                        pure True
+                  putRec (KeyProcessed region) (RecProcessed opens)
+                  pure (Just queued)
+    finish s queued = do
+      authority ← nextAuthority (hAuthority hdr) False []
+      let (writes, grown) = settleWrites s
+          next =
+            hdr
+              { hAuthority = authority
+              , hTail = if queued then tailSeq + 1 else tailSeq
+              , hBytes = hBytes hdr + grown
+              }
+          report =
+            Report
+              { reportUpdates = 0
+              , reportJoins = 0
+              , reportRetired = 0
+              , reportReads = sReads s
+              , reportAttemptedReads = sReads s
+              , reportWrites = Map.size (sOverlay s)
+              , reportDeltaBytes = payloadNow s
+              , reportScratchBytes = sPeak s
+              , reportNewlyKnown = []
+              , reportPendingAfter = pendingObligations next
+              }
+      pure (ChunkStaged (Candidate (hAuthority hdr) next writes False False report))
+
+-- | One structural update of a chunk's obligation: the next connecting pair of pockets across the face it compares (or that
+-- face alone, when no pair connects across it), or else the next pocket it settles. The obligation then moves on, or is retired
+-- when nothing is left. The pairs and the pockets are worked out from the two chunks' ground each time; the record keeps only
+-- the position. The update is held to the retained limit once, against what it leaves ('netRetained').
+inspectChunk ∷ Header → Word64 → ChunkTodo → M (Header, Bool, EdgeResult)
+inspectChunk hdr seqNo todo@(ChunkTodo region faces left at) = netRetained $ do
+  unless (chunkTodoPlausible todo) (corrupt (MalformedRecord (KeyTodo seqNo)))
+  askEnv >>= \e → case envGround e of
+    RecipeGround _ → corrupt RecipeOnly
+    FunctionGround _ ground → do
+      mine ← suppliedChunk ground region
+      let settlingFrom i = drop i (settledPockets faces (gcPockets mine))
+          index = fromIntegral at ∷ Int
+          malformed ∷ M a
+          malformed = corrupt (MalformedRecord (KeyTodo seqNo))
+      (update, left', at') ←
+        if left /= 0
+          then do
+            let bit = countTrailingZeros left
+                face = cellFaces !! bit
+            across ← maybe malformed pure (chunkAcross face region)
+            theirs ← suppliedChunk ground across
+            case drop index (facePairs face (gcPockets mine) (gcPockets theirs)) of
+              pair : rest
+                | null rest → pure (comparePockets pair, clearBit left bit, 0)
+                | otherwise → pure (comparePockets pair, left, at + 1)
+              -- no pair connects: the face is retired by an update of its own
+              [] | index == 0 → pure (pure (EdgeResult EdgeNone []), clearBit left bit, 0)
+              _ → malformed
+          else case settlingFrom index of
+            (pid, settled) : _ → pure (settlePocket region pid settled, 0, at + 1)
+            [] | index == 0 → pure (pure (EdgeResult EdgeNone []), 0, at + 1)
+            _ → malformed
+      let finished = left' == 0 && null (settlingFrom (fromIntegral at'))
+      result ← update
+      if finished
+        then delRec (KeyTodo seqNo)
+        else putRec (KeyTodo seqNo) (RecChunkTodo todo {chunkTodoLeft = left', chunkTodoAt = at'})
+      pure (if finished then hdr {hHead = seqNo + 1} else hdr, finished, result)
+
+-- | Compare two pockets that connect across a chunk face, against the state now. Known space is never joined: when both are
+-- known nothing is written, and when one is the other's class is made known. Two hidden classes are joined.
+comparePockets ∷ (PocketId, PocketId) → M EdgeResult
+comparePockets (p, q) = do
+  (rp, op) ← findRoot (PocketNode p)
+  (rq, oq) ← findRoot (PocketNode q)
+  if rp == rq
+    then pure (EdgeResult EdgeAlready [])
+    else case (rootKnown op, rootKnown oq) of
+      (True, True) → pure (EdgeResult EdgeAlready [])
+      (True, False) → EdgeResult EdgeMarked <$> markKnown (PocketNode q)
+      (False, True) → EdgeResult EdgeMarked <$> markKnown (PocketNode p)
+      (False, False) →
+        unionNodes (PocketNode p) (PocketNode q) <&> \case
+          Joined ns → EdgeResult EdgeJoined ns
+          _ → EdgeResult EdgeAlready []
+
+-- | Settle a pocket that opens onto the chunk above or below: when its space is known now, each of those chunks that is not
+-- recorded as processed becomes wanted. A hidden pocket asks for nothing.
+settlePocket ∷ RegionCoord → PocketId → [FaceKind] → M EdgeResult
+settlePocket region pid settled = do
+  known ← nodeKnown (PocketNode pid)
+  when known $ forM_ settled $ \face → forM_ (chunkAcross face region) $ \across →
+    getRec (KeyProcessed across) >>= \case
+      Just (RecProcessed _) → pure ()
+      Just _ → corrupt (MalformedRecord (KeyProcessed across))
+      Nothing →
+        getRec (KeyWanted across) >>= \case
+          Nothing → putRec (KeyWanted across) RecWanted
+          Just RecWanted → pure ()
+          Just _ → corrupt (MalformedRecord (KeyWanted across))
+  pure (EdgeResult EdgeNone [])
+
+-- ---------------------------------------------------------------------------
 -- Discovery batches
 
 -- | Why a batch stopped.
@@ -2146,6 +2372,8 @@ stepDiscoveryTraced env hdr0 prov0 allow
           Left (Failure (StopMissing k@(LookupChunk _)) _ _ rs) → (Right (Stalled k), rs)
           Left (Failure (StopMissing k) n peak rs) → conclude (counted n peak acc) (HaltSuspended k) rs
           Left (Failure (StopCapacity cap _) n peak rs) → conclude (counted n peak acc) (HaltCapacity cap) rs
+          -- a chunk update held to the retained limit against what it leaves: refused alone, it names that total
+          Left (Failure (StopRetained needed) n peak rs) → concludeWith (Just needed) (counted n peak acc) (HaltCapacity CapacityRetainedBytes) rs
           -- a refusal keeps no provider answer, but the ground the batch read stays traced
           Left (Failure (StopCorrupt i) _ _ rs) → (Left (Corrupt i), chunksOnly rs)
           Left (Failure StopOverflow _ _ rs) → (Left AuthorityOverflow, chunksOnly rs)
@@ -2165,10 +2393,13 @@ stepDiscoveryTraced env hdr0 prov0 allow
     counted n peak acc = acc {accAttempted = max n (accAttempted acc), accPeak = max peak (accPeak acc)}
     -- the provider's answers are those of the inspections the result keeps; the ground read is every chunk the batch read, the
     -- inspection that stopped it included
-    conclude acc halt failed
+    conclude = concludeWith Nothing
+    concludeWith retained acc halt failed
       | accUpdates acc == 0 = case halt of
           HaltSuspended k → (Right (Stalled k), failed)
-          HaltCapacity cap → (Left (uncurry (CapacityBlocked cap) (capacityFigures WorkEdge limits caps cap)), chunksOnly failed)
+          HaltCapacity cap →
+            let figures = maybe (capacityFigures WorkEdge limits caps cap) (\needed → (needed, capRetained caps)) retained
+             in (Left (uncurry (CapacityBlocked cap) figures), chunksOnly failed)
           _ → (Right Idle, noReads)
       | otherwise = (build acc halt, withChunks (readSetOf (accS acc)) failed)
     withChunks rs failed = rs {readChunks = Set.toAscList (Set.fromList (readChunks rs <> readChunks failed))}
@@ -2204,7 +2435,24 @@ stepDiscoveryTraced env hdr0 prov0 allow
 inspectHead ∷ Header → M (Header, Bool, EdgeResult)
 inspectHead hdr = do
   let seqNo = hHead hdr
-  r ← getRec (KeyTodo seqNo)
+  env ← askEnv
+  if isFunctionEnv env
+    then do
+      -- over function ground the head's read is held to the retained limit as the update it leads to is: a chunk's once,
+      -- against what it leaves; an edit's at once, as every charge of an edit is
+      r ← retainedLifted (getRec (KeyTodo seqNo))
+      case r of
+        Just (RecChunkTodo todo) → inspectChunk hdr seqNo todo
+        _ → holdRetained (StopCapacity CapacityRetainedBytes) >> inspectEdgeTodo hdr seqNo r
+    else
+      -- over a recipe, which has no chunk steps, the read is charged as every other read is
+      getRec (KeyTodo seqNo) >>= \case
+        Just (RecChunkTodo todo) → inspectChunk hdr seqNo todo
+        r → inspectEdgeTodo hdr seqNo r
+
+-- | 'inspectHead' for an edit's obligation, or a missing or malformed one.
+inspectEdgeTodo ∷ Header → Word64 → Maybe Record → M (Header, Bool, EdgeResult)
+inspectEdgeTodo hdr seqNo r =
   case r of
     -- a closure finished it: the head passes it
     Just (RecTodo (Todo _ 0)) | hRebuilt hdr && hConsumed hdr > 0 → do
@@ -2351,6 +2599,7 @@ retainedFromRecords h entries = do
   if hRebuilt h then sizesOk m else Right ()
   mapM_ (stillKnown m) [k | (KeyLink k@(RebuiltNode _ _ True), _) ← Map.toList m]
   todosOk m
+  chunksOk m
   if hRebuilt h && not (hReplaced h) then Left BadAccounting else pure ()
   if hBytes h /= sum [entryBytes k r | (k, r) ← Map.toList m] then Left BadAccounting else pure ()
   pure (Retained h m)
@@ -2361,6 +2610,11 @@ retainedFromRecords h entries = do
       (KeyLink node, RecChild parent) | parent /= node && forestAllowed node && forestAllowed parent → Right ()
       (KeyTodo _, RecTodo (Todo _ done)) | done < edgeCount && (done >= 1 || hRebuilt h) → Right ()
       (KeyArea lo, RecArea hi node) | hRebuilt h && areaBounds lo hi && rebuiltName node && nodeAllowed node → Right ()
+      -- the chunk records are a function source's, and a closure is a recipe's: no history holds both
+      (KeyTodo _, RecChunkTodo todo@(ChunkTodo region faces _ _))
+        | not (hRebuilt h) && regionSupported region && faces /= 0 && chunkTodoPlausible todo → Right ()
+      (KeyProcessed region, RecProcessed opens) | not (hRebuilt h) && regionSupported region && opens < 64 → Right ()
+      (KeyWanted region, RecWanted) | not (hRebuilt h) && regionSupported region → Right ()
       _ → Left (MalformedRecord k)
     -- only a header that records a replacement holds what a replacement makes: an exact or origin-only run,
     -- a run that names a node, a void born by one
@@ -2431,6 +2685,24 @@ retainedFromRecords h entries = do
                   | otherwise → Right ()
               Just (RecChild parent) → go parent (depth + 1)
               _ → Left (MalformedRecord (KeyLink cur))
+    -- no chunk is both wanted and processed, and a chunk's obligation names a processed chunk and only the faces it opens on,
+    -- each face it compares shared with a processed chunk that opens on it too
+    chunksOk m = do
+      case [KeyWanted r | (KeyWanted r, _) ← Map.toList m, Map.member (KeyProcessed r) m] of
+        k : _ → Left (MalformedRecord k)
+        [] → Right ()
+      let fits faces opens =
+            compareBits faces .&. complement opens == 0
+              && (faces .&. settleTop == 0 || opens .&. faceBit TopFace /= 0)
+              && (faces .&. settleBottom == 0 || opens .&. faceBit BottomFace /= 0)
+      let compared r faces = and [opensOn (oppositeFace face) (chunkAcross face r) | face ← cellFaces, compareBits faces .&. faceBit face /= 0]
+          opensOn face = maybe False (\n → maybe False ((/= 0) . (.&. faceBit face)) (processedFaces (Map.lookup (KeyProcessed n) m)))
+          legitimate r faces = maybe False (fits faces) (processedFaces (Map.lookup (KeyProcessed r) m)) && compared r faces
+      case [KeyTodo q | (KeyTodo q, RecChunkTodo (ChunkTodo r faces _ _)) ← Map.toList m, not (legitimate r faces)] of
+        k : _ → Left (MalformedRecord k)
+        [] → Right ()
+    processedFaces (Just (RecProcessed opens)) = Just opens
+    processedFaces _ = Nothing
     todosOk m =
       let present = [s | (KeyTodo s, _) ← Map.toAscList m]
           expected = if hTail h == hHead h then [] else [hHead h .. hTail h - 1]
@@ -2451,6 +2723,7 @@ runQuery env prov m = case runM m env prov (emptyS caps) of
   Left (Failure (StopCapacity cap _) n _ _) → Observed (Left (QueryCapacity cap)) n
   Left (Failure StopOverflow n _ _) → Observed (Left (Inconsistent BadAccounting)) n
   Left (Failure (StopWork _) n _ _) → Observed (Left (Inconsistent BadAccounting)) n
+  Left (Failure (StopRetained _) n _ _) → Observed (Left (QueryCapacity CapacityRetainedBytes)) n
   where
     limits = envLimitsField env
     caps =
@@ -3081,5 +3354,58 @@ queryObligation env hdr prov seqNo
           | done == 0 && hRebuilt hdr && hConsumed hdr > 0 → pure (Just Expanded)
           | done == 1 → pure (Just Unseen)
           | done > 1 && done < edgeCount → pure (Just Pending)
+        -- a chunk's is unseen until its first update moves its position
+        Just (RecChunkTodo todo)
+          | not (chunkTodoPlausible todo) → corrupt (MalformedRecord (KeyTodo seqNo))
+          | chunkTodoLeft todo == compareBits (chunkTodoFaces todo) && chunkTodoAt todo == 0 → pure (Just Unseen)
+          | otherwise → pure (Just Pending)
         Nothing → corrupt (MissingObligation seqNo)
         Just _ → corrupt (MalformedRecord (KeyTodo seqNo))
+
+-- | What the records say of a chunk of a function source.
+data ChunkState
+  = -- | Neither asked for nor processed.
+    ChunkUnrecorded
+  | -- | Asked for, and not processed.
+    ChunkWanted
+  | -- | Recorded as processed.
+    ChunkProcessed
+  deriving stock (Eq, Show)
+
+-- | Whether a chunk is wanted, recorded as processed, or neither.
+queryChunk ∷ Env → Provider → RegionCoord → Observed ChunkState
+queryChunk env prov region = runQuery env prov $
+  getRec (KeyProcessed region) >>= \case
+    Just (RecProcessed _) → pure ChunkProcessed
+    Just _ → corrupt (MalformedRecord (KeyProcessed region))
+    Nothing →
+      getRec (KeyWanted region) >>= \case
+        Just RecWanted → pure ChunkWanted
+        Nothing → pure ChunkUnrecorded
+        Just _ → corrupt (MalformedRecord (KeyWanted region))
+
+-- | One page of the wanted chunks, ascending by region.
+data WantedPage = WantedPage
+  { wantedChunks ∷ ![RegionCoord]
+  , wantedAfter ∷ !(Maybe RegionCoord)
+  -- ^ Where the next page starts, after this region: the last of a full page. 'Nothing' once no wanted chunk is left beyond the
+  -- page.
+  }
+  deriving stock (Eq, Show)
+
+-- | The wanted chunks after a region (from the first, given none), at most the size given, ascending by region. Each is one
+-- ordered read, and its output is charged. A size below one reads nothing and answers the position it was given.
+queryWanted ∷ Env → Provider → Maybe RegionCoord → Int → Observed WantedPage
+queryWanted env prov after size = runQuery env prov (go start size [])
+  where
+    -- every processed chunk's key is below every wanted one's
+    start = Just (maybe (KeyProcessed (RegionCoord maxBound maxBound maxBound)) KeyWanted after)
+    go _ n acc
+      | n <= 0 = pure (WantedPage (reverse acc) (case acc of r : _ → Just r; [] → after))
+    go from n acc =
+      nextRecord from >>= \case
+        Just (key@(KeyWanted r), RecWanted) → do
+          spend (ChargeOutput (keyBytes key))
+          go (Just key) (n - 1) (r : acc)
+        Just (key@(KeyWanted _), _) → corrupt (MalformedRecord key)
+        _ → pure (WantedPage (reverse acc) Nothing)
