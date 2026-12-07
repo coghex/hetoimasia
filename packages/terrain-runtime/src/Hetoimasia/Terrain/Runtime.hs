@@ -260,7 +260,7 @@ import Control.Exception (Exception, ExceptionWithContext, SomeException, mask, 
 import Control.Monad (void, when)
 import Data.Int (Int64)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (isNothing)
+import Data.Maybe (isJust, isNothing)
 import Data.Text (Text)
 import Data.Unique (newUnique)
 import Hetoimasia.Foundation.Log (Logger)
@@ -1115,13 +1115,19 @@ inspectCensusSTM svc = do
             (case reqPhase req of Done → True; _ → False)
             ghost
             (case reqCmd req of CRemove {} → 1; CNarrow {} → 1; CReplace request → length (packedTiles request); _ → 0)
-            (case reqCmd req of CReplace {} → RecordReplacement; CSettledReplace → RecordReplacement; COvertaken → RecordReplacement; CReplayed {} → RecordReplay; CConflicted → RecordConflict; CAnswered → RecordDelivered; _ → RecordOther)
+            (case reqCmd req of CReplace {} → RecordReplacement; CSettledReplace → RecordReplacement; COvertaken → RecordReplacement; CReplayed {} → RecordReplay; CConflicted → RecordConflict; CAnswered → RecordDelivered; CEdited units _ → edited req units; CEditedRead units _ → edited req units; CEditedSettled units → edited req units; _ → RecordOther)
         | req ← Map.elems reqs
         ]
+      -- an edited read is charged for its regions and a unit more when its host prepares its settlement ('editedUnits')
+      edited req units =
+        let prepares = isJust (endpointPrepare (reqEndpoint req))
+         in RecordEdited (units - fromEnum prepares) prepares
+      -- a cancelled edited read stays charged while its build or delivery is outstanding: a row with no model record
+      editedRows = [RequestCensus 0 False False False True 0 (RecordEdited regions prepares) | (regions, prepares) ← Map.elems (editedOutstanding st)]
   pure
     ( Census
         (arenaRows False (stateArenas st) <> arenaRows True (stateRetiring st))
-        (requestRows False (stateRequests st) <> requestRows True (stateGhosts st))
+        (requestRows False (stateRequests st) <> requestRows True (stateGhosts st) <> editedRows)
         (Map.size (stateSnapshots st))
         (stateWork st)
         (length [() | ClaimPending _ ← Map.elems (stateNames st)] + orphanOpens st)

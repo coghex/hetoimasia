@@ -105,6 +105,7 @@ module Hetoimasia.Terrain.Runtime.Internal.Core
   , invariants
   , LimitRow (..)
   , limitRows
+  , editedOutstanding
   , bumpGeneration
   , waitingReadmission
   , replacePrecondition
@@ -1756,12 +1757,18 @@ releaseSnapshotSTM svc hid =
 -- and holds to the accounting model. An empty list means the state is coherent.
 -- | The records a cancelled edited read still owes the retained bank, from what holds them and not from what was charged: each
 -- outstanding build of regions whose request has left the table owes the record of the regions it was asked about, and each
--- delivery of such a request, which carries the number of regions whose flags the owner holds, owes the record of that many.
+-- delivery of such a request, which carries the number of regions whose flags the owner holds, owes the record of that many; each a
+-- unit more when its host prepares its settlement.
 editedRecordsOwed ∷ St → Map.Map RequestId Word64
-editedRecordsOwed st =
+editedRecordsOwed = Map.map (\(regions, prepares) → editedRecordBytes (editedUnits prepares regions)) . editedOutstanding
+
+-- | The cancelled edited reads whose build or delivery is still outstanding, each with the regions its record is charged for and
+-- whether its host prepares its settlement: what 'editedRecordsOwed' charges, and what the census reports.
+editedOutstanding ∷ St → Map.Map RequestId (Int, Bool)
+editedOutstanding st =
   Map.union
     ( Map.fromList
-        [ (rid, editedRecordBytes (editedUnits (gatherPrepares task) (buildRegionCount b)))
+        [ (rid, (buildRegionCount b, gatherPrepares task))
         | (GatherRequest rid, task) ← Map.toList (stateGathers st)
         , RegionalRead b ← [gatherRun task]
         , buildProbing b
@@ -1769,8 +1776,8 @@ editedRecordsOwed st =
         ]
     )
     ( Map.fromList
-        [ (rid, editedRecordBytes units)
-        | (rid, DeliversEdited units) ← Map.toList (stateDelivering st)
+        [ (rid, (regions, prepares))
+        | (rid, DeliversEdited regions prepares) ← Map.toList (stateDelivering st)
         , not (Map.member rid (stateRequests st))
         ]
     )

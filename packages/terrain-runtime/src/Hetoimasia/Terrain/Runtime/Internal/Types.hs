@@ -941,8 +941,9 @@ data ReqPhase
 data Delivery
   = -- | A regional snapshot's copies.
     DeliversRegions
-  | -- | An edited read's flags, with the units its record is charged ('editedUnits').
-    DeliversEdited !Int
+  | -- | An edited read's flags, with the regions its record is charged for and whether its host prepares its settlement
+    -- ('editedUnits').
+    DeliversEdited !Int !Bool
   deriving stock (Eq, Show)
 
 data Req = Req
@@ -1120,8 +1121,9 @@ data RequestCensus = RequestCensus !Int !Bool !Bool !Bool !Bool !Int !RecordKind
   deriving stock (Eq, Show)
 
 -- | What kind of record the service holds for a request: about a replacement (pending, overtaken or settled), a receipt's
--- replay or an identity conflict still waiting, a delivered replay not yet taken, or any other.
-data RecordKind = RecordOther | RecordReplacement | RecordReplay | RecordConflict | RecordDelivered
+-- replay or an identity conflict still waiting, a delivered replay not yet taken, a read of whether regions were edited (the
+-- regions it is charged for, and whether its host prepares its settlement: its charge's inputs), or any other.
+data RecordKind = RecordOther | RecordReplacement | RecordReplay | RecordConflict | RecordDelivered | RecordEdited !Int !Bool
   deriving stock (Eq, Show)
 
 censusRegions ∷ RequestCensus → Int

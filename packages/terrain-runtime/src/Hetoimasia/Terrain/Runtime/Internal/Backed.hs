@@ -839,7 +839,7 @@ stepGatherTask svc key deliver = do
                 (GatherRequest rid, GatheredRegions {}) → Just (rid, DeliversRegions)
                 -- an edited read's flags are delivered under its request's record as well, with the units its record in the
                 -- retained bank is charged: from the build's own count, never the flags walked
-                (GatherRequest rid, GatheredEdited regions _ _ _) → Just (rid, DeliversEdited (editedUnits (gatherPrepares task) regions))
+                (GatherRequest rid, GatheredEdited regions _ _ _) → Just (rid, DeliversEdited regions (gatherPrepares task))
                 _ → Nothing
           atomically $ do
             s ← readSt svc

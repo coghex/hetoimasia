@@ -23,6 +23,7 @@ import Hetoimasia.Terrain.Shape (mkCornerMask)
 import Hetoimasia.Terrain.Source (CellSpec (..), LayerSpec (..), PatchSpec (..), SourceSpec (..))
 import Test.Hspec
 import Test.TerrainRuntime.Fixtures
+import Test.TerrainRuntime.Usage (usageSTM)
 import Test.TerrainRuntime.Heap (Retained (..), retainedBy, retainedData, retainedEach, walkOf)
 import qualified Test.TerrainRuntime.Replacements as R
 import qualified Test.TerrainRuntime.Storage.Harness as H
@@ -366,6 +367,8 @@ heldWhileDelivering preparing regions = withService defaultConfig $ \svc → do
   settledOf host >>= (`shouldBe` [])
   held ← sum . map snd <$> bankHeld svc
   held - base `shouldBe` toInteger charged
+  -- the independent account of the service's usage agrees, its census reporting the read's charge inputs
+  atomically (usageSTM svc) >>= (`shouldBe` [])
   -- while its answer waits for its host, the request's record keeps what it is charged for and nothing of how the answer was read:
   -- one form of its delivery, the answer or the host's prepared settlement, never both. The record and the engine's answer it keeps
   -- alive, through the host's prepared value or directly, are walked together, each closure once; the host's callback and its state
@@ -418,6 +421,8 @@ cancelled = describe "a cancelled read" $ do
         -- decided; the read still holds the regions it names and what it has found, so its record stays charged
         sum . map snd <$> bankHeld svc >>= (`shouldBe` base + toInteger (chargeFor 2 + if preparing then 128 else 0))
         inspectInvariants svc >>= (`shouldBe` [])
+        -- between the cancellation and the drain the census still reports the read, and the usage account agrees
+        atomically (usageSTM svc) >>= (`shouldBe` [])
         H.openGate firstRead
         waitDrain (backedAtRestSTM svc >>= check)
         sum . map snd <$> bankHeld svc >>= (`shouldBe` base)
@@ -440,6 +445,7 @@ cancelled = describe "a cancelled read" $ do
       settledOf host >>= (`shouldBe` [Cancelled])
       sum . map snd <$> bankHeld svc >>= (`shouldBe` base + toInteger (chargeFor 2))
       inspectInvariants svc >>= (`shouldBe` [])
+      atomically (usageSTM svc) >>= (`shouldBe` [])
       disarmGate gate
       openGate gate
       -- the delivery ends after the read has left the table of gathers: wait for the bank itself
