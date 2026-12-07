@@ -13,11 +13,11 @@ import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord, tileCoord)
 import Hetoimasia.Terrain.Discovery hiding (Ordinary, Pending)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Model
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan
-import Hetoimasia.Terrain.Runtime.Store.Internal.State (Private (..), cfgUsablePages)
+import Hetoimasia.Terrain.Runtime.Store.Internal.State (Private (..), Roots (rPrivate), cfgUsablePages)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Tree (windowInsert)
 import Hetoimasia.Terrain.Shape (mkCornerMask)
 import Test.Hspec hiding (after)
-import Test.TerrainRuntime.Store.Building (begin, brisk, cleaned, comparable, entriesOf, finish, leftOver)
+import Test.TerrainRuntime.Store.Building (begin, brisk, cleaned, comparable, entriesOf, leftOver, step, worked)
 import Test.TerrainRuntime.Store.Harness
 import Test.TerrainRuntime.Store.Reference (diskRead, diskWrite)
 import Test.TerrainRuntime.Store.Scenes
@@ -71,23 +71,52 @@ placedOrFail run cells =
     Placed run' → Right run'
     other → Left ("not placed: " <> show other)
 
--- | One step of a history: an explicit edit, and the tiles whose cells it changes.
-data EditStep = EditStep String (Run → Either String Run) [(Integer, Integer, Integer)]
+-- | One step of a history: an explicit edit, or discovery, given the marks the oracle expects before it; and the tiles whose cells it
+-- changes.
+data EditStep = EditStep String (Set Region → Run → Either String Run) [(Integer, Integer, Integer)]
+
+-- | Discovery to its end, one batch at a time, the marks checked against the oracle after every batch's commit.
+drainChecked ∷ Set Region → Run → Either String Run
+drainChecked expected = go (0 ∷ Int)
+  where
+    go n run
+      | n > 2000 = Left "discovery did not drain"
+      | otherwise = do
+          (run', progressed) ← batchStep run
+          agrees ("discovery batch " <> show n) expected (runH run')
+          if progressed then go (n + 1) run' else Right run'
+
+-- | A live build stepped to its end, the marks checked after every step's commit: the marks before it until its switch, and those and
+-- the regions its request changes from the switch on.
+finishChecked ∷ Env → Set Region → Set Region → H → Either String H
+finishChecked env earlier sealed = go (0 ∷ Int)
+  where
+    go n h
+      | n > 4000 = Left "the build did not finish"
+      | otherwise =
+          step brisk env h >>= \case
+            Nothing → Right h
+            Just h' → do
+              let switched = case rPrivate (storeRoots (hStore h')) of
+                    Switched _ → True
+                    _ → False
+              agrees ("build step " <> show n) (if switched then earlier <> sealed else earlier) h'
+              go (n + 1) h'
 
 history ∷ [EditStep]
 history =
   [ -- an edit at level 32 alone: the region above the boundary, not the one below
-    EditStep "removal at level 32" (\r → removeCell r (tile 2 2 32)) [(2, 2, 32)]
+    EditStep "removal at level 32" (const (`removeCell` tile 2 2 32)) [(2, 2, 32)]
   , -- the cell below joins the run of air across the boundary: the region of the cell it changes, and nothing beside it
-    EditStep "removal at level 31, joining the run above" (\r → removeCell r (tile 2 2 31)) [(2, 2, 31)]
-  , EditStep "narrowing" (\r → narrowCell r (tile 17 2 5) (either (error . show) id (mkCornerMask 12))) [(17, 2, 5)]
-  , EditStep "replacement" (\r → placedOrFail r [(tile 20 20 40, slab)]) [(20, 20, 40)]
+    EditStep "removal at level 31, joining the run above" (const (`removeCell` tile 2 2 31)) [(2, 2, 31)]
+  , EditStep "narrowing" (\_ r → narrowCell r (tile 17 2 5) (either (error . show) id (mkCornerMask 12))) [(17, 2, 5)]
+  , EditStep "replacement" (\_ r → placedOrFail r [(tile 20 20 40, slab)]) [(20, 20, 40)]
   , -- the narrowed cell is restored to the stone the source holds: its region stays marked
-    EditStep "restoration" (\r → placedOrFail r [(tile 17 2 5, stone)]) [(17, 2, 5)]
+    EditStep "restoration" (\_ r → placedOrFail r [(tile 17 2 5, stone)]) [(17, 2, 5)]
   , -- a pair across x = 15 and 16 whose second entry asks for the stone it holds: only the first cell changes
-    EditStep "pair with one unchanged entry" (\r → placedOrFail r [(tile 15 6 70, slab), (tile 16 6 70, stone)]) [(15, 6, 70)]
+    EditStep "pair with one unchanged entry" (\_ r → placedOrFail r [(tile 15 6 70, slab), (tile 16 6 70, stone)]) [(15, 6, 70)]
   , -- the discovery the edits owe: no explicit edit, no mark
-    EditStep "discovery" (fmap fst . drain) []
+    EditStep "discovery" drainChecked []
   ]
 
 -- | What a lookup through the provider answers, the window filling one page at a time from the disk.
@@ -110,8 +139,8 @@ spec = describe "the mark of a region an explicit edit changed a cell of" $ do
   it "is written by each explicit edit for the regions of the cells it changes, in step with the oracle, and a reader at each version answers as it did" $ do
     must (agrees "unedited" Set.empty (runH roomsRun))
     let go (run, expected, pins) (i, EditStep what edit tiles) = do
-          run' ← edit run
           let expected' = expected <> Set.fromList (map regionOf tiles)
+          run' ← edit expected' run
           agrees what expected' (runH run')
           -- a reader is pinned at every other version, and kept to the end
           if even (i ∷ Int)
@@ -150,28 +179,37 @@ spec = describe "the mark of a region an explicit edit changed a cell of" $ do
     must (markedAt edited tok (RegionCoord 0 0 1)) `shouldReturn` False
 
   it "is published by a sealing replacement with its switch: none while it is prepared, none for an unchanged entry, none for a reader pinned before" $ do
-    let run = roomsRun
-        door = tile 5 3 2
+    -- an earlier edit far off marks its region first, which the switch keeps
+    run ← must (removeCell roomsRun (tile 40 40 70))
+    let door = tile 5 3 2
+        earlier = Set.singleton (2, 2, 2)
+    must (agrees "edited" earlier (runH run))
     (tok, pinned) ← must (either (Left . show) Right (acquireReader (hStore (runH run))))
     -- the doorway is sealed, and a cell of rock far off is asked to hold the stone it holds
     begun ← must (begin run {runH = (runH run) {hStore = pinned}} (entriesOf run [(door, stone), (tile 20 20 40, stone)]))
-    -- while the build is prepared the committed version marks nothing, and the candidate marks the doorway's region alone
-    must (agrees "prepared" Set.empty begun)
-    candidateMarksH begun `shouldBe` Just (Right (Set.singleton (0, 0, 0)))
-    (done, _, _) ← must (finish brisk (runEnv run) begun)
-    must (agrees "switched" (Set.singleton (0, 0, 0)) done)
-    must (markedAt done tok (RegionCoord 0 0 0)) `shouldReturn` False
+    -- while the build is prepared the committed version keeps the earlier mark alone, and the candidate adds the doorway's region
+    must (agrees "prepared" earlier begun)
+    candidateMarksH begun `shouldBe` Just (Right (earlier <> Set.singleton (0, 0, 0)))
+    -- every private step keeps the committed marks, and the switch adds the doorway's region and no other
+    done ← must (finishChecked (runEnv run) earlier (Set.singleton (0, 0, 0)) begun)
+    case rPrivate (storeRoots (hStore done)) of
+      Switched _ → pure ()
+      other → expectationFailure ("the build did not switch: " <> show other)
+    must (agrees "switched" (earlier <> Set.singleton (0, 0, 0)) done)
+    must (mapM (markedAt done tok) [RegionCoord 0 0 0, RegionCoord 2 2 2]) `shouldReturn` [False, True]
     let released = snd (releaseReader tok (hStore done))
     after ← must (cleaned done {hStore = released})
-    must (agrees "cleaned" (Set.singleton (0, 0, 0)) after)
+    must (agrees "cleaned" (earlier <> Set.singleton (0, 0, 0)) after)
 
   it "is published by no build that is abandoned or overtaken" $ do
     let run = roomsRun
         entries = entriesOf run [(tile 5 3 2, stone)]
     -- abandoned: its candidate's mark goes with its pages
     begun ← must (begin run entries)
+    must (agrees "begun" Set.empty begun)
     candidateMarksH begun `shouldBe` Just (Right (Set.singleton (0, 0, 0)))
     ended ← must (fillWith begun (planAbandon (hStore begun)) >>= \case (Planned plan, _, _) → commitPlan begun plan; (other, _, _) → Left (take 300 (show other)))
+    must (agrees "abandon committed" Set.empty ended)
     abandoned ← must (cleaned ended)
     leftOver abandoned `shouldBe` (NoBuild, Nothing, 0)
     must (agrees "abandoned" Set.empty abandoned)
@@ -184,18 +222,20 @@ spec = describe "the mark of a region an explicit edit changed a cell of" $ do
     must (agrees "overtaken" (Set.singleton (1, 1, 1)) after)
     comparable (storeHeader (hStore after)) `shouldBe` comparable (retainedHeader (runRef overtaken))
 
-  it "is no record: a range of the links tree ends before the marks, and the record after each record is the next one, past the marks" $ do
-    run1 ← must (removeCell roomsRun (tile 2 2 32))
-    narrowedRun ← must (narrowCell run1 (tile 17 2 5) (either (error . show) id (mkCornerMask 12)))
-    (run2, _) ← must (drain narrowedRun)
-    let h = runH run2
-    must (marksH h) `shouldReturn` Set.fromList [(0, 0, 1), (1, 0, 0)]
-    -- the records, read range by range, are the reference's (every edit above compared them), and no mark is among them
+  it "is no record: a range of the links tree ends before the marks, and the record after the last link is the pending work after them" $ do
+    -- the junction after edits, discovery and a certified pair, with one removal's discovery still pending: links, a mark and a todo
+    run ← worked
+    let h = runH run
+    must (marksH h) `shouldReturn` Set.singleton (0, 0, 0)
+    -- the records, read range by range, are the reference's, and no mark is among them
     records ← must (storeRecords h)
-    must (compareRecords (retainedRecords (runRef run2)) h)
-    -- the record after each, through the provider, is the next one read: the one after the last run or link is past every mark, in
-    -- the next kind of record, and there is none after the last
-    records `shouldSatisfy` (not . null)
+    must (compareRecords (retainedRecords (runRef run)) h)
+    let links = [k | (k@(KeyLink _), _) ← records]
+        todos = [r | r@(KeyTodo _, _) ← records]
+    (null links, null todos) `shouldBe` (False, False)
+    -- the record after the last link is past the marks that sort after it: the first pending todo
+    must (fetched h (\prov → fetchNext prov (Just (last links)))) `shouldReturn` listToMaybe todos
+    -- and the record after each is the next one read, with none after the last
     successors ← must (mapM (\(k, _) → fetched h (\prov → fetchNext prov (Just k))) records)
     successors `shouldBe` map Just (drop 1 records) <> [Nothing]
     must (fetched h (\prov → fetchNext prov Nothing)) `shouldReturn` listToMaybe records

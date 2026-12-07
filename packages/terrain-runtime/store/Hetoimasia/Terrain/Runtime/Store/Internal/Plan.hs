@@ -87,7 +87,6 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Plan
   , standardBounds
   , Delta (..)
   , deltaOf
-  , planCandidate
   , planDelta
   , planDeltaWith
   , planDeltaPinned
@@ -804,11 +803,6 @@ deltaOf c =
     , dlUpdates = reportUpdates (candidateReport c)
     , dlWrites = candidateWrites c
     }
-
--- | Plan a #661 candidate against the committed roots. The window must have been
--- filled for exactly this version and hold at most 'maxWindowPages' pages.
-planCandidate ∷ StoreConfig → StoreIdentity → Roots → Window → TxClass → Candidate → Planned
-planCandidate cfg ident roots win cls = planDelta cfg ident roots win cls . deltaOf
 
 -- | Plan one delta: the checks of authority and revision arithmetic, the record
 -- writes applied to the three record trees, and the retirement and allocator

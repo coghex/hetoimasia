@@ -274,13 +274,16 @@ foldHeld h
         (Planned plan, _, _) → commitPlan h plan >>= \h' → sameMarks "maintenance" h h' >> foldHeld h'
         (other, _, _) → Left ("no maintenance made room for an edit: " <> take 300 (show other))
 
--- | The marks of two committed versions are the same. A store a test has damaged on purpose, which the reference cannot walk, is
--- for that test's own checks.
+-- | The marks of two committed versions are the same: the version after maintenance must be readable and mark what the one before it
+-- did. Only a version a test damaged on purpose before the maintenance, which the reference cannot walk, is left to that test's own checks.
 sameMarks ∷ String → H → H → Either String ()
-sameMarks what h h' = case (marksH h, marksH h') of
-  (Right before, Right after)
-    | before /= after → Left (what <> " changed the marks of the regions from " <> show (Set.toList before) <> " to " <> show (Set.toList after))
-  _ → Right ()
+sameMarks what h h' = case marksH h of
+  Left _ → Right ()
+  Right before → case marksH h' of
+    Left why → Left (what <> " left marks the reference cannot read: " <> why)
+    Right after
+      | before /= after → Left (what <> " changed the marks of the regions from " <> show (Set.toList before) <> " to " <> show (Set.toList after))
+      | otherwise → Right ()
 
 -- | The regions the committed version marks, walked over the disk's pages by the reference parser.
 marksH ∷ H → Either String (Set.Set (Integer, Integer, Integer))
