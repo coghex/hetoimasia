@@ -24,7 +24,8 @@ concrete precondition
 - [x] WGS-2. Add the generated source kind to the pure terrain kernel — [#846]
 - [x] WGS-12. Find a chunk's pockets of covered air — [#850]
 - [x] WGS-3. Give a generated source its connectivity and discovery — [#852]
-- [ ] WGS-14. Process a chunk: join its pockets across faces and follow revealed air up and down
+- [x] WGS-14. Process a chunk: join its pockets across faces and follow revealed air up and down — [#857]
+- [ ] WGS-15. Let hidden space that becomes known ask for the chunks above and below it
 - [ ] WGS-9. Move the terrain kernel's suites onto function ground
 - [ ] WGS-4. Open, read and load an arena over a generator
 - [ ] WGS-13. Run the reveal chain when a chunk loads
@@ -827,15 +828,17 @@ Arc-level signals; issue acceptance is written during processing.
 ## Delivery plan
 
 Order: WGS-1 can land at any time, and WGS-8 as soon as #836 has merged (see
-below). WGS-2, WGS-12, WGS-3, WGS-14, WGS-4, WGS-13 and WGS-5 are the critical
-path, in order; WGS-4 depends on WGS-3 alone and can run beside WGS-14. Each
-suite migration (WGS-9, WGS-10, WGS-11) follows the slices that
+below). WGS-2, WGS-12, WGS-3, WGS-14, WGS-15, WGS-4, WGS-13 and WGS-5 are the
+critical path, in order; WGS-4 depends on WGS-3 alone and can run beside
+WGS-14 and WGS-15. Each suite migration (WGS-9, WGS-10, WGS-11) follows the
+slices that
 give its package function support. WGS-6 and WGS-7 follow WGS-5 and are
 independent of each other. Every intermediate state is coherent: until WGS-13
 no load reveals covered air, which stays unknown, and until WGS-5 an edit of a
 function arena is refused with a typed error. Slice identifiers are stable;
-WGS-8 to WGS-11 were added by D-8, WGS-12 and WGS-13 by D-13 and WGS-14 by the
-split of WGS-3, and all sit in work order, not numeric order.
+WGS-8 to WGS-11 were added by D-8, WGS-12 and WGS-13 by D-13, WGS-14 by the
+split of WGS-3 and WGS-15 by the split of WGS-14, and all sit in work order,
+not numeric order.
 
 Interaction with the shape retirement in flight (#837, then #838, then #836),
 for the manager's ordering:
@@ -1014,23 +1017,37 @@ for the manager's ordering:
 
 ### WGS-14. Process a chunk: join its pockets across faces and follow revealed air up and down
 
-> Added by the split of WGS-3 (manager sign-off, 2026-12-06). For its draft:
-> when a large hidden space becomes known, every member pocket that opens up
-> or down into an unprocessed chunk has to be found, which needs a stored fact
-> for each such pocket that the space can reach, inside D-19's figures.
+> Filed as #857, narrowed. Added by the split of WGS-3, and split again
+> (manager sign-off, 2026-12-07): this slice is the chunk step, and asking on
+> behalf of space that was hidden when its chunk was processed is WGS-15.
+> Signed off with it:
+>
+> - A chunk is recorded as processed only when it has a pocket with an opening
+>   on a face, or known air asked for it. A chunk of solid rock under a shaft's
+>   floor stores one record; a chunk with no opening that nothing asked for
+>   stores nothing and may be asked for once more. This is the reading of
+>   D-15's "a chunk with no covered air stores nothing".
+> - The step never joins known space: where one side of a connection is known
+>   the other is marked known, and where both are known nothing is written, so
+>   surface slopes that meet across chunk faces cost no record.
+> - Untouched ground alone decides which pockets connect (D-16).
+> - The step is an obligation in the model's existing queue, one pair of
+>   pockets per structural update. Wanted chunks are records.
+> - The store's encoding of the new records stays with WGS-13.
 
 - **Outcome:** the pure discovery model processes one chunk of a function
-  source: its pockets join the pockets of chunks processed before, and the
-  model names the chunks revealed air continues into.
-- **Scope:** the step that processes one chunk, joining its pockets sideways
-  and vertically to the pockets of chunks already processed (D-14), and naming
-  the chunk above or below that revealed air continues into, for its caller to
-  supply (D-15); what the step stores, so that the result depends on which
-  chunks were processed and never on their order.
+  source: its pockets join the pockets of chunks processed before, and a
+  pocket that is known when its chunk is processed asks for the chunk above or
+  below that its air continues into.
+- **Scope:** the step that processes one chunk, comparing each face it shares
+  with a chunk processed before (D-14) and joining the pockets that connect;
+  the record of a processed chunk and of a wanted one; the chunk's obligation
+  in the existing queue; knowledge that depends on which chunks were processed
+  and never on their order.
 - **Phase:** 2
 - **Depends on:** WGS-3
 - **Ordering:** `critical path`
-- **Relevant decisions:** D-13, D-14, D-15, D-19
+- **Relevant decisions:** D-13, D-14, D-15, D-16, D-19
 - **Acceptance signals:** a cave with a mouth is unknown until the chunks
   holding the mouth and the cave are processed, then known sideways as far as
   processed chunks reach and no further; a revealed shaft asks for each chunk
@@ -1039,15 +1056,58 @@ for the manager's ordering:
   chunk is processed; a hidden pocket asks for no chunk; processing the same
   chunks in any order gives equal knowledge; a sealed cave stays unknown
   through any processing; knowledge rebuilt from the records alone equals the
-  knowledge that wrote them; processing a chunk with no covered air writes no
-  record; the report states the measured records and work for a chunk of
-  irregular ground.
-- **Out of scope:** the service and its loads (WGS-13); regional knowledge
-  (WGS-6); edits (WGS-3).
+  knowledge that wrote them; processing a chunk with no opening on a face,
+  which nothing asked for, writes no record; the report states the measured
+  records and work for a chunk of irregular ground.
+- **Out of scope:** asking on behalf of space that becomes known later
+  (WGS-15); the service and its loads, and the store's encoding (WGS-13);
+  regional knowledge (WGS-6); edits (WGS-3).
 - **Open questions:** `None`. The measured cost is the arc's known risk:
   today's model compresses its answers by leaning on the recipe's regularity
   (`T:1231-1240`). If a chunk of irregular ground does not fit the model's
   existing figures, the slice stops and brings the figure to the owner.
+
+### WGS-15. Let hidden space that becomes known ask for the chunks above and below it
+
+> Added by the split of WGS-14 (manager sign-off, 2026-12-07), which also
+> signed off this direction. A hidden pocket that opens up or down into a
+> chunk not yet processed keeps a flag in its link record. Every link record
+> over function ground names the next member of its class, a ring through
+> each hidden class; joining two hidden classes swaps the two roots' pointers
+> in the two records a join already writes. When a class becomes known, by a
+> chunk step or by a dig, its ring goes onto a list of members owed a visit,
+> headed by one new field of the header; batches visit them, and a flagged
+> pocket whose chunk across is still unprocessed makes that chunk wanted.
+> Rejected: sweeping every flag after each reveal (the cost follows the whole
+> arena); a list of open ends with head and tail in each root (one more record
+> per join, which moves a figure); walking the revealed space chunk by chunk
+> (it generates again every chunk the space crosses).
+
+- **Outcome:** when hidden space becomes known after its chunks were
+  processed, the model asks for every chunk above or below that the space
+  continues into, so the wanted chunks depend on which chunks were processed
+  and never on their order.
+- **Scope:** the flag on a hidden pocket that opens up or down; the ring
+  through each hidden class and its upkeep by joins; the list of members owed
+  a visit and the batches that work it; reveals by a chunk step and by an
+  edit's discovery alike; replay of all three.
+- **Phase:** 2
+- **Depends on:** WGS-14
+- **Ordering:** `critical path`
+- **Relevant decisions:** D-13, D-15, D-19
+- **Acceptance signals:** a hidden cave that opens down, processed before the
+  chunk that makes it known, asks for the chunk below once it is known; a dig
+  into a hidden cave asks for the chunks its pockets open into, above and
+  below; processing the same chunks in any order ends with the same chunks
+  wanted and, once each wanted chunk is processed in turn, the same knowledge;
+  a join writes the records it writes today; each link record is visited at
+  most once; no chunk is read to find the pockets that ask; knowledge and
+  remaining work rebuilt from the records alone equal those that wrote them.
+- **Out of scope:** the service (WGS-13); the store's encoding (WGS-13).
+- **Open questions:** `None`. A link record over function ground grows by one
+  name, 40 to 48 accounted bytes. The draft reports that growth against D-19;
+  no figure moves, and if WGS-13's measurement of bytes per revealed chunk
+  shows ordinary play needs more, the figure goes to the owner.
 
 ### WGS-9. Move the terrain kernel's suites onto function ground
 
@@ -1102,7 +1162,7 @@ for the manager's ordering:
   the sideways comparison fetch that is not a load (D-14); the store's records
   for pockets and their joins; knowledge reads and status over them.
 - **Phase:** 3
-- **Depends on:** WGS-14, WGS-4
+- **Depends on:** WGS-15, WGS-4
 - **Ordering:** `critical path`
 - **Relevant decisions:** D-10, D-12, D-13, D-14, D-15
 - **Acceptance signals:** a view over a cave mouth reveals the cave to its
