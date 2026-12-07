@@ -1023,13 +1023,16 @@ it is refused (`ChunkOverRecipe`), and nothing over a recipe changes.
 * **The obligation.** A staged chunk with a face to compare or a pocket to settle leaves an
   obligation (`RecChunkTodo`) in the queue edits use, counted by the same limit. It keeps only its
   position: the faces left to compare and an index into the current face's pairs, then into the
-  pockets to settle, both recomputed from ground. A position lies within what its list can hold:
+  pockets to settle, both recomputed from ground. Faces are compared in a fixed order, so the faces
+  left are those it compares from some face on. A position lies within what its list can hold:
   the cells of the face it compares (512 on a wall, 256 on the top or bottom), or fewer than 256
   for each face it settles; one with no face left and nothing to settle has no work, and is
-  retired. `stepDiscovery` works it as an edit's: one
+  retired. Replay, an update and `queryObligation` hold an obligation to these, and refuse any
+  other as malformed, as they do one naming an unsupported region or both comparing and settling one
+  face. `stepDiscovery` works it as an edit's: one
   structural update per connecting pair and per settled pocket (and one that retires a compared
   face with no pair), each inspected once against the state at that time; a missing chunk stalls
-  the batch. `queryObligation` reads it as an edit's.
+  the batch. `queryObligation` reads its state as an edit's.
 * **Revisions.** Knowledge advances exactly when a class is made known. A candidate that only joins
   hidden classes, records a chunk or a want, or moves an obligation on advances the store revision alone.
 * **Order.** For one set of processed chunks and one edit history, once every obligation has
@@ -1037,8 +1040,9 @@ it is refused (`ChunkOverRecipe`), and nothing over a recipe changes.
   however batches were interleaved. Which chunks are wanted may depend on the order.
 
 Staging reads at most 8 records and writes at most 3; an update of a chunk obligation stays within
-`worstEdgeReads` and `worstEdgeWrites`. Each stages its deletions before its writes, so the retained
-limit is held against what the step leaves. Supplied ground is not charged, and an update holds no
+`worstEdgeReads` and `worstEdgeWrites`. Each is held to the retained limit once, against what the
+candidate leaves after it: a step that frees what it adds fits a full limit, and one refused names
+the retained bytes it would leave and the limit, so that figure funds it. Supplied ground is not charged, and an update holds no
 structure built from it: the pairs of a face are found by scanning the two chunks' openings. The store
 (`hetoimasia-terrain-runtime`) does not encode these records yet: it refuses a delta that writes
 or deletes one before encoding, as it refuses any record it cannot store.
@@ -1488,7 +1492,7 @@ inside the supported range `[-2^62, 2^62]`, a mask is nonzero, an exact run hold
 is one the header's history can have made, after the first content revision and no later than
 the header's, a closure's name held by a run or an area has its record, a chain ends
 at a stored root within the history's bound (and in a history with a closure no root counts more members than its class has records), a class a closure made known ends at a known one, areas lie inside the supported range and never overlap, the finished
-obligations are those the header counts, a chunk record names a supported region, no chunk is both wanted and processed, a chunk obligation's chunk is processed and opens on the faces it names, each face it compares is shared with a processed chunk that opens on it, its position lies within what its list can hold, it has work left, and runs of a column are disjoint and no two that
+obligations are those the header counts, a chunk record names a supported region, no chunk is both wanted and processed, a chunk obligation's chunk is processed and opens on the faces it names, each face it compares is shared with a processed chunk that opens on it, its faces left follow the comparison order, it does not both compare and settle one face, its position lies within what its list can hold, it has work left, and runs of a column are disjoint and no two that
 touch could be one, so discovery and the existing `Changes` consumers cannot disagree about a
 restored run); resuming from those records alone gives the same knowledge and the same
 remaining work.

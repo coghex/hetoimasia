@@ -1020,6 +1020,25 @@ spec = describe "the private page codec against independent bytes" $ do
       planned (go [(KeyRun col 5, Just (RecRunWith 6 (RunValue (BodyExact stoneSide) (Just born))))])
       planned (go [(KeyLink born, Just (RecRoot (Root 1 True)))])
       refused (go [(KeyRun col 5, Just (RecRunWith 9 (RunValue (BodyExact (CornerSolid (material "ice") (mask 12))) Nothing)))])
+    it "refuses, before encoding, a delta that writes or deletes a processed chunk's record, its obligation or a want" $ do
+      let cfg = either (error . show) id (mkStoreConfig smallSpec)
+          roots0 = storeRoots (hStore (newH smallSpec identPal))
+          hdr0 = rHeader roots0
+          Authority a c0 k0 st0 = hAuthority hdr0
+          next = Authority a c0 k0 (Revision (let Revision n = st0 in n + 1))
+          go writes = planDelta cfg identPal roots0 (uncheckedWindow identPal 0) Ordinary (Delta (hAuthority hdr0) hdr0 {hAuthority = next} False False 1 writes)
+          refused p = p `shouldSatisfy` (\x → case x of Refused (Invalid UnsupportedRecordKind) → True; _ → False)
+          region = RegionCoord 0 0 0
+      refused (go [(KeyProcessed region, Just (RecProcessed 1))])
+      refused (go [(KeyWanted region, Just RecWanted)])
+      refused (go [(KeyTodo 0, Just (RecChunkTodo (D.ChunkTodo region 1 1 0)))])
+      -- a deletion under a key this format has no kind for is refused as a write is
+      refused (go [(KeyProcessed region, Nothing)])
+      refused (go [(KeyWanted region, Nothing)])
+      -- a key of an existing kind that names what no record may keeps its own refusal
+      case go [(KeyLink SkyNode, Nothing)] of
+        Refused (Invalid (MalformedWrite named)) → named `shouldBe` KeyLink SkyNode
+        other → expectationFailure ("a deletion naming open sky: " <> show other)
     it "refuses a header that says its history holds a closure, even with no write" $ do
       let cfg = either (error . show) id (mkStoreConfig smallSpec)
           roots0 = storeRoots (hStore (newH smallSpec identPal))
