@@ -26,6 +26,7 @@ transactional ownership, revisions and live offload (TRA-4), Lua copying
 | `Hetoimasia.Terrain.Cell` | Authored materials, the air-or-solid cell value, half-open Z intervals, columns |
 | `Hetoimasia.Terrain.Source` | The declarative layered source: definition, validation, limits and byte accounting |
 | `Hetoimasia.Terrain.Generated` | The function source: the caller's material type, stated levels, sky-level and chunk functions, packing a chunk, and reading it from held chunks |
+| `Hetoimasia.Terrain.Pockets` | The pockets of covered air of one packed chunk of a function source: open sky, pockets, their identities, sky contact and face openings |
 | `Hetoimasia.Terrain.Changes` | Retained replacements: tagged air and corner-mask runs, whole-cell removal, conditional narrowing, merge and restore |
 | `Hetoimasia.Terrain.Query` | Cell, complete column-range and highest-occupied queries over source plus changes |
 | `Hetoimasia.Terrain.Palette` | The 12-bit material palette and the 17-bit tagged packed cell |
@@ -567,7 +568,71 @@ State, ownership and lifetime: none. A `GeneratedSource` and a `PackedChunk` are
 immutable; the caller owns the `Chunks` it holds, and a chunk is held only by the source that
 packed it, by its type. Connectivity and discovery over a function source are not
 provided: the recipe compiler's input type is the recipe `Source`, which a function
-source is not.
+source is not. The pockets of one chunk's covered air, below, are the part that is.
+
+### Pockets of covered air
+
+`chunkPockets source chunk` (`Hetoimasia.Terrain.Pockets`) answers for one packed chunk of a
+function source. Positions in the answer are offsets within the chunk: local x and y 0 to 15
+and levels 0 to 31.
+
+**Classes.** The stated levels and the sky-level function alone class every cell, with no
+chunk. A cell at or above its column's sky level is *open sky* (air); a cell below the lowest
+level is the named full block; every other cell is *covered*, and the chunk function decides
+what it holds. The bounds come first: a cell at or above the highest level is open sky, and a
+column whose sky level is outside the stated levels is covered between them, for this
+analysis only (an ordinary read keeps its `SkyLevelOutside`).
+
+**Pocket.** A covered cell's empty space is what `Opening` gives its content: all of an air
+cell, the part above the surface of a slope cell, none of a full block. A slope cell's empty
+space is covered air exactly as an air cell's is, and every shape `GeneratedShape` names has at
+most one. Two covered cells' empty spaces are in one *pocket* exactly when a chain of
+face-neighbouring covered cells of the chunk joins them, each consecutive pair's portals
+overlapping over positive area as `Opening` defines; contact along an edge or at a point never
+connects. Spaces that connect only through open sky, or only through another chunk, are
+separate pockets. Every fact comes from `Opening`; nothing is decided by shape.
+
+**The answer.** `pocketList` gives each pocket: its `pocketRuns` (consecutive levels of one
+column are one run, however many), `pocketId`, `pocketTouchesSky` and `pocketOpenings`.
+`cellClass x y level` gives a cell's class: `OpenSky`, `NoEmptySpace` or `InPocket` with the
+pocket that holds its empty space.
+
+**Identity.** A pocket's `PocketId` is its chunk's region and its first cell in ascending order
+of level, then y, then x. It depends on the source's untouched ground for that chunk alone, so
+it is the same each time the chunk is packed, whatever else is held, loaded or changed. It is a
+fixed-size value with equality and an order.
+
+**Sky contact.** A pocket touches open sky when one of its cells has a portal of positive area
+on a face whose neighbouring cell is open sky: the cell above, or a cell beside it in a column
+whose sky level is lower, inside the chunk or across one of its faces. The sky-level function
+answers for a column across a face, so no neighbouring chunk is needed. A cell at the top of the
+chunk has open sky above it when its column's sky level is at most the chunk's top, at the
+supported ceiling too, where no cell above is built.
+
+**Face openings.** A pocket has an opening on a face of the chunk wherever one of its cells has
+a portal of positive area on that face and the cell across it is covered. For each of the six
+faces the answer gives the positions of the openings as runs (`FaceRun`: the cell's column, its
+levels, and what it holds there, air or which slope), so a caller holding two neighbouring
+chunks' answers decides with `Opening`'s rule alone, exactly and without either chunk's cells,
+which of their pockets connect across the shared face. Across a face, an open-sky cell gives
+sky contact and no opening; the named full block, and a column outside the supported columns,
+give neither; a column whose sky level is outside the stated levels counts as covered between
+them, so it gives an opening and never sky contact (its own chunk never packs).
+
+**Scope and cost.** The answer is a pure function of the source and the one packed chunk:
+stored changes play no part, and no other chunk is needed. It calls the sky-level function for
+the chunk's 256 columns and the 64 columns that border it, never the chunk function. It is
+total: every packed chunk has an answer when the sky-level function returns an integer for each
+column asked; the kernel catches nothing, and exception handling belongs to the service. It
+works run by run. The covered cells of one run that hold empty space are one unit when their
+kind joins itself upward (air, and every slope whose top and bottom openings overlap), so a run
+of air is never walked level by level; a run of any other slope is one unit per level, because
+its cells do not join each other (two stacked `RampS` cells are two pockets). Its work and the
+size of its answer are bounded by the chunk's size alone: at most one unit per covered cell,
+one run of a pocket per unit, and one opening run per unit and face. No cap, bank or budget
+figure is added.
+
+State, ownership and lifetime: none. Every value is immutable and every function pure.
 
 ## Retained replacements
 
