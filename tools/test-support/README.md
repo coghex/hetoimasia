@@ -20,10 +20,6 @@ does.
   every package by name.
 - `Test.Support.Bounded` bounds a call that must return, so a stuck example
   fails instead of hanging the run.
-- `Test.Support.FrozenRecipe` is the one way a suite disables an example whose subject is the frozen
-  terrain recipe (`terrain-tests`, `terrain-runtime-tests`, `lua-engine-tests`). `frozenRecipe` wraps a group or
-  one example and keeps its name, path and body: Hspec reports it pending with `frozenRecipeReason` and the body
-  does not run. It needs `hspec` alone.
 - `Test.Support.Capabilities` is the multi-capability pass's one setting and
   its guard, shared by the suites that run their concurrent examples a second
   time on several capabilities (`terrain-runtime-tests`, `lua-engine-tests`):

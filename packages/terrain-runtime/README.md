@@ -478,23 +478,27 @@ whichever path finds it first.
 (16 × 16 × 32), whether any cell of it has a stored change, and answers an `EditedAnswer`: the arena incarnation, the content revision of
 the one committed version it was read from (`editedContent`) and one yes or no for each region named (`editedRegions`, `regionEdited`).
 
-* **What counts.** A stored run that changes a cell of the region: a removed, narrowed, placed or replaced cell that differs from its
-  source cell. A run that only names a void and discovery state change no cell and do not count, the rule a regional snapshot copies by
-  (`runsChangeRegion`). Restoring a cell to its source cell removes its terrain change, though a run may still name the void it left; a region answers no when none of its runs changes a cell.
-* **Residency is not asked.** The answer is read from the edit file alone, so it is the same for a region that is resident, was evicted or
-  was never loaded. The read demands nothing of the model: it loads no region, discovers nothing, and changes no residency, recency or
-  revision.
+* **What counts.** The store keeps, for each region, the number of its cells that lie under a retained terrain run (an air run, a mask run
+  or an exact cell, the bodies a regional snapshot copies: a run that only names a void and discovery state change no cell). A region
+  answers yes when that number is not zero. Restoring a cell to its source cell deletes its run, so a region whose last changed cell is
+  restored answers no.
+* **Where the count lives.** One record for each region that has a nonzero count, in the links tree, beside the records it is made of
+  (see [the indexes](#the-indexes)). `applyWrites`, the one place a write of a run is applied, reads the old run and the new one and nets the
+  levels they put under a run and take from one, for each column, into the count of each region that changes, in the same plan: an explicit edit, a closure's candidate and a closure's re-stored
+  runs all keep it exact, and every committed version holds the counts of its own runs. A reader pinned at a version reads that version's counts.
+* **Residency is not asked.** The answer is one point lookup of the region's count in the edit file, so it is the same for a region that is
+  resident, was evicted or was never loaded. The read demands nothing of the model: it loads no region, discovers nothing, and changes no
+  residency, recency or revision, and it reads no run.
 * **Admission** is the regional snapshot's, for its set: `RefusedInvalid` for an empty set, a duplicate region, a region of unsupported
   coordinates, more than `specHoldRegions` regions or any set under an extent smaller than a region, and the usual authority and closure
   refusals. It takes a command slot and the request's record, which grows with the regions named (128 bytes each: the coordinate and list cell it keeps and the map node its
   answer holds) and stays charged until its read has drained even when it is cancelled, and no hold, reservation or retained-bank charge for copied content; it adds no limit of its own.
-* **The read** is a pinned read on one reader pin, like a regional build's own columns but narrower: for each region in turn it reads the
-  runs of the region's 256 columns over its 32 levels one record at a time, stops at the first run that changes a cell, and keeps that
-  one run and nothing else (`startEditedBuild`). Its work follows
-  the regions named, never the changes the arena holds elsewhere. A quantum ends at a wait and at the end of a region; a page that has not
-  arrived keeps the request pending, and temporary pressure keeps the read to start again once it has changed.
+* **The read** is a pinned read on one reader pin: for each region in turn one lookup of its count record (`startEditedBuild`), which
+  reads the pages down one path of the links tree and keeps the one number. Its work follows the regions named, never the changes the arena
+  holds elsewhere. A quantum ends at a wait and at the end of a region; a page that has not arrived keeps the request pending, and temporary
+  pressure keeps the read to start again once it has changed.
 * **Failure.** A page that fails or reads back invalid fails the request with the storage failure and pauses the arena for its cause, as for
-  any read; it is never answered no.
+  any read; a count that does not decode, or lies outside 1 to 8,192, is the integrity failure of the page that held it. It is never answered no.
 * **Settlement.** The answer is labelled with the version it read and is never recomputed: a version committed during the read is wholly
   excluded, and staleness is the consumer's to judge. The request is removed with its result like any read's.
 
@@ -672,7 +676,7 @@ of connectivity plus 32 bytes per node: 18 MiB) plus one compilation's 48 MiB pe
 for four arenas, and a configuration it cannot hold is refused. A source the compiler
 accepted before can now be refused at that bound: a column of 1,024 one-level patches two
 levels apart compiles to 16,777,224 bytes and is `source_complexity`.
-The compile account and the source it compiles are frozen legacy: they gain no feature, are unsupported, have no enabled test of its own, and are kept so that existing content runs.
+The compile account and the source it compiles are frozen legacy: they gain no feature, are unsupported, and are kept so that existing content runs; their own examples still run until the slices that move fixtures onto a function source replace them.
 The service adds the approved caps of four arenas, 64 arena leases and eight views,
 a snapshot backing bank carved from the staging bank (see Snapshots; a regional snapshot names at most
 `specHoldRegions` regions and is charged there too),
@@ -739,8 +743,6 @@ count against the entities that hold it (retiring arenas included).
 ```sh
 cabal test --project-file cabal.project.cpu hetoimasia-terrain-runtime:terrain-runtime-tests --test-show-details=direct
 ```
-
-The examples whose subject is the frozen recipe (the compile account's own examples in `Test.TerrainRuntime.Backed.Compile`) are disabled with `Test.Support.FrozenRecipe.frozenRecipe`: Hspec reports them pending, their bodies do not run, and they count as no coverage. An example that asserts a compile outcome beside another outcome stays enabled.
 
 The store's long families run at bounded representatives, the pure ones in parallel, and a large fixture is built by the
 first example that reads it; the rule, the time budget and the optional full-depth probe
@@ -959,7 +961,7 @@ checks the store makes: a non-root page below a quarter of a payload is refused 
 (`UnderFull`), and a root set retiring more than `maxRetiredPages` pages is refused at every plan).
 
 **The read phase of a removal and of a discovery step is a checkpoint phase too.** A removal reads logical records
-(union-find chains, floor runs, up to `maxEditReads`, 198: a narrowing's `worstNarrowReads`, a removal's `worstEditReads` being 197) before it can say what it writes, and a discovery step up
+(union-find chains, floor runs and the count of each region the edit changes, up to `maxEditReads`, 199: a narrowing's `worstNarrowReads` (198) and the count of its one region; a removal reads `worstEditReads` (197) and one, a replacement `worstPlaceReads` (196) and two) before it can say what it writes, and a discovery step up
 to `worstEdgeReads` (132) an inspection; every page of every read stays in the caller's window until the plan ends,
 which no formula over the write paths can bound. The records a plan has read are therefore facts it carries through
 `Checkpoint`, exactly as it carries its proofs: the provider answers from them first. A read phase ends in a
@@ -970,9 +972,9 @@ phase's own pages: the read phase at most the bound it runs under (every promise
 `2 * height` pages), the edit phase the edit formula plus the residue. `readResiduePages` is derived from the byte
 limit (what the worst explicit edit, `removalWindowPages`, leaves beside its `removalWorstProbes` probes at the
 deepest trees, at the measured page and probe costs below); the probe figures are counted from the pages written
-(`minimumRemovalPages`, 240 for the ten writes of `maxEditWrites`; the discovery unit's `discoveryUnitPagesWritten`, 121). The facts are RAM, in the plan's
+(`minimumRemovalPages`, 240 for the ten writes of `maxEditWrites`: a removal's 7 and the count of its region, a narrowing's 8 and one, a replacement's 8 and the counts of its two regions; the discovery unit's `discoveryUnitPagesWritten`, 121). The facts are RAM, in the plan's
 charge as a retained continuation (held PACKED, the encoded key and value as two compact byte arrays, and charged from what is held plus 128 bytes an entry: at most
-289 bytes a fact, 57,222 B for an edit's 198 reads and 38,148 B for a unit's 132, under
+289 bytes a fact, 57,511 B for an edit's 199 reads and 38,148 B for a unit's 132, under
 `maxReadFactBytes`; past it the shrinkable `TxnRamExceeded`), and the feasibility proofs count them. They are for the
 retries of ONE plan, and a window of another version drops them. The cost of the rule is one more checkpoint (and one
 replay of staging from the facts) when a read phase held more than the residue. The read-only queries (`queryCell`,
@@ -988,7 +990,7 @@ has its sign bit flipped) so that the byte order of a key is its logical order.
 | Offset | Bytes | Field |
 | --- | --- | --- |
 | 0 | 4 | magic `HTRP` |
-| 4 | 2 | format version (4; any other is refused: one version covers every tree and the retirement lists, and there is no reader of an older one and no migration) |
+| 4 | 2 | format version (5; any other is refused: one version covers every tree and the retirement lists, and there is no reader of an older one and no migration) |
 | 6 | 1 | kind: 1 leaf, 2 internal, 3 retirement list |
 | 7 | 1 | tree: 0 runs, 1 links, 2 todo, 3 free, 4 retire (a list page is tree 4), 5 order, 6 pending, 7 work |
 | 8 | 8 | arena incarnation |
@@ -1021,7 +1023,7 @@ names it, then a strictly increasing run of eight-byte page numbers (at most 505
 | retire | `0x00` and the version that replaced the pages(8), or `0xFF` and a retired page number(8): both 9 bytes | list page(8) count(2) done(2), `done` below `count`; or the version of the entry that owns the page(8) |
 
 **The key table: every tree, every kind of key, its length and first byte** (printed by the suite's `Keys` example from the
-encoders, never typed here). One key length for each of these five trees; the kinds of a tree never share a first byte or a length.
+encoders, never typed here). One key length for each of these five trees; the kinds of a tree never share a first byte or a length, and a region's count is the last key of the links tree.
 
 | Tree | Kind | Length | First byte |
 | --- | --- | --- | --- |
@@ -1030,6 +1032,7 @@ encoders, never typed here). One key length for each of these five trees; the ki
 | links | run node | 52 (padded with zeros) | `0x01` |
 | links | cell node | 52 (padded with zeros) | `0x02` |
 | links | born node | 52 | `0x03` |
+| links | region count | 52 (padded with zeros) | `0x05` |
 | todo | sequence | 8 | the number's own first byte |
 | free | extent | 8 | the number's own first byte |
 | retire | entry (version) | 9 | `0x00` |
@@ -1082,6 +1085,13 @@ of different values are legal and a level can be a run of its own, so a column c
 same cell and the same void never exist. A floor lookup answers the run with its value, and the read facts of a plan keep it (the run's lower end and
 its encoded value, at most 72 bytes).
 
+**A region's count** is the number of cells of the region (16 × 16 columns × 32 levels, by floor division) that lie under a retained terrain run,
+kept as one record of the links tree: the key is the tag `0x05`, the region's three biased 64-bit coordinates and zeros to 52 bytes, and the value
+the count as two little-endian bytes, 1 to 8,192; a region with none has no record. It is not a `RecordKey`: it is the store's own, never
+returned by a traversal and never part of a candidate's logical byte total, and the ranged reads and the closure's reads of the links tree stop
+before it. A region's coordinates must name supported tiles, and a count outside its range or a key of another shape is a malformed page.
+The levels a transaction's writes put under a run and take from one are summed for each column before any region is named, so a split or a join of a long run moves its levels without changing a count; a transaction that would change the count of more regions than a plan may write records (192, the worst charge's `3 * maxBatchUpdates` write premise; a count is one record write) is `MalformedWrite`, a write no plan could carry.
+
 `planReplacement` plans the replacement of one or two observed cells by their exact final cells as one candidate, in one transaction, so one
 committed version carries the pair and no pinned reader sees half of it. It resolves both entries against one committed version, decides the local
 detour test and answers `PlacedMaySeal` for a matched request that adds solid and fails it: nothing was planned, no page was claimed, the root, the
@@ -1093,7 +1103,7 @@ every plan's charge, so the worst charge and the accounts sized from it hold the
 `planNarrowing` plans one corner-mask narrowing with its obligation as one candidate: the run holding the cell is
 split, or the cell joins the neighbour that carries its payload (across a leaf boundary too), and the void the cell
 held is joined to the new one. A pair that is not a narrowing is `NoWork`. Every explicit edit is proved
-against `maxEditWrites` (10) and `maxEditReads` (198), a certified pair's 8 writes and 196 read facts among them, for every tree height 1 to 8 and every
+against `maxEditWrites` (10) and `maxEditReads` (199), a certified pair's 8 writes and the counts of its two regions and its 196 read facts and their two reads among them, for every tree height 1 to 8 and every
 number of pinned readers: 240 pages written of 256, and a window need of 1,635,136 bytes within the 1,638,400 the window may hold.
 
 Eight B+trees share one generic implementation over the page window: the three record
@@ -1495,7 +1505,7 @@ what bounds that memory: `maxTypedReads` is derived to fill a plan's `txnRamLimi
 window (1,638,400), the ownership probes (131,072), the packed facts at their ceiling (1,048,576), the proof facts a replayed read
 phase carries (110,640), the writes staging has accumulated (122,880: 192 at `writeRetainedBytes`) and the fixed records with the nodes
 a lookup holds parsed (641,280): **1,550 reads**. Both planners pass it as the read allowance (`bdMaxReads`), so a discovery batch that would read more ENDS EARLY as
-progress with the inspections it completed. It is never a refusal: the cap is above what an edit reads (`maxEditReads`, 198) and
+progress with the inspections it completed. It is never a refusal: the cap is above what an edit reads (`maxEditReads`, 199) and
 what one inspection reads (`worstEdgeReads`, 132), as a property of the suite. #661's own scratch figure (`worstEdgeScratch` and its
 kin) is an accounting limit of that package, a bound it checks its own work against, and not a structure counted here.
 
