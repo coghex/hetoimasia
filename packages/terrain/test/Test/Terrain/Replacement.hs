@@ -8,7 +8,7 @@ import Control.Monad (forM_)
 import Data.Maybe (fromMaybe)
 import Hetoimasia.Terrain.Cell
 import Hetoimasia.Terrain.Changes
-import Hetoimasia.Terrain.Coordinate (TileCoord, axisValue)
+import Hetoimasia.Terrain.Coordinate (TileCoord, axisMaxValue, axisMinValue, axisValue)
 import Hetoimasia.Terrain.Palette
 import Hetoimasia.Terrain.Query
 import Hetoimasia.Terrain.Resident
@@ -332,21 +332,36 @@ accountingSpec = describe "accounting" $ do
     fmap (\c → (replacementRuns c column, exactRuns c column, hasExactCells c)) airOnly `shouldBe` Right ([(mustRange 4 6, ReplaceAir), (mustRange 8 9, ReplaceAir)], [], False)
     fmap (\c → cellAt fixture c (tile 8)) airOnly `shouldBe` Right Air
     either (const False) (\c → either (const False) (const True) (mergeChanges c emptyChanges)) airOnly `shouldBe` True
-  it "answers the highest solid cell from a list of ascending runs exactly as from the overlay those runs make, over the source and under a ceiling of known air" $
+  it "answers the highest solid cell from a list of runs, highest first, exactly as from the overlay those runs make, over the source and under a ceiling of known air" $
     property $ forAll runSet $ \runs → forAll (chooseInteger (-3, 45)) $ \top →
       let column = mustColumn 0 0
           overlayOf rs = either (error . show) id (changesFromRuns limitless rs)
-          listed = [(r, run) | (_, r, run) ← runs]
+          listed = reverse [(r, run) | (_, r, run) ← runs]
           -- under a ceiling, the levels at or above it that no run covers are air: the overlay says so with air runs added first
           airAbove = [(column, mustRange top 60, Tagged ReplaceAir)]
        in (highestOccupiedOf fixture column Nothing listed, highestOccupiedOf fixture column (Just (fromInteger top)) listed)
             === (highestOccupied fixture (overlayOf runs) column, highestOccupied fixture (overlayOf (airAbove <> runs)) column)
+  it "answers a highest-occupied read at the run that settles it, forcing the list no further" $ do
+    let column = mustColumn 0 0
+        beyond = error "the list was forced past the run that settles the answer"
+    -- the highest run is an exact solid; nothing after it is looked at
+    fmap (axisValue . occupiedLevel) (highestOccupiedOf fixture column (Just 30) [(mustRange 20 22, Exact (corner "c" 13)), beyond]) `shouldBe` Just 21
+    -- the ground in a gap above a run is the answer, and the run under the gap is the last the list is forced to
+    fmap (axisValue . occupiedLevel) (highestOccupiedOf fixture column (Just 30) [(mustRange 20 22, Tagged ReplaceAir), (mustRange 0 1, Tagged ReplaceAir), beyond]) `shouldBe` Just 3
+  it "answers an empty column at a removal that reaches the bottom level, forcing the list no further" $ do
+    let column = mustColumn 0 0
+        beyond = error "the list was forced past the run that settles the answer"
+        everything = (mustRange axisMinValue (axisMaxValue + 1), Tagged ReplaceAir)
+    highestOccupiedOf fixture column Nothing [everything, beyond] `shouldBe` Nothing
+    -- under a low ceiling a retained placement above it still counts, and the removal still ends the read
+    fmap (axisValue . occupiedLevel) (highestOccupiedOf fixture column (Just 3) [(mustRange 20 22, Exact (corner "c" 13)), everything, beyond]) `shouldBe` Just 21
+    highestOccupiedOf fixture column (Just 3) [everything, beyond] `shouldBe` Nothing
   it "answers the same material and shape from a run list as from its overlay for a mask across two source materials, and over alternating runs at every level" $ do
     let column = mustColumn 0 0
         -- two source materials meeting at level 2, so a run across the boundary reads each level with its own
         stacked = mustSource (SourceSpec ["a", "b", "c"] [layer 0 2 "a" 15, layer 2 4 "b" 15] [])
         overlayOf rs = either (error . show) id (changesFromRuns limitless rs)
-        agree source runs = (highestOccupiedOf source column Nothing [(r, run) | (_, r, run) ← runs], highestOccupied source (overlayOf runs) column)
+        agree source runs = (highestOccupiedOf source column Nothing (reverse [(r, run) | (_, r, run) ← runs]), highestOccupied source (overlayOf runs) column)
         across top = [(column, mustRange 1 top, Tagged (ReplaceMask (mask 5)))]
         alternating = [(column, mustRange z (z + 1), if even z then Exact (corner "c" 13) else Tagged (ReplaceMask (mask 9))) | z ← [-2 .. 7]]
         both source runs = let (fromList, fromOverlay) = agree source runs in (fromList, fromList == fromOverlay)

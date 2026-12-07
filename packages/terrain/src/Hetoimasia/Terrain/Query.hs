@@ -1,3 +1,5 @@
+{-# LANGUAGE TypeFamilies #-}
+
 -- | Pure queries over a source plus retained removals.
 --
 -- Every function takes the immutable 'Source' and the 'Changes' of a session
@@ -28,6 +30,22 @@
 -- for them. 'columnRuns' stops pulling runs as soon as it has found one more
 -- than the limit allows.
 --
+-- == One interface over two kinds of source
+--
+-- Every answer above is a method of 'Ground', which a recipe 'Source' and a function source held with its packed chunks
+-- ('HeldSource', "Hetoimasia.Terrain.Generated") both instantiate, and a retained removal or replacement applies on top of either
+-- the same way. Over a recipe an answer is the value itself, as it always was. Over a function source it is the same value
+-- under 'GroundFailure': the read names the chunk the caller does not hold, or the column whose sky level is outside the stated
+-- levels. The caller, never a read, decides where the function runs. A read asks only for what it reads:
+--
+-- * a cell below the lowest level, at or above the highest or at or above its column's sky level asks for no chunk;
+--
+-- * a column read asks for the chunks its range meets between the lowest level and the sky level, one chunk at a time as it
+--   steps up, and a range longer than 'limitRangeLevels' is refused before any chunk is asked for;
+--
+-- * 'highestOccupied' starts at the highest level a retained run reaches or at the column's sky level, goes down one run at a
+--   time and one chunk at a time, and stops at the first solid cell, or at the lowest level, where the named material answers.
+--
 -- State, ownership and lifetime: none. Every function is pure.
 module Hetoimasia.Terrain.Query
   ( QueryLimits (..)
@@ -35,15 +53,10 @@ module Hetoimasia.Terrain.Query
   , QueryError (..)
   , Run (..)
   , Occupied (..)
-  , cellAt
-  , columnRuns
-  , columnRunsOf
+  , Ground (..)
   , returnedRunBytes
-  , highestOccupied
-  , highestOccupiedOf
   ) where
 
-import Control.Applicative ((<|>))
 import Data.Int (Int64)
 import Hetoimasia.Terrain.Cell
 import Hetoimasia.Terrain.Changes (ChangeRun (..), Changes, Replacement (..), emptyChanges)
@@ -52,6 +65,7 @@ import Hetoimasia.Terrain.Internal.Cell (ZRange (..), bottomLevel, topExclusive)
 import Hetoimasia.Terrain.Internal.Changes (canonicalRun)
 import Hetoimasia.Terrain.Internal.Column
 import Hetoimasia.Terrain.Internal.Coordinate (AxisCoord (..))
+import Hetoimasia.Terrain.Internal.Generated
 import Hetoimasia.Terrain.Internal.Source (Source)
 import Hetoimasia.Terrain.Shape (ShapeKey, cornerMaskValue)
 
@@ -91,29 +105,134 @@ data Occupied = Occupied
   }
   deriving stock (Eq, Show)
 
--- | The cell at a tile.
-cellAt ∷ Source → Changes → TileCoord → Cell
-cellAt source changes (TileCoord x y z) =
-  cellIn (columnView source changes (Column x y)) (axisValue z)
+-- | A source the answers above read: a recipe 'Source', or a function source held with its packed chunks. 'Answer' is what a read
+-- of this kind returns in place of a bare value: the value itself over a recipe, and the value or the 'GroundFailure' that
+-- keeps it unknown over a function source.
+class Ground g where
+  type Answer g a
 
--- | The coalesced runs of one column over @[lo, hi)@, covering it exactly, or a
--- refusal.
-columnRuns ∷ QueryLimits → Source → Changes → Column → ZRange → Either QueryError [Run]
-columnRuns limits source changes column range@(ZRange lo hi)
-  | zRangeLevels range > toInteger (limitRangeLevels limits) =
-      Left (RangeTooLarge (zRangeLevels range) (limitRangeLevels limits))
-  | otherwise = answerRuns (limitReturnedRuns limits) (runsIn (columnView source changes column) lo hi)
+  -- | The cell at a tile.
+  cellAt ∷ g → Changes → TileCoord → Answer g Cell
 
--- | 'columnRuns' of a column whose retained runs are given as a list instead of an overlay, as 'highestOccupiedOf' takes
--- them: checked ranges, ascending and disjoint, each consumed once. The answer and the refusals are 'columnRuns' of the
--- overlay these runs make. A reader that keeps its runs packed builds no overlay and holds only the answer so far: at
--- most the returned-run limit, and nothing of the runs once it returns.
-columnRunsOf ∷ QueryLimits → Source → Column → ZRange → [(ZRange, ChangeRun)] → Either QueryError [Run]
-columnRunsOf limits source column range@(ZRange lo hi) retained
-  | zRangeLevels range > toInteger (limitRangeLevels limits) =
-      Left (RangeTooLarge (zRangeLevels range) (limitRangeLevels limits))
-  | otherwise =
-      answerRuns (limitReturnedRuns limits) (runsUnder (columnView source emptyChanges column) lo hi [(a, b, canonicalRun run) | (ZRange a b, run) ← retained])
+  -- | The coalesced runs of one column over @[lo, hi)@, covering it exactly, or a refusal.
+  columnRuns ∷ QueryLimits → g → Changes → Column → ZRange → Answer g (Either QueryError [Run])
+
+  -- | 'columnRuns' of a column whose retained runs are given as a list instead of an overlay, as 'highestOccupiedOf' takes
+  -- them: checked ranges, ascending and disjoint, each consumed once. The answer and the refusals are 'columnRuns' of the
+  -- overlay these runs make. A reader that keeps its runs packed builds no overlay and holds only the answer so far: at
+  -- most the returned-run limit, and nothing of the runs once it returns.
+  columnRunsOf ∷ QueryLimits → g → Column → ZRange → [(ZRange, ChangeRun)] → Answer g (Either QueryError [Run])
+
+  -- | The highest solid cell of a column, or 'Nothing' for an empty column.
+  highestOccupied ∷ g → Changes → Column → Answer g (Maybe Occupied)
+
+  -- | 'highestOccupied' of a column whose retained runs are given as a list instead of an overlay: checked ranges
+  -- ('mkZRange'), disjoint, __highest first__, each consumed once. The read starts at the top (the ceiling, or the highest level
+  -- of the source) and walks down, the ground between runs and under a mask included, and answers at the first solid cell it
+  -- reaches. It holds only the run in hand and the level it is at, never forces the list past the run that settles the answer,
+  -- and asks a source for no ground below the answer: over a function source ("Hetoimasia.Terrain.Generated") that is no chunk
+  -- below it, and no sky level where a run at or above the highest level settles it. Levels at or above @Just ceiling@ that no
+  -- run covers are air (a caller that has already read them as holding nothing); 'Nothing' reads the source at every level,
+  -- which is 'highestOccupied' of the overlay these runs make.
+  highestOccupiedOf ∷ g → Column → Maybe Int64 → [(ZRange, ChangeRun)] → Answer g (Maybe Occupied)
+
+-- | A recipe answers every read in full: nothing is ever missing.
+instance Ground Source where
+  type Answer Source a = a
+
+  cellAt source changes (TileCoord x y z) =
+    cellIn (columnView source changes (Column x y)) (axisValue z)
+
+  columnRuns limits source changes column range@(ZRange lo hi)
+    | zRangeLevels range > toInteger (limitRangeLevels limits) =
+        Left (RangeTooLarge (zRangeLevels range) (limitRangeLevels limits))
+    | otherwise = answerRuns (limitReturnedRuns limits) (runsIn (columnView source changes column) lo hi)
+
+  columnRunsOf limits source column range@(ZRange lo hi) retained
+    | zRangeLevels range > toInteger (limitRangeLevels limits) =
+        Left (RangeTooLarge (zRangeLevels range) (limitRangeLevels limits))
+    | otherwise =
+        answerRuns (limitReturnedRuns limits) (runsUnder (columnView source emptyChanges column) lo hi [(a, b, canonicalRun run) | (ZRange a b, run) ← retained])
+
+  highestOccupied source changes column = case highestIn (columnView source changes column) of
+    Just (level, cell) → do
+      (material, key) ← cellOccupant cell
+      Just (Occupied (AxisCoord level) material key)
+    Nothing → Nothing
+
+  highestOccupiedOf source column ceilingMay = occupied . go ceiling'
+    where
+      ceiling' = maybe topExclusive (min topExclusive) ceilingMay
+      view = columnView source emptyChanges column
+      -- @top@ is the level every cell at or above which is known not to be solid: the answer is the first solid cell below it,
+      -- reached from the highest run down, and nothing is kept of a run or a gap once it is passed
+      go ∷ Int64 → [(ZRange, ChangeRun)] → Maybe (Int64, Cell)
+      go !top = \case
+        [] → highestBetween view bottomLevel top
+        (ZRange lo hi, run) : rest → case highestBetween view hi top of
+          Nothing → case if hi > lo then within lo hi run else Nothing of
+            -- a run that reaches the bottom level has nothing below it, so no run after it is looked at
+            Nothing | lo <= bottomLevel → Nothing
+            Nothing → go (min top lo) rest
+            found → found
+          found → found
+      within lo hi = \case
+        Tagged ReplaceAir → Nothing
+        Tagged (ReplaceMask mask)
+          | cornerMaskValue mask == 0 → Nothing
+          | otherwise → do
+              (level, under) ← highestBetween view lo hi
+              (material, _) ← cellOccupant under
+              Just (level, cornerCell material mask)
+        Exact exact → case exact of
+          Air → Nothing
+          CornerSolid _ mask | cornerMaskValue mask == 0 → Nothing
+          _ → Just (hi - 1, exact)
+      occupied = occupiedOf
+
+
+-- | A function source answers from the chunks its caller holds, and names the chunk it lacks.
+instance Ground (HeldSource s) where
+  type Answer (HeldSource s) a = Either GroundFailure a
+
+  cellAt held changes (TileCoord x y z) = groundCellAt held changes (Column x y) (axisValue z)
+
+  columnRuns limits held changes column range@(ZRange lo hi)
+    | zRangeLevels range > toInteger (limitRangeLevels limits) =
+        Right (Left (RangeTooLarge (zRangeLevels range) (limitRangeLevels limits)))
+    | otherwise = answerStream (limitReturnedRuns limits) (groundRuns held column changes lo hi)
+
+  columnRunsOf limits held column range@(ZRange lo hi) retained
+    | zRangeLevels range > toInteger (limitRangeLevels limits) =
+        Right (Left (RangeTooLarge (zRangeLevels range) (limitRangeLevels limits)))
+    | otherwise =
+        answerStream (limitReturnedRuns limits) (groundRunsUnder held column lo hi [(a, b, canonicalRun run) | (ZRange a b, run) ← retained])
+
+  highestOccupied held changes column = occupiedOf <$> groundHighest held column changes
+
+  highestOccupiedOf held column ceilingMay retained =
+    occupiedOf <$> groundHighestOf held column ceilingMay [(a, b, run) | (ZRange a b, run) ← retained]
+
+
+-- | The occupant of a found solid cell.
+occupiedOf ∷ Maybe (Int64, Cell) → Maybe Occupied
+occupiedOf found = do
+  (level, cell) ← found
+  (material, key) ← cellOccupant cell
+  Just (Occupied (AxisCoord level) material key)
+
+-- | 'answerRuns' of a stream that may end in a failure: the first of a run past the limit and a level that cannot be answered,
+-- in ascending order, decides.
+answerStream ∷ Int → Stream → Either GroundFailure (Either QueryError [Run])
+answerStream limit = collect 0 []
+  where
+    bound = max 0 limit
+    collect ∷ Int → [Run] → Stream → Either GroundFailure (Either QueryError [Run])
+    collect !_ found Done = Right $! Right $! reverse found
+    collect !_ _ (Halt failure) = Left failure
+    collect !count found (Emit a b c rest)
+      | count >= bound = Right (Left (TooManyRuns bound))
+      | otherwise = let !run = Run (ZRange a b) c in collect (count + 1) (run : found) rest
 
 -- | The answer of the coalesced runs of a column, refused at the first run past the returned-run limit. Every run is
 -- built before the answer is, so it holds nothing of the view, overlay or list it was read from. It is gathered
@@ -132,45 +251,3 @@ answerRuns limit = collect 0 []
 -- material's name is the source's or the palette's, shared.
 returnedRunBytes ∷ Int
 returnedRunBytes = 96
-
--- | 'highestOccupied' of a column whose retained runs are given as a list instead of an overlay: checked ranges ('mkZRange'), ascending and disjoint (as a store holds them), each
--- consumed once, holding the answer so far and nothing of the runs, so a reader that keeps its runs packed builds no map to ask this. Levels at or above
--- @Just ceiling@ that no run covers are air (a caller that has already read them as holding nothing); 'Nothing' reads the source at every level, which is
--- 'highestOccupied' of the overlay these runs make.
-highestOccupiedOf ∷ Source → Column → Maybe Int64 → [(ZRange, ChangeRun)] → Maybe Occupied
-highestOccupiedOf source column ceilingMay = go bottomLevel Nothing
-  where
-    ceiling' = maybe topExclusive (min topExclusive) ceilingMay
-    view = columnView source emptyChanges column
-    -- @from@ is the level above every run seen, @found@ the highest solid cell below it
-    go ∷ Int64 → Maybe (Int64, Cell) → [(ZRange, ChangeRun)] → Maybe Occupied
-    go !from !found [] = occupied (highestBetween view from ceiling' <|> found)
-    go !from !found ((ZRange lo hi, run) : rest) =
-      let start = max from lo
-          !gap = highestBetween view from (min start ceiling')
-          !inside = if hi > start then within start hi run else Nothing
-       in go (max from hi) (inside <|> gap <|> found) rest
-    within lo hi = \case
-      Tagged ReplaceAir → Nothing
-      Tagged (ReplaceMask mask)
-        | cornerMaskValue mask == 0 → Nothing
-        | otherwise → do
-            (level, under) ← highestBetween view lo hi
-            (material, _) ← cellOccupant under
-            Just (level, cornerCell material mask)
-      Exact exact → case exact of
-        Air → Nothing
-        CornerSolid _ mask | cornerMaskValue mask == 0 → Nothing
-        _ → Just (hi - 1, exact)
-    occupied found = do
-      (level, cell) ← found
-      (material, key) ← cellOccupant cell
-      Just (Occupied (AxisCoord level) material key)
-
--- | The highest solid cell of a column, or 'Nothing' for an empty column.
-highestOccupied ∷ Source → Changes → Column → Maybe Occupied
-highestOccupied source changes column = case highestIn (columnView source changes column) of
-  Just (level, cell) → do
-    (material, key) ← cellOccupant cell
-    Just (Occupied (AxisCoord level) material key)
-  Nothing → Nothing

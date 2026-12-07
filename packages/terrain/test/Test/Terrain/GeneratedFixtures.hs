@@ -1,0 +1,265 @@
+{-# LANGUAGE DataKinds #-}
+
+-- | Small labelled generator functions for the function-source examples, and the helpers that read them.
+--
+-- Every function here is a pure description of ground in a few lines, and every value an example asserts is stated beside the
+-- function that makes it (its @…At@ function), never read back from a recipe.
+module Test.Terrain.GeneratedFixtures
+  ( -- * Materials
+    Mat (..)
+  , Wide (..)
+  , matName
+  , solid
+  , stone15
+
+    -- * Generators
+  , Gen (..)
+  , flat
+  , shaped
+  , features
+  , tall
+  , tallOpen
+  , allAir
+  , forbidding
+
+    -- * Making and holding
+  , specOf
+  , withSource
+  , made
+  , onHeld
+  , pack
+  , holdAll
+  , heldOf
+  , regionOf
+
+    -- * Checked values
+  , must
+  , tile
+  , col
+  , rng
+  , runsOf
+  , cellsToRuns
+  ) where
+
+import Control.DeepSeq (NFData (..))
+import Data.Proxy (Proxy (..))
+import Data.Word (Word8)
+import GHC.TypeLits (KnownNat, Nat, natVal)
+import Hetoimasia.Terrain.Cell
+import Hetoimasia.Terrain.Coordinate
+import Hetoimasia.Terrain.Generated
+import Hetoimasia.Terrain.Query (Run (..))
+import Hetoimasia.Terrain.Shape (mkCornerMask)
+
+-- | The game's own material type of the examples.
+data Mat = Stone | Dirt | Grass | Moss
+  deriving stock (Eq, Show, Bounded, Enum)
+
+instance NFData Mat where
+  rnf material = material `seq` ()
+
+-- | The mapping a game supplies: one identifier per material.
+matName ∷ Mat → String
+matName = \case
+  Stone → "stone"
+  Dirt → "dirt"
+  Grass → "grass"
+  Moss → "moss"
+
+-- | A material type of exactly @n@ values, for the bound on the number of materials.
+newtype Wide (n ∷ Nat) = Wide Int
+  deriving stock (Eq, Show)
+
+instance KnownNat n ⇒ Bounded (Wide n) where
+  minBound = Wide 0
+  maxBound = Wide (fromIntegral (natVal (Proxy ∷ Proxy n)) - 1)
+
+instance NFData (Wide n) where
+  rnf (Wide i) = rnf i
+
+instance Enum (Wide n) where
+  toEnum = Wide
+  fromEnum (Wide i) = i
+
+-- | A checked value, or the failure of the example.
+must ∷ Show e ⇒ Either e a → a
+must = either (error . show) id
+
+tile ∷ Integer → Integer → Integer → TileCoord
+tile x y z = must (tileCoord x y z)
+
+col ∷ Integer → Integer → Column
+col x y = must (mkColumn x y)
+
+rng ∷ Integer → Integer → ZRange
+rng lo hi = must (mkZRange lo hi)
+
+-- | A solid cell of a named material and a corner mask.
+solid ∷ String → Int → Cell
+solid name mask = CornerSolid (must (mkMaterialId name)) (must (mkCornerMask mask))
+
+-- | The full block of the named material below the lowest level of the examples.
+stone15 ∷ Cell
+stone15 = solid "stone" 15
+
+-- | A generator of the examples: the source's stated levels, its function, and the ground it describes at a column.
+data Gen = Gen
+  { gName ∷ String
+  , gSpec ∷ GeneratorSpec Mat
+  , gAt ∷ Integer → Integer → Integer → Cell
+  -- ^ The cell the function states at a world column and level.
+  }
+
+-- | The spec of the examples: the named material is 'Stone'.
+specOf ∷ Integer → Integer → (Column → Integer) → (RegionCoord → Word8 → Word8 → [Stretch Mat]) → GeneratorSpec Mat
+specOf lowest highest sky chunk =
+  GeneratorSpec
+    { genMaterialName = matName
+    , genBelowMaterial = Stone
+    , genLowest = lowest
+    , genHighest = highest
+    , genSkyLevel = sky
+    , genChunk = chunk
+    }
+
+-- | What the continuation makes of the source of a spec, or the failure of the example.
+withSource ∷ ∀ r. GeneratorSpec Mat → (∀ s. GeneratedSource s → r) → r
+withSource spec = withGenerated spec (error . ("the source was refused: " <>) . show)
+
+-- | What the continuation makes of the source of a spec, or why the source was refused.
+made ∷ ∀ r. GeneratorSpec Mat → (∀ s. GeneratedSource s → r) → Either GeneratedError r
+made spec k = withGenerated spec Left (Right . k)
+
+-- | What the continuation makes of the source of a generator, held with the chunks of these regions.
+onHeld ∷ ∀ r. Gen → [(Integer, Integer, Integer)] → (∀ s. HeldSource s → r) → r
+onHeld gen regions k = withSource (gSpec gen) (\g → k (heldOf g regions))
+
+-- | Pack one chunk, or the failure of the example.
+pack ∷ GeneratedSource s → (Integer, Integer, Integer) → PackedChunk s
+pack g (rx, ry, rz) = must (packChunk g (RegionCoord (fromInteger rx) (fromInteger ry) (fromInteger rz)))
+
+-- | The region of a world column and level.
+regionOf ∷ Integer → Integer → Integer → (Integer, Integer, Integer)
+regionOf x y z = (x `div` 16, y `div` 16, z `div` 32)
+
+-- | The chunks of these regions, packed and held.
+holdAll ∷ GeneratedSource s → [(Integer, Integer, Integer)] → Chunks s
+holdAll g = foldr (holdChunk . pack g) noChunks
+
+-- | A source with the chunks of these regions held.
+heldOf ∷ GeneratedSource s → [(Integer, Integer, Integer)] → HeldSource s
+heldOf g regions = holding g (holdAll g regions)
+
+-- | The chunk of a level below the lowest level 0: 32 levels of the named full block.
+belowZero ∷ Integer → [Stretch Mat] → [Stretch Mat]
+belowZero rz above
+  | rz < 0 = [SolidStretch 32 Stone FullBlock]
+  | rz == 0 = above
+  | otherwise = []
+
+world ∷ RegionCoord → Word8 → Word8 → (Integer, Integer)
+world (RegionCoord rx ry _) lx ly = (toInteger rx * 16 + toInteger lx, toInteger ry * 16 + toInteger ly)
+
+levelOf ∷ RegionCoord → Integer
+levelOf (RegionCoord _ _ rz) = toInteger rz
+
+-- | Levels 0 to 63; dirt up to level 9, grass at level 10, air from level 11, every column alike.
+flat ∷ Gen
+flat = Gen "a flat function" (specOf 0 64 (const 11) chunk) at
+  where
+    chunk r _ _ = belowZero (levelOf r) [SolidStretch 10 Dirt FullBlock, SolidStretch 1 Grass FullBlock]
+    at _ _ z
+      | z < 0 = stone15
+      | z < 10 = solid "dirt" 15
+      | z == 10 = solid "grass" 15
+      | otherwise = Air
+
+-- | Columns with their own shaped surface cell at level 10: a full block, a ramp rising north or a corner that dips, by
+-- the column's x plus y modulo 3.
+shaped ∷ Gen
+shaped = Gen "a function with shaped columns" (specOf 0 64 (const 12) chunk) at
+  where
+    shapeFor n = case n `mod` 3 of
+      0 → FullBlock
+      1 → RampN
+      _ → DipSE
+    maskFor n = case n `mod` 3 of
+      0 → 15
+      1 → 3
+      _ → 11
+    chunk r lx ly = let (x, y) = world r lx ly in belowZero (levelOf r) [SolidStretch 10 Dirt FullBlock, SolidStretch 1 Grass (shapeFor (x + y))]
+    at x y z
+      | z < 0 = stone15
+      | z < 10 = solid "dirt" 15
+      | z == 10 = solid "grass" (maskFor (x + y))
+      | otherwise = Air
+
+-- | Four kinds of column by x modulo 4: plain stone; an arch (air under rock); a buried pocket (air inside rock); floating
+-- rock (moss above air).
+features ∷ Gen
+features = Gen "a function with an arch, a buried pocket and floating rock" (specOf 0 64 sky chunk) at
+  where
+    kind x = x `mod` 4
+    sky (Column x _) = case kind (toInteger (axisValue x)) of
+      0 → 6
+      1 → 9
+      2 → 10
+      _ → 14
+    chunk r lx ly = belowZero (levelOf r) $ case kind (fst (world r lx ly)) of
+      0 → [SolidStretch 6 Stone FullBlock]
+      1 → [SolidStretch 4 Stone FullBlock, AirStretch 3, SolidStretch 2 Stone FullBlock]
+      2 → [SolidStretch 3 Stone FullBlock, AirStretch 2, SolidStretch 5 Stone FullBlock]
+      _ → [AirStretch 12, SolidStretch 2 Moss FullBlock]
+    at x _ z
+      | z < 0 = stone15
+      | otherwise = case kind x of
+          0 → if z < 6 then stone15 else Air
+          1 → if z < 4 || (z >= 7 && z < 9) then stone15 else Air
+          2 → if z < 3 || (z >= 5 && z < 10) then stone15 else Air
+          _ → if z >= 12 && z < 14 then solid "moss" 15 else Air
+
+-- | Levels 0 to 127, the sky at level 64: full stone at levels 0 to 63, air above, every column alike. Its levels span two
+-- chunks and the sky is at a chunk boundary.
+tall ∷ Gen
+tall = Gen "a tall function with the sky at a chunk boundary" (specOf 0 128 (const 64) chunk) at
+  where
+    chunk r _ _ = if levelOf r <= 1 then [SolidStretch 32 Stone FullBlock] else []
+    at _ _ z = if z < 64 then stone15 else Air
+
+-- | 'tall' with chunk 1 empty: the sky is still at level 64, but the stone stops at level 31.
+tallOpen ∷ Gen
+tallOpen = Gen "a function whose upper chunk is empty" (specOf 0 128 (const 64) chunk) at
+  where
+    chunk r _ _ = if levelOf r <= 0 then [SolidStretch 32 Stone FullBlock] else []
+    at _ _ z = if z < 32 then stone15 else Air
+
+-- | Nothing above the lowest level: the sky is at it.
+allAir ∷ Gen
+allAir = Gen "a function with no ground above its lowest level" (specOf 0 64 (const 0) chunk) at
+  where
+    chunk r _ _ = belowZero (levelOf r) []
+    at _ _ z = if z < 0 then stone15 else Air
+
+-- | The same ground as a generator, but a chunk function that fails for every chunk except those listed: a read that wrongly
+-- called it for any other chunk would not answer.
+forbidding ∷ [(Integer, Integer, Integer)] → Gen → Gen
+forbidding listed gen =
+  gen
+    { gName = gName gen <> ", failing for every chunk but " <> show listed
+    , gSpec = (gSpec gen) {genChunk = guarded}
+    }
+  where
+    guarded r@(RegionCoord rx ry rz) lx ly
+      | (toInteger rx, toInteger ry, toInteger rz) `elem` listed = genChunk (gSpec gen) r lx ly
+      | otherwise = error ("the chunk function was called for the chunk " <> show r)
+
+-- | The coalesced runs of a column's stated cells over @[lo, hi)@.
+cellsToRuns ∷ [(Integer, Cell)] → [(Integer, Integer, Cell)]
+cellsToRuns = foldr add []
+  where
+    add (z, cell) ((a, b, c) : rest) | z + 1 == a && cell == c = (z, b, c) : rest
+    add (z, cell) rest = (z, z + 1, cell) : rest
+
+-- | A column answer as plain triples.
+runsOf ∷ [Run] → [(Integer, Integer, Cell)]
+runsOf runs = [(zRangeLo (runRange r), zRangeHi (runRange r), runCell r) | r ← runs]

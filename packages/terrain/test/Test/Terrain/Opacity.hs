@@ -173,6 +173,7 @@ hidden =
   , "Hetoimasia.Terrain.Internal.Discovery.Core"
   , "Hetoimasia.Terrain.Internal.Discovery.Limits"
   , "Hetoimasia.Terrain.Internal.Discovery.Records"
+  , "Hetoimasia.Terrain.Internal.Generated"
   , "Hetoimasia.Terrain.Internal.Interval"
   , "Hetoimasia.Terrain.Internal.Packed"
   , "Hetoimasia.Terrain.Internal.Polygon"
