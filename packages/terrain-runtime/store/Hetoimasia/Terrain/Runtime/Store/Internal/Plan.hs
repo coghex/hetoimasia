@@ -882,16 +882,23 @@ planRecords bounds cfg ident roots pins staging win0 cls cand = settleAt bounds 
   -- The record trees.
   let edit0 = planEdit bounds overlayBudgetRecord win
       roots0 = Map.fromList [(t, Disk <$> maybe (rootOf roots t) (pinRootOf t) candidate) | t ← recordTrees]
-  (rootsRec, editR, (finished, grown)) ← case staging of
+  -- the run writes a plan applies are record writes of the one limit the worst charge is sized for, and the count records they put are the
+  -- limit's too (charged below, once they are known): the writes are checked before the first is applied, so that what the sums hold is bounded
+  applying ← case staging of
+    Prepare p | CandidateTakes ws ← prepCandidate p → canonicalWrites palette ws
+    ApplyWrites → Right writes
+    _ → Right []
+  if length applying * writeRetainedBytes > ramKeys (bdWorst bounds) then refuse (Capacity (TxnRamExceeded (length applying * writeRetainedBytes) (ramKeys (bdWorst bounds)))) else pure ()
+  (rootsRec, editR, (finished, grown, countWrites)) ← case staging of
     ApplyWrites → case applyWrites palette (hRebuilt hdr) edit0 roots0 writes of
       -- an admitted edit has room, unless the leaf holds what no edit left there
       Left (OutRefuse (Capacity (UpkeepExceeded _ _))) | rHeld roots <= pendingSoftCap → refuse (Integrity (RecordsContradict TreePending))
       applied → applied
     FoldPending n → unfinished <$> foldPending n edit0 roots0
     Prepare p → case prepCandidate p of
-      CandidateBegins _ → Right (roots0, edit0, (0, 0))
-      CandidateKept → Right (roots0, edit0, (0, 0))
-      CandidateTakes ws → canonicalWrites palette ws >>= applyWrites palette True edit0 roots0
+      CandidateBegins _ → Right (roots0, edit0, (0, 0, 0))
+      CandidateKept → Right (roots0, edit0, (0, 0, 0))
+      CandidateTakes _ → applyWrites palette True edit0 roots0 applying
       CandidateFolds n → unfinished <$> foldPending n edit0 roots0
   finished' ← counted (maybe (rFinished roots) pinFinished candidate) finished
   -- an edit's header counts the finished obligations its writes leave
@@ -1022,7 +1029,7 @@ planRecords bounds cfg ident roots pins staging win0 cls cand = settleAt bounds 
                 taken = case prepCandidate <$> preparation of
                   Just (CandidateTakes ws) → length ws
                   _ → 0
-            ram ← chargeFor bounds windowN (windowBytes win + windowProbesBytes win + editHeldFactBytes releasedEdit) (editFreshBytes edit1 + editFreshBytes releasedEdit) written (length writes + taken + length entries) (length replacedAll + length replBk) m (windowReadFactBytes win)
+            ram ← chargeFor bounds windowN (windowBytes win + windowProbesBytes win + editHeldFactBytes releasedEdit) (editFreshBytes edit1 + editFreshBytes releasedEdit) written (length writes + countWrites + taken + length entries) (length replacedAll + length replBk) m (windowReadFactBytes win)
             let measure =
                   Measure
                     { mPagesWritten = written
@@ -1038,7 +1045,7 @@ planRecords bounds cfg ident roots pins staging win0 cls cand = settleAt bounds 
                     , mWindowPages = windowN
                     , mRam = ram
                     , mUpdates = dlUpdates cand
-                    , mRecordWrites = length writes
+                    , mRecordWrites = length writes + countWrites
                     , mFreed = length given
                     , mFactBytes = editHeldFactBytes releasedEdit
                     , mOverlayBytes = editFreshBytes edit1 + editFreshBytes releasedEdit
@@ -1074,7 +1081,7 @@ planRecords bounds cfg ident roots pins staging win0 cls cand = settleAt bounds 
         deleted = [(pg', k) | Just p ← [preparation], (key, Nothing) ← prepEntries p, Just (k, pg') ← [privatePageOf (cfgUsablePages cfg) key]]
     writeEntry (root, edit) (key, value) = phase edit (maybe (deleteKey TreeWork root key) (insertKey TreeWork root key) value)
     -- the build after a step: a first one begins it, pinned to the committed roots, and one that empties the tree ends its cleanup
-    unfinished (r, e) = (r, e, (0, 0))
+    unfinished (r, e) = (r, e, (0, 0, 0))
     counted before change = case toInteger before + toInteger (change ∷ Int) of
       n | n < 0 → refuse (Integrity (RecordsContradict TreeTodo))
         | otherwise → Right (fromInteger n ∷ Word64)
@@ -1295,19 +1302,23 @@ canonicalWrites palette ws = do
         Nothing → Right ()
 
 -- | Apply the writes of a delta in key order, and the changes they make to how many records name each boundary. The last part is the change
--- in how many finished obligations there are and, in a history with a closure, in the accounted bytes of the records.
+-- in how many finished obligations there are and, in a history with a closure, in the accounted bytes of the records, and the number of count
+-- records written.
 --
 -- The writes also move the count of each region's cells that are under a retained terrain run ('regionChange'). A retained run lies inside one
 -- region, so every run a write puts, replaces or deletes changes the count of the one region its key names, by the levels it gains or loses; the
 -- one place that applies a run is the one place that keeps the counts, for an explicit edit, a closure's candidate and a closure's re-stored runs
 -- alike. The changes are summed for each region first, so a region that two columns share changes once, and only a region whose count changes is
--- read and written, in the same plan; a count is deleted at zero. The sums are one entry for each run write at most: the writes of a transaction are
--- bounded ('3 * maxBatchUpdates', the premise of the worst charge, which refuses one more), and so is this map.
-applyWrites ∷ Palette → Bool → Edit → RecordRoots → [(RecordKey, Maybe Record)] → P (RecordRoots, Edit, (Int, Int))
+-- read and written, in the same plan; a count is deleted at zero. The sums are one entry for each run write at most, and the run writes
+-- with the count records they put (the last number returned) are one limit, the worst charge's '3 * maxBatchUpdates' write premise: the run
+-- writes are checked before the first is applied, so the map is bounded by it, and the plan is charged both. The map's entries (a coordinate and a number) are far below a write's
+-- 'writeRetainedBytes', which each run write is charged, so they are inside what the plan is charged.
+applyWrites ∷ Palette → Bool → Edit → RecordRoots → [(RecordKey, Maybe Record)] → P (RecordRoots, Edit, (Int, Int, Int))
 applyWrites palette rebuilt edit0 roots0 writes = do
   (roots1, edit1, changes, finished, regions) ← foldM one (roots0, edit0, Map.empty, (0, 0), Map.empty) writes
-  (roots2, edit2) ← countRegions (Map.toAscList (Map.filter (/= 0) regions)) roots1 edit1
-  (\(roots3, edit3) → (roots3, edit3, finished)) <$> holdChanges (length writes > maxEditWrites) (Map.toAscList (Map.filter (/= 0) changes)) roots2 edit2
+  let counted = Map.toAscList (Map.filter (/= 0) regions)
+  (roots2, edit2) ← countRegions counted roots1 edit1
+  (\(roots3, edit3) → (roots3, edit3, (fst finished, snd finished, length counted))) <$> holdChanges (length writes > maxEditWrites) (Map.toAscList (Map.filter (/= 0) changes)) roots2 edit2
   where
     isFinished = \case Just (RecTodo (Todo _ 0)) → 1; _ → 0 ∷ Int
     one (roots, edit, changes, (finished, grown), regions) (key, mrec) = do

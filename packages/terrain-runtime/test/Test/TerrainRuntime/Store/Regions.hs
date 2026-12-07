@@ -9,7 +9,7 @@ import qualified Data.Map.Strict as Map
 import Hetoimasia.Terrain.Cell (mkColumn, zRangeHi, zRangeLo)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..))
 import Hetoimasia.Terrain.Source (LayerSpec (..), PatchSpec (..), CellSpec (..), SourceSpec (..))
-import Hetoimasia.Terrain.Discovery (Node (..), Record (..), RecordKey (..), RunBody (..), RunValue (..), retainedRecords, retainedRemovals)
+import Hetoimasia.Terrain.Discovery (Node (..), Record (..), RecordKey (..), RunBody (..), RunValue (..), observedValue, queryNodeClass, retainedProvider, retainedRecords, retainedRemovals)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Model
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan
 import Hetoimasia.Terrain.Shape (mkCornerMask)
@@ -157,6 +157,14 @@ spec = describe "the count of the cells of a region under a retained terrain run
     runsOf run `shouldBe` [(31, 32), (32, 33)]
     -- the consumers of the runs still read the one interval they read before
     [(lo, hi) | (col, range) ← retainedRemovals (Sc.runRef run), col == column, let lo = zRangeLo range, let hi = zRangeHi range] `shouldBe` [(31, 33)]
+    -- the two runs are one connected void for discovery, in the store and in the reference that replays the retained records, before any
+    -- replacement: both nodes name one class, and the cells around the cut answer as the reference says
+    let classOf node = (,) (observedValue (queryNodeClass (Sc.runEnv run) (retainedProvider (Sc.runRef run)) node)) <$> Sc.knowledgeThrough (Sc.runH run) (\p → queryNodeClass (Sc.runEnv run) p node)
+    (refLow, storeLow) ← must (classOf (RunNode column 31))
+    (refHigh, storeHigh) ← must (classOf (RunNode column 32))
+    (refLow, refHigh) `shouldBe` (Right (RunNode column 31), Right (RunNode column 31))
+    (storeLow, storeHigh) `shouldBe` (RunNode column 31, RunNode column 31)
+    must (Sc.compareKnowledge run [tile 9 8 z | z ← [30 .. 34]])
     (tok, s1) ← either (fail . show) pure (acquireReader (hStore (Sc.runH run)))
     mapM (countAt (Sc.runH run) {hStore = s1} tok) [(0, 0, 0), (0, 0, 1)] `shouldBe` Right [Just 1, Just 1]
     must (checkH (Sc.runH run))

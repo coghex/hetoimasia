@@ -104,6 +104,8 @@ data Build = Build
   -- ^ Whether it asks only if each region holds a change ('startEditedBuild'), keeping no copy.
   , bEdited ∷ ![(RegionCoord, Bool)]
   -- ^ A probe's finished regions, newest first.
+  , bFinished ∷ !Int
+  -- ^ How many regions the build has finished, in 'bDone' and 'bEdited' together: one number, so that a quantum asks it in constant time.
   }
 
 -- | The read a build is in. The window the build reads through is held in exactly one place: the read in
@@ -164,7 +166,7 @@ startWith ∷ Bool → Int → Store → D.Env → [RegionCoord] → Either Gath
 startWith probe pin store env regions = case acquireReader store of
   Left refusal → Left (NoPin refusal)
   Right (token, pinned) → case (readerWindow pinned token, readerVersion pinned token) of
-    (Right _, Right version) → Right (pinned, Build token version env regions Between [] Map.empty False pin probe [])
+    (Right _, Right version) → Right (pinned, Build token version env regions Between [] Map.empty False pin probe [] 0)
     _ → Left PinRefused
 
 -- | Release the build's pin (releasing twice changes nothing). Called once no read of it is in flight.
@@ -188,7 +190,7 @@ buildVersion = bVersion
 
 -- | How many regions the build has finished.
 buildRegionsDone ∷ Build → Int
-buildRegionsDone b = length (bDone b) + length (bEdited b)
+buildRegionsDone = bFinished
 
 -- | The regions the build has finished, newest first (for verification: each is evaluated in full).
 buildCopies ∷ Build → [(RegionCoord, RegionCopy)]
@@ -236,7 +238,7 @@ stepOnce io closing store b = case bUnit b of
     case p of
       CMore → pure (b {bUnit = Counting region c'}, BMore)
       CBlocked wait → pure (b {bUnit = Counting region c'}, BBlocked wait)
-      CDone count → let !changed = isJust count in pure (b {bUnit = Between, bEdited = (region, changed) : bEdited b}, BMore)
+      CDone count → let !changed = isJust count in pure (b {bUnit = Between, bEdited = (region, changed) : bEdited b, bFinished = bFinished b + 1}, BMore)
       -- a page that did not arrive keeps pressure waiting; any other failure ends the build, for a region cannot be answered without it
       CFailed (HandleRetryLater busy) → pure (b {bUnit = Counting region (countOnPin (bPin b) (bToken b) (countWindow c') (bRefused b) region)}, BPressed busy)
       CFailed handling → pure (b {bUnit = Between}, BFailed handling)
@@ -280,7 +282,7 @@ stepOnce io closing store b = case bUnit b of
         -- the answers are dropped with the unit
         Just rk → do
           copy ← evaluate (settledCopy (RegionCopy (terrainBytes terrain) (Just (packKnowledge rk)) (workOf columns runs plan)))
-          pure (b {bUnit = Between, bDone = (region, copy) : bDone b}, BMore)
+          pure (b {bUnit = Between, bDone = (region, copy) : bDone b, bFinished = bFinished b + 1}, BMore)
       tile : _ → pure (b {bUnit = Evaluate region terrain columns runs plan tiles answers (Running (evaluation window tile))}, BMore)
     Running q → do
       (q', p) ← stepQuery io closing store q
@@ -320,6 +322,7 @@ stepOnce io closing store b = case bUnit b of
             ( b
                 { bUnit = Between
                 , bDone = (region, settled) : bDone b
+                , bFinished = bFinished b + 1
                 , bRefused = maybe (bRefused b) (\p → Map.insert p cause (bRefused b)) page
                 }
             , BNoted handling

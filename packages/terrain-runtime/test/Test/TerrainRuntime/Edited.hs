@@ -6,11 +6,11 @@
 module Test.TerrainRuntime.Edited (spec) where
 
 import Control.Concurrent.STM (atomically, check, readTVar)
-import Control.Exception (finally)
+import Control.Exception (evaluate, finally)
 import Control.Monad (forM_, void)
 import Data.Maybe (fromMaybe, isJust)
 import Data.Word (Word64)
-import Hetoimasia.Terrain.Cell (Cell (..), MaterialId, mkMaterialId)
+import Hetoimasia.Terrain.Cell (Cell (..), MaterialId, mkMaterialId, zRangeHi, zRangeLo)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..))
 import Hetoimasia.Terrain.Discovery (RunBody (..), bodyRetained)
 import Hetoimasia.Terrain.Residency (LimitsSpec (..), Revision (..), modelRegions, regionCoord, regionGeneration, regionLastUse)
@@ -328,6 +328,10 @@ retainedBank =
       bankHeld svc >>= (`shouldBe` base)
       settleChecks svc
 
+-- | What the walk of a request's record leaves out: the endpoint, the constants and the values every request shares.
+skipped ∷ [String]
+skipped = ["Endpoint", "Done", "False", "True", "[]", "Nothing"]
+
 -- | A request that names as many regions as one may is charged for them from its admission, whatever its host does.
 heldAtCap ∷ Spec
 heldAtCap =
@@ -344,6 +348,12 @@ heldAtCap =
       settledOf host >>= (`shouldBe` [])
       held ← sum . map snd <$> bankHeld svc
       held - base `shouldBe` 128 + 32 * 4 * 256
+      -- while its delivery is staged, the request's record holds what it keeps of the regions and the answer, within what it is charged: the
+      -- flags are not kept beside it (the walk counts a coordinate the request and the answer share once)
+      staged ← atomically (inspectRequestSTM svc request) >>= maybe (fail "no record while delivering") (evaluate . snd)
+      stagedWalk ← retainedBy skipped [] staged
+      retThunks stagedWalk `shouldBe` 0
+      retBytes stagedWalk `shouldSatisfy` (<= 128 + 32 * 4 * 256)
       grant host
       waitFor (readTVar (hostSettled host) >>= check . not . null)
       settledOf host >>= \settled → case settled of
@@ -353,6 +363,11 @@ heldAtCap =
           retained ← retainedBy [] [] answer
           retBytes retained `shouldSatisfy` (<= 128 * 256)
           retThunks retained `shouldBe` 0
+          -- and the request's record with the answer it holds untaken, walked together, is within the charge of both
+          settledRecord ← atomically (inspectRequestSTM svc request) >>= maybe (fail "no untaken record") (evaluate . snd)
+          together ← retainedBy skipped [] (settledRecord, answer)
+          retThunks together `shouldBe` 0
+          retBytes together `shouldSatisfy` (<= 128 + 32 * 4 * 256)
         other → expectationFailure ("a settlement of the request: " <> show (length other))
       -- settled and untaken, it still holds the regions and the answer it names
       sum . map snd <$> bankHeld svc >>= (`shouldBe` held)
@@ -471,6 +486,18 @@ runsOf svc lease =
     Left settlement → fail ("the snapshot ended " <> show settlement))
     >>= either (\refused → fail ("the snapshot was refused: " <> show refused)) pure
 
+-- | What the snapshot of the edited region says of one cell: the cell, the levels the region's retained runs of its column cover there, and
+-- the content revision it is of.
+cellInSnapshot ∷ Service → ArenaLease → Integer → Integer → Integer → IO (RegionPart Cell, Int, Revision)
+cellInSnapshot svc lease x y z =
+  withRegionSnapshot svc lease [edited'] (\case
+    Right snapshot → case regionTerrain snapshot edited' of
+      PartReady runs →
+        pure (regionCell snapshot (tile x y z), length [() | (col, span', _) ← runs, col == column x y, zRangeLo span' <= z, z < zRangeHi span'], regionSnapshotContentRevision snapshot)
+      other → fail ("the region's terrain was not ready: " <> take 100 (show other))
+    Left settlement → fail ("the snapshot ended " <> show settlement))
+    >>= either (\refused → fail ("the snapshot was refused: " <> show refused)) pure
+
 -- | Where the answer follows the runs the edit file retains and not whether a cell differs from its source: a cell narrowed back to the
 -- source's own mask keeps its run, and a solid narrowed away to the source's air has none.
 retainedCover ∷ Spec
@@ -492,6 +519,11 @@ retainedCover = describe "follows the runs the edit file retains" $ do
       widened `shouldNotBe` "[]"
       narrowed' `shouldNotBe` "[]"
       narrowed' `shouldNotBe` widened
+      -- the snapshot resolves the narrowed cell to the source's own mask, under a run of the edit file that covers it, at the revision answered
+      (cellNow, covering, content) ← cellInSnapshot svc lease 3 3 10
+      cellNow `shouldBe` PartReady mask3
+      covering `shouldBe` 1
+      content `shouldBe` editedContent answer
       settleChecks svc
   it "answers no for a solid placed in the source's air as the region's only change and narrowed away to air" $
     withService defaultConfig $ \svc → do

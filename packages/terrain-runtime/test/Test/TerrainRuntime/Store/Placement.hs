@@ -396,8 +396,9 @@ integritySpec = describe "records that break the rules of their history" $ do
     h2 ← commitWith True h [(KeyLink parent, Just (RecRoot (Root 2 False)))]
     knowledgeThrough h2 (\prov → queryNodeClass env prov child) `shouldBe` Right parent
   it "refuses runs that overlap across a boundary between two leaves, at the floor read and the range read that meet them" $ do
-    -- two hundred plain runs in one column fill two leaves; the last run of the first leaf then reaches past the first run of the second
-    let runLo i = 10 * i ∷ Integer
+    -- two hundred plain runs in one column, four to a region, fill two leaves; the last run of the first leaf then reaches past the first run
+    -- of the second, inside the one region they share
+    let runLo i = 32 * (i `div` 4) + 8 * (i `mod` 4) ∷ Integer
         fillers = [(KeyRun col (fromInteger (runLo i)), Just (RecRun (fromInteger (runLo i) + 5))) | i ← [0 .. 199]]
         chunks xs = case splitAt 60 xs of ([], _) → []; (now, later) → now : chunks later
     h1 ← foldM (commitWith True) (newH smallSpec ident) (chunks fillers)
@@ -411,17 +412,37 @@ integritySpec = describe "records that break the rules of their history" $ do
     -- a sound tree reads sound: the floor read at the start of the second leaf and the range across the boundary
     readTree h1 (\s tok w → readerFloorRun s tok w col sepLo) >>= (`shouldSatisfy` either (const False) (const True))
     readTree h1 (\s tok w → readerRange s tok w TreeRuns (Plan.RangeFloor (KeyRun col (sepLo - 1))) 4) >>= (`shouldSatisfy` either (const False) (const True))
-    -- the run before the boundary is rewritten to reach past the first runs after it: the floor read of a LATER run of the second leaf, whose
+    -- the run prior the boundary is rewritten to reach past the first runs after it: the floor read of a LATER run of the second leaf, whose
     -- immediate neighbour is sound, and the range from it, still meet the overlap at the boundary
-    h2 ← commitWith True h1 [(KeyRun col (sepLo - 10), Just (stoneRun (sepLo + 100)))]
+    let prior = sepLo - 8
+        regionEnd = 32 * (prior `div` 32 + 1)
+    if sepLo `mod` 32 /= 0 && sepLo + 8 < regionEnd then pure () else fail ("the leaves meet where a region starts or ends: " <> show sepLo)
+    h2 ← commitWith True h1 [(KeyRun col prior, Just (stoneRun regionEnd))]
     -- from the left: the overlapping run itself, the last of the first leaf, is refused by every read that would hand it on
-    readTree h2 (\s tok w → readerFloorRun s tok w col (sepLo - 10)) >>= (`shouldSatisfy` refusedRead)
-    readTree h2 (\s tok w → readerLookup s tok w (KeyRun col (sepLo - 10))) >>= (`shouldSatisfy` refusedRead)
-    readTree h2 (\s tok w → readerRange s tok w TreeRuns (Plan.RangeFrom (KeyRun col (sepLo - 10))) 1) >>= (`shouldSatisfy` refusedRead)
+    readTree h2 (\s tok w → readerFloorRun s tok w col prior) >>= (`shouldSatisfy` refusedRead)
+    readTree h2 (\s tok w → readerLookup s tok w (KeyRun col prior)) >>= (`shouldSatisfy` refusedRead)
+    readTree h2 (\s tok w → readerRange s tok w TreeRuns (Plan.RangeFrom (KeyRun col prior)) 1) >>= (`shouldSatisfy` refusedRead)
     readTree h2 (\s tok w → readerRange s tok w TreeRuns (Plan.RangeFrom (KeyRun col (sepLo - 30))) 3) >>= (`shouldSatisfy` refusedRead)
-    forM_ [sepLo + 1, sepLo + 25] $ \z → do
+    forM_ [sepLo + 1, sepLo + 9] $ \z → do
       readTree h2 (\s tok w → readerFloorRun s tok w col z) >>= (`shouldSatisfy` refusedRead)
       readTree h2 (\s tok w → readerRange s tok w TreeRuns (Plan.RangeFloor (KeyRun col z)) 4) >>= (`shouldSatisfy` refusedRead)
     readTree h2 (\s tok w → readerRange s tok w TreeRuns (Plan.RangeFrom (KeyRun col sepLo)) 4) >>= (`shouldSatisfy` refusedRead)
+  it "reads runs that touch where a region starts across a boundary between two leaves as the sound tree they are" $ do
+    -- one run for each region of a column, each touching the next: two hundred of them fill two leaves, and they touch at every leaf boundary
+    let region i = RecRun (32 * (i + 1))
+        fillers = [(KeyRun col (fromInteger (32 * i)), Just (region (fromInteger i))) | i ← [0 .. 199 ∷ Integer]]
+        chunks xs = case splitAt 60 xs of ([], _) → []; (now, later) → now : chunks later
+    h ← foldM (commitWith True) (newH smallSpec ident) (chunks fillers)
+    root ← maybe (fail "no runs tree") (\(PageNo p) → pure p) (committedRoot (hStore h) TreeRuns)
+    page ← maybe (fail "no root page") pure (diskRead (hDisk h) (PageNo root)) >>= \bs → must (parsePage 1 (siSource (hIdent h)) bs)
+    sepLo ← case rpBody page of
+      RefInner ((_, _, _) : (k, _, _) : _) → case decodeKey TreeRuns k of
+        Just (KeyRun _ lo) → pure lo
+        _ → fail "the separator is not a run key"
+      _ → fail "the runs tree has no second leaf"
+    sepLo `mod` 32 `shouldBe` 0
+    forM_ [sepLo - 1, sepLo, sepLo + 31] $ \z → readTree h (\s tok w → readerFloorRun s tok w col z) >>= (`shouldSatisfy` either (const False) (const True))
+    readTree h (\s tok w → readerRange s tok w TreeRuns (Plan.RangeFloor (KeyRun col (sepLo - 1))) 4) >>= (`shouldSatisfy` either (const False) (const True))
+    readTree h (\s tok w → readerLookup s tok w (KeyRun col sepLo)) >>= (`shouldSatisfy` either (const False) (const True))
   where
     treeOfKeyFor = \case KeyRun _ _ → TreeRuns; KeyLink _ → TreeLinks; KeyTodo _ → TreeTodo; KeyArea _ → error "no tree holds an area"

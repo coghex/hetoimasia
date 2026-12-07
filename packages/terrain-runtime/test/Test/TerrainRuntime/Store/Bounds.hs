@@ -47,8 +47,9 @@ must = either (\e → expectationFailure e >> fail e) pure
 wide ∷ Int → Either String (H, [RecordKey])
 wide n = do
   let keys = [runKey (toInteger (i `div` 50)) (toInteger (i `mod` 50)) 10 | i ← [0 .. n - 1]]
-      -- at most the records a plan is sized for (3 per update of a 64-update batch, 'worstPlanCharge')
-      chunk = 3 * maxBatchUpdates - 2
+      -- at most the records a plan is sized for (3 per update of a 64-update batch, 'worstPlanCharge'), the count records of the regions
+      -- a chunk names (at most 16) among them
+      chunk = 3 * maxBatchUpdates - 18
       go h [] = Right h
       go h ks = do
         let (a, b) = splitAt chunk ks
@@ -289,6 +290,22 @@ spec = describe groupLabel $ do
     (if held <= reported then pure () else expectationFailure ("held " <> show held <> " reported " <> show reported))
     -- ... and the plan alone retains its output pages and little else: no parsed page survives it
     (if held <= output + output `div` 4 + fromIntegral (windowBytes win) then pure () else expectationFailure ("held " <> show held <> " but the output is " <> show output))
+  it "counts the count records of the regions a batch names in the same 192 writes as its runs: 190 new runs in two regions plan at 192, 191 are refused, typed and shrinkable" $ do
+    (h, _) ← must (wide 400)
+    -- new runs at the level 40, half in one region and half in the next one along x: each adds a region's cells, so two count records are written
+    let fresh i = runKey (toInteger (i `div` 2 `mod` 16) + 16 * toInteger (i `mod` 2)) (toInteger (i `div` 32)) 40
+        plan n = fillPlan h (deltaFor (hStore h) True False 1 [(fresh i, Just (runRec 50)) | i ← [0 .. n - 1]]) Ordinary
+    case plan (3 * maxBatchUpdates - 2) of
+      Right (Planned p) → do
+        mRecordWrites (plMeasure p) `shouldBe` 3 * maxBatchUpdates
+        must (chargeDominated p)
+      other → expectationFailure ("190 runs in two regions were not planned: " <> take 200 (show other))
+    case plan (3 * maxBatchUpdates - 1) of
+      Right (Refused why@(Capacity (TxnRamExceeded _ _))) → shrinkable why `shouldBe` True
+      other → expectationFailure ("191 runs in two regions were not refused as TxnRamExceeded: " <> take 200 (show other))
+    forM_ [95, 96 ∷ Int] $ \n → case plan n of
+      Right (Planned p) → mRecordWrites (plMeasure p) `shouldBe` n + 2
+      other → expectationFailure (show n <> " runs in two regions were not planned: " <> take 200 (show other))
   it "holds EVERY kind of plan to the worst-case charge: a header-only candidate of no-op writes plans at 192 writes and is refused, typed and shrinkable, at 193" $ do
     (h, keys) ← must (wide 400)
     -- every write sets the value a record already has, so the plan changes the header and nothing else (no page is written)

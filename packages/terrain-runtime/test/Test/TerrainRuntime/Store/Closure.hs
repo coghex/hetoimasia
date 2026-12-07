@@ -175,7 +175,7 @@ areasFrom h start = lookedUp h $ \w → case rangeRecords w (storeHeader (hStore
 privately ∷ H → [(BS.ByteString, Maybe BS.ByteString)] → Either String H
 privately h es =
   fillWith h (planPreparation standardBounds (hCfg h) (hIdent h) (storeRoots (hStore h)) [] Ordinary (Preparation CandidateKept es Nothing [])) >>= \case
-    (Planned plan, _, _) → commitPlan h plan
+    (Planned plan, _, _) → commitChecked h plan
     (other, _, _) → Left (take 300 (show other))
 
 -- | A build with its control record changed.
@@ -185,6 +185,11 @@ withControl f h =
     Just (WorkState p) → must (privately h (encodeWork (siPalette (hIdent h)) WorkProgress (Just (WorkState (f p)))))
     other → fail ("no control record: " <> show other)
 
+-- | A plan's commit, and the counts of the regions of the version it publishes against the oracle (a store whose runs a test laid out by hand
+-- carries none), so that a later fold cannot hide a wrong intermediate count.
+commitChecked ∷ H → Plan → Either String H
+commitChecked h plan = commitPlan h plan >>= \h' → checkRegionsH h' >> Right h'
+
 -- | Edits that no maintenance follows, until it owes boundary changes.
 crowd ∷ Env → H → [TileCoord] → Either String H
 crowd env h (t : rest) | not (upkeepOwed (hStore h)) = edit env h t >>= \h' → crowd env h' rest
@@ -193,7 +198,7 @@ crowd _ h _ = Right h
 edit ∷ Env → H → TileCoord → Either String H
 edit env h t =
   fillWith h (\w → planRemoval env (hStore h) w t) >>= \case
-    (Planned plan, _, _) → commitPlan h plan
+    (Planned plan, _, _) → commitChecked h plan
     (other, _, _) → Left (take 300 (show other))
 
 -- | A change held that is within its bound, but past what the leaf has room for.
@@ -450,7 +455,7 @@ spec = describe "closures through the page-resident store" $ do
         emptied bounds n h
           | n > (4000 ∷ Int) = Left "maintenance did not end"
           | not (maintenanceOwed (hStore h)) = Right h
-          | otherwise = planned h bounds >>= commitPlan h >>= emptied bounds (n + 1)
+          | otherwise = planned h bounds >>= commitChecked h >>= emptied bounds (n + 1)
     many ← must (foldM (\h t → edit (runEnv run) h t >>= foldHeld) (runH run) (take 120 spread))
     full ← must (crowd (runEnv run) many (drop 120 spread))
     upkeepOwed (hStore full) `shouldBe` True
@@ -545,7 +550,7 @@ spec = describe "closures through the page-resident store" $ do
     (plan, carried) ← must (drive pages)
     -- a page was proven out of the build's marks one at a time, with a checkpoint between
     [() | FactOutOf _ owner _ ← carried, owner `elem` [ByRetired, ByMade, ByReplaced]] `shouldSatisfy` (not . null)
-    _ ← must (commitPlan halfway plan)
+    _ ← must (commitChecked halfway plan)
     pure ()
 
   it "refuses to switch to a candidate whose control record miscounts its bytes or its gaining classes, though its outputs are whole" $ do
@@ -807,7 +812,7 @@ spec = describe "closures through the page-resident store" $ do
           BuildEnded → Right Nothing
           _ →
             fillFrom h (storeWindow (hStore h)) (\w → case planBuildStepWith standardBounds env (hStore h) w of BuildBy planned → planned; BuildExhausted _ planned → planned; BuildEnded → NoWork) >>= \case
-              (Planned plan, _, _) → Just <$> commitPlan h plan
+              (Planned plan, _, _) → Just <$> commitChecked h plan
               (other, _, _) → Left ("a step was not planned: " <> take 300 (show other))
         toEnd n h
           | n > (4000 ∷ Int) = Left "the build did not end"
@@ -946,7 +951,7 @@ spec = describe "closures through the page-resident store" $ do
     old ← storingAll (runH cut) (hundredShapes (closureNode cut))
     (_, _, got) ← must (areaWalked old at (storeWindow (hStore old)))
     -- maintenance publishes another version and leaves the order as it was
-    new ← must (fillWith old (planMaintenance (hStore old)) >>= \case (Planned plan, _, _) → commitPlan old plan; (other, _, _) → Left (take 300 (show other)))
+    new ← must (fillWith old (planMaintenance (hStore old)) >>= \case (Planned plan, _, _) → commitChecked old plan; (other, _, _) → Left (take 300 (show other)))
     (rOrder (storeRoots (hStore new)) == rOrder (storeRoots (hStore old)), storeVersion (hStore new) > storeVersion (hStore old), isJust got) `shouldBe` (True, True, True)
     (token, held) ← must (either (Left . show) Right (acquireReader (hStore new)))
     let pinned = new {hStore = held}
@@ -1017,11 +1022,11 @@ spec = describe "closures through the page-resident store" $ do
     claimed ← private halfway [(privatePageKey PageMade root, Just privatePageMark)]
     -- and another one past the pages the store uses
     beyond ← private halfway [(privatePageKey PageMade (PageNo (rHw (storeRoots s) + 40)), Just privatePageMark)]
-    let abandoned h' = must (fillWith h' (planAbandon (hStore h')) >>= \case (Planned plan, _, _) → commitPlan h' plan; (other, _, _) → Left (take 300 (show other)))
+    let abandoned h' = must (fillWith h' (planAbandon (hStore h')) >>= \case (Planned plan, _, _) → commitChecked h' plan; (other, _, _) → Left (take 300 (show other)))
     ended ← abandoned claimed
     endedBeyond ← abandoned beyond
     let clearing h' n = case fillWith h' (planMaintenance (hStore h')) of
-          Right (Planned plan, _, _) | n < (200 ∷ Int) → either Left (\h'' → clearing h'' (n + 1)) (commitPlan h' plan)
+          Right (Planned plan, _, _) | n < (200 ∷ Int) → either Left (\h'' → clearing h'' (n + 1)) (commitChecked h' plan)
           Right (planned, _, _) → Right planned
           Left why → Left why
     [clearing h' 0 | h' ← [ended, endedBeyond]] `shouldSatisfy` all (\case Right (Refused (Integrity _)) → True; _ → False)

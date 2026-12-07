@@ -576,7 +576,7 @@ readPhaseSpec = describe "the read phase: records are facts, a window never hold
     -- of an absent key: the driver asks for the root (the window is empty), and for nothing after it
     let keys = [runKey (toInteger (i `div` 50)) (toInteger (i `mod` 50)) 10 | i ← [0 .. 2999 ∷ Int]]
         chunks [] = []
-        chunks ks = let (now, later) = splitAt (3 * maxBatchUpdates - 2) ks in now : chunks later
+        chunks ks = let (now, later) = splitAt (3 * maxBatchUpdates - 18) ks in now : chunks later
         commit hh ups = do
           (hh', out) ← commitDelta hh Ordinary (deltaFor (hStore hh) True False 1 ups)
           case out of
