@@ -11,11 +11,12 @@
 -- == Work and answer
 --
 -- There are at most as many pieces as covered cells of the chunk (one per cell is the worst case, reached only by stacked
--- slopes that do not join upward), so at most 256 columns of 32 levels. Each piece takes part in one join with the piece
--- above it, at most two with its neighbours along each of two axes, and at most four sky and opening checks on its side
--- faces and two on its top and bottom, each a comparison of levels. The answer holds one run per piece at most, and at most
--- one opening run per piece and face. Both are bounded by the chunk's size alone. The sky-level function is called for the 256
--- columns of the chunk and for the 64 columns that border it, at most once each; the chunk function is never called.
+-- slopes that do not join upward), so at most 256 columns of 32 levels. A piece joins the piece above it, and each pair of
+-- neighbouring columns is swept once along its levels, every comparison passing one piece of one of the two columns, so the
+-- joins of a pair are at most the sum of its two columns' piece counts. Each piece takes at most four sky and opening checks on
+-- its side faces and two on its top and bottom, each a comparison of levels. The answer holds one run per piece at most, and at
+-- most one opening run per piece and face. Both are bounded by the chunk's size alone. The sky-level function is called for the
+-- 256 columns of the chunk and for the 64 columns that border it, at most once each; the chunk function is never called.
 --
 -- State, ownership and lifetime: none. Every value is immutable and every function pure.
 module Hetoimasia.Terrain.Internal.Pockets
@@ -310,7 +311,7 @@ chunkPockets source chunk =
       Pocket
         { pocketId = identityOf ps
         , pocketTouchesSky = any touchesSky ps
-        , pocketRuns = sort (mergeRuns (sortOn (\p → (pieceX p, pieceY p, pieceLo p)) ps))
+        , pocketRuns = sortOn (\r → (runLo r, runY r, runX r)) (mergeRuns (sortOn (\p → (pieceX p, pieceY p, pieceLo p)) ps))
         , pocketOpenings = mergeOpenings (sort (concatMap openingsOf ps))
         }
     -- the first cell in ascending order of level, then y, then x

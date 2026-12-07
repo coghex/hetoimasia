@@ -262,6 +262,7 @@ facesSpec = describe "openings on the faces of a chunk" $ do
     pocketsOf (floorGen 0) (0, 0, 0) `shouldBe` [pk (5, 5, 0) False [(5, 5, 0, 5)] []]
     pocketsOf (floorGen (-32)) (0, 0, 0) `shouldBe` [pk (5, 5, 0) False [(5, 5, 0, 5)] [(BottomFace, 5, 5, 0, 1, FaceAir)]]
     agrees (floorGen 0) (flatSky 20) (0, 0, 0)
+    agrees (floorGen (-32)) (flatSky 20) (0, 0, 0)
 
 limitsSpec ∷ Spec
 limitsSpec = describe "the limits of the supported columns" $ do
@@ -288,6 +289,12 @@ identitySpec = describe "identity of a pocket" $ do
   it "is the stated region and first cell: the lowest level, then y, then x" $ do
     let ids = map pocketId (pocketList (chunkAt repeating (0, 0, 0)))
     sort ids `shouldBe` [PocketId (RegionCoord 0 0 0) 4 3 4, PocketId (RegionCoord 0 0 0) 5 12 7]
+  it "lists a pocket's runs by level, then y, then x, so the first run holds its first cell" $
+    forM_ (pocketList (chunkAt repeating (0, 0, 0))) $ \p → do
+      let order r = (runLo r, runY r, runX r)
+      map order (pocketRuns p) `shouldBe` sort (map order (pocketRuns p))
+      map order (take 1 (pocketRuns p))
+        `shouldBe` [(fromIntegral (pocketFirstLevel (pocketId p)), fromIntegral (pocketFirstY (pocketId p)), fromIntegral (pocketFirstX (pocketId p)))]
   it "is the same each time the chunk is packed, and whatever other chunks are packed first" $ do
     let first = chunkAt repeating (0, 0, 0)
         again = withSource (gSpec repeating) $ \g →
@@ -300,6 +307,8 @@ identitySpec = describe "identity of a pocket" $ do
     length both `shouldBe` 4
     Set.size (Set.fromList both) `shouldBe` 4
     pocketsOf repeating (0, 0, 0) `shouldBe` pocketsOf repeating (1, 0, 0)
+    agrees repeating (flatSky 20) (0, 0, 0)
+    agrees repeating (flatSky 20) (1, 0, 0)
 
 -- ---------------------------------------------------------------------------
 -- The irregular chunk
