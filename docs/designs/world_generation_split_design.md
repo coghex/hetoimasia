@@ -22,7 +22,7 @@ concrete precondition
 - [x] WGS-8. Freeze the recipe and disable its own tests — [#845]
 - [x] WGS-1. Answer "has anything here been edited?" from the edit file — [#842]
 - [x] WGS-2. Add the generated source kind to the pure terrain kernel — [#846]
-- [ ] WGS-12. Find a chunk's pockets of covered air
+- [x] WGS-12. Find a chunk's pockets of covered air — [#850]
 - [ ] WGS-3. Give a generated source its connectivity and discovery
 - [ ] WGS-9. Move the terrain kernel's suites onto function ground
 - [ ] WGS-4. Open, read and load an arena over a generator
@@ -857,6 +857,14 @@ for the manager's ordering:
 
 ### WGS-8. Freeze the recipe and disable its own tests
 
+> Filed as #845 and closed as documentation only (owner decision, 2026-12-06,
+> after three review rounds of PR #847, closed unmerged): no example is
+> disabled. The recipe is frozen in its contracts alone (`9b332ae6`), and its
+> own examples keep running until the suite migrations (WGS-9, WGS-10, WGS-11)
+> move or replace them. D-8's "disabled now" did not happen; what those three
+> slices do with an example whose subject is the recipe is to be settled
+> before WGS-9 is processed.
+
 - **Outcome:** the recipe is marked frozen and unsupported, and no enabled test
   has it as its subject.
 - **Scope:** disable the examples whose subject is recipe validation and
@@ -898,6 +906,12 @@ for the manager's ordering:
 > forces the function's whole answer, so a throw surfaces at the packing, and
 > the typed error for a throwing function is WGS-4's (manager sign-off,
 > 2026-12-06).
+>
+> Merged as PR #848 (`e0cc3ab3`): `Hetoimasia.Terrain.Generated`
+> (`withGenerated`, `packChunk`, `holding`). A source carries a brand of its
+> own, so one source's chunk cannot be read by another. Owner decision on #846
+> (2026-12-06): the list form of the highest-occupied read takes a column's
+> runs highest first.
 
 - **Outcome:** the pure kernel has the function source: the game's material
   type, stated bounds, a sky-level function and a function from a chunk to its
@@ -927,6 +941,13 @@ for the manager's ordering:
 - **Open questions:** `None`
 
 ### WGS-12. Find a chunk's pockets of covered air
+
+> Filed as #850. Open sky is by level (D-15): every cell below its column's
+> sky level is covered, so a surface slope cell's empty space, and air under a
+> loosely stated sky level, are pockets that touch the sky; what their records
+> cost is D-19's to stop on. The design's "structural counts" are written as
+> outcomes on the answer's form, not as an asserted step count (manager
+> sign-off, 2026-12-06).
 
 - **Outcome:** for one chunk of generated ground the pure kernel says which
   air is open sky, which covered air cells touch each other as pockets with
