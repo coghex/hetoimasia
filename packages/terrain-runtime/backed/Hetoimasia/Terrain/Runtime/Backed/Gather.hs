@@ -29,6 +29,7 @@ module Hetoimasia.Terrain.Runtime.Backed.Gather
   , GatherRun
   , PackedRuns (..)
   , packedRunList
+  , packedRunListDescending
   , packedRunCount
   , packedRunColumns
   , packedRunPalette
@@ -646,9 +647,27 @@ packedRunList (PackedRuns palette kept) = concatMap column (reverse kept)
       [ (col, lo, hi, body)
       | chunk ← oldestFirst chunks
       , n ← [0 .. SBS.length chunk `div` 24 - 1]
-      , let (lo, hi, body) = fromMaybe (error "a gathered run does not unpack: it was packed by this module") (unpackRun chunk (24 * n))
+      , let (lo, hi, body) = unpackRun palette chunk (24 * n)
       ]
-    unpackRun chunk off =
+
+-- | The runs of every column, the last column read first and, within a column, the highest run first: 'packedRunList' read
+-- backward, decoded as the list is consumed. The chunks of a column are kept newest first, so it walks them as they lie, and a
+-- chunk from its last record to its first; no list of the runs, and no reversed copy of one, is built.
+packedRunListDescending ∷ PackedRuns → [GatherRun]
+packedRunListDescending (PackedRuns palette kept) = concatMap column kept
+  where
+    column (col, chunks) =
+      [ (col, lo, hi, body)
+      | chunk ← chunkList chunks
+      , n ← [SBS.length chunk `div` 24 - 1, SBS.length chunk `div` 24 - 2 .. 0]
+      , let (lo, hi, body) = unpackRun palette chunk (24 * n)
+      ]
+
+-- | The record of a chunk at a byte offset: it was packed by 'keepRuns', so one that does not unpack is a defect of this module.
+unpackRun ∷ Palette → ShortByteString → Int → (Int64, Int64, RunBody)
+unpackRun palette chunk off0 = fromMaybe (error "a gathered run does not unpack: it was packed by this module") (unpackAt off0)
+  where
+    unpackAt off =
       let payload = wordAt chunk (off + 16)
           kind = payload `shiftR` 56
           low = payload .&. 0x00FFFFFFFFFFFFFF
@@ -663,7 +682,7 @@ packedRunList (PackedRuns palette kept) = concatMap column (reverse kept)
               if cell == Air then Nothing else Just (BodyExact cell)
             3 → Just BodySource
             _ → Nothing
-    wordAt chunk off = foldl' (\acc i → (acc `shiftL` 8) .|. fromIntegral (SBS.index chunk (off + i))) (0 ∷ Word64) [0 .. 7]
+    wordAt bytes at = foldl' (\acc i → (acc `shiftL` 8) .|. fromIntegral (SBS.index bytes (at + i))) (0 ∷ Word64) [0 .. 7]
 
 -- | How many runs there are, from the sizes of the chunks.
 packedRunCount ∷ PackedRuns → Int

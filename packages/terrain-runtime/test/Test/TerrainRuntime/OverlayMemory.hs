@@ -47,7 +47,7 @@ import Hetoimasia.Terrain.Runtime.Backed.Backend (Closing (..))
 import Hetoimasia.Terrain.Runtime.Backed.Gather
 import Hetoimasia.Terrain.Runtime.Backed.LoadJob (checkPieces, columnsSegmentStats, realPieces, runJob)
 import Hetoimasia.Terrain.Runtime.Backed.RegionCopy
-import Hetoimasia.Terrain.Runtime.Backed.Surface (changesOfGathered, columnRunsGathered, surfaceHighest)
+import Hetoimasia.Terrain.Runtime.Backed.Surface (changesOfGathered, columnRunsGathered, columnRunsGatheredDescending, surfaceHighest)
 import Hetoimasia.Terrain.Runtime.Backed.Txn (Io (..))
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Types (WorkClass (..))
 import Hetoimasia.Terrain.Runtime.Store.Admission (readerPinnedCacheBytes)
@@ -257,16 +257,19 @@ spec = describe "what a reader's overlay holds" $ do
           _ ← evaluate (fields found)
           pure (kept, found)
         fields = maybe 0 (\o → length (show (Q.occupiedLevel o, Q.occupiedMaterial o, Q.occupiedShape o)))
-        -- the fold the surface delivery makes of its runs, read as it takes the last of them
+        -- 8,193 runs that settle nothing, so the read takes every one: the nearest run below the window, and above the source's
+        -- ground a run for each level, air and mask alternating over air
+        foldedRuns i = gathered ((column i 4, -2, air 0) : [(column i 4, 8192 + z, if even z then air 0 else masked 1) | z ← [0 .. 8191]])
+        -- the fold the surface delivery makes of its runs, highest first, read as it takes the last of them
         folding i = do
           unbuilt ← live
-          kept ← surfaceRuns i
+          kept ← foldedRuns i
           peak ← newIORef (0 ∷ Double)
           let watched !n (run : rest)
                 | n == (8193 ∷ Int) = unsafePerformIO (live >>= \now → writeIORef peak (fromIntegral now - fromIntegral unbuilt) >> pure (run : rest))
                 | otherwise = run : watched (n + 1) rest
               watched _ [] = []
-          _ ← evaluate (fields (Q.highestOccupiedOf source (column i 4) (Just 8192) (watched 1 (columnRunsGathered kept))))
+          _ ← evaluate (fields (Q.highestOccupiedOf source (column i 4) (Just 16384) (watched 1 (columnRunsGatheredDescending kept))))
           found ← readIORef peak
           _ ← evaluate (packedRunCount kept)
           pure found

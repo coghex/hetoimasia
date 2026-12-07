@@ -46,6 +46,7 @@ library
         Hetoimasia.Terrain.Coordinate
         Hetoimasia.Terrain.Discovery
         Hetoimasia.Terrain.Discovery.Stored
+        Hetoimasia.Terrain.Generated
         Hetoimasia.Terrain.Geometry
         Hetoimasia.Terrain.Opening
         Hetoimasia.Terrain.Palette
@@ -76,6 +77,7 @@ library
         Hetoimasia.Terrain.Internal.Discovery.Region
         Hetoimasia.Terrain.Internal.Discovery.Volume
         Hetoimasia.Terrain.Internal.Discovery.Work
+        Hetoimasia.Terrain.Internal.Generated
         Hetoimasia.Terrain.Internal.Interval
         Hetoimasia.Terrain.Internal.Overlay
         Hetoimasia.Terrain.Internal.Packed
@@ -89,7 +91,8 @@ library
     build-depends:
         array >=0.5 && <0.6,
         base >=4.22 && <4.23,
-        containers >=0.8 && <0.9
+        containers >=0.8 && <0.9,
+        deepseq >=1.5.1 && <1.6
 
 -- This package's own contracts, registered as the CPU validation group
 -- `test.terrain`. Hspec and QuickCheck are the suite's alone.
@@ -116,6 +119,8 @@ test-suite terrain-tests
         Test.Terrain.DiscoveryClosure
         Test.Terrain.DiscoveryReplacement
         Test.Terrain.DiscoveryRegion
+        Test.Terrain.Generated
+        Test.Terrain.GeneratedFixtures
         Test.Terrain.Geometry
         Test.Terrain.Growth
         Test.Terrain.Model
@@ -140,6 +145,7 @@ test-suite terrain-tests
     build-depends:
         base >=4.22 && <4.23,
         containers >=0.8 && <0.9,
+        deepseq >=1.5.1 && <1.6,
         filepath >=1.5 && <1.6,
         hspec >=2.11 && <3,
         process >=1.6 && <1.7,

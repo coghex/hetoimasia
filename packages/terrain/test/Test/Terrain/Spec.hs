@@ -12,6 +12,7 @@ import qualified Test.Terrain.DiscoveryNarrowing as DiscoveryNarrowing
 import qualified Test.Terrain.DiscoveryClosure as DiscoveryClosure
 import qualified Test.Terrain.DiscoveryReplacement as DiscoveryReplacement
 import qualified Test.Terrain.DiscoveryRegion as DiscoveryRegion
+import qualified Test.Terrain.Generated as Generated
 import qualified Test.Terrain.Geometry as Geometry
 import qualified Test.Terrain.Growth as Growth
 import qualified Test.Terrain.Narrowing as Narrowing
@@ -42,6 +43,7 @@ spec = describe "Terrain" $ do
   Source.spec
   Segment.spec
   Query.spec
+  Generated.spec
   Narrowing.spec
   Replacement.spec
   Packed.spec
