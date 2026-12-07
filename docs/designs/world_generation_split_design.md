@@ -23,7 +23,8 @@ concrete precondition
 - [x] WGS-1. Answer "has anything here been edited?" from the edit file — [#842]
 - [x] WGS-2. Add the generated source kind to the pure terrain kernel — [#846]
 - [x] WGS-12. Find a chunk's pockets of covered air — [#850]
-- [ ] WGS-3. Give a generated source its connectivity and discovery
+- [x] WGS-3. Give a generated source its connectivity and discovery — [#852]
+- [ ] WGS-14. Process a chunk: join its pockets across faces and follow revealed air up and down
 - [ ] WGS-9. Move the terrain kernel's suites onto function ground
 - [ ] WGS-4. Open, read and load an arena over a generator
 - [ ] WGS-13. Run the reveal chain when a chunk loads
@@ -826,14 +827,15 @@ Arc-level signals; issue acceptance is written during processing.
 ## Delivery plan
 
 Order: WGS-1 can land at any time, and WGS-8 as soon as #836 has merged (see
-below). WGS-2, WGS-12, WGS-3, WGS-4, WGS-13 and WGS-5 are the critical path,
-in order. Each suite migration (WGS-9, WGS-10, WGS-11) follows the slices that
+below). WGS-2, WGS-12, WGS-3, WGS-14, WGS-4, WGS-13 and WGS-5 are the critical
+path, in order; WGS-4 depends on WGS-3 alone and can run beside WGS-14. Each
+suite migration (WGS-9, WGS-10, WGS-11) follows the slices that
 give its package function support. WGS-6 and WGS-7 follow WGS-5 and are
 independent of each other. Every intermediate state is coherent: until WGS-13
 no load reveals covered air, which stays unknown, and until WGS-5 an edit of a
 function arena is refused with a typed error. Slice identifiers are stable;
-WGS-8 to WGS-11 were added by D-8 and WGS-12 and WGS-13 by D-13, and all sit in
-work order, not numeric order.
+WGS-8 to WGS-11 were added by D-8, WGS-12 and WGS-13 by D-13 and WGS-14 by the
+split of WGS-3, and all sit in work order, not numeric order.
 
 Interaction with the shape retirement in flight (#837, then #838, then #836),
 for the manager's ordering:
@@ -973,42 +975,79 @@ for the manager's ordering:
 
 ### WGS-3. Give a generated source its connectivity and discovery
 
-- **Outcome:** the pure discovery model holds knowledge for a function source:
-  open sky known from the start, pockets joined across chunk faces as chunks
-  are processed, and edits joining and extending them.
-- **Scope:** a pocket as a space of the model beside its existing ones (D-15);
-  the step that processes one chunk, joining its pockets to the open sky and
-  sideways to the pockets of chunks already processed (D-14), and naming the
-  chunk above or below that revealed air continues into, for its caller to
-  supply (D-15); removal, narrowing and replacement over generated ground;
-  `queryCell`, `presentation` and regional knowledge; the records a store
-  keeps.
+> Filed as #852, narrowed. As first written this slice did not fit one pull
+> request: it asked the discovery model to run every existing operation over
+> function ground and also to gain a new one, the chunk step. The split
+> (manager sign-off, 2026-12-06): this slice is the existing model over
+> function ground, the chunk step is WGS-14, and regional knowledge planned by
+> runs moves to WGS-6, its only consumer. Two choices were signed off with it.
+> A pocket with no record is known exactly when it touches open sky, as a
+> recipe's space with no record is known exactly when it is exterior, so
+> surface slopes and air under a loosely stated sky level cost no record. Open
+> sky is never joined: a space that connects to it is marked known.
+
+- **Outcome:** the pure discovery model runs over a function source: open sky
+  known from the start, a pocket as a space, and edits joining and extending
+  spaces as over a recipe.
+- **Scope:** an environment over a function source, made without calling it;
+  ground supplied by the caller, an operation naming the chunk it lacks; a
+  pocket as a space of the model beside its existing ones (D-15); removal,
+  narrowing, replacement and discovery batches over generated ground, a
+  replacement never rebuilding (D-16); `queryCell` and `presentation`; the
+  records a store keeps and the store's codec for a pocket's name.
 - **Phase:** 2
 - **Depends on:** WGS-2, WGS-12
 - **Ordering:** `critical path`
-- **Relevant decisions:** D-12, D-13, D-14, D-15, D-16
-- **Acceptance signals:** a block that cuts a known space leaves both parts
-  known and one that cuts a hidden space leaves it one space, with no rebuild;
-  open sky is known with no step taken; a cave with a
-  mouth is unknown until the chunks holding the mouth and the cave are
-  processed, then known sideways as far as processed chunks reach and no
-  further; a revealed shaft asks for each chunk below it down to its floor and
-  for none beside it; a deeper cave joined to a known one only through a chunk
-  never processed stays unknown until that chunk is processed; a hidden pocket
-  asks for no chunk;
-  processing the same chunks in any order gives equal knowledge; a sealed cave
-  stays unknown through any processing and becomes known when a dig joins it;
-  a buried cell removed by hand stays unknown until a dig reaches it;
-  knowledge rebuilt from the records alone equals the knowledge that wrote
-  them; processing a chunk with no covered air writes no record; the report
-  states the measured records and work for a chunk of irregular ground.
-- **Out of scope:** the service; any change to recipe connectivity; moving
+- **Relevant decisions:** D-12, D-13, D-15, D-16
+- **Acceptance signals:** open sky is known with no step taken; a pocket that
+  touches open sky is known and costs no record; a block that cuts a known
+  space leaves both parts known and one that cuts a hidden space leaves it one
+  space, with no rebuild; a sealed cave stays unknown and becomes known when a
+  dig joins it; a buried cell removed by hand stays unknown until a dig
+  reaches it; an operation that lacks ground names the chunk and stages
+  nothing; knowledge rebuilt from the records alone equals the knowledge that
+  wrote them; no figure of the model moves.
+- **Out of scope:** the chunk step (WGS-14); regional knowledge planned by
+  runs (WGS-6); the service; any change to recipe connectivity; moving
   existing suites (WGS-9).
 - **Open questions:** `None`; D-16 settles what a sealing replacement does.
-  The measured cost is the arc's known risk: today's model compresses its answers
-  by leaning on the recipe's regularity (`T:1231-1240`). If a chunk of
-  irregular ground does not fit the model's existing figures, the slice stops
-  and brings the figure to the owner.
+
+### WGS-14. Process a chunk: join its pockets across faces and follow revealed air up and down
+
+> Added by the split of WGS-3 (manager sign-off, 2026-12-06). For its draft:
+> when a large hidden space becomes known, every member pocket that opens up
+> or down into an unprocessed chunk has to be found, which needs a stored fact
+> for each such pocket that the space can reach, inside D-19's figures.
+
+- **Outcome:** the pure discovery model processes one chunk of a function
+  source: its pockets join the pockets of chunks processed before, and the
+  model names the chunks revealed air continues into.
+- **Scope:** the step that processes one chunk, joining its pockets sideways
+  and vertically to the pockets of chunks already processed (D-14), and naming
+  the chunk above or below that revealed air continues into, for its caller to
+  supply (D-15); what the step stores, so that the result depends on which
+  chunks were processed and never on their order.
+- **Phase:** 2
+- **Depends on:** WGS-3
+- **Ordering:** `critical path`
+- **Relevant decisions:** D-13, D-14, D-15, D-19
+- **Acceptance signals:** a cave with a mouth is unknown until the chunks
+  holding the mouth and the cave are processed, then known sideways as far as
+  processed chunks reach and no further; a revealed shaft asks for each chunk
+  below it down to its floor and for none beside it; a deeper cave joined to a
+  known one only through a chunk never processed stays unknown until that
+  chunk is processed; a hidden pocket asks for no chunk; processing the same
+  chunks in any order gives equal knowledge; a sealed cave stays unknown
+  through any processing; knowledge rebuilt from the records alone equals the
+  knowledge that wrote them; processing a chunk with no covered air writes no
+  record; the report states the measured records and work for a chunk of
+  irregular ground.
+- **Out of scope:** the service and its loads (WGS-13); regional knowledge
+  (WGS-6); edits (WGS-3).
+- **Open questions:** `None`. The measured cost is the arc's known risk:
+  today's model compresses its answers by leaning on the recipe's regularity
+  (`T:1231-1240`). If a chunk of irregular ground does not fit the model's
+  existing figures, the slice stops and brings the figure to the owner.
 
 ### WGS-9. Move the terrain kernel's suites onto function ground
 
@@ -1063,7 +1102,7 @@ for the manager's ordering:
   the sideways comparison fetch that is not a load (D-14); the store's records
   for pockets and their joins; knowledge reads and status over them.
 - **Phase:** 3
-- **Depends on:** WGS-3, WGS-4
+- **Depends on:** WGS-14, WGS-4
 - **Ordering:** `critical path`
 - **Relevant decisions:** D-10, D-12, D-13, D-14, D-15
 - **Acceptance signals:** a view over a cave mouth reveals the cave to its
@@ -1123,7 +1162,9 @@ for the manager's ordering:
 - **Outcome:** a regional snapshot and the 2D terrain render input read
   generated ground without calling the game's function.
 - **Scope:** `RegionSnapshot` over a generated arena; `regionCell` and the
-  `terrain-render-2d` cell and fact readers over it.
+  `terrain-render-2d` cell and fact readers over it; regional knowledge
+  planned by runs over generated ground (moved from WGS-3, whose cell-by-cell
+  plan answers until then).
 - **Phase:** 4
 - **Depends on:** WGS-5
 - **Ordering:** `independent`
