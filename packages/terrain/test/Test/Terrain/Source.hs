@@ -10,6 +10,8 @@ import Hetoimasia.Terrain.Coordinate (CoordinateError (..))
 import Hetoimasia.Terrain.Changes (emptyChanges)
 import Hetoimasia.Terrain.Query
 import Hetoimasia.Terrain.Source
+import Control.Exception (evaluate)
+import System.Mem.StableName (StableName, makeStableName)
 import Test.Hspec
 import Test.Terrain.Model
 
@@ -73,6 +75,19 @@ acceptanceSpec = describe "accepting a definition" $ do
     sourceLayerCount source `shouldBe` 2
     fromCell (cellAt source emptyChanges (mustTile highest lowest 0)) `shouldBe` Just ("soil", 15)
 
+-- | A copy of a string, allocated apart for each use: the tag, which it uses, keeps the compiler from making two uses one.
+apart ∷ Int → String → String
+apart tag text = copy (drop tag (replicate tag ' ' <> text))
+  where
+    copy = \case
+      [] → []
+      x : xs → x : copy xs
+{-# NOINLINE apart #-}
+
+-- | Which heap object a string is, once evaluated: two equal strings allocated apart are two.
+identity ∷ String → IO (StableName String)
+identity text = evaluate text >>= makeStableName
+
 materialSpec ∷ Spec
 materialSpec = describe "materials" $ do
   it "refuses a duplicate identifier, naming its index" $
@@ -83,6 +98,24 @@ materialSpec = describe "materials" $ do
     refusal (base {specMaterials = ["a\nb"]}) `shouldBe` Just (InvalidMaterialId 0 (InvalidMaterialChar '\n'))
     refusal (base {specMaterials = ["a\0"]}) `shouldBe` Just (InvalidMaterialId 0 (InvalidMaterialChar '\0'))
     refusal (base {specMaterials = ["a\xD800"]}) `shouldBe` Just (InvalidMaterialId 0 (InvalidMaterialChar '\xD800'))
+  it "resolves a layer's and a patch's material to the declared identifier itself, however its name was allocated" $ do
+    let stone = apart 1 "stone"
+        stoneLayer = apart 2 "stone"
+        named =
+          SourceSpec
+            [apart 0 "soil", stone]
+            [CornerLayerSpec Nothing (Just 0) stoneLayer 15, CornerLayerSpec (Just 0) (Just 4) (apart 3 "soil") 15]
+            [PatchSpec 0 0 2 3 (SpecCorner (apart 4 "stone") 15)]
+        source = mustSource named
+    -- the names really are allocated apart: equal, and two objects
+    (==) <$> identity stone <*> identity stoneLayer `shouldReturn` False
+    declared ← mapM (identity . materialIdString) (sourceMaterials source)
+    let found z = case cellAt source emptyChanges (mustTile 0 0 z) of
+          CornerSolid material _ → identity (materialIdString material)
+          Air → expectationFailure "an air cell" >> fail "unreachable"
+    -- the layer's, the layer's and the patch's: each the very name the source declared
+    resolved ← mapM found [-1, 1, 2]
+    zipWith (==) resolved [declared !! 1, declared !! 0, declared !! 1] `shouldBe` [True, True, True]
   it "accepts an identifier of exactly 64 UTF-8 bytes and refuses 65" $ do
     mkMaterialId (replicate 64 'x') `shouldSatisfy` isRight
     mkMaterialId (replicate 65 'x') `shouldBe` Left (MaterialIdTooLong 64)

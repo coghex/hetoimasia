@@ -35,7 +35,7 @@ import Hetoimasia.Terrain.Query (Run (..))
 import Hetoimasia.Terrain.Residency (RequestInfo (..), commandRecordBytes, limitHoldRegions, modelRequests)
 import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Runtime.Settlement
-import Hetoimasia.Terrain.Source (CellSpec (..), PatchSpec (..), SourceSpec)
+import Hetoimasia.Terrain.Source (CellSpec (..), LayerSpec (..), PatchSpec (..), SourceSpec (..))
 import Test.Hspec
 import Test.TerrainRuntime.Fixtures
 import Test.TerrainRuntime.Heap (Retained (..), retainedDataBeside)
@@ -80,6 +80,9 @@ cases =
   , Case "a column of 8,192 levels over 257 regions answering 1,024 runs" alternating (\svc ep lease → columnWith svc ep lease (column 0 0) (range 16 8208)) 257 0 [("AColumn", 1), ("Run", 1024)] (columnReached (16, 8208) 1024) (columnBound 1024)
   , snapshot [region 0 0 0]
   , snapshot (regions cap)
+  , Case "a cell named apart from its declaration" separatelyNamed (\svc ep lease → cellWith svc ep lease (tile 3 3 0)) 1 0 [("ACell", 1), ("CornerSolid", 1)] (\case ACell _ → pure (); other → unexpected other) 256
+  , Case "a surface named apart from its declaration" separatelyNamed (\svc ep lease → surfaceWith svc ep lease (column 3 3)) 1 0 [("ASurface", 1)] (\case ASurface _ → pure (); other → unexpected other) 272
+  , Case "a column of one level named apart from its declaration" separatelyNamed (\svc ep lease → columnWith svc ep lease (column 3 3) (range 0 1)) 1 0 [("AColumn", 1), ("Run", 1)] (columnReached (0, 1) 1) (columnBound 1)
   ]
   where
     cap = limitHoldRegions (configLimits defaultConfig)
@@ -113,6 +116,28 @@ cases =
     columnBound runs = 256 + 96 * runs
     unexpected other = expectationFailure ("an answer of another kind: " <> show other)
 
+-- | Soil over stone, every layer and patch naming its material by a string allocated apart from the one declared, and from each other:
+-- the source resolves each to the declared name, which the arena's palette holds, so no answer keeps a name of its own.
+separatelyNamed ∷ SourceSpec
+separatelyNamed =
+  SourceSpec
+    { specMaterials = [apart 0 "soil", apart 1 "stone"]
+    , specLayers =
+        [ CornerLayerSpec {layerMin = Nothing, layerMax = Just (-3), layerMaterial = apart 2 "stone", layerCorner = 15}
+        , CornerLayerSpec {layerMin = Just (-3), layerMax = Just 40, layerMaterial = apart 3 "soil", layerCorner = 15}
+        ]
+    , specPatches = [PatchSpec 3 3 0 1 (SpecCorner (apart 4 "stone") 15)]
+    }
+
+-- | A copy of a string, allocated apart for each use: the tag, which it uses, keeps the compiler from making two uses one.
+apart ∷ Int → String → String
+apart tag text = copy (drop tag (replicate tag ' ' <> text))
+  where
+    copy = \case
+      [] → []
+      x : xs → x : copy xs
+{-# NOINLINE apart #-}
+
 -- | The service's record of a request, reserved in the retained bank: a one-region command record.
 serviceRecordBytes ∷ Word64
 serviceRecordBytes = commandRecordBytes 1
@@ -124,6 +149,10 @@ skipped =
   ["Endpoint", "Done", "False", "True", "[]", "Nothing", "RegionSnapshot", "Air"]
     <> ["NoSolid", "SolidKnown", "SolidUnknown", "NoVoidHere", "VoidKnown", "VoidUnknown"]
 
+-- | A string's characters: a material's name is the palette's, and the walk of a record that reaches none counts no name bytes.
+nameBytes ∷ [String]
+nameBytes = ["C#"]
+
 -- | What the record no longer keeps while it waits, which its walk must not reach: a region's demand and a coverage map (a map's node).
 dropped ∷ [String]
 dropped = ["RegionDemand", "Bin"]
@@ -133,7 +162,7 @@ dropped = ["RegionDemand", "Bin"]
 boundFor ∷ Bool → Case → Word64
 boundFor preparing c
   | not preparing = caseBound c
-  | caseName c == "a surface" = caseBound c + 32
+  | any ((== "ASurface") . fst) (caseAnswer c) = caseBound c + 32
   | otherwise = caseBound c + 24
 
 -- | Sample the waiting record with the answer it keeps alive, print its bytes against the bytes that state is charged, then grant
@@ -161,7 +190,7 @@ measured preparing c = withServiceUsing funded alwaysAdmitting noProbe $ \svc �
   record ← maybe (fail (caseName c <> ": no record while it waits")) (evaluate . snd) found
   -- the palette itself, evaluated, so that what the walk leaves out is what the palette holds and nothing the arena holds beside it
   palette ← maybe (fail (caseName c <> ": no arena while it waits")) (evaluate . viewPalette) arena
-  (walked, references) ← retainedDataBeside skipped (["PreparedSettlement"] <> dropped <> map fst (caseAnswer c)) palette record
+  (walked, references) ← retainedDataBeside skipped (["PreparedSettlement"] <> dropped <> nameBytes <> map fst (caseAnswer c)) palette record
   retThunks walked `shouldBe` 0
   -- one delivery, by the record's own references: the answer is referred to once (by the phase, or by the prepared settlement that
   -- holds it), and a prepared settlement once for a preparing host and never otherwise
