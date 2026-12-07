@@ -2235,7 +2235,8 @@ stageChunkTraced env hdr prov0 allow region
               , reportNewlyKnown = []
               , reportPendingAfter = pendingObligations next
               }
-      pure (ChunkStaged (Candidate (hAuthority hdr) next writes False False report))
+      -- a chunk of a function source is discovery, not an explicit edit: it changes no cell's mark
+      pure (ChunkStaged (Candidate (hAuthority hdr) next writes False False report []))
 
 -- | One structural update of a chunk's obligation: the next connecting pair of pockets across the face it compares (or that
 -- face alone, when no pair connects across it), or else the next pocket it settles. The obligation then moves on, or is retired
