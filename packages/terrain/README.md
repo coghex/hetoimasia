@@ -979,7 +979,9 @@ The void of an untouched cell is open sky (`SkyNode`) or its chunk's pocket (`Po
   so a dig into a cave discovers the pocket on its side of a chunk face, not the one across it.
 * A replacement is never `MaySeal` and `beginClosure` begins no preparation; the voids it leaves
   keep their nodes, so a block across a pocket leaves both sides one class. A void it leaves in
-  open sky starts known, with no knowledge advance.
+  open sky stays open sky: a run that names no node at an untouched open-sky position reads as
+  open sky. So the void is known at once, with no knowledge advance and no record, and two such
+  voids are one space. The cost: it stays open sky, and known, even once placed solid boxes it in.
 * There is no compiled component: `queryComponentKnown`, `queryComponentParts` and
   `queryKnownBoundary` answer `UnknownComponent`, and `planRegionKnowledgeOf` plans cell by cell
   (`planRegionKnowledgeCells`; a region outside the supported coordinates has no tile).
