@@ -150,7 +150,7 @@ values.
 | View demand registrations | The port | The owner (`Service` quantum) | Any | Eight views; latest-value descriptions | Cleared by `closeView`, `endClient`, arena or service closure |
 | Snapshot holds and the borrower count | The port acquires and releases | The owner (for closure) | Any | `specHoldRegions` per hold | Released on every exit of `withSnapshot`; closure waits for the count to reach zero |
 | Regional snapshot borrows (`stateRegional`): a copied hold, a retained-bank charge and a borrower each | The port admits, takes and releases; the owner settles (the charge becomes the footprint) and releases a borrow orphaned by its build | Inspection; the owner (closure) | Any | `specHoldRegions` regions each; the retained bank | Released exactly once, by whoever owns it then (see [Regional snapshots](#regional-snapshots)); closure waits for the borrower count |
-| Edited-region reads (`CEdited`): a command slot and the request's record (the command's, 128 bytes for each region it names and 192 fixed for what it holds beside them (its record, the list and coordinate it was given, its answer's node and its staged record), until the answer is taken, or, once cancelled, until its read has drained), and a reader pin for the read's life | The port admits and settles; the owner reads | Inspection | Any | `specHoldRegions` regions each; no bank beyond the request's record | Settled with the version it read; the pin and its credit are released on every exit (see [Edited regions](#edited-regions)) |
+| Edited-region reads (`CEdited`): a command slot and the request's record (128 bytes and 128 for each region it names, until the answer is taken, or, once cancelled, until its read has drained), and a reader pin for the read's life | The port admits and settles; the owner reads | Inspection | Any | `specHoldRegions` regions each; no bank beyond the request's record | Settled with the version it read; the pin and its credit are released on every exit (see [Edited regions](#edited-regions)) |
 | Regional deliveries (`stateDelivering`): the requests whose copies the owner is turning into a snapshot | The owner (from the transaction that ends the build to the end of the delivery) | Whatever ends the request (it leaves the borrow to the owner) | Owner | One per regional build | Emptied when the owner ends; an orphaned borrow is released at the delivery's end |
 | Victim queue | The port appends (from admission decisions); the owner drains | The owner | Port, owner | Bounded by the banks | Drained by the owner, which discards the detail and then reports the release |
 | Defect record | Any thread that detects one | Inspection | Any | The latest 16 | Kept for the life of the service |
@@ -475,32 +475,32 @@ whichever path finds it first.
 ### Edited regions
 
 `editedIn svc lease regions` (`editedWith` on the settlement seam) asks, for each of at most `specHoldRegions` whole regions
-(16 × 16 × 32), whether any cell of it has a stored change, and answers an `EditedAnswer`: the arena incarnation, the content revision of
-the one committed version it was read from (`editedContent`) and one yes or no for each region named (`editedRegions`, `regionEdited`).
+(16 × 16 × 32), whether an explicit edit has changed a cell of it since the arena opened, and answers an `EditedAnswer`: the arena
+incarnation, the content revision of the one committed version it was read from (`editedContent`) and one yes or no for each region named,
+in the order named (`editedRegions`, `regionEdited`).
 
-* **What counts.** The store keeps, for each region, the number of its cells that lie under a retained terrain run (an air run, a mask run
-  or an exact cell, the bodies a regional snapshot copies: a run that only names a void and discovery state change no cell). A region
-  answers yes when that number is not zero. Restoring a cell to its source cell deletes its run, so a region whose last changed cell is
-  restored answers no.
-* **Where the count lives.** One record for each region that has a nonzero count, in the links tree, beside the records it is made of
-  (see [the indexes](#the-indexes)). `applyWrites`, the one place a write of a run is applied, reads the old run and the new one and moves the
-  count of the region their key names by the levels they differ by, in the same plan: an explicit edit, a closure's candidate and a closure's re-stored
-  runs all keep it exact, and every committed version holds the counts of its own runs. A reader pinned at a version reads that version's counts.
-* **Residency is not asked.** The answer is one point lookup of the region's count in the edit file, so it is the same for a region that is
-  resident, was evicted or was never loaded. The read demands nothing of the model: it loads no region, discovers nothing, and changes no
-  residency, recency or revision, and it reads no run.
+* **What yes means.** A region answers yes once a removal, a narrowing, a placement or a replacement has changed a cell of it, and stays yes
+  for the arena's session, also after every changed cell is restored to its source cell. Discovery, joins and splits of runs, a closure's
+  re-stored runs, folds, spills and reclamation change no answer.
+* **The mark.** The answer is the region's mark, a record of the links tree (see [the indexes](#the-indexes)) that an explicit edit writes
+  once, in its own transaction, for the region of each cell it changes, and that nothing deletes. A sealing replacement prepares its marks in
+  its private candidate, so its switch publishes them and writes no page; a build that is abandoned or overtaken publishes none. A reader
+  pinned at a version reads that version's marks.
+* **Residency is not asked.** The answer is one point lookup of the region's mark, so it is the same for a region that is resident, was
+  evicted or was never loaded. The read demands nothing of the model: it loads no region, discovers nothing, and changes no residency,
+  recency or revision, and it reads no run.
 * **Admission** is the regional snapshot's, for its set: `RefusedInvalid` for an empty set, a duplicate region, a region of unsupported
   coordinates, more than `specHoldRegions` regions or any set under an extent smaller than a region, and the usual authority and closure
-  refusals. It takes a command slot and the request's record, which grows with the regions named (128 bytes each: the coordinate and list cell it keeps and the map node its
-  answer holds, and 192 bytes fixed for its record, the list and coordinate it was given, its answer's node and its staged record) and stays charged until its read has drained even when it is cancelled, and no hold, reservation or retained-bank charge for copied content; it adds no limit of its own.
-* **The read** is a pinned read on one reader pin: for each region in turn one lookup of its count record (`startEditedBuild`), which
-  reads the pages down one path of the links tree and keeps the one number. Its work follows the regions named, never the changes the arena
-  holds elsewhere. A quantum ends at a wait and at the end of a region; a page that has not arrived keeps the request pending, and temporary
-  pressure keeps the read to start again once it has changed.
+  refusals. It takes a command slot and the request's record, charged 128 bytes and 128 for each region it names, until the answer is taken,
+  or, once cancelled, until its read has drained; no hold, reservation or retained-bank charge for copied content. It adds no limit of its own.
+* **The read** is a pinned read on one reader pin: for each region in turn one lookup of its mark (`startEditedBuild`), down one path of the
+  links tree. Its work follows the regions named, never the edits the arena holds elsewhere. A quantum ends at a wait and at the end of a
+  region; a page that has not arrived keeps the request pending, and temporary pressure keeps the read to start again once it has changed.
 * **Failure.** A page that fails or reads back invalid fails the request with the storage failure and pauses the arena for its cause, as for
-  any read; a count that does not decode, or lies outside 1 to 8,192, is the integrity failure of the page that held it. It is never answered no.
+  any read. It is never answered no.
 * **Settlement.** The answer is labelled with the version it read and is never recomputed: a version committed during the read is wholly
-  excluded, and staleness is the consumer's to judge. The request is removed with its result like any read's.
+  excluded, and staleness is the consumer's to judge. The answer is held in the request's record, which keeps nothing else, until its host
+  takes it; the request is removed with its result like any read's.
 
 ## Closure and shutdown
 
@@ -961,7 +961,7 @@ checks the store makes: a non-root page below a quarter of a payload is refused 
 (`UnderFull`), and a root set retiring more than `maxRetiredPages` pages is refused at every plan).
 
 **The read phase of a removal and of a discovery step is a checkpoint phase too.** A removal reads logical records
-(union-find chains, floor runs and the count of each region the edit changes, up to `maxEditReads`, 199: a narrowing's `worstNarrowReads` (198) and the count of its one region; a removal reads `worstEditReads` (197) and one, a replacement `worstPlaceReads` (196) and two) before it can say what it writes, and a discovery step up
+(union-find chains, floor runs and the mark of each region the edit changes, up to `maxEditReads`, 199: a narrowing's `worstNarrowReads` (198) and the mark of its one region; a removal reads `worstEditReads` (197) and one, a replacement `worstPlaceReads` (196) and two) before it can say what it writes, and a discovery step up
 to `worstEdgeReads` (132) an inspection; every page of every read stays in the caller's window until the plan ends,
 which no formula over the write paths can bound. The records a plan has read are therefore facts it carries through
 `Checkpoint`, exactly as it carries its proofs: the provider answers from them first. A read phase ends in a
@@ -990,7 +990,7 @@ has its sign bit flipped) so that the byte order of a key is its logical order.
 | Offset | Bytes | Field |
 | --- | --- | --- |
 | 0 | 4 | magic `HTRP` |
-| 4 | 2 | format version (5; any other is refused: one version covers every tree and the retirement lists, and there is no reader of an older one and no migration) |
+| 4 | 2 | format version (6; any other is refused: one version covers every tree and the retirement lists, and there is no reader of an older one and no migration) |
 | 6 | 1 | kind: 1 leaf, 2 internal, 3 retirement list |
 | 7 | 1 | tree: 0 runs, 1 links, 2 todo, 3 free, 4 retire (a list page is tree 4), 5 order, 6 pending, 7 work |
 | 8 | 8 | arena incarnation |
@@ -1023,7 +1023,7 @@ names it, then a strictly increasing run of eight-byte page numbers (at most 505
 | retire | `0x00` and the version that replaced the pages(8), or `0xFF` and a retired page number(8): both 9 bytes | list page(8) count(2) done(2), `done` below `count`; or the version of the entry that owns the page(8) |
 
 **The key table: every tree, every kind of key, its length and first byte** (printed by the suite's `Keys` example from the
-encoders, never typed here). One key length for each of these five trees; the kinds of a tree never share a first byte or a length, and a region's count is the last key of the links tree.
+encoders, never typed here). One key length for each of these five trees; the kinds of a tree never share a first byte or a length, and a region's mark is the last key of the links tree.
 
 | Tree | Kind | Length | First byte |
 | --- | --- | --- | --- |
@@ -1033,7 +1033,7 @@ encoders, never typed here). One key length for each of these five trees; the ki
 | links | cell node | 52 (padded with zeros) | `0x02` |
 | links | born node | 52 | `0x03` |
 | links | pocket | 52 (padded with zeros) | `0x05` |
-| links | region count | 52 (padded with zeros) | `0xFF` |
+| links | region mark | 52 (padded with zeros) | `0xFF` |
 | todo | sequence | 8 | the number's own first byte |
 | free | extent | 8 | the number's own first byte |
 | retire | entry (version) | 9 | `0x00` |
@@ -1083,18 +1083,17 @@ An area, a name a closure gave and a finished obligation are refused in a histor
 writes one. A mask is
 resolved against the source material of the level it is asked at, so a run of one mask can cover levels of different materials. Adjacent runs
 of different values are legal and a level can be a run of its own, so a column can hold one run for each level; touching runs with the
-same cell and the same void never exist, except where a join would pass the bound below. **A run spans at most 192 regions** (6,144 levels), counted from the region of its first level
-(`maxRunRegions`, `runSpanLimit`): an explicit edit whose join would make a longer run is refused as `CapacityBlocked CapacityRunSpan`, a closure's stretch ends at the bound and may leave two touching
-runs of one value (the void they name is joined as before), and a stored run beyond it is a malformed record, refused as `MalformedWrite` in a candidate and as a malformed value in a page. The bound moves
-no cell: every cell, column answer, snapshot and closure answer is the same. A floor lookup answers the run with its value, and the read facts of a plan keep it (the run's lower end and
+same cell and the same void never exist, and a run may cross the boundaries of regions. A floor lookup answers the run with its value, and the read facts of a plan keep it (the run's lower end and
 its encoded value, at most 72 bytes).
 
-**A region's count** is the number of cells of the region (16 × 16 columns × 32 levels, by floor division) that lie under a retained terrain run,
-kept as one record of the links tree: the key is the tag `0xFF`, the region's three biased 64-bit coordinates and zeros to 52 bytes, and the value
-the count as two little-endian bytes, 1 to 8,192; a region with none has no record. It is not a `RecordKey`: it is the store's own, never
-returned by a traversal and never part of a candidate's logical byte total, and the ranged reads and the closure's reads of the links tree stop
-before it. A region's coordinates must name supported tiles, and a count outside its range or a key of another shape is a malformed page.
-A run covers up to 192 regions, so a write of a run moves the count of each region it covers, by the levels of the old and the new run that lie in that region. A transaction's writes are applied one column at a time: a column's old and new retained intervals are swept region by region into one signed change for each region (opposite changes within a region cancel), and each change is one read and one write or deletion of the count record in the links tree. Nothing keeps a map of the regions a transaction touches, and the count records are tree edits bounded by the pages the plan may write, not by the 192 record writes, which the run writes alone use (the worst charge's `3 * maxBatchUpdates`). The scratch is one column's intervals, at most two for each run write of the column (112 bytes of a write's 640) and the changes of the regions they cross, which a sweep consumes as it goes.
+**A region's mark** says that an explicit edit has changed a cell of the region (16 × 16 columns × 32 levels, by floor division). It is one
+record of the links tree: the key is the tag `0xFF`, the region's three biased 64-bit coordinates and zeros to 52 bytes, and the value is
+empty. It is not a `RecordKey`: it is the store's own, never returned by a traversal and never part of a candidate's logical byte total; the
+ranged reads and the closure's reads of the links tree stop before it, and the record after the last link is the next kind's. A region's
+coordinates must name supported tiles, and a value or a key of another shape is a malformed page. An explicit edit's transaction reads the
+mark of the region of each cell its candidate changes (a pair's one or two) and writes it when it is absent, within the edit's
+`maxEditWrites` (10) and `maxEditReads`; a sealing replacement writes its marks into its private candidate at its first step. No other
+transaction writes or deletes one.
 
 `planReplacement` plans the replacement of one or two observed cells by their exact final cells as one candidate, in one transaction, so one
 committed version carries the pair and no pinned reader sees half of it. It resolves both entries against one committed version, decides the local
