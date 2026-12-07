@@ -131,8 +131,8 @@ holding palette field = case field of
   KeyBytes → [\n → framed (mutate 40 (const (fromInteger n)) runPage) (\case KeyLength _ → True; _ → False)]
   ValueBytes → [\n → framed (mutate 41 (const (fromInteger n)) runPage) (\case ValueLength _ → True; _ → False)]
   Level →
-    [ \n → leaf 0 (BS.concat [bias 0, bias 0, bias n]) (airV top)
-    , \n → leaf 0 (BS.concat [bias n, bias 0, bias 0]) (airV top)
+    [ \n → leaf 0 (BS.concat [bias 0, bias 0, bias n]) (airV (n + 1))
+    , \n → leaf 0 (BS.concat [bias n, bias 0, bias 0]) (airV 1)
     , \n → leaf 1 (BS.concat [BS.singleton 1, bias 0, bias 0, bias n, BS.replicate 27 0]) aRoot
     , \n → leaf 2 (be64' 1) (BS.concat [bias 0, bias 0, bias n, BS.singleton 0])
     , \n → parts 0 (BS.concat [bias 0, bias 0, bias n])
@@ -196,7 +196,6 @@ holding palette field = case field of
   AnyNumber → [\n → leaf 2 (be64' (fromInteger n)) (BS.concat [bias 0, bias 0, bias 0, BS.singleton 0]), \n → control id (\p → p {Stored.progressDigest = fromInteger n}), at . Stored.Todos . fromInteger]
   Expected → [\n → either (const False) (const True) (decodePage ident0 {siSource = fromInteger n} total (PageNo 0) (buildPage 1 (fromInteger n) 0 1 0 0 1 (leafPayload [(run, airV 9)])))]
   where
-    top = 2 ^ (62 ∷ Int)
     run = BS.concat [bias 0, bias 0, bias 5]
     -- an area of one tile at a level: its group, block and class of cells, the cell within the block, and its lower end
     areaKey n = BS.concat [BS.pack [9, 0, 0, 0], bias 0, bias 0, bias (n `div` 512), BS.pack [0, 0, 0, 0, 0, 0, 0], be16 (n `mod` 512), bias 0, bias 0, bias n]
@@ -624,7 +623,7 @@ spec = describe "the private page codec against independent bytes" $ do
           runKeyBytes lo = BS.concat [bias 0, bias 0, bias lo]
           sepL = runKeyBytes 1000
           -- a child of a production window holds at least a quarter of a payload: 30 entries of 34 bytes
-          leaf6 = buildPage 1 7 6 1 0 0 30 (leafPayload [(runKeyBytes (1000 + 10 * i), airV (1003 + 10 * i)) | i ← [0 .. 29]])
+          leaf6 = buildPage 1 7 6 1 0 0 30 (leafPayload [(runKeyBytes (1000 + 10 * i), airV (1001 + 10 * i)) | i ← [0 .. 29]])
           good = getLe32' leaf6 4092
           parent = buildPage 1 7 5 2 0 1 1 (BS.concat [BS.singleton 24, sepL, le64' 6, le32' good])
           fill w = add (add w 5 parent) 6 leaf6
@@ -817,10 +816,26 @@ spec = describe "the private page codec against independent bytes" $ do
         accepted = either (const False) (const True)
     it "writes a mask run in the documented bytes (upper end, the tag 1, the mask) and reads every mask back" $ do
       forM_ [1 .. 15] $ \m →
-        forM_ [7, 2 ^ (62 ∷ Int)] $ \hi → do
+        forM_ [(0, 7), (2 ^ (62 ∷ Int) - 2, 2 ^ (62 ∷ Int))] $ \(lo, hi) → do
           encodeValue emptyPalette (RecMaskRun hi (mask m)) `shouldBe` BS.append (bias (toInteger hi)) (BS.pack [1, fromIntegral m])
-          decodeValue emptyPalette (runKey 3 (-4) 0) (encodeValue emptyPalette (RecMaskRun hi (mask m))) `shouldBe` Just (RecMaskRun hi (mask m))
+          decodeValue emptyPalette (runKey 3 (-4) lo) (encodeValue emptyPalette (RecMaskRun hi (mask m))) `shouldBe` Just (RecMaskRun hi (mask m))
       encodeValue emptyPalette (RecRun 7) `shouldBe` airV 7
+    it "refuses a run that crosses the level that starts a region, as a value and in a page, and accepts two that touch there" $ do
+      let at lo = BS.concat [bias 0, bias 0, bias lo]
+      -- a value: from 31 to 32 stays in region 0, to 33 crosses; from -1 to 0 stays in region -1, to 1 crosses
+      decodeValue emptyPalette (runKey 0 0 31) (airV 32) `shouldBe` Just (RecRun 32)
+      decodeValue emptyPalette (runKey 0 0 31) (airV 33) `shouldBe` Nothing
+      decodeValue emptyPalette (runKey 0 0 (-1)) (airV 0) `shouldBe` Just (RecRun 0)
+      decodeValue emptyPalette (runKey 0 0 (-1)) (airV 1) `shouldBe` Nothing
+      decodeValue emptyPalette (runKey 0 0 0) (BS.append (bias 32) (BS.pack [1, 3])) `shouldBe` Just (RecMaskRun 32 (mask 3))
+      decodeValue emptyPalette (runKey 0 0 0) (BS.append (bias 33) (BS.pack [1, 3])) `shouldBe` Nothing
+      -- a page: two air runs that touch where a region starts are two runs, and one run over both is not a page
+      accepted (dec 0 [(at 31, airV 32), (at 32, airV 33)]) `shouldBe` True
+      accepted (dec 0 [(at 31, airV 33)]) `shouldBe` False
+      -- and two equal runs that touch inside a region are one run that was never joined, where two that touch at its start are not
+      let maskTo hi = BS.append (bias hi) (BS.pack [1, 3])
+      accepted (dec 0 [(at 30, maskTo 31), (at 31, maskTo 32)]) `shouldBe` False
+      accepted (dec 0 [(at 31, maskTo 32), (at 32, maskTo 33)]) `shouldBe` True
     it "round-trips the void of a narrowed cell, as a key and as a child, in the documented bytes" $ do
       encodeKey (KeyLink (CellNode col 5)) `shouldBe` BS.concat [BS.singleton 2, bias 3, bias (-4), bias 5, BS.replicate 27 0]
       decodeKey TreeLinks (encodeKey (KeyLink (CellNode col 5))) `shouldBe` Just (KeyLink (CellNode col 5))
@@ -1031,10 +1046,10 @@ spec = describe "the private page codec against independent bytes" $ do
     it "returns a present and an absent answer of every kind of lookup through the window as they went in" $ do
       let recKey = KeyLink (srcNode 1 1 1)
           floors =
-            [ ((col, 0), Just (fromInteger levelMin, fromInteger levelMaxExclusive, RunValue BodyAir Nothing))
+            [ ((col, fromInteger levelMaxExclusive - 1), Just (fromInteger levelMaxExclusive - 1, fromInteger levelMaxExclusive, RunValue BodyAir Nothing))
             , ((col, 1), Just (0, 1, RunValue (BodyExact stoneSide) (Just (RunNode col 0))))
             , ((col, 2), Nothing)
-            , ((col, 4), Just (-3, 8, RunValue (BodyMask (mask 1)) Nothing))
+            , ((col, 4), Just (0, 8, RunValue (BodyMask (mask 1)) Nothing))
             , ((col, 5), Just (2, 3, RunValue (BodyExact slabCorner) (Just srcFull)))
             , ((col, 6), Just (2, 3, RunValue BodySource (Just born)))
             ]

@@ -927,7 +927,8 @@ ceilingSpecs = describe "the resources of a replacement" $ do
                   }
             )
         tight = rigEnv (newRig smallest (worldScene w))
-    forM_ [20, 1000000, topEnd - 1] $ \hi → do
+    -- a run is cut at the levels that start a region, so the tallest it can be is the region it lies in (levels 5 to 32 here)
+    forM_ [8, 20, 32] $ \hi → do
       let ret = withRun (fromInteger hi)
           (reads', writes') = measure ret
       reads' `shouldSatisfy` (<= worstPlaceReads)

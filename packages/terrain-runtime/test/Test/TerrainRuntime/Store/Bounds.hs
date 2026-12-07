@@ -208,7 +208,7 @@ spec = describe groupLabel $ do
     let cfg = either (error . show) id (mkStoreConfig smallSpec)
         roots = storeRoots (hStore (newH smallSpec ident0))
         total = cfgUsablePages cfg
-        leaf n = Page TreeRuns 0 (PageNo n) (Leaf [(encodeKey (runKey 0 0 (10 * toInteger n)), encodeValue emptyPalette (runRec (10 * toInteger n + 3)))])
+        leaf n = Page TreeRuns 0 (PageNo n) (Leaf [(encodeKey (runKey 0 0 (10 * toInteger n)), encodeValue emptyPalette (runRec (10 * toInteger n + 1)))])
         windowOf m = foldl (\w n → either (error . show) id (windowInsert total (PageNo n) (either (error . show) id (encodePage ident0 (leaf n))) w)) (uncheckedWindow ident0 0) [1 .. m]
         d = deltaFor (hStore (newH smallSpec ident0)) True False 1 [(runKey 0 0 1, Just (runRec 3))]
         run m = planDelta cfg ident0 roots (windowOf m) Ordinary d
@@ -480,7 +480,7 @@ spec = describe groupLabel $ do
     let cfg = either (error . show) id (mkStoreConfig smallSpec)
         total = cfgUsablePages cfg
         roots = storeRoots (hStore (newH smallSpec ident0))
-        leaf n = Page TreeRuns 0 (PageNo n) (Leaf [(encodeKey (runKey 0 0 (10 * toInteger n)), encodeValue emptyPalette (runRec (10 * toInteger n + 3)))])
+        leaf n = Page TreeRuns 0 (PageNo n) (Leaf [(encodeKey (runKey 0 0 (10 * toInteger n)), encodeValue emptyPalette (runRec (10 * toInteger n + 1)))])
         -- each buffer is a slice of one large read, the shape that keeps the whole read alive
         bigRead ∷ Word64 → BS.ByteString
         bigRead n = BS.concat [either (error . show) id (encodePage ident0 (leaf i)) | i ← [1 .. n]]

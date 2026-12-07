@@ -139,7 +139,7 @@ import Data.Word (Word16, Word32, Word64)
 import Hetoimasia.Terrain.Cell (Column)
 import Hetoimasia.Terrain.Connectivity (Axis)
 import Hetoimasia.Terrain.Coordinate (RegionCoord, TileCoord (..), axisValue)
-import qualified Hetoimasia.Terrain.Discovery as Discovery (entryBytes, maxBatchUpdates)
+import qualified Hetoimasia.Terrain.Discovery as Discovery (entryBytes)
 import Hetoimasia.Terrain.Discovery
   ( Area (..)
   , Authority (..)
@@ -1297,20 +1297,20 @@ canonicalWrites palette ws = do
 -- | Apply the writes of a delta in key order, and the changes they make to how many records name each boundary. The last part is the change
 -- in how many finished obligations there are and, in a history with a closure, in the accounted bytes of the records.
 --
--- The writes also move the count of each region's cells that are under a retained terrain run ('regionDelta'): every run a write puts, replaces or
--- deletes is read as it was and written as it becomes, so the one place that applies a run is the one place that keeps the counts, for an
--- explicit edit, a closure's candidate and a closure's re-stored runs alike. The levels the writes put under a run and take from one are summed
--- for each column first ('netRegions'), so a run that is split or joined changes no count by the levels it moves, and only the regions whose count
--- changes are read and written, in the same plan; a count is deleted at zero, and a write that changes no cell changes no count.
+-- The writes also move the count of each region's cells that are under a retained terrain run ('regionChange'). A retained run lies inside one
+-- region, so every run a write puts, replaces or deletes changes the count of the one region its key names, by the levels it gains or loses; the
+-- one place that applies a run is the one place that keeps the counts, for an explicit edit, a closure's candidate and a closure's re-stored runs
+-- alike. The changes are summed for each region first, so a region that two columns share changes once, and only a region whose count changes is
+-- read and written, in the same plan; a count is deleted at zero. The sums are one entry for each run write at most: the writes of a transaction are
+-- bounded ('3 * maxBatchUpdates', the premise of the worst charge, which refuses one more), and so is this map.
 applyWrites ∷ Palette → Bool → Edit → RecordRoots → [(RecordKey, Maybe Record)] → P (RecordRoots, Edit, (Int, Int))
 applyWrites palette rebuilt edit0 roots0 writes = do
-  (roots1, edit1, changes, finished, cover) ← foldM one (roots0, edit0, Map.empty, (0, 0), Map.empty) writes
-  regions ← netRegions cover
+  (roots1, edit1, changes, finished, regions) ← foldM one (roots0, edit0, Map.empty, (0, 0), Map.empty) writes
   (roots2, edit2) ← countRegions (Map.toAscList (Map.filter (/= 0) regions)) roots1 edit1
   (\(roots3, edit3) → (roots3, edit3, finished)) <$> holdChanges (length writes > maxEditWrites) (Map.toAscList (Map.filter (/= 0) changes)) roots2 edit2
   where
     isFinished = \case Just (RecTodo (Todo _ 0)) → 1; _ → 0 ∷ Int
-    one (roots, edit, changes, (finished, grown), cover) (key, mrec) = do
+    one (roots, edit, changes, (finished, grown), regions) (key, mrec) = do
       let tree = treeOfKey key
           root = join (Map.lookup tree roots)
           kb = encodeKey key
@@ -1322,55 +1322,26 @@ applyWrites palette rebuilt edit0 roots0 writes = do
       (root', edit2) ← phase edit1 (if tree == TreeTodo && not rebuilt then maybe (deleteKey tree root kb) (insertKey tree root kb . encodeValue palette) mrec else writeKnown tree root kb before (encodeValue palette <$> mrec)) >>= \(r, e) → case key of
         KeyArea lower → indexArea lower old mrec (r, e)
         _ → Right (r, e)
-      let cover' = regionDelta key old mrec cover
+      let regions' = regionChange key old mrec regions
       let named = maybe [] (recordBounds key)
           count by m (kind, axis, v) = Map.insertWith (+) (encodeBound kind axis v) by m
           changes' = foldl' (count (-1)) (foldl' (count 1) changes (named mrec)) (named old)
           size = maybe 0 (Discovery.entryBytes key)
           totals@(finished', grown') = (finished + isFinished mrec - isFinished old, grown + size mrec - size old)
-      foldr seq () changes' `seq` finished' `seq` grown' `seq` Map.size cover' `seq` Right (Map.insert tree root' roots, edit2, changes', totals, cover')
+      foldr seq () changes' `seq` finished' `seq` grown' `seq` Map.size regions' `seq` Right (Map.insert tree root' roots, edit2, changes', totals, regions')
 
--- | The levels of each column that the writes of a transaction put under a retained terrain run (positive) and take from one (negative), as
--- the intervals the old and the new runs cover: a split or a join of a long run moves its levels from one key to another and nets to nothing
--- before any region is named.
-type Coverage = Map.Map Column [(Int64, Int64, Int)]
-
--- | The most regions whose count one transaction may change: a count is a record write, and a transaction's writes are bounded ('3 * maxBatchUpdates',
--- the premise of the worst charge). A transaction that changes more is not one any plan could write.
-maxCountWrites ∷ Int
-maxCountWrites = 3 * Discovery.maxBatchUpdates
-
--- | What a write of a run does to the cover: the levels of the old run come out and those of the new one go in, when a regional copy keeps their
--- body ('bodyRetained': an air run, a mask run or an exact cell; a run that only names a void holds no terrain).
-regionDelta ∷ RecordKey → Maybe Record → Maybe Record → Coverage → Coverage
-regionDelta (KeyRun col lo) old new cover = put (-1) old (put 1 new cover)
+-- | What a write of a run does to the count of its region: the levels of the old run come out and those of the new one go in, when a regional copy
+-- keeps their body ('bodyRetained': an air run, a mask run or an exact cell; a run that only names a void holds no terrain). Old and new keep one
+-- key, so they are in one region.
+regionChange ∷ RecordKey → Maybe Record → Maybe Record → Map.Map RegionCoord Int → Map.Map RegionCoord Int
+regionChange (KeyRun col lo) old new regions = case levels new - levels old of
+  0 → regions
+  n → Map.insertWith (+) (regionOfColumn col lo) n regions
   where
-    put sign mrec acc = case mrec >>= kept of
-      Just hi | lo < hi → Map.insertWith (<>) col [(lo, hi, sign)] acc
-      _ → acc
-    kept r = case recordRun r of
-      Just (hi, run) | isJust (bodyRetained (rvBody run)) → Just hi
-      _ → Nothing
-regionDelta _ _ _ cover = cover
-
--- | The cells of each region whose cover changes, net of every write: each column's intervals are summed first, so only the levels that gain or
--- lose cover are enumerated, and one more region than 'maxCountWrites' is refused before any is.
-netRegions ∷ Coverage → P (Map.Map RegionCoord Int)
-netRegions cover = go Map.empty 0 [(col, from, to, c) | (col, ivs) ← Map.toAscList cover, (from, to, c) ← sweep ivs]
-  where
-    go acc _ [] = Right acc
-    go acc spanned ((col, from, to, c) : rest)
-      | spanned' > toInteger maxCountWrites = refuse (Invalid (MalformedWrite (KeyRun col from)))
-      | otherwise = go (foldl' (\m z → Map.insertWith (+) (regionOfColumn col (fromInteger (z * 32))) (c * cellsIn z) m) acc [first .. final]) spanned' rest
-      where
-        first = toInteger from `div` 32
-        final = (toInteger to - 1) `div` 32
-        spanned' = spanned + final - first + 1
-        cellsIn z = fromInteger (min (toInteger to) ((z + 1) * 32) - max (toInteger from) (z * 32))
-    -- the segments between the ends of the intervals where the sum is not zero
-    sweep ivs =
-      let edges = Map.toAscList (Map.fromListWith (+) (concat [[(from, c), (to, negate c)] | (from, to, c) ← ivs]))
-       in [(p, q, c) | ((p, _), (q, _), c) ← zip3 edges (drop 1 edges) (drop 1 (scanl (+) 0 (map snd edges))), c /= 0]
+    levels mrec = case mrec >>= recordRun of
+      Just (hi, run) | isJust (bodyRetained (rvBody run)) → fromIntegral (hi - lo)
+      _ → 0 ∷ Int
+regionChange _ _ _ regions = regions
 
 -- | Move the count of each region by what the writes net to there: read it, change it, write it, and delete it at zero. A count that would leave
 -- 1 to 8,192, or one that does not decode, contradicts the records.

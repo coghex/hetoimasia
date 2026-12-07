@@ -931,13 +931,14 @@ runs env hdr position open = stretchFrom position >>= \case
     next (Todos (hHead hdr))
   Just (Stretch column@(Column x y) low held) → do
     let tile = TileCoord x y (AxisCoord low)
-    high ← case held of
+    -- a run is cut where a region starts, so a stretch ends no later than the region it starts in does
+    high ← min (regionCeiling low) <$> case held of
       Just (_, hi, run) → stretchEnd env column low hi run
       Nothing → pure (low + 1)
     value ← stretchValue env hdr tile held
     open' ← case (open, value) of
       (Just (Open c lo hi piece), Just new)
-        | c == column && hi == low && mergeable piece new → pure (Just (Open c lo high piece))
+        | c == column && hi == low && not (startsRegion low) && mergeable piece new → pure (Just (Open c lo high piece))
       _ → do
         mapM_ close open
         pure (Open column low high <$> value)

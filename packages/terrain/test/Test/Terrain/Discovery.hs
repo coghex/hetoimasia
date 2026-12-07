@@ -919,15 +919,23 @@ accountingSpecs = describe "accounting before the work" $ do
            in retainedFromRecords header0 {hBytes = sum [entryBytes k r | (k, r) ← records]} records
         lowest' = negate (2 ^ (62 ∷ Int))
         top = 2 ^ (62 ∷ Int)
-    restored [(lowest', 0)] `shouldSatisfy` isRight'
+    restored [(lowest', lowest' + 1)] `shouldSatisfy` isRight'
     restored [(top - 1, top)] `shouldSatisfy` isRight'
-    restored [(lowest', top)] `shouldSatisfy` isRight'
-    restored [(lowest' - 1, 0)] `shouldSatisfy` isLeft'
-    restored [(0, top + 1)] `shouldSatisfy` isLeft'
+    restored [(lowest', 0)] `shouldSatisfy` isLeft'
+    restored [(lowest' - 1, lowest')] `shouldSatisfy` isLeft'
     restored [(top, top + 1)] `shouldSatisfy` isLeft'
+    -- a run lies inside one region: runs that touch where a region starts are two, and one that crosses the level is not a record
+    restored [(0, 32), (32, 64)] `shouldSatisfy` isRight'
+    restored [(0, 33)] `shouldSatisfy` isLeft'
+    restored [(31, 32), (32, 34)] `shouldSatisfy` isRight'
+    restored [(-1, 1)] `shouldSatisfy` isLeft'
     -- discovery and the existing Changes consumers agree on every legal run.
-    case restored [(lowest', 0), (5, top)] of
+    case restored [(lowest', lowest' + 1), (5, 6)] of
       Right r → length (retainedRemovals r) `shouldBe` 2
+      Left e → expectationFailure (show e)
+    -- and a boundary a run is cut at does not split what the consumers read: touching runs are one interval
+    case restored [(0, 32), (32, 64)] of
+      Right r → length (retainedRemovals r) `shouldBe` 1
       Left e → expectationFailure (show e)
   it "does not charge the work of a class to a lookup: allocation is independent of the source's structure" $ do
     let withPatches n =

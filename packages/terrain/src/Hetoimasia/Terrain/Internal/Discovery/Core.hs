@@ -61,6 +61,9 @@ module Hetoimasia.Terrain.Internal.Discovery.Core
   , replacementSeals
   , validRun
   , touchingRunsJoin
+  , startsRegion
+  , regionCeiling
+  , runCrossesRegion
   , NarrowOutcome (..)
   , stageNarrowing
   , stageNarrowingTraced
@@ -188,7 +191,7 @@ import Hetoimasia.Terrain.Internal.Connectivity.Index
   , isExterior
   , lookupVoid
   )
-import Hetoimasia.Terrain.Internal.Coordinate (AxisCoord (..))
+import Hetoimasia.Terrain.Internal.Coordinate (AxisCoord (..), regionLevels)
 import Hetoimasia.Terrain.Internal.Discovery.Areas
 import Hetoimasia.Terrain.Internal.Discovery.Grid
 import Hetoimasia.Terrain.Internal.Discovery.Limits
@@ -631,11 +634,28 @@ privatePut key value = spend (ChargePrivate key value)
 askRebuilt ∷ M Bool
 askRebuilt = M (\_ p s → Right (providerRebuilt p, s))
 
+-- | The levels of a region, as a level count.
+regionSpan ∷ Int64
+regionSpan = fromIntegral regionLevels
+
+-- | Whether a level starts a region: the levels below it and the levels from it are in different regions.
+startsRegion ∷ Int64 → Bool
+startsRegion z = z `mod` regionSpan == 0
+
+-- | The first level above a level that starts a region: where a run that holds the level ends at the latest.
+regionCeiling ∷ Int64 → Int64
+regionCeiling z = (z `div` regionSpan + 1) * regionSpan
+
+-- | Whether the levels @[lo, hi)@ are in more than one region. No retained run is: a run is cut at the levels that start a region, so each
+-- run belongs to one region and the count of a region's retained cells moves by the runs that key it.
+runCrossesRegion ∷ Int64 → Int64 → Bool
+runCrossesRegion lo hi = lo < hi && lo `div` regionSpan /= (hi - 1) `div` regionSpan
+
 -- | Whether a run can be one over the levels @[lo, hi)@: a mask is never zero, since zero is air; an
 -- exact cell is a solid; a run that names its node covers one level unless it is air; a run that
 -- exists only to name its node does name one. A name a closure gave may cover any number of levels.
 validRun ∷ Int64 → Int64 → RunValue → Bool
-validRun lo hi (RunValue body origin) = case body of
+validRun lo hi (RunValue body origin) = not (runCrossesRegion lo hi) && case body of
   BodyAir → True
   BodyMask mask → cornerMaskValue mask /= 0 && single
   BodyExact cell → isJust (cellShapeKey cell) && single
@@ -645,9 +665,10 @@ validRun lo hi (RunValue body origin) = case body of
 
 -- | Whether two runs of one column that touch (the first from @l1@, the second from @l2@) are one run that was never joined: two air runs that
 -- name one void (or, before any replacement, any two air runs, which every ordinary edit joins), or two runs of one value that name none. A run
--- that names a node covers one level unless it is air, so two such runs are never joined. The flag is whether the header records a replacement.
+-- that names a node covers one level unless it is air, so two such runs are never joined, and no two runs are joined across the level that starts a
+-- region, where a run is cut. The flag is whether the header records a replacement.
 touchingRunsJoin ∷ Bool → Column → Int64 → RunValue → Int64 → RunValue → Bool
-touchingRunsJoin replaced col l1 r1 l2 r2 = case (runPiece col l1 r1, runPiece col l2 r2) of
+touchingRunsJoin replaced col l1 r1 l2 r2 = not (startsRegion l2) && case (runPiece col l1 r1, runPiece col l2 r2) of
   (PieceAir a, PieceAir b) → not replaced || a == b
   (PieceRun a, PieceRun b) → a == b && isNothing (rvOrigin a)
   _ → False
@@ -1169,7 +1190,7 @@ airNode col lo run = case runPiece col lo run of
   PieceAir node → node
   PieceRun _ → RunNode col lo
 
--- | Merge neighbouring pieces that touch, in ascending order. Air merges with air, whatever node each
+-- | Merge neighbouring pieces that touch and lie in one region, in ascending order. Air merges with air, whatever node each
 -- names: the caller joins their classes. Any other run merges with an equal one that names no node,
 -- since each of its levels has its own void. With an anchor, the level an ordinary edit made, air merges only across it;
 -- with @sameNode@ it merges only with air of the same node.
@@ -1177,7 +1198,7 @@ coalescePieces ∷ Maybe (Int64, Int64) → Bool → [(Int64, Int64, Piece)] →
 coalescePieces anchor sameNode = go
   where
     go ((a, b, p) : (c, d, q) : rest)
-      | b == c && mergeable (a, b) p (c, d) q = go ((a, d, p) : rest)
+      | b == c && not (startsRegion c) && mergeable (a, b) p (c, d) q = go ((a, d, p) : rest)
     go (piece : rest) = piece : go rest
     go [] = []
     -- an ordinary edit joins the air it touches and nothing else, so air merges with air only across the level the
@@ -1263,14 +1284,19 @@ stageEdit work decide env hdr prov0 allow tile@(TileCoord ax ay az) =
           let belowRun = [run | Just run@(_, hi, _) ← [below], hi == z]
               aboveRun = [run | Just run@(lo, _, _) ← [above], lo == z + 1]
               airBelow = [airNode col lo run | (lo, _, run@(RunValue BodyAir _)) ← belowRun]
+              -- a run is cut where a region starts: the level joins the run that ends at it and the run that starts above it only inside its
+              -- region, and the voids of the runs it does not join are still joined to its void below
+              ownBelow = [r | not (startsRegion z), r ← belowRun]
+              ownAbove = [r | not (startsRegion (z + 1)), r ← aboveRun]
+              ownAirBelow = [airNode col lo run | (lo, _, run@(RunValue BodyAir _)) ← ownBelow]
               -- once a replacement has been made a surviving void keeps its node and a void with none to keep is born now,
               -- whatever air lies beside it; before, the run takes the name its key implies and joins the void the cell held
               airTarget
                 | hReplaced hdr = fromMaybe (fromMaybe (RunNode col z) born) oldNode
-                | otherwise = case airBelow of
+                | otherwise = case ownAirBelow of
                     n : _ → n
                     [] → RunNode col z
-              olds = belowRun <> maybe [] pure cover <> aboveRun
+              olds = ownBelow <> maybe [] pure cover <> ownAbove
               final = case payload of
                 ReplaceAir → Air
                 ReplaceMask mask → maybe Air (\(material, _) → cornerCell material mask) (cellOccupant effective)

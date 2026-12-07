@@ -150,20 +150,21 @@ spec = describe "tagged replacements through the page-resident store" $ do
     must (storedRuns crossing) >>= (`shouldSatisfy` ((== 198) . length))
     -- joining the neighbours back, level by level through the leaf boundary, coalesces each pair as the model does
     merged ← must (foldM (\r z → narrowCell r (at z) (mask 0)) alt [1, 3 .. 199])
-    must (storedRuns merged) `shouldReturn` [(0, 200, ReplaceAir)]
+    -- one air run for each region the 200 levels are in: a run is cut where a region starts
+    must (storedRuns merged) `shouldReturn` [(lo, min 200 (lo + 32), ReplaceAir) | lo ← [0, 32 .. 192]]
     checkH' (runH merged)
   it "splits a multi-level run exactly at a leaf separator, and coalesces the pieces with the neighbours across it, as the pure model does" $ do
-    -- 130 runs of three levels, masks 12 and 8 alternating: more than a leaf of the runs tree holds
-    r0 ← must (foldM (\r z → narrowCell r (at z) (mask (if even (z `div` 3) then 12 else 8))) start [0 .. 3 * 130 - 1])
+    -- 130 runs of four levels (so none is cut by a region), masks 12 and 8 alternating: more than a leaf of the runs tree holds
+    r0 ← must (foldM (\r z → narrowCell r (at z) (mask (if even (z `div` 4) then 12 else 8))) start [0 .. 4 * 130 - 1])
     runs0 ← must (storedRuns r0)
     length runs0 `shouldBe` 130
     heightOf (runH r0) TreeRuns `shouldSatisfy` (>= 2)
     separator ← must (leafSeparator r0)
-    -- the run that starts the second leaf is three levels long
+    -- the run that starts the second leaf is four levels long
     (lo, hi, tag) ← case [run | run@(l, _, _) ← runs0, l == separator] of
       [run] → pure run
       other → expectationFailure ("no run starts at the separator: " <> show other) >> fail "unreachable"
-    hi - lo `shouldBe` 3
+    hi - lo `shouldBe` 4
     -- an interior level to air splits it in three, inside the second leaf
     r1 ← must (narrowCell r0 (at (toInteger lo + 1)) (mask 0))
     runs1 ← must (storedRuns r1)
@@ -175,8 +176,14 @@ spec = describe "tagged replacements through the page-resident store" $ do
     must (storedRuns r2) >>= (`shouldContain` [(lo, lo + 2, ReplaceAir)])
     r3 ← must (narrowCell r2 (at (toInteger lo - 1)) (mask 0))
     runs3 ← must (storedRuns r3)
-    runs3 `shouldContain` [(lo - 1, lo + 2, ReplaceAir)]
-    length runs3 `shouldBe` 131
+    -- the air joins across the separator unless a region starts there, where a run is cut and the level below is a run of its own
+    if lo `mod` 32 == 0
+      then do
+        runs3 `shouldContain` [(lo - 1, lo, ReplaceAir), (lo, lo + 2, ReplaceAir)]
+        length runs3 `shouldBe` 132
+      else do
+        runs3 `shouldContain` [(lo - 1, lo + 2, ReplaceAir)]
+        length runs3 `shouldBe` 131
     checkH' (runH r3)
   it "answers every level with the cell the pure overlay gives, source material included, across a change of material" $ do
     let src = sourceOf tagged
