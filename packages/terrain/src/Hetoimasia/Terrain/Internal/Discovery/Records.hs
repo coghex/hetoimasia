@@ -258,7 +258,9 @@ faceBits = foldl' (\mask face → mask .|. faceBit face) 0
 -- left) and returns the position to 0, or, with no face left, moves it on among the pockets it settles; the update that leaves
 -- nothing retires it. So:
 --
+-- * it names a supported region;
 -- * it has work: a face to compare or one to settle;
+-- * no vertical face is both compared and settled: the chunk across was either processed when it was staged, or not;
 -- * the faces left are those it compares from some face on, in 'cellFaces' order: none of them was cleared before a lower one;
 -- * while a face is compared, the position lies within that face's cells (512 on a wall, 256 on the top or bottom), since two
 --   pockets that connect across a face share one of its cells and a cell holds one pocket a side;
@@ -267,8 +269,11 @@ faceBits = foldl' (\mask face → mask .|. faceBit face) 0
 --
 -- Replay, the update and 'queryObligation' all hold an obligation to it; one that is not is malformed.
 chunkTodoPlausible ∷ ChunkTodo → Bool
-chunkTodoPlausible (ChunkTodo _ faces left at)
+chunkTodoPlausible (ChunkTodo region faces left at)
+  | not (regionSupported region) = False
   | faces == 0 = False
+  | faces .&. settleTop /= 0 && faces .&. faceBit TopFace /= 0 = False
+  | faces .&. settleBottom /= 0 && faces .&. faceBit BottomFace /= 0 = False
   | left /= compareBits faces .&. complement (lowest - 1) = False
   | left /= 0 = case drop (countTrailingZeros left) cellFaces of
       face : _ → fromIntegral at < faceCells face

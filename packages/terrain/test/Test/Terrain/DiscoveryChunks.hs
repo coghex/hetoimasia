@@ -449,10 +449,6 @@ replaySpec = describe "records and replay" $ do
     with (middle (north + east)) tail' `shouldSatisfy` isRight
     with (middle east) tail' `shouldSatisfy` isRight
     with (middle north) tail' `shouldBe` Left (MalformedRecord (KeyTodo (hTail h)))
-    -- the obligation query holds a supplied obligation to the same rule
-    let impossible = RecChunkTodo (ChunkTodo (regionAt c0) east east 512)
-        supplying = (prov done) {fetchRecord = \k → if k == KeyTodo (hTail h) then Found impossible else fetchRecord (prov done) k}
-    observedValue (queryObligation env tail' supplying (hTail h)) `shouldBe` Left (Inconsistent (MalformedRecord (KeyTodo (hTail h))))
     -- a comparison with a chunk not processed: chunk 0 of a sealed cave opens east, and chunk 1 was never processed
     let alone = processAll (envsOf sealedAcross [c0, c1]) [c0] fresh
         ha = hdr alone
@@ -460,6 +456,37 @@ replaySpec = describe "records and replay" $ do
     stateOf (envsOf sealedAcross [c0, c1]) alone c1 `shouldBe` Right ChunkUnrecorded
     retainedFromRecords ha {hTail = hTail ha + 1, hBytes = hBytes ha + sum [entryBytes k v | (k, v) ← extra]} (retainedRecords alone <> extra)
       `shouldBe` Left (MalformedRecord (KeyTodo (hTail ha)))
+    -- the obligation query holds a supplied obligation to the same rule
+    let impossible = RecChunkTodo (ChunkTodo (regionAt c0) east east 512)
+        supplying = (prov done) {fetchRecord = \k → if k == KeyTodo (hTail h) then Found impossible else fetchRecord (prov done) k}
+    observedValue (queryObligation env tail' supplying (hTail h)) `shouldBe` Left (Inconsistent (MalformedRecord (KeyTodo (hTail h))))
+    -- and an obligation for a region outside the supported ones, which no ground could ever be supplied for, is malformed to the
+    -- query and the batch alike
+    let outsideTodo = RecChunkTodo (ChunkTodo outside east east 0)
+        supplyingOutside = (prov done) {fetchRecord = \k → if k == KeyTodo (hTail h) then Found outsideTodo else fetchRecord (prov done) k}
+    observedValue (queryObligation env tail' supplyingOutside (hTail h)) `shouldBe` Left (Inconsistent (MalformedRecord (KeyTodo (hTail h))))
+    stepDiscovery env tail' supplyingOutside (allowed env) `shouldBe` Left (Corrupt (MalformedRecord (KeyTodo (hTail h))))
+  it "refuses an obligation that both compares and settles the face above, or the face below" $ do
+    -- a shaft through three chunks: the middle one opens on its top and bottom, and the chunks above and below open back
+    let shaft = shapeGen "a shaft through three chunks" 0 128 (\_ _ → 96) (carved [((8, 8, z), air) | z ← [10 .. 95]])
+        regions = [(0, 0, 2), (0, 0, 1), (0, 0, 0)]
+        env' = envsOf shaft regions
+        done = processAll env' regions fresh
+        h = hdr done
+        queued faces left = retainedFromRecords h {hTail = hTail h + 1, hBytes = hBytes h + sum [entryBytes k v | (k, v) ← todo]} (retainedRecords done <> todo)
+          where
+            todo = [(KeyTodo (hTail h), RecChunkTodo (ChunkTodo (regionAt (0, 0, 1)) faces left 0))]
+        top = 0x01
+        bottom = 0x20
+        settleAbove = 0x40
+        settleBelow = 0x80
+    forM_ regions $ \region → stateOf env' done region `shouldBe` Right ChunkProcessed
+    queued top top `shouldSatisfy` isRight
+    queued bottom bottom `shouldSatisfy` isRight
+    queued settleAbove 0 `shouldSatisfy` isRight
+    queued (top + settleAbove) 0 `shouldBe` Left (MalformedRecord (KeyTodo (hTail h)))
+    queued (top + settleAbove) top `shouldBe` Left (MalformedRecord (KeyTodo (hTail h)))
+    queued (bottom + settleBelow) 0 `shouldBe` Left (MalformedRecord (KeyTodo (hTail h)))
 
 -- ---------------------------------------------------------------------------
 -- Limits
@@ -524,6 +551,21 @@ limitsSpec = describe "limits" $ do
     batchAt limit `shouldBe` Left (CapacityBlocked CapacityRetainedBytes (limit + grows) limit)
     case batchAt (limit + grows) of
       Right (Progress c _) → wantedOf both (applied c queued) `shouldBe` [c0, (0, 0, 2)]
+      other → expectationFailure (show other)
+  it "runs an update that leaves fewer bytes under a limit below what the history holds, when its result fits" $ do
+    -- a shaft to a chunk's floor: the one update writes the want below and retires the larger obligation
+    let shaft = shapeGen "a shaft to a chunk's floor" 0 96 (\_ _ → 64) (carved [((8, 8, z), air) | z ← [32 .. 63]])
+        regions = [c0, (0, 0, 1)]
+        env = envsOf shaft regions
+        queued = padded (process env (0, 0, 1) fresh)
+        shrinks = hBytes (hdr queued) - hBytes (hdr (drain env queued))
+        limit = headerBytes + hBytes (hdr queued) - shrinks
+        tight = envsWith (limitsWith (\given → given {specRetainedBytes = toInteger limit})) shaft regions
+    shrinks `shouldSatisfy` (> 0)
+    case stepDiscovery tight (hdr queued) (prov queued) (allowed env) of
+      Right (Progress c _) → do
+        wantedOf env (applied c queued) `shouldBe` [c0]
+        pendingObligations (hdr (applied c queued)) `shouldBe` 0
       other → expectationFailure (show other)
   it "drains a face of a hundred and more disjoint openings within the smallest scratch allowance" $ do
     -- single cells of air on the two sides of the face between chunks 0 and 1, never at one position

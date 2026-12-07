@@ -692,16 +692,25 @@ attempt (M f) = M $ \env p s → case f env p s of
 -- as much as it adds fits a limit already full, and one that grows past it is stopped naming the total it would leave
 -- ('StopRetained'), which a caller can fund. Every other figure is checked at each charge as before. Only a chunk's steps use it.
 netRetained ∷ M a → M a
-netRetained (M f) = M $ \env p s →
+netRetained step = retainedLifted step <* holdRetained StopRetained
+
+-- | Run something with the retained limit lifted, every other figure checked at each charge, and the limit restored after it,
+-- unchecked: the caller holds what follows to it.
+retainedLifted ∷ M a → M a
+retainedLifted (M f) = M $ \env p s →
   let caps = sCaps s
    in case f env p s {sCaps = caps {capRetained = maxBound}} of
         Left stop → Left stop
-        Right (a, s') →
-          let held = s' {sCaps = caps}
-              retained = capBase caps + snd (settleWrites held)
-           in if capRetained caps /= maxBound && retained > capRetained caps
-                then Left (failure (StopRetained retained) held)
-                else Right (a, held)
+        Right (a, s') → Right (a, s' {sCaps = caps})
+
+-- | Hold what the candidate leaves to the retained limit now, stopping with the total when it is over.
+holdRetained ∷ (Int → Stop) → M ()
+holdRetained stop = M $ \_ _ s →
+  let caps = sCaps s
+      retained = capBase caps + snd (settleWrites s)
+   in if capRetained caps /= maxBound && retained > capRetained caps
+        then Left (failure (stop retained) s)
+        else Right ((), s)
 
 -- | The record of the least key above a key: one read, ignoring staged writes.
 nextRecord ∷ Maybe RecordKey → M (Maybe (RecordKey, Record))
@@ -2426,7 +2435,16 @@ stepDiscoveryTraced env hdr0 prov0 allow
 inspectHead ∷ Header → M (Header, Bool, EdgeResult)
 inspectHead hdr = do
   let seqNo = hHead hdr
-  r ← getRec (KeyTodo seqNo)
+  -- the head's read is held to the retained limit as the update it leads to is: a chunk's once, against what it leaves; an
+  -- edit's at once, as every charge of an edit is
+  r ← retainedLifted (getRec (KeyTodo seqNo))
+  case r of
+    Just (RecChunkTodo todo) → inspectChunk hdr seqNo todo
+    _ → holdRetained (StopCapacity CapacityRetainedBytes) >> inspectEdgeTodo hdr seqNo r
+
+-- | 'inspectHead' for an edit's obligation, or a missing or malformed one.
+inspectEdgeTodo ∷ Header → Word64 → Maybe Record → M (Header, Bool, EdgeResult)
+inspectEdgeTodo hdr seqNo r =
   case r of
     -- a closure finished it: the head passes it
     Just (RecTodo (Todo _ 0)) | hRebuilt hdr && hConsumed hdr > 0 → do
@@ -2441,7 +2459,6 @@ inspectHead hdr = do
         else do
           putRec (KeyTodo seqNo) (RecTodo (Todo tile (done + 1)))
           pure (hdr, False, result)
-    Just (RecChunkTodo todo) → inspectChunk hdr seqNo todo
     Nothing → corrupt (MissingObligation seqNo)
     Just _ → corrupt (MalformedRecord (KeyTodo seqNo))
 
