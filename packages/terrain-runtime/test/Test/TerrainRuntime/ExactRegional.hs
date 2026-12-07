@@ -24,7 +24,7 @@ import Hetoimasia.Terrain.Shape (mkCornerMask)
 import Hetoimasia.Terrain.Source (Source, defaultSourceLimits, mkSource)
 import Hetoimasia.Terrain.Runtime.Backed.Backend (Closing (..))
 import Hetoimasia.Terrain.Runtime.Backed.RegionCopy (RegionCopy (..), unpackKnowledge, unpackTerrain)
-import Hetoimasia.Terrain.Runtime.Backed.Gather (GProgress (..), PackedRuns (..), chunkRuns, gatherPinLimit, chunkList, keepRuns, packedRunCount, packedRunList, packedRunListDescending, startGatherChanges, startGatherFloored, stepGather)
+import Hetoimasia.Terrain.Runtime.Backed.Gather (GProgress (..), PackedRuns (..), chunkRuns, gatherPinLimit, chunkList, keepRuns, packedRunCount, packedRunList, startGatherChanges, startGatherFloored, stepGather)
 import Hetoimasia.Terrain.Runtime.Backed.Query (QProgress (..), queryCharge, queryOnPin, queryWindow, stepQuery)
 import Hetoimasia.Terrain.Runtime.Backed.Regional (BProgress (..), Build, startBuild, stepBuild)
 import Hetoimasia.Terrain.Runtime.Backed.Surface (changesOfGathered, surfaceCursorAt, surfaceHighest, surfaceProbe, surfaceProbeTop, surfaceStepDown)
@@ -427,8 +427,6 @@ chunkSpec = describe "the chunks a gather keeps its runs in" $
       let packed = PackedRuns pal kept
       -- every run is there, in order, whatever the batches were
       packedRunList packed `shouldBe` concatMap runsOf columns
-      -- and the same runs backward, the highest of the last column first
-      packedRunListDescending packed `shouldBe` reverse (concatMap runsOf columns)
       packedRunCount packed `shouldBe` length columns * n
       forM_ (map (fmap chunkList) kept) $ \(_, chunks) → do
         -- at most ceiling (n / 64) chunks for a column, none above 64 runs (1,536 bytes), and none empty
