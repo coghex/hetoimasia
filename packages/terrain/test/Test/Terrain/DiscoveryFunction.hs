@@ -6,6 +6,7 @@
 module Test.Terrain.DiscoveryFunction (spec) where
 
 import Control.Exception (evaluate)
+import Control.Monad (forM_)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe)
 import Hetoimasia.Terrain.Cell (Cell (..))
@@ -285,6 +286,41 @@ spec = describe "discovery over a function source" $ do
       case stage 2 of
         Right (PlaceStaged c) → reportPendingAfter (candidateReport c) `shouldBe` 2
         other → expectationFailure ("the replacement under a limit of two: " <> show other)
+    it "marks a covered pocket known through a ramp placed in the sky, which stays open sky and joins nothing" $ do
+      -- open sky from level 15 but in column x 9, which is rock to level 30 with air carved at (9, 8, 20)
+      let beside = shapeGen "a covered cell beside the sky" 0 64 (\x _ → if x == 9 then 30 else 15) (carved [((9, 8, 20), air)])
+          e = envsOf beside [c0]
+          ramp = tile 8 8 20
+          cave = tile 9 8 20
+          -- the ramp rises west, so its void opens east onto the covered cell
+          placed = place e ramp Air (solid "stone" 9) fresh
+          drained = drain e placed
+      classAt e fresh cave `shouldBe` Right (Just (PocketNode (pocket c0 20 8 9)))
+      voidAt e drained cave `shouldBe` Right VoidKnown
+      classAt e drained ramp `shouldBe` Right (Just SkyNode)
+      classAt e drained cave `shouldBe` Right (Just (PocketNode (pocket c0 20 8 9)))
+      namesSky drained `shouldBe` False
+    it "narrows and clears a ramp placed in the sky with no record naming the sky, and replays the records" $ do
+      let t = tile 8 8 20
+          placed = place env t Air (solid "stone" 9) fresh
+          narrowed = narrow env t 1 placed
+          cleared = remove env t narrowed
+      forM_ [narrowed, cleared] $ \r → do
+        namesSky r `shouldBe` False
+        classAt env r t `shouldBe` Right (Just SkyNode)
+        retainedFromRecords (hdr r) (retainedRecords r) `shouldBe` Right r
+      observedValue (queryResolvedCell env (prov narrowed) t) `shouldBe` Right (solid "stone" 1)
+      observedValue (queryResolvedCell env (prov cleared) t) `shouldBe` Right Air
+    it "replaces a block below the lowest stated level without asking for the sky or a chunk" $ do
+      let guarded = shapeGen "guarded" 0 64 (\_ _ → error "the sky level was asked for") (\_ _ _ → error "the ground was asked for")
+          e = envsOf guarded []
+          t = tile 3 3 (-2)
+      -- the source cell below the lowest level is a full block of the generator's ground
+      block ← either (fail . show) pure (observedValue (queryResolvedCell e (prov fresh) t))
+      (block /= Air) `shouldBe` True
+      case stageReplacement e (hdr fresh) (prov fresh) full [CellReplacement t block (solid "stone" 6)] of
+        Right (PlaceStaged c) → evaluate (length (retainedRecords (applied c fresh))) >>= (`shouldSatisfy` (> 0))
+        other → expectationFailure ("the replacement below the lowest level: " <> show other)
     it "answers PlaceInvalid for a final material the source does not declare, before any chunk is asked for" $ do
       let none = envsOf (forbidding [] caves) []
       stageReplacement none (hdr fresh) (prov fresh) full [CellReplacement (tile 20 3 10) stone15 (solid "granite" 15)] `shouldBe` Right PlaceInvalid

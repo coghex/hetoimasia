@@ -974,9 +974,10 @@ readsChunk source (TileCoord x y z) = level >= lowest && level < highest && skyS
     skyStated = sky >= lowest && sky <= highest
 
 -- | Whether an untouched cell is open sky: at or above the highest stated level, or at or above its
--- column's sky level when that is inside the stated levels.
+-- column's sky level when that is inside the stated levels. Below the lowest stated level a cell is
+-- solid, and the sky level is not asked for.
 openSkyAt ∷ GeneratedSource s → TileCoord → Bool
-openSkyAt source (TileCoord x y z) = level >= highest || (skyStated && level >= sky)
+openSkyAt source (TileCoord x y z) = level >= lowest && (level >= highest || (skyStated && level >= sky))
   where
     level = toInteger (axisValue z)
     lowest = generatedLowest source
@@ -1489,6 +1490,7 @@ stageEdit work decide env hdr prov0 allow tile@(TileCoord ax ay az) =
           born ← if hReplaced hdr then (\rev → Just (BornNode rev tile)) <$> nextContent hdr else pure Nothing
           above ← if z + 1 < topExclusive then floorRun col (z + 1) else pure Nothing
           oldNode ← nodeOf tile held 0
+          implied ← impliedNode tile
           -- an exact cell's level returns to its source cell when the edit makes that cell, so it reads the source
           exactSource ← case cover of
             Just (_, _, RunValue (BodyExact _) _) → Just <$> sourceCellOf tile
@@ -1518,7 +1520,8 @@ stageEdit work decide env hdr prov0 allow tile@(TileCoord ax ay az) =
                 Nothing → Just (case payload of ReplaceAir → BodyAir; ReplaceMask mask → BodyMask mask)
               hasVoid = not (null (cellComponents (cellOpenings final)))
               airAbove = [airNode col lo run | (lo, _, run@(RunValue BodyAir _)) ← aboveRun]
-              named node = if node == CellNode col z then Nothing else Just node
+              -- a run names its void only when its key does not imply it, so no run names open sky ('impliedNode')
+              named node = if node == implied then Nothing else Just node
           -- the level's own source void is looked up only where the answer decides the run: a level
           -- that reads its source cell and keeps the void it held
           sourceNode ← if isNothing body && hasVoid && isJust oldNode then sourceNodeOf tile 0 else pure Nothing
@@ -1530,13 +1533,15 @@ stageEdit work decide env hdr prov0 allow tile@(TileCoord ax ay az) =
                       -- after a closure a void with none to keep may lie where one was cut apart:
                       -- it is a class of its own until discovery reaches it through its faces
                       beside = if hRebuilt hdr && isNothing oldNode then [] else airBelow <> airAbove
-                   in (Just node, Just (PieceAir node), [n | n ← beside <> maybe [] pure oldNode, n /= node])
+                      -- air left in open sky is the sky: the level reads its source cell, which is that air
+                      piece = if node == SkyNode then Nothing else Just (PieceAir node)
+                   in (Just node, piece, [n | n ← beside <> maybe [] pure oldNode, n /= node])
                 Just other
                   | hasVoid →
                       let keeps = isJust cover || hReplaced hdr
                           node = case oldNode of
                             Just x | keeps → x
-                            _ → fromMaybe (CellNode col z) born
+                            _ → fromMaybe implied born
                           absorbed = case oldNode of
                             Just x | not keeps → [x]
                             _ → []
@@ -1551,7 +1556,7 @@ stageEdit work decide env hdr prov0 allow tile@(TileCoord ax ay az) =
                         then (sourceNode, Nothing, [])
                         else (Just x, Just (PieceRun (RunValue BodySource (Just x))), [])
                   | otherwise →
-                      let node = fromMaybe (CellNode col z) born
+                      let node = fromMaybe implied born
                        in (Just node, Just (PieceRun (RunValue BodySource (Just node))), [])
               pieces =
                 sortOn
