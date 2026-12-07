@@ -432,11 +432,16 @@ replaySpec = describe "records and replay" $ do
     with [(KeyProcessed outside, RecProcessed 1)] h `shouldBe` Left (MalformedRecord (KeyProcessed outside))
     with [(KeyWanted outside, RecWanted)] h `shouldBe` Left (MalformedRecord (KeyWanted outside))
     with (queuedFor outside) tail' `shouldBe` Left (MalformedRecord (KeyTodo (hTail h)))
-    -- chunk 0 opens east onto chunk 1, which opens west: a comparison of that face is legitimate at a position, never past every list
+    -- chunk 0 opens east onto chunk 1, which opens west: a comparison of that face is legitimate at a position among the face's
+    -- 512 cells, never past them, and an obligation with no face left and nothing to settle has no work
     let east = 4
-        comparing at = [(KeyTodo (hTail h), RecChunkTodo (ChunkTodo (regionAt c0) east east at))]
+        todoOf left at = [(KeyTodo (hTail h), RecChunkTodo (ChunkTodo (regionAt c0) east left at))]
+        comparing = todoOf east
     with (comparing 0) tail' `shouldSatisfy` isRight
+    with (comparing 511) tail' `shouldSatisfy` isRight
+    with (comparing 512) tail' `shouldBe` Left (MalformedRecord (KeyTodo (hTail h)))
     with (comparing maxBound) tail' `shouldBe` Left (MalformedRecord (KeyTodo (hTail h)))
+    with (todoOf 0 0) tail' `shouldBe` Left (MalformedRecord (KeyTodo (hTail h)))
     -- a comparison with a chunk not processed: chunk 0 of a sealed cave opens east, and chunk 1 was never processed
     let alone = processAll (envsOf sealedAcross [c0, c1]) [c0] fresh
         ha = hdr alone
@@ -478,6 +483,17 @@ limitsSpec = describe "limits" $ do
         stateOf env (applied c asked) c0 `shouldBe` Right ChunkProcessed
         wantedOf env (applied c asked) `shouldBe` []
       other → expectationFailure (show other)
+  it "refuses a chunk whose record would overflow a retained limit already full, naming the bytes it would leave and the limit" $ do
+    let env = envsOf sealedAcross [c0, c1]
+        start = padded fresh
+        limit = headerBytes + hBytes (hdr start)
+        full = envsWith (limitsWith (\given → given {specRetainedBytes = toInteger limit})) sealedAcross [c0, c1]
+        -- chunk 0 opens east onto chunk 1, never processed: it records the chunk and queues nothing
+        grows = entryBytes (KeyProcessed (regionAt c0)) (RecProcessed 0)
+    case staged env c0 start of
+      Right (ChunkStaged c) → hBytes (hdr (applied c start)) `shouldBe` hBytes (hdr start) + grows
+      other → expectationFailure (show other)
+    staged full c0 start `shouldBe` Left (CapacityBlocked CapacityRetainedBytes (limit + grows) limit)
   it "drains a face of a hundred and more disjoint openings within the smallest scratch allowance" $ do
     -- single cells of air on the two sides of the face between chunks 0 and 1, never at one position
     let chequered = caves "a chequered face" ([(15, y, z) | y ← [0 .. 15], z ← [0 .. 12], even (y + z)] <> [(16, y, z) | y ← [0 .. 15], z ← [0 .. 12], odd (y + z)])
@@ -562,11 +578,13 @@ oracleSpec = describe "irregular ground" $
         expected = floodKnown sky contentAt window
         separately = floodKnown sky contentAt (Window (0, 16) (0, 16) (0, 32)) <> floodKnown sky contentAt (Window (16, 32) (0, 16) (0, 32))
         voids = [c | c@(x, y, z) ← [(x, y, z) | x ← [0 .. 31], y ← [0 .. 15], z ← [0 .. 31]], z < sky x y, contentAt c /= CBlock]
-        known = Set.fromList [c | c ← voids, voidAt env done c == Right VoidKnown]
+        -- every covered void answers, known exactly when the flood reaches it
+        wrong = [(c, got) | c ← voids, let got = voidAt env done c, got /= Right (if c `Set.member` expected then VoidKnown else VoidUnknown)]
     -- the ground is worth the comparison: the face between the chunks makes known space that neither chunk knows alone
     (Set.size separately < Set.size expected) `shouldBe` True
     (length voids > Set.size expected) `shouldBe` True
-    known `shouldBe` expected
+    expected `Set.isSubsetOf` Set.fromList voids `shouldBe` True
+    wrong `shouldBe` []
 
 -- ---------------------------------------------------------------------------
 -- The recipe

@@ -56,7 +56,7 @@ module Hetoimasia.Terrain.Internal.Discovery.Records
   , faceBit
   , faceBits
   , compareBits
-  , chunkPositions
+  , chunkTodoPlausible
   , settleTop
   , settleBottom
   , Authority (..)
@@ -73,11 +73,11 @@ module Hetoimasia.Terrain.Internal.Discovery.Records
   ) where
 
 import Data.Int (Int64)
-import Data.Bits (shiftL, (.&.), (.|.))
+import Data.Bits (complement, countTrailingZeros, popCount, shiftL, (.&.), (.|.))
 import Data.Word (Word16, Word64, Word8)
 import Hetoimasia.Terrain.Changes (ChangeRun (..), Replacement (..))
 import Hetoimasia.Terrain.Coordinate (RegionCoord, TileCoord (..))
-import Hetoimasia.Terrain.Geometry (FaceKind)
+import Hetoimasia.Terrain.Geometry (FaceKind (..))
 import Hetoimasia.Terrain.Opening (cellFaces)
 import Hetoimasia.Terrain.Internal.Cell (Cell, Column)
 import Hetoimasia.Terrain.Internal.Connectivity.Index (Axis, ComponentKey)
@@ -249,15 +249,27 @@ faceBit face = case lookup face (zip cellFaces [0 ..]) of
   Just i → 1 `shiftL` i
   Nothing → 0
 
--- | The mask of a list of faces.
+-- | The mask of a list of faces, accumulated strictly, so a long list is walked in constant space.
 faceBits ∷ [FaceKind] → Word8
-faceBits = foldr ((.|.) . faceBit) 0
+faceBits = foldl' (\mask face → mask .|. faceBit face) 0
 
--- | One more than the greatest position a chunk obligation can hold. No list the position indexes is as long: the pockets a
--- chunk settles each hold a cell of its 8,192, and the connecting pairs across a face each need two openings that overlap there,
--- which a face of at most 512 cells a side has fewer of. A position at or past it is malformed whatever the ground.
-chunkPositions ∷ Word16
-chunkPositions = 8192
+-- | Whether a chunk obligation can be one whatever the ground: the faces left to compare are among those it compares, and its
+-- position lies within what the list it indexes can hold. While a face is compared that is the face's cells (512 on a wall, 256
+-- on the top or bottom): two pockets that connect across the face share at least one of its cells, and a cell holds one pocket
+-- a side. Once no face is left, it settles pockets, each with an opening on a face it settles, so fewer than 256 for each of
+-- those; an obligation with no face left and none to settle has no work and would have been retired.
+chunkTodoPlausible ∷ ChunkTodo → Bool
+chunkTodoPlausible (ChunkTodo _ faces left at)
+  | left .&. complement (compareBits faces) /= 0 = False
+  | left /= 0 = case drop (countTrailingZeros left) cellFaces of
+      face : _ → fromIntegral at < faceCells face
+      [] → False
+  | otherwise = fromIntegral at < 256 * popCount (faces .&. (settleTop .|. settleBottom))
+  where
+    faceCells ∷ FaceKind → Int
+    faceCells TopFace = 256
+    faceCells BottomFace = 256
+    faceCells _ = 512
 
 -- | The faces of an obligation's mask that are compared.
 compareBits ∷ Word8 → Word8

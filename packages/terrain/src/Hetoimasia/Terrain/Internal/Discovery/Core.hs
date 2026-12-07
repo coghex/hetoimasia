@@ -2115,7 +2115,7 @@ stageChunkTraced ∷ Env → Header → Provider → Allowance → RegionCoord �
 stageChunkTraced env hdr prov0 allow region
   | not (isFunctionEnv env) = (Right ChunkOverRecipe, noReads)
   | otherwise = case runM chunkM env prov (emptyS caps) of
-      Left (Failure (StopCapacity cap _) _ _ rs) → (Left (uncurry (CapacityBlocked cap) (figures cap)), rs)
+      Left (Failure (StopCapacity cap needed) _ _ rs) → (Left (uncurry (CapacityBlocked cap) (figures cap needed)), rs)
       Left (Failure (StopMissing k) _ _ rs) → (Right (ChunkSuspended k), rs)
       Left (Failure (StopCorrupt i) _ _ rs) → (Left (Corrupt i), rs)
       Left (Failure StopOverflow _ _ rs) → (Left AuthorityOverflow, rs)
@@ -2127,8 +2127,10 @@ stageChunkTraced env hdr prov0 allow region
     prov = prov0 {providerRebuilt = hRebuilt hdr}
     caps = capsOf limits allow hdr
     -- staging a chunk is held to an edit's figures
-    figures CapacityObligations = (fromIntegral (pendingObligations hdr) + 1, limitPendingObligations limits)
-    figures cap = capacityFigures WorkRemoval limits caps cap
+    figures CapacityObligations _ = (fromIntegral (pendingObligations hdr) + 1, limitPendingObligations limits)
+    -- the retained bytes the candidate would leave, which a caller can fund
+    figures CapacityRetainedBytes needed = (needed, capRetained caps)
+    figures cap _ = capacityFigures WorkRemoval limits caps cap
     tailSeq = hTail hdr
     settleBit TopFace = settleTop
     settleBit BottomFace = settleBottom
@@ -2204,7 +2206,7 @@ stageChunkTraced env hdr prov0 allow region
 -- what the update leaves.
 inspectChunk ∷ Header → Word64 → ChunkTodo → M (Header, Bool, EdgeResult)
 inspectChunk hdr seqNo todo@(ChunkTodo region faces left at) = do
-  when (left .&. complement (compareBits faces) /= 0 || at >= chunkPositions) (corrupt (MalformedRecord (KeyTodo seqNo)))
+  unless (chunkTodoPlausible todo) (corrupt (MalformedRecord (KeyTodo seqNo)))
   askEnv >>= \e → case envGround e of
     RecipeGround _ → corrupt RecipeOnly
     FunctionGround _ ground → do
@@ -2562,8 +2564,8 @@ retainedFromRecords h entries = do
       (KeyTodo _, RecTodo (Todo _ done)) | done < edgeCount && (done >= 1 || hRebuilt h) → Right ()
       (KeyArea lo, RecArea hi node) | hRebuilt h && areaBounds lo hi && rebuiltName node && nodeAllowed node → Right ()
       -- the chunk records are a function source's, and a closure is a recipe's: no history holds both
-      (KeyTodo _, RecChunkTodo (ChunkTodo region faces left at))
-        | not (hRebuilt h) && regionSupported region && faces /= 0 && left .&. complement (compareBits faces) == 0 && at < chunkPositions → Right ()
+      (KeyTodo _, RecChunkTodo todo@(ChunkTodo region faces _ _))
+        | not (hRebuilt h) && regionSupported region && faces /= 0 && chunkTodoPlausible todo → Right ()
       (KeyProcessed region, RecProcessed opens) | not (hRebuilt h) && regionSupported region && opens < 64 → Right ()
       (KeyWanted region, RecWanted) | not (hRebuilt h) && regionSupported region → Right ()
       _ → Left (MalformedRecord k)
