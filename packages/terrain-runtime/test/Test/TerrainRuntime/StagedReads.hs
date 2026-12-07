@@ -9,7 +9,7 @@ module Test.TerrainRuntime.StagedReads (spec) where
 
 import Control.Concurrent.STM
 import Control.Exception (finally)
-import Control.Monad (forM_, void)
+import Control.Monad (forM_, void, when)
 import Data.IORef (IORef, newIORef, readIORef)
 import Hetoimasia.Terrain.Cell (Cell (..), zRangeHi, zRangeLo)
 import Hetoimasia.Terrain.Coordinate (RegionCoord, TileCoord, axisValue, decomposeTile)
@@ -26,6 +26,7 @@ import Hetoimasia.Terrain.Residency
   , bankLedger
   , coverageTile
   , limitHoldRegions
+  , modelHolds
   , modelInterests
   , modelRequests
   , slotInUse
@@ -252,6 +253,43 @@ spec = describe "A staged read waiting for its grant" $ forM_ [False, True] $ \p
       preparedOncePerStaging r
       settleChecks svc
 
+  -- a host whose prepared settlement keeps only the version the snapshot pinned, as a production host's may, and never takes it
+  when preparing $
+    it "settles a regional snapshot at the footprint its staged read kept, for a host whose preparation keeps only the pinned version, as for one settling directly; retired untaken, it gives every credit back" $
+      withService defaultConfig $ \svc → do
+        (_, lease) ← openMain svc "main"
+        -- the footprint of the same region's snapshot at the same version, settled directly and taken
+        direct ← reader svc False
+        directRequest ← okOf (regionsWith svc (readerEndpoint direct) lease [region 0 0 0])
+        staged direct
+        expected ← granted direct >>= \case
+          Succeeded (ARegions borrow) → flip finally (releaseRegionBorrow svc borrow) $ do
+            atomically (takeSTM svc directRequest) >>= (`shouldBe` Taken)
+            pure (regionSnapshotFootprint (regionBorrowSnapshot borrow))
+          other → expectationFailure ("settled as " <> show other) >> fail "unreachable"
+        drained svc lease
+        atStart ← atomically (held svc)
+        host ← newHost False
+        label ← newTVarIO Nothing
+        let labelling =
+              (hostEndpoint svc Nothing host)
+                { endpointPrepare = Just $ \case
+                    ARegions borrow → PreparedSettlement (regionSnapshotContentRevision (regionBorrowSnapshot borrow)) (writeTVar label . Just)
+                    other → error ("prepared an answer of another kind: " <> show other)
+                }
+        request ← okOf (regionsWith svc labelling lease [region 0 0 0])
+        waitFor (readTVar (hostReady host) >>= check . (>= 1))
+        (pinned, _) ← contentOf svc lease
+        grant host
+        waitFor (readTVar label >>= maybe retry pure) >>= (`shouldBe` pinned)
+        -- settled untaken: its charge is the footprint its staged read kept
+        map regionalChargeFootprint <$> atomically (inspectRegionalSTM svc) >>= (`shouldBe` [Just expected])
+        retire svc request
+        drained svc lease
+        atomically (held svc) >>= (`shouldBe` atStart)
+        atomically (usageSTM svc) >>= (`shouldBe` [])
+        settleChecks svc
+
   forM_ waitingReads $ \(Waiting name submit regions) →
     it ("gives back every credit, cancelled while it waits, charged meanwhile for its regions: " <> name <> ", " <> hostOf preparing) $
       withServiceUsing funded alwaysAdmitting noProbe $ \svc → do
@@ -274,9 +312,9 @@ spec = describe "A staged read waiting for its grant" $ forM_ [False, True] $ \p
   where
     -- the default bank cannot reserve a snapshot of the default cap's regions: this one can
     funded = defaultConfig {configRetainedBytes = configRetainedBytes defaultConfig + regionSnapshotReservation (fromIntegral (limitHoldRegions (configLimits defaultConfig)))}
-    -- every credit a read can hold: the model's command slots and staging bank, the retained bank, and the regional charges
+    -- every credit a read can hold: the model's command slots, staging bank and holds, the retained bank, and the regional charges
     held svc = do
       model ← inspectModelSTM svc
       (retained, _) ← inspectRetainedChargesSTM svc
       regional ← inspectRegionalSTM svc
-      pure (slotInUse model CommandSlot, ledgerReserved (bankLedger model StagingBank), retained, length regional)
+      pure (slotInUse model CommandSlot, ledgerReserved (bankLedger model StagingBank), length (modelHolds model), retained, length regional)
