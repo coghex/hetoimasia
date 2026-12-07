@@ -37,10 +37,12 @@ module Hetoimasia.Terrain.Internal.Generated
   , generatedMaterialList
   , generatedLowest
   , generatedHighest
+  , generatedSky
 
     -- * Packed chunks
   , PackedChunk
   , chunkRegion
+  , packedRuns
   , ChunkFailure (..)
   , packChunk
   , Chunks
@@ -206,6 +208,10 @@ generatedLowest = toInteger . gsLowest
 generatedHighest ∷ GeneratedSource s → Integer
 generatedHighest = toInteger . gsHighest
 
+-- | The function's own sky level of a column, as the function states it, whether or not it is inside the stated levels.
+generatedSky ∷ GeneratedSource s → Column → Integer
+generatedSky = gsSky
+
 -- | Make a function source, or the first refusal, and give it to the continuation under a brand of its own: a type @s@ that
 -- the continuation cannot name, so what it makes with the source ('packChunk', 'holdChunk', 'holding') cannot be mixed with another
 -- source's. See 'mkGenerated' for the refusals.
@@ -272,6 +278,14 @@ data PackedChunk s = PackedChunk
   }
 
 type role PackedChunk nominal
+
+-- | One column of a chunk, by its index @localX * 16 + localY@, as its runs from the bottom: each run's exclusive end, as an
+-- offset from the chunk's bottom, and its cell. They cover all 32 levels, and adjacent runs hold different cells.
+packedRuns ∷ PackedChunk s → Int → [(Int, Cell)]
+packedRuns chunk index = go (chunkColumns chunk ! index)
+  where
+    go NoRuns = []
+    go (Runs end cell later) = (end, cell) : go later
 
 -- | The packed chunks a caller holds, by region.
 newtype Chunks s = Chunks (Map RegionCoord (PackedChunk s))
