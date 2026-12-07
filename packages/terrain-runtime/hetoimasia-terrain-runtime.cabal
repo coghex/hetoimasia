@@ -247,6 +247,7 @@ test-suite terrain-runtime-tests
         Test.TerrainRuntime.Regional
         Test.TerrainRuntime.Revalidation
         Test.TerrainRuntime.Sealing
+        Test.TerrainRuntime.StagedReads
         Test.TerrainRuntime.Usage
         Test.TerrainRuntime.WaitingFootprint
         Test.TerrainRuntime.Spec
