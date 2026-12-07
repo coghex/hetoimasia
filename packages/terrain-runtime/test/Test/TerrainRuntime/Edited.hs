@@ -13,7 +13,7 @@ import Data.Word (Word64)
 import qualified Data.Map.Strict as Map
 import Hetoimasia.Terrain.Cell (Cell (..), MaterialId, mkMaterialId)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..))
-import Hetoimasia.Terrain.Residency (LimitsSpec (..), Revision (..), modelRegions, regionCoord, regionGeneration, regionLastUse)
+import Hetoimasia.Terrain.Residency (Bank (StagingBank), BusyReason (BankFull), LimitsSpec (..), Revision (..), modelRegions, regionCoord, regionGeneration, regionLastUse)
 import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Runtime.Receipt
 import Hetoimasia.Terrain.Runtime.Settlement
@@ -39,6 +39,7 @@ spec = describe "Whether regions were edited" $ do
   sealing
   coherence
   retainedBank
+  admittedAtItsCharge
   heldAtCap
   cancelled
   residencyAndRevisions
@@ -302,6 +303,33 @@ retainedBank =
       bankHeld svc >>= (`shouldBe` base)
       settleChecks svc
 
+-- | Admission takes the charge its host's settlement selects: with 256 bytes free a one-region read is admitted when its host settles
+-- directly and refused when its host prepares, which 384 bytes admit.
+admittedAtItsCharge ∷ Spec
+admittedAtItsCharge =
+  it "admits a one-region read in 256 free bytes when its host settles directly, refuses it when its host prepares, and admits that in 384" $ do
+    let setup svc = snd <$> openMain svc "main"
+    base ← withService defaultConfig $ \svc → setup svc >> bankHeld svc
+    let submitted preparing free = withService defaultConfig {configRetainedBytes = fromInteger (sum (map snd base)) + free} $ \svc → do
+          lease ← setup svc
+          bankHeld svc >>= (`shouldBe` base)
+          host ← newHost True
+          outcome ← editedWith svc (endpointOf preparing svc host) lease [edited']
+          case outcome of
+            Left refused → pure (Just refused)
+            Right _ → do
+              waitFor (readTVar (hostSettled host) >>= check . not . null)
+              settledOf host >>= \case
+                [Succeeded (AEdited answer)] → says answer [edited'] `shouldBe` [Just False]
+                other → expectationFailure ("a settlement of the request: " <> show (length other))
+              settleChecks svc
+              pure Nothing
+    let used = fromInteger (sum (map snd base))
+    submitted False 256 `shouldReturn` Nothing
+    -- the retained bank's capacity refusal, for the record of one region and the preparing host's unit
+    submitted True 256 `shouldReturn` Just (RefusedBusy (BusyModel (BankFull StagingBank (used + 256) used 384)))
+    submitted True 384 `shouldReturn` Nothing
+
 -- | What the walk of a request's record leaves out: the endpoint, the constants and the values every request shares.
 skipped ∷ [String]
 skipped = ["Endpoint", "Done", "False", "True", "[]", "Nothing", "FlagsEnd"]
@@ -372,7 +400,8 @@ heldWhileDelivering preparing regions = withService defaultConfig $ \svc → do
 -- | What a cancelled read's build still holds stays charged until the build has drained.
 cancelled ∷ Spec
 cancelled = describe "a cancelled read" $ do
-  it "decides a cancellation at once but keeps the request's record charged until its read in flight has drained" $ do
+  forM_ [False, True] $ \preparing →
+   it ("decides a cancellation at once but keeps the request's record charged until its read in flight has drained" <> (if preparing then ", its host preparing the settlement" else "")) $ do
     storage ← H.newProbe
     withServiceSeam quiet defaultConfig alwaysAdmitting noProbe (H.seamFor storage) $ \svc → do
       (_, lease) ← openMain svc "main"
@@ -382,12 +411,12 @@ cancelled = describe "a cancelled read" $ do
       firstRead ← H.addGateOnce storage (\case OpReadAt {} → True; _ → False)
       flip finally (H.openGate firstRead) $ do
         host ← newHost True
-        request ← okOf (editedWith svc (hostEndpoint svc Nothing host) lease [edited', above])
+        request ← okOf (editedWith svc (endpointOf preparing svc host) lease [edited', above])
         H.awaitReached firstRead 1
         cancel svc request >>= (`shouldBe` CancelWon)
         settledOf host >>= (`shouldBe` [Cancelled])
         -- decided; the read still holds the regions it names and what it has found, so its record stays charged
-        sum . map snd <$> bankHeld svc >>= (`shouldBe` base + toInteger (chargeFor 2))
+        sum . map snd <$> bankHeld svc >>= (`shouldBe` base + toInteger (chargeFor 2 + if preparing then 128 else 0))
         inspectInvariants svc >>= (`shouldBe` [])
         H.openGate firstRead
         waitDrain (backedAtRestSTM svc >>= check)
