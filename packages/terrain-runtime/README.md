@@ -483,8 +483,8 @@ the one committed version it was read from (`editedContent`) and one yes or no f
   answers yes when that number is not zero. Restoring a cell to its source cell deletes its run, so a region whose last changed cell is
   restored answers no.
 * **Where the count lives.** One record for each region that has a nonzero count, in the links tree, beside the records it is made of
-  (see [the indexes](#the-indexes)). `applyWrites`, the one place a write of a run is applied, reads the old run and the new one and moves the
-  count of each region by the levels in which they differ, in the same plan: an explicit edit, a closure's candidate and a closure's re-stored
+  (see [the indexes](#the-indexes)). `applyWrites`, the one place a write of a run is applied, reads the old run and the new one and nets the
+  levels they put under a run and take from one, for each column, into the count of each region that changes, in the same plan: an explicit edit, a closure's candidate and a closure's re-stored
   runs all keep it exact, and every committed version holds the counts of its own runs. A reader pinned at a version reads that version's counts.
 * **Residency is not asked.** The answer is one point lookup of the region's count in the edit file, so it is the same for a region that is
   resident, was evicted or was never loaded. The read demands nothing of the model: it loads no region, discovers nothing, and changes no
@@ -1092,7 +1092,7 @@ kept as one record of the links tree: the key is the tag `0x05`, the region's th
 the count as two little-endian bytes, 1 to 8,192; a region with none has no record. It is not a `RecordKey`: it is the store's own, never
 returned by a traversal and never part of a candidate's logical byte total, and the ranged reads and the closure's reads of the links tree stop
 before it. A region's coordinates must name supported tiles, and a count outside its range or a key of another shape is a malformed page.
-A write of a run that would span more than 65,536 regions is `MalformedWrite`.
+The levels a transaction's writes put under a run and take from one are summed for each column before any region is named, so a split or a join of a long run moves its levels without changing a count; a transaction that would change the count of more regions than a plan may write records (192, the worst charge's `3 * maxBatchUpdates` write premise; a count is one record write) is `MalformedWrite`, a write no plan could carry.
 
 `planReplacement` plans the replacement of one or two observed cells by their exact final cells as one candidate, in one transaction, so one
 committed version carries the pair and no pinned reader sees half of it. It resolves both entries against one committed version, decides the local
