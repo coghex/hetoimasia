@@ -52,7 +52,8 @@ data Case = Case
   , caseSnapshot ∷ Int
   -- ^ The regions a regional snapshot holds, none for another read.
   , caseAnswer ∷ [(String, Int)]
-  -- ^ The constructors of the staged answer the walk must reach, and how many of each: the answer's own once, and a column's runs.
+  -- ^ The constructors of the staged answer the walk must reach, and how many of each: the answer's own once, a cell's solid value
+  -- (which the arena's source may hold too), and a column's runs.
   , caseReached ∷ Answer → Expectation
   , caseBound ∷ Word64
   -- ^ The most the record keeps for a host that settles directly, by the staged-read design; a preparing host's is 24 bytes more
@@ -71,7 +72,7 @@ spec = describe "A staged read's record, waiting for its host's grant" $
 -- known of a cell have one size.
 cases ∷ [Case]
 cases =
-  [ Case "a cell" soilOverStone (\svc ep lease → cellWith svc ep lease (tile 3 3 0)) 1 0 [("ACell", 1)] (\case ACell _ → pure (); other → unexpected other) 256
+  [ Case "a cell" soilOverStone (\svc ep lease → cellWith svc ep lease (tile 3 3 0)) 1 0 [("ACell", 1), ("CornerSolid", 1)] (\case ACell _ → pure (); other → unexpected other) 256
   , Case "a surface" soilOverStone (\svc ep lease → surfaceWith svc ep lease (column 3 3)) 1 0 [("ASurface", 1)] (\case ASurface _ → pure (); other → unexpected other) 272
   , Case "what is known of a cell" soilOverStone (\svc ep lease → knowledgeWith svc ep lease (tile 3 3 0)) 1 0 [("AKnowledge", 1)] (\case AKnowledge _ → pure (); other → unexpected other) 264
   , Case "a column of one level" soilOverStone (\svc ep lease → columnWith svc ep lease (column 3 3) (range 0 1)) 1 0 [("AColumn", 1), ("Run", 1)] (columnReached (0, 1) 1) (columnBound 1)
@@ -157,7 +158,8 @@ measured preparing c = withServiceUsing funded alwaysAdmitting noProbe $ \svc �
       <*> inspectModelSTM svc <*> inspectRetainedChargesSTM svc <*> inspectRegionalSTM svc <*> usageSTM svc
   settledOf host >>= (`shouldBe` [])
   record ← maybe (fail (caseName c <> ": no record while it waits")) (evaluate . snd) found
-  palette ← maybe (fail (caseName c <> ": no arena while it waits")) (pure . viewPalette) arena
+  -- the palette itself, evaluated, so that what the walk leaves out is what the palette holds and nothing the arena holds beside it
+  palette ← maybe (fail (caseName c <> ": no arena while it waits")) (evaluate . viewPalette) arena
   walked ← retainedDataBeside skipped (["PreparedSettlement"] <> dropped <> map fst (caseAnswer c)) palette record
   retThunks walked `shouldBe` 0
   -- the walk reached the staged answer, at the size claimed, once, through the one form of delivery its host selected; it reached no

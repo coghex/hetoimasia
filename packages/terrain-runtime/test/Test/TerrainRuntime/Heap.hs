@@ -61,13 +61,18 @@ retainedData skip count value = performMajorGC >> walk (Root skip count True (as
 
 -- | 'retainedData' of a value beside one it refers to and does not own (an arena's palette, whose material names an answer refers to):
 -- whatever is reachable from @shared@ is neither counted nor entered, so what is counted is what the value alone keeps alive. Both are
--- walked after the one collection.
+-- walked after the one collection. @shared@ is evaluated first and its walk must reach no thunk: an unevaluated one (a selector of a
+-- record, say) could reach far beyond the shared value, and what it reached would go uncounted.
 retainedDataBeside ∷ [String] → [String] → b → a → IO Retained
 retainedDataBeside skip count shared value = do
+  ready ← evaluate shared
   performMajorGC
-  (seen, claimed, _) ← walkWith (IntMap.empty, []) (Root skip [] True (asBox shared))
-  (_, _, r) ← walkWith (seen, claimed) (Root skip count True (asBox value))
-  pure r
+  (seen, claimed, beside) ← walkWith (IntMap.empty, []) (Root skip [] True (asBox ready))
+  if retThunks beside /= 0
+    then fail ("retainedDataBeside: the shared value reaches " <> show (retThunks beside) <> " unevaluated closures")
+    else do
+      (_, _, r) ← walkWith (seen, claimed) (Root skip count True (asBox value))
+      pure r
 
 -- | One sample of several values that are all ready to be read: one major collection, then each walked as
 -- 'retainedBy' walks it. A walk forces nothing and each counts on its own, so a closure two roots share is
