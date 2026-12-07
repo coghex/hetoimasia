@@ -64,6 +64,16 @@
 -- whole-component readers answer 'UnknownComponent', and a region is planned cell by cell.
 -- A record may name a pocket; replay checks the name's shape ('pocketNameValid').
 --
+-- = Processing a chunk
+--
+-- 'stageChunk' processes one chunk of a function source, staged like an edit, and changes no terrain. A chunk is recorded as
+-- processed ('KeyProcessed', with the faces its pockets open on) exactly when one of its pockets has an opening on a face, or it
+-- was wanted; any other chunk stores nothing. Its obligation, in the queue edits use, compares each face it shares with a chunk
+-- processed before it where both open, joining hidden pockets that connect across it and making known a hidden one that meets a
+-- known one (known space is never joined), and then settles each of its pockets that opens onto an unprocessed chunk above or
+-- below: a known one makes that chunk wanted ('KeyWanted'). Only the untouched ground's pocket answers decide which pockets
+-- connect. 'queryChunk' and 'queryWanted' read those records. The package README states the contract.
+--
 -- = The forest
 --
 -- A node is a source component ('SrcNode'), a run of air levels of one column
@@ -345,6 +355,7 @@ module Hetoimasia.Terrain.Discovery
   , Root (..)
   , Todo (..)
   , edgeCount
+  , ChunkTodo (..)
   , Authority (..)
   , Header (..)
   , pendingObligations
@@ -382,6 +393,9 @@ module Hetoimasia.Terrain.Discovery
   , stageReplacement
   , stageReplacementTraced
   , replacementSeals
+  , ChunkOutcome (..)
+  , stageChunk
+  , stageChunkTraced
   , Halt (..)
   , Step (..)
   , stepDiscovery
@@ -453,6 +467,10 @@ module Hetoimasia.Terrain.Discovery
   , queryCellClass
   , ObligationState (..)
   , queryObligation
+  , ChunkState (..)
+  , queryChunk
+  , WantedPage (..)
+  , queryWanted
 
     -- * Regions
   , regionColumns

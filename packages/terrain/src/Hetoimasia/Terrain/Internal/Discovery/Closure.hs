@@ -338,6 +338,10 @@ stepClosureWithin most env hdr prov0 work allow = case envRecipe env of
         StopWork k → (Right (ClosureSuspended (MissingPrivate k) (written s)), rs)
         StopCorrupt integrity → (Left (Corrupt integrity), rs)
         StopOverflow → (Left AuthorityOverflow, rs)
+        -- only a chunk's steps are held to the retained limit once; a closure runs none
+        StopRetained needed
+          | units > 0 → (Right (advanced s), rs)
+          | otherwise → (Left (CapacityBlocked CapacityRetainedBytes needed (available CapacityRetainedBytes)), rs)
     advanced s = ClosureAdvanced (written s)
     written s = Map.toAscList (sWork s)
     available = \case

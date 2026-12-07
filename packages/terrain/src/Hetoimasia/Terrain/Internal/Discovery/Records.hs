@@ -14,6 +14,9 @@
 --                          -> 'RecChild' parent  a member pointing toward its root
 -- 'KeyTodo' sequence       -> 'RecTodo' todo     one removal's unfinished connections
 -- 'KeyArea' lower          -> 'RecArea' upper n  a box of source cells a closure gave a class
+-- 'KeyTodo' sequence       -> 'RecChunkTodo' t   one processed chunk's unfinished comparisons and settlements
+-- 'KeyProcessed' region    -> 'RecProcessed' f   a chunk of a function source recorded as processed: its faces with openings
+-- 'KeyWanted' region       -> 'RecWanted'        a chunk asked for and not processed
 -- @
 --
 -- A history holds areas only once a closure has rebuilt it ('hRebuilt'). A tile that no run covers
@@ -49,6 +52,13 @@ module Hetoimasia.Terrain.Internal.Discovery.Records
   , Root (..)
   , Todo (..)
   , edgeCount
+  , ChunkTodo (..)
+  , faceBit
+  , faceBits
+  , compareBits
+  , chunkTodoPlausible
+  , settleTop
+  , settleBottom
   , Authority (..)
   , Header (..)
   , pendingObligations
@@ -63,9 +73,12 @@ module Hetoimasia.Terrain.Internal.Discovery.Records
   ) where
 
 import Data.Int (Int64)
-import Data.Word (Word64, Word8)
+import Data.Bits (complement, countTrailingZeros, popCount, shiftL, (.&.), (.|.))
+import Data.Word (Word16, Word64, Word8)
 import Hetoimasia.Terrain.Changes (ChangeRun (..), Replacement (..))
 import Hetoimasia.Terrain.Coordinate (RegionCoord, TileCoord (..))
+import Hetoimasia.Terrain.Geometry (FaceKind (..))
+import Hetoimasia.Terrain.Opening (cellFaces)
 import Hetoimasia.Terrain.Internal.Cell (Cell, Column)
 import Hetoimasia.Terrain.Internal.Connectivity.Index (Axis, ComponentKey)
 import Hetoimasia.Terrain.Internal.Generated (regionSupported)
@@ -185,6 +198,10 @@ data RecordKey
   | KeyLink !Node
   | KeyTodo !Word64
   | KeyArea !TileCoord
+  | -- | A chunk of a function source recorded as processed. Over a recipe there is none.
+    KeyProcessed !RegionCoord
+  | -- | A chunk of a function source asked for and not yet processed. The wanted chunks are adjacent, ascending by region.
+    KeyWanted !RegionCoord
   deriving stock (Eq, Ord, Show)
 
 -- | A union-find root: the members it holds and whether the class is known.
@@ -210,6 +227,78 @@ data Todo = Todo
 edgeCount ∷ Word8
 edgeCount = 7
 
+-- | One processed chunk's unfinished work, in the obligation queue edits use: the faces it compares with chunks processed
+-- before it, and then the pockets it settles, one structural update at a time ("Hetoimasia.Terrain.Discovery").
+--
+-- 'chunkTodoFaces' is fixed when the chunk is staged: its low six bits ('compareBits') are the faces to compare, in
+-- 'cellFaces' order ('faceBit'), and 'settleTop' and 'settleBottom' are the faces whose pockets are settled because the chunk
+-- across was not processed then. 'chunkTodoLeft' holds the faces still to compare; the lowest is compared first. 'chunkTodoAt'
+-- is the position within the current face's connecting pairs or, once no face is left, within the pockets to settle. Both lists
+-- are worked out again from the ground at each update, so this position is all the record keeps of them.
+data ChunkTodo = ChunkTodo
+  { chunkTodoRegion ∷ !RegionCoord
+  , chunkTodoFaces ∷ !Word8
+  , chunkTodoLeft ∷ !Word8
+  , chunkTodoAt ∷ !Word16
+  }
+  deriving stock (Eq, Show)
+
+-- | The bit of a face in a mask of faces: its position in 'cellFaces'.
+faceBit ∷ FaceKind → Word8
+faceBit face = case lookup face (zip cellFaces [0 ..]) of
+  Just i → 1 `shiftL` i
+  Nothing → 0
+
+-- | The mask of a list of faces, accumulated strictly, so a long list is walked in constant space.
+faceBits ∷ [FaceKind] → Word8
+faceBits = foldl' (\mask face → mask .|. faceBit face) 0
+
+-- | Whether a chunk obligation is a state its own updates can reach, whatever the ground. It is staged with every face it compares
+-- left and position 0, and an update either moves the position on within the face it compares, or clears that face (the lowest
+-- left) and returns the position to 0, or, with no face left, moves it on among the pockets it settles; the update that leaves
+-- nothing retires it. So:
+--
+-- * it names a supported region;
+-- * it has work: a face to compare or one to settle;
+-- * no vertical face is both compared and settled: the chunk across was either processed when it was staged, or not;
+-- * the faces left are those it compares from some face on, in 'cellFaces' order: none of them was cleared before a lower one;
+-- * while a face is compared, the position lies within that face's cells (512 on a wall, 256 on the top or bottom), since two
+--   pockets that connect across a face share one of its cells and a cell holds one pocket a side;
+-- * once no face is left it settles, and the position lies below 256 for each face it settles, since each pocket it settles
+--   opens on one of those faces; with no face left and none to settle it would have been retired.
+--
+-- Replay, the update and 'queryObligation' all hold an obligation to it; one that is not is malformed.
+chunkTodoPlausible ∷ ChunkTodo → Bool
+chunkTodoPlausible (ChunkTodo region faces left at)
+  | not (regionSupported region) = False
+  | faces == 0 = False
+  | faces .&. settleTop /= 0 && faces .&. faceBit TopFace /= 0 = False
+  | faces .&. settleBottom /= 0 && faces .&. faceBit BottomFace /= 0 = False
+  | left /= compareBits faces .&. complement (lowest - 1) = False
+  | left /= 0 = case drop (countTrailingZeros left) cellFaces of
+      face : _ → fromIntegral at < faceCells face
+      [] → False
+  | otherwise = fromIntegral at < 256 * popCount (faces .&. (settleTop .|. settleBottom))
+  where
+    -- the lowest face left; with none left, every face compared has been cleared
+    lowest = if left == 0 then 0 else left .&. negate left
+    faceCells ∷ FaceKind → Int
+    faceCells TopFace = 256
+    faceCells BottomFace = 256
+    faceCells _ = 512
+
+-- | The faces of an obligation's mask that are compared.
+compareBits ∷ Word8 → Word8
+compareBits = (.&. 0x3F)
+
+-- | The bit of a chunk obligation that settles the pockets opening on its top face.
+settleTop ∷ Word8
+settleTop = 0x40
+
+-- | The bit of a chunk obligation that settles the pockets opening on its bottom face.
+settleBottom ∷ Word8
+settleBottom = 0x80
+
 -- | A retained record. A run is air ('RecRun') or limits each of its levels to a
 -- nonzero corner mask of that level's source material ('RecMaskRun'), or is any other
 -- 'RunValue' ('RecRunWith'); two runs that touch never carry the same body and node rule.
@@ -224,6 +313,12 @@ data Record
   | RecTodo !Todo
   | -- | The upper end and the name of an 'Area'.
     RecArea !(Int64, Int64, Int64) !Node
+  | -- | A processed chunk's unfinished work.
+    RecChunkTodo !ChunkTodo
+  | -- | The faces of a processed chunk on which one of its pockets has an opening, by 'faceBit'.
+    RecProcessed !Word8
+  | -- | A chunk asked for.
+    RecWanted
   deriving stock (Eq, Show)
 
 -- | The authority every candidate is bound to: the arena incarnation and the
@@ -340,6 +435,8 @@ keyBytes (KeyRun _ _) = 32
 keyBytes (KeyLink node) = 8 + nodeKeyBytes node
 keyBytes (KeyTodo _) = 16
 keyBytes (KeyArea _) = 32
+keyBytes (KeyProcessed _) = 32
+keyBytes (KeyWanted _) = 32
 
 -- | The accounted bytes of a record's value.
 recordBytes ∷ Record → Int
@@ -353,6 +450,10 @@ recordBytes (RecRoot _) = 16
 recordBytes (RecChild node) = 8 + nodeKeyBytes node
 recordBytes (RecTodo _) = 40
 recordBytes (RecArea _ node) = 24 + nodeKeyBytes node
+-- a region and the two masks and the position, padded
+recordBytes (RecChunkTodo _) = 48
+recordBytes (RecProcessed _) = 8
+recordBytes (RecWanted) = 8
 
 -- | The accounted bytes of one entry: key, value and container overhead. At most
 -- 'Hetoimasia.Terrain.Internal.Discovery.Limits.maxRecordBytes'.

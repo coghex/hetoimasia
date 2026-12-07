@@ -150,7 +150,8 @@ recordKey = Codec (\k → BS.cons (kind k) (encodeKey k)) $ \bs → do
   guard (tagOf (kind key) == kindTag)
   Just (key, BS.drop size rest)
   where
-    kind = \case KeyRun _ _ → 0; KeyLink _ → 1; KeyTodo _ → 2; KeyArea _ → 3
+    -- a closure works over a recipe, so its records never name a chunk of a function source: such a key has a tag no reader accepts
+    kind = \case KeyRun _ _ → 0; KeyLink _ → 1; KeyTodo _ → 2; KeyArea _ → 3; KeyProcessed _ → 0xFF; KeyWanted _ → 0xFF
 
 -- | A cell by the arena's palette. One the palette does not assign is a word no packed cell has, which no reader accepts.
 cell ∷ Palette → Codec Cell

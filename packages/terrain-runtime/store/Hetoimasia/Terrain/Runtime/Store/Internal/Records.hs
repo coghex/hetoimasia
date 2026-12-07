@@ -68,6 +68,7 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Records
   , encodeKey
   , encodeValue
   , storableRecord
+  , storableKey
   , decodeKey
   , markTag
   , isMarkKey
@@ -160,6 +161,10 @@ treeOfKey (KeyRun _ _) = TreeRuns
 treeOfKey (KeyLink _) = TreeLinks
 treeOfKey (KeyTodo _) = TreeTodo
 treeOfKey (KeyArea _) = TreeOrder
+-- this format holds no chunk record: such a key's bytes are none a tree holds ('encodeKey'), so a read finds nothing, and the
+-- planner refuses a write of one ('storableKey')
+treeOfKey (KeyProcessed _) = TreeOrder
+treeOfKey (KeyWanted _) = TreeOrder
 
 tileBytes ∷ TileCoord → ByteString
 tileBytes (TileCoord x y z) = BS.concat [biased (axisValue x), biased (axisValue y), biased (axisValue z)]
@@ -253,6 +258,8 @@ encodeKey (KeyRun col lo) = BS.append (columnBytes col) (biased lo)
 encodeKey (KeyLink node) = nodeBytes node
 encodeKey (KeyTodo n) = be64 n
 encodeKey (KeyArea tile) = BS.cons areaTag (tileBytes tile)
+encodeKey (KeyProcessed _) = BS.singleton unsupportedTag
+encodeKey (KeyWanted _) = BS.singleton unsupportedTag
 
 -- | The logical key a tree's key bytes name, if they are well formed.
 decodeKey ∷ TreeId → ByteString → Maybe RecordKey
@@ -317,6 +324,10 @@ encodeValue _ (RecArea (x, y, z) node) = case node of
   RebuiltNode made tile known → BS.concat [biased x, biased y, biased z, rebuiltBytes made tile known]
   -- an area is named only by a closure
   _ → BS.singleton unsupportedTag
+-- the records of a function source's processed chunks are not in this format
+encodeValue _ (RecChunkTodo _) = BS.singleton unsupportedTag
+encodeValue _ (RecProcessed _) = BS.singleton unsupportedTag
+encodeValue _ RecWanted = BS.singleton unsupportedTag
 encodeValue palette (RecRunWith hi (RunValue body origin)) = case bodyBytes of
   Just bytes | origin /= Just SkyNode → BS.concat [biased hi, bytes, maybe BS.empty nodeBytes origin]
   _ → BS.singleton unsupportedTag
@@ -342,6 +353,14 @@ unsupportedTag = 0xFF
 -- | Whether this format, with this palette, can hold a record: an exact cell is a solid of a material the palette assigns.
 storableRecord ∷ Palette → Record → Bool
 storableRecord palette r = encodeValue palette r /= BS.singleton unsupportedTag
+
+-- | Whether this format has a key of this kind: a chunk of a function source's record has none, written or deleted. Only those
+-- kinds are named; any other key this format cannot encode is refused where it is today, as a malformed write.
+storableKey ∷ RecordKey → Bool
+storableKey = \case
+  KeyProcessed _ → False
+  KeyWanted _ → False
+  _ → True
 
 -- | The record a value names under a key, if the value is well formed and of the kind the key requires, and, for a run, if
 -- every cell it names is a solid of a material the palette assigns.

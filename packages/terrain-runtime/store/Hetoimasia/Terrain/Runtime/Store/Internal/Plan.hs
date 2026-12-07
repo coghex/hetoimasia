@@ -1265,9 +1265,10 @@ nextAuthority (Authority arena (Revision c) (Revision k) (Revision s)) terrain k
   s' ← bumpWord s
   Just (Authority arena (Revision c') (Revision k') (Revision s'))
 
--- | Whether this format can hold one write of a delta.
+-- | Whether this format can hold one write of a delta: its key, and the record it writes. A deletion under a key this format has
+-- no kind for is refused as a write is.
 storableDelta ∷ Palette → (RecordKey, Maybe Record) → Bool
-storableDelta palette (_, mr) = maybe True (storableRecord palette) mr
+storableDelta palette (key, mr) = storableKey key && maybe True (storableRecord palette) mr
 
 -- | Whether the history a delta leads to can hold what one of its writes names that only a closure makes.
 madeHere ∷ Header → (RecordKey, Maybe Record) → Bool
