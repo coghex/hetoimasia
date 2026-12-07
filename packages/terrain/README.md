@@ -460,7 +460,9 @@ both instantiate; over a recipe each answer is the value described here.
   it keeps nothing of the overlay.
 - `highestOccupied` answers the highest solid cell with its material and tagged
   `ShapeKey` (`occupiedShape`), or `Nothing` for an empty column.
-- `columnRunsOf` and `highestOccupiedOf` are those two answers from a list of ascending, disjoint runs over checked ranges (`ZRange`) instead of an overlay, holding no run once passed. For
+- `columnRunsOf` and `highestOccupiedOf` are those two answers from a list of disjoint runs over checked ranges (`ZRange`) instead of an overlay, holding no run once passed:
+  `columnRunsOf` takes them ascending and `highestOccupiedOf` highest first. `highestOccupiedOf` walks down from the top (the ceiling, or the highest level of the source), answers at
+  the first solid cell it reaches, never forces the list past the run that settles it, and asks a source for no ground below the answer. For
   `highestOccupiedOf` with `Just` a level,
   levels at or above it that no run covers are air, and with `Nothing` the source is read at every level.
 
@@ -548,10 +550,10 @@ chunks:
   above it), goes down one run and one chunk at a time, and stops at the first solid
   cell, or at the lowest level where the named material answers; it asks for no chunk it
   does not read. A removal of that cell moves the answer one level down. Given its retained
-  runs as a list (`highestOccupiedOf`), it reads the ground below a run only when no run
-  above holds a solid cell, so it calls no function for a level the answer does not need;
-  that keeps one small record per run passed. The list form's bound of holding nothing of
-  the runs is the recipe source's alone.
+  runs as a list (`highestOccupiedOf`, highest run first), it walks down from the top over
+  the runs and the ground between them, holds the run in hand and the level it is at, and
+  answers at the first solid cell, so it calls no function for a level below the answer and
+  no sky level where a run at or above the highest level settles it.
 - A change above the highest or the sky level, and a removal below the lowest level, read
   back as changed: the stated levels limit untouched ground only.
 - `materialize` makes known exactly the levels it is asked for, from the same reads, and
