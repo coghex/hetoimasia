@@ -8,7 +8,7 @@ import Control.Monad (forM_)
 import Data.Maybe (fromMaybe)
 import Hetoimasia.Terrain.Cell
 import Hetoimasia.Terrain.Changes
-import Hetoimasia.Terrain.Coordinate (TileCoord, axisValue)
+import Hetoimasia.Terrain.Coordinate (TileCoord, axisMaxValue, axisMinValue, axisValue)
 import Hetoimasia.Terrain.Palette
 import Hetoimasia.Terrain.Query
 import Hetoimasia.Terrain.Resident
@@ -348,6 +348,14 @@ accountingSpec = describe "accounting" $ do
     fmap (axisValue . occupiedLevel) (highestOccupiedOf fixture column (Just 30) [(mustRange 20 22, Exact (corner "c" 13)), beyond]) `shouldBe` Just 21
     -- the ground in a gap above a run is the answer, and the run under the gap is the last the list is forced to
     fmap (axisValue . occupiedLevel) (highestOccupiedOf fixture column (Just 30) [(mustRange 20 22, Tagged ReplaceAir), (mustRange 0 1, Tagged ReplaceAir), beyond]) `shouldBe` Just 3
+  it "answers an empty column at a removal that reaches the bottom level, forcing the list no further" $ do
+    let column = mustColumn 0 0
+        beyond = error "the list was forced past the run that settles the answer"
+        everything = (mustRange axisMinValue (axisMaxValue + 1), Tagged ReplaceAir)
+    highestOccupiedOf fixture column Nothing [everything, beyond] `shouldBe` Nothing
+    -- under a low ceiling a retained placement above it still counts, and the removal still ends the read
+    fmap (axisValue . occupiedLevel) (highestOccupiedOf fixture column (Just 3) [(mustRange 20 22, Exact (corner "c" 13)), everything, beyond]) `shouldBe` Just 21
+    highestOccupiedOf fixture column (Just 3) [everything, beyond] `shouldBe` Nothing
   it "answers the same material and shape from a run list as from its overlay for a mask across two source materials, and over alternating runs at every level" $ do
     let column = mustColumn 0 0
         -- two source materials meeting at level 2, so a run across the boundary reads each level with its own

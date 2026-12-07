@@ -171,6 +171,8 @@ instance Ground Source where
         [] → highestBetween view bottomLevel top
         (ZRange lo hi, run) : rest → case highestBetween view hi top of
           Nothing → case if hi > lo then within lo hi run else Nothing of
+            -- a run that reaches the bottom level has nothing below it, so no run after it is looked at
+            Nothing | lo <= bottomLevel → Nothing
             Nothing → go (min top lo) rest
             found → found
           found → found

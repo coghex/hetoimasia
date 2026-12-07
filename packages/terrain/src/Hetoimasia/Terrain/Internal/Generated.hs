@@ -590,6 +590,8 @@ groundHighestOf held column ceilingMay = go ceiling'
       [] → between bottomLevel top
       (lo, hi, run) : rest → case between hi top of
         Right Nothing → case if hi > lo then within lo hi run else Right Nothing of
+          -- a run that reaches the bottom level has nothing below it, so no run after it is looked at
+          Right Nothing | lo <= bottomLevel → Right Nothing
           Right Nothing → go (min top lo) rest
           settled → settled
         settled → settled

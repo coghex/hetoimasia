@@ -418,6 +418,11 @@ demandSpec = describe "what a read asks the caller for" $ do
     -- ground settles it: no chunk below the answer is asked for, and the list is forced no further than the run under the gap
     onHeld (forbidding [key 0 0 1] tall) [key 0 0 1] $ \h →
       fmap occupantOf (highestOccupiedOf h (col 3 4) Nothing (removal 100 110 : removal 10 12 : beyond)) `shouldBe` Right (Just (63, "stone", 15))
+    -- a removal of every supported level leaves nothing, and nothing after it is looked at
+    onHeld (forbidding [] tall) [] $ \h → do
+      let everything = (rng axisMinValue (axisMaxValue + 1), Tagged ReplaceAir)
+      highestOccupiedOf h (col 3 4) Nothing [everything, beyond] `shouldBe` Right Nothing
+      highestOccupiedOf h (col 3 4) (Just 3) [everything, beyond] `shouldBe` Right Nothing
     -- a run at or above the highest level that is an exact solid answers without the sky level
     let noSky = flat {gSpec = specOf 0 64 (error "the sky-level function was called") (\_ _ _ → error "the chunk function was called")}
     onHeld noSky [] $ \h → do
