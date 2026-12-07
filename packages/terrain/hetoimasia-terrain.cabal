@@ -50,6 +50,7 @@ library
         Hetoimasia.Terrain.Geometry
         Hetoimasia.Terrain.Opening
         Hetoimasia.Terrain.Palette
+        Hetoimasia.Terrain.Pockets
         Hetoimasia.Terrain.Query
         Hetoimasia.Terrain.Residency
         Hetoimasia.Terrain.Resident
@@ -81,6 +82,7 @@ library
         Hetoimasia.Terrain.Internal.Interval
         Hetoimasia.Terrain.Internal.Overlay
         Hetoimasia.Terrain.Internal.Packed
+        Hetoimasia.Terrain.Internal.Pockets
         Hetoimasia.Terrain.Internal.Polygon
         Hetoimasia.Terrain.Internal.Polytope
         Hetoimasia.Terrain.Internal.Residency.Coverage
@@ -128,6 +130,7 @@ test-suite terrain-tests
         Test.Terrain.Opacity
         Test.Terrain.Opening
         Test.Terrain.Packed
+        Test.Terrain.Pockets
         Test.Terrain.Query
         Test.Terrain.Reference
         Test.Terrain.Replacement

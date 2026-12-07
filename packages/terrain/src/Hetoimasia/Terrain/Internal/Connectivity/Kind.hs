@@ -24,6 +24,7 @@ module Hetoimasia.Terrain.Internal.Connectivity.Kind
   , kindHasVoid
   , kindVoidCount
   , kindTopOpens
+  , kindOpensOn
   , joined
   , joinedAlong
   , tableSize
@@ -90,7 +91,11 @@ unsupportedKind kind = kindVoidCount kind > 1
 -- | Whether the cell's top face has a portal of positive area: the opening
 -- through which a topmost cell reaches the outside.
 kindTopOpens ∷ Kind → Bool
-kindTopOpens kind = any ((== TopFace) . portalFace) (cellPortals (openingsOf kind))
+kindTopOpens = kindOpensOn TopFace
+
+-- | Whether the cell has a portal of positive area on this face: some empty space of it reaches the face.
+kindOpensOn ∷ FaceKind → Kind → Bool
+kindOpensOn face kind = any ((== face) . portalFace) (cellPortals (openingsOf kind))
 
 -- | The number of entries of the connection table: three axes, every kind twice
 -- (3 x 16 x 16 = 768).

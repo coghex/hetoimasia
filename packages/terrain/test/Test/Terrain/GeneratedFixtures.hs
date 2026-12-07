@@ -22,6 +22,14 @@ module Test.Terrain.GeneratedFixtures
   , allAir
   , forbidding
 
+    -- * Ground stated cell by cell
+  , Spot
+  , rock
+  , air
+  , shapeGen
+  , carved
+  , spotCell
+
     -- * Making and holding
   , specOf
   , withSource
@@ -42,6 +50,8 @@ module Test.Terrain.GeneratedFixtures
   ) where
 
 import Control.DeepSeq (NFData (..))
+import Data.List.NonEmpty (group)
+import qualified Data.List.NonEmpty as NonEmpty
 import Data.Proxy (Proxy (..))
 import Data.Word (Word8)
 import GHC.TypeLits (KnownNat, Nat, natVal)
@@ -49,7 +59,7 @@ import Hetoimasia.Terrain.Cell
 import Hetoimasia.Terrain.Coordinate
 import Hetoimasia.Terrain.Generated
 import Hetoimasia.Terrain.Query (Run (..))
-import Hetoimasia.Terrain.Shape (mkCornerMask)
+import Hetoimasia.Terrain.Shape (cornerMaskValue, keyCorner, mkCornerMask)
 
 -- | The game's own material type of the examples.
 data Mat = Stone | Dirt | Grass | Moss
@@ -263,3 +273,43 @@ cellsToRuns = foldr add []
 -- | A column answer as plain triples.
 runsOf ∷ [Run] → [(Integer, Integer, Cell)]
 runsOf runs = [(zRangeLo (runRange r), zRangeHi (runRange r), runCell r) | r ← runs]
+
+-- | What ground states at one cell: air, or a shape of the examples' one solid material.
+type Spot = Maybe GeneratedShape
+
+-- | A full block.
+rock ∷ Spot
+rock = Just FullBlock
+
+-- | Air.
+air ∷ Spot
+air = Nothing
+
+-- | The cell a spot is.
+spotCell ∷ Spot → Cell
+spotCell = maybe Air (\shape → solid "stone" (cornerMaskValue (keyCorner (generatedShapeKey shape))))
+
+-- | A function made of stated cells: the lowest and highest levels, the sky level of a column, and what the ground holds at a
+-- cell below the sky level. Below the lowest level every cell is the named full block, and at and above the sky level every
+-- cell is air, whatever the ground says, so an example states only the cells in between. The chunk function it makes gives
+-- each column's stretches from the stated cells of the chunk's levels.
+shapeGen ∷ String → Integer → Integer → (Integer → Integer → Integer) → (Integer → Integer → Integer → Spot) → Gen
+shapeGen name lowest highest sky ground = Gen name (specOf lowest highest (\(Column x y) → sky (toInteger (axisValue x)) (toInteger (axisValue y))) chunk) at
+  where
+    stated x y z
+      | z < lowest = rock
+      | z >= sky x y || z >= highest = air
+      | otherwise = ground x y z
+    at x y z = spotCell (stated x y z)
+    chunk r lx ly =
+      let (x, y) = world r lx ly
+          base = levelOf r * 32
+       in [ case NonEmpty.head cells of
+              Nothing → AirStretch (fromIntegral (NonEmpty.length cells))
+              Just shape → SolidStretch (fromIntegral (NonEmpty.length cells)) Stone shape
+          | cells ← group [stated x y z | z ← [base .. base + 31]]
+          ]
+
+-- | Ground that is full rock below the sky level, but for the listed cells, which it states instead.
+carved ∷ [((Integer, Integer, Integer), Spot)] → Integer → Integer → Integer → Spot
+carved cells x y z = maybe rock id (lookup (x, y, z) cells)
