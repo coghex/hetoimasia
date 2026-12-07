@@ -676,7 +676,7 @@ of connectivity plus 32 bytes per node: 18 MiB) plus one compilation's 48 MiB pe
 for four arenas, and a configuration it cannot hold is refused. A source the compiler
 accepted before can now be refused at that bound: a column of 1,024 one-level patches two
 levels apart compiles to 16,777,224 bytes and is `source_complexity`.
-The compile account and the source it compiles are frozen legacy: they gain no feature, are unsupported, have no enabled test of its own, and are kept so that existing content runs.
+The compile account and the source it compiles are frozen legacy: they gain no feature, are unsupported, and are kept so that existing content runs; their own examples still run until the slices that move fixtures onto a function source replace them.
 The service adds the approved caps of four arenas, 64 arena leases and eight views,
 a snapshot backing bank carved from the staging bank (see Snapshots; a regional snapshot names at most
 `specHoldRegions` regions and is charged there too),
@@ -743,8 +743,6 @@ count against the entities that hold it (retiring arenas included).
 ```sh
 cabal test --project-file cabal.project.cpu hetoimasia-terrain-runtime:terrain-runtime-tests --test-show-details=direct
 ```
-
-The examples whose subject is the frozen recipe (the compile account's own examples in `Test.TerrainRuntime.Backed.Compile`) are disabled with `Test.Support.FrozenRecipe.frozenRecipe`: Hspec reports them pending, their bodies do not run, and they count as no coverage. An example that asserts a compile outcome beside another outcome stays enabled.
 
 The store's long families run at bounded representatives, the pure ones in parallel, and a large fixture is built by the
 first example that reads it; the rule, the time budget and the optional full-depth probe

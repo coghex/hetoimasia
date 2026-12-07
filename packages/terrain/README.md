@@ -372,7 +372,7 @@ mistaken for air.
 
 ## Layered source
 
-The layered source is frozen legacy: it gains no feature, is unsupported, has no enabled test of its own, and is kept so that existing content runs.
+The layered source is frozen legacy: it gains no feature, is unsupported, and is kept so that existing content runs; its own examples still run until the slices that move fixtures onto a function source replace them.
 
 A `SourceSpec` is plain data: a list of unique authored material identifiers, a
 sorted list of non-overlapping half-open `[z_min, z_max)` layers shared by every
@@ -663,7 +663,7 @@ arbitration around a commit belong to the service that owns the overlay.
 
 ## Source connectivity
 
-The source connectivity compile is frozen legacy with the layered source it compiles: it gains no feature, is unsupported, has no enabled test of its own, and is kept so that existing content runs.
+The source connectivity compile is frozen legacy with the layered source it compiles: it gains no feature, is unsupported, and is kept so that existing content runs; its own examples still run until the slices that move fixtures onto a function source replace them.
 
 `Hetoimasia.Terrain.Connectivity` compiles a validated `Source` into the exact
 connectivity of its empty space: which air spaces connect, which are initially
@@ -1961,7 +1961,8 @@ boundary, integrate the area two neighbors share across each side independently,
 exercise all six directions, edge-only and point-only contact, and diagonal paths and
 their sealed controls through every orientation at placements across chunk,
 vertical-region and negative seams and at both ends of the range (a missing tile is
-unavailable, never air), and tie portals back to point and ray results. The storage and query examples compare the library with an independent naive model
+unavailable, never air), and tie portals back to point and ray results. The source,
+storage and query examples compare the library with an independent naive model
 (`Test.Terrain.Model`) that scans every record for every level and shares no code
 with the library, and with literals; the encoding examples assert the approved
 payload table. The suite is built with `-with-rtsopts=-T` for the growth
@@ -1974,14 +1975,28 @@ the specific diagnostic that names the cause. The residency examples drive the m
 with controlled events (no thread, sleep or deadline), recompute every ledger from
 the model's records after each step, run the model beside the real source, changes
 and resident detail across repeated edit, handoff, evict and reconstruct cycles, and
-check the structural invariants over randomized event sequences. The examples whose subject is the frozen recipe are disabled with `Test.Support.FrozenRecipe.frozenRecipe`:
-Hspec reports each one pending, its body does not run, and it counts as no coverage. They are what a source
-definition is accepted or refused as, with its limits and accounting (`Test.Terrain.Source`, apart from the
-material identifier's byte limit); what the connectivity compile of a source produces, costs or refuses
-(`Test.Terrain.Connectivity`, `Test.Terrain.ConnectivityBounds`); and the corner examples that assert either
-alone (`Test.Terrain.CornerAdmission`). An example that asserts one of those outcomes beside another stays
-enabled. The flood oracle `Test.Terrain.ConnectivityOracle` and the generators `Test.Terrain.ConnectivityFixtures`
-stay, because the discovery examples use them.
+check the structural invariants over randomized event sequences. The connectivity
+examples (TRA-18) compare the compiler with an independent flood model
+(`Test.Terrain.ConnectivityOracle`) that shares no code with it: it re-derives each
+shape's top from the stated height rule, decides whether two cells connect by exact
+rational sampling of the shared face, and floods a finite window cell by cell. The
+generated comparisons (`Test.Terrain.ConnectivityFixtures`, SplitMix64 seeds named in
+each example) cover sealed rooms of every default kind (air and all 15 masks,
+hence all four rotations of each orientable shape) with random air, block and shape
+patches, covered open worlds whose window reproduces the unbounded plane around
+them, open-top worlds whose air reaches the real upper limit, and rooms at the
+coordinate extremes; each compares void against no-void, the partition into
+components as a bijection with the keys, exterior, range membership, portal relations
+(sound, and with each box's interior connections complete) and every boundary face.
+Hand-stated fixtures check the flat source, wholly air terrain, covered and shafted
+slabs, uniform ramp families in two rotations, patch splits and joins and negative
+seams at spans of `2^20` and `2^60`. Negative controls (a family merged into one
+component, a level dropped from a family, a side limit called exterior) must be
+rejected by the same comparison. `Test.Terrain.ConnectivityBounds` tests every
+configured bound at its exact boundary and one below it, quanta of 1, 17 and 1,024,
+refusals, scale-independence of the structure counts and accounted bytes, and the
+runtime's own allocation read with `GHC.Stats` (measured allocation, not admission
+bytes and not RSS).
 
 The discovery examples (TRA-19, `Test.Terrain.Discovery` with the driver and explicit
 oracle `Test.Terrain.DiscoveryHarness`) run ordered traces of removals, discovery
