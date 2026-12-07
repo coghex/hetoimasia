@@ -14,6 +14,7 @@ module Hetoimasia.Terrain.Runtime.Backed.Surface
   , surfaceCursorAt
   , changesOfGathered
   , columnRunsGathered
+  , columnRunsGatheredDescending
   , editableChangesOfGathered
   ) where
 
@@ -27,7 +28,7 @@ import Hetoimasia.Terrain.Coordinate (axisValue)
 import Hetoimasia.Terrain.Discovery (bodyRetained)
 import Hetoimasia.Terrain.Residency (Revision)
 import qualified Hetoimasia.Terrain.Query as Q
-import Hetoimasia.Terrain.Runtime.Backed.Gather (PackedRuns, packedRunColumns, packedRunKinds, packedRunList, packedRunPalette)
+import Hetoimasia.Terrain.Runtime.Backed.Gather (PackedRuns, packedRunColumns, packedRunKinds, packedRunList, packedRunListDescending, packedRunPalette)
 import Hetoimasia.Terrain.Source (Source)
 
 -- | The range of a surface's first read: the topmost level, whose floor lookup finds the column's last run.
@@ -59,12 +60,16 @@ surfaceStepDown found lo runs = case found of
       [] → []
       candidates → let (rlo, rhi) = maximum candidates in [if rhi <= lo then rhi else rlo]
 
--- | The highest solid cell of a surface's column as its read knows it: the packed runs of its window (and the nearest run below it) over the source, folded
--- one run at a time into 'Q.highestOccupiedOf', so no overlay and no list of runs is built. @Just ceiling@ is the window's top, above which every window
--- already read held no occupied cell (the levels no run covers there are air); 'Nothing' is the first read, which reads the source at every level. The runs
--- are one column's, ascending, and one that only names a void changes no cell.
+-- | The highest solid cell of a surface's column as its read knows it: the packed runs of its window (and the nearest run below it) over the source, read
+-- from the highest run down by 'Q.highestOccupiedOf', so no overlay and no list of runs is built, and the runs below the one that settles the answer are never
+-- decoded. @Just ceiling@ is the window's top, above which every window already read held no occupied cell (the levels no run covers there are air); 'Nothing' is
+-- the first read, which reads the source at every level. The runs are one column's, and one that only names a void changes no cell.
 surfaceHighest ∷ Source → Column → Maybe Int64 → PackedRuns → Maybe Q.Occupied
-surfaceHighest source column ceiling' packed = Q.highestOccupiedOf source column ceiling' (columnRunsGathered packed)
+surfaceHighest source column ceiling' packed = Q.highestOccupiedOf source column ceiling' (columnRunsGatheredDescending packed)
+
+-- | 'columnRunsGathered', highest run first, as 'Q.highestOccupiedOf' takes them: decoded as they are consumed, from the last record back.
+columnRunsGatheredDescending ∷ PackedRuns → [(ZRange, ChangeRun)]
+columnRunsGatheredDescending packed = [(range, run) | (_, range, run) ← retainedRunsDescending packed]
 
 -- | The runs of a one-column gather that change a cell, as a fold over the column takes them: decoded afresh at each
 -- use, as they are consumed.
@@ -103,3 +108,7 @@ editableChangesOfGathered packed = either (Left . Text.pack . show) Right (chang
 -- to the gather's cap at every step it kept runs (a gather that would keep more fails), and coalescing never adds a run.
 retainedRuns ∷ PackedRuns → [(Column, ZRange, ChangeRun)]
 retainedRuns packed = [(column, range, run) | (column, lo, hi, body) ← packedRunList packed, Just run ← [bodyRetained body], let range = either (error . show) id (mkZRange (toInteger lo) (toInteger hi))]
+
+-- | 'retainedRuns' in the opposite order: the highest run first, decoded as it is consumed.
+retainedRunsDescending ∷ PackedRuns → [(Column, ZRange, ChangeRun)]
+retainedRunsDescending packed = [(column, range, run) | (column, lo, hi, body) ← packedRunListDescending packed, Just run ← [bodyRetained body], let range = either (error . show) id (mkZRange (toInteger lo) (toInteger hi))]

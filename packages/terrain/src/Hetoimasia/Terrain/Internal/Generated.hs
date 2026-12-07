@@ -572,46 +572,27 @@ highestWith step bottom = go
 groundHighest ∷ HeldSource s → Column → Changes → Either GroundFailure (Maybe (Int64, Cell))
 groundHighest held column changes = highestWith (groundStep held column changes) bottomLevel topExclusive
 
--- | The highest solid cell of a column whose retained runs are a list (as 'Hetoimasia.Terrain.Query.highestOccupiedOf' takes
--- them), under an optional ceiling: levels at or above @Just ceiling@ that no run covers are air. A part that cannot be read
--- (its ground is not held) fails the answer only when no higher part holds a solid cell: a solid cell above it decides first, and
--- the ground below such a cell is not read. That keeps one small record per run passed, which the caller's own list already is.
+-- | The highest solid cell of a column whose retained runs are a list, highest first (as
+-- 'Hetoimasia.Terrain.Query.highestOccupiedOf' takes them), under an optional ceiling: levels at or above @Just ceiling@ that no
+-- run covers are air. The walk starts at the ceiling and goes down, and answers at the first solid cell: it holds the run in
+-- hand and the level it is at, reads the list no further than the run that settles the answer, and asks for the ground of a
+-- part only when no part above it holds a solid cell, so a part that cannot be read (its chunk is not held) fails the answer only
+-- when nothing higher settles it. Levels at and above the declared highest are air, and are not asked for.
 groundHighestOf ∷ HeldSource s → Column → Maybe Int64 → [(Int64, Int64, ChangeRun)] → Either GroundFailure (Maybe (Int64, Cell))
-groundHighestOf held column ceilingMay = go bottomLevel (Right Nothing)
+groundHighestOf held column ceilingMay = go ceiling'
   where
     ceiling' = maybe topExclusive (min topExclusive) ceilingMay
-    v = view held column
-    plain = stepWith v (const (Span bottomLevel topExclusive Nothing))
-    between = highestWith plain
-    -- the answer of a higher part, or of the lower ones when it holds nothing
-    above higher lower = case higher of
-      Right Nothing → lower
-      _ → higher
-    -- @found@ is the answer of everything below @from@, which no run reaches, and stays unread until a higher part leaves it
-    -- needed: the ground of a part is read only if no part above it holds a solid cell, so a function is called only for a level
-    -- the answer needs. What is kept of each run passed is one small record.
     HeldSource generated _ = held
-    -- levels at and above the declared highest are air, whatever is read
-    airFrom = gsHighest generated
-    go !from found [] = above (between from (min ceiling' airFrom)) found
-    go !from found ((lo, hi, run) : rest) =
-      let start = max from lo
-          next = max from hi
-          top = min (min start ceiling') airFrom
-          -- the ground between the last run and this one, read only if the answer comes to need it
-          gapCanHoldGround = from < top
-          inside = if hi > start then within start hi run else Right Nothing
-       in case independent run of
-            -- a run that fixes its own cells is read as it is passed: a solid in it settles all below, which is dropped unread
-            Just _ → case inside of
-              Right Nothing
-                | gapCanHoldGround → go next (above (between from top) found) rest
-                -- nothing here or below the run can add to the answer: it is passed on as it is
-                | otherwise → go next found rest
-              decided → go next decided rest
-            Nothing
-              | gapCanHoldGround → go next (above inside (above (between from top) found)) rest
-              | otherwise → go next (above inside found) rest
+    plain = stepWith (view held column) (const (Span bottomLevel topExclusive Nothing))
+    -- the ground of @[lo, top)@, none of it at or above the declared highest, which is air whatever is read
+    between lo top = highestWith plain lo (min top (gsHighest generated))
+    go !top = \case
+      [] → between bottomLevel top
+      (lo, hi, run) : rest → case between hi top of
+        Right Nothing → case if hi > lo then within lo hi run else Right Nothing of
+          Right Nothing → go (min top lo) rest
+          settled → settled
+        settled → settled
     within lo hi = \case
       Tagged ReplaceAir → Right Nothing
       Tagged (ReplaceMask mask)

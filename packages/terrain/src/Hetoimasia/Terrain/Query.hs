@@ -57,7 +57,6 @@ module Hetoimasia.Terrain.Query
   , returnedRunBytes
   ) where
 
-import Control.Applicative ((<|>))
 import Data.Int (Int64)
 import Hetoimasia.Terrain.Cell
 import Hetoimasia.Terrain.Changes (ChangeRun (..), Changes, Replacement (..), emptyChanges)
@@ -128,12 +127,13 @@ class Ground g where
   highestOccupied ∷ g → Changes → Column → Answer g (Maybe Occupied)
 
   -- | 'highestOccupied' of a column whose retained runs are given as a list instead of an overlay: checked ranges
-  -- ('mkZRange'), ascending and disjoint (as a store holds them), each consumed once, holding the answer so far and nothing
-  -- of the runs, so a reader that keeps its runs packed builds no map to ask this. Levels at or above @Just ceiling@ that no
+  -- ('mkZRange'), disjoint, __highest first__, each consumed once. The read starts at the top (the ceiling, or the highest level
+  -- of the source) and walks down, the ground between runs and under a mask included, and answers at the first solid cell it
+  -- reaches. It holds only the run in hand and the level it is at, never forces the list past the run that settles the answer,
+  -- and asks a source for no ground below the answer: over a function source ("Hetoimasia.Terrain.Generated") that is no chunk
+  -- below it, and no sky level where a run at or above the highest level settles it. Levels at or above @Just ceiling@ that no
   -- run covers are air (a caller that has already read them as holding nothing); 'Nothing' reads the source at every level,
-  -- which is 'highestOccupied' of the overlay these runs make. That holds nothing of the runs only over a recipe source; over a
-  -- function source ("Hetoimasia.Terrain.Generated") it keeps one small record per run passed, so that the ground below a
-  -- run is read only when no run above it holds a solid cell.
+  -- which is 'highestOccupied' of the overlay these runs make.
   highestOccupiedOf ∷ g → Column → Maybe Int64 → [(ZRange, ChangeRun)] → Answer g (Maybe Occupied)
 
 -- | A recipe answers every read in full: nothing is ever missing.
@@ -160,18 +160,20 @@ instance Ground Source where
       Just (Occupied (AxisCoord level) material key)
     Nothing → Nothing
 
-  highestOccupiedOf source column ceilingMay = go bottomLevel Nothing
+  highestOccupiedOf source column ceilingMay = occupied . go ceiling'
     where
       ceiling' = maybe topExclusive (min topExclusive) ceilingMay
       view = columnView source emptyChanges column
-      -- @from@ is the level above every run seen, @found@ the highest solid cell below it
-      go ∷ Int64 → Maybe (Int64, Cell) → [(ZRange, ChangeRun)] → Maybe Occupied
-      go !from !found [] = occupied (highestBetween view from ceiling' <|> found)
-      go !from !found ((ZRange lo hi, run) : rest) =
-        let start = max from lo
-            !gap = highestBetween view from (min start ceiling')
-            !inside = if hi > start then within start hi run else Nothing
-         in go (max from hi) (inside <|> gap <|> found) rest
+      -- @top@ is the level every cell at or above which is known not to be solid: the answer is the first solid cell below it,
+      -- reached from the highest run down, and nothing is kept of a run or a gap once it is passed
+      go ∷ Int64 → [(ZRange, ChangeRun)] → Maybe (Int64, Cell)
+      go !top = \case
+        [] → highestBetween view bottomLevel top
+        (ZRange lo hi, run) : rest → case highestBetween view hi top of
+          Nothing → case if hi > lo then within lo hi run else Nothing of
+            Nothing → go (min top lo) rest
+            found → found
+          found → found
       within lo hi = \case
         Tagged ReplaceAir → Nothing
         Tagged (ReplaceMask mask)
@@ -184,10 +186,7 @@ instance Ground Source where
           Air → Nothing
           CornerSolid _ mask | cornerMaskValue mask == 0 → Nothing
           _ → Just (hi - 1, exact)
-      occupied found = do
-        (level, cell) ← found
-        (material, key) ← cellOccupant cell
-        Just (Occupied (AxisCoord level) material key)
+      occupied = occupiedOf
 
 
 -- | A function source answers from the chunks its caller holds, and names the chunk it lacks.
