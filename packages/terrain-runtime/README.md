@@ -207,7 +207,14 @@ are full or the bank cannot hold one more record, and a snapshot cannot take spa
 promised to a pending request, nor the reverse; a read's record stays charged by the
 model itself (128 accounted bytes and 32 for each region it demands), and a settled, untaken read keeps nothing of its
 command or demand, so that its record fits that charge: of a cell, column, surface or knowledge read only the count of
-regions demanded, of a regional snapshot only its hold. The registered clients are bounded too (`configMaxClients`, 256).
+regions demanded, of a regional snapshot only its hold. While its answer waits for its host's grant, a read's record keeps its
+command (a regional snapshot's names no region, only its hold), the content and knowledge revisions the answer was read at
+(none for a regional snapshot, which is never computed again) and one form of its delivery: the answer for a host that
+settles directly, or the prepared settlement for one that prepares (`endpointPrepare`), never both. A preparing host's
+surface keeps beside it the level of the top its answer found, and a regional snapshot keeps its footprint, evaluated when it
+was staged, which its charge becomes at settlement. It keeps no demand: the regions the model charges it for are counted
+from its command, and a surface whose answer went stale is admitted again with the one tile at the level that answer found.
+The registered clients are bounded too (`configMaxClients`, 256).
 
 Removing air is a no-op: `changed = false` and the unchanged revision. A removal
 whose staged revision was superseded is recomputed against the current revision and
