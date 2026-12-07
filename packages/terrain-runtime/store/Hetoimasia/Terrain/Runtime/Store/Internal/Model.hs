@@ -149,6 +149,7 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Model
   , readerFloorRun
   , readerRange
   , readerRangeFold
+  , readerRegionMarked
   , PinRefusal (..)
   , readerProviderFor
   , readerCheckpoint
@@ -190,7 +191,7 @@ import qualified Data.Set as Set
 import Data.Word (Word64)
 import Hetoimasia.Terrain.Cell (Column)
 import Hetoimasia.Terrain.Changes (CellReplacement (replaceFinal, replaceTile))
-import Hetoimasia.Terrain.Coordinate (TileCoord)
+import Hetoimasia.Terrain.Coordinate (RegionCoord, TileCoord)
 import Hetoimasia.Terrain.Shape (CornerMask)
 import Hetoimasia.Terrain.Discovery
   ( Allowance (..)
@@ -234,6 +235,7 @@ import qualified Hetoimasia.Terrain.Discovery as Discovery
 import qualified Hetoimasia.Terrain.Discovery.Stored as Stored
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan
+import Hetoimasia.Terrain.Runtime.Store.Internal.Records (regionOfTile)
 import Hetoimasia.Terrain.Runtime.Store.Internal.State
 import Hetoimasia.Terrain.Runtime.Store.Internal.Tree
 import Hetoimasia.Terrain.Runtime.Store.Internal.WorkRecords (encodeWork, packRequest)
@@ -442,9 +444,10 @@ controlBytes s =
 planEdit ∷ Store → Window → Candidate → Planned
 planEdit = planEditWith standardBounds
 
--- | 'planEdit' under given bounds.
+-- | 'planEdit' under given bounds. The transaction also marks the region of each cell the candidate changes
+-- ('Discovery.candidateEdited'): a region an explicit edit has changed a cell of stays marked while the arena is open.
 planEditWith ∷ Bounds → Store → Window → Candidate → Planned
-planEditWith bounds s win = planDeltaPinned bounds (sCfg s) (sIdent s) (sRoots s) (pinnedRoots s) win Ordinary . deltaOf
+planEditWith bounds s win cand = planDeltaMarking bounds (sCfg s) (sIdent s) (sRoots s) (pinnedRoots s) (map regionOfTile (Discovery.candidateEdited cand)) win Ordinary (deltaOf cand)
 
 -- | Whether the boundary changes held leave no room for one more edit, the largest there is. Maintenance runs until they do, and no other
 -- transaction before it, so an edit commits in one transaction and is never refused for them.
@@ -632,7 +635,8 @@ planClosureWith bounds env s win0 entries = case rPrivate roots of
   NoBuild | not (upkeepOwed s) → inPhase s win0 $ \phase@(fp, win, prov) →
     -- the replacement is certified once, whether it begins a build or not
     case beginClosureTraced env (rHeader roots) prov (readCapped bounds (editAllowance env)) entries of
-      (Right (ClosureBegun ws), rs) → PlacedBy (settleReads bounds fp win rs (prepare bounds s win (Preparation (CandidateBegins (requested s ws)) (workEntries s ws) Nothing [])))
+      -- the build begins with the marks of the regions its cells are in, in its candidate: published with them at the switch, never before
+      (Right (ClosureBegun ws), rs) → PlacedBy (settleReads bounds fp win rs (prepare bounds s win (Preparation (CandidateBegins (requested s ws) (sealingMarks ws)) (workEntries s ws) Nothing [])))
       (Right (ClosureDecided outcome), rs) → placed bounds s phase rs outcome
       (Left refusal, _) → PlacedBy (Refused (refusalOf refusal))
   Building {} → orWaits BuildActive
@@ -779,6 +783,10 @@ planAbandon s win = case rPrivate (sRoots s) of
 -- units, down to one, which writes at most five records.
 closureStepUnits ∷ Int
 closureStepUnits = 64
+
+-- | The regions of the cells the request in the control record a build begins with changes.
+sealingMarks ∷ [WorkWrite] → [RegionCoord]
+sealingMarks ws = map regionOfTile (Discovery.sealingEdited (concat [Stored.progressEntries p | (_, Just (Stored.WorkState p)) ← ws]))
 
 -- | The request in the control record a build begins with, packed.
 requested ∷ Store → [WorkWrite] → ShortByteString
@@ -1216,6 +1224,10 @@ readerRange s tok win tree start limit = withPins s tok win (\p → rangeRecords
 -- | 'readerRange' as a strict fold over the records ('rangeFold'): no list of decoded records is made.
 readerRangeFold ∷ Store → ReaderToken → Window → TreeId → RangeStart → Int → (a → RecordKey → Record → a) → a → ReadOutcome a
 readerRangeFold s tok win tree start limit step initial = withPins s tok win (\p → rangeFold (pinView s p win) (pinHeader p) (rootsOfPins p) tree start (min limit maxRangeRecords) step initial)
+
+-- | Whether an explicit edit has changed a cell of a region at the pinned version: one point lookup of the region's mark. It reads no run.
+readerRegionMarked ∷ Store → ReaderToken → Window → RegionCoord → ReadOutcome Bool
+readerRegionMarked s tok win region = withPins s tok win (\p → regionMarked (pinView s p win) (rootsOfPins p) region)
 
 -- | The most records one ranged read returns.
 maxRangeRecords ∷ Int

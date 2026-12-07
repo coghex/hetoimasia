@@ -86,8 +86,8 @@ WORKFLOW_IDENTITY = "github-actions[bot]"
 # itself is matched exactly as the coordinator publishes it.
 REVIEW_OPENING = re.compile(r"<!--\s*pr-review:v", re.IGNORECASE)
 REVIEW_MARKER = re.compile(
-    r"<!--\s*pr-review:v(?:2\s+reviewers=(?:claude|codex)(?:,(?:claude|codex))*\s+models=\S+"
-    r"|1\s+reviewer=(?:claude|codex))\s+"
+    r"<!--\s*pr-review:v(?:2\s+reviewers=(?:claude|codex|gemini)(?:,(?:claude|codex|gemini))*\s+models=\S+"
+    r"|1\s+reviewer=(?:claude|codex|gemini))\s+"
     r"head=(?P<head>[0-9a-fA-F]{40})\s+verdict=(?P<verdict>APPROVE|CHANGES_REQUESTED)\s*-->"
 )
 

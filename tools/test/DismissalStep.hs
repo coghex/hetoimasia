@@ -311,6 +311,21 @@ spec = describe "Stale approval mutation" $ do
 
     describe "evidence it cannot read" $ do
       let truncated = "<!-- pr-review:v2 reviewers=codex head=" ++ pushedHead ++ " verdict=CHANGES_REQUESTED -->"
+      it "accepts a canonical gemini approval marker when reversing a planned removal" $
+        withStep
+          settled
+            { markers =
+                posted
+                  [ "<!-- pr-review:v2 reviewers=gemini models=gemini-4-carbon@high head=" ++ pushedHead ++ " verdict=APPROVE -->"
+                  ]
+            }
+          "remove"
+          "removed"
+          $ \outcome → do
+            result outcome `shouldBe` ExitSuccess
+            calls outcome `shouldSatisfy` not . any (isInfixOf "--remove-label")
+            summary outcome `shouldContain` "- `reviewed:approve`: kept"
+
       it "lets a truncated newer denial stand in the way of an older approval reversing a removal" $
         -- The older approval is well-formed and the newer withdrawal is not.
         -- Skipping the withdrawal would let the approval reverse the removal;

@@ -75,7 +75,7 @@ pagePayloadBytes = pageChecksumOffset - pageHeaderBytes
 -- | The only format version this implementation reads or writes; one header version covers every tree and the retirement
 -- lists. There is no reader of an earlier version and no mixed-version store; the file lives for one arena session.
 formatVersion ∷ Word16
-formatVersion = 5
+formatVersion = 6
 
 -- | The most new pages one update of a tree of the given height writes: a copy of the path, a split at every level and a new
 -- root. The ONE definition: the bookkeeping reserve, the pages the worst removal and the smallest unit of discovery write, and

@@ -99,6 +99,12 @@ module Hetoimasia.Terrain.Runtime
   , inspectRequestSTM
   , knowledgeAt
   , KnowledgeAnswer (..)
+  , editedIn
+  , EditedAnswer
+  , editedIncarnation
+  , editedContent
+  , editedRegions
+  , regionEdited
   , growArena
   , retryArena
   , arenaStatus
@@ -254,7 +260,7 @@ import Control.Exception (Exception, ExceptionWithContext, SomeException, mask, 
 import Control.Monad (void, when)
 import Data.Int (Int64)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (isNothing)
+import Data.Maybe (isJust, isNothing)
 import Data.Text (Text)
 import Data.Unique (newUnique)
 import Hetoimasia.Foundation.Log (Logger)
@@ -742,6 +748,21 @@ withSnapshot svc lease regions body =
 requestRegionSnapshot ∷ Service → ArenaLease → [RegionCoord] → IO (Either Refused (Pending RegionBorrow))
 requestRegionSnapshot svc lease regions = arrival (\case ARegions b → Just b; _ → Nothing) (\ep → regionsWith svc ep lease regions)
 
+-- | Whether each of some whole regions (16 × 16 columns, 32 levels) was edited: whether an explicit edit (a removal, a narrowing, a
+-- placement or a replacement) has changed a cell of it at any time since the arena opened. A region stays edited for the rest of the
+-- session, even once its cells are restored to their source; discovery, closures and maintenance change no cell and edit no region. It is
+-- read from the store's mark of each region, at one committed version, and answers the same whether a region is resident, was evicted or was
+-- never loaded. It loads no region, reads no run, discovers nothing, changes no residency and advances no revision, and charges a command
+-- slot and a record, never the retained bank's copied content. The set is bounded and refused as a regional snapshot's is
+-- ('RefusedInvalid'), and so are the authority and closure refusals; a page that cannot be read fails the request typed, never answering a
+-- region no.
+editedIn ∷ Service → ArenaLease → [RegionCoord] → IO (Either Refused (Pending EditedAnswer))
+editedIn svc lease regions = arrival (\case AEdited a → Just a; _ → Nothing) (\ep → editedWith svc ep lease regions)
+
+-- | Whether the answer says a region was edited; 'Nothing' for a region the request did not name.
+regionEdited ∷ EditedAnswer → RegionCoord → Maybe Bool
+regionEdited answer region = lookup region (editedRegions answer)
+
 -- | The snapshot a borrow holds.
 regionBorrowSnapshot ∷ RegionBorrow → RegionSnapshot
 regionBorrowSnapshot (RegionBorrow _ _ snapshot) = snapshot
@@ -987,7 +1008,8 @@ stagedEditEffect svc (Request tag rid)
       st <- readSt svc
       pure $ case Map.lookup rid (stateRequests st) of
         Just req
-          | Announced <- reqPhase req → Just (case reqCmd req of CReplayed {} → StagedReplay; _ → StagedStale)
+          -- a read of whether regions were edited is announced with its answer and stages no edit
+          | Announced <- reqPhase req → case reqCmd req of CReplayed {} → Just StagedReplay; CEditedRead {} → Nothing; _ → Just StagedStale
           | StagedPhase sg <- reqPhase req, Just effect <- stagedEditEffectOf st rid req sg →
               Just $ case effect of
                 EditAdvances → StagedAdvances
@@ -1094,13 +1116,20 @@ inspectCensusSTM svc = do
             (case reqPhase req of Done → True; _ → False)
             ghost
             (case reqCmd req of CRemove {} → 1; CNarrow {} → 1; CReplace request → length (packedTiles request); _ → 0)
-            (case reqCmd req of CReplace {} → RecordReplacement; CSettledReplace → RecordReplacement; COvertaken → RecordReplacement; CReplayed {} → RecordReplay; CConflicted → RecordConflict; CAnswered → RecordDelivered; _ → RecordOther)
+            (case reqCmd req of CReplace {} → RecordReplacement; CSettledReplace → RecordReplacement; COvertaken → RecordReplacement; CReplayed {} → RecordReplay; CConflicted → RecordConflict; CAnswered → RecordDelivered; CEdited units _ → edited req units; CEditedRead units _ → edited req units; CEditedSettled units → edited req units; _ → RecordOther)
         | req ← Map.elems reqs
         ]
+      -- an edited read is charged for its regions and a unit more when its host prepares its settlement ('editedUnits')
+      edited req units =
+        let prepares = isJust (endpointPrepare (reqEndpoint req))
+         in RecordEdited (units - fromEnum prepares) prepares
+      -- a cancelled edited read stays charged while its build or delivery is outstanding: a row with no model record, for its bytes;
+      -- it is no ghost, which names a request withdrawn behind a running preparation
+      editedRows = [RequestCensus 0 False False False False 0 (RecordEdited regions prepares) | (regions, prepares) ← Map.elems (editedOutstanding st)]
   pure
     ( Census
         (arenaRows False (stateArenas st) <> arenaRows True (stateRetiring st))
-        (requestRows False (stateRequests st) <> requestRows True (stateGhosts st))
+        (requestRows False (stateRequests st) <> requestRows True (stateGhosts st) <> editedRows)
         (Map.size (stateSnapshots st))
         (stateWork st)
         (length [() | ClaimPending _ ← Map.elems (stateNames st)] + orphanOpens st)

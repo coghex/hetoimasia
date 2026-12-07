@@ -30,6 +30,11 @@ module Hetoimasia.Terrain.Runtime.Internal.Types
   , Answer (..)
   , GrowAnswer (..)
   , KnowledgeAnswer (..)
+  , EditedAnswer (..)
+  , EditedDelivery (..)
+  , EditedFlags (..)
+  , editedAnswer
+  , editedRegions
   , RetryAnswer (..)
   , CellAnswer (..)
   , ColumnAnswer (..)
@@ -69,6 +74,8 @@ module Hetoimasia.Terrain.Runtime.Internal.Types
   , isCreatorCommand
   , StagedWork (..)
   , recordBytesOf
+  , editedRecordBytes
+  , editedUnits
   , replacementRecordBytes
   , ReqPhase (..)
   , Req (..)
@@ -149,6 +156,7 @@ module Hetoimasia.Terrain.Runtime.Internal.Types
   , Turn (..)
   , OwnerPhase (..)
   , St (..)
+  , Delivery (..)
   , initialState
   ) where
 
@@ -344,6 +352,8 @@ data Answer
   | -- | A regional terrain-and-knowledge snapshot (#690), owned by the service until its holder takes
     -- it ('Hetoimasia.Terrain.Runtime.await', 'retire'), then by the holder until it releases it.
     ARegions !RegionBorrow
+  | -- | Whether each named region was edited, read from the store's marks at one committed version.
+    AEdited !EditedAnswer
   deriving stock (Eq, Show)
 
 -- | A regional snapshot and the identity of the charge its holder releases. It grants no authority:
@@ -363,6 +373,36 @@ data KnowledgeAnswer = KnowledgeAnswer
   , knowledgeValue ∷ !D.CellKnowledge
   }
   deriving stock (Eq, Show)
+
+-- | For each region a request named, whether an explicit edit had changed a cell of it, as of one committed version. It holds one
+-- entry for each region named, in the order named, and nothing of how it was read.
+data EditedAnswer = EditedAnswer
+  { editedIncarnation ∷ !ArenaId
+  , editedContent ∷ !Revision
+  -- ^ The content revision of the committed version the answer was read from.
+  , editedFlags ∷ !EditedFlags
+  }
+  deriving stock (Eq, Show)
+
+-- | The regions of an answer, each with whether it was edited: one constructor of three words for each region, beside its coordinate.
+data EditedFlags
+  = FlagsEnd
+  | FlagEdited !RegionCoord !EditedFlags
+  | FlagUnedited !RegionCoord !EditedFlags
+  deriving stock (Eq, Show)
+
+-- | The answer of regions, each with whether it was edited, in the order named.
+editedAnswer ∷ ArenaId → Revision → [(RegionCoord, Bool)] → EditedAnswer
+editedAnswer aid content = EditedAnswer aid content . foldr (\(region, edited) rest → (if edited then FlagEdited else FlagUnedited) region rest) FlagsEnd
+
+-- | The regions an answer names, each with whether it was edited, in the order named.
+editedRegions ∷ EditedAnswer → [(RegionCoord, Bool)]
+editedRegions = go . editedFlags
+  where
+    go = \case
+      FlagsEnd → []
+      FlagEdited region rest → (region, True) : go rest
+      FlagUnedited region rest → (region, False) : go rest
 
 data GrowAnswer = GrowAnswer
   { grownIncarnation ∷ !ArenaId
@@ -739,6 +779,16 @@ data Cmd
   | -- | A regional snapshot of these regions, charged to this hold from admission to release. Settled, it names no region: the
     -- record keeps only the hold, to hand over or release.
     CRegions ![RegionCoord] !HoldId
+  | -- | A read of whether each of these regions was edited: the units its record is charged ('editedUnits'), counted once at
+    -- admission, and the regions. It holds no hold, no reservation and no residency demand. The units are what its record is charged
+    -- for in every state, so no state walks a list.
+    CEdited {-# UNPACK #-} !Int ![RegionCoord]
+  | -- | Its answer, read: the outcome is decided, its host is told it is ready ('Announced') and the arbitration settles it, as a
+    -- replay's. The record holds its units, from the regions its build counted, and the one form its delivery takes, so it fits its
+    -- charge while the answer waits for its host and nothing walks the flags to settle it.
+    CEditedRead {-# UNPACK #-} !Int {-# UNPACK #-} !EditedDelivery
+  | -- | Settled: the answer is its host's, and the record keeps only its units, which it is charged for until it is taken.
+    CEditedSettled {-# UNPACK #-} !Int
   | -- | The creator's growth to an allowance (bytes, validated at admission).
     CGrow !Word64
   | -- | The creator's explicit retry of a paused arena.
@@ -750,7 +800,8 @@ data Cmd
     CConflicted
 
 -- | The accounted bytes the service's own record of a request holds, charged to the retained bank until it is taken, discarded
--- or cancelled: a one-region command record, and the two-region one for every request about a replacement (of one cell or two,
+-- or cancelled: a one-region command record (for a request whether regions were edited, one that grows with the regions it
+-- names, 'editedRecordBytes'), and the two-region one for every request about a replacement (of one cell or two,
 -- in every state, its replay and its identity conflict), so that whatever the bank admits to commit it can admit to replay.
 recordBytesOf ∷ Cmd → Word64
 recordBytesOf = \case
@@ -760,7 +811,31 @@ recordBytesOf = \case
   CReplayed {} → replacementRecordBytes
   CConflicted → replacementRecordBytes
   CAnswered → replacementRecordBytes
+  -- the regions it names, then the answer for each, are kept until the answer is taken
+  CEdited units _ → editedRecordBytes units
+  CEditedRead units _ → editedRecordBytes units
+  CEditedSettled units → editedRecordBytes units
   _ → commandRecordBytes 1
+
+-- | The 128-byte units a request whether regions were edited is charged beyond its record's own 128 bytes, from its admission until its
+-- answer is taken: one for each region it names, and one more when its host prepares its settlement ('endpointPrepare'). What it holds
+-- for a region is at most a coordinate and a list cell, then the coordinate and the cell of its answer ('EditedFlags'); its own record
+-- holds one form of the answer's delivery ('CEditedRead') and no staged record, so a request of one region fits. A preparing host's
+-- value keeps the boxed answer the engine handed it alive while the request waits for its grant, which the further unit covers; the
+-- host's callback and its own state are the host's, as its endpoint is.
+editedUnits ∷ Bool → Int → Int
+editedUnits prepares regions = regions + fromEnum prepares
+
+-- | The record of a request whether regions were edited, charged so many units ('editedUnits'): 128 bytes and 128 for each.
+
+-- | How a read answer waiting for its host is delivered: the answer itself, settled through the endpoint when the host grants it, or
+-- the host's own settlement of it, prepared outside every transaction before the host was told it is ready ('endpointPrepare'). The
+-- record keeps one or the other, never both.
+data EditedDelivery
+  = DeliverAnswer {-# UNPACK #-} !EditedAnswer
+  | DeliverPrepared !PreparedSettlement
+editedRecordBytes ∷ Int → Word64
+editedRecordBytes units = commandRecordBytes (4 * fromIntegral units)
 
 -- | The record of a request about a replacement, the largest a replay needs.
 replacementRecordBytes ∷ Word64
@@ -861,6 +936,16 @@ data ReqPhase
     Done
 
 -- | An accepted request.
+-- | What the owner holds for a request while it delivers the result of a build. The number of regions an edited read answers for is
+-- strict: it is what the request's record in the retained bank is charged for, and a lazy count would keep the whole list of flags alive.
+data Delivery
+  = -- | A regional snapshot's copies.
+    DeliversRegions
+  | -- | An edited read's flags, with the regions its record is charged for and whether its host prepares its settlement
+    -- ('editedUnits').
+    DeliversEdited !Int !Bool
+  deriving stock (Eq, Show)
+
 data Req = Req
   { reqSeq ∷ !Word64
   , reqCmd ∷ !Cmd
@@ -1036,8 +1121,9 @@ data RequestCensus = RequestCensus !Int !Bool !Bool !Bool !Bool !Int !RecordKind
   deriving stock (Eq, Show)
 
 -- | What kind of record the service holds for a request: about a replacement (pending, overtaken or settled), a receipt's
--- replay or an identity conflict still waiting, a delivered replay not yet taken, or any other.
-data RecordKind = RecordOther | RecordReplacement | RecordReplay | RecordConflict | RecordDelivered
+-- replay or an identity conflict still waiting, a delivered replay not yet taken, a read of whether regions were edited (the
+-- regions it is charged for, and whether its host prepares its settlement: its charge's inputs), or any other.
+data RecordKind = RecordOther | RecordReplacement | RecordReplay | RecordConflict | RecordDelivered | RecordEdited !Int !Bool
   deriving stock (Eq, Show)
 
 censusRegions ∷ RequestCensus → Int
@@ -1259,6 +1345,12 @@ data GatherTask = GatherTask
   , -- | The arena's store version when the pin was taken.
     gatherStore ∷ !Word64
   , gatherWake ∷ !Wake
+  , -- | For a read of whether regions were edited: how many regions it was asked about, counted at admission, so nothing walks
+    -- its build to charge it; 0 for every other read.
+    gatherRegions ∷ !Int
+  , -- | For a read of whether regions were edited: whether its host prepares its settlement, which its record is charged a unit
+    -- more for ('editedUnits'). False for every other read.
+    gatherPrepares ∷ !Bool
   }
 
 -- | A pinned read: the removed runs of some columns, or a knowledge query of one cell.
@@ -1397,7 +1489,7 @@ data St = St
     -- ends the build to the end of its delivery (the snapshot staged or dropped). Written by the owner
     -- thread only; read by whatever ends the request (cancellation, retirement, a client's end, a
     -- closure), which leaves the borrow to the owner while it is here. Emptied when the owner ends.
-    stateDelivering ∷ !(Set RequestId)
+    stateDelivering ∷ !(Map RequestId Delivery)
   , -- | The pin credits of reads whose runs are being delivered: a read's credit is held until its delivery ends, after the gather itself is gone. Owner thread
     -- only; every one is released by the 'finally' that ends its delivery. Emptied when the owner ends.
     stateDeliveryGrants ∷ !Int
@@ -1417,6 +1509,10 @@ data St = St
     -- longer has them, but the model still holds their record and every credit it
     -- owns, and the service still holds their reserved record, until the safe point.
     stateGhosts ∷ !(Map RequestId Req)
+  , -- | The record bytes of a request whether regions hold a change that ended while its build or its delivery still holds what
+    -- it read (the regions it names and the flags it has found): charged in the retained bank until the build has drained and
+    -- its delivery has ended, the owner's safe point for it ('releaseOrphanedSTM').
+    stateEditedHeld ∷ !(Map RequestId Word64)
   , -- | Arenas closed while a preparation of theirs was running: the model retires
     -- them at the safe point.
     stateDeferredRetire ∷ !(Set ArenaId)
@@ -1510,7 +1606,7 @@ initialState config limits =
     , stateBorrowers = 0
     , stateSnapshots = Map.empty
     , stateRegional = Map.empty
-    , stateDelivering = Set.empty
+    , stateDelivering = Map.empty
     , stateDeliveryGrants = 0
     , stateFreed = False
     , stateDispatchIdle = False
@@ -1519,6 +1615,7 @@ initialState config limits =
     , stateTurn = TurnPrepare
     , stateRunning = Nothing
     , stateGhosts = Map.empty
+    , stateEditedHeld = Map.empty
     , stateDeferredRetire = Set.empty
     , stateWork = noRunningWork
     , stateOpens = Map.empty

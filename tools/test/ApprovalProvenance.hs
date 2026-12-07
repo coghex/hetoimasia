@@ -250,6 +250,20 @@ spec = describe "Approval provenance" $ do
             repushed
         shouldKeepFrom reviewed decision
 
+    it "accepts canonical gemini single-reviewer and multi-reviewer markers" $
+      withFixture $ \fixture → do
+        reviewed ← approvedWork fixture
+        repushed ← emptyCommit fixture "Re-push the reviewed tree"
+        mapM_
+          ( \marker → do
+              decision ← decide fixture [Comment owner marker] reviewed repushed
+              shouldKeepFrom reviewed decision
+          )
+          [ "<!-- pr-review:v2 reviewers=gemini models=gemini-4-carbon@high head=" ++ reviewed ++ " verdict=APPROVE -->"
+          , "<!-- pr-review:v2 reviewers=codex,gemini models=gpt-6.2-sol@high,gemini-4-carbon@high head=" ++ reviewed ++ " verdict=APPROVE -->"
+          , "<!-- pr-review:v1 reviewer=gemini head=" ++ reviewed ++ " verdict=APPROVE -->"
+          ]
+
     it "strips when a comment's identifier is not one" $
       withFixture $ \fixture → do
         reviewed ← approvedWork fixture

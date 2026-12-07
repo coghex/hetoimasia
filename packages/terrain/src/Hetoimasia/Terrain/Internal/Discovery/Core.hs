@@ -60,6 +60,7 @@ module Hetoimasia.Terrain.Internal.Discovery.Core
   , candidateKnowledge
   , candidateFrontierOnly
   , candidateReport
+  , candidateEdited
   , Report (..)
 
     -- * Staging
@@ -1216,6 +1217,8 @@ data Candidate = Candidate
   , cTerrain ∷ !Bool
   , cKnowledge ∷ !Bool
   , cReport ∷ !Report
+  , cEdited ∷ ![TileCoord]
+  -- ^ The tiles whose cells an explicit edit changes, in tile order: none for discovery.
   }
   deriving stock (Eq, Show)
 
@@ -1247,6 +1250,12 @@ candidateFrontierOnly c = not (cTerrain c) && not (cKnowledge c)
 -- | The candidate's accounting.
 candidateReport ∷ Candidate → Report
 candidateReport = cReport
+
+-- | The tiles whose cells the candidate changes, when it is an explicit edit (a removal, a narrowing, a placement or a
+-- replacement), in tile order: at most two, and none for discovery. An entry of a replacement whose final cell equals the cell
+-- it replaces is no change.
+candidateEdited ∷ Candidate → [TileCoord]
+candidateEdited = cEdited
 
 -- | THE revision rule, stated once; every candidate takes its next authority
 -- from 'nextAuthority' and nowhere else.
@@ -1651,7 +1660,7 @@ stageEdit work decide env hdr prov0 allow tile@(TileCoord ax ay az) =
               , reportNewlyKnown = flips
               , reportPendingAfter = pendingObligations next
               }
-      pure (EditStaged (Candidate (hAuthority hdr) next writes True (gainsKnowledge flips) report))
+      pure (EditStaged (Candidate (hAuthority hdr) next writes True (gainsKnowledge flips) report [tile]))
 
 -- ---------------------------------------------------------------------------
 -- Replacing observed cells
@@ -1735,6 +1744,8 @@ data Placed = Placed
   { placedKnown ∷ [Node]
   , placedTodos ∷ !Int
   , placedPoints ∷ !Int
+  , placedTiles ∷ ![TileCoord]
+  -- ^ The tiles of the entries that change their cell, in tile order.
   }
 
 -- | The candidate of a staged replacement. The retained bytes are checked here, against the whole joint delta and not
@@ -1766,7 +1777,7 @@ finishPlace caps hdr s placed
           , reportNewlyKnown = placedKnown placed
           , reportPendingAfter = pendingObligations next
           }
-  pure (PlaceStaged (Candidate (hAuthority hdr) next writes True (gainsKnowledge (placedKnown placed)) report))
+  pure (PlaceStaged (Candidate (hAuthority hdr) next writes True (gainsKnowledge (placedKnown placed)) report (placedTiles placed)))
 
 -- | One entry that changes its cell, with what the tile holds now.
 data Change = Change
@@ -2051,7 +2062,7 @@ stagePlacement env hdr changes = do
     Just node → do
       (root, ro) ← findRoot node
       pure [root | rootKnown ro]
-  pure Placed {placedKnown = nub gains, placedTodos = count, placedPoints = points}
+  pure Placed {placedKnown = nub gains, placedTodos = count, placedPoints = points, placedTiles = sort (map (replaceTile . chEntry) changes)}
 
 -- | What a change gives its level. The final cell's void keeps the node of the old void when they share
 -- positive volume, and is otherwise born now. The retention rule of "Hetoimasia.Terrain.Changes" decides
@@ -2224,7 +2235,8 @@ stageChunkTraced env hdr prov0 allow region
               , reportNewlyKnown = []
               , reportPendingAfter = pendingObligations next
               }
-      pure (ChunkStaged (Candidate (hAuthority hdr) next writes False False report))
+      -- a chunk of a function source is discovery, not an explicit edit: it changes no cell's mark
+      pure (ChunkStaged (Candidate (hAuthority hdr) next writes False False report []))
 
 -- | One structural update of a chunk's obligation: the next connecting pair of pockets across the face it compares (or that
 -- face alone, when no pair connects across it), or else the next pocket it settles. The obligation then moves on, or is retired
@@ -2428,7 +2440,7 @@ stepDiscoveryTraced env hdr0 prov0 allow
               , reportNewlyKnown = accKnown acc
               , reportPendingAfter = pendingObligations next
               }
-      Right (Progress (Candidate base next writes False knowledgeChanged report) halt)
+      Right (Progress (Candidate base next writes False knowledgeChanged report []) halt)
 
 -- | Inspect the next connection of the oldest obligation and advance or retire
 -- it. Returns the header once that update is staged.
