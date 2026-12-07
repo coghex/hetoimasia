@@ -25,7 +25,6 @@ import Control.Exception (evaluate, finally)
 import Control.Monad (forM_)
 import Data.IORef (newIORef)
 import Data.List (sort)
-import Data.Maybe (fromMaybe)
 import qualified Data.Map.Strict as Map
 import Data.Word (Word64)
 import Hetoimasia.Terrain.Cell (zRangeHi, zRangeLo)
@@ -51,6 +50,8 @@ data Case = Case
   , caseDemanded ∷ Int
   , caseSnapshot ∷ Int
   -- ^ The regions a regional snapshot holds, none for another read.
+  , caseAnswer ∷ [(String, Int)]
+  -- ^ The constructors of the staged answer the walk must reach, and how many of each: the answer's own once, and a column's runs.
   , caseReached ∷ Answer → Expectation
   }
 
@@ -66,11 +67,11 @@ spec = describe "A staged read's record, waiting for its host's grant" $
 -- known of a cell have one size.
 cases ∷ [Case]
 cases =
-  [ Case "a cell" soilOverStone (\svc ep lease → cellWith svc ep lease (tile 3 3 0)) 1 0 (\case ACell _ → pure (); other → unexpected other)
-  , Case "a surface" soilOverStone (\svc ep lease → surfaceWith svc ep lease (column 3 3)) 1 0 (\case ASurface _ → pure (); other → unexpected other)
-  , Case "what is known of a cell" soilOverStone (\svc ep lease → knowledgeWith svc ep lease (tile 3 3 0)) 1 0 (\case AKnowledge _ → pure (); other → unexpected other)
-  , Case "a column of one level" soilOverStone (\svc ep lease → columnWith svc ep lease (column 3 3) (range 0 1)) 1 0 (columnReached (0, 1) 1)
-  , Case "a column of 8,192 levels over 257 regions answering 1,024 runs" alternating (\svc ep lease → columnWith svc ep lease (column 0 0) (range 16 8208)) 257 0 (columnReached (16, 8208) 1024)
+  [ Case "a cell" soilOverStone (\svc ep lease → cellWith svc ep lease (tile 3 3 0)) 1 0 [("ACell", 1)] (\case ACell _ → pure (); other → unexpected other)
+  , Case "a surface" soilOverStone (\svc ep lease → surfaceWith svc ep lease (column 3 3)) 1 0 [("ASurface", 1)] (\case ASurface _ → pure (); other → unexpected other)
+  , Case "what is known of a cell" soilOverStone (\svc ep lease → knowledgeWith svc ep lease (tile 3 3 0)) 1 0 [("AKnowledge", 1)] (\case AKnowledge _ → pure (); other → unexpected other)
+  , Case "a column of one level" soilOverStone (\svc ep lease → columnWith svc ep lease (column 3 3) (range 0 1)) 1 0 [("AColumn", 1), ("Run", 1)] (columnReached (0, 1) 1)
+  , Case "a column of 8,192 levels over 257 regions answering 1,024 runs" alternating (\svc ep lease → columnWith svc ep lease (column 0 0) (range 16 8208)) 257 0 [("AColumn", 1), ("Run", 1024)] (columnReached (16, 8208) 1024)
   , snapshot [region 0 0 0]
   , snapshot (regions cap)
   ]
@@ -96,6 +97,7 @@ cases =
         (\svc ep lease → regionsWith svc ep lease named)
         0
         (length named)
+        [("ARegions", 1), ("RegionBorrow", 1)]
         ( \case
             ARegions borrow → regionSnapshotRegions (regionBorrowSnapshot borrow) `shouldBe` sort named
             other → unexpected other
@@ -134,20 +136,22 @@ measured preparing c = withServiceUsing funded alwaysAdmitting noProbe $ \svc �
       <*> inspectRegionalSTM svc <*> usageSTM svc
   settledOf host >>= (`shouldBe` [])
   record ← maybe (fail (caseName c <> ": no record while it waits")) (evaluate . snd) found
-  walked ← retainedData skipped ["PreparedSettlement"] record
+  walked ← retainedData skipped (["PreparedSettlement", "StagedAnswer"] <> map fst (caseAnswer c)) record
   retThunks walked `shouldBe` 0
-  -- one form of the host's settlement is held for a preparing host, and none for one that settles directly
-  retConstructors walked `shouldBe` Map.fromList [("PreparedSettlement", 1) | preparing]
+  -- the walk reached the staged answer, at the size claimed, once: one form of the host's settlement is held for a preparing host
+  -- and none for one that settles directly, and the answer it keeps alive is the staged one
+  retConstructors walked `shouldBe` Map.fromList ([("PreparedSettlement", 1) | preparing] <> [("StagedAnswer", 1)] <> caseAnswer c)
   -- the service's record and the model's agree: the model holds the request's record, for the regions it demands, exactly when the
   -- read is model-backed, and every ledger charges at least what the service holds
   [(censusRegions r, censusSettled r, censusModelRecord r) | r ← censusRequests census] `shouldBe` [(caseDemanded c, False, caseDemanded c > 0)]
   disagreed `shouldBe` []
   let demanded = [length (requestRegions r) | r ← modelRequests model]
   demanded `shouldBe` [caseDemanded c | caseDemanded c > 0]
-  -- a regional snapshot's backing is reserved apart, for the regions it names, and charged to the retained bank beside the record
-  [(regionalChargeRegions r, regionalChargeReserved r) | r ← regional]
-    `shouldBe` [(caseSnapshot c, regionSnapshotReservation (caseSnapshot c)) | caseSnapshot c > 0]
-  let backing = sum [fromMaybe (regionalChargeReserved r) (regionalChargeFootprint r) | r ← regional]
+  -- a regional snapshot's backing is reserved apart, for the regions it names, and charged to the retained bank beside the record:
+  -- the whole reservation, until the settlement replaces it with the footprint
+  [(regionalChargeRegions r, regionalChargeReserved r, regionalChargeFootprint r) | r ← regional]
+    `shouldBe` [(caseSnapshot c, regionSnapshotReservation (caseSnapshot c), Nothing) | caseSnapshot c > 0]
+  let backing = sum (map regionalChargeReserved regional)
       modelCharge = sum [commandRecordBytes (fromIntegral n) | n ← demanded]
       serviceCharge = retained - base - backing
       charged = modelCharge + serviceCharge
