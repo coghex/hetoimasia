@@ -548,12 +548,16 @@ chunks:
   `limitReturnedRuns` applies.
 - A highest-occupied read starts at the sky level (or at the highest retained run
   above it), goes down one run and one chunk at a time, and stops at the first solid
-  cell, or at the lowest level where the named material answers; it asks for no chunk it
-  does not read. A removal of that cell moves the answer one level down. Given its retained
-  runs as a list (`highestOccupiedOf`, highest run first), it walks down from the top over
-  the runs and the ground between them, holds the run in hand and the level it is at, and
-  answers at the first solid cell, so it calls no function for a level below the answer and
-  no sky level where a run at or above the highest level settles it.
+  cell, or at the level just below the lowest, where the named material answers (when the
+  lowest is the lowest supported level there is none, and an empty column has no highest
+  cell); it asks for no chunk it does not read. A removal of that cell moves the answer one
+  level down. Given its retained runs as a list (`highestOccupiedOf`, highest run first; the
+  list read of a column's runs stays ascending), it walks down from the top over the runs
+  and the ground between them and answers at the first solid cell. Over either source kind
+  it keeps nothing of a run or a gap it has passed, only the run in hand and the level it is
+  at, never forces the list past the run that settles the answer, and calls no function for
+  a level below the answer, nor the sky level where a run at or above the highest level
+  settles it.
 - A change above the highest or the sky level, and a removal below the lowest level, read
   back as changed: the stated levels limit untouched ground only.
 - `materialize` makes known exactly the levels it is asked for, from the same reads, and
