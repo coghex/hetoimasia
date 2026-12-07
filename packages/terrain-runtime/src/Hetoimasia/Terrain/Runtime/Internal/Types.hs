@@ -31,6 +31,7 @@ module Hetoimasia.Terrain.Runtime.Internal.Types
   , GrowAnswer (..)
   , KnowledgeAnswer (..)
   , EditedAnswer (..)
+  , EditedDelivery (..)
   , EditedFlags (..)
   , editedAnswer
   , editedRegions
@@ -781,9 +782,9 @@ data Cmd
     -- no reservation and no residency demand. The count is what its record is charged for in every state, so no state walks a list.
     CEdited {-# UNPACK #-} !Int ![RegionCoord]
   | -- | Its answer, read: the outcome is decided, its host is told it is ready ('Announced') and the arbitration settles it, as a
-    -- replay's. The record holds the count, the host's prepared settlement of the answer, if it prepares one ('endpointPrepare',
-    -- evaluated before the host was told), and the answer, so it fits its charge while the answer waits for its host.
-    CEditedRead {-# UNPACK #-} !Int !(Maybe PreparedSettlement) {-# UNPACK #-} !EditedAnswer
+    -- replay's. The record holds the number of regions the read answered for, as its build counted them, and the one form its
+    -- delivery takes, so it fits its charge while the answer waits for its host and nothing walks the flags to settle it.
+    CEditedRead {-# UNPACK #-} !Int {-# UNPACK #-} !EditedDelivery
   | -- | Settled: the answer is its host's, and the record keeps only how many regions it answered for, which it is charged for until
     -- it is taken.
     CEditedSettled {-# UNPACK #-} !Int
@@ -811,13 +812,22 @@ recordBytesOf = \case
   CAnswered → replacementRecordBytes
   -- the regions it names, then the answer for each, are kept until the answer is taken
   CEdited regions _ → editedRecordBytes regions
-  CEditedRead regions _ _ → editedRecordBytes regions
+  CEditedRead regions _ → editedRecordBytes regions
   CEditedSettled regions → editedRecordBytes regions
   _ → commandRecordBytes 1
 
 -- | The record of a request whether regions were edited, for the regions it names: 128 bytes and 128 for each region, from its admission
 -- until its answer is taken. What it holds for a region is at most a coordinate and a list cell, then the coordinate and the cell of its
--- answer ('EditedFlags'); its own record holds the answer unpacked ('CEditedRead') and no staged record, so a request of one region fits too.
+-- answer ('EditedFlags'); its own record holds one form of the answer's delivery ('CEditedRead') and no staged record, so a request of
+-- one region fits too. A host's prepared settlement is the host's own value, as its endpoint is, and is not charged: the charge covers
+-- what the record holds around it.
+
+-- | How a read answer waiting for its host is delivered: the answer itself, settled through the endpoint when the host grants it, or
+-- the host's own settlement of it, prepared outside every transaction before the host was told it is ready ('endpointPrepare'). The
+-- record keeps one or the other, never both. What the host prepared is its own and not charged to the request; the wrapper is.
+data EditedDelivery
+  = DeliverAnswer {-# UNPACK #-} !EditedAnswer
+  | DeliverPrepared !PreparedSettlement
 editedRecordBytes ∷ Int → Word64
 editedRecordBytes regions = commandRecordBytes (4 * fromIntegral regions)
 

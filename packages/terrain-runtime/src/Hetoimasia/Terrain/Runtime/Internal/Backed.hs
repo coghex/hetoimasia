@@ -629,8 +629,9 @@ data Gathered
   | -- | A regional snapshot's copied regions, read from one committed version, with that version's content
     -- and knowledge revisions and the residency generation read when it was pinned.
     GatheredRegions ![(RegionCoord, RegionCopy)] !Revision !Revision !Word64
-  | -- | Whether each region was edited, read from one committed version, with that version's content and knowledge revisions.
-    GatheredEdited ![(RegionCoord, Bool)] !Revision !Revision
+  | -- | Whether each region was edited, read from one committed version, with how many regions that is, as the build counted them,
+    -- and that version's content and knowledge revisions.
+    GatheredEdited {-# UNPACK #-} !Int ![(RegionCoord, Bool)] !Revision !Revision
   | GatheredFailed !Handling
   | -- | Cancelled and drained: nothing to deliver.
     GatheredNothing
@@ -805,7 +806,7 @@ stepGatherTask svc key deliver = do
               mark ← atomically (notePressure svc >> stateStoragePressure <$> readSt svc)
               pure (Left (WakeOn (maybe (pure ()) (pressureChanged svc) mark)))
             BDone copies → pure (Right (GatheredRegions copies (gatherRevision task) (gatherKnowledge task) (gatherGeneration task)))
-            BEdited edited → pure (Right (GatheredEdited edited (gatherRevision task) (gatherKnowledge task)))
+            BEdited regions edited → pure (Right (GatheredEdited regions edited (gatherRevision task) (gatherKnowledge task)))
             BFailed handling → pure (Right (GatheredFailed handling))
             BDrained → pure (Right GatheredNothing)
           pure (RegionalRead b', progress)
@@ -832,9 +833,9 @@ stepGatherTask svc key deliver = do
                 _ → False
               delivering = case (key, result) of
                 (GatherRequest rid, GatheredRegions {}) → Just (rid, DeliversRegions)
-                -- an edited read's flags are delivered under its request's record as well
-                -- with the number of regions it answers for, which its record in the retained bank is charged for
-                (GatherRequest rid, GatheredEdited edited _ _) → Just (rid, DeliversEdited (length edited))
+                -- an edited read's flags are delivered under its request's record as well, with the number of regions it
+                -- answers for, which its record in the retained bank is charged for: the build's own count, never the flags walked
+                (GatherRequest rid, GatheredEdited regions _ _ _) → Just (rid, DeliversEdited regions)
                 _ → Nothing
           atomically $ do
             s ← readSt svc

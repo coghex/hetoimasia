@@ -5,11 +5,12 @@
 -- never an order, a time or a step count. Each builds its own service; nothing sleeps.
 module Test.TerrainRuntime.Edited (spec) where
 
-import Control.Concurrent.STM (atomically, check, readTVar, writeTVar)
+import Control.Concurrent.STM (atomically, check, readTVar, writeTVar, modifyTVar')
 import Control.Exception (evaluate, finally)
 import Control.Monad (forM_, void)
 import Data.Maybe (fromMaybe)
 import Data.Word (Word64)
+import qualified Data.Map.Strict as Map
 import Hetoimasia.Terrain.Cell (Cell (..), MaterialId, mkMaterialId)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..))
 import Hetoimasia.Terrain.Residency (LimitsSpec (..), Revision (..), modelRegions, regionCoord, regionGeneration, regionLastUse)
@@ -22,7 +23,7 @@ import Hetoimasia.Terrain.Shape (mkCornerMask)
 import Hetoimasia.Terrain.Source (CellSpec (..), LayerSpec (..), PatchSpec (..), SourceSpec (..))
 import Test.Hspec
 import Test.TerrainRuntime.Fixtures
-import Test.TerrainRuntime.Heap (Retained (..), retainedBy, retainedEach, walkOf)
+import Test.TerrainRuntime.Heap (Retained (..), retainedBy, retainedEach, retainedShallow, walkOf)
 import qualified Test.TerrainRuntime.Replacements as R
 import qualified Test.TerrainRuntime.Storage.Harness as H
 
@@ -308,26 +309,44 @@ skipped = ["Endpoint", "Done", "False", "True", "[]", "Nothing", "FlagsEnd"]
 -- | A request is charged for the regions it names from its admission, whatever its host does: at the cap, and for a single region.
 heldAtCap ∷ Spec
 heldAtCap = describe "charges a request 128 bytes and 128 for each region it names, until its answer is taken" $ do
-  it "at the region cap" $ heldWhileDelivering [region x y 0 | x ← [0 .. 15], y ← [0 .. 15]]
-  it "for one region, with its settlement withheld" $ heldWhileDelivering [edited']
+  it "at the region cap" $ heldWhileDelivering False [region x y 0 | x ← [0 .. 15], y ← [0 .. 15]]
+  it "for one region, with its settlement withheld" $ heldWhileDelivering False [edited']
+  it "for one region, its host preparing the settlement, with its settlement withheld" $ heldWhileDelivering True [edited']
+  it "at the region cap, its host preparing the settlement" $ heldWhileDelivering True [region x y 0 | x ← [0 .. 15], y ← [0 .. 15]]
 
-heldWhileDelivering ∷ [RegionCoord] → IO ()
-heldWhileDelivering regions = withService defaultConfig $ \svc → do
+-- | A host's endpoint, preparing its settlement when asked: the prepared value is the answer, and its settlement records it as the
+-- host's settled answer, keeping nothing but the host's own variable.
+endpointOf ∷ Bool → Service → Host → Endpoint
+endpointOf preparing svc host
+  | preparing = base {endpointPrepare = Just (\answer → PreparedSettlement answer (\a → modifyTVar' settled (Succeeded a :)))}
+  | otherwise = base
+  where
+    base = hostEndpoint svc Nothing host
+    !settled = hostSettled host
+
+heldWhileDelivering ∷ Bool → [RegionCoord] → IO ()
+heldWhileDelivering preparing regions = withService defaultConfig $ \svc → do
   (_, lease) ← openMain svc "main"
   base ← sum . map snd <$> bankHeld svc
   let charged = chargeFor (length regions)
   host ← newHost False
-  request ← okOf (editedWith svc (hostEndpoint svc Nothing host) lease regions)
+  request ← okOf (editedWith svc (endpointOf preparing svc host) lease regions)
   -- its answer is read into its record, and its settlement is withheld
   waitFor (readTVar (hostReady host) >>= check . (>= 1))
   settledOf host >>= (`shouldBe` [])
   held ← sum . map snd <$> bankHeld svc
   held - base `shouldBe` toInteger charged
-  -- while its answer waits for its host, the request's record keeps what it is charged for and nothing of how the answer was read
+  -- while its answer waits for its host, the request's record keeps what it is charged for and nothing of how the answer was read:
+  -- one form of its delivery, the answer or the host's prepared settlement, never both. What the host prepared is the host's own, as
+  -- its endpoint is, and not charged; the wrapper the record keeps it in is counted.
   waiting ← atomically (inspectRequestSTM svc request) >>= maybe (fail "no record while it waits") (evaluate . snd)
-  waitingWalk ← retainedBy skipped [] waiting
+  waitingWalk ← retainedShallow skipped ["PreparedSettlement"] ["PreparedSettlement", "FlagEdited", "FlagUnedited"] waiting
   retThunks waitingWalk `shouldBe` 0
   retBytes waitingWalk `shouldSatisfy` (<= charged)
+  retConstructors waitingWalk
+    `shouldBe` if preparing
+      then Map.singleton "PreparedSettlement" 1
+      else Map.singleton "FlagUnedited" (length regions)
   grant host
   waitFor (readTVar (hostSettled host) >>= check . not . null)
   settledOf host >>= \settled → case settled of

@@ -142,8 +142,8 @@ data BProgress
     BPressed !BusyReason
   | -- | Every region, ascending. The pin is still held: 'endBuild'.
     BDone ![(RegionCoord, RegionCopy)]
-  | -- | A probe's every region, ascending, with whether it was edited. The pin is still held: 'endBuild'.
-    BEdited ![(RegionCoord, Bool)]
+  | -- | A probe's every region, ascending, with whether it was edited, and how many it finished. The pin is still held: 'endBuild'.
+    BEdited {-# UNPACK #-} !Int ![(RegionCoord, Bool)]
   | -- | A closure or a defect. The pin is still held: 'endBuild'.
     BFailed !Handling
   | -- | Cancelled and drained: nothing of the backend is held for it. The pin is still held: 'endBuild'.
@@ -223,7 +223,7 @@ stepBuild io closing store = go stepsPerQuantum
 stepOnce ∷ Io → Closing → Store → Build → IO (Build, BProgress)
 stepOnce io closing store b = case bUnit b of
   Between → case bTodo b of
-    [] → pure (b, if bProbe b then BEdited (reverse (bEdited b)) else BDone (reverse (bDone b)))
+    [] → pure (b, if bProbe b then BEdited (bFinished b) (reverse (bEdited b)) else BDone (reverse (bDone b)))
     -- EACH REGION STARTS FROM A FRESH WINDOW ON THE SAME PIN: what one region kept is dropped, so the
     -- window never holds more than one reader may pin whatever the build spans, and every window reads
     -- the one version the build pinned
