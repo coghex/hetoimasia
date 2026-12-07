@@ -2435,12 +2435,20 @@ stepDiscoveryTraced env hdr0 prov0 allow
 inspectHead ∷ Header → M (Header, Bool, EdgeResult)
 inspectHead hdr = do
   let seqNo = hHead hdr
-  -- the head's read is held to the retained limit as the update it leads to is: a chunk's once, against what it leaves; an
-  -- edit's at once, as every charge of an edit is
-  r ← retainedLifted (getRec (KeyTodo seqNo))
-  case r of
-    Just (RecChunkTodo todo) → inspectChunk hdr seqNo todo
-    _ → holdRetained (StopCapacity CapacityRetainedBytes) >> inspectEdgeTodo hdr seqNo r
+  env ← askEnv
+  if isFunctionEnv env
+    then do
+      -- over function ground the head's read is held to the retained limit as the update it leads to is: a chunk's once,
+      -- against what it leaves; an edit's at once, as every charge of an edit is
+      r ← retainedLifted (getRec (KeyTodo seqNo))
+      case r of
+        Just (RecChunkTodo todo) → inspectChunk hdr seqNo todo
+        _ → holdRetained (StopCapacity CapacityRetainedBytes) >> inspectEdgeTodo hdr seqNo r
+    else
+      -- over a recipe, which has no chunk steps, the read is charged as every other read is
+      getRec (KeyTodo seqNo) >>= \case
+        Just (RecChunkTodo todo) → inspectChunk hdr seqNo todo
+        r → inspectEdgeTodo hdr seqNo r
 
 -- | 'inspectHead' for an edit's obligation, or a missing or malformed one.
 inspectEdgeTodo ∷ Header → Word64 → Maybe Record → M (Header, Bool, EdgeResult)

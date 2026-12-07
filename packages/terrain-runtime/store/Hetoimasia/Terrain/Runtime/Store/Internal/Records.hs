@@ -307,9 +307,13 @@ unsupportedTag = 0xFF
 storableRecord ∷ Palette → Record → Bool
 storableRecord palette r = encodeValue palette r /= BS.singleton unsupportedTag
 
--- | Whether this format has a key of this kind: a chunk of a function source's record has none, written or deleted.
+-- | Whether this format has a key of this kind: a chunk of a function source's record has none, written or deleted. Only those
+-- kinds are named; any other key this format cannot encode is refused where it is today, as a malformed write.
 storableKey ∷ RecordKey → Bool
-storableKey key = encodeKey key /= BS.singleton unsupportedTag
+storableKey = \case
+  KeyProcessed _ → False
+  KeyWanted _ → False
+  _ → True
 
 -- | The record a value names under a key, if the value is well formed and of the kind the key requires, and, for a run, if
 -- every cell it names is a solid of a material the palette assigns.

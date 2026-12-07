@@ -1035,6 +1035,10 @@ spec = describe "the private page codec against independent bytes" $ do
       -- a deletion under a key this format has no kind for is refused as a write is
       refused (go [(KeyProcessed region, Nothing)])
       refused (go [(KeyWanted region, Nothing)])
+      -- a key of an existing kind that names what no record may keeps its own refusal
+      case go [(KeyLink SkyNode, Nothing)] of
+        Refused (Invalid (MalformedWrite named)) → named `shouldBe` KeyLink SkyNode
+        other → expectationFailure ("a deletion naming open sky: " <> show other)
     it "refuses a header that says its history holds a closure, even with no write" $ do
       let cfg = either (error . show) id (mkStoreConfig smallSpec)
           roots0 = storeRoots (hStore (newH smallSpec identPal))
