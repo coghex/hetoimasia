@@ -41,6 +41,27 @@
 -- unknown, and a sealed space stays unknown whatever is queried, resident or
 -- raw-edited.
 --
+-- = Over a function source
+--
+-- 'mkFunctionEnv' builds the environment over a function source
+-- ("Hetoimasia.Terrain.Generated") without calling its functions. Ground is the caller's: the
+-- packed chunks it supplies ('withChunk'), each with its pockets ("Hetoimasia.Terrain.Pockets")
+-- worked out once when it is wrapped ('groundChunk'). A cell the stated levels and its column's
+-- sky level settle needs no chunk, nor does one an air run or an exact run fixes; any other read
+-- of a chunk not supplied suspends the operation naming it ('LookupChunk'), stages nothing, and a
+-- batch that meets one returns no candidate ('Stalled'). The chunks read are traced
+-- ('readChunks'), and they are not provider reads: no figure charges them.
+--
+-- The void of an untouched cell is open sky ('SkyNode') or its chunk's pocket ('PocketNode').
+-- Open sky is known, has no record and is never joined: a class that meets it is made known.
+-- A pocket with no record is known exactly when it touches the sky. A connection to covered
+-- ground joins that cell's pocket, and pockets are joined to each other only by the edits that
+-- reach them, so a dig into a cave discovers the pocket on its side of a chunk face alone. A
+-- replacement is never 'MaySeal' and no closure is begun; the voids it leaves keep their nodes,
+-- and a void it leaves in the sky starts known. There is no compiled component: the
+-- whole-component readers answer 'UnknownComponent', and a region is planned cell by cell.
+-- A record may name a pocket; replay checks the name's shape ('pocketNameValid').
+--
 -- = The forest
 --
 -- A node is a source component ('SrcNode'), a run of air levels of one column
@@ -292,8 +313,19 @@ module Hetoimasia.Terrain.Discovery
   , envLimits
   , envSharedBytes
 
+    -- * Over a function source
+  , mkFunctionEnv
+  , GroundChunk
+  , groundChunk
+  , groundChunkPockets
+  , Ground
+  , noGround
+  , withChunk
+  , groundRegions
+
     -- * Records
   , Node (..)
+  , pocketNameValid
   , Area (..)
   , Boundary (..)
   , RunBody (..)

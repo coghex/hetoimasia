@@ -16,7 +16,9 @@ import qualified Data.ByteString as BS
 import Data.List (nub, sortOn)
 import qualified Data.Map.Strict as Map
 import Data.Word (Word64)
+import Hetoimasia.Terrain.Coordinate (RegionCoord (..))
 import Hetoimasia.Terrain.Discovery (Node (..), Record, RecordKey (..))
+import Hetoimasia.Terrain.Pockets (PocketId (..))
 import Hetoimasia.Terrain.Residency (Revision (..))
 import Hetoimasia.Terrain.Palette (emptyPalette)
 import Hetoimasia.Terrain.Residency (ArenaId (..))
@@ -323,7 +325,7 @@ specAdversarial depth = describe "adversarial histories over both key kinds, at 
     [r | r@(h0, _, _) ← rows, h0 /= 3] `shouldBe` []
   it "TRIPWIRE: every link key is 52 bytes, of every kind, so a repack of the links tree installs a separator of the length it replaces and a parent cannot grow on a deletion" $ do
     let col = columnAt 3 (-4)
-        keys = [srcNode 1 2 3, RunNode col 0, CellNode col 4, BornNode (Revision 3) (tileAt 1 2 3)]
+        keys = [srcNode 1 2 3, RunNode col 0, CellNode col 4, BornNode (Revision 3) (tileAt 1 2 3), PocketNode (PocketId (RegionCoord (-2) 0 3) 31 15 0)]
     nub [BS.length (encodeKey (KeyLink k)) | k ← keys] `shouldBe` [52]
   it "collapses a root whose only two children a replacement-triggered repack merged, then keeps shrinking replacements legal (the round-15 sequence)" $ do
     -- 52 RunNode link records with long values make a root over two leaves; deleting both ends thins the leaves; shorter values then

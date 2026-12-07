@@ -82,7 +82,6 @@ import Hetoimasia.Terrain.Internal.Discovery.Volume (voidAdded, voidsOverlap)
 import Hetoimasia.Terrain.Internal.Discovery.Work
 import Hetoimasia.Terrain.Residency (Revision (..))
 import Hetoimasia.Terrain.Opening (cellComponents, openingArea, portalOpening, portalsOn)
-import Hetoimasia.Terrain.Query (cellAt)
 
 -- | The result of putting a request to the closure's entry.
 data ClosureOutcome
@@ -266,7 +265,10 @@ beginClosure env hdr prov allow entries = fst (beginClosureTraced env hdr prov a
 beginClosureTraced ∷ Env → Header → Provider → Allowance → [CellReplacement] → (Either Refusal ClosureOutcome, ReadSet)
 beginClosureTraced env hdr prov allow entries = case stageReplacementTraced env hdr prov allow entries of
   (Left refusal, rs) → (Left refusal, rs)
-  (Right MaySeal, rs) → (maybe (Left (Corrupt BadAccounting)) begin (resolveReplacements (envSource env) entries), rs)
+  -- only a recipe answers 'MaySeal': over a function source a replacement never rebuilds
+  (Right MaySeal, rs) → case envRecipe env of
+    Nothing → (Left (Corrupt RecipeOnly), rs)
+    Just recipe → (maybe (Left (Corrupt BadAccounting)) begin (resolveReplacements (recipeSource recipe) entries), rs)
   (Right outcome, rs) → (Right (ClosureDecided outcome), rs)
   where
     limits = envLimits env
@@ -301,9 +303,12 @@ stepClosure env hdr prov work allow = fst (stepClosureTraced env hdr prov work a
 stepClosureTraced ∷ Env → Header → Provider → WorkProvider → Allowance → (Either Refusal ClosureStep, ReadSet)
 stepClosureTraced = stepClosureWithin maxBound
 
--- | 'stepClosureTraced' of at most so many units. None reads nothing and advances by no record.
+-- | 'stepClosureTraced' of at most so many units. None reads nothing and advances by no record. Over a function source no
+-- preparation can have begun, and a step is refused.
 stepClosureWithin ∷ Int → Env → Header → Provider → WorkProvider → Allowance → (Either Refusal ClosureStep, ReadSet)
-stepClosureWithin most env hdr prov0 work allow = loop 0 (emptyS caps) {sBacking = work}
+stepClosureWithin most env hdr prov0 work allow = case envRecipe env of
+  Nothing → (Left (Corrupt RecipeOnly), noReads)
+  Just _ → loop 0 (emptyS caps) {sBacking = work}
   where
     limits = envLimits env
     prov = prov0 {providerRebuilt = hRebuilt hdr}
@@ -460,10 +465,10 @@ cuts ∷ U (Bounds M)
 cuts = bounds . progressEntries <$> progressNow
 
 nextAlong ∷ Env → Axis → Int64 → U Int64
-nextAlong env axis v = cuts >>= \b → lift (nextCut (envConnectivity env) b axis v)
+nextAlong _ axis v = cuts >>= \b → lift (recipeM >>= \recipe → nextCut (recipeConn recipe) b axis v)
 
 prevAlong ∷ Env → Axis → Int64 → U Int64
-prevAlong env axis v = cuts >>= \b → lift (prevCut (envConnectivity env) b axis v)
+prevAlong _ axis v = cuts >>= \b → lift (recipeM >>= \recipe → prevCut (recipeConn recipe) b axis v)
 
 -- | The upper end of a box on an axis.
 upperOf ∷ Env → BoxKey → Axis → U Int64
@@ -614,7 +619,7 @@ perform env hdr phase = case phase of
           _ → next (Roots (Just node))
       _ → next (Links Nothing)
   SourceCheck name resume found box → case name of
-    SrcNode source → case componentMemberFrom (envConn env) (envMembers env) source found of
+    SrcNode source → lift recipeM >>= \recipe → case componentMemberFrom (recipeConn recipe) (recipeMembers recipe) source found of
       Nothing → next (maybe (Roots (Just name)) (Links . Just) resume)
       Just (at, Nothing) → next (SourceCheck name resume (at + 1) Nothing)
       Just (at, Just range) → case box of
@@ -644,7 +649,7 @@ perform env hdr phase = case phase of
       next (Runs Nothing Nothing)
     Just (key, labelled) → do
       let tile = boxTile key
-      sourced ← maybe (pure False) (const (readsSource env tile)) labelled
+      sourced ← maybe (pure False) (const (readsSource tile)) labelled
       case labelled of
         Just anchor | sourced → do
           node ← className hdr anchor
@@ -867,17 +872,17 @@ count env anchor key = do
 
 -- | Whether a domain tile's void is that of the source cell once the closure is published: no run
 -- will name it.
-readsSource ∷ Env → TileCoord → U Bool
-readsSource env tile = changeAt tile >>= \case
-  Just entry → pure (not (isJust (retainedBody (retainFinal (sourceCell env tile) (replaceFinal entry)))))
+readsSource ∷ TileCoord → U Bool
+readsSource tile = changeAt tile >>= \case
+  Just entry → (\source → not (isJust (retainedBody (retainFinal source (replaceFinal entry))))) <$> sourceCell tile
   Nothing → do
     now ← heldAt tile
     pure $ case nowRun now of
       Nothing → True
       Just (_, RunValue body _) → body == BodySource
 
-sourceCell ∷ Env → TileCoord → Cell
-sourceCell env = cellAt (envSource env) emptyChanges
+sourceCell ∷ TileCoord → U Cell
+sourceCell = lift . sourceCellOf
 
 -- ---------------------------------------------------------------------------
 -- Runs
@@ -991,8 +996,9 @@ stretchEnd env column@(Column x y) low hi (RunValue body origin) = do
       case body of
         BodyMask _ → do
           retired ← maybe (pure False) replaced origin
+          recipe ← lift recipeM
           -- the source is not looked at at all unless the name goes
-          pure $! case if retired then runsIn (columnView (envSource env) emptyChanges column) low bound else [] of
+          pure $! case if retired then runsIn (columnView (recipeSource recipe) emptyChanges column) low bound else [] of
             (_, end, _) : _ → end
             [] → bound
         _ → pure bound
@@ -1009,8 +1015,9 @@ stretchValue env hdr tile@(TileCoord x y _) held = do
   labelled ← boxHolding env tile >>= member
   changed ← changeAt tile
   case (changed, held) of
-    (Just entry, _) →
-      case retainedBody (retainFinal (sourceCell env tile) (replaceFinal entry)) of
+    (Just entry, _) → do
+      source ← sourceCell tile
+      case retainedBody (retainFinal source (replaceFinal entry)) of
         Nothing → pure Nothing
         Just body → do
           node ← case labelled of

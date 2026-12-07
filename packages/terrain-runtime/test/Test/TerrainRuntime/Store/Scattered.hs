@@ -586,7 +586,7 @@ specFingerprint = describe "round 13: the facts a window carries are trusted onl
         memo = FactEdge TreeTodo True (PageNo 5) 99 bound bound 0
         proof = FactUnreachable (PageNo 9)
         key = firstKeys !! 0
-        readSet = ReadSet [(key, Nothing)] [] [] [] []
+        readSet = ReadSet [(key, Nothing)] [] [] [] [] []
         carrying = windowCheckpoint (Facts fp [memo, proof] (packReads emptyPalette readSet)) (limitWork 64 (storeWindow (hStore h0)))
         held w = (windowMemoBytes w, windowKnows proof w, windowReadFactCount w, windowWork w)
     held carrying `shouldBe` (factBytesOf memo, True, 1, 64)
