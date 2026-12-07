@@ -5,6 +5,7 @@
 module Test.TerrainRuntime.Heap
   ( Retained (..)
   , retainedBy
+  , retainedData
   , Root
   , walkOf
   , retainedEach
@@ -34,12 +35,12 @@ data Retained = Retained
   }
   deriving stock (Eq, Show)
 
--- | A value to walk, with the constructors its walk skips and counts.
-data Root = Root [String] [String] !Box
+-- | A value to walk, with the constructors its walk skips and counts, and whether it skips function closures.
+data Root = Root [String] [String] !Bool !Box
 
 -- | A root of a sample, skipping and counting as 'retainedBy' does. Nothing of the value is forced.
 walkOf ∷ [String] → [String] → a → Root
-walkOf skip count value = Root skip count (asBox value)
+walkOf skip count value = Root skip count False (asBox value)
 
 -- | Perform a major collection, then walk everything reachable from a value, counting each closure once.
 -- A forwarding indirection (what an updated thunk leaves; the collection removes most, not the one of an
@@ -51,6 +52,11 @@ walkOf skip count value = Root skip count (asBox value)
 -- in @count@ are counted.
 retainedBy ∷ [String] → [String] → a → IO Retained
 retainedBy skip count value = performMajorGC >> walk (walkOf skip count value)
+
+-- | 'retainedBy', where a function closure, saturated or partially applied, is neither counted nor entered: the data a value keeps,
+-- without the callbacks it holds and what they close over (a host's settlement and its state, say).
+retainedData ∷ [String] → [String] → a → IO Retained
+retainedData skip count value = performMajorGC >> walk (Root skip count True (asBox value))
 
 -- | One sample of several values that are all ready to be read: one major collection, then each walked as
 -- 'retainedBy' walks it. A walk forces nothing and each counts on its own, so a closure two roots share is
@@ -64,7 +70,7 @@ retainedEach roots = do
 
 -- | The walk of one root, after its sample's collection.
 walk ∷ Root → IO Retained
-walk (Root skip count start) = do
+walk (Root skip count skipFunctions start) = do
   (_, _, r) ← go (IntMap.empty, [], Retained 0 0 0 Map.empty) start
   pure r
   where
@@ -91,6 +97,8 @@ walk (Root skip count start) = do
               | con `elem` skip → pure (seen', claimed', r)
               | otherwise →
                   descend r {retConstructors = if con `elem` count then Map.insertWith (+) con 1 (retConstructors r) else retConstructors r}
+            FunClosure {} | skipFunctions → pure (seen', claimed', r)
+            PAPClosure {} | skipFunctions → pure (seen', claimed', r)
             _ → descend r {retThunks = retThunks r + if unevaluated closure then 1 else 0}
           where
             -- the figures are made here, at the visit: left lazy, a closure's size would be read whenever the

@@ -115,6 +115,8 @@ recordPrice = \case
   RecordReplay → 192
   RecordConflict → 192
   RecordDelivered → 192
+  -- a read of whether regions were edited: 128 bytes and 128 for each region, and 128 more when its host prepares its settlement
+  RecordEdited regions prepares → 128 + 128 * fromIntegral regions + (if prepares then 128 else 0)
   RecordOther → resultRecord
 
 -- | The most a whole-cell removal can raise the payload of the segment it edits: a dense

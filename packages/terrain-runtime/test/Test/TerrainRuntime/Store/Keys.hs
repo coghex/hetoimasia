@@ -54,6 +54,7 @@ spec = describe "the keys of every tree: kinds, lengths, namespaces, and the who
           , ("links", "source node", [encodeKey (linkKey (srcNode x y z)) | x ← [0, 1, 7], y ← [0, 3], z ← [0, 5]])
           , ("links", "run node", [encodeKey (linkKey (RunNode (columnAt x y) (fromInteger lo))) | x ← [0, 1, 7], y ← [0, 3], lo ← [0, 5]])
           , ("links", "pocket", [encodeKey (linkKey (PocketNode (PocketId (RegionCoord rx ry rz) l y x))) | rx ← [-5, 0, 4], ry ← [-1, 2], rz ← [-3, 0, 1], (l, y, x) ← [(0, 0, 0), (31, 15, 15)]])
+          , ("links", "region mark", [markKey (RegionCoord x y z) | x ← [0, -1, 7], y ← [0, 3], z ← [0, -2]])
           , ("todo", "sequence", [encodeKey (todoKey n) | n ← edges])
           , ("free", "extent", [fst (encodeFree s 1) | s ← edges])
           , ("retire", "entry (version)", [versionKey v | v ← edges])
@@ -65,6 +66,11 @@ spec = describe "the keys of every tree: kinds, lengths, namespaces, and the who
     let lengthsOf t = nub (concat [ls | (t', _, ls, _) ← table, t' == t])
     [(t, lengthsOf t) | t ← ["runs", "todo", "free", "retire", "links"], length (lengthsOf t) /= 1] `shouldBe` []
     lengthsOf "links" `shouldBe` [52]
+    -- a region's mark is a link key of its own first byte, 0xFF, after every other kind of the tree
+    let firsts = [(k, b) | (t, k, _, bs) ← table, t == "links", b ← bs]
+    lookup "region mark" firsts `shouldBe` Just (BS.singleton 0xFF)
+    maximum (map snd firsts) `shouldBe` BS.singleton 0xFF
+    length [() | (k, b) ← firsts, k /= "region mark", b == BS.singleton 0xFF] `shouldBe` 0
     lengthsOf "retire" `shouldBe` [retireKeyBytes]
   it "the kinds of the retirement tree are disjoint and each is ordered by its number, over the full range of its field" $ do
     let versions = sort edges

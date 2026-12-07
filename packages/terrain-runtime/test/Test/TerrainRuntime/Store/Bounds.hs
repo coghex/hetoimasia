@@ -16,6 +16,7 @@ import Test.TerrainRuntime.Output (printLine)
 import Control.Monad (foldM, forM_)
 import qualified Data.ByteString as BS
 import qualified Data.Map.Strict as Map
+import qualified Data.Set as Set
 import Data.Word (Word64)
 import GHC.Conc (getAllocationCounter)
 import GHC.Stats (RTSStats (..), GCDetails (..), getRTSStats, getRTSStatsEnabled)
@@ -425,7 +426,10 @@ spec = describe groupLabel $ do
         must (checkH h1)
         (length (rLoose (storeRoots (hStore h1))) <= looseCap) `shouldBe` True
       other → expectationFailure ("a removal at a full loose list was not planned: " <> take 200 (show other))
-    -- and maintenance is owed with nothing to reclaim: it spills, each transaction lowering the list, until the soft cap
+    -- and maintenance is owed with nothing to reclaim: it spills, each transaction lowering the list, until the soft cap, and every
+    -- spill keeps the mark of the region the two removals changed
+    let marked = Set.singleton (0, 0, 0)
+    must (marksH hFull) `shouldReturn` marked
     let spillAll h n
           | not (maintenanceOwed (hStore h)) = Right h
           | n > (200 ∷ Int) = Left "the drain did not end"
@@ -435,6 +439,8 @@ spec = describe groupLabel $ do
               case m of
                 Planned pl → do
                   h' ← commitPlan h pl
+                  marks ← marksH h'
+                  if marks /= marked then Left ("spill " <> show n <> " changed the marks to " <> show (Set.toList marks)) else Right ()
                   if mFreed (plMeasure pl) == 0 && length (rLoose (storeRoots (hStore h'))) < l then spillAll h' (n + 1) else Left ("a spill did not lower the list: " <> show (l, length (rLoose (storeRoots (hStore h')))))
                 other → Left ("maintenance with nothing to reclaim answered " <> take 200 (show other))
     hDone ← must (spillAll hFull 0)

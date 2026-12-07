@@ -40,6 +40,7 @@ module Hetoimasia.Terrain.Runtime.Settlement
   , replacementRefusalSTM
   , knowledgeWith
   , regionsWith
+  , editedWith
   , growWith
   , retryWith
 
@@ -55,6 +56,7 @@ module Hetoimasia.Terrain.Runtime.Settlement
 
 import Control.Concurrent.STM
 import Control.Monad (void)
+import Data.Maybe (isJust)
 import Data.Text (Text)
 import Hetoimasia.Terrain.Cell (Cell, Column, ZRange)
 import Hetoimasia.Terrain.Coordinate (RegionCoord, TileCoord)
@@ -153,6 +155,12 @@ knowledgeWith svc ep lease tile = atomically (admit svc ep (SubKnowledge lease t
 -- until it releases it ('Hetoimasia.Terrain.Runtime.releaseRegionBorrow').
 regionsWith ∷ Service → Endpoint → ArenaLease → [RegionCoord] → IO (Either Refused Request)
 regionsWith svc ep lease regions = atomically (admit svc ep (SubRegions lease regions))
+
+-- | Whether each of some whole regions was edited, read from the store's marks at one committed
+-- version and settled labelled with that version's content revision ('Hetoimasia.Terrain.Runtime.editedIn'). It admits with
+-- a regional snapshot's bounds on the set and holds a command slot and a record, nothing more.
+editedWith ∷ Service → Endpoint → ArenaLease → [RegionCoord] → IO (Either Refused Request)
+editedWith svc ep lease regions = atomically (admit svc ep (SubEdited lease (isJust (endpointPrepare ep)) regions))
 
 -- | The creator's growth of an arena's allowance to a size in bytes (requirement 9): equal is an
 -- idempotent success, smaller settles @storage_size_not_increased@, larger becomes spendable only

@@ -18,8 +18,10 @@
 --                  3 revision(8) tile(24) zeros(19)       52   -- BornNode
 --                  4 revision(8) tile(24) known(1) zeros(18) 52   -- RebuiltNode
 --                  5 region(24) level(1) y(1) x(1) zeros(24) 52 -- PocketNode; every link key is 52 bytes, so one length for the tree
+--               0xFF x(8) y(8) z(8) zeros(27)            52   -- a region's mark: the store's own, no 'RecordKey'; the last tag, so logical scans end there
 --             val  0 size(8) known(1)                    10   -- RecRoot
 --                  1 node-key                            53   -- RecChild
+--                  (empty)                                0   -- a mark: a region an explicit edit has changed a cell of
 -- TreeTodo    key  sequence(8)                            8
 --             val  tile(24) done(1)                      25   -- done in 0 .. 6; 0 only after a closure
 -- TreeFree    key  start page(8)                          8
@@ -68,6 +70,13 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Records
   , storableRecord
   , storableKey
   , decodeKey
+  , markTag
+  , isMarkKey
+  , markKey
+  , decodeMarkKey
+  , markValue
+  , decodeMarkValue
+  , regionOfTile
   , decodeValue
   , validateEntry
   , encodeBound
@@ -123,7 +132,7 @@ import Data.Maybe (isJust)
 import Data.Word (Word16, Word32, Word64, Word8)
 import Hetoimasia.Terrain.Cell (Cell (..), Column (..), mkColumn)
 import Hetoimasia.Terrain.Connectivity (Axis (..), keyOrigin, keyParameters, mkComponentKey)
-import Hetoimasia.Terrain.Coordinate (AxisCoord, RegionCoord (..), TileCoord (..), axisFromInteger, axisValue, tileCoord)
+import Hetoimasia.Terrain.Coordinate (AxisCoord, RegionCoord (..), TileCoord (..), axisFromInteger, axisValue, decomposeTile, tileCoord)
 import Hetoimasia.Terrain.Discovery (Boundary (..), Node (..), Record (..), RecordKey (..), Root (..), RunBody (..), RunValue (..), Todo (..), pocketNameValid, runRecord, validRun)
 import Hetoimasia.Terrain.Pockets (PocketId (..))
 import Hetoimasia.Terrain.Palette (Palette, mkPackedBits, packCell, packedBits, unpackCell)
@@ -262,6 +271,44 @@ decodeKey TreeTodo bs
 decodeKey TreeOrder bs
   | isAreaKey bs = KeyArea <$> getTile bs 1
 decodeKey _ _ = Nothing
+
+-- ---------------------------------------------------------------------------
+-- A region's mark
+
+-- | The tag of a region's mark in the links tree, above every node's: the greatest a key can begin with, so a logical scan of the links,
+-- which yields nodes, ends at the first mark. A mark is the store's own record, not a logical one: no 'RecordKey' names it.
+markTag ∷ Word8
+markTag = 0xFF
+
+-- | Whether a key of 'TreeLinks' is a mark's (and not a node's).
+isMarkKey ∷ ByteString → Bool
+isMarkKey k = BS.length k == nodeBytesLength && tagAt k 0 == tagOf markTag
+
+-- | The key of a region's mark: the tag, the region's three coordinates and zeros to a node key's length, so the tree keeps one key
+-- length.
+markKey ∷ RegionCoord → ByteString
+markKey (RegionCoord x y z) = BS.concat [BS.singleton markTag, biased x, biased y, biased z, BS.replicate (nodeBytesLength - 25) 0]
+
+-- | The region a mark's key names, if it is well formed and a supported one: every cell of it a supported tile, which the rows of its three
+-- coordinates ('RegionColumn', 'RegionLevel') allow exactly.
+decodeMarkKey ∷ ByteString → Maybe RegionCoord
+decodeMarkKey k
+  | isMarkKey k, BS.all (== 0) (BS.drop 25 k) = RegionCoord <$> storedAt RegionColumn Biased k 1 <*> storedAt RegionColumn Biased k 9 <*> storedAt RegionLevel Biased k 17
+  | otherwise = Nothing
+
+-- | A mark's value: nothing. Its key says everything.
+markValue ∷ ByteString
+markValue = BS.empty
+
+-- | Whether a value is a mark's: empty, and nothing else.
+decodeMarkValue ∷ ByteString → Maybe ()
+decodeMarkValue v
+  | BS.null v = Just ()
+  | otherwise = Nothing
+
+-- | The region of a tile: 16 by 16 columns and 32 levels, by floor division.
+regionOfTile ∷ TileCoord → RegionCoord
+regionOfTile = fst . decomposeTile
 
 -- | The value bytes of a logical record, the cells of its runs by the arena's palette. A run this palette cannot hold (an
 -- exact cell of a material it does not assign, or air) is the one reserved byte no reader accepts, never another run:
@@ -583,6 +630,10 @@ validateEntry palette tree total k v = case tree of
     | BS.length k == retireKeyBytes && tagAt k 0 == tagOf retirePageTag → maybe (Left MalformedValue) (const (Right ())) (decodeRetiredPage total k v)
     | otherwise → maybe (Left MalformedValue) (const (Right ())) (decodeRetire total k v)
   TreePending → boundary (decodeBoundChange v)
+  TreeLinks
+    | isMarkKey k → do
+        _ ← maybe (Left MalformedKey) Right (decodeMarkKey k)
+        maybe (Left MalformedValue) Right (decodeMarkValue v)
   TreeOrder
     | Just _ ← decodeAreaGroup k → maybe (Left MalformedValue) (const (Right ())) (decodeBoundCount v)
     | BS.length k == areaCellKeyBytes → maybe (Left MalformedValue) (const (Right ())) (decodeAreaCell k v)

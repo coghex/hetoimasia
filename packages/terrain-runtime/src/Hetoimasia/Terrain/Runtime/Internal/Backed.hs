@@ -108,7 +108,7 @@ import Hetoimasia.Terrain.Runtime.Backed.Surface (changesOfGathered, editableCha
 import Hetoimasia.Terrain.Runtime.Backed.Query
 import Hetoimasia.Terrain.Runtime.Backed.Probe
 import Hetoimasia.Terrain.Runtime.Backed.RegionCopy (RegionCopy)
-import Hetoimasia.Terrain.Runtime.Backed.Regional (BProgress (..), buildDraining, buildRegionsDone, cancelBuild, endBuild, startBuild, stepBuild)
+import Hetoimasia.Terrain.Runtime.Backed.Regional (BProgress (..), buildDraining, buildRegionsDone, cancelBuild, endBuild, startBuild, startEditedBuild, stepBuild)
 import qualified Hetoimasia.Terrain.Runtime.Backed.Growth as Growth
 import Hetoimasia.Terrain.Runtime.Backed.Txn (Done (..), Io (..), Progress (..))
 import qualified Hetoimasia.Terrain.Runtime.Backed.Txn as Txn
@@ -629,6 +629,9 @@ data Gathered
   | -- | A regional snapshot's copied regions, read from one committed version, with that version's content
     -- and knowledge revisions and the residency generation read when it was pinned.
     GatheredRegions ![(RegionCoord, RegionCopy)] !Revision !Revision !Word64
+  | -- | Whether each region was edited, read from one committed version, with how many regions that is, as the build counted them,
+    -- and that version's content and knowledge revisions.
+    GatheredEdited {-# UNPACK #-} !Int ![(RegionCoord, Bool)] !Revision !Revision
   | GatheredFailed !Handling
   | -- | Cancelled and drained: nothing to deliver.
     GatheredNothing
@@ -657,6 +660,9 @@ data ReadWhat
     ReadPages ![(PageNo, ReadMode)] ![Condition] !CreatorBasis
   | -- | a regional snapshot's build of these regions
     ReadRegions ![RegionCoord]
+  | -- | whether each of these regions was edited, read from one pinned version, with whether the request's host prepares its
+    -- settlement and how many regions they are, counted at admission
+    ReadEdited !Bool !Int ![RegionCoord]
 
 startGatherFor ∷ Service → GatherFor → ArenaId → ReadWhat → STM Bool
 startGatherFor svc key aid what = do
@@ -665,15 +671,25 @@ startGatherFor svc key aid what = do
   case Map.lookup aid (stateArenas st) of
     Just arena
       | not (Map.member key (stateGathers st))
+      , liveRequest st
       , canStartGather (gathersPerArena (serviceConfig svc)) st adm aid
       , Right (grant, adm') ← A.reserve A.Foreground (pinCredits aid) adm
       , Right (store', run) ← begin arena → do
           sameCommittedSTM aid st store'
           writeTVar (serviceEditBank svc) adm'
-          writeTVar (serviceState svc) (putStore aid store' st) {stateGathers = Map.insert key (GatherTask aid run grant (arenaRevision arena) (D.authKnowledge (arenaAuthority arena)) (arenaGeneration arena) (storeVersion (arenaStore arena)) WakeNow) (stateGathers st)}
+          writeTVar (serviceState svc) (putStore aid store' st) {stateGathers = Map.insert key (GatherTask aid run grant (arenaRevision arena) (D.authKnowledge (arenaAuthority arena)) (arenaGeneration arena) (storeVersion (arenaStore arena)) WakeNow asked prepares) (stateGathers st)}
           pure True
     _ → pure False
   where
+    -- a read of whether regions were edited is installed only for a request the table still holds, decided in this very
+    -- transaction: one cancelled since the owner chose it would otherwise start a build holding the regions it names with no
+    -- charge for them ('editedRequestEnded' charges only what it finds installed)
+    liveRequest st = case (key, what) of
+      (GatherRequest rid, ReadEdited {}) → Map.member rid (stateRequests st)
+      _ → True
+    (prepares, asked) = case what of
+      ReadEdited p n _ → (p, n)
+      _ → (False, 0)
     begin arena = case what of
       ReadRuns columns cap → fmap RunsRead <$> startGatherCapped (keptPinLimit cap (length columns)) cap (arenaStore arena) columns
       ReadLoad region cover → fmap RunsRead <$> startGatherLoad (extentLevels (serviceConfig svc)) region cover (arenaStore arena)
@@ -683,6 +699,7 @@ startGatherFor svc key aid what = do
       -- ONE ROOT: the build's pin, and the revisions and the generation its snapshot is labelled with, are
       -- taken in this one transaction
       ReadRegions regions → fmap RegionalRead <$> startBuild (arenaStore arena) (arenaEnv arena) regions
+      ReadEdited _ _ regions → fmap RegionalRead <$> startEditedBuild gatherPinLimit (arenaStore arena) (arenaEnv arena) regions
 
 -- | WHAT A READ KEEPS IS CONTAINED IN ITS PIN CREDIT: a gather that may keep @cap@ runs of @columns@
 -- columns pins at most the reader's pin credit less those runs' bytes (by "Hetoimasia.Terrain.Changes"'s
@@ -793,6 +810,7 @@ stepGatherTask svc key deliver = do
               mark ← atomically (notePressure svc >> stateStoragePressure <$> readSt svc)
               pure (Left (WakeOn (maybe (pure ()) (pressureChanged svc) mark)))
             BDone copies → pure (Right (GatheredRegions copies (gatherRevision task) (gatherKnowledge task) (gatherGeneration task)))
+            BEdited regions edited → pure (Right (GatheredEdited regions edited (gatherRevision task) (gatherKnowledge task)))
             BFailed handling → pure (Right (GatheredFailed handling))
             BDrained → pure (Right GatheredNothing)
           pure (RegionalRead b', progress)
@@ -818,7 +836,10 @@ stepGatherTask svc key deliver = do
                 GatheredChanges {} → True
                 _ → False
               delivering = case (key, result) of
-                (GatherRequest rid, GatheredRegions {}) → Just rid
+                (GatherRequest rid, GatheredRegions {}) → Just (rid, DeliversRegions)
+                -- an edited read's flags are delivered under its request's record as well, with the units its record in the
+                -- retained bank is charged: from the build's own count, never the flags walked
+                (GatherRequest rid, GatheredEdited regions _ _ _) → Just (rid, DeliversEdited regions (gatherPrepares task))
                 _ → Nothing
           atomically $ do
             s ← readSt svc
@@ -833,14 +854,14 @@ stepGatherTask svc key deliver = do
             -- a regional borrow whose request ended while this build ran is released now it has drained, or
             -- once its delivery ends
             case (key, delivering) of
-              (_, Just rid) → modifySt svc (\s' → s' {stateDelivering = Set.insert rid (stateDelivering s')})
+              (_, Just (rid, regions)) → modifySt svc (\s' → s' {stateDelivering = Map.insert rid regions (stateDelivering s')})
               (GatherRequest rid, Nothing) → releaseOrphanedSTM svc rid
               (GatherJob _, Nothing) → pure ()
             markFreed svc
-          deliver result `finally` (forM_ delivering (\rid → atomically (endDelivery rid)) >> when holdsGrant (atomically (modifySt svc (\s' → s' {stateDeliveryGrants = stateDeliveryGrants s' - 1}) >> modifyTVar' (serviceEditBank svc) (releaseCredit (gatherGrant task)) >> markFreed svc)))
+          deliver result `finally` (forM_ delivering (\(rid, _) → atomically (endDelivery rid)) >> when holdsGrant (atomically (modifySt svc (\s' → s' {stateDeliveryGrants = stateDeliveryGrants s' - 1}) >> modifyTVar' (serviceEditBank svc) (releaseCredit (gatherGrant task)) >> markFreed svc)))
   where
     endDelivery rid = do
-      modifySt svc (\s → s {stateDelivering = Set.delete rid (stateDelivering s)})
+      modifySt svc (\s → s {stateDelivering = Map.delete rid (stateDelivering s)})
       releaseOrphanedSTM svc rid
       markFreed svc
     persists conds = \case

@@ -13,7 +13,7 @@ import Data.Word (Word64)
 import Hetoimasia.Terrain.Cell (Cell (..), Column, mkColumn, mkMaterialId, mkZRange)
 import Hetoimasia.Terrain.Residency (Revision (..))
 import Hetoimasia.Terrain.Changes (CellReplacement (..), ChangeLimits (..), ChangeRun (..), Changes, ReplaceOutcome (..), changesFromRuns, emptyChanges, narrowedCell, replaceCells)
-import Hetoimasia.Terrain.Coordinate (TileCoord, tileCoord)
+import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord, tileCoord)
 import Hetoimasia.Terrain.Discovery
 import Hetoimasia.Terrain.Query (cellAt)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format (PageNo (..), TreeId (..), StoreIdentity (..), maxLevel, maxTxnPages, probeBytes, worstUpdatePages)
@@ -26,6 +26,7 @@ import Hetoimasia.Terrain.Source (Source, defaultSourceLimits, mkSource)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan (Delta (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Records (decodeKey)
 import qualified Hetoimasia.Terrain.Runtime.Store.Internal.Plan as Plan
+import qualified Data.Set as Set
 import Test.Hspec
 import Test.TerrainRuntime.Store.Harness
 import Test.TerrainRuntime.Store.Reference (RefBody (..), RefPage (..), diskRead, parsePage)
@@ -140,6 +141,29 @@ pairSpec = describe "certified replacements through the page-resident store" $ d
     -- the pending discovery drains to the model's own knowledge
     (run4, _) ← must (drain run3)
     must (compareKnowledge run4 [pile, support, tile 15 2 4, tile 16 2 5, tile 16 2 3])
+  it "marks, through the public planEdit, the region of each cell a staged pair across a region's side changes, and only those" $ do
+    let staged entries = case stageReplacement (runEnv yardRun) (retainedHeader (runRef yardRun)) (retainedProvider (runRef yardRun)) (allowanceOf (envLimits (runEnv yardRun))) entries of
+          Right (PlaceStaged c) → pure c
+          other → expectationFailure ("the pair was not staged: " <> show other) >> fail "not staged"
+        committedFor cand = do
+          let h = runH yardRun
+          (planned, _, _) ← must (fillWith h (\w → planEdit (hStore h) w cand))
+          plan ← case planned of
+            Planned p → pure p
+            other → expectationFailure ("the pair was not planned: " <> take 200 (show other)) >> fail "not planned"
+          h' ← must (commitPlan h plan >>= foldHeld)
+          must (checkH h')
+          (tok, s1) ← must (either (Left . show) Right (acquireReader (hStore h')))
+          pure (h' {hStore = s1}, tok)
+        regions = [RegionCoord 0 0 0, RegionCoord 1 0 0, RegionCoord 2 0 0, RegionCoord 0 0 1]
+    -- the support is in x = 15, the pile in x = 16: both cells change, and both regions are marked
+    (both, tokBoth) ← staged (request emptyChanges) >>= committedFor
+    must (marksH both) `shouldReturn` Set.fromList [(0, 0, 0), (1, 0, 0)]
+    must (mapM (markedAt both tokBoth) regions) `shouldReturn` [True, True, False, False]
+    -- the support's entry asks for the stone it holds: only the pile changes, and only its region is marked
+    (one, tokOne) ← staged [entry yardSource emptyChanges support stone, entry yardSource emptyChanges pile stone] >>= committedFor
+    must (marksH one) `shouldReturn` Set.fromList [(1, 0, 0)]
+    must (mapM (markedAt one tokOne) regions) `shouldReturn` [False, True, False, False]
   it "stores alternating exact payloads at every level of a column, one placement after another" $ do
     let levels = [4 .. 9]
         cellAtLevel z = if even z then stone else slab
@@ -220,9 +244,13 @@ boundsSpec = describe "the joint edit's bounds, counted from the one explicit-ed
   let w = maxEditWrites
       pagesWritten = (17 * w + 70)
       windowNeed = (30 * w + 67) * windowPageBytes + pagesWritten * probeBytes
-  it "is ten writes and 198 read facts, every explicit edit inside them, and 240 pages and a 1,635,136 B window" $ do
+  it "is ten writes and 199 read facts, every explicit edit and the marks of its regions inside them, and 240 pages and a 1,635,136 B window" $ do
     (worstPlaceWrites, worstPlaceReads) `shouldBe` (8, 196)
-    (maxEditWrites, maxEditReads) `shouldBe` (10, 198)
+    (maxEditWrites, maxEditReads) `shouldBe` (10, 199)
+    -- each explicit edit reads, and may write, the mark of each region it changes beside its own records: one for a removal and a
+    -- narrowing, two for a replacement (a pair across a region's side)
+    (worstEditWrites + 1, worstNarrowWrites + 1, worstPlaceWrites + 2) `shouldBe` (8, 9, 10)
+    (worstEditReads + 1, worstNarrowReads + 1, worstPlaceReads + 2) `shouldBe` (198, 199, 198)
     (worstEditWrites <= maxEditWrites, worstNarrowWrites <= maxEditWrites) `shouldBe` (True, True)
     (worstPlaceWrites <= maxEditWrites, worstPlaceReads <= maxEditReads) `shouldBe` (True, True)
     -- one definition of a tree update's pages: the formula's 17 pages a write is its two levels and a root, counted at the tallest tree
