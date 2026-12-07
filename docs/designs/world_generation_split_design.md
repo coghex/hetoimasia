@@ -25,7 +25,7 @@ concrete precondition
 - [x] WGS-12. Find a chunk's pockets of covered air — [#850]
 - [x] WGS-3. Give a generated source its connectivity and discovery — [#852]
 - [x] WGS-14. Process a chunk: join its pockets across faces and follow revealed air up and down — [#857]
-- [ ] WGS-15. Let hidden space that becomes known ask for the chunks above and below it
+- [x] WGS-15. Let hidden space that becomes known ask for the chunks above and below it — [#862]
 - [ ] WGS-9. Move the terrain kernel's suites onto function ground
 - [ ] WGS-4. Open, read and load an arena over a generator
 - [ ] WGS-13. Run the reveal chain when a chunk loads
@@ -1072,24 +1072,42 @@ for the manager's ordering:
 > Added by the split of WGS-14 (manager sign-off, 2026-12-07), which also
 > signed off this direction. A hidden pocket that opens up or down into a
 > chunk not yet processed keeps a flag in its link record. Every link record
-> over function ground names the next member of its class, a ring through
-> each hidden class; joining two hidden classes swaps the two roots' pointers
+> of a hidden class over function ground names the next member of its class,
+> a ring through each hidden class; joining two hidden classes swaps the two roots' pointers
 > in the two records a join already writes. When a class becomes known, by a
 > chunk step or by a dig, its ring goes onto a list of members owed a visit,
-> headed by one new field of the header; batches visit them, and a flagged
-> pocket whose chunk across is still unprocessed makes that chunk wanted.
+> headed by the obligation whose step made it known; batches visit them, and
+> a flagged pocket whose chunk across is still unprocessed makes that chunk
+> wanted.
 > Rejected: sweeping every flag after each reveal (the cost follows the whole
 > arena); a list of open ends with head and tail in each root (one more record
 > per join, which moves a figure); walking the revealed space chunk by chunk
 > (it generates again every chunk the space crosses).
+>
+> Readings signed off with the draft and its amendments (manager,
+> 2026-12-07). The list is headed by an obligation and not by the header: the
+> header is measured at 113 bytes of its 128 and no member's name fits the
+> rest, and every step that makes a class known already writes one obligation
+> record. That obligation stays in the queue until its list is empty, and is
+> retired when the list is empty and its own work is finished. A visit, of one
+> or two updates, clears the member's flag and its next name, so a
+> link record over function ground has three states: in a hidden class's
+> ring; in a known class and owed; in a known class and settled, which is
+> today's record. Only records of hidden classes carry the extra name. A
+> hidden pocket that opens up or down onto an unprocessed chunk gains a link
+> record where it had none, about 160 accounted bytes. Order, for histories
+> in which each edit's obligations drain before the next edit: a chunk never
+> processed is wanted in every order or in none; a chunk processed earlier
+> that stored nothing may be asked for once more; processing the wanted chunks
+> until none is left ends the same in every order.
 
 - **Outcome:** when hidden space becomes known after its chunks were
   processed, the model asks for every chunk above or below that the space
-  continues into, so the wanted chunks depend on which chunks were processed
-  and never on their order.
+  continues into, so whether a chunk never processed is wanted depends on
+  which chunks were processed and never on their order.
 - **Scope:** the flag on a hidden pocket that opens up or down; the ring
-  through each hidden class and its upkeep by joins; the list of members owed
-  a visit and the batches that work it; reveals by a chunk step and by an
+  through each hidden class and its upkeep by joins; the lists of members owed
+  a visit, each headed by an obligation, and the batches that work them; reveals by a chunk step and by an
   edit's discovery alike; replay of all three.
 - **Phase:** 2
 - **Depends on:** WGS-14
@@ -1104,8 +1122,9 @@ for the manager's ordering:
   most once; no chunk is read to find the pockets that ask; knowledge and
   remaining work rebuilt from the records alone equal those that wrote them.
 - **Out of scope:** the service (WGS-13); the store's encoding (WGS-13).
-- **Open questions:** `None`. A link record over function ground grows by one
-  name, 40 to 48 accounted bytes. The draft reports that growth against D-19;
+- **Open questions:** `None`. A link record of a hidden class over function
+  ground grows by one name, 40 or 48 accounted bytes. #862 reports that growth
+  against D-19;
   no figure moves, and if WGS-13's measurement of bytes per revealed chunk
   shows ordinary play needs more, the figure goes to the owner.
 
