@@ -75,6 +75,7 @@ module Hetoimasia.Terrain.Runtime.Internal.Types
   , StagedWork (..)
   , recordBytesOf
   , editedRecordBytes
+  , editedUnits
   , replacementRecordBytes
   , ReqPhase (..)
   , Req (..)
@@ -778,15 +779,15 @@ data Cmd
   | -- | A regional snapshot of these regions, charged to this hold from admission to release. Settled, it names no region: the
     -- record keeps only the hold, to hand over or release.
     CRegions ![RegionCoord] !HoldId
-  | -- | A read of whether each of these regions was edited: how many, counted once at admission, and the regions. It holds no hold,
-    -- no reservation and no residency demand. The count is what its record is charged for in every state, so no state walks a list.
+  | -- | A read of whether each of these regions was edited: the units its record is charged ('editedUnits'), counted once at
+    -- admission, and the regions. It holds no hold, no reservation and no residency demand. The units are what its record is charged
+    -- for in every state, so no state walks a list.
     CEdited {-# UNPACK #-} !Int ![RegionCoord]
   | -- | Its answer, read: the outcome is decided, its host is told it is ready ('Announced') and the arbitration settles it, as a
-    -- replay's. The record holds the number of regions the read answered for, as its build counted them, and the one form its
-    -- delivery takes, so it fits its charge while the answer waits for its host and nothing walks the flags to settle it.
+    -- replay's. The record holds its units, from the regions its build counted, and the one form its delivery takes, so it fits its
+    -- charge while the answer waits for its host and nothing walks the flags to settle it.
     CEditedRead {-# UNPACK #-} !Int {-# UNPACK #-} !EditedDelivery
-  | -- | Settled: the answer is its host's, and the record keeps only how many regions it answered for, which it is charged for until
-    -- it is taken.
+  | -- | Settled: the answer is its host's, and the record keeps only its units, which it is charged for until it is taken.
     CEditedSettled {-# UNPACK #-} !Int
   | -- | The creator's growth to an allowance (bytes, validated at admission).
     CGrow !Word64
@@ -811,25 +812,30 @@ recordBytesOf = \case
   CConflicted → replacementRecordBytes
   CAnswered → replacementRecordBytes
   -- the regions it names, then the answer for each, are kept until the answer is taken
-  CEdited regions _ → editedRecordBytes regions
-  CEditedRead regions _ → editedRecordBytes regions
-  CEditedSettled regions → editedRecordBytes regions
+  CEdited units _ → editedRecordBytes units
+  CEditedRead units _ → editedRecordBytes units
+  CEditedSettled units → editedRecordBytes units
   _ → commandRecordBytes 1
 
--- | The record of a request whether regions were edited, for the regions it names: 128 bytes and 128 for each region, from its admission
--- until its answer is taken. What it holds for a region is at most a coordinate and a list cell, then the coordinate and the cell of its
--- answer ('EditedFlags'); its own record holds one form of the answer's delivery ('CEditedRead') and no staged record, so a request of
--- one region fits too. A host's prepared settlement is the host's own value, as its endpoint is, and is not charged: the charge covers
--- what the record holds around it.
+-- | The 128-byte units a request whether regions were edited is charged beyond its record's own 128 bytes, from its admission until its
+-- answer is taken: one for each region it names, and one more when its host prepares its settlement ('endpointPrepare'). What it holds
+-- for a region is at most a coordinate and a list cell, then the coordinate and the cell of its answer ('EditedFlags'); its own record
+-- holds one form of the answer's delivery ('CEditedRead') and no staged record, so a request of one region fits. A preparing host's
+-- value keeps the boxed answer the engine handed it alive while the request waits for its grant, which the further unit covers; the
+-- host's callback and its own state are the host's, as its endpoint is.
+editedUnits ∷ Bool → Int → Int
+editedUnits prepares regions = regions + fromEnum prepares
+
+-- | The record of a request whether regions were edited, charged so many units ('editedUnits'): 128 bytes and 128 for each.
 
 -- | How a read answer waiting for its host is delivered: the answer itself, settled through the endpoint when the host grants it, or
 -- the host's own settlement of it, prepared outside every transaction before the host was told it is ready ('endpointPrepare'). The
--- record keeps one or the other, never both. What the host prepared is its own and not charged to the request; the wrapper is.
+-- record keeps one or the other, never both.
 data EditedDelivery
   = DeliverAnswer {-# UNPACK #-} !EditedAnswer
   | DeliverPrepared !PreparedSettlement
 editedRecordBytes ∷ Int → Word64
-editedRecordBytes regions = commandRecordBytes (4 * fromIntegral regions)
+editedRecordBytes units = commandRecordBytes (4 * fromIntegral units)
 
 -- | The record of a request about a replacement, the largest a replay needs.
 replacementRecordBytes ∷ Word64
@@ -935,7 +941,7 @@ data ReqPhase
 data Delivery
   = -- | A regional snapshot's copies.
     DeliversRegions
-  | -- | An edited read's flags, for this many regions.
+  | -- | An edited read's flags, with the units its record is charged ('editedUnits').
     DeliversEdited !Int
   deriving stock (Eq, Show)
 
@@ -1337,6 +1343,9 @@ data GatherTask = GatherTask
   , -- | The arena's store version when the pin was taken.
     gatherStore ∷ !Word64
   , gatherWake ∷ !Wake
+  , -- | For a read of whether regions were edited: whether its host prepares its settlement, which its record is charged a unit
+    -- more for ('editedUnits'). False for every other read.
+    gatherPrepares ∷ !Bool
   }
 
 -- | A pinned read: the removed runs of some columns, or a knowledge query of one cell.

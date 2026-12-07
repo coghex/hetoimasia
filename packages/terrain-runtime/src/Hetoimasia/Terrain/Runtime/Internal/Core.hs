@@ -328,8 +328,8 @@ data Submission
     SubRetry !ArenaLease
   | -- | A regional snapshot of some regions (#690).
     SubRegions !ArenaLease ![RegionCoord]
-  | -- | Whether each of some regions was edited.
-    SubEdited !ArenaLease ![RegionCoord]
+  | -- | Whether each of some regions was edited, and whether its host prepares its settlement ('endpointPrepare').
+    SubEdited !ArenaLease !Bool ![RegionCoord]
 
 -- | Whether slot work of this kind may go on (or publish) in the arena as it is: anything while it
 -- is not paused; while it is, a growth or a release (they clear capacity), and reclamation unless
@@ -994,7 +994,7 @@ decide editStep svc st rid = \case
   -- creates nothing beyond its request: a command slot and a record that grows with the regions it names (the list it keeps, then
   -- its answer's entry for each), with no hold, no reservation and no demand of the model, because it loads no region and copies
   -- no content.
-  SubEdited lease regions → case liveArena lease of
+  SubEdited lease prepares regions → case liveArena lease of
     Left short → pure (Left short)
     Right (lid, ls, aid, _) → case regionsInvalid regions of
       Just why → pure (Left (ShortRefused (RefusedInvalid why)))
@@ -1003,7 +1003,7 @@ decide editStep svc st rid = \case
         Nothing → Right (Insertion command (Just lid) (leaseClient ls) (Just aid) False [] Nothing)
         where
           -- counted once, here, where 'regionsInvalid' has already bounded the list by the hold's cap
-          command = CEdited (length regions) regions
+          command = CEdited (editedUnits prepares (length regions)) regions
   SubRegions lease regions → case liveArena lease of
     Left short → pure (Left short)
     Right (lid, ls, aid, _) → case regionsInvalid regions of
@@ -1761,7 +1761,7 @@ editedRecordsOwed ∷ St → Map.Map RequestId Word64
 editedRecordsOwed st =
   Map.union
     ( Map.fromList
-        [ (rid, editedRecordBytes (buildRegionCount b))
+        [ (rid, editedRecordBytes (editedUnits (gatherPrepares task) (buildRegionCount b)))
         | (GatherRequest rid, task) ← Map.toList (stateGathers st)
         , RegionalRead b ← [gatherRun task]
         , buildProbing b
@@ -1769,8 +1769,8 @@ editedRecordsOwed st =
         ]
     )
     ( Map.fromList
-        [ (rid, editedRecordBytes regions)
-        | (rid, DeliversEdited regions) ← Map.toList (stateDelivering st)
+        [ (rid, editedRecordBytes units)
+        | (rid, DeliversEdited units) ← Map.toList (stateDelivering st)
         , not (Map.member rid (stateRequests st))
         ]
     )

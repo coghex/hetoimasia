@@ -5,7 +5,7 @@
 module Test.TerrainRuntime.Heap
   ( Retained (..)
   , retainedBy
-  , retainedShallow
+  , retainedData
   , Root
   , walkOf
   , retainedEach
@@ -35,12 +35,12 @@ data Retained = Retained
   }
   deriving stock (Eq, Show)
 
--- | A value to walk, with the constructors its walk skips, the ones it counts but does not enter, and the ones it counts.
-data Root = Root [String] [String] [String] !Box
+-- | A value to walk, with the constructors its walk skips and counts, and whether it skips function closures.
+data Root = Root [String] [String] !Bool !Box
 
 -- | A root of a sample, skipping and counting as 'retainedBy' does. Nothing of the value is forced.
 walkOf ∷ [String] → [String] → a → Root
-walkOf skip count value = Root skip [] count (asBox value)
+walkOf skip count value = Root skip count False (asBox value)
 
 -- | Perform a major collection, then walk everything reachable from a value, counting each closure once.
 -- A forwarding indirection (what an updated thunk leaves; the collection removes most, not the one of an
@@ -53,10 +53,10 @@ walkOf skip count value = Root skip [] count (asBox value)
 retainedBy ∷ [String] → [String] → a → IO Retained
 retainedBy skip count value = performMajorGC >> walk (walkOf skip count value)
 
--- | 'retainedBy', where a closure of a constructor named in @shallow@ is counted, its own bytes included, and not entered: a wrapper
--- the value owns around something it does not (a host's value, say).
-retainedShallow ∷ [String] → [String] → [String] → a → IO Retained
-retainedShallow skip shallow count value = performMajorGC >> walk (Root skip shallow count (asBox value))
+-- | 'retainedBy', where a function closure, saturated or partially applied, is neither counted nor entered: the data a value keeps,
+-- without the callbacks it holds and what they close over (a host's settlement and its state, say).
+retainedData ∷ [String] → [String] → a → IO Retained
+retainedData skip count value = performMajorGC >> walk (Root skip count True (asBox value))
 
 -- | One sample of several values that are all ready to be read: one major collection, then each walked as
 -- 'retainedBy' walks it. A walk forces nothing and each counts on its own, so a closure two roots share is
@@ -70,7 +70,7 @@ retainedEach roots = do
 
 -- | The walk of one root, after its sample's collection.
 walk ∷ Root → IO Retained
-walk (Root skip shallow count start) = do
+walk (Root skip count skipFunctions start) = do
   (_, _, r) ← go (IntMap.empty, [], Retained 0 0 0 Map.empty) start
   pure r
   where
@@ -95,17 +95,16 @@ walk (Root skip shallow count start) = do
           case closure of
             ConstrClosure {name = con}
               | con `elem` skip → pure (seen', claimed', r)
-              | con `elem` shallow → visit tallied >>= \r' → pure (seen', claimed', r')
-              | otherwise → descend tallied
-              where
-                tallied = r {retConstructors = if con `elem` count then Map.insertWith (+) con 1 (retConstructors r) else retConstructors r}
+              | otherwise →
+                  descend r {retConstructors = if con `elem` count then Map.insertWith (+) con 1 (retConstructors r) else retConstructors r}
+            FunClosure {} | skipFunctions → pure (seen', claimed', r)
+            PAPClosure {} | skipFunctions → pure (seen', claimed', r)
             _ → descend r {retThunks = retThunks r + if unevaluated closure then 1 else 0}
           where
             -- the figures are made here, at the visit: left lazy, a closure's size would be read whenever the
             -- caller asked, perhaps after it had changed
-            visit r' = pure $! r' {retClosures = retClosures r' + 1, retBytes = retBytes r' + 8 * closureSize target}
             descend r' = do
-              visited ← visit r'
+              let !visited = r' {retClosures = retClosures r' + 1, retBytes = retBytes r' + 8 * closureSize target}
               foldM go (seen', claimed', visited) (allClosures closure)
     -- the closure a box stands for, past any forwarding indirections: a blackhole is returned only while
     -- its thunk is under evaluation

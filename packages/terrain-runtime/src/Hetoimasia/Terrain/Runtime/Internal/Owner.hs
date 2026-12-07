@@ -901,7 +901,10 @@ delivered svc key gathered = (case key of GatherRequest rid → probe svc (Point
             case delivery of
               DeliverPrepared _ → probe svc (PointPrepared rid)
               DeliverAnswer _ → pure ()
-            atomically $ modifySt svc $ \s → s {stateRequests = Map.adjust (\r → case (reqCmd r, reqPhase r) of (CEdited {}, Waiting) → r {reqCmd = CEditedRead regions delivery}; _ → r) rid (stateRequests s)}
+            let prepared = case delivery of
+                  DeliverPrepared _ → True
+                  DeliverAnswer _ → False
+            atomically $ modifySt svc $ \s → s {stateRequests = Map.adjust (\r → case (reqCmd r, reqPhase r) of (CEdited {}, Waiting) → r {reqCmd = CEditedRead (editedUnits prepared regions) delivery}; _ → r) rid (stateRequests s)}
             void (announce svc rid)
       _ → pure ()
   (GatherJob jid, GatheredEdited {}) → failWith svc (OwnerDefect (Text.pack ("a load job's read answered whether regions were edited: " <> show jid))) []
@@ -1148,7 +1151,7 @@ prepareReq svc rid = do
                     _ → started aid (ReadPages pages certifiable basis)
     CKnowledge tile → maybe (pure False) (\aid → started aid (ReadKnowledge tile)) (reqArena req)
     CRegions regions _ → maybe (pure False) (\aid → started aid (ReadRegions regions)) (reqArena req)
-    CEdited _ regions → maybe (pure False) (\aid → started aid (ReadEdited regions)) (reqArena req)
+    CEdited _ regions → maybe (pure False) (\aid → started aid (ReadEdited (isJust (endpointPrepare (reqEndpoint req))) regions)) (reqArena req)
     cmd → withArena req $ \(aid, arena) →
       let ranges = commandRanges (surfaceCursor st rid (arenaRevision arena)) cmd
        in started aid ((case cmd of CSurface {} → ReadSurface; _ → ReadRuns) ranges (keepCap ranges cmd))
@@ -1321,8 +1324,8 @@ settleDecided svc rid req = case reqCmd req of
     pure CommitSettled
   -- whether some regions were edited, read at the version it pinned: delivered (through the host's prepared settlement when it
   -- prepared one), the answer is the host's, and the record keeps only how many regions it answered for until it is taken
-  CEditedRead regions delivery → do
-    modifySt svc (\s → s {stateRequests = Map.insert rid req {reqCmd = CEditedSettled regions, reqPhase = Done} (stateRequests s)})
+  CEditedRead units delivery → do
+    modifySt svc (\s → s {stateRequests = Map.insert rid req {reqCmd = CEditedSettled units, reqPhase = Done} (stateRequests s)})
     case delivery of
       DeliverAnswer answer → endpointSettle (reqEndpoint req) (Succeeded (AEdited answer))
       DeliverPrepared prepared → preparedSettle prepared

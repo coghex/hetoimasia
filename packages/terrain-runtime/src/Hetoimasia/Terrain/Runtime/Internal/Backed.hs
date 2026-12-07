@@ -660,8 +660,9 @@ data ReadWhat
     ReadPages ![(PageNo, ReadMode)] ![Condition] !CreatorBasis
   | -- | a regional snapshot's build of these regions
     ReadRegions ![RegionCoord]
-  | -- | whether each of these regions was edited, read from one pinned version
-    ReadEdited ![RegionCoord]
+  | -- | whether each of these regions was edited, read from one pinned version, and whether the request's host prepares its
+    -- settlement
+    ReadEdited !Bool ![RegionCoord]
 
 startGatherFor ∷ Service → GatherFor → ArenaId → ReadWhat → STM Bool
 startGatherFor svc key aid what = do
@@ -676,7 +677,7 @@ startGatherFor svc key aid what = do
       , Right (store', run) ← begin arena → do
           sameCommittedSTM aid st store'
           writeTVar (serviceEditBank svc) adm'
-          writeTVar (serviceState svc) (putStore aid store' st) {stateGathers = Map.insert key (GatherTask aid run grant (arenaRevision arena) (D.authKnowledge (arenaAuthority arena)) (arenaGeneration arena) (storeVersion (arenaStore arena)) WakeNow) (stateGathers st)}
+          writeTVar (serviceState svc) (putStore aid store' st) {stateGathers = Map.insert key (GatherTask aid run grant (arenaRevision arena) (D.authKnowledge (arenaAuthority arena)) (arenaGeneration arena) (storeVersion (arenaStore arena)) WakeNow prepares) (stateGathers st)}
           pure True
     _ → pure False
   where
@@ -684,8 +685,11 @@ startGatherFor svc key aid what = do
     -- transaction: one cancelled since the owner chose it would otherwise start a build holding the regions it names with no
     -- charge for them ('editedRequestEnded' charges only what it finds installed)
     liveRequest st = case (key, what) of
-      (GatherRequest rid, ReadEdited _) → Map.member rid (stateRequests st)
+      (GatherRequest rid, ReadEdited {}) → Map.member rid (stateRequests st)
       _ → True
+    prepares = case what of
+      ReadEdited p _ → p
+      _ → False
     begin arena = case what of
       ReadRuns columns cap → fmap RunsRead <$> startGatherCapped (keptPinLimit cap (length columns)) cap (arenaStore arena) columns
       ReadLoad region cover → fmap RunsRead <$> startGatherLoad (extentLevels (serviceConfig svc)) region cover (arenaStore arena)
@@ -695,7 +699,7 @@ startGatherFor svc key aid what = do
       -- ONE ROOT: the build's pin, and the revisions and the generation its snapshot is labelled with, are
       -- taken in this one transaction
       ReadRegions regions → fmap RegionalRead <$> startBuild (arenaStore arena) (arenaEnv arena) regions
-      ReadEdited regions → fmap RegionalRead <$> startEditedBuild gatherPinLimit (arenaStore arena) (arenaEnv arena) regions
+      ReadEdited _ regions → fmap RegionalRead <$> startEditedBuild gatherPinLimit (arenaStore arena) (arenaEnv arena) regions
 
 -- | WHAT A READ KEEPS IS CONTAINED IN ITS PIN CREDIT: a gather that may keep @cap@ runs of @columns@
 -- columns pins at most the reader's pin credit less those runs' bytes (by "Hetoimasia.Terrain.Changes"'s
@@ -833,9 +837,9 @@ stepGatherTask svc key deliver = do
                 _ → False
               delivering = case (key, result) of
                 (GatherRequest rid, GatheredRegions {}) → Just (rid, DeliversRegions)
-                -- an edited read's flags are delivered under its request's record as well, with the number of regions it
-                -- answers for, which its record in the retained bank is charged for: the build's own count, never the flags walked
-                (GatherRequest rid, GatheredEdited regions _ _ _) → Just (rid, DeliversEdited regions)
+                -- an edited read's flags are delivered under its request's record as well, with the units its record in the
+                -- retained bank is charged: from the build's own count, never the flags walked
+                (GatherRequest rid, GatheredEdited regions _ _ _) → Just (rid, DeliversEdited (editedUnits (gatherPrepares task) regions))
                 _ → Nothing
           atomically $ do
             s ← readSt svc

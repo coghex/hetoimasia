@@ -23,7 +23,7 @@ import Hetoimasia.Terrain.Shape (mkCornerMask)
 import Hetoimasia.Terrain.Source (CellSpec (..), LayerSpec (..), PatchSpec (..), SourceSpec (..))
 import Test.Hspec
 import Test.TerrainRuntime.Fixtures
-import Test.TerrainRuntime.Heap (Retained (..), retainedBy, retainedEach, retainedShallow, walkOf)
+import Test.TerrainRuntime.Heap (Retained (..), retainedBy, retainedData, retainedEach, walkOf)
 import qualified Test.TerrainRuntime.Replacements as R
 import qualified Test.TerrainRuntime.Storage.Harness as H
 
@@ -306,9 +306,10 @@ retainedBank =
 skipped ∷ [String]
 skipped = ["Endpoint", "Done", "False", "True", "[]", "Nothing", "FlagsEnd"]
 
--- | A request is charged for the regions it names from its admission, whatever its host does: at the cap, and for a single region.
+-- | A request is charged for the regions it names from its admission, and a unit more when its host prepares its settlement: at the
+-- cap, and for a single region.
 heldAtCap ∷ Spec
-heldAtCap = describe "charges a request 128 bytes and 128 for each region it names, until its answer is taken" $ do
+heldAtCap = describe "charges a request 128 bytes and 128 for each region it names, and 128 more when its host prepares its settlement, until its answer is taken" $ do
   it "at the region cap" $ heldWhileDelivering False [region x y 0 | x ← [0 .. 15], y ← [0 .. 15]]
   it "for one region, with its settlement withheld" $ heldWhileDelivering False [edited']
   it "for one region, its host preparing the settlement, with its settlement withheld" $ heldWhileDelivering True [edited']
@@ -328,7 +329,8 @@ heldWhileDelivering ∷ Bool → [RegionCoord] → IO ()
 heldWhileDelivering preparing regions = withService defaultConfig $ \svc → do
   (_, lease) ← openMain svc "main"
   base ← sum . map snd <$> bankHeld svc
-  let charged = chargeFor (length regions)
+  -- a host that prepares its settlement is charged a unit more, for the engine's answer its prepared value keeps alive
+  let charged = chargeFor (length regions) + if preparing then 128 else 0
   host ← newHost False
   request ← okOf (editedWith svc (endpointOf preparing svc host) lease regions)
   -- its answer is read into its record, and its settlement is withheld
@@ -337,16 +339,15 @@ heldWhileDelivering preparing regions = withService defaultConfig $ \svc → do
   held ← sum . map snd <$> bankHeld svc
   held - base `shouldBe` toInteger charged
   -- while its answer waits for its host, the request's record keeps what it is charged for and nothing of how the answer was read:
-  -- one form of its delivery, the answer or the host's prepared settlement, never both. What the host prepared is the host's own, as
-  -- its endpoint is, and not charged; the wrapper the record keeps it in is counted.
+  -- one form of its delivery, the answer or the host's prepared settlement, never both. The record and the engine's answer it keeps
+  -- alive, through the host's prepared value or directly, are walked together, each closure once; the host's callback and its state
+  -- are the host's and are left out.
   waiting ← atomically (inspectRequestSTM svc request) >>= maybe (fail "no record while it waits") (evaluate . snd)
-  waitingWalk ← retainedShallow skipped ["PreparedSettlement"] ["PreparedSettlement", "FlagEdited", "FlagUnedited"] waiting
+  waitingWalk ← retainedData skipped ["PreparedSettlement", "AEdited", "FlagEdited", "FlagUnedited"] waiting
   retThunks waitingWalk `shouldBe` 0
   retBytes waitingWalk `shouldSatisfy` (<= charged)
   retConstructors waitingWalk
-    `shouldBe` if preparing
-      then Map.singleton "PreparedSettlement" 1
-      else Map.singleton "FlagUnedited" (length regions)
+    `shouldBe` Map.fromList ((if preparing then [("PreparedSettlement", 1), ("AEdited", 1)] else []) <> [("FlagUnedited", length regions)])
   grant host
   waitFor (readTVar (hostSettled host) >>= check . not . null)
   settledOf host >>= \settled → case settled of
