@@ -47,6 +47,7 @@ module Test.TerrainRuntime.Store.Harness
   , readAll
   , allRecords
   , storeRecords
+  , regionCountAt
   , keysFrom
   , compareRecords
 
@@ -69,7 +70,7 @@ import qualified Data.Map.Strict as Map
 import Data.Word (Word64, Word8)
 import Hetoimasia.Terrain.Cell (Column, mkColumn)
 import Hetoimasia.Terrain.Connectivity (mkComponentKey)
-import Hetoimasia.Terrain.Coordinate (TileCoord, tileCoord)
+import Hetoimasia.Terrain.Coordinate (RegionCoord, TileCoord, tileCoord)
 import Hetoimasia.Terrain.Discovery
   ( Authority (..)
   , Header (..)
@@ -324,6 +325,21 @@ checkStructureH h = case owViolations o of
 
 -- ---------------------------------------------------------------------------
 -- Records
+
+-- | The count of the cells of a region that are under a retained terrain run at the version a reader pinned, 'Nothing' for a region with none:
+-- the production point lookup, the window filling one page at a time from the disk.
+regionCountAt ∷ H → ReaderToken → RegionCoord → Either String (Maybe Int)
+regionCountAt h tok region = either (const (Left "the reader is stale")) (\w → go w (0 ∷ Int)) (readerWindow (hStore h) tok)
+  where
+    total = cfgUsablePages (hCfg h)
+    go w n
+      | n > 200 = Left "the read did not settle"
+      | otherwise = case readerRegionCount (hStore h) tok w region of
+          Read c → Right c
+          ReadNeeds p → case diskRead (hDisk h) p of
+            Nothing → Left ("page not on disk " <> show p)
+            Just bs → either (Left . ("refused " <>) . show) (\w' → go w' (n + 1)) (windowInsert total p bs w)
+          other → Left (show other)
 
 -- | The entries of a tree from a key, so many at most.
 keysFrom ∷ TreeId → Maybe Ref → BS.ByteString → Int → M [(BS.ByteString, BS.ByteString)]

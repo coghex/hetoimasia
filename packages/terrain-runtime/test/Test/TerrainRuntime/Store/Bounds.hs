@@ -19,7 +19,8 @@ import qualified Data.Map.Strict as Map
 import Data.Word (Word64)
 import GHC.Conc (getAllocationCounter)
 import GHC.Stats (RTSStats (..), GCDetails (..), getRTSStats, getRTSStatsEnabled)
-import Hetoimasia.Terrain.Discovery (Record, RecordKey (..), maxBatchUpdates)
+import Hetoimasia.Terrain.Discovery (Record (..), RecordKey (..), maxBatchUpdates)
+import Hetoimasia.Terrain.Shape (mkCornerMask)
 import Hetoimasia.Terrain.Palette (emptyPalette)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format
 import Hetoimasia.Terrain.Runtime.Store.Internal.Model
@@ -58,9 +59,10 @@ wide n = do
   h ← go (newH smallSpec ident0) keys
   Right (h, keys)
 
--- | A delta replacing the value of runs spread one per leaf, at a given stride.
+-- | A delta replacing the value of runs spread one per leaf, at a given stride. Each run keeps its levels and changes its body (air to a mask),
+-- so no region's count changes and the pages written are those of the runs alone.
 spread ∷ [RecordKey] → Int → Int → Int → [(RecordKey, Maybe Record)]
-spread keys stride offset k = [(key, Just (runRec 30)) | i ← [0 .. k - 1], let key = keys !! (offset + i * stride)]
+spread keys stride offset k = [(key, Just (RecMaskRun 20 (either (error . show) id (mkCornerMask 7)))) | i ← [0 .. k - 1], let key = keys !! (offset + i * stride)]
 
 -- | The live heap after a major collection.
 liveBytes ∷ IO Word64

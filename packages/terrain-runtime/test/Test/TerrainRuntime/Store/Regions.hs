@@ -9,12 +9,9 @@ import Hetoimasia.Terrain.Coordinate (RegionCoord (..))
 import Hetoimasia.Terrain.Discovery (Node (..), Record (..), RecordKey (..), RunBody (..), RunValue (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Model
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan
-import Hetoimasia.Terrain.Runtime.Store.Internal.State
-import Hetoimasia.Terrain.Runtime.Store.Internal.Tree
 import Hetoimasia.Terrain.Shape (mkCornerMask)
 import Test.Hspec
 import Test.TerrainRuntime.Store.Harness
-import Test.TerrainRuntime.Store.Reference (diskRead)
 
 must ∷ Either String a → IO a
 must = either (\e → expectationFailure e >> fail e) pure
@@ -43,20 +40,18 @@ commitWrites h ws = do
     Nothing' → Right h'
     Refusal' why → Left ("refused: " <> show why)
 
--- | The count of a region at the version a reader pinned, from the records alone: the window fills one page at a time from the disk.
+-- | The count of a region, as 'regionCountAt' reads it.
 countAt ∷ H → ReaderToken → (Integer, Integer, Integer) → Either String (Maybe Int)
-countAt h tok (x, y, z) = either (const (Left "the reader is stale")) (\w → go w (0 ∷ Int)) (readerWindow (hStore h) tok)
-  where
-    total = cfgUsablePages (hCfg h)
-    region = RegionCoord (fromInteger x) (fromInteger y) (fromInteger z)
-    go w n
-      | n > 200 = Left "the read did not settle"
-      | otherwise = case readerRegionCount (hStore h) tok w region of
-          Read c → Right c
-          ReadNeeds p → case diskRead (hDisk h) p of
-            Nothing → Left ("page not on disk " <> show p)
-            Just bs → either (Left . ("refused " <>) . show) (\w' → go w' (n + 1)) (windowInsert total p bs w)
-          other → Left (show other)
+countAt h tok (x, y, z) = regionCountAt h tok (RegionCoord (fromInteger x) (fromInteger y) (fromInteger z))
+
+-- | Up to so many maintenance transactions, the store checked after each: a reclamation in the middle of a history is a version too.
+reclaimChecked ∷ Int → H → Either String H
+reclaimChecked 0 h = Right h
+reclaimChecked n h = do
+  (p, _, _) ← fillWith h (planMaintenance (hStore h))
+  case p of
+    Planned plan → commitPlan h plan >>= \h' → checkH h' >> reclaimChecked (n - 1) h'
+    _ → Right h
 
 -- | Every region that any step of the histories touches.
 probes ∷ [(Integer, Integer, Integer)]
@@ -95,8 +90,9 @@ spec = describe "the count of the cells of a region under a retained terrain run
             Put r@(Run x y lo _ _) → (\h' → (h', Map.insert (x, y, lo) r runs)) <$> commitWrites h [second Just (recordOf r)]
             Drop k@(x, y, lo) → (\h' → (h', Map.delete k runs)) <$> commitWrites h [(runKey x y lo, Nothing)]
           checkH h1
-          (tok, s1) ← either (Left . show) Right (acquireReader (hStore h1))
-          let h2 = h1 {hStore = s1}
+          h1' ← reclaimChecked (if even i then 2 else 0) h1
+          (tok, s1) ← either (Left . show) Right (acquireReader (hStore h1'))
+          let h2 = h1' {hStore = s1}
               expected = model runs1
           counts ← mapM (\r → (,) r <$> countAt h2 tok r) probes
           let wrong = [(r, c, Map.lookup r expected) | (r, c) ← counts, c /= Map.lookup r expected]
@@ -105,10 +101,33 @@ spec = describe "the count of the cells of a region under a retained terrain run
           if i `elem` [2, 5, 9 ∷ Int]
             then Right (h2, runs1, (tok, expected) : pinned)
             else Right (h2 {hStore = snd (releaseReader tok s1)}, runs1, pinned)
-    (h, _, pinned) ← must (foldlM' step (newH smallSpec ident0, Map.empty, []) (zip [0 ..] history))
+    (h0, _, pinned) ← must (foldlM' step (newH smallSpec ident0, Map.empty, []) (zip [0 ..] history))
+    -- every later commit and reclamation was checked against every pinned version's own pages; drain what is left and check it once more
+    h ← must (reclaimChecked 400 h0)
     -- a reader pinned at an earlier version still answers as that version did, after every later commit
     stale ← must (mapM (\(tok, expected) → mapM (\r → (,,) r (Map.lookup r expected) <$> countAt h tok r) probes) pinned)
     [(r, want, got) | seen ← stale, (r, want, got) ← seen, want /= got] `shouldBe` []
+  it "nets a split or a join of a run longer than a transaction may count to the cells that change, never refusing the levels it moves" $ do
+    let mask3 = either (error . show) id (mkCornerMask 3)
+        regionsOf = [(0, 0, z) | z ← [0, 1, 191, 192, 383]]
+        counts h = do
+          (tok, s1) ← either (Left . show) Right (acquireReader (hStore h))
+          mapM (countAt h {hStore = s1} tok) regionsOf
+    h0 ← must (commitWrites (newH smallSpec ident0) [(runKey 3 3 0, Just (runRec 6144))])
+    -- the run grows by as many levels as a transaction may count, twice over: 384 regions in one run
+    h1 ← must (commitWrites h0 [(runKey 3 3 0, Just (runRec 12288))])
+    must (checkH h1)
+    must (counts h1) `shouldReturn` replicate 5 (Just 32)
+    -- one cell at its lower end is limited to a mask: the run's long tail moves to a new key and every cell is still covered
+    h2 ← must (commitWrites h1 [(runKey 3 3 0, Just (RecMaskRun 1 mask3)), (runKey 3 3 1, Just (runRec 12288))])
+    must (checkH h2)
+    must (counts h2) `shouldReturn` replicate 5 (Just 32)
+    -- the join back, and then a removal of the lowest cell: one count changes by one
+    h3 ← must (commitWrites h2 [(runKey 3 3 1, Nothing), (runKey 3 3 0, Just (runRec 12288))])
+    must (checkH h3)
+    h4 ← must (commitWrites h3 [(runKey 3 3 0, Nothing), (runKey 3 3 1, Just (runRec 12288))])
+    must (checkH h4)
+    must (counts h4) `shouldReturn` (Just 31 : replicate 4 (Just 32))
   it "refuses a run that spans more regions than a transaction can account, and leaves the store as it was" $ do
     let h0 = newH smallSpec ident0
     h1 ← must (commitWrites h0 [(runKey 1 1 0, Just (runRec 8))])

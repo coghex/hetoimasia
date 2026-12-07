@@ -13,7 +13,7 @@ import Data.Word (Word64)
 import Hetoimasia.Terrain.Cell (Cell (..), Column, mkColumn, mkMaterialId, mkZRange)
 import Hetoimasia.Terrain.Residency (Revision (..))
 import Hetoimasia.Terrain.Changes (CellReplacement (..), ChangeLimits (..), ChangeRun (..), Changes, ReplaceOutcome (..), changesFromRuns, emptyChanges, narrowedCell, replaceCells)
-import Hetoimasia.Terrain.Coordinate (TileCoord, tileCoord)
+import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord, tileCoord)
 import Hetoimasia.Terrain.Discovery
 import Hetoimasia.Terrain.Query (cellAt)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format (PageNo (..), TreeId (..), StoreIdentity (..), maxLevel, maxTxnPages, probeBytes, worstUpdatePages)
@@ -143,6 +143,31 @@ pairSpec = describe "certified replacements through the page-resident store" $ d
     -- the pending discovery drains to the model's own knowledge
     (run4, _) ← must (drain run3)
     must (compareKnowledge run4 [pile, support, tile 15 2 4, tile 16 2 5, tile 16 2 3])
+  it "commits a staged pair across a region's side through the public planEdit, and each region's count is the one cell the pair puts there" $ do
+    let env = runEnv yardRun
+        stagedFor entries = stageReplacement env (retainedHeader (runRef yardRun)) (retainedProvider (runRef yardRun)) (allowanceOf (envLimits env)) entries
+    cand ← case stagedFor (request emptyChanges) of
+      Right (PlaceStaged c) → pure c
+      other → expectationFailure ("the pair was not staged: " <> show other) >> fail "not staged"
+    (planned, _, _) ← must (fillWith (runH yardRun) (\w → planEdit (hStore (runH yardRun)) w cand))
+    plan ← case planned of
+      Planned p → pure p
+      other → expectationFailure ("the pair was not planned: " <> take 200 (show other)) >> fail "not planned"
+    h' ← must (commitPlan (runH yardRun) plan >>= foldHeld)
+    must (checkH h')
+    (tok, s1) ← must (either (Left . show) Right (acquireReader (hStore h')))
+    -- the support is in x = 15, the pile in x = 16: one cell in each of two regions, and none beside them
+    must (mapM (regionCountAt h' {hStore = s1} tok) [RegionCoord 0 0 0, RegionCoord 1 0 0, RegionCoord 2 0 0]) `shouldReturn` [Just 1, Just 1, Nothing]
+  it "leaves no count for a solid placed in the source's air and narrowed away to air again" $ do
+    run1 ← placed yardRun [entry yardSource emptyChanges (tile 3 3 4) stone]
+    (tok1, s1) ← must (either (Left . show) Right (acquireReader (hStore (runH run1))))
+    must (regionCountAt (runH run1) {hStore = s1} tok1 (RegionCoord 0 0 0)) `shouldReturn` Just 1
+    run2 ← must (narrowCell run1 (tile 3 3 4) (either (error . show) id (mkCornerMask 0)))
+    changes ← must (storeChanges run2)
+    cellAt yardSource changes (tile 3 3 4) `shouldBe` Air
+    must (checkH (runH run2))
+    (tok2, s2) ← must (either (Left . show) Right (acquireReader (hStore (runH run2))))
+    must (regionCountAt (runH run2) {hStore = s2} tok2 (RegionCoord 0 0 0)) `shouldReturn` Nothing
   it "stores alternating exact payloads at every level of a column, one placement after another" $ do
     let levels = [4 .. 9]
         cellAtLevel z = if even z then stone else slab

@@ -831,10 +831,10 @@ stepGatherTask svc key deliver = do
                 GatheredChanges {} → True
                 _ → False
               delivering = case (key, result) of
-                (GatherRequest rid, GatheredRegions {}) → Just (rid, Nothing)
+                (GatherRequest rid, GatheredRegions {}) → Just (rid, DeliversRegions)
                 -- an edited read's flags are delivered under its request's record as well
                 -- with the number of regions it answers for, which its record in the retained bank is charged for
-                (GatherRequest rid, GatheredEdited edited _ _) → Just (rid, Just (length edited))
+                (GatherRequest rid, GatheredEdited edited _ _) → Just (rid, DeliversEdited (length edited))
                 _ → Nothing
           atomically $ do
             s ← readSt svc

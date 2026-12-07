@@ -18,7 +18,9 @@ import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Runtime.Receipt
 import Hetoimasia.Terrain.Runtime.Settlement
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Native (NativeOp (..))
+import Hetoimasia.Terrain.Runtime.Storage.Internal.Types (Errno (..))
 import Hetoimasia.Terrain.Shape (mkCornerMask)
+import Hetoimasia.Terrain.Source (SourceSpec)
 import Test.Hspec
 import Test.TerrainRuntime.Fixtures
 import qualified Test.TerrainRuntime.Storage.Harness as H
@@ -36,6 +38,7 @@ spec = describe "Whether regions hold a stored change" $ do
   pairAcrossASide
   countsFollowEdits
   snapshotAgrees
+  retainedCover
   coherence
   retainedBank
   heldAtCap
@@ -452,15 +455,81 @@ refusals =
         refusedWith asked `shouldBe` Just RefusedAuthority
         settleChecks svc
 
-failure ∷ Spec
-failure =
-  it "fails typed when a page it must read comes back short, and never answers a region no" $ do
-    probe ← H.newProbe
-    withServiceSeam quiet defaultConfig alwaysAdmitting noProbe (H.seamFor probe) $ \svc → do
+-- | Where the answer follows the runs the edit file retains and not whether a cell differs from its source: a cell narrowed back to the
+-- source's own mask keeps its run, and a solid narrowed away to the source's air has none.
+retainedCover ∷ Spec
+retainedCover = describe "follows the runs the edit file retains" $ do
+  it "answers yes for a cell that was widened and narrowed back to the source's own mask, and its regional snapshot copies the run" $ do
+    let mask3 = CornerSolid (material "soil") (either (error . show) id (mkCornerMask 3))
+        mask7 = CornerSolid (material "soil") (either (error . show) id (mkCornerMask 7))
+    withService defaultConfig $ \svc → do
+      lease ← openWith svc (layered [(Nothing, Just 40, "soil", 3)] [])
+      replaced svc lease 1 inside mask3 mask7
+      ask svc lease [edited'] >>= \answer → says answer [edited'] `shouldBe` [Just True]
+      void (okOf (narrowAt svc lease (tile 3 3 10) mask7 (either (error . show) id (mkCornerMask 3)) Nothing) >>= await svc >>= expectSuccess)
+      answer ← ask svc lease [edited', above]
+      says answer [edited', above] `shouldBe` [Just True, Just False]
+      copied ← withRegionSnapshot svc lease [edited'] $ \case
+        Right snapshot → pure (case regionTerrain snapshot edited' of PartReady runs → not (null runs); _ → False)
+        Left settlement → fail ("the snapshot ended " <> show settlement)
+      copied `shouldBe` Right True
+      settleChecks svc
+  it "answers no for a solid placed in the source's air as the region's only change and narrowed away to air" $
+    withService defaultConfig $ \svc → do
       (_, lease) ← openMain svc "main"
-      removed svc lease inside
-      drained svc lease
-      H.addRule probe 1 (\case OpReadAt {} → True; _ → False) H.ZeroBytes
+      -- the region above the surface: its source holds only air
+      let cell = (3, 3, 45)
+      replaced svc lease 1 cell Air soilCell
+      ask svc lease [above] >>= \answer → says answer [above] `shouldBe` [Just True]
+      void (okOf (narrowAt svc lease (tile 3 3 45) soilCell (either (error . show) id (mkCornerMask 0)) Nothing) >>= await svc >>= expectSuccess)
+      answer ← ask svc lease [above]
+      says answer [above] `shouldBe` [Just False]
+      settleChecks svc
+
+-- | An arena over a given source.
+openWith ∷ Service → SourceSpec → IO ArenaLease
+openWith svc spec' = do
+  client ← okOf (registerClient svc)
+  okOf (openArena svc client "main" spec') >>= await svc >>= expectSuccess
+
+-- | The condition an arena's storage is paused on.
+pausedOn ∷ Service → ArenaLease → IO [Condition]
+pausedOn svc lease = do
+  status ← arenaStatus svc lease >>= expectRight
+  pure $ case statusStorage status of
+    StoragePaused conditions → conditions
+    StorageReady → []
+
+failure ∷ Spec
+failure = describe "fails typed when a page it must read cannot be read, and never answers a region no" $ do
+  let setup probe k = withServiceSeam quiet defaultConfig alwaysAdmitting noProbe (H.seamFor probe) $ \svc → do
+        (_, lease) ← openMain svc "main"
+        removed svc lease inside
+        drained svc lease
+        atFirst ← ask svc lease [edited', above]
+        k svc lease atFirst
+      isRead = \case OpReadAt {} → True; _ → False
+  it "fails with the integrity fault and its pause when the page comes back short, and answers as atFirst once the arena is retried" $ do
+    probe ← H.newProbe
+    setup probe $ \svc lease atFirst → do
+      H.addRule probe 1 isRead H.ZeroBytes
       settlement ← okOf (editedIn svc lease [edited']) >>= await svc
       settlement `shouldSatisfy` \case Left (Failed (StorageFailed (FaultIntegrity _))) → True; _ → False
+      pausedOn svc lease `shouldReturn` [CondIntegrity]
+      void (retryArena svc lease >>= expectRight >>= await svc)
+      pausedOn svc lease `shouldReturn` []
+      atLast ← ask svc lease [edited', above]
+      (editedContent atLast, says atLast [edited', above]) `shouldBe` (editedContent atFirst, says atFirst [edited', above])
+      settleChecks svc
+  it "fails with the I/O fault and its pause when the read of the page fails, and answers as atFirst once the arena is retried" $ do
+    probe ← H.newProbe
+    setup probe $ \svc lease atFirst → do
+      H.addRule probe 1 isRead (H.FailWith (Errno 5))
+      settlement ← okOf (editedIn svc lease [edited']) >>= await svc
+      settlement `shouldSatisfy` \case Left (Failed (StorageFailed (FaultIo _))) → True; _ → False
+      pausedOn svc lease `shouldReturn` [CondIo]
+      void (retryArena svc lease >>= expectRight >>= await svc)
+      pausedOn svc lease `shouldReturn` []
+      atLast ← ask svc lease [edited', above]
+      (editedContent atLast, says atLast [edited', above]) `shouldBe` (editedContent atFirst, says atFirst [edited', above])
       settleChecks svc

@@ -150,6 +150,7 @@ module Hetoimasia.Terrain.Runtime.Internal.Types
   , Turn (..)
   , OwnerPhase (..)
   , St (..)
+  , Delivery (..)
   , initialState
   ) where
 
@@ -880,6 +881,15 @@ data ReqPhase
     Done
 
 -- | An accepted request.
+-- | What the owner holds for a request while it delivers the result of a build. The number of regions an edited read answers for is
+-- strict: it is what the request's record in the retained bank is charged for, and a lazy count would keep the whole list of flags alive.
+data Delivery
+  = -- | A regional snapshot's copies.
+    DeliversRegions
+  | -- | An edited read's flags, for this many regions.
+    DeliversEdited !Int
+  deriving stock (Eq, Show)
+
 data Req = Req
   { reqSeq ∷ !Word64
   , reqCmd ∷ !Cmd
@@ -1416,7 +1426,7 @@ data St = St
     -- ends the build to the end of its delivery (the snapshot staged or dropped). Written by the owner
     -- thread only; read by whatever ends the request (cancellation, retirement, a client's end, a
     -- closure), which leaves the borrow to the owner while it is here. Emptied when the owner ends.
-    stateDelivering ∷ !(Map RequestId (Maybe Int))
+    stateDelivering ∷ !(Map RequestId Delivery)
   , -- | The pin credits of reads whose runs are being delivered: a read's credit is held until its delivery ends, after the gather itself is gone. Owner thread
     -- only; every one is released by the 'finally' that ends its delivery. Emptied when the owner ends.
     stateDeliveryGrants ∷ !Int

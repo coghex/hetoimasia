@@ -748,11 +748,13 @@ withSnapshot svc lease regions body =
 requestRegionSnapshot ∷ Service → ArenaLease → [RegionCoord] → IO (Either Refused (Pending RegionBorrow))
 requestRegionSnapshot svc lease regions = arrival (\case ARegions b → Just b; _ → Nothing) (\ep → regionsWith svc ep lease regions)
 
--- | Whether any cell of each of some whole regions (16 × 16 columns, 32 levels) has a stored change: a removed, narrowed,
--- placed or replaced cell that differs from its source cell. It is read from the arena's edit file at one committed
+-- | Whether each of some whole regions (16 × 16 columns, 32 levels) holds a stored change: whether any of its cells lies under a
+-- terrain run the edit file retains (an air run, a mask run or an exact cell, the bodies a regional snapshot copies), by the count the
+-- store keeps for the region. A cell restored to its source cell has no run, so a region whose changed cells are all restored answers no;
+-- a run that only names a void, and discovery state, hold no terrain and do not count. It is read from the arena's edit file at one committed
 -- version and answers the same whether a region is resident, was evicted or was never loaded. It loads no region,
 -- discovers nothing, changes no residency and advances no revision, and charges a command slot and a record, never the
--- retained bank's copied content. A run that only names a void, and discovery state, change no cell. The set is bounded
+-- retained bank's copied content. The set is bounded
 -- and refused as a regional snapshot's is ('RefusedInvalid'), and so are the authority and closure refusals; a page
 -- that cannot be read fails the request typed, never answering a region no.
 editedIn ∷ Service → ArenaLease → [RegionCoord] → IO (Either Refused (Pending EditedAnswer))

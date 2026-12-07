@@ -53,7 +53,16 @@ runsTreePages h = length (twPages (walkTree a (siSource (hIdent h)) (diskRead (h
 layTree ∷ TreeId → Word64 → [(BS.ByteString, BS.ByteString)] → [Page]
 layTree tree first entries = climb 0 first [] [(k0, \n → Page tree 0 (PageNo n) (Leaf es)) | es@((k0, _) : _) ← chunks entries]
   where
-    chunks xs = if null xs then [] else let (a, b) = splitAt 40 xs in a : chunks b
+    -- groups of at most 40, as even as can be: a node that is not the root never holds less than the least a node may
+    chunks xs
+      | null xs = []
+      | otherwise = carve xs (replicate extra (base + 1) ++ replicate (groups - extra) base)
+      where
+        (base, extra) = length xs `divMod` groups
+        groups = (length xs + 39) `div` 40
+    carve ys = \case
+      size : sizes → let (a, b) = splitAt size ys in a : carve b sizes
+      [] → []
     climb level n acc nodes =
       let paged = zipWith (\i (k, f) → (k, f i)) [n ..] nodes
           acc' = acc ++ map snd paged
@@ -221,6 +230,8 @@ specDeletion depth = describe "deletion against trees deep enough to merge and r
             either (\e → Left ("step " <> show i <> ": " <> e)) Right (checkH h')
             when (i `mod` 6 == 0) $ either (\e → Left ("step " <> show i <> ": " <> e)) Right (compareRecords (Map.toList ref') h')
             Right (h', ref', g3)
+      -- the fixture itself is a valid store before any edit
+      must (checkH h0)
       (hEnd, refEnd, _) ← must (foldM step (h0, ref0, mkRng (700 + seed)) [1 .. 45])
       must (checkH hEnd)
       must (compareRecords (Map.toList refEnd) hEnd)

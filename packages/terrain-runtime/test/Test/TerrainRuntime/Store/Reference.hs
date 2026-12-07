@@ -333,14 +333,15 @@ regionViolationsAt arena source rd rootOf = regionViolations (twLeaves (walkOf T
   where
     walkOf t = walkTree arena source rd ((\(PageNo p) → p) <$> rootOf t)
 
--- | The counts of the regions in a store built through the store's own writes: the committed version's, and a live build's candidate's. A tree
--- a test lays out by hand, with runs and no counts, is not such a store.
+-- | The counts of the regions in a store built through the store's own writes: the committed version's, a live build's candidate's and the
+-- version of every pinned reader, each walked from its own roots. A tree a test lays out by hand, with runs and no counts, is not such a store.
 storeRegionViolations ∷ Word64 → Word64 → Store → (PageNo → Maybe ByteString) → [String]
 storeRegionViolations arena source store rd =
   map ("committed: " <>) (regionViolationsAt arena source rd (committedRoot store))
     ++ case rPrivate (storeRoots store) of
       Building _ next _ → map ("candidate: " <>) (regionViolationsAt arena source rd (\t → pinRootOf t next))
       _ → []
+    ++ concat [map ("pinned: " <>) (regionViolationsAt arena source rd (`pinRootOf` p)) | p ← pinnedRoots store]
 
 -- | The partition of the page space the store claims, found from the disk.
 data Ownership = Ownership

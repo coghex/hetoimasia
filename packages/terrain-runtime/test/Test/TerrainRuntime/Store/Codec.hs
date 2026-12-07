@@ -366,6 +366,9 @@ spec = describe "the private page codec against independent bytes" $ do
       let check ∷ String → ByteString → PageError → Expectation
           check name bs e = (name, decode (reseal bs)) `shouldBe` (name, Left e)
       check "magic" (mutate 0 (+ 1) runPage) BadMagic
+      -- the independent parser agrees: the page of this version, and the same page re-sealed as version 4, which it refuses
+      either id (const "accepted") (parsePage 1 7 runPage) `shouldBe` "accepted"
+      either id (const "accepted") (parsePage 1 7 (reseal (setBytes 4 (le16' 4) runPage))) `shouldBe` "version"
       -- version 5 replaces version 4 for every page: the old version and an unknown one are refused, with no reader of either
       forM_ [0, 1, 2, 3, 4, 6, 65535] $ \v → check ("version " <> show v) (setBytes 4 (le16' v) runPage) (UnsupportedVersion v)
       check "kind" (mutate 6 (const 9) runPage) (UnsupportedKind 9)
