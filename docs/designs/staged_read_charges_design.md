@@ -9,7 +9,7 @@ Design state: `ready`. The two figures are owner decisions of 2026-12-07 (D-1, D
 
 ## Slices
 
-- [ ] SRC-1. Slim a staged read's waiting record
+- [x] SRC-1. Slim a staged read's waiting record — [#863]
 - [ ] SRC-2. Charge a read's record 256 bytes
 - [ ] SRC-3. Charge a column's answered runs
 
@@ -90,7 +90,7 @@ One rule for the service's record of a read, in the retained bank:
 - No reader credit and no bank changes.
 
 Derivation: 96 is the kernel's bound for one answered run. 256 is two of the 128-byte units #842
-uses; with the model's 160 it covers the largest fixed record (296) and alone it covers a
+uses; with the model's 160 it covers the largest fixed record (304) and alone it covers a
 regional snapshot's (248). A preparing host adds 24 bytes, inside the fixed part, so these reads
 need no separate charge for it. #842 needed one because the edited read's direct form stores the
 answer in the record itself.
@@ -103,10 +103,13 @@ Bytes the slimmed record keeps, direct / preparing, against its charge.
 | --- | ---: | ---: | ---: |
 | cell | 256 / 280 | 416 = 256 + 160 | 320 |
 | knowledge | 264 / 288 | 416 | 320 |
-| surface | 272 / 296 | 416 | 320 |
+| surface | 272 / 304 | 416 | 320 |
 | column, 1 level, 1 run | 352 / 376 | 512 = 256 + 96 + 160 | 320 |
 | column, 8,192 levels, 1,024 runs, 257 regions | at most 98,560 / 98,584 | 106,912 = 256 + 98,304 + 8,352 | 8,512 |
 | regional snapshot, 1 or 256 regions | 224 / 248 | 256 | 160 |
+
+A surface keeps the level of the top its answer found, so that an answer gone stale is asked
+for again with the demand its gather had found; a preparing host keeps it as one value, 8 bytes.
 
 The measured column fixture alternates stone and air; an air run is 72 bytes, so it would keep
 86,272 / 86,296.
