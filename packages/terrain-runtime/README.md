@@ -1012,7 +1012,7 @@ names it, then a strictly increasing run of eight-byte page numbers (at most 505
 | Tree | Key | Value |
 | --- | --- | --- |
 | runs | column x(8) y(8), lower level(8): 24 | upper level(8), a tag naming what the run does to its levels, the tag's payload and, when the levels keep a void the key does not imply, that void's node key; at most 64 bytes. Tag `0` air (9 bytes), `1` and a mask(1), 1 to 15 (10), `2` and the palette's packed cell(3): one exact solid, `3` nothing, the run only names the void |
-| links | `0` tile(24) and three optional parameters `present(1) coord(8)` (52), `1` column(16) level(8) (25) for an air run's void, `2` column(16) level(8) (25) for a narrowed cell's void, `3` revision(8) tile(24) for a void born by a replacement, or `4` revision(8) tile(24) known(1) for a class a closure made; every key padded with zeros to 52 | `0` size(8) known(1), or `1` parent node key |
+| links | `0` tile(24) and three optional parameters `present(1) coord(8)` (52), `1` column(16) level(8) (25) for an air run's void, `2` column(16) level(8) (25) for a narrowed cell's void, `3` revision(8) tile(24) for a void born by a replacement, or `4` revision(8) tile(24) known(1) for a class a closure made, or `5` region(24) level(1) y(1) x(1) for a pocket of a function source's chunk, named by its region and its first cell; every key padded with zeros to 52 | `0` size(8) known(1), or `1` parent node key |
 | todo | sequence(8) | tile(24) done(1), `done` at most 6; 0 is an obligation a closure finished |
 | free | start page(8) | length(8), at least 1 |
 | order | a boundary: kind and axis(1) coordinate(8) | the number of records that name it(8), at least 1 |
@@ -1032,7 +1032,8 @@ encoders, never typed here). One key length for each of these five trees; the ki
 | links | run node | 52 (padded with zeros) | `0x01` |
 | links | cell node | 52 (padded with zeros) | `0x02` |
 | links | born node | 52 | `0x03` |
-| links | region count | 52 (padded with zeros) | `0x05` |
+| links | pocket | 52 (padded with zeros) | `0x05` |
+| links | region count | 52 (padded with zeros) | `0xFF` |
 | todo | sequence | 8 | the number's own first byte |
 | free | extent | 8 | the number's own first byte |
 | retire | entry (version) | 9 | `0x00` |
@@ -1089,7 +1090,7 @@ no cell: every cell, column answer, snapshot and closure answer is the same. A f
 its encoded value, at most 72 bytes).
 
 **A region's count** is the number of cells of the region (16 × 16 columns × 32 levels, by floor division) that lie under a retained terrain run,
-kept as one record of the links tree: the key is the tag `0x05`, the region's three biased 64-bit coordinates and zeros to 52 bytes, and the value
+kept as one record of the links tree: the key is the tag `0xFF`, the region's three biased 64-bit coordinates and zeros to 52 bytes, and the value
 the count as two little-endian bytes, 1 to 8,192; a region with none has no record. It is not a `RecordKey`: it is the store's own, never
 returned by a traversal and never part of a candidate's logical byte total, and the ranged reads and the closure's reads of the links tree stop
 before it. A region's coordinates must name supported tiles, and a count outside its range or a key of another shape is a malformed page.
@@ -1131,7 +1132,7 @@ every allowance below 36 GiB can never reach it. One update costs at most
 `2 * 8 + 1 = 17` new pages at that height (a copy of the path, a split at every level
 and a new root). The bounds of a window and of a plan (`workOneWindowPages`, `removalWindowPages`, `maxRetireInternals`,
 `looseGrowthUnit`) count a deletion's pages as rewrite-only: they assume a deletion never splits a node. That holds for
-this format's key sizes: every tree an explicit edit or a reclamation writes has ONE key length (the links tree's keys are all 52 bytes: a run, cell or born node key is padded with zeros to a source node's width, so a repack installs a separator of the length it replaces). The retirement tree HAD two, 8 bytes
+this format's key sizes: every tree an explicit edit or a reclamation writes has ONE key length (the links tree's keys are all 52 bytes: a run, cell, born or pocket node key is padded with zeros to a source node's width, so a repack installs a separator of the length it replaces). The retirement tree HAD two, 8 bytes
 for an entry and 9 for a retired page, until round 19 (a parent of 18 entries and 167 page children filled 4,052 of 4,052 bytes, and a
 deletion split it); its keys are now all 9 bytes, tagged by kind (the key table above), so a parent cannot sit
 within a separator difference of full. A tripwire test per tree (`Rebalance`, every tree including both kinds of the retirement
