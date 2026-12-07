@@ -22,6 +22,7 @@ import Control.Concurrent.STM
 import Control.Exception (evaluate, finally)
 import Control.Monad (forM_)
 import Data.IORef (newIORef)
+import Data.List (sort)
 import qualified Data.Map.Strict as Map
 import Data.Word (Word64)
 import Hetoimasia.Terrain.Cell (zRangeHi, zRangeLo)
@@ -64,23 +65,36 @@ cases =
   [ Case "a cell" soilOverStone (\svc ep lease → cellWith svc ep lease (tile 3 3 0)) 1 0 (\case ACell _ → pure (); other → unexpected other)
   , Case "a surface" soilOverStone (\svc ep lease → surfaceWith svc ep lease (column 3 3)) 1 0 (\case ASurface _ → pure (); other → unexpected other)
   , Case "what is known of a cell" soilOverStone (\svc ep lease → knowledgeWith svc ep lease (tile 3 3 0)) 1 0 (\case AKnowledge _ → pure (); other → unexpected other)
-  , Case "a column of one level" soilOverStone (\svc ep lease → columnWith svc ep lease (column 3 3) (range 0 1)) 1 0 (columnReached 1 1)
-  , Case "a column of 8,192 levels answering 1,024 runs" alternating (\svc ep lease → columnWith svc ep lease (column 0 0) (range 0 8192)) 256 0 (columnReached 8192 1024)
-  , Case "a regional snapshot of one region" soilOverStone (\svc ep lease → regionsWith svc ep lease [region 0 0 0]) 0 1 (\case ARegions _ → pure (); other → unexpected other)
-  , Case ("a regional snapshot of " <> show cap <> " regions") soilOverStone (\svc ep lease → regionsWith svc ep lease (regions cap)) 0 (fromIntegral cap) (\case ARegions _ → pure (); other → unexpected other)
+  , Case "a column of one level" soilOverStone (\svc ep lease → columnWith svc ep lease (column 3 3) (range 0 1)) 1 0 (columnReached (0, 1) 1)
+  , Case "a column of 8,192 levels over 257 regions answering 1,024 runs" alternating (\svc ep lease → columnWith svc ep lease (column 0 0) (range 16 8208)) 257 0 (columnReached (16, 8208) 1024)
+  , snapshot [region 0 0 0]
+  , snapshot (regions cap)
   ]
   where
     cap = limitHoldRegions (configLimits defaultConfig)
     regions n = [region (toInteger i) 0 0 | i ← [0 .. n - 1]] ∷ [RegionCoord]
-    -- stone over 8,192 levels of one column, with air in the lower half of every 16 levels: 1,024 runs, the run limit
-    alternating = layered [(Just 0, Just 8192, "stone", 15)] [PatchSpec 0 0 (16 * k) (16 * k + 8) SpecAir | k ← [0 .. 511]]
-    columnReached levels runs = \case
+    -- stone over the 8,192 levels from 16, a region's half above a region boundary, so the levels span 257 regions, with air in the
+    -- lower half of every 16 levels: 1,024 runs, the run limit
+    alternating = layered [(Just 16, Just 8208, "stone", 15)] [PatchSpec 0 0 (16 + 16 * k) (16 + 16 * k + 8) SpecAir | k ← [0 .. 511]]
+    columnReached (lo, hi) runs = \case
       AColumn answer → do
         let found = columnAnswerRuns answer
         length found `shouldBe` runs
         -- the runs answered cover the levels asked, from the first to the last
-        (map (zRangeLo . runRange) (take 1 found), map (zRangeHi . runRange) (drop (runs - 1) found)) `shouldBe` ([0], [levels])
+        (map (zRangeLo . runRange) (take 1 found), map (zRangeHi . runRange) (drop (runs - 1) found)) `shouldBe` ([lo], [hi])
       other → unexpected other
+    -- a snapshot of these regions: granted, it holds every region named and no other
+    snapshot named =
+      Case
+        ("a regional snapshot of " <> show (length named) <> (if length named == 1 then " region" else " regions"))
+        soilOverStone
+        (\svc ep lease → regionsWith svc ep lease named)
+        0
+        (length named)
+        ( \case
+            ARegions borrow → regionSnapshotRegions (regionBorrowSnapshot borrow) `shouldBe` sort named
+            other → unexpected other
+        )
     unexpected other = expectationFailure ("an answer of another kind: " <> show other)
 
 -- | The service's record of a request, reserved in the retained bank: a one-region command record.
