@@ -309,7 +309,7 @@ jobs:
                 and (.user | type == "object" and (.login | type == "string" and test("\\S")))
                 and (.body | type == "string");
               def canonical:
-                "<!--\\s*pr-review:v(?:2\\s+reviewers=(?:claude|codex)(?:,(?:claude|codex))*\\s+models=\\S+|1\\s+reviewer=(?:claude|codex))\\s+"
+                "<!--\\s*pr-review:v(?:2\\s+reviewers=(?:claude|codex|gemini)(?:,(?:claude|codex|gemini))*\\s+models=\\S+|1\\s+reviewer=(?:claude|codex|gemini))\\s+"
                 + "head=(?<head>[0-9a-fA-F]{40})\\s+verdict=(?<verdict>APPROVE|CHANGES_REQUESTED)\\s*-->";
               def openings: [scan("<!--\\s*pr-review:v"; "i")] | length;
               def markers: [match(canonical; "g")];
