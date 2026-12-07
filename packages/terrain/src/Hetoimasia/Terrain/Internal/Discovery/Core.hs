@@ -664,8 +664,8 @@ findBound kind axis up v = M $ \_ p s → case Map.lookup query (sBounds s) of
 attempt ∷ M a → M (Maybe a)
 attempt (M f) = M $ \env p s → case f env p s of
   Right (a, s') → Right (Just a, s')
-  -- the provider was asked for what was read before the stop, so those reads stay counted
-  Left (Failure (StopCapacity _ _) reads' _ _) → Right (Nothing, s {sReads = reads'})
+  -- the provider was asked for what was read before the stop, so those reads stay counted, and the ground read stays traced
+  Left (Failure (StopCapacity _ _) reads' _ rs) → Right (Nothing, s {sReads = reads', sChunks = sChunks s <> Set.fromList (readChunks rs)})
   Left other → Left other
 
 -- | The record of the least key above a key: one read, ignoring staged writes.
@@ -1092,6 +1092,15 @@ inspectEdge hdr tile slot = do
           [] → pure (EdgeResult EdgeNone [])
       | otherwise → pure (EdgeResult EdgeNone [])
     Right nb → do
+      env ← askEnv
+      -- over a function source a face this cell does not open connects nothing, and its neighbour's ground is not asked for
+      if isFunctionEnv env && null [() | p ← portalsOn face ours, openingArea (portalOpening p) > 0]
+        then pure (EdgeResult EdgeNone [])
+        else inspectAcross tile me ours nb
+
+-- | The connections across one face of an edited cell to the neighbour beyond it.
+inspectAcross ∷ TileCoord → CellNow → CellOpenings → TileCoord → M EdgeResult
+inspectAcross tile me ours nb = do
       now ← cellNow nb
       let connections = connectCells tile ours nb (openingsOf now)
           pairs = nub [(componentRefIndex (connectionFrom c), componentRefIndex (connectionTo c)) | c ← connections]
@@ -2122,7 +2131,7 @@ stepDiscoveryTraced env hdr0 prov0 allow
           -- same header with the chunk supplied, it gives the result it would have given with the chunk there from the start
           Left (Failure (StopMissing k@(LookupChunk _)) _ _ rs) → (Right (Stalled k), rs)
           Left (Failure (StopMissing k) n peak rs) → conclude (counted n peak acc) (HaltSuspended k) rs
-          Left (Failure (StopCapacity cap _) n peak _) → conclude (counted n peak acc) (HaltCapacity cap) noReads
+          Left (Failure (StopCapacity cap _) n peak rs) → conclude (counted n peak acc) (HaltCapacity cap) rs
           Left (Failure (StopCorrupt i) _ _ _) → (Left (Corrupt i), noReads)
           Left (Failure StopOverflow _ _ _) → (Left AuthorityOverflow, noReads)
           Left (Failure (StopWork _) _ _ _) → (Left (Corrupt BadAccounting), noReads)
@@ -2139,12 +2148,15 @@ stepDiscoveryTraced env hdr0 prov0 allow
                 , accPeak = max (accPeak acc) (sPeak s')
                 }
     counted n peak acc = acc {accAttempted = max n (accAttempted acc), accPeak = max peak (accPeak acc)}
+    -- the provider's answers are those of the inspections the result keeps; the ground read is every chunk the batch read, the
+    -- inspection that stopped it included
     conclude acc halt failed
       | accUpdates acc == 0 = case halt of
           HaltSuspended k → (Right (Stalled k), failed)
-          HaltCapacity cap → (Left (uncurry (CapacityBlocked cap) (capacityFigures WorkEdge limits caps cap)), noReads)
+          HaltCapacity cap → (Left (uncurry (CapacityBlocked cap) (capacityFigures WorkEdge limits caps cap)), noReads {readChunks = readChunks failed})
           _ → (Right Idle, noReads)
-      | otherwise = (build acc halt, readSetOf (accS acc))
+      | otherwise = (build acc halt, withChunks (readSetOf (accS acc)) failed)
+    withChunks rs failed = rs {readChunks = Set.toAscList (Set.fromList (readChunks rs <> readChunks failed))}
     build acc halt = do
       let s = accS acc
           (writes, grown) = settleWrites s
@@ -2563,10 +2575,11 @@ queryCellClass env prov tile = runQuery env prov $ do
 -- | Whether a tile is currently air by removal. A narrowed cell still holds solid
 -- and is not removed.
 queryRemoved ∷ Env → Provider → TileCoord → Observed Bool
-queryRemoved env prov tile = runQuery env prov $ do
-  now ← cellNow tile
-  pure $ case nowRun now of
-    Just (_, RunValue BodyAir _) → True
+queryRemoved env prov (TileCoord x y z) = runQuery env prov $ do
+  -- the floor run alone decides it: only an air run that covers the level removed it, so no ground is read
+  r ← floorRun (Column x y) (axisValue z)
+  pure $ case r of
+    Just (_, hi, RunValue BodyAir _) → axisValue z < hi
     _ → False
 
 -- | The cell a tile holds, resolved from the source and the retained runs alone. It is the cell

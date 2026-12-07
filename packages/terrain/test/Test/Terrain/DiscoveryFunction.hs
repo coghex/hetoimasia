@@ -13,6 +13,7 @@ import Hetoimasia.Terrain.Changes (CellReplacement (..))
 import Hetoimasia.Terrain.Connectivity (mkComponentKey)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord)
 import Hetoimasia.Terrain.Discovery
+import Hetoimasia.Terrain.Generated (GeneratorSpec (..))
 import Hetoimasia.Terrain.Pockets (PocketId (..))
 import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..))
 import Hetoimasia.Terrain.Shape (mkCornerMask)
@@ -28,9 +29,10 @@ limits = defaultDiscoveryLimits
 full ∷ Allowance
 full = allowanceOf limits
 
--- | The environment of a generator with the chunks of these regions supplied as ground.
+-- | The environment of a generator with the chunks of these regions supplied as ground. Its chunk function fails for every other
+-- chunk, so an operation that generated ground it was not given would fail the example.
 envsOf ∷ Gen → [Region] → Env
-envsOf gen = withSource (gSpec gen) (\g regions → mkFunctionEnv limits g (foldr (withChunk . groundChunk g . pack g) noGround regions))
+envsOf gen regions = withSource (gSpec (forbidding regions gen)) (\g → mkFunctionEnv limits g (foldr (withChunk . groundChunk g . pack g) noGround regions))
 
 regionAt ∷ Region → RegionCoord
 regionAt (x, y, z) = RegionCoord (fromInteger x) (fromInteger y) (fromInteger z)
@@ -125,6 +127,10 @@ spec = describe "discovery over a function source" $ do
       envSharedBytes env `shouldBe` 0
       knowledge env fresh (tile 3 3 11) `shouldBe` Right (CellKnowledge NoSolid VoidKnown)
       knowledge env fresh (tile 3 3 10) `shouldBe` Left (MissingRecord (missing c0))
+    it "is made over a function whose chunk and sky functions both fail if called" $ do
+      let silent = (gSpec flat) {genChunk = \r _ _ → error ("the chunk function was called for " <> show r), genSkyLevel = \c → error ("the sky function was called for " <> show c)}
+      env ← evaluate (withSource silent (\g → mkFunctionEnv limits g noGround))
+      envSharedBytes env `shouldBe` 0
 
   describe "knowledge of untouched ground" $ do
     it "knows the air at and above the sky level with no chunk, and with the chunk the surface solid and not the cells under it" $ do
@@ -220,6 +226,7 @@ spec = describe "discovery over a function source" $ do
 
   describe "ground the caller has not supplied" $ do
     let without = envsOf caves [c0]
+        all' = envsOf caves [c0, c1, (0, 1, 0)]
         only = envsOf caves [c1]
         both = envsOf caves [c0, c1]
         t = tile 20 3 10
@@ -236,13 +243,27 @@ spec = describe "discovery over a function source" $ do
     it "stalls a batch naming the chunk, with no candidate, and gives the supplied result once it is" $ do
       let queued = remove both t fresh
       stepDiscovery without (hdr queued) (prov queued) full `shouldBe` Right (Stalled (missing c1))
-      stepDiscovery only (hdr queued) (prov queued) full `shouldBe` stepDiscovery both (hdr queued) (prov queued) full
+      case stepDiscovery only (hdr queued) (prov queued) full of
+        supplied@(Right (Progress _ _)) → supplied `shouldBe` stepDiscovery both (hdr queued) (prov queued) full
+        other → expectationFailure ("the retried batch made no progress: " <> show other)
     it "traces the chunk a stalled batch read, names the missing one and returns no candidate" $ do
       -- the older obligation, in chunk 0, is inspected first; the next needs chunk 1
       let queued = remove both t (remove both (tile 5 3 10) fresh)
           (stalled, trace) = stepDiscoveryTraced without (hdr queued) (prov queued) full
       stalled `shouldBe` Right (Stalled (missing c1))
       readChunks trace `shouldBe` [regionAt c0]
+      -- retried from the same header with the missing chunk supplied, past the inspections that had finished
+      case (stepDiscovery (envsOf caves [c1, c0]) (hdr queued) (prov queued) full, stepDiscovery all' (hdr queued) (prov queued) full) of
+        (Right (Progress retried halt), Right (Progress supplied halt')) → (retried, halt) `shouldBe` (supplied, halt')
+        other → expectationFailure ("the retried batch: " <> show other)
+    it "traces the chunk an inspection read when the batch is refused for capacity" $ do
+      let queued = remove both (tile 2 14 3) fresh
+      case stepDiscoveryTraced (envsOf caves [c0]) (hdr queued) (prov queued) full {allowWrites = 0} of
+        (Left (CapacityBlocked _ _ _), trace) → readChunks trace `shouldBe` [regionAt c0]
+        other → expectationFailure ("the batch was not refused for capacity: " <> show other)
+    it "inspects no neighbour across a face an edited cell does not open, so a block at a chunk face drains on its own chunk" $ do
+      let blocked = place both (tile 15 5 12) Air stone15 fresh
+      pendingObligations (hdr (drain (envsOf caves [c0]) blocked)) `shouldBe` 0
     it "charges the same provider reads to a batch whether its inspections read one chunk or two" $ do
       -- the same removal of untouched rock, one column inside chunk 0's face and on it: the records read are alike, the ground is not
       let batch at = case stepDiscoveryTraced both (hdr (remove both at fresh)) (prov (remove both at fresh)) full of
@@ -258,6 +279,12 @@ spec = describe "discovery over a function source" $ do
           edited = place both (tile 21 3 10) stone15 (solid "dirt" 15) (remove both t fresh)
       observedValue (queryResolvedCell none (prov edited) t) `shouldBe` Right Air
       observedValue (queryResolvedCell none (prov edited) (tile 21 3 10)) `shouldBe` Right (solid "dirt" 15)
+    it "answers whether a cell was removed from its floor run alone, with no ground" $ do
+      let none = envsOf caves []
+          removed = remove both t fresh
+      observedValue (queryRemoved none (prov removed) t) `shouldBe` Right True
+      observedValue (queryRemoved none (prov removed) (tile 21 3 10)) `shouldBe` Right False
+      observedValue (queryRemoved none (prov fresh) (tile 5 5 11)) `shouldBe` Right False
 
   describe "classes and whole components" $ do
     let env = envsOf caves [c0, c1]
@@ -280,22 +307,35 @@ spec = describe "discovery over a function source" $ do
       planRegionKnowledgeCells outside `shouldBe` Nothing
       planRegion (planRegionKnowledgeOf env outside Map.empty) `shouldBe` outside
       planTiles (planRegionKnowledgeOf env outside Map.empty) `shouldBe` []
+    it "plans no tile, through both planners, for a region whose levels overflow" $ do
+      let high = RegionCoord 0 0 (2 ^ (59 ∷ Int))
+      planTiles (planRegionKnowledgeOf env high Map.empty) `shouldBe` []
+      planTiles (planRegionKnowledge env high Map.empty) `shouldBe` []
+      planPieces (planRegionKnowledge env high Map.empty) `shouldBe` 0
 
   describe "records and replay" $ do
     let env = envsOf caves [c0, c1]
-    it "replays the records of edits over pockets and the sky to the same retained state and knowledge" $ do
+    it "replays the records of edits over pockets and the sky, with work still pending, to the same state, work and knowledge" $ do
+      -- the narrowing and the replacements leave their obligations pending when the records are taken
       let r =
-            drain env
+            narrow env (tile 25 5 12) 6
               . place env (tile 6 5 12) Air (solid "stone" 6)
               . remove env (tile 11 10 12)
               . drain env
               . remove env (tile 5 5 13)
               $ fresh
-          replayed = retainedFromRecords (hdr r) (retainedRecords r)
-          cells = [tile x y z | (x, y, z) ← [(5, 5, 12), (6, 5, 12), (16, 5, 12), (10, 10, 12), (11, 10, 12), (5, 5, 13)]]
-      replayed `shouldBe` Right r
+          cells = [tile x y z | (x, y, z) ← [(5, 5, 12), (6, 5, 12), (16, 5, 12), (10, 10, 12), (11, 10, 12), (5, 5, 13), (25, 5, 12)]]
+      (pendingObligations (hdr r) > 0) `shouldBe` True
       [any (\(k, _) → k == KeyLink n) (retainedRecords r) | n ← [PocketNode (pocket c0 12 5 3)]] `shouldBe` [True]
-      either (const []) (\back → map (knowledge env back) cells) replayed `shouldBe` map (knowledge env r) cells
+      -- the narrowed cell keeps the fixture's material with the ramp's corners
+      observedValue (queryResolvedCell env (prov r) (tile 25 5 12)) `shouldBe` Right (solid "stone" 6)
+      case retainedFromRecords (hdr r) (retainedRecords r) of
+        Left why → expectationFailure ("replay refused: " <> show why)
+        Right back → do
+          back `shouldBe` r
+          observedValue (queryResolvedCell env (prov back) (tile 25 5 12)) `shouldBe` Right (solid "stone" 6)
+          stepDiscovery env (hdr back) (prov back) full `shouldBe` stepDiscovery env (hdr r) (prov r) full
+          map (knowledge env (drain env back)) cells `shouldBe` map (knowledge env (drain env r)) cells
     it "refuses a pocket whose first cell is outside its chunk or whose region is unsupported, in a link key, a parent and a run's origin" $ do
       let column = col 3 3
           good = pocket c0 12 5 3

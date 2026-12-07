@@ -169,14 +169,14 @@ planRegionKnowledge env region = planRegionKnowledgeOf env region . fmap (map (\
 -- levels are evaluated one by one.
 --
 -- Over a function source there is no lattice to read: the plan is 'planRegionKnowledgeCells''s, cell by
--- cell, and for a region outside the supported coordinates one whose tiles are none, as a recipe's
--- plan of such a region has.
+-- cell, and for a region outside the supported coordinates one class with no piece: it evaluates no tile.
 planRegionKnowledgeOf ∷ Env → RegionCoord → Map Column [(Int64, Int64, RunValue)] → KnowledgePlan
 planRegionKnowledgeOf env region runs = case envRecipe env of
   Just recipe → planOverLattice (recipeConn recipe) region runs
-  Nothing → fromMaybe (KnowledgePlan region (replicate (fromInteger (side * side)) 0) [ClassPlan (x0, y0) [Span (fromInteger z0) (fromInteger (z0 + levels))]]) (planRegionKnowledgeCells region)
+  -- one class with no piece: nothing is evaluated, and no coordinate of the region is narrowed to a level
+  Nothing → fromMaybe (KnowledgePlan region (replicate (fromInteger (side * side)) 0) [ClassPlan (x0, y0) []]) (planRegionKnowledgeCells region)
   where
-    (x0, y0, z0) = regionOrigin region
+    (x0, y0, _) = regionOrigin region
 
 -- | The plan of a recipe's region, from its compiled lattice.
 planOverLattice ∷ Connectivity → RegionCoord → Map Column [(Int64, Int64, RunValue)] → KnowledgePlan
