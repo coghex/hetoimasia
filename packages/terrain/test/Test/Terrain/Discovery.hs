@@ -919,24 +919,31 @@ accountingSpecs = describe "accounting before the work" $ do
            in retainedFromRecords header0 {hBytes = sum [entryBytes k r | (k, r) ← records]} records
         lowest' = negate (2 ^ (62 ∷ Int))
         top = 2 ^ (62 ∷ Int)
-    restored [(lowest', lowest' + 1)] `shouldSatisfy` isRight'
+    restored [(lowest', lowest' + 6144)] `shouldSatisfy` isRight'
     restored [(top - 1, top)] `shouldSatisfy` isRight'
-    restored [(lowest', 0)] `shouldSatisfy` isLeft'
-    restored [(lowest' - 1, lowest')] `shouldSatisfy` isLeft'
+    -- a run spans at most 192 regions of 32 levels: more is refused whatever its ends
+    restored [(lowest', lowest' + 6145)] `shouldSatisfy` isLeft'
+    restored [(lowest', top)] `shouldSatisfy` isLeft'
+    restored [(lowest' - 1, 0)] `shouldSatisfy` isLeft'
+    restored [(0, top + 1)] `shouldSatisfy` isLeft'
     restored [(top, top + 1)] `shouldSatisfy` isLeft'
-    -- a run lies inside one region: runs that touch where a region starts are two, and one that crosses the level is not a record
-    restored [(0, 32), (32, 64)] `shouldSatisfy` isRight'
-    restored [(0, 33)] `shouldSatisfy` isLeft'
-    restored [(31, 32), (32, 34)] `shouldSatisfy` isRight'
-    restored [(-1, 1)] `shouldSatisfy` isLeft'
     -- discovery and the existing Changes consumers agree on every legal run.
-    case restored [(lowest', lowest' + 1), (5, 6)] of
+    case restored [(lowest', lowest' + 6144), (5, 6)] of
       Right r → length (retainedRemovals r) `shouldBe` 2
       Left e → expectationFailure (show e)
-    -- and a boundary a run is cut at does not split what the consumers read: touching runs are one interval
-    case restored [(0, 32), (32, 64)] of
-      Right r → length (retainedRemovals r) `shouldBe` 1
-      Left e → expectationFailure (show e)
+  it "bounds a run to 192 regions of 32 levels from the region its first level lies in, and says so as a capacity" $ do
+    let fits lo hi = not (runTooLong lo hi)
+    fits 0 6144 `shouldBe` True
+    fits 0 6145 `shouldBe` False
+    -- counted from the region of the first level, not from the level itself
+    fits 31 6144 `shouldBe` True
+    fits 31 6145 `shouldBe` False
+    fits 32 6176 `shouldBe` True
+    fits 32 6177 `shouldBe` False
+    fits (-1) 6112 `shouldBe` True
+    fits (-1) 6113 `shouldBe` False
+    maxRunRegions `shouldBe` 192
+    runSpanLimit 33 `shouldBe` 6176
   it "does not charge the work of a class to a lookup: allocation is independent of the source's structure" $ do
     let withPatches n =
           Scene

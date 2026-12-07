@@ -1752,7 +1752,7 @@ editedRecordsOwed ∷ St → Map.Map RequestId Word64
 editedRecordsOwed st =
   Map.union
     ( Map.fromList
-        [ (rid, R.commandRecordBytes (4 * fromIntegral (buildRegionCount b)))
+        [ (rid, editedRecordBytes (buildRegionCount b))
         | (GatherRequest rid, task) ← Map.toList (stateGathers st)
         , RegionalRead b ← [gatherRun task]
         , buildProbing b
@@ -1760,7 +1760,7 @@ editedRecordsOwed st =
         ]
     )
     ( Map.fromList
-        [ (rid, R.commandRecordBytes (4 * fromIntegral regions))
+        [ (rid, editedRecordBytes regions)
         | (rid, DeliversEdited regions) ← Map.toList (stateDelivering st)
         , not (Map.member rid (stateRequests st))
         ]

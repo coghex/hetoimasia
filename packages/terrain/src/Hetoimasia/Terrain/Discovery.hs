@@ -303,6 +303,9 @@ module Hetoimasia.Terrain.Discovery
   , runRetained
   , bodyRetained
   , validRun
+  , maxRunRegions
+  , runTooLong
+  , runSpanLimit
   , touchingRunsJoin
   , runRecord
   , recordRun

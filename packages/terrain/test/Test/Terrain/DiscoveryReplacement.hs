@@ -1073,6 +1073,40 @@ integritySpecs = describe "obligations and the facts a replacement reads" $ do
             classOf c' = nodeClass w joined (RunNode c' 1000)
         map classOf chainCols `shouldSatisfy` (\cs → all (== head' cs) cs)
       other → expectationFailure (show other)
+  it "removes a cell that starts its run, beside air runs below and above it, within the smallest allowance, with the three longest chains walked, at the start of a region and inside one" $ forM_ [20, 32] $ \z → do
+    -- before any replacement: the cut at level 32 keeps the air run below it from joining the new run, so its void is joined to the fresh run's
+    let w = worldOf (groundScene "tall" 40 (0, 7) (0, 7) 24 [])
+        col = columnAt' 3 3
+        -- 64 links to a root, the longest chain a history holds: 65 records from the node named
+        chain start c = (KeyLink start, RecChild (RunNode c 1000)) : [(KeyLink (RunNode c (1000 + i)), if i == 63 then RecRoot (Root 70 True) else RecChild (RunNode c (1001 + i))) | i ← [0 .. 63]]
+        runs =
+          [ (KeyRun col (z - 12), RecRun z)
+          , (KeyRun col z, RecMaskRun (z + 1) (mask 7))
+          , (KeyRun col (z + 1), RecRun (z + 8))
+          ]
+        records = runs <> chain (RunNode col (z - 12)) (columnAt' 5 5) <> chain (CellNode col z) (columnAt' 6 6) <> chain (RunNode col (z + 1)) (columnAt' 7 7)
+        header = (retainedHeader fresh) {hBytes = sum [entryBytes k r | (k, r) ← records]}
+        ret = either (error . show) id (retainedFromRecords header records)
+        smallest =
+          either
+            (error . show)
+            id
+            ( mkDiscoveryLimits
+                DiscoverySpec
+                  { specBatchUpdates = 1
+                  , specInspectedRecords = toInteger worstNarrowReads
+                  , specDeltaRecords = toInteger worstNarrowWrites
+                  , specDeltaBytes = toInteger minimumDeltaBytes
+                  , specScratchBytes = toInteger minimumScratchBytes
+                  , specPendingObligations = 1
+                  , specRetainedBytes = 50331648
+                  , specBoundaryFaces = toInteger minimumBoundaryFaces
+                  }
+            )
+        tight = rigEnv (newRig smallest (worldScene w))
+    case stageRemovalTraced tight (retainedHeader ret) (retainedProvider ret) (allowanceOf smallest) (mustTile 3 3 (toInteger z)) of
+      (Right (Staged c), _) → reportReads (candidateReport c) `shouldSatisfy` (<= worstNarrowReads)
+      (other, _) → expectationFailure ("not staged at " <> show z <> ": " <> take 300 (show other))
   it "names the retained bytes a request needs on top of a nearly full base" $ do
     let w = field
         smallest =

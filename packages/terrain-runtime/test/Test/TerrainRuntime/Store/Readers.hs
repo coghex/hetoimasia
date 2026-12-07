@@ -295,7 +295,7 @@ spec = describe "pinned readers, retirement and reclamation" $ do
     -- root by a path of its own; the window the read fills never holds more than the path to the target and that one
     let keys = [runKey (toInteger (i `div` 50)) (toInteger (i `mod` 50)) 10 | i ← [0 .. 11999 ∷ Int]]
         chunks [] = []
-        chunks ks = let (now, later) = splitAt (3 * maxBatchUpdates - 18) ks in now : chunks later
+        chunks ks = let (now, later) = splitAt (3 * maxBatchUpdates - 2) ks in now : chunks later
     h ← must (foldM (\hh ks → do (hh', out) ← commitDelta hh Ordinary (deltaFor (hStore hh) True False 1 [(k, Just (runRec 20)) | k ← ks]); case out of Committed _ → Right hh'; other → Left ("history was not built: " <> show other)) (newH smallSpec ident0) (chunks keys))
     let height = heightOf h TreeRuns
     height `shouldSatisfy` (>= 3)
@@ -322,7 +322,7 @@ spec = describe "pinned readers, retirement and reclamation" $ do
     -- of its own, sharing only the root), and the scan then starts from that key: the window holds what two landings load
     let keys = [runKey (toInteger (i `div` 50)) (toInteger (i `mod` 50)) 10 | i ← [0 .. 11999 ∷ Int]]
         chunks [] = []
-        chunks ks = let (now, later) = splitAt (3 * maxBatchUpdates - 18) ks in now : chunks later
+        chunks ks = let (now, later) = splitAt (3 * maxBatchUpdates - 2) ks in now : chunks later
         commit hh ups = do
           (hh', out) ← commitDelta hh Ordinary (deltaFor (hStore hh) True False 1 ups)
           case out of
@@ -363,7 +363,7 @@ spec = describe "pinned readers, retirement and reclamation" $ do
     -- committed one: each proof alone holds no more than one landing, however many roots there are (the proof of a root is a unit of its own)
     let keys = [runKey (toInteger (i `div` 100)) (toInteger (i `mod` 100)) 10 | i ← [0 .. 59999 ∷ Int]]
         chunks [] = []
-        chunks ks = let (now, later) = splitAt (3 * maxBatchUpdates - 18) ks in now : chunks later
+        chunks ks = let (now, later) = splitAt (3 * maxBatchUpdates - 2) ks in now : chunks later
         commit hh ups = do
           (hh', out) ← commitDelta hh Ordinary (deltaFor (hStore hh) True False 1 ups)
           case out of
@@ -413,7 +413,7 @@ spec = describe "pinned readers, retirement and reclamation" $ do
     -- reads no chain a memo stands for
     let keys = [runKey (toInteger (i `div` 50)) (toInteger (i `mod` 50)) 10 | i ← [0 .. 11999 ∷ Int]]
         chunks [] = []
-        chunks ks = let (now, later) = splitAt (3 * maxBatchUpdates - 18) ks in now : chunks later
+        chunks ks = let (now, later) = splitAt (3 * maxBatchUpdates - 2) ks in now : chunks later
         commit hh ups = do
           (hh', out) ← commitDelta hh Ordinary (deltaFor (hStore hh) True False 1 ups)
           case out of
@@ -457,7 +457,7 @@ spec = describe "pinned readers, retirement and reclamation" $ do
     -- pages, and the charge counts each (the page pins and the continuation beside the decoded copies)
     let keys = [runKey (toInteger (i `div` 50)) (toInteger (i `mod` 50)) 10 | i ← [0 .. 11999 ∷ Int]]
         chunks [] = []
-        chunks ks = let (now, later) = splitAt (3 * maxBatchUpdates - 18) ks in now : chunks later
+        chunks ks = let (now, later) = splitAt (3 * maxBatchUpdates - 2) ks in now : chunks later
         commit hh ups = do
           (hh', out) ← commitDelta hh Ordinary (deltaFor (hStore hh) True False 1 ups)
           case out of

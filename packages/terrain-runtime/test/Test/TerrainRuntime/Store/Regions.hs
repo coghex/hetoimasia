@@ -6,17 +6,13 @@ module Test.TerrainRuntime.Store.Regions (spec) where
 
 import Control.Monad (forM_)
 import qualified Data.Map.Strict as Map
-import Hetoimasia.Terrain.Cell (mkColumn, zRangeHi, zRangeLo)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..))
-import Hetoimasia.Terrain.Source (LayerSpec (..), PatchSpec (..), CellSpec (..), SourceSpec (..))
-import Hetoimasia.Terrain.Discovery (Node (..), Record (..), RecordKey (..), RunBody (..), RunValue (..), observedValue, queryNodeClass, retainedProvider, retainedRecords, retainedRemovals)
+import Hetoimasia.Terrain.Discovery (Node (..), Record (..), RecordKey (..), RunBody (..), RunValue (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Model
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan
 import Hetoimasia.Terrain.Shape (mkCornerMask)
 import Test.Hspec
-import Test.TerrainRuntime.Store.Building (tile)
 import Test.TerrainRuntime.Store.Harness
-import qualified Test.TerrainRuntime.Store.Scenes as Sc
 
 must ∷ Either String a → IO a
 must = either (\e → expectationFailure e >> fail e) pure
@@ -71,27 +67,21 @@ history ∷ [Step]
 history =
   [ Put (Run 3 (-4) 5 9 True)
   , Put (Run 3 (-4) 41 51 True)
-  -- two columns of one region, and a run that ends where the region does
-  , Put (Run 20 20 30 32 True)
-  , Put (Run 21 20 0 32 True)
+  , Put (Run 20 20 30 70 True)
   , Put (Run 3 (-4) 5 12 True)
-  , Put (Run 20 20 30 31 True)
+  , Put (Run 20 20 30 40 True)
   , Put (Run 3 (-4) 41 51 False)
   , Put (Run 15 0 0 1 True)
   , Put (Run 16 0 0 1 True)
   , Put (Run 15 0 0 1 True)
-  -- runs that touch where a region starts are two runs, one for each region
-  , Put (Run 4 4 31 32 True)
-  , Put (Run 4 4 32 33 True)
-  , Put (Run 4 4 31 32 False)
-  , Put (Run 4 4 31 32 True)
+  , Put (Run 4 4 31 33 True)
+  , Put (Run 4 4 31 33 False)
+  , Put (Run 4 4 31 33 True)
   , Drop (3, -4, 5)
   , Drop (20, 20, 30)
-  , Drop (21, 20, 0)
   , Drop (16, 0, 0)
   , Drop (15, 0, 0)
   , Drop (4, 4, 31)
-  , Drop (4, 4, 32)
   , Drop (3, -4, 41)
   ]
 
@@ -120,61 +110,56 @@ spec = describe "the count of the cells of a region under a retained terrain run
     -- a reader pinned at an earlier version still answers as that version did, after every later commit
     stale ← must (mapM (\(tok, expected) → mapM (\r → (,,) r (Map.lookup r expected) <$> countAt h tok r) probes) pinned)
     [(r, want, got) | seen ← stale, (r, want, got) ← seen, want /= got] `shouldBe` []
-  it "keeps the count of each region of a run that was cut at the levels that start one, and moves it by the cells a change makes" $ do
-    let regionsOf = [(0, 0, z) | z ← [0 .. 4]]
+  it "nets a split or a join of the longest run to the cells that change, never refusing the levels it moves" $ do
+    let mask3 = either (error . show) id (mkCornerMask 3)
+        regionsOf = [(0, 0, z) | z ← [0, 1, 95, 96, 191]]
         counts h = do
           (tok, s1) ← either (Left . show) Right (acquireReader (hStore h))
           mapM (countAt h {hStore = s1} tok) regionsOf
-        cut = [(runKey 3 3 (32 * z), Just (runRec (32 * z + 32))) | z ← [0 .. 4]]
-    h0 ← must (commitWrites (newH smallSpec ident0) cut)
-    must (checkH h0)
-    must (counts h0) `shouldReturn` replicate 5 (Just 32)
-    -- a removal at level 31 beside the run that starts at 32 leaves a run in each region, and only the first region's count moves
-    h1 ← must (commitWrites h0 [(runKey 3 3 0, Just (runRec 31))])
+    h0 ← must (commitWrites (newH smallSpec ident0) [(runKey 3 3 0, Just (runRec 3072))])
+    -- the run grows to the most regions a run may span: 192 in one run
+    h1 ← must (commitWrites h0 [(runKey 3 3 0, Just (runRec 6144))])
     must (checkH h1)
-    must (counts h1) `shouldReturn` (Just 31 : replicate 4 (Just 32))
-    -- a cell put at 31 again, and the run that starts at 64 limited at its lower end: one count moves by one each time
-    h2 ← must (commitWrites h1 [(runKey 3 3 0, Just (runRec 32))])
+    must (counts h1) `shouldReturn` replicate 5 (Just 32)
+    -- one cell at its lower end is limited to a mask: the run's long tail moves to a new key and every cell is still covered
+    h2 ← must (commitWrites h1 [(runKey 3 3 0, Just (RecMaskRun 1 mask3)), (runKey 3 3 1, Just (runRec 6144))])
+    must (checkH h2)
     must (counts h2) `shouldReturn` replicate 5 (Just 32)
-    h3 ← must (commitWrites h2 [(runKey 3 3 64, Nothing), (runKey 3 3 65, Just (runRec 96))])
+    -- the join back, and then a removal of the lowest cell: one count changes by one
+    h3 ← must (commitWrites h2 [(runKey 3 3 1, Nothing), (runKey 3 3 0, Just (runRec 6144))])
     must (checkH h3)
-    must (counts h3) `shouldReturn` [Just 32, Just 32, Just 31, Just 32, Just 32]
-  it "sums the cells of every column of a region that one transaction changes, in one count" $ do
-    let h0 = newH smallSpec ident0
-    h1 ← must (commitWrites h0 [(runKey x 3 0, Just (runRec 8)) | x ← [0 .. 15]])
-    must (checkH h1)
-    (tok, s1) ← either (fail . show) pure (acquireReader (hStore h1))
-    countAt h1 {hStore = s1} tok (0, 0, 0) `shouldBe` Right (Just 128)
-  it "cuts the run a removal would join at the level that starts a region: one run for each region, both counted, every cell as it was" $ do
-    let scene =
-          Sc.Scene "two regions" . SourceSpec ["stone", "slab"] [CornerLayerSpec Nothing Nothing "stone" 15] $
-            [PatchSpec 8 8 0 64 SpecAir]
-        column = either (error . show) id (mkColumn 9 8)
-        runsOf run = [(lo, hi) | (KeyRun col lo, RecRun hi) ← retainedRecords (Sc.runRef run), col == column]
-    below ← must (Sc.removeCell (Sc.newRun smallSpec scene 64) (tile 9 8 32))
-    run ← must (Sc.removeCell below (tile 9 8 31))
-    -- the cell at 31 is a run of its own beside the run that starts at 32, and not one run of two levels
-    runsOf run `shouldBe` [(31, 32), (32, 33)]
-    -- the consumers of the runs still read the one interval they read before
-    [(lo, hi) | (col, range) ← retainedRemovals (Sc.runRef run), col == column, let lo = zRangeLo range, let hi = zRangeHi range] `shouldBe` [(31, 33)]
-    -- the two runs are one connected void for discovery, in the store and in the reference that replays the retained records, before any
-    -- replacement: both nodes name one class, and the cells around the cut answer as the reference says
-    let classOf node = (,) (observedValue (queryNodeClass (Sc.runEnv run) (retainedProvider (Sc.runRef run)) node)) <$> Sc.knowledgeThrough (Sc.runH run) (\p → queryNodeClass (Sc.runEnv run) p node)
-    (refLow, storeLow) ← must (classOf (RunNode column 31))
-    (refHigh, storeHigh) ← must (classOf (RunNode column 32))
-    (refLow, refHigh) `shouldBe` (Right (RunNode column 31), Right (RunNode column 31))
-    (storeLow, storeHigh) `shouldBe` (RunNode column 31, RunNode column 31)
-    must (Sc.compareKnowledge run [tile 9 8 z | z ← [30 .. 34]])
-    (tok, s1) ← either (fail . show) pure (acquireReader (hStore (Sc.runH run)))
-    mapM (countAt (Sc.runH run) {hStore = s1} tok) [(0, 0, 0), (0, 0, 1)] `shouldBe` Right [Just 1, Just 1]
-    must (checkH (Sc.runH run))
-  it "refuses a run that crosses the level that starts a region, and leaves the store as it was" $ do
+    h4 ← must (commitWrites h3 [(runKey 3 3 0, Nothing), (runKey 3 3 1, Just (runRec 6144))])
+    must (checkH h4)
+    must (counts h4) `shouldReturn` (Just 31 : replicate 4 (Just 32))
+  it "refuses a run that spans more regions than a run may, whatever the levels it starts at, and leaves the store as it was" $ do
     let h0 = newH smallSpec ident0
     h1 ← must (commitWrites h0 [(runKey 1 1 0, Just (runRec 8))])
-    forM_ [(0, 33), (31, 33), (-1, 1), (100, 2 ^ (40 ∷ Int))] $ \(lo, hi) → case commitWrites h1 [(runKey 1 1 lo, Just (runRec hi))] of
+    -- 192 regions from a region's start, and 192 from a level inside one (which reach into a 193rd) are the two sides of the rule
+    h2 ← must (commitWrites h1 [(runKey 1 1 32, Just (runRec (32 + 6144)))])
+    forM_ [(runKey 1 1 100, runRec (100 + 6144)), (runKey 1 1 0, runRec 6177), (runKey 1 1 100, runRec (2 ^ (40 ∷ Int)))] $ \write → case commitWrites h2 [second Just write] of
       Left why → why `shouldContain` "MalformedWrite"
-      Right _ → expectationFailure ("a run from " <> show lo <> " to " <> show hi <> " was committed")
+      Right _ → expectationFailure ("a run of more than 192 regions was committed: " <> show write)
+    must (checkH h2)
+    -- two that touch where they would together span more are two runs, and one run is refused for it
+    h3 ← must (commitWrites h2 [(runKey 5 5 0, Just (runRec 6144)), (runKey 5 5 6144, Just (runRec 6176))])
+    must (checkH h3)
+  it "moves the counts of more than 192 regions in one transaction, one column at a time, and a reader pinned before it still answers as it did" $ do
+    -- two columns of two regions of x, each as long as a run may be: 384 regions change in one commit
+    let columns = [(3, 3), (19, 3)]
+        regionsOf = [(rx, 0, z) | rx ← [0, 1], z ← [0, 100, 191]]
+    h0 ← must (commitWrites (newH smallSpec ident0) [(runKey x y 0, Just (runRec 8)) | (x, y) ← columns])
+    (tok, s1) ← either (fail . show) pure (acquireReader (hStore h0))
+    h1 ← must (commitWrites h0 [(runKey x y 0, Just (runRec 6144)) | (x, y) ← columns])
     must (checkH h1)
+    -- the version before the commit answers as it did, and the one after counts every level
+    mapM (countAt h0 {hStore = s1} tok) regionsOf `shouldBe` Right ([Just 8, Nothing, Nothing] <> [Just 8, Nothing, Nothing])
+    (tok1, s2) ← either (fail . show) pure (acquireReader (hStore h1))
+    mapM (countAt h1 {hStore = s2} tok1) regionsOf `shouldBe` Right (replicate 6 (Just 32))
+    -- and cleared again, the same 384 counts are gone with their runs
+    h2 ← must (commitWrites h1 [(runKey x y 0, Nothing) | (x, y) ← columns])
+    must (checkH h2)
+    (tok2, s3) ← either (fail . show) pure (acquireReader (hStore h2))
+    mapM (countAt h2 {hStore = s3} tok2) regionsOf `shouldBe` Right (replicate 6 Nothing)
   where
     second f (a, b) = (a, f b)
     foldlM' f z xs = go z xs

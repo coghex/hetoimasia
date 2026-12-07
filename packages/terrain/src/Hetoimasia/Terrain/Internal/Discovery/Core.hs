@@ -60,10 +60,10 @@ module Hetoimasia.Terrain.Internal.Discovery.Core
   , stageReplacementTraced
   , replacementSeals
   , validRun
+  , maxRunRegions
+  , runTooLong
+  , runSpanLimit
   , touchingRunsJoin
-  , startsRegion
-  , regionCeiling
-  , runCrossesRegion
   , NarrowOutcome (..)
   , stageNarrowing
   , stageNarrowingTraced
@@ -174,7 +174,7 @@ import Hetoimasia.Terrain.Internal.Changes (Rewrite (..), retainFinal)
 import Hetoimasia.Terrain.Internal.Cell (bottomLevel, topExclusive)
 import Hetoimasia.Terrain.Changes (emptyChanges)
 import Hetoimasia.Terrain.Internal.Shape (CornerMask, ShapeKey, allShapeKeys, cornerMaskValue, resolveCorner)
-import Hetoimasia.Terrain.Coordinate (TileCoord (..), axisValue, translateTile)
+import Hetoimasia.Terrain.Coordinate (TileCoord (..), axisValue, regionLevels, translateTile)
 import Hetoimasia.Terrain.Internal.Connectivity.Index
   ( Across (..)
   , AcrossKind (..)
@@ -191,7 +191,7 @@ import Hetoimasia.Terrain.Internal.Connectivity.Index
   , isExterior
   , lookupVoid
   )
-import Hetoimasia.Terrain.Internal.Coordinate (AxisCoord (..), regionLevels)
+import Hetoimasia.Terrain.Internal.Coordinate (AxisCoord (..))
 import Hetoimasia.Terrain.Internal.Discovery.Areas
 import Hetoimasia.Terrain.Internal.Discovery.Grid
 import Hetoimasia.Terrain.Internal.Discovery.Limits
@@ -302,6 +302,8 @@ data Capacity
   | CapacityScratchBytes
   | CapacityRetainedBytes
   | CapacityObligations
+  | -- | An edit would join runs into one that spans more regions than a run may ('maxRunRegions').
+    CapacityRunSpan
   deriving stock (Eq, Ord, Show)
 
 -- | Why an operation produced nothing. The previous value is unchanged and any
@@ -634,28 +636,11 @@ privatePut key value = spend (ChargePrivate key value)
 askRebuilt ∷ M Bool
 askRebuilt = M (\_ p s → Right (providerRebuilt p, s))
 
--- | The levels of a region, as a level count.
-regionSpan ∷ Int64
-regionSpan = fromIntegral regionLevels
-
--- | Whether a level starts a region: the levels below it and the levels from it are in different regions.
-startsRegion ∷ Int64 → Bool
-startsRegion z = z `mod` regionSpan == 0
-
--- | The first level above a level that starts a region: where a run that holds the level ends at the latest.
-regionCeiling ∷ Int64 → Int64
-regionCeiling z = (z `div` regionSpan + 1) * regionSpan
-
--- | Whether the levels @[lo, hi)@ are in more than one region. No retained run is: a run is cut at the levels that start a region, so each
--- run belongs to one region and the count of a region's retained cells moves by the runs that key it.
-runCrossesRegion ∷ Int64 → Int64 → Bool
-runCrossesRegion lo hi = lo < hi && lo `div` regionSpan /= (hi - 1) `div` regionSpan
-
 -- | Whether a run can be one over the levels @[lo, hi)@: a mask is never zero, since zero is air; an
 -- exact cell is a solid; a run that names its node covers one level unless it is air; a run that
 -- exists only to name its node does name one. A name a closure gave may cover any number of levels.
 validRun ∷ Int64 → Int64 → RunValue → Bool
-validRun lo hi (RunValue body origin) = not (runCrossesRegion lo hi) && case body of
+validRun lo hi (RunValue body origin) = not (runTooLong lo hi) && case body of
   BodyAir → True
   BodyMask mask → cornerMaskValue mask /= 0 && single
   BodyExact cell → isJust (cellShapeKey cell) && single
@@ -663,12 +648,25 @@ validRun lo hi (RunValue body origin) = not (runCrossesRegion lo hi) && case bod
   where
     single = maybe True rebuiltName origin || hi == lo + 1
 
+-- | The most regions a retained run spans: a region's count is moved by the levels of the runs that change, a region at a time, so a write of one
+-- run moves this many counts at the most, and an edit that would join runs past it is refused ('CapacityRunSpan').
+maxRunRegions ∷ Int
+maxRunRegions = 192
+
+-- | The first level past the most regions a run from @lo@ may span, by floor division of levels into regions.
+runSpanLimit ∷ Int64 → Int64
+runSpanLimit lo = (lo `div` fromIntegral regionLevels + fromIntegral maxRunRegions) * fromIntegral regionLevels
+
+-- | Whether a run over @[lo, hi)@ spans more regions than a run may.
+runTooLong ∷ Int64 → Int64 → Bool
+runTooLong lo hi = hi > runSpanLimit lo
+
 -- | Whether two runs of one column that touch (the first from @l1@, the second from @l2@) are one run that was never joined: two air runs that
 -- name one void (or, before any replacement, any two air runs, which every ordinary edit joins), or two runs of one value that name none. A run
--- that names a node covers one level unless it is air, so two such runs are never joined, and no two runs are joined across the level that starts a
--- region, where a run is cut. The flag is whether the header records a replacement.
-touchingRunsJoin ∷ Bool → Column → Int64 → RunValue → Int64 → RunValue → Bool
-touchingRunsJoin replaced col l1 r1 l2 r2 = not (startsRegion l2) && case (runPiece col l1 r1, runPiece col l2 r2) of
+-- that names a node covers one level unless it is air, so two such runs are never joined. Two runs whose union would span more regions than a run may
+-- stay two, as a closure lays them. The flag is whether the header records a replacement.
+touchingRunsJoin ∷ Bool → Column → Int64 → RunValue → Int64 → Int64 → RunValue → Bool
+touchingRunsJoin replaced col l1 r1 l2 h2 r2 = not (runTooLong l1 h2) && case (runPiece col l1 r1, runPiece col l2 r2) of
   (PieceAir a, PieceAir b) → not replaced || a == b
   (PieceRun a, PieceRun b) → a == b && isNothing (rvOrigin a)
   _ → False
@@ -1083,6 +1081,7 @@ capacityFigures work limits caps cap = case cap of
   CapacityScratchBytes → (figure worstEditScratch worstNarrowScratch worstEdgeScratch worstPlaceScratch, capScratch caps)
   CapacityRetainedBytes → (minimumRetainedBytes, capRetained caps)
   CapacityObligations → (1, limitPendingObligations limits)
+  CapacityRunSpan → (maxRunRegions + 1, maxRunRegions)
   where
     figure removal narrowing edge place = case work of
       WorkRemoval → removal
@@ -1190,7 +1189,7 @@ airNode col lo run = case runPiece col lo run of
   PieceAir node → node
   PieceRun _ → RunNode col lo
 
--- | Merge neighbouring pieces that touch and lie in one region, in ascending order. Air merges with air, whatever node each
+-- | Merge neighbouring pieces that touch, in ascending order. Air merges with air, whatever node each
 -- names: the caller joins their classes. Any other run merges with an equal one that names no node,
 -- since each of its levels has its own void. With an anchor, the level an ordinary edit made, air merges only across it;
 -- with @sameNode@ it merges only with air of the same node.
@@ -1198,7 +1197,7 @@ coalescePieces ∷ Maybe (Int64, Int64) → Bool → [(Int64, Int64, Piece)] →
 coalescePieces anchor sameNode = go
   where
     go ((a, b, p) : (c, d, q) : rest)
-      | b == c && not (startsRegion c) && mergeable (a, b) p (c, d) q = go ((a, d, p) : rest)
+      | b == c && mergeable (a, b) p (c, d) q = go ((a, d, p) : rest)
     go (piece : rest) = piece : go rest
     go [] = []
     -- an ordinary edit joins the air it touches and nothing else, so air merges with air only across the level the
@@ -1284,19 +1283,14 @@ stageEdit work decide env hdr prov0 allow tile@(TileCoord ax ay az) =
           let belowRun = [run | Just run@(_, hi, _) ← [below], hi == z]
               aboveRun = [run | Just run@(lo, _, _) ← [above], lo == z + 1]
               airBelow = [airNode col lo run | (lo, _, run@(RunValue BodyAir _)) ← belowRun]
-              -- a run is cut where a region starts: the level joins the run that ends at it and the run that starts above it only inside its
-              -- region, and the voids of the runs it does not join are still joined to its void below
-              ownBelow = [r | not (startsRegion z), r ← belowRun]
-              ownAbove = [r | not (startsRegion (z + 1)), r ← aboveRun]
-              ownAirBelow = [airNode col lo run | (lo, _, run@(RunValue BodyAir _)) ← ownBelow]
               -- once a replacement has been made a surviving void keeps its node and a void with none to keep is born now,
               -- whatever air lies beside it; before, the run takes the name its key implies and joins the void the cell held
               airTarget
                 | hReplaced hdr = fromMaybe (fromMaybe (RunNode col z) born) oldNode
-                | otherwise = case ownAirBelow of
+                | otherwise = case airBelow of
                     n : _ → n
                     [] → RunNode col z
-              olds = ownBelow <> maybe [] pure cover <> ownAbove
+              olds = belowRun <> maybe [] pure cover <> aboveRun
               final = case payload of
                 ReplaceAir → Air
                 ReplaceMask mask → maybe Air (\(material, _) → cornerCell material mask) (cellOccupant effective)
@@ -1349,6 +1343,8 @@ stageEdit work decide env hdr prov0 allow tile@(TileCoord ax ay az) =
                   )
               news = [(lo, hi, pieceRun col lo piece) | (lo, hi, piece) ← coalescePieces (Just (z, z + 1)) (hReplaced hdr) pieces]
               newLos = [lo | (lo, _, _) ← news]
+          -- a run this long is not one a region's count can follow: the join is refused, before anything is staged
+          when (any (\(lo, hi, _) → runTooLong lo hi) news) (stopWith (StopCapacity CapacityRunSpan 0))
           forM_ olds $ \(lo, _, _) → unless (lo `elem` newLos) (delRec (KeyRun col lo))
           forM_ news $ \run@(lo, hi, q) → unless (run `elem` olds) (putRec (KeyRun col lo) (runRecord hi q))
           putRec (KeyTodo tailSeq) (RecTodo (Todo tile 1))
@@ -1849,6 +1845,7 @@ editColumn col levels = do
       pieces = sortOn (\(lo, _, _) → lo) (concatMap cut olds <> fresh)
       news = [(lo, hi, pieceRun col lo piece) | (lo, hi, piece) ← coalescePieces Nothing True pieces]
       newLos = [lo | (lo, _, _) ← news]
+  when (any (\(lo, hi, _) → runTooLong lo hi) news) (stopWith (StopCapacity CapacityRunSpan 0))
   forM_ olds $ \(lo, _, _) → unless (lo `elem` newLos) (delRec (KeyRun col lo))
   forM_ news $ \run@(lo, hi, q) → unless (run `elem` olds) (putRec (KeyRun col lo) (runRecord hi q))
 
@@ -2161,7 +2158,7 @@ retainedFromRecords h entries = do
       Nothing → False
     runsOk m =
       let runs = [(col, lo, hi, run) | (KeyRun col lo, record) ← Map.toAscList m, Just (hi, run) ← [recordRun record]]
-          bad = [KeyRun c2 l2 | ((c1, l1, h1, r1), (c2, l2, _, r2)) ← zip runs (drop 1 runs), c1 == c2, l2 < h1 || (l2 == h1 && coalescible c1 l1 r1 l2 r2)]
+          bad = [KeyRun c2 l2 | ((c1, l1, h1, r1), (c2, l2, h2, r2)) ← zip runs (drop 1 runs), c1 == c2, l2 < h1 || (l2 == h1 && coalescible c1 l1 r1 l2 h2 r2)]
        in case bad of
             (k : _) → Left (MalformedRecord k)
             [] → Right ()

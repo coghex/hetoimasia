@@ -309,8 +309,8 @@ coherence =
 retainedBank ∷ Spec
 retainedBank =
   it "succeeds when the retained bank cannot hold a regional copy of the same request, and holds no copy or reservation" $ do
-    -- the request's record: the command's and, for each region it names, 128 bytes ('commandRecordBytes')
-    let record = 128 + 32 * 4
+    -- the request's record: the command's, 128 bytes for each region it names ('commandRecordBytes') and the fixed overhead of its staged answer ('editedRecordBytes')
+    let record = 128 + 32 * 4 + 192
         setup svc = do
           (_, lease) ← openMain svc "main"
           removed svc lease inside
@@ -332,48 +332,50 @@ retainedBank =
 skipped ∷ [String]
 skipped = ["Endpoint", "Done", "False", "True", "[]", "Nothing"]
 
--- | A request that names as many regions as one may is charged for them from its admission, whatever its host does.
+-- | A request is charged for the regions it names from its admission, whatever its host does: at the cap, and for a single region, whose fixed
+-- overhead has no other regions' spare bytes to hide in.
 heldAtCap ∷ Spec
-heldAtCap =
-  it "charges a request at the region cap for the regions it names and the answer it holds, until its answer is taken" $
-    withService defaultConfig $ \svc → do
-      (_, lease) ← openMain svc "main"
-      base ← sum . map snd <$> bankHeld svc
-      let regions = [region x y 0 | x ← [0 .. 15], y ← [0 .. 15]]
-      length regions `shouldBe` 256
-      host ← newHost False
-      request ← okOf (editedWith svc (hostEndpoint svc Nothing host) lease regions)
-      -- its answer is built and staged, and its settlement is withheld
-      waitFor (readTVar (hostReady host) >>= check . (>= 1))
-      settledOf host >>= (`shouldBe` [])
-      held ← sum . map snd <$> bankHeld svc
-      held - base `shouldBe` 128 + 32 * 4 * 256
-      -- while its delivery is staged, the request's record holds what it keeps of the regions and the answer, within what it is charged: the
-      -- flags are not kept beside it (the walk counts a coordinate the request and the answer share once)
-      staged ← atomically (inspectRequestSTM svc request) >>= maybe (fail "no record while delivering") (evaluate . snd)
-      stagedWalk ← retainedBy skipped [] staged
-      retThunks stagedWalk `shouldBe` 0
-      retBytes stagedWalk `shouldSatisfy` (<= 128 + 32 * 4 * 256)
-      grant host
-      waitFor (readTVar (hostSettled host) >>= check . not . null)
-      settledOf host >>= \settled → case settled of
-        [Succeeded (AEdited answer)] → do
-          says answer regions `shouldBe` replicate 256 (Just False)
-          -- what the delivery retains is the 256 flags and nothing of how they were read: within the 128 bytes a region is charged
-          retained ← retainedBy [] [] answer
-          retBytes retained `shouldSatisfy` (<= 128 * 256)
-          retThunks retained `shouldBe` 0
-          -- and the request's record with the answer it holds untaken, walked together, is within the charge of both
-          settledRecord ← atomically (inspectRequestSTM svc request) >>= maybe (fail "no untaken record") (evaluate . snd)
-          together ← retainedBy skipped [] (settledRecord, answer)
-          retThunks together `shouldBe` 0
-          retBytes together `shouldSatisfy` (<= 128 + 32 * 4 * 256)
-        other → expectationFailure ("a settlement of the request: " <> show (length other))
-      -- settled and untaken, it still holds the regions and the answer it names
-      sum . map snd <$> bankHeld svc >>= (`shouldBe` held)
-      atomically (takeSTM svc request) >>= (`shouldBe` Taken)
-      sum . map snd <$> bankHeld svc >>= (`shouldBe` base)
-      settleChecks svc
+heldAtCap = describe "charges a request for the regions it names and the answer it holds, until its answer is taken" $ do
+  it "at the region cap" $ heldWhileDelivering [region x y 0 | x ← [0 .. 15], y ← [0 .. 15]]
+  it "for one region, with its settlement withheld" $ heldWhileDelivering [edited']
+
+heldWhileDelivering ∷ [RegionCoord] → IO ()
+heldWhileDelivering regions = withService defaultConfig $ \svc → do
+  (_, lease) ← openMain svc "main"
+  base ← sum . map snd <$> bankHeld svc
+  let charged = fromIntegral (128 + 32 * 4 * length regions + 192)
+  host ← newHost False
+  request ← okOf (editedWith svc (hostEndpoint svc Nothing host) lease regions)
+  -- its answer is built and staged in its record, and its settlement is withheld
+  waitFor (readTVar (hostReady host) >>= check . (>= 1))
+  settledOf host >>= (`shouldBe` [])
+  held ← sum . map snd <$> bankHeld svc
+  held - base `shouldBe` toInteger charged
+  -- while its answer is staged, the request's record keeps what it is charged for and nothing of how the answer was read
+  staged ← atomically (inspectRequestSTM svc request) >>= maybe (fail "no record while staged") (evaluate . snd)
+  stagedWalk ← retainedBy skipped [] staged
+  retThunks stagedWalk `shouldBe` 0
+  retBytes stagedWalk `shouldSatisfy` (<= charged)
+  grant host
+  waitFor (readTVar (hostSettled host) >>= check . not . null)
+  settledOf host >>= \settled → case settled of
+    [Succeeded (AEdited answer)] → do
+      says answer regions `shouldBe` replicate (length regions) (Just False)
+      -- what the delivery retains is the flags and nothing of how they were read: within the 128 bytes a region is charged and the fixed overhead
+      retained ← retainedBy [] [] answer
+      retBytes retained `shouldSatisfy` (<= 128 * length regions + 192)
+      retThunks retained `shouldBe` 0
+      -- and the request's record with the answer it holds untaken, walked together, is within the charge of both
+      settledRecord ← atomically (inspectRequestSTM svc request) >>= maybe (fail "no untaken record") (evaluate . snd)
+      together ← retainedBy skipped [] (settledRecord, answer)
+      retThunks together `shouldBe` 0
+      retBytes together `shouldSatisfy` (<= charged)
+    other → expectationFailure ("a settlement of the request: " <> show (length other))
+  -- settled and untaken, it still holds the regions and the answer it names
+  sum . map snd <$> bankHeld svc >>= (`shouldBe` held)
+  atomically (takeSTM svc request) >>= (`shouldBe` Taken)
+  sum . map snd <$> bankHeld svc >>= (`shouldBe` base)
+  settleChecks svc
 
 -- | What a cancelled read's build still holds stays charged until the build has drained.
 cancelled ∷ Spec
@@ -393,7 +395,7 @@ cancelled = describe "a cancelled read" $ do
         cancel svc request >>= (`shouldBe` CancelWon)
         settledOf host >>= (`shouldBe` [Cancelled])
         -- decided; the read still holds the regions it names and what it has found, so its record stays charged
-        sum . map snd <$> bankHeld svc >>= (`shouldBe` base + 128 + 32 * 4 * 2)
+        sum . map snd <$> bankHeld svc >>= (`shouldBe` base + 128 + 32 * 4 * 2 + 192)
         inspectInvariants svc >>= (`shouldBe` [])
         H.openGate firstRead
         waitDrain (backedAtRestSTM svc >>= check)
@@ -415,7 +417,7 @@ cancelled = describe "a cancelled read" $ do
       awaitReached gate
       cancel svc request >>= (`shouldBe` CancelWon)
       settledOf host >>= (`shouldBe` [Cancelled])
-      sum . map snd <$> bankHeld svc >>= (`shouldBe` base + 128 + 32 * 4 * 2)
+      sum . map snd <$> bankHeld svc >>= (`shouldBe` base + 128 + 32 * 4 * 2 + 192)
       inspectInvariants svc >>= (`shouldBe` [])
       disarmGate gate
       openGate gate

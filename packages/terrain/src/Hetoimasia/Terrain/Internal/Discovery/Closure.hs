@@ -333,6 +333,7 @@ stepClosureWithin most env hdr prov0 work allow = loop 0 (emptyS caps) {sBacking
       CapacityScratchBytes → capScratch caps
       CapacityRetainedBytes → limitRetainedBytes limits
       CapacityObligations → limitPendingObligations limits
+      CapacityRunSpan → maxRunRegions
 
 -- | The whole preparation in one call, over records held in memory and one allowance for each step.
 -- The outcome is 'stageReplacement''s for every request it does not answer 'MaySeal', and never
@@ -931,14 +932,14 @@ runs env hdr position open = stretchFrom position >>= \case
     next (Todos (hHead hdr))
   Just (Stretch column@(Column x y) low held) → do
     let tile = TileCoord x y (AxisCoord low)
-    -- a run is cut where a region starts, so a stretch ends no later than the region it starts in does
-    high ← min (regionCeiling low) <$> case held of
+    -- a run spans at most 'maxRunRegions' regions: a longer stretch is laid as runs that touch where one ends
+    high ← min (runSpanLimit low) <$> case held of
       Just (_, hi, run) → stretchEnd env column low hi run
       Nothing → pure (low + 1)
     value ← stretchValue env hdr tile held
     open' ← case (open, value) of
       (Just (Open c lo hi piece), Just new)
-        | c == column && hi == low && not (startsRegion low) && mergeable piece new → pure (Just (Open c lo high piece))
+        | c == column && hi == low && high <= runSpanLimit lo && mergeable piece new → pure (Just (Open c lo high piece))
       _ → do
         mapM_ close open
         pure (Open column low high <$> value)

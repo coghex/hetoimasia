@@ -210,6 +210,8 @@ classifyPlanRefusal = \case
     -- the two limits on what the arena already holds; the others bound one operation, whose valid candidate always fits
     Plan.DiscoveryRefusal (D.CapacityBlocked capacity@D.CapacityObligations _ _) → HandleCapacity capacity
     Plan.DiscoveryRefusal (D.CapacityBlocked capacity@D.CapacityRetainedBytes _ _) → HandleCapacity capacity
+    -- an edit that would join runs past what a run may span is refused to its caller, whatever else the arena holds
+    Plan.DiscoveryRefusal (D.CapacityBlocked capacity@D.CapacityRunSpan _ _) → HandleCapacity capacity
     Plan.DiscoveryRefusal other → defect ("the planner refused a valid candidate: " <> show other)
     Plan.ForeignArena → defect "the planner refused a valid candidate: ForeignArena"
     Plan.InconsistentRevisions → defect "the planner refused a valid candidate: InconsistentRevisions"

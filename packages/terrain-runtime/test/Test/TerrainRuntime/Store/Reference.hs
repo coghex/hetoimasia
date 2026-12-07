@@ -324,18 +324,8 @@ regionViolations runs links = case heldCounts links of
       ++ ["region " <> show r <> " holds a count of " <> show n <> ", its runs change none" | (r, n) ← Map.toList held, not (Map.member r expected)]
       ++ ["a region's count of " <> show n | n ← Map.elems held, n < 1 || n > 8192]
       ++ ["a region key that does not end in zeros" | (k, _) ← links, BS.length k == 52, BS.index k 0 == 5, BS.any (/= 0) (BS.drop 25 k)]
-      -- a run is cut at the levels that start a region: none crosses one, whatever it holds
-      ++ [ "a run from level " <> show lo <> " to " <> show hi <> " crosses the level that starts a region"
-         | (k, v) ← runs
-         , BS.length k == 24
-         , BS.length v >= 9
-         , let lo = biasedAt k 16
-               hi = biasedAt v 0
-         , lo `div` 32 /= (hi - 1) `div` 32
-         ]
   where
     expected = regionCounts runs
-    biasedAt b o = toInteger (getBe64' b o) - 2 ^ (63 ∷ Int)
 
 -- | 'regionViolations' of the version whose record trees these roots name, walked over the pages the disk holds.
 regionViolationsAt ∷ Word64 → Word64 → (PageNo → Maybe ByteString) → (TreeId → Maybe PageNo) → [String]

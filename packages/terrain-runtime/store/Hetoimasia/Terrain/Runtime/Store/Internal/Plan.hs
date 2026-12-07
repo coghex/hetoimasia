@@ -882,23 +882,16 @@ planRecords bounds cfg ident roots pins staging win0 cls cand = settleAt bounds 
   -- The record trees.
   let edit0 = planEdit bounds overlayBudgetRecord win
       roots0 = Map.fromList [(t, Disk <$> maybe (rootOf roots t) (pinRootOf t) candidate) | t ← recordTrees]
-  -- the run writes a plan applies are record writes of the one limit the worst charge is sized for, and the count records they put are the
-  -- limit's too (charged below, once they are known): the writes are checked before the first is applied, so that what the sums hold is bounded
-  applying ← case staging of
-    Prepare p | CandidateTakes ws ← prepCandidate p → canonicalWrites palette ws
-    ApplyWrites → Right writes
-    _ → Right []
-  if length applying * writeRetainedBytes > ramKeys (bdWorst bounds) then refuse (Capacity (TxnRamExceeded (length applying * writeRetainedBytes) (ramKeys (bdWorst bounds)))) else pure ()
-  (rootsRec, editR, (finished, grown, countWrites)) ← case staging of
+  (rootsRec, editR, (finished, grown)) ← case staging of
     ApplyWrites → case applyWrites palette (hRebuilt hdr) edit0 roots0 writes of
       -- an admitted edit has room, unless the leaf holds what no edit left there
       Left (OutRefuse (Capacity (UpkeepExceeded _ _))) | rHeld roots <= pendingSoftCap → refuse (Integrity (RecordsContradict TreePending))
       applied → applied
     FoldPending n → unfinished <$> foldPending n edit0 roots0
     Prepare p → case prepCandidate p of
-      CandidateBegins _ → Right (roots0, edit0, (0, 0, 0))
-      CandidateKept → Right (roots0, edit0, (0, 0, 0))
-      CandidateTakes _ → applyWrites palette True edit0 roots0 applying
+      CandidateBegins _ → Right (roots0, edit0, (0, 0))
+      CandidateKept → Right (roots0, edit0, (0, 0))
+      CandidateTakes ws → canonicalWrites palette ws >>= applyWrites palette True edit0 roots0
       CandidateFolds n → unfinished <$> foldPending n edit0 roots0
   finished' ← counted (maybe (rFinished roots) pinFinished candidate) finished
   -- an edit's header counts the finished obligations its writes leave
@@ -1029,7 +1022,7 @@ planRecords bounds cfg ident roots pins staging win0 cls cand = settleAt bounds 
                 taken = case prepCandidate <$> preparation of
                   Just (CandidateTakes ws) → length ws
                   _ → 0
-            ram ← chargeFor bounds windowN (windowBytes win + windowProbesBytes win + editHeldFactBytes releasedEdit) (editFreshBytes edit1 + editFreshBytes releasedEdit) written (length writes + countWrites + taken + length entries) (length replacedAll + length replBk) m (windowReadFactBytes win)
+            ram ← chargeFor bounds windowN (windowBytes win + windowProbesBytes win + editHeldFactBytes releasedEdit) (editFreshBytes edit1 + editFreshBytes releasedEdit) written (length writes + taken + length entries) (length replacedAll + length replBk) m (windowReadFactBytes win)
             let measure =
                   Measure
                     { mPagesWritten = written
@@ -1045,7 +1038,7 @@ planRecords bounds cfg ident roots pins staging win0 cls cand = settleAt bounds 
                     , mWindowPages = windowN
                     , mRam = ram
                     , mUpdates = dlUpdates cand
-                    , mRecordWrites = length writes + countWrites
+                    , mRecordWrites = length writes + taken
                     , mFreed = length given
                     , mFactBytes = editHeldFactBytes releasedEdit
                     , mOverlayBytes = editFreshBytes edit1 + editFreshBytes releasedEdit
@@ -1081,7 +1074,7 @@ planRecords bounds cfg ident roots pins staging win0 cls cand = settleAt bounds 
         deleted = [(pg', k) | Just p ← [preparation], (key, Nothing) ← prepEntries p, Just (k, pg') ← [privatePageOf (cfgUsablePages cfg) key]]
     writeEntry (root, edit) (key, value) = phase edit (maybe (deleteKey TreeWork root key) (insertKey TreeWork root key) value)
     -- the build after a step: a first one begins it, pinned to the committed roots, and one that empties the tree ends its cleanup
-    unfinished (r, e) = (r, e, (0, 0, 0))
+    unfinished (r, e) = (r, e, (0, 0))
     counted before change = case toInteger before + toInteger (change ∷ Int) of
       n | n < 0 → refuse (Integrity (RecordsContradict TreeTodo))
         | otherwise → Right (fromInteger n ∷ Word64)
@@ -1302,26 +1295,24 @@ canonicalWrites palette ws = do
         Nothing → Right ()
 
 -- | Apply the writes of a delta in key order, and the changes they make to how many records name each boundary. The last part is the change
--- in how many finished obligations there are and, in a history with a closure, in the accounted bytes of the records, and the number of count
--- records written.
+-- in how many finished obligations there are and, in a history with a closure, in the accounted bytes of the records.
 --
--- The writes also move the count of each region's cells that are under a retained terrain run ('regionChange'). A retained run lies inside one
--- region, so every run a write puts, replaces or deletes changes the count of the one region its key names, by the levels it gains or loses; the
--- one place that applies a run is the one place that keeps the counts, for an explicit edit, a closure's candidate and a closure's re-stored runs
--- alike. The changes are summed for each region first, so a region that two columns share changes once, and only a region whose count changes is
--- read and written, in the same plan; a count is deleted at zero. The sums are one entry for each run write at most, and the run writes
--- with the count records they put (the last number returned) are one limit, the worst charge's '3 * maxBatchUpdates' write premise: the run
--- writes are checked before the first is applied, so the map is bounded by it, and the plan is charged both. The map's entries (a coordinate and a number) are far below a write's
--- 'writeRetainedBytes', which each run write is charged, so they are inside what the plan is charged.
-applyWrites ∷ Palette → Bool → Edit → RecordRoots → [(RecordKey, Maybe Record)] → P (RecordRoots, Edit, (Int, Int, Int))
+-- The writes also move the count of each region's cells that are under a retained terrain run ('runCover'): every run a write puts, replaces or
+-- deletes is read as it was and written as it becomes, so the one place that applies a run is the one place that keeps the counts, for an
+-- explicit edit, a closure's candidate and a closure's re-stored runs alike. The levels the writes of one column put under a run and take from
+-- one are summed first, so a run that is split or joined changes no count by the levels it moves, and the counts are then moved a region at a
+-- time, in the same plan, as that column's sum is swept: no map of regions is built, and what is held beside the writes is the intervals of one
+-- column (two for each run write at most, inside what the write is charged). A count is deleted at zero, and a write that changes no cell changes
+-- no count. A run spans at most 'maxRunRegions' regions, so one write moves that many counts at the most; the count records are tree edits, bounded
+-- by the plan's pages and not by its write list.
+applyWrites ∷ Palette → Bool → Edit → RecordRoots → [(RecordKey, Maybe Record)] → P (RecordRoots, Edit, (Int, Int))
 applyWrites palette rebuilt edit0 roots0 writes = do
-  (roots1, edit1, changes, finished, regions) ← foldM one (roots0, edit0, Map.empty, (0, 0), Map.empty) writes
-  let counted = Map.toAscList (Map.filter (/= 0) regions)
-  (roots2, edit2) ← countRegions counted roots1 edit1
-  (\(roots3, edit3) → (roots3, edit3, (fst finished, snd finished, length counted))) <$> holdChanges (length writes > maxEditWrites) (Map.toAscList (Map.filter (/= 0) changes)) roots2 edit2
+  (roots1, edit1, changes, finished, pending) ← foldM one (roots0, edit0, Map.empty, (0, 0), Nothing) writes
+  (roots2, edit2) ← settleCover pending roots1 edit1
+  (\(roots3, edit3) → (roots3, edit3, finished)) <$> holdChanges (length writes > maxEditWrites) (Map.toAscList (Map.filter (/= 0) changes)) roots2 edit2
   where
     isFinished = \case Just (RecTodo (Todo _ 0)) → 1; _ → 0 ∷ Int
-    one (roots, edit, changes, (finished, grown), regions) (key, mrec) = do
+    one (roots, edit, changes, (finished, grown), pending) (key, mrec) = do
       let tree = treeOfKey key
           root = join (Map.lookup tree roots)
           kb = encodeKey key
@@ -1333,46 +1324,79 @@ applyWrites palette rebuilt edit0 roots0 writes = do
       (root', edit2) ← phase edit1 (if tree == TreeTodo && not rebuilt then maybe (deleteKey tree root kb) (insertKey tree root kb . encodeValue palette) mrec else writeKnown tree root kb before (encodeValue palette <$> mrec)) >>= \(r, e) → case key of
         KeyArea lower → indexArea lower old mrec (r, e)
         _ → Right (r, e)
-      let regions' = regionChange key old mrec regions
+      (roots', edit3, pending') ← coverRun key old mrec pending (Map.insert tree root' roots) edit2
       let named = maybe [] (recordBounds key)
           count by m (kind, axis, v) = Map.insertWith (+) (encodeBound kind axis v) by m
           changes' = foldl' (count (-1)) (foldl' (count 1) changes (named mrec)) (named old)
           size = maybe 0 (Discovery.entryBytes key)
           totals@(finished', grown') = (finished + isFinished mrec - isFinished old, grown + size mrec - size old)
-      foldr seq () changes' `seq` finished' `seq` grown' `seq` Map.size regions' `seq` Right (Map.insert tree root' roots, edit2, changes', totals, regions')
+      foldr seq () changes' `seq` finished' `seq` grown' `seq` Right (roots', edit3, changes', totals, pending')
 
--- | What a write of a run does to the count of its region: the levels of the old run come out and those of the new one go in, when a regional copy
--- keeps their body ('bodyRetained': an air run, a mask run or an exact cell; a run that only names a void holds no terrain). Old and new keep one
--- key, so they are in one region.
-regionChange ∷ RecordKey → Maybe Record → Maybe Record → Map.Map RegionCoord Int → Map.Map RegionCoord Int
-regionChange (KeyRun col lo) old new regions = case levels new - levels old of
-  0 → regions
-  n → Map.insertWith (+) (regionOfColumn col lo) n regions
+-- | One column's levels that the writes put under a retained terrain run (positive) and take from one (negative), as the intervals the old and the new
+-- runs cover: a split or a join of a long run moves its levels from one key to another and nets to nothing before any region is named.
+type ColumnCover = (Column, [(Int64, Int64, Int)])
+
+-- | What a write of a run does to the cover of its column: the levels of the old run come out and those of the new one go in, when a regional copy
+-- keeps their body ('bodyRetained': an air run, a mask run or an exact cell; a run that only names a void holds no terrain).
+runCover ∷ RecordKey → Maybe Record → Maybe Record → Maybe ColumnCover
+runCover (KeyRun col lo) old new = case concat [put (-1) old, put 1 new] of
+  [] → Nothing
+  ivs → Just (col, ivs)
   where
-    levels mrec = case mrec >>= recordRun of
-      Just (hi, run) | isJust (bodyRetained (rvBody run)) → fromIntegral (hi - lo)
-      _ → 0 ∷ Int
-regionChange _ _ _ regions = regions
+    put sign mrec = case mrec >>= kept of
+      Just hi | lo < hi → [(lo, hi, sign)]
+      _ → []
+    kept r = case recordRun r of
+      Just (hi, run) | isJust (bodyRetained (rvBody run)) → Just hi
+      _ → Nothing
+runCover _ _ _ = Nothing
 
--- | Move the count of each region by what the writes net to there: read it, change it, write it, and delete it at zero. A count that would leave
+-- | Add what a write does to the cover of its column to the column being summed. The writes arrive in key order, so a column's are together; when
+-- the next is of another column, the one that was summed is settled first.
+coverRun ∷ RecordKey → Maybe Record → Maybe Record → Maybe ColumnCover → RecordRoots → Edit → P (RecordRoots, Edit, Maybe ColumnCover)
+coverRun key old new pending roots edit = case (runCover key old new, pending) of
+  (Nothing, _) → Right (roots, edit, pending)
+  (Just (col, ivs), Just (held, ivs')) | col == held → Right (roots, edit, Just (col, ivs <> ivs'))
+  (Just next, _) → (\(roots', edit') → (roots', edit', Just next)) <$> settleCover pending roots edit
+
+-- | Move the counts of the regions a column's cover changes in, a region at a time in ascending order, each net of every write of the column: only the
+-- levels that gain or lose cover are visited, and a region that two intervals share is moved once.
+settleCover ∷ Maybe ColumnCover → RecordRoots → Edit → P (RecordRoots, Edit)
+settleCover Nothing roots edit = Right (roots, edit)
+settleCover (Just (col, ivs)) roots0 edit0 = foldM move (roots0, edit0) (perRegion [(z, c * cellsIn from to z) | (from, to, c) ← sweep, z ← [firstRegion from .. lastRegion to]])
+  where
+    firstRegion from = toInteger from `div` 32
+    lastRegion to = (toInteger to - 1) `div` 32
+    cellsIn from to z = fromInteger (min (toInteger to) ((z + 1) * 32) - max (toInteger from) (z * 32))
+    -- the segments between the ends of the intervals where the sum is not zero
+    sweep =
+      let edges = Map.toAscList (Map.fromListWith (+) (concat [[(from, c), (to, negate c)] | (from, to, c) ← ivs]))
+       in [(p, q, c) | ((p, _), (q, _), c) ← zip3 edges (drop 1 edges) (drop 1 (scanl (+) 0 (map snd edges))), c /= 0]
+    -- consecutive entries of one region are one
+    perRegion ((z, a) : (z', b) : rest) | z == z' = perRegion ((z, a + b) : rest)
+    perRegion ((z, a) : rest) = (z, a) : perRegion rest
+    perRegion [] = []
+    move (roots, edit) (z, change)
+      | change == 0 = Right (roots, edit)
+      | otherwise = countRegion (regionOfColumn col (fromInteger (z * 32))) change roots edit
+
+-- | Move the count of one region by a change: read it, change it, write it, and delete it at zero. A count that would leave
 -- 1 to 8,192, or one that does not decode, contradicts the records.
-countRegions ∷ [(RegionCoord, Int)] → RecordRoots → Edit → P (RecordRoots, Edit)
-countRegions changes roots0 edit0 = foldM one (roots0, edit0) changes
-  where
-    one (roots, edit) (region, change) = do
-      let root = join (Map.lookup TreeLinks roots)
-          kb = regionKey region
-      (before, edit1) ← phase edit (lookupKeyWith True TreeLinks root kb)
-      held ← case before of
-        Nothing → Right 0
-        Just v → maybe (refuse (Integrity (RecordsContradict TreeLinks))) Right (decodeRegionCount v)
-      let now = held + change
-      after ← case now of
-        0 → Right Nothing
-        n | within RegionCells n → Right (Just (encodeRegionCount n))
-        _ → refuse (Integrity (RecordsContradict TreeLinks))
-      (root', edit2) ← phase edit1 (writeKnown TreeLinks root kb before after)
-      Right (Map.insert TreeLinks root' roots, edit2)
+countRegion ∷ RegionCoord → Int → RecordRoots → Edit → P (RecordRoots, Edit)
+countRegion region change roots edit = do
+  let root = join (Map.lookup TreeLinks roots)
+      kb = regionKey region
+  (before, edit1) ← phase edit (lookupKeyWith True TreeLinks root kb)
+  held ← case before of
+    Nothing → Right 0
+    Just v → maybe (refuse (Integrity (RecordsContradict TreeLinks))) Right (decodeRegionCount v)
+  let now = held + change
+  after ← case now of
+    0 → Right Nothing
+    n | within RegionCells n → Right (Just (encodeRegionCount n))
+    _ → refuse (Integrity (RecordsContradict TreeLinks))
+  (root', edit2) ← phase edit1 (writeKnown TreeLinks root kb before after)
+  Right (Map.insert TreeLinks root' roots, edit2)
 
 -- | Move an area's entries in the boundary order to where its new ends put them. Only a closure writes an area.
 indexArea ∷ TileCoord → Maybe Record → Maybe Record → (Maybe Ref, Edit) → P (Maybe Ref, Edit)
@@ -1955,7 +1979,7 @@ decodeRun win hdr (k, v) = case decodeKey TreeRuns k of
 runsFit ∷ Header → Column → [(Int64, Int64, RunValue)] → Bool
 runsFit hdr col runs = and (zipWith fits runs (drop 1 runs))
   where
-    fits (l1, h1, r1) (l2, _, r2) = h1 <= l2 && not (h1 == l2 && touchingRunsJoin (hReplaced hdr) col l1 r1 l2 r2)
+    fits (l1, h1, r1) (l2, h2, r2) = h1 <= l2 && not (h1 == l2 && touchingRunsJoin (hReplaced hdr) col l1 r1 l2 h2 r2)
 
 -- | Where a ranged read starts: at a key, strictly after it, or at the greatest key at or below it
 -- ('RangeFloor': at the first key above it when there is none), so that a read of a range includes the

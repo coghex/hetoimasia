@@ -431,8 +431,8 @@ checkEntry palette tree total (Seen before room fault) entry = Seen (Just entry)
         (KeyRun ca lo1, KeyRun cb lo2)
           | ca == cb
           , Just (hi, ra) ← recordRun va'
-          , Just (_, rb) ← recordRun vb' →
-              if lo2 < hi || (lo2 == hi && touchingRunsJoin True ca lo1 ra lo2 rb) then Left KeyOrder else Right ()
+          , Just (hi2, rb) ← recordRun vb' →
+              if lo2 < hi || (lo2 == hi && touchingRunsJoin True ca lo1 ra lo2 hi2 rb) then Left KeyOrder else Right ()
         _ → Right ()
     -- Free extents are disjoint and coalesced: a gap separates neighbours.
     freeOk (ka, va) kb = case (decodeFree total ka va, BS.length kb == 8) of

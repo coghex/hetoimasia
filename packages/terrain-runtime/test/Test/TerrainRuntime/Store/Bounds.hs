@@ -26,7 +26,8 @@ import Hetoimasia.Terrain.Runtime.Store.Internal.Format
 import Hetoimasia.Terrain.Runtime.Store.Internal.Model
 import Hetoimasia.Terrain.Runtime.Store.Internal.Page (Body (..), Child (..), Page (..), encodePage)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan
-import Hetoimasia.Terrain.Runtime.Store.Internal.Records (encodeKey, encodeValue)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Records (encodeKey, encodeRegionCount, encodeValue, regionKey)
+import Hetoimasia.Terrain.Coordinate (RegionCoord (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.State
 import Hetoimasia.Terrain.Runtime.Store.Internal.Tree
 import Control.Exception (evaluate)
@@ -47,9 +48,8 @@ must = either (\e → expectationFailure e >> fail e) pure
 wide ∷ Int → Either String (H, [RecordKey])
 wide n = do
   let keys = [runKey (toInteger (i `div` 50)) (toInteger (i `mod` 50)) 10 | i ← [0 .. n - 1]]
-      -- at most the records a plan is sized for (3 per update of a 64-update batch, 'worstPlanCharge'), the count records of the regions
-      -- a chunk names (at most 16) among them
-      chunk = 3 * maxBatchUpdates - 18
+      -- at most the records a plan is sized for (3 per update of a 64-update batch, 'worstPlanCharge')
+      chunk = 3 * maxBatchUpdates - 2
       go h [] = Right h
       go h ks = do
         let (a, b) = splitAt chunk ks
@@ -209,7 +209,7 @@ spec = describe groupLabel $ do
     let cfg = either (error . show) id (mkStoreConfig smallSpec)
         roots = storeRoots (hStore (newH smallSpec ident0))
         total = cfgUsablePages cfg
-        leaf n = Page TreeRuns 0 (PageNo n) (Leaf [(encodeKey (runKey 0 0 (10 * toInteger n)), encodeValue emptyPalette (runRec (10 * toInteger n + 1)))])
+        leaf n = Page TreeRuns 0 (PageNo n) (Leaf [(encodeKey (runKey 0 0 (10 * toInteger n)), encodeValue emptyPalette (runRec (10 * toInteger n + 3)))])
         windowOf m = foldl (\w n → either (error . show) id (windowInsert total (PageNo n) (either (error . show) id (encodePage ident0 (leaf n))) w)) (uncheckedWindow ident0 0) [1 .. m]
         d = deltaFor (hStore (newH smallSpec ident0)) True False 1 [(runKey 0 0 1, Just (runRec 3))]
         run m = planDelta cfg ident0 roots (windowOf m) Ordinary d
@@ -249,10 +249,11 @@ spec = describe groupLabel $ do
     enabled `shouldBe` True
     let leaves = 180 ∷ Int
         perLeaf = 115 ∷ Int
-        -- hand-built tree of full leaves: pages 0 .. leaves-1, two internal pages, one root
+        -- hand-built tree of full leaves: pages 0 .. leaves-1, two internal pages, one root. Leaf l holds the columns (l, 1) .. (l, 115), each
+        -- with one run of three levels, so that every region of the store holds the count its runs give it
         leafKey ∷ Int → Int → RecordKey
-        leafKey l i = runKey (toInteger l) 0 (100 * toInteger i)
-        leafPage l = Page TreeRuns 0 (PageNo (fromIntegral l)) (Leaf [(encodeKey (leafKey l i), encodeValue emptyPalette (runRec (100 * toInteger i + 3))) | i ← [1 .. perLeaf]])
+        leafKey l i = runKey (toInteger l) (toInteger i) 0
+        leafPage l = Page TreeRuns 0 (PageNo (fromIntegral l)) (Leaf [(encodeKey (leafKey l i), encodeValue emptyPalette (runRec 3)) | i ← [1 .. perLeaf]])
         -- an internal entry records the checksum its child page carries
         childOf ∷ Page → Child
         childOf pg = Child (pgNo pg) (getLe32' (either (error . show) id (encodePage ident0 pg)) 4092)
@@ -262,17 +263,27 @@ spec = describe groupLabel $ do
         left = innerPage (fromIntegral leaves) [0 .. half - 1]
         right = innerPage (fromIntegral leaves + 1) [half .. leaves - 1]
         rootPage = Page TreeRuns 2 (PageNo (fromIntegral leaves + 2)) (Inner [(encodeKey (leafKey 0 1), childOf left), (encodeKey (leafKey half 1), childOf right)])
-        pages = [leafPage l | l ← [0 .. leaves - 1]] ++ [left, right, rootPage]
+        -- the count record of each region: three levels of each column of its sixteen by sixteen that holds a run
+        regions = [(rx, ry) | rx ← [0 .. (leaves - 1) `div` 16], ry ← [0 .. perLeaf `div` 16]]
+        countOf (rx, ry) = 3 * length [() | l ← [0 .. leaves - 1], l `div` 16 == rx, i ← [1 .. perLeaf], i `div` 16 == ry]
+        counts = [(regionKey (RegionCoord (fromIntegral rx) (fromIntegral ry) 0), encodeRegionCount (countOf r)) | r@(rx, ry) ← regions]
+        linkLeaf no part = Page TreeLinks 0 (PageNo no) (Leaf part)
+        linkParts = let (a, b) = splitAt (length counts `div` 2) counts in [a, b]
+        linkLeaves = zipWith linkLeaf [fromIntegral leaves + 3 ..] linkParts
+        linksRoot = Page TreeLinks 1 (PageNo (fromIntegral leaves + 3 + fromIntegral (length linkLeaves))) (Inner [(k, childOf pg) | ((k, _) : _, pg) ← zip linkParts linkLeaves])
+        pages = [leafPage l | l ← [0 .. leaves - 1]] ++ [left, right, rootPage] ++ linkLeaves ++ [linksRoot]
         h0 = newH smallSpec ident0
         disk = foldl (\dk pg → diskWrite (pgNo pg) (either (error . show) id (encodePage ident0 pg)) dk) (hDisk h0) pages
         total = fromIntegral (length pages) ∷ Word64
         roots0 = storeRoots (hStore h0)
-        roots = roots0 {rVersion = 1, rRuns = Just (PageNo (fromIntegral leaves + 2)), rHw = total, rLivePages = total, rRootCrcs = rootCrcs [(TreeRuns, childCrc (childOf rootPage))]}
+        roots = roots0 {rVersion = 1, rRuns = Just (PageNo (fromIntegral leaves + 2)), rLinks = Just (pgNo linksRoot), rHw = total, rLivePages = total, rRootCrcs = rootCrcs [(TreeRuns, childCrc (childOf rootPage)), (TreeLinks, childCrc (childOf linksRoot))]}
         store = storeFromRoots (hCfg h0) ident0 roots
-        h = h0 {hStore = store, hDisk = disk, hCounted = False}
-        delta = deltaFor store True False 1 [(leafKey l 5, Just (runRec 509)) | l ← [0 .. leaves - 1]]
-    -- the runs of this tree are laid out by hand, with no counts
+        h = h0 {hStore = store, hDisk = disk, hCounted = True}
+        -- every leaf's fifth column grows from three levels to five: its region's count moves by two
+        delta = deltaFor store True False 1 [(leafKey l 5, Just (runRec 5)) | l ← [0 .. leaves - 1]]
+    -- the runs of this tree are laid out by hand, and the counts beside them are the ones the runs give
     must (checkStructureH h)
+    must (checkRegionsH h)
     liveBefore ← liveBytes
     (planned, win, _) ← must (fillWith h (\w → planDelta (hCfg h) ident0 (storeRoots store) w Ordinary delta))
     plan ← case planned of
@@ -286,26 +297,12 @@ spec = describe groupLabel $ do
     let held = liveAfter - liveBefore
         reported = fromIntegral (ramTotal (mRam (plMeasure plan))) ∷ Word64
         output = fromIntegral (mPagesWritten (plMeasure plan) * pageSize) ∷ Word64
+    -- the plan commits with the counts of the runs it writes
+    must (commitPlan h plan >>= checkRegionsH)
     -- what the plan and its window really retain stays inside what the plan reports ...
     (if held <= reported then pure () else expectationFailure ("held " <> show held <> " reported " <> show reported))
     -- ... and the plan alone retains its output pages and little else: no parsed page survives it
     (if held <= output + output `div` 4 + fromIntegral (windowBytes win) then pure () else expectationFailure ("held " <> show held <> " but the output is " <> show output))
-  it "counts the count records of the regions a batch names in the same 192 writes as its runs: 190 new runs in two regions plan at 192, 191 are refused, typed and shrinkable" $ do
-    (h, _) ← must (wide 400)
-    -- new runs at the level 40, half in one region and half in the next one along x: each adds a region's cells, so two count records are written
-    let fresh i = runKey (toInteger (i `div` 2 `mod` 16) + 16 * toInteger (i `mod` 2)) (toInteger (i `div` 32)) 40
-        plan n = fillPlan h (deltaFor (hStore h) True False 1 [(fresh i, Just (runRec 50)) | i ← [0 .. n - 1]]) Ordinary
-    case plan (3 * maxBatchUpdates - 2) of
-      Right (Planned p) → do
-        mRecordWrites (plMeasure p) `shouldBe` 3 * maxBatchUpdates
-        must (chargeDominated p)
-      other → expectationFailure ("190 runs in two regions were not planned: " <> take 200 (show other))
-    case plan (3 * maxBatchUpdates - 1) of
-      Right (Refused why@(Capacity (TxnRamExceeded _ _))) → shrinkable why `shouldBe` True
-      other → expectationFailure ("191 runs in two regions were not refused as TxnRamExceeded: " <> take 200 (show other))
-    forM_ [95, 96 ∷ Int] $ \n → case plan n of
-      Right (Planned p) → mRecordWrites (plMeasure p) `shouldBe` n + 2
-      other → expectationFailure (show n <> " runs in two regions were not planned: " <> take 200 (show other))
   it "holds EVERY kind of plan to the worst-case charge: a header-only candidate of no-op writes plans at 192 writes and is refused, typed and shrinkable, at 193" $ do
     (h, keys) ← must (wide 400)
     -- every write sets the value a record already has, so the plan changes the header and nothing else (no page is written)
@@ -497,7 +494,7 @@ spec = describe groupLabel $ do
     let cfg = either (error . show) id (mkStoreConfig smallSpec)
         total = cfgUsablePages cfg
         roots = storeRoots (hStore (newH smallSpec ident0))
-        leaf n = Page TreeRuns 0 (PageNo n) (Leaf [(encodeKey (runKey 0 0 (10 * toInteger n)), encodeValue emptyPalette (runRec (10 * toInteger n + 1)))])
+        leaf n = Page TreeRuns 0 (PageNo n) (Leaf [(encodeKey (runKey 0 0 (10 * toInteger n)), encodeValue emptyPalette (runRec (10 * toInteger n + 3)))])
         -- each buffer is a slice of one large read, the shape that keeps the whole read alive
         bigRead ∷ Word64 → BS.ByteString
         bigRead n = BS.concat [either (error . show) id (encodePage ident0 (leaf i)) | i ← [1 .. n]]

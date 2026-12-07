@@ -501,15 +501,6 @@ shaftCost depth = unsafePerformIO $ do
 
 -- ---------------------------------------------------------------------------
 
--- | The records of a run over the levels @[lo, hi)@ as the runs it is cut into, one for each region it covers (no run crosses the level that
--- starts a region). The record of each is made from its own upper end.
-cutRuns ∷ Column → Int64 → Int64 → (Int64 → Record) → [(RecordKey, Record)]
-cutRuns column lo hi make = go lo
-  where
-    go from
-      | from >= hi = []
-      | otherwise = let to = min hi ((from `div` 32 + 1) * 32) in (KeyRun column from, make to) : go to
-
 spec ∷ Spec
 spec = describe "DiscoveryClosure" $ do
   describe "the two entries" $ do
@@ -1238,9 +1229,8 @@ spec = describe "DiscoveryClosure" $ do
 
   describe "a component under a long run in which nothing survives" $
     it "is passed over box by box, not level by level" $ do
-      let w = sealedWorld "long shaft" (Window (0, 5) (0, 5) (0, 5)) [PatchSpec 2 2 1 10001 SpecAir]
-          -- the run over levels 1 to 10000, as the runs it is cut into: one for each region it covers
-          records = cutRuns (mustColumn 2 2) 1 10001 (\hi → RecRunWith hi (RunValue (BodyExact rock) Nothing))
+      let w = sealedWorld "long shaft" (Window (0, 5) (0, 5) (0, 5)) [PatchSpec 2 2 1 6001 SpecAir]
+          records = [(KeyRun (mustColumn 2 2) 1, RecRunWith 6001 (RunValue (BodyExact rock) Nothing))]
           ret = either (error . show) id (retainedFromRecords (forgedHeader False records) {hReplaced = True} records)
       observedValue (queryComponentParts (worldEnv w) (retainedProvider ret) (componentAt w (2, 2, 5))) `shouldBe` Right []
 
@@ -1281,9 +1271,8 @@ spec = describe "DiscoveryClosure" $ do
   describe "a run rewrite beside source patches in another column" $
     it "takes no more than its share of work for what that column's patches cut" $ do
       let patched n = sealedWorld "patched" (Window (0, 45) (0, 8) (0, 5)) (caveRow 2 2 1 7 <> [PatchSpec 44 6 (100 + 2 * i) (101 + 2 * i) SpecAir | i ← [0 .. n - 1]])
-          -- air runs in columns of their own, each one region tall (a run is cut at the levels that start a region, so a taller one would be
-          -- more runs for each patch, and the work would grow with their product)
-          apart w n = foldl (\ret i → foldl (\r z → dig w (8 + i, 6, z) r) ret [100 .. 127]) fresh [0 .. n - 1]
+          -- air runs in columns of their own, each as tall as the patches reach
+          apart w n = foldl (\ret i → foldl (\r z → dig w (8 + i, 6, z) r) ret [100 .. 99 + 2 * n]) fresh [0 .. n - 1]
           steps w ret = snd (resumed w ret [((4, 2, 2), rock)] small)
           added n = let w = patched n in steps w (drain w (apart w n)) - steps w fresh
       added 8 `shouldSatisfy` (> 0)
@@ -1306,11 +1295,11 @@ spec = describe "DiscoveryClosure" $ do
                     (Window (0, 12) (0, 8) (0, 5))
                     Nothing
           alternating i = if even i then "slab" else "stone"
-          -- the runs over levels 100 to 131, each cut at level 128
           records =
-            cutRuns (mustColumn 9 6) 100 132 (\hi → RecMaskRun hi (mask 7))
-              <> cutRuns (mustColumn 10 6) 100 132 RecRun
-              <> cutRuns (mustColumn 11 6) 100 132 RecRun
+            [ (KeyRun (mustColumn 9 6) 100, RecMaskRun 132 (mask 7))
+            , (KeyRun (mustColumn 10 6) 100, RecRun 132)
+            , (KeyRun (mustColumn 11 6) 100, RecRun 132)
+            ]
           runsHeld = either (error . show) id (retainedFromRecords (forgedHeader False records) {hReplaced = True} records)
           steps w ret = snd (resumed w ret [((4, 2, 2), rock)] small)
           added w = steps w runsHeld - steps w fresh
@@ -1332,7 +1321,7 @@ spec = describe "DiscoveryClosure" $ do
                     )
                     (Window (0, 12) (0, 8) (0, 5))
                     Nothing
-          records = cutRuns (mustColumn 9 6) 100 2148 (\hi → RecMaskRun hi (mask 7))
+          records = [(KeyRun (mustColumn 9 6) 100, RecMaskRun 2148 (mask 7))]
           held = either (error . show) id (retainedFromRecords (forgedHeader False records) {hReplaced = True} records)
           allocated w ret x = do
             first' ← getAllocationCounter
@@ -1369,8 +1358,8 @@ spec = describe "DiscoveryClosure" $ do
                   Nothing
 
     it "does not cut an exact run at the source layers it crosses" $
-      forM_ [8, 28] $ \n → do
-        -- n exact runs in columns of their own, each crossing the same n alternating layers (up to the region the runs lie in)
+      forM_ [8, 32] $ \n → do
+        -- n exact runs in columns of their own, each crossing the same n alternating layers
         let w = layered [if even i then "slab" else "stone" | i ← [1 .. n]]
             top = 100 + fromIntegral n
             columns = [mustColumn 1 (10 + 2 * toInteger i) | i ← [1 .. n]]
@@ -1390,8 +1379,7 @@ spec = describe "DiscoveryClosure" $ do
         -- that reading past the record does not fit the allocation allowed
         let layers = 128 * n
             w = layered (replicate layers "stone")
-            -- the run ends where its region does, so it crosses a few layers of the many the source has
-            top = 128
+            top = 100 + fromIntegral layers
             column = mustColumn 1 1
             ret =
               held $

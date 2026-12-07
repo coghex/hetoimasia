@@ -15,7 +15,7 @@ import Data.List (isInfixOf, stripPrefix, tails)
 import Data.Traversable (for)
 import Data.Maybe (catMaybes, isJust, listToMaybe)
 import Hetoimasia.Terrain.Connectivity (Axis (..))
-import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord (..), axisValue, tileCoord)
+import Hetoimasia.Terrain.Coordinate (TileCoord (..), axisValue, tileCoord)
 import Hetoimasia.Terrain.Discovery hiding (Ordinary, Pending)
 import Hetoimasia.Terrain.Discovery.Stored
 import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..))
@@ -249,31 +249,6 @@ spec = describe "closures through the page-resident store" $ do
     (joined, places) ← seal slow above {runH = ready} [(tile 8 8 4, stone)]
     length [() | Applying _ ← places] `shouldSatisfy` (> 1)
     [upper | (KeyRun col 4, RecRunWith upper _) ← retainedRecords (runRef joined), Right col == mkColumn 8 8] `shouldBe` [6]
-  it "rewrites the runs of more than 192 regions through the steps of one closure, each version's counts exact, and a reader pinned before it still answers as it did" $ do
-    -- a shaft of 220 regions in the rock, a pocket beside it in each of 200 of them, and a cut across it: the closure names every pocket's run anew
-    let shaft =
-          Scene "tall shaft" . SourceSpec ["stone", "slab"] [CornerLayerSpec Nothing Nothing "stone" 15] $
-            [PatchSpec 8 8 0 (32 * 220) SpecAir]
-        pockets = [tile 9 8 (32 * k + 1) | k ← [0 .. 199]]
-        regions = [RegionCoord 0 0 (fromInteger k) | k ← [0 .. 199]]
-        removeAll run (i, t) = removeCell run t >>= \run' → if i `mod` 16 == (15 ∷ Int) then fst <$> drain run' else Right run'
-        countsAt h tok = mapM (regionCountAt h tok) regions
-    dug ← must (foldM removeAll (newRun smallSpec shaft 64) (zip [0 ..] pockets))
-    dug2 ← must (fst <$> drain dug)
-    (tok, s1) ← either (fail . show) pure (acquireReader (hStore (runH dug2)))
-    let pinned = (runH dug2) {hStore = s1}
-    must (countsAt pinned tok) `shouldReturn` replicate 200 (Just 1)
-    (after, places) ← seal brisk dug2 {runH = pinned} [(tile 8 8 (32 * 100 + 5), stone)]
-    -- the runs of the pockets were rewritten: more of them than one step may write counts for
-    let pocketRuns run = Map.fromList [(k, r) | (k@(KeyRun col _), r) ← retainedRecords (runRef run), col == either (error . show) id (mkColumn 9 8)]
-        rewritten = length [() | (k, r) ← Map.toList (pocketRuns after), Map.lookup k (pocketRuns dug2) /= Just r]
-    rewritten `shouldSatisfy` (> 192)
-    length places `shouldSatisfy` (> 1)
-    must (checkH (runH after))
-    -- the reader pinned before still counts what it did; the committed version counts the one cell the cut filled, in its own region
-    must (countsAt (runH after) tok) `shouldReturn` replicate 200 (Just 1)
-    (tok', s2) ← either (fail . show) pure (acquireReader (hStore (runH after)))
-    must (countsAt ((runH after) {hStore = s2}) tok') `shouldReturn` (replicate 100 (Just 1) <> [Just 2] <> replicate 99 (Just 1))
   it "abandons a build: the records and the pending work are as they were, its pages are given back, and the same cut can begin again" $ do
     run ← worked
     let env = runEnv run
@@ -801,6 +776,17 @@ spec = describe "closures through the page-resident store" $ do
         Protocol.Refuse why failure → (why, failure) `shouldBe` (Capacity BuildActive, FailBusy)
         _ → expectationFailure ("the driver did not refuse: " <> take 300 (show refused))
       other → expectationFailure ("the second closure was not refused: " <> take 300 (show other))
+
+  it "counts the records a build step takes beside a delta's writes among the record writes of its measure" $ do
+    run ← worked
+    let walk n h
+          | n > (4000 ∷ Int) = Left "the build did not end"
+          | otherwise = stepPlan brisk (runEnv run) h >>= maybe (Right []) (\(h', plan) → (plMeasure plan :) <$> walk (n + 1) h')
+    begun ← must (begin run (entriesOf run [(tile 8 8 4, stone)]))
+    measures ← must (walk 0 begun)
+    -- the steps that take outputs stage them as record writes, which their measure reports
+    length measures `shouldSatisfy` (> 1)
+    [() | m ← measures, mRecordWrites m > 0] `shouldSatisfy` (not . null)
 
   it "halves a step too big for the room left on the disk: what fits is committed, and the same build goes on from it to its end" $ do
     run ← worked

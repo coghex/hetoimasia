@@ -70,6 +70,7 @@ module Hetoimasia.Terrain.Runtime.Internal.Types
   , isCreatorCommand
   , StagedWork (..)
   , recordBytesOf
+  , editedRecordBytes
   , replacementRecordBytes
   , ReqPhase (..)
   , Req (..)
@@ -779,8 +780,15 @@ recordBytesOf = \case
   CConflicted → replacementRecordBytes
   CAnswered → replacementRecordBytes
   -- the regions it names, and the answer's entry for each (a coordinate, a list cell and a map node: 104 bytes of a region's 128), are kept until the answer is taken
-  CEdited regions → commandRecordBytes (4 * fromIntegral (length regions))
+  CEdited regions → editedRecordBytes (length regions)
   _ → commandRecordBytes 1
+
+-- | The record of a request whether regions hold a change, for the regions it names: the command's, the 128 bytes a region keeps (its coordinate, its list cell
+-- and the map node of its answer's entry) and the fixed overhead of the request's staged answer (its staging record and the answer it wraps), which a
+-- request of one region has no other region's spare bytes to hide in. MEASURED (the suite's @Edited@ examples, the request's record with its answer staged): 424
+-- bytes for one region; held to 448.
+editedRecordBytes ∷ Int → Word64
+editedRecordBytes regions = commandRecordBytes (4 * fromIntegral regions) + 192
 
 -- | The record of a request about a replacement, the largest a replay needs.
 replacementRecordBytes ∷ Word64

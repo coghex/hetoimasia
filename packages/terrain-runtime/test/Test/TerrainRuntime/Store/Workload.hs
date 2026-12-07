@@ -30,17 +30,13 @@ columns =
   [(x, y) | x ← [-3 .. 3], y ← [-2 .. 2]]
     ++ [(top - 1, top - 1), (bottom, bottom), (top - 1, bottom), (bottom, top - 1), (0, bottom), (bottom, 0)]
 
--- | The level that starts the next region above a level: a run ends there at the latest.
-regionEnd ∷ Integer → Integer
-regionEnd lo = (lo `div` 32 + 1) * 32
-
 -- | One generated run: a column, the slot in it and a length. Runs of a slot are at
 -- least 90 levels from the next slot, so no two runs of a column touch (the format
--- requires coalesced runs), and a run ends no later than its region does (the format cuts runs there).
+-- requires coalesced runs).
 runAt ∷ (Integer, Integer) → Int → Integer → (RecordKey, Record)
 runAt (x, y) slot len =
   let lo = 100 * toInteger slot + (if slot `mod` 7 == 3 then bottom else 0) + (if slot `mod` 11 == 5 then top - 5000 else 0)
-      hi = minimum [top, regionEnd lo, lo + 1 + len]
+      hi = min top (lo + 1 + len)
    in (runKey x y lo, runRec hi)
 
 -- | The links the generator uses.
@@ -101,7 +97,7 @@ valueFor ∷ RecordKey → Rng → (Record, Rng)
 valueFor key g = case key of
   KeyRun _ lo →
     let (len, g') = below 80 g
-     in (RecRun (fromInteger (minimum [top, regionEnd (toInteger lo), toInteger lo + 1 + toInteger len])), g')
+     in (RecRun (fromInteger (min top (toInteger lo + 1 + toInteger len))), g')
   KeyLink node →
     let (r, g1) = below 3 g
         (sz, g2) = below 1000 g1

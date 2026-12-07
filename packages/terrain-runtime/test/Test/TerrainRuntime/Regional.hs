@@ -915,12 +915,8 @@ directStore env removed = do
       -- a run record names its first level and the level after its last
       [ (runKey x y lo, Just (runRec (hi + 1)))
       | ((x, y), zs) ← Map.toList (Map.fromListWith (<>) [((x, y), [z]) | (x, y, z) ← cells])
-      , (lo, hi) ← concatMap cutRegions (coalesce (sort zs))
+      , (lo, hi) ← coalesce (sort zs)
       ]
-    -- a run is cut where a region starts: one run for each region its levels are in
-    cutRegions (lo, hi)
-      | lo > hi = []
-      | otherwise = let last' = min hi ((lo `div` 32 + 1) * 32 - 1) in (lo, last') : cutRegions (last' + 1, hi)
     coalesce = \case
       [] → []
       z : zs → go z z zs

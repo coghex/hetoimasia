@@ -196,9 +196,7 @@ edgeCount = 7
 
 -- | A retained record. A run is air ('RecRun') or limits each of its levels to a
 -- nonzero corner mask of that level's source material ('RecMaskRun'), or is any other
--- 'RunValue' ('RecRunWith'); two runs that touch inside a region never carry the same body and node rule. A run lies inside one region: it never
--- holds both the level that ends a region and the one that starts the next, so a change that reaches further is one run for each region, and
--- two runs that touch where a region starts are two ('Hetoimasia.Terrain.Internal.Discovery.Core.runCrossesRegion').
+-- 'RunValue' ('RecRunWith'); two runs that touch never carry the same body and node rule.
 data Record
   = RecRun !Int64
   | RecMaskRun !Int64 !CornerMask
