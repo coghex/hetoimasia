@@ -162,6 +162,13 @@ spec = describe "discovery over a function source" $ do
       let deep = shapeGen "a buried ramp" 0 64 (\_ _ → 40) (carved [((8, 8, 31), Just RampN)])
           env = envsOf deep [c0]
       knowledge env fresh (tile 8 8 31) `shouldBe` Right (CellKnowledge SolidUnknown VoidUnknown)
+    it "knows a solid exposed to open sky on one face though the neighbour across another needs a chunk not supplied" $ do
+      -- rock below level 12, but column x 9 is open sky from level 0; the column north of (8, 0) is in chunk (0, -1, 0)
+      let gap = shapeGen "a gap in the rock" 0 64 (\x _ → if x == 9 then 0 else 12) (\_ _ _ → rock)
+          env = envsOf gap [c0]
+      knowledge env fresh (tile 8 0 10) `shouldBe` Right (CellKnowledge SolidKnown NoVoidHere)
+      -- with no face exposed, the chunk the query waits for is named
+      knowledge env fresh (tile 5 0 10) `shouldBe` Left (MissingRecord (missing (0, -1, 0)))
 
   describe "edits" $ do
     let env = envsOf caves [c0, c1]
@@ -225,6 +232,22 @@ spec = describe "discovery over a function source" $ do
       voidAt env drained (tile 28 3 20) `shouldBe` Right VoidKnown
       knowledgeRevision drained `shouldBe` knowledgeRevision fresh
       namesSky drained `shouldBe` False
+    it "keeps two voids left in the sky known at once within the replacement's write bound, over replayed mask runs in the sky" $ do
+      -- mask runs over open-sky levels [19, 22) of two columns: a mask over air reads as the air
+      let flatEnv = envsOf flat [c0]
+          masks = [(KeyRun (col x 3) 19, RecMaskRun 22 (must (mkCornerMask 6))) | x ← [3, 4]]
+          start = must (retainedFromRecords ((hdr fresh) {hBytes = sum [entryBytes k v | (k, v) ← masks]}) masks)
+          entries = [CellReplacement (tile x 3 20) Air (solid "stone" 6) | x ← [3, 4]]
+      observedValue (queryResolvedCell flatEnv (prov start) (tile 3 3 20)) `shouldBe` Right Air
+      case stageReplacement flatEnv (hdr start) (prov start) full {allowWrites = worstPlaceWrites} entries of
+        Right (PlaceStaged c) → do
+          (reportWrites (candidateReport c) <= worstPlaceWrites) `shouldBe` True
+          let placed = applied c start
+          [voidAt flatEnv placed (tile x 3 20) | x ← [3, 4]] `shouldBe` [Right VoidKnown, Right VoidKnown]
+          [observedValue (queryResolvedCell flatEnv (prov placed) (tile x 3 20)) | x ← [3, 4]] `shouldBe` replicate 2 (Right (solid "stone" 6))
+          knowledgeRevision placed `shouldBe` knowledgeRevision start
+          namesSky placed `shouldBe` False
+        other → expectationFailure ("the two-cell replacement: " <> show other)
     it "answers PlaceInvalid for a final material the source does not declare, before any chunk is asked for" $ do
       let none = envsOf (forbidding [] caves) []
       stageReplacement none (hdr fresh) (prov fresh) full [CellReplacement (tile 20 3 10) stone15 (solid "granite" 15)] `shouldBe` Right PlaceInvalid

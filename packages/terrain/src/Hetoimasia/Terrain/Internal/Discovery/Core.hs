@@ -660,6 +660,14 @@ findBound kind axis up v = M $ \_ p s → case Map.lookup query (sBounds s) of
   where
     query = (kind, axis, up, v)
 
+-- | Run something that may need a chunk of a function source the caller has not supplied: the chunk, with the state as it was,
+-- when it does. The provider reads made before stay counted and the ground read stays traced.
+awaitingChunk ∷ M a → M (Either Lookup a)
+awaitingChunk (M f) = M $ \env p s → case f env p s of
+  Right (a, s') → Right (Right a, s')
+  Left (Failure (StopMissing k@(LookupChunk _)) reads' _ rs) → Right (Left k, s {sReads = reads', sChunks = sChunks s <> Set.fromList (readChunks rs)})
+  Left other → Left other
+
 -- | Run something that may not fit: 'Nothing', with the state as it was, when a resource stops it.
 attempt ∷ M a → M (Maybe a)
 attempt (M f) = M $ \env p s → case f env p s of
@@ -1976,13 +1984,15 @@ data Level = Level
 
 stagePlacement ∷ Env → Header → [Change] → M Placed
 stagePlacement env hdr changes = do
+  born ← nextContent hdr
+  levels ← mapM (levelOf env born) changes
   let points = length changes
-      obligations = [c | c ← changes, cellShapeKey (nowCell (chNow c)) /= cellShapeKey (replaceFinal (chEntry c))]
+      -- a cell whose old void was open sky only gains solid, and what survives of its void is known already: inspecting its faces
+      -- could teach nothing, so it has no obligation, and its known root takes no more than the obligation would have
+      obligations = [c | (c, l) ← zip changes levels, cellShapeKey (nowCell (chNow c)) /= cellShapeKey (replaceFinal (chEntry c)), lvOldNode l /= Just SkyNode]
       count = length obligations
       tailSeq = hTail hdr
   if tailSeq > maxBound - fromIntegral count then stopWith StopOverflow else pure ()
-  born ← nextContent hdr
-  levels ← mapM (levelOf env born) changes
   let columns = Map.fromListWith (<>) [(Column x y, [l]) | l ← levels, let TileCoord x y _ = lvTile l]
   mapM_ (uncurry editColumn) (Map.toAscList columns)
   mapM_ (\(i, c) → putRec (KeyTodo (tailSeq + i)) (RecTodo (Todo (replaceTile (chEntry c)) 1))) (zip [0 ..] obligations)
@@ -3001,8 +3011,16 @@ knownVoid tile now = nodeOf tile now 0 >>= \case
 solidKnown ∷ Env → TileCoord → CellNow → Bool → M Bool
 solidKnown env tile now ownKnown
   | ownKnown = pure True
+  -- over a function source a face whose neighbour needs a chunk not supplied waits for the others: any one may show the solid exposed,
+  -- and only when none does is the chunk asked for
+  | isFunctionEnv env = eachFace Nothing cellFaces
   | otherwise = anyM exposedOn cellFaces
   where
+    eachFace missing [] = maybe (pure False) (stopWith . StopMissing) missing
+    eachFace missing (face : faces) = awaitingChunk (exposedOn face) >>= \case
+      Right True → pure True
+      Right False → eachFace missing faces
+      Left k → eachFace (Just (fromMaybe k missing)) faces
     ours = openingsOf now
     exposedOn face = case neighbourTile face tile of
       Left _
