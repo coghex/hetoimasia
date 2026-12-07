@@ -1,8 +1,9 @@
 -- | What a staged read keeps on the heap while its answer waits for its host's grant, beside what that state is charged.
 -- Suite-local and sequential: a heap reading is valid on one capability only.
 --
--- The sample is taken once the host has been told the answer is ready ('endpointReady', in the transaction that stages it) and
--- while its eligibility is withheld. What is walked is the service's record of the request together with the engine-created answer
+-- The sample is taken once the host has been told the answer is ready ('endpointReady', in the transaction that stages it), while
+-- its eligibility is withheld, and once the service is at rest ('backedAtRestSTM'): the read's delivery has ended and the reader
+-- credit that covered it is returned, so what is left is what can wait for the grant indefinitely. What is walked is the service's record of the request together with the engine-created answer
 -- it keeps alive, through the host's prepared value or directly, in ONE walk, so a closure the two share is counted once. The
 -- host's endpoint, its callbacks and what they close over are the host's and are left out, and so are the constants every record
 -- shares. A regional snapshot's backing is covered by its own reservation and is left out too: what is measured of it is the
@@ -10,7 +11,8 @@
 --
 -- The charge that covers a model-backed read while it waits is the model's command record, 128 bytes and 32 for each region the
 -- read demands, together with the 160 bytes the service reserves in the retained bank for its own record of the request. A
--- regional snapshot demands nothing of the model: its record is covered by the service's 160 bytes alone.
+-- regional snapshot demands nothing of the model: its record is covered by the service's 160 bytes alone. Both are read from the
+-- model's and the retained bank's own ledgers, in the transaction that reads the record.
 --
 -- THESE EXAMPLES REPORT; THEY DO NOT ASSERT A FIT. Every read measured here keeps more while it waits than that charge, and how to
 -- cover it is the owner's decision. Each example asserts what was sampled (the answer staged and not settled, nothing unevaluated, one
@@ -23,12 +25,13 @@ import Control.Exception (evaluate, finally)
 import Control.Monad (forM_)
 import Data.IORef (newIORef)
 import Data.List (sort)
+import Data.Maybe (fromMaybe)
 import qualified Data.Map.Strict as Map
 import Data.Word (Word64)
 import Hetoimasia.Terrain.Cell (zRangeHi, zRangeLo)
 import Hetoimasia.Terrain.Coordinate (RegionCoord)
 import Hetoimasia.Terrain.Query (Run (..))
-import Hetoimasia.Terrain.Residency (commandRecordBytes, limitHoldRegions)
+import Hetoimasia.Terrain.Residency (RequestInfo (..), commandRecordBytes, limitHoldRegions, modelRequests)
 import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Runtime.Settlement
 import Hetoimasia.Terrain.Source (CellSpec (..), PatchSpec (..), SourceSpec)
@@ -37,6 +40,7 @@ import Test.TerrainRuntime.Fixtures
 import Test.TerrainRuntime.Heap (Retained (..), retainedData)
 import Test.TerrainRuntime.Output (printLine)
 import Test.TerrainRuntime.Preparation (preparedHost)
+import Test.TerrainRuntime.Usage (usageSTM)
 
 -- | One read at one size: what it asks, of which definition, how many regions it demands of the model (none for a regional
 -- snapshot), and what its answer must reach for the example to have measured that size.
@@ -80,8 +84,9 @@ cases =
       AColumn answer → do
         let found = columnAnswerRuns answer
         length found `shouldBe` runs
-        -- the runs answered cover the levels asked, from the first to the last
+        -- the runs answered cover the levels asked, from the first to the last, each meeting the next exactly
         (map (zRangeLo . runRange) (take 1 found), map (zRangeHi . runRange) (drop (runs - 1) found)) `shouldBe` ([lo], [hi])
+        [(zRangeHi (runRange a), zRangeLo (runRange b)) | (a, b) ← zip found (drop 1 found), zRangeHi (runRange a) /= zRangeLo (runRange b)] `shouldBe` []
       other → unexpected other
     -- a snapshot of these regions: granted, it holds every region named and no other
     snapshot named =
@@ -116,26 +121,42 @@ measured preparing c = withServiceUsing funded alwaysAdmitting noProbe $ \svc �
   counter ← newIORef 0
   runs ← newTVarIO 0
   let endpoint = if preparing then preparedHost svc host counter runs else hostEndpoint svc Nothing host
+  -- what the retained bank held before the request
+  (base, _) ← atomically (inspectRetainedChargesSTM svc)
   request ← okOf (caseSubmit c svc endpoint lease)
-  -- staged and its host told it is ready, the grant withheld: the record, what the model counts of it and the regional charge, read
-  -- in one transaction
-  _ ← waitFor (readTVar (hostReady host) >>= check . (>= 1))
-  (found, census, regional) ← atomically ((,,) <$> inspectRequestSTM svc request <*> inspectCensusSTM svc <*> inspectRegionalSTM svc)
+  -- staged and its host told it is ready, the grant withheld, and the read's delivery over, so the reader credit that covered it is
+  -- returned and what is left is the state that can wait for the grant indefinitely: the record and every ledger read in one
+  -- transaction
+  (found, census, model, (retained, _), regional, disagreed) ← waitFor $ do
+    readTVar (hostReady host) >>= check . (>= 1)
+    backedAtRestSTM svc >>= check
+    (,,,,,) <$> inspectRequestSTM svc request <*> inspectCensusSTM svc <*> inspectModelSTM svc <*> inspectRetainedChargesSTM svc
+      <*> inspectRegionalSTM svc <*> usageSTM svc
   settledOf host >>= (`shouldBe` [])
   record ← maybe (fail (caseName c <> ": no record while it waits")) (evaluate . snd) found
   walked ← retainedData skipped ["PreparedSettlement"] record
   retThunks walked `shouldBe` 0
   -- one form of the host's settlement is held for a preparing host, and none for one that settles directly
   retConstructors walked `shouldBe` Map.fromList [("PreparedSettlement", 1) | preparing]
-  [(censusRegions r, censusSettled r) | r ← censusRequests census] `shouldBe` [(caseDemanded c, False)]
-  let model = if caseDemanded c == 0 then 0 else commandRecordBytes (fromIntegral (caseDemanded c))
-      charged = model + serviceRecordBytes
-  -- a regional snapshot's backing is reserved apart, for the regions it names
-  map regionalChargeRegions regional `shouldBe` [caseSnapshot c | caseSnapshot c > 0]
+  -- the service's record and the model's agree: the model holds the request's record, for the regions it demands, exactly when the
+  -- read is model-backed, and every ledger charges at least what the service holds
+  [(censusRegions r, censusSettled r, censusModelRecord r) | r ← censusRequests census] `shouldBe` [(caseDemanded c, False, caseDemanded c > 0)]
+  disagreed `shouldBe` []
+  let demanded = [length (requestRegions r) | r ← modelRequests model]
+  demanded `shouldBe` [caseDemanded c | caseDemanded c > 0]
+  -- a regional snapshot's backing is reserved apart, for the regions it names, and charged to the retained bank beside the record
+  [(regionalChargeRegions r, regionalChargeReserved r) | r ← regional]
+    `shouldBe` [(caseSnapshot c, regionSnapshotReservation (caseSnapshot c)) | caseSnapshot c > 0]
+  let backing = sum [fromMaybe (regionalChargeReserved r) (regionalChargeFootprint r) | r ← regional]
+      modelCharge = sum [commandRecordBytes (fromIntegral n) | n ← demanded]
+      serviceCharge = retained - base - backing
+      charged = modelCharge + serviceCharge
+  -- the retained bank holds the service's record of the request, one command record, beside the backing
+  serviceCharge `shouldBe` serviceRecordBytes
   printLine
     ( caseName c <> ", " <> (if preparing then "preparing" else "direct") <> ": waiting record and answer " <> show (retBytes walked)
-        <> " B against " <> show charged <> " B charged (model " <> show model <> " B for " <> show (caseDemanded c)
-        <> " regions, service record " <> show serviceRecordBytes <> " B)"
+        <> " B against " <> show charged <> " B charged (model " <> show modelCharge <> " B for " <> show (sum demanded)
+        <> " regions, service record " <> show serviceCharge <> " B)"
     )
   -- granted, the read settles with the answer that waited, at the size measured, and is taken
   grant host
