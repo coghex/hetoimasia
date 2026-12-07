@@ -483,8 +483,8 @@ the one committed version it was read from (`editedContent`) and one yes or no f
   answers yes when that number is not zero. Restoring a cell to its source cell deletes its run, so a region whose last changed cell is
   restored answers no.
 * **Where the count lives.** One record for each region that has a nonzero count, in the links tree, beside the records it is made of
-  (see [the indexes](#the-indexes)). `applyWrites`, the one place a write of a run is applied, reads the old run and the new one and nets the
-  levels they put under a run and take from one, for each column, into the count of each region that changes, in the same plan: an explicit edit, a closure's candidate and a closure's re-stored
+  (see [the indexes](#the-indexes)). `applyWrites`, the one place a write of a run is applied, reads the old run and the new one and moves the
+  count of the region their key names by the levels they differ by, in the same plan: an explicit edit, a closure's candidate and a closure's re-stored
   runs all keep it exact, and every committed version holds the counts of its own runs. A reader pinned at a version reads that version's counts.
 * **Residency is not asked.** The answer is one point lookup of the region's count in the edit file, so it is the same for a region that is
   resident, was evicted or was never loaded. The read demands nothing of the model: it loads no region, discovers nothing, and changes no
@@ -1062,7 +1062,7 @@ same structure checks refuse a re-sealed page. A refusal is an explicit
 `PageError`; it is never an empty index, absent history, air or the pristine source. A page is checked alone: the records a read returns are
 checked as well against the header of the version it reads and beside their neighbours. A run that is an exact cell, only names a void or names a node, and a void born by a
 replacement, exist only once the header records a replacement, and a void is born no later than that version's content revision. The boundary between the leaf a run lies in and the leaf before it is read with it (the last run before the boundary against the first run after it,
-whichever run the read found; the run after the one a read returns, which may start the following leaf, is checked with it too, and none of this loads a page the check of the neighbours did not), and runs of one column that overlap, or touch as one run left unjoined
+whichever run the read found; the run after the one a read returns, which may start the following leaf, is checked with it too, and none of this loads a page the check of the neighbours did not), and runs of one column that overlap, or touch inside a region as one run left unjoined
 (two air runs that name one void, or, in a history before any replacement, any two air runs), are an integrity result at that read (`ReadCorrupt`), never a cell or the source.
 Page numbers convert to file offsets only through `pageFileOffset` and
 `rangeFileEnd`, which check the page space, the allowance and the native signed
@@ -1082,7 +1082,10 @@ An area, a name a closure gave and a finished obligation are refused in a histor
 writes one. A mask is
 resolved against the source material of the level it is asked at, so a run of one mask can cover levels of different materials. Adjacent runs
 of different values are legal and a level can be a run of its own, so a column can hold one run for each level; touching runs with the
-same cell and the same void never exist. A floor lookup answers the run with its value, and the read facts of a plan keep it (the run's lower end and
+same cell and the same void never exist inside a region. **A run lies inside one region**: it never holds both the level `32k - 1` and the level `32k`. A change
+that reaches further is stored as one run for each region it covers, two runs that touch where a region starts are not joined (the voids they name are joined as they
+were before), and a stored run that crosses such a level is a malformed record, refused as `MalformedWrite` in a candidate and as a malformed value in a page. Cutting a
+run changes keys and never cells: every cell, column answer, snapshot and closure answer is the same. A floor lookup answers the run with its value, and the read facts of a plan keep it (the run's lower end and
 its encoded value, at most 72 bytes).
 
 **A region's count** is the number of cells of the region (16 × 16 columns × 32 levels, by floor division) that lie under a retained terrain run,
@@ -1090,7 +1093,7 @@ kept as one record of the links tree: the key is the tag `0x05`, the region's th
 the count as two little-endian bytes, 1 to 8,192; a region with none has no record. It is not a `RecordKey`: it is the store's own, never
 returned by a traversal and never part of a candidate's logical byte total, and the ranged reads and the closure's reads of the links tree stop
 before it. A region's coordinates must name supported tiles, and a count outside its range or a key of another shape is a malformed page.
-The levels a transaction's writes put under a run and take from one are summed for each column before any region is named, so a split or a join of a long run moves its levels without changing a count; a transaction that would change the count of more regions than a plan may write records (192, the worst charge's `3 * maxBatchUpdates` write premise; a count is one record write) is `MalformedWrite`, a write no plan could carry.
+Each run belongs to one region, so a write of a run changes the count of the one region its key names, and a region that two columns share changes once, by both columns' changed cells. A transaction's changes are summed for each region before any record is read: at most one for each run it writes, and its writes are bounded by the worst charge's `3 * maxBatchUpdates` premise (192), so that sum needs no charge of its own. A closure's step that would write more is divided by keys, each key changing one region's count.
 
 `planReplacement` plans the replacement of one or two observed cells by their exact final cells as one candidate, in one transaction, so one
 committed version carries the pair and no pinned reader sees half of it. It resolves both entries against one committed version, decides the local
