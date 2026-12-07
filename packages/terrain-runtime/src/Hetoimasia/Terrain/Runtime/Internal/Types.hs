@@ -784,9 +784,9 @@ recordBytesOf = \case
   _ → commandRecordBytes 1
 
 -- | The record of a request whether regions hold a change, for the regions it names: the command's, the 128 bytes a region keeps (its coordinate, its list cell
--- and the map node of its answer's entry) and the fixed overhead of the request's staged answer (its staging record and the answer it wraps), which a
--- request of one region has no other region's spare bytes to hide in. MEASURED (the suite's @Edited@ examples, the request's record with its answer staged): 424
--- bytes for one region; held to 448.
+-- and the map node of its answer's entry) and 192 bytes fixed, derived from what the request holds beside its regions: its own record, the list and
+-- coordinate it was given, the node of its answer and its staged record. A request of one region has no other region's spare bytes to hide them in.
+-- The suite's @Edited@ examples hold the request's record, with its answer staged, to this charge for one region and at the cap.
 editedRecordBytes ∷ Int → Word64
 editedRecordBytes regions = commandRecordBytes (4 * fromIntegral regions) + 192
 
