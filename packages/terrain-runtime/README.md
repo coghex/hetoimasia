@@ -499,8 +499,11 @@ in the order named (`editedRegions`, `regionEdited`).
 * **Failure.** A page that fails or reads back invalid fails the request with the storage failure and pauses the arena for its cause, as for
   any read. It is never answered no.
 * **Settlement.** The answer is labelled with the version it read and is never recomputed: a version committed during the read is wholly
-  excluded, and staleness is the consumer's to judge. The answer is held in the request's record, which keeps nothing else, until its host
-  takes it; the request is removed with its result like any read's.
+  excluded, and staleness is the consumer's to judge. The request's record keeps one form of the delivery and nothing else until its host
+  takes it: the answer, or, for a host that prepares its settlement (`endpointPrepare`), the settlement prepared outside every transaction
+  before the host is told it is ready, never both; the arbitration runs only that. The region count the record is charged for is the
+  read's own, so no transaction walks the answer. A host's prepared value is the host's, as its endpoint is, and is not charged; the
+  record around it is. The request is removed with its result like any read's.
 
 ## Closure and shutdown
 
