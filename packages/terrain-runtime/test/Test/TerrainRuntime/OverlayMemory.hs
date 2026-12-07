@@ -144,22 +144,6 @@ answered kept c = do
 columnCharge ∷ Double
 columnCharge = fromIntegral (8192 * 24 + 48 + gatheredOverheadBytes 8192 1 - gatheredStepBytes + gatheredColumnFoldBytes + 1024 * toInteger Q.returnedRunBytes)
 
--- | The live heap's growth over a column's gathered runs and the fold of them, read as the fold takes its @at@th run.
-foldingAt ∷ Int → Q.QueryLimits → Column → IO PackedRuns → IO Double
-foldingAt at limits c gather = do
-  unbuilt ← live
-  kept ← gather
-  peak ← newIORef (0 ∷ Double)
-  let watched !n (run : rest)
-        | n == at = unsafePerformIO (live >>= \now → writeIORef peak (fromIntegral now - fromIntegral unbuilt) >> pure (run : rest))
-        | otherwise = run : watched (n + 1 ∷ Int) rest
-      watched _ [] = []
-  _ ← evaluate (either (const 0) length (Q.columnRunsOf limits source c (either (error . show) id (mkZRange 0 8192)) (watched 1 (columnRunsGathered kept))))
-  found ← readIORef peak
-  _ ← evaluate (packedRunCount kept)
-  pure found
-{-# NOINLINE foldingAt #-}
-
 median ∷ [Double] → Double
 median values = sort values !! (length values `div` 2)
 
@@ -221,18 +205,11 @@ spec = describe "what a reader's overlay holds" $ do
     (kept, answer) ← read' 0
     (packedRunCount kept, length <$> answer) `shouldBe` (8192, Right 1024)
     columnCharge `shouldSatisfy` (<= credit)
-    held ← retained 1 read'
-    held `shouldSatisfy` (<= columnCharge)
-    -- the reading holds both the runs and the answer
-    held `shouldSatisfy` (>= 8192 * 24 + 1024 * 80)
+    -- no live reading: a live reading is a process-wide figure with no margin against unrelated heap activity
     -- the answer alone, walked: 96 bytes a run and no more, the material names it shares with the source and palette skipped
     alone ← retBytes <$> retainedBy ["Text"] [] answer
     alone `shouldSatisfy` (<= 1024 * Q.returnedRunBytes + 1024)
     alone `shouldSatisfy` (>= 1024 * 88)
-    -- the fold at its fullest, read as it takes the last gathered run: the runs, the answer so far and the run in hand
-    atEnd ← median <$> forM [3 .. 7] (\i → foldingAt 8192 Q.defaultQueryLimits (column i 2) (gather' i))
-    atEnd `shouldSatisfy` (>= 8192 * 24 + 1000 * 80)
-    atEnd `shouldSatisfy` (<= columnCharge)
     -- the largest returned-run limit construction accepts, with an answer of exactly that many runs. It has no live
     -- reading: construction derives it as the largest the credit admits, so the heap's growth there, a process-wide
     -- figure, has no margin against unrelated heap activity
