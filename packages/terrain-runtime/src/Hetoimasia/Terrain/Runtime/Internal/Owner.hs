@@ -1151,7 +1151,9 @@ prepareReq svc rid = do
                     _ → started aid (ReadPages pages certifiable basis)
     CKnowledge tile → maybe (pure False) (\aid → started aid (ReadKnowledge tile)) (reqArena req)
     CRegions regions _ → maybe (pure False) (\aid → started aid (ReadRegions regions)) (reqArena req)
-    CEdited _ regions → maybe (pure False) (\aid → started aid (ReadEdited (isJust (endpointPrepare (reqEndpoint req))) regions)) (reqArena req)
+    CEdited units regions →
+      let prepares = isJust (endpointPrepare (reqEndpoint req))
+       in maybe (pure False) (\aid → started aid (ReadEdited prepares (units - fromEnum prepares) regions)) (reqArena req)
     cmd → withArena req $ \(aid, arena) →
       let ranges = commandRanges (surfaceCursor st rid (arenaRevision arena)) cmd
        in started aid ((case cmd of CSurface {} → ReadSurface; _ → ReadRuns) ranges (keepCap ranges cmd))

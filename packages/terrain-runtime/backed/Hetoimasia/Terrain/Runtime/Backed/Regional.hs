@@ -55,7 +55,6 @@ module Hetoimasia.Terrain.Runtime.Backed.Regional
   , endBuild
   , buildDraining
   , buildProbing
-  , buildRegionCount
   , buildVersion
   , buildRegionsDone
   , buildCopies
@@ -175,10 +174,6 @@ endBuild store b = snd (releaseReader (bToken b) store)
 
 buildDraining ∷ Build → Bool
 buildDraining = bDraining
-
--- | How many regions the build was asked about: those finished, the one in progress and those still to do.
-buildRegionCount ∷ Build → Int
-buildRegionCount b = length (bTodo b) + length (bDone b) + length (bEdited b) + (case bUnit b of Between → 0; _ → 1)
 
 -- | Whether the build only asks whether regions hold a change ('startEditedBuild').
 buildProbing ∷ Build → Bool

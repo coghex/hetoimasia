@@ -165,7 +165,7 @@ import Hetoimasia.Terrain.Runtime.Internal.Types
 import Hetoimasia.Terrain.Runtime.Backed.Fault (StorageFault)
 import Hetoimasia.Terrain.Runtime.Backed.Surface (surfaceProbe)
 import Hetoimasia.Terrain.Runtime.Backed.RegionCopy (regionReservation)
-import Hetoimasia.Terrain.Runtime.Backed.Regional (buildProbing, buildRegionCount)
+import Hetoimasia.Terrain.Runtime.Backed.Regional (buildProbing)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Model (Condition (..), GrowthDecision (..), buildLive, conditions, proposeGrowth, storeVersion)
 import Hetoimasia.Terrain.Runtime.Store.Internal.State (StoreConfig)
 import Hetoimasia.Terrain.Source (Source, SourceError)
@@ -1763,12 +1763,13 @@ editedRecordsOwed ∷ St → Map.Map RequestId Word64
 editedRecordsOwed = Map.map (\(regions, prepares) → editedRecordBytes (editedUnits prepares regions)) . editedOutstanding
 
 -- | The cancelled edited reads whose build or delivery is still outstanding, each with the regions its record is charged for and
--- whether its host prepares its settlement: what 'editedRecordsOwed' charges, and what the census reports.
+-- whether its host prepares its settlement: what 'editedRecordsOwed' charges, and what the census reports. Both counts are strict
+-- figures kept with the read (its gather, its delivery), so reading them walks no build and no flags.
 editedOutstanding ∷ St → Map.Map RequestId (Int, Bool)
 editedOutstanding st =
   Map.union
     ( Map.fromList
-        [ (rid, (buildRegionCount b, gatherPrepares task))
+        [ (rid, (gatherRegions task, gatherPrepares task))
         | (GatherRequest rid, task) ← Map.toList (stateGathers st)
         , RegionalRead b ← [gatherRun task]
         , buildProbing b

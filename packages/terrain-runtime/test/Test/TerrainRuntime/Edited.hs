@@ -428,6 +428,31 @@ cancelled = describe "a cancelled read" $ do
         sum . map snd <$> bankHeld svc >>= (`shouldBe` base)
         settledOf host >>= (`shouldBe` [Cancelled])
       settleChecks svc
+  forM_ [False, True] $ \preparing →
+   it ("keeps the record charged when cancelled after some of its regions have finished, until its build has drained" <> (if preparing then ", its host preparing the settlement" else "")) $ do
+    gate ← newDisarmedGate
+    -- the owner is held as the build steps on with two of its four regions finished
+    let twoFinished = \case PointRegionStep _ 2 → True; _ → False
+        regions = [region x y 0 | x ← [0, 1], y ← [0, 1]]
+    withGatedServiceUsing (gatedProbe twoFinished gate) gate $ \svc → do
+      (_, lease) ← openMain svc "main"
+      base ← sum . map snd <$> bankHeld svc
+      armGate gate
+      host ← newHost True
+      request ← okOf (editedWith svc (endpointOf preparing svc host) lease regions)
+      awaitReached gate
+      cancel svc request >>= (`shouldBe` CancelWon)
+      settledOf host >>= (`shouldBe` [Cancelled])
+      -- the build still holds the four regions it was asked about: its record stays charged for all four
+      sum . map snd <$> bankHeld svc >>= (`shouldBe` base + toInteger (chargeFor 4 + if preparing then 128 else 0))
+      inspectInvariants svc >>= (`shouldBe` [])
+      atomically (usageSTM svc) >>= (`shouldBe` [])
+      disarmGate gate
+      openGate gate
+      waitDrain (inspectRetainedChargesSTM svc >>= \(use, _) → check (toInteger use == base))
+      sum . map snd <$> bankHeld svc >>= (`shouldBe` base)
+      settledOf host >>= (`shouldBe` [Cancelled])
+      settleChecks svc
   it "keeps the record charged while the owner delivers the flags it found, and returns it once the delivery has ended" $ do
     gate ← newDisarmedGate
     let delivering = \case PointGathered {} → True; _ → False

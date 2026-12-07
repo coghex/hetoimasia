@@ -1345,6 +1345,9 @@ data GatherTask = GatherTask
   , -- | The arena's store version when the pin was taken.
     gatherStore ∷ !Word64
   , gatherWake ∷ !Wake
+  , -- | For a read of whether regions were edited: how many regions it was asked about, counted at admission, so nothing walks
+    -- its build to charge it; 0 for every other read.
+    gatherRegions ∷ !Int
   , -- | For a read of whether regions were edited: whether its host prepares its settlement, which its record is charged a unit
     -- more for ('editedUnits'). False for every other read.
     gatherPrepares ∷ !Bool
