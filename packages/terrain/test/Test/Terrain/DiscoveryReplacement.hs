@@ -981,6 +981,17 @@ integritySpecs = describe "obligations and the facts a replacement reads" $ do
         roomy = rigEnv (newRig limitedFrontier (worldScene w))
     stageReplacement roomy (retainedHeader placed) (retainedProvider placed) (allowanceOf limitedFrontier) both
       `shouldBe` Left (CapacityBlocked CapacityObligations 2 1)
+  it "refuses a replacement at an exhausted queue sequence before it asks for an area of a rebuilt recipe" $ do
+    let w = field
+        env = worldEnv w
+        rebuilt = (retainedHeader fresh) {hRebuilt = True}
+        exhausted = rebuilt {hHead = maxBound, hTail = maxBound}
+        tile = mustTile 3 3 5
+        noArea = (retainedProvider fresh) {fetchArea = Unavailable . LookupArea}
+        request = [entry w (3, 3, 5) (corner "stone" 12)]
+    stageReplacement env exhausted noArea (allowance env) request `shouldBe` Left AuthorityOverflow
+    -- with queue room the same request waits for the area
+    stageReplacement env rebuilt noArea (allowance env) request `shouldBe` Right (PlaceSuspended (LookupArea tile))
   it "refuses an obligation that names a cell no edit holds in a history that holds no replacement, and finishes it after one" $ do
     let w = field
         tile = mustTile 3 3 3
@@ -1010,7 +1021,7 @@ integritySpecs = describe "obligations and the facts a replacement reads" $ do
         ret = either (error . show) id (retainedFromRecords header records)
         request = [entryFrom w ret c new | c ← centres]
         run provider = stageReplacementTraced (worldEnv w) (retainedHeader ret) provider (allowance (worldEnv w)) request
-        facts (ReadSet rs fl _ _ _) = length rs + length fl
+        facts (ReadSet rs fl _ _ _ _) = length rs + length fl
     length window `shouldBe` 54
     case run (retainedProvider ret) of
       (Right (PlaceStaged c), trace) → do

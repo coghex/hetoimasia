@@ -199,7 +199,7 @@ import Data.Int (Int64)
 import Data.Word (Word32, Word64, Word8)
 import Hetoimasia.Terrain.Cell (Column)
 import Hetoimasia.Terrain.Connectivity (Axis)
-import Hetoimasia.Terrain.Coordinate (TileCoord)
+import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord)
 import Hetoimasia.Terrain.Discovery (Area (..), Boundary, Lookup (..), ReadSet (..), Record (..), RecordKey (..), RunValue, recordRun, runRecord)
 import Hetoimasia.Terrain.Palette (Palette, emptyPalette)
 import Hetoimasia.Terrain.Residency (ArenaId (..))
@@ -375,9 +375,10 @@ data PackedReads = PackedReads !(Map ShortByteString ShortByteString) !(Map Shor
 noReadFacts ∷ PackedReads
 noReadFacts = PackedReads Map.empty Map.empty Map.empty
 
--- | Pack what a plan read: the ONLY place the typed records of a read set are turned into facts.
+-- | Pack what a plan read: the ONLY place the typed records of a read set are turned into facts. The chunks of a function source a read set
+-- names are the caller's ground, which no page holds, so they are no fact.
 packReads ∷ Palette → ReadSet → PackedReads
-packReads palette (ReadSet rs fl areas nexts bounds) =
+packReads palette (ReadSet rs fl areas nexts bounds _) =
   PackedReads
     (Map.fromList [(packKey k, maybe SBS.empty (toShort . encodeValue palette) v) | (k, v) ← rs])
     (Map.fromList [(packKey (KeyRun c z), floorFact palette v) | ((c, z), v) ← fl])
@@ -575,6 +576,8 @@ packLookup = toShort . \case
   LookupBound kind axis up v → BS.cons 2 (BS.cons (fromIntegral (fromEnum up)) (encodeBound kind axis v))
   LookupRecord key → BS.cons 3 (encodeKey key)
   LookupFloor column v → BS.cons 4 (encodeKey (KeyRun column v))
+  -- a function source's ground, which no page holds; written so that no two lookups share a question
+  LookupChunk (RegionCoord rx ry rz) → BS.cons 5 (BS.concat (map (be64 . fromIntegral) [rx, ry, rz]))
 
 -- | What a lookup of an area that has not finished holds in place of its answer, which replaces it. An answer begins with its tree's code,
 -- and no tree has this one.

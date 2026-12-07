@@ -78,7 +78,8 @@ import Hetoimasia.Terrain.Cell (Column (..))
 import Hetoimasia.Terrain.Changes (Replacement (..))
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord (..), axisFromInteger, axisMaxValue, axisMinValue, axisValue, columnSize, regionLevels)
 import Hetoimasia.Terrain.Internal.Connectivity.Index (Connectivity (..), Node (..), cutIndex, latticeSize)
-import Hetoimasia.Terrain.Internal.Discovery.Core (CellKnowledge (..), Env, SolidKnowledge (..), VoidKnowledge (..), envConnectivity)
+import Data.Maybe (fromMaybe)
+import Hetoimasia.Terrain.Internal.Discovery.Core (CellKnowledge (..), Env, Recipe (..), SolidKnowledge (..), VoidKnowledge (..), envRecipe)
 import Hetoimasia.Terrain.Internal.Discovery.Records (RunBody (..), RunValue (..), plainRun)
 
 -- ---------------------------------------------------------------------------
@@ -166,10 +167,21 @@ planRegionKnowledge env region = planRegionKnowledgeOf env region . fmap (map (\
 -- | 'planRegionKnowledge' over runs of every kind: air, a mask, an exact cell, or a level that reads
 -- its source cell and names its void. Inside any run but air each level has its own void, so its
 -- levels are evaluated one by one.
+--
+-- Over a function source there is no lattice to read: the plan is 'planRegionKnowledgeCells''s, cell by
+-- cell, and for a region outside the supported coordinates one class with no piece: it evaluates no tile.
 planRegionKnowledgeOf ∷ Env → RegionCoord → Map Column [(Int64, Int64, RunValue)] → KnowledgePlan
-planRegionKnowledgeOf env region runs = KnowledgePlan region classOf (map plan representatives)
+planRegionKnowledgeOf env region runs = case envRecipe env of
+  Just recipe → planOverLattice (recipeConn recipe) region runs
+  -- one class with no piece: nothing is evaluated, and no coordinate of the region is narrowed to a level
+  Nothing → fromMaybe (KnowledgePlan region (replicate (fromInteger (side * side)) 0) [ClassPlan (x0, y0) []]) (planRegionKnowledgeCells region)
   where
-    conn = envConnectivity env
+    (x0, y0, _) = regionOrigin region
+
+-- | The plan of a recipe's region, from its compiled lattice.
+planOverLattice ∷ Connectivity → RegionCoord → Map Column [(Int64, Int64, RunValue)] → KnowledgePlan
+planOverLattice conn region runs = KnowledgePlan region classOf (map plan representatives)
+  where
     (nx, ny, _) = latticeSize conn
     (x0, y0, z0) = regionOrigin region
     z1 = z0 + levels
@@ -291,7 +303,8 @@ data RegionKnowledge = RegionKnowledge
   deriving stock (Eq, Show)
 
 -- | Build the answer from a plan and the answers of 'planTiles', in order. 'Nothing' when the answers
--- do not match the plan's tiles in number.
+-- do not match the plan's tiles in number, or when a class of the plan evaluates no level: the plan of a
+-- region outside the supported coordinates over a function source.
 assembleRegionKnowledge ∷ KnowledgePlan → [CellKnowledge] → Maybe RegionKnowledge
 assembleRegionKnowledge kp answers0 = do
   (classRuns, rest) ← takeClasses (kpClasses kp) answers0
@@ -305,6 +318,7 @@ assembleRegionKnowledge kp answers0 = do
   pure (RegionKnowledge (kpRegion kp) classes (if length classes == 1 then [] else columns))
   where
     takeClasses [] answers = Just ([], answers)
+    takeClasses (ClassPlan _ [] : _) _ = Nothing
     takeClasses (ClassPlan _ pieces : more) answers = do
       (runs, rest) ← takePieces pieces answers
       (others, rest') ← takeClasses more rest

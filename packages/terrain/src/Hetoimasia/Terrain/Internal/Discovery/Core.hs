@@ -28,10 +28,21 @@
 module Hetoimasia.Terrain.Internal.Discovery.Core
   ( -- * Environment
     Env (..)
+  , EnvGround (..)
+  , Recipe (..)
   , mkEnv
+  , mkFunctionEnv
   , envLimits
   , envSharedBytes
-  , envConnectivity
+  , envRecipe
+  , recipeM
+  , GroundChunk
+  , groundChunk
+  , groundChunkPockets
+  , Ground
+  , noGround
+  , withChunk
+  , groundRegions
 
     -- * Failures
   , Integrity (..)
@@ -114,6 +125,7 @@ module Hetoimasia.Terrain.Internal.Discovery.Core
   , floorRun
   , cellNow
   , cellUnder
+  , sourceCellOf
   , openingsOf
   , cellOpenings
   , nodeOf
@@ -164,14 +176,14 @@ import Data.Int (Int8)
 import Data.Word (Word64, Word8)
 import Control.Monad (forM, forM_, join, unless, when)
 import Data.List (sort, sortOn)
-import Hetoimasia.Terrain.Cell (Cell (..), Column (..), ZRange, cellOccupant, cellShapeKey, cornerCell, mkZRange)
-import Hetoimasia.Terrain.Changes (CellReplacement (..), Replacement (..), narrowedCell, observationStale, resolveReplacements)
+import Hetoimasia.Terrain.Cell (Cell (..), Column (..), MaterialId, ZRange, cellOccupant, cellShapeKey, cornerCell, mkZRange)
+import Hetoimasia.Terrain.Changes (CellReplacement (..), Replacement (..), narrowedCell, observationStaleOver, resolveReplacementsOver)
 import qualified Hetoimasia.Terrain.Internal.Changes as Retention
 import Hetoimasia.Terrain.Internal.Changes (Rewrite (..), retainFinal)
 import Hetoimasia.Terrain.Internal.Cell (bottomLevel, topExclusive)
 import Hetoimasia.Terrain.Changes (emptyChanges)
 import Hetoimasia.Terrain.Internal.Shape (CornerMask, ShapeKey, allShapeKeys, cornerMaskValue, resolveCorner)
-import Hetoimasia.Terrain.Coordinate (TileCoord (..), axisValue, translateTile)
+import Hetoimasia.Terrain.Coordinate (LocalCoord, RegionCoord, TileCoord (..), axisValue, decomposeTile, localX, localY, localZ, translateTile)
 import Hetoimasia.Terrain.Internal.Connectivity.Index
   ( Across (..)
   , AcrossKind (..)
@@ -195,7 +207,9 @@ import Hetoimasia.Terrain.Internal.Discovery.Limits
 import Hetoimasia.Terrain.Internal.Discovery.Records
 import Hetoimasia.Terrain.Internal.Discovery.Volume (solidAdded, voidAdded, voidsOverlap)
 import Hetoimasia.Terrain.Internal.Discovery.Work (Piece (..), WorkFetch (..), WorkKey (..), WorkLookup (..), WorkProvider (..), WorkRecord, backingProvider, emptyBacking, workBytes, workKeyBytes)
-import Hetoimasia.Terrain.Internal.Source (Source)
+import Hetoimasia.Terrain.Internal.Generated (Chunks, GeneratedSource, HeldSource (..), PackedChunk, chunkRegion, generatedHighest, generatedLowest, generatedMaterialList, generatedSky, groundCellAt, heldRegions, holdChunk, noChunks)
+import Hetoimasia.Terrain.Internal.Pockets (CellClass (..), ChunkPockets, PocketId (..), Pocket (..), cellClass, chunkPockets, pocketList)
+import Hetoimasia.Terrain.Internal.Source (Source, sourceMaterialList)
 import Hetoimasia.Terrain.Geometry (FaceKind (..))
 import Hetoimasia.Terrain.Shape (Side (..))
 import Hetoimasia.Terrain.Opening
@@ -225,26 +239,98 @@ import Hetoimasia.Terrain.Residency (ArenaId, Revision (..))
 -- ---------------------------------------------------------------------------
 -- Environment
 
--- | The immutable inputs of every operation: the validated source, the
--- connectivity compiled from that same source, and the validated limits. The
--- later owner pairs a source with its own compilation; this slice cannot check
--- that, so the pairing is the caller's contract.
+-- | The immutable inputs of every operation: the untouched ground and the validated limits.
 data Env = Env
-  { envSource ∷ !Source
-  , envConn ∷ !Connectivity
+  { envGround ∷ !EnvGround
   , envLimitsField ∷ !DiscoveryLimits
-  , envMembers ∷ !(IntMap IntSet)
-  -- ^ The ordered members of every class, built once with the environment.
+  }
+
+-- | Where untouched ground comes from: a recipe with its compiled connectivity, or a function source
+-- with the chunks its caller has supplied. The two of a function source carry one brand, so the
+-- ground of one source cannot be read as another's.
+data EnvGround
+  = RecipeGround !Recipe
+  | ∀ s. FunctionGround !(GeneratedSource s) !(Ground s)
+
+-- | A recipe: the validated source, the connectivity compiled from that same source, and the ordered
+-- members of every class, built once with the environment. The later owner pairs a source with its own
+-- compilation; this slice cannot check that, so the pairing is the caller's contract.
+data Recipe = Recipe
+  { recipeSource ∷ !Source
+  , recipeConn ∷ !Connectivity
+  , recipeMembers ∷ !(IntMap IntSet)
   }
 
 -- | Pair a source with its compiled connectivity and validated limits.
 mkEnv ∷ DiscoveryLimits → Source → Connectivity → Env
-mkEnv limits source conn = Env source conn limits (memberIndex conn)
+mkEnv limits source conn = Env (RecipeGround (Recipe source conn (memberIndex conn))) limits
 
--- | The compiled connectivity the environment pairs with its source (for the package's own
--- region-level queries).
-envConnectivity ∷ Env → Connectivity
-envConnectivity = envConn
+-- | An environment over a function source and the ground its caller has supplied. Making it calls
+-- neither of the source's functions and compiles nothing: its cost does not depend on the world's size.
+-- The caller makes a new one whenever it supplies more ground; nothing is kept between operations.
+mkFunctionEnv ∷ DiscoveryLimits → GeneratedSource s → Ground s → Env
+mkFunctionEnv limits source ground = Env (FunctionGround source ground) limits
+
+-- | The recipe of a recipe environment.
+envRecipe ∷ Env → Maybe Recipe
+envRecipe env = case envGround env of
+  RecipeGround recipe → Just recipe
+  FunctionGround {} → Nothing
+
+-- | The recipe of the environment, for what only a recipe's history holds: a closure, the areas and
+-- boundaries it leaves and the readers of a whole compiled component. Refused over a function source.
+recipeM ∷ M Recipe
+recipeM = askEnv >>= maybe (corrupt RecipeOnly) pure . envRecipe
+
+-- | A packed chunk of a function source with its pockets, computed together once when it is made, so
+-- both carry the source's brand and the pockets are always this chunk's.
+data GroundChunk s = GroundChunk
+  { gcChunk ∷ !(PackedChunk s)
+  , gcPockets ∷ !ChunkPockets
+  , gcSky ∷ !(Map PocketId Bool)
+  -- ^ Whether each pocket touches open sky.
+  }
+
+type role GroundChunk nominal
+
+-- | Analyse a packed chunk of a source ("Hetoimasia.Terrain.Pockets".'Hetoimasia.Terrain.Pockets.chunkPockets'), once, for a
+-- caller to supply. It calls the sky-level function for the chunk's columns and those that border it; it never calls the chunk
+-- function.
+groundChunk ∷ GeneratedSource s → PackedChunk s → GroundChunk s
+groundChunk source chunk = GroundChunk chunk pockets (Map.fromList [(pocketId p, pocketTouchesSky p) | p ← pocketList pockets])
+  where
+    pockets = chunkPockets source chunk
+
+-- | The pockets of a supplied chunk.
+groundChunkPockets ∷ GroundChunk s → ChunkPockets
+groundChunkPockets = gcPockets
+
+-- | The chunks a caller has supplied, by region: the caller's own value, which an operation only reads.
+data Ground s = Ground !(Chunks s) !(Map RegionCoord (GroundChunk s))
+
+type role Ground nominal
+
+-- | No chunk supplied.
+noGround ∷ Ground s
+noGround = Ground noChunks Map.empty
+
+-- | Supply a chunk; one already supplied for its region is replaced.
+withChunk ∷ GroundChunk s → Ground s → Ground s
+withChunk gc (Ground chunks held) = Ground (holdChunk (gcChunk gc) chunks) (Map.insert (chunkRegion (gcChunk gc)) gc held)
+
+-- | The regions supplied, ascending.
+groundRegions ∷ Ground s → [RegionCoord]
+groundRegions (Ground chunks _) = heldRegions chunks
+
+-- | The materials the environment's source declares.
+declaredMaterials ∷ Env → [MaterialId]
+declaredMaterials env = case envGround env of
+  RecipeGround recipe → sourceMaterialList (recipeSource recipe)
+  FunctionGround source _ → generatedMaterialList source
+
+-- | Whether the environment reads a function source.
+isFunctionEnv ∷ Env → Bool
+isFunctionEnv = isNothing . envRecipe
 
 -- | The environment's limits.
 envLimits ∷ Env → DiscoveryLimits
@@ -252,9 +338,12 @@ envLimits = envLimitsField
 
 -- | The accounted bytes of the shared immutable source metadata the model reads:
 -- the compiled connectivity and the ordered member index built from it (32 bytes
--- a node), charged once per arena by the owner and never to a candidate.
+-- a node), charged once per arena by the owner and never to a candidate. A function source
+-- compiles nothing and shares none.
 envSharedBytes ∷ Env → Integer
-envSharedBytes env = statResultBytes (cStats (envConn env)) + 32 * statNodes (cStats (envConn env))
+envSharedBytes env = case envGround env of
+  RecipeGround recipe → statResultBytes (cStats (recipeConn recipe)) + 32 * statNodes (cStats (recipeConn recipe))
+  FunctionGround {} → 0
 
 -- ---------------------------------------------------------------------------
 -- Failures
@@ -289,6 +378,11 @@ data Integrity
     OversizedClass !Node
   | -- | A byte or size total that does not match the records.
     BadAccounting
+  | -- | A pocket its chunk does not have, or a pocket's name over a recipe.
+    UnknownPocket !PocketId
+  | -- | What only a recipe's history holds (a closure, its areas and boundaries, a compiled component's members), met over a
+    -- function source.
+    RecipeOnly
   deriving stock (Eq, Show)
 
 -- | The resource an operation could not fit.
@@ -362,15 +456,18 @@ data ReadSet = ReadSet
   -- ^ The ordered lookups; only a closure makes them.
   , readBounds ∷ ![((Boundary, Axis, Bool, Int64), Maybe Int64)]
   -- ^ The boundary lookups; only a closure and a rebuilt history's whole-source readers make them.
+  , readChunks ∷ ![RegionCoord]
+  -- ^ The supplied chunks of a function source it read ground from, ascending; none over a recipe. Ground is the caller's,
+  -- not the provider's, and a chunk read is not a record read.
   }
   deriving stock (Eq, Show)
 
--- | The answers an operation's state has read from the provider.
+-- | The answers an operation's state has read from the provider, and the chunks it read.
 readSetOf ∷ S → ReadSet
-readSetOf s = ReadSet (Map.toAscList (sCache s)) (Map.toAscList (sFloor s)) (Map.toAscList (sAreas s)) (Map.toAscList (sNext s)) (Map.toAscList (sBounds s))
+readSetOf s = ReadSet (Map.toAscList (sCache s)) (Map.toAscList (sFloor s)) (Map.toAscList (sAreas s)) (Map.toAscList (sNext s)) (Map.toAscList (sBounds s)) (Set.toAscList (sChunks s))
 
 noReads ∷ ReadSet
-noReads = ReadSet [] [] [] [] []
+noReads = ReadSet [] [] [] [] [] []
 
 -- | The resources one operation may use, each already the smaller of the
 -- validated limit and the caller's allowance.
@@ -394,6 +491,8 @@ data S = S
   , sAreas ∷ !(Map TileCoord (Maybe Area))
   , sNext ∷ !(Map (Maybe RecordKey) (Maybe (RecordKey, Record)))
   , sBounds ∷ !(Map (Boundary, Axis, Bool, Int64) (Maybe Int64))
+  , sChunks ∷ !(Set.Set RegionCoord)
+  -- ^ The supplied chunks read; never charged.
   , sBacking ∷ WorkProvider
   -- ^ The private records a closure preparation reads; empty for every other operation.
   , sWork ∷ !(Map WorkKey (Maybe WorkRecord))
@@ -414,7 +513,7 @@ data S = S
   }
 
 emptyS ∷ Caps → S
-emptyS = S Map.empty Map.empty Map.empty Map.empty Map.empty Map.empty (backingProvider emptyBacking) Map.empty Set.empty Map.empty Map.empty 0 0 0 0 0
+emptyS = S Map.empty Map.empty Map.empty Map.empty Map.empty Map.empty Set.empty (backingProvider emptyBacking) Map.empty Set.empty Map.empty Map.empty 0 0 0 0 0
 
 -- | The accounted candidate payload so far: the header and the staged entries.
 payloadNow ∷ S → Int
@@ -561,12 +660,20 @@ findBound kind axis up v = M $ \_ p s → case Map.lookup query (sBounds s) of
   where
     query = (kind, axis, up, v)
 
+-- | Run something that may need a chunk of a function source the caller has not supplied: the chunk, with the state as it was,
+-- when it does. The provider reads made before stay counted and the ground read stays traced.
+awaitingChunk ∷ M a → M (Either Lookup a)
+awaitingChunk (M f) = M $ \env p s → case f env p s of
+  Right (a, s') → Right (Right a, s')
+  Left (Failure (StopMissing k@(LookupChunk _)) reads' _ rs) → Right (Left k, s {sReads = reads', sChunks = sChunks s <> Set.fromList (readChunks rs)})
+  Left other → Left other
+
 -- | Run something that may not fit: 'Nothing', with the state as it was, when a resource stops it.
 attempt ∷ M a → M (Maybe a)
 attempt (M f) = M $ \env p s → case f env p s of
   Right (a, s') → Right (Just a, s')
-  -- the provider was asked for what was read before the stop, so those reads stay counted
-  Left (Failure (StopCapacity _ _) reads' _ _) → Right (Nothing, s {sReads = reads'})
+  -- the provider was asked for what was read before the stop, so those reads stay counted, and the ground read stays traced
+  Left (Failure (StopCapacity _ _) reads' _ rs) → Right (Nothing, s {sReads = reads', sChunks = sChunks s <> Set.fromList (readChunks rs)})
   Left other → Left other
 
 -- | The record of the least key above a key: one read, ignoring staged writes.
@@ -689,16 +796,27 @@ delRec key = stage key Nothing
 -- The forest
 
 -- | The implicit root of a node with no record: a source component is known
--- exactly when the compiled source calls it exterior; an air run, a narrowed
+-- exactly when the compiled source calls it exterior, and a pocket exactly when it touches open sky
+-- (which reads its chunk); an air run, a narrowed
 -- cell's void and a void born by a replacement are unknown (one reaching the top boundary is
--- made known by its own obligation).
+-- made known by its own obligation). Open sky is known.
 implicitRoot ∷ Node → M Root
 implicitRoot node = case node of
   SrcNode key → do
     env ← askEnv
-    case isExterior (envConn env) key of
-      Nothing → corrupt (UnknownComponent key)
-      Just ext → pure (Root 1 ext)
+    case envGround env of
+      RecipeGround recipe → case isExterior (recipeConn recipe) key of
+        Nothing → corrupt (UnknownComponent key)
+        Just ext → pure (Root 1 ext)
+      FunctionGround {} → corrupt (UnknownComponent key)
+  PocketNode pid → do
+    env ← askEnv
+    case envGround env of
+      RecipeGround _ → corrupt (UnknownPocket pid)
+      FunctionGround _ ground → do
+        gc ← suppliedChunk ground (pocketRegion pid)
+        maybe (corrupt (UnknownPocket pid)) (pure . Root 1) (Map.lookup pid (gcSky gc))
+  SkyNode → pure (Root 1 True)
   RunNode _ _ → pure (Root 1 False)
   CellNode _ _ → pure (Root 1 False)
   BornNode _ _ → pure (Root 1 False)
@@ -713,12 +831,16 @@ findRoot start = (\(node, root, _) → (node, root)) <$> walkToRoot start
 -- | 'findRoot' with the number of links walked. The chain is held to what 'retainedFromRecords' requires of it: a class a closure made
 -- known ends at a known root, and in a history with a closure a root counts at least two to the power of the links beneath it.
 walkToRoot ∷ Node → M (Node, Root, Int)
+-- open sky has no record and is asked for none: it is its own known root
+walkToRoot SkyNode = pure (SkyNode, Root 1 True, 0)
 walkToRoot start = do
   rebuilt ← askRebuilt
   go rebuilt (if rebuilt then maxClosureChain else maxLinkChain) Nothing start (0 ∷ Int)
   where
     go rebuilt limit named node depth
       | depth > limit = corrupt (ChainTooLong start)
+      -- no record names open sky, so no link leads to it
+      | node == SkyNode = corrupt (MalformedRecord (KeyLink start))
       | otherwise = do
           r ← getRec (KeyLink node)
           -- the first name met that says its class is known
@@ -734,14 +856,19 @@ walkToRoot start = do
             Just (RecChild parent) → go rebuilt limit known parent (depth + 1)
             Just _ → corrupt (MalformedRecord (KeyLink node))
 
--- | The result of joining two classes.
-data Joined = AlreadyJoined | Joined [Node]
+-- | The result of joining two classes: nothing to do, a join, or (for open sky, which is never
+-- joined) the other class made known. Each names the roots of the classes that became known.
+data Joined = AlreadyJoined | Joined [Node] | MarkedKnown [Node]
 
 -- | Join the classes of two nodes by size, the smaller beneath the larger and a
 -- tie broken by node order, so the result depends on the nodes alone. The new
 -- root is known when either was. The nodes of a class that became known are
--- returned.
+-- returned. Open sky is joined to nothing: a class that meets it is made known, as one that reaches
+-- the upper boundary of the world is, so nothing accumulates in a class of the sky.
 unionNodes ∷ Node → Node → M Joined
+unionNodes SkyNode SkyNode = pure AlreadyJoined
+unionNodes SkyNode other = meetsSky other
+unionNodes other SkyNode = meetsSky other
 unionNodes a b = do
   (ra, roa) <- findRoot a
   (rb, rob) <- findRoot b
@@ -755,6 +882,11 @@ unionNodes a b = do
       putRec (KeyLink lose) (RecChild win)
       putRec (KeyLink win) (RecRoot (Root size known))
       pure (Joined ([lose | known, not (rootKnown lr)] <> [win | known, not (rootKnown wr)]))
+
+meetsSky ∷ Node → M Joined
+meetsSky other = markKnown other >>= \case
+  [] → pure AlreadyJoined
+  newly → pure (MarkedKnown newly)
 
 -- | Make a node's class known (the removal reached the upper boundary).
 markKnown ∷ Node → M [Node]
@@ -787,22 +919,97 @@ runCell source (Just (RunValue body _)) = case body of
   BodyExact cell → cell
   BodySource → source
 
--- | What a tile holds now, given the run that covers its level, if any.
-cellUnder ∷ Env → TileCoord → Maybe (Int64, RunValue) → CellNow
-cellUnder env tile cover = CellNow (runCell source (snd <$> cover)) cover'
+-- | What a tile holds now, given its source cell and the run that covers its level, if any.
+cellUnderSource ∷ Cell → Maybe (Int64, RunValue) → CellNow
+cellUnderSource source cover = CellNow (runCell source (snd <$> cover)) cover'
   where
-    source = cellAt (envSource env) emptyChanges tile
     cover' = case cover of
       Just (_, RunValue (BodyMask _) _) | isNothing (cellOccupant source) → Nothing
       _ → cover
 
+-- | What a tile holds now, given the run that covers its level, if any. A run of air or of an exact
+-- cell fixes the cell whatever the ground under it, so the source cell is read only under any other
+-- run or none: over a function source that read can need a chunk.
+cellUnder ∷ TileCoord → Maybe (Int64, RunValue) → M CellNow
+cellUnder tile cover = case cover of
+  Just (_, RunValue BodyAir _) → pure (CellNow Air cover)
+  Just (_, RunValue (BodyExact cell) _) → pure (CellNow cell cover)
+  _ → (`cellUnderSource` cover) <$> sourceCellOf tile
+
 cellNow ∷ TileCoord → M CellNow
 cellNow tile@(TileCoord x y z) = do
-  env ← askEnv
   r ← floorRun (Column x y) (axisValue z)
-  pure $ cellUnder env tile $ case r of
+  cellUnder tile $ case r of
     Just (lo, hi, run) | axisValue z < hi → Just (lo, run)
     _ → Nothing
+
+-- | The untouched cell of a tile. Over a recipe it is the source's cell. Over a function source the
+-- stated levels and the column's sky level settle it where they can, as the kernel's reads do;
+-- otherwise it is read from the supplied chunk, and a chunk not supplied suspends the operation naming
+-- it. So does a column whose sky level is outside the stated levels, between them: no chunk of it can be
+-- supplied, since packing it fails ('Hetoimasia.Terrain.Generated.packChunk').
+sourceCellOf ∷ TileCoord → M Cell
+sourceCellOf tile@(TileCoord x y z) = do
+  env ← askEnv
+  case envGround env of
+    RecipeGround recipe → pure (cellAt (recipeSource recipe) emptyChanges tile)
+    FunctionGround source (Ground chunks _) →
+      case groundCellAt (HeldSource source chunks) emptyChanges (Column x y) (axisValue z) of
+        Right cell → do
+          when (readsChunk source tile) (noteChunk region)
+          pure cell
+        Left _ → stopWith (StopMissing (LookupChunk region))
+  where
+    (region, _) = decomposeTile tile
+
+-- | Whether the untouched cell of a tile is read from its chunk: it lies between the stated levels and
+-- below a sky level that is inside them.
+readsChunk ∷ GeneratedSource s → TileCoord → Bool
+readsChunk source (TileCoord x y z) = level >= lowest && level < highest && skyStated && level < sky
+  where
+    level = toInteger (axisValue z)
+    lowest = generatedLowest source
+    highest = generatedHighest source
+    sky = generatedSky source (Column x y)
+    skyStated = sky >= lowest && sky <= highest
+
+-- | Whether an untouched cell is open sky: at or above the highest stated level, or at or above its
+-- column's sky level when that is inside the stated levels. Below the lowest stated level a cell is
+-- solid, and the sky level is not asked for.
+openSkyAt ∷ GeneratedSource s → TileCoord → Bool
+openSkyAt source (TileCoord x y z) = level >= lowest && (level >= highest || (skyStated && level >= sky))
+  where
+    level = toInteger (axisValue z)
+    lowest = generatedLowest source
+    highest = generatedHighest source
+    sky = generatedSky source (Column x y)
+    skyStated = sky >= lowest && sky <= highest
+
+-- | A supplied chunk, read: the operation suspends naming it when it was not supplied.
+suppliedChunk ∷ Ground s → RegionCoord → M (GroundChunk s)
+suppliedChunk (Ground _ held) region = case Map.lookup region held of
+  Nothing → stopWith (StopMissing (LookupChunk region))
+  Just gc → gc <$ noteChunk region
+
+-- | Remember that a supplied chunk was read; it is not a provider read and is not charged.
+noteChunk ∷ RegionCoord → M ()
+noteChunk region = M (\_ _ s → Right ((), s {sChunks = Set.insert region (sChunks s)}))
+
+-- | The space of the void of an untouched cell of a function source that holds one: open sky, or the
+-- pocket its chunk's analysis puts it in.
+functionSpace ∷ GeneratedSource s → Ground s → TileCoord → M Node
+functionSpace source ground tile
+  | openSkyAt source tile = pure SkyNode
+  | otherwise = do
+      gc ← suppliedChunk ground region
+      case cellClass (gcPockets gc) (offset localX) (offset localY) (offset localZ) of
+        Just (InPocket pid) → pure (PocketNode pid)
+        Just OpenSky → pure SkyNode
+        _ → corrupt (ConnectionWithoutComponent tile)
+  where
+    (region, local) = decomposeTile tile
+    offset ∷ (LocalCoord → Word8) → Int
+    offset f = fromIntegral (f local)
 
 -- | The openings of a cell as the geometry sees it.
 cellOpenings ∷ Cell → CellOpenings
@@ -821,12 +1028,12 @@ occupiedNow = isJust . cellShapeKey . nowCell
 -- split and coalescing of the storage run that holds the cell. A cell no run covers has the void of
 -- the area that holds it, in a rebuilt history, and of its source component otherwise.
 nodeOf ∷ TileCoord → CellNow → Int → M (Maybe Node)
-nodeOf tile@(TileCoord x y z) now index = case nowRun now of
+nodeOf tile@(TileCoord x y _) now index = case nowRun now of
   Nothing → sourceNodeOf tile index
   Just (lo, RunValue body origin) → case body of
     BodyAir → pure (single (fromMaybe (RunNode col lo) origin))
-    BodyMask _ → pure (single (fromMaybe (CellNode col (axisValue z)) origin))
-    BodyExact _ → pure (single (fromMaybe (CellNode col (axisValue z)) origin))
+    BodyMask _ → single . (`fromMaybe` origin) <$> impliedNode tile
+    BodyExact _ → single . (`fromMaybe` origin) <$> impliedNode tile
     BodySource → case origin of
       Just o | index == 0 && hasVoid → pure (Just o)
       _ → sourceNodeOf tile index
@@ -837,17 +1044,33 @@ nodeOf tile@(TileCoord x y z) now index = case nowRun now of
       | index == 0 && hasVoid = Just node
       | otherwise = Nothing
 
+-- | The node a level's void has when its run names none: the level's own ('CellNode'), or, over a function source at a tile of
+-- open sky, open sky itself, so a void a replacement leaves in the sky stays open sky with no record naming it. Its cost: such a
+-- void is open sky, and known, even once placed solid boxes it in; knowledge is never lost in any case.
+impliedNode ∷ TileCoord → M Node
+impliedNode tile@(TileCoord x y z) = do
+  env ← askEnv
+  pure $ case envGround env of
+    FunctionGround source _ | openSkyAt source tile → SkyNode
+    _ → CellNode (Column x y) (axisValue z)
+
 -- | The node a tile's void has when no run covers it. A full block has no void and is never asked
--- for an area.
+-- for an area. Over a function source the void is open sky or its chunk's pocket.
 sourceNodeOf ∷ TileCoord → Int → M (Maybe Node)
 sourceNodeOf tile index = do
   env ← askEnv
-  case lookupVoid (envConn env) tile index of
-    InComponent key → do
-      rebuilt ← askRebuilt
-      area ← if rebuilt then findArea tile else pure Nothing
-      pure (Just (maybe (SrcNode key) areaNode area))
-    _ → pure Nothing
+  case envGround env of
+    RecipeGround recipe → case lookupVoid (recipeConn recipe) tile index of
+      InComponent key → do
+        rebuilt ← askRebuilt
+        area ← if rebuilt then findArea tile else pure Nothing
+        pure (Just (maybe (SrcNode key) areaNode area))
+      _ → pure Nothing
+    FunctionGround source ground → do
+      cell ← sourceCellOf tile
+      if index == 0 && not (null (cellComponents (cellOpenings cell)))
+        then Just <$> functionSpace source ground tile
+        else pure Nothing
 
 -- ---------------------------------------------------------------------------
 -- The connections of an edit
@@ -888,6 +1111,15 @@ inspectEdge hdr tile slot = do
           [] → pure (EdgeResult EdgeNone [])
       | otherwise → pure (EdgeResult EdgeNone [])
     Right nb → do
+      env ← askEnv
+      -- over a function source a face this cell does not open connects nothing, and its neighbour's ground is not asked for
+      if isFunctionEnv env && null [() | p ← portalsOn face ours, openingArea (portalOpening p) > 0]
+        then pure (EdgeResult EdgeNone [])
+        else inspectAcross tile me ours nb
+
+-- | The connections across one face of an edited cell to the neighbour beyond it.
+inspectAcross ∷ TileCoord → CellNow → CellOpenings → TileCoord → M EdgeResult
+inspectAcross tile me ours nb = do
       now ← cellNow nb
       let connections = connectCells tile ours nb (openingsOf now)
           pairs = nub [(componentRefIndex (connectionFrom c), componentRefIndex (connectionTo c)) | c ← connections]
@@ -896,12 +1128,16 @@ inspectEdge hdr tile slot = do
         then corrupt (ConnectionWithoutComponent nb)
         else do
           results ← mapM (uncurry unionNodes) nodes
-          let flips = concat [ns | Joined ns ← results]
+          let flips = concat ([ns | Joined ns ← results] <> [ns | MarkedKnown ns ← results])
               joined = not (null [() | Joined _ ← results])
+              marked = not (null [() | MarkedKnown _ ← results])
           pure $
             if null nodes
               then EdgeResult EdgeNone []
-              else if joined then EdgeResult EdgeJoined flips else EdgeResult EdgeAlready []
+              else
+                if joined
+                  then EdgeResult EdgeJoined flips
+                  else if marked then EdgeResult EdgeMarked flips else EdgeResult EdgeAlready []
 
 -- ---------------------------------------------------------------------------
 -- Candidates
@@ -1240,8 +1476,8 @@ stageEdit work decide env hdr prov0 allow tile@(TileCoord ax ay az) =
       let cover = case here of
             Just run@(_, hi, _) | hi > z → Just run
             _ → Nothing
-          source = cellAt (envSource env) emptyChanges tile
-          effective = runCell source ((\(_, _, run) → run) <$> cover)
+      held ← cellUnder tile ((\(lo, _, run) → (lo, run)) <$> cover)
+      let effective = nowCell held
       case decide effective of
         Nothing → pure Nothing
         Just payload → do
@@ -1253,7 +1489,12 @@ stageEdit work decide env hdr prov0 allow tile@(TileCoord ax ay az) =
           if tailSeq == maxBound then stopWith StopOverflow else pure ()
           born ← if hReplaced hdr then (\rev → Just (BornNode rev tile)) <$> nextContent hdr else pure Nothing
           above ← if z + 1 < topExclusive then floorRun col (z + 1) else pure Nothing
-          oldNode ← nodeOf tile (cellUnder env tile ((\(lo, _, run) → (lo, run)) <$> cover)) 0
+          oldNode ← nodeOf tile held 0
+          implied ← impliedNode tile
+          -- an exact cell's level returns to its source cell when the edit makes that cell, so it reads the source
+          exactSource ← case cover of
+            Just (_, _, RunValue (BodyExact _) _) → Just <$> sourceCellOf tile
+            _ → pure Nothing
           -- The run that ends at the level: the floor answer when the level is
           -- free, and one more lookup below a cell that starts its run.
           below ← case cover of
@@ -1274,12 +1515,13 @@ stageEdit work decide env hdr prov0 allow tile@(TileCoord ax ay az) =
               final = case payload of
                 ReplaceAir → Air
                 ReplaceMask mask → maybe Air (\(material, _) → cornerCell material mask) (cellOccupant effective)
-              body = case cover of
-                Just (_, _, RunValue (BodyExact _) _) → retainedBody (retainFinal source final)
-                _ → Just (case payload of ReplaceAir → BodyAir; ReplaceMask mask → BodyMask mask)
+              body = case exactSource of
+                Just source → retainedBody (retainFinal source final)
+                Nothing → Just (case payload of ReplaceAir → BodyAir; ReplaceMask mask → BodyMask mask)
               hasVoid = not (null (cellComponents (cellOpenings final)))
               airAbove = [airNode col lo run | (lo, _, run@(RunValue BodyAir _)) ← aboveRun]
-              named node = if node == CellNode col z then Nothing else Just node
+              -- a run names its void only when its key does not imply it, so no run names open sky ('impliedNode')
+              named node = if node == implied then Nothing else Just node
           -- the level's own source void is looked up only where the answer decides the run: a level
           -- that reads its source cell and keeps the void it held
           sourceNode ← if isNothing body && hasVoid && isJust oldNode then sourceNodeOf tile 0 else pure Nothing
@@ -1291,13 +1533,15 @@ stageEdit work decide env hdr prov0 allow tile@(TileCoord ax ay az) =
                       -- after a closure a void with none to keep may lie where one was cut apart:
                       -- it is a class of its own until discovery reaches it through its faces
                       beside = if hRebuilt hdr && isNothing oldNode then [] else airBelow <> airAbove
-                   in (Just node, Just (PieceAir node), [n | n ← beside <> maybe [] pure oldNode, n /= node])
+                      -- air left in open sky is the sky: the level reads its source cell, which is that air
+                      piece = if node == SkyNode then Nothing else Just (PieceAir node)
+                   in (Just node, piece, [n | n ← beside <> maybe [] pure oldNode, n /= node])
                 Just other
                   | hasVoid →
                       let keeps = isJust cover || hReplaced hdr
                           node = case oldNode of
                             Just x | keeps → x
-                            _ → fromMaybe (CellNode col z) born
+                            _ → fromMaybe implied born
                           absorbed = case oldNode of
                             Just x | not keeps → [x]
                             _ → []
@@ -1312,7 +1556,7 @@ stageEdit work decide env hdr prov0 allow tile@(TileCoord ax ay az) =
                         then (sourceNode, Nothing, [])
                         else (Just x, Just (PieceRun (RunValue BodySource (Just x))), [])
                   | otherwise →
-                      let node = fromMaybe (CellNode col z) born
+                      let node = fromMaybe implied born
                        in (Just node, Just (PieceRun (RunValue BodySource (Just node))), [])
               pieces =
                 sortOn
@@ -1346,6 +1590,7 @@ stageEdit work decide env hdr prov0 allow tile@(TileCoord ax ay az) =
           pure (Just (flips <> gained, joins))
     joinFlips AlreadyJoined = ([], 0)
     joinFlips (Joined ns) = (ns, 1)
+    joinFlips (MarkedKnown ns) = (ns, 0)
     finish s flips joins = do
       authority ← nextAuthority (hAuthority hdr) True flips
       let (writes, grown) = settleWrites s
@@ -1408,7 +1653,7 @@ stageReplacement env hdr prov allow entries = fst (stageReplacementTraced env hd
 
 -- | 'stageReplacement' and the records the provider answered it, whatever the outcome.
 stageReplacementTraced ∷ Env → Header → Provider → Allowance → [CellReplacement] → (Either Refusal PlaceOutcome, ReadSet)
-stageReplacementTraced env hdr prov0 allow entries = case resolveReplacements (envSource env) entries of
+stageReplacementTraced env hdr prov0 allow entries = case resolveReplacementsOver (declaredMaterials env) entries of
   Nothing → (Right PlaceInvalid, noReads)
   Just resolved → case runM (placeM env hdr (sortOn replaceTile resolved)) env prov (emptyS caps {capRetained = maxBound}) of
     Left (Failure (StopCapacity cap _) _ _ rs) → (Left (uncurry (CapacityBlocked cap) (figures cap)), placeFacts rs)
@@ -1493,17 +1738,19 @@ data Change = Change
 placeM ∷ Env → Header → [CellReplacement] → M (Either Early Placed)
 placeM env hdr entries = do
   nows ← mapM (cellNow . replaceTile) entries
-  let source = envSource env
+  let declared = declaredMaterials env
       pairs = zip entries nows
       changes = [Change e now | (e, now) ← pairs, replaceFinal e /= nowCell now]
-  if any (\(e, now) → observationStale source e (nowCell now)) pairs
+  if any (\(e, now) → observationStaleOver declared e (nowCell now)) pairs
     then pure (Left (Decided PlaceStale))
     else
       if null changes
         then pure (Left (Decided PlaceUnchanged))
         else do
+          -- over a function source a replacement never rebuilds, so nothing is put to the detour test: a void that
+          -- survives keeps its space, whatever the new solid cuts
           certified ←
-            if any (\c → solidAdded (cellShapeKey (nowCell (chNow c))) (cellShapeKey (replaceFinal (chEntry c)))) changes
+            if not (isFunctionEnv env) && any (\c → solidAdded (cellShapeKey (nowCell (chNow c))) (cellShapeKey (replaceFinal (chEntry c)))) changes
               then certify (map replaceTile entries) changes
               else pure True
           let needed = length [() | c ← changes, cellShapeKey (nowCell (chNow c)) /= cellShapeKey (replaceFinal (chEntry c))]
@@ -1772,19 +2019,22 @@ stagePlacement env hdr changes = do
 -- the body; a level that equals its source cell holds a run only to name a void that the source does not
 -- already imply.
 levelOf ∷ Env → Revision → Change → M Level
-levelOf env born (Change e now) = do
+levelOf _ born (Change e now) = do
   oldNode ← nodeOf tile now 0
+  source ← sourceCellOf tile
+  implied ← impliedNode tile
   let kept = case oldNode of
         Just held | voidsOverlap (cellShapeKey old) (cellShapeKey final) → Just held
         _ → Nothing
       node = if hasVoid then Just (fromMaybe (BornNode born tile) kept) else Nothing
       gain = isJust kept && voidAdded (cellShapeKey old) (cellShapeKey final)
+      -- a void kept from open sky is named by its run's key alone ('impliedNode'): no record names the sky
       perLevel body = case node of
-        Just n | n /= CellNode col level → Just (PieceRun (RunValue body (Just n)))
+        Just n | n /= implied → Just (PieceRun (RunValue body (Just n)))
         _ → Just (PieceRun (RunValue body Nothing))
   -- the level's own source void is looked up only where the answer decides the run
   piece ← case retainedBody (retainFinal source final) of
-    Just BodyAir → pure (PieceAir <$> node)
+    Just BodyAir → pure (if node == Just SkyNode then Nothing else PieceAir <$> node)
     Just body → pure (perLevel body)
     Nothing
       | isNothing node → pure Nothing
@@ -1793,12 +2043,9 @@ levelOf env born (Change e now) = do
           pure (if node == sourceNode then Nothing else Just (PieceRun (RunValue BodySource node)))
   pure (Level tile piece gain oldNode)
   where
-    tile@(TileCoord x y z) = replaceTile e
-    col = Column x y
-    level = axisValue z
+    tile = replaceTile e
     old = nowCell now
     final = replaceFinal e
-    source = cellAt (envSource env) emptyChanges tile
     hasVoid = not (null (cellComponents (cellOpenings final)))
 
 -- | Rewrite the runs of one column for the levels a replacement changes, in one diff: the old runs that
@@ -1848,7 +2095,9 @@ data Step
   | -- | At least one structural update, with why the batch stopped.
     Progress !Candidate !Halt
   | -- | Not even one update could be made: the first inspection needs a record
-    -- the provider has not supplied. The obligation is intact.
+    -- the provider has not supplied. The obligation is intact. Over a function source, an inspection
+    -- that needs a chunk the caller has not supplied stalls the whole batch, however many inspections
+    -- before it finished.
     Stalled !Lookup
   deriving stock (Eq, Show)
 
@@ -1877,8 +2126,8 @@ stepDiscovery ∷ Env → Header → Provider → Allowance → Either Refusal S
 stepDiscovery env hdr prov allow = fst (stepDiscoveryTraced env hdr prov allow)
 
 -- | 'stepDiscovery' and the records the provider answered it. For 'Progress', the records of the inspections the batch
--- completed (what its candidate was computed from); for 'Stalled', those the first inspection resolved before the one it waits
--- for; empty otherwise. The outcome is exactly 'stepDiscovery''s.
+-- completed (what its candidate was computed from); for 'Stalled', those the batch resolved before the one it waits
+-- for, with the chunks it read; empty otherwise. The outcome is exactly 'stepDiscovery''s.
 stepDiscoveryTraced ∷ Env → Header → Provider → Allowance → (Either Refusal Step, ReadSet)
 stepDiscoveryTraced env hdr0 prov0 allow
   | hHead hdr0 == hTail hdr0 = (Right Idle, noReads)
@@ -1892,11 +2141,15 @@ stepDiscoveryTraced env hdr0 prov0 allow
       | accUpdates acc >= batch = conclude acc HaltBatchFull noReads
       | hHead (accHeader acc) == hTail (accHeader acc) = conclude acc HaltDrained noReads
       | otherwise = case runM (inspectHead (accHeader acc)) env prov (accS acc) of
+          -- ground a batch needs and was not given stops the whole batch, its finished inspections included: retried from the
+          -- same header with the chunk supplied, it gives the result it would have given with the chunk there from the start
+          Left (Failure (StopMissing k@(LookupChunk _)) _ _ rs) → (Right (Stalled k), rs)
           Left (Failure (StopMissing k) n peak rs) → conclude (counted n peak acc) (HaltSuspended k) rs
-          Left (Failure (StopCapacity cap _) n peak _) → conclude (counted n peak acc) (HaltCapacity cap) noReads
-          Left (Failure (StopCorrupt i) _ _ _) → (Left (Corrupt i), noReads)
-          Left (Failure StopOverflow _ _ _) → (Left AuthorityOverflow, noReads)
-          Left (Failure (StopWork _) _ _ _) → (Left (Corrupt BadAccounting), noReads)
+          Left (Failure (StopCapacity cap _) n peak rs) → conclude (counted n peak acc) (HaltCapacity cap) rs
+          -- a refusal keeps no provider answer, but the ground the batch read stays traced
+          Left (Failure (StopCorrupt i) _ _ rs) → (Left (Corrupt i), chunksOnly rs)
+          Left (Failure StopOverflow _ _ rs) → (Left AuthorityOverflow, chunksOnly rs)
+          Left (Failure (StopWork _) _ _ rs) → (Left (Corrupt BadAccounting), chunksOnly rs)
           Right ((nextHeader, retired, result), s') →
             loop
               acc
@@ -1910,12 +2163,16 @@ stepDiscoveryTraced env hdr0 prov0 allow
                 , accPeak = max (accPeak acc) (sPeak s')
                 }
     counted n peak acc = acc {accAttempted = max n (accAttempted acc), accPeak = max peak (accPeak acc)}
+    -- the provider's answers are those of the inspections the result keeps; the ground read is every chunk the batch read, the
+    -- inspection that stopped it included
     conclude acc halt failed
       | accUpdates acc == 0 = case halt of
           HaltSuspended k → (Right (Stalled k), failed)
-          HaltCapacity cap → (Left (uncurry (CapacityBlocked cap) (capacityFigures WorkEdge limits caps cap)), noReads)
+          HaltCapacity cap → (Left (uncurry (CapacityBlocked cap) (capacityFigures WorkEdge limits caps cap)), chunksOnly failed)
           _ → (Right Idle, noReads)
-      | otherwise = (build acc halt, readSetOf (accS acc))
+      | otherwise = (build acc halt, withChunks (readSetOf (accS acc)) failed)
+    withChunks rs failed = rs {readChunks = Set.toAscList (Set.fromList (readChunks rs <> readChunks failed))}
+    chunksOnly failed = noReads {readChunks = readChunks failed}
     build acc halt = do
       let s = accS acc
           (writes, grown) = settleWrites s
@@ -2112,6 +2369,10 @@ retainedFromRecords h entries = do
     nodeAllowed node = case node of
       BornNode born _ → hReplaced h && generation born
       RebuiltNode born _ _ → hRebuilt h && generation born
+      -- a replay has no source to ask, so a pocket's name is checked for its shape alone
+      PocketNode pid → pocketNameValid pid
+      -- no record names open sky
+      SkyNode → False
       _ → True
     -- every void is opened by an edit, which advances the content revision first
     generation born = born > Revision 0 && born <= authContent (hAuthority h)
@@ -2281,6 +2542,9 @@ implicitlyHeld name = case name of
   SrcNode source → memberBoxes source (`anyBox` (heldAs name . boxTile))
   BornNode _ _ → pure False
   RebuiltNode {} → pure False
+  -- only a closure makes a rebuilt history, and none runs over a function source
+  PocketNode _ → pure False
+  SkyNode → pure False
 
 -- | Whether some grid box of a range passes, asked in order and no further than the first that does.
 anyBox ∷ CellRange → (BoxKey → M Bool) → M Bool
@@ -2293,19 +2557,22 @@ anyBox range test = go (rangeLowest range)
           upper ← boxUpper range box
           maybe (pure False) go (followingBox range box upper)
 
--- | The compiled component a key names, refused when it names none.
+-- | The compiled component a key names, refused when it names none. A function source compiles
+-- nothing, so over one every key names none.
 knownComponent ∷ ComponentKey → M ()
 knownComponent key = do
   env ← askEnv
-  maybe (corrupt (UnknownComponent key)) (const (pure ())) (isExterior (envConn env) key)
+  case envGround env of
+    RecipeGround recipe → maybe (corrupt (UnknownComponent key)) (const (pure ())) (isExterior (recipeConn recipe) key)
+    FunctionGround {} → corrupt (UnknownComponent key)
 
 -- | Whether some member box of a component passes, sought one at a time in the member index, so
 -- an early answer or a refusal pays only for the members it reached.
 memberBoxes ∷ ComponentKey → (CellRange → M Bool) → M Bool
 memberBoxes key test = do
   knownComponent key
-  env ← askEnv
-  let go from = case componentMemberFrom (envConn env) (envMembers env) key from of
+  recipe ← recipeM
+  let go from = case componentMemberFrom (recipeConn recipe) (recipeMembers recipe) key from of
         Nothing → pure False
         Just (found, Nothing) → go (found + 1)
         Just (found, Just range) →
@@ -2324,10 +2591,11 @@ queryCellClass env prov tile = runQuery env prov $ do
 -- | Whether a tile is currently air by removal. A narrowed cell still holds solid
 -- and is not removed.
 queryRemoved ∷ Env → Provider → TileCoord → Observed Bool
-queryRemoved env prov tile = runQuery env prov $ do
-  now ← cellNow tile
-  pure $ case nowRun now of
-    Just (_, RunValue BodyAir _) → True
+queryRemoved env prov (TileCoord x y z) = runQuery env prov $ do
+  -- the floor run alone decides it: only an air run that covers the level removed it, so no ground is read
+  r ← floorRun (Column x y) (axisValue z)
+  pure $ case r of
+    Just (_, hi, RunValue BodyAir _) → axisValue z < hi
     _ → False
 
 -- | The cell a tile holds, resolved from the source and the retained runs alone. It is the cell
@@ -2343,13 +2611,18 @@ queryResolvedCell env prov tile = runQuery env prov (nowCell <$> cellNow tile)
 -- when its surviving void has at least one class ('queryComponentParts') and every
 -- one is known.
 queryComponentKnown ∷ Env → Provider → ComponentKey → Observed Bool
-queryComponentKnown env prov key = runQuery env prov $
+queryComponentKnown env prov key = runQuery env prov $ do
+  noComponentsOver env key
   if answersFromTerrain prov
     then do
       -- the first unknown part settles the answer
       parts ← survivingParts (not . partKnown) key
       pure (not (null parts) && all partKnown parts)
     else nodeKnown (SrcNode key)
+
+-- | A function source has no compiled component for a whole-component reader to name.
+noComponentsOver ∷ Env → ComponentKey → M ()
+noComponentsOver env key = when (isFunctionEnv env) (corrupt (UnknownComponent key))
 
 -- | Whether a whole-component reader walks what survives: a replacement, certified or not, can
 -- consume a void or give a reopened one a new class, so the compiled source no longer says.
@@ -2362,7 +2635,8 @@ answersFromTerrain prov = providerRebuilt prov || providerReplaced prov
 -- replacement has one class for the component, which is answered by one root lookup; a certified
 -- replacement can consume a void or give a reopened one a new class.
 queryComponentParts ∷ Env → Provider → ComponentKey → Observed [Node]
-queryComponentParts env prov key = runQuery env prov $
+queryComponentParts env prov key = runQuery env prov $ do
+  noComponentsOver env key
   if answersFromTerrain prov
     then do
       parts ← survivingParts (const False) key
@@ -2400,8 +2674,8 @@ rangeUpper r = (fromInteger (rangeXHi r), fromInteger (rangeYHi r), fromInteger 
 -- | The upper end of the grid box at a position inside a component's range.
 boxUpper ∷ CellRange → BoxKey → M (Int64, Int64, Int64)
 boxUpper range key = do
-  env ← askEnv
-  let upper axis = min (onAxis axis (rangeUpper range)) <$> nextCut (envConn env) providerBounds axis (keyAlong axis key)
+  recipe ← recipeM
+  let upper axis = min (onAxis axis (rangeUpper range)) <$> nextCut (recipeConn recipe) providerBounds axis (keyAlong axis key)
   (,,) <$> upper AxisX <*> upper AxisY <*> upper AxisZ
 
 -- | The box after one inside a range, in the order x, then y, then z.
@@ -2418,9 +2692,8 @@ followingBox range key (x1, y1, z1)
 -- | The part a box of a component holds, when its current void shares volume with the source's.
 partAt ∷ BoxKey → (Int64, Int64, Int64) → M (Maybe Part)
 partAt box upper = do
-  env ← askEnv
   let tile = boxTile box
-      source = cellShapeKey (cellAt (envSource env) emptyChanges tile)
+  source ← cellShapeKey <$> sourceCellOf tile
   now ← cellNow tile
   if voidsOverlap source (cellShapeKey (nowCell now))
     then
@@ -2436,8 +2709,8 @@ partAt box upper = do
 survivingParts ∷ (Part → Bool) → ComponentKey → M [Part]
 survivingParts settles key = do
   knownComponent key
-  env ← askEnv
-  let members from acc = case componentMemberFrom (envConn env) (envMembers env) key from of
+  recipe ← recipeM
+  let members from acc = case componentMemberFrom (recipeConn recipe) (recipeMembers recipe) key from of
         Nothing → pure acc
         Just (found, Nothing) → members (found + 1) acc
         Just (found, Just range) → boxes found range (rangeLowest range) acc
@@ -2508,6 +2781,8 @@ boundaryStart = BoundaryBox 0
 -- 'queryCell'. The whole description is the pages in order. After a replacement
 -- it answers from the current terrain instead ('rebuiltBoundary').
 queryKnownBoundary ∷ Env → Provider → ComponentKey → BoundaryCursor → Observed (Maybe BoundaryPage)
+queryKnownBoundary env prov key _
+  | isFunctionEnv env = runQuery env prov (corrupt (UnknownComponent key))
 queryKnownBoundary env prov key from
   | answersFromTerrain prov = runQuery env prov (Just <$> rebuiltBoundary key from)
 queryKnownBoundary env prov key cursor = runQuery env prov $ do
@@ -2520,7 +2795,8 @@ queryKnownBoundary env prov key cursor = runQuery env prov $ do
     else do
       let limit = limitBoundaryFaces (envLimitsField env)
       spend (ChargeOutput (boundaryPageBytes limit))
-      case componentBoundaryPage (envConn env) (envMembers env) key from limit of
+      recipe ← recipeM
+      case componentBoundaryPage (recipeConn recipe) (recipeMembers recipe) key from limit of
         Nothing → corrupt (UnknownComponent key)
         Just (faces, next, visited) → pure (Just (BoundaryPage faces (BoundaryBox <$> next) visited))
 
@@ -2537,8 +2813,9 @@ rebuiltBoundary ∷ ComponentKey → BoundaryCursor → M BoundaryPage
 rebuiltBoundary key from = do
   knownComponent key
   env ← askEnv
+  recipe ← recipeM
   let limit = limitBoundaryFaces (envLimitsField env)
-      memberFrom = componentMemberFrom (envConn env) (envMembers env) key
+      memberFrom = componentMemberFrom (recipeConn recipe) (recipeMembers recipe) key
   start ← case from of
     BoundaryBox 0 → pure (SearchFrom 0)
     BoundaryBox _ → corrupt BadCursor
@@ -2560,7 +2837,7 @@ rebuiltBoundary key from = do
                 let at = keyAlong axis (BoxKey z y x)
                 if at == keyAlong axis (rangeLowest range)
                   then pure True
-                  else (== at) <$> prevCut (envConn env) providerBounds axis at
+                  else (== at) <$> prevCut (recipeConn recipe) providerBounds axis at
           whole ← and <$> mapM origin [AxisX, AxisY, AxisZ]
           unless whole (corrupt BadCursor)
           pure (AtFace index range (BoxKey z y x) face)
@@ -2736,15 +3013,25 @@ knownVoid tile now = nodeOf tile now 0 >>= \case
 -- neighbour whose portal lies over the tile's solid face section, or the sky
 -- above the top level.
 solidKnown ∷ Env → TileCoord → CellNow → Bool → M Bool
-solidKnown _ tile now ownKnown
+solidKnown env tile now ownKnown
   | ownKnown = pure True
+  -- over a function source a face whose neighbour needs a chunk not supplied waits for the others: any one may show the solid exposed,
+  -- and only when none does is the chunk asked for
+  | isFunctionEnv env = eachFace Nothing cellFaces
   | otherwise = anyM exposedOn cellFaces
   where
+    eachFace missing [] = maybe (pure False) (stopWith . StopMissing) missing
+    eachFace missing (face : faces) = awaitingChunk (exposedOn face) >>= \case
+      Right True → pure True
+      Right False → eachFace missing faces
+      Left k → eachFace (Just (fromMaybe k missing)) faces
     ours = openingsOf now
     exposedOn face = case neighbourTile face tile of
       Left _
         | face == TopFace → pure (sum [openingArea (portalOpening p) | p ← portalsOn TopFace ours] < 1)
         | otherwise → pure False
+      -- over a function source a face the cell opens entirely exposes no solid, and its neighbour's ground is not asked for
+      Right _ | isFunctionEnv env && sum [openingArea (portalOpening p) | p ← portalsOn face ours] >= 1 → pure False
       Right nb → do
         other ← cellNow nb
         let theirs = openingsOf other

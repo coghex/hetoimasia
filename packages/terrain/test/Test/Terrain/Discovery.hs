@@ -1290,7 +1290,7 @@ boundarySpecs = describe "bounded boundary queries" $ do
 -- | A provider that answers only from a read set (nothing else is available): the page-resident store keeps a read set when it
 -- drops the pages it fetched, and answers the replayed operation from it.
 factsProvider ∷ ReadSet → Provider
-factsProvider (ReadSet rs fl _ _ _) =
+factsProvider (ReadSet rs fl _ _ _ _) =
   (recordProvider (retainedHeader (newRetained (ArenaId 1))) mempty)
     { fetchRecord = \k → maybe (Unavailable (LookupRecord k)) (maybe Absent Found) (lookup k rs)
     , fetchFloorRun = \c z → case lookup (c, z) fl of
@@ -1332,10 +1332,10 @@ readSetSpecs = describe "the read set: what the provider answered, never what th
   it "every record and floor answer of a read set is what the provider answered, for a batch, a stalled step and a removal" $ do
     forM_ states $ \rig → do
       let provider = rigProvider rig
-          (_, ReadSet rs fl _ _ _) = stepDiscoveryTraced (rigEnv rig) (retainedHeader (rigRetained rig)) provider fullAllowance
+          (_, ReadSet rs fl _ _ _ _) = stepDiscoveryTraced (rigEnv rig) (retainedHeader (rigRetained rig)) provider fullAllowance
       filter (not . answeredBy provider) rs `shouldBe` []
       filter (not . answeredFloorBy provider) fl `shouldBe` []
-    let (_, ReadSet rrs rfl _ _ _) = stageRemovalTraced (rigEnv rig0) (retainedHeader (rigRetained rig0)) (rigProvider rig0) fullAllowance (mustTile 9 0 5)
+    let (_, ReadSet rrs rfl _ _ _ _) = stageRemovalTraced (rigEnv rig0) (retainedHeader (rigRetained rig0)) (rigProvider rig0) fullAllowance (mustTile 9 0 5)
     rrs `shouldSatisfy` (not . null)
     filter (not . answeredBy (rigProvider rig0)) rrs `shouldBe` []
     filter (not . answeredFloorBy (rigProvider rig0)) rfl `shouldBe` []
@@ -1344,7 +1344,7 @@ readSetSpecs = describe "the read set: what the provider answered, never what th
     let crossings =
           [ (k, committed, staged)
           | rig ← states
-          , (Right (Progress c _), ReadSet rs _ _ _ _) ← [stepDiscoveryTraced (rigEnv rig) (retainedHeader (rigRetained rig)) (rigProvider rig) fullAllowance]
+          , (Right (Progress c _), ReadSet rs _ _ _ _ _) ← [stepDiscoveryTraced (rigEnv rig) (retainedHeader (rigRetained rig)) (rigProvider rig) fullAllowance]
           , (k, committed) ← rs
           , Just staged ← [lookup k (candidateWrites c)]
           , staged /= committed
@@ -1354,7 +1354,7 @@ readSetSpecs = describe "the read set: what the provider answered, never what th
     -- and the set holds the committed value in every one of them
     forM_ states $ \rig →
       case stepDiscoveryTraced (rigEnv rig) (retainedHeader (rigRetained rig)) (rigProvider rig) fullAllowance of
-        (Right (Progress _ _), ReadSet rs _ _ _ _) → filter (not . answeredBy (rigProvider rig)) rs `shouldBe` []
+        (Right (Progress _ _), ReadSet rs _ _ _ _ _) → filter (not . answeredBy (rigProvider rig)) rs `shouldBe` []
         _ → pure ()
   it "a suspended operation's read set replays it: the same suspension, no new fact, until every record is available" $ do
     -- a removal and a discovery step through a provider that withholds the records it has not been told about
