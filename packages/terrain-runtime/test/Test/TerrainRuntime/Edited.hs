@@ -400,6 +400,17 @@ heldWhileDelivering preparing regions = withService defaultConfig $ \svc → do
   sum . map snd <$> bankHeld svc >>= (`shouldBe` base)
   settleChecks svc
 
+-- | Between a read's cancellation and its drain: the census reports its charge, which the usage account agrees with, in an edited
+-- row that is no ghost (a ghost is a request withdrawn behind a running preparation, which other work waits on).
+cancelledCensus ∷ Service → IO ()
+cancelledCensus svc = do
+  census ← atomically (inspectCensusSTM svc)
+  [censusKind r | r ← censusRequests census, isEdited (censusKind r)] `shouldSatisfy` (not . null)
+  any censusGhost (censusRequests census) `shouldBe` False
+  atomically (usageSTM svc) >>= (`shouldBe` [])
+  where
+    isEdited = \case RecordEdited {} → True; _ → False
+
 -- | What a cancelled read's build still holds stays charged until the build has drained.
 cancelled ∷ Spec
 cancelled = describe "a cancelled read" $ do
@@ -421,8 +432,8 @@ cancelled = describe "a cancelled read" $ do
         -- decided; the read still holds the regions it names and what it has found, so its record stays charged
         sum . map snd <$> bankHeld svc >>= (`shouldBe` base + toInteger (chargeFor 2 + if preparing then 128 else 0))
         inspectInvariants svc >>= (`shouldBe` [])
-        -- between the cancellation and the drain the census still reports the read, and the usage account agrees
-        atomically (usageSTM svc) >>= (`shouldBe` [])
+        -- between the cancellation and the drain the census still reports the read, as no ghost, and the usage account agrees
+        cancelledCensus svc
         H.openGate firstRead
         waitDrain (backedAtRestSTM svc >>= check)
         sum . map snd <$> bankHeld svc >>= (`shouldBe` base)
@@ -446,7 +457,7 @@ cancelled = describe "a cancelled read" $ do
       -- the build still holds the four regions it was asked about: its record stays charged for all four
       sum . map snd <$> bankHeld svc >>= (`shouldBe` base + toInteger (chargeFor 4 + if preparing then 128 else 0))
       inspectInvariants svc >>= (`shouldBe` [])
-      atomically (usageSTM svc) >>= (`shouldBe` [])
+      cancelledCensus svc
       disarmGate gate
       openGate gate
       waitDrain (inspectRetainedChargesSTM svc >>= \(use, _) → check (toInteger use == base))
@@ -470,7 +481,7 @@ cancelled = describe "a cancelled read" $ do
       settledOf host >>= (`shouldBe` [Cancelled])
       sum . map snd <$> bankHeld svc >>= (`shouldBe` base + toInteger (chargeFor 2))
       inspectInvariants svc >>= (`shouldBe` [])
-      atomically (usageSTM svc) >>= (`shouldBe` [])
+      cancelledCensus svc
       disarmGate gate
       openGate gate
       -- the delivery ends after the read has left the table of gathers: wait for the bank itself

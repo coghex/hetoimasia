@@ -1122,8 +1122,9 @@ inspectCensusSTM svc = do
       edited req units =
         let prepares = isJust (endpointPrepare (reqEndpoint req))
          in RecordEdited (units - fromEnum prepares) prepares
-      -- a cancelled edited read stays charged while its build or delivery is outstanding: a row with no model record
-      editedRows = [RequestCensus 0 False False False True 0 (RecordEdited regions prepares) | (regions, prepares) ← Map.elems (editedOutstanding st)]
+      -- a cancelled edited read stays charged while its build or delivery is outstanding: a row with no model record, for its bytes;
+      -- it is no ghost, which names a request withdrawn behind a running preparation
+      editedRows = [RequestCensus 0 False False False False 0 (RecordEdited regions prepares) | (regions, prepares) ← Map.elems (editedOutstanding st)]
   pure
     ( Census
         (arenaRows False (stateArenas st) <> arenaRows True (stateRetiring st))
