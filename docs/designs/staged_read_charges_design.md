@@ -10,8 +10,8 @@ Design state: `ready`. The two figures are owner decisions of 2026-12-07 (D-1, D
 ## Slices
 
 - [x] SRC-1. Slim a staged read's waiting record — [#863]
-- [ ] SRC-2. Charge a read's record 256 bytes
-- [ ] SRC-3. Charge a column's answered runs
+- [x] SRC-2. Charge a read's record 384 bytes — [#864]
+- [x] SRC-3. Charge a column's answered runs — [#865]
 
 ## What was measured
 
@@ -80,33 +80,39 @@ One rule for the service's record of a read, in the retained bank:
 
 **128 + 128 × units + 96 × runs.**
 
-- **Units.** One for a cell, a surface, a cell's knowledge, a column and a regional snapshot, so
-  the record is charged 256 where it is charged 160 today. The edited read keeps #842's units: one
+- **Units.** Two for a cell, a surface, a cell's knowledge, a column and a regional snapshot, so
+  the record is charged 384 where it is charged 160 today, from admission until its answer is
+  settled. A settled record is charged as today: nothing for the four reads the model still
+  charges, 160 for a regional snapshot's until it is taken. The edited read keeps #842's units: one
   for each region named and one more for a preparing host.
 - **Runs.** A column only. From admission the charge counts the most runs the answer can hold:
   the levels asked, at most the returned-run limit (1,024). When the answer is staged it counts
-  the runs answered. When the answer is settled it counts none.
+  the runs answered. When the answer is settled it counts none. A stale answer is read again
+  under the admission count; if the bank cannot fund the rise, the read waits to be admitted
+  again, as when the model is busy.
 - The model's command record (128 + 32 per region demanded, staging bank) does not change.
 - No reader credit and no bank changes.
 
-Derivation: 96 is the kernel's bound for one answered run. 256 is two of the 128-byte units #842
-uses; with the model's 160 it covers the largest fixed record (304) and alone it covers a
-regional snapshot's (256), with nothing spare for a preparing host. A preparing host adds 24 bytes, inside the fixed part, so these reads
-need no separate charge for it. #842 needed one because the edited read's direct form stores the
+Derivation: 96 is the kernel's bound for one answered run. 384 is three of the 128-byte units
+#842 uses. Alone it covers the largest fixed record (304) with 80 bytes spare and a regional
+snapshot's (256) with 128. The model's command record pays for the model's own record of the
+request and is not counted towards this one. A preparing host adds 24 bytes, inside the fixed
+part, so these reads need no separate charge for it. #842 needed one because the edited read's direct form stores the
 answer in the record itself.
 
 ## Read by read
 
-Bytes the slimmed record keeps, direct / preparing, against its charge.
+Bytes the slimmed record keeps, direct / preparing, against the charge of the service's record
+alone. The model's command record is charged besides, unchanged.
 
 | Read | Kept | Charge | Before |
 | --- | ---: | ---: | ---: |
-| cell | 256 / 280 | 416 = 256 + 160 | 320 |
-| knowledge | 264 / 288 | 416 | 320 |
-| surface | 272 / 304 | 416 | 320 |
-| column, 1 level, 1 run | 352 / 376 | 512 = 256 + 96 + 160 | 320 |
-| column, 8,192 levels, 1,024 runs, 257 regions | at most 98,560 / 98,584 | 106,912 = 256 + 98,304 + 8,352 | 8,512 |
-| regional snapshot, 1 or 256 regions | 232 / 256 | 256 | 160 |
+| cell | 256 / 280 | 384 | 160 |
+| knowledge | 264 / 288 | 384 | 160 |
+| surface | 272 / 304 | 384 | 160 |
+| column, 1 level, 1 run | 352 / 376 | 480 = 384 + 96 | 160 |
+| column, 8,192 levels, 1,024 runs, 257 regions | at most 98,560 / 98,584 | 98,688 = 384 + 98,304 | 160 |
+| regional snapshot, 1 or 256 regions | 232 / 256 | 384 | 160 |
 
 A surface keeps the level of the top its answer found, so that an answer gone stale is asked
 for again with the demand its gather had found; a preparing host keeps it as one value, 8 bytes.
@@ -115,16 +121,24 @@ A regional snapshot keeps its footprint, which its charge becomes at settlement,
 8 bytes for both hosts: a preparing host's prepared value need not keep the snapshot. Its staged
 tag needs neither revision, since it is never computed again, so the record may come out smaller.
 
+SRC-3 adds to a column's record the count of runs it is charged for, one value of 8 bytes for
+both hosts: 264 / 288 and 96 for each run.
+
 The measured column fixture alternates stone and air; an air run is 72 bytes, so it would keep
 86,272 / 86,296.
 
 ## Decisions
 
-### D-1. A read's record is charged 256 bytes
+### D-1. A read's record is charged 384 bytes
 
-Owner, 2026-12-07 (option A, figure F1). The service's record of a cell, surface, knowledge,
-column or regional snapshot read is charged 256 bytes in the retained bank, one unit, where it
-was charged 160. The edited read keeps #842's units.
+Owner, 2026-12-07 (option A2, figure F1). The service's record of a cell, surface, knowledge,
+column or regional snapshot read is charged 384 bytes in the retained bank, two units, where it
+was charged 160, from admission until its answer is settled. The edited read keeps #842's units.
+
+It replaces the 256 chosen earlier the same day. That figure counted the model's 160 towards the
+service's record, but the model's charge pays for the model's own record. Alone, 256 is up to 48
+bytes less than a cell, knowledge or surface record keeps, and leaves a preparing host's regional
+snapshot nothing spare.
 
 ### D-2. A column is charged 96 bytes for each run
 
@@ -132,7 +146,7 @@ Owner, 2026-12-07 (option A, figure F2). A column read's record is charged 96 by
 at admission for the levels asked, at most 1,024; at staging for the runs answered; after
 settlement for none.
 
-Accepted with it: a column read of 1,024 or more levels reserves 98,560 bytes from admission
+Accepted with it: a column read of 1,024 or more levels reserves 98,688 bytes from admission
 until its answer is staged. The retained bank is 16 MiB, so about 170 such reads can be in flight
 together and the next is refused busy, as any request the bank cannot fund is. Before, nothing
 counted those bytes.
@@ -141,8 +155,8 @@ Unchanged by both: the model's command record, every reader credit and every ban
 have no separate charge for a preparing host.
 
 Not chosen: holding the reader credit until the grant, which changes the reader credit; keeping
-160, which the one-region reads fit after slimming with 24 to 64 bytes spare but a regional
-snapshot's record (256) does not.
+160, which no slimmed record fits; 384 for the four reads the model also charges and 256 for a
+regional snapshot, which leaves a preparing host's snapshot nothing spare.
 
 Not in this design: before its answer is staged, a request keeps its demand list, about 150 to
 240 bytes a region against the model's 32. #859 did not measure that state.
@@ -158,12 +172,13 @@ Each example asserts that the record keeps no more than this design's figure for
 comparison with the charge stays a printed report. If a record keeps more than its figure, stop
 and bring the breakdown. No open prerequisite.
 
-### SRC-2. Charge a read's record 256 bytes
+### SRC-2. Charge a read's record 384 bytes
 
 D-1. The examples for a cell, a surface, knowledge and a regional snapshot assert that the record
-fits its charge, for both hosts. Depends on SRC-1. The unit is #842's, which has merged.
+fits its own charge, the model's not counted, for both hosts. Depends on SRC-1. The unit is #842's, which has merged.
 
 ### SRC-3. Charge a column's answered runs
 
-D-2: reserve at admission, reduce at staging, release at settlement. The column examples assert
+D-2: reserve at admission, reduce at staging, release at settlement; a stale answer is read
+again under the admission count, waiting for the bank if it must. The column examples assert
 the fit at the smallest and largest request. Depends on SRC-2.
