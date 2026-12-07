@@ -445,6 +445,8 @@ data Stop
     StopOverflow
   | -- | A private record of a preparation the provider has not supplied.
     StopWork !WorkLookup
+  | -- | A step held to the retained limit once, against what it leaves ('netRetained'), would leave this many bytes.
+    StopRetained !Int
 
 -- | A stop with what the attempt had cost when it happened: the records the
 -- provider had been asked for and the peak accounted scratch. Both are read from
@@ -683,7 +685,23 @@ attempt (M f) = M $ \env p s → case f env p s of
   Right (a, s') → Right (Just a, s')
   -- the provider was asked for what was read before the stop, so those reads stay counted, and the ground read stays traced
   Left (Failure (StopCapacity _ _) reads' _ rs) → Right (Nothing, s {sReads = reads', sChunks = sChunks s <> Set.fromList (readChunks rs)})
+  Left (Failure (StopRetained _) reads' _ rs) → Right (Nothing, s {sReads = reads', sChunks = sChunks s <> Set.fromList (readChunks rs)})
   Left other → Left other
+
+-- | Run a step with the retained limit lifted, then hold the step to it once, against what the candidate leaves: a step that frees
+-- as much as it adds fits a limit already full, and one that grows past it is stopped naming the total it would leave
+-- ('StopRetained'), which a caller can fund. Every other figure is checked at each charge as before. Only a chunk's steps use it.
+netRetained ∷ M a → M a
+netRetained (M f) = M $ \env p s →
+  let caps = sCaps s
+   in case f env p s {sCaps = caps {capRetained = maxBound}} of
+        Left stop → Left stop
+        Right (a, s') →
+          let held = s' {sCaps = caps}
+              retained = capBase caps + snd (settleWrites held)
+           in if capRetained caps /= maxBound && retained > capRetained caps
+                then Left (failure (StopRetained retained) held)
+                else Right (a, held)
 
 -- | The record of the least key above a key: one read, ignoring staged writes.
 nextRecord ∷ Maybe RecordKey → M (Maybe (RecordKey, Record))
@@ -1468,6 +1486,7 @@ stageEdit work decide env hdr prov0 allow tile@(TileCoord ax ay az) =
     Left (Failure (StopCorrupt i) _ _ rs) → (Left (Corrupt i), rs)
     Left (Failure StopOverflow _ _ rs) → (Left AuthorityOverflow, rs)
     Left (Failure (StopWork _) _ _ rs) → (Left (Corrupt BadAccounting), rs)
+    Left (Failure (StopRetained _) _ _ rs) → (Left (uncurry (CapacityBlocked CapacityRetainedBytes) (editFigures CapacityRetainedBytes)), rs)
     Right (Nothing, s) → (Right EditNothing, readSetOf s)
     Right (Just (flips, joins), s) → (finish s flips joins, readSetOf s)
   where
@@ -1671,6 +1690,7 @@ stageReplacementTraced env hdr prov0 allow entries = case resolveReplacementsOve
     Left (Failure (StopCorrupt i) _ _ rs) → (Left (Corrupt i), placeFacts rs)
     Left (Failure StopOverflow _ _ rs) → (Left AuthorityOverflow, placeFacts rs)
     Left (Failure (StopWork _) _ _ rs) → (Left (Corrupt BadAccounting), placeFacts rs)
+    Left (Failure (StopRetained _) _ _ rs) → (Left (uncurry (CapacityBlocked CapacityRetainedBytes) (figures CapacityRetainedBytes)), placeFacts rs)
     Right (Left (Decided outcome), s) → (Right outcome, placeReadSet s)
     Right (Left (NeedsObligations n), s) → (Left (CapacityBlocked CapacityObligations (fromIntegral (pendingObligations hdr) + n) (limitPendingObligations limits)), placeReadSet s)
     Right (Right placed, s) → (finishPlace caps hdr s placed, placeReadSet s)
@@ -2114,8 +2134,9 @@ stageChunk env hdr prov allow region = fst (stageChunkTraced env hdr prov allow 
 stageChunkTraced ∷ Env → Header → Provider → Allowance → RegionCoord → (Either Refusal ChunkOutcome, ReadSet)
 stageChunkTraced env hdr prov0 allow region
   | not (isFunctionEnv env) = (Right ChunkOverRecipe, noReads)
-  | otherwise = case runM chunkM env prov (emptyS caps) of
-      Left (Failure (StopCapacity cap needed) _ _ rs) → (Left (uncurry (CapacityBlocked cap) (figures cap needed)), rs)
+  | otherwise = case runM (netRetained chunkM) env prov (emptyS caps) of
+      Left (Failure (StopCapacity cap _) _ _ rs) → (Left (uncurry (CapacityBlocked cap) (figures cap)), rs)
+      Left (Failure (StopRetained needed) _ _ rs) → (Left (CapacityBlocked CapacityRetainedBytes needed (capRetained caps)), rs)
       Left (Failure (StopMissing k) _ _ rs) → (Right (ChunkSuspended k), rs)
       Left (Failure (StopCorrupt i) _ _ rs) → (Left (Corrupt i), rs)
       Left (Failure StopOverflow _ _ rs) → (Left AuthorityOverflow, rs)
@@ -2127,10 +2148,8 @@ stageChunkTraced env hdr prov0 allow region
     prov = prov0 {providerRebuilt = hRebuilt hdr}
     caps = capsOf limits allow hdr
     -- staging a chunk is held to an edit's figures
-    figures CapacityObligations _ = (fromIntegral (pendingObligations hdr) + 1, limitPendingObligations limits)
-    -- the retained bytes the candidate would leave, which a caller can fund
-    figures CapacityRetainedBytes needed = (needed, capRetained caps)
-    figures cap _ = capacityFigures WorkRemoval limits caps cap
+    figures CapacityObligations = (fromIntegral (pendingObligations hdr) + 1, limitPendingObligations limits)
+    figures cap = capacityFigures WorkRemoval limits caps cap
     tailSeq = hTail hdr
     settleBit TopFace = settleTop
     settleBit BottomFace = settleBottom
@@ -2163,7 +2182,6 @@ stageChunkTraced env hdr prov0 allow region
                         Nothing → pure (settleBit face)
                         Just _ → corrupt (MalformedRecord (KeyProcessed across))
                   let faces = foldr (.|.) 0 work
-                  -- deletions are staged before writes, so the retained limit is held against what the candidate leaves
                   when wanted (delRec (KeyWanted region))
                   queued ←
                     if faces == 0
@@ -2202,10 +2220,9 @@ stageChunkTraced env hdr prov0 allow region
 -- | One structural update of a chunk's obligation: the next connecting pair of pockets across the face it compares (or that
 -- face alone, when no pair connects across it), or else the next pocket it settles. The obligation then moves on, or is retired
 -- when nothing is left. The pairs and the pockets are worked out from the two chunks' ground each time; the record keeps only
--- the position. The obligation's own write or deletion is staged before the update's, so the retained limit is held against
--- what the update leaves.
+-- the position. The update is held to the retained limit once, against what it leaves ('netRetained').
 inspectChunk ∷ Header → Word64 → ChunkTodo → M (Header, Bool, EdgeResult)
-inspectChunk hdr seqNo todo@(ChunkTodo region faces left at) = do
+inspectChunk hdr seqNo todo@(ChunkTodo region faces left at) = netRetained $ do
   unless (chunkTodoPlausible todo) (corrupt (MalformedRecord (KeyTodo seqNo)))
   askEnv >>= \e → case envGround e of
     RecipeGround _ → corrupt RecipeOnly
@@ -2234,10 +2251,10 @@ inspectChunk hdr seqNo todo@(ChunkTodo region faces left at) = do
             [] | index == 0 → pure (pure (EdgeResult EdgeNone []), 0, at + 1)
             _ → malformed
       let finished = left' == 0 && null (settlingFrom (fromIntegral at'))
+      result ← update
       if finished
         then delRec (KeyTodo seqNo)
         else putRec (KeyTodo seqNo) (RecChunkTodo todo {chunkTodoLeft = left', chunkTodoAt = at'})
-      result ← update
       pure (if finished then hdr {hHead = seqNo + 1} else hdr, finished, result)
 
 -- | Compare two pockets that connect across a chunk face, against the state now. Known space is never joined: when both are
@@ -2346,6 +2363,8 @@ stepDiscoveryTraced env hdr0 prov0 allow
           Left (Failure (StopMissing k@(LookupChunk _)) _ _ rs) → (Right (Stalled k), rs)
           Left (Failure (StopMissing k) n peak rs) → conclude (counted n peak acc) (HaltSuspended k) rs
           Left (Failure (StopCapacity cap _) n peak rs) → conclude (counted n peak acc) (HaltCapacity cap) rs
+          -- a chunk update held to the retained limit against what it leaves: refused alone, it names that total
+          Left (Failure (StopRetained needed) n peak rs) → concludeWith (Just needed) (counted n peak acc) (HaltCapacity CapacityRetainedBytes) rs
           -- a refusal keeps no provider answer, but the ground the batch read stays traced
           Left (Failure (StopCorrupt i) _ _ rs) → (Left (Corrupt i), chunksOnly rs)
           Left (Failure StopOverflow _ _ rs) → (Left AuthorityOverflow, chunksOnly rs)
@@ -2365,10 +2384,13 @@ stepDiscoveryTraced env hdr0 prov0 allow
     counted n peak acc = acc {accAttempted = max n (accAttempted acc), accPeak = max peak (accPeak acc)}
     -- the provider's answers are those of the inspections the result keeps; the ground read is every chunk the batch read, the
     -- inspection that stopped it included
-    conclude acc halt failed
+    conclude = concludeWith Nothing
+    concludeWith retained acc halt failed
       | accUpdates acc == 0 = case halt of
           HaltSuspended k → (Right (Stalled k), failed)
-          HaltCapacity cap → (Left (uncurry (CapacityBlocked cap) (capacityFigures WorkEdge limits caps cap)), chunksOnly failed)
+          HaltCapacity cap →
+            let figures = maybe (capacityFigures WorkEdge limits caps cap) (\needed → (needed, capRetained caps)) retained
+             in (Left (uncurry (CapacityBlocked cap) figures), chunksOnly failed)
           _ → (Right Idle, noReads)
       | otherwise = (build acc halt, withChunks (readSetOf (accS acc)) failed)
     withChunks rs failed = rs {readChunks = Set.toAscList (Set.fromList (readChunks rs <> readChunks failed))}
@@ -2676,6 +2698,7 @@ runQuery env prov m = case runM m env prov (emptyS caps) of
   Left (Failure (StopCapacity cap _) n _ _) → Observed (Left (QueryCapacity cap)) n
   Left (Failure StopOverflow n _ _) → Observed (Left (Inconsistent BadAccounting)) n
   Left (Failure (StopWork _) n _ _) → Observed (Left (Inconsistent BadAccounting)) n
+  Left (Failure (StopRetained _) n _ _) → Observed (Left (QueryCapacity CapacityRetainedBytes)) n
   where
     limits = envLimitsField env
     caps =
@@ -3308,6 +3331,7 @@ queryObligation env hdr prov seqNo
           | done > 1 && done < edgeCount → pure (Just Pending)
         -- a chunk's is unseen until its first update moves its position
         Just (RecChunkTodo todo)
+          | not (chunkTodoPlausible todo) → corrupt (MalformedRecord (KeyTodo seqNo))
           | chunkTodoLeft todo == compareBits (chunkTodoFaces todo) && chunkTodoAt todo == 0 → pure (Just Unseen)
           | otherwise → pure (Just Pending)
         Nothing → corrupt (MissingObligation seqNo)

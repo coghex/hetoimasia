@@ -442,6 +442,17 @@ replaySpec = describe "records and replay" $ do
     with (comparing 512) tail' `shouldBe` Left (MalformedRecord (KeyTodo (hTail h)))
     with (comparing maxBound) tail' `shouldBe` Left (MalformedRecord (KeyTodo (hTail h)))
     with (todoOf 0 0) tail' `shouldBe` Left (MalformedRecord (KeyTodo (hTail h)))
+    -- chunk (1, 1, 0) opens north onto chunk (1, 0, 0) and east onto chunk (2, 1, 0), each opening back: north is compared first,
+    -- so east can be left once north is done, never north once east is
+    let north = 2
+        middle left = [(KeyTodo (hTail h), RecChunkTodo (ChunkTodo (regionAt (1, 1, 0)) (north + east) left 0))]
+    with (middle (north + east)) tail' `shouldSatisfy` isRight
+    with (middle east) tail' `shouldSatisfy` isRight
+    with (middle north) tail' `shouldBe` Left (MalformedRecord (KeyTodo (hTail h)))
+    -- the obligation query holds a supplied obligation to the same rule
+    let impossible = RecChunkTodo (ChunkTodo (regionAt c0) east east 512)
+        supplying = (prov done) {fetchRecord = \k → if k == KeyTodo (hTail h) then Found impossible else fetchRecord (prov done) k}
+    observedValue (queryObligation env tail' supplying (hTail h)) `shouldBe` Left (Inconsistent (MalformedRecord (KeyTodo (hTail h))))
     -- a comparison with a chunk not processed: chunk 0 of a sealed cave opens east, and chunk 1 was never processed
     let alone = processAll (envsOf sealedAcross [c0, c1]) [c0] fresh
         ha = hdr alone
@@ -483,17 +494,37 @@ limitsSpec = describe "limits" $ do
         stateOf env (applied c asked) c0 `shouldBe` Right ChunkProcessed
         wantedOf env (applied c asked) `shouldBe` []
       other → expectationFailure (show other)
-  it "refuses a chunk whose record would overflow a retained limit already full, naming the bytes it would leave and the limit" $ do
+  it "refuses a chunk's staging or update that grows past a full retained limit, naming the total, which then funds it" $ do
+    -- the retained limit is exactly a figure
+    let limitAt bytes gen regions = envsWith (limitsWith (\given → given {specRetainedBytes = toInteger bytes})) gen regions
+        grown old new = hBytes (hdr new) - hBytes (hdr old)
+    -- staging: chunk 0 of a sealed cave alone records itself; chunk 1 beside it records itself and queues its comparison
     let env = envsOf sealedAcross [c0, c1]
         start = padded fresh
-        limit = headerBytes + hBytes (hdr start)
-        full = envsWith (limitsWith (\given → given {specRetainedBytes = toInteger limit})) sealedAcross [c0, c1]
-        -- chunk 0 opens east onto chunk 1, never processed: it records the chunk and queues nothing
-        grows = entryBytes (KeyProcessed (regionAt c0)) (RecProcessed 0)
-    case staged env c0 start of
-      Right (ChunkStaged c) → hBytes (hdr (applied c start)) `shouldBe` hBytes (hdr start) + grows
+        first = padded (processAll env [c0] fresh)
+    forM_ [(start, c0), (first, c1)] $ \(r, region) → do
+      let limit = headerBytes + hBytes (hdr r)
+          grows = grown r (process env region r)
+      grows `shouldSatisfy` (> 0)
+      staged (limitAt limit sealedAcross [c0, c1]) region r `shouldBe` Left (CapacityBlocked CapacityRetainedBytes (limit + grows) limit)
+      staged (limitAt (limit + grows) sealedAcross [c0, c1]) region r `shouldSatisfy` \case
+        Right (ChunkStaged _) → True
+        _ → False
+    -- an update: a known shaft open both ways asks for the chunks above and below in one settlement, and retires its obligation
+    let sky x y = if (x, y) == (9, 8) then 40 else 100
+        open = shapeGen "a shaft known from the side" 0 128 sky (carved [((8, 8, z), air) | z ← [32 .. 70]])
+        regions = [(0, 0, 1), (0, 0, 2)]
+        both = envsOf open regions
+        queued = padded (process both (0, 0, 1) fresh)
+        limit = headerBytes + hBytes (hdr queued)
+        grows = grown queued (drain both queued)
+        batchAt bytes = stepDiscovery (limitAt bytes open regions) (hdr queued) (prov queued) (allowed both)
+    pendingObligations (hdr queued) `shouldBe` 1
+    grows `shouldSatisfy` (> 0)
+    batchAt limit `shouldBe` Left (CapacityBlocked CapacityRetainedBytes (limit + grows) limit)
+    case batchAt (limit + grows) of
+      Right (Progress c _) → wantedOf both (applied c queued) `shouldBe` [c0, (0, 0, 2)]
       other → expectationFailure (show other)
-    staged full c0 start `shouldBe` Left (CapacityBlocked CapacityRetainedBytes (limit + grows) limit)
   it "drains a face of a hundred and more disjoint openings within the smallest scratch allowance" $ do
     -- single cells of air on the two sides of the face between chunks 0 and 1, never at one position
     let chequered = caves "a chequered face" ([(15, y, z) | y ← [0 .. 15], z ← [0 .. 12], even (y + z)] <> [(16, y, z) | y ← [0 .. 15], z ← [0 .. 12], odd (y + z)])
