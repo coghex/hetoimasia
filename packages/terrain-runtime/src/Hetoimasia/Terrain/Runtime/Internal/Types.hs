@@ -78,7 +78,16 @@ module Hetoimasia.Terrain.Runtime.Internal.Types
   , editedUnits
   , replacementRecordBytes
   , ReqPhase (..)
+  , StagedRead (..)
+  , stagedReadOf
+  , stagedReadPhase
+  , surfaceLevel
+  , stagedSurfaceLevel
   , Req (..)
+  , Ident (..)
+  , identOf
+  , reqLease
+  , reqArena
 
     -- * Inspection records (read-only, for verification)
   , RunningWork (..)
@@ -176,9 +185,9 @@ import Data.Word (Word64)
 import Hetoimasia.Foundation.Log (Logger)
 import Hetoimasia.Foundation.Worker (WorkerDefinition)
 import Hetoimasia.Terrain.Cell
-import Hetoimasia.Terrain.Coordinate (RegionCoord, TileCoord)
+import Hetoimasia.Terrain.Coordinate (RegionCoord, TileCoord, axisValue)
 import Hetoimasia.Terrain.Palette (Palette, PaletteError)
-import Hetoimasia.Terrain.Query (Occupied, QueryError, QueryLimits, Run)
+import Hetoimasia.Terrain.Query (Occupied (occupiedLevel), QueryError, QueryLimits, Run)
 import Hetoimasia.Terrain.Shape (CornerMask)
 import Hetoimasia.Terrain.Residency
   ( ArenaId (..)
@@ -925,15 +934,76 @@ data StagedWork
     -- is prepared again on the probe's result.
     StagedWriteProbe ![PageNo]
 
+-- | Where a request stands.
+--
+-- A READ'S ANSWER, ONCE STAGED, IS KEPT IN THE PHASE ITSELF, as one constructor of a cell, surface, knowledge, column or regional
+-- snapshot read ('stagedReadOf'): the content and knowledge revisions it was read at and ONE form of its delivery, the answer for a
+-- host that settles directly or the prepared settlement for one that prepares ('endpointPrepare'), never both. The request keeps no
+-- demand while it waits and a regional snapshot's command names no region; the command is kept, so a stale answer is computed again
+-- from it. A preparing host's surface keeps beside its settlement the level of the top its answer found, from which a stale one is
+-- admitted again with the demand its gather had found ('Hetoimasia.Terrain.Runtime.Internal.Core.demandAtLevel'). A regional
+-- snapshot, never computed again, keeps no revision and keeps its footprint, evaluated when it was staged, which its charge becomes
+-- at settlement.
 data ReqPhase
   = Waiting
   | StagedPhase !Staged
+  | -- | A read's answer, staged for a host that settles it directly: the content and knowledge revisions it was read at, and the answer.
+    ReadStaged {-# UNPACK #-} !Revision {-# UNPACK #-} !Revision !Answer
+  | -- | A read's answer, staged for a host that prepares its settlement: the revisions, and the prepared settlement.
+    ReadPrepared {-# UNPACK #-} !Revision {-# UNPACK #-} !Revision !PreparedSettlement
+  | -- | A surface's answer, staged for a host that prepares its settlement: the revisions, the prepared settlement, and the level of
+    -- the top its answer found (level 0 for a column with none).
+    SurfacePrepared {-# UNPACK #-} !Revision {-# UNPACK #-} !Revision !PreparedSettlement {-# UNPACK #-} !Int64
+  | -- | A regional snapshot, staged for a host that settles it directly: the answer and its footprint.
+    RegionalStaged !Answer {-# UNPACK #-} !Word64
+  | -- | A regional snapshot, staged for a host that prepares its settlement: the prepared settlement and the snapshot's footprint.
+    RegionalPrepared !PreparedSettlement {-# UNPACK #-} !Word64
   | -- | The host of a request whose command already decides its outcome (a replay, an identity conflict, an overtaken
     -- replacement) has been told that outcome is ready: nothing is staged for it, and the arbitration settles it whatever
     -- has been published since.
     Announced
   | -- | Settled, but its accepted result stays charged until retired.
     Done
+
+-- | A staged read, as the owner judges and settles it: the revisions it was read at (none for a regional snapshot), its one delivery,
+-- and the footprint a regional snapshot settles with. A view, built when it is read; the phase is what is kept.
+data StagedRead = StagedRead
+  { readRevisions ∷ !(Maybe (Revision, Revision))
+  , readDelivery ∷ !(Either PreparedSettlement Answer)
+  , readFootprint ∷ !(Maybe Word64)
+  }
+
+-- | The staged read a phase holds, if it holds one.
+stagedReadOf ∷ ReqPhase → Maybe StagedRead
+stagedReadOf = \case
+  ReadStaged content knowledge answer → Just (StagedRead (Just (content, knowledge)) (Right answer) Nothing)
+  ReadPrepared content knowledge prepared → Just (StagedRead (Just (content, knowledge)) (Left prepared) Nothing)
+  SurfacePrepared content knowledge prepared _ → Just (StagedRead (Just (content, knowledge)) (Left prepared) Nothing)
+  RegionalStaged answer footprint → Just (StagedRead Nothing (Right answer) (Just footprint))
+  RegionalPrepared prepared footprint → Just (StagedRead Nothing (Left prepared) (Just footprint))
+  _ → Nothing
+
+-- | The phase of a read's staged answer, from what was read and what its host prepared ('ReqPhase'): a regional snapshot's with its
+-- footprint, a surface's with the level of the top it found when its host prepares.
+stagedReadPhase ∷ Revision → Revision → Answer → Maybe PreparedSettlement → Maybe Word64 → ReqPhase
+stagedReadPhase content knowledge answer prepared footprint = case (footprint, prepared) of
+  (Just bytes, Nothing) → RegionalStaged answer bytes
+  (Just bytes, Just settlement) → RegionalPrepared settlement bytes
+  (Nothing, Nothing) → ReadStaged content knowledge answer
+  (Nothing, Just settlement) → case answer of
+    ASurface found → SurfacePrepared content knowledge settlement (surfaceLevel found)
+    _ → ReadPrepared content knowledge settlement
+
+-- | The level of the top a surface's answer found, level 0 for a column with none: what its demand is made from.
+surfaceLevel ∷ SurfaceAnswer → Int64
+surfaceLevel = maybe 0 (axisValue . occupiedLevel) . surfaceTop
+
+-- | The level of the top a staged surface's answer found, from the phase that keeps it.
+stagedSurfaceLevel ∷ ReqPhase → Maybe Int64
+stagedSurfaceLevel = \case
+  ReadStaged _ _ (ASurface found) → Just (surfaceLevel found)
+  SurfacePrepared _ _ _ level → Just level
+  _ → Nothing
 
 -- | An accepted request.
 -- | What the owner holds for a request while it delivers the result of a build. The number of regions an edited read answers for is
@@ -950,10 +1020,11 @@ data Req = Req
   { reqSeq ∷ !Word64
   , reqCmd ∷ !Cmd
   , reqEndpoint ∷ !Endpoint
-  , -- | The lease and arena are unpacked into the record, not boxed beside it: a settled read's record fits its charge.
-    reqLease ∷ {-# UNPACK #-} !(Maybe Word64)
+  , -- | The lease and arena are unpacked into the record, their identities with them and not boxed beside it ('reqLease',
+    -- 'reqArena'): a settled read's record fits its charge, and a staged read's its bound.
+    reqLeaseId ∷ {-# UNPACK #-} !Ident
   , reqClient ∷ !Word64
-  , reqArena ∷ {-# UNPACK #-} !(Maybe ArenaId)
+  , reqArenaId ∷ {-# UNPACK #-} !Ident
   , reqPhase ∷ !ReqPhase
   , -- | Whether the accounting model holds this request's record and credits.
     reqModel ∷ !Bool
@@ -963,6 +1034,26 @@ data Req = Req
     -- in the arena's slot, and nothing of it stays reachable from a request that outlives its slot.
     reqReceipt ∷ !(Maybe OperationId)
   }
+
+-- | An identity a request may name, held in the request's record itself: unpacked, a field of this type takes a tag and the identity,
+-- with nothing boxed beside it (an unpacked 'Maybe' keeps a pointer to its boxed value).
+data Ident = NoIdent | Ident {-# UNPACK #-} !Word64
+
+-- | The identity, if there is one.
+identOf ∷ Maybe Word64 → Ident
+identOf = maybe NoIdent Ident
+
+-- | The lease a request was made through, if any.
+reqLease ∷ Req → Maybe Word64
+reqLease req = case reqLeaseId req of
+  Ident n → Just n
+  NoIdent → Nothing
+
+-- | The arena a request is about, if any.
+reqArena ∷ Req → Maybe ArenaId
+reqArena req = case reqArenaId req of
+  Ident n → Just (ArenaId n)
+  NoIdent → Nothing
 
 -- ---------------------------------------------------------------------------
 -- Inspection records

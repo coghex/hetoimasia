@@ -197,6 +197,12 @@ module Hetoimasia.Terrain.Runtime
   , regionalChargeReserved
   , regionalChargeFootprint
   , regionalChargeTaken
+  , inspectStagedReadSTM
+  , StagedReadKept
+  , stagedKeptAnswer
+  , stagedKeptPrepared
+  , stagedKeptDemands
+  , stagedKeptRegionsNamed
   , inspectLimits
   , inspectConfig
   , LimitRow (..)
@@ -840,6 +846,37 @@ inspectRegionalSTM svc = do
     [ RegionalCharge hid (regionalRegions rec) (regionalReserved rec) (regionalFootprint rec) (regionalOwner rec == OwnedByHolder)
     | (hid, rec) ← Map.toList (stateRegional st)
     ]
+
+-- | What the service's record of a read keeps while its staged answer waits for its host's grant, apart from its size (read-only, for
+-- verification): whether it holds the answer, whether it holds a prepared settlement, how many region demands it keeps, and how many
+-- regions its command names.
+data StagedReadKept = StagedReadKept !Bool !Bool !Int !Int
+  deriving stock (Eq, Show)
+
+stagedKeptAnswer ∷ StagedReadKept → Bool
+stagedKeptAnswer (StagedReadKept a _ _ _) = a
+
+stagedKeptPrepared ∷ StagedReadKept → Bool
+stagedKeptPrepared (StagedReadKept _ p _ _) = p
+
+stagedKeptDemands ∷ StagedReadKept → Int
+stagedKeptDemands (StagedReadKept _ _ n _) = n
+
+stagedKeptRegionsNamed ∷ StagedReadKept → Int
+stagedKeptRegionsNamed (StagedReadKept _ _ _ n) = n
+
+-- | What the service's record of a read keeps while its answer is staged ('StagedReadKept'); nothing for a request whose answer is not
+-- staged, or that is not a read.
+inspectStagedReadSTM ∷ Service → Request → STM (Maybe StagedReadKept)
+inspectStagedReadSTM svc (Request tag rid)
+  | tag /= serviceTag svc = pure Nothing
+  | otherwise = do
+      st <- readSt svc
+      pure $ do
+        req ← Map.lookup rid (stateRequests st)
+        staged ← stagedReadOf (reqPhase req)
+        let named = case reqCmd req of CRegions regions _ → length regions; _ → 0
+        pure (StagedReadKept (either (const False) (const True) (readDelivery staged)) (either (const True) (const False) (readDelivery staged)) (length (reqDemand req)) named)
 
 -- ---------------------------------------------------------------------------
 -- Inspection

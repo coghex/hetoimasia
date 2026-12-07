@@ -117,6 +117,8 @@ module Hetoimasia.Terrain.Runtime.Internal.Core
   , requestReads
   , settledEdit
   , settledRead
+  , stagedReadReq
+  , readRegions
   , demandedRegions
   , retainedBankUse
   , orphanOpens
@@ -503,8 +505,13 @@ surfaceAnswer aid rev column found = do
 
 -- | The demand of a surface: the cell holding the column's highest solid cell (level 0 for a column with none).
 demandAt ∷ Column → Maybe Q.Occupied → Either String [RegionDemand]
-demandAt column found = do
-  tile <- either (Left . show) Right (tileCoord (toInteger (axisValue (columnX column))) (toInteger (axisValue (columnY column))) (maybe 0 (toInteger . axisValue . Q.occupiedLevel) found))
+demandAt column = demandAtLevel column . maybe 0 (axisValue . Q.occupiedLevel)
+
+-- | The demand of a surface whose top is at this level: the cell of the column at it. A staged surface keeps the level its answer found,
+-- and is admitted again with this demand when the answer goes stale ('readmitSTM').
+demandAtLevel ∷ Column → Int64 → Either String [RegionDemand]
+demandAtLevel column level = do
+  tile <- either (Left . show) Right (tileCoord (toInteger (axisValue (columnX column))) (toInteger (axisValue (columnY column))) (toInteger level))
   Right [tileDemand tile]
 
 -- | Where an admitted command goes in the request table.
@@ -822,25 +829,47 @@ settledEdit req =
 -- | The record of a request that has just settled with its staged answer, as the service keeps it until it is taken. A read
 -- keeps nothing of its command or demand: of the model's reads only the count of regions demanded, of a regional snapshot only
 -- its hold. It runs in the settlement's transaction, so the count is read from the command in constant time, never from the
--- demand: a cell, a surface and a cell's knowledge demand one region each.
+-- demand ('readRegions').
 settledRead ∷ Req → Req
 settledRead req =
   req
     { reqPhase = Done
     , reqDemand = []
     , reqCmd = case reqCmd req of
-        CCell {} → CSettledRead 1
-        CColumn _ range → CSettledRead (columnRegionCount range)
-        CSurface {} → CSettledRead 1
-        CKnowledge {} → CSettledRead 1
+        cmd | Just n ← readRegions cmd → CSettledRead n
         CRegions _ hid → CRegions [] hid
         other → other
     }
 
--- | How many regions a request demands of the model: those of its demand, or, of a settled read, the count it kept.
+-- | The record of a read whose answer has just been staged, as the service keeps it while the answer waits for its host's grant
+-- ('ReqPhase'): this phase, no demand (the count of regions the model charges it for is read from its command, 'demandedRegions'),
+-- and, of a regional snapshot, no region named, only its hold.
+stagedReadReq ∷ ReqPhase → Req → Req
+stagedReadReq phase req =
+  req
+    { reqPhase = phase
+    , reqDemand = []
+    , reqCmd = case reqCmd req of
+        CRegions _ hid → CRegions [] hid
+        other → other
+    }
+
+-- | How many regions a read's command demands of the model, from the command in constant time: one for a cell, a surface and a
+-- cell's knowledge, and the regions a column's range spans, as its demand names them ('columnDemands'). Nothing for another command.
+readRegions ∷ Cmd → Maybe Int
+readRegions = \case
+  CCell {} → Just 1
+  CColumn _ range → Just (columnRegionCount range)
+  CSurface {} → Just 1
+  CKnowledge {} → Just 1
+  _ → Nothing
+
+-- | How many regions a request demands of the model: those of its demand, or, of a read whose answer is staged or settled, the
+-- count its command gives ('readRegions'), since it keeps no demand.
 demandedRegions ∷ Req → Int
 demandedRegions req = case reqCmd req of
   CSettledRead n → n
+  cmd | isJust (stagedReadOf (reqPhase req)), Just n ← readRegions cmd → n
   _ → Set.size (Set.fromList (map R.demandRegion (reqDemand req)))
 
 -- | Whether a command can only ever leave the content as it is: a replacement whose final cells are all the observed ones.
@@ -914,7 +943,7 @@ admit svc ep sub =
           let claim = case (sub, insCmd ins, insArena ins >>= \aid → Map.lookup aid (stateArenas st)) of
                 (SubReplace _ op _, CReplace held, Just _) → Just (Claim op held)
                 _ → Nothing
-              req = Req (stateNextSeq st) (insCmd ins) ep (insLease ins) (insClient ins) (insArena ins) Waiting (insModel ins) (insDemand ins) (fmap (\(Claim op _) → op) claim)
+              req = Req (stateNextSeq st) (insCmd ins) ep (identOf (insLease ins)) (insClient ins) (identOf (fmap (\(ArenaId a) → a) (insArena ins))) Waiting (insModel ins) (insDemand ins) (fmap (\(Claim op _) → op) claim)
               names = case insClaim ins of
                 Nothing → stateNames st
                 Just name → Map.insert name (ClaimPending (RequestId rid)) (stateNames st)
@@ -2005,8 +2034,11 @@ readmitSTM svc rid = do
           Left why → terminate svc rid (Failed (SourceFailure (Text.pack why)))
           Right demands → do
             let demands' = case reqCmd req of
-                  -- a surface keeps the demand its gather found; a fresh gather corrects it
-                  CSurface {} → if null (reqDemand req) then demands else reqDemand req
+                  -- a surface is admitted again with the demand its gather found, a fresh gather corrects it: the one it keeps while it
+                  -- waits to be admitted, or, of one whose answer was staged, the tile at the level of the top that answer found
+                  CSurface column
+                    | not (null (reqDemand req)) → reqDemand req
+                    | Just level ← stagedSurfaceLevel (reqPhase req) → either (const demands) id (demandAtLevel column level)
                   _ → demands
                 event = case reqCmd req of
                   CRemove tile _ → R.SubmitRemoval rid aid (arenaRevision arena) tile

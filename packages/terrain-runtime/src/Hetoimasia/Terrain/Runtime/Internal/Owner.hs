@@ -529,6 +529,7 @@ pickRequestWork svc st adm open holdReads = do
       StagedPhase sg → stale rid sg && notStarted rid req
       Announced → False
       Done → False
+      phase → maybe False (\r → readStale req r && notStarted rid req) (stagedReadOf phase)
     -- while the slot runs a removal, a data request of its arena admitted after it is not prepared:
     -- it could not commit before that removal (per-arena admission order), and what it would stage
     -- now goes stale at that removal's commit. Other arenas, and earlier requests, are unaffected.
@@ -577,11 +578,12 @@ pickRequestWork svc st adm open holdReads = do
     regionOk aid d = case Map.lookup (aid, R.demandRegion d) regionCov of
       Just (cover, False) → R.coverageSubset (R.demandCoverage d) cover
       _ → False
-    stale rid sg = not (regionalWork sg) && case stagedArena sg of
+    stale rid sg = case stagedArena sg of
       Nothing → False
-      Just aid → maybe False (\a → arenaRevision a /= stagedRevision sg || storeMoved rid a (stagedWork sg) || knowledgeMoved a sg || not (creatorFresh a sg)) (Map.lookup aid (stateArenas st))
-    knowledgeMoved a sg = case stagedWork sg of
-      StagedAnswer (AKnowledge _) → D.authKnowledge (arenaAuthority a) /= stagedKnowledge sg
+      Just aid → maybe False (\a → arenaRevision a /= stagedRevision sg || storeMoved rid a (stagedWork sg) || not (creatorFresh a sg)) (Map.lookup aid (stateArenas st))
+    -- a staged read whose arena has moved past the revisions it was read at is computed again; a regional snapshot never is
+    readStale req r = case (readRevisions r, reqArena req >>= \aid → Map.lookup aid (stateArenas st)) of
+      (Just at, Just arena) → not (readCurrent arena (reqCmd req) at)
       _ → False
     firstEligible [] = pure Nothing
     firstEligible ((rid, req) : rest) = do
@@ -590,7 +592,7 @@ pickRequestWork svc st adm open holdReads = do
         then firstEligible rest
         else pure $ case reqPhase req of
           -- a commit is offered only when its arbitration would decide something
-          StagedPhase sg | not (commitWaits st open rid req sg) → Just (reqSeq req, rid)
+          phase | Just offer ← offerOf phase, not (commitWaits st open rid req offer) → Just (reqSeq req, rid)
           Announced | statePhase st == Running, open → Just (reqSeq req, rid)
           _ → Nothing
 
@@ -1205,7 +1207,12 @@ stageWith svc rid aid rev knowledge basis work0 =
       failWith svc (ProviderDefect (Text.pack ("settlement preparation failed: " <> show failure))) [("request", Text.pack (show rid))]
     Right settlement → do
       when (isJust settlement) (probe svc (PointPrepared rid))
-      tryNonAsync (atomically (publish' settlement)) >>= \case
+      -- A REGIONAL SNAPSHOT'S FOOTPRINT IS EVALUATED HERE, before it is staged: the staged read keeps it as one value, which its charge
+      -- becomes at settlement, so neither host's record needs the snapshot to settle it
+      footprint ← case work of
+        StagedAnswer (ARegions (RegionBorrow _ _ snapshot)) → Just <$> evaluate (snapshotFootprint snapshot)
+        _ → pure Nothing
+      tryNonAsync (atomically (publish' settlement footprint)) >>= \case
         Right staged → pure staged
         Left failure → do
           failWith svc (ProviderDefect (Text.pack ("readiness callback failed: " <> show failure))) [("request", Text.pack (show rid))]
@@ -1224,7 +1231,7 @@ stageWith svc rid aid rev knowledge basis work0 =
         st <- atomically (readSt svc)
         pure (Map.lookup rid (stateRequests st) >>= endpointPrepare . reqEndpoint) >>= traverse (\settle → evaluate (settle answer))
       _ → pure Nothing
-    publish' settlement = do
+    publish' settlement footprint = do
         st <- readSt svc
         fmap (fromMaybe False) . forM (Map.lookup rid (stateRequests st)) $ \req → do
           let arena = aid >>= \a → Map.lookup a (stateArenas st)
@@ -1234,8 +1241,13 @@ stageWith svc rid aid rev knowledge basis work0 =
                 Just _ | regionalWork' work → isJust arena
                 Just _ → maybe False (\x → arenaRevision x == rev && not (storeMoved rid x work) && D.authKnowledge (arenaAuthority x) == knowledge && maybe True (basisFresh x) basis) arena
               pending = case reqPhase req of Done → False; _ → True
+              -- a read keeps its answer in its phase, with one form of its delivery, and drops its demand ('ReqPhase'); other work is
+              -- kept as it was prepared
+              staged = case work of
+                StagedAnswer answer | isRead (reqCmd req) → stagedReadReq (stagedReadPhase rev knowledge answer settlement footprint) req
+                _ → req {reqPhase = StagedPhase (Staged aid rev knowledge basis work settlement)}
           when (fresh && pending) $ do
-            modifySt svc (\s → s {stateRequests = Map.insert rid req {reqPhase = StagedPhase (Staged aid rev knowledge basis work settlement)} (stateRequests s)})
+            modifySt svc (\s → s {stateRequests = Map.insert rid staged (stateRequests s)})
             -- A failing readiness callback abandons this transaction: the work stays
             -- unstaged and cannot commit. The caller treats it as a provider defect.
             endpointReady (reqEndpoint req)
@@ -1287,8 +1299,8 @@ commitTx svc rid = do
   open <- sessionOpen (serviceAdmission svc)
   st <- readSt svc
   case Map.lookup rid (stateRequests st) of
-    Just req | StagedPhase sg <- reqPhase req →
-      if commitWaits st open rid req sg
+    Just req | Just offer <- offerOf (reqPhase req) →
+      if commitWaits st open rid req offer
         then pure CommitWaiting
         else do
           eligible <- endpointEligible (reqEndpoint req)
@@ -1300,7 +1312,7 @@ commitTx svc rid = do
               now <- readSt svc
               open' <- sessionOpen (serviceAdmission svc)
               case Map.lookup rid (stateRequests now) of
-                Just req' | StagedPhase sg' <- reqPhase req', not (commitWaits now open' rid req' sg') → commitStaged svc now rid req' sg'
+                Just req' | Just offer' <- offerOf (reqPhase req'), not (commitWaits now open' rid req' offer') → commitStaged svc now rid req' offer'
                 _ → pure CommitWaiting
     Just req | Announced <- reqPhase req, statePhase st == Running, open → do
       eligible <- endpointEligible (reqEndpoint req)
@@ -1343,10 +1355,18 @@ settleDecided svc rid req = case reqCmd req of
 -- | Whether the arbitration of this staged request would wait, its host's eligibility apart. The
 -- chooser ('pickRequestWork') and the arbitration ('commitTx') ask this same question, so a commit
 -- is chosen only when its arbitration decides something: it settles, fails, or installs.
-commitWaits ∷ St → Bool → RequestId → Req → Staged → Bool
-commitWaits st open rid req sg
+commitWaits ∷ St → Bool → RequestId → Req → Offer → Bool
+commitWaits st open rid req offer
   | statePhase st /= Running || not open = True
-  | otherwise = case (reqCmd req, stagedWork sg) of
+  | otherwise = case offer of
+      -- a regional snapshot settles with the version it read, whatever has committed since; another read only while it is current
+      OfferRead r → case (readRevisions r, reqArena req >>= \aid → Map.lookup aid (stateArenas st)) of
+        (Nothing, _) → False
+        (Just at, Just arena) → not (readCurrent arena (reqCmd req) at)
+        (Just _, Nothing) → True
+      OfferWork sg → workWaits sg
+  where
+   workWaits sg = case (reqCmd req, stagedWork sg) of
       -- a source that failed to intern (its preparation, before it was staged) settles at once; otherwise
       -- the open waits for its preparation, and opens publish in the order their incarnations were allocated
       (COpen {}, StagedOpen prepared)
@@ -1354,8 +1374,6 @@ commitWaits st open rid req sg
         | otherwise → maybe True (\(aid, _, _, _, _) → not (openOrderAllows st aid)) (openReady st rid)
       (CAttach {}, StagedControl) → False
       (CAttachFrom {}, StagedControl) → False
-      -- a regional snapshot settles with the version it read, whatever has committed since
-      (CRegions {}, StagedAnswer _) → False
       -- an edit that changes content takes the slot; one of air commits here
       (CRemove {}, StagedEdit _) → takesSlot || not fresh
       (CNarrow {}, StagedEdit _) → takesSlot || not fresh
@@ -1364,17 +1382,64 @@ commitWaits st open rid req sg
       (CRetry, StagedRetry _) → not fresh
       -- a growth or a release takes the slot
       _ → True
-  where
-    takesSlot = stagedEditEffectOf st rid req sg `elem` [Just EditAdvances, Just EditSeals]
-    fresh = case stagedArena sg >>= \aid → Map.lookup aid (stateArenas st) of
-      Just arena → arenaRevision arena == stagedRevision sg && not (storeMoved rid arena (stagedWork sg)) && knowledgeFresh arena && creatorFresh arena sg
-      Nothing → False
-    knowledgeFresh arena = case stagedWork sg of
-      StagedAnswer (AKnowledge _) → D.authKnowledge (arenaAuthority arena) == stagedKnowledge sg
-      _ → True
+     where
+      takesSlot = stagedEditEffectOf st rid req sg `elem` [Just EditAdvances, Just EditSeals]
+      fresh = case stagedArena sg >>= \aid → Map.lookup aid (stateArenas st) of
+        Just arena → arenaRevision arena == stagedRevision sg && not (storeMoved rid arena (stagedWork sg)) && creatorFresh arena sg
+        Nothing → False
 
-commitStaged ∷ Service → St → RequestId → Req → Staged → STM CommitResult
-commitStaged svc st rid req sg = case (reqCmd req, stagedWork sg) of
+-- | What a request offers the arbitration: prepared work, or a read's staged answer.
+data Offer = OfferWork !Staged | OfferRead !StagedRead
+
+-- | What a phase offers the arbitration, if anything is staged in it.
+offerOf ∷ ReqPhase → Maybe Offer
+offerOf = \case
+  StagedPhase sg → Just (OfferWork sg)
+  phase → OfferRead <$> stagedReadOf phase
+
+-- | Whether a read staged at these content and knowledge revisions is current on the arena as it is: its content revision holds,
+-- and, of a cell's knowledge, its knowledge revision too.
+readCurrent ∷ Arena → Cmd → (Revision, Revision) → Bool
+readCurrent arena cmd (content, knowledge) =
+  arenaRevision arena == content && case cmd of
+    CKnowledge {} → D.authKnowledge (arenaAuthority arena) == knowledge
+    _ → True
+
+commitStaged ∷ Service → St → RequestId → Req → Offer → STM CommitResult
+commitStaged svc st rid req = \case
+  OfferRead r → commitRead svc st rid req r
+  OfferWork sg → commitPrepared svc st rid req sg
+
+-- | THE SETTLEMENT OF A STAGED READ: with its one delivery, the answer through the endpoint or the host's prepared settlement, which
+-- ran its pure work before it was staged ('stageWith'). A read whose arena has moved past it is not offered: the owner computes it
+-- again against the current revision. A regional snapshot settles with the version it read, and in this one transaction its result
+-- becomes the service's untaken result and its charge shrinks from the admission's reservation to the footprint its staged read
+-- keeps (never less), which it keeps until its release.
+commitRead ∷ Service → St → RequestId → Req → StagedRead → STM CommitResult
+commitRead svc st rid req r = case (reqCmd req, readRevisions r, readFootprint r) of
+  (CRegions _ hid, Nothing, Just footprint) → do
+    modifySt svc $ \s →
+      s
+        { stateRequests = Map.insert rid (settledRead req) (stateRequests s)
+        , stateRegional = Map.adjust (\g → g {regionalFootprint = Just footprint}) hid (stateRegional s)
+        , stateWork = (stateWork s) {rwRegional = Map.adjust (\(n, _) → (n, footprint)) hid (rwRegional (stateWork s))}
+        }
+    markFreed svc
+    settle
+    pure CommitSettled
+  (cmd, Just at, _)
+    | Just arena ← reqArena req >>= \aid → Map.lookup aid (stateArenas st)
+    , readCurrent arena cmd at → do
+        modifySt svc (\s → s {stateRequests = Map.insert rid (settledRead req) (stateRequests s)})
+        settle
+        pure CommitSettled
+  _ → pure CommitWaiting
+  where
+    settle = either preparedSettle (endpointSettle (reqEndpoint req) . Succeeded) (readDelivery r)
+
+-- | The arbitration of staged work other than a read's answer.
+commitPrepared ∷ Service → St → RequestId → Req → Staged → STM CommitResult
+commitPrepared svc st rid req sg = case (reqCmd req, stagedWork sg) of
   (COpen name source cid _, StagedOpen prepared) → commitOpen name source cid prepared
   (CAttach name cid, StagedControl) → commitAttach name cid
   (CAttachFrom source cid, StagedControl) → commitAttachFrom source cid
@@ -1385,20 +1450,6 @@ commitStaged svc st rid req sg = case (reqCmd req, stagedWork sg) of
   (CRemove {}, StagedEdit _) → commitEdit
   (CNarrow {}, StagedEdit _) → commitEdit
   (CReplace {}, StagedReplacement _ _) → commitEdit
-  -- THE SETTLEMENT OF A REGIONAL SNAPSHOT: in this one transaction the result becomes the service's
-  -- untaken result and its charge shrinks from the admission's reservation to the exact footprint of the
-  -- copied value (never less), which it keeps until its release
-  (CRegions _ hid, StagedAnswer answer@(ARegions (RegionBorrow _ _ snapshot))) → do
-    let footprint = snapshotFootprint snapshot
-    modifySt svc $ \s →
-      s
-        { stateRequests = Map.insert rid (settledRead req) (stateRequests s)
-        , stateRegional = Map.adjust (\r → r {regionalFootprint = Just footprint}) hid (stateRegional s)
-        , stateWork = (stateWork s) {rwRegional = Map.adjust (\(n, _) → (n, footprint)) hid (rwRegional (stateWork s))}
-        }
-    markFreed svc
-    settleAnswer answer
-    pure CommitSettled
   (_, StagedAnswer answer) → withFresh $ \_ _ → do
     modifySt svc (\s → s {stateRequests = Map.insert rid (settledRead req) (stateRequests s)})
     settleAnswer answer
@@ -1414,12 +1465,8 @@ commitStaged svc st rid req sg = case (reqCmd req, stagedWork sg) of
     -- Staged work for a superseded revision is not offered: the owner computes
     -- it again against the current one.
     withFresh k = case stagedArena sg >>= \aid → (,) aid <$> Map.lookup aid (stateArenas st) of
-      Just (aid, arena) | arenaRevision arena == stagedRevision sg, not (storeMoved rid arena (stagedWork sg)), knowledgeFresh arena, creatorFresh arena sg → k aid arena
+      Just (aid, arena) | arenaRevision arena == stagedRevision sg, not (storeMoved rid arena (stagedWork sg)), creatorFresh arena sg → k aid arena
       _ → pure CommitWaiting
-    -- a knowledge answer is current only while the knowledge revision it was read at holds
-    knowledgeFresh arena = case stagedWork sg of
-      StagedAnswer (AKnowledge _) → D.authKnowledge (arenaAuthority arena) == stagedKnowledge sg
-      _ → True
     -- the palette was interned and evaluated before the open was staged ('preparePalette'): installed here
     commitOpen name source cid prepared = case (openReady st rid, prepared) of
       (_, Left why) → settleFailure (SourceFailure (Text.pack (show why)))
@@ -1934,10 +1981,14 @@ retryProbe arena = (probed, writes)
       ]
     writes = [page | (_, record) ← complete, FaultEntry FaultWrite page ← faultEntries record]
 
--- | Whether staged work is a regional snapshot's answer.
-regionalWork ∷ Staged → Bool
-regionalWork = regionalWork' . stagedWork
+-- | A read whose answer, once staged, is kept in its phase ('ReqPhase'): a cell, a column, a surface, a cell's knowledge or a regional
+-- snapshot.
+isRead ∷ Cmd → Bool
+isRead = \case
+  CRegions {} → True
+  cmd → isJust (readRegions cmd)
 
+-- | Whether staged work is a regional snapshot's answer.
 regionalWork' ∷ StagedWork → Bool
 regionalWork' = \case
   StagedAnswer (ARegions _) → True

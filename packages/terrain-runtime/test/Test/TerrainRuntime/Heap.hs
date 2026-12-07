@@ -6,6 +6,7 @@ module Test.TerrainRuntime.Heap
   ( Retained (..)
   , retainedBy
   , retainedData
+  , retainedDataBeside
   , Root
   , walkOf
   , retainedEach
@@ -58,6 +59,16 @@ retainedBy skip count value = performMajorGC >> walk (walkOf skip count value)
 retainedData ∷ [String] → [String] → a → IO Retained
 retainedData skip count value = performMajorGC >> walk (Root skip count True (asBox value))
 
+-- | 'retainedData' of a value beside one it refers to and does not own (an arena's palette, whose material names an answer refers to):
+-- whatever is reachable from @shared@ is neither counted nor entered, so what is counted is what the value alone keeps alive. Both are
+-- walked after the one collection.
+retainedDataBeside ∷ [String] → [String] → b → a → IO Retained
+retainedDataBeside skip count shared value = do
+  performMajorGC
+  (seen, claimed, _) ← walkWith (IntMap.empty, []) (Root skip [] True (asBox shared))
+  (_, _, r) ← walkWith (seen, claimed) (Root skip count True (asBox value))
+  pure r
+
 -- | One sample of several values that are all ready to be read: one major collection, then each walked as
 -- 'retainedBy' walks it. A walk forces nothing and each counts on its own, so a closure two roots share is
 -- counted in both. Every root's value is held before the collection. A value that is ready only after the
@@ -70,9 +81,12 @@ retainedEach roots = do
 
 -- | The walk of one root, after its sample's collection.
 walk ∷ Root → IO Retained
-walk (Root skip count skipFunctions start) = do
-  (_, _, r) ← go (IntMap.empty, [], Retained 0 0 0 Map.empty) start
-  pure r
+walk root = (\(_, _, r) → r) <$> walkWith (IntMap.empty, []) root
+
+-- | The walk of one root, past the closures already seen (by stable name, and the thunks under evaluation by address): they are
+-- neither counted nor entered again. Returns what it has seen with them.
+walkWith ∷ (IntMap [StableName Any], [Box]) → Root → IO (IntMap [StableName Any], [Box], Retained)
+walkWith (seen0, claimed0) (Root skip count skipFunctions start) = go (seen0, claimed0, Retained 0 0 0 Map.empty) start
   where
     -- the closures seen by stable name, the thunks under evaluation seen by address, and the figures
     go ∷ (IntMap [StableName Any], [Box], Retained) → Box → IO (IntMap [StableName Any], [Box], Retained)

@@ -390,6 +390,7 @@ decide svc credit dec = do
       Waiting → False
       Announced → False
       Done → False
+      phase → maybe False (maybe True ((== arenaRevision arena) . fst) . readRevisions) (stagedReadOf phase)
     -- every other pending removal of the arena, and every read that lost its staging to the
     -- commit, is admitted again at the new revision (as the baseline commit did)
     readmitSuperseded aid rid = do
