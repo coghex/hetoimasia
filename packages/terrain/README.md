@@ -975,8 +975,10 @@ The void of an untouched cell is open sky (`SkyNode`) or its chunk's pocket (`Po
 * Open sky is known. It has no record, nothing links to it, and it is never joined: a class
   that meets it is made known instead, as one that reaches the world's upper boundary is.
 * A pocket with no record is known exactly when it touches the sky. A connection to a covered
-  cell joins that cell's pocket. Pockets join each other only through the edits that reach them,
-  so a dig into a cave discovers the pocket on its side of a chunk face, not the one across it.
+  cell joins that cell's pocket, unless the other void is open sky (an untouched open-sky cell's,
+  or one a replacement left in open sky): that connection only makes the pocket known, and the
+  two keep their classes. Pockets join each other only through the edits that reach them, so a
+  dig into a cave discovers the pocket on its side of a chunk face, not the one across it.
 * A replacement is never `MaySeal` and `beginClosure` begins no preparation; the voids it leaves
   keep their nodes, so a block across a pocket leaves both sides one class. A void it leaves in
   open sky stays open sky: a run that names no node at an untouched open-sky position reads as
