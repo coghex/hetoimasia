@@ -150,7 +150,7 @@ values.
 | View demand registrations | The port | The owner (`Service` quantum) | Any | Eight views; latest-value descriptions | Cleared by `closeView`, `endClient`, arena or service closure |
 | Snapshot holds and the borrower count | The port acquires and releases | The owner (for closure) | Any | `specHoldRegions` per hold | Released on every exit of `withSnapshot`; closure waits for the count to reach zero |
 | Regional snapshot borrows (`stateRegional`): a copied hold, a retained-bank charge and a borrower each | The port admits, takes and releases; the owner settles (the charge becomes the footprint) and releases a borrow orphaned by its build | Inspection; the owner (closure) | Any | `specHoldRegions` regions each; the retained bank | Released exactly once, by whoever owns it then (see [Regional snapshots](#regional-snapshots)); closure waits for the borrower count |
-| Edited-region reads (`CEdited`): a command slot and the request's record (128 bytes and 128 for each region it names, until the answer is taken, or, once cancelled, until its read has drained), and a reader pin for the read's life | The port admits and settles; the owner reads | Inspection | Any | `specHoldRegions` regions each; no bank beyond the request's record | Settled with the version it read; the pin and its credit are released on every exit (see [Edited regions](#edited-regions)) |
+| Edited-region reads (`CEdited`): a command slot and the request's record (128 bytes and 128 for each region it names, 128 more when its host prepares its settlement, until the answer is taken, or, once cancelled, until its read has drained), and a reader pin for the read's life | The port admits and settles; the owner reads | Inspection | Any | `specHoldRegions` regions each; no bank beyond the request's record | Settled with the version it read; the pin and its credit are released on every exit (see [Edited regions](#edited-regions)) |
 | Regional deliveries (`stateDelivering`): the requests whose copies the owner is turning into a snapshot | The owner (from the transaction that ends the build to the end of the delivery) | Whatever ends the request (it leaves the borrow to the owner) | Owner | One per regional build | Emptied when the owner ends; an orphaned borrow is released at the delivery's end |
 | Victim queue | The port appends (from admission decisions); the owner drains | The owner | Port, owner | Bounded by the banks | Drained by the owner, which discards the detail and then reports the release |
 | Defect record | Any thread that detects one | Inspection | Any | The latest 16 | Kept for the life of the service |
@@ -491,8 +491,8 @@ in the order named (`editedRegions`, `regionEdited`).
   recency or revision, and it reads no run.
 * **Admission** is the regional snapshot's, for its set: `RefusedInvalid` for an empty set, a duplicate region, a region of unsupported
   coordinates, more than `specHoldRegions` regions or any set under an extent smaller than a region, and the usual authority and closure
-  refusals. It takes a command slot and the request's record, charged 128 bytes and 128 for each region it names, until the answer is taken,
-  or, once cancelled, until its read has drained; no hold, reservation or retained-bank charge for copied content. It adds no limit of its own.
+  refusals. It takes a command slot and the request's record, charged 128 bytes and 128 for each region it names (256 bytes and 128 for each
+  region when its host prepares its settlement, `endpointPrepare`), until the answer is taken, or, once cancelled, until its read has drained; no hold, reservation or retained-bank charge for copied content. It adds no limit of its own.
 * **The read** is a pinned read on one reader pin: for each region in turn one lookup of its mark (`startEditedBuild`), down one path of the
   links tree. Its work follows the regions named, never the edits the arena holds elsewhere. A quantum ends at a wait and at the end of a
   region; a page that has not arrived keeps the request pending, and temporary pressure keeps the read to start again once it has changed.
@@ -502,8 +502,9 @@ in the order named (`editedRegions`, `regionEdited`).
   excluded, and staleness is the consumer's to judge. The request's record keeps one form of the delivery and nothing else until its host
   takes it: the answer, or, for a host that prepares its settlement (`endpointPrepare`), the settlement prepared outside every transaction
   before the host is told it is ready, never both; the arbitration runs only that. The region count the record is charged for is the
-  read's own, so no transaction walks the answer. A host's prepared value is the host's, as its endpoint is, and is not charged; the
-  record around it is. The request is removed with its result like any read's.
+  read's own, so no transaction walks the answer. A preparing host's value keeps alive the boxed answer the engine handed it, which the
+  further 128 bytes cover; the host's callback and its own state are the host's, as its endpoint is. The request is removed with its result
+  like any read's.
 
 ## Closure and shutdown
 
