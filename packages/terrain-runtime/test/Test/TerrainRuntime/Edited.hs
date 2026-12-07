@@ -23,6 +23,7 @@ import Hetoimasia.Terrain.Shape (mkCornerMask)
 import Hetoimasia.Terrain.Source (SourceSpec)
 import Test.Hspec
 import Test.TerrainRuntime.Fixtures
+import Test.TerrainRuntime.Heap (Retained (..), retainedBy)
 import qualified Test.TerrainRuntime.Storage.Harness as H
 
 type At = (Integer, Integer, Integer)
@@ -346,7 +347,12 @@ heldAtCap =
       grant host
       waitFor (readTVar (hostSettled host) >>= check . not . null)
       settledOf host >>= \settled → case settled of
-        [Succeeded (AEdited answer)] → says answer regions `shouldBe` replicate 256 (Just False)
+        [Succeeded (AEdited answer)] → do
+          says answer regions `shouldBe` replicate 256 (Just False)
+          -- what the delivery retains is the 256 flags and nothing of how they were read: within the 128 bytes a region is charged
+          retained ← retainedBy [] [] answer
+          retBytes retained `shouldSatisfy` (<= 128 * 256)
+          retThunks retained `shouldBe` 0
         other → expectationFailure ("a settlement of the request: " <> show (length other))
       -- settled and untaken, it still holds the regions and the answer it names
       sum . map snd <$> bankHeld svc >>= (`shouldBe` held)
@@ -455,6 +461,16 @@ refusals =
         refusedWith asked `shouldBe` Just RefusedAuthority
         settleChecks svc
 
+-- | The terrain runs a snapshot of the edited region copies, shown: the run values are not part of the service's interface.
+runsOf ∷ Service → ArenaLease → IO String
+runsOf svc lease =
+  withRegionSnapshot svc lease [edited'] (\case
+    Right snapshot → case regionTerrain snapshot edited' of
+      PartReady runs → pure (show runs)
+      other → fail ("the region's terrain was not ready: " <> take 100 (show other))
+    Left settlement → fail ("the snapshot ended " <> show settlement))
+    >>= either (\refused → fail ("the snapshot was refused: " <> show refused)) pure
+
 -- | Where the answer follows the runs the edit file retains and not whether a cell differs from its source: a cell narrowed back to the
 -- source's own mask keeps its run, and a solid narrowed away to the source's air has none.
 retainedCover ∷ Spec
@@ -466,13 +482,16 @@ retainedCover = describe "follows the runs the edit file retains" $ do
       lease ← openWith svc (layered [(Nothing, Just 40, "soil", 3)] [])
       replaced svc lease 1 inside mask3 mask7
       ask svc lease [edited'] >>= \answer → says answer [edited'] `shouldBe` [Just True]
-      void (okOf (narrowAt svc lease (tile 3 3 10) mask7 (either (error . show) id (mkCornerMask 3)) Nothing) >>= await svc >>= expectSuccess)
+      widened ← runsOf svc lease
+      narrowing ← okOf (narrowAt svc lease (tile 3 3 10) mask7 (either (error . show) id (mkCornerMask 3)) Nothing) >>= await svc >>= expectSuccess
       answer ← ask svc lease [edited', above]
       says answer [edited', above] `shouldBe` [Just True, Just False]
-      copied ← withRegionSnapshot svc lease [edited'] $ \case
-        Right snapshot → pure (case regionTerrain snapshot edited' of PartReady runs → not (null runs); _ → False)
-        Left settlement → fail ("the snapshot ended " <> show settlement)
-      copied `shouldBe` Right True
+      -- the narrowing committed: the answer is of its revision, and the region's snapshot copies a run that is not the widened one
+      editedContent answer `shouldBe` removeRevision narrowing
+      narrowed' ← runsOf svc lease
+      widened `shouldNotBe` "[]"
+      narrowed' `shouldNotBe` "[]"
+      narrowed' `shouldNotBe` widened
       settleChecks svc
   it "answers no for a solid placed in the source's air as the region's only change and narrowed away to air" $
     withService defaultConfig $ \svc → do

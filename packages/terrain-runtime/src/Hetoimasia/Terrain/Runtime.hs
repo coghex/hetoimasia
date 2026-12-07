@@ -750,7 +750,7 @@ requestRegionSnapshot svc lease regions = arrival (\case ARegions b → Just b; 
 
 -- | Whether each of some whole regions (16 × 16 columns, 32 levels) holds a stored change: whether any of its cells lies under a
 -- terrain run the edit file retains (an air run, a mask run or an exact cell, the bodies a regional snapshot copies), by the count the
--- store keeps for the region. A cell restored to its source cell has no run, so a region whose changed cells are all restored answers no;
+-- store keeps for the region. A cell replaced by its source cell has its run removed, so a region whose changed cells are all restored that way answers no; a cell narrowed back to its source's own mask keeps the mask run the narrowing wrote, and counts;
 -- a run that only names a void, and discovery state, hold no terrain and do not count. It is read from the arena's edit file at one committed
 -- version and answers the same whether a region is resident, was evicted or was never loaded. It loads no region,
 -- discovers nothing, changes no residency and advances no revision, and charges a command slot and a record, never the

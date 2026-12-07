@@ -51,7 +51,9 @@ reclaimChecked n h = do
   (p, _, _) ← fillWith h (planMaintenance (hStore h))
   case p of
     Planned plan → commitPlan h plan >>= \h' → checkH h' >> reclaimChecked (n - 1) h'
-    _ → Right h
+    NoWork → Right h
+    BlockedByReader {} → Right h
+    other → Left ("maintenance did not plan: " <> take 200 (show other))
 
 -- | Every region that any step of the histories touches.
 probes ∷ [(Integer, Integer, Integer)]

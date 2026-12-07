@@ -42,6 +42,7 @@ module Test.TerrainRuntime.Store.Harness
   , reclaimAllWithin
   , checkH
   , checkStructureH
+  , checkRegionsH
 
     -- * Records
   , readAll
@@ -113,6 +114,8 @@ data H = H
   , hCfg ∷ !StoreConfig
   , hIdent ∷ !StoreIdentity
   , hMaxes ∷ !Maxes
+  , hCounted ∷ !Bool
+  -- ^ Whether the store's runs were written through the store, so it holds the counts of its regions; a test that lays its runs out by hand clears it.
   }
 
 ident0 ∷ StoreIdentity
@@ -133,7 +136,7 @@ smallSpec = specOf (64 * 1024 * 1024) Nothing
 newH ∷ StoreSpec → StoreIdentity → H
 newH spec ident = case mkStoreConfig spec of
   Left e → error ("store configuration refused: " <> show e)
-  Right cfg → H (newStore cfg ident) emptyDisk cfg ident (Maxes 0 0 0 0 0 0 0 0)
+  Right cfg → H (newStore cfg ident) emptyDisk cfg ident (Maxes 0 0 0 0 0 0 0 0) True
 
 -- | Plan through a window filled from the disk, fetching each pending page. It
 -- returns the outcome, the window and the pages fetched.
@@ -264,12 +267,25 @@ commitDelta h cls d = do
 
 -- | The caller's protocol after a commit: maintenance until there is room for one more edit.
 foldHeld ∷ H → Either String H
-foldHeld h
-  | not (upkeepOwed (hStore h)) = Right h
-  | otherwise =
-      fillWith h (planMaintenance (hStore h)) >>= \case
-        (Planned plan, _, _) → commitPlan h plan >>= foldHeld
-        (other, _, _) → Left ("no maintenance made room for an edit: " <> take 300 (show other))
+foldHeld h0 = checkRegionsH h0 >> go h0
+  where
+    go h
+      | not (upkeepOwed (hStore h)) = Right h
+      | otherwise =
+          fillWith h (planMaintenance (hStore h)) >>= \case
+            (Planned plan, _, _) → commitPlan h plan >>= \h' → checkRegionsH h' >> go h'
+            (other, _, _) → Left ("no maintenance made room for an edit: " <> take 300 (show other))
+
+-- | The counts of the regions of the committed version, of a live build's candidate and of every pinned version, against the oracle that
+-- parses every tree, for a store whose runs the store wrote.
+checkRegionsH ∷ H → Either String ()
+checkRegionsH h
+  | not (hCounted h) = Right ()
+  | otherwise = case storeRegionViolations a (siSource (hIdent h)) (hStore h) (diskRead (hDisk h)) of
+      [] → Right ()
+      vs → Left (unlines (take 8 vs))
+  where
+    ArenaId a = siArena (hIdent h)
 
 runPlanned ∷ H → Planned → Either String (H, Outcome)
 runPlanned h p = case p of
@@ -295,7 +311,7 @@ reclaimAllWithin limit = go 0
       | otherwise = do
           (p, _, _) ← fillWith h (planMaintenance (hStore h))
           case p of
-            Planned plan → commitPlan h plan >>= \h' → go (n + 1) h'
+            Planned plan → commitPlan h plan >>= \h' → checkRegionsH h' >> go (n + 1) h'
             NoWork → Right (h, n)
             BlockedByReader {} → Right (h, n)
             Refused r → Left ("reclaim refused: " <> show r)

@@ -268,7 +268,7 @@ spec = describe groupLabel $ do
         roots0 = storeRoots (hStore h0)
         roots = roots0 {rVersion = 1, rRuns = Just (PageNo (fromIntegral leaves + 2)), rHw = total, rLivePages = total, rRootCrcs = rootCrcs [(TreeRuns, childCrc (childOf rootPage))]}
         store = storeFromRoots (hCfg h0) ident0 roots
-        h = h0 {hStore = store, hDisk = disk}
+        h = h0 {hStore = store, hDisk = disk, hCounted = False}
         delta = deltaFor store True False 1 [(leafKey l 5, Just (runRec 509)) | l ← [0 .. leaves - 1]]
     -- the runs of this tree are laid out by hand, with no counts
     must (checkStructureH h)

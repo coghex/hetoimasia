@@ -329,7 +329,10 @@ regionViolations runs links = case heldCounts links of
 
 -- | 'regionViolations' of the version whose record trees these roots name, walked over the pages the disk holds.
 regionViolationsAt ∷ Word64 → Word64 → (PageNo → Maybe ByteString) → (TreeId → Maybe PageNo) → [String]
-regionViolationsAt arena source rd rootOf = regionViolations (twLeaves (walkOf TreeRuns)) (twLeaves (walkOf TreeLinks))
+regionViolationsAt arena source rd rootOf =
+  -- a tree that cannot be walked (a missing or unparsable page) is a violation, never two empty maps that agree
+  concatMap (twViolations . walkOf) [TreeRuns, TreeLinks]
+    ++ regionViolations (twLeaves (walkOf TreeRuns)) (twLeaves (walkOf TreeLinks))
   where
     walkOf t = walkTree arena source rd ((\(PageNo p) → p) <$> rootOf t)
 
