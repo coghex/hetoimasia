@@ -119,6 +119,7 @@ test-suite terrain-tests
         Test.Terrain.DiscoveryHarness
         Test.Terrain.DiscoveryNarrowing
         Test.Terrain.DiscoveryClosure
+        Test.Terrain.DiscoveryFunction
         Test.Terrain.DiscoveryReplacement
         Test.Terrain.DiscoveryRegion
         Test.Terrain.Generated

@@ -85,6 +85,9 @@ recordBounds key record = case (key, record) of
       CellNode (Column x y) z → named (TileCoord x y (AxisCoord z))
       BornNode _ tile → named tile
       RebuiltNode _ tile _ → named tile
+      -- the spaces of a function source cut no box of a recipe's grid, which only a recipe's closure reads
+      PocketNode _ → []
+      SkyNode → []
     named tile = [(Name, axis, v) | (_, axis, v) ← tileBounds tile]
 
 lattice ∷ Connectivity → Axis → Set Int64

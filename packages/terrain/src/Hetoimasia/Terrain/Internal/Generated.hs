@@ -44,6 +44,7 @@ module Hetoimasia.Terrain.Internal.Generated
   , chunkRegion
   , packedRuns
   , ChunkFailure (..)
+  , regionSupported
   , packChunk
   , Chunks
   , noChunks

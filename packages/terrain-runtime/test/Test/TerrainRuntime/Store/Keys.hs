@@ -13,7 +13,9 @@ import qualified Data.ByteString as BS
 import Data.List (nub, sort)
 import qualified Data.Map.Strict as Map
 import Data.Word (Word64)
+import Hetoimasia.Terrain.Coordinate (RegionCoord (..))
 import Hetoimasia.Terrain.Discovery (Node (..), Record, RecordKey)
+import Hetoimasia.Terrain.Pockets (PocketId (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format
 import Hetoimasia.Terrain.Runtime.Store.Internal.Model
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan
@@ -51,6 +53,7 @@ spec = describe "the keys of every tree: kinds, lengths, namespaces, and the who
           [ ("runs", "run", [encodeKey (runKey x y lo) | x ← [0, 1, 99], y ← [0, 1, 99], lo ← [0, 1, 100]])
           , ("links", "source node", [encodeKey (linkKey (srcNode x y z)) | x ← [0, 1, 7], y ← [0, 3], z ← [0, 5]])
           , ("links", "run node", [encodeKey (linkKey (RunNode (columnAt x y) (fromInteger lo))) | x ← [0, 1, 7], y ← [0, 3], lo ← [0, 5]])
+          , ("links", "pocket", [encodeKey (linkKey (PocketNode (PocketId (RegionCoord rx ry rz) l y x))) | rx ← [-5, 0, 4], ry ← [-1, 2], rz ← [-3, 0, 1], (l, y, x) ← [(0, 0, 0), (31, 15, 15)]])
           , ("todo", "sequence", [encodeKey (todoKey n) | n ← edges])
           , ("free", "extent", [fst (encodeFree s 1) | s ← edges])
           , ("retire", "entry (version)", [versionKey v | v ← edges])

@@ -16,7 +16,8 @@
 --                  1 x(8) y(8) lo(8) zeros(27)            52   -- RunNode
 --                  2 x(8) y(8) lo(8) zeros(27)            52   -- CellNode
 --                  3 revision(8) tile(24) zeros(19)       52   -- BornNode
---                  4 revision(8) tile(24) known(1) zeros(18) 52   -- RebuiltNode; every link key is 52 bytes, so one length for the tree
+--                  4 revision(8) tile(24) known(1) zeros(18) 52   -- RebuiltNode
+--                  5 region(24) level(1) y(1) x(1) zeros(24) 52 -- PocketNode; every link key is 52 bytes, so one length for the tree
 --             val  0 size(8) known(1)                    10   -- RecRoot
 --                  1 node-key                            53   -- RecChild
 -- TreeTodo    key  sequence(8)                            8
@@ -121,8 +122,9 @@ import Data.Maybe (isJust)
 import Data.Word (Word16, Word32, Word64, Word8)
 import Hetoimasia.Terrain.Cell (Cell (..), Column (..), mkColumn)
 import Hetoimasia.Terrain.Connectivity (Axis (..), keyOrigin, keyParameters, mkComponentKey)
-import Hetoimasia.Terrain.Coordinate (AxisCoord, TileCoord (..), axisFromInteger, axisValue, tileCoord)
-import Hetoimasia.Terrain.Discovery (Boundary (..), Node (..), Record (..), RecordKey (..), Root (..), RunBody (..), RunValue (..), Todo (..), runRecord, validRun)
+import Hetoimasia.Terrain.Coordinate (AxisCoord, RegionCoord (..), TileCoord (..), axisFromInteger, axisValue, tileCoord)
+import Hetoimasia.Terrain.Discovery (Boundary (..), Node (..), Record (..), RecordKey (..), Root (..), RunBody (..), RunValue (..), Todo (..), pocketNameValid, runRecord, validRun)
+import Hetoimasia.Terrain.Pockets (PocketId (..))
 import Hetoimasia.Terrain.Palette (Palette, mkPackedBits, packCell, packedBits, unpackCell)
 import Hetoimasia.Terrain.Residency (Revision (..))
 import Hetoimasia.Terrain.Shape (cornerMaskValue, mkCornerMask)
@@ -190,6 +192,9 @@ nodeBytes (RunNode col lo) = BS.concat [BS.singleton 1, columnBytes col, biased 
 nodeBytes (CellNode col lo) = BS.concat [BS.singleton 2, columnBytes col, biased lo, BS.replicate 27 0]
 nodeBytes (BornNode (Revision born) tile) = BS.concat [BS.singleton 3, be64 born, tileBytes tile, BS.replicate 19 0]
 nodeBytes (RebuiltNode made tile known) = BS.concat [BS.singleton 4, rebuiltBytes made tile known, BS.replicate 18 0]
+nodeBytes (PocketNode (PocketId (RegionCoord rx ry rz) level y x)) = BS.concat [BS.singleton 5, biased rx, biased ry, biased rz, BS.pack [level, y, x], BS.replicate 24 0]
+-- no record names open sky: were it asked for, its key is the one reserved byte, which no reader accepts
+nodeBytes SkyNode = BS.singleton unsupportedTag
 
 -- | What a name a closure gave is written as, without its tag: 33 bytes.
 rebuiltBytes ∷ Revision → TileCoord → Bool → ByteString
@@ -220,6 +225,11 @@ getNode bs
       2 | zeros 25 → CellNode <$> getColumn bs 1 <*> storedAt Level Biased bs 17
       3 | zeros 33 → BornNode . Revision <$> storedAt NameRevision Be64 bs 1 <*> getTile bs 9
       4 | zeros 34 → getRebuilt bs 1
+      5 | zeros 28 → do
+        region ← RegionCoord <$> storedAt Level Biased bs 1 <*> storedAt Level Biased bs 9 <*> storedAt Level Biased bs 17
+        -- the check a replay makes: the region holds supported tiles and the first cell lies inside the chunk
+        pid ← PocketId region <$> storedAt AnyNumber Byte bs 25 <*> storedAt AnyNumber Byte bs 26 <*> storedAt AnyNumber Byte bs 27
+        if pocketNameValid pid then Just (PocketNode pid) else Nothing
       _ → Nothing
   where
     zeros from = BS.all (== 0) (BS.drop from bs)
@@ -253,6 +263,7 @@ encodeValue ∷ Palette → Record → ByteString
 encodeValue _ (RecRun hi) = BS.snoc (biased hi) runAirTag
 encodeValue _ (RecMaskRun hi mask) = BS.append (BS.snoc (biased hi) runMaskTag) (BS.singleton (fromIntegral (cornerMaskValue mask)))
 encodeValue _ (RecRoot (Root size known)) = BS.concat [BS.singleton 0, be64 size, BS.singleton (if known then 1 else 0)]
+encodeValue _ (RecChild SkyNode) = BS.singleton unsupportedTag
 encodeValue _ (RecChild node) = BS.cons 1 (nodeBytes node)
 encodeValue _ (RecTodo (Todo tile done)) = BS.snoc (tileBytes tile) done
 encodeValue _ (RecArea (x, y, z) node) = case node of
@@ -260,8 +271,8 @@ encodeValue _ (RecArea (x, y, z) node) = case node of
   -- an area is named only by a closure
   _ → BS.singleton unsupportedTag
 encodeValue palette (RecRunWith hi (RunValue body origin)) = case bodyBytes of
-  Just bytes → BS.concat [biased hi, bytes, maybe BS.empty nodeBytes origin]
-  Nothing → BS.singleton unsupportedTag
+  Just bytes | origin /= Just SkyNode → BS.concat [biased hi, bytes, maybe BS.empty nodeBytes origin]
+  _ → BS.singleton unsupportedTag
   where
     bodyBytes = case body of
       BodyAir → Just (BS.singleton runAirTag)

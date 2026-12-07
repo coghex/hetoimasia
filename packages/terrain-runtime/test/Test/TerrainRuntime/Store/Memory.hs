@@ -342,13 +342,13 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
     -- answer (17 bytes, of either tag), an absent answer (empty); and the bound itself: a 64-byte key with a 64-byte value, which no valid record reaches
     mFact ← lazily "Memory.mFact" $ sequence $
       [ do
-          v ← walkedOver ("Memory.mFact: " <> nm) 400 (ints 400) id (\is → pure (windowCheckpoint (factsOf (Fingerprint memIdent 1 [] []) [] (ReadSet [(kf i, Just (rf i)) | i ← is] [] [] [] [])) (emptyWindow memIdent 1))) (\w → evaluate (windowReadFactCount w))
+          v ← walkedOver ("Memory.mFact: " <> nm) 400 (ints 400) id (\is → pure (windowCheckpoint (factsOf (Fingerprint memIdent 1 [] []) [] (ReadSet [(kf i, Just (rf i)) | i ← is] [] [] [] [] [])) (emptyWindow memIdent 1))) (\w → evaluate (windowReadFactCount w))
           -- each variant against ITS OWN charge: its key and value lengths and the fixed entry overhead
           pure (Variant nm v (Just (BS.length (encodeKey (kf 1)) + BS.length (encodeValue memPalette (rf 1)) + readFactOverheadBytes)))
       | (nm, kf, rf) ← validPairs
       ]
         <> [ do
-               v ← walkedOver ("Memory.mFact: " <> "floor answer (17 bytes, an air or a mask run) or absent") 400 (ints 400) id (\is → pure (windowCheckpoint (factsOf (Fingerprint memIdent 1 [] []) [] (ReadSet [] [((columnAt (big i) (big (i + 1)), fromInteger (big (i + 2))), if odd i then Just (floorRunAnswer i) else Nothing) | i ← is] [] [] [])) (emptyWindow memIdent 1))) (\w → evaluate (windowReadFactCount w))
+               v ← walkedOver ("Memory.mFact: " <> "floor answer (17 bytes, an air or a mask run) or absent") 400 (ints 400) id (\is → pure (windowCheckpoint (factsOf (Fingerprint memIdent 1 [] []) [] (ReadSet [] [((columnAt (big i) (big (i + 1)), fromInteger (big (i + 2))), if odd i then Just (floorRunAnswer i) else Nothing) | i ← is] [] [] [] [])) (emptyWindow memIdent 1))) (\w → evaluate (windowReadFactCount w))
                pure (Variant "floor answer (17 bytes, an air or a mask run) or absent" v (Just (BS.length (encodeKey (runKey 1 1 1)) + 17 + readFactOverheadBytes)))
            , do
                -- the widest floor answer: one level of an exact cell that names a source node, held in BOTH maps as a plan holds it (the record the
@@ -357,7 +357,7 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
                    column' i = columnAt (big i) (big (i + 1))
                    lowEnd i = fromInteger (big (i + 2)) ∷ Int64
                    record i = RecRunWith (lowEnd i + 1) (widest i)
-                   facts is = ReadSet [(KeyRun (column' i) (lowEnd i), Just (record i)) | i ← is] [((column' i, lowEnd i), Just (lowEnd i, lowEnd i + 1, widest i)) | i ← is] [] [] []
+                   facts is = ReadSet [(KeyRun (column' i) (lowEnd i), Just (record i)) | i ← is] [((column' i, lowEnd i), Just (lowEnd i, lowEnd i + 1, widest i)) | i ← is] [] [] [] []
                v ← walkedOver ("Memory.mFact: " <> "an exact floor answer with the widest origin, through both maps (a 72-byte floor value)") 400 (ints 400) id (\is → pure (windowCheckpoint (factsOf (Fingerprint memIdent 1 [] []) [] (facts is)) (emptyWindow memIdent 1))) (\w → evaluate (windowReadFactCount w))
                let keyBytes' = BS.length (encodeKey (runKey 1 1 1))
                    recordBytes' = BS.length (encodeValue memPalette (record 1))
@@ -367,7 +367,7 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
                -- the largest answer a window keeps: the link after a link
                let link i = KeyLink (SrcNode (compKey 3 i))
                    child i = RecChild (SrcNode (compKey 3 (i + 7)))
-               v ← walkedOver ("Memory.mFact: " <> "the link after a link, with its child (the largest answer)") 400 (ints 400) id (\is → pure (windowCheckpoint (factsOf (Fingerprint memIdent 1 [] []) [] (ReadSet [] [] [] [(Just (link i), Just (link (i + 3), child i)) | i ← is] [])) (emptyWindow memIdent 1))) (\w → evaluate (windowReadFactCount w))
+               v ← walkedOver ("Memory.mFact: " <> "the link after a link, with its child (the largest answer)") 400 (ints 400) id (\is → pure (windowCheckpoint (factsOf (Fingerprint memIdent 1 [] []) [] (ReadSet [] [] [] [(Just (link i), Just (link (i + 3), child i)) | i ← is] [] [])) (emptyWindow memIdent 1))) (\w → evaluate (windowReadFactCount w))
                pure (Variant "the link after a link, with its child (the largest answer)" v (Just recordFactBytes))
            , do
                v ← walkedOver ("Memory.mFact: " <> "the bound: a 64-byte key with a 64-byte value (not reachable by a valid record)") 400 (ints 400) id (\is → pure (Map.fromList [(toShort (BS.append (be64 (fromIntegral i)) (BS.pack [fromIntegral (i + j) | j ← [1 .. maxKeyBytes - 8]])), toShort (BS.pack [fromIntegral (i + j + 3) | j ← [1 .. maxValueBytes]])) | i ← is])) (\m → evaluate (Map.size m))
@@ -498,10 +498,10 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
     -- is in it; the proof facts are a LIST there (not the window's Set); the fingerprint holds the roots and the pinned versions
     mFacts ← lazily "Memory.mFacts" $ sequence
       [ do
-          v ← walkedOver ("Memory.mFacts: " <> "N packed read facts, the largest kind (a source key and a source child)") 400 (ints 400) id (\is → pure (factsOf (Fingerprint memIdent 1 [] []) [] (ReadSet [(KeyLink (SrcNode (compKey 3 i)), Just (RecChild (SrcNode (compKey 3 (i + 7))))) | i ← is] [] [] [] []))) (\fx → evaluate (factsRetainedBytes fx))
+          v ← walkedOver ("Memory.mFacts: " <> "N packed read facts, the largest kind (a source key and a source child)") 400 (ints 400) id (\is → pure (factsOf (Fingerprint memIdent 1 [] []) [] (ReadSet [(KeyLink (SrcNode (compKey 3 i)), Just (RecChild (SrcNode (compKey 3 (i + 7))))) | i ← is] [] [] [] [] []))) (\fx → evaluate (factsRetainedBytes fx))
           pure (Variant "N packed read facts, the largest kind (a source key and a source child)" v (Just (BS.length (encodeKey (KeyLink (SrcNode (compKey 3 1)))) + BS.length (encodeValue memPalette (RecChild (SrcNode (compKey 3 8)))) + readFactOverheadBytes)))
       , do
-          v ← walkedOver ("Memory.mFacts: " <> "N proof facts, a list (the largest constructor)") 400 (ints 400) id (\is → pure (factsOf (Fingerprint memIdent 1 [] []) [FactOutOf (PageNo (fromInteger (big i))) ByPath (PageNo (fromInteger (big (i + 1)))) | i ← is] (ReadSet [] [] [] [] []))) (\fx → evaluate (factsRetainedBytes fx))
+          v ← walkedOver ("Memory.mFacts: " <> "N proof facts, a list (the largest constructor)") 400 (ints 400) id (\is → pure (factsOf (Fingerprint memIdent 1 [] []) [FactOutOf (PageNo (fromInteger (big i))) ByPath (PageNo (fromInteger (big (i + 1)))) | i ← is] (ReadSet [] [] [] [] [] []))) (\fx → evaluate (factsRetainedBytes fx))
           pure (Variant "N proof facts, a list (the largest constructor)" v (Just factBytes))
       , do
           v ← walkedOver ("Memory.mFacts: " <> "the fingerprint of a live build with every reader on a version of its own") 200 (ints 200) id (\is → pure (map worstFingerprint is)) (\fs → evaluate (sum [fromIntegral ver + sum [fromIntegral n + fromIntegral c | (PageNo n, c) ← rs] + sum [fromIntegral v' + sum [fromIntegral n + fromIntegral c | (PageNo n, c) ← ps] | (v', ps) ← pins] | Fingerprint _ ver rs pins ← fs]))
@@ -619,7 +619,7 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
         (maxTypedReads * typedReadBytes + fixed <= txnRamLimit, (maxTypedReads + 1) * typedReadBytes + fixed > txnRamLimit) `shouldBe` (True, True)
       other → expectationFailure ("expected one typed-read row, found " <> show (length other))
   it "a Facts value of N read facts and N proof facts retains no more than factsRetainedBytes says (measured on one value, accounted on another)" $ do
-    let mkFacts salt = factsOf (worstFingerprint salt) [FactGone (fromInteger (big (i + salt))) (PageNo (fromInteger (big (i + salt + 1)))) | i ← [1 .. maxProofFacts]] (ReadSet [(KeyLink (SrcNode (compKey 3 (i + salt))), Just (RecChild (SrcNode (compKey 3 (i + salt + 7))))) | i ← ints nFacts] [] [] [] [])
+    let mkFacts salt = factsOf (worstFingerprint salt) [FactGone (fromInteger (big (i + salt))) (PageNo (fromInteger (big (i + salt + 1)))) | i ← [1 .. maxProofFacts]] (ReadSet [(KeyLink (SrcNode (compKey 3 (i + salt))), Just (RecChild (SrcNode (compKey 3 (i + salt + 7))))) | i ← ints nFacts] [] [] [] [] [])
     -- the whole value, counted closure by closure: everything reachable from it, nothing taken off
     -- the fingerprint's lists are lazy: its roots, versions and checksums are forced (as the fingerprint row forces them), so the walk
     -- counts what they are and not the thunks that make them
@@ -637,7 +637,7 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
       Left why → expectationFailure (show why)
   it "the read facts at their ceiling retain no more than the ceiling: N of them, near maxReadFactBytes, in total" $ do
     -- the checkpointed window, counted closure by closure as a whole (its fixed part included)
-    mTotal ← lazily "Memory.mTotal" (walkedWhole "the read facts at their ceiling" (pure (windowCheckpoint (factsOf (Fingerprint memIdent 1 [] []) [] (ReadSet [(KeyLink (SrcNode (compKey 3 i)), Just (RecChild (SrcNode (compKey 3 (i + 7))))) | i ← ints nFacts] [] [] [] [])) (emptyWindow memIdent 1))) (\w → evaluate (windowReadFactCount w)))
+    mTotal ← lazily "Memory.mTotal" (walkedWhole "the read facts at their ceiling" (pure (windowCheckpoint (factsOf (Fingerprint memIdent 1 [] []) [] (ReadSet [(KeyLink (SrcNode (compKey 3 i)), Just (RecChild (SrcNode (compKey 3 (i + 7))))) | i ← ints nFacts] [] [] [] [] [])) (emptyWindow memIdent 1))) (\w → evaluate (windowReadFactCount w)))
     printLine ("MEMORY read facts at the ceiling: " <> show nFacts <> " facts retain " <> show mTotal <> " B of " <> show maxReadFactBytes)
     (mTotal <= maxReadFactBytes) `shouldBe` True
     unless (nFacts > 0) (expectationFailure "no facts")

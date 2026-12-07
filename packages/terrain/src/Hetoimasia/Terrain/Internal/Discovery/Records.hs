@@ -33,6 +33,7 @@
 module Hetoimasia.Terrain.Internal.Discovery.Records
   ( Node (..)
   , rebuiltName
+  , pocketNameValid
   , Boundary (..)
   , Area (..)
   , RunBody (..)
@@ -64,9 +65,11 @@ module Hetoimasia.Terrain.Internal.Discovery.Records
 import Data.Int (Int64)
 import Data.Word (Word64, Word8)
 import Hetoimasia.Terrain.Changes (ChangeRun (..), Replacement (..))
-import Hetoimasia.Terrain.Coordinate (TileCoord (..))
+import Hetoimasia.Terrain.Coordinate (RegionCoord, TileCoord (..))
 import Hetoimasia.Terrain.Internal.Cell (Cell, Column)
 import Hetoimasia.Terrain.Internal.Connectivity.Index (Axis, ComponentKey)
+import Hetoimasia.Terrain.Internal.Generated (regionSupported)
+import Hetoimasia.Terrain.Internal.Pockets (PocketId (..))
 import Hetoimasia.Terrain.Internal.Shape (CornerMask)
 import Hetoimasia.Terrain.Residency (ArenaId, Revision)
 
@@ -89,12 +92,20 @@ import Hetoimasia.Terrain.Residency (ArenaId, Revision)
 -- replaces the class and deletes it: a name with no record is a retired one. No rebuilt class is a
 -- family of voids that differ only in a coordinate: a closure reaches a box more than a tile wide
 -- along an axis only through a connection along that axis, which joins all of it.
+--
+-- Over a function source ("Hetoimasia.Terrain.Generated") the void of an untouched cell is in one of
+-- two spaces that take the place of a source component. A covered cell's void is in its chunk's
+-- pocket ('PocketNode', named by the pocket's 'PocketId'), and a pocket with no record is known
+-- exactly when it touches open sky. A cell at or above its column's sky level is open sky
+-- ('SkyNode'): one space, known from the start, which no record ever names and nothing is joined to.
 data Node
   = SrcNode !ComponentKey
   | RunNode !Column !Int64
   | CellNode !Column !Int64
   | BornNode !Revision !TileCoord
   | RebuiltNode !Revision !TileCoord !Bool
+  | PocketNode !PocketId
+  | SkyNode
   deriving stock (Eq, Ord, Show)
 
 -- | What a boundary of a history's terrain separates: terrain itself, or only the names of voids
@@ -106,6 +117,11 @@ data Boundary = Content | Name
 rebuiltName ∷ Node → Bool
 rebuiltName RebuiltNode {} = True
 rebuiltName _ = False
+
+-- | Whether a pocket's name is one a chunk can give: its region holds supported tiles and its first cell lies inside the chunk.
+-- Records name pockets with no source to ask, so this is all a replay can check of one.
+pocketNameValid ∷ PocketId → Bool
+pocketNameValid (PocketId region level y x) = regionSupported region && level < 32 && y < 16 && x < 16
 
 -- | A box of source cells a closure gave a class: its lowest tile, one past its highest on each
 -- axis (x, y, z) and the name of the class.
@@ -253,6 +269,9 @@ data Lookup
   | LookupArea !TileCoord
   | LookupNext !(Maybe RecordKey)
   | LookupBound !Boundary !Axis !Bool !Int64
+  | -- | The packed chunk of this region of a function source, with its pockets: ground, not a record. Only an
+    -- operation over a function source asks for one, and the caller, not the provider, supplies it.
+    LookupChunk !RegionCoord
   deriving stock (Eq, Ord, Show)
 
 -- | The answer to a record request: the record, a confirmed absence, or the lookup
@@ -300,13 +319,16 @@ recordRun (RecRunWith hi run) = Just (hi, run)
 recordRun _ = Nothing
 
 -- | The accounted bytes of a node key: a source component key holds a tile and
--- three optional parameters, a run a column and a level, a birth a revision and a tile.
+-- three optional parameters, a run a column and a level, a birth a revision and a tile, a pocket a region and three offsets.
 nodeKeyBytes ∷ Node → Int
 nodeKeyBytes (SrcNode _) = 96
 nodeKeyBytes (RunNode _ _) = 40
 nodeKeyBytes (CellNode _ _) = 40
 nodeKeyBytes (BornNode _ _) = 48
 nodeKeyBytes RebuiltNode {} = 56
+nodeKeyBytes (PocketNode _) = 40
+-- never in a record
+nodeKeyBytes SkyNode = 8
 
 -- | The container overhead of one retained entry.
 entryOverheadBytes ∷ Int
