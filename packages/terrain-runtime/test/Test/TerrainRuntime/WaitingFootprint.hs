@@ -27,6 +27,7 @@ import Control.Monad (forM_)
 import Data.IORef (newIORef)
 import Data.List (sort)
 import qualified Data.Map.Strict as Map
+import qualified Data.Set as Set
 import Data.Word (Word64)
 import Hetoimasia.Terrain.Cell (zRangeHi, zRangeLo)
 import Hetoimasia.Terrain.Coordinate (RegionCoord)
@@ -160,8 +161,12 @@ measured preparing c = withServiceUsing funded alwaysAdmitting noProbe $ \svc �
   record ← maybe (fail (caseName c <> ": no record while it waits")) (evaluate . snd) found
   -- the palette itself, evaluated, so that what the walk leaves out is what the palette holds and nothing the arena holds beside it
   palette ← maybe (fail (caseName c <> ": no arena while it waits")) (evaluate . viewPalette) arena
-  walked ← retainedDataBeside skipped (["PreparedSettlement"] <> dropped <> map fst (caseAnswer c)) palette record
+  (walked, references) ← retainedDataBeside skipped (["PreparedSettlement"] <> dropped <> map fst (caseAnswer c)) palette record
   retThunks walked `shouldBe` 0
+  -- one delivery, by the record's own references: the answer is referred to once (by the phase, or by the prepared settlement that
+  -- holds it), and a prepared settlement once for a preparing host and never otherwise
+  let delivery = Set.fromList ("PreparedSettlement" : take 1 (map fst (caseAnswer c)))
+  Map.restrictKeys references delivery `shouldBe` Map.fromList ([("PreparedSettlement", 1) | preparing] <> take 1 (map (\(k, _) → (k, 1)) (caseAnswer c)))
   -- the walk reached the staged answer, at the size claimed, once, through the one form of delivery its host selected; it reached no
   -- region demand and no coverage map
   retConstructors walked `shouldBe` Map.fromList ([("PreparedSettlement", 1) | preparing] <> caseAnswer c)
