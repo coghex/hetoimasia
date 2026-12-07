@@ -58,8 +58,9 @@
 -- ground joins that cell's pocket, and pockets are joined to each other only by the edits that
 -- reach them, so a dig into a cave discovers the pocket on its side of a chunk face alone. A
 -- replacement is never 'MaySeal' and no closure is begun; the voids it leaves keep their nodes,
--- and a void it leaves in the sky starts known. A cell that was open sky only gains solid, so it has
--- no obligation: its faces could teach nothing. There is no compiled component: the
+-- and a void it leaves in the sky stays open sky: a run that names no node at an untouched open-sky
+-- position reads as open sky, so the void is known at once and nothing records the sky. Such a void
+-- stays open sky, and known, even once placed solid boxes it in. There is no compiled component: the
 -- whole-component readers answer 'UnknownComponent', and a region is planned cell by cell.
 -- A record may name a pocket; replay checks the name's shape ('pocketNameValid').
 --

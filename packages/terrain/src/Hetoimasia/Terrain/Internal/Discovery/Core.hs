@@ -1027,12 +1027,12 @@ occupiedNow = isJust . cellShapeKey . nowCell
 -- split and coalescing of the storage run that holds the cell. A cell no run covers has the void of
 -- the area that holds it, in a rebuilt history, and of its source component otherwise.
 nodeOf ∷ TileCoord → CellNow → Int → M (Maybe Node)
-nodeOf tile@(TileCoord x y z) now index = case nowRun now of
+nodeOf tile@(TileCoord x y _) now index = case nowRun now of
   Nothing → sourceNodeOf tile index
   Just (lo, RunValue body origin) → case body of
     BodyAir → pure (single (fromMaybe (RunNode col lo) origin))
-    BodyMask _ → pure (single (fromMaybe (CellNode col (axisValue z)) origin))
-    BodyExact _ → pure (single (fromMaybe (CellNode col (axisValue z)) origin))
+    BodyMask _ → single . (`fromMaybe` origin) <$> impliedNode tile
+    BodyExact _ → single . (`fromMaybe` origin) <$> impliedNode tile
     BodySource → case origin of
       Just o | index == 0 && hasVoid → pure (Just o)
       _ → sourceNodeOf tile index
@@ -1042,6 +1042,16 @@ nodeOf tile@(TileCoord x y z) now index = case nowRun now of
     single node
       | index == 0 && hasVoid = Just node
       | otherwise = Nothing
+
+-- | The node a level's void has when its run names none: the level's own ('CellNode'), or, over a function source at a tile of
+-- open sky, open sky itself, so a void a replacement leaves in the sky stays open sky with no record naming it. Its cost: such a
+-- void is open sky, and known, even once placed solid boxes it in; knowledge is never lost in any case.
+impliedNode ∷ TileCoord → M Node
+impliedNode tile@(TileCoord x y z) = do
+  env ← askEnv
+  pure $ case envGround env of
+    FunctionGround source _ | openSkyAt source tile → SkyNode
+    _ → CellNode (Column x y) (axisValue z)
 
 -- | The node a tile's void has when no run covers it. A full block has no void and is never asked
 -- for an area. Over a function source the void is open sky or its chunk's pocket.
@@ -1978,26 +1988,20 @@ data Level = Level
   , lvKnown ∷ !Bool
   -- ^ Whether the old void's class gains positive known volume if it is known.
   , lvOldNode ∷ !(Maybe Node)
-  , lvSkyKept ∷ !(Maybe Node)
-  -- ^ The node of a void that survives from open sky, which is born known: no record names the sky.
   }
 
 stagePlacement ∷ Env → Header → [Change] → M Placed
 stagePlacement env hdr changes = do
-  born ← nextContent hdr
-  levels ← mapM (levelOf env born) changes
   let points = length changes
-      -- a cell whose old void was open sky only gains solid, and what survives of its void is known already: inspecting its faces
-      -- could teach nothing, so it has no obligation, and its known root takes no more than the obligation would have
-      obligations = [c | (c, l) ← zip changes levels, cellShapeKey (nowCell (chNow c)) /= cellShapeKey (replaceFinal (chEntry c)), lvOldNode l /= Just SkyNode]
+      obligations = [c | c ← changes, cellShapeKey (nowCell (chNow c)) /= cellShapeKey (replaceFinal (chEntry c))]
       count = length obligations
       tailSeq = hTail hdr
   if tailSeq > maxBound - fromIntegral count then stopWith StopOverflow else pure ()
+  born ← nextContent hdr
+  levels ← mapM (levelOf env born) changes
   let columns = Map.fromListWith (<>) [(Column x y, [l]) | l ← levels, let TileCoord x y _ = lvTile l]
   mapM_ (uncurry editColumn) (Map.toAscList columns)
   mapM_ (\(i, c) → putRec (KeyTodo (tailSeq + i)) (RecTodo (Todo (replaceTile (chEntry c)) 1))) (zip [0 ..] obligations)
-  -- a void kept from open sky is known space that stays known: its new node is a known root of its own
-  forM_ [n | Level {lvSkyKept = Just n} ← levels] $ \n → putRec (KeyLink n) (RecRoot (Root 1 True))
   gains ← fmap concat . forM [l | l ← levels, lvKnown l] $ \l → case lvOldNode l of
     Nothing → pure []
     Just node → do
@@ -2013,33 +2017,28 @@ levelOf ∷ Env → Revision → Change → M Level
 levelOf _ born (Change e now) = do
   oldNode ← nodeOf tile now 0
   source ← sourceCellOf tile
+  implied ← impliedNode tile
   let kept = case oldNode of
         Just held | voidsOverlap (cellShapeKey old) (cellShapeKey final) → Just held
         _ → Nothing
-      -- open sky is never named by a record: a void that survives from it is born, known
-      fromSky = hasVoid && kept == Just SkyNode
-      node
-        | fromSky = Just (BornNode born tile)
-        | hasVoid = Just (fromMaybe (BornNode born tile) kept)
-        | otherwise = Nothing
+      node = if hasVoid then Just (fromMaybe (BornNode born tile) kept) else Nothing
       gain = isJust kept && voidAdded (cellShapeKey old) (cellShapeKey final)
+      -- a void kept from open sky is named by its run's key alone ('impliedNode'): no record names the sky
       perLevel body = case node of
-        Just n | n /= CellNode col level → Just (PieceRun (RunValue body (Just n)))
+        Just n | n /= implied → Just (PieceRun (RunValue body (Just n)))
         _ → Just (PieceRun (RunValue body Nothing))
   -- the level's own source void is looked up only where the answer decides the run
   piece ← case retainedBody (retainFinal source final) of
-    Just BodyAir → pure (PieceAir <$> node)
+    Just BodyAir → pure (if node == Just SkyNode then Nothing else PieceAir <$> node)
     Just body → pure (perLevel body)
     Nothing
       | isNothing node → pure Nothing
       | otherwise → do
           sourceNode ← sourceNodeOf tile 0
           pure (if node == sourceNode then Nothing else Just (PieceRun (RunValue BodySource node)))
-  pure (Level tile piece gain oldNode (if fromSky then node else Nothing))
+  pure (Level tile piece gain oldNode)
   where
-    tile@(TileCoord x y z) = replaceTile e
-    col = Column x y
-    level = axisValue z
+    tile = replaceTile e
     old = nowCell now
     final = replaceFinal e
     hasVoid = not (null (cellComponents (cellOpenings final)))

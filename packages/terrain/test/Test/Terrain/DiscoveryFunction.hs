@@ -26,13 +26,31 @@ type Region = (Integer, Integer, Integer)
 limits ∷ DiscoveryLimits
 limits = defaultDiscoveryLimits
 
+-- | Generous limits, for an example that narrows one of them.
+limitsSpec ∷ DiscoverySpec
+limitsSpec =
+  DiscoverySpec
+    { specBatchUpdates = 64
+    , specInspectedRecords = 100000
+    , specDeltaRecords = 100000
+    , specDeltaBytes = 1048576
+    , specScratchBytes = 4194304
+    , specPendingObligations = 65536
+    , specRetainedBytes = 50331648
+    , specBoundaryFaces = 1024
+    }
+
 full ∷ Allowance
 full = allowanceOf limits
 
 -- | The environment of a generator with the chunks of these regions supplied as ground. Its chunk function fails for every other
 -- chunk, so an operation that generated ground it was not given would fail the example.
 envsOf ∷ Gen → [Region] → Env
-envsOf gen regions = withSource (gSpec (forbidding regions gen)) (\g → mkFunctionEnv limits g (foldr (withChunk . groundChunk g . pack g) noGround regions))
+envsOf = envsWith limits
+
+-- | 'envsOf' under other limits.
+envsWith ∷ DiscoveryLimits → Gen → [Region] → Env
+envsWith lim gen regions = withSource (gSpec (forbidding regions gen)) (\g → mkFunctionEnv lim g (foldr (withChunk . groundChunk g . pack g) noGround regions))
 
 regionAt ∷ Region → RegionCoord
 regionAt (x, y, z) = RegionCoord (fromInteger x) (fromInteger y) (fromInteger z)
@@ -227,6 +245,7 @@ spec = describe "discovery over a function source" $ do
     it "keeps a slope placed in the sky known at once, with no advance of the knowledge revision" $ do
       let sloped = place env (tile 28 3 20) Air (solid "stone" 6) fresh
       voidAt env sloped (tile 28 3 20) `shouldBe` Right VoidKnown
+      classAt env sloped (tile 28 3 20) `shouldBe` Right (Just SkyNode)
       knowledgeRevision sloped `shouldBe` knowledgeRevision fresh
       let drained = drain env sloped
       voidAt env drained (tile 28 3 20) `shouldBe` Right VoidKnown
@@ -248,6 +267,24 @@ spec = describe "discovery over a function source" $ do
           knowledgeRevision placed `shouldBe` knowledgeRevision start
           namesSky placed `shouldBe` False
         other → expectationFailure ("the two-cell replacement: " <> show other)
+    it "keeps two touching ramps placed in the sky one space with the sky, before and after their batch" $ do
+      -- both rise east; their voids meet over half the face between them
+      let entries = [CellReplacement (tile 3 y 20) Air (solid "stone" 6) | y ← [3, 4]]
+          staged = case stageReplacement env (hdr fresh) (prov fresh) full entries of
+            Right (PlaceStaged c) → applied c fresh
+            other → error ("the replacement: " <> show other)
+          drained = drain env staged
+      [classAt env staged (tile 3 y 20) | y ← [3, 4]] `shouldBe` replicate 2 (Right (Just SkyNode))
+      [classAt env drained (tile 3 y 20) | y ← [3, 4]] `shouldBe` replicate 2 (Right (Just SkyNode))
+      namesSky drained `shouldBe` False
+    it "admits a replacement in the sky against the obligations it allocates" $ do
+      let entries = [CellReplacement (tile 3 y 20) Air (solid "stone" 6) | y ← [3, 4]]
+          pendingLimit n = must (mkDiscoveryLimits (limitsSpec {specPendingObligations = n}))
+          stage n = let e = envsWith (pendingLimit n) caves [c0, c1] in stageReplacement e (hdr fresh) (prov fresh) (allowanceOf (pendingLimit n)) entries
+      stage 1 `shouldBe` Left (CapacityBlocked CapacityObligations 2 1)
+      case stage 2 of
+        Right (PlaceStaged c) → reportPendingAfter (candidateReport c) `shouldBe` 2
+        other → expectationFailure ("the replacement under a limit of two: " <> show other)
     it "answers PlaceInvalid for a final material the source does not declare, before any chunk is asked for" $ do
       let none = envsOf (forbidding [] caves) []
       stageReplacement none (hdr fresh) (prov fresh) full [CellReplacement (tile 20 3 10) stone15 (solid "granite" 15)] `shouldBe` Right PlaceInvalid
