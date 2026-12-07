@@ -107,6 +107,8 @@ valueFor key g = case key of
     let (d, g') = below 6 g
      in (todoRec (toInteger (i `mod` 17)) (toInteger (i `mod` 5)) 3 (fromIntegral d + 1), g')
   KeyArea _ → error "the workload makes no area"
+  KeyProcessed _ → error "the workload makes no processed chunk"
+  KeyWanted _ → error "the workload makes no want"
 
 applyRef ∷ [(RecordKey, Maybe Record)] → Map.Map RecordKey Record → Map.Map RecordKey Record
 applyRef ws m = foldl (\acc (k, v) → maybe (Map.delete k acc) (\r → Map.insert k r acc) v) m ws

@@ -11,6 +11,7 @@ import qualified Test.Terrain.Discovery as Discovery
 import qualified Test.Terrain.DiscoveryNarrowing as DiscoveryNarrowing
 import qualified Test.Terrain.DiscoveryClosure as DiscoveryClosure
 import qualified Test.Terrain.DiscoveryFunction as DiscoveryFunction
+import qualified Test.Terrain.DiscoveryChunks as DiscoveryChunks
 import qualified Test.Terrain.DiscoveryReplacement as DiscoveryReplacement
 import qualified Test.Terrain.DiscoveryRegion as DiscoveryRegion
 import qualified Test.Terrain.Generated as Generated
@@ -58,6 +59,7 @@ spec = describe "Terrain" $ do
   DiscoveryReplacement.spec
   DiscoveryClosure.spec
   DiscoveryFunction.spec
+  DiscoveryChunks.spec
   Resident.spec
   Residency.spec
   ResidencyCycle.spec
