@@ -103,7 +103,9 @@ module Hetoimasia.Terrain.Changes
   , ReplaceOutcome (..)
   , replaceCells
   , resolveReplacements
+  , resolveReplacementsOver
   , observationStale
+  , observationStaleOver
 
     -- * Merging and restoring
   , MergeError (..)
@@ -440,7 +442,12 @@ replaceCells limits source entries changes = case resolveReplacements source ent
 -- source does not declare. Decided from the request and the source's declared materials alone,
 -- before any current cell is read. The one rule 'replaceCells' and the discovery model share.
 resolveReplacements ∷ Source → [CellReplacement] → Maybe [CellReplacement]
-resolveReplacements source entries = case (shaped, traverse own entries) of
+resolveReplacements source = resolveReplacementsOver (sourceMaterialList source)
+
+-- | 'resolveReplacements' against a list of declared materials, for a source that is not a recipe: a function source
+-- declares its materials as a recipe does.
+resolveReplacementsOver ∷ [MaterialId] → [CellReplacement] → Maybe [CellReplacement]
+resolveReplacementsOver declared entries = case (shaped, traverse own entries) of
   (True, Just resolved) | not (any malformed resolved) → Just resolved
   _ → Nothing
   where
@@ -455,20 +462,22 @@ resolveReplacements source entries = case (shaped, traverse own entries) of
     unsolid _ = False
     -- Both cells with the source's own identifier for their material, so an exact run, and a command held
     -- until its settlement, retain references the source owns, never the caller's copies.
-    own e = (\final → e {replaceObserved = fromMaybe (replaceObserved e) (ownCell source (replaceObserved e)), replaceFinal = final}) <$> ownCell source (replaceFinal e)
+    own e = (\final → e {replaceObserved = fromMaybe (replaceObserved e) (ownCell declared (replaceObserved e)), replaceFinal = final}) <$> ownCell declared (replaceFinal e)
 
--- | The source's own copy of a cell: 'Nothing' when it names a material the source does not declare.
-ownCell ∷ Source → Cell → Maybe Cell
-ownCell source cell = case cell of
+-- | The source's own copy of a cell, from its declared materials: 'Nothing' when it names a material the source does not declare.
+ownCell ∷ [MaterialId] → Cell → Maybe Cell
+ownCell declared cell = case cell of
   Air → Just Air
-  CornerSolid material mask → (`CornerSolid` mask) <$> declared material
-  where
-    declared material = find (== material) (sourceMaterialList source)
+  CornerSolid material mask → (`CornerSolid` mask) <$> find (== material) declared
 
 -- | Whether an entry's observation is stale against the cell now at its tile: the cell differs in
 -- material or value, or the observed cell names a material the source does not declare.
 observationStale ∷ Source → CellReplacement → Cell → Bool
-observationStale source e current = current /= replaceObserved e || isNothing (ownCell source (replaceObserved e))
+observationStale source = observationStaleOver (sourceMaterialList source)
+
+-- | 'observationStale' against a list of declared materials.
+observationStaleOver ∷ [MaterialId] → CellReplacement → Cell → Bool
+observationStaleOver declared e current = current /= replaceObserved e || isNothing (ownCell declared (replaceObserved e))
 
 -- | Canonical changes from removed intervals, as an offload or reload hands them
 -- back: overlapping and touching inputs are merged, whatever their order. A

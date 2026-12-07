@@ -799,7 +799,7 @@ workEntries ∷ Store → [WorkWrite] → [(ByteString, Maybe ByteString)]
 workEntries s = concatMap (uncurry (encodeWork (siPalette (sIdent s))))
 
 noReads ∷ ReadSet
-noReads = ReadSet [] [] [] [] []
+noReads = ReadSet [] [] [] [] [] []
 
 stopWhy ∷ Stop → Either IntegrityWhy (Maybe PageNo)
 stopWhy stop' = whyMissing [Left stop']
@@ -1261,6 +1261,8 @@ readerCheckpoint s tok win asked = do
           [(t, a) | LookupArea t ← asked, Just a ← [told (fetchArea prov t)]]
           [(k, a) | LookupNext k ← asked, Just a ← [told (fetchNext prov k)]]
           [((kind, axis, up, v), a) | LookupBound kind axis up v ← asked, Just a ← [told (fetchBound prov kind axis up v)]]
+          -- ground is the caller's: no page answers a chunk
+          []
       packed = foldr (uncurry withAreaProgress) (packReads (windowPalette win) answers) [(t, at) | LookupArea t ← asked, isNothing (told (fetchArea prov t)), Just at ← [areaProgress (pinView s p win) (pinHeader p) (rootsOfPins p) t]]
       seen = windowFactsFor fp win
   pure (if fst (packedReadsFresh packed seen) == 0 then Nothing else Just (windowCheckpoint (Facts fp [] packed) win))

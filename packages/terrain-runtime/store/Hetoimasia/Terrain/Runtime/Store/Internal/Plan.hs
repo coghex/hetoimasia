@@ -2147,6 +2147,8 @@ missingPage win hdr rootFor asked = whyMissing attempts
       LookupArea tile → [() <$ areaOf win hdr rootFor tile]
       LookupNext after → [() <$ nextAfter win hdr rootFor after]
       LookupBound kind axis up v → [() <$ boundAt win rootFor kind axis up v]
+      -- ground is the caller's, not a page's
+      LookupChunk _ → []
 
 -- | The first page a lookup waits for, or why the records it read cannot be what they say.
 whyMissing ∷ [Either Stop ()] → Either IntegrityWhy (Maybe PageNo)

@@ -26,6 +26,7 @@ import Hetoimasia.Terrain.Discovery (Area (..), Authority (..), Boundary (..), H
 import Hetoimasia.Terrain.Shape (mkCornerMask)
 import Hetoimasia.Terrain.Connectivity (Axis (..), mkComponentKey)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord (..), axisFromInteger)
+import Hetoimasia.Terrain.Pockets (PocketId (..))
 import Hetoimasia.Terrain.Palette (Palette, emptyPalette, internMaterial, packCell, packedBits)
 import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Crc32c (crc32c)
@@ -68,7 +69,7 @@ buildPage arena source no kind tree level count payload =
       header =
         BS.concat
           [ BC.pack "HTRP"
-          , le16' 5
+          , le16' 6
           , BS.pack [kind, tree]
           , le64' arena
           , le64' source
@@ -256,7 +257,7 @@ spec = describe "the private page codec against independent bytes" $ do
       BS.length runPage `shouldBe` 4096
       -- header fields at their documented offsets
       BS.take 4 runPage `shouldBe` BC.pack "HTRP"
-      getLe16' runPage 4 `shouldBe` 5
+      getLe16' runPage 4 `shouldBe` 6
       (BS.index runPage 6, BS.index runPage 7, BS.index runPage 32) `shouldBe` (1, 0, 0)
       (getLe64' runPage 8, getLe64' runPage 16, getLe64' runPage 24) `shouldBe` (1, 7, 0)
       (getLe16' runPage 34, getLe16' runPage 36) `shouldBe` (1, 40 + 2 + 24 + 9)
@@ -366,11 +367,11 @@ spec = describe "the private page codec against independent bytes" $ do
       let check ∷ String → ByteString → PageError → Expectation
           check name bs e = (name, decode (reseal bs)) `shouldBe` (name, Left e)
       check "magic" (mutate 0 (+ 1) runPage) BadMagic
-      -- the independent parser agrees: the page of this version, and the same page re-sealed as version 4, which it refuses
-      either id (const "accepted") (parsePage 1 7 runPage) `shouldBe` "accepted"
-      either id (const "accepted") (parsePage 1 7 (reseal (setBytes 4 (le16' 4) runPage))) `shouldBe` "version"
-      -- version 5 replaces version 4 for every page: the old version and an unknown one are refused, with no reader of either
-      forM_ [0, 1, 2, 3, 4, 6, 65535] $ \v → check ("version " <> show v) (setBytes 4 (le16' v) runPage) (UnsupportedVersion v)
+      -- version 6 replaces version 5 for every page: the old version and an unknown one are refused, with no reader of either
+      forM_ [0, 1, 2, 3, 4, 5, 7, 65535] $ \v → check ("version " <> show v) (setBytes 4 (le16' v) runPage) (UnsupportedVersion v)
+      -- the suite's own parser reads the documented layout the same way: version 6, and the old version 5 refused
+      either Left (const (Right ())) (parsePage 1 7 runPage) `shouldBe` Right ()
+      either Left (const (Right ())) (parsePage 1 7 (reseal (setBytes 4 (le16' 5) runPage))) `shouldBe` Left "version"
       check "kind" (mutate 6 (const 9) runPage) (UnsupportedKind 9)
       check "kind zero" (mutate 6 (const 0) runPage) (UnsupportedKind 0)
       check "tree" (mutate 7 (const 9) runPage) (UnsupportedTree 9)
@@ -783,8 +784,8 @@ spec = describe "the private page codec against independent bytes" $ do
       forM_ keys $ \k → decodeValue emptyPalette k BS.empty `shouldBe` Nothing
     it "returns a present and an absent record through the window as it went in" $ do
       let recKey = KeyLink (srcNode 1 1 1)
-          w = windowCheckpoint (factsOf (Fingerprint ident0 1 [] []) [] (ReadSet [(recKey, Just r) | r ← [childRec (srcNode 2 2 2)]] [] [] [] [])) (emptyWindow ident0 1)
-          wAbsent = windowCheckpoint (factsOf (Fingerprint ident0 1 [] []) [] (ReadSet [(recKey, Nothing)] [] [] [] [])) (emptyWindow ident0 1)
+          w = windowCheckpoint (factsOf (Fingerprint ident0 1 [] []) [] (ReadSet [(recKey, Just r) | r ← [childRec (srcNode 2 2 2)]] [] [] [] [] [])) (emptyWindow ident0 1)
+          wAbsent = windowCheckpoint (factsOf (Fingerprint ident0 1 [] []) [] (ReadSet [(recKey, Nothing)] [] [] [] [] [])) (emptyWindow ident0 1)
       windowReadRecord recKey w `shouldBe` Just (Just (childRec (srcNode 2 2 2)))
       windowReadRecord recKey wAbsent `shouldBe` Just Nothing
       windowReadRecord (KeyLink (srcNode 9 9 9)) w `shouldBe` Nothing
@@ -794,18 +795,18 @@ spec = describe "the private page codec against independent bytes" $ do
           at = TileCoord (axis 1) (axis 2) (axis 3)
           bytes reads' = packedReadsBytes (packReads emptyPalette reads')
           shapes =
-            [ ReadSet [(KeyLink wide, Just (RecChild wide))] [] [] [] []
-            , ReadSet [(KeyTodo maxBound, Just (todoRec 1 2 3 255))] [] [] [] []
-            , ReadSet [] [] [(at, Just (Area at (9, 9, 9) rebuilt))] [] []
-            , ReadSet [] [] [] [(Just (KeyLink wide), Just (KeyLink rebuilt, RecChild wide))] []
-            , ReadSet [] [] [] [] [((Content, AxisX, True, maxBound), Just maxBound)]
+            [ ReadSet [(KeyLink wide, Just (RecChild wide))] [] [] [] [] []
+            , ReadSet [(KeyTodo maxBound, Just (todoRec 1 2 3 255))] [] [] [] [] []
+            , ReadSet [] [] [(at, Just (Area at (9, 9, 9) rebuilt))] [] [] []
+            , ReadSet [] [] [] [(Just (KeyLink wide), Just (KeyLink rebuilt, RecChild wide))] [] []
+            , ReadSet [] [] [] [] [((Content, AxisX, True, maxBound), Just maxBound)] []
             ]
       maximum (map bytes shapes) `shouldBe` recordFactBytes
     it "keeps one entry for a lookup of an area: the answer replaces how far the lookup had got" $ do
       let at = TileCoord (axis 1) (axis 2) (axis 3)
           fp = Fingerprint ident0 1 [] []
           part = windowCheckpoint (Facts fp [] (withAreaProgress at (BS.pack [1, 2, 3]) noReadFacts)) (emptyWindow ident0 1)
-          whole = windowCheckpoint (factsOf fp [] (ReadSet [] [] [(at, Nothing)] [] [])) part
+          whole = windowCheckpoint (factsOf fp [] (ReadSet [] [] [(at, Nothing)] [] [] [])) part
       (windowReadFactCount part, windowAreaProgress at part, windowReadArea at part) `shouldBe` (1, Just (BS.pack [1, 2, 3]), Nothing)
       (windowReadFactCount whole, windowAreaProgress at whole, windowReadArea at whole) `shouldBe` (1, Nothing, Just Nothing)
   describe "the tagged runs and the narrowed cell's void of the first formats" $ do
@@ -927,6 +928,40 @@ spec = describe "the private page codec against independent bytes" $ do
       encodeValue pal (RecRunWith 9 (RunValue (BodyExact stoneSide) Nothing)) `shouldBe` BS.concat [bias 9, BS.singleton 2, cellBytes]
       encodeValue pal (RecRunWith 9 (RunValue (BodyExact stoneSide) (Just (RunNode col 0)))) `shouldBe` BS.concat [bias 9, BS.singleton 2, cellBytes, encodeKey (KeyLink (RunNode col 0))]
       encodeValue pal (RecRunWith 9 (RunValue BodySource Nothing)) `shouldBe` BS.append (bias 9) (BS.singleton 3)
+    it "writes a pocket of a function source as the tag 5, its region and its first cell, in a key, a child and a run's origin" $ do
+      let pocket = PocketNode (PocketId (RegionCoord (-3) 7 (-1)) 31 2 15)
+          bytes = BS.concat [BS.singleton 5, bias (-3), bias 7, bias (-1), BS.pack [31, 2, 15], BS.replicate 24 0]
+      encodeKey (KeyLink pocket) `shouldBe` bytes
+      BS.length bytes `shouldBe` 52
+      decodeKey TreeLinks bytes `shouldBe` Just (KeyLink pocket)
+      -- a nonzero pad byte is refused
+      decodeKey TreeLinks (BS.snoc (BS.init bytes) 1) `shouldBe` Nothing
+      decodeValue pal (KeyLink (RunNode col 7)) (encodeValue pal (RecChild pocket)) `shouldBe` Just (RecChild pocket)
+      decodeValue pal (KeyLink pocket) (encodeValue pal (RecChild born)) `shouldBe` Just (RecChild born)
+      let origin = RecRunWith 6 (RunValue (BodyExact stoneSide) (Just pocket))
+      decodeValue pal key (encodeValue pal origin) `shouldBe` Just origin
+      -- an exact cell naming a pocket fits the 64 bytes a value may hold
+      (BS.length (encodeValue pal origin) <= maxValueBytes) `shouldBe` True
+    it "refuses a pocket whose first cell is outside its chunk or whose region is outside the supported tiles, in a key, a child and a run's origin" $ do
+      let named region level y x = BS.concat [BS.singleton 5, BS.concat (map bias region), BS.pack [level, y, x], BS.replicate 24 0]
+          far = 2 ^ (58 ∷ Int)
+          bad = [named [0, 0, 0] 32 0 0, named [0, 0, 0] 0 16 0, named [0, 0, 0] 0 0 16, named [far, 0, 0] 0 0 0, named [0, negate far - 1, 0] 0 0 0, named [0, 0, 2 ^ (57 ∷ Int)] 0 0 0]
+      forM_ bad $ \k → do
+        (k, decodeKey TreeLinks k) `shouldBe` (k, Nothing)
+        (k, decodeValue pal (KeyLink (RunNode col 7)) (BS.cons 1 k)) `shouldBe` (k, Nothing)
+        (k, decodeValue pal key (BS.append (encodeValue pal (RecRunWith 6 (RunValue (BodyExact stoneSide) Nothing))) k)) `shouldBe` (k, Nothing)
+      -- the same bytes at the edges that are inside decode
+      forM_ [named [0, 0, 0] 31 15 15, named [far - 1, negate far, 2 ^ (57 ∷ Int) - 1] 0 0 0] $ \k → fmap (const ()) (decodeKey TreeLinks k) `shouldBe` Just ()
+      -- open sky is never a record: no value naming it is storable
+      storableRecord pal (RecChild SkyNode) `shouldBe` False
+      storableRecord pal (RecRunWith 9 (RunValue BodyAir (Just SkyNode))) `shouldBe` False
+    it "orders pocket keys after every other node and among themselves as their names, across negative and positive regions" $ do
+      let pockets = [PocketNode (PocketId (RegionCoord rx ry rz) l y x) | rx ← [-2, 0, 3], ry ← [-1, 1], rz ← [-4, 0, 2], (l, y, x) ← [(0, 0, 0), (0, 0, 15), (0, 15, 0), (31, 0, 0)]]
+          others = [RunNode col 9, CellNode col 9, srcFull, born]
+          keys = map KeyLink (others <> pockets)
+      map snd (sort [(encodeKey k, k) | k ← keys]) `shouldBe` sort keys
+      -- every name has its own bytes
+      length (nubOrd' (map encodeKey keys)) `shouldBe` length keys
     it "writes a born void as the tag 3, its revision and its cell, and orders it after every other node" $ do
       encodeKey (KeyLink born) `shouldBe` BS.concat [BS.singleton 3, be64' 3, BS.concat [bias 1, bias 2, bias 3], BS.replicate 19 0]
       -- padded to a source node's width, so link keys have two lengths only, and the padding is zero
@@ -1048,7 +1083,7 @@ spec = describe "the private page codec against independent bytes" $ do
             , (Just (KeyArea (tileAt 1 2 3)), Nothing)
             ]
           bounds = [((kind, axis, up, v), a) | kind ← [Content, Name], axis ← [AxisX, AxisZ], (up, v, a) ← [(True, -4, Just 7), (False, -4, Just (-9)), (True, 7, Nothing)]]
-          facts = factsOf (Fingerprint identPal 1 [] []) [] (ReadSet [(recKey, Nothing)] floors areas nexts bounds)
+          facts = factsOf (Fingerprint identPal 1 [] []) [] (ReadSet [(recKey, Nothing)] floors areas nexts bounds [])
           wAbsent = windowCheckpoint facts (emptyWindow identPal 1)
           wOther = windowCheckpoint facts (emptyWindow ident0 1)
       forM_ floors $ \(q, a) → windowReadFloor q wAbsent `shouldBe` Just a
@@ -1063,3 +1098,6 @@ spec = describe "the private page codec against independent bytes" $ do
     srcNodeWith = SrcNode (maybe (error "key") id (mkComponentKey (tileAt 1 2 3) [(AxisX, ax (-7)), (AxisZ, ax 10)]))
     ax = either (error . show) id . axisFromInteger
     sortOn' = sort
+
+nubOrd' ∷ Ord a ⇒ [a] → [a]
+nubOrd' = Map.keys . Map.fromList . map (\a → (a, ()))
