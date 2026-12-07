@@ -61,7 +61,7 @@ contract already says, so it is not the record's.
 
 | Dropped | Bytes today | Why nothing is lost |
 | --- | ---: | --- |
-| The demand list with each region's coverage map | about 150 to 240 a region | It is read only while the request waits for its regions. If the answer goes stale the request is admitted again, and that path already computes the demand from the command (`demandFor`). A surface then starts from the command's demand and its gather corrects it, as on its first admission. |
+| The demand list with each region's coverage map | about 150 to 240 a region | It is read only while the request waits for its regions. If the answer goes stale the request is admitted again, and that path already computes the demand from the command (`demandFor`). A surface is the exception: it is admitted again with the demand its gather had found, one tile, rebuilt from the column and the level of the top its previous answer found (level 0 for a column with none). |
 | A regional snapshot's list of regions | 56 a region | The snapshot names its regions and is never computed again. The settled record already drops the list. |
 | The staged record's own copy of the arena, its creator basis and its second delivery form | about 90 | The request record holds the arena. A read has no creator basis. One delivery form is kept, as #842 decided for the edited read: the answer, or the prepared settlement. |
 
@@ -91,7 +91,7 @@ One rule for the service's record of a read, in the retained bank:
 
 Derivation: 96 is the kernel's bound for one answered run. 256 is two of the 128-byte units #842
 uses; with the model's 160 it covers the largest fixed record (304) and alone it covers a
-regional snapshot's (248). A preparing host adds 24 bytes, inside the fixed part, so these reads
+regional snapshot's (256), with nothing spare for a preparing host. A preparing host adds 24 bytes, inside the fixed part, so these reads
 need no separate charge for it. #842 needed one because the edited read's direct form stores the
 answer in the record itself.
 
@@ -106,10 +106,14 @@ Bytes the slimmed record keeps, direct / preparing, against its charge.
 | surface | 272 / 304 | 416 | 320 |
 | column, 1 level, 1 run | 352 / 376 | 512 = 256 + 96 + 160 | 320 |
 | column, 8,192 levels, 1,024 runs, 257 regions | at most 98,560 / 98,584 | 106,912 = 256 + 98,304 + 8,352 | 8,512 |
-| regional snapshot, 1 or 256 regions | 224 / 248 | 256 | 160 |
+| regional snapshot, 1 or 256 regions | 232 / 256 | 256 | 160 |
 
 A surface keeps the level of the top its answer found, so that an answer gone stale is asked
 for again with the demand its gather had found; a preparing host keeps it as one value, 8 bytes.
+
+A regional snapshot keeps its footprint, which its charge becomes at settlement, as one value of
+8 bytes for both hosts: a preparing host's prepared value need not keep the snapshot. Its staged
+tag needs neither revision, since it is never computed again, so the record may come out smaller.
 
 The measured column fixture alternates stone and air; an air run is 72 bytes, so it would keep
 86,272 / 86,296.
@@ -138,7 +142,7 @@ have no separate charge for a preparing host.
 
 Not chosen: holding the reader credit until the grant, which changes the reader credit; keeping
 160, which the one-region reads fit after slimming with 24 to 64 bytes spare but a regional
-snapshot's record (248) does not.
+snapshot's record (256) does not.
 
 Not in this design: before its answer is staged, a request keeps its demand list, about 150 to
 240 bytes a region against the model's 32. #859 did not measure that state.
