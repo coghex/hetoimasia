@@ -12,7 +12,7 @@
 -- collections (the storage backend's live-heap readings) copies it each time. Full laziness is off in this module so that
 -- the compiler does not float a definition back to the top level.
 {-# OPTIONS_GHC -fno-full-laziness #-}
-module Test.TerrainRuntime.Preparation (spec) where
+module Test.TerrainRuntime.Preparation (spec, preparedHost) where
 
 import Control.Concurrent.MVar
 import Control.Concurrent.STM

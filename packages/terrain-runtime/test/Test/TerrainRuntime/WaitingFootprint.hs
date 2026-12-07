@@ -1,0 +1,140 @@
+-- | What a staged read keeps on the heap while its answer waits for its host's grant, beside what that state is charged.
+-- Suite-local and sequential: a heap reading is valid on one capability only.
+--
+-- The sample is taken once the host has been told the answer is ready ('endpointReady', in the transaction that stages it) and
+-- while its eligibility is withheld. What is walked is the service's record of the request together with the engine-created answer
+-- it keeps alive, through the host's prepared value or directly, in ONE walk, so a closure the two share is counted once. The
+-- host's endpoint, its callbacks and what they close over are the host's and are left out, and so are the constants every record
+-- shares. A regional snapshot's backing is covered by its own reservation and is left out too: what is measured of it is the
+-- record and the answer's wrapper.
+--
+-- The charge that covers a model-backed read while it waits is the model's command record, 128 bytes and 32 for each region the
+-- read demands, together with the 160 bytes the service reserves in the retained bank for its own record of the request. A
+-- regional snapshot demands nothing of the model: its record is covered by the service's 160 bytes alone.
+--
+-- THESE EXAMPLES REPORT; THEY DO NOT ASSERT A FIT. Every read measured here keeps more while it waits than that charge, and how to
+-- cover it is the owner's decision. Each example asserts what was sampled (the answer staged and not settled, nothing unevaluated, one
+-- form of a preparing host's settlement, the regions the model counts, the size the answer reached) and prints its figure against its
+-- charge; a remedy turns the printed comparison into an assertion.
+module Test.TerrainRuntime.WaitingFootprint (spec) where
+
+import Control.Concurrent.STM
+import Control.Exception (evaluate, finally)
+import Control.Monad (forM_)
+import Data.IORef (newIORef)
+import qualified Data.Map.Strict as Map
+import Data.Word (Word64)
+import Hetoimasia.Terrain.Cell (zRangeHi, zRangeLo)
+import Hetoimasia.Terrain.Coordinate (RegionCoord)
+import Hetoimasia.Terrain.Query (Run (..))
+import Hetoimasia.Terrain.Residency (commandRecordBytes, limitHoldRegions)
+import Hetoimasia.Terrain.Runtime
+import Hetoimasia.Terrain.Runtime.Settlement
+import Hetoimasia.Terrain.Source (CellSpec (..), PatchSpec (..), SourceSpec)
+import Test.Hspec
+import Test.TerrainRuntime.Fixtures
+import Test.TerrainRuntime.Heap (Retained (..), retainedData)
+import Test.TerrainRuntime.Output (printLine)
+import Test.TerrainRuntime.Preparation (preparedHost)
+
+-- | One read at one size: what it asks, of which definition, how many regions it demands of the model (none for a regional
+-- snapshot), and what its answer must reach for the example to have measured that size.
+data Case = Case
+  { caseName ∷ String
+  , caseSource ∷ SourceSpec
+  , caseSubmit ∷ Service → Endpoint → ArenaLease → IO (Either Refused Request)
+  , caseDemanded ∷ Int
+  , caseSnapshot ∷ Int
+  -- ^ The regions a regional snapshot holds, none for another read.
+  , caseReached ∷ Answer → Expectation
+  }
+
+spec ∷ Spec
+spec = describe "A staged read's record, waiting for its host's grant" $
+  forM_ cases $ \c → forM_ [False, True] $ \preparing →
+    it ("measures what it keeps on the heap against its charge: " <> caseName c <> ", " <> hostOf preparing) $
+      measured preparing c
+  where
+    hostOf preparing = if preparing then "its host preparing the settlement" else "its host settling directly"
+
+-- | The reads the service stages, each at its smallest request and at its largest admitted one. A cell, a surface and what is
+-- known of a cell have one size.
+cases ∷ [Case]
+cases =
+  [ Case "a cell" soilOverStone (\svc ep lease → cellWith svc ep lease (tile 3 3 0)) 1 0 (\case ACell _ → pure (); other → unexpected other)
+  , Case "a surface" soilOverStone (\svc ep lease → surfaceWith svc ep lease (column 3 3)) 1 0 (\case ASurface _ → pure (); other → unexpected other)
+  , Case "what is known of a cell" soilOverStone (\svc ep lease → knowledgeWith svc ep lease (tile 3 3 0)) 1 0 (\case AKnowledge _ → pure (); other → unexpected other)
+  , Case "a column of one level" soilOverStone (\svc ep lease → columnWith svc ep lease (column 3 3) (range 0 1)) 1 0 (columnReached 1 1)
+  , Case "a column of 8,192 levels answering 1,024 runs" alternating (\svc ep lease → columnWith svc ep lease (column 0 0) (range 0 8192)) 256 0 (columnReached 8192 1024)
+  , Case "a regional snapshot of one region" soilOverStone (\svc ep lease → regionsWith svc ep lease [region 0 0 0]) 0 1 (\case ARegions _ → pure (); other → unexpected other)
+  , Case ("a regional snapshot of " <> show cap <> " regions") soilOverStone (\svc ep lease → regionsWith svc ep lease (regions cap)) 0 (fromIntegral cap) (\case ARegions _ → pure (); other → unexpected other)
+  ]
+  where
+    cap = limitHoldRegions (configLimits defaultConfig)
+    regions n = [region (toInteger i) 0 0 | i ← [0 .. n - 1]] ∷ [RegionCoord]
+    -- stone over 8,192 levels of one column, with air in the lower half of every 16 levels: 1,024 runs, the run limit
+    alternating = layered [(Just 0, Just 8192, "stone", 15)] [PatchSpec 0 0 (16 * k) (16 * k + 8) SpecAir | k ← [0 .. 511]]
+    columnReached levels runs = \case
+      AColumn answer → do
+        let found = columnAnswerRuns answer
+        length found `shouldBe` runs
+        -- the runs answered cover the levels asked, from the first to the last
+        (map (zRangeLo . runRange) (take 1 found), map (zRangeHi . runRange) (drop (runs - 1) found)) `shouldBe` ([0], [levels])
+      other → unexpected other
+    unexpected other = expectationFailure ("an answer of another kind: " <> show other)
+
+-- | The service's record of a request, reserved in the retained bank: a one-region command record.
+serviceRecordBytes ∷ Word64
+serviceRecordBytes = commandRecordBytes 1
+
+-- | What a walk of a waiting record leaves out: the endpoint, the constants every record shares, and a regional snapshot's
+-- backing, which its own reservation covers.
+skipped ∷ [String]
+skipped = ["Endpoint", "Done", "False", "True", "[]", "Nothing", "RegionSnapshot"]
+
+-- | Sample the waiting record with the answer it keeps alive, print its bytes against the bytes that state is charged, then grant
+-- the read and take its answer.
+measured ∷ Bool → Case → IO ()
+measured preparing c = withServiceUsing funded alwaysAdmitting noProbe $ \svc → do
+  client ← okOf (registerClient svc)
+  lease ← okOf (openArena svc client "main" (caseSource c)) >>= await svc >>= expectSuccess
+  host ← newHost False
+  counter ← newIORef 0
+  runs ← newTVarIO 0
+  let endpoint = if preparing then preparedHost svc host counter runs else hostEndpoint svc Nothing host
+  request ← okOf (caseSubmit c svc endpoint lease)
+  -- staged and its host told it is ready, the grant withheld: the record, what the model counts of it and the regional charge, read
+  -- in one transaction
+  _ ← waitFor (readTVar (hostReady host) >>= check . (>= 1))
+  (found, census, regional) ← atomically ((,,) <$> inspectRequestSTM svc request <*> inspectCensusSTM svc <*> inspectRegionalSTM svc)
+  settledOf host >>= (`shouldBe` [])
+  record ← maybe (fail (caseName c <> ": no record while it waits")) (evaluate . snd) found
+  walked ← retainedData skipped ["PreparedSettlement"] record
+  retThunks walked `shouldBe` 0
+  -- one form of the host's settlement is held for a preparing host, and none for one that settles directly
+  retConstructors walked `shouldBe` Map.fromList [("PreparedSettlement", 1) | preparing]
+  [(censusRegions r, censusSettled r) | r ← censusRequests census] `shouldBe` [(caseDemanded c, False)]
+  let model = if caseDemanded c == 0 then 0 else commandRecordBytes (fromIntegral (caseDemanded c))
+      charged = model + serviceRecordBytes
+  -- a regional snapshot's backing is reserved apart, for the regions it names
+  map regionalChargeRegions regional `shouldBe` [caseSnapshot c | caseSnapshot c > 0]
+  printLine
+    ( caseName c <> ", " <> (if preparing then "preparing" else "direct") <> ": waiting record and answer " <> show (retBytes walked)
+        <> " B against " <> show charged <> " B charged (model " <> show model <> " B for " <> show (caseDemanded c)
+        <> " regions, service record " <> show serviceRecordBytes <> " B)"
+    )
+  -- granted, the read settles with the answer that waited, at the size measured, and is taken
+  grant host
+  _ ← waitFor (readTVar (hostSettled host) >>= check . not . null)
+  settledOf host >>= \case
+    [Succeeded answer] → do
+      caseReached c answer
+      let takes = atomically (takeSTM svc request) >>= (`shouldBe` Taken)
+      case answer of
+        ARegions borrow → takes `finally` releaseRegionBorrow svc borrow
+        _ → takes
+    other → expectationFailure (caseName c <> " settled as " <> show other)
+  settleChecks svc
+  where
+    -- the default bank cannot reserve a snapshot of the default cap's regions: this one can
+    funded = defaultConfig {configRetainedBytes = configRetainedBytes defaultConfig + regionSnapshotReservation (fromIntegral (limitHoldRegions (configLimits defaultConfig)))}
