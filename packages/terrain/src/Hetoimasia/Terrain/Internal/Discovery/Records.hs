@@ -56,6 +56,7 @@ module Hetoimasia.Terrain.Internal.Discovery.Records
   , faceBit
   , faceBits
   , compareBits
+  , chunkPositions
   , settleTop
   , settleBottom
   , Authority (..)
@@ -251,6 +252,12 @@ faceBit face = case lookup face (zip cellFaces [0 ..]) of
 -- | The mask of a list of faces.
 faceBits ∷ [FaceKind] → Word8
 faceBits = foldr ((.|.) . faceBit) 0
+
+-- | One more than the greatest position a chunk obligation can hold. No list the position indexes is as long: the pockets a
+-- chunk settles each hold a cell of its 8,192, and the connecting pairs across a face each need two openings that overlap there,
+-- which a face of at most 512 cells a side has fewer of. A position at or past it is malformed whatever the ground.
+chunkPositions ∷ Word16
+chunkPositions = 8192
 
 -- | The faces of an obligation's mask that are compared.
 compareBits ∷ Word8 → Word8

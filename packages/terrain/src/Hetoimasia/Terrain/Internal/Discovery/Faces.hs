@@ -16,8 +16,6 @@ module Hetoimasia.Terrain.Internal.Discovery.Faces
   ) where
 
 import Data.Bits ((.&.))
-import qualified Data.Map.Strict as Map
-import qualified Data.Set as Set
 import Data.Word (Word8)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..))
 import Hetoimasia.Terrain.Geometry (FaceKind (..))
@@ -65,21 +63,25 @@ lateral face o = case face of
 
 -- | The pairs of pockets that connect across a face of the first chunk, the second chunk lying across it: the first chunk's
 -- pocket, then the second's, each pair once however many openings it shares, ascending.
+--
+-- The list is produced lazily from the two chunks' supplied ground and builds no index or set of its own: each pair is found
+-- by scanning the openings of its two pockets, so what a consumer holds while it walks the list does not grow with the face.
+-- The time does: it grows with the pockets of the two chunks and their openings.
 facePairs ∷ FaceKind → ChunkPockets → ChunkPockets → [(PocketId, PocketId)]
-facePairs face mine theirs = Set.toAscList (Set.fromList pairs)
+facePairs face mine theirs =
+  [ (pocketId p, pocketId q)
+  | p ← pocketList mine
+  , any ((== face) . openingFace) (pocketOpenings p)
+  , q ← pocketList theirs
+  , or [meets o o' | o ← pocketOpenings p, openingFace o == face, o' ← pocketOpenings q, openingFace o' == across]
+  ]
   where
     across = oppositeFace face
-    theirsAt = Map.fromListWith (<>) [(lateral across o, [(pocketId q, o)]) | q ← pocketList theirs, o ← pocketOpenings q, openingFace o == across]
-    pairs =
-      [ (pocketId p, q)
-      | p ← pocketList mine
-      , o ← pocketOpenings p
-      , openingFace o == face
-      , (q, o') ← Map.findWithDefault [] (lateral face o) theirsAt
-      , vertical || max (openingLo o) (openingLo o') < min (openingHi o) (openingHi o')
-      , connects (contentKind (openingContent o)) (contentKind (openingContent o'))
-      ]
     vertical = face == TopFace || face == BottomFace
+    meets o o' =
+      lateral face o == lateral across o'
+        && (vertical || max (openingLo o) (openingLo o') < min (openingHi o) (openingHi o'))
+        && connects (contentKind (openingContent o)) (contentKind (openingContent o'))
     -- the lower cell of an axis first: east, south and up are the positive steps
     connects ours theirs' = case face of
       WallFace East → joined 0 ours theirs'

@@ -2161,6 +2161,8 @@ stageChunkTraced env hdr prov0 allow region
                         Nothing → pure (settleBit face)
                         Just _ → corrupt (MalformedRecord (KeyProcessed across))
                   let faces = foldr (.|.) 0 work
+                  -- deletions are staged before writes, so the retained limit is held against what the candidate leaves
+                  when wanted (delRec (KeyWanted region))
                   queued ←
                     if faces == 0
                       then pure False
@@ -2170,7 +2172,6 @@ stageChunkTraced env hdr prov0 allow region
                         putRec (KeyTodo tailSeq) (RecChunkTodo (ChunkTodo region faces (compareBits faces) 0))
                         pure True
                   putRec (KeyProcessed region) (RecProcessed opens)
-                  when wanted (delRec (KeyWanted region))
                   pure (Just queued)
     finish s queued = do
       authority ← nextAuthority (hAuthority hdr) False []
@@ -2199,43 +2200,43 @@ stageChunkTraced env hdr prov0 allow region
 -- | One structural update of a chunk's obligation: the next connecting pair of pockets across the face it compares (or that
 -- face alone, when no pair connects across it), or else the next pocket it settles. The obligation then moves on, or is retired
 -- when nothing is left. The pairs and the pockets are worked out from the two chunks' ground each time; the record keeps only
--- the position.
+-- the position. The obligation's own write or deletion is staged before the update's, so the retained limit is held against
+-- what the update leaves.
 inspectChunk ∷ Header → Word64 → ChunkTodo → M (Header, Bool, EdgeResult)
 inspectChunk hdr seqNo todo@(ChunkTodo region faces left at) = do
-  when (left .&. complement (compareBits faces) /= 0 || at == maxBound) (corrupt (MalformedRecord (KeyTodo seqNo)))
+  when (left .&. complement (compareBits faces) /= 0 || at >= chunkPositions) (corrupt (MalformedRecord (KeyTodo seqNo)))
   askEnv >>= \e → case envGround e of
     RecipeGround _ → corrupt RecipeOnly
     FunctionGround _ ground → do
       mine ← suppliedChunk ground region
-      let settling = settledPockets faces (gcPockets mine)
+      let settlingFrom i = drop i (settledPockets faces (gcPockets mine))
           index = fromIntegral at ∷ Int
-      (left', at', result) ←
+          malformed ∷ M a
+          malformed = corrupt (MalformedRecord (KeyTodo seqNo))
+      (update, left', at') ←
         if left /= 0
           then do
             let bit = countTrailingZeros left
                 face = cellFaces !! bit
-            across ← maybe (corrupt (MalformedRecord (KeyTodo seqNo))) pure (chunkAcross face region)
+            across ← maybe malformed pure (chunkAcross face region)
             theirs ← suppliedChunk ground across
-            let pairs = facePairs face (gcPockets mine) (gcPockets theirs)
-            result ← case drop index pairs of
-              pair : _ → comparePockets pair
+            case drop index (facePairs face (gcPockets mine) (gcPockets theirs)) of
+              pair : rest
+                | null rest → pure (comparePockets pair, clearBit left bit, 0)
+                | otherwise → pure (comparePockets pair, left, at + 1)
               -- no pair connects: the face is retired by an update of its own
-              [] | index == 0 → pure (EdgeResult EdgeNone [])
-              _ → corrupt (MalformedRecord (KeyTodo seqNo))
-            pure (if index + 1 >= length pairs then (clearBit left bit, 0, result) else (left, at + 1, result))
-          else do
-            result ← case drop index settling of
-              (pid, settled) : _ → settlePocket region pid settled
-              [] | index == 0 → pure (EdgeResult EdgeNone [])
-              _ → corrupt (MalformedRecord (KeyTodo seqNo))
-            pure (0, at + 1, result)
-      if left' == 0 && fromIntegral at' >= length settling
-        then do
-          delRec (KeyTodo seqNo)
-          pure (hdr {hHead = seqNo + 1}, True, result)
-        else do
-          putRec (KeyTodo seqNo) (RecChunkTodo todo {chunkTodoLeft = left', chunkTodoAt = at'})
-          pure (hdr, False, result)
+              [] | index == 0 → pure (pure (EdgeResult EdgeNone []), clearBit left bit, 0)
+              _ → malformed
+          else case settlingFrom index of
+            (pid, settled) : _ → pure (settlePocket region pid settled, 0, at + 1)
+            [] | index == 0 → pure (pure (EdgeResult EdgeNone []), 0, at + 1)
+            _ → malformed
+      let finished = left' == 0 && null (settlingFrom (fromIntegral at'))
+      if finished
+        then delRec (KeyTodo seqNo)
+        else putRec (KeyTodo seqNo) (RecChunkTodo todo {chunkTodoLeft = left', chunkTodoAt = at'})
+      result ← update
+      pure (if finished then hdr {hHead = seqNo + 1} else hdr, finished, result)
 
 -- | Compare two pockets that connect across a chunk face, against the state now. Known space is never joined: when both are
 -- known nothing is written, and when one is the other's class is made known. Two hidden classes are joined.
@@ -2561,8 +2562,8 @@ retainedFromRecords h entries = do
       (KeyTodo _, RecTodo (Todo _ done)) | done < edgeCount && (done >= 1 || hRebuilt h) → Right ()
       (KeyArea lo, RecArea hi node) | hRebuilt h && areaBounds lo hi && rebuiltName node && nodeAllowed node → Right ()
       -- the chunk records are a function source's, and a closure is a recipe's: no history holds both
-      (KeyTodo _, RecChunkTodo (ChunkTodo region faces left _))
-        | not (hRebuilt h) && regionSupported region && faces /= 0 && left .&. complement (compareBits faces) == 0 → Right ()
+      (KeyTodo _, RecChunkTodo (ChunkTodo region faces left at))
+        | not (hRebuilt h) && regionSupported region && faces /= 0 && left .&. complement (compareBits faces) == 0 && at < chunkPositions → Right ()
       (KeyProcessed region, RecProcessed opens) | not (hRebuilt h) && regionSupported region && opens < 64 → Right ()
       (KeyWanted region, RecWanted) | not (hRebuilt h) && regionSupported region → Right ()
       _ → Left (MalformedRecord k)
@@ -2635,7 +2636,8 @@ retainedFromRecords h entries = do
                   | otherwise → Right ()
               Just (RecChild parent) → go parent (depth + 1)
               _ → Left (MalformedRecord (KeyLink cur))
-    -- no chunk is both wanted and processed, and a chunk's obligation names a processed chunk and only the faces it opens on
+    -- no chunk is both wanted and processed, and a chunk's obligation names a processed chunk and only the faces it opens on,
+    -- each face it compares shared with a processed chunk that opens on it too
     chunksOk m = do
       case [KeyWanted r | (KeyWanted r, _) ← Map.toList m, Map.member (KeyProcessed r) m] of
         k : _ → Left (MalformedRecord k)
@@ -2644,7 +2646,10 @@ retainedFromRecords h entries = do
             compareBits faces .&. complement opens == 0
               && (faces .&. settleTop == 0 || opens .&. faceBit TopFace /= 0)
               && (faces .&. settleBottom == 0 || opens .&. faceBit BottomFace /= 0)
-      case [KeyTodo q | (KeyTodo q, RecChunkTodo (ChunkTodo r faces _ _)) ← Map.toList m, not (maybe False (fits faces) (processedFaces (Map.lookup (KeyProcessed r) m)))] of
+      let compared r faces = and [opensOn (oppositeFace face) (chunkAcross face r) | face ← cellFaces, compareBits faces .&. faceBit face /= 0]
+          opensOn face = maybe False (\n → maybe False ((/= 0) . (.&. faceBit face)) (processedFaces (Map.lookup (KeyProcessed n) m)))
+          legitimate r faces = maybe False (fits faces) (processedFaces (Map.lookup (KeyProcessed r) m)) && compared r faces
+      case [KeyTodo q | (KeyTodo q, RecChunkTodo (ChunkTodo r faces _ _)) ← Map.toList m, not (legitimate r faces)] of
         k : _ → Left (MalformedRecord k)
         [] → Right ()
     processedFaces (Just (RecProcessed opens)) = Just opens

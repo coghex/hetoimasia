@@ -7,6 +7,8 @@
 module Test.Terrain.DiscoveryChunks (spec) where
 
 import Control.Monad (forM_)
+import Data.Either (isRight)
+import Data.List (nub, permutations)
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import Hetoimasia.Terrain.Cell (Cell (..))
@@ -37,22 +39,28 @@ c0 = (0, 0, 0)
 c1 = (1, 0, 0)
 c2 = (2, 0, 0)
 
--- | Limits whose batch holds this many updates, the rest the defaults.
-batchOf ∷ Integer → DiscoveryLimits
-batchOf n =
+-- | The default limits with a change.
+limitsWith ∷ (DiscoverySpec → DiscoverySpec) → DiscoveryLimits
+limitsWith change =
   must
     ( mkDiscoveryLimits
-        DiscoverySpec
-          { specBatchUpdates = n
-          , specInspectedRecords = toInteger (limitInspectedRecords defaultDiscoveryLimits)
-          , specDeltaRecords = toInteger (limitDeltaRecords defaultDiscoveryLimits)
-          , specDeltaBytes = toInteger (limitDeltaBytes defaultDiscoveryLimits)
-          , specScratchBytes = toInteger (limitScratchBytes defaultDiscoveryLimits)
-          , specPendingObligations = toInteger (limitPendingObligations defaultDiscoveryLimits)
-          , specRetainedBytes = toInteger (limitRetainedBytes defaultDiscoveryLimits)
-          , specBoundaryFaces = toInteger (limitBoundaryFaces defaultDiscoveryLimits)
-          }
+        ( change
+            DiscoverySpec
+              { specBatchUpdates = toInteger (limitBatchUpdates defaultDiscoveryLimits)
+              , specInspectedRecords = toInteger (limitInspectedRecords defaultDiscoveryLimits)
+              , specDeltaRecords = toInteger (limitDeltaRecords defaultDiscoveryLimits)
+              , specDeltaBytes = toInteger (limitDeltaBytes defaultDiscoveryLimits)
+              , specScratchBytes = toInteger (limitScratchBytes defaultDiscoveryLimits)
+              , specPendingObligations = toInteger (limitPendingObligations defaultDiscoveryLimits)
+              , specRetainedBytes = toInteger (limitRetainedBytes defaultDiscoveryLimits)
+              , specBoundaryFaces = toInteger (limitBoundaryFaces defaultDiscoveryLimits)
+              }
+        )
     )
+
+-- | Limits whose batch holds this many updates, the rest the defaults.
+batchOf ∷ Integer → DiscoveryLimits
+batchOf n = limitsWith (\given → given {specBatchUpdates = n})
 
 -- | The environment of a generator with the chunks of these regions supplied as ground. Its chunk function fails for every other
 -- chunk.
@@ -100,9 +108,12 @@ stepOnce env r = case stepDiscovery env (hdr r) (prov r) (allowed env) of
 
 -- | Every batch until no obligation remains.
 drain ∷ Env → Retained → Retained
-drain env r = case stepDiscovery env (hdr r) (prov r) (allowed env) of
+drain env = drainWithin env (allowed env)
+
+drainWithin ∷ Env → Allowance → Retained → Retained
+drainWithin env allowance r = case stepDiscovery env (hdr r) (prov r) allowance of
   Right Idle → r
-  Right (Progress c _) → drain env (applied c r)
+  Right (Progress c _) → drainWithin env allowance (applied c r)
   other → error ("batch: " <> show other)
 
 -- | Each chunk processed and its batches drained, in turn.
@@ -149,6 +160,7 @@ spec = describe "processing a chunk" $ do
   missingSpec
   orderSpec
   replaySpec
+  limitsSpec
   oracleSpec
   recipeSpec
   measurementSpec
@@ -311,6 +323,10 @@ missingSpec = describe "missing ground" $ do
 sixChunks ∷ [Region]
 sixChunks = [(x, y, 0) | y ← [0, 1], x ← [0 .. 2]]
 
+-- | The six chunks and the ground around them, which a query of a solid on their boundary reads; none of it is processed.
+sixGround ∷ [Region]
+sixGround = sixChunks <> [(x, y, z) | x ← [-1 .. 3], y ← [-1 .. 2], z ← [0, 1], (x, y, z) `notElem` sixChunks]
+
 sixCaves ∷ Gen
 sixCaves =
   caves
@@ -334,22 +350,28 @@ dig env r = case stageRemoval env (hdr r) (prov r) (allowed env) (let (x, y, z) 
   Right (Staged c) → applied c r
   other → error ("dig: " <> show other)
 
--- | What is known of every cell of the six chunks up to level 15.
-everyCell ∷ Env → Retained → [Either Unresolved CellKnowledge]
-everyCell env r = [observedValue (queryCell env (prov r) (tile x y z)) | x ← [0 .. 47], y ← [0 .. 31], z ← [0 .. 15]]
+-- | What is known of every cell of the six chunks, at all 32 levels. Every query must answer.
+everyCell ∷ Env → Retained → [CellKnowledge]
+everyCell env r = [answer (x, y, z) (observedValue (queryCell env (prov r) (tile x y z))) | x ← [0 .. 47], y ← [0 .. 31], z ← [0 .. 31]]
+  where
+    answer c = either (\e → error ("the query of " <> show c <> ": " <> show e)) id
 
 -- | A step of a schedule: stage a chunk, make the dig, or run one batch.
 data Act = Stage Region | Dig | Batch
   deriving stock (Eq, Show)
 
--- | A schedule from a seed: the chunks in a shuffled order, the dig at a place among them, and up to two batches after each step.
+-- | The order a seed stages the six chunks in: one of their 720 orders.
+orderOf ∷ Integer → [Region]
+orderOf seed = permutations sixChunks !! fromInteger ((seed * 263 + 101) `mod` 720)
+
+-- | A schedule from a seed: the chunks in the seed's order, the dig at a place among them, and up to two batches after each step.
 schedule ∷ Integer → [Act]
 schedule seed = concat [act : replicate (fromInteger (draw (100 + i) `mod` 3)) Batch | (i, act) ← zip [0 ..] acts]
   where
     draw salt = (seed * 7919 + salt * 104729 + (seed * salt) * 31) `mod` 1000003
-    shuffled = map snd (Map.toAscList (Map.fromList [((draw (i + 10), i), region) | (i, region) ← zip [0 ..] sixChunks]))
     at = fromInteger (draw 7 `mod` 7)
-    acts = take at (map Stage shuffled) <> [Dig] <> drop at (map Stage shuffled)
+    staged' = map Stage (orderOf seed)
+    acts = take at staged' <> [Dig] <> drop at staged'
 
 run ∷ Env → [Act] → Retained
 run env = drain env . foldl' act fresh
@@ -361,18 +383,27 @@ run env = drain env . foldl' act fresh
 orderSpec ∷ Spec
 orderSpec = describe "order" $
   it "ends in equal knowledge at every cell of six chunks, whatever order a fixed-seed sample stages them and interleaves batches" $ do
-    let env = envsWith (batchOf 2) sixCaves sixChunks
+    let env = envsWith (batchOf 2) sixCaves sixGround
         reference = run env (map Stage sixChunks <> [Dig])
         expected = everyCell env reference
+        orders = map orderOf seeds
+        seeds = [1 .. 6]
+        stagedBefore a b order = length (takeWhile (/= a) order) < length (takeWhile (/= b) order)
+    -- the sample is worth the comparison: six distinct orders, none the reference's, and the first faces' chunks staged both ways round
+    length (nub orders) `shouldBe` length seeds
+    (sixChunks `elem` orders) `shouldBe` False
+    any (stagedBefore c1 c0) orders `shouldBe` True
+    any (stagedBefore c0 c1) orders `shouldBe` True
+    any (stagedBefore (0, 1, 0) c0) orders `shouldBe` True
     -- the fixture is worth the comparison: a cave beyond two faces is known, the dug cave is known across its face, and a sealed one is not
     voidAt env reference (36, 25, 10) `shouldBe` Right VoidKnown
     voidAt env reference (20, 12, 12) `shouldBe` Right VoidKnown
     voidAt env reference (30, 20, 6) `shouldBe` Right VoidUnknown
-    forM_ [1 .. 6] $ \seed → everyCell env (run env (schedule seed)) `shouldBe` expected
+    forM_ seeds $ \seed → everyCell env (run env (schedule seed)) `shouldBe` expected
 
 replaySpec ∷ Spec
 replaySpec = describe "records and replay" $ do
-  let env = envsWith (batchOf 1) sixCaves sixChunks
+  let env = envsWith (batchOf 1) sixCaves sixGround
       rebuilt r = retainedFromRecords (hdr r) (retainedRecords r)
   it "rebuilds the knowledge and work of six processed chunks from the records, part-way through an obligation too" $ do
     let done = run env (map Stage sixChunks <> [Dig])
@@ -387,7 +418,7 @@ replaySpec = describe "records and replay" $ do
     case rebuilt partWay of
       Right again → everyCell env (drain env again) `shouldBe` everyCell env (drain env partWay)
       Left e → expectationFailure (show e)
-  it "refuses a chunk both wanted and processed, an obligation for a chunk not processed, and a region outside the supported ones" $ do
+  it "refuses a chunk both wanted and processed, an obligation for a chunk not processed or comparing with one, a position past every list, and a region outside the supported ones" $ do
     let done = run env (map Stage sixChunks)
         h = hdr done
         records = retainedRecords done
@@ -401,6 +432,69 @@ replaySpec = describe "records and replay" $ do
     with [(KeyProcessed outside, RecProcessed 1)] h `shouldBe` Left (MalformedRecord (KeyProcessed outside))
     with [(KeyWanted outside, RecWanted)] h `shouldBe` Left (MalformedRecord (KeyWanted outside))
     with (queuedFor outside) tail' `shouldBe` Left (MalformedRecord (KeyTodo (hTail h)))
+    -- chunk 0 opens east onto chunk 1, which opens west: a comparison of that face is legitimate at a position, never past every list
+    let east = 4
+        comparing at = [(KeyTodo (hTail h), RecChunkTodo (ChunkTodo (regionAt c0) east east at))]
+    with (comparing 0) tail' `shouldSatisfy` isRight
+    with (comparing maxBound) tail' `shouldBe` Left (MalformedRecord (KeyTodo (hTail h)))
+    -- a comparison with a chunk not processed: chunk 0 of a sealed cave opens east, and chunk 1 was never processed
+    let alone = processAll (envsOf sealedAcross [c0, c1]) [c0] fresh
+        ha = hdr alone
+        extra = [(KeyTodo (hTail ha), RecChunkTodo (ChunkTodo (regionAt c0) east east 0))]
+    stateOf (envsOf sealedAcross [c0, c1]) alone c1 `shouldBe` Right ChunkUnrecorded
+    retainedFromRecords ha {hTail = hTail ha + 1, hBytes = hBytes ha + sum [entryBytes k v | (k, v) ← extra]} (retainedRecords alone <> extra)
+      `shouldBe` Left (MalformedRecord (KeyTodo (hTail ha)))
+
+-- ---------------------------------------------------------------------------
+-- Limits
+
+-- | A value with records of 40 more processed chunks far away, so that its accounted bytes exceed the smallest valid retained limit.
+padded ∷ Retained → Retained
+padded r = must (retainedFromRecords (hdr r) {hBytes = hBytes (hdr r) + sum [entryBytes k v | (k, v) ← extra]} (retainedRecords r <> extra))
+  where
+    extra = [(KeyProcessed (RegionCoord (100 + i) 0 0), RecProcessed 0) | i ← [0 .. 39]]
+
+limitsSpec ∷ Spec
+limitsSpec = describe "limits" $ do
+  it "records a wanted chunk of rock, and settles a pocket's last want, at a retained limit already full, since each frees what it adds" $ do
+    let shaft = shapeGen "a shaft to a chunk's floor" 0 96 (\_ _ → 64) (carved [((8, 8, z), air) | z ← [32 .. 63]])
+        upper = (0, 0, 1)
+        env = envsOf shaft [c0, upper]
+        -- the retained limit is exactly what the value holds
+        full r = envsWith (limitsWith (\given → given {specRetainedBytes = toInteger (headerBytes + hBytes (hdr r))})) shaft [c0, upper]
+        queued = padded (process env upper fresh)
+        asked = padded (processAll env [upper] fresh)
+    -- the obligation's one update writes the want and retires the obligation
+    pendingObligations (hdr queued) `shouldBe` 1
+    case stepDiscovery (full queued) (hdr queued) (prov queued) (allowed env) of
+      Right (Progress c _) → do
+        wantedOf env (applied c queued) `shouldBe` [c0]
+        pendingObligations (hdr (applied c queued)) `shouldBe` 0
+      other → expectationFailure (show other)
+    -- the rock opens on no face: processing it deletes its want and records it, with no obligation
+    wantedOf env asked `shouldBe` [c0]
+    case staged (full asked) c0 asked of
+      Right (ChunkStaged c) → do
+        stateOf env (applied c asked) c0 `shouldBe` Right ChunkProcessed
+        wantedOf env (applied c asked) `shouldBe` []
+      other → expectationFailure (show other)
+  it "drains a face of a hundred and more disjoint openings within the smallest scratch allowance" $ do
+    -- single cells of air on the two sides of the face between chunks 0 and 1, never at one position
+    let chequered = caves "a chequered face" ([(15, y, z) | y ← [0 .. 15], z ← [0 .. 12], even (y + z)] <> [(16, y, z) | y ← [0 .. 15], z ← [0 .. 12], odd (y + z)])
+        env = envsOf chequered [c0, c1]
+        tight = (allowed env) {allowScratchBytes = minimumScratchBytes}
+        first = processAll env [c0] fresh
+        queued = case stageChunk env (hdr first) (prov first) tight (regionAt c1) of
+          Right (ChunkStaged c) → applied c first
+          other → error ("the second chunk: " <> show other)
+        done = drainWithin env tight queued
+        pockets = pocketsOf chequered [c0, c1]
+    forM_ [c0, c1] $ \region → length (pocketList (pockets Map.! region)) `shouldSatisfy` (>= 100)
+    pendingObligations (hdr queued) `shouldBe` 1
+    pendingObligations (hdr done) `shouldBe` 0
+    links done `shouldBe` []
+    voidAt env done (15, 0, 0) `shouldBe` Right VoidUnknown
+    voidAt env done (16, 0, 1) `shouldBe` Right VoidUnknown
 
 -- ---------------------------------------------------------------------------
 -- Irregular ground
