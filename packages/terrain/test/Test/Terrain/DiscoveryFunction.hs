@@ -297,9 +297,34 @@ spec = describe "discovery over a function source" $ do
           drained = drain e placed
       classAt e fresh cave `shouldBe` Right (Just (PocketNode (pocket c0 20 8 9)))
       voidAt e drained cave `shouldBe` Right VoidKnown
-      classAt e drained ramp `shouldBe` Right (Just SkyNode)
+      -- the pocket touched the sky already, so only the classes can show a wrong join: the ramp is the class of untouched sky,
+      -- the pocket a class of its own
+      let sky = classAt e drained (tile 8 8 40)
+      sky `shouldBe` Right (Just SkyNode)
+      classAt e drained ramp `shouldBe` sky
       classAt e drained cave `shouldBe` Right (Just (PocketNode (pocket c0 20 8 9)))
+      (classAt e drained cave /= sky) `shouldBe` True
       namesSky drained `shouldBe` False
+    it "makes an edited void known through a sky ramp narrowed to open onto it, keeping the two classes apart through replay" $ do
+      -- open sky from level 15 west of x 9, and rock to level 30 from it east
+      let besideRock = shapeGen "a rock wall beside the sky" 0 64 (\x _ → if x >= 9 then 30 else 15) (\_ _ _ → rock)
+          e = envsOf besideRock [c0]
+          ramp = tile 8 8 20
+          dug = tile 9 8 20
+          sky = classAt e fresh (tile 8 8 40)
+          -- the ramp rises east, so its east face is a wall against the cell dug beside it
+          sealed = drain e (remove e dug (drain e (place e ramp Air (solid "stone" 6) fresh)))
+      voidAt e sealed dug `shouldBe` Right VoidUnknown
+      -- narrowed to its north-east corner, the ramp opens its east face onto the dug cell
+      let opened = drain e (narrow e ramp 2 sealed)
+          answers r = (voidAt e r dug, classAt e r dug, classAt e r ramp)
+      voidAt e opened dug `shouldBe` Right VoidKnown
+      classAt e opened ramp `shouldBe` sky
+      (classAt e opened dug /= sky) `shouldBe` True
+      namesSky opened `shouldBe` False
+      case retainedFromRecords (hdr opened) (retainedRecords opened) of
+        Left why → expectationFailure ("replay refused: " <> show why)
+        Right back → answers back `shouldBe` answers opened
     it "narrows and clears a ramp placed in the sky with no record naming the sky, and replays the records" $ do
       let t = tile 8 8 20
           placed = place env t Air (solid "stone" 9) fresh
