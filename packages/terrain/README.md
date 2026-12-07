@@ -990,6 +990,57 @@ The void of an untouched cell is open sky (`SkyNode`) or its chunk's pocket (`Po
 * A record may name a pocket, never open sky. Replay checks a pocket's name by its shape alone
   (`pocketNameValid`: a supported region, a first cell inside the chunk).
 
+### Processing a chunk
+
+`stageChunk env header provider allowance region` processes one chunk of a function source,
+staged like an edit; `stageChunkTraced` also returns its read set. It reads the chunk's ground
+(missing, it suspends naming the chunk: `ChunkSuspended`) and changes no terrain. Over a recipe
+it is refused (`ChunkOverRecipe`), and nothing over a recipe changes.
+
+* **What is remembered.** A chunk is recorded as processed (`KeyProcessed`) exactly when one of its
+  pockets has an opening on one of its six faces, or it was wanted; the record keeps which faces
+  have openings. Any other chunk stores nothing, however often it is processed, and a chunk
+  already recorded changes nothing (`ChunkUnchanged`, no candidate).
+* **Which faces are compared.** The face two chunks share is compared when both are recorded and
+  both open on it. The chunk processed later compares it, once, decided at staging from its six
+  neighbours' records. A neighbour not recorded is never asked for. Comparing reads the
+  neighbour's ground; missing, the work suspends naming it, and supplying it processes nothing in it.
+* **What a comparison does.** Two pockets, one of each chunk, connect across the face when their
+  openings at the same position overlap over positive area by the rule of
+  `Hetoimasia.Terrain.Opening`, decided from the two chunks' pocket answers alone. For each
+  connecting pair: both known, nothing is written; one known, the other's class is made known and
+  nothing is joined; neither known, the classes are joined. Only untouched ground decides which
+  pockets connect: a block placed in an opening does not stop the join, and a stored edit starts none.
+* **Asking for the chunk above or below.** After the comparisons, each pocket with an opening on
+  the top or bottom face, where the chunk across is not recorded, is settled once: if its space is
+  known then, that chunk becomes wanted (`KeyWanted`). A hidden pocket asks for nothing, and the
+  sides never ask. A pocket hidden at its settlement and known later does not ask.
+* **Wanted chunks.** A chunk has a wanted record exactly while it was asked for and is not recorded
+  as processed. Processing a wanted chunk deletes the want and records the chunk, whatever it
+  holds, so solid rock under a shaft's floor is asked for once and then remembered.
+  `queryWanted` pages through the wanted chunks in ascending order of region; `queryChunk` answers
+  one chunk: `ChunkUnrecorded`, `ChunkWanted` or `ChunkProcessed`.
+* **The obligation.** A staged chunk with a face to compare or a pocket to settle leaves an
+  obligation (`RecChunkTodo`) in the queue edits use, counted by the same limit. It keeps only its
+  position: the faces left to compare and an index into the current face's pairs, then into the
+  pockets to settle, both recomputed from ground, always below 8,192, the cells of a
+  chunk. `stepDiscovery` works it as an edit's: one
+  structural update per connecting pair and per settled pocket (and one that retires a compared
+  face with no pair), each inspected once against the state at that time; a missing chunk stalls
+  the batch. `queryObligation` reads it as an edit's.
+* **Revisions.** Knowledge advances exactly when a class is made known. A candidate that only joins
+  hidden classes, records a chunk or a want, or moves an obligation on advances the store revision alone.
+* **Order.** For one set of processed chunks and one edit history, once every obligation has
+  drained, what is known of every cell is the same whatever order the chunks were staged in and
+  however batches were interleaved. Which chunks are wanted may depend on the order.
+
+Staging reads at most 8 records and writes at most 3; an update of a chunk obligation stays within
+`worstEdgeReads` and `worstEdgeWrites`. Each stages its deletions before its writes, so the retained
+limit is held against what the step leaves. Supplied ground is not charged, and an update holds no
+structure built from it: the pairs of a face are found by scanning the two chunks' openings. The store
+(`hetoimasia-terrain-runtime`) does not encode these records yet: it refuses a delta that writes
+or deletes one before encoding, as it refuses any record it cannot store.
+
 ### Records, the forest and runs
 
 All retained state is plain-data records under an ordered key and a small
@@ -1009,6 +1060,9 @@ or auxiliary heap index.
 | `KeyLink node` | `RecChild parent` | a member pointing toward its root |
 | `KeyTodo sequence` | `RecTodo (Todo tile done)` | one edit's unfinished connections; `done` 0 is one a closure finished, kept until the head passes it |
 | `KeyArea lower` | `RecArea upper node` | a box of source cells whose voids a closure gave a class; only in a history that holds a closure |
+| `KeyTodo sequence` | `RecChunkTodo (ChunkTodo region faces left at)` | a processed chunk's unfinished comparisons and settlements, by position |
+| `KeyProcessed region` | `RecProcessed faces` | a chunk recorded as processed, with the faces its pockets open on |
+| `KeyWanted region` | `RecWanted` | a chunk asked for and not yet processed |
 
 A `RunValue` is a body and, when the void of its levels is not the one its key
 implies, the node that void keeps. The body is `BodyAir`, `BodyMask mask`,
@@ -1432,7 +1486,7 @@ inside the supported range `[-2^62, 2^62]`, a mask is nonzero, an exact run hold
 is one the header's history can have made, after the first content revision and no later than
 the header's, a closure's name held by a run or an area has its record, a chain ends
 at a stored root within the history's bound (and in a history with a closure no root counts more members than its class has records), a class a closure made known ends at a known one, areas lie inside the supported range and never overlap, the finished
-obligations are those the header counts, and runs of a column are disjoint and no two that
+obligations are those the header counts, a chunk record names a supported region, no chunk is both wanted and processed, a chunk obligation's chunk is processed and opens on the faces it names, each face it compares is shared with a processed chunk that opens on it, its position is below 8,192, and runs of a column are disjoint and no two that
 touch could be one, so discovery and the existing `Changes` consumers cannot disagree about a
 restored run); resuming from those records alone gives the same knowledge and the same
 remaining work.
