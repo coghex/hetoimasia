@@ -5,6 +5,7 @@
 module Test.TerrainRuntime.Store.Regions (spec) where
 
 import Control.Monad (foldM, forM_)
+import Data.Maybe (listToMaybe)
 import qualified Data.Set as Set
 import Data.Set (Set)
 import Hetoimasia.Terrain.Cell (Cell (..), mkMaterialId)
@@ -183,18 +184,18 @@ spec = describe "the mark of a region an explicit edit changed a cell of" $ do
     must (agrees "overtaken" (Set.singleton (1, 1, 1)) after)
     comparable (storeHeader (hStore after)) `shouldBe` comparable (retainedHeader (runRef overtaken))
 
-  it "is no record: a range of the links tree ends before the marks, and the record after the last link is the next kind's" $ do
+  it "is no record: a range of the links tree ends before the marks, and the record after each record is the next one, past the marks" $ do
     run1 ← must (removeCell roomsRun (tile 2 2 32))
-    run2 ← must (narrowCell run1 (tile 17 2 5) (either (error . show) id (mkCornerMask 12)))
+    narrowedRun ← must (narrowCell run1 (tile 17 2 5) (either (error . show) id (mkCornerMask 12)))
+    (run2, _) ← must (drain narrowedRun)
     let h = runH run2
     must (marksH h) `shouldReturn` Set.fromList [(0, 0, 1), (1, 0, 0)]
     -- the records, read range by range, are the reference's (every edit above compared them), and no mark is among them
     records ← must (storeRecords h)
     must (compareRecords (retainedRecords (runRef run2)) h)
-    let links = [k | (k@(KeyLink _), _) ← records]
-        rest = dropWhile (\(k, _) → case k of KeyLink _ → False; KeyRun {} → True; _ → False) records
-        afterLinks = [r | r@(k, _) ← rest, case k of KeyLink _ → False; _ → True]
-    links `shouldSatisfy` (not . null)
-    -- the record after the last link, past the marks that sort after it, is the first of the next kind, or none
-    must (fetched h (\prov → fetchNext prov (Just (last links)))) `shouldReturn` (case afterLinks of r : _ → Just r; [] → Nothing)
-    must (fetched h (\prov → fetchNext prov (Just (fst (last records))))) `shouldReturn` Nothing
+    -- the record after each, through the provider, is the next one read: the one after the last run or link is past every mark, in
+    -- the next kind of record, and there is none after the last
+    records `shouldSatisfy` (not . null)
+    successors ← must (mapM (\(k, _) → fetched h (\prov → fetchNext prov (Just k))) records)
+    successors `shouldBe` map Just (drop 1 records) <> [Nothing]
+    must (fetched h (\prov → fetchNext prov Nothing)) `shouldReturn` listToMaybe records

@@ -22,7 +22,7 @@ import Hetoimasia.Terrain.Shape (mkCornerMask)
 import Hetoimasia.Terrain.Source (CellSpec (..), LayerSpec (..), PatchSpec (..), SourceSpec (..))
 import Test.Hspec
 import Test.TerrainRuntime.Fixtures
-import Test.TerrainRuntime.Heap (Retained (..), retainedBy)
+import Test.TerrainRuntime.Heap (Retained (..), retainedBy, retainedEach, walkOf)
 import qualified Test.TerrainRuntime.Replacements as R
 import qualified Test.TerrainRuntime.Storage.Harness as H
 
@@ -337,11 +337,11 @@ heldWhileDelivering regions = withService defaultConfig $ \svc → do
       retained ← retainedBy [] [] answer
       retBytes retained `shouldSatisfy` (<= charged)
       retThunks retained `shouldBe` 0
-      -- and the request's record with the answer it holds untaken, walked together, is within the charge
+      -- and the request's record with the answer it holds untaken, walked in one sample (they share nothing), is within the charge
       settledRecord ← atomically (inspectRequestSTM svc request) >>= maybe (fail "no untaken record") (evaluate . snd)
-      together ← retainedBy skipped [] (settledRecord, answer)
-      retThunks together `shouldBe` 0
-      retBytes together `shouldSatisfy` (<= charged)
+      walks ← retainedEach [walkOf skipped [] settledRecord, walkOf [] [] answer]
+      map retThunks walks `shouldBe` [0, 0]
+      sum (map retBytes walks) `shouldSatisfy` (<= charged)
     other → expectationFailure ("a settlement of the request: " <> show (length other))
   -- settled and untaken, it is still charged
   sum . map snd <$> bankHeld svc >>= (`shouldBe` held)
