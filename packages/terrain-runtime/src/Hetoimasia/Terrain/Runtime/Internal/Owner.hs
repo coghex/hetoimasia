@@ -1245,7 +1245,7 @@ stageWith svc rid aid rev knowledge basis work0 =
               -- kept as it was prepared
               staged = case work of
                 StagedAnswer answer | isRead (reqCmd req) → stagedReadReq (stagedReadPhase rev knowledge answer settlement footprint) req
-                _ → req {reqPhase = StagedPhase (Staged aid rev knowledge basis work settlement)}
+                _ → req {reqPhase = StagedPhase (Staged aid rev basis work settlement)}
           when (fresh && pending) $ do
             modifySt svc (\s → s {stateRequests = Map.insert rid staged (stateRequests s)})
             -- A failing readiness callback abandons this transaction: the work stays
@@ -1364,29 +1364,31 @@ commitWaits st open rid req offer
         (Nothing, _) → False
         (Just at, Just arena) → not (readCurrent arena (reqCmd req) at)
         (Just _, Nothing) → True
-      OfferWork sg → workWaits sg
+      OfferWork sg → workWaits st rid req sg
+
+-- | 'commitWaits' of staged work other than a read's answer.
+workWaits ∷ St → RequestId → Req → Staged → Bool
+workWaits st rid req sg = case (reqCmd req, stagedWork sg) of
+  -- a source that failed to intern (its preparation, before it was staged) settles at once; otherwise
+  -- the open waits for its preparation, and opens publish in the order their incarnations were allocated
+  (COpen {}, StagedOpen prepared)
+    | Left _ <- prepared → False
+    | otherwise → maybe True (\(aid, _, _, _, _) → not (openOrderAllows st aid)) (openReady st rid)
+  (CAttach {}, StagedControl) → False
+  (CAttachFrom {}, StagedControl) → False
+  -- an edit that changes content takes the slot; one of air commits here
+  (CRemove {}, StagedEdit _) → takesSlot || not fresh
+  (CNarrow {}, StagedEdit _) → takesSlot || not fresh
+  (CReplace {}, StagedReplacement _ _) → takesSlot || not fresh
+  (_, StagedAnswer _) → not fresh
+  (CRetry, StagedRetry _) → not fresh
+  -- a growth or a release takes the slot
+  _ → True
   where
-   workWaits sg = case (reqCmd req, stagedWork sg) of
-      -- a source that failed to intern (its preparation, before it was staged) settles at once; otherwise
-      -- the open waits for its preparation, and opens publish in the order their incarnations were allocated
-      (COpen {}, StagedOpen prepared)
-        | Left _ <- prepared → False
-        | otherwise → maybe True (\(aid, _, _, _, _) → not (openOrderAllows st aid)) (openReady st rid)
-      (CAttach {}, StagedControl) → False
-      (CAttachFrom {}, StagedControl) → False
-      -- an edit that changes content takes the slot; one of air commits here
-      (CRemove {}, StagedEdit _) → takesSlot || not fresh
-      (CNarrow {}, StagedEdit _) → takesSlot || not fresh
-      (CReplace {}, StagedReplacement _ _) → takesSlot || not fresh
-      (_, StagedAnswer _) → not fresh
-      (CRetry, StagedRetry _) → not fresh
-      -- a growth or a release takes the slot
-      _ → True
-     where
-      takesSlot = stagedEditEffectOf st rid req sg `elem` [Just EditAdvances, Just EditSeals]
-      fresh = case stagedArena sg >>= \aid → Map.lookup aid (stateArenas st) of
-        Just arena → arenaRevision arena == stagedRevision sg && not (storeMoved rid arena (stagedWork sg)) && creatorFresh arena sg
-        Nothing → False
+    takesSlot = stagedEditEffectOf st rid req sg `elem` [Just EditAdvances, Just EditSeals]
+    fresh = case stagedArena sg >>= \aid → Map.lookup aid (stateArenas st) of
+      Just arena → arenaRevision arena == stagedRevision sg && not (storeMoved rid arena (stagedWork sg)) && creatorFresh arena sg
+      Nothing → False
 
 -- | What a request offers the arbitration: prepared work, or a read's staged answer.
 data Offer = OfferWork !Staged | OfferRead !StagedRead

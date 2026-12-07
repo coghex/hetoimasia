@@ -850,12 +850,11 @@ editedRecordBytes units = commandRecordBytes (4 * fromIntegral units)
 replacementRecordBytes ∷ Word64
 replacementRecordBytes = commandRecordBytes 2
 
--- | Prepared work, tagged with the incarnation and revision it was built for.
+-- | Prepared work, tagged with the incarnation and revision it was built for. A read's staged answer is not kept here: it is kept in
+-- its request's phase ('ReqPhase').
 data Staged = Staged
   { stagedArena ∷ !(Maybe ArenaId)
   , stagedRevision ∷ !Revision
-  , -- | The knowledge revision the work was read at (a knowledge answer is current only while it holds).
-    stagedKnowledge ∷ !Revision
   , -- | For a creator command (growth, retry): the arena's allowance and growth state it was
     -- prepared against. It is stale once either moves, and prepared again.
     stagedBasis ∷ !(Maybe CreatorBasis)
