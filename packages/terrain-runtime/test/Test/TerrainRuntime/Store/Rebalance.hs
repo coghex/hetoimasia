@@ -16,6 +16,7 @@ import qualified Data.ByteString as BS
 import Data.List (nub, sortOn)
 import qualified Data.Map.Strict as Map
 import Data.Word (Word64)
+import Hetoimasia.Terrain.Coordinate (RegionCoord (..))
 import Hetoimasia.Terrain.Discovery (Node (..), Record, RecordKey (..))
 import Hetoimasia.Terrain.Residency (Revision (..))
 import Hetoimasia.Terrain.Palette (emptyPalette)
@@ -24,7 +25,7 @@ import Hetoimasia.Terrain.Runtime.Store.Internal.Format
 import Hetoimasia.Terrain.Runtime.Store.Internal.Model
 import Hetoimasia.Terrain.Runtime.Store.Internal.Page (Body (..), Child (..), Page (..), encodePage, innerKeyBytes)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan
-import Hetoimasia.Terrain.Runtime.Store.Internal.Records (Retire (..), encodeKey, encodeRetire, encodeValue, retiredKey)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Records (Retire (..), encodeKey, encodeRegionCount, encodeRetire, encodeValue, regionKey, retiredKey)
 import Hetoimasia.Terrain.Runtime.Store.Internal.State
 import Hetoimasia.Terrain.Runtime.Store.Internal.Tree
 import Test.TerrainRuntime.Output (printLine)
@@ -47,8 +48,28 @@ runsTreePages h = length (twPages (walkTree a (siSource (hIdent h)) (diskRead (h
   where
     ArenaId a = siArena (hIdent h)
 
+-- | A tree of the given entries in key order, laid out by hand: leaves of 40 entries, then internal pages of 40 children, to one root. Its pages
+-- are numbered from the first, and the last of them is the root.
+layTree ∷ TreeId → Word64 → [(BS.ByteString, BS.ByteString)] → [Page]
+layTree tree first entries = climb 0 first [] [(k0, \n → Page tree 0 (PageNo n) (Leaf es)) | es@((k0, _) : _) ← chunks entries]
+  where
+    chunks xs = if null xs then [] else let (a, b) = splitAt 40 xs in a : chunks b
+    climb level n acc nodes =
+      let paged = zipWith (\i (k, f) → (k, f i)) [n ..] nodes
+          acc' = acc ++ map snd paged
+       in case paged of
+            [_] → acc'
+            _ →
+              climb
+                (level + 1)
+                (n + fromIntegral (length paged))
+                acc'
+                [(k0, \m → Page tree (level + 1) (PageNo m) (Inner [(k, Child (pgNo p) (crcOf p)) | (k, p) ← grp])) | grp@((k0, _) : _) ← chunks paged]
+    crcOf pg = getLe32' (either (error . show) id (encodePage ident0 pg)) 4092
+
 -- | A runs tree of three levels: leaves of @perLeaf@ records, one internal page per given child count, a root.
--- The records of leaf @l@ are @leafKey l 1 .. leafKey l perLeaf@.
+-- The records of leaf @l@ are @leafKey l 1 .. leafKey l perLeaf@. Its runs are laid out by hand, so the counts of the regions that the store
+-- keeps beside the runs are laid out with them, from the runs' levels one at a time.
 deepStore ∷ Int → [Int] → (H, Map.Map RecordKey Record, [Int])
 deepStore perLeaf counts = (h, ref, counts)
   where
@@ -65,12 +86,17 @@ deepStore perLeaf counts = (h, ref, counts)
       | (n, (s, c)) ← zip [0 ..] (zip starts counts)
       ]
     rootPage = Page TreeRuns 2 (PageNo (fromIntegral (leaves + length counts))) (Inner [(encodeKey (leafKey s 1), childOf p) | (s, p) ← zip starts inners])
-    pages = [leafPage l | l ← [0 .. leaves - 1]] ++ inners ++ [rootPage]
+    runPages = [leafPage l | l ← [0 .. leaves - 1]] ++ inners ++ [rootPage]
+    -- each region's cells under a run: a run of the leaf's column is three levels from its lower end
+    cellsIn = Map.fromListWith (+) [((toInteger l `div` 16, z), 1 ∷ Int) | l ← [0 .. leaves - 1], i ← [1 .. perLeaf], z' ← [100 * toInteger i .. 100 * toInteger i + 2], let z = z' `div` 32]
+    countPages = layTree TreeLinks (fromIntegral (length runPages)) (sortOn fst [(regionKey (RegionCoord (fromInteger x) 0 (fromInteger z)), encodeRegionCount n) | ((x, z), n) ← Map.toList cellsIn])
+    countRoot = last countPages
+    pages = runPages ++ countPages
     h0 = newH smallSpec ident0
     disk = foldl (\dk pg → diskWrite (pgNo pg) (either (error . show) id (encodePage ident0 pg)) dk) (hDisk h0) pages
     total = fromIntegral (length pages) ∷ Word64
     roots0 = storeRoots (hStore h0)
-    roots = roots0 {rVersion = 1, rRuns = Just (pgNo rootPage), rHw = total, rLivePages = total, rRootCrcs = rootCrcs [(TreeRuns, crcOf rootPage)]}
+    roots = roots0 {rVersion = 1, rRuns = Just (pgNo rootPage), rLinks = Just (pgNo countRoot), rHw = total, rLivePages = total, rRootCrcs = rootCrcs [(TreeRuns, crcOf rootPage), (TreeLinks, crcOf countRoot)]}
     h = withBoundaryOrder (Map.toList ref) h0 {hStore = storeFromRoots (hCfg h0) ident0 roots, hDisk = disk}
     ref = Map.fromList [(leafKey l i, recOf i) | l ← [0 .. leaves - 1], i ← [1 .. perLeaf]]
 

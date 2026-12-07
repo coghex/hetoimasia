@@ -121,12 +121,14 @@ pairSpec = describe "certified replacements through the page-resident store" $ d
     pendingAfterPair `shouldSatisfy` (> 0)
     -- eviction: every read below starts from an empty window over the disk
     must (compareRecords (retainedRecords (runRef run1)) (runH run1))
+    must (checkH (runH run1))
     -- one narrowing of a source cell in a column that holds the pile's exact run
     changes1 ← must (storeChanges run1)
     cellAt yardSource changes1 pile `shouldBe` stone
     exactRunsAt (runRef run1) (columnAt' 16 2) `shouldSatisfy` (not . null)
     run2 ← must (narrowCell run1 (tile 16 2 3) (mask 12))
     must (compareRecords (retainedRecords (runRef run2)) (runH run2))
+    must (checkH (runH run2))
     changes2 ← must (storeChanges run2)
     Just narrowed ← pure (narrowedCell (cellAt yardSource changes1 (tile 16 2 3)) (mask 12))
     cellAt yardSource changes2 (tile 16 2 3) `shouldBe` narrowed
@@ -134,6 +136,7 @@ pairSpec = describe "certified replacements through the page-resident store" $ d
     -- then the removal that reopens the filled cell
     run3 ← must (removeCell run2 pile)
     must (compareRecords (retainedRecords (runRef run3)) (runH run3))
+    must (checkH (runH run3))
     changes3 ← must (storeChanges run3)
     cellAt yardSource changes3 pile `shouldBe` Air
     cellAt yardSource changes3 (tile 16 2 3) `shouldBe` narrowed
@@ -160,6 +163,7 @@ pairSpec = describe "certified replacements through the page-resident store" $ d
     cellsIn yardSource changes2 [tile 3 3 4, tile 3 3 5] `shouldBe` [stoneCorner 7, stoneCorner 7]
     pendingObligations (retainedHeader (runRef run2)) `shouldSatisfy` (> 0)
     must (compareRecords (retainedRecords (runRef run2)) (runH run2))
+    must (checkH (runH run2))
     (run3, _) ← must (drain run2)
     must (compareKnowledge run3 [tile 3 3 4, tile 3 3 5, tile 3 3 6])
   it "refuses the same exchange at the sole doorway with both cells, the root and the pending work as they were" $ do
@@ -220,9 +224,14 @@ boundsSpec = describe "the joint edit's bounds, counted from the one explicit-ed
   let w = maxEditWrites
       pagesWritten = (17 * w + 70)
       windowNeed = (30 * w + 67) * windowPageBytes + pagesWritten * probeBytes
-  it "is ten writes and 198 read facts, every explicit edit inside them, and 240 pages and a 1,635,136 B window" $ do
+  it "is ten writes and 199 read facts, every explicit edit and its region records inside them, and 240 pages and a 1,635,136 B window" $ do
     (worstPlaceWrites, worstPlaceReads) `shouldBe` (8, 196)
-    (maxEditWrites, maxEditReads) `shouldBe` (10, 198)
+    (maxEditWrites, maxEditReads) `shouldBe` (10, 199)
+    -- each explicit edit writes the count of each region it changes beside its own records, one for a removal and a narrowing and two for a replacement
+    -- (a pair across a region's side), and reads each first
+    (worstEditWrites + 1, worstNarrowWrites + 1, worstPlaceWrites + 2) `shouldBe` (8, 9, 10)
+    (worstEditReads + 1, worstNarrowReads + 1, worstPlaceReads + 2) `shouldBe` (198, 199, 198)
+    (maximum [worstEditWrites + 1, worstNarrowWrites + 1, worstPlaceWrites + 2] <= maxEditWrites, maximum [worstEditReads + 1, worstNarrowReads + 1, worstPlaceReads + 2] == maxEditReads) `shouldBe` (True, True)
     (worstEditWrites <= maxEditWrites, worstNarrowWrites <= maxEditWrites) `shouldBe` (True, True)
     (worstPlaceWrites <= maxEditWrites, worstPlaceReads <= maxEditReads) `shouldBe` (True, True)
     -- one definition of a tree update's pages: the formula's 17 pages a write is its two levels and a root, counted at the tallest tree

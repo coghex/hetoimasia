@@ -149,6 +149,7 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Model
   , readerFloorRun
   , readerRange
   , readerRangeFold
+  , readerRegionCount
   , PinRefusal (..)
   , readerProviderFor
   , readerCheckpoint
@@ -190,7 +191,7 @@ import qualified Data.Set as Set
 import Data.Word (Word64)
 import Hetoimasia.Terrain.Cell (Column)
 import Hetoimasia.Terrain.Changes (CellReplacement (replaceFinal, replaceTile))
-import Hetoimasia.Terrain.Coordinate (TileCoord)
+import Hetoimasia.Terrain.Coordinate (RegionCoord, TileCoord)
 import Hetoimasia.Terrain.Shape (CornerMask)
 import Hetoimasia.Terrain.Discovery
   ( Allowance (..)
@@ -1216,6 +1217,11 @@ readerRange s tok win tree start limit = withPins s tok win (\p → rangeRecords
 -- | 'readerRange' as a strict fold over the records ('rangeFold'): no list of decoded records is made.
 readerRangeFold ∷ Store → ReaderToken → Window → TreeId → RangeStart → Int → (a → RecordKey → Record → a) → a → ReadOutcome a
 readerRangeFold s tok win tree start limit step initial = withPins s tok win (\p → rangeFold (pinView s p win) (pinHeader p) (rootsOfPins p) tree start (min limit maxRangeRecords) step initial)
+
+-- | The count of the cells of a region that are under a retained terrain run at the pinned version, 'Nothing' for a region with none: one point
+-- lookup of the version's own record. It reads no run.
+readerRegionCount ∷ Store → ReaderToken → Window → RegionCoord → ReadOutcome (Maybe Int)
+readerRegionCount s tok win region = withPins s tok win (\p → regionCount (pinView s p win) (rootsOfPins p) region)
 
 -- | The most records one ranged read returns.
 maxRangeRecords ∷ Int

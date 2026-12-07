@@ -200,6 +200,7 @@ spec = describe "tagged replacements through the page-resident store" $ do
     -- the pinned version still answers what it did, the committed one answers the edit
     readAll (runH r2) tok `shouldBe` Right old
     must (compareRecords (retainedRecords (runRef r2)) (runH r2))
+    must (checkH (runH r2))
     must (storedRuns r2) `shouldReturn` [(0, 4, ReplaceMask (mask 12)), (4, 5, ReplaceMask (mask 8)), (5, 6, ReplaceAir), (6, 10, ReplaceMask (mask 12))]
     old `shouldNotBe` must' (allRecords (runH r2))
     checkH' (runH r2)

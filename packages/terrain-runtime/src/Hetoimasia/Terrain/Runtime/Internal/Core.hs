@@ -164,6 +164,7 @@ import Hetoimasia.Terrain.Runtime.Internal.Types
 import Hetoimasia.Terrain.Runtime.Backed.Fault (StorageFault)
 import Hetoimasia.Terrain.Runtime.Backed.Surface (surfaceProbe)
 import Hetoimasia.Terrain.Runtime.Backed.RegionCopy (regionReservation)
+import Hetoimasia.Terrain.Runtime.Backed.Regional (buildProbing, buildRegionCount)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Model (Condition (..), GrowthDecision (..), buildLive, conditions, proposeGrowth, storeVersion)
 import Hetoimasia.Terrain.Runtime.Store.Internal.State (StoreConfig)
 import Hetoimasia.Terrain.Source (Source, SourceError)
@@ -327,6 +328,8 @@ data Submission
     SubRetry !ArenaLease
   | -- | A regional snapshot of some regions (#690).
     SubRegions !ArenaLease ![RegionCoord]
+  | -- | Whether any cell of each of some regions has a stored change.
+    SubEdited !ArenaLease ![RegionCoord]
 
 -- | Whether slot work of this kind may go on (or publish) in the arena as it is: anything while it
 -- is not paused; while it is, a growth or a release (they clear capacity), and reclamation unless
@@ -405,6 +408,7 @@ commandRanges surfaceWindow = \case
   CAnswered → []
   CKnowledge _ → []
   CRegions {} → []
+  CEdited {} → []
   COpen {} → []
   CAttach {} → []
   CAttachFrom {} → []
@@ -602,7 +606,7 @@ resultRecordBytes = 160
 -- | Bytes the retained bank holds: outstanding snapshots' backing, untaken
 -- results and the arenas' receipt tables.
 retainedBankUse ∷ St → Word64
-retainedBankUse st = sum (Map.elems (stateSnapshots st)) + sum (map regionalCharge (Map.elems (stateRegional st))) + retainedRecordBytes st + receiptTableBytes * fromIntegral (receiptTables st)
+retainedBankUse st = sum (Map.elems (stateSnapshots st)) + sum (map regionalCharge (Map.elems (stateRegional st))) + sum (Map.elems (stateEditedHeld st)) + retainedRecordBytes st + receiptTableBytes * fromIntegral (receiptTables st)
 
 -- | The receipt tables the service holds, each charged 'receiptTableBytes' in the retained bank from the admission of the open that
 -- creates its arena until the arena closes: every live arena, every pending open and every open that ended while its task still
@@ -677,7 +681,7 @@ limitRows config st =
   , LimitRow "views" (w (configMaxViews config)) (w (Map.size (stateViews st))) (sum [w (Set.size (clientViews c)) | c ← Map.elems (stateClients st)])
   , LimitRow "clients" (w (configMaxClients config)) (w (Map.size (stateClients st))) (w (length (Map.keys (stateClients st))))
   , LimitRow "command slots" slotLimit (fromIntegral (R.slotInUse model R.CommandSlot) + w (slotsHeldHere st)) (w (length [() | req ← requestsAndGhosts, reqModel req]) + sum (map slotOf requestsAndGhosts))
-  , LimitRow "retained bank" (configRetainedBytes config) (retainedBankUse st) (sum [bytes | (_, bytes) ← Map.elems (rwHolds (stateWork st))] + sum [bytes | (_, bytes) ← Map.elems (rwRegional (stateWork st))] + sum (map recordOf requestsAndGhosts) + receiptHeld)
+  , LimitRow "retained bank" (configRetainedBytes config) (retainedBankUse st) (sum [bytes | (_, bytes) ← Map.elems (rwHolds (stateWork st))] + sum [bytes | (_, bytes) ← Map.elems (rwRegional (stateWork st))] + sum (Map.elems (stateEditedHeld st)) + sum (map recordOf requestsAndGhosts) + receiptHeld)
   ]
   where
     model = stateModel st
@@ -733,6 +737,7 @@ waitingReadmission req = case (reqCmd req, reqPhase req) of
   -- a regional snapshot is never admitted again: its slot is counted once, as a pending regional request
   -- ('slotsHeldHere'), from its admission to its settlement
   (CRegions {}, _) → False
+  (CEdited {}, _) → False
   -- an overtaken replacement waits for its host with nothing in the model
   (_, Announced) → True
   (_, Waiting) → not (reqModel req)
@@ -823,6 +828,7 @@ settledRead req =
         CSurface {} → CSettledRead 1
         CKnowledge {} → CSettledRead 1
         CRegions _ hid → CRegions [] hid
+        -- it demands no region of the model; it keeps the regions it names, which its record is charged for, until it is taken
         other → other
     }
 
@@ -980,6 +986,17 @@ decide editStep svc st rid = \case
   -- anything is reserved; then the request's slot and record, and the reservation of everything its
   -- result can hold, in the retained bank; then the model's copied borrow of its regions (a hold that
   -- needs none of them resident). All of it is charged from here until the borrow's release.
+  -- WHETHER THE EDIT FILE HOLDS A CHANGE IN SOME REGIONS is admitted or refused at once like a regional snapshot, by the same
+  -- bounds on its set, and creates nothing beyond its request: a command slot and a record that grows with the regions it names
+  -- (the list it keeps and the entry each answer holds), with no hold, no reservation and no demand of the model, because it
+  -- loads no region and copies no content.
+  SubEdited lease regions → case liveArena lease of
+    Left short → pure (Left short)
+    Right (lid, ls, aid, _) → case regionsInvalid regions of
+      Just why → pure (Left (ShortRefused (RefusedInvalid why)))
+      Nothing → pure $ case recordRefusal config st (recordBytesOf (CEdited regions)) of
+        Just refusal → Left (busyWhy refusal)
+        Nothing → Right (Insertion (CEdited regions) (Just lid) (leaseClient ls) (Just aid) False [] Nothing)
   SubRegions lease regions → case liveArena lease of
     Left short → pure (Left short)
     Right (lid, ls, aid, _) → case regionsInvalid regions of
@@ -1063,13 +1080,13 @@ decide editStep svc st rid = \case
     -- Whether a region set can never be a snapshot: decided before any region is enumerated beyond the
     -- hold's cap, from the request and the configuration alone.
     regionsInvalid regions
-      | null regions = Just "a regional snapshot names no region"
-      | length (take (fromIntegral cap + 1) regions) > fromIntegral cap = Just "a regional snapshot names more regions than a hold may"
-      | Set.size (Set.fromList regions) /= length regions = Just "a regional snapshot names a region twice"
-      | not (all wholeRegion regions) = Just "a regional snapshot names a region outside the supported coordinates"
+      | null regions = Just "a request for whole regions names no region"
+      | length (take (fromIntegral cap + 1) regions) > fromIntegral cap = Just "a request for whole regions names more regions than a hold may"
+      | Set.size (Set.fromList regions) /= length regions = Just "a request for whole regions names a region twice"
+      | not (all wholeRegion regions) = Just "a request for whole regions names a region outside the supported coordinates"
       -- a copy covers whole regions, and a request naming a cell outside the configured extent is invalid
       -- from every state ('R.limitExtent'): under an extent smaller than a region, every region set is
-      | R.limitExtent (R.modelLimits (stateModel st)) /= (16, 16, 32) = Just "a regional snapshot covers whole regions, beyond the configured extent"
+      | R.limitExtent (R.modelLimits (stateModel st)) /= (16, 16, 32) = Just "a request for whole regions covers whole regions, beyond the configured extent"
       | otherwise = Nothing
       where
         cap = R.limitHoldRegions (R.modelLimits (stateModel st))
@@ -1173,8 +1190,18 @@ releaseReq svc rid req = do
   when (reqModel req) (withdrawRecord svc rid req)
   case reqCmd req of
     CRegions _ hid → regionalRequestEnded svc rid hid
+    CEdited {} → editedRequestEnded svc rid req
     _ → pure ()
   markFreed svc
+
+-- | A request whether regions hold a change has left the table. While its build still holds the regions it names and the flags it
+-- has found, or its delivery holds its answer, its record stays charged in the retained bank: until the build has drained and the
+-- delivery has ended ('releaseOrphanedSTM'), so another request cannot spend bytes the owner has yet to drop.
+editedRequestEnded ∷ Service → RequestId → Req → STM ()
+editedRequestEnded svc rid req = do
+  st <- readSt svc
+  when (Map.member (GatherRequest rid) (stateGathers st) || Map.member rid (stateDelivering st)) $
+    modifySt svc (\s → s {stateEditedHeld = Map.insert rid (recordBytesOf (reqCmd req)) (stateEditedHeld s)})
 
 -- | A regional snapshot's request has left the table. A borrow its request still owns (pending, or a
 -- result nobody took) is the service's to release: now, or, while its build still holds what it read or
@@ -1186,7 +1213,7 @@ regionalRequestEnded svc rid hid = do
   forM_ (Map.lookup hid (stateRegional st)) $ \rec → case regionalOwner rec of
     OwnedByRequest owner
       | owner == rid →
-          if Map.member (GatherRequest rid) (stateGathers st) || Set.member rid (stateDelivering st)
+          if Map.member (GatherRequest rid) (stateGathers st) || Map.member rid (stateDelivering st)
             then modifySt svc (\s → s {stateRegional = Map.insert hid rec {regionalOwner = Orphaned rid} (stateRegional s)})
             else releaseRegionalSTM svc hid
     _ → pure ()
@@ -1230,6 +1257,7 @@ releaseRegionBorrowSTM svc (RegionBorrow tag hid _)
 releaseOrphanedSTM ∷ Service → RequestId → STM ()
 releaseOrphanedSTM svc rid = do
   st <- readSt svc
+  when (Map.member rid (stateEditedHeld st)) (modifySt svc (\s → s {stateEditedHeld = Map.delete rid (stateEditedHeld s)}) >> markFreed svc)
   forM_ [hid | (hid, rec) ← Map.toList (stateRegional st), regionalOwner rec == Orphaned rid] (releaseRegionalSTM svc)
 
 -- | Every borrow whose request ended while its build ran, once the owner has forgotten its builds (its
@@ -1237,6 +1265,7 @@ releaseOrphanedSTM svc rid = do
 releaseAllOrphansSTM ∷ Service → STM ()
 releaseAllOrphansSTM svc = do
   st <- readSt svc
+  modifySt svc (\s → s {stateEditedHeld = Map.empty})
   forM_ [hid | (hid, rec) ← Map.toList (stateRegional st), Orphaned _ ← [regionalOwner rec]] (releaseRegionalSTM svc)
 
 -- | What a regional borrow is charged in the retained bank: its reservation while it is built, then
@@ -1248,9 +1277,11 @@ regionalCharge rec = fromMaybe (regionalReserved rec) (regionalFootprint rec)
 isFixedReq ∷ Req → Bool
 isFixedReq req = case reqCmd req of CReplayed {} → True; CConflicted → True; _ → False
 
--- | A regional snapshot's request.
+-- | A request about whole regions that is labelled with the version it read and orders against nothing: a regional snapshot,
+-- or whether the edit file holds a change in some regions. It holds its command slot from admission to settlement and
+-- demands nothing of the model.
 isRegionalReq ∷ Req → Bool
-isRegionalReq req = case reqCmd req of CRegions {} → True; _ → False
+isRegionalReq req = case reqCmd req of CRegions {} → True; CEdited {} → True; _ → False
 
 -- | THE ONLY PLACE a request's model record, and every credit it owns, is given back
 -- (R1). While the owner is running that request's preparation, which computes with
@@ -1714,6 +1745,31 @@ releaseSnapshotSTM svc hid =
 
 -- | Every structural rule that ties the request table, leases, names, arenas
 -- and holds to the accounting model. An empty list means the state is coherent.
+-- | The records a cancelled edited read still owes the retained bank, from what holds them and not from what was charged: each
+-- outstanding build of regions whose request has left the table owes the record of the regions it was asked about, and each
+-- delivery of such a request, which carries the number of regions whose flags the owner holds, owes the record of that many.
+editedRecordsOwed ∷ St → Map.Map RequestId Word64
+editedRecordsOwed st =
+  Map.union
+    ( Map.fromList
+        [ (rid, R.commandRecordBytes (4 * fromIntegral (buildRegionCount b)))
+        | (GatherRequest rid, task) ← Map.toList (stateGathers st)
+        , RegionalRead b ← [gatherRun task]
+        , buildProbing b
+        , not (Map.member rid (stateRequests st))
+        ]
+    )
+    ( Map.fromList
+        [ (rid, R.commandRecordBytes (4 * fromIntegral regions))
+        | (rid, Just regions) ← Map.toList (stateDelivering st)
+        , not (Map.member rid (stateRequests st))
+        ]
+    )
+
+-- | Whether the records held for cancelled edited reads are exactly the ones their builds and deliveries owe.
+editedHeldAgrees ∷ St → Map.Map RequestId Word64 → Bool
+editedHeldAgrees st owed = stateEditedHeld st == owed
+
 invariants ∷ Config → St → [String]
 invariants config st =
   map ("model: " <>) (R.modelInvariants model)
@@ -1734,6 +1790,10 @@ invariants config st =
     <> [ "a ghost or a deferred retirement exists while no preparation is running"
        | stateRunning st == Nothing
        , not (Map.null (stateGhosts st)) || not (Set.null (stateDeferredRetire st))
+       ]
+    <> [ "the records held for cancelled edited reads are " <> show (Map.toList (stateEditedHeld st)) <> ", those their outstanding builds and deliveries owe are " <> show (Map.toList owed)
+       | let owed = editedRecordsOwed st
+       , not (editedHeldAgrees st owed)
        ]
     <> [ "lease " <> show lid <> " is live but its arena is not"
        | (lid, ls) <- Map.toList (stateLeases st)
@@ -1784,7 +1844,7 @@ invariants config st =
        | (hid, rec) <- Map.toList (stateRegional st)
        , case regionalOwner rec of
            OwnedByRequest rid → maybe True (\req → case reqCmd req of CRegions _ h → h /= hid; _ → True) (Map.lookup rid (stateRequests st))
-           Orphaned rid → Map.member rid (stateRequests st) || not (Map.member (GatherRequest rid) (stateGathers st) || Set.member rid (stateDelivering st))
+           Orphaned rid → Map.member rid (stateRequests st) || not (Map.member (GatherRequest rid) (stateGathers st) || Map.member rid (stateDelivering st))
            OwnedByHolder → isNothing (regionalFootprint rec)
        ]
   where

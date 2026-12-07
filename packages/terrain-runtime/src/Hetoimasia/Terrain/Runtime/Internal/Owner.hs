@@ -177,7 +177,7 @@ retireBackedSTM svc = do
       , stateOpens = Map.empty
       , stateCompiling = Nothing
       , stateLoadJobs = Map.empty
-      , stateDelivering = Set.empty
+      , stateDelivering = Map.empty
       , stateDeliveryGrants = 0
       }
   -- the builds and deliveries are forgotten: a regional borrow whose request ended while either ran is
@@ -565,6 +565,7 @@ pickRequestWork svc st adm open holdReads = do
       CGrow {} → True
       CRetry → True
       CRegions {} → True
+      CEdited {} → True
       cmd →
         reqModel req
           && maybe False (\aid → all (regionOk aid) (reqDemand req)) (reqArena req)
@@ -883,6 +884,16 @@ delivered svc key gathered = (case key of GatherRequest rid → probe svc (Point
             failWith svc (AccountingDefect why) [("request", Text.pack (show rid))]
       _ → pure ()
   (GatherJob jid, GatheredRegions {}) → failWith svc (OwnerDefect (Text.pack ("a load job's read answered a regional snapshot: " <> show jid))) []
+  -- WHETHER THE EDIT FILE HOLDS A CHANGE IN SOME REGIONS: the pin is released; the answer is staged labelled with the
+  -- content revision of the version it read, whatever has committed since, like a regional snapshot's. Nothing of the runs
+  -- it read survives, and no region is loaded, discovered or made resident by it.
+  (GatherRequest rid, GatheredEdited edited content knowledge) → do
+    st <- atomically (readSt svc)
+    forM_ (Map.lookup rid (stateRequests st)) $ \req → case (reqCmd req, reqArena req >>= \aid → (,) aid <$> Map.lookup aid (stateArenas st)) of
+      (CEdited _, Just (aid, _)) →
+        void $ stageWith svc rid (Just aid) content knowledge Nothing (StagedAnswer (AEdited (EditedAnswer aid content (Map.fromList edited))))
+      _ → pure ()
+  (GatherJob jid, GatheredEdited {}) → failWith svc (OwnerDefect (Text.pack ("a load job's read answered whether regions were edited: " <> show jid))) []
   (GatherJob jid, GatheredProbe {}) → failWith svc (OwnerDefect (Text.pack ("a load job's read answered a probe: " <> show jid))) []
   (GatherRequest rid, GatheredProbe probed passed basis) → finishRetry svc rid (if passed then probed else []) basis
   (GatherJob jid, GatheredChanges changes count revision) → do
@@ -1126,6 +1137,7 @@ prepareReq svc rid = do
                     _ → started aid (ReadPages pages certifiable basis)
     CKnowledge tile → maybe (pure False) (\aid → started aid (ReadKnowledge tile)) (reqArena req)
     CRegions regions _ → maybe (pure False) (\aid → started aid (ReadRegions regions)) (reqArena req)
+    CEdited regions → maybe (pure False) (\aid → started aid (ReadEdited regions)) (reqArena req)
     cmd → withArena req $ \(aid, arena) →
       let ranges = commandRanges (surfaceCursor st rid (arenaRevision arena)) cmd
        in started aid ((case cmd of CSurface {} → ReadSurface; _ → ReadRuns) ranges (keepCap ranges cmd))
@@ -1320,6 +1332,7 @@ commitWaits st open rid req sg
       (CAttachFrom {}, StagedControl) → False
       -- a regional snapshot settles with the version it read, whatever has committed since
       (CRegions {}, StagedAnswer _) → False
+      (CEdited {}, StagedAnswer _) → False
       -- an edit that changes content takes the slot; one of air commits here
       (CRemove {}, StagedEdit _) → takesSlot || not fresh
       (CNarrow {}, StagedEdit _) → takesSlot || not fresh
@@ -1361,6 +1374,12 @@ commitStaged svc st rid req sg = case (reqCmd req, stagedWork sg) of
         , stateWork = (stateWork s) {rwRegional = Map.adjust (\(n, _) → (n, footprint)) hid (rwRegional (stateWork s))}
         }
     markFreed svc
+    settleAnswer answer
+    pure CommitSettled
+  -- WHETHER SOME REGIONS HOLD A CHANGE settles with the version it read, whatever has committed since: it is labelled
+  -- with that version's content revision and holds nothing but its answer
+  (CEdited {}, StagedAnswer answer@(AEdited _)) → do
+    modifySt svc (\s → s {stateRequests = Map.insert rid (settledRead req) (stateRequests s)})
     settleAnswer answer
     pure CommitSettled
   (_, StagedAnswer answer) → withFresh $ \_ _ → do
@@ -1905,4 +1924,5 @@ regionalWork = regionalWork' . stagedWork
 regionalWork' ∷ StagedWork → Bool
 regionalWork' = \case
   StagedAnswer (ARegions _) → True
+  StagedAnswer (AEdited _) → True
   _ → False

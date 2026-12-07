@@ -57,6 +57,10 @@ airV hi = BS.snoc (bias hi) 0
 maskV ∷ Integer → Word8 → ByteString
 maskV hi m = BS.append (bias hi) (BS.pack [1, m])
 
+-- | The key of a region's count from the documented layout: the tag 5, the region's three coordinates and zeros to a link key's 52 bytes.
+regionK ∷ Integer → Integer → Integer → ByteString
+regionK x y z = BS.concat [BS.singleton 5, bias x, bias y, bias z, BS.replicate 27 0]
+
 -- | A page, built from the documented layout alone.
 buildPage ∷ Word64 → Word64 → Word64 → Word8 → Word8 → Word8 → Int → ByteString → ByteString
 buildPage arena source no kind tree level count payload =
@@ -64,7 +68,7 @@ buildPage arena source no kind tree level count payload =
       header =
         BS.concat
           [ BC.pack "HTRP"
-          , le16' 4
+          , le16' 5
           , BS.pack [kind, tree]
           , le64' arena
           , le64' source
@@ -171,6 +175,9 @@ holding palette field = case field of
   ClassMembers → [\n → leaf 1 (BS.concat [BS.singleton 1, bias 0, bias 0, bias 0, BS.replicate 27 0]) (BS.concat [BS.singleton 0, be64' (fromInteger n), BS.singleton 0])]
   BoundaryCount → [\n → leaf order (BS.cons 2 (bias 0)) (be64' (fromInteger n)), \n → leaf order (BS.pack [8, 0, 0, 0, 0, 0, 0, 0, 0]) (be64' (fromInteger n))]
   BoundaryChange → [\n → leaf held (BS.cons 2 (bias 0)) (le32' (fromInteger n))]
+  RegionColumn → [\n → leaf 1 (regionK n 0 0) oneCell, \n → leaf 1 (regionK 0 n 0) oneCell, \n → parts 1 (regionK n 0 0), \n → parts 1 (regionK 0 n 0)]
+  RegionLevel → [\n → leaf 1 (regionK 0 0 n) oneCell, \n → parts 1 (regionK 0 0 n)]
+  RegionCells → [\n → leaf 1 (regionK 0 0 0) (le16' (fromInteger n))]
   CountedLinks → [\n → leaf work (BS.concat [BS.pack [5, 1], bias 0, bias 0, bias 0, BS.replicate 27 0]) (be64' (fromInteger n))]
   ProgressChunk → [\n → leaf work (BS.cons 0 (be64' (fromInteger n))) (BS.replicate 64 0)]
   QueuePlace → [\n → leaf work (BS.cons 3 (be64' (fromInteger n))) (BS.concat [bias 0, bias 0, bias 0]), \n → at (Stored.Walk 0 (fromInteger n) 0), \n → at (Stored.Seed 0 0 (fromInteger n))]
@@ -200,6 +207,7 @@ holding palette field = case field of
     classKey n = BS.concat [BS.pack [9, 0, 0, fromInteger (n `div` 3)], bias 0, bias 0, bias 0, BS.pack [0, 0, fromInteger n], BS.replicate 6 0, bias 0, bias 0, bias 0]
     be16 n = BS.pack [fromInteger (n `div` 256), fromInteger (n `mod` 256)]
     aRoot = BS.concat [BS.singleton 0, be64' 1, BS.singleton 0]
+    oneCell = le16' 1
     aName = RunNode (columnAt 0 0) 0
     (order, held, work) = (treeCode TreeOrder, treeCode TreePending, treeCode TreeWork)
     child k n = BS.concat [BS.singleton (fromIntegral (BS.length k)), k, le64' n, le32' 0]
@@ -250,7 +258,7 @@ spec = describe "the private page codec against independent bytes" $ do
       BS.length runPage `shouldBe` 4096
       -- header fields at their documented offsets
       BS.take 4 runPage `shouldBe` BC.pack "HTRP"
-      getLe16' runPage 4 `shouldBe` 4
+      getLe16' runPage 4 `shouldBe` 5
       (BS.index runPage 6, BS.index runPage 7, BS.index runPage 32) `shouldBe` (1, 0, 0)
       (getLe64' runPage 8, getLe64' runPage 16, getLe64' runPage 24) `shouldBe` (1, 7, 0)
       (getLe16' runPage 34, getLe16' runPage 36) `shouldBe` (1, 40 + 2 + 24 + 9)
@@ -259,7 +267,8 @@ spec = describe "the private page codec against independent bytes" $ do
       let h0 = newH smallSpec ident0
           d = deltaFor (hStore h0) True False 1 [(runKey 3 (-4) 5, Just (runRec 9))]
       Right (Planned plan) ← pure (fillPlan h0 d Ordinary)
-      plPages plan `shouldBe` [(PageNo 0, runPage), (PageNo 1, buildPage 1 7 1 1 6 0 6 (leafPayload (boundChanges runBounds)))]
+      -- the run's four cells are under the region (0, -1, 0): its count is written beside it, in the links tree, before the boundaries
+      plPages plan `shouldBe` [(PageNo 0, runPage), (PageNo 1, buildPage 1 7 1 1 1 0 1 (leafPayload [(regionK 0 (-1) 0, le16' 4)])), (PageNo 2, buildPage 1 7 2 1 6 0 6 (leafPayload (boundChanges runBounds)))]
       decode runPage `shouldBe` Right (Page TreeRuns 0 (PageNo 0) (Leaf [(BS.concat [bias 3, bias (-4), bias 5], airV 9)]))
     it "writes every record kind in the documented key and value bytes and keeps them apart by tree" $ do
       let h0 = newH smallSpec ident0
@@ -274,11 +283,12 @@ spec = describe "the private page codec against independent bytes" $ do
       Right (Planned plan) ← pure (fillPlan h0 d Ordinary)
       let srcBytes = BS.concat [BS.singleton 0, bias 1, bias 2, bias 3, BS.pack [1], bias (-7), BS.replicate 9 0, BS.pack [1], bias 10]
           runNode = BS.concat [BS.singleton 1, bias 3, bias (-4), bias 5, BS.replicate 27 0]
-          linkLeaf = leafPayload (sort [(srcBytes, BS.concat [BS.singleton 0, be64' 5, BS.singleton 1]), (runNode, BS.cons 1 srcBytes)])
+          -- the run's four cells: the count of its region, the last key of the tree
+          linkLeaf = leafPayload (sort [(srcBytes, BS.concat [BS.singleton 0, be64' 5, BS.singleton 1]), (runNode, BS.cons 1 srcBytes), (regionK 0 (-1) 0, le16' 4)])
           todoLeaf = leafPayload [(be64' 77, BS.concat [bias 1, bias 2, bias 3, BS.singleton 4])]
           expected =
             [ (PageNo 0, runPage)
-            , (PageNo 1, buildPage 1 7 1 1 1 0 2 linkLeaf)
+            , (PageNo 1, buildPage 1 7 1 1 1 0 3 linkLeaf)
             , (PageNo 2, buildPage 1 7 2 1 2 0 1 todoLeaf)
             , (PageNo 3, buildPage 1 7 3 1 6 0 16 (leafPayload (boundChanges (runBounds <> [(3, -7), (3, -6), (5, 10), (5, 11), (3, 3), (3, 4), (4, -4), (4, -3), (5, 5), (5, 6)]))))
             ]
@@ -293,6 +303,29 @@ spec = describe "the private page codec against independent bytes" $ do
           links = [KeyLink (srcNodeWith), KeyLink (RunNode (columnAt 0 0) 0), KeyLink (RunNode (columnAt 0 0) (-1)), KeyLink (RunNode (columnAt (-1) 5) 3)]
       forM_ [runs, todos, links] $ \ks →
         map snd (sort [(encodeKey k, k) | k ← ks]) `shouldBe` sort ks
+  describe "a region's count" $
+    it "is a 52-byte key of the tag 5 that a leaf and an internal page both hold for a supported region, a count of 1 to 8,192 and nothing else" $ do
+      let ok = either (const False) (const True)
+          page = decodePage ident0 total (PageNo 5)
+          asLeaf k v = ok (page (buildPage 1 7 5 1 1 0 1 (leafPayload [(k, v)])))
+          asSeparator k = ok (page (buildPage 1 7 5 2 1 1 1 (BS.concat [BS.singleton (fromIntegral (BS.length k)), k, le64' 9, le32' 0])))
+          wide = 2 ^ (58 ∷ Int)
+          high = 2 ^ (57 ∷ Int)
+          supported = [(0, 0, 0), (-1, -1, -1), (wide - 1, wide - 1, high - 1), (negate wide, negate wide, negate high)]
+          unsupported = [(wide, 0, 0), (0, wide, 0), (0, 0, high), (negate wide - 1, 0, 0), (0, negate wide - 1, 0), (0, 0, negate high - 1)]
+          here = regionK 0 0 0
+      -- a supported region is a key both where a leaf holds it and where an internal page separates by it, with the least count and the greatest
+      [(asLeaf (regionK x y z) (le16' 1), asSeparator (regionK x y z)) | (x, y, z) ← supported] `shouldBe` replicate 4 (True, True)
+      [asLeaf here (le16' n) | n ← [1, 8192, 0, 8193, 65535]] `shouldBe` [True, True, False, False, False]
+      -- a value of another length is no count
+      [asLeaf here v | v ← [BS.empty, BS.pack [1], BS.snoc (le16' 1) 0]] `shouldBe` [False, False, False]
+      -- a region with a cell that is no tile is refused in both places
+      [(asLeaf (regionK x y z) (le16' 1), asSeparator (regionK x y z)) | (x, y, z) ← unsupported] `shouldBe` replicate 6 (False, False)
+      -- so is a key of another length, another tag or a nonzero byte after the coordinates
+      let malformed = [BS.take 51 here, BS.snoc here 0, BS.cons 6 (BS.drop 1 here), BS.concat [BS.take 51 here, BS.singleton 1], BS.concat [BS.take 25 here, BS.singleton 1, BS.drop 26 here]]
+      [(asLeaf k (le16' 1), asSeparator k) | k ← malformed] `shouldBe` replicate 5 (False, False)
+      -- the key sorts after every key of a node
+      [BS.cons t (BS.replicate 51 0xFF) < here | t ← [0 .. 4]] `shouldBe` replicate 5 True
   describe "boundary-sized valid encodings" $ do
     it "fills a page to exactly its payload and refuses one byte more" $ do
       let entry k = (BS.concat [BS.singleton 1, bias 0, bias 0, bias (fromIntegral k), BS.replicate 27 0], BS.concat [BS.singleton 0, be64' 1, BS.singleton 0])
@@ -333,8 +366,8 @@ spec = describe "the private page codec against independent bytes" $ do
       let check ∷ String → ByteString → PageError → Expectation
           check name bs e = (name, decode (reseal bs)) `shouldBe` (name, Left e)
       check "magic" (mutate 0 (+ 1) runPage) BadMagic
-      -- version 4 replaces version 3 for every page: the old version and an unknown one are refused, with no reader of either
-      forM_ [0, 1, 2, 3, 5, 65535] $ \v → check ("version " <> show v) (setBytes 4 (le16' v) runPage) (UnsupportedVersion v)
+      -- version 5 replaces version 4 for every page: the old version and an unknown one are refused, with no reader of either
+      forM_ [0, 1, 2, 3, 4, 6, 65535] $ \v → check ("version " <> show v) (setBytes 4 (le16' v) runPage) (UnsupportedVersion v)
       check "kind" (mutate 6 (const 9) runPage) (UnsupportedKind 9)
       check "kind zero" (mutate 6 (const 0) runPage) (UnsupportedKind 0)
       check "tree" (mutate 7 (const 9) runPage) (UnsupportedTree 9)

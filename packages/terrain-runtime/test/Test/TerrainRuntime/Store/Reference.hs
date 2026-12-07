@@ -49,6 +49,12 @@ module Test.TerrainRuntime.Store.Reference
   , walkTree
   , Ownership (..)
   , ownership
+
+    -- * The count of a region's changed cells
+  , regionCounts
+  , regionViolations
+  , regionViolationsAt
+  , storeRegionViolations
   ) where
 
 import Data.Bits (complement, shiftL, shiftR, xor, (.&.), (.|.))
@@ -174,7 +180,7 @@ data RefPage = RefPage
   }
   deriving stock (Eq, Show)
 
--- | Parse a page by the documented layout: magic, version 4, kind, tree, the arena
+-- | Parse a page by the documented layout: magic, version 5, kind, tree, the arena
 -- and source identities, the page's own number, level, count, payload end and the
 -- checksum of the first 4,092 bytes.
 parsePage ∷ Word64 → Word64 → ByteString → Either String RefPage
@@ -182,7 +188,7 @@ parsePage arena source bs
   | BS.length bs /= 4096 = Left "length"
   | getLe32' bs 4092 /= refCrc32c (BS.take 4092 bs) = Left "checksum"
   | BS.take 4 bs /= BC.pack "HTRP" = Left "magic"
-  | getLe16' bs 4 /= 4 = Left "version"
+  | getLe16' bs 4 /= 5 = Left "version"
   | getLe64' bs 8 /= arena = Left "arena"
   | getLe64' bs 16 /= source = Left "source"
   | otherwise = do
@@ -271,6 +277,70 @@ walkTree arena source rd (Just root) = go root Nothing Nothing Nothing True
     nextSep i es hi = if i + 1 < length es then Just (fst (es !! (i + 1))) else hi
     strictly ks = and (zipWith (<) ks (drop 1 ks))
     inside lo hi ks = all (\k → maybe True (<= k) lo && maybe True (k <) hi) ks
+
+-- | The cells of each region that are under a retained terrain run, from the runs of a tree alone: each run's key is its column and lower level
+-- (three biased 64-bit numbers) and its value is its upper level and a tag, 0 air, 1 a mask, 2 an exact cell (3 only names a void and holds no
+-- terrain). A region is 16 by 16 columns and 32 levels, by floor division. This reads the bytes by the documented layout and nothing of the
+-- store's decoders.
+regionCounts ∷ [(ByteString, ByteString)] → Map (Integer, Integer, Integer) Integer
+regionCounts runs =
+  Map.fromListWith
+    (+)
+    [ ((x `div` 16, y `div` 16, z), cells)
+    | (k, v) ← runs
+    , BS.length k == 24
+    , BS.length v >= 9
+    , BS.index v 8 `elem` [0, 1, 2]
+    , let x = biased k 0
+          y = biased k 8
+          lo = biased k 16
+          hi = biased v 0
+    , z ← [lo `div` 32 .. (hi - 1) `div` 32]
+    , let cells = min hi ((z + 1) * 32) - max lo (z * 32)
+    ]
+  where
+    biased b o = toInteger (getBe64' b o) - 2 ^ (63 ∷ Int)
+
+-- | The counts a links tree holds: its keys of the tag 5 (a region's three biased coordinates, zeros to 52 bytes) and their two-byte values.
+heldCounts ∷ [(ByteString, ByteString)] → Either String (Map (Integer, Integer, Integer) Integer)
+heldCounts links = Map.fromList <$> sequence [entry k v | (k, v) ← links, BS.length k == 52, BS.index k 0 == 5]
+  where
+    entry k v
+      | BS.length v /= 2 = Left ("a region count of " <> show (BS.length v) <> " bytes")
+      | otherwise = Right ((biased 1, biased 9, biased 17), toInteger (getLe16' v 0))
+      where
+        biased o = toInteger (getBe64' k o) - 2 ^ (63 ∷ Int)
+
+-- | The ways the counts of a version's links tree differ from what its runs say: a region whose count is not the number of its cells under a
+-- retained terrain run, a count held for a region with none, a count outside 1 to 8,192 and a key that is not a region's.
+regionViolations ∷ [(ByteString, ByteString)] → [(ByteString, ByteString)] → [String]
+regionViolations runs links = case heldCounts links of
+  Left e → [e]
+  Right held →
+    [ "region " <> show r <> " holds " <> show (Map.lookup r held) <> " cells, its runs change " <> show n
+    | (r, n) ← Map.toList expected
+    , Map.lookup r held /= Just n
+    ]
+      ++ ["region " <> show r <> " holds a count of " <> show n <> ", its runs change none" | (r, n) ← Map.toList held, not (Map.member r expected)]
+      ++ ["a region's count of " <> show n | n ← Map.elems held, n < 1 || n > 8192]
+      ++ ["a region key that does not end in zeros" | (k, _) ← links, BS.length k == 52, BS.index k 0 == 5, BS.any (/= 0) (BS.drop 25 k)]
+  where
+    expected = regionCounts runs
+
+-- | 'regionViolations' of the version whose record trees these roots name, walked over the pages the disk holds.
+regionViolationsAt ∷ Word64 → Word64 → (PageNo → Maybe ByteString) → (TreeId → Maybe PageNo) → [String]
+regionViolationsAt arena source rd rootOf = regionViolations (twLeaves (walkOf TreeRuns)) (twLeaves (walkOf TreeLinks))
+  where
+    walkOf t = walkTree arena source rd ((\(PageNo p) → p) <$> rootOf t)
+
+-- | The counts of the regions in a store built through the store's own writes: the committed version's, and a live build's candidate's. A tree
+-- a test lays out by hand, with runs and no counts, is not such a store.
+storeRegionViolations ∷ Word64 → Word64 → Store → (PageNo → Maybe ByteString) → [String]
+storeRegionViolations arena source store rd =
+  map ("committed: " <>) (regionViolationsAt arena source rd (committedRoot store))
+    ++ case rPrivate (storeRoots store) of
+      Building _ next _ → map ("candidate: " <>) (regionViolationsAt arena source rd (\t → pinRootOf t next))
+      _ → []
 
 -- | The partition of the page space the store claims, found from the disk.
 data Ownership = Ownership

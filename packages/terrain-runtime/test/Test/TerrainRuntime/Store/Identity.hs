@@ -40,8 +40,13 @@ firstPage h = case committedRoot (hStore h) TreeRuns of
   Just p → p
   Nothing → error "no runs root"
 
+-- | A window that holds the roots of the runs tree and of the links tree (a store with a run holds the count of its region there).
 windowWith ∷ H → Either String Window
-windowWith = windowWith' TreeRuns
+windowWith h = do
+  w ← windowWith' TreeRuns h
+  case committedRoot (hStore h) TreeLinks of
+    Just page | Just bytes ← diskRead (hDisk h) page → either (Left . show) Right (windowInsert (cfgUsablePages (hCfg h)) page bytes w)
+    _ → Right w
 
 -- | A window that holds a tree's root page.
 windowWith' ∷ TreeId → H → Either String Window

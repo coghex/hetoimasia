@@ -99,6 +99,12 @@ module Hetoimasia.Terrain.Runtime
   , inspectRequestSTM
   , knowledgeAt
   , KnowledgeAnswer (..)
+  , editedIn
+  , EditedAnswer
+  , editedIncarnation
+  , editedContent
+  , editedRegions
+  , regionEdited
   , growArena
   , retryArena
   , arenaStatus
@@ -741,6 +747,20 @@ withSnapshot svc lease regions body =
 -- borrow: from then on it is the caller's, charged until 'releaseRegionBorrow'.
 requestRegionSnapshot ∷ Service → ArenaLease → [RegionCoord] → IO (Either Refused (Pending RegionBorrow))
 requestRegionSnapshot svc lease regions = arrival (\case ARegions b → Just b; _ → Nothing) (\ep → regionsWith svc ep lease regions)
+
+-- | Whether any cell of each of some whole regions (16 × 16 columns, 32 levels) has a stored change: a removed, narrowed,
+-- placed or replaced cell that differs from its source cell. It is read from the arena's edit file at one committed
+-- version and answers the same whether a region is resident, was evicted or was never loaded. It loads no region,
+-- discovers nothing, changes no residency and advances no revision, and charges a command slot and a record, never the
+-- retained bank's copied content. A run that only names a void, and discovery state, change no cell. The set is bounded
+-- and refused as a regional snapshot's is ('RefusedInvalid'), and so are the authority and closure refusals; a page
+-- that cannot be read fails the request typed, never answering a region no.
+editedIn ∷ Service → ArenaLease → [RegionCoord] → IO (Either Refused (Pending EditedAnswer))
+editedIn svc lease regions = arrival (\case AEdited a → Just a; _ → Nothing) (\ep → editedWith svc ep lease regions)
+
+-- | Whether the answer says a region holds a change; 'Nothing' for a region the request did not name.
+regionEdited ∷ EditedAnswer → RegionCoord → Maybe Bool
+regionEdited answer region = Map.lookup region (editedRegions answer)
 
 -- | The snapshot a borrow holds.
 regionBorrowSnapshot ∷ RegionBorrow → RegionSnapshot

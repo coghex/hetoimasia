@@ -268,7 +268,8 @@ spec = describe groupLabel $ do
         store = storeFromRoots (hCfg h0) ident0 roots
         h = h0 {hStore = store, hDisk = disk}
         delta = deltaFor store True False 1 [(leafKey l 5, Just (runRec 509)) | l ← [0 .. leaves - 1]]
-    must (checkH h)
+    -- the runs of this tree are laid out by hand, with no counts
+    must (checkStructureH h)
     liveBefore ← liveBytes
     (planned, win, _) ← must (fillWith h (\w → planDelta (hCfg h) ident0 (storeRoots store) w Ordinary delta))
     plan ← case planned of

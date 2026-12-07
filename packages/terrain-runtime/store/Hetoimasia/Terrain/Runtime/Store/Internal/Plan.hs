@@ -118,6 +118,7 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Plan
   , missingPage
   , areaProgress
   , lookupRecord
+  , regionCount
   , floorRun
   , RangeStart (..)
   , rangeRecords
@@ -137,7 +138,7 @@ import qualified Data.Set as Set
 import Data.Word (Word16, Word32, Word64)
 import Hetoimasia.Terrain.Cell (Column)
 import Hetoimasia.Terrain.Connectivity (Axis)
-import Hetoimasia.Terrain.Coordinate (TileCoord (..), axisValue)
+import Hetoimasia.Terrain.Coordinate (RegionCoord, TileCoord (..), axisValue)
 import qualified Hetoimasia.Terrain.Discovery as Discovery (entryBytes)
 import Hetoimasia.Terrain.Discovery
   ( Area (..)
@@ -165,6 +166,7 @@ import Hetoimasia.Terrain.Discovery
   , candidateNext
   , candidateReport
   , candidateTerrain
+  , bodyRetained
   , candidateWrites
   , certificateScratchBytes
   , recordBounds
@@ -1294,13 +1296,19 @@ canonicalWrites palette ws = do
 
 -- | Apply the writes of a delta in key order, and the changes they make to how many records name each boundary. The last part is the change
 -- in how many finished obligations there are and, in a history with a closure, in the accounted bytes of the records.
+--
+-- The writes also move the count of each region's cells that are under a retained terrain run ('regionDelta'): every run a write puts, replaces or
+-- deletes is read as it was and written as it becomes, so the one place that applies a run is the one place that keeps the counts, for an
+-- explicit edit, a closure's candidate and a closure's re-stored runs alike. A count is read, changed by what the writes net to in its region and
+-- written in the same plan; it is deleted at zero, and a write that changes no cell changes no count.
 applyWrites ∷ Palette → Bool → Edit → RecordRoots → [(RecordKey, Maybe Record)] → P (RecordRoots, Edit, (Int, Int))
 applyWrites palette rebuilt edit0 roots0 writes = do
-  (roots1, edit1, changes, finished) ← foldM one (roots0, edit0, Map.empty, (0, 0)) writes
-  (\(roots2, edit2) → (roots2, edit2, finished)) <$> holdChanges (length writes > maxEditWrites) (Map.toAscList (Map.filter (/= 0) changes)) roots1 edit1
+  (roots1, edit1, changes, finished, regions) ← foldM one (roots0, edit0, Map.empty, (0, 0), Map.empty) writes
+  (roots2, edit2) ← countRegions (Map.toAscList (Map.filter (/= 0) regions)) roots1 edit1
+  (\(roots3, edit3) → (roots3, edit3, finished)) <$> holdChanges (length writes > maxEditWrites) (Map.toAscList (Map.filter (/= 0) changes)) roots2 edit2
   where
     isFinished = \case Just (RecTodo (Todo _ 0)) → 1; _ → 0 ∷ Int
-    one (roots, edit, changes, (finished, grown)) (key, mrec) = do
+    one (roots, edit, changes, (finished, grown), regions) (key, mrec) = do
       let tree = treeOfKey key
           root = join (Map.lookup tree roots)
           kb = encodeKey key
@@ -1312,12 +1320,66 @@ applyWrites palette rebuilt edit0 roots0 writes = do
       (root', edit2) ← phase edit1 (if tree == TreeTodo && not rebuilt then maybe (deleteKey tree root kb) (insertKey tree root kb . encodeValue palette) mrec else writeKnown tree root kb before (encodeValue palette <$> mrec)) >>= \(r, e) → case key of
         KeyArea lower → indexArea lower old mrec (r, e)
         _ → Right (r, e)
+      regions' ← regionDelta key old mrec regions
       let named = maybe [] (recordBounds key)
           count by m (kind, axis, v) = Map.insertWith (+) (encodeBound kind axis v) by m
           changes' = foldl' (count (-1)) (foldl' (count 1) changes (named mrec)) (named old)
           size = maybe 0 (Discovery.entryBytes key)
           totals@(finished', grown') = (finished + isFinished mrec - isFinished old, grown + size mrec - size old)
-      foldr seq () changes' `seq` finished' `seq` grown' `seq` Right (Map.insert tree root' roots, edit2, changes', totals)
+      foldr seq () changes' `seq` finished' `seq` grown' `seq` Right (Map.insert tree root' roots, edit2, changes', totals, regions')
+
+-- | The most regions one run's change may name: past it the write is one no transaction can account (a run of that many levels is that many
+-- changed cells, and a count is a record).
+maxRunRegions ∷ Integer
+maxRunRegions = 2 ^ (16 ∷ Int)
+
+-- | What a write of a run does to the cells of each region that are under a retained terrain run ('bodyRetained': an air run, a mask run or an
+-- exact cell, as a regional copy keeps them; a run that only names a void holds no terrain). The levels the old run and the new one keep in
+-- common cancel, so the work follows the levels that change and no more.
+regionDelta ∷ RecordKey → Maybe Record → Maybe Record → Map.Map RegionCoord Int → P (Map.Map RegionCoord Int)
+regionDelta (KeyRun col lo) old new regions = case (kept old, kept new) of
+  (Nothing, Nothing) → Right regions
+  (Just before, Nothing) → spread (-1) lo before
+  (Nothing, Just after) → spread 1 lo after
+  (Just before, Just after)
+    | before < after → spread 1 before after
+    | before > after → spread (-1) after before
+    | otherwise → Right regions
+  where
+    kept = \case
+      Just r | Just (hi, run) ← recordRun r, isJust (bodyRetained (rvBody run)) → Just hi
+      _ → Nothing
+    -- the levels [from, to) of the column, one entry of the sum for each region they meet
+    spread sign from to
+      | to <= from = Right regions
+      | span' > maxRunRegions = refuse (Invalid (MalformedWrite (KeyRun col lo)))
+      | otherwise = Right (foldl' (\m z → Map.insertWith (+) (regionOfColumn col (fromInteger (z * 32))) (sign * cellsIn z) m) regions [first .. final])
+      where
+        first = toInteger from `div` 32
+        final = (toInteger to - 1) `div` 32
+        span' = final - first + 1
+        cellsIn z = fromInteger (min (toInteger to) ((z + 1) * 32) - max (toInteger from) (z * 32))
+regionDelta _ _ _ regions = Right regions
+
+-- | Move the count of each region by what the writes net to there: read it, change it, write it, and delete it at zero. A count that would leave
+-- 1 to 8,192, or one that does not decode, contradicts the records.
+countRegions ∷ [(RegionCoord, Int)] → RecordRoots → Edit → P (RecordRoots, Edit)
+countRegions changes roots0 edit0 = foldM one (roots0, edit0) changes
+  where
+    one (roots, edit) (region, change) = do
+      let root = join (Map.lookup TreeLinks roots)
+          kb = regionKey region
+      (before, edit1) ← phase edit (lookupKeyWith True TreeLinks root kb)
+      held ← case before of
+        Nothing → Right 0
+        Just v → maybe (refuse (Integrity (RecordsContradict TreeLinks))) Right (decodeRegionCount v)
+      let now = held + change
+      after ← case now of
+        0 → Right Nothing
+        n | within RegionCells n → Right (Just (encodeRegionCount n))
+        _ → refuse (Integrity (RecordsContradict TreeLinks))
+      (root', edit2) ← phase edit1 (writeKnown TreeLinks root kb before after)
+      Right (Map.insert TreeLinks root' roots, edit2)
 
 -- | Move an area's entries in the boundary order to where its new ends put them. Only a closure writes an area.
 indexArea ∷ TileCoord → Maybe Record → Maybe Record → (Maybe Ref, Edit) → P (Maybe Ref, Edit)
@@ -1798,6 +1860,15 @@ recordAllowed hdr key record = keyOk && recordOk
       _ → True
     generation made = made > Revision 0 && made <= authContent (hAuthority hdr)
 
+-- | The count of the cells of a region that are under a retained terrain run, through a window of the committed or pinned roots: the count, a
+-- confirmed absence (the region has none), or the page it needs. A lookup that finds none reads the nearest leaf on each side before it says so.
+regionCount ∷ Window → (TreeId → Maybe PageNo) → RegionCoord → Either Stop (Maybe Int)
+regionCount win rootFor region = do
+  (mv, _) ← runM (lookupKey TreeLinks (fmap Disk (rootFor TreeLinks)) (regionKey region)) (newEdit 0 win)
+  case mv of
+    Nothing → Right Nothing
+    Just v → maybe (Left (Contradiction TreeLinks)) (Right . Just) (decodeRegionCount v)
+
 -- | The replacement run of a column with the greatest lower end at or below a level: its two ends and what it does to its
 -- levels. The boundary between its leaf and the leaf before it is read with it ('boundaryHolds'): runs that overlap there, or that touch and are one
 -- run left unjoined, are an integrity failure at the read that meets them, never an answer.
@@ -1909,7 +1980,7 @@ rangeRecords win hdr rootFor tree start limit = reverse <$> rangeFold win hdr ro
 rangeFold ∷ Window → Header → (TreeId → Maybe PageNo) → TreeId → RangeStart → Int → (a → RecordKey → Record → a) → a → Either Stop a
 rangeFold win hdr rootFor tree start limit step initial = do
   -- the boundary order also holds what indexes its areas
-  let isRecord k = tree /= TreeOrder || isAreaKey k
+  let isRecord k = (tree /= TreeOrder || isAreaKey k) && (tree /= TreeLinks || not (isRegionKey k))
   (strict, from) ← case start of
     RangeFrom k → pure (False, encodeKey k)
     RangeAfter k → pure (True, encodeKey k)
@@ -1918,7 +1989,7 @@ rangeFold win hdr rootFor tree start limit step initial = do
       pure (False, maybe (encodeKey k) fst (mfilter (isRecord . fst) floorAt))
   -- one entry past the limit is walked to, for the runs tree: it is only checked against the last record handed to the step
   let wanted = if limit <= 0 then 0 else if tree == TreeRuns then limit + 1 else limit
-  (Scan _ _ folded, _) ← runM (foldKeys tree (fmap Disk (rootFor tree)) strict from (if tree == TreeOrder then Just (BS.singleton (areaTag + 1)) else Nothing) wanted entry (Scan 0 Nothing initial)) (newEdit 0 win)
+  (Scan _ _ folded, _) ← runM (foldKeys tree (fmap Disk (rootFor tree)) strict from (if tree == TreeOrder then Just (BS.singleton (areaTag + 1)) else if tree == TreeLinks then Just (BS.singleton regionTag) else Nothing) wanted entry (Scan 0 Nothing initial)) (newEdit 0 win)
   Right folded
   where
     entry (Scan n previous acc) k v
@@ -1982,6 +2053,8 @@ nextAfter win hdr rootFor after = go (maybe [(TreeRuns, False, BS.empty)] (\k �
       (found, _) ← runM (ceilKey tree strict (fmap Disk (rootFor tree)) from) (newEdit 0 win)
       case found of
         Nothing → go rest
+        -- the counts of the regions sort after every link: the last link has passed, and they are the store's own
+        Just (k, _) | tree == TreeLinks, isRegionKey k → go rest
         Just (k, _) → do
           key ← maybe (Left (Contradiction tree)) Right (decodeKey tree k)
           record ← lookupRecord win hdr rootFor key >>= maybe (Left (Contradiction tree)) Right

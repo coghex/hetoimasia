@@ -13,7 +13,9 @@ import qualified Data.ByteString as BS
 import Data.List (nub, sort)
 import qualified Data.Map.Strict as Map
 import Data.Word (Word64)
+import Hetoimasia.Terrain.Coordinate (RegionCoord (..))
 import Hetoimasia.Terrain.Discovery (Node (..), Record, RecordKey)
+import Hetoimasia.Terrain.Residency (Revision (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format
 import Hetoimasia.Terrain.Runtime.Store.Internal.Model
 import Hetoimasia.Terrain.Runtime.Store.Internal.Plan
@@ -51,6 +53,9 @@ spec = describe "the keys of every tree: kinds, lengths, namespaces, and the who
           [ ("runs", "run", [encodeKey (runKey x y lo) | x ← [0, 1, 99], y ← [0, 1, 99], lo ← [0, 1, 100]])
           , ("links", "source node", [encodeKey (linkKey (srcNode x y z)) | x ← [0, 1, 7], y ← [0, 3], z ← [0, 5]])
           , ("links", "run node", [encodeKey (linkKey (RunNode (columnAt x y) (fromInteger lo))) | x ← [0, 1, 7], y ← [0, 3], lo ← [0, 5]])
+          , ("links", "cell node", [encodeKey (linkKey (CellNode (columnAt x y) (fromInteger lo))) | x ← [0, 1, 7], y ← [0, 3], lo ← [0, 5]])
+          , ("links", "born node", [encodeKey (linkKey (BornNode (Revision r) (tileAt x 0 0))) | r ← [1, 9], x ← [0, 5]])
+          , ("links", "region count", [regionKey (RegionCoord x y z) | x ← [0, -1, 7], y ← [0, 3], z ← [0, -2]])
           , ("todo", "sequence", [encodeKey (todoKey n) | n ← edges])
           , ("free", "extent", [fst (encodeFree s 1) | s ← edges])
           , ("retire", "entry (version)", [versionKey v | v ← edges])
@@ -62,6 +67,11 @@ spec = describe "the keys of every tree: kinds, lengths, namespaces, and the who
     let lengthsOf t = nub (concat [ls | (t', _, ls, _) ← table, t' == t])
     [(t, lengthsOf t) | t ← ["runs", "todo", "free", "retire", "links"], length (lengthsOf t) /= 1] `shouldBe` []
     lengthsOf "links" `shouldBe` [52]
+    -- the kinds of the links tree never share a first byte, and a region's count is the last
+    let firsts = [(k, b) | (t, k, _, bs) ← table, t == "links", b ← bs]
+    map snd firsts `shouldBe` nub (map snd firsts)
+    lookup "region count" firsts `shouldBe` Just (BS.singleton regionTag)
+    maximum (map snd firsts) `shouldBe` BS.singleton regionTag
     lengthsOf "retire" `shouldBe` [retireKeyBytes]
   it "the kinds of the retirement tree are disjoint and each is ordered by its number, over the full range of its field" $ do
     let versions = sort edges

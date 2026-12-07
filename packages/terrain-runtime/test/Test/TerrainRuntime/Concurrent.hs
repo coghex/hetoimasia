@@ -46,6 +46,7 @@ import qualified Test.TerrainRuntime.Opacity as Opacity
 import qualified Test.TerrainRuntime.Oracle as Oracle
 import qualified Test.TerrainRuntime.Races as Races
 import qualified Test.TerrainRuntime.Preparation as Preparation
+import qualified Test.TerrainRuntime.Edited as Edited
 import qualified Test.TerrainRuntime.ReadFootprint as ReadFootprint
 import qualified Test.TerrainRuntime.ReceiptFootprint as ReceiptFootprint
 import qualified Test.TerrainRuntime.Receipts as Receipts
@@ -84,6 +85,7 @@ import qualified Test.TerrainRuntime.Store.Codec as StoreCodec
 import qualified Test.TerrainRuntime.Store.Depth as StoreDepth
 import qualified Test.TerrainRuntime.Store.Evidence as StoreEvidence
 import qualified Test.TerrainRuntime.Store.Keys as StoreKeys
+import qualified Test.TerrainRuntime.Store.Regions as StoreRegions
 import qualified Test.TerrainRuntime.Store.Memory as StoreMemory
 import qualified Test.TerrainRuntime.Store.Identity as StoreIdentity
 import qualified Test.TerrainRuntime.Store.Replay as StoreReplay
@@ -118,6 +120,7 @@ entries =
   , Entry "Offload" (Concurrent "the service across repeated eviction and reload") Offload.spec
   , Entry "Narrowing" (Concurrent "conditional corner edits through the owner, ordered by gates and grants, and across eviction") Narrowing.spec
   , Entry "Receipts" (Concurrent "the arena's receipt table through the owner: settlement, replay and acknowledgment, ordered by gates and grants") Receipts.spec
+  , Entry "Edited" (Concurrent "whether regions hold a stored change, read through the owner at one committed version, across eviction") Edited.spec
   , Entry "Replacements" (Concurrent "conditional replacements through the owner, ordered by gates and grants, and across eviction and reopening") Replacements.spec
   , Entry "Sealing" (Concurrent "sealing replacements through the owner's builds, ordered by gates and grants") Sealing.spec
   , Entry "ReceiptFootprint" (Alone "measures the heap a full table keeps, which is valid on one capability only") ReceiptFootprint.spec
@@ -158,6 +161,7 @@ entries =
   , Entry "Regional exact" (Concurrent "a regional build over a store written by the production planner, on the storage service's workers") ExactRegional.spec
   , Entry "Regional" (Concurrent "regional snapshots admitted, built, settled, taken and delivered through the owner and the workers, ordered by gates; its retention examples walk a build's own value, not the process's heap") Regional.spec
   , Entry "Store.Keys" (Alone pureStore) StoreKeys.spec
+  , Entry "Store.Regions" (Alone pureStore) StoreRegions.spec
   , Entry "Store.Memory" (Alone measures) StoreMemory.spec
   , Entry "OverlayMemory" (Alone measures) OverlayMemory.spec
   , Entry "Store.Depth" (Alone measures) StoreDepth.spec

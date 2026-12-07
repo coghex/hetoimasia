@@ -30,6 +30,7 @@ module Hetoimasia.Terrain.Runtime.Internal.Types
   , Answer (..)
   , GrowAnswer (..)
   , KnowledgeAnswer (..)
+  , EditedAnswer (..)
   , RetryAnswer (..)
   , CellAnswer (..)
   , ColumnAnswer (..)
@@ -344,6 +345,8 @@ data Answer
   | -- | A regional terrain-and-knowledge snapshot (#690), owned by the service until its holder takes
     -- it ('Hetoimasia.Terrain.Runtime.await', 'retire'), then by the holder until it releases it.
     ARegions !RegionBorrow
+  | -- | Whether any cell of each named region has a stored change, read from one committed version of the edit file.
+    AEdited !EditedAnswer
   deriving stock (Eq, Show)
 
 -- | A regional snapshot and the identity of the charge its holder releases. It grants no authority:
@@ -361,6 +364,16 @@ data KnowledgeAnswer = KnowledgeAnswer
   , knowledgeContent ∷ !Revision
   , knowledgeRevision ∷ !Revision
   , knowledgeValue ∷ !D.CellKnowledge
+  }
+  deriving stock (Eq, Show)
+
+-- | For each region a request named, whether the arena's edit file holds a run that changes a cell of it, as of one
+-- committed version. It holds one entry for each region named and nothing of the runs it was read from.
+data EditedAnswer = EditedAnswer
+  { editedIncarnation ∷ !ArenaId
+  , editedContent ∷ !Revision
+  -- ^ The content revision of the committed version the answer was read from.
+  , editedRegions ∷ !(Map RegionCoord Bool)
   }
   deriving stock (Eq, Show)
 
@@ -739,6 +752,9 @@ data Cmd
   | -- | A regional snapshot of these regions, charged to this hold from admission to release. Settled, it names no region: the
     -- record keeps only the hold, to hand over or release.
     CRegions ![RegionCoord] !HoldId
+  | -- | A read of whether any cell of each of these regions has a stored change. It holds no hold, no reservation and no
+    -- residency demand; settled, it names no region ('CSettledRead').
+    CEdited ![RegionCoord]
   | -- | The creator's growth to an allowance (bytes, validated at admission).
     CGrow !Word64
   | -- | The creator's explicit retry of a paused arena.
@@ -750,7 +766,8 @@ data Cmd
     CConflicted
 
 -- | The accounted bytes the service's own record of a request holds, charged to the retained bank until it is taken, discarded
--- or cancelled: a one-region command record, and the two-region one for every request about a replacement (of one cell or two,
+-- or cancelled: a one-region command record (for a request whether regions hold a change, one that grows with the regions it
+-- names: its coordinate, its list cell and its answer's map node), and the two-region one for every request about a replacement (of one cell or two,
 -- in every state, its replay and its identity conflict), so that whatever the bank admits to commit it can admit to replay.
 recordBytesOf ∷ Cmd → Word64
 recordBytesOf = \case
@@ -760,6 +777,8 @@ recordBytesOf = \case
   CReplayed {} → replacementRecordBytes
   CConflicted → replacementRecordBytes
   CAnswered → replacementRecordBytes
+  -- the regions it names, and the answer's entry for each (a coordinate, a list cell and a map node: 104 bytes of a region's 128), are kept until the answer is taken
+  CEdited regions → commandRecordBytes (4 * fromIntegral (length regions))
   _ → commandRecordBytes 1
 
 -- | The record of a request about a replacement, the largest a replay needs.
@@ -1397,7 +1416,7 @@ data St = St
     -- ends the build to the end of its delivery (the snapshot staged or dropped). Written by the owner
     -- thread only; read by whatever ends the request (cancellation, retirement, a client's end, a
     -- closure), which leaves the borrow to the owner while it is here. Emptied when the owner ends.
-    stateDelivering ∷ !(Set RequestId)
+    stateDelivering ∷ !(Map RequestId (Maybe Int))
   , -- | The pin credits of reads whose runs are being delivered: a read's credit is held until its delivery ends, after the gather itself is gone. Owner thread
     -- only; every one is released by the 'finally' that ends its delivery. Emptied when the owner ends.
     stateDeliveryGrants ∷ !Int
@@ -1417,6 +1436,10 @@ data St = St
     -- longer has them, but the model still holds their record and every credit it
     -- owns, and the service still holds their reserved record, until the safe point.
     stateGhosts ∷ !(Map RequestId Req)
+  , -- | The record bytes of a request whether regions hold a change that ended while its build or its delivery still holds what
+    -- it read (the regions it names and the flags it has found): charged in the retained bank until the build has drained and
+    -- its delivery has ended, the owner's safe point for it ('releaseOrphanedSTM').
+    stateEditedHeld ∷ !(Map RequestId Word64)
   , -- | Arenas closed while a preparation of theirs was running: the model retires
     -- them at the safe point.
     stateDeferredRetire ∷ !(Set ArenaId)
@@ -1510,7 +1533,7 @@ initialState config limits =
     , stateBorrowers = 0
     , stateSnapshots = Map.empty
     , stateRegional = Map.empty
-    , stateDelivering = Set.empty
+    , stateDelivering = Map.empty
     , stateDeliveryGrants = 0
     , stateFreed = False
     , stateDispatchIdle = False
@@ -1519,6 +1542,7 @@ initialState config limits =
     , stateTurn = TurnPrepare
     , stateRunning = Nothing
     , stateGhosts = Map.empty
+    , stateEditedHeld = Map.empty
     , stateDeferredRetire = Set.empty
     , stateWork = noRunningWork
     , stateOpens = Map.empty

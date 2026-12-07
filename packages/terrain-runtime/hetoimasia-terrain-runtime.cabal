@@ -145,6 +145,7 @@ library backed
         Hetoimasia.Terrain.Runtime.Backed.Growth
         Hetoimasia.Terrain.Runtime.Backed.LoadJob
         Hetoimasia.Terrain.Runtime.Backed.Port
+        Hetoimasia.Terrain.Runtime.Backed.Count
         Hetoimasia.Terrain.Runtime.Backed.Probe
         Hetoimasia.Terrain.Runtime.Backed.Query
         Hetoimasia.Terrain.Runtime.Backed.RegionCopy
@@ -232,6 +233,7 @@ test-suite terrain-runtime-tests
         Test.TerrainRuntime.Output
         Test.TerrainRuntime.OutputSpec
         Test.TerrainRuntime.Parallel
+        Test.TerrainRuntime.Edited
         Test.TerrainRuntime.Heap
         Test.TerrainRuntime.HeapSpec
         Test.TerrainRuntime.Pass
@@ -263,6 +265,7 @@ test-suite terrain-runtime-tests
         Test.TerrainRuntime.Store.Harness
         Test.TerrainRuntime.Store.History
         Test.TerrainRuntime.Store.Keys
+        Test.TerrainRuntime.Store.Regions
         Test.TerrainRuntime.Store.Memory
         Test.TerrainRuntime.Store.Protocol
         Test.TerrainRuntime.Store.Rebalance

@@ -41,6 +41,7 @@ module Test.TerrainRuntime.Store.Harness
   , reclaimAll
   , reclaimAllWithin
   , checkH
+  , checkStructureH
 
     -- * Records
   , readAll
@@ -302,9 +303,19 @@ reclaimAllWithin limit = go 0
             Checkpoint _ → Left "checkpoint after fill"
 
 -- | The independent checks of the committed store against the disk: the partition,
--- the counters and every tree's structure.
+-- the counters, every tree's structure and the count of every region.
 checkH ∷ H → Either String ()
-checkH h = case owViolations o of
+checkH h = case owViolations o ++ storeRegionViolations a (siSource (hIdent h)) (hStore h) (diskRead (hDisk h)) of
+  [] → Right ()
+  vs → Left (unlines (take 8 vs))
+  where
+    ArenaId a = siArena (hIdent h)
+    o = ownership a (siSource (hIdent h)) (hStore h) (diskRead (hDisk h))
+
+-- | 'checkH' without the counts of the regions, for a store whose runs a test laid out by hand: its pages are the store's, its runs are
+-- not written by the store and so carry no counts.
+checkStructureH ∷ H → Either String ()
+checkStructureH h = case owViolations o of
   [] → Right ()
   vs → Left (unlines (take 8 vs))
   where

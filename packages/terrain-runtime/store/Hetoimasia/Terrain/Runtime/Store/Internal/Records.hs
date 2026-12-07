@@ -17,8 +17,10 @@
 --                  2 x(8) y(8) lo(8) zeros(27)            52   -- CellNode
 --                  3 revision(8) tile(24) zeros(19)       52   -- BornNode
 --                  4 revision(8) tile(24) known(1) zeros(18) 52   -- RebuiltNode; every link key is 52 bytes, so one length for the tree
+--                  5 x(8) y(8) z(8) zeros(27)              52   -- a region's count of changed cells: the store's own, no 'RecordKey'
 --             val  0 size(8) known(1)                    10   -- RecRoot
 --                  1 node-key                            53   -- RecChild
+--                  count(2)                                2   -- a region's cells under a retained terrain run, 1 .. 8192
 -- TreeTodo    key  sequence(8)                            8
 --             val  tile(24) done(1)                      25   -- done in 0 .. 6; 0 only after a closure
 -- TreeFree    key  start page(8)                          8
@@ -66,6 +68,13 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Records
   , encodeValue
   , storableRecord
   , decodeKey
+  , regionTag
+  , isRegionKey
+  , regionKey
+  , decodeRegionKey
+  , encodeRegionCount
+  , decodeRegionCount
+  , regionOfColumn
   , decodeValue
   , validateEntry
   , encodeBound
@@ -121,7 +130,7 @@ import Data.Maybe (isJust)
 import Data.Word (Word16, Word32, Word64, Word8)
 import Hetoimasia.Terrain.Cell (Cell (..), Column (..), mkColumn)
 import Hetoimasia.Terrain.Connectivity (Axis (..), keyOrigin, keyParameters, mkComponentKey)
-import Hetoimasia.Terrain.Coordinate (AxisCoord, TileCoord (..), axisFromInteger, axisValue, tileCoord)
+import Hetoimasia.Terrain.Coordinate (AxisCoord, RegionCoord (..), TileCoord (..), axisFromInteger, axisValue, tileCoord)
 import Hetoimasia.Terrain.Discovery (Boundary (..), Node (..), Record (..), RecordKey (..), Root (..), RunBody (..), RunValue (..), Todo (..), runRecord, validRun)
 import Hetoimasia.Terrain.Palette (Palette, mkPackedBits, packCell, packedBits, unpackCell)
 import Hetoimasia.Terrain.Residency (Revision (..))
@@ -245,6 +254,43 @@ decodeKey TreeTodo bs
 decodeKey TreeOrder bs
   | isAreaKey bs = KeyArea <$> getTile bs 1
 decodeKey _ _ = Nothing
+
+-- ---------------------------------------------------------------------------
+-- The count of a region's changed cells
+
+-- | The tag of a region's count key in the links tree, above every node's. A count is the store's own record, not a logical one: no
+-- 'RecordKey' names it, so no logical traversal yields it.
+regionTag ∷ Word8
+regionTag = 5
+
+-- | Whether a key of 'TreeLinks' is a region's count's (and not a node's).
+isRegionKey ∷ ByteString → Bool
+isRegionKey k = BS.length k == nodeBytesLength && tagAt k 0 == tagOf regionTag
+
+-- | The key of a region's count: the tag, the region's three coordinates and zeros to a node key's length, so the tree keeps one key
+-- length.
+regionKey ∷ RegionCoord → ByteString
+regionKey (RegionCoord x y z) = BS.concat [BS.singleton regionTag, biased x, biased y, biased z, BS.replicate (nodeBytesLength - 25) 0]
+
+-- | The region a key names, if it is well formed and a supported one: every cell of it a supported tile, which the rows of its three coordinates
+-- ('RegionColumn', 'RegionLevel') allow exactly.
+decodeRegionKey ∷ ByteString → Maybe RegionCoord
+decodeRegionKey k
+  | isRegionKey k, BS.all (== 0) (BS.drop 25 k) = RegionCoord <$> storedAt RegionColumn Biased k 1 <*> storedAt RegionColumn Biased k 9 <*> storedAt RegionLevel Biased k 17
+  | otherwise = Nothing
+
+-- | The cells of a region that are under a retained terrain run: 1 to 8,192, two bytes.
+encodeRegionCount ∷ Int → ByteString
+encodeRegionCount = le16 . fromIntegral
+
+decodeRegionCount ∷ ByteString → Maybe Int
+decodeRegionCount v
+  | BS.length v == 2 = fromIntegral <$> (storedAt RegionCells Le16 v 0 ∷ Maybe Word16)
+  | otherwise = Nothing
+
+-- | The region of a column and the region's own level of a level: the columns of a region are 16 by 16 and its levels 32, by floor division.
+regionOfColumn ∷ Column → Int64 → RegionCoord
+regionOfColumn (Column x y) z = RegionCoord (axisValue x `div` 16) (axisValue y `div` 16) (z `div` 32)
 
 -- | The value bytes of a logical record, the cells of its runs by the arena's palette. A run this palette cannot hold (an
 -- exact cell of a material it does not assign, or air) is the one reserved byte no reader accepts, never another run:
@@ -553,6 +599,10 @@ validateEntry palette tree total k v = case tree of
     | BS.length k == retireKeyBytes && tagAt k 0 == tagOf retirePageTag → maybe (Left MalformedValue) (const (Right ())) (decodeRetiredPage total k v)
     | otherwise → maybe (Left MalformedValue) (const (Right ())) (decodeRetire total k v)
   TreePending → boundary (decodeBoundChange v)
+  TreeLinks
+    | isRegionKey k → do
+        _ ← maybe (Left MalformedKey) Right (decodeRegionKey k)
+        maybe (Left MalformedValue) (const (Right ())) (decodeRegionCount v)
   TreeOrder
     | Just _ ← decodeAreaGroup k → maybe (Left MalformedValue) (const (Right ())) (decodeBoundCount v)
     | BS.length k == areaCellKeyBytes → maybe (Left MalformedValue) (const (Right ())) (decodeAreaCell k v)
