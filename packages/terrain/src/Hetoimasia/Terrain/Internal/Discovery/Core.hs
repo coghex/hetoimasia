@@ -2132,9 +2132,10 @@ stepDiscoveryTraced env hdr0 prov0 allow
           Left (Failure (StopMissing k@(LookupChunk _)) _ _ rs) → (Right (Stalled k), rs)
           Left (Failure (StopMissing k) n peak rs) → conclude (counted n peak acc) (HaltSuspended k) rs
           Left (Failure (StopCapacity cap _) n peak rs) → conclude (counted n peak acc) (HaltCapacity cap) rs
-          Left (Failure (StopCorrupt i) _ _ _) → (Left (Corrupt i), noReads)
-          Left (Failure StopOverflow _ _ _) → (Left AuthorityOverflow, noReads)
-          Left (Failure (StopWork _) _ _ _) → (Left (Corrupt BadAccounting), noReads)
+          -- a refusal keeps no provider answer, but the ground the batch read stays traced
+          Left (Failure (StopCorrupt i) _ _ rs) → (Left (Corrupt i), chunksOnly rs)
+          Left (Failure StopOverflow _ _ rs) → (Left AuthorityOverflow, chunksOnly rs)
+          Left (Failure (StopWork _) _ _ rs) → (Left (Corrupt BadAccounting), chunksOnly rs)
           Right ((nextHeader, retired, result), s') →
             loop
               acc
@@ -2153,10 +2154,11 @@ stepDiscoveryTraced env hdr0 prov0 allow
     conclude acc halt failed
       | accUpdates acc == 0 = case halt of
           HaltSuspended k → (Right (Stalled k), failed)
-          HaltCapacity cap → (Left (uncurry (CapacityBlocked cap) (capacityFigures WorkEdge limits caps cap)), noReads {readChunks = readChunks failed})
+          HaltCapacity cap → (Left (uncurry (CapacityBlocked cap) (capacityFigures WorkEdge limits caps cap)), chunksOnly failed)
           _ → (Right Idle, noReads)
       | otherwise = (build acc halt, withChunks (readSetOf (accS acc)) failed)
     withChunks rs failed = rs {readChunks = Set.toAscList (Set.fromList (readChunks rs <> readChunks failed))}
+    chunksOnly failed = noReads {readChunks = readChunks failed}
     build acc halt = do
       let s = accS acc
           (writes, grown) = settleWrites s
@@ -2997,7 +2999,7 @@ knownVoid tile now = nodeOf tile now 0 >>= \case
 -- neighbour whose portal lies over the tile's solid face section, or the sky
 -- above the top level.
 solidKnown ∷ Env → TileCoord → CellNow → Bool → M Bool
-solidKnown _ tile now ownKnown
+solidKnown env tile now ownKnown
   | ownKnown = pure True
   | otherwise = anyM exposedOn cellFaces
   where
@@ -3006,6 +3008,8 @@ solidKnown _ tile now ownKnown
       Left _
         | face == TopFace → pure (sum [openingArea (portalOpening p) | p ← portalsOn TopFace ours] < 1)
         | otherwise → pure False
+      -- over a function source a face the cell opens entirely exposes no solid, and its neighbour's ground is not asked for
+      Right _ | isFunctionEnv env && sum [openingArea (portalOpening p) | p ← portalsOn face ours] >= 1 → pure False
       Right nb → do
         other ← cellNow nb
         let theirs = openingsOf other

@@ -303,7 +303,8 @@ data RegionKnowledge = RegionKnowledge
   deriving stock (Eq, Show)
 
 -- | Build the answer from a plan and the answers of 'planTiles', in order. 'Nothing' when the answers
--- do not match the plan's tiles in number.
+-- do not match the plan's tiles in number, or when a class of the plan evaluates no level: the plan of a
+-- region outside the supported coordinates over a function source.
 assembleRegionKnowledge ∷ KnowledgePlan → [CellKnowledge] → Maybe RegionKnowledge
 assembleRegionKnowledge kp answers0 = do
   (classRuns, rest) ← takeClasses (kpClasses kp) answers0
@@ -317,6 +318,7 @@ assembleRegionKnowledge kp answers0 = do
   pure (RegionKnowledge (kpRegion kp) classes (if length classes == 1 then [] else columns))
   where
     takeClasses [] answers = Just ([], answers)
+    takeClasses (ClassPlan _ [] : _) _ = Nothing
     takeClasses (ClassPlan _ pieces : more) answers = do
       (runs, rest) ← takePieces pieces answers
       (others, rest') ← takeClasses more rest

@@ -13,7 +13,7 @@ import Hetoimasia.Terrain.Changes (CellReplacement (..))
 import Hetoimasia.Terrain.Connectivity (mkComponentKey)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord)
 import Hetoimasia.Terrain.Discovery
-import Hetoimasia.Terrain.Generated (GeneratorSpec (..))
+import Hetoimasia.Terrain.Generated (GeneratedShape (..), GeneratorSpec (..))
 import Hetoimasia.Terrain.Pockets (PocketId (..))
 import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..))
 import Hetoimasia.Terrain.Shape (mkCornerMask)
@@ -157,6 +157,11 @@ spec = describe "discovery over a function source" $ do
       knowledge env fresh (tile 5 6 12) `shouldBe` Right (CellKnowledge SolidUnknown NoVoidHere)
       -- a pocket open to the sky is known with no record
       knowledge env fresh (tile 24 5 12) `shouldBe` Right (CellKnowledge NoSolid VoidKnown)
+    it "answers a buried ramp under a chunk's top level from its own chunk: the face it opens entirely exposes no solid" $ do
+      -- rock up to level 40, but for a ramp at the top level of chunk 0; the chunk above is not supplied
+      let deep = shapeGen "a buried ramp" 0 64 (\_ _ → 40) (carved [((8, 8, 31), Just RampN)])
+          env = envsOf deep [c0]
+      knowledge env fresh (tile 8 8 31) `shouldBe` Right (CellKnowledge SolidUnknown VoidUnknown)
 
   describe "edits" $ do
     let env = envsOf caves [c0, c1]
@@ -261,6 +266,14 @@ spec = describe "discovery over a function source" $ do
       case stepDiscoveryTraced (envsOf caves [c0]) (hdr queued) (prov queued) full {allowWrites = 0} of
         (Left (CapacityBlocked _ _ _), trace) → readChunks trace `shouldBe` [regionAt c0]
         other → expectationFailure ("the batch was not refused for capacity: " <> show other)
+    it "traces the chunk a batch read when a later obligation's record is malformed, and no provider answer" $ do
+      let queued = remove both (tile 2 14 5) (remove both (tile 2 14 3) fresh)
+          second = hHead (hdr queued) + 1
+          p = prov queued
+          broken = p {fetchRecord = \k → if k == KeyTodo second then Found (RecRoot (Root 1 False)) else fetchRecord p k}
+      case stepDiscoveryTraced (envsOf caves [c0]) (hdr queued) broken full of
+        (Left (Corrupt _), trace) → (readChunks trace, readRecords trace) `shouldBe` ([regionAt c0], [])
+        other → expectationFailure ("the batch was not refused as corrupt: " <> show other)
     it "inspects no neighbour across a face an edited cell does not open, so a block at a chunk face drains on its own chunk" $ do
       let blocked = place both (tile 15 5 12) Air stone15 fresh
       pendingObligations (hdr (drain (envsOf caves [c0]) blocked)) `shouldBe` 0
@@ -312,6 +325,8 @@ spec = describe "discovery over a function source" $ do
       planTiles (planRegionKnowledgeOf env high Map.empty) `shouldBe` []
       planTiles (planRegionKnowledge env high Map.empty) `shouldBe` []
       planPieces (planRegionKnowledge env high Map.empty) `shouldBe` 0
+      assembleRegionKnowledge (planRegionKnowledgeOf env high Map.empty) [] `shouldBe` Nothing
+      assembleRegionKnowledge (planRegionKnowledge env high Map.empty) [] `shouldBe` Nothing
 
   describe "records and replay" $ do
     let env = envsOf caves [c0, c1]

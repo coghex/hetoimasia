@@ -336,6 +336,9 @@ spec = describe "the private page codec against independent bytes" $ do
       check "magic" (mutate 0 (+ 1) runPage) BadMagic
       -- version 5 replaces version 4 for every page: the old version and an unknown one are refused, with no reader of either
       forM_ [0, 1, 2, 3, 4, 6, 65535] $ \v → check ("version " <> show v) (setBytes 4 (le16' v) runPage) (UnsupportedVersion v)
+      -- the suite's own parser reads the documented layout the same way: version 5, and the old version 4 refused
+      either Left (const (Right ())) (parsePage 1 7 runPage) `shouldBe` Right ()
+      either Left (const (Right ())) (parsePage 1 7 (reseal (setBytes 4 (le16' 4) runPage))) `shouldBe` Left "version"
       check "kind" (mutate 6 (const 9) runPage) (UnsupportedKind 9)
       check "kind zero" (mutate 6 (const 0) runPage) (UnsupportedKind 0)
       check "tree" (mutate 7 (const 9) runPage) (UnsupportedTree 9)
