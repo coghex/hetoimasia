@@ -566,9 +566,10 @@ chunks:
 
 State, ownership and lifetime: none. A `GeneratedSource` and a `PackedChunk` are
 immutable; the caller owns the `Chunks` it holds, and a chunk is held only by the source that
-packed it, by its type. Connectivity and discovery over a function source are not
-provided: the recipe compiler's input type is the recipe `Source`, which a function
-source is not. The pockets of one chunk's covered air, below, are the part that is.
+packed it, by its type. The recipe compiler's connectivity is not provided over a function
+source: its input type is the recipe `Source`, which a function source is not. Discovery is
+([over a function source](#over-a-function-source)): it reads the pockets of one chunk's
+covered air, below, in place of compiled components.
 
 ### Pockets of covered air
 
@@ -947,6 +948,44 @@ with the source's structure. Every other component
 starts unknown and a sealed space stays unknown whatever is queried, resident or
 raw-edited.
 
+### Over a function source
+
+`mkFunctionEnv limits source ground` is the environment over a [function source](#function-source).
+It calls none of the source's functions. Ground is the caller's: the chunks it has packed and
+supplies (`withChunk`, `noGround`), each wrapped once by `groundChunk` with its
+[pockets](#pockets-of-covered-air). The environment is tied to the source's brand only inside it,
+and it shares no bytes with the store (`envSharedBytes` is 0).
+
+| A read of | Needs |
+| --- | --- |
+| a cell the stated levels or its column's sky level settle | no chunk |
+| a cell an air run or an exact run covers | no chunk |
+| any other cell, or the pockets of a chunk | that chunk |
+
+A read of a chunk that was not supplied suspends the operation naming it (`LookupChunk`), and
+nothing is staged: `EditSuspended`, `NarrowSuspended`, `PlaceSuspended` and `MissingRecord`.
+A batch that needs one returns `Stalled` with no candidate, even when inspections before it
+finished; run again from the same header with the chunk supplied, it gives the fully supplied
+result. Ground reads are not provider reads: they are traced (`readChunks`) and charge no figure.
+A replacement validates its final materials against the source's declared materials before it
+reads anything.
+
+The void of an untouched cell is open sky (`SkyNode`) or its chunk's pocket (`PocketNode`):
+
+* Open sky is known. It has no record, nothing links to it, and it is never joined: a class
+  that meets it is made known instead, as one that reaches the world's upper boundary is.
+* A pocket with no record is known exactly when it touches the sky. A connection to a covered
+  cell joins that cell's pocket. Pockets join each other only through the edits that reach them,
+  so a dig into a cave discovers the pocket on its side of a chunk face, not the one across it.
+* A replacement is never `MaySeal` and `beginClosure` begins no preparation; the voids it leaves
+  keep their nodes, so a block across a pocket leaves both sides one class. A void it leaves in
+  open sky starts known, with no knowledge advance.
+* There is no compiled component: `queryComponentKnown`, `queryComponentParts` and
+  `queryKnownBoundary` answer `UnknownComponent`, and `planRegionKnowledgeOf` plans cell by cell
+  (`planRegionKnowledgeCells`; a region outside the supported coordinates has no tile).
+* A record may name a pocket, never open sky. Replay checks a pocket's name by its shape alone
+  (`pocketNameValid`: a supported region, a first cell inside the chunk).
+
 ### Records, the forest and runs
 
 All retained state is plain-data records under an ordered key and a small
@@ -1271,12 +1310,14 @@ The store keeps a closure's records and [prepares one](../terrain-runtime/README
 
 `stageRemovalTraced` and `stepDiscoveryTraced` are `stageRemoval` and `stepDiscovery` that also return a `ReadSet`: the
 records and the floor-run answers the provider gave the operation, in key order, exactly as the provider gave them, with the
-point, ordered and boundary lookups a history with a closure makes (`readAreas`, `readNexts`, `readBounds`). They
+point, ordered and boundary lookups a history with a closure makes (`readAreas`, `readNexts`, `readBounds`), and the
+supplied chunks of a function source it read (`readChunks`). They
 are **additive**: the two original functions are `fst` of them and their results are unchanged (checked on every state
 of a drain and on removals). A read set holds only #661's own logical types and never a value the operation staged (a
 staged write lives in the overlay, which the set does not read). For a suspended operation it holds the records
 resolved before the one it waits for; for a `Progress` step, those of the inspections the batch completed; for a
-`Stalled` step, those its first inspection resolved. It exists for a host that must drop the records it fetched between
+`Stalled` step, those its first inspection resolved (over a function source, a step stalled on a chunk holds those of
+every inspection before it). It exists for a host that must drop the records it fetched between
 two runs of the same operation (the page-resident store keeps them as facts when it drops pages, and answers the replay
 from them): the replay reads the same records in the same order and gets the same values.
 
