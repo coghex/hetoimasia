@@ -885,16 +885,21 @@ delivered svc key gathered = (case key of GatherRequest rid → probe svc (Point
       _ → pure ()
   (GatherJob jid, GatheredRegions {}) → failWith svc (OwnerDefect (Text.pack ("a load job's read answered a regional snapshot: " <> show jid))) []
   -- WHETHER SOME REGIONS WERE EDITED: the pin is released; the answer, labelled with the content revision of the version it read,
-  -- decides the request whatever has committed since, like a regional snapshot's. It goes into the request's own record, which holds
-  -- nothing else, and its host is told it is ready ('announce'): no staged record is made for it. No region is loaded, discovered or
-  -- made resident by it.
+  -- decides the request whatever has committed since, like a regional snapshot's. Its host's preparation of the answer
+  -- ('endpointPrepare') is evaluated here, outside every transaction, as a staged answer's is ('stageWith'), and one that throws is a
+  -- provider defect. The answer and that settlement go into the request's own record, which holds nothing else, and its host is told it
+  -- is ready ('announce'): no staged record is made for it. No region is loaded, discovered or made resident by it.
   (GatherRequest rid, GatheredEdited edited content _) → do
     st <- atomically (readSt svc)
     forM_ (Map.lookup rid (stateRequests st)) $ \req → case (reqCmd req, reqPhase req, reqArena req) of
-      (CEdited _, Waiting, Just aid) → do
+      (CEdited regions _, Waiting, Just aid) → do
         let !answer = editedAnswer aid content edited
-        atomically $ modifySt svc $ \s → s {stateRequests = Map.adjust (\r → case (reqCmd r, reqPhase r) of (CEdited _, Waiting) → r {reqCmd = CEditedRead answer}; _ → r) rid (stateRequests s)}
-        void (announce svc rid)
+        tryNonAsync (traverse (\settle → evaluate (settle (AEdited answer))) (endpointPrepare (reqEndpoint req))) >>= \case
+          Left failure → failWith svc (ProviderDefect (Text.pack ("settlement preparation failed: " <> show failure))) [("request", Text.pack (show rid))]
+          Right prepared → do
+            when (isJust prepared) (probe svc (PointPrepared rid))
+            atomically $ modifySt svc $ \s → s {stateRequests = Map.adjust (\r → case (reqCmd r, reqPhase r) of (CEdited {}, Waiting) → r {reqCmd = CEditedRead regions prepared answer}; _ → r) rid (stateRequests s)}
+            void (announce svc rid)
       _ → pure ()
   (GatherJob jid, GatheredEdited {}) → failWith svc (OwnerDefect (Text.pack ("a load job's read answered whether regions were edited: " <> show jid))) []
   (GatherJob jid, GatheredProbe {}) → failWith svc (OwnerDefect (Text.pack ("a load job's read answered a probe: " <> show jid))) []
@@ -1140,7 +1145,7 @@ prepareReq svc rid = do
                     _ → started aid (ReadPages pages certifiable basis)
     CKnowledge tile → maybe (pure False) (\aid → started aid (ReadKnowledge tile)) (reqArena req)
     CRegions regions _ → maybe (pure False) (\aid → started aid (ReadRegions regions)) (reqArena req)
-    CEdited regions → maybe (pure False) (\aid → started aid (ReadEdited regions)) (reqArena req)
+    CEdited _ regions → maybe (pure False) (\aid → started aid (ReadEdited regions)) (reqArena req)
     cmd → withArena req $ \(aid, arena) →
       let ranges = commandRanges (surfaceCursor st rid (arenaRevision arena)) cmd
        in started aid ((case cmd of CSurface {} → ReadSurface; _ → ReadRuns) ranges (keepCap ranges cmd))
@@ -1311,11 +1316,11 @@ settleDecided svc rid req = case reqCmd req of
     modifySt svc (\s → s {stateRequests = Map.insert rid req {reqCmd = CAnswered, reqPhase = Done, reqModel = False} (stateRequests s)})
     endpointSettle (reqEndpoint req) (Succeeded (AReplaced (ReplaceAnswer op incarnation revision changed)))
     pure CommitSettled
-  -- whether some regions were edited, read at the version it pinned: delivered, the answer is the host's, and the record keeps only
-  -- how many regions it answered for until it is taken
-  CEditedRead answer → do
-    modifySt svc (\s → s {stateRequests = Map.insert rid req {reqCmd = CEditedSettled (editedRegionCount answer), reqPhase = Done} (stateRequests s)})
-    endpointSettle (reqEndpoint req) (Succeeded (AEdited answer))
+  -- whether some regions were edited, read at the version it pinned: delivered (through the host's prepared settlement when it
+  -- prepared one), the answer is the host's, and the record keeps only how many regions it answered for until it is taken
+  CEditedRead regions prepared answer → do
+    modifySt svc (\s → s {stateRequests = Map.insert rid req {reqCmd = CEditedSettled regions, reqPhase = Done} (stateRequests s)})
+    maybe (endpointSettle (reqEndpoint req) (Succeeded (AEdited answer))) preparedSettle prepared
     pure CommitSettled
   CConflicted → failed IdentityConflict
   cmd | isOvertaken cmd → failed StaleView

@@ -21,6 +21,7 @@ import Control.Monad (void, when)
 import Data.IORef
 import qualified Data.Map.Strict as Map
 import Hetoimasia.Terrain.Cell (Cell (..), zRangeHi, zRangeLo)
+import Hetoimasia.Terrain.Coordinate (RegionCoord (..))
 import Hetoimasia.Terrain.Palette (Palette, PaletteError (..), emptyPalette, internMaterial, paletteMaterials)
 import Hetoimasia.Terrain.Query (Run (..))
 import Hetoimasia.Terrain.Residency (RequestId, Revision (..))
@@ -170,6 +171,33 @@ spec = describe "Preparation outside the arbitration" $ do
         s ← seen >>= maybe (expectationFailure "no request at the points" >> fail "unreachable") (pure . snd) . Map.lookupMax
         seenPrepared s `shouldBe` [(1, 0)]
         seenBeforeCommit s `shouldBe` [(1, 1)]
+        readIORef counter `shouldReturn` 1
+        readTVarIO runs `shouldReturn` 1
+        settleChecks svc
+
+  describe "an edited read's settlement" $
+    it "evaluates the host's preparation of the answer before its host is told it is ready, and runs only the prepared settlement, once, after the grant" $ do
+      counter ← newIORef 0
+      host ← newHost False
+      (probe, seen) ← recording counter host id
+      withServiceUsing defaultConfig alwaysAdmitting probe $ \svc → do
+        (_, lease) ← openMain svc "main"
+        runs ← newTVarIO 0
+        let regions = [RegionCoord 0 0 0, RegionCoord 0 0 1]
+        _ ← okOf (editedWith svc (preparedHost svc host counter runs) lease regions)
+        -- told it is ready, its settlement withheld: prepared once, and not run
+        waitFor (readTVar (hostReady host) >>= check . (>= 1))
+        readIORef counter `shouldReturn` 1
+        readTVarIO runs `shouldReturn` 0
+        settledOf host `shouldReturn` []
+        grant host
+        waitFor (readTVar (hostSettled host) >>= check . not . null)
+        settledOf host >>= \case
+          [Succeeded (AEdited answer)] → map (regionEdited answer) regions `shouldBe` [Just False, Just False]
+          other → expectationFailure ("expected one edited answer, got " <> show (length other))
+        s ← seen >>= maybe (expectationFailure "no request at the points" >> fail "unreachable") (pure . snd) . Map.lookupMax
+        -- evaluated before the host was told it is ready, and nothing of it evaluated again by the arbitration
+        seenPrepared s `shouldBe` [(1, 0)]
         readIORef counter `shouldReturn` 1
         readTVarIO runs `shouldReturn` 1
         settleChecks svc

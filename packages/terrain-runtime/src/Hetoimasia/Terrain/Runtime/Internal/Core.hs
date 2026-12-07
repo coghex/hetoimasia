@@ -998,9 +998,12 @@ decide editStep svc st rid = \case
     Left short → pure (Left short)
     Right (lid, ls, aid, _) → case regionsInvalid regions of
       Just why → pure (Left (ShortRefused (RefusedInvalid why)))
-      Nothing → pure $ case recordRefusal config st (recordBytesOf (CEdited regions)) of
+      Nothing → pure $ case recordRefusal config st (recordBytesOf command) of
         Just refusal → Left (busyWhy refusal)
-        Nothing → Right (Insertion (CEdited regions) (Just lid) (leaseClient ls) (Just aid) False [] Nothing)
+        Nothing → Right (Insertion command (Just lid) (leaseClient ls) (Just aid) False [] Nothing)
+        where
+          -- counted once, here, where 'regionsInvalid' has already bounded the list by the hold's cap
+          command = CEdited (length regions) regions
   SubRegions lease regions → case liveArena lease of
     Left short → pure (Left short)
     Right (lid, ls, aid, _) → case regionsInvalid regions of

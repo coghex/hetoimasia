@@ -34,7 +34,6 @@ module Hetoimasia.Terrain.Runtime.Internal.Types
   , EditedFlags (..)
   , editedAnswer
   , editedRegions
-  , editedRegionCount
   , RetryAnswer (..)
   , CellAnswer (..)
   , ColumnAnswer (..)
@@ -402,15 +401,6 @@ editedRegions = go . editedFlags
       FlagsEnd → []
       FlagEdited region rest → (region, True) : go rest
       FlagUnedited region rest → (region, False) : go rest
-
--- | How many regions an answer names.
-editedRegionCount ∷ EditedAnswer → Int
-editedRegionCount = go 0 . editedFlags
-  where
-    go !n = \case
-      FlagsEnd → n
-      FlagEdited _ rest → go (n + 1) rest
-      FlagUnedited _ rest → go (n + 1) rest
 
 data GrowAnswer = GrowAnswer
   { grownIncarnation ∷ !ArenaId
@@ -787,11 +777,13 @@ data Cmd
   | -- | A regional snapshot of these regions, charged to this hold from admission to release. Settled, it names no region: the
     -- record keeps only the hold, to hand over or release.
     CRegions ![RegionCoord] !HoldId
-  | -- | A read of whether each of these regions was edited. It holds no hold, no reservation and no residency demand.
-    CEdited ![RegionCoord]
+  | -- | A read of whether each of these regions was edited: how many, counted once at admission, and the regions. It holds no hold,
+    -- no reservation and no residency demand. The count is what its record is charged for in every state, so no state walks a list.
+    CEdited {-# UNPACK #-} !Int ![RegionCoord]
   | -- | Its answer, read: the outcome is decided, its host is told it is ready ('Announced') and the arbitration settles it, as a
-    -- replay's. The record holds the answer and nothing else, so it fits its charge while the answer waits for its host.
-    CEditedRead {-# UNPACK #-} !EditedAnswer
+    -- replay's. The record holds the count, the host's prepared settlement of the answer, if it prepares one ('endpointPrepare',
+    -- evaluated before the host was told), and the answer, so it fits its charge while the answer waits for its host.
+    CEditedRead {-# UNPACK #-} !Int !(Maybe PreparedSettlement) {-# UNPACK #-} !EditedAnswer
   | -- | Settled: the answer is its host's, and the record keeps only how many regions it answered for, which it is charged for until
     -- it is taken.
     CEditedSettled {-# UNPACK #-} !Int
@@ -818,8 +810,8 @@ recordBytesOf = \case
   CConflicted → replacementRecordBytes
   CAnswered → replacementRecordBytes
   -- the regions it names, then the answer for each, are kept until the answer is taken
-  CEdited regions → editedRecordBytes (length regions)
-  CEditedRead answer → editedRecordBytes (editedRegionCount answer)
+  CEdited regions _ → editedRecordBytes regions
+  CEditedRead regions _ _ → editedRecordBytes regions
   CEditedSettled regions → editedRecordBytes regions
   _ → commandRecordBytes 1
 
