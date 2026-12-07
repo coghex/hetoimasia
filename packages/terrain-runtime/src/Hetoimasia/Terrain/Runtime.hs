@@ -1008,7 +1008,8 @@ stagedEditEffect svc (Request tag rid)
       st <- readSt svc
       pure $ case Map.lookup rid (stateRequests st) of
         Just req
-          | Announced <- reqPhase req → Just (case reqCmd req of CReplayed {} → StagedReplay; _ → StagedStale)
+          -- a read of whether regions were edited is announced with its answer and stages no edit
+          | Announced <- reqPhase req → case reqCmd req of CReplayed {} → Just StagedReplay; CEditedRead {} → Nothing; _ → Just StagedStale
           | StagedPhase sg <- reqPhase req, Just effect <- stagedEditEffectOf st rid req sg →
               Just $ case effect of
                 EditAdvances → StagedAdvances

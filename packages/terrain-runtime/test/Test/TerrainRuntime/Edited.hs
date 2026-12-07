@@ -369,6 +369,9 @@ heldWhileDelivering preparing regions = withService defaultConfig $ \svc → do
   held - base `shouldBe` toInteger charged
   -- the independent account of the service's usage agrees, its census reporting the read's charge inputs
   atomically (usageSTM svc) >>= (`shouldBe` [])
+  -- a read stages no edit: a host's eligibility that asks what it will do at its commit is told nothing to withhold it for
+  atomically (stagedEditEffect svc request) >>= (`shouldBe` Nothing)
+  atomically (stagedRemovalChanges svc request) >>= (`shouldBe` Nothing)
   -- while its answer waits for its host, the request's record keeps what it is charged for and nothing of how the answer was read:
   -- one form of its delivery, the answer or the host's prepared settlement, never both. The record and the engine's answer it keeps
   -- alive, through the host's prepared value or directly, are walked together, each closure once; the host's callback and its state
