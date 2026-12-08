@@ -630,6 +630,34 @@ and a [frame-less batch](#frame-less-batches) alike.
 - **The copy.** `copyTargetToReadback` copies mip level 0 of the whole target
   into a readback buffer. The target must be in its `TransferRead` use (the
   consumer's explicit transition) and be returned to rest afterwards.
+- **GPU-local copy to a texture.** `copyTargetToTexture recorder source destination`
+  copies mip level 0 of a `ColorTarget` into mip level 0 of a matching
+  single-mip `TextureImage` on the active batch's command buffer
+  (`vkCmdCopyImage`), in either a windowed frame batch or a frame-less batch,
+  with no CPU readback or host wait. Validation runs in order before any native
+  call: owner thread (`RefusedNotOwner`), open recorder
+  (`RefusedRecorderClosed`), live same-session handles, kinds (`ColorTarget`
+  source and `TextureImage` destination, `RefusedWrongKind`), outside rendering
+  (`RefusedIllegal`), single-mip destination (`RefusedUnsupported`; multi-mip
+  color targets copy level 0), matching extent and `ImageFormat` — given
+  `kindFormats`, only `Rgba8Srgb → Rgba8Srgb` and `Rgba8Linear → Rgba8Linear`
+  (`RefusedIncompatible`), source in `TransferRead` and destination in
+  `TransferWrite` via prior explicit `transitionResource` calls
+  (`RefusedIllegal`), and batch retention of both generations. For a
+  destination held by an active upload, the preceding `transitionResource` is
+  refused with `RefusedUninitialized` and a direct copy is refused on
+  `UseMismatch` (`RefusedIllegal`). Leaving either image away from rest
+  (`ColorAttachment` / `ShaderSampled`) refuses batch sealing (`RefusedIllegal`
+  naming `AwayFromRest`) and leaves the batch partial until discarded or reset.
+  Before first presentation, the consumer initializes a fresh destination
+  texture in one submitted batch (`FromUndefined → TransferWrite → ShaderSampled`,
+  or an upload) so a later clear-checkpoint refresh writes its descriptor slot;
+  a batch that both initializes and samples the same texture reads slot 0's
+  placeholder. Once initialized and registered, a batch can render into the
+  target, transition and copy into the texture, return both to rest, and sample
+  the freshly copied pixels in a later pass of the same batch; entry/exit
+  barriers order Pass 2 reads before the next frame's copy write across
+  in-flight submissions.
 - **The bytes** are the target's rows, top row first, four bytes a pixel in
   the target's own component order, tightly packed, with no conversion: an
   sRGB target's bytes are its encoded values. They are exposed exactly as a
@@ -981,7 +1009,9 @@ binding is `RefusedNotWritten`.
 session and answers a `TextureHandle`: a lookup index and a generation that is
 never zero and never persisted.
 
-- Until the image's upload has completed, the handle resolves to slot 0.
+- Until the model holds the image `Initialized` with no active upload (whether
+  initialized by an upload or by a batch's transition from undefined) and a
+  clear-checkpoint refresh writes its descriptor, the handle resolves to slot 0.
 - From registration on the table holds the image: `releaseManaged` on it is
   refused, and `releaseTexture` ends the handle instead.
 - Registration refuses a non-texture, an already registered image
@@ -1115,7 +1145,7 @@ managed resource must be gone before the device.
 ### The FFI audit
 
 The binding is compiled with `+safe-foreign-calls`, so every import of its own
-is `safe`. The package's only `unsafe` Vulkan imports are the twenty `dynamic`
+is `safe`. The package's only `unsafe` Vulkan imports are the twenty-one `dynamic`
 imports in the private `Internal.Commands`, each a command-recording call
 through the device dispatch table the binding resolved:
 
@@ -1124,8 +1154,8 @@ through the device dispatch table the binding resolved:
 `vkCmdSetViewport`, `vkCmdSetScissor`, `vkCmdDraw`, `vkCmdClearAttachments`,
 `vkCmdPushConstants`, `vkCmdBindVertexBuffers`, `vkCmdBindIndexBuffer`,
 `vkCmdDrawIndexed`, `vkCmdBindDescriptorSets`, `vkCmdCopyImageToBuffer`,
-`vkCmdCopyBuffer`, `vkCmdCopyBufferToImage`, `vkCmdBeginDebugUtilsLabelEXT`,
-`vkCmdEndDebugUtilsLabelEXT`.
+`vkCmdCopyImage`, `vkCmdCopyBuffer`, `vkCmdCopyBufferToImage`,
+`vkCmdBeginDebugUtilsLabelEXT`, `vkCmdEndDebugUtilsLabelEXT`.
 
 Each may be `unsafe` for the same reasons: it records into a command buffer
 the calling thread owns; it does not execute, wait on the device or block on
