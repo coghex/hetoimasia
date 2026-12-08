@@ -41,6 +41,7 @@ module Hetoimasia.GPU.Vulkan.Native.Internal.Commands
   , bindIndexBufferUnsafe
   , drawIndexedUnsafe
   , copyImageToBufferUnsafe
+  , copyImageUnsafe
   , copyBufferUnsafe
   , copyBufferToImageUnsafe
   , beginLabelUnsafe
@@ -68,6 +69,7 @@ import Vulkan.Core10
   , CommandBufferBeginInfo
   , DescriptorSet (..)
   , Image (..)
+  , ImageCopy
   , ImageLayout (..)
   , IndexType (..)
   , Pipeline (..)
@@ -106,6 +108,7 @@ unsafeImports =
   , "vkCmdBindIndexBuffer"
   , "vkCmdDrawIndexed"
   , "vkCmdCopyImageToBuffer"
+  , "vkCmdCopyImage"
   , "vkCmdCopyBuffer"
   , "vkCmdCopyBufferToImage"
   , "vkCmdBeginDebugUtilsLabelEXT"
@@ -251,6 +254,18 @@ foreign import ccall unsafe "dynamic"
     → IO ()
 
 foreign import ccall unsafe "dynamic"
+  mkCmdCopyImage
+    ∷ FunPtr (Ptr CommandBuffer_T → Image → ImageLayout → Image → ImageLayout → Word32 → Ptr ImageCopy → IO ())
+    → Ptr CommandBuffer_T
+    → Image
+    → ImageLayout
+    → Image
+    → ImageLayout
+    → Word32
+    → Ptr ImageCopy
+    → IO ()
+
+foreign import ccall unsafe "dynamic"
   mkCmdCopyBuffer
     ∷ FunPtr (Ptr CommandBuffer_T → Buffer → Buffer → Word32 → Ptr BufferCopy → IO ())
     → Ptr CommandBuffer_T
@@ -386,6 +401,11 @@ copyImageToBufferUnsafe ∷ CommandBuffer → Image → ImageLayout → Buffer �
 copyImageToBufferUnsafe buffer image layout destination region = do
   entry ← resolved "vkCmdCopyImageToBuffer" (pVkCmdCopyImageToBuffer (commands buffer))
   withCStruct region $ \pointer → mkCmdCopyImageToBuffer entry (handle buffer) image layout destination 1 pointer
+
+copyImageUnsafe ∷ CommandBuffer → Image → ImageLayout → Image → ImageLayout → ImageCopy → IO ()
+copyImageUnsafe buffer source sourceLayout destination destinationLayout region = do
+  entry ← resolved "vkCmdCopyImage" (pVkCmdCopyImage (commands buffer))
+  withCStruct region $ \pointer → mkCmdCopyImage entry (handle buffer) source sourceLayout destination destinationLayout 1 pointer
 
 copyBufferUnsafe ∷ CommandBuffer → Buffer → Buffer → BufferCopy → IO ()
 copyBufferUnsafe buffer source destination region = do

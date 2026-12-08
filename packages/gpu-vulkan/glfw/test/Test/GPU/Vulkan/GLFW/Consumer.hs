@@ -1033,6 +1033,7 @@ shape = \case
   CommandDraw vertices instances _ _ → "draw " <> show vertices <> " " <> show instances
   CommandClearDepthRect {} → "clear depth rect"
   CommandCopyImageToBuffer {} → "copy"
+  CommandCopyImage {} → "copy image"
   CommandHostReadBarrier {} → "host read barrier"
   CommandBeginLabel _ → "label"
   CommandEndLabel → "end label"

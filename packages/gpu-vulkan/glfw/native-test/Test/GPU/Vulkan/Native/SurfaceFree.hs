@@ -71,6 +71,7 @@ module Test.GPU.Vulkan.Native.SurfaceFree
   , runDrawing
   , runUploads
   , runTable
+  , runTargetToTexture
   , runShaderSamplers
   , runStorageTables
   , runSprites
@@ -93,6 +94,7 @@ module Test.GPU.Vulkan.Native.SurfaceFree
   , drawingSection
   , uploadsSection
   , tableSection
+  , targetToTextureSection
   , shaderSamplersSection
   , storageTablesSection
   , spritesSection
@@ -115,6 +117,7 @@ module Test.GPU.Vulkan.Native.SurfaceFree
   , drawingSpec
   , uploadsSpec
   , tableSpec
+  , targetToTextureSpec
   , shaderSamplersSpec
   , storageTablesSpec
   , spritesSpec
@@ -214,6 +217,7 @@ import Hetoimasia.GPU.Vulkan.GLFW
   , constructPipelineLayout
   , constructReadback
   , copyTargetToReadback
+  , copyTargetToTexture
   , draw
   , endRendering
   , formatCode
@@ -1358,6 +1362,286 @@ expectedTableProbes =
   ]
   where
     transparent = [0, 0, 0, 0]
+
+-- | What the target-to-texture GPU copy case (#867) builds and reuses across
+-- frames: three tiny solid textures to paint asymmetric sRGB quadrant patterns
+-- into one reusable 'ColorTarget', one reusable single-mip 'TextureImage'
+-- copied on the GPU, three final output 'ColorTarget's and readbacks (so
+-- frames 2 and 3 overlap in flight), and the table pipeline.
+data TargetCopyTargets = TargetCopyTargets
+  { copyRed ∷ !Image
+  , copyGreen ∷ !Image
+  , copyBlue ∷ !Image
+  , copySource ∷ !Image
+  , copyTexture ∷ !Image
+  , copyFinals ∷ ![Image]
+  , copyPipeline ∷ !Pipeline
+  , copyReadbacks ∷ ![Readback]
+  }
+
+targetCopyTargets ∷ Construction q inst msgr phys dev cmd → IO (Either Refusal TargetCopyTargets)
+targetCopyTargets construction =
+  constructTextureTable construction (either (error . show) id (validateTableConfig 16 8 (toInteger defaultVersionCount))) >>= \case
+    Left refusal → pure (Left refusal)
+    Right () → do
+      let side = fromIntegral offscreenSide
+          solidTex = constructImage construction (ImageDescription TextureImage Rgba8Srgb 2 2 1)
+      red ← solidTex
+      green ← solidTex
+      blue ← solidTex
+      source ← constructImage construction (ImageDescription ColorTarget Rgba8Srgb side side 1)
+      copied ← constructImage construction (ImageDescription TextureImage Rgba8Srgb side side 1)
+      finals ← mapM (const (constructImage construction (ImageDescription ColorTarget Rgba8Srgb side side 1))) [1 ∷ Int .. 3]
+      pipeline ←
+        constructTablePipelineLayout construction tableShaders tableSamplerOffset >>= \case
+          Left refusal → pure (Left refusal)
+          Right layout → constructCheckedPipeline construction layout tableShaders (formatCode Rgba8Srgb)
+      readbacks ← mapM (const (constructReadback construction offscreenBytes)) [1 ∷ Int .. 3]
+      pure (TargetCopyTargets <$> red <*> green <*> blue <*> source <*> copied <*> sequence finals <*> pipeline <*> sequence readbacks)
+
+-- | GPU-local ColorTarget -> TextureImage copy in a surface-free session
+-- (#867): initializes the destination texture with a one-time batch, then
+-- records three frames that each render an asymmetric four-quadrant sRGB
+-- pattern into one reusable ColorTarget, copy it on the GPU into the reusable
+-- TextureImage, sample that TextureImage in Pass 2 of the SAME batch into a
+-- final target, and read back ONLY the final output. Frames 2 and 3 overlap in
+-- flight to verify cross-frame WAR barriers under Synchronization Validation.
+runTargetToTexture ∷ Maybe Backend → Journal → IO SurfaceFreeOutcome
+runTargetToTexture backend journal = do
+  heading journal "#867: render to ColorTarget, GPU copy to TextureImage, and sample in Pass 2 of the same batch across overlapping in-flight frames"
+  runCaseWith
+    (\config → config {vulkanUploads = Just uploadConfig})
+    backend
+    defaultBudgetRequest {requestedBytes = 2 * 1024 * 1024 * 1024}
+    []
+    "vulkan-native-target-to-texture"
+    $ \vulkan _ _ _ → do
+      (madeOn, made) ← acted vulkan "the target-copy resources" targetCopyTargets
+      awaitTable vulkan "the placeholder written" tableViewPlaceholderWritten
+      admitted ←
+        mapM
+          (submitVulkanUpload vulkan)
+          [ UploadImage (copyRed made) [solid [255, 0, 0, 255]]
+          , UploadImage (copyGreen made) [solid [0, 255, 0, 255]]
+          , UploadImage (copyBlue made) [solid [0, 0, 255, 255]]
+          ]
+      states ←
+        mapM
+          ( \case
+              Left refusal → pure (Left (tshow refusal))
+              Right ticket → either (Left . tshow) Right <$> awaitUploadTicket ticket deadline
+          )
+          admitted
+      (initOn, (redH, greenH, blueH, dstH, initTicket)) ←
+        acted vulkan "registering textures and initializing the copy destination" $ \construction → do
+          r ← registerConstructedTexture construction (copyRed made)
+          g ← registerConstructedTexture construction (copyGreen made)
+          b ← registerConstructedTexture construction (copyBlue made)
+          d ← registerConstructedTexture construction (copyTexture made)
+          case (r, g, b, d) of
+            (Right rh, Right gh, Right bh, Right dh) →
+              constructFramelessBatch construction (initCopyTexture (copyTexture made)) <&> \case
+                Left refusal → Left refusal
+                Right (_, Left refusal) → Left refusal
+                Right (ticket, Right ()) → Right (rh, gh, bh, dh, ticket)
+            (Left e, _, _, _) → pure (Left e)
+            (_, Left e, _, _) → pure (Left e)
+            (_, _, Left e, _) → pure (Left e)
+            (_, _, _, Left e) → pure (Left e)
+      initWaited ← awaitTicket initTicket deadline
+      awaitTable vulkan "the initialized copy texture published" (\view → maybe False (/= 0) (slotOf dstH view))
+      (_, publishedSlot) ←
+        acted vulkan "reading published slot" $ \construction →
+          Right . (>>= slotOf dstH) <$> readConstructedTable construction
+      (f1On, ticket1) ←
+        acted vulkan "frame 1 render -> copy -> sample" $ \construction →
+          copyFrameBatch construction made 0 (ClearColor 1 1 1 1) [(quadTL, redH), (quadTR, greenH), (quadBL, blueH)] dstH
+      waited1 ← awaitTicket ticket1 deadline
+      (f2On, ticket2) ←
+        acted vulkan "frame 2 render -> copy -> sample (in-flight)" $ \construction →
+          copyFrameBatch construction made 1 (ClearColor 1 1 1 1) [(quadTL, greenH), (quadTR, blueH), (quadBR, redH)] dstH
+      (f3On, ticket3) ←
+        acted vulkan "frame 3 render -> copy -> sample (overlapping)" $ \construction →
+          copyFrameBatch construction made 2 (ClearColor 1 1 1 1) [(quadTL, blueH), (quadBL, redH), (quadBR, greenH)] dstH
+      waited2 ← awaitTicket ticket2 deadline
+      waited3 ← awaitTicket ticket3 deadline
+      (refuseOn, (insideRefusal, sealRefusal)) ←
+        acted vulkan "refused and discarded copy checks" $ \construction → do
+          insideAns ← constructFramelessBatch construction $ \recorder → do
+            ok1 ← beginRenderingInto recorder (copySource made) ClearFromUndefined (ClearColor 0 0 0 1)
+            case ok1 of
+              Left e → pure (Left e)
+              Right () → do
+                refused ← copyTargetToTexture recorder (copySource made) (copyTexture made)
+                _ ← endRendering recorder
+                pure (Right refused)
+          sealAns ← constructFramelessBatch construction $ \recorder →
+            inOrder
+              [ beginRenderingInto recorder (copySource made) ClearFromUndefined (ClearColor 0 0 0 1)
+              , endRendering recorder
+              , transitionResource recorder (copySource made) (FromUse ColorAttachment) TransferRead
+              , transitionResource recorder (copyTexture made) FromUndefined TransferWrite
+              , copyTargetToTexture recorder (copySource made) (copyTexture made)
+              , transitionResource recorder (copySource made) (FromUse TransferRead) ColorAttachment
+              ]
+          let insideGot = case insideAns of
+                Right (_, Right r) → r
+                Right (_, Left e) → Left e
+                Left e → Left e
+              sealGot = case sealAns of
+                Left e → Left e
+                Right (_, Left e) → Left e
+                Right (_, Right ()) → Right ()
+          pure (Right (insideGot, sealGot))
+      (readOn, outputs) ←
+        acted vulkan "reading the three final outputs" $ \construction →
+          sequence <$> mapM (\rb → readConstructedReadback construction rb 0 offscreenBytes) (copyReadbacks made)
+      (releaseOn, ()) ←
+        acted vulkan "releasing target-copy resources" $ \construction → do
+          r1 ← releaseConstructedTexture construction dstH
+          r2 ← releaseConstructedTexture construction redH
+          r3 ← releaseConstructedTexture construction greenH
+          r4 ← releaseConstructedTexture construction blueH
+          r5 ← releaseConstructed construction (copySource made)
+          r6 ← sequence <$> mapM (releaseConstructed construction) (copyFinals made)
+          r7 ← sequence <$> mapM (releaseConstructed construction) (copyReadbacks made)
+          pure $ r1 >> r2 >> r3 >> r4 >> r5 >> void r6 >> void r7
+      awaitTable vulkan "released target-copy slots reclaimed" (null . tableViewRetiring)
+      (_, atEnd) ←
+        acted vulkan "checking reclaimed slots" $ \construction →
+          Right . maybe [] tableViewRetiring <$> readConstructedTable construction
+      let expectedFrames =
+            [ expectedQuadrantBytes ([255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [255, 255, 255, 255])
+            , expectedQuadrantBytes ([0, 255, 0, 255], [0, 0, 255, 255], [255, 255, 255, 255], [255, 0, 0, 255])
+            , expectedQuadrantBytes ([0, 0, 255, 255], [255, 255, 255, 255], [255, 0, 0, 255], [0, 255, 0, 255])
+            ]
+          exactMatches = zipWith (==) outputs expectedFrames
+      when (not (and exactMatches)) $
+        stopWith ("pixel mismatch across target-to-texture frames: " <> tshow exactMatches)
+      when (insideRefusal /= Left (RefusedIllegal "a copy inside rendering")) $
+        stopWith ("unexpected inside-rendering refusal: " <> tshow insideRefusal)
+      case sealRefusal of
+        Left (RefusedIllegal _) → pure ()
+        other → stopWith ("unexpected away-from-rest seal refusal: " <> tshow other)
+      directory ← getTemporaryDirectory
+      shots ←
+        mapM
+          ( \(index, (waited, bytes)) → do
+              (path, handle) ← openBinaryTempFile directory ("hetoimasia-target-to-texture-" <> show (index ∷ Int) <> ".png")
+              ByteString.hPut handle (encodeRgba offscreenSide offscreenSide bytes)
+              hClose handle
+              note journal ("target-to-texture frame " <> tshow index <> " is at " <> Text.pack path)
+              pure (Shot Rgba8Srgb waited [(point, pixelAt bytes point) | point ← quadrantProbes] path)
+          )
+          (zip [1 ∷ Int ..] (zip [waited1, waited2, waited3] outputs))
+      roots ← atomically (readVulkanRoots (vulkanController vulkan))
+      let facts = TableFacts states publishedSlot publishedSlot [] atEnd (Right ())
+      pure
+        ( Seen
+            [madeOn, initOn, f1On, f2On, f3On, refuseOn, readOn, releaseOn]
+            [ "constructed target-copy table, targets, pipeline and readbacks"
+            , "initialized destination TextureImage via one-time batch"
+            , "frame 1 render -> GPU copy -> Pass 2 sample"
+            , "frame 2 render -> GPU copy -> Pass 2 sample (in-flight)"
+            , "frame 3 render -> GPU copy -> Pass 2 sample (overlapping)"
+            , "exercised inside-rendering refusal and away-from-rest seal refusal"
+            , "verified all 4096 pixels of all 3 final outputs"
+            , "released all handles and images cleanly"
+            ]
+            0
+            (Just roots)
+            Nothing
+            [initWaited, waited1, waited2, waited3]
+            shots
+            Nothing
+            (Just facts)
+            Nothing
+            Nothing
+            Nothing
+            Nothing
+            Nothing
+        )
+  where
+    deadline = either (error . show) id (durationFromNanoseconds AllowZero 30000000000)
+    pixelAt bytes (x, y) = ByteString.unpack (ByteString.take 4 (ByteString.drop ((y * offscreenSide + x) * 4) bytes))
+    solid = ByteString.pack . concat . replicate 4
+    slotOf handle view = case Map.lookup (handleIndex handle) (tableViewMapping view) of
+      Just entry | entryGeneration entry == handleGeneration handle → Just (entrySlot entry)
+      _ → Nothing
+    half = fromIntegral (offscreenSide `div` 2)
+    quadTL = Rect 0 0 half half
+    quadTR = Rect (fromIntegral half) 0 half half
+    quadBL = Rect 0 (fromIntegral half) half half
+    quadBR = Rect (fromIntegral half) (fromIntegral half) half half
+    quadrantProbes = [(16, 16), (48, 16), (16, 48), (48, 48)]
+    expectedQuadrantBytes (tl, tr, bl, br) =
+      ByteString.pack . concat $
+        [ if y < offscreenSide `div` 2
+            then if x < offscreenSide `div` 2 then tl else tr
+            else if x < offscreenSide `div` 2 then bl else br
+        | y ← [0 .. offscreenSide - 1]
+        , x ← [0 .. offscreenSide - 1]
+        ]
+    initCopyTexture tex recorder =
+      inOrder
+        [ transitionResource recorder tex FromUndefined TransferWrite
+        , transitionResource recorder tex (FromUse TransferWrite) ShaderSampled
+        ]
+    copyFrameBatch construction made index bgColor pass1Draws dstHandle =
+      constructFramelessBatch construction steps <&> \case
+        Left refusal → Left refusal
+        Right (_, Left refusal) → Left refusal
+        Right (ticket, Right ()) → Right ticket
+      where
+        side = fromIntegral offscreenSide ∷ Float
+        src = copySource made
+        tex = copyTexture made
+        finalTarget = copyFinals made !! index
+        readback = copyReadbacks made !! index
+        steps recorder =
+          inOrder $
+            [ beginRenderingInto recorder src ClearFromUndefined bgColor
+            , bindPipeline recorder (copyPipeline made)
+            , setViewport recorder (Viewport 0 0 side side)
+            , bindTable recorder
+            ]
+              <> concat
+                [ [ setScissor recorder rect
+                  , selectSampler recorder (tableSamplerIndex NearestClamp)
+                  , pushConstants recorder [PushFragment] 0 (handleBytes h)
+                  , draw recorder 3 1
+                  ]
+                | (rect, h) ← pass1Draws
+                ]
+              <> [ endRendering recorder
+                 , transitionResource recorder src (FromUse ColorAttachment) TransferRead
+                 , transitionResource recorder tex FromUndefined TransferWrite
+                 , copyTargetToTexture recorder src tex
+                 , transitionResource recorder src (FromUse TransferRead) ColorAttachment
+                 , transitionResource recorder tex (FromUse TransferWrite) ShaderSampled
+                 , beginRenderingInto recorder finalTarget ClearFromUndefined (ClearColor 0 0 0 1)
+                 , bindPipeline recorder (copyPipeline made)
+                 , setViewport recorder (Viewport 0 0 side side)
+                 , setScissor recorder wholeRect
+                 , bindTable recorder
+                 , selectSampler recorder (tableSamplerIndex NearestClamp)
+                 , pushConstants recorder [PushFragment] 0 (handleBytes dstHandle)
+                 , draw recorder 3 1
+                 , endRendering recorder
+                 , transitionResource recorder finalTarget (FromUse ColorAttachment) TransferRead
+                 , copyTargetToReadback recorder finalTarget readback
+                 , transitionResource recorder finalTarget (FromUse TransferRead) ColorAttachment
+                 ]
+        handleBytes handle = ByteString.pack (concatMap word [handleIndex handle, handleGeneration handle])
+        word ∷ Word32 → [Word8]
+        word value = [fromIntegral (value `shiftR` shift) | shift ← [0, 8, 16, 24]]
+
+expectedTargetCopyProbes ∷ [[[Word8]]]
+expectedTargetCopyProbes =
+  [ [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [255, 255, 255, 255]]
+  , [[0, 255, 0, 255], [0, 0, 255, 255], [255, 255, 255, 255], [255, 0, 0, 255]]
+  , [[0, 0, 255, 255], [255, 255, 255, 255], [255, 0, 0, 255], [0, 255, 0, 255]]
+  ]
 
 -- | The shader-sampled table case (R2D-16): a table over the session's
 -- uploads, one two-texel texture — a red texel then a blue one — uploaded and
@@ -2777,6 +3061,52 @@ tableSpec outcome = describe "GRS-7 the bindless texture table in a surface-free
     isStale = \case
       RefusedStaleHandle _ → True
       _ → False
+
+targetToTextureSection ∷ SurfaceFreeOutcome → [Text]
+targetToTextureSection outcome =
+  section "A surface-free session copying a ColorTarget into a TextureImage and sampling it in Pass 2 (#867)" outcome
+    <> case outcome of
+      SurfaceFreeRecorded facts →
+        concat
+          [ ["- published slot: " <> maybe "no facts" (tshow . tableReplacedSlot) (factsTable facts)]
+          , [ "- frame " <> tshow idx <> ": " <> tshow (map snd (shotProbes shot)) <> ", ticket " <> tshow (shotTicket shot) <> ", PNG at " <> Text.pack (shotPng shot)
+            | (idx, shot) ← zip [1 ∷ Int ..] (factsShots facts)
+            ]
+          ]
+      SurfaceFreeFailed _ → []
+
+targetToTextureSpec ∷ SurfaceFreeOutcome → Spec
+targetToTextureSpec outcome = describe "#867 GPU ColorTarget -> TextureImage copy and same-batch sampling in a surface-free session" $ do
+  it "opened no window, created no surface and acquired no image" $
+    on outcome $ \facts → do
+      factsWindows facts `shouldBe` 0
+      callNames facts `shouldSatisfy` notElem "glfwCreateWindowSurface"
+      callNames facts `shouldSatisfy` notElem "vkAcquireNextImageKHR"
+      deviceFirst facts
+
+  it "published the transition-initialized destination texture in a non-zero slot, completed all batches on the owner's thread, and reclaimed released slots" $
+    on outcome $ \facts → do
+      factsTickets facts `shouldBe` replicate 4 (Right TicketComplete)
+      map shotTicket (factsShots facts) `shouldBe` replicate 3 (Right TicketComplete)
+      ownerThread facts $ \owner → factsActionThreads facts `shouldBe` replicate 8 owner
+      case factsTable facts of
+        Nothing → expectationFailure "no table facts"
+        Just table → do
+          tableTickets table `shouldBe` replicate 3 (Right UploadComplete)
+          tableReplacedSlot table `shouldSatisfy` maybe False (/= 0)
+          tableRetiringAtEnd table `shouldBe` []
+
+  it "sampled the freshly copied asymmetric sRGB patterns in Pass 2 across Frame 1 and overlapping in-flight Frames 2 and 3" $
+    on outcome $ \facts →
+      [map snd (shotProbes shot) | shot ← factsShots facts] `shouldBe` expectedTargetCopyProbes
+
+  it "retired cleanly before the device with every Vulkan call on the owner's thread" $
+    on outcome $ \facts → do
+      callNames facts `shouldSatisfy` ordered ["vkDestroyDescriptorPool", "vkDestroyDescriptorSetLayout", "vkDestroySampler", "vkDestroyDevice", "vkDestroyDebugUtilsMessengerEXT", "vkDestroyInstance"]
+      oneOwnerThread facts
+
+  it "reached a verdict after the last callback with no issue and no error, synchronization validation included" $
+    on outcome clean
 
 shaderSamplersSection ∷ SurfaceFreeOutcome → [Text]
 shaderSamplersSection outcome =

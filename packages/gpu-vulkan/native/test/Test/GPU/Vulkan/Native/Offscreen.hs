@@ -13,7 +13,7 @@ module Test.GPU.Vulkan.Native.Offscreen (spec) where
 import Control.Concurrent.STM (atomically)
 import Control.Exception (ErrorCall (ErrorCall), throwIO, try)
 import qualified Data.ByteString as ByteString
-import Data.IORef (modifyIORef', newIORef, readIORef)
+import Data.IORef (modifyIORef', newIORef, readIORef, writeIORef)
 import Data.Text (Text)
 import qualified Data.Text as Text
 import Data.Word (Word64, Word8)
@@ -26,6 +26,7 @@ import Hetoimasia.GPU.Vulkan.Native.Recording
 import Test.GPU.Vulkan.Native.FramesRig
 import Test.GPU.Vulkan.Native.FramesStandIn
 import Test.GPU.Vulkan.Native.RecordingStandIn (RecordingCall (..), limitFramebuffer, recordingCalls)
+import Test.GPU.Vulkan.Native.Threads (onOtherThread)
 
 type Rec = Recorder () Int Int Text Int Word64
 
@@ -254,6 +255,199 @@ spec = describe "Offscreen color targets" $ do
         recordFramelessIn scope (\recorder → beginRenderingInto recorder (kitTarget kit) ClearTarget (ClearColor 0 0 0 1) <* endRendering recorder)
       fmap snd later `shouldBe` Right (Right ())
       clean rig
+
+  describe "copying a color target into a texture" $ do
+    it "copies mip 0 of a color target (single-mip and multi-mip) into a single-mip texture in frame-less batches, retaining both images and sealing cleanly" $ do
+      rig ← newRig
+      kit ← newKit rig Rgba8Srgb
+      texture ← createImage (rigRecording rig) (ImageDescription TextureImage Rgba8Srgb 32 16 1) >>= either (fail . show) pure
+      mipTarget ← createImage (rigRecording rig) (ImageDescription ColorTarget Rgba8Srgb 32 16 2) >>= either (fail . show) pure
+      texHandle ← imageHandleOf rig texture
+      mipHandle ← imageHandleOf rig mipTarget
+      before ← commandCount rig
+      first ← withFramelessScope (rigFrames rig) $ \scope →
+        recordFramelessIn scope (renderAndCopyToTexture kit texture)
+          >>= either (fail . show) (pure . fst)
+      second ← withFramelessScope (rigFrames rig) $ \scope →
+        recordFramelessIn scope (\recorder → do
+          ok (transitionResource recorder mipTarget FromUndefined TransferRead)
+          ok (transitionResource recorder texture FromUndefined TransferWrite)
+          ok (copyTargetToTexture recorder mipTarget texture)
+          ok (transitionResource recorder mipTarget (FromUse TransferRead) ColorAttachment)
+          ok (transitionResource recorder texture (FromUse TransferWrite) ShaderSampled))
+          >>= either (fail . show) (pure . fst)
+      let tickets = [first, second]
+      commands ← drop before <$> commandsOf' rig
+      [copy | copy@CommandCopyImage {} ← commands]
+        `shouldBe` [ CommandCopyImage (kitImageHandle kit) texHandle (SurfaceExtent 32 16)
+                   , CommandCopyImage mipHandle texHandle (SurfaceExtent 32 16)
+                   ]
+      completeAll (rigStandIn rig)
+      _ ← progress rig
+      mapM (atomically . readTicket) tickets `shouldReturn` [TicketComplete, TicketComplete]
+      clean rig
+
+    it "records copyTargetToTexture inside a windowed frame batch alongside a swapchain pass, emitting barriers and sealing cleanly" $ do
+      rig ← newRig
+      kit ← newKit rig Rgba8Srgb
+      texture ← createImage (rigRecording rig) (ImageDescription TextureImage Rgba8Srgb 32 16 1) >>= either (fail . show) pure
+      texHandle ← imageHandleOf rig texture
+      frame ← owned rig
+      before ← commandCount rig
+      (batch, ()) ←
+        recordFrame (rigRecording rig) (ownedFrame frame) (\recorder → do
+          renderAndCopyToTexture kit texture recorder
+          ok (transitionImage recorder LayoutUndefined LayoutColorAttachment)
+          ok (beginRendering recorder (ClearColor 0 0 0 1))
+          ok (endRendering recorder)
+          ok (transitionImage recorder LayoutColorAttachment LayoutPresentSource))
+          >>= either (fail . show) pure
+      commands ← drop before <$> commandsOf' rig
+      [copy | copy@CommandCopyImage {} ← commands] `shouldBe` [CommandCopyImage (kitImageHandle kit) texHandle (SurfaceExtent 32 16)]
+      [() | CommandImageBarrier _ LayoutUndefined LayoutColorAttachment ← commands] `shouldBe` [()]
+      [() | CommandImageBarrier _ LayoutColorAttachment LayoutPresentSource ← commands] `shouldBe` [()]
+      [() | CommandResourceBarrier {} ← commands] `shouldSatisfy` (not . null)
+      fmap viewBatchStanding <$> atomically (readBatch (rigRecording rig) batch) `shouldReturn` Just BatchSealed
+      clean rig
+
+    it "refuses invalid copyTargetToTexture calls in deterministic order with zero native commands and unchanged batch state" $ do
+      rig ← newRig
+      kit ← newKit rig Rgba8Srgb
+      foreignRig ← newRig
+      foreignKit ← newKit foreignRig Rgba8Srgb
+      foreignTex ← createImage (rigRecording foreignRig) (ImageDescription TextureImage Rgba8Srgb 32 16 1) >>= either (fail . show) pure
+      texture ← createImage (rigRecording rig) (ImageDescription TextureImage Rgba8Srgb 32 16 1) >>= either (fail . show) pure
+      releasedSrc ← createImage (rigRecording rig) (ImageDescription ColorTarget Rgba8Srgb 32 16 1) >>= either (fail . show) pure
+      ok (releaseManaged (rigRecording rig) releasedSrc)
+      releasedDst ← createImage (rigRecording rig) (ImageDescription TextureImage Rgba8Srgb 32 16 1) >>= either (fail . show) pure
+      ok (releaseManaged (rigRecording rig) releasedDst)
+      otherTarget ← createImage (rigRecording rig) (ImageDescription ColorTarget Rgba8Srgb 16 16 1) >>= either (fail . show) pure
+      wrongSizeTex ← createImage (rigRecording rig) (ImageDescription TextureImage Rgba8Srgb 16 16 1) >>= either (fail . show) pure
+      linearTex ← createImage (rigRecording rig) (ImageDescription TextureImage Rgba8Linear 32 16 1) >>= either (fail . show) pure
+      bgraTarget ← createImage (rigRecording rig) (ImageDescription ColorTarget Bgra8Srgb 32 16 1) >>= either (fail . show) pure
+      mipTex ← createImage (rigRecording rig) (ImageDescription TextureImage Rgba8Linear 32 16 2) >>= either (fail . show) pure
+      depthImg ← createImage (rigRecording rig) (ImageDescription DepthTarget Depth32Float 32 16 1) >>= either (fail . show) pure
+      frame ← owned rig
+      leaked ← newIORef Nothing
+      before ← commandCount rig
+      answer ← recordFrame (rigRecording rig) (ownedFrame frame) $ \recorder → do
+        writeIORef leaked (Just recorder)
+        wrongThread ← onOtherThread (copyTargetToTexture recorder (kitTarget kit) texture)
+        preRefusals ←
+          sequence
+            [ copyTargetToTexture recorder (kitTarget foreignKit) texture
+            , copyTargetToTexture recorder (kitTarget kit) foreignTex
+            , copyTargetToTexture recorder releasedSrc texture
+            , copyTargetToTexture recorder (kitTarget kit) releasedDst
+            , copyTargetToTexture recorder texture wrongSizeTex
+            , copyTargetToTexture recorder (kitTarget kit) otherTarget
+            , copyTargetToTexture recorder depthImg texture
+            , copyTargetToTexture recorder (kitTarget kit) mipTex
+            , copyTargetToTexture recorder (kitTarget kit) wrongSizeTex
+            , copyTargetToTexture recorder (kitTarget kit) linearTex
+            , copyTargetToTexture recorder bgraTarget texture
+            , copyTargetToTexture recorder (kitTarget kit) texture
+            ]
+        pure (wrongThread : preRefusals)
+      after ← commandCount rig
+      after `shouldBe` before
+      fmap snd answer
+        `shouldBe` Right
+          [ Left RefusedNotOwner
+          , Left (RefusedMisuse (ForeignIdentity ResourceIdentity))
+          , Left (RefusedMisuse (ForeignIdentity ResourceIdentity))
+          , Left (RefusedMisuse (WrongPhase ResourceIdentity))
+          , Left (RefusedMisuse (WrongPhase ResourceIdentity))
+          , Left RefusedWrongKind
+          , Left RefusedWrongKind
+          , Left RefusedWrongKind
+          , Left (RefusedUnsupported "copying into a texture of more than one mip level")
+          , Left (RefusedIncompatible "a color target of extent 32x16 and a texture of extent 16x16")
+          , Left (RefusedIncompatible "a color target of format Rgba8Srgb and a texture of format Rgba8Linear")
+          , Left (RefusedIncompatible "a color target of format Bgra8Srgb and a texture of format Rgba8Srgb")
+          , Left (RefusedIllegal "a resource that is ColorAttachment, not TransferRead")
+          ]
+      -- Closed recorder beats foreign handle and emits zero native commands.
+      Just closedRecorder ← readIORef leaked
+      copyTargetToTexture closedRecorder (kitTarget foreignKit) foreignTex `shouldReturn` Left RefusedRecorderClosed
+      -- Inside rendering and destination-not-in-TransferWrite emit zero copies.
+      frame2 ← owned rig
+      answer2 ← recordFrame (rigRecording rig) (ownedFrame frame2) $ \recorder → do
+        ok (beginRenderingInto recorder (kitTarget kit) ClearFromUndefined (ClearColor 0 0 0 1))
+        inside ← copyTargetToTexture recorder (kitTarget kit) texture
+        ok (endRendering recorder)
+        ok (transitionResource recorder (kitTarget kit) (FromUse ColorAttachment) TransferRead)
+        dstWrongUse ← copyTargetToTexture recorder (kitTarget kit) texture
+        ok (transitionResource recorder (kitTarget kit) (FromUse TransferRead) ColorAttachment)
+        pure [inside, dstWrongUse]
+      fmap snd answer2
+        `shouldBe` Right
+          [ Left (RefusedIllegal "a copy inside rendering")
+          , Left (RefusedIllegal "a resource that is ShaderSampled, not TransferWrite")
+          ]
+      commands ← commandsOf' rig
+      [() | CommandCopyImage {} ← commands] `shouldBe` []
+      clean rig
+      clean foreignRig
+
+    it "refuses to seal a batch that leaves either image away from rest, leaving it partial and both images reusable and releasable after discard" $ do
+      rig ← newRig
+      kit ← newKit rig Rgba8Srgb
+      texture ← createImage (rigRecording rig) (ImageDescription TextureImage Rgba8Srgb 32 16 1) >>= either (fail . show) pure
+      -- Leave source in TransferRead.
+      frame1 ← owned rig
+      r1 ← recordFrame (rigRecording rig) (ownedFrame frame1) $ \recorder → do
+        ok (beginRenderingInto recorder (kitTarget kit) ClearFromUndefined (ClearColor 0 0 0 1))
+        ok (endRendering recorder)
+        ok (transitionResource recorder (kitTarget kit) (FromUse ColorAttachment) TransferRead)
+        ok (transitionResource recorder texture FromUndefined TransferWrite)
+        ok (copyTargetToTexture recorder (kitTarget kit) texture)
+        ok (transitionResource recorder texture (FromUse TransferWrite) ShaderSampled)
+      r1 `shouldSatisfy` awayFromRest
+      views1 ← atomically (readBatches (rigRecording rig))
+      map viewBatchStanding views1 `shouldSatisfy` all partial
+      discardAll rig
+      -- Leave destination in TransferWrite.
+      frame2 ← owned rig
+      r2 ← recordFrame (rigRecording rig) (ownedFrame frame2) $ \recorder → do
+        ok (beginRenderingInto recorder (kitTarget kit) ClearFromUndefined (ClearColor 0 0 0 1))
+        ok (endRendering recorder)
+        ok (transitionResource recorder (kitTarget kit) (FromUse ColorAttachment) TransferRead)
+        ok (transitionResource recorder texture FromUndefined TransferWrite)
+        ok (copyTargetToTexture recorder (kitTarget kit) texture)
+        ok (transitionResource recorder (kitTarget kit) (FromUse TransferRead) ColorAttachment)
+      r2 `shouldSatisfy` awayFromRest
+      views2 ← atomically (readBatches (rigRecording rig))
+      map viewBatchStanding views2 `shouldSatisfy` all partial
+      discardAll rig
+      -- Both images stay reusable in a clean batch and releasable afterwards.
+      ticket ← withFramelessScope (rigFrames rig) $ \scope →
+        recordFramelessIn scope (renderAndCopyToTexture kit texture) >>= either (fail . show) (pure . fst)
+      completeAll (rigStandIn rig)
+      _ ← progress rig
+      atomically (readTicket ticket) `shouldReturn` TicketComplete
+      ok (releaseManaged (rigRecording rig) (kitTarget kit))
+      ok (releaseManaged (rigRecording rig) texture)
+      clean rig
+
+    it "keeps both images retained until a submitted copy completes and reusable after a failed/discarded batch" $ do
+      rig ← newRig
+      kit ← newKit rig Rgba8Srgb
+      texture ← createImage (rigRecording rig) (ImageDescription TextureImage Rgba8Srgb 32 16 1) >>= either (fail . show) pure
+      _ ← try @ErrorCall $ withFramelessScope (rigFrames rig) $ \scope → do
+        _ ← recordFramelessIn scope (renderAndCopyToTexture kit texture)
+        throwIO (ErrorCall "discard the copy batch")
+      ticket ← withFramelessScope (rigFrames rig) $ \scope →
+        recordFramelessIn scope (renderAndCopyToTexture kit texture) >>= either (fail . show) (pure . fst)
+      ok (releaseManaged (rigRecording rig) (kitTarget kit))
+      ok (releaseManaged (rigRecording rig) texture)
+      views ← atomically (readManaged (rigRecording rig))
+      [viewManagedStanding view | view ← views, viewResource view `elem` [managedResource (kitTarget kit), managedResource texture]]
+        `shouldBe` [ManagedReleased, ManagedReleased]
+      completeAll (rigStandIn rig)
+      _ ← progress rig
+      atomically (readTicket ticket) `shouldReturn` TicketComplete
+      clean rig
   where
     notWritten = \case
       Left (RefusedNotWritten _) → True
@@ -261,6 +455,12 @@ spec = describe "Offscreen color targets" $ do
     partial = \case
       BatchPartial _ → True
       _ → False
+    awayFromRest = \case
+      Left (RefusedIllegal message) → "resting" `Text.isInfixOf` message || "Transfer" `Text.isInfixOf` message
+      _ → False
+    discardAll rig = do
+      batches ← atomically (readBatches (rigRecording rig))
+      mapM_ (\b → discardBatch (rigRecording rig) (viewBatch b) >>= either (fail . show) pure) batches
 
 -- | A target of 32 by 16 in this format, a pipeline built for it, and a
 -- readback buffer exactly its size.
@@ -304,6 +504,23 @@ renderAndCopy kit recorder = do
   ok (transitionResource recorder (kitTarget kit) (FromUse ColorAttachment) TransferRead)
   ok (copyTargetToReadback recorder (kitTarget kit) (kitReadback kit))
   ok (transitionResource recorder (kitTarget kit) (FromUse TransferRead) ColorAttachment)
+
+renderAndCopyToTexture ∷ Kit → Image → Rec → IO ()
+renderAndCopyToTexture kit texture recorder = do
+  ok (beginRenderingInto recorder (kitTarget kit) ClearFromUndefined (ClearColor 0 0 1 1))
+  ok (endRendering recorder)
+  ok (transitionResource recorder (kitTarget kit) (FromUse ColorAttachment) TransferRead)
+  ok (transitionResource recorder texture FromUndefined TransferWrite)
+  ok (copyTargetToTexture recorder (kitTarget kit) texture)
+  ok (transitionResource recorder (kitTarget kit) (FromUse TransferRead) ColorAttachment)
+  ok (transitionResource recorder texture (FromUse TransferWrite) ShaderSampled)
+
+imageHandleOf ∷ Rig → Image → IO Word64
+imageHandleOf rig image = do
+  views ← atomically (readManaged (rigRecording rig))
+  case [handles | ManagedView resource _ _ handles ← views, resource == managedResource image] of
+    [handle : _] → pure handle
+    other → fail ("the image's handles were " <> show other)
 
 sentinel ∷ Word8
 sentinel = 0xA5

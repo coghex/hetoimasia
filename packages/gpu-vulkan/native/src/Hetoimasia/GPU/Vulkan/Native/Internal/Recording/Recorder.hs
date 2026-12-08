@@ -44,6 +44,7 @@ module Hetoimasia.GPU.Vulkan.Native.Internal.Recording.Recorder
   , draw
   , copyToReadback
   , copyTargetToReadback
+  , copyTargetToTexture
   , copyLevelToReadback
   , readbackBytesFor
 
@@ -1703,6 +1704,113 @@ copyTargetToReadback recorder (Image resource) readback =
                         , map (resourceBarrier object image) barriers <> [CommandCopyImageToBuffer object extent buffer]
                         )
       Right _ → pure (Left RefusedWrongKind)
+  where
+    recording = recorderRecording recorder
+
+-- | Copy mip level 0 of a managed color target into mip level 0 of a managed
+-- texture on the GPU, on the active batch's command buffer, with no CPU
+-- readback or host wait. Works in both windowed frame batches and frame-less
+-- batches.
+--
+-- Validation order before any native call: owner thread ('RefusedNotOwner'),
+-- open recorder ('RefusedRecorderClosed'), live same-session handles, kinds
+-- ('ColorTarget' source and 'TextureImage' destination, 'RefusedWrongKind'),
+-- outside rendering ('RefusedIllegal'), single-mip destination
+-- ('RefusedUnsupported'; multi-mip 'ColorTarget' sources copy level 0),
+-- identical extent and format ('RefusedIncompatible'; given 'kindFormats', the
+-- only legal pairs are @Rgba8Srgb -> Rgba8Srgb@ and
+-- @Rgba8Linear -> Rgba8Linear@), source in 'TransferRead' and destination in
+-- 'TransferWrite' via prior explicit 'transitionResource' calls
+-- ('RefusedIllegal'), and batch retention of both generations.
+--
+-- Consumer initialization contract: before first presentation, submit one
+-- initializing batch for a fresh destination texture (for example
+-- @transitionResource tex FromUndefined TransferWrite@, optionally this copy,
+-- then @transitionResource tex (FromUse TransferWrite) ShaderSampled@; or an
+-- upload) so submission marks the texture 'Initialized' and a subsequent
+-- clear-checkpoint table refresh publishes its descriptor slot. A batch that
+-- both initializes a fresh texture and samples it through the texture table
+-- reads the slot-0 placeholder. Once initialized and registered, a batch can
+-- render into the target, transition both images, call 'copyTargetToTexture',
+-- return both images to rest ('ColorAttachment' and 'ShaderSampled'), and
+-- sample the copied pixels in a later pass of the same batch.
+copyTargetToTexture ∷ Recorder q inst msgr phys dev cmd → Image → Image → IO (Either Refusal ())
+copyTargetToTexture recorder (Image source) (Image destination) =
+  owned recording $
+    readIORef (recorderOpen recorder) >>= \case
+      False → pure (Left RefusedRecorderClosed)
+      True →
+        liveNative recording source >>= \case
+          Left refusal → pure (Left refusal)
+          Right (NativeImage srcDescription srcMemory _) →
+            liveNative recording destination >>= \case
+              Left refusal → pure (Left refusal)
+              Right (NativeImage dstDescription dstMemory _)
+                | imageKind srcDescription /= ColorTarget || imageKind dstDescription /= TextureImage → pure (Left RefusedWrongKind)
+                | otherwise →
+                    let srcExtent = SurfaceExtent (imageWidth srcDescription) (imageHeight srcDescription)
+                        srcKind = imageResourceKind ColorTarget
+                        dstKind = imageResourceKind TextureImage
+                        srcObject = memoryResource srcMemory
+                        dstObject = memoryResource dstMemory
+                        srcImage = Just (useAspect (imageKindUse ColorTarget), imageMipLevels srcDescription)
+                        dstImage = Just (useAspect (imageKindUse TextureImage), imageMipLevels dstDescription)
+                     in orderedSequence recorder $ \state →
+                          if isJust (stateRendering state)
+                            then Left (RefusedIllegal "a copy inside rendering")
+                            else
+                              if imageMipLevels dstDescription /= 1
+                                then Left (RefusedUnsupported "copying into a texture of more than one mip level")
+                                else
+                                  if imageWidth srcDescription /= imageWidth dstDescription
+                                    || imageHeight srcDescription /= imageHeight dstDescription
+                                    then
+                                      Left
+                                        ( RefusedIncompatible
+                                            ( "a color target of extent "
+                                                <> tshow (imageWidth srcDescription)
+                                                <> "x"
+                                                <> tshow (imageHeight srcDescription)
+                                                <> " and a texture of extent "
+                                                <> tshow (imageWidth dstDescription)
+                                                <> "x"
+                                                <> tshow (imageHeight dstDescription)
+                                            )
+                                        )
+                                    else
+                                      if imageFormat srcDescription /= imageFormat dstDescription
+                                        then
+                                          Left
+                                            ( RefusedIncompatible
+                                                ( "a color target of format "
+                                                    <> tshow (imageFormat srcDescription)
+                                                    <> " and a texture of format "
+                                                    <> tshow (imageFormat dstDescription)
+                                                )
+                                            )
+                                        else case Access.touch source srcKind TransferRead KeepsContents (stateAccess state) of
+                                          Left refusal → Left (accessRefused refusal)
+                                          Right (access1, barriers1) → case Access.touch destination dstKind TransferWrite KeepsContents access1 of
+                                            Left refusal → Left (accessRefused refusal)
+                                            Right (access2, barriers2) →
+                                              let objects =
+                                                    Map.insert destination (dstObject, dstImage) $
+                                                      Map.insert source (srcObject, srcImage) (stateObjects state)
+                                                  entriesFor resource =
+                                                    [ (resource, if barrierDiscards barrier then DiscardsContents else KeepsContents)
+                                                    | barrier ← if resource == source then barriers1 else barriers2
+                                                    , barrierRole barrier == EntryBarrier
+                                                    ]
+                                               in Right
+                                                    ( state {stateAccess = access2, stateObjects = objects}
+                                                    , [source, destination]
+                                                    , entriesFor source <> entriesFor destination
+                                                    , map (resourceBarrier srcObject srcImage) barriers1
+                                                        <> map (resourceBarrier dstObject dstImage) barriers2
+                                                        <> [CommandCopyImage srcObject dstObject srcExtent]
+                                                    )
+              Right _ → pure (Left RefusedWrongKind)
+          Right _ → pure (Left RefusedWrongKind)
   where
     recording = recorderRecording recorder
 

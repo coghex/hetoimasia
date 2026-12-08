@@ -625,6 +625,34 @@ spec = describe "Uploads" $ do
       settleAll rig
       clean rig
 
+    it "refuses transitionResource with RefusedUninitialized and copyTargetToTexture with UseMismatch while an upload owns the destination texture, emitting no native copy" $ do
+      rig ← newUploadRig
+      uploads ← made rig (config 1024 64 4)
+      texture ← textureOf rig Rgba8Srgb 4 4 1
+      target ← created (createImage (rigRecording rig) (ImageDescription ColorTarget Rgba8Srgb 4 4 1))
+      _ ← admitted uploads (UploadImage texture [level 64 7])
+      -- Upload is admitted and holds the texture in recordingUploading.
+      answers ← framelessOnce rig $ \recorder → do
+        ok (beginRenderingInto recorder target ClearFromUndefined (ClearColor 1 0 0 1))
+        ok (endRendering recorder)
+        ok (transitionResource recorder target (FromUse ColorAttachment) TransferRead)
+        before ← length <$> recordingCalls (rigRecordingStandIn rig)
+        refusedTransition ← transitionResource recorder texture FromUndefined TransferWrite
+        refusedCopy ← copyTargetToTexture recorder target texture
+        after ← length <$> recordingCalls (rigRecordingStandIn rig)
+        ok (transitionResource recorder target (FromUse TransferRead) ColorAttachment)
+        pure (refusedTransition, refusedCopy, after - before)
+      answers
+        `shouldBe` ( Left RefusedUninitialized
+                   , Left (RefusedIllegal "a resource that is ShaderSampled, not TransferWrite")
+                   , 0
+                   )
+      ((\calls → [copy | Recorded _ copy@CommandCopyImage {} ← calls]) <$> recordingCalls (rigRecordingStandIn rig))
+        `shouldReturn` []
+      settleUploads rig uploads
+      settleAll rig
+      clean rig
+
 -- ---------------------------------------------------------------------------
 -- The rig
 
