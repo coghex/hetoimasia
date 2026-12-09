@@ -548,6 +548,14 @@ scenarios =
         outcome ← SurfaceFree.runTable (consentBackend consent) journal
         pure (SurfaceFree.tableSpec outcome, section "The GRS-7 texture table record" (SurfaceFree.tableSection outcome))
   , Scenario
+      "target-to-texture"
+      "initializes a TextureImage via a one-time batch, then in Frame 1 and overlapping in-flight Frames 2 and 3 renders distinct asymmetric sRGB quadrant patterns into one reusable ColorTarget, copies it on the GPU via copyTargetToTexture into the reusable TextureImage, samples it in Pass 2 of the same batch into a final target, reads back only the final outputs, exercises refused/discarded recordings, and releases cleanly with synchronization validation reporting nothing"
+      False
+      Nothing
+      $ \consent journal _ → do
+        outcome ← SurfaceFree.runTargetToTexture (consentBackend consent) journal
+        pure (SurfaceFree.targetToTextureSpec outcome, section "The #867 target-to-texture copy record" (SurfaceFree.targetToTextureSection outcome))
+  , Scenario
       "r2d16-shader-samplers"
       "draws four instances of one two-texel texture in a single draw call of a frame-less batch of a surface-free session, through a shader-sampled table layout and no selected sampler: one instance with nearest/clamp-to-edge, one with linear/clamp-to-edge, one with sampler index 7 and one with 3, reads the target back, and checks that the nearest instance reads the texel exactly, the linear one the blend within one step, and index 7 as sampler 3, with validation reporting nothing"
       False

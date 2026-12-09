@@ -61,6 +61,10 @@
 -- the consumer moved to its 'TransferRead' use whole into a readback buffer,
 -- four bytes a pixel in the target's own byte order, tightly packed and
 -- unconverted, readable once the copying batch's submission has completed.
+-- 'copyTargetToTexture' copies mip level 0 of a 'ColorTarget' in
+-- 'TransferRead' into mip level 0 of a matching single-mip 'TextureImage' in
+-- 'TransferWrite' on the GPU, with no CPU readback or host wait, so a later
+-- pass in the same batch can sample it once both images return to rest.
 --
 -- = Depth attachments (GRS-10)
 --
@@ -412,6 +416,7 @@ module Hetoimasia.GPU.Vulkan.Native.Recording
   , draw
   , copyToReadback
   , copyTargetToReadback
+  , copyTargetToTexture
   , copyLevelToReadback
   , readbackBytesFor
 
@@ -626,6 +631,7 @@ import Hetoimasia.GPU.Vulkan.Native.Internal.Recording.Recorder
   , beginRenderingInto
   , bindPipeline
   , copyTargetToReadback
+  , copyTargetToTexture
   , copyLevelToReadback
   , copyToReadback
   , defaultDepthClear

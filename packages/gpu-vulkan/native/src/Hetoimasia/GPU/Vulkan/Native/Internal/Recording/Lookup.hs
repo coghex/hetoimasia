@@ -82,15 +82,16 @@ encodeVersion entries mapping =
 
 -- | Bring the table up to date, on the graphics owner's thread: write slot
 -- 0's placeholder once its upload has completed; complete every registered
--- texture whose upload has, writing its descriptor into its reserved slot;
+-- texture that is ready, writing its descriptor into its reserved slot;
 -- complete every pending swap whose replacement's upload has (GRS-9),
 -- writing the replacement's descriptor into its reserved slot and releasing
 -- the texture it replaces; end every pending swap whose replacement's upload
 -- ended without completing, releasing the replacement; and reclaim every
 -- retiring slot no live version maps, releasing its image unless a swap
 -- released it already. A texture is complete once the model holds it
--- initialized and no upload holds it any longer, which is its upload's
--- completion. A session with no table has nothing to do. Once the session
+-- initialized and no upload holds it any longer, whether an upload or a
+-- batch's transition from undefined initialized it. A session with no table
+-- has nothing to do. Once the session
 -- has failed, or while a diagnostic failure is pending, no descriptor is
 -- written — that is new work — so no swap completes: each fails once its
 -- upload has settled. Released textures are still reclaimed, which is

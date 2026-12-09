@@ -735,6 +735,20 @@ recordCommand commands = \case
         , imageOffset = Offset3D 0 0 0
         , imageExtent = Extent3D extent.extentWidth extent.extentHeight 1
         }
+  CommandCopyImage source destination extent →
+    copyImageUnsafe
+      commands
+      (Image source)
+      IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
+      (Image destination)
+      IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
+      ImageCopy
+        { srcSubresource = ImageSubresourceLayers {aspectMask = IMAGE_ASPECT_COLOR_BIT, mipLevel = 0, baseArrayLayer = 0, layerCount = 1}
+        , srcOffset = Offset3D 0 0 0
+        , dstSubresource = ImageSubresourceLayers {aspectMask = IMAGE_ASPECT_COLOR_BIT, mipLevel = 0, baseArrayLayer = 0, layerCount = 1}
+        , dstOffset = Offset3D 0 0 0
+        , extent = Extent3D extent.extentWidth extent.extentHeight 1
+        }
   CommandCopyBuffer source sourceOffset destination destinationOffset size →
     copyBufferUnsafe commands (Buffer source) (Buffer destination) BufferCopy {srcOffset = sourceOffset, dstOffset = destinationOffset, size = size}
   CommandCopyBufferToImage source offset image level row width height →

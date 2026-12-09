@@ -413,9 +413,11 @@ newtype Made = Made ResourceId
 instance Managed Made where
   managedResource (Made resource) = resource
 
--- | Register an uploaded texture (#342) with the table: answer its stable
--- handle, which resolves to slot 0's placeholder until the image's upload has
--- completed and to the image's own slot in versions published after that.
+-- | Register a texture with the table: answer its stable handle, which
+-- resolves to slot 0's placeholder until the model holds the image
+-- 'Initialized' with no active upload (whether initialized by an upload or by
+-- a batch's transition from undefined) and a clear-checkpoint refresh writes
+-- its descriptor, and to the image's own slot in versions published after that.
 -- The table holds the image from now on: releasing it directly is refused,
 -- and it is released only through its handle, once no live version maps its
 -- slot. Refused, before anything is held: a session with no table; an image
