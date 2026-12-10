@@ -11,6 +11,7 @@ import Control.Exception (evaluate)
 import Control.Monad (forM_)
 import Data.Kind (Type)
 import Hetoimasia.Terrain.Cell (materialIdString)
+import Hetoimasia.Terrain.Coordinate (RegionCoord (..))
 import Hetoimasia.Terrain.Generated
 import Test.Hspec
 import Test.Terrain.GeneratedFixtures
@@ -18,12 +19,15 @@ import Test.Terrain.Heap (Reach (..), reachBeside)
 
 spec ∷ Spec
 spec = describe "The size of a packed chunk" $ do
-  it "charges each fixture at least the bytes its packed chunk alone keeps alive, and at most the maximum" $ do
+  it "charges each fixture at least the bytes its packed chunk alone keeps alive, at most the maximum, and equal neighbouring stretches as one run" $ do
     onOneCapability
     forM_ packedFixtures $ \fx → do
       (bytes, charge) ← measured fx (\chunk reach → (reachBytes reach, packedChunkBytes chunk))
       putStrLn (fxName fx <> ": " <> show bytes <> " bytes on the heap, charged " <> show charge)
       (fxName fx, bytes, charge) `shouldSatisfy` (\(_, b, c) → b <= c && c <= maxPackedChunkBytes)
+    -- solid rock given as 32 equal stretches of one level a column: one run a column, as when given as one stretch
+    let split = (gSpec solidRock) {genChunk = \(RegionCoord _ _ rz) _ _ → if rz == 0 then replicate 32 (SolidStretch 1 Stone FullBlock) else []}
+    withSource split (\g → packedChunkBytes (pack g (0, 0, 0))) `shouldBe` onFixture (fixtureOf solidRock (0, 0, 0)) (\g → packedChunkBytes (pack g (0, 0, 0)))
 
   it "states a maximum of at most 20,480 bytes, which the chunk of 32 runs a column is charged" $ do
     maxPackedChunkBytes `shouldSatisfy` (<= 20480)

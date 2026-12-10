@@ -81,7 +81,8 @@ import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import Data.Word (Word16, Word32, Word8)
-import GHC.Exts (Int (..), indexWord16Array#, indexWord32Array#, newByteArray#, sizeofByteArray#, unsafeFreezeByteArray#, writeWord16Array#, writeWord32Array#)
+import GHC.Exts (ByteArray#, Int (..), Int64#, indexWord16Array#, indexWord32Array#, newByteArray#, sizeofByteArray#, unsafeFreezeByteArray#, writeWord16Array#, writeWord32Array#)
+import GHC.Int (Int64 (..))
 import GHC.ST (ST (..))
 import GHC.Word (Word16 (..), Word32 (..))
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..))
@@ -295,28 +296,39 @@ mkGenerated spec = do
 -- A code is 0 for air, and for a solid the material's position in the source's declared list times 16 plus its corner mask
 -- (1 to 15): 4,095 materials fit 12 bits. A chunk holds no material identifier; a read decodes a code through the source's own
 -- table, which every chunk of the source shares.
-data PackedChunk s = PackedChunk !RegionCoord {-# UNPACK #-} !ByteArray
+--
+-- Its fields are unlifted, so its layout does not depend on optimization: the region's three coordinates are held in the
+-- record itself, and the array is the record's one pointer, to the array's own heap object.
+data PackedChunk s = PackedChunk Int64# Int64# Int64# ByteArray#
 
 type role PackedChunk nominal
 
+-- | A packed chunk of a region and its array.
+packedChunk ∷ RegionCoord → ByteArray → PackedChunk s
+packedChunk (RegionCoord (I64# x) (I64# y) (I64# z)) (ByteArray bytes) = PackedChunk x y z bytes
+
 -- | The region a packed chunk is for.
 chunkRegion ∷ PackedChunk s → RegionCoord
-chunkRegion (PackedChunk region _) = region
+chunkRegion (PackedChunk x y z _) = RegionCoord (I64# x) (I64# y) (I64# z)
+
+-- | A packed chunk's array.
+chunkArray ∷ PackedChunk s → ByteArray
+chunkArray (PackedChunk _ _ _ bytes) = ByteArray bytes
 
 -- | The bytes of a chunk's array before its codes: the run starts and the code offsets of its 256 columns.
 indexBytes ∷ Int
 indexBytes = 256 * 4 + 256 * 2
 
--- | The bytes a chunk is charged beside its array's contents: the chunk record (a header and two fields), its region (a header
--- and three unboxed coordinates) and the array's own header and length, eight bytes each.
+-- | The bytes a chunk is charged beside its array's contents: the chunk record (a header, the array's pointer and the region's
+-- three coordinates) and the array's own header and length, eight bytes each.
 chunkHeaderBytes ∷ Int
-chunkHeaderBytes = 3 * 8 + 4 * 8 + 2 * 8
+chunkHeaderBytes = 5 * 8 + 2 * 8
 
 -- | The bytes a packed chunk is accounted at: 'chunkHeaderBytes' and its array, whose @1,536 + 2 * runs@ bytes are held in whole
 -- 8-byte words. It reads only the array's length. Everything the chunk alone keeps alive is inside it; the source's material
 -- table, which its reads share, is not.
 packedChunkBytes ∷ PackedChunk s → Int
-packedChunkBytes (PackedChunk _ (ByteArray bytes)) = chunkHeaderBytes + inWords (I# (sizeofByteArray# bytes))
+packedChunkBytes (PackedChunk _ _ _ bytes) = chunkHeaderBytes + inWords (I# (sizeofByteArray# bytes))
 
 -- | The largest charge of any chunk 'packChunk' accepts: one whose every column holds 32 runs.
 maxPackedChunkBytes ∷ Int
@@ -348,8 +360,9 @@ codesOf bytes index = indexBytes `div` 2 + fromIntegral (word16At bytes (512 + i
 -- | The run of a column holding a level of the chunk (0 to 31): its first level, its exclusive end and its code. It reads the
 -- column's run starts and one code.
 runAt ∷ PackedChunk s → Int → Int → (Int, Int, Word16)
-runAt (PackedChunk _ bytes) index local = (start, end, word16At bytes (codesOf bytes index + popCount upTo - 1))
+runAt chunk index local = (start, end, word16At bytes (codesOf bytes index + popCount upTo - 1))
   where
+    bytes = chunkArray chunk
     starts = startsOf bytes index
     through = maxBound `shiftR` (31 - local) ∷ Word32
     upTo = starts .&. through
@@ -360,8 +373,9 @@ runAt (PackedChunk _ bytes) index local = (start, end, word16At bytes (codesOf b
 -- | One column of a chunk, by its index @localX * 16 + localY@, as its runs from the bottom: each run's exclusive end, as an
 -- offset from the chunk's bottom, and its cell. They cover all 32 levels, and adjacent runs hold different cells.
 packedRuns ∷ GeneratedSource s → PackedChunk s → Int → [(Int, Cell)]
-packedRuns g (PackedChunk _ bytes) index = zip ends [codeCell g (word16At bytes (first + k)) | k ← [0 .. length ends - 1]]
+packedRuns g chunk index = zip ends [codeCell g (word16At bytes (first + k)) | k ← [0 .. length ends - 1]]
   where
+    bytes = chunkArray chunk
     starts = startsOf bytes index
     ends = [level | level ← [1 .. 31], testBit starts level] <> [32]
     first = codesOf bytes index
@@ -445,7 +459,7 @@ packChunk g region@(RegionCoord rx ry rz)
     chunkColumn = gsChunk g region
     columns ∷ Int → [PackedColumn] → Either ChunkFailure (PackedChunk s)
     columns !index acc
-      | index == 256 = Right $! PackedChunk region (encodeChunk (reverse acc))
+      | index == 256 = Right $! packedChunk region (encodeChunk (reverse acc))
       | otherwise = do
           let (lx, ly) = index `divMod` 16
               column = Column (AxisCoord (rx * 16 + fromIntegral lx)) (AxisCoord (ry * 16 + fromIntegral ly))
