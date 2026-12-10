@@ -730,7 +730,9 @@ in an arena of any source.
   until the job ends. That is today's model without chunks; it is #878, and
   WGS-17 and WGS-22 leave it as it is. The owner chose (2026-12-10) to count
   it there: a region a camera job is in counts at its stored maximum in
-  every state, as a held region does.
+  every state, as a held region does. #878 lands after WGS-17 and WGS-22 and
+  replaces the check they keep; a held chunk a camera job asked for and
+  keeps joins that count, and a region's record is reserved once.
 - Rejected: the rule with the views' chunks kept in WGS-17 (one larger
   slice); narrowing WGS-17 with no new rule (the gap stays).
 
