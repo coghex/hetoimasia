@@ -316,6 +316,20 @@ settleWith clearViews = go (500 ∷ Int)
         [] → Right m
         (problem : _) → Left problem
 
+-- | Retire every live arena, settle what that asks of the owner, and require every
+-- bank to hold nothing: no region, chunk, retained edit or record is left charged.
+retireEverything ∷ Model → Either String Model
+retireEverything m0 = do
+  m1 ← foldl retire (Right m0) [arenaId a | a ← modelArenas m0, arenaPhase a == ArenaLive]
+  m2 ← settleEverything m1
+  case [show b <> " " <> show (bankLedger m2 b) | b ← allBanks, ledgerOccupied (bankLedger m2 b) /= 0 || ledgerReserved (bankLedger m2 b) /= 0] of
+    [] → Right m2
+    (problem : _) → Left ("a bank is not empty after retirement: " <> problem)
+  where
+    retire acc a = acc >>= \m → case step m (RetireArena a) of
+      (m', Right _) → Right m'
+      (_, Left r) → Left ("retiring " <> show a <> " was refused: " <> show r)
+
 -- | Run a sequence; return the first failure and the event that caused it.
 runSequence ∷ [(Int, Int, Int)] → (Either String Model, Stats)
 runSequence = runSequenceWith pressure
@@ -376,7 +390,7 @@ nearSpec resident staging =
 runSequenceWith ∷ Limits → [(Int, Int, Int)] → (Either String Model, Stats)
 runSequenceWith limits seeds = go (newModel limits) seeds (Stats 0 0 0 0 0 0 0 0 0 0 0 0 0)
   where
-    go m [] st = (settleEverything m, st)
+    go m [] st = (settleEverything m >>= retireEverything, st)
     go m (s : rest) st =
       let event = eventFor m s
           (m', result) = step m event
