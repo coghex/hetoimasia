@@ -75,7 +75,7 @@ import Control.DeepSeq (NFData, deepseq)
 import Control.Monad.ST (runST)
 import Data.Array (Array, bounds, listArray, (!))
 import Data.Array.Byte (ByteArray (..), MutableByteArray (..))
-import Data.Bits (complement, countLeadingZeros, countTrailingZeros, popCount, setBit, shiftL, shiftR, testBit, (.&.), (.|.))
+import Data.Bits (clearBit, complement, countLeadingZeros, countTrailingZeros, popCount, setBit, shiftL, shiftR, (.&.), (.|.))
 import Data.Int (Int64)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
@@ -319,10 +319,11 @@ chunkArray (PackedChunk _ _ _ bytes) = ByteArray bytes
 indexBytes ∷ Int
 indexBytes = 256 * 4 + 256 * 2
 
--- | The bytes a chunk is charged beside its array's contents: the chunk record (a header, the array's pointer and the region's
--- three coordinates) and the array's own header and length, eight bytes each.
+-- | The bytes a chunk is charged beside its array's contents, eight bytes a word: the chunk record (a header, the array's pointer
+-- and the region's three coordinates) and the array's own header and length, with the two words a profiling runtime adds to
+-- each of the two headers, so the charge covers what a chunk keeps alive in either runtime.
 chunkHeaderBytes ∷ Int
-chunkHeaderBytes = 5 * 8 + 2 * 8
+chunkHeaderBytes = 8 * (5 + 2 + 2 * 2)
 
 -- | The bytes a packed chunk is accounted at: 'chunkHeaderBytes' and its array, whose @1,536 + 2 * runs@ bytes are held in whole
 -- 8-byte words. It reads only the array's length. Everything the chunk alone keeps alive is inside it; the source's material
@@ -373,12 +374,14 @@ runAt chunk index local = (start, end, word16At bytes (codesOf bytes index + pop
 -- | One column of a chunk, by its index @localX * 16 + localY@, as its runs from the bottom: each run's exclusive end, as an
 -- offset from the chunk's bottom, and its cell. They cover all 32 levels, and adjacent runs hold different cells.
 packedRuns ∷ GeneratedSource s → PackedChunk s → Int → [(Int, Cell)]
-packedRuns g chunk index = zip ends [codeCell g (word16At bytes (first + k)) | k ← [0 .. length ends - 1]]
+packedRuns g chunk index = go (clearBit (startsOf bytes index) 0) (codesOf bytes index)
   where
     bytes = chunkArray chunk
-    starts = startsOf bytes index
-    ends = [level | level ← [1 .. 31], testBit starts level] <> [32]
-    first = codesOf bytes index
+    -- one step a run: the lowest start left is where the run in hand ends
+    go later at
+      | later == 0 = [(32, codeAt at)]
+      | otherwise = (countTrailingZeros later, codeAt at) : go (later .&. (later - 1)) (at + 1)
+    codeAt at = codeCell g (word16At bytes at)
 
 -- | A column of a chunk as packing makes it: its run starts, its codes from the bottom up and how many.
 data PackedColumn = PackedColumn !Word32 [Word16] !Int
