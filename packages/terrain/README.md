@@ -437,8 +437,7 @@ fixed and conservative; it is an admission figure, not heap or process memory:
 
 Counts are taken by traversals that stop one past a bound, and the total is an
 `Integer`, so a limit is decided before any record is validated or stored and an
-oversized or endless definition costs work bounded by the limit. Each bound is
-tested accepting exactly at the limit and refusing one past it.
+oversized or endless definition costs work bounded by the limit.
 
 ## Queries
 
@@ -1687,11 +1686,9 @@ and the live offload protocol (TRA-4) are not here.
 
 ### Growth
 
-Absolute depth and gap width do not cause proportional allocation or traversal.
-The routine suite proves it with structural counts (known segments and cells)
-and by measuring allocation at two widely separated depths and gap widths with
-`GHC.Stats`, which separates a change in growth rate from a constant factor; no
-wall-clock threshold is asserted.
+The routine suite counts the known segments and cells of four demands as far
+as 2^60 levels apart: each makes its own segment, and no cell between them is
+materialized.
 
 ### Measurement
 
@@ -1745,7 +1742,10 @@ deadline or clock is read.
 constructor and fields are private, so a validated figure cannot be rewritten by
 record update. A limit that is zero or negative (`LimitNotPositive`) or above its
 ceiling, 2^40 (or the region's 16, 16 and 32 for the extent), is refused by field
-and never clamped.
+and never clamped. The one figure that may be zero is the chunk figure
+(`specChunkBytes`, read back with `limitChunkBytes`): the most a region's generated chunk
+occupies packed, which every reserve below charges; zero means there are no chunks, and a
+demand that asks for one is then `Invalid (ChunksDisabled ...)`.
 
 **Capacity is guaranteed by configuration, not decided per request, for explicit
 requests.** The limits carry the explicit request caps, and `mkLimits` refuses a
@@ -1796,9 +1796,8 @@ a reserve of room, not a race: camera admission and hold acquisition are refused
 (busy) unless the resident bytes the camera side keeps out of explicit reach stay
 within the bank less the explicit resident minimum (`limitExplicitResidentBytes`).
 Those bytes are every held region charged at its stored maximum (a pinned region can
-grow and cannot be evicted) plus, for each region with a job only views need, the
-detail it holds and the job's reservation (finite work, but not reclaimable while it
-is queued or running).
+grow and cannot be evicted) plus camera work's reservations and the detail of the
+regions it is in (finite work, but not reclaimable while it is queued or running).
 
 | Camera holding | Reclaimable by an explicit request? | Worst case kept out of explicit reach |
 | --- | --- | --- |
@@ -1809,6 +1808,14 @@ is queued or running).
 | Load-job slots | Dispatch is foreground first | no reservation needed |
 
 Camera work never takes a region anyone holds an interest in.
+
+A job is camera work from the camera admission that creates or shares it until it ends. A
+camera admission shares every live job the view's interest needs, and a view's interest whose
+cells are neither resident nor loaded by a live camera job is dropped and its region pending
+again, after every step. The share counts camera work's reservations, chunk reservations
+included, its scratch with chunk staging, and the detail of the regions it is in with the
+held chunks that camera-work asking jobs keep (`modelCameraCount`). Only a camera admission
+and a hold acquisition raise what the share must hold beyond them.
 
 The explicit caps are validated from the request alone, independent of the model's
 state:
@@ -1840,13 +1847,13 @@ exact integer arithmetic):
 
 | Bank | Worst-case footprint it must hold |
 | --- | --- |
-| Resident | the most of: a query's regions, a removal; each region may already hold its stored maximum and then load the largest job beyond it (a removal: the stored maximum, one cell's 148 and its 66 of growth). Camera work and holds leave this much out of their reach. Beside it, the largest camera unit: the largest hold (its regions at the stored maximum) or one region's camera job (the stored maximum plus the largest job), whichever is larger |
-| Staging | the most of: a query (command 128 + 32 per region, an interest and the scratch of the whole extent for each region), a removal (command, its 576 and one cell's scratch) and a handoff duplicate of a region at its stored maximum; this is the headroom camera work and holds leave free. Beside it the larger of the largest hold's records (64 per region) and one camera region (a one-region description, its interest and its scratch) |
+| Resident | the most of: a query's regions, a removal; each region of a query may already hold its stored maximum and then load the largest job beyond it and its chunk at the chunk figure (a removal: the stored maximum, one cell's 148 and its 66 of growth). Camera work and holds leave this much out of their reach. Beside it, the largest camera unit: the largest hold (its regions at the stored maximum) or one region's camera job (the stored maximum, the largest job and the chunk figure), whichever is larger |
+| Staging | the most of: a query (command 128 + 32 per region, an interest, the scratch of the whole extent and the chunk figure for each region), a removal (command, its 576 and one cell's scratch) and a handoff duplicate of a region at its stored maximum; this is the headroom camera work and holds leave free. Beside it the larger of the largest hold's records (64 per region) and one camera region (a one-region description, its interest, its scratch and the chunk figure: `limitCameraRegionStagingBytes`) |
 | Edit | one cell edit's retained growth, 72 (a split inside a run of another tag is two new runs of 24; the first edit of a column is one run and its 48-byte entry) |
 | Load jobs | one: a slot is taken at dispatch |
 
-These minimums are those of one edited cell. An edit may also write two cells, in one region or two (`SubmitReplacement`): each cell
-reserves a removal's figures, and two cells are admitted only under limits whose edit bank and explicit reserve hold both
+A chunk figure of zero gives each bank the figures it had before chunks. These minimums are those of one edited cell. An edit may also write two cells, in one region or two (`SubmitReplacement`): each cell
+reserves a removal's figures, and two cells are admitted only under limits whose edit bank and explicit reserve, reckoned with a chunk figure of zero, hold both
 (`limitEditCells`), whatever the query cap; other limits answer `Invalid (EditTooLarge ...)`. `defaultLimits` holds two.
 
 `defaultLimits` is the approved initial CPU profile, sized for a normal laptop
@@ -1865,15 +1872,16 @@ reserves a removal's figures, and two cells are admitted only under limits whose
 | Regions in a stored camera description (structural maximum) | 16,384 |
 | Region extent (columns, rows, levels) | 16 x 16 x 32 |
 | Aging threshold (dispatches an eligible job may be passed over) | 8 |
+| Generated chunk figure | 18,008 (`maxPackedChunkBytes`) |
 
 Their worst cases (computed in the tests): a region stores at most 299,264 bytes at
-that extent and its largest job reserves 421,888 more, so a 257-region query needs
-185,336,064 of the 268,435,456 resident bytes and 62,198,240 of the 134,217,728
-staging bytes (command 128 + 32 x 257, an interest each, and 241,920 of scratch per
-region), which camera work and holds leave free, plus 242,176 for one camera region or
+that extent, its largest job reserves 421,888 more and its chunk 18,008, so a 257-region query needs
+189,964,120 of the 268,435,456 resident bytes and 66,826,296 of the 134,217,728
+staging bytes (command 128 + 32 x 257, an interest each, and 241,920 of scratch and the chunk per
+region), which camera work and holds leave free, plus 260,184 for one camera region or
 16,384 for the records of the largest hold (256 regions), and 76,611,584 resident bytes
 for the held regions at their stored maximum (larger than one region's camera job,
-721,152): 261,947,648 of the 268,435,456 in all; a removal needs 72 edit bytes of 67,108,864; a query needs one
+739,160): 266,575,704 of the 268,435,456 in all; a removal needs 72 edit bytes of 67,108,864; a query needs one
 load-job slot of 128. These are engineering defaults for the initial profile, not
 measured capacity.
 
@@ -1901,6 +1909,8 @@ Each cost category is assigned to exactly one bank or slot:
 | The pending latest-value camera description of a view | Staging | 128 + 64 per region named |
 | Removal staging (the decoded segment, 128, its rebuilt copy, 68, the overlay at the tagged-run figure, 216, and the settlement, 160) | Staging | 576 |
 | Temporary duplicate during a handoff | Staging | supplied by the owner |
+| A held generated chunk, beside its region's detail | Resident | the packed bytes its first used completion reported (more than zero, at most the chunk figure) |
+| A job that loads a chunk | Resident and staging | the chunk figure in each, beside its cells' figures; a job that loads the chunk and no cell, the chunk figure and 256 + the chunk figure |
 | Internal load jobs (taken at dispatch, held until completion or acknowledgement); accepted commands; pins of one view | Slots | one each |
 
 A region count or payload-only estimate is never enough: because region
@@ -1977,6 +1987,27 @@ a running job nobody needs is marked cancelling and keeps its scratch and reside
 reservation until its completion or acknowledgement is reported, and its result is
 dropped.
 
+**Generated chunks.** A demand says whether it asks for its region's chunk; a camera
+description that asks is `Invalid (CameraAsksChunk ...)` (views ask for none). The chunk
+is one more item beside the cells, with no job of its own: a job created for an asking
+demand while the chunk is not held loads it, reserving the chunk figure in the resident
+bank (funded like the cells) and in staging, and several may load it at once. A demand
+whose cells are all resident or loading and whose chunk is absent, not being released and
+loaded by no live job gets a job that loads the chunk and no cell. `Dispatched` says whether
+its job loads the chunk. The first used completion makes the chunk held at the bytes it
+reports, and every other job's resident chunk reservation returns, from the credits it awaits
+first: a job left awaiting nothing is queued and in `reportFunded`, unless the step dropped
+it. A job's chunk staging returns only when it ends. A report above the chunk figure, or an
+empty one that would make the chunk held, is a contract failure; a discarded result's report
+is not read. A job is needed while the chunk is not held, it loads it and an interest asks for
+it, and the one rule that drops unneeded jobs runs after every step (`Published` lists those
+dropped and those now cancelling). A failure also drops the callers waiting for a chunk that
+no live job loads after it; a commit reports the owners left asking for something neither held
+nor loaded, chunk included, and leaves a held chunk as it is. A held chunk is kept by an
+interest that asked for it and by a live (waiting, queued or running) asking job, and by
+nothing else: a region may hold its chunk and no detail, listed by `modelRegions` with an empty
+coverage and charged the chunk alone. Holds, handoffs and edits keep detail, never a chunk.
+
 ### Content revisions
 
 A request names the arena's current revision or is stale. Revisions change only at an
@@ -2019,11 +2050,12 @@ transition is held to them:
 * no resident region over the most its extent allows (`RegionOverMaximum`);
 * what the camera side keeps out of explicit reach within the camera share of the
   resident bank (`CameraResidentOverShare`): every held region at its stored maximum
-  plus the reservations of the jobs created for camera views, held regions' jobs
-  included, and, for an admission, the detail of the regions those jobs enter;
+  plus the reservations of camera work, held regions' jobs included, and, for an
+  admission or a hold, the detail of the regions camera work is in and the held chunks
+  its asking jobs keep;
 * what the camera side uses of the staging bank within the camera share
   (`CameraStagingOverShare`): view descriptions, view interests, hold records and
-  camera job scratch.
+  camera work's scratch and chunk staging.
 
 An admission (`planAdmission`) and a hold (`AcquireHold`) are tested against the state
 they would produce (`admissionCheck`) and are busy if it would break a rule; an owner's
@@ -2058,8 +2090,16 @@ A resident region may be chosen as a victim only when it has no interest, no hol
 (borrower or publication pin; a copied hold protects nothing), no job, no unsettled changes and no handoff in
 flight, and its arena is live. The one exception is for explicit requests: a region
 only a camera view has an interest in may be taken (the interest is dropped and the
-view's demand for it is pending again), because camera work is best effort. Candidates are taken in least-recently-used order of
-the logical clock, ties by arena and region. Retained edits are never evicted. After
+view's demand for it is pending again), because camera work is best effort. A whole
+victim gives up its detail and its chunk together. A chunk nothing keeps is a candidate to go
+alone wherever its region is not taken whole: a region an admission names, a region whose
+detail is kept, a region with a chunk and no detail. Candidates, whole and alone, are taken in
+one least-recently-used order of the logical clock (a chunk is used when it is made held and
+whenever its region is), ties by arena and region, judged with the admission's own interests in place;
+`admissionVictims` names whole victims and `admissionChunkVictims` the chunks that go alone.
+While a chunk's release is pending a demand that asks for it is `Busy (ChunkEvicting ...)`,
+its detail stays in use, the region is no candidate and its arena's retirement waits for the
+release. Retained edits are never evicted. After
 a removal commits, its region stays protected (dirty) until a handoff transfers its
 changes: the transfer reserves its duplicate in staging, a confirmed transfer needs
 no new edit allocation because the retained bytes were funded at the removal, and a
@@ -2082,7 +2122,7 @@ demand.
 ### Arena retirement
 
 `RetireArena` takes an incarnation the owner supplies. It withdraws that
-incarnation's requests, interests and camera demand; its resident, staging and
+incarnation's requests, interests and camera demand; its resident (held chunks included), staging and
 retained-edit charges become releasable only after its in-flight jobs, borrowers,
 pins and handoffs acknowledge, and after the owner has reported the release of every
 region of it that was committed as another admission's victim (that credit funds the
@@ -2168,8 +2208,9 @@ unavailable, never air), and tie portals back to point and ray results. The sour
 storage and query examples compare the library with an independent naive model
 (`Test.Terrain.Model`) that scans every record for every level and shares no code
 with the library, and with literals; the encoding examples assert the approved
-payload table. The suite is built with `-with-rtsopts=-T` for the growth
-examples, and an example that finds the statistics disabled fails. No example's
+payload table. The suite is built with `-with-rtsopts=-T` for the allocation
+checks of the connectivity bounds and discovery examples, which read the
+runtime's statistics; an example that finds them disabled fails. No example's
 expected value is produced by the code it checks. `Test.Support.ExternalClient`
 compiles a client outside the package: three must link and run, and every attempt
 to name a private constructor, forge a value from one, rewrite a validated limit or
