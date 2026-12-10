@@ -7,8 +7,9 @@ decided what world generation should be. The first decision is the split: what
 belongs in hetoimasia, a generic engine, and what belongs in Widdershins, the
 game. This document says what exists, what the goal still needs, the four ways
 to split that were compared, and the split the owner chose on 2026-12-06 (D-1
-to D-19), with how held chunks are paid for (D-20, 2026-12-10). It approves no
-cap, budget or issue, and does not design the generator.
+to D-19), with how held chunks are paid for and how many workers generate
+(D-20 and D-21, 2026-12-10). It approves no cap, budget or issue, and does not
+design the generator.
 
 Design state: `ready for issue processing`
 
@@ -29,7 +30,8 @@ concrete precondition
 - [ ] WGS-9. Move the terrain kernel's suites onto function ground
 - [x] WGS-16. Pack a generated chunk into a small, stated number of bytes — [#871]
 - [x] WGS-17. Charge held and waiting chunks in the residency model — [#872]
-- [ ] WGS-4. Open, read and load an arena over a generator
+- [x] WGS-4. Open, read and load an arena over a generator — [#873]
+- [x] WGS-18. Surface reads, views and borrowed snapshots over a function arena — [#874]
 - [ ] WGS-13. Run the reveal chain when a chunk loads
 - [ ] WGS-5. Edit generated ground
 - [ ] WGS-10. Move the terrain service's suites onto function ground
@@ -684,6 +686,15 @@ with its loaded region even when pinned (the resident bank rises by at least
 column read drops from 8,192 levels to about 5,150); a cap on what a generator
 may answer for a chunk.
 
+### D-21. Two generation workers by default
+
+Owner, 2026-12-10, settling the count D-10 left to WGS-4. The terrain service
+runs two generation workers by default; the count is configurable and at
+least one. A chunk call that never returns holds its worker, so two is the
+least under which other loading keeps moving. Rejected: four by default (a
+view's chunks arrive faster, and four game calls may run at once); a count
+tied to the machine's cores.
+
 ## Open questions
 
 ### Q-1. Who makes the untouched ground?
@@ -858,18 +869,17 @@ Arc-level signals; issue acceptance is written during processing.
 ## Delivery plan
 
 Order: WGS-1 can land at any time, and WGS-8 as soon as #836 has merged (see
-below). WGS-2, WGS-12, WGS-3, WGS-14, WGS-15, WGS-16, WGS-17, WGS-4, WGS-13
-and WGS-5 are the critical path, in order; WGS-16, WGS-17 and WGS-4 need
-neither WGS-14 nor WGS-15 and can run beside them. Each suite migration
-(WGS-9, WGS-10, WGS-11) follows the
-slices that
-give its package function support. WGS-6 and WGS-7 follow WGS-5 and are
+below). WGS-2, WGS-12, WGS-3, WGS-14, WGS-15, WGS-16, WGS-17, WGS-4, WGS-18,
+WGS-13 and WGS-5 are the critical path, in order; WGS-16, WGS-17, WGS-4 and
+WGS-18 need neither WGS-14 nor WGS-15 and can run beside them. Each suite
+migration (WGS-9, WGS-10, WGS-11) follows the slices that give its package
+function support. WGS-6 and WGS-7 follow WGS-5 and are
 independent of each other. Every intermediate state is coherent: until WGS-13
 no load reveals covered air, which stays unknown, and until WGS-5 an edit of a
 function arena is refused with a typed error. Slice identifiers are stable;
 WGS-8 to WGS-11 were added by D-8, WGS-12 and WGS-13 by D-13, WGS-14 by the
-split of WGS-3, WGS-15 by the split of WGS-14, and WGS-16 and WGS-17 by the
-split of WGS-4, and all sit in work order, not numeric order.
+split of WGS-3, WGS-15 by the split of WGS-14, and WGS-16, WGS-17 and WGS-18
+by the splits of WGS-4, and all sit in work order, not numeric order.
 
 Interaction with the shape retirement in flight (#837, then #838, then #836),
 for the manager's ordering:
@@ -1236,31 +1246,65 @@ for the manager's ordering:
 
 ### WGS-4. Open, read and load an arena over a generator
 
-> Narrowed at processing (manager sign-off, 2026-12-10): packing a chunk
-> compactly is WGS-16, the residency model's charges are WGS-17, and this
-> slice is the service.
+> Filed as #873. Narrowed twice at processing (manager sign-off,
+> 2026-12-10): packing a chunk compactly is WGS-16, the residency model's
+> charges are WGS-17, and surface reads, views and borrowed snapshots are
+> WGS-18. Until their slices those three, the edits, knowledge reads and
+> regional snapshots are refused over a function arena.
 
-- **Outcome:** a native host opens an arena over a generator; views load its
-  chunks and reads answer over it, with generation off the owner thread.
+- **Outcome:** a native host opens an arena over a generator; cell and column
+  reads load its chunks and answer over it, with generation off the owner
+  thread.
 - **Scope:** the open; generation as bounded work on workers, one chunk at a
-  time, and the one path to generated ground (D-10); chunk loads, eviction and
-  reload inside the existing budgets (D-17, D-20); cell, column and surface
-  reads; the typed failure of solid above the sky level or a throwing function
-  (D-11, D-15); the typed refusal of an edit until WGS-5.
+  time, and the one path to generated ground (D-10, D-21); the loads a cell
+  and a column read need, a victim region's chunk dropped and rebuilt inside
+  the existing budgets (D-17, D-20); the typed failure of solid above the sky
+  level or a throwing function (D-11, D-15); cancellation and close, with a
+  call in flight or none; the typed refusal of what later slices add.
 - **Phase:** 3
 - **Depends on:** WGS-3, WGS-16, WGS-17
 - **Ordering:** `critical path`
-- **Relevant decisions:** D-1, D-4, D-10, D-11, D-15, D-17, D-20
-- **Acceptance signals:** the open settles with no call of the function; a
-  counting generator shows calls only for ground a view or read needed and
-  none on the owner thread; a view crossing more ground than the resident
-  bank holds keeps the bank within its figure; an evicted chunk reloads equal;
-  solid above the sky level, and a throwing function, fail that load or read
-  with a typed error and the arena stays readable; a generator call that does
-  not return delays only work that needs its chunk; close and cancellation
-  with generation in flight release every credit.
-- **Out of scope:** edits, snapshots, the render input, Lua, saves; revealing
-  covered air (WGS-13).
+- **Relevant decisions:** D-1, D-4, D-10, D-11, D-15, D-17, D-20, D-21
+- **Acceptance signals:** the open settles with no call of either function; a
+  counting generator shows calls only for ground a read needed and none off
+  the generation workers; reads over more regions than the resident bank
+  holds keep the bank within its figure, and a dropped chunk reloads equal;
+  solid above the sky level, and a throwing function, fail that read with a
+  typed error and the arena stays readable; a generator call that does not
+  return delays only work that needs its chunk; close and cancellation with
+  generation in flight release every credit.
+- **Out of scope:** surface reads, views and borrowed snapshots (WGS-18);
+  edits, regional snapshots, the render input, Lua, saves; revealing covered
+  air (WGS-13).
+- **Open questions:** `None`; D-17 carries a stop rule on the budgets.
+
+### WGS-18. Surface reads, views and borrowed snapshots over a function arena
+
+> Filed as #874. Split from WGS-4 at processing (manager sign-off,
+> 2026-12-10). A region of a view needs its chunk when it lies between the
+> generator's stated levels, so setting a view's demand calls no function of
+> the game; a borrowed snapshot works as over a recipe.
+
+- **Outcome:** over a function arena a surface read walks down to the ground,
+  views load chunks as best-effort camera work, and a borrowed snapshot pins
+  loaded detail.
+- **Scope:** the surface read's walk, one chunk at a time, admitted again for
+  each chunk and waiting while the model is busy; a view's demand and its
+  failed regions; `withSnapshot`, and a pinned region's chunk dropped alone
+  and rebuilt (D-20).
+- **Phase:** 3
+- **Depends on:** WGS-4, WGS-17
+- **Ordering:** `critical path`
+- **Relevant decisions:** D-4, D-10, D-15, D-17, D-20
+- **Acceptance signals:** a surface read down a shaft several chunks deep
+  answers under limits that hold one chunk; a counting generator shows a
+  view's calls only for regions between the stated levels, none when the
+  demand is set; a view crossing more ground than the resident bank holds
+  keeps the bank within its figure; a view over a failing chunk reports that
+  region failed and loads the rest; a pinned region's chunk is dropped alone,
+  its snapshot still answers, and the chunk reloads equal.
+- **Out of scope:** the open, the workers and the failures (WGS-4); edits,
+  regional snapshots, the render input, Lua; revealing covered air (WGS-13).
 - **Open questions:** `None`; D-17 carries a stop rule on the budgets.
 
 ### WGS-13. Run the reveal chain when a chunk loads
@@ -1273,7 +1317,7 @@ for the manager's ordering:
   the sideways comparison fetch that is not a load (D-14); the store's records
   for pockets and their joins; knowledge reads and status over them.
 - **Phase:** 3
-- **Depends on:** WGS-15, WGS-4
+- **Depends on:** WGS-15, WGS-18
 - **Ordering:** `critical path`
 - **Relevant decisions:** D-10, D-12, D-13, D-14, D-15
 - **Acceptance signals:** a view over a cave mouth reveals the cave to its
