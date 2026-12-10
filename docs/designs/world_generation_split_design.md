@@ -27,7 +27,10 @@ concrete precondition
 - [x] WGS-3. Give a generated source its connectivity and discovery — [#852]
 - [x] WGS-14. Process a chunk: join its pockets across faces and follow revealed air up and down — [#857]
 - [x] WGS-15. Let hidden space that becomes known ask for the chunks above and below it — [#862]
-- [ ] WGS-9. Move the terrain kernel's suites onto function ground
+- [x] WGS-9. Keep the read, change and resident-detail examples that matter on function ground — [#875]
+- [ ] WGS-19. Move the discovery harness and the first discovery examples onto function ground
+- [ ] WGS-20. Move the discovery examples about retained changes onto function ground
+- [ ] WGS-21. Move the discovery closure examples and delete the last recipe examples of the kernel's suite
 - [x] WGS-16. Pack a generated chunk into a small, stated number of bytes — [#871]
 - [x] WGS-17. Charge held and waiting chunks in the residency model — [#872]
 - [x] WGS-4. Open, read and load an arena over a generator — [#873]
@@ -445,7 +448,12 @@ of the first revision.
   other terrain test moves onto a function for its ground, as its path gains
   function support. (Amended by the owner, 2026-12-10: none was disabled.
   The suite migrations WGS-9, WGS-10 and WGS-11 delete these examples
-  instead, each listed in its pull request.)
+  instead, each listed in its pull request. The same day the owner narrowed
+  "every other test moves": the suites are over-tested, so tend towards
+  deleting. An example moves only when it guards behaviour nothing else
+  covers over function ground. One that only holds because of the recipe's
+  own form, a duplicate, a near-duplicate or a variant that exists for a
+  recipe feature is deleted and listed with its reason.)
 - No slice uses the recipe as its yardstick. Each proves its outcomes against
   values its tests state.
 
@@ -860,8 +868,10 @@ Arc-level signals; issue acceptance is written during processing.
   reported, never asserted.
 - No test is disabled. An example whose subject is the recipe is deleted by
   the suite migration of its package and listed in that pull request with its
-  reason (D-8 as amended). The validation catalog and the quruntul adapter
-  stay in step with the examples that remain.
+  reason (D-8 as amended). Of the others, a migration moves only an example
+  that guards behaviour nothing else covers over function ground, and deletes
+  the rest, each listed with its reason. The validation catalog and the
+  quruntul adapter stay in step with the examples that remain.
 - Each slice updates the contract it changes (`T`, `R`, the Lua and render
   READMEs) and lands it with `docs-push`. No save format, migration or
   persisted compatibility is involved: the edit file is session-only.
@@ -872,14 +882,16 @@ Order: WGS-1 can land at any time, and WGS-8 as soon as #836 has merged (see
 below). WGS-2, WGS-12, WGS-3, WGS-14, WGS-15, WGS-16, WGS-17, WGS-4, WGS-18,
 WGS-13 and WGS-5 are the critical path, in order; WGS-16, WGS-17, WGS-4 and
 WGS-18 need neither WGS-14 nor WGS-15 and can run beside them. Each suite
-migration (WGS-9, WGS-10, WGS-11) follows the slices that give its package
-function support. WGS-6 and WGS-7 follow WGS-5 and are
+migration (WGS-9 and WGS-19 to WGS-21, WGS-10, WGS-11) follows the slices
+that give its package function support; WGS-19 to WGS-21 follow WGS-9 in
+order. WGS-6 and WGS-7 follow WGS-5 and are
 independent of each other. Every intermediate state is coherent: until WGS-13
 no load reveals covered air, which stays unknown, and until WGS-5 an edit of a
 function arena is refused with a typed error. Slice identifiers are stable;
 WGS-8 to WGS-11 were added by D-8, WGS-12 and WGS-13 by D-13, WGS-14 by the
-split of WGS-3, WGS-15 by the split of WGS-14, and WGS-16, WGS-17 and WGS-18
-by the splits of WGS-4, and all sit in work order, not numeric order.
+split of WGS-3, WGS-15 by the split of WGS-14, WGS-16, WGS-17 and WGS-18
+by the splits of WGS-4, and WGS-19, WGS-20 and WGS-21 by the split of WGS-9,
+and all sit in work order, not numeric order.
 
 Interaction with the shape retirement in flight (#837, then #838, then #836),
 for the manager's ordering:
@@ -912,7 +924,8 @@ for the manager's ordering:
 > whose subject is the recipe (recipe validation and limits, the up-front
 > connectivity pass, Lua's recipe-table decoding) is deleted in the slice
 > that migrates its suite and listed in that pull request; every other
-> example moves onto a function.
+> example moves onto a function, or, as the owner narrowed it the same day,
+> is deleted when something else already covers it (see D-8).
 
 - **Outcome:** the recipe is marked frozen and unsupported, and no enabled test
   has it as its subject.
@@ -1172,23 +1185,87 @@ for the manager's ordering:
   no figure moves, and if WGS-13's measurement of bytes per revealed chunk
   shows ordinary play needs more, the figure goes to the owner.
 
-### WGS-9. Move the terrain kernel's suites onto function ground
+### WGS-9. Keep the read, change and resident-detail examples that matter on function ground
 
-- **Outcome:** every example of `hetoimasia-terrain`'s suites stands on a
-  function source.
-- **Scope:** the query, changes, resident-detail, residency and discovery
-  examples that used a recipe as their ground move onto a function; a sealed
-  space a fixture authored in its recipe is carved by the model's edits
-  instead; the examples whose subject is the recipe (its validation and
-  limits, the up-front connectivity pass) are deleted (D-8 as amended).
+> Filed as #875. Processing found the kernel's suite too large for one
+> reviewable pull request (about 19,800 lines in 40 modules) and split it:
+> this slice takes the read side, WGS-19 to WGS-21 the discovery and
+> connectivity modules. It follows the owner's rule of 2026-12-10 (D-8 as
+> amended).
+
+- **Outcome:** the read, retained-change and resident-detail examples of
+  `hetoimasia-terrain`'s suite that guard behaviour nothing else covers stand
+  on a function source; the rest are gone.
+- **Scope:** the modules of queries and removals, tagged replacements, exact
+  replacement cells, the packed overlay, resident detail, residency over the
+  data layer, growth, corner cells and the one recipe example of packed
+  storage; all of the recipe's own definition examples are deleted; the
+  independent test model gains a reading of function ground.
 - **Phase:** 2
 - **Depends on:** WGS-2, WGS-12, WGS-3, WGS-8
 - **Ordering:** `not on the critical path`
 - **Relevant decisions:** D-8
-- **Acceptance signals:** no example of the package builds a recipe; every
-  example present before the slice is present after it and passes on a
-  function, or is deleted as recipe-subject and listed in the pull request
-  with its reason.
+- **Acceptance signals:** none of those modules builds a recipe; the pull
+  request lists every example they held with what became of it (moved, or
+  deleted with its reason) and the counts; every behaviour they guarded that
+  is not a property of the recipe keeps at least one example over function
+  ground; no library file changes.
+- **Out of scope:** new behaviour; the discovery and connectivity modules
+  (WGS-19 to WGS-21); the service's suites; changing or removing the recipe's
+  code.
+- **Open questions:** `None`
+
+### WGS-19. Move the discovery harness and the first discovery examples onto function ground
+
+- **Outcome:** the discovery suite's shared harness builds its ground from a
+  function, and the first discovery examples stand on it.
+- **Scope:** the discovery harness and oracle read function ground and hold
+  chunks; the examples of the main discovery group and of discovery by
+  region are moved or deleted under the owner's rule (D-8 as amended), the
+  groups "discovery over a function source" and "processing a chunk"
+  counting as cover; a sealed space a fixture authored in its recipe is
+  carved by the model's edits instead.
+- **Phase:** 2
+- **Depends on:** WGS-9, WGS-14
+- **Ordering:** `not on the critical path`
+- **Relevant decisions:** D-8
+- **Acceptance signals:** those modules build no recipe; the pull request
+  lists every example they held with what became of it and the counts; every
+  behaviour they guarded that is not a property of the recipe keeps at least
+  one example over function ground; no library file changes.
+- **Out of scope:** new behaviour; the other discovery modules; the
+  connectivity modules.
+- **Open questions:** `None`. If its survey shows that the owner's rule
+  leaves little enough to move, processing merges it with WGS-20 before
+  filing.
+
+### WGS-20. Move the discovery examples about retained changes onto function ground
+
+- **Outcome:** the discovery examples about narrowing and replacement that
+  guard behaviour nothing else covers stand on a function source.
+- **Scope:** the discovery narrowing and discovery replacement modules, moved
+  or deleted under the owner's rule (D-8 as amended), on WGS-19's harness.
+- **Phase:** 2
+- **Depends on:** WGS-19
+- **Ordering:** `not on the critical path`
+- **Relevant decisions:** D-8
+- **Acceptance signals:** as WGS-19's, for these modules.
+- **Out of scope:** new behaviour; the closure and connectivity modules.
+- **Open questions:** `None`
+
+### WGS-21. Move the discovery closure examples and delete the last recipe examples of the kernel's suite
+
+- **Outcome:** no example of `hetoimasia-terrain`'s suites builds a recipe.
+- **Scope:** the discovery closure module, moved or deleted under the owner's
+  rule (D-8 as amended); the examples of the up-front connectivity pass and
+  its bounds, the recipe examples of the storage-compatibility and opacity
+  modules, and the recipe side of the harness and the test model are deleted.
+- **Phase:** 2
+- **Depends on:** WGS-20
+- **Ordering:** `not on the critical path`
+- **Relevant decisions:** D-8
+- **Acceptance signals:** as WGS-19's, for these modules; and no file of the
+  package's test suites builds a recipe or imports the recipe's module.
 - **Out of scope:** new behaviour; the service's suites; changing or removing
   the recipe's code.
 - **Open questions:** `None`
@@ -1374,9 +1451,9 @@ for the manager's ordering:
 - **Ordering:** `not on the critical path`
 - **Relevant decisions:** D-8
 - **Acceptance signals:** no example of the package opens a recipe arena;
-  every example present before the slice is present after it and passes on a
-  function arena, or is deleted as recipe-subject and listed in the pull
-  request with its reason.
+  every example present before the slice is moved onto a function arena or
+  deleted under the owner's rule (D-8 as amended), and listed in the pull
+  request with what became of it.
 - **Out of scope:** new behaviour; changing or removing the recipe's code.
 - **Open questions:** `None`. If the suite is too large for one reviewable
   pull request, processing splits this slice by suite before filing.
@@ -1432,8 +1509,8 @@ for the manager's ordering:
 - **Ordering:** `not on the critical path`
 - **Relevant decisions:** D-6, D-8
 - **Acceptance signals:** no Lua terrain example calls `api.terrain.open`;
-  every example present before the slice is present after it and passes on a
-  host-opened function arena, or is deleted as recipe-subject and listed in
-  the pull request with its reason.
+  every example present before the slice is moved onto a host-opened
+  function arena or deleted under the owner's rule (D-8 as amended), and
+  listed in the pull request with what became of it.
 - **Out of scope:** changing or removing `api.terrain.open`.
 - **Open questions:** `None`
