@@ -528,10 +528,35 @@ that names a material its type lacks or a shape `GeneratedShape` lacks does not 
 | | `SkyLevelOutside column` | The read reached a level between the stated levels, and the column's sky level is outside them |
 
 A chunk that fails yields no cell, and none of it reads as air. The kernel catches
-nothing: `packChunk` forces the function's whole answer for the chunk, each material to normal form, one
-comparison per column and no separate pass, so a function that throws raises when the
-result of `packChunk` is evaluated and never later, out of a packed chunk. Turning the
-exception into a typed error belongs to the service that calls the function.
+nothing: `packChunk` forces every value of the function's answer it visits, each material
+to normal form, one comparison per column and no separate pass, so a function that throws
+among them raises when the result of `packChunk` is evaluated and never later, out of a
+packed chunk. It visits the columns in order up to the first that fails, and a column's
+stretches up to the first failure found at a stretch (`StretchesPastTop`, `ContradictsLevels`,
+`MaterialUnlisted`; `SolidAboveSky` is found after the column's last stretch). Nothing after
+that failure is evaluated, so it settles the result before a later value that would throw.
+A solid stretch of no thickness adds no cell, and its material is still forced. The
+sky-level function is not part of the chunk: reads and `chunkPockets` call it too, and such
+a call can raise after a chunk packed. Turning an exception into a typed error belongs to
+the service that calls the function.
+
+### Size
+
+A packed chunk is one unboxed byte array: for each column a 32-bit word marking the levels
+where its runs start and a 16-bit offset to its codes, then a 16-bit code for each run, 0
+for air and, for a solid, its material's position in the declared list times 16 plus its
+corner mask. It holds no heap object for a run or a cell, no material identifier and
+nothing of the function. A read of one column decodes that column's word and the codes it
+reads, and a run is one step whatever its length.
+
+`packedChunkBytes chunk` is what a chunk is accounted at, read from the array's length
+without a walk: 72 bytes for the chunk's record, its region and the array's header, and
+the array's `1,536 + 2 × R` bytes in whole 8-byte words, `R` the chunk's runs over all its
+columns; that is `1,608 + 8 × ⌈R / 4⌉`. It covers everything the chunk alone keeps alive.
+The source's declared materials and their identifiers, which every chunk of the source
+shares and its reads decode through, are outside it. `maxPackedChunkBytes`, 17,992 bytes,
+is the charge of a chunk whose every column holds 32 runs, the most a column can hold, and
+no chunk `packChunk` accepts is charged more.
 
 ### What each read asks for
 
