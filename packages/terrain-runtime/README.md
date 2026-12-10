@@ -199,7 +199,7 @@ A removal is staged, then committed:
 
 Every record the service itself holds for a request is charged **from admission** to
 take, discard or cancellation, in the retained bank (160 accounted bytes each, a
-one-region command record; a replacement's, of one cell or two, its replay's and its identity conflict's is a two-region one, 192, so that what the bank admits to commit it also admits to replay; a cell, column, surface, knowledge or regional snapshot read's is 384, 128 bytes and two of an edited-region read's 128-byte units, from its admission until its answer is settled, whatever it waits for meanwhile): a removal's (pending, then its settled result, a no-op's
+one-region command record; a replacement's, of one cell or two, its replay's and its identity conflict's is a two-region one, 192, so that what the bank admits to commit it also admits to replay; a cell, surface, knowledge or regional snapshot read's is 384, 128 bytes and two of an edited-region read's 128-byte units, and a column read's is 384 + 96 × N, N being the levels its range asks for, at most the query limits' `limitReturnedRuns` (a limit below zero counting as zero), so that it covers every answer the read can stage (98,688 for a column of 1,024 or more levels under the default limit of 1,024), from its admission until its answer is settled, whatever it waits for meanwhile: its regions, its job, its host's grant, or a stale answer read again; it is never lowered before then, so a column never asks the bank for more after it is admitted): a removal's (pending, then its settled result, a no-op's
 included, until the holder takes it with `await`, or `retire` for a host), a pending
 open's or attach's, and a read's until it settles; a settled regional snapshot's, which keeps only its hold, is charged 160 until it is taken or released. A settled result the model no longer records, and a pending open
 or attach, also hold a command slot. Admission of any of them is busy once the slots
@@ -583,8 +583,8 @@ the stores only after the borrowers finish.
   admission order holds (see Ordering); ready pinned reads are stepped in turn; the
   model's round-robin and aging choose among loads.
 * **The retained-bank reservation.** Every request reserves one result record
-  (`resultRecordBytes`, 160; a cell, column, surface, knowledge or regional snapshot read's
-  `readRecordBytes`, 384, until it settles) in the retained bank when it is admitted, because
+  (`resultRecordBytes`, 160; a cell, surface, knowledge or regional snapshot read's
+  `readRecordBytes`, 384, and a column read's `columnRecordBytes`, 384 and 96 for each run its answer can hold, until it settles) in the retained bank when it is admitted, because
   every request can come to hold a record the model does not charge (a result not yet taken,
   a wait to be admitted again). The reservation is simply kept through such a transition, so a wait
   never adds to a full bank; only a settled read, whose record the model still charges,
