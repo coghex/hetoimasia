@@ -5,6 +5,7 @@
 -- Retained changes are built from runs with the builders that take no ground.
 module Test.Terrain.Replacement (spec) where
 
+import Control.Monad (forM_)
 import Data.Maybe (fromMaybe)
 import Hetoimasia.Terrain.Cell
 import Hetoimasia.Terrain.Changes
@@ -136,6 +137,29 @@ accountingSpec = describe "accounting" $ do
     changeIntervalCount alternating `shouldBe` 8
     changeIntervalCount alternating `shouldSatisfy` (<= replacementRunsMeetingLevels (8 ∷ Int))
     changesBytes alternating `shouldBe` changeColumnBytes + 8 * replacementRunBytes
+  it "answers the same material and shape from a run list as from its overlay for a mask across two source materials, and over alternating runs at every level" $ do
+    let column = mustColumn 0 0
+        -- dirt on levels 0 and 1 meets grass on levels 2 and 3, so a run across the boundary reads each level with its own
+        stacked = cellGen "dirt under grass" 0 64 (\_ _ → 64) (\_ _ z → if z < 2 then Just (Dirt, 15) else if z < 4 then Just (Grass, 15) else Nothing)
+        overlayOf rs = either (error . show) id (changesFromRuns limitless rs)
+        agree h runs = (must (highestOccupiedOf h column Nothing (reverse [(r, run) | (_, r, run) ← runs])), must (highestOccupied h (overlayOf runs) column))
+        both h runs = let (fromList, fromOverlay) = agree h runs in (fromList, fromList == fromOverlay)
+        occupant = fmap (\o → (toInteger (axisValue (occupiedLevel o)), occupiedMaterial o, occupiedShape o))
+        key m = fromMaybe (error "air") (cellShapeKey (corner "x" m))
+        across top = [(column, mustRange 1 top, Tagged (ReplaceMask (mask 5)))]
+        alternating = [(column, mustRange z (z + 1), if even z then Exact (corner "c" 13) else Tagged (ReplaceMask (mask 9))) | z ← [-2 .. 7]]
+    onHeld stacked chunks $ \h → do
+      -- the mask's highest level is in grass when it reaches level 3 and in grass or dirt below it: the whole answer
+      forM_ [2 .. 6] $ \top → snd (both h (across top)) `shouldBe` True
+      -- an air run exposes the masked cell on each side of the boundary
+      occupant (fst (both h [(column, mustRange 1 4, Tagged (ReplaceMask (mask 5))), (column, mustRange 4 6, Tagged ReplaceAir)]))
+        `shouldBe` Just (3, mustMaterial "grass", key 5)
+      occupant (fst (both h [(column, mustRange 0 2, Tagged (ReplaceMask (mask 5))), (column, mustRange 2 6, Tagged ReplaceAir)]))
+        `shouldBe` Just (1, mustMaterial "dirt", key 5)
+      -- every level of a window holds its own run, ending on each kind in turn
+      forM_ [1 .. length alternating] $ \n → snd (both h (take n alternating)) `shouldBe` True
+    onHeld ground chunks $ \h →
+      forM_ [1 .. length alternating] $ \n → snd (both h (take n alternating)) `shouldBe` True
   it "counts and charges an exact run as a payload run, like a mask run" $ do
     let gap = runsAt [(20, 21, Exact (corner "c" 13))]
         masked = runsAt [(2, 3, Tagged (ReplaceMask (mask 12)))]

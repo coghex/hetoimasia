@@ -157,8 +157,9 @@ runSpec = describe "runs" $ do
     removedIntervals (built [(5, 8, ReplaceMask (mask 0))]) col0 `shouldBe` [mustRange 5 8]
     tags (built [(0, 3, ReplaceMask (mask 12)), (3, 6, ReplaceMask (mask 0))]) `shouldBe` [(0, 3, ReplaceMask (mask 12)), (3, 6, ReplaceAir)]
   it "gives a replacement no material of its own: a level whose source cell is air reads as air" $
-    -- dirt on levels 0 to 2 and the sky at level 3: the mask run over levels 2 to 4 meets air at levels 3 and 4
-    onHeld (cellGen "dirt up to level 2" 0 64 (\_ _ → 3) (\_ _ _ → Just (Dirt, 15))) [(0, 0, 0)] $ \h → do
+    -- dirt on levels 0 to 2 and air the function states from level 3 up to the sky at level 64: the mask run over levels
+    -- 2 to 4 meets air at levels 3 and 4, read from the held chunk
+    onHeld (cellGen "dirt up to level 2, air above" 0 64 (\_ _ → 64) (\_ _ z → if z <= 2 then Just (Dirt, 15) else Nothing)) [(0, 0, 0), (0, 0, 1)] $ \h → do
       map (\z → must (cellAt h crossRun (tile z))) [2, 3, 4, 5] `shouldBe` [corner "dirt" 12, Air, Air, Air]
       case must (highestOccupied h crossRun (mustColumn 0 0)) of
         Just o →
