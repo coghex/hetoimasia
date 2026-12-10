@@ -1397,11 +1397,13 @@ for the manager's ordering:
 > heap for a chunk of 32 runs a column, against the 18,008 bytes a job
 > reserves in staging for a chunk being generated (D-20).
 
-- **Outcome:** packing a chunk uses the memory its staging reservation pays
+- **Outcome:** packing a chunk uses the memory its job's reservations pay
   for.
 - **Scope:** `packChunk` writes each column's runs into one buffer of at
-  most the largest packed array and keeps nothing else between columns; no
-  answer, export, layout or figure changes.
+  most the largest packed array and keeps nothing else between columns,
+  then copies it into the returned chunk, an array of exactly its length;
+  the buffer is paid by the job's staging reservation and the returned
+  chunk by its resident one; no answer, export, layout or figure changes.
 - **Phase:** 3
 - **Depends on:** WGS-16
 - **Ordering:** `critical path`
