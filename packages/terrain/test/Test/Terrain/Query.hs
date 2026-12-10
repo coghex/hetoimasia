@@ -8,6 +8,7 @@ module Test.Terrain.Query (spec) where
 
 import Control.Exception (evaluate)
 import Control.Monad (forM_)
+import Data.List (permutations)
 import Hetoimasia.Terrain.Cell
 import Hetoimasia.Terrain.Changes
 import Hetoimasia.Terrain.Coordinate (axisValue)
@@ -18,6 +19,7 @@ import System.Mem.StableName (StableName, makeStableName)
 import Test.Hspec
 import Test.QuickCheck
 import qualified Test.Terrain.GeneratedFixtures as F
+import qualified Test.Terrain.Query.Left as Left
 import Test.Terrain.GeneratedFixtures (Mat (..), cellGen, gAt, gSpec, onHeld, rng, tile, withSource)
 import Test.Terrain.Model
 
@@ -57,6 +59,7 @@ summitChunk = F.regionOf 0 0 highest
 
 spec ∷ Spec
 spec = describe "Queries and removals" $ do
+  cellSpec
   rangeSpec
   surfaceSpec
   removalSpec
@@ -64,6 +67,24 @@ spec = describe "Queries and removals" $ do
   identifierSpec
   intervalSpec
   heldSpec
+  Left.left
+
+-- | Dirt on levels 0 and 1 below the sky at level 2, in every column. Below level 0 is stone.
+dirtOverStone ∷ F.Gen
+dirtOverStone = cellGen "dirt over stone" 0 64 (\_ _ → 2) (\_ _ _ → Just (Dirt, 15))
+
+dirtStated ∷ Stated
+dirtStated = Stated 0 64 "stone" (\_ _ → 2) (\_ _ _ → Just ("dirt", 15))
+
+cellSpec ∷ Spec
+cellSpec = describe "cell queries" $
+  it "answers the same for any request order" $
+    onHeld dirtOverStone [(0, 0, 0)] $ \h → do
+      let zs = [5, -4, 0, lowest, highest, -3, -2, 1, -1000000]
+          at z = fmap fromCell (cellAt h emptyChanges (tile 1 2 z))
+          expected z = Right (statedCell dirtStated [] (1, 2, z))
+      forM_ (take 24 (permutations zs)) $ \order →
+        map at order `shouldBe` map expected order
 
 rangeSpec ∷ Spec
 rangeSpec = describe "column ranges" $ do
@@ -96,7 +117,12 @@ rangeSpec = describe "column ranges" $ do
       ask wide {limitReturnedRuns = 1} 20 21 `shouldSatisfy` either (const False) (either (const False) (const True))
 
 surfaceSpec ∷ Spec
-surfaceSpec = describe "highest occupied cell" $
+surfaceSpec = describe "highest occupied cell" $ do
+  it "answers the solid under a removed stretch of unbounded width" $
+    -- every level from 0 up is above the sky: no chunk is read
+    onHeld (cellGen "stone below level 0" 0 64 (\_ _ → 0) (\_ _ _ → Nothing)) [] $ \h →
+      fmap (fmap occupant) (highestOccupied h (mustChanges [(mustColumn 0 0, mustRange (-(2 ^ (61 ∷ Int))) 1)]) (F.col 0 0))
+        `shouldBe` Right (Just (-(2 ^ (61 ∷ Int)) - 1, ("stone", 15)))
   it "reports the highest cell even when it is the last supported level" $
     onHeld summit [summitChunk] $ \h →
       fmap (fmap occupant) (highestOccupied h emptyChanges (F.col 0 0)) `shouldBe` Right (Just (highest, ("stone", 3)))

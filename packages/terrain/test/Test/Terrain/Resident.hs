@@ -90,6 +90,12 @@ coverageSpec = describe "explicit coverage" $ do
       cellsOf palette resident 0 0 [-3, -1, 0, 3] `shouldBe` [Just (Just ("dirt", 15)), Just (Just ("dirt", 15)), Just (Just ("dirt", 15)), Just Nothing]
       let (_, deep) = demand h emptyChanges start (0, 0, -33, -31)
       map (\s → (axisValue (segmentStart s), segmentLength s)) (residentSegments deep (mustColumn 0 0)) `shouldBe` [(-33, 1), (-32, 1)]
+  it "makes a full 32-level region a 32-cell segment" $
+    withSoil $ \h → do
+      let (_, resident) = demand h emptyChanges start (0, 0, -32, 0)
+      map segmentLength (residentSegments resident (mustColumn 0 0)) `shouldBe` [32]
+      map segmentEncoding (residentSegments resident (mustColumn 0 0)) `shouldBe` [Runs]
+      map segmentPayloadBytes (residentSegments resident (mustColumn 0 0)) `shouldBe` [8]
   it "refuses an oversized request and a full palette, preserving the previous value" $
     withSoil $ \h → do
       let (palette, resident) = demand h emptyChanges start (0, 0, 0, 1)
@@ -110,6 +116,16 @@ coverageSpec = describe "explicit coverage" $ do
 
 reconstructionSpec ∷ Spec
 reconstructionSpec = describe "reconstruction from source plus retained removals" $ do
+  it "keeps every change when resident detail is discarded, then reconstructs the same answer" $
+    withSoil $ \h → do
+      let changes0 = removing [(0, 0, 0)]
+          first = demand h changes0 start (0, 0, -3, 2)
+          dropped = (fst first, discardRange (mustColumn 0 0) (mustRange (-3) 2) (snd first))
+          changes1 = removing [(0, 0, 0), (0, 0, -1)]
+          second = demand h changes1 dropped (0, 0, -3, 2)
+      residentColumns (snd dropped) `shouldBe` []
+      cellsOf (fst second) (snd second) 0 0 [-3 .. 1]
+        `shouldBe` [Just (Just ("dirt", 15)), Just (Just ("dirt", 15)), Just Nothing, Just Nothing, Just Nothing]
   it "yields the same known values whatever order the demands arrive in" $
     withSoil $ \h → do
       let changes = removing [(0, 0, 0), (0, 0, -2), (1, 0, -1)]

@@ -18,6 +18,7 @@ import Hetoimasia.Terrain.Shape (CornerMask, mkCornerMask)
 import Test.Hspec
 import Test.QuickCheck
 import qualified Test.Terrain.GeneratedFixtures as F
+import qualified Test.Terrain.Replacement.Left as Left
 import Test.Terrain.GeneratedFixtures (Mat (..), cellGen, gAt, onHeld)
 import Test.Terrain.Model (mustColumn, mustMaterial, mustRange, mustTile)
 
@@ -83,6 +84,7 @@ spec = describe "Exact replacement cells" $ do
   runsSpec
   contractsSpec
   accountingSpec
+  Left.left
 
 placementSpec ∷ Spec
 placementSpec = describe "placement" $

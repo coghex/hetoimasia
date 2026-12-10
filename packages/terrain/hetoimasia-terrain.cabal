@@ -132,13 +132,16 @@ test-suite terrain-tests
         Test.Terrain.Heap
         Test.Terrain.Model
         Test.Terrain.Narrowing
+        Test.Terrain.Narrowing.Left
         Test.Terrain.Opacity
         Test.Terrain.Opening
         Test.Terrain.Packed
         Test.Terrain.Pockets
         Test.Terrain.Query
+        Test.Terrain.Query.Left
         Test.Terrain.Reference
         Test.Terrain.Replacement
+        Test.Terrain.Replacement.Left
         Test.Terrain.Residency
         Test.Terrain.ResidencyCycle
         Test.Terrain.ResidencyOracle

@@ -18,6 +18,7 @@ import Hetoimasia.Terrain.Resident
 import Hetoimasia.Terrain.Shape (CornerMask, mkCornerMask)
 import Test.Hspec
 import qualified Test.Terrain.GeneratedFixtures as F
+import qualified Test.Terrain.Narrowing.Left as Left
 import Test.Terrain.GeneratedFixtures (Mat (..), cellGen, gAt, onHeld)
 import Test.Terrain.Model (mustColumn, mustMaterial, mustRange, mustTile)
 
@@ -106,6 +107,7 @@ spec = describe "Tagged replacements" $ do
   runSpec
   accountingSpec
   mergeSpec
+  Left.left
 
 narrowingSpec ∷ Spec
 narrowingSpec = describe "conditional narrowing" $ do
