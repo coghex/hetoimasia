@@ -64,7 +64,7 @@ fullSpec = describe "The owner's loop (full depth)" $
       let (far, _) = decomposeTile (tile 100 100 0)
       waiting ← newIORef Nothing
       flip finally (H.openGate gate) $ do
-        _ ← okOf (setViewDemand svc view lease [RegionDemand far (either (error . show) coverageTile (mkLocalCoord 0 0 0))])
+        _ ← okOf (setViewDemand svc view lease [RegionDemand far (either (error . show) coverageTile (mkLocalCoord 0 0 0)) False])
         H.awaitReached gate 1
         let cells = [(x, y, z) | z ← [-31 .. -1], y ← [0 .. 15], x ← [0 .. 15]]
             go [] n = pure n

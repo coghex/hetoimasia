@@ -288,7 +288,7 @@ outcomesSpec = describe "Terrain storage outcomes" $ do
                   lease ← attachArena svc observer (arenaName rig "modules-test" "main") >>= either (fail . show) pure >>= await svc >>= either (fail . show) pure
                   view ← openView svc observer >>= either (fail . show) pure
                   let (far, _) = decomposeTile (either (error . show) id (tileCoord 100 100 0))
-                  _ ← setViewDemand svc view lease [RegionDemand far (either (error . show) coverageTile (mkLocalCoord 0 0 0))] >>= either (fail . show) pure
+                  _ ← setViewDemand svc view lease [RegionDemand far (either (error . show) coverageTile (mkLocalCoord 0 0 0)) False] >>= either (fail . show) pure
                   awaitSeamGate gate
                 -- the script prints what it met and waits to grow: its lines are read once it has finished
                 go (elem "entered unpin" <$> readTVar (rgTrace rig))
@@ -518,7 +518,7 @@ lifecycleSpec = describe "Terrain storage status and lifetimes" $ do
             holdIn pinned gate
             view ← openView svc observer >>= either (fail . show) pure
             let (far, _) = decomposeTile (either (error . show) id (tileCoord 100 100 0))
-            _ ← setViewDemand svc view lease [RegionDemand far (either (error . show) coverageTile (mkLocalCoord 0 0 0))] >>= either (fail . show) pure
+            _ ← setViewDemand svc view lease [RegionDemand far (either (error . show) coverageTile (mkLocalCoord 0 0 0)) False] >>= either (fail . show) pure
             awaitSeamGate gate
             signalRig rig "pin"
             reached "pinned"

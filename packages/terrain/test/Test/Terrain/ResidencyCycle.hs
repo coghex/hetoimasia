@@ -135,9 +135,9 @@ drain w = do
   (m, report) ← stepOk (wModel w) Dispatch
   case reportDecision report of
     NothingToDispatch → pure w {wModel = m}
-    Dispatched job (_, region) cover → do
+    Dispatched job (_, region) cover False → do
       (w', cost) ← realMaterialize w {wModel = m} region cover
-      (m', _) ← stepOk (wModel w') (JobCompleted job cost)
+      (m', _) ← stepOk (wModel w') (JobCompleted job cost 0)
       drain w' {wModel = m'}
     other → expectationFailure ("unexpected " <> show other) >> pure w {wModel = m}
 
@@ -365,7 +365,7 @@ spec = describe "Residency over the real data layer" $ do
 -- | Combine demands for the same region into one demand (union of coverage).
 mergeDemands ∷ [RegionDemand] → [RegionDemand]
 mergeDemands ds =
-  [ RegionDemand r (foldr1 coverageUnion [demandCoverage d | d ← ds, demandRegion d == r])
+  [ RegionDemand r (foldr1 coverageUnion [demandCoverage d | d ← ds, demandRegion d == r]) False
   | r ← uniq (map demandRegion ds)
   ]
   where

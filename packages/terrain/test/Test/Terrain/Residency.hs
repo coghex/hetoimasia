@@ -84,6 +84,7 @@ defaultSpec =
     , specExtentZ = 32
     , specHoldRegions = 256
     , specCameraRegions = 16384
+    , specChunkBytes = 18008
     }
 
 opened ∷ Limits → IO Model
@@ -121,9 +122,9 @@ loadCell m rid r c = do
   case jobsOf accepted of
     [j] → do
       (m2, dispatched) ← stepOk m1 Dispatch
-      reportDecision dispatched `shouldBe` Dispatched j (a1, r) c
-      (m3, done) ← stepOk m2 (JobCompleted j oneCellCost)
-      reportDecision done `shouldBe` Published j [OwnerRequest (RequestId (fromInteger rid))]
+      reportDecision dispatched `shouldBe` Dispatched j (a1, r) c False
+      (m3, done) ← stepOk m2 (JobCompleted j oneCellCost 0)
+      reportDecision done `shouldBe` Published j [OwnerRequest (RequestId (fromInteger rid))] [] []
       pure m3
     other → expectationFailure ("expected one job, got " <> show other) >> pure m1
 
@@ -148,13 +149,13 @@ drainDemand = go (60 ∷ Int)
             Serviced [] → pure m'
             _ → go (n - 1) m'
     victims m = [VictimReleased (regionArena r) (regionCoord r) | r ← modelRegions m, regionEvicting r]
-    running m = [JobCompleted (jobId j) (honestCost m j) | j ← modelJobs m, jobPhase j == JobRunningPhase]
+    running m = [JobCompleted (jobId j) (honestCost m j) 0 | j ← modelJobs m, jobPhase j == JobRunningPhase]
     queued m = [Dispatch | any ((== JobQueued) . jobPhase) (modelJobs m)]
 
 -- | Dispatch and complete every job the model holds.
 loadAll ∷ Model → IO Model
 loadAll m = case [j | j ← modelJobs m, jobPhase j == JobRunningPhase] of
-  j : _ → stepOk m (JobCompleted (jobId j) (honestCost m j)) >>= loadAll . fst
+  j : _ → stepOk m (JobCompleted (jobId j) (honestCost m j) 0) >>= loadAll . fst
   []
     | any ((== JobQueued) . jobPhase) (modelJobs m) → stepOk m Dispatch >>= loadAll . fst
     | otherwise → pure m
@@ -168,7 +169,7 @@ removeCellAt m a rev rid tile = do
     [j] → do
       m1d ← stepsOk m1 [Dispatch]
       let cost = maybe oneCellCost (honestCost m1d) (listToMaybe [x | x ← modelJobs m1d, jobId x == j])
-      m2 ← stepsOk m1d [JobCompleted j cost]
+      m2 ← stepsOk m1d [JobCompleted j cost 0]
       let Revision n = rev
           next = Revision (n + 1)
       (m3, committed) ← stepOk m2 (RemovalCommitted (RequestId (fromInteger rid)) next 72 0)
@@ -194,23 +195,24 @@ limitSpec = describe "validated limits" $ do
     -- The worst cases, computed by hand. A region at the extent's maximum, every cell
     -- its own segment, stores 256 + 256 columns x 48 + 8,192 cells x (32 + 3) =
     -- 299,264 bytes; the largest job beyond it reserves 256 x 48 + 4,096 x 100 =
-    -- 421,888; a 257-region query needs 185,336,064 resident bytes of the 268,435,456
-    -- available.
+    -- 421,888, and its chunk 18,008 (the packed maximum): a 257-region query needs
+    -- 189,964,120 resident bytes of the 268,435,456 available.
     limitRegionStoredBytes l `shouldBe` 299264
-    explicitMinimumBytes defaultSpec ResidentBank `shouldBe` 257 * (299264 + 421888)
-    limitExplicitResidentBytes l `shouldBe` 185336064
+    explicitMinimumBytes defaultSpec ResidentBank `shouldBe` 257 * (299264 + 421888 + 18008)
+    limitExplicitResidentBytes l `shouldBe` 189964120
     -- Staging for a 257-region query: command 128 + 32 x 257, an interest each (64 x
-    -- 257) and the scratch of each load: 256 + 4 x 8,192, and the removed runs of its 256
-    -- columns, 256 x (32 x 24 + 48) = 208,896 (a run for each level, whatever its tag): 241,920 a region, 62,198,240 in
-    -- all, which camera work and holds always leave free; a hold adds 64 per region of its 16,384.
-    explicitMinimumBytes defaultSpec StagingBank `shouldBe` 128 + 32 * 257 + 64 * 257 + 257 * 241920
-    limitExplicitStagingBytes l `shouldBe` 62198240
-    -- A camera unit (a description of one region, its interest and 241,920 of scratch,
-    -- 242,176) is larger than a hold's 256 records (16,384): the camera share needs it.
-    minimumBytes defaultSpec StagingBank `shouldBe` 62198240 + 242176
+    -- 257), the scratch of each load: 256 + 4 x 8,192, and the removed runs of its 256
+    -- columns, 256 x (32 x 24 + 48) = 208,896 (a run for each level, whatever its tag), and
+    -- the chunk 18,008: 259,928 a region, 66,826,296 in all, which camera work and holds
+    -- always leave free; a hold adds 64 per region of its 16,384.
+    explicitMinimumBytes defaultSpec StagingBank `shouldBe` 128 + 32 * 257 + 64 * 257 + 257 * (241920 + 18008)
+    limitExplicitStagingBytes l `shouldBe` 66826296
+    -- A camera unit (a description of one region, its interest, 241,920 of scratch and the
+    -- chunk, 260,184) is larger than a hold's 256 records (16,384): the camera share needs it.
+    minimumBytes defaultSpec StagingBank `shouldBe` 66826296 + 260184
     -- A held region is charged at its stored maximum, so the largest hold, 256 regions,
-    -- adds 76,611,584 to the resident minimum: 261,947,648 of 268,435,456.
-    minimumBytes defaultSpec ResidentBank `shouldBe` 257 * (299264 + 421888) + 256 * 299264
+    -- adds 76,611,584 to the resident minimum: 266,575,704 of 268,435,456.
+    minimumBytes defaultSpec ResidentBank `shouldBe` 257 * (299264 + 421888 + 18008) + 256 * 299264
     minimumBytes defaultSpec EditBank `shouldBe` 72
   it "refuses a zero, negative or unrepresentable limit by field, without clamping" $ do
     let spec0 = baseSpec
@@ -269,7 +271,7 @@ limitSpec = describe "validated limits" $ do
     (m1, first) ← stepOk m0 (pair' 1 odds)
     let jobs = jobsOf first
     length jobs `shouldBe` 2
-    m2 ← stepsOk m1 (Dispatch : Dispatch : [JobCompleted j (Cost 2 6 24) | j ← jobs])
+    m2 ← stepsOk m1 (Dispatch : Dispatch : [JobCompleted j (Cost 2 6 24) 0 | j ← jobs])
     map regionBytes (modelRegions m2) `shouldBe` [568, 568]
     m3 ← withdraw m2 1
     -- Every region holds what two queries made of it; the largest job fits with room to spare.
@@ -334,7 +336,7 @@ ledgerSpec = describe "separate resident, edit and staging ledgers" $ do
     m0 ← opened tiny
     ledgersOf m0 `shouldBe` Ledgers (0, 0) (0, 0) (0, 0)
     (m1, accepted) ← stepOk m0 (q 1 (reg 0 0 0) (cell 0 0 0))
-    admission accepted `shouldBe` Admission [(JobId 0, reg 0 0 0)] [] [] 0
+    admission accepted `shouldBe` Admission [(JobId 0, reg 0 0 0)] [] [] 0 []
     -- Reserved, not yet occupied: 404 resident, 324 scratch; occupied staging is
     -- the command (160) and the interest (64).
     ledgersOf m1 `shouldBe` Ledgers (0, 404) (0, 0) (224, 332)
@@ -344,8 +346,8 @@ ledgerSpec = describe "separate resident, edit and staging ledgers" $ do
     (m2, _) ← stepOk m1 Dispatch
     ledgersOf m2 `shouldBe` ledgersOf m1
     (slotInUse m2 LoadJobSlot, slotInUse m2 CommandSlot) `shouldBe` (1, 1)
-    (m3, done) ← stepOk m2 (JobCompleted (JobId 0) oneCellCost)
-    reportDecision done `shouldBe` Published (JobId 0) [OwnerRequest (RequestId 1)]
+    (m3, done) ← stepOk m2 (JobCompleted (JobId 0) oneCellCost 0)
+    reportDecision done `shouldBe` Published (JobId 0) [OwnerRequest (RequestId 1)] [] []
     ledgersOf m3 `shouldBe` Ledgers (338, 0) (0, 0) (224, 0)
     (slotInUse m3 LoadJobSlot, slotInUse m3 CommandSlot) `shouldBe` (0, 1)
     m4 ← withdraw m3 1
@@ -355,7 +357,7 @@ ledgerSpec = describe "separate resident, edit and staging ledgers" $ do
   it "returns the surplus when the data layer stores less than was reserved" $ do
     m0 ← opened tiny
     (m1, _) ← stepOk m0 (q 1 (reg 0 0 0) (cell 0 0 0))
-    m2 ← stepsOk m1 [Dispatch, JobCompleted (JobId 0) (Cost 1 1 0)]
+    m2 ← stepsOk m1 [Dispatch, JobCompleted (JobId 0) (Cost 1 1 0) 0]
     -- 256 + 48 + 32 + 0 occupied; the payload bytes were not needed.
     ledgersOf m2 `shouldBe` Ledgers (336, 0) (0, 0) (224, 0)
   it "charges region metadata for a region holding almost no cells, so vertical regions cannot be free" $ do
@@ -390,18 +392,18 @@ fullBankSpec = describe "each bank and slot full independently" $ do
   it "job slot: an admitted job waits queued for a slot and is dispatched when one frees" $ do
     m0 ← opened (limitsWith $ \s → s {specLoadJobs = 1, specResidentBytes = 4000})
     m1 ← fst <$> stepOk m0 (q 1 (reg 0 0 0) (cell 0 0 0))
-    -- Admission does not need a slot: the second query is admitted and queued.
+    -- Admission does not need a [] slot: the second query is admitted and queued.
     (m2, second) ← stepOk m1 (q 2 (reg 1 0 0) (cell 0 0 0))
     jobsOf second `shouldBe` [JobId 1]
     (m3, first) ← stepOk m2 Dispatch
-    reportDecision first `shouldBe` Dispatched (JobId 0) (a1, reg 0 0 0) (cell 0 0 0)
+    reportDecision first `shouldBe` Dispatched (JobId 0) (a1, reg 0 0 0) (cell 0 0 0) False
     slotInUse m3 LoadJobSlot `shouldBe` 1
     -- The one slot is taken: nothing more is dispatched until the running job completes.
     (m4, none) ← stepOk m3 Dispatch
     reportDecision none `shouldBe` NothingToDispatch
-    m5 ← stepsOk m4 [JobCompleted (JobId 0) oneCellCost]
+    m5 ← stepsOk m4 [JobCompleted (JobId 0) oneCellCost 0]
     (_, next) ← stepOk m5 Dispatch
-    reportDecision next `shouldBe` Dispatched (JobId 1) (a1, reg 1 0 0) (cell 0 0 0)
+    reportDecision next `shouldBe` Dispatched (JobId 1) (a1, reg 1 0 0) (cell 0 0 0) False
   it "command slot: busy even for a request that would need no new job" $ do
     m0 ← opened (limitsWith $ \s → s {specQueuedCommands = 1})
     m1 ← fst <$> stepOk m0 (q 1 (reg 0 0 0) (cell 0 0 0))
@@ -467,9 +469,9 @@ sharingSpec = describe "shared work and coverage" $ do
     (m1, first) ← stepOk m0 (q 1 (reg 0 0 0) (cell 0 0 0))
     (m2, second) ← stepOk m1 (q 2 (reg 0 0 0) (cell 0 0 0))
     admissionJobs (admission first) `shouldBe` [(JobId 0, reg 0 0 0)]
-    admission second `shouldBe` Admission [] [reg 0 0 0] [] 0
+    admission second `shouldBe` Admission [] [reg 0 0 0] [] 0 []
     length (modelJobs m2) `shouldBe` 1
-    sort [o | InterestInfo o _ _ _ ← modelInterests m2] `shouldBe` [OwnerRequest (RequestId 1), OwnerRequest (RequestId 2)]
+    sort [o | InterestInfo o _ _ _ _ ← modelInterests m2] `shouldBe` [OwnerRequest (RequestId 1), OwnerRequest (RequestId 2)]
     -- One reservation, two interests and two commands.
     ledgersOf m2 `shouldBe` Ledgers (0, 404) (0, 0) (2 * 224, 332)
   it "grows coverage with a job for the difference only and never fills the cells between" $ do
@@ -484,7 +486,7 @@ sharingSpec = describe "shared work and coverage" $ do
     admissionJobs (admission far) `shouldBe` [(JobId 2, reg 0 0 0)]
     -- All three run before any reports; the first to report makes the region
     -- resident, so metadata is charged once.
-    m4 ← stepsOk m3 [Dispatch, Dispatch, Dispatch, JobCompleted (JobId 0) oneCellCost, JobCompleted (JobId 1) (Cost 0 1 4), JobCompleted (JobId 2) (Cost 0 1 2)]
+    m4 ← stepsOk m3 [Dispatch, Dispatch, Dispatch, JobCompleted (JobId 0) oneCellCost 0, JobCompleted (JobId 1) (Cost 0 1 4) 0, JobCompleted (JobId 2) (Cost 0 1 2) 0]
     case modelRegions m4 of
       [region] → do
         coverageIntervals (regionCoverage region) `shouldBe` [((0, 0), [(0, 3), (10, 11)])]
@@ -513,12 +515,12 @@ sharingSpec = describe "shared work and coverage" $ do
     -- The first caller leaves; the surviving job still stores a valid one-cell
     -- result (338 bytes) within its own reservation.
     m2 ← stepsOk m1 [Withdraw (RequestId 1), Dispatch]
-    (m3, done) ← stepOk m2 (JobCompleted (JobId 1) oneCellCost)
-    reportDecision done `shouldBe` Published (JobId 1) [OwnerRequest (RequestId 2)]
+    (m3, done) ← stepOk m2 (JobCompleted (JobId 1) oneCellCost 0)
+    reportDecision done `shouldBe` Published (JobId 1) [OwnerRequest (RequestId 2)] [] []
     map regionBytes (modelRegions m3) `shouldBe` [338]
     -- And the other completion order, with no caller leaving.
     m4 ← stepsOk m1 [Dispatch, Dispatch]
-    m5 ← stepsOk m4 [JobCompleted (JobId 1) oneCellCost, JobCompleted (JobId 0) oneCellCost]
+    m5 ← stepsOk m4 [JobCompleted (JobId 1) oneCellCost 0, JobCompleted (JobId 0) oneCellCost 0]
     -- Two cells of one column: the column entry is charged once, with two segments.
     map regionBytes (modelRegions m5) `shouldBe` [338 + 34]
   it "keeps jobs apart across arena incarnations and content revisions" $ do
@@ -551,12 +553,12 @@ cancellationSpec = describe "cancellation and late results" $ do
     ledgersOf m3 `shouldBe` Ledgers (0, 404) (0, 0) (0, 332)
     map jobPhase (modelJobs m3) `shouldBe` [JobCancellingPhase]
     -- A late result for the withdrawn demand is dropped and publishes nothing.
-    (m4, late) ← stepOk m3 (JobCompleted (JobId 0) oneCellCost)
+    (m4, late) ← stepOk m3 (JobCompleted (JobId 0) oneCellCost 0)
     reportDecision late `shouldBe` Discarded (JobId 0)
     ledgersOf m4 `shouldBe` Ledgers (0, 0) (0, 0) (0, 0)
     modelRegions m4 `shouldBe` []
     -- And a second report for the same job is stale.
-    stepRefused m4 (JobCompleted (JobId 0) oneCellCost) `shouldReturn` Stale (UnknownJob (JobId 0))
+    stepRefused m4 (JobCompleted (JobId 0) oneCellCost 0) `shouldReturn` Stale (UnknownJob (JobId 0))
   it "releases a queued job's credits at once when its last interest cancels" $ do
     m0 ← opened tiny
     m1 ← fst <$> stepOk m0 (q 1 (reg 0 0 0) (cell 0 0 0))
@@ -572,7 +574,7 @@ cancellationSpec = describe "cancellation and late results" $ do
     admissionJobs (admission fresh) `shouldBe` [(JobId 1, reg 0 0 0)]
     ledgersOf m2 `shouldBe` Ledgers (0, 808) (0, 0) (224, 664)
     -- The old job reports first; its result is dropped.
-    (m3, dropped) ← stepOk m2 (JobCompleted (JobId 0) oneCellCost)
+    (m3, dropped) ← stepOk m2 (JobCompleted (JobId 0) oneCellCost 0)
     reportDecision dropped `shouldBe` Discarded (JobId 0)
     modelRegions m3 `shouldBe` []
     ledgersOf m3 `shouldBe` Ledgers (0, 404) (0, 0) (224, 332)
@@ -606,7 +608,7 @@ fundedEvictionSpec = describe "admission funded by a committed eviction" $ do
     -- 324 free, 404 needed: 324 is funded now, 80 by the least recently used
     -- region, which is committed as a victim in this same step.
     (m4, accepted) ← stepOk m3 (q 3 (reg 2 0 0) (cell 0 0 0))
-    admission accepted `shouldBe` Admission [(JobId 2, reg 2 0 0)] [] [(a1, reg 0 0 0)] 80
+    admission accepted `shouldBe` Admission [(JobId 2, reg 2 0 0)] [] [(a1, reg 0 0 0)] 80 []
     ledgersOf m4 `shouldBe` Ledgers (676, 324) (0, 0) (224, 332)
     map jobPhase (modelJobs m4) `shouldBe` [JobWaiting]
     (jobActive <$> jobFor m4 (reg 2 0 0), jobDeferred <$> jobFor m4 (reg 2 0 0)) `shouldBe` (Just 324, Just 80)
@@ -623,7 +625,7 @@ fundedEvictionSpec = describe "admission funded by a committed eviction" $ do
     ledgersOf m5 `shouldBe` Ledgers (338, 404) (0, 0) (224, 332)
     map jobPhase (modelJobs m5) `shouldBe` [JobQueued]
     (_, next) ← stepOk m5 Dispatch
-    reportDecision next `shouldBe` Dispatched (JobId 2) (a1, reg 2 0 0) (cell 0 0 0)
+    reportDecision next `shouldBe` Dispatched (JobId 2) (a1, reg 2 0 0) (cell 0 0 0) False
   it "never promises a victim's bytes twice when several jobs of one admission share it" $ do
     -- V1 holds two cells in two columns (338 + 82 = 420 bytes), V2 one cell (338), and
     -- a pinned region P (338): 1,096 resident of 1,436 (the least this configuration
@@ -632,7 +634,7 @@ fundedEvictionSpec = describe "admission funded by a committed eviction" $ do
     m1 ← loadCell m0 1 (reg 0 0 0) (cell 0 0 0)
     (m2, extra) ← stepOk m1 (q 2 (reg 0 0 0) (cell 1 0 0))
     jobsOf extra `shouldBe` [JobId 1]
-    m3 ← stepsOk m2 [Dispatch, JobCompleted (JobId 1) (Cost 1 1 2)]
+    m3 ← stepsOk m2 [Dispatch, JobCompleted (JobId 1) (Cost 1 1 2) 0]
     m4 ← loadCell m3 3 (reg 1 0 0) (cell 0 0 0)
     m4' ← loadCell m4 5 (reg 4 0 0) (cell 0 0 0)
     m5 ← foldM withdraw m4' [1, 2, 3]
@@ -643,7 +645,7 @@ fundedEvictionSpec = describe "admission funded by a committed eviction" $ do
     -- promised to two jobs.
     let two = SubmitQuery (RequestId 4) a1 rev0 [demand (reg 2 0 0) (cell 0 0 0), demand (reg 3 0 0) (cell 0 0 0)]
     (m6, accepted) ← stepOk m5 two
-    admission accepted `shouldBe` Admission [(JobId 4, reg 2 0 0), (JobId 5, reg 3 0 0)] [] [(a1, reg 0 0 0), (a1, reg 1 0 0)] 468
+    admission accepted `shouldBe` Admission [(JobId 4, reg 2 0 0), (JobId 5, reg 3 0 0)] [] [(a1, reg 0 0 0), (a1, reg 1 0 0)] 468 []
     ledgersOf m6 `shouldBe` Ledgers (1096, 340) (0, 0) (224 + 320, 2 * 332)
     -- V1's release funds the first job and part of the second; the second job
     -- is queued only when V2 has been released too.
@@ -714,7 +716,7 @@ lruSpec = describe "least-recently-used selection" $ do
           j ← onlyJob accepted
           let vs = admissionVictims (admission accepted)
           m'' ← foldM (\mm v → fst <$> stepOk mm (VictimReleased (fst v) (snd v))) m' vs
-          m''' ← stepsOk m'' [Dispatch, JobCompleted j oneCellCost]
+          m''' ← stepsOk m'' [Dispatch, JobCompleted j oneCellCost 0]
           mW ← withdraw m''' i
           pure (mW, acc <> vs)
       )
@@ -735,7 +737,7 @@ descentSpec = describe "bounded residency in both directions" $ do
           j ← onlyJob accepted
           let vs = admissionVictims (admission accepted)
           m2 ← foldM (\mm v → fst <$> stepOk mm (VictimReleased (fst v) (snd v))) m1 vs
-          m3 ← stepsOk m2 [Dispatch, JobCompleted j oneCellCost]
+          m3 ← stepsOk m2 [Dispatch, JobCompleted j oneCellCost 0]
           m4 ← withdraw m3 i
           let resident = length (modelRegions m4)
           pure (m4, ev <> map snd vs, max pk resident)
@@ -755,7 +757,7 @@ descentSpec = describe "bounded residency in both directions" $ do
           j ← onlyJob accepted
           let vs = admissionVictims (admission accepted)
           m2 ← foldM (\mm v → fst <$> stepOk mm (VictimReleased (fst v) (snd v))) m1 vs
-          m3 ← stepsOk m2 [Dispatch, JobCompleted j oneCellCost]
+          m3 ← stepsOk m2 [Dispatch, JobCompleted j oneCellCost 0]
           withdraw m3 i
       )
       m0
@@ -869,7 +871,7 @@ copiedSpec = describe "a copied borrow" $ do
             [] → do
               j ← onlyJob accepted
               (m2, _) ← stepOk m1 Dispatch
-              (m3, _) ← stepOk m2 (JobCompleted j (Cost {costColumns = 256, costSegments = 256, costPayloadBytes = 16384}))
+              (m3, _) ← stepOk m2 (JobCompleted j (Cost {costColumns = 256, costSegments = 256, costPayloadBytes = 16384}) 0)
               m4 ← withdraw m3 (i + 1)
               fillUntilEviction m4 (i + 1)
             victims → pure (m, i, victims)
@@ -888,7 +890,7 @@ cameraSpec = describe "camera demand is latest-value state" $ do
       m1
       [1 .. 40]
     -- View 1 names regions 40 and 41; view 2 still names region 1.
-    sort [(o, r) | InterestInfo o _ r _ ← modelInterests final]
+    sort [(o, r) | InterestInfo o _ r _ _ ← modelInterests final]
       `shouldBe` sort [(OwnerView (ViewId 1), reg 40 0 0), (OwnerView (ViewId 1), reg 41 0 0), (OwnerView (ViewId 2), reg 1 0 0)]
     -- A replacement withdraws the old demand and admits the new one afresh, so the jobs
     -- that survive are those the last replacement made (the second and later each make
@@ -927,7 +929,7 @@ cameraSpec = describe "camera demand is latest-value state" $ do
     reportDecision idle `shouldBe` Serviced []
     -- One completes; its reservation is no longer out of explicit reach, so the next
     -- region, and only that one, is admitted.
-    m3 ← stepsOk m2 [Dispatch, JobCompleted (JobId 0) oneCellCost]
+    m3 ← stepsOk m2 [Dispatch, JobCompleted (JobId 0) oneCellCost 0]
     (m4, next) ← stepOk m3 Service
     case reportDecision next of
       Serviced [(ViewId 1, a')] → admissionJobs a' `shouldBe` [(JobId 2, reg 2 0 0)]
@@ -962,7 +964,7 @@ cameraSpec = describe "camera demand is latest-value state" $ do
     -- A camera load is running when a removal commits in its region.
     m1 ← stepsOk m0 [SetCameraDemand (ViewId 1) a1 [demand (reg 0 0 0) (cell 0 0 0)], Dispatch]
     (m2, _) ← stepOk m1 (SubmitRemoval (RequestId 1) a1 rev0 (tileAt 0 0 1))
-    m3 ← stepsOk m2 [Dispatch, JobCompleted (JobId 1) oneCellCost]
+    m3 ← stepsOk m2 [Dispatch, JobCompleted (JobId 1) oneCellCost 0]
     (m4, committed) ← stepOk m3 (RemovalCommitted (RequestId 1) (Revision 1) 72 0)
     reportDecision committed `shouldBe` Committed (Revision 1) 0 [OwnerView (ViewId 1)] [] [JobId 0]
     -- The next service quantum admits replacement work at the new revision.
@@ -984,18 +986,19 @@ cameraSpec = describe "camera demand is latest-value state" $ do
     m0 ← opened roomy2
     m1 ← stepsOk m0 [SetCameraDemand (ViewId 1) a1 [demand (reg 0 0 0) (cell 0 0 0)], Dispatch]
     (m2, _) ← stepOk m1 (SubmitRemoval (RequestId 1) a1 rev0 (tileAt 0 0 1))
-    m3 ← stepsOk m2 [Dispatch, JobCompleted (JobId 1) oneCellCost]
+    m3 ← stepsOk m2 [Dispatch, JobCompleted (JobId 1) oneCellCost 0]
     (m4, committed) ← stepOk m3 (RemovalCommitted (RequestId 1) (Revision 1) 72 0)
     -- The commit reports the running job; it is cancelling, still holding its slot,
     -- scratch and reservation until the owner acknowledges.
     reportDecision committed `shouldBe` Committed (Revision 1) 0 [OwnerView (ViewId 1)] [] [JobId 0]
     map jobPhase (modelJobs m4) `shouldBe` [JobCancellingPhase]
-    -- (Staging holds the view's 192-byte description and its 64-byte interest.)
-    ledgersOf m4 `shouldBe` Ledgers (338, 404) (72, 0) (256, 360)
+    -- (Staging holds the view's 192-byte description: its interest went with the work, and
+    -- its region is pending again.)
+    ledgersOf m4 `shouldBe` Ledgers (338, 404) (72, 0) (192, 360)
     (m5, acked) ← stepOk m4 (JobAcknowledged (JobId 0))
     reportDecision acked `shouldBe` Discarded (JobId 0)
     modelJobs m5 `shouldBe` []
-    ledgersOf m5 `shouldBe` Ledgers (338, 0) (72, 0) (256, 0)
+    ledgersOf m5 `shouldBe` Ledgers (338, 0) (72, 0) (192, 0)
   it "completes a demand of mixed sizes in either order" $ do
     -- Extent 2 x 1 x 1. A: one cell (reserves 404, stores 338). B: two cells in two
     -- columns (reserves 256 + 96 + 2 x 100 = 552, stores 420). Two regions of this
@@ -1011,7 +1014,7 @@ cameraSpec = describe "camera demand is latest-value state" $ do
       case reportDecision set of
         CameraSet admitted waiting _ _ _ _ _ → (length admitted, waiting) `shouldBe` (2, [])
         other → expectationFailure (show other)
-      m2 ← stepsOk m1 (Dispatch : Dispatch : [JobCompleted (JobId (fromIntegral i)) c | (i, c) ← zip [0 ∷ Int ..] costs])
+      m2 ← stepsOk m1 (Dispatch : Dispatch : [JobCompleted (JobId (fromIntegral i)) c 0 | (i, c) ← zip [0 ∷ Int ..] costs])
       sum (map regionBytes (modelRegions m2)) `shouldBe` 420 + 338
       map viewPending (modelViews m2) `shouldBe` [[]]
   it "admits regions strictly in demand order, so a later region never takes room an earlier one needs" $ do
@@ -1208,13 +1211,13 @@ cameraSpec = describe "camera demand is latest-value state" $ do
     let both = demand (reg 0 0 0) (box 0 1 0 1 0 2)
         limits = limitsWith $ \x → x {specResidentBytes = 1572, specStagingBytes = 4096, specExtentZ = 2, specCameraRegions = 64}
     m0 ← opened limits
-    m1 ← stepsOk m0 [SetCameraDemand (ViewId 1) a1 [demand (reg 0 0 0) (cell 0 0 0)], Dispatch, JobCompleted (JobId 0) oneCellCost]
+    m1 ← stepsOk m0 [SetCameraDemand (ViewId 1) a1 [demand (reg 0 0 0) (cell 0 0 0)], Dispatch, JobCompleted (JobId 0) oneCellCost 0]
     m1b ← fst <$> stepOk m1 (SetCameraDemand (ViewId 2) a1 [demand (reg 1 0 0) (cell 0 0 0)])
     (m2, replaced) ← stepOk m1b (SetCameraDemand (ViewId 1) a1 [both])
     case reportDecision replaced of
       CameraSet admitted waiting withdrawn _ _ _ _ → (length admitted, waiting, withdrawn) `shouldBe` (0, [reg 0 0 0], [reg 0 0 0])
       other → expectationFailure (show other)
-    [o | InterestInfo o _ r _ ← modelInterests m2, r == reg 0 0 0] `shouldBe` []
+    [o | InterestInfo o _ r _ _ ← modelInterests m2, r == reg 0 0 0] `shouldBe` []
     map viewPending (modelViews m2) `shouldBe` [[reg 0 0 0], []]
   it "admits explicit work however the camera pins and re-pins: pinned bytes never take the explicit headroom" $ do
     -- 1,674 resident bytes: 974 stay for explicit work, so pins and camera jobs in flight
@@ -1256,10 +1259,10 @@ cameraSpec = describe "camera demand is latest-value state" $ do
     slotInUse m2 LoadJobSlot `shouldBe` 128
     (m3, none) ← stepOk m2 Dispatch
     reportDecision none `shouldBe` NothingToDispatch
-    m4 ← stepsOk m3 [JobCompleted (JobId 0) (Cost 0 1 54)]
+    m4 ← stepsOk m3 [JobCompleted (JobId 0) (Cost 0 1 54) 0]
     (_, next) ← stepOk m4 Dispatch
     case reportDecision next of
-      Dispatched j _ _ → j `shouldBe` JobId 128
+      Dispatched j _ _ False → j `shouldBe` JobId 128
       other → expectationFailure (show other)
     -- A column of 258 regions is over the query cap, invalid from any state.
     stepRefused m1 (SubmitQuery (RequestId 2) a1 rev0 (column <> [demand (reg 1 0 0) (cell 0 0 0)])) `shouldReturn` Invalid (DemandTooLarge 258 257)
@@ -1412,7 +1415,7 @@ cameraSpec = describe "camera demand is latest-value state" $ do
     -- description, interest and scratch fit exactly.
     let limits = atStagingMinimum $ \x → x {specResidentBytes = 1461, specCameraRegions = 64}
     m0 ← opened limits
-    m1 ← stepsOk m0 [SetCameraDemand (ViewId 1) a1 [demand (reg 0 0 0) (cell 0 0 0)], Dispatch, JobCompleted (JobId 0) oneCellCost]
+    m1 ← stepsOk m0 [SetCameraDemand (ViewId 1) a1 [demand (reg 0 0 0) (cell 0 0 0)], Dispatch, JobCompleted (JobId 0) oneCellCost 0]
     (m2, set) ← stepOk m1 (SetCameraDemand (ViewId 1) a1 [demand (reg 1 0 0) (cell 0 0 0)])
     case reportDecision set of
       CameraSet admitted waiting _ _ _ excluded truncated → (map (map snd . admissionJobs) admitted, waiting, excluded, truncated) `shouldBe` ([[reg 1 0 0]], [], [], [])
@@ -1438,7 +1441,7 @@ cameraSpec = describe "camera demand is latest-value state" $ do
     -- and scratch (259) need 515 of the 517 the camera has, whatever the old demand held.
     let limits = atStagingMinimum $ \x → x {specResidentBytes = 1566, specExtentZ = 2, specCameraRegions = 64}
     m0 ← opened limits
-    m1 ← stepsOk m0 [SetCameraDemand (ViewId 1) a1 [demand (reg 0 0 0) (cell 0 0 0)], Dispatch, JobCompleted (JobId 0) oneCellCost]
+    m1 ← stepsOk m0 [SetCameraDemand (ViewId 1) a1 [demand (reg 0 0 0) (cell 0 0 0)], Dispatch, JobCompleted (JobId 0) oneCellCost 0]
     (m2, set) ← stepOk m1 (SetCameraDemand (ViewId 1) a1 [demand (reg 0 0 0) (cell 0 0 1)])
     case reportDecision set of
       CameraSet admitted waiting _ _ _ excluded truncated → (length admitted, waiting, excluded, truncated) `shouldBe` (1, [], [], [])
@@ -1556,7 +1559,7 @@ cameraSpec = describe "camera demand is latest-value state" $ do
       CameraSet admitted waiting _ _ _ excluded truncated → (length admitted, waiting, excluded, truncated) `shouldBe` (0, [reg 0 0 0], [], [])
       other → expectationFailure (show other)
     map (map demandRegion . viewDemand) (modelViews m2) `shouldBe` [[reg 0 0 0], [reg 0 0 0]]
-    m3 ← fst <$> stepOk m2 (JobCompleted (JobId 0) (Cost 1 1 4))
+    m3 ← fst <$> stepOk m2 (JobCompleted (JobId 0) (Cost 1 1 4) 0)
     (m4, serviced) ← stepOk m3 Service
     case reportDecision serviced of
       Serviced adm → [(w, length (admissionJobs x)) | (w, x) ← adm] `shouldBe` [(ViewId 2, 0)]
@@ -1597,9 +1600,9 @@ schedulingSpec = describe "deterministic scheduling" $ do
     -- The camera job is queued first; a query arrives later and goes first.
     m1 ← stepsOk m0 [SetCameraDemand (ViewId 1) a1 [demand (reg 0 0 0) (cell 0 0 0)], q 1 (reg 1 0 0) (cell 0 0 0)]
     (m2, first) ← stepOk m1 Dispatch
-    reportDecision first `shouldBe` Dispatched (JobId 1) (a1, reg 1 0 0) (cell 0 0 0)
+    reportDecision first `shouldBe` Dispatched (JobId 1) (a1, reg 1 0 0) (cell 0 0 0) False
     (_, second) ← stepOk m2 Dispatch
-    reportDecision second `shouldBe` Dispatched (JobId 0) (a1, reg 0 0 0) (cell 0 0 0)
+    reportDecision second `shouldBe` Dispatched (JobId 0) (a1, reg 0 0 0) (cell 0 0 0) False
   it "lets continuously arriving foreground work delay an accepted prefetch job only for the aging threshold" $ do
     m0 ← opened roomy
     m1 ← fst <$> stepOk m0 (SetCameraDemand (ViewId 1) a1 [demand (reg 0 0 0) (cell 0 0 0)])
@@ -1610,9 +1613,9 @@ schedulingSpec = describe "deterministic scheduling" $ do
           j ← onlyJob accepted
           (m'', dispatched) ← stepOk m' Dispatch
           case reportDecision dispatched of
-            Dispatched d _ _ → do
+            Dispatched d _ _ False → do
               m3 ← case d == j of
-                True → stepsOk m'' [JobCompleted j oneCellCost, Withdraw (RequestId (fromInteger i))]
+                True → stepsOk m'' [JobCompleted j oneCellCost 0, Withdraw (RequestId (fromInteger i))]
                 False → pure m''
               pure (m3, acc <> [d])
             other → expectationFailure (show other) >> pure (m'', acc)
@@ -1634,7 +1637,7 @@ schedulingSpec = describe "deterministic scheduling" $ do
       ( \(m, acc) _ → do
           (m', dispatched) ← stepOk m Dispatch
           case reportDecision dispatched of
-            Dispatched _ (_, r) _ → pure (m', acc <> [r])
+            Dispatched _ (_, r) _ False → pure (m', acc <> [r])
             other → expectationFailure (show other) >> pure (m', acc)
       )
       (m1, [])
@@ -1661,7 +1664,7 @@ editSpec = describe "retained edits" $ do
     -- segment's growth (66); staging reserves scratch 324 and the staged overlay
     -- 544; the command (160) and interest (64) are occupied.
     ledgersOf m1 `shouldBe` Ledgers (0, 404 + 66) (0, 72) (224, 332 + 576)
-    m2 ← stepsOk m1 [Dispatch, JobCompleted (JobId 0) oneCellCost]
+    m2 ← stepsOk m1 [Dispatch, JobCompleted (JobId 0) oneCellCost 0]
     (m3, committed) ← stepOk m2 (RemovalCommitted (RequestId 1) (Revision 1) 72 0)
     reportDecision committed `shouldBe` Committed (Revision 1) 0 [] [] []
     -- The retained 64 bytes are now occupied; reservations and the command are gone.
@@ -1679,7 +1682,7 @@ editSpec = describe "retained edits" $ do
     -- The cell above is in the same removed interval: no retained growth, so the
     -- whole 72-byte reservation returns.
     -- (The adjacent cell joins the existing segment: two payload bytes, no new segment.)
-    m3 ← stepsOk m2 [Dispatch, JobCompleted (JobId 1) (Cost 0 0 2)]
+    m3 ← stepsOk m2 [Dispatch, JobCompleted (JobId 1) (Cost 0 0 2) 0]
     (m4, committed) ← stepOk m3 (RemovalCommitted (RequestId 2) (Revision 2) 0 0)
     reportDecision committed `shouldBe` Committed (Revision 2) 72 [] [] []
     ledgersOf m4 `shouldBe` Ledgers (338 + 2, 0) (72, 0) (0, 0)
@@ -1687,7 +1690,7 @@ editSpec = describe "retained edits" $ do
   it "returns every reservation when a removal is abandoned before commit" $ do
     m0 ← opened tiny
     m1 ← fst <$> stepOk m0 (SubmitRemoval (RequestId 1) a1 rev0 (tileAt 0 0 0))
-    m2 ← stepsOk m1 [Dispatch, JobCompleted (JobId 0) oneCellCost]
+    m2 ← stepsOk m1 [Dispatch, JobCompleted (JobId 0) oneCellCost 0]
     m3 ← withdraw m2 1
     ledgersOf m3 `shouldBe` Ledgers (338, 0) (0, 0) (0, 0)
     [arenaRevision a | a ← modelArenas m3] `shouldBe` [rev0]
@@ -1699,7 +1702,7 @@ editSpec = describe "retained edits" $ do
     m0 ← opened tiny
     m1 ← fst <$> stepOk m0 (SubmitRemoval (RequestId 1) a1 rev0 (tileAt 0 0 0))
     stepRefused m1 (RemovalCommitted (RequestId 1) (Revision 1) 72 0) `shouldReturn` ContractFailure (EditBeforeResident (RequestId 1))
-    m2 ← stepsOk m1 [Dispatch, JobCompleted (JobId 0) oneCellCost]
+    m2 ← stepsOk m1 [Dispatch, JobCompleted (JobId 0) oneCellCost 0]
     stepRefused m2 (RemovalCommitted (RequestId 1) (Revision 1) 73 0) `shouldReturn` ContractFailure (CommitExceedsReservation 72 73)
     stepRefused m2 (RemovalCommitted (RequestId 1) rev0 64 0) `shouldReturn` ContractFailure (RevisionNotAdvancing rev0 rev0)
     -- A query is not an edit.
@@ -1707,7 +1710,7 @@ editSpec = describe "retained edits" $ do
     stepRefused m3 (RemovalCommitted (RequestId 2) (Revision 1) 0 0) `shouldReturn` ContractFailure (NotAnEdit (RequestId 2))
     -- Two removals planned against revision 0: the second commit is stale.
     (m4, _) ← stepOk m3 (SubmitRemoval (RequestId 3) a1 rev0 (tileAt 16 0 0))
-    m5 ← stepsOk m4 [Dispatch, JobCompleted (JobId 1) oneCellCost]
+    m5 ← stepsOk m4 [Dispatch, JobCompleted (JobId 1) oneCellCost 0]
     m6 ← fst <$> stepOk m5 (RemovalCommitted (RequestId 1) (Revision 1) 72 0)
     stepRefused m6 (RemovalCommitted (RequestId 3) (Revision 2) 72 0) `shouldReturn` Stale (RevisionMismatch (Revision 1) rev0)
   it "treats more resident growth than was reserved, or growth still awaiting its victims, as a contract failure" $ do
@@ -1715,7 +1718,7 @@ editSpec = describe "retained edits" $ do
     -- one-cell region holds.
     mz ← opened (limitsWith $ \x → x {specExtentZ = 2, specResidentBytes = 1100})
     m1z ← fst <$> stepOk mz (SubmitRemoval (RequestId 1) a1 rev0 (tileAt 0 0 0))
-    m2z ← stepsOk m1z [Dispatch, JobCompleted (JobId 0) oneCellCost]
+    m2z ← stepsOk m1z [Dispatch, JobCompleted (JobId 0) oneCellCost 0]
     -- 66 bytes were reserved for the rebuilt segment.
     stepRefused m2z (RemovalCommitted (RequestId 1) (Revision 1) 72 67) `shouldReturn` ContractFailure (ResidentGrowthExceedsReservation 66 67)
     -- Growth that would take the region past the 374 its extent allows is an impossible
@@ -1925,7 +1928,7 @@ retirementSpec = describe "arena retirement" $ do
     ledgersOf m3 `shouldBe` Ledgers (338, 404) (72, 0) (64, 332)
     -- New demand and late results for the retiring incarnation are refused or dropped.
     stepRefused m3 (q 3 (reg 6 0 0) (cell 0 0 0)) `shouldReturn` Stale (ArenaRetiring a1)
-    (m4, late) ← stepOk m3 (JobCompleted (JobId 1) oneCellCost)
+    (m4, late) ← stepOk m3 (JobCompleted (JobId 1) oneCellCost 0)
     reportDecision late `shouldBe` Discarded (JobId 1)
     reportSettled late `shouldBe` []
     -- The pin is the last thing holding the arena.
@@ -1977,10 +1980,10 @@ contractSpec = describe "checked arithmetic and identity boundaries" $ do
     m0 ← opened tiny
     m1 ← stepsOk m0 [q 1 (reg 0 0 0) (cell 0 0 0), Dispatch]
     -- One payload byte over the payload bound: 405 stored against 404 reserved.
-    stepRefused m1 (JobCompleted (JobId 0) (Cost 1 1 69)) `shouldReturn` ContractFailure (CostExceedsReservation 404 405)
+    stepRefused m1 (JobCompleted (JobId 0) (Cost 1 1 69) 0) `shouldReturn` ContractFailure (CostExceedsReservation 404 405)
     -- The job is still running and can complete with a valid cost.
-    (m2, done) ← stepOk m1 (JobCompleted (JobId 0) oneCellCost)
-    reportDecision done `shouldBe` Published (JobId 0) [OwnerRequest (RequestId 1)]
+    (m2, done) ← stepOk m1 (JobCompleted (JobId 0) oneCellCost 0)
+    reportDecision done `shouldBe` Published (JobId 0) [OwnerRequest (RequestId 1)] [] []
     ledgersOf m2 `shouldBe` Ledgers (338, 0) (0, 0) (224, 0)
   it "refuses a completion that would take a region past the most its extent allows" $ do
     -- A one-cell extent stores at most 339 bytes. The job reserves 404, so 340 fits the
@@ -1988,26 +1991,26 @@ contractSpec = describe "checked arithmetic and identity boundaries" $ do
     -- job stays running.
     m0 ← opened tiny
     m1 ← stepsOk m0 [q 1 (reg 0 0 0) (cell 0 0 0), Dispatch]
-    stepRefused m1 (JobCompleted (JobId 0) (Cost 1 1 4)) `shouldReturn` ContractFailure (RegionExceedsMaximum 340 339)
-    (_, done) ← stepOk m1 (JobCompleted (JobId 0) oneCellCost)
-    reportDecision done `shouldBe` Published (JobId 0) [OwnerRequest (RequestId 1)]
+    stepRefused m1 (JobCompleted (JobId 0) (Cost 1 1 4) 0) `shouldReturn` ContractFailure (RegionExceedsMaximum 340 339)
+    (_, done) ← stepOk m1 (JobCompleted (JobId 0) oneCellCost 0)
+    reportDecision done `shouldBe` Published (JobId 0) [OwnerRequest (RequestId 1)] [] []
   it "refuses a cost whose byte total does not fit 64 bits" $ do
     m0 ← opened tiny
     m1 ← stepsOk m0 [q 1 (reg 0 0 0) (cell 0 0 0), Dispatch]
-    stepRefused m1 (JobCompleted (JobId 0) (Cost 0 maxBound 0)) `shouldReturn` ContractFailure CostOverflow
-    stepRefused m1 (JobCompleted (JobId 0) (Cost 0 0 maxBound)) `shouldReturn` ContractFailure CostOverflow
-    stepRefused m1 (JobCompleted (JobId 0) (Cost 1 0 maxBound)) `shouldReturn` ContractFailure CostOverflow
+    stepRefused m1 (JobCompleted (JobId 0) (Cost 0 maxBound 0) 0) `shouldReturn` ContractFailure CostOverflow
+    stepRefused m1 (JobCompleted (JobId 0) (Cost 0 0 maxBound) 0) `shouldReturn` ContractFailure CostOverflow
+    stepRefused m1 (JobCompleted (JobId 0) (Cost 1 0 maxBound) 0) `shouldReturn` ContractFailure CostOverflow
     -- (The reported column count is not charged: the model charges the columns the
     -- region's coverage gains.)
   it "refuses a report for work that was never dispatched" $ do
     m0 ← opened tiny
     m1 ← fst <$> stepOk m0 (q 1 (reg 0 0 0) (cell 0 0 0))
-    stepRefused m1 (JobCompleted (JobId 0) oneCellCost) `shouldReturn` ContractFailure (JobNotRunning (JobId 0))
+    stepRefused m1 (JobCompleted (JobId 0) oneCellCost 0) `shouldReturn` ContractFailure (JobNotRunning (JobId 0))
     stepRefused m1 (JobFailed (JobId 0)) `shouldReturn` ContractFailure (JobNotRunning (JobId 0))
   it "never wraps a revision" $ do
     m0 ← fst <$> stepOk (newModel tiny) (OpenArena a1 (Revision maxBound))
     (m1, _) ← stepOk m0 (SubmitRemoval (RequestId 1) a1 (Revision maxBound) (tileAt 0 0 0))
-    m2 ← stepsOk m1 [Dispatch, JobCompleted (JobId 0) oneCellCost]
+    m2 ← stepsOk m1 [Dispatch, JobCompleted (JobId 0) oneCellCost 0]
     stepRefused m2 (RemovalCommitted (RequestId 1) (Revision maxBound) 72 0) `shouldReturn` ContractFailure (RevisionNotAdvancing (Revision maxBound) (Revision maxBound))
   it "refuses duplicate identities and unknown arenas" $ do
     m0 ← opened tiny

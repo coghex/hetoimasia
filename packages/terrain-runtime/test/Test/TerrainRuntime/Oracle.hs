@@ -333,7 +333,7 @@ spec = describe "The accounting oracle and its controls" $ do
         (client, lease) <- openMain svc "main"
         view <- okOf (openView svc client)
         let demanded = [fst (decomposeTile (tile 1 1 1)), fst (decomposeTile (tile 17 1 1))]
-        _ <- okOf (setViewDemand svc view lease [RegionDemand r (coverageTile (either (error . show) id (mkLocalCoord 0 0 0))) | r ← demanded])
+        _ <- okOf (setViewDemand svc view lease [RegionDemand r (coverageTile (either (error . show) id (mkLocalCoord 0 0 0))) False | r ← demanded])
         (_, held, charged) <- look svc
         map snd (heldViews held) `shouldBe` [2]
         disagreements held charged `shouldBe` []

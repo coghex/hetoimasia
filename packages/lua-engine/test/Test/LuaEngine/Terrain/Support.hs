@@ -311,6 +311,7 @@ tightRigConfig = defaultConfig {configLimits = limits, configRetainedBytes = fro
         , specExtentZ = 2
         , specHoldRegions = 2
         , specCameraRegions = 4
+        , specChunkBytes = 0
         }
     valid bytes staging = either (const Nothing) Just (mkLimits (spec bytes staging))
     smallest = fromMaybe (error "no resident bank satisfies the minimum budgets") (listToMaybe [r | r ← [100, 200 .. 4000000], Just _ ← [valid r 1000000]])

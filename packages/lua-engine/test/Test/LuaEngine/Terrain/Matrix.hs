@@ -323,6 +323,7 @@ fewRegions = defaultConfig {configLimits = either (error . show) id (mkLimits ap
         , specExtentZ = 32
         , specHoldRegions = 2
         , specCameraRegions = 16
+        , specChunkBytes = 0
         }
 
 -- | Calls at the edges of the supported coordinate range: the highest and lowest cells, columns and surfaces the facade accepts.

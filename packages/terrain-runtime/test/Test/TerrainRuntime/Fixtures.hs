@@ -308,6 +308,7 @@ tightConfigStaging factor (ex, ey, ez) spare edit = defaultConfig {configLimits 
         , specExtentZ = ez
         , specHoldRegions = 2
         , specCameraRegions = 4
+        , specChunkBytes = 0
         }
     valid bytes staging = either (const Nothing) Just (mkLimits (spec bytes staging))
     smallest = fromMaybe (error "no resident bank satisfies the minimum budgets") (listToMaybe [r | r <- [100, 200 .. 4000000], Just _ <- [valid r 1000000]])
@@ -347,6 +348,7 @@ microConfigWith slots headroom = defaultConfig {configLimits = limits, configRet
         , specExtentZ = 2
         , specHoldRegions = 0
         , specCameraRegions = 0
+        , specChunkBytes = 0
         }
     valid resident staging = either (const Nothing) Just (mkLimits (spec resident staging))
     smallest = fromMaybe (error "no micro bank") (listToMaybe [r | r <- [100, 150 .. 100000], Just _ <- [valid r 1000000]])
@@ -445,6 +447,7 @@ limitsWith change = either (error . show) id (mkLimits (change approved))
         , specExtentZ = 32
         , specHoldRegions = 256
         , specCameraRegions = 16384
+        , specChunkBytes = 0
         }
 
 configWith ∷ (LimitsSpec → LimitsSpec) → Config

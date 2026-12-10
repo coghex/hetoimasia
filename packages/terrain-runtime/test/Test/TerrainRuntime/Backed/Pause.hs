@@ -91,7 +91,7 @@ storageFull depth =
       view ← okOf (openView svc client)
       let (far, _) = decomposeTile (tile 100 100 0)
       (refusedAt, refusedHost, againHost, againAt) ← flip finally (H.openGate gate) $ do
-        _ ← okOf (setViewDemand svc view lease [RegionDemand far (either (error . show) coverageTile (mkLocalCoord 0 0 0))])
+        _ ← okOf (setViewDemand svc view lease [RegionDemand far (either (error . show) coverageTile (mkLocalCoord 0 0 0)) False])
         H.awaitReached gate 1
         -- buried removals, one region's worth at most, until one is refused storage_full; after each
         -- commit the edit bank is sampled: retained history grows past what the cache holds, and the

@@ -34,6 +34,7 @@ module Hetoimasia.Terrain.Internal.Residency.Limits
   , limitCameraRegions
   , limitRegionStoredBytes
   , limitAgingQuanta
+  , limitChunkBytes
   , minimumBytes
   , explicitMinimumBytes
   , regionStoredBytes
@@ -55,6 +56,7 @@ import Hetoimasia.Terrain.Internal.Residency.Coverage
   , removalRetainedBytes
   , removalStagingBytes
   )
+import Hetoimasia.Terrain.Generated (maxPackedChunkBytes)
 import Hetoimasia.Terrain.Segment (maxSegmentLevels)
 
 -- | The three service-wide byte banks. Each cost category the model charges
@@ -115,6 +117,10 @@ data LimitsSpec = LimitsSpec
     -- A longer description is truncated in priority order and the remainder
     -- reported; it is never refused.
     specCameraRegions ∷ !Integer
+  , -- | The most one region's generated chunk may be, in bytes ('maxPackedChunkBytes' by default), zero when no
+    -- arena holds chunks, as a hold cap of zero means no holds. A held chunk is charged to the resident bank at its
+    -- packed bytes, and a job that loads one reserves this figure in the resident bank and in staging.
+    specChunkBytes ∷ !Integer
   }
   deriving stock (Eq, Show)
 
@@ -133,6 +139,7 @@ data LimitField
   | FieldExtentZ
   | FieldHoldRegions
   | FieldCameraRegions
+  | FieldChunkBytes
   deriving stock (Eq, Ord, Show, Enum, Bounded)
 
 -- | Why a limit was refused. A permanently invalid limit is never clamped.
@@ -165,6 +172,7 @@ data Limits = Limits
   , lCamera ∷ !Word64
   , -- | The most cells one edit may write under these limits: two when the explicit reserve holds a two-cell edit.
     lEditCells ∷ !Word64
+  , lChunk ∷ !Word64
   }
   deriving stock (Eq, Show)
 
@@ -193,8 +201,11 @@ mkLimits spec = do
   ez ← checkInt FieldExtentZ 32 (specExtentZ spec)
   hold ← checkNonNegative FieldHoldRegions limitCeiling (specHoldRegions spec)
   camera ← checkNonNegative FieldCameraRegions limitCeiling (specCameraRegions spec)
+  chunk ← checkNonNegative FieldChunkBytes limitCeiling (specChunkBytes spec)
   mapM_ (atLeast spec) allBanks
-  pure (Limits resident edit staging jobs commands pins aging query (fromInteger ex, fromInteger ey, fromInteger ez) (fromInteger (explicitMinimumBytes spec StagingBank)) (fromInteger (explicitMinimumBytes spec ResidentBank)) hold camera (if holdsTwoCells spec edit then 2 else 1))
+  -- The edit cap is decided from the reserves worked out with no chunk: an edit asks for no chunk and can take the
+  -- unkept chunks of its own regions, so it never has to make room beside one.
+  pure (Limits resident edit staging jobs commands pins aging query (fromInteger ex, fromInteger ey, fromInteger ez) (fromInteger (explicitMinimumBytes spec StagingBank)) (fromInteger (explicitMinimumBytes spec ResidentBank)) hold camera (if holdsTwoCells spec {specChunkBytes = 0} edit then 2 else 1) chunk)
   where
     check field top n
       | n <= 0 = Left (LimitNotPositive field n)
@@ -247,12 +258,13 @@ regionJobBytes x y z = toInteger regionColumnReserveBytes * columns + toInteger 
 -- allows, and then loads the rest, so each region contributes its stored maximum
 -- plus the largest job:
 --
--- * 'ResidentBank': the most of a query's regions and a removal (one region, one
---   cell, and its resident growth);
--- * 'StagingBank': the most of a query (its command record, an interest and the
---   scratch of a load of the whole extent for each region), a removal (its command
---   and staging) and a handoff's temporary duplicate of a region at its stored
---   maximum;
+-- * 'ResidentBank': the most of a query's regions, each with the chunk figure
+--   ('specChunkBytes') beside its detail, and a removal (one region, one cell, and its
+--   resident growth);
+-- * 'StagingBank': the most of a query (its command record, an interest, the
+--   scratch of a load of the whole extent and the chunk figure for each region), a
+--   removal (its command and staging) and a handoff's temporary duplicate of a region
+--   at its stored maximum;
 -- * 'EditBank': one removal's retained growth.
 --
 -- Camera work and holds always leave the 'ResidentBank' and 'StagingBank' figures
@@ -261,13 +273,13 @@ explicitMinimumBytes ∷ LimitsSpec → Bank → Integer
 explicitMinimumBytes spec bank = case bank of
   ResidentBank →
     maximum
-      [ queryN * (stored + job)
+      [ queryN * (stored + job + chunk)
       , stored + toInteger (regionColumnReserveBytes + regionSegmentReserveBytes) + toInteger removalResidentGrowthBytes
       ]
   EditBank → toInteger removalRetainedBytes
   StagingBank →
     maximum
-      [ toInteger (commandRecordBytes 0) + 32 * queryN + interest * queryN + queryN * scratch
+      [ toInteger (commandRecordBytes 0) + 32 * queryN + interest * queryN + queryN * (scratch + chunk)
       , toInteger (commandRecordBytes 1) + toInteger removalStagingBytes + interest + 256 + toInteger (cellsScratchBytes (fromInteger (min z (toInteger maxSegmentLevels)))) + toInteger (loadRunsBytes (fromInteger z) 1)
       , stored
       ]
@@ -280,6 +292,7 @@ explicitMinimumBytes spec bank = case bank of
     job = regionJobBytes x y z
     interest = toInteger interestRecordBytes
     scratch = 256 + toInteger (cellsScratchBytes (fromInteger (x * y * z))) + toInteger (loadRunsBytes (fromInteger z) (fromInteger (x * y)))
+    chunk = specChunkBytes spec
 
 -- | What each bank must hold. Every bank is partitioned into an explicit reserve (the
 -- explicit worst case, 'explicitMinimumBytes') and a camera share (the rest). Camera
@@ -287,10 +300,13 @@ explicitMinimumBytes spec bank = case bank of
 -- must hold the largest single camera unit, or the camera could never make progress:
 --
 -- * 'ResidentBank': the largest hold, its regions each at the stored maximum (a held
---   region can grow while pinned), or one region's camera job at its worst, the stored
---   maximum plus the largest job;
+--   region can grow while pinned), or one camera region at its worst, the stored
+--   maximum, the largest job and the chunk figure;
 -- * 'StagingBank': the largest hold's 64-byte records, or one camera region (its
---   description of one region, its interest and its scratch).
+--   description of one region, its interest, its scratch and the chunk figure).
+--
+-- The camera region's chunk figure is for a job a view shares with a request that
+-- asked for the chunk: a view pays for every job it shares.
 --
 -- A camera disabled ('specCameraRegions' zero) needs no camera unit, and holds
 -- disabled ('specHoldRegions' zero) need no hold.
@@ -298,10 +314,10 @@ minimumBytes ∷ LimitsSpec → Bank → Integer
 minimumBytes spec bank = case bank of
   ResidentBank →
     explicitMinimumBytes spec ResidentBank
-      + maximum [specHoldRegions spec * stored, if cameraOn then stored + job else 0]
+      + maximum [specHoldRegions spec * stored, if cameraOn then stored + job + specChunkBytes spec else 0]
   StagingBank →
     explicitMinimumBytes spec StagingBank
-      + maximum [toInteger holdRecordBytes * specHoldRegions spec, if cameraOn then toInteger (descriptionBytes 1) + cameraRegionStagingBytes x y z else 0]
+      + maximum [toInteger holdRecordBytes * specHoldRegions spec, if cameraOn then toInteger (descriptionBytes 1) + cameraRegionStagingBytes x y z + specChunkBytes spec else 0]
   _ → explicitMinimumBytes spec bank
   where
     cameraOn = specCameraRegions spec > 0
@@ -317,9 +333,8 @@ minimumBytes spec bank = case bank of
 -- revisions per view, an aging threshold of 8 service quanta, and the explicit
 -- request caps: at most 257 regions in a query (the approved 8,192-level column),
 -- 256 in a hold, 16,384 in a stored camera description, and the region's whole 16 x 16 x 32
--- extent. They satisfy 'mkLimits' (the worst-case footprints are recorded in the
--- terrain README and checked by the tests). Camera demand has no cap: it is best
--- effort.
+-- extent, and a chunk figure of 'maxPackedChunkBytes'. They satisfy 'mkLimits' (the worst-case footprints are
+-- recorded in the terrain README and checked by the tests). Camera demand has no cap: it is best effort.
 defaultLimits ∷ Limits
 defaultLimits =
   Limits
@@ -332,11 +347,34 @@ defaultLimits =
     , lAging = 8
     , lQuery = 257
     , lExtent = (16, 16, 32)
-    , lExplicitStaging = 62198240
-    , lExplicitResident = 185336064
+    , lExplicitStaging = fromInteger (explicitMinimumBytes defaultSpec StagingBank)
+    , lExplicitResident = fromInteger (explicitMinimumBytes defaultSpec ResidentBank)
     , lHold = 256
     , lCamera = 16384
     , lEditCells = 2
+    , lChunk = fromIntegral maxPackedChunkBytes
+    }
+  where
+    mib = 1024 * 1024
+
+-- | 'defaultLimits' as a specification: the figures its derived reserves are worked out from.
+defaultSpec ∷ LimitsSpec
+defaultSpec =
+  LimitsSpec
+    { specResidentBytes = 256 * mib
+    , specEditBytes = 64 * mib
+    , specStagingBytes = 128 * mib
+    , specLoadJobs = 128
+    , specQueuedCommands = 256
+    , specPinsPerView = 2
+    , specAgingQuanta = 8
+    , specQueryRegions = 257
+    , specExtentX = 16
+    , specExtentY = 16
+    , specExtentZ = 32
+    , specHoldRegions = 256
+    , specCameraRegions = 16384
+    , specChunkBytes = toInteger maxPackedChunkBytes
     }
   where
     mib = 1024 * 1024
@@ -381,11 +419,15 @@ cameraRegionStagingBytes ∷ Integer → Integer → Integer → Integer
 cameraRegionStagingBytes x y z = toInteger interestRecordBytes + 256 + toInteger (cellsScratchBytes (fromInteger (x * y * z))) + toInteger (loadRunsBytes (fromInteger z) (fromInteger (x * y)))
 
 -- | What a camera region needs of staging beyond its entry in a description (its
--- interest and the scratch of a load of the whole extent). A description is bounded so
--- that this always fits beside it in the camera share, or the camera could never start
--- its first region.
+-- interest, the scratch of a load of the whole extent and the chunk figure of a job it
+-- shares). A description is bounded so that this always fits beside it in the camera
+-- share, or the camera could never start its first region.
 limitCameraRegionStagingBytes ∷ Limits → Word64
-limitCameraRegionStagingBytes l = let (x, y, z) = lExtent l in fromInteger (cameraRegionStagingBytes (toInteger x) (toInteger y) (toInteger z))
+limitCameraRegionStagingBytes l = let (x, y, z) = lExtent l in fromInteger (cameraRegionStagingBytes (toInteger x) (toInteger y) (toInteger z)) + lChunk l
+
+-- | The most one region's generated chunk may be, in bytes; zero when no arena holds chunks.
+limitChunkBytes ∷ Limits → Word64
+limitChunkBytes = lChunk
 
 -- | The staging bytes camera work and holds always leave free, so that an explicit
 -- request is never starved of staging by camera interests: the staging minimum for

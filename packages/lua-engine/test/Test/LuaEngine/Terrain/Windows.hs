@@ -556,6 +556,7 @@ fewCommands = defaultConfig {configLimits = either (error . show) id (mkLimits a
         , specExtentZ = 32
         , specHoldRegions = 256
         , specCameraRegions = 16384
+        , specChunkBytes = 0
         }
 
 -- | Removals of one cell after another, none taken, until the service's request bank is full; then the

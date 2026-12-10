@@ -712,6 +712,7 @@ holdless = defaultConfig {configLimits = either (error . ("the hold-less limits 
         , specExtentZ = 32
         , specHoldRegions = 0
         , specCameraRegions = 16384
+        , specChunkBytes = 0
         }
 
 -- | A peer's arena handle is refused as an ordinary error, whatever it names.

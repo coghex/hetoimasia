@@ -108,7 +108,7 @@ demandsNatively service host = do
   Right view ← openView service (hostClient host)
   let (region, _) = decomposeTile (either (error . show) id (tileCoord 0 0 0))
       coverage = either (error . show) coverageTile (mkLocalCoord 0 0 0)
-  Right _ ← setViewDemand service view (hostLease host) [RegionDemand region coverage]
+  Right _ ← setViewDemand service view (hostLease host) [RegionDemand region coverage False]
   Right () ← clearViewDemand service view
   closeView service view
 

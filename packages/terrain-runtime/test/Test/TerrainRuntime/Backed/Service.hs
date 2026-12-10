@@ -82,7 +82,7 @@ reclaimAfterRelease failInside = do
     flip finally (H.openGate pinRead) $ do
       view ← okOf (openView svc client)
       let (far, _) = decomposeTile (tile 100 100 0)
-      _ ← okOf (setViewDemand svc view lease [RegionDemand far (either (error . show) coverageTile (mkLocalCoord 0 0 0))])
+      _ ← okOf (setViewDemand svc view lease [RegionDemand far (either (error . show) coverageTile (mkLocalCoord 0 0 0)) False])
       H.awaitReached pinRead 1
       readers `shouldReturn` 1
       -- an edit retires pages the pin holds; every internal grant after it is held until the example has looked at it
@@ -365,7 +365,7 @@ spec = describe "The backed terrain service" $ do
         -- (a third pin and a third transfer buffer are free for them)
         forM_ [1 .. arrivals] $ \k → okOf (cellAt svc lease (tile (fromIntegral k) 12 3))
         let (far, _) = decomposeTile (tile 100 100 0)
-        _ ← okOf (setViewDemand svc view lease [RegionDemand far (either (error . show) coverageTile (mkLocalCoord 0 0 0))])
+        _ ← okOf (setViewDemand svc view lease [RegionDemand far (either (error . show) coverageTile (mkLocalCoord 0 0 0)) False])
         -- an attach admitted after them is answered (it reads nothing, so it does not wait for the
         -- grant): preparation goes in admission order, so a read that could start has started by now
         other ← okOf (registerClient svc)
@@ -399,7 +399,7 @@ spec = describe "The backed terrain service" $ do
         H.awaitReached gate 2
         waitFor (inspectStorageQueuedSTM svc >>= check . (>= 8))
         let (far, _) = decomposeTile (tile 100 100 0)
-        _ ← okOf (setViewDemand svc view lease [RegionDemand far (either (error . show) coverageTile (mkLocalCoord 0 0 0))])
+        _ ← okOf (setViewDemand svc view lease [RegionDemand far (either (error . show) coverageTile (mkLocalCoord 0 0 0)) False])
         -- an attach admitted after the demand is answered: the owner has acted on it
         other ← okOf (registerClient svc)
         _ ← okOf (attachArena svc other "main") >>= await svc >>= expectSuccess
@@ -462,7 +462,7 @@ spec = describe "The backed terrain service" $ do
         _ ← okOf (removeWith svc (hostEndpoint svc Nothing remover) lease (tile 3 4 5) Nothing)
         H.awaitReached gate 1
         -- the removal's write is held at the seam
-        _ ← okOf (setViewDemand svc view lease [RegionDemand far (either (error . show) coverageTile (mkLocalCoord 0 0 0))])
+        _ ← okOf (setViewDemand svc view lease [RegionDemand far (either (error . show) coverageTile (mkLocalCoord 0 0 0)) False])
         waitFor $ inspectModelSTM svc >>= \m → check (far `elem` map regionCoord (modelRegions m))
         -- the snapshot reads the committed state: the earlier removal is air, the held one still solid
         snapshotCell snapshot (tile 3 4 9) `shouldSatisfy` \case Known c → c == Air; _ → False

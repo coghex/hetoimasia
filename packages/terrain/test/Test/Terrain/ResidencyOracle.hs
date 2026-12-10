@@ -18,6 +18,12 @@
 --   shortfall can be covered by some set of evictable regions, found here by
 --   trying /every subset/ of them (not by the model's least-recently-used walk);
 -- * __busy__ otherwise.
+--
+-- A demand that asks for its region's chunk while the chunk is not held reserves the
+-- chunk figure in the resident bank and in staging, with its cells or, when it has no
+-- cell left to load and no live job loads the chunk, alone with the 256-byte frame. A
+-- whole region evicted gives up its chunk too, and a chunk that nothing keeps (judged
+-- with the request's own demands in place) can go alone where its region does not.
 module Test.Terrain.ResidencyOracle
   ( Verdict (..)
   , oracle
@@ -39,6 +45,7 @@ data Verdict = Admit | NotNow | Never | Exhausted
 oracle ∷ Model → ArenaId → [RegionDemand] → Bool → Verdict
 oracle m arena demands removal
   | any evicting demands = NotNow
+  | any chunkLeaving demands = NotNow
   | removal && editOccupied + retainedBytes > lim EditBank = Exhausted
   | commandsUsed + 1 > slot CommandSlot = NotNow
   | stagingNeed > stagingFree = NotNow
@@ -64,11 +71,17 @@ oracle m arena demands removal
       (r : _) → Just r
       [] → Nothing
     evicting d = maybe False regionEvicting (regionOf d)
+    chunkLeaving d = demandChunk d && maybe False regionChunkEvicting (regionOf d)
+    chunkFigure = toInteger (limitChunkBytes limits)
+    chunkHeld d = maybe False (isJust . regionChunkBytes) (regionOf d)
+    chunkLoaded d = or [True | j ← modelJobs m, jobArena j == arena, jobRegion j == demandRegion d, jobPhase j /= JobCancellingPhase, jobLoadsChunk j]
+    -- A region that holds a chunk and no detail is not resident.
     residentRegion d = case regionOf d of
-      Just r | not (regionEvicting r) → Just r
+      Just r | not (regionEvicting r) && not (coverageIsEmpty (regionCoverage r)) → Just r
       _ → Nothing
     -- Coverage with an explicit "nothing" so that no empty value has to be built.
-    uncoveredBy c Nothing = Just c
+    -- (an empty coverage loads no new cells)
+    uncoveredBy c Nothing = nonEmpty c
     uncoveredBy c (Just o) = nonEmpty (coverageDifference c o)
     nonEmpty c = if coverageIsEmpty c then Nothing else Just c
 
@@ -92,13 +105,17 @@ oracle m arena demands removal
           promisedLeast = case old of
             Nothing → 0
             Just o → (if absent && isNothing new then metadata else 0) + 48 * toInteger (coverageColumns o) + 34 * toInteger (coverageSegments o)
-          scratch = case new of
-            Nothing → 0
+          -- the chunk, when asked for and not held: with the cells, or alone if none is left and no live job loads it
+          chunkAlone = demandChunk d && not (chunkHeld d) && isNothing new && not (chunkLoaded d)
+          chunkWith = demandChunk d && not (chunkHeld d) && isJust new
+          chunk = if chunkAlone || chunkWith then chunkFigure else 0
+          scratch = chunk + case new of
+            Nothing → if chunkAlone then 256 else 0
             -- a frame, four bytes for each cell it decodes (the whole segment each interval merges into: at most 32 per
             -- interval and the extent's levels per column), and the runs the load reads of every column it touches over the
             -- extent's levels: a run for each level at the most (tags alternate), 24 bytes each, and each column a 48-byte entry
             Just nw → 256 + 4 * min (toInteger (coverageColumns nw) * extentLevels) (32 * toInteger (coverageSegments nw)) + toInteger (coverageColumns nw) * (extentLevels * 24 + 48)
-       in (maybe 0 (toInteger . regionBytes) res, reserve, promisedLeast, scratch, isJust new)
+       in (maybe 0 (toInteger . regionBytes) res, reserve + chunk, promisedLeast, scratch, isJust new)
     promisedCover d = case [jobCoverage j | j ← modelJobs m, jobArena j == arena, jobRegion j == demandRegion d, jobPhase j /= JobCancellingPhase] of
       [] → Nothing
       (c : cs) → Just (foldr coverageUnion c cs)
@@ -129,17 +146,36 @@ oracle m arena demands removal
     held r = or [True | (_, a, _, regions) ← modelHolds m, a == regionArena r, regionCoord r `elem` regions]
     busyJob r = or [True | j ← modelJobs m, jobArena j == regionArena r, jobRegion j == regionCoord r]
     liveArena r = or [True | a ← modelArenas m, arenaId a == regionArena r, arenaPhase a == ArenaLive]
+    named r = regionArena r == arena && regionCoord r `elem` requested
+    hasDetail r = not (coverageIsEmpty (regionCoverage r))
+    -- Whole regions, each with its chunk.
+    wholeRegion r =
+      hasDetail r
+        && not (named r)
+        && liveArena r
+        && not (regionEvicting r)
+        && not (regionChunkEvicting r)
+        && not (regionDirty r)
+        && isNothing (regionHandoff r)
+        && not (interested r)
+        && not (held r)
+        && not (busyJob r)
+    -- A chunk is kept by an interest that asked for it, a live job created for an ask, or this
+    -- request's own demand for it.
+    kept r =
+      or [True | i ← modelInterests m, interestArena i == regionArena r, interestRegion i == regionCoord r, interestChunk i]
+        || or [True | j ← modelJobs m, jobArena j == regionArena r, jobRegion j == regionCoord r, jobPhase j /= JobCancellingPhase, jobAsksChunk j]
+        || or [True | named r, d ← demands, demandRegion d == regionCoord r, demandChunk d]
     evictable =
-      [ toInteger (regionBytes r)
-      | r ← modelRegions m
-      , not (regionArena r == arena && regionCoord r `elem` requested)
-      , liveArena r
-      , not (regionEvicting r)
-      , not (regionDirty r)
-      , isNothing (regionHandoff r)
-      , not (interested r)
-      , not (held r)
-      , not (busyJob r)
-      ]
-    -- Every subset of the evictable regions, exhaustively.
+      [toInteger (regionBytes r) + maybe 0 toInteger (regionChunkBytes r) | r ← modelRegions m, wholeRegion r]
+        <> [ toInteger c
+           | r ← modelRegions m
+           , Just c ← [regionChunkBytes r]
+           , not (wholeRegion r)
+           , liveArena r
+           , not (regionEvicting r)
+           , not (regionChunkEvicting r)
+           , not (kept r)
+           ]
+    -- Every subset of the evictable regions and chunks, exhaustively.
     subsetBytes = map sum (subsequences evictable)
