@@ -52,6 +52,7 @@ import qualified Test.TerrainRuntime.WaitingFootprint as WaitingFootprint
 import qualified Test.TerrainRuntime.ReceiptFootprint as ReceiptFootprint
 import qualified Test.TerrainRuntime.Receipts as Receipts
 import qualified Test.TerrainRuntime.RecordCharge as RecordCharge
+import qualified Test.TerrainRuntime.ColumnCharge as ColumnCharge
 import qualified Test.TerrainRuntime.Regional as Regional
 import qualified Test.TerrainRuntime.StagedReads as StagedReads
 import qualified Test.TerrainRuntime.Replacements as Replacements
@@ -132,6 +133,7 @@ entries =
   , Entry "Revalidation" (Concurrent "staged work revalidated by the owner after a committed edit") Revalidation.spec
   , Entry "StagedReads" (Concurrent "staged reads computed again, admitted again, settled and cancelled through the owner while their hosts withhold the grant, ordered by grants and gates") StagedReads.spec
   , Entry "RecordCharge" (Concurrent "a read's record charged through the owner from admission to settlement, and returned on cancellation at the owner's safe point, ordered by gates and grants") RecordCharge.spec
+  , Entry "ColumnCharge" (Concurrent "a column read's record charged through the owner for the runs its answer can hold, the same from admission to settlement and while a stale answer is read again, and returned on failure and cancellation, ordered by gates and grants") ColumnCharge.spec
   , Entry "Preparation" (Concurrent "an open's palette and an answer's settlement prepared on the owner before staging, and the arbitration's races around it, ordered by eligibility and gates") Preparation.spec
   , Entry "Opacity" (Alone "compiles an external client with ghc; measures and races nothing") Opacity.spec
   , Entry "Lifecycle" (Concurrent "startup, body cancellation and an unexpected owner exit, on owned threads") Lifecycle.spec

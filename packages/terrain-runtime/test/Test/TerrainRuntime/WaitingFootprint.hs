@@ -17,10 +17,9 @@
 -- Each example asserts the record's size against the staged-read design's bound for it, and apart from its size what it keeps: one
 -- form of delivery, the one its host selected; no demand, and no region demand or coverage map reachable from it; for a regional
 -- snapshot, a command that names no region; and the engine's answer reached once. The service reserves 384 bytes in the retained bank
--- for its own record of the read. For a read whose record has a fixed size (a cell, a surface, what is known of a cell and a regional
--- snapshot) the example asserts that the record keeps no more than that charge, the model's own charge not counted: the model's command
--- record, 128 bytes and 32 for each region the read demands, pays for the model's record of the request. A column's record grows with
--- the runs it answers; its comparison with the whole charge, the model's and the service's, is printed and is not asserted.
+-- for its own record of the read, and for a column 96 more for each level its range asks for, at most the returned-run limit. Every
+-- example asserts that the record keeps no more than that charge, the model's own charge not counted: the model's command record, 128
+-- bytes and 32 for each region the read demands, pays for the model's record of the request.
 module Test.TerrainRuntime.WaitingFootprint (spec) where
 
 import Control.Concurrent.STM
@@ -61,6 +60,9 @@ data Case = Case
   , caseBound ∷ Word64
   -- ^ The most the record keeps for a host that settles directly, by the staged-read design; a preparing host's is 24 bytes more
   -- (its prepared settlement's wrapper), and a surface's 32 (and the level of its top).
+  , caseRunsCharged ∷ Word64
+  -- ^ The runs the service's record is charged for: for a column the levels its range asks for, at most the returned-run limit;
+  -- none for another read.
   }
 
 spec ∷ Spec
@@ -75,16 +77,16 @@ spec = describe "A staged read's record, waiting for its host's grant" $
 -- known of a cell have one size.
 cases ∷ [Case]
 cases =
-  [ Case "a cell" soilOverStone (\svc ep lease → cellWith svc ep lease (tile 3 3 0)) 1 0 [("ACell", 1), ("CornerSolid", 1)] (\case ACell _ → pure (); other → unexpected other) 256
-  , Case "a surface" soilOverStone (\svc ep lease → surfaceWith svc ep lease (column 3 3)) 1 0 [("ASurface", 1)] (\case ASurface _ → pure (); other → unexpected other) 272
-  , Case "what is known of a cell" soilOverStone (\svc ep lease → knowledgeWith svc ep lease (tile 3 3 0)) 1 0 [("AKnowledge", 1)] (\case AKnowledge _ → pure (); other → unexpected other) 264
-  , Case "a column of one level" soilOverStone (\svc ep lease → columnWith svc ep lease (column 3 3) (range 0 1)) 1 0 [("AColumn", 1), ("Run", 1)] (columnReached (0, 1) 1) (columnBound 1)
-  , Case "a column of 8,192 levels over 257 regions answering 1,024 runs" alternating (\svc ep lease → columnWith svc ep lease (column 0 0) (range 16 8208)) 257 0 [("AColumn", 1), ("Run", 1024)] (columnReached (16, 8208) 1024) (columnBound 1024)
+  [ Case "a cell" soilOverStone (\svc ep lease → cellWith svc ep lease (tile 3 3 0)) 1 0 [("ACell", 1), ("CornerSolid", 1)] (\case ACell _ → pure (); other → unexpected other) 256 0
+  , Case "a surface" soilOverStone (\svc ep lease → surfaceWith svc ep lease (column 3 3)) 1 0 [("ASurface", 1)] (\case ASurface _ → pure (); other → unexpected other) 272 0
+  , Case "what is known of a cell" soilOverStone (\svc ep lease → knowledgeWith svc ep lease (tile 3 3 0)) 1 0 [("AKnowledge", 1)] (\case AKnowledge _ → pure (); other → unexpected other) 264 0
+  , Case "a column of one level" soilOverStone (\svc ep lease → columnWith svc ep lease (column 3 3) (range 0 1)) 1 0 [("AColumn", 1), ("Run", 1)] (columnReached (0, 1) 1) (columnBound 1) 1
+  , Case "a column of 8,192 levels over 257 regions answering 1,024 runs" alternating (\svc ep lease → columnWith svc ep lease (column 0 0) (range 16 8208)) 257 0 [("AColumn", 1), ("Run", 1024)] (columnReached (16, 8208) 1024) (columnBound 1024) 1024
   , snapshot [region 0 0 0]
   , snapshot (regions cap)
-  , Case "a cell named apart from its declaration" separatelyNamed (\svc ep lease → cellWith svc ep lease (tile 3 3 0)) 1 0 [("ACell", 1), ("CornerSolid", 1)] (\case ACell _ → pure (); other → unexpected other) 256
-  , Case "a surface named apart from its declaration" separatelyNamed (\svc ep lease → surfaceWith svc ep lease (column 3 3)) 1 0 [("ASurface", 1)] (\case ASurface _ → pure (); other → unexpected other) 272
-  , Case "a column of one level named apart from its declaration" separatelyNamed (\svc ep lease → columnWith svc ep lease (column 3 3) (range 0 1)) 1 0 [("AColumn", 1), ("Run", 1)] (columnReached (0, 1) 1) (columnBound 1)
+  , Case "a cell named apart from its declaration" separatelyNamed (\svc ep lease → cellWith svc ep lease (tile 3 3 0)) 1 0 [("ACell", 1), ("CornerSolid", 1)] (\case ACell _ → pure (); other → unexpected other) 256 0
+  , Case "a surface named apart from its declaration" separatelyNamed (\svc ep lease → surfaceWith svc ep lease (column 3 3)) 1 0 [("ASurface", 1)] (\case ASurface _ → pure (); other → unexpected other) 272 0
+  , Case "a column of one level named apart from its declaration" separatelyNamed (\svc ep lease → columnWith svc ep lease (column 3 3) (range 0 1)) 1 0 [("AColumn", 1), ("Run", 1)] (columnReached (0, 1) 1) (columnBound 1) 1
   ]
   where
     cap = limitHoldRegions (configLimits defaultConfig)
@@ -114,6 +116,7 @@ cases =
             other → unexpected other
         )
         232
+        0
     -- a column's record and answer apart from its runs, and 96 bytes for each run answered (the kernel's 'returnedRunBytes')
     columnBound runs = 256 + 96 * runs
     unexpected other = expectationFailure ("an answer of another kind: " <> show other)
@@ -140,13 +143,10 @@ apart tag text = copy (drop tag (replicate tag ' ' <> text))
       x : xs → x : copy xs
 {-# NOINLINE apart #-}
 
--- | The service's record of a read, reserved in the retained bank until its answer is settled: 128 bytes and two 128-byte units.
-serviceRecordBytes ∷ Word64
-serviceRecordBytes = 128 + 2 * 128
-
--- | Whether a case's record has a fixed size: every read but a column, whose record grows with the runs it answers.
-fixedSize ∷ Case → Bool
-fixedSize c = not (any ((== "Run") . fst) (caseAnswer c))
+-- | The service's record of a read, reserved in the retained bank until its answer is settled: 128 bytes and two 128-byte units,
+-- and 96 for each run a column's is charged for ('caseRunsCharged').
+serviceRecordBytes ∷ Case → Word64
+serviceRecordBytes c = 128 + 2 * 128 + 96 * caseRunsCharged c
 
 -- | What a walk of a waiting record leaves out: the endpoint, the constants every record shares (a nullary constructor is one static
 -- closure, an air cell's and what is known of a cell's included), and a regional snapshot's backing, which its own reservation covers.
@@ -227,9 +227,9 @@ measured preparing c = withServiceUsing funded alwaysAdmitting noProbe $ \svc �
       serviceCharge = retained - base - backing
       charged = modelCharge + serviceCharge
   -- the retained bank holds the service's record of the request, a read's record, beside the backing
-  serviceCharge `shouldBe` serviceRecordBytes
-  -- a record of a fixed size fits its service charge, the model's charge not counted
-  if fixedSize c then fromIntegral (retBytes walked) `shouldSatisfy` (<= serviceCharge) else pure ()
+  serviceCharge `shouldBe` serviceRecordBytes c
+  -- the record fits its service charge, the model's charge not counted
+  fromIntegral (retBytes walked) `shouldSatisfy` (<= serviceCharge)
   printLine
     ( caseName c <> ", " <> (if preparing then "preparing" else "direct") <> ": waiting record and answer " <> show (retBytes walked)
         <> " B (bound " <> show (boundFor preparing c) <> " B) against " <> show charged <> " B charged (model " <> show modelCharge

@@ -78,6 +78,8 @@ module Hetoimasia.Terrain.Runtime.Internal.Types
   , editedUnits
   , replacementRecordBytes
   , readRecordBytes
+  , columnRunsCharged
+  , columnRecordBytes
   , ReqPhase (..)
   , StagedRead (..)
   , stagedReadOf
@@ -188,7 +190,7 @@ import Hetoimasia.Foundation.Worker (WorkerDefinition)
 import Hetoimasia.Terrain.Cell
 import Hetoimasia.Terrain.Coordinate (RegionCoord, TileCoord, axisValue)
 import Hetoimasia.Terrain.Palette (Palette, PaletteError)
-import Hetoimasia.Terrain.Query (Occupied (occupiedLevel), QueryError, QueryLimits, Run)
+import Hetoimasia.Terrain.Query (Occupied (occupiedLevel), QueryError, QueryLimits (limitReturnedRuns), Run, returnedRunBytes)
 import Hetoimasia.Terrain.Shape (CornerMask)
 import Hetoimasia.Terrain.Residency
   ( ArenaId (..)
@@ -810,16 +812,17 @@ data Cmd
     CConflicted
 
 -- | The accounted bytes the service's own record of a request holds, charged to the retained bank until it is taken, discarded
--- or cancelled: a read's record ('readRecordBytes') for a cell, column, surface, knowledge or regional snapshot read until its
--- answer is settled, a one-region command record for every other request (for a request whether regions were edited, one that
+-- or cancelled: a read's record ('readRecordBytes') for a cell, surface, knowledge or regional snapshot read until its answer is
+-- settled, a column read's, which also covers the runs its answer can hold ('columnRecordBytes', under the service's query
+-- limits), a one-region command record for every other request (for a request whether regions were edited, one that
 -- grows with the regions it names, 'editedRecordBytes'), and the two-region one for every request about a replacement (of one cell
 -- or two, in every state, its replay and its identity conflict), so that whatever the bank admits to commit it can admit to replay.
 -- A settled read keeps no command ('CSettledRead'), and a settled regional snapshot's record, which keeps only its hold, is charged
 -- the one-region record by the request's phase, not here.
-recordBytesOf ∷ Cmd → Word64
-recordBytesOf = \case
+recordBytesOf ∷ QueryLimits → Cmd → Word64
+recordBytesOf limits = \case
   CCell {} → readRecordBytes
-  CColumn {} → readRecordBytes
+  CColumn _ range → columnRecordBytes limits range
   CSurface {} → readRecordBytes
   CKnowledge {} → readRecordBytes
   CRegions {} → readRecordBytes
@@ -863,6 +866,19 @@ replacementRecordBytes = commandRecordBytes 2
 -- 128 bytes and two of the edited read's 128-byte units ('editedRecordBytes'), 384, whether its host settles directly or prepares.
 readRecordBytes ∷ Word64
 readRecordBytes = editedRecordBytes 2
+
+-- | The runs a column read's record is charged for: the levels its range asks for, at most the returned-run limit, a limit below
+-- zero counting as zero. A range of that many levels holds no more runs, and an answer past the limit fails ('TooManyRuns'), so
+-- the charge covers every answer the read can stage. Computed from the range and the limits in constant time; nothing is kept for it.
+columnRunsCharged ∷ QueryLimits → ZRange → Int
+columnRunsCharged limits range = fromInteger (min (zRangeLevels range) (toInteger (max 0 (limitReturnedRuns limits))))
+
+-- | The record of a column read, from its admission until its answer is settled: a read's record ('readRecordBytes') and
+-- 'returnedRunBytes' for each run it is charged for ('columnRunsCharged'). It is the same in every state the read passes through,
+-- staged with its grant withheld and read again when stale included, so a column never asks the retained bank for more after it is
+-- admitted.
+columnRecordBytes ∷ QueryLimits → ZRange → Word64
+columnRecordBytes limits range = readRecordBytes + fromIntegral returnedRunBytes * fromIntegral (columnRunsCharged limits range)
 
 -- | Prepared work, tagged with the incarnation and revision it was built for. A read's staged answer is not kept here: it is kept in
 -- its request's phase ('ReqPhase').
@@ -1226,9 +1242,10 @@ data RequestCensus = RequestCensus !Int !Bool !Bool !Bool !Bool !Int !RecordKind
 
 -- | What kind of record the service holds for a request: about a replacement (pending, overtaken or settled), a receipt's
 -- replay or an identity conflict still waiting, a delivered replay not yet taken, a read of whether regions were edited (the
--- regions it is charged for, and whether its host prepares its settlement: its charge's inputs), a cell, column, surface,
--- knowledge or regional snapshot read (pending, staged or settled), or any other.
-data RecordKind = RecordOther | RecordReplacement | RecordReplay | RecordConflict | RecordDelivered | RecordEdited !Int !Bool | RecordRead
+-- regions it is charged for, and whether its host prepares its settlement: its charge's inputs), a column read not yet settled
+-- (the runs it is charged for, 'columnRunsCharged'), a cell, surface, knowledge or regional snapshot read (pending, staged or
+-- settled) or a settled column, or any other.
+data RecordKind = RecordOther | RecordReplacement | RecordReplay | RecordConflict | RecordDelivered | RecordEdited !Int !Bool | RecordRead | RecordColumn !Int
   deriving stock (Eq, Show)
 
 censusRegions ∷ RequestCensus → Int

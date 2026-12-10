@@ -112,8 +112,13 @@ resultRecord = 160
 readRecord ∷ Word64
 readRecord = 128 + 2 * 128
 
+-- | A returned run of a column's answer, at its largest: a column read's record is charged one for each run the census names.
+runPrice ∷ Word64
+runPrice = 96
+
 -- | The retained record of a request by its kind and whether it has settled: everything about a replacement is charged 192, so
--- that what commits can be replayed; a read 'readRecord' until it settles, then, untaken (a regional snapshot's hold), 160.
+-- that what commits can be replayed; a read 'readRecord' until it settles, then, untaken (a regional snapshot's hold), 160; a
+-- column read not yet settled 'readRecord' and 'runPrice' for each run it is charged for.
 recordPrice ∷ Bool → RecordKind → Word64
 recordPrice settled = \case
   RecordReplacement → 192
@@ -123,6 +128,7 @@ recordPrice settled = \case
   -- a read of whether regions were edited: 128 bytes and 128 for each region, and 128 more when its host prepares its settlement
   RecordEdited regions prepares → 128 + 128 * fromIntegral regions + (if prepares then 128 else 0)
   RecordRead → if settled then resultRecord else readRecord
+  RecordColumn runs → readRecord + runPrice * fromIntegral runs
   RecordOther → resultRecord
 
 -- | The most a whole-cell removal can raise the payload of the segment it edits: a dense

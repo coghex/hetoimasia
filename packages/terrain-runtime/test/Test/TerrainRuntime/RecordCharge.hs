@@ -1,5 +1,6 @@
 -- | A read's record charge: the service's record of a cell, column, surface, knowledge or regional snapshot read is charged 384 bytes
--- in the retained bank from its admission until its answer is settled, whatever it waits for meanwhile (its regions, its host's
+-- (a column 96 more for each run its answer can hold, "Test.TerrainRuntime.ColumnCharge") in the retained bank from its admission
+-- until its answer is settled, whatever it waits for meanwhile (its regions, its host's
 -- grant); then nothing for a model read, and 160 beside its footprint for a regional snapshot's record, which keeps only its hold. A
 -- read whose 384 the bank cannot fund is refused at the record check, which comes after the command slot's and, for a regional
 -- snapshot, before its reservation's, and a refused read holds nothing. A cancellation returns the charge whole: at once, or at the
@@ -29,16 +30,17 @@ readRecord = 128 + 2 * 128
 settledRegional ∷ Word64
 settledRegional = 160
 
--- | One read of the model: what it is, and how it is asked.
-data ModelRead = ModelRead String (Service → Endpoint → ArenaLease → IO (Either Refused Request))
+-- | One read of the model: what it is, how it is asked, and what its record is charged until its answer is settled.
+data ModelRead = ModelRead String (Service → Endpoint → ArenaLease → IO (Either Refused Request)) Word64
 
--- | A cell, a column, a surface and what is known of a cell, over 'soilOverStone'.
+-- | A cell, a column, a surface and what is known of a cell, over 'soilOverStone'. A column of eight levels is charged 96 bytes
+-- more for each ("Test.TerrainRuntime.ColumnCharge").
 modelReads ∷ [ModelRead]
 modelReads =
-  [ ModelRead "a cell" (\svc ep lease → cellWith svc ep lease (tile 3 3 0))
-  , ModelRead "a column" (\svc ep lease → columnWith svc ep lease (column 3 3) (range 0 8))
-  , ModelRead "a surface" (\svc ep lease → surfaceWith svc ep lease (column 3 3))
-  , ModelRead "what is known of a cell" (\svc ep lease → knowledgeWith svc ep lease (tile 3 3 0))
+  [ ModelRead "a cell" (\svc ep lease → cellWith svc ep lease (tile 3 3 0)) readRecord
+  , ModelRead "a column" (\svc ep lease → columnWith svc ep lease (column 3 3) (range 0 8)) (readRecord + 8 * 96)
+  , ModelRead "a surface" (\svc ep lease → surfaceWith svc ep lease (column 3 3)) readRecord
+  , ModelRead "what is known of a cell" (\svc ep lease → knowledgeWith svc ep lease (tile 3 3 0)) readRecord
   ]
 
 hostOf ∷ Bool → String
@@ -96,8 +98,8 @@ openedBase = withService defaultConfig $ \svc → openMain svc "main" >> (fst <$
 spec ∷ Spec
 spec = describe "A read's record charge" $ do
   forM_ [False, True] $ \preparing → do
-    forM_ modelReads $ \(ModelRead name submit) →
-      it ("charges 384 while it waits for its region and for its grant, and nothing once settled: " <> name <> ", " <> hostOf preparing) $ do
+    forM_ modelReads $ \(ModelRead name submit record) →
+      it ("charges " <> show record <> " while it waits for its region and for its grant, and nothing once settled: " <> name <> ", " <> hostOf preparing) $ do
         gate ← newDisarmedGate
         withGatedService defaultConfig alwaysAdmitting isJob gate $ \svc → do
           (_, lease) ← openMain svc "main"
@@ -108,12 +110,12 @@ spec = describe "A read's record charge" $ do
           request ← okOf (submit svc endpoint lease)
           -- admitted and held before its answer is staged: its region's load waits at the gate
           awaitReached gate
-          charged svc >>= (`shouldBe` (base + readRecord, []))
+          charged svc >>= (`shouldBe` (base + record, []))
           disarmGate gate
           openGate gate
           -- staged, the grant withheld
           staged svc host
-          charged svc >>= (`shouldBe` (base + readRecord, []))
+          charged svc >>= (`shouldBe` (base + record, []))
           -- settled and not taken: the model charges it, the service nothing
           grant host
           settlementOf host >>= \case
@@ -196,7 +198,7 @@ spec = describe "A read's record charge" $ do
       charged svc >>= (`shouldBe` (base, []))
       settleChecks svc
 
-  forM_ modelReads $ \(ModelRead name submit) → do
+  forM_ modelReads $ \(ModelRead name submit _) → do
     it ("returns every byte when it is cancelled while it waits for its region: " <> name) $ do
       gate ← newDisarmedGate
       withGatedService defaultConfig alwaysAdmitting isJob gate $ \svc → do

@@ -615,8 +615,8 @@ resultRecordBytes = 160
 
 -- | Bytes the retained bank holds: outstanding snapshots' backing, untaken
 -- results and the arenas' receipt tables.
-retainedBankUse ∷ St → Word64
-retainedBankUse st = sum (Map.elems (stateSnapshots st)) + sum (map regionalCharge (Map.elems (stateRegional st))) + sum (Map.elems (stateEditedHeld st)) + retainedRecordBytes st + receiptTableBytes * fromIntegral (receiptTables st)
+retainedBankUse ∷ Config → St → Word64
+retainedBankUse config st = sum (Map.elems (stateSnapshots st)) + sum (map regionalCharge (Map.elems (stateRegional st))) + sum (Map.elems (stateEditedHeld st)) + retainedRecordBytes config st + receiptTableBytes * fromIntegral (receiptTables st)
 
 -- | The receipt tables the service holds, each charged 'receiptTableBytes' in the retained bank from the admission of the open that
 -- creates its arena until the arena closes: every live arena, every pending open and every open that ended while its task still
@@ -630,19 +630,20 @@ receiptTables st = arenaUse st - Map.size (stateRetiring st)
 -- request can come to hold a record the model does not charge (a result not yet
 -- taken, a wait to be admitted again), and the reservation is then simply kept.
 -- Only a settled read, whose record the model still charges, holds none.
-retainedRecordBytes ∷ St → Word64
-retainedRecordBytes st = held (stateRequests st) + held (stateGhosts st)
+retainedRecordBytes ∷ Config → St → Word64
+retainedRecordBytes config st = held (stateRequests st) + held (stateGhosts st)
   where
-    held = Map.foldl' (\total req → total + requestRecordBytes req) 0
+    held = Map.foldl' (\total req → total + requestRecordBytes (configQueryLimits config) req) 0
 
 -- | What the service's own record of a request is charged in the retained bank now: nothing for a settled read whose record the
 -- model still charges; the one-region record for a settled regional snapshot, which keeps only its hold until it is taken or
--- released; otherwise its command's 'recordBytesOf', a read's 384 from its admission until its answer is settled included.
-requestRecordBytes ∷ Req → Word64
-requestRecordBytes req
+-- released; otherwise its command's 'recordBytesOf' under the service's query limits, a read's 384 and a column's runs from its
+-- admission until its answer is settled included.
+requestRecordBytes ∷ Q.QueryLimits → Req → Word64
+requestRecordBytes limits req
   | isDone req && reqModel req = 0
   | isDone req, CRegions {} ← reqCmd req = resultRecordBytes
-  | otherwise = recordBytesOf (reqCmd req)
+  | otherwise = recordBytesOf limits (reqCmd req)
 
 -- | Command slots the service holds for requests the model has no record of: a
 -- settled result not yet taken, and a pending open or attach.
@@ -700,7 +701,7 @@ limitRows config st =
   , LimitRow "views" (w (configMaxViews config)) (w (Map.size (stateViews st))) (sum [w (Set.size (clientViews c)) | c ← Map.elems (stateClients st)])
   , LimitRow "clients" (w (configMaxClients config)) (w (Map.size (stateClients st))) (w (length (Map.keys (stateClients st))))
   , LimitRow "command slots" slotLimit (fromIntegral (R.slotInUse model R.CommandSlot) + w (slotsHeldHere st)) (w (length [() | req ← requestsAndGhosts, reqModel req]) + sum (map slotOf requestsAndGhosts))
-  , LimitRow "retained bank" (configRetainedBytes config) (retainedBankUse st) (sum [bytes | (_, bytes) ← Map.elems (rwHolds (stateWork st))] + sum [bytes | (_, bytes) ← Map.elems (rwRegional (stateWork st))] + sum (Map.elems (editedRecordsOwed st)) + sum (map recordOf requestsAndGhosts) + receiptHeld)
+  , LimitRow "retained bank" (configRetainedBytes config) (retainedBankUse config st) (sum [bytes | (_, bytes) ← Map.elems (rwHolds (stateWork st))] + sum [bytes | (_, bytes) ← Map.elems (rwRegional (stateWork st))] + sum (Map.elems (editedRecordsOwed st)) + sum (map recordOf requestsAndGhosts) + receiptHeld)
   ]
   where
     model = stateModel st
@@ -718,7 +719,7 @@ limitRows config st =
       | isRegionalReq req = 1
       | waitingReadmission req = 1
       | otherwise = 0
-    recordOf = requestRecordBytes
+    recordOf = requestRecordBytes (configQueryLimits config)
     -- the receipt tables, enumerated from the holders: each live arena's table, and the table each pending or orphaned open is
     -- to create
     receiptHeld = receiptTableBytes * (w (Map.size (stateArenas st)) + w (length [() | ClaimPending _ ← Map.elems (stateNames st)]) + w (orphanOpens st))
@@ -732,8 +733,8 @@ capacityRefusal config st producesRecord = recordRefusal config st (if producesR
 recordRefusal ∷ Config → St → Word64 → Maybe R.Refusal
 recordRefusal config st record
   | held >= limit = Just (R.Busy (R.SlotFull R.CommandSlot limit held 1))
-  | record > 0 && retainedBankUse st + record > configRetainedBytes config =
-      Just (R.Busy (R.BankFull R.StagingBank (configRetainedBytes config) (retainedBankUse st) record))
+  | record > 0 && retainedBankUse config st + record > configRetainedBytes config =
+      Just (R.Busy (R.BankFull R.StagingBank (configRetainedBytes config) (retainedBankUse config st) record))
   | otherwise = Nothing
   where
     model = stateModel st
@@ -982,7 +983,7 @@ decide editStep svc st rid = \case
     let spare
           | any ((> 0) . slotsHeld . arenaReceipts) (Map.elems (stateArenas st)) = replacementRecordBytes
           | otherwise = resultRecordBytes
-    when (retainedBankUse st + spare + receiptTableBytes > configRetainedBytes config) (Left (ShortRefused (RefusedBusy BusyRetained)))
+    when (retainedBankUse config st + spare + receiptTableBytes > configRetainedBytes config) (Left (ShortRefused (RefusedBusy BusyRetained)))
     Right (Insertion (COpen name source cid store) Nothing cid Nothing False [] (Just name))
   SubOpenInvalid client err → pure $ do
     _ <- first' ShortRefused (clientOf svc client st)
@@ -1037,7 +1038,7 @@ decide editStep svc st rid = \case
     Left short → pure (Left short)
     Right (lid, ls, aid, _) → case regionsInvalid regions of
       Just why → pure (Left (ShortRefused (RefusedInvalid why)))
-      Nothing → pure $ case recordRefusal config st (recordBytesOf command) of
+      Nothing → pure $ case recordRefusal config st (recordBytesOf (configQueryLimits config) command) of
         Just refusal → Left (busyWhy refusal)
         Nothing → Right (Insertion command (Just lid) (leaseClient ls) (Just aid) False [] Nothing)
         where
@@ -1052,7 +1053,7 @@ decide editStep svc st rid = \case
         Right hid → case recordRefusal config st readRecordBytes of
           Just refusal → pure (Left (busyWhy refusal))
           Nothing
-            | retainedBankUse st + readRecordBytes + reservation > configRetainedBytes config →
+            | retainedBankUse config st + readRecordBytes + reservation > configRetainedBytes config →
                 pure (Left (ShortRefused (RefusedBusy BusyRetained)))
             | otherwise →
                 applyEvent svc (R.AcquireHold (HoldId hid) aid R.Copied regions) >>= \case
@@ -1164,7 +1165,7 @@ decide editStep svc st rid = \case
           near (Revision n) = toInteger n + toInteger (pendingEdits aid st) + 1 >= toInteger (maxBound ∷ Word64)
        in near (D.authContent auth) || near (D.authKnowledge auth) || near (D.authStore auth)
     fixed lid ls aid cmd = do
-      let refusal = recordRefusal config st (recordBytesOf cmd)
+      let refusal = recordRefusal config st (recordBytesOf (configQueryLimits config) cmd)
       pure $ case refusal of
         Just why → Left (busyWhy why)
         Nothing → Right (Insertion cmd (Just lid) (leaseClient ls) (Just aid) False [] Nothing)
@@ -1180,7 +1181,7 @@ decide editStep svc st rid = \case
         | Just fault ← pausedFault arena → pure (Left (ShortFailed (StorageFailed fault)))
         | not (neverAdvances cmd), revisionExhausted aid arena → pure (Left (ShortRefused RefusedExhausted))
         | otherwise → do
-            outcome <- case recordRefusal config st (recordBytesOf cmd) of
+            outcome <- case recordRefusal config st (recordBytesOf (configQueryLimits config) cmd) of
               Just refusal → pure (Left refusal)
               Nothing → editStep (event aid (arenaRevision arena))
             pure $ case outcome of
@@ -1201,7 +1202,7 @@ decide editStep svc st rid = \case
       Right (lid, ls, aid, arena) → case demandFor (arenaSource arena) emptyChanges cmd of
         Left why → pure (Left (ShortFailed (SourceFailure (Text.pack why))))
         Right demands → do
-          outcome <- case recordRefusal config st (recordBytesOf cmd) of
+          outcome <- case recordRefusal config st (recordBytesOf (configQueryLimits config) cmd) of
             Just refusal → pure (Left refusal)
             Nothing → applyEvent svc (R.SubmitQuery rid aid (arenaRevision arena) demands)
           pure $ case outcome of
@@ -1248,7 +1249,7 @@ editedRequestEnded ∷ Service → RequestId → Req → STM ()
 editedRequestEnded svc rid req = do
   st <- readSt svc
   when (Map.member (GatherRequest rid) (stateGathers st) || Map.member rid (stateDelivering st)) $
-    modifySt svc (\s → s {stateEditedHeld = Map.insert rid (recordBytesOf (reqCmd req)) (stateEditedHeld s)})
+    modifySt svc (\s → s {stateEditedHeld = Map.insert rid (recordBytesOf (configQueryLimits (serviceConfig svc)) (reqCmd req)) (stateEditedHeld s)})
 
 -- | A regional snapshot's request has left the table. A borrow its request still owns (pending, or a
 -- result nobody took) is the service's to release: now, or, while its build still holds what it read or
@@ -1751,7 +1752,7 @@ acquireSnapshotSTM svc lease regions =
                       }
                   stats = residentStats (snapResident snapshot)
                   backing = fromIntegral (statPayloadBytes stats + statMetadataBytes stats) ∷ Word64
-                  outstanding = retainedBankUse st
+                  outstanding = retainedBankUse (serviceConfig svc) st
               -- Backing is charged conservatively per snapshot (a version two
               -- snapshots share is counted for each) and refused, before the model
               -- is touched, when the snapshot bank cannot hold it.
@@ -1872,8 +1873,8 @@ invariants config st =
     <> [ "command slots " <> show (R.slotInUse model R.CommandSlot) <> " + " <> show (slotsHeldHere st) <> " beyond the limit"
        | fromIntegral (R.slotInUse model R.CommandSlot) + slotsHeldHere st > fromIntegral (R.limitSlot (R.modelLimits model) R.CommandSlot ∷ Word64)
        ]
-    <> [ "retained bank holds " <> show (retainedBankUse st) <> " beyond its limit " <> show snapshotBank
-       | retainedBankUse st > snapshotBank
+    <> [ "retained bank holds " <> show (retainedBankUse config st) <> " beyond its limit " <> show snapshotBank
+       | retainedBankUse config st > snapshotBank
        ]
     <> [ "limit " <> limitRowName row' <> ": admission counts " <> show (limitRowCounted row') <> " but the entities holding it number " <> show (limitRowHeld row')
        | row' <- limitRows config st

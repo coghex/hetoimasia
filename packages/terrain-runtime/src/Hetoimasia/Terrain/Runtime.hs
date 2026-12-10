@@ -1153,7 +1153,7 @@ inspectCensusSTM svc = do
             (case reqPhase req of Done → True; _ → False)
             ghost
             (case reqCmd req of CRemove {} → 1; CNarrow {} → 1; CReplace request → length (packedTiles request); _ → 0)
-            (case reqCmd req of CReplace {} → RecordReplacement; CSettledReplace → RecordReplacement; COvertaken → RecordReplacement; CReplayed {} → RecordReplay; CConflicted → RecordConflict; CAnswered → RecordDelivered; CEdited units _ → edited req units; CEditedRead units _ → edited req units; CEditedSettled units → edited req units; CCell {} → RecordRead; CColumn {} → RecordRead; CSurface {} → RecordRead; CKnowledge {} → RecordRead; CRegions {} → RecordRead; CSettledRead {} → RecordRead; _ → RecordOther)
+            (case reqCmd req of CReplace {} → RecordReplacement; CSettledReplace → RecordReplacement; COvertaken → RecordReplacement; CReplayed {} → RecordReplay; CConflicted → RecordConflict; CAnswered → RecordDelivered; CEdited units _ → edited req units; CEditedRead units _ → edited req units; CEditedSettled units → edited req units; CCell {} → RecordRead; CColumn _ range → RecordColumn (columnRunsCharged (configQueryLimits (serviceConfig svc)) range); CSurface {} → RecordRead; CKnowledge {} → RecordRead; CRegions {} → RecordRead; CSettledRead {} → RecordRead; _ → RecordOther)
         | req ← Map.elems reqs
         ]
       -- an edited read is charged for its regions and a unit more when its host prepares its settlement ('editedUnits')
@@ -1178,12 +1178,12 @@ inspectCensusSTM svc = do
 inspectRetainedChargesSTM ∷ Service → STM (Word64, [(R.HoldId, Word64)])
 inspectRetainedChargesSTM svc = do
   st <- readSt svc
-  pure (retainedBankUse st, Map.toList (stateSnapshots st))
+  pure (retainedBankUse (serviceConfig svc) st, Map.toList (stateSnapshots st))
 
 inspectSnapshotBytes ∷ Service → IO (Word64, Word64)
 inspectSnapshotBytes svc = do
   st <- readTVarIO (serviceState svc)
-  pure (retainedBankUse st, configRetainedBytes (serviceConfig svc))
+  pure (retainedBankUse (serviceConfig svc) st, configRetainedBytes (serviceConfig svc))
 
 -- | A read-only view of an arena's contents: its committed authority (content, knowledge and
 -- store revisions), its residency generation, its resident detail and palette, and its store's

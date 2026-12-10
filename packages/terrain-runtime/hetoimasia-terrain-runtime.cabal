@@ -217,6 +217,7 @@ test-suite terrain-runtime-tests
         Test.TerrainRuntime.ClientBatch
         Test.TerrainRuntime.ClientBatchSpec
         Test.TerrainRuntime.Closure
+        Test.TerrainRuntime.ColumnCharge
         Test.TerrainRuntime.Concurrent
         Test.TerrainRuntime.Credits
         Test.TerrainRuntime.Fixtures
