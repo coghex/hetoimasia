@@ -21,7 +21,7 @@ import Test.Hspec
 import Test.QuickCheck
 import qualified Test.Terrain.GeneratedFixtures as F
 import qualified Test.Terrain.Query.Left as Left
-import Test.Terrain.GeneratedFixtures (Mat (..), cellGen, gAt, gSpec, onHeld, rng, tile, withSource)
+import Test.Terrain.GeneratedFixtures (Mat (..), cellGen, gSpec, onHeld, rng, tile, withSource)
 import Test.Terrain.Model
 
 limitless ∷ ChangeLimits
@@ -182,7 +182,7 @@ rangeSpec = describe "column ranges" $ do
     onHeld F.flat [] $ \h → do
       let ask limits lo hi = columnRuns limits h emptyChanges (F.col 0 0) (rng lo hi)
           wide = QueryLimits {limitReturnedRuns = maxBound, limitRangeLevels = 8192}
-      fmap (fmap (map runCell)) (ask wide 20 21) `shouldBe` Right (Right [gAt F.flat 0 0 20])
+      fmap (fmap (map runCell)) (ask wide 20 21) `shouldBe` Right (Right [Air])
       fmap (fmap (map (\r → (zRangeLo (runRange r), zRangeHi (runRange r))))) (ask wide 15 25) `shouldBe` Right (Right [(15, 25)])
       ask wide {limitReturnedRuns = 0} 20 21 `shouldBe` Right (Left (TooManyRuns 0))
       ask wide {limitReturnedRuns = 1} 20 21 `shouldSatisfy` either (const False) (either (const False) (const True))
@@ -416,4 +416,4 @@ heldSpec = describe "reads of a held chunk" $ do
       zipWith (==) resolved expected `shouldBe` [True, True, True]
   it "answers the cell its function states at the highest supported column one way and the lowest the other" $
     onHeld F.flat [F.regionOf highest lowest 0] $ \h →
-      cellAt h emptyChanges (tile highest lowest 0) `shouldBe` Right (gAt F.flat highest lowest 0)
+      cellAt h emptyChanges (tile highest lowest 0) `shouldBe` Right (F.solid "dirt" 15)

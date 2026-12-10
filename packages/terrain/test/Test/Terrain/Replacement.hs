@@ -100,13 +100,17 @@ restorationSpec = describe "restoration" $
   it "reads an exact run across a source solid, and the source solid between two exact runs" $
     onHeld ground chunks $ \h → do
       readsAgree h (runsAt [(39, 42, Exact (corner "c" 13))]) [(39, corner "c" 13), (40, corner "c" 13), (41, corner "c" 13)]
-      readsAgree h (runsAt [(39, 40, Exact (corner "c" 13)), (41, 42, Exact (corner "c" 13))]) [(39, corner "c" 13), (41, corner "c" 13)]
+      let apart = runsAt [(39, 40, Exact (corner "c" 13)), (41, 42, Exact (corner "c" 13))]
+      exactRuns apart (mustColumn 0 0) `shouldBe` [(mustRange 39 40, corner "c" 13), (mustRange 41 42, corner "c" 13)]
+      readsAgree h apart [(39, corner "c" 13), (41, corner "c" 13)]
 
 runsSpec ∷ Spec
 runsSpec = describe "runs" $ do
   it "reads adjacent exact runs of different cells each as its own cell" $
-    onHeld ground chunks $ \h →
-      readsAgree h (runsAt [(20, 22, Exact (corner "c" 13)), (22, 23, Exact (corner "c" 3)), (23, 25, Exact (corner "c" 13))]) ([(z, corner "c" 13) | z ← [20, 21, 23, 24]] ++ [(22, corner "c" 3)])
+    onHeld ground chunks $ \h → do
+      let split = runsAt [(20, 22, Exact (corner "c" 13)), (22, 23, Exact (corner "c" 3)), (23, 25, Exact (corner "c" 13))]
+      exactRuns split (mustColumn 0 0) `shouldBe` [(mustRange 20 22, corner "c" 13), (mustRange 22 23, corner "c" 3), (mustRange 23 25, corner "c" 13)]
+      readsAgree h split ([(z, corner "c" 13) | z ← [20, 21, 23, 24]] ++ [(22, corner "c" 3)])
   it "reads a mask run and an exact run side by side in one column" $ do
     let mixed = runsAt [(2, 4, Tagged (ReplaceMask (mask 12))), (4, 6, Exact (corner "c" 13))]
     replacementRuns mixed (mustColumn 0 0) `shouldBe` [(mustRange 2 4, ReplaceMask (mask 12))]
@@ -224,8 +228,8 @@ accountingSpec = describe "accounting" $ do
           -- under a ceiling, the levels at or above it that no run covers are air: the overlay says so with air runs added first
           airAbove = [(column, mustRange top 60, Tagged ReplaceAir)]
        in onHeld ground chunks $ \h →
-            (highestOccupiedOf h column Nothing listed, highestOccupiedOf h column (Just (fromInteger top)) listed)
-              === (highestOccupied h (overlayOf runs) column, highestOccupied h (overlayOf (airAbove <> runs)) column)
+            (must (highestOccupiedOf h column Nothing listed), must (highestOccupiedOf h column (Just (fromInteger top)) listed))
+              === (must (highestOccupied h (overlayOf runs) column), must (highestOccupied h (overlayOf (airAbove <> runs)) column))
 
 -- | Ascending, disjoint runs of one column around the ground's levels: any run a store may hold (air, a corner mask of the
 -- ground's cell, an exact cell), with gaps between some.
