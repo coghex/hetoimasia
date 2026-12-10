@@ -1224,7 +1224,9 @@ for the manager's ordering:
   region are moved or deleted under the owner's rule (D-8 as amended), the
   groups "discovery over a function source" and "processing a chunk"
   counting as cover; a sealed space a fixture authored in its recipe is
-  carved by the model's edits instead.
+  carved by the model's edits instead; and the examples WGS-9 leaves in
+  place for it, which assert discovery or the opening geometry over a recipe
+  (the corner-cell module's), each named in WGS-9's pull request.
 - **Phase:** 2
 - **Depends on:** WGS-9, WGS-14
 - **Ordering:** `not on the critical path`
@@ -1244,9 +1246,13 @@ for the manager's ordering:
 - **Outcome:** the discovery examples about narrowing and replacement that
   guard behaviour nothing else covers stand on a function source.
 - **Scope:** the discovery narrowing and discovery replacement modules, moved
-  or deleted under the owner's rule (D-8 as amended), on WGS-19's harness.
+  or deleted under the owner's rule (D-8 as amended), on WGS-19's harness;
+  and the examples WGS-9 leaves in place for it, which assert what retained
+  changes do behind the recipe's edit functions (`removeCell`, `narrowCell`,
+  `replaceCells`, frozen with the recipe), each named in WGS-9's pull
+  request: covered through the discovery model's staged edits, or deleted.
 - **Phase:** 2
-- **Depends on:** WGS-19
+- **Depends on:** WGS-9, WGS-19
 - **Ordering:** `not on the critical path`
 - **Relevant decisions:** D-8
 - **Acceptance signals:** as WGS-19's, for these modules.
