@@ -158,6 +158,7 @@ module Hetoimasia.Terrain.Residency
   , limitCameraRegions
   , limitRegionStoredBytes
   , limitAgingQuanta
+  , limitChunkBytes
   , minimumBytes
   , explicitMinimumBytes
 
@@ -236,6 +237,8 @@ module Hetoimasia.Terrain.Residency
   , RequestInfo (..)
   , modelRequests
   , modelHolds
+  , CameraCount (..)
+  , modelCameraCount
   , modelInvariants
   ) where
 
