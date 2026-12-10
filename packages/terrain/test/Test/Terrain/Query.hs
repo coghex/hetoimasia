@@ -14,7 +14,7 @@ import Hetoimasia.Terrain.Changes
 import Hetoimasia.Terrain.Coordinate (axisValue)
 import Hetoimasia.Terrain.Generated
 import Hetoimasia.Terrain.Query
-import Hetoimasia.Terrain.Shape (cornerMaskValue, keyCorner)
+import Hetoimasia.Terrain.Shape (allShapeKeys, cornerMaskValue, keyCorner)
 import System.Mem.StableName (StableName, makeStableName)
 import Test.Hspec
 import Test.QuickCheck
@@ -76,8 +76,23 @@ dirtOverStone = cellGen "dirt over stone" 0 64 (\_ _ → 2) (\_ _ _ → Just (Di
 dirtStated ∷ Stated
 dirtStated = Stated 0 64 "stone" (\_ _ → 2) (\_ _ _ → Just ("dirt", 15))
 
+-- | Each of the 15 occupied keys at level 0 of its own column: the key of 'allShapeKeys' numbered x, in stone, in column
+-- (x, 0) for x from 0 to 14. Air on level 1 below the sky at level 2, and stone below level 0.
+everyKey ∷ F.Gen
+everyKey = cellGen "each occupied key in its own column" 0 64 (\_ _ → 2) (\x _ z → if z == 0 && x >= 0 && x < 15 then Just (Stone, cornerMaskValue (keyCorner (allShapeKeys !! fromInteger x))) else Nothing)
+
 cellSpec ∷ Spec
-cellSpec = describe "cell queries" $
+cellSpec = describe "cell queries" $ do
+  it "equals the geometry table's key for each of the 15 occupied keys, and air has none" $
+    onHeld everyKey (foldr (\r rs → if r `elem` rs then rs else r : rs) [] [F.regionOf x 0 z | x ← [0 .. 14], z ← [0, 1]]) $ \h → do
+      length allShapeKeys `shouldBe` 15
+      forM_ (zip [0 ..] allShapeKeys) $ \(x, key) → do
+        fmap cellShapeKey (cellAt h emptyChanges (tile x 0 0)) `shouldBe` Right (Just key)
+        fmap (fmap snd . cellOccupant) (cellAt h emptyChanges (tile x 0 0)) `shouldBe` Right (Just key)
+        fmap (fmap (\o → (toInteger (axisValue (occupiedLevel o)), materialIdString (occupiedMaterial o), occupiedShape o))) (highestOccupied h emptyChanges (F.col x 0))
+          `shouldBe` Right (Just (0, "stone", key))
+        fmap cellShapeKey (cellAt h emptyChanges (tile x 0 1)) `shouldBe` Right Nothing
+      cellShapeKey Air `shouldBe` Nothing
   it "answers the same for any request order" $
     onHeld dirtOverStone [(0, 0, 0)] $ \h → do
       let zs = [5, -4, 0, lowest, highest, -3, -2, 1, -1000000]
@@ -93,6 +108,10 @@ rangeSpec = describe "column ranges" $ do
       let runsOver lo hi = fmap (fmap F.runsOf) (columnRuns defaultQueryLimits h emptyChanges (F.col 0 0) (rng lo hi))
       runsOver (highest - 5) topEnd `shouldBe` Right (Right [(highest - 5, highest - 3, Air), (highest - 3, topEnd, F.solid "stone" 3)])
       runsOver highest topEnd `shouldBe` Right (Right [(highest, topEnd, F.solid "stone" 3)])
+  it "crosses a deep stone interval without visiting its levels" $
+    onHeld dirtOverStone [] $ \h →
+      fmap (fmap F.runsOf) (columnRuns defaultQueryLimits h emptyChanges (F.col 0 0) (rng lowest (lowest + 8192)))
+        `shouldBe` Right (Right [(lowest, lowest + 8192, F.solid "stone" 15)])
   it "accepts a range of exactly 8,192 levels and refuses 8,193, without truncating" $
     onHeld F.tall [(0, 0, 0), (0, 0, 1)] $ \h → do
       let ask lo hi = columnRuns defaultQueryLimits h emptyChanges (F.col 0 0) (rng lo hi)

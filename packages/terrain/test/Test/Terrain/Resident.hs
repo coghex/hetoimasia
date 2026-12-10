@@ -69,6 +69,12 @@ coverageSpec = describe "explicit coverage" $ do
           stats = residentStats resident
       (statColumns stats, statSegments stats, statKnownCells stats, statPayloadBytes stats) `shouldBe` (1, 1, 1, 3)
       map segmentLength (residentSegments resident (mustColumn 0 0)) `shouldBe` [1]
+  it "creates a one-cell segment at great depth and does not fill the buried cells" $
+    withSoil $ \h → do
+      let (palette, resident) = demand h emptyChanges start (0, 0, lowest + 5, lowest + 6)
+          stats = residentStats resident
+      (statSegments stats, statKnownCells stats, statPayloadBytes stats) `shouldBe` (1, 1, 3)
+      cellsOf palette resident 0 0 [lowest + 4, lowest + 5, lowest + 6] `shouldBe` [Nothing, Just (Just ("stone", 15)), Nothing]
   it "does not materialize the gap between widely separated known segments" $
     withSoil $ \h → do
       let steps = [(0, 0, 0, 1), (0, 0, -(2 ^ (50 ∷ Int)), -(2 ^ (50 ∷ Int)) + 1), (0, 0, 2 ^ (60 ∷ Int), 2 ^ (60 ∷ Int) + 3), (0, 0, lowest, lowest + 1)]
