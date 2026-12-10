@@ -33,6 +33,7 @@ concrete precondition
 - [ ] WGS-21. Move the discovery closure examples and delete the last recipe examples of the kernel's suite
 - [x] WGS-16. Pack a generated chunk into a small, stated number of bytes — [#871]
 - [x] WGS-17. Charge held and waiting chunks in the residency model — [#872]
+- [x] WGS-23. Pack a chunk in bounded memory — [#880]
 - [x] WGS-4. Open, read and load an arena over a generator — [#873]
 - [x] WGS-22. Let a camera view ask for its regions' chunks in the residency model — [#877]
 - [x] WGS-18. Surface reads, views and borrowed snapshots over a function arena — [#874]
@@ -912,10 +913,11 @@ Arc-level signals; issue acceptance is written during processing.
 ## Delivery plan
 
 Order: WGS-1 can land at any time, and WGS-8 as soon as #836 has merged (see
-below). WGS-2, WGS-12, WGS-3, WGS-14, WGS-15, WGS-16, WGS-17, WGS-4, WGS-22,
-WGS-18, WGS-13 and WGS-5 are the critical path, in order; WGS-16, WGS-17,
-WGS-4, WGS-22 and WGS-18 need neither WGS-14 nor WGS-15 and can run beside
-them, and WGS-22 can run beside WGS-4. Each suite
+below). WGS-2, WGS-12, WGS-3, WGS-14, WGS-15, WGS-16, WGS-17, WGS-23, WGS-4,
+WGS-22, WGS-18, WGS-13 and WGS-5 are the critical path, in order; WGS-16,
+WGS-17, WGS-23, WGS-4, WGS-22 and WGS-18 need neither WGS-14 nor WGS-15 and
+can run beside them, WGS-23 can run beside WGS-17, and WGS-22 can run beside
+WGS-4. Each suite
 migration (WGS-9 and WGS-19 to WGS-21, WGS-10, WGS-11) follows the slices
 that give its package function support; WGS-19 to WGS-21 follow WGS-9 in
 order. WGS-6 and WGS-7 follow WGS-5 and are
@@ -925,7 +927,8 @@ function arena is refused with a typed error. Slice identifiers are stable;
 WGS-8 to WGS-11 were added by D-8, WGS-12 and WGS-13 by D-13, WGS-14 by the
 split of WGS-3, WGS-15 by the split of WGS-14, WGS-16, WGS-17 and WGS-18
 by the splits of WGS-4, WGS-19, WGS-20 and WGS-21 by the split of WGS-9, and
-WGS-22 by D-22, and all sit in work order, not numeric order.
+WGS-22 by D-22 and WGS-23 by the first review of WGS-4, and all sit in work
+order, not numeric order.
 
 Interaction with the shape retirement in flight (#837, then #838, then #836),
 for the manager's ordering:
@@ -1387,6 +1390,28 @@ for the manager's ordering:
 - **Out of scope:** the service (WGS-4); the copies' budget (WGS-6).
 - **Open questions:** `None`; D-17 carries a stop rule on the budgets.
 
+### WGS-23. Pack a chunk in bounded memory
+
+> Filed as #880. Split out of WGS-4 at its first review (manager decision,
+> 2026-12-10). Read from the code, packing keeps about 1.07 MiB of live
+> heap for a chunk of 32 runs a column, against the 18,008 bytes a job
+> reserves in staging for a chunk being generated (D-20).
+
+- **Outcome:** packing a chunk uses the memory its staging reservation pays
+  for.
+- **Scope:** `packChunk` writes each column's runs into one buffer of at
+  most the largest packed array and keeps nothing else between columns; no
+  answer, export, layout or figure changes.
+- **Phase:** 3
+- **Depends on:** WGS-16
+- **Ordering:** `critical path`
+- **Relevant decisions:** D-17, D-20
+- **Acceptance signals:** the existing examples of packing pass unchanged;
+  the README states what packing takes.
+- **Out of scope:** the service's generation workers (WGS-4); memory the
+  game's functions use.
+- **Open questions:** `None`
+
 ### WGS-4. Open, read and load an arena over a generator
 
 > Filed as #873. Narrowed twice at processing (manager sign-off,
@@ -1394,7 +1419,9 @@ for the manager's ordering:
 > charges are WGS-17, and surface reads, views and borrowed snapshots are
 > WGS-18. Until their slices those three, the edits, knowledge reads and
 > regional snapshots are refused over a function arena. This slice turns
-> the chunk figure on in the service, which WGS-17 leaves at zero.
+> the chunk figure on in the service, which WGS-17 leaves at zero. Its
+> first review (2026-12-10) found that packing a chunk uses memory no
+> budget counts; that is WGS-23, which this slice depends on.
 
 - **Outcome:** a native host opens an arena over a generator; cell and column
   reads load its chunks and answer over it, with generation off the owner
@@ -1406,7 +1433,7 @@ for the manager's ordering:
   level or a throwing function (D-11, D-15); cancellation and close, with a
   call in flight or none; the typed refusal of what later slices add.
 - **Phase:** 3
-- **Depends on:** WGS-3, WGS-16, WGS-17
+- **Depends on:** WGS-3, WGS-16, WGS-17, WGS-23
 - **Ordering:** `critical path`
 - **Relevant decisions:** D-1, D-4, D-10, D-11, D-15, D-17, D-20, D-21
 - **Acceptance signals:** the open settles with no call of either function; a
