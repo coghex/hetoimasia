@@ -34,6 +34,7 @@ concrete precondition
 - [x] WGS-16. Pack a generated chunk into a small, stated number of bytes — [#871]
 - [x] WGS-17. Charge held and waiting chunks in the residency model — [#872]
 - [x] WGS-4. Open, read and load an arena over a generator — [#873]
+- [x] WGS-22. Let a camera view ask for its regions' chunks in the residency model — [#877]
 - [x] WGS-18. Surface reads, views and borrowed snapshots over a function arena — [#874]
 - [ ] WGS-13. Run the reveal chain when a chunk loads
 - [ ] WGS-5. Edit generated ground
@@ -703,6 +704,30 @@ least under which other loading keeps moving. Rejected: four by default (a
 view's chunks arrive faster, and four game calls may run at once); a count
 tied to the machine's cores.
 
+### D-22. A view pays for every job it creates or shares
+
+Owner, 2026-12-10, after five review rounds of WGS-17 each found a place
+where camera work could leave explicit work short. The residency model
+decided once, when a job was created, whether it was camera work, by who
+created it. A view that shared a job an explicit request created was charged
+nothing, so when that request left, the view alone kept the job and explicit
+work could be short of its reserve until the job ended. Now a job is camera
+work from the camera admission that creates it or comes to share it, until it
+ends, and the camera share counts it from then. Nothing but a camera
+admission can raise what the camera is charged. This applies to every job,
+in an arena of any source.
+
+- What the player may see: when the camera moves over ground something else
+  is already loading and the camera's share is full, that patch of the view
+  appears when room frees or the load ends, where before it shared the load
+  at no charge.
+- WGS-17 carries the rule, and in it a view asks for no chunk. Views get
+  their chunks in WGS-22, which WGS-18 depends on.
+- No figure, bank or limit moves. The minimum budgets keep the camera
+  region's chunk figure (D-17, D-20).
+- Rejected: the rule with the views' chunks kept in WGS-17 (one larger
+  slice); narrowing WGS-17 with no new rule (the gap stays).
+
 ## Open questions
 
 ### Q-1. Who makes the untouched ground?
@@ -879,9 +904,10 @@ Arc-level signals; issue acceptance is written during processing.
 ## Delivery plan
 
 Order: WGS-1 can land at any time, and WGS-8 as soon as #836 has merged (see
-below). WGS-2, WGS-12, WGS-3, WGS-14, WGS-15, WGS-16, WGS-17, WGS-4, WGS-18,
-WGS-13 and WGS-5 are the critical path, in order; WGS-16, WGS-17, WGS-4 and
-WGS-18 need neither WGS-14 nor WGS-15 and can run beside them. Each suite
+below). WGS-2, WGS-12, WGS-3, WGS-14, WGS-15, WGS-16, WGS-17, WGS-4, WGS-22,
+WGS-18, WGS-13 and WGS-5 are the critical path, in order; WGS-16, WGS-17,
+WGS-4, WGS-22 and WGS-18 need neither WGS-14 nor WGS-15 and can run beside
+them, and WGS-22 can run beside WGS-4. Each suite
 migration (WGS-9 and WGS-19 to WGS-21, WGS-10, WGS-11) follows the slices
 that give its package function support; WGS-19 to WGS-21 follow WGS-9 in
 order. WGS-6 and WGS-7 follow WGS-5 and are
@@ -890,8 +916,8 @@ no load reveals covered air, which stays unknown, and until WGS-5 an edit of a
 function arena is refused with a typed error. Slice identifiers are stable;
 WGS-8 to WGS-11 were added by D-8, WGS-12 and WGS-13 by D-13, WGS-14 by the
 split of WGS-3, WGS-15 by the split of WGS-14, WGS-16, WGS-17 and WGS-18
-by the splits of WGS-4, and WGS-19, WGS-20 and WGS-21 by the split of WGS-9,
-and all sit in work order, not numeric order.
+by the splits of WGS-4, WGS-19, WGS-20 and WGS-21 by the split of WGS-9, and
+WGS-22 by D-22, and all sit in work order, not numeric order.
 
 Interaction with the shape retirement in flight (#837, then #838, then #836),
 for the manager's ordering:
@@ -1306,6 +1332,10 @@ for the manager's ordering:
 > stay with WGS-5. After its third review (manager sign-off, 2026-12-10) a
 > chunk has no job or lifecycle of its own: it is one more item a region
 > holds, loaded by ordinary load jobs under the rules cells already follow.
+> After its fifth (owner, 2026-12-10, D-22) it covers explicit requests
+> only: a job is camera work from the camera admission that creates or
+> shares it, a camera description that asks for a chunk is refused until
+> WGS-22, and the service keeps a chunk figure of zero until WGS-4.
 
 - **Outcome:** the pure residency model accounts a function arena's chunks:
   reserved while generated and waiting, charged at their packed bytes while
@@ -1317,13 +1347,14 @@ for the manager's ordering:
   hold it); needed, failed, superseded and satisfied as cells are today; the
   charge of a held chunk at its packed bytes; a chunk is kept only by the
   interests and jobs that asked for it, so a pin keeps none (D-20), and a
-  region's chunk may be dropped alone; the minimum budgets `mkLimits` checks,
-  with a chunk for every region of the largest query, and the edit cap
-  unmoved; an arena with no chunks charged as today.
+  region's chunk may be dropped alone; what makes a job camera work (D-22);
+  the minimum budgets `mkLimits` checks, with a chunk for every region of the
+  largest query, and the edit cap unmoved; an arena with no chunks charged as
+  today.
 - **Phase:** 3
 - **Depends on:** WGS-16
 - **Ordering:** `critical path`
-- **Relevant decisions:** D-17, D-20
+- **Relevant decisions:** D-17, D-20, D-22
 - **Acceptance signals:** the default limits validate with no figure moved; a
   request inside its caps over an arena of chunks is never refused for size;
   a held chunk is charged its packed bytes and the credit returns when it is
@@ -1342,7 +1373,8 @@ for the manager's ordering:
 > 2026-12-10): packing a chunk compactly is WGS-16, the residency model's
 > charges are WGS-17, and surface reads, views and borrowed snapshots are
 > WGS-18. Until their slices those three, the edits, knowledge reads and
-> regional snapshots are refused over a function arena.
+> regional snapshots are refused over a function arena. This slice turns
+> the chunk figure on in the service, which WGS-17 leaves at zero.
 
 - **Outcome:** a native host opens an arena over a generator; cell and column
   reads load its chunks and answer over it, with generation off the owner
@@ -1370,6 +1402,28 @@ for the manager's ordering:
   air (WGS-13).
 - **Open questions:** `None`; D-17 carries a stop rule on the budgets.
 
+### WGS-22. Let a camera view ask for its regions' chunks in the residency model
+
+> Filed as #877. Split out of WGS-17 by D-22.
+
+- **Outcome:** a camera description may ask for its regions' chunks, under
+  the rules WGS-17 gave explicit requests.
+- **Scope:** a view's demand asks for the chunk; its job is camera work and
+  is counted as WGS-17 counts camera work; a camera interest that asked
+  keeps the chunk against camera admissions and not against explicit ones;
+  a job that leaves nobody needing is ended and reported by the admission;
+  how duplicate and clipped entries of a description ask.
+- **Phase:** 3
+- **Depends on:** WGS-17
+- **Ordering:** `critical path`
+- **Relevant decisions:** D-17, D-20, D-22
+- **Acceptance signals:** camera work over chunks never takes from the
+  explicit reserve, whoever makes a chunk held; a view's chunk is given up
+  to an explicit request as its detail is today; no figure moves.
+- **Out of scope:** the service's views (WGS-18); explicit requests' chunks
+  and what makes a job camera work (WGS-17).
+- **Open questions:** `None`
+
 ### WGS-18. Surface reads, views and borrowed snapshots over a function arena
 
 > Filed as #874. Split from WGS-4 at processing (manager sign-off,
@@ -1385,7 +1439,7 @@ for the manager's ordering:
   failed regions; `withSnapshot`, and a pinned region's chunk dropped alone
   and rebuilt (D-20).
 - **Phase:** 3
-- **Depends on:** WGS-4, WGS-17
+- **Depends on:** WGS-4, WGS-22
 - **Ordering:** `critical path`
 - **Relevant decisions:** D-4, D-10, D-15, D-17, D-20
 - **Acceptance signals:** a surface read down a shaft several chunks deep
