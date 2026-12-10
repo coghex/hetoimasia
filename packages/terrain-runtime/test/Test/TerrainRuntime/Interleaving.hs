@@ -300,7 +300,7 @@ randomStep svc world depth = do
         (1, v : _, l : _) → do
           Just (x, y, z) <- pick world tiles
           let (area, local) = decomposeTile (tile x y z)
-          _ <- setViewDemand svc v l [RegionDemand area (coverageTile local)]
+          _ <- setViewDemand svc v l [RegionDemand area (coverageTile local) False]
           pure ()
         (2, v : _, _) → void (clearViewDemand svc v)
         (3, v : _, _) → closeView svc v >> modifyIORef' (wViews world) (drop 1)

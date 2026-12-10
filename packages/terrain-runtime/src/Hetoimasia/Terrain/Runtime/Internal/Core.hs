@@ -425,7 +425,7 @@ commandRanges surfaceWindow = \case
 -- | The demand of the cells an edit writes: one for each region, covering the cells it writes there.
 editDemands ∷ [TileCoord] → [RegionDemand]
 editDemands tiles =
-  [ R.RegionDemand region cover
+  [ R.RegionDemand region cover False
   | (region, cover) ← Map.toAscList (Map.fromListWith R.coverageUnion [(R.demandRegion d, R.demandCoverage d) | d ← map tileDemand tiles])
   ]
 
@@ -1669,7 +1669,8 @@ setViewDemandSTM svc (View tag vid) lease demands =
             | viewClient viewRec /= leaseClient ls → pure (Left RefusedAuthority)
             | not (leaseLive ls) → pure (Left RefusedAuthority)
             | otherwise → do
-                outcome <- applyEvent svc (R.SetCameraDemand vid (leaseArena ls) demands)
+                -- a view asks for no chunk: whatever the caller's demands say, none is asked for
+                outcome <- applyEvent svc (R.SetCameraDemand vid (leaseArena ls) [d {R.demandChunk = False} | d <- demands])
                 modifySt svc (\cur → cur {stateDispatchIdle = False})
                 case outcome of
                   Right report → do
@@ -1977,6 +1978,8 @@ modelLimitsFor config =
       , R.specExtentZ = toInteger ez
       , R.specHoldRegions = toInteger (R.limitHoldRegions limits)
       , R.specCameraRegions = toInteger (R.limitCameraRegions limits)
+      , -- the service asks for no chunk until it generates them: its model charges none, whatever the configured figure
+        R.specChunkBytes = 0
       }
   where
     limits = configLimits config

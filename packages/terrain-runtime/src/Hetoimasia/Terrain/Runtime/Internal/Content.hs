@@ -50,7 +50,7 @@ import Hetoimasia.Terrain.Runtime.Backed.LoadJob (checkPieces, columnsSegmentSta
 
 -- | The demand of one cell: its region and the one-cell coverage inside it.
 tileDemand ∷ TileCoord → RegionDemand
-tileDemand tile = let (region, local) = decomposeTile tile in RegionDemand region (coverageTile local)
+tileDemand tile = let (region, local) = decomposeTile tile in RegionDemand region (coverageTile local) False
 
 -- | The lowest and highest vertical region a finite half-open range of one column spans.
 columnRegionSpan ∷ ZRange → (Integer, Integer)
@@ -79,7 +79,7 @@ columnDemands column range = traverse piece [first .. final]
           lx = fromIntegral (localX local)
           ly = fromIntegral (localY local)
       cover ← either (Left . show) Right (coverageBox lx (lx + 1) ly (ly + 1) (fromInteger zLo) (fromInteger zHi))
-      Right (RegionDemand (RegionCoord rx ry (fromInteger rz)) cover)
+      Right (RegionDemand (RegionCoord rx ry (fromInteger rz)) cover False)
 
 -- | The staged result of a removal, ready to publish. Nothing in it has been
 -- published: the owner publishes it, with the success settlement, in one

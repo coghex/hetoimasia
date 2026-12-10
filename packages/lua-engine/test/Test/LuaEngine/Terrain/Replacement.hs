@@ -234,6 +234,7 @@ oneCellConfig = defaultConfig {configLimits = either (error . show) id (mkLimits
         , specExtentZ = 1
         , specHoldRegions = 256
         , specCameraRegions = 16384
+        , specChunkBytes = 0
         }
 
 yardPair ∷ Text

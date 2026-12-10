@@ -188,6 +188,7 @@ smallBank = case [limits | bytes ← [4096, 8192 .. 16 * 1024 * 1024], Right lim
         , specExtentZ = 32
         , specHoldRegions = 2
         , specCameraRegions = 0
+        , specChunkBytes = 0
         }
 
 -- | The corridor again at x 12 to 20, row 1 and level 2.
