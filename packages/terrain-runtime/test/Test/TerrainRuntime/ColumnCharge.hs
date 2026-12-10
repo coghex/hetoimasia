@@ -126,9 +126,12 @@ gatedColumn config preparing source at asked whileHeld settled = do
     whileHeld (now - base)
     disarmGate gate
     openGate gate
-    settlementOf host >>= settled
+    settlement ← settlementOf host
+    settled settlement
+    -- settled: the service charges nothing for it, before anything is taken
+    charged svc >>= (`shouldBe` (base, []))
     -- a success waits to be taken; a failure has already left the table
-    _ ← atomically (takeSTM svc request)
+    atomically (takeSTM svc request) >>= (`shouldBe` case settlement of Succeeded _ → Taken; _ → TakeReleased)
     drained svc
     charged svc >>= (`shouldBe` (base, []))
     settleChecks svc
@@ -227,8 +230,12 @@ spec = describe "A column read's charge" $ do
         removed ← settlementOf remover >>= \case
           Succeeded (ARemoved a) → pure a
           other → expectationFailure ("the removal settled as " <> show other) >> fail "unreachable"
+        -- both answers are stale: both columns are read again and staged at the new revision in the full bank, their grants still
+        -- withheld, and the bank stays full
+        forM_ [older, younger] (stagedTimes 2 svc)
+        charged svc >>= (`shouldBe` (base + 2 * charge asked + removalRecord, []))
         inspectSnapshotBytes svc >>= (`shouldBe` (base + 2 * charge asked + removalRecord, base + 2 * charge asked + removalRecord))
-        -- both answers are stale; both hosts grant, and both columns are read again in the full bank
+        -- both hosts grant
         grant older
         grant younger
         forM_ [(older, olderRequest), (younger, youngerRequest)] $ \(host, request) → do
