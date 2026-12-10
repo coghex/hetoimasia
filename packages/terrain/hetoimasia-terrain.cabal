@@ -140,6 +140,7 @@ test-suite terrain-tests
         Test.Terrain.Reference
         Test.Terrain.Replacement
         Test.Terrain.Residency
+        Test.Terrain.ResidencyChunks
         Test.Terrain.ResidencyCycle
         Test.Terrain.ResidencyOracle
         Test.Terrain.ResidencyProperty
