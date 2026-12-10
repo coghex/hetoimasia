@@ -710,7 +710,7 @@ victimExamples = describe "chunks as victims" $ do
           _ → False
       other → expectationFailure ("expected one chunk victim, got " <> show other)
 
-  it "does not take the chunk a query names and asks for" $ do
+  it "does not take the chunk a query names and asks for, and takes it alone, before a newer region, when the query does not ask" $ do
     m0 ← opened tight
     -- r0's chunk is older than r1's two cells (420), and nothing but the query keeps either.
     m1 ← loadedAndWithdrawn m0 1 (ask 1 r0 c0) 400
@@ -720,6 +720,10 @@ victimExamples = describe "chunks as victims" $ do
     (_, accepted) ← stepOk m3 (query 4 [chunkDemand r0 c0, demand r5 c0])
     let adm = admission accepted
     (admissionVictims adm, admissionChunkVictims adm, map snd (admissionJobs adm)) `shouldBe` ([(a1, r1)], [], [r5])
+    -- Naming r0 without asking leaves its chunk unkept: either it or r1 would cover the
+    -- 282 short, and the older goes.
+    (_, older) ← stepOk m3 (query 4 [demand r0 c0, demand r5 c0])
+    (admissionVictims (admission older), admissionChunkVictims (admission older)) `shouldBe` ([], [(a1, r0)])
 
   it "lists a region with a chunk and no detail, charges it the chunk alone, and takes it as a victim" $ do
     m0 ← opened tight
