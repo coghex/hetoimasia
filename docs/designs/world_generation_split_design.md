@@ -1478,21 +1478,26 @@ for the manager's ordering:
 > Filed as #874. Split from WGS-4 at processing (manager sign-off,
 > 2026-12-10). A region of a view needs its chunk when it lies between the
 > generator's stated levels, so setting a view's demand calls no function of
-> the game; a borrowed snapshot works as over a recipe.
+> the game; a borrowed snapshot works as over a recipe. Owner decision,
+> 2026-12-10: a surface read states its whole demand at admission, as every
+> read does, and never asks for more room partway down.
 
 - **Outcome:** over a function arena a surface read walks down to the ground,
   views load chunks as best-effort camera work, and a borrowed snapshot pins
   loaded detail.
-- **Scope:** the surface read's walk, one chunk at a time, admitted again for
-  each chunk and waiting while the model is busy; a view's demand and its
-  failed regions; `withSnapshot`, and a pinned region's chunk dropped alone
+- **Scope:** the surface read's demand, a column read's from under the stated
+  lowest level to its sky level, admitted or refused whole; its walk from the
+  top down, which stops at the ground and gives back the chunks below it; a
+  view's demand and its failed regions; `withSnapshot`, and a pinned region's chunk dropped alone
   and rebuilt (D-20).
 - **Phase:** 3
 - **Depends on:** WGS-4, WGS-22
 - **Ordering:** `critical path`
 - **Relevant decisions:** D-4, D-10, D-15, D-17, D-20
-- **Acceptance signals:** a surface read down a shaft several chunks deep
-  answers under limits that hold one chunk; a counting generator shows a
+- **Acceptance signals:** a surface read answers from a higher region while
+  a lower chunk's call is still held, and its reservations return once that
+  call ends; under a bank that holds one surface read's demand a second is
+  refused busy and the first settles; a counting generator shows a
   view's calls only for regions between the stated levels, none when the
   demand is set; a view crossing more ground than the resident bank holds
   keeps the bank within its figure; a view over a failing chunk reports that
