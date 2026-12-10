@@ -199,9 +199,9 @@ A removal is staged, then committed:
 
 Every record the service itself holds for a request is charged **from admission** to
 take, discard or cancellation, in the retained bank (160 accounted bytes each, a
-one-region command record; a replacement's, of one cell or two, its replay's and its identity conflict's is a two-region one, 192, so that what the bank admits to commit it also admits to replay): a removal's (pending, then its settled result, a no-op's
-included, until the holder takes it with `await`, or `retire` for a host) and a pending
-open's or attach's. A settled result the model no longer records, and a pending open
+one-region command record; a replacement's, of one cell or two, its replay's and its identity conflict's is a two-region one, 192, so that what the bank admits to commit it also admits to replay; a cell, column, surface, knowledge or regional snapshot read's is 384, 128 bytes and two of an edited-region read's 128-byte units, from its admission until its answer is settled, whatever it waits for meanwhile): a removal's (pending, then its settled result, a no-op's
+included, until the holder takes it with `await`, or `retire` for a host), a pending
+open's or attach's, and a read's until it settles; a settled regional snapshot's, which keeps only its hold, is charged 160 until it is taken or released. A settled result the model no longer records, and a pending open
 or attach, also hold a command slot. Admission of any of them is busy once the slots
 are full or the bank cannot hold one more record, and a snapshot cannot take space
 promised to a pending request, nor the reverse; a read's record stays charged by the
@@ -403,8 +403,9 @@ terrain-and-knowledge copy of at most `specHoldRegions` whole regions (16 × 16 
 It is admitted at once or refused, creating nothing: `RefusedInvalid` for an empty set, a duplicate
 region, a region of unsupported coordinates, more than `specHoldRegions` regions, or any region set
 under a configured extent smaller than a region (a copy covers whole regions, and a request may touch
-only cells inside the extent); `RefusedBusy BusyRetained` when the retained bank cannot make its
-reservation; the usual authority and closure refusals.
+only cells inside the extent); `RefusedBusy (BusyModel (BankFull StagingBank …))` when the retained bank
+cannot fund the request's record (384), checked first, and `RefusedBusy BusyRetained` when it cannot
+make its reservation beside that record; the usual authority and closure refusals.
 
 **The value** (`RegionSnapshot`, abstract, accessors only): the arena incarnation; the content and
 knowledge revisions of the one committed version it was read from; the residency generation read in the
@@ -450,11 +451,12 @@ request still settles with the copy. Pressure keeps the build and starts the int
 it has changed. A copy discovers nothing, materializes nothing and changes no residency, recency or
 revision.
 
-**Its charge**, from admission: a command slot and the request's record (160 bytes), like any request; a
-copied hold in the model (`Copied`: hold records on the camera's share of staging; no residency,
-protection or recency); and, in the snapshot backing bank (`configRetainedBytes`), a reservation of the
-most the result can hold (`regionSnapshotReservation`: the record, `worstRegionBytes` a region and one
-region's build scratch, `buildScratchBytes`). A region at its worst is its 200-byte entry, a terrain part of 256 columns of `2 + 6 × 32` bytes and a knowledge part of 256 classes of 32 runs
+**Its charge**, from admission: a command slot and the request's record, a read's 384 bytes while the
+request is pending, beside the backing reservation, and 160 once it is settled and not taken, beside the
+footprint; a copied hold in the model (`Copied`: hold records on the camera's share of staging; no
+residency, protection or recency); and, in the snapshot backing bank (`configRetainedBytes`), a
+reservation of the most the result can hold (`regionSnapshotReservation`: the snapshot's header,
+`worstRegionBytes` a region and one region's build scratch, `buildScratchBytes`). A region at its worst is its 200-byte entry, a terrain part of 256 columns of `2 + 6 × 32` bytes and a knowledge part of 256 classes of 32 runs
 with the column map: 66,832 bytes. The scratch is 320 columns of 34 levels, a gathered run a level at `gatheredRunBytes` (256: the packed run its read keeps and the run it is decoded into in the map of its plan)
 with the column's entry, the plan's pieces (256 classes of 34 at 16) and the evaluated tiles (8,192 at 48): 3,333,120 bytes. In the settlement transaction the charge becomes the copy's
 footprint, kept until the release. The borrow counts among the borrowers service closure waits for.
@@ -581,9 +583,10 @@ the stores only after the borrowers finish.
   admission order holds (see Ordering); ready pinned reads are stepped in turn; the
   model's round-robin and aging choose among loads.
 * **The retained-bank reservation.** Every request reserves one result record
-  (`resultRecordBytes`) in the retained bank when it is admitted, because every request can
-  come to hold a record the model does not charge (a result not yet taken, a wait to be
-  admitted again). The reservation is simply kept through such a transition, so a wait
+  (`resultRecordBytes`, 160; a cell, column, surface, knowledge or regional snapshot read's
+  `readRecordBytes`, 384, until it settles) in the retained bank when it is admitted, because
+  every request can come to hold a record the model does not charge (a result not yet taken,
+  a wait to be admitted again). The reservation is simply kept through such a transition, so a wait
   never adds to a full bank; only a settled read, whose record the model still charges,
   holds none.
 * **Readmission.** When a commit supersedes a pending request's revision it is admitted
