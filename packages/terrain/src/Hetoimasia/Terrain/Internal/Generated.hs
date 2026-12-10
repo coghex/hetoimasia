@@ -81,7 +81,7 @@ import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import Data.Word (Word16, Word32, Word8)
-import GHC.Exts (ByteArray#, Int (..), Int64#, indexWord16Array#, indexWord32Array#, newByteArray#, sizeofByteArray#, unsafeFreezeByteArray#, writeWord16Array#, writeWord32Array#)
+import GHC.Exts (ByteArray#, Int (..), Int64#, copyMutableByteArray#, indexWord16Array#, indexWord32Array#, newByteArray#, sizeofByteArray#, unsafeFreezeByteArray#, writeWord16Array#, writeWord32Array#)
 import GHC.Int (Int64 (..))
 import GHC.ST (ST (..))
 import GHC.Word (Word16 (..), Word32 (..))
@@ -383,27 +383,28 @@ packedRuns g chunk index = go (clearBit (startsOf bytes index) 0) (codesOf bytes
       | otherwise = (countTrailingZeros later, codeAt at) : go (later .&. (later - 1)) (at + 1)
     codeAt at = codeCell g (word16At bytes at)
 
--- | A column of a chunk as packing makes it: its run starts, its codes from the bottom up and how many.
-data PackedColumn = PackedColumn !Word32 [Word16] !Int
+-- | The bytes of the largest array a chunk can have, every column holding 32 runs: the length of the work buffer 'packChunk'
+-- writes a chunk into.
+bufferBytes ∷ Int
+bufferBytes = indexBytes + 2 * 256 * 32
 
--- | The byte array of a chunk's 256 columns, in column order.
-encodeChunk ∷ [PackedColumn] → ByteArray
-encodeChunk packed = runST $ do
-  let total = sum [count | PackedColumn _ _ count ← packed]
-  array ← newBytes (indexBytes + 2 * total)
-  let fill !_ !_ [] = pure ()
-      fill index offset (PackedColumn starts codes count : rest) = do
-        writeWord32 array index starts
-        writeWord16 array (512 + index) (fromIntegral offset)
-        sequence_ [writeWord16 array (indexBytes `div` 2 + offset + k) code | (k, code) ← zip [0 ..] codes]
-        fill (index + 1) (offset + count) rest
-  fill 0 0 packed
-  freezeBytes array
-  where
-    newBytes (I# n) = ST $ \s → case newByteArray# n s of (# s', array #) → (# s', MutableByteArray array #)
-    writeWord32 (MutableByteArray array) (I# index) (W32# value) = ST $ \s → (# writeWord32Array# array index value s, () #)
-    writeWord16 (MutableByteArray array) (I# index) (W16# value) = ST $ \s → (# writeWord16Array# array index value s, () #)
-    freezeBytes (MutableByteArray array) = ST $ \s → case unsafeFreezeByteArray# array s of (# s', frozen #) → (# s', ByteArray frozen #)
+-- | Finish a chunk: a new array of exactly the buffer's first @used@ bytes, copied from it. The buffer and the new array are
+-- both live until the copy is done, and the buffer is garbage once this returns. The chunk is never the buffer shortened in
+-- place: a large array keeps the memory it was allocated with when it is shortened, and 'packedChunkBytes', which reads the
+-- array's length, would then cover less than the chunk keeps alive.
+finishChunk ∷ MutableByteArray t → Int → ST t ByteArray
+finishChunk (MutableByteArray buffer) (I# used) = ST $ \s → case newByteArray# used s of
+  (# s1, array #) → case copyMutableByteArray# buffer 0# array 0# used s1 of
+    s2 → case unsafeFreezeByteArray# array s2 of (# s3, frozen #) → (# s3, ByteArray frozen #)
+
+newBytes ∷ Int → ST t (MutableByteArray t)
+newBytes (I# n) = ST $ \s → case newByteArray# n s of (# s', array #) → (# s', MutableByteArray array #)
+
+writeWord32 ∷ MutableByteArray t → Int → Word32 → ST t ()
+writeWord32 (MutableByteArray array) (I# index) (W32# value) = ST $ \s → (# writeWord32Array# array index value s, () #)
+
+writeWord16 ∷ MutableByteArray t → Int → Word16 → ST t ()
+writeWord16 (MutableByteArray array) (I# index) (W16# value) = ST $ \s → (# writeWord16Array# array index value s, () #)
 
 -- | The packed chunks a caller holds, by region.
 newtype Chunks s = Chunks (Map RegionCoord (PackedChunk s))
@@ -452,70 +453,114 @@ regionSupported (RegionCoord rx ry rz) = inside 16 rx && inside 16 ry && inside 
 -- at or above the highest, and when it holds a solid at or above its sky level. The first failure is returned and no cell of the
 -- chunk exists. Every value of the function's answer it visits is forced before a result returns, so an exception among them
 -- surfaces at this call; it visits nothing after a failure, in the failing column or a later one.
+--
+-- A region outside the supported levels or columns is refused first, before either of the game's functions is demanded. The
+-- chunk function is applied to the region once, lazily: that one application is shared by the columns, and is first demanded
+-- when packing reaches a column whose sky-level check passes, so a chunk that fails at its first column's sky level never
+-- applies it.
+--
+-- Memory beside the game's own answer: packing writes the chunk into one work buffer as long as the largest array a chunk can
+-- have ('bufferBytes', 17,920 bytes), driven by the walk of 'packColumn', whose state is a fixed number of words. Nothing else
+-- is kept while the columns are walked: no column, run or stretch outlives its own step. When the last column is written the walk
+-- is over, and 'finishChunk' copies the buffer's used part into a new array of exactly that length, the returned chunk's; the
+-- buffer and that array are both live until the copy is done, and the buffer is garbage after it. Each of the two arrays is
+-- at most 'maxPackedChunkBytes'. What the game's function allocates to give its answer is the game's.
 packChunk ∷ GeneratedSource s → RegionCoord → Either ChunkFailure (PackedChunk s)
-packChunk g region@(RegionCoord rx ry rz)
+packChunk g region
   | not (regionSupported region) = Left (ChunkOutsideSupported region)
-  | otherwise = columns 0 []
+  | otherwise = runST $ do
+      buffer ← newBytes bufferBytes
+      walked ← packColumn g region chunkColumn buffer 0 0
+      -- the walk is over here, and none of its state is live: the copy holds only the buffer and the new array
+      case walked of
+        Left failure → pure (Left failure)
+        Right codes → do
+          array ← finishChunk buffer (indexBytes + 2 * codes)
+          let !chunk = packedChunk region array
+          pure (Right chunk)
   where
-    base = toInteger rz * 32
-    -- the caller's function for this region, applied once: a generator may build what its columns share when it is applied
+    -- the caller's function for this region, applied once and lazily: a generator may build what its columns share when it is
+    -- applied, and it is demanded only by the first column whose sky-level check passes
     chunkColumn = gsChunk g region
-    columns ∷ Int → [PackedColumn] → Either ChunkFailure (PackedChunk s)
-    columns !index acc
-      | index == 256 = Right $! packedChunk region (encodeChunk (reverse acc))
-      | otherwise = do
-          let (lx, ly) = index `divMod` 16
-              column = Column (AxisCoord (rx * 16 + fromIntegral lx)) (AxisCoord (ry * 16 + fromIntegral ly))
-          runs ← packColumn g base chunkColumn column (fromIntegral lx) (fromIntegral ly)
-          columns (index + 1) (runs : acc)
 
-packColumn ∷ GeneratedSource s → Integer → (Word8 → Word8 → [RawStretch]) → Column → Word8 → Word8 → Either ChunkFailure PackedColumn
-packColumn g base chunkColumn column lx ly
-  | sky < lowest || sky > highest = Left (SkyOutsideLevels column)
-  | otherwise = walk 0 0 [] (chunkColumn lx ly)
+-- | The walk of 'packChunk' from the column of an index on, given how many codes the columns before it wrote: each column's sky
+-- level is checked before its chunk answer is demanded, and each stretch is read, checked and written into the buffer before
+-- the next is demanded. A column's codes are written as its runs start, then its run starts and where its codes start. It
+-- returns the number of codes of the whole chunk, or the first failure, and visits nothing after a failure.
+--
+-- Its state is a fixed number of words, whatever the number of columns or of stretches a column holds: nine it carries from step
+-- to step (the column's index, the codes before the column and the codes written, the column's levels covered, the end of its
+-- last solid, its run starts, the code of its last run, its sky level, and the stretches still to read) and ten it reads (the
+-- buffer, the source, the region's function, the region's two columns, the chunk's base level, the stated levels, the last
+-- material and the below material's code). Those nineteen values of a word each are well within the 32 words (256 bytes) of a
+-- load job's scratch frame, and are dead once the walk returns, before 'packChunk' finishes the chunk. A stretch is matched,
+-- written and dropped in its own step, the value the source's adapter makes of it included, so a stretch of no thickness adds
+-- nothing, however many a column holds. No list of columns, and no list, pair or boxed number for a run, is kept from one step
+-- to the next. The levels are compared as 'Int64': a supported region's levels and the stated levels fit it.
+packColumn ∷ ∀ s t. GeneratedSource s → RegionCoord → (Word8 → Word8 → [RawStretch]) → MutableByteArray t → Int → Int → ST t (Either ChunkFailure Int)
+packColumn g (RegionCoord rx ry rz) chunkColumn buffer = column
   where
-    !sky = gsSky g column
-    lowest = toInteger (gsLowest g)
-    highest = toInteger (gsHighest g)
-    table = gsTable g
-    below = gsBelowCode g
+    !base = rz * 32
+    !lowest = gsLowest g
+    !highest = gsHighest g
+    !lastMaterial = snd (bounds (gsTable g))
+    !below = gsBelowCode g
     top = 32 ∷ Int
-    -- @offset@ is the number of levels already covered, @solidTop@ the end of the last solid stretch (0 for none), which is the
-    -- highest solid of the column; @acc@ the runs so far, newest first
-    walk ∷ Int → Int → [(Int, Word16)] → [RawStretch] → Either ChunkFailure PackedColumn
-    walk !offset !solidTop acc [] = do
-      -- Air above the last stretch is implied; it is a stretch too, as far as the levels below the lowest are concerned.
-      if offset < top && base + toInteger offset < lowest then Left (ContradictsLevels column) else pure ()
-      -- the one comparison with the sky level: no solid of the column ends above it if the highest does not
-      if solidTop > 0 && base + toInteger solidTop > sky then Left (SolidAboveSky column) else pure ()
-      pure $! finish (if offset < top then push top 0 acc else acc)
-    walk !offset !solidTop acc (stretch : rest) = case stretch of
-      RawAir thickness
-        | thickness > fromIntegral (top - offset) → Left (StretchesPastTop column)
-        | thickness == 0 → walk offset solidTop acc rest
+    level ∷ Int → Int64
+    level offset = base + fromIntegral offset
+    columnAt index = let (lx, ly) = index `divMod` 16 in Column (AxisCoord (rx * 16 + fromIntegral lx)) (AxisCoord (ry * 16 + fromIntegral ly))
+    -- a column, by its index, whose codes start at code @first@: its sky level is checked before its stretches are demanded
+    column ∷ Int → Int → ST t (Either ChunkFailure Int)
+    column !index !first
+      | index == 256 = pure (Right first)
+      | otherwise = case gsSky g (columnAt index) of
+          sky
+            | sky < toInteger lowest || sky > toInteger highest → pure (Left (SkyOutsideLevels (columnAt index)))
+            | otherwise →
+                let (lx, ly) = index `divMod` 16
+                 in stretches index first first 0 0 0 0 (fromInteger sky) (chunkColumn (fromIntegral lx) (fromIntegral ly))
+    -- @at@ is the number of codes written; @offset@ the levels of the column covered; @solidTop@ the end of its last solid
+    -- stretch (0 for none), which is its highest solid; @starts@ its run starts so far; @previous@ the code of its last run,
+    -- which it has when @at > first@
+    stretches ∷ Int → Int → Int → Int → Int → Word32 → Word16 → Int64 → [RawStretch] → ST t (Either ChunkFailure Int)
+    stretches !index !first !at !offset !solidTop !starts !previous !sky = \case
+      []
+        -- Air above the last stretch is implied; it is a stretch too, as far as the levels below the lowest are concerned.
+        | offset < top && level offset < lowest → failed ContradictsLevels
+        -- the one comparison with the sky level: no solid of the column ends above it if the highest does not
+        | solidTop > 0 && level solidTop > sky → failed SolidAboveSky
+        | offset == top || (at > first && previous == 0) → close at starts
         | otherwise → do
-            let end = offset + fromIntegral thickness
-            if base + toInteger offset < lowest then Left (ContradictsLevels column) else pure ()
-            walk end solidTop (push end 0 acc) rest
-      RawSolid thickness position key
-        | thickness > fromIntegral (top - offset) → Left (StretchesPastTop column)
-        | thickness == 0 → walk offset solidTop acc rest
-        | position < 0 || position > snd (bounds table) → Left (MaterialUnlisted column)
-        | otherwise → do
-            let end = offset + fromIntegral thickness
-                !cell = cellCode position key
-            if base + toInteger offset < lowest && cell /= below then Left (ContradictsLevels column) else pure ()
-            if base + toInteger end > highest then Left (ContradictsLevels column) else pure ()
-            walk end end (push end cell acc) rest
-    -- Equal neighbours are one run.
-    push end cell acc = case acc of
-      (_, previous) : older | previous == cell → (end, cell) : older
-      _ → (end, cell) : acc
-    -- the runs, newest first, as their starts and their codes from the bottom up
-    finish newest = PackedColumn (foldl setBit 0 [start | (start, _) ← starts]) (map snd starts) (length newest)
+            writeCode 0
+            close (at + 1) (setBit starts offset)
+      stretch : rest → case stretch of
+        RawAir thickness
+          | thickness > fromIntegral (top - offset) → failed StretchesPastTop
+          | thickness == 0 → stretches index first at offset solidTop starts previous sky rest
+          | level offset < lowest → failed ContradictsLevels
+          | otherwise → run 0 (offset + fromIntegral thickness) solidTop rest
+        RawSolid thickness position key
+          | thickness > fromIntegral (top - offset) → failed StretchesPastTop
+          | thickness == 0 → stretches index first at offset solidTop starts previous sky rest
+          | position < 0 || position > lastMaterial → failed MaterialUnlisted
+          | level offset < lowest && cellCode position key /= below → failed ContradictsLevels
+          | level (offset + fromIntegral thickness) > highest → failed ContradictsLevels
+          | otherwise → let end = offset + fromIntegral thickness in run (cellCode position key) end end rest
       where
-        ascending = reverse newest
-        starts = zip (0 : map fst ascending) (map snd ascending)
+        failed reason = pure (Left (reason (columnAt index)))
+        writeCode = writeWord16 buffer (indexBytes `div` 2 + at)
+        -- a stretch of a cell from @offset@ up to @end@: equal neighbours are one run, so it extends the run below when that
+        -- holds the same cell, and otherwise starts a run, its code written at once
+        run cell end solidTop' more
+          | at > first && previous == cell = stretches index first at end solidTop' starts previous sky more
+          | otherwise = do
+              writeCode cell
+              stretches index first (at + 1) end solidTop' (setBit starts offset) cell sky more
+        -- the column's run starts and where its codes start; then the next column
+        close codes starts' = do
+          writeWord32 buffer index starts'
+          writeWord16 buffer (512 + index) (fromIntegral first)
+          column (index + 1) codes
 
 -- ---------------------------------------------------------------------------
 -- Reading
