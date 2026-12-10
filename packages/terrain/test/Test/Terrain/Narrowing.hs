@@ -19,7 +19,7 @@ import Hetoimasia.Terrain.Shape (CornerMask, mkCornerMask)
 import Test.Hspec
 import qualified Test.Terrain.GeneratedFixtures as F
 import qualified Test.Terrain.Narrowing.Left as Left
-import Test.Terrain.GeneratedFixtures (Mat (..), cellGen, gAt, onHeld)
+import Test.Terrain.GeneratedFixtures (Mat (..), gAt, layered, onHeld)
 import Test.Terrain.Model (mustColumn, mustMaterial, mustRange, mustTile)
 
 limitless ∷ ChangeLimits
@@ -31,17 +31,11 @@ mask = either (error . show) id . mkCornerMask
 corner ∷ String → Int → Cell
 corner material value = CornerSolid (mustMaterial material) (mask value)
 
--- | Levels 0 to 63 and the sky at level 11: corner 15 of dirt on levels 0 to 3 and of grass on levels 4 and 5 (so a run
--- over levels 3 to 5 crosses a material boundary), corner 12 of dirt at level 10, and air at every other level from
--- level 0 up. Below level 0 is stone.
+-- | The recipe's three layers, one record each: corner 15 of dirt on levels 0 to 3 and of grass on levels 4 and 5 (so a
+-- run over levels 3 to 5 crosses a material boundary), and corner 12 of dirt at level 10; air everywhere else, below level 0
+-- too, and the sky at level 11.
 ground ∷ F.Gen
-ground = cellGen "dirt, grass and a corner of dirt" 0 64 (\_ _ → 11) at
-  where
-    at _ _ z
-      | z <= 3 = Just (Dirt, 15)
-      | z <= 5 = Just (Grass, 15)
-      | z == 10 = Just (Dirt, 12)
-      | otherwise = Nothing
+ground = layered "dirt, grass and a corner of dirt" [(0, 4, Just (Dirt, 15)), (4, 6, Just (Grass, 15)), (10, 11, Just (Dirt, 12))] []
 
 -- | The chunks the reads of column (0, 0) need.
 held ∷ ∀ r. (∀ s. HeldSource s → r) → r
@@ -160,15 +154,16 @@ runSpec = describe "runs" $ do
     removedIntervals (built [(5, 8, ReplaceMask (mask 0))]) col0 `shouldBe` [mustRange 5 8]
     tags (built [(0, 3, ReplaceMask (mask 12)), (3, 6, ReplaceMask (mask 0))]) `shouldBe` [(0, 3, ReplaceMask (mask 12)), (3, 6, ReplaceAir)]
   it "gives a replacement no material of its own: a level whose source cell is air reads as air" $
-    -- dirt on levels 0 to 2 and air the function states from level 3 up to the sky at level 64: the mask run over levels
-    -- 2 to 4 meets air at levels 3 and 4, read from the held chunk
-    onHeld (cellGen "dirt up to level 2, air above" 0 64 (\_ _ → 64) (\_ _ z → if z <= 2 then Just (Dirt, 15) else Nothing)) [(0, 0, 0), (0, 0, 1)] $ \h → do
-      map (\z → must (cellAt h crossRun (tile z))) [2, 3, 4, 5] `shouldBe` [corner "dirt" 12, Air, Air, Air]
-      case must (highestOccupied h crossRun (mustColumn 0 0)) of
-        Just o →
-          (toInteger (axisValue (occupiedLevel o)), occupiedMaterial o, Just (occupiedShape o))
-            `shouldBe` (2, mustMaterial "dirt", cellShapeKey (corner "dirt" 12))
-        Nothing → expectationFailure "the column holds a solid below the opened levels"
+    -- the recipe's records: dirt on levels 0 to 3 as two touching layers, grass on levels 4 and 5, and a patch of air on
+    -- levels 3 to 9 of column (0, 0): the mask run over levels 2 to 4 meets air at levels 3 and 4, read from the held chunk
+    let openedAbove = layered "dirt and grass opened above level 2" [(0, 1, Just (Dirt, 15)), (1, 4, Just (Dirt, 15)), (4, 6, Just (Grass, 15))] [((0, 0), (3, 10, Nothing))]
+     in onHeld openedAbove [(0, 0, 0)] $ \h → do
+       map (\z → must (cellAt h crossRun (tile z))) [2, 3, 4, 5] `shouldBe` [corner "dirt" 12, Air, Air, Air]
+       case must (highestOccupied h crossRun (mustColumn 0 0)) of
+         Just o →
+           (toInteger (axisValue (occupiedLevel o)), occupiedMaterial o, Just (occupiedShape o))
+             `shouldBe` (2, mustMaterial "dirt", cellShapeKey (corner "dirt" 12))
+         Nothing → expectationFailure "the column holds a solid below the opened levels"
 
 accountingSpec ∷ Spec
 accountingSpec = describe "accounting" $ do

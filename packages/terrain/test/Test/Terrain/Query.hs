@@ -1,6 +1,6 @@
 -- | Examples for queries over function ground plus retained removals: complete column ranges and their limits, the highest
 -- occupied cell at the top of the supported levels, the material identifiers and intervals a caller checks, and the
--- comparison with the independent model over random ground.
+-- comparison with the independent model across the whole supported width.
 --
 -- Every expected value is a literal, a cell a function states beside it ("Test.Terrain.GeneratedFixtures"), or the
 -- independent model reading that ground as plain data ("Test.Terrain.Model").
@@ -18,10 +18,9 @@ import Hetoimasia.Terrain.Query
 import Hetoimasia.Terrain.Shape (ShapeKey, allShapeKeys, cornerMaskValue, keyCorner, mkCornerMask, resolveCorner)
 import System.Mem.StableName (StableName, makeStableName)
 import Test.Hspec
-import Test.QuickCheck
 import qualified Test.Terrain.GeneratedFixtures as F
 import qualified Test.Terrain.Query.Left as Left
-import Test.Terrain.GeneratedFixtures (Mat (..), cellGen, gSpec, onHeld, rng, tile, withSource)
+import Test.Terrain.GeneratedFixtures (Mat (..), cellGen, gSpec, layered, onHeld, rng, tile, withSource)
 import Test.Terrain.Model
 
 limitless ∷ ChangeLimits
@@ -30,31 +29,37 @@ limitless = ChangeLimits 1000000
 mustChanges ∷ [(Column, ZRange)] → Changes
 mustChanges = either (error . show) id . changesFromIntervals limitless
 
--- | Corner 3 of stone on the four highest supported levels, air below them down to the lowest level, 32 levels under the
--- top: the top chunk of the supported levels. The sky level and the highest level are one past the highest supported level.
+-- | The recipe's one layer: corner 3 of stone on the four highest supported levels; air everywhere below them.
 summit ∷ F.Gen
-summit = cellGen "corner 3 on the four highest supported levels" (topEnd - 32) topEnd (\_ _ → topEnd) (\_ _ z → if z >= highest - 3 then Just (Stone, 3) else Nothing)
+summit = layered "corner 3 on the four highest supported levels" [(highest - 3, topEnd, Just (Stone, 3))] []
 
--- | One level of dirt in four from level 0 (corner 15 at every level divisible by 4, air between), up to the sky at
--- level 4,096. Below level 0 is stone.
+-- | The recipe's 513 layers: corner 15 of dirt at each level 4i for i from 0 to 512, one level each, and air everywhere
+-- else.
 quarter ∷ F.Gen
-quarter = cellGen "one level of dirt in four" 0 4096 (\_ _ → 4096) (\_ _ z → if z `mod` 4 == 0 then Just (Dirt, 15) else Nothing)
+quarter = layered "one level of dirt in four" [(4 * i, 4 * i + 1, Just (Dirt, 15)) | i ← [0 .. 512]] []
 
--- | Ground across the whole supported width: corner 12 of dirt on the two lowest supported levels but air at the lowest
--- level of column 0, corner 15 of moss on the two highest but grass at the highest level of column 0, and air between.
-extremesCell ∷ Integer → Integer → Integer → Maybe (Mat, Int)
-extremesCell x _ z
-  | z < lowest + 2 = if x == 0 && z == lowest then Nothing else Just (Dirt, 12)
-  | z >= highest - 1 = Just (if x == 0 && z == highest then Grass else Moss, 15)
-  | otherwise = Nothing
+-- | The recipe's records across the whole supported width: corner 12 of dirt on the two lowest supported levels and corner
+-- 15 of moss on the two highest, and in column (0, 0) a patch of air at the lowest level and one of corner 15 of dirt at the
+-- highest; air between.
+extremesLayers ∷ [F.GroundRecord]
+extremesLayers = [(lowest, lowest + 2, Just (Dirt, 12)), (highest - 1, topEnd, Just (Moss, 15))]
+
+extremesPatches ∷ [((Integer, Integer), F.GroundRecord)]
+extremesPatches = [((0, 0), (lowest, lowest + 1, Nothing)), ((0, 0), (highest, topEnd, Just (Dirt, 15)))]
 
 extremes ∷ F.Gen
-extremes = cellGen "dirt at the bottom of the supported levels and moss at the top" lowest topEnd (\_ _ → topEnd) extremesCell
+extremes = layered "dirt at the bottom of the supported levels and moss at the top" extremesLayers extremesPatches
 
 extremesStated ∷ Stated
-extremesStated = Stated lowest topEnd "stone" (\_ _ → topEnd) (\x y z → fmap (\(m, k) → (F.matName m, k)) (extremesCell x y z))
+extremesStated =
+  Stated lowest topEnd "stone" (F.layeredSky extremesLayers extremesPatches) (\x y z → fmap (\(m, k) → (F.matName m, k)) (F.layeredCell extremesLayers extremesPatches x y z))
 
--- | The chunk of 'summit' that holds the highest supported level of column (0, 0).
+-- | The recipe 'soilOverStone' as records: corner 15 of stone from the lowest supported level up to level -3 and of dirt on
+-- levels -3 to 0, in every column.
+soilLayers ∷ [F.GroundRecord]
+soilLayers = [(lowest, -3, Just (Stone, 15)), (-3, 1, Just (Dirt, 15))]
+
+-- | The chunk that holds the highest supported level of column (0, 0).
 summitChunk ∷ (Integer, Integer, Integer)
 summitChunk = F.regionOf 0 0 highest
 
@@ -70,21 +75,23 @@ spec = describe "Queries and removals" $ do
   heldSpec
   Left.left
 
--- | Dirt on levels 0 and 1 below the sky at level 2, in every column. Below level 0 is stone.
-dirtOverStone ∷ F.Gen
-dirtOverStone = cellGen "dirt over stone" 0 64 (\_ _ → 2) (\_ _ _ → Just (Dirt, 15))
-
-dirtStated ∷ Stated
-dirtStated = Stated 0 64 "stone" (\_ _ → 2) (\_ _ _ → Just ("dirt", 15))
-
--- | Each of the 15 occupied keys at level 0 of its own column: the key of 'allShapeKeys' numbered x, in stone, in column
--- (x, 0) for x from 0 to 14. Air on level 1 below the sky at level 2, and stone below level 0.
+-- | The recipe of each of the 15 occupied keys, one recipe a column: the key of 'allShapeKeys' numbered x, in stone, at level
+-- 0 of column (x, 0) for x from 0 to 14, its one record; air everywhere else.
 everyKey ∷ F.Gen
-everyKey = cellGen "each occupied key in its own column" 0 64 (\_ _ → 2) (\x _ z → if z == 0 && x >= 0 && x < 15 then Just (Stone, cornerMaskValue (keyCorner (allShapeKeys !! fromInteger x))) else Nothing)
+everyKey = layered "each occupied key in its own column" [] [((x, 0), (0, 1, Just (Stone, maskOf key))) | (x, key) ← zip [0 ..] allShapeKeys]
 
--- | Dirt on levels -3 to 0 below the sky at level 1, in every column. Below level -3 is stone.
+-- | A key's corner mask.
+maskOf ∷ ShapeKey → Int
+maskOf = cornerMaskValue . keyCorner
+
+-- | The recipe 'soilOverStone': corner 15 of stone from the lowest supported level up to level -3, the full block below the
+-- function's lowest level, -3, and corner 15 of dirt on levels -3 to 0, in every column; air from the sky at level 1 up.
 soilStone ∷ F.Gen
 soilStone = cellGen "dirt on levels -3 to 0 over stone" (-3) 64 (\_ _ → 1) (\_ _ _ → Just (Dirt, 15))
+
+-- | The same ground as plain data.
+soilStated ∷ Stated
+soilStated = Stated (-3) 64 "stone" (\_ _ → 1) (\_ _ _ → Just ("dirt", 15))
 
 -- | The chunks holding the given levels of the given columns.
 regionsAt ∷ [(Integer, Integer)] → [Integer] → [(Integer, Integer, Integer)]
@@ -103,16 +110,21 @@ cellSpec = describe "cell queries" $ do
       cellAt h emptyChanges (tile 0 0 (-3)) `shouldBe` Right (F.solid "dirt" 15)
       cellAt h emptyChanges (tile 0 0 (-4)) `shouldBe` Right (F.solid "stone" 15)
   it "read as distinct keys in a cell, in the highest occupied cell and in a layer pair" $
-    -- column 0: corner 15 on levels 0 and 1 under corner 12 on levels 2 and 3; column 1: corner 15 on levels 0 to 3;
-    -- column 2: corner 12 on levels 0 to 3; all stone, with the sky at level 4
-    onHeld (cellGen "corner 15 and corner 12 of stone" 0 64 (\_ _ → 4) (\x _ z → Just (Stone, if x == 1 || (x == 0 && z < 2) then 15 else 12))) (regionsAt [(0, 0), (1, 0), (2, 0)] [0]) $ \h → do
-      fmap cellShapeKey (cellAt h emptyChanges (tile 1 0 0)) `shouldBe` Right (Just (keyOf 15))
-      fmap cellShapeKey (cellAt h emptyChanges (tile 2 0 0)) `shouldBe` Right (Just (keyOf 12))
-      keyOf 12 `shouldSatisfy` (/= keyOf 15)
-      fmap (fmap occupiedShape) (highestOccupied h emptyChanges (F.col 1 0)) `shouldBe` Right (Just (keyOf 15))
-      fmap (fmap occupiedShape) (highestOccupied h emptyChanges (F.col 2 0)) `shouldBe` Right (Just (keyOf 12))
-      fmap (fmap F.runsOf) (columnRuns defaultQueryLimits h emptyChanges (F.col 0 0) (rng 0 4))
-        `shouldBe` Right (Right [(0, 2, F.solid "stone" 15), (2, 4, F.solid "stone" 12)])
+    -- the five recipes, one a column, all stone: a cell of corner 15 at level 0 of column 0 and of corner 12 in column 1;
+    -- corner 15 from the lowest supported level up to level 4 in column 2 and corner 12 in column 3; and in column 4 the
+    -- layer pair, corner 15 from the lowest supported level up to level 2 under corner 12 on levels 2 and 3
+    let corners =
+          layered "corner 15 and corner 12 of stone" [] $
+            [((0, 0), (0, 1, Just (Stone, 15))), ((1, 0), (0, 1, Just (Stone, 12))), ((2, 0), (lowest, 4, Just (Stone, 15))), ((3, 0), (lowest, 4, Just (Stone, 12)))]
+              <> [((4, 0), (lowest, 2, Just (Stone, 15))), ((4, 0), (2, 4, Just (Stone, 12)))]
+     in onHeld corners (regionsAt [(x, 0) | x ← [0 .. 4]] [0]) $ \h → do
+          fmap cellShapeKey (cellAt h emptyChanges (tile 0 0 0)) `shouldBe` Right (Just (keyOf 15))
+          fmap cellShapeKey (cellAt h emptyChanges (tile 1 0 0)) `shouldBe` Right (Just (keyOf 12))
+          keyOf 12 `shouldSatisfy` (/= keyOf 15)
+          fmap (fmap occupiedShape) (highestOccupied h emptyChanges (F.col 2 0)) `shouldBe` Right (Just (keyOf 15))
+          fmap (fmap occupiedShape) (highestOccupied h emptyChanges (F.col 3 0)) `shouldBe` Right (Just (keyOf 12))
+          fmap (fmap F.runsOf) (columnRuns defaultQueryLimits h emptyChanges (F.col 4 0) (rng 0 4))
+            `shouldBe` Right (Right [(0, 2, F.solid "stone" 15), (2, 4, F.solid "stone" 12)])
   it "equals the geometry table's key for each of the 15 occupied keys, and air has none" $
     onHeld everyKey (foldr (\r rs → if r `elem` rs then rs else r : rs) [] [F.regionOf x 0 z | x ← [0 .. 14], z ← [0, 1]]) $ \h → do
       length allShapeKeys `shouldBe` 15
@@ -124,10 +136,10 @@ cellSpec = describe "cell queries" $ do
         fmap cellShapeKey (cellAt h emptyChanges (tile x 0 1)) `shouldBe` Right Nothing
       cellShapeKey Air `shouldBe` Nothing
   it "answers the same for any request order" $
-    onHeld dirtOverStone [(0, 0, 0)] $ \h → do
+    onHeld soilStone (regionsAt [(1, 2)] [-3 .. 0]) $ \h → do
       let zs = [5, -4, 0, lowest, highest, -3, -2, 1, -1000000]
           at z = fmap fromCell (cellAt h emptyChanges (tile 1 2 z))
-          expected z = Right (statedCell dirtStated [] (1, 2, z))
+          expected z = Right (statedCell soilStated [] (1, 2, z))
       forM_ (take 24 (permutations zs)) $ \order →
         map at order `shouldBe` map expected order
 
@@ -138,21 +150,24 @@ rangeSpec = describe "column ranges" $ do
       fmap (fmap F.runsOf) (columnRuns defaultQueryLimits h emptyChanges (F.col 0 0) (rng (-6) 4))
         `shouldBe` Right (Right [(-6, -3, F.solid "stone" 15), (-3, 1, F.solid "dirt" 15), (1, 4, Air)])
   it "coalesces adjacent equal values and keeps adjacent different ones" $
-    -- corner 15 of dirt on levels 0 to 5, corner 12 of dirt on levels 6 and 7, corner 12 of grass at level 8, the sky at 9
-    onHeld (cellGen "dirt 15, dirt 12 and grass 12" 0 64 (\_ _ → 9) (\_ _ z → Just (if z < 6 then (Dirt, 15) else if z < 8 then (Dirt, 12) else (Grass, 12)))) (regionsAt [(0, 0)] [0]) $ \h →
+    -- the recipe's four layers, one stretch each: corner 15 of dirt on levels 0 to 2 and again on levels 3 to 5, which meet at
+    -- level 3, corner 12 of dirt on levels 6 and 7 and corner 12 of grass at level 8; air everywhere else
+    onHeld (layered "dirt 15 twice, dirt 12 and grass 12" [(0, 3, Just (Dirt, 15)), (3, 6, Just (Dirt, 15)), (6, 8, Just (Dirt, 12)), (8, 9, Just (Grass, 12))] []) (regionsAt [(0, 0)] [0]) $ \h →
       fmap (fmap F.runsOf) (columnRuns defaultQueryLimits h emptyChanges (F.col 0 0) (rng 0 9))
         `shouldBe` Right (Right [(0, 6, F.solid "dirt" 15), (6, 8, F.solid "dirt" 12), (8, 9, F.solid "grass" 12)])
   it "covers the requested interval contiguously from end to end" $
-    -- 'soilStone' with air on levels -2 and -1 and corner 9 of dirt on levels 3 and 4, below the sky at level 5
-    onHeld (cellGen "dirt over stone with a pocket and a ledge" (-3) 64 (\_ _ → 5) (\_ _ z → if z == -2 || z == -1 then Nothing else if z <= 0 then Just (Dirt, 15) else if z == 3 || z == 4 then Just (Dirt, 9) else Nothing)) (regionsAt [(0, 0)] [-3 .. 4]) $ \h → do
+    -- the recipe 'soilOverStone' with two patches of column (0, 0): air on levels -2 and -1 and corner 9 of dirt on levels 3
+    -- and 4
+    onHeld (layered "dirt over stone with a pocket and a ledge" soilLayers [((0, 0), (-2, 0, Nothing)), ((0, 0), (3, 5, Just (Dirt, 9)))]) (regionsAt [(0, 0)] [-10 .. 4]) $ \h → do
       let runs = either (error . show) (either (error . show) F.runsOf) (columnRuns defaultQueryLimits h emptyChanges (F.col 0 0) (rng (-10) 20))
       fmap (\(lo, _, _) → lo) (take 1 runs) `shouldBe` [-10]
       fmap (\(_, hi, _) → hi) (take 1 (reverse runs)) `shouldBe` [20]
       and (zipWith (\(_, e, _) (s, _, _) → e == s) runs (drop 1 runs)) `shouldBe` True
       and (zipWith (\(_, _, v) (_, _, w) → v /= w) runs (drop 1 runs)) `shouldBe` True
   it "never coalesce into one run: differing masks stay apart in a column read" $
-    -- corner 15 of stone on levels 0 to 5 but corner 12 at level 3, below the sky at level 6
-    onHeld (cellGen "stone with one corner-12 level" 0 64 (\_ _ → 6) (\_ _ z → Just (Stone, if z == 3 then 12 else 15))) (regionsAt [(0, 0)] [0]) $ \h →
+    -- the recipe's six one-level records of column (0, 0), one stretch each: corner 15 of stone on levels 0 to 5 but corner 12
+    -- at level 3; air everywhere else
+    onHeld (layered "stone with one corner-12 level" [] [((0, 0), (z, z + 1, Just (Stone, m))) | (z, m) ← zip [0 ..] [15, 15, 15, 12, 15, 15]]) (regionsAt [(0, 0)] [0]) $ \h →
       fmap (fmap F.runsOf) (columnRuns defaultQueryLimits h emptyChanges (F.col 0 0) (rng 0 6))
         `shouldBe` Right (Right [(0, 3, F.solid "stone" 15), (3, 4, F.solid "stone" 12), (4, 6, F.solid "stone" 15)])
   it "answers the whole supported width a range may reach, exactly at the top" $
@@ -161,11 +176,11 @@ rangeSpec = describe "column ranges" $ do
       runsOver (highest - 5) topEnd `shouldBe` Right (Right [(highest - 5, highest - 3, Air), (highest - 3, topEnd, F.solid "stone" 3)])
       runsOver highest topEnd `shouldBe` Right (Right [(highest, topEnd, F.solid "stone" 3)])
   it "crosses a deep stone interval without visiting its levels" $
-    onHeld dirtOverStone [] $ \h →
+    onHeld soilStone [] $ \h →
       fmap (fmap F.runsOf) (columnRuns defaultQueryLimits h emptyChanges (F.col 0 0) (rng lowest (lowest + 8192)))
         `shouldBe` Right (Right [(lowest, lowest + 8192, F.solid "stone" 15)])
   it "accepts a range of exactly 8,192 levels and refuses 8,193, without truncating" $
-    onHeld F.tall [(0, 0, 0), (0, 0, 1)] $ \h → do
+    onHeld soilStone (regionsAt [(0, 0)] [-3 .. 0]) $ \h → do
       let ask lo hi = columnRuns defaultQueryLimits h emptyChanges (F.col 0 0) (rng lo hi)
       ask 0 8192 `shouldSatisfy` either (const False) (either (const False) (const True))
       ask 0 8193 `shouldBe` Right (Left (RangeTooLarge 8193 8192))
@@ -178,34 +193,30 @@ rangeSpec = describe "column ranges" $ do
       ask defaultQueryLimits 2049 `shouldBe` Right (Left (TooManyRuns 1024))
       ask QueryLimits {limitReturnedRuns = 1023, limitRangeLevels = 8192} 2048 `shouldBe` Right (Left (TooManyRuns 1023))
   it "does not wrap a returned-run limit of maxBound into an empty answer" $
-    -- levels 15 to 25 are above the flat function's sky level, 11: air, read from no chunk
-    onHeld F.flat [] $ \h → do
+    -- the recipe with no records: air at every level, its sky at the lowest supported level, read from no chunk
+    onHeld (layered "nothing at all" [] []) [] $ \h → do
       let ask limits lo hi = columnRuns limits h emptyChanges (F.col 0 0) (rng lo hi)
           wide = QueryLimits {limitReturnedRuns = maxBound, limitRangeLevels = 8192}
-      fmap (fmap (map runCell)) (ask wide 20 21) `shouldBe` Right (Right [Air])
-      fmap (fmap (map (\r → (zRangeLo (runRange r), zRangeHi (runRange r))))) (ask wide 15 25) `shouldBe` Right (Right [(15, 25)])
-      ask wide {limitReturnedRuns = 0} 20 21 `shouldBe` Right (Left (TooManyRuns 0))
-      ask wide {limitReturnedRuns = 1} 20 21 `shouldSatisfy` either (const False) (either (const False) (const True))
+      fmap (fmap (map runCell)) (ask wide 0 1) `shouldBe` Right (Right [Air])
+      fmap (fmap (map (\r → (zRangeLo (runRange r), zRangeHi (runRange r))))) (ask wide (-5) 5) `shouldBe` Right (Right [(-5, 5)])
+      ask wide {limitReturnedRuns = 0} 0 1 `shouldBe` Right (Left (TooManyRuns 0))
+      ask wide {limitReturnedRuns = 1} 0 1 `shouldSatisfy` either (const False) (either (const False) (const True))
 
 surfaceSpec ∷ Spec
 surfaceSpec = describe "highest occupied cell" $ do
   it "finds the top of the soil and answers absent for an empty column" $ do
-    -- dirt from level -3 to 0 over stone with nothing below the lowest supported level, the sky at level 1, but column
-    -- (2, 2) is air at every level: its sky is the lowest supported level
-    let emptyAt = cellGen "dirt over stone, column (2, 2) empty" lowest 64 (\x y → if (x, y) == (2, 2) then lowest else 1) (\_ _ z → Just (if z >= -3 then Dirt else Stone, 15))
+    -- the recipe 'soilOverStone' with a patch of air over every level of column (2, 2), whose sky is the lowest supported
+    -- level; then the recipe with no records
+    let emptyAt = layered "dirt over stone, column (2, 2) empty" soilLayers [((2, 2), (lowest, topEnd, Nothing))]
     onHeld emptyAt (regionsAt [(0, 0)] [0]) $ \h → do
       fmap (fmap occupant) (highestOccupied h emptyChanges (F.col 0 0)) `shouldBe` Right (Just (0, ("dirt", 15)))
       fmap (fmap occupant) (highestOccupied h emptyChanges (F.col 2 2)) `shouldBe` Right Nothing
-    onHeld (cellGen "nothing at all" lowest 64 (\_ _ → lowest) (\_ _ _ → Nothing)) [] $ \h →
+    onHeld (layered "nothing at all" [] []) [] $ \h →
       fmap (fmap occupant) (highestOccupied h emptyChanges (F.col 0 0)) `shouldBe` Right Nothing
   it "sees a roof over a cavity and a separate solid span above" $
-    -- stone from level -10 to -1; column (3, 3) has air on levels -6 to -3 and corner 5 of grass on levels 20 and 21
-    let roofed = cellGen "a roofed cavity and a grass ledge" (-10) 64 (\x y → if (x, y) == (3, 3) then 22 else 0) at
-        at x y z
-          | (x, y) == (3, 3) && z >= -6 && z <= -3 = Nothing
-          | (x, y) == (3, 3) && (z == 20 || z == 21) = Just (Grass, 5)
-          | z < 0 = Just (Stone, 15)
-          | otherwise = Nothing
+    -- the recipe's layer of stone on levels -10 to -1 and two patches of column (3, 3): air on levels -6 to -3 and corner 5 of
+    -- grass on levels 20 and 21; air everywhere else
+    let roofed = layered "a roofed cavity and a grass ledge" [(-10, 0, Just (Stone, 15))] [((3, 3), (-6, -2, Nothing)), ((3, 3), (20, 22, Just (Grass, 5)))]
      in onHeld roofed (regionsAt [(3, 3), (4, 3)] [-10, -1, 0, 21]) $ \h → do
           fmap (fmap occupant) (highestOccupied h emptyChanges (F.col 3 3)) `shouldBe` Right (Just (21, ("grass", 5)))
           fmap (fmap occupant) (highestOccupied h emptyChanges (F.col 4 3)) `shouldBe` Right (Just (-1, ("stone", 15)))
@@ -215,25 +226,27 @@ surfaceSpec = describe "highest occupied cell" $ do
     onHeld soilStone (regionsAt [(0, 0)] [-3 .. 0]) $ \h →
       fmap (fmap occupant) (highestOccupied h (mustChanges [(mustColumn 0 0, mustRange (-1) 1)]) (F.col 0 0)) `shouldBe` Right (Just (-2, ("dirt", 15)))
   it "is what the highest occupied cell reports with its material" $
-    -- the key of 'allShapeKeys' numbered x in stone at level 1 of column (x, 0), air on levels 0 and 2, the sky at level 3
-    onHeld (cellGen "each occupied key at level 1" 0 64 (\_ _ → 3) (\x _ z → if z == 1 && x >= 0 && x < 15 then Just (Stone, cornerMaskValue (keyCorner (allShapeKeys !! fromInteger x))) else Nothing)) (regionsAt [(x, 0) | x ← [0 .. 14]] [0]) $ \h →
+    -- the recipe of each key, one a column: in column (x, 0) a record of air at level 0, the key of 'allShapeKeys' numbered x
+    -- in stone at level 1 and air at level 2; air everywhere else
+    onHeld (layered "each occupied key at level 1" [] (concat [[((x, 0), (0, 1, Nothing)), ((x, 0), (1, 2, Just (Stone, maskOf key))), ((x, 0), (2, 3, Nothing))] | (x, key) ← zip [0 ..] allShapeKeys])) (regionsAt [(x, 0) | x ← [0 .. 14]] [0]) $ \h →
       forM_ (zip [0 ..] allShapeKeys) $ \(x, key) →
         fmap (fmap (\o → (toInteger (axisValue (occupiedLevel o)), materialIdString (occupiedMaterial o), occupiedShape o))) (highestOccupied h emptyChanges (F.col x 0))
           `shouldBe` Right (Just (1, "stone", key))
   it "answers the solid under a removed stretch of unbounded width" $ do
-    -- column (1, 1): corner 9 of dirt at level 2^60 under its sky at 2^60 + 1, and air from level -10^12 up to it
+    -- the recipe 'soilOverStone' with two patches of column (1, 1): air from level -10^12 up to level 0, and corner 9 of dirt
+    -- at level 2^60
     let far = 2 ^ (60 ∷ Int)
-        ledge = cellGen "a far ledge over a deep air gap" (-3) topEnd (\x y → if (x, y) == (1, 1) then far + 1 else 1) $ \x y z →
-          if (x, y) == (1, 1) && z >= -1000000000000 then (if z == far then Just (Dirt, 9) else Nothing) else Just (Dirt, 15)
+        ledge = layered "a far ledge over a deep air gap" soilLayers [((1, 1), (-1000000000000, 1, Nothing)), ((1, 1), (far, far + 1, Just (Dirt, 9)))]
     onHeld ledge [F.regionOf 1 1 far] $ \h →
       fmap (fmap occupant) (highestOccupied h emptyChanges (F.col 1 1)) `shouldBe` Right (Just (far, ("dirt", 9)))
-    -- every level from 0 up is above the sky: no chunk is read
-    onHeld (cellGen "stone below level 0" 0 64 (\_ _ → 0) (\_ _ _ → Nothing)) [] $ \h →
+    -- the recipe 'soilOverStone' with every level from 2^61 below zero up to level 0 removed
+    onHeld soilStone (regionsAt [(0, 0)] [-3 .. 0]) $ \h →
       fmap (fmap occupant) (highestOccupied h (mustChanges [(mustColumn 0 0, mustRange (-(2 ^ (61 ∷ Int))) 1)]) (F.col 0 0))
         `shouldBe` Right (Just (-(2 ^ (61 ∷ Int)) - 1, ("stone", 15)))
   it "reports the highest cell even when it is the last supported level" $
-    onHeld summit [summitChunk] $ \h →
-      fmap (fmap occupant) (highestOccupied h emptyChanges (F.col 0 0)) `shouldBe` Right (Just (highest, ("stone", 3)))
+    -- the recipe's one layer: corner 15 of dirt from level 0 up to the top; air below level 0
+    onHeld (layered "dirt from level 0 to the top" [(0, topEnd, Just (Dirt, 15))] []) [summitChunk] $ \h →
+      fmap (fmap occupant) (highestOccupied h emptyChanges (F.col 0 0)) `shouldBe` Right (Just (highest, ("dirt", 15)))
 
 -- | An occupied answer as its level, its material's text and its corner mask.
 occupant ∷ Occupied → (Integer, (String, Int))
@@ -264,15 +277,10 @@ removalSpec = describe "removals" $ do
     changeIntervalCount restored `shouldBe` 2
     changesFromIntervals (ChangeLimits 1) [(col, mustRange 0 1), (col, mustRange 5 6)] `shouldBe` Left (TooManyRemovedIntervals 1)
 
--- | Random function ground, random removals and the queries over them, all compared with the naive model reading the
--- ground as plain data.
+-- | Ground across the whole supported width with removals at both ends, compared with the naive model reading the ground as
+-- plain data.
 modelSpec ∷ Spec
 modelSpec = describe "against the independent model" $ do
-  it "agrees on every cell, range and surface of random function ground with random removals" $
-    withNumTests 300 $ property $ forAll genScenario $ \(drawn, cells) →
-      let changes = mustChanges [(mustColumn x y, mustRange z (z + 1)) | (x, y, z) ← cells]
-          removals = [(x, y, z, z + 1) | (x, y, z) ← cells]
-       in onHeld (drawnGen drawn) [(0, 0, -1), (0, 0, 0)] $ \h → agrees h (drawnStated drawn) changes removals
   it "agrees through the extremes of the supported range" $
     onHeld extremes [F.regionOf 0 0 lowest, F.regionOf 0 0 highest] $ \h → do
       let removals = [(0, 0, highest, topEnd), (0, 0, lowest + 1, lowest + 2)]
@@ -282,76 +290,7 @@ modelSpec = describe "against the independent model" $ do
       forM_ [0, 1] $ \x →
         fmap (fmap occupant) (highestOccupied h changes (F.col x 0)) `shouldBe` Right (statedTop extremesStated removals x 0)
       fmap (fmap occupant) (highestOccupied h changes (F.col 0 0)) `shouldBe` Right (Just (highest - 1, ("moss", 15)))
-      fmap (fmap occupant) (highestOccupied h emptyChanges (F.col 0 0)) `shouldBe` Right (Just (highest, ("grass", 15)))
-
--- | The columns of the random ground.
-drawnColumns ∷ [(Integer, Integer)]
-drawnColumns = [(x, y) | x ← [0, 1, 5], y ← [0, 1]]
-
--- | Random function ground: levels -20 to 19, and for each column of 'drawnColumns' a sky level and the stretches it
--- states from the lowest level up, each a number of levels of air or of a material and corner mask. A level of a column
--- above its last stretch and below its sky level is air; every other column is air from the lowest level.
-data Drawn = Drawn [((Integer, Integer), (Integer, [(Int, Maybe (Mat, Int))]))]
-  deriving stock (Show)
-
-drawnLowest, drawnHighest ∷ Integer
-drawnLowest = -20
-drawnHighest = 20
-
-drawnSky ∷ Drawn → Integer → Integer → Integer
-drawnSky (Drawn columns) x y = maybe drawnLowest fst (lookup (x, y) columns)
-
-drawnCell ∷ Drawn → Integer → Integer → Integer → Maybe (Mat, Int)
-drawnCell (Drawn columns) x y z = case lookup (x, y) columns of
-  Just (_, stretches) → case drop (fromInteger (z - drawnLowest)) (concat [replicate n value | (n, value) ← stretches]) of
-    value : _ → value
-    [] → Nothing
-  Nothing → Nothing
-
-drawnGen ∷ Drawn → F.Gen
-drawnGen drawn = cellGen "random ground" drawnLowest drawnHighest (drawnSky drawn) (drawnCell drawn)
-
-drawnStated ∷ Drawn → Stated
-drawnStated drawn = Stated drawnLowest drawnHighest "stone" (drawnSky drawn) (\x y z → fmap (\(m, k) → (F.matName m, k)) (drawnCell drawn x y z))
-
-agrees ∷ HeldSource s → Stated → Changes → [Removal] → Property
-agrees h stated changes removals =
-  conjoin
-    [ conjoin
-        [ counterexample ("cell " <> show (x, y, z)) $
-            fmap fromCell (cellAt h changes (tile x y z)) === Right (statedCell stated removals (x, y, z))
-        | (x, y) ← drawnColumns
-        , z ← [-30 .. 29]
-        ]
-    , conjoin
-        [ counterexample ("runs " <> show (x, y, lo, hi)) $
-            fmap (fmap (map (\r → (zRangeLo (runRange r), zRangeHi (runRange r), fromCell (runCell r))))) (columnRuns defaultQueryLimits h changes (F.col x y) (rng lo hi))
-              === Right (Right (statedRuns stated removals x y lo hi))
-        | (x, y) ← drawnColumns
-        , (lo, hi) ← [(-30, 30), (-3, 4), (7, 8), (-26, -25), (-12, 12)]
-        ]
-    , conjoin
-        [ counterexample ("highest " <> show (x, y)) $
-            fmap (fmap occupant) (highestOccupied h changes (F.col x y)) === Right (statedTop stated removals x y)
-        | (x, y) ← drawnColumns
-        ]
-    ]
-
-genScenario ∷ Gen (Drawn, [(Integer, Integer, Integer)])
-genScenario = do
-  drawn ← genDrawn
-  count ← choose (0, 25)
-  cells ← vectorOf count ((,,) <$> choose (0, 1) <*> choose (0, 1) <*> choose (-26, 25))
-  pure (drawn, cells)
-
-genDrawn ∷ Gen Drawn
-genDrawn = Drawn <$> mapM (\c → (,) c <$> genColumn) drawnColumns
-  where
-    genColumn = do
-      sky ← choose (drawnLowest, drawnHighest)
-      count ← choose (0, 6)
-      stretches ← vectorOf count ((,) <$> choose (1, 8) <*> oneof [pure Nothing, curry Just <$> elements [Dirt, Grass, Moss] <*> choose (1, 15)])
-      pure (sky, stretches)
+      fmap (fmap occupant) (highestOccupied h emptyChanges (F.col 0 0)) `shouldBe` Right (Just (highest, ("dirt", 15)))
 
 identifierSpec ∷ Spec
 identifierSpec = describe "material identifiers" $ do
@@ -403,17 +342,20 @@ identity text = evaluate text >>= makeStableName
 
 heldSpec ∷ Spec
 heldSpec = describe "reads of a held chunk" $ do
-  it "resolves a read's material to the declared identifier itself, however its name was allocated" $
-    -- the flat function's ground, its every name a copy allocated apart: stone below level 0, dirt up to level 9, grass at 10
-    withSource (gSpec F.flat) {genMaterialName = \m → apart (fromEnum m + 1) (F.matName m)} $ \g → do
+  it "resolves a read's material to the declared identifier itself, however its name was allocated" $ do
+    -- the recipe's records, every material's name a copy allocated apart: a layer of stone from the lowest supported level up
+    -- to level 0, a layer of dirt on levels 0 to 3 and a patch of stone at level 2 of column (0, 0)
+    let named = layered "stone, dirt and a stone patch" [(lowest, 0, Just (Stone, 15)), (0, 4, Just (Dirt, 15))] [((0, 0), (2, 3, Just (Stone, 15)))]
+    withSource (gSpec named) {genMaterialName = \m → apart (fromEnum m + 1) (F.matName m)} $ \g → do
       let h = F.heldOf g [(0, 0, -1), (0, 0, 0)]
           declared m = identity (materialIdString (generatedMaterials g !! fromEnum m))
           found z = case cellAt h emptyChanges (tile 0 0 z) of
             Right (CornerSolid material _) → identity (materialIdString material)
             other → expectationFailure ("not a solid: " <> show other) >> fail "unreachable"
-      resolved ← mapM found [-1, 5, 10]
-      expected ← mapM declared [Stone, Dirt, Grass]
+      -- the layer's, the layer's and the patch's: each the very name the source declared
+      resolved ← mapM found [-1, 1, 2]
+      expected ← mapM declared [Stone, Dirt, Stone]
       zipWith (==) resolved expected `shouldBe` [True, True, True]
   it "answers the cell its function states at the highest supported column one way and the lowest the other" $
-    onHeld F.flat [F.regionOf highest lowest 0] $ \h →
+    onHeld soilStone [F.regionOf highest lowest 0] $ \h →
       cellAt h emptyChanges (tile highest lowest 0) `shouldBe` Right (F.solid "dirt" 15)

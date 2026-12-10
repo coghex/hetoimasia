@@ -27,15 +27,11 @@ strange = material "strange"
 palette ∷ Palette
 palette = either (error . show) id (internMaterial stone emptyPalette >>= internMaterial soil . snd >>= Right . snd)
 
--- | Levels 0 to 63 and the sky at level 12: corner 15 of stone below level 6, air on levels 6 to 8, and corner 3 of dirt
--- on levels 9 to 11, in every column. Below level 0 is stone.
+-- | The recipe's two layers: corner 15 of stone from the lowest supported level up to level 6, the full block below the
+-- function's lowest level, 6, and corner 3 of dirt on levels 9 to 11, one record, in every column; air on levels 6 to 8 and
+-- from the sky at level 12 up.
 ground ∷ F.Gen
-ground = cellGen "stone, air and a corner of dirt" 0 64 (\_ _ → 12) at
-  where
-    at _ _ z
-      | z < 6 = Just (Stone, 15)
-      | z < 9 = Nothing
-      | otherwise = Just (Dirt, 3)
+ground = cellGen "stone, air and a corner of dirt" 6 64 (\_ _ → 12) (\_ _ z → if z < 9 then Nothing else Just (Dirt, 3))
 
 -- | The chunks the examples' columns read, from level -32 to level 63.
 held ∷ ∀ r. (∀ s. HeldSource s → r) → r

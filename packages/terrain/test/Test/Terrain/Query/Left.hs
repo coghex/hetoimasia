@@ -1,10 +1,11 @@
 -- | The examples of "Queries and removals" that still stand on the recipe (layers and patches). They are the recipe's edit path, and
 -- they assert something of retained changes or of reads over them that no example over function ground asserts
--- identically, so they stay exactly as they were until WGS-20 of #841 moves the edit path. "Test.Terrain.Query" runs
--- them inside its own group.
+-- identically, so they stay exactly as they were until WGS-20 of #841 moves the edit path. The random agreement property stays too: one
+-- case of its recipe, a column whose every solid is gone over air down to the lowest level, has no function-ground
+-- equivalent. "Test.Terrain.Query" runs them inside its own group.
 module Test.Terrain.Query.Left (left) where
 
-import Control.Monad (forM_)
+import Control.Monad (foldM, forM_)
 import Data.List (permutations)
 import Hetoimasia.Terrain.Cell
 import Hetoimasia.Terrain.Changes
@@ -89,6 +90,12 @@ removalSpec = describe "removals" $ do
 -- all compared with the naive model.
 modelSpec ∷ Spec
 modelSpec = describe "against the independent model" $ do
+  it "agrees on every cell, range and surface of random definitions with random removals" $
+    withNumTests 300 $ property $ forAll genScenario $ \(definition, cells) →
+      let source = mustSource definition
+       in case foldM (step definition source) (emptyChanges, []) cells of
+            Left message → counterexample message False
+            Right (changes, removals) → agrees definition source changes removals
   it "gives the same answers whatever order the removals were made in" $
     withNumTests 200 $ property $ forAll genScenario $ \(definition, cells) →
       let source = mustSource definition
@@ -96,6 +103,15 @@ modelSpec = describe "against the independent model" $ do
           backward = removeAll source (reverse cells)
           removals = [(x, y, z, z + 1) | (x, y, z) ← cells]
        in forward === backward .&&. agrees definition source backward removals
+  where
+    step definition source (changes, removals) (x, y, z) = do
+      let wasSolid = modelCell definition removals (x, y, z) /= Nothing
+      case removeCell limitless source (mustTile x y z) changes of
+        Left e → Left (show e)
+        Right out
+          | removeChanged out /= wasSolid → Left ("changed flag wrong at " <> show (x, y, z))
+          | otherwise → Right (removeResult out, if wasSolid then (x, y, z, z + 1) : removals else removals)
+
 
 agrees ∷ SourceSpec → Source → Changes → [Removal] → Property
 agrees definition source changes removals =

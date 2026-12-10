@@ -1,7 +1,8 @@
 -- | The examples of "Exact replacement cells" that still stand on the recipe (layers and patches). They are the recipe's edit path, and
 -- they assert something of retained changes or of reads over them that no example over function ground asserts
--- identically, so they stay exactly as they were until WGS-20 of #841 moves the edit path. "Test.Terrain.Replacement" runs
--- them inside its own group.
+-- identically, so they stay exactly as they were until WGS-20 of #841 moves the edit path. The run-list property stays too: one
+-- case of its recipe, a column whose every solid is gone over air down to the lowest level, has no function-ground
+-- equivalent. "Test.Terrain.Replacement" runs them inside its own group.
 module Test.Terrain.Replacement.Left (left) where
 
 import Data.Maybe (fromMaybe)
@@ -112,6 +113,7 @@ left = do
   runSpec
   pairSpec
   contractsSpec
+  accountingSpec
   modelSpec
 
 placementSpec ∷ Spec
@@ -192,6 +194,32 @@ contractsSpec = describe "removal, narrowing and merging over exact cells" $ do
     removeChanged overRemoved `shouldBe` True
     readsAgree (removeResult overRemoved) [(0, Air)]
     replacementRuns (removeResult overRemoved) (mustColumn 0 0) `shouldBe` [(mustRange 0 1, ReplaceAir)]
+
+accountingSpec ∷ Spec
+accountingSpec = describe "accounting" $
+  it "answers the highest solid cell from a list of runs, highest first, exactly as from the overlay those runs make, over the source and under a ceiling of known air" $
+    property $ forAll runSet $ \runs → forAll (chooseInteger (-3, 45)) $ \top →
+      let column = mustColumn 0 0
+          overlayOf rs = either (error . show) id (changesFromRuns limitless rs)
+          listed = reverse [(r, run) | (_, r, run) ← runs]
+          -- under a ceiling, the levels at or above it that no run covers are air: the overlay says so with air runs added first
+          airAbove = [(column, mustRange top 60, Tagged ReplaceAir)]
+       in (highestOccupiedOf fixture column Nothing listed, highestOccupiedOf fixture column (Just (fromInteger top)) listed)
+            === (highestOccupied fixture (overlayOf runs) column, highestOccupied fixture (overlayOf (airAbove <> runs)) column)
+
+runSet ∷ Gen [(Column, ZRange, ChangeRun)]
+runSet = go (-4)
+  where
+    go from
+      | from >= 44 = pure []
+      | otherwise = do
+          gap ← chooseInteger (0, 7)
+          len ← chooseInteger (1, 6)
+          run ← elements [Tagged ReplaceAir, Tagged (ReplaceMask (mask 0)), Tagged (ReplaceMask (mask 5)), Tagged (ReplaceMask (mask 15)), Exact (corner "c" 13), Exact (corner "c" 9), Exact Air]
+          let lo = from + gap
+          stop ← frequency [(1, pure True), (6, pure False)]
+          if stop then pure [] else ((mustColumn 0 0, mustRange lo (lo + len), run) :) <$> go (lo + len)
+
 
 -- | One edit of a bounded column: the final cell of a level.
 data Edit = Edit Integer Cell

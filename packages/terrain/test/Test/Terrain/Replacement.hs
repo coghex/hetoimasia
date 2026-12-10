@@ -16,10 +16,9 @@ import Hetoimasia.Terrain.Query
 import Hetoimasia.Terrain.Resident
 import Hetoimasia.Terrain.Shape (CornerMask, mkCornerMask)
 import Test.Hspec
-import Test.QuickCheck
 import qualified Test.Terrain.GeneratedFixtures as F
 import qualified Test.Terrain.Replacement.Left as Left
-import Test.Terrain.GeneratedFixtures (Mat (..), cellGen, gAt, onHeld)
+import Test.Terrain.GeneratedFixtures (Mat (..), gAt, layered, onHeld)
 import Test.Terrain.Model (mustColumn, mustMaterial, mustRange, mustTile)
 
 limitless ∷ ChangeLimits
@@ -34,17 +33,12 @@ corner material value = CornerSolid (mustMaterial material) (mask value)
 must ∷ Show e ⇒ Either e a → a
 must = either (error . show) id
 
--- | Levels 0 to 63 and the sky at level 41: corner 15 of dirt on levels 0 to 3 and of grass at level 40, and air at every
--- other level from level 0 up, so levels 4 to 39 are a long air span. Below level 0 is stone.
+-- | The recipe's two layers, one record each: corner 15 of dirt on levels 0 to 3 and of grass at level 40, so levels 4 to
+-- 39 are a long air span; air everywhere else, below level 0 too, and the sky at level 41.
 ground ∷ F.Gen
-ground = cellGen "dirt and a grass cell above an air span" 0 64 (\_ _ → 41) at
-  where
-    at _ _ z
-      | z <= 3 = Just (Dirt, 15)
-      | z == 40 = Just (Grass, 15)
-      | otherwise = Nothing
+ground = layered "dirt and a grass cell above an air span" [(0, 4, Just (Dirt, 15)), (40, 41, Just (Grass, 15))] []
 
--- | The chunks of column (0, 0) between its lowest level and its sky level, and the one below.
+-- | The chunks of column (0, 0) from level -32 to level 95.
 chunks ∷ [(Integer, Integer, Integer)]
 chunks = [(0, 0, -1), (0, 0, 0), (0, 0, 1)]
 
@@ -106,11 +100,15 @@ restorationSpec = describe "restoration" $
 
 runsSpec ∷ Spec
 runsSpec = describe "runs" $ do
-  it "reads adjacent exact runs of different cells each as its own cell" $
+  it "reads adjacent exact runs of different cells each as its own cell, and joins them when the gap between them is filled" $
     onHeld ground chunks $ \h → do
       let split = runsAt [(20, 22, Exact (corner "c" 13)), (22, 23, Exact (corner "c" 3)), (23, 25, Exact (corner "c" 13))]
       exactRuns split (mustColumn 0 0) `shouldBe` [(mustRange 20 22, corner "c" 13), (mustRange 22 23, corner "c" 3), (mustRange 23 25, corner "c" 13)]
       readsAgree h split ([(z, corner "c" 13) | z ← [20, 21, 23, 24]] ++ [(22, corner "c" 3)])
+      -- the run, the middle level overwritten, then the middle level given its first cell again, each run replacing the
+      -- earlier ones at its levels
+      let rejoined = runsAt [(20, 25, Exact (corner "c" 13)), (22, 23, Exact (corner "c" 3)), (22, 23, Exact (corner "c" 13))]
+      exactRuns rejoined (mustColumn 0 0) `shouldBe` [(mustRange 20 25, corner "c" 13)]
   it "reads a mask run and an exact run side by side in one column" $ do
     let mixed = runsAt [(2, 4, Tagged (ReplaceMask (mask 12))), (4, 6, Exact (corner "c" 13))]
     replacementRuns mixed (mustColumn 0 0) `shouldBe` [(mustRange 2 4, ReplaceMask (mask 12))]
@@ -164,7 +162,7 @@ accountingSpec = describe "accounting" $ do
   it "answers the same material and shape from a run list as from its overlay for a mask across two source materials, and over alternating runs at every level" $ do
     let column = mustColumn 0 0
         -- dirt on levels 0 and 1 meets grass on levels 2 and 3, so a run across the boundary reads each level with its own
-        stacked = cellGen "dirt under grass" 0 64 (\_ _ → 64) (\_ _ z → if z < 2 then Just (Dirt, 15) else if z < 4 then Just (Grass, 15) else Nothing)
+        stacked = layered "dirt under grass" [(0, 2, Just (Dirt, 15)), (2, 4, Just (Grass, 15))] []
         overlayOf rs = either (error . show) id (changesFromRuns limitless rs)
         agree h runs = (must (highestOccupiedOf h column Nothing (reverse [(r, run) | (_, r, run) ← runs])), must (highestOccupied h (overlayOf runs) column))
         both h runs = let (fromList, fromOverlay) = agree h runs in (fromList, fromList == fromOverlay)
@@ -220,28 +218,3 @@ accountingSpec = describe "accounting" $ do
     fmap (\c → (replacementRuns c column, exactRuns c column, hasExactCells c)) airOnly `shouldBe` Right ([(mustRange 4 6, ReplaceAir), (mustRange 8 9, ReplaceAir)], [], False)
     onHeld ground chunks $ \h → fmap (\c → cellAt h c (mustTile 0 0 8)) airOnly `shouldBe` Right (Right Air)
     either (const False) (\c → either (const False) (const True) (mergeChanges c emptyChanges)) airOnly `shouldBe` True
-  it "answers the highest solid cell from a list of runs, highest first, exactly as from the overlay those runs make, over the source and under a ceiling of known air" $
-    property $ forAll runSet $ \runs → forAll (chooseInteger (-3, 45)) $ \top →
-      let column = mustColumn 0 0
-          overlayOf rs = either (error . show) id (changesFromRuns limitless rs)
-          listed = reverse [(r, run) | (_, r, run) ← runs]
-          -- under a ceiling, the levels at or above it that no run covers are air: the overlay says so with air runs added first
-          airAbove = [(column, mustRange top 60, Tagged ReplaceAir)]
-       in onHeld ground chunks $ \h →
-            (must (highestOccupiedOf h column Nothing listed), must (highestOccupiedOf h column (Just (fromInteger top)) listed))
-              === (must (highestOccupied h (overlayOf runs) column), must (highestOccupied h (overlayOf (airAbove <> runs)) column))
-
--- | Ascending, disjoint runs of one column around the ground's levels: any run a store may hold (air, a corner mask of the
--- ground's cell, an exact cell), with gaps between some.
-runSet ∷ Gen [(Column, ZRange, ChangeRun)]
-runSet = go (-4)
-  where
-    go from
-      | from >= 44 = pure []
-      | otherwise = do
-          gap ← chooseInteger (0, 7)
-          len ← chooseInteger (1, 6)
-          run ← elements [Tagged ReplaceAir, Tagged (ReplaceMask (mask 0)), Tagged (ReplaceMask (mask 5)), Tagged (ReplaceMask (mask 15)), Exact (corner "c" 13), Exact (corner "c" 9), Exact Air]
-          let lo = from + gap
-          stop ← frequency [(1, pure True), (6, pure False)]
-          if stop then pure [] else ((mustColumn 0 0, mustRange lo (lo + len), run) :) <$> go (lo + len)
