@@ -3,21 +3,23 @@
 --
 -- The test plays the owner: it feeds events to the pure model and performs the
 -- effects each decision asks for with the real 'Hetoimasia.Terrain.Resident',
--- 'Hetoimasia.Terrain.Changes' and 'Hetoimasia.Terrain.Query' values. What a job
--- stored, what a removal retained and what an eviction discarded are measured
--- from those values, so the model's conservative reservations are reconciled
--- against real costs, and the expected cell answers come from the independent
--- naive model of "Test.Terrain.Model".
+-- 'Hetoimasia.Terrain.Changes' and 'Hetoimasia.Terrain.Query' values over
+-- function ground. What a job stored, what a removal retained and what an
+-- eviction discarded are measured from those values, so the model's
+-- conservative reservations are reconciled against real costs, and the
+-- expected cell answers come from the independent naive model of
+-- "Test.Terrain.Model" reading the ground as plain data. A removal's retained
+-- changes are built from intervals with the builder that takes no ground.
 --
 -- One cycle removes a cell, hands its changes off, evicts the edited region
--- under pressure from other demand, and reconstructs it from the source plus
+-- under pressure from other demand, and reconstructs it from the ground plus
 -- the retained changes. Several cycles run in a row, so a removal made in an
 -- earlier cycle must survive every later offload and reload.
 module Test.Terrain.ResidencyCycle (spec) where
 
 import Control.Monad (foldM, forM_)
 import Data.List (sort)
-import Hetoimasia.Terrain.Cell (Column, ZRange)
+import Hetoimasia.Terrain.Cell (Cell, Column (..), ZRange, zRangeLo)
 import Hetoimasia.Terrain.Changes
 import Hetoimasia.Terrain.Coordinate
 import Hetoimasia.Terrain.Palette
@@ -25,8 +27,9 @@ import Hetoimasia.Terrain.Query (cellAt)
 import Hetoimasia.Terrain.Residency
 import Hetoimasia.Terrain.Resident
 import Hetoimasia.Terrain.Segment (segmentLength)
-import Hetoimasia.Terrain.Source (Source, SourceSpec (..))
 import Test.Hspec
+import qualified Test.Terrain.GeneratedFixtures as F
+import Test.Terrain.GeneratedFixtures (Mat (..), cellGen)
 import Test.Terrain.Model
 import Test.Terrain.ResidencySupport
 
@@ -35,20 +38,20 @@ data World = World
   , wChanges ∷ !Changes
   , wPalette ∷ !Palette
   , wResident ∷ !Resident
+  , wMaterialize ∷ Changes → Palette → Resident → Column → ZRange → Either String (Palette, Resident)
+  -- ^ Materialize over the ground, holding the chunk of the requested levels.
+  , wCellAt ∷ Changes → TileCoord → Either String Cell
+  -- ^ A cell of columns x 0 to 15, y 0 to 15 and levels -32 to 63 over the ground.
   }
 
--- | Soil over stone, with soil from level -3 up to level 40, so cells of the first
--- two vertical regions are solid.
-deepSoil ∷ SourceSpec
-deepSoil =
-  SourceSpec
-    { specMaterials = ["soil", "stone"]
-    , specLayers = [softLayer Nothing (Just (-3)) "stone" 15, layer (-3) 40 "soil" 15]
-    , specPatches = []
-    }
+-- | Dirt over stone: stone below level -3, the lowest level, and dirt from level -3 up to level 40, its sky level, so
+-- cells of the first two vertical regions are solid; air above, up to the highest level, 64.
+deepSoil ∷ F.Gen
+deepSoil = cellGen "dirt over stone up to level 40" (-3) 64 (\_ _ → 40) (\_ _ _ → Just (Dirt, 15))
 
-source ∷ Source
-source = mustSource deepSoil
+-- | The same ground as plain data.
+deepSoilStated ∷ Stated
+deepSoilStated = Stated (-3) 64 "stone" (\_ _ → 40) (\_ _ _ → Just ("dirt", 15))
 
 changeLimits ∷ ChangeLimits
 changeLimits = ChangeLimits 1000000
@@ -69,8 +72,13 @@ initial = initialWith limits
 initialWith ∷ Limits → IO World
 initialWith lim = do
   (m, _) ← stepOk (newModel lim) (OpenArena a1 rev0)
-  palette ← either (fail . show) pure (internSourceMaterials source emptyPalette)
-  pure (World m emptyChanges palette emptyResident)
+  F.withSource (F.gSpec deepSoil) $ \g → do
+    let materialize' changes palette resident column@(Column x y) range =
+          let (rx, ry, rz) = F.regionOf (toInteger (axisValue x)) (toInteger (axisValue y)) (zRangeLo range)
+           in either (Left . show) (either (Left . show) Right) (materialize 8192 (F.heldOf g [(rx, ry, rz)]) changes palette resident column range)
+        near = F.heldOf g [(0, 0, rz) | rz ← [-1, 0, 1]]
+        cellAt' changes t = either (Left . show) Right (cellAt near changes t)
+    pure (World m emptyChanges emptyPalette emptyResident materialize' cellAt')
 
 -- | The real columns and level ranges a region-local coverage names.
 realPieces ∷ RegionCoord → Coverage → [(Column, ZRange)]
@@ -86,7 +94,7 @@ realMaterialize w region cover = do
   let stored = residentStats (wResident w)
   (palette, resident) ←
     foldM
-      (\(p, r) (column, range) → either (fail . show) pure (materialize 8192 source (wChanges w) p r column range))
+      (\(p, r) (column, range) → either fail pure (wMaterialize w (wChanges w) p r column range))
       (wPalette w, wResident w)
       (realPieces region cover)
   let stored' = residentStats resident
@@ -150,11 +158,15 @@ settle w rid = do
 removals ∷ [(Integer, Integer)] → [Removal]
 removals cells = [(x, 0, z, z + 1) | (x, z) ← cells]
 
+-- | Retained changes that remove these cells of row y = 0.
+removing ∷ [(Integer, Integer)] → Changes
+removing cells = either (error . show) id (changesFromIntervals changeLimits [(mustColumn x 0, mustRange z (z + 1)) | (x, z) ← cells])
+
 -- | Every cell in a small box agrees with the independent model.
 agreeWithModel ∷ World → [(Integer, Integer)] → Expectation
 agreeWithModel w cells =
   forM_ [(x, 0, z) | x ← [0 .. 2], z ← [-4 .. 35]] $ \(x, y, z) →
-    fromCell (cellAt source (wChanges w) (mustTile x y z)) `shouldBe` modelCell deepSoil (removals cells) (x, y, z)
+    fmap fromCell (wCellAt w (wChanges w) (mustTile x y z)) `shouldBe` Right (statedCell deepSoilStated (removals cells) (x, y, z))
 
 -- | What the resident detail says about the cell: unmaterialized, or its value.
 residentAnswer ∷ World → Integer → Integer → Integer → Maybe (Maybe (String, Int))
@@ -177,11 +189,9 @@ spec = describe "Residency over the real data layer" $ do
                 next = Revision (n + 1)
             -- Reserve and load: the removal's cell becomes resident.
             w1 ← submit w (SubmitRemoval (RequestId (fromInteger rid)) a1 (revisionOf w) tile) >>= drain
-            -- The real removal and its measured retained growth.
+            -- The removal's retained changes and their measured growth.
             let retainedBefore' = changesBytes (wChanges w1)
-            outcome ← either (fail . show) pure (removeCell changeLimits source tile (wChanges w1))
-            removeChanged outcome `shouldBe` True
-            let changes' = removeResult outcome
+                changes' = removing (removed <> [(x, z)])
                 grown = changesBytes changes' - retainedBefore'
             -- Stage the edit: recompute the resident cell from source plus changes.
             (w2, _) ← realMaterialize w1 {wChanges = changes'} region cover
@@ -272,9 +282,8 @@ spec = describe "Residency over the real data layer" $ do
       other → expectationFailure ("expected a busy refusal for the growth, got " <> show other)
     -- Abandoning the second returns its reservations.
     w2c ← settle w2b 3
-    -- The real removal splits the uniform segment into three runs: 3 -> 12 bytes.
-    outcome ← either (fail . show) pure (removeCell changeLimits source tile (wChanges w2c))
-    let changes' = removeResult outcome
+    -- The removal splits the uniform segment into three runs: 3 -> 12 bytes.
+    let changes' = removing [(0, -50)]
     (w3, _) ← realMaterialize w2c {wChanges = changes'} region cover
     let regrown = realBytes w3 - realBytes w2c
     regrown `shouldBe` 9
@@ -314,7 +323,7 @@ spec = describe "Residency over the real data layer" $ do
         odd' = [1, 3 .. 31]
         scenario staging = do
           w0 ← initialWith (limitsWith $ \s → s {specExtentZ = 32, specQueryRegions = 1, specQueuedCommands = 8, specResidentBytes = 8000, specStagingBytes = staging})
-          changes ← foldM (\c z → either (fail . show) (pure . removeResult) (removeCell changeLimits source (mustTile 0 0 z) c)) (wChanges w0) odd'
+          let changes = removing [(0, z) | z ← odd']
           w1 ← submit w0 {wChanges = changes} (SubmitQuery (RequestId 1) a1 rev0 [demand (reg 0 0 0) (box 0 1 0 1 0 31)]) >>= drain >>= \w → settle w 1
           map segmentLength (residentSegments (wResident w1) column) `shouldBe` [31]
           (m2, _) ← stepOk (wModel w1) (SubmitQuery (RequestId 2) a1 rev0 [demand (reg 1 0 0) (cell 0 0 0)])

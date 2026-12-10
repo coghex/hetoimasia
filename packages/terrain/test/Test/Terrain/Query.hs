@@ -1,368 +1,232 @@
--- | Examples for queries over a source plus retained removals: single cells,
--- complete column ranges, the highest occupied cell, removal semantics and the
--- bounded-model comparison.
+-- | Examples for queries over function ground plus retained removals: complete column ranges and their limits, the highest
+-- occupied cell at the top of the supported levels, the material identifiers and intervals a caller checks, and the
+-- comparison with the independent model over random ground.
+--
+-- Every expected value is a literal, a cell a function states beside it ("Test.Terrain.GeneratedFixtures"), or the
+-- independent model reading that ground as plain data ("Test.Terrain.Model").
 module Test.Terrain.Query (spec) where
 
-import Control.Monad (foldM, forM_)
-import Data.List (permutations)
+import Control.Exception (evaluate)
 import Hetoimasia.Terrain.Cell
 import Hetoimasia.Terrain.Changes
 import Hetoimasia.Terrain.Coordinate (axisValue)
+import Hetoimasia.Terrain.Generated
 import Hetoimasia.Terrain.Query
 import Hetoimasia.Terrain.Shape (cornerMaskValue, keyCorner)
-import Hetoimasia.Terrain.Source
+import System.Mem.StableName (StableName, makeStableName)
 import Test.Hspec
 import Test.QuickCheck
+import qualified Test.Terrain.GeneratedFixtures as F
+import Test.Terrain.GeneratedFixtures (Mat (..), cellGen, gAt, gSpec, onHeld, rng, tile, withSource)
 import Test.Terrain.Model
 
 limitless ∷ ChangeLimits
 limitless = ChangeLimits 1000000
 
-remove ∷ Source → Changes → (Integer, Integer, Integer) → RemoveOutcome
-remove source changes (x, y, z) = either (error . show) id (removeCell limitless source (mustTile x y z) changes)
-
 mustChanges ∷ [(Column, ZRange)] → Changes
 mustChanges = either (error . show) id . changesFromIntervals limitless
 
--- | The union of two overlays that hold no exact cell.
-merge ∷ Changes → Changes → Changes
-merge a b = either (error . show) id (mergeChanges a b)
+-- | Corner 3 of stone on the four highest supported levels, air below them down to the lowest level, 32 levels under the
+-- top: the top chunk of the supported levels. The sky level and the highest level are one past the highest supported level.
+summit ∷ F.Gen
+summit = cellGen "corner 3 on the four highest supported levels" (topEnd - 32) topEnd (\_ _ → topEnd) (\_ _ z → if z >= highest - 3 then Just (Stone, 3) else Nothing)
 
-removeAll ∷ Source → [(Integer, Integer, Integer)] → Changes
-removeAll source = foldl (\acc t → removeResult (remove source acc t)) emptyChanges
-
-runsOf ∷ Source → Changes → Integer → Integer → Integer → Integer → [(Integer, Integer, Maybe (String, Int))]
-runsOf source changes x y lo hi =
-  case columnRuns defaultQueryLimits source changes (mustColumn x y) (mustRange lo hi) of
-    Left e → error (show e)
-    Right runs → [(zRangeLo (runRange r), zRangeHi (runRange r), fromCell (runCell r)) | r ← runs]
-
-highestOf ∷ Source → Changes → Integer → Integer → Maybe (Integer, (String, Int))
-highestOf source changes x y = case highestOccupied source changes (mustColumn x y) of
-  Nothing → Nothing
-  Just o → Just (toInteger (axisValue (occupiedLevel o)), (materialIdString (occupiedMaterial o), modelValue (occupiedShape o)))
-  where
-    modelValue = cornerMaskValue . keyCorner
+-- | The chunk of 'summit' that holds the highest supported level of column (0, 0).
+summitChunk ∷ (Integer, Integer, Integer)
+summitChunk = F.regionOf 0 0 highest
 
 spec ∷ Spec
 spec = describe "Queries and removals" $ do
-  cellSpec
   rangeSpec
   surfaceSpec
   removalSpec
   modelSpec
-
-cellSpec ∷ Spec
-cellSpec = describe "cell queries" $ do
-  it "answers air or a material with a shape, in a soil-over-stone source" $ do
-    let source = mustSource soilOverStone
-    cellAt source emptyChanges (mustTile 0 0 1) `shouldBe` Air
-    cellAt source emptyChanges (mustTile 0 0 (-1)) `shouldBe` cellOf "soil" 15
-    cellAt source emptyChanges (mustTile 0 0 (-3)) `shouldBe` cellOf "soil" 15
-    cellAt source emptyChanges (mustTile 0 0 (-4)) `shouldBe` cellOf "stone" 15
-  it "answers the same for any request order" $ do
-    let source = mustSource soilOverStone
-        zs = [5, -4, 0, lowest, highest, -3, -2, 1, -1000000]
-        at z = fromCell (cellAt source emptyChanges (mustTile 1 2 z))
-        expected z = modelCell soilOverStone [] (1, 2, z)
-    forM_ (take 24 (permutations zs)) $ \order →
-      map at order `shouldBe` map expected order
+  identifierSpec
+  intervalSpec
+  heldSpec
 
 rangeSpec ∷ Spec
 rangeSpec = describe "column ranges" $ do
-  it "returns the complete range as coalesced runs, air included" $ do
-    let source = mustSource soilOverStone
-    runsOf source emptyChanges 0 0 (-6) 4
-      `shouldBe` [(-6, -3, Just ("stone", 15)), (-3, 1, Just ("soil", 15)), (1, 4, Nothing)]
-  it "coalesces adjacent equal values and keeps adjacent different ones" $ do
-    let source = mustSource base2
-        base2 =
-          SourceSpec
-            ["a", "b"]
-            [layer 0 3 "a" 15, layer 3 6 "a" 15, layer 6 8 "a" 12, layer 8 9 "b" 12]
-            []
-    runsOf source emptyChanges 0 0 0 9
-      `shouldBe` [(0, 6, Just ("a", 15)), (6, 8, Just ("a", 12)), (8, 9, Just ("b", 12))]
-  it "answers the whole supported width a range may reach, exactly at the top" $ do
-    let source = mustSource (SourceSpec ["a"] [softLayer (Just (highest - 3)) Nothing "a" 3] [])
-    runsOf source emptyChanges 0 0 (highest - 5) topEnd
-      `shouldBe` [(highest - 5, highest - 3, Nothing), (highest - 3, topEnd, Just ("a", 3))]
-    runsOf source emptyChanges 0 0 highest topEnd `shouldBe` [(highest, topEnd, Just ("a", 3))]
-  it "crosses a deep stone interval without visiting its levels" $ do
-    let source = mustSource soilOverStone
-    runsOf source emptyChanges 0 0 lowest (lowest + 8192) `shouldBe` [(lowest, lowest + 8192, Just ("stone", 15))]
-  it "accepts a range of exactly 8,192 levels and refuses 8,193, without truncating" $ do
-    let source = mustSource soilOverStone
-        ask n = columnRuns defaultQueryLimits source emptyChanges (mustColumn 0 0) (mustRange 0 n)
-    ask 8192 `shouldSatisfy` either (const False) (const True)
-    ask 8193 `shouldBe` Left (RangeTooLarge 8193 8192)
-    columnRuns defaultQueryLimits source emptyChanges (mustColumn 0 0) (mustRange lowest topEnd)
-      `shouldBe` Left (RangeTooLarge 9223372036854775808 8192)
-  it "returns exactly 1,024 runs and refuses 1,025" $ do
-    -- 513 one-level layers at 0, 4, 8, ...: the first 2,048 levels hold 512 solid
-    -- and 512 air runs; level 2,048 adds a 513th solid run and so a 1,025th.
-    let source = mustSource (SourceSpec ["a"] [layer (4 * i) (4 * i + 1) "a" 15 | i ← [0 .. 512]] [])
-        ask hi = columnRuns defaultQueryLimits source emptyChanges (mustColumn 0 0) (mustRange 0 hi)
-    fmap length (ask 2048) `shouldBe` Right 1024
-    ask 2049 `shouldBe` Left (TooManyRuns 1024)
-    fmap length (columnRuns QueryLimits {limitReturnedRuns = 1023, limitRangeLevels = 8192} source emptyChanges (mustColumn 0 0) (mustRange 0 2048))
-      `shouldBe` Left (TooManyRuns 1023)
-  it "does not wrap a returned-run limit of maxBound into an empty answer" $ do
-    let source = mustSource (SourceSpec [] [] [])
-        ask limits lo hi = columnRuns limits source emptyChanges (mustColumn 0 0) (mustRange lo hi)
-        wide = QueryLimits {limitReturnedRuns = maxBound, limitRangeLevels = 8192}
-    fmap (map (fromCell . runCell)) (ask wide 0 1) `shouldBe` Right [Nothing]
-    fmap (map (\r → (zRangeLo (runRange r), zRangeHi (runRange r)))) (ask wide (-5) 5) `shouldBe` Right [(-5, 5)]
-    ask wide {limitReturnedRuns = 0} 0 1 `shouldBe` Left (TooManyRuns 0)
-    ask wide {limitReturnedRuns = 1} 0 1 `shouldSatisfy` either (const False) (const True)
-  it "covers the requested interval contiguously from end to end" $ do
-    let source = mustSource soilOverStone {specPatches = [patchAir 0 0 (-2) 0, patchCorner 0 0 3 5 "soil" 9]}
-        runs = runsOf source emptyChanges 0 0 (-10) 20
-    fst3 (head' runs) `shouldBe` (-10)
-    thd (last' runs) `shouldBe` 20
-    and (zipWith (\(_, e, _) (s, _, _) → e == s) runs (drop 1 runs)) `shouldBe` True
-    and (zipWith (\(_, _, v) (_, _, w) → v /= w) runs (drop 1 runs)) `shouldBe` True
-  where
-    head' = foldr const (0, 0, Nothing)
-    last' = foldl (\_ x → x) (0, 0, Nothing)
-    fst3 (a, _, _) = a
-    thd (_, c, _) = c
+  it "answers the whole supported width a range may reach, exactly at the top" $
+    onHeld summit [summitChunk] $ \h → do
+      let runsOver lo hi = fmap (fmap F.runsOf) (columnRuns defaultQueryLimits h emptyChanges (F.col 0 0) (rng lo hi))
+      runsOver (highest - 5) topEnd `shouldBe` Right (Right [(highest - 5, highest - 3, Air), (highest - 3, topEnd, F.solid "stone" 3)])
+      runsOver highest topEnd `shouldBe` Right (Right [(highest, topEnd, F.solid "stone" 3)])
+  it "accepts a range of exactly 8,192 levels and refuses 8,193, without truncating" $
+    onHeld F.tall [(0, 0, 0), (0, 0, 1)] $ \h → do
+      let ask lo hi = columnRuns defaultQueryLimits h emptyChanges (F.col 0 0) (rng lo hi)
+      ask 0 8192 `shouldSatisfy` either (const False) (either (const False) (const True))
+      ask 0 8193 `shouldBe` Right (Left (RangeTooLarge 8193 8192))
+      ask lowest topEnd `shouldBe` Right (Left (RangeTooLarge 9223372036854775808 8192))
+  it "does not wrap a returned-run limit of maxBound into an empty answer" $
+    -- levels 15 to 25 are above the flat function's sky level, 11: air, read from no chunk
+    onHeld F.flat [] $ \h → do
+      let ask limits lo hi = columnRuns limits h emptyChanges (F.col 0 0) (rng lo hi)
+          wide = QueryLimits {limitReturnedRuns = maxBound, limitRangeLevels = 8192}
+      fmap (fmap (map runCell)) (ask wide 20 21) `shouldBe` Right (Right [gAt F.flat 0 0 20])
+      fmap (fmap (map (\r → (zRangeLo (runRange r), zRangeHi (runRange r))))) (ask wide 15 25) `shouldBe` Right (Right [(15, 25)])
+      ask wide {limitReturnedRuns = 0} 20 21 `shouldBe` Right (Left (TooManyRuns 0))
+      ask wide {limitReturnedRuns = 1} 20 21 `shouldSatisfy` either (const False) (either (const False) (const True))
 
 surfaceSpec ∷ Spec
-surfaceSpec = describe "highest occupied cell" $ do
-  it "finds the top of the soil and answers absent for an empty column" $ do
-    let source = mustSource soilOverStone {specPatches = [patchAir 2 2 lowest topEnd]}
-    highestOf source emptyChanges 0 0 `shouldBe` Just (0, ("soil", 15))
-    highestOf source emptyChanges 2 2 `shouldBe` Nothing
-    highestOccupied (mustSource (SourceSpec [] [] [])) emptyChanges (mustColumn 0 0) `shouldBe` Nothing
-  it "sees a roof over a cavity and a separate solid span above" $ do
-    let source =
-          mustSource
-            SourceSpec
-              { specMaterials = ["rock", "ledge"]
-              , specLayers = [layer (-10) 0 "rock" 15]
-              , specPatches = [patchAir 3 3 (-6) (-2), patchCorner 3 3 20 22 "ledge" 5]
-              }
-    highestOf source emptyChanges 3 3 `shouldBe` Just (21, ("ledge", 5))
-    highestOf source emptyChanges 4 3 `shouldBe` Just (-1, ("rock", 15))
-    let opened = removeAll source [(3, 3, 21), (3, 3, 20)]
-    highestOf source opened 3 3 `shouldBe` Just (-1, ("rock", 15))
-  it "falls through a removed run to the cell below it" $ do
-    let source = mustSource soilOverStone
-        changes = removeAll source [(0, 0, 0), (0, 0, -1)]
-    highestOf source changes 0 0 `shouldBe` Just (-2, ("soil", 15))
-  it "crosses an air gap and a removed stretch of unbounded width in a few steps" $ do
-    let source = mustSource soilOverStone {specPatches = [patchAir 1 1 (-1000000000000) 1, patchCorner 1 1 (2 ^ (60 ∷ Int)) (2 ^ (60 ∷ Int) + 1) "soil" 9]}
-    highestOf source emptyChanges 1 1 `shouldBe` Just (2 ^ (60 ∷ Int), ("soil", 9))
-    let longRemoval = mustChanges [(mustColumn 0 0, mustRange (-(2 ^ (61 ∷ Int))) 1)]
-    highestOf (mustSource soilOverStone) longRemoval 0 0 `shouldBe` Just (-(2 ^ (61 ∷ Int)) - 1, ("stone", 15))
-  it "reports the highest cell even when it is the last supported level" $ do
-    let source = mustSource (SourceSpec ["a"] [softLayer (Just 0) Nothing "a" 15] [])
-    highestOf source emptyChanges 0 0 `shouldBe` Just (highest, ("a", 15))
+surfaceSpec = describe "highest occupied cell" $
+  it "reports the highest cell even when it is the last supported level" $
+    onHeld summit [summitChunk] $ \h →
+      fmap (fmap occupant) (highestOccupied h emptyChanges (F.col 0 0)) `shouldBe` Right (Just (highest, ("stone", 3)))
+
+-- | An occupied answer as its level, its material's text and its corner mask.
+occupant ∷ Occupied → (Integer, (String, Int))
+occupant o = (toInteger (axisValue (occupiedLevel o)), (materialIdString (occupiedMaterial o), cornerMaskValue (keyCorner (occupiedShape o))))
 
 removalSpec ∷ Spec
-removalSpec = describe "removals" $ do
-  it "removes a solid and reports the change" $ do
-    let source = mustSource soilOverStone
-        out = remove source emptyChanges (0, 0, 0)
-    removeChanged out `shouldBe` True
-    cellAt source (removeResult out) (mustTile 0 0 0) `shouldBe` Air
-    cellAt source (removeResult out) (mustTile 0 0 (-1)) `shouldBe` cellOf "soil" 15
-    cellAt source (removeResult out) (mustTile 1 0 0) `shouldBe` cellOf "soil" 15
-    cellAt source emptyChanges (mustTile 0 0 0) `shouldBe` cellOf "soil" 15
-  it "removing air, or a removed cell, reports changed = False and records nothing" $ do
-    let source = mustSource soilOverStone
-        first = removeResult (remove source emptyChanges (0, 0, 0))
-        air' = remove source emptyChanges (0, 0, 5)
-        repeated = remove source first (0, 0, 0)
-    removeChanged air' `shouldBe` False
-    removeResult air' `shouldBe` emptyChanges
-    removeChanged repeated `shouldBe` False
-    removeResult repeated `shouldBe` first
-    changeIntervalCount (removeResult repeated) `shouldBe` 1
-  it "removes a whole ramp, never reshaping a neighbour" $ do
-    let source = mustSource (SourceSpec ["a"] [layer 0 1 "a" 3, layer 1 2 "a" 12] [])
-        changes = removeResult (remove source emptyChanges (0, 0, 0))
-    cellAt source changes (mustTile 0 0 0) `shouldBe` Air
-    cellAt source changes (mustTile 0 0 1) `shouldBe` cellOf "a" 12
-    cellAt source changes (mustTile 1 0 0) `shouldBe` cellOf "a" 3
-  it "removes a cell of every one of the fifteen corner masks whole, and no other" $
-    forM_ [1 .. 15 ∷ Int] $ \i → do
-      let source = mustSource (SourceSpec ["a"] [layer (toInteger n) (toInteger n + 1) "a" n | n ← [1 .. 15 ∷ Int]] [])
-          changes = removeResult (remove source emptyChanges (0, 0, toInteger i))
-      removeChanged (remove source emptyChanges (0, 0, toInteger i)) `shouldBe` True
-      cellAt source changes (mustTile 0 0 (toInteger i)) `shouldBe` Air
-      [fromCell (cellAt source changes (mustTile 0 0 (toInteger j))) | j ← [1 .. 15 ∷ Int], j /= i]
-        `shouldBe` [Just ("a", j) | j ← [1 .. 15 ∷ Int], j /= i]
-  it "coalesces adjacent removals into one interval, in any order" $ do
-    let source = mustSource soilOverStone
-        order zs = removeAll source [(0, 0, z) | z ← zs]
-    forM_ (permutations [-4, -3, -2, -1, 0]) $ \zs →
-      order zs `shouldBe` order [-4, -3, -2, -1, 0]
-    changeIntervalCount (order [-4, -3, -2, -1, 0]) `shouldBe` 1
-    removedIntervals (order [-4, -3, -2, -1, 0]) (mustColumn 0 0) `shouldBe` [mustRange (-4) 1]
-    removedIntervals (order [-4, -2, 0]) (mustColumn 0 0) `shouldBe` [mustRange (-4) (-3), mustRange (-2) (-1), mustRange 0 1]
-    changeIntervalCount (order [-4, -2, 0, -3, -1]) `shouldBe` 1
-  it "removes across the soil/stone boundary as one interval" $ do
-    let source = mustSource soilOverStone
-        changes = removeAll source [(0, 0, -4), (0, 0, -3)]
-    removedIntervals changes (mustColumn 0 0) `shouldBe` [mustRange (-4) (-2)]
-    runsOf source changes 0 0 (-6) 2
-      `shouldBe` [(-6, -4, Just ("stone", 15)), (-4, -2, Nothing), (-2, 1, Just ("soil", 15)), (1, 2, Nothing)]
-  it "keeps the previous value on a refusal" $ do
-    let source = mustSource soilOverStone
-        one = removeResult (remove source emptyChanges (0, 0, 0))
-    removeCell (ChangeLimits 1) source (mustTile 5 5 0) one `shouldBe` Left (TooManyRemovedIntervals 1)
-    removeCell (ChangeLimits 1) source (mustTile 0 0 (-1)) one `shouldSatisfy` either (const False) removeChanged
-    one `shouldBe` removeResult (remove source emptyChanges (0, 0, 0))
-    removeCell (ChangeLimits 0) source (mustTile 0 0 5) emptyChanges `shouldSatisfy` either (const False) (not . removeChanged)
-  it "starts a fresh session empty and merges retained changes in any grouping" $ do
-    let source = mustSource soilOverStone
-        a = removeAll source [(0, 0, 0), (0, 0, -1), (3, 3, 0)]
-        b = removeAll source [(0, 0, -2), (4, 4, -9)]
-        c = removeAll source [(0, 0, -3), (3, 3, 0)]
-    merge emptyChanges a `shouldBe` a
-    merge a b `shouldBe` merge b a
-    merge (merge a b) c `shouldBe` merge a (merge b c)
-    merge a b `shouldBe` removeAll source [(0, 0, 0), (0, 0, -1), (3, 3, 0), (0, 0, -2), (4, 4, -9)]
-    removedIntervals (merge a b) (mustColumn 0 0) `shouldBe` [mustRange (-2) 1]
+removalSpec = describe "removals" $
   it "restores canonical changes from overlapping, touching and unordered intervals" $ do
     let col = mustColumn 1 1
         restored = mustChanges [(col, mustRange 10 20), (col, mustRange 0 5), (col, mustRange 5 12), (col, mustRange 30 31)]
     removedIntervals restored col `shouldBe` [mustRange 0 20, mustRange 30 31]
     changeIntervalCount restored `shouldBe` 2
     changesFromIntervals (ChangeLimits 1) [(col, mustRange 0 1), (col, mustRange 5 6)] `shouldBe` Left (TooManyRemovedIntervals 1)
-  it "accounts retained changes conservatively and separately" $ do
-    let source = mustSource soilOverStone
-        c = removeAll source [(0, 0, 0), (0, 0, -2), (1, 1, 0)]
-    (changeColumnCount c, changeIntervalCount c) `shouldBe` (2, 3)
-    changesBytes c `shouldBe` 2 * changeColumnBytes + 3 * changeIntervalBytes
-    changesBytes emptyChanges `shouldBe` 0
 
--- | A bounded random definition, random removals and the queries over them,
--- all compared with the naive model.
+-- | Random function ground, random removals and the queries over them, all compared with the naive model reading the
+-- ground as plain data.
 modelSpec ∷ Spec
-modelSpec = describe "against the independent model" $ do
-  it "agrees on every cell, range and surface of random definitions with random removals" $
-    withNumTests 300 $ property $ forAll genScenario $ \(definition, cells) →
-      let source = mustSource definition
-       in case foldM (step definition source) (emptyChanges, []) cells of
-            Left message → counterexample message False
-            Right (changes, removals) → agrees definition source changes removals
-  it "gives the same answers whatever order the removals were made in" $
-    withNumTests 200 $ property $ forAll genScenario $ \(definition, cells) →
-      let source = mustSource definition
-          forward = removeAll source cells
-          backward = removeAll source (reverse cells)
+modelSpec = describe "against the independent model" $
+  it "agrees on every cell, range and surface of random function ground with random removals" $
+    withNumTests 300 $ property $ forAll genScenario $ \(drawn, cells) →
+      let changes = mustChanges [(mustColumn x y, mustRange z (z + 1)) | (x, y, z) ← cells]
           removals = [(x, y, z, z + 1) | (x, y, z) ← cells]
-       in forward === backward .&&. agrees definition source backward removals
-  it "agrees through the extremes of the supported range" $ do
-    let definition =
-          SourceSpec
-            ["a", "b"]
-            [softLayer Nothing (Just (lowest + 2)) "a" 12, layer (highest - 1) topEnd "b" 15]
-            [patchAir 0 0 lowest (lowest + 1), patchCorner 0 0 highest topEnd "a" 15]
-        source = mustSource definition
-        changes = removeAll source [(0, 0, highest), (0, 0, lowest + 1)]
-        removals = [(0, 0, highest, topEnd), (0, 0, lowest + 1, lowest + 2)]
-    forM_ [(x, z) | x ← [0, 1], z ← [lowest, lowest + 1, lowest + 2, highest - 2, highest - 1, highest]] $ \(x, z) →
-      fromCell (cellAt source changes (mustTile x 0 z)) `shouldBe` modelCell definition removals (x, 0, z)
-    highestOf source changes 0 0 `shouldBe` modelHighest definition removals 0 0
-    highestOf source changes 1 0 `shouldBe` modelHighest definition removals 1 0
-    highestOf source emptyChanges 0 0 `shouldBe` Just (highest, ("a", 15))
-    highestOf source changes 0 0 `shouldBe` Just (highest - 1, ("b", 15))
-  where
-    step definition source (changes, removals) (x, y, z) = do
-      let wasSolid = modelCell definition removals (x, y, z) /= Nothing
-      case removeCell limitless source (mustTile x y z) changes of
-        Left e → Left (show e)
-        Right out
-          | removeChanged out /= wasSolid → Left ("changed flag wrong at " <> show (x, y, z))
-          | otherwise → Right (removeResult out, if wasSolid then (x, y, z, z + 1) : removals else removals)
+       in onHeld (drawnGen drawn) [(0, 0, -1), (0, 0, 0)] $ \h → agrees h (drawnStated drawn) changes removals
 
-agrees ∷ SourceSpec → Source → Changes → [Removal] → Property
-agrees definition source changes removals =
+-- | The columns of the random ground.
+drawnColumns ∷ [(Integer, Integer)]
+drawnColumns = [(x, y) | x ← [0, 1, 5], y ← [0, 1]]
+
+-- | Random function ground: levels -20 to 19, and for each column of 'drawnColumns' a sky level and the stretches it
+-- states from the lowest level up, each a number of levels of air or of a material and corner mask. A level of a column
+-- above its last stretch and below its sky level is air; every other column is air from the lowest level.
+data Drawn = Drawn [((Integer, Integer), (Integer, [(Int, Maybe (Mat, Int))]))]
+  deriving stock (Show)
+
+drawnLowest, drawnHighest ∷ Integer
+drawnLowest = -20
+drawnHighest = 20
+
+drawnSky ∷ Drawn → Integer → Integer → Integer
+drawnSky (Drawn columns) x y = maybe drawnLowest fst (lookup (x, y) columns)
+
+drawnCell ∷ Drawn → Integer → Integer → Integer → Maybe (Mat, Int)
+drawnCell (Drawn columns) x y z = case lookup (x, y) columns of
+  Just (_, stretches) → case drop (fromInteger (z - drawnLowest)) (concat [replicate n value | (n, value) ← stretches]) of
+    value : _ → value
+    [] → Nothing
+  Nothing → Nothing
+
+drawnGen ∷ Drawn → F.Gen
+drawnGen drawn = cellGen "random ground" drawnLowest drawnHighest (drawnSky drawn) (drawnCell drawn)
+
+drawnStated ∷ Drawn → Stated
+drawnStated drawn = Stated drawnLowest drawnHighest "stone" (drawnSky drawn) (\x y z → fmap (\(m, k) → (F.matName m, k)) (drawnCell drawn x y z))
+
+agrees ∷ HeldSource s → Stated → Changes → [Removal] → Property
+agrees h stated changes removals =
   conjoin
     [ conjoin
         [ counterexample ("cell " <> show (x, y, z)) $
-            fromCell (cellAt source changes (mustTile x y z)) === modelCell definition removals (x, y, z)
-        | x ← [0, 1, 5]
-        , y ← [0, 1]
+            fmap fromCell (cellAt h changes (tile x y z)) === Right (statedCell stated removals (x, y, z))
+        | (x, y) ← drawnColumns
         , z ← [-30 .. 29]
         ]
     , conjoin
         [ counterexample ("runs " <> show (x, y, lo, hi)) $
-            runsOf source changes x y lo hi === modelRuns definition removals x y lo hi
-        | x ← [0, 1, 5]
-        , y ← [0, 1]
+            fmap (fmap (map (\r → (zRangeLo (runRange r), zRangeHi (runRange r), fromCell (runCell r))))) (columnRuns defaultQueryLimits h changes (F.col x y) (rng lo hi))
+              === Right (Right (statedRuns stated removals x y lo hi))
+        | (x, y) ← drawnColumns
         , (lo, hi) ← [(-30, 30), (-3, 4), (7, 8), (-26, -25), (-12, 12)]
         ]
     , conjoin
         [ counterexample ("highest " <> show (x, y)) $
-            highestOf source changes x y === modelHighest definition removals x y
-        | x ← [0, 1, 5]
-        , y ← [0, 1]
+            fmap (fmap occupant) (highestOccupied h changes (F.col x y)) === Right (statedTop stated removals x y)
+        | (x, y) ← drawnColumns
         ]
     ]
 
-genScenario ∷ Gen (SourceSpec, [(Integer, Integer, Integer)])
+genScenario ∷ Gen (Drawn, [(Integer, Integer, Integer)])
 genScenario = do
-  definition ← genDefinition
+  drawn ← genDrawn
   count ← choose (0, 25)
   cells ← vectorOf count ((,,) <$> choose (0, 1) <*> choose (0, 1) <*> choose (-26, 25))
-  pure (definition, cells)
+  pure (drawn, cells)
 
-genDefinition ∷ Gen SourceSpec
-genDefinition = do
-  layerCount ← choose (0, 4)
-  layers ← genLayers layerCount
-  patches ← genPatches
-  pure SourceSpec {specMaterials = ["a", "b", "c"], specLayers = layers, specPatches = patches}
-
-genLayers ∷ Int → Gen [LayerSpec]
-genLayers n = genLayersFrom n (-20) >>= openEnds
-
-genLayersFrom ∷ Int → Integer → Gen [LayerSpec]
-genLayersFrom 0 _ = pure []
-genLayersFrom n start = do
-  gap ← choose (0, 5)
-  width ← choose (1, 8)
-  let lo = start + gap
-      hi = lo + width
-  material ← elements ["a", "b", "c"]
-  shape ← choose (0, 15)
-  rest ← genLayersFrom (n - 1) hi
-  pure (softLayer (Just lo) (Just hi) material shape : rest)
-
--- | Sometimes open the first lower end and the last upper end to the extremes.
-openEnds ∷ [LayerSpec] → Gen [LayerSpec]
-openEnds [] = pure []
-openEnds ls = do
-  openLow ← arbitrary
-  openHigh ← arbitrary
-  let firstOpened = if openLow then (\l → l {layerMin = Nothing}) else id
-      lastOpened = if openHigh then (\l → l {layerMax = Nothing}) else id
-  pure (mapFirst firstOpened (mapLast lastOpened ls))
+genDrawn ∷ Gen Drawn
+genDrawn = Drawn <$> mapM (\c → (,) c <$> genColumn) drawnColumns
   where
-    mapFirst f (x : xs) = f x : xs
-    mapFirst _ [] = []
-    mapLast f xs = case reverse xs of
+    genColumn = do
+      sky ← choose (drawnLowest, drawnHighest)
+      count ← choose (0, 6)
+      stretches ← vectorOf count ((,) <$> choose (1, 8) <*> oneof [pure Nothing, curry Just <$> elements [Dirt, Grass, Moss] <*> choose (1, 15)])
+      pure (sky, stretches)
+
+identifierSpec ∷ Spec
+identifierSpec = describe "material identifiers" $ do
+  it "refuses a control character and a surrogate code point" $ do
+    mkMaterialId "a\nb" `shouldBe` Left (InvalidMaterialChar '\n')
+    mkMaterialId "a\0" `shouldBe` Left (InvalidMaterialChar '\0')
+    mkMaterialId "a\xD800" `shouldBe` Left (InvalidMaterialChar '\xD800')
+  it "accepts an identifier of exactly 64 UTF-8 bytes and refuses 65" $ do
+    mkMaterialId (replicate 64 'x') `shouldSatisfy` isRight
+    mkMaterialId (replicate 65 'x') `shouldBe` Left (MaterialIdTooLong 64)
+  it "counts UTF-8 bytes, not characters" $ do
+    mkMaterialId (replicate 32 '\xE9') `shouldSatisfy` isRight
+    mkMaterialId (replicate 33 '\xE9') `shouldBe` Left (MaterialIdTooLong 64)
+    fmap materialIdBytes (mkMaterialId (replicate 21 '\x20AC')) `shouldBe` Right 63
+    mkMaterialId (replicate 22 '\x20AC') `shouldBe` Left (MaterialIdTooLong 64)
+    fmap materialIdBytes (mkMaterialId "\x1F600") `shouldBe` Right 4
+  where
+    isRight = either (const False) (const True)
+
+intervalSpec ∷ Spec
+intervalSpec = describe "intervals" $ do
+  it "refuses empty and inverted intervals" $ do
+    mkZRange 3 3 `shouldBe` Left (EmptyInterval 3 3)
+    mkZRange 4 3 `shouldBe` Left (EmptyInterval 4 3)
+  it "tests each endpoint at the exact boundary, one past it and at the lower limit" $ do
+    mkZRange lowest (lowest + 1) `shouldSatisfy` ok
+    mkZRange highest topEnd `shouldSatisfy` ok
+    mkZRange (lowest - 1) 0 `shouldBe` Left (LowerOutOfRange (lowest - 1))
+    mkZRange topEnd (topEnd + 1) `shouldBe` Left (LowerOutOfRange topEnd)
+    mkZRange 0 (topEnd + 1) `shouldBe` Left (UpperOutOfRange (topEnd + 1))
+    mkZRange topEnd topEnd `shouldBe` Left (LowerOutOfRange topEnd)
+    mkZRange highest highest `shouldBe` Left (EmptyInterval highest highest)
+    mkZRange lowest lowest `shouldBe` Left (EmptyInterval lowest lowest)
+  where
+    ok = either (const False) (const True)
+
+-- | A copy of a string, allocated apart for each use: the tag, which it uses, keeps the compiler from making two uses one.
+apart ∷ Int → String → String
+apart tag text = copy (drop tag (replicate tag ' ' <> text))
+  where
+    copy = \case
       [] → []
-      (y : ys) → reverse (f y : ys)
+      x : xs → x : copy xs
+{-# NOINLINE apart #-}
 
-genPatches ∷ Gen [PatchSpec]
-genPatches = do
-  attempts ← choose (0, 6)
-  candidates ← vectorOf attempts $ do
-    x ← choose (0, 1)
-    y ← choose (0, 1)
-    lo ← choose (-25, 20)
-    width ← choose (1, 10)
-    value ← oneof [pure SpecAir, SpecCorner <$> elements ["a", "b", "c"] <*> choose (0, 15)]
-    pure (PatchSpec x y lo (lo + width) value)
-  pure (foldl keep [] candidates)
-  where
-    keep kept p
-      | any (clashes p) kept = kept
-      | otherwise = kept <> [p]
-    clashes p q = patchX p == patchX q && patchY p == patchY q && patchMin p < patchMax q && patchMin q < patchMax p
+-- | Which heap object a string is, once evaluated: two equal strings allocated apart are two.
+identity ∷ String → IO (StableName String)
+identity text = evaluate text >>= makeStableName
+
+heldSpec ∷ Spec
+heldSpec = describe "reads of a held chunk" $ do
+  it "resolves a read's material to the declared identifier itself, however its name was allocated" $
+    -- the flat function's ground, its every name a copy allocated apart: stone below level 0, dirt up to level 9, grass at 10
+    withSource (gSpec F.flat) {genMaterialName = \m → apart (fromEnum m + 1) (F.matName m)} $ \g → do
+      let h = F.heldOf g [(0, 0, -1), (0, 0, 0)]
+          declared m = identity (materialIdString (generatedMaterials g !! fromEnum m))
+          found z = case cellAt h emptyChanges (tile 0 0 z) of
+            Right (CornerSolid material _) → identity (materialIdString material)
+            other → expectationFailure ("not a solid: " <> show other) >> fail "unreachable"
+      resolved ← mapM found [-1, 5, 10]
+      expected ← mapM declared [Stone, Dirt, Grass]
+      zipWith (==) resolved expected `shouldBe` [True, True, True]
+  it "answers the cell its function states at the highest supported column one way and the lowest the other" $
+    onHeld F.flat [F.regionOf highest lowest 0] $ \h →
+      cellAt h emptyChanges (tile highest lowest 0) `shouldBe` Right (gAt F.flat highest lowest 0)

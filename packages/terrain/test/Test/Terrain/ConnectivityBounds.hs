@@ -9,8 +9,8 @@
 -- continuation must change nothing, and a refusal must leave the input intact
 -- and expose no result. Growth is shown at spans of @2^20@ and @2^60@: the
 -- structure counts, the accounted bytes, the boundary output and the runtime's
--- own allocation (read with "GHC.Stats" across major collections, the
--- convention of "Test.Terrain.Growth") must not depend on the span, and must
+-- own allocation (read with "GHC.Stats" across major collections, which the
+-- suite's @-with-rtsopts=-T@ enables) must not depend on the span, and must
 -- grow with the authored complexity. The accounted bytes are admission figures;
 -- the measured allocation is neither those nor process RSS, and it is reported
 -- beside them rather than substituted for them.

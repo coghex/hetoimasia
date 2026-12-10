@@ -38,6 +38,8 @@ module Test.Terrain.GeneratedFixtures
   , rock
   , air
   , shapeGen
+  , cellGen
+  , shapeOfMask
   , carved
   , spotCell
 
@@ -401,6 +403,31 @@ shapeGen name lowest highest sky ground = Gen name (specOf lowest highest (\(Col
               Just shape → SolidStretch (fromIntegral (NonEmpty.length cells)) Stone shape
           | cells ← group [stated x y z | z ← [base .. base + 31]]
           ]
+
+-- | A function made of stated cells of any of the examples' materials: as 'shapeGen', but the ground names a material and a
+-- corner mask, @1..15@, at a cell below the sky level, or 'Nothing' for air.
+cellGen ∷ String → Integer → Integer → (Integer → Integer → Integer) → (Integer → Integer → Integer → Maybe (Mat, Int)) → Gen
+cellGen name lowest highest sky ground = Gen name (specOf lowest highest (\(Column x y) → sky (toInteger (axisValue x)) (toInteger (axisValue y))) chunk) at
+  where
+    stated x y z
+      | z < lowest = Just (Stone, 15)
+      | z >= sky x y || z >= highest = Nothing
+      | otherwise = ground x y z
+    at x y z = maybe Air (\(material, mask) → solid (matName material) mask) (stated x y z)
+    chunk r lx ly =
+      let (x, y) = world r lx ly
+          base = levelOf r * 32
+       in [ case NonEmpty.head cells of
+              Nothing → AirStretch (fromIntegral (NonEmpty.length cells))
+              Just (material, mask) → SolidStretch (fromIntegral (NonEmpty.length cells)) material (shapeOfMask mask)
+          | cells ← group [stated x y z | z ← [base .. base + 31]]
+          ]
+
+-- | The shape of the engine's type whose corner mask is the given one, @1..15@.
+shapeOfMask ∷ Int → GeneratedShape
+shapeOfMask mask = case [shape | shape ← [minBound .. maxBound], cornerMaskValue (keyCorner (generatedShapeKey shape)) == mask] of
+  shape : _ → shape
+  [] → error ("no shape has the corner mask " <> show mask)
 
 -- | Ground that is full rock below the sky level, but for the listed cells, which it states instead.
 carved ∷ [((Integer, Integer, Integer), Spot)] → Integer → Integer → Integer → Spot

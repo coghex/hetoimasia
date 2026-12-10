@@ -99,9 +99,6 @@ paletteSpec = describe "the material palette" $ do
     fmap fst (internMaterial (names !! 7) full) `shouldBe` Right 8
     fmap packedBits (packCell full (CornerSolid (names !! 4094) (either (error . show) id (mkCornerMask 15)))) `shouldBe` Right (0x10000 + (4095 `shiftL` 4) + 15)
     paletteSize full `shouldBe` 4095
-  it "starts an arena palette from a source's authored numbering" $ do
-    let source = mustSource soilOverStone
-    fmap (map materialIdString . paletteMaterials) (internSourceMaterials source emptyPalette) `shouldBe` Right ["soil", "stone"]
 
 -- | The expected encoding and payload bytes of explicit 32-cell patterns.
 encodingSpec ∷ Spec
