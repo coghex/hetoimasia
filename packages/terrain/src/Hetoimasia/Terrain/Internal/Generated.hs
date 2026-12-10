@@ -1,14 +1,17 @@
+{-# LANGUAGE MagicHash #-}
 {-# LANGUAGE RoleAnnotations #-}
+{-# LANGUAGE UnboxedTuples #-}
 
 -- | The function source behind "Hetoimasia.Terrain.Generated": the made source, a packed chunk, and
 -- every answer read from packed chunks the caller holds.
 --
 -- A 'GeneratedSource' is the game's chunk function and sky-level function with the stated levels
 -- and the declared materials. Making one calls neither function. 'packChunk' is the only place the
--- chunk function runs: it walks each of a chunk's 256 columns once, checks what depends on the
+-- chunk function runs: it walks the chunk's 256 columns in order, checks what depends on the
 -- computed answer as it goes, and returns every column as the runs of a 'PackedChunk', or the
--- first failure, naming its column. It forces the whole answer for the chunk before it returns, so
--- an exception the function throws surfaces there and never out of a packed chunk.
+-- first failure, naming its column. It forces every value it visits before it returns, so an
+-- exception the function throws among them surfaces there, and a packed chunk is unboxed bytes that
+-- hold nothing of the function.
 --
 -- A read never calls a function that makes chunks. 'groundStep' answers one level of one column
 -- from the stated levels, the sky level and the chunks the caller holds, and names the chunk it
@@ -43,6 +46,8 @@ module Hetoimasia.Terrain.Internal.Generated
   , PackedChunk
   , chunkRegion
   , packedRuns
+  , packedChunkBytes
+  , maxPackedChunkBytes
   , ChunkFailure (..)
   , regionSupported
   , packChunk
@@ -67,12 +72,18 @@ module Hetoimasia.Terrain.Internal.Generated
   ) where
 
 import Control.DeepSeq (NFData, deepseq)
+import Control.Monad.ST (runST)
 import Data.Array (Array, bounds, listArray, (!))
+import Data.Array.Byte (ByteArray (..), MutableByteArray (..))
+import Data.Bits (complement, countLeadingZeros, countTrailingZeros, popCount, setBit, shiftL, shiftR, testBit, (.&.), (.|.))
 import Data.Int (Int64)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
-import Data.Word (Word8)
+import Data.Word (Word16, Word32, Word8)
+import GHC.Exts (Int (..), indexWord16Array#, indexWord32Array#, newByteArray#, sizeofByteArray#, unsafeFreezeByteArray#, writeWord16Array#, writeWord32Array#)
+import GHC.ST (ST (..))
+import GHC.Word (Word16 (..), Word32 (..))
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..))
 import Hetoimasia.Terrain.Internal.Cell
 import Hetoimasia.Terrain.Internal.Changes (ChangeRun (..), Changes, Replacement (..), replacedIn, replacedSpan)
@@ -185,6 +196,8 @@ data GeneratedSource s = GeneratedSource
   { gsMaterials ∷ ![MaterialId]
   , gsTable ∷ !(Array Int MaterialId)
   , gsBelow ∷ !Cell
+  , gsBelowCode ∷ !Word16
+  -- ^ The below material's full block as a packed chunk holds it ('cellCode').
   , gsLowest ∷ !Int64
   , gsHighest ∷ !Int64
   , gsSky ∷ Column → Integer
@@ -242,6 +255,7 @@ mkGenerated spec = do
       { gsMaterials = identifiers
       , gsTable = table
       , gsBelow = CornerSolid (table ! position (genBelowMaterial spec)) (keyCorner (generatedShapeKey FullBlock))
+      , gsBelowCode = cellCode (position (genBelowMaterial spec)) (generatedShapeKey FullBlock)
       , gsLowest = lowest
       , gsHighest = highest
       , gsSky = genSkyLevel spec
@@ -267,26 +281,112 @@ mkGenerated spec = do
 -- ---------------------------------------------------------------------------
 -- Packed chunks
 
--- | A column of a chunk as runs from its bottom: each run's exclusive end, as an offset from the chunk's bottom, and its
--- cell. The runs cover all 32 levels; adjacent runs hold different cells.
-data Runs = NoRuns | Runs !Int !Cell !Runs
-
 -- | One chunk's 256 columns as the runs of their stretches, with the chunk's region. The runs are the chunk function's answer
--- after the checks of 'packChunk'; air above a column's last stretch is a run of air.
-data PackedChunk s = PackedChunk
-  { chunkRegion ∷ !RegionCoord
-  , chunkColumns ∷ !(Array Int Runs)
-  }
+-- after the checks of 'packChunk'; air above a column's last stretch is a run of air. They cover all 32 levels of each column,
+-- and adjacent runs hold different cells.
+--
+-- The runs are one unboxed byte array, every number little-endian, in three parts:
+--
+-- * bytes 0 to 1,023: for each column, by its index @localX * 16 + localY@, a 32-bit word whose bit @i@ is set when a run starts
+--   at level @i@ of the chunk (bit 0 is always set);
+-- * bytes 1,024 to 1,535: for each column, a 16-bit count of the runs of the columns before it, where its codes start;
+-- * from byte 1,536: a 16-bit code for each run, column after column, each column's from its bottom up.
+--
+-- A code is 0 for air, and for a solid the material's position in the source's declared list times 16 plus its corner mask
+-- (1 to 15): 4,095 materials fit 12 bits. A chunk holds no material identifier; a read decodes a code through the source's own
+-- table, which every chunk of the source shares.
+data PackedChunk s = PackedChunk !RegionCoord {-# UNPACK #-} !ByteArray
 
 type role PackedChunk nominal
 
+-- | The region a packed chunk is for.
+chunkRegion ∷ PackedChunk s → RegionCoord
+chunkRegion (PackedChunk region _) = region
+
+-- | The bytes of a chunk's array before its codes: the run starts and the code offsets of its 256 columns.
+indexBytes ∷ Int
+indexBytes = 256 * 4 + 256 * 2
+
+-- | The bytes a chunk is charged beside its array's contents: the chunk record (a header and two fields), its region (a header
+-- and three unboxed coordinates) and the array's own header and length, eight bytes each.
+chunkHeaderBytes ∷ Int
+chunkHeaderBytes = 3 * 8 + 4 * 8 + 2 * 8
+
+-- | The bytes a packed chunk is accounted at: 'chunkHeaderBytes' and its array, whose @1,536 + 2 * runs@ bytes are held in whole
+-- 8-byte words. It reads only the array's length. Everything the chunk alone keeps alive is inside it; the source's material
+-- table, which its reads share, is not.
+packedChunkBytes ∷ PackedChunk s → Int
+packedChunkBytes (PackedChunk _ (ByteArray bytes)) = chunkHeaderBytes + inWords (I# (sizeofByteArray# bytes))
+
+-- | The largest charge of any chunk 'packChunk' accepts: one whose every column holds 32 runs.
+maxPackedChunkBytes ∷ Int
+maxPackedChunkBytes = chunkHeaderBytes + inWords (indexBytes + 2 * 256 * 32)
+
+inWords ∷ Int → Int
+inWords n = 8 * ((n + 7) `div` 8)
+
+-- | The code of a solid cell: its material's position in the declared list and its shape.
+cellCode ∷ Int → ShapeKey → Word16
+cellCode position key = fromIntegral position `shiftL` 4 .|. fromIntegral (cornerMaskValue (keyCorner key))
+
+-- | The cell of a code, through the source's table.
+codeCell ∷ GeneratedSource s → Word16 → Cell
+codeCell g code
+  | code == 0 = Air
+  | otherwise = CornerSolid (gsTable g ! fromIntegral (code `shiftR` 4)) (CornerMask (fromIntegral (code .&. 15)))
+
+startsOf ∷ ByteArray → Int → Word32
+startsOf (ByteArray bytes) (I# index) = W32# (indexWord32Array# bytes index)
+
+word16At ∷ ByteArray → Int → Word16
+word16At (ByteArray bytes) (I# index) = W16# (indexWord16Array# bytes index)
+
+-- | Where a column's codes start, in 16-bit words from the start of the array.
+codesOf ∷ ByteArray → Int → Int
+codesOf bytes index = indexBytes `div` 2 + fromIntegral (word16At bytes (512 + index))
+
+-- | The run of a column holding a level of the chunk (0 to 31): its first level, its exclusive end and its code. It reads the
+-- column's run starts and one code.
+runAt ∷ PackedChunk s → Int → Int → (Int, Int, Word16)
+runAt (PackedChunk _ bytes) index local = (start, end, word16At bytes (codesOf bytes index + popCount upTo - 1))
+  where
+    starts = startsOf bytes index
+    through = maxBound `shiftR` (31 - local) ∷ Word32
+    upTo = starts .&. through
+    later = starts .&. complement through
+    start = 31 - countLeadingZeros upTo
+    end = if later == 0 then 32 else countTrailingZeros later
+
 -- | One column of a chunk, by its index @localX * 16 + localY@, as its runs from the bottom: each run's exclusive end, as an
 -- offset from the chunk's bottom, and its cell. They cover all 32 levels, and adjacent runs hold different cells.
-packedRuns ∷ PackedChunk s → Int → [(Int, Cell)]
-packedRuns chunk index = go (chunkColumns chunk ! index)
+packedRuns ∷ GeneratedSource s → PackedChunk s → Int → [(Int, Cell)]
+packedRuns g (PackedChunk _ bytes) index = zip ends [codeCell g (word16At bytes (first + k)) | k ← [0 .. length ends - 1]]
   where
-    go NoRuns = []
-    go (Runs end cell later) = (end, cell) : go later
+    starts = startsOf bytes index
+    ends = [level | level ← [1 .. 31], testBit starts level] <> [32]
+    first = codesOf bytes index
+
+-- | A column of a chunk as packing makes it: its run starts, its codes from the bottom up and how many.
+data PackedColumn = PackedColumn !Word32 [Word16] !Int
+
+-- | The byte array of a chunk's 256 columns, in column order.
+encodeChunk ∷ [PackedColumn] → ByteArray
+encodeChunk packed = runST $ do
+  let total = sum [count | PackedColumn _ _ count ← packed]
+  array ← newBytes (indexBytes + 2 * total)
+  let fill !_ !_ [] = pure ()
+      fill index offset (PackedColumn starts codes count : rest) = do
+        writeWord32 array index starts
+        writeWord16 array (512 + index) (fromIntegral offset)
+        sequence_ [writeWord16 array (indexBytes `div` 2 + offset + k) code | (k, code) ← zip [0 ..] codes]
+        fill (index + 1) (offset + count) rest
+  fill 0 0 packed
+  freezeBytes array
+  where
+    newBytes (I# n) = ST $ \s → case newByteArray# n s of (# s', array #) → (# s', MutableByteArray array #)
+    writeWord32 (MutableByteArray array) (I# index) (W32# value) = ST $ \s → (# writeWord32Array# array index value s, () #)
+    writeWord16 (MutableByteArray array) (I# index) (W16# value) = ST $ \s → (# writeWord16Array# array index value s, () #)
+    freezeBytes (MutableByteArray array) = ST $ \s → case unsafeFreezeByteArray# array s of (# s', frozen #) → (# s', ByteArray frozen #)
 
 -- | The packed chunks a caller holds, by region.
 newtype Chunks s = Chunks (Map RegionCoord (PackedChunk s))
@@ -333,8 +433,8 @@ regionSupported (RegionCoord rx ry rz) = inside 16 rx && inside 16 ry && inside 
 -- it is read. A column fails when its sky level is outside the stated levels, when its stretches pass the top of the chunk,
 -- when it holds anything but the named full block below the lowest level (the air above its last stretch included) or a solid
 -- at or above the highest, and when it holds a solid at or above its sky level. The first failure is returned and no cell of the
--- chunk exists. The whole answer of the function for the chunk is forced before a result returns, so an exception it throws
--- surfaces at this call.
+-- chunk exists. Every value of the function's answer it visits is forced before a result returns, so an exception among them
+-- surfaces at this call; it visits nothing after a failure, in the failing column or a later one.
 packChunk ∷ GeneratedSource s → RegionCoord → Either ChunkFailure (PackedChunk s)
 packChunk g region@(RegionCoord rx ry rz)
   | not (regionSupported region) = Left (ChunkOutsideSupported region)
@@ -343,16 +443,16 @@ packChunk g region@(RegionCoord rx ry rz)
     base = toInteger rz * 32
     -- the caller's function for this region, applied once: a generator may build what its columns share when it is applied
     chunkColumn = gsChunk g region
-    columns ∷ Int → [Runs] → Either ChunkFailure (PackedChunk s)
+    columns ∷ Int → [PackedColumn] → Either ChunkFailure (PackedChunk s)
     columns !index acc
-      | index == 256 = Right $! PackedChunk region (listArray (0, 255) (reverse acc))
+      | index == 256 = Right $! PackedChunk region (encodeChunk (reverse acc))
       | otherwise = do
           let (lx, ly) = index `divMod` 16
               column = Column (AxisCoord (rx * 16 + fromIntegral lx)) (AxisCoord (ry * 16 + fromIntegral ly))
           runs ← packColumn g base chunkColumn column (fromIntegral lx) (fromIntegral ly)
           columns (index + 1) (runs : acc)
 
-packColumn ∷ GeneratedSource s → Integer → (Word8 → Word8 → [RawStretch]) → Column → Word8 → Word8 → Either ChunkFailure Runs
+packColumn ∷ GeneratedSource s → Integer → (Word8 → Word8 → [RawStretch]) → Column → Word8 → Word8 → Either ChunkFailure PackedColumn
 packColumn g base chunkColumn column lx ly
   | sky < lowest || sky > highest = Left (SkyOutsideLevels column)
   | otherwise = walk 0 0 [] (chunkColumn lx ly)
@@ -361,17 +461,17 @@ packColumn g base chunkColumn column lx ly
     lowest = toInteger (gsLowest g)
     highest = toInteger (gsHighest g)
     table = gsTable g
-    below = gsBelow g
+    below = gsBelowCode g
     top = 32 ∷ Int
     -- @offset@ is the number of levels already covered, @solidTop@ the end of the last solid stretch (0 for none), which is the
     -- highest solid of the column; @acc@ the runs so far, newest first
-    walk ∷ Int → Int → [(Int, Cell)] → [RawStretch] → Either ChunkFailure Runs
+    walk ∷ Int → Int → [(Int, Word16)] → [RawStretch] → Either ChunkFailure PackedColumn
     walk !offset !solidTop acc [] = do
       -- Air above the last stretch is implied; it is a stretch too, as far as the levels below the lowest are concerned.
       if offset < top && base + toInteger offset < lowest then Left (ContradictsLevels column) else pure ()
       -- the one comparison with the sky level: no solid of the column ends above it if the highest does not
       if solidTop > 0 && base + toInteger solidTop > sky then Left (SolidAboveSky column) else pure ()
-      pure $! finish (if offset < top then push top Air acc else acc)
+      pure $! finish (if offset < top then push top 0 acc else acc)
     walk !offset !solidTop acc (stretch : rest) = case stretch of
       RawAir thickness
         | thickness > fromIntegral (top - offset) → Left (StretchesPastTop column)
@@ -379,14 +479,14 @@ packColumn g base chunkColumn column lx ly
         | otherwise → do
             let end = offset + fromIntegral thickness
             if base + toInteger offset < lowest then Left (ContradictsLevels column) else pure ()
-            walk end solidTop (push end Air acc) rest
+            walk end solidTop (push end 0 acc) rest
       RawSolid thickness position key
         | thickness > fromIntegral (top - offset) → Left (StretchesPastTop column)
         | thickness == 0 → walk offset solidTop acc rest
         | position < 0 || position > snd (bounds table) → Left (MaterialUnlisted column)
         | otherwise → do
             let end = offset + fromIntegral thickness
-                cell = CornerSolid (table ! position) (keyCorner key)
+                !cell = cellCode position key
             if base + toInteger offset < lowest && cell /= below then Left (ContradictsLevels column) else pure ()
             if base + toInteger end > highest then Left (ContradictsLevels column) else pure ()
             walk end end (push end cell acc) rest
@@ -394,7 +494,11 @@ packColumn g base chunkColumn column lx ly
     push end cell acc = case acc of
       (_, previous) : older | previous == cell → (end, cell) : older
       _ → (end, cell) : acc
-    finish = foldl (\later (end, cell) → Runs end cell later) NoRuns
+    -- the runs, newest first, as their starts and their codes from the bottom up
+    finish newest = PackedColumn (foldl setBit 0 [start | (start, _) ← starts]) (map snd starts) (length newest)
+      where
+        ascending = reverse newest
+        starts = zip (0 : map fst ascending) (map snd ascending)
 
 -- ---------------------------------------------------------------------------
 -- Reading
@@ -452,7 +556,9 @@ baseStep v z
   | z >= skyLevel = (skyLevel, topExclusive, Got Air)
   | otherwise = case Map.lookup region held of
       Nothing → (chunkBase, chunkBase + 32, Blocked (ChunkNeeded region))
-      Just chunk → runAt chunkBase (chunkColumns chunk ! viewIndex v)
+      Just chunk →
+        let (start, end, code) = runAt chunk (viewIndex v) local
+         in (chunkBase + fromIntegral start, chunkBase + fromIntegral end, Got (codeCell g code))
   where
     g = viewGenerated v
     Chunks held = viewChunks v
@@ -464,12 +570,6 @@ baseStep v z
     chunkBase = regionZ * 32
     region = RegionCoord (viewRegionX v) (viewRegionY v) regionZ
     local = fromIntegral (z - chunkBase) ∷ Int
-    runAt chunkBottom = go 0
-      where
-        go start NoRuns = (chunkBottom + fromIntegral start, chunkBottom + 32, Got Air)
-        go start (Runs end cell later)
-          | local < end = (chunkBottom + fromIntegral start, chunkBottom + fromIntegral end, Got cell)
-          | otherwise = go end later
 
 -- | What a retained run makes of ground: it needs no base for air or an exact cell, nor for a mask that clears every corner.
 resolve ∷ GroundCell → ChangeRun → GroundCell

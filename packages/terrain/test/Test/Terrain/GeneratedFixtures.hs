@@ -21,6 +21,17 @@ module Test.Terrain.GeneratedFixtures
   , tallOpen
   , allAir
   , forbidding
+  , solidRock
+  , irregular
+  , irregularSky
+  , irregularGround
+
+    -- * Packed chunks of the examples
+  , Fixture (..)
+  , onFixture
+  , fixtureOf
+  , manyRuns
+  , packedFixtures
 
     -- * Ground stated cell by cell
   , Spot
@@ -50,6 +61,7 @@ module Test.Terrain.GeneratedFixtures
   ) where
 
 import Control.DeepSeq (NFData (..))
+import Data.Kind (Type)
 import Data.List.NonEmpty (group)
 import qualified Data.List.NonEmpty as NonEmpty
 import Data.Proxy (Proxy (..))
@@ -262,6 +274,86 @@ forbidding listed gen =
     guarded r@(RegionCoord rx ry rz) lx ly
       | (toInteger rx, toInteger ry, toInteger rz) `elem` listed = genChunk (gSpec gen) r lx ly
       | otherwise = error ("the chunk function was called for the chunk " <> show r)
+
+-- | Stone through the whole of chunk 0, the sky level at its top.
+solidRock ∷ Gen
+solidRock = Gen "solid rock" (specOf 0 64 (const 32) chunk) at
+  where
+    chunk r _ _ = belowZero (levelOf r) [SolidStretch 32 Stone FullBlock]
+    at _ _ z = if z < 32 then stone15 else Air
+
+-- | A pseudo-random number of three coordinates and a salt, fixed.
+hash ∷ Integer → Integer → Integer → Integer → Integer
+hash salt x y z = scramble (scramble (salt * 9176 + x * 73856093 + y * 19349663 + z * 83492791))
+  where
+    scramble n = (n * 1103515245 + 12345) `mod` 2147483648
+
+-- | The sky level of a column of the irregular chunk and of the columns that border it, 8 to 48.
+irregularSky ∷ Integer → Integer → Integer
+irregularSky x y = 8 + hash 1 x y 0 `mod` 41
+
+-- | Air, rock and the 14 slopes of the irregular ground.
+irregularGround ∷ Integer → Integer → Integer → Spot
+irregularGround x y z
+  | r < 45 = air
+  | r < 60 = rock
+  | otherwise = Just ([shape | shape ← [minBound .. maxBound], shape /= FullBlock] !! fromIntegral (r `mod` 14))
+  where
+    r = hash 2 x y z `mod` 100
+
+-- | Air, rock and the 14 slopes, irregular in every cell below an irregular sky level.
+irregular ∷ Gen
+irregular = shapeGen "an irregular chunk" 0 64 irregularSky irregularGround
+
+-- | One chunk of a source, the region it is packed for, and the cell its function states at a world column and level.
+data Fixture = Fixture
+  { fxName ∷ String
+  , fxRegion ∷ (Integer, Integer, Integer)
+  , fxWith ∷ ∀ r. (∀ (s ∷ Type). GeneratedSource s → r) → r
+  -- ^ What the continuation makes of the fixture's source.
+  , fxAt ∷ Integer → Integer → Integer → Cell
+  }
+
+-- | What the continuation makes of a fixture's source.
+onFixture ∷ Fixture → (∀ (s ∷ Type). GeneratedSource s → r) → r
+onFixture Fixture {fxWith = with} k = with k
+
+-- | The chunk of a generator at a region.
+fixtureOf ∷ Gen → (Integer, Integer, Integer) → Fixture
+fixtureOf gen region = Fixture (gName gen) region (\k → withSource (gSpec gen) k) (gAt gen)
+
+-- | Chunk 0 of a source declaring 4,095 materials, every column 32 different solid runs of one level each: the column at local
+-- index @c = x * 16 + y@ holds, at level @l@, material @(c * 32 + l) mod 4095@ with shape @(c + l) mod 15@ of 'GeneratedShape'.
+-- Material 0, the first declared, is at (0, 0, 0) and material 4,094, the last, at (7, 15, 30).
+manyRuns ∷ Fixture
+manyRuns = Fixture "a chunk of 32 runs a column over 4,095 materials" (0, 0, 0) (\k → withGenerated spec (error . ("the source was refused: " <>) . show) k) at
+  where
+    spec ∷ GeneratorSpec (Wide 4095)
+    spec =
+      GeneratorSpec
+        { genMaterialName = \(Wide i) → "material" <> show i
+        , genBelowMaterial = Wide 0
+        , genLowest = 0
+        , genHighest = 32
+        , genSkyLevel = const 32
+        , genChunk = \r lx ly → case compare (levelOf r) 0 of
+            LT → [SolidStretch 32 (Wide 0) FullBlock]
+            EQ → [SolidStretch 1 (Wide material) shape | l ← [0 .. 31], let (material, shape) = spot (fromIntegral lx * 16 + fromIntegral ly) l]
+            GT → []
+        }
+    spot ∷ Int → Int → (Int, GeneratedShape)
+    spot c l = ((c * 32 + l) `mod` 4095, toEnum ((c + l) `mod` 15))
+    at x y z
+      | z < 0 = solid "material0" 15
+      | z >= 32 = Air
+      | otherwise =
+          let (material, shape) = spot (fromInteger (x * 16 + y)) (fromInteger z)
+           in solid ("material" <> show material) (cornerMaskValue (keyCorner (generatedShapeKey shape)))
+
+-- | The packed chunks the size and round-trip examples read: solid rock, a flat surface, the arch, pocket and floating rock,
+-- the irregular chunk and the chunk of 32 runs a column.
+packedFixtures ∷ [Fixture]
+packedFixtures = [fixtureOf solidRock (0, 0, 0), fixtureOf flat (0, 0, 0), fixtureOf features (0, 0, 0), fixtureOf irregular (0, 0, 0), manyRuns]
 
 -- | The coalesced runs of a column's stated cells over @[lo, hi)@.
 cellsToRuns ∷ [(Integer, Cell)] → [(Integer, Integer, Cell)]
