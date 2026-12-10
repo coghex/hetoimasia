@@ -55,7 +55,7 @@ concrete precondition
   render input answer over generated ground with the function's stacks and the
   stored changes applied on top; a generator naming an undefined material or
   shape does not compile, and one that puts solid above its stated sky level,
-  or that throws, fails that load with a typed error; no enabled test's subject is the
+  or that throws, fails that load with a typed error; no test's subject is the
   recipe, and every other terrain test stands on a function.
 - **Users and operators:** Widdershins, through the native terrain service and
   through Lua on an arena its host opened.
@@ -317,8 +317,9 @@ is outside it and needs its own bound.
 
 - A function source in the pure kernel and the terrain service, as the
   supported kind (D-8).
-- Freezing the recipe: its own tests disabled, its contracts marked frozen and
-  unsupported, and every other terrain test moved onto a function.
+- Freezing the recipe: its contracts marked frozen and unsupported, its own
+  tests deleted by the suite migrations (D-8 as amended), and every other
+  terrain test moved onto a function.
 - Empty space anywhere in generated ground, and the reveal chain through
   loaded chunks (D-12, D-13).
 - Generation as bounded work off the owner thread, and every read, edit,
@@ -440,7 +441,9 @@ of the first revision.
 - Tests whose subject is the recipe are disabled now: recipe validation and
   limits, the up-front connectivity pass, Lua's recipe-table decoding. Every
   other terrain test moves onto a function for its ground, as its path gains
-  function support.
+  function support. (Amended by the owner, 2026-12-10: none was disabled.
+  The suite migrations WGS-9, WGS-10 and WGS-11 delete these examples
+  instead, each listed in its pull request.)
 - No slice uses the recipe as its yardstick. Each proves its outcomes against
   values its tests state.
 
@@ -844,9 +847,10 @@ Arc-level signals; issue acceptance is written during processing.
   `terrain-runtime`'s; test functions are small labelled fixtures beside their
   suite, never game content. Tests assert outcomes; generation time is
   reported, never asserted.
-- A disabled test stays in the tree, names D-8 as its reason, and is not
-  counted as passing. The validation catalog and the quruntul adapter stay in
-  step with what is enabled.
+- No test is disabled. An example whose subject is the recipe is deleted by
+  the suite migration of its package and listed in that pull request with its
+  reason (D-8 as amended). The validation catalog and the quruntul adapter
+  stay in step with the examples that remain.
 - Each slice updates the contract it changes (`T`, `R`, the Lua and render
   READMEs) and lands it with `docs-push`. No save format, migration or
   persisted compatibility is involved: the edit file is session-only.
@@ -893,9 +897,12 @@ for the manager's ordering:
 > after three review rounds of PR #847, closed unmerged): no example is
 > disabled. The recipe is frozen in its contracts alone (`9b332ae6`), and its
 > own examples keep running until the suite migrations (WGS-9, WGS-10, WGS-11)
-> move or replace them. D-8's "disabled now" did not happen; what those three
-> slices do with an example whose subject is the recipe is to be settled
-> before WGS-9 is processed.
+> move or replace them. D-8's "disabled now" did not happen. The owner
+> settled what those three slices do on 2026-12-10, amending D-8: an example
+> whose subject is the recipe (recipe validation and limits, the up-front
+> connectivity pass, Lua's recipe-table decoding) is deleted in the slice
+> that migrates its suite and listed in that pull request; every other
+> example moves onto a function.
 
 - **Outcome:** the recipe is marked frozen and unsupported, and no enabled test
   has it as its subject.
@@ -1157,19 +1164,23 @@ for the manager's ordering:
 
 ### WGS-9. Move the terrain kernel's suites onto function ground
 
-- **Outcome:** every enabled example of `hetoimasia-terrain`'s suites stands on
-  a function source.
+- **Outcome:** every example of `hetoimasia-terrain`'s suites stands on a
+  function source.
 - **Scope:** the query, changes, resident-detail, residency and discovery
-  examples that used a recipe as their ground; a sealed space a fixture
-  authored in its recipe is carved by the model's edits instead.
+  examples that used a recipe as their ground move onto a function; a sealed
+  space a fixture authored in its recipe is carved by the model's edits
+  instead; the examples whose subject is the recipe (its validation and
+  limits, the up-front connectivity pass) are deleted (D-8 as amended).
 - **Phase:** 2
 - **Depends on:** WGS-2, WGS-12, WGS-3, WGS-8
 - **Ordering:** `not on the critical path`
 - **Relevant decisions:** D-8
-- **Acceptance signals:** no enabled example of the package builds a recipe;
-  every example enabled before the slice is enabled after it and passes, or
-  is listed in the pull request as recipe-subject with its reason.
-- **Out of scope:** new behaviour; the service's suites.
+- **Acceptance signals:** no example of the package builds a recipe; every
+  example present before the slice is present after it and passes on a
+  function, or is deleted as recipe-subject and listed in the pull request
+  with its reason.
+- **Out of scope:** new behaviour; the service's suites; changing or removing
+  the recipe's code.
 - **Open questions:** `None`
 
 ### WGS-16. Pack a generated chunk into a small, stated number of bytes
@@ -1302,18 +1313,21 @@ for the manager's ordering:
 
 ### WGS-10. Move the terrain service's suites onto function ground
 
-- **Outcome:** every enabled example of `hetoimasia-terrain-runtime`'s suites
-  stands on a function arena.
+- **Outcome:** every example of `hetoimasia-terrain-runtime`'s suites stands
+  on a function arena.
 - **Scope:** the service, store, storage and test-seam examples that opened a
-  recipe arena as their ground.
+  recipe arena as their ground move onto a function arena; the examples whose
+  subject is the recipe (its validation and limits at the open, the compile
+  of its connectivity) are deleted (D-8 as amended).
 - **Phase:** 3
 - **Depends on:** WGS-5, WGS-8
 - **Ordering:** `not on the critical path`
 - **Relevant decisions:** D-8
-- **Acceptance signals:** no enabled example of the package opens a recipe
-  arena; every example enabled before the slice is enabled after it and
-  passes, or is listed in the pull request as recipe-subject with its reason.
-- **Out of scope:** new behaviour.
+- **Acceptance signals:** no example of the package opens a recipe arena;
+  every example present before the slice is present after it and passes on a
+  function arena, or is deleted as recipe-subject and listed in the pull
+  request with its reason.
+- **Out of scope:** new behaviour; changing or removing the recipe's code.
 - **Open questions:** `None`. If the suite is too large for one reviewable
   pull request, processing splits this slice by suite before filing.
 
@@ -1357,17 +1371,19 @@ for the manager's ordering:
 
 ### WGS-11. Move the Lua terrain suites onto a host-opened function arena
 
-- **Outcome:** every enabled Lua terrain example reaches its arena by
-  attaching to one the host opened over a function.
+- **Outcome:** every Lua terrain example reaches its arena by attaching to
+  one the host opened over a function.
 - **Scope:** the `lua-engine` terrain examples that opened their arena with a
-  recipe table.
+  recipe table move onto a host-opened function arena; the examples whose
+  subject is the recipe table (the open's own admission, naming and decoding)
+  are deleted (D-8 as amended).
 - **Phase:** 4
 - **Depends on:** WGS-7, WGS-8
 - **Ordering:** `not on the critical path`
 - **Relevant decisions:** D-6, D-8
-- **Acceptance signals:** no enabled Lua terrain example calls
-  `api.terrain.open`; every example enabled before the slice is enabled after
-  it and passes, or is listed in the pull request as recipe-subject (the
-  open's own admission, naming and decoding) with its reason.
+- **Acceptance signals:** no Lua terrain example calls `api.terrain.open`;
+  every example present before the slice is present after it and passes on a
+  host-opened function arena, or is deleted as recipe-subject and listed in
+  the pull request with its reason.
 - **Out of scope:** changing or removing `api.terrain.open`.
 - **Open questions:** `None`
