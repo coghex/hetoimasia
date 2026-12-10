@@ -7,8 +7,8 @@ decided what world generation should be. The first decision is the split: what
 belongs in hetoimasia, a generic engine, and what belongs in Widdershins, the
 game. This document says what exists, what the goal still needs, the four ways
 to split that were compared, and the split the owner chose on 2026-12-06 (D-1
-to D-19). It approves no cap, budget or issue, and does not design the
-generator.
+to D-19), with how held chunks are paid for (D-20, 2026-12-10). It approves no
+cap, budget or issue, and does not design the generator.
 
 Design state: `ready for issue processing`
 
@@ -27,6 +27,8 @@ concrete precondition
 - [x] WGS-14. Process a chunk: join its pockets across faces and follow revealed air up and down — [#857]
 - [x] WGS-15. Let hidden space that becomes known ask for the chunks above and below it — [#862]
 - [ ] WGS-9. Move the terrain kernel's suites onto function ground
+- [x] WGS-16. Pack a generated chunk into a small, stated number of bytes — [#871]
+- [ ] WGS-17. Charge held and waiting chunks in the residency model
 - [ ] WGS-4. Open, read and load an arena over a generator
 - [ ] WGS-13. Run the reveal chain when a chunk loads
 - [ ] WGS-5. Edit generated ground
@@ -655,6 +657,30 @@ chain itself generated, farthest from the surface under the camera first,
 and keeping what was revealed. Until then D-17 applies to the chunks the chain
 loads as to any other.
 
+### D-20. A held chunk is charged at its packed size; a pin never keeps one
+
+Owner, 2026-12-10, on D-17's stop rule, which fired while WGS-4 was processed.
+Worked out from the code, a chunk in the form WGS-2 built is about 16,500
+bytes for solid rock and about 461,000 at worst. The largest read names 257
+chunks, each reserved at the worst case: about 304 MB of the 256 MiB resident
+bank and 181 MB of the 112 MiB of staging the model has. The owner chose:
+
+- **Chunks are packed compactly** (WGS-16): at most 20,480 bytes each.
+- **A held chunk is charged to the resident bank at its packed bytes.** A
+  chunk being generated or waiting is charged to staging at the most a chunk
+  can be.
+- **A pinned snapshot keeps the detail it copied, never the chunk.**
+- **No bank, cap or limit moves.** The resident bank's required minimum
+  becomes at most 267,211,008 of 268,435,456 bytes, and staging's at most
+  67,724,256 of 117,440,512.
+
+D-17 stands as written, its stop rule included. Rejected: a chunk that stays
+with its loaded region even when pinned (the resident bank rises by at least
+3 MiB, or the hold cap goes from 256 regions to 248); keeping WGS-2's form
+(resident to at least 363 MiB and staging to at least 189 MiB, or the largest
+column read drops from 8,192 levels to about 5,150); a cap on what a generator
+may answer for a chunk.
+
 ## Open questions
 
 ### Q-1. Who makes the untouched ground?
@@ -828,17 +854,18 @@ Arc-level signals; issue acceptance is written during processing.
 ## Delivery plan
 
 Order: WGS-1 can land at any time, and WGS-8 as soon as #836 has merged (see
-below). WGS-2, WGS-12, WGS-3, WGS-14, WGS-15, WGS-4, WGS-13 and WGS-5 are the
-critical path, in order; WGS-4 depends on WGS-3 alone and can run beside
-WGS-14 and WGS-15. Each suite migration (WGS-9, WGS-10, WGS-11) follows the
+below). WGS-2, WGS-12, WGS-3, WGS-14, WGS-15, WGS-16, WGS-17, WGS-4, WGS-13
+and WGS-5 are the critical path, in order; WGS-16, WGS-17 and WGS-4 need
+neither WGS-14 nor WGS-15 and can run beside them. Each suite migration
+(WGS-9, WGS-10, WGS-11) follows the
 slices that
 give its package function support. WGS-6 and WGS-7 follow WGS-5 and are
 independent of each other. Every intermediate state is coherent: until WGS-13
 no load reveals covered air, which stays unknown, and until WGS-5 an edit of a
 function arena is refused with a typed error. Slice identifiers are stable;
 WGS-8 to WGS-11 were added by D-8, WGS-12 and WGS-13 by D-13, WGS-14 by the
-split of WGS-3 and WGS-15 by the split of WGS-14, and all sit in work order,
-not numeric order.
+split of WGS-3, WGS-15 by the split of WGS-14, and WGS-16 and WGS-17 by the
+split of WGS-4, and all sit in work order, not numeric order.
 
 Interaction with the shape retirement in flight (#837, then #838, then #836),
 for the manager's ordering:
@@ -1145,19 +1172,70 @@ for the manager's ordering:
 - **Out of scope:** new behaviour; the service's suites.
 - **Open questions:** `None`
 
+### WGS-16. Pack a generated chunk into a small, stated number of bytes
+
+> Filed as #871. Split from WGS-4 at processing (manager sign-off,
+> 2026-12-10), when D-17's stop rule fired (D-20).
+
+- **Outcome:** a packed chunk of a function source is unboxed bytes, with a
+  stated charge and a stated maximum.
+- **Scope:** the compact form; a chunk's charge (`packedChunkBytes`) and the
+  most a chunk can be (`maxPackedChunkBytes`, at most 20,480); a chunk keeps
+  nothing of the function's answer; every read, pocket and discovery answer
+  unchanged.
+- **Phase:** 3
+- **Depends on:** WGS-2
+- **Ordering:** `critical path`
+- **Relevant decisions:** D-17, D-20
+- **Acceptance signals:** the heap of each fixture chunk is at most its
+  charge, and its charge at most the maximum; no unevaluated value is
+  reachable from a packed chunk; answers equal the values the tests state;
+  the report states the measured heap and charge of solid rock, a flat
+  surface, an irregular chunk and the worst case, before and after.
+- **Out of scope:** charging a chunk to a bank (WGS-17); the service (WGS-4).
+- **Open questions:** `None`
+
+### WGS-17. Charge held and waiting chunks in the residency model
+
+- **Outcome:** the pure residency model accounts a function arena's chunks:
+  reserved while generated and waiting, charged at their packed bytes while
+  held, dropped when the bank needs room.
+- **Scope:** the reservation a load job makes for its region's chunk with its
+  other credits, all or nothing, at the most a chunk can be (staging while it
+  is generated and waiting, resident to hold it); the charge of a held chunk
+  at its packed bytes; which chunks may be dropped, and that a pin keeps none
+  (D-20); the minimum budgets `mkLimits` checks, with a chunk for every region
+  of the largest query; an arena with no chunks charged as today.
+- **Phase:** 3
+- **Depends on:** WGS-16
+- **Ordering:** `critical path`
+- **Relevant decisions:** D-17, D-20
+- **Acceptance signals:** the default limits validate with no figure moved; a
+  request inside its caps over an arena of chunks is never refused for size;
+  a held chunk is charged its packed bytes and the credit returns when it is
+  dropped; a chunk that unsettled work needs is never dropped, and a pinned
+  region's chunk can be; every ledger stays derived from the model's records
+  under the randomized interleaving; a recipe arena's charges are unchanged.
+- **Out of scope:** the service (WGS-4); the copies' budget (WGS-6).
+- **Open questions:** `None`; D-17 carries a stop rule on the budgets.
+
 ### WGS-4. Open, read and load an arena over a generator
+
+> Narrowed at processing (manager sign-off, 2026-12-10): packing a chunk
+> compactly is WGS-16, the residency model's charges are WGS-17, and this
+> slice is the service.
 
 - **Outcome:** a native host opens an arena over a generator; views load its
   chunks and reads answer over it, with generation off the owner thread.
 - **Scope:** the open; generation as bounded work on workers, one chunk at a
   time, and the one path to generated ground (D-10); chunk loads, eviction and
-  reload inside the existing budgets (D-17); cell, column and surface reads;
-  the typed failure of solid above the sky level or a throwing function (D-11,
-  D-15); the typed refusal of an edit until WGS-5.
+  reload inside the existing budgets (D-17, D-20); cell, column and surface
+  reads; the typed failure of solid above the sky level or a throwing function
+  (D-11, D-15); the typed refusal of an edit until WGS-5.
 - **Phase:** 3
-- **Depends on:** WGS-2, WGS-3
+- **Depends on:** WGS-3, WGS-16, WGS-17
 - **Ordering:** `critical path`
-- **Relevant decisions:** D-1, D-4, D-10, D-11, D-15, D-17
+- **Relevant decisions:** D-1, D-4, D-10, D-11, D-15, D-17, D-20
 - **Acceptance signals:** the open settles with no call of the function; a
   counting generator shows calls only for ground a view or read needed and
   none on the owner thread; a view crossing more ground than the resident
@@ -1165,8 +1243,7 @@ for the manager's ordering:
   solid above the sky level, and a throwing function, fail that load or read
   with a typed error and the arena stays readable; a generator call that does
   not return delays only work that needs its chunk; close and cancellation
-  with generation in flight release every credit; the report states the
-  measured size of a generated chunk of irregular ground.
+  with generation in flight release every credit.
 - **Out of scope:** edits, snapshots, the render input, Lua, saves; revealing
   covered air (WGS-13).
 - **Open questions:** `None`; D-17 carries a stop rule on the budgets.
@@ -1255,7 +1332,8 @@ for the manager's ordering:
   example stands on a function.
 - **Out of scope:** GPU work; Widdershins' own streaming.
 - **Open questions:** `None`; D-18 carries a stop rule: the measured figures
-  go to the owner before this slice is filed.
+  go to the owner before this slice is filed. The size of a chunk's generated
+  ground is WGS-16's figure and its measured report.
 
 ### WGS-7. Read and edit a host-opened generated arena from Lua
 
