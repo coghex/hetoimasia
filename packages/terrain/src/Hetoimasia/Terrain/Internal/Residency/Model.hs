@@ -1319,6 +1319,10 @@ cellDemands tiles =
 submit ∷ Model → RequestId → ArenaId → Revision → [RegionDemand] → [TileCoord] → Bool → Run
 submit m rid a rev demands tiles removal = do
   if Map.member rid (mRequests m) then Left (Invalid (DuplicateRequest rid)) else Right ()
+  -- asking for a chunk under limits without chunks is invalid whatever the arena's state, so before its checks
+  case [demandRegion d | d ← demands, demandChunk d] of
+    r : _ | limitChunkBytes (mLimits m) == 0 → Left (Invalid (ChunksDisabled r))
+    _ → Right ()
   arena ← liveArena m a
   if arRevision arena /= rev then Left (Stale (RevisionMismatch (arRevision arena) rev)) else Right ()
   -- an edit of two cells is admitted only under limits whose explicit reserve holds it ('limitEditCells'), and may then

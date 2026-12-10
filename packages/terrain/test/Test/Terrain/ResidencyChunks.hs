@@ -241,6 +241,7 @@ limitExamples = describe "limits" $ do
     stepRefused m0 (ask 1 r0 c0) `shouldReturn` Invalid (ChunksDisabled r0)
     (m1, _) ← stepOk m0 (plain 1 r0 c0)
     stepRefused m1 (ask 2 r0 c0) `shouldReturn` Invalid (ChunksDisabled r0)
+    stepRefused m1 (queryAt (Revision 7) 2 [chunkDemand r0 c0]) `shouldReturn` Invalid (ChunksDisabled r0)
 
   it "admits a one-region camera description whole under a staging bank at its minimum" $ do
     let s = chunkySpec (\x → x {specCameraRegions = 64})
