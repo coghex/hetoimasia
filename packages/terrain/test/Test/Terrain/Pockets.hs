@@ -313,28 +313,6 @@ identitySpec = describe "identity of a pocket" $ do
 -- ---------------------------------------------------------------------------
 -- The irregular chunk
 
--- | A pseudo-random number of three coordinates and a salt, fixed.
-hash ∷ Integer → Integer → Integer → Integer → Integer
-hash salt x y z = scramble (scramble (salt * 9176 + x * 73856093 + y * 19349663 + z * 83492791))
-  where
-    scramble n = (n * 1103515245 + 12345) `mod` 2147483648
-
--- | The sky level of a column of the irregular chunk and of the columns that border it, 8 to 48.
-irregularSky ∷ Integer → Integer → Integer
-irregularSky x y = 8 + hash 1 x y 0 `mod` 41
-
--- | Air, rock and the 14 slopes of the irregular ground.
-irregularGround ∷ Integer → Integer → Integer → Spot
-irregularGround x y z
-  | r < 45 = air
-  | r < 60 = rock
-  | otherwise = Just ([shape | shape ← [minBound .. maxBound], shape /= FullBlock] !! fromIntegral (r `mod` 14))
-  where
-    r = hash 2 x y z `mod` 100
-
-irregular ∷ Gen
-irregular = shapeGen "an irregular chunk" 0 64 irregularSky irregularGround
-
 irregularSpec ∷ Spec
 irregularSpec = describe "an irregular chunk" $
   it "has the pockets, sky contact and face openings of a cell-by-cell flood of its ground by the portal oracle" $ do

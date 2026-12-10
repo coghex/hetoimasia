@@ -258,6 +258,19 @@ packingSpec = describe "packing a chunk" $ do
     let packing = withSource (specOf 0 64 (const 0) (\_ lx ly → if (lx, ly) == (7, 9) then error "no ground here" else [])) (\g → failureOf (packChunk g (RegionCoord 0 0 1)))
     evaluate packing `shouldThrow` (\(ErrorCall message) → message == "no ground here")
 
+  it "answers an earlier column's failure and raises nothing when a later column would throw" $
+    withSource
+      (specOf 0 64 (const 0) (\_ lx ly → if (lx, ly) == (3, 5) then [AirStretch 40] else if (lx, ly) == (7, 9) then error "no ground here" else []))
+      (\g → failureOf (packChunk g (region 1)))
+      `shouldBe` Just (StretchesPastTop columnOf)
+
+  it "answers a column's failure and raises nothing when a later stretch of it would throw" $
+    withColumn 0 64 40 (AirStretch 40 : error "the rest of the column") 1 `shouldBe` Just (StretchesPastTop columnOf)
+
+  it "raises at the packing when a solid stretch of no thickness names a failing material" $ do
+    let packing = withColumn 0 64 40 [SolidStretch 0 (error "no material here") FullBlock] 1
+    evaluate packing `shouldThrow` (\(ErrorCall message) → message == "no material here")
+
   it "raises at the packing when a stretch names its material by a failing value" $ do
     let packing = withSource (specOf 0 64 (const 0) (\_ lx _ → if lx == 2 then [SolidStretch 1 (error "no material here") FullBlock] else [])) (\g → failureOf (packChunk g (RegionCoord 0 0 1)))
     evaluate packing `shouldThrow` (\(ErrorCall message) → message == "no material here")
@@ -296,6 +309,30 @@ packingSpec = describe "packing a chunk" $ do
       let chunk = must (packChunk g (RegionCoord 0 0 0))
       cellAt (holding g (holdChunk chunk noChunks)) emptyChanges (tile 15 15 9) `shouldBe` Right (solid "dirt" 15)
       cellAt (holding g (holdChunk chunk noChunks)) emptyChanges (tile 15 15 10) `shouldBe` Right Air
+
+  describe "a packed chunk read back" $ do
+    forM_ packedFixtures $ \fx → describe (fxName fx) $
+      forM_ [("without changes", const emptyChanges, const id), ("with changes", touched, touchedAt)] $ \(label, changesOf, effect) →
+        it ("answers every cell, and the runs and the highest occupied cell of each column, as stated " <> label) $
+          onFixture fx $ \g → do
+            let (rx, ry, rz) = fxRegion fx
+                columns = [(rx * 16 + lx, ry * 16 + ly) | lx ← [0 .. 15], ly ← [0 .. 15]]
+                changes = changesOf columns
+                -- the chunk above too, where a highest-occupied read starts above the chunk
+                held = heldOf g [(rx, ry, rz), (rx, ry, rz + 1)]
+                levels = [rz * 32 .. rz * 32 + 31]
+                stated x y z = effect z (fxAt fx x y z)
+            forM_ columns $ \(x, y) → do
+              forM_ levels $ \z → (x, y, z, cellAt held changes (tile x y z)) `shouldBe` (x, y, z, Right (stated x y z))
+              fmap (fmap runsOf) (columnRuns defaultQueryLimits held changes (col x y) (rng (rz * 32) (rz * 32 + 32)))
+                `shouldBe` Right (Right (cellsToRuns [(z, stated x y z) | z ← levels]))
+              fmap occupantOf (highestOccupied held changes (col x y)) `shouldBe` Right (highestStated (stated x y) (-4) 101)
+
+    it "answers the first and the last of 4,095 declared materials with the shapes the fixture states" $
+      onFixture manyRuns $ \g → do
+        let held = heldOf g [fxRegion manyRuns]
+        cellAt held emptyChanges (tile 0 0 0) `shouldBe` Right (solid "material0" 15)
+        cellAt held emptyChanges (tile 7 15 30) `shouldBe` Right (solid "material4094" 12)
 
 demandSpec ∷ Spec
 demandSpec = describe "what a read asks the caller for" $ do

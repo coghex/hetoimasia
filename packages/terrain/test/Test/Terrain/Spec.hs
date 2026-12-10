@@ -2,6 +2,7 @@
 module Test.Terrain.Spec (spec) where
 
 import Test.Hspec (Spec, describe)
+import qualified Test.Terrain.ChunkSize as ChunkSize
 import qualified Test.Terrain.Connectivity as Connectivity
 import qualified Test.Terrain.ConnectivityBounds as ConnectivityBounds
 import qualified Test.Terrain.Coordinate as Coordinate
@@ -47,6 +48,7 @@ spec = describe "Terrain" $ do
   Segment.spec
   Query.spec
   Generated.spec
+  ChunkSize.spec
   Pockets.spec
   Narrowing.spec
   Replacement.spec

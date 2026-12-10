@@ -29,9 +29,17 @@
 --   its last stretch included) or a solid at or above the highest; or it holds a solid at or above its sky level. A chunk that
 --   fails yields no cells; none of it reads as air.
 --
--- * The kernel catches nothing. 'packChunk' forces the function's whole answer for the chunk, each material to normal form
---   ('NFData'), so an exception it throws surfaces when the result of 'packChunk' is evaluated, and never later, out of a packed chunk. Turning it into a typed error belongs to
---   the service that calls the function.
+-- * The kernel catches nothing. 'packChunk' forces every value of the function's answer it visits, each material to normal form
+--   ('NFData'), so an exception among them surfaces when the result of 'packChunk' is evaluated, and never later, out of a
+--   packed chunk. It visits the columns in order up to the first that fails, and a column's stretches up to the first that
+--   fails; what follows a failure is never evaluated. Turning an exception into a typed error belongs to the service that calls
+--   the function.
+--
+-- == Size
+--
+-- A packed chunk is unboxed bytes: no heap object for a run or a cell, and nothing of the function. 'packedChunkBytes' is what it
+-- is accounted at, read from its length alone, and no chunk 'packChunk' accepts is charged more than 'maxPackedChunkBytes'.
+-- The source's declared materials, which every chunk's reads share, are not part of a chunk's charge.
 --
 -- == Reading
 --
@@ -64,6 +72,8 @@ module Hetoimasia.Terrain.Generated
     -- * Packing a chunk
   , PackedChunk
   , packedRegion
+  , packedChunkBytes
+  , maxPackedChunkBytes
   , ChunkFailure (..)
   , packChunk
 

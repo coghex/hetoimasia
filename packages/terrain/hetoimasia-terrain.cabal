@@ -108,6 +108,7 @@ test-suite terrain-tests
     -- only when the program is started with -T.
     ghc-options: -rtsopts "-with-rtsopts=-T"
     other-modules:
+        Test.Terrain.ChunkSize
         Test.Terrain.Connectivity
         Test.Terrain.ConnectivityBounds
         Test.Terrain.ConnectivityFixtures
@@ -128,6 +129,7 @@ test-suite terrain-tests
         Test.Terrain.GeneratedFixtures
         Test.Terrain.Geometry
         Test.Terrain.Growth
+        Test.Terrain.Heap
         Test.Terrain.Model
         Test.Terrain.Narrowing
         Test.Terrain.Opacity
@@ -153,6 +155,7 @@ test-suite terrain-tests
         containers >=0.8 && <0.9,
         deepseq >=1.5.1 && <1.6,
         filepath >=1.5 && <1.6,
+        ghc-heap >=9.14 && <9.15,
         hspec >=2.11 && <3,
         process >=1.6 && <1.7,
         QuickCheck >=2.15 && <2.19,

@@ -23,7 +23,7 @@ import Hetoimasia.Terrain.Shape (Side (..), cornerMaskValue, keyCorner)
 import Test.Hspec
 import Test.Terrain.ConnectivityOracle (Cell3, Content (..), Window (..), connectsAlong, flood, openOn, samples)
 import Test.Terrain.DiscoveryHarness (Rig (..), groundScene, newRig)
-import Test.Terrain.GeneratedFixtures
+import Test.Terrain.GeneratedFixtures hiding (irregular, irregularGround)
 
 -- | The examples' chunks, by region.
 type Region = (Integer, Integer, Integer)

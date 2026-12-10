@@ -226,7 +226,7 @@ chunkPockets source chunk =
         split (lo, hi, kind)
           | joinedAlong 2 kind = [(lx, ly, lo, hi, kind)]
           | otherwise = [(lx, ly, z, z + 1, kind) | z ← [lo .. hi - 1]]
-    runsOf i = go base (packedRuns chunk i)
+    runsOf i = go base (packedRuns source chunk i)
       where
         go _ [] = []
         go lo ((end, cell) : later) = let hi = base + fromIntegral end in (lo, hi, cell) : go hi later
