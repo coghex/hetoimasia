@@ -5,14 +5,19 @@
 -- Retained changes are built from runs with the builders that take no ground.
 module Test.Terrain.Replacement (spec) where
 
+import Data.Maybe (fromMaybe)
 import Hetoimasia.Terrain.Cell
 import Hetoimasia.Terrain.Changes
+import Hetoimasia.Terrain.Coordinate (axisValue)
+import Hetoimasia.Terrain.Generated (HeldSource)
+import Hetoimasia.Terrain.Palette (emptyPalette)
 import Hetoimasia.Terrain.Query
+import Hetoimasia.Terrain.Resident
 import Hetoimasia.Terrain.Shape (CornerMask, mkCornerMask)
 import Test.Hspec
 import Test.QuickCheck
 import qualified Test.Terrain.GeneratedFixtures as F
-import Test.Terrain.GeneratedFixtures (Mat (..), cellGen, onHeld)
+import Test.Terrain.GeneratedFixtures (Mat (..), cellGen, gAt, onHeld)
 import Test.Terrain.Model (mustColumn, mustMaterial, mustRange, mustTile)
 
 limitless ∷ ChangeLimits
@@ -45,10 +50,44 @@ chunks = [(0, 0, -1), (0, 0, 0), (0, 0, 1)]
 runsAt ∷ [(Integer, Integer, ChangeRun)] → Changes
 runsAt runs = must (changesFromRuns limitless [(mustColumn 0 0, mustRange lo hi, run) | (lo, hi, run) ← runs])
 
+-- | Every read of column (0, 0) over levels 0 to 63 answers the ground's cells with the given levels replaced: the cell
+-- query, the column runs, the highest occupied cell and the resident detail of levels that were resident before the
+-- changes, materialized again with them.
+readsAgree ∷ HeldSource s → Changes → [(Integer, Cell)] → Expectation
+readsAgree h changes edits = do
+  [must (cellAt h changes (mustTile 0 0 z)) | z ← levels] `shouldBe` expected
+  runCells `shouldBe` expected
+  and (zipWith (/=) (map runCell runs) (drop 1 (map runCell runs))) `shouldBe` True
+  highestRead `shouldBe` lastOccupied
+  residentAfter `shouldBe` map Just expected
+  where
+    levels = [0 .. 63]
+    range = mustRange 0 64
+    expected = [fromMaybe (gAt ground 0 0 z) (lookup z edits) | z ← levels]
+    runs = must (must (columnRuns defaultQueryLimits h changes (mustColumn 0 0) range))
+    runCells = concat [replicate (fromInteger (toInteger (zRangeHi (runRange r)) - toInteger (zRangeLo (runRange r)))) (runCell r) | r ← runs]
+    highestRead = fmap (\o → (toInteger (axisValue (occupiedLevel o)), occupiedMaterial o, occupiedShape o)) (must (highestOccupied h changes (mustColumn 0 0)))
+    lastOccupied = case [(z, m, k) | (z, c) ← zip levels expected, Just (m, k) ← [cellOccupant c]] of
+      [] → Nothing
+      found → Just (last found)
+    resident0 = must (must (materialize 8192 h emptyChanges emptyPalette emptyResident (mustColumn 0 0) range))
+    residentAfter =
+      let (pal, res) = must (must (uncurry (\p r → materialize 8192 h changes p r (mustColumn 0 0) range) resident0))
+       in [must (residentCell pal res (mustTile 0 0 z)) | z ← levels]
+
 spec ∷ Spec
 spec = describe "Exact replacement cells" $ do
+  runsSpec
   contractsSpec
   accountingSpec
+
+runsSpec ∷ Spec
+runsSpec = describe "runs" $
+  it "reads a mask run and an exact run side by side in one column" $ do
+    let mixed = runsAt [(2, 4, Tagged (ReplaceMask (mask 12))), (4, 6, Exact (corner "c" 13))]
+    replacementRuns mixed (mustColumn 0 0) `shouldBe` [(mustRange 2 4, ReplaceMask (mask 12))]
+    exactRuns mixed (mustColumn 0 0) `shouldBe` [(mustRange 4 6, corner "c" 13)]
+    onHeld ground chunks $ \h → readsAgree h mixed [(2, corner "dirt" 12), (3, corner "dirt" 12), (4, corner "c" 13), (5, corner "c" 13)]
 
 contractsSpec ∷ Spec
 contractsSpec = describe "removal, narrowing and merging over exact cells" $ do

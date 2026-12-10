@@ -6,6 +6,7 @@
 module Test.Terrain.Resident (spec) where
 
 import Control.Monad (foldM, forM_)
+import Data.List (sort)
 import Data.Maybe (isJust)
 import qualified Data.Set as Set
 import Hetoimasia.Terrain.Changes
@@ -109,6 +110,19 @@ coverageSpec = describe "explicit coverage" $ do
 
 reconstructionSpec ∷ Spec
 reconstructionSpec = describe "reconstruction from source plus retained removals" $ do
+  it "yields the same known values whatever order the demands arrive in" $
+    withSoil $ \h → do
+      let changes = removing [(0, 0, 0), (0, 0, -2), (1, 0, -1)]
+          demands = [(0, 0, -4, 2), (0, 0, 40, 45), (1, 0, -3, 1), (0, 0, 0, 3), (1, 0, 0, 5), (0, 1, 7, 8)]
+          outcome order =
+            let (p, r) = foldl (demand h changes) start order
+             in ( [ (col, [(axisValue (segmentStart s), segmentLength s) | s ← residentSegments r col])
+                  | col ← residentColumns r
+                  ]
+                , [cellsOf p r x y [-6 .. 50] | (x, y) ← [(0, 0), (1, 0), (0, 1)]]
+                )
+      forM_ [reverse demands, drop 2 demands <> take 2 demands, sort demands] $ \order →
+        outcome order `shouldBe` outcome demands
   it "survives repeated materialize / remove / discard / reconstruct cycles without resurrecting terrain" $
     withSoil $ \h → do
       let cycleStep (palette, resident, removed) z =
