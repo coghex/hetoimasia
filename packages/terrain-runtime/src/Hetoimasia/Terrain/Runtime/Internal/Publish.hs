@@ -390,6 +390,8 @@ decide svc credit dec = do
       Waiting → False
       Announced → False
       Done → False
+      -- a staged read is current while the content revision it was read at holds; a regional snapshot, never computed again, always is
+      phase → maybe False (maybe True ((== arenaRevision arena) . fst) . readRevisions) (stagedReadOf phase)
     -- every other pending removal of the arena, and every read that lost its staging to the
     -- commit, is admitted again at the new revision (as the baseline commit did)
     readmitSuperseded aid rid = do

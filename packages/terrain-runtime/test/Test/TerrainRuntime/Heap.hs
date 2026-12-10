@@ -6,6 +6,7 @@ module Test.TerrainRuntime.Heap
   ( Retained (..)
   , retainedBy
   , retainedData
+  , retainedDataBeside
   , Root
   , walkOf
   , retainedEach
@@ -58,6 +59,23 @@ retainedBy skip count value = performMajorGC >> walk (walkOf skip count value)
 retainedData ∷ [String] → [String] → a → IO Retained
 retainedData skip count value = performMajorGC >> walk (Root skip count True (asBox value))
 
+-- | 'retainedData' of a value beside one it refers to and does not own (an arena's palette, whose material names an answer refers to):
+-- whatever is reachable from @shared@ is neither counted nor entered, so what is counted is what the value alone keeps alive. Both are
+-- walked after the one collection. @shared@ is evaluated first and its walk must reach no thunk: an unevaluated one (a selector of a
+-- record, say) could reach far beyond the shared value, and what it reached would go uncounted. Beside the figures it returns, for each
+-- counted constructor, how many references the walk of the value followed to closures of it: one closure two fields both refer to is
+-- counted once in the figures and twice here.
+retainedDataBeside ∷ [String] → [String] → b → a → IO (Retained, Map String Int)
+retainedDataBeside skip count shared value = do
+  ready ← evaluate shared
+  performMajorGC
+  (seen, claimed, beside, _) ← walkWith (IntMap.empty, []) (Root skip [] True (asBox ready))
+  if retThunks beside /= 0
+    then fail ("retainedDataBeside: the shared value reaches " <> show (retThunks beside) <> " unevaluated closures")
+    else do
+      (_, _, r, references) ← walkWith (seen, claimed) (Root skip count True (asBox value))
+      pure (r, references)
+
 -- | One sample of several values that are all ready to be read: one major collection, then each walked as
 -- 'retainedBy' walks it. A walk forces nothing and each counts on its own, so a closure two roots share is
 -- counted in both. Every root's value is held before the collection. A value that is ready only after the
@@ -70,42 +88,50 @@ retainedEach roots = do
 
 -- | The walk of one root, after its sample's collection.
 walk ∷ Root → IO Retained
-walk (Root skip count skipFunctions start) = do
-  (_, _, r) ← go (IntMap.empty, [], Retained 0 0 0 Map.empty) start
-  pure r
+walk root = (\(_, _, r, _) → r) <$> walkWith (IntMap.empty, []) root
+
+-- | The walk of one root, past the closures already seen (by stable name, and the thunks under evaluation by address): they are
+-- neither counted nor entered again. Returns what it has seen with them, and the references it followed to each counted constructor.
+walkWith ∷ (IntMap [StableName Any], [Box]) → Root → IO (IntMap [StableName Any], [Box], Retained, Map String Int)
+walkWith (seen0, claimed0) (Root skip count skipFunctions start) = go (seen0, claimed0, Retained 0 0 0 Map.empty, Map.empty) start
   where
-    -- the closures seen by stable name, the thunks under evaluation seen by address, and the figures
-    go ∷ (IntMap [StableName Any], [Box], Retained) → Box → IO (IntMap [StableName Any], [Box], Retained)
-    go (seen, claimed, r) box = do
+    -- the closures seen by stable name, the thunks under evaluation seen by address, the figures, and the references followed to each
+    -- counted constructor
+    go ∷ (IntMap [StableName Any], [Box], Retained, Map String Int) → Box → IO (IntMap [StableName Any], [Box], Retained, Map String Int)
+    go (seen, claimed, r, refs0) box = do
       (target@(Box x), closure) ← forwarded box
+      -- every reference to a counted constructor, whether or not its closure was seen before
+      let !refs = case closure of
+            ConstrClosure {name = con} | con `elem` count → Map.insertWith (+) con 1 refs0
+            _ → refs0
       case closure of
         -- a thunk under evaluation: its stable name is its thread's (or blocking queue's), so only its
         -- address tells the two apart
         BlackholeClosure {} → do
           again ← or <$> mapM (areBoxesEqual target) claimed
-          if again then pure (seen, claimed, r) else enter seen (target : claimed) target closure
+          if again then pure (seen, claimed, r, refs) else enter refs seen (target : claimed) target closure
         _ → do
           sn ← makeStableName x
           let key = hashStableName sn
           if any (eqStableName sn) (IntMap.findWithDefault [] key seen)
-            then pure (seen, claimed, r)
-            else enter (IntMap.insertWith (<>) key [sn] seen) claimed target closure
+            then pure (seen, claimed, r, refs)
+            else enter refs (IntMap.insertWith (<>) key [sn] seen) claimed target closure
       where
-        enter seen' claimed' target closure =
+        enter refs seen' claimed' target closure =
           case closure of
             ConstrClosure {name = con}
-              | con `elem` skip → pure (seen', claimed', r)
+              | con `elem` skip → pure (seen', claimed', r, refs)
               | otherwise →
                   descend r {retConstructors = if con `elem` count then Map.insertWith (+) con 1 (retConstructors r) else retConstructors r}
-            FunClosure {} | skipFunctions → pure (seen', claimed', r)
-            PAPClosure {} | skipFunctions → pure (seen', claimed', r)
+            FunClosure {} | skipFunctions → pure (seen', claimed', r, refs)
+            PAPClosure {} | skipFunctions → pure (seen', claimed', r, refs)
             _ → descend r {retThunks = retThunks r + if unevaluated closure then 1 else 0}
           where
             -- the figures are made here, at the visit: left lazy, a closure's size would be read whenever the
             -- caller asked, perhaps after it had changed
             descend r' = do
               let !visited = r' {retClosures = retClosures r' + 1, retBytes = retBytes r' + 8 * closureSize target}
-              foldM go (seen', claimed', visited) (allClosures closure)
+              foldM go (seen', claimed', visited, refs) (allClosures closure)
     -- the closure a box stands for, past any forwarding indirections: a blackhole is returned only while
     -- its thunk is under evaluation
     forwarded ∷ Box → IO (Box, GenClosure Box)

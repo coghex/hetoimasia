@@ -207,13 +207,12 @@ buildMaterials = foldM step Map.empty . zip [0 ..]
         then Left (DuplicateMaterialId index text)
         else pure (Map.insert identifier index table)
 
--- | A declared material, checked against the table.
+-- | A declared material, checked against the table: the declared identifier itself, not the record's equal name, so every cell names
+-- its material by the one value the source declares (and an arena's palette holds).
 resolveMaterial ∷ MaterialTable → RecordRef → String → Either SourceError MaterialId
 resolveMaterial table ref material = do
   identifier ← either (const (Left (UnknownMaterial ref material))) Right (mkMaterialId material)
-  if Map.member identifier table
-    then Right identifier
-    else Left (UnknownMaterial ref material)
+  maybe (Left (UnknownMaterial ref material)) (\index → Right (fst (Map.elemAt index table))) (Map.lookupIndex identifier table)
 
 -- | The cell of a corner mask: air for mask zero, which still names a declared
 -- material and so is validated like any other record.

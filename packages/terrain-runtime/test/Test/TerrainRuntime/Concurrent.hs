@@ -48,9 +48,11 @@ import qualified Test.TerrainRuntime.Races as Races
 import qualified Test.TerrainRuntime.Preparation as Preparation
 import qualified Test.TerrainRuntime.Edited as Edited
 import qualified Test.TerrainRuntime.ReadFootprint as ReadFootprint
+import qualified Test.TerrainRuntime.WaitingFootprint as WaitingFootprint
 import qualified Test.TerrainRuntime.ReceiptFootprint as ReceiptFootprint
 import qualified Test.TerrainRuntime.Receipts as Receipts
 import qualified Test.TerrainRuntime.Regional as Regional
+import qualified Test.TerrainRuntime.StagedReads as StagedReads
 import qualified Test.TerrainRuntime.Replacements as Replacements
 import qualified Test.TerrainRuntime.Sealing as Sealing
 import qualified Test.TerrainRuntime.Revalidation as Revalidation
@@ -125,7 +127,9 @@ entries =
   , Entry "Sealing" (Concurrent "sealing replacements through the owner's builds, ordered by gates and grants") Sealing.spec
   , Entry "ReceiptFootprint" (Alone "measures the heap a full table keeps, which is valid on one capability only") ReceiptFootprint.spec
   , Entry "ReadFootprint" (Alone "measures the heap a settled read's record keeps, which is valid on one capability only") ReadFootprint.spec
+  , Entry "WaitingFootprint" (Alone "measures the heap a staged read's record keeps while it waits for its grant, which is valid on one capability only") WaitingFootprint.spec
   , Entry "Revalidation" (Concurrent "staged work revalidated by the owner after a committed edit") Revalidation.spec
+  , Entry "StagedReads" (Concurrent "staged reads computed again, admitted again, settled and cancelled through the owner while their hosts withhold the grant, ordered by grants and gates") StagedReads.spec
   , Entry "Preparation" (Concurrent "an open's palette and an answer's settlement prepared on the owner before staging, and the arbitration's races around it, ordered by eligibility and gates") Preparation.spec
   , Entry "Opacity" (Alone "compiles an external client with ghc; measures and races nothing") Opacity.spec
   , Entry "Lifecycle" (Concurrent "startup, body cancellation and an unexpected owner exit, on owned threads") Lifecycle.spec
