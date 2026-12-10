@@ -146,7 +146,9 @@ runSpec = describe "runs" $ do
     held $ \h →
       readsAgree h (tagged [(2, 3, ReplaceMask (mask 12)), (3, 4, ReplaceMask (mask 8)), (4, 5, ReplaceMask (mask 12))]) [(2, corner "dirt" 12), (3, corner "dirt" 8), (4, corner "grass" 12)]
   it "reads one mask run across a source material boundary with each level's own material" $
-    held $ \h → readsAgree h crossRun [(2, corner "dirt" 12), (3, corner "dirt" 12), (4, corner "grass" 12)]
+    held $ \h → do
+      runsOfTag crossRun `shouldBe` [(2, 5, ReplaceMask (mask 12))]
+      readsAgree h crossRun [(2, corner "dirt" 12), (3, corner "dirt" 12), (4, corner "grass" 12)]
   it "rebuilds changes from replacement runs with a mask of zero as air, coalescing it with air beside it" $ do
     let col0 = mustColumn 0 0
         built runs = must (either (Left . show) Right (changesFromReplacements limitless [(col0, mustRange lo hi, tag) | (lo, hi, tag) ← runs]))

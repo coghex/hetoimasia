@@ -80,11 +80,16 @@ genRuns = do
     go c z ((gap, width, run) : rest) = let lo = z + gap in (c, range lo (lo + width), run) : go c (lo + width) rest
 
 -- | Every answer a reader takes from changes, and the counts they are accounted by.
-answers ∷ HeldSource s → Changes → ([Either GroundFailure Cell], [Either GroundFailure (Either QueryError [Run])], [Either GroundFailure (Maybe Occupied)], [(Column, [(ZRange, Replacement)], [(ZRange, Cell)], [ZRange])], [Int], [Column], [Column])
+-- | The answer of a read the held chunks settle; a ground failure fails the example rather than comparing equal to
+-- another.
+grounded ∷ Either GroundFailure a → a
+grounded = either (\e → error ("a read needed ground the fixture does not hold: " <> show e)) id
+
+answers ∷ HeldSource s → Changes → ([Cell], [Either QueryError [Run]], [Maybe Occupied], [(Column, [(ZRange, Replacement)], [(ZRange, Cell)], [ZRange])], [Int], [Column], [Column])
 answers source changes =
-  ( [cellAt source changes (tile place z) | place ← places, z ← [-4 .. 40]]
-  , [columnRuns limits source changes c (range (-4) 40) | c ← columns, limits ← [defaultQueryLimits, QueryLimits 2 8192]]
-  , [highestOccupied source changes c | c ← columns]
+  ( [grounded (cellAt source changes (tile place z)) | place ← places, z ← [-4 .. 40]]
+  , [grounded (columnRuns limits source changes c (range (-4) 40)) | c ← columns, limits ← [defaultQueryLimits, QueryLimits 2 8192]]
+  , [grounded (highestOccupied source changes c) | c ← columns]
   , [(c, replacementRuns changes c, exactRuns changes c, removedIntervals changes c) | c ← columns]
   , [changeIntervalCount changes, changeColumnCount changes, changesBytes changes, fromEnum (hasExactCells changes)]
   , replacedColumns changes
@@ -112,8 +117,8 @@ spec = describe "the packed form of an overlay" $ do
         let overlay = either (error . show) id (changesFromRuns limit runs)
             asked = [(c, over, limits) | c ← columns, over ← [range (-4) 40, range 3 7], limits ← [defaultQueryLimits, QueryLimits 2 8192, QueryLimits 8 3]]
          in held $ \h →
-              [columnRunsOf limits h c over [(r, run) | (c', r, run) ← runs, c' == c] | (c, over, limits) ← asked]
-                === [columnRuns limits h overlay c over | (c, over, limits) ← asked]
+              [grounded (columnRunsOf limits h c over [(r, run) | (c', r, run) ← runs, c' == c]) | (c, over, limits) ← asked]
+                === [grounded (columnRuns limits h overlay c over) | (c, over, limits) ← asked]
   it "limits the joined runs of a column given as a list, across a material boundary and a gathered boundary that reads the same" $ do
     let c = column 0 0
         corner m = either (error . show) id (mkCornerMask m)

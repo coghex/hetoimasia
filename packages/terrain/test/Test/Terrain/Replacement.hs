@@ -91,8 +91,9 @@ placementSpec = describe "placement" $
   it "reads a source solid replaced by another material or corner mask as the replacement, resident detail included" $
     onHeld ground chunks $ \h → do
       readsAgree h (runsAt [(0, 1, Exact (corner "b" 15))]) [(0, corner "b" 15)]
-      readsAgree h (runsAt [(0, 1, Exact (corner "dirt" 5))]) [(0, corner "dirt" 5)]
-      readsAgree h (runsAt [(40, 41, Exact (corner "grass" 9))]) [(40, corner "grass" 9)]
+      -- a corner mask over the source's own material is a mask run, read with the level's own material
+      readsAgree h (runsAt [(0, 1, Tagged (ReplaceMask (mask 5)))]) [(0, corner "dirt" 5)]
+      readsAgree h (runsAt [(40, 41, Tagged (ReplaceMask (mask 9)))]) [(40, corner "grass" 9)]
 
 restorationSpec ∷ Spec
 restorationSpec = describe "restoration" $
@@ -196,6 +197,8 @@ accountingSpec = describe "accounting" $ do
         column = mustColumn 0 0
         runsOf changes = [(column, range, Tagged tag) | (range, tag) ← replacementRuns changes column] <> [(column, range, Exact cell) | (range, cell) ← exactRuns changes column]
         limitFor n = ChangeLimits n
+    replacementRuns built column `shouldBe` [(mustRange 0 1, ReplaceAir), (mustRange 2 4, ReplaceMask (mask 12))]
+    exactRuns built column `shouldBe` [(mustRange z (z + 1), if even z then corner "c" 13 else corner "c" 3) | z ← [10 .. 17]]
     changesFromRuns limitless (runsOf built) `shouldBe` Right built
     changesFromRuns limitless (reverse (runsOf built)) `shouldBe` Right built
     -- a mask of zero is air, touching runs of one value coalesce, a later run replaces an earlier one at the same levels
@@ -203,8 +206,9 @@ accountingSpec = describe "accounting" $ do
     fmap (\c → exactRuns c column) (changesFromRuns limitless [(column, mustRange 20 22, Exact (corner "c" 13)), (column, mustRange 22 24, Exact (corner "c" 13))]) `shouldBe` Right [(mustRange 20 24, corner "c" 13)]
     fmap (\c → exactRuns c column) (changesFromRuns limitless [(column, mustRange 20 24, Exact (corner "c" 13)), (column, mustRange 22 23, Exact (corner "c" 3))])
       `shouldBe` Right [(mustRange 20 22, corner "c" 13), (mustRange 22 23, corner "c" 3), (mustRange 23 24, corner "c" 13)]
-    changesFromRuns (limitFor (changeIntervalCount built - 1)) (runsOf built) `shouldBe` Left (TooManyRemovedIntervals (changeIntervalCount built - 1))
-    fmap changeIntervalCount (changesFromRuns (limitFor (changeIntervalCount built)) (runsOf built)) `shouldBe` Right (changeIntervalCount built)
+    -- two tagged runs and eight exact runs: ten
+    changesFromRuns (limitFor 9) (runsOf built) `shouldBe` Left (TooManyRemovedIntervals 9)
+    fmap changeIntervalCount (changesFromRuns (limitFor 10) (runsOf built)) `shouldBe` Right 10
   it "retains an exact air cell and an exact corner solid of mask zero as air, so no run holds a cell the public contract excludes, and an overlay of them merges" $ do
     let column = mustColumn 0 0
         zero = CornerSolid (mustMaterial "c") (mask 0)
