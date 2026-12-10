@@ -559,9 +559,19 @@ shares and its reads decode through, are outside it. `maxPackedChunkBytes`, 18,0
 is the charge of a chunk whose every column holds 32 runs, the most a column can hold, and
 no chunk `packChunk` accepts is charged more.
 
+Packing a chunk takes, beside what the game's functions allocate for their answers, one
+work buffer of 17,920 bytes, the largest array a chunk can have, and a walk of a fixed
+number of words, however many stretches a column's answer holds, while the columns are
+walked. To finish, it copies the buffer's used part into a new array of exactly that
+length, which is the returned chunk; the buffer and the chunk are both live until the
+copy is done, and the buffer is garbage after it. Each is at most `maxPackedChunkBytes`.
+The returned chunk has no spare capacity: it is never the buffer shortened in place, so
+its charge covers everything it keeps alive.
+
 ### What each read asks for
 
-`packChunk` is the one place the chunk function runs, and the caller decides where.
+`packChunk` is the one place the chunk function runs, and the caller decides where; the
+memory packing takes there is in [Size](#size) above.
 A read takes `holding source chunks`, a `HeldSource`, and calls no function that makes
 chunks:
 
