@@ -280,13 +280,18 @@ limitExamples = describe "limits" $ do
     m0 ← opened limits
     (_, intoEmpty) ← stepOk m0 (pair' 1 (cols [0, 2, 4]) True)
     (admissionVictims (admission intoEmpty), admissionChunkVictims (admission intoEmpty), length (jobsOf intoEmpty)) `shouldBe` ([], [], 2)
-    -- Every region at what a removal-free load of every other level stores.
+    -- Every region at its stored maximum: the loads of every other level report twelve
+    -- segments of three payload bytes, 256 + 2 x 48 + 12 x 32 + 36 = 772.
     (m1, first) ← stepOk m0 (pair' 1 (cols [1, 3, 5]) False)
-    m2 ← stepsOk m1 (Dispatch : Dispatch : [JobCompleted j (Cost 2 6 24) 0 | j ← jobsOf first])
+    m2 ← stepsOk m1 (Dispatch : Dispatch : [JobCompleted j (Cost 2 12 36) 0 | j ← jobsOf first])
+    map regionBytes (modelRegions m2) `shouldBe` [772, 772]
     (m3, _) ← withdraw m2 1
     (m4, second) ← stepOk m3 (pair' 2 (cols [0, 2, 4]) True)
     (admissionVictims (admission second), admissionChunkVictims (admission second), admissionDeferred (admission second)) `shouldBe` ([], [], 0)
     sort [(jobLoadsChunk j, jobChunkReserved j) | j ← modelJobs m4] `shouldBe` [(True, chunk), (True, chunk)]
+    -- Each job reserves its two column entries, six intervals and the chunk: the bank is full.
+    residentOf m4 `shouldBe` (2 * 772, 2 * (96 + 600 + 400))
+    uncurry (+) (residentOf m4) `shouldBe` 3736
 
 -- ---------------------------------------------------------------------------
 
