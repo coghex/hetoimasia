@@ -80,7 +80,8 @@ oracle m arena demands removal
       Just r | not (regionEvicting r) && not (coverageIsEmpty (regionCoverage r)) → Just r
       _ → Nothing
     -- Coverage with an explicit "nothing" so that no empty value has to be built.
-    uncoveredBy c Nothing = Just c
+    -- (an empty coverage loads no new cells)
+    uncoveredBy c Nothing = nonEmpty c
     uncoveredBy c (Just o) = nonEmpty (coverageDifference c o)
     nonEmpty c = if coverageIsEmpty c then Nothing else Just c
 
