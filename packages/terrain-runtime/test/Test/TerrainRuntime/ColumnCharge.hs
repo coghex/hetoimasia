@@ -221,13 +221,21 @@ spec = describe "A column read's charge" $ do
         staged svc younger
         -- the bank has room for one removal's record and no more
         inspectSnapshotBytes svc >>= (`shouldBe` (base + 2 * charge asked, base + 2 * charge asked + removalRecord))
-        removed ← removeCell' svc lease (tile 5 5 10)
+        -- the removal commits and settles, and its result is not taken: its record keeps the last of the bank
+        remover ← newHost True
+        removal ← okOf (removeWith svc (hostEndpoint svc Nothing remover) lease (tile 5 5 10) Nothing)
+        removed ← settlementOf remover >>= \case
+          Succeeded (ARemoved a) → pure a
+          other → expectationFailure ("the removal settled as " <> show other) >> fail "unreachable"
+        inspectSnapshotBytes svc >>= (`shouldBe` (base + 2 * charge asked + removalRecord, base + 2 * charge asked + removalRecord))
+        -- both answers are stale; both hosts grant, and both columns are read again in the full bank
         grant older
         grant younger
         forM_ [(older, olderRequest), (younger, youngerRequest)] $ \(host, request) → do
           answer ← settlementOf host >>= columnOf
           (columnRevision answer, length (columnAnswerRuns answer)) `shouldBe` (removeRevision removed, 5)
           atomically (takeSTM svc request) >>= (`shouldBe` Taken)
+        atomically (takeSTM svc removal) >>= (`shouldBe` Taken)
         drained svc
         charged svc >>= (`shouldBe` (base, []))
         settleChecks svc
