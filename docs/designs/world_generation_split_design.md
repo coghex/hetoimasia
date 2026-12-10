@@ -725,6 +725,10 @@ in an arena of any source.
   their chunks in WGS-22, which WGS-18 depends on.
 - No figure, bank or limit moves. The minimum budgets keep the camera
   region's chunk figure (D-17, D-20).
+- Not covered: detail that explicit work leaves in a region a camera job is
+  in is counted only when a camera admission is planned, and cannot be taken
+  until the job ends. That is today's model without chunks; it is #878, and
+  WGS-17 and WGS-22 leave it as it is.
 - Rejected: the rule with the views' chunks kept in WGS-17 (one larger
   slice); narrowing WGS-17 with no new rule (the gap stays).
 
