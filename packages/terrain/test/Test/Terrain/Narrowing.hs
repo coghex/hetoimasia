@@ -140,6 +140,12 @@ residentPatchSpec = describe "the resident patch of an edited cell" $
 
 runSpec ∷ Spec
 runSpec = describe "runs" $ do
+  it "reads adjacent runs of different masks each at its own mask and its level's material" $
+    held $ \h →
+      readsAgree h (tagged [(2, 3, ReplaceMask (mask 12)), (3, 4, ReplaceMask (mask 8)), (4, 5, ReplaceMask (mask 12))]) [(2, corner "dirt" 12), (3, corner "dirt" 8), (4, corner "grass" 12)]
+  it "coalesces touching runs of one mask into one run" $ do
+    let runs = [(2, 3, ReplaceMask (mask 8)), (4, 5, ReplaceMask (mask 8)), (3, 4, ReplaceMask (mask 8))]
+    runsOfTag (tagged runs) `shouldBe` [(2, 5, ReplaceMask (mask 8))]
   it "reads one mask run across a source material boundary with each level's own material" $
     held $ \h → readsAgree h crossRun [(2, corner "dirt" 12), (3, corner "dirt" 12), (4, corner "grass" 12)]
   it "rebuilds changes from replacement runs with a mask of zero as air, coalescing it with air beside it" $ do

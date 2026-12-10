@@ -118,6 +118,11 @@ removalSpec = describe "removals" $ do
     merge (merge a b) c `shouldBe` merge a (merge b c)
     merge a b `shouldBe` removed [(0, 0, 0), (0, 0, -1), (3, 3, 0), (0, 0, -2), (4, 4, -9)]
     removedIntervals (merge a b) (mustColumn 0 0) `shouldBe` [mustRange (-2) 1]
+  it "accounts retained changes conservatively and separately" $ do
+    let c = mustChanges [(mustColumn x y, mustRange z (z + 1)) | (x, y, z) ← [(0, 0, 0), (0, 0, -2), (1, 1, 0)]]
+    (changeColumnCount c, changeIntervalCount c) `shouldBe` (2, 3)
+    changesBytes c `shouldBe` 2 * changeColumnBytes + 3 * changeIntervalBytes
+    changesBytes emptyChanges `shouldBe` 0
   it "restores canonical changes from overlapping, touching and unordered intervals" $ do
     let col = mustColumn 1 1
         restored = mustChanges [(col, mustRange 10 20), (col, mustRange 0 5), (col, mustRange 5 12), (col, mustRange 30 31)]

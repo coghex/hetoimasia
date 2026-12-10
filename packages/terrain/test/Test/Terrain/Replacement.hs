@@ -77,12 +77,32 @@ readsAgree h changes edits = do
 
 spec ∷ Spec
 spec = describe "Exact replacement cells" $ do
+  placementSpec
+  restorationSpec
   runsSpec
   contractsSpec
   accountingSpec
 
+placementSpec ∷ Spec
+placementSpec = describe "placement" $
+  it "reads a source solid replaced by another material or corner mask as the replacement, resident detail included" $
+    onHeld ground chunks $ \h → do
+      readsAgree h (runsAt [(0, 1, Exact (corner "b" 15))]) [(0, corner "b" 15)]
+      readsAgree h (runsAt [(0, 1, Exact (corner "dirt" 5))]) [(0, corner "dirt" 5)]
+      readsAgree h (runsAt [(40, 41, Exact (corner "grass" 9))]) [(40, corner "grass" 9)]
+
+restorationSpec ∷ Spec
+restorationSpec = describe "restoration" $
+  it "reads an exact run across a source solid, and the source solid between two exact runs" $
+    onHeld ground chunks $ \h → do
+      readsAgree h (runsAt [(39, 42, Exact (corner "c" 13))]) [(39, corner "c" 13), (40, corner "c" 13), (41, corner "c" 13)]
+      readsAgree h (runsAt [(39, 40, Exact (corner "c" 13)), (41, 42, Exact (corner "c" 13))]) [(39, corner "c" 13), (41, corner "c" 13)]
+
 runsSpec ∷ Spec
-runsSpec = describe "runs" $
+runsSpec = describe "runs" $ do
+  it "reads adjacent exact runs of different cells each as its own cell" $
+    onHeld ground chunks $ \h →
+      readsAgree h (runsAt [(20, 22, Exact (corner "c" 13)), (22, 23, Exact (corner "c" 3)), (23, 25, Exact (corner "c" 13))]) ([(z, corner "c" 13) | z ← [20, 21, 23, 24]] ++ [(22, corner "c" 3)])
   it "reads a mask run and an exact run side by side in one column" $ do
     let mixed = runsAt [(2, 4, Tagged (ReplaceMask (mask 12))), (4, 6, Exact (corner "c" 13))]
     replacementRuns mixed (mustColumn 0 0) `shouldBe` [(mustRange 2 4, ReplaceMask (mask 12))]
@@ -111,6 +131,11 @@ contractsSpec = describe "removal, narrowing and merging over exact cells" $ do
 
 accountingSpec ∷ Spec
 accountingSpec = describe "accounting" $ do
+  it "bounds the runs of an overlay of alternating exact cells by one per level" $ do
+    let alternating = runsAt [(z, z + 1, Exact (if even z then corner "c" 13 else corner "c" 3)) | z ← [10 .. 17]]
+    changeIntervalCount alternating `shouldBe` 8
+    changeIntervalCount alternating `shouldSatisfy` (<= replacementRunsMeetingLevels (8 ∷ Int))
+    changesBytes alternating `shouldBe` changeColumnBytes + 8 * replacementRunBytes
   it "counts and charges an exact run as a payload run, like a mask run" $ do
     let gap = runsAt [(20, 21, Exact (corner "c" 13))]
         masked = runsAt [(2, 3, Tagged (ReplaceMask (mask 12)))]
