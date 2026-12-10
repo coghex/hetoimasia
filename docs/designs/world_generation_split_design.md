@@ -1220,17 +1220,21 @@ for the manager's ordering:
 
 > Filed as #872. The chunk figure is a limit (`specChunkBytes`, default
 > `maxPackedChunkBytes`); zero means no arena holds chunks. An edit's chunks
-> stay with WGS-5.
+> stay with WGS-5. After its first review (manager sign-off, 2026-12-10) a
+> chunk is brought by a job of its own.
 
 - **Outcome:** the pure residency model accounts a function arena's chunks:
   reserved while generated and waiting, charged at their packed bytes while
   held, dropped when the bank needs room.
-- **Scope:** the reservation a load job makes for its region's chunk with its
-  other credits, all or nothing, at the most a chunk can be (staging while it
-  is generated and waiting, resident to hold it); the charge of a held chunk
-  at its packed bytes; which chunks may be dropped, and that a pin keeps none
+- **Scope:** a chunk job of its own, which loads no cell and reserves the
+  chunk with the admission's other credits, all or nothing, at the most a
+  chunk can be (staging while it is generated and waiting, resident to hold
+  it); a cell job that needs the chunk waits until the chunk is held; a
+  commit never supersedes a chunk job; the charge of a held chunk at its
+  packed bytes; which chunks may be dropped, and that a pin keeps none
   (D-20); the minimum budgets `mkLimits` checks, with a chunk for every region
-  of the largest query; an arena with no chunks charged as today.
+  of the largest query, and the edit cap unmoved; an arena with no chunks
+  charged as today.
 - **Phase:** 3
 - **Depends on:** WGS-16
 - **Ordering:** `critical path`
@@ -1238,8 +1242,10 @@ for the manager's ordering:
 - **Acceptance signals:** the default limits validate with no figure moved; a
   request inside its caps over an arena of chunks is never refused for size;
   a held chunk is charged its packed bytes and the credit returns when it is
-  dropped; a chunk that unsettled work needs is never dropped, and a pinned
-  region's chunk can be; every ledger stays derived from the model's records
+  dropped; no cell job that needs a chunk is dispatched before the chunk is
+  held, and a failed chunk job drops every caller that needs it; a commit
+  leaves a held chunk and a running chunk job as they are; a chunk that
+  unsettled work needs is never dropped, and a pinned region's chunk can be; every ledger stays derived from the model's records
   under the randomized interleaving; a recipe arena's charges are unchanged.
 - **Out of scope:** the service (WGS-4); the copies' budget (WGS-6).
 - **Open questions:** `None`; D-17 carries a stop rule on the budgets.
