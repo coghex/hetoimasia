@@ -728,7 +728,9 @@ in an arena of any source.
 - Not covered: detail that explicit work leaves in a region a camera job is
   in is counted only when a camera admission is planned, and cannot be taken
   until the job ends. That is today's model without chunks; it is #878, and
-  WGS-17 and WGS-22 leave it as it is.
+  WGS-17 and WGS-22 leave it as it is. The owner chose (2026-12-10) to count
+  it there: a region a camera job is in counts at its stored maximum in
+  every state, as a held region does.
 - Rejected: the rule with the views' chunks kept in WGS-17 (one larger
   slice); narrowing WGS-17 with no new rule (the gap stays).
 
@@ -1221,25 +1223,29 @@ for the manager's ordering:
 > reviewable pull request (about 19,800 lines in 40 modules) and split it:
 > this slice takes the read side, WGS-19 to WGS-21 the discovery and
 > connectivity modules. It follows the owner's rule of 2026-12-10 (D-8 as
-> amended).
+> amended). The owner also chose (2026-12-10) to delete the growth module
+> whole, its allocation comparisons included, over keeping a measurement.
 
 - **Outcome:** the read, retained-change and resident-detail examples of
   `hetoimasia-terrain`'s suite that guard behaviour nothing else covers stand
-  on a function source; the rest are gone.
+  on a function source; the rest are gone, but for the examples that cannot
+  be stated without the recipe yet, which stay as they are for WGS-19 and
+  WGS-20.
 - **Scope:** the modules of queries and removals, tagged replacements, exact
   replacement cells, the packed overlay, resident detail, residency over the
-  data layer, growth, corner cells and the one recipe example of packed
-  storage; all of the recipe's own definition examples are deleted; the
-  independent test model gains a reading of function ground.
+  data layer, corner cells and the one recipe example of packed storage; the
+  growth module and all of the recipe's own definition examples are deleted;
+  the independent test model gains a reading of function ground.
 - **Phase:** 2
 - **Depends on:** WGS-2, WGS-12, WGS-3, WGS-8
 - **Ordering:** `not on the critical path`
 - **Relevant decisions:** D-8
-- **Acceptance signals:** none of those modules builds a recipe; the pull
-  request lists every example they held with what became of it (moved, or
-  deleted with its reason) and the counts; every behaviour they guarded that
-  is not a property of the recipe keeps at least one example over function
-  ground; no library file changes.
+- **Acceptance signals:** none of those modules builds a recipe, except one
+  in which the list leaves an example in place; the pull request lists every
+  example they held with what became of it (moved, deleted with its reason,
+  or left in place with the slice that takes it) and the counts; every
+  behaviour they guarded that is not a property of the recipe keeps at least
+  one example; no library file changes.
 - **Out of scope:** new behaviour; the discovery and connectivity modules
   (WGS-19 to WGS-21); the service's suites; changing or removing the recipe's
   code.
@@ -1256,7 +1262,9 @@ for the manager's ordering:
   counting as cover; a sealed space a fixture authored in its recipe is
   carved by the model's edits instead; and the examples WGS-9 leaves in
   place for it, which assert discovery or the opening geometry over a recipe
-  (the corner-cell module's), each named in WGS-9's pull request.
+  (the corner-cell module's), each named in WGS-9's pull request. It updates
+  the suite's descriptions in the validation catalog and
+  `docs/validation.md` for the examples it moves or deletes.
 - **Phase:** 2
 - **Depends on:** WGS-9, WGS-14
 - **Ordering:** `not on the critical path`
@@ -1281,6 +1289,7 @@ for the manager's ordering:
   changes do behind the recipe's edit functions (`removeCell`, `narrowCell`,
   `replaceCells`, frozen with the recipe), each named in WGS-9's pull
   request: covered through the discovery model's staged edits, or deleted.
+  It updates the suite's descriptions as WGS-19 does, for its own examples.
 - **Phase:** 2
 - **Depends on:** WGS-9, WGS-19
 - **Ordering:** `not on the critical path`
@@ -1295,7 +1304,12 @@ for the manager's ordering:
 - **Scope:** the discovery closure module, moved or deleted under the owner's
   rule (D-8 as amended); the examples of the up-front connectivity pass and
   its bounds, the recipe examples of the storage-compatibility and opacity
-  modules, and the recipe side of the harness and the test model are deleted.
+  modules, the two recipe-built examples of "processing a chunk" in the
+  discovery chunks module ("limits / over a recipe, refuses a batch under a
+  retained limit below the history before asking for the obligation it would
+  read" and "over a recipe / is refused"), and the recipe side of the harness
+  and the test model are deleted. It updates the suite's descriptions as
+  WGS-19 does, and after it they name no recipe coverage.
 - **Phase:** 2
 - **Depends on:** WGS-20
 - **Ordering:** `not on the critical path`
