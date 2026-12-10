@@ -8,13 +8,14 @@ module Test.Terrain.Query (spec) where
 
 import Control.Exception (evaluate)
 import Control.Monad (forM_)
-import Data.List (permutations)
+import Data.List (nub, permutations)
+import Data.Maybe (fromMaybe)
 import Hetoimasia.Terrain.Cell
 import Hetoimasia.Terrain.Changes
 import Hetoimasia.Terrain.Coordinate (axisValue)
 import Hetoimasia.Terrain.Generated
 import Hetoimasia.Terrain.Query
-import Hetoimasia.Terrain.Shape (allShapeKeys, cornerMaskValue, keyCorner)
+import Hetoimasia.Terrain.Shape (ShapeKey, allShapeKeys, cornerMaskValue, keyCorner, mkCornerMask, resolveCorner)
 import System.Mem.StableName (StableName, makeStableName)
 import Test.Hspec
 import Test.QuickCheck
@@ -81,8 +82,37 @@ dirtStated = Stated 0 64 "stone" (\_ _ → 2) (\_ _ _ → Just ("dirt", 15))
 everyKey ∷ F.Gen
 everyKey = cellGen "each occupied key in its own column" 0 64 (\_ _ → 2) (\x _ z → if z == 0 && x >= 0 && x < 15 then Just (Stone, cornerMaskValue (keyCorner (allShapeKeys !! fromInteger x))) else Nothing)
 
+-- | Dirt on levels -3 to 0 below the sky at level 1, in every column. Below level -3 is stone.
+soilStone ∷ F.Gen
+soilStone = cellGen "dirt on levels -3 to 0 over stone" (-3) 64 (\_ _ → 1) (\_ _ _ → Just (Dirt, 15))
+
+-- | The chunks holding the given levels of the given columns.
+regionsAt ∷ [(Integer, Integer)] → [Integer] → [(Integer, Integer, Integer)]
+regionsAt columns levels = nub [F.regionOf x y z | (x, y) ← columns, z ← levels]
+
+-- | The geometry table's key of a nonzero corner mask.
+keyOf ∷ Int → ShapeKey
+keyOf = fromMaybe (error "corner zero") . resolveCorner . either (error . show) id . mkCornerMask
+
 cellSpec ∷ Spec
 cellSpec = describe "cell queries" $ do
+  it "answers air or a material with a shape, in a soil-over-stone source" $
+    onHeld soilStone (regionsAt [(0, 0)] [-3 .. 0]) $ \h → do
+      cellAt h emptyChanges (tile 0 0 1) `shouldBe` Right Air
+      cellAt h emptyChanges (tile 0 0 (-1)) `shouldBe` Right (F.solid "dirt" 15)
+      cellAt h emptyChanges (tile 0 0 (-3)) `shouldBe` Right (F.solid "dirt" 15)
+      cellAt h emptyChanges (tile 0 0 (-4)) `shouldBe` Right (F.solid "stone" 15)
+  it "read as distinct keys in a cell, in the highest occupied cell and in a layer pair" $
+    -- column 0: corner 15 on levels 0 and 1 under corner 12 on levels 2 and 3; column 1: corner 15 on levels 0 to 3;
+    -- column 2: corner 12 on levels 0 to 3; all stone, with the sky at level 4
+    onHeld (cellGen "corner 15 and corner 12 of stone" 0 64 (\_ _ → 4) (\x _ z → Just (Stone, if x == 1 || (x == 0 && z < 2) then 15 else 12))) (regionsAt [(0, 0), (1, 0), (2, 0)] [0]) $ \h → do
+      fmap cellShapeKey (cellAt h emptyChanges (tile 1 0 0)) `shouldBe` Right (Just (keyOf 15))
+      fmap cellShapeKey (cellAt h emptyChanges (tile 2 0 0)) `shouldBe` Right (Just (keyOf 12))
+      keyOf 12 `shouldSatisfy` (/= keyOf 15)
+      fmap (fmap occupiedShape) (highestOccupied h emptyChanges (F.col 1 0)) `shouldBe` Right (Just (keyOf 15))
+      fmap (fmap occupiedShape) (highestOccupied h emptyChanges (F.col 2 0)) `shouldBe` Right (Just (keyOf 12))
+      fmap (fmap F.runsOf) (columnRuns defaultQueryLimits h emptyChanges (F.col 0 0) (rng 0 4))
+        `shouldBe` Right (Right [(0, 2, F.solid "stone" 15), (2, 4, F.solid "stone" 12)])
   it "equals the geometry table's key for each of the 15 occupied keys, and air has none" $
     onHeld everyKey (foldr (\r rs → if r `elem` rs then rs else r : rs) [] [F.regionOf x 0 z | x ← [0 .. 14], z ← [0, 1]]) $ \h → do
       length allShapeKeys `shouldBe` 15
@@ -103,6 +133,28 @@ cellSpec = describe "cell queries" $ do
 
 rangeSpec ∷ Spec
 rangeSpec = describe "column ranges" $ do
+  it "returns the complete range as coalesced runs, air included" $
+    onHeld soilStone (regionsAt [(0, 0)] [-6 .. 0]) $ \h →
+      fmap (fmap F.runsOf) (columnRuns defaultQueryLimits h emptyChanges (F.col 0 0) (rng (-6) 4))
+        `shouldBe` Right (Right [(-6, -3, F.solid "stone" 15), (-3, 1, F.solid "dirt" 15), (1, 4, Air)])
+  it "coalesces adjacent equal values and keeps adjacent different ones" $
+    -- corner 15 of dirt on levels 0 to 5, corner 12 of dirt on levels 6 and 7, corner 12 of grass at level 8, the sky at 9
+    onHeld (cellGen "dirt 15, dirt 12 and grass 12" 0 64 (\_ _ → 9) (\_ _ z → Just (if z < 6 then (Dirt, 15) else if z < 8 then (Dirt, 12) else (Grass, 12)))) (regionsAt [(0, 0)] [0]) $ \h →
+      fmap (fmap F.runsOf) (columnRuns defaultQueryLimits h emptyChanges (F.col 0 0) (rng 0 9))
+        `shouldBe` Right (Right [(0, 6, F.solid "dirt" 15), (6, 8, F.solid "dirt" 12), (8, 9, F.solid "grass" 12)])
+  it "covers the requested interval contiguously from end to end" $
+    -- 'soilStone' with air on levels -2 and -1 and corner 9 of dirt on levels 3 and 4, below the sky at level 5
+    onHeld (cellGen "dirt over stone with a pocket and a ledge" (-3) 64 (\_ _ → 5) (\_ _ z → if z == -2 || z == -1 then Nothing else if z <= 0 then Just (Dirt, 15) else if z == 3 || z == 4 then Just (Dirt, 9) else Nothing)) (regionsAt [(0, 0)] [-3 .. 4]) $ \h → do
+      let runs = either (error . show) (either (error . show) F.runsOf) (columnRuns defaultQueryLimits h emptyChanges (F.col 0 0) (rng (-10) 20))
+      fmap (\(lo, _, _) → lo) (take 1 runs) `shouldBe` [-10]
+      fmap (\(_, hi, _) → hi) (take 1 (reverse runs)) `shouldBe` [20]
+      and (zipWith (\(_, e, _) (s, _, _) → e == s) runs (drop 1 runs)) `shouldBe` True
+      and (zipWith (\(_, _, v) (_, _, w) → v /= w) runs (drop 1 runs)) `shouldBe` True
+  it "never coalesce into one run: differing masks stay apart in a column read" $
+    -- corner 15 of stone on levels 0 to 5 but corner 12 at level 3, below the sky at level 6
+    onHeld (cellGen "stone with one corner-12 level" 0 64 (\_ _ → 6) (\_ _ z → Just (Stone, if z == 3 then 12 else 15))) (regionsAt [(0, 0)] [0]) $ \h →
+      fmap (fmap F.runsOf) (columnRuns defaultQueryLimits h emptyChanges (F.col 0 0) (rng 0 6))
+        `shouldBe` Right (Right [(0, 3, F.solid "stone" 15), (3, 4, F.solid "stone" 12), (4, 6, F.solid "stone" 15)])
   it "answers the whole supported width a range may reach, exactly at the top" $
     onHeld summit [summitChunk] $ \h → do
       let runsOver lo hi = fmap (fmap F.runsOf) (columnRuns defaultQueryLimits h emptyChanges (F.col 0 0) (rng lo hi))
@@ -137,7 +189,44 @@ rangeSpec = describe "column ranges" $ do
 
 surfaceSpec ∷ Spec
 surfaceSpec = describe "highest occupied cell" $ do
-  it "answers the solid under a removed stretch of unbounded width" $
+  it "finds the top of the soil and answers absent for an empty column" $ do
+    -- dirt from level -3 to 0 over stone with nothing below the lowest supported level, the sky at level 1, but column
+    -- (2, 2) is air at every level: its sky is the lowest supported level
+    let emptyAt = cellGen "dirt over stone, column (2, 2) empty" lowest 64 (\x y → if (x, y) == (2, 2) then lowest else 1) (\_ _ z → Just (if z >= -3 then Dirt else Stone, 15))
+    onHeld emptyAt (regionsAt [(0, 0)] [0]) $ \h → do
+      fmap (fmap occupant) (highestOccupied h emptyChanges (F.col 0 0)) `shouldBe` Right (Just (0, ("dirt", 15)))
+      fmap (fmap occupant) (highestOccupied h emptyChanges (F.col 2 2)) `shouldBe` Right Nothing
+    onHeld (cellGen "nothing at all" lowest 64 (\_ _ → lowest) (\_ _ _ → Nothing)) [] $ \h →
+      fmap (fmap occupant) (highestOccupied h emptyChanges (F.col 0 0)) `shouldBe` Right Nothing
+  it "sees a roof over a cavity and a separate solid span above" $
+    -- stone from level -10 to -1; column (3, 3) has air on levels -6 to -3 and corner 5 of grass on levels 20 and 21
+    let roofed = cellGen "a roofed cavity and a grass ledge" (-10) 64 (\x y → if (x, y) == (3, 3) then 22 else 0) at
+        at x y z
+          | (x, y) == (3, 3) && z >= -6 && z <= -3 = Nothing
+          | (x, y) == (3, 3) && (z == 20 || z == 21) = Just (Grass, 5)
+          | z < 0 = Just (Stone, 15)
+          | otherwise = Nothing
+     in onHeld roofed (regionsAt [(3, 3), (4, 3)] [-10, -1, 0, 21]) $ \h → do
+          fmap (fmap occupant) (highestOccupied h emptyChanges (F.col 3 3)) `shouldBe` Right (Just (21, ("grass", 5)))
+          fmap (fmap occupant) (highestOccupied h emptyChanges (F.col 4 3)) `shouldBe` Right (Just (-1, ("stone", 15)))
+          let opened = mustChanges [(mustColumn 3 3, mustRange 20 22)]
+          fmap (fmap occupant) (highestOccupied h opened (F.col 3 3)) `shouldBe` Right (Just (-1, ("stone", 15)))
+  it "falls through a removed run to the cell below it" $
+    onHeld soilStone (regionsAt [(0, 0)] [-3 .. 0]) $ \h →
+      fmap (fmap occupant) (highestOccupied h (mustChanges [(mustColumn 0 0, mustRange (-1) 1)]) (F.col 0 0)) `shouldBe` Right (Just (-2, ("dirt", 15)))
+  it "is what the highest occupied cell reports with its material" $
+    -- the key of 'allShapeKeys' numbered x in stone at level 1 of column (x, 0), air on levels 0 and 2, the sky at level 3
+    onHeld (cellGen "each occupied key at level 1" 0 64 (\_ _ → 3) (\x _ z → if z == 1 && x >= 0 && x < 15 then Just (Stone, cornerMaskValue (keyCorner (allShapeKeys !! fromInteger x))) else Nothing)) (regionsAt [(x, 0) | x ← [0 .. 14]] [0]) $ \h →
+      forM_ (zip [0 ..] allShapeKeys) $ \(x, key) →
+        fmap (fmap (\o → (toInteger (axisValue (occupiedLevel o)), materialIdString (occupiedMaterial o), occupiedShape o))) (highestOccupied h emptyChanges (F.col x 0))
+          `shouldBe` Right (Just (1, "stone", key))
+  it "answers the solid under a removed stretch of unbounded width" $ do
+    -- column (1, 1): corner 9 of dirt at level 2^60 under its sky at 2^60 + 1, and air from level -10^12 up to it
+    let far = 2 ^ (60 ∷ Int)
+        ledge = cellGen "a far ledge over a deep air gap" (-3) topEnd (\x y → if (x, y) == (1, 1) then far + 1 else 1) $ \x y z →
+          if (x, y) == (1, 1) && z >= -1000000000000 then (if z == far then Just (Dirt, 9) else Nothing) else Just (Dirt, 15)
+    onHeld ledge [F.regionOf 1 1 far] $ \h →
+      fmap (fmap occupant) (highestOccupied h emptyChanges (F.col 1 1)) `shouldBe` Right (Just (far, ("dirt", 9)))
     -- every level from 0 up is above the sky: no chunk is read
     onHeld (cellGen "stone below level 0" 0 64 (\_ _ → 0) (\_ _ _ → Nothing)) [] $ \h →
       fmap (fmap occupant) (highestOccupied h (mustChanges [(mustColumn 0 0, mustRange (-(2 ^ (61 ∷ Int))) 1)]) (F.col 0 0))
@@ -193,6 +282,7 @@ modelSpec = describe "against the independent model" $ do
       forM_ [0, 1] $ \x →
         fmap (fmap occupant) (highestOccupied h changes (F.col x 0)) `shouldBe` Right (statedTop extremesStated removals x 0)
       fmap (fmap occupant) (highestOccupied h changes (F.col 0 0)) `shouldBe` Right (Just (highest - 1, ("moss", 15)))
+      fmap (fmap occupant) (highestOccupied h emptyChanges (F.col 0 0)) `shouldBe` Right (Just (highest, ("grass", 15)))
 
 -- | The columns of the random ground.
 drawnColumns ∷ [(Integer, Integer)]

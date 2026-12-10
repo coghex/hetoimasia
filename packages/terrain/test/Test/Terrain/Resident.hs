@@ -63,6 +63,16 @@ spec = describe "Resident detail" $ do
 
 coverageSpec ∷ Spec
 coverageSpec = describe "explicit coverage" $ do
+  it "keeps an unrequested cell unmaterialized, never air" $
+    withSoil $ \h → do
+      let (palette, resident) = demand h emptyChanges start (0, 0, 0, 1)
+      cellsOf palette resident 0 0 [0] `shouldBe` [Just (Just ("dirt", 15))]
+      cellsOf palette resident 0 0 [1, -1, 31, -4, lowest, highest] `shouldBe` replicate 6 Nothing
+      cellsOf palette resident 1 0 [0] `shouldBe` [Nothing]
+  it "materializes air when air was requested, as a known value" $
+    withSoil $ \h → do
+      let (palette, resident) = demand h emptyChanges start (0, 0, 5, 6)
+      cellsOf palette resident 0 0 [5] `shouldBe` [Just Nothing]
   it "creates one known cell for a top-only request, not a 32-cell region" $
     withSoil $ \h → do
       let (_, resident) = demand h emptyChanges start (0, 0, 0, 1)
@@ -122,6 +132,21 @@ coverageSpec = describe "explicit coverage" $ do
 
 reconstructionSpec ∷ Spec
 reconstructionSpec = describe "reconstruction from source plus retained removals" $ do
+  it "shows a cell removed while it was not resident as absent when materialized later" $
+    withSoil $ \h → do
+      let (palette, resident) = demand h (removing [(0, 0, 0)]) start (0, 0, -1, 1)
+      cellsOf palette resident 0 0 [-1, 0] `shouldBe` [Just (Just ("dirt", 15)), Just Nothing]
+  it "starts a fresh session with no inherited change" $
+    withSoil $ \h → do
+      let (pOld, rOld) = demand h (removing [(0, 0, 0)]) start (0, 0, 0, 1)
+          (pNew, rNew) = demand h emptyChanges start (0, 0, 0, 1)
+      cellsOf pOld rOld 0 0 [0] `shouldBe` [Just Nothing]
+      cellsOf pNew rNew 0 0 [0] `shouldBe` [Just (Just ("dirt", 15))]
+  it "reconstructs only the requested cells of a region" $
+    withSoil $ \h → do
+      let (palette, resident) = demand h emptyChanges start (3, 3, -32, -31)
+      statKnownCells (residentStats resident) `shouldBe` 1
+      cellsOf palette resident 3 3 [-32, -31, -1, 0] `shouldBe` [Just (Just ("stone", 15)), Nothing, Nothing, Nothing]
   it "keeps every change when resident detail is discarded, then reconstructs the same answer" $
     withSoil $ \h → do
       let changes0 = removing [(0, 0, 0)]

@@ -9,8 +9,11 @@ module Test.Terrain.CornerAdmission (spec) where
 
 import Control.Monad (forM_)
 import Data.Maybe (fromMaybe, isJust)
+import Hetoimasia.Terrain.Cell
+import Hetoimasia.Terrain.Changes (ChangeLimits (..), Changes, RemoveOutcome (..), emptyChanges, removeCell)
 import Hetoimasia.Terrain.Discovery
 import Hetoimasia.Terrain.Opening (airOpenings, connectCells, connectionArea, keyOpenings)
+import Hetoimasia.Terrain.Query
 import Hetoimasia.Terrain.Residency (ArenaId (..))
 import Hetoimasia.Terrain.Shape
 import Hetoimasia.Terrain.Source
@@ -29,8 +32,32 @@ cornerKey ∷ Int → ShapeKey
 cornerKey = fromMaybe (error "corner zero") . resolveCorner . mustMask
 
 spec ∷ Spec
-spec = describe "Corner cells through source and reads" $
+spec = describe "Corner cells through source and reads" $ do
+  removals
   agreement
+
+-- | One column at the origin holding the given cells from level 0 up, nothing else.
+columnSpec ∷ [CellSpec] → SourceSpec
+columnSpec cells = SourceSpec ["stone"] [] [PatchSpec 0 0 z (z + 1) c | (z, c) ← zip [0 ..] cells]
+
+columnSource ∷ [CellSpec] → Source
+columnSource = mustSource . columnSpec
+
+removeAt ∷ Source → Changes → Integer → RemoveOutcome
+removeAt source changes z = either (error . show) id (removeCell (ChangeLimits 1000000) source (mustTile 0 0 z) changes)
+
+-- | Left exactly as it was until WGS-20 of #841 moves the edit path: what a removal retains and how the cells read
+-- through it.
+removals ∷ Spec
+removals = describe "removing a corner cell" $
+  it "retains the removal, and the cell then reads as air" $ do
+    let source = columnSource [SpecCorner "stone" 6, SpecCorner "stone" 7, SpecCorner "stone" 9]
+        first = removeAt source emptyChanges 2
+    removeChanged first `shouldBe` True
+    cellAt source (removeResult first) (mustTile 0 0 2) `shouldBe` Air
+    cellShapeKey (cellAt source (removeResult first) (mustTile 0 0 1)) `shouldBe` Just (cornerKey 7)
+    fmap occupiedShape (highestOccupied source (removeResult first) (mustColumn 0 0)) `shouldBe` Just (cornerKey 7)
+    removeChanged (removeAt source (removeResult first) 2) `shouldBe` False
 
 -- | Stone below level 2, with the cell at level 1 of the origin column a corner
 -- bank, a block (or air) under it at level 0, and air above the ground.

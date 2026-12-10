@@ -9,7 +9,7 @@ import Control.Monad (forM_)
 import Data.Maybe (fromMaybe)
 import Hetoimasia.Terrain.Cell
 import Hetoimasia.Terrain.Changes
-import Hetoimasia.Terrain.Coordinate (axisValue)
+import Hetoimasia.Terrain.Coordinate (axisMaxValue, axisMinValue, axisValue)
 import Hetoimasia.Terrain.Generated (HeldSource)
 import Hetoimasia.Terrain.Palette (emptyPalette)
 import Hetoimasia.Terrain.Query
@@ -134,6 +134,23 @@ contractsSpec = describe "removal, narrowing and merging over exact cells" $ do
 
 accountingSpec ∷ Spec
 accountingSpec = describe "accounting" $ do
+  it "answers a highest-occupied read at the run that settles it, forcing the list no further" $
+    onHeld ground chunks $ \h → do
+      let column = mustColumn 0 0
+          beyond = error "the list was forced past the run that settles the answer"
+      -- the highest run is an exact solid; nothing after it is looked at
+      fmap (fmap (axisValue . occupiedLevel)) (highestOccupiedOf h column (Just 30) [(mustRange 20 22, Exact (corner "c" 13)), beyond]) `shouldBe` Right (Just 21)
+      -- the ground in a gap above a run is the answer, and the run under the gap is the last the list is forced to
+      fmap (fmap (axisValue . occupiedLevel)) (highestOccupiedOf h column (Just 30) [(mustRange 20 22, Tagged ReplaceAir), (mustRange 0 1, Tagged ReplaceAir), beyond]) `shouldBe` Right (Just 3)
+  it "answers an empty column at a removal that reaches the bottom level, forcing the list no further" $
+    onHeld ground chunks $ \h → do
+      let column = mustColumn 0 0
+          beyond = error "the list was forced past the run that settles the answer"
+          everything = (mustRange axisMinValue (axisMaxValue + 1), Tagged ReplaceAir)
+      fmap (fmap occupiedLevel) (highestOccupiedOf h column Nothing [everything, beyond]) `shouldBe` Right Nothing
+      -- under a low ceiling a retained placement above it still counts, and the removal still ends the read
+      fmap (fmap (axisValue . occupiedLevel)) (highestOccupiedOf h column (Just 3) [(mustRange 20 22, Exact (corner "c" 13)), everything, beyond]) `shouldBe` Right (Just 21)
+      fmap (fmap occupiedLevel) (highestOccupiedOf h column (Just 3) [everything, beyond]) `shouldBe` Right Nothing
   it "bounds the runs of an overlay of alternating exact cells by one per level" $ do
     let alternating = runsAt [(z, z + 1, Exact (if even z then corner "c" 13 else corner "c" 3)) | z ← [10 .. 17]]
     changeIntervalCount alternating `shouldBe` 8

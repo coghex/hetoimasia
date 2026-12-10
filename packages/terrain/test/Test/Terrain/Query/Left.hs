@@ -4,11 +4,16 @@
 -- them inside its own group.
 module Test.Terrain.Query.Left (left) where
 
+import Control.Monad (forM_)
+import Data.List (permutations)
 import Hetoimasia.Terrain.Cell
 import Hetoimasia.Terrain.Changes
+import Hetoimasia.Terrain.Coordinate (axisValue)
 import Hetoimasia.Terrain.Query
+import Hetoimasia.Terrain.Shape (cornerMaskValue, keyCorner)
 import Hetoimasia.Terrain.Source
 import Test.Hspec
+import Test.QuickCheck
 import Test.Terrain.Model
 
 limitless ∷ ChangeLimits
@@ -26,14 +31,53 @@ runsOf source changes x y lo hi =
     Left e → error (show e)
     Right runs → [(zRangeLo (runRange r), zRangeHi (runRange r), fromCell (runCell r)) | r ← runs]
 
+highestOf ∷ Source → Changes → Integer → Integer → Maybe (Integer, (String, Int))
+highestOf source changes x y = case highestOccupied source changes (mustColumn x y) of
+  Nothing → Nothing
+  Just o → Just (toInteger (axisValue (occupiedLevel o)), (materialIdString (occupiedMaterial o), modelValue (occupiedShape o)))
+  where
+    modelValue = cornerMaskValue . keyCorner
+
 -- | The examples left on the recipe until WGS-20 of #841 moves the edit path, exactly as they were; the parent module
 -- runs them inside its own group.
 left ∷ Spec
 left = do
   removalSpec
+  modelSpec
 
 removalSpec ∷ Spec
 removalSpec = describe "removals" $ do
+  it "removes a solid and reports the change" $ do
+    let source = mustSource soilOverStone
+        out = remove source emptyChanges (0, 0, 0)
+    removeChanged out `shouldBe` True
+    cellAt source (removeResult out) (mustTile 0 0 0) `shouldBe` Air
+    cellAt source (removeResult out) (mustTile 0 0 (-1)) `shouldBe` cellOf "soil" 15
+    cellAt source (removeResult out) (mustTile 1 0 0) `shouldBe` cellOf "soil" 15
+    cellAt source emptyChanges (mustTile 0 0 0) `shouldBe` cellOf "soil" 15
+  it "removes a whole ramp, never reshaping a neighbour" $ do
+    let source = mustSource (SourceSpec ["a"] [layer 0 1 "a" 3, layer 1 2 "a" 12] [])
+        changes = removeResult (remove source emptyChanges (0, 0, 0))
+    cellAt source changes (mustTile 0 0 0) `shouldBe` Air
+    cellAt source changes (mustTile 0 0 1) `shouldBe` cellOf "a" 12
+    cellAt source changes (mustTile 1 0 0) `shouldBe` cellOf "a" 3
+  it "removes a cell of every one of the fifteen corner masks whole, and no other" $
+    forM_ [1 .. 15 ∷ Int] $ \i → do
+      let source = mustSource (SourceSpec ["a"] [layer (toInteger n) (toInteger n + 1) "a" n | n ← [1 .. 15 ∷ Int]] [])
+          changes = removeResult (remove source emptyChanges (0, 0, toInteger i))
+      removeChanged (remove source emptyChanges (0, 0, toInteger i)) `shouldBe` True
+      cellAt source changes (mustTile 0 0 (toInteger i)) `shouldBe` Air
+      [fromCell (cellAt source changes (mustTile 0 0 (toInteger j))) | j ← [1 .. 15 ∷ Int], j /= i]
+        `shouldBe` [Just ("a", j) | j ← [1 .. 15 ∷ Int], j /= i]
+  it "coalesces adjacent removals into one interval, in any order" $ do
+    let source = mustSource soilOverStone
+        order zs = removeAll source [(0, 0, z) | z ← zs]
+    forM_ (permutations [-4, -3, -2, -1, 0]) $ \zs →
+      order zs `shouldBe` order [-4, -3, -2, -1, 0]
+    changeIntervalCount (order [-4, -3, -2, -1, 0]) `shouldBe` 1
+    removedIntervals (order [-4, -3, -2, -1, 0]) (mustColumn 0 0) `shouldBe` [mustRange (-4) 1]
+    removedIntervals (order [-4, -2, 0]) (mustColumn 0 0) `shouldBe` [mustRange (-4) (-3), mustRange (-2) (-1), mustRange 0 1]
+    changeIntervalCount (order [-4, -2, 0, -3, -1]) `shouldBe` 1
   it "removes across the soil/stone boundary as one interval" $ do
     let source = mustSource soilOverStone
         changes = removeAll source [(0, 0, -4), (0, 0, -3)]
@@ -41,3 +85,101 @@ removalSpec = describe "removals" $ do
     runsOf source changes 0 0 (-6) 2
       `shouldBe` [(-6, -4, Just ("stone", 15)), (-4, -2, Nothing), (-2, 1, Just ("soil", 15)), (1, 2, Nothing)]
 
+-- | A bounded random definition, random removals and the queries over them,
+-- all compared with the naive model.
+modelSpec ∷ Spec
+modelSpec = describe "against the independent model" $ do
+  it "gives the same answers whatever order the removals were made in" $
+    withNumTests 200 $ property $ forAll genScenario $ \(definition, cells) →
+      let source = mustSource definition
+          forward = removeAll source cells
+          backward = removeAll source (reverse cells)
+          removals = [(x, y, z, z + 1) | (x, y, z) ← cells]
+       in forward === backward .&&. agrees definition source backward removals
+
+agrees ∷ SourceSpec → Source → Changes → [Removal] → Property
+agrees definition source changes removals =
+  conjoin
+    [ conjoin
+        [ counterexample ("cell " <> show (x, y, z)) $
+            fromCell (cellAt source changes (mustTile x y z)) === modelCell definition removals (x, y, z)
+        | x ← [0, 1, 5]
+        , y ← [0, 1]
+        , z ← [-30 .. 29]
+        ]
+    , conjoin
+        [ counterexample ("runs " <> show (x, y, lo, hi)) $
+            runsOf source changes x y lo hi === modelRuns definition removals x y lo hi
+        | x ← [0, 1, 5]
+        , y ← [0, 1]
+        , (lo, hi) ← [(-30, 30), (-3, 4), (7, 8), (-26, -25), (-12, 12)]
+        ]
+    , conjoin
+        [ counterexample ("highest " <> show (x, y)) $
+            highestOf source changes x y === modelHighest definition removals x y
+        | x ← [0, 1, 5]
+        , y ← [0, 1]
+        ]
+    ]
+
+genScenario ∷ Gen (SourceSpec, [(Integer, Integer, Integer)])
+genScenario = do
+  definition ← genDefinition
+  count ← choose (0, 25)
+  cells ← vectorOf count ((,,) <$> choose (0, 1) <*> choose (0, 1) <*> choose (-26, 25))
+  pure (definition, cells)
+
+genDefinition ∷ Gen SourceSpec
+genDefinition = do
+  layerCount ← choose (0, 4)
+  layers ← genLayers layerCount
+  patches ← genPatches
+  pure SourceSpec {specMaterials = ["a", "b", "c"], specLayers = layers, specPatches = patches}
+
+genLayers ∷ Int → Gen [LayerSpec]
+genLayers n = genLayersFrom n (-20) >>= openEnds
+
+genLayersFrom ∷ Int → Integer → Gen [LayerSpec]
+genLayersFrom 0 _ = pure []
+genLayersFrom n start = do
+  gap ← choose (0, 5)
+  width ← choose (1, 8)
+  let lo = start + gap
+      hi = lo + width
+  material ← elements ["a", "b", "c"]
+  shape ← choose (0, 15)
+  rest ← genLayersFrom (n - 1) hi
+  pure (softLayer (Just lo) (Just hi) material shape : rest)
+
+-- | Sometimes open the first lower end and the last upper end to the extremes.
+openEnds ∷ [LayerSpec] → Gen [LayerSpec]
+openEnds [] = pure []
+openEnds ls = do
+  openLow ← arbitrary
+  openHigh ← arbitrary
+  let firstOpened = if openLow then (\l → l {layerMin = Nothing}) else id
+      lastOpened = if openHigh then (\l → l {layerMax = Nothing}) else id
+  pure (mapFirst firstOpened (mapLast lastOpened ls))
+  where
+    mapFirst f (x : xs) = f x : xs
+    mapFirst _ [] = []
+    mapLast f xs = case reverse xs of
+      [] → []
+      (y : ys) → reverse (f y : ys)
+
+genPatches ∷ Gen [PatchSpec]
+genPatches = do
+  attempts ← choose (0, 6)
+  candidates ← vectorOf attempts $ do
+    x ← choose (0, 1)
+    y ← choose (0, 1)
+    lo ← choose (-25, 20)
+    width ← choose (1, 10)
+    value ← oneof [pure SpecAir, SpecCorner <$> elements ["a", "b", "c"] <*> choose (0, 15)]
+    pure (PatchSpec x y lo (lo + width) value)
+  pure (foldl keep [] candidates)
+  where
+    keep kept p
+      | any (clashes p) kept = kept
+      | otherwise = kept <> [p]
+    clashes p q = patchX p == patchX q && patchY p == patchY q && patchMin p < patchMax q && patchMin q < patchMax p

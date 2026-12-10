@@ -111,6 +111,7 @@ left = do
   restorationSpec
   runSpec
   pairSpec
+  contractsSpec
   modelSpec
 
 placementSpec ∷ Spec
@@ -122,6 +123,16 @@ placementSpec = describe "placement" $ do
     readsAgree above [(100, corner "b" 6)]
     exactOf inGap `shouldBe` [(20, 21, corner "c" 13)]
     (changeIntervalCount inGap, hasExactCells inGap) `shouldBe` (1, True)
+  it "grows a corner cell by one corner, in the source's own material and in an exact one" $ do
+    let narrowed = must (narrowCell limitless fixture (tile 2) (corner "a" 15) (mask 12) emptyChanges)
+        grown = replaceAt narrowed 2 (corner "a" 12) (corner "a" 14)
+    readsAgree grown [(2, corner "a" 14)]
+    let exact = replaceAt emptyChanges 20 Air (corner "b" 3)
+    readsAgree (replaceAt exact 20 (corner "b" 3) (corner "b" 7)) [(20, corner "b" 7)]
+  it "removes a solid and fills the level again" $ do
+    let removed = replaceAt emptyChanges 1 (corner "a" 15) Air
+    readsAgree removed [(1, Air)]
+    readsAgree (replaceAt removed 1 Air (corner "b" 9)) [(1, corner "b" 9)]
 
 restorationSpec ∷ Spec
 restorationSpec = describe "restoration" $ do
@@ -161,6 +172,26 @@ pairSpec = describe "a pair of cells" $ do
     let apart = replaceCells limitless fixture [one, far] emptyChanges
     apart `shouldBe` replaceCells limitless fixture [far, one] emptyChanges
     cellAt fixture (replaceResult (must apart)) (mustTile 5 5 7) `shouldBe` corner "b" 2
+
+contractsSpec ∷ Spec
+contractsSpec = describe "removal, narrowing and merging over exact cells" $ do
+  let inGap = replaceAt emptyChanges 20 Air (corner "b" 15)
+      overSolid = replaceAt emptyChanges 0 (corner "a" 15) (corner "b" 15)
+  it "narrows an exact cell keeping its own material, in a source-air gap or over a source of another material" $ do
+    let gapNarrowed = must (narrowCell limitless fixture (tile 20) (corner "b" 15) (mask 7) inGap)
+        overNarrowed = must (narrowCell limitless fixture (tile 0) (corner "b" 15) (mask 12) overSolid)
+    readsAgree gapNarrowed [(20, corner "b" 7)]
+    readsAgree overNarrowed [(0, corner "b" 12)]
+    readsAgree (must (narrowCell limitless fixture (tile 20) (corner "b" 7) (mask 0) gapNarrowed)) []
+    narrowCell limitless fixture (tile 20) (corner "b" 15) (mask 7) gapNarrowed `shouldBe` Left StaleObservation
+  it "removes an exact cell: it reads air, reports a change, and leaves no run over source air" $ do
+    let removed = must (removeCell limitless fixture (tile 20) inGap)
+    removeChanged removed `shouldBe` True
+    removeResult removed `shouldBe` emptyChanges
+    let overRemoved = must (removeCell limitless fixture (tile 0) overSolid)
+    removeChanged overRemoved `shouldBe` True
+    readsAgree (removeResult overRemoved) [(0, Air)]
+    replacementRuns (removeResult overRemoved) (mustColumn 0 0) `shouldBe` [(mustRange 0 1, ReplaceAir)]
 
 -- | One edit of a bounded column: the final cell of a level.
 data Edit = Edit Integer Cell
