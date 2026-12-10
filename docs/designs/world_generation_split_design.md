@@ -1297,21 +1297,23 @@ for the manager's ordering:
 
 > Filed as #872. The chunk figure is a limit (`specChunkBytes`, default
 > `maxPackedChunkBytes`); zero means no arena holds chunks. An edit's chunks
-> stay with WGS-5. After its first review (manager sign-off, 2026-12-10) a
-> chunk is brought by a job of its own.
+> stay with WGS-5. After its third review (manager sign-off, 2026-12-10) a
+> chunk has no job or lifecycle of its own: it is one more item a region
+> holds, loaded by ordinary load jobs under the rules cells already follow.
 
 - **Outcome:** the pure residency model accounts a function arena's chunks:
   reserved while generated and waiting, charged at their packed bytes while
   held, dropped when the bank needs room.
-- **Scope:** a chunk job of its own, which loads no cell and reserves the
-  chunk with the admission's other credits, all or nothing, at the most a
-  chunk can be (staging while it is generated and waiting, resident to hold
-  it); a cell job that needs the chunk waits until the chunk is held; a
-  commit never supersedes a chunk job; the charge of a held chunk at its
-  packed bytes; which chunks may be dropped, and that a pin keeps none
-  (D-20); the minimum budgets `mkLimits` checks, with a chunk for every region
-  of the largest query, and the edit cap unmoved; an arena with no chunks
-  charged as today.
+- **Scope:** a demand says whether it asks for its region's chunk; a load job
+  created for such a demand while the chunk is not held loads the chunk with
+  its cells and reserves it with its other credits, all or nothing, at the
+  most a chunk can be (staging while it is generated and waiting, resident to
+  hold it); needed, failed, superseded and satisfied as cells are today; the
+  charge of a held chunk at its packed bytes; a chunk is kept only by the
+  interests and jobs that asked for it, so a pin keeps none (D-20), and a
+  region's chunk may be dropped alone; the minimum budgets `mkLimits` checks,
+  with a chunk for every region of the largest query, and the edit cap
+  unmoved; an arena with no chunks charged as today.
 - **Phase:** 3
 - **Depends on:** WGS-16
 - **Ordering:** `critical path`
@@ -1319,10 +1321,11 @@ for the manager's ordering:
 - **Acceptance signals:** the default limits validate with no figure moved; a
   request inside its caps over an arena of chunks is never refused for size;
   a held chunk is charged its packed bytes and the credit returns when it is
-  dropped; no cell job that needs a chunk is dispatched before the chunk is
-  held, and a failed chunk job drops every caller that needs it; a commit
-  leaves a held chunk and a running chunk job as they are; a chunk that
-  unsettled work needs is never dropped, and a pinned region's chunk can be; every ledger stays derived from the model's records
+  dropped; no job depends on another job's chunk; a failed job drops the
+  callers it served and no others; a commit leaves a held chunk held and
+  reports every caller whose chunk was being loaded; a chunk that live work
+  asked for is never dropped, and a pinned region's chunk can be; camera work
+  over chunks takes nothing from the explicit reserve; every ledger stays derived from the model's records
   under the randomized interleaving; a recipe arena's charges are unchanged.
 - **Out of scope:** the service (WGS-4); the copies' budget (WGS-6).
 - **Open questions:** `None`; D-17 carries a stop rule on the budgets.
