@@ -361,6 +361,12 @@ loadExamples = describe "loading a chunk" $ do
     (m5, done) ← stepOk m4 (JobCompleted j (Cost 0 0 0) 90)
     decisionOwners (reportDecision done) `shouldBe` [owner 2, owner 3]
     chunkOf m5 r0 `shouldBe` Just 90
+    -- A caller that asks for the chunk and no cell of a fresh region is reported the same way.
+    (m6, e) ← stepOk m5 (ask 4 r1 (coverageDifference c0 c0))
+    jChunk ← onlyJob e
+    m7 ← dispatchUntil m6 jChunk
+    (_, chunkDone) ← stepOk m7 (JobCompleted jChunk (Cost 0 0 0) 90)
+    decisionOwners (reportDecision chunkDone) `shouldBe` [owner 4]
 
   it "drops a waiting chunk job another job's chunk serves, and leaves its victim's bytes to no job" $ do
     -- Resident bank 2,236. Two unreferenced one-cell regions (338 each), a third kept by

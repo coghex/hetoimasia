@@ -1570,7 +1570,7 @@ completeJob m jid cost chunkReport = case Map.lookup jid (mJobs m) of
                 [ o
                 | (o, i) ← Map.toList (tgInterests target)
                 , coverageIntersects (inCoverage i) cells || (makesHeld && inChunk i)
-                , maybe False (coverageSubset (inCoverage i) . rsCoverage) res
+                , coverageIsEmpty (inCoverage i) || maybe False (coverageSubset (inCoverage i) . rsCoverage) res
                 , not (inChunk i) || held
                 ]
               -- No job holds a resident reservation for a chunk that is held.
