@@ -183,6 +183,10 @@ data NativeCommand
     -- (R2D-17).
   | CommandCopyImageToBuffer !Word64 !SurfaceExtent !Word64
     -- ^ The whole color image, tightly packed, into the buffer at offset zero.
+  | CommandCopyImage !Word64 !Word64 !SurfaceExtent
+    -- ^ Mip level 0 of the source color image, in the transfer-source layout,
+    -- into mip level 0 of the destination color image, in the
+    -- transfer-destination layout, across the whole extent.
   | CommandHostReadBarrier !Word64 !Word64
     -- ^ The buffer and the byte count its transfer write is made visible to
     -- host reads over.
@@ -793,6 +797,7 @@ nativeName = \case
   CommandDraw {} → "vkCmdDraw"
   CommandClearDepthRect {} → "vkCmdClearAttachments"
   CommandCopyImageToBuffer {} → "vkCmdCopyImageToBuffer"
+  CommandCopyImage {} → "vkCmdCopyImage"
   CommandHostReadBarrier {} → "vkCmdPipelineBarrier2"
   CommandBeginLabel _ → "vkCmdBeginDebugUtilsLabelEXT"
   CommandEndLabel → "vkCmdEndDebugUtilsLabelEXT"

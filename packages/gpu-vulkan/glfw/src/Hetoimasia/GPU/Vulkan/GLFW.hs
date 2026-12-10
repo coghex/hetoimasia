@@ -168,6 +168,7 @@ module Hetoimasia.GPU.Vulkan.GLFW
   , PassStart (..)
   , beginRenderingInto
   , copyTargetToReadback
+  , copyTargetToTexture
   , copyLevelToReadback
   , constructReadback
   , readConstructedReadback
@@ -527,6 +528,7 @@ import Hetoimasia.GPU.Vulkan.Native.Recording
   , beginRenderingWithDepth
   , beginFrameRenderingWithDepth
   , copyTargetToReadback
+  , copyTargetToTexture
   , copyLevelToReadback
   , bindPipeline
   , defaultDepthClear
