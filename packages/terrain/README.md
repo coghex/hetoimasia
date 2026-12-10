@@ -550,11 +550,12 @@ nothing of the function. A read of one column decodes that column's word and the
 reads, and a run is one step whatever its length.
 
 `packedChunkBytes chunk` is what a chunk is accounted at, read from the array's length
-without a walk: 72 bytes for the chunk's record, its region and the array's header, and
-the array's `1,536 + 2 × R` bytes in whole 8-byte words, `R` the chunk's runs over all its
-columns; that is `1,608 + 8 × ⌈R / 4⌉`. It covers everything the chunk alone keeps alive.
+without a walk: 56 bytes for the chunk's record, which holds its region, and the array's
+header, and the array's `1,536 + 2 × R` bytes in whole 8-byte words, `R` the chunk's runs
+over all its columns; that is `1,592 + 8 × ⌈R / 4⌉`. The record's fields are unlifted, so
+this layout does not depend on optimization. It covers everything the chunk alone keeps alive.
 The source's declared materials and their identifiers, which every chunk of the source
-shares and its reads decode through, are outside it. `maxPackedChunkBytes`, 17,992 bytes,
+shares and its reads decode through, are outside it. `maxPackedChunkBytes`, 17,976 bytes,
 is the charge of a chunk whose every column holds 32 runs, the most a column can hold, and
 no chunk `packChunk` accepts is charged more.
 
