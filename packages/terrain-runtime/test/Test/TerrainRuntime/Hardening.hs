@@ -14,7 +14,7 @@ import qualified Data.Text as T
 import Hetoimasia.Foundation.Failure (catchSTMRestarting)
 import Hetoimasia.Foundation.Log (LogEntry (..), LogLevel (..), callbackSink, defaultLogFilter, mkLogger, unsafeComponent)
 import Hetoimasia.Terrain.Cell (zRangeLo)
-import Hetoimasia.Terrain.Coordinate (RegionCoord (..), decomposeTile, mkLocalCoord)
+import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord, decomposeTile, mkLocalCoord)
 import Hetoimasia.Terrain.Residency
 import Hetoimasia.Terrain.Resident (residentCell)
 import Hetoimasia.Foundation.Resource (cleanupFailureException, cleanupFailures)
@@ -31,6 +31,7 @@ import Test.Support.Owned (withOwnedThread)
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Native (NativeOp (..))
 import Test.TerrainRuntime.Fixtures
 import qualified Test.TerrainRuntime.Storage.Harness as H
+import Test.TerrainRuntime.Usage (usageSTM)
 
 spec ∷ Spec
 spec = describe "Accounting and lifetime hardening" $ do
@@ -163,10 +164,10 @@ spec = describe "Accounting and lifetime hardening" $ do
     -- The bank holds three snapshots and the edits between them, not a fourth.
     let config = (tightConfig (2, 1, 2) 2 4096) {configRetainedBytes = 325 + receiptTableBytes}
     withService config $ \svc → do
-      (_, lease) <- openMain svc "main"
+      (client, lease) <- openMain svc "main"
       let (held, _) = decomposeTile (tile 0 0 0)
           borrow k = withSnapshot svc lease [held] k
-      _ <- readCell svc lease (tile 0 0 0)
+      residentThroughView svc client lease (tile 0 0 0)
       outcome <- borrow $ \first' → do
         inspectRetained svc >>= (`shouldBe` (receiptTableBytes + 83, receiptTableBytes + 325))
         removeCell' svc lease (tile 0 0 0) >>= (`shouldSatisfy` removeChangedFlag)
@@ -404,9 +405,9 @@ spec = describe "Accounting and lifetime hardening" $ do
 
   it "reserves a removal's result bytes at admission, so pending removals and snapshots cannot overfill the retained bank" $
     withService (defaultConfig {configRetainedBytes = 330 + receiptTableBytes}) $ \svc → do
-      (_, lease) <- openMain svc "main"
-      -- The region is loaded first: every request reserves a record, the read included.
-      _ <- readCell svc lease (tile 1 1 100)
+      (client, lease) <- openMain svc "main"
+      -- The region is loaded first, through a view: every request reserves a record, and a read's does not fit this bank.
+      residentThroughView svc client lease (tile 1 1 100)
       h1 <- newHost False
       h2 <- newHost False
       h3 <- newHost False
@@ -534,6 +535,7 @@ spec = describe "Accounting and lifetime hardening" $ do
       client <- okOf (registerClient svc)
       let definition = layered [(Just 0, Just 2, "soil", 15), (Just 32, Just 34, "stone", 15)] [] ∷ SourceSpec
       lease <- okOf (openArena svc client "waits" definition) >>= await svc >>= expectSuccess
+      (base, _) <- atomically (inspectRetainedChargesSTM svc)
       surfaceHost <- newHost False
       _ <- okOf (surfaceWith svc (hostEndpoint svc Nothing surfaceHost) lease (column 0 0))
       waitFor (readTVar (hostReady surfaceHost) >>= \n → check (n >= 1))
@@ -545,6 +547,12 @@ spec = describe "Accounting and lifetime hardening" $ do
         _ <- removeCell' svc lease (tile 0 0 33)
         _ <- removeCell' svc lease (tile 0 0 32)
         waitFor (inspectReadmissionWaitsSTM svc >>= \n → check (n == 1))
+        -- While it waits the model has no record of it, and the retained bank holds a read's
+        -- record for it, 384, beside the keeper's, and the suite's account agrees.
+        (census, (retained, _), disagreed) <- atomically ((,,) <$> inspectCensusSTM svc <*> inspectRetainedChargesSTM svc <*> usageSTM svc)
+        [(censusModelRecord c, censusSettled c) | c ← censusRequests census, not (censusModelRecord c)] `shouldBe` [(False, False)]
+        retained `shouldBe` base + 384 + 384
+        disagreed `shouldBe` []
         -- It is charged: it holds a command slot, so beside the keeper only one more fits
         -- three, and the state is coherent.
         inspectInvariants svc >>= (`shouldBe` [])
@@ -558,10 +566,10 @@ spec = describe "Accounting and lifetime hardening" $ do
       inspectInvariants svc >>= (`shouldBe` [])
 
   it "reserves a read's record at admission, so a read that starts waiting to be admitted again cannot overfill the retained bank" $ do
-    -- The bank holds two records. The pending surface query holds one from admission and
-    -- a removal the other, so a second removal is refused rather than admitted into
-    -- room the waiting query will need.
-    withServiceUsing ((microConfigSlots 6) {configRetainedBytes = 320 + receiptTableBytes}) alwaysAdmitting noProbe $ \svc → do
+    -- The bank holds two records, a read's and a removal's. The pending surface query holds
+    -- one from admission and a removal the other, so a second removal is refused rather
+    -- than admitted into room the waiting query will need.
+    withServiceUsing ((microConfigSlots 6) {configRetainedBytes = 384 + 160 + receiptTableBytes}) alwaysAdmitting noProbe $ \svc → do
       client <- okOf (registerClient svc)
       let definition = layered [(Just 0, Just 2, "soil", 15), (Just 32, Just 34, "stone", 15)] [] ∷ SourceSpec
       lease <- okOf (openArena svc client "full" definition) >>= await svc >>= expectSuccess
@@ -976,3 +984,15 @@ instance Exception OwnerInterrupted where
 -- | The leases the service holds: its own enumeration of them.
 heldLeases ∷ Service → IO Word
 heldLeases svc = maybe 0 (fromIntegral . limitRowHeld) . find ((== "leases") . limitRowName) <$> inspectLimits svc
+
+-- | Make a cell's region resident without a request of the arena's own: a view's demand of that cell, withdrawn once the region is
+-- resident and no load remains. A view charges the retained bank nothing, so a bank sized for an example's own records need not
+-- hold a read's.
+residentThroughView ∷ Service → Client → ArenaLease → TileCoord → IO ()
+residentThroughView svc client lease at = do
+  let (held, local) = decomposeTile at
+  view <- okOf (openView svc client)
+  _ <- okOf (setViewDemand svc view lease [RegionDemand held (coverageTile local)])
+  waitDrain (inspectModelSTM svc >>= \m → check (held `elem` map regionCoord (modelRegions m) && null (modelJobs m)))
+  okOf (clearViewDemand svc view)
+  closeView svc view

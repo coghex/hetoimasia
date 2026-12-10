@@ -625,7 +625,7 @@ receiptTables ∷ St → Int
 receiptTables st = arenaUse st - Map.size (stateRetiring st)
 
 -- | The bytes of the records the service itself holds for requests, each charged
--- its 'recordBytesOf' in the retained bank from admission to take, discard or
+-- its 'requestRecordBytes' in the retained bank from admission to take, discard or
 -- cancellation. Every request reserves one when it is admitted, because every
 -- request can come to hold a record the model does not charge (a result not yet
 -- taken, a wait to be admitted again), and the reservation is then simply kept.
@@ -633,7 +633,16 @@ receiptTables st = arenaUse st - Map.size (stateRetiring st)
 retainedRecordBytes ∷ St → Word64
 retainedRecordBytes st = held (stateRequests st) + held (stateGhosts st)
   where
-    held = Map.foldl' (\total req → if isDone req && reqModel req then total else total + recordBytesOf (reqCmd req)) 0
+    held = Map.foldl' (\total req → total + requestRecordBytes req) 0
+
+-- | What the service's own record of a request is charged in the retained bank now: nothing for a settled read whose record the
+-- model still charges; the one-region record for a settled regional snapshot, which keeps only its hold until it is taken or
+-- released; otherwise its command's 'recordBytesOf', a read's 384 from its admission until its answer is settled included.
+requestRecordBytes ∷ Req → Word64
+requestRecordBytes req
+  | isDone req && reqModel req = 0
+  | isDone req, CRegions {} ← reqCmd req = resultRecordBytes
+  | otherwise = recordBytesOf (reqCmd req)
 
 -- | Command slots the service holds for requests the model has no record of: a
 -- settled result not yet taken, and a pending open or attach.
@@ -709,7 +718,7 @@ limitRows config st =
       | isRegionalReq req = 1
       | waitingReadmission req = 1
       | otherwise = 0
-    recordOf req = if isDone req && reqModel req then 0 else recordBytesOf (reqCmd req)
+    recordOf = requestRecordBytes
     -- the receipt tables, enumerated from the holders: each live arena's table, and the table each pending or orphaned open is
     -- to create
     receiptHeld = receiptTableBytes * (w (Map.size (stateArenas st)) + w (length [() | ClaimPending _ ← Map.elems (stateNames st)]) + w (orphanOpens st))
@@ -1040,10 +1049,10 @@ decide editStep svc st rid = \case
       Just why → pure (Left (ShortRefused (RefusedInvalid why)))
       Nothing → case allocate (stateNextHold st) of
         Left refused → pure (Left (ShortRefused refused))
-        Right hid → case capacityRefusal config st True of
+        Right hid → case recordRefusal config st readRecordBytes of
           Just refusal → pure (Left (busyWhy refusal))
           Nothing
-            | retainedBankUse st + resultRecordBytes + reservation > configRetainedBytes config →
+            | retainedBankUse st + readRecordBytes + reservation > configRetainedBytes config →
                 pure (Left (ShortRefused (RefusedBusy BusyRetained)))
             | otherwise →
                 applyEvent svc (R.AcquireHold (HoldId hid) aid R.Copied regions) >>= \case
@@ -1133,7 +1142,6 @@ decide editStep svc st rid = \case
     -- A settled result that has not been taken occupies a command slot until it is
     -- (a removal's result no longer has a model record, so it is counted here):
     -- admission is busy once accepted commands and untaken results fill the slots.
-    slotRefusal producesRecord = pure (capacityRefusal config st producesRecord)
     leaseUse = leasesInUse st
     first' f = either (Left . f) Right
     -- A name is held in the name map, so it is bounded: nonempty, 256 characters.
@@ -1193,7 +1201,7 @@ decide editStep svc st rid = \case
       Right (lid, ls, aid, arena) → case demandFor (arenaSource arena) emptyChanges cmd of
         Left why → pure (Left (ShortFailed (SourceFailure (Text.pack why))))
         Right demands → do
-          outcome <- slotRefusal True >>= \case
+          outcome <- case recordRefusal config st (recordBytesOf cmd) of
             Just refusal → pure (Left refusal)
             Nothing → applyEvent svc (R.SubmitQuery rid aid (arenaRevision arena) demands)
           pure $ case outcome of

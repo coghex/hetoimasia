@@ -77,6 +77,7 @@ module Hetoimasia.Terrain.Runtime.Internal.Types
   , editedRecordBytes
   , editedUnits
   , replacementRecordBytes
+  , readRecordBytes
   , ReqPhase (..)
   , StagedRead (..)
   , stagedReadOf
@@ -809,11 +810,19 @@ data Cmd
     CConflicted
 
 -- | The accounted bytes the service's own record of a request holds, charged to the retained bank until it is taken, discarded
--- or cancelled: a one-region command record (for a request whether regions were edited, one that grows with the regions it
--- names, 'editedRecordBytes'), and the two-region one for every request about a replacement (of one cell or two,
--- in every state, its replay and its identity conflict), so that whatever the bank admits to commit it can admit to replay.
+-- or cancelled: a read's record ('readRecordBytes') for a cell, column, surface, knowledge or regional snapshot read until its
+-- answer is settled, a one-region command record for every other request (for a request whether regions were edited, one that
+-- grows with the regions it names, 'editedRecordBytes'), and the two-region one for every request about a replacement (of one cell
+-- or two, in every state, its replay and its identity conflict), so that whatever the bank admits to commit it can admit to replay.
+-- A settled read keeps no command ('CSettledRead'), and a settled regional snapshot's record, which keeps only its hold, is charged
+-- the one-region record by the request's phase, not here.
 recordBytesOf ∷ Cmd → Word64
 recordBytesOf = \case
+  CCell {} → readRecordBytes
+  CColumn {} → readRecordBytes
+  CSurface {} → readRecordBytes
+  CKnowledge {} → readRecordBytes
+  CRegions {} → readRecordBytes
   CReplace {} → replacementRecordBytes
   CSettledReplace → replacementRecordBytes
   COvertaken → replacementRecordBytes
@@ -849,6 +858,11 @@ editedRecordBytes units = commandRecordBytes (4 * fromIntegral units)
 -- | The record of a request about a replacement, the largest a replay needs.
 replacementRecordBytes ∷ Word64
 replacementRecordBytes = commandRecordBytes 2
+
+-- | The record of a cell, column, surface, knowledge or regional snapshot read, from its admission until its answer is settled:
+-- 128 bytes and two of the edited read's 128-byte units ('editedRecordBytes'), 384, whether its host settles directly or prepares.
+readRecordBytes ∷ Word64
+readRecordBytes = editedRecordBytes 2
 
 -- | Prepared work, tagged with the incarnation and revision it was built for. A read's staged answer is not kept here: it is kept in
 -- its request's phase ('ReqPhase').
@@ -1212,8 +1226,9 @@ data RequestCensus = RequestCensus !Int !Bool !Bool !Bool !Bool !Int !RecordKind
 
 -- | What kind of record the service holds for a request: about a replacement (pending, overtaken or settled), a receipt's
 -- replay or an identity conflict still waiting, a delivered replay not yet taken, a read of whether regions were edited (the
--- regions it is charged for, and whether its host prepares its settlement: its charge's inputs), or any other.
-data RecordKind = RecordOther | RecordReplacement | RecordReplay | RecordConflict | RecordDelivered | RecordEdited !Int !Bool
+-- regions it is charged for, and whether its host prepares its settlement: its charge's inputs), a cell, column, surface,
+-- knowledge or regional snapshot read (pending, staged or settled), or any other.
+data RecordKind = RecordOther | RecordReplacement | RecordReplay | RecordConflict | RecordDelivered | RecordEdited !Int !Bool | RecordRead
   deriving stock (Eq, Show)
 
 censusRegions ∷ RequestCensus → Int

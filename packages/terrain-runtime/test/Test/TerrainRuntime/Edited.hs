@@ -283,7 +283,7 @@ coherence =
         settleChecks svc
 
 -- | The read's own charge is its request's record alone: a bank with room for that and too little for a regional copy of the
--- same request still answers it.
+-- same request, whose record alone is a read's 384, still answers it.
 retainedBank ∷ Spec
 retainedBank =
   it "succeeds when the retained bank cannot hold a regional copy of the same request, and holds no copy or reservation" $ do
@@ -297,7 +297,9 @@ retainedBank =
     withService defaultConfig {configRetainedBytes = room} $ \svc → do
       lease ← setup svc
       bankHeld svc >>= (`shouldBe` base)
-      requestRegionSnapshot svc lease [edited'] >>= \refused → refusedWith refused `shouldBe` Just (RefusedBusy BusyRetained)
+      -- the regional copy is refused at the record check, which comes before its reservation's
+      let used = room - fromIntegral (chargeFor 1)
+      requestRegionSnapshot svc lease [edited'] >>= \refused → refusedWith refused `shouldBe` Just (RefusedBusy (BusyModel (BankFull StagingBank room used 384)))
       answer ← ask svc lease [edited']
       says answer [edited'] `shouldBe` [Just True]
       atomically (inspectRegionalSTM svc) >>= (`shouldBe` [])

@@ -241,6 +241,7 @@ test-suite terrain-runtime-tests
         Test.TerrainRuntime.ReadFootprint
         Test.TerrainRuntime.ReceiptFootprint
         Test.TerrainRuntime.Receipts
+        Test.TerrainRuntime.RecordCharge
         Test.TerrainRuntime.Replacements
         Test.TerrainRuntime.Runner
         Test.TerrainRuntime.Races
