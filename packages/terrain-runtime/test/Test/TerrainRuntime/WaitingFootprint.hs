@@ -16,9 +16,11 @@
 --
 -- Each example asserts the record's size against the staged-read design's bound for it, and apart from its size what it keeps: one
 -- form of delivery, the one its host selected; no demand, and no region demand or coverage map reachable from it; for a regional
--- snapshot, a command that names no region; and the engine's answer reached once. The comparison with the charge (the model's command
--- record, 128 bytes and 32 for each region the read demands, with the 160 bytes the service reserves in the retained bank for its own
--- record; a regional snapshot demands nothing of the model) is printed beside it and is not asserted.
+-- snapshot, a command that names no region; and the engine's answer reached once. The service reserves 384 bytes in the retained bank
+-- for its own record of the read. For a read whose record has a fixed size (a cell, a surface, what is known of a cell and a regional
+-- snapshot) the example asserts that the record keeps no more than that charge, the model's own charge not counted: the model's command
+-- record, 128 bytes and 32 for each region the read demands, pays for the model's record of the request. A column's record grows with
+-- the runs it answers; its comparison with the whole charge, the model's and the service's, is printed and is not asserted.
 module Test.TerrainRuntime.WaitingFootprint (spec) where
 
 import Control.Concurrent.STM
@@ -138,9 +140,13 @@ apart tag text = copy (drop tag (replicate tag ' ' <> text))
       x : xs → x : copy xs
 {-# NOINLINE apart #-}
 
--- | The service's record of a request, reserved in the retained bank: a one-region command record.
+-- | The service's record of a read, reserved in the retained bank until its answer is settled: 128 bytes and two 128-byte units.
 serviceRecordBytes ∷ Word64
-serviceRecordBytes = commandRecordBytes 1
+serviceRecordBytes = 128 + 2 * 128
+
+-- | Whether a case's record has a fixed size: every read but a column, whose record grows with the runs it answers.
+fixedSize ∷ Case → Bool
+fixedSize c = not (any ((== "Run") . fst) (caseAnswer c))
 
 -- | What a walk of a waiting record leaves out: the endpoint, the constants every record shares (a nullary constructor is one static
 -- closure, an air cell's and what is known of a cell's included), and a regional snapshot's backing, which its own reservation covers.
@@ -220,8 +226,10 @@ measured preparing c = withServiceUsing funded alwaysAdmitting noProbe $ \svc �
       modelCharge = sum [commandRecordBytes (fromIntegral n) | n ← demanded]
       serviceCharge = retained - base - backing
       charged = modelCharge + serviceCharge
-  -- the retained bank holds the service's record of the request, one command record, beside the backing
+  -- the retained bank holds the service's record of the request, a read's record, beside the backing
   serviceCharge `shouldBe` serviceRecordBytes
+  -- a record of a fixed size fits its service charge, the model's charge not counted
+  if fixedSize c then fromIntegral (retBytes walked) `shouldSatisfy` (<= serviceCharge) else pure ()
   printLine
     ( caseName c <> ", " <> (if preparing then "preparing" else "direct") <> ": waiting record and answer " <> show (retBytes walked)
         <> " B (bound " <> show (boundFor preparing c) <> " B) against " <> show charged <> " B charged (model " <> show modelCharge

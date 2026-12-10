@@ -107,16 +107,22 @@ removalStaging = 576
 -- result or record not charged elsewhere).
 resultRecord = 160
 
--- | The retained record of a request by its kind: everything about a replacement is charged 192, so that what commits can be
--- replayed.
-recordPrice ∷ RecordKind → Word64
-recordPrice = \case
+-- | The retained record of a cell, column, surface, knowledge or regional snapshot read until its answer is settled: 128 bytes
+-- and two 128-byte units.
+readRecord ∷ Word64
+readRecord = 128 + 2 * 128
+
+-- | The retained record of a request by its kind and whether it has settled: everything about a replacement is charged 192, so
+-- that what commits can be replayed; a read 'readRecord' until it settles, then, untaken (a regional snapshot's hold), 160.
+recordPrice ∷ Bool → RecordKind → Word64
+recordPrice settled = \case
   RecordReplacement → 192
   RecordReplay → 192
   RecordConflict → 192
   RecordDelivered → 192
   -- a read of whether regions were edited: 128 bytes and 128 for each region, and 128 more when its host prepares its settlement
   RecordEdited regions prepares → 128 + 128 * fromIntegral regions + (if prepares then 128 else 0)
+  RecordRead → if settled then resultRecord else readRecord
   RecordOther → resultRecord
 
 -- | The most a whole-cell removal can raise the payload of the segment it edits: a dense
@@ -376,7 +382,7 @@ disagreements h c =
     expectRetained =
       backingHeld
         + sumW (heldRegional h)
-        + sumW [recordPrice (hrRecord r) | r ← heldRequests h, not (hrSettled r && hrModelRecord r)]
+        + sumW [recordPrice (hrSettled r) (hrRecord r) | r ← heldRequests h, not (hrSettled r && hrModelRecord r)]
         + receiptTableBytes * (len [() | a ← heldArenas h, not (haRetiring a)] + fromIntegral (heldOpenings h))
     -- ===== END EXPECTED SIDE =====
     modelGrowth = sumW [g | (_, _, g) ← cRequests c]

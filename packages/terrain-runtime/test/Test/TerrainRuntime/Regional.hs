@@ -581,12 +581,12 @@ chargeSpec =
       armGate gate
       pending ← okOf (requestRegionSnapshot svc lease [region 5 5 (-1)])
       awaitReached gate
-      -- built, not settled: the reservation and the request's record are charged
+      -- built, not settled: the reservation and the request's record, a read's 384, are charged
       reserved ← atomically (inspectRegionalSTM svc)
       [(regionalChargeRegions c, regionalChargeReserved c, regionalChargeFootprint c, regionalChargeTaken c) | c ← reserved]
         `shouldBe` [(1, regionSnapshotReservation 1, Nothing, False)]
       (use, _, rows, _) ← accountsOf svc
-      use `shouldBe` base + regionSnapshotReservation 1 + 160
+      use `shouldBe` base + regionSnapshotReservation 1 + 384
       [(counted, held') | (name, counted, held') ← rows, name == "retained bank"] `shouldBe` [(use, use)]
       atomically (usageSTM svc) >>= (`shouldBe` [])
       disarmGate gate
@@ -778,9 +778,13 @@ pendingSpec = describe "a page that has not arrived" $ do
         host ← newHost True
         request ← okOf (regionsWith svc (hostEndpoint svc Nothing host) lease [region 5 5 (-1)])
         H.awaitReached held' 1
+        -- in flight: its reservation and its request's record, a read's 384, and the suite's account agrees
+        (inFlight, _, _, _) ← accountsOf svc
+        inFlight `shouldBe` base + regionSnapshotReservation 1 + 384
+        atomically (usageSTM svc) >>= (`shouldBe` [])
         cancel svc request >>= (`shouldBe` CancelWon)
         settledOf host >>= (`shouldBe` [Cancelled])
-        -- the outcome is decided; the build's read is still in flight, so its charges stay
+        -- the outcome is decided and the record's 384 has returned at once; the build's read is still in flight, so its reservation stays
         (use, regional, _, holds) ← accountsOf svc
         (use, map regionalChargeReserved regional, holds) `shouldBe` (base + regionSnapshotReservation 1, [regionSnapshotReservation 1], 1)
         H.openGate held'
@@ -1250,14 +1254,16 @@ ownershipSpec = describe "ownership" $ do
 settlementChargeSpec ∷ Spec
 settlementChargeSpec =
   it "charges a settled result nobody took its exact footprint and its request's record apart, and the headroom it gave back admits another" $ do
-    let record = 160
+    -- the request's record: a read's while it is pending, then, settled and untaken, the one that keeps only its hold
+    let pending = 384
+        untaken = 160
         reservation = regionSnapshotReservation 1
     -- what an arena over the definition holds of the retained bank, measured on a service of its own
     base ← withService defaultConfig $ \svc → do
       _ ← openWith svc (ground []) []
       (\(use, _, _, _) → use) <$> accountsOf svc
     -- room for one reservation and its record beside one settled result, never for two reservations
-    withService defaultConfig {configRetainedBytes = base + 2 * (reservation + record) - 1} $ \svc → guarded svc $ \taken → do
+    withService defaultConfig {configRetainedBytes = base + 2 * (reservation + pending) - 1} $ \svc → guarded svc $ \taken → do
       (_, lease) ← openWith svc (ground []) []
       accountsOf svc >>= \(use, _, _, _) → use `shouldBe` base
       -- each request is held built and staged, its reservation charged, until the example lets it settle
@@ -1266,7 +1272,7 @@ settlementChargeSpec =
       first ← okOf (regionsWith svc (hostEndpoint svc Nothing host) lease [region 5 5 (-1)])
       staged host
       settledOf host >>= (`shouldBe` [])
-      accountsOf svc >>= \(use, _, _, _) → use `shouldBe` base + reservation + record
+      accountsOf svc >>= \(use, _, _, _) → use `shouldBe` base + reservation + pending
       -- while the first holds its reservation, a second does not fit
       refusedWith <$> requestRegionSnapshot svc lease [region 5 5 (-1)] >>= (`shouldBe` Just (RefusedBusy BusyRetained))
       -- settled and NOT taken: its footprint and its request's record, each counted once
@@ -1276,14 +1282,14 @@ settlementChargeSpec =
       footprint `shouldSatisfy` (< reservation)
       map (\c → (regionalChargeFootprint c, regionalChargeTaken c)) <$> atomically (inspectRegionalSTM svc) >>= (`shouldBe` [(Just footprint, False)])
       accountsOf svc >>= \(use, _, rows, _) → do
-        use `shouldBe` base + footprint + record
+        use `shouldBe` base + footprint + untaken
         [(counted, held') | (name, counted, held') ← rows, name == "retained bank"] `shouldBe` [(use, use)]
       -- the headroom the reservation gave back admits a second request at once, held staged in turn
       host' ← newHost False
       second ← okOf (regionsWith svc (hostEndpoint svc Nothing host') lease [region 5 5 (-1)])
       staged host'
       settledOf host' >>= (`shouldBe` [])
-      accountsOf svc >>= \(use, _, _, _) → use `shouldBe` base + footprint + record + reservation + record
+      accountsOf svc >>= \(use, _, _, _) → use `shouldBe` base + footprint + untaken + reservation + pending
       -- the first is taken: its record returns, its footprint moves to its holder
       atomically (takeSTM svc first) >>= (`shouldBe` Taken)
       -- a taken borrow is its holder's, not held for the request
