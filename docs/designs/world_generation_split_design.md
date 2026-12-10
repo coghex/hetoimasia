@@ -28,7 +28,7 @@ concrete precondition
 - [x] WGS-15. Let hidden space that becomes known ask for the chunks above and below it — [#862]
 - [ ] WGS-9. Move the terrain kernel's suites onto function ground
 - [x] WGS-16. Pack a generated chunk into a small, stated number of bytes — [#871]
-- [ ] WGS-17. Charge held and waiting chunks in the residency model
+- [x] WGS-17. Charge held and waiting chunks in the residency model — [#872]
 - [ ] WGS-4. Open, read and load an arena over a generator
 - [ ] WGS-13. Run the reveal chain when a chunk loads
 - [ ] WGS-5. Edit generated ground
@@ -1196,6 +1196,10 @@ for the manager's ordering:
 - **Open questions:** `None`
 
 ### WGS-17. Charge held and waiting chunks in the residency model
+
+> Filed as #872. The chunk figure is a limit (`specChunkBytes`, default
+> `maxPackedChunkBytes`); zero means no arena holds chunks. An edit's chunks
+> stay with WGS-5.
 
 - **Outcome:** the pure residency model accounts a function arena's chunks:
   reserved while generated and waiting, charged at their packed bytes while
