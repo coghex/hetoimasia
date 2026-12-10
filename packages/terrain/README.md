@@ -437,8 +437,7 @@ fixed and conservative; it is an admission figure, not heap or process memory:
 
 Counts are taken by traversals that stop one past a bound, and the total is an
 `Integer`, so a limit is decided before any record is validated or stored and an
-oversized or endless definition costs work bounded by the limit. Each bound is
-tested accepting exactly at the limit and refusing one past it.
+oversized or endless definition costs work bounded by the limit.
 
 ## Queries
 
@@ -1687,11 +1686,9 @@ and the live offload protocol (TRA-4) are not here.
 
 ### Growth
 
-Absolute depth and gap width do not cause proportional allocation or traversal.
-The routine suite proves it with structural counts (known segments and cells)
-and by measuring allocation at two widely separated depths and gap widths with
-`GHC.Stats`, which separates a change in growth rate from a constant factor; no
-wall-clock threshold is asserted.
+The routine suite counts the known segments and cells of four demands as far
+as 2^60 levels apart: each makes its own segment, and no cell between them is
+materialized.
 
 ### Measurement
 
@@ -2211,8 +2208,9 @@ unavailable, never air), and tie portals back to point and ray results. The sour
 storage and query examples compare the library with an independent naive model
 (`Test.Terrain.Model`) that scans every record for every level and shares no code
 with the library, and with literals; the encoding examples assert the approved
-payload table. The suite is built with `-with-rtsopts=-T` for the growth
-examples, and an example that finds the statistics disabled fails. No example's
+payload table. The suite is built with `-with-rtsopts=-T` for the allocation
+checks of the connectivity bounds and discovery examples, which read the
+runtime's statistics; an example that finds them disabled fails. No example's
 expected value is produced by the code it checks. `Test.Support.ExternalClient`
 compiles a client outside the package: three must link and run, and every attempt
 to name a private constructor, forge a value from one, rewrite a validated limit or
