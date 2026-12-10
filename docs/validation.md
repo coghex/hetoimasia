@@ -310,33 +310,50 @@ tile identity and its range `[-2^62, 2^62 - 1]`, refused at and just outside bot
 ends without wrapping; exact translation and differences; floor-division region
 and local decomposition of 16 × 16 columns and 32-level regions across the
 negative seams, at the extremes and as a round trip; whole-cell cutaway levels;
-the 16-shape catalog, with the identities 0 and 15 and NS and EW kept distinct,
-unsupported identities refused, exact quarter turns and the view-facing
-selection that leaves world identities unchanged; the canonical unit-cell
-solid of every shape against an independently authored vertex and face matrix in
-all four facings (identity 15 the central half-height peak, not a flat alias of
-identity 0), its face coverage, point membership, and ray and segment
-intersection with their edge, vertex and in-plane tie-breaking and the refusal of
-non-finite or zero-length input; and the exact empty components and portals of
-every shape on the six cell faces (TRA-13): all 16 identities in all four
-orientations against an independent area table and height-rule oracle, the area
-neighbors share integrated independently, positive-area overlap told from equal
-areas and from edge-only or point-only contact, diagonal paths and their sealed
-and unavailable-tile controls in every orientation at placements across chunk,
-vertical-region and negative seams and at the range ends, and the retained
-original N/E reference-defect fixture. It also runs the layered source and its
-storage (TRA-2): a definition validated whole before it is exposed, with every
-half-open endpoint tested at the exact boundary, one past it and at the lower
-limit, and the 256 KiB, 8,192-authored-run and 4,095-material bounds each
-accepted exactly at the limit and refused one past it; cell, complete
-column-range and highest-occupied queries over the source plus retained removals,
-compared with an independent naive model, with range answers refused rather than
-truncated at 8,192 levels and 1,024 runs; canonical retained removals; the packed
-12-bit palette and 16-bit cell; the uniform, runs and dense segment encodings at
-the payloads of the approved table and on both sides of the run/dense threshold;
-sparse resident detail that materializes exactly the requested cells and
-reconstructs from source plus all retained removals across discard cycles and
-demand orders; and allocation at two widely separated depths and gap widths. It
+the checked corner mask, 0 to 15, with 0 air, an unsupported mask refused and
+each of the 15 occupied masks its own shape key, exact quarter turns and the
+view-facing selection that leaves world keys unchanged; the canonical solid of
+every key, its faces, side coverage, point membership, and ray and segment
+contact with their edge, vertex and in-plane tie-breaking and the refusal of
+non-finite or zero-length input; the folded surface height, convex pieces and
+external facets of every key against a translation of the approved reference;
+and the exact empty components and openings of every corner mask on the six
+cell faces (TRA-13): all four orientations against a hand table of areas and a
+height-rule oracle, the area neighbors share integrated independently,
+positive-area overlap told from equal areas and from edge-only or point-only
+contact, diagonal paths and their sealed and unavailable-tile controls in every
+orientation at placements across chunk, vertical-region and negative seams and
+at the range ends, and the retained original N/E reference-defect fixture. It
+also runs function ground, the source a pure function states and its caller
+reads from the packed chunks it holds: making a source and packing a chunk with
+their refusals, reads of held chunks with and without retained changes and the
+chunk each read asks for, the pockets of covered air, discovery over a function
+source, processing a chunk, and the size a packed chunk is charged. Over
+function ground or over no ground at all, it runs complete column-range and
+highest-occupied queries, at the top of the supported levels too, refused
+rather than truncated at 8,192 levels and at the returned-run limit, compared
+with an independent naive model over random function ground and random
+removals; the material identifier's 64-byte UTF-8 bound and its refused
+characters, and the checked interval's endpoints at the exact boundary and one
+past it; retained changes built from runs and intervals (a mask run read with
+each level's own material and as air over air, which narrowings are valid,
+merging and the refusal to merge an exact cell, the runs listed as removed, the
+charges of air, mask and exact runs, an overlay rebuilt from the runs it
+reports, and the highest-occupied read of a run list against its overlay); the
+packed form of an overlay against its map form; the 12-bit palette and the
+17-bit tagged packed cell; the uniform, runs and dense segment encodings at the
+payloads of the approved table and on both sides of the run/dense threshold;
+and sparse resident detail that materializes exactly the requested cells,
+leaves the gap between widely separated demands unmaterialized, patches one
+resident cell, and reconstructs from ground plus all retained removals across
+discard cycles, against the model. Some examples still stand on the frozen
+recipe (layers and patches) until the slice of #841 that moves or deletes them:
+discovery over a recipe in the main and region discovery modules and in the
+four agreement examples of the corner-admission module (WGS-19), in the
+narrowing and replacement discovery modules (WGS-20), and in the closure
+module, with source connectivity, its bounds and the last recipe checks
+(WGS-21), among them the opacity module's check that a recipe refuses a
+duplicate material and the two recipe-built examples of processing a chunk. It
 also runs the pure residency and admission model (TRA-3) with controlled events
 and no thread, sleep or deadline, recomputing every ledger from the model's
 records after each step: validated limits (the approved defaults; zero, negative
@@ -357,7 +374,7 @@ protection by change generation and failure, retained-edit exhaustion that still
 allows reads, and arena retirement; unsupported region keys at the boundary of
 each axis; checked
 arithmetic and identity boundaries; repeated edit, handoff, evict and reconstruct
-cycles over the real TRA-2 values; and a randomized event property of the
+cycles over real resident detail and retained changes on function ground; and a randomized event property of the
 structural invariants. A client compiled outside the package shows its checked
 constructors, validated limits, model state and private modules unreachable,
 including through record update. It is mandatory but outside the floor, like `test.math`, and
