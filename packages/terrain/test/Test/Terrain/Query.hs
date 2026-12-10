@@ -7,6 +7,7 @@
 module Test.Terrain.Query (spec) where
 
 import Control.Exception (evaluate)
+import Control.Monad (forM_)
 import Hetoimasia.Terrain.Cell
 import Hetoimasia.Terrain.Changes
 import Hetoimasia.Terrain.Coordinate (axisValue)
@@ -30,6 +31,25 @@ mustChanges = either (error . show) id . changesFromIntervals limitless
 -- top: the top chunk of the supported levels. The sky level and the highest level are one past the highest supported level.
 summit ∷ F.Gen
 summit = cellGen "corner 3 on the four highest supported levels" (topEnd - 32) topEnd (\_ _ → topEnd) (\_ _ z → if z >= highest - 3 then Just (Stone, 3) else Nothing)
+
+-- | One level of dirt in four from level 0 (corner 15 at every level divisible by 4, air between), up to the sky at
+-- level 4,096. Below level 0 is stone.
+quarter ∷ F.Gen
+quarter = cellGen "one level of dirt in four" 0 4096 (\_ _ → 4096) (\_ _ z → if z `mod` 4 == 0 then Just (Dirt, 15) else Nothing)
+
+-- | Ground across the whole supported width: corner 12 of dirt on the two lowest supported levels but air at the lowest
+-- level of column 0, corner 15 of moss on the two highest but grass at the highest level of column 0, and air between.
+extremesCell ∷ Integer → Integer → Integer → Maybe (Mat, Int)
+extremesCell x _ z
+  | z < lowest + 2 = if x == 0 && z == lowest then Nothing else Just (Dirt, 12)
+  | z >= highest - 1 = Just (if x == 0 && z == highest then Grass else Moss, 15)
+  | otherwise = Nothing
+
+extremes ∷ F.Gen
+extremes = cellGen "dirt at the bottom of the supported levels and moss at the top" lowest topEnd (\_ _ → topEnd) extremesCell
+
+extremesStated ∷ Stated
+extremesStated = Stated lowest topEnd "stone" (\_ _ → topEnd) (\x y z → fmap (\(m, k) → (F.matName m, k)) (extremesCell x y z))
 
 -- | The chunk of 'summit' that holds the highest supported level of column (0, 0).
 summitChunk ∷ (Integer, Integer, Integer)
@@ -58,6 +78,13 @@ rangeSpec = describe "column ranges" $ do
       ask 0 8192 `shouldSatisfy` either (const False) (either (const False) (const True))
       ask 0 8193 `shouldBe` Right (Left (RangeTooLarge 8193 8192))
       ask lowest topEnd `shouldBe` Right (Left (RangeTooLarge 9223372036854775808 8192))
+  it "returns exactly 1,024 runs and refuses 1,025" $
+    -- the first 2,048 levels hold 512 solid and 512 air runs; level 2,048 adds a 513th solid run and so a 1,025th
+    onHeld quarter [(0, 0, rz) | rz ← [0 .. 64]] $ \h → do
+      let ask limits hi = columnRuns limits h emptyChanges (F.col 0 0) (rng 0 hi)
+      fmap (fmap length) (ask defaultQueryLimits 2048) `shouldBe` Right (Right 1024)
+      ask defaultQueryLimits 2049 `shouldBe` Right (Left (TooManyRuns 1024))
+      ask QueryLimits {limitReturnedRuns = 1023, limitRangeLevels = 8192} 2048 `shouldBe` Right (Left (TooManyRuns 1023))
   it "does not wrap a returned-run limit of maxBound into an empty answer" $
     -- levels 15 to 25 are above the flat function's sky level, 11: air, read from no chunk
     onHeld F.flat [] $ \h → do
@@ -90,12 +117,21 @@ removalSpec = describe "removals" $
 -- | Random function ground, random removals and the queries over them, all compared with the naive model reading the
 -- ground as plain data.
 modelSpec ∷ Spec
-modelSpec = describe "against the independent model" $
+modelSpec = describe "against the independent model" $ do
   it "agrees on every cell, range and surface of random function ground with random removals" $
     withNumTests 300 $ property $ forAll genScenario $ \(drawn, cells) →
       let changes = mustChanges [(mustColumn x y, mustRange z (z + 1)) | (x, y, z) ← cells]
           removals = [(x, y, z, z + 1) | (x, y, z) ← cells]
        in onHeld (drawnGen drawn) [(0, 0, -1), (0, 0, 0)] $ \h → agrees h (drawnStated drawn) changes removals
+  it "agrees through the extremes of the supported range" $
+    onHeld extremes [F.regionOf 0 0 lowest, F.regionOf 0 0 highest] $ \h → do
+      let removals = [(0, 0, highest, topEnd), (0, 0, lowest + 1, lowest + 2)]
+          changes = mustChanges [(mustColumn x y, mustRange lo hi) | (x, y, lo, hi) ← removals]
+      forM_ [(x, z) | x ← [0, 1], z ← [lowest, lowest + 1, lowest + 2, highest - 2, highest - 1, highest]] $ \(x, z) →
+        fmap fromCell (cellAt h changes (tile x 0 z)) `shouldBe` Right (statedCell extremesStated removals (x, 0, z))
+      forM_ [0, 1] $ \x →
+        fmap (fmap occupant) (highestOccupied h changes (F.col x 0)) `shouldBe` Right (statedTop extremesStated removals x 0)
+      fmap (fmap occupant) (highestOccupied h changes (F.col 0 0)) `shouldBe` Right (Just (highest - 1, ("moss", 15)))
 
 -- | The columns of the random ground.
 drawnColumns ∷ [(Integer, Integer)]

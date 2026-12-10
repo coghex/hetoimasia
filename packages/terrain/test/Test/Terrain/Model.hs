@@ -192,4 +192,5 @@ statedTop st removals x y =
     [] → Nothing
   where
     top = min (stSky st x y) (stHighest st) - 1
-    bottom = minimum ((stLowest st - 1) : [lo - 1 | (rx, ry, lo, _) ← removals, rx == x, ry == y])
+    -- no level below the lowest supported level exists to answer
+    bottom = max lowest (minimum ((stLowest st - 1) : [lo - 1 | (rx, ry, lo, _) ← removals, rx == x, ry == y]))

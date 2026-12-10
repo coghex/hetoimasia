@@ -106,6 +106,14 @@ spec = describe "the packed form of an overlay" $ do
             packed = either (error . show) id (packChanges palette runs)
          in held (\h → answers h packed === answers h map') .&&. packed === map' .&&. map' === packed .&&. packed === packed
               .&&. show packed === show map' .&&. (null runs .||. packChanges palette (drop 1 runs) =/= Right map')
+  modifyMaxSuccess (const 100) $
+    prop "answers a column from its runs given as a list as it does from their overlay, refusals included" $
+      forAll genRuns $ \runs →
+        let overlay = either (error . show) id (changesFromRuns limit runs)
+            asked = [(c, over, limits) | c ← columns, over ← [range (-4) 40, range 3 7], limits ← [defaultQueryLimits, QueryLimits 2 8192, QueryLimits 8 3]]
+         in held $ \h →
+              [columnRunsOf limits h c over [(r, run) | (c', r, run) ← runs, c' == c] | (c, over, limits) ← asked]
+                === [columnRuns limits h overlay c over | (c, over, limits) ← asked]
   it "limits the joined runs of a column given as a list, across a material boundary and a gathered boundary that reads the same" $ do
     let c = column 0 0
         corner m = either (error . show) id (mkCornerMask m)

@@ -51,7 +51,15 @@ spec = describe "Exact replacement cells" $ do
   accountingSpec
 
 contractsSpec ∷ Spec
-contractsSpec = describe "removal, narrowing and merging over exact cells" $
+contractsSpec = describe "removal, narrowing and merging over exact cells" $ do
+  it "lists as removed only the levels that read air, never a level that reads solid" $ do
+    let mixed = runsAt [(0, 1, Tagged ReplaceAir), (1, 2, Exact (corner "c" 13)), (20, 21, Exact (corner "c" 13))]
+        inGap = runsAt [(20, 21, Exact (corner "c" 13))]
+    removedIntervals mixed (mustColumn 0 0) `shouldBe` [mustRange 0 1]
+    removedColumns mixed `shouldBe` [mustColumn 0 0]
+    removedIntervals inGap (mustColumn 0 0) `shouldBe` []
+    removedColumns inGap `shouldBe` []
+    replacedColumns inGap `shouldBe` [mustColumn 0 0]
   it "refuses to merge an overlay that holds an exact cell, and merges the others as before" $ do
     let inGap = runsAt [(20, 21, Exact (corner "b" 15))]
         tagged = runsAt [(2, 3, Tagged (ReplaceMask (mask 12)))]
