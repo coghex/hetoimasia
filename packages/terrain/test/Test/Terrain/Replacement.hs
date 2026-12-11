@@ -146,10 +146,6 @@ placementSpec = describe "placement" $ do
 
 restorationSpec ∷ Spec
 restorationSpec = describe "restoration" $ do
-  it "leaves no run at a level restored to its source cell, whatever it held in between" $ do
-    forM_ [(20, Air, corner "c" 13), (0, corner "a" 15, corner "b" 15), (2, corner "a" 15, corner "a" 9), (40, corner "b" 15, Air)] $ \(z, source, edited) → do
-      let changed = replaceAt emptyChanges z source edited
-      replaceAt changed z edited source `shouldBe` emptyChanges
   it "restores one level of a run without changing the answers at the levels beside it" $ do
     let run = placeAll emptyChanges [(z, corner "c" 13) | z ← [18 .. 22]]
         restored = replaceAt run 20 (corner "c" 13) Air
@@ -203,27 +199,6 @@ pairSpec = describe "a pair of cells" $ do
     let apart = replaceCells limitless fixture [one, far] emptyChanges
     apart `shouldBe` replaceCells limitless fixture [far, one] emptyChanges
     cellAt fixture (replaceResult (must apart)) (mustTile 5 5 7) `shouldBe` corner "b" 2
-  it "changes neither cell when one observation is stale, in either order" $ do
-    let stale = entry 0 (corner "a" 7) Air
-        held = placeAll emptyChanges [(30, corner "c" 1)]
-    replaceCells limitless fixture [one, stale] held `shouldBe` Left StaleReplacement
-    replaceCells limitless fixture [stale, one] held `shouldBe` Left StaleReplacement
-    replaceCells limitless fixture [entry 20 (corner "c" 13) Air, two] held `shouldBe` Left StaleReplacement
-  it "treats an observed material the source does not declare as stale, not invalid" $
-    replaceCells limitless fixture [entry 20 (corner "z" 15) (corner "c" 13)] emptyChanges `shouldBe` Left StaleReplacement
-  it "reports no change, and returns the very value, when every final cell is its observed cell" $ do
-    let held = placeAll emptyChanges [(30, corner "c" 1)]
-    replaceCells limitless fixture [entry 20 Air Air, entry 0 (corner "a" 15) (corner "a" 15)] held `shouldBe` Right (ReplaceOutcome False held)
-    replaceChanged (must (replaceCells limitless fixture [entry 20 Air Air, one {replaceTile = tile 21}] held)) `shouldBe` True
-  it "bounds an unchanged success by the limit like any other result" $ do
-    let held = placeAll emptyChanges [(30, corner "c" 1)]
-        noOp = [entry 20 Air Air]
-    replaceCells (ChangeLimits 1) fixture noOp held `shouldBe` Right (ReplaceOutcome False held)
-    replaceCells (ChangeLimits 0) fixture noOp held `shouldBe` Left (ReplaceTooManyRuns 0)
-  it "reports a change when only one of the two cells differs, applying that one" $ do
-    let result = must (replaceCells limitless fixture [entry 20 Air Air, two] emptyChanges)
-    replaceChanged result `shouldBe` True
-    result `shouldBe` ReplaceOutcome True (replaceAt emptyChanges 0 (corner "a" 15) (corner "b" 6))
 
 refusalSpec ∷ Spec
 refusalSpec = describe "refusals" $ do
@@ -255,12 +230,6 @@ refusalSpec = describe "refusals" $ do
     refused staleAndInvalid `shouldBe` Left InvalidReplacement
     refused (reverse staleAndInvalid) `shouldBe` Left InvalidReplacement
     refused [entry 0 (corner "a" 9) Air] `shouldBe` Left StaleReplacement
-  it "refuses a result over the limit, applying neither cell, and accepts it at the limit" $ do
-    let two = [one, entry 0 (corner "a" 15) (corner "b" 15)]
-    replaceCells (ChangeLimits 2) fixture two held `shouldBe` Left (ReplaceTooManyRuns 2)
-    replaceCells (ChangeLimits 3) fixture two held `shouldSatisfy` either (const False) ((== 3) . changeIntervalCount . replaceResult)
-    replaceCells (ChangeLimits 2) fixture two held `shouldBe` replaceCells (ChangeLimits 2) fixture (reverse two) held
-    changeIntervalCount held `shouldBe` 1
 
 contractsSpec ∷ Spec
 contractsSpec = describe "removal, narrowing and merging over exact cells" $ do

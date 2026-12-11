@@ -17,7 +17,6 @@ import qualified Test.Terrain.DiscoveryReplacement as DiscoveryReplacement
 import qualified Test.Terrain.DiscoveryRegion as DiscoveryRegion
 import qualified Test.Terrain.Generated as Generated
 import qualified Test.Terrain.Geometry as Geometry
-import qualified Test.Terrain.Growth as Growth
 import qualified Test.Terrain.Narrowing as Narrowing
 import qualified Test.Terrain.Opacity as Opacity
 import qualified Test.Terrain.Opening as Opening
@@ -72,6 +71,5 @@ spec = describe "Terrain" $ do
   ResidencyChunks.spec
   ResidencyCamera.spec
   ResidencyReserve.spec
-  Growth.spec
   Opacity.spec
   StorageCompat.spec

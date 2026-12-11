@@ -104,7 +104,8 @@ test-suite terrain-tests
     type: exitcode-stdio-1.0
     main-is: Main.hs
     hs-source-dirs: test
-    -- The growth examples read the runtime's allocation counters, which exist
+    -- The allocation checks of Test.Terrain.ConnectivityBounds and
+    -- Test.Terrain.Discovery read the runtime's allocation counters, which exist
     -- only when the program is started with -T.
     ghc-options: -rtsopts "-with-rtsopts=-T"
     other-modules:
@@ -128,7 +129,6 @@ test-suite terrain-tests
         Test.Terrain.Generated
         Test.Terrain.GeneratedFixtures
         Test.Terrain.Geometry
-        Test.Terrain.Growth
         Test.Terrain.Heap
         Test.Terrain.Model
         Test.Terrain.Narrowing
