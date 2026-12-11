@@ -912,9 +912,10 @@ cameraSpec = describe "camera demand is latest-value state" $ do
       other → expectationFailure (show other)
     sort (map jobRegion (modelJobs m2)) `shouldBe` [reg 0 0 0, reg 5 0 0]
   it "admits what fits, keeps the rest as coalesced pending demand and reserves nothing for it" $ do
-    -- 1,782 resident bytes: 974 stay for explicit requests, so camera jobs in flight may
-    -- reserve 808 (two 404-byte jobs). Four regions are named.
-    m0 ← opened (limitsWith $ \x → x {specResidentBytes = 1782, specStagingBytes = 8192, specCameraRegions = 64})
+    -- 1,948 resident bytes: 974 stay for explicit requests, so the camera's count may reach
+    -- 974: two fresh regions, each with a one-cell job, at 339 + 404 - 256 = 487. Four
+    -- regions are named.
+    m0 ← opened (limitsWith $ \x → x {specResidentBytes = 1948, specStagingBytes = 8192, specCameraRegions = 64})
     let four = [demand (reg i 0 0) (cell 0 0 0) | i ← [0 .. 3]]
     (m1, set) ← stepOk m0 (SetCameraDemand (ViewId 1) a1 four)
     case reportDecision set of
@@ -927,8 +928,8 @@ cameraSpec = describe "camera demand is latest-value state" $ do
     -- jobs are still in flight.
     (m2, idle) ← stepOk m1 Service
     reportDecision idle `shouldBe` Serviced []
-    -- One completes; its reservation is no longer out of explicit reach, so the next
-    -- region, and only that one, is admitted.
+    -- One completes; its region no longer counts, so the next region, and only that one,
+    -- is admitted.
     m3 ← stepsOk m2 [Dispatch, JobCompleted (JobId 0) oneCellCost 0]
     (m4, next) ← stepOk m3 Service
     case reportDecision next of
@@ -989,12 +990,13 @@ cameraSpec = describe "camera demand is latest-value state" $ do
     m3 ← stepsOk m2 [Dispatch, JobCompleted (JobId 1) oneCellCost 0]
     (m4, committed) ← stepOk m3 (RemovalCommitted (RequestId 1) (Revision 1) 72 0)
     -- The commit reports the running job; it is cancelling, still holding its slot,
-    -- scratch and reservation until the owner acknowledges.
+    -- scratch and the rest of its reservation until the owner acknowledges: the removal's
+    -- load gave the region its first detail, so the job returned the region's record.
     reportDecision committed `shouldBe` Committed (Revision 1) 0 [OwnerView (ViewId 1)] [] [JobId 0]
     map jobPhase (modelJobs m4) `shouldBe` [JobCancellingPhase]
     -- (Staging holds the view's 192-byte description: its interest went with the work, and
     -- its region is pending again.)
-    ledgersOf m4 `shouldBe` Ledgers (338, 404) (72, 0) (192, 360)
+    ledgersOf m4 `shouldBe` Ledgers (338, 404 - 256) (72, 0) (192, 360)
     (m5, acked) ← stepOk m4 (JobAcknowledged (JobId 0))
     reportDecision acked `shouldBe` Discarded (JobId 0)
     modelJobs m5 `shouldBe` []
@@ -1003,11 +1005,12 @@ cameraSpec = describe "camera demand is latest-value state" $ do
     -- Extent 2 x 1 x 1. A: one cell (reserves 404, stores 338). B: two cells in two
     -- columns (reserves 256 + 96 + 2 x 100 = 552, stores 420). Two regions of this
     -- extent need 2 x (422 + 296) = 1,436 resident bytes for explicit work, and the two
-    -- jobs in flight (956) fit beside it.
+    -- regions in flight, each at its stored maximum with its job's cells (2 x 422 + 148 +
+    -- 296 = 1,288), fit beside it.
     let regionA = demand (reg 0 0 0) (cell 0 0 0)
         regionB = demand (reg 1 0 0) (coverageUnion (cell 0 0 0) (cell 1 0 0))
         costB = Cost 2 2 4
-        mixed = limitsWith $ \x → x {specResidentBytes = 2392, specStagingBytes = 4096, specLoadJobs = 4, specExtentX = 2, specCameraRegions = 64}
+        mixed = limitsWith $ \x → x {specResidentBytes = 2724, specStagingBytes = 4096, specLoadJobs = 4, specExtentX = 2, specCameraRegions = 64}
     forM_ [([regionA, regionB], [oneCellCost, costB]), ([regionB, regionA], [costB, oneCellCost])] $ \(order, costs) → do
       m0 ← opened mixed
       (m1, set) ← stepOk m0 (SetCameraDemand (ViewId 1) a1 order)
@@ -1111,10 +1114,12 @@ cameraSpec = describe "camera demand is latest-value state" $ do
     -- View 1 holds an interest in resident region 0 and a borrower holds it too.
     -- Replacing the demand with [region 2 (new), region 0] keeps that interest, holds
     -- a 256-byte description and takes region 2's interest and 259 bytes of scratch;
-    -- in the tiny configuration this is accepted whole and completes.
+    -- in the tiny configuration this is accepted whole and completes. The camera's count
+    -- is then the held region at its stored maximum (339) and region 2 with its job (339 +
+    -- 404 - 256 = 487): 826, the camera share beside the 974 kept for explicit work.
     let regionN = demand (reg 2 0 0) (cell 0 0 0)
         regionR = demand (reg 0 0 0) (cell 0 0 0)
-    m0 ← opened (limitsWith $ \s → s {specResidentBytes = 1750, specHoldRegions = 1, specCameraRegions = 64})
+    m0 ← opened (limitsWith $ \s → s {specResidentBytes = 1800, specHoldRegions = 1, specCameraRegions = 64})
     m1 ← loadCell m0 1 (reg 0 0 0) (cell 0 0 0) >>= \m → withdraw m 1
     m2 ← fst <$> stepOk m1 (SetCameraDemand (ViewId 1) a1 [regionR])
     (m3, holdRes) ← stepOk m2 (AcquireHold (HoldId 1) a1 Borrow [reg 0 0 0])
@@ -1150,8 +1155,9 @@ cameraSpec = describe "camera demand is latest-value state" $ do
     (_, failed) ← stepOk m1 (JobFailed (JobId 0))
     reportDecision failed `shouldBe` JobFailedFor (JobId 0) [OwnerRequest (RequestId 1), OwnerRequest (RequestId 2)] [] [JobId 1]
   it "admits a zoom-out sized demand partially, nearest first, never invalid, and an explicit request still takes what it needs" $ do
-    -- 1,782 resident bytes: 974 stay for explicit work, so camera jobs in flight reserve
-    -- at most 808. The camera names 40 regions, nearest first.
+    -- 1,782 resident bytes: 974 stay for explicit work, so the camera's count is at most
+    -- 808, and a fresh region with a one-cell job counts 339 + 148 = 487: one fits, not
+    -- two. The camera names 40 regions, nearest first.
     let far = [demand (reg i 0 0) (cell 0 0 0) | i ← [0 .. 39]]
         nearest = [reg i 0 0 | i ← [0 .. 39]]
         limits = limitsWith $ \x → x {specResidentBytes = 1782, specStagingBytes = 8192, specLoadJobs = 6, specCameraRegions = 64}
@@ -1159,11 +1165,11 @@ cameraSpec = describe "camera demand is latest-value state" $ do
     m0 ← opened limits
     (m1, set) ← stepOk m0 (SetCameraDemand (ViewId 1) a1 far)
     case reportDecision set of
-      CameraSet admitted waiting _ _ _ _ _ → (map (map snd . admissionJobs) admitted, waiting) `shouldBe` ([[reg 0 0 0], [reg 1 0 0]], [reg i 0 0 | i ← [2 .. 39]])
+      CameraSet admitted waiting _ _ _ _ _ → (map (map snd . admissionJobs) admitted, waiting) `shouldBe` ([[reg 0 0 0]], [reg i 0 0 | i ← [1 .. 39]])
       other → expectationFailure (show other)
     -- Nothing is refused or reserved for the rest, and the camera still leaves explicit
     -- work its staging.
-    map viewPending (modelViews m1) `shouldBe` [[reg i 0 0 | i ← [2 .. 39]]]
+    map viewPending (modelViews m1) `shouldBe` [[reg i 0 0 | i ← [1 .. 39]]]
     let staging = bankLedger m1 StagingBank
     (ledgerLimit staging - ledgerOccupied staging - ledgerReserved staging) `shouldSatisfy` (>= limitExplicitStagingBytes limits)
     -- The owner works through everything: the camera fills what the bank holds, nearest

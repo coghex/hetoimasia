@@ -55,8 +55,10 @@
 -- region job. A unit is funded in full at that moment, from free capacity plus
 -- an eviction set chosen and committed in the same step; it is never refused
 -- afterwards, and a unit that is not admitted holds nothing. A job funded by
--- committed victims waits only for those victims' 'VictimReleased' events
--- ('JobWaiting'), then becomes queued. A victim cannot regain an interest.
+-- committed victims waits for those victims' 'VictimReleased' events
+-- ('JobWaiting'), then becomes queued; a reservation the model returns to it (its
+-- region's record, its chunk figure) comes off the bytes it awaits first, so it can
+-- also be queued before a victim reports. A victim cannot regain an interest.
 -- Admission reserves the byte credits a job needs but takes no load-job slot: a
 -- queued job waits for dispatch capacity, and a 'LoadJobSlot' is held from
 -- 'Dispatch' until the owner reports the job's completion ('JobCompleted'),
@@ -82,9 +84,15 @@
 -- an interest; if some of its cells are not, a job covers exactly those cells,
 -- so no cell is loaded twice and the cells between disjoint demands are never
 -- filled. Canceling an interest cancels a job only when no other interest
--- intersects it; a running job that nobody needs is marked cancelling and keeps
--- its scratch and resident reservation until its completion or acknowledgement
--- is reported, and its result is dropped.
+-- intersects it; a running job that nobody needs is marked cancelling, and its
+-- result is dropped. Its slot, its scratch and the rest of its resident reservation
+-- stay charged until its completion or acknowledgement is reported; two reservations
+-- can return earlier, each if it holds it: the region's record when the region gets
+-- its first detail, and the chunk figure when the chunk is held.
+--
+-- A job that loads cells into a region with no detail reserves the region's record
+-- (256 bytes) with them. The record is charged once: the completion that gives the
+-- region its first detail returns every other job's reservation for it there.
 --
 -- A demand may ask for its region's generated chunk ('demandChunk'), an entry of
 -- a camera description included, except under limits whose chunk figure is zero,

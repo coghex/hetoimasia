@@ -145,6 +145,7 @@ test-suite terrain-tests
         Test.Terrain.ResidencyCycle
         Test.Terrain.ResidencyOracle
         Test.Terrain.ResidencyProperty
+        Test.Terrain.ResidencyReserve
         Test.Terrain.ResidencySupport
         Test.Terrain.Resident
         Test.Terrain.Segment
