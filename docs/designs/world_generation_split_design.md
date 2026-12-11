@@ -29,7 +29,7 @@ concrete precondition
 - [x] WGS-15. Let hidden space that becomes known ask for the chunks above and below it — [#862]
 - [x] WGS-9. Keep the read, change and resident-detail examples that matter on function ground — [#875]
 - [ ] WGS-19. Move the discovery harness and the first discovery examples onto function ground
-- [ ] WGS-20. Move the discovery examples about retained changes onto function ground
+- [ ] WGS-20. Move the read, change and resident-detail examples and the discovery examples about retained changes onto function ground
 - [ ] WGS-21. Move the discovery closure examples and delete the last recipe examples of the kernel's suite
 - [x] WGS-16. Pack a generated chunk into a small, stated number of bytes — [#871]
 - [x] WGS-17. Charge held and waiting chunks in the residency model — [#872]
@@ -1230,27 +1230,31 @@ for the manager's ordering:
 > connectivity modules. It follows the owner's rule of 2026-12-10 (D-8 as
 > amended). The owner also chose (2026-12-10) to delete the growth module
 > whole, its allocation comparisons included, over keeping a measurement.
+> Owner decision, 2026-12-11, after the pull request's translations of
+> recipe ground kept failing review: this slice moves no example. It
+> deletes, and WGS-20 takes the moves.
 
-- **Outcome:** the read, retained-change and resident-detail examples of
-  `hetoimasia-terrain`'s suite that guard behaviour nothing else covers stand
-  on a function source; the rest are gone, but for the examples that cannot
-  be stated without the recipe yet, which stay as they are for WGS-19 and
-  WGS-20.
+- **Outcome:** the examples of `hetoimasia-terrain`'s read, retained-change
+  and resident-detail modules whose subject is the recipe, or that only
+  repeat another, are gone, with the growth module; every other example
+  stays as it is, on its recipe, for WGS-19 and WGS-20.
 - **Scope:** the modules of queries and removals, tagged replacements, exact
   replacement cells, the packed overlay, resident detail, residency over the
   data layer, corner cells and the one recipe example of packed storage; the
-  growth module and all of the recipe's own definition examples are deleted;
-  the independent test model gains a reading of function ground.
+  growth module is deleted, and the recipe's definition module keeps seven
+  examples.
 - **Phase:** 2
 - **Depends on:** WGS-2, WGS-12, WGS-3, WGS-8
 - **Ordering:** `not on the critical path`
 - **Relevant decisions:** D-8
-- **Acceptance signals:** none of those modules builds a recipe, except one
-  in which the list leaves an example in place; the pull request lists every
-  example they held with what became of it (moved, deleted with its reason,
-  or left in place with the slice that takes it) and the counts; every
-  behaviour they guarded that is not a property of the recipe keeps at least
-  one example; no library file changes.
+- **Acceptance signals:** the pull request lists every example those modules
+  held with what became of it (deleted with its reason, or left in place
+  with the slice that takes it) and the counts; every example left is
+  unchanged; every behaviour they guarded that is not a property of the
+  recipe keeps at least one example, but for two things the growth module's
+  deletion drops without a cover: its allocation comparisons, and its case
+  of four one-cell demands making four known cells in four segments; no
+  library file changes.
 - **Out of scope:** new behaviour; the discovery and connectivity modules
   (WGS-19 to WGS-21); the service's suites; changing or removing the recipe's
   code.
@@ -1261,7 +1265,8 @@ for the manager's ordering:
 - **Outcome:** the discovery suite's shared harness builds its ground from a
   function, and the first discovery examples stand on it.
 - **Scope:** the discovery harness and oracle read function ground and hold
-  chunks; the examples of the main discovery group and of discovery by
+  chunks, and the independent test model gains its reading of function
+  ground; the examples of the main discovery group and of discovery by
   region are moved or deleted under the owner's rule (D-8 as amended), the
   groups "discovery over a function source" and "processing a chunk"
   counting as cover; a sealed space a fixture authored in its recipe is
@@ -1284,31 +1289,41 @@ for the manager's ordering:
   leaves little enough to move, processing merges it with WGS-20 before
   filing.
 
-### WGS-20. Move the discovery examples about retained changes onto function ground
+### WGS-20. Move the read, change and resident-detail examples and the discovery examples about retained changes onto function ground
 
-- **Outcome:** the discovery examples about narrowing and replacement that
-  guard behaviour nothing else covers stand on a function source.
-- **Scope:** the discovery narrowing and discovery replacement modules, moved
-  or deleted under the owner's rule (D-8 as amended), on WGS-19's harness;
-  and the examples WGS-9 leaves in place for it, which assert what retained
-  changes do behind the recipe's edit functions (`removeCell`, `narrowCell`,
-  `replaceCells`, frozen with the recipe), each named in WGS-9's pull
-  request: covered through the discovery model's staged edits, or deleted.
-  It also takes every example WGS-9 leaves in place because its recipe
-  ground was not translated exactly (#875, requirement 4's third kind),
-  whether or not it calls a recipe edit function: each is moved to function
-  ground stated exactly, record for record, and where function ground cannot
-  express the recipe's case without impractically many chunks (air below a
-  floating solid, as in the run-list property), the example is deleted with
-  the recipe and its reason recorded.
-  It updates the suite's descriptions as WGS-19 does, for its own examples.
+- **Outcome:** the read, retained-change and resident-detail examples of
+  `hetoimasia-terrain`'s suite, and the discovery examples about narrowing
+  and replacement, that guard behaviour nothing else covers stand on a
+  function source.
+- **Scope:** every example WGS-9 leaves in place for it (owner, 2026-12-11:
+  WGS-9 moves nothing), each named in WGS-9's pull request: the examples of
+  queries and removals, tagged replacements, exact replacement cells, the
+  packed overlay, resident detail, residency over the data layer, corner
+  cells and packed storage that build a recipe, and the seven surviving
+  examples of the recipe's definition module, whether or not they call a
+  recipe edit function. Each is moved to function ground stated exactly,
+  record for record, so that every case possible on its recipe stays
+  possible, with its retained changes naming materials of the same standing;
+  an example that reads no ground builds its operands with the builders that
+  take none; what asserts retained changes behind the recipe's edit
+  functions (`removeCell`, `narrowCell`, `replaceCells`, frozen with the
+  recipe) is covered through the discovery model's staged edits; and where
+  function ground cannot express the recipe's case without impractically
+  many chunks (air below a floating solid, as in the run-list property), the
+  example is deleted with the recipe and its reason recorded. The recipe's
+  definition module is deleted once its seven examples have moved. Also the
+  discovery narrowing and discovery replacement modules, moved or deleted
+  under the owner's rule (D-8 as amended). All of it stands on WGS-19's
+  harness and its model reading of function ground. It updates the suite's
+  descriptions as WGS-19 does, for its own examples.
 - **Phase:** 2
 - **Depends on:** WGS-9, WGS-19
 - **Ordering:** `not on the critical path`
 - **Relevant decisions:** D-8
 - **Acceptance signals:** as WGS-19's, for these modules.
 - **Out of scope:** new behaviour; the closure and connectivity modules.
-- **Open questions:** `None`
+- **Open questions:** `None`. Its size is judged at processing, and it is
+  split there if it is too large for one reviewable pull request.
 
 ### WGS-21. Move the discovery closure examples and delete the last recipe examples of the kernel's suite
 
