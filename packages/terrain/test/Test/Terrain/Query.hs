@@ -125,7 +125,7 @@ cellSpec = describe "cell queries" $ do
           fmap (fmap occupiedShape) (highestOccupied h emptyChanges (F.col 3 0)) `shouldBe` Right (Just (keyOf 12))
           fmap (fmap F.runsOf) (columnRuns defaultQueryLimits h emptyChanges (F.col 4 0) (rng 0 4))
             `shouldBe` Right (Right [(0, 2, F.solid "stone" 15), (2, 4, F.solid "stone" 12)])
-  it "equals the geometry table's key for each of the 15 occupied keys, and air has none" $
+  it "equals the geometry table's key for each of the 15 occupied keys, and air has none" $ do
     onHeld everyKey (foldr (\r rs → if r `elem` rs then rs else r : rs) [] [F.regionOf x 0 z | x ← [0 .. 14], z ← [0, 1]]) $ \h → do
       length allShapeKeys `shouldBe` 15
       forM_ (zip [0 ..] allShapeKeys) $ \(x, key) → do
@@ -133,8 +133,12 @@ cellSpec = describe "cell queries" $ do
         fmap (fmap snd . cellOccupant) (cellAt h emptyChanges (tile x 0 0)) `shouldBe` Right (Just key)
         fmap (fmap (\o → (toInteger (axisValue (occupiedLevel o)), materialIdString (occupiedMaterial o), occupiedShape o))) (highestOccupied h emptyChanges (F.col x 0))
           `shouldBe` Right (Just (0, "stone", key))
-        fmap cellShapeKey (cellAt h emptyChanges (tile x 0 1)) `shouldBe` Right Nothing
       cellShapeKey Air `shouldBe` Nothing
+    -- the recipe of one column holding a record of air at level 0, read from its held chunk; then the recipe with no records
+    onHeld (layered "a record of air at level 0" [] [((0, 0), (0, 1, Nothing))]) [F.regionOf 0 0 0] $ \h →
+      fmap cellShapeKey (cellAt h emptyChanges (tile 0 0 0)) `shouldBe` Right Nothing
+    onHeld (layered "nothing at all" [] []) [] $ \h →
+      fmap cellShapeKey (cellAt h emptyChanges (tile 0 0 5)) `shouldBe` Right Nothing
   it "answers the same for any request order" $
     onHeld soilStone (regionsAt [(1, 2)] [-3 .. 0]) $ \h → do
       let zs = [5, -4, 0, lowest, highest, -3, -2, 1, -1000000]

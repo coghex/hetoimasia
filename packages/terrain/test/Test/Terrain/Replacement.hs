@@ -38,15 +38,15 @@ must = either (error . show) id
 ground ∷ F.Gen
 ground = layered "dirt and a grass cell above an air span" [(0, 4, Just (Dirt, 15)), (40, 41, Just (Grass, 15))] []
 
--- | The chunks of column (0, 0) from level -32 to level 95.
+-- | The chunks of column (0, 0) from level -32 to level 127.
 chunks ∷ [(Integer, Integer, Integer)]
-chunks = [(0, 0, -1), (0, 0, 0), (0, 0, 1)]
+chunks = [(0, 0, rz) | rz ← [-1 .. 3]]
 
 -- | Changes of column (0, 0) from its runs.
 runsAt ∷ [(Integer, Integer, ChangeRun)] → Changes
 runsAt runs = must (changesFromRuns limitless [(mustColumn 0 0, mustRange lo hi, run) | (lo, hi, run) ← runs])
 
--- | Every read of column (0, 0) over levels 0 to 63 answers the ground's cells with the given levels replaced: the cell
+-- | Every read of column (0, 0) over levels -2 to 119 answers the ground's cells with the given levels replaced: the cell
 -- query, the column runs, the highest occupied cell and the resident detail of levels that were resident before the
 -- changes, materialized again with them.
 readsAgree ∷ HeldSource s → Changes → [(Integer, Cell)] → Expectation
@@ -57,8 +57,8 @@ readsAgree h changes edits = do
   highestRead `shouldBe` lastOccupied
   residentAfter `shouldBe` map Just expected
   where
-    levels = [0 .. 63]
-    range = mustRange 0 64
+    levels = [-2 .. 119]
+    range = mustRange (-2) 120
     expected = [fromMaybe (gAt ground 0 0 z) (lookup z edits) | z ← levels]
     runs = must (must (columnRuns defaultQueryLimits h changes (mustColumn 0 0) range))
     runCells = concat [replicate (fromInteger (toInteger (zRangeHi (runRange r)) - toInteger (zRangeLo (runRange r)))) (runCell r) | r ← runs]
