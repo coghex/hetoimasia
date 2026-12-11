@@ -38,12 +38,6 @@ module Test.Terrain.GeneratedFixtures
   , rock
   , air
   , shapeGen
-  , cellGen
-  , GroundRecord
-  , layered
-  , layeredCell
-  , layeredSky
-  , shapeOfMask
   , carved
   , spotCell
 
@@ -407,83 +401,6 @@ shapeGen name lowest highest sky ground = Gen name (specOf lowest highest (\(Col
               Just shape → SolidStretch (fromIntegral (NonEmpty.length cells)) Stone shape
           | cells ← group [stated x y z | z ← [base .. base + 31]]
           ]
-
--- | A function made of stated cells of any of the examples' materials: as 'shapeGen', but the ground names a material and a
--- corner mask, @1..15@, at a cell below the sky level, or 'Nothing' for air.
-cellGen ∷ String → Integer → Integer → (Integer → Integer → Integer) → (Integer → Integer → Integer → Maybe (Mat, Int)) → Gen
-cellGen name lowest highest sky ground = Gen name (specOf lowest highest (\(Column x y) → sky (toInteger (axisValue x)) (toInteger (axisValue y))) chunk) at
-  where
-    stated x y z
-      | z < lowest = Just (Stone, 15)
-      | z >= sky x y || z >= highest = Nothing
-      | otherwise = ground x y z
-    at x y z = maybe Air (\(material, mask) → solid (matName material) mask) (stated x y z)
-    chunk r lx ly =
-      let (x, y) = world r lx ly
-          base = levelOf r * 32
-       in [ case NonEmpty.head cells of
-              Nothing → AirStretch (fromIntegral (NonEmpty.length cells))
-              Just (material, mask) → SolidStretch (fromIntegral (NonEmpty.length cells)) material (shapeOfMask mask)
-          | cells ← group [stated x y z | z ← [base .. base + 31]]
-          ]
-
--- | One record of ground stated record by record: a level range @[lo, hi)@ and what it holds, a material with a corner
--- mask @0..15@ (corner zero is air) or 'Nothing' for air.
-type GroundRecord = (Integer, Integer, Maybe (Mat, Int))
-
--- | Ground stated record by record, as a recipe of layers and patches states it: layers every column holds and patches, each
--- one column's record that holds instead of the layers wherever it reaches. Air wherever no record reaches, from the lowest
--- supported level up to the top: there is no full block below and nothing the records do not state. A column's sky level is
--- one above its highest record, air records included, so every level a record states is read from a chunk; it is the
--- lowest supported level when the column has no record. Each record is its own stretch of every chunk
--- it reaches, so two equal records that touch are two stretches, which the chunk's packing joins.
-layered ∷ String → [GroundRecord] → [((Integer, Integer), GroundRecord)] → Gen
-layered name layers patches = Gen name (specOf bottom top (\(Column x y) → skyAt (toInteger (axisValue x)) (toInteger (axisValue y))) chunk) at
-  where
-    -- the sky of a column without patches is the layers' own, found once
-    layersSky = layeredSky layers [] 0 0
-    skyAt x y = if any ((== (x, y)) . fst) patches then layeredSky layers patches x y else layersSky
-    bottom = toInteger axisMinValue
-    top = toInteger axisMaxValue + 1
-    at x y z = maybe Air (\(material, mask) → solid (matName material) mask) (layeredCell layers patches x y z)
-    chunk r lx ly =
-      let (x, y) = world r lx ly
-          base = levelOf r * 32
-          near = [(i, record) | (i, record@(lo, hi, _)) ← zip [0 ∷ Int ..] (recordsOf layers patches x y), lo < base + 32, hi > base]
-          coverAt z = case [(i, solidOf v) | (i, (lo, hi, v)) ← near, lo <= z, z < hi] of
-            found : _ → (Just found)
-            [] → Nothing
-       in [ case NonEmpty.head cells of
-              Just (_, Just (material, mask)) → SolidStretch (fromIntegral (NonEmpty.length cells)) material (shapeOfMask mask)
-              _ → AirStretch (fromIntegral (NonEmpty.length cells))
-          | cells ← group [coverAt z | z ← [base .. base + 31]]
-          ]
-
--- | A column's records, its patches first: the first that reaches a level holds it.
-recordsOf ∷ [GroundRecord] → [((Integer, Integer), GroundRecord)] → Integer → Integer → [GroundRecord]
-recordsOf layers patches x y = [record | (at', record) ← patches, at' == (x, y)] <> layers
-
-solidOf ∷ Maybe (Mat, Int) → Maybe (Mat, Int)
-solidOf = \case
-  Just (material, mask) | mask /= 0 → Just (material, mask)
-  _ → Nothing
-
--- | The cell 'layered' states at a world column and level: 'Nothing' for air.
-layeredCell ∷ [GroundRecord] → [((Integer, Integer), GroundRecord)] → Integer → Integer → Integer → Maybe (Mat, Int)
-layeredCell layers patches x y z = case [v | (lo, hi, v) ← recordsOf layers patches x y, lo <= z, z < hi] of
-  v : _ → solidOf v
-  [] → Nothing
-
--- | The sky level 'layered' states for a column: one above its highest record, air records included, or the lowest
--- supported level when the column has no record.
-layeredSky ∷ [GroundRecord] → [((Integer, Integer), GroundRecord)] → Integer → Integer → Integer
-layeredSky layers patches x y = maximum (toInteger axisMinValue : [hi | (_, hi, _) ← recordsOf layers patches x y])
-
--- | The shape of the engine's type whose corner mask is the given one, @1..15@.
-shapeOfMask ∷ Int → GeneratedShape
-shapeOfMask mask = case [shape | shape ← [minBound .. maxBound], cornerMaskValue (keyCorner (generatedShapeKey shape)) == mask] of
-  shape : _ → shape
-  [] → error ("no shape has the corner mask " <> show mask)
 
 -- | Ground that is full rock below the sky level, but for the listed cells, which it states instead.
 carved ∷ [((Integer, Integer, Integer), Spot)] → Integer → Integer → Integer → Spot

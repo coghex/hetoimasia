@@ -1,12 +1,11 @@
 -- | An independent, deliberately naive model of terrain content, and the
 -- builders the source/storage specs share.
 --
--- The model reads a 'SourceSpec', or function ground stated as plain data
--- ('Stated'), and answers by scanning every record, stated cell and removal for
--- every level it is asked about. It shares no code with the library: it does
--- not step across intervals, does not use a map and does not mirror the
--- encoding selection. Every comparison in the specs is between the library and
--- this model, or against a literal.
+-- The model reads a 'SourceSpec' as plain data and answers by scanning every
+-- layer, patch and removal for every level it is asked about. It shares no code
+-- with the library: it does not step across intervals, does not use a map and
+-- does not mirror the encoding selection. Every comparison in the specs is
+-- between the library and this model, or against a literal.
 module Test.Terrain.Model
   ( -- * Builders
     lowest
@@ -31,12 +30,6 @@ module Test.Terrain.Model
   , modelCell
   , modelRuns
   , modelHighest
-
-    -- * Function ground as plain data
-  , Stated (..)
-  , statedCell
-  , statedRuns
-  , statedTop
   ) where
 
 import Data.List (group)
@@ -153,44 +146,3 @@ modelHighest spec removals x y =
         <> concat [[lo, hi] | (rx, ry, lo, hi) ← removals, rx == x, ry == y]
     candidates = [b - 1 | b ← boundaries, b - 1 >= lowest, b - 1 <= highest]
     maximum' = foldr1 (\a b -> if fst a >= fst b then a else b)
-
--- | Function ground as plain data: the lowest level, the highest level (exclusive), the material of the full block below
--- the lowest level, a column's sky level, and the cell stated at a level of a column between the lowest level and its sky
--- level: 'Nothing' for air, or a material and a corner mask. At and above the sky level, and at and above the highest
--- level, every cell is air.
-data Stated = Stated
-  { stLowest ∷ Integer
-  , stHighest ∷ Integer
-  , stBelow ∷ String
-  , stSky ∷ Integer → Integer → Integer
-  , stCell ∷ Integer → Integer → Integer → Maybe (String, Int)
-  }
-
--- | The cell at @(x, y, z)@ of stated ground with these removals.
-statedCell ∷ Stated → [Removal] → (Integer, Integer, Integer) → Maybe (String, Int)
-statedCell st removals (x, y, z)
-  | or [rx == x && ry == y && lo <= z && z < hi | (rx, ry, lo, hi) ← removals] = Nothing
-  | z < stLowest st = Just (stBelow st, 15)
-  | z >= stSky st x y || z >= stHighest st = Nothing
-  | otherwise = stCell st x y z
-
--- | The runs of @[lo, hi)@ of stated ground, level by level then grouped.
-statedRuns ∷ Stated → [Removal] → Integer → Integer → Integer → Integer → [(Integer, Integer, Maybe (String, Int))]
-statedRuns st removals x y lo hi = go lo (group [statedCell st removals (x, y, z) | z ← [lo .. hi - 1]])
-  where
-    go _ [] = []
-    go start (g : gs) = let end = start + toInteger (length g) in (start, end, headOr g) : go end gs
-    headOr (v : _) = v
-    headOr [] = Nothing
-
--- | The highest solid level of a column of stated ground with these removals: every level from the top of its ground down
--- to one below the lowest level and below every removal of the column is tried.
-statedTop ∷ Stated → [Removal] → Integer → Integer → Maybe (Integer, (String, Int))
-statedTop st removals x y =
-  case [(z, v) | z ← [top, top - 1 .. bottom], Just v ← [statedCell st removals (x, y, z)]] of
-    found : _ → Just found
-    [] → Nothing
-  where
-    top = min (stSky st x y) (stHighest st) - 1
-    -- no level below the lowest supported level exists to answer
-    bottom = max lowest (minimum ((stLowest st - 1) : [lo - 1 | (rx, ry, lo, _) ← removals, rx == x, ry == y]))

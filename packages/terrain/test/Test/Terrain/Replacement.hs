@@ -112,7 +112,6 @@ spec = describe "Exact replacement cells" $ do
   pairSpec
   refusalSpec
   contractsSpec
-  mergeSpec
   accountingSpec
   modelSpec
 
@@ -201,7 +200,6 @@ pairSpec = describe "a pair of cells" $ do
     apart `shouldBe` replaceCells limitless fixture [far, one] emptyChanges
     cellAt fixture (replaceResult (must apart)) (mustTile 5 5 7) `shouldBe` corner "b" 2
 
--- | Left exactly as it was until WGS-20 of #841: an exact retained cell of a material the source does not declare.
 refusalSpec ∷ Spec
 refusalSpec = describe "refusals" $
   it "treats an observed material the overlay holds but the source does not declare as stale" $ do
@@ -237,15 +235,8 @@ contractsSpec = describe "removal, narrowing and merging over exact cells" $ do
     removedIntervals inGap (mustColumn 0 0) `shouldBe` []
     removedColumns inGap `shouldBe` []
     replacedColumns inGap `shouldBe` [mustColumn 0 0]
-
--- | Merging over retained changes built from their runs, with no ground: an exact cell of material b at level 20 and the
--- narrowing to mask 12 at level 2.
-mergeSpec ∷ Spec
-mergeSpec = describe "removal, narrowing and merging over exact cells" $
   it "refuses to merge an overlay that holds an exact cell, and merges the others as before" $ do
-    let runsAt runs = must (changesFromRuns limitless [(mustColumn 0 0, mustRange lo hi, run) | (lo, hi, run) ← runs])
-        inGap = runsAt [(20, 21, Exact (corner "b" 15))]
-        tagged = runsAt [(2, 3, Tagged (ReplaceMask (mask 12)))]
+    let tagged = must (narrowCell limitless fixture (tile 2) (corner "a" 15) (mask 12) emptyChanges)
     mergeChanges inGap tagged `shouldBe` Left MergeHoldsExactCells
     mergeChanges tagged inGap `shouldBe` Left MergeHoldsExactCells
     mergeChanges inGap inGap `shouldBe` Left MergeHoldsExactCells

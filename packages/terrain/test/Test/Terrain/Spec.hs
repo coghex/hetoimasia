@@ -33,6 +33,7 @@ import qualified Test.Terrain.ResidencyCycle as ResidencyCycle
 import qualified Test.Terrain.ResidencyProperty as ResidencyProperty
 import qualified Test.Terrain.Segment as Segment
 import qualified Test.Terrain.Shape as Shape
+import qualified Test.Terrain.Source as Source
 import qualified Test.Terrain.StorageCompat as StorageCompat
 
 spec ∷ Spec
@@ -44,6 +45,7 @@ spec = describe "Terrain" $ do
   CornerAdmission.spec
   Opening.spec
   Reference.spec
+  Source.spec
   Segment.spec
   Query.spec
   Generated.spec
