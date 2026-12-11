@@ -6,6 +6,7 @@ import Control.Concurrent.STM
 import Control.Monad (forM, forM_)
 import Data.Text (pack)
 import Hetoimasia.Terrain.Cell (Cell (..), cellOccupant)
+import qualified Hetoimasia.Terrain.Query as Q
 import Hetoimasia.Terrain.Shape (mkCornerMask)
 import Hetoimasia.Terrain.Residency
 import Hetoimasia.Terrain.Runtime
@@ -261,7 +262,7 @@ spec = describe "Closure and authority" $ do
         refusedWith r3 `shouldBe` Just (RefusedClosed)
         inspectInvariants svc >>= (`shouldBe` [])
 
-    it "is read inside the commit arbitration" $ do
+    it "is read inside the commit arbitration, and where the owner settles a request it decided" $ do
       open <- newTVarIO True
       gate <- newDisarmedGate
       withGatedService defaultConfig (SessionAdmission (readTVar open)) (\p → case p of PointBeforeCommit _ → True; _ → False) gate $ \svc → do
@@ -274,6 +275,22 @@ spec = describe "Closure and authority" $ do
         -- The owner is at the boundary with the edit ready; the session ends first.
         atomically (writeTVar open False)
         openGate gate
+        awaitClosed svc
+        settledOf host `shouldReturn` [Failed ArenaClosed]
+        inspectInvariants svc >>= (`shouldBe` [])
+      -- A column read past its returned-run limit is held where the owner has captured it, with its failure decided; the
+      -- session ends first, and the read settles once, as the close settles it, with nothing left charged.
+      open' <- newTVarIO True
+      gate' <- newDisarmedGate
+      let oneRun = defaultConfig {configQueryLimits = Q.defaultQueryLimits {Q.limitReturnedRuns = 1}}
+      withGatedService oneRun (SessionAdmission (readTVar open')) (\p → case p of PointCaptured {} → True; _ → False) gate' $ \svc → do
+        (_, lease) <- openMain svc "main"
+        host <- newHost True
+        armGate gate'
+        _ <- okOf (columnWith svc (hostEndpoint svc Nothing host) lease (column 0 0) (range 0 64))
+        awaitReached gate'
+        atomically (writeTVar open' False)
+        openGate gate'
         awaitClosed svc
         settledOf host `shouldReturn` [Failed ArenaClosed]
         inspectInvariants svc >>= (`shouldBe` [])
