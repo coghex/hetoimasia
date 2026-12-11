@@ -609,14 +609,14 @@ pickRequestWork svc st adm open holdReads = do
 -- Performing work
 
 -- | The cancelled jobs whose acknowledgement is the owner's to make now: not while a gather of theirs drains (its delivery
--- acknowledges), and not while they wait for a call a worker has claimed or ended (its worker's letting go, or the owner's giving
--- of its result, acknowledges).
+-- acknowledges), and not while they wait for a call in any phase (the owner's giving of its result, or the closing transaction that
+-- removes it unclaimed, acknowledges), so a job keeps its credits until its call ends.
 ackableJobs ∷ St → [R.JobId]
 ackableJobs st =
   [R.jobId j | j <- R.modelJobs (stateModel st), R.jobPhase j == R.JobCancellingPhase, not (Set.member (R.jobId j) gathering), not (Set.member (R.jobId j) held)]
   where
     gathering = Set.fromList [jid | GatherJob jid ← Map.keys (stateGathers st)]
-    held = Set.unions [callWaiting call | call ← Map.elems (stateCalls st), callPhase call /= CallUnclaimed]
+    held = Set.unions [callWaiting call | call ← Map.elems (stateCalls st)]
 
 -- | Take one piece of work. Every step says whether it changed anything: a step chosen by the same
 -- predicate its work decides by can be idle only when something it reads outside the owner (a host's
@@ -851,7 +851,7 @@ chunkFor svc jid key@(_, region) generator@(GenSource _ _ chunks) = do
         modifySt svc (\cur → cur {stateTakers = Map.insertWith Set.union key (Set.singleton jid) (stateTakers cur)})
         pure Just
     | otherwise → do
-        modifySt svc (\cur → cur {stateCalls = Map.insert key (CallRec generator CallUnclaimed (Set.singleton jid)) (stateCalls cur)})
+        modifySt svc (\cur → cur {stateCalls = Map.insert key (CallRec generator CallUnclaimed (Set.singleton jid) (stateNextCall cur)) (stateCalls cur), stateNextCall = stateNextCall cur + 1})
         pure (const Nothing)
 
 -- | A call has ended: its jobs are given its result. A cancelled job is acknowledged. On a failure each running job fails with it

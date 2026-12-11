@@ -1432,11 +1432,13 @@ data ReadSky = SkyNotNeeded | SkyAt {-# UNPACK #-} !Int64
   deriving stock (Eq, Show)
 
 -- | A generation call: one at a time for a region of a function arena, from the dispatch that creates it until its result is
--- taken. Its generator, its phase, and the dispatched jobs that wait for its result.
+-- taken. Its generator, its phase, the dispatched jobs that wait for its result, and its creation serial: workers claim unclaimed
+-- calls in creation order, so no call waits behind calls created after it.
 data CallRec = CallRec
   { callGenerator ∷ !Generator
   , callPhase ∷ !CallPhase
   , callWaiting ∷ !(Set JobId)
+  , callSerial ∷ {-# UNPACK #-} !Word64
   }
 
 -- | Where a call is: waiting for a worker, packing on a worker (its index), or ended with its result for the owner to give the
@@ -1821,6 +1823,8 @@ data St = St
   , -- | The next store-identity source serial (one per open: a page of an older
     -- incarnation can never be read as a page of a newer one).
     stateNextSource ∷ !Word64
+  , -- | The next generation call's creation serial ('callSerial'). Written by the owner's dispatch only; never reset.
+    stateNextCall ∷ !Word64
   }
 
 initialState ∷ Config → Limits → St
@@ -1879,6 +1883,7 @@ initialState config limits =
     , stateCalls = Map.empty
     , stateTakers = Map.empty
     , stateNextSource = 1
+    , stateNextCall = 0
     }
   where
     first = configFirstIdentity config

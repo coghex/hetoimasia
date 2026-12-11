@@ -34,6 +34,7 @@ import Control.Concurrent.STM
 import Control.Exception (SomeAsyncException, SomeException, evaluate, fromException, throwIO, try, uninterruptibleMask_)
 import Control.Monad (forM_, void)
 import Control.Monad.IO.Class (liftIO)
+import Data.List (sortOn)
 import qualified Data.Map.Strict as Map
 import Data.Text (Text)
 import qualified Data.Text as Text
@@ -65,12 +66,12 @@ generationDefinition svc index = workerDefinition (Text.pack ("terrain.runtime.g
             Nothing → pure ()
             Just (key, generator) → packCall svc index key generator >> loop
 
--- | Claim the first call no worker has claimed, in a transaction that finds the service open, its parent session included (a
+-- | Claim the oldest call no worker has claimed (the least 'callSerial'), in a transaction that finds the service open, its parent session included (a
 -- call left unclaimed is the closing transaction's to settle); retry while there is none.
 claimSTM ∷ Service → Int → STM (RegionKey, Generator)
 claimSTM svc index = do
   st ← admitting svc >>= either (const retry) pure
-  case [(key, call) | (key, call) ← Map.toList (stateCalls st), CallUnclaimed ← [callPhase call]] of
+  case sortOn (callSerial . snd) [(key, call) | (key, call) ← Map.toList (stateCalls st), CallUnclaimed ← [callPhase call]] of
     [] → retry
     (key, call) : _ → do
       modifySt svc (\cur → cur {stateCalls = Map.insert key call {callPhase = CallClaimed index} (stateCalls cur)})

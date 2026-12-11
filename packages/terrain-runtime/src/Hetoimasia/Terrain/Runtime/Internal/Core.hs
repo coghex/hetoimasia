@@ -511,7 +511,7 @@ acknowledgeEnded svc jid = do
 
 -- | A JOB HAS ENDED, whichever way: reported, failed, or its cancellation acknowledged. Everything the service keeps for it goes
 -- in the transaction that ends it, by this one function: its running-work record, its load record, its place among a call's
--- waiters (an unclaimed call no job waits for any more is removed) and the arrived chunk it took (discarded once no job has it).
+-- waiters and the arrived chunk it took (discarded once no job has it).
 endJob ∷ Service → R.JobId → STM ()
 endJob svc jid = do
   endJobWork svc jid
@@ -520,15 +520,15 @@ endJob svc jid = do
   dropTaker svc jid
   markFreed svc
 
--- | A job that waited for a call leaves it; an unclaimed call no job waits for is removed. A claimed or ended call stays for its
--- worker or for the owner, whose giving of its result discards a chunk no job has.
+-- | A job that waited for a call leaves it. The call stays whatever its phase: every call is taken by a worker or by the closing
+-- transaction, and the owner's giving of its result discards a chunk no job has.
 leaveCall ∷ Service → R.JobId → STM ()
 leaveCall svc jid = do
   st ← readSt svc
   forM_ [(key, call) | (key, call) ← Map.toList (stateCalls st), Set.member jid (callWaiting call)] $ \(key, call) → do
     let left = Set.delete jid (callWaiting call)
     modifySt svc $ \cur →
-      cur {stateCalls = if Set.null left && callPhase call == CallUnclaimed then Map.delete key (stateCalls cur) else Map.insert key call {callWaiting = left} (stateCalls cur)}
+      cur {stateCalls = Map.insert key call {callWaiting = left} (stateCalls cur)}
 
 -- | The columns a command's answer reads: the runs of these, gathered from one committed
 -- version of the arena's store, are all the removals the answer depends on.
