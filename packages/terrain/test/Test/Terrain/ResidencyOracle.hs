@@ -23,7 +23,8 @@
 -- chunk figure in the resident bank and in staging, with its cells or, when it has no
 -- cell left to load and no live job loads the chunk, alone with the 256-byte frame. A
 -- whole region evicted gives up its chunk too, and a chunk that nothing keeps (judged
--- with the request's own demands in place) can go alone where its region does not.
+-- with the request's own demands in place; a view's interest keeps none from it) can go
+-- alone where its region does not.
 module Test.Terrain.ResidencyOracle
   ( Verdict (..)
   , oracle
@@ -160,10 +161,10 @@ oracle m arena demands removal
         && not (interested r)
         && not (held r)
         && not (busyJob r)
-    -- A chunk is kept by an interest that asked for it, a live job created for an ask, or this
-    -- request's own demand for it.
+    -- A chunk is kept by an explicit interest that asked for it (a view's does not keep it from an
+    -- explicit request), a live job created for an ask, or this request's own demand for it.
     kept r =
-      or [True | i ← modelInterests m, interestArena i == regionArena r, interestRegion i == regionCoord r, interestChunk i]
+      or [True | i ← modelInterests m, interestArena i == regionArena r, interestRegion i == regionCoord r, interestChunk i, requestOwned (interestOwner i)]
         || or [True | j ← modelJobs m, jobArena j == regionArena r, jobRegion j == regionCoord r, jobPhase j /= JobCancellingPhase, jobAsksChunk j]
         || or [True | named r, d ← demands, demandRegion d == regionCoord r, demandChunk d]
     evictable =

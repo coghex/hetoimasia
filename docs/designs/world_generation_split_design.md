@@ -1294,6 +1294,13 @@ for the manager's ordering:
   changes do behind the recipe's edit functions (`removeCell`, `narrowCell`,
   `replaceCells`, frozen with the recipe), each named in WGS-9's pull
   request: covered through the discovery model's staged edits, or deleted.
+  It also takes every example WGS-9 leaves in place because its recipe
+  ground was not translated exactly (#875, requirement 4's third kind),
+  whether or not it calls a recipe edit function: each is moved to function
+  ground stated exactly, record for record, and where function ground cannot
+  express the recipe's case without impractically many chunks (air below a
+  floating solid, as in the run-list property), the example is deleted with
+  the recipe and its reason recorded.
   It updates the suite's descriptions as WGS-19 does, for its own examples.
 - **Phase:** 2
 - **Depends on:** WGS-9, WGS-19
