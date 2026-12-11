@@ -54,6 +54,10 @@ module Hetoimasia.Terrain.Runtime.Internal.Core
   , endJob
   , leaveCall
   , surfaceAnswer
+  , surfaceLevels
+  , surfaceStep
+  , isDemandless
+  , demandlessCmd
   , demandFor
   , commandRanges
   , resultRecordBytes
@@ -185,7 +189,7 @@ import Hetoimasia.Terrain.Runtime.Backed.Regional (buildProbing)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Model (Condition (..), GrowthDecision (..), buildLive, conditions, proposeGrowth, storeVersion)
 import Hetoimasia.Terrain.Runtime.Store.Internal.State (StoreConfig)
 import Hetoimasia.Terrain.Source (Source)
-import Hetoimasia.Terrain.Generated (Chunks, GeneratedSource, askedChunks, dropChunk, generatedLowest, holding, readsSky, withSkyLevel)
+import Hetoimasia.Terrain.Generated (Chunks, GeneratedSource, askedChunks, dropChunk, generatedHighest, generatedLowest, holding, readsSky, withSkyLevel)
 
 -- ---------------------------------------------------------------------------
 -- State access
@@ -345,7 +349,8 @@ data Submission
   | -- | A read over a function arena whose own column's sky level failed when its caller asked it: it settles with the failure
     -- once closure and the lease are checked, and creates nothing.
     SubReadFailed !ArenaLease !Failure
-  | SubSurface !ArenaLease !Column
+  | -- | A surface read, with its column's sky level as a cell read has it.
+    SubSurface !ArenaLease !Column !AskedSky
   | SubRemove !ArenaLease !TileCoord !(Maybe Precondition)
   | -- | A conditional narrowing: the cell the caller observed and the corners it keeps.
     SubNarrow !ArenaLease !TileCoord !Cell !CornerMask !(Maybe Precondition)
@@ -416,7 +421,7 @@ demandFor ∷ Source → Changes → Cmd → Either String [RegionDemand]
 demandFor source changes cmd = case cmd of
   CCell tile _ → Right [tileDemand tile]
   CColumn column range _ → columnDemands column range
-  CSurface column → demandAt column (Q.highestOccupied source changes column)
+  CSurface column _ → demandAt column (Q.highestOccupied source changes column)
   CRemove tile _ → Right [tileDemand tile]
   CNarrow tile _ _ _ → Right [tileDemand tile]
   CReplace request → Right (editDemands (packedTiles request))
@@ -436,6 +441,10 @@ functionDemands ∷ GeneratedSource s → Cmd → Either String [RegionDemand]
 functionDemands source = \case
   CCell tile@(TileCoord x y z) sky → withChunks (asked sky (Column x y) (axisValue z) (axisValue z + 1)) [tileDemand tile]
   CColumn column range sky → columnDemands column range >>= withChunks (asked sky column (fromInteger (zRangeLo range)) (fromInteger (zRangeHi range)))
+  -- a surface read's whole demand: a column read's of the levels its answer can lie in, nothing where they are empty
+  CSurface column (OverFunction lo hi sky)
+    | lo >= hi → Right []
+    | otherwise → either (Left . show) Right (mkZRange (toInteger lo) (toInteger hi)) >>= columnDemands column >>= withChunks (asked sky column lo hi)
   _ → Left "not a read over a function"
   where
     asked ∷ ReadSky → Column → Int64 → Int64 → Set.Set RegionCoord
@@ -458,6 +467,7 @@ noteJobSkies svc cmd report = case (skyOf cmd, R.reportDecision report) of
     skyOf = \case
       CCell _ sky → sky
       CColumn _ _ sky → sky
+      CSurface _ (OverFunction _ _ sky) → sky
       _ → SkyNotNeeded
 
 -- | The jobs a call or an arrived chunk is with: those that wait for each call and those that took each arrival.
@@ -542,7 +552,7 @@ commandRanges ∷ Maybe (Int64, Int64) → Cmd → [(Column, Int64, Int64)]
 commandRanges surfaceWindow = \case
   CCell (TileCoord x y z) _ → [(Column x y, axisValue z, axisValue z + 1)]
   CColumn column range _ → [(column, fromInteger (zRangeLo range), fromInteger (zRangeHi range))]
-  CSurface column → [(column, lo, hi)] where (lo, hi) = fromMaybe surfaceProbe surfaceWindow
+  CSurface column _ → [(column, lo, hi)] where (lo, hi) = fromMaybe surfaceProbe surfaceWindow
   CRemove (TileCoord x y z) _ → [(Column x y, axisValue z - 1, axisValue z + 2)]
   CNarrow (TileCoord x y z) _ _ _ → [(Column x y, axisValue z - 1, axisValue z + 2)]
   CReplace request → replacementRanges (packedTiles request)
@@ -626,7 +636,7 @@ readAnswer ∷ ArenaId → Revision → Source → Changes → Cmd → Either Fa
 readAnswer aid rev source changes cmd = case cmd of
   -- each answer is found before this returns: what is staged holds nothing of the changes it was read from
   CCell tile _ → let !value = Q.cellAt source changes tile in Right (ACell (CellAnswer aid rev value), [tileDemand tile])
-  CSurface column → let !found = Q.highestOccupied source changes column in surfaceAnswer aid rev column found
+  CSurface column _ → let !found = Q.highestOccupied source changes column in surfaceAnswer aid rev column found
   _ → Left (HostFailure "not a read")
 
 -- | A column's answer from the runs its read gathered, folded with no overlay built for them, and the demand it needs
@@ -663,6 +673,33 @@ skyLevelOf ∷ GeneratedSource s → ReadSky → Integer
 skyLevelOf source = \case
   SkyAt level → toInteger level
   SkyNotNeeded → toInteger (generatedLowest source)
+
+-- | The levels @[lo, hi)@ a surface read over a function source can find its answer in, given its column's sky level as its caller
+-- asked it ('SkyNotNeeded' where the stated levels are equal, when the sky level is the lowest): from the level under the stated
+-- lowest, where the column has one (the stated lowest where it is the lowest supported level), up to the sky level, which is at
+-- most the stated highest. Empty when the sky level is the lowest supported level.
+surfaceLevels ∷ GeneratedSource s → ReadSky → (Int64, Int64)
+surfaceLevels source sky = (fromInteger (if lowest > axisMinValue then lowest - 1 else lowest), fromInteger (skyLevelOf source sky))
+  where
+    lowest = generatedLowest source
+
+-- | ONE STEP OF A SURFACE'S WALK over a function arena: the highest solid cell of the levels @[lo, top)@ of a column, all of them in
+-- one region, over the chunks the arena holds and the changes the step read, with the read's own sky level. It reads only those
+-- levels, so it asks for no chunk below them, and it answers what the kernel's 'Q.highestOccupied' answers when the column has no
+-- solid cell at or above @top@. A level it cannot read is the service's defect: the step runs only once its region's part of the
+-- demand is resident and its chunk held.
+surfaceStep ∷ GeneratedSource s → Chunks s → Changes → Column → ReadSky → Int64 → Int64 → Either Failure (Maybe Q.Occupied)
+surfaceStep source held changes column sky lo top = case mkZRange (toInteger lo) (toInteger top) of
+  Left err → Left (HostFailure (Text.pack ("a surface's step has no levels: " <> show err)))
+  Right range → case Q.columnRuns limits (withSkyLevel (skyLevelOf source sky) (holding source held)) changes column range of
+    Left failure → Left (HostFailure (Text.pack ("a surface's step lacked what its demand named: " <> show failure)))
+    Right (Left err) → Left (HostFailure (Text.pack ("a surface's step was refused: " <> show err)))
+    Right (Right runs) → case [(level, occupant) | Q.Run range' cell ← reverse runs, Just occupant ← [cellOccupant cell], Right level ← [axisFromInteger (zRangeHi range' - 1)]] of
+      (level, (material, key)) : _ → Right (Just (Q.Occupied level material key))
+      [] → Right Nothing
+  where
+    -- a step is one region's levels at most: its runs are bounded by them, whatever the returned-run limit is
+    limits = Q.QueryLimits {Q.limitReturnedRuns = regionLevels, Q.limitRangeLevels = regionLevels}
 
 -- | A surface's answer from the highest solid cell its read found, with the demand it needs resident ('demandAt').
 surfaceAnswer ∷ ArenaId → Revision → Column → Maybe Q.Occupied → Either Failure (Answer, [RegionDemand])
@@ -815,7 +852,7 @@ requestRecordBytes limits req
 -- | Command slots the service holds for requests the model has no record of: a
 -- settled result not yet taken, and a pending open or attach.
 slotsHeldHere ∷ St → Int
-slotsHeldHere st = retainedResults st + pendingAcquisitions st + countReqs waitingReadmission st + countReqs (\req → (isCreatorCommand req || isRegionalReq req || isFixedReq req) && not (isDone req)) st
+slotsHeldHere st = retainedResults st + pendingAcquisitions st + countReqs waitingReadmission st + countReqs (\req → (isCreatorCommand req || isRegionalReq req || isFixedReq req || isDemandless req) && not (isDone req)) st
 
 -- | Opens and attaches admitted and not yet settled. A settled one holds no
 -- acquisition: it either made its arena and lease (and left the table) or failed
@@ -884,6 +921,7 @@ limitRows config st =
       | isCreatorCommand req = 1
       | isFixedReq req = 1
       | isRegionalReq req = 1
+      | isDemandless req = 1
       | waitingReadmission req = 1
       | otherwise = 0
     recordOf = requestRecordBytes (configQueryLimits config)
@@ -927,6 +965,8 @@ waitingReadmission req = case (reqCmd req, reqPhase req) of
   (CEdited {}, _) → False
   (CEditedRead {}, _) → False
   (CEditedSettled {}, _) → False
+  -- a surface over a function whose demand is empty is never in the model: it holds its slot as a command that names no region
+  (cmd, _) | demandlessCmd cmd → False
   -- an overtaken replacement waits for its host with nothing in the model
   (_, Announced) → True
   (_, Waiting) → not (reqModel req)
@@ -1037,7 +1077,11 @@ readRegions ∷ Cmd → Maybe Int
 readRegions = \case
   CCell {} → Just 1
   CColumn _ range _ → Just (columnRegionCount range)
-  CSurface {} → Just 1
+  CSurface _ OverRecipe → Just 1
+  -- over a function, the regions of the levels it holds: its whole demand, or its answer's tile once its walk found one
+  CSurface _ (OverFunction lo hi _)
+    | lo >= hi → Just 0
+    | otherwise → Just (fromInteger ((toInteger hi - 1) `div` regionLevelsInteger - toInteger lo `div` regionLevelsInteger + 1))
   CKnowledge {} → Just 1
   _ → Nothing
 
@@ -1197,7 +1241,7 @@ decide editStep svc st rid = \case
   SubReadFailed lease failure → pure $ case liveArena lease of
     Left short → Left short
     Right _ → Left (ShortFailed failure)
-  SubSurface lease column → recipeOnly lease (dataCommand lease (CSurface column))
+  SubSurface lease column asked → surfaceCommand lease column asked
   SubKnowledge lease tile → recipeOnly lease (dataCommand lease (CKnowledge tile))
   SubGrow lease bytes → case liveArena lease of
     Left short → pure (Left short)
@@ -1398,6 +1442,55 @@ decide editStep svc st rid = \case
                 decided → decided
         _ → dataCommand lease (command SkyNotNeeded)
     preview event = readSt svc <&> \cur → snd (R.step (stateModel cur) event)
+    -- A SURFACE READ over a recipe is decided as ever. Over a function arena it states its whole demand at admission: a column
+    -- read's of the levels its answer can lie in ('surfaceLevels'), which needs its column's sky level where the stated levels
+    -- differ. Before that level is asked come the refusals that need no function of the game: a column outside the extent and,
+    -- where the column has a level under the stated lowest, that level outside it or a cap the one tile there already exceeds;
+    -- then the command slot and the record, as for any read. A read that passes them and needs the level is 'ShortNeedsSky', and
+    -- nothing of it is written. With its level (or none needed) the demand is decided: over the range limit or the region cap,
+    -- or meeting a cell outside the extent, it is invalid; an empty one is admitted with no demand submitted to the model, as a
+    -- command that names no region is, and settles in its turn; any other is admitted as a column read of those levels is.
+    surfaceCommand lease column asked = case liveArena lease of
+      Left short → pure (Left short)
+      Right (lid, ls, aid, arena) → case arenaGenerator arena of
+        Nothing → dataCommand lease (CSurface column OverRecipe)
+        Just generator@(GenSource source _ _)
+          | Just why ← beforeSky source → pure (Left (ShortRefused (RefusedInvalid why)))
+          | otherwise → case (asked, generatedLowest source < generatedHighest source) of
+              (SkyNotAsked, True) → pure $ case recordRefusal config st readRecordBytes of
+                Just refusal → Left (busyWhy refusal)
+                Nothing → Left (ShortNeedsSky generator)
+              _ →
+                let sky = case asked of
+                      SkyAsked level → SkyAt level
+                      SkyNotAsked → SkyNotNeeded
+                    (lo, hi) = surfaceLevels source sky
+                    command = CSurface column (OverFunction lo hi sky)
+                    decided
+                      | lo >= hi = pure $ case recordRefusal config st (recordBytesOf (configQueryLimits config) command) of
+                          Just refusal → Left (busyWhy refusal)
+                          Nothing → Right (Insertion command (Just lid) (leaseClient ls) (Just aid) False [] Nothing)
+                      | toInteger hi - toInteger lo > toInteger (Q.limitRangeLevels (configQueryLimits config)) =
+                          pure (Left (ShortRefused (RefusedInvalid "a surface's levels exceed the level limit")))
+                      | otherwise = dataCommand lease command
+                 in decided
+      where
+        (extentX, extentY, extentZ) = R.limitExtent (configLimits config)
+        Column cx cy = column
+        localOf level = either (const Nothing) (Just . snd . decomposeTile) (tileCoord (toInteger (axisValue cx)) (toInteger (axisValue cy)) level)
+        beforeSky ∷ GeneratedSource s → Maybe Text
+        beforeSky source = case localOf 0 of
+          Nothing → Just "a surface's column is outside the supported coordinates"
+          Just local
+            | fromIntegral (localX local) >= extentX || fromIntegral (localY local) >= extentY → Just "a surface's column is outside the configured extent"
+            | generatedLowest source > axisMinValue → case localOf (generatedLowest source - 1) of
+                Just under
+                  | fromIntegral (localZ under) >= extentZ → Just "the level under a surface's stated lowest is outside the configured extent"
+                  | Q.limitRangeLevels (configQueryLimits config) < 1 → Just "a surface's smallest demand exceeds the level limit"
+                  | R.limitQueryRegions (configLimits config) < 1 → Just "a surface's smallest demand exceeds the region cap"
+                  | otherwise → Nothing
+                Nothing → Just "the level under a surface's stated lowest is outside the supported coordinates"
+            | otherwise → Nothing
     -- Growth and retry are the creator's: an owner lease of a live arena. Their size
     -- rules are the store's own pure proposal, decided here before anything is admitted.
     creatorCommand lease cmd = case liveArena lease of
@@ -1535,6 +1628,16 @@ regionalCharge ∷ RegionalRec → Word64
 regionalCharge rec = fromMaybe (regionalReserved rec) (regionalFootprint rec)
 
 -- | A request whose outcome was fixed at admission (a receipt's replay or conflict): it holds its command slot until it settles.
+-- | A surface read over a function arena whose demand is empty ('SurfaceGround'): it asks the model for nothing, holds its command
+-- slot from its admission to its settlement as a command that names no region does, and settles in its turn.
+isDemandless ∷ Req → Bool
+isDemandless = demandlessCmd . reqCmd
+
+demandlessCmd ∷ Cmd → Bool
+demandlessCmd = \case
+  CSurface _ (OverFunction lo hi _) → lo >= hi
+  _ → False
+
 isFixedReq ∷ Req → Bool
 isFixedReq req = case reqCmd req of CReplayed {} → True; CConflicted → True; _ → False
 
@@ -1896,11 +1999,14 @@ setViewDemandSTM svc (View tag vid) lease demands =
           (Just viewRec, Right (_, ls))
             | viewClient viewRec /= leaseClient ls → pure (Left RefusedAuthority)
             | not (leaseLive ls) → pure (Left RefusedAuthority)
-            | maybe False functionArena (Map.lookup (leaseArena ls) (stateArenas st)) →
-                pure (Left (RefusedInvalid "not yet served over an arena whose ground is a function"))
             | otherwise → do
-                -- a view asks for no chunk: whatever the caller's demands say, none is asked for
-                outcome <- applyEvent svc (R.SetCameraDemand vid (leaseArena ls) [d {R.demandChunk = False} | d <- demands])
+                -- A view never says which chunks: whatever the caller's demands say, over a recipe none is asked for, and over a function
+                -- a region's chunk is asked for exactly when one of its levels lies between the stated lowest and highest. No function
+                -- of the game is called here.
+                let asks = case Map.lookup (leaseArena ls) (stateArenas st) >>= arenaGenerator of
+                      Just (GenSource source _ _) → \region → regionMeetsLevels source region
+                      Nothing → const False
+                outcome <- applyEvent svc (R.SetCameraDemand vid (leaseArena ls) [d {R.demandChunk = asks (R.demandRegion d)} | d <- demands])
                 modifySt svc (\cur → cur {stateDispatchIdle = False})
                 case outcome of
                   Right report → do
@@ -1925,6 +2031,14 @@ setViewDemandSTM svc (View tag vid) lease demands =
     shortRefused refusal = case busyWhy refusal of
       ShortRefused refused → Left refused
       _ → Right ()
+
+-- | Whether one of a region's levels lies between a function source's stated lowest and highest: only then does a load of it need
+-- its chunk.
+regionMeetsLevels ∷ GeneratedSource s → RegionCoord → Bool
+regionMeetsLevels source (RegionCoord _ _ rz) =
+  max base (generatedLowest source) < min (base + regionLevelsInteger) (generatedHighest source)
+  where
+    base = toInteger rz * regionLevelsInteger
 
 clearViewDemandSTM ∷ Service → View → STM (Either Refused ())
 clearViewDemandSTM svc (View tag vid)
@@ -1965,8 +2079,6 @@ acquireSnapshotSTM svc lease regions =
       Left refused → pure (Left refused)
       Right (_, ls)
         | not (leaseLive ls) → pure (Left RefusedAuthority)
-        | maybe False functionArena (Map.lookup (leaseArena ls) (stateArenas st)) →
-            pure (Left (RefusedInvalid "not yet served over an arena whose ground is a function"))
         | length (take (fromIntegral (R.limitHoldRegions (R.modelLimits (stateModel st))) + 1) regions) > fromIntegral (R.limitHoldRegions (R.modelLimits (stateModel st))) →
             -- Refused before any region is enumerated or restricted.
             pure (Left (RefusedInvalid "a borrow names more regions than a hold may"))
@@ -2284,6 +2396,8 @@ readmitSTM svc rid = do
       CReplace request | preconditionStale aid arena (Just (replacePrecondition request)) → overtakeSTM svc rid req
       -- already overtaken: later commits change nothing of it
       cmd | isOvertaken cmd → pure ()
+      -- a surface with no demand has nothing in the model to admit again
+      cmd | demandlessCmd cmd → pure ()
       _ → do
         when (reqModel req) (withdrawRecord svc rid req)
         case demandsOf (arenaGround arena) (reqCmd req) of
@@ -2291,8 +2405,9 @@ readmitSTM svc rid = do
           Right demands → do
             let demands' = case reqCmd req of
                   -- a surface is admitted again with the demand its gather found, a fresh gather corrects it: the one it keeps while it
-                  -- waits to be admitted, or, of one whose answer was staged, the tile at the level of the top that answer found
-                  CSurface column
+                  -- waits to be admitted, or, of one whose answer was staged, the tile at the level of the top that answer found. Over
+                  -- a function its command names its demand ('functionDemands').
+                  CSurface column OverRecipe
                     | not (null (reqDemand req)) → reqDemand req
                     | Just level ← stagedSurfaceLevel (reqPhase req) → either (const demands) id (demandAtLevel column level)
                   _ → demands

@@ -61,6 +61,7 @@ module Hetoimasia.Terrain.Internal.Generated
   , GroundFailure (..)
   , HeldSource (..)
   , withSkyLevel
+  , chunkGround
   , readsSky
   , askedChunks
   , GroundCell (..)
@@ -591,6 +592,14 @@ type role HeldSource nominal
 -- once, for the one column it reads.
 withSkyLevel ∷ Integer → HeldSource s → HeldSource s
 withSkyLevel sky (HeldSource g chunks) = HeldSource g {gsSky = const sky} chunks
+
+-- | A held source whose reads take every column's ground between the stated levels from its held chunk, and never call the
+-- sky-level function: a level below the lowest is the below material, one at or above the highest is air, and every other level
+-- is the chunk's. For a column whose chunk is held that is the kernel's answer, because 'packChunk' refuses a chunk with solid
+-- above a column's sky level or a sky level outside the stated levels, so a packed chunk holds air at and above every column's sky
+-- level. It is 'withSkyLevel' at the stated highest, for a reader with no sky level of its own, such as a load of many columns.
+chunkGround ∷ HeldSource s → HeldSource s
+chunkGround held@(HeldSource g _) = withSkyLevel (toInteger (gsHighest g)) held
 
 -- | Whether a read of the levels @[lo, hi)@ of a column shares a level with the stated levels, @[lowest, highest)@: only such a
 -- read can reach a level whose answer depends on the column's sky level. Every other read, one wholly below the lowest level

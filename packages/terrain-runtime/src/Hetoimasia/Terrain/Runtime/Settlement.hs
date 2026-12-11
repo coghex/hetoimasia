@@ -207,8 +207,11 @@ readWith svc ep lease column submission =
   where
     failed = atomically (admit svc ep (SubReadFailed lease (Generator (ColumnSkyFailed column))))
 
+-- | A surface read. Over a function arena whose stated levels differ, its column's sky level is asked as a cell read's is
+-- ('readWith'), after the refusals that need no function of the game; its whole demand, the column's levels from the one under
+-- the stated lowest up to the sky level, is then admitted or refused at once.
 surfaceWith ∷ Service → Endpoint → ArenaLease → Column → IO (Either Refused Request)
-surfaceWith svc ep lease column = atomically (admit svc ep (SubSurface lease column))
+surfaceWith svc ep lease column = readWith svc ep lease column (SubSurface lease column)
 
 removeWith ∷ Service → Endpoint → ArenaLease → TileCoord → Maybe Precondition → IO (Either Refused Request)
 removeWith svc ep lease tile precondition = atomically (admit svc ep (SubRemove lease tile precondition))

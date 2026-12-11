@@ -772,8 +772,11 @@ openView svc client = atomically (openViewSTM svc client)
 
 -- | Replace a view's latest-value demand: withdraw the old demand, admit the new
 -- one best effort. The producer supplies visibility; nothing here creates a
--- window, view or GPU resource. A view asks for no generated chunk: a demand
--- that asks for one is accepted and reserves what it would without the ask.
+-- window, view or GPU resource. A caller never says which chunks: whatever a
+-- demand's chunk flag says, over a recipe no chunk is asked for, and over a
+-- function arena a region's chunk is asked for exactly when one of its levels
+-- lies between the stated lowest and highest. Neither function of the game is
+-- called here.
 setViewDemand ∷ Service → View → ArenaLease → [RegionDemand] → IO (Either Refused DemandReceipt)
 setViewDemand svc view lease demands = atomically (setViewDemandSTM svc view lease demands)
 

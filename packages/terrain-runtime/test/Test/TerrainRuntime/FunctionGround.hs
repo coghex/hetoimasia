@@ -1,0 +1,401 @@
+-- | Surface reads, views and borrowed snapshots over an arena whose ground is the game's generator: a surface read's whole
+-- demand and its refusals, its walk down the column and what it gives back once it has its answer, the chunks a view's regions
+-- ask for and where their loads run, a view's failed region, and a snapshot's pin over a chunk dropped alone. Over the labelled
+-- generator of "Test.TerrainRuntime.FunctionArena.Rig"; the examples assert outcomes and the model's figures, never order or
+-- timing.
+module Test.TerrainRuntime.FunctionGround (spec) where
+
+import Control.Concurrent (ThreadId, myThreadId)
+import Control.Concurrent.STM
+import Control.Monad (forM_, void)
+import qualified Data.Set as Set
+import Data.Word (Word64)
+import Hetoimasia.Terrain.Cell (Column, materialIdString)
+import Hetoimasia.Terrain.Changes (emptyChanges)
+import Hetoimasia.Terrain.Coordinate (RegionCoord (..), axisMinValue, axisValue)
+import qualified Hetoimasia.Terrain.Generated as G
+import Hetoimasia.Terrain.Generated (GeneratorSpec (..))
+import qualified Hetoimasia.Terrain.Query as Q
+import Hetoimasia.Terrain.Residency
+  ( Bank (..)
+  , Coverage
+  , JobInfo (..)
+  , Ledger (..)
+  , LimitsSpec (..)
+  , RegionDemand (..)
+  , RegionInfo (..)
+  , ViewInfo (..)
+  , allBanks
+  , bankLedger
+  , coverageBox
+  , coverageSubset
+  , mkLimits
+  , modelInterests
+  , modelJobs
+  , modelRegions
+  , modelViews
+  )
+import Hetoimasia.Terrain.Runtime
+import Test.Hspec
+import Test.TerrainRuntime.Fixtures
+import Test.TerrainRuntime.FunctionArena.Rig
+import Test.TerrainRuntime.Usage (usageDisagreements)
+
+spec ∷ Spec
+spec = describe "Surface reads, views and snapshots over a function arena" $ do
+  surfaces
+  views
+  snapshots
+
+-- ---------------------------------------------------------------------------
+-- Surface reads
+
+surfaces ∷ Spec
+surfaces = do
+  it "answers a deep column's highest cell from its top region while a lower chunk's call is held, ending its interest; the held job stays charged until its call ends; an empty column and ground ending below the lowest level answer as the kernel's read does" $ do
+    -- the stated levels from -64: the column's demand meets the regions from -3 to 1, and its highest solid cell is level 35
+    let deep r = (generator r) {genLowest = -64}
+    rig ← newRig
+    withRigService rig defaultConfig $ \svc → do
+      (_, lease) ← openGeneratedWith svc (deep rig)
+      holdChunk rig (region 0 0 0)
+      walking ← okOf (surfaceAt svc lease (column 0 0))
+      top ← summary . surfaceTop <$> (await svc walking >>= expectSuccess)
+      oracle ← newRig
+      top `shouldBe` kernelSurface (deep oracle) (column 0 0)
+      top `shouldBe` Just (35, "dirt")
+      m ← inspectModel svc
+      modelInterests m `shouldBe` []
+      [j | j ← modelJobs m, jobRegion j == region 0 0 0] `shouldSatisfy` (not . null)
+      reserved svc >>= (`shouldSatisfy` (not . null))
+      releaseChunk rig (region 0 0 0)
+      waitDrain (inspectModelSTM svc >>= check . null . modelJobs)
+      reserved svc `shouldReturn` []
+      settleChecks svc
+    -- every chunk is air: the answer is the named material under the lowest level
+    let empty r = (generator r) {genChunk = \_ _ _ → []}
+    rigE ← newRig
+    withRigService rigE defaultConfig $ \svc → do
+      (_, lease) ← openGeneratedWith svc (empty rigE)
+      oracle ← newRig
+      found ← surfaceOf svc lease (column 0 0)
+      found `shouldBe` kernelSurface (empty oracle) (column 0 0)
+      found `shouldBe` Just (-1, "rock")
+      settleChecks svc
+    -- the fixture's ground ends at level 36, below the lowest level, 64; the sky levels are 100 to 102
+    let below r = (generator r) {genLowest = 64, genSkyLevel = \c → genSkyLevel (generator r) c + 60}
+    rigB ← newRig
+    withRigService rigB defaultConfig $ \svc → do
+      (_, lease) ← openGeneratedWith svc (below rigB)
+      oracle ← newRig
+      found ← surfaceOf svc lease (column 0 0)
+      found `shouldBe` kernelSurface (below oracle) (column 0 0)
+      found `shouldBe` Just (63, "rock")
+      settleChecks svc
+
+  it "asks a surface's sky level on the caller's thread only where its answer can depend on it; refuses a demand over the range limit or the region cap, and one with a level under the lowest under a range limit of zero before any call" $ do
+    me ← myThreadId
+    -- the levels differ and the column's sky level is the lowest level, 40
+    rig ← newRig
+    withRigService rig defaultConfig $ \svc → do
+      (_, lease) ← openGeneratedWith svc ((generator rig) {genLowest = 40})
+      surfaceOf svc lease (column 0 0) `shouldReturn` Just (39, "rock")
+      skyCalls rig `shouldReturn` [(column 0 0, me)]
+      chunkCalls rig `shouldReturn` []
+      settleChecks svc
+    -- equal levels, over a sky-level function that throws
+    rigQ ← newRig
+    withRigService rigQ defaultConfig $ \svc → do
+      (_, lease) ← openGeneratedWith svc ((generator rigQ) {genLowest = 50, genHighest = 50})
+      atomically (writeTVar (rigSkyAll rigQ) True)
+      surfaceOf svc lease (column 0 0) `shouldReturn` Just (49, "rock")
+      readTVarIO (rigCalls rigQ) `shouldReturn` []
+      settleChecks svc
+    -- the two empty demands, under a negative range limit
+    let negative = defaultConfig {configQueryLimits = Q.defaultQueryLimits {Q.limitRangeLevels = -1}}
+    rigM ← newRig
+    withRigService rigM negative $ \svc → do
+      (_, lease) ← openGeneratedWith svc ((generator rigM) {genLowest = axisMinValue, genHighest = axisMinValue})
+      atomically (writeTVar (rigSkyAll rigM) True)
+      surfaceOf svc lease (column 0 0) `shouldReturn` Nothing
+      readTVarIO (rigCalls rigM) `shouldReturn` []
+      modelRegions <$> inspectModel svc `shouldReturn` []
+      settleChecks svc
+    rigS ← newRig
+    let lowestSky r c = genSkyLevel (generator r) c - skyAt c + axisMinValue
+    withRigService rigS negative $ \svc → do
+      (_, lease) ← openGeneratedWith svc ((generator rigS) {genLowest = axisMinValue, genHighest = axisMinValue + 64, genSkyLevel = lowestSky rigS})
+      surfaceOf svc lease (column 0 0) `shouldReturn` Nothing
+      skyCalls rigS `shouldReturn` [(column 0 0, me)]
+      chunkCalls rigS `shouldReturn` []
+      modelRegions <$> inspectModel svc `shouldReturn` []
+      settleChecks svc
+    -- 41 levels, from the one under the lowest to the sky level, over a limit of 20
+    rigR ← newRig
+    withRigService rigR defaultConfig {configQueryLimits = Q.defaultQueryLimits {Q.limitRangeLevels = 20}} $ \svc → do
+      (_, lease) ← openGenerated svc rigR "main"
+      refusedWith <$> surfaceAt svc lease (column 0 0) >>= (`shouldSatisfy` isInvalid)
+      chunkCalls rigR `shouldReturn` []
+      settleChecks svc
+    -- levels 31 to 39 meet two regions, under a cap of one region a query
+    rigC ← newRig
+    withRigService rigC (configOf (\s → s {specQueryRegions = 1})) $ \svc → do
+      (_, lease) ← openGeneratedWith svc ((generator rigC) {genLowest = 32})
+      refusedWith <$> surfaceAt svc lease (column 0 0) >>= (`shouldSatisfy` isInvalid)
+      chunkCalls rigC `shouldReturn` []
+      settleChecks svc
+    rigZ ← newRig
+    withRigService rigZ defaultConfig {configQueryLimits = Q.defaultQueryLimits {Q.limitRangeLevels = 0}} $ \svc → do
+      (_, lease) ← openGenerated svc rigZ "main"
+      atomically (writeTVar (rigSkyAll rigZ) True)
+      refusedWith <$> surfaceAt svc lease (column 0 0) >>= (`shouldSatisfy` isInvalid)
+      readTVarIO (rigCalls rigZ) `shouldReturn` []
+      settleChecks svc
+
+  it "under a bank that holds one surface's demand and not two, admits a retry and a cell read sharing the surface's held top job, refuses another surface busy, and settles all three once the call is let go" $ do
+    -- the lowest level is 1, so a column's surface demand is levels 0 to 39: the chunks of regions 0 and 1, the top one 1
+    let shallow r = (generator r) {genLowest = 1}
+        heldOf x = [RegionCoord x 0 z | z ← [0, 1]]
+    calibration ← newRig
+    -- four held calls, so four generation workers
+    two ← withRigService calibration (generatedConfig 4 (256 * 1024 * 1024)) {configGenerationWorkers = 4} $ \svc → do
+      (_, lease) ← openGeneratedWith svc (shallow calibration)
+      forM_ (heldOf 0 <> heldOf 1) (holdChunk calibration)
+      forM_ [column 0 0, column 16 0] $ \c → okOf (surfaceAt svc lease c)
+      forM_ (heldOf 0 <> heldOf 1) (awaitChunkHeld calibration)
+      residentInUse svc
+    rig ← newRig
+    withRigService rig (generatedConfig 4 (two - 1)) $ \svc → do
+      (_, lease) ← openGeneratedWith svc (shallow rig)
+      forM_ (heldOf 0) (holdChunk rig)
+      surface ← okOf (surfaceAt svc lease (column 0 0))
+      forM_ (heldOf 0) (awaitChunkHeld rig)
+      jobs ← jobsOf svc (region 0 0 1)
+      retried ← okOf (retryArena svc lease)
+      cell ← okOf (cellAt svc lease (tile 0 0 35))
+      jobsOf svc (region 0 0 1) `shouldReturn` jobs
+      held ← footprint svc
+      refusedWith <$> surfaceAt svc lease (column 16 0) >>= (`shouldSatisfy` isBusy)
+      footprint svc `shouldReturn` held
+      forM_ (heldOf 0) (releaseChunk rig)
+      summary . surfaceTop <$> (await svc surface >>= expectSuccess) `shouldReturn` Just (35, "dirt")
+      void (await svc retried >>= expectSuccess)
+      materialOf . cellValue <$> (await svc cell >>= expectSuccess) `shouldReturn` expectedCell 0 0 35
+      settleChecks svc
+
+  it "refuses a surface of a column outside the extent before any call, and one whose demand meets a level outside a 16-level extent as the column read of its levels is" $ do
+    rig ← newRig
+    withRigService rig (generatedConfig 1 (256 * 1024 * 1024)) $ \svc → do
+      (_, lease) ← openGenerated svc rig "main"
+      atomically (writeTVar (rigSkyAll rig) True)
+      refusedWith <$> surfaceAt svc lease (column 2 0) >>= (`shouldSatisfy` isInvalid)
+      readTVarIO (rigCalls rig) `shouldReturn` []
+      settleChecks svc
+    -- the lowest level is 1 and the column's sky level 17: the surface's levels are 0 to 16
+    rigH ← newRig
+    withRigService rigH (configOf (\s → s {specExtentZ = 16})) $ \svc → do
+      (_, lease) ← openGeneratedWith svc ((generator rigH) {genLowest = 1, genSkyLevel = \c → genSkyLevel (generator rigH) c - skyAt c + 17})
+      surface ← refusedWith <$> surfaceAt svc lease (column 0 0)
+      surface `shouldSatisfy` isInvalid
+      columnRead ← refusedWith <$> columnAt svc lease (column 0 0) (range 0 17)
+      surface `shouldBe` columnRead
+      settleChecks svc
+
+  it "fails a surface whose walk meets a chunk that fails, naming the region" $ do
+    rig ← newRig
+    withRigService rig defaultConfig $ \svc → do
+      (_, lease) ← openGenerated svc rig "main"
+      setFault rig (region 0 0 1) (Just Throws)
+      void' <$> (okOf (surfaceAt svc lease (column 0 0)) >>= await svc) `shouldReturn` Left (Failed (Generator (ChunkThrew (region 0 0 1))))
+      settleChecks svc
+
+-- ---------------------------------------------------------------------------
+-- Views
+
+views ∷ Spec
+views = do
+  it "loads a view's regions, the chunk function called on a worker for each region between the stated levels and none above or below them, neither function while the demand is set, and nothing of the game on the owner" $ do
+    rig ← newRig
+    me ← myThreadId
+    withRigService rig defaultConfig $ \svc → do
+      -- the stated levels are 0 to 63: regions -1 and 2 of a column are wholly below and above them
+      (client, lease) ← openGeneratedWith svc ((generator rig) {genHighest = 64})
+      -- region (1, 0, 0)'s chunk is held, and the cells of it the view asks for are not resident
+      materialOf . cellValue <$> readCell svc lease (tile 16 0 12) `shouldReturn` expectedCell 16 0 12
+      view ← okOf (openView svc client)
+      earlier ← length <$> readTVarIO (rigCalls rig)
+      let demanded = [(region 0 0 z, cover 0 2) | z ← [-1 .. 2]] <> [(region 1 0 0, cover 1 2)]
+      void $ okOf (setViewDemand svc view lease [RegionDemand r c False | (r, c) ← demanded])
+      during ← readTVarIO (rigCalls rig)
+      [() | call ← take (length during - earlier) during, threadOf call == me] `shouldBe` []
+      waitDrain (inspectModelSTM svc >>= \m → check (null (modelJobs m) && all (null . viewPending) (modelViews m)))
+      calls ← readTVarIO (rigCalls rig)
+      workers ← workerThreads rig
+      [call | call ← take (length calls - earlier) calls, not (Set.member (threadOf call) workers)] `shouldBe` []
+      Set.fromList <$> chunkCalls rig `shouldReturn` Set.fromList [region 0 0 0, region 0 0 1, region 1 0 0]
+      chunkCallsOf rig (region 1 0 0) `shouldReturn` 1
+      owner ← ownerThreads rig
+      [call | call ← calls, Set.member (threadOf call) owner] `shouldBe` []
+      m ← inspectModel svc
+      [r | (r, c) ← demanded, not (or [coverageSubset c (regionCoverage i) | i ← modelRegions m, regionCoord i == r])] `shouldBe` []
+      settleChecks svc
+
+  it "keeps the resident bank within its limit, its invariants and its held chunks the charged ones, at every settled step of a view over more regions than it holds" $ do
+    rig ← newRig
+    withRigService rig (generatedConfig 1 (smallestResident 1)) $ \svc → do
+      (client, lease) ← openGenerated svc rig "main"
+      view ← okOf (openView svc client)
+      forM_ [0 .. 4] $ \step → do
+        void $ okOf (setViewDemand svc view lease [RegionDemand (region (step + i) 0 0) (cover 0 1) False | i ← [0 .. 3]])
+        waitDrain (inspectModelSTM svc >>= check . null . modelJobs)
+        residentWithinLimit svc
+        inspectInvariants svc >>= (`shouldBe` [])
+        atomically ((,) <$> inspectCensusSTM svc <*> inspectModelSTM svc) >>= (`shouldBe` []) . uncurry usageDisagreements
+      settleChecks svc
+
+  it "reports a view's region whose chunk fails as failed, and loads its other regions" $ do
+    rig ← newRig
+    withRigService rig defaultConfig $ \svc → do
+      (client, lease) ← openGenerated svc rig "main"
+      setFault rig (region 1 0 0) (Just Throws)
+      view ← okOf (openView svc client)
+      void $ okOf (setViewDemand svc view lease [RegionDemand (region x 0 0) (cover 0 1) False | x ← [0 .. 2]])
+      waitDrain $ do
+        m ← inspectModelSTM svc
+        check (null (modelJobs m) && and [not (null (viewFailed v)) && all (`elem` viewFailed v) (viewPending v) | v ← modelViews m])
+      m ← inspectModel svc
+      map viewFailed (modelViews m) `shouldBe` [[region 1 0 0]]
+      [regionCoord i | i ← modelRegions m, coverageSubset (cover 0 1) (regionCoverage i)] `shouldMatchList` [region 0 0 0, region 2 0 0]
+      settleChecks svc
+
+  it "ends a view cleared while a call for its region is held with nothing reserved for it once the call is let go" $ do
+    rig ← newRig
+    withRigService rig defaultConfig $ \svc → do
+      (client, lease) ← openGenerated svc rig "main"
+      view ← okOf (openView svc client)
+      holdChunk rig (region 0 0 0)
+      void $ okOf (setViewDemand svc view lease [RegionDemand (region 0 0 0) (cover 0 1) False])
+      awaitChunkHeld rig (region 0 0 0)
+      okOf (clearViewDemand svc view)
+      releaseChunk rig (region 0 0 0)
+      waitDrain (inspectModelSTM svc >>= check . null . modelJobs)
+      reserved svc `shouldReturn` []
+      settleChecks svc
+
+-- ---------------------------------------------------------------------------
+-- Snapshots
+
+snapshots ∷ Spec
+snapshots =
+  it "gives a snapshot's loaded cells; under a full bank a pinned region's chunk is dropped alone, the snapshot still gives them and the detail stays charged, and a later read generates the chunk again" $ do
+    rig ← newRig
+    withRigService rig (generatedConfig 1 (smallestResident 1)) $ \svc → do
+      (_, lease) ← openGenerated svc rig "main"
+      void (okOf (columnAt svc lease droppedColumn (range 32 40)) >>= await svc >>= expectSuccess)
+      let cells snapshot = [materialOfSnapshot (snapshotCell snapshot (tile 0 0 z)) | z ← [32 .. 39]]
+          expected = [Just (expectedCell 0 0 z) | z ← [32 .. 39]]
+      kept ← okOf $ withSnapshot svc lease [droppedRegion] $ \snapshot → do
+        cells snapshot `shouldBe` expected
+        -- reads of other regions fill the bank: the pinned region keeps its detail and may give up only its chunk
+        info ← fillUntilDropped svc lease 1
+        cells snapshot `shouldBe` expected
+        pure info
+      regionChunkBytes kept `shouldBe` Nothing
+      (regionBytes kept > 0) `shouldBe` True
+      calls ← chunkCallsOf rig droppedRegion
+      materialOf . cellValue <$> readCellPatient svc lease (tile 1 0 33) `shouldReturn` expectedCell 1 0 33
+      chunkCallsOf rig droppedRegion `shouldReturn` calls + 1
+      settleChecks svc
+
+-- ---------------------------------------------------------------------------
+-- Helpers
+
+-- | A client with an arena named "main" over the given generator.
+openGeneratedWith ∷ Service → GeneratorSpec Mat → IO (Client, ArenaLease)
+openGeneratedWith svc spec' = do
+  client ← okOf (registerClient svc)
+  lease ← okOf (openGeneratedArena svc client "main" spec') >>= await svc >>= expectSuccess
+  pure (client, lease)
+
+-- | A surface's answer: the level and material name of its top, or nothing.
+surfaceOf ∷ Service → ArenaLease → Column → IO (Maybe (Integer, String))
+surfaceOf svc lease c = summary . surfaceTop <$> (okOf (surfaceAt svc lease c) >>= await svc >>= expectSuccess)
+
+summary ∷ Maybe Q.Occupied → Maybe (Integer, String)
+summary = fmap (\o → (toInteger (axisValue (Q.occupiedLevel o)), materialIdString (Q.occupiedMaterial o)))
+
+-- | What the kernel's own read answers for a column's surface, over every chunk of the stated levels, packed by the kernel.
+kernelSurface ∷ GeneratorSpec Mat → Column → Maybe (Integer, String)
+kernelSurface spec' c = G.withGenerated spec' (error . show) $ \source →
+  let lowest = G.generatedLowest source
+      highest = G.generatedHighest source
+      regions = [RegionCoord 0 0 (fromInteger rz) | lowest < highest, rz ← [lowest `div` 32 .. (highest - 1) `div` 32]]
+      held = foldr (\r chunks → either (error . show) (`G.holdChunk` chunks) (G.packChunk source r)) G.noChunks regions
+   in either (error . show) summary (Q.highestOccupied (G.holding source held) emptyChanges c)
+
+-- | The columns @[x0, x1)@ of a region's row 0, all 32 levels.
+cover ∷ Int → Int → Coverage
+cover x0 x1 = either (error . show) id (coverageBox x0 x1 0 1 0 32)
+
+-- | The function-arena limits with some figures changed, and a resident bank large enough for every example.
+configOf ∷ (LimitsSpec → LimitsSpec) → Config
+configOf change = defaultConfig {configLimits = either (error . show) id (mkLimits (change (generatedSpec 2 (256 * 1024 * 1024))))}
+
+-- | Every bank's reserved bytes that are not zero.
+reserved ∷ Service → IO [Word64]
+reserved svc = (\m → [r | b ← allBanks, let r = ledgerReserved (bankLedger m b), r /= 0]) <$> inspectModel svc
+
+-- | The resident bank's bytes in use: held and reserved.
+residentInUse ∷ Service → IO Integer
+residentInUse svc = (\m → let l = bankLedger m ResidentBank in toInteger (ledgerOccupied l + ledgerReserved l)) <$> inspectModel svc
+
+-- | What the model holds: its regions' charges, every bank's bytes and its jobs.
+footprint ∷ Service → IO ([(RegionCoord, Word64, Maybe Word64)], [(Word64, Word64)], [JobInfo])
+footprint svc = do
+  m ← inspectModel svc
+  pure
+    ( [(regionCoord i, regionBytes i, regionChunkBytes i) | i ← modelRegions m]
+    , [(ledgerOccupied l, ledgerReserved l) | b ← allBanks, let l = bankLedger m b]
+    , modelJobs m
+    )
+
+jobsOf ∷ Service → RegionCoord → IO [JobInfo]
+jobsOf svc r = (\m → [j | j ← modelJobs m, jobRegion j == r]) <$> inspectModel svc
+
+-- | Read a cell of each region along the row from the one given, until the pinned region's chunk is dropped or 64 regions
+-- were read; what the model has of the pinned region then.
+fillUntilDropped ∷ Service → ArenaLease → Integer → IO RegionInfo
+fillUntilDropped svc lease i = do
+  materialOf . cellValue <$> readCellPatient svc lease (tile (16 * i) 0 12) `shouldReturn` expectedCell (16 * i) 0 12
+  info ← pinnedInfo svc
+  if regionChunkBytes info == Nothing || i >= 64 then pure info else fillUntilDropped svc lease (i + 1)
+
+pinnedInfo ∷ Service → IO RegionInfo
+pinnedInfo svc = do
+  m ← inspectModel svc
+  case [i | i ← modelRegions m, regionCoord i == droppedRegion] of
+    i : _ → pure i
+    [] → expectationFailure "the pinned region is not resident" >> fail "unreachable"
+
+threadOf ∷ Call → ThreadId
+threadOf = \case
+  ChunkCall _ t → t
+  SkyCall _ t → t
+
+materialOfSnapshot ∷ SnapshotCell → Maybe (Maybe String)
+materialOfSnapshot = \case
+  Known cell → Just (materialOf cell)
+  _ → Nothing
+
+void' ∷ Either Settlement a → Either Settlement ()
+void' = fmap (const ())
+
+isInvalid ∷ Maybe Refused → Bool
+isInvalid = \case
+  Just (RefusedInvalid _) → True
+  _ → False
+
+isBusy ∷ Maybe Refused → Bool
+isBusy = \case
+  Just (RefusedBusy _) → True
+  _ → False
