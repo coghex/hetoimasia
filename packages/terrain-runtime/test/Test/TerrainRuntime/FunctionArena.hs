@@ -408,23 +408,22 @@ lifecycle = do
     let one = defaultConfig {configGenerationWorkers = 1}
     rig ← newRig
     rec ← recordingSupervisor
-    (do
-        svc ← withSupervisedService rec one (rigProbe rig noProbe) $ \svc → do
-          (_, lease) ← openGenerated svc rig "main"
-          holdChunk rig (region 0 0 0)
-          a ← okOf (cellAt svc lease (tile 0 0 12))
-          awaitChunkHeld rig (region 0 0 0)
-          b ← okOf (cellAt svc lease (tile 16 0 12))
-          waitFor (runningJobsSTM svc (region 1 0 0) >>= check . (== 1))
-          [worker] ← generationWorkers rec
-          requestCancel worker
-          void' <$> await svc a `shouldReturn` Left (Failed ArenaClosed)
-          void' <$> await svc b `shouldReturn` Left (Failed ArenaClosed)
-          refusedWith <$> cellAt svc lease (tile 32 0 12) `shouldReturn` Just RefusedClosed
-          void (waitFor (awaitCompletion worker))
-          pure svc
-        banksZero svc)
-      `finally` releaseChunk rig (region 0 0 0)
+    -- the chunk is let go inside the service's scope, before its end waits for the workers
+    ended ← withSupervisedService rec one (rigProbe rig noProbe) $ \svc → flip finally (releaseChunk rig (region 0 0 0)) $ do
+      (_, lease) ← openGenerated svc rig "main"
+      holdChunk rig (region 0 0 0)
+      a ← okOf (cellAt svc lease (tile 0 0 12))
+      awaitChunkHeld rig (region 0 0 0)
+      b ← okOf (cellAt svc lease (tile 16 0 12))
+      waitFor (runningJobsSTM svc (region 1 0 0) >>= check . (== 1))
+      [worker] ← generationWorkers rec
+      requestCancel worker
+      void' <$> await svc a `shouldReturn` Left (Failed ArenaClosed)
+      void' <$> await svc b `shouldReturn` Left (Failed ArenaClosed)
+      refusedWith <$> cellAt svc lease (tile 32 0 12) `shouldReturn` Just RefusedClosed
+      void (waitFor (awaitCompletion worker))
+      pure svc
+    banksZero ended
     rec' ← recordingSupervisor
     withSupervisedService rec' one (rigProbe rig noProbe) $ \svc → do
       [worker] ← generationWorkers rec'
