@@ -46,6 +46,13 @@ module Test.TerrainRuntime.FunctionArena.Rig
 
     -- * Services
   , chunkFigure
+  , generatedSpec
+  , generatedConfig
+  , smallestResident
+  , residentWithinLimit
+  , droppedRegion
+  , droppedColumn
+  , withChunkDroppedAlone
   , withRigService
   , withRigServiceUsing
   , RecordingSupervisor (..)
@@ -72,7 +79,8 @@ import Hetoimasia.Terrain.Cell (Cell (..), Column (..), materialIdString)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), axisValue)
 import Data.Word (Word8)
 import Hetoimasia.Terrain.Generated (GeneratedShape (..), GeneratorSpec (..), Stretch (..), maxPackedChunkBytes)
-import Hetoimasia.Terrain.Residency (allBanks, bankLedger, ledgerOccupied, ledgerReserved)
+import Data.Either (isRight)
+import Hetoimasia.Terrain.Residency (Bank (..), JobInfo (..), Ledger (..), LimitsSpec (..), RegionInfo (..), allBanks, bankLedger, mkLimits, modelJobs, modelRegions)
 import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Types (minHeadroomBytes, mkStorageConfig)
 import Hetoimasia.Terrain.Shape (cornerMaskValue)
@@ -80,7 +88,8 @@ import System.IO.Temp (withSystemTempDirectory)
 import System.IO.Unsafe (unsafePerformIO)
 import Test.Hspec (shouldBe)
 import Test.Support.Bounded (bounded)
-import Test.TerrainRuntime.Fixtures (expectSuccess, okOf, quiet, smallestStore)
+import Control.Monad (forM, forM_, void)
+import Test.TerrainRuntime.Fixtures (column, expectSuccess, okOf, quiet, range, smallestStore, tile, waitFor)
 import Test.TerrainRuntime.Storage.Harness (fsNameOf)
 
 -- | The generator's materials.
@@ -276,6 +285,88 @@ setSkyFault rig c fault = atomically (modifyTVar' (rigSkyFaults rig) (Map.alter 
 -- | The largest packed chunk, as the chunk figure a service needs to open a generator.
 chunkFigure ∷ Integer
 chunkFigure = toInteger maxPackedChunkBytes
+
+-- | Small limits for a function arena: the chunk figure, the given load-job slots and resident bank, queries of at most two
+-- regions, and an extent of the one column @(0, 0)@ of each region, which the examples under these limits read.
+generatedSpec ∷ Integer → Integer → LimitsSpec
+generatedSpec slots resident =
+  LimitsSpec
+    { specResidentBytes = resident
+    , specEditBytes = 4096
+    , specStagingBytes = 128 * 1024 * 1024
+    , specLoadJobs = slots
+    , specQueuedCommands = 6
+    , specPinsPerView = 2
+    , specAgingQuanta = 3
+    , specQueryRegions = 2
+    , specExtentX = 1
+    , specExtentY = 1
+    , specExtentZ = 32
+    , specHoldRegions = 2
+    , specCameraRegions = 4
+    , specChunkBytes = chunkFigure
+    }
+
+generatedConfig ∷ Integer → Integer → Config
+generatedConfig slots resident = defaultConfig {configLimits = either (error . show) id (mkLimits (generatedSpec slots resident))}
+
+-- | The smallest resident bank, to the hundred bytes, the model accepts with the given load-job slots and the chunk figure.
+smallestResident ∷ Integer → Integer
+smallestResident slots = case [r | r ← [1000, 1100 ..], isRight (mkLimits (generatedSpec slots r))] of
+  r : _ → r
+  [] → error "no resident bank is accepted"
+
+-- | The resident bank's bytes in use are within its limit.
+residentWithinLimit ∷ Service → IO ()
+residentWithinLimit svc = do
+  l ← (`bankLedger` ResidentBank) <$> inspectModel svc
+  (ledgerOccupied l + ledgerReserved l <= ledgerLimit l) `shouldBe` True
+
+-- | The region 'withChunkDroppedAlone' drops the chunk of, and the column of its detail.
+droppedRegion ∷ RegionCoord
+droppedRegion = RegionCoord 0 0 1
+
+droppedColumn ∷ Column
+droppedColumn = column 0 0
+
+-- | A service with the given load-job slots in which 'droppedRegion' has detail and its chunk was dropped alone, handed to the
+-- body with the arena's lease once every read of the setup has answered. The detail is levels 32 to 39 of 'droppedColumn',
+-- which ends at its sky level (40), and level 41.
+--
+-- The setup reads those levels below the sky level, which generates the chunk; then, with the calls of four other regions held,
+-- reads a cell of each, so that every load-job slot is taken; then reads level 41, which names the region and asks for no
+-- chunk. The resident bank is one byte short of what that last admission needs, so it takes the one victim it may: the chunk,
+-- alone, since the admission names the region and the regions with jobs are kept. The bank is sized from a first service that
+-- does the same over a large bank, and measures what that admission brings the bank's bytes in use to. Every hold is then let
+-- go, so the four other regions and level 41 are answered, and their reservations return.
+withChunkDroppedAlone ∷ Rig → Integer → Probe → (Service → ArenaLease → IO a) → IO a
+withChunkDroppedAlone rig slots probe body = do
+  calibration ← newRig
+  needed ← withRigService calibration (generatedConfig slots (256 * 1024 * 1024)) $ \svc → do
+    (_, lease) ← openGenerated svc calibration "main"
+    void (setUp calibration svc lease)
+    l ← (`bankLedger` ResidentBank) <$> inspectModel svc
+    pure (toInteger (ledgerOccupied l + ledgerReserved l))
+  withRigServiceUsing rig (generatedConfig slots (needed - 1)) probe $ \svc → do
+    (_, lease) ← openGenerated svc rig "main"
+    finish ← setUp rig svc lease
+    waitFor $ do
+      m ← inspectModelSTM svc
+      check (or [regionChunkBytes i == Nothing | i ← modelRegions m, regionCoord i == droppedRegion])
+    finish
+    body svc lease
+  where
+    others = [RegionCoord (1 + i) 0 0 | i ← [0 .. 3]]
+    setUp r svc lease = do
+      void (okOf (columnAt svc lease droppedColumn (range 32 40)) >>= await svc >>= expectSuccess)
+      forM_ others (holdChunk r)
+      pending ← forM others $ \o → okOf (cellAt svc lease (tile (16 * toInteger (regionX o)) 0 12))
+      above ← okOf (cellAt svc lease (tile 0 0 41))
+      waitFor (inspectModelSTM svc >>= \m → check (or [jobRegion j == droppedRegion | j ← modelJobs m]))
+      pure $ do
+        forM_ others (releaseChunk r)
+        forM_ pending (\p → void (await svc p >>= expectSuccess))
+        void (await svc above >>= expectSuccess)
 
 -- | A service built with the rig's probe over the given one, on the standalone supervisor; every hold is let go on every exit
 -- from the body, before the service drains.

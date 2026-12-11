@@ -4,12 +4,13 @@
 module Test.TerrainRuntime.FunctionArena (spec) where
 
 import Control.Concurrent.STM
-import Control.Monad (void)
+import Control.Monad (forM_, void)
 import qualified Data.Set as Set
 import Control.DeepSeq (NFData (..))
 import Hetoimasia.Terrain.Cell (Column (..), ZRange, zRangeHi, zRangeLo)
 import Hetoimasia.Terrain.Generated (ChunkFailure (..), GeneratedError (..), GeneratorSpec (..))
 import qualified Hetoimasia.Terrain.Query as Q
+import Hetoimasia.Terrain.Residency (RegionInfo (..), coverageSubset, modelRegions)
 import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Source (SourceError (..), SourceLimits (..))
 import Test.Hspec
@@ -20,6 +21,7 @@ spec ∷ Spec
 spec = describe "A function arena" $ do
   opening
   reading
+  dropping
   lifecycle
 
 -- ---------------------------------------------------------------------------
@@ -124,6 +126,39 @@ reading = do
       skyCalls rig0 `shouldReturn` []
 
 -- ---------------------------------------------------------------------------
+-- Dropping and generating again
+
+dropping ∷ Spec
+dropping = do
+  it "keeps the resident bank within its limit as reads over more regions than fit drop chunks, and generates a dropped chunk again" $ do
+    rig ← newRig
+    withRigService rig (generatedConfig 1 (smallestResident 1)) $ \svc → do
+      (_, lease) ← openGenerated svc rig "main"
+      forM_ [0 .. 19] $ \i → do
+        materialOf . cellValue <$> readCellPatient svc lease (tile (16 * i) 0 12) `shouldReturn` expectedCell (16 * i) 0 12
+        residentWithinLimit svc
+        inspectInvariants svc >>= (`shouldBe` [])
+      materialOf . cellValue <$> readCellPatient svc lease (tile 0 0 12) `shouldReturn` expectedCell 0 0 12
+      chunkCallsOf rig (region 0 0 0) `shouldReturn` 2
+      settleChecks svc
+
+  it "drops a chunk alone and keeps its region's detail; the cell at the sky level above the detail reads no chunk; a read that needs the chunk generates it again" $ do
+    rig ← newRig
+    withChunkDroppedAlone rig 1 noProbe $ \svc lease → do
+      kept ← droppedInfo svc
+      regionChunkBytes kept `shouldBe` Nothing
+      (regionBytes kept > 0) `shouldBe` True
+      inspectInvariants svc >>= (`shouldBe` [])
+      calls ← chunkCallsOf rig droppedRegion
+      materialOf . cellValue <$> readCellPatient svc lease (tile 0 0 40) `shouldReturn` Nothing
+      chunkCallsOf rig droppedRegion `shouldReturn` calls
+      merged ← droppedInfo svc
+      coverageSubset (regionCoverage kept) (regionCoverage merged) `shouldBe` True
+      runsOf <$> readColumn svc lease droppedColumn (range 32 42) `shouldReturn` expectedRuns 0 0 32 42
+      chunkCallsOf rig droppedRegion `shouldReturn` calls + 1
+      settleChecks svc
+
+-- ---------------------------------------------------------------------------
 -- Lifecycle
 
 lifecycle ∷ Spec
@@ -187,6 +222,14 @@ type ZRange' = ZRange
 
 runsOf ∷ ColumnAnswer → [(Integer, Integer, Maybe String)]
 runsOf answer = [(zRangeLo (Q.runRange r), zRangeHi (Q.runRange r), materialOf (Q.runCell r)) | r ← columnAnswerRuns answer]
+
+-- | What the model has of 'droppedRegion'.
+droppedInfo ∷ Service → IO RegionInfo
+droppedInfo svc = do
+  m ← inspectModel svc
+  case [i | i ← modelRegions m, regionCoord i == droppedRegion] of
+    i : _ → pure i
+    [] → expectationFailure "the dropped region is not resident" >> fail "unreachable"
 
 -- | No call of the sky-level function ran on the owner thread.
 noSkyOnOwner ∷ Rig → IO ()
