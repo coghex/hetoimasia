@@ -1,6 +1,6 @@
 {-# OPTIONS_GHC -fno-full-laziness #-}
--- Not -fno-cse as well: with GHC 9.14.1 it miscompiles the fault lookup in 'chunkCall', whose found value comes back as a null
--- pointer.
+-- Not -fno-cse as well, which is not needed: each 'unsafePerformIO' here is the body of a NOINLINE function of its arguments,
+-- and no expression in this module repeats a call.
 
 -- | The function arenas' fixture: a small labelled generator whose functions record each call and the thread it ran on, and
 -- which the test can make fail, throw or hold; a probe that records the owner's and the generation workers' threads; and a
