@@ -402,7 +402,7 @@ decide svc credit dec = do
             , r /= rid
             , reqArena q == Just aid
             , case reqPhase q of Done → False; _ → True
-            , case reqCmd q of CRemove {} → True; CNarrow {} → True; CReplace {} → True; CCell {} → True; CColumn {} → True; CSurface {} → True; CKnowledge {} → True; _ → False
+            , case reqCmd q of CRemove {} → True; CNarrow {} → True; CReplace {} → True; CCell {} → True; CColumn {} → True; CSurface {} → True; CGeneratedSurface {} → True; CKnowledge {} → True; _ → False
             ]
       forM_ others (readmitSTM svc)
     regionGeneration st aid region =

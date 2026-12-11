@@ -502,6 +502,7 @@ isDataCmd = \case
   CCell {} → True
   CColumn {} → True
   CSurface {} → True
+  CGeneratedSurface {} → True
   CRemove {} → True
   CNarrow {} → True
   CReplace {} → True
@@ -578,7 +579,7 @@ pickRequestWork svc st adm open holdReads = do
       CEdited {} → True
       -- A SURFACE'S WALK over a function arena takes its next step when that step's region's part of its demand is resident (and its
       -- chunk held, where the demand asks for it), whatever the regions below it hold; one with no demand settles in its turn
-      CSurface _ (OverFunction lo hi _)
+      CGeneratedSurface _ lo hi _
         | lo >= hi → True
         | otherwise →
             reqModel req
@@ -1084,7 +1085,7 @@ stageFromRuns svc rid runs revision readAt = do
          case changesOfRuns config False runs of
            Left why → atomically (terminate svc rid (Failed (HostFailure ("the runs a read gathered are not valid changes: " <> why))))
            Right changes → case reqCmd req of
-             CSurface column (OverFunction lo hi sky) → walkStep st aid source held changes column lo hi sky
+             CGeneratedSurface column lo hi sky → walkStep st aid source held changes column lo hi sky
              cmd → answer req aid (generatedAnswer config aid revision source held changes cmd)
       RecipeSource source → do
        let
@@ -1106,7 +1107,7 @@ stageFromRuns svc rid runs revision readAt = do
         -- the next read finds. A level between them is a source level no run changes, so it is occupied only if the
         -- source says so. So the reads grow with the runs and the source's occupied cells met, never with the width of an
         -- empty gap. It builds no overlay: the highest cell is folded from the packed runs and the source ('surfaceHighest').
-        CSurface column _
+        CSurface column
           | probing
           , Just top ← surfaceProbeTop source column runs →
               -- only for a request still live: one cancelled or ended meanwhile keeps nothing
@@ -1209,7 +1210,7 @@ stageFromRuns svc rid runs revision readAt = do
                 Just q → do
                   modifySt svc $ \s →
                     s
-                      { stateRequests = Map.insert rid q {reqCmd = CSurface column (OverFunction level (level + 1) sky)} (stateRequests s)
+                      { stateRequests = Map.insert rid q {reqCmd = CGeneratedSurface column level (level + 1) sky} (stateRequests s)
                       , stateSurfaceWindow = Map.delete rid (stateSurfaceWindow s)
                       }
                   readmitSTM svc rid
@@ -1226,7 +1227,7 @@ stageFromRuns svc rid runs revision readAt = do
               _ → s
           | otherwise → void $ stage svc rid (Just aid) revision (StagedAnswer (ASurface (SurfaceAnswer aid revision Nothing)))
     -- the levels a surface read reads now: [lo, hi)
-    surfaceWindow s column = case commandRanges (surfaceCursor s rid revision) (CSurface column OverRecipe) of
+    surfaceWindow s column = case commandRanges (surfaceCursor s rid revision) (CSurface column) of
       [(_, lo, hi)] → Just (lo, hi)
       _ → Nothing
 
@@ -1343,7 +1344,7 @@ prepareReq svc rid = do
        in maybe (pure False) (\aid → started aid (ReadEdited prepares (units - fromEnum prepares) regions)) (reqArena req)
     -- a surface over a function reads the stored changes of its walk's next step, one region's levels; one with no demand is
     -- answered with no cell, as the kernel answers it, and reads nothing
-    cmd@(CSurface column (OverFunction lo hi _)) → withArena req $ \(aid, arena) →
+    cmd@(CGeneratedSurface column lo hi _) → withArena req $ \(aid, arena) →
       let (_, top) = surfaceWalk st rid (arenaRevision arena) lo hi
           ranges = [(column, max lo (stepRegion top * regionLevelsI), top)]
        in if lo >= top

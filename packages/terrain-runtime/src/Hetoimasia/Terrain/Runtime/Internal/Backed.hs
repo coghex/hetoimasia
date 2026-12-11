@@ -1031,6 +1031,7 @@ contenders st = do
       CCell {} → True
       CColumn {} → True
       CSurface {} → True
+      CGeneratedSurface {} → True
       CRemove {} → True
       CNarrow {} → True
       CReplace {} → True

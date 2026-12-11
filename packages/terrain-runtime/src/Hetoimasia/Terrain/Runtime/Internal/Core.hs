@@ -421,7 +421,7 @@ demandFor ∷ Source → Changes → Cmd → Either String [RegionDemand]
 demandFor source changes cmd = case cmd of
   CCell tile _ → Right [tileDemand tile]
   CColumn column range _ → columnDemands column range
-  CSurface column _ → demandAt column (Q.highestOccupied source changes column)
+  CSurface column → demandAt column (Q.highestOccupied source changes column)
   CRemove tile _ → Right [tileDemand tile]
   CNarrow tile _ _ _ → Right [tileDemand tile]
   CReplace request → Right (editDemands (packedTiles request))
@@ -442,7 +442,7 @@ functionDemands source = \case
   CCell tile@(TileCoord x y z) sky → withChunks (asked sky (Column x y) (axisValue z) (axisValue z + 1)) [tileDemand tile]
   CColumn column range sky → columnDemands column range >>= withChunks (asked sky column (fromInteger (zRangeLo range)) (fromInteger (zRangeHi range)))
   -- a surface read's whole demand: a column read's of the levels its answer can lie in, nothing where they are empty
-  CSurface column (OverFunction lo hi sky)
+  CGeneratedSurface column lo hi sky
     | lo >= hi → Right []
     | otherwise → either (Left . show) Right (mkZRange (toInteger lo) (toInteger hi)) >>= columnDemands column >>= withChunks (asked sky column lo hi)
   _ → Left "not a read over a function"
@@ -467,7 +467,7 @@ noteJobSkies svc cmd report = case (skyOf cmd, R.reportDecision report) of
     skyOf = \case
       CCell _ sky → sky
       CColumn _ _ sky → sky
-      CSurface _ (OverFunction _ _ sky) → sky
+      CGeneratedSurface _ _ _ sky → sky
       _ → SkyNotNeeded
 
 -- | The jobs a call or an arrived chunk is with: those that wait for each call and those that took each arrival.
@@ -552,7 +552,9 @@ commandRanges ∷ Maybe (Int64, Int64) → Cmd → [(Column, Int64, Int64)]
 commandRanges surfaceWindow = \case
   CCell (TileCoord x y z) _ → [(Column x y, axisValue z, axisValue z + 1)]
   CColumn column range _ → [(column, fromInteger (zRangeLo range), fromInteger (zRangeHi range))]
-  CSurface column _ → [(column, lo, hi)] where (lo, hi) = fromMaybe surfaceProbe surfaceWindow
+  CSurface column → [(column, lo, hi)] where (lo, hi) = fromMaybe surfaceProbe surfaceWindow
+  -- the whole of a walk's levels; its preparation reads one step of them at a time instead
+  CGeneratedSurface column lo hi _ → [(column, lo, hi) | lo < hi]
   CRemove (TileCoord x y z) _ → [(Column x y, axisValue z - 1, axisValue z + 2)]
   CNarrow (TileCoord x y z) _ _ _ → [(Column x y, axisValue z - 1, axisValue z + 2)]
   CReplace request → replacementRanges (packedTiles request)
@@ -610,6 +612,7 @@ keepCap ranges = \case
   CColumn {} → held
   -- a surface read also keeps the nearest run below its window: one more
   CSurface {} → held + length ranges
+  CGeneratedSurface {} → held
   _ → maxBound
   where
     held = sum [rangeKeep lo hi | (_, lo, hi) ← ranges]
@@ -636,7 +639,7 @@ readAnswer ∷ ArenaId → Revision → Source → Changes → Cmd → Either Fa
 readAnswer aid rev source changes cmd = case cmd of
   -- each answer is found before this returns: what is staged holds nothing of the changes it was read from
   CCell tile _ → let !value = Q.cellAt source changes tile in Right (ACell (CellAnswer aid rev value), [tileDemand tile])
-  CSurface column _ → let !found = Q.highestOccupied source changes column in surfaceAnswer aid rev column found
+  CSurface column → let !found = Q.highestOccupied source changes column in surfaceAnswer aid rev column found
   _ → Left (HostFailure "not a read")
 
 -- | A column's answer from the runs its read gathered, folded with no overlay built for them, and the demand it needs
@@ -1077,9 +1080,9 @@ readRegions ∷ Cmd → Maybe Int
 readRegions = \case
   CCell {} → Just 1
   CColumn _ range _ → Just (columnRegionCount range)
-  CSurface _ OverRecipe → Just 1
+  CSurface {} → Just 1
   -- over a function, the regions of the levels it holds: its whole demand, or its answer's tile once its walk found one
-  CSurface _ (OverFunction lo hi _)
+  CGeneratedSurface _ lo hi _
     | lo >= hi → Just 0
     | otherwise → Just (fromInteger ((toInteger hi - 1) `div` regionLevelsInteger - toInteger lo `div` regionLevelsInteger + 1))
   CKnowledge {} → Just 1
@@ -1453,7 +1456,7 @@ decide editStep svc st rid = \case
     surfaceCommand lease column asked = case liveArena lease of
       Left short → pure (Left short)
       Right (lid, ls, aid, arena) → case arenaGenerator arena of
-        Nothing → dataCommand lease (CSurface column OverRecipe)
+        Nothing → dataCommand lease (CSurface column)
         Just generator@(GenSource source _ _)
           | Just why ← beforeSky source → pure (Left (ShortRefused (RefusedInvalid why)))
           | otherwise → case (asked, generatedLowest source < generatedHighest source) of
@@ -1462,7 +1465,7 @@ decide editStep svc st rid = \case
               (SkyNotAsked, True)
                 | generatedLowest source > axisMinValue →
                     let under = fromInteger (generatedLowest source - 1)
-                     in dataCommandWith preview lease (CSurface column (OverFunction under (under + 1) SkyNotNeeded)) <&> \case
+                     in dataCommandWith preview lease (CGeneratedSurface column under (under + 1) SkyNotNeeded) <&> \case
                           Right _ → Left (ShortNeedsSky generator)
                           decided → decided
                 | otherwise → pure $ case recordRefusal config st readRecordBytes of
@@ -1473,7 +1476,7 @@ decide editStep svc st rid = \case
                       SkyAsked level → SkyAt level
                       SkyNotAsked → SkyNotNeeded
                     (lo, hi) = surfaceLevels source sky
-                    command = CSurface column (OverFunction lo hi sky)
+                    command = CGeneratedSurface column lo hi sky
                     decided
                       | lo >= hi = pure $ case recordRefusal config st (recordBytesOf (configQueryLimits config) command) of
                           Just refusal → Left (busyWhy refusal)
@@ -1636,14 +1639,14 @@ regionalCharge ∷ RegionalRec → Word64
 regionalCharge rec = fromMaybe (regionalReserved rec) (regionalFootprint rec)
 
 -- | A request whose outcome was fixed at admission (a receipt's replay or conflict): it holds its command slot until it settles.
--- | A surface read over a function arena whose demand is empty ('SurfaceGround'): it asks the model for nothing, holds its command
+-- | A surface read over a function arena whose demand is empty ('CGeneratedSurface'): it asks the model for nothing, holds its command
 -- slot from its admission to its settlement as a command that names no region does, and settles in its turn.
 isDemandless ∷ Req → Bool
 isDemandless = demandlessCmd . reqCmd
 
 demandlessCmd ∷ Cmd → Bool
 demandlessCmd = \case
-  CSurface _ (OverFunction lo hi _) → lo >= hi
+  CGeneratedSurface _ lo hi _ → lo >= hi
   _ → False
 
 isFixedReq ∷ Req → Bool
@@ -2415,7 +2418,7 @@ readmitSTM svc rid = do
                   -- a surface is admitted again with the demand its gather found, a fresh gather corrects it: the one it keeps while it
                   -- waits to be admitted, or, of one whose answer was staged, the tile at the level of the top that answer found. Over
                   -- a function its command names its demand ('functionDemands').
-                  CSurface column OverRecipe
+                  CSurface column
                     | not (null (reqDemand req)) → reqDemand req
                     | Just level ← stagedSurfaceLevel (reqPhase req) → either (const demands) id (demandAtLevel column level)
                   _ → demands

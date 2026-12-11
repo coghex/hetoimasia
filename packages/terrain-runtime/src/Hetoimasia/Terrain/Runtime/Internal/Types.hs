@@ -148,7 +148,6 @@ module Hetoimasia.Terrain.Runtime.Internal.Types
   , GenChunks (..)
   , noGenChunks
   , ReadSky (..)
-  , SurfaceGround (..)
   , CallRec (..)
   , CallPhase (..)
   , Closure (..)
@@ -814,9 +813,13 @@ data Cmd
     CCell {-# UNPACK #-} !TileCoord {-# UNPACK #-} !ReadSky
   | -- | A column read, with its column's sky level as a cell read keeps it, its range and sky level unpacked as a cell read's are.
     CColumn !Column {-# UNPACK #-} !ZRange {-# UNPACK #-} !ReadSky
-  | -- | A surface read, and the ground it reads: a recipe's, or, over a function arena, the levels its answer can lie in and its
-    -- column's sky level ('SurfaceGround').
-    CSurface !Column !SurfaceGround
+  | CSurface !Column
+  | -- | A surface read over a function arena: its column, the levels @[lo, hi)@ its answer can lie in, which are its whole demand
+    -- (from the level under the stated lowest, or the stated lowest where the column has none, up to its column's sky level; empty
+    -- when it can find no cell and asks for nothing), and its sky level as a cell read keeps one (none where the stated levels are
+    -- equal). Once its walk finds the answer the range is that one tile, the demand it is admitted again with. A constructor of its
+    -- own, so a recipe surface's record keeps its bound.
+    CGeneratedSurface !Column {-# UNPACK #-} !Int64 {-# UNPACK #-} !Int64 {-# UNPACK #-} !ReadSky
   | CRemove !TileCoord !(Maybe Precondition)
   | -- | A conditional narrowing: the cell the caller observed, the corners it keeps, and its precondition.
     CNarrow !TileCoord !Cell !CornerMask !(Maybe Precondition)
@@ -874,6 +877,7 @@ recordBytesOf limits = \case
   CCell {} → readRecordBytes
   CColumn _ range _ → columnRecordBytes limits range
   CSurface {} → readRecordBytes
+  CGeneratedSurface {} → readRecordBytes
   CKnowledge {} → readRecordBytes
   CRegions {} → readRecordBytes
   CReplace {} → replacementRecordBytes
@@ -1433,16 +1437,6 @@ noGenChunks = GenChunks noChunks Map.empty
 -- not been asked is never a request (an 'Hetoimasia.Terrain.Runtime.Internal.Core.AskedSky' of its submission). Unpacked into the
 -- read's command with the coordinate it is read at, so the record that keeps it is no larger than a read's record without one.
 data ReadSky = SkyNotNeeded | SkyAt {-# UNPACK #-} !Int64
-  deriving stock (Eq, Show)
-
--- | The ground a surface read reads. Over a recipe, its column, answered from the recipe and the changes. Over a function arena, the
--- levels @[lo, hi)@ its answer can lie in, which are its whole demand: from the level under the stated lowest (the stated lowest
--- where the column has none) up to its column's sky level; empty (@lo >= hi@) when it can find no cell and asks for nothing. Its
--- sky level is kept as a cell read keeps one (none where the stated levels are equal). Once its walk finds the answer the range is
--- that one tile, the demand it is admitted again with.
-data SurfaceGround
-  = OverRecipe
-  | OverFunction {-# UNPACK #-} !Int64 {-# UNPACK #-} !Int64 {-# UNPACK #-} !ReadSky
   deriving stock (Eq, Show)
 
 -- | A generation call: one at a time for a region of a function arena, from the dispatch that creates it until its result is
