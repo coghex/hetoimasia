@@ -336,7 +336,7 @@ ledgerSpec = describe "separate resident, edit and staging ledgers" $ do
     m0 ← opened tiny
     ledgersOf m0 `shouldBe` Ledgers (0, 0) (0, 0) (0, 0)
     (m1, accepted) ← stepOk m0 (q 1 (reg 0 0 0) (cell 0 0 0))
-    admission accepted `shouldBe` Admission [(JobId 0, reg 0 0 0)] [] [] 0 []
+    admission accepted `shouldBe` Admission [(JobId 0, reg 0 0 0)] [] [] 0 [] [] []
     -- Reserved, not yet occupied: 404 resident, 324 scratch; occupied staging is
     -- the command (160) and the interest (64).
     ledgersOf m1 `shouldBe` Ledgers (0, 404) (0, 0) (224, 332)
@@ -469,7 +469,7 @@ sharingSpec = describe "shared work and coverage" $ do
     (m1, first) ← stepOk m0 (q 1 (reg 0 0 0) (cell 0 0 0))
     (m2, second) ← stepOk m1 (q 2 (reg 0 0 0) (cell 0 0 0))
     admissionJobs (admission first) `shouldBe` [(JobId 0, reg 0 0 0)]
-    admission second `shouldBe` Admission [] [reg 0 0 0] [] 0 []
+    admission second `shouldBe` Admission [] [reg 0 0 0] [] 0 [] [] []
     length (modelJobs m2) `shouldBe` 1
     sort [o | InterestInfo o _ _ _ _ ← modelInterests m2] `shouldBe` [OwnerRequest (RequestId 1), OwnerRequest (RequestId 2)]
     -- One reservation, two interests and two commands.
@@ -608,7 +608,7 @@ fundedEvictionSpec = describe "admission funded by a committed eviction" $ do
     -- 324 free, 404 needed: 324 is funded now, 80 by the least recently used
     -- region, which is committed as a victim in this same step.
     (m4, accepted) ← stepOk m3 (q 3 (reg 2 0 0) (cell 0 0 0))
-    admission accepted `shouldBe` Admission [(JobId 2, reg 2 0 0)] [] [(a1, reg 0 0 0)] 80 []
+    admission accepted `shouldBe` Admission [(JobId 2, reg 2 0 0)] [] [(a1, reg 0 0 0)] 80 [] [] []
     ledgersOf m4 `shouldBe` Ledgers (676, 324) (0, 0) (224, 332)
     map jobPhase (modelJobs m4) `shouldBe` [JobWaiting]
     (jobActive <$> jobFor m4 (reg 2 0 0), jobDeferred <$> jobFor m4 (reg 2 0 0)) `shouldBe` (Just 324, Just 80)
@@ -645,7 +645,7 @@ fundedEvictionSpec = describe "admission funded by a committed eviction" $ do
     -- promised to two jobs.
     let two = SubmitQuery (RequestId 4) a1 rev0 [demand (reg 2 0 0) (cell 0 0 0), demand (reg 3 0 0) (cell 0 0 0)]
     (m6, accepted) ← stepOk m5 two
-    admission accepted `shouldBe` Admission [(JobId 4, reg 2 0 0), (JobId 5, reg 3 0 0)] [] [(a1, reg 0 0 0), (a1, reg 1 0 0)] 468 []
+    admission accepted `shouldBe` Admission [(JobId 4, reg 2 0 0), (JobId 5, reg 3 0 0)] [] [(a1, reg 0 0 0), (a1, reg 1 0 0)] 468 [] [] []
     ledgersOf m6 `shouldBe` Ledgers (1096, 340) (0, 0) (224 + 320, 2 * 332)
     -- V1's release funds the first job and part of the second; the second job
     -- is queued only when V2 has been released too.

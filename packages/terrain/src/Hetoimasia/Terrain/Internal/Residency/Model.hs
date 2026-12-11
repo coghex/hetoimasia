@@ -241,10 +241,9 @@ data InvalidReason
     UnsupportedRegion !RegionCoord
   | ArenaNotIncreasing !ArenaId
   | CostArithmetic
-  | -- | A demand asks for the region's chunk under limits whose chunk figure is zero.
+  | -- | A demand, or an entry of a camera description as submitted, asks for the region's chunk under limits whose
+    -- chunk figure is zero.
     ChunksDisabled !RegionCoord
-  | -- | A camera description asks for a region's chunk: views ask for none.
-    CameraAsksChunk !RegionCoord
   deriving stock (Eq, Show)
 
 data StaleReason
@@ -318,6 +317,11 @@ data Admission = Admission
   , -- | Regions whose chunk alone this admission takes, in LRU order: the detail stays. The owner discards each chunk
     -- and reports 'VictimReleased'. A region is in at most one of the two victim lists.
     admissionChunkVictims ∷ ![RegionKey]
+  , -- | The jobs left unneeded when this admission dropped a view's interest (an explicit admission taking a chunk a
+    -- view asked for): those dropped at once, their reservations returned, and those running, now cancelling and
+    -- awaiting their acknowledgement.
+    admissionDropped ∷ ![JobId]
+  , admissionCancelling ∷ ![JobId]
   }
   deriving stock (Eq, Show)
 
@@ -350,9 +354,10 @@ data Decision
   | -- | A late, withdrawn or superseded job's result was dropped; its
     -- reservations were released.
     Discarded !JobId
-  | -- | The failed job, the owners whose interests it served (dropped), and the
-    -- jobs that dropping them left unneeded: those dropped at once and those
-    -- running, awaiting their acknowledgement.
+  | -- | The failed job, the owners it failed (their interests dropped; a view's region is in 'viewFailed'), and the
+    -- jobs that dropping interests left unneeded: those dropped at once and those running, awaiting their
+    -- acknowledgement. A view the failure leaves with only explicit work loading its chunk is not failed and not
+    -- listed: its interest is dropped and its region is pending.
     JobFailedFor !JobId ![Owner] ![JobId] ![JobId]
   | -- | The new revision, the retained bytes returned, the owners whose demand
     -- lost its work to the commit, the queued jobs of the changed region that were
@@ -901,14 +906,28 @@ emptyCover = coverageDifference whole whole
     whole = either (error "emptyCover") id (coverageBox 0 1 0 1 0 1)
 
 -- | A job is needed while some interest of its target intersects its coverage, and, while the chunk is not held and
--- the job loads it, by every interest that asked for the chunk.
+-- the job loads it, by every interest that asked for the chunk: an explicit request's always, a view's only while the
+-- job is camera work (a view keeps work only through a camera admission).
 neededBy ∷ Model → Job → [(Owner, Interest)]
 neededBy m j =
   [ (o, i)
   | Just t ← [Map.lookup (jbArena j, jbRegion j) (mTargets m)]
   , (o, i) ← Map.toList (tgInterests t)
-  , coverageIntersects (inCoverage i) (jbCoverage j) || (inChunk i && jbLoadsChunk j && isNothing (tgChunk t))
+  , needsJob t o i j
   ]
+
+-- | Whether this interest of a region needs this job of it: see 'neededBy'.
+needsJob ∷ Target → Owner → Interest → Job → Bool
+needsJob t o i j = coverageIntersects (inCoverage i) (jbCoverage j) || (chunkFrom t i j && (jbCamera j || not (isView o)))
+
+-- | Whether the interest asked for the chunk, the chunk is not held and the job loads it.
+chunkFrom ∷ Target → Interest → Job → Bool
+chunkFrom t i j = inChunk i && jbLoadsChunk j && isNothing (tgChunk t)
+
+isView ∷ Owner → Bool
+isView = \case
+  OwnerView _ → True
+  OwnerRequest _ → False
 
 -- | Accepted and not cancelling: waiting for funding, queued or running.
 liveJob ∷ Job → Bool
@@ -921,6 +940,10 @@ chunkOf m key = Map.lookup key (mTargets m) >>= tgChunk
 -- | Whether a live job loads the region's chunk.
 chunkLoading ∷ Model → RegionKey → Bool
 chunkLoading m key = or [True | (_, j) ← jobsFor m key, liveJob j, jbLoadsChunk j]
+
+-- | Whether a live job that is camera work loads the region's chunk: what a view's interest can wait on for it.
+cameraChunkLoading ∷ Model → RegionKey → Bool
+cameraChunkLoading m key = or [True | (_, j) ← jobsFor m key, liveJob j, jbLoadsChunk j, jbCamera j]
 
 -- | Whether something keeps the region's held chunk: an interest that asked for it or a live asking job.
 chunkKept ∷ Model → RegionKey → Bool
@@ -1170,8 +1193,9 @@ planAdmission m arena owner demands extras = do
 -- allow, its chunk going with its detail (both credits fund the admission), or a chunk that nothing keeps, going alone,
 -- wherever its region is not taken whole: where something keeps the detail, where the admission names the region, and
 -- where the region holds no detail. Whether a chunk is kept is judged with the admission's own interests in place, so a
--- region it names keeps its chunk exactly when something else keeps it or the admission's demand asks for it. Each
--- victim is returned with whether it is taken whole.
+-- region it names keeps its chunk exactly when something else keeps it or the admission's demand asks for it. A view's
+-- interest keeps a chunk against a camera admission only: an explicit admission takes it and drops the interest, as
+-- it does for detail. Each victim is returned with whether it is taken whole.
 fundByEviction ∷ Model → Bool → Owner → Set RegionKey → Set RegionKey → [(Word64, Word64)] → Word64 → Either Refusal ([(Word64, Word64, Map RegionKey Word64)], [(RegionKey, Bool)])
 fundByEviction m explicit owner exclude asking parts shortfall =
   case assign parts [] [] candidates of
@@ -1209,7 +1233,7 @@ fundByEviction m explicit owner exclude asking parts shortfall =
     named key = Set.member key exclude
     kept key t =
       (named key && Set.member key asking)
-        || or [True | (o, i) ← Map.toList (tgInterests t), inChunk i, not (named key && o == owner)]
+        || or [True | (o, i) ← Map.toList (tgInterests t), inChunk i, not (named key && o == owner), not (explicit && isView o)]
         || or [True | (_, j) ← jobsFor m key, liveJob j, jbAsks j]
     candidates =
       map (\(k, _, b) → (k, b)) . sortOn (\(k, u, _) → (u, k)) $ whole <> alone
@@ -1248,8 +1272,10 @@ blockers m explicit exclude held jobKeys =
 
 -- | Apply a plan: add the interests, create the jobs funded as planned, commit the
 -- victims, and, for a camera admission, share every live job the view's interest
--- needs in each of its regions: from then until it ends that job is camera work,
--- charged to the camera share.
+-- needs in each of its regions, by its cells or, while the chunk is not held, because
+-- it loads the chunk the interest asked for: from then until it ends that job is camera
+-- work, charged to the camera share. A view's interest that a victim drops can leave
+-- jobs unneeded; they end as any unneeded job does.
 applyPlan ∷ Model → ArenaId → Owner → Plan → (Model, Admission, Maybe (Word64, Word64, Map RegionKey Word64))
 applyPlan m arena owner (Plan units funding victims) =
   let clock = mClock m
@@ -1270,9 +1296,12 @@ applyPlan m arena owner (Plan units funding victims) =
         -- region a view has an interest in); the view's demand for it is pending again.
         Just t@Target {tgResident = Just r}
           | whole → mm {mTargets = Map.insert key t {tgResident = Just r {rsEvicting = True}, tgInterests = Map.filterWithKey (\o _ → case o of OwnerRequest _ → True; OwnerView _ → False) (tgInterests t)} (mTargets mm)}
-        -- A chunk going alone: nothing keeps it, and the detail and its interests stay.
+        -- A chunk going alone: nothing but a view's interest keeps it, which only an explicit admission takes. That
+        -- interest is dropped and the view's demand for the region is pending again; the detail and other interests stay.
         Just t@Target {tgChunk = Just c}
-          | not whole → mm {mTargets = Map.insert key t {tgChunk = Just c {chEvicting = True}} (mTargets mm)}
+          | not whole →
+              let keeps o i = isView o && inChunk i
+               in mm {mTargets = Map.insert key t {tgChunk = Just c {chEvicting = True}, tgInterests = Map.filterWithKey (\o i → not (keeps o i)) (tgInterests t)} (mTargets mm)}
         _ → mm
       newJobs = [(u, j) | u@UnitPlan {upJob = Just j} ← units]
       allocate (mm, acc) ((UnitPlan (RegionDemand region _ _) _ _, nj), (active, deferred, awaiting)) =
@@ -1298,14 +1327,18 @@ applyPlan m arena owner (Plan units funding victims) =
                 }
          in (mm {mNextJob = mNextJob mm + 1, mJobs = Map.insert jid job (mJobs mm)}, acc <> [(jid, region)])
       (m3, created) = foldl' allocate (m2, []) (zip newJobs funding)
-      share mm (UnitPlan (RegionDemand region cover _) _ _) =
-        mm {mJobs = Map.map (\j → if jbArena j == arena && jbRegion j == region && liveJob j && coverageIntersects cover (jbCoverage j) then j {jbCamera = True} else j) (mJobs mm)}
+      share mm (UnitPlan (RegionDemand region cover asks) _ _) =
+        let t = fromMaybe noTarget (Map.lookup (arena, region) (mTargets mm))
+            interest = Interest cover 0 asks
+            shares j = jbArena j == arena && jbRegion j == region && liveJob j && (coverageIntersects cover (jbCoverage j) || chunkFrom t interest j)
+         in mm {mJobs = Map.map (\j → if shares j then j {jbCamera = True} else j) (mJobs mm)}
       m4 = if camera then foldl' share m3 units else m3
+      (m5, gone, cancelling) = pruneJobs m4
       -- Whatever funding is left after the jobs belongs to an edit's growth.
       requestFunding = listToMaybe (drop (length newJobs) funding)
       shared = [demandRegion (upDemand u) | u ← units, isNothing (upJob u)]
       deferredTotal = sum [d | (_, d, _) ← funding]
-   in (m4, Admission created shared [k | (k, True) ← victims] deferredTotal [k | (k, False) ← victims], requestFunding)
+   in (m5, Admission created shared [k | (k, True) ← victims] deferredTotal [k | (k, False) ← victims] gone cancelling, requestFunding)
 
 -- | The demand of the cells an edit writes: one per region, covering the cells it writes there.
 cellDemands ∷ [TileCoord] → [RegionDemand]
@@ -1381,8 +1414,9 @@ cameraFree ∷ Model → Word64
 cameraFree m = fromInteger (max 0 (cameraStagingRoom m))
 
 -- | Normalize a camera description: unsupported keys are excluded, cells outside the
--- configured extent are clipped away (a region left with none is excluded), and
--- repeated keys coalesce into the first occurrence, which keeps the priority order.
+-- configured extent are clipped away (a region left with none is excluded, whatever it
+-- asks: a view cannot ask for a chunk alone), and repeated keys coalesce into the first
+-- occurrence, which keeps the priority order and asks for the chunk when any of them does.
 normalizeCamera ∷ (Int, Int, Int) → [RegionDemand] → ([RegionDemand], [RegionCoord])
 normalizeCamera extent = foldl' step' ([], [])
   where
@@ -1391,12 +1425,12 @@ normalizeCamera extent = foldl' step' ([], [])
     clip cover = case window of
       Just box → coverageDifference cover (coverageDifference cover box)
       Nothing → cover
-    step' (kept, excluded) (RegionDemand region cover _)
+    step' (kept, excluded) (RegionDemand region cover asks)
       | not (supportedRegion region) = (kept, excluded <> [region | region `notElem` excluded])
       | coverageIsEmpty clipped = (kept, excluded <> [region | region `notElem` excluded])
       | any ((== region) . demandRegion) kept =
-          (map (\d → if demandRegion d == region then d {demandCoverage = coverageUnion (demandCoverage d) clipped} else d) kept, excluded)
-      | otherwise = (kept <> [RegionDemand region clipped False], excluded)
+          (map (\d → if demandRegion d == region then d {demandCoverage = coverageUnion (demandCoverage d) clipped, demandChunk = demandChunk d || asks} else d) kept, excluded)
+      | otherwise = (kept <> [RegionDemand region clipped asks], excluded)
       where
         clipped = clip cover
 
@@ -1411,10 +1445,11 @@ clearView m v = case Map.lookup v (mViews m) of
 
 setCamera ∷ Model → ViewId → ArenaId → [RegionDemand] → Run
 setCamera m v a demands0 = do
-  -- Views ask for no chunk: a description that does is invalid under any limits, and nothing is admitted from it.
+  -- A view may ask for its regions' chunks, except under limits whose chunk figure is zero, as a query: the description
+  -- as submitted, before it is merged or clipped, is then invalid whole, and the view's stored demand is left as it was.
   case [demandRegion d | d ← demands0, demandChunk d] of
-    (r : _) → Left (Invalid (CameraAsksChunk r))
-    [] → Right ()
+    r : _ | limitChunkBytes (mLimits m) == 0 → Left (Invalid (ChunksDisabled r))
+    _ → Right ()
   _ ← liveArena m a
   -- Replacing a view's camera demand is withdrawing the old one, storing the new one and
   -- admitting from it: there is no replacement-specific path. The withdrawal releases the
@@ -1605,11 +1640,16 @@ failJob m jid = case Map.lookup jid (mJobs m) of
       let key = (jbArena job, jbRegion job)
           interests = maybe [] (Map.toList . tgInterests) (Map.lookup key (mTargets m))
           m1 = m {mJobs = Map.delete jid (mJobs m)}
-          -- The interests that asked for a cell it loaded, and, if it loaded the chunk and with it gone the chunk is
-          -- neither held nor loaded by a live job, the interests that asked for the chunk.
-          chunkLost = jbLoadsChunk job && isNothing (chunkOf m key) && not (chunkLoading m1 key)
+          -- It loaded the chunk, which is not held: whoever asked for the chunk now waits on the other jobs loading it.
+          chunkAffected = jbLoadsChunk job && isNothing (chunkOf m key)
+          -- The interests that asked for a cell it loaded, and, if with it gone the chunk is neither held nor loaded by a
+          -- live job, the interests that asked for the chunk: those it fails.
+          chunkLost = chunkAffected && not (chunkLoading m1 key)
           owners = nub [o | (o, i) ← interests, coverageIntersects (inCoverage i) (jbCoverage job) || (chunkLost && inChunk i)]
-          dropFrom t = t {tgInterests = foldr Map.delete (tgInterests t) owners}
+          -- A view keeps work only through camera work: one that asked for the chunk, which only explicit work still
+          -- loads, loses its interest and is pending again, not failed.
+          orphaned = [o | (o, i) ← interests, isView o, inChunk i, o `notElem` owners, chunkAffected, not (cameraChunkLoading m1 key)]
+          dropFrom t = t {tgInterests = foldr Map.delete (tgInterests t) (owners <> orphaned)}
           m2 = case Map.lookup key (mTargets m1) of
             Nothing → m1
             Just t → putTarget key (dropFrom t) m1
@@ -2007,6 +2047,19 @@ modelInvariants m =
       | (key, t) ← Map.toList (mTargets m)
       , (o@(OwnerView _), i) ← Map.toList (tgInterests t)
       , not (coverageSubset (inCoverage i) (cameraHave key t))
+      ]
+    , [ "interest of " <> show o <> " in " <> show key <> " asks for a chunk neither held nor loaded by a live camera job"
+      | (key, t) ← Map.toList (mTargets m)
+      , (o@(OwnerView _), i) ← Map.toList (tgInterests t)
+      , inChunk i
+      , isNothing (tgChunk t)
+      , not (cameraChunkLoading m key)
+      ]
+    , [ "job " <> show i <> " is needed by a view but is not camera work"
+      | (i, j) ← Map.toList (mJobs m)
+      , liveJob j
+      , not (jbCamera j)
+      , any (isView . fst) (neededBy m j)
       ]
     ]
   where
