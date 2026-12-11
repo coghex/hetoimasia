@@ -76,7 +76,7 @@ spec = describe "Accounting and lifetime hardening" $ do
       view <- okOf (openView svc client)
       let cellAtLevel z = either (error . show) coverageTile (mkLocalCoord 0 0 z)
           sparse = foldr1 coverageUnion (map cellAtLevel [0, 2, 4])
-      _ <- okOf (setViewDemand svc view lease [RegionDemand (RegionCoord 0 0 0) sparse])
+      _ <- okOf (setViewDemand svc view lease [RegionDemand (RegionCoord 0 0 0) sparse False])
       waitDrain (inspectModelSTM svc >>= \m → check (null (modelJobs m) && all (null . viewPending) (modelViews m)))
       inspectDefects svc >>= (`shouldBe` [])
       -- The owner survived and still serves explicit work.
@@ -117,7 +117,7 @@ spec = describe "Accounting and lifetime hardening" $ do
     withService (tightConfig (2, 1, 2) 0 4096) $ \svc → do
       (client, lease) <- openMain svc "main"
       view <- okOf (openView svc client)
-      let oneCellOf (x, z) = let (area, local) = decomposeTile (tile x 0 z) in RegionDemand area (coverageTile local)
+      let oneCellOf (x, z) = let (area, local) = decomposeTile (tile x 0 z) in RegionDemand area (coverageTile local) False
           held = [(0, 0), (16, 0)]
           wanted = [oneCellOf (x, z) | x ← [32, 48, 64, -16, -32, -48, 80, 96], z ← [0, 32]]
       forM_ held $ \(x, z) → readCell svc lease (tile x 0 z)
@@ -992,7 +992,7 @@ residentThroughView ∷ Service → Client → ArenaLease → TileCoord → IO (
 residentThroughView svc client lease at = do
   let (held, local) = decomposeTile at
   view <- okOf (openView svc client)
-  _ <- okOf (setViewDemand svc view lease [RegionDemand held (coverageTile local)])
+  _ <- okOf (setViewDemand svc view lease [RegionDemand held (coverageTile local) False])
   waitDrain (inspectModelSTM svc >>= \m → check (held `elem` map regionCoord (modelRegions m) && null (modelJobs m)))
   okOf (clearViewDemand svc view)
   closeView svc view

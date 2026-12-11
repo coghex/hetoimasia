@@ -29,6 +29,7 @@ module Test.Terrain.ResidencySupport
   , cell
   , box
   , demand
+  , chunkDemand
   , oneCellCost
   , honestCost
 
@@ -129,6 +130,7 @@ baseSpec =
     , specExtentZ = 1
     , specHoldRegions = 0
     , specCameraRegions = 0
+    , specChunkBytes = 0
     }
 
 -- | Validated limits from the tiny budget with some figures changed. A change
@@ -155,8 +157,13 @@ cell x y z = either (error . show) coverageTile (mkLocalCoord x y z)
 box ∷ Int → Int → Int → Int → Int → Int → Coverage
 box x0 x1 y0 y1 z0 z1 = either (error . show) id (coverageBox x0 x1 y0 y1 z0 z1)
 
+-- | A demand for cells that asks for no chunk.
 demand ∷ RegionCoord → Coverage → RegionDemand
-demand = RegionDemand
+demand r c = RegionDemand r c False
+
+-- | A demand for cells that also asks for the region's chunk.
+chunkDemand ∷ RegionCoord → Coverage → RegionDemand
+chunkDemand r c = RegionDemand r c True
 
 -- ---------------------------------------------------------------------------
 -- Independent ledgers
@@ -172,13 +179,13 @@ data Ledgers = Ledgers
 w ∷ Integral a ⇒ a → Word
 w = fromIntegral
 
--- | The expected ledgers from the observable records alone: resident regions,
--- jobs, interests, requests, holds, views, handoff duplicates and arenas, with
--- the contract's per-record charges.
+-- | The expected ledgers from the observable records alone: resident regions and
+-- their held chunks, jobs, interests, requests, holds, views, handoff duplicates
+-- and arenas, with the contract's per-record charges.
 independentLedgers ∷ Model → Ledgers
 independentLedgers m =
   Ledgers
-    { resident = (sum [w (regionBytes r) | r ← modelRegions m], sum [w (jobActive j) | j ← modelJobs m] + sum [w (requestResidentActive r) | r ← modelRequests m])
+    { resident = (sum [w (regionBytes r) + maybe 0 w (regionChunkBytes r) | r ← modelRegions m], sum [w (jobActive j) | j ← modelJobs m] + sum [w (requestResidentActive r) | r ← modelRequests m])
     , edit = (sum [w (arenaRetainedBytes a) | a ← modelArenas m], removalReserve * editCells)
     , staging =
         ( interestBytes * w (length (modelInterests m))

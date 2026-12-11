@@ -330,7 +330,7 @@ nextDispatchFits svc st adm =
         outcome <- applyEvent svc R.Dispatch
         throwSTM . DispatchPeek $ case outcome of
           Right report
-            | R.Dispatched _ (aid, _) _ <- R.reportDecision report → canStartGather (gathersPerArena (serviceConfig svc)) st adm aid
+            | R.Dispatched _ (aid, _) _ _ <- R.reportDecision report → canStartGather (gathersPerArena (serviceConfig svc)) st adm aid
           _ → False
     )
     (\(DispatchPeek fits) → pure fits)
@@ -761,7 +761,7 @@ dispatchJob svc = do
      outcome <- applyEvent svc R.Dispatch
      case outcome of
        Right report
-         | R.Dispatched jid (aid, region) cover <- R.reportDecision report → do
+         | R.Dispatched jid (aid, region) cover _ <- R.reportDecision report → do
              startJobWork svc jid cover
              case checkPieces region cover of
                Left why → pure (Just (jid, aid, region, Left why))
@@ -826,7 +826,8 @@ finishJob svc jid result = do
             _ → pure ()
           pure Nothing
         Right (palette, resident, cost) →
-          applyEvent svc (R.JobCompleted jid cost) >>= \case
+          -- the service asks for no chunk (the model's chunk figure is zero), so a job reports none
+          applyEvent svc (R.JobCompleted jid cost 0) >>= \case
             Right report
               | R.Published {} <- R.reportDecision report → do
                   forM_ aid $ \a →

@@ -240,7 +240,7 @@ spec = describe "What a request keeps of a column" $ do
   -- the smallest edit bank the model allows bounds what an edit may stage and retain, never what a read may rebuild: the
   -- replacements the store holds are all funded by the read that gathers them
   it "rebuilds every run a column read gathers whatever the edit bank is" $ do
-    let spec' = LimitsSpec {specResidentBytes = 256 * 1048576, specEditBytes = 72, specStagingBytes = 128 * 1048576, specLoadJobs = 128, specQueuedCommands = 256, specPinsPerView = 2, specAgingQuanta = 8, specQueryRegions = 257, specExtentX = 16, specExtentY = 16, specExtentZ = 32, specHoldRegions = 256, specCameraRegions = 16384}
+    let spec' = LimitsSpec {specResidentBytes = 256 * 1048576, specEditBytes = 72, specStagingBytes = 128 * 1048576, specLoadJobs = 128, specQueuedCommands = 256, specPinsPerView = 2, specAgingQuanta = 8, specQueryRegions = 257, specExtentX = 16, specExtentY = 16, specExtentZ = 32, specHoldRegions = 256, specCameraRegions = 16384, specChunkBytes = 0}
         config = defaultConfig {configLimits = either (error . show) id (mkLimits spec')}
         -- solid stone at every level 0 to 7, so each removal below changes a cell
         source = layered [(Just 0, Just 8, "stone", 15)] []
@@ -278,7 +278,7 @@ spec = describe "What a request keeps of a column" $ do
       view ← okOf (openView svc client)
       let (home, _) = decomposeTile (tile 3 4 0)
           cell z = either (error . show) id (coverageBox 3 4 4 5 z (z + 1))
-      _ ← okOf (setViewDemand svc view lease [RegionDemand home (coverageUnion (cell 9) (cell 21))])
+      _ ← okOf (setViewDemand svc view lease [RegionDemand home (coverageUnion (cell 9) (cell 21)) False])
       waitFor (readTVar loads >>= check . not . null)
       fragmented ← readTVarIO loads
       okOf (clearViewDemand svc view)

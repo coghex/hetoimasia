@@ -53,11 +53,13 @@ module Hetoimasia.Terrain.Internal.Residency.Model
   , RequestInfo (..)
   , modelRequests
   , modelHolds
+  , CameraCount (..)
+  , modelCameraCount
   , modelInvariants
   ) where
 
 import Control.Monad (forM)
-import Data.List (sort, sortOn)
+import Data.List (nub, sort, sortOn)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Either (isRight)
@@ -104,10 +106,13 @@ data HoldKind
     Copied
   deriving stock (Eq, Ord, Show)
 
--- | A bounded demand: part of one region.
+-- | A bounded demand: part of one region, and whether it asks for the region's generated chunk. The service decides
+-- the ask; the model never looks at ground. A demand that asks for no chunk reserves, is charged and reads its region's
+-- detail exactly as one without the field would.
 data RegionDemand = RegionDemand
   { demandRegion ∷ !RegionCoord
   , demandCoverage ∷ !Coverage
+  , demandChunk ∷ !Bool
   }
   deriving stock (Eq, Show)
 
@@ -141,8 +146,9 @@ data Event
     Service
   | -- | Choose the next queued job.
     Dispatch
-  | -- | A running job finished; the cost of what it stored.
-    JobCompleted !JobId !Cost
+  | -- | A running job finished; the cost of the detail it stored and the packed bytes of the chunk it made (zero when
+    -- it made none). The chunk report changes a charge only when the job loads the chunk and the chunk is not held.
+    JobCompleted !JobId !Cost !Word64
   | -- | A running job failed; nothing was stored.
     JobFailed !JobId
   | -- | A running job whose interests are gone acknowledged its cancellation.
@@ -200,6 +206,9 @@ data BusyReason
     NoEligibleEviction !Word64 !Word64 !Blockers
   | -- | The region's detail is being released; retry after its release.
     RegionEvicting !RegionCoord
+  | -- | The region's chunk alone is being released; a demand that asks for it retries after the release. Its detail
+    -- stays reachable meanwhile.
+    ChunkEvicting !RegionCoord
   deriving stock (Eq, Show)
 
 -- | How many resident regions each condition keeps out of eviction (first
@@ -232,6 +241,10 @@ data InvalidReason
     UnsupportedRegion !RegionCoord
   | ArenaNotIncreasing !ArenaId
   | CostArithmetic
+  | -- | A demand asks for the region's chunk under limits whose chunk figure is zero.
+    ChunksDisabled !RegionCoord
+  | -- | A camera description asks for a region's chunk: views ask for none.
+    CameraAsksChunk !RegionCoord
   deriving stock (Eq, Show)
 
 data StaleReason
@@ -272,6 +285,10 @@ data ContractReason
   | HandoffNotPending !RegionCoord
   | JobIdsExhausted
   | ClockExhausted
+  | -- | A used result reported a chunk above the chunk limit: the bytes reported and the limit.
+    ChunkExceedsLimit !Word64 !Word64
+  | -- | A completion that makes the region's chunk held reported a chunk of no bytes.
+    ChunkReportedEmpty !JobId
   deriving stock (Eq, Show)
 
 -- ---------------------------------------------------------------------------
@@ -298,6 +315,9 @@ data Admission = Admission
     admissionVictims ∷ ![RegionKey]
   , -- | The resident bytes whose funding waits for those releases.
     admissionDeferred ∷ !Word64
+  , -- | Regions whose chunk alone this admission takes, in LRU order: the detail stays. The owner discards each chunk
+    -- and reports 'VictimReleased'. A region is in at most one of the two victim lists.
+    admissionChunkVictims ∷ ![RegionKey]
   }
   deriving stock (Eq, Show)
 
@@ -320,10 +340,13 @@ data Decision
   | CameraCleared ![RegionCoord] ![JobId] ![JobId]
   | Withdrawn ![JobId] ![JobId]
   | Serviced ![(ViewId, Admission)]
-  | Dispatched !JobId !RegionKey !Coverage
+  | -- | The job, its region, the cells it loads and whether it is to load the region's chunk (it was created to and
+    -- the chunk is still not held).
+    Dispatched !JobId !RegionKey !Coverage !Bool
   | NothingToDispatch
-  | -- | The job, the owners whose interests are now satisfied.
-    Published !JobId ![Owner]
+  | -- | The job, the owners whose interests are now satisfied, and the jobs the completion left unneeded (a completion
+    -- that makes a chunk held can): those dropped at once and those running, awaiting their acknowledgement.
+    Published !JobId ![Owner] ![JobId] ![JobId]
   | -- | A late, withdrawn or superseded job's result was dropped; its
     -- reservations were released.
     Discarded !JobId
@@ -371,15 +394,29 @@ data Residence = Residence
   }
   deriving stock (Eq, Show)
 
-data Interest = Interest
-  { inCoverage ∷ !Coverage
-  , inServed ∷ !Word64
+-- | A held chunk: its packed bytes (charged to the resident bank beside the region's detail), its last use when the
+-- region holds no detail (otherwise the region's), and whether it alone is being released.
+data Chunk = Chunk
+  { chBytes ∷ !Word64
+  , chLastUse ∷ !Word64
+  , chEvicting ∷ !Bool
   }
   deriving stock (Eq, Show)
 
+data Interest = Interest
+  { inCoverage ∷ !Coverage
+  , inServed ∷ !Word64
+  , -- | Whether the demand asked for the region's chunk.
+    inChunk ∷ !Bool
+  }
+  deriving stock (Eq, Show)
+
+-- | A region: its resident detail, the interests in it and its held chunk. A region with a chunk and no detail stays
+-- while the chunk is held.
 data Target = Target
   { tgResident ∷ !(Maybe Residence)
   , tgInterests ∷ !(Map Owner Interest)
+  , tgChunk ∷ !(Maybe Chunk)
   }
   deriving stock (Eq, Show)
 
@@ -398,9 +435,18 @@ data Job = Job
   , jbScratch ∷ !Word64
   , jbSkips ∷ !Word64
   , jbStale ∷ !Bool
-  , -- | Created for a camera view: its reservation is charged to the camera share for
-    -- as long as it lives, whoever later shares it.
+  , -- | Camera work: created by a camera admission or shared by one. Its reservation is charged to the camera share
+    -- from then until it ends, whoever else shares it.
     jbCamera ∷ !Bool
+  , -- | Created for a demand that asked for the region's chunk.
+    jbAsks ∷ !Bool
+  , -- | Created to load the chunk with its cells (it was not held). Its dispatch loads it while it is still not held.
+    jbLoadsChunk ∷ !Bool
+  , -- | The resident reservation for the chunk, part of 'jbActive' and 'jbDeferred': the chunk figure until the chunk is
+    -- held, then nothing.
+    jbChunkReserve ∷ !Word64
+  , -- | The chunk figure in staging, beside the scratch, kept until the job ends.
+    jbChunkStaging ∷ !Word64
   }
   deriving stock (Eq, Show)
 
@@ -492,7 +538,7 @@ data Ledger = Ledger
   deriving stock (Eq, Show)
 
 residentTargets ∷ Model → [(RegionKey, Residence)]
-residentTargets m = [(k, r) | (k, Target (Just r) _) ← Map.toAscList (mTargets m)]
+residentTargets m = [(k, r) | (k, Target (Just r) _ _) ← Map.toAscList (mTargets m)]
 
 interestCount ∷ Model → Word64
 interestCount m = fromIntegral (sum [Map.size (tgInterests t) | t ← Map.elems (mTargets m)])
@@ -500,7 +546,10 @@ interestCount m = fromIntegral (sum [Map.size (tgInterests t) | t ← Map.elems 
 bankLedger ∷ Model → Bank → Ledger
 bankLedger m bank = case bank of
   ResidentBank →
-    Ledger limit (sum [rsBytes r | (_, r) ← residentTargets m]) (sum [jbActive j | j ← Map.elems (mJobs m)] + sum [rqActive r | r ← Map.elems (mRequests m)])
+    Ledger
+      limit
+      (sum [rsBytes r | (_, r) ← residentTargets m] + sum [chBytes c | Target {tgChunk = Just c} ← Map.elems (mTargets m)])
+      (sum [jbActive j | j ← Map.elems (mJobs m)] + sum [rqActive r | r ← Map.elems (mRequests m)])
   EditBank →
     Ledger
       limit
@@ -515,9 +564,13 @@ bankLedger m bank = case bank of
           + sum [descriptionBytes (fromIntegral (length (vwDemand v))) | v ← Map.elems (mViews m)]
           + sum [d | (_, Residence {rsHandoff = Just (d, _)}) ← residentTargets m]
       )
-      (sum [jbScratch j | j ← Map.elems (mJobs m)] + sum [erStaging e | Request {rqEdit = Just e} ← Map.elems (mRequests m)])
+      (sum [jobStaging j | j ← Map.elems (mJobs m)] + sum [erStaging e | Request {rqEdit = Just e} ← Map.elems (mRequests m)])
   where
     limit = limitBytes (mLimits m) bank
+
+-- | A job's staging: its scratch and, if it was created to load the chunk, the chunk figure.
+jobStaging ∷ Job → Word64
+jobStaging j = jbScratch j + jbChunkStaging j
 
 freeBytes ∷ Ledger → Word64
 freeBytes (Ledger l o r) = l - min l (o + r)
@@ -560,14 +613,26 @@ data RegionInfo = RegionInfo
   , -- | The removals committed in this region so far.
     regionGeneration ∷ !Word64
   , regionHandoff ∷ !(Maybe Word64)
-  , regionEvicting ∷ !Bool
+  , -- | The whole region is being released: its detail and its chunk.
+    regionEvicting ∷ !Bool
+  , -- | The packed bytes of its held chunk, charged beside its detail.
+    regionChunkBytes ∷ !(Maybe Word64)
+  , -- | Its chunk alone is being released.
+    regionChunkEvicting ∷ !Bool
   }
   deriving stock (Eq, Show)
 
+-- | Every region that holds detail or a chunk. A region with a chunk and no detail is listed with no coverage and no
+-- detail bytes.
 modelRegions ∷ Model → [RegionInfo]
 modelRegions m =
-  [ RegionInfo a r (rsCoverage x) (rsBytes x) (rsLastUse x) (rsDirty x) (rsGeneration x) (fmap fst (rsHandoff x)) (rsEvicting x)
-  | ((a, r), x) ← residentTargets m
+  [ case tgResident t of
+      Just x → RegionInfo a r (rsCoverage x) (rsBytes x) (rsLastUse x) (rsDirty x) (rsGeneration x) (fmap fst (rsHandoff x)) (rsEvicting x) chunkBytes chunkEvicting
+      Nothing → RegionInfo a r emptyCover 0 (maybe 0 chLastUse (tgChunk t)) False 0 Nothing False chunkBytes chunkEvicting
+  | ((a, r), t) ← Map.toAscList (mTargets m)
+  , isJust (tgResident t) || isJust (tgChunk t)
+  , let chunkBytes = fmap chBytes (tgChunk t)
+        chunkEvicting = maybe False chEvicting (tgChunk t)
   ]
 
 data JobPhase = JobWaiting | JobQueued | JobRunningPhase | JobCancellingPhase
@@ -583,14 +648,23 @@ data JobInfo = JobInfo
   , jobStale ∷ !Bool
   , jobActive ∷ !Word64
   , jobDeferred ∷ !Word64
-  , jobScratch ∷ !Word64
+  , -- | Its staging: the scratch and, for a job created to load the chunk, the chunk figure.
+    jobScratch ∷ !Word64
   , jobSkips ∷ !Word64
+  , -- | Created for a demand that asked for the region's chunk.
+    jobAsksChunk ∷ !Bool
+  , -- | Created to load the chunk; its dispatch loads it while the chunk is still not held.
+    jobLoadsChunk ∷ !Bool
+  , -- | The part of its resident reservation that is for the chunk.
+    jobChunkReserved ∷ !Word64
+  , -- | Camera work: created or shared by a camera admission.
+    jobCamera ∷ !Bool
   }
   deriving stock (Eq, Show)
 
 modelJobs ∷ Model → [JobInfo]
 modelJobs m =
-  [ JobInfo i (jbArena j) (jbRevision j) (jbRegion j) (jbCoverage j) (phase j) (jbStale j) (jbActive j) (jbDeferred j) (jbScratch j) (jbSkips j)
+  [ JobInfo i (jbArena j) (jbRevision j) (jbRegion j) (jbCoverage j) (phase j) (jbStale j) (jbActive j) (jbDeferred j) (jobStaging j) (jbSkips j) (jbAsks j) (jbLoadsChunk j) (jbChunkReserve j) (jbCamera j)
   | (i, j) ← Map.toAscList (mJobs m)
   ]
   where
@@ -605,12 +679,14 @@ data InterestInfo = InterestInfo
   , interestArena ∷ !ArenaId
   , interestRegion ∷ !RegionCoord
   , interestCoverage ∷ !Coverage
+  , -- | Whether it asked for the region's chunk.
+    interestChunk ∷ !Bool
   }
   deriving stock (Eq, Show)
 
 modelInterests ∷ Model → [InterestInfo]
 modelInterests m =
-  [ InterestInfo o a r (inCoverage i)
+  [ InterestInfo o a r (inCoverage i) (inChunk i)
   | ((a, r), t) ← Map.toAscList (mTargets m)
   , (o, i) ← Map.toAscList (tgInterests t)
   ]
@@ -742,7 +818,7 @@ run m = \case
        in Right (m2, Withdrawn gone cancelling)
   Service → Right (service m)
   Dispatch → Right (dispatch m)
-  JobCompleted j cost → completeJob m j cost
+  JobCompleted j cost chunk → completeJob m j cost chunk
   JobFailed j → failJob m j
   JobAcknowledged j → case Map.lookup j (mJobs m) of
     Nothing → Left (Stale (UnknownJob j))
@@ -758,9 +834,11 @@ run m = \case
   BeginHandoff a region dup → beginHandoff m a region dup
   HandoffConfirmed a region → endHandoff m a region True
   HandoffFailed a region → endHandoff m a region False
+  -- A whole region goes with its chunk; a chunk going alone leaves the detail.
   VictimReleased a region → case Map.lookup (a, region) (mTargets m) of
-    Just t@Target {tgResident = Just r}
-      | rsEvicting r → Right (releaseVictim (a, region) (setResident (a, region) Nothing t m), VictimFreed)
+    Just t
+      | Just r ← tgResident t, rsEvicting r → Right (releaseVictim (a, region) (putTarget (a, region) t {tgResident = Nothing, tgChunk = Nothing} m), VictimFreed)
+      | Just c ← tgChunk t, chEvicting c → Right (releaseVictim (a, region) (putTarget (a, region) t {tgChunk = Nothing} m), VictimFreed)
     _ → Left (Stale (NotEvicting region))
 
 knownArena ∷ Model → ArenaId → Either Refusal Arena
@@ -776,20 +854,32 @@ liveArena m a = do
 -- ---------------------------------------------------------------------------
 -- Target and job plumbing
 
-setResident ∷ RegionKey → Maybe Residence → Target → Model → Model
-setResident key res t m = putTarget key t {tgResident = res} m
-
 putTarget ∷ RegionKey → Target → Model → Model
 putTarget key t m
-  | isNothing (tgResident t) && Map.null (tgInterests t) = m {mTargets = Map.delete key (mTargets m)}
+  | emptyTarget t = m {mTargets = Map.delete key (mTargets m)}
   | otherwise = m {mTargets = Map.insert key t (mTargets m)}
+
+-- | A region with no detail, no interest and no chunk is not kept.
+emptyTarget ∷ Target → Bool
+emptyTarget t = isNothing (tgResident t) && Map.null (tgInterests t) && isNothing (tgChunk t)
+
+noTarget ∷ Target
+noTarget = Target Nothing Map.empty Nothing
+
+-- | Move a region's last use: its detail's, and its chunk's for when it holds no detail.
+touchTarget ∷ Word64 → Target → Target
+touchTarget clock t = t {tgResident = fmap (\r → r {rsLastUse = clock}) (tgResident t), tgChunk = fmap (\c → c {chLastUse = clock}) (tgChunk t)}
+
+-- | A region's last use: its detail's, or its chunk's when it holds no detail.
+targetUse ∷ Target → Word64
+targetUse t = maybe (maybe 0 chLastUse (tgChunk t)) rsLastUse (tgResident t)
 
 -- | Drop every interest of an owner everywhere.
 withdrawOwner ∷ Owner → Model → Model
 withdrawOwner owner m =
   m
     { mTargets =
-        Map.filter (\t → isJust (tgResident t) || not (Map.null (tgInterests t))) $
+        Map.filter (not . emptyTarget) $
           Map.map (\t → t {tgInterests = Map.delete owner (tgInterests t)}) (mTargets m)
     }
 
@@ -810,14 +900,48 @@ emptyCover = coverageDifference whole whole
   where
     whole = either (error "emptyCover") id (coverageBox 0 1 0 1 0 1)
 
--- | A job is needed while some interest of its target intersects its coverage.
+-- | A job is needed while some interest of its target intersects its coverage, and, while the chunk is not held and
+-- the job loads it, by every interest that asked for the chunk.
 neededBy ∷ Model → Job → [(Owner, Interest)]
 neededBy m j =
   [ (o, i)
   | Just t ← [Map.lookup (jbArena j, jbRegion j) (mTargets m)]
   , (o, i) ← Map.toList (tgInterests t)
-  , coverageIntersects (inCoverage i) (jbCoverage j)
+  , coverageIntersects (inCoverage i) (jbCoverage j) || (inChunk i && jbLoadsChunk j && isNothing (tgChunk t))
   ]
+
+-- | Accepted and not cancelling: waiting for funding, queued or running.
+liveJob ∷ Job → Bool
+liveJob j = jbState j /= JobCancelling
+
+-- | The region's chunk, if held.
+chunkOf ∷ Model → RegionKey → Maybe Chunk
+chunkOf m key = Map.lookup key (mTargets m) >>= tgChunk
+
+-- | Whether a live job loads the region's chunk.
+chunkLoading ∷ Model → RegionKey → Bool
+chunkLoading m key = or [True | (_, j) ← jobsFor m key, liveJob j, jbLoadsChunk j]
+
+-- | Whether something keeps the region's held chunk: an interest that asked for it or a live asking job.
+chunkKept ∷ Model → RegionKey → Bool
+chunkKept m key =
+  or [True | Just t ← [Map.lookup key (mTargets m)], i ← Map.elems (tgInterests t), inChunk i]
+    || or [True | (_, j) ← jobsFor m key, liveJob j, jbAsks j]
+
+-- | Return a job's resident reservation for a chunk that is now held: off the bytes it still awaits first, victim by
+-- victim in the order of their keys, and only the rest off its funded bytes. A victim's release is never recalled:
+-- whatever it brings beyond what jobs still await is free.
+returnChunkReserve ∷ Job → Job
+returnChunkReserve j =
+  let (awaiting, rest) = shrink (jbChunkReserve j) (Map.toAscList (jbAwaiting j))
+      fromAwaited = jbChunkReserve j - rest
+   in j {jbAwaiting = Map.fromList awaiting, jbDeferred = jbDeferred j - fromAwaited, jbActive = jbActive j - rest, jbChunkReserve = 0}
+  where
+    shrink n [] = ([], n)
+    shrink 0 credits = (credits, 0)
+    shrink n ((k, credit) : credits)
+      | credit > n = ((k, credit - n) : credits, 0)
+      | otherwise = shrink (n - credit) credits
 
 -- | Remove jobs nobody needs: pending ones are dropped (their reservations
 -- return), running ones are marked cancelling and keep their reservations until
@@ -860,6 +984,7 @@ settleAll m0 = foldl' settle (m0, []) [a | (a, x) ← Map.toAscList (mArenas m0)
         -- A committed victim's credit funds another admission only once the owner
         -- has reported the physical release: retirement waits for it too.
         && null [() | ((a', _), Target {tgResident = Just Residence {rsEvicting = True}}) ← Map.toList (mTargets m), a' == a]
+        && null [() | ((a', _), Target {tgChunk = Just Chunk {chEvicting = True}}) ← Map.toList (mTargets m), a' == a]
     jobsFor' m a = [() | j ← Map.elems (mJobs m), jbArena j == a]
 
 -- ---------------------------------------------------------------------------
@@ -883,7 +1008,7 @@ data Block = BlockEvicting | BlockHandoff | BlockDirty | BlockHeld | BlockIntere
 -- in. A region with a job, a hold, unsettled changes or a handoff is never taken.
 blockOf ∷ Bool → Set RegionKey → Set RegionKey → RegionKey → Target → Residence → Maybe Block
 blockOf explicit held jobKeys key t r
-  | rsEvicting r = Just BlockEvicting
+  | rsEvicting r || maybe False chEvicting (tgChunk t) = Just BlockEvicting
   | isJust (rsHandoff r) = Just BlockHandoff
   | rsDirty r = Just BlockDirty
   | Set.member key held = Just BlockHeld
@@ -895,12 +1020,17 @@ blockOf explicit held jobKeys key t r
       | explicit = or [True | OwnerRequest _ ← Map.keys (tgInterests t)]
       | otherwise = not (Map.null (tgInterests t))
 
--- | A job to create: the cells it loads, its resident reservation and its scratch.
-data NewJob = NewJob !Coverage !Word64 !Word64
-
-njNeed, njScratch ∷ NewJob → Word64
-njNeed (NewJob _ need _) = need
-njScratch (NewJob _ _ scratch) = scratch
+-- | A job to create: the cells it loads, its resident reservation and its scratch, whether its demand asked for the
+-- region's chunk, whether it loads the chunk, and the chunk figure it reserves for that (inside its resident
+-- reservation, and in staging beside its scratch).
+data NewJob = NewJob
+  { njCover ∷ !Coverage
+  , njNeed ∷ !Word64
+  , njScratch ∷ !Word64
+  , njAsks ∷ !Bool
+  , njLoads ∷ !Bool
+  , njChunk ∷ !Word64
+  }
 
 data UnitPlan = UnitPlan
   { upDemand ∷ !RegionDemand
@@ -920,27 +1050,48 @@ noExtras ∷ Extras
 noExtras = Extras False 0 0
 
 planUnit ∷ Model → ArenaId → Owner → RegionDemand → Either Refusal UnitPlan
-planUnit m arena owner d@(RegionDemand region cover) = do
+planUnit m arena owner d@(RegionDemand region cover asks) = do
   let key = (arena, region)
       target = Map.lookup key (mTargets m)
       resident = target >>= tgResident
+      chunk = target >>= tgChunk
   case resident of
     Just r | rsEvicting r → Left (Busy (RegionEvicting region))
     _ → Right ()
+  -- Only the chunk is leaving: a demand for it waits for the release, while the detail stays within reach.
+  case chunk of
+    Just c | asks && chEvicting c → Left (Busy (ChunkEvicting region))
+    _ → Right ()
   let have = haveCoverage m key
       delta = coverageDifference cover have
+      figure = limitChunkBytes (mLimits m)
+      -- An asking job created while the chunk is not held loads it with its cells, whether or not another job loads it
+      -- too, so that no job depends on another's. With no cell left to load, a job is created for the chunk alone only
+      -- when the chunk is absent (so not being released either) and no live job already loads it.
+      loads
+        | not asks || isJust chunk = False
+        | coverageIsEmpty delta = not (chunkLoading m key)
+        | otherwise = True
+      chunkBytes = if loads then figure else 0
   job ←
-    if coverageIsEmpty delta
+    if coverageIsEmpty delta && not loads
       then Right Nothing
       else do
-        bytes ← maybe (Left (Invalid CostArithmetic)) Right (costBytes (reserveCost delta))
-        need ← maybe (Left (Invalid CostArithmetic)) Right (checkedAdd bytes (if isNothing resident then regionMetadataBytes else 0))
-        Right (Just (NewJob delta need (scratchBytes (let (_, _, z) = limitExtent (mLimits m) in fromIntegral z) delta)))
+        -- The region's record is charged with its first detail, so a job for the chunk alone reserves only the chunk.
+        cells ←
+          if coverageIsEmpty delta
+            then Right 0
+            else do
+              bytes ← maybe (Left (Invalid CostArithmetic)) Right (costBytes (reserveCost delta))
+              maybe (Left (Invalid CostArithmetic)) Right (checkedAdd bytes (if isNothing resident then regionMetadataBytes else 0))
+        need ← maybe (Left (Invalid CostArithmetic)) Right (checkedAdd cells chunkBytes)
+        Right (Just (NewJob delta need (scratchBytes (let (_, _, z) = limitExtent (mLimits m) in fromIntegral z) delta) asks loads chunkBytes))
   pure (UnitPlan d (maybe True (not . Map.member owner . tgInterests) target) job)
 
 -- | The units, the funding of each new job (active bytes, deferred bytes and the
--- victims it awaits) and the committed victims.
-data Plan = Plan ![UnitPlan] ![(Word64, Word64, Map RegionKey Word64)] ![RegionKey]
+-- victims it awaits) and the committed victims, each with whether it is taken whole
+-- (its detail and its chunk) or only its chunk goes.
+data Plan = Plan ![UnitPlan] ![(Word64, Word64, Map RegionKey Word64)] ![(RegionKey, Bool)]
 
 -- | Plan an admission of units for one owner in one arena: validate it can ever
 -- fit, check every slot and bank in a fixed order and fund the resident bytes
@@ -956,7 +1107,7 @@ planAdmission m arena owner demands extras = do
       nJobs = fromIntegral (length jobs) ∷ Word64
       nCommands = if exCommand extras then 1 else 0
       growth = exCells extras * removalResidentGrowthBytes
-      stagingNeed = newInterests * interestRecordBytes + sum (map njScratch jobs) + exRequestBytes extras
+      stagingNeed = newInterests * interestRecordBytes + sum [njScratch j + njChunk j | j ← jobs] + exRequestBytes extras
       editNeed = exCells extras * removalRetainedBytes
   -- Retained edits are exhausted, not merely busy, when the committed bytes
   -- plus this edit cannot fit even with every reservation returned.
@@ -975,27 +1126,35 @@ planAdmission m arena owner demands extras = do
       -- Each new job is funded in turn, then an edit's resident growth.
       parts = split free0 (map njNeed jobs <> [growth | exCells extras > 0])
       shortfall = sum (map snd parts)
+      named = Set.fromList [(arena, demandRegion d) | d ← demands]
+      asking = Set.fromList [(arena, demandRegion d) | d ← demands, demandChunk d]
   (funding, victims) ←
     if shortfall == 0
       then Right ([(a, d, Map.empty) | (a, d) ← parts], [])
-      else fundByEviction m explicit (Set.fromList [(arena, demandRegion d) | d ← demands]) parts shortfall
-  -- Camera work draws only on the camera share: the state this admission would produce
-  -- must obey the charge rules, or the camera waits (busy) and explicit work keeps its
-  -- reserve.
+      else fundByEviction m explicit owner named asking parts shortfall
+  -- Camera work draws only on the camera share: the state this admission would produce,
+  -- the jobs it shares included, must obey the charge rules, or the camera waits (busy)
+  -- and explicit work keeps its reserve.
   let plan = Plan units funding victims
   if explicit
     then Right ()
     else
       let (m1, _, _) = applyPlan m arena owner plan
           before = ccTotal (cameraCharge m)
-       in case [v | v@(CameraResidentOverShare _ _) ← admissionCheck m1] of
+          stagingBefore = cameraStagingUsed m
+       in case [v | v ← admissionCheck m1, cameraOver v] of
             (CameraResidentOverShare used cap : _) → Left (Busy (BankFull ResidentBank cap before (used - min used before)))
+            (CameraStagingOverShare used cap : _) → Left (Busy (BankFull StagingBank cap stagingBefore (used - min used stagingBefore)))
             _ → Right ()
   pure plan
   where
     explicit = case owner of
       OwnerRequest _ → True
       OwnerView _ → False
+    cameraOver = \case
+      CameraResidentOverShare {} → True
+      CameraStagingOverShare {} → True
+      _ → False
     -- Camera work is best effort and leaves room for explicit requests: the staging
     -- bytes the largest explicit request needs.
     stagingHeadroom = if explicit then 0 else limitExplicitStagingBytes (mLimits m)
@@ -1007,11 +1166,16 @@ planAdmission m arena owner demands extras = do
       let l = bankLedger m bank
        in if n > freeBytes l then Left (Busy (BankFull bank (ledgerLimit l) (ledgerOccupied l + ledgerReserved l) n)) else Right ()
 
--- | Choose victims, in LRU order, to fund the deferred part of each job.
-fundByEviction ∷ Model → Bool → Set RegionKey → [(Word64, Word64)] → Word64 → Either Refusal ([(Word64, Word64, Map RegionKey Word64)], [RegionKey])
-fundByEviction m explicit exclude parts shortfall =
+-- | Choose victims, in LRU order, to fund the deferred part of each job. A candidate is a whole region today's rules
+-- allow, its chunk going with its detail (both credits fund the admission), or a chunk that nothing keeps, going alone,
+-- wherever its region is not taken whole: where something keeps the detail, where the admission names the region, and
+-- where the region holds no detail. Whether a chunk is kept is judged with the admission's own interests in place, so a
+-- region it names keeps its chunk exactly when something else keeps it or the admission's demand asks for it. Each
+-- victim is returned with whether it is taken whole.
+fundByEviction ∷ Model → Bool → Owner → Set RegionKey → Set RegionKey → [(Word64, Word64)] → Word64 → Either Refusal ([(Word64, Word64, Map RegionKey Word64)], [(RegionKey, Bool)])
+fundByEviction m explicit owner exclude asking parts shortfall =
   case assign parts [] [] candidates of
-    Just (funding, used) → Right (funding, used)
+    Just (funding, used) → Right (funding, [(k, Set.member k wholeKeys) | k ← used])
     Nothing →
       Left
         ( Busy
@@ -1024,14 +1188,31 @@ fundByEviction m explicit exclude parts shortfall =
   where
     held = heldKeys m
     jobKeys = Set.fromList [(jbArena j, jbRegion j) | j ← Map.elems (mJobs m)]
+    live a = maybe False ((== ArenaLive) . arPhase) (Map.lookup a (mArenas m))
+    whole =
+      [ (key, targetUse t, rsBytes r + maybe 0 chBytes (tgChunk t))
+      | (key@(a, _), t@Target {tgResident = Just r}) ← Map.toAscList (mTargets m)
+      , live a
+      , not (Set.member key exclude)
+      , isNothing (blockOf explicit held jobKeys key t r)
+      ]
+    wholeKeys = Set.fromList [k | (k, _, _) ← whole]
+    alone =
+      [ (key, targetUse t, chBytes c)
+      | (key@(a, _), t@Target {tgChunk = Just c}) ← Map.toAscList (mTargets m)
+      , live a
+      , not (chEvicting c)
+      , not (maybe False rsEvicting (tgResident t))
+      , not (Set.member key wholeKeys)
+      , not (kept key t)
+      ]
+    named key = Set.member key exclude
+    kept key t =
+      (named key && Set.member key asking)
+        || or [True | (o, i) ← Map.toList (tgInterests t), inChunk i, not (named key && o == owner)]
+        || or [True | (_, j) ← jobsFor m key, liveJob j, jbAsks j]
     candidates =
-      map (\(k, _, b) → (k, b)) . sortOn (\(k, u, _) → (u, k)) $
-        [ (key, rsLastUse r, rsBytes r)
-        | (key@(a, _), t@Target {tgResident = Just r}) ← Map.toAscList (mTargets m)
-        , maybe False ((== ArenaLive) . arPhase) (Map.lookup a (mArenas m))
-        , not (Set.member key exclude)
-        , isNothing (blockOf explicit held jobKeys key t r)
-        ]
+      map (\(k, _, b) → (k, b)) . sortOn (\(k, u, _) → (u, k)) $ whole <> alone
     -- Victims are shared across the jobs of one admission: each job takes the
     -- credit it lacks from the least recently used victims in turn, and a
     -- victim's bytes are never promised twice.
@@ -1065,45 +1246,71 @@ blockers m explicit exclude held jobKeys =
           Just BlockInterest → b {blockedInterest = blockedInterest b + 1}
           Just BlockJob → b {blockedJob = blockedJob b + 1}
 
--- | Apply a plan: add the interests, create the jobs funded as planned and
--- commit the victims.
+-- | Apply a plan: add the interests, create the jobs funded as planned, commit the
+-- victims, and, for a camera admission, share every live job the view's interest
+-- needs in each of its regions: from then until it ends that job is camera work,
+-- charged to the camera share.
 applyPlan ∷ Model → ArenaId → Owner → Plan → (Model, Admission, Maybe (Word64, Word64, Map RegionKey Word64))
 applyPlan m arena owner (Plan units funding victims) =
   let clock = mClock m
       revision = maybe (Revision 0) arRevision (Map.lookup arena (mArenas m))
-      withInterest mm (UnitPlan (RegionDemand region cover) _ _) =
+      camera = case owner of
+        OwnerView _ → True
+        OwnerRequest _ → False
+      withInterest mm (UnitPlan (RegionDemand region cover asks) _ _) =
         let key = (arena, region)
-            t = fromMaybe (Target Nothing Map.empty) (Map.lookup key (mTargets mm))
+            t = fromMaybe noTarget (Map.lookup key (mTargets mm))
             served = maybe clock inServed (Map.lookup owner (tgInterests t))
-            t' =
-              t
-                { tgInterests = Map.insert owner (Interest cover served) (tgInterests t)
-                , tgResident = fmap (\r → r {rsLastUse = clock}) (tgResident t)
-                }
+            t' = (touchTarget clock t) {tgInterests = Map.insert owner (Interest cover served asks) (tgInterests t)}
          in mm {mTargets = Map.insert key t' (mTargets mm)}
       m1 = foldl' withInterest m units
       m2 = foldl' markVictim m1 victims
-      markVictim mm key = case Map.lookup key (mTargets mm) of
-        -- A victim loses any camera interest in it (only an explicit request can take a
+      markVictim mm (key, whole) = case Map.lookup key (mTargets mm) of
+        -- A whole victim loses any camera interest in it (only an explicit request can take a
         -- region a view has an interest in); the view's demand for it is pending again.
-        Just t@Target {tgResident = Just r} → mm {mTargets = Map.insert key t {tgResident = Just r {rsEvicting = True}, tgInterests = Map.filterWithKey (\o _ → case o of OwnerRequest _ → True; OwnerView _ → False) (tgInterests t)} (mTargets mm)}
+        Just t@Target {tgResident = Just r}
+          | whole → mm {mTargets = Map.insert key t {tgResident = Just r {rsEvicting = True}, tgInterests = Map.filterWithKey (\o _ → case o of OwnerRequest _ → True; OwnerView _ → False) (tgInterests t)} (mTargets mm)}
+        -- A chunk going alone: nothing keeps it, and the detail and its interests stay.
+        Just t@Target {tgChunk = Just c}
+          | not whole → mm {mTargets = Map.insert key t {tgChunk = Just c {chEvicting = True}} (mTargets mm)}
         _ → mm
       newJobs = [(u, j) | u@UnitPlan {upJob = Just j} ← units]
-      allocate (mm, acc) ((UnitPlan (RegionDemand region _) _ _, NewJob delta _ scratch), (active, deferred, awaiting)) =
+      allocate (mm, acc) ((UnitPlan (RegionDemand region _ _) _ _, nj), (active, deferred, awaiting)) =
         let jid = JobId (mNextJob mm)
-            job = Job arena revision region delta JobPending active deferred awaiting scratch 0 False (case owner of OwnerView _ → True; OwnerRequest _ → False)
+            job =
+              Job
+                { jbArena = arena
+                , jbRevision = revision
+                , jbRegion = region
+                , jbCoverage = njCover nj
+                , jbState = JobPending
+                , jbActive = active
+                , jbDeferred = deferred
+                , jbAwaiting = awaiting
+                , jbScratch = njScratch nj
+                , jbSkips = 0
+                , jbStale = False
+                , jbCamera = camera
+                , jbAsks = njAsks nj
+                , jbLoadsChunk = njLoads nj
+                , jbChunkReserve = njChunk nj
+                , jbChunkStaging = njChunk nj
+                }
          in (mm {mNextJob = mNextJob mm + 1, mJobs = Map.insert jid job (mJobs mm)}, acc <> [(jid, region)])
       (m3, created) = foldl' allocate (m2, []) (zip newJobs funding)
+      share mm (UnitPlan (RegionDemand region cover _) _ _) =
+        mm {mJobs = Map.map (\j → if jbArena j == arena && jbRegion j == region && liveJob j && coverageIntersects cover (jbCoverage j) then j {jbCamera = True} else j) (mJobs mm)}
+      m4 = if camera then foldl' share m3 units else m3
       -- Whatever funding is left after the jobs belongs to an edit's growth.
       requestFunding = listToMaybe (drop (length newJobs) funding)
       shared = [demandRegion (upDemand u) | u ← units, isNothing (upJob u)]
       deferredTotal = sum [d | (_, d, _) ← funding]
-   in (m3, Admission created shared victims deferredTotal, requestFunding)
+   in (m4, Admission created shared [k | (k, True) ← victims] deferredTotal [k | (k, False) ← victims], requestFunding)
 
 -- | The demand of the cells an edit writes: one per region, covering the cells it writes there.
 cellDemands ∷ [TileCoord] → [RegionDemand]
 cellDemands tiles =
-  [ RegionDemand region cover
+  [ RegionDemand region cover False
   | (region, cover) ← Map.toAscList (Map.fromListWith coverageUnion [(r, coverageTile l) | tile ← tiles, let (r, l) = decomposeTile tile])
   ]
 
@@ -1112,6 +1319,10 @@ cellDemands tiles =
 submit ∷ Model → RequestId → ArenaId → Revision → [RegionDemand] → [TileCoord] → Bool → Run
 submit m rid a rev demands tiles removal = do
   if Map.member rid (mRequests m) then Left (Invalid (DuplicateRequest rid)) else Right ()
+  -- asking for a chunk under limits without chunks is invalid whatever the arena's state, so before its checks
+  case [demandRegion d | d ← demands, demandChunk d] of
+    r : _ | limitChunkBytes (mLimits m) == 0 → Left (Invalid (ChunksDisabled r))
+    _ → Right ()
   arena ← liveArena m a
   if arRevision arena /= rev then Left (Stale (RevisionMismatch (arRevision arena) rev)) else Right ()
   -- an edit of two cells is admitted only under limits whose explicit reserve holds it ('limitEditCells'), and may then
@@ -1133,7 +1344,8 @@ submit m rid a rev demands tiles removal = do
 
 -- | The request-only checks: a nonempty demand of distinct, supported regions
 -- within the cap for its kind (an explicit request has one; camera demand is best
--- effort and has none), naming only cells inside the configured extent.
+-- effort and has none), naming only cells inside the configured extent, and asking
+-- for a chunk only under limits with a chunk figure.
 -- Nothing here reads the model's state, so what fails is invalid from every state.
 checkDemand ∷ Model → Maybe Word64 → [RegionDemand] → Either Refusal ()
 checkDemand m cap demands = do
@@ -1150,6 +1362,9 @@ checkDemand m cap demands = do
     [] → Right ()
   case [demandRegion d | d ← demands, not (coverageWithin (limitExtent (mLimits m)) (demandCoverage d))] of
     (r : _) → Left (Invalid (OutsideExtent r))
+    [] → Right ()
+  case [demandRegion d | d ← demands, demandChunk d, limitChunkBytes (mLimits m) == 0] of
+    (r : _) → Left (Invalid (ChunksDisabled r))
     [] → Right ()
 
 -- ---------------------------------------------------------------------------
@@ -1176,12 +1391,12 @@ normalizeCamera extent = foldl' step' ([], [])
     clip cover = case window of
       Just box → coverageDifference cover (coverageDifference cover box)
       Nothing → cover
-    step' (kept, excluded) (RegionDemand region cover)
+    step' (kept, excluded) (RegionDemand region cover _)
       | not (supportedRegion region) = (kept, excluded <> [region | region `notElem` excluded])
       | coverageIsEmpty clipped = (kept, excluded <> [region | region `notElem` excluded])
       | any ((== region) . demandRegion) kept =
           (map (\d → if demandRegion d == region then d {demandCoverage = coverageUnion (demandCoverage d) clipped} else d) kept, excluded)
-      | otherwise = (kept <> [RegionDemand region clipped], excluded)
+      | otherwise = (kept <> [RegionDemand region clipped False], excluded)
       where
         clipped = clip cover
 
@@ -1196,6 +1411,10 @@ clearView m v = case Map.lookup v (mViews m) of
 
 setCamera ∷ Model → ViewId → ArenaId → [RegionDemand] → Run
 setCamera m v a demands0 = do
+  -- Views ask for no chunk: a description that does is invalid under any limits, and nothing is admitted from it.
+  case [demandRegion d | d ← demands0, demandChunk d] of
+    (r : _) → Left (Invalid (CameraAsksChunk r))
+    [] → Right ()
   _ ← liveArena m a
   -- Replacing a view's camera demand is withdrawing the old one, storing the new one and
   -- admitting from it: there is no replacement-specific path. The withdrawal releases the
@@ -1291,7 +1510,9 @@ dispatch m =
           age j = j {jbSkips = jbSkips j + 1}
           jobs1 = Map.mapWithKey (\i j → if i == jid then j {jbState = JobRunning} else if isQueued j then age j else j) (mJobs m)
           targets1 = Map.map touchInterests (mTargets m)
-       in (m {mJobs = jobs1, mTargets = targets1}, Dispatched jid target (jbCoverage job))
+          -- The job is to load the chunk when it was created to and the chunk is still not held.
+          loadsChunk = jbLoadsChunk job && isNothing (chunkOf m target)
+       in (m {mJobs = jobs1, mTargets = targets1}, Dispatched jid target (jbCoverage job) loadsChunk)
   where
     aging = limitAgingQuanta (mLimits m)
     isQueued j = jbState j == JobPending && jbDeferred j == 0
@@ -1305,38 +1526,70 @@ dispatch m =
     foreground j = any (\(o, _) → case o of OwnerRequest _ → True; OwnerView _ → False) (neededBy m j)
     rank (i, j, served) = (if foreground j || jbSkips j >= aging then 0 else 1 ∷ Int, served, i)
 
-completeJob ∷ Model → JobId → Cost → Run
-completeJob m jid cost = case Map.lookup jid (mJobs m) of
+-- | A running job's completion. A result that is discarded (cancelled, late or superseded) is discarded first, whatever
+-- its chunk report says. A used result's chunk report is checked before anything changes: above the chunk limit, or of
+-- no bytes from a completion that makes the chunk held, it is a contract failure. A job that loads the chunk while it is
+-- not held makes it held at the reported bytes, beside the region's detail; every other job's resident reservation for
+-- that chunk then returns (off its awaited bytes first), and the jobs that the step leaves unneeded end as any
+-- unneeded job does. Each job's chunk figure in staging stays until that job ends.
+completeJob ∷ Model → JobId → Cost → Word64 → Run
+completeJob m jid cost chunkReport = case Map.lookup jid (mJobs m) of
   Nothing → Left (Stale (UnknownJob jid))
   Just job → case jbState job of
     JobPending → Left (ContractFailure (JobNotRunning jid))
     JobCancelling → Right (discard job)
     JobRunning → do
           let key = (jbArena job, jbRegion job)
-              target = fromMaybe (Target Nothing Map.empty) (Map.lookup key (mTargets m))
-              meta = if isNothing (tgResident target) then regionMetadataBytes else 0
+              target = fromMaybe noTarget (Map.lookup key (mTargets m))
+              figure = limitChunkBytes (mLimits m)
+              makesHeld = jbLoadsChunk job && isNothing (tgChunk target)
+              cells = jbCoverage job
+              loadsCells = not (coverageIsEmpty cells)
+          if chunkReport > figure then Left (ContractFailure (ChunkExceedsLimit chunkReport figure)) else Right ()
+          if makesHeld && chunkReport == 0 then Left (ContractFailure (ChunkReportedEmpty jid)) else Right ()
+          let meta = if loadsCells && isNothing (tgResident target) then regionMetadataBytes else 0
               before = maybe 0 (coverageColumns . rsCoverage) (tgResident target)
-              after = maybe (jbCoverage job) (coverageUnion (jbCoverage job) . rsCoverage) (tgResident target)
+              after = maybe cells (coverageUnion cells . rsCoverage) (tgResident target)
               -- A region is charged for its own column entries, once each: the
               -- columns its coverage gains, not the columns each job reports, so the
               -- charge of many jobs in one column cannot exceed the region's maximum.
               gained = coverageColumns after - before
+              cellReserve = jbActive job - jbChunkReserve job
           bytes ← maybe (Left (ContractFailure CostOverflow)) Right (costBytes cost {costColumns = gained})
           actual ← maybe (Left (ContractFailure CostOverflow)) Right (checkedAdd bytes meta)
-          if actual > jbActive job then Left (ContractFailure (CostExceedsReservation (jbActive job) actual)) else Right ()
-          let res = case tgResident target of
-                Nothing → Residence (jbCoverage job) actual (mClock m) False 0 Nothing False
-                Just r → r {rsCoverage = coverageUnion (rsCoverage r) (jbCoverage job), rsBytes = rsBytes r + actual, rsLastUse = mClock m}
+          if actual > cellReserve then Left (ContractFailure (CostExceedsReservation cellReserve actual)) else Right ()
+          let clock = mClock m
+              res = case tgResident target of
+                Nothing
+                  | loadsCells → Just (Residence cells actual clock False 0 Nothing False)
+                  | otherwise → Nothing
+                Just r → Just r {rsCoverage = coverageUnion (rsCoverage r) cells, rsBytes = rsBytes r + actual, rsLastUse = clock}
+              chunk
+                | makesHeld = Just (Chunk chunkReport clock False)
+                | otherwise = fmap (\c → c {chLastUse = clock}) (tgChunk target)
+              held = isJust chunk
+              -- An interest is satisfied when its cells are resident and, if it asked for the chunk, the chunk is held;
+              -- this completion reports the ones it brought there.
               satisfied =
                 [ o
                 | (o, i) ← Map.toList (tgInterests target)
-                , coverageIntersects (inCoverage i) (jbCoverage job)
-                , coverageSubset (inCoverage i) (rsCoverage res)
+                , coverageIntersects (inCoverage i) cells || (makesHeld && inChunk i)
+                , coverageIsEmpty (inCoverage i) || maybe False (coverageSubset (inCoverage i) . rsCoverage) res
+                , not (inChunk i) || held
                 ]
-              m1 = m {mJobs = Map.delete jid (mJobs m), mTargets = Map.insert key target {tgResident = Just res} (mTargets m)}
+              -- No job holds a resident reservation for a chunk that is held.
+              returned j
+                | makesHeld && jbArena j == jbArena job && jbRegion j == jbRegion job && jbChunkReserve j > 0 = returnChunkReserve j
+                | otherwise = j
+              m1 =
+                m
+                  { mJobs = Map.map returned (Map.delete jid (mJobs m))
+                  , mTargets = Map.insert key target {tgResident = res, tgChunk = chunk} (mTargets m)
+                  }
+              (m2, gone, cancelling) = pruneJobs m1
           -- (A cost that would take the region past what its extent allows is an
           -- impossible figure from the owner: the charge function refuses it.)
-          guardCharge m1 (Published jid satisfied)
+          guardCharge m2 (Published jid satisfied gone cancelling)
   where
     discard _ = (m {mJobs = Map.delete jid (mJobs m)}, Discarded jid)
 
@@ -1350,9 +1603,13 @@ failJob m jid = case Map.lookup jid (mJobs m) of
     -- it never reaches the running case and cannot touch current demand.)
     JobRunning →
       let key = (jbArena job, jbRegion job)
-          owners = [o | (o, _) ← neededBy m job]
-          dropFrom t = t {tgInterests = foldr Map.delete (tgInterests t) owners}
+          interests = maybe [] (Map.toList . tgInterests) (Map.lookup key (mTargets m))
           m1 = m {mJobs = Map.delete jid (mJobs m)}
+          -- The interests that asked for a cell it loaded, and, if it loaded the chunk and with it gone the chunk is
+          -- neither held nor loaded by a live job, the interests that asked for the chunk.
+          chunkLost = jbLoadsChunk job && isNothing (chunkOf m key) && not (chunkLoading m1 key)
+          owners = nub [o | (o, i) ← interests, coverageIntersects (inCoverage i) (jbCoverage job) || (chunkLost && inChunk i)]
+          dropFrom t = t {tgInterests = foldr Map.delete (tgInterests t) owners}
           m2 = case Map.lookup key (mTargets m1) of
             Nothing → m1
             Just t → putTarget key (dropFrom t) m1
@@ -1413,17 +1670,21 @@ commitEdit m rid newRev actual reported = do
       editedJobs = [(i, j) | (i, j) ← Map.toAscList (mJobs m2), jbArena j == a, Set.member (jbRegion j) edited]
       droppedJobs = [i | (i, j) ← editedJobs, jbState j == JobPending]
       staleJobs = [i | (i, j) ← editedJobs, jbState j == JobRunning, not (jbStale j)]
+      -- Every owner left asking for something neither held nor loaded by a live job, a
+      -- cell or the chunk. A held chunk is untouched ground and stays held and charged.
+      lostIn =
+        [ (region, o)
+        | (region, t) ← after
+        , (o, i) ← Map.toList (tgInterests t)
+        , not (coverageSubset (inCoverage i) (haveCoverage m3 (a, region)))
+            || (inChunk i && isNothing (chunkOf m3 (a, region)) && not (chunkLoading m3 (a, region)))
+        ]
       -- each owner once, whichever and however many of the edited regions it lost work in
-      lost =
-        Set.toList
-          ( Set.fromList
-              [ o
-              | (region, t) ← after
-              , (o, i) ← Map.toList (tgInterests t)
-              , not (coverageSubset (inCoverage i) (haveCoverage m3 (a, region)))
-              ]
-          )
-  guardCharge m3 (Committed newRev (erRetained reservation - actual) lost droppedJobs staleJobs)
+      lost = Set.toList (Set.fromList (map snd lostIn))
+      -- A view keeps work only through camera work: its interest there is dropped and its
+      -- demand for the region is pending again. An explicit request's interest stays.
+      m4 = foldl' (\mm (region, o) → case o of OwnerView _ → dropInterest (a, region) o mm; OwnerRequest _ → mm) m3 lostIn
+  guardCharge m4 (Committed newRev (erRetained reservation - actual) lost droppedJobs staleJobs)
   where
     restamp a regions rev j
       | jbArena j /= a = Just j
@@ -1432,6 +1693,12 @@ commitEdit m rid newRev actual reported = do
       -- Superseded work that is running becomes cancelling: its result is
       -- discarded, and the owner's completion or acknowledgement releases it.
       | otherwise = Just j {jbState = JobCancelling, jbStale = True}
+
+-- | Drop one owner's interest in one region.
+dropInterest ∷ RegionKey → Owner → Model → Model
+dropInterest key o m = case Map.lookup key (mTargets m) of
+  Nothing → m
+  Just t → putTarget key t {tgInterests = Map.delete o (tgInterests t)} m
 
 -- ---------------------------------------------------------------------------
 -- Holds and handoffs
@@ -1473,8 +1740,10 @@ data ChargeViolation
 
 -- | What the camera side keeps out of explicit reach in the resident bank: every held
 -- region at its stored maximum (a pinned region can grow and cannot be evicted), the
--- reservations of the jobs created for camera views (finite work, but not reclaimable
--- while queued or running), and the detail of each other region such a job is in.
+-- reservations of camera work (jobs a camera admission created or shared: finite work,
+-- but not reclaimable while queued or running, a job's chunk reservation included), and
+-- the detail of each other region such a job is in, with each held chunk that a live
+-- camera-work asking job keeps, also where a hold keeps the region's detail.
 data CameraCharge = CameraCharge
   { ccHeld ∷ !Word64
   , ccReserved ∷ !Word64
@@ -1497,12 +1766,27 @@ cameraCharge m =
       held = heldKeys m
       cameraJobs = [j | j ← Map.elems (mJobs m), jbCamera j]
       inJob = Set.fromList [(jbArena j, jbRegion j) | j ← cameraJobs, not (Set.member (jbArena j, jbRegion j) held)]
+      keptChunks = Set.fromList [(jbArena j, jbRegion j) | j ← cameraJobs, liveJob j, jbAsks j]
       detail key = maybe 0 rsBytes (Map.lookup key (mTargets m) >>= tgResident)
    in CameraCharge
         { ccHeld = storedMax * fromIntegral (Set.size held)
         , ccReserved = sum [jbActive j + jbDeferred j | j ← cameraJobs]
-        , ccDetail = sum (map detail (Set.toList inJob))
+        , ccDetail = sum (map detail (Set.toList inJob)) + sum [maybe 0 chBytes (chunkOf m key) | key ← Set.toList keptChunks]
         }
+
+-- | What the camera side keeps out of explicit reach in the resident bank, by part: every held region at its stored
+-- maximum, the reservations of camera work (jobs a camera admission created or shared), and the detail of each other
+-- region camera work is in with the held chunks camera-work asking jobs keep. The first two are within the camera
+-- share in every state; the third is counted only when a camera admission is planned and a hold is acquired.
+data CameraCount = CameraCount
+  { cameraHeldBytes ∷ !Word64
+  , cameraReservedBytes ∷ !Word64
+  , cameraDetailBytes ∷ !Word64
+  }
+  deriving stock (Eq, Show)
+
+modelCameraCount ∷ Model → CameraCount
+modelCameraCount m = let c = cameraCharge m in CameraCount (ccHeld c) (ccReserved c) (ccDetail c)
 
 -- | The resident camera share: the bank less the most an explicit request may need.
 cameraResidentCap ∷ Model → Word64
@@ -1512,13 +1796,13 @@ cameraResidentCap m =
    in if limit > reserve then limit - reserve else 0
 
 -- | The staging the camera side uses: view descriptions, the interest records of
--- views, hold records and the scratch of camera jobs.
+-- views, hold records and the staging of camera work, its chunk figure included.
 cameraStagingUsed ∷ Model → Word64
 cameraStagingUsed m =
   sum [descriptionBytes (fromIntegral (length (vwDemand v))) | v ← Map.elems (mViews m)]
     + interestRecordBytes * fromIntegral (length [() | t ← Map.elems (mTargets m), OwnerView _ ← Map.keys (tgInterests t)])
     + sum [fromIntegral (length (hdRegions h)) * holdRecordBytes | h ← Map.elems (mHolds m)]
-    + sum [jbScratch j | j ← Map.elems (mJobs m), jbCamera j]
+    + sum [jobStaging j | j ← Map.elems (mJobs m), jbCamera j]
 
 -- | The camera share of the staging bank.
 cameraStagingCap ∷ Model → Word64
@@ -1656,28 +1940,28 @@ modelInvariants m =
     , [ "request " <> show i <> " awaits " <> show k <> ", which is not a committed victim"
       | (i, q) ← Map.toList (mRequests m)
       , k ← Map.keys (rqAwaiting q)
-      , not (maybe False rsEvicting (Map.lookup k (mTargets m) >>= tgResident))
+      , not (committedVictim k)
       ]
     , [ "job " <> show i <> " awaits " <> show k <> ", which is not a committed victim"
       | (i, j) ← Map.toList (mJobs m)
       , k ← Map.keys (jbAwaiting j)
-      , not (maybe False (rsEvicting) (Map.lookup k (mTargets m) >>= tgResident))
+      , not (committedVictim k)
       ]
     , [ "victim " <> show k <> " is still in use"
-      | (k@(a, r), Target (Just res) interests) ← Map.toList (mTargets m)
+      | (k@(a, r), Target (Just res) interests _) ← Map.toList (mTargets m)
       , rsEvicting res
       , not (Map.null interests) || isJust (rsHandoff res) || rsDirty res
           || any (\h → protects h && hdArena h == a && r `elem` hdRegions h) (Map.elems (mHolds m))
           || any (\j → jbArena j == a && jbRegion j == r) (Map.elems (mJobs m))
       ]
-    , ["handoff pending on a clean region " <> show k | (k, Target (Just res) _) ← Map.toList (mTargets m), isJust (rsHandoff res), not (rsDirty res)]
+    , ["handoff pending on a clean region " <> show k | (k, Target (Just res) _ _) ← Map.toList (mTargets m), isJust (rsHandoff res), not (rsDirty res)]
     , [ "job " <> show i <> " is needed by nobody"
       | (i, j) ← Map.toList (mJobs m)
       , jbState j /= JobCancelling
       , null (neededBy m j)
       ]
     , [ "interest of " <> show o <> " has no live owner"
-      | InterestInfo o _ _ _ ← modelInterests m
+      | InterestInfo o _ _ _ _ ← modelInterests m
       , not (ownerLive o)
       ]
     , ["request " <> show r <> " has no arena" | (r, q) ← Map.toList (mRequests m), not (Map.member (rqArena q) (mArenas m))]
@@ -1688,7 +1972,53 @@ modelInvariants m =
       , r ← hdRegions x
       , isNothing (Map.lookup (hdArena x, r) (mTargets m) >>= tgResident)
       ]
+    , [ "region " <> show key <> " has a live asking job " <> show i <> " but its chunk is neither held nor loaded by a live job"
+      | (i, j) ← Map.toList (mJobs m)
+      , liveJob j
+      , jbAsks j
+      , let key = (jbArena j, jbRegion j)
+      , isNothing (chunkOf m key)
+      , not (chunkLoading m key)
+      ]
+    , [ "job " <> show i <> " holds a resident reservation for the held chunk of " <> show (jbArena j, jbRegion j)
+      | (i, j) ← Map.toList (mJobs m)
+      , jbChunkReserve j > 0
+      , isJust (chunkOf m (jbArena j, jbRegion j))
+      ]
+    , [ "job " <> show i <> " reserves " <> show (jbChunkReserve j) <> " resident bytes for a chunk it does not load"
+      | (i, j) ← Map.toList (mJobs m)
+      , jbChunkReserve j > 0
+      , not (jbLoadsChunk j) || jbChunkReserve j /= figure || jbChunkReserve j > jbActive j + jbDeferred j
+      ]
+    , [ "job " <> show i <> " keeps " <> show (jbChunkStaging j) <> " staging bytes for a chunk, not the chunk figure it was created with"
+      | (i, j) ← Map.toList (mJobs m)
+      , jbChunkStaging j /= (if jbLoadsChunk j then figure else 0)
+      ]
+    , [ "held chunk of " <> show key <> " is charged no bytes"
+      | (key, Target {tgChunk = Just c}) ← Map.toList (mTargets m)
+      , chBytes c == 0
+      ]
+    , [ "chunk of " <> show key <> " is being released while something keeps it"
+      | (key, Target {tgChunk = Just c}) ← Map.toList (mTargets m)
+      , chEvicting c
+      , chunkKept m key
+      ]
+    , [ "interest of " <> show o <> " in " <> show key <> " asks for cells neither resident nor loaded by a live camera job"
+      | (key, t) ← Map.toList (mTargets m)
+      , (o@(OwnerView _), i) ← Map.toList (tgInterests t)
+      , not (coverageSubset (inCoverage i) (cameraHave key t))
+      ]
     ]
   where
+    -- A whole region or a chunk going alone, its release not yet reported.
+    committedVictim k = case Map.lookup k (mTargets m) of
+      Just t → maybe False rsEvicting (tgResident t) || maybe False chEvicting (tgChunk t)
+      Nothing → False
+    figure = limitChunkBytes (mLimits m)
+    cameraHave key t =
+      foldr
+        coverageUnion
+        (maybe emptyCover rsCoverage (tgResident t))
+        [jbCoverage j | (_, j) ← jobsFor m key, liveJob j, not (jbStale j), jbCamera j]
     ownerLive (OwnerRequest r) = Map.member r (mRequests m)
     ownerLive (OwnerView v) = Map.member v (mViews m)

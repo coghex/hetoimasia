@@ -30,7 +30,10 @@
 --
 -- * 'ResidentBank' (256 MiB): region metadata (256 bytes for each resident
 --   region, however little of it is known), segment metadata (32 bytes each),
---   sparse column indexes (48 bytes each) and packed payload.
+--   sparse column indexes (48 bytes each), packed payload, and each held
+--   generated chunk at the packed bytes reported for it, beside its region's
+--   detail ('limitChunkBytes' is the most a chunk may be; a job that loads one
+--   reserves that figure here and in staging).
 -- * 'EditBank' (64 MiB): retained session edits (16 bytes for each removed
 --   interval and 48 for each column index entry, as "Hetoimasia.Terrain.Changes"
 --   accounts them), reserved before a removal and kept for the arena's life.
@@ -83,6 +86,15 @@
 -- its scratch and resident reservation until its completion or acknowledgement
 -- is reported, and its result is dropped.
 --
+-- A demand may ask for its region's generated chunk ('demandChunk'; a camera
+-- description may not). A job created for such a demand while the chunk is not
+-- held loads it, and a demand with no cell left to load gets a job for the chunk
+-- alone when nothing loads it. The first used completion makes the chunk held;
+-- the other jobs' resident chunk reservations then return. A held chunk is kept
+-- by an interest that asked for it and by a live job created for one, and goes as
+-- a victim with its region or alone ('admissionChunkVictims'); while it goes, a
+-- demand that asks for it is busy ('ChunkEvicting').
+--
 -- == Content revisions
 --
 -- A request names the arena's current content revision or is stale; the model
@@ -92,7 +104,7 @@
 -- one or two regions its cells lie in, together, at one revision. Both are
 -- admitted for all of their regions or for none. 'SubmitReplacement' reserves a
 -- removal's figures for each cell, and two cells are admitted only under limits
--- whose edit bank and explicit reserve hold both ('limitEditCells'), whatever
+-- whose edit bank and explicit reserve, without the chunk figure, hold both ('limitEditCells'), whatever
 -- the query cap; other limits refuse them ('EditTooLarge'). Work for every
 -- other region of the arena carries over to the new revision; queued work for a changed region is
 -- dropped, running work for it is marked stale and its result is discarded, and
@@ -158,6 +170,7 @@ module Hetoimasia.Terrain.Residency
   , limitCameraRegions
   , limitRegionStoredBytes
   , limitAgingQuanta
+  , limitChunkBytes
   , minimumBytes
   , explicitMinimumBytes
 
@@ -236,6 +249,8 @@ module Hetoimasia.Terrain.Residency
   , RequestInfo (..)
   , modelRequests
   , modelHolds
+  , CameraCount (..)
+  , modelCameraCount
   , modelInvariants
   ) where
 

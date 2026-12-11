@@ -9,6 +9,11 @@
 -- against figures recomputed from the model's observable records, not from the
 -- model's own totals:
 --
+-- Under the pressure limits demands over the same cells ask for their region's
+-- generated chunk or do not, jobs that load a chunk report it (now and then above
+-- the chunk figure, or empty), and chunks are taken as victims alone or with their
+-- regions.
+--
 -- * a refusal returns the model it was given;
 -- * every bank's occupied plus reserved bytes stay within its limit and every
 --   slot within its count, and the ledgers equal the records' charges;
@@ -29,7 +34,8 @@ module Test.Terrain.ResidencyProperty (spec) where
 
 import Control.Monad (forM_, unless)
 import Data.List (find)
-import Data.Maybe (fromMaybe, listToMaybe)
+import Data.Maybe (fromMaybe, isJust, listToMaybe)
+import Data.Word (Word64)
 import Hetoimasia.Terrain.Coordinate (decomposeTile, tileCoord)
 import Hetoimasia.Terrain.Residency
 import Test.Hspec
@@ -38,15 +44,18 @@ import Test.Terrain.ResidencyOracle (Verdict (..), oracle)
 import Test.Terrain.ResidencySupport
 
 -- | Tight enough that every kind of pressure occurs within a few events: the
--- smallest resident bank its caps allow is 4,384 bytes (two regions, each at its
--- stored maximum of 760 bytes plus a job of 672, and two held regions at 760), and the extent is two columns, one row and six levels.
+-- smallest resident bank its caps allow is 4,596 bytes (two regions, each at its
+-- stored maximum of 760 bytes plus a job of 672 and a chunk of 100, and a camera
+-- region as large), and the extent is two columns, one row and six levels. Each bank
+-- is 200 bytes above what it was without chunks, the two regions' chunk figures, so
+-- the camera keeps the same share.
 pressure ∷ Limits
 pressure =
   limitsWith $ \s →
     s
-      { specResidentBytes = 5000
+      { specResidentBytes = 5200
       , specEditBytes = 640
-      , specStagingBytes = 3000
+      , specStagingBytes = 3200
       , specLoadJobs = 4
       , specQueuedCommands = 4
       , specPinsPerView = 2
@@ -58,6 +67,7 @@ pressure =
       , specExtentZ = 6
       , specHoldRegions = 2
       , specCameraRegions = 64
+      , specChunkBytes = 100
       }
 
 pick ∷ [a] → Int → Maybe a
@@ -77,12 +87,26 @@ demandFor i j =
       c = fromMaybe (cell 0 0 0) (pick coverages j)
    in demand (reg x 0 z) c
 
+-- | An explicit demand over the same cells as 'demandFor', asking for its region's chunk
+-- one time in two when the limits have a chunk figure.
+queryDemandFor ∷ Model → Int → Int → RegionDemand
+queryDemandFor m i j = (demandFor i j) {demandChunk = limitChunkBytes (modelLimits m) > 0 && even (i + 3 * j)}
+
+-- | What an honest owner reports of a job's chunk: some bytes when it is to load one,
+-- none otherwise.
+chunkReport ∷ JobInfo → Word64
+chunkReport j = if jobLoadsChunk j then 1 else 0
+
+-- | Whether a region, or its chunk alone, is being released.
+releasing ∷ RegionInfo → Bool
+releasing r = regionEvicting r || regionChunkEvicting r
+
 -- | Read three small integers against the model's state as the next event.
 eventFor ∷ Model → (Int, Int, Int) → Event
 eventFor m (k, a, b) = case k `mod` 22 of
   0 → OpenArena (ArenaId (modelClock m + 1)) (Revision 0)
-  1 → SubmitQuery fresh arena (revisionOf arena) [demandFor a b, demandFor (a + b) (a + 1)]
-  2 → SubmitQuery fresh arena (revisionOf arena) [demandFor a b]
+  1 → SubmitQuery fresh arena (revisionOf arena) [queryDemandFor m a b, queryDemandFor m (a + b) (a + 1)]
+  2 → SubmitQuery fresh arena (revisionOf arena) [queryDemandFor m a b]
   -- Some edits write two cells, in one region or two.
   3
     | b `mod` 5 == 4 → SubmitReplacement fresh arena (revisionOf arena) [tileFor a b, tileFor (a + b + 1) (b + 1)]
@@ -94,8 +118,9 @@ eventFor m (k, a, b) = case k `mod` 22 of
   8 → Dispatch
   9 → Dispatch
   10 → Dispatch
-  11 → maybe (JobCompleted (JobId 99) (Cost 0 0 0)) completion (pick (editJobsFirst (running JobRunningPhase)) a)
-  12 → maybe (JobCompleted (JobId 99) (Cost 0 0 0)) completion (pick (editJobsFirst (running JobRunningPhase)) a)
+  11 → maybe (JobCompleted (JobId 99) (Cost 0 0 0) 0) completion (pick (editJobsFirst (running JobRunningPhase)) a)
+  -- Now and then a chunk report the model must refuse: above the chunk figure, or empty.
+  12 → maybe (JobCompleted (JobId 99) (Cost 0 0 0) 0) wayward (pick (editJobsFirst (running JobRunningPhase)) a)
   13 → maybe (JobFailed (JobId 98)) (JobFailed . jobId) (pick (running JobRunningPhase) a)
   14 → maybe (JobAcknowledged (JobId 97)) (JobAcknowledged . jobId) (pick (running JobCancellingPhase) a)
   15 → case pick [r | r ← modelRequests m, requestRemoval r] a of
@@ -110,7 +135,7 @@ eventFor m (k, a, b) = case k `mod` 22 of
       | even b → BeginHandoff (regionArena r) (regionCoord r) (fromIntegral (b `mod` 40))
       | otherwise → if even a then HandoffConfirmed (regionArena r) (regionCoord r) else HandoffFailed (regionArena r) (regionCoord r)
     Nothing → HandoffConfirmed (ArenaId 99) (reg 0 0 0)
-  19 → case pick (resident regionEvicting) a of
+  19 → case pick (resident releasing) a of
     Just r → VictimReleased (regionArena r) (regionCoord r)
     Nothing → VictimReleased (ArenaId 99) (reg 0 0 0)
   -- Arenas end rarely, so long-lived arenas see the commits, replacements and
@@ -144,7 +169,7 @@ eventFor m (k, a, b) = case k `mod` 22 of
         -- commit finds other jobs there to supersede.
         | b `mod` 2 == 1
         , (region : _) ← requestRegions r →
-            SubmitQuery fresh (requestArena r) (revisionNumberOf (requestArena r)) [RegionDemand region (fromMaybe (cell 0 0 3) (pick demandCoverages a))]
+            SubmitQuery fresh (requestArena r) (revisionNumberOf (requestArena r)) [RegionDemand region (fromMaybe (cell 0 0 3) (pick demandCoverages a)) False]
         | otherwise →
             let regionJobs = [j | j ← modelJobs m, (jobArena j, jobRegion j) `elem` [(requestArena r, g) | g ← requestRegions r]]
                 own = [j | j ← regionJobs, (g, c) ← requestEditCells r, g == jobRegion j, coverageIntersects (jobCoverage j) c]
@@ -170,7 +195,13 @@ eventFor m (k, a, b) = case k `mod` 22 of
           isOwn j = or [(jobArena j, jobRegion j) == (ar, g) && coverageIntersects (jobCoverage j) c | (ar, g, c) ← ownCells]
           (first, rest) = (filter isOwn js, filter (not . isOwn) js)
        in if null first then rest else first
-    completion j = JobCompleted (jobId j) (honestCost m j)
+    figure = limitChunkBytes (modelLimits m)
+    -- An honest report: a chunk of one byte up to the chunk figure when the job is to load it.
+    completion j = JobCompleted (jobId j) (honestCost m j) (if jobLoadsChunk j then 1 + fromIntegral b `mod` max 1 figure else 0)
+    wayward j = case b `mod` 7 of
+      0 → JobCompleted (jobId j) (honestCost m j) (figure + 1)
+      1 → JobCompleted (jobId j) (honestCost m j) 0
+      _ → completion j
 
 -- | For an explicit query or removal that is otherwise well formed, the class the
 -- brute-force oracle says the answer must be, and the class the model gave.
@@ -178,7 +209,7 @@ oracleClasses ∷ Model → Event → Either Refusal Report → Maybe (Verdict, 
 oracleClasses prior event result = do
   (rid, arena, rev, demands, removal) ← case event of
     SubmitQuery r a v ds → Just (r, a, v, ds, False)
-    SubmitRemoval r a v tile → let (region, local) = decomposeTile tile in Just (r, a, v, [RegionDemand region (coverageTile local)], True)
+    SubmitRemoval r a v tile → let (region, local) = decomposeTile tile in Just (r, a, v, [RegionDemand region (coverageTile local) False], True)
     _ → Nothing
   info ← listToMaybe [x | x ← modelArenas prior, arenaId x == arena, arenaPhase x == ArenaLive]
   if arenaRevision info == rev && rid `notElem` [requestId r | r ← modelRequests prior] then Just () else Nothing
@@ -235,9 +266,9 @@ check event prior latest result = case result of
 -- each as an event.
 ownerActions ∷ Model → [Event]
 ownerActions m =
-  [JobCompleted (jobId j) (Cost 0 0 0) | j ← modelJobs m, jobPhase j `elem` [JobRunningPhase, JobCancellingPhase]]
+  [JobCompleted (jobId j) (Cost 0 0 0) (chunkReport j) | j ← modelJobs m, jobPhase j `elem` [JobRunningPhase, JobCancellingPhase]]
     <> [Dispatch | any ((== JobQueued) . jobPhase) (modelJobs m)]
-    <> [VictimReleased (regionArena r) (regionCoord r) | r ← modelRegions m, regionEvicting r]
+    <> [VictimReleased (regionArena r) (regionCoord r) | r ← modelRegions m, releasing r]
     <> [HandoffConfirmed (regionArena r) (regionCoord r) | r ← modelRegions m, Just _ ← [regionHandoff r]]
     <> [ReleaseHold h | (h, _, _, _) ← modelHolds m]
     <> [Withdraw (requestId r) | r ← modelRequests m]
@@ -279,11 +310,25 @@ settleWith clearViews = go (500 ∷ Int)
         [ ["a job remains: " <> show j | j ← modelJobs m]
         , ["a bank still reserves bytes: " <> show b <> " " <> show (bankLedger m b) | b ← allBanks, ledgerReserved (bankLedger m b) /= 0]
         , ["staging still occupied: " <> show (bankLedger m StagingBank) | clearViews, ledgerOccupied (bankLedger m StagingBank) /= 0]
-        , ["a victim remains: " <> show (regionCoord r) | r ← modelRegions m, regionEvicting r]
+        , ["a victim remains: " <> show (regionCoord r) | r ← modelRegions m, releasing r]
         , ["an arena is still retiring: " <> show (arenaId a) | a ← modelArenas m, arenaPhase a == ArenaRetiringPhase]
         ] of
         [] → Right m
         (problem : _) → Left problem
+
+-- | Retire every live arena, settle what that asks of the owner, and require every
+-- bank to hold nothing: no region, chunk, retained edit or record is left charged.
+retireEverything ∷ Model → Either String Model
+retireEverything m0 = do
+  m1 ← foldl retire (Right m0) [arenaId a | a ← modelArenas m0, arenaPhase a == ArenaLive]
+  m2 ← settleEverything m1
+  case [show b <> " " <> show (bankLedger m2 b) | b ← allBanks, ledgerOccupied (bankLedger m2 b) /= 0 || ledgerReserved (bankLedger m2 b) /= 0] of
+    [] → Right m2
+    (problem : _) → Left ("a bank is not empty after retirement: " <> problem)
+  where
+    retire acc a = acc >>= \m → case step m (RetireArena a) of
+      (m', Right _) → Right m'
+      (_, Left r) → Left ("retiring " <> show a <> " was refused: " <> show r)
 
 -- | Run a sequence; return the first failure and the event that caused it.
 runSequence ∷ [(Int, Int, Int)] → (Either String Model, Stats)
@@ -309,6 +354,7 @@ roomyPressure =
       , specExtentZ = 6
       , specHoldRegions = 2
       , specCameraRegions = 64
+      , specChunkBytes = 100
       }
 
 -- | The pressure configuration with its resident and staging banks as given, which must
@@ -338,12 +384,13 @@ nearSpec resident staging =
       , specExtentZ = 6
       , specHoldRegions = 2
       , specCameraRegions = 64
+      , specChunkBytes = 100
       }
 
 runSequenceWith ∷ Limits → [(Int, Int, Int)] → (Either String Model, Stats)
-runSequenceWith limits seeds = go (newModel limits) seeds (Stats 0 0 0 0 0 0 0 0 0 0 0 0)
+runSequenceWith limits seeds = go (newModel limits) seeds (Stats 0 0 0 0 0 0 0 0 0 0 0 0 0)
   where
-    go m [] st = (settleEverything m, st)
+    go m [] st = (settleEverything m >>= retireEverything, st)
     go m (s : rest) st =
       let event = eventFor m s
           (m', result) = step m event
@@ -368,12 +415,21 @@ data Stats = Stats
     oracleAdmit ∷ !Int
   , oracleNotNow ∷ !Int
   , oracleExhausted ∷ !Int
+  , -- | Completions that made a chunk held.
+    chunksHeld ∷ !Int
   }
   deriving stock (Eq, Show)
 
 tally ∷ Model → Event → Either Refusal Report → Stats → Stats
-tally prior event result st0 = withOracle (tallyResult event result st0)
+tally prior event result st0 = withChunks (withOracle (tallyResult event result st0))
   where
+    withChunks st = case (event, result) of
+      (JobCompleted j _ _, Right report)
+        | Published {} ← reportDecision report
+        , [()] ← [() | x ← modelJobs prior, jobId x == j, jobLoadsChunk x, not (chunkHeld (jobArena x) (jobRegion x))] →
+            st {chunksHeld = chunksHeld st + 1}
+      _ → st
+    chunkHeld a r = or [isJust (regionChunkBytes x) | x ← modelRegions prior, regionArena x == a, regionCoord x == r]
     withOracle st = case oracleClasses prior event result of
       Just (Admit, _) → st {oracleAdmit = oracleAdmit st + 1}
       Just (NotNow, _) → st {oracleNotNow = oracleNotNow st + 1}
@@ -386,7 +442,7 @@ tallyResult _ (Left _) st = st {refused = refused st + 1}
 tallyResult event (Right report) st =
   let st' = st {accepted = accepted st + 1, retired = retired st + length (reportSettled report)}
    in case reportDecision report of
-        Published _ _ → st' {completed = completed st' + 1}
+        Published {} → st' {completed = completed st' + 1}
         Accepted a → st' {victims = victims st' + length (admissionVictims a)}
         Committed _ _ _ dropped stale
           | null dropped && null stale → st' {committed = committed st' + 1}
@@ -422,15 +478,15 @@ converge ∷ Int → Model → Either String Model
 converge 0 _ = Left "did not converge"
 converge n m0 =
   -- The owner discards what the model committed as victims and reports it.
-  let m = foldl (\mm r → fst (step mm (VictimReleased (regionArena r) (regionCoord r)))) m0 [r | r ← modelRegions m0, regionEvicting r]
+  let m = foldl (\mm r → fst (step mm (VictimReleased (regionArena r) (regionCoord r)))) m0 [r | r ← modelRegions m0, releasing r]
       (m1, serviced) = step m Service
       admittedAny = case serviced of
         Right r | Serviced xs ← reportDecision r → not (null xs)
         _ → False
       (m2, dispatched) = dispatchAll m1 (0 ∷ Int)
       running = [j | j ← modelJobs m2, jobPhase j == JobRunningPhase]
-      m3 = foldl (\mm j → fst (step mm (JobCompleted (jobId j) (honestCost mm j)))) m2 running
-   in if not admittedAny && dispatched == 0 && null running && null [() | r ← modelRegions m3, regionEvicting r]
+      m3 = foldl (\mm j → fst (step mm (JobCompleted (jobId j) (honestCost mm j) (chunkReport j)))) m2 running
+   in if not admittedAny && dispatched == 0 && null running && null [() | r ← modelRegions m3, releasing r]
         then Right m3
         else converge (n - 1) m3
   where
@@ -475,6 +531,7 @@ limitsOf (resident, staging, jobs) =
       , specExtentZ = 6
       , specHoldRegions = 0
       , specCameraRegions = 64
+      , specChunkBytes = 0
       }
 
 -- | A camera demand completes when it is alone and the camera's share of the banks
@@ -597,8 +654,8 @@ settleExplicitOnly = go (800 ∷ Int)
         (_, Left r) → Left ("the owner's " <> show ev <> " was refused: " <> show r)
     actions m =
       [Withdraw (requestId r) | r ← modelRequests m]
-        <> [JobCompleted (jobId j) (honestCost m j) | j ← modelJobs m, jobPhase j `elem` [JobRunningPhase, JobCancellingPhase]]
-        <> [VictimReleased (regionArena r) (regionCoord r) | r ← modelRegions m, regionEvicting r]
+        <> [JobCompleted (jobId j) (honestCost m j) (chunkReport j) | j ← modelJobs m, jobPhase j `elem` [JobRunningPhase, JobCancellingPhase]]
+        <> [VictimReleased (regionArena r) (regionCoord r) | r ← modelRegions m, releasing r]
         <> [HandoffConfirmed (regionArena r) (regionCoord r) | r ← modelRegions m, Just _ ← [regionHandoff r]]
         <> [BeginHandoff (regionArena r) (regionCoord r) 0 | r ← modelRegions m, regionDirty r, regionHandoff r == Nothing, regionArena r `elem` [arenaId a | a ← modelArenas m, arenaPhase a == ArenaLive]]
         <> [Dispatch | any (neededByRequest m) [j | j ← modelJobs m, jobPhase j == JobQueued]]
@@ -670,8 +727,8 @@ cameraReplacementStarts firstWork staging firstPicks nextPicks = case limitsNear
             (m', Right r) | reportDecision r /= Serviced [] → settle (n - 1) m'
             _ → Just m
         events m =
-          [VictimReleased (regionArena r) (regionCoord r) | r ← modelRegions m, regionEvicting r]
-            <> [JobCompleted (jobId j) (honestCost m j) | j ← modelJobs m, jobPhase j `elem` [JobRunningPhase, JobCancellingPhase]]
+          [VictimReleased (regionArena r) (regionCoord r) | r ← modelRegions m, releasing r]
+            <> [JobCompleted (jobId j) (honestCost m j) (chunkReport j) | j ← modelJobs m, jobPhase j `elem` [JobRunningPhase, JobCancellingPhase]]
             <> [Dispatch | any ((== JobQueued) . jobPhase) (modelJobs m)]
         -- Dispatch whatever is queued, leaving every load running.
         dispatchAll ∷ Int → Model → Maybe Model
@@ -800,8 +857,8 @@ storedDemandCompletes resident staging picks = case limitsNear resident staging 
             (m', Right r) | reportDecision r /= Serviced [] → settle (n - 1) m'
             _ → Just m
         events m =
-          [VictimReleased (regionArena r) (regionCoord r) | r ← modelRegions m, regionEvicting r]
-            <> [JobCompleted (jobId j) (honestCost m j) | j ← modelJobs m, jobPhase j `elem` [JobRunningPhase, JobCancellingPhase]]
+          [VictimReleased (regionArena r) (regionCoord r) | r ← modelRegions m, releasing r]
+            <> [JobCompleted (jobId j) (honestCost m j) (chunkReport j) | j ← modelJobs m, jobPhase j `elem` [JobRunningPhase, JobCancellingPhase]]
             <> [Dispatch | any ((== JobQueued) . jobPhase) (modelJobs m)]
      in case step start (SetCameraDemand (ViewId 1) (ArenaId 1) distinct) of
           (m1, Right _) → case settle 200 m1 of
@@ -853,6 +910,7 @@ minimumBudgetsAreEnforced (resident, edit, staging, jobs) (query, x, y, z) =
           , specExtentZ = z
           , specHoldRegions = 4
           , specCameraRegions = 64
+          , specChunkBytes = 0
           }
       columns = x * y
       intervals = columns * ((z + 1) `div` 2)
@@ -939,7 +997,7 @@ spec = describe "Residency model properties" $ do
           Just limits → keptPrefixIsOrdinary limits seeds
   it "admits every stored region of a camera demand that fits an empty camera share, by Service and acknowledgements alone" $
     withNumTests 2000 $
-      forAll ((,) <$> chooseInteger (6400, 9000) <*> chooseInteger (2800, 4400)) $ \(resident, staging) → forAll (vectorOf 4 pair) $ \picks → storedDemandCompletes resident staging picks
+      forAll ((,) <$> chooseInteger (6400, 9000) <*> chooseInteger (nearMinimum StagingBank + 160, nearMinimum StagingBank + 1760)) $ \(resident, staging) → forAll (vectorOf 4 pair) $ \picks → storedDemandCompletes resident staging picks
   it "never reserves more for an explicit request than the construction-time worst case" $
     withNumTests 2000 $
       forAll (vectorOf 3 pair) reservationWithinMinimum
@@ -966,6 +1024,7 @@ spec = describe "Residency model properties" $ do
       , ("replaced", replaced, 1)
       , ("oracle: admitted", oracleAdmit, 100)
       , ("oracle: busy", oracleNotNow, 100)
+      , ("chunks held", chunksHeld, 10)
       ]
   it "reaches supersede, cancel and acknowledge interleavings under room for concurrent work" $ do
     let (outcome, stats) = runSequenceWith roomyPressure (lcg 11 12000)

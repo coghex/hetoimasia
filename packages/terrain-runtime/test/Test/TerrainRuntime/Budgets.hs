@@ -20,7 +20,7 @@ import Test.TerrainRuntime.Fixtures
 
 -- | A one-cell demand in a region.
 oneCell ∷ RegionCoord → RegionDemand
-oneCell r = RegionDemand r (either (error . show) coverageTile (mkLocalCoord 0 0 0))
+oneCell r = RegionDemand r (either (error . show) coverageTile (mkLocalCoord 0 0 0)) False
 
 -- | Cells in distinct regions of a tight extent, so each needs its own region.
 spread ∷ Int → (Integer, Integer, Integer)
@@ -51,6 +51,7 @@ overBudget = defaultConfig {configLimits = limits, configRetainedBytes = 2000 + 
         , specExtentZ = 2
         , specHoldRegions = 0
         , specCameraRegions = 64
+        , specChunkBytes = 0
         }
     valid bytes staging = either (const Nothing) Just (mkLimits (spec' bytes staging))
     smallest = fromMaybe (error "no resident bank") (listToMaybe [r | r ← [100, 150 .. 200000], Just _ ← [valid r 1000000]])

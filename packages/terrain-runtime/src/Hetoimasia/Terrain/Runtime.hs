@@ -715,7 +715,8 @@ openView svc client = atomically (openViewSTM svc client)
 
 -- | Replace a view's latest-value demand: withdraw the old demand, admit the new
 -- one best effort. The producer supplies visibility; nothing here creates a
--- window, view or GPU resource.
+-- window, view or GPU resource. A view asks for no generated chunk: a demand
+-- that asks for one is accepted and reserves what it would without the ask.
 setViewDemand ∷ Service → View → ArenaLease → [RegionDemand] → IO (Either Refused DemandReceipt)
 setViewDemand svc view lease demands = atomically (setViewDemandSTM svc view lease demands)
 

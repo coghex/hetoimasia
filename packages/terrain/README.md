@@ -1778,8 +1778,10 @@ The model admits as much of it as the banks allow, strictly in the order the
 producer lists it (nearest and visible first), and leaves the rest pending; unloaded
 terrain stays absent until it fits. A description is normalized, never rejected: an
 empty one withdraws the view's demand, repeated keys coalesce into the first
-occurrence (keeping its priority), keys outside the supported coordinate range and
-cells outside the configured extent are excluded and reported (`cameraExcluded`),
+occurrence (keeping its priority, and asking for the region's chunk when any of them
+does), keys outside the supported coordinate range and cells outside the configured
+extent are excluded and reported (`cameraExcluded`; an entry left with no cell is
+excluded whatever it asks, so a view cannot ask for a chunk alone),
 and a description longer than its structural maximum (`specCameraRegions`, 16,384:
 more than the approved envelope needs) or than the staging the camera may use is cut
 at the end, lowest priority first, and the remainder reported (`cameraTruncated`). The
@@ -1812,6 +1814,7 @@ regions it is in (finite work, but not reclaimable while it is queued or running
 | Camera holding | Reclaimable by an explicit request? | Worst case kept out of explicit reach |
 | --- | --- | --- |
 | Resident detail held only by camera interests | Yes: the view's interest is dropped and its demand is pending again | none |
+| A held chunk kept only by a view's interest that asked for it | Yes: it goes with its region or alone, the view's interest is dropped and its demand is pending again, and a job only that interest needed ends (`admissionDropped`, `admissionCancelling`) | none |
 | Queued and running camera jobs (reservation, scratch) | They finish under the progress assumptions; foreground jobs are dispatched first and aged ones are not starved | within the resident bank less the explicit minimum, checked at admission, so re-admitting camera jobs cannot restore a reservation that blocks explicit work |
 | Pins and borrowers over resident regions | No while held | each held region at its stored maximum, within the same bound; the bound is also an invariant of the model |
 | Descriptions, interests, hold records, scratch | No while held | draw only on the staging beyond the explicit staging minimum (`limitExplicitStagingBytes`) |
@@ -1820,9 +1823,12 @@ regions it is in (finite work, but not reclaimable while it is queued or running
 Camera work never takes a region anyone holds an interest in.
 
 A job is camera work from the camera admission that creates or shares it until it ends. A
-camera admission shares every live job the view's interest needs, and a view's interest whose
-cells are neither resident nor loaded by a live camera job is dropped and its region pending
-again, after every step. The share counts camera work's reservations, chunk reservations
+camera admission shares every live job the view's interest needs: by its cells, and, while
+the chunk is not held, every job loading the chunk it asked for, an explicit one included
+when that is the only reason. A view's interest needs only camera work: an explicit job that
+loads its chunk after the admission is not kept by the view. A view's interest that asks for
+a cell or a chunk neither resident or held nor loaded by a live camera job is dropped and its
+region pending again, after every step. The share counts camera work's reservations, chunk reservations
 included, its scratch with chunk staging, and the detail of the regions it is in with the
 held chunks that camera-work asking jobs keep (`modelCameraCount`). Only a camera admission
 and a hold acquisition raise what the share must hold beyond them.
@@ -1997,8 +2003,10 @@ a running job nobody needs is marked cancelling and keeps its scratch and reside
 reservation until its completion or acknowledgement is reported, and its result is
 dropped.
 
-**Generated chunks.** A demand says whether it asks for its region's chunk; a camera
-description that asks is `Invalid (CameraAsksChunk ...)` (views ask for none). The chunk
+**Generated chunks.** A demand says whether it asks for its region's chunk, an entry of a
+camera description included. Under a chunk figure of zero a description with any entry that
+asks, read as submitted before entries are merged or clipped, is `Invalid (ChunksDisabled ...)`
+whole: nothing of it is admitted and the view's stored demand is left as it was. The chunk
 is one more item beside the cells, with no job of its own: a job created for an asking
 demand while the chunk is not held loads it, reserving the chunk figure in the resident
 bank (funded like the cells) and in staging, and several may load it at once. A demand
@@ -2012,10 +2020,11 @@ empty one that would make the chunk held, is a contract failure; a discarded res
 is not read. A job is needed while the chunk is not held, it loads it and an interest asks for
 it, and the one rule that drops unneeded jobs runs after every step (`Published` lists those
 dropped and those now cancelling). A failure also drops the callers waiting for a chunk that
-no live job loads after it; a commit reports the owners left asking for something neither held
+no live job loads after it, a view's region going into `viewFailed`; a view's interest that
+only explicit work still loads the chunk for is dropped and its region pending, not failed; a commit reports the owners left asking for something neither held
 nor loaded, chunk included, and leaves a held chunk as it is. A held chunk is kept by an
-interest that asked for it and by a live (waiting, queued or running) asking job, and by
-nothing else: a region may hold its chunk and no detail, listed by `modelRegions` with an empty
+interest that asked for it (a view's against camera work only) and by a live (waiting, queued
+or running) asking job, and by nothing else: a region may hold its chunk and no detail, listed by `modelRegions` with an empty
 coverage and charged the chunk alone. Holds, handoffs and edits keep detail, never a chunk.
 
 ### Content revisions

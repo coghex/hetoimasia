@@ -407,6 +407,7 @@ extentConfig (ex, ey, ez) = defaultConfig {configLimits = limits, configRetained
         , specExtentZ = ez
         , specHoldRegions = 2
         , specCameraRegions = 4
+        , specChunkBytes = 0
         }
     valid resident staging = either (const Nothing) Just (mkLimits (spec' resident staging))
     first' = fromMaybe (error "no valid limits for the extent") . listToMaybe
