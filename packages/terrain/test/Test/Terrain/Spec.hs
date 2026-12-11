@@ -31,6 +31,7 @@ import qualified Test.Terrain.ResidencyCamera as ResidencyCamera
 import qualified Test.Terrain.ResidencyChunks as ResidencyChunks
 import qualified Test.Terrain.ResidencyCycle as ResidencyCycle
 import qualified Test.Terrain.ResidencyProperty as ResidencyProperty
+import qualified Test.Terrain.ResidencyReserve as ResidencyReserve
 import qualified Test.Terrain.Segment as Segment
 import qualified Test.Terrain.Shape as Shape
 import qualified Test.Terrain.Source as Source
@@ -69,5 +70,6 @@ spec = describe "Terrain" $ do
   ResidencyProperty.spec
   ResidencyChunks.spec
   ResidencyCamera.spec
+  ResidencyReserve.spec
   Opacity.spec
   StorageCompat.spec

@@ -228,6 +228,8 @@ data ChargedJob = ChargedJob
   , -- | Resident bytes reserved: active and still deferred.
     cjResident ∷ Word64
   , cjScratch ∷ Word64
+  , -- | The resident bytes the model records as returned to the job since its grant.
+    cjReturned ∷ Word64
   }
 
 -- | A resident region as the model charges it, and its handoff duplicate if any.
@@ -271,7 +273,7 @@ chargedOf m =
   Charged
     { cArenas = [(arenaId a, arenaRetainedBytes a) | a ← modelArenas m]
     , cRegions = [ChargedRegion (regionArena r) (regionCoord r) (regionBytes r) (regionEvicting r) (regionHandoff r) | r ← modelRegions m]
-    , cJobs = [ChargedJob (jobId j) (jobArena j) (jobRegion j) (jobPhase j) (jobActive j + jobDeferred j) (jobScratch j) | j ← modelJobs m]
+    , cJobs = [ChargedJob (jobId j) (jobArena j) (jobRegion j) (jobPhase j) (jobActive j + jobDeferred j) (jobScratch j) (jobReturned j) | j ← modelJobs m]
     , cRequests = [(requestId r, requestRemoval r, requestResidentActive r + requestResidentDeferred r) | r ← modelRequests m]
     , cResident = bankLedger m ResidentBank
     , cEdit = bankLedger m EditBank
@@ -454,9 +456,14 @@ disagreements h c =
         ]
           -- ... and, for every accepted job, running or waiting, the model against its own grant: a
           -- charge reduced while the job still holds the reservation (stability, not an expectation).
-          <> [ "job " <> show (hjArena j, hjRegion j) <> " " <> what <> " (as granted at admission): the model counts " <> show counted <> " but granted " <> show held
-             | (what, counted, held) ← [("resident reservation", cjResident x, hjGrantedResident j), ("scratch", cjScratch x, hjGrantedScratch j)]
-             , counted < held
+          -- The resident grant is held less the reservations the model records as returned to the
+          -- job, and to nothing less; both are read from the model, and neither is re-derived here.
+          <> [ "job " <> show (hjArena j, hjRegion j) <> " " <> what <> " (as granted at admission, less " <> show returned <> " the model returned): the model counts " <> show counted <> " but granted " <> show held
+             | (what, counted, held, returned) ←
+                 [ ("resident reservation", cjResident x, hjGrantedResident j, cjReturned x)
+                 , ("scratch", cjScratch x, hjGrantedScratch j, 0)
+                 ]
+             , counted < held - min held returned
              ]
     -- Each borrow's hold covers the regions of its snapshot.
     holdDisagreements (hid, n, bytes) =
