@@ -2,8 +2,8 @@
 -- they assert something of retained changes or of reads over them that no example over function ground asserts
 -- identically, so they stay exactly as they were until WGS-20 of #841 moves the edit path. The random agreement property stays too: one
 -- case of its recipe, a column whose every solid is gone over air down to the lowest level, has no function-ground
--- equivalent. So does the empty-column example of the highest occupied cell, whose recipe ground this slice does not
--- translate exactly. "Test.Terrain.Query" runs them inside its own group.
+-- equivalent. So do the empty-column example of the highest occupied cell and the extremes example of the model, which
+-- this slice does not translate exactly. "Test.Terrain.Query" runs them inside its own group.
 module Test.Terrain.Query.Left (left) where
 
 import Control.Monad (foldM, forM_)
@@ -113,6 +113,21 @@ modelSpec = describe "against the independent model" $ do
           backward = removeAll source (reverse cells)
           removals = [(x, y, z, z + 1) | (x, y, z) ← cells]
        in forward === backward .&&. agrees definition source backward removals
+  it "agrees through the extremes of the supported range" $ do
+    let definition =
+          SourceSpec
+            ["a", "b"]
+            [softLayer Nothing (Just (lowest + 2)) "a" 12, layer (highest - 1) topEnd "b" 15]
+            [patchAir 0 0 lowest (lowest + 1), patchCorner 0 0 highest topEnd "a" 15]
+        source = mustSource definition
+        changes = removeAll source [(0, 0, highest), (0, 0, lowest + 1)]
+        removals = [(0, 0, highest, topEnd), (0, 0, lowest + 1, lowest + 2)]
+    forM_ [(x, z) | x ← [0, 1], z ← [lowest, lowest + 1, lowest + 2, highest - 2, highest - 1, highest]] $ \(x, z) →
+      fromCell (cellAt source changes (mustTile x 0 z)) `shouldBe` modelCell definition removals (x, 0, z)
+    highestOf source changes 0 0 `shouldBe` modelHighest definition removals 0 0
+    highestOf source changes 1 0 `shouldBe` modelHighest definition removals 1 0
+    highestOf source emptyChanges 0 0 `shouldBe` Just (highest, ("a", 15))
+    highestOf source changes 0 0 `shouldBe` Just (highest - 1, ("b", 15))
   where
     step definition source (changes, removals) (x, y, z) = do
       let wasSolid = modelCell definition removals (x, y, z) /= Nothing

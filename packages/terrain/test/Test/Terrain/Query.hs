@@ -1,9 +1,7 @@
 -- | Examples for queries over function ground plus retained removals: complete column ranges and their limits, the highest
--- occupied cell at the top of the supported levels, the material identifiers and intervals a caller checks, and the
--- comparison with the independent model across the whole supported width.
+-- occupied cell at the top of the supported levels, and the material identifiers and intervals a caller checks.
 --
--- Every expected value is a literal, a cell a function states beside it ("Test.Terrain.GeneratedFixtures"), or the
--- independent model reading that ground as plain data ("Test.Terrain.Model").
+-- Every expected value is a literal or the independent model reading the ground as plain data ("Test.Terrain.Model").
 module Test.Terrain.Query (spec) where
 
 import Control.Exception (evaluate)
@@ -38,22 +36,6 @@ summit = layered "corner 3 on the four highest supported levels" [(highest - 3, 
 quarter ∷ F.Gen
 quarter = layered "one level of dirt in four" [(4 * i, 4 * i + 1, Just (Dirt, 15)) | i ← [0 .. 512]] []
 
--- | The recipe's records across the whole supported width: corner 12 of dirt on the two lowest supported levels and corner
--- 15 of moss on the two highest, and in column (0, 0) a patch of air at the lowest level and one of corner 15 of dirt at the
--- highest; air between.
-extremesLayers ∷ [F.GroundRecord]
-extremesLayers = [(lowest, lowest + 2, Just (Dirt, 12)), (highest - 1, topEnd, Just (Moss, 15))]
-
-extremesPatches ∷ [((Integer, Integer), F.GroundRecord)]
-extremesPatches = [((0, 0), (lowest, lowest + 1, Nothing)), ((0, 0), (highest, topEnd, Just (Dirt, 15)))]
-
-extremes ∷ F.Gen
-extremes = layered "dirt at the bottom of the supported levels and moss at the top" extremesLayers extremesPatches
-
-extremesStated ∷ Stated
-extremesStated =
-  Stated lowest topEnd "stone" (F.layeredSky extremesLayers extremesPatches) (\x y z → fmap (\(m, k) → (F.matName m, k)) (F.layeredCell extremesLayers extremesPatches x y z))
-
 -- | The recipe 'soilOverStone' as records: corner 15 of stone from the lowest supported level up to level -3 and of dirt on
 -- levels -3 to 0, in every column.
 soilLayers ∷ [F.GroundRecord]
@@ -69,7 +51,6 @@ spec = describe "Queries and removals" $ do
   rangeSpec
   surfaceSpec
   removalSpec
-  modelSpec
   identifierSpec
   intervalSpec
   heldSpec
@@ -271,21 +252,6 @@ removalSpec = describe "removals" $ do
     removedIntervals restored col `shouldBe` [mustRange 0 20, mustRange 30 31]
     changeIntervalCount restored `shouldBe` 2
     changesFromIntervals (ChangeLimits 1) [(col, mustRange 0 1), (col, mustRange 5 6)] `shouldBe` Left (TooManyRemovedIntervals 1)
-
--- | Ground across the whole supported width with removals at both ends, compared with the naive model reading the ground as
--- plain data.
-modelSpec ∷ Spec
-modelSpec = describe "against the independent model" $ do
-  it "agrees through the extremes of the supported range" $
-    onHeld extremes [F.regionOf 0 0 lowest, F.regionOf 0 0 highest] $ \h → do
-      let removals = [(0, 0, highest, topEnd), (0, 0, lowest + 1, lowest + 2)]
-          changes = mustChanges [(mustColumn x y, mustRange lo hi) | (x, y, lo, hi) ← removals]
-      forM_ [(x, z) | x ← [0, 1], z ← [lowest, lowest + 1, lowest + 2, highest - 2, highest - 1, highest]] $ \(x, z) →
-        fmap fromCell (cellAt h changes (tile x 0 z)) `shouldBe` Right (statedCell extremesStated removals (x, 0, z))
-      forM_ [0, 1] $ \x →
-        fmap (fmap occupant) (highestOccupied h changes (F.col x 0)) `shouldBe` Right (statedTop extremesStated removals x 0)
-      fmap (fmap occupant) (highestOccupied h changes (F.col 0 0)) `shouldBe` Right (Just (highest - 1, ("moss", 15)))
-      fmap (fmap occupant) (highestOccupied h emptyChanges (F.col 0 0)) `shouldBe` Right (Just (highest, ("dirt", 15)))
 
 identifierSpec ∷ Spec
 identifierSpec = describe "material identifiers" $ do

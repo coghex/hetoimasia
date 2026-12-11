@@ -1,7 +1,8 @@
 -- | The examples of "Tagged replacements" that still stand on the recipe (layers and patches). They are the recipe's edit path, and
 -- they assert something of retained changes or of reads over them that no example over function ground asserts
--- identically, so they stay exactly as they were until WGS-20 of #841 moves the edit path. "Test.Terrain.Narrowing" runs
--- them inside its own group.
+-- identically, so they stay exactly as they were until WGS-20 of #841 moves the edit path. So do the resident patch and
+-- the two run reads, which this slice does not translate exactly. "Test.Terrain.Narrowing" runs them inside its own
+-- group.
 module Test.Terrain.Narrowing.Left (left) where
 
 import Control.Monad (foldM_, forM_)
@@ -112,6 +113,7 @@ runsOfTag changes = [(toInteger (zRangeLo r), toInteger (zRangeHi r), p) | (r, p
 left ∷ Spec
 left = do
   narrowingSpec
+  residentPatchSpec
   runSpec
   tagPreservingSpec
   accountingSpec
@@ -143,8 +145,33 @@ narrowingSpec = describe "conditional narrowing" $ do
 crossRun ∷ Changes
 crossRun = foldl (\changes (z, m) → must (narrowAt changes z (corner m 15) 12)) emptyChanges [(2, "a"), (3, "a"), (4, "b")]
 
+residentPatchSpec ∷ Spec
+residentPatchSpec = describe "the resident patch of an edited cell" $
+  it "sets the one resident cell to a corner solid or air, leaves every other level as it was, and ignores a level no segment holds" $ do
+    let palette = must (internSourceMaterials fixture emptyPalette)
+        column' = mustColumn 0 0
+        resident0 = snd (must (materialize 8192 fixture emptyChanges palette emptyResident column' (mustRange 0 6)))
+        read' res z = must (residentCell palette res (tile z))
+        patched cell z res = case internCell cell palette of
+          Right (packed, _) → must (replaceResidentCell res column' (fromInteger z) packed)
+          Left failure → error (show failure)
+        narrowedOnce = patched (corner "a" 14) 2 resident0
+        gone = patched Air 2 narrowedOnce
+    [read' narrowedOnce z | z ← [0 .. 5]] `shouldBe` [Just (base z) | z ← [0, 1]] <> [Just (corner "a" 14)] <> [Just (base z) | z ← [3 .. 5]]
+    read' gone 2 `shouldBe` Just Air
+    [read' gone z | z ← [0, 1, 3, 4, 5]] `shouldBe` [Just (base z) | z ← [0, 1, 3, 4, 5]]
+    -- a level no segment holds stays unmaterialized, not air
+    read' (patched Air 9 resident0) 9 `shouldBe` Nothing
+
 runSpec ∷ Spec
 runSpec = describe "runs" $ do
+  it "reads one mask run across a source material boundary with each level's own material" $ do
+    runsOfTag crossRun `shouldBe` [(2, 5, ReplaceMask (mask 12))]
+    readsAgree crossRun [(2, corner "a" 12), (3, corner "a" 12), (4, corner "b" 12)]
+  it "splits a run at an edit inside it and leaves every other level" $ do
+    let split = must (narrowAt crossRun 3 (corner "a" 12) 8)
+    runsOfTag split `shouldBe` [(2, 3, ReplaceMask (mask 12)), (3, 4, ReplaceMask (mask 8)), (4, 5, ReplaceMask (mask 12))]
+    readsAgree split [(2, corner "a" 12), (3, corner "a" 8), (4, corner "b" 12)]
   it "splits at an end of a run too, and coalesces equal neighbours in either order" $ do
     let edited order = foldl (\changes (z, m) → must (narrowAt changes z (corner m 12) 8)) crossRun order
     runsOfTag (edited [(2, "a")]) `shouldBe` [(2, 3, ReplaceMask (mask 8)), (3, 5, ReplaceMask (mask 12))]

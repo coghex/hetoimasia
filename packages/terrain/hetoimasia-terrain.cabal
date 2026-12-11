@@ -141,7 +141,6 @@ test-suite terrain-tests
         Test.Terrain.Query.Left
         Test.Terrain.Reference
         Test.Terrain.Replacement
-        Test.Terrain.Replacement.Left
         Test.Terrain.Residency
         Test.Terrain.ResidencyCamera
         Test.Terrain.ResidencyChunks
