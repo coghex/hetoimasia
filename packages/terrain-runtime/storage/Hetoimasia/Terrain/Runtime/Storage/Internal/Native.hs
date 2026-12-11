@@ -179,6 +179,9 @@ data NativeOp
     OpVolumeWait !Word64
   | -- | A worker is starting (not a native call: the point where a start can fail).
     OpWorkerStart !Int
+  | -- | A worker was acknowledged as started and is about to enter its loop (the point a
+    -- cancellation can end it before the loop's handler exists).
+    OpWorkerRunning !Int
   | -- | A worker is ending (its scope's release: the point a join can be held).
     OpWorkerStop !Int
   deriving stock (Eq, Show)

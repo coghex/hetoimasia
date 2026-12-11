@@ -8,9 +8,10 @@
 -- No example sleeps: every wait is for an event a worker announced.
 module Test.TerrainRuntime.Storage.Lifetime (spec) where
 
+import Control.Concurrent (throwTo)
 import Control.Concurrent.MVar
 import Control.Concurrent.STM
-import Control.Exception (ErrorCall (..), ExceptionWithContext (..), SomeException, throwIO, tryWithContext)
+import Control.Exception (ErrorCall (..), ExceptionWithContext (..), SomeAsyncException (..), SomeException, throwIO, tryWithContext)
 import Control.Monad (forM, forM_)
 import qualified Data.ByteString.Char8 as BC
 import System.IO.Temp (withSystemTempDirectory)
@@ -118,6 +119,24 @@ spec = describe "Storage backend: queue, workers and lifetime" $ do
       length (reportExitedBeforeClosing report) + length (reportObservedFailures report) `shouldSatisfy` (>= 1)
       evs ← events probe
       [n | OpWorkerStart n ← evs] `shouldBe` [2, 1]
+
+  it "closes admission when a started worker is cancelled before its dispatch loop takes its mask" $
+    withWorkerGroup $ \group → do
+      probe ← newProbe
+      g ← addGate probe (== OpWorkerRunning 2)
+      bank ← either (fail . show) pure (A.mkEditBankConfig A.defaultEditBankSpec)
+      admission ← newTVarIO (A.newAdmission bank)
+      cfg ← either (fail . show) pure (mkStorageConfig defaultQualified minHeadroomBytes)
+      withStorageService (StoragePorts admission group quietLogger (seamFor probe) cfg) $ \svc → do
+        -- worker 2 was acknowledged and is held before its loop; workers start in order 2, 1, so its thread was
+        -- recorded first
+        awaitReached g 1
+        held ← last <$> workerThreads probe
+        throwTo held (SomeAsyncException (ErrorCall "the worker was cancelled"))
+        -- the worker is gone (its startup resource released), and its guard closed admission with the fixed reason
+        sn ← atomically (snapshotOf svc >>= \sn → check (snWorkers sn == 1) >> pure sn)
+        snAdmissionOpen sn `shouldBe` False
+        snStopReason sn `shouldBe` Just "a storage worker ended"
 
   it "serves explicit work first, maintenance after a bounded run of it and camera last, with none starved" $
     withEnv $ \env → do
