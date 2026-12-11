@@ -119,6 +119,12 @@ spec = describe "the packed form of an overlay" $ do
       `shouldBe` [(range 1 6, CornerSolid stone (corner 5)), (range 6 9, Air), (range 9 11, soilCorner)]
     asked 3 `shouldBe` columnRuns (QueryLimits 3 8192) source overlay c (range 1 11)
     asked 2 `shouldBe` Left (TooManyRuns 2)
+  it "is rewritten by an edit as the map form is" $ do
+    let runs = [(c, range lo (lo + 2), run) | c ← columns, (lo, run) ← zip [0, 2, 4, 10] (cycle values)]
+        map' = either (error . show) id (changesFromRuns limit runs)
+        packed = either (error . show) id (packChanges palette runs)
+        removed changes = map (\z → removeResult <$> removeCell limit source (tile (0, 0) z) changes) [0, 3, 5, 11]
+    removed packed `shouldBe` removed map'
   it "refuses runs a store could not hold, more than a builder was sized for, and a material the palette lacks" $ do
     let c = column 0 0
         air = Tagged ReplaceAir
