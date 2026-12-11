@@ -55,7 +55,8 @@
 -- A service that answers reads for callers and holds their chunks reads with what it was told rather than calling the functions
 -- again: 'readsSky' says whether a read of a column's levels can depend on the column's sky level, 'askedChunks' which chunks
 -- the read asks for given that level, and 'withSkyLevel' reads a held source with the level supplied, never calling the sky-level
--- function. 'materializeReusing' materializes over such a source and keeps the detail already resident as it is, reading the
+-- function; 'chunkGround' reads every column from its held chunk and the stated levels alone, with no sky level of the caller's.
+-- 'materializeReusing' materializes over such a source and keeps the detail already resident as it is, reading the
 -- source only for the levels no segment holds, so a load needs no chunk its own levels do not. 'dropChunk' stops holding one
 -- chunk. None of them changes an answer the reads above give.
 --
@@ -101,6 +102,7 @@ module Hetoimasia.Terrain.Generated
   , readsSky
   , askedChunks
   , withSkyLevel
+  , chunkGround
   , materializeReusing
   ) where
 

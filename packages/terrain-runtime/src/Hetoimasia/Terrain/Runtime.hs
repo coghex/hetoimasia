@@ -772,8 +772,11 @@ openView svc client = atomically (openViewSTM svc client)
 
 -- | Replace a view's latest-value demand: withdraw the old demand, admit the new
 -- one best effort. The producer supplies visibility; nothing here creates a
--- window, view or GPU resource. A view asks for no generated chunk: a demand
--- that asks for one is accepted and reserves what it would without the ask.
+-- window, view or GPU resource. A caller never says which chunks: whatever a
+-- demand's chunk flag says, over a recipe no chunk is asked for, and over a
+-- function arena a region's chunk is asked for exactly when one of its levels
+-- lies between the stated lowest and highest. Neither function of the game is
+-- called here.
 setViewDemand ∷ Service → View → ArenaLease → [RegionDemand] → IO (Either Refused DemandReceipt)
 setViewDemand svc view lease demands = atomically (setViewDemandSTM svc view lease demands)
 
@@ -1238,7 +1241,7 @@ inspectCensusSTM svc = do
             (case reqPhase req of Done → True; _ → False)
             ghost
             (case reqCmd req of CRemove {} → 1; CNarrow {} → 1; CReplace request → length (packedTiles request); _ → 0)
-            (case reqCmd req of CReplace {} → RecordReplacement; CSettledReplace → RecordReplacement; COvertaken → RecordReplacement; CReplayed {} → RecordReplay; CConflicted → RecordConflict; CAnswered → RecordDelivered; CEdited units _ → edited req units; CEditedRead units _ → edited req units; CEditedSettled units → edited req units; CCell {} → RecordRead; CColumn _ range _ → RecordColumn (columnRunsCharged (configQueryLimits (serviceConfig svc)) range); CSurface {} → RecordRead; CKnowledge {} → RecordRead; CRegions {} → RecordRead; CSettledRead {} → RecordRead; _ → RecordOther)
+            (case reqCmd req of CReplace {} → RecordReplacement; CSettledReplace → RecordReplacement; COvertaken → RecordReplacement; CReplayed {} → RecordReplay; CConflicted → RecordConflict; CAnswered → RecordDelivered; CEdited units _ → edited req units; CEditedRead units _ → edited req units; CEditedSettled units → edited req units; CCell {} → RecordRead; CColumn _ range _ → RecordColumn (columnRunsCharged (configQueryLimits (serviceConfig svc)) range); CSurface {} → RecordRead; CGeneratedSurface {} → RecordRead; CKnowledge {} → RecordRead; CRegions {} → RecordRead; CSettledRead {} → RecordRead; _ → RecordOther)
         | req ← Map.elems reqs
         ]
       -- an edited read is charged for its regions and a unit more when its host prepares its settlement ('editedUnits')

@@ -231,6 +231,7 @@ test-suite terrain-runtime-tests
         Test.TerrainRuntime.ViewChunks
         Test.TerrainRuntime.FunctionArena
         Test.TerrainRuntime.FunctionArena.Rig
+        Test.TerrainRuntime.FunctionGround
         Test.TerrainRuntime.Narrowing
         Test.TerrainRuntime.Offload
         Test.TerrainRuntime.Opacity

@@ -814,6 +814,12 @@ data Cmd
   | -- | A column read, with its column's sky level as a cell read keeps it, its range and sky level unpacked as a cell read's are.
     CColumn !Column {-# UNPACK #-} !ZRange {-# UNPACK #-} !ReadSky
   | CSurface !Column
+  | -- | A surface read over a function arena: its column, the levels @[lo, hi)@ its answer can lie in, which are its whole demand
+    -- (from the level under the stated lowest, or the stated lowest where the column has none, up to its column's sky level; empty
+    -- when it can find no cell and asks for nothing), and its sky level as a cell read keeps one (none where the stated levels are
+    -- equal). Once its walk finds the answer the range is that one tile, the demand it is admitted again with. A constructor of its
+    -- own, so a recipe surface's record keeps its bound.
+    CGeneratedSurface !Column {-# UNPACK #-} !Int64 {-# UNPACK #-} !Int64 {-# UNPACK #-} !ReadSky
   | CRemove !TileCoord !(Maybe Precondition)
   | -- | A conditional narrowing: the cell the caller observed, the corners it keeps, and its precondition.
     CNarrow !TileCoord !Cell !CornerMask !(Maybe Precondition)
@@ -871,6 +877,7 @@ recordBytesOf limits = \case
   CCell {} → readRecordBytes
   CColumn _ range _ → columnRecordBytes limits range
   CSurface {} → readRecordBytes
+  CGeneratedSurface {} → readRecordBytes
   CKnowledge {} → readRecordBytes
   CRegions {} → readRecordBytes
   CReplace {} → replacementRecordBytes

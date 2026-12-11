@@ -45,10 +45,10 @@ import Data.Word (Word64)
 import Hetoimasia.Foundation.Log (Component, logError, logInfo, unsafeComponent)
 import Hetoimasia.Foundation.Resource (Scoped, composeCleanup)
 import Hetoimasia.Foundation.Worker (StopToken, WorkerDefinition, stopRequested, workerDefinition)
-import Hetoimasia.Terrain.Cell (Cell (..))
-import Hetoimasia.Terrain.Changes (CellReplacement (..), narrowedCell)
-import Hetoimasia.Terrain.Coordinate (axisValue, decomposeTile)
-import Hetoimasia.Terrain.Generated (holdChunk, holding, packedChunkBytes, withSkyLevel)
+import Hetoimasia.Terrain.Cell (Cell (..), Column)
+import Hetoimasia.Terrain.Changes (CellReplacement (..), Changes, narrowedCell)
+import Hetoimasia.Terrain.Coordinate (RegionCoord (..), axisValue, decomposeTile, regionLevels)
+import Hetoimasia.Terrain.Generated (Chunks, GeneratedSource, chunkGround, holdChunk, holding, packedChunkBytes, withSkyLevel)
 import Hetoimasia.Terrain.Runtime.Backed.LoadJob (runGeneratedJob)
 import qualified Hetoimasia.Terrain.Query as Q
 import qualified Hetoimasia.Terrain.Discovery as D
@@ -502,6 +502,7 @@ isDataCmd = \case
   CCell {} → True
   CColumn {} → True
   CSurface {} → True
+  CGeneratedSurface {} → True
   CRemove {} → True
   CNarrow {} → True
   CReplace {} → True
@@ -554,7 +555,8 @@ pickRequestWork svc st adm open holdReads = do
     -- an open has one preparation task; a read or a removal one gather at a time, started only
     -- when its arena has a pin to spare and the edit bank its credit
     notStarted rid req = case reqCmd req of
-      cmd | isDecided cmd → True
+      -- an outcome already fixed, a surface with no demand's included, needs no pin, gather or storage read
+      cmd | isDecided cmd || demandlessCmd cmd → True
       COpen {} → not (Map.member rid (stateOpens st))
       CAttach {} → True
       CAttachFrom {} → True
@@ -575,6 +577,17 @@ pickRequestWork svc st adm open holdReads = do
       CRetry → True
       CRegions {} → True
       CEdited {} → True
+      -- A SURFACE'S WALK over a function arena takes its next step when that step's region's part of its demand is resident (and its
+      -- chunk held, where the demand asks for it), whatever the regions below it hold; one with no demand settles in its turn
+      CGeneratedSurface _ lo hi _
+        | lo >= hi → True
+        | otherwise →
+            reqModel req
+              && case reqArena req >>= \aid → (,) aid <$> Map.lookup aid (stateArenas st) of
+                Just (aid, arena) →
+                  let (_, top) = surfaceWalk st rid (arenaRevision arena) lo hi
+                   in all (regionOk aid) [d | d <- reqDemand req, (\(RegionCoord _ _ rz) → rz == stepRegion top) (R.demandRegion d)]
+                Nothing → False
       cmd →
         reqModel req
           && maybe False (\aid → all (regionOk aid) (reqDemand req)) (reqArena req)
@@ -1032,12 +1045,13 @@ delivered svc key gathered = (case key of GatherRequest rid → probe svc (Point
           Just arena → case arenaGround arena of
             RecipeSource source → evaluate (runJob source changes (arenaPalette arena) (arenaResident arena) region cover)
             -- over a function: the chunks the arena holds and the one this job took, read with the sky level its read's caller
-            -- asked, so no function of the game runs here
+            -- asked; a job that keeps none (one created for a view, or for a read that needed none) makes its cells from the chunk
+            -- and the stated levels alone ('chunkGround'). No function of the game runs here.
             FunctionSource (GenSource source _ chunks) → do
               held <- atomically (readTVar chunks)
               let withArrival = maybe id holdChunk (Map.lookup region (genArrived held)) (genHeld held)
-                  sky = maybe SkyNotNeeded SkyAt (R.jobSky jid (stateModel st))
-              evaluate (runGeneratedJob (withSkyLevel (skyLevelOf source sky) (holding source withArrival)) changes (arenaPalette arena) (arenaResident arena) region cover)
+                  ground = maybe chunkGround (withSkyLevel . toInteger) (R.jobSky jid (stateModel st)) (holding source withArrival)
+              evaluate (runGeneratedJob ground changes (arenaPalette arena) (arenaResident arena) region cover)
           Nothing → pure (Left "arena closed while its load ran")
         _ <- pure revision
         defect <- atomically (finishJob svc jid (either (Left . SourceFailure . Text.pack) Right result))
@@ -1070,7 +1084,9 @@ stageFromRuns svc rid runs revision readAt = do
          held <- genHeld <$> readTVarIO chunks
          case changesOfRuns config False runs of
            Left why → atomically (terminate svc rid (Failed (HostFailure ("the runs a read gathered are not valid changes: " <> why))))
-           Right changes → answer req aid (generatedAnswer config aid revision source held changes (reqCmd req))
+           Right changes → case reqCmd req of
+             CGeneratedSurface column lo hi sky → walkStep st aid source held changes column lo hi sky
+             cmd → answer req aid (generatedAnswer config aid revision source held changes cmd)
       RecipeSource source → do
        let
            -- a surface starts with a read that finds the column's last run, and then reads windows from the level above which
@@ -1173,11 +1189,60 @@ stageFromRuns svc rid runs revision readAt = do
               modifySt svc (\s → s {stateRequests = Map.adjust (\q → q {reqDemand = demands}) rid (stateRequests s)})
               readmitSTM svc rid
           | otherwise → void $ stage svc rid (Just aid) revision (StagedAnswer result)
+    -- ONE STEP OF A SURFACE'S WALK over a function arena, computed under the request's credits: the highest solid cell of the step's
+    -- levels. Found, the request is admitted again for the one tile of its answer, in one transaction: its range becomes that tile,
+    -- which was in the demand it held, and the regions below are asked for by it no longer; a request whose range is already that
+    -- tile stages its answer. Not found, the walk goes on down from the step's floor, or, at the bottom of its range, stages the
+    -- answer of no cell with the demand it holds.
+    walkStep ∷ St → ArenaId → GeneratedSource s → Chunks s → Changes → Column → Int64 → Int64 → ReadSky → IO ()
+    walkStep st aid source held changes column lo hi sky = do
+      let (_, top) = surfaceWalk st rid revision lo hi
+          floorAt = max lo (stepRegion top * regionLevelsI)
+      -- the cursor is spent once the step runs, as a recipe surface's window is: only a step that goes on down writes another
+      running svc rid (atomically (modifySt svc (\s → s {stateSurfaceWindow = Map.delete rid (stateSurfaceWindow s)})) >> probe svc (PointCaptured rid aid revision) >> evaluate (surfaceStep source held changes column sky floorAt top)) >>= \case
+        Nothing → pure ()
+        Just (Left failure) → atomically (terminate svc rid (Failed failure))
+        Just (Right (Just found))
+          | (lo, hi) == (level, level + 1) → void $ stage svc rid (Just aid) revision (StagedAnswer (ASurface (SurfaceAnswer aid revision (Just found))))
+          | otherwise → atomically $ do
+              cur <- readSt svc
+              case Map.lookup rid (stateRequests cur) of
+                Just q | Done <- reqPhase q → pure ()
+                Just q → do
+                  modifySt svc $ \s →
+                    s
+                      { stateRequests = Map.insert rid q {reqCmd = CGeneratedSurface column level (level + 1) sky} (stateRequests s)
+                      }
+                  readmitSTM svc rid
+                Nothing → pure ()
+          where
+            level = axisValue (Q.occupiedLevel found)
+        Just (Right Nothing)
+          | floorAt > lo → atomically $ modifySt svc $ \s → case Map.lookup rid (stateRequests s) of
+              Just q | (case reqPhase q of Done → False; _ → True) →
+                s
+                  { stateSurfaceWindow = Map.insert rid (revision, (lo, floorAt)) (stateSurfaceWindow s)
+                  , stateRequests = Map.adjust (\q' → q' {reqPhase = Waiting}) rid (stateRequests s)
+                  }
+              _ → s
+          | otherwise → void $ stage svc rid (Just aid) revision (StagedAnswer (ASurface (SurfaceAnswer aid revision Nothing)))
     -- the levels a surface read reads now: [lo, hi)
     surfaceWindow s column = case commandRanges (surfaceCursor s rid revision) (CSurface column) of
       [(_, lo, hi)] → Just (lo, hi)
       _ → Nothing
 
+
+-- | Where a surface's walk over a function arena stands: the levels @[lo, top)@ it has still to read, from the cursor its last step
+-- left at this revision, or its whole range @[lo, hi)@.
+surfaceWalk ∷ St → RequestId → Revision → Int64 → Int64 → (Int64, Int64)
+surfaceWalk st rid revision lo hi = fromMaybe (lo, hi) (surfaceCursor st rid revision)
+
+-- | The vertical region of a walk's next step: the one holding the level under @top@.
+stepRegion ∷ Int64 → Int64
+stepRegion top = (top - 1) `div` regionLevelsI
+
+regionLevelsI ∷ Int64
+regionLevelsI = fromIntegral regionLevels
 
 -- | The window a surface read goes on with ('surfaceCursorAt'): the revision a window was made at is the one its predecessor was read at.
 surfaceCursor ∷ St → RequestId → Revision → Maybe (Int64, Int64)
@@ -1277,6 +1342,14 @@ prepareReq svc rid = do
     CEdited units regions →
       let prepares = isJust (endpointPrepare (reqEndpoint req))
        in maybe (pure False) (\aid → started aid (ReadEdited prepares (units - fromEnum prepares) regions)) (reqArena req)
+    -- a surface over a function reads the stored changes of its walk's next step, one region's levels; one with no demand is
+    -- answered with no cell, as the kernel answers it, and reads nothing
+    cmd@(CGeneratedSurface column lo hi _) → withArena req $ \(aid, arena) →
+      let (_, top) = surfaceWalk st rid (arenaRevision arena) lo hi
+          ranges = [(column, max lo (stepRegion top * regionLevelsI), top)]
+       in if lo >= top
+            then stage svc rid (Just aid) (arenaRevision arena) (StagedAnswer (ASurface (SurfaceAnswer aid (arenaRevision arena) Nothing)))
+            else started aid (ReadRuns ranges (keepCap ranges cmd))
     cmd → withArena req $ \(aid, arena) →
       let ranges = commandRanges (surfaceCursor st rid (arenaRevision arena)) cmd
        in started aid ((case cmd of CSurface {} → ReadSurface; _ → ReadRuns) ranges (keepCap ranges cmd))
