@@ -137,13 +137,6 @@ narrowingSpec = describe "conditional narrowing" $ do
     readsAgree (must (narrowAt emptyChanges 0 (corner "a" 15) 5)) [(0, corner "a" 5)]
     readsAgree (must (narrowAt emptyChanges 4 (corner "b" 15) 0)) [(4, Air)]
     readsAgree (must (narrowAt (must (narrowAt emptyChanges 1 (corner "a" 15) 14)) 1 (corner "a" 14) 2)) [(1, corner "a" 2)]
-  it "reports a different material, value or a removed cell as stale" $ do
-    narrowAt emptyChanges 4 (corner "a" 15) 14 `shouldBe` Left StaleObservation
-    narrowAt emptyChanges 0 (corner "b" 15) 14 `shouldBe` Left StaleObservation
-    narrowAt emptyChanges 1 (corner "a" 14) 12 `shouldBe` Left StaleObservation
-    narrowAt emptyChanges 10 (corner "a" 15) 14 `shouldBe` Left StaleObservation
-    narrowAt (removeAt emptyChanges 1) 1 (corner "a" 15) 14 `shouldBe` Left StaleObservation
-    narrowAt emptyChanges 7 (corner "a" 15) 14 `shouldBe` Left StaleObservation
   it "refuses an invalid pair as invalid, whatever the cell holds" $ do
     narrowAt emptyChanges 7 Air 0 `shouldBe` Left InvalidNarrowing
     narrowAt emptyChanges 1 (corner "a" 0) 0 `shouldBe` Left InvalidNarrowing

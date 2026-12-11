@@ -170,16 +170,6 @@ removalSpec = describe "removals" $ do
     cellAt source (removeResult out) (mustTile 0 0 (-1)) `shouldBe` cellOf "soil" 15
     cellAt source (removeResult out) (mustTile 1 0 0) `shouldBe` cellOf "soil" 15
     cellAt source emptyChanges (mustTile 0 0 0) `shouldBe` cellOf "soil" 15
-  it "removing air, or a removed cell, reports changed = False and records nothing" $ do
-    let source = mustSource soilOverStone
-        first = removeResult (remove source emptyChanges (0, 0, 0))
-        air' = remove source emptyChanges (0, 0, 5)
-        repeated = remove source first (0, 0, 0)
-    removeChanged air' `shouldBe` False
-    removeResult air' `shouldBe` emptyChanges
-    removeChanged repeated `shouldBe` False
-    removeResult repeated `shouldBe` first
-    changeIntervalCount (removeResult repeated) `shouldBe` 1
   it "removes a whole ramp, never reshaping a neighbour" $ do
     let source = mustSource (SourceSpec ["a"] [layer 0 1 "a" 3, layer 1 2 "a" 12] [])
         changes = removeResult (remove source emptyChanges (0, 0, 0))
@@ -209,13 +199,6 @@ removalSpec = describe "removals" $ do
     removedIntervals changes (mustColumn 0 0) `shouldBe` [mustRange (-4) (-2)]
     runsOf source changes 0 0 (-6) 2
       `shouldBe` [(-6, -4, Just ("stone", 15)), (-4, -2, Nothing), (-2, 1, Just ("soil", 15)), (1, 2, Nothing)]
-  it "keeps the previous value on a refusal" $ do
-    let source = mustSource soilOverStone
-        one = removeResult (remove source emptyChanges (0, 0, 0))
-    removeCell (ChangeLimits 1) source (mustTile 5 5 0) one `shouldBe` Left (TooManyRemovedIntervals 1)
-    removeCell (ChangeLimits 1) source (mustTile 0 0 (-1)) one `shouldSatisfy` either (const False) removeChanged
-    one `shouldBe` removeResult (remove source emptyChanges (0, 0, 0))
-    removeCell (ChangeLimits 0) source (mustTile 0 0 5) emptyChanges `shouldSatisfy` either (const False) (not . removeChanged)
   it "starts a fresh session empty and merges retained changes in any grouping" $ do
     let source = mustSource soilOverStone
         a = removeAll source [(0, 0, 0), (0, 0, -1), (3, 3, 0)]

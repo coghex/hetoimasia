@@ -148,9 +148,10 @@ compile account nothing, and holds its source until its retirement completes.
 least one), each packing one chunk at a time and forcing the whole of `packChunk`'s result before it reports. The sky-level function runs
 there for a chunk's columns, and on the caller's thread for a read's own column, once, before the admitting transaction and only when
 the answer can depend on it (a cell inside the stated levels, a column range that meets them), and only for a read admission would
-take: admission's own decision on the read with no sky level is made first and rolled back, so a read it would refuse or settle at
-once calls nothing of the game. The admitting transaction decides again after the call, and makes there the refusals that only the
-chunks the level asks for decide. That call is the caller's: no request exists while it runs, and nothing waits for it. Nothing of the game runs on the owner or inside a
+take. Admission first decides the read with no level asked, in one transaction: it refuses it or settles it there, or, for a read it
+would take, writes nothing; the level is then asked and the read submitted again, every check made anew (a refusal that only the
+chunks the level asks for decide is made there). A read whose answer can depend on the level is never a request without it; a
+column read that returns no run and starts below the lowest level settles `TooManyRuns` at admission and loads nothing. That call is the caller's: no request exists while it runs, and nothing waits for it. Nothing of the game runs on the owner or inside a
 transaction.
 
 **Loads.** The service tells the model, for each region a read asks for, whether it asks for that region's chunk, as the kernel's read
