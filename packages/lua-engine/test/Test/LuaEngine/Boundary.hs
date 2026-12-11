@@ -596,6 +596,9 @@ spec = describe "the package and import boundary" $ do
                , "Hetoimasia.Terrain.Coordinate"
                , -- the regional examples read the native snapshot's cells and knowledge through the terrain package's public modules
                  "Hetoimasia.Terrain.Discovery"
+               , -- the host-published examples open an arena over the game's function through the terrain package's public generator
+                 -- module
+                 "Hetoimasia.Terrain.Generated"
                , "Hetoimasia.Terrain.Query"
                , "Hetoimasia.Terrain.Residency"
                , "Hetoimasia.Terrain.Runtime"

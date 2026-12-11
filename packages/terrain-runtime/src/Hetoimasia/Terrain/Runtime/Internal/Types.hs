@@ -808,10 +808,11 @@ data Cmd
   | -- | An attach through a live creator lease (its identity) rather than a name, for this client: it issues a nonowner lease. Its
     -- last field restricts it to an arena over a recipe, as 'CAttach''s does.
     CAttachFrom !Word64 !Word64 !Bool
-  | -- | A cell read, with its column's sky level when it was asked (a read over a function arena that meets the stated levels).
-    CCell !TileCoord !ReadSky
-  | -- | A column read, with its column's sky level as a cell read keeps it.
-    CColumn !Column !ZRange !ReadSky
+  | -- | A cell read, with its column's sky level when it was asked (a read over a function arena that meets the stated levels). The
+    -- tile and the sky level are unpacked into the command, so a staged read's record keeps its bound ('ReadSky').
+    CCell {-# UNPACK #-} !TileCoord {-# UNPACK #-} !ReadSky
+  | -- | A column read, with its column's sky level as a cell read keeps it, its range and sky level unpacked as a cell read's are.
+    CColumn !Column {-# UNPACK #-} !ZRange {-# UNPACK #-} !ReadSky
   | CSurface !Column
   | CRemove !TileCoord !(Maybe Precondition)
   | -- | A conditional narrowing: the cell the caller observed, the corners it keeps, and its precondition.
@@ -1426,8 +1427,8 @@ noGenChunks = GenChunks noChunks Map.empty
 
 -- | The sky level a read is evaluated with: over a function arena, for a read whose answer can depend on it, its own column's,
 -- asked once on its caller's thread; 'SkyNotNeeded' for every other read, no level of which depends on it. A read whose level has
--- not been asked is never a request (an 'Hetoimasia.Terrain.Runtime.Internal.Core.AskedSky' of its submission). One word in the
--- record that keeps it.
+-- not been asked is never a request (an 'Hetoimasia.Terrain.Runtime.Internal.Core.AskedSky' of its submission). Unpacked into the
+-- read's command with the coordinate it is read at, so the record that keeps it is no larger than a read's record without one.
 data ReadSky = SkyNotNeeded | SkyAt {-# UNPACK #-} !Int64
   deriving stock (Eq, Show)
 
