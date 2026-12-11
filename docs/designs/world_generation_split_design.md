@@ -1187,7 +1187,9 @@ for the manager's ordering:
 > or two updates, clears the member's flag and its next name, so a
 > link record over function ground has three states: in a hidden class's
 > ring; in a known class and owed; in a known class and settled, which is
-> today's record. Only records of hidden classes carry the extra name. A
+> today's record. A record of a hidden class carries the extra name, the
+> next member of its ring; a record of a known class carries one only while
+> it is owed a visit, where it names the next owed record. A
 > hidden pocket that opens up or down onto an unprocessed chunk gains a link
 > record where it had none, about 160 accounted bytes. Order, for histories
 > in which each edit's obligations drain before the next edit: a chunk never
