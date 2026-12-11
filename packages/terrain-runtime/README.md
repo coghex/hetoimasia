@@ -168,8 +168,33 @@ A chunk needed again is generated again; nothing of a chunk is written to disk.
 and refusals as over a recipe. A read needs no chunk below the lowest level, at or above the highest or at or above its column's sky
 level, and is evaluated once every chunk it named is held.
 
-**Not yet.** Through a function arena's lease `surfaceAt`, `setViewDemand`, `withSnapshot`, `removeAt`, `narrowAt`, `replaceAt`,
-`knowledgeAt` and `requestRegionSnapshot` are `RefusedInvalid` before admission and create nothing, settlement-seam forms included.
+**Surface reads.** `surfaceAt` answers what the kernel's `highestOccupied` answers, with the answer type it has over a recipe. Its
+column's sky level is asked as for any read's own column, and only when the stated lowest level is below the highest; over equal levels
+neither function is called. It states its whole demand at admission: the demand of a column read of its column from the level under the
+stated lowest, where the column has one, up to the level under its sky level (or under the highest, if lower). That demand is admitted
+or refused at once, as that column read's would be: `RefusedInvalid` over the range limit, the regions a query may name or the extent,
+`RefusedBusy` without room; a column outside the extent, a level under the lowest outside it, and a range limit below one with such a
+level are refused before the sky level is asked. An empty demand (no level under the lowest and a sky level at the lowest) takes its
+command slot and its place in the arena's order, submits nothing to the model, whatever the caps, and settles with no cell. Once
+admitted the read asks for no more capacity. The owner walks the column from the top down, one region's levels a step, each once that
+region's part of the demand is resident, and stops at the first solid cell without waiting for the regions below. It then gives up the
+rest of its demand in one transaction, admitted again for its answer's tile alone; the jobs no interest needs end as any such job does,
+a dispatched one when its call ends. A walk that finds no cell answers the named material under the lowest, or no cell where the column
+has no such level, with the demand it holds. Until it stops the read fails exactly when the model names it among a failed job's
+owners.
+
+**Views.** `setViewDemand` is admitted as over a recipe, under the same shares, caps and refusals. A demanded region asks for its chunk
+exactly when one of its levels lies between the stated lowest and highest; the caller never says which. Setting a demand calls neither
+function. A job created for a view keeps no sky level: its load makes cells from the region's held chunk and the stated levels alone
+(the kernel's `chunkGround`), so nothing of the game runs on the owner. A job it shares with a read keeps the read's checked sky level.
+A view's region is failed exactly when the model's `viewFailed` lists it.
+
+**Snapshots.** `withSnapshot` works as over a recipe: it gives the loaded detail of the regions it pins, with the same charges, and keeps
+no chunk. A pinned region's chunk may still be taken alone as a victim; the snapshot answers every cell it answered, and the chunk is
+generated again when a read or a load needs it.
+
+**Not yet.** Through a function arena's lease `removeAt`, `narrowAt`, `replaceAt`, `knowledgeAt` and `requestRegionSnapshot` are
+`RefusedInvalid` before admission and create nothing, settlement-seam forms included.
 `editedIn`, leases, `arenaStatus`, `growArena`, `retryArena` and close work as for a recipe. A native attach, by name or from a lease,
 reaches either kind. `attachRecipeArenaWith` and `attachRecipeArenaFromWith` restrict an attach to recipe arenas: one that resolves to a
 function arena settles `NotFound` where the lease would be issued and issues none. The Lua adapter attaches only through them, and
@@ -724,7 +749,7 @@ the stores only after the borrowers finish.
 | An open on an unqualified filesystem; a reservation that fails; a source past a compile bound | `storage_unsupported` / `reservation_failed` / `source_complexity` (settled), nothing published, the name released |
 | A smaller growth | `storage_size_not_increased`; an equal one succeeds unchanged |
 | Over a function arena: a specification `withGenerated` refuses, or one that throws while the open makes it; a chunk `packChunk` refuses; a function that throws while a chunk is packed; a read's own column's sky level outside the stated levels or throwing | `Generator` (settled) with `SpecificationRefused`, `SpecificationThrew`, `ChunkRefused region failure`, `ChunkThrew region` or `ColumnSkyFailed column`. The model decides which requests of a failed job settle; every credit returns, nothing of the chunk is held, nothing reads as air, the arena is not paused, and a later job gets a new call. An asynchronous exception propagates in the thread it reached instead. The exception's text goes to the log |
-| An open over a generator when the chunk figure is below `maxPackedChunkBytes`; a read or edit through a function arena's lease that is [not yet](#function-arenas) served; publishing a function arena's lease to Lua | `RefusedInvalid` before admission |
+| An open over a generator when the chunk figure is below `maxPackedChunkBytes`; an operation through a function arena's lease that is [not yet](#function-arenas) served; publishing a function arena's lease to Lua | `RefusedInvalid` before admission |
 | A restricted attach that resolves to a function arena | `NotFound` (settled), no lease |
 | Preparation failure (unexpected) | `HostFailure` (settled); the previous state is kept |
 | Accounting defect after valid admission | `HostFailure`, a recorded `AccountingDefect`, and the owner ends |

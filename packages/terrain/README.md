@@ -541,7 +541,7 @@ the service that calls the function.
 
 ### A service's reads
 
-A service that holds chunks for its callers uses four more pure exports, none of which changes an answer above:
+A service that holds chunks for its callers uses five more pure exports, none of which changes an answer above:
 
 * `dropChunk region chunks` stops holding one chunk; nothing changes when none is held for the region.
 * `readsSky source lo hi` says whether a read of a column's levels `[lo, hi)` meets the stated levels, the only reads whose answer can
@@ -549,6 +549,9 @@ A service that holds chunks for its callers uses four more pure exports, none of
   that sky level: those of its levels inside the stated levels and below the sky level.
 * `withSkyLevel sky held` reads a held source with that sky level for every column and never calls the sky-level function; a read
   of one column answers what it answers when the function gives that level for it.
+* `chunkGround held` reads every column's stated levels from its held chunk alone and never calls the sky-level function: below the
+  lowest level the below material, at or above the highest air, every other level the chunk's. It answers what the source answers,
+  because a packed chunk already holds air at and above every column's sky level.
 * `materializeReusing` materializes over a held source keeping the resident cells it is merged with as they are, and asks the source
   only for the levels no resident segment holds, so a load needs no chunk its own levels do not.
 
