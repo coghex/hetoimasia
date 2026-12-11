@@ -151,7 +151,8 @@ the answer can depend on it (a cell inside the stated levels, a column range tha
 take. Admission first decides the read with no level asked, in one transaction: it refuses it or settles it there, or, for a read it
 would take, writes nothing; the level is then asked and the read submitted again, every check made anew (a refusal that only the
 chunks the level asks for decide is made there). A read whose answer can depend on the level is never a request without it; a
-column read that returns no run and starts below the lowest level settles `TooManyRuns` at admission and loads nothing. That call is the caller's: no request exists while it runs, and nothing waits for it. Nothing of the game runs on the owner or inside a
+column read that returns no run, starts below the lowest level and reaches into the stated levels settles `TooManyRuns` at
+admission and loads nothing. That call is the caller's: no request exists while it runs, and nothing waits for it. Nothing of the game runs on the owner or inside a
 transaction.
 
 **Loads.** The service tells the model, for each region a read asks for, whether it asks for that region's chunk, as the kernel's read
