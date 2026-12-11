@@ -64,7 +64,6 @@ import Data.Maybe (isJust)
 import Data.Text (Text)
 import Hetoimasia.Terrain.Cell (Cell, Column (..), ZRange)
 import Hetoimasia.Terrain.Coordinate (RegionCoord)
-import Data.Functor ((<&>))
 import Hetoimasia.Terrain.Runtime.Internal.Core
 import Hetoimasia.Terrain.Runtime.Internal.Types
 import Hetoimasia.Terrain.Runtime.Receipt (OperationId, ReceiptRequest)
@@ -72,11 +71,9 @@ import Hetoimasia.Terrain.Shape (CornerMask)
 import Hetoimasia.Terrain.Source (SourceError (..), SourceLimits (..), SourceSpec, definitionHeaderBytes, materialRecordBytes, mkSource)
 import Control.DeepSeq (NFData)
 import Control.Exception (evaluate)
-import qualified Data.Map.Strict as Map
-import Hetoimasia.Terrain.Cell (materialIdBytes, zRangeHi, zRangeLevels, zRangeLo)
-import Hetoimasia.Terrain.Coordinate (TileCoord (..), axisValue)
-import Hetoimasia.Terrain.Generated (GeneratedSource, GeneratorSpec (..), generatedHighest, generatedLowest, generatedMaterials, maxPackedChunkBytes, readsSky, withGenerated)
-import qualified Hetoimasia.Terrain.Query as Q
+import Hetoimasia.Terrain.Cell (materialIdBytes)
+import Hetoimasia.Terrain.Coordinate (TileCoord (..))
+import Hetoimasia.Terrain.Generated (GeneratedSource, GeneratorSpec (..), generatedHighest, generatedLowest, generatedMaterials, maxPackedChunkBytes, withGenerated)
 import qualified Hetoimasia.Terrain.Residency as R
 import Hetoimasia.Terrain.Runtime.Internal.Generation (logThrown, tryNonAsync)
 import qualified Data.Text as Text
@@ -176,62 +173,38 @@ attachRecipeArenaFromWith svc ep client source = atomically (admit svc ep (SubAt
 attachArenaFromWith ∷ Service → Endpoint → Client → ArenaLease → IO (Either Refused Request)
 attachArenaFromWith svc ep client source = atomically (admit svc ep (SubAttachFrom client source False))
 
--- | A cell read. Over a function arena whose stated levels hold the cell, its column's sky level is asked here first, once, on the
--- caller's thread ('readSkyOf').
+-- | A cell read. Over a function arena whose stated levels hold the cell, its column's sky level is asked first, once, on the
+-- caller's thread ('readWith').
 cellWith ∷ Service → Endpoint → ArenaLease → TileCoord → IO (Either Refused Request)
-cellWith svc ep lease tile@(TileCoord x y z) =
-  readSkyOf svc lease (Column x y) (SubCell lease tile NoSky) (toInteger (axisValue z)) (toInteger (axisValue z) + 1) False >>= \case
-    Left failure → atomically (admit svc ep (SubReadFailed lease failure))
-    Right sky → atomically (admit svc ep (SubCell lease tile sky))
+cellWith svc ep lease tile@(TileCoord x y _) = readWith svc ep lease (Column x y) (SubCell lease tile)
 
 -- | A column read, whose sky level is asked as a cell read's is. A range over the level limit, or one outside the extent, is
--- refused before anything of the game is called; so is a read the levels below the stated lowest already take past the
--- returned-run limit, which settles 'TooManyRuns' as the kernel answers it.
+-- refused before anything of the game is called; a read the levels below the stated lowest already take past the returned-run
+-- limit settles 'TooManyRuns' at admission, as the kernel answers it, and loads nothing.
 columnWith ∷ Service → Endpoint → ArenaLease → Column → ZRange → IO (Either Refused Request)
-columnWith svc ep lease column range
-  | zRangeLevels range > toInteger (Q.limitRangeLevels limits) = atomically (admit svc ep (SubColumn lease column range NoSky))
-  | otherwise =
-      readSkyOf svc lease column (SubColumn lease column range NoSky) (zRangeLo range) (zRangeHi range) (Q.limitReturnedRuns limits <= 0) >>= \case
-        Left failure → atomically (admit svc ep (SubReadFailed lease failure))
-        Right sky → atomically (admit svc ep (SubColumn lease column range sky))
-  where
-    limits = configQueryLimits (serviceConfig svc)
+columnWith svc ep lease column range = readWith svc ep lease column (SubColumn lease column range)
 
--- | THE READ'S OWN COLUMN'S SKY LEVEL, asked on the caller's thread before the admitting transaction, and only over a function
--- arena whose read of the levels @[lo, hi)@ can depend on it, and only for a read admission would take now: admission's own
--- decision on the read with no sky level ('admissionTakes'), run and rolled back. A read it would refuse, or settle at once, calls
--- nothing of the game. Anything else is admitted with no sky level, and the admitting transaction makes every check as for any
--- read, and makes them again after a call: a refusal that only the chunks the level asks for decide is made there. The call is the
--- caller's own: no request exists while it runs, and nothing waits for it. A level outside the stated levels, or a call that
--- throws (its text goes to the log), is the read's failure, settled once closure and the lease are checked. An exception of the
--- 'SomeAsyncException' hierarchy propagates, and nothing is admitted.
---
--- A read can depend on it when it meets the stated levels ('readsSky'), unless the read ends before it reaches them: with no run
--- to return (@noRuns@), the levels below the stated lowest already take it past the limit.
-readSkyOf ∷ Service → ArenaLease → Column → Submission → Integer → Integer → Bool → IO (Either Failure ReadSky)
-readSkyOf svc lease column sub lo hi noRuns = do
-  ground ← atomically $ do
-    st ← readSt svc
-    case leaseOf svc lease st of
-      Right (_, ls)
-        | Just arena ← Map.lookup (leaseArena ls) (stateArenas st)
-        , Just generator@(GenSource source _ _) ← arenaGenerator arena
-        , readsSky source lo hi
-        , not (noRuns && lo < toInteger (generatedLowest source)) →
-            admissionTakes svc sub <&> \takes → if takes then Just generator else Nothing
-      _ → pure Nothing
-  case ground of
-    Nothing → pure (Right NoSky)
-    Just (GenSource source sky _) →
+-- | A READ ASKS ITS OWN COLUMN'S SKY LEVEL only when admission would take it and its answer can depend on the level. It is first
+-- submitted with no level asked, and one transaction refuses it, settles it, admits it as a read that needs no level, or finds
+-- that it needs its level and writes nothing ('admitRead'). Only then is the level asked, on the caller's thread, once, and the
+-- read submitted again with it, every check made anew: a refusal that only the chunks the level asks for decide is made there.
+-- The call is the caller's own: no request exists while it runs, and nothing waits for it. A level outside the stated levels, or
+-- a call that throws (its text goes to the log), is the read's failure, settled once closure and the lease are checked. An
+-- exception of the 'SomeAsyncException' hierarchy propagates, and nothing is admitted.
+readWith ∷ Service → Endpoint → ArenaLease → Column → (AskedSky → Submission) → IO (Either Refused Request)
+readWith svc ep lease column submission =
+  atomically (admitRead svc ep (submission SkyNotAsked)) >>= \case
+    Right decided → pure decided
+    Left (GenSource source sky _) →
       tryNonAsync (evaluate (sky column)) >>= \case
         Left thrown → do
           logThrown (serviceLogger svc) "a sky-level function threw while a read was formed" [("column", Text.pack (show column))] thrown
-          pure (Left failed)
+          failed
         Right level
-          | level < toInteger (generatedLowest source) || level > toInteger (generatedHighest source) → pure (Left failed)
-          | otherwise → pure (Right (SkyAt (fromInteger level)))
+          | level < toInteger (generatedLowest source) || level > toInteger (generatedHighest source) → failed
+          | otherwise → atomically (admit svc ep (submission (SkyAsked (fromInteger level))))
   where
-    failed = Generator (ColumnSkyFailed column)
+    failed = atomically (admit svc ep (SubReadFailed lease (Generator (ColumnSkyFailed column))))
 
 surfaceWith ∷ Service → Endpoint → ArenaLease → Column → IO (Either Refused Request)
 surfaceWith svc ep lease column = atomically (admit svc ep (SubSurface lease column))

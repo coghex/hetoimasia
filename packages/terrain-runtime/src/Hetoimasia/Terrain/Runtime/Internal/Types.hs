@@ -1424,9 +1424,11 @@ data GenChunks s = GenChunks
 noGenChunks ∷ GenChunks s
 noGenChunks = GenChunks noChunks Map.empty
 
--- | A read's own column's sky level, asked once on its caller's thread when the read meets the stated levels of a function arena;
--- 'NoSky' for every other read. One word in the record that keeps it.
-data ReadSky = NoSky | SkyAt {-# UNPACK #-} !Int64
+-- | The sky level a read is evaluated with: over a function arena, for a read whose answer can depend on it, its own column's,
+-- asked once on its caller's thread; 'SkyNotNeeded' for every other read, no level of which depends on it. A read whose level has
+-- not been asked is never a request (an 'Hetoimasia.Terrain.Runtime.Internal.Core.AskedSky' of its submission). One word in the
+-- record that keeps it.
+data ReadSky = SkyNotNeeded | SkyAt {-# UNPACK #-} !Int64
   deriving stock (Eq, Show)
 
 -- | A generation call: one at a time for a region of a function arena, from the dispatch that creates it until its result is

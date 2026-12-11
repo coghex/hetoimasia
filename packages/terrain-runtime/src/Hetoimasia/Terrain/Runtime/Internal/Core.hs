@@ -37,7 +37,8 @@ module Hetoimasia.Terrain.Runtime.Internal.Core
   , releaseCredit
   , admitting
   , admit
-  , admissionTakes
+  , admitRead
+  , AskedSky (..)
   , replacementRefusalSTM
   , readAnswer
   , columnAnswer
@@ -146,10 +147,9 @@ module Hetoimasia.Terrain.Runtime.Internal.Core
 
 import Control.Applicative ((<|>))
 import Control.Concurrent.STM
-import Control.Exception (Exception, SomeException)
+import Control.Exception (SomeException)
 import Control.Monad (forM_, unless, when, void)
 import qualified Data.Map.Strict as Map
-import Data.Either (isRight)
 import Data.Functor ((<&>))
 import Data.Int (Int64)
 import Data.Maybe (fromMaybe, isJust, isNothing)
@@ -185,7 +185,7 @@ import Hetoimasia.Terrain.Runtime.Backed.Regional (buildProbing)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Model (Condition (..), GrowthDecision (..), buildLive, conditions, proposeGrowth, storeVersion)
 import Hetoimasia.Terrain.Runtime.Store.Internal.State (StoreConfig)
 import Hetoimasia.Terrain.Source (Source)
-import Hetoimasia.Terrain.Generated (Chunks, GeneratedSource, askedChunks, dropChunk, generatedLowest, holding, withSkyLevel)
+import Hetoimasia.Terrain.Generated (Chunks, GeneratedSource, askedChunks, dropChunk, generatedLowest, holding, readsSky, withSkyLevel)
 
 -- ---------------------------------------------------------------------------
 -- State access
@@ -340,10 +340,10 @@ data Submission
   | -- | An attach through a live creator lease of this service: the destination client, the source lease, and whether it is
     -- restricted to an arena over a recipe.
     SubAttachFrom !Client !ArenaLease !Bool
-  | -- | A cell read, with its column's sky level as its caller asked it ('NoSky' over a recipe).
-    SubCell !ArenaLease !TileCoord !ReadSky
+  | -- | A cell read, with its column's sky level if its caller asked it.
+    SubCell !ArenaLease !TileCoord !AskedSky
   | -- | A column read, with its column's sky level as a cell read has it.
-    SubColumn !ArenaLease !Column !ZRange !ReadSky
+    SubColumn !ArenaLease !Column !ZRange !AskedSky
   | -- | A read over a function arena whose own column's sky level failed when its caller asked it: it settles with the failure
     -- once closure and the lease are checked, and creates nothing.
     SubReadFailed !ArenaLease !Failure
@@ -391,6 +391,13 @@ pausedFault arena = case [record | (condition, record) ← Map.toDescList (arena
 data Short
   = ShortRefused !Refused
   | ShortFailed !Failure
+  | -- | A read admission would take, submitted with no sky level asked over a function arena whose stated levels its answer can
+    -- depend on: nothing of it is written, and its caller asks the level and submits it again.
+    ShortNeedsSky !Generator
+
+-- | A read's own column's sky level as its submission carries it: not yet asked, or asked on its caller's thread.
+data AskedSky = SkyNotAsked | SkyAsked {-# UNPACK #-} !Int64
+  deriving stock (Eq, Show)
 
 busyWhy ∷ R.Refusal → Short
 busyWhy refusal = case refusal of
@@ -434,7 +441,7 @@ functionDemands source = \case
   _ → Left "not a read over a function"
   where
     asked ∷ ReadSky → Column → Int64 → Int64 → Set.Set RegionCoord
-    asked NoSky _ _ _ = Set.empty
+    asked SkyNotNeeded _ _ _ = Set.empty
     asked (SkyAt level) column lo hi = Set.fromList (askedChunks source column (toInteger level) (toInteger lo) (toInteger hi))
     withChunks chunks demands = Right [d {R.demandChunk = Set.member (R.demandRegion d) chunks} | d ← demands]
 
@@ -453,7 +460,7 @@ noteJobSkies svc cmd report = case (skyOf cmd, R.reportDecision report) of
     skyOf = \case
       CCell _ sky → sky
       CColumn _ _ sky → sky
-      _ → NoSky
+      _ → SkyNotNeeded
 
 -- | The jobs a call or an arrived chunk is with: those that wait for each call and those that took each arrival.
 callJobs ∷ St → Set.Set R.JobId
@@ -657,7 +664,7 @@ generatedAnswer config aid rev source held changes cmd = do
 skyLevelOf ∷ GeneratedSource s → ReadSky → Integer
 skyLevelOf source = \case
   SkyAt level → toInteger level
-  NoSky → toInteger (generatedLowest source)
+  SkyNotNeeded → toInteger (generatedLowest source)
 
 -- | A surface's answer from the highest solid cell its read found, with the demand it needs resident ('demandAt').
 surfaceAnswer ∷ ArenaId → Revision → Column → Maybe Q.Occupied → Either Failure (Answer, [RegionDemand])
@@ -1088,43 +1095,37 @@ replacementRefusalSTM svc lease op asked =
   where
     preview event = readSt svc <&> \st → snd (R.step (stateModel st) event)
 
--- | Whether admission would take this submission now as a request with work to do ('False' for any refusal, and for an outcome
--- settled at admission): admission's own decision, run and rolled back, so that it reserves and writes nothing and decides
--- nothing for a later submission.
-admissionTakes ∷ Service → Submission → STM Bool
-admissionTakes svc sub = (decision >>= throwSTM . Decided) `catchSTM` \(Decided taken) → pure taken
-  where
-    decision =
-      admissible svc >>= \case
-        Left _ → pure False
-        Right st → isRight <$> decide (applyEvent svc) svc st (RequestId (stateNextRequest st)) sub
-
--- | The decision 'admissionTakes' carries out of the transaction it rolls back.
-newtype Decided = Decided Bool
-  deriving stock (Show)
-
-instance Exception Decided
-
 -- | Admit a command, or refuse it. A refusal creates no request, no work and no
 -- reservation. A command whose outcome is already known (a name in use, a
 -- closed arena) is admitted as a request that is settled at once.
 admit ∷ Service → Endpoint → Submission → STM (Either Refused Request)
 admit svc ep sub =
+  admitRead svc ep sub <&> \case
+    Right admitted → admitted
+    -- only a read submitted with no sky level asked needs one, and its caller submits it through 'admitRead'
+    Left _ → Left (RefusedInvalid "a read whose answer can depend on its column's sky level was submitted without one")
+
+-- | 'admit', or, for a read over a function arena submitted with no sky level asked whose answer can depend on it and that
+-- admission would take, the arena's generator, with nothing written: the caller asks the read's level and submits it again.
+-- A read admission refuses or settles at once is refused or settled here, by the transaction that decided it.
+admitRead ∷ Service → Endpoint → Submission → STM (Either Generator (Either Refused Request))
+admitRead svc ep sub =
   admissible svc >>= \case
-    Left refused → pure (Left refused)
+    Left refused → pure (Right (Left refused))
     Right st0 → do
       let rid = stateNextRequest st0
           request = Request (serviceTag svc) (RequestId rid)
       decided <- decide (applyEvent svc) svc st0 (RequestId rid) sub
       case decided of
-        Left (ShortRefused refused) → pure (Left refused)
+        Left (ShortNeedsSky generator) → pure (Left generator)
+        Left (ShortRefused refused) → pure (Right (Left refused))
         -- An outcome known at admission (a stale precondition, a paused or closed arena) settles at once. A host callback that throws is
         -- a provider defect here as wherever the service settles for a host: recorded, never escaping into the submitting thread.
         Left (ShortFailed failure) → do
           modifySt svc (\st → st {stateNextRequest = rid + 1})
           endpointSettle ep (Failed failure) `catchSTMRestarting` \(thrown ∷ SomeException) →
             recordDefect svc (ProviderDefect (Text.pack ("settlement callback failed: " <> show thrown)))
-          pure (Right request)
+          pure (Right (Right request))
         Right ins → do
           -- The model may have moved while deciding: insert into the fresh state.
           st <- readSt svc
@@ -1142,7 +1143,7 @@ admit svc ep sub =
                 (Just held, Just aid) → Map.adjust (\a → a {arenaReceipts = fromMaybe (arenaReceipts a) (reserveSlot (RequestId rid) held (arenaReceipts a))}) aid (stateArenas st)
                 _ → stateArenas st
           writeTVar (serviceState svc) st {stateNextRequest = rid + 1, stateNextSeq = stateNextSeq st + 1, stateRequests = Map.insert (RequestId rid) req (stateRequests st), stateNames = names, stateArenas = arenas, stateDispatchIdle = False}
-          pure (Right request)
+          pure (Right (Right request))
 
 -- | What 'admit' decides of a submission. An edit's model event is applied by @editStep@: 'applyEvent', or for
 -- 'replacementRefusalSTM' a step that is not kept, so that the one decision serves both and writes nothing there.
@@ -1188,13 +1189,13 @@ decide editStep svc st rid = \case
     when (leaseUse >= configMaxLeases config) (Left (ShortRefused (RefusedBusy BusyLeases)))
     forM_ (capacityRefusal config st True) (Left . busyWhy)
     Right (Insertion (CAttachFrom lid cid restricted) Nothing cid Nothing False [] Nothing)
-  SubCell lease tile sky → dataCommand lease (CCell tile sky)
-  SubColumn lease column range sky
+  SubCell lease tile@(TileCoord _ _ z) asked → readCommand lease asked (CCell tile) (toInteger (axisValue z)) (toInteger (axisValue z) + 1) False
+  SubColumn lease column range asked
     -- Before any region is enumerated: a range of any length is refused here, in
     -- constant time, however many levels it names.
     | zRangeLevels range > toInteger (Q.limitRangeLevels (configQueryLimits config)) →
         pure (Left (ShortRefused (RefusedInvalid "column range exceeds the level limit")))
-    | otherwise → dataCommand lease (CColumn column range sky)
+    | otherwise → readCommand lease asked (CColumn column range) (zRangeLo range) (zRangeHi range) (Q.limitReturnedRuns (configQueryLimits config) <= 0)
   SubReadFailed lease failure → pure $ case liveArena lease of
     Left short → Left short
     Right _ → Left (ShortFailed failure)
@@ -1379,6 +1380,25 @@ decide editStep svc st rid = \case
             pure $ case outcome of
               Left refusal → Left (busyWhy refusal)
               Right _ → Right (Insertion cmd (Just lid) (leaseClient ls) (Just aid) True demands Nothing)
+    -- A READ'S SKY LEVEL. Over a function arena, a read of the levels @[lo, hi)@ whose answer can depend on its column's sky level
+    -- ('readsSky') is never a request without that level. Submitted with none asked, it is decided as a read that needs none, with
+    -- the model's step not kept: a refusal or an outcome settled at once applies here, in the transaction that decided it; a read
+    -- admission would take is 'ShortNeedsSky', and nothing of it is written (its caller asks the level and submits it again, to be
+    -- decided anew). One that returns no run (@noRuns@) and starts below the stated lowest level settles 'TooManyRuns' as the
+    -- kernel answers it, its first run being one of those levels, and loads nothing. Any other read needs no level.
+    readCommand lease asked command lo hi noRuns = case liveArena lease of
+      Left short → pure (Left short)
+      Right (_, _, _, arena) → case (asked, arenaGenerator arena) of
+        (SkyAsked level, _) → dataCommand lease (command (SkyAt level))
+        (SkyNotAsked, Just generator@(GenSource source _ _))
+          | readsSky source lo hi →
+              dataCommandWith preview lease (command SkyNotNeeded) <&> \case
+                Right _
+                  | noRuns && lo < toInteger (generatedLowest source) → Left (ShortFailed (TooLarge (Q.TooManyRuns 0)))
+                  | otherwise → Left (ShortNeedsSky generator)
+                decided → decided
+        _ → dataCommand lease (command SkyNotNeeded)
+    preview event = readSt svc <&> \cur → snd (R.step (stateModel cur) event)
     -- Growth and retry are the creator's: an owner lease of a live arena. Their size
     -- rules are the store's own pure proposal, decided here before anything is admitted.
     creatorCommand lease cmd = case liveArena lease of
@@ -1389,14 +1409,15 @@ decide editStep svc st rid = \case
             pure $ case capacityRefusal config st True of
               Just refusal → Left (busyWhy refusal)
               Nothing → Right (Insertion cmd (Just lid) (leaseClient ls) (Just aid) False [] Nothing)
-    dataCommand lease cmd = case liveArena lease of
+    dataCommand = dataCommandWith (applyEvent svc)
+    dataCommandWith step lease cmd = case liveArena lease of
       Left short → pure (Left short)
       Right (lid, ls, aid, arena) → case demandsOf (arenaGround arena) cmd of
         Left why → pure (Left (ShortFailed (SourceFailure (Text.pack why))))
         Right demands → do
           outcome <- case recordRefusal config st (recordBytesOf (configQueryLimits config) cmd) of
             Just refusal → pure (Left refusal)
-            Nothing → applyEvent svc (R.SubmitQuery rid aid (arenaRevision arena) demands)
+            Nothing → step (R.SubmitQuery rid aid (arenaRevision arena) demands)
           either (const (pure ())) (noteJobSkies svc cmd) outcome
           pure $ case outcome of
             Left refusal → Left (busyWhy refusal)
@@ -1890,7 +1911,7 @@ setViewDemandSTM svc (View tag vid) lease demands =
       _ → Nothing
     shortRefused refusal = case busyWhy refusal of
       ShortRefused refused → Left refused
-      ShortFailed _ → Right ()
+      _ → Right ()
 
 clearViewDemandSTM ∷ Service → View → STM (Either Refused ())
 clearViewDemandSTM svc (View tag vid)
@@ -1960,7 +1981,7 @@ acquireSnapshotSTM svc lease regions =
                 else do
                   outcome <- applyEvent svc (R.AcquireHold (HoldId hid) (leaseArena ls) R.Borrow regions)
                   case outcome of
-                    Left refusal → pure (Left (either id (const RefusedAuthority) (case busyWhy refusal of ShortRefused r → Left r; ShortFailed _ → Right ())))
+                    Left refusal → pure (Left (either id (const RefusedAuthority) (case busyWhy refusal of ShortRefused r → Left r; _ → Right ())))
                     Right _ → do
                       modifySt svc $ \cur →
                         cur

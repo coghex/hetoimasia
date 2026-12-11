@@ -137,6 +137,8 @@ reading = do
       atomically (writeTVar (rigSkyAll rig0) True)
       settledColumn svc lease (column 0 0) (range (-10) 20) >>= (`shouldSatisfy` isTooLarge)
       skyCalls rig0 `shouldReturn` []
+      -- it loaded nothing: no level of the read, its stated ones included, became resident
+      modelRegions <$> inspectModel svc `shouldReturn` []
 
 -- ---------------------------------------------------------------------------
 -- Dropping and generating again
