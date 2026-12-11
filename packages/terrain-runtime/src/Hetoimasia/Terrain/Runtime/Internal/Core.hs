@@ -36,8 +36,8 @@ module Hetoimasia.Terrain.Runtime.Internal.Core
   , readmitSTM
   , releaseCredit
   , admitting
-  , admissible
   , admit
+  , admissionTakes
   , replacementRefusalSTM
   , readAnswer
   , columnAnswer
@@ -45,8 +45,6 @@ module Hetoimasia.Terrain.Runtime.Internal.Core
   , skyLevelOf
   , demandsOf
   , functionArena
-  , outsideExtent
-  , overQueryRegions
   , noteJobSkies
   , callJobs
   , dropTaker
@@ -148,9 +146,10 @@ module Hetoimasia.Terrain.Runtime.Internal.Core
 
 import Control.Applicative ((<|>))
 import Control.Concurrent.STM
-import Control.Exception (SomeException)
+import Control.Exception (Exception, SomeException)
 import Control.Monad (forM_, unless, when, void)
 import qualified Data.Map.Strict as Map
+import Data.Either (isRight)
 import Data.Functor ((<&>))
 import Data.Int (Int64)
 import Data.Maybe (fromMaybe, isJust, isNothing)
@@ -439,19 +438,6 @@ functionDemands source = \case
     asked (SkyAt level) column lo hi = Set.fromList (askedChunks source column (toInteger level) (toInteger lo) (toInteger hi))
     withChunks chunks demands = Right [d {R.demandChunk = Set.member (R.demandRegion d) chunks} | d ← demands]
 
--- | Whether a demand names a cell outside the model's configured extent, which the model refuses ('R.OutsideExtent') whatever
--- the demand asks of chunks: a read checks it before it calls anything of the game.
-outsideExtent ∷ St → [RegionDemand] → Bool
-outsideExtent st = any (not . inside . R.demandCoverage)
-  where
-    (ex, ey, ez) = R.limitExtent (R.modelLimits (stateModel st))
-    inside cover = all (\((cx, cy), ivs) → cx < ex && cy < ey && all ((<= ez) . snd) ivs) (R.coverageIntervals cover)
-
--- | Whether a read's demand names more regions than a read may ('R.limitQueryRegions'), which the model refuses
--- ('R.DemandTooLarge') whatever the demand asks of chunks: a read checks it before it calls anything of the game.
-overQueryRegions ∷ St → [RegionDemand] → Bool
-overQueryRegions st demands = fromIntegral (length demands) > R.limitQueryRegions (R.modelLimits (stateModel st))
-
 -- | Whether an arena is over a function.
 functionArena ∷ Arena → Bool
 functionArena = isJust . arenaGenerator
@@ -490,7 +476,7 @@ dropTaker svc jid = do
 -- | THE CLOSING TRANSACTION SETTLES GENERATION WORK: every call no worker has claimed is removed and its jobs are acknowledged (no
 -- worker runs it), and so is every call that has ended and whose result the owner has not yet given (an arrived chunk is
 -- discarded with it). A claimed call stays: its jobs keep their credits until its worker lets go of it, by its report or its
--- guard, and that transaction acknowledges them. Run where the service is closed, by whoever closes it.
+-- guard, and that transaction ends them ('acknowledgeEnded'). Run where the service is closed, by whoever closes it.
 settleCallsSTM ∷ Service → STM ()
 settleCallsSTM svc = do
   st ← readSt svc
@@ -503,14 +489,20 @@ settleCallsSTM svc = do
       _ ← pure aid
       forM_ (Set.toList (callWaiting call)) (acknowledgeEnded svc)
 
--- | Acknowledge a job that waited for a call the close took: the model has it cancelling (its arena retired), and its every credit
--- returns.
+-- | End a job that waited for a call the close took, or whose worker let go of it with the service closed: in the model and here,
+-- in one transaction, so its every credit returns now. A cancelling job is acknowledged. One still running (an interest the owner
+-- withdraws only at its safe point still needs it, a preparing read's) fails with nothing stored; the requests it served are the
+-- close's to settle, and what they hold stays theirs until then. What the service keeps for the job goes only once the model no
+-- longer holds it.
 acknowledgeEnded ∷ Service → R.JobId → STM ()
 acknowledgeEnded svc jid = do
   st ← readSt svc
-  when (any (\j → R.jobId j == jid && R.jobPhase j == R.JobCancellingPhase) (R.modelJobs (stateModel st))) $
-    void (applyEvent svc (R.JobAcknowledged jid))
-  endJob svc jid
+  case [R.jobPhase j | j ← R.modelJobs (stateModel st), R.jobId j == jid] of
+    [R.JobCancellingPhase] → void (applyEvent svc (R.JobAcknowledged jid))
+    [R.JobRunningPhase] → void (applyEvent svc (R.JobFailed jid))
+    _ → pure ()
+  after ← readSt svc
+  unless (any ((== jid) . R.jobId) (R.modelJobs (stateModel after))) (endJob svc jid)
 
 -- | A JOB HAS ENDED, whichever way: reported, failed, or its cancellation acknowledged. Everything the service keeps for it goes
 -- in the transaction that ends it, by this one function: its running-work record, its load record, its place among a call's
@@ -1095,6 +1087,23 @@ replacementRefusalSTM svc lease op asked =
         _ → Nothing
   where
     preview event = readSt svc <&> \st → snd (R.step (stateModel st) event)
+
+-- | Whether admission would take this submission now as a request with work to do ('False' for any refusal, and for an outcome
+-- settled at admission): admission's own decision, run and rolled back, so that it reserves and writes nothing and decides
+-- nothing for a later submission.
+admissionTakes ∷ Service → Submission → STM Bool
+admissionTakes svc sub = (decision >>= throwSTM . Decided) `catchSTM` \(Decided taken) → pure taken
+  where
+    decision =
+      admissible svc >>= \case
+        Left _ → pure False
+        Right st → isRight <$> decide (applyEvent svc) svc st (RequestId (stateNextRequest st)) sub
+
+-- | The decision 'admissionTakes' carries out of the transaction it rolls back.
+newtype Decided = Decided Bool
+  deriving stock (Show)
+
+instance Exception Decided
 
 -- | Admit a command, or refuse it. A refusal creates no request, no work and no
 -- reservation. A command whose outcome is already known (a name in use, a

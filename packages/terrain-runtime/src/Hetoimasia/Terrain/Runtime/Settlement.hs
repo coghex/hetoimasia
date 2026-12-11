@@ -180,7 +180,7 @@ attachArenaFromWith svc ep client source = atomically (admit svc ep (SubAttachFr
 -- caller's thread ('readSkyOf').
 cellWith ∷ Service → Endpoint → ArenaLease → TileCoord → IO (Either Refused Request)
 cellWith svc ep lease tile@(TileCoord x y z) =
-  readSkyOf svc lease (Column x y) (CCell tile NoSky) (toInteger (axisValue z)) (toInteger (axisValue z) + 1) False >>= \case
+  readSkyOf svc lease (Column x y) (SubCell lease tile NoSky) (toInteger (axisValue z)) (toInteger (axisValue z) + 1) False >>= \case
     Left failure → atomically (admit svc ep (SubReadFailed lease failure))
     Right sky → atomically (admit svc ep (SubCell lease tile sky))
 
@@ -191,38 +191,35 @@ columnWith ∷ Service → Endpoint → ArenaLease → Column → ZRange → IO 
 columnWith svc ep lease column range
   | zRangeLevels range > toInteger (Q.limitRangeLevels limits) = atomically (admit svc ep (SubColumn lease column range NoSky))
   | otherwise =
-      readSkyOf svc lease column (CColumn column range NoSky) (zRangeLo range) (zRangeHi range) (Q.limitReturnedRuns limits <= 0) >>= \case
+      readSkyOf svc lease column (SubColumn lease column range NoSky) (zRangeLo range) (zRangeHi range) (Q.limitReturnedRuns limits <= 0) >>= \case
         Left failure → atomically (admit svc ep (SubReadFailed lease failure))
         Right sky → atomically (admit svc ep (SubColumn lease column range sky))
   where
     limits = configQueryLimits (serviceConfig svc)
 
 -- | THE READ'S OWN COLUMN'S SKY LEVEL, asked on the caller's thread before the admitting transaction, and only over a function
--- arena whose read of the levels @[lo, hi)@ can depend on it, after the checks that need nothing of the game (the read's extent
--- and the number of regions it names). Anything else
--- is admitted with no sky level, and the admitting transaction makes every check as for any read. The call is the caller's own:
--- no request exists while it runs, and nothing waits for it. A level outside the stated levels, or a call that throws (its text
--- goes to the log), is the read's failure, settled once closure and the lease are checked. An exception of the
+-- arena whose read of the levels @[lo, hi)@ can depend on it, and only for a read admission would take now: admission's own
+-- decision on the read with no sky level ('admissionTakes'), run and rolled back. A read it would refuse, or settle at once, calls
+-- nothing of the game. Anything else is admitted with no sky level, and the admitting transaction makes every check as for any
+-- read, and makes them again after a call: a refusal that only the chunks the level asks for decide is made there. The call is the
+-- caller's own: no request exists while it runs, and nothing waits for it. A level outside the stated levels, or a call that
+-- throws (its text goes to the log), is the read's failure, settled once closure and the lease are checked. An exception of the
 -- 'SomeAsyncException' hierarchy propagates, and nothing is admitted.
 --
 -- A read can depend on it when it meets the stated levels ('readsSky'), unless the read ends before it reaches them: with no run
 -- to return (@noRuns@), the levels below the stated lowest already take it past the limit.
-readSkyOf ∷ Service → ArenaLease → Column → Cmd → Integer → Integer → Bool → IO (Either Failure ReadSky)
-readSkyOf svc lease column cmd lo hi noRuns = do
-  ground ← atomically $
-    -- a submission every read would be refused (the service or its session closed, an identity exhausted) calls nothing of the
-    -- game: admission refuses it
-    admissible svc <&> \case
-     Left _ → Nothing
-     Right st → case leaseOf svc lease st of
-      Right (_, ls) | Just arena ← Map.lookup (leaseArena ls) (stateArenas st), Just generator ← arenaGenerator arena →
-        case (generator, demandsOf (FunctionSource generator) cmd) of
-          -- a demand the model refuses whatever it asks of chunks (a cell outside the extent, more regions than a read may name)
-          -- is refused at admission with nothing of the game called
-          (_, Right demands) | outsideExtent st demands || overQueryRegions st demands → Nothing
-          (GenSource source _ _, _) | not (readsSky source lo hi) || (noRuns && lo < toInteger (generatedLowest source)) → Nothing
-          _ → Just generator
-      _ → Nothing
+readSkyOf ∷ Service → ArenaLease → Column → Submission → Integer → Integer → Bool → IO (Either Failure ReadSky)
+readSkyOf svc lease column sub lo hi noRuns = do
+  ground ← atomically $ do
+    st ← readSt svc
+    case leaseOf svc lease st of
+      Right (_, ls)
+        | Just arena ← Map.lookup (leaseArena ls) (stateArenas st)
+        , Just generator@(GenSource source _ _) ← arenaGenerator arena
+        , readsSky source lo hi
+        , not (noRuns && lo < toInteger (generatedLowest source)) →
+            admissionTakes svc sub <&> \takes → if takes then Just generator else Nothing
+      _ → pure Nothing
   case ground of
     Nothing → pure (Right NoSky)
     Just (GenSource source sky _) →

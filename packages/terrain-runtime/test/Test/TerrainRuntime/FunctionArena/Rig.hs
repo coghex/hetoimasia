@@ -58,7 +58,9 @@ module Test.TerrainRuntime.FunctionArena.Rig
   , RecordingSupervisor (..)
   , recordingSupervisor
   , withSupervisedService
+  , withSupervisedServiceAt
   , generationWorkers
+  , workersEnded
   , banksZero
   , openGenerated
   ) where
@@ -66,15 +68,16 @@ module Test.TerrainRuntime.FunctionArena.Rig
 import Control.Concurrent (ThreadId, myThreadId)
 import Control.Concurrent.STM
 import Control.DeepSeq (NFData (..))
-import Control.Exception (ErrorCall (..), finally, throwIO)
+import Control.Exception (ErrorCall (..), SomeException, finally, throwIO, try)
 import qualified Data.Map.Strict as Map
 import Data.Map.Strict (Map)
+import Data.Maybe (isJust)
 import qualified Data.Set as Set
 import Data.Set (Set)
 import Data.Text (Text)
 import qualified Data.Text as Text
 import qualified Data.ByteString.Char8 as BC
-import Hetoimasia.Foundation.Worker (Startup (..), Worker, WorkerGroup, awaitCompletion, awaitStartup, requestStop, startWorkerWith, withWorkerGroup, workerLabel)
+import Hetoimasia.Foundation.Worker (Startup (..), Worker, WorkerGroup, awaitCompletion, awaitStartup, pollCompletion, requestStop, startWorkerWith, withWorkerGroup, workerLabel)
 import Hetoimasia.Terrain.Cell (Cell (..), Column (..), materialIdString)
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), axisValue)
 import Data.Word (Word8)
@@ -405,14 +408,25 @@ recordingSupervisor = do
 generationWorkers ∷ RecordingSupervisor → IO [Worker ()]
 generationWorkers rec = reverse . filter (("terrain.runtime.generation" `Text.isPrefixOf`) . workerLabel) <$> readTVarIO (recWorkers rec)
 
+-- | Whether every worker the supervisor started has completed.
+workersEnded ∷ RecordingSupervisor → IO Bool
+workersEnded rec = atomically (readTVar (recWorkers rec) >>= fmap (all isJust) . mapM pollCompletion)
+
 -- | A service on the given recording supervisor, with real files in a temporary directory, as the suite's own services are.
 withSupervisedService ∷ RecordingSupervisor → Config → Probe → (Service → IO a) → IO a
-withSupervisedService rec config probe body =
+withSupervisedService rec config probe = withSupervisedServiceAt rec config probe (const (pure ()))
+
+-- | 'withSupervisedService', giving @atBoundary@ how the service's scope ended where it ends: inside the worker group's scope,
+-- before the group joins anything, so what it sees is what the service's own end did.
+withSupervisedServiceAt ∷ RecordingSupervisor → Config → Probe → (Either SomeException a → IO ()) → (Service → IO a) → IO a
+withSupervisedServiceAt rec config probe atBoundary body =
   withSystemTempDirectory "hetoimasia-terrain-arenas" $ \dir → do
     name ← fsNameOf dir
     storage ← either (fail . show) pure (mkStorageConfig [name] minHeadroomBytes)
-    withWorkerGroup $ \group →
-      withTerrainService (smallestStore config) (Ports alwaysAdmitting (recSupervisor rec group) quiet probe (storagePort group storage (BC.pack dir))) body
+    withWorkerGroup $ \group → do
+      outcome ← try (withTerrainService (smallestStore config) (Ports alwaysAdmitting (recSupervisor rec group) quiet probe (storagePort group storage (BC.pack dir))) body)
+      atBoundary outcome
+      either throwIO pure outcome
 
 -- | Every bank of the model holds nothing.
 banksZero ∷ Service → IO ()

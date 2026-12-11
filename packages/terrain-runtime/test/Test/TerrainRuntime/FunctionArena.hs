@@ -4,7 +4,7 @@
 module Test.TerrainRuntime.FunctionArena (spec) where
 
 import Control.Concurrent (forkIO, killThread)
-import Control.Concurrent.MVar (newEmptyMVar, putMVar, readMVar)
+import Control.Concurrent.MVar (isEmptyMVar, newEmptyMVar, putMVar, readMVar)
 import Control.Concurrent.STM
 import Control.Exception (AsyncException (ThreadKilled), SomeException, finally, throwIO, try)
 import Control.Monad (forM_, void, when)
@@ -344,8 +344,9 @@ lifecycle = do
     rec ← recordingSupervisor
     box ← newEmptyMVar
     ended ← newEmptyMVar
+    boundary ← newEmptyMVar
     _ ← forkIO $ do
-      outcome ← try @SomeException $ withSupervisedService rec defaultConfig (rigProbe rig noProbe) $ \svc → do
+      outcome ← try @SomeException $ withSupervisedServiceAt rec defaultConfig (rigProbe rig noProbe) (const (workersEnded rec >>= putMVar boundary)) $ \svc → do
         (_, lease) ← openGenerated svc rig "main"
         holdChunk rig (region 0 0 0)
         _ ← okOf (cellAt svc lease (tile 0 0 12))
@@ -356,7 +357,10 @@ lifecycle = do
     (do
         svc ← bounded (readMVar box)
         bounded (awaitClosed svc)
+        -- the service's scope stays pending while the worker is held, and its own end joins every worker it started
+        isEmptyMVar boundary `shouldReturn` True
         releaseChunk rig (region 0 0 0)
+        bounded (readMVar boundary) `shouldReturn` True
         bounded (readMVar ended) >>= either throwIO banksZero)
       `finally` releaseChunk rig (region 0 0 0)
     rig' ← newRig
@@ -425,11 +429,12 @@ lifecycle = do
     rec'' ← recordingSupervisor
     gate ← newGate
     constructed ← newEmptyMVar
+    joined ← newEmptyMVar
     -- the second worker is held in its startup, after the first has acknowledged: the failed construction stops and joins it
     let startup = \case
           PointGenerationStartup 1 → True
           _ → False
-    _ ← forkIO (try @SomeException (withSupervisedService rec'' defaultConfig (rigProbe rig (gatedProbe startup gate)) (\_ → pure ())) >>= putMVar constructed)
+    _ ← forkIO (try @SomeException (withSupervisedServiceAt rec'' defaultConfig (rigProbe rig (gatedProbe startup gate)) (const (workersEnded rec'' >>= putMVar joined)) (\_ → pure ())) >>= putMVar constructed)
     (do
         awaitReached gate
         started ← generationWorkers rec''
@@ -437,7 +442,8 @@ lifecycle = do
         -- only the worker in its startup is cancelled: the first ends because the failed construction stops it
         mapM_ requestCancel (drop 1 started)
         bounded (readMVar constructed) >>= (`shouldSatisfy` either (const True) (const False))
-        forM_ started (void . waitFor . awaitCompletion))
+        -- the failed construction's own end joined every worker it started
+        bounded (readMVar joined) `shouldReturn` True)
       `finally` openGate gate
 
 -- ---------------------------------------------------------------------------
