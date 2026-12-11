@@ -305,6 +305,8 @@ spec = describe "The accounting oracle and its controls" $ do
         (_, held, charged) <- look svc
         [(hjGrantedResident j, cjResident x, cjReturned x) | j ← heldJobs held, x ← cJobs charged, cjJob x == hjJob j] `shouldBe` [(404, 148, 256)]
         disagreements held charged `shouldBe` []
+        -- one byte below the grant less the return fails, whatever was returned
+        mentions "resident reservation (as granted" (disagreements held (chargingJobs 147 1200 charged)) `shouldBe` True
         openGate second
         void (waitFor (settledSTM hostA))
         void (waitFor (settledSTM hostB))
