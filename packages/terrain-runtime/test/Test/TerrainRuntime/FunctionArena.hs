@@ -246,8 +246,9 @@ sharing = do
       holdChunk rig (region 0 0 0)
       held ← okOf (cellAt svc lease (tile 0 0 12))
       awaitChunkHeld rig (region 0 0 0)
-      materialOf . cellValue <$> readCell svc other (tile 16 0 12) `shouldReturn` expectedCell 16 0 12
-      materialOf . cellValue <$> readCell svc other (tile 0 0 50) `shouldReturn` Nothing
+      -- bounded, so that a read that waits on the held call fails the example, and the rig's cleanup lets go of the call
+      materialOf . cellValue <$> bounded (readCell svc other (tile 16 0 12)) `shouldReturn` expectedCell 16 0 12
+      materialOf . cellValue <$> bounded (readCell svc other (tile 0 0 50)) `shouldReturn` Nothing
       releaseChunk rig (region 0 0 0)
       materialOf . cellValue <$> (await svc held >>= expectSuccess) `shouldReturn` expectedCell 0 0 12
       settleChecks svc
@@ -372,13 +373,21 @@ lifecycle = do
     rig ← newRig
     rec ← recordingSupervisor
     outcome ← newEmptyMVar
+    scope ← newEmptyMVar
     (do
-        svc ← withSupervisedService rec defaultConfig (rigProbe rig noProbe) $ \svc → do
-          (_, lease) ← openGenerated svc rig "main"
-          holdSky rig (column 0 0)
-          _ ← forkIO (try @SomeException (refusedWith <$> cellAt svc lease (tile 0 0 12)) >>= putMVar outcome)
-          awaitSkyHeld rig (column 0 0)
-          pure svc
+        -- the scope runs on its own thread and its end is awaited bounded, so a scope that waited for the caller's held call
+        -- fails the example, and the cleanup below lets go of the call
+        _ ← forkIO $
+          try @SomeException
+            ( withSupervisedService rec defaultConfig (rigProbe rig noProbe) $ \svc → do
+                (_, lease) ← openGenerated svc rig "main"
+                holdSky rig (column 0 0)
+                _ ← forkIO (try @SomeException (refusedWith <$> cellAt svc lease (tile 0 0 12)) >>= putMVar outcome)
+                awaitSkyHeld rig (column 0 0)
+                pure svc
+            )
+            >>= putMVar scope
+        svc ← bounded (readMVar scope) >>= either throwIO pure
         releaseSky rig (column 0 0)
         bounded (readMVar outcome) >>= \case
           Right (Just RefusedClosed) → pure ()

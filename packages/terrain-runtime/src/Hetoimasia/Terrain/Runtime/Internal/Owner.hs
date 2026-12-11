@@ -777,9 +777,13 @@ dispatchJob svc = do
     st0 <- readSt svc
     adm <- readTVar (serviceEditBank svc)
     fits <- nextDispatchFits svc st0 adm
+    -- nothing is dispatched once the service stops admitting, its parent session included: a queued job is the close's to
+    -- settle, with its credits, and no call is made for it ('chunkFor' runs only here)
+    open <- either (const False) (const True) <$> admitting svc
     -- the job the model would pick cannot start its read now: nothing is dispatched (the next look
     -- comes when a pin or a credit is returned)
-    if not fits then pure Nothing else do
+    if not open then modifySt svc (\st → st {stateDispatchIdle = True}) >> pure Nothing
+    else if not fits then pure Nothing else do
      outcome <- applyEvent svc R.Dispatch
      case outcome of
        Right report
@@ -793,7 +797,7 @@ dispatchJob svc = do
                  case (loadsChunk, Map.lookup aid (stateArenas st1) >>= arenaGenerator) of
                    (True, Just generator) → do
                      path <- chunkFor svc jid (aid, region) generator
-                     pure (Just (jid, aid, region, path cover))
+                     pure (Just (jid, aid, region, Right (path cover)))
                    _ → pure (Just (jid, aid, region, Right (Just cover)))
        _ → modifySt svc (\st → st {stateDispatchIdle = True}) >> pure Nothing
   forM_ dispatched $ \(jid, aid, region, planned) → do
@@ -829,13 +833,12 @@ regatherJob svc jid = do
 
 -- | ONE CALL PER CHUNK. A dispatched load of a function arena that loads its region's chunk waits for the region's call, if there
 -- is one, whatever its phase; or takes the chunk that has arrived for the region and been handed out, if one has (it becomes one of
--- the chunk's takers and its read starts now); or creates the region's call and waits for it. A call is created only in a transaction that finds the service open, so
--- the close or a worker takes it. Returns whether the job's read starts now.
-chunkFor ∷ Service → R.JobId → R.RegionKey → Generator → STM (R.Coverage → Either String (Maybe R.Coverage))
+-- the chunk's takers and its read starts now); or creates the region's call and waits for it. It runs only in the dispatch
+-- transaction, which finds the service admitting, its parent session included, so the close or a worker takes every call. Returns
+-- whether the job's read starts now.
+chunkFor ∷ Service → R.JobId → R.RegionKey → Generator → STM (R.Coverage → Maybe R.Coverage)
 chunkFor svc jid key@(_, region) generator@(GenSource _ _ chunks) = do
   st <- readSt svc
-  -- a call is created only while the service admits, its parent session included
-  open <- either (const False) (const True) <$> admitting svc
   arrived <- Map.member region . genArrived <$> readTVar chunks
   case () of
    _
@@ -843,14 +846,13 @@ chunkFor svc jid key@(_, region) generator@(GenSource _ _ chunks) = do
     -- others' when the owner hands it out, so no job takes an arrival that hand-out has not counted
     | Just call <- Map.lookup key (stateCalls st) → do
         modifySt svc (\cur → cur {stateCalls = Map.insert key call {callWaiting = Set.insert jid (callWaiting call)} (stateCalls cur)})
-        pure (const (Right Nothing))
+        pure (const Nothing)
     | arrived → do
         modifySt svc (\cur → cur {stateTakers = Map.insertWith Set.union key (Set.singleton jid) (stateTakers cur)})
-        pure (Right . Just)
-    | open → do
+        pure Just
+    | otherwise → do
         modifySt svc (\cur → cur {stateCalls = Map.insert key (CallRec generator CallUnclaimed (Set.singleton jid)) (stateCalls cur)})
-        pure (const (Right Nothing))
-    | otherwise → pure (const (Left "the service closed before a chunk's call was made"))
+        pure (const Nothing)
 
 -- | A call has ended: its jobs are given its result. A cancelled job is acknowledged. On a failure each running job fails with it
 -- and nothing is kept. On success the running jobs take the arrived chunk, and each one's read starts as a refused read's does
