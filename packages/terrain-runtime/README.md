@@ -173,8 +173,9 @@ column's sky level is asked as for any read's own column, and only when the stat
 neither function is called. It states its whole demand at admission: the demand of a column read of its column from the level under the
 stated lowest, where the column has one, up to the level under its sky level (or under the highest, if lower). That demand is admitted
 or refused at once, as that column read's would be: `RefusedInvalid` over the range limit, the regions a query may name or the extent,
-`RefusedBusy` without room; a column outside the extent, a level under the lowest outside it, and a range limit below one with such a
-level are refused before the sky level is asked. An empty demand (no level under the lowest and a sky level at the lowest) takes its
+`RefusedBusy` without room. Before the sky level is asked come a column outside the extent, a level under the lowest outside it, a
+range limit below one with such a level, and the model's decision on that one tile, its step not kept: whatever refuses the tile
+refuses every demand the level could give. An empty demand (no level under the lowest and a sky level at the lowest) takes its
 command slot and its place in the arena's order, submits nothing to the model, whatever the caps, and settles with no cell. Once
 admitted the read asks for no more capacity. The owner walks the column from the top down, one region's levels a step, each once that
 region's part of the demand is resident, and stops at the first solid cell without waiting for the regions below. It then gives up the
