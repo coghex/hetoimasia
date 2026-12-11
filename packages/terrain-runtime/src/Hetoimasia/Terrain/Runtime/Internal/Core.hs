@@ -40,6 +40,16 @@ module Hetoimasia.Terrain.Runtime.Internal.Core
   , replacementRefusalSTM
   , readAnswer
   , columnAnswer
+  , generatedAnswer
+  , skyLevelOf
+  , demandsOf
+  , functionArena
+  , outsideExtent
+  , noteJobSkies
+  , callJobs
+  , dropTaker
+  , settleCallsSTM
+  , acknowledgeEnded
   , surfaceAnswer
   , demandFor
   , commandRanges
@@ -123,6 +133,7 @@ module Hetoimasia.Terrain.Runtime.Internal.Core
   , retainedBankUse
   , orphanOpens
   , retireInFlightSTM
+  , releaseVictimSTM
   , modelLimitsFor
   , modelLimitsChecked
   , compileBankFor
@@ -170,7 +181,8 @@ import Hetoimasia.Terrain.Runtime.Backed.RegionCopy (regionReservation)
 import Hetoimasia.Terrain.Runtime.Backed.Regional (buildProbing)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Model (Condition (..), GrowthDecision (..), buildLive, conditions, proposeGrowth, storeVersion)
 import Hetoimasia.Terrain.Runtime.Store.Internal.State (StoreConfig)
-import Hetoimasia.Terrain.Source (Source, SourceError)
+import Hetoimasia.Terrain.Source (Source)
+import Hetoimasia.Terrain.Generated (Chunks, GeneratedSource, askedChunks, dropChunk, generatedLowest, holding, withSkyLevel)
 
 -- ---------------------------------------------------------------------------
 -- State access
@@ -186,11 +198,15 @@ markFreed ∷ Service → STM ()
 markFreed svc = modifySt svc (\st → st {stateFreed = True, stateDispatchIdle = False})
 
 -- | The regions a decision committed as victims, for the owner to discard.
-decisionVictims ∷ R.Decision → [R.RegionKey]
-decisionVictims (R.Accepted admission) = R.admissionVictims admission
-decisionVictims decision@R.CameraSet {} = concatMap R.admissionVictims (R.cameraAdmitted decision)
-decisionVictims (R.Serviced served) = concatMap (R.admissionVictims . snd) served
+-- Each is taken whole (its detail and its chunk) or only its chunk goes.
+decisionVictims ∷ R.Decision → [(R.RegionKey, Bool)]
+decisionVictims (R.Accepted admission) = victimsOf admission
+decisionVictims decision@R.CameraSet {} = concatMap victimsOf (R.cameraAdmitted decision)
+decisionVictims (R.Serviced served) = concatMap (victimsOf . snd) served
 decisionVictims _ = []
+
+victimsOf ∷ R.Admission → [(R.RegionKey, Bool)]
+victimsOf admission = [(key, True) | key ← R.admissionVictims admission] <> [(key, False) | key ← R.admissionChunkVictims admission]
 
 -- | Step the accounting model. A refusal leaves it as it was. A report's
 -- victims are queued for the owner and the arenas it finished releasing are
@@ -212,6 +228,8 @@ applyEvent svc event = do
             -- account returns when its retirement completes, not before
           , stateCompileUse = stateCompileUse st - min (stateCompileUse st) (sum [arenaShared a | aid ← R.reportSettled report, Just a ← [Map.lookup aid (stateRetiring st)]])
           , stateWork = syncWork model (stateWork st)
+            -- a job's sky level is kept until the job ends: the model no longer holds a job that has
+          , stateJobSky = if Map.null (stateJobSky st) then stateJobSky st else Map.restrictKeys (stateJobSky st) (Set.fromList (map R.jobId (R.modelJobs model)))
           }
       pure outcome
 
@@ -311,13 +329,21 @@ registerClientSTM svc =
 -- | What a caller asks to admit.
 data Submission
   = -- | An open, with the store configuration of its arena (validated before admission).
-    SubOpen !Client !Text !Source !StoreConfig
-  | SubOpenInvalid !Client !SourceError
-  | SubAttach !Client !Text
-  | -- | An attach through a live creator lease of this service: the destination client and the source lease.
-    SubAttachFrom !Client !ArenaLease
-  | SubCell !ArenaLease !TileCoord
-  | SubColumn !ArenaLease !Column !ZRange
+    SubOpen !Client !Text !ArenaGround !StoreConfig
+  | -- | An open whose definition was refused before admission: it settles with this failure once its client is checked.
+    SubOpenInvalid !Client !Failure
+  | -- | An attach by name, and whether it is restricted to an arena over a recipe.
+    SubAttach !Client !Text !Bool
+  | -- | An attach through a live creator lease of this service: the destination client, the source lease, and whether it is
+    -- restricted to an arena over a recipe.
+    SubAttachFrom !Client !ArenaLease !Bool
+  | -- | A cell read, with its column's sky level as its caller asked it ('NoSky' over a recipe).
+    SubCell !ArenaLease !TileCoord !ReadSky
+  | -- | A column read, with its column's sky level as a cell read has it.
+    SubColumn !ArenaLease !Column !ZRange !ReadSky
+  | -- | A read over a function arena whose own column's sky level failed when its caller asked it: it settles with the failure
+    -- once closure and the lease are checked, and creates nothing.
+    SubReadFailed !ArenaLease !Failure
   | SubSurface !ArenaLease !Column
   | SubRemove !ArenaLease !TileCoord !(Maybe Precondition)
   | -- | A conditional narrowing: the cell the caller observed and the corners it keeps.
@@ -380,14 +406,104 @@ busyWhy refusal = case refusal of
 -- holding a column's top.
 demandFor ∷ Source → Changes → Cmd → Either String [RegionDemand]
 demandFor source changes cmd = case cmd of
-  CCell tile → Right [tileDemand tile]
-  CColumn column range → columnDemands column range
+  CCell tile _ → Right [tileDemand tile]
+  CColumn column range _ → columnDemands column range
   CSurface column → demandAt column (Q.highestOccupied source changes column)
   CRemove tile _ → Right [tileDemand tile]
   CNarrow tile _ _ _ → Right [tileDemand tile]
   CReplace request → Right (editDemands (packedTiles request))
   CKnowledge tile → Right [tileDemand tile]
   _ → Left "not a data command"
+
+-- | The demand a data command puts on the model over an arena's ground: 'demandFor' over a recipe (with no removals read); over
+-- a function, a cell's or a column's, asking for each region's chunk that the kernel's read asks for, given the sky level its
+-- caller asked ('Hetoimasia.Terrain.Generated.askedChunks'). A read with no sky level asks for no chunk.
+demandsOf ∷ ArenaGround → Cmd → Either String [RegionDemand]
+demandsOf ground cmd = case ground of
+  RecipeSource source → demandFor source emptyChanges cmd
+  FunctionSource (GenSource source _ _) → functionDemands source cmd
+
+-- | 'demandsOf' over a function source.
+functionDemands ∷ GeneratedSource s → Cmd → Either String [RegionDemand]
+functionDemands source = \case
+  CCell tile@(TileCoord x y z) sky → withChunks (asked sky (Column x y) (axisValue z) (axisValue z + 1)) [tileDemand tile]
+  CColumn column range sky → columnDemands column range >>= withChunks (asked sky column (fromInteger (zRangeLo range)) (fromInteger (zRangeHi range)))
+  _ → Left "not a read over a function"
+  where
+    asked ∷ ReadSky → Column → Int64 → Int64 → Set.Set RegionCoord
+    asked NoSky _ _ _ = Set.empty
+    asked (SkyAt level) column lo hi = Set.fromList (askedChunks source column (toInteger level) (toInteger lo) (toInteger hi))
+    withChunks chunks demands = Right [d {R.demandChunk = Set.member (R.demandRegion d) chunks} | d ← demands]
+
+-- | Whether a demand names a cell outside the model's configured extent, which the model refuses ('R.OutsideExtent') whatever
+-- the demand asks of chunks: a read checks it before it calls anything of the game.
+outsideExtent ∷ St → [RegionDemand] → Bool
+outsideExtent st = any (not . inside . R.demandCoverage)
+  where
+    (ex, ey, ez) = R.limitExtent (R.modelLimits (stateModel st))
+    inside cover = all (\((cx, cy), ivs) → cx < ex && cy < ey && all ((<= ez) . snd) ivs) (R.coverageIntervals cover)
+
+-- | Whether an arena is over a function.
+functionArena ∷ Arena → Bool
+functionArena = isJust . arenaGenerator
+
+-- | Keep, for each load job a function arena's read created, the sky level the read's caller asked, from the job's creation to
+-- its end.
+noteJobSkies ∷ Service → Cmd → R.Report → STM ()
+noteJobSkies svc cmd report = case (skyOf cmd, R.reportDecision report) of
+  (SkyAt level, R.Accepted admission) | not (null (R.admissionJobs admission)) →
+    modifySt svc (\st → st {stateJobSky = foldr (\(jid, _) → Map.insert jid level) (stateJobSky st) (R.admissionJobs admission)})
+  _ → pure ()
+  where
+    skyOf = \case
+      CCell _ sky → sky
+      CColumn _ _ sky → sky
+      _ → NoSky
+
+-- | The jobs a call or an arrived chunk is with: those that wait for each call and those that took each arrival.
+callJobs ∷ St → Set.Set R.JobId
+callJobs st = Set.unions (map callWaiting (Map.elems (stateCalls st)) <> Map.elems (stateTakers st))
+
+-- | A job that took an arrived chunk has ended without publishing it: it no longer has it, and the chunk is discarded once no job
+-- has it. Nothing for a job with no arrival.
+dropTaker ∷ Service → R.JobId → STM ()
+dropTaker svc jid = do
+  st ← readSt svc
+  forM_ [key | (key, jobs) ← Map.toList (stateTakers st), Set.member jid jobs] $ \key@(aid, region) → do
+    let left = Set.delete jid (Map.findWithDefault Set.empty key (stateTakers st))
+    modifySt svc (\cur → cur {stateTakers = if Set.null left then Map.delete key (stateTakers cur) else Map.insert key left (stateTakers cur)})
+    when (Set.null left) (discardArrival st aid region)
+  where
+    discardArrival st aid region =
+      forM_ ((Map.lookup aid (stateArenas st) <|> Map.lookup aid (stateRetiring st)) >>= arenaGenerator) $ \(GenSource _ _ chunks) →
+        modifyTVar' chunks (\c → c {genArrived = Map.delete region (genArrived c)})
+
+-- | THE CLOSING TRANSACTION SETTLES GENERATION WORK: every call no worker has claimed is removed and its jobs are acknowledged (no
+-- worker runs it), and so is every call that has ended and whose result the owner has not yet given (an arrived chunk is
+-- discarded with it). A claimed call stays: its jobs keep their credits until its worker lets go of it, by its report or its
+-- guard, and that transaction acknowledges them. Run where the service is closed, by whoever closes it.
+settleCallsSTM ∷ Service → STM ()
+settleCallsSTM svc = do
+  st ← readSt svc
+  forM_ (Map.toList (stateCalls st)) $ \(key@(aid, region), call) → case callPhase call of
+    CallClaimed _ → pure ()
+    _ → do
+      modifySt svc (\cur → cur {stateCalls = Map.delete key (stateCalls cur)})
+      case callGenerator call of
+        GenSource _ _ chunks → when (Map.notMember key (stateTakers st)) (modifyTVar' chunks (\c → c {genArrived = Map.delete region (genArrived c)}))
+      _ ← pure aid
+      forM_ (Set.toList (callWaiting call)) (acknowledgeEnded svc)
+
+-- | Acknowledge a job that waited for a call the close took: the model has it cancelling (its arena retired), and its every credit
+-- returns.
+acknowledgeEnded ∷ Service → R.JobId → STM ()
+acknowledgeEnded svc jid = do
+  st ← readSt svc
+  when (any (\j → R.jobId j == jid && R.jobPhase j == R.JobCancellingPhase) (R.modelJobs (stateModel st))) $
+    void (applyEvent svc (R.JobAcknowledged jid))
+  endJobWork svc jid
+  modifySt svc (\cur → cur {stateLoadJobs = Map.delete jid (stateLoadJobs cur)})
+  markFreed svc
 
 -- | The columns a command's answer reads: the runs of these, gathered from one committed
 -- version of the arena's store, are all the removals the answer depends on.
@@ -399,8 +515,8 @@ demandFor source changes cmd = case cmd of
 -- column whose source is empty. The others read no column.
 commandRanges ∷ Maybe (Int64, Int64) → Cmd → [(Column, Int64, Int64)]
 commandRanges surfaceWindow = \case
-  CCell (TileCoord x y z) → [(Column x y, axisValue z, axisValue z + 1)]
-  CColumn column range → [(column, fromInteger (zRangeLo range), fromInteger (zRangeHi range))]
+  CCell (TileCoord x y z) _ → [(Column x y, axisValue z, axisValue z + 1)]
+  CColumn column range _ → [(column, fromInteger (zRangeLo range), fromInteger (zRangeHi range))]
   CSurface column → [(column, lo, hi)] where (lo, hi) = fromMaybe surfaceProbe surfaceWindow
   CRemove (TileCoord x y z) _ → [(Column x y, axisValue z - 1, axisValue z + 2)]
   CNarrow (TileCoord x y z) _ _ _ → [(Column x y, axisValue z - 1, axisValue z + 2)]
@@ -484,7 +600,7 @@ surfaceWindowLevels = fromIntegral regionLevels
 readAnswer ∷ ArenaId → Revision → Source → Changes → Cmd → Either Failure (Answer, [RegionDemand])
 readAnswer aid rev source changes cmd = case cmd of
   -- each answer is found before this returns: what is staged holds nothing of the changes it was read from
-  CCell tile → let !value = Q.cellAt source changes tile in Right (ACell (CellAnswer aid rev value), [tileDemand tile])
+  CCell tile _ → let !value = Q.cellAt source changes tile in Right (ACell (CellAnswer aid rev value), [tileDemand tile])
   CSurface column → let !found = Q.highestOccupied source changes column in surfaceAnswer aid rev column found
   _ → Left (HostFailure "not a read")
 
@@ -496,6 +612,32 @@ columnAnswer config aid rev source column range retained = case Q.columnRunsOf (
   Right !runs → do
       demands <- either (Left . SourceFailure . Text.pack) Right (columnDemands column range)
       Right (AColumn (ColumnAnswer aid rev runs), demands)
+
+-- | A cell's or a column's answer over a function arena: the kernel's read over the chunks the arena holds, with the read's own
+-- column's sky level as its caller asked it, so no function of the game is called; and the demand it was admitted with. A read is
+-- answered once every chunk it named is held, and its interest keeps them, so a chunk it lacks is the service's defect.
+generatedAnswer ∷ Config → ArenaId → Revision → GeneratedSource s → Chunks s → Changes → Cmd → Either Failure (Answer, [RegionDemand])
+generatedAnswer config aid rev source held changes cmd = do
+  demands ← either (Left . SourceFailure . Text.pack) Right (functionDemands source cmd)
+  let over sky = withSkyLevel (skyLevelOf source sky) (holding source held)
+  case cmd of
+    CCell tile sky → case Q.cellAt (over sky) changes tile of
+      Left failure → Left (lacking failure)
+      Right !value → Right (ACell (CellAnswer aid rev value), demands)
+    CColumn column range sky → case Q.columnRuns (configQueryLimits config) (over sky) changes column range of
+      Left failure → Left (lacking failure)
+      Right (Left err) → Left (TooLarge err)
+      Right (Right !runs) → Right (AColumn (ColumnAnswer aid rev runs), demands)
+    _ → Left (HostFailure "not a read over a function")
+  where
+    lacking failure = HostFailure (Text.pack ("a read over a function arena lacked what it named: " <> show failure))
+
+-- | The sky level the owner reads a column with: the one the read's caller asked; for a read that asked none (it meets no stated
+-- level, so no level it reads depends on the sky level), the lowest level, so that no function of the game is ever called here.
+skyLevelOf ∷ GeneratedSource s → ReadSky → Integer
+skyLevelOf source = \case
+  SkyAt level → toInteger level
+  NoSky → toInteger (generatedLowest source)
 
 -- | A surface's answer from the highest solid cell its read found, with the demand it needs resident ('demandAt').
 surfaceAnswer ∷ ArenaId → Revision → Column → Maybe Q.Occupied → Either Failure (Answer, [RegionDemand])
@@ -869,7 +1011,7 @@ stagedReadReq phase req =
 readRegions ∷ Cmd → Maybe Int
 readRegions = \case
   CCell {} → Just 1
-  CColumn _ range → Just (columnRegionCount range)
+  CColumn _ range _ → Just (columnRegionCount range)
   CSurface {} → Just 1
   CKnowledge {} → Just 1
   _ → Nothing
@@ -985,19 +1127,19 @@ decide editStep svc st rid = \case
           | otherwise = resultRecordBytes
     when (retainedBankUse config st + spare + receiptTableBytes > configRetainedBytes config) (Left (ShortRefused (RefusedBusy BusyRetained)))
     Right (Insertion (COpen name source cid store) Nothing cid Nothing False [] (Just name))
-  SubOpenInvalid client err → pure $ do
+  SubOpenInvalid client failure → pure $ do
     _ <- first' ShortRefused (clientOf svc client st)
-    Left (ShortFailed (Definition err))
-  SubAttach client name → pure $ do
+    Left (ShortFailed failure)
+  SubAttach client name restricted → pure $ do
     cid <- first' ShortRefused (clientOf svc client st)
     checkName name
     when (leaseUse >= configMaxLeases config) (Left (ShortRefused (RefusedBusy BusyLeases)))
     forM_ (capacityRefusal config st True) (Left . busyWhy)
-    Right (Insertion (CAttach name cid) Nothing cid Nothing False [] Nothing)
+    Right (Insertion (CAttach name cid restricted) Nothing cid Nothing False [] Nothing)
   -- AN ATTACH THROUGH A CREATOR LEASE validates its source here and again where the destination lease is issued: a lease of another
   -- service, or a live lease that is not an owner lease, is not authority (a refusal); a lease that is gone, ended or whose arena has
   -- closed is an expired grant, settled not_found at once (no request, claim or lease is held for it).
-  SubAttachFrom client (ArenaLease tag lid) → pure $ do
+  SubAttachFrom client (ArenaLease tag lid) restricted → pure $ do
     cid <- first' ShortRefused (clientOf svc client st)
     when (tag /= serviceTag svc) (Left (ShortRefused RefusedAuthority))
     case Map.lookup lid (stateLeases st) of
@@ -1008,16 +1150,19 @@ decide editStep svc st rid = \case
         | otherwise → Right ()
     when (leaseUse >= configMaxLeases config) (Left (ShortRefused (RefusedBusy BusyLeases)))
     forM_ (capacityRefusal config st True) (Left . busyWhy)
-    Right (Insertion (CAttachFrom lid cid) Nothing cid Nothing False [] Nothing)
-  SubCell lease tile → dataCommand lease (CCell tile)
-  SubColumn lease column range
+    Right (Insertion (CAttachFrom lid cid restricted) Nothing cid Nothing False [] Nothing)
+  SubCell lease tile sky → dataCommand lease (CCell tile sky)
+  SubColumn lease column range sky
     -- Before any region is enumerated: a range of any length is refused here, in
     -- constant time, however many levels it names.
     | zRangeLevels range > toInteger (Q.limitRangeLevels (configQueryLimits config)) →
         pure (Left (ShortRefused (RefusedInvalid "column range exceeds the level limit")))
-    | otherwise → dataCommand lease (CColumn column range)
-  SubSurface lease column → dataCommand lease (CSurface column)
-  SubKnowledge lease tile → dataCommand lease (CKnowledge tile)
+    | otherwise → dataCommand lease (CColumn column range sky)
+  SubReadFailed lease failure → pure $ case liveArena lease of
+    Left short → Left short
+    Right _ → Left (ShortFailed failure)
+  SubSurface lease column → recipeOnly lease (dataCommand lease (CSurface column))
+  SubKnowledge lease tile → recipeOnly lease (dataCommand lease (CKnowledge tile))
   SubGrow lease bytes → case liveArena lease of
     Left short → pure (Left short)
     Right (_, _, _, arena) → case proposeGrowth (arenaStore arena) bytes of
@@ -1046,6 +1191,7 @@ decide editStep svc st rid = \case
           command = CEdited (editedUnits prepares (length regions)) regions
   SubRegions lease regions → case liveArena lease of
     Left short → pure (Left short)
+    Right (_, _, _, arena) | functionArena arena → pure notYet
     Right (lid, ls, aid, _) → case regionsInvalid regions of
       Just why → pure (Left (ShortRefused (RefusedInvalid why)))
       Nothing → case allocate (stateNextHold st) of
@@ -1069,7 +1215,7 @@ decide editStep svc st rid = \case
                     pure (Right (Insertion (CRegions regions (HoldId hid)) (Just lid) (leaseClient ls) (Just aid) False [] Nothing))
       where
         reservation = regionReservation (length regions)
-  SubRemove lease tile precondition → editCommand lease tile precondition (CRemove tile precondition)
+  SubRemove lease tile precondition → recipeOnly lease (editCommand lease tile precondition (CRemove tile precondition))
   -- A REPLACEMENT: the arena's table decides first (a retained receipt for this very request answers at once, whatever the content
   -- is now and with the table full; the identity held for another request conflicts; one still in flight is refused), then the
   -- request itself (a malformed entry or an undeclared final material is invalid), then the table's room. Only then is it admitted as
@@ -1080,13 +1226,14 @@ decide editStep svc st rid = \case
   -- a committed receipt, an identity conflict) is an ordinary request with a fixed outcome, settled in the owner's arbitration.
   SubReplace lease op asked → case liveArena lease of
     Left short → pure (Left short)
+    Right (_, _, _, arena) | functionArena arena → pure notYet
     -- THE HELD IDENTITY IS CHECKED FIRST, before anything that inspects the request's cells: a held identity answers by its own rules
     -- whatever this request could do, and a request that cannot be packed (a material the arena does not hold, a cell with no packed
     -- form) is a different request than any held one, so it conflicts rather than being refused as invalid.
-    Right (lid, ls, aid, arena) →
+    Right (lid, ls, aid, arena) | Just source ← arenaRecipe arena →
       let resolved =
             resolveReplacements
-              (arenaSource arena)
+              source
               [CellReplacement (entryTile e) (entryObserved e) (entryFinal e) | e ← requestEntries asked]
           invalid = Left (ShortRefused (RefusedInvalid "a replacement names a solid with no corner or a material the arena does not hold"))
           full = Left (ShortRefused (RefusedBusy BusyReceipts))
@@ -1114,16 +1261,24 @@ decide editStep svc st rid = \case
                         let tiles = packedTiles request
                          in admitEdit lease (Just (replacePrecondition request)) (CReplace request) (editDemands tiles) (\here revision → R.SubmitReplacement rid here revision tiles)
                 _ → pure invalid
+    Right _ → pure notYet
   -- A NARROWING is refused before admission when the pair is no narrowing (air, a corner solid of
   -- mask 0, a target that equals or adds to the observed corners): no request, credit or reservation. A well-formed pair is
   -- admitted like a removal, and whether the cell is still the observed one is decided where the content is read.
   SubNarrow lease tile expected target precondition → case liveArena lease of
     Left short → pure (Left short)
+    Right (_, _, _, arena) | functionArena arena → pure notYet
     Right _
       | Nothing ← narrowedCell expected target → pure (Left (ShortRefused (RefusedInvalid "a narrowing must clear corners of an observed solid")))
       | otherwise → editCommand lease tile precondition (CNarrow tile expected target precondition)
   where
     config = serviceConfig svc
+    -- WHAT IS NOT YET SERVED OVER A FUNCTION ARENA is refused before admission and creates nothing: surfaces, edits, knowledge and
+    -- regional snapshots, until their slices
+    notYet = Left (ShortRefused (RefusedInvalid "not yet served over an arena whose ground is a function"))
+    recipeOnly lease admitted = case liveArena lease of
+      Right (_, _, _, arena) | functionArena arena → pure notYet
+      _ → admitted
     -- Whether a region set can never be a snapshot: decided before any region is enumerated beyond the
     -- hold's cap, from the request and the configuration alone.
     regionsInvalid regions
@@ -1199,12 +1354,13 @@ decide editStep svc st rid = \case
               Nothing → Right (Insertion cmd (Just lid) (leaseClient ls) (Just aid) False [] Nothing)
     dataCommand lease cmd = case liveArena lease of
       Left short → pure (Left short)
-      Right (lid, ls, aid, arena) → case demandFor (arenaSource arena) emptyChanges cmd of
+      Right (lid, ls, aid, arena) → case demandsOf (arenaGround arena) cmd of
         Left why → pure (Left (ShortFailed (SourceFailure (Text.pack why))))
         Right demands → do
           outcome <- case recordRefusal config st (recordBytesOf (configQueryLimits config) cmd) of
             Just refusal → pure (Left refusal)
             Nothing → applyEvent svc (R.SubmitQuery rid aid (arenaRevision arena) demands)
+          either (const (pure ())) (noteJobSkies svc cmd) outcome
           pure $ case outcome of
             Left refusal → Left (busyWhy refusal)
             Right _ → Right (Insertion cmd (Just lid) (leaseClient ls) (Just aid) True demands Nothing)
@@ -1626,6 +1782,7 @@ closeServiceSTM svc = do
   forM_ (Map.keys (stateArenas after)) (closeArena svc)
   forM_ (Map.keys (stateViews after)) (closeViewByIdSTM svc)
   modifySt svc (\cur → cur {stateLeases = fmap (\l → l {leaseLive = False}) (stateLeases cur)})
+  settleCallsSTM svc
 
 -- ---------------------------------------------------------------------------
 -- Views
@@ -1668,6 +1825,8 @@ setViewDemandSTM svc (View tag vid) lease demands =
           (Just viewRec, Right (_, ls))
             | viewClient viewRec /= leaseClient ls → pure (Left RefusedAuthority)
             | not (leaseLive ls) → pure (Left RefusedAuthority)
+            | maybe False functionArena (Map.lookup (leaseArena ls) (stateArenas st)) →
+                pure (Left (RefusedInvalid "not yet served over an arena whose ground is a function"))
             | otherwise → do
                 -- a view asks for no chunk: whatever the caller's demands say, none is asked for
                 outcome <- applyEvent svc (R.SetCameraDemand vid (leaseArena ls) [d {R.demandChunk = False} | d <- demands])
@@ -1735,6 +1894,8 @@ acquireSnapshotSTM svc lease regions =
       Left refused → pure (Left refused)
       Right (_, ls)
         | not (leaseLive ls) → pure (Left RefusedAuthority)
+        | maybe False functionArena (Map.lookup (leaseArena ls) (stateArenas st)) →
+            pure (Left (RefusedInvalid "not yet served over an arena whose ground is a function"))
         | length (take (fromIntegral (R.limitHoldRegions (R.modelLimits (stateModel st))) + 1) regions) > fromIntegral (R.limitHoldRegions (R.modelLimits (stateModel st))) →
             -- Refused before any region is enumerated or restricted.
             pure (Left (RefusedInvalid "a borrow names more regions than a hold may"))
@@ -1978,8 +2139,8 @@ modelLimitsFor config =
       , R.specExtentZ = toInteger ez
       , R.specHoldRegions = toInteger (R.limitHoldRegions limits)
       , R.specCameraRegions = toInteger (R.limitCameraRegions limits)
-      , -- the service asks for no chunk until it generates them: its model charges none, whatever the configured figure
-        R.specChunkBytes = 0
+      , -- the chunk figure as configured: zero leaves the service serving recipes only, and refusing an open over a function
+        R.specChunkBytes = toInteger (R.limitChunkBytes limits)
       }
   where
     limits = configLimits config
@@ -2001,25 +2162,38 @@ bumpGeneration g = if g == maxBound then g else g + 1
 retireInFlightSTM ∷ Service → STM ()
 retireInFlightSTM svc = do
   victims <- stateVictims <$> readSt svc
-  forM_ victims $ \(aid, region) → do
-    modifySt svc $ \cur →
-      cur
-        { stateArenas = Map.adjust (discardOf region) aid (stateArenas cur)
-        , stateRetiring = Map.adjust (discardOf region) aid (stateRetiring cur)
-        }
-    applyEvent svc (R.VictimReleased aid region)
+  forM_ victims (releaseVictimSTM svc)
   modifySt svc (\cur → cur {stateVictims = Seq.empty})
   after <- readSt svc
-  forM_ [R.jobId j | j <- R.modelJobs (stateModel after), R.jobPhase j == R.JobCancellingPhase] $ \jid → do
+  -- a job that waits for a call a worker has claimed keeps its credits until that worker lets go of the call
+  let claimed = Set.unions [callWaiting call | call <- Map.elems (stateCalls after), CallClaimed _ <- [callPhase call]]
+  forM_ [R.jobId j | j <- R.modelJobs (stateModel after), R.jobPhase j == R.JobCancellingPhase, not (Set.member (R.jobId j) claimed)] $ \jid → do
     void (applyEvent svc (R.JobAcknowledged jid))
     endJobWork svc jid
+    dropTaker svc jid
   -- A job the model no longer holds has ended.
   final <- readSt svc
   let liveJobs = Set.fromList [R.jobId j | j <- R.modelJobs (stateModel final)]
   modifySt svc (\cur → cur {stateWork = (stateWork cur) {rwJobs = Map.filterWithKey (\jid _ → Set.member jid liveJobs) (rwJobs (stateWork cur))}})
   markFreed svc
+
+-- | Release a committed victim: a region taken whole loses its detail and its chunk, a chunk taken alone only the chunk (the
+-- detail stays resident and charged); the model is told. Nothing of a chunk is written anywhere: one needed again is generated
+-- again.
+releaseVictimSTM ∷ Service → (R.RegionKey, Bool) → STM ()
+releaseVictimSTM svc ((aid, region), whole) = do
+  st <- readSt svc
+  when whole $
+    modifySt svc $ \cur →
+      cur
+        { stateArenas = Map.adjust discardOf aid (stateArenas cur)
+        , stateRetiring = Map.adjust discardOf aid (stateRetiring cur)
+        }
+  forM_ ((Map.lookup aid (stateArenas st) <|> Map.lookup aid (stateRetiring st)) >>= arenaGenerator) $ \(GenSource _ _ chunks) →
+    modifyTVar' chunks (\c → c {genHeld = dropChunk region (genHeld c)})
+  void (applyEvent svc (R.VictimReleased aid region))
   where
-    discardOf region a = a {arenaResident = discardRegion region (arenaResident a), arenaShrunk = Map.delete region (arenaShrunk a), arenaGeneration = bumpGeneration (arenaGeneration a)}
+    discardOf a = a {arenaResident = discardRegion region (arenaResident a), arenaShrunk = Map.delete region (arenaShrunk a), arenaGeneration = bumpGeneration (arenaGeneration a)}
 
 -- | Admit a request's demand to the model again, at the arena's current revision: the
 -- request's record is withdrawn and a fresh one made in the same transaction. If the model
@@ -2042,7 +2216,7 @@ readmitSTM svc rid = do
       cmd | isOvertaken cmd → pure ()
       _ → do
         when (reqModel req) (withdrawRecord svc rid req)
-        case demandFor (arenaSource arena) emptyChanges (reqCmd req) of
+        case demandsOf (arenaGround arena) (reqCmd req) of
           Left why → terminate svc rid (Failed (SourceFailure (Text.pack why)))
           Right demands → do
             let demands' = case reqCmd req of
@@ -2058,6 +2232,7 @@ readmitSTM svc rid = do
                   CReplace request → R.SubmitReplacement rid aid (arenaRevision arena) (packedTiles request)
                   _ → R.SubmitQuery rid aid (arenaRevision arena) demands'
             outcome <- applyEvent svc event
+            either (const (pure ())) (noteJobSkies svc (reqCmd req)) outcome
             let admitted = either (const False) (const True) outcome
             modifySt svc $ \s →
               s {stateRequests = Map.insert rid req {reqModel = admitted, reqDemand = demands', reqPhase = Waiting} (stateRequests s)}

@@ -1,5 +1,6 @@
 -- | A view asks for no generated chunk: whatever its demands say, the service's
--- model is given a chunk figure of zero and a camera demand that asks for none.
+-- model is given a camera demand that asks for none. The model has the configured
+-- chunk figure, and its minimum budgets with it.
 module Test.TerrainRuntime.ViewChunks (spec) where
 
 import Hetoimasia.Terrain.Coordinate (RegionCoord (..), mkLocalCoord)
@@ -50,11 +51,11 @@ spec = describe "View demands ask for no chunk" $ do
     unasked ← charged False
     asked `shouldBe` unasked
 
-  it "starts from the default configuration, and with a staging bank at today's minimum after the retained allowance" $ do
+  it "gives the model the configured chunk figure, and refuses a staging bank at the old minimum after the retained allowance" $ do
     withService defaultConfig $ \svc →
-      limitChunkBytes . modelLimits <$> inspectModel svc `shouldReturn` 0
-    let today = minimumBytes initialSpec {specChunkBytes = 0} StagingBank
-        limits = either (error . show) id (mkLimits initialSpec {specStagingBytes = today + toInteger (configRetainedBytes defaultConfig)})
-    withService defaultConfig {configLimits = limits} $ \svc → do
-      m ← inspectModel svc
-      (toInteger (limitBytes (modelLimits m) StagingBank), limitChunkBytes (modelLimits m)) `shouldBe` (today, 0)
+      limitChunkBytes . modelLimits <$> inspectModel svc `shouldReturn` limitChunkBytes (configLimits defaultConfig)
+    let old = minimumBytes initialSpec {specChunkBytes = 0} StagingBank
+        limits = either (error . show) id (mkLimits initialSpec {specStagingBytes = old + toInteger (configRetainedBytes defaultConfig)})
+    withService defaultConfig {configLimits = limits} (\_ → pure ()) `shouldThrow` \case
+      ConfigError _ → True
+      _ → False

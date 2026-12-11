@@ -4,6 +4,7 @@
 -- library, which no client reaches, so that this package's suite can run that same work.
 module Hetoimasia.Terrain.Runtime.Backed.LoadJob
   ( runJob
+  , runGeneratedJob
   , realPieces
   , checkPieces
   , columnsSegmentStats
@@ -19,6 +20,7 @@ import Hetoimasia.Terrain.Palette (Palette)
 import Hetoimasia.Terrain.Residency
 import Hetoimasia.Terrain.Resident
 import Hetoimasia.Terrain.Segment (segmentMetadataBytes, segmentPayloadBytes)
+import Hetoimasia.Terrain.Generated (HeldSource)
 import Hetoimasia.Terrain.Source (Source)
 
 -- | The levels of one vertical region.
@@ -57,7 +59,21 @@ columnsSegmentStats resident = totals . foldl' column (Totals 0 0 0)
 -- WHAT IT HOLDS IS WHAT IS CHARGED: one column's pieces at a time, made as the column is reached and held by nothing
 -- after it is resident, and four running sums for the cost. No list of the region's pieces or columns is made.
 runJob ∷ Source → Changes → Palette → Resident → RegionCoord → Coverage → Either String (Palette, Resident, Cost)
-runJob source changes palette0 resident0 region cover = go (Stored 0 0) (Stored 0 0) palette0 resident0 (coverageIntervals cover)
+runJob source changes = runJobWith (\palette resident pieces → either (Left . show) Right (materializeColumns (fromInteger regionLevelsInteger) source changes palette resident pieces))
+
+-- | 'runJob' over a function source's held chunks: the pieces are made resident reading the source only for the levels no
+-- segment holds, and the resident cells they touch are kept as they are ('materializeReusing'), so a load asks for no chunk its
+-- own cells do not need. A level whose chunk is not held refuses the load, naming it.
+runGeneratedJob ∷ HeldSource s → Changes → Palette → Resident → RegionCoord → Coverage → Either String (Palette, Resident, Cost)
+runGeneratedJob held changes = runJobWith $ \palette resident pieces →
+  case materializeReusing (fromInteger regionLevelsInteger) held changes palette resident pieces of
+    Left failure → Left (show failure)
+    Right (Left refusal) → Left (show refusal)
+    Right (Right done) → Right done
+
+-- | A load's work with its way of making a column's pieces resident.
+runJobWith ∷ (Palette → Resident → [(Column, ZRange)] → Either String (Palette, Resident)) → Palette → Resident → RegionCoord → Coverage → Either String (Palette, Resident, Cost)
+runJobWith materializeOf palette0 resident0 region cover = go (Stored 0 0) (Stored 0 0) palette0 resident0 (coverageIntervals cover)
   where
     go !(Stored segmentsBefore payloadBefore) !(Stored segmentsAfter payloadAfter) !palette !resident = \case
       [] → Right (palette, resident, Cost (coverageColumns cover) (grew segmentsAfter segmentsBefore) (grew payloadAfter payloadBefore))
@@ -65,7 +81,7 @@ runJob source changes palette0 resident0 region cover = go (Stored 0 0) (Stored 
         pieces ← columnPieces region next
         let columns = take 1 (map fst pieces)
             (segments, payload, _) = columnsSegmentStats resident columns
-        (palette', resident') ← either (Left . show) Right (materializeColumns (fromInteger regionLevelsInteger) source changes palette resident pieces)
+        (palette', resident') ← materializeOf palette resident pieces
         let (segments', payload', _) = columnsSegmentStats resident' columns
         go (Stored (segmentsBefore + segments) (payloadBefore + payload)) (Stored (segmentsAfter + segments') (payloadAfter + payload')) palette' resident' rest
     grew a b = if a > b then a - b else 0

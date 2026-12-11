@@ -81,15 +81,23 @@ module Hetoimasia.Terrain.Generated
   , Chunks
   , noChunks
   , holdChunk
+  , dropChunk
   , heldRegions
   , HeldSource
   , holding
   , GroundFailure (..)
+
+    -- * A service's reads
+  , readsSky
+  , askedChunks
+  , withSkyLevel
+  , materializeReusing
   ) where
 
 import Hetoimasia.Terrain.Cell (MaterialId)
 import Hetoimasia.Terrain.Coordinate (RegionCoord)
 import Hetoimasia.Terrain.Internal.Generated
+import Hetoimasia.Terrain.Resident (materializeReusing)
 
 -- | The declared materials: every value of the caller's type, in the type's order, as the identifiers its mapping gives.
 generatedMaterials ∷ GeneratedSource s → [MaterialId]

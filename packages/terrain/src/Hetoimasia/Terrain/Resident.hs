@@ -44,6 +44,7 @@ module Hetoimasia.Terrain.Resident
   , discardRange
   , discardRegion
   , discardColumn
+  , materializeReusing
 
     -- * Queries
   , residentPacked
@@ -69,7 +70,7 @@ import Hetoimasia.Terrain.Internal.Cell (ZRange (..))
 import Hetoimasia.Terrain.Internal.Coordinate (AxisCoord (..))
 import Hetoimasia.Terrain.Palette
 import Hetoimasia.Terrain.Internal.Column (columnView, runsIn)
-import Hetoimasia.Terrain.Internal.Generated (HeldSource, groundRuns, streamList)
+import Hetoimasia.Terrain.Internal.Generated (GroundFailure, HeldSource, groundRuns, streamList)
 import Hetoimasia.Terrain.Query (Answer, Ground (..))
 import Hetoimasia.Terrain.Segment
 import Hetoimasia.Terrain.Source (Source)
@@ -157,6 +158,54 @@ materializeColumnsIn cellsOf maxLevels = go
       case done of
         Left refusal → pure (Left refusal)
         Right (palette', resident') → go palette' resident' rest
+
+-- | 'materializeColumns' over a function source that keeps the detail already resident as it is: of each piece, the source is
+-- read only for the levels no segment holds, and where the piece meets or touches segments of its vertical region, their cells
+-- are kept as they are and merged with what was read into one segment. So a piece asks for no ground beyond its own levels: a
+-- cell made known just above resident detail reads no chunk under it. Over ground with no changes since the detail was made,
+-- every kept cell is the one the source answers, and the result is 'materializeColumns''s. A level that needs a chunk the caller
+-- does not hold fails the whole call with that chunk named, and nothing is returned; so does any other refusal.
+materializeReusing ∷ Int → HeldSource s → Changes → Palette → Resident → [(Column, ZRange)] → Either GroundFailure (Either ResidentError (Palette, Resident))
+materializeReusing maxLevels held changes = go
+  where
+    go palette resident [] = Right (Right (palette, resident))
+    go palette resident ((column, range) : rest) =
+      reusingIn (\lo hi → streamList (groundRuns held column changes lo hi)) maxLevels palette resident column range >>= \case
+        Left refusal → Right (Left refusal)
+        Right (palette', resident') → go palette' resident' rest
+
+-- | 'materializeIn' that keeps the cells of the segments a piece meets or touches, reading only the levels between them.
+reusingIn ∷ Monad m ⇒ (Int64 → Int64 → m [(Int64, Int64, Cell)]) → Int → Palette → Resident → Column → ZRange → m (Either ResidentError (Palette, Resident))
+reusingIn cellsOf maxLevels palette0 (Resident columns) column range@(ZRange lo hi)
+  | zRangeLevels range > toInteger maxLevels = pure (Left (MaterializeTooLarge (zRangeLevels range) maxLevels))
+  | otherwise = go (pieces lo hi) palette0 (Map.findWithDefault Map.empty column columns)
+  where
+    go [] palette segments = pure (Right (palette, Resident (Map.insert column segments columns)))
+    go ((a, b) : rest) palette segments = do
+      let region = a `div` regionLevelsInt * regionLevelsInt
+          inRegion = Map.takeWhileAntitone (< region + regionLevelsInt) (Map.dropWhileAntitone (< region) segments)
+          touching = Map.filter (\s → toInteger a <= segmentEnd s && segStart s <= b) inRegion
+          start = minimum (a : map segStart (Map.elems touching))
+          end = maximum (b : map (fromInteger . segmentEnd) (Map.elems touching))
+      merged ← cellsFrom palette start end (Map.elems touching)
+      case merged of
+        Left refusal → pure (Left refusal)
+        Right (cells, palette') → case buildSegment (AxisCoord start) cells of
+          Left refusal → pure (Left (ResidentSegment refusal))
+          Right built → go rest palette' (Map.insert start built (Map.difference segments touching))
+    -- the cells of @[cursor, end)@: a segment's own cells where one starts, the source's between segments
+    cellsFrom palette cursor end segments
+      | cursor >= end = pure (Right ([], palette))
+      | s : more ← segments, segStart s <= cursor = fmap (\(cells, p) → (segmentCells s <> cells, p)) <$> cellsFrom palette (fromInteger (segmentEnd s)) end more
+      | otherwise = do
+          let stop = case segments of
+                s : _ → min end (segStart s)
+                [] → end
+          runs ← cellsOf cursor stop
+          case packRuns palette runs of
+            Left refusal → pure (Left refusal)
+            Right (cells, palette') → fmap (\(more, p) → (cells <> more, p)) <$> cellsFrom palette' stop end segments
+    segStart = (\(AxisCoord z) → z) . segmentStart
 
 -- | One cell of a column made air in the detail that is resident, as a removal of a whole cell makes
 -- it: see 'replaceResidentCell', which this is for the air cell.

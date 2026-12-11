@@ -43,6 +43,7 @@ module Hetoimasia.Terrain.Runtime.Internal.Types
   , ReplaceAnswer (..)
   , RegionBorrow (..)
   , Failure (..)
+  , GeneratorFailure (..)
   , Refused (..)
   , BusyWhy (..)
   , CancelResult (..)
@@ -140,6 +141,15 @@ module Hetoimasia.Terrain.Runtime.Internal.Types
 
     -- * State
   , Arena (..)
+  , ArenaGround (..)
+  , arenaRecipe
+  , arenaGenerator
+  , Generator (..)
+  , GenChunks (..)
+  , noGenChunks
+  , ReadSky (..)
+  , CallRec (..)
+  , CallPhase (..)
   , Closure (..)
   , arenaAuthority
   , arenaRevision
@@ -189,6 +199,7 @@ import Hetoimasia.Foundation.Log (Logger)
 import Hetoimasia.Foundation.Worker (WorkerDefinition)
 import Hetoimasia.Terrain.Cell
 import Hetoimasia.Terrain.Coordinate (RegionCoord, TileCoord, axisValue)
+import Hetoimasia.Terrain.Generated (ChunkFailure, Chunks, GeneratedError, GeneratedSource, PackedChunk, noChunks)
 import Hetoimasia.Terrain.Palette (Palette, PaletteError)
 import Hetoimasia.Terrain.Query (Occupied (occupiedLevel), QueryError, QueryLimits (limitReturnedRuns), Run, returnedRunBytes)
 import Hetoimasia.Terrain.Shape (CornerMask)
@@ -502,6 +513,26 @@ data Failure
     StorageFailed !StorageFault
   | -- | An unexpected defect of the host or its accounting; never air.
     HostFailure !Text
+  | -- | The game's generator of a function arena ('Hetoimasia.Terrain.Generated') refused or threw: which, and where.
+    Generator !GeneratorFailure
+  deriving stock (Eq, Show)
+
+-- | What of a function arena's generator failed. An exception's text goes to the log, never into the failure; one in the
+-- 'Control.Exception.SomeAsyncException' hierarchy is never one of these: it propagates in the thread it reached.
+data GeneratorFailure
+  = -- | The specification was refused when the open made it.
+    SpecificationRefused !GeneratedError
+  | -- | Something of the specification threw while the open made it: the material-name mapping, or another of its values.
+    SpecificationThrew
+  | -- | The chunk of this region was refused when it was packed. A sky level outside the stated levels in any of the chunk's
+    -- columns is one of these ('Hetoimasia.Terrain.Generated.SkyOutsideLevels', naming that column).
+    ChunkRefused !RegionCoord !ChunkFailure
+  | -- | A function threw while the chunk of this region was packed: the chunk function, or the sky-level function for one of its
+    -- columns (packing does not tell the two apart).
+    ChunkThrew !RegionCoord
+  | -- | The sky level of a read's own column, asked when the read was formed, was outside the stated levels, or the sky-level
+    -- function threw for it.
+    ColumnSkyFailed !Column
   deriving stock (Eq, Show)
 
 -- | Why the service refused to admit anything. A refusal creates no request,
@@ -581,6 +612,9 @@ data Config = Config
     configConnectivity ∷ !C.ConnectivityLimits
   , -- | The discovery model's bounds (#661: at most 64 structural updates a batch).
     configDiscovery ∷ !D.DiscoveryLimits
+  , -- | The generation workers, which run the chunk function of every function arena: at least one, two by default. They start
+    -- with the service whether or not an arena over a function is ever opened.
+    configGenerationWorkers ∷ !Int
   }
 
 -- | The configuration cannot be built: the limits, with the snapshot bank taken out of the
@@ -603,6 +637,8 @@ data ConfigError
   | -- | The query limits let a read keep more runs than its pin credit can hold beside the pages one read
     -- step needs: what the worst read keeps, and what the credit leaves for it.
     ConfigQueryKeep !Integer !Integer
+  | -- | Fewer than one generation worker ('configGenerationWorkers'): the number asked for.
+    ConfigGenerationWorkers !Int
   deriving stock (Show)
 
 instance Exception ConfigError
@@ -708,6 +744,8 @@ data Point
     PointGatherWindow !RequestId !Int !Int !Int !Int ![(Int64, Int64)]
   | -- | A regional snapshot's build is about to take a quantum, with the regions it has finished.
     PointRegionStep !RequestId !Int
+  | -- | A generation worker (its index) is in its startup, before its guard is registered. Reported on that worker's thread.
+    PointGenerationStartup !Int
   deriving stock (Eq, Show)
 
 -- | An unexpected defect, kept with bounded context.
@@ -760,12 +798,17 @@ data Service = Service
 data Cmd
   = -- | An open: the name, the validated source, the creating client, and the allowance of the arena's store
     -- (the service's own, or the one the open named, validated by the same rules at admission).
-    COpen !Text !Source !Word64 !StoreConfig
-  | CAttach !Text !Word64
-  | -- | An attach through a live creator lease (its identity) rather than a name, for this client: it issues a nonowner lease.
-    CAttachFrom !Word64 !Word64
-  | CCell !TileCoord
-  | CColumn !Column !ZRange
+    COpen !Text !ArenaGround !Word64 !StoreConfig
+  | -- | An attach by name for this client, and whether it is restricted to an arena over a recipe: a restricted attach that finds an
+    -- arena over a function settles as one that finds no arena.
+    CAttach !Text !Word64 !Bool
+  | -- | An attach through a live creator lease (its identity) rather than a name, for this client: it issues a nonowner lease. Its
+    -- last field restricts it to an arena over a recipe, as 'CAttach''s does.
+    CAttachFrom !Word64 !Word64 !Bool
+  | -- | A cell read, with its column's sky level when it was asked (a read over a function arena that meets the stated levels).
+    CCell !TileCoord !ReadSky
+  | -- | A column read, with its column's sky level as a cell read keeps it.
+    CColumn !Column !ZRange !ReadSky
   | CSurface !Column
   | CRemove !TileCoord !(Maybe Precondition)
   | -- | A conditional narrowing: the cell the caller observed, the corners it keeps, and its precondition.
@@ -822,7 +865,7 @@ data Cmd
 recordBytesOf ∷ QueryLimits → Cmd → Word64
 recordBytesOf limits = \case
   CCell {} → readRecordBytes
-  CColumn _ range → columnRecordBytes limits range
+  CColumn _ range _ → columnRecordBytes limits range
   CSurface {} → readRecordBytes
   CKnowledge {} → readRecordBytes
   CRegions {} → readRecordBytes
@@ -1306,7 +1349,8 @@ censusOpenings (Census _ _ _ _ n) = n
 -- revision field to disagree with them.
 data Arena = Arena
   { arenaName ∷ !Text
-  , arenaSource ∷ !Source
+  , -- | Its untouched ground: a recipe, or the game's function with the chunks the arena holds.
+    arenaGround ∷ !ArenaGround
   , arenaPalette ∷ !Palette
   , arenaResident ∷ !Resident
   , -- | For each resident region edits have shrunk, the bytes its model charge has beyond its detail ('chargeEdit'): written
@@ -1337,6 +1381,66 @@ data Arena = Arena
     -- of whether the build is still live: the store does ('buildLive').
     arenaClosure ∷ !(Maybe Closure)
   }
+
+-- | An arena's untouched ground, as its open named it.
+data ArenaGround
+  = RecipeSource !Source
+  | FunctionSource !Generator
+
+-- | The recipe of an arena over one.
+arenaRecipe ∷ Arena → Maybe Source
+arenaRecipe arena = case arenaGround arena of
+  RecipeSource source → Just source
+  FunctionSource _ → Nothing
+
+-- | The generator of an arena over a function.
+arenaGenerator ∷ Arena → Maybe Generator
+arenaGenerator arena = case arenaGround arena of
+  RecipeSource _ → Nothing
+  FunctionSource generator → Just generator
+
+-- | A function arena's source, the game's sky-level function (the one its specification gave, which a read's caller asks for its own
+-- column), and its chunks, under the source's one brand, so a chunk packed from the source can be held only by
+-- its own arena. The chunks are a variable of their own, beside the service's state, because the service's state cannot name the
+-- brand: a generation worker that packed a chunk writes it there under the brand it read the source with.
+--
+-- State table row (see the package README): owner, the arena; writers, the owner thread (a published chunk, a victim's release, a
+-- discarded arrival) and a generation worker's report (an arrived chunk), each in one transaction with the service's state;
+-- readers, the owner thread (a read's answer and a load) and the service's invariant check; lifetime, the arena's, until its
+-- retirement completes, when nothing of it stays reachable.
+data Generator = ∀ s. GenSource !(GeneratedSource s) (Column → Integer) !(TVar (GenChunks s))
+
+-- | A function arena's chunks: those it holds, which the accounting model charges, and those a generation call has made and no
+-- completion has yet published, each paid for by the chunk reservations of the jobs that have it ('stateTakers').
+data GenChunks s = GenChunks
+  { genHeld ∷ !(Chunks s)
+  , genArrived ∷ !(Map RegionCoord (PackedChunk s))
+  }
+
+-- | No chunk held or arrived.
+noGenChunks ∷ GenChunks s
+noGenChunks = GenChunks noChunks Map.empty
+
+-- | A read's own column's sky level, asked once on its caller's thread when the read meets the stated levels of a function arena;
+-- 'NoSky' for every other read. One word in the record that keeps it.
+data ReadSky = NoSky | SkyAt {-# UNPACK #-} !Int64
+  deriving stock (Eq, Show)
+
+-- | A generation call: one at a time for a region of a function arena, from the dispatch that creates it until its result is
+-- taken. Its generator, its phase, and the dispatched jobs that wait for its result.
+data CallRec = CallRec
+  { callGenerator ∷ !Generator
+  , callPhase ∷ !CallPhase
+  , callWaiting ∷ !(Set JobId)
+  }
+
+-- | Where a call is: waiting for a worker, packing on a worker (its index), or ended with its result for the owner to give the
+-- jobs that wait (the chunk, written to the arena's arrivals, or the failure).
+data CallPhase
+  = CallUnclaimed
+  | CallClaimed !Int
+  | CallEnded !(Maybe GeneratorFailure)
+  deriving stock (Eq, Show)
 
 -- | The request a closure is built for, and whether a discovery batch has ended one of its builds: then the arena's
 -- discovery waits while the request's next build is live and its host eligible.
@@ -1420,7 +1524,7 @@ newtype PressureMark = PressureMark [Word64]
 -- | An open being prepared: the arena incarnation it will publish (allocated when the
 -- reservation is asked for, so the reserved file's pages carry it) and its phase.
 data OpenTask = OpenTask
-  { openSource ∷ !Source
+  { openGround ∷ !ArenaGround
   , -- | The arena's store configuration: what its reservation asks for and its first store is built with.
     openStore ∷ !StoreConfig
   , openPhase ∷ !OpenPhase
@@ -1600,7 +1704,9 @@ data St = St
   , stateRetiring ∷ !(Map ArenaId Arena)
   , stateNames ∷ !(Map Text NameClaim)
   , stateRequests ∷ !(Map RequestId Req)
-  , stateVictims ∷ !(Seq RegionKey)
+  , -- | The victims the model committed, in order, each with whether it is taken whole (its detail and its chunk) or only its
+    -- chunk goes.
+    stateVictims ∷ !(Seq (RegionKey, Bool))
   , stateViews ∷ !(Map ViewId ViewRec)
   , stateBorrowers ∷ !Int
   , -- | The accounted backing bytes each outstanding snapshot holds.
@@ -1699,6 +1805,17 @@ data St = St
   , -- | The region and coverage of each load job the owner is running (its gather reads the
     -- region's columns; the job's work runs when they have been read).
     stateLoadJobs ∷ !(Map JobId (ArenaId, RegionCoord, Coverage))
+  , -- | The generation calls, one at most for a region of a function arena. Created by the owner's dispatch, claimed and let go of
+    -- by a generation worker, removed by the owner when it gives a result to the jobs that wait, or by the closing transaction
+    -- (an unclaimed or ended call). A claimed call stays until its worker lets go of it, by its report or its guard.
+    stateCalls ∷ !(Map RegionKey CallRec)
+  , -- | For each region whose chunk has arrived and is not yet published, the dispatched jobs that have taken it. Written by the
+    -- owner (a job takes the chunk, or ends) and by the transaction that lets go of a call after the close; the chunk is discarded
+    -- when the last of them ends without publishing it.
+    stateTakers ∷ !(Map RegionKey (Set JobId))
+  , -- | The sky level a load job created for a function arena's read keeps, for the column of its cells, from the job's creation to
+    -- its end; a job with none here was created for a read that needed none.
+    stateJobSky ∷ !(Map JobId Int64)
   , -- | The next store-identity source serial (one per open: a page of an older
     -- incarnation can never be read as a page of a newer one).
     stateNextSource ∷ !Word64
@@ -1757,6 +1874,9 @@ initialState config limits =
     , stateSurfaceWindow = Map.empty
     , stateClosing = Map.empty
     , stateLoadJobs = Map.empty
+    , stateCalls = Map.empty
+    , stateTakers = Map.empty
+    , stateJobSky = Map.empty
     , stateNextSource = 1
     }
   where

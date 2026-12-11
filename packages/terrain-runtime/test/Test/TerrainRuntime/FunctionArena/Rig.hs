@@ -1,0 +1,337 @@
+{-# OPTIONS_GHC -fno-full-laziness #-}
+-- Not -fno-cse as well: with GHC 9.14.1 it miscompiles the fault lookup in 'chunkCall', whose found value comes back as a null
+-- pointer.
+
+-- | The function arenas' fixture: a small labelled generator whose functions record each call and the thread it ran on, and
+-- which the test can make fail, throw or hold; a probe that records the owner's and the generation workers' threads; and a
+-- supervisor that keeps the workers it starts, so an example can cancel one and observe its completion.
+--
+-- The generator's world, per column @(x, y)@ with sky level @40 + x mod 3@: rock below level 10 (and below the lowest level, 0,
+-- as the below material), dirt from 10 to 36, air above; the highest level is 128. So a column's chunks are those of levels 0 to
+-- 63; the two above are wholly above every sky level.
+--
+-- The functions are the game's and pure in type; the recording is done with 'unsafePerformIO', as a game's instrumented
+-- generator would. Each call of the chunk function is one application to a region, which packing makes once per chunk.
+module Test.TerrainRuntime.FunctionArena.Rig
+  ( -- * The generator
+    Mat (..)
+  , Rig (..)
+  , Fault (..)
+  , SkyFault (..)
+  , Call (..)
+  , newRig
+  , generator
+  , skyAt
+  , expectedCell
+  , expectedRuns
+  , materialOf
+
+    -- * What ran where
+  , chunkCalls
+  , chunkCallsOf
+  , skyCalls
+  , ownerThreads
+  , workerThreads
+  , rigProbe
+
+    -- * Holding calls
+  , holdChunk
+  , awaitChunkHeld
+  , releaseChunk
+  , holdSky
+  , awaitSkyHeld
+  , releaseSky
+  , setFault
+  , setSkyFault
+
+    -- * Services
+  , chunkFigure
+  , withRigService
+  , withRigServiceUsing
+  , RecordingSupervisor (..)
+  , recordingSupervisor
+  , withSupervisedService
+  , generationWorkers
+  , banksZero
+  , openGenerated
+  ) where
+
+import Control.Concurrent (ThreadId, myThreadId)
+import Control.Concurrent.STM
+import Control.DeepSeq (NFData (..))
+import Control.Exception (ErrorCall (..), finally, throwIO)
+import qualified Data.Map.Strict as Map
+import Data.Map.Strict (Map)
+import qualified Data.Set as Set
+import Data.Set (Set)
+import Data.Text (Text)
+import qualified Data.Text as Text
+import qualified Data.ByteString.Char8 as BC
+import Hetoimasia.Foundation.Worker (Startup (..), Worker, WorkerGroup, awaitCompletion, awaitStartup, requestStop, startWorkerWith, withWorkerGroup, workerLabel)
+import Hetoimasia.Terrain.Cell (Cell (..), Column (..), materialIdString)
+import Hetoimasia.Terrain.Coordinate (RegionCoord (..), axisValue)
+import Data.Word (Word8)
+import Hetoimasia.Terrain.Generated (GeneratedShape (..), GeneratorSpec (..), Stretch (..), maxPackedChunkBytes)
+import Hetoimasia.Terrain.Residency (allBanks, bankLedger, ledgerOccupied, ledgerReserved)
+import Hetoimasia.Terrain.Runtime
+import Hetoimasia.Terrain.Runtime.Storage.Internal.Types (minHeadroomBytes, mkStorageConfig)
+import Hetoimasia.Terrain.Shape (cornerMaskValue)
+import System.IO.Temp (withSystemTempDirectory)
+import System.IO.Unsafe (unsafePerformIO)
+import Test.Hspec (shouldBe)
+import Test.Support.Bounded (bounded)
+import Test.TerrainRuntime.Fixtures (expectSuccess, okOf, quiet, smallestStore)
+import Test.TerrainRuntime.Storage.Harness (fsNameOf)
+
+-- | The generator's materials.
+data Mat = Rock | Dirt
+  deriving stock (Bounded, Enum, Eq, Show)
+
+instance NFData Mat where
+  rnf m = m `seq` ()
+
+-- | How the chunk function answers for a region.
+data Fault
+  = -- | It throws.
+    Throws
+  | -- | It throws once, and answers after.
+    ThrowsOnce
+  | -- | It answers a solid filling the chunk, which is above the sky level where the chunk meets it.
+    SolidAbove
+  deriving stock (Eq, Show)
+
+-- | How the sky-level function answers for a column.
+data SkyFault = SkyThrows | SkyOutside
+  deriving stock (Eq, Show)
+
+-- | One call of one of the generator's functions, and the thread it ran on.
+data Call = ChunkCall !RegionCoord !ThreadId | SkyCall !Column !ThreadId
+  deriving stock (Eq, Show)
+
+data Rig = Rig
+  { rigCalls ∷ TVar [Call]
+  , rigWorkers ∷ TVar (Set ThreadId)
+  , rigOwner ∷ TVar (Set ThreadId)
+  , rigFaults ∷ TVar (Map RegionCoord Fault)
+  , rigSkyFaults ∷ TVar (Map Column SkyFault)
+  , -- | Every sky-level call throws.
+    rigSkyAll ∷ TVar Bool
+  , rigHolds ∷ TVar (Set RegionCoord)
+  , rigHeld ∷ TVar (Set RegionCoord)
+  , rigSkyHolds ∷ TVar (Set Column)
+  , rigSkyHeld ∷ TVar (Set Column)
+  }
+
+newRig ∷ IO Rig
+newRig = Rig <$> newTVarIO [] <*> newTVarIO Set.empty <*> newTVarIO Set.empty <*> newTVarIO Map.empty <*> newTVarIO Map.empty <*> newTVarIO False <*> newTVarIO Set.empty <*> newTVarIO Set.empty <*> newTVarIO Set.empty <*> newTVarIO Set.empty
+
+-- | The column's sky level.
+skyAt ∷ Column → Integer
+skyAt c = 40 + toInteger (axisValue (columnX c)) `mod` 3
+
+-- | The generator over the rig, with the lowest and highest levels given.
+generator ∷ Rig → GeneratorSpec Mat
+generator rig =
+  GeneratorSpec
+    { genMaterialName = \case
+        Rock → "rock"
+        Dirt → "dirt"
+    , genBelowMaterial = Rock
+    , genLowest = 0
+    , genHighest = 128
+    , genSkyLevel = skyOf rig
+    , genChunk = chunkOf rig
+    }
+
+{-# NOINLINE skyOf #-}
+skyOf ∷ Rig → Column → Integer
+skyOf rig c = unsafePerformIO $ do
+  tid ← myThreadId
+  atomically (modifyTVar' (rigCalls rig) (SkyCall c tid :))
+  waitWhileHeld (rigSkyHolds rig) (rigSkyHeld rig) c
+  everywhere ← readTVarIO (rigSkyAll rig)
+  fault ← Map.lookup c <$> readTVarIO (rigSkyFaults rig)
+  case (everywhere, fault) of
+    (True, _) → throwIO (ErrorCall "the sky-level function threw")
+    (_, Just SkyThrows) → throwIO (ErrorCall "the sky-level function threw for this column")
+    (_, Just SkyOutside) → pure 1000
+    _ → pure (skyAt c)
+
+{-# NOINLINE chunkOf #-}
+chunkOf ∷ Rig → RegionCoord → Word8 → Word8 → [Stretch Mat]
+chunkOf rig region = let stretches = chunkCall rig region in \_ _ → stretches
+
+-- | One application of the chunk function to a region, recorded, held and faulted as the rig says: the stretches every column of
+-- the chunk has. The recording returns the stretches, not a function: the column function closes over them.
+{-# NOINLINE chunkCall #-}
+chunkCall ∷ Rig → RegionCoord → [Stretch Mat]
+chunkCall rig region = unsafePerformIO $ do
+  tid ← myThreadId
+  atomically (modifyTVar' (rigCalls rig) (ChunkCall region tid :))
+  waitWhileHeld (rigHolds rig) (rigHeld rig) region
+  fault ← atomically $ do
+    faults ← readTVar (rigFaults rig)
+    let fault = Map.lookup region faults
+    case fault of
+      Just ThrowsOnce → writeTVar (rigFaults rig) (Map.delete region faults)
+      _ → pure ()
+    pure fault
+  case fault of
+    Just Throws → throwIO (ErrorCall "the chunk function threw")
+    Just ThrowsOnce → throwIO (ErrorCall "the chunk function threw once")
+    Just SolidAbove → pure [SolidStretch 32 Dirt FullBlock]
+    Nothing → pure (stretchesOf region)
+
+-- | A chunk's stretches from its bottom up, the same for each of its columns.
+stretchesOf ∷ RegionCoord → [Stretch Mat]
+stretchesOf (RegionCoord _ _ rz) = case rz of
+  0 → [SolidStretch 10 Rock FullBlock, SolidStretch 22 Dirt FullBlock]
+  1 → [SolidStretch 4 Dirt FullBlock]
+  _ → []
+
+waitWhileHeld ∷ Ord k ⇒ TVar (Set k) → TVar (Set k) → k → IO ()
+waitWhileHeld holds held key = do
+  holding ← Set.member key <$> readTVarIO holds
+  if not holding
+    then pure ()
+    else do
+      atomically (modifyTVar' held (Set.insert key))
+      atomically (readTVar holds >>= check . not . Set.member key)
+      atomically (modifyTVar' held (Set.delete key))
+
+-- | The fixture's cell, worked out from the world's description alone: the material's name, or nothing for air.
+expectedCell ∷ Integer → Integer → Integer → Maybe String
+expectedCell x _ z
+  | z < 10 = Just "rock"
+  | z >= 128 || z >= 40 + x `mod` 3 = Nothing
+  | z < 36 = Just "dirt"
+  | otherwise = Nothing
+
+-- | The fixture's runs of a column's levels @[lo, hi)@: maximal ranges of one value.
+expectedRuns ∷ Integer → Integer → Integer → Integer → [(Integer, Integer, Maybe String)]
+expectedRuns x y lo hi = foldr merge [] [(z, z + 1, expectedCell x y z) | z ← boundaries]
+  where
+    -- the levels where a value can change, and every level of a short range
+    boundaries = [lo .. hi - 1]
+    merge (a, b, v) ((a', b', v') : rest) | v == v' && b == a' = (a, b', v) : rest
+    merge run rest = run : rest
+
+-- | A cell's material name, or nothing for air.
+materialOf ∷ Cell → Maybe String
+materialOf = \case
+  Air → Nothing
+  CornerSolid m mask → if cornerMaskValue mask == 15 then Just (materialIdString m) else Just (materialIdString m <> "?")
+
+chunkCalls ∷ Rig → IO [RegionCoord]
+chunkCalls rig = (\calls → [r | ChunkCall r _ ← calls]) <$> readTVarIO (rigCalls rig)
+
+chunkCallsOf ∷ Rig → RegionCoord → IO Int
+chunkCallsOf rig region = length . filter (== region) <$> chunkCalls rig
+
+skyCalls ∷ Rig → IO [(Column, ThreadId)]
+skyCalls rig = (\calls → [(c, t) | SkyCall c t ← calls]) <$> readTVarIO (rigCalls rig)
+
+ownerThreads ∷ Rig → IO (Set ThreadId)
+ownerThreads = readTVarIO . rigOwner
+
+workerThreads ∷ Rig → IO (Set ThreadId)
+workerThreads = readTVarIO . rigWorkers
+
+-- | A probe that records the generation workers' threads (their startup gate) and every other point's thread (the owner's),
+-- then runs the given probe.
+rigProbe ∷ Rig → Probe → Probe
+rigProbe rig (Probe inner) = Probe $ \point → do
+  tid ← myThreadId
+  case point of
+    PointGenerationStartup _ → atomically (modifyTVar' (rigWorkers rig) (Set.insert tid))
+    _ → atomically (modifyTVar' (rigOwner rig) (Set.insert tid))
+  inner point
+
+-- | Hold the chunk function's calls for a region from now until 'releaseChunk'.
+holdChunk ∷ Rig → RegionCoord → IO ()
+holdChunk rig region = atomically (modifyTVar' (rigHolds rig) (Set.insert region))
+
+-- | Wait (bounded) until a call for the region is held.
+awaitChunkHeld ∷ Rig → RegionCoord → IO ()
+awaitChunkHeld rig region = bounded (atomically (readTVar (rigHeld rig) >>= check . Set.member region))
+
+releaseChunk ∷ Rig → RegionCoord → IO ()
+releaseChunk rig region = atomically (modifyTVar' (rigHolds rig) (Set.delete region))
+
+holdSky ∷ Rig → Column → IO ()
+holdSky rig c = atomically (modifyTVar' (rigSkyHolds rig) (Set.insert c))
+
+awaitSkyHeld ∷ Rig → Column → IO ()
+awaitSkyHeld rig c = bounded (atomically (readTVar (rigSkyHeld rig) >>= check . Set.member c))
+
+releaseSky ∷ Rig → Column → IO ()
+releaseSky rig c = atomically (modifyTVar' (rigSkyHolds rig) (Set.delete c))
+
+setFault ∷ Rig → RegionCoord → Maybe Fault → IO ()
+setFault rig region fault = atomically (modifyTVar' (rigFaults rig) (Map.alter (const fault) region))
+
+setSkyFault ∷ Rig → Column → Maybe SkyFault → IO ()
+setSkyFault rig c fault = atomically (modifyTVar' (rigSkyFaults rig) (Map.alter (const fault) c))
+
+-- | The largest packed chunk, as the chunk figure a service needs to open a generator.
+chunkFigure ∷ Integer
+chunkFigure = toInteger maxPackedChunkBytes
+
+-- | A service built with the rig's probe over the given one, on the standalone supervisor; every hold is let go on every exit
+-- from the body, before the service drains.
+withRigService ∷ Rig → Config → (Service → IO a) → IO a
+withRigService rig config = withRigServiceUsing rig config noProbe
+
+withRigServiceUsing ∷ Rig → Config → Probe → (Service → IO a) → IO a
+withRigServiceUsing rig config probe body = do
+  supervisor ← recordingSupervisor
+  withSupervisedService supervisor config (rigProbe rig probe) (\svc → body svc `finallyRelease` rig)
+
+-- | Let go of every hold, whatever the body did.
+finallyRelease ∷ IO a → Rig → IO a
+finallyRelease action rig = action `finally` atomically (writeTVar (rigHolds rig) Set.empty >> writeTVar (rigSkyHolds rig) Set.empty)
+
+-- | The workers a supervisor started, by label, for an example to cancel and observe.
+data RecordingSupervisor = RecordingSupervisor
+  { recSupervisor ∷ WorkerGroup → Supervisor
+  , recWorkers ∷ TVar [Worker ()]
+  }
+
+recordingSupervisor ∷ IO RecordingSupervisor
+recordingSupervisor = do
+  seen ← newTVarIO []
+  pure $
+    RecordingSupervisor
+      { recSupervisor = \group → Supervisor $ \definition → do
+          started ← startWorkerWith group definition (\worker → atomically (modifyTVar' seen (worker :))) awaitStartup
+          case started of
+            Right (worker, Acknowledged) → pure (OwnerControl (atomically (requestStop worker)) (() <$ awaitCompletion worker))
+            _ → throwIO (ErrorCall "a worker was not started")
+      , recWorkers = seen
+      }
+
+-- | The generation workers the supervisor started, in the order they were started.
+generationWorkers ∷ RecordingSupervisor → IO [Worker ()]
+generationWorkers rec = reverse . filter (("terrain.runtime.generation" `Text.isPrefixOf`) . workerLabel) <$> readTVarIO (recWorkers rec)
+
+-- | A service on the given recording supervisor, with real files in a temporary directory, as the suite's own services are.
+withSupervisedService ∷ RecordingSupervisor → Config → Probe → (Service → IO a) → IO a
+withSupervisedService rec config probe body =
+  withSystemTempDirectory "hetoimasia-terrain-arenas" $ \dir → do
+    name ← fsNameOf dir
+    storage ← either (fail . show) pure (mkStorageConfig [name] minHeadroomBytes)
+    withWorkerGroup $ \group →
+      withTerrainService (smallestStore config) (Ports alwaysAdmitting (recSupervisor rec group) quiet probe (storagePort group storage (BC.pack dir))) body
+
+-- | Every bank of the model holds nothing.
+banksZero ∷ Service → IO ()
+banksZero svc = do
+  m ← inspectModel svc
+  [(b, ledgerOccupied l, ledgerReserved l) | b ← allBanks, let l = bankLedger m b, ledgerOccupied l /= 0 || ledgerReserved l /= 0] `shouldBe` []
+
+-- | A client with a named arena over the rig's generator.
+openGenerated ∷ Service → Rig → Text → IO (Client, ArenaLease)
+openGenerated svc rig name = do
+  client ← okOf (registerClient svc)
+  lease ← okOf (openGeneratedArena svc client name (generator rig)) >>= await svc >>= expectSuccess
+  pure (client, lease)
