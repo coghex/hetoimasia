@@ -208,15 +208,6 @@ rangeSpec = describe "column ranges" $ do
 
 surfaceSpec ∷ Spec
 surfaceSpec = describe "highest occupied cell" $ do
-  it "finds the top of the soil and answers absent for an empty column" $ do
-    -- the recipe 'soilOverStone' with a patch of air over every level of column (2, 2), whose sky is the lowest supported
-    -- level; then the recipe with no records
-    let emptyAt = layered "dirt over stone, column (2, 2) empty" soilLayers [((2, 2), (lowest, topEnd, Nothing))]
-    onHeld emptyAt (regionsAt [(0, 0)] [0]) $ \h → do
-      fmap (fmap occupant) (highestOccupied h emptyChanges (F.col 0 0)) `shouldBe` Right (Just (0, ("dirt", 15)))
-      fmap (fmap occupant) (highestOccupied h emptyChanges (F.col 2 2)) `shouldBe` Right Nothing
-    onHeld (layered "nothing at all" [] []) [] $ \h →
-      fmap (fmap occupant) (highestOccupied h emptyChanges (F.col 0 0)) `shouldBe` Right Nothing
   it "sees a roof over a cavity and a separate solid span above" $
     -- the recipe's layer of stone on levels -10 to -1 and two patches of column (3, 3): air on levels -6 to -3 and corner 5 of
     -- grass on levels 20 and 21; air everywhere else

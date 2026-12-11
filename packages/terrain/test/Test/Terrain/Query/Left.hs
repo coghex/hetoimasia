@@ -2,7 +2,8 @@
 -- they assert something of retained changes or of reads over them that no example over function ground asserts
 -- identically, so they stay exactly as they were until WGS-20 of #841 moves the edit path. The random agreement property stays too: one
 -- case of its recipe, a column whose every solid is gone over air down to the lowest level, has no function-ground
--- equivalent. "Test.Terrain.Query" runs them inside its own group.
+-- equivalent. So does the empty-column example of the highest occupied cell, whose recipe ground this slice does not
+-- translate exactly. "Test.Terrain.Query" runs them inside its own group.
 module Test.Terrain.Query.Left (left) where
 
 import Control.Monad (foldM, forM_)
@@ -43,8 +44,17 @@ highestOf source changes x y = case highestOccupied source changes (mustColumn x
 -- runs them inside its own group.
 left ∷ Spec
 left = do
+  surfaceSpec
   removalSpec
   modelSpec
+
+surfaceSpec ∷ Spec
+surfaceSpec = describe "highest occupied cell" $
+  it "finds the top of the soil and answers absent for an empty column" $ do
+    let source = mustSource soilOverStone {specPatches = [patchAir 2 2 lowest topEnd]}
+    highestOf source emptyChanges 0 0 `shouldBe` Just (0, ("soil", 15))
+    highestOf source emptyChanges 2 2 `shouldBe` Nothing
+    highestOccupied (mustSource (SourceSpec [] [] [])) emptyChanges (mustColumn 0 0) `shouldBe` Nothing
 
 removalSpec ∷ Spec
 removalSpec = describe "removals" $ do

@@ -70,7 +70,6 @@ import Control.DeepSeq (NFData (..))
 import Data.Kind (Type)
 import Data.List.NonEmpty (group)
 import qualified Data.List.NonEmpty as NonEmpty
-import Data.Maybe (isNothing, listToMaybe)
 import Data.Proxy (Proxy (..))
 import Data.Word (Word8)
 import GHC.TypeLits (KnownNat, Nat, natVal)
@@ -435,9 +434,8 @@ type GroundRecord = (Integer, Integer, Maybe (Mat, Int))
 -- | Ground stated record by record, as a recipe of layers and patches states it: layers every column holds and patches, each
 -- one column's record that holds instead of the layers wherever it reaches. Air wherever no record reaches, from the lowest
 -- supported level up to the top: there is no full block below and nothing the records do not state. A column's sky level is
--- one above its highest record, air records included, so every level a record states is read from a chunk; a record of
--- air that reaches the top states what a sky does, air from its low end up, so there the sky is its low end. Each record
--- is its own stretch of every chunk
+-- one above its highest record, air records included, so every level a record states is read from a chunk; it is the
+-- lowest supported level when the column has no record. Each record is its own stretch of every chunk
 -- it reaches, so two equal records that touch are two stretches, which the chunk's packing joins.
 layered ∷ String → [GroundRecord] → [((Integer, Integer), GroundRecord)] → Gen
 layered name layers patches = Gen name (specOf bottom top (\(Column x y) → skyAt (toInteger (axisValue x)) (toInteger (axisValue y))) chunk) at
@@ -476,18 +474,10 @@ layeredCell layers patches x y z = case [v | (lo, hi, v) ← recordsOf layers pa
   v : _ → solidOf v
   [] → Nothing
 
--- | The sky level 'layered' states for a column: one above the highest level a record holds, air records included, but
--- for a record of air that reaches the top, which is the sky itself; the lowest supported level when no other record
--- holds a level. A record holds a level when it is the first that reaches it, and the highest level it holds is one below
--- its own end or one below another record's start.
+-- | The sky level 'layered' states for a column: one above its highest record, air records included, or the lowest
+-- supported level when the column has no record.
 layeredSky ∷ [GroundRecord] → [((Integer, Integer), GroundRecord)] → Integer → Integer → Integer
-layeredSky layers patches x y = case [z | (lo, hi, _) ← records, z ← [lo - 1, hi - 1], Just (_, hi', v) ← [holder z], not (isNothing (solidOf v) && hi' == top)] of
-  [] → toInteger axisMinValue
-  found → maximum found + 1
-  where
-    records = recordsOf layers patches x y
-    top = toInteger axisMaxValue + 1
-    holder z = listToMaybe [record | record@(lo, hi, _) ← records, lo <= z, z < hi]
+layeredSky layers patches x y = maximum (toInteger axisMinValue : [hi | (_, hi, _) ← recordsOf layers patches x y])
 
 -- | The shape of the engine's type whose corner mask is the given one, @1..15@.
 shapeOfMask ∷ Int → GeneratedShape
