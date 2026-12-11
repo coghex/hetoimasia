@@ -244,17 +244,23 @@ views = do
         [materialOfSnapshot (snapshotCell snapshot (tile x 0 z)) | (x, z) ← loaded] `shouldBe` [Just (expectedCell x 0 z) | (x, z) ← loaded]
       settleChecks svc
 
-  it "keeps the resident bank within its limit, its invariants and its held chunks the charged ones, at every settled step of a view over more regions than it holds" $ do
+  it "keeps the resident bank within its limit, its invariants and its held chunks the charged ones, at every settled step of a view moved over more regions than it holds, giving up earlier ones" $ do
     rig ← newRig
     withRigService rig (generatedConfig 1 (smallestResident 1)) $ \svc → do
       (client, lease) ← openGenerated svc rig "main"
       view ← okOf (openView svc client)
-      forM_ [0 .. 4] $ \step → do
-        void $ okOf (setViewDemand svc view lease [RegionDemand (region (step + i) 0 0) (cover 0 1) False | i ← [0 .. 3]])
-        waitDrain (inspectModelSTM svc >>= check . null . modelJobs)
+      -- 33 regions in all, whose chunks and detail are more than the bank holds
+      let window step = [region (step + i) 0 0 | i ← [0 .. 3]]
+      forM_ [0 .. 29] $ \step → do
+        void $ okOf (setViewDemand svc view lease [RegionDemand r (cover 0 1) False | r ← window step])
+        waitDrain (inspectModelSTM svc >>= \m → check (null (modelJobs m) && all (null . viewPending) (modelViews m)))
         residentWithinLimit svc
         inspectInvariants svc >>= (`shouldBe` [])
         atomically ((,) <$> inspectCensusSTM svc <*> inspectModelSTM svc) >>= (`shouldBe` []) . uncurry usageDisagreements
+        resident ← map regionCoord . modelRegions <$> inspectModel svc
+        filter (`notElem` resident) (window step) `shouldBe` []
+      -- earlier regions were given up for later ones
+      length . modelRegions <$> inspectModel svc >>= (`shouldSatisfy` (< 33))
       settleChecks svc
 
   it "reports a view's region whose chunk fails as failed, and loads its other regions" $ do
