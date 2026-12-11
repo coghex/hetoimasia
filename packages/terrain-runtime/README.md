@@ -127,6 +127,50 @@ TRA-5 (#641) at the manager's authorization under the owner's 2026-11-09 decisio
   transaction that takes the result or accounts its work, on whichever thread does, so it retires the result in that transaction instead of
   queueing it for a later call; a `terrain-runtime` example shows both forms.
 
+## Function arenas
+
+`openGeneratedArena` (with `openGeneratedArenaOptions`, and `openGeneratedArenaWith` and `openGeneratedArenaWithOptions` in the
+settlement seam) opens a named arena over a `GeneratorSpec m` of
+[the kernel's function source](../terrain/README.md#function-source), with everything `openArena` has: admission, the name, the caps,
+the allowance, the store's file and every refusal. It checks, in order, the first failure deciding:
+
+1. before admission, with no function of the game: the options' allowance, and a chunk figure (`limitChunkBytes`) below
+   `maxPackedChunkBytes` (`RefusedInvalid`);
+2. on the caller's thread, the specification, in `withGenerated`'s own order, then its definition bytes against `configSourceLimits`
+   (`definitionHeaderBytes` once and, per declared material, `materialRecordBytes` and its identifier's UTF-8 bytes);
+3. at admission: closure, identity exhaustion, then a refused, throwing or oversized specification settled at once before the name is
+   looked at; a valid one meets the client, the name's form, a name in use and the caps.
+
+The open settles with the creator's owner lease and calls neither of the game's functions. The arena compiles nothing, charges the
+compile account nothing, and holds its source until its retirement completes.
+
+**Where the game runs.** The chunk function runs only on the service's generation workers (`configGenerationWorkers`, 2 by default, at
+least one), each packing one chunk at a time and forcing the whole of `packChunk`'s result before it reports. The sky-level function runs
+there for a chunk's columns, and on the caller's thread for a read's own column, once, before the admitting transaction and only when
+the answer can depend on it (a cell inside the stated levels, a column range that meets them); range and extent checks come first. That
+call is the caller's: no request exists while it runs, and nothing waits for it. Nothing of the game runs on the owner or inside a
+transaction.
+
+**Loads.** The service tells the model, for each region a read asks for, whether it asks for that region's chunk, as the kernel's read
+does (`askedChunks`). A dispatched job that loads a chunk gets it from a generation call, and there is at most one call for a chunk at a
+time: every job that loads the chunk takes that call's result, the chunk or the failure. A chunk that has arrived stays shareable until a
+completion publishes it (the arena then holds it) or every job that took it has ended without publishing it (it is discarded). A load
+asks the source only for the cells of its coverage that are not already resident and keeps resident cells as they are
+(`materializeReusing`), so it never needs a chunk its own demand did not ask for. Its completion reports `packedChunkBytes`. A region
+taken whole drops its detail and its chunk; a chunk taken alone (`admissionChunkVictims`) drops the chunk and keeps the region's detail.
+A chunk needed again is generated again; nothing of a chunk is written to disk.
+
+**Reads.** `cellAt` and `columnAt` answer what the kernel's reads answer over the arena's held chunks, with the same answer types, caps
+and refusals as over a recipe. A read needs no chunk below the lowest level, at or above the highest or at or above its column's sky
+level, and is evaluated once every chunk it named is held.
+
+**Not yet.** Through a function arena's lease `surfaceAt`, `setViewDemand`, `withSnapshot`, `removeAt`, `narrowAt`, `replaceAt`,
+`knowledgeAt` and `requestRegionSnapshot` are `RefusedInvalid` before admission and create nothing, settlement-seam forms included.
+`editedIn`, leases, `arenaStatus`, `growArena`, `retryArena` and close work as for a recipe. A native attach, by name or from a lease,
+reaches either kind. `attachRecipeArenaWith` and `attachRecipeArenaFromWith` restrict an attach to recipe arenas: one that resolves to a
+function arena settles `NotFound` where the lease would be issued and issues none. The Lua adapter attaches only through them, and
+`terrainInjectionWithArena` refuses to publish a function arena's lease (`RefusedInvalid`), so Lua does not reach one.
+
 ## State, owner, thread and lifetime
 
 All mutable state is one record behind one `TVar`. Admission, cancellation, release
@@ -154,6 +198,8 @@ values.
 | Regional deliveries (`stateDelivering`): the requests whose copies the owner is turning into a snapshot | The owner (from the transaction that ends the build to the end of the delivery) | Whatever ends the request (it leaves the borrow to the owner) | Owner | One per regional build | Emptied when the owner ends; an orphaned borrow is released at the delivery's end |
 | Victim queue | The port appends (from admission decisions); the owner drains | The owner | Port, owner | Bounded by the banks | Drained by the owner, which discards the detail and then reports the release |
 | Defect record | Any thread that detects one | Inspection | Any | The latest 16 | Kept for the life of the service |
+| A function arena's chunks (`GenChunks`): those it holds and those a call made that no completion has published | The owner (a completion publishes, a victim drops, a job's end discards); a generation worker writes an arrival; the transaction that lets go of a call after the close | Reads' evaluation on the owner; inspection (`inspectInvariants` checks the held chunks are those the model charges) | Owner, worker | The resident bank's chunk charges; an arrival is paid by the chunk reservations of the jobs that took it | A held chunk until its region or chunk is a victim, or the arena retires; an arrival until it is published or its last taker ends |
+| Generation calls (`stateCalls`), takers (`stateTakers`) and each job's kept sky level (`stateJobSky`) | The owner's dispatch creates a call; a worker claims it and lets go by its report or its guard; the owner gives its result to the jobs that wait; the closing transaction removes every unclaimed call | The owner, the workers, inspection | Any, one transaction at a time | One call per region; claimed calls at most the workers; jobs as the model bounds them | A call ends when its result is taken or the close removes it; a claimed one stays until its worker lets go; a job's sky level ends with the job |
 | Running-work record (`RunningWork`: every accepted load job as granted and as its coverage must hold it; the preparation; each borrow's regions; each view description's regions) | The owner thread (running marks, preparation, a job's end) and the port transactions that admit the work (a job's grant, a borrow, a view's demand), each in the transaction of the model event it mirrors | Inspection only (`inspectCensusSTM`); no production decision reads it | Owner and port | What the model bounds (jobs, holds, views) plus one preparation | Each entry ends with the work it describes (a job's report, the owner's safe point, a borrow's release, a view's clearing); the owner's terminal step empties the owner's |
 
 The owner runs bounded quanta: one dispatched load job, one staged computation or
@@ -531,6 +577,14 @@ the stores only after the borrowers finish.
   has recorded every job it started; while its slot's run holds a job in flight (a write
   holds page images under the transaction's staging credit) the slot and its credit stay
   reserved.
+* **Generation workers.** They start, through the `Supervisor` in `Ports` with the owner's policy, before the owner, and the service
+  is constructed only once each has acknowledged; a worker that exits before then fails the construction, which stops and joins
+  those started. Each registers a guard in its scoped startup that runs on every exit: in one transaction it closes the service as
+  `closeService` does and lets go of the call it had claimed. The closing transaction, whoever runs it, removes every unclaimed call
+  and acknowledges its jobs; a call is created or claimed only while the service is open, so each is taken by the close or by a
+  worker. A claimed call runs to its end, never interrupted, and the jobs waiting for it keep their credits until its worker lets
+  go. The end of the scope waits for the workers with no deadline, as for the owner and borrowers, and not for a caller's sky-level
+  call.
 * An attach through a creator lease (`attachArenaFrom`, `attachArenaFromWith`) gives the requesting client its own lease on the arena
   incarnation the source names, with no name to resolve. The source must be a live owner lease of the same service, checked when the
   request is admitted and again where the lease is issued. The new lease is never an owner lease, whichever client asks: releasing it
@@ -662,6 +716,9 @@ the stores only after the borrowers finish.
 | The arena's allowance cannot take the next transaction beside the protected reserve; a page write or read fails; a page reads back invalid | `storage_full` / `storage_io` / `storage_integrity`: the arena pauses for that cause, its uncommitted removals settle with it and new ones at once while it holds, its committed terrain stays readable, other arenas continue; growth clears only `storage_full`, an explicit retry re-tests the recorded pages (a read again, a write by a probe it abandons) and clears, at its own publication, what it verified, and no failed removal is ever repeated |
 | An open on an unqualified filesystem; a reservation that fails; a source past a compile bound | `storage_unsupported` / `reservation_failed` / `source_complexity` (settled), nothing published, the name released |
 | A smaller growth | `storage_size_not_increased`; an equal one succeeds unchanged |
+| Over a function arena: a specification `withGenerated` refuses, or one that throws while the open makes it; a chunk `packChunk` refuses; a function that throws while a chunk is packed; a read's own column's sky level outside the stated levels or throwing | `Generator` (settled) with `SpecificationRefused`, `SpecificationThrew`, `ChunkRefused region failure`, `ChunkThrew region` or `ColumnSkyFailed column`. The model decides which requests of a failed job settle; every credit returns, nothing of the chunk is held, nothing reads as air, the arena is not paused, and a later job gets a new call. An asynchronous exception propagates in the thread it reached instead. The exception's text goes to the log |
+| An open over a generator when the chunk figure is below `maxPackedChunkBytes`; a read or edit through a function arena's lease that is [not yet](#function-arenas) served; publishing a function arena's lease to Lua | `RefusedInvalid` before admission |
+| A restricted attach that resolves to a function arena | `NotFound` (settled), no lease |
 | Preparation failure (unexpected) | `HostFailure` (settled); the previous state is kept |
 | Accounting defect after valid admission | `HostFailure`, a recorded `AccountingDefect`, and the owner ends |
 | Provider defect: a settlement, readiness or eligibility callback that throws | A recorded `ProviderDefect`, nothing committed or staged, every request settled once, and the owner ends |
@@ -691,6 +748,10 @@ for four arenas, and a configuration it cannot hold is refused. A source the com
 accepted before can now be refused at that bound: a column of 1,024 one-level patches two
 levels apart compiles to 16,777,224 bytes and is `source_complexity`.
 The compile account and the source it compiles are frozen legacy: they gain no feature, are unsupported, and are kept so that existing content runs; their own examples still run until the slices that move fixtures onto a function source replace them.
+The service gives its model the configured chunk figure (`limitChunkBytes`, `maxPackedChunkBytes` by default), so the model's
+minimum budgets include it, and a configuration whose staging after the retained allowance is below that minimum fails construction.
+A chunk figure of zero starts as before, serves recipe arenas and refuses an open over a generator. The number of generation workers is
+the one figure a function arena adds.
 The service adds the approved caps of four arenas, 64 arena leases and eight views,
 a snapshot backing bank carved from the staging bank (see Snapshots; a regional snapshot names at most
 `specHoldRegions` regions and is charged there too),
