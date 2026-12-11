@@ -452,6 +452,11 @@ data Job = Job
     jbChunkReserve ∷ !Word64
   , -- | The chunk figure in staging, beside the scratch, kept until the job ends.
     jbChunkStaging ∷ !Word64
+  , -- | The resident reservation for the region's record ('regionMetadataBytes'), part of 'jbActive' and 'jbDeferred':
+    -- reserved by a job that loads cells into a region with no detail, until the region gets its first detail.
+    jbRecordReserve ∷ !Word64
+  , -- | The resident bytes the model has returned to the job since its admission: its record and chunk reservations.
+    jbReturned ∷ !Word64
   }
   deriving stock (Eq, Show)
 
@@ -664,12 +669,16 @@ data JobInfo = JobInfo
     jobChunkReserved ∷ !Word64
   , -- | Camera work: created or shared by a camera admission.
     jobCamera ∷ !Bool
+  , -- | The resident bytes the model has returned to the job since it granted the job its reservation: the region's
+    -- record when the region got its first detail, and the chunk figure when the chunk became held. Its resident
+    -- reservation is its grant less these.
+    jobReturned ∷ !Word64
   }
   deriving stock (Eq, Show)
 
 modelJobs ∷ Model → [JobInfo]
 modelJobs m =
-  [ JobInfo i (jbArena j) (jbRevision j) (jbRegion j) (jbCoverage j) (phase j) (jbStale j) (jbActive j) (jbDeferred j) (jobStaging j) (jbSkips j) (jbAsks j) (jbLoadsChunk j) (jbChunkReserve j) (jbCamera j)
+  [ JobInfo i (jbArena j) (jbRevision j) (jbRegion j) (jbCoverage j) (phase j) (jbStale j) (jbActive j) (jbDeferred j) (jobStaging j) (jbSkips j) (jbAsks j) (jbLoadsChunk j) (jbChunkReserve j) (jbCamera j) (jbReturned j)
   | (i, j) ← Map.toAscList (mJobs m)
   ]
   where
@@ -951,14 +960,14 @@ chunkKept m key =
   or [True | Just t ← [Map.lookup key (mTargets m)], i ← Map.elems (tgInterests t), inChunk i]
     || or [True | (_, j) ← jobsFor m key, liveJob j, jbAsks j]
 
--- | Return a job's resident reservation for a chunk that is now held: off the bytes it still awaits first, victim by
--- victim in the order of their keys, and only the rest off its funded bytes. A victim's release is never recalled:
--- whatever it brings beyond what jobs still await is free.
-returnChunkReserve ∷ Job → Job
-returnChunkReserve j =
-  let (awaiting, rest) = shrink (jbChunkReserve j) (Map.toAscList (jbAwaiting j))
-      fromAwaited = jbChunkReserve j - rest
-   in j {jbAwaiting = Map.fromList awaiting, jbDeferred = jbDeferred j - fromAwaited, jbActive = jbActive j - rest, jbChunkReserve = 0}
+-- | Return part of a job's resident reservation (for a chunk now held, or for the record of a region that now has
+-- detail): off the bytes it still awaits first, victim by victim in the order of their keys, and only the rest off its
+-- funded bytes. A victim's release is never recalled: whatever it brings beyond what jobs still await is free.
+returnReserve ∷ Word64 → Job → Job
+returnReserve amount j =
+  let (awaiting, rest) = shrink amount (Map.toAscList (jbAwaiting j))
+      fromAwaited = amount - rest
+   in j {jbAwaiting = Map.fromList awaiting, jbDeferred = jbDeferred j - fromAwaited, jbActive = jbActive j - rest, jbReturned = jbReturned j + amount}
   where
     shrink n [] = ([], n)
     shrink 0 credits = (credits, 0)
@@ -1053,6 +1062,8 @@ data NewJob = NewJob
   , njAsks ∷ !Bool
   , njLoads ∷ !Bool
   , njChunk ∷ !Word64
+  , -- | The region's record, inside its resident reservation: reserved when it loads cells into a region with no detail.
+    njRecord ∷ !Word64
   }
 
 data UnitPlan = UnitPlan
@@ -1101,14 +1112,15 @@ planUnit m arena owner d@(RegionDemand region cover asks) = do
       then Right Nothing
       else do
         -- The region's record is charged with its first detail, so a job for the chunk alone reserves only the chunk.
+        let record = if not (coverageIsEmpty delta) && isNothing resident then regionMetadataBytes else 0
         cells ←
           if coverageIsEmpty delta
             then Right 0
             else do
               bytes ← maybe (Left (Invalid CostArithmetic)) Right (costBytes (reserveCost delta))
-              maybe (Left (Invalid CostArithmetic)) Right (checkedAdd bytes (if isNothing resident then regionMetadataBytes else 0))
+              maybe (Left (Invalid CostArithmetic)) Right (checkedAdd bytes record)
         need ← maybe (Left (Invalid CostArithmetic)) Right (checkedAdd cells chunkBytes)
-        Right (Just (NewJob delta need (scratchBytes (let (_, _, z) = limitExtent (mLimits m) in fromIntegral z) delta) asks loads chunkBytes))
+        Right (Just (NewJob delta need (scratchBytes (let (_, _, z) = limitExtent (mLimits m) in fromIntegral z) delta) asks loads chunkBytes record))
   pure (UnitPlan d (maybe True (not . Map.member owner . tgInterests) target) job)
 
 -- | The units, the funding of each new job (active bytes, deferred bytes and the
@@ -1163,9 +1175,9 @@ planAdmission m arena owner demands extras = do
     then Right ()
     else
       let (m1, _, _) = applyPlan m arena owner plan
-          before = ccTotal (cameraCharge m)
+          before = cameraTotal m
           stagingBefore = cameraStagingUsed m
-       in case [v | v ← admissionCheck m1, cameraOver v] of
+       in case [v | v ← chargeCheck m1, cameraOver v] of
             (CameraResidentOverShare used cap : _) → Left (Busy (BankFull ResidentBank cap before (used - min used before)))
             (CameraStagingOverShare used cap : _) → Left (Busy (BankFull StagingBank cap stagingBefore (used - min used stagingBefore)))
             _ → Right ()
@@ -1324,6 +1336,8 @@ applyPlan m arena owner (Plan units funding victims) =
                 , jbLoadsChunk = njLoads nj
                 , jbChunkReserve = njChunk nj
                 , jbChunkStaging = njChunk nj
+                , jbRecordReserve = njRecord nj
+                , jbReturned = 0
                 }
          in (mm {mNextJob = mNextJob mm + 1, mJobs = Map.insert jid job (mJobs mm)}, acc <> [(jid, region)])
       (m3, created) = foldl' allocate (m2, []) (zip newJobs funding)
@@ -1566,7 +1580,9 @@ dispatch m =
 -- no bytes from a completion that makes the chunk held, it is a contract failure. A job that loads the chunk while it is
 -- not held makes it held at the reported bytes, beside the region's detail; every other job's resident reservation for
 -- that chunk then returns (off its awaited bytes first), and the jobs that the step leaves unneeded end as any
--- unneeded job does. Each job's chunk figure in staging stays until that job ends.
+-- unneeded job does. Each job's chunk figure in staging stays until that job ends. A completion that gives the region
+-- its first detail returns, the same way, every other job's reservation for the region's record, so the record is
+-- charged once. Each return is independent of the other, and a cancelling job returns these and nothing else.
 completeJob ∷ Model → JobId → Cost → Word64 → Run
 completeJob m jid cost chunkReport = case Map.lookup jid (mJobs m) of
   Nothing → Left (Stale (UnknownJob jid))
@@ -1612,9 +1628,16 @@ completeJob m jid cost chunkReport = case Map.lookup jid (mJobs m) of
                 , coverageIsEmpty (inCoverage i) || maybe False (coverageSubset (inCoverage i) . rsCoverage) res
                 , not (inChunk i) || held
                 ]
-              -- No job holds a resident reservation for a chunk that is held.
+              firstDetail = loadsCells && isNothing (tgResident target)
+              -- No job holds a resident reservation for a chunk that is held, or for the record of a region with detail.
               returned j
-                | makesHeld && jbArena j == jbArena job && jbRegion j == jbRegion job && jbChunkReserve j > 0 = returnChunkReserve j
+                | jbArena j == jbArena job && jbRegion j == jbRegion job = returnRecord (returnChunk j)
+                | otherwise = j
+              returnChunk j
+                | makesHeld && jbChunkReserve j > 0 = returnReserve (jbChunkReserve j) j {jbChunkReserve = 0}
+                | otherwise = j
+              returnRecord j
+                | firstDetail && jbRecordReserve j > 0 = returnReserve (jbRecordReserve j) j {jbRecordReserve = 0}
                 | otherwise = j
               m1 =
                 m
@@ -1760,7 +1783,7 @@ protects h = hdKind h /= Copied
 -- Every bank total is /derived/ from the records ('bankLedger'); nothing stores or
 -- adjusts one. The rules a total must obey are defined once, here, and every
 -- transition is held to them: an admission, a hold and an owner's report are each
--- tested against the state they would produce ('admissionCheck', 'chargeCheck'), and
+-- tested against the state they would produce ('chargeCheck'), and
 -- 'step' refuses any transition whose result breaks them ('ChargeBreached'). The
 -- partition of each bank into an explicit reserve and a camera share, and the stored
 -- maximum of a region, are enforced nowhere else.
@@ -1780,55 +1803,43 @@ data ChargeViolation
     CameraStagingOverShare !Word64 !Word64
   deriving stock (Eq, Show)
 
--- | What the camera side keeps out of explicit reach in the resident bank: every held
--- region at its stored maximum (a pinned region can grow and cannot be evicted), the
--- reservations of camera work (jobs a camera admission created or shared: finite work,
--- but not reclaimable while queued or running, a job's chunk reservation included), and
--- the detail of each other region such a job is in, with each held chunk that a live
--- camera-work asking job keeps, also where a hold keeps the region's detail.
-data CameraCharge = CameraCharge
-  { ccHeld ∷ !Word64
-  , ccReserved ∷ !Word64
-  , ccDetail ∷ !Word64
-  }
-
--- | The part of a camera charge no other transition can raise; it is held under the
--- camera share at all times. The detail of a region can also grow when an explicit job
--- completes there, which is that request's own footprint, so admission (but not the
--- invariant) counts it too.
-ccStable ∷ CameraCharge → Word64
-ccStable c = ccHeld c + ccReserved c
-
-ccTotal ∷ CameraCharge → Word64
-ccTotal c = ccStable c + ccDetail c
-
-cameraCharge ∷ Model → CameraCharge
-cameraCharge m =
-  let storedMax = limitRegionStoredBytes (mLimits m)
-      held = heldKeys m
-      cameraJobs = [j | j ← Map.elems (mJobs m), jbCamera j]
-      inJob = Set.fromList [(jbArena j, jbRegion j) | j ← cameraJobs, not (Set.member (jbArena j, jbRegion j) held)]
-      keptChunks = Set.fromList [(jbArena j, jbRegion j) | j ← cameraJobs, liveJob j, jbAsks j]
-      detail key = maybe 0 rsBytes (Map.lookup key (mTargets m) >>= tgResident)
-   in CameraCharge
-        { ccHeld = storedMax * fromIntegral (Set.size held)
-        , ccReserved = sum [jbActive j + jbDeferred j | j ← cameraJobs]
-        , ccDetail = sum (map detail (Set.toList inJob)) + sum [maybe 0 chBytes (chunkOf m key) | key ← Set.toList keptChunks]
-        }
-
--- | What the camera side keeps out of explicit reach in the resident bank, by part: every held region at its stored
--- maximum, the reservations of camera work (jobs a camera admission created or shared), and the detail of each other
--- region camera work is in with the held chunks camera-work asking jobs keep. The first two are within the camera
--- share in every state; the third is counted only when a camera admission is planned and a hold is acquired.
+-- | What the camera side keeps out of explicit reach in the resident bank, by part; their sum is within the camera
+-- share in every state ('chargeCheck'), so 'modelInvariants' checks it after every step.
+--
+-- * Every region that is held, or that a camera job is in (a job a camera admission created or came to share, from
+--   then until it completes, fails, is dropped or is acknowledged), at its stored maximum
+--   ('limitRegionStoredBytes'), once each: such a region can grow and cannot be evicted.
+-- * The resident reservations of camera jobs, their chunk reservations included, less one region record
+--   ('regionMetadataBytes') for each region in which a camera job reserves one: the region's stored maximum already
+--   holds it. A region's record is charged once: when the region gets its first detail, every job there returns its
+--   reservation for it.
+-- * Each held chunk that a live camera job which asked for it keeps, at the bytes it is charged.
+--
+-- Only a camera admission and the acquisition of a protecting hold raise it, and each is refused (busy) when the
+-- state it would produce takes the count past the share.
 data CameraCount = CameraCount
-  { cameraHeldBytes ∷ !Word64
+  { cameraRegionBytes ∷ !Word64
   , cameraReservedBytes ∷ !Word64
-  , cameraDetailBytes ∷ !Word64
+  , cameraChunkBytes ∷ !Word64
   }
   deriving stock (Eq, Show)
 
 modelCameraCount ∷ Model → CameraCount
-modelCameraCount m = let c = cameraCharge m in CameraCount (ccHeld c) (ccReserved c) (ccDetail c)
+modelCameraCount m =
+  let storedMax = limitRegionStoredBytes (mLimits m)
+      cameraJobs = [j | j ← Map.elems (mJobs m), jbCamera j]
+      regions = heldKeys m <> Set.fromList [(jbArena j, jbRegion j) | j ← cameraJobs]
+      records = Set.fromList [(jbArena j, jbRegion j) | j ← cameraJobs, jbRecordReserve j > 0]
+      keptChunks = Set.fromList [(jbArena j, jbRegion j) | j ← cameraJobs, liveJob j, jbAsks j]
+   in CameraCount
+        { cameraRegionBytes = storedMax * fromIntegral (Set.size regions)
+        , cameraReservedBytes = sum [jbActive j + jbDeferred j | j ← cameraJobs] - regionMetadataBytes * fromIntegral (Set.size records)
+        , cameraChunkBytes = sum [maybe 0 chBytes (chunkOf m key) | key ← Set.toList keptChunks]
+        }
+
+-- | The camera's count, all three parts.
+cameraTotal ∷ Model → Word64
+cameraTotal m = let CameraCount r q c = modelCameraCount m in r + q + c
 
 -- | The resident camera share: the bank less the most an explicit request may need.
 cameraResidentCap ∷ Model → Word64
@@ -1861,17 +1872,11 @@ chargeCheck m =
   [BankOverLimit b (ledgerOccupied l + ledgerReserved l) (ledgerLimit l) | b ← allBanks, let l = bankLedger m b, ledgerOccupied l + ledgerReserved l > ledgerLimit l]
     <> [SlotOverLimit s (slotInUse m s) (limitSlot (mLimits m) s) | s ← [LoadJobSlot, CommandSlot, ViewPinSlot], slotInUse m s > limitSlot (mLimits m) s]
     <> [RegionOverMaximum k (rsBytes r) storedMax | (k, r) ← residentTargets m, rsBytes r > storedMax]
-    <> [CameraResidentOverShare (ccStable cc) (cameraResidentCap m) | ccStable cc > cameraResidentCap m]
+    <> [CameraResidentOverShare camera (cameraResidentCap m) | camera > cameraResidentCap m]
     <> [CameraStagingOverShare (cameraStagingUsed m) (cameraStagingCap m) | cameraStagingUsed m > cameraStagingCap m]
   where
     storedMax = limitRegionStoredBytes (mLimits m)
-    cc = cameraCharge m
-
--- | The same rules for a state an admission would produce, which also count the detail
--- of the regions camera jobs enter.
-admissionCheck ∷ Model → [ChargeViolation]
-admissionCheck m =
-  chargeCheck m <> [CameraResidentOverShare (ccTotal (cameraCharge m)) (cameraResidentCap m) | ccTotal (cameraCharge m) > cameraResidentCap m, ccStable (cameraCharge m) <= cameraResidentCap m]
+    camera = cameraTotal m
 
 acquireHold ∷ Model → HoldId → ArenaId → HoldKind → [RegionCoord] → Run
 acquireHold m h a kind regions = do
@@ -1906,12 +1911,12 @@ acquireHold m h a kind regions = do
       staging = bankLedger m StagingBank
       held' = Hold a kind regions
       mHeld = m {mHolds = Map.insert h held' (mHolds m)}
-      before = ccTotal (cameraCharge m)
+      before = cameraTotal m
   -- A held region can grow while it is pinned, so it is charged at its stored maximum
   -- from the moment it is held, together with the camera's jobs in flight: pins can
   -- never take the room an explicit request may need, however they are re-acquired.
   -- A copied borrow pins no resident detail, so this does not apply to it.
-  case [v | protects held', v@(CameraResidentOverShare _ _) ← admissionCheck mHeld] of
+  case [v | protects held', v@(CameraResidentOverShare _ _) ← chargeCheck mHeld] of
     (CameraResidentOverShare used cap : _) → Left (Busy (BankFull ResidentBank cap before (used - min used before)))
     _ → Right ()
   case kind of
@@ -2026,6 +2031,16 @@ modelInvariants m =
       | (i, j) ← Map.toList (mJobs m)
       , jbChunkReserve j > 0
       , isJust (chunkOf m (jbArena j, jbRegion j))
+      ]
+    , [ "job " <> show i <> " holds a resident reservation for the record of " <> show (jbArena j, jbRegion j) <> ", which has detail"
+      | (i, j) ← Map.toList (mJobs m)
+      , jbRecordReserve j > 0
+      , isJust (Map.lookup (jbArena j, jbRegion j) (mTargets m) >>= tgResident)
+      ]
+    , [ "job " <> show i <> " reserves " <> show (jbRecordReserve j) <> " resident bytes for its region's record, not the record or nothing"
+      | (i, j) ← Map.toList (mJobs m)
+      , jbRecordReserve j /= 0
+      , jbRecordReserve j /= regionMetadataBytes || coverageIsEmpty (jbCoverage j) || jbChunkReserve j + jbRecordReserve j > jbActive j + jbDeferred j
       ]
     , [ "job " <> show i <> " reserves " <> show (jbChunkReserve j) <> " resident bytes for a chunk it does not load"
       | (i, j) ← Map.toList (mJobs m)

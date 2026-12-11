@@ -21,6 +21,7 @@ module Test.TerrainRuntime.Oracle (spec) where
 import Control.Concurrent.STM (atomically, check, readTVar)
 import Control.Exception (finally)
 import Control.Monad (forM_, void)
+import Data.IORef (atomicModifyIORef', newIORef, writeIORef)
 import Data.List (isInfixOf, sort)
 import Data.Maybe (isNothing)
 import Data.Word (Word64)
@@ -64,6 +65,28 @@ chargingJobsWhere selects resident scratch c =
 -- | Every job charged no more than the given amounts.
 chargingJobs ∷ Word64 → Word64 → Charged → Charged
 chargingJobs = chargingJobsWhere (const True)
+
+-- | The default limits with one load-job slot and a chunk figure of zero.
+oneLoadSpec ∷ LimitsSpec
+oneLoadSpec =
+  LimitsSpec
+    { specResidentBytes = 256 * mib
+    , specEditBytes = 64 * mib
+    , specStagingBytes = 128 * mib
+    , specLoadJobs = 1
+    , specQueuedCommands = 256
+    , specPinsPerView = 2
+    , specAgingQuanta = 8
+    , specQueryRegions = 257
+    , specExtentX = 16
+    , specExtentY = 16
+    , specExtentZ = 32
+    , specHoldRegions = 256
+    , specCameraRegions = 16384
+    , specChunkBytes = 0
+    }
+  where
+    mib = 1024 * 1024
 
 mentions ∷ String → [String] → Bool
 mentions needle = any (needle `isInfixOf`)
@@ -243,6 +266,61 @@ spec = describe "The accounting oracle and its controls" $ do
         let waiting = [hjJob j | j ← heldJobs held, hjSlots j == 0]
         mentions "resident reservation" (disagreements held (chargingJobsWhere ((`elem` waiting) . cjJob) 403 1200 charged)) `shouldBe` True
         mentions "scratch" (disagreements held (chargingJobsWhere ((`elem` waiting) . cjJob) 404 1199 charged)) `shouldBe` True
+
+  -- A job is held to its grant less the reservations the model has returned to it, both read
+  -- from the model. With one load-job slot the owner runs one job at a time, so a second job
+  -- of a region is still outstanding when the first one's report reaches the model.
+  describe "a reservation the model returns" $ do
+    let oneLoad = defaultConfig {configLimits = either (error . show) id (mkLimits oneLoadSpec)}
+        -- the owner is held at the next load job of the stage it is at: 1 the first gate, 2 the second
+        withStaged act = do
+          first <- newGate
+          second <- newGate
+          stage <- newIORef (0 ∷ Int)
+          let staged = Probe $ \point → case point of
+                PointJob {} → do
+                  s <- atomicModifyIORef' stage (\k → (0, k))
+                  case s of
+                    1 → probePoint (gatedProbe (const True) first) point
+                    2 → probePoint (gatedProbe (const True) second) point
+                    _ → pure ()
+                _ → pure ()
+          withServiceUsing oneLoad alwaysAdmitting staged $ \svc → (\a → a `finally` (openGate first >> openGate second)) $ do
+            client <- okOf (registerClient svc)
+            lease <- okOf (openArena svc client "main" soilOverStone) >>= await svc >>= expectSuccess
+            act svc lease (writeIORef stage) (first, second)
+    it "charges the second of two one-cell jobs in a fresh region 148 against its grant of 404 once the first completes, and passes" $
+      withStaged $ \svc lease setStage (first, second) → do
+        hostA <- newHost True
+        hostB <- newHost True
+        setStage 1
+        _ <- okOf (cellWith svc (hostEndpoint svc Nothing hostA) lease (tile 1 1 1))
+        awaitReached first
+        _ <- okOf (cellWith svc (hostEndpoint svc Nothing hostB) lease (tile 2 1 1))
+        setStage 2
+        openGate first
+        -- the owner is held at the second job: the first one's report has reached the model (it
+        -- held the one slot until then), its reply is not yet settled
+        awaitReached second
+        (_, held, charged) <- look svc
+        [(hjGrantedResident j, cjResident x, cjReturned x) | j ← heldJobs held, x ← cJobs charged, cjJob x == hjJob j] `shouldBe` [(404, 148, 256)]
+        disagreements held charged `shouldBe` []
+        openGate second
+        void (waitFor (settledSTM hostA))
+        void (waitFor (settledSTM hostB))
+    it "fails the comparison for a job granted 148 in a region with detail, returned nothing, and charged 147" $
+      withStaged $ \svc lease setStage (first, _) → do
+        _ <- readCell svc lease (tile 1 1 1)
+        host <- newHost True
+        setStage 1
+        _ <- okOf (cellWith svc (hostEndpoint svc Nothing host) lease (tile 2 1 1))
+        awaitReached first
+        (_, held, charged) <- look svc
+        [(hjGrantedResident j, cjResident x, cjReturned x) | j ← heldJobs held, x ← cJobs charged, cjJob x == hjJob j] `shouldBe` [(148, 148, 0)]
+        disagreements held charged `shouldBe` []
+        mentions "resident reservation (as granted" (disagreements held (chargingJobs 147 1200 charged)) `shouldBe` True
+        openGate first
+        void (waitFor (settledSTM host))
 
   -- A borrow's hold names the regions its snapshot covers, and a view's description the
   -- regions its accepted demand describes: both are read from what the service handed out
