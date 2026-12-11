@@ -119,6 +119,20 @@ spec = describe "Storage backend: queue, workers and lifetime" $ do
       evs ← events probe
       [n | OpWorkerStart n ← evs] `shouldBe` [2, 1]
 
+  it "closes admission when the caller closes the worker group it lent while the storage scope is open" $
+    withWorkerGroup $ \group → do
+      bank ← either (fail . show) pure (A.mkEditBankConfig A.defaultEditBankSpec)
+      admission ← newTVarIO (A.newAdmission bank)
+      cfg ← either (fail . show) pure (mkStorageConfig defaultQualified minHeadroomBytes)
+      sn ← withStorageService (StoragePorts admission group quietLogger productionSeam cfg) $ \svc → do
+        -- the close stops both workers through their stop tokens and waits for them; read while the scope is open
+        _ ← closeWorkerGroup group
+        atomically (snapshotOf svc)
+      -- both workers are gone, and their guard closed admission with the fixed reason
+      snWorkers sn `shouldBe` 0
+      snAdmissionOpen sn `shouldBe` False
+      snStopReason sn `shouldBe` Just "a storage worker ended"
+
   it "serves explicit work first, maintenance after a bounded run of it and camera last, with none starved" $
     withEnv $ \env → do
       b ← openBacking env ident (hCfg h0)

@@ -801,12 +801,26 @@ startWorkers svc group = do
         StartupFailed _ _ → throwIO (WorkerNotStarted "storage worker startup failed")
         StartRejected _ → throwIO (WorkerNotStarted "storage worker group is closed")
 
+-- | A storage worker. Its scoped startup registers THE ONE GUARD before the worker is acknowledged: the release runs
+-- on every exit of the worker after it (an exception, a cancellation before or after 'workerLoop' takes its mask, a
+-- return through the stop token), before the worker's completion is published, and in one transaction counts the
+-- worker gone and, if admission is still open, closes it ('workerGone'). A failure before the guard is registered
+-- (at 'OpWorkerStart') is construction failure, which 'startWorkers' rolls back.
 workerDef ∷ StorageService → Int → WorkerDefinition ()
 workerDef svc n =
   workerDefinition
     (T.pack ("terrain-storage-io-" <> show n))
-    (\_ → allocResource (seamBefore (svSeam svc) (OpWorkerStart n) >> atomically (modifyTVar' (svState svc) (\s → s {stWorkers = stWorkers s + 1}))) (\_ → atomically (modifyTVar' (svState svc) (\s → s {stWorkers = stWorkers s - 1})) >> seamBefore (svSeam svc) (OpWorkerStop n)))
+    (\_ → allocResource (seamBefore (svSeam svc) (OpWorkerStart n) >> atomically (modifyTVar' (svState svc) (\s → s {stWorkers = stWorkers s + 1}))) (\_ → uninterruptibleMask_ (atomically (workerGone svc)) >> seamBefore (svSeam svc) (OpWorkerStop n)))
     (\token () → workerLoop svc token)
+
+-- | The guard of a worker that is gone: one fewer worker, and admission open over it closes, keeping the first reason
+-- recorded, or \"a storage worker ended\" when none was. Where admission is already closed (the drain, the start's
+-- rollback, an earlier stop) nothing else changes, the reason included.
+workerGone ∷ StorageService → STM ()
+workerGone svc = do
+  modifyTVar' (svState svc) (\s → s {stWorkers = stWorkers s - 1})
+  open ← (== Running) . stPhase <$> readTVar (svState svc)
+  when open (stopService svc "a storage worker ended")
 
 -- | Close admission, withdraw what is queued, close every backing and stop the
 -- workers. Returns a cancellation that arrived during the drain, to deliver after
@@ -1007,8 +1021,9 @@ keepEvidence svc label notes = do
           Right g → let k = Kept label n g in k `seq` modifyTVar' (svState svc) (\t → t {stEvidence = forceSpine (stEvidence t <> [k])})
     dropOne = modifyTVar' (svState svc) (\t → t {stEvidenceDropped = stEvidenceDropped t + 1})
 
--- | THE ONE STOP of the service for every way a worker can end other than the cooperative stop its token carries
--- (a defect, a cancellation delivered at any point of its loop, a remembered cancellation delivered after a job):
+-- | THE ONE STOP of the service, run by a worker's loop for every way out of it other than the cooperative stop its
+-- token carries (a defect, a cancellation delivered at any point of its loop, a remembered cancellation delivered
+-- after a job), and by the worker's guard ('workerGone') for any exit that leaves admission open:
 -- admission closes, queued work settles as cancelled, running work is asked to stop, and the reason is recorded
 -- (the first one wins). A worker that is gone while admission is open would accept tickets nobody runs.
 stopService ∷ StorageService → Text → STM ()
@@ -1599,8 +1614,9 @@ awaitDispatch svc seen unfunded = do
 
 -- | The worker. The cooperative stop its token carries is the ONLY normal way out; every other way out (an exception
 -- out of the dispatch wait, a cancellation or a defect out of a job, a remembered cancellation delivered after a job
--- that had finished) runs the one 'stopService' first and then propagates: admission never stays open over a worker
--- that is gone.
+-- that had finished) runs the one 'stopService' first, recording the exception as the reason, and then propagates.
+-- What the loop cannot see (a cancellation before its mask, a return through the stop token while admission is open)
+-- is the worker's guard's ('workerDef'): admission never stays open over a worker that is gone.
 workerLoop ∷ StorageService → StopToken → IO ()
 workerLoop svc token = mask_ $ do
   r ← tryWithContext loop ∷ IO (Either (ExceptionWithContext SomeException) ())
