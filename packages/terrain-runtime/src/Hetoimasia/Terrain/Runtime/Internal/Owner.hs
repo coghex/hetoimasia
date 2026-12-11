@@ -1036,7 +1036,7 @@ delivered svc key gathered = (case key of GatherRequest rid → probe svc (Point
             FunctionSource (GenSource source _ chunks) → do
               held <- atomically (readTVar chunks)
               let withArrival = maybe id holdChunk (Map.lookup region (genArrived held)) (genHeld held)
-                  sky = maybe SkyNotNeeded SkyAt (Map.lookup jid (stateJobSky st))
+                  sky = maybe SkyNotNeeded SkyAt (R.jobSky jid (stateModel st))
               evaluate (runGeneratedJob (withSkyLevel (skyLevelOf source sky) (holding source withArrival)) changes (arenaPalette arena) (arenaResident arena) region cover)
           Nothing → pure (Left "arena closed while its load ran")
         _ <- pure revision

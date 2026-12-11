@@ -46,6 +46,8 @@ module Hetoimasia.Terrain.Internal.Residency.Model
   , JobPhase (..)
   , JobInfo (..)
   , modelJobs
+  , noteJobSky
+  , jobSky
   , InterestInfo (..)
   , modelInterests
   , ViewInfo (..)
@@ -66,6 +68,7 @@ import Data.Either (isRight)
 import Data.Maybe (fromMaybe, isJust, isNothing, listToMaybe)
 import Data.Set (Set)
 import qualified Data.Set as Set
+import Data.Int (Int64)
 import Data.Word (Word64)
 import Hetoimasia.Terrain.Coordinate (RegionCoord, TileCoord, composeTile, decomposeTile, mkLocalCoord)
 import Hetoimasia.Terrain.Internal.Residency.Coverage
@@ -457,8 +460,15 @@ data Job = Job
     jbRecordReserve ∷ !Word64
   , -- | The resident bytes the model has returned to the job since its admission: its record and chunk reservations.
     jbReturned ∷ !Word64
+  , -- | The sky level a function arena's read asked for the column of the job's cells, kept from the job's creation to its end
+    -- ('noteJobSky'); 'noJobSky' for a job created for a read that needed none. One word of the record; no figure counts it.
+    jbSky ∷ {-# UNPACK #-} !Int64
   }
   deriving stock (Eq, Show)
+
+-- | A job's sky level when it has none: below every level a source can state.
+noJobSky ∷ Int64
+noJobSky = minBound
 
 data EditReservation = EditReservation
   { -- | The regions the edit changes, each with the cells it writes there.
@@ -687,6 +697,16 @@ modelJobs m =
       JobCancelling → JobCancellingPhase
       JobPending | jbDeferred j > 0 → JobWaiting
       JobPending → JobQueued
+
+-- | Keep a sky level in a job's record until the job ends. A job the model no longer holds is left as it is.
+noteJobSky ∷ JobId → Int64 → Model → Model
+noteJobSky jid level m = m {mJobs = Map.adjust (\j → j {jbSky = level}) jid (mJobs m)}
+
+-- | The sky level a job keeps, if it keeps one.
+jobSky ∷ JobId → Model → Maybe Int64
+jobSky jid m = case Map.lookup jid (mJobs m) of
+  Just j | jbSky j /= noJobSky → Just (jbSky j)
+  _ → Nothing
 
 data InterestInfo = InterestInfo
   { interestOwner ∷ !Owner
@@ -1338,6 +1358,7 @@ applyPlan m arena owner (Plan units funding victims) =
                 , jbChunkStaging = njChunk nj
                 , jbRecordReserve = njRecord nj
                 , jbReturned = 0
+                , jbSky = noJobSky
                 }
          in (mm {mNextJob = mNextJob mm + 1, mJobs = Map.insert jid job (mJobs mm)}, acc <> [(jid, region)])
       (m3, created) = foldl' allocate (m2, []) (zip newJobs funding)

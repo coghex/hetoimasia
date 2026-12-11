@@ -1818,9 +1818,6 @@ data St = St
     -- owner (a job takes the chunk, or ends) and by the transaction that lets go of a call after the close; the chunk is discarded
     -- when the last of them ends without publishing it.
     stateTakers ∷ !(Map RegionKey (Set JobId))
-  , -- | The sky level a load job created for a function arena's read keeps, for the column of its cells, from the job's creation to
-    -- its end; a job with none here was created for a read that needed none.
-    stateJobSky ∷ !(Map JobId Int64)
   , -- | The next store-identity source serial (one per open: a page of an older
     -- incarnation can never be read as a page of a newer one).
     stateNextSource ∷ !Word64
@@ -1881,7 +1878,6 @@ initialState config limits =
     , stateLoadJobs = Map.empty
     , stateCalls = Map.empty
     , stateTakers = Map.empty
-    , stateJobSky = Map.empty
     , stateNextSource = 1
     }
   where

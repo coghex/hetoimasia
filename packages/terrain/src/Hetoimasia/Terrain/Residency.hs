@@ -257,6 +257,8 @@ module Hetoimasia.Terrain.Residency
   , JobPhase (..)
   , JobInfo (..)
   , modelJobs
+  , noteJobSky
+  , jobSky
   , InterestInfo (..)
   , modelInterests
   , ViewInfo (..)

@@ -231,8 +231,6 @@ applyEvent svc event = do
             -- account returns when its retirement completes, not before
           , stateCompileUse = stateCompileUse st - min (stateCompileUse st) (sum [arenaShared a | aid ← R.reportSettled report, Just a ← [Map.lookup aid (stateRetiring st)]])
           , stateWork = syncWork model (stateWork st)
-            -- a job's sky level is kept until the job ends: the model no longer holds a job that has
-          , stateJobSky = if Map.null (stateJobSky st) then stateJobSky st else Map.restrictKeys (stateJobSky st) (Set.fromList (map R.jobId (R.modelJobs model)))
           }
       pure outcome
 
@@ -449,12 +447,12 @@ functionDemands source = \case
 functionArena ∷ Arena → Bool
 functionArena = isJust . arenaGenerator
 
--- | Keep, for each load job a function arena's read created, the sky level the read's caller asked, from the job's creation to
--- its end.
+-- | Keep, in the record of each load job a function arena's read created, the sky level the read's caller asked, from the job's
+-- creation to its end ('R.noteJobSky').
 noteJobSkies ∷ Service → Cmd → R.Report → STM ()
 noteJobSkies svc cmd report = case (skyOf cmd, R.reportDecision report) of
   (SkyAt level, R.Accepted admission) | not (null (R.admissionJobs admission)) →
-    modifySt svc (\st → st {stateJobSky = foldr (\(jid, _) → Map.insert jid level) (stateJobSky st) (R.admissionJobs admission)})
+    modifySt svc (\st → st {stateModel = foldr (\(jid, _) → R.noteJobSky jid level) (stateModel st) (R.admissionJobs admission)})
   _ → pure ()
   where
     skyOf = \case
