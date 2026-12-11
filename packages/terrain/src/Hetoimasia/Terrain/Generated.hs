@@ -50,10 +50,20 @@
 -- limit untouched ground only: a change above the highest level or the sky level, and a removal below the lowest level, read
 -- back as changed. See "Hetoimasia.Terrain.Query" for what each read asks for.
 --
+-- == A service's reads
+--
+-- A service that answers reads for callers and holds their chunks reads with what it was told rather than calling the functions
+-- again: 'readsSky' says whether a read of a column's levels can depend on the column's sky level, 'askedChunks' which chunks
+-- the read asks for given that level, and 'withSkyLevel' reads a held source with the level supplied, never calling the sky-level
+-- function. 'materializeReusing' materializes over such a source and keeps the detail already resident as it is, reading the
+-- source only for the levels no segment holds, so a load needs no chunk its own levels do not. 'dropChunk' stops holding one
+-- chunk. None of them changes an answer the reads above give.
+--
 -- State, ownership and lifetime: none. Every value is immutable and every function pure; the caller owns the 'Chunks' it holds,
 -- and a chunk is held only by the source that packed it: every source, packed chunk, set of held chunks and held source carries
 -- the type parameter @s@ that 'withGenerated' makes fresh for each source, so a chunk of one source does not type-check against
--- another. A source lives as long as the continuation 'withGenerated' runs.
+-- another. A source lives as long as something holds it: a caller that keeps one past the continuation hides its brand in an
+-- existential, and the chunks it keeps with it carry the same brand.
 module Hetoimasia.Terrain.Generated
   ( -- * What a generator names
     GeneratedShape (..)
