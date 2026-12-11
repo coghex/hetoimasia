@@ -146,18 +146,32 @@ spec = describe "Camera work and the explicit reserve" $ do
 
   it "counts the held chunk a camera job that asked for it keeps once explicit work made it held, and the count does not rise" $ do
     m0 ← opened chunky
-    (m1, _) ← view m0 v1 [chunkDemand r0 c0]
-    j ← onlyJobOf m1
-    let counted = total m1
-    (m2, a) ← stepOk m1 (query 1 [chunkDemand r0 c1])
+    -- An explicit cell job in a fresh region, and an explicit job for the chunk alone (its cell is being loaded).
+    (m1, p) ← stepOk m0 (query 1 [demand r0 c0])
+    (m2, a) ← stepOk m1 (query 2 [chunkDemand r0 c0])
     e ← onlyJob a
-    m3 ← dispatchUntil m2 e
-    (m4, _) ← stepOk m3 (JobCompleted e (honestCostOf m3 e) 300)
-    (m5, _) ← withdraw m4 1
-    x ← jobInfo m5 j
+    fmap (\x → (coverageIsEmpty (jobCoverage x), jobLoadsChunk x)) (jobInfo m2 e) `shouldReturn` (True, True)
+    -- The view's job loads its cell, the region's record and the chunk (and the view shares the chunk's loader).
+    (m3, _) ← view m2 v1 [chunkDemand r0 c1]
+    j ← case [jobId x | x ← modelJobs m3, jobId x `notElem` (e : map fst (admissionJobs (admission p)))] of
+      [x] → pure x
+      other → expectationFailure ("expected one camera job, got " <> show other) >> fail "no camera job"
+    reservationOf m3 j `shouldReturn` 404 + 400
+    let counted = total m3
+    m4 ← dispatchUntil m3 e
+    (m5, _) ← stepOk m4 (JobCompleted e (Cost 0 0 0) 300)
+    -- The chunk is held and the region still has no detail: the view's job returns the chunk figure and keeps the record.
+    x0 ← jobInfo m5 j
+    (jobActive x0 + jobDeferred x0, jobReturned x0) `shouldBe` (404, 400)
+    (m6, _) ← withdraw m5 2
+    x ← jobInfo m6 j
     (jobPhase x /= JobCancellingPhase, jobAsksChunk x) `shouldBe` (True, True)
-    modelCameraCount m5 `shouldBe` CameraCount 1584 148 300
-    total m5 `shouldSatisfy` (<= counted)
+    modelCameraCount m6 `shouldBe` CameraCount 1584 148 300
+    total m6 `shouldSatisfy` (<= counted)
+    -- The record it kept covers its region's first detail.
+    m7 ← dispatchUntil m6 j
+    _ ← complete m7 j
+    pure ()
 
 -- ---------------------------------------------------------------------------
 -- Fixtures
