@@ -120,8 +120,15 @@ reading = do
       (_, lease) ← openGenerated svc rig "main"
       runsOf <$> readColumn svc lease (column 2 0) (range (-4) 100) `shouldReturn` expectedRuns 2 0 (-4) 100
       Set.fromList <$> chunkCalls rig `shouldReturn` Set.fromList [region 0 0 0, region 0 0 1]
-      -- the largest range under the default limits
-      runsOf <$> readColumn svc lease (column 5 5) (range (-4096) 4096) `shouldReturn` expectedRuns 5 5 (-4096) 4096
+      settleChecks svc
+    -- the largest range under the default limits, starting one level into a chunk and wholly below the sky: it generates every
+    -- one of the 257 chunks it meets
+    rigT ← newRig
+    withRigService rigT defaultConfig $ \svc → do
+      client ← okOf (registerClient svc)
+      tall ← okOf (openGeneratedArena svc client "tall" ((generator rigT) {genHighest = 8193, genSkyLevel = \_ → 8193})) >>= await svc >>= expectSuccess
+      runsOf <$> readColumn svc tall (column 5 5) (range 1 8193) `shouldReturn` expectedRuns 5 5 1 8193
+      Set.fromList <$> chunkCalls rigT `shouldReturn` Set.fromList [region 0 0 z | z ← [0 .. 256]]
       settleChecks svc
     let oneRun = defaultConfig {configQueryLimits = Q.defaultQueryLimits {Q.limitReturnedRuns = 1}}
     rig1 ← newRig
