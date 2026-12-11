@@ -64,6 +64,7 @@ import Data.Maybe (isJust)
 import Data.Text (Text)
 import Hetoimasia.Terrain.Cell (Cell, Column (..), ZRange)
 import Hetoimasia.Terrain.Coordinate (RegionCoord)
+import Data.Functor ((<&>))
 import Hetoimasia.Terrain.Runtime.Internal.Core
 import Hetoimasia.Terrain.Runtime.Internal.Types
 import Hetoimasia.Terrain.Runtime.Receipt (OperationId, ReceiptRequest)
@@ -208,9 +209,12 @@ columnWith svc ep lease column range
 -- to return (@noRuns@), the levels below the stated lowest already take it past the limit.
 readSkyOf ∷ Service → ArenaLease → Column → Cmd → Integer → Integer → Bool → IO (Either Failure ReadSky)
 readSkyOf svc lease column cmd lo hi noRuns = do
-  ground ← atomically $ do
-    st ← readSt svc
-    pure $ case leaseOf svc lease st of
+  ground ← atomically $
+    -- a submission every read would be refused (the service or its session closed, an identity exhausted) calls nothing of the
+    -- game: admission refuses it
+    admissible svc <&> \case
+     Left _ → Nothing
+     Right st → case leaseOf svc lease st of
       Right (_, ls) | Just arena ← Map.lookup (leaseArena ls) (stateArenas st), Just generator ← arenaGenerator arena →
         case (generator, demandsOf (FunctionSource generator) cmd) of
           -- a demand the model refuses whatever it asks of chunks (a cell outside the extent, more regions than a read may name)

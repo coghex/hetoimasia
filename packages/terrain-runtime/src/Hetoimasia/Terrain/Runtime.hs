@@ -422,17 +422,16 @@ withTerrainService config ports body = do
     -- the start's own wait is interruptible, and the foundation's start drains a
     -- worker it could not acknowledge before it propagates.
     mask $ \restore → do
-      -- THE GENERATION WORKERS START FIRST, under the owner's supervision and policy, each through its startup to its
-      -- acknowledgement (its guard is registered by then). One that exits before it acknowledges, or an owner that cannot
-      -- start, fails the construction: the service is closed and every worker started is stopped and joined.
-      workers <- startWorkers svc [0 .. configGenerationWorkers config - 1] []
+      -- THE OWNER STARTS FIRST, then the generation workers, each under the owner's supervision and policy and through its
+      -- startup to its acknowledgement (its guard is registered by then). A worker that exits before it acknowledges fails the
+      -- construction: the service is closed, and the owner and every worker started are stopped and joined.
       started <- try (superviseOwner (portSupervisor ports) (ownerDefinition svc))
       owner <- case started of
         Left (failure ∷ SomeException) → do
           atomically (modifySt svc (\st → st {stateOwner = OwnerStopped}))
-          abandon svc workers
           throwIO failure
         Right control → pure control
+      workers <- startWorkers svc owner [0 .. configGenerationWorkers config - 1] []
       -- The body runs to its end or its failure; the drain then runs whatever
       -- happened. The body's own failure, with its context, is the one that
       -- propagates; an interruption received while draining is delivered after it.
@@ -452,20 +451,21 @@ withTerrainService config ports body = do
     -- outstanding. There is no deadline and no detach. Any exception received
     -- while waiting, of whatever type (a cancellation can deliver any), is
     -- remembered with its context, not obeyed, and returned.
-    startWorkers _ [] started = pure (reverse started)
-    startWorkers svc (index : rest) started =
+    startWorkers _ _ [] started = pure (reverse started)
+    startWorkers svc owner (index : rest) started =
       try (superviseOwner (portSupervisor ports) (generationDefinition svc index)) >>= \case
         Left (failure ∷ SomeException) → do
-          atomically (modifySt svc (\st → st {stateOwner = OwnerStopped}))
-          abandon svc started
+          abandon svc owner started
           throwIO failure
-        Right control → startWorkers svc rest (control : started)
-    -- A construction that fails closes the service, and stops and joins the workers it started. The join is the drain's: an
-    -- exception received while it waits is not obeyed, so the construction's failure propagates only once they have ended.
-    abandon svc workers = do
+        Right control → startWorkers svc owner rest (control : started)
+    -- A construction that fails after the owner started closes the service, and stops and joins the owner and the workers it
+    -- started. The join is the drain's: an exception received while it waits is not obeyed, so the construction's failure
+    -- propagates only once they have ended.
+    abandon svc owner workers = do
       atomically (closeServiceSTM svc)
+      stopOwner owner
       mapM_ stopOwner workers
-      void (protectedWait (mapM_ awaitOwnerEnd workers) Nothing)
+      void (protectedWait (awaitOwnerEnd owner >> mapM_ awaitOwnerEnd workers) Nothing)
     -- The scope's end waits for the generation workers, each of which ends after the call it runs returns, but never for a
     -- caller's own sky-level call: that runs on the caller's thread.
     drain svc owner workers = do

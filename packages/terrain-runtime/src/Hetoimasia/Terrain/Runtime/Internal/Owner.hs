@@ -834,6 +834,8 @@ regatherJob svc jid = do
 chunkFor ∷ Service → R.JobId → R.RegionKey → Generator → STM (R.Coverage → Either String (Maybe R.Coverage))
 chunkFor svc jid key@(_, region) generator@(GenSource _ _ chunks) = do
   st <- readSt svc
+  -- a call is created only while the service admits, its parent session included
+  open <- either (const False) (const True) <$> admitting svc
   arrived <- Map.member region . genArrived <$> readTVar chunks
   case () of
    _
@@ -845,7 +847,7 @@ chunkFor svc jid key@(_, region) generator@(GenSource _ _ chunks) = do
     | arrived → do
         modifySt svc (\cur → cur {stateTakers = Map.insertWith Set.union key (Set.singleton jid) (stateTakers cur)})
         pure (Right . Just)
-    | statePhase st == Running → do
+    | open → do
         modifySt svc (\cur → cur {stateCalls = Map.insert key (CallRec generator CallUnclaimed (Set.singleton jid)) (stateCalls cur)})
         pure (const (Right Nothing))
     | otherwise → pure (const (Left "the service closed before a chunk's call was made"))

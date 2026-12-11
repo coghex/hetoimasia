@@ -65,11 +65,11 @@ generationDefinition svc index = workerDefinition (Text.pack ("terrain.runtime.g
             Nothing → pure ()
             Just (key, generator) → packCall svc index key generator >> loop
 
--- | Claim the first call no worker has claimed, in a transaction that finds the service open; retry while there is none.
+-- | Claim the first call no worker has claimed, in a transaction that finds the service open, its parent session included (a
+-- call left unclaimed is the closing transaction's to settle); retry while there is none.
 claimSTM ∷ Service → Int → STM (RegionKey, Generator)
 claimSTM svc index = do
-  st ← readSt svc
-  check (statePhase st == Running)
+  st ← admitting svc >>= either (const retry) pure
   case [(key, call) | (key, call) ← Map.toList (stateCalls st), CallUnclaimed ← [callPhase call]] of
     [] → retry
     (key, call) : _ → do

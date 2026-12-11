@@ -36,6 +36,7 @@ module Hetoimasia.Terrain.Runtime.Internal.Core
   , readmitSTM
   , releaseCredit
   , admitting
+  , admissible
   , admit
   , replacementRefusalSTM
   , readAnswer
