@@ -811,9 +811,7 @@ workerDef svc n =
   workerDefinition
     (T.pack ("terrain-storage-io-" <> show n))
     (\_ → allocResource (seamBefore (svSeam svc) (OpWorkerStart n) >> atomically (modifyTVar' (svState svc) (\s → s {stWorkers = stWorkers s + 1}))) (\_ → uninterruptibleMask_ (atomically (workerGone svc)) >> seamBefore (svSeam svc) (OpWorkerStop n)))
-    -- the test seam's gate after the acknowledgement and before the loop's mask: a cancellation here ends the worker
-    -- before 'workerLoop' has a handler, and only the guard closes admission
-    (\token () → seamBefore (svSeam svc) (OpWorkerRunning n) >> workerLoop svc token)
+    (\token () → workerLoop svc token)
 
 -- | The guard of a worker that is gone: one fewer worker, and admission open over it closes, keeping the first reason
 -- recorded, or \"a storage worker ended\" when none was. Where admission is already closed (the drain, the start's

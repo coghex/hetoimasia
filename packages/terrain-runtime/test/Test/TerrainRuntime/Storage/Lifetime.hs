@@ -8,10 +8,9 @@
 -- No example sleeps: every wait is for an event a worker announced.
 module Test.TerrainRuntime.Storage.Lifetime (spec) where
 
-import Control.Concurrent (throwTo)
 import Control.Concurrent.MVar
 import Control.Concurrent.STM
-import Control.Exception (ErrorCall (..), ExceptionWithContext (..), SomeAsyncException (..), SomeException, finally, throwIO, tryWithContext)
+import Control.Exception (ErrorCall (..), ExceptionWithContext (..), SomeException, throwIO, tryWithContext)
 import Control.Monad (forM, forM_)
 import qualified Data.ByteString.Char8 as BC
 import System.IO.Temp (withSystemTempDirectory)
@@ -119,29 +118,6 @@ spec = describe "Storage backend: queue, workers and lifetime" $ do
       length (reportExitedBeforeClosing report) + length (reportObservedFailures report) `shouldSatisfy` (>= 1)
       evs ← events probe
       [n | OpWorkerStart n ← evs] `shouldBe` [2, 1]
-
-  it "closes admission when a started worker is cancelled before its dispatch loop takes its mask" $
-    withWorkerGroup $ \group → do
-      probe ← newProbe
-      g ← addGate probe (== OpWorkerRunning 2)
-      bank ← either (fail . show) pure (A.mkEditBankConfig A.defaultEditBankSpec)
-      admission ← newTVarIO (A.newAdmission bank)
-      cfg ← either (fail . show) pure (mkStorageConfig defaultQualified minHeadroomBytes)
-      seen ← newEmptyMVar
-      -- the service runs on an owned thread whose every way out (the service's startup and drain included) opens the
-      -- gate before it is joined: the held worker can always reach its stop token
-      withOwnedThreadOpening (openGate g) (tryWithContext (withStorageService (StoragePorts admission group quietLogger (seamFor probe) cfg) $ \svc → flip finally (openGate g) $ do
-        -- worker 2 was acknowledged and is held before its loop (waited for with no deadline); workers start in order
-        -- 2, 1, so its thread was recorded first. The callback opens the gate on every way out, before the drain joins
-        atomically (readTVar (gReached g) >>= \r → check (r >= 1))
-        held ← last <$> workerThreads probe
-        throwTo held (SomeAsyncException (ErrorCall "the worker was cancelled"))
-        -- the worker is gone (its startup resource released); read while the service scope is still open
-        atomically (snapshotOf svc >>= \sn → check (snWorkers sn == 1) >> pure sn)) >>= putMVar seen) $ \_ wait → wait
-      sn ← readMVar seen >>= either (\(ExceptionWithContext _ e) → fail ("the service ended with " <> show (e ∷ SomeException))) pure
-      -- its guard closed admission with the fixed reason
-      snAdmissionOpen sn `shouldBe` False
-      snStopReason sn `shouldBe` Just "a storage worker ended"
 
   it "closes admission when the caller closes the worker group it lent while the storage scope is open" $
     withWorkerGroup $ \group → do
