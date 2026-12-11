@@ -1446,8 +1446,8 @@ decide editStep svc st rid = \case
     -- read's of the levels its answer can lie in ('surfaceLevels'), which needs its column's sky level where the stated levels
     -- differ. Before that level is asked come the refusals that need no function of the game: a column outside the extent and,
     -- where the column has a level under the stated lowest, that level outside it or a cap the one tile there already exceeds;
-    -- then the command slot and the record, as for any read. A read that passes them and needs the level is 'ShortNeedsSky', and
-    -- nothing of it is written. With its level (or none needed) the demand is decided: over the range limit or the region cap,
+    -- then the command slot, the record and the model's decision on that one tile, as for any read that needs no level. A read that
+    -- passes them and needs the level is 'ShortNeedsSky', and nothing of it is written. With its level (or none needed) the demand is decided: over the range limit or the region cap,
     -- or meeting a cell outside the extent, it is invalid; an empty one is admitted with no demand submitted to the model, as a
     -- command that names no region is, and settles in its turn; any other is admitted as a column read of those levels is.
     surfaceCommand lease column asked = case liveArena lease of
@@ -1457,9 +1457,17 @@ decide editStep svc st rid = \case
         Just generator@(GenSource source _ _)
           | Just why ← beforeSky source → pure (Left (ShortRefused (RefusedInvalid why)))
           | otherwise → case (asked, generatedLowest source < generatedHighest source) of
-              (SkyNotAsked, True) → pure $ case recordRefusal config st readRecordBytes of
-                Just refusal → Left (busyWhy refusal)
-                Nothing → Left (ShortNeedsSky generator)
+              -- the smallest demand it can have, the one tile under the stated lowest, is decided with the model's step not kept, as a
+              -- read that needs no level is: whatever refuses that tile refuses every demand the level could give
+              (SkyNotAsked, True)
+                | generatedLowest source > axisMinValue →
+                    let under = fromInteger (generatedLowest source - 1)
+                     in dataCommandWith preview lease (CSurface column (OverFunction under (under + 1) SkyNotNeeded)) <&> \case
+                          Right _ → Left (ShortNeedsSky generator)
+                          decided → decided
+                | otherwise → pure $ case recordRefusal config st readRecordBytes of
+                    Just refusal → Left (busyWhy refusal)
+                    Nothing → Left (ShortNeedsSky generator)
               _ →
                 let sky = case asked of
                       SkyAsked level → SkyAt level

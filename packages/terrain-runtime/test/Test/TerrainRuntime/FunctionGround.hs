@@ -238,6 +238,10 @@ views = do
       [call | call ← calls, Set.member (threadOf call) owner] `shouldBe` []
       m ← inspectModel svc
       [r | (r, c) ← demanded, not (or [coverageSubset c (regionCoverage i) | i ← modelRegions m, regionCoord i == r])] `shouldBe` []
+      -- the cells the loads made are the fixture's, over chunks generated for the view and over the one already held
+      let loaded = [(x, z) | x ← [0, 1], z ← [-5, 5, 20, 35, 38, 41, 70]] <> [(17, z) | z ← [3, 12, 31]]
+      void . okOf $ withSnapshot svc lease (map fst demanded) $ \snapshot →
+        [materialOfSnapshot (snapshotCell snapshot (tile x 0 z)) | (x, z) ← loaded] `shouldBe` [Just (expectedCell x 0 z) | (x, z) ← loaded]
       settleChecks svc
 
   it "keeps the resident bank within its limit, its invariants and its held chunks the charged ones, at every settled step of a view over more regions than it holds" $ do

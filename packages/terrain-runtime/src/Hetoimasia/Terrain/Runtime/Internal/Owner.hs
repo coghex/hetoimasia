@@ -554,7 +554,8 @@ pickRequestWork svc st adm open holdReads = do
     -- an open has one preparation task; a read or a removal one gather at a time, started only
     -- when its arena has a pin to spare and the edit bank its credit
     notStarted rid req = case reqCmd req of
-      cmd | isDecided cmd → True
+      -- an outcome already fixed, a surface with no demand's included, needs no pin, gather or storage read
+      cmd | isDecided cmd || demandlessCmd cmd → True
       COpen {} → not (Map.member rid (stateOpens st))
       CAttach {} → True
       CAttachFrom {} → True
