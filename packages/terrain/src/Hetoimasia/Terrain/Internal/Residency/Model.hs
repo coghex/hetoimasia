@@ -59,7 +59,7 @@ module Hetoimasia.Terrain.Internal.Residency.Model
   ) where
 
 import Control.Monad (forM)
-import Data.List (nub, sort, sortOn)
+import Data.List (sort, sortOn)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Either (isRight)
@@ -1640,19 +1640,21 @@ failJob m jid = case Map.lookup jid (mJobs m) of
       let key = (jbArena job, jbRegion job)
           interests = maybe [] (Map.toList . tgInterests) (Map.lookup key (mTargets m))
           m1 = m {mJobs = Map.delete jid (mJobs m)}
-          -- It loaded the chunk, which is not held: whoever asked for the chunk now waits on the other jobs loading it.
+          dropOwners os mm = case Map.lookup key (mTargets mm) of
+            Nothing → mm
+            Just t → putTarget key t {tgInterests = foldr Map.delete (tgInterests t) os} mm
+          -- It fails the interests that asked for a cell it loaded.
+          cellOwners = [o | (o, i) ← interests, coverageIntersects (inCoverage i) (jbCoverage job)]
+          -- It loaded the chunk, which is not held: whoever else asked for the chunk now waits on the jobs still loading
+          -- it once those interests are dropped and the jobs only they needed have ended.
           chunkAffected = jbLoadsChunk job && isNothing (chunkOf m key)
-          -- The interests that asked for a cell it loaded, and, if with it gone the chunk is neither held nor loaded by a
-          -- live job, the interests that asked for the chunk: those it fails.
-          chunkLost = chunkAffected && not (chunkLoading m1 key)
-          owners = nub [o | (o, i) ← interests, coverageIntersects (inCoverage i) (jbCoverage job) || (chunkLost && inChunk i)]
-          -- A view keeps work only through camera work: one that asked for the chunk, which only explicit work still
-          -- loads, loses its interest and is pending again, not failed.
-          orphaned = [o | (o, i) ← interests, isView o, inChunk i, o `notElem` owners, chunkAffected, not (cameraChunkLoading m1 key)]
-          dropFrom t = t {tgInterests = foldr Map.delete (tgInterests t) (owners <> orphaned)}
-          m2 = case Map.lookup key (mTargets m1) of
-            Nothing → m1
-            Just t → putTarget key (dropFrom t) m1
+          (left, _, _) = pruneJobs (dropOwners cellOwners m1)
+          askers = [o | chunkAffected, (o, i) ← interests, inChunk i, o `notElem` cellOwners]
+          -- With no live job left loading the chunk, it fails them too. A view keeps work only through camera work: one
+          -- whose chunk only explicit work still loads loses its interest and is pending again, not failed.
+          owners = cellOwners <> [o | not (chunkLoading left key), o ← askers]
+          orphaned = [o | chunkLoading left key, not (cameraChunkLoading left key), o ← askers, isView o]
+          m2 = dropOwners (owners <> orphaned) m1
           markFailed mm = case [v | OwnerView v ← owners] of
             [] → mm
             vs → mm {mViews = foldr (Map.adjust (\w → w {vwFailed = Set.insert (jbRegion job) (vwFailed w)})) (mViews mm) vs}

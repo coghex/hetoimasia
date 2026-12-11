@@ -12,6 +12,7 @@
 -- chunk 400 more, and one cell is stored at 338.
 module Test.Terrain.ResidencyCamera (spec) where
 
+import Control.Monad (forM_)
 import Data.Maybe (fromMaybe)
 import Data.Word (Word64)
 import Hetoimasia.Terrain.Coordinate (RegionCoord)
@@ -166,7 +167,7 @@ spec = describe "Camera views and generated chunks" $ do
     jobLoadsChunk <$> jobInfo m3 j `shouldReturn` True
     modelCameraCount m3 `shouldBe` count
 
-  it "fails a view whose resident cells' only chunk loader fails, and Service admits nothing for it" $ do
+  it "fails a view whose resident cells' only chunk loader fails, and Service admits nothing for it; a loader the failure leaves only explicit work in keeps it pending" $ do
     m0 ← opened =<< atMinimum (small id)
     m1 ← loadedAndWithdrawn m0 1 [demand r0 c0] 0
     (m2, a) ← stepOk m1 (query 2 [chunkDemand r0 c1])
@@ -181,6 +182,23 @@ spec = describe "Camera views and generated chunks" $ do
     (m7, serviced) ← stepOk m6 Service
     reportDecision serviced `shouldBe` Serviced []
     modelJobs m7 `shouldBe` []
+    -- The view shares a query's chunk loader; a second, explicit loader comes after it. The failure also fails the
+    -- query, which drops its interest: the second loader ends with it unless another explicit query keeps it, and the
+    -- view is failed only where no loader is left; with one left, only explicit work, it is pending and not failed.
+    forM_ [False, True] $ \kept → do
+      w0 ← opened =<< mk (small (\x → x {specExtentX = 6}))
+      w1 ← loadedAndWithdrawn w0 1 [demand r0 c0] 0
+      (w2, b) ← stepOk w1 (query 2 [chunkDemand r0 c1])
+      first ← onlyJob b
+      (w3, _) ← view w2 v1 [chunkDemand r0 c0]
+      (w4, b') ← stepOk w3 (query 3 [chunkDemand r0 (cell 2 0 0)])
+      second ← onlyJob b'
+      w5 ← if kept then pure w4 else fst <$> withdraw w4 3
+      w6 ← dispatchUntil w5 first
+      (w7, lost) ← stepOk w6 (JobFailed first)
+      reportDecision lost `shouldBe` JobFailedFor first (OwnerRequest (RequestId 2) : [OwnerView v1 | not kept]) [second | not kept] []
+      interestsOf w7 v1 `shouldBe` []
+      (pendingOf w7 v1, failedOf w7 v1) `shouldBe` ([r0], [r0 | not kept])
 
   it "merges a region's entries into one demand that asks when any asks, and excludes an asking entry that clips to no cell" $ do
     m0 ← opened =<< mk (small id)
