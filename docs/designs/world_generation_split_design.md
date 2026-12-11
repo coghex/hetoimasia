@@ -1301,7 +1301,10 @@ for the manager's ordering:
   packed overlay, resident detail, residency over the data layer, corner
   cells and packed storage that build a recipe, and the seven surviving
   examples of the recipe's definition module, whether or not they call a
-  recipe edit function. Each is moved to function ground stated exactly,
+  recipe edit function. It judges each assertion of every example it takes
+  (owner, 2026-12-11: WGS-9 lists such an example once and does not): one
+  about the recipe's own form or edit functions is deleted with its reason,
+  the others move. Each is moved to function ground stated exactly,
   record for record, so that every case possible on its recipe stays
   possible, with its retained changes naming materials of the same standing;
   an example that reads no ground builds its operands with the builders that
