@@ -197,7 +197,8 @@ columnWith svc ep lease column range
     limits = configQueryLimits (serviceConfig svc)
 
 -- | THE READ'S OWN COLUMN'S SKY LEVEL, asked on the caller's thread before the admitting transaction, and only over a function
--- arena whose read of the levels @[lo, hi)@ can depend on it, after the checks that need nothing of the game (the read's extent). Anything else
+-- arena whose read of the levels @[lo, hi)@ can depend on it, after the checks that need nothing of the game (the read's extent
+-- and the number of regions it names). Anything else
 -- is admitted with no sky level, and the admitting transaction makes every check as for any read. The call is the caller's own:
 -- no request exists while it runs, and nothing waits for it. A level outside the stated levels, or a call that throws (its text
 -- goes to the log), is the read's failure, settled once closure and the lease are checked. An exception of the
@@ -212,7 +213,9 @@ readSkyOf svc lease column cmd lo hi noRuns = do
     pure $ case leaseOf svc lease st of
       Right (_, ls) | Just arena ← Map.lookup (leaseArena ls) (stateArenas st), Just generator ← arenaGenerator arena →
         case (generator, demandsOf (FunctionSource generator) cmd) of
-          (_, Right demands) | outsideExtent st demands → Nothing
+          -- a demand the model refuses whatever it asks of chunks (a cell outside the extent, more regions than a read may name)
+          -- is refused at admission with nothing of the game called
+          (_, Right demands) | outsideExtent st demands || overQueryRegions st demands → Nothing
           (GenSource source _ _, _) | not (readsSky source lo hi) || (noRuns && lo < toInteger (generatedLowest source)) → Nothing
           _ → Just generator
       _ → Nothing

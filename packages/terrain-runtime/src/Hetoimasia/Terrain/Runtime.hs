@@ -460,28 +460,31 @@ withTerrainService config ports body = do
           abandon svc started
           throwIO failure
         Right control → startWorkers svc rest (control : started)
-    -- A construction that fails closes the service, and stops and joins the workers it started.
+    -- A construction that fails closes the service, and stops and joins the workers it started. The join is the drain's: an
+    -- exception received while it waits is not obeyed, so the construction's failure propagates only once they have ended.
     abandon svc workers = do
       atomically (closeServiceSTM svc)
       mapM_ stopOwner workers
-      mapM_ (atomically . awaitOwnerEnd) workers
+      void (protectedWait (mapM_ awaitOwnerEnd workers) Nothing)
     -- The scope's end waits for the generation workers, each of which ends after the call it runs returns, but never for a
     -- caller's own sky-level call: that runs on the caller's thread.
     drain svc owner workers = do
       atomically (closeServiceSTM svc)
       stopOwner owner
       mapM_ stopOwner workers
-      wait Nothing
+      protectedWait retired Nothing
       where
         retired = do
           awaitOwnerEnd owner
           mapM_ awaitOwnerEnd workers
           st <- readSt svc
           check (stateBorrowers st == 0)
-        wait late =
-          tryWithContext (atomically retired) >>= \case
-            Right () → pure late
-            Left (interruption ∷ ExceptionWithContext SomeException) → wait (maybe (Just interruption) Just late)
+    -- Wait for a condition with no deadline. Any exception received while waiting is remembered with its context, the first one
+    -- kept, and returned once the condition holds.
+    protectedWait condition late =
+      tryWithContext (atomically condition) >>= \case
+        Right () → pure late
+        Left (interruption ∷ ExceptionWithContext SomeException) → protectedWait condition (maybe (Just interruption) Just late)
 
 -- | Wait until the owner has ended, however it ended. There is no deadline.
 awaitOwnerStopped ∷ Service → IO ()
@@ -940,20 +943,33 @@ inspectStagedReadSTM svc (Request tag rid)
 -- holds to the accounting model; empty when coherent.
 --
 -- For each arena over a function, the chunks it holds are exactly those the model charges it for: no held chunk is uncharged
--- and no charged chunk is missing. One read of the state and of every such arena's chunks, in one transaction.
+-- and no charged chunk is missing. A chunk that has arrived is with a job that took it, or with the ended call that made it,
+-- whose result the owner has yet to give; and every job a call or an arrival is with is a job the model holds. One read of the
+-- state and of every such arena's chunks, in one transaction.
 inspectInvariants ∷ Service → IO [String]
 inspectInvariants svc = atomically $ do
   st <- readTVar (serviceState svc)
   chunks <- forM (Map.toList (stateArenas st) <> Map.toList (stateRetiring st)) $ \(aid, arena) → case arenaGenerator arena of
     Nothing → pure []
     Just (GenSource _ _ var) → do
-      held <- Set.fromList . heldRegions . genHeld <$> readTVar var
-      let charged = Set.fromList [R.regionCoord r | r <- R.modelRegions (stateModel st), R.regionArena r == aid, isJust (R.regionChunkBytes r)]
-      pure
+      gen <- readTVar var
+      let held = Set.fromList (heldRegions (genHeld gen))
+          charged = Set.fromList [R.regionCoord r | r <- R.modelRegions (stateModel st), R.regionArena r == aid, isJust (R.regionChunkBytes r)]
+          ended region = case Map.lookup (aid, region) (stateCalls st) of
+            Just call | CallEnded _ <- callPhase call → True
+            _ → False
+      pure $
         [ "arena " <> show aid <> " holds chunks " <> show (Set.toList held) <> " but is charged for " <> show (Set.toList charged)
         | held /= charged
         ]
-  pure (invariants (serviceConfig svc) st <> concat chunks)
+          <> [ "arena " <> show aid <> " keeps an arrived chunk of " <> show region <> " that no job took and no ended call made"
+             | region <- Map.keys (genArrived gen)
+             , Map.notMember (aid, region) (stateTakers st)
+             , not (ended region)
+             ]
+  let jobs = Set.fromList (map R.jobId (R.modelJobs (stateModel st)))
+      stale = Set.toList (callJobs st `Set.difference` jobs)
+  pure (invariants (serviceConfig svc) st <> concat chunks <> ["jobs " <> show stale <> " wait for a call or hold an arrival but have ended" | not (null stale)])
 
 -- | The backed state's physical truth beside what the service counts (the owner's tasks, the
 -- stores' pins and transactions, the compile account, the storage service's backings and the

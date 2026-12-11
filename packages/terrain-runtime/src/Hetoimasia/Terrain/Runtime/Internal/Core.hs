@@ -45,11 +45,14 @@ module Hetoimasia.Terrain.Runtime.Internal.Core
   , demandsOf
   , functionArena
   , outsideExtent
+  , overQueryRegions
   , noteJobSkies
   , callJobs
   , dropTaker
   , settleCallsSTM
   , acknowledgeEnded
+  , endJob
+  , leaveCall
   , surfaceAnswer
   , demandFor
   , commandRanges
@@ -443,6 +446,11 @@ outsideExtent st = any (not . inside . R.demandCoverage)
     (ex, ey, ez) = R.limitExtent (R.modelLimits (stateModel st))
     inside cover = all (\((cx, cy), ivs) → cx < ex && cy < ey && all ((<= ez) . snd) ivs) (R.coverageIntervals cover)
 
+-- | Whether a read's demand names more regions than a read may ('R.limitQueryRegions'), which the model refuses
+-- ('R.DemandTooLarge') whatever the demand asks of chunks: a read checks it before it calls anything of the game.
+overQueryRegions ∷ St → [RegionDemand] → Bool
+overQueryRegions st demands = fromIntegral (length demands) > R.limitQueryRegions (R.modelLimits (stateModel st))
+
 -- | Whether an arena is over a function.
 functionArena ∷ Arena → Bool
 functionArena = isJust . arenaGenerator
@@ -501,9 +509,28 @@ acknowledgeEnded svc jid = do
   st ← readSt svc
   when (any (\j → R.jobId j == jid && R.jobPhase j == R.JobCancellingPhase) (R.modelJobs (stateModel st))) $
     void (applyEvent svc (R.JobAcknowledged jid))
+  endJob svc jid
+
+-- | A JOB HAS ENDED, whichever way: reported, failed, or its cancellation acknowledged. Everything the service keeps for it goes
+-- in the transaction that ends it, by this one function: its running-work record, its load record, its place among a call's
+-- waiters (an unclaimed call no job waits for any more is removed) and the arrived chunk it took (discarded once no job has it).
+endJob ∷ Service → R.JobId → STM ()
+endJob svc jid = do
   endJobWork svc jid
   modifySt svc (\cur → cur {stateLoadJobs = Map.delete jid (stateLoadJobs cur)})
+  leaveCall svc jid
+  dropTaker svc jid
   markFreed svc
+
+-- | A job that waited for a call leaves it; an unclaimed call no job waits for is removed. A claimed or ended call stays for its
+-- worker or for the owner, whose giving of its result discards a chunk no job has.
+leaveCall ∷ Service → R.JobId → STM ()
+leaveCall svc jid = do
+  st ← readSt svc
+  forM_ [(key, call) | (key, call) ← Map.toList (stateCalls st), Set.member jid (callWaiting call)] $ \(key, call) → do
+    let left = Set.delete jid (callWaiting call)
+    modifySt svc $ \cur →
+      cur {stateCalls = if Set.null left && callPhase call == CallUnclaimed then Map.delete key (stateCalls cur) else Map.insert key call {callWaiting = left} (stateCalls cur)}
 
 -- | The columns a command's answer reads: the runs of these, gathered from one committed
 -- version of the arena's store, are all the removals the answer depends on.
@@ -2169,8 +2196,7 @@ retireInFlightSTM svc = do
   let claimed = Set.unions [callWaiting call | call <- Map.elems (stateCalls after), CallClaimed _ <- [callPhase call]]
   forM_ [R.jobId j | j <- R.modelJobs (stateModel after), R.jobPhase j == R.JobCancellingPhase, not (Set.member (R.jobId j) claimed)] $ \jid → do
     void (applyEvent svc (R.JobAcknowledged jid))
-    endJobWork svc jid
-    dropTaker svc jid
+    endJob svc jid
   -- A job the model no longer holds has ended.
   final <- readSt svc
   let liveJobs = Set.fromList [R.jobId j | j <- R.modelJobs (stateModel final)]

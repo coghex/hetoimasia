@@ -592,11 +592,11 @@ type role HeldSource nominal
 withSkyLevel ∷ Integer → HeldSource s → HeldSource s
 withSkyLevel sky (HeldSource g chunks) = HeldSource g {gsSky = const sky} chunks
 
--- | Whether a read of the levels @[lo, hi)@ of a column meets the stated levels, @[lowest, highest)@: only such a read can
--- reach a level whose answer depends on the column's sky level. A read wholly below the lowest level or at and above the
--- highest is answered from the stated levels alone.
+-- | Whether a read of the levels @[lo, hi)@ of a column shares a level with the stated levels, @[lowest, highest)@: only such a
+-- read can reach a level whose answer depends on the column's sky level. Every other read, one wholly below the lowest level
+-- or at and above the highest, or any read where the lowest level is the highest, is answered from the stated levels alone.
 readsSky ∷ GeneratedSource s → Integer → Integer → Bool
-readsSky g lo hi = lo < toInteger (gsHighest g) && hi > toInteger (gsLowest g) && lo < hi
+readsSky g lo hi = max lo (toInteger (gsLowest g)) < min hi (toInteger (gsHighest g))
 
 -- | The chunks a read of the levels @[lo, hi)@ of a column asks for, given that column's sky level inside the stated levels:
 -- the regions of the levels it reads that are inside the stated levels and below the sky level, ascending. Below the lowest

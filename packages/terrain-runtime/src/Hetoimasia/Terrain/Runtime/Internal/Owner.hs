@@ -230,18 +230,13 @@ nextWork svc token = do
   let model = stateModel st
       closing = statePhase st == Closing
       gathering = Set.fromList [jid | GatherJob jid ← Map.keys (stateGathers st)]
-      -- a job waiting for a call a worker has claimed or ended keeps its credits until the call's result is given
-      held = Set.unions [callWaiting call | call ← Map.elems (stateCalls st), not (unclaimed (callPhase call))]
-      unclaimed = \case
-        CallUnclaimed → True
-        _ → False
   if any (not . defectReported) (stateDefects st)
     then pure WReport
     else if (not open || stopping) && not closing
     then pure WCloseSession
     else case Seq.viewl (stateVictims st) of
       key Seq.:< _ → pure (WVictim key)
-      Seq.EmptyL → case [R.jobId j | j <- R.modelJobs model, R.jobPhase j == R.JobCancellingPhase, not (Set.member (R.jobId j) gathering), not (Set.member (R.jobId j) held)] of
+      Seq.EmptyL → case ackableJobs st of
         jid : _ → pure (WAck jid)
         []
           | key : _ ← [key | (key, call) ← Map.toList (stateCalls st), CallEnded _ ← [callPhase call]] → pure (WCallEnded key)
@@ -613,6 +608,16 @@ pickRequestWork svc st adm open holdReads = do
 -- ---------------------------------------------------------------------------
 -- Performing work
 
+-- | The cancelled jobs whose acknowledgement is the owner's to make now: not while a gather of theirs drains (its delivery
+-- acknowledges), and not while they wait for a call a worker has claimed or ended (its worker's letting go, or the owner's giving
+-- of its result, acknowledges).
+ackableJobs ∷ St → [R.JobId]
+ackableJobs st =
+  [R.jobId j | j <- R.modelJobs (stateModel st), R.jobPhase j == R.JobCancellingPhase, not (Set.member (R.jobId j) gathering), not (Set.member (R.jobId j) held)]
+  where
+    gathering = Set.fromList [jid | GatherJob jid ← Map.keys (stateGathers st)]
+    held = Set.unions [callWaiting call | call ← Map.elems (stateCalls st), callPhase call /= CallUnclaimed]
+
 -- | Take one piece of work. Every step says whether it changed anything: a step chosen by the same
 -- predicate its work decides by can be idle only when something it reads outside the owner (a host's
 -- eligibility) changed between the choice and the step.
@@ -623,11 +628,17 @@ perform svc = \case
   WVictim key → releaseVictim svc key >> done
   WCallEnded key → callEnded svc key >> done
   WAck jid → do
-    acknowledged <- atomically $ applyEvent svc (R.JobAcknowledged jid) >>= \case
-      Right _ → True <$ (endJobWork svc jid >> forgetLoad svc jid >> leaveCall svc jid >> dropTaker svc jid >> markFreed svc)
-      -- the chooser offers only a job the model has in its cancelling phase: a refusal is the model's
-      -- defect, and acknowledging again could never change it
-      Left refusal → False <$ recordDefect svc (AccountingDefect (Text.pack ("the model refused a cancelled job's acknowledgement: " <> show refusal)))
+    -- The choice is asked again in the acknowledging transaction: between the two a worker may have claimed the call the job
+    -- waits for (its credits then stay until the worker lets go), or a close may have acknowledged it. Either is no work now.
+    acknowledged <- atomically $ do
+      st <- readSt svc
+      if jid `notElem` ackableJobs st
+        then pure False
+        else applyEvent svc (R.JobAcknowledged jid) >>= \case
+          Right _ → True <$ endJob svc jid
+          -- the job is one the model has in its cancelling phase: a refusal is the model's defect, and acknowledging again
+          -- could never change it
+          Left refusal → False <$ recordDefect svc (AccountingDefect (Text.pack ("the model refused a cancelled job's acknowledgement: " <> show refusal)))
     pure (Step True acknowledged)
   WPrepare rid → takeTurn svc TurnCommit >> Step True <$> prepareReq svc rid
   WCommit rid → takeTurn svc TurnRetry >> Step True <$> commitReq svc rid
@@ -816,9 +827,9 @@ regatherJob svc jid = do
       defect <- atomically (forgetLoad svc jid >> finishJob svc jid (Left (SourceFailure (Text.pack why))))
       forM_ defect $ \text → failWith svc (AccountingDefect text) []
 
--- | ONE CALL PER CHUNK. A dispatched load of a function arena that loads its region's chunk takes the chunk that has arrived for
--- the region, if one has (it becomes one of the chunk's takers and its read starts now); or waits for the region's call, if there
--- is one; or creates the region's call and waits for it. A call is created only in a transaction that finds the service open, so
+-- | ONE CALL PER CHUNK. A dispatched load of a function arena that loads its region's chunk waits for the region's call, if there
+-- is one, whatever its phase; or takes the chunk that has arrived for the region and been handed out, if one has (it becomes one of
+-- the chunk's takers and its read starts now); or creates the region's call and waits for it. A call is created only in a transaction that finds the service open, so
 -- the close or a worker takes it. Returns whether the job's read starts now.
 chunkFor ∷ Service → R.JobId → R.RegionKey → Generator → STM (R.Coverage → Either String (Maybe R.Coverage))
 chunkFor svc jid key@(_, region) generator@(GenSource _ _ chunks) = do
@@ -826,25 +837,18 @@ chunkFor svc jid key@(_, region) generator@(GenSource _ _ chunks) = do
   arrived <- Map.member region . genArrived <$> readTVar chunks
   case () of
    _
-    | arrived → do
-        modifySt svc (\cur → cur {stateTakers = Map.insertWith Set.union key (Set.singleton jid) (stateTakers cur)})
-        pure (Right . Just)
+    -- the region's call, whatever its phase: one that has ended (its chunk may have arrived) gives this job its result with the
+    -- others' when the owner hands it out, so no job takes an arrival that hand-out has not counted
     | Just call <- Map.lookup key (stateCalls st) → do
         modifySt svc (\cur → cur {stateCalls = Map.insert key call {callWaiting = Set.insert jid (callWaiting call)} (stateCalls cur)})
         pure (const (Right Nothing))
+    | arrived → do
+        modifySt svc (\cur → cur {stateTakers = Map.insertWith Set.union key (Set.singleton jid) (stateTakers cur)})
+        pure (Right . Just)
     | statePhase st == Running → do
         modifySt svc (\cur → cur {stateCalls = Map.insert key (CallRec generator CallUnclaimed (Set.singleton jid)) (stateCalls cur)})
         pure (const (Right Nothing))
     | otherwise → pure (const (Left "the service closed before a chunk's call was made"))
-
--- | A job acknowledged while it waited for a call no worker has claimed leaves it; a call no job waits for is removed.
-leaveCall ∷ Service → R.JobId → STM ()
-leaveCall svc jid = do
-  st <- readSt svc
-  forM_ [(key, call) | (key, call) <- Map.toList (stateCalls st), Set.member jid (callWaiting call)] $ \(key, call) → do
-    let left = Set.delete jid (callWaiting call)
-    modifySt svc $ \cur →
-      cur {stateCalls = if Set.null left && callPhase call == CallUnclaimed then Map.delete key (stateCalls cur) else Map.insert key call {callWaiting = left} (stateCalls cur)}
 
 -- | A call has ended: its jobs are given its result. A cancelled job is acknowledged. On a failure each running job fails with it
 -- and nothing is kept. On success the running jobs take the arrived chunk, and each one's read starts as a refused read's does
@@ -867,7 +871,7 @@ callEnded svc key@(aid, region) = do
           Nothing
             | null live → do
                 case callGenerator call of
-                  GenSource _ _ chunks → modifyTVar' chunks (\c → c {genArrived = Map.delete region (genArrived c)})
+                  GenSource _ _ chunks → when (Map.notMember key (stateTakers st)) (modifyTVar' chunks (\c → c {genArrived = Map.delete region (genArrived c)}))
                 pure (False, [])
             | otherwise → do
                 modifySt svc (\cur → cur {stateTakers = Map.insertWith Set.union key (Set.fromList live) (stateTakers cur), stateDispatchIdle = False})
@@ -925,8 +929,7 @@ finishJob svc jid result = do
               recordFatalDefect svc (AccountingDefect why)
               pure (Just why)
   -- a job that took a chunk it did not publish no longer has it
-  dropTaker svc jid
-  markFreed svc
+  endJob svc jid
   pure outcome
 
 -- | A completion the model now charges the region's chunk for publishes the arrived chunk: the arena holds it, and its takers no
@@ -954,9 +957,7 @@ delivered svc key gathered = (case key of GatherRequest rid → probe svc (Point
       st <- readSt svc
       when (any (\j → R.jobId j == jid && R.jobPhase j == R.JobCancellingPhase) (R.modelJobs (stateModel st))) $ do
         void (applyEvent svc (R.JobAcknowledged jid))
-        endJobWork svc jid
-        forgetLoad svc jid
-        markFreed svc
+        endJob svc jid
     GatherRequest _ → pure ()
   (GatherRequest rid, GatheredRuns runs revision (peak, pin, cap, asked) readAt) → probe svc (PointGatherWindow rid peak pin (packedRunCount runs) cap [(lo, hi) | (_, lo, hi) ← asked]) >> probe svc (PointGatheredRuns rid (packedRunCount runs)) >> stageFromRuns svc rid runs revision readAt
   (GatherRequest rid, GatheredFailed handling) → handleRequest svc rid handling

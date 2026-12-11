@@ -395,7 +395,7 @@ lifecycle = do
       materialOf . cellValue <$> readCell svc lease (tile 0 0 12) `shouldReturn` expectedCell 0 0 12
       settleChecks svc
 
-  it "settles the reads of a generation worker cancelled through its supervisor as a close does; cancelled before any call, it closes the service; cancelled in its startup, construction fails" $ do
+  it "settles the reads of a generation worker cancelled through its supervisor as a close does; cancelled before any call, it closes the service; cancelled in its startup, construction fails and joins the worker started before it" $ do
     let one = defaultConfig {configGenerationWorkers = 1}
     rig ← newRig
     rec ← recordingSupervisor
@@ -425,14 +425,17 @@ lifecycle = do
     rec'' ← recordingSupervisor
     gate ← newGate
     constructed ← newEmptyMVar
+    -- the second worker is held in its startup, after the first has acknowledged: the failed construction stops and joins it
     let startup = \case
-          PointGenerationStartup 0 → True
+          PointGenerationStartup 1 → True
           _ → False
     _ ← forkIO (try @SomeException (withSupervisedService rec'' defaultConfig (rigProbe rig (gatedProbe startup gate)) (\_ → pure ())) >>= putMVar constructed)
     (do
         awaitReached gate
         started ← generationWorkers rec''
-        mapM_ requestCancel started
+        length started `shouldBe` 2
+        -- only the worker in its startup is cancelled: the first ends because the failed construction stops it
+        mapM_ requestCancel (drop 1 started)
         bounded (readMVar constructed) >>= (`shouldSatisfy` either (const True) (const False))
         forM_ started (void . waitFor . awaitCompletion))
       `finally` openGate gate
