@@ -1735,7 +1735,7 @@ compiles a client outside the package to show it. **A handle is checked against 
 (item 20): every service numbers its backings and jobs from 1, so a handle of another service, or of one that has ended,
 names nothing here, in every function that takes one, queries included.
 
-**A worker's exit is one thing.** The cooperative stop its token carries is the only normal way a worker leaves; every other way (a cancellation delivered to its dispatch wait, a defect or cancellation out of a job, a remembered cancellation delivered after a finished job) runs the one `stopService` first: admission closes, queued work settles as cancelled, running work is asked to stop, the reason is recorded, and then the exception propagates. Admission never stays open over a worker that is gone, and running jobs never outnumber the workers alive (both are invariants the suite checks).
+**A worker's exit is one thing.** The cooperative stop its token carries is the only normal way a worker leaves; every other way out of its loop (a cancellation delivered to its dispatch wait, a defect or cancellation out of a job, a remembered cancellation delivered after a finished job) runs the one `stopService` first: admission closes, queued work settles as cancelled, running work is asked to stop, the reason is recorded, and then the exception propagates. What the loop cannot see is the worker's guard's: registered in its scoped startup before it is acknowledged, released on every exit after that (a cancellation before the loop takes its mask, a return through the stop token, as when the caller closes the worker group it lent while the service runs), it closes admission that is still open, keeping the first reason recorded, or "a storage worker ended" when none was; where admission is already closed (the drain, the start's rollback) it changes nothing, the reason included. A failure before the guard is registered is construction failure, which the start's rollback owns. Admission never stays open over a worker that is gone, and running jobs never outnumber the workers alive (both are invariants the suite checks).
 
 **Cancellation is an ownership protocol.** A cancel before dispatch withdraws the job at once. A
 cancel of a running job releases nothing: the job stops at its next safe point (before the next
@@ -2127,8 +2127,9 @@ the exception).
 **8. One worker exit** (`stopService`). The worker's loop is masked with **no unmasked region** around the
 dispatch: under `mask`, `atomically` is interruptible exactly while it is blocked in a retry, so the wait for
 work or for the stop can still be cancelled, and a transaction that committed (the job is running) is always
-followed by `runJob`. Every exit but the stop token runs `stopService` (admission closed, queued work settled,
-the reason recorded) and then propagates. Of the other restore sites, `withStorageService`'s body, `withOutcome`'s
+followed by `runJob`. Every exit of the loop but the stop token runs `stopService` (admission closed, queued work
+settled, the reason recorded) and then propagates; any exit that leaves admission open, before the mask included,
+meets the worker's guard, released before its completion is published. Of the other restore sites, `withStorageService`'s body, `withOutcome`'s
 callback and `withUse`'s action, nothing is committed inside the unmasked region (a borrow is committed before
 and released after, both masked). The suite enumerates the exit points (`ExitPoint`) with the service kept
 running: a later submission is refused with `ServiceStopped`, work queued before settles, the other worker's
@@ -2209,7 +2210,7 @@ closes is between two instructions, with no seam and no gate to hook (stated in 
 | `writeFully`, `OpWriteAt` | bytes in the file (nothing to release) | the same | the sweep, write |
 | `closeFile`, `OpCloseFile` | releases the descriptor | recorded as RAISED, never repeated; `closeBackingCore` keeps it (item 13); one native close is asserted | the sweep, close and the cleanup-close rows, after the effect |
 | `Volume.profileOf`, `OpStatFile`, `OpStatFilesystem` | nothing | n/a | the sweep, stat (profile) and statfs |
-| `Service`: `OpWorkerStart`, `OpWorkerStop`, `OpVolumeWait` | before-hooks only (`seamBefore`; no after-hook) | nothing is acquired before them | the startup rows; "still waits for a close in flight" |
+| `Service`: `OpWorkerStart`, `OpWorkerRunning`, `OpWorkerStop`, `OpVolumeWait` | before-hooks only (`seamBefore`; no after-hook) | nothing is acquired before them (at `OpWorkerRunning` the worker's guard is held, and its release owns the exit) | the startup rows; "still waits for a close in flight" |
 
 The ownership sweep has an **after dimension**: each of its 21 native calls at its stage is injected five ways (a typed
 failure, a thrown exception, a cancellation, and, **after the effect has happened**, a thrown exception and an
