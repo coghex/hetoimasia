@@ -1,16 +1,16 @@
--- | Corner cells through discovery.
+-- | Corner cells through their reads and discovery.
 --
--- The three authorities that decide where empty space passes (the opening
--- geometry, the connectivity compiler and discovery) agree on every corner shape
--- beside air, with the worked lower-block case and both sealed valleys checked
--- against literals. These examples still stand on a recipe until WGS-19 of #841
--- moves discovery.
+-- A stored cell reads as the key the geometry table lists, and masks of one material read as distinct keys. The three
+-- authorities that decide where empty space passes (the opening geometry, the connectivity compiler and discovery) agree
+-- on every corner shape beside air, with the worked lower-block case and both sealed valleys checked against literals.
+-- These examples still stand on a recipe until WGS-19 of #841 moves discovery, or WGS-20 moves the rest.
 module Test.Terrain.CornerAdmission (spec) where
 
 import Control.Monad (forM_)
 import Data.Maybe (fromMaybe, isJust)
 import Hetoimasia.Terrain.Cell
 import Hetoimasia.Terrain.Changes (ChangeLimits (..), Changes, RemoveOutcome (..), emptyChanges, removeCell)
+import Hetoimasia.Terrain.Coordinate (axisValue)
 import Hetoimasia.Terrain.Discovery
 import Hetoimasia.Terrain.Opening (airOpenings, connectCells, connectionArea, keyOpenings)
 import Hetoimasia.Terrain.Query
@@ -33,6 +33,8 @@ cornerKey = fromMaybe (error "corner zero") . resolveCorner . mustMask
 
 spec ∷ Spec
 spec = describe "Corner cells through source and reads" $ do
+  taggedReads
+  distinctFamilies
   removals
   agreement
 
@@ -43,8 +45,48 @@ columnSpec cells = SourceSpec ["stone"] [] [PatchSpec 0 0 z (z + 1) c | (z, c) �
 columnSource ∷ [CellSpec] → Source
 columnSource = mustSource . columnSpec
 
+readAt ∷ Source → Integer → Cell
+readAt source z = cellAt source emptyChanges (mustTile 0 0 z)
+
+runsOver ∷ Source → Integer → Integer → [(Integer, Integer, Cell)]
+runsOver source lo hi = case columnRuns defaultQueryLimits source emptyChanges (mustColumn 0 0) (mustRange lo hi) of
+  Left e → error (show e)
+  Right runs → [(zRangeLo (runRange r), zRangeHi (runRange r), runCell r) | r ← runs]
+
 removeAt ∷ Source → Changes → Integer → RemoveOutcome
 removeAt source changes z = either (error . show) id (removeCell (ChangeLimits 1000000) source (mustTile 0 0 z) changes)
+
+-- | Left exactly as they were until WGS-20 of #841: a stored cell's key and the distinct keys of one material, whose
+-- function ground this slice does not translate record for record.
+taggedReads ∷ Spec
+taggedReads = describe "a stored cell's key" $ do
+  it "equals the geometry table's key for each of the 15 occupied keys, and air has none" $ do
+    length allShapeKeys `shouldBe` 15
+    forM_ allShapeKeys $ \key → do
+      let cell = readAt (columnSource [keySpec "stone" key]) 0
+      cellShapeKey cell `shouldBe` Just key
+      fmap snd (cellOccupant cell) `shouldBe` Just key
+    cellShapeKey Air `shouldBe` Nothing
+    cellShapeKey (readAt (columnSource [SpecAir]) 0) `shouldBe` Nothing
+    cellShapeKey (readAt (columnSource []) 5) `shouldBe` Nothing
+  it "is what the highest occupied cell reports with its material" $
+    forM_ allShapeKeys $ \key → do
+      let source = columnSource [SpecAir, keySpec "stone" key, SpecAir]
+      fmap (\o → (toInteger (axisValue (occupiedLevel o)), materialIdString (occupiedMaterial o), occupiedShape o)) (highestOccupied source emptyChanges (mustColumn 0 0))
+        `shouldBe` Just (1, "stone", key)
+
+-- | Left exactly as it was until WGS-20 of #841: one of the corner keys of one material.
+distinctFamilies ∷ Spec
+distinctFamilies = describe "corner keys of one material" $ do
+  it "read as distinct keys in a cell, in the highest occupied cell and in a layer pair" $ do
+    cellShapeKey (readAt (columnSource [SpecCorner "stone" 15]) 0) `shouldBe` Just (cornerKey 15)
+    cellShapeKey (readAt (columnSource [SpecCorner "stone" 12]) 0) `shouldBe` Just (cornerKey 12)
+    cornerKey 12 `shouldSatisfy` (/= cornerKey 15)
+    let top spec' = fmap occupiedShape (highestOccupied (mustSource spec') emptyChanges (mustColumn 0 0))
+    top (SourceSpec ["stone"] [CornerLayerSpec Nothing (Just 4) "stone" 15] []) `shouldBe` Just (cornerKey 15)
+    top (SourceSpec ["stone"] [CornerLayerSpec Nothing (Just 4) "stone" 12] []) `shouldBe` Just (cornerKey 12)
+    runsOver (mustSource (SourceSpec ["stone"] [CornerLayerSpec Nothing (Just 2) "stone" 15, CornerLayerSpec (Just 2) (Just 4) "stone" 12] [])) 0 4
+      `shouldBe` [(0, 2, cellOf "stone" 15), (2, 4, CornerSolid (mustMaterial "stone") (mustMask 12))]
 
 -- | Left exactly as it was until WGS-20 of #841 moves the edit path: what a removal retains and how the cells read
 -- through it.

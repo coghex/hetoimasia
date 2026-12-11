@@ -7,13 +7,12 @@ module Test.Terrain.Query (spec) where
 import Control.Exception (evaluate)
 import Control.Monad (forM_)
 import Data.List (nub, permutations)
-import Data.Maybe (fromMaybe)
 import Hetoimasia.Terrain.Cell
 import Hetoimasia.Terrain.Changes
 import Hetoimasia.Terrain.Coordinate (axisValue)
 import Hetoimasia.Terrain.Generated
 import Hetoimasia.Terrain.Query
-import Hetoimasia.Terrain.Shape (ShapeKey, allShapeKeys, cornerMaskValue, keyCorner, mkCornerMask, resolveCorner)
+import Hetoimasia.Terrain.Shape (cornerMaskValue, keyCorner)
 import System.Mem.StableName (StableName, makeStableName)
 import Test.Hspec
 import qualified Test.Terrain.GeneratedFixtures as F
@@ -56,15 +55,6 @@ spec = describe "Queries and removals" $ do
   heldSpec
   Left.left
 
--- | The recipe of each of the 15 occupied keys, one recipe a column: the key of 'allShapeKeys' numbered x, in stone, at level
--- 0 of column (x, 0) for x from 0 to 14, its one record; air everywhere else.
-everyKey ∷ F.Gen
-everyKey = layered "each occupied key in its own column" [] [((x, 0), (0, 1, Just (Stone, maskOf key))) | (x, key) ← zip [0 ..] allShapeKeys]
-
--- | A key's corner mask.
-maskOf ∷ ShapeKey → Int
-maskOf = cornerMaskValue . keyCorner
-
 -- | The recipe 'soilOverStone': corner 15 of stone from the lowest supported level up to level -3, the full block below the
 -- function's lowest level, -3, and corner 15 of dirt on levels -3 to 0, in every column; air from the sky at level 1 up.
 soilStone ∷ F.Gen
@@ -78,10 +68,6 @@ soilStated = Stated (-3) 64 "stone" (\_ _ → 1) (\_ _ _ → Just ("dirt", 15))
 regionsAt ∷ [(Integer, Integer)] → [Integer] → [(Integer, Integer, Integer)]
 regionsAt columns levels = nub [F.regionOf x y z | (x, y) ← columns, z ← levels]
 
--- | The geometry table's key of a nonzero corner mask.
-keyOf ∷ Int → ShapeKey
-keyOf = fromMaybe (error "corner zero") . resolveCorner . either (error . show) id . mkCornerMask
-
 cellSpec ∷ Spec
 cellSpec = describe "cell queries" $ do
   it "answers air or a material with a shape, in a soil-over-stone source" $
@@ -90,36 +76,6 @@ cellSpec = describe "cell queries" $ do
       cellAt h emptyChanges (tile 0 0 (-1)) `shouldBe` Right (F.solid "dirt" 15)
       cellAt h emptyChanges (tile 0 0 (-3)) `shouldBe` Right (F.solid "dirt" 15)
       cellAt h emptyChanges (tile 0 0 (-4)) `shouldBe` Right (F.solid "stone" 15)
-  it "read as distinct keys in a cell, in the highest occupied cell and in a layer pair" $
-    -- the five recipes, one a column, all stone: a cell of corner 15 at level 0 of column 0 and of corner 12 in column 1;
-    -- corner 15 from the lowest supported level up to level 4 in column 2 and corner 12 in column 3; and in column 4 the
-    -- layer pair, corner 15 from the lowest supported level up to level 2 under corner 12 on levels 2 and 3
-    let corners =
-          layered "corner 15 and corner 12 of stone" [] $
-            [((0, 0), (0, 1, Just (Stone, 15))), ((1, 0), (0, 1, Just (Stone, 12))), ((2, 0), (lowest, 4, Just (Stone, 15))), ((3, 0), (lowest, 4, Just (Stone, 12)))]
-              <> [((4, 0), (lowest, 2, Just (Stone, 15))), ((4, 0), (2, 4, Just (Stone, 12)))]
-     in onHeld corners (regionsAt [(x, 0) | x ← [0 .. 4]] [0]) $ \h → do
-          fmap cellShapeKey (cellAt h emptyChanges (tile 0 0 0)) `shouldBe` Right (Just (keyOf 15))
-          fmap cellShapeKey (cellAt h emptyChanges (tile 1 0 0)) `shouldBe` Right (Just (keyOf 12))
-          keyOf 12 `shouldSatisfy` (/= keyOf 15)
-          fmap (fmap occupiedShape) (highestOccupied h emptyChanges (F.col 2 0)) `shouldBe` Right (Just (keyOf 15))
-          fmap (fmap occupiedShape) (highestOccupied h emptyChanges (F.col 3 0)) `shouldBe` Right (Just (keyOf 12))
-          fmap (fmap F.runsOf) (columnRuns defaultQueryLimits h emptyChanges (F.col 4 0) (rng 0 4))
-            `shouldBe` Right (Right [(0, 2, F.solid "stone" 15), (2, 4, F.solid "stone" 12)])
-  it "equals the geometry table's key for each of the 15 occupied keys, and air has none" $ do
-    onHeld everyKey (foldr (\r rs → if r `elem` rs then rs else r : rs) [] [F.regionOf x 0 z | x ← [0 .. 14], z ← [0, 1]]) $ \h → do
-      length allShapeKeys `shouldBe` 15
-      forM_ (zip [0 ..] allShapeKeys) $ \(x, key) → do
-        fmap cellShapeKey (cellAt h emptyChanges (tile x 0 0)) `shouldBe` Right (Just key)
-        fmap (fmap snd . cellOccupant) (cellAt h emptyChanges (tile x 0 0)) `shouldBe` Right (Just key)
-        fmap (fmap (\o → (toInteger (axisValue (occupiedLevel o)), materialIdString (occupiedMaterial o), occupiedShape o))) (highestOccupied h emptyChanges (F.col x 0))
-          `shouldBe` Right (Just (0, "stone", key))
-      cellShapeKey Air `shouldBe` Nothing
-    -- the recipe of one column holding a record of air at level 0, read from its held chunk; then the recipe with no records
-    onHeld (layered "a record of air at level 0" [] [((0, 0), (0, 1, Nothing))]) [F.regionOf 0 0 0] $ \h →
-      fmap cellShapeKey (cellAt h emptyChanges (tile 0 0 0)) `shouldBe` Right Nothing
-    onHeld (layered "nothing at all" [] []) [] $ \h →
-      fmap cellShapeKey (cellAt h emptyChanges (tile 0 0 5)) `shouldBe` Right Nothing
   it "answers the same for any request order" $
     onHeld soilStone (regionsAt [(1, 2)] [-3 .. 0]) $ \h → do
       let zs = [5, -4, 0, lowest, highest, -3, -2, 1, -1000000]
@@ -201,13 +157,6 @@ surfaceSpec = describe "highest occupied cell" $ do
   it "falls through a removed run to the cell below it" $
     onHeld soilStone (regionsAt [(0, 0)] [-3 .. 0]) $ \h →
       fmap (fmap occupant) (highestOccupied h (mustChanges [(mustColumn 0 0, mustRange (-1) 1)]) (F.col 0 0)) `shouldBe` Right (Just (-2, ("dirt", 15)))
-  it "is what the highest occupied cell reports with its material" $
-    -- the recipe of each key, one a column: in column (x, 0) a record of air at level 0, the key of 'allShapeKeys' numbered x
-    -- in stone at level 1 and air at level 2; air everywhere else
-    onHeld (layered "each occupied key at level 1" [] (concat [[((x, 0), (0, 1, Nothing)), ((x, 0), (1, 2, Just (Stone, maskOf key))), ((x, 0), (2, 3, Nothing))] | (x, key) ← zip [0 ..] allShapeKeys])) (regionsAt [(x, 0) | x ← [0 .. 14]] [0]) $ \h →
-      forM_ (zip [0 ..] allShapeKeys) $ \(x, key) →
-        fmap (fmap (\o → (toInteger (axisValue (occupiedLevel o)), materialIdString (occupiedMaterial o), occupiedShape o))) (highestOccupied h emptyChanges (F.col x 0))
-          `shouldBe` Right (Just (1, "stone", key))
   it "answers the solid under a removed stretch of unbounded width" $ do
     -- the recipe 'soilOverStone' with two patches of column (1, 1): air from level -10^12 up to level 0, and corner 9 of dirt
     -- at level 2^60
