@@ -539,6 +539,19 @@ sky-level function is not part of the chunk: reads and `chunkPockets` call it to
 a call can raise after a chunk packed. Turning an exception into a typed error belongs to
 the service that calls the function.
 
+### A service's reads
+
+A service that holds chunks for its callers uses four more pure exports, none of which changes an answer above:
+
+* `dropChunk region chunks` stops holding one chunk; nothing changes when none is held for the region.
+* `readsSky source lo hi` says whether a read of a column's levels `[lo, hi)` meets the stated levels, the only reads whose answer can
+  depend on the column's sky level. `askedChunks source column sky lo hi` lists, ascending, the regions such a read asks for given
+  that sky level: those of its levels inside the stated levels and below the sky level.
+* `withSkyLevel sky held` reads a held source with that sky level for every column and never calls the sky-level function; a read
+  of one column answers what it answers when the function gives that level for it.
+* `materializeReusing` materializes over a held source keeping the resident cells it is merged with as they are, and asks the source
+  only for the levels no resident segment holds, so a load needs no chunk its own levels do not.
+
 ### Size
 
 A packed chunk is one unboxed byte array: for each column a 32-bit word marking the levels
@@ -1796,7 +1809,10 @@ the old one (the existing withdrawal), storing the new description and admitting
 regions in priority order through the ordinary `planAdmission` while they fit now; the rest
 stay pending, and every `Service` admits the next pending regions in the same order
 whenever they fit (nothing is protected from eviction but the regions an admission names).
-Cancelled work keeps its charges until its owner acknowledges it. Properties check that the
+Cancelled work keeps its slot, its scratch and the rest of its resident reservation until
+its owner reports its completion or acknowledgement; the region's record and the chunk
+figure, each if it holds it, can return earlier, when the region gets its first detail and
+when the chunk is held. Properties check that the
 kept prefix is what the ordinary path leaves (right after the set `Service` has nothing
 more for the view; the kept prefix is stable; growing the description one region at a time
 keeps `min i k`), that replacing is the same as withdrawing and setting, and that a stored
@@ -1807,15 +1823,18 @@ What camera work can occupy, and why it cannot starve explicit work. The mechani
 a reserve of room, not a race: camera admission and hold acquisition are refused
 (busy) unless the resident bytes the camera side keeps out of explicit reach stay
 within the bank less the explicit resident minimum (`limitExplicitResidentBytes`).
-Those bytes are every held region charged at its stored maximum (a pinned region can
-grow and cannot be evicted) plus camera work's reservations and the detail of the
-regions it is in (finite work, but not reclaimable while it is queued or running).
+Those bytes are every region that is held or that a camera job is in, once each, at its
+stored maximum (such a region can grow and cannot be evicted), plus camera jobs'
+reservations less one region record for each region in which one reserves it (the
+region's stored maximum already holds the record; finite work, but not reclaimable while
+it is queued or running), plus each held chunk a live camera job that asked for it keeps.
+The bound holds in every state, not only when camera work is admitted.
 
 | Camera holding | Reclaimable by an explicit request? | Worst case kept out of explicit reach |
 | --- | --- | --- |
 | Resident detail held only by camera interests | Yes: the view's interest is dropped and its demand is pending again | none |
 | A held chunk kept only by a view's interest that asked for it | Yes: it goes with its region or alone, the view's interest is dropped and its demand is pending again, and a job only that interest needed ends (`admissionDropped`, `admissionCancelling`) | none |
-| Queued and running camera jobs (reservation, scratch) | They finish under the progress assumptions; foreground jobs are dispatched first and aged ones are not starved | within the resident bank less the explicit minimum, checked at admission, so re-admitting camera jobs cannot restore a reservation that blocks explicit work |
+| Queued and running camera jobs (reservation, scratch) | They finish under the progress assumptions; foreground jobs are dispatched first and aged ones are not starved | each region a camera job is in at its stored maximum, with the jobs' reservations less the record that maximum holds, within the resident bank less the explicit minimum in every state, so re-admitting camera jobs cannot restore a reservation that blocks explicit work |
 | Pins and borrowers over resident regions | No while held | each held region at its stored maximum, within the same bound; the bound is also an invariant of the model |
 | Descriptions, interests, hold records, scratch | No while held | draw only on the staging beyond the explicit staging minimum (`limitExplicitStagingBytes`) |
 | Load-job slots | Dispatch is foreground first | no reservation needed |
@@ -1828,10 +1847,14 @@ the chunk is not held, every job loading the chunk it asked for, an explicit one
 when that is the only reason. A view's interest needs only camera work: an explicit job that
 loads its chunk after the admission is not kept by the view. A view's interest that asks for
 a cell or a chunk neither resident or held nor loaded by a live camera job is dropped and its
-region pending again, after every step. The share counts camera work's reservations, chunk reservations
-included, its scratch with chunk staging, and the detail of the regions it is in with the
-held chunks that camera-work asking jobs keep (`modelCameraCount`). Only a camera admission
-and a hold acquisition raise what the share must hold beyond them.
+region pending again, after every step. The resident share counts, in every state
+(`modelCameraCount`): each region that is held or that camera work is in, once, at its
+stored maximum; camera work's reservations, chunk reservations included, less one region
+record for each region in which it reserves one; and the held chunks that live camera-work
+asking jobs keep. The staging share counts camera work's scratch with its chunk staging. A
+region's record is charged once: when a region gets its first detail, every job there
+returns its reservation for the record. Only a camera admission and a hold acquisition raise
+the count.
 
 The explicit caps are validated from the request alone, independent of the model's
 state:
@@ -1962,7 +1985,9 @@ admission unit is one explicit request covering all of its regions, or one regio
 job of a camera demand. A unit reserves every credit together or none, and is fully
 funded at admission from free capacity plus an eviction set chosen and committed in
 the same step; it is never refused afterwards. A job funded by committed victims
-waits only for those victims' `VictimReleased` events, then is queued. A victim
+waits for those victims' `VictimReleased` events, then is queued; a reservation the
+model returns to it (its region's record, its chunk figure) comes off the bytes it
+awaits first, so it can also be queued, and listed as funded, before a victim reports. A victim
 cannot regain an interest or a hold, and a victim's bytes are never promised twice.
 Checks run in a fixed order and the first failure is reported:
 
@@ -1999,9 +2024,11 @@ cells are already resident or already being loaded only gains an interest; any
 cells that are not get a job of exactly those cells. Disjoint demands in one region
 are never joined by filling the cells between them, and unloaded detail is never
 air. Canceling an interest cancels a job only when no other interest intersects it;
-a running job nobody needs is marked cancelling and keeps its scratch and resident
-reservation until its completion or acknowledgement is reported, and its result is
-dropped.
+a running job nobody needs is marked cancelling, and its result is dropped. Its slot,
+its scratch and the rest of its resident reservation stay charged until its completion
+or acknowledgement is reported; two reservations can return earlier, each if the job
+holds it: the region's record when the region gets its first detail, and the chunk
+figure when the chunk is held.
 
 **Generated chunks.** A demand says whether it asks for its region's chunk, an entry of a
 camera description included. Under a chunk figure of zero a description with any entry that
@@ -2048,7 +2075,10 @@ as a whole, never a queue of pan events. Replacing it is exactly withdrawing the
 current demand (its description and all its interests, through the ordinary withdrawal)
 and admitting the new demand as a fresh one; there is no replacement-specific path. Work
 only this view needed that is still queued is dropped, and running work is cancelled and
-freed only when its owner acknowledges it; work another caller needs is untouched, and
+freed (its slot, its scratch and the rest of its resident reservation) only when its owner
+reports its completion or acknowledgement, while the region's record and the chunk figure,
+each if it holds it, can return earlier, when the region gets its first detail and when the
+chunk is held; work another caller needs is untouched, and
 the jobs the withdrawal made obsolete are reported (dropped at once if queued, awaiting
 their acknowledgement if running). Each region is admitted as its own unit, strictly in
 the order of the demand: the first region that cannot be admitted holds back the regions
@@ -2068,16 +2098,16 @@ transition is held to them:
 * no bank or slot over its limit;
 * no resident region over the most its extent allows (`RegionOverMaximum`);
 * what the camera side keeps out of explicit reach within the camera share of the
-  resident bank (`CameraResidentOverShare`): every held region at its stored maximum
-  plus the reservations of camera work, held regions' jobs included, and, for an
-  admission or a hold, the detail of the regions camera work is in and the held chunks
-  its asking jobs keep;
+  resident bank (`CameraResidentOverShare`), in every state: every region that is held
+  or that camera work is in, once, at its stored maximum; the reservations of camera
+  work less one region record for each region in which it reserves one (the record is
+  charged once); and the held chunks its live asking jobs keep;
 * what the camera side uses of the staging bank within the camera share
   (`CameraStagingOverShare`): view descriptions, view interests, hold records and
   camera work's scratch and chunk staging.
 
 An admission (`planAdmission`) and a hold (`AcquireHold`) are tested against the state
-they would produce (`admissionCheck`) and are busy if it would break a rule; an owner's
+they would produce (`chargeCheck`) and are busy if it would break a rule; an owner's
 report (`JobCompleted`, `RemovalCommitted`) is a contract failure if it would
 (`guardCharge`), changing nothing; and `step` refuses, as a `ChargeBreached` contract
 failure, any transition whose result breaks a rule, so a path that forgot a check cannot
