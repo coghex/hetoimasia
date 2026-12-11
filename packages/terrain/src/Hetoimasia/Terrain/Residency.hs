@@ -86,14 +86,21 @@
 -- its scratch and resident reservation until its completion or acknowledgement
 -- is reported, and its result is dropped.
 --
--- A demand may ask for its region's generated chunk ('demandChunk'; a camera
--- description may not). A job created for such a demand while the chunk is not
--- held loads it, and a demand with no cell left to load gets a job for the chunk
--- alone when nothing loads it. The first used completion makes the chunk held;
--- the other jobs' resident chunk reservations then return. A held chunk is kept
--- by an interest that asked for it and by a live job created for one, and goes as
--- a victim with its region or alone ('admissionChunkVictims'); while it goes, a
--- demand that asks for it is busy ('ChunkEvicting').
+-- A demand may ask for its region's generated chunk ('demandChunk'), an entry of
+-- a camera description included, except under limits whose chunk figure is zero,
+-- where it is invalid ('ChunksDisabled'; a camera description as submitted, before
+-- it is merged or clipped, so nothing of it is admitted). A job created for such a
+-- demand while the chunk is not held loads it, and a demand with no cell left to
+-- load gets a job for the chunk alone when nothing loads it. The first used
+-- completion makes the chunk held; the other jobs' resident chunk reservations then
+-- return. A held chunk is kept by an interest that asked for it and by a live job
+-- created for one, and goes as a victim with its region or alone
+-- ('admissionChunkVictims'); while it goes, a demand that asks for it is busy
+-- ('ChunkEvicting'). A view's interest keeps a chunk against camera work only: an
+-- explicit admission takes it, drops the interest and leaves the view's demand
+-- pending, and reports the jobs that leaves unneeded ('admissionDropped',
+-- 'admissionCancelling'). For its chunk, as for its cells, a view's interest waits
+-- only on camera work.
 --
 -- == Content revisions
 --
