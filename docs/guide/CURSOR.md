@@ -1,38 +1,36 @@
 # Guide cursor
 
-Resume after: `b800f2fe9f81e3daaa53222759293fd17b97d04d` · [2026-11-23T162528Z-b800f2f](2026-11-23T162528Z-b800f2f.md) · 2026-11-23T17:22:00Z
+Resume after: `ac1d06aa79bb49725370b9dfff25b7781d912609` · [2026-12-11T231412Z-ac1d06a](2026-12-11T231412Z-ac1d06a.md) · 2026-12-11T23:25:01Z
 Covered beyond the boundary: none
 
 ## Next
 
-The authorized follow-up walk is finished. GUIDE-1, GUIDE-3 and GUIDE-4 are filed as #727, #728 and #729; the manager routes review, solve and merge. GUIDE-2 is deferred until the owner decides how slopes work, then recheck whether its retained draft still applies. No unprocessed actionable finding or pending approval question remains.
-
-A future review resumes new merged work from the unchanged pin above against the November 23 generic-library vision. The 48 unfinished issue-specification audits remain explicit in coverage; finishing this follow-up walk does not complete those audits or establish that the filed repairs have merged.
+#841 has a defined native path. WGS-13 needs #862 and the merged WGS-18. WGS-19 (#890) proceeds independently under the owner’s deletion rule. Authoritative visibility is the later owner decision.
 
 ## Open findings
 
-- 2026-11-23T162528Z-b800f2f/GUIDE-2 — shape 15 public Haddock still says flat top — [deferred]: owner slope-model decision (relay `junfaykd8eiysu3qhp42d83q8n`)
+- 2026-12-11T231412Z-ac1d06a/GUIDE-1 — public edit-bank accounting omits mask and exact runs — unprocessed.
+- 2026-11-23T162528Z-b800f2f/GUIDE-2 — historically deferred for slope policy. #844 removed its subject, and the current Shape Haddock is correct. No surviving action.
 
 ## Pending handoff
 
-- All 63 merged PR items have recorded conclusions at stated depths (six docs exclusions); broad changes are targeted, not exhaustive rereviews. 41/89 issue snapshots complete or inherited; the 48 unfinished full body/comment audits are enumerated in the report and coverage.
-- Widdershins owns game renderer/world/content and #636's transferred unfinished work. Four terrain packages stay in Hetoimasia by explicit owner decision; #645/#714 were not merged. Ecce-homo assets await agreed provenance import/removal. No engine application-state-store successor is approved or currently a goal.
-- Open known work: #563, #702, #708, #712, #718, #720, #723, #727, #728, #729; #446 remains deferred on its named consumer/Q-10. M1 still promises no state/RNG/replay/whole-session determinism or hostile containment.
-- Owner-approved #586 optional init watchdog is a narrow exception beside V-3's general deadline wording; docs-push supersedes V-11's old docs-in-PR sentence. These are reconciliation notes, not defects.
-- End recheck 2026-11-23T17:22:00Z: no head/vision/PR/issue movement. Static owned-start guard passed; no builds, executable tests, probes or desktop runs. Clean run checkout removed; old unfinished October 21 evidence left untouched.
+- 74 PRs covered at the recorded static depths. No tests or probes. Sixteen previously unfinished issue snapshots have fresh targeted dispositions. The other 32 historical issue audits remain outside this fix.
+- #727 was dropped with residual risk accepted. #728 and #729 shipped. #636 closed by transfer and #446 closed without a consumer; #868 is the narrower Vulkan copy.
+- #841 has 13 delivered slices including docs-only #845. D-13 is an owner-accepted mechanics exception to V-9. #825/#831 are test attribution questions, #887 concerns the test rig.
+- End recheck at 23:25:01 UTC found new specifications for #862 and #890. Both are pending at their new fingerprints. The head, published vision and PR set stayed unchanged.
 
 ## Alignment
 
 | Principle | Reading | Since | Note |
 |---|---|---|---|
-| V-1 | aligned | 2026-11-23T162528Z-b800f2f | New published generic-library vision; Widdershins owns game direction. Four terrain packages expressly retained in #636. No next engine application-state-store goal. |
-| V-2 | aligned | 2026-11-23T162528Z-b800f2f | Concrete consumers drove bounded mechanisms; unfinished game integration moves to Widdershins rather than becoming an engine successor plan. |
-| V-3 | drifting | 2026-11-23T162528Z-b800f2f | GUIDE-1: test subprocess cleanup can signal an unreserved numeric group identity. Other inspected service leases and pins wait for actual retirement. |
-| V-4 | aligned | 2026-11-23T162528Z-b800f2f | Required-request precedence and typed storage failure/pressure paths preserve domain, cancellation and supervised-defect distinctions. |
-| V-5 | aligned | 2026-11-23T162528Z-b800f2f | Bounded preparation, coherent pinned regional views, payload staging outside STM. Lua ticks are not application simulation commits. |
-| V-6 | aligned | 2026-11-23T162528Z-b800f2f | Checked renderer materials and handles; CPU result lifetime remains distinct from GPU completion. No new device qualification. |
-| V-7 | aligned | 2026-11-23T162528Z-b800f2f | Nonblocking macOS listener plus runtime readiness wait; no binding-wide performance claim. |
-| V-8 | aligned | 2026-11-23T162528Z-b800f2f | Executable provenance and optional init watchdog retain explicit platform scope; #718 remains an open Wayland concern. |
-| V-9 | aligned | 2026-11-23T162528Z-b800f2f | Trusted filtered Lua and engine-owned leases; no containment, state store, rollback or replay promise inferred. |
-| V-10 | drifting | 2026-11-23T162528Z-b800f2f | GUIDE-1 misses a reuse schedule; GUIDE-2/3 public Haddocks contradict code; GUIDE-4 reconstructed keys disagree across queries. Routine/optional and capability isolation improve the remaining evidence. |
-| V-11 | aligned | 2026-11-23T162528Z-b800f2f | Pinned review with per-item depth; docs-push owner agreement supersedes old documentation-in-PR wording. No approval or new native receipt. |
+| V-1 | aligned | 2026-11-23T162528Z-b800f2f | The game supplies its world function and content. The reusable terrain, Lua and Vulkan services remain in the engine. |
+| V-2 | aligned | 2026-11-23T162528Z-b800f2f | Native generated reads, bounded chunks and a GPU-only copy have concrete consumers. Further service work has prerequisites. |
+| V-3 | drifting | 2026-11-23T162528Z-b800f2f | Prior accepted residual #727 survives. New generation and storage guards and independent lease/credit releases reinforce ownership. |
+| V-4 | aligned | 2026-11-23T162528Z-b800f2f | Admission refusal, typed generation/pressure failures, stale observations and winning publication are distinct. |
+| V-5 | aligned | 2026-11-23T162528Z-b800f2f | Off-owner generation, finite job/residency budgets and coherent snapshot detail. |
+| V-6 | aligned | 2026-11-23T162528Z-b800f2f | Checked same-device copy and explicit target uses; scheduled polls retain their deadline. |
+| V-7 | aligned | 2026-11-23T162528Z-b800f2f | No new general foreign-call cost or native diagnostic qualification assessed. |
+| V-8 | aligned | 2026-11-23T162528Z-b800f2f | #736 bounds the Wayland observation; the corner renderer montage records one revision and device run. |
+| V-9 | drifting | 2026-12-11T231412Z-ac1d06a | Owner-accepted D-13 exception: camera-driven discovery can influence authoritative rules. Future fog/authority decision remains open. |
+| V-10 | drifting | 2026-11-23T162528Z-b800f2f | #875/#881 assertion-preservation rounds, #886/#889 discarded test gate and the owner’s December 10–11 test direction. GUIDE-1 also misstates an accounting contract. |
+| V-11 | drifting | 2026-12-11T231412Z-ac1d06a | #881 required body-only evidence revisions and repeat approval for a test-only deletion. Owner decisions CY/CZ narrowed review scope. |
