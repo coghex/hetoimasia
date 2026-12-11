@@ -201,13 +201,35 @@ pairSpec = describe "a pair of cells" $ do
     cellAt fixture (replaceResult (must apart)) (mustTile 5 5 7) `shouldBe` corner "b" 2
 
 refusalSpec ∷ Spec
-refusalSpec = describe "refusals" $
+refusalSpec = describe "refusals" $ do
+  let one = entry 20 Air (corner "c" 13)
+      held = placeAll emptyChanges [(30, corner "c" 1)]
+      refused request = replaceCells limitless fixture request held
+  it "refuses an empty request, three entries and a repeated position as invalid, however the cells compare" $ do
+    refused [] `shouldBe` Left InvalidReplacement
+    refused [one, entry 21 Air Air, entry 22 Air Air] `shouldBe` Left InvalidReplacement
+    refused [one, entry 20 Air (corner "c" 4)] `shouldBe` Left InvalidReplacement
+    refused [entry 20 (corner "a" 7) (corner "c" 13), entry 20 (corner "a" 9) (corner "c" 4)] `shouldBe` Left InvalidReplacement
+  it "refuses a request of three or more entries without traversing it" $ do
+    let three = [one, entry 21 Air Air, entry 22 Air Air]
+    replaceCells limitless fixture (take 3 three ++ error "the tail is never read") held `shouldBe` Left InvalidReplacement
+    replaceCells limitless fixture (cycle three) held `shouldBe` Left InvalidReplacement
   it "treats an observed material the overlay holds but the source does not declare as stale" $ do
     let withoutC = mustSource (SourceSpec ["a", "b"] [layer 0 4 "a" 15, layer 40 41 "b" 15] [])
         placed = placeAll emptyChanges [(20, corner "c" 13)]
     cellAt withoutC placed (tile 20) `shouldBe` corner "c" 13
     replaceCells limitless withoutC [entry 20 (corner "c" 13) Air] placed `shouldBe` Left StaleReplacement
     replaceCells limitless fixture [entry 20 (corner "c" 13) Air] placed `shouldSatisfy` either (const False) replaceChanged
+  it "refuses a corner solid with mask 0 as an observed or a final cell, and an undeclared final material" $ do
+    refused [entry 20 (corner "a" 0) (corner "c" 13)] `shouldBe` Left InvalidReplacement
+    refused [entry 20 Air (corner "a" 0)] `shouldBe` Left InvalidReplacement
+    refused [entry 20 Air (corner "z" 13)] `shouldBe` Left InvalidReplacement
+    refused [entry 20 Air (corner "z" 3)] `shouldBe` Left InvalidReplacement
+  it "decides an invalid request from the request alone, before a stale observation" $ do
+    let staleAndInvalid = [entry 0 (corner "a" 9) Air, entry 20 Air (corner "z" 13)]
+    refused staleAndInvalid `shouldBe` Left InvalidReplacement
+    refused (reverse staleAndInvalid) `shouldBe` Left InvalidReplacement
+    refused [entry 0 (corner "a" 9) Air] `shouldBe` Left StaleReplacement
 
 contractsSpec ∷ Spec
 contractsSpec = describe "removal, narrowing and merging over exact cells" $ do
