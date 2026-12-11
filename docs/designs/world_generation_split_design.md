@@ -1251,7 +1251,10 @@ for the manager's ordering:
   held with what became of it (deleted with its reason, or left in place
   with the slice that takes it) and the counts; every example left is
   unchanged; every behaviour they guarded that is not a property of the
-  recipe keeps at least one example; no library file changes.
+  recipe keeps at least one example, but for two things the growth module's
+  deletion drops without a cover: its allocation comparisons, and its case
+  of four one-cell demands making four known cells in four segments; no
+  library file changes.
 - **Out of scope:** new behaviour; the discovery and connectivity modules
   (WGS-19 to WGS-21); the service's suites; changing or removing the recipe's
   code.
