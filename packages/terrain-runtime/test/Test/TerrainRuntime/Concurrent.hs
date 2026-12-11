@@ -32,6 +32,7 @@ import qualified Test.TerrainRuntime.OutputSpec as OutputSpec
 import qualified Test.TerrainRuntime.Basic as Basic
 import qualified Test.TerrainRuntime.Budgets as Budgets
 import qualified Test.TerrainRuntime.ViewChunks as ViewChunks
+import qualified Test.TerrainRuntime.FunctionArena as FunctionArena
 import qualified Test.TerrainRuntime.ClientBatchSpec as ClientBatchSpec
 import qualified Test.TerrainRuntime.Closure as Closure
 import qualified Test.TerrainRuntime.Credits as Credits
@@ -142,6 +143,7 @@ entries =
   , Entry "Credits" (Concurrent "credits returned at the owner's acknowledgement") Credits.spec
   , Entry "Limits" (Concurrent "the service's limits reached through the owner") Limits.spec
   , Entry "ViewChunks" (Concurrent "view demands through the owner, gated") ViewChunks.spec
+  , Entry "FunctionArena" (Concurrent "an arena over the game's generator: the owner, the generation workers and callers' threads, ordered by held calls and gates") FunctionArena.spec
   , Entry "Oracle" (Concurrent "the service against an independent model, through the owner") Oracle.spec
   , Entry "Interleaving" (Concurrent "orders of the owner's work, ordered by gates") Interleaving.spec
   , Entry "Closure" (Concurrent "closure against pending work, ordered by gates") Closure.spec

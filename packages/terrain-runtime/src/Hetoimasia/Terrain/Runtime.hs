@@ -70,6 +70,7 @@ module Hetoimasia.Terrain.Runtime
   , IntegritySource (..)
   , faultCode
   , Failure (..)
+  , GeneratorFailure (..)
   , Refused (..)
   , BusyWhy (..)
   , Precondition (..)
@@ -78,9 +79,12 @@ module Hetoimasia.Terrain.Runtime
   , OpenOptions (..)
   , defaultOpenOptions
   , openArenaOptions
+  , openGeneratedArena
+  , openGeneratedArenaOptions
   , attachArena
   , attachArenaFrom
   , creatorLeaseSTM
+  , creatorRecipeLeaseSTM
   , cellAt
   , columnAt
   , surfaceAt
@@ -263,7 +267,7 @@ module Hetoimasia.Terrain.Runtime
 
 import Control.Concurrent.STM
 import Control.Exception (Exception, ExceptionWithContext, SomeException, mask, rethrowIO, throwIO, try, tryWithContext)
-import Control.Monad (void, when)
+import Control.Monad (forM, void, when)
 import Data.Int (Int64)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (isJust, isNothing)
@@ -287,11 +291,14 @@ import Hetoimasia.Terrain.Changes (changesBytes)
 import Hetoimasia.Terrain.Runtime.Internal.Core
 import Hetoimasia.Terrain.Shape (CornerMask)
 import Hetoimasia.Terrain.Runtime.Internal.Owner (ownerDefinition)
+import Hetoimasia.Terrain.Runtime.Internal.Generation (generationDefinition)
 import Hetoimasia.Terrain.Runtime.Internal.Receipts (ReceiptTable, packedTiles, slotsHeld, slotsReserved)
 import Hetoimasia.Terrain.Runtime.Receipt (Acknowledgment, OperationId, ReceiptRequest, receiptTableBytes)
 import Hetoimasia.Terrain.Runtime.Internal.Snapshot
 import Hetoimasia.Terrain.Runtime.Internal.Types
 import Hetoimasia.Terrain.Runtime.Settlement
+import Hetoimasia.Terrain.Generated (GeneratorSpec, heldRegions)
+import Control.DeepSeq (NFData)
 import Hetoimasia.Terrain.Runtime.Backed.Port (StoragePort (..), storagePort)
 import Hetoimasia.Terrain.Runtime.Backed.Fault (FullWhy (..), IntegritySource (..), StorageFault (..), faultCode)
 import Hetoimasia.Terrain.Runtime.Backed.RegionCopy
@@ -349,6 +356,7 @@ defaultConfig =
     , configEditBank = defaultEditBankSpec
     , configConnectivity = defaultConnectivityLimits
     , configDiscovery = defaultDiscoveryLimits
+    , configGenerationWorkers = 2
     }
 
 -- | What the service borrows. Each is narrow: the parent session's admission as
@@ -401,6 +409,7 @@ withTerrainService config ports body = do
   either throwIO pure removalStagingChecked
   either throwIO pure (queryKeepChecked config)
   limits <- either throwIO pure (modelLimitsChecked config)
+  when (configGenerationWorkers config < 1) (throwIO (ConfigGenerationWorkers (configGenerationWorkers config)))
   compileBank <- either throwIO pure (compileBankChecked (configMaxArenas config) (configConnectivity config))
   bank <- newTVarIO (newAdmission editBank)
   -- The storage backend's scope encloses the service's: the owner drains and closes its
@@ -413,17 +422,21 @@ withTerrainService config ports body = do
     -- the start's own wait is interruptible, and the foundation's start drains a
     -- worker it could not acknowledge before it propagates.
     mask $ \restore → do
+      -- THE OWNER STARTS FIRST, then the generation workers, each under the owner's supervision and policy and through its
+      -- startup to its acknowledgement (its guard is registered by then). A worker that exits before it acknowledges fails the
+      -- construction: the service is closed, and the owner and every worker started are stopped and joined.
       started <- try (superviseOwner (portSupervisor ports) (ownerDefinition svc))
       owner <- case started of
         Left (failure ∷ SomeException) → do
           atomically (modifySt svc (\st → st {stateOwner = OwnerStopped}))
           throwIO failure
         Right control → pure control
+      workers <- startWorkers svc owner [0 .. configGenerationWorkers config - 1] []
       -- The body runs to its end or its failure; the drain then runs whatever
       -- happened. The body's own failure, with its context, is the one that
       -- propagates; an interruption received while draining is delivered after it.
       outcome <- tryWithContext (restore (body svc))
-      late <- drain svc owner
+      late <- drain svc owner workers
       case outcome of
         Right result → maybe (pure result) rethrowIO late
         Left primary → rethrowIO (primary ∷ ExceptionWithContext SomeException)
@@ -438,19 +451,40 @@ withTerrainService config ports body = do
     -- outstanding. There is no deadline and no detach. Any exception received
     -- while waiting, of whatever type (a cancellation can deliver any), is
     -- remembered with its context, not obeyed, and returned.
-    drain svc owner = do
+    startWorkers _ _ [] started = pure (reverse started)
+    startWorkers svc owner (index : rest) started =
+      try (superviseOwner (portSupervisor ports) (generationDefinition svc index)) >>= \case
+        Left (failure ∷ SomeException) → do
+          abandon svc owner started
+          throwIO failure
+        Right control → startWorkers svc owner rest (control : started)
+    -- A construction that fails after the owner started closes the service, and stops and joins the owner and the workers it
+    -- started. The join is the drain's: an exception received while it waits is not obeyed, so the construction's failure
+    -- propagates only once they have ended.
+    abandon svc owner workers = do
       atomically (closeServiceSTM svc)
       stopOwner owner
-      wait Nothing
+      mapM_ stopOwner workers
+      void (protectedWait (awaitOwnerEnd owner >> mapM_ awaitOwnerEnd workers) Nothing)
+    -- The scope's end waits for the generation workers, each of which ends after the call it runs returns, but never for a
+    -- caller's own sky-level call: that runs on the caller's thread.
+    drain svc owner workers = do
+      atomically (closeServiceSTM svc)
+      stopOwner owner
+      mapM_ stopOwner workers
+      protectedWait retired Nothing
       where
         retired = do
           awaitOwnerEnd owner
+          mapM_ awaitOwnerEnd workers
           st <- readSt svc
           check (stateBorrowers st == 0)
-        wait late =
-          tryWithContext (atomically retired) >>= \case
-            Right () → pure late
-            Left (interruption ∷ ExceptionWithContext SomeException) → wait (maybe (Just interruption) Just late)
+    -- Wait for a condition with no deadline. Any exception received while waiting is remembered with its context, the first one
+    -- kept, and returned once the condition holds.
+    protectedWait condition late =
+      tryWithContext (atomically condition) >>= \case
+        Right () → pure late
+        Left (interruption ∷ ExceptionWithContext SomeException) → protectedWait condition (maybe (Just interruption) Just late)
 
 -- | Wait until the owner has ended, however it ended. There is no deadline.
 awaitOwnerStopped ∷ Service → IO ()
@@ -509,6 +543,16 @@ openArena svc client name spec = arrival (\case AOpened lease → Just lease; _ 
 openArenaOptions ∷ Service → Client → Text → SourceSpec → OpenOptions → IO (Either Refused (Pending ArenaLease))
 openArenaOptions svc client name spec options = arrival (\case AOpened lease → Just lease; _ → Nothing) (\ep → openArenaWithOptions svc ep client name spec options)
 
+-- | Open a named arena over the game's generator ('openGeneratedArenaWithOptions'): its ground is made by the game's functions,
+-- called only on the service's generation workers (the chunk function) and on the thread of a caller that forms a read (the
+-- sky-level function, for that read's column).
+openGeneratedArena ∷ (Bounded m, Enum m, NFData m) ⇒ Service → Client → Text → GeneratorSpec m → IO (Either Refused (Pending ArenaLease))
+openGeneratedArena svc client name spec = arrival (\case AOpened lease → Just lease; _ → Nothing) (\ep → openGeneratedArenaWith svc ep client name spec)
+
+-- | 'openGeneratedArena' with options, as 'openArenaOptions'.
+openGeneratedArenaOptions ∷ (Bounded m, Enum m, NFData m) ⇒ Service → Client → Text → GeneratorSpec m → OpenOptions → IO (Either Refused (Pending ArenaLease))
+openGeneratedArenaOptions svc client name spec options = arrival (\case AOpened lease → Just lease; _ → Nothing) (\ep → openGeneratedArenaWithOptions svc ep client name spec options)
+
 attachArena ∷ Service → Client → Text → IO (Either Refused (Pending ArenaLease))
 attachArena svc client name = arrival (\case AAttached lease → Just lease; _ → Nothing) (\ep → attachArenaWith svc ep client name)
 
@@ -529,6 +573,19 @@ creatorLeaseSTM svc lease =
           _ → Left RefusedAuthority
     )
     (admitting svc)
+
+-- | 'creatorLeaseSTM' for a lease that may be published to a consumer that reaches only arenas over a recipe: a live creator lease
+-- of an arena over a function is 'RefusedInvalid'.
+creatorRecipeLeaseSTM ∷ Service → ArenaLease → STM (Either Refused ())
+creatorRecipeLeaseSTM svc lease =
+  creatorLeaseSTM svc lease >>= \case
+    Left refused → pure (Left refused)
+    Right () → do
+      st <- readSt svc
+      pure $ case leaseOf svc lease st of
+        Right (_, ls) | maybe False functionArena (Map.lookup (leaseArena ls) (stateArenas st)) →
+          Left (RefusedInvalid "the lease's arena is over a function, which this consumer does not reach")
+        _ → Right ()
 
 cellAt ∷ Service → ArenaLease → TileCoord → IO (Either Refused (Pending CellAnswer))
 cellAt svc lease tile = arrival (\case ACell a → Just a; _ → Nothing) (\ep → cellWith svc ep lease tile)
@@ -884,8 +941,35 @@ inspectStagedReadSTM svc (Request tag rid)
 
 -- | Every structural rule tying the request table, leases, names, arenas and
 -- holds to the accounting model; empty when coherent.
+--
+-- For each arena over a function, the chunks it holds are exactly those the model charges it for: no held chunk is uncharged
+-- and no charged chunk is missing. A chunk that has arrived is with a job that took it, or with the ended call that made it,
+-- whose result the owner has yet to give; and every job a call or an arrival is with is a job the model holds. One read of the
+-- state and of every such arena's chunks, in one transaction.
 inspectInvariants ∷ Service → IO [String]
-inspectInvariants svc = invariants (serviceConfig svc) <$> readTVarIO (serviceState svc)
+inspectInvariants svc = atomically $ do
+  st <- readTVar (serviceState svc)
+  chunks <- forM (Map.toList (stateArenas st) <> Map.toList (stateRetiring st)) $ \(aid, arena) → case arenaGenerator arena of
+    Nothing → pure []
+    Just (GenSource _ _ var) → do
+      gen <- readTVar var
+      let held = Set.fromList (heldRegions (genHeld gen))
+          charged = Set.fromList [R.regionCoord r | r <- R.modelRegions (stateModel st), R.regionArena r == aid, isJust (R.regionChunkBytes r)]
+          ended region = case Map.lookup (aid, region) (stateCalls st) of
+            Just call | CallEnded _ <- callPhase call → True
+            _ → False
+      pure $
+        [ "arena " <> show aid <> " holds chunks " <> show (Set.toList held) <> " but is charged for " <> show (Set.toList charged)
+        | held /= charged
+        ]
+          <> [ "arena " <> show aid <> " keeps an arrived chunk of " <> show region <> " that no job took and no ended call made"
+             | region <- Map.keys (genArrived gen)
+             , Map.notMember (aid, region) (stateTakers st)
+             , not (ended region)
+             ]
+  let jobs = Set.fromList (map R.jobId (R.modelJobs (stateModel st)))
+      stale = Set.toList (callJobs st `Set.difference` jobs)
+  pure (invariants (serviceConfig svc) st <> concat chunks <> ["jobs " <> show stale <> " wait for a call or hold an arrival but have ended" | not (null stale)])
 
 -- | The backed state's physical truth beside what the service counts (the owner's tasks, the
 -- stores' pins and transactions, the compile account, the storage service's backings and the
@@ -1154,7 +1238,7 @@ inspectCensusSTM svc = do
             (case reqPhase req of Done → True; _ → False)
             ghost
             (case reqCmd req of CRemove {} → 1; CNarrow {} → 1; CReplace request → length (packedTiles request); _ → 0)
-            (case reqCmd req of CReplace {} → RecordReplacement; CSettledReplace → RecordReplacement; COvertaken → RecordReplacement; CReplayed {} → RecordReplay; CConflicted → RecordConflict; CAnswered → RecordDelivered; CEdited units _ → edited req units; CEditedRead units _ → edited req units; CEditedSettled units → edited req units; CCell {} → RecordRead; CColumn _ range → RecordColumn (columnRunsCharged (configQueryLimits (serviceConfig svc)) range); CSurface {} → RecordRead; CKnowledge {} → RecordRead; CRegions {} → RecordRead; CSettledRead {} → RecordRead; _ → RecordOther)
+            (case reqCmd req of CReplace {} → RecordReplacement; CSettledReplace → RecordReplacement; COvertaken → RecordReplacement; CReplayed {} → RecordReplay; CConflicted → RecordConflict; CAnswered → RecordDelivered; CEdited units _ → edited req units; CEditedRead units _ → edited req units; CEditedSettled units → edited req units; CCell {} → RecordRead; CColumn _ range _ → RecordColumn (columnRunsCharged (configQueryLimits (serviceConfig svc)) range); CSurface {} → RecordRead; CKnowledge {} → RecordRead; CRegions {} → RecordRead; CSettledRead {} → RecordRead; _ → RecordOther)
         | req ← Map.elems reqs
         ]
       -- an edited read is charged for its regions and a unit more when its host prepares its settlement ('editedUnits')

@@ -48,12 +48,14 @@ import Hetoimasia.Foundation.Worker (StopToken, WorkerDefinition, stopRequested,
 import Hetoimasia.Terrain.Cell (Cell (..))
 import Hetoimasia.Terrain.Changes (CellReplacement (..), narrowedCell)
 import Hetoimasia.Terrain.Coordinate (axisValue, decomposeTile)
+import Hetoimasia.Terrain.Generated (holdChunk, holding, packedChunkBytes, withSkyLevel)
+import Hetoimasia.Terrain.Runtime.Backed.LoadJob (runGeneratedJob)
 import qualified Hetoimasia.Terrain.Query as Q
 import qualified Hetoimasia.Terrain.Discovery as D
 import Hetoimasia.Terrain.Palette (Palette)
 import qualified Hetoimasia.Terrain.Residency as R
 import Hetoimasia.Terrain.Residency (ArenaId (..), RequestId (..), Revision (..))
-import Hetoimasia.Terrain.Resident (Resident, discardRegion, emptyResident)
+import Hetoimasia.Terrain.Resident (Resident, emptyResident)
 import Hetoimasia.Terrain.Runtime.Backed.Backend (Handling (..))
 import Hetoimasia.Terrain.Runtime.Backed.Txn (Done (..), runDraining, runTicket)
 import Hetoimasia.Terrain.Runtime.Backed.Gather (PackedRuns, gatherDraining, packedRunCount)
@@ -198,8 +200,10 @@ data Step = Step !Bool !Bool
 data Work
   = WCloseSession
   | WStop
-  | WVictim !R.RegionKey
+  | WVictim !(R.RegionKey, Bool)
   | WAck !R.JobId
+  | -- | Give the jobs that waited for a generation call its result.
+    WCallEnded !R.RegionKey
   | WPrepare !RequestId
   | WCommit !RequestId
   | WRetry
@@ -232,9 +236,10 @@ nextWork svc token = do
     then pure WCloseSession
     else case Seq.viewl (stateVictims st) of
       key Seq.:< _ → pure (WVictim key)
-      Seq.EmptyL → case [R.jobId j | j <- R.modelJobs model, R.jobPhase j == R.JobCancellingPhase, not (Set.member (R.jobId j) gathering)] of
+      Seq.EmptyL → case ackableJobs st of
         jid : _ → pure (WAck jid)
         []
+          | key : _ ← [key | (key, call) ← Map.toList (stateCalls st), CallEnded _ ← [callPhase call]] → pure (WCallEnded key)
           | closing && stateBorrowers st == 0 && stopping && backedIdle st → pure WStop
           | otherwise → do
               -- THE GRANT IS NOT STARVED BY READS THAT KEEP STARTING: while the slot is free and the first
@@ -293,7 +298,9 @@ nextWork svc token = do
                   -- aging decide among loads.
                   retryWork = if stateFreed st && retryUseful st then Just WRetry else Nothing
                   -- a dispatched load whose read was refused for temporary pressure keeps its job: its read is
-                  -- started again, as a dispatch, when a pinned read of its arena can start
+                  -- started again, as a dispatch, when a pinned read of its arena can start. So is the read of a load
+                  -- that has taken the chunk a generation call gave it; one still waiting for its call has no read yet.
+                  waitingCall = Set.unions (map callWaiting (Map.elems (stateCalls st)))
                   regatherWork =
                     listToMaybe
                       [ WRegather jid
@@ -302,6 +309,7 @@ nextWork svc token = do
                       , R.jobPhase j == R.JobRunningPhase
                       , let jid = R.jobId j
                       , not (Set.member jid gathering)
+                      , not (Set.member jid waitingCall)
                       , Just (aid, _, _) <- [Map.lookup jid (stateLoadJobs st)]
                       , canStartGather (gathersPerArena (serviceConfig svc)) st adm aid
                       ]
@@ -516,7 +524,7 @@ pickRequestWork svc st adm open holdReads = do
     )
   where
     model = stateModel st
-    regionCov = Map.fromList [((R.regionArena r, R.regionCoord r), (R.regionCoverage r, R.regionEvicting r)) | r <- R.modelRegions model]
+    regionCov = Map.fromList [((R.regionArena r, R.regionCoord r), (R.regionCoverage r, R.regionEvicting r, isJust (R.regionChunkBytes r) && not (R.regionChunkEvicting r))) | r <- R.modelRegions model]
     reqInfo = Map.fromList [(R.requestId i, i) | i <- R.modelRequests model]
     ordered = sortOn (reqSeq . snd) (Map.toList (stateRequests st))
     live = [(rid, req) | (rid, req) <- ordered, not (isDoneReq req)]
@@ -575,8 +583,9 @@ pickRequestWork svc st adm open holdReads = do
             CNarrow {} → maybe False ((== 0) . R.requestResidentDeferred) (Map.lookup rid reqInfo)
             CReplace {} → maybe False ((== 0) . R.requestResidentDeferred) (Map.lookup rid reqInfo)
             _ → True
+    -- a demand that asks for its region's chunk is met once the chunk is held too
     regionOk aid d = case Map.lookup (aid, R.demandRegion d) regionCov of
-      Just (cover, False) → R.coverageSubset (R.demandCoverage d) cover
+      Just (cover, False, chunk) → R.coverageSubset (R.demandCoverage d) cover && (chunk || not (R.demandChunk d))
       _ → False
     stale rid sg = case stagedArena sg of
       Nothing → False
@@ -599,6 +608,16 @@ pickRequestWork svc st adm open holdReads = do
 -- ---------------------------------------------------------------------------
 -- Performing work
 
+-- | The cancelled jobs whose acknowledgement is the owner's to make now: not while a gather of theirs drains (its delivery
+-- acknowledges), and not while they wait for a call in any phase (the owner's giving of its result, or the closing transaction that
+-- removes it unclaimed, acknowledges), so a job keeps its credits until its call ends.
+ackableJobs ∷ St → [R.JobId]
+ackableJobs st =
+  [R.jobId j | j <- R.modelJobs (stateModel st), R.jobPhase j == R.JobCancellingPhase, not (Set.member (R.jobId j) gathering), not (Set.member (R.jobId j) held)]
+  where
+    gathering = Set.fromList [jid | GatherJob jid ← Map.keys (stateGathers st)]
+    held = Set.unions [callWaiting call | call ← Map.elems (stateCalls st)]
+
 -- | Take one piece of work. Every step says whether it changed anything: a step chosen by the same
 -- predicate its work decides by can be idle only when something it reads outside the owner (a host's
 -- eligibility) changed between the choice and the step.
@@ -607,12 +626,19 @@ perform svc = \case
   WStop → pure (Step False True)
   WCloseSession → atomically (closeServiceSTM svc) >> done
   WVictim key → releaseVictim svc key >> done
+  WCallEnded key → callEnded svc key >> done
   WAck jid → do
-    acknowledged <- atomically $ applyEvent svc (R.JobAcknowledged jid) >>= \case
-      Right _ → True <$ (endJobWork svc jid >> forgetLoad svc jid >> markFreed svc)
-      -- the chooser offers only a job the model has in its cancelling phase: a refusal is the model's
-      -- defect, and acknowledging again could never change it
-      Left refusal → False <$ recordDefect svc (AccountingDefect (Text.pack ("the model refused a cancelled job's acknowledgement: " <> show refusal)))
+    -- The choice is asked again in the acknowledging transaction: between the two a worker may have claimed the call the job
+    -- waits for (its credits then stay until the worker lets go), or a close may have acknowledged it. Either is no work now.
+    acknowledged <- atomically $ do
+      st <- readSt svc
+      if jid `notElem` ackableJobs st
+        then pure False
+        else applyEvent svc (R.JobAcknowledged jid) >>= \case
+          Right _ → True <$ endJob svc jid
+          -- the job is one the model has in its cancelling phase: a refusal is the model's defect, and acknowledging again
+          -- could never change it
+          Left refusal → False <$ recordDefect svc (AccountingDefect (Text.pack ("the model refused a cancelled job's acknowledgement: " <> show refusal)))
     pure (Step True acknowledged)
   WPrepare rid → takeTurn svc TurnCommit >> Step True <$> prepareReq svc rid
   WCommit rid → takeTurn svc TurnRetry >> Step True <$> commitReq svc rid
@@ -721,23 +747,19 @@ tryNonAsync action =
     Left failure | Just (_ ∷ SomeAsyncException) <- fromException failure → throwIO failure
     result → pure result
 
--- | Discard a committed victim's detail, then tell the model.
-releaseVictim ∷ Service → R.RegionKey → IO ()
-releaseVictim svc key@(aid, region) = do
+-- | Release a committed victim (its detail and chunk, or its chunk alone), then tell the model.
+releaseVictim ∷ Service → (R.RegionKey, Bool) → IO ()
+releaseVictim svc victim@((aid, region), _) = do
   probe svc (PointVictim aid region)
   atomically $ do
     modifySt svc $ \st →
       st
         { stateVictims = case Seq.viewl (stateVictims st) of
-            k Seq.:< rest | k == key → rest
+            k Seq.:< rest | k == victim → rest
             _ → stateVictims st
-        , stateArenas = Map.adjust discard aid (stateArenas st)
-        , stateRetiring = Map.adjust discard aid (stateRetiring st)
         }
-    void (applyEvent svc (R.VictimReleased aid region))
+    releaseVictimSTM svc victim
     markFreed svc
-  where
-    discard a = a {arenaResident = discardRegion region (arenaResident a), arenaShrunk = Map.delete region (arenaShrunk a), arenaGeneration = bumpGeneration (arenaGeneration a)}
 
 -- ---------------------------------------------------------------------------
 -- Load jobs
@@ -755,25 +777,36 @@ dispatchJob svc = do
     st0 <- readSt svc
     adm <- readTVar (serviceEditBank svc)
     fits <- nextDispatchFits svc st0 adm
+    -- nothing is dispatched once the service stops admitting, its parent session included: a queued job is the close's to
+    -- settle, with its credits, and no call is made for it ('chunkFor' runs only here)
+    open <- either (const False) (const True) <$> admitting svc
     -- the job the model would pick cannot start its read now: nothing is dispatched (the next look
     -- comes when a pin or a credit is returned)
-    if not fits then pure Nothing else do
+    if not open then modifySt svc (\st → st {stateDispatchIdle = True}) >> pure Nothing
+    else if not fits then pure Nothing else do
      outcome <- applyEvent svc R.Dispatch
      case outcome of
        Right report
-         | R.Dispatched jid (aid, region) cover _ <- R.reportDecision report → do
+         | R.Dispatched jid (aid, region) cover loadsChunk <- R.reportDecision report → do
              startJobWork svc jid cover
              case checkPieces region cover of
                Left why → pure (Just (jid, aid, region, Left why))
                Right () → do
                  modifySt svc (\st → st {stateLoadJobs = Map.insert jid (aid, region, cover) (stateLoadJobs st)})
-                 pure (Just (jid, aid, region, Right cover))
+                 st1 <- readSt svc
+                 case (loadsChunk, Map.lookup aid (stateArenas st1) >>= arenaGenerator) of
+                   (True, Just generator) → do
+                     path <- chunkFor svc jid (aid, region) generator
+                     pure (Just (jid, aid, region, Right (path cover)))
+                   _ → pure (Just (jid, aid, region, Right (Just cover)))
        _ → modifySt svc (\st → st {stateDispatchIdle = True}) >> pure Nothing
   forM_ dispatched $ \(jid, aid, region, planned) → do
     probe svc (PointJob aid region)
     started <- case planned of
       Left why → pure (Left why)
-      Right cover → do
+      -- a load that waits for its chunk's call starts its read once the call has given its chunk
+      Right Nothing → pure (Right ())
+      Right (Just cover) → do
         ok <- atomically (startGatherFor svc (GatherJob jid) aid (ReadLoad region cover))
         pure (if ok then Right () else Left "the arena of a dispatched load closed, or no pin was available")
     forM_ (either Just (const Nothing) started) $ \why → do
@@ -798,6 +831,59 @@ regatherJob svc jid = do
       defect <- atomically (forgetLoad svc jid >> finishJob svc jid (Left (SourceFailure (Text.pack why))))
       forM_ defect $ \text → failWith svc (AccountingDefect text) []
 
+-- | ONE CALL PER CHUNK. A dispatched load of a function arena that loads its region's chunk waits for the region's call, if there
+-- is one, whatever its phase; or takes the chunk that has arrived for the region and been handed out, if one has (it becomes one of
+-- the chunk's takers and its read starts now); or creates the region's call and waits for it. It runs only in the dispatch
+-- transaction, which finds the service admitting, its parent session included, so the close or a worker takes every call. Returns
+-- whether the job's read starts now.
+chunkFor ∷ Service → R.JobId → R.RegionKey → Generator → STM (R.Coverage → Maybe R.Coverage)
+chunkFor svc jid key@(_, region) generator@(GenSource _ _ chunks) = do
+  st <- readSt svc
+  arrived <- Map.member region . genArrived <$> readTVar chunks
+  case () of
+   _
+    -- the region's call, whatever its phase: one that has ended (its chunk may have arrived) gives this job its result with the
+    -- others' when the owner hands it out, so no job takes an arrival that hand-out has not counted
+    | Just call <- Map.lookup key (stateCalls st) → do
+        modifySt svc (\cur → cur {stateCalls = Map.insert key call {callWaiting = Set.insert jid (callWaiting call)} (stateCalls cur)})
+        pure (const Nothing)
+    | arrived → do
+        modifySt svc (\cur → cur {stateTakers = Map.insertWith Set.union key (Set.singleton jid) (stateTakers cur)})
+        pure Just
+    | otherwise → do
+        modifySt svc (\cur → cur {stateCalls = Map.insert key (CallRec generator CallUnclaimed (Set.singleton jid) (stateNextCall cur)) (stateCalls cur), stateNextCall = stateNextCall cur + 1})
+        pure (const Nothing)
+
+-- | A call has ended: its jobs are given its result. A cancelled job is acknowledged. On a failure each running job fails with it
+-- and nothing is kept. On success the running jobs take the arrived chunk, and each one's read starts as a refused read's does
+-- ('WRegather'), when a pinned read of its arena can; with none, the chunk is discarded.
+callEnded ∷ Service → R.RegionKey → IO ()
+callEnded svc key@(aid, region) = do
+  (taken, defects) <- atomically $ do
+    st <- readSt svc
+    case Map.lookup key (stateCalls st) of
+      Just call | CallEnded result <- callPhase call → do
+        modifySt svc (\cur → cur {stateCalls = Map.delete key (stateCalls cur)})
+        let phaseOf jid = listToMaybe [R.jobPhase j | j <- R.modelJobs (stateModel st), R.jobId j == jid]
+            waiting = Set.toList (callWaiting call)
+            cancelled = [jid | jid <- waiting, phaseOf jid /= Just R.JobRunningPhase]
+            live = [jid | jid <- waiting, phaseOf jid == Just R.JobRunningPhase]
+        mapM_ (acknowledgeEnded svc) cancelled
+        case result of
+          Just failure → do
+            (,) False . catMaybes <$> mapM (\jid → finishJob svc jid (Left (Generator failure))) live
+          Nothing
+            | null live → do
+                case callGenerator call of
+                  GenSource _ _ chunks → when (Map.notMember key (stateTakers st)) (modifyTVar' chunks (\c → c {genArrived = Map.delete region (genArrived c)}))
+                pure (False, [])
+            | otherwise → do
+                modifySt svc (\cur → cur {stateTakers = Map.insertWith Set.union key (Set.fromList live) (stateTakers cur), stateDispatchIdle = False})
+                pure (True, [])
+      _ → pure (False, [])
+  when taken (probe svc (PointChunkTaken aid region))
+  forM_ defects $ \why → failWith svc (AccountingDefect why) []
+
 forgetLoad ∷ Service → R.JobId → STM ()
 forgetLoad svc jid = modifySt svc (\st → st {stateLoadJobs = Map.delete jid (stateLoadJobs st)})
 
@@ -813,6 +899,12 @@ finishJob svc jid result = do
   st <- readSt svc
   let aid = maybe Nothing (\(a, _, _) → Just a) (Map.lookup jid (stateLoadJobs st))
       cancelling = not (null [() | j <- R.modelJobs (stateModel st), R.jobId j == jid, R.jobPhase j == R.JobCancellingPhase])
+      -- the arrived chunk this job took, if it took one
+      taken = listToMaybe [key | (key, jobs) <- Map.toList (stateTakers st), Set.member jid jobs]
+  arrival <- case taken of
+    Just (a, region) | Just (GenSource _ _ chunks) <- (Map.lookup a (stateArenas st) <|> Map.lookup a (stateRetiring st)) >>= arenaGenerator →
+      fmap (\chunk → (a, region, fromIntegral (packedChunkBytes chunk))) . Map.lookup region . genArrived <$> readTVar chunks
+    _ → pure Nothing
   forgetLoad svc jid
   outcome <-
     if cancelling
@@ -826,21 +918,36 @@ finishJob svc jid result = do
             _ → pure ()
           pure Nothing
         Right (palette, resident, cost) →
-          -- the service asks for no chunk (the model's chunk figure is zero), so a job reports none
-          applyEvent svc (R.JobCompleted jid cost 0) >>= \case
+          -- a job that took an arrived chunk reports its bytes; any other reports none
+          applyEvent svc (R.JobCompleted jid cost (maybe 0 (\(_, _, bytes) → bytes) arrival)) >>= \case
             Right report
               | R.Published {} <- R.reportDecision report → do
                   forM_ aid $ \a →
                     modifySt svc $ \s →
                       s {stateArenas = Map.adjust (\x → x {arenaPalette = palette, arenaResident = resident, arenaGeneration = bumpGeneration (arenaGeneration x)}) a (stateArenas s)}
+                  forM_ arrival $ \(a, region, _) → publishChunk svc (a, region)
                   pure Nothing
               | otherwise → pure Nothing
             Left refusal → do
               let why = Text.pack ("job completion refused: " <> show refusal)
               recordFatalDefect svc (AccountingDefect why)
               pure (Just why)
-  markFreed svc
+  -- a job that took a chunk it did not publish no longer has it
+  endJob svc jid
   pure outcome
+
+-- | A completion the model now charges the region's chunk for publishes the arrived chunk: the arena holds it, and its takers no
+-- longer have it apart. A completion that left the chunk uncharged publishes nothing.
+publishChunk ∷ Service → R.RegionKey → STM ()
+publishChunk svc key@(aid, region) = do
+  st <- readSt svc
+  let charged = not (null [() | r <- R.modelRegions (stateModel st), R.regionArena r == aid, R.regionCoord r == region, isJust (R.regionChunkBytes r)])
+  when charged $
+    forM_ (Map.lookup aid (stateArenas st) >>= arenaGenerator) $ \(GenSource _ _ chunks) → do
+      modifyTVar' chunks $ \c → case Map.lookup region (genArrived c) of
+        Just chunk → c {genHeld = holdChunk chunk (genHeld c), genArrived = Map.delete region (genArrived c)}
+        Nothing → c
+      modifySt svc (\cur → cur {stateTakers = Map.delete key (stateTakers cur)})
 
 -- ---------------------------------------------------------------------------
 -- Gathers delivered
@@ -854,9 +961,7 @@ delivered svc key gathered = (case key of GatherRequest rid → probe svc (Point
       st <- readSt svc
       when (any (\j → R.jobId j == jid && R.jobPhase j == R.JobCancellingPhase) (R.modelJobs (stateModel st))) $ do
         void (applyEvent svc (R.JobAcknowledged jid))
-        endJobWork svc jid
-        forgetLoad svc jid
-        markFreed svc
+        endJob svc jid
     GatherRequest _ → pure ()
   (GatherRequest rid, GatheredRuns runs revision (peak, pin, cap, asked) readAt) → probe svc (PointGatherWindow rid peak pin (packedRunCount runs) cap [(lo, hi) | (_, lo, hi) ← asked]) >> probe svc (PointGatheredRuns rid (packedRunCount runs)) >> stageFromRuns svc rid runs revision readAt
   (GatherRequest rid, GatheredFailed handling) → handleRequest svc rid handling
@@ -874,8 +979,8 @@ delivered svc key gathered = (case key of GatherRequest rid → probe svc (Point
   (GatherRequest rid, GatheredRegions copies content knowledge generation) → do
     st <- atomically (readSt svc)
     forM_ (Map.lookup rid (stateRequests st)) $ \req → case (reqCmd req, reqArena req >>= \aid → (,) aid <$> Map.lookup aid (stateArenas st)) of
-      (CRegions _ hid, Just (aid, arena)) → do
-        let snapshot = RegionSnapshot aid content knowledge generation (arenaSource arena) (arenaPalette arena) (Map.fromList copies)
+      (CRegions _ hid, Just (aid, arena)) | Just source <- arenaRecipe arena → do
+        let snapshot = RegionSnapshot aid content knowledge generation source (arenaPalette arena) (Map.fromList copies)
         footprint <- evaluate (snapshotFootprint snapshot)
         case Map.lookup hid (stateRegional st) of
           Just rec
@@ -924,8 +1029,15 @@ delivered svc key gathered = (case key of GatherRequest rid → probe svc (Point
         -- result is then discarded by 'finishJob'); a job of any other region read columns no
         -- commit changed, which the model's restamp says too.
         result <- case Map.lookup aid (stateArenas st) of
-          Just arena →
-            evaluate (runJob (arenaSource arena) changes (arenaPalette arena) (arenaResident arena) region cover)
+          Just arena → case arenaGround arena of
+            RecipeSource source → evaluate (runJob source changes (arenaPalette arena) (arenaResident arena) region cover)
+            -- over a function: the chunks the arena holds and the one this job took, read with the sky level its read's caller
+            -- asked, so no function of the game runs here
+            FunctionSource (GenSource source _ chunks) → do
+              held <- atomically (readTVar chunks)
+              let withArrival = maybe id holdChunk (Map.lookup region (genArrived held)) (genHeld held)
+                  sky = maybe SkyNotNeeded SkyAt (R.jobSky jid (stateModel st))
+              evaluate (runGeneratedJob (withSkyLevel (skyLevelOf source sky) (holding source withArrival)) changes (arenaPalette arena) (arenaResident arena) region cover)
           Nothing → pure (Left "arena closed while its load ran")
         _ <- pure revision
         defect <- atomically (finishJob svc jid (either (Left . SourceFailure . Text.pack) Right result))
@@ -951,8 +1063,16 @@ stageFromRuns svc rid runs revision readAt = do
   forM_ (Map.lookup rid (stateRequests st)) $ \req →
     forM_ (reqArena req >>= \aid → (,) aid <$> Map.lookup aid (stateArenas st)) $ \(aid, arena) →
       -- runs read at a version the arena has moved past are read again
-      when (arenaRevision arena == revision) $ do
-       let source = arenaSource arena
+      when (arenaRevision arena == revision) $ case arenaGround arena of
+      -- OVER A FUNCTION, a cell or a column is answered from the stored changes it read and the chunks the arena holds, which
+      -- hold every chunk the read named while its interest keeps them; no function of the game runs here
+      FunctionSource (GenSource source _ chunks) → do
+         held <- genHeld <$> readTVarIO chunks
+         case changesOfRuns config False runs of
+           Left why → atomically (terminate svc rid (Failed (HostFailure ("the runs a read gathered are not valid changes: " <> why))))
+           Right changes → answer req aid (generatedAnswer config aid revision source held changes (reqCmd req))
+      RecipeSource source → do
+       let
            -- a surface starts with a read that finds the column's last run, and then reads windows from the level above which
            -- nothing is occupied (see below)
            -- a window belongs to the content revision its predecessor was read at: a version committed since starts the read over
@@ -1005,14 +1125,14 @@ stageFromRuns svc rid runs revision readAt = do
                             _ → s
                     _ → answer req aid (surfaceAnswer aid revision column found)
         -- A COLUMN BUILDS NO OVERLAY EITHER: its answer is folded from the packed runs and the source
-        CColumn column range → answer req aid (columnAnswer config aid revision source column range (columnRunsGathered runs))
+        CColumn column range _ → answer req aid (columnAnswer config aid revision source column range (columnRunsGathered runs))
         cmd → case changesOfRuns config (editing cmd) runs of
           Left why → atomically (terminate svc rid (Failed (HostFailure ("the removed runs a read gathered are not valid changes: " <> why))))
           -- The preparation runs under the request's credits (R1): from here to its safe point nothing the
           -- request holds is released, whoever cancels it or closes its arena meanwhile.
           Right changes → case cmd of
             CRemove tile _ →
-              running svc rid (tryNonAsync (probe svc (PointStaging rid) >> evaluate (prepareRemoval (changeLimitsOf config) (arenaSource arena) changes tile))) >>= \case
+              running svc rid (tryNonAsync (probe svc (PointStaging rid) >> evaluate (prepareRemoval (changeLimitsOf config) source changes tile))) >>= \case
                 Nothing → pure ()
                 Just (Left failure) → atomically (terminate svc rid (Failed (HostFailure (Text.pack ("preparation failed: " <> show failure)))))
                 Just (Right (Left why)) → atomically (terminate svc rid (Failed (HostFailure (Text.pack ("preparation refused: " <> why)))))
@@ -1021,7 +1141,7 @@ stageFromRuns svc rid runs revision readAt = do
             -- stages as no change, and settles stale_view in the arbitration, in admission order, once every earlier edit of the
             -- arena has committed (it is staged again against the revision they leave).
             CNarrow tile expected target _ →
-              running svc rid (tryNonAsync (probe svc (PointStaging rid) >> evaluate (prepareNarrowing (changeLimitsOf config) (arenaSource arena) changes tile expected target))) >>= \case
+              running svc rid (tryNonAsync (probe svc (PointStaging rid) >> evaluate (prepareNarrowing (changeLimitsOf config) source changes tile expected target))) >>= \case
                 Nothing → pure ()
                 Just (Left failure) → atomically (terminate svc rid (Failed (HostFailure (Text.pack ("preparation failed: " <> show failure)))))
                 Just (Right (Left why)) → atomically (terminate svc rid (Failed (HostFailure (Text.pack ("preparation refused: " <> why)))))
@@ -1029,11 +1149,11 @@ stageFromRuns svc rid runs revision readAt = do
             -- A REPLACEMENT is judged on the cells as the runs it read leave them, and only the verdict is kept: the
             -- arbitration settles one that is stale, unchanged or refused, and the slot plans one that advances
             CReplace request →
-              running svc rid (tryNonAsync (probe svc (PointStaging rid) >> evaluate (judgeReplacement (arenaSource arena) changes (packedReplacements (arenaPalette arena) request)))) >>= \case
+              running svc rid (tryNonAsync (probe svc (PointStaging rid) >> evaluate (judgeReplacement source changes (packedReplacements (arenaPalette arena) request)))) >>= \case
                 Nothing → pure ()
                 Just (Left failure) → atomically (terminate svc rid (Failed (HostFailure (Text.pack ("preparation failed: " <> show failure)))))
                 Just (Right verdict) → void $ stage svc rid (Just aid) revision (StagedReplacement verdict readAt)
-            _ → answer req aid (readAnswer aid revision (arenaSource arena) changes cmd)
+            _ → answer req aid (readAnswer aid revision source changes cmd)
   where
     config = serviceConfig svc
     editing = \case
@@ -1444,8 +1564,8 @@ commitRead svc st rid req r = case (reqCmd req, readRevisions r, readFootprint r
 commitPrepared ∷ Service → St → RequestId → Req → Staged → STM CommitResult
 commitPrepared svc st rid req sg = case (reqCmd req, stagedWork sg) of
   (COpen name source cid _, StagedOpen prepared) → commitOpen name source cid prepared
-  (CAttach name cid, StagedControl) → commitAttach name cid
-  (CAttachFrom source cid, StagedControl) → commitAttachFrom source cid
+  (CAttach name cid restricted, StagedControl) → commitAttach name cid restricted
+  (CAttachFrom source cid restricted, StagedControl) → commitAttachFrom source cid restricted
   -- AN EDIT IS DISPATCHED ON ITS EFFECT, the same 'editEffect' the staged-effect query answers: one that advances the revision takes the
   -- slot (the storage writer), step by step for one whose closure the store must build first; one the commit will settle stale (its
   -- precondition is past, or an observed cell is not the cell now) settles here, in the host-granted arbitration, and never reaches
@@ -1485,7 +1605,7 @@ commitPrepared svc st rid req sg = case (reqCmd req, stagedWork sg) of
                 let arena =
                       Arena
                         { arenaName = name
-                        , arenaSource = source
+                        , arenaGround = source
                         , arenaPalette = palette
                         , arenaResident = emptyResident
                         , arenaShrunk = Map.empty
@@ -1513,9 +1633,11 @@ commitPrepared svc st rid req sg = case (reqCmd req, stagedWork sg) of
                 endpointSettle ep (Succeeded (AOpened (ArenaLease tag lid)))
                 pure (CommitOpened aid)
     arenaRevisionOf store = D.authContent (D.hAuthority (storeHeader store))
-    commitAttach name cid = case Map.lookup name (stateNames st) of
+    -- AN ATTACH RESTRICTED TO RECIPE ARENAS (an adapter's) finds no arena whose ground is a function: it settles not_found
+    commitAttach name cid restricted = case Map.lookup name (stateNames st) of
       Just (ClaimLive aid)
         | Just arena <- Map.lookup aid (stateArenas st)
+        , not (restricted && functionArena arena)
         , Map.member cid (stateClients st)
         , stateNextLease st /= maxBound → do
             let lid = stateNextLease st
@@ -1533,11 +1655,12 @@ commitPrepared svc st rid req sg = case (reqCmd req, stagedWork sg) of
       _ → settleFailure NotFound
     -- The destination lease is issued only while the source is still a live owner lease of a live arena (an expired grant is not_found),
     -- and is never an owner lease, whoever asks: releasing it ends its client's interest only.
-    commitAttachFrom source cid = case Map.lookup source (stateLeases st) of
+    commitAttachFrom source cid restricted = case Map.lookup source (stateLeases st) of
       Just ls
         | leaseLive ls
         , leaseOwner ls
-        , Just _ <- Map.lookup (leaseArena ls) (stateArenas st)
+        , Just arena <- Map.lookup (leaseArena ls) (stateArenas st)
+        , not (restricted && functionArena arena)
         , Map.member cid (stateClients st)
         , stateNextLease st /= maxBound → do
             let lid = stateNextLease st

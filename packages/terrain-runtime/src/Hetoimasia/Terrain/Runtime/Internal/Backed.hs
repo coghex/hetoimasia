@@ -113,7 +113,8 @@ import qualified Hetoimasia.Terrain.Runtime.Backed.Growth as Growth
 import Hetoimasia.Terrain.Runtime.Backed.Txn (Done (..), Io (..), Progress (..))
 import qualified Hetoimasia.Terrain.Runtime.Backed.Txn as Txn
 import qualified Hetoimasia.Terrain.Runtime.Backed.WriteProbe as WriteProbe
-import Hetoimasia.Terrain.Palette (Palette, PaletteError, emptyPalette, internSourceMaterials)
+import Hetoimasia.Terrain.Palette (Palette, PaletteError, emptyPalette, internMaterial, internSourceMaterials)
+import Hetoimasia.Terrain.Generated (generatedMaterials)
 import Hetoimasia.Terrain.Runtime.Internal.Core
 import Hetoimasia.Terrain.Runtime.Receipt (maxReceiptEntries)
 import Hetoimasia.Terrain.Runtime.Internal.Types hiding (OwnerPhase (..))
@@ -146,7 +147,6 @@ import Hetoimasia.Terrain.Runtime.Store.Internal.Plan (Plan, Planned (NoWork), R
 import Hetoimasia.Terrain.Runtime.Store.Internal.Protocol (abandonPlanner, buildPlanner, closurePlanner, discoveryPlanner, maintenancePlanner, narrowingPlanner, removalPlanner, replacementPlanner)
 import Hetoimasia.Terrain.Runtime.Store.Internal.State (Roots (..), StoreConfig, emptyRoots, maxReaders, readStepPages, windowPageBytes)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Tree (parsedNodesBytes)
-import Hetoimasia.Terrain.Source (Source)
 
 -- ---------------------------------------------------------------------------
 -- Configuration
@@ -352,9 +352,10 @@ pauseArena svc aid condition fault = do
 -- Opening
 
 -- | Begin an open: it waits for the session's one compilation.
-beginOpen ∷ Service → RequestId → Source → StoreConfig → STM ()
-beginOpen svc rid source store =
-  modifySt svc (\st → if Map.member rid (stateOpens st) then st else st {stateOpens = Map.insert rid (OpenTask source store OpenQueued) (stateOpens st)})
+-- An open over a function compiles nothing and waits for no compilation.
+beginOpen ∷ Service → RequestId → ArenaGround → StoreConfig → STM ()
+beginOpen svc rid ground store =
+  modifySt svc (\st → if Map.member rid (stateOpens st) then st else st {stateOpens = Map.insert rid (OpenTask ground store OpenQueued) (stateOpens st)})
 
 -- | Opens publish in the order their incarnations were allocated (the accounting model's
 -- incarnations increase): an open waits while an earlier one is still being prepared.
@@ -388,10 +389,15 @@ openReady st rid = case openPhase <$> Map.lookup rid (stateOpens st) of
 -- prepared value and intern nothing, so the commit's transaction does not grow with the definition and
 -- cannot be kept restarting by a host whose own transactions outpace a long one. A source whose
 -- materials do not fit a palette is prepared as that refusal, which the arbitration settles.
-preparePalette ∷ Service → Source → IO (Either PaletteError Palette)
-preparePalette svc source = do
-  prepared ← evaluate (probeInterning (serviceProbe svc) (internSourceMaterials source emptyPalette))
+preparePalette ∷ Service → ArenaGround → IO (Either PaletteError Palette)
+preparePalette svc ground = do
+  prepared ← evaluate (probeInterning (serviceProbe svc) interned)
   either (\_ → pure prepared) (\palette → prepared <$ evaluate palette) prepared
+  where
+    -- a function's declared materials were named when its open was formed: interning them calls nothing of the game's
+    interned = case ground of
+      RecipeSource source → internSourceMaterials source emptyPalette
+      FunctionSource (GenSource source _ _) → foldl (\acc material → acc >>= fmap snd . internMaterial material) (Right emptyPalette) (generatedMaterials source)
 
 -- | One step of an open.
 -- | What the storage service and the edit bank hold now (see 'PressureMark').
@@ -479,13 +485,24 @@ stepOpen svc ops rid = do
   forM_ (Map.lookup rid (stateOpens st)) $ \task → case openPhase task of
     OpenQueued
       | not alive → atomically (dropOpen svc rid 0)
+      -- AN OPEN OVER A FUNCTION COMPILES NOTHING and charges the compile account nothing: its environment is the function's with
+      -- no ground supplied, and its palette the declared materials
+      | FunctionSource (GenSource source _ _) ← openGround task → do
+          env ← evaluate (D.mkFunctionEnv (configDiscovery config) source D.noGround)
+          prepared ← preparePalette svc (openGround task)
+          atomically $ do
+            s ← readSt svc
+            let aid = ArenaId (stateNextArena s)
+                ident = StoreIdentity aid (stateNextSource s) (either (const emptyPalette) id prepared)
+            writeTVar (serviceState svc) s {stateNextArena = stateNextArena s + 1, stateNextSource = stateNextSource s + 1}
+            setPhase task (OpenSubmitting aid ident prepared env 0 0 WakeNow)
       | stateCompiling st /= Nothing → pure ()
       | stateCompileUse st + peak > serviceCompileBank svc →
           -- the account is sized so that valid work never exhausts it: a charge that does not fit is a defect
           failOpen 0 (Text.pack ("the compile account cannot take a compilation's peak: " <> show (stateCompileUse st) <> " + " <> show peak <> " > " <> show (serviceCompileBank svc)))
       | otherwise → atomically $ do
           modifySt svc (\s → s {stateCompiling = Just rid, stateCompileUse = stateCompileUse s + peak})
-          setPhase task (OpenCompiling (C.startPreparation limits (openSource task)) peak)
+          forM_ (recipeOf task) $ \source → setPhase task (OpenCompiling (C.startPreparation limits source) peak)
     OpenCompiling preparation held
       | not alive → atomically (dropOpen svc rid held)
       | otherwise →
@@ -496,8 +513,8 @@ stepOpen svc ops rid = do
               let fault = FaultComplexity (Text.pack (show (C.refusedResource refusal))) (fromInteger (C.refusedNeeded refusal)) (fromInteger (C.refusedLimit refusal))
               atomically (dropOpen svc rid held >> terminate svc rid (Failed (StorageFailed fault)))
             Right (C.Refused other _) → failOpen held (Text.pack ("the source compiler refused a valid source: " <> show other))
-            Right (C.Complete conn _) → do
-              env ← evaluate (D.mkEnv (configDiscovery config) (openSource task) conn)
+            Right (C.Complete conn _) | Just source ← recipeOf task → do
+              env ← evaluate (D.mkEnv (configDiscovery config) source conn)
               let stats = C.connectivityStats conn
               shared ← evaluate (sharedCharge (C.statResultBytes stats) (C.statNodes stats))
               if toInteger shared /= D.envSharedBytes env
@@ -511,13 +528,14 @@ stepOpen svc ops rid = do
                   -- the arena's palette is interned here, before its identity is made, and fully evaluated: the store's pages
                   -- name an exact cell by its index. A source whose materials do not fit a palette is prepared as that
                   -- refusal, which the open's arbitration settles; the identity then holds no material.
-                  prepared ← preparePalette svc (openSource task)
+                  prepared ← preparePalette svc (openGround task)
                   atomically $ do
                     s ← readSt svc
                     let aid = ArenaId (stateNextArena s)
                         ident = StoreIdentity aid (stateNextSource s) (either (const emptyPalette) id prepared)
                     writeTVar (serviceState svc) s {stateNextArena = stateNextArena s + 1, stateNextSource = stateNextSource s + 1}
                     setPhase task (OpenSubmitting aid ident prepared env shared held WakeNow)
+            Right (C.Complete _ _) → failOpen held "a compiled open has no recipe"
     OpenSubmitting aid ident prepared env shared held _
       | not alive → atomically (dropOpen svc rid held)
       | otherwise →
@@ -571,6 +589,9 @@ stepOpen svc ops rid = do
             Nothing → discardTicket (serviceStorage svc) t
           atomically (dropOpen svc rid shared)
   where
+    recipeOf task = case openGround task of
+      RecipeSource source → Just source
+      FunctionSource _ → Nothing
     failOpen held why = do
       atomically (dropOpen svc rid held >> terminate svc rid (Failed (HostFailure why)))
       opsDefect ops (OwnerDefect why)
@@ -699,7 +720,7 @@ startGatherFor svc key aid what = do
       -- ONE ROOT: the build's pin, and the revisions and the generation its snapshot is labelled with, are
       -- taken in this one transaction
       ReadRegions regions → fmap RegionalRead <$> startBuild (arenaStore arena) (arenaEnv arena) regions
-      ReadEdited _ _ regions → fmap RegionalRead <$> startEditedBuild gatherPinLimit (arenaStore arena) (arenaEnv arena) regions
+      ReadEdited _ _ regions → fmap RegionalRead <$> startEditedBuild gatherPinLimit (arenaStore arena) regions
 
 -- | WHAT A READ KEEPS IS CONTAINED IN ITS PIN CREDIT: a gather that may keep @cap@ runs of @columns@
 -- columns pins at most the reader's pin credit less those runs' bytes (by "Hetoimasia.Terrain.Changes"'s

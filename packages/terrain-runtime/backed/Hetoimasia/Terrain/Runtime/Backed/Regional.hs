@@ -89,7 +89,6 @@ import Hetoimasia.Terrain.Runtime.Store.Internal.Tree (Window)
 data Build = Build
   { bToken ∷ !ReaderToken
   , bVersion ∷ !Word64
-  , bEnv ∷ !D.Env
   , bTodo ∷ ![RegionCoord]
   , bUnit ∷ !Unit
   , bDone ∷ ![(RegionCoord, RegionCopy)]
@@ -99,13 +98,18 @@ data Build = Build
   , bDraining ∷ !Bool
   , bPin ∷ !Int
   -- ^ The pages one read of the build may pin: 'gatherPinLimit' in production.
-  , bProbe ∷ !Bool
-  -- ^ Whether it asks only if each region was edited ('startEditedBuild'), keeping no copy.
+  , bMode ∷ !Mode
   , bEdited ∷ ![(RegionCoord, Bool)]
   -- ^ A probe's finished regions, newest first.
   , bFinished ∷ !Int
   -- ^ How many regions the build has finished, in 'bDone' and 'bEdited' together: one number, so that a quantum asks it in constant time.
   }
+
+-- | What a build does for each region: copy it, through the arena's environment ('startBuild'), or only ask whether it was
+-- edited ('startEditedBuild'), keeping no copy. A probe holds no environment: nothing of the arena's source is reachable from it.
+data Mode
+  = Copying !D.Env
+  | Probing
 
 -- | The read a build is in. The window the build reads through is held in exactly one place: the read in
 -- progress, or ('Idle') the evaluation step about to start the next read; 'Between' holds none.
@@ -114,12 +118,12 @@ data Unit
   | -- | The lookup of whether a region was edited ('startEditedBuild'): one point lookup of its mark.
     Marking !RegionCoord !Mark
   | -- | A region's own columns.
-    OwnRuns !RegionCoord !Gather
+    OwnRuns !D.Env !RegionCoord !Gather
   | -- | The columns beside a region, with its own columns' runs.
-    HaloRuns !RegionCoord !PackedRuns !Gather
+    HaloRuns !D.Env !RegionCoord !PackedRuns !Gather
   | -- | A region's knowledge: its packed terrain, its plan, the tiles still to evaluate, the answers so
     -- far (newest first) and the evaluation in progress or the window the next one starts from.
-    Evaluate !RegionCoord !PackedTerrain !Int !Int !D.KnowledgePlan ![TileCoord] ![D.CellKnowledge] !Step
+    Evaluate !D.Env !RegionCoord !PackedTerrain !Int !Int !D.KnowledgePlan ![TileCoord] ![D.CellKnowledge] !Step
 
 -- | Where a region's evaluation is: between two evaluations (holding the window the next starts from), or
 -- in one (whose query owns the window).
@@ -155,17 +159,17 @@ startBuild = startBuildWith gatherPinLimit
 -- | The same with the pages one read may pin given: a build on a small store, or one whose reads must start afresh, can be
 -- made with fewer than the reader's credit. The production bound is 'gatherPinLimit'.
 startBuildWith ∷ Int → Store → D.Env → [RegionCoord] → Either GatherRefusal (Store, Build)
-startBuildWith = startWith False
+startBuildWith pin store env = startWith pin store (Copying env)
 
 -- | Pin the committed version and begin asking whether each region was edited, each lookup through at most this many pages.
-startEditedBuild ∷ Int → Store → D.Env → [RegionCoord] → Either GatherRefusal (Store, Build)
-startEditedBuild = startWith True
+startEditedBuild ∷ Int → Store → [RegionCoord] → Either GatherRefusal (Store, Build)
+startEditedBuild pin store = startWith pin store Probing
 
-startWith ∷ Bool → Int → Store → D.Env → [RegionCoord] → Either GatherRefusal (Store, Build)
-startWith probe pin store env regions = case acquireReader store of
+startWith ∷ Int → Store → Mode → [RegionCoord] → Either GatherRefusal (Store, Build)
+startWith pin store mode regions = case acquireReader store of
   Left refusal → Left (NoPin refusal)
   Right (token, pinned) → case (readerWindow pinned token, readerVersion pinned token) of
-    (Right _, Right version) → Right (pinned, Build token version env regions Between [] Map.empty False pin probe [] 0)
+    (Right _, Right version) → Right (pinned, Build token version regions Between [] Map.empty False pin mode [] 0)
     _ → Left PinRefused
 
 -- | Release the build's pin (releasing twice changes nothing). Called once no read of it is in flight.
@@ -177,7 +181,9 @@ buildDraining = bDraining
 
 -- | Whether the build only asks whether regions hold a change ('startEditedBuild').
 buildProbing ∷ Build → Bool
-buildProbing = bProbe
+buildProbing b = case bMode b of
+  Probing → True
+  Copying _ → False
 
 -- | The committed version the build pinned.
 buildVersion ∷ Build → Word64
@@ -218,14 +224,14 @@ stepBuild io closing store = go stepsPerQuantum
 stepOnce ∷ Io → Closing → Store → Build → IO (Build, BProgress)
 stepOnce io closing store b = case bUnit b of
   Between → case bTodo b of
-    [] → pure (b, if bProbe b then BEdited (bFinished b) (reverse (bEdited b)) else BDone (reverse (bDone b)))
+    [] → pure (b, if buildProbing b then BEdited (bFinished b) (reverse (bEdited b)) else BDone (reverse (bDone b)))
     -- EACH REGION STARTS FROM A FRESH WINDOW ON THE SAME PIN: what one region kept is dropped, so the
     -- window never holds more than one reader may pin whatever the build spans, and every window reads
     -- the one version the build pinned
     region : rest → case readerWindow store (bToken b) of
-      Right fresh
-        | bProbe b → region `seq` pure (b {bTodo = rest, bUnit = Marking region (markOnPin (bPin b) (bToken b) fresh (bRefused b) region)}, BMore)
-        | otherwise → region `seq` pure (b {bTodo = rest, bUnit = OwnRuns region (ownGatherOf b fresh region)}, BMore)
+      Right fresh → case bMode b of
+        Probing → region `seq` pure (b {bTodo = rest, bUnit = Marking region (markOnPin (bPin b) (bToken b) fresh (bRefused b) region)}, BMore)
+        Copying env → region `seq` pure (b {bTodo = rest, bUnit = OwnRuns env region (ownGatherOf b fresh region)}, BMore)
       Left why → pure (b, BFailed (HandleDefect (Text.pack ("a build's own pin was refused: " <> show why))))
   -- the region's one lookup: its answer is a flag, and the lookup and its window are dropped with the unit
   Marking region c → do
@@ -238,23 +244,23 @@ stepOnce io closing store b = case bUnit b of
       CFailed (HandleRetryLater busy) → pure (b {bUnit = Marking region (markOnPin (bPin b) (bToken b) (markWindow c') (bRefused b) region)}, BPressed busy)
       CFailed handling → pure (b {bUnit = Between}, BFailed handling)
       CDrained → pure (b {bUnit = Between}, BDrained)
-  OwnRuns region g → do
+  OwnRuns env region g → do
     (g', p) ← stepGather io closing store g
     case p of
-      GMore → pure (b {bUnit = OwnRuns region g'}, BMore)
-      GBlocked wait → pure (b {bUnit = OwnRuns region g'}, BBlocked wait)
+      GMore → pure (b {bUnit = OwnRuns env region g'}, BMore)
+      GBlocked wait → pure (b {bUnit = OwnRuns env region g'}, BBlocked wait)
       -- the gather's window passes to the next read; the gather is dropped with its runs
-      GDone own → pure (b {bUnit = HaloRuns region own (haloGather (gatherWindow g') region)}, BMore)
-      GFailed handling → failed handling (gatherFetching g) (gatherWindow g') (RegionCopy Nothing Nothing (RegionWork 256 0 0 0 0 0)) region (\w → OwnRuns region (ownGatherOf b w region))
+      GDone own → pure (b {bUnit = HaloRuns env region own (haloGather (gatherWindow g') region)}, BMore)
+      GFailed handling → failed handling (gatherFetching g) (gatherWindow g') (RegionCopy Nothing Nothing (RegionWork 256 0 0 0 0 0)) region (\w → OwnRuns env region (ownGatherOf b w region))
       GChanges {} → pure (b, BFailed (HandleDefect "a region's own read built an overlay"))
       GDrained → pure (b {bUnit = Between}, BDrained)
-  HaloRuns region own g → do
+  HaloRuns env region own g → do
     (g', p) ← stepGather io closing store g
     case p of
-      GMore → pure (b {bUnit = HaloRuns region own g'}, BMore)
-      GBlocked wait → pure (b {bUnit = HaloRuns region own g'}, BBlocked wait)
+      GMore → pure (b {bUnit = HaloRuns env region own g'}, BMore)
+      GBlocked wait → pure (b {bUnit = HaloRuns env region own g'}, BBlocked wait)
       GDone halo →
-        let byRuns = D.planRegionKnowledgeOf (bEnv b) region (runsByColumn (packedRunList own <> packedRunList halo))
+        let byRuns = D.planRegionKnowledgeOf env region (runsByColumn (packedRunList own <> packedRunList halo))
             -- a history that holds a closure is planned cell by cell: its classes are not the lattice's
             rebuilt = either (const False) D.providerRebuilt (readerProviderFor store (bToken b) (gatherWindow g'))
             plan = if rebuilt then fromMaybe byRuns (D.planRegionKnowledgeCells region) else byRuns
@@ -263,13 +269,13 @@ stepOnce io closing store b = case bUnit b of
          -- the terrain is strict by type ('PackedTerrain'): the state that waits on the knowledge reads keeps the bytes and nothing behind them
          in terrain `seq`
               pure
-                ( b {bUnit = Evaluate region terrain columns (packedRunCount own + packedRunCount halo) plan (D.planTiles plan) [] (Idle (gatherWindow g'))}
+                ( b {bUnit = Evaluate env region terrain columns (packedRunCount own + packedRunCount halo) plan (D.planTiles plan) [] (Idle (gatherWindow g'))}
                 , BMore
                 )
-      GFailed handling → failed handling (gatherFetching g) (gatherWindow g') (RegionCopy (terrainBytes (packedTerrain palette region (packedRunList own))) Nothing (RegionWork (256 + length (D.regionHaloColumns region)) (packedRunCount own) 0 0 0 0)) region (\w → HaloRuns region own (haloGather w region))
+      GFailed handling → failed handling (gatherFetching g) (gatherWindow g') (RegionCopy (terrainBytes (packedTerrain palette region (packedRunList own))) Nothing (RegionWork (256 + length (D.regionHaloColumns region)) (packedRunCount own) 0 0 0 0)) region (\w → HaloRuns env region own (haloGather w region))
       GChanges {} → pure (b, BFailed (HandleDefect "a region's halo read built an overlay"))
       GDrained → pure (b {bUnit = Between}, BDrained)
-  Evaluate region terrain columns runs plan tiles answers step → case step of
+  Evaluate env region terrain columns runs plan tiles answers step → case step of
     Idle window → case tiles of
       [] → case D.assembleRegionKnowledge plan (reverse answers) of
         Nothing → pure (b, BFailed (HandleDefect "a region's answers did not match its plan"))
@@ -278,16 +284,16 @@ stepOnce io closing store b = case bUnit b of
         Just rk → do
           copy ← evaluate (settledCopy (RegionCopy (terrainBytes terrain) (Just (packKnowledge rk)) (workOf columns runs plan)))
           pure (b {bUnit = Between, bDone = (region, copy) : bDone b, bFinished = bFinished b + 1}, BMore)
-      tile : _ → pure (b {bUnit = Evaluate region terrain columns runs plan tiles answers (Running (evaluation window tile))}, BMore)
+      tile : _ → pure (b {bUnit = Evaluate env region terrain columns runs plan tiles answers (Running (evaluation env window tile))}, BMore)
     Running q → do
       (q', p) ← stepQuery io closing store q
-      let continue = Evaluate region terrain columns runs plan tiles answers
+      let continue = Evaluate env region terrain columns runs plan tiles answers
       case p of
         QMore → pure (b {bUnit = continue (Running q')}, BMore)
         QBlocked wait → pure (b {bUnit = continue (Running q')}, BBlocked wait)
-        QDone known → pure (b {bUnit = Evaluate region terrain columns runs plan (drop 1 tiles) (known : answers) (Idle (queryWindow q'))}, BMore)
+        QDone known → pure (b {bUnit = Evaluate env region terrain columns runs plan (drop 1 tiles) (known : answers) (Idle (queryWindow q'))}, BMore)
         QFailed handling →
-          let restart w = continue (maybe (Idle w) (Running . evaluation w) (take1 tiles))
+          let restart w = continue (maybe (Idle w) (Running . evaluation env w) (take1 tiles))
            in failed handling (queryFetching q) (queryWindow q') (RegionCopy (terrainBytes terrain) Nothing (workOf columns runs plan)) region restart
         QDrained → pure (b {bUnit = Between}, BDrained)
   where
@@ -296,7 +302,7 @@ stepOnce io closing store b = case bUnit b of
     keep columns = columns * replacementRunsMeetingLevels (34 ∷ Int)
     haloGather window region = let cols = ranged region (D.regionHaloColumns region) in gatherOnPin (bPin b) (bToken b) (bVersion b) window (bRefused b) (keep (length cols)) cols
     ranged region columns = let (lo, hi) = D.regionReadLevels region in [(c, lo, hi) | c ← columns]
-    evaluation window tile = queryOnPin (bPin b) (bToken b) (bVersion b) window (bRefused b) (\provider → D.queryCell (bEnv b) provider tile)
+    evaluation env window tile = queryOnPin (bPin b) (bToken b) (bVersion b) window (bRefused b) (\provider → D.queryCell env provider tile)
     take1 = \case
       t : _ → Just t
       [] → Nothing
@@ -332,11 +338,11 @@ cancelBuild io b = case bUnit b of
     CBlocked wait → pure (b {bDraining = True, bUnit = Marking region c'}, BBlocked wait)
     CFailed handling → pure (b {bDraining = True, bUnit = Between}, BFailed handling)
     _ → pure (b {bDraining = True, bUnit = Between}, BDrained)
-  OwnRuns region g → onGather (OwnRuns region) =<< cancelGather io g
-  HaloRuns region own g → onGather (HaloRuns region own) =<< cancelGather io g
-  Evaluate region terrain columns runs plan tiles answers (Running q) → cancelQuery io q >>= \(q', p) → case p of
+  OwnRuns env region g → onGather (OwnRuns env region) =<< cancelGather io g
+  HaloRuns env region own g → onGather (HaloRuns env region own) =<< cancelGather io g
+  Evaluate env region terrain columns runs plan tiles answers (Running q) → cancelQuery io q >>= \(q', p) → case p of
     QDrained → pure (b {bDraining = True, bUnit = Between}, BDrained)
-    QBlocked wait → pure (b {bDraining = True, bUnit = Evaluate region terrain columns runs plan tiles answers (Running q')}, BBlocked wait)
+    QBlocked wait → pure (b {bDraining = True, bUnit = Evaluate env region terrain columns runs plan tiles answers (Running q')}, BBlocked wait)
     QFailed handling → pure (b {bDraining = True, bUnit = Between}, BFailed handling)
     _ → pure (b {bDraining = True, bUnit = Between}, BDrained)
   _ → pure (b {bDraining = True, bUnit = Between}, BDrained)

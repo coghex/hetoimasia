@@ -18,7 +18,8 @@ import Hetoimasia.Content.Identity (rootKey)
 import Hetoimasia.LuaEngine.Profile (fixedM1Profile)
 import Hetoimasia.LuaEngine.Terrain
 import Hetoimasia.Terrain.Cell (Cell (..), materialIdString, mkColumn, mkZRange, zRangeHi, zRangeLo)
-import Hetoimasia.Terrain.Coordinate (axisValue, decomposeTile, mkLocalCoord, tileCoord)
+import Hetoimasia.Terrain.Coordinate (RegionCoord (..), axisValue, decomposeTile, mkLocalCoord, tileCoord)
+import Hetoimasia.Terrain.Generated (GeneratedShape (..), GeneratorSpec (..), Stretch (..))
 import Hetoimasia.Terrain.Query (Occupied (..), Run (..))
 import Hetoimasia.Terrain.Residency (RegionDemand (..), Revision (..), coverageTile)
 import Hetoimasia.Terrain.Runtime
@@ -112,7 +113,35 @@ demandsNatively service host = do
   Right () ← clearViewDemand service view
   closeView service view
 
+-- | A generator of rock below level 10 and air above, with its sky level at 40.
+rockBelowTen ∷ GeneratorSpec Bool
+rockBelowTen =
+  GeneratorSpec
+    { genMaterialName = \case
+        False → "rock"
+        True → "dirt"
+    , genBelowMaterial = False
+    , genLowest = 0
+    , genHighest = 64
+    , genSkyLevel = const 40
+    , genChunk = \region _ _ → if regionZ region == 0 then [SolidStretch 10 False FullBlock] else []
+    }
+
 -- The scripts -------------------------------------------------------------------------------------------------
+
+-- | An instance that attaches by a name and prints the settlement's status and code, then @done@.
+attachByName ∷ Text → Script
+attachByName name =
+  script
+    { scPrelude = terrainPrelude
+    , scInit = ["self.q = api.terrain.attach(" <> Text.pack (show (Text.unpack name)) <> ")"]
+    , scUpdate =
+        [ "if self.q then"
+        , "  local t = settle(api, self.q)"
+        , "  if t then print('attach', t.status, t.error and t.error.code) print('done') self.q = nil end"
+        , "end"
+        ]
+    }
 
 -- | An instance that attaches to the host's arena and then runs each step, as 'stepsScript' does for an arena it opens itself: the
 -- label, the status and the text the show function makes of the value (or the failure's code) are printed at each settlement, and
@@ -472,6 +501,34 @@ spec = describe "host-published arena" $ do
           forM_ ["extra => false ; ", "name => false ; "] $ \prefix →
             printed `shouldSatisfy` any (Text.isPrefixOf prefix)
           limitHeld (rgService rig) "leases" `shouldReturn` 1
+
+  it "refuses to publish a function arena's lease; an instance's attach by the name of one settles not_found and holds no lease, where a native attach reads it" $
+    withRig $ \rig → do
+      let service = rgService rig
+          name = arenaName rig "modules-test" "generated"
+      Right client ← registerClient service
+      Right opening ← openGeneratedArena service client name rockBelowTen
+      Right creator ← await service opening
+      key ← either (\refused → fail (show refused)) pure (rootKey "modules-test")
+      terrainInjectionWithArena (rgFacade rig) key creator >>= \case
+        Left (RefusedInvalid _) → pure ()
+        other → expectationFailure ("expected the publication to be refused as invalid, got " <> either show (const "an injection") other)
+      leases ← limitHeld service "leases"
+      printed ← withWorld fixedM1Profile (Layout [("lua/main.lua", scriptSource (attachByName "generated"))]) $ \world _ runtime →
+        withFvm world runtime (presentationOver rig) $ \fvm → do
+          _ ← spawn world fvm "modules-test" mainPath
+          stepUntil world (elem "done" <$> outLinesSTM world)
+          outLines world
+      printed `shouldBe` ["attach\tfailure\tnot_found", "done"]
+      limitHeld service "leases" `shouldReturn` leases
+      Right other ← registerClient service
+      Right attaching ← attachArena service other name
+      Right attached ← await service attaching
+      Right reading ← cellAt service attached (either (error . show) id (tileCoord 0 0 5))
+      Right cell ← await service reading
+      case cellValue cell of
+        CornerSolid material _ → materialIdString material `shouldBe` "rock"
+        Air → expectationFailure "expected rock, read air"
 
   it "refuses a lease that is not a live creator lease of the facade's service when the host publishes it, and acquires nothing" $
     withRig $ \rig → do

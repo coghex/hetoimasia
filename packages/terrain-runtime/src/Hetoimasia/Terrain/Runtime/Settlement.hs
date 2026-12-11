@@ -29,8 +29,12 @@ module Hetoimasia.Terrain.Runtime.Settlement
   , OpenOptions (..)
   , defaultOpenOptions
   , openArenaWithOptions
+  , openGeneratedArenaWith
+  , openGeneratedArenaWithOptions
   , attachArenaWith
   , attachArenaFromWith
+  , attachRecipeArenaWith
+  , attachRecipeArenaFromWith
   , cellWith
   , columnWith
   , surfaceWith
@@ -58,13 +62,20 @@ import Control.Concurrent.STM
 import Control.Monad (void)
 import Data.Maybe (isJust)
 import Data.Text (Text)
-import Hetoimasia.Terrain.Cell (Cell, Column, ZRange)
-import Hetoimasia.Terrain.Coordinate (RegionCoord, TileCoord)
+import Hetoimasia.Terrain.Cell (Cell, Column (..), ZRange)
+import Hetoimasia.Terrain.Coordinate (RegionCoord)
 import Hetoimasia.Terrain.Runtime.Internal.Core
 import Hetoimasia.Terrain.Runtime.Internal.Types
 import Hetoimasia.Terrain.Runtime.Receipt (OperationId, ReceiptRequest)
 import Hetoimasia.Terrain.Shape (CornerMask)
-import Hetoimasia.Terrain.Source (SourceSpec, mkSource)
+import Hetoimasia.Terrain.Source (SourceError (..), SourceLimits (..), SourceSpec, definitionHeaderBytes, materialRecordBytes, mkSource)
+import Control.DeepSeq (NFData)
+import Control.Exception (evaluate)
+import Hetoimasia.Terrain.Cell (materialIdBytes)
+import Hetoimasia.Terrain.Coordinate (TileCoord (..))
+import Hetoimasia.Terrain.Generated (GeneratedSource, GeneratorSpec (..), generatedHighest, generatedLowest, generatedMaterials, maxPackedChunkBytes, withGenerated)
+import qualified Hetoimasia.Terrain.Residency as R
+import Hetoimasia.Terrain.Runtime.Internal.Generation (logThrown, tryNonAsync)
 import qualified Data.Text as Text
 import Hetoimasia.Terrain.Runtime.Store.Internal.State (StoreConfig, StoreSpec (..), mkStoreConfig)
 
@@ -91,8 +102,48 @@ openArenaWithOptions svc ep client name spec options = case openStoreConfig svc 
   Right store →
     atomically . admit svc ep $
       case mkSource (configSourceLimits (serviceConfig svc)) spec of
-        Left err → SubOpenInvalid client err
-        Right source → SubOpen client name source store
+        Left err → SubOpenInvalid client (Definition err)
+        Right source → SubOpen client name (RecipeSource source) store
+
+openGeneratedArenaWith ∷ (Bounded m, Enum m, NFData m) ⇒ Service → Endpoint → Client → Text → GeneratorSpec m → IO (Either Refused Request)
+openGeneratedArenaWith svc ep client name spec = openGeneratedArenaWithOptions svc ep client name spec defaultOpenOptions
+
+-- | Create a named arena over the game's generator, as 'openArenaWithOptions' creates one over a recipe. Before admission, with
+-- nothing of the game's: the options' allowance, then the chunk figure ('RefusedInvalid' when the service's limits give a chunk
+-- less than 'maxPackedChunkBytes'). Then the specification is made here, on the caller's thread, in 'withGenerated''s own order,
+-- and its definition counted against the source limits as a recipe's is ('definitionHeaderBytes', and for each declared material
+-- 'materialRecordBytes' and its identifier's bytes). A specification refused, one that threw (its text goes to the log) or one
+-- over the bytes is admitted to settle with its failure once its client is checked; a valid one is admitted as a recipe's open.
+-- An exception of the 'SomeAsyncException' hierarchy propagates, and nothing is admitted.
+openGeneratedArenaWithOptions ∷ (Bounded m, Enum m, NFData m) ⇒ Service → Endpoint → Client → Text → GeneratorSpec m → OpenOptions → IO (Either Refused Request)
+openGeneratedArenaWithOptions svc ep client name spec options = case openStoreConfig svc options of
+  Left why → pure (Left (RefusedInvalid why))
+  Right store
+    | R.limitChunkBytes (configLimits (serviceConfig svc)) < fromIntegral maxPackedChunkBytes →
+        pure (Left (RefusedInvalid "the service's limits give a chunk less than the largest packed chunk"))
+    | otherwise → do
+        made ← tryNonAsync (evaluate (withGenerated spec Left (Right . Made)) >>= either (pure . Left) (\(Made source) → Right (Made source) <$ forced source))
+        ground ← case made of
+          Left thrown → do
+            logThrown (serviceLogger svc) "a generator's specification threw while an arena was opened" [("arena", name)] thrown
+            pure (Left (Generator SpecificationThrew))
+          Right (Left refused) → pure (Left (Generator (SpecificationRefused refused)))
+          Right (Right (Made source))
+            | total > toInteger limit → pure (Left (Definition (DefinitionTooLarge total limit)))
+            | otherwise → Right . FunctionSource . GenSource source (genSkyLevel spec) <$> newTVarIO noGenChunks
+            where
+              limit = limitDefinitionBytes (configSourceLimits (serviceConfig svc))
+              total = toInteger definitionHeaderBytes + sum [toInteger (materialRecordBytes + materialIdBytes m) | m ← generatedMaterials source]
+        atomically . admit svc ep $ either (SubOpenInvalid client) (\g → SubOpen client name g store) ground
+  where
+    -- every value of the specification the open uses is evaluated here, so none is first evaluated later elsewhere
+    forced source = do
+      mapM_ evaluate (generatedMaterials source)
+      void (evaluate (generatedLowest source))
+      void (evaluate (generatedHighest source))
+
+-- | A source made by 'withGenerated', its brand hidden until the arena's chunks are made with it.
+data Made = ∀ s. Made (GeneratedSource s)
 
 -- | The store configuration an open's options give its arena: the service's own when they name no allowance.
 openStoreConfig ∷ Service → OpenOptions → Either Text StoreConfig
@@ -104,20 +155,57 @@ openStoreConfig svc options = case openAllowanceBytes options of
 
 -- | Obtain a lease on an existing arena of the same service, by name.
 attachArenaWith ∷ Service → Endpoint → Client → Text → IO (Either Refused Request)
-attachArenaWith svc ep client name = atomically (admit svc ep (SubAttach client name))
+attachArenaWith svc ep client name = atomically (admit svc ep (SubAttach client name False))
+
+-- | 'attachArenaWith' restricted to arenas over a recipe: a name that resolves to an arena over a function settles 'NotFound', as
+-- an absent name does, and issues no lease. The check is made where the lease is issued.
+attachRecipeArenaWith ∷ Service → Endpoint → Client → Text → IO (Either Refused Request)
+attachRecipeArenaWith svc ep client name = atomically (admit svc ep (SubAttach client name True))
+
+-- | 'attachArenaFromWith' restricted to arenas over a recipe, as 'attachRecipeArenaWith' is.
+attachRecipeArenaFromWith ∷ Service → Endpoint → Client → ArenaLease → IO (Either Refused Request)
+attachRecipeArenaFromWith svc ep client source = atomically (admit svc ep (SubAttachFrom client source True))
 
 -- | Obtain a lease of this client on the arena a live creator lease of the same service holds. The source is validated when it is
 -- admitted and again where the lease is issued: a lease of another service, or one that is not an owner lease, is refused
 -- ('RefusedAuthority'); a source that was released, whose client ended or whose arena closed settles 'NotFound'. The new lease is never
 -- an owner lease, whichever client asks: releasing it never closes the arena, and growth and retry through it are refused.
 attachArenaFromWith ∷ Service → Endpoint → Client → ArenaLease → IO (Either Refused Request)
-attachArenaFromWith svc ep client source = atomically (admit svc ep (SubAttachFrom client source))
+attachArenaFromWith svc ep client source = atomically (admit svc ep (SubAttachFrom client source False))
 
+-- | A cell read. Over a function arena whose stated levels hold the cell, its column's sky level is asked first, once, on the
+-- caller's thread ('readWith').
 cellWith ∷ Service → Endpoint → ArenaLease → TileCoord → IO (Either Refused Request)
-cellWith svc ep lease tile = atomically (admit svc ep (SubCell lease tile))
+cellWith svc ep lease tile@(TileCoord x y _) = readWith svc ep lease (Column x y) (SubCell lease tile)
 
+-- | A column read, whose sky level is asked as a cell read's is. A range over the level limit, or one outside the extent, is
+-- refused before anything of the game is called; a read that starts below the lowest level and reaches into the stated levels,
+-- and that the levels below the lowest already take past the returned-run limit, settles 'TooManyRuns' at admission, as the kernel
+-- answers it, and loads nothing.
 columnWith ∷ Service → Endpoint → ArenaLease → Column → ZRange → IO (Either Refused Request)
-columnWith svc ep lease column range = atomically (admit svc ep (SubColumn lease column range))
+columnWith svc ep lease column range = readWith svc ep lease column (SubColumn lease column range)
+
+-- | A READ ASKS ITS OWN COLUMN'S SKY LEVEL only when admission would take it and its answer can depend on the level. It is first
+-- submitted with no level asked, and one transaction refuses it, settles it, admits it as a read that needs no level, or finds
+-- that it needs its level and writes nothing ('admitRead'). Only then is the level asked, on the caller's thread, once, and the
+-- read submitted again with it, every check made anew: a refusal that only the chunks the level asks for decide is made there.
+-- The call is the caller's own: no request exists while it runs, and nothing waits for it. A level outside the stated levels, or
+-- a call that throws (its text goes to the log), is the read's failure, settled once closure and the lease are checked. An
+-- exception of the 'SomeAsyncException' hierarchy propagates, and nothing is admitted.
+readWith ∷ Service → Endpoint → ArenaLease → Column → (AskedSky → Submission) → IO (Either Refused Request)
+readWith svc ep lease column submission =
+  atomically (admitRead svc ep (submission SkyNotAsked)) >>= \case
+    Right decided → pure decided
+    Left (GenSource source sky _) →
+      tryNonAsync (evaluate (sky column)) >>= \case
+        Left thrown → do
+          logThrown (serviceLogger svc) "a sky-level function threw while a read was formed" [("column", Text.pack (show column))] thrown
+          failed
+        Right level
+          | level < toInteger (generatedLowest source) || level > toInteger (generatedHighest source) → failed
+          | otherwise → atomically (admit svc ep (submission (SkyAsked (fromInteger level))))
+  where
+    failed = atomically (admit svc ep (SubReadFailed lease (Generator (ColumnSkyFailed column))))
 
 surfaceWith ∷ Service → Endpoint → ArenaLease → Column → IO (Either Refused Request)
 surfaceWith svc ep lease column = atomically (admit svc ep (SubSurface lease column))

@@ -54,11 +54,15 @@ module Hetoimasia.Terrain.Internal.Generated
   , Chunks
   , noChunks
   , holdChunk
+  , dropChunk
   , heldRegions
 
     -- * Reading
   , GroundFailure (..)
   , HeldSource (..)
+  , withSkyLevel
+  , readsSky
+  , askedChunks
   , GroundCell (..)
   , groundStep
   , Retained
@@ -419,6 +423,10 @@ noChunks = Chunks Map.empty
 holdChunk ∷ PackedChunk s → Chunks s → Chunks s
 holdChunk chunk (Chunks held) = Chunks (Map.insert (chunkRegion chunk) chunk held)
 
+-- | Stop holding a region's chunk; nothing changes when none is held for it.
+dropChunk ∷ RegionCoord → Chunks s → Chunks s
+dropChunk region (Chunks held) = Chunks (Map.delete region held)
+
 -- | The regions held, ascending.
 heldRegions ∷ Chunks s → [RegionCoord]
 heldRegions (Chunks held) = Map.keys held
@@ -577,6 +585,31 @@ data GroundFailure
 data HeldSource s = HeldSource !(GeneratedSource s) !(Chunks s)
 
 type role HeldSource nominal
+
+-- | A held source whose reads take this sky level for every column, and never call the sky-level function. A read of one
+-- column answers what it answers when the function gives that level for the column: the level is the caller's to have asked
+-- once, for the one column it reads.
+withSkyLevel ∷ Integer → HeldSource s → HeldSource s
+withSkyLevel sky (HeldSource g chunks) = HeldSource g {gsSky = const sky} chunks
+
+-- | Whether a read of the levels @[lo, hi)@ of a column shares a level with the stated levels, @[lowest, highest)@: only such a
+-- read can reach a level whose answer depends on the column's sky level. Every other read, one wholly below the lowest level
+-- or at and above the highest, or any read where the lowest level is the highest, is answered from the stated levels alone.
+readsSky ∷ GeneratedSource s → Integer → Integer → Bool
+readsSky g lo hi = max lo (toInteger (gsLowest g)) < min hi (toInteger (gsHighest g))
+
+-- | The chunks a read of the levels @[lo, hi)@ of a column asks for, given that column's sky level inside the stated levels:
+-- the regions of the levels it reads that are inside the stated levels and below the sky level, ascending. Below the lowest
+-- level, at or above the highest and at or above the sky level a read is answered with no chunk.
+askedChunks ∷ GeneratedSource s → Column → Integer → Integer → Integer → [RegionCoord]
+askedChunks g (Column x y) sky lo hi
+  | from >= to = []
+  | otherwise = [RegionCoord rx ry (fromInteger rz) | rz ← [from `div` 32 .. (to - 1) `div` 32]]
+  where
+    from = max lo (toInteger (gsLowest g))
+    to = minimum [hi, sky, toInteger (gsHighest g)]
+    (rx, _) = splitAxis 16 x
+    (ry, _) = splitAxis 16 y
 
 -- | What one level of ground holds: a cell, or the failure that keeps it from being known.
 data GroundCell = Got !Cell | Blocked !GroundFailure
