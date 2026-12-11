@@ -26,6 +26,7 @@ import Hetoimasia.Terrain.Source (SourceError (..), SourceLimits (..))
 import Test.Hspec
 import Test.TerrainRuntime.Fixtures
 import Test.TerrainRuntime.FunctionArena.Rig
+import Test.TerrainRuntime.Usage (usageDisagreements)
 
 spec ∷ Spec
 spec = describe "A function arena" $ do
@@ -294,6 +295,8 @@ sharing = do
       jobChunkReserved outstanding `shouldBe` 0
       [jobActive j + jobDeferred j - jobChunkReserved j | j ← reserved, jobId j == jobId outstanding] `shouldBe` [jobActive outstanding + jobDeferred outstanding]
       inspectInvariants svc >>= (`shouldBe` [])
+      -- what the service holds for the outstanding job is what the model charges it, read in one transaction
+      atomically ((,) <$> inspectCensusSTM svc <*> inspectModelSTM svc) >>= (`shouldBe` []) . uncurry usageDisagreements
       openGate gate2
       materialOf . cellValue <$> (await svc first >>= expectSuccess) `shouldReturn` expectedCell 1 0 33
       materialOf . cellValue <$> (await svc second >>= expectSuccess) `shouldReturn` expectedCell 1 0 35

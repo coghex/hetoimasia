@@ -1667,17 +1667,31 @@ terminate = terminateWith True
 -- kept callback is guarded by 'catchSTMRestarting': it is the host's code, which
 -- may allocate nothing, inside a transaction that has already read the
 -- service's state, and a bare 'catchSTM' could rerun it without end.
+--
+-- THE PARENT SESSION'S CLOSURE COMES FIRST, for both kinds of ground. Once the session has closed and until the owner closes the
+-- service (the next thing it does), an outcome the service decided for a request it has not settled (a failure of its work, an
+-- answer) is not delivered: the request stays, holding what it holds, and the close settles it as it settles every request
+-- ('ArenaClosed', or 'Cancelled' for one of no arena) and gives that back.
+-- A commit waits for the same reason ('commitWaits'). The close's own outcomes, a cancellation, and the retirement of a request
+-- already settled go ahead.
 terminateWith ∷ Bool → Service → RequestId → Settlement → STM ()
 terminateWith guarded svc rid outcome = do
   st <- readSt svc
-  forM_ (Map.lookup rid (stateRequests st)) $ \req → do
-    releaseReq svc rid req
-    unless (isDone req) $
-      if guarded
-        then
-          endpointSettle (reqEndpoint req) outcome `catchSTMRestarting` \(failure ∷ SomeException) →
-            recordDefect svc (ProviderDefect (Text.pack ("settlement callback failed: " <> show failure)))
-        else endpointSettle (reqEndpoint req) outcome
+  open <- sessionOpen (serviceAdmission svc)
+  forM_ (Map.lookup rid (stateRequests st)) $ \req →
+    unless (statePhase st == Running && not open && not (isDone req) && decided outcome) $ do
+      releaseReq svc rid req
+      unless (isDone req) $
+        if guarded
+          then
+            endpointSettle (reqEndpoint req) outcome `catchSTMRestarting` \(failure ∷ SomeException) →
+              recordDefect svc (ProviderDefect (Text.pack ("settlement callback failed: " <> show failure)))
+          else endpointSettle (reqEndpoint req) outcome
+  where
+    decided = \case
+      Failed ArenaClosed → False
+      Cancelled → False
+      _ → True
 
 -- | Cancel an unsettled request. Cancellation and every other settlement are
 -- decided by the one transaction that finds the request in the table.
