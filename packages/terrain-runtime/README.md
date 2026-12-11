@@ -147,9 +147,10 @@ compile account nothing, and holds its source until its retirement completes.
 **Where the game runs.** The chunk function runs only on the service's generation workers (`configGenerationWorkers`, 2 by default, at
 least one), each packing one chunk at a time and forcing the whole of `packChunk`'s result before it reports. The sky-level function runs
 there for a chunk's columns, and on the caller's thread for a read's own column, once, before the admitting transaction and only when
-the answer can depend on it (a cell inside the stated levels, a column range that meets them). It is not called for a read admission would refuse: a closed service or session, an exhausted
-identity, a range over the level limit, a cell outside the extent or more regions than a read may name. That
-call is the caller's: no request exists while it runs, and nothing waits for it. Nothing of the game runs on the owner or inside a
+the answer can depend on it (a cell inside the stated levels, a column range that meets them), and only for a read admission would
+take: admission's own decision on the read with no sky level is made first and rolled back, so a read it would refuse or settle at
+once calls nothing of the game. The admitting transaction decides again after the call, and makes there the refusals that only the
+chunks the level asks for decide. That call is the caller's: no request exists while it runs, and nothing waits for it. Nothing of the game runs on the owner or inside a
 transaction.
 
 **Loads.** The service tells the model, for each region a read asks for, whether it asks for that region's chunk, as the kernel's read
@@ -582,9 +583,10 @@ the stores only after the borrowers finish.
   is constructed only once each has acknowledged; a worker that exits before then fails the construction, which closes the service
   and stops and joins the owner and the workers started. Each registers a guard in its scoped startup that runs on every exit: in one transaction it closes the service as
   `closeService` does and lets go of the call it had claimed. The closing transaction, whoever runs it, removes every unclaimed call
-  and acknowledges its jobs; a call is created or claimed only while the service admits, its parent session included, so each is taken by the close or by a
+  and ends its jobs; a call is created or claimed only while the service admits, its parent session included, so each is taken by the close or by a
   worker. A claimed call runs to its end, never interrupted, and the jobs waiting for it keep their credits until its worker lets
-  go. The end of the scope waits for the workers with no deadline, as for the owner and borrowers, and not for a caller's sky-level
+  go, which ends them. A job ends in the model in the transaction that ends its call (acknowledged when cancelling; failed, with
+  nothing stored, when a read the owner withdraws only at its safe point still keeps it running), so its every credit returns then. The end of the scope waits for the workers with no deadline, as for the owner and borrowers, and not for a caller's sky-level
   call.
 * An attach through a creator lease (`attachArenaFrom`, `attachArenaFromWith`) gives the requesting client its own lease on the arena
   incarnation the source names, with no name to resolve. The source must be a live owner lease of the same service, checked when the
