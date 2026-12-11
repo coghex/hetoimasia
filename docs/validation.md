@@ -336,28 +336,24 @@ with an independent naive model, over fixed function ground and, for the random
 comparison, over random recipe definitions and random removals; the material
 identifier's 64-byte UTF-8 bound and its refused
 characters, and the checked interval's endpoints at the exact boundary and one
-past it; retained changes built from runs and intervals (a mask run read with
-each level's own material and as air over air, which narrowings are valid,
-merging and the refusal to merge an exact cell, the runs listed as removed, the
-charges of air, mask and exact runs, an overlay rebuilt from the runs it
-reports, and the highest-occupied read of a run list against its overlay); the
-packed form of an overlay against its map form; the 12-bit palette and the
+past it; retained changes built from runs and intervals (a mask run read as air
+over air, which narrowings are valid, merging and the refusal to merge an exact
+cell, and the runs listed as removed); the 12-bit palette and the
 17-bit tagged packed cell; the uniform, runs and dense segment encodings at the
 payloads of the approved table and on both sides of the run/dense threshold;
 and sparse resident detail that materializes exactly the requested cells,
-leaves the gap between widely separated demands unmaterialized, patches one
-resident cell, and reconstructs from ground plus all retained removals across
-discard cycles, against the model. Some examples still stand on the frozen
+leaves the gap between widely separated demands unmaterialized, and
+reconstructs from ground plus all retained removals across discard cycles,
+against the model. Some examples still stand on the frozen
 recipe (layers and patches) until the slice of #841 that moves or deletes them:
 discovery over a recipe in the main and region discovery modules and in the
-four agreement examples of the corner-admission module (WGS-19), in the
-narrowing and replacement discovery modules, with the exact-replacement module,
-the packed form of an overlay, the narrowing module's resident patch and two of
-its run reads, and the query module's random comparison with the model, its
-comparison through the extremes of the supported range and its read of the
-highest occupied cell over an emptied column (WGS-20), and in the closure
-module, with source connectivity, its bounds and the last recipe checks
-(WGS-21), among them the opacity module's check that a recipe refuses a
+four agreement examples of the corner-admission module (WGS-19); the recipe's
+edit path and the reads over it in the narrowing and replacement discovery
+modules and in the query, narrowing, exact-replacement, packed-overlay and
+corner-admission modules, among them the query module's random comparison with
+the model, the packed form of an overlay and a stored cell's corner key
+(WGS-20); and in the closure module, with source connectivity, its bounds and
+the last recipe checks (WGS-21), among them the opacity module's check that a recipe refuses a
 duplicate material and the two recipe-built examples of processing a chunk. It
 also runs the pure residency and admission model (TRA-3) with controlled events
 and no thread, sleep or deadline, recomputing every ledger from the model's
