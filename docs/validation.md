@@ -328,33 +328,35 @@ also runs function ground, the source a pure function states and its caller
 reads from the packed chunks it holds: making a source and packing a chunk with
 their refusals, reads of held chunks with and without retained changes and the
 chunk each read asks for, the pockets of covered air, discovery over a function
-source, processing a chunk, and the size a packed chunk is charged. Over
-function ground or over no ground at all, it runs complete column-range and
-highest-occupied queries, at the top of the supported levels too, refused
-rather than truncated at 8,192 levels and at the returned-run limit, compared
-with an independent naive model, over fixed function ground and, for the random
-comparison, over random recipe definitions and random removals; the material
-identifier's 64-byte UTF-8 bound and its refused
-characters, and the checked interval's endpoints at the exact boundary and one
-past it; retained changes built from runs and intervals (a mask run read as air
-over air, which narrowings are valid, merging and the refusal to merge an exact
-cell, and the runs listed as removed); the 12-bit palette and the
-17-bit tagged packed cell; the uniform, runs and dense segment encodings at the
-payloads of the approved table and on both sides of the run/dense threshold;
-and sparse resident detail that materializes exactly the requested cells,
-leaves the gap between widely separated demands unmaterialized, and
+source, processing a chunk, and the size a packed chunk is charged. Over a
+frozen recipe (layers and patches), until WGS-20 of #841 moves them onto
+function ground (WGS-19 for the opening geometry), it runs complete column-range
+and highest-occupied queries, at the top of the supported levels too, refused
+rather than truncated at 8,192 levels and at the returned-run limit, and
+compared with an independent naive model over fixed and random recipe
+definitions and random removals; retained removals, narrowings and exact
+replacements, their runs, charges and limits, merging and the refusal to merge
+an exact cell, and the packed form of an overlay against its map form; sparse
+resident detail that materializes exactly the requested cells, leaves the gap
+between widely separated demands unmaterialized, patches one resident cell, and
 reconstructs from ground plus all retained removals across discard cycles,
-against the model. Some examples still stand on the frozen
-recipe (layers and patches) until the slice of #841 that moves or deletes them:
-discovery over a recipe in the main and region discovery modules and in the
-four agreement examples of the corner-admission module (WGS-19); the recipe's
-edit path and the reads over it in the narrowing and replacement discovery
-modules and in the query, narrowing, exact-replacement, packed-overlay and
-corner-admission modules, among them the query module's random comparison with
-the model, the packed form of an overlay and a stored cell's corner key
-(WGS-20); and in the closure module, with source connectivity, its bounds and
-the last recipe checks (WGS-21), among them the opacity module's check that a recipe refuses a
-duplicate material and the two recipe-built examples of processing a chunk. It
+against the model; and stored corner cells read as the geometry table's keys,
+with the opening geometry, the compiler and discovery agreeing on every corner
+shape beside air (WGS-19). The group about the recipe's definition keeps seven
+examples: the material identifier's 64-byte UTF-8 bound and its refused
+characters, the checked interval empty, inverted and at its endpoints' exact
+boundary and one past it, a read answering with the declared identifier itself,
+and a read at the extreme columns. Over no ground it runs retained changes
+rebuilt from intervals and runs, the 12-bit palette and the 17-bit tagged packed
+cell, and the uniform, runs and dense segment encodings at the payloads of the
+approved table and on both sides of the run/dense threshold. The growth group is
+gone, and none of its allocation comparisons remains. Other recipe coverage
+stays until the slice of #841 that moves or deletes it: discovery over a recipe
+in the main and region discovery modules (WGS-19), in the narrowing and
+replacement discovery modules (WGS-20), and in the closure module, with source
+connectivity, its bounds and the last recipe checks (WGS-21), among them the
+opacity module's check that a recipe refuses a duplicate material and the two
+recipe-built examples of processing a chunk. It
 also runs the pure residency and admission model (TRA-3) with controlled events
 and no thread, sleep or deadline, recomputing every ledger from the model's
 records after each step: validated limits (the approved defaults; zero, negative
