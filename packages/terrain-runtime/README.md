@@ -2211,7 +2211,7 @@ closes is between two instructions, with no seam and no gate to hook (stated in 
 | `writeFully`, `OpWriteAt` | bytes in the file (nothing to release) | the same | the sweep, write |
 | `closeFile`, `OpCloseFile` | releases the descriptor | recorded as RAISED, never repeated; `closeBackingCore` keeps it (item 13); one native close is asserted | the sweep, close and the cleanup-close rows, after the effect |
 | `Volume.profileOf`, `OpStatFile`, `OpStatFilesystem` | nothing | n/a | the sweep, stat (profile) and statfs |
-| `Service`: `OpWorkerStart`, `OpWorkerRunning`, `OpWorkerStop`, `OpVolumeWait` | before-hooks only (`seamBefore`; no after-hook) | nothing is acquired before them (at `OpWorkerRunning` the worker's guard is held, and its release owns the exit) | the startup rows; "still waits for a close in flight" |
+| `Service`: `OpWorkerStart`, `OpWorkerStop`, `OpVolumeWait` | before-hooks only (`seamBefore`; no after-hook) | nothing is acquired before them | the startup rows; "still waits for a close in flight" |
 
 The ownership sweep has an **after dimension**: each of its 21 native calls at its stage is injected five ways (a typed
 failure, a thrown exception, a cancellation, and, **after the effect has happened**, a thrown exception and an
