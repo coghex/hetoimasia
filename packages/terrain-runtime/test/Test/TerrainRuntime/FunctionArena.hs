@@ -361,12 +361,13 @@ lifecycle = do
     let scope = do
           outcome ← try @SomeException $ withSupervisedServiceAt rec defaultConfig (rigProbe rig noProbe) (const (workersEnded rec >>= putMVar boundary)) $ \svc → do
             (_, lease) ← openGenerated svc rig "main"
-            holdChunk rig (region 0 0 0)
             _ ← okOf (cellAt svc lease (tile 0 0 12))
             awaitChunkHeld rig (region 0 0 0)
             putMVar box svc
             pure svc
           putMVar ended outcome
+    -- held before the helper starts, so the release's opening always finds the hold and nothing can install it after
+    holdChunk rig (region 0 0 0)
     withOwnedThreadOpening (releaseChunk rig (region 0 0 0)) scope $ \_ _ → do
       svc ← bounded (readMVar box)
       bounded (awaitClosed svc)
