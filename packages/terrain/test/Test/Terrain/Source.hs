@@ -1,5 +1,4 @@
--- | Examples for the declarative source: validation, the half-open limits and
--- the byte and count bounds.
+-- | Examples for the declarative source: validation and the half-open limits.
 --
 -- Every expected value is a literal or comes from the independent model in
 -- "Test.Terrain.Model".
