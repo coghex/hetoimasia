@@ -9,8 +9,8 @@
 -- against figures recomputed from the model's observable records, not from the
 -- model's own totals:
 --
--- Under the pressure limits demands over the same cells ask for their region's
--- generated chunk or do not, jobs that load a chunk report it (now and then above
+-- Under the pressure limits demands over the same cells, explicit and camera alike, ask
+-- for their region's generated chunk or do not, jobs that load a chunk report it (now and then above
 -- the chunk figure, or empty), and chunks are taken as victims alone or with their
 -- regions.
 --
@@ -87,8 +87,8 @@ demandFor i j =
       c = fromMaybe (cell 0 0 0) (pick coverages j)
    in demand (reg x 0 z) c
 
--- | An explicit demand over the same cells as 'demandFor', asking for its region's chunk
--- one time in two when the limits have a chunk figure.
+-- | A demand over the same cells as 'demandFor', explicit or a camera description's entry,
+-- asking for its region's chunk one time in two when the limits have a chunk figure.
 queryDemandFor ∷ Model → Int → Int → RegionDemand
 queryDemandFor m i j = (demandFor i j) {demandChunk = limitChunkBytes (modelLimits m) > 0 && even (i + 3 * j)}
 
@@ -111,7 +111,7 @@ eventFor m (k, a, b) = case k `mod` 22 of
   3
     | b `mod` 5 == 4 → SubmitReplacement fresh arena (revisionOf arena) [tileFor a b, tileFor (a + b + 1) (b + 1)]
     | otherwise → SubmitRemoval fresh arena (revisionOf arena) (tileFor a b)
-  4 → SetCameraDemand (ViewId (fromIntegral (a `mod` 2))) arena [demandFor b a, demandFor (b + 1) (a + 2)]
+  4 → SetCameraDemand (ViewId (fromIntegral (a `mod` 2))) arena [queryDemandFor m b a, queryDemandFor m (b + 1) (a + 2)]
   5 → ClearCameraDemand (ViewId (fromIntegral (a `mod` 2)))
   6 → if b `mod` 4 == 0 then Withdraw (maybe fresh requestId (pick (modelRequests m) a)) else advanceEdit
   7 → Service

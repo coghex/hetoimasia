@@ -877,10 +877,6 @@ cameraExamples = describe "camera work" $ do
     residentOf m3 `shouldBe` residentOf m2
     modelCameraCount m3 `shouldBe` CameraCount (2 * 422) 0 0
 
-  it "refuses a camera description that asks for a chunk, admitting nothing from it" $ do
-    m0 ← opened (chunky (\s → s {specCameraRegions = 64}))
-    stepRefused m0 (SetCameraDemand v1 a1 [demand r0 c0, chunkDemand r1 c0]) `shouldReturn` Invalid (CameraAsksChunk r1)
-
   forM_ [chunk, 0] $ \figure →
     it ("charges a view the explicit job it shares at its admission, chunk figure " <> show figure) $ do
       -- Holds off and the resident bank at its minimum: a camera share of 422 + 296 + the
