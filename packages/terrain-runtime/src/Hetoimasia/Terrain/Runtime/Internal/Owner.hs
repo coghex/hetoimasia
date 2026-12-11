@@ -1198,7 +1198,8 @@ stageFromRuns svc rid runs revision readAt = do
     walkStep st aid source held changes column lo hi sky = do
       let (_, top) = surfaceWalk st rid revision lo hi
           floorAt = max lo (stepRegion top * regionLevelsI)
-      running svc rid (probe svc (PointCaptured rid aid revision) >> evaluate (surfaceStep source held changes column sky floorAt top)) >>= \case
+      -- the cursor is spent once the step runs, as a recipe surface's window is: only a step that goes on down writes another
+      running svc rid (atomically (modifySt svc (\s → s {stateSurfaceWindow = Map.delete rid (stateSurfaceWindow s)})) >> probe svc (PointCaptured rid aid revision) >> evaluate (surfaceStep source held changes column sky floorAt top)) >>= \case
         Nothing → pure ()
         Just (Left failure) → atomically (terminate svc rid (Failed failure))
         Just (Right (Just found))
@@ -1211,7 +1212,6 @@ stageFromRuns svc rid runs revision readAt = do
                   modifySt svc $ \s →
                     s
                       { stateRequests = Map.insert rid q {reqCmd = CGeneratedSurface column level (level + 1) sky} (stateRequests s)
-                      , stateSurfaceWindow = Map.delete rid (stateSurfaceWindow s)
                       }
                   readmitSTM svc rid
                 Nothing → pure ()
