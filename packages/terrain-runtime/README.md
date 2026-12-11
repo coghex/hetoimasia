@@ -571,9 +571,11 @@ Closure order: close admission first, withdraw demand, settle or cancel pending
 requests at bounded safe points, retire outstanding work, join the owner, and release
 the stores only after the borrowers finish.
 
-* The parent session's admission dominates every gate. It is read at admission and
-  inside the commit arbitration; when it closes the owner closes the service and
-  every accepted request ends with one terminal outcome.
+* The parent session's admission dominates every gate. It is read at admission,
+  inside the commit arbitration and wherever the service settles a request with an
+  outcome it decided (an answer, a failure of its work): once it closes, no such
+  outcome is delivered, the owner closes the service, and the close settles every
+  accepted request with one terminal outcome.
 * **Effect and record are not separated by an asynchronous exception.** The owner's loop
   runs masked; only its deliberate wait for work is interruptible. Each storage effect (a
   job submitted, cancelled or taken, a backing opened or closed) and its record in the
