@@ -11,7 +11,7 @@ module Test.TerrainRuntime.Storage.Lifetime (spec) where
 import Control.Concurrent (throwTo)
 import Control.Concurrent.MVar
 import Control.Concurrent.STM
-import Control.Exception (ErrorCall (..), ExceptionWithContext (..), SomeAsyncException (..), SomeException, finally, throwIO, tryWithContext)
+import Control.Exception (ErrorCall (..), ExceptionWithContext (..), SomeAsyncException (..), SomeException, throwIO, tryWithContext)
 import Control.Monad (forM, forM_)
 import qualified Data.ByteString.Char8 as BC
 import System.IO.Temp (withSystemTempDirectory)
@@ -127,17 +127,21 @@ spec = describe "Storage backend: queue, workers and lifetime" $ do
       bank ← either (fail . show) pure (A.mkEditBankConfig A.defaultEditBankSpec)
       admission ← newTVarIO (A.newAdmission bank)
       cfg ← either (fail . show) pure (mkStorageConfig defaultQualified minHeadroomBytes)
-      -- the gate opens on every way out of the body, so a failed example cannot leave the worker held over the drain
-      withStorageService (StoragePorts admission group quietLogger (seamFor probe) cfg) $ \svc → flip finally (openGate g) $ do
+      seen ← newEmptyMVar
+      -- the service runs on an owned thread whose every way out (the service's startup and drain included) opens the
+      -- gate before it is joined: the held worker can always reach its stop token
+      withOwnedThreadOpening (openGate g) (tryWithContext (withStorageService (StoragePorts admission group quietLogger (seamFor probe) cfg) $ \svc → do
         -- worker 2 was acknowledged and is held before its loop; workers start in order 2, 1, so its thread was
         -- recorded first
         awaitReached g 1
         held ← last <$> workerThreads probe
         throwTo held (SomeAsyncException (ErrorCall "the worker was cancelled"))
-        -- the worker is gone (its startup resource released), and its guard closed admission with the fixed reason
-        sn ← atomically (snapshotOf svc >>= \sn → check (snWorkers sn == 1) >> pure sn)
-        snAdmissionOpen sn `shouldBe` False
-        snStopReason sn `shouldBe` Just "a storage worker ended"
+        -- the worker is gone (its startup resource released); read while the service scope is still open
+        atomically (snapshotOf svc >>= \sn → check (snWorkers sn == 1) >> pure sn)) >>= putMVar seen) $ \_ wait → wait
+      sn ← readMVar seen >>= either (\(ExceptionWithContext _ e) → fail ("the service ended with " <> show (e ∷ SomeException))) pure
+      -- its guard closed admission with the fixed reason
+      snAdmissionOpen sn `shouldBe` False
+      snStopReason sn `shouldBe` Just "a storage worker ended"
 
   it "serves explicit work first, maintenance after a bounded run of it and camera last, with none starved" $
     withEnv $ \env → do
