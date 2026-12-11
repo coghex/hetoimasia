@@ -28,7 +28,7 @@ concrete precondition
 - [x] WGS-14. Process a chunk: join its pockets across faces and follow revealed air up and down — [#857]
 - [x] WGS-15. Let hidden space that becomes known ask for the chunks above and below it — [#862]
 - [x] WGS-9. Keep the read, change and resident-detail examples that matter on function ground — [#875]
-- [ ] WGS-19. Move the discovery harness and the first discovery examples onto function ground
+- [x] WGS-19. Move the discovery harness and the first discovery examples onto function ground — [#890]
 - [ ] WGS-20. Move the read, change and resident-detail examples and the discovery examples about retained changes onto function ground
 - [ ] WGS-21. Move the discovery closure examples and delete the last recipe examples of the kernel's suite
 - [x] WGS-16. Pack a generated chunk into a small, stated number of bytes — [#871]
@@ -1262,6 +1262,8 @@ for the manager's ordering:
 
 ### WGS-19. Move the discovery harness and the first discovery examples onto function ground
 
+> Filed as #890.
+
 - **Outcome:** the discovery suite's shared harness builds its ground from a
   function, and the first discovery examples stand on it.
 - **Scope:** the discovery harness and oracle read function ground and hold
@@ -1269,9 +1271,10 @@ for the manager's ordering:
   ground; the examples of the main discovery group and of discovery by
   region are moved or deleted under the owner's rule (D-8 as amended), the
   groups "discovery over a function source" and "processing a chunk"
-  counting as cover; a sealed space a fixture authored in its recipe is
-  carved by the model's edits instead; and the examples WGS-9 leaves in
-  place for it, which assert discovery or the opening geometry over a recipe
+  counting as cover; each scene is translated once, its function ground
+  stating exactly what its recipe built; an example the slice cannot move
+  whole stays on the harness's recipe side for WGS-21; and the examples
+  WGS-9 leaves in place for it, which assert discovery or the opening geometry over a recipe
   (the corner-cell module's), each named in WGS-9's pull request. It updates
   the suite's descriptions in the validation catalog and
   `docs/validation.md` for the examples it moves or deletes.
@@ -1279,15 +1282,14 @@ for the manager's ordering:
 - **Depends on:** WGS-9, WGS-14
 - **Ordering:** `not on the critical path`
 - **Relevant decisions:** D-8
-- **Acceptance signals:** those modules build no recipe; the pull request
-  lists every example they held with what became of it and the counts; every
-  behaviour they guarded that is not a property of the recipe keeps at least
-  one example over function ground; no library file changes.
+- **Acceptance signals:** those modules build no recipe, but for an example
+  the list leaves in place for WGS-21; the pull request lists every example
+  they held with what became of it and the counts; every behaviour they
+  guarded that is not a property of the recipe keeps at least one example
+  over function ground; no library file changes.
 - **Out of scope:** new behaviour; the other discovery modules; the
   connectivity modules.
-- **Open questions:** `None`. If its survey shows that the owner's rule
-  leaves little enough to move, processing merges it with WGS-20 before
-  filing.
+- **Open questions:** `None`
 
 ### WGS-20. Move the read, change and resident-detail examples and the discovery examples about retained changes onto function ground
 
@@ -1332,7 +1334,9 @@ for the manager's ordering:
 
 - **Outcome:** no example of `hetoimasia-terrain`'s suites builds a recipe.
 - **Scope:** the discovery closure module, moved or deleted under the owner's
-  rule (D-8 as amended); the examples of the up-front connectivity pass and
+  rule (D-8 as amended); the examples WGS-19 leaves in place for it, each
+  named in WGS-19's pull request, moved or deleted the same way; the
+  examples of the up-front connectivity pass and
   its bounds, the recipe examples of the storage-compatibility and opacity
   modules, the two recipe-built examples of "processing a chunk" in the
   discovery chunks module ("limits / over a recipe, refuses a batch under a
