@@ -179,8 +179,9 @@ cellWith ∷ Service → Endpoint → ArenaLease → TileCoord → IO (Either Re
 cellWith svc ep lease tile@(TileCoord x y _) = readWith svc ep lease (Column x y) (SubCell lease tile)
 
 -- | A column read, whose sky level is asked as a cell read's is. A range over the level limit, or one outside the extent, is
--- refused before anything of the game is called; a read the levels below the stated lowest already take past the returned-run
--- limit settles 'TooManyRuns' at admission, as the kernel answers it, and loads nothing.
+-- refused before anything of the game is called; a read that starts below the lowest level and reaches into the stated levels,
+-- and that the levels below the lowest already take past the returned-run limit, settles 'TooManyRuns' at admission, as the kernel
+-- answers it, and loads nothing.
 columnWith ∷ Service → Endpoint → ArenaLease → Column → ZRange → IO (Either Refused Request)
 columnWith svc ep lease column range = readWith svc ep lease column (SubColumn lease column range)
 

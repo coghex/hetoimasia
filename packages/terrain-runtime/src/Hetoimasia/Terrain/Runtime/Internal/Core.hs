@@ -1384,8 +1384,9 @@ decide editStep svc st rid = \case
     -- ('readsSky') is never a request without that level. Submitted with none asked, it is decided as a read that needs none, with
     -- the model's step not kept: a refusal or an outcome settled at once applies here, in the transaction that decided it; a read
     -- admission would take is 'ShortNeedsSky', and nothing of it is written (its caller asks the level and submits it again, to be
-    -- decided anew). One that returns no run (@noRuns@) and starts below the stated lowest level settles 'TooManyRuns' as the
-    -- kernel answers it, its first run being one of those levels, and loads nothing. Any other read needs no level.
+    -- decided anew). Of these, one that returns no run (@noRuns@) and starts below the lowest level (so reaches into the stated
+    -- levels) settles 'TooManyRuns' as the kernel answers it, its first run being below the lowest, and loads nothing. Any other
+    -- read needs no level.
     readCommand lease asked command lo hi noRuns = case liveArena lease of
       Left short → pure (Left short)
       Right (_, _, _, arena) → case (asked, arenaGenerator arena) of
