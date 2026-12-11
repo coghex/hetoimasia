@@ -655,18 +655,19 @@ victimExamples = describe "chunks as victims" $ do
     -- An explicit request keeps the region's detail (the view's interest does not), and
     -- asks for no chunk.
     (m7', _) ← stepOk m7 (plain 6 r0 c1)
-    (m8, _) ← withdraw m7' 3
-    -- 420 + 338 + 400 occupied and job 2's 404 leave 1,792 free; two fresh regions and their
-    -- chunks need 1,904, and only the chunk the shared job keeps would cover the rest.
+    (m7'', _) ← stepOk m7' (plain 5 r2 c0)
+    (m8, _) ← withdraw m7'' 3
+    -- 420 + 338 + 400 occupied, request 5's 404 and job 2's 148 (r0 has detail, so it returned
+    -- the region's record) leave 1,644 free; two fresh regions and their chunks need 1,904, and
+    -- only the chunk the shared job keeps would cover the rest.
     stepRefused m8 (query 4 [chunkDemand r5 both, chunkDemand r6 both]) >>= (`shouldSatisfy` \case
       Busy (NoEligibleEviction {}) → True
       _ → False)
-    cameraDetailBytes (modelCameraCount m8) `shouldBe` 338 + 400
+    cameraChunkBytes (modelCameraCount m8) `shouldBe` 400
     (m9, _) ← complete m8 j2 0
     (m10, _) ← withdraw m9 2
     -- r0 at 420 and its chunk, r1 at 420 and request 5's 404 leave 1,710 free.
-    (m11, _) ← stepOk m10 (plain 5 r2 c0)
-    (_, taken) ← stepOk m11 (query 4 [chunkDemand r5 both, chunkDemand r6 both])
+    (_, taken) ← stepOk m10 (query 4 [chunkDemand r5 both, chunkDemand r6 both])
     (admissionVictims (admission taken), admissionChunkVictims (admission taken)) `shouldBe` ([], [(a1, r0)])
 
   it "funds a replacement from a chunk of one of its own regions, which goes alone" $ do
@@ -839,10 +840,11 @@ cameraExamples = describe "camera work" $ do
       _ ← stepOk m10 (queryAt (Revision 1) 3 [chunkDemand r5 both, chunkDemand r6 both])
       pure ()
 
-  it "busies a hold when the detail explicit work added beside a camera job takes the count past the share" $ do
+  it "acquires a hold beside a camera job whatever detail explicit work added in the job's region" $ do
     -- Camera on and one hold region: the resident bank 2,236 + 1,200, so a camera share of
-    -- 1,200. The held region at its stored maximum (422) and the camera job (404) fit
-    -- beside a cell of 338, and not beside one of 396.
+    -- 1,200. The held region and the camera job's region each count at their stored maximum
+    -- (422), and the camera job its reservation less the record its region now holds (148):
+    -- 992, whether explicit work stored a cell of 338 or of 396 beside the job.
     let limits = chunky (\s → s {specCameraRegions = 64, specHoldRegions = 1, specResidentBytes = 3436})
         attempt payload = do
           m0 ← opened limits
@@ -854,19 +856,13 @@ cameraExamples = describe "camera work" $ do
           (m5, _) ← stepOk m4 (JobCompleted j (Cost 0 1 payload) 0)
           chargeCheck m5 `shouldBe` []
           pure (step m5 (AcquireHold (HoldId 1) a1 Borrow [r1]))
-    attempt 60 >>= \case
-      (m, Left refusal) → do
-        refusal `shouldSatisfy` \case
-          Busy _ → True
-          _ → False
-        chargeCheck m `shouldBe` []
-      (_, Right report) → expectationFailure ("acquired: " <> show report)
-    attempt 2 >>= \case
-      (m, Right report) → do
-        reportDecision report `shouldBe` HoldAcquired
-        checkModel "hold" m
-        chargeCheck m `shouldBe` []
-      (_, Left refusal) → expectationFailure ("refused: " <> show refusal)
+    forM_ [60, 2] $ \payload →
+      attempt payload >>= \case
+        (m, Right report) → do
+          reportDecision report `shouldBe` HoldAcquired
+          checkModel "hold" m
+          modelCameraCount m `shouldBe` CameraCount (2 * 422) 148 0
+        (_, Left refusal) → expectationFailure ("refused: " <> show refusal)
 
   it "leaves held chunks' charges alone under a hold, and counts only the held regions' stored maximum for the camera" $ do
     m0 ← opened (chunky (\s → s {specHoldRegions = 2, specCameraRegions = 64}))
@@ -890,7 +886,8 @@ cameraExamples = describe "camera work" $ do
       length jobs `shouldBe` 2
       (m2, _) ← stepOk m1 (SetCameraDemand v1 a1 [demand r0 c0, demand r1 c0])
       let shared = cameraReservedBytes (modelCameraCount m2)
-      shared `shouldBe` 404 + figure
+      -- The shared job's 404 + the figure, less the record its region's stored maximum holds.
+      modelCameraCount m2 `shouldBe` CameraCount 422 (148 + figure) 0
       [(viewPending v, v) | v ← modelViews m2] `shouldSatisfy` \case
         [(left, _)] → length left == 1
         _ → False
@@ -910,7 +907,8 @@ cameraExamples = describe "camera work" $ do
     (m1, a) ← stepOk m0 (ask 1 r0 c0)
     j ← onlyJob a
     (m2, _) ← stepOk m1 (SetCameraDemand v1 a1 [demand r0 c0])
-    cameraReservedBytes (modelCameraCount m2) `shouldBe` 404 + chunk
+    -- The shared job's 404 + the chunk, less the record its region's stored maximum holds.
+    cameraReservedBytes (modelCameraCount m2) `shouldBe` 148 + chunk
     m3 ← dispatchUntil m2 j
     (m4, done) ← complete m3 j 400
     decisionOwners (reportDecision done) `shouldBe` sort [owner 1, OwnerView v1]

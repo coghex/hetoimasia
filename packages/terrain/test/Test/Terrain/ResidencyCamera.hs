@@ -45,14 +45,14 @@ spec = describe "Camera views and generated chunks" $ do
     jobCamera <$> jobInfo m3 e `shouldReturn` True
     map interestChunk (interestsOf m3 v1) `shouldBe` [True]
     cameraReservedBytes (modelCameraCount m3) `shouldBe` 548
-    -- Another view's camera job in a fresh region first takes 804 of the 1,118.
+    -- Another view's camera job in a fresh region first takes 422 + 804 - 256 = 970 of the 1,118.
     (m4, _) ← view m2 v2 [chunkDemand r1 c0]
-    cameraReservedBytes (modelCameraCount m4) `shouldBe` 804
+    modelCameraCount m4 `shouldBe` CameraCount 422 548 0
     (m5, _) ← view m4 v1 [chunkDemand r0 c0]
     pendingOf m5 v1 `shouldBe` [r0]
     interestsOf m5 v1 `shouldBe` []
     jobCamera <$> jobInfo m5 e `shouldReturn` False
-    cameraReservedBytes (modelCameraCount m5) `shouldBe` 804
+    modelCameraCount m5 `shouldBe` CameraCount 422 548 0
     bankLedger m5 ResidentBank `shouldBe` bankLedger m4 ResidentBank
 
   it "keeps the chunk's part of the camera's count from rising when explicit work makes the chunk of a view's asking job held" $ do
@@ -67,22 +67,24 @@ spec = describe "Camera views and generated chunks" $ do
     m3 ← dispatchUntil m2 e
     (m4, _) ← complete m3 e 300
     x ← jobInfo m4 j
-    (jobChunkReserved x, jobActive x + jobDeferred x) `shouldBe` (0, 404)
+    -- The completion also gave the region its first detail, so the job returned the record with the chunk figure.
+    (jobChunkReserved x, jobActive x + jobDeferred x) `shouldBe` (0, 404 - 256)
     chunkOf m4 r0 `shouldBe` Just 300
     chunkPart m4 `shouldBe` 300
     chargeCheck m4 `shouldBe` []
 
   it "counts both chunk reservations of two views' jobs in one fresh region, leaves a camera region past the share pending, and admits the largest explicit query" $ do
     -- Six-cell regions: a region stores at most 256 + 6 x 83 = 754 and its largest job reserves 6 x 148 = 888, so the
-    -- camera share is 754 + 888 + 400 = 2,042 beside a reserve of twice that.
+    -- minimum camera share is 754 + 888 + 400 = 2,042 beside a reserve of twice that. The two jobs count the region once,
+    -- both reservations and one record less, 754 + 2 x 804 - 256 = 2,106: the share is set to that.
     let s = small (\x → x {specExtentX = 6})
     minimumBytes s ResidentBank `shouldBe` 3 * 2042
-    m0 ← opened =<< atMinimum s
+    m0 ← opened =<< mk s {specResidentBytes = 2 * 2042 + 2106}
     (m1, _) ← view m0 v1 [chunkDemand r0 c0]
     (m2, _) ← view m1 v2 [chunkDemand r0 c1]
     let jobs2 = modelJobs m2
     (length jobs2, all jobCamera jobs2, sum (map jobChunkReserved jobs2)) `shouldBe` (2, True, 800)
-    cameraReservedBytes (modelCameraCount m2) `shouldBe` 2 * 804
+    modelCameraCount m2 `shouldBe` CameraCount 754 (2 * 804 - 256) 0
     (m3, _) ← view m2 v3 [chunkDemand r1 c0]
     pendingOf m3 v3 `shouldBe` [r1]
     interestsOf m3 v3 `shouldBe` []

@@ -147,7 +147,8 @@ compile account nothing, and holds its source until its retirement completes.
 **Where the game runs.** The chunk function runs only on the service's generation workers (`configGenerationWorkers`, 2 by default, at
 least one), each packing one chunk at a time and forcing the whole of `packChunk`'s result before it reports. The sky-level function runs
 there for a chunk's columns, and on the caller's thread for a read's own column, once, before the admitting transaction and only when
-the answer can depend on it (a cell inside the stated levels, a column range that meets them); range and extent checks come first. That
+the answer can depend on it (a cell inside the stated levels, a column range that meets them). It is not called for a read admission would refuse: a closed service or session, an exhausted
+identity, a range over the level limit, a cell outside the extent or more regions than a read may name. That
 call is the caller's: no request exists while it runs, and nothing waits for it. Nothing of the game runs on the owner or inside a
 transaction.
 
@@ -577,11 +578,11 @@ the stores only after the borrowers finish.
   has recorded every job it started; while its slot's run holds a job in flight (a write
   holds page images under the transaction's staging credit) the slot and its credit stay
   reserved.
-* **Generation workers.** They start, through the `Supervisor` in `Ports` with the owner's policy, before the owner, and the service
-  is constructed only once each has acknowledged; a worker that exits before then fails the construction, which stops and joins
-  those started. Each registers a guard in its scoped startup that runs on every exit: in one transaction it closes the service as
+* **Generation workers.** They start after the owner, through the `Supervisor` in `Ports` with the owner's policy, and the service
+  is constructed only once each has acknowledged; a worker that exits before then fails the construction, which closes the service
+  and stops and joins the owner and the workers started. Each registers a guard in its scoped startup that runs on every exit: in one transaction it closes the service as
   `closeService` does and lets go of the call it had claimed. The closing transaction, whoever runs it, removes every unclaimed call
-  and acknowledges its jobs; a call is created or claimed only while the service is open, so each is taken by the close or by a
+  and acknowledges its jobs; a call is created or claimed only while the service admits, its parent session included, so each is taken by the close or by a
   worker. A claimed call runs to its end, never interrupted, and the jobs waiting for it keep their credits until its worker lets
   go. The end of the scope waits for the workers with no deadline, as for the owner and borrowers, and not for a caller's sky-level
   call.
