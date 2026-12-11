@@ -11,7 +11,7 @@ module Test.TerrainRuntime.Storage.Lifetime (spec) where
 import Control.Concurrent (throwTo)
 import Control.Concurrent.MVar
 import Control.Concurrent.STM
-import Control.Exception (ErrorCall (..), ExceptionWithContext (..), SomeAsyncException (..), SomeException, throwIO, tryWithContext)
+import Control.Exception (ErrorCall (..), ExceptionWithContext (..), SomeAsyncException (..), SomeException, finally, throwIO, tryWithContext)
 import Control.Monad (forM, forM_)
 import qualified Data.ByteString.Char8 as BC
 import System.IO.Temp (withSystemTempDirectory)
@@ -127,7 +127,8 @@ spec = describe "Storage backend: queue, workers and lifetime" $ do
       bank ← either (fail . show) pure (A.mkEditBankConfig A.defaultEditBankSpec)
       admission ← newTVarIO (A.newAdmission bank)
       cfg ← either (fail . show) pure (mkStorageConfig defaultQualified minHeadroomBytes)
-      withStorageService (StoragePorts admission group quietLogger (seamFor probe) cfg) $ \svc → do
+      -- the gate opens on every way out of the body, so a failed example cannot leave the worker held over the drain
+      withStorageService (StoragePorts admission group quietLogger (seamFor probe) cfg) $ \svc → flip finally (openGate g) $ do
         -- worker 2 was acknowledged and is held before its loop; workers start in order 2, 1, so its thread was
         -- recorded first
         awaitReached g 1
