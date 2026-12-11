@@ -287,7 +287,7 @@ chunkFigure ∷ Integer
 chunkFigure = toInteger maxPackedChunkBytes
 
 -- | Small limits for a function arena: the chunk figure, the given load-job slots and resident bank, queries of at most two
--- regions, and an extent of the one column @(0, 0)@ of each region, which the examples under these limits read.
+-- regions, and an extent of the columns @(0, 0)@ and @(1, 0)@ of each region, which the examples under these limits read.
 generatedSpec ∷ Integer → Integer → LimitsSpec
 generatedSpec slots resident =
   LimitsSpec
@@ -299,7 +299,7 @@ generatedSpec slots resident =
     , specPinsPerView = 2
     , specAgingQuanta = 3
     , specQueryRegions = 2
-    , specExtentX = 1
+    , specExtentX = 2
     , specExtentY = 1
     , specExtentZ = 32
     , specHoldRegions = 2

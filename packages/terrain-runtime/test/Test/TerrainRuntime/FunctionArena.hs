@@ -3,14 +3,24 @@
 -- "Test.TerrainRuntime.FunctionArena.Rig"; the examples assert outcomes and the model's figures, never order or timing.
 module Test.TerrainRuntime.FunctionArena (spec) where
 
+import Control.Concurrent (forkIO, killThread)
+import Control.Concurrent.MVar (newEmptyMVar, putMVar, readMVar)
 import Control.Concurrent.STM
+import Control.Exception (AsyncException (ThreadKilled), SomeException, finally, throwIO, try)
 import Control.Monad (forM_, void)
+import Data.Maybe (fromMaybe)
+import Data.Word (Word64)
+import Hetoimasia.Foundation.Worker (awaitCompletion, requestCancel)
+import Hetoimasia.Terrain.Coordinate (RegionCoord, TileCoord, mkLocalCoord)
+import Hetoimasia.Terrain.Runtime.Receipt
+import Hetoimasia.Terrain.Shape (mkCornerMask)
+import Test.Support.Bounded (bounded)
 import qualified Data.Set as Set
 import Control.DeepSeq (NFData (..))
-import Hetoimasia.Terrain.Cell (Column (..), ZRange, zRangeHi, zRangeLo)
+import Hetoimasia.Terrain.Cell (Cell (..), Column (..), ZRange, mkMaterialId, zRangeHi, zRangeLo)
 import Hetoimasia.Terrain.Generated (ChunkFailure (..), GeneratedError (..), GeneratorSpec (..))
 import qualified Hetoimasia.Terrain.Query as Q
-import Hetoimasia.Terrain.Residency (RegionInfo (..), coverageSubset, modelRegions)
+import Hetoimasia.Terrain.Residency (ArenaId (..), JobInfo (..), JobPhase (..), Ledger (..), RegionDemand (..), RegionInfo (..), Revision (..), allBanks, bankLedger, coverageSubset, coverageTile, modelInterests, modelJobs, modelRegions, modelRequests)
 import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Source (SourceError (..), SourceLimits (..))
 import Test.Hspec
@@ -22,7 +32,10 @@ spec = describe "A function arena" $ do
   opening
   reading
   dropping
+  failing
+  sharing
   lifecycle
+  notYet
 
 -- ---------------------------------------------------------------------------
 -- The open
@@ -159,10 +172,212 @@ dropping = do
       settleChecks svc
 
 -- ---------------------------------------------------------------------------
+-- Failures
+
+failing ∷ Spec
+failing = do
+  it "fails a read whose chunk is refused or whose chunk function throws, naming the region; the arena stays readable and the owner running" $ do
+    rig ← newRig
+    withRigService rig defaultConfig $ \svc → do
+      (_, lease) ← openGenerated svc rig "main"
+      setFault rig (region 0 0 1) (Just SolidAbove)
+      settledCell svc lease (tile 0 0 35) >>= (`shouldBe` Left (Failed (Generator (ChunkRefused (region 0 0 1) (SolidAboveSky (column 0 0))))))
+      materialOf . cellValue <$> readCell svc lease (tile 16 0 12) `shouldReturn` expectedCell 16 0 12
+      setFault rig (region 2 0 0) (Just Throws)
+      settledCell svc lease (tile 32 0 12) >>= (`shouldBe` Left (Failed (Generator (ChunkThrew (region 2 0 0)))))
+      materialOf . cellValue <$> readCell svc lease (tile 48 0 12) `shouldReturn` expectedCell 48 0 12
+      settleChecks svc
+
+  it "under one load-job slot fails the read whose job took a failed call, and the reads that waited on another job answer; under two, both jobs that shared it fail" $ do
+    rig ← newRig
+    withChunkDroppedAlone rig 1 noProbe $ \svc lease → do
+      setFault rig droppedRegion (Just ThrowsOnce)
+      holdChunk rig droppedRegion
+      a ← okOf (cellAt svc lease (tile 1 0 33))
+      awaitChunkHeld rig droppedRegion
+      b ← okOf (cellAt svc lease (tile 1 0 35))
+      c ← okOf (cellAt svc lease (tile 0 0 33))
+      runningOf svc droppedRegion `shouldReturn` 1
+      releaseChunk rig droppedRegion
+      void' <$> await svc a `shouldReturn` Left (Failed (Generator (ChunkThrew droppedRegion)))
+      materialOf . cellValue <$> (await svc b >>= expectSuccess) `shouldReturn` expectedCell 1 0 35
+      materialOf . cellValue <$> (await svc c >>= expectSuccess) `shouldReturn` expectedCell 0 0 33
+      settleChecks svc
+    rig2 ← newRig
+    withChunkDroppedAlone rig2 2 noProbe $ \svc lease → do
+      setFault rig2 droppedRegion (Just ThrowsOnce)
+      holdChunk rig2 droppedRegion
+      a ← okOf (cellAt svc lease (tile 1 0 33))
+      b ← okOf (cellAt svc lease (tile 1 0 35))
+      awaitChunkHeld rig2 droppedRegion
+      waitFor (runningJobsSTM svc droppedRegion >>= check . (== 2))
+      releaseChunk rig2 droppedRegion
+      void' <$> await svc a `shouldReturn` Left (Failed (Generator (ChunkThrew droppedRegion)))
+      void' <$> await svc b `shouldReturn` Left (Failed (Generator (ChunkThrew droppedRegion)))
+      settleChecks svc
+
+  it "fails a read whose own column's sky level throws, creating nothing; a sky level that throws or is outside the levels for another column fails the chunk" $ do
+    rig ← newRig
+    withRigService rig defaultConfig $ \svc → do
+      (_, lease) ← openGenerated svc rig "main"
+      setSkyFault rig (column 3 3) (Just SkyThrows)
+      held0 ← footprint svc
+      settledCell svc lease (tile 3 3 12) >>= (`shouldBe` Left (Failed (Generator (ColumnSkyFailed (column 3 3)))))
+      footprint svc `shouldReturn` held0
+      chunkCalls rig `shouldReturn` []
+      settledCell svc lease (tile 4 4 12) >>= (`shouldBe` Left (Failed (Generator (ChunkThrew (region 0 0 0)))))
+      setSkyFault rig (column 20 3) (Just SkyOutside)
+      settledCell svc lease (tile 21 3 12) >>= (`shouldBe` Left (Failed (Generator (ChunkRefused (region 1 0 0) (SkyOutsideLevels (column 20 3))))))
+      settleChecks svc
+
+-- ---------------------------------------------------------------------------
+-- Generation alongside other work
+
+sharing ∷ Spec
+sharing = do
+  it "answers a read that needs another chunk, and one that needs no chunk, while a call is held under two workers; everything settles once it is let go" $ do
+    rig ← newRig
+    withRigService rig defaultConfig $ \svc → do
+      (_, lease) ← openGenerated svc rig "main"
+      -- the other reads are of a second arena: the reads of one arena are answered in the order they were admitted
+      (_, other) ← openGenerated svc rig "other"
+      holdChunk rig (region 0 0 0)
+      held ← okOf (cellAt svc lease (tile 0 0 12))
+      awaitChunkHeld rig (region 0 0 0)
+      materialOf . cellValue <$> readCell svc other (tile 16 0 12) `shouldReturn` expectedCell 16 0 12
+      materialOf . cellValue <$> readCell svc other (tile 0 0 50) `shouldReturn` Nothing
+      releaseChunk rig (region 0 0 0)
+      materialOf . cellValue <$> (await svc held >>= expectSuccess) `shouldReturn` expectedCell 0 0 12
+      settleChecks svc
+
+-- ---------------------------------------------------------------------------
 -- Lifecycle
 
 lifecycle ∷ Spec
-lifecycle = pure ()
+lifecycle = do
+  it "ends a scope whose end begins while a call is held once the call is let go, and one with no call in flight; every bank is zero after each" $ do
+    rig ← newRig
+    rec ← recordingSupervisor
+    box ← newEmptyMVar
+    ended ← newEmptyMVar
+    _ ← forkIO $ do
+      outcome ← try @SomeException $ withSupervisedService rec defaultConfig (rigProbe rig noProbe) $ \svc → do
+        (_, lease) ← openGenerated svc rig "main"
+        holdChunk rig (region 0 0 0)
+        _ ← okOf (cellAt svc lease (tile 0 0 12))
+        awaitChunkHeld rig (region 0 0 0)
+        putMVar box svc
+        pure svc
+      putMVar ended outcome
+    (do
+        svc ← bounded (readMVar box)
+        bounded (awaitClosed svc)
+        releaseChunk rig (region 0 0 0)
+        bounded (readMVar ended) >>= either throwIO banksZero)
+      `finally` releaseChunk rig (region 0 0 0)
+    rig' ← newRig
+    withRigService rig' defaultConfig (\svc → openGenerated svc rig' "main" >> pure svc) >>= banksZero
+
+  it "ends the scope and closes without waiting for a caller's held sky-level call, which is then refused closed and creates nothing; a cancelled caller gets its cancellation" $ do
+    rig ← newRig
+    rec ← recordingSupervisor
+    outcome ← newEmptyMVar
+    (do
+        svc ← withSupervisedService rec defaultConfig (rigProbe rig noProbe) $ \svc → do
+          (_, lease) ← openGenerated svc rig "main"
+          holdSky rig (column 0 0)
+          _ ← forkIO (try @SomeException (refusedWith <$> cellAt svc lease (tile 0 0 12)) >>= putMVar outcome)
+          awaitSkyHeld rig (column 0 0)
+          pure svc
+        releaseSky rig (column 0 0)
+        bounded (readMVar outcome) >>= \case
+          Right (Just RefusedClosed) → pure ()
+          other → expectationFailure ("expected a refusal for a closed service, got " <> show other)
+        footprintCounts svc `shouldReturn` (0, 0, 0)
+        banksZero svc)
+      `finally` releaseSky rig (column 0 0)
+    rig' ← newRig
+    withRigService rig' defaultConfig $ \svc → do
+      (_, lease) ← openGenerated svc rig' "main"
+      held0 ← footprint svc
+      holdSky rig' (column 0 0)
+      cancelled ← newEmptyMVar
+      caller ← forkIO (try @SomeException (cellAt svc lease (tile 0 0 12)) >>= putMVar cancelled . either (Just . show) (const Nothing))
+      awaitSkyHeld rig' (column 0 0)
+      killThread caller
+      bounded (readMVar cancelled) `shouldReturn` Just (show ThreadKilled)
+      releaseSky rig' (column 0 0)
+      footprint svc `shouldReturn` held0
+      materialOf . cellValue <$> readCell svc lease (tile 0 0 12) `shouldReturn` expectedCell 0 0 12
+      settleChecks svc
+
+  it "settles the reads of a generation worker cancelled through its supervisor as a close does; cancelled before any call, it closes the service; cancelled in its startup, construction fails" $ do
+    let one = defaultConfig {configGenerationWorkers = 1}
+    rig ← newRig
+    rec ← recordingSupervisor
+    (do
+        svc ← withSupervisedService rec one (rigProbe rig noProbe) $ \svc → do
+          (_, lease) ← openGenerated svc rig "main"
+          holdChunk rig (region 0 0 0)
+          a ← okOf (cellAt svc lease (tile 0 0 12))
+          awaitChunkHeld rig (region 0 0 0)
+          b ← okOf (cellAt svc lease (tile 16 0 12))
+          waitFor (runningJobsSTM svc (region 1 0 0) >>= check . (== 1))
+          [worker] ← generationWorkers rec
+          requestCancel worker
+          void' <$> await svc a `shouldReturn` Left (Failed ArenaClosed)
+          void' <$> await svc b `shouldReturn` Left (Failed ArenaClosed)
+          refusedWith <$> cellAt svc lease (tile 32 0 12) `shouldReturn` Just RefusedClosed
+          void (waitFor (awaitCompletion worker))
+          pure svc
+        banksZero svc)
+      `finally` releaseChunk rig (region 0 0 0)
+    rec' ← recordingSupervisor
+    withSupervisedService rec' one (rigProbe rig noProbe) $ \svc → do
+      [worker] ← generationWorkers rec'
+      requestCancel worker
+      void (waitFor (awaitCompletion worker))
+      bounded (awaitClosed svc)
+    rec'' ← recordingSupervisor
+    gate ← newGate
+    constructed ← newEmptyMVar
+    let startup = \case
+          PointGenerationStartup 0 → True
+          _ → False
+    _ ← forkIO (try @SomeException (withSupervisedService rec'' defaultConfig (rigProbe rig (gatedProbe startup gate)) (\_ → pure ())) >>= putMVar constructed)
+    (do
+        awaitReached gate
+        started ← generationWorkers rec''
+        mapM_ requestCancel started
+        bounded (readMVar constructed) >>= (`shouldSatisfy` either (const True) (const False))
+        forM_ started (void . waitFor . awaitCompletion))
+      `finally` openGate gate
+
+-- ---------------------------------------------------------------------------
+-- Not yet over a function arena
+
+notYet ∷ Spec
+notYet =
+  it "refuses each operation of a later slice through a function arena's lease as invalid, creating nothing" $ do
+    rig ← newRig
+    withRigService rig defaultConfig $ \svc → do
+      (client, lease) ← openGenerated svc rig "main"
+      held0 ← footprint svc
+      view ← okOf (openView svc client)
+      let solid = CornerSolid (either (error . show) id (mkMaterialId "rock")) (either (error . show) id (mkCornerMask 15))
+          request = either (error . show) id (mkReceiptRequest (ArenaId 0) (Revision 0) [ReceiptEntry (tile 0 0 5) solid Air])
+          identity = fromMaybe (error "identity") (mkOperationId 1)
+      refusedWith <$> surfaceAt svc lease (column 0 0) >>= (`shouldSatisfy` isInvalid)
+      refusedWith <$> setViewDemand svc view lease [RegionDemand (region 0 0 0) (either (error . show) coverageTile (mkLocalCoord 0 0 0)) False] >>= (`shouldSatisfy` isInvalid)
+      refusedWith <$> withSnapshot svc lease [region 0 0 0] (\_ → pure ()) >>= (`shouldSatisfy` isInvalid)
+      refusedWith <$> removeAt svc lease (tile 0 0 5) Nothing >>= (`shouldSatisfy` isInvalid)
+      refusedWith <$> narrowAt svc lease (tile 0 0 5) solid (either (error . show) id (mkCornerMask 14)) Nothing >>= (`shouldSatisfy` isInvalid)
+      refusedWith <$> replaceAt svc lease identity request >>= (`shouldSatisfy` isInvalid)
+      refusedWith <$> knowledgeAt svc lease (tile 0 0 5) >>= (`shouldSatisfy` isInvalid)
+      refusedWith <$> requestRegionSnapshot svc lease [region 0 0 0] >>= (`shouldSatisfy` isInvalid)
+      footprint svc `shouldReturn` held0
+      chunkCalls rig `shouldReturn` []
+      settleChecks svc
 
 -- ---------------------------------------------------------------------------
 -- Helpers
@@ -222,6 +437,26 @@ type ZRange' = ZRange
 
 runsOf ∷ ColumnAnswer → [(Integer, Integer, Maybe String)]
 runsOf answer = [(zRangeLo (Q.runRange r), zRangeHi (Q.runRange r), materialOf (Q.runCell r)) | r ← columnAnswerRuns answer]
+
+settledCell ∷ Service → ArenaLease → TileCoord → IO (Either Settlement ())
+settledCell svc lease t = void' <$> (okOf (cellAt svc lease t) >>= await svc)
+
+-- | The jobs of a region the model has running.
+runningJobsSTM ∷ Service → RegionCoord → STM Int
+runningJobsSTM svc r = (\m → length [j | j ← modelJobs m, jobRegion j == r, jobPhase j == JobRunningPhase]) <$> inspectModelSTM svc
+
+runningOf ∷ Service → RegionCoord → IO Int
+runningOf svc = atomically . runningJobsSTM svc
+
+-- | What the model holds: its requests, jobs and interests, and every bank's bytes.
+footprint ∷ Service → IO ((Int, Int, Int), [(Word64, Word64)])
+footprint svc = do
+  counts ← footprintCounts svc
+  m ← inspectModel svc
+  pure (counts, [(ledgerOccupied l, ledgerReserved l) | b ← allBanks, let l = bankLedger m b])
+
+footprintCounts ∷ Service → IO (Int, Int, Int)
+footprintCounts svc = (\m → (length (modelRequests m), length (modelJobs m), length (modelInterests m))) <$> inspectModel svc
 
 -- | What the model has of 'droppedRegion'.
 droppedInfo ∷ Service → IO RegionInfo
