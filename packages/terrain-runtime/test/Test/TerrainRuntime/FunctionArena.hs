@@ -3,7 +3,7 @@
 -- "Test.TerrainRuntime.FunctionArena.Rig"; the examples assert outcomes and the model's figures, never order or timing.
 module Test.TerrainRuntime.FunctionArena (spec) where
 
-import Control.Concurrent (forkIO, killThread)
+import Control.Concurrent (killThread)
 import Control.Concurrent.MVar (isEmptyMVar, newEmptyMVar, putMVar, readMVar)
 import Control.Concurrent.STM
 import Control.Exception (AsyncException (ThreadKilled), SomeException, finally, throwIO, try)
@@ -15,6 +15,7 @@ import Hetoimasia.Terrain.Coordinate (RegionCoord, TileCoord, mkLocalCoord)
 import Hetoimasia.Terrain.Runtime.Receipt
 import Hetoimasia.Terrain.Shape (mkCornerMask)
 import Test.Support.Bounded (bounded)
+import Test.Support.Owned (withOwnedThreadOpening)
 import qualified Data.Set as Set
 import Control.DeepSeq (NFData (..))
 import Hetoimasia.Terrain.Cell (Cell (..), Column (..), ZRange, mkMaterialId, zRangeHi, zRangeLo)
@@ -357,24 +358,23 @@ lifecycle = do
     box ← newEmptyMVar
     ended ← newEmptyMVar
     boundary ← newEmptyMVar
-    _ ← forkIO $ do
-      outcome ← try @SomeException $ withSupervisedServiceAt rec defaultConfig (rigProbe rig noProbe) (const (workersEnded rec >>= putMVar boundary)) $ \svc → do
-        (_, lease) ← openGenerated svc rig "main"
-        holdChunk rig (region 0 0 0)
-        _ ← okOf (cellAt svc lease (tile 0 0 12))
-        awaitChunkHeld rig (region 0 0 0)
-        putMVar box svc
-        pure svc
-      putMVar ended outcome
-    (do
-        svc ← bounded (readMVar box)
-        bounded (awaitClosed svc)
-        -- the service's scope stays pending while the worker is held, and its own end joins every worker it started
-        isEmptyMVar boundary `shouldReturn` True
-        releaseChunk rig (region 0 0 0)
-        bounded (readMVar boundary) `shouldReturn` True
-        bounded (readMVar ended) >>= either throwIO banksZero)
-      `finally` releaseChunk rig (region 0 0 0)
+    let scope = do
+          outcome ← try @SomeException $ withSupervisedServiceAt rec defaultConfig (rigProbe rig noProbe) (const (workersEnded rec >>= putMVar boundary)) $ \svc → do
+            (_, lease) ← openGenerated svc rig "main"
+            holdChunk rig (region 0 0 0)
+            _ ← okOf (cellAt svc lease (tile 0 0 12))
+            awaitChunkHeld rig (region 0 0 0)
+            putMVar box svc
+            pure svc
+          putMVar ended outcome
+    withOwnedThreadOpening (releaseChunk rig (region 0 0 0)) scope $ \_ _ → do
+      svc ← bounded (readMVar box)
+      bounded (awaitClosed svc)
+      -- the service's scope stays pending while the worker is held, and its own end joins every worker it started
+      isEmptyMVar boundary `shouldReturn` True
+      releaseChunk rig (region 0 0 0)
+      bounded (readMVar boundary) `shouldReturn` True
+      bounded (readMVar ended) >>= either throwIO banksZero
     rig' ← newRig
     withRigService rig' defaultConfig (\svc → openGenerated svc rig' "main" >> pure svc) >>= banksZero
 
@@ -382,30 +382,35 @@ lifecycle = do
     rig ← newRig
     rec ← recordingSupervisor
     outcome ← newEmptyMVar
-    (do
-        svc ← withSupervisedService rec defaultConfig (rigProbe rig noProbe) $ \svc → do
-          (_, lease) ← openGenerated svc rig "main"
-          holdSky rig (column 0 0)
-          _ ← forkIO (try @SomeException (refusedWith <$> cellAt svc lease (tile 0 0 12)) >>= putMVar outcome)
-          awaitSkyHeld rig (column 0 0)
-          pure svc
-        releaseSky rig (column 0 0)
-        bounded (readMVar outcome) >>= \case
-          Right (Just RefusedClosed) → pure ()
-          other → expectationFailure ("expected a refusal for a closed service, got " <> show other)
-        footprintCounts svc `shouldReturn` (0, 0, 0)
-        banksZero svc)
-      `finally` releaseSky rig (column 0 0)
+    -- the caller outlives the service's scope, so its thread is owned outside it and given the lease once it is open
+    handoff ← newEmptyMVar
+    let refused = do
+          (svc, lease) ← readMVar handoff
+          try @SomeException (refusedWith <$> cellAt svc lease (tile 0 0 12)) >>= putMVar outcome
+    withOwnedThreadOpening (releaseSky rig (column 0 0)) refused $ \_ _ → do
+      svc ← withSupervisedService rec defaultConfig (rigProbe rig noProbe) $ \svc → do
+        (_, lease) ← openGenerated svc rig "main"
+        holdSky rig (column 0 0)
+        putMVar handoff (svc, lease)
+        awaitSkyHeld rig (column 0 0)
+        pure svc
+      releaseSky rig (column 0 0)
+      bounded (readMVar outcome) >>= \case
+        Right (Just RefusedClosed) → pure ()
+        other → expectationFailure ("expected a refusal for a closed service, got " <> show other)
+      footprintCounts svc `shouldReturn` (0, 0, 0)
+      banksZero svc
     rig' ← newRig
     withRigService rig' defaultConfig $ \svc → do
       (_, lease) ← openGenerated svc rig' "main"
       held0 ← footprint svc
       holdSky rig' (column 0 0)
       cancelled ← newEmptyMVar
-      caller ← forkIO (try @SomeException (cellAt svc lease (tile 0 0 12)) >>= putMVar cancelled . either (Just . show) (const Nothing))
-      awaitSkyHeld rig' (column 0 0)
-      killThread caller
-      bounded (readMVar cancelled) `shouldReturn` Just (show ThreadKilled)
+      let call = try @SomeException (cellAt svc lease (tile 0 0 12)) >>= putMVar cancelled . either (Just . show) (const Nothing)
+      withOwnedThreadOpening (releaseSky rig' (column 0 0)) call $ \caller _ → do
+        awaitSkyHeld rig' (column 0 0)
+        killThread caller
+        bounded (readMVar cancelled) `shouldReturn` Just (show ThreadKilled)
       releaseSky rig' (column 0 0)
       footprint svc `shouldReturn` held0
       materialOf . cellValue <$> readCell svc lease (tile 0 0 12) `shouldReturn` expectedCell 0 0 12
@@ -445,17 +450,16 @@ lifecycle = do
     let startup = \case
           PointGenerationStartup 1 → True
           _ → False
-    _ ← forkIO (try @SomeException (withSupervisedServiceAt rec'' defaultConfig (rigProbe rig (gatedProbe startup gate)) (const (workersEnded rec'' >>= putMVar joined)) (\_ → pure ())) >>= putMVar constructed)
-    (do
-        awaitReached gate
-        started ← generationWorkers rec''
-        length started `shouldBe` 2
-        -- only the worker in its startup is cancelled: the first ends because the failed construction stops it
-        mapM_ requestCancel (drop 1 started)
-        bounded (readMVar constructed) >>= (`shouldSatisfy` either (const True) (const False))
-        -- the failed construction's own end joined every worker it started
-        bounded (readMVar joined) `shouldReturn` True)
-      `finally` openGate gate
+        construct = try @SomeException (withSupervisedServiceAt rec'' defaultConfig (rigProbe rig (gatedProbe startup gate)) (const (workersEnded rec'' >>= putMVar joined)) (\_ → pure ())) >>= putMVar constructed
+    withOwnedThreadOpening (openGate gate) construct $ \_ _ → do
+      awaitReached gate
+      started ← generationWorkers rec''
+      length started `shouldBe` 2
+      -- only the worker in its startup is cancelled: the first ends because the failed construction stops it
+      mapM_ requestCancel (drop 1 started)
+      bounded (readMVar constructed) >>= (`shouldSatisfy` either (const True) (const False))
+      -- the failed construction's own end joined every worker it started
+      bounded (readMVar joined) `shouldReturn` True
 
 -- ---------------------------------------------------------------------------
 -- Not yet over a function arena
