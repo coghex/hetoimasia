@@ -100,6 +100,8 @@ spec = describe "Camera work and the explicit reserve" $ do
     (m3, _) ← stepOk m2 (ClearCameraDemand v1)
     x0 ← jobInfo m3 j
     jobPhase x0 `shouldBe` JobCancellingPhase
+    -- A cancelling camera job still counts: its region at the stored maximum, its reservation less the record.
+    modelCameraCount m3 `shouldBe` CameraCount 1584 (404 + 400 - 256) 0
     -- The cancelling job no longer loads the chunk for anyone: an explicit job loads it with a cell.
     (m4a, a) ← stepOk m3 (query 1 [chunkDemand r0 c1])
     e ← onlyJob a
@@ -109,6 +111,9 @@ spec = describe "Camera work and the explicit reserve" $ do
     (jobPhase x, jobActive x + jobDeferred x, jobReturned x) `shouldBe` (JobCancellingPhase, 404 + 400 - 256 - 400, 256 + 400)
     (jobScratch x, slotInUse m5 LoadJobSlot) `shouldBe` (jobScratch x0, 1)
     ledgerReserved (bankLedger m5 ResidentBank) `shouldBe` 148
+    modelCameraCount m5 `shouldBe` CameraCount 1584 148 0
+    (m6, _) ← stepOk m5 (JobAcknowledged j)
+    modelCameraCount m6 `shouldBe` CameraCount 0 0 0
 
   it "stops counting a camera job's region when the job completes, and the next Service admits a pending region" $ do
     m0 ← opened trace
