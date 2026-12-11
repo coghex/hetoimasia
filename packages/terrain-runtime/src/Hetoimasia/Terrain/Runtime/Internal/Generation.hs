@@ -81,7 +81,7 @@ claimSTM svc index = do
 -- failure, its text logged.
 packCall ∷ Service → Int → RegionKey → Generator → IO ()
 packCall svc index key@(_, region) (GenSource source _ chunks) = do
-  outcome ← tryNonAsync (evaluate (packChunk source region))
+  outcome ← tryNonAsync (evaluate (packChunk source region) >>= either (fmap Left . evaluate) (pure . Right))
   case outcome of
     Left thrown → do
       logThrown (serviceLogger svc) "a function threw while a chunk was packed" [("region", Text.pack (show region))] thrown
