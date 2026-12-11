@@ -746,6 +746,9 @@ data Point
     PointRegionStep !RequestId !Int
   | -- | A generation worker (its index) is in its startup, before its guard is registered. Reported on that worker's thread.
     PointGenerationStartup !Int
+  | -- | The running jobs that waited for a region's generation call have taken the chunk it gave, which has not been published
+    -- yet: none of their reads has started.
+    PointChunkTaken !ArenaId !RegionCoord
   deriving stock (Eq, Show)
 
 -- | An unexpected defect, kept with bounded context.

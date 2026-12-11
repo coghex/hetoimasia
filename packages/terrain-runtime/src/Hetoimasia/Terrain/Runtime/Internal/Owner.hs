@@ -850,8 +850,8 @@ leaveCall svc jid = do
 -- and nothing is kept. On success the running jobs take the arrived chunk, and each one's read starts as a refused read's does
 -- ('WRegather'), when a pinned read of its arena can; with none, the chunk is discarded.
 callEnded ∷ Service → R.RegionKey → IO ()
-callEnded svc key@(_, region) = do
-  defects <- atomically $ do
+callEnded svc key@(aid, region) = do
+  (taken, defects) <- atomically $ do
     st <- readSt svc
     case Map.lookup key (stateCalls st) of
       Just call | CallEnded result <- callPhase call → do
@@ -863,16 +863,17 @@ callEnded svc key@(_, region) = do
         mapM_ (acknowledgeEnded svc) cancelled
         case result of
           Just failure → do
-            catMaybes <$> mapM (\jid → finishJob svc jid (Left (Generator failure))) live
+            (,) False . catMaybes <$> mapM (\jid → finishJob svc jid (Left (Generator failure))) live
           Nothing
             | null live → do
                 case callGenerator call of
                   GenSource _ _ chunks → modifyTVar' chunks (\c → c {genArrived = Map.delete region (genArrived c)})
-                pure []
+                pure (False, [])
             | otherwise → do
                 modifySt svc (\cur → cur {stateTakers = Map.insertWith Set.union key (Set.fromList live) (stateTakers cur), stateDispatchIdle = False})
-                pure []
-      _ → pure []
+                pure (True, [])
+      _ → pure (False, [])
+  when taken (probe svc (PointChunkTaken aid region))
   forM_ defects $ \why → failWith svc (AccountingDefect why) []
 
 forgetLoad ∷ Service → R.JobId → STM ()

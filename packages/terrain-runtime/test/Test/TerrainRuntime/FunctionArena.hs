@@ -7,8 +7,8 @@ import Control.Concurrent (forkIO, killThread)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, readMVar)
 import Control.Concurrent.STM
 import Control.Exception (AsyncException (ThreadKilled), SomeException, finally, throwIO, try)
-import Control.Monad (forM_, void)
-import Data.Maybe (fromMaybe)
+import Control.Monad (forM_, void, when)
+import Data.Maybe (fromMaybe, isJust)
 import Data.Word (Word64)
 import Hetoimasia.Foundation.Worker (awaitCompletion, requestCancel)
 import Hetoimasia.Terrain.Coordinate (RegionCoord, TileCoord, mkLocalCoord)
@@ -250,6 +250,90 @@ sharing = do
       materialOf . cellValue <$> (await svc held >>= expectSuccess) `shouldReturn` expectedCell 0 0 12
       settleChecks svc
 
+  it "shares one call among the reads that need its chunk: a cancelled one leaves the other its answer, a read dispatched after the chunk was taken and before it is held takes it too, and a second job is charged its grant less the returned chunk reservation" $ do
+    rig ← newRig
+    gate ← newDisarmedGate
+    let taken = \case
+          PointChunkTaken _ r → r == region 0 0 0
+          _ → False
+    withRigServiceUsing rig defaultConfig (gatedProbe taken gate) $ \svc → flip finally (openGate gate) $ do
+      (_, lease) ← openGenerated svc rig "main"
+      holdChunk rig (region 0 0 0)
+      first ← okOf (cellAt svc lease (tile 0 0 12))
+      second ← okOf (cellAt svc lease (tile 1 0 12))
+      awaitChunkHeld rig (region 0 0 0)
+      waitFor (runningJobsSTM svc (region 0 0 0) >>= check . (== 2))
+      void (cancelPending svc first)
+      armGate gate
+      releaseChunk rig (region 0 0 0)
+      awaitReached gate
+      third ← okOf (cellAt svc lease (tile 2 0 12))
+      openGate gate
+      materialOf . cellValue <$> (await svc second >>= expectSuccess) `shouldReturn` expectedCell 1 0 12
+      materialOf . cellValue <$> (await svc third >>= expectSuccess) `shouldReturn` expectedCell 2 0 12
+      chunkCallsOf rig (region 0 0 0) `shouldReturn` 1
+      settleChecks svc
+    rig2 ← newRig
+    gate2 ← newGate
+    (probe, arm) ← heldAtSecond (\case PointLoadGathered _ r _ _ → r == droppedRegion; _ → False) gate2
+    withChunkDroppedAlone rig2 2 probe $ \svc lease → flip finally (openGate gate2) $ do
+      holdChunk rig2 droppedRegion
+      first ← okOf (cellAt svc lease (tile 1 0 33))
+      second ← okOf (cellAt svc lease (tile 1 0 35))
+      awaitChunkHeld rig2 droppedRegion
+      waitFor (runningJobsSTM svc droppedRegion >>= check . (== 2))
+      reserved ← jobsOf svc droppedRegion
+      map jobChunkReserved reserved `shouldBe` [toEnum (fromInteger chunkFigure), toEnum (fromInteger chunkFigure)]
+      arm
+      releaseChunk rig2 droppedRegion
+      awaitReached gate2
+      [outstanding] ← jobsOf svc droppedRegion
+      jobChunkReserved outstanding `shouldBe` 0
+      [jobActive j + jobDeferred j - jobChunkReserved j | j ← reserved, jobId j == jobId outstanding] `shouldBe` [jobActive outstanding + jobDeferred outstanding]
+      inspectInvariants svc >>= (`shouldBe` [])
+      openGate gate2
+      materialOf . cellValue <$> (await svc first >>= expectSuccess) `shouldReturn` expectedCell 1 0 33
+      materialOf . cellValue <$> (await svc second >>= expectSuccess) `shouldReturn` expectedCell 1 0 35
+      settleChecks svc
+
+  it "returns a read's credits when it is cancelled while its call is held, keeping nothing of the chunk; a read admitted meanwhile answers from the call's chunk; a resident cell's read answers when the read that started the call is cancelled" $ do
+    rig ← newRig
+    withRigService rig defaultConfig $ \svc → do
+      (_, lease) ← openGenerated svc rig "main"
+      held0 ← footprint svc
+      holdChunk rig (region 0 0 0)
+      alone ← okOf (cellAt svc lease (tile 0 0 12))
+      awaitChunkHeld rig (region 0 0 0)
+      void (cancelPending svc alone)
+      releaseChunk rig (region 0 0 0)
+      waitFor (inspectModelSTM svc >>= check . null . modelJobs)
+      footprint svc `shouldReturn` held0
+      chunked ← (\m → [regionChunkBytes i | i ← modelRegions m, regionCoord i == region 0 0 0, isJust (regionChunkBytes i)]) <$> inspectModel svc
+      chunked `shouldBe` []
+      settleChecks svc
+      holdChunk rig (region 1 0 0)
+      cancelled ← okOf (cellAt svc lease (tile 16 0 12))
+      awaitChunkHeld rig (region 1 0 0)
+      void (cancelPending svc cancelled)
+      joined ← okOf (cellAt svc lease (tile 17 0 12))
+      waitFor (runningJobsSTM svc (region 1 0 0) >>= check . (>= 1))
+      releaseChunk rig (region 1 0 0)
+      materialOf . cellValue <$> (await svc joined >>= expectSuccess) `shouldReturn` expectedCell 17 0 12
+      chunkCallsOf rig (region 1 0 0) `shouldReturn` 1
+      settleChecks svc
+    rig2 ← newRig
+    withChunkDroppedAlone rig2 2 noProbe $ \svc lease → do
+      holdChunk rig2 droppedRegion
+      starter ← okOf (cellAt svc lease (tile 1 0 33))
+      awaitChunkHeld rig2 droppedRegion
+      resident ← okOf (cellAt svc lease (tile 0 0 33))
+      void (cancelPending svc starter)
+      releaseChunk rig2 droppedRegion
+      materialOf . cellValue <$> (await svc resident >>= expectSuccess) `shouldReturn` expectedCell 0 0 33
+      materialOf . cellValue <$> readCellPatient svc lease (tile 1 0 33) `shouldReturn` expectedCell 1 0 33
+      noSkyOnOwner rig2
+      settleChecks svc
+
 -- ---------------------------------------------------------------------------
 -- Lifecycle
 
@@ -457,6 +541,25 @@ footprint svc = do
 
 footprintCounts ∷ Service → IO (Int, Int, Int)
 footprintCounts svc = (\m → (length (modelRequests m), length (modelJobs m), length (modelInterests m))) <$> inspectModel svc
+
+-- | The jobs of a region the model has.
+jobsOf ∷ Service → RegionCoord → IO [JobInfo]
+jobsOf svc r = (\m → [j | j ← modelJobs m, jobRegion j == r]) <$> inspectModel svc
+
+-- | A probe that, once armed, holds the owner at the second point the predicate selects, until the gate opens.
+heldAtSecond ∷ (Point → Bool) → Gate → IO (Probe, IO ())
+heldAtSecond selects gate = do
+  armed ← newTVarIO False
+  seen ← newTVarIO (0 ∷ Int)
+  let Probe hold = gatedProbe (const True) gate
+  pure
+    ( Probe $ \point → do
+        n ← atomically $ do
+          on ← readTVar armed
+          if on && selects point then stateTVar seen (\k → (k + 1, k + 1)) else pure 0
+        when (n == 2) (hold point)
+    , atomically (writeTVar armed True)
+    )
 
 -- | What the model has of 'droppedRegion'.
 droppedInfo ∷ Service → IO RegionInfo
