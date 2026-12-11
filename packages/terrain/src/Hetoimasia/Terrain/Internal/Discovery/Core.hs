@@ -166,7 +166,8 @@ module Hetoimasia.Terrain.Internal.Discovery.Core
   , queryWanted
   ) where
 
-import Control.Monad (ap, foldM)
+import Control.Applicative ((<|>))
+import Control.Monad (ap, foldM, guard)
 import Control.Monad.ST (ST)
 import Data.Bits (clearBit, complement, countTrailingZeros, shiftL, (.&.), (.>>.), (.|.))
 import Data.Array.ST (STUArray, newArray, readArray, runSTUArray, writeArray)
@@ -180,7 +181,7 @@ import qualified Data.Set as Set
 import Data.List (nub)
 import qualified Data.Map.Strict as Map
 import Data.Map.Strict (Map)
-import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing)
+import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing, listToMaybe)
 import Data.Int (Int8)
 import Data.Word (Word64, Word8)
 import Control.Monad (forM, forM_, join, unless, when)
@@ -521,11 +522,14 @@ data S = S
   -- ^ The accounted scratch now: reads, staged writes and query output.
   , sPeak ∷ !Int
   -- ^ The peak of 'sScratch'. It only rises, and only inside 'charge'.
+  , sOwed ∷ !(Maybe (Maybe Node))
+  -- ^ While a step of a function source works under an obligation ('owing'), the first member of the list that obligation
+  -- heads, which a class that becomes known puts its ring in front of ('reveal'). 'Nothing' outside such a step.
   , sCaps ∷ !Caps
   }
 
 emptyS ∷ Caps → S
-emptyS = S Map.empty Map.empty Map.empty Map.empty Map.empty Map.empty Set.empty (backingProvider emptyBacking) Map.empty Set.empty Map.empty Map.empty 0 0 0 0 0
+emptyS = S Map.empty Map.empty Map.empty Map.empty Map.empty Map.empty Set.empty (backingProvider emptyBacking) Map.empty Set.empty Map.empty Map.empty 0 0 0 0 0 Nothing
 
 -- | The accounted candidate payload so far: the header and the staged entries.
 payloadNow ∷ S → Int
@@ -872,9 +876,11 @@ walkToRoot ∷ Node → M (Node, Root, Int)
 walkToRoot SkyNode = pure (SkyNode, Root 1 True, 0)
 walkToRoot start = do
   rebuilt ← askRebuilt
-  go rebuilt (if rebuilt then maxClosureChain else maxLinkChain) Nothing start (0 ∷ Int)
+  function ← isFunctionEnv <$> askEnv
+  go rebuilt function (if rebuilt then maxClosureChain else maxLinkChain) Nothing Nothing start (0 ∷ Int)
   where
-    go rebuilt limit named node depth
+    -- @unringed@ is the first record walked that names no next: over a function source no record of a hidden class is one
+    go rebuilt function limit named unringed node depth
       | depth > limit = corrupt (ChainTooLong start)
       -- no record names open sky, so no link leads to it
       | node == SkyNode = corrupt (MalformedRecord (KeyLink start))
@@ -886,12 +892,19 @@ walkToRoot start = do
             -- only the node asked for may be an implicit root: a child names a stored root, as 'retainedFromRecords' requires
             Nothing | depth == 0 → (\root → (node, root, 0)) <$> implicitRoot node
             Nothing → corrupt (MalformedRecord (KeyLink node))
-            Just (RecRoot root)
-              | rebuilt && toInteger (rootSize root) < 2 ^ depth → corrupt (ChainTooLong start)
-              | Just name ← known, not (rootKnown root) → corrupt (MalformedRecord (KeyLink name))
-              | otherwise → pure (node, root, depth)
-            Just (RecChild parent) → go rebuilt limit known parent (depth + 1)
-            Just _ → corrupt (MalformedRecord (KeyLink node))
+            Just record → case linkOf record of
+              -- only a function source's records name a next or carry an ask
+              Just (_, ring) | ring /= noRing && not function → corrupt (MalformedRecord (KeyLink node))
+              Just (LinkRoot root, ring)
+                | rebuilt && toInteger (rootSize root) < 2 ^ depth → corrupt (ChainTooLong start)
+                | Just name ← known, not (rootKnown root) → corrupt (MalformedRecord (KeyLink name))
+                -- over a function source every stored record of a hidden class names the next record of its ring
+                | function && not (rootKnown root), Just bad ← unringed <|> (node <$ guard (isNothing (ringNext ring))) →
+                    corrupt (MalformedRecord (KeyLink bad))
+                | otherwise → pure (node, root, depth)
+              Just (LinkChild parent, ring) →
+                go rebuilt function limit known (unringed <|> (node <$ guard (isNothing (ringNext ring)))) parent (depth + 1)
+              Nothing → corrupt (MalformedRecord (KeyLink node))
 
 -- | The result of joining two classes: nothing to do, a join, or (for open sky, which is never
 -- joined) the other class made known. Each names the roots of the classes that became known.
@@ -916,9 +929,60 @@ unionNodes a b = do
           (win, wr, lose, lr) = if aWins then (ra, roa, rb, rob) else (rb, rob, ra, roa)
           known = rootKnown wr || rootKnown lr
       size ← if rootSize wr > maxBound - rootSize lr then stopWith (StopCorrupt BadAccounting) else pure (rootSize wr + rootSize lr)
-      putRec (KeyLink lose) (RecChild win)
-      putRec (KeyLink win) (RecRoot (Root size known))
+      function ← isFunctionEnv <$> askEnv
+      (ringW, ringL) ← if function then joinedRings win wr lose lr else pure (noRing, noRing)
+      putRec (KeyLink lose) (linkRecord (LinkChild win) ringL)
+      putRec (KeyLink win) (linkRecord (LinkRoot (Root size known)) ringW)
       pure (Joined ([lose | known, not (rootKnown lr)] <> [win | known, not (rootKnown wr)]))
+
+-- | The rings the two roots of a join of a function source keep, the winner's first, in the two records the join writes anyway.
+-- Two hidden classes exchange their roots' nexts, which splices their rings into one: a root with no record is a ring of
+-- itself. A hidden class joined to a known one is revealed ('reveal'). A known root keeps its ring as it is, so a record still
+-- owed a visit keeps its asks, its next and its place on its list. No ring is walked.
+joinedRings ∷ Node → Root → Node → Root → M (Ring, Ring)
+joinedRings win wr lose lr = do
+  w ← storedRing win
+  l ← storedRing lose
+  case (rootKnown wr, rootKnown lr) of
+    (False, False) → pure ((ringOr w) {ringNext = Just (nextOf lose l)}, (ringOr l) {ringNext = Just (nextOf win w)})
+    (True, False) → (ringOr w,) <$> reveal lose l
+    (False, True) → (,ringOr l) <$> reveal win w
+    (True, True) → pure (ringOr w, ringOr l)
+  where
+    ringOr = fromMaybe noRing
+    nextOf node ring = fromMaybe node (ring >>= ringNext)
+
+-- | The ring of a node's stored link record, if it has one. Read after the node's root lookup, it costs no read.
+storedRing ∷ Node → M (Maybe Ring)
+storedRing node =
+  getRec (KeyLink node) >>= \case
+    Nothing → pure Nothing
+    Just record → maybe (corrupt (MalformedRecord (KeyLink node))) (pure . Just . snd) (linkOf record)
+
+-- | Put the ring of a hidden class of a function source that becomes known in front of the list of the obligation this step
+-- writes, given its root and the root's stored ring; the ring the root's record keeps. The root then names the list's old first
+-- member and the obligation the record that followed the root, so the ring is opened at the root and nothing but the root's
+-- record and the obligation's is written. A class with no record owes nothing.
+reveal ∷ Node → Maybe Ring → M Ring
+reveal _ Nothing = pure noRing
+reveal root (Just ring) = do
+  -- the root lookup refuses a hidden stored root that names no next
+  first ← maybe (corrupt (MalformedRecord (KeyLink root))) pure (ringNext ring)
+  owed ← M (\_ _ s → Right (sOwed s, s))
+  case owed of
+    -- every step that can make a class known works under the obligation it writes ('owing')
+    Nothing → corrupt (MalformedRecord (KeyLink root))
+    Just old → do
+      M (\_ _ s → Right ((), s {sOwed = Just (Just first)}))
+      pure ring {ringNext = old}
+
+-- | Run the work of a step of a function source under the obligation it writes, which heads a list from a first member: a class
+-- that becomes known in it puts its ring in front of that list ('reveal'). Returns the list's first member once it is done.
+owing ∷ Maybe Node → M a → M (a, Maybe Node)
+owing first body = do
+  M (\_ _ s → Right ((), s {sOwed = Just first}))
+  a ← body
+  M (\_ _ s → Right ((a, join (sOwed s)), s {sOwed = Nothing}))
 
 meetsSky ∷ Node → M Joined
 meetsSky other = markKnown other >>= \case
@@ -932,7 +996,9 @@ markKnown node = do
   if rootKnown ro
     then pure []
     else do
-      putRec (KeyLink root) (RecRoot ro {rootKnown = True})
+      function ← isFunctionEnv <$> askEnv
+      ring ← if function then storedRing root >>= reveal root else pure noRing
+      putRec (KeyLink root) (linkRecord (LinkRoot ro {rootKnown = True}) ring)
       pure [root]
 
 -- ---------------------------------------------------------------------------
@@ -1619,9 +1685,11 @@ stageEdit work decide env hdr prov0 allow tile@(TileCoord ax ay az) =
           putRec (KeyTodo tailSeq) (RecTodo (Todo tile 1))
           -- The voids the new run absorbed, then the void the cell held, join the new cell's void
           -- from the start: a cell that was known stays known.
-          joins' ← case target of
+          -- over a function source a class these joins make known is owed a visit by this edit's obligation
+          (joins', owed) ← owing Nothing $ case target of
             Nothing → pure []
             Just node → mapM (\other → joinFlips <$> unionNodes node other) joined
+          forM_ owed (putRec (KeyTodo tailSeq) . RecOwed (OwnEdit (Todo tile 1)))
           let flips = concatMap fst joins'
               joins = sum (map snd joins')
           -- The cell is now empty space of its class. When that class is known
@@ -2272,11 +2340,20 @@ inspectChunk hdr seqNo todo@(ChunkTodo region faces left at) = netRetained $ do
             [] | index == 0 → pure (pure (EdgeResult EdgeNone []), 0, at + 1)
             _ → malformed
       let finished = left' == 0 && null (settlingFrom (fromIntegral at'))
-      result ← update
-      if finished
-        then delRec (KeyTodo seqNo)
-        else putRec (KeyTodo seqNo) (RecChunkTodo todo {chunkTodoLeft = left', chunkTodoAt = at'})
-      pure (if finished then hdr {hHead = seqNo + 1} else hdr, finished, result)
+      (result, owed) ← owing Nothing update
+      settleObligation hdr seqNo (if finished then OwnDone else OwnChunk todo {chunkTodoLeft = left', chunkTodoAt = at'}) owed result
+
+-- | Write an obligation after one of its updates: its own work as it now stands and the first member of the list it heads. One
+-- whose own work is finished and that heads no list is retired, and the head passes it; one whose own work is finished stays
+-- while its list holds a member.
+settleObligation ∷ Header → Word64 → Own → Maybe Node → EdgeResult → M (Header, Bool, EdgeResult)
+settleObligation hdr seqNo own first result = case obligationRecord own first of
+  Nothing → do
+    delRec (KeyTodo seqNo)
+    pure (hdr {hHead = seqNo + 1}, True, result)
+  Just record → do
+    putRec (KeyTodo seqNo) record
+    pure (hdr, False, result)
 
 -- | Compare two pockets that connect across a chunk face, against the state now. Known space is never joined: when both are
 -- known nothing is written, and when one is the other's class is made known. Two hidden classes are joined.
@@ -2296,20 +2373,81 @@ comparePockets (p, q) = do
           _ → EdgeResult EdgeAlready []
 
 -- | Settle a pocket that opens onto the chunk above or below: when its space is known now, each of those chunks that is not
--- recorded as processed becomes wanted. A hidden pocket asks for nothing.
+-- recorded as processed becomes wanted. A hidden pocket remembers each of those chunks as an ask in its own link record, gaining
+-- one, a ring of itself, when it has none: its class asks for them when it becomes known ('visitMember').
 settlePocket ∷ RegionCoord → PocketId → [FaceKind] → M EdgeResult
 settlePocket region pid settled = do
-  known ← nodeKnown (PocketNode pid)
-  when known $ forM_ settled $ \face → forM_ (chunkAcross face region) $ \across →
-    getRec (KeyProcessed across) >>= \case
-      Just (RecProcessed _) → pure ()
-      Just _ → corrupt (MalformedRecord (KeyProcessed across))
-      Nothing →
-        getRec (KeyWanted across) >>= \case
-          Nothing → putRec (KeyWanted across) RecWanted
-          Just RecWanted → pure ()
-          Just _ → corrupt (MalformedRecord (KeyWanted across))
+  let node = PocketNode pid
+  (_, root) ← findRoot node
+  unprocessed ← fmap catMaybes . forM settled $ \face → case chunkAcross face region of
+    Nothing → pure Nothing
+    Just across →
+      getRec (KeyProcessed across) >>= \case
+        Just (RecProcessed _) → pure Nothing
+        Just _ → corrupt (MalformedRecord (KeyProcessed across))
+        Nothing → pure (Just (face, across))
+  if rootKnown root
+    then forM_ unprocessed (wantChunk . snd)
+    else do
+      let ask = foldr ((.|.) . askOf . fst) 0 unprocessed
+      unless (ask == 0) $
+        getRec (KeyLink node) >>= \case
+          -- a pocket with no record is the hidden root of a class of itself
+          Nothing → putRec (KeyLink node) (linkRecord (LinkRoot root) (Ring (Just node) ask))
+          Just record → case linkOf record of
+            Just (link, ring) → putRec (KeyLink node) (linkRecord link ring {ringAsk = ringAsk ring .|. ask})
+            Nothing → corrupt (MalformedRecord (KeyLink node))
   pure (EdgeResult EdgeNone [])
+  where
+    askOf TopFace = askUp
+    askOf BottomFace = askDown
+    askOf _ = 0
+
+-- | Make a chunk wanted unless it is wanted already. The caller has found it not recorded as processed.
+wantChunk ∷ RegionCoord → M ()
+wantChunk across =
+  getRec (KeyWanted across) >>= \case
+    Nothing → putRec (KeyWanted across) RecWanted
+    Just RecWanted → pure ()
+    Just _ → corrupt (MalformedRecord (KeyWanted across))
+
+-- | One structural update of the visit of the first member of the list an obligation heads: a member that carries an ask has
+-- each chunk it asks for that is neither recorded as processed nor wanted made wanted, and loses its asks, staying first; a
+-- member with none is taken off the list, losing its next, and the obligation names the member that followed it, or is retired
+-- when none is left and its own work is finished. It reads no ground. It checks its member alone: a link record of a node kind
+-- a function source has, in a known class, with an ask only on a pocket. It never advances knowledge.
+visitMember ∷ Header → Word64 → Own → Node → M (Header, Bool, EdgeResult)
+visitMember hdr seqNo own member = netRetained $ do
+  unless (ownPlausible own) (corrupt (MalformedRecord (KeyTodo seqNo)))
+  unless (functionNode member) malformed
+  (link, ring) ← getRec (KeyLink member) >>= maybe malformed pure . (>>= linkOf)
+  (_, root) ← findRoot member
+  unless (rootKnown root) malformed
+  case member of
+    PocketNode pid | ringAsk ring /= 0 → do
+      forM_ [(askUp, TopFace), (askDown, BottomFace)] $ \(bit, face) → when (ringAsk ring .&. bit /= 0) $ do
+        across ← maybe malformed pure (chunkAcross face (pocketRegion pid))
+        getRec (KeyProcessed across) >>= \case
+          Just (RecProcessed _) → pure ()
+          Just _ → corrupt (MalformedRecord (KeyProcessed across))
+          Nothing → wantChunk across
+      putRec (KeyLink member) (linkRecord link ring {ringAsk = 0})
+      pure (hdr, False, EdgeResult EdgeNone [])
+    _ | ringAsk ring /= 0 → malformed
+    _ → do
+      putRec (KeyLink member) (linkRecord link ring {ringNext = Nothing})
+      settleObligation hdr seqNo own (ringNext ring) (EdgeResult EdgeNone [])
+  where
+    malformed ∷ M a
+    malformed = corrupt (MalformedRecord (KeyLink member))
+
+-- | Whether the own work of an obligation that heads a list is held to today's rules: an edit's count of inspected connections,
+-- a chunk's faces and position ('chunkTodoPlausible').
+ownPlausible ∷ Own → Bool
+ownPlausible = \case
+  OwnEdit (Todo _ done) → done >= 1 && done < edgeCount
+  OwnChunk todo → chunkTodoPlausible todo
+  OwnDone → True
 
 -- ---------------------------------------------------------------------------
 -- Discovery batches
@@ -2455,6 +2593,8 @@ inspectHead hdr = do
       r ← retainedLifted (getRec (KeyTodo seqNo))
       case r of
         Just (RecChunkTodo todo) → inspectChunk hdr seqNo todo
+        -- while it heads a list, its next update is a visit, held to the limit as a chunk's is
+        Just (RecOwed own first) → visitMember hdr seqNo own first
         _ → holdRetained (StopCapacity CapacityRetainedBytes) >> inspectEdgeTodo hdr seqNo r
     else
       -- over a recipe, which has no chunk steps, the read is charged as every other read is
@@ -2471,14 +2611,8 @@ inspectEdgeTodo hdr seqNo r =
       delRec (KeyTodo seqNo)
       pure (hdr {hHead = seqNo + 1, hConsumed = hConsumed hdr - 1}, False, EdgeResult EdgeNone [])
     Just (RecTodo (Todo tile done)) | done >= 1 && done < edgeCount → do
-      result ← inspectEdge hdr tile (fromIntegral done)
-      if done + 1 == edgeCount
-        then do
-          delRec (KeyTodo seqNo)
-          pure (hdr {hHead = seqNo + 1}, True, result)
-        else do
-          putRec (KeyTodo seqNo) (RecTodo (Todo tile (done + 1)))
-          pure (hdr, False, result)
+      (result, owed) ← owing Nothing (inspectEdge hdr tile (fromIntegral done))
+      settleObligation hdr seqNo (if done + 1 == edgeCount then OwnDone else OwnEdit (Todo tile (done + 1))) owed result
     Nothing → corrupt (MissingObligation seqNo)
     Just _ → corrupt (MalformedRecord (KeyTodo seqNo))
 
@@ -2607,11 +2741,12 @@ retainedFromRecords h entries = do
   runsOk m
   areasOk m
   liveOk m
-  mapM_ (chainOk m) [k | (KeyLink k, RecChild _) ← Map.toList m]
+  mapM_ (chainOk m) [k | (KeyLink k, r) ← Map.toList m, Just (LinkChild _, _) ← [linkOf r]]
   if hRebuilt h then sizesOk m else Right ()
   mapM_ (stillKnown m) [k | (KeyLink k@(RebuiltNode _ _ True), _) ← Map.toList m]
   todosOk m
   chunksOk m
+  owedOk m
   if hRebuilt h && not (hReplaced h) then Left BadAccounting else pure ()
   if hBytes h /= sum [entryBytes k r | (k, r) ← Map.toList m] then Left BadAccounting else pure ()
   pure (Retained h m)
@@ -2620,7 +2755,27 @@ retainedFromRecords h entries = do
       (KeyRun _ lo, _) | Just (hi, run) ← recordRun r, runKind r → if lo >= bottomLevel && lo < hi && hi <= topExclusive && validRun lo hi run && runAllowed run then Right () else Left (MalformedRecord k)
       (KeyLink node, RecRoot (Root size _)) | size >= 1 && forestAllowed node → Right ()
       (KeyLink node, RecChild parent) | parent /= node && forestAllowed node && forestAllowed parent → Right ()
+      -- a next, an ask and an owed member are a function source's alone, never a closure's history's or a recipe node's
+      (KeyLink node, RecLink link ring)
+        | not (hRebuilt h)
+        , linkRecord link ring == r
+        , functionNode node && forestAllowed node
+        , maybe True (\n → functionNode n && nodeAllowed n) (ringNext ring)
+        , ringAsk ring .&. complement (askUp .|. askDown) == 0
+        , ringAsk ring == 0 || isPocket node
+        , case link of
+            LinkRoot (Root size _) → size >= 1
+            LinkChild parent → parent /= node && functionNode parent && forestAllowed parent →
+          Right ()
       (KeyTodo _, RecTodo (Todo _ done)) | done < edgeCount && (done >= 1 || hRebuilt h) → Right ()
+      (KeyTodo _, RecOwed own first)
+        | not (hRebuilt h)
+        , functionNode first && nodeAllowed first
+        , case own of
+            OwnEdit (Todo _ done) → done >= 1 && done < edgeCount
+            OwnChunk todo → regionSupported (chunkTodoRegion todo) && chunkTodoPlausible todo
+            OwnDone → True →
+          Right ()
       (KeyArea lo, RecArea hi node) | hRebuilt h && areaBounds lo hi && rebuiltName node && nodeAllowed node → Right ()
       -- the chunk records are a function source's, and a closure is a recipe's: no history holds both
       (KeyTodo _, RecChunkTodo todo@(ChunkTodo region faces _ _))
@@ -2666,37 +2821,89 @@ retainedFromRecords h entries = do
        in case bad of
             (k : _) → Left (MalformedRecord k)
             [] → Right ()
+    isPocket = \case PocketNode _ → True; _ → False
     -- touching air runs are joined by every ordinary edit; only a replacement leaves two that name different voids
     coalescible = touchingRunsJoin (hReplaced h)
+    linkAt m node = Map.lookup (KeyLink node) m >>= linkOf
     -- knowledge is never lost: a class a closure made known ends at a known root
     stillKnown m node = go node
       where
-        go cur = case Map.lookup (KeyLink cur) m of
-          Just (RecChild parent) → go parent
-          Just (RecRoot (Root _ True)) → Right ()
+        go cur = case linkAt m cur of
+          Just (LinkChild parent, _) → go parent
+          Just (LinkRoot (Root _ True), _) → Right ()
           _ → Left (MalformedRecord (KeyLink node))
     -- a history with a closure bounds its chains more tightly: 'maxClosureChain'
     -- a root counts no more members than its class has records: with 2^hops no larger than its
     -- size ('chainOk'), no join of accepted classes can make a chain longer than the bound
     sizesOk m =
-      let rootOf node = case Map.lookup (KeyLink node) m of
-            Just (RecChild parent) → rootOf parent
-            _ → node
-          held = Map.fromListWith (+) [(rootOf node, 1 ∷ Word64) | (KeyLink node, _) ← Map.toList m]
-       in case [root | (KeyLink root, RecRoot (Root size _)) ← Map.toList m, size > Map.findWithDefault 0 root held] of
+      let held = Map.fromListWith (+) [(rootIn m node, 1 ∷ Word64) | (KeyLink node, _) ← Map.toList m]
+       in case [root | (KeyLink root, r) ← Map.toList m, Just (LinkRoot (Root size _), _) ← [linkOf r], size > Map.findWithDefault 0 root held] of
             root : _ → Left (OversizedClass root)
             [] → Right ()
+    -- the root of a stored node, its chain already checked ('chainOk')
+    rootIn m node = case linkAt m node of
+      Just (LinkChild parent, _) → rootIn m parent
+      _ → node
     chainOk m node = go node (0 ∷ Int)
       where
         limit = if hRebuilt h then maxClosureChain else maxLinkChain
         go cur depth
           | depth > limit = Left (ChainTooLong node)
-          | otherwise = case Map.lookup (KeyLink cur) m of
-              Just (RecRoot (Root size _))
+          | otherwise = case linkAt m cur of
+              Just (LinkRoot (Root size _), _)
                   | hRebuilt h && toInteger size < 2 ^ depth → Left (ChainTooLong node)
                   | otherwise → Right ()
-              Just (RecChild parent) → go parent (depth + 1)
+              Just (LinkChild parent, _) → go parent (depth + 1)
               _ → Left (MalformedRecord (KeyLink cur))
+    -- Over a function source every stored hidden class is exactly one ring of its records, every list an obligation heads names
+    -- records of known classes each on no other list, every record of a known class that names a next or carries an ask is on a
+    -- list, and every ask is a pocket's towards a face its processed chunk opens on. A history that shows no function source may
+    -- be a recipe's: its hidden classes name no next, as before.
+    owedOk m = do
+      let links = [(node, link, ring) | (KeyLink node, r) ← Map.toList m, Just (link, ring) ← [linkOf r]]
+          rootOf = rootIn m
+          knownRoot node = case linkAt m (rootOf node) of
+            Just (LinkRoot root, _) → rootKnown root
+            _ → False
+          classes = Map.fromListWith (<>) [(rootOf node, [node]) | (node, _, _) ← links]
+          nextAt node = linkAt m node >>= ringNext . snd
+          lists = [(KeyTodo q, first) | (KeyTodo q, RecOwed _ first) ← Map.toList m]
+      when (functionHistory m) $
+        forM_ (Map.toList classes) $ \(root, members) → unless (knownRoot root) $ do
+          -- walking the nexts from the root must meet every member once and come back to the root
+          let size = length members
+              (walk, back) = splitAt size (take (size + 1) (iterate (>>= nextAt) (Just root)))
+              met = catMaybes walk
+          unless (length met == size && Set.fromList met == Set.fromList members && back == [Just root]) $
+            Left (MalformedRecord (KeyLink (fromMaybe root (listToMaybe [n | n ← members, isNothing (nextAt n)]))))
+      owed ← foldM (walkList knownRoot nextAt) Set.empty lists
+      forM_ links $ \(node, _, ring) →
+        when (ring /= noRing && knownRoot node && not (node `Set.member` owed)) (Left (MalformedRecord (KeyLink node)))
+      forM_ links $ \(node, _, ring) → case node of
+        PocketNode pid | ringAsk ring /= 0 → do
+          let region = pocketRegion pid
+              opens = processedFaces (Map.lookup (KeyProcessed region) m)
+              towards bit face = ringAsk ring .&. bit == 0 || (maybe False (\o → o .&. faceBit face /= 0) opens && isJust (chunkAcross face region))
+          unless (towards askUp TopFace && towards askDown BottomFace) (Left (MalformedRecord (KeyLink node)))
+        _ → Right ()
+      where
+        walkList knownRoot nextAt seen (key, first) = go seen (Just first)
+          where
+            go acc Nothing = Right acc
+            go acc (Just node)
+              | node `Set.member` acc || not (Map.member (KeyLink node) m) || not (knownRoot node) = Left (MalformedRecord key)
+              | otherwise = go (Set.insert node acc) (nextAt node)
+    -- what only a function source's history holds: a chunk's record, a pocket's name, a next, an ask or an owed member
+    functionHistory m = any functionRecord (Map.toList m)
+    functionRecord = \case
+      (KeyProcessed _, _) → True
+      (KeyWanted _, _) → True
+      (KeyTodo _, RecChunkTodo _) → True
+      (KeyTodo _, RecOwed _ _) → True
+      (KeyLink node, r) → isPocket node || maybe False (\(link, ring) → ring /= noRing || linkNamesPocket link) (linkOf r)
+      (KeyRun _ _, r) → maybe False (maybe False isPocket . rvOrigin . snd) (recordRun r)
+      _ → False
+    linkNamesPocket = \case LinkChild parent → isPocket parent; LinkRoot _ → False
     -- no chunk is both wanted and processed, and a chunk's obligation names a processed chunk and only the faces it opens on,
     -- each face it compares shared with a processed chunk that opens on it too
     chunksOk m = do
@@ -2710,11 +2917,14 @@ retainedFromRecords h entries = do
       let compared r faces = and [opensOn (oppositeFace face) (chunkAcross face r) | face ← cellFaces, compareBits faces .&. faceBit face /= 0]
           opensOn face = maybe False (\n → maybe False ((/= 0) . (.&. faceBit face)) (processedFaces (Map.lookup (KeyProcessed n) m)))
           legitimate r faces = maybe False (fits faces) (processedFaces (Map.lookup (KeyProcessed r) m)) && compared r faces
-      case [KeyTodo q | (KeyTodo q, RecChunkTodo (ChunkTodo r faces _ _)) ← Map.toList m, not (legitimate r faces)] of
+      case [KeyTodo q | (KeyTodo q, record) ← Map.toList m, Just (ChunkTodo r faces _ _) ← [chunkOwn record], not (legitimate r faces)] of
         k : _ → Left (MalformedRecord k)
         [] → Right ()
     processedFaces (Just (RecProcessed opens)) = Just opens
     processedFaces _ = Nothing
+    chunkOwn record = case obligationOf record of
+      Just (OwnChunk todo, _) → Just todo
+      _ → Nothing
     todosOk m =
       let present = [s | (KeyTodo s, _) ← Map.toAscList m]
           expected = if hTail h == hHead h then [] else [hHead h .. hTail h - 1]
@@ -2773,7 +2983,7 @@ classHasVoid root = do
   where
     members found after =
       nextRecord after >>= \case
-        Just (key@(KeyLink name), RecChild _) → do
+        Just (key@(KeyLink name), record) | Just (LinkChild _, _) ← linkOf record → do
           (top, _) ← findRoot name
           spend (ChargeOutput (nodeKeyBytes name))
           members (if top == root then Set.insert name found else found) (Just key)
@@ -3371,6 +3581,9 @@ queryObligation env hdr prov seqNo
           | not (chunkTodoPlausible todo) → corrupt (MalformedRecord (KeyTodo seqNo))
           | chunkTodoLeft todo == compareBits (chunkTodoFaces todo) && chunkTodoAt todo == 0 → pure (Just Unseen)
           | otherwise → pure (Just Pending)
+        -- one that heads a list is pending, its own work held to today's rules; the list is not read
+        Just (RecOwed own _)
+          | isFunctionEnv env && ownPlausible own → pure (Just Pending)
         Nothing → corrupt (MissingObligation seqNo)
         Just _ → corrupt (MalformedRecord (KeyTodo seqNo))
 

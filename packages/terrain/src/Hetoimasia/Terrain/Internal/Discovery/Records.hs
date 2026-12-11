@@ -17,7 +17,15 @@
 -- 'KeyTodo' sequence       -> 'RecChunkTodo' t   one processed chunk's unfinished comparisons and settlements
 -- 'KeyProcessed' region    -> 'RecProcessed' f   a chunk of a function source recorded as processed: its faces with openings
 -- 'KeyWanted' region       -> 'RecWanted'        a chunk asked for and not processed
+-- 'KeyLink' node           -> 'RecLink' l ring   a root or a child that names the next record of its ring or list, or asks
+-- 'KeyTodo' sequence       -> 'RecOwed' own n    an obligation that heads a list of members owed a visit
 -- @
+--
+-- The last two are a function source's alone ("Hetoimasia.Terrain.Generated"). There every link record of a hidden class names
+-- the next record of its class, so the records of a class form one ring ('Ring'), and a pocket settled while hidden remembers
+-- the chunks above and below it that it would have asked for. A class that becomes known puts its ring in front of the list the
+-- obligation of that step heads, and each member on a list is visited once: its asks become wanted chunks and its record
+-- returns to the plain form.
 --
 -- A history holds areas only once a closure has rebuilt it ('hRebuilt'). A tile that no run covers
 -- has the void of the area that holds it, and of its source component when none does; a tile a run
@@ -50,6 +58,17 @@ module Hetoimasia.Terrain.Internal.Discovery.Records
   , RecordKey (..)
   , Record (..)
   , Root (..)
+  , Link (..)
+  , Ring (..)
+  , noRing
+  , askUp
+  , askDown
+  , linkOf
+  , linkRecord
+  , functionNode
+  , Own (..)
+  , obligationOf
+  , obligationRecord
   , Todo (..)
   , edgeCount
   , ChunkTodo (..)
@@ -211,6 +230,81 @@ data Root = Root
   }
   deriving stock (Eq, Show)
 
+-- | What a link record holds besides its ring: a root, or a member pointing toward its root.
+data Link
+  = LinkRoot !Root
+  | LinkChild !Node
+  deriving stock (Eq, Show)
+
+-- | What a link record of a function source holds beside its link. 'ringNext' is the next record of its class's ring while the
+-- class is hidden, the next member of the list it is on while it is owed a visit (none at the list's end), and nothing
+-- otherwise. 'ringAsk' holds the chunks a pocket settled while hidden would have asked for ('askUp', 'askDown'); only a pocket
+-- carries one.
+data Ring = Ring
+  { ringNext ∷ !(Maybe Node)
+  , ringAsk ∷ !Word8
+  }
+  deriving stock (Eq, Show)
+
+-- | No next and no ask: what every link record of a recipe, and of a known class that is not owed, holds.
+noRing ∷ Ring
+noRing = Ring Nothing 0
+
+-- | The ask for the chunk above a pocket.
+askUp ∷ Word8
+askUp = 1
+
+-- | The ask for the chunk below a pocket.
+askDown ∷ Word8
+askDown = 2
+
+-- | The link and the ring of a link record; a plain root or child has no ring.
+linkOf ∷ Record → Maybe (Link, Ring)
+linkOf (RecRoot root) = Just (LinkRoot root, noRing)
+linkOf (RecChild parent) = Just (LinkChild parent, noRing)
+linkOf (RecLink link ring) = Just (link, ring)
+linkOf _ = Nothing
+
+-- | The record of a link and its ring: the plain 'RecRoot' or 'RecChild' when the ring is empty, 'RecLink' otherwise. The one way
+-- to make a link record, so equal links have one form.
+linkRecord ∷ Link → Ring → Record
+linkRecord (LinkRoot root) ring | ring == noRing = RecRoot root
+linkRecord (LinkChild parent) ring | ring == noRing = RecChild parent
+linkRecord link ring = RecLink link ring
+
+-- | Whether a node is of a kind a function source's history holds: a pocket, an air run, a narrowed cell's void or a void born by
+-- a replacement. Only these may name a next, carry an ask or be owed a visit.
+functionNode ∷ Node → Bool
+functionNode = \case
+  PocketNode _ → True
+  RunNode _ _ → True
+  CellNode _ _ → True
+  BornNode _ _ → True
+  _ → False
+
+-- | The part of an obligation that is its own work: an edit's connections, a chunk's comparisons and settlements, or none left.
+-- An obligation whose own work is finished stays in the queue only while it heads a list ('RecOwed').
+data Own
+  = OwnEdit !Todo
+  | OwnChunk !ChunkTodo
+  | OwnDone
+  deriving stock (Eq, Show)
+
+-- | The own work of an obligation record and the first member of the list it heads.
+obligationOf ∷ Record → Maybe (Own, Maybe Node)
+obligationOf (RecTodo todo) = Just (OwnEdit todo, Nothing)
+obligationOf (RecChunkTodo todo) = Just (OwnChunk todo, Nothing)
+obligationOf (RecOwed own first) = Just (own, Just first)
+obligationOf _ = Nothing
+
+-- | The record of an obligation's own work and the first member of its list: the form the model writes today while it heads no
+-- list, 'RecOwed' while it does, and none (it is retired) when its own work is finished and nothing is owed.
+obligationRecord ∷ Own → Maybe Node → Maybe Record
+obligationRecord own (Just first) = Just (RecOwed own first)
+obligationRecord (OwnEdit todo) Nothing = Just (RecTodo todo)
+obligationRecord (OwnChunk todo) Nothing = Just (RecChunkTodo todo)
+obligationRecord OwnDone Nothing = Nothing
+
 -- | One removal's unfinished connections: its cell and how many of the
 -- 'edgeCount' connection slots are finished. Slot 0, the cell's own old void,
 -- is joined by the removal itself (the new full-air cell contains it), so a
@@ -319,6 +413,11 @@ data Record
     RecProcessed !Word8
   | -- | A chunk asked for.
     RecWanted
+  | -- | A link record of a function source that names a next or carries an ask, never an empty 'Ring' ('linkRecord').
+    RecLink !Link !Ring
+  | -- | An obligation of a function source that heads a list of members owed a visit: its own work, which may be finished, and
+    -- the first member. One whose own work is finished and that heads no list is retired, so it has no record.
+    RecOwed !Own !Node
   deriving stock (Eq, Show)
 
 -- | The authority every candidate is bound to: the arena incarnation and the
@@ -454,6 +553,18 @@ recordBytes (RecArea _ node) = 24 + nodeKeyBytes node
 recordBytes (RecChunkTodo _) = 48
 recordBytes (RecProcessed _) = 8
 recordBytes (RecWanted) = 8
+-- one more name than the plain link; an ask fits in the padding of the record's flags
+recordBytes (RecLink link ring) = linkBytes + maybe 0 nodeKeyBytes (ringNext ring)
+  where
+    linkBytes = case link of
+      LinkRoot _ → 16
+      LinkChild parent → 8 + nodeKeyBytes parent
+-- one more name than the obligation's own record
+recordBytes (RecOwed own first) = ownBytes + nodeKeyBytes first
+  where
+    ownBytes = case own of
+      OwnChunk _ → 48
+      _ → 40
 
 -- | The accounted bytes of one entry: key, value and container overhead. At most
 -- 'Hetoimasia.Terrain.Internal.Discovery.Limits.maxRecordBytes'.

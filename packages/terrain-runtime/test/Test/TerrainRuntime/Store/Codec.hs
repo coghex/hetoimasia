@@ -1065,6 +1065,11 @@ spec = describe "the private page codec against independent bytes" $ do
       refused (go [(KeyProcessed region, Just (RecProcessed 1))])
       refused (go [(KeyWanted region, Just RecWanted)])
       refused (go [(KeyTodo 0, Just (RecChunkTodo (D.ChunkTodo region 1 1 0)))])
+      -- a link record that names a next or carries an ask, and an obligation that holds a list, under keys this format has
+      let pocket = PocketNode (PocketId region 0 5 8)
+      refused (go [(KeyLink pocket, Just (D.RecLink (D.LinkRoot (Root 1 False)) (D.Ring (Just pocket) D.askDown)))])
+      refused (go [(KeyLink pocket, Just (D.RecLink (D.LinkRoot (Root 1 True)) (D.Ring Nothing D.askUp)))])
+      refused (go [(KeyTodo 0, Just (D.RecOwed D.OwnDone pocket))])
       -- a deletion under a key this format has no kind for is refused as a write is
       refused (go [(KeyProcessed region, Nothing)])
       refused (go [(KeyWanted region, Nothing)])
