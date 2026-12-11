@@ -333,7 +333,8 @@ function ground or over no ground at all, it runs complete column-range and
 highest-occupied queries, at the top of the supported levels too, refused
 rather than truncated at 8,192 levels and at the returned-run limit, compared
 with an independent naive model, over fixed function ground and, for the random
-comparison, over random recipe definitions and random removals; the material identifier's 64-byte UTF-8 bound and its refused
+comparison, over random recipe definitions and random removals; the material
+identifier's 64-byte UTF-8 bound and its refused
 characters, and the checked interval's endpoints at the exact boundary and one
 past it; retained changes built from runs and intervals (a mask run read with
 each level's own material and as air over air, which narrowings are valid,
@@ -350,8 +351,11 @@ discard cycles, against the model. Some examples still stand on the frozen
 recipe (layers and patches) until the slice of #841 that moves or deletes them:
 discovery over a recipe in the main and region discovery modules and in the
 four agreement examples of the corner-admission module (WGS-19), in the
-narrowing and replacement discovery modules, with the query module's random
-comparison with the model (WGS-20), and in the closure
+narrowing and replacement discovery modules, with the exact-replacement module,
+the packed form of an overlay, the narrowing module's resident patch and two of
+its run reads, and the query module's random comparison with the model, its
+comparison through the extremes of the supported range and its read of the
+highest occupied cell over an emptied column (WGS-20), and in the closure
 module, with source connectivity, its bounds and the last recipe checks
 (WGS-21), among them the opacity module's check that a recipe refuses a
 duplicate material and the two recipe-built examples of processing a chunk. It

@@ -889,8 +889,9 @@ request records exactly what the service's requests hold; the command slots exac
 service's requests that hold a model record; and the snapshot holds exactly the service's
 outstanding snapshots. The running work is compared in its own amounts, entity by entity and bank by
 bank: every job the owner runs must be charged at least what its coverage needs, and every accepted job, running or
-waiting, at least what the model granted it (a charge one byte short fails, as does a waiting job whose
-charge was released early); the load-job slots at least the jobs the owner runs; the resident bank's
+waiting, at least its grant less the reservations the model has returned to it (its region's record, its chunk
+figure), both read from the model and neither re-derived (a charge one byte short of that fails, as does a waiting
+job whose charge was released early); the load-job slots at least the jobs the owner runs; the resident bank's
 reservations (counting what still waits for victims) at least every job's plus the removals' growth;
 the staging bank's reservations at least the removals' staging plus the running jobs' scratch; the retained-snapshot bank at least the backing of every snapshot handed out and still borrowed (per snapshot and in total, live and retiring incarnations alike) plus one record for each request the service holds; the view pin slots zero (the service never pins a view's revision); the service-wide limits (arenas, leases, views, clients, command slots, the retained bank) against enumerations that read only the service's own structures; the model must still hold, with its growth, the request the
 owner is preparing; each borrow's hold must name at least the regions of the snapshot handed out and
