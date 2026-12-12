@@ -226,10 +226,10 @@ own rules apply (D-17): the ask is camera work, and one that does not fit is bus
 (`reportChainDropped`), or whose job fails with the chain among the failed owners, ends the work, which stays owed. Work that could not
 go on (a busy or dropped ask, a chunk that failed, a plan refused at a limit) stays owed and is parked with what refused it, recorded
 in the transaction that refused it: the store version a limit of the store, a failed analysis or a failed read refused it at; the
-reader's pin that blocked its plan; for a staging refused at the limit of pending obligations, how many were pending; the work's asks
+reader's pin that blocked its plan; for a staging refused at the limit of pending obligations, the store version and how many were pending; the work's asks
 in the order it makes them, for an ask that did not fit or that the model dropped; the chunk whose load failed. Each time the owner
 chooses its work it checks each parked piece against the state then, by a pure predicate of its refusal, and tries only a piece the
-check admits: the store has committed since; the pin is no longer the oldest; fewer obligations are pending; the model, as it is,
+check admits: the store has committed since; the pin is no longer the oldest; the store has committed or fewer obligations are pending; the model, as it is,
 would admit the work's next step, the asks of the chunks held at the head of its ask order and of the first one not held, since it
 asks each only once the one before is held (a dry run whose result is dropped); the chunk is held. A pause parks nothing: a paused arena plans nothing, and its
 work is tried once the pause clears, whatever cleared it. Only the chain's own plan ends its work at a publication; a reclamation's
