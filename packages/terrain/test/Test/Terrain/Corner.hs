@@ -296,9 +296,14 @@ squareSpec = describe "a sample outside the closed unit square" $ do
 
 pieceSpec ∷ Spec
 pieceSpec = describe "convex pieces" $ do
-  it "give a bank one piece and a valley two, leaving the flat half of a bank empty" $ do
+  it "give each planar mask one piece over the whole square, a bank one, and a valley or three-high mask two" $ do
+    forM_ [3, 6, 9, 12, 15] $ \value → do
+      let key = occupied value
+      length (convexPieces key) `shouldBe` 1
+      -- The one piece stands on the whole square: a single bottom facet of area one.
+      [faceFootprintArea face | face ← boundaryFaces key, faceKind face == BottomFace] `shouldBe` [1]
     forM_ [1, 2, 4, 8] $ \value → length (convexPieces (occupied value)) `shouldBe` 1
-    forM_ [5, 10] $ \value → length (convexPieces (occupied value)) `shouldBe` 2
+    forM_ [5, 10, 7, 11, 13, 14] $ \value → length (convexPieces (occupied value)) `shouldBe` 2
   it "have positive volume: some point lies strictly inside every plane of every piece" $
     forM_ [occupied value | value ← [1 .. 15]] $ \key →
       forM_ (convexPieces key) $ \piece →
@@ -508,13 +513,6 @@ keyQuerySpec = describe "point and ray queries of a key" $ do
       `shouldBe` Just (1 / 4, V3 (1 / 4) (1 / 2) (1 / 4), Enters, Just (TopFace, V3 1 1 1))
     -- The two wedges touch at one point of the base, which a ray touches and does not enter.
     fmap hitContact (castFrom key (V3 (1 / 2) (1 / 2) 1) (V3 0 0 (-1))) `shouldBe` Just Grazes
-  it "see no surface at a partition inside the full block" $ do
-    let key = occupied 15
-        centre = V3 (1 / 2) (1 / 2) (1 / 2)
-    classifyKeyPoint key centre `shouldBe` Interior
-    hitSummary (castFrom key centre (V3 0 0 1)) `shouldBe` Just (0, centre, StartsInside, Nothing)
-    hitSummary (castFrom key (V3 (1 / 2) (1 / 2) 2) (V3 0 0 (-1)))
-      `shouldBe` Just (1, V3 (1 / 2) (1 / 2) 1, Enters, Just (TopFace, V3 0 0 1))
   it "meet each corner key exactly where the union of its pieces is met, from the first parameter" $
     take
       5

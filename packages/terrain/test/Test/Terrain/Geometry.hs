@@ -108,6 +108,11 @@ faceSpec = describe "the external faces of a key" $ do
         , (WallFace South, (sort [(1, 1, 0), (0, 1, 0), (0, 1, 1), (1, 1, 1)], (0, 1, 0)))
         , (WallFace West, (sort [(0, 1, 0), (0, 0, 0), (0, 1, 1)], (-1 / 2, 0, 0)))
         ]
+  it "give the full block six faces and each single-side slope five, one of each kind" $
+    forM_ [(15, 6), (3, 5), (6, 5), (9, 5), (12, 5)] $ \(mask, count) → do
+      let faces = boundaryFaces (occupied mask)
+      length faces `shouldBe` count
+      length (nub (map faceKind faces)) `shouldBe` count
   it "list faces in canonical order, top surfaces first and the bottom last" $
     forM_ allShapeKeys $ \key → do
       let kinds = map faceKind (boundaryFaces key)
