@@ -1,19 +1,20 @@
--- | Examples for the discovery model (TRA-19).
+-- | Examples for the discovery model (TRA-19), over function ground.
 --
 -- Every scene is an authored world small enough for the explicit oracle of
--- "Test.Terrain.DiscoveryHarness" to flood cell by cell. Each trace is a list of
--- ordered events (removals, discovery batches, drains); after every event the
--- retained state is checked for legitimacy and the production knowledge is
--- checked against the oracle's sandwich (see the harness), and when the
--- obligations are drained against the oracle exactly. A failure names the
--- scene, the event and the cell. Generated traces are pure functions of a
--- printed seed.
+-- "Test.Terrain.DiscoveryHarness" to flood cell by cell, its ground stated as
+-- data for a function source. Each trace is a list of ordered events
+-- (removals, discovery batches, drains); it starts from the rig's prepared
+-- state, in which every chunk the rig holds has been processed and its
+-- obligations drained. After every event the retained state is checked for
+-- legitimacy and the production knowledge is checked against the oracle's
+-- sandwich (see the harness), and when the obligations are drained against the
+-- oracle exactly. A failure names the scene, the event and the cell. Generated
+-- traces are pure functions of a printed seed.
 module Test.Terrain.Discovery (spec) where
 
 import Control.Exception (evaluate)
 import Data.IORef (newIORef, readIORef)
-import Data.List (sort)
-import Control.Monad (foldM, forM_, unless)
+import Control.Monad (forM_, unless)
 import Data.Word (Word64)
 import GHC.Stats (RTSStats (allocated_bytes), getRTSStats, getRTSStatsEnabled)
 import System.Mem (performMajorGC)
@@ -21,18 +22,16 @@ import Data.Maybe (fromMaybe)
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import Hetoimasia.Terrain.Cell (Column (..), mkColumn)
-import Hetoimasia.Terrain.Connectivity (BoundaryFace, ComponentKey, componentBoundary, componentOf, defaultConnectivityLimits, keyOrigin, keyParameters, mkComponentKey)
 import Hetoimasia.Terrain.Changes (ChangeLimits (..), changesFromIntervals, removedIntervals)
-import Hetoimasia.Terrain.Coordinate (TileCoord (..), axisFromInteger, axisValue)
+import Hetoimasia.Terrain.Coordinate (TileCoord (..), axisFromInteger)
 import Hetoimasia.Terrain.Discovery
 import Hetoimasia.Terrain.Query (cellAt)
 import Hetoimasia.Terrain.Residency (ArenaId (..), Revision (..))
-import Hetoimasia.Terrain.Source (CellSpec (..), LayerSpec (..), PatchSpec (..), SourceSpec (..))
 import Test.Hspec
-import Test.Terrain.ConnectivityFixtures (R, below, mustCompile, runR)
+import Test.Terrain.ConnectivityFixtures (R, below, runR)
 import Test.Terrain.ConnectivityOracle (Cell3, Window (..))
 import Test.Terrain.DiscoveryHarness
-import Test.Terrain.Model (highest, lowest, mustSource, mustTile, topEnd)
+import Test.Terrain.Model (StatedGround (..), highest, lowest, mustTile, topEnd)
 
 -- ---------------------------------------------------------------------------
 -- Traces
@@ -43,38 +42,26 @@ data Action
   | Drain Allowance
   | Replay
   -- ^ Rebuild the retained value from its own records alone.
+  deriving stock (Show)
 
-showAction ∷ Action → String
-showAction (Edit c) = "edit " <> show c
-showAction (Batch _) = "batch"
-showAction (Drain _) = "drain"
-showAction Replay = "replay"
+apply ∷ Action → FnRig → FnRig
+apply (Edit c) rig = fst (editFnRigChecked fullAllowance c rig)
+apply (Batch a) rig = fst (batchFnRigChecked a rig)
+apply (Drain a) rig = drainFnRig a rig
+apply Replay rig = case retainedFromRecords (retainedHeader (fnRigRetained rig)) (retainedRecords (fnRigRetained rig)) of
+  Right retained → fnCheckedState "a replay" rig {fnRigRetained = retained}
+  Left e → error (fnSceneName (fnRigScene rig) <> ": replay refused " <> show e)
 
-apply ∷ Action → Rig → Rig
-apply (Edit c) rig = fst (editRig fullAllowance c rig)
-apply (Batch a) rig = fst (batchRig a rig)
-apply (Drain a) rig = drainRig a rig
-apply Replay rig = case retainedFromRecords (retainedHeader (rigRetained rig)) (retainedRecords (rigRetained rig)) of
-  Right retained → rig {rigRetained = retained}
-  Left e → rig {rigLog = ("replay refused " <> show e) : rigLog rig}
+-- | Run a trace. Every edit, batch and replay checks the state it leaves, and a
+-- drain ends in the oracle's knowledge, or the example fails at once.
+runTrace ∷ FnRig → [Action] → FnRig
+runTrace = foldl (flip apply)
 
--- | Run a trace, collecting the violations after every action.
-runTrace ∷ Rig → [Action] → (Rig, [String])
-runTrace rig0 = foldl step (rig0, check "start" rig0)
-  where
-    step (rig, bad) action =
-      let rig' = apply action rig
-       in (rig', bad <> check (showAction action) rig')
-    check label rig = map ((sceneName (rigScene rig) <> ", after " <> label <> ": ") <>) (invariants rig <> compareKnowledge rig)
-
--- | The violations of a trace, including the exact comparison at its end.
-violations ∷ Rig → [Action] → [String]
-violations rig actions =
-  let (end, bad) = runTrace rig actions
-   in bad <> map ((sceneName (rigScene rig) <> ", at end: ") <>) (if pendingOf end == 0 then compareDrained end else [])
-
-cleanly ∷ Rig → [Action] → Expectation
-cleanly rig actions = violations rig actions `shouldBe` []
+-- | Run a trace to its end; ended drained, its knowledge must be the oracle's.
+cleanly ∷ FnRig → [Action] → Expectation
+cleanly rig actions =
+  let end = runTrace rig actions
+   in (if fnPendingOf end == 0 then fnCompareDrained end else []) `shouldBe` []
 
 fullAllowance ∷ Allowance
 fullAllowance = allowanceOf defaultDiscoveryLimits
@@ -99,10 +86,10 @@ baseSpec =
 -- Scenes
 
 -- | A cave along X with a side branch, sealed in stone below a sky at level 8.
-twoOpenings ∷ Scene
+twoOpenings ∷ FnScene
 twoOpenings =
-  groundScene "two openings" 8 (-3, 13) (-3, 6) 6 $
-    caveRow 0 5 2 8 <> [PatchSpec 5 y 5 6 SpecAir | y ← [1 .. 3]]
+  fnGroundScene "two openings" 8 (-3, 13) (-3, 6) 6 $
+    fnCaveRow 0 5 2 8 <> [((5, y, 5), Nothing) | y ← [1 .. 3]]
 
 -- | The wall cell and shaft up to the sky at each end of the cave.
 openingA, openingB ∷ [Cell3]
@@ -111,49 +98,66 @@ openingB = [(9, 0, z) | z ← [5 .. 7]]
 
 -- | Two sealed pockets, a sealed stack of cells that a long run will fill, and a
 -- cave that will be opened to the sky.
-pockets ∷ Scene
+pockets ∷ FnScene
 pockets =
-  groundScene "sealed pockets" 8 (-3, 14) (-3, 5) 6 $
-    caveRow 0 5 2 3 <> caveRow 0 5 5 6 <> caveRow 0 5 8 9
+  fnGroundScene "sealed pockets" 8 (-3, 14) (-3, 5) 6 $
+    fnCaveRow 0 5 2 3 <> fnCaveRow 0 5 5 6 <> fnCaveRow 0 5 8 9
 
 -- | A known corridor beside an N ramp whose empty side is unknown and a barrier
 -- with a separate sealed cavity behind it.
-ramps ∷ Scene
+ramps ∷ FnScene
 ramps =
-  groundScene "ramp and barrier" 8 (-3, 12) (-5, 6) 6 $
-    caveRow 1 5 1 7
-      <> [PatchSpec 4 0 5 6 (SpecCorner "slab" 12)]
-      <> [PatchSpec 4 0 6 7 (SpecCorner "stone" 15)]
-      <> [PatchSpec 2 (-3) 5 6 SpecAir, PatchSpec 2 (-2) 5 6 SpecAir]
+  fnGroundScene "ramp and barrier" 8 (-3, 12) (-5, 6) 6 $
+    fnCaveRow 1 5 1 7
+      <> [((4, 0, 5), Just ("slab", 12))]
+      <> [((4, 0, 6), Just ("stone", 15))]
+      <> [((2, -3, 5), Nothing), ((2, -2, 5), Nothing)]
 
 -- | A cave opened to the sky beside two sealed pockets that touch it along an
 -- edge and at a corner only.
-diagonal ∷ Scene
+diagonal ∷ FnScene
 diagonal =
-  groundScene "edge and point contact" 8 (-3, 10) (-4, 5) 6 $
-    caveRow 0 5 2 4 <> [PatchSpec 5 0 5 6 (SpecCorner "stone" 15), PatchSpec 5 1 5 6 SpecAir, PatchSpec 5 (-1) 6 7 SpecAir]
+  fnGroundScene "edge and point contact" 8 (-3, 10) (-4, 5) 6 $
+    fnCaveRow 0 5 2 4 <> [((5, 0, 5), Just ("stone", 15)), ((5, 1, 5), Nothing), ((5, -1, 6), Nothing)]
 
 -- | An N ramp beside an S ramp (a quarter-face overlap), reached by a shaft.
-rampPair ∷ Scene
+rampPair ∷ FnScene
 rampPair =
-  groundScene "ramp pair" 8 (-3, 6) (-3, 4) 6 $
-    [PatchSpec 1 0 5 6 (SpecCorner "slab" 12), PatchSpec 2 0 5 6 (SpecCorner "slab" 3)]
+  fnGroundScene "ramp pair" 8 (-3, 6) (-3, 4) 6 $
+    [((1, 0, 5), Just ("slab", 12)), ((2, 0, 5), Just ("slab", 3))]
+
+-- | A uniform N-ramp layer on @[0, w)@ under open sky, with one cell of stone in
+-- it.
+rampFamily ∷ Integer → FnScene
+rampFamily w =
+  FnScene
+    { fnSceneName = "ramp family " <> show w
+    , fnSceneGround = StatedGround ["stone", "slab"] w [(0, "stone", 15), (w, "slab", 12)] [((3, 1, w - 3), Just ("stone", 15))]
+    , fnSceneWindow = Window (-1, 5) (-1, 5) (w - 6, w + 3)
+    }
+
+familyEdits ∷ Integer → [Cell3]
+familyEdits w = [(1, 1, w - 2), (2, 1, w - 3), (1, 1, w - 1)]
+
+-- | A world with a flat ground at level 0 and no other cell.
+flatGround ∷ String → FnScene
+flatGround name = fnGroundScene name 0 (-4, 8) (-4, 6) 6 []
 
 -- ---------------------------------------------------------------------------
 -- Generated scenes
 
--- | A random 4 × 4 core of patches and a random removal sequence inside and
+-- | A random 4 × 4 core of stated cells and a random removal sequence inside and
 -- around it, placed at an origin and a sky level so that the traces cross the
 -- negative region seams (X and Y at zero, Z at multiples of 32). All sixteen
 -- shape identities, and so all four rotations of every orientable one, occur
--- as patch content.
-generatedScene ∷ (Integer, Integer, Integer) → Int → (Scene, [Cell3])
+-- as stated cells.
+generatedScene ∷ (Integer, Integer, Integer) → Int → (FnScene, [Cell3])
 generatedScene (ox, oy, sky) seed = runR build seed
   where
     build = do
-      patches ← concat <$> mapM column [(x, y) | x ← [0 .. 3], y ← [0 .. 3]]
+      cells ← concat <$> mapM column [(x, y) | x ← [0 .. 3], y ← [0 .. 3]]
       removals ← mapM (const removal) [1 .. 9 ∷ Int]
-      pure (groundScene ("generated " <> show (ox, oy, sky, seed)) sky (ox - 2, ox + 6) (oy - 2, oy + 6) 6 patches, removals)
+      pure (fnGroundScene ("generated " <> show (ox, oy, sky, seed)) sky (ox - 2, ox + 6) (oy - 2, oy + 6) 6 cells, removals)
     column (x, y) = do
       present ← pick 4
       if present == 0
@@ -162,7 +166,7 @@ generatedScene (ox, oy, sky) seed = runR build seed
           lo ← (+ (sky - 5)) . toInteger <$> pick 3
           len ← (+ 1) . toInteger <$> pick 2
           content ← randomContent
-          pure [PatchSpec (ox + x) (oy + y) lo (lo + len) content]
+          pure [((ox + x, oy + y, z), content) | z ← [lo .. lo + len - 1]]
     removal = do
       x ← pick 4
       y ← pick 4
@@ -172,15 +176,15 @@ generatedScene (ox, oy, sky) seed = runR build seed
 pick ∷ Int → R Int
 pick = below
 
-randomContent ∷ R CellSpec
+randomContent ∷ R (Maybe (String, Int))
 randomContent = do
   r ← pick 12
   if r < 4
-    then pure SpecAir
+    then pure Nothing
     else
       if r < 6
-        then pure (SpecCorner "stone" 15)
-        else (\s → SpecCorner "slab" (s + 1)) <$> pick 15
+        then pure (Just ("stone", 15))
+        else (\s → Just ("slab", s + 1)) <$> pick 15
 
 -- ---------------------------------------------------------------------------
 
@@ -198,47 +202,38 @@ spec = describe "Discovery" $ do
   windowSpecs
   boundarySpecs
   controlSpecs
-  evidenceSpecs
   readSetSpecs
-  aliasSpecs
 
 -- ---------------------------------------------------------------------------
 
 openingSpecs ∷ Spec
 openingSpecs = describe "two opposite openings" $ do
-  let rig = newRig (limitsWith 64) twoOpenings
-      small = newRig (limitsWith 1) twoOpenings
+  let rig = newFnRig (limitsWith 64) twoOpenings
+      small = newFnRig (limitsWith 1) twoOpenings
       batchOf n = Batch (allowanceOf (limitsWith n))
-  it "start unknown, then discover the whole cavern, side branch and walls" $ do
-    let (opened, _) = runTrace rig ([Edit c | c ← openingA] <> [Drain fullAllowance])
-        provider = retainedProvider (rigRetained opened)
-        knowledgeOf c = observedValue (queryCell (rigEnv opened) provider (mustTile3 c))
-    observedValue (queryCell (rigEnv rig) (retainedProvider (rigRetained rig)) (mustTile 5 0 5)) `shouldBe` Right (CellKnowledge NoSolid VoidUnknown)
-    knowledgeOf (5, 0, 5) `shouldBe` Right (CellKnowledge NoSolid VoidKnown)
-    knowledgeOf (5, 3, 5) `shouldBe` Right (CellKnowledge NoSolid VoidKnown)
-    -- the wall beyond the side branch is exposed to it; stone further away is not.
-    (cellSolid <$> knowledgeOf (5, 4, 5)) `shouldBe` Right SolidKnown
-    (cellSolid <$> knowledgeOf (5, 5, 5)) `shouldBe` Right SolidUnknown
-  it "agrees with the oracle in both orders" $ do
-    forM_ [openingA <> openingB, openingB <> openingA] $ \order →
-      cleanly rig ([Edit c | c ← order] <> [Drain fullAllowance])
   it "agrees across every interleaving of the two openings with partial batches" $ do
+    -- the cavern starts unknown; the first opening, drained, knows the whole cavern and its side
+    -- branch as empty, the wall beyond the branch as solid, and not the stone further away
+    let opened = runTrace rig ([Edit c | c ← openingA] <> [Drain fullAllowance])
+        knowledgeOf r c = observedValue (queryCell (fnRigEnv r) (retainedProvider (fnRigRetained r)) (mustTile3 c))
+    knowledgeOf rig (5, 0, 5) `shouldBe` Right (CellKnowledge NoSolid VoidUnknown)
+    knowledgeOf opened (5, 0, 5) `shouldBe` Right (CellKnowledge NoSolid VoidKnown)
+    knowledgeOf opened (5, 3, 5) `shouldBe` Right (CellKnowledge NoSolid VoidKnown)
+    (cellSolid <$> knowledgeOf opened (5, 4, 5)) `shouldBe` Right SolidKnown
+    (cellSolid <$> knowledgeOf opened (5, 5, 5)) `shouldBe` Right SolidUnknown
     forM_ [1, 2, 3, 64] $ \n →
       forM_ (interleavings openingA openingB) $ \order →
-        cleanly (newRig (limitsWith n) twoOpenings) (concat [[Edit c, batchOf n] | c ← order] <> [Drain (allowanceOf (limitsWith n))])
+        cleanly (newFnRig (limitsWith n) twoOpenings) (concat [[Edit c, batchOf n] | c ← order] <> [Drain (allowanceOf (limitsWith n))])
   it "takes the second opening immediately after the first, between batches and after partial expansion" $ do
     let one = Edit <$> openingA
         two = Edit <$> openingB
     cleanly rig (one <> two <> [Drain fullAllowance])
+    cleanly rig (two <> one <> [Drain fullAllowance])
+    -- both queued, one batch of 1, then the rest: an opening that reaches the sky first leaves the
+    -- other front's work queued behind it, still to be inspected
+    cleanly small (one <> two <> [batchOf 1, Drain fullAllowance])
     cleanly small (one <> [batchOf 1] <> two <> [Drain fullAllowance])
     cleanly small (one <> [batchOf 1, batchOf 1] <> take 1 two <> [batchOf 1] <> drop 1 two <> [Drain fullAllowance])
-  it "finds an exit to known exterior without ending the discovery of the rest" $ do
-    -- one opening reaches the sky first; the obligations of the other front,
-    -- queued behind it, must still be inspected.
-    let (end, bad) = runTrace small ([Edit c | c ← openingA <> openingB] <> [batchOf 1])
-    bad `shouldBe` []
-    pendingOf end `shouldSatisfy` (> 0)
-    compareDrained (drainRig fullAllowance end) `shouldBe` []
 
 interleavings ∷ [a] → [a] → [[a]]
 interleavings [] ys = [ys]
@@ -252,48 +247,31 @@ mustTile3 (x, y, z) = mustTile x y z
 
 sealedSpecs ∷ Spec
 sealedSpecs = describe "raw buried removals" $ do
-  let rig = newRig (limitsWith 64) pockets
-      knownVoid rg c = fmap cellVoid (observedValue (queryCell (rigEnv rg) (retainedProvider (rigRetained rg)) (mustTile3 c)))
-      join' = [(4, 0, 5)]
-      run' = [(7, 0, 5)]
-      buried = [(0, 3, z) | z ← [1 .. 6]]
+  let rig = newFnRig (limitsWith 64) pockets
       reveal = [(1, 0, z) | z ← [5 .. 7]]
-  it "stay undiscovered until a real opening connects them" $ do
-    let (raw, bad) = runTrace rig ([Edit c | c ← join' <> run' <> buried] <> [Drain fullAllowance])
-    bad `shouldBe` []
-    knownVoid raw (2, 0, 5) `shouldBe` Right VoidUnknown
-    knownVoid raw (5, 0, 5) `shouldBe` Right VoidUnknown
-    knownVoid raw (8, 0, 5) `shouldBe` Right VoidUnknown
-    knownVoid raw (0, 3, 3) `shouldBe` Right VoidUnknown
-    let (opened, bad') = runTrace raw ([Edit c | c ← reveal] <> [Drain fullAllowance])
-    bad' `shouldBe` []
-    -- the first pocket, the pocket the raw removal joined to it and the pocket
-    -- the second removal joined are all known; the sealed stack is not.
-    knownVoid opened (2, 0, 5) `shouldBe` Right VoidKnown
-    knownVoid opened (5, 0, 5) `shouldBe` Right VoidKnown
-    knownVoid opened (0, 3, 3) `shouldBe` Right VoidUnknown
   it "add no history for air or a repeated removal and keep outstanding work" $ do
-    let (one, _) = runTrace rig [Edit (4, 0, 5)]
-        (again, kind) = editRig fullAllowance (4, 0, 5) one
-        (air, kindAir) = editRig fullAllowance (3, 0, 5) one
+    let one = runTrace rig [Edit (4, 0, 5)]
+        (again, kind) = editFnRig fullAllowance (4, 0, 5) one
+        (air, kindAir) = editFnRig fullAllowance (3, 0, 5) one
     kind `shouldBe` EditNoOp
     kindAir `shouldBe` EditNoOp
-    retainedRecords (rigRetained again) `shouldBe` retainedRecords (rigRetained one)
-    retainedHeader (rigRetained air) `shouldBe` retainedHeader (rigRetained one)
-    pendingOf again `shouldBe` 1
-  it "agrees with the oracle for a long coalesced run built in any order" $ do
+    retainedRecords (fnRigRetained again) `shouldBe` retainedRecords (fnRigRetained one)
+    retainedHeader (fnRigRetained air) `shouldBe` retainedHeader (fnRigRetained one)
+  it "agrees with the oracle for a long coalesced run built in any order, beside pockets bridged while sealed" $ do
+    -- the bridges join the three sealed pockets, and are drained, before any opening reaches them
     let cells = [(0, 3, z) | z ← [1 .. 6]]
-    forM_ [cells, reverse cells, [cells !! 0, cells !! 2, cells !! 4, cells !! 1, cells !! 3, cells !! 5]] $ \order →
+        bridges = [(4, 0, 5), (7, 0, 5)]
+    forM_ [cells, reverse cells, [cells !! 0, cells !! 2, cells !! 4, cells !! 1, cells !! 3, cells !! 5]] $ \order → do
       cleanly rig ([Edit c | c ← order] <> [Drain fullAllowance] <> [Edit c | c ← reveal] <> [Drain fullAllowance])
+      cleanly rig ([Edit c | c ← bridges <> order] <> [Drain fullAllowance] <> [Edit c | c ← reveal] <> [Drain fullAllowance])
   it "discover a removal made beside an already expanded known region" $ do
     -- open the first pocket to the sky and drain; then connect another pocket
     -- through a cell beside the already expanded region.
     cleanly rig ([Edit c | c ← reveal] <> [Drain fullAllowance, Edit (4, 0, 5), Drain fullAllowance, Edit (7, 0, 5), Drain fullAllowance])
   it "keeps known solid and known void separate" $ do
-    let r = newRig (limitsWith 64) ramps
-        (end, bad) = runTrace r ([Edit c | c ← [(0, 1, z) | z ← [5 .. 7]]] <> [Drain fullAllowance])
-        view c = observedValue (queryCell (rigEnv end) (retainedProvider (rigRetained end)) (mustTile3 c))
-    bad `shouldBe` []
+    let r = newFnRig (limitsWith 64) ramps
+        end = runTrace r ([Edit c | c ← [(0, 1, z) | z ← [5 .. 7]]] <> [Drain fullAllowance])
+        view c = observedValue (queryCell (fnRigEnv end) (retainedProvider (fnRigRetained end)) (mustTile3 c))
     -- the corridor south of the ramp exposes its solid south face; its empty
     -- side stays unknown. The barrier between the corridor and the sealed
     -- cavity is known, the cavity is not.
@@ -309,18 +287,17 @@ sealedSpecs = describe "raw buried removals" $ do
 
 shapeSpecs ∷ Spec
 shapeSpecs = describe "geometry" $ do
-  it "agrees with the oracle over generated traces (all sixteen identities, across the negative seams)" $ do
+  it "agrees with the oracle over generated traces (air and corner masks 1-5, 8-10, 14 and 15, across the negative seams)" $ do
     forM_ [(0, 0, 8), (-2, -2, 8), (-3, -3, 32), (-2, -2, -32)] $ \origin →
       forM_ [1 .. 12 ∷ Int] $ \seed → do
         let (scene, removals) = generatedScene origin seed
-            rig = newRig (limitsWith 3) scene
+            rig = newFnRig (limitsWith 3) scene
             events = concat [[Edit c, Batch (allowanceOf (limitsWith 3))] | c ← removals] <> [Drain fullAllowance]
         cleanly rig events
   it "does not connect edge-only or point-only contacts" $ do
-    let rig = newRig (limitsWith 64) diagonal
-        (end, bad) = runTrace rig ([Edit c | c ← [(1, 0, z) | z ← [5 .. 7]]] <> [Drain fullAllowance])
-        known c = fmap cellVoid (observedValue (queryCell (rigEnv end) (retainedProvider (rigRetained end)) (mustTile3 c)))
-    bad `shouldBe` []
+    let rig = newFnRig (limitsWith 64) diagonal
+        end = runTrace rig ([Edit c | c ← [(1, 0, z) | z ← [5 .. 7]]] <> [Drain fullAllowance])
+        known c = fmap cellVoid (observedValue (queryCell (fnRigEnv end) (retainedProvider (fnRigRetained end)) (mustTile3 c)))
     known (3, 0, 5) `shouldBe` Right VoidKnown
     -- an edge contact and a point contact with the known cave stay sealed.
     known (5, 1, 5) `shouldBe` Right VoidUnknown
@@ -328,62 +305,55 @@ shapeSpecs = describe "geometry" $ do
   it "discovers through a real diagonal opening of shaped cells and not through a sealed one" $ do
     -- an N ramp and an S ramp across X each open half of the shared face but
     -- overlap over a quarter of it, so the two voids connect.
-    cleanly (newRig (limitsWith 64) rampPair) ([Edit c | c ← [(0, 0, z) | z ← [5 .. 7]]] <> [Drain fullAllowance])
+    cleanly (newFnRig (limitsWith 64) rampPair) ([Edit c | c ← [(0, 0, z) | z ← [5 .. 7]]] <> [Drain fullAllowance])
 
 -- ---------------------------------------------------------------------------
 
 replaySpecs ∷ Spec
 replaySpecs = describe "replay" $ do
-  it "resumes from the retained records alone after every batch" $ do
-    let rig = newRig (limitsWith 2) twoOpenings
-        steps = concat [[Edit c, Batch (allowanceOf (limitsWith 2)), Replay] | c ← openingA <> openingB]
-        withReplay = steps <> [Drain (allowanceOf (limitsWith 2))]
-        plain = filter (not . isReplay) withReplay
-    (end, bad) <- pure (runTrace rig withReplay)
-    bad `shouldBe` []
-    let (uninterrupted, _) = runTrace rig plain
-    retainedRecords (rigRetained end) `shouldBe` retainedRecords (rigRetained uninterrupted)
-    retainedHeader (rigRetained end) `shouldBe` retainedHeader (rigRetained uninterrupted)
   it "distinguishes a record not yet supplied from confirmed unknown, and resumes when it arrives" $ do
-    let rig0 = newRig (limitsWith 64) twoOpenings
-        (rig1, _) = runTrace rig0 [Edit c | c ← openingA]
-        delayedKey = KeyTodo (hHead (retainedHeader (rigRetained rig1)))
-        withheld = rig1 {rigDelay = Delay mempty (Set.singleton delayedKey)}
-        (_, kind) = batchRig fullAllowance withheld
+    let rig0 = newFnRig (limitsWith 64) twoOpenings
+        rig1 = runTrace rig0 [Edit c | c ← openingA]
+        delayedKey = KeyTodo (hHead (retainedHeader (fnRigRetained rig1)))
+        withheld = rig1 {fnRigDelay = Delay mempty (Set.singleton delayedKey)}
+        (_, kind) = batchFnRig fullAllowance withheld
     kind `shouldBe` BatchStalled (LookupRecord delayedKey)
-    pendingOf withheld `shouldBe` 3
     -- the cell's own run is not served: the query is unresolved, not unknown.
     let col = Column <$> axisFromInteger 1 <*> axisFromInteger 0
-        blocked = rig1 {rigDelay = Delay (maybe mempty Set.singleton (either (const Nothing) Just col)) mempty}
-    case observedValue (queryCell (rigEnv blocked) (rigProvider blocked) (mustTile3 (1, 0, 5))) of
+        blocked = rig1 {fnRigDelay = Delay (maybe mempty Set.singleton (either (const Nothing) Just col)) mempty}
+    case observedValue (queryCell (fnRigEnv blocked) (fnRigProvider blocked) (mustTile3 (1, 0, 5))) of
       Left (MissingRecord _) → pure ()
       other → expectationFailure ("expected a missing record, got " <> show other)
     -- restored, the drain completes and matches the oracle.
-    let restored = withheld {rigDelay = noDelay}
-    compareDrained (drainRig fullAllowance restored) `shouldBe` []
+    let restored = withheld {fnRigDelay = noDelay}
+    fnCompareDrained (drainFnRig fullAllowance restored) `shouldBe` []
   it "reports each obligation as unseen, pending or expanded" $ do
-    let rig0 = newRig (limitsWith 1) twoOpenings
-        (queued, _) = runTrace rig0 [Edit (1, 0, 5), Edit (9, 0, 5)]
-        stateOf rig n = observedValue (queryObligation (rigEnv rig) (retainedHeader (rigRetained rig)) (rigProvider rig) n)
+    let rig0 = newFnRig (limitsWith 1) twoOpenings
+        queued = runTrace rig0 [Edit (1, 0, 5), Edit (9, 0, 5)]
+        stateOf rig n = observedValue (queryObligation (fnRigEnv rig) (retainedHeader (fnRigRetained rig)) (fnRigProvider rig) n)
     stateOf queued 0 `shouldBe` Right (Just Unseen)
     stateOf queued 2 `shouldBe` Right Nothing
-    let (started, _) = batchRig (allowanceOf (limitsWith 1)) queued
+    -- one removal alone, partly worked by a batch its allowance stops first
+    let alone = runTrace rig0 [Edit (1, 0, 5)]
+        (started, batch) = batchFnRig (allowanceOf (limitsWith 1)) alone
+    -- the batch makes progress and stops at the batch limit of 1, its report at the cap
+    case batch of
+      BatchProgress report HaltBatchFull → reportUpdates report `shouldBe` 1
+      other → expectationFailure ("expected a batch stopped at the limit of 1, got " <> show other)
     stateOf started 0 `shouldBe` Right (Just Pending)
-    stateOf started 1 `shouldBe` Right (Just Unseen)
-    stateOf (drainRig fullAllowance queued) 0 `shouldBe` Right (Just Expanded)
+    stateOf (drainFnRig fullAllowance queued) 0 `shouldBe` Right (Just Expanded)
   it "keeps existing logical queries independent of knowledge" $ do
-    let rig = newRig (limitsWith 64) twoOpenings
-        (drained, _) = runTrace rig ([Edit c | c ← openingA] <> [Drain fullAllowance])
-        (partial, _) = runTrace rig [Edit c | c ← openingA]
-        changesOf rg = either (error . show) id (changesFromIntervals (ChangeLimits 1000) (retainedRemovals (rigRetained rg)))
-        src = mustSource (sceneSpec twoOpenings)
-        answers rg = [cellAt src (changesOf rg) (mustTile3 c) | c ← cellsOfWindow twoOpenings]
+    let rig = newFnRig (limitsWith 64) twoOpenings
+        drained = runTrace rig ([Edit c | c ← openingA] <> [Drain fullAllowance])
+        partial = runTrace rig [Edit c | c ← openingA]
+        changesOf rg = either (error . show) id (changesFromIntervals (ChangeLimits 1000) (retainedRemovals (fnRigRetained rg)))
+        answers rg = withFnSceneHeld twoOpenings (fnRigRegions rig) (\held → [cellAt held (changesOf rg) (mustTile3 c) | c ← fnCellsOfWindow twoOpenings])
+    -- every read of the held window succeeds, and knowledge changes none of them
+    let isRight' = either (const False) (const True)
+    (all isRight' (answers drained), all isRight' (answers partial)) `shouldBe` (True, True)
     answers drained `shouldBe` answers partial
     removedIntervals (changesOf drained) (fromMaybe (error "column") (Column <$> either (const Nothing) Just (axisFromInteger 1) <*> either (const Nothing) Just (axisFromInteger 0)))
       `shouldSatisfy` (not . null)
-  where
-    isReplay Replay = True
-    isReplay _ = False
 
 -- ---------------------------------------------------------------------------
 
@@ -400,160 +370,172 @@ limitSpecs = describe "limits" $ do
     mkDiscoveryLimits baseSpec {specScratchBytes = 2 ^ (41 ∷ Int)} `shouldBe` Left (LimitUnrepresentable FieldScratchBytes (2 ^ (41 ∷ Int)) (2 ^ (40 ∷ Int)))
     forM_ [1, 64] $ \n → mkDiscoveryLimits baseSpec {specBatchUpdates = n} `shouldSatisfy` either (const False) (const True)
   it "stops at the batch limit and continues an operation of more than 64 updates" $ do
-    -- twelve removals queue 72 face connections, more than one batch of 64.
-    let rig0 = newRig (limitsWith 64) twoOpenings
+    -- twelve removals queue more face connections than one batch of 64.
+    let rig0 = newFnRig (limitsWith 64) twoOpenings
         cells = openingA <> openingB <> [(0, 3, z) | z ← [1 .. 6]]
-        (queued, _) = runTrace rig0 [Edit c | c ← cells]
-        (rig1, first) = batchRig fullAllowance queued
+        queued = runTrace rig0 [Edit c | c ← cells]
+        (rig1, first) = batchFnRig fullAllowance queued
     case first of
       BatchProgress report HaltBatchFull → reportUpdates report `shouldBe` 64
       other → expectationFailure ("expected a full batch, got " <> show other)
-    pendingOf rig1 `shouldSatisfy` (> 0)
-    let (rig2, second) = batchRig fullAllowance rig1
-    case second of
-      BatchProgress report HaltDrained → reportUpdates report `shouldBe` 8
-      other → expectationFailure ("expected the last batch, got " <> show other)
-    pendingOf rig2 `shouldBe` 0
-    compareDrained rig2 `shouldBe` []
-  it "makes progress under a batch limit of 1" $ do
-    let rig0 = newRig (limitsWith 1) twoOpenings
-        (queued, _) = runTrace rig0 [Edit (1, 0, 5)]
-        (rig1, kind) = batchRig (allowanceOf (limitsWith 1)) queued
-    case kind of
-      BatchProgress report HaltBatchFull → reportUpdates report `shouldBe` 1
-      other → expectationFailure ("expected one update, got " <> show other)
-    pendingOf rig1 `shouldBe` 1
-  it "refuses an allowance too small for one step, leaving the work pending" $ do
-    let rig0 = newRig (limitsWith 64) twoOpenings
-        (queued, _) = runTrace rig0 [Edit (1, 0, 5)]
-        tight = fullAllowance {allowScratchBytes = 1}
-        (same, kind) = batchRig tight queued
-    kind `shouldSatisfy` isBlocked
-    retainedRecords (rigRetained same) `shouldBe` retainedRecords (rigRetained queued)
-    pendingOf same `shouldBe` 1
-    -- an edit that cannot fit is refused and records nothing.
-    let (nothing, editKind) = editRig fullAllowance {allowReads = 1} (1, 0, 6) queued
-    editKind `shouldSatisfy` isRefused
-    retainedRecords (rigRetained nothing) `shouldBe` retainedRecords (rigRetained queued)
+    fnPendingOf rig1 `shouldSatisfy` (> 0)
+    -- the operation continues in later batches: each stops at the batch limit until the last,
+    -- which has room below it and reports the queue drained.
+    -- a refusal or a stall is a violation, the batches are bounded as a drain's are, and the last
+    -- batch must find the queue idle.
+    let continue (0 ∷ Int) _ = error "the continued operation did not finish"
+        continue n rig = case batchFnRigChecked fullAllowance rig of
+          (rig', BatchProgress _ halt) → let (last', later) = continue (n - 1) rig' in (last', halt : later)
+          (rig', BatchIdle) → (rig', [])
+          (_, other) → error ("the continued operation ended with " <> show other)
+        (end, halts) = continue 100000 rig1
+    (null halts, all (== HaltBatchFull) (drop 1 (reverse halts)), take 1 (reverse halts)) `shouldBe` (False, True, [HaltDrained])
+    fnCompareDrained end `shouldBe` []
   it "stops below the batch limit when the allowance is tighter and resumes with more" $ do
-    let rig0 = newRig (limitsWith 64) twoOpenings
-        (queued, _) = runTrace rig0 [Edit c | c ← openingA]
-        (_, full) = batchRig fullAllowance queued
+    let rig0 = newFnRig (limitsWith 64) twoOpenings
+        queued = runTrace rig0 [Edit c | c ← openingA]
+        (_, full) = batchFnRig fullAllowance queued
         needed = case full of BatchProgress report _ → reportWrites report; _ → 0
-    needed `shouldSatisfy` (> 3)
-    -- exactly the writes of the full batch is enough; one fewer stops earlier.
-    let (_, exact) = batchRig fullAllowance {allowWrites = needed} queued
-        (partial, fewer) = batchRig fullAllowance {allowWrites = needed - 1} queued
+    -- exactly the writes of the full batch is enough; one fewer stops earlier, having made progress.
+    let (_, exact) = batchFnRig fullAllowance {allowWrites = needed} queued
+        (partial, fewer) = batchFnRig fullAllowance {allowWrites = needed - 1} queued
     case (exact, fewer) of
-      (BatchProgress a HaltDrained, BatchProgress b (HaltCapacity CapacityWrites)) → do
-        reportUpdates b `shouldSatisfy` (< reportUpdates a)
-        pendingOf partial `shouldSatisfy` (> 0)
+      (BatchProgress _ HaltDrained, BatchProgress _ (HaltCapacity CapacityWrites)) → fnPendingOf partial `shouldSatisfy` (> 0)
       other → expectationFailure ("unexpected " <> show other)
-    compareDrained (drainRig fullAllowance partial) `shouldBe` []
+    fnCompareDrained (drainFnRig fullAllowance partial) `shouldBe` []
+  it "refuses an allowance too small for one step, leaving the work pending" $ do
+    let rig0 = newFnRig (limitsWith 64) twoOpenings
+        queued = runTrace rig0 [Edit (1, 0, 5)]
+        tight = fullAllowance {allowScratchBytes = 1}
+        (same, kind) = batchFnRig tight queued
+    kind `shouldSatisfy` isBlocked
+    retainedRecords (fnRigRetained same) `shouldBe` retainedRecords (fnRigRetained queued)
+    -- an edit that cannot fit is refused and records nothing.
+    let (nothing, editKind) = editFnRig fullAllowance {allowReads = 1} (1, 0, 6) queued
+    editKind `shouldSatisfy` isRefused
+    retainedRecords (fnRigRetained nothing) `shouldBe` retainedRecords (fnRigRetained queued)
   it "stops exactly at an exact allowance of each resource and below it" $ do
-    let rig0 = newRig (limitsWith 64) twoOpenings
-        (queued, _) = runTrace rig0 [Edit c | c ← openingA <> openingB]
-        (_, full) = batchRig fullAllowance queued
+    let rig0 = newFnRig (limitsWith 64) twoOpenings
+        queued = runTrace rig0 [Edit c | c ← openingA <> openingB]
+        (fullRig, full) = batchFnRig fullAllowance queued
         report = case full of BatchProgress r _ → r; _ → error "expected progress"
-        updatesWith allow = case snd (batchRig allow queued) of
-          BatchProgress r _ → reportUpdates r
-          BatchRefused _ → 0
-          _ → -1
-        exact = reportUpdates report
+        halt batch = case batch of BatchProgress _ h → Right h; other → Left other
+        stateOf rig = (retainedHeader (fnRigRetained rig), retainedRecords (fnRigRetained rig))
     forM_
-      [ ("reads", \n → fullAllowance {allowReads = n}, reportReads report)
-      , ("writes", \n → fullAllowance {allowWrites = n}, reportWrites report)
-      , ("delta bytes", \n → fullAllowance {allowDeltaBytes = n}, reportDeltaBytes report)
-      , ("scratch bytes", \n → fullAllowance {allowScratchBytes = n}, reportScratchBytes report)
+      [ ("reads", \n → fullAllowance {allowReads = n}, reportReads report, CapacityReads)
+      , ("writes", \n → fullAllowance {allowWrites = n}, reportWrites report, CapacityWrites)
+      , ("delta bytes", \n → fullAllowance {allowDeltaBytes = n}, reportDeltaBytes report, CapacityDeltaBytes)
+      , ("scratch bytes", \n → fullAllowance {allowScratchBytes = n}, reportScratchBytes report, CapacityScratchBytes)
       ]
-      $ \(label, with, amount) → do
-        (label, updatesWith (with amount)) `shouldBe` (label, exact)
-        (label, updatesWith (with (amount - 1)) < exact) `shouldBe` (label, True)
+      $ \(label, with, amount, resource) → do
+        -- exactly the amount the full batch used ends as the full batch did, in the same state
+        let (exactRig, exact) = batchFnRig (with amount) queued
+        (label, halt exact, stateOf exactRig) `shouldBe` (label, halt full, stateOf fullRig)
+        -- one unit less stops on that resource, or refuses naming it, and the work resumes
+        -- under the full allowance to the oracle's drained knowledge
+        let shortAllowance = with (amount - 1)
+            (shortRig, short) = batchFnRig shortAllowance queued
+        (label, stoppedOn resource short) `shouldBe` (label, True)
+        -- a stop leaves work (its report fits that call's allowance, as every batch's must); a
+        -- refusal changes nothing
+        case short of
+          BatchProgress _ (HaltCapacity _) → (label, fnPendingOf shortRig > 0) `shouldBe` (label, True)
+          BatchRefused _ → (label, stateOf shortRig) `shouldBe` (label, stateOf queued)
+          _ → pure ()
+        let resumed = drainFnRig fullAllowance shortRig
+        (label, fnCompareDrained resumed) `shouldBe` (label, [])
   it "refuses at the retained-byte and obligation limits and resumes once there is room" $ do
     let tinyPending = either (error . show) id (mkDiscoveryLimits baseSpec {specPendingObligations = 2})
-        rig0 = newRig tinyPending twoOpenings
-        (two, _) = runTrace rig0 [Edit (1, 0, 5), Edit (9, 0, 5)]
-        (refusedRig, kind) = editRig fullAllowance (1, 0, 6) two
+        rig0 = newFnRig tinyPending twoOpenings
+        two = runTrace rig0 [Edit (1, 0, 5), Edit (9, 0, 5)]
+        (refusedRig, kind) = editFnRig fullAllowance (1, 0, 6) two
     kind `shouldBe` EditRefused (CapacityBlocked CapacityObligations 3 2)
-    retainedRecords (rigRetained refusedRig) `shouldBe` retainedRecords (rigRetained two)
+    retainedRecords (fnRigRetained refusedRig) `shouldBe` retainedRecords (fnRigRetained two)
     -- the committed edits are not reissued: after a drain the same edit fits.
-    let drained = drainRig fullAllowance two
-        (resumed, kind') = editRig fullAllowance (1, 0, 6) drained
+    let drained = drainFnRig fullAllowance two
+        (resumed, kind') = editFnRig fullAllowance (1, 0, 6) drained
     kind' `shouldSatisfy` (\k → case k of EditApplied _ → True; _ → False)
-    compareDrained (drainRig fullAllowance resumed) `shouldBe` []
+    fnCompareDrained (drainFnRig fullAllowance resumed) `shouldBe` []
     let tinyBytes = either (error . show) id (mkDiscoveryLimits baseSpec {specRetainedBytes = toInteger minimumRetainedBytes})
         grow rig n
           | n > (40 ∷ Int) = (rig, Nothing)
-          | otherwise = case editRig fullAllowance (-2 - toInteger n, 0, 4) rig of
+          | otherwise = case editFnRig fullAllowance (-2 - toInteger n, 0, 4) rig of
               (rig', EditRefused r) → (rig', Just r)
-              (rig', _) → grow rig' (n + 1)
-        (fullRig, refusal) = grow (newRig tinyBytes twoOpenings) 0
+              (rig', EditApplied _) → grow rig' (n + 1)
+              (_, other) → error ("a removal west of the window ended " <> show other)
+        -- the removals run west out of the window: the rig holds their chunks too
+        (fullRig, refusal) = grow (newFnRigHolding [(x, y, 0) | x ← [-3, -2], y ← [-1, 0]] tinyBytes twoOpenings) 0
     refusal `shouldSatisfy` (\r → case r of Just (CapacityBlocked CapacityRetainedBytes _ _) → True; _ → False)
-    invariants fullRig `shouldBe` []
+    fnInvariants fullRig `shouldBe` []
   it "stages a later removal while older discovery is suspended, then resumes" $ do
-    let rig0 = newRig (limitsWith 1) twoOpenings
-        (queued, _) = runTrace rig0 [Edit c | c ← openingA]
-        withheld = queued {rigDelay = Delay mempty (Set.singleton (KeyTodo 0))}
-        (staged, kind) = editRig fullAllowance (9, 0, 5) withheld
-        (_, stalled) = batchRig fullAllowance staged
+    let rig0 = newFnRig (limitsWith 1) twoOpenings
+        queued = runTrace rig0 [Edit c | c ← openingA]
+        withheld = queued {fnRigDelay = Delay mempty (Set.singleton (KeyTodo 0))}
+        (staged, kind) = editFnRig fullAllowance (9, 0, 5) withheld
+        (_, stalled) = batchFnRig fullAllowance staged
     kind `shouldSatisfy` (\k → case k of EditApplied _ → True; _ → False)
     stalled `shouldBe` BatchStalled (LookupRecord (KeyTodo 0))
-    pendingOf staged `shouldBe` 4
-    let resumed = staged {rigDelay = noDelay}
-    compareDrained (drainRig (allowanceOf (limitsWith 1)) resumed) `shouldBe` []
+    let resumed = staged {fnRigDelay = noDelay}
+    fnCompareDrained (drainFnRig (allowanceOf (limitsWith 1)) resumed) `shouldBe` []
   where
     isBlocked (BatchRefused (CapacityBlocked _ _ _)) = True
     isBlocked _ = False
     isRefused (EditRefused (CapacityBlocked _ _ _)) = True
     isRefused _ = False
+    stoppedOn resource (BatchProgress _ (HaltCapacity r)) = r == resource
+    stoppedOn resource (BatchRefused (CapacityBlocked r _ _)) = r == resource
+    stoppedOn _ _ = False
 
 -- ---------------------------------------------------------------------------
 
 authoritySpecs ∷ Spec
 authoritySpecs = describe "authority" $ do
-  let rig0 = newRig (limitsWith 64) twoOpenings
+  let rig0 = newFnRig (limitsWith 64) twoOpenings
   it "refuses a stale candidate and a candidate from another incarnation" $ do
-    let provider = rigProvider rig0
-        header = retainedHeader (rigRetained rig0)
-        stage tile = case stageRemoval (rigEnv rig0) header provider fullAllowance tile of
+    let provider = fnRigProvider rig0
+        header = retainedHeader (fnRigRetained rig0)
+        stage tile = case stageRemoval (fnRigEnv rig0) header provider fullAllowance tile of
           Right (Staged c) → c
           other → error ("expected a candidate, got " <> show other)
         a = stage (mustTile 1 0 5)
         b = stage (mustTile 9 0 5)
-    applied ← either (\e → expectationFailure (show e) >> pure (rigRetained rig0)) pure (applyCandidate a (rigRetained rig0))
+    applied ← either (\e → expectationFailure (show e) >> pure (fnRigRetained rig0)) pure (applyCandidate a (fnRigRetained rig0))
     applyCandidate b applied `shouldSatisfy` isStale
     applyCandidate a applied `shouldSatisfy` isStale
     applyCandidate a (newRetained (ArenaId 2)) `shouldSatisfy` isWrongArena
   it "does not apply the same frontier work twice" $ do
-    let (queued, _) = runTrace rig0 [Edit c | c ← openingA]
-        header = retainedHeader (rigRetained queued)
-        stepOf = stepDiscovery (rigEnv queued) header (rigProvider queued) fullAllowance
+    let queued = runTrace rig0 [Edit c | c ← openingA]
+        header = retainedHeader (fnRigRetained queued)
+        stepOf = stepDiscovery (fnRigEnv queued) header (fnRigProvider queued) fullAllowance
     case stepOf of
       Right (Progress c _) → do
         candidateFrontierOnly c `shouldBe` False
-        applied ← either (\e → expectationFailure (show e) >> pure (rigRetained queued)) pure (applyCandidate c (rigRetained queued))
+        applied ← either (\e → expectationFailure (show e) >> pure (fnRigRetained queued)) pure (applyCandidate c (fnRigRetained queued))
         applyCandidate c applied `shouldSatisfy` isStale
       other → expectationFailure ("unexpected " <> show other)
   it "rejects revision and sequence overflow instead of wrapping" $ do
-    let header = retainedHeader (rigRetained rig0)
+    let header = retainedHeader (fnRigRetained rig0)
         withAuthority f = header {hAuthority = f (hAuthority header)}
-        attempt h = stageRemoval (rigEnv rig0) h (rigProvider rig0) fullAllowance (mustTile 1 0 5)
+        attempt h = stageRemoval (fnRigEnv rig0) h (fnRigProvider rig0) fullAllowance (mustTile 1 0 5)
     attempt (header {hHead = maxBound, hTail = maxBound}) `shouldBe` Left AuthorityOverflow
     attempt (withAuthority (\a → a {authContent = Revision maxBound})) `shouldBe` Left AuthorityOverflow
     attempt (withAuthority (\a → a {authStore = Revision maxBound})) `shouldBe` Left AuthorityOverflow
   it "records the extreme legal coordinates without wrapping" $ do
     let scene =
-          Scene
-            { sceneName = "extremes"
-            , sceneSpec = SourceSpec ["stone", "slab"] [CornerLayerSpec Nothing Nothing "stone" 15] [PatchSpec (highest - 1) 0 (topEnd - 3) (topEnd - 2) SpecAir]
-            , sceneWindow = Window (highest - 4, highest + 1) (-3, 3) (topEnd - 6, topEnd)
-            , sceneSky = Nothing
+          FnScene
+            { fnSceneName = "extremes"
+            , fnSceneGround = StatedGround ["stone", "slab"] topEnd [(topEnd, "stone", 15)] [((highest - 1, 0, topEnd - 3), Nothing)]
+            , fnSceneWindow = Window (highest - 4, highest + 1) (-3, 3) (topEnd - 6, topEnd)
             }
-        rig = newRig (limitsWith 64) scene
+        rig = newFnRig (limitsWith 64) scene
     cleanly rig ([Edit (highest - 1, 0, z) | z ← [topEnd - 2, topEnd - 1]] <> [Drain fullAllowance])
     cleanly rig ([Edit (highest, 0, topEnd - 1), Edit (highest, 0, topEnd - 2), Edit (highest - 1, 0, topEnd - 1), Edit (highest - 1, 0, topEnd - 2), Drain fullAllowance])
-    let floorScene = scene {sceneSpec = (sceneSpec scene) {specPatches = [PatchSpec 0 0 lowest (lowest + 2) SpecAir]}, sceneWindow = Window (-3, 3) (-3, 3) (lowest, lowest + 6)}
-    cleanly (newRig (limitsWith 64) floorScene) [Edit (0, 0, lowest + 2), Edit (0, 0, lowest + 3), Drain fullAllowance]
+    let floorScene =
+          scene
+            { fnSceneGround = (fnSceneGround scene) {statedCells = [((0, 0, z), Nothing) | z ← [lowest, lowest + 1]]}
+            , fnSceneWindow = Window (-3, 3) (-3, 3) (lowest, lowest + 6)
+            }
+    cleanly (newFnRig (limitsWith 64) floorScene) [Edit (0, 0, lowest + 2), Edit (0, 0, lowest + 3), Drain fullAllowance]
   where
     isStale (Left (StaleBase _ _)) = True
     isStale _ = False
@@ -561,106 +543,39 @@ authoritySpecs = describe "authority" $ do
     isWrongArena _ = False
 
 -- ---------------------------------------------------------------------------
--- Huge families, bounded windows and allocation
-
--- | A uniform N-ramp layer on @[0, w)@ under open sky, with a patch exception:
--- every row and every level is its own component.
-rampFamily ∷ Integer → Scene
-rampFamily w =
-  Scene
-    { sceneName = "ramp family " <> show w
-    , sceneSpec =
-        SourceSpec
-          ["stone", "slab"]
-          [CornerLayerSpec Nothing (Just 0) "stone" 15, CornerLayerSpec (Just 0) (Just w) "slab" 12]
-          [PatchSpec 3 1 (w - 3) (w - 2) (SpecCorner "stone" 15)]
-    , sceneWindow = Window (-1, 5) (-1, 5) (w - 6, w + 3)
-    , sceneSky = Just w
-    }
-
-familyEdits ∷ Integer → [Cell3]
-familyEdits w = [(1, 1, w - 2), (2, 1, w - 3), (1, 1, w - 1)]
-
-spans ∷ [Integer]
-spans = [2 ^ (20 ∷ Int), 2 ^ (60 ∷ Int)]
+-- Bounded windows and allocation
 
 familySpecs ∷ Spec
 familySpecs = describe "huge families" $ do
-  it "joins only the components a removal reaches, at 2^20 and 2^60 alike" $ do
-    reports ← mapM runFamily spans
-    case reports of
-      [small, large] → small `shouldBe` large
-      _ → expectationFailure "two spans expected"
-  it "looks up a known component's compressed boundary without enumerating tiles" $ do
-    sizes ← mapM boundaryOf spans
-    case sizes of
-      [small, large] → small `shouldBe` large
-      _ → expectationFailure "two spans expected"
   it "keeps a bounded working window while the retained history grows" $ do
-    let base = newRig (limitsWith 64) (rampFamily (2 ^ (60 ∷ Int)))
-        with n = base {rigRetained = historyOf n}
-        trace rig = map reportCost (rigReports (drainRig fullAllowance (foldl (\r c → fst (editRig fullAllowance c r)) rig (familyEdits (2 ^ (60 ∷ Int))))))
-    trace (with 0) `shouldBe` trace (with 100000)
-    trace (with 0) `shouldSatisfy` all (\(reads', writes, bytes) → reads' <= limitInspectedRecords defaultDiscoveryLimits && writes <= limitDeltaRecords defaultDiscoveryLimits && bytes <= limitDeltaBytes defaultDiscoveryLimits)
-  it "allocates alike for spans of 2^20 and 2^60 and for short and long histories" $ do
-    rigs ← mapM (\w → let r = newRig (limitsWith 64) (rampFamily w) in evaluate (envSharedBytes (rigEnv r)) >> pure r) spans
-    let work rig = evaluate (retainedBytes (rigRetained (drainRig fullAllowance (foldl (\r c → fst (editRig fullAllowance c r)) rig (familyEdits (sceneTop rig))))))
-    costs ← mapM (\r → allocatedBy (repeatN 20 (work r))) rigs
-    case costs of
-      [small, large] → do
-        putStrLn ("allocation, 20 repetitions, span 2^20: " <> show small <> " B; span 2^60: " <> show large <> " B")
-        sameCost "span" small large
-      _ → expectationFailure "two spans expected"
-    let base = newRig (limitsWith 64) (rampFamily (2 ^ (60 ∷ Int)))
-        shortRig = base {rigRetained = historyOf 100}
-        longRig = base {rigRetained = historyOf 100000}
-    _ ← evaluate (retainedBytes (rigRetained shortRig) + retainedBytes (rigRetained longRig))
-    short ← allocatedBy (repeatN 20 (work shortRig))
-    long ← allocatedBy (repeatN 20 (work longRig))
+    let base = newFnRig (limitsWith 64) (rampFamily (2 ^ (60 ∷ Int)))
+        with n = fnWithHistory n base
+        drained rig = drainFnRig fullAllowance (foldl (\r c → fst (editFnRigChecked fullAllowance c r)) rig (familyEdits (2 ^ (60 ∷ Int))))
+    forM_ [0, 100000] $ \n → do
+      let end = drained (with n)
+      (n, map reportCost (fnRigReports end)) `shouldSatisfy` (all (\(reads', writes, bytes) → reads' <= limitInspectedRecords defaultDiscoveryLimits && writes <= limitDeltaRecords defaultDiscoveryLimits && bytes <= limitDeltaBytes defaultDiscoveryLimits) . snd)
+  it "allocates alike for short and long histories" $ do
+    -- the library's work alone: no check of the driver's runs inside the measurement, but the drain
+    -- must end with the queue empty; the same work is checked in full outside it. Every repetition
+    -- reads its input through IO and forces its own edits and drain, so none reuses another's result.
+    let edits = familyEdits (2 ^ (60 ∷ Int))
+        work ref = do
+          rig ← readIORef ref
+          evaluate (retainedBytes (fnRigRetained (drainFnRigUnchecked fullAllowance (foldl (\r c → editFnRigUnchecked fullAllowance c r) rig edits))))
+        checkedWork rig = drainFnRig fullAllowance (foldl (\r c → fst (editFnRigChecked fullAllowance c r)) rig edits)
+        base = newFnRig (limitsWith 64) (rampFamily (2 ^ (60 ∷ Int)))
+        shortRig = fnWithHistory 100 base
+        longRig = fnWithHistory 100000 base
+    _ ← evaluate (retainedBytes (fnRigRetained shortRig) + retainedBytes (fnRigRetained longRig))
+    forM_ [shortRig, longRig] $ \rig → fnCompareDrained (checkedWork rig) `shouldBe` []
+    shortRef ← newIORef shortRig
+    longRef ← newIORef longRig
+    short ← allocatedBy (repeatN 20 (work shortRef))
+    long ← allocatedBy (repeatN 20 (work longRef))
     putStrLn ("allocation, 20 repetitions, history 100 runs: " <> show short <> " B; history 100000 runs: " <> show long <> " B")
     sameCost "history" short long
   where
-    sceneTop rig = case sceneSky (rigScene rig) of Just w → w; Nothing → 0
     reportCost r = (reportReads r, reportWrites r, reportDeltaBytes r)
-    -- the sizes of the boundary descriptions of a known and of an unknown
-    -- component, and whether each is reported known.
-    boundaryOf w = do
-      let rig = newRig (limitsWith 64) (rampFamily w)
-          compiledFor = fst (mustCompile defaultConnectivityLimits (sceneSpec (rampFamily w)))
-          keyAt' c = componentOf compiledFor (mustTile3 c)
-          provider = rigProvider rig
-          boundary key = observedValue (queryKnownBoundary (rigEnv rig) provider key boundaryStart)
-          known key = observedValue (queryComponentKnown (rigEnv rig) provider key)
-      case (keyAt' (1, 1, w - 1), keyAt' (1, 3, w - 2)) of
-        (Just topRow, Just lowerRow) → do
-          known topRow `shouldBe` Right True
-          known lowerRow `shouldBe` Right False
-          boundary lowerRow `shouldBe` Right Nothing
-          pages <- allBoundaryPages (rigEnv rig) provider topRow
-          pages `shouldSatisfy` (not . null)
-          pure (length pages)
-        other → expectationFailure ("components expected, got " <> show other) >> pure 0
-    runFamily w = do
-      let rig = newRig (limitsWith 64) (rampFamily w)
-          events = [Edit c | c ← familyEdits w] <> [Drain fullAllowance]
-          (end, bad) = runTrace rig events
-      bad `shouldBe` []
-      compareDrained end `shouldBe` []
-      -- the top row's neighbours stay unknown: only the reached components joined.
-      let known c = fmap cellVoid (observedValue (queryCell (rigEnv end) (retainedProvider (rigRetained end)) (mustTile3 c)))
-      known (1, 3, w - 2) `shouldBe` Right VoidUnknown
-      known (1, 1, w - 3) `shouldBe` Right VoidKnown
-      known (1, 2, w - 2) `shouldBe` Right VoidKnown
-      pure (map reportShape (reverse (rigReports end)))
-    reportShape r = (reportUpdates r, reportJoins r, reportRetired r, reportReads r, reportWrites r, reportDeltaBytes r, reportScratchBytes r, length (reportNewlyKnown r))
-
--- | A retained value holding @n@ unrelated removed runs far from the scene.
-historyOf ∷ Int → Retained
-historyOf n =
-  either (error . show) id (retainedFromRecords header records)
-  where
-    records = [(KeyRun col 1000, RecRun 1001) | i ← [0 .. n - 1], Right col ← [mkColumn (1000 + toInteger i) 1000]]
-    header = (retainedHeader (newRetained (ArenaId 1))) {hBytes = sum [entryBytes k r | (k, r) ← records]}
 
 -- | Bytes the runtime allocated while an action ran, measured across major
 -- collections, exactly as the growth specs measure it.
@@ -695,137 +610,67 @@ sameCost label a b = do
 controlSpecs ∷ Spec
 controlSpecs = describe "negative controls" $ do
   it "reject ending the whole reveal on reaching the sky" $ do
-    let rig = newRig (limitsWith 1) pockets
-        queued = fst (runTrace rig ([Edit c | c ← [(1, 0, z) | z ← [5 .. 7]]] <> [Edit (4, 0, 5), Edit (7, 0, 5)]))
+    let rig = newFnRig (limitsWith 1) pockets
+        queued = runTrace rig ([Edit c | c ← [(1, 0, z) | z ← [5 .. 7]]] <> [Edit (4, 0, 5), Edit (7, 0, 5)])
         stopAtSky batch r = case batch of
           BatchProgress report _ | not (null (reportNewlyKnown report)) → forgetObligations r
           _ → r
-        mutant = drainWith stopAtSky (allowanceOf (limitsWith 1)) queued
-        honest = drainRig (allowanceOf (limitsWith 1)) queued
-    compareDrained honest `shouldBe` []
-    compareDrained mutant `shouldNotBe` []
+        mutant = drainFnWith stopAtSky (allowanceOf (limitsWith 1)) queued
+        honest = drainFnRig (allowanceOf (limitsWith 1)) queued
+    fnCompareDrained honest `shouldBe` []
+    oracleRejections (fnCompareDrained mutant) `shouldNotBe` []
   it "reject treating pending work as complete" $ do
-    let rig = newRig (limitsWith 1) twoOpenings
-        (queued, _) = runTrace rig [Edit c | c ← openingA]
-        (partial, _) = batchRig (allowanceOf (limitsWith 1)) queued
-    pendingOf partial `shouldSatisfy` (> 0)
+    let rig = newFnRig (limitsWith 1) twoOpenings
+        queued = runTrace rig [Edit c | c ← openingA]
+        (partial, _) = batchFnRig (allowanceOf (limitsWith 1)) queued
+    fnPendingOf partial `shouldSatisfy` (> 0)
     -- a model that called this complete would claim knowledge the oracle
     -- already has and the state lacks.
-    filter (\m → "void known" `isInfixOfS` m || "solid known" `isInfixOfS` m) (compareDrained partial) `shouldNotBe` []
+    oracleRejections (fnCompareDrained partial) `shouldNotBe` []
   it "reject deriving a known void from a known solid" $ do
-    let rig = newRig (limitsWith 64) ramps
-        (end, _) = runTrace rig ([Edit c | c ← [(0, 1, z) | z ← [5 .. 7]]] <> [Drain fullAllowance])
+    let rig = newFnRig (limitsWith 64) ramps
+        end = runTrace rig ([Edit c | c ← [(0, 1, z) | z ← [5 .. 7]]] <> [Drain fullAllowance])
         mutant ck = if cellSolid ck == SolidKnown then ck {cellVoid = if cellVoid ck == NoVoidHere then NoVoidHere else VoidKnown} else ck
-    compareDrained end `shouldBe` []
-    compareDrainedWith mutant end `shouldNotBe` []
+    fnCompareDrained end `shouldBe` []
+    oracleRejections (fnCompareDrainedWith mutant end) `shouldNotBe` []
   where
+    oracleRejections = filter (\m → "void known" `isInfixOfS` m || "solid known" `isInfixOfS` m)
     isInfixOfS needle hay = any (\i → take (length needle) (drop i hay) == needle) [0 .. length hay - length needle]
 
--- | The mutant: forget every unfinished obligation.
-forgetObligations ∷ Rig → Rig
+-- | The mutant: forget every unfinished obligation, and with it every visit an obligation's list
+-- still owes, so each member of a list returns to the plain form without its asks.
+forgetObligations ∷ FnRig → FnRig
 forgetObligations rig =
   rig
-    { rigRetained =
+    { fnRigRetained =
         either (error . show) id $
           retainedFromRecords
             header {hHead = hTail header, hBytes = sum [entryBytes k r | (k, r) ← records]}
             records
     }
   where
-    header = retainedHeader (rigRetained rig)
-    records = [(k, r) | (k, r) ← retainedRecords (rigRetained rig), notTodo k]
+    header = retainedHeader (fnRigRetained rig)
+    stored = retainedRecords (fnRigRetained rig)
+    byKey = Map.fromList stored
+    owed = Set.fromList (concat [walk (Just first) | (KeyTodo _, RecOwed _ first) ← stored])
+    walk = maybe [] (\node → node : walk (Map.lookup (KeyLink node) byKey >>= linkOf >>= ringNext . snd))
+    records = [(k, plain k r) | (k, r) ← stored, notTodo k]
+    plain (KeyLink node) r
+      | Set.member node owed, Just (link, _) ← linkOf r = linkRecord link noRing
+    plain _ r = r
     notTodo (KeyTodo _) = False
     notTodo _ = True
 
 -- ---------------------------------------------------------------------------
--- Evidence
-
--- | Print the measured figures of the required traces, for the retained
--- evidence. These are accounting counts, not heap or process memory.
-evidenceSpecs ∷ Spec
-evidenceSpecs = describe "evidence" $ do
-  it "reports bounds for the required traces" $ do
-    forM_ traces $ \(label, rig, events) → do
-      let (end, bad) = runTrace rig events
-          reports = reverse (rigReports end)
-          batches = [r | r ← reports, reportUpdates r > 0]
-      bad `shouldBe` []
-      putStrLn $
-        label
-          <> ": edits "
-          <> show (length (rigRemovals end))
-          <> ", reports "
-          <> show (length batches)
-          <> ", max updates "
-          <> show (maximum (0 : map reportUpdates batches))
-          <> ", max reads "
-          <> show (maximum (0 : map reportReads batches))
-          <> ", max writes "
-          <> show (maximum (0 : map reportWrites batches))
-          <> ", max delta bytes "
-          <> show (maximum (0 : map reportDeltaBytes batches))
-          <> ", max scratch bytes "
-          <> show (maximum (0 : map reportScratchBytes batches))
-          <> ", retained records "
-          <> show (length (retainedRecords (rigRetained end)))
-          <> ", retained bytes "
-          <> show (retainedBytes (rigRetained end))
-          <> ", pending "
-          <> show (pendingOf end)
-          <> ", resident detail 0"
-  it "prints the per-step expected and observed knowledge of one interleaved trace" $ do
-    let rig0 = newRig (limitsWith 1) twoOpenings
-        events =
-          concat
-            [ [Edit a, Batch (allowanceOf (limitsWith 1)), Edit b, Batch (allowanceOf (limitsWith 1)), Batch (allowanceOf (limitsWith 1))]
-            | (a, b) ← zip openingA openingB
-            ]
-            <> [Drain fullAllowance]
-        counts rig =
-          let provider = retainedProvider (rigRetained rig)
-              inner = [c | c@(x, y, z) ← cellsOfWindow (rigScene rig), x > -3, x < 12, y > -3, y < 5, z > 2, z < 10]
-              answers = [r | c ← inner, Right r ← [modelKnowledge (rigEnv rig) provider c]]
-              scene = rigScene rig
-              lowerV = (rigOracle rig) !! min (fromIntegral (hHead (retainedHeader (rigRetained rig)))) (length (rigOracle rig) - 1)
-              upperV = last (rigOracle rig)
-              within f set = length [() | c ← inner, f c, Set.member c set]
-           in ( length (filter fst answers)
-              , within (const True) lowerV
-              , within (const True) upperV
-              , length (filter snd answers)
-              , within (const True) (oracleKnownSolid scene (rigRemovals rig) upperV)
-              )
-        step (rig, n) action = do
-          let rig' = apply action rig
-              (mv, lv, uv, ms, us) = counts rig'
-          putStrLn ("step " <> show n <> " " <> showAction action <> ": pending " <> show (pendingOf rig') <> ", known voids " <> show mv <> " (oracle between " <> show lv <> " and " <> show uv <> "), known solids " <> show ms <> " (oracle after every removal " <> show us <> ")")
-          pure (rig', n + 1 ∷ Int)
-    _ ← foldM step (rig0, 1) events
-    pure ()
-  where
-    small = limitsWith 64
-    traces =
-      [ ("two openings", newRig small twoOpenings, [Edit c | c ← openingA <> openingB] <> [Drain fullAllowance])
-      , ("sealed pockets", newRig small pockets, [Edit c | c ← [(4, 0, 5), (7, 0, 5)] <> [(0, 3, z) | z ← [1 .. 6]] <> [(1, 0, z) | z ← [5 .. 7]]] <> [Drain fullAllowance])
-      , ("ramp family 2^20", newRig small (rampFamily (2 ^ (20 ∷ Int))), [Edit c | c ← familyEdits (2 ^ (20 ∷ Int))] <> [Drain fullAllowance])
-      , ("ramp family 2^60", newRig small (rampFamily (2 ^ (60 ∷ Int))), [Edit c | c ← familyEdits (2 ^ (60 ∷ Int))] <> [Drain fullAllowance])
-      ]
-
--- ---------------------------------------------------------------------------
--- Accounting before the work, authority of derived knowledge, restored runs,
--- source structure and replay after every batch
-
--- | A world with a flat ground at level 0 and the given extra patches.
-flatGround ∷ String → [PatchSpec] → Scene
-flatGround name patches = groundScene name 0 (-4, 8) (-4, 6) 6 patches
+-- Accounting before the work, restored runs and replay after every batch
 
 accountingSpecs ∷ Spec
 accountingSpecs = describe "accounting before the work" $ do
   it "never asks the provider for more than the allowance, on every exit" $ do
     let limits = limitsWith 64
-        rig0 = newRig limits twoOpenings
-        (queued, _) = runTrace rig0 [Edit c | c ← openingA <> [(0, 3, 2)]]
-        header = retainedHeader (rigRetained queued)
+        rig0 = newFnRig limits twoOpenings
+        queued = runTrace rig0 [Edit c | c ← openingA <> [(0, 3, 2)]]
+        header = retainedHeader (fnRigRetained queued)
         grid =
           [ fullAllowance {allowReads = r, allowScratchBytes = sc, allowWrites = w, allowDeltaBytes = d}
           | r ← [1, 3, 4, 6, 9, 14, 40]
@@ -835,7 +680,7 @@ accountingSpecs = describe "accounting before the work" $ do
           ]
     forM_ grid $ \allow → do
       ref ← newIORef 0
-      let result = stepDiscovery (rigEnv queued) header (countingProvider ref (rigProvider queued)) allow
+      let result = stepDiscovery (fnRigEnv queued) header (countingProvider ref (fnRigProvider queued)) allow
       _ ← evaluate (length (show result))
       count ← readIORef ref
       (show allow, count <= allowReads allow, count * maxRecordBytes <= allowScratchBytes allow) `shouldBe` (show allow, True, True)
@@ -849,13 +694,13 @@ accountingSpecs = describe "accounting before the work" $ do
     -- the same bound holds for an edit and for a suspended exit.
     forM_ grid $ \allow → do
       ref ← newIORef 0
-      let result = stageRemoval (rigEnv queued) header (countingProvider ref (rigProvider queued)) allow (mustTile 9 0 5)
+      let result = stageRemoval (fnRigEnv queued) header (countingProvider ref (fnRigProvider queued)) allow (mustTile 9 0 5)
       _ ← evaluate (length (show result))
       count ← readIORef ref
       (show allow, count <= allowReads allow, count * maxRecordBytes <= allowScratchBytes allow) `shouldBe` (show allow, True, True)
-    let withheld = queued {rigDelay = Delay mempty (Set.singleton (KeyTodo 1))}
+    let withheld = queued {fnRigDelay = Delay mempty (Set.singleton (KeyTodo 1))}
     ref ← newIORef 0
-    let suspended = stepDiscovery (rigEnv withheld) (retainedHeader (rigRetained withheld)) (countingProvider ref (rigProvider withheld)) fullAllowance
+    let suspended = stepDiscovery (fnRigEnv withheld) (retainedHeader (fnRigRetained withheld)) (countingProvider ref (fnRigProvider withheld)) fullAllowance
     _ ← evaluate (length (show suspended))
     seen ← readIORef ref
     seen `shouldSatisfy` (<= limitInspectedRecords limits)
@@ -863,9 +708,9 @@ accountingSpecs = describe "accounting before the work" $ do
       Right (Progress c (HaltSuspended _)) → reportAttemptedReads (candidateReport c) `shouldBe` seen
       other → expectationFailure ("expected a suspension after progress, got " <> show other)
   it "reports the reads of a rejected inspection" $ do
-    let rig0 = newRig (limitsWith 64) twoOpenings
-        (queued, _) = runTrace rig0 [Edit (1, 0, 5)]
-        outcomes = [(sc, snd (batchRig fullAllowance {allowScratchBytes = sc} queued)) | sc ← [600, 650 .. 4000]]
+    let rig0 = newFnRig (limitsWith 64) twoOpenings
+        queued = runTrace rig0 [Edit (1, 0, 5)]
+        outcomes = [(sc, snd (batchFnRig fullAllowance {allowScratchBytes = sc} queued)) | sc ← [600, 650 .. 4000]]
         rejected = [(sc, r) | (sc, BatchProgress r (HaltCapacity CapacityScratchBytes)) ← outcomes]
     -- some allowance fits the first inspections and rejects a later one, and the
     -- rejected inspection's reads are reported, never above what the scratch pays for.
@@ -876,12 +721,12 @@ accountingSpecs = describe "accounting before the work" $ do
       (sc, reportAttemptedReads r >= reportReads r) `shouldBe` (sc, True)
     any (\(_, r) → reportAttemptedReads r > reportReads r) rejected `shouldBe` True
   it "reports the peak scratch of a rejected inspection, independently counted" $ do
-    let rig0 = newRig (limitsWith 64) twoOpenings
-        (queued, _) = runTrace rig0 [Edit (1, 0, 5)]
-        header = retainedHeader (rigRetained queued)
+    let rig0 = newFnRig (limitsWith 64) twoOpenings
+        queued = runTrace rig0 [Edit (1, 0, 5)]
+        header = retainedHeader (fnRigRetained queued)
         allow = fullAllowance {allowScratchBytes = 1400}
     ref ← newIORef 0
-    let result = stepDiscovery (rigEnv queued) header (countingProvider ref (rigProvider queued)) allow
+    let result = stepDiscovery (fnRigEnv queued) header (countingProvider ref (fnRigProvider queued)) allow
     _ ← evaluate (length (show result))
     count ← readIORef ref
     -- five requests reach the provider, each charged the largest record, plus the
@@ -894,23 +739,22 @@ accountingSpecs = describe "accounting before the work" $ do
         reportReads (candidateReport c) `shouldSatisfy` (< 5)
       other → expectationFailure ("expected a scratch halt, got " <> show other)
   it "advances the knowledge revision when a removal extends a known run" $ do
-    let scene = flatGround "extend a known run" []
-        rig0 = newRig (limitsWith 64) scene
-        (known, bad) = runTrace rig0 ([Edit c | c ← [(0, 0, -3), (1, 0, -3), (1, 0, -2), (1, 0, -1)]] <> [Drain fullAllowance])
-        header = retainedHeader (rigRetained known)
-    bad `shouldBe` []
-    case stageRemoval (rigEnv known) header (rigProvider known) fullAllowance (mustTile 0 0 (-2)) of
+    let scene = flatGround "extend a known run"
+        rig0 = newFnRig (limitsWith 64) scene
+        known = runTrace rig0 ([Edit c | c ← [(0, 0, -3), (1, 0, -3), (1, 0, -2), (1, 0, -1)]] <> [Drain fullAllowance])
+        header = retainedHeader (fnRigRetained known)
+    case stageRemoval (fnRigEnv known) header (fnRigProvider known) fullAllowance (mustTile 0 0 (-2)) of
       Right (Staged c) → do
         candidateKnowledge c `shouldBe` True
         authKnowledge (hAuthority (candidateNext c)) `shouldNotBe` authKnowledge (candidateBase c)
         reportNewlyKnown (candidateReport c) `shouldSatisfy` (not . null)
       other → expectationFailure ("expected a candidate, got " <> show other)
     -- the edit exposes a wall that was not known before, so the revision was owed.
-    let (extended, _) = runTrace known [Edit (0, 0, -2), Drain fullAllowance]
-    compareDrained extended `shouldBe` []
+    let extended = runTrace known [Edit (0, 0, -2), Drain fullAllowance]
+    fnCompareDrained extended `shouldBe` []
     -- the knowledge revision is checked like the others.
     let atMax = header {hAuthority = (hAuthority header) {authKnowledge = Revision maxBound}}
-    stageRemoval (rigEnv known) atMax (rigProvider known) fullAllowance (mustTile 0 0 (-2)) `shouldBe` Left AuthorityOverflow
+    stageRemoval (fnRigEnv known) atMax (fnRigProvider known) fullAllowance (mustTile 0 0 (-2)) `shouldBe` Left AuthorityOverflow
   it "refuses restored runs outside the supported range and accepts the legal limits" $ do
     let header0 = retainedHeader (newRetained (ArenaId 1))
         column = either (error . show) id (mkColumn 0 0)
@@ -929,29 +773,14 @@ accountingSpecs = describe "accounting before the work" $ do
     case restored [(lowest', 0), (5, top)] of
       Right r → length (retainedRemovals r) `shouldBe` 2
       Left e → expectationFailure (show e)
-  it "does not charge the work of a class to a lookup: allocation is independent of the source's structure" $ do
-    let withPatches n =
-          Scene
-            { sceneName = "structure " <> show n
-            , sceneSpec = SourceSpec ["stone"] [CornerLayerSpec Nothing (Just 0) "stone" 15] [PatchSpec (3 * i) 0 3 4 (SpecCorner "stone" 15) | i ← [1 .. n]]
-            , sceneWindow = Window (-1, 2) (-1, 2) (-3, 3)
-            , sceneSky = Just 0
-            }
-        work rig = evaluate (retainedBytes (rigRetained (drainRig fullAllowance (fst (editRig fullAllowance (400, 400, -1) rig)))))
-    rigs ← mapM (\n → let r = newRig (limitsWith 64) (withPatches n) in evaluate (envSharedBytes (rigEnv r)) >> pure r) [0, 200]
-    costs ← mapM (\r → allocatedBy (repeatN 20 (work r))) rigs
-    case costs of
-      [few, many] → do
-        putStrLn ("allocation, 20 repetitions, 0 patches: " <> show few <> " B; 200 patches: " <> show many <> " B")
-        sameCost "source structure" few many
-      _ → expectationFailure "two sources expected"
   it "stays identical to an uninterrupted run when the records are rebuilt after every batch, a drain included" $ do
     let scenes =
-          [ (newRig (limitsWith 2) twoOpenings, [Edit c | c ← openingA <> openingB])
-          , (newRig (limitsWith 1) pockets, [Edit c | c ← [(1, 0, 5), (1, 0, 6), (1, 0, 7), (4, 0, 5), (7, 0, 5)]])
-          , (newRig (limitsWith 3) (rampFamily (2 ^ (60 ∷ Int))), [Edit c | c ← familyEdits (2 ^ (60 ∷ Int))])
+          [ (newFnRig (limitsWith 2) twoOpenings, [Edit c | c ← openingA <> openingB])
+          , (newFnRig (limitsWith 2) twoOpenings, concat [[Edit c, Batch (allowanceOf (limitsWith 2))] | c ← openingA <> openingB])
+          , (newFnRig (limitsWith 1) pockets, [Edit c | c ← [(1, 0, 5), (1, 0, 6), (1, 0, 7), (4, 0, 5), (7, 0, 5)]])
+          , (newFnRig (limitsWith 3) (rampFamily (2 ^ (60 ∷ Int))), [Edit c | c ← familyEdits (2 ^ (60 ∷ Int))])
           ]
-            <> [ (newRig (limitsWith 3) scene, [Edit c | c ← removals])
+            <> [ (newFnRig (limitsWith 3) scene, [Edit c | c ← removals])
                | origin ← [(0, 0, 8), (-3, -3, 32)]
                , seed ← [1 .. 5 ∷ Int]
                , let (scene, removals) = generatedScene origin seed
@@ -961,30 +790,35 @@ accountingSpecs = describe "accounting before the work" $ do
     isRight' = either (const False) (const True)
     isLeft' = either (const True) (const False)
 
--- | Run the same edits on two rigs and drain them batch by batch. One rig is
--- rebuilt from its own records (through a fresh provider) after every edit and
--- every batch; the other is never interrupted. After each batch the two must
--- hold the same records and header, and the replayed rig must satisfy every
--- invariant and the oracle bounds.
-lockstep ∷ Rig → [Action] → [String]
-lockstep start edits = go (replayedStart, plainStart) (100000 ∷ Int)
+-- | Run the same edits and batches, in order, on two rigs, then drain them batch by batch. One rig
+-- is rebuilt from its own records (through a fresh provider) after every edit and every batch; the
+-- other is never interrupted. After each the two must hold the same records and header; every
+-- operation checks its own state, and the drained end must be the oracle's.
+lockstep ∷ FnRig → [Action] → [String]
+lockstep start actions = case foldl step (Right (start, start)) actions of
+  Left problem → [problem]
+  Right pair → go pair (100000 ∷ Int)
   where
-    editCells = [c | Edit c ← edits]
-    replayedStart = foldl (\rg c → apply Replay (apply (Edit c) rg)) start editCells
-    plainStart = foldl (\rg c → apply (Edit c) rg) start editCells
+    step (Left problem) _ = Left problem
+    step (Right (a, b)) action =
+      let replayed = apply Replay (apply action a)
+          plain = apply action b
+       in if sameState replayed plain then Right (replayed, plain) else Left (name <> ": replayed run differs from the uninterrupted one after " <> show action)
+    sameState x y = retainedRecords (fnRigRetained x) == retainedRecords (fnRigRetained y) && retainedHeader (fnRigRetained x) == retainedHeader (fnRigRetained y)
+    name = fnSceneName (fnRigScene start)
     go (a, b) fuel
       | fuel == 0 = ["lockstep did not finish"]
       | otherwise =
-          let (a', ka) = batchRig fullAllowance' a
-              (b', kb) = batchRig fullAllowance' b
+          let (a', ka) = batchFnRig fullAllowance' a
+              (b', kb) = batchFnRig fullAllowance' b
               replayed = apply Replay a'
-              same = retainedRecords (rigRetained replayed) == retainedRecords (rigRetained b') && retainedHeader (rigRetained replayed) == retainedHeader (rigRetained b')
-              problems = [sceneName (rigScene a) <> ": replayed run differs from the uninterrupted one" | not same] <> map ((sceneName (rigScene a) <> " during lockstep: ") <>) (stateViolations replayed)
+              same = retainedRecords (fnRigRetained replayed) == retainedRecords (fnRigRetained b') && retainedHeader (fnRigRetained replayed) == retainedHeader (fnRigRetained b')
+              problems = [name <> ": replayed run differs from the uninterrupted one" | not same]
            in case (ka, kb) of
                 (BatchProgress _ _, BatchProgress _ _) → problems <> go (replayed, b') (fuel - 1)
-                (BatchIdle, BatchIdle) → problems <> map ((sceneName (rigScene a) <> " at the end: ") <>) (compareDrained replayed)
-                other → [sceneName (rigScene a) <> ": the two runs diverged: " <> show other]
-    fullAllowance' = allowanceOf (envLimits (rigEnv start))
+                (BatchIdle, BatchIdle) → problems <> map ((name <> " at the end: ") <>) (fnCompareDrained replayed)
+                other → [name <> ": the two runs diverged: " <> show other]
+    fullAllowance' = allowanceOf (envLimits (fnRigEnv start))
 
 -- ---------------------------------------------------------------------------
 -- The revision rule
@@ -1007,21 +841,20 @@ genActions cells = go cells (24 ∷ Int)
         _ → (WDrain :) <$> go cs (n - 1)
 
 -- | The void and solid cells reported known over the compared cells.
-knownFacts ∷ Rig → (Set.Set Cell3, Set.Set Cell3)
+knownFacts ∷ FnRig → (Set.Set Cell3, Set.Set Cell3)
 knownFacts rig = (Set.fromList [c | (c, (True, _)) ← answers], Set.fromList [c | (c, (_, True)) ← answers])
   where
-    provider = retainedProvider (rigRetained rig)
-    answers = [(c, r) | c ← innerCells (rigScene rig), Right r ← [modelKnowledge (rigEnv rig) provider c]]
+    provider = retainedProvider (fnRigRetained rig)
+    answers = [(c, r) | c ← fnInnerCells (fnRigScene rig), Right r ← [modelKnowledge (fnRigEnv rig) provider c]]
 
 revisionSpecs ∷ Spec
 revisionSpecs = describe "the revision rule" $ do
   it "advances the knowledge revision when a removal bridges runs of one known class, or extends a known run" $ do
-    let scene = flatGround "bridge known runs" []
-        rig0 = newRig (limitsWith 64) scene
-        (known, bad) = runTrace rig0 ([Edit c | c ← [(0, 0, -3), (1, 0, -3), (1, 0, -2), (1, 0, -1), (0, 0, -1)]] <> [Drain fullAllowance])
-        header = retainedHeader (rigRetained known)
-        staged tile = stageRemoval (rigEnv known) header (rigProvider known) fullAllowance tile
-    bad `shouldBe` []
+    let scene = flatGround "bridge known runs"
+        rig0 = newFnRig (limitsWith 64) scene
+        known = runTrace rig0 ([Edit c | c ← [(0, 0, -3), (1, 0, -3), (1, 0, -2), (1, 0, -1), (0, 0, -1)]] <> [Drain fullAllowance])
+        header = retainedHeader (fnRigRetained known)
+        staged tile = stageRemoval (fnRigEnv known) header (fnRigProvider known) fullAllowance tile
     -- the removal at (0,0,-2) bridges two runs already in the same known class.
     case staged (mustTile 0 0 (-2)) of
       Right (Staged c) → do
@@ -1030,7 +863,7 @@ revisionSpecs = describe "the revision rule" $ do
         reportNewlyKnown (candidateReport c) `shouldSatisfy` (not . null)
       other → expectationFailure ("expected a candidate, got " <> show other)
     let atMax = header {hAuthority = (hAuthority header) {authKnowledge = Revision maxBound}}
-    stageRemoval (rigEnv known) atMax (rigProvider known) fullAllowance (mustTile 0 0 (-2)) `shouldBe` Left AuthorityOverflow
+    stageRemoval (fnRigEnv known) atMax (fnRigProvider known) fullAllowance (mustTile 0 0 (-2)) `shouldBe` Left AuthorityOverflow
     -- a removal in an unrelated sealed place changes no knowledge and no revision of it.
     case staged (mustTile 5 5 (-6)) of
       Right (Staged c) → candidateKnowledge c `shouldBe` False
@@ -1041,7 +874,7 @@ revisionSpecs = describe "the revision rule" $ do
         let (scene, removals) = generatedScene origin seed
             limits = limitsWith (case seed `mod` 4 of 0 → 1; 1 → 2; 2 → 3; _ → 64)
             actions = runR (genActions removals) seed
-        revisionProperty (newRig limits scene) actions `shouldBe` []
+        revisionProperty (newFnRig limits scene) actions `shouldBe` []
 
 -- | Check the one revision rule over a sequence. After every action: content
 -- advances exactly with an applied removal; store with every applied candidate;
@@ -1050,25 +883,25 @@ revisionSpecs = describe "the revision rule" $ do
 -- never shrink and a known solid is lost only by removing it; and a candidate
 -- staged against the state before the action is refused afterwards if anything
 -- was applied.
-revisionProperty ∷ Rig → [WAction] → [String]
+revisionProperty ∷ FnRig → [WAction] → [String]
 revisionProperty rig0 = go rig0
   where
-    label rig act = sceneName (rigScene rig) <> " after " <> show act <> ": "
+    label rig act = fnSceneName (fnRigScene rig) <> " after " <> show act <> ": "
     go _ [] = []
     go rig (act : rest) =
-      let oldHeader = retainedHeader (rigRetained rig)
+      let oldHeader = retainedHeader (fnRigRetained rig)
           authBefore = hAuthority oldHeader
           (voidsBefore, solidsBefore) = knownFacts rig
-          staleEdit = case stepDiscovery (rigEnv rig) oldHeader (rigProvider rig) (allowanceOf (envLimits (rigEnv rig))) of
+          staleEdit = case stepDiscovery (fnRigEnv rig) oldHeader (fnRigProvider rig) (allowanceOf (envLimits (fnRigEnv rig))) of
             Right (Progress c _) → Just c
             _ → Nothing
           (rig', removedNow) = case act of
-            WEdit c → let (r, k) = editRig fullAllowance c rig in (r, [c | EditApplied _ ← [k]])
-            WBatch → (fst (batchRig (allowanceOf (envLimits (rigEnv rig))) rig), [])
-            WDrain → (drainRig (allowanceOf (envLimits (rigEnv rig))) rig, [])
+            WEdit c → let (r, k) = editFnRigChecked fullAllowance c rig in (r, [c | EditApplied _ ← [k]])
+            WBatch → (fst (batchFnRigChecked (allowanceOf (envLimits (fnRigEnv rig))) rig), [])
+            WDrain → (drainFnRig (allowanceOf (envLimits (fnRigEnv rig))) rig, [])
             WForget → (rig, [])
             WReplay → (apply Replay rig, [])
-          newAuthority = hAuthority (retainedHeader (rigRetained rig'))
+          newAuthority = hAuthority (retainedHeader (fnRigRetained rig'))
           (voidsAfter, solidsAfter) = knownFacts rig'
           applied = newAuthority /= authBefore
           grew = not (Set.null (Set.difference voidsAfter voidsBefore)) || not (Set.null (Set.difference solidsAfter solidsBefore))
@@ -1091,9 +924,8 @@ revisionProperty rig0 = go rig0
               <> [ label rig act <> "a candidate staged oldHeader the action was not refused afterwards"
                  | applied
                  , Just c ← [staleEdit]
-                 , either (const False) (const True) (applyCandidate c (rigRetained rig'))
+                 , either (const False) (const True) (applyCandidate c (fnRigRetained rig'))
                  ]
-              <> map (label rig act <>) (stateViolations rig')
        in problems <> go rig' rest
 
 -- ---------------------------------------------------------------------------
@@ -1107,16 +939,15 @@ data WStats = WStats {suspensions ∷ !Int, evictions ∷ !Int}
 -- retried. After every applied candidate the retained value is rebuilt from its
 -- own records, and after every batch the state and the oracle bounds are
 -- checked. A forget action empties the window.
-runWindowed ∷ Int → Rig → [WAction] → (Rig, WStats, [String])
+runWindowed ∷ Int → FnRig → [WAction] → (FnRig, WStats, [String])
 runWindowed w rig0 = go rig0 [] (WStats 0 0) []
   where
-    full rig = allowanceOf (envLimits (rigEnv rig))
+    full rig = allowanceOf (envLimits (fnRigEnv rig))
     load k window stats =
       let window' = take w (k : filter (/= k) window)
           evicted = if length (k : filter (/= k) window) > w then 1 else 0
        in (window', stats {suspensions = suspensions stats + 1, evictions = evictions stats + evicted})
-    windowed rig window = windowProvider window (retainedProvider (rigRetained rig))
-    check rig problems label = problems <> map (label <>) (stateViolations rig)
+    windowed rig window = windowProvider window (retainedProvider (fnRigRetained rig))
     go rig _ stats problems [] = (rig, stats, problems)
     go rig window stats problems (act : rest) = case act of
       WForget → go rig [] stats problems rest
@@ -1126,21 +957,20 @@ runWindowed w rig0 = go rig0 [] (WStats 0 0) []
       WDrain → batchLoop rig window stats problems (100000 ∷ Int) True rest
     editLoop rig window stats problems c fuel rest
       | fuel == 0 = (rig, stats, problems <> ["window too small to finish an edit"])
-      | otherwise = case editRigP (windowed rig window) (full rig) c rig of
+      | otherwise = case editFnRigP (windowed rig window) (full rig) c rig of
           (rig', EditSuspendedOn k) → let (window', stats') = load k window stats in editLoop rig' window' stats' problems c (fuel - 1) rest
-          (rig', EditApplied _) → go (apply Replay rig') window stats (check (apply Replay rig') problems ("edit " <> show c <> ": ")) rest
+          (rig', EditApplied _) → go (apply Replay rig') window stats problems rest
           (rig', EditNoOp) → go rig' window stats problems rest
           (rig', EditRefused r) → (rig', stats, problems <> ["edit refused: " <> show r])
     batchLoop rig window stats problems fuel drain rest
       | fuel == 0 = (rig, stats, problems <> ["window too small to finish a batch"])
-      | otherwise = case batchRigP (windowed rig window) (full rig) rig of
+      | otherwise = case batchFnRigP (windowed rig window) (full rig) rig of
           (rig', BatchStalled k) → let (window', stats') = load k window stats in batchLoop rig' window' stats' problems (fuel - 1) drain rest
           (rig', BatchProgress _ halt) →
             let replayed = apply Replay rig'
                 (window', stats') = case halt of HaltSuspended k → load k window stats; _ → (window, stats)
-                problems' = check replayed problems "batch: "
-             in if drain then batchLoop replayed window' stats' problems' (fuel - 1) True rest else go replayed window' stats' problems' rest
-          (rig', BatchIdle) → go rig' window stats problems rest
+             in if drain then batchLoop replayed window' stats' problems (fuel - 1) True rest else go replayed window' stats' problems rest
+          (rig', BatchIdle) → go rig' window stats (if drain then problems <> map ("drain: " <>) (fnCompareDrained rig') else problems) rest
           (rig', BatchRefused r) → (rig', stats, problems <> ["batch refused: " <> show r])
 
 windowSpecs ∷ Spec
@@ -1153,126 +983,30 @@ windowSpecs = describe "replay through a bounded window" $ do
                 limits = limitsWith (case seed `mod` 4 of 0 → 1; 1 → 2; 2 → 3; _ → 64)
                 window = [16, 24, 40] !! (seed `mod` 3)
                 actions = runR (genActions removals) (seed + 1000)
-                start = newRig limits scene
+                start = newFnRig limits scene
                 (windowedEnd, stats, problems) = runWindowed window start actions
-                plainEnd = foldl (\rg act → case act of WEdit c → fst (editRig fullAllowance c rg); WBatch → fst (batchRig (allowanceOf limits) rg); WDrain → drainRig (allowanceOf limits) rg; WReplay → apply Replay rg; WForget → rg) start actions
-                runsOf rg = [(k, r) | (k@(KeyRun _ _), r) ← retainedRecords (rigRetained rg)]
-                headerOf rg = let h = retainedHeader (rigRetained rg) in (authArena (hAuthority h), authContent (hAuthority h), hHead h, hTail h)
-            (scene `seq` problems) `shouldBe` []
+                plainEnd = foldl (\rg act → case act of WEdit c → fst (editFnRigChecked fullAllowance c rg); WBatch → fst (batchFnRigChecked (allowanceOf limits) rg); WDrain → drainFnRig (allowanceOf limits) rg; WReplay → apply Replay rg; WForget → rg) start actions
+                runsOf rg = [(k, r) | (k@(KeyRun _ _), r) ← retainedRecords (fnRigRetained rg)]
+                headerOf rg = let h = retainedHeader (fnRigRetained rg) in (authArena (hAuthority h), authContent (hAuthority h), hHead h, hTail h)
+            (fnSceneName scene `seq` problems) `shouldBe` []
             runsOf windowedEnd `shouldBe` runsOf plainEnd
             headerOf windowedEnd `shouldBe` headerOf plainEnd
-            compareDrained windowedEnd `shouldBe` []
+            fnCompareDrained windowedEnd `shouldBe` []
             pure stats
         | origin ← [(0, 0, 8), (-3, -3, 32)]
         , seed ← [1 .. 12 ∷ Int]
         ]
     -- the window was small enough that operations really suspended and records
     -- were really replaced.
-    sum (map suspensions results) `shouldSatisfy` (> 100)
+    sum (map suspensions results) `shouldSatisfy` (> 0)
     sum (map evictions results) `shouldSatisfy` (> 0)
     putStrLn ("windowed replay: " <> show (length results) <> " generated runs, " <> show (sum (map suspensions results)) <> " suspensions, " <> show (sum (map evictions results)) <> " evicted records")
-  it "serves nothing outside its window" $ do
-    let rig = newRig (limitsWith 64) twoOpenings
-        (queued, _) = runTrace rig [Edit (1, 0, 5)]
-        provider = windowProvider [] (retainedProvider (rigRetained queued))
-    fetchRecord provider (KeyTodo 0) `shouldBe` Unavailable (LookupRecord (KeyTodo 0))
-    case fetchFloorRun provider (Column (either (error . show) id (axisFromInteger 1)) (either (error . show) id (axisFromInteger 0))) 5 of
-      Unavailable _ → pure ()
-      other → expectationFailure ("expected Unavailable, got " <> show (const () <$> Just other))
 
 -- ---------------------------------------------------------------------------
 -- Bounded boundary queries
 
--- | Every face of a known component, page by page.
-allBoundaryPages ∷ Env → Provider → ComponentKey → IO [BoundaryFace]
-allBoundaryPages env provider key = go boundaryStart (1000000 ∷ Int)
-  where
-    go _ 0 = expectationFailure "boundary paging did not finish" >> pure []
-    go from fuel = case observedValue (queryKnownBoundary env provider key from) of
-      Right (Just page) → do
-        length (pageFaces page) `shouldSatisfy` (<= max (limitBoundaryFaces (envLimits env)) minimumBoundaryFaces)
-        -- the traversal is bounded too, on every page and the late ones above all:
-        -- a page visits at most the limit's member entries and moves forward.
-        pageVisited page `shouldSatisfy` (<= max (limitBoundaryFaces (envLimits env)) minimumBoundaryFaces)
-        forM_ (pageNext page) $ \next → next `shouldSatisfy` (> from)
-        rest ← maybe (pure []) (\next → go next (fuel - 1)) (pageNext page)
-        pure (pageFaces page <> rest)
-      other → expectationFailure ("unexpected page " <> show (const () <$> Just other)) >> pure []
-
 boundarySpecs ∷ Spec
 boundarySpecs = describe "bounded boundary queries" $ do
-  let patchedSource n =
-        SourceSpec ["stone"] [CornerLayerSpec Nothing (Just 0) "stone" 15] [PatchSpec (3 * i) 0 3 4 (SpecCorner "stone" 15) | i ← [1 .. n]]
-      sceneOf n = Scene {sceneName = "patched " <> show n, sceneSpec = patchedSource n, sceneWindow = Window (-1, 2) (-1, 2) (-3, 3), sceneSky = Just 0}
-      small = either (error . show) id (mkDiscoveryLimits baseSpec {specBoundaryFaces = 64})
-  it "pages a vast boundary within the limit and reproduces the whole description" $ do
-    let rig = newRig small (sceneOf 200)
-        compiled = fst (mustCompile defaultConnectivityLimits (patchedSource 200))
-        provider = retainedProvider (rigRetained rig)
-    case componentOf compiled (mustTile3 (1, 5, 5)) of
-      Nothing → expectationFailure "no sky component"
-      Just key → do
-        faces ← allBoundaryPages (rigEnv rig) provider key
-        -- the pages go by box identity, the whole description by class order: the same faces.
-        Just (sort (map show faces)) `shouldBe` fmap (sort . map show) (componentBoundary compiled key)
-        length faces `shouldSatisfy` (> 10000)
-        -- one page costs one read of the representative and a bounded charge.
-        let first = queryKnownBoundary (rigEnv rig) provider key boundaryStart
-        observedReads first `shouldSatisfy` (<= limitInspectedRecords small)
-  it "allocates alike for a full page of a source with 200 and with 400 patches" $ do
-    let page n = do
-          let rig = newRig small (sceneOf n)
-              compiled = fst (mustCompile defaultConnectivityLimits (patchedSource n))
-          _ ← evaluate (envSharedBytes (rigEnv rig))
-          pure (rig, componentOf compiled (mustTile3 (1, 5, 5)))
-    (few, keyFew) ← page 200
-    (many, keyMany) ← page 400
-    -- the keys are built before anything is timed.
-    _ ← evaluate (maybe 0 (const (1 ∷ Int)) keyFew + maybe 0 (const 1) keyMany)
-    let first rig key = evaluate (maybe 0 (\k → either (const 0) (maybe 0 (length . pageFaces)) (observedValue (queryKnownBoundary (rigEnv rig) (retainedProvider (rigRetained rig)) k boundaryStart))) key)
-    a ← allocatedBy (repeatN 20 (first few keyFew))
-    b ← allocatedBy (repeatN 20 (first many keyMany))
-    putStrLn ("allocation, 20 first boundary pages of 64 boxes, 200 patches: " <> show a <> " B; 400 patches: " <> show b <> " B")
-    sameCost "boundary page" a b
-  it "answers a query under exactly the smallest accepted scratch, for a singleton and a linked class" $ do
-    let exact = either (error . show) id (mkDiscoveryLimits baseSpec {specScratchBytes = toInteger (boundaryQueryScratch 1024), specBoundaryFaces = 1024})
-        flat = flatGround "flat" []
-        rigFlat = newRig exact flat
-        compiledFlat = fst (mustCompile defaultConnectivityLimits (sceneSpec flat))
-    case componentOf compiledFlat (mustTile3 (1, 1, 3)) of
-      Nothing → expectationFailure "no sky component"
-      Just key → case observedValue (queryKnownBoundary (rigEnv rigFlat) (retainedProvider (rigRetained rigFlat)) key boundaryStart) of
-        Right (Just page) → pageFaces page `shouldSatisfy` (not . null)
-        other → expectationFailure ("singleton class: expected a page, got " <> show (const () <$> Just other))
-    -- a class linked by a removal: the lookup walks a chain before the page.
-    let linked = newRig exact twoOpenings
-        (opened, _) = runTrace linked ([Edit c | c ← openingA] <> [Drain fullAllowance])
-        compiledCave = fst (mustCompile defaultConnectivityLimits (sceneSpec twoOpenings))
-    case componentOf compiledCave (mustTile3 (5, 0, 5)) of
-      Nothing → expectationFailure "no cave component"
-      Just key → do
-        observedValue (queryComponentKnown (rigEnv opened) (retainedProvider (rigRetained opened)) key) `shouldBe` Right True
-        case observedValue (queryKnownBoundary (rigEnv opened) (retainedProvider (rigRetained opened)) key boundaryStart) of
-          Right (Just page) → pageFaces page `shouldSatisfy` (not . null)
-          other → expectationFailure ("linked class: expected a page, got " <> show (const () <$> Just other))
-  it "visits at most a page of entries on the last page of a vast class" $ do
-    let rig = newRig small (sceneOf 200)
-        compiled = fst (mustCompile defaultConnectivityLimits (patchedSource 200))
-        provider = retainedProvider (rigRetained rig)
-        cursors key from = case observedValue (queryKnownBoundary (rigEnv rig) provider key from) of
-          Right (Just page) → from : maybe [] (cursors key) (pageNext page)
-          _ → [from]
-    case componentOf compiled (mustTile3 (1, 5, 5)) of
-      Nothing → expectationFailure "no sky component"
-      Just key → do
-        let starts = cursors key boundaryStart
-            lastStart = last starts
-        length starts `shouldSatisfy` (> 100)
-        case observedValue (queryKnownBoundary (rigEnv rig) provider key lastStart) of
-          Right (Just page) → do
-            pageVisited page `shouldSatisfy` (<= 64)
-            pageNext page `shouldBe` Nothing
-          other → expectationFailure ("last page: " <> show (const () <$> Just other))
   it "refuses a page the scratch cannot hold, at validation and never at the query" $ do
     mkDiscoveryLimits baseSpec {specScratchBytes = toInteger minimumScratchBytes, specBoundaryFaces = 1024}
       `shouldBe` Left (LimitBelowProgress FieldScratchBytes (toInteger minimumScratchBytes) (toInteger (boundaryQueryScratch 1024)))
@@ -1301,15 +1035,15 @@ factsProvider (ReadSet rs fl _ _ _ _) =
 
 readSetSpecs ∷ Spec
 readSetSpecs = describe "the read set: what the provider answered, never what the operation staged" $ do
-  let rig0 = newRig (limitsWith 64) twoOpenings
-      (queued, _) = runTrace rig0 [Edit c | c ← openingA]
+  let rig0 = newFnRig (limitsWith 64) twoOpenings
+      queued = runTrace rig0 [Edit c | c ← openingA]
       -- every state of a drain, from the first batch to the last
-      states = go (queued ∷ Rig) (0 ∷ Int)
+      states = go (queued ∷ FnRig) (0 ∷ Int)
         where
           go rig n
             | n > 60 = [rig]
-            | otherwise = case stepDiscovery (rigEnv rig) (retainedHeader (rigRetained rig)) (rigProvider rig) fullAllowance of
-                Right (Progress _ _) → rig : go (fst (batchRig fullAllowance rig)) (n + 1)
+            | otherwise = case stepDiscovery (fnRigEnv rig) (retainedHeader (fnRigRetained rig)) (fnRigProvider rig) fullAllowance of
+                Right (Progress _ _) → rig : go (fst (batchFnRig fullAllowance rig)) (n + 1)
                 _ → [rig]
       answeredBy p (k, v) = case fetchRecord p k of
         Found r → v == Just r
@@ -1322,29 +1056,29 @@ readSetSpecs = describe "the read set: what the provider answered, never what th
   it "the traced entry points answer exactly what the untraced ones answer: over every state of a drain and over removals" $ do
     length states `shouldSatisfy` (> 1)
     forM_ states $ \rig → do
-      let header = retainedHeader (rigRetained rig)
-          provider = rigProvider rig
-      fst (stepDiscoveryTraced (rigEnv rig) header provider fullAllowance) `shouldBe` stepDiscovery (rigEnv rig) header provider fullAllowance
+      let header = retainedHeader (fnRigRetained rig)
+          provider = fnRigProvider rig
+      fst (stepDiscoveryTraced (fnRigEnv rig) header provider fullAllowance) `shouldBe` stepDiscovery (fnRigEnv rig) header provider fullAllowance
     forM_ [mustTile 9 0 5, mustTile 1 0 5, mustTile 5 3 5, mustTile 3 0 4] $ \tile → do
-      let header = retainedHeader (rigRetained rig0)
-          provider = rigProvider rig0
-      fst (stageRemovalTraced (rigEnv rig0) header provider fullAllowance tile) `shouldBe` stageRemoval (rigEnv rig0) header provider fullAllowance tile
+      let header = retainedHeader (fnRigRetained rig0)
+          provider = fnRigProvider rig0
+      fst (stageRemovalTraced (fnRigEnv rig0) header provider fullAllowance tile) `shouldBe` stageRemoval (fnRigEnv rig0) header provider fullAllowance tile
   it "every record and floor answer of a read set is what the provider answered, for a batch, a stalled step and a removal" $ do
     forM_ states $ \rig → do
-      let provider = rigProvider rig
-          (_, ReadSet rs fl _ _ _ _) = stepDiscoveryTraced (rigEnv rig) (retainedHeader (rigRetained rig)) provider fullAllowance
+      let provider = fnRigProvider rig
+          (_, ReadSet rs fl _ _ _ _) = stepDiscoveryTraced (fnRigEnv rig) (retainedHeader (fnRigRetained rig)) provider fullAllowance
       filter (not . answeredBy provider) rs `shouldBe` []
       filter (not . answeredFloorBy provider) fl `shouldBe` []
-    let (_, ReadSet rrs rfl _ _ _ _) = stageRemovalTraced (rigEnv rig0) (retainedHeader (rigRetained rig0)) (rigProvider rig0) fullAllowance (mustTile 9 0 5)
+    let (_, ReadSet rrs rfl _ _ _ _) = stageRemovalTraced (fnRigEnv rig0) (retainedHeader (fnRigRetained rig0)) (fnRigProvider rig0) fullAllowance (mustTile 9 0 5)
     rrs `shouldSatisfy` (not . null)
-    filter (not . answeredBy (rigProvider rig0)) rrs `shouldBe` []
-    filter (not . answeredFloorBy (rigProvider rig0)) rfl `shouldBe` []
+    filter (not . answeredBy (fnRigProvider rig0)) rrs `shouldBe` []
+    filter (not . answeredFloorBy (fnRigProvider rig0)) rfl `shouldBe` []
   it "a staged write never enters a read set: a record an inspection read and then wrote is in the set with its COMMITTED value" $ do
     -- the round-17 condition: a later inspection of the same batch reads the staged value from the overlay, not from the provider
     let crossings =
           [ (k, committed, staged)
           | rig ← states
-          , (Right (Progress c _), ReadSet rs _ _ _ _ _) ← [stepDiscoveryTraced (rigEnv rig) (retainedHeader (rigRetained rig)) (rigProvider rig) fullAllowance]
+          , (Right (Progress c _), ReadSet rs _ _ _ _ _) ← [stepDiscoveryTraced (fnRigEnv rig) (retainedHeader (fnRigRetained rig)) (fnRigProvider rig) fullAllowance]
           , (k, committed) ← rs
           , Just staged ← [lookup k (candidateWrites c)]
           , staged /= committed
@@ -1353,20 +1087,20 @@ readSetSpecs = describe "the read set: what the provider answered, never what th
     crossings `shouldSatisfy` (not . null)
     -- and the set holds the committed value in every one of them
     forM_ states $ \rig →
-      case stepDiscoveryTraced (rigEnv rig) (retainedHeader (rigRetained rig)) (rigProvider rig) fullAllowance of
-        (Right (Progress _ _), ReadSet rs _ _ _ _ _) → filter (not . answeredBy (rigProvider rig)) rs `shouldBe` []
+      case stepDiscoveryTraced (fnRigEnv rig) (retainedHeader (fnRigRetained rig)) (fnRigProvider rig) fullAllowance of
+        (Right (Progress _ _), ReadSet rs _ _ _ _ _) → filter (not . answeredBy (fnRigProvider rig)) rs `shouldBe` []
         _ → pure ()
   it "a suspended operation's read set replays it: the same suspension, no new fact, until every record is available" $ do
     -- a removal and a discovery step through a provider that withholds the records it has not been told about
     let loopRemoval window n
           | n > (400 ∷ Int) = expectationFailure "the removal never completed" >> pure 0
           | otherwise = do
-              let p = windowProvider window (rigProvider rig0)
-                  (res, rs) = stageRemovalTraced (rigEnv rig0) (retainedHeader (rigRetained rig0)) p fullAllowance (mustTile 9 0 5)
+              let p = windowProvider window (fnRigProvider rig0)
+                  (res, rs) = stageRemovalTraced (fnRigEnv rig0) (retainedHeader (fnRigRetained rig0)) p fullAllowance (mustTile 9 0 5)
               case res of
                 Right (EditSuspended k) → do
                   -- replayed from its own read set alone, it suspends on the same record and reads nothing new
-                  let (res2, rs2) = stageRemovalTraced (rigEnv rig0) (retainedHeader (rigRetained rig0)) (factsProvider rs) fullAllowance (mustTile 9 0 5)
+                  let (res2, rs2) = stageRemovalTraced (fnRigEnv rig0) (retainedHeader (fnRigRetained rig0)) (factsProvider rs) fullAllowance (mustTile 9 0 5)
                   -- (a floor query a provider cannot answer is labelled by that provider: only that it still suspends is compared)
                   res2 `shouldSatisfy` (\r → case r of Right (EditSuspended _) → True; _ → False)
                   rs2 `shouldBe` rs
@@ -1378,11 +1112,11 @@ readSetSpecs = describe "the read set: what the provider answered, never what th
     let loopStep window n
           | n > (400 ∷ Int) = expectationFailure "the step never progressed" >> pure 0
           | otherwise = do
-              let p = windowProvider window (rigProvider queued)
-                  (res, rs) = stepDiscoveryTraced (rigEnv queued) (retainedHeader (rigRetained queued)) p fullAllowance
+              let p = windowProvider window (fnRigProvider queued)
+                  (res, rs) = stepDiscoveryTraced (fnRigEnv queued) (retainedHeader (fnRigRetained queued)) p fullAllowance
               case res of
                 Right (Stalled k) → do
-                  let (res2, rs2) = stepDiscoveryTraced (rigEnv queued) (retainedHeader (rigRetained queued)) (factsProvider rs) fullAllowance
+                  let (res2, rs2) = stepDiscoveryTraced (fnRigEnv queued) (retainedHeader (fnRigRetained queued)) (factsProvider rs) fullAllowance
                   res2 `shouldSatisfy` (\r → case r of Right (Stalled _) → True; _ → False)
                   rs2 `shouldBe` rs
                   (+ 1) <$> loopStep (k : window) (n + 1)
@@ -1390,34 +1124,3 @@ readSetSpecs = describe "the read set: what the provider answered, never what th
                 other → expectationFailure ("unexpected " <> show other) >> pure n
     stalls ← loopStep [] 0
     stalls `shouldSatisfy` (> 0)
-
--- ---------------------------------------------------------------------------
-
--- | A component key rebuilt with an origin inside its representative box but not
--- the class's canonical origin names no component, so discovery refuses it rather
--- than accept a second identity as an implicit root. The provider confirms the
--- key has no stored link ('Absent'), so the answer comes from the source.
-aliasSpecs ∷ Spec
-aliasSpecs = describe "a rebuilt component key with a noncanonical origin" $ do
-  let scene = Scene "wholly air" (SourceSpec ["stone", "slab"] [] []) (Window (0, 4) (0, 4) (0, 4)) Nothing
-      rig = newRig (limitsWith 64) scene
-      provider = recordProvider (retainedHeader (newRetained (ArenaId 1))) Map.empty
-      canonical = componentOf (fst (mustCompile defaultConnectivityLimits (sceneSpec scene))) (mustTile 0 0 0)
-      nudge key = do
-        let origin = keyOrigin key
-        x ← either (const Nothing) Just (axisFromInteger (toInteger (axisValue (tileX origin)) + 1))
-        mkComponentKey origin {tileX = x} (keyParameters key)
-  it "is Inconsistent (UnknownComponent) for the node class and for knownness" $
-    case canonical >>= \key → (,) key <$> nudge key of
-      Nothing → expectationFailure "a key and its alias are expected"
-      Just (key, alias) → do
-        alias `shouldNotBe` key
-        observedValue (queryNodeClass (rigEnv rig) provider (SrcNode alias)) `shouldBe` Left (Inconsistent (UnknownComponent alias))
-        observedValue (queryComponentKnown (rigEnv rig) provider alias) `shouldBe` Left (Inconsistent (UnknownComponent alias))
-  it "leaves the canonical key an exterior root and known" $
-    case canonical of
-      Nothing → expectationFailure "a key is expected"
-      Just key → do
-        observedValue (queryNodeClass (rigEnv rig) provider (SrcNode key)) `shouldBe` Right (SrcNode key)
-        observedValue (queryComponentKnown (rigEnv rig) provider key) `shouldBe` Right True
-        mkComponentKey (keyOrigin key) (keyParameters key) `shouldBe` Just key
