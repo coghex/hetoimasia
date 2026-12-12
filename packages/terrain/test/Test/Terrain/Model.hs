@@ -1,12 +1,15 @@
 -- | An independent, deliberately naive model of terrain content, and the
 -- builders the source/storage specs share.
 --
--- The model reads a 'SourceSpec' as plain data and answers by scanning every
--- layer, patch and removal for every level it is asked about. It reads ground
--- stated for a function source ('StatedGround') the same way, by scanning its
--- bands, cells and removals. It shares no code with the library, nor with the
--- code that builds a generator from stated ground: it does not step across
--- intervals, does not use a map and does not mirror the encoding selection.
+-- The model reads ground stated for a function source ('StatedGround') as
+-- plain data and answers by scanning its bands, cells and removals for every
+-- level it is asked about: a cell, the runs of a column range and the highest
+-- solid cell of a column. It reads a recipe's 'SourceSpec' the same way, by
+-- scanning every layer, patch and removal, for the modules still on a recipe.
+-- It shares no code with the library, nor with the code that builds a function
+-- source from stated ground ("Test.Terrain.StatedSource"): it does not step
+-- across intervals, does not use a map and does not mirror the encoding
+-- selection.
 -- Every comparison in the specs is between the library and this model, or
 -- against a literal.
 module Test.Terrain.Model
@@ -37,6 +40,8 @@ module Test.Terrain.Model
     -- * Ground stated for a function source
   , StatedGround (..)
   , statedCell
+  , statedRuns
+  , statedHighest
   ) where
 
 import Data.List (group)
@@ -185,3 +190,31 @@ statedCell ground removals (x, y, z)
   where
     bands = statedBands ground
     bottoms = lowest : [top | (top, _, _) ← bands]
+
+-- | The runs of @[lo, hi)@ of a column of stated ground with the removals
+-- applied, level by level then grouped.
+statedRuns ∷ StatedGround → [Removal] → Integer → Integer → Integer → Integer → [(Integer, Integer, Maybe (String, Int))]
+statedRuns ground removals x y lo hi = go lo (group [statedCell ground removals (x, y, z) | z ← [lo .. hi - 1]])
+  where
+    go _ [] = []
+    go start (g : gs) = let end = start + toInteger (length g) in (start, end, headOr g) : go end gs
+    headOr (v : _) = v
+    headOr [] = Nothing
+
+-- | The highest solid level of a column of stated ground with the removals
+-- applied. The answer must be the top of some stretch, so only the level below
+-- each boundary of a band, a stated cell of the column, a removal of the column
+-- or the sky is tried.
+statedHighest ∷ StatedGround → [Removal] → Integer → Integer → Maybe (Integer, (String, Int))
+statedHighest ground removals x y =
+  case [(z, v) | z ← candidates, Just v ← [statedCell ground removals (x, y, z)]] of
+    [] → Nothing
+    found → Just (maximum' found)
+  where
+    boundaries =
+      [topEnd, statedSky ground]
+        <> [top | (top, _, _) ← statedBands ground]
+        <> concat [[z, z + 1] | ((cx, cy, z), _) ← statedCells ground, cx == x, cy == y]
+        <> concat [[lo, hi] | (rx, ry, lo, hi) ← removals, rx == x, ry == y]
+    candidates = [b - 1 | b ← boundaries, b - 1 >= lowest, b - 1 <= highest]
+    maximum' = foldr1 (\a b → if fst a >= fst b then a else b)

@@ -783,6 +783,24 @@ that waits stays owed (D-19). Rejected: keeping pockets with every held chunk
 read's 257 chunks would fit no bank); a compact form of the pockets in the
 kernel (it reopens WGS-12, WGS-14 and WGS-24).
 
+### D-24. One piece of reveal-chain work in hand in the whole service
+
+Owner, 2026-12-12. WGS-13's pull request (#908) ran eight review rounds, and
+each found one more place where the chain waited on something it held, slept
+through its wake or kept a record nothing paid for. The owner stopped the
+patches and had the chain's waiting designed again, then chose:
+
+- **One piece of chain work is in hand in the whole service**, whatever the
+  number of arenas, and the arenas take turns. A piece is the staging of one
+  chunk or one batch.
+- **At most three chain asks exist in the service**: the piece in hand holds
+  one wanted chunk and the two a plan named. D-23's two analysed chunks are
+  that piece's, so they need no turn of their own.
+
+No figure, charge or budget moves. Given up: two arenas' chains no longer
+work at the same moment. The rest of the waiting model is the design's and
+is carried by WGS-13.
+
 ## Open questions
 
 ### Q-1. Who makes the untouched ground?
@@ -1754,6 +1772,18 @@ for the manager's ordering:
 > owed nothing, and its next arrival is staged (the manager's call,
 > 2026-12-12, under D-19). Pockets and their memory are D-23. Knowledge reads
 > went to WGS-26 at its first review.
+>
+> Revised on 2026-12-12 (D-24): how the chain waits. A piece that cannot go
+> on ends and gives back every ask and analysed chunk together, so nothing is
+> held while waiting. The chain works in passes: the batch, the held chunks
+> owed their staging and the store's wanted chunks, each tried at most once a
+> pass. It keeps no record per refused piece. A new pass follows a commit of
+> the arena, the release of a reader that blocked a plan, the end of a
+> pause, or the arrival of a chunk the chain did not ask for. Pieces that
+> wait for room wait in one line for the whole service,
+> which moves when the model would admit its head's next ask. Each pass reads
+> the wanted chunks again from the start; D-19 leaves a reveal that outruns
+> memory undesigned.
 
 - **Outcome:** in the terrain service, bringing a chunk's ground into memory
   for any reason runs the reveal chain, stores what it learns in the edit file
@@ -1767,7 +1797,7 @@ for the manager's ordering:
 - **Phase:** 3
 - **Depends on:** WGS-24, WGS-25, WGS-18
 - **Ordering:** `critical path`
-- **Relevant decisions:** D-10, D-12, D-13, D-14, D-15, D-17, D-19, D-23
+- **Relevant decisions:** D-10, D-12, D-13, D-14, D-15, D-17, D-19, D-23, D-24
 - **Acceptance signals:** a view over a cave mouth reveals the cave to its
   full height and depth and sideways through the loaded chunks and no further,
   and loading the next chunk sideways carries it on; an explicit read reveals

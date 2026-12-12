@@ -18,6 +18,7 @@ import qualified Test.Terrain.DiscoveryReplacement as DiscoveryReplacement
 import qualified Test.Terrain.DiscoveryRegion as DiscoveryRegion
 import qualified Test.Terrain.Generated as Generated
 import qualified Test.Terrain.Geometry as Geometry
+import qualified Test.Terrain.Material as Material
 import qualified Test.Terrain.Narrowing as Narrowing
 import qualified Test.Terrain.Opacity as Opacity
 import qualified Test.Terrain.Opening as Opening
@@ -36,7 +37,6 @@ import qualified Test.Terrain.ResidencyProperty as ResidencyProperty
 import qualified Test.Terrain.ResidencyReserve as ResidencyReserve
 import qualified Test.Terrain.Segment as Segment
 import qualified Test.Terrain.Shape as Shape
-import qualified Test.Terrain.Source as Source
 import qualified Test.Terrain.StorageCompat as StorageCompat
 
 spec ∷ Spec
@@ -48,7 +48,7 @@ spec = describe "Terrain" $ do
   CornerAdmission.spec
   Opening.spec
   Reference.spec
-  Source.spec
+  Material.spec
   Segment.spec
   Query.spec
   Generated.spec

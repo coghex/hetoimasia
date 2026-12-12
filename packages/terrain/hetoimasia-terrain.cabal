@@ -131,6 +131,7 @@ test-suite terrain-tests
         Test.Terrain.GeneratedFixtures
         Test.Terrain.Geometry
         Test.Terrain.Heap
+        Test.Terrain.Material
         Test.Terrain.Model
         Test.Terrain.Narrowing
         Test.Terrain.Opacity
@@ -152,8 +153,8 @@ test-suite terrain-tests
         Test.Terrain.Resident
         Test.Terrain.Segment
         Test.Terrain.Shape
-        Test.Terrain.Source
         Test.Terrain.Spec
+        Test.Terrain.StatedSource
         Test.Terrain.StorageCompat
     build-depends:
         base >=4.22 && <4.23,

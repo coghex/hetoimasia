@@ -2393,11 +2393,11 @@ boundary, integrate the area two neighbors share across each side independently,
 exercise all six directions, edge-only and point-only contact, and diagonal paths and
 their sealed controls through every orientation at placements across chunk,
 vertical-region and negative seams and at both ends of the range (a missing tile is
-unavailable, never air), and tie portals back to point and ray results. The source,
-storage and query examples compare the library with an independent naive model
-(`Test.Terrain.Model`) that scans every record for every level and shares no code
-with the library, and with literals; the encoding examples assert the approved
-payload table. The suite is built with `-with-rtsopts=-T` for the allocation
+unavailable, never air), and tie portals back to point and ray results. The
+storage examples and those still on a recipe compare the library with an
+independent naive model (`Test.Terrain.Model`) that scans every record for every
+level and shares no code with the library, and with literals; the encoding
+examples assert the approved payload table. The suite is built with `-with-rtsopts=-T` for the allocation
 checks of the connectivity bounds and discovery examples, which read the
 runtime's statistics; an example that finds them disabled fails. No example's
 expected value is produced by the code it checks. `Test.Support.ExternalClient`
@@ -2431,13 +2431,36 @@ refusals, scale-independence of the structure counts and accounted bytes, and th
 runtime's own allocation read with `GHC.Stats` (measured allocation, not admission
 bytes and not RSS).
 
+The read, removal and packed-overlay examples (`Test.Terrain.Query`,
+`Test.Terrain.Packed`) and the stored-cell examples of
+`Test.Terrain.CornerAdmission` read function ground. Each states its ground as
+data (`Test.Terrain.Model`'s stated ground: materials, a sky level, bands of
+material and the cells that differ from them), and `Test.Terrain.StatedSource`,
+the one builder, turns it into a function source held with every chunk the
+example's reads and edits need; a read that answers `Left` fails the example.
+They compare the library with literals and with the model's naive reading of
+the same data (a cell, the runs of a column range and the highest solid cell,
+with removals applied), which scans every band, cell and removal for every level
+and shares no code with the library or the builder: column ranges at their
+limits, the highest occupied cell under removals, removals and their retained
+intervals, charges and merging, random stated ground with random removals made
+in either order, both ends of the supported levels, the packed form of an
+overlay against its map form, and each corner mask's key in a cell and in the
+highest occupied cell. The material identifier's examples
+(`Test.Terrain.Material`, group "Material identifiers") build no ground. No
+group checks a recipe's definition. The recipe coverage that remains goes with
+its slice of #841: retained narrowings and replacements (WGS-28), sparse
+resident detail (WGS-29), the discovery modules about narrowed and replaced
+cells (WGS-30 and WGS-31), and the rest, among them the closure discovery
+module and the connectivity modules (WGS-21).
+
 The discovery examples (TRA-19, `Test.Terrain.Discovery` with the driver and explicit
 oracle `Test.Terrain.DiscoveryHarness`) run ordered traces of removals, discovery
 batches, drains and record replays over small authored worlds of function ground. Each
 world states its ground as data (`Test.Terrain.Model`'s stated ground: materials, a sky
 level, bands of material and the cells that differ from them); the oracle reads that
-data, and one builder that shares no code with the reading turns it into the generator
-whose chunks the rig holds. A rig starts from a prepared state: every chunk it holds has
+data, and one builder that shares no code with the reading (`Test.Terrain.StatedSource`)
+turns it into the generator whose chunks the rig holds. A rig starts from a prepared state: every chunk it holds has
 been processed and its obligations drained, and the reports of that work are checked
 like any other. After every event and after every batch of a drain the retained state is
 checked for legitimacy (it rebuilds from its own records, its removed runs are exactly
