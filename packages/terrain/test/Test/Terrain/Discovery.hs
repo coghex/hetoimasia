@@ -653,6 +653,24 @@ accountingSpecs = describe "accounting before the work" $ do
       (sc, reportAttemptedReads r * maxRecordBytes <= sc) `shouldBe` (sc, True)
       (sc, reportAttemptedReads r >= reportReads r) `shouldBe` (sc, True)
     any (\(_, r) → reportAttemptedReads r > reportReads r) rejected `shouldBe` True
+  it "reports the peak scratch of a rejected inspection, independently counted" $ do
+    let rig0 = newFnRig (limitsWith 64) twoOpenings
+        (queued, _) = runTrace rig0 [Edit (1, 0, 5)]
+        header = retainedHeader (fnRigRetained queued)
+        allow = fullAllowance {allowScratchBytes = 1400}
+    ref ← newIORef 0
+    let result = stepDiscovery (fnRigEnv queued) header (countingProvider ref (fnRigProvider queued)) allow
+    _ ← evaluate (length (show result))
+    count ← readIORef ref
+    -- five requests reach the provider, each charged the largest record, plus the
+    -- staged obligation entry: 5 x 256 + 104 = 1384, and the sixth is refused.
+    count `shouldBe` 5
+    case result of
+      Right (Progress c (HaltCapacity CapacityScratchBytes)) → do
+        reportAttemptedReads (candidateReport c) `shouldBe` 5
+        reportScratchBytes (candidateReport c) `shouldBe` 1384
+        reportReads (candidateReport c) `shouldSatisfy` (< 5)
+      other → expectationFailure ("expected a scratch halt, got " <> show other)
   it "refuses restored runs outside the supported range and accepts the legal limits" $ do
     let header0 = retainedHeader (newRetained (ArenaId 1))
         column = either (error . show) id (mkColumn 0 0)
