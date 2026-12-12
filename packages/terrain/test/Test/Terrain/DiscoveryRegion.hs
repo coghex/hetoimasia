@@ -31,6 +31,10 @@ spec = describe "Discovery regions" $ do
     fmap (length . regionKnowledgeClasses) (regionOf rig above) `shouldBe` Right 1
     fmap regionKnowledgeColumns (regionOf rig below) `shouldBe` Right []
 
+  it "answers a covered stack of ramps, each level its own space, as queryCell does at every cell" $ do
+    let rig = settle rampStack
+    regionMismatches rig (RegionCoord 0 0 0) `shouldBe` []
+
   it "refuses answers that do not match the plan's tiles" $ do
     let rig = settle cavity
         plan = planOf rig (RegionCoord 0 0 0)
@@ -111,6 +115,11 @@ twoOpenings =
 -- every cell of a checked region can be answered.
 settle ∷ Fixture → FnRig
 settle = settleHolding []
+
+-- | A covered stack of N ramps: stacked non-flat cells never connect between levels, so each level is
+-- its own space.
+rampStack ∷ Fixture
+rampStack = Fixture (fnGroundScene "ramp stack" 8 (-2, 6) (-2, 6) 9 [((2, 2, z), Just ("slab", 12)) | z ← [0 .. 7]]) []
 
 -- | 'settle', holding the chunks of the named regions and of the regions beside them as well.
 settleHolding ∷ [(Integer, Integer, Integer)] → Fixture → FnRig

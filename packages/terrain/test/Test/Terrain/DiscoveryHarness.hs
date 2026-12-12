@@ -826,6 +826,7 @@ prepare rig0 = settle (foldl process rig0 (fnRigRegions rig0)) (100000 ∷ Int)
       Right Idle
         | fnPendingOf rig == 0 → rig
         | otherwise → violation rig ("setup: idle with " <> show (fnPendingOf rig) <> " obligations left")
+      Right (Progress _ halt@(HaltSuspended _)) → violation rig ("setup: a batch over every supplied chunk ended " <> show halt)
       Right (Progress c _) → case applyCandidate c (fnRigRetained rig) of
         Right retained → settle rig {fnRigRetained = retained, fnRigSetup = candidateReport c : fnRigSetup rig} (n - 1)
         Left e → violation rig ("setup: batch not applied " <> show e)
@@ -847,13 +848,11 @@ editFnRigChecked allow cell rig = case editFnRig allow cell rig of
   (_, kind@(EditSuspendedOn _)) → violation rig ("the removal of " <> show cell <> " ended " <> show kind)
   done → done
 
--- | 'batchFnRig' where a refusal, a stall or a suspension is a violation too: the full provider
--- withholds no record. For a trace under the full provider.
+-- | 'batchFnRig' where a refusal or a stall is a violation too. For a trace under the full provider.
 batchFnRigChecked ∷ Allowance → FnRig → (FnRig, Batch)
 batchFnRigChecked allow rig = case batchFnRig allow rig of
   (_, batch@(BatchRefused _)) → violation rig ("a batch ended " <> show batch)
   (_, batch@(BatchStalled _)) → violation rig ("a batch ended " <> show batch)
-  (_, batch@(BatchProgress _ (HaltSuspended _))) → violation rig ("a batch under the full provider ended " <> show batch)
   done → done
 
 -- | The same through an explicit provider (a bounded window, a counted one). The check runs before
@@ -896,8 +895,14 @@ editRaw provider allow cell rig =
     solid = Set.notMember cell (fnRigHistory rig) && statedCell (fnSceneGround (fnRigScene rig)) [(x, y, z, z + 1) | (x, y, z) ← fnRigRemovals rig] cell /= Nothing
 
 -- | Run one discovery batch and apply its candidate; a batch's state is checked ('fnCheckedState').
+-- A suspension while the rig withholds nothing is a violation: the provider then holds every record.
 batchFnRig ∷ Allowance → FnRig → (FnRig, Batch)
-batchFnRig allow rig = batchFnRigP (fnRigProvider rig) allow rig
+batchFnRig allow rig = case batchFnRigP (fnRigProvider rig) allow rig of
+  (_, batch@(BatchProgress _ (HaltSuspended _)))
+    | withholdsNothing → violation rig ("a batch that withholds nothing ended " <> show batch)
+  done → done
+  where
+    withholdsNothing = Set.null (delayColumns (fnRigDelay rig)) && Set.null (delayKeys (fnRigDelay rig))
 
 -- | The same through an explicit provider. The check runs before the pair is built.
 batchFnRigP ∷ Provider → Allowance → FnRig → (FnRig, Batch)
@@ -917,13 +922,11 @@ batchRaw provider allow rig = case stepDiscovery (fnRigEnv rig) (retainedHeader 
     Right retained' → (rig {fnRigRetained = retained', fnRigReports = candidateReport c : fnRigReports rig}, BatchProgress (candidateReport c) halt)
 
 -- | Run batches until the obligations are drained; every batch checks its own state, and at the end
--- the knowledge must equal the oracle's exactly. A failure of either, a suspension (a drain runs
--- under the full provider, which withholds no record), or a drain that ends on a refusal or a
--- stall, is a violation.
+-- the knowledge must equal the oracle's exactly. A failure of either, or a drain that ends on a
+-- refusal or a stall, is a violation.
 drainFnRig ∷ Allowance → FnRig → FnRig
 drainFnRig = drainFnWith checked
   where
-    checked batch@(BatchProgress _ (HaltSuspended _)) rig = violation rig ("a batch of a drain ended " <> show batch)
     checked (BatchProgress _ _) rig = rig
     checked BatchIdle rig = case fnCompareDrained rig of
       [] → rig

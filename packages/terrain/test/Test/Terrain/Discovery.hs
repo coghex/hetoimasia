@@ -42,6 +42,7 @@ data Action
   | Drain Allowance
   | Replay
   -- ^ Rebuild the retained value from its own records alone.
+  deriving stock (Show)
 
 apply ∷ Action → FnRig → FnRig
 apply (Edit c) rig = fst (editFnRigChecked fullAllowance c rig)
@@ -227,6 +228,10 @@ openingSpecs = describe "two opposite openings" $ do
     let one = Edit <$> openingA
         two = Edit <$> openingB
     cleanly rig (one <> two <> [Drain fullAllowance])
+    cleanly rig (two <> one <> [Drain fullAllowance])
+    -- both queued, one batch of 1, then the rest: an opening that reaches the sky first leaves the
+    -- other front's work queued behind it, still to be inspected
+    cleanly small (one <> two <> [batchOf 1, Drain fullAllowance])
     cleanly small (one <> [batchOf 1] <> two <> [Drain fullAllowance])
     cleanly small (one <> [batchOf 1, batchOf 1] <> take 1 two <> [batchOf 1] <> drop 1 two <> [Drain fullAllowance])
 
@@ -763,7 +768,7 @@ accountingSpecs = describe "accounting before the work" $ do
       Left e → expectationFailure (show e)
   it "stays identical to an uninterrupted run when the records are rebuilt after every batch, a drain included" $ do
     let scenes =
-          [ (newFnRig (limitsWith 2) twoOpenings, [Edit c | c ← openingA <> openingB])
+          [ (newFnRig (limitsWith 2) twoOpenings, concat [[Edit c, Batch (allowanceOf (limitsWith 2))] | c ← openingA <> openingB])
           , (newFnRig (limitsWith 1) pockets, [Edit c | c ← [(1, 0, 5), (1, 0, 6), (1, 0, 7), (4, 0, 5), (7, 0, 5)]])
           , (newFnRig (limitsWith 3) (rampFamily (2 ^ (60 ∷ Int))), [Edit c | c ← familyEdits (2 ^ (60 ∷ Int))])
           ]
@@ -777,17 +782,21 @@ accountingSpecs = describe "accounting before the work" $ do
     isRight' = either (const False) (const True)
     isLeft' = either (const True) (const False)
 
--- | Run the same edits on two rigs and drain them batch by batch. One rig is
--- rebuilt from its own records (through a fresh provider) after every edit and
--- every batch; the other is never interrupted. After each batch the two must
--- hold the same records and header, and the replayed rig must satisfy every
--- invariant and the oracle bounds.
+-- | Run the same edits and batches, in order, on two rigs, then drain them batch by batch. One rig
+-- is rebuilt from its own records (through a fresh provider) after every edit and every batch; the
+-- other is never interrupted. After each the two must hold the same records and header; every
+-- operation checks its own state, and the drained end must be the oracle's.
 lockstep ∷ FnRig → [Action] → [String]
-lockstep start edits = go (replayedStart, plainStart) (100000 ∷ Int)
+lockstep start actions = case foldl step (Right (start, start)) actions of
+  Left problem → [problem]
+  Right pair → go pair (100000 ∷ Int)
   where
-    editCells = [c | Edit c ← edits]
-    replayedStart = foldl (\rg c → apply Replay (apply (Edit c) rg)) start editCells
-    plainStart = foldl (\rg c → apply (Edit c) rg) start editCells
+    step (Left problem) _ = Left problem
+    step (Right (a, b)) action =
+      let replayed = apply Replay (apply action a)
+          plain = apply action b
+       in if sameState replayed plain then Right (replayed, plain) else Left (name <> ": replayed run differs from the uninterrupted one after " <> show action)
+    sameState x y = retainedRecords (fnRigRetained x) == retainedRecords (fnRigRetained y) && retainedHeader (fnRigRetained x) == retainedHeader (fnRigRetained y)
     name = fnSceneName (fnRigScene start)
     go (a, b) fuel
       | fuel == 0 = ["lockstep did not finish"]
