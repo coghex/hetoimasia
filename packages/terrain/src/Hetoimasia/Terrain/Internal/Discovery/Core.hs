@@ -2887,12 +2887,17 @@ retainedFromRecords h entries = do
           unless (towards askUp TopFace && towards askDown BottomFace) (Left (MalformedRecord (KeyLink node)))
         _ → Right ()
       where
+        -- every member, a plain record at the end of a list included, is a node a function source has, as is its parent
         walkList knownRoot nextAt seen (key, first) = go seen (Just first)
           where
             go acc Nothing = Right acc
             go acc (Just node)
-              | node `Set.member` acc || not (Map.member (KeyLink node) m) || not (knownRoot node) = Left (MalformedRecord key)
+              | node `Set.member` acc || not (functionLink node) || not (knownRoot node) = Left (MalformedRecord key)
               | otherwise = go (Set.insert node acc) (nextAt node)
+            functionLink node = functionNode node && case linkAt m node of
+              Just (LinkChild parent, _) → functionNode parent
+              Just (LinkRoot _, _) → True
+              Nothing → False
     -- what only a function source's history holds: a chunk's record, a pocket's name, a next, an ask or an owed member
     functionHistory m = any functionRecord (Map.toList m)
     functionRecord = \case

@@ -297,8 +297,8 @@ visitSpec = describe "visits" $ do
 -- Six chunks of caves that open up and down
 
 -- | Six chunks at level 1, two rows of three, under a surface at level 60. The first row holds a tunnel at level 50 from a mouth
--- at column (5, 5), which rises at column (24, 5) to the top of chunk (1, 0, 1) and falls at column (36, 5) to the floor of chunk
--- (2, 0, 1). The second row holds a sealed tunnel at level 58, which a dig opens, rising at column (10, 20) to the top of chunk
+-- at column (5, 5), which rises at column (24, 5) to the top of chunk (1, 0, 1) and falls at column (36, 5) through the floor of
+-- chunk (2, 0, 1) to level 20 of chunk (2, 0, 0). The second row holds a sealed tunnel at level 58, which a dig opens, rising at column (10, 20) to the top of chunk
 -- (0, 1, 1) and falling at column (40, 20) to the floor of chunk (2, 1, 1). A sealed cave nothing opens runs across the rows at
 -- column x 20, level 40, and falls to the floor of chunk (1, 1, 1). The columns around each rising shaft hold rock to level 100.
 sixAsking ∷ Gen
@@ -312,7 +312,7 @@ sixAsking = shapeGen "six chunks of caves that open up and down" 0 128 sky (carv
       [(5, 5, z) | z ← [50 .. 59]]
         <> [(x, 5, 50) | x ← [5 .. 40]]
         <> [(24, 5, z) | z ← [51 .. 63]]
-        <> [(36, 5, z) | z ← [32 .. 49]]
+        <> [(36, 5, z) | z ← [20 .. 49]]
         <> [(x, 20, 58) | x ← [10 .. 40]]
         <> [(10, 20, z) | z ← [59 .. 63]]
         <> [(40, 20, z) | z ← [32 .. 57]]
@@ -375,6 +375,8 @@ orderSpec = describe "order" $
         followed = follow env reference
         seeds = [1 .. 6]
         orders = map orderOf seeds
+        -- the shaft's air in a chunk only following the wants processes
+        shaftBelow = [(36, 5, z) | z ← [20 .. 31]]
         stagedBeforeDig region seed = Stage region `elem` takeWhile (/= Dig) (schedule seed)
     -- the sample is worth the comparison: six distinct orders, none the reference's, the dig made before and after the chunk it
     -- digs into
@@ -394,6 +396,7 @@ orderSpec = describe "order" $
       wantedOf env ended `shouldBe` wantedOf env reference
       let again = follow env ended
       everyCell env again `shouldBe` everyCell env followed
+      forM_ shaftBelow $ \c → voidAt env again c `shouldBe` Right VoidKnown
       [stateOf env again region | region ← sixGround] `shouldBe` [stateOf env followed region | region ← sixGround]
       wantedOf env again `shouldBe` []
 
@@ -476,6 +479,10 @@ replaySpec = describe "records and replay" $ do
     rebuiltWith hiddenFirst id [(KeyLink source, RecLink hidden (Ring (Just source) 0))] `shouldBe` malformedLink source
     rebuiltWith hiddenFirst id [(KeyLink pocket, RecLink hidden (Ring (Just source) askDown))] `shouldBe` malformedLink pocket
     rebuiltWith revealed id [(KeyTodo listSeq, RecOwed OwnDone source)] `shouldBe` malformedTodo listSeq
+    -- a plain record at the end of a list, a run whose parent is a known source component
+    let pocketLink = maybe (error "the pocket has no link record") fst (lookup (KeyLink pocket) (retainedRecords revealed) >>= linkOf)
+        towardsRun = [(KeyLink pocket, RecLink pocketLink (Ring (Just run41) askDown))]
+    rebuiltWith revealed id (towardsRun <> [(KeyLink run41, RecChild source), (KeyLink source, RecRoot (Root 2 True))]) `shouldBe` malformedTodo listSeq
     -- an obligation with a sound list whose own part today's rules refuse: a position past every cell of the face it compares,
     -- and an edit with no connection left to inspect; one whose own work is finished holds a member by its form
     let west = 0x10

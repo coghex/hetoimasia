@@ -40,7 +40,7 @@ import qualified Hetoimasia.Terrain.Discovery as D
 import qualified Hetoimasia.Terrain.Discovery.Stored as Stored
 import Hetoimasia.Terrain.Runtime.Store.Internal.Ranges (Field (..), fieldRange)
 import Hetoimasia.Terrain.Runtime.Store.Internal.WorkRecords (decodeWork, encodeWork)
-import Hetoimasia.Terrain.Runtime.Store.Internal.Records (decodeKey, decodeMarkKey, decodeMarkValue, decodeValue, encodeBound, encodeKey, encodeValue, levelMaxExclusive, markKey, markValue, levelMin, retiredKey, storableRecord, treeOfKey, versionKey)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Records (decodeKey, decodeMarkKey, decodeMarkValue, decodeValue, encodeBound, encodeKey, encodeValue, levelMaxExclusive, markKey, markValue, levelMin, retiredKey, storableForm, storableRecord, treeOfKey, versionKey)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Tree
 import Test.Hspec
 import Test.TerrainRuntime.Store.Harness
@@ -1070,6 +1070,10 @@ spec = describe "the private page codec against independent bytes" $ do
       refused (go [(KeyLink pocket, Just (D.RecLink (D.LinkRoot (Root 1 False)) (D.Ring (Just pocket) D.askDown)))])
       refused (go [(KeyLink pocket, Just (D.RecLink (D.LinkRoot (Root 1 True)) (D.Ring Nothing D.askUp)))])
       refused (go [(KeyTodo 0, Just (D.RecOwed D.OwnDone pocket))])
+      -- the planner decides by the form alone, before the encoder is reached, and holds today's link forms as it does today
+      map storableForm [D.RecLink (D.LinkRoot (Root 1 False)) (D.Ring (Just pocket) 0), D.RecLink (D.LinkChild pocket) (D.Ring Nothing D.askUp), D.RecOwed D.OwnDone pocket]
+        `shouldBe` [False, False, False]
+      map storableForm [RecRoot (Root 1 True), RecChild pocket] `shouldBe` [True, True]
       -- a deletion under a key this format has no kind for is refused as a write is
       refused (go [(KeyProcessed region, Nothing)])
       refused (go [(KeyWanted region, Nothing)])
