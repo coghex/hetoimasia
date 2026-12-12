@@ -1486,6 +1486,9 @@ data AnalysisRec = AnalysisRec
   , -- | Its creation serial, from the one counter of generation calls ('stateNextCall'): workers take calls and analyses
     -- in creation order.
     analysisSerial ∷ {-# UNPACK #-} !Word64
+  , -- | The attempt of the chain's work it was made for ('cwAttempt'): its result is kept only for that attempt, so work chosen
+    -- again never takes an analysis an earlier attempt left being made.
+    analysisAttempt ∷ {-# UNPACK #-} !Word64
   }
 
 -- | Where an analysis is: waiting for a worker, being made on one (its index), or ended with its result.
@@ -1524,11 +1527,14 @@ data Chain = Chain
     chainBlocked ∷ !(Maybe ChainMark)
   , -- | Moved by every arrival and every release of one of the arena's chunks.
     chainEpoch ∷ !Word64
+  , -- | A staging was refused because the obligations the store holds pending are at their limit: queued batches come before
+    -- stagings until a staging commits, so the queue that keeps the staging out drains first.
+    chainQueueFirst ∷ !Bool
   }
 
 -- | A function arena's chain at its open: nothing held, nothing wanted (a new store records no want), nothing in progress.
 newChain ∷ Chain
-newChain = Chain Set.empty (Just []) Nothing Nothing 0
+newChain = Chain Set.empty (Just []) Nothing Nothing 0 False
 
 -- | What a piece of the chain's work is for.
 data ChainTarget
@@ -1542,13 +1548,15 @@ data ChainTarget
 
 -- | One piece of the chain's work, from its choice to its end: the chunks its plan named, in order (at most two, each with an
 -- analysis), whether its batch is planned as one structural update, the chunks it holds an ask on (at most three: the wanted
--- chunk and the two the plan named), and whether one of them was dropped by the model or failed to load.
+-- chunk and the two the plan named), whether one of them was dropped by the model or failed to load, and the attempt it is (a
+-- serial from 'stateNextCall', new at its choice and at its replanning as one structural update), which its analyses carry.
 data ChainWork = ChainWork
   { cwTarget ∷ !ChainTarget
   , cwNamed ∷ ![RegionCoord]
   , cwSingle ∷ !Bool
   , cwAsks ∷ !(Set RegionCoord)
   , cwBroken ∷ !Bool
+  , cwAttempt ∷ !Word64
   }
   deriving stock (Eq, Show)
 

@@ -300,7 +300,8 @@ nextWork svc token = do
                   then pure []
                   else fmap catMaybes . forM (Map.keys (stateChains st)) $ \aid →
                     chainAction st aid <&> \case
-                      Just ReadWants | holdReads → Nothing
+                      -- held as every read is, and offered only when a pinned read of the arena can start
+                      Just ReadWants | holdReads || not (canStartGather (gathersPerArena (serviceConfig svc)) st adm aid) → Nothing
                       Just _ → Just (WChain aid)
                       Nothing → Nothing
               let backedNow = catMaybes readyTasks <> chainNow
@@ -995,13 +996,12 @@ delivered svc key gathered = (case key of GatherRequest rid → probe svc (Point
   -- A CHAIN'S READ OF THE WANTED CHUNKS: what it found is the chain's to choose from; a read that failed is recorded as any
   -- read's failure is (a pause for its cause), and the chain tries again once the state changes
   (GatherChain aid, GatheredWanted page) → atomically (chainWantedRead svc aid page)
-  (GatherChain aid, GatheredFailed handling) → do
-    case handling of
-      HandlePause condition fault → atomically (pauseArena svc aid condition fault)
-      HandleRetryLater _ → atomically (notePressure svc)
-      HandleDefect why → failWith svc (OwnerDefect why) []
-      _ → pure ()
-    atomically (chainReadFailed svc aid)
+  (GatherChain aid, GatheredFailed handling) → case handling of
+    -- storage pressure: the read is started again once the pressure gate that holds every read opens
+    HandleRetryLater _ → atomically (notePressure svc)
+    HandlePause condition fault → atomically (pauseArena svc aid condition fault >> chainReadFailed svc aid)
+    HandleDefect why → failWith svc (OwnerDefect why) []
+    _ → atomically (chainReadFailed svc aid)
   (GatherChain _, GatheredNothing) → pure ()
   (GatherChain aid, _) → failWith svc (OwnerDefect (Text.pack ("a chain's read of the wanted chunks answered something else: " <> show aid))) []
   (_, GatheredWanted _) → failWith svc (OwnerDefect "a read that was not a chain's answered the wanted chunks") []
@@ -1991,6 +1991,8 @@ slotOver svc task done = do
         let onRecord record = record {faultSetAside = work : filter (/= work) (faultSetAside record)}
          in s {stateArenas = Map.adjust (\a → a {arenaFaults = Map.adjust onRecord CondIo (arenaFaults a)}) aid (stateArenas s)}
   chain <- atomically $ do
+    -- the analyses a closed arena's plan held until now go
+    when (slotWork task == SlotDiscovery) (dropGoneAnalyses svc)
     s <- readSt svc
     pure (slotWork task == SlotDiscovery && maybe False (isJust . arenaGenerator) (Map.lookup aid (stateArenas s)))
   case (slotWork task, done) of

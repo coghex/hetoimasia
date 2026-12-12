@@ -27,6 +27,7 @@ module Hetoimasia.Terrain.Runtime.Internal.Core
   , modifyChain
   , chainChunkArrived
   , endChainOf
+  , dropGoneAnalyses
   , recordDefect
   , recordFatalDefect
   , takeUnreportedSTM
@@ -217,6 +218,8 @@ decisionVictims ∷ R.Decision → [(R.RegionKey, Bool)]
 decisionVictims (R.Accepted admission) = victimsOf admission
 decisionVictims decision@R.CameraSet {} = concatMap victimsOf (R.cameraAdmitted decision)
 decisionVictims (R.Serviced served) = concatMap (victimsOf . snd) served
+-- a reveal chain's ask takes victims as a view's demand does
+decisionVictims (R.ChunkAsked admission) = victimsOf admission
 decisionVictims _ = []
 
 victimsOf ∷ R.Admission → [(R.RegionKey, Bool)]
@@ -233,7 +236,7 @@ applyEvent svc event = do
     Left _ → pure outcome
     Right report → do
       writeTVar (serviceState svc) $
-        (if freesCapacity event then \x → x {stateFreed = True, stateDispatchIdle = False, stateRoomEpoch = stateRoomEpoch x + 1} else id)
+        (if freesCapacity event || releasedRoom st event report then \x → x {stateFreed = True, stateDispatchIdle = False, stateRoomEpoch = stateRoomEpoch x + 1} else id)
         st
           { stateModel = model
           , stateVictims = stateVictims st <> Seq.fromList (decisionVictims (R.reportDecision report))
@@ -294,18 +297,34 @@ chainChunkLeft svc aid region = modifyChain svc aid (\c → c {chainUnstaged = S
 -- | THE END OF AN ARENA'S CHAIN, by its close or its retirement: its asks go with the arena's other demand ('R.RetireArena'), the
 -- analyses its plan holds are dropped, one a worker has claimed ends when the worker reports (as a claimed packing call does),
 -- and the turn at the analyses is given up. Nothing stays reserved for the chain of an arena that is gone.
+--
+-- The arena's analysed chunks leave its generator, which a retiring arena keeps. A plan the slot runs for the arena holds its
+-- ground until the slot's run ends: its analyses stay counted until then ('dropGoneAnalyses').
 endChainOf ∷ Service → ArenaId → STM ()
-endChainOf svc aid =
-  modifySt svc $ \st →
-    st
-      { stateChains = Map.delete aid (stateChains st)
-      , stateAnalyses = Map.filterWithKey (\(a, _) rec → a /= aid || isClaimed (analysisPhase rec)) (stateAnalyses st)
-      , stateAnalysisTurn = if stateAnalysisTurn st == Just aid then Nothing else stateAnalysisTurn st
+endChainOf svc aid = do
+  st ← readSt svc
+  let running = case stateSlot st of
+        Just task → slotArena task == aid && slotWork task == SlotDiscovery
+        Nothing → False
+  forM_ ((Map.lookup aid (stateArenas st) <|> Map.lookup aid (stateRetiring st)) >>= arenaGenerator) $ \(GenSource _ _ chunks) →
+    modifyTVar' chunks (\c → c {genAnalysed = Map.empty})
+  modifySt svc $ \cur →
+    cur
+      { stateChains = Map.delete aid (stateChains cur)
+      , stateAnalyses = if running then stateAnalyses cur else Map.filterWithKey (\(a, _) rec → a /= aid || analysisClaimed rec) (stateAnalyses cur)
+      , stateAnalysisTurn = if stateAnalysisTurn cur == Just aid then Nothing else stateAnalysisTurn cur
       }
-  where
-    isClaimed = \case
-      AnalysisClaimed _ → True
-      _ → False
+
+-- | The slot's run ended: the analyses of arenas that are gone, which their plan held until then, are dropped (a claimed one is
+-- its worker's to let go of).
+dropGoneAnalyses ∷ Service → STM ()
+dropGoneAnalyses svc = modifySt svc $ \st →
+  st {stateAnalyses = Map.filterWithKey (\(a, _) rec → Map.member a (stateArenas st) || analysisClaimed rec) (stateAnalyses st)}
+
+analysisClaimed ∷ AnalysisRec → Bool
+analysisClaimed rec = case analysisPhase rec of
+  AnalysisClaimed _ → True
+  _ → False
 
 -- | Events whose acceptance may have returned credits, so that what waits for
 -- capacity should be tried again. Every release path goes through 'applyEvent',
@@ -325,6 +344,16 @@ freesCapacity = \case
   R.HandoffFailed {} → True
   R.RemovalCommitted {} → True
   R.ReplacementCommitted {} → True
+  _ → False
+
+-- | Whether a chain's release of an ask made room: it left jobs unneeded, or its chunk is held and now kept by one interest
+-- fewer, so an ask or an admission may take it. A release that changed nothing of either frees nothing, so two chains that cannot
+-- both fit do not wake each other without end.
+releasedRoom ∷ St → R.Event → R.Report → Bool
+releasedRoom st event report = case (event, R.reportDecision report) of
+  (R.ReleaseChunkAsk a region, R.ChunkAskReleased gone cancelling) →
+    not (null gone && null cancelling)
+      || or [isJust (R.regionChunkBytes r) | r ← R.modelRegions (stateModel st), R.regionArena r == a, R.regionCoord r == region]
   _ → False
 
 -- | Record a defect that the caller is about to throw itself: it is counted as

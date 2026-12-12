@@ -50,6 +50,7 @@ import Hetoimasia.Foundation.Worker (WorkerDefinition, stopRequested, workerDefi
 import qualified Hetoimasia.Terrain.Discovery as D
 import Hetoimasia.Terrain.Generated (heldChunk, packChunk)
 import Hetoimasia.Terrain.Residency (RegionKey)
+import Hetoimasia.Terrain.Runtime.Internal.Chain (analysisCurrent)
 import Hetoimasia.Terrain.Runtime.Internal.Core
 import Hetoimasia.Terrain.Runtime.Internal.Types
 
@@ -124,8 +125,9 @@ analyseCall svc index key@(_, region) (GenSource source _ chunks) = do
           atomically (reportAnalysisSTM svc index key (modifyTVar' chunks (\c → c {genAnalysed = Map.insert region analysed (genAnalysed c)})) AnalysisMade)
 
 -- | A worker lets go of its analysis with its result. While the service is open and the arena's chain still names the chunk in
--- its plan's work, the result is kept for the owner (the analysed chunk written by @keep@); otherwise, the service closed, the
--- arena gone or the work ended, the analysis is removed and nothing is kept.
+-- the attempt of its work the analysis was made for, the result is kept for the owner (the analysed chunk written by @keep@);
+-- otherwise, the service closed, the arena gone or the work ended or chosen again, the analysis is removed and nothing is kept.
+-- Until then it is counted among the service's two.
 reportAnalysisSTM ∷ Service → Int → RegionKey → STM () → AnalysisResult → STM ()
 reportAnalysisSTM svc index key@(aid, region) keep result = do
   st ← readSt svc
@@ -137,7 +139,7 @@ reportAnalysisSTM svc index key@(aid, region) keep result = do
           when (result == AnalysisMade) keep
           modifySt svc (\cur → cur {stateAnalyses = Map.insert key rec {analysisPhase = AnalysisEnded result} (stateAnalyses cur)})
       where
-        named = Map.member aid (stateArenas st) && maybe False (elem region . cwNamed) (Map.lookup aid (stateChains st) >>= chainWork)
+        named = Map.member aid (stateArenas st) && analysisCurrent st aid region rec
     _ → pure ()
 
 -- | A worker lets go of its call with its result. While the service is open the result is kept for the owner (the chunk written

@@ -78,6 +78,7 @@ import Hetoimasia.Terrain.Palette (Palette)
 import qualified Hetoimasia.Terrain.Residency as R
 import Hetoimasia.Terrain.Residency (ArenaId, RequestId, Revision (..))
 import Hetoimasia.Terrain.Resident (Resident)
+import Hetoimasia.Terrain.Runtime.Internal.Chain (chainPlanValid)
 import Hetoimasia.Terrain.Runtime.Internal.Core
 import Hetoimasia.Terrain.Runtime.Internal.Receipts (settleSlot)
 import Hetoimasia.Terrain.Runtime.Internal.Types
@@ -235,6 +236,12 @@ decide svc credit dec = do
       , not (permittedWhilePaused (slotWork task) arena) →
           pure PausedFirst
       | otherwise → case decFor dec of
+          -- a reveal chain's plan publishes only while its work holds: an ask dropped, a chunk that failed or a staging's chunk
+          -- that left memory loses it, and the holder drains
+          ForBatch
+            | fmap slotWork (stateSlot st) == Just SlotDiscovery
+            , not (chainPlanValid st aid) →
+                pure LostToEnd
           ForBatch → do
             commitStore Nothing []
             -- a published maintenance transaction is the prerequisite its arena's other work waited for, once there is room for an edit

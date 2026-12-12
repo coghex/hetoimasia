@@ -115,7 +115,7 @@ import qualified Hetoimasia.Terrain.Runtime.Backed.Txn as Txn
 import qualified Hetoimasia.Terrain.Runtime.Backed.WriteProbe as WriteProbe
 import Hetoimasia.Terrain.Palette (Palette, PaletteError, emptyPalette, internMaterial, internSourceMaterials)
 import Hetoimasia.Terrain.Generated (generatedMaterials)
-import Hetoimasia.Terrain.Runtime.Internal.Chain (chainPlanner, chainReady)
+import Hetoimasia.Terrain.Runtime.Internal.Chain (chainPlanValid, chainPlanner, chainReady)
 import Hetoimasia.Terrain.Runtime.Internal.Core
 import Hetoimasia.Terrain.Runtime.Receipt (maxReceiptEntries)
 import Hetoimasia.Terrain.Runtime.Internal.Types hiding (OwnerPhase (..))
@@ -1212,7 +1212,7 @@ stepSlot svc = do
             -- ONCE ITS ARENA PAUSES, ORDINARY WORK IN FLIGHT STOPS: a removal's or discovery's transaction
             -- is cancelled and drains; reclamation goes on unless the pause is for integrity; a growth or
             -- a pending extra's release goes on (it is how a pause is cleared)
-            wanted = Map.member aid (stateArenas st) && requestAlive st (slotWork task) && not (slotYield task) && maybe False (permittedWhilePaused (slotWork task)) (Map.lookup aid (stateArenas st))
+            wanted = Map.member aid (stateArenas st) && requestAlive st aid (slotWork task) && not (slotYield task) && maybe False (permittedWhilePaused (slotWork task)) (Map.lookup aid (stateArenas st))
             end store' task' result = do
               atomically $ do
                 readSt svc >>= \s0 → sameCommittedSTM aid s0 store'
@@ -1263,12 +1263,13 @@ stepSlot svc = do
               WriteProbe.WBlocked wait → keep (WakeOn wait) >> pure SlotGoesOn
               WriteProbe.WOver result → end store' task' (\t → SlotWriteProbeOver t result)
   where
-    requestAlive st = \case
+    requestAlive st aid = \case
       SlotRemoval rid → Map.member rid (stateRequests st)
       SlotGrowth rid → Map.member rid (stateRequests st)
       SlotRelease rid → Map.member rid (stateRequests st)
       SlotWriteProbe rid → Map.member rid (stateRequests st)
-      SlotDiscovery → True
+      -- a reveal chain's plan whose work broke, or whose staging's chunk left, is cancelled as a removal whose request ended is
+      SlotDiscovery → chainPlanValid st aid
       SlotReclaim → True
       SlotAbandon → True
     classOf = \case
