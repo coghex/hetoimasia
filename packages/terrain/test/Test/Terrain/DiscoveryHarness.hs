@@ -778,6 +778,22 @@ checkedSetup rig = case fnInvariants rig <> fnCompareDrained rig of
   [] → rig
   problems → violation rig ("the prepared state is not legitimate: " <> unwords problems)
 
+-- | An operation's report must fit the allowance that call was given, beside the environment's
+-- limits ('fnInvariants'), or the operation is a violation.
+withinAllowance ∷ Allowance → Report → FnRig → FnRig
+withinAllowance allow r rig
+  | fitsAllowance allow r = rig
+  | otherwise = violation rig ("a report exceeds its call's allowance " <> show allow <> ": " <> show r)
+
+-- | A report within the allowance its call was given.
+fitsAllowance ∷ Allowance → Report → Bool
+fitsAllowance allow r =
+  reportReads r <= allowReads allow
+    && reportAttemptedReads r <= allowReads allow
+    && reportWrites r <= allowWrites allow
+    && reportDeltaBytes r <= allowDeltaBytes allow
+    && reportScratchBytes r <= allowScratchBytes allow
+
 -- | The state an operation left: it must hold the invariants and the stated limits, and lie within
 -- the oracle's bounds, or the operation is a violation.
 fnCheckedState ∷ String → FnRig → FnRig
@@ -842,7 +858,7 @@ batchFnRigChecked allow rig = case batchFnRig allow rig of
 -- the pair is built, so it fails even an example that reads only the outcome.
 editFnRigP ∷ Provider → Allowance → Cell3 → FnRig → (FnRig, EditKind)
 editFnRigP provider allow cell rig = case editRaw provider allow cell rig of
-  (rig', kind@(EditApplied _)) → let checked = fnCheckedState ("the removal of " <> show cell) rig' in checked `seq` (checked, kind)
+  (rig', kind@(EditApplied r)) → let checked = withinAllowance allow r (fnCheckedState ("the removal of " <> show cell) rig') in checked `seq` (checked, kind)
   other → other
 
 -- | 'editFnRig' without the state check, for a measurement of the library's work alone.
@@ -884,7 +900,7 @@ batchFnRig allow rig = batchFnRigP (fnRigProvider rig) allow rig
 -- | The same through an explicit provider. The check runs before the pair is built.
 batchFnRigP ∷ Provider → Allowance → FnRig → (FnRig, Batch)
 batchFnRigP provider allow rig = case batchRaw provider allow rig of
-  (rig', batch@(BatchProgress _ _)) → let checked = fnCheckedState "a batch" rig' in checked `seq` (checked, batch)
+  (rig', batch@(BatchProgress r _)) → let checked = withinAllowance allow r (fnCheckedState "a batch" rig') in checked `seq` (checked, batch)
   other → other
 
 batchRaw ∷ Provider → Allowance → FnRig → (FnRig, Batch)
