@@ -226,10 +226,15 @@ own rules apply (D-17): the ask is camera work, and one that does not fit is bus
 (`reportChainDropped`), or whose job fails with the chain among the failed owners, ends the work, which stays owed. Work that could not
 go on (a busy or dropped ask, a chunk that failed, a plan refused at a limit) stays owed and is parked with what refused it, recorded
 in the transaction that refused it: the store version a limit of the store, a failed analysis or a failed read refused it at; the
-reader's pin that blocked its plan; every ask of the work, for an ask that did not fit or that the model dropped; the chunk whose load
-failed. Each time the owner chooses its work it checks each parked piece against the state then, by a pure predicate of its refusal,
-and tries only a piece the check admits: the store has committed since; the pin is no longer the oldest; the model, as it is, would
-admit all those asks together (a dry run whose result is dropped); the chunk is held. A check is not a try: it takes no slot, makes
+reader's pin that blocked its plan; for a staging refused at the limit of pending obligations, how many were pending; the work's asks
+in the order it makes them, for an ask that did not fit or that the model dropped; the chunk whose load failed. Each time the owner
+chooses its work it checks each parked piece against the state then, by a pure predicate of its refusal, and tries only a piece the
+check admits: the store has committed since; the pin is no longer the oldest; fewer obligations are pending; the model, as it is,
+would admit the work's next step, the asks of its chunks held now and of the first one not held, since it asks each only once the one
+before is held (a dry run whose result is dropped); the chunk is held. A pause parks nothing: a paused arena plans nothing, and its
+work is tried once the pause clears, whatever cleared it. Only the chain's own plan ends its work at a publication; a reclamation's
+leaves it as it is. The wanted chunks are read sixteen at a time, and the chain reads further pages while every one it knows is
+parked, up to 64, so a wanted chunk that cannot be staged does not hide the others. A check is not a try: it takes no slot, makes
 no ask, releases nothing and commits nothing, so a failing check changes nothing and wakes no one, and a change made while work
 drained is seen by the next check. No epoch, counter or mark decides a retry. Against unchanged state the chain does nothing, so the
 owner comes to rest with the work still owed. A staging whose chunk left memory is not parked; the arena's other work goes on. The
