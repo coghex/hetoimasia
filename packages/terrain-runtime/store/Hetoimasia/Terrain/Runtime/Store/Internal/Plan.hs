@@ -875,8 +875,9 @@ planRecords bounds cfg ident roots pins staging win0 cls cand = settleAt bounds 
   let palette = siPalette ident
   if authArena base /= siArena ident then refuse (Invalid ForeignArena) else pure ()
   if base /= hAuthority hdr then refuse (Stale (StaleAuthority base (hAuthority hdr))) else pure ()
-  -- only a completed closure makes what a closure makes: an edit neither begins nor ends a history that holds one, and passes finished obligations but makes none
-  if hRebuilt next /= hRebuilt hdr || hConsumed next > hConsumed hdr || any (not . storableDelta palette) (dlWrites cand) || any (not . madeHere next) (dlWrites cand) || any (not . heldBy next) (dlWrites cand) then refuse (Invalid UnsupportedRecordKind) else pure ()
+  -- only a completed closure makes what a closure makes: an edit neither begins nor ends a history that holds one, and passes finished obligations but makes none;
+  -- every write is held to the rule its reads hold records to before any value of the delta reaches the encoder ('storableDelta' encodes one)
+  if hRebuilt next /= hRebuilt hdr || hConsumed next > hConsumed hdr || any (not . heldBy next) (dlWrites cand) || any (not . storableDelta palette) (dlWrites cand) || any (not . madeHere next) (dlWrites cand) then refuse (Invalid UnsupportedRecordKind) else pure ()
   if dlUpdates cand > maxBatchUpdates then refuse (Invalid (TooManyUpdates (dlUpdates cand))) else pure ()
   expected ← maybe (refuse (Invalid RevisionArithmetic)) pure (nextAuthority base (dlTerrain cand) (dlKnowledge cand))
   if hAuthority next /= expected then refuse (Invalid InconsistentRevisions) else pure ()
