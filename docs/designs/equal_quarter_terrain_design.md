@@ -10,7 +10,7 @@ Status legend: `[ ]` unprocessed · `[#N]` linked to issue N · `[no-issue]` rev
 ## Processing status
 
 - [x] EPIC. Give corner terrain equal-quarter geometry — [#900]
-- [ ] EQ-1. Build convex polygon patches and collapse planar cells
+- [x] EQ-1. Build convex polygon patches and collapse planar cells — [#901]
 - [ ] EQ-2. Switch solids, openings and discovery to equal quarters
 - [ ] EQ-3. Verify native and Lua agreement through edits and reload
 
