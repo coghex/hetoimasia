@@ -875,7 +875,7 @@ editRaw provider allow cell rig =
   where
     header = retainedHeader (fnRigRetained rig)
     mustTile3 (x, y, z) = mustTile x y z
-    solid = statedCell (fnSceneGround (fnRigScene rig)) [(x, y, z, z + 1) | (x, y, z) ← fnRigRemovals rig] cell /= Nothing
+    solid = Set.notMember cell (fnRigHistory rig) && statedCell (fnSceneGround (fnRigScene rig)) [(x, y, z, z + 1) | (x, y, z) ← fnRigRemovals rig] cell /= Nothing
 
 -- | Run one discovery batch and apply its candidate; a batch's state is checked ('fnCheckedState').
 batchFnRig ∷ Allowance → FnRig → (FnRig, Batch)

@@ -64,6 +64,15 @@ cleanly rig actions =
 fullAllowance ∷ Allowance
 fullAllowance = allowanceOf defaultDiscoveryLimits
 
+-- | A report within the allowance its call was given.
+fitsAllowance ∷ Allowance → Report → Bool
+fitsAllowance allow r =
+  reportReads r <= allowReads allow
+    && reportAttemptedReads r <= allowReads allow
+    && reportWrites r <= allowWrites allow
+    && reportDeltaBytes r <= allowDeltaBytes allow
+    && reportScratchBytes r <= allowScratchBytes allow
+
 limitsWith ∷ Integer → DiscoveryLimits
 limitsWith batch = either (error . show) id (mkDiscoveryLimits baseSpec {specBatchUpdates = batch})
 
@@ -411,8 +420,16 @@ limitSpecs = describe "limits" $ do
         (label, halt exact, stateOf exactRig) `shouldBe` (label, halt full, stateOf fullRig)
         -- one unit less stops on that resource, or refuses naming it, and the work resumes
         -- under the full allowance to the oracle's drained knowledge
-        let (shortRig, short) = batchFnRig (with (amount - 1)) queued
+        let shortAllowance = with (amount - 1)
+            (shortRig, short) = batchFnRig shortAllowance queued
         (label, stoppedOn resource short) `shouldBe` (label, True)
+        -- a stop leaves work, its report within the allowance of that call; a refusal changes nothing
+        case short of
+          BatchProgress r (HaltCapacity _) → do
+            (label, fnPendingOf shortRig > 0) `shouldBe` (label, True)
+            (label, fitsAllowance shortAllowance r) `shouldBe` (label, True)
+          BatchRefused _ → (label, stateOf shortRig) `shouldBe` (label, stateOf queued)
+          _ → pure ()
         let resumed = drainFnRig fullAllowance shortRig
         (label, fnCompareDrained resumed) `shouldBe` (label, [])
   it "refuses at the retained-byte and obligation limits and resumes once there is room" $ do
