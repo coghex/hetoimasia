@@ -38,7 +38,7 @@ concrete precondition
 - [x] WGS-22. Let a camera view ask for its regions' chunks in the residency model — [#877]
 - [x] WGS-18. Surface reads, views and borrowed snapshots over a function arena — [#874]
 - [x] WGS-24. Store the reveal records and plan a chunk's processing — [#895]
-- [ ] WGS-25. Let the reveal chain ask for a chunk in the residency model
+- [x] WGS-25. Let the reveal chain ask for a chunk in the residency model — [#896]
 - [ ] WGS-13. Run the reveal chain when a chunk loads
 - [ ] WGS-5. Edit generated ground
 - [ ] WGS-10. Move the terrain service's suites onto function ground
@@ -1588,6 +1588,10 @@ for the manager's ordering:
   and brings the measured figure to the owner.
 
 ### WGS-25. Let the reveal chain ask for a chunk in the residency model
+
+> Filed as #896. Its open question was settled at filing, with no new figure:
+> a chain's ask is best-effort work treated as a view's interest is, paid from
+> the camera's share at existing charges, with nothing pending in the model.
 
 - **Outcome:** in the residency model of `hetoimasia-terrain`, an arena's
   reveal chain can ask for one chunk and have it loaded, charged and dropped
