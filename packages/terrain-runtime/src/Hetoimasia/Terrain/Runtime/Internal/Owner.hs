@@ -192,6 +192,9 @@ retireBackedSTM svc = do
   -- the builds and deliveries are forgotten: a regional borrow whose request ended while either ran is
   -- released
   releaseAllOrphansSTM svc
+  -- the owner's end goes through the one place that removes analysed chunks' records: a plan the slot ran no longer holds its
+  -- ground (its planner is dropped or detached), so its analyses go now; a claimed one stays its worker's
+  dropOrphanAnalyses svc
   where
     -- a run kept for its job keeps only that: its planner, and the ground a reveal chain's plan holds, go
     detached task = case slotRun task of
@@ -286,7 +289,7 @@ nextWork svc token = do
                   "the next transaction can never be granted: the edit bank cannot fund it and nothing in flight can (held closes: "
                     <> show (length (Storage.snHeld storage))
                     <> ")"
-              yieldToGrant <- if closing || isJust (stateSlot st) then pure False else readsYieldToGrant st adm storage
+              yieldToGrant <- readsYield st adm storage
               let holdReads = yieldToGrant || queueFull || pressed
               (prepareWork, commitWork) <- pickRequestWork svc st adm open holdReads
               grantWork <- if closing || isJust (stateSlot st) || pressed then pure Nothing else grantable st adm
@@ -444,6 +447,23 @@ backedTasks st = [t | Just t ← tasks]
 -- pin, and its storage jobs' result pages, transfer buffers and records. A grant refused for any
 -- other reason (credits held by anything but reads, or no contender at all: an earlier request of
 -- its arena still to commit, internal work waiting its turn, a paused arena) holds no read.
+-- | Whether the grant goes before a new read: never while the service closes or the slot is held.
+readsYield ∷ St → A.Admission → Storage.Snapshot → STM Bool
+readsYield st adm storage = if statePhase st == Closing || isJust (stateSlot st) then pure False else readsYieldToGrant st adm storage
+
+-- | THE READ GATE, as the owner's choice reads it, without its side effects: no new pinned read starts while the grant goes first,
+-- the storage service's queue is full, or the pressure the owner recorded still holds.
+readsHeld ∷ Service → STM Bool
+readsHeld svc = do
+  st <- readSt svc
+  adm <- readTVar (serviceEditBank svc)
+  storage <- Storage.snapshotOf (serviceStorage svc)
+  pressed <- case stateStoragePressure st of
+    Nothing → pure False
+    Just mark → (== mark) <$> pressureMark svc
+  yieldToGrant <- readsYield st adm storage
+  pure (yieldToGrant || Storage.snQueued storage >= maxQueuedJobs || pressed)
+
 readsYieldToGrant ∷ St → A.Admission → Storage.Snapshot → STM Bool
 readsYieldToGrant st adm sn = do
   candidates <- contenders st
@@ -727,9 +747,17 @@ perform svc = \case
     pure (Step True present)
   WChain → do
     takeTurn svc TurnPrepare
-    stepped <- atomically (chainStepSTM (\a after → startGatherFor svc (GatherChain a) a (ReadWanted after)) svc)
+    -- the read gate is checked again where a read of the wanted chunks starts: the step taken may not be the one chosen
+    stepped <- atomically (chainStepSTM (\a after → readGate a >>= \open' → if open' then startGatherFor svc (GatherChain a) a (ReadWanted after) else pure False) svc)
     when stepped (probe svc PointChainStepped)
     pure (Step True stepped)
+    where
+      -- as the owner's choice offers a read ('usable'): the read gate open and a gather of the arena free to start
+      readGate a = do
+        held <- readsHeld svc
+        st <- readSt svc
+        adm <- readTVar (serviceEditBank svc)
+        pure (not held && canStartGather (gathersPerArena (serviceConfig svc)) st adm a)
   WReport → do
     -- A defect was recorded where nothing could throw (a host callback that failed
     -- inside a closing transaction). The cleanup is committed; now the owner ends
@@ -2005,9 +2033,7 @@ slotOver svc task done = do
     -- A PLAN OF A FUNCTION ARENA'S REVEAL CHAIN that did not publish: what it means is the chain's, applied only to the piece that
     -- started it while that piece is in hand and not ended, checked in the transaction that applies it, with the cause of a
     -- refusal recorded as any transaction's (a pause, pressure, maintenance first) in that same transaction. A result for a piece
-    -- that has ended is dropped whole. A defect is the service's, whatever became of the piece.
-    (SlotDiscovery, Aborted HandleSerialize) | chain → aborted aid (slotWork task) HandleSerialize
-    (SlotDiscovery, Aborted (HandleDefect why)) | chain → aborted aid (slotWork task) (HandleDefect why)
+    -- that has ended is dropped whole, a defect of the store's transaction included; a current one's defect ends the owner.
     (SlotDiscovery, _) | chain → do
       let recordCause = case done of
             MaintenanceFirst → markMaintenance

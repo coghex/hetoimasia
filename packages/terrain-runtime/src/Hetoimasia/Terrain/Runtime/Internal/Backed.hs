@@ -881,7 +881,7 @@ stepGatherTask svc key deliver = do
                 -- retained bank is charged: from the build's own count, never the flags walked
                 (GatherRequest rid, GatheredEdited regions _ _ _) → Just (rid, DeliversEdited regions (gatherPrepares task))
                 _ → Nothing
-          atomically $ do
+          given ← atomically $ do
             s ← readSt svc
             forM_ (storeOfArena s aid) $ \(current, _) → do
               sameCommittedSTM aid s (release' current run)
@@ -900,21 +900,23 @@ stepGatherTask svc key deliver = do
               (GatherChain _, Nothing) → pure ()
             -- A CHAIN'S READ OF THE WANTED CHUNKS is applied here, in the transaction that ends the read, by its one place
             -- ('chainReadOver'), which checks it is current before it records anything, its cause included: no state between shows
-            -- the read over and its result not yet applied. A defect is the owner's to fail on.
-            case (key, result) of
-              (GatherChain a, GatheredWanted page) → chainReadOver svc a (pure ()) (Right page)
+            -- the read over and its result not yet applied. A defect is the owner's to fail on only if the read is current; one
+            -- of a read that is not is dropped with the rest of it, and the owner is given nothing.
+            given ← case (key, result) of
+              (GatherChain a, GatheredWanted page) → result <$ chainReadOver svc a (pure ()) (Right page)
               (GatherChain a, GatheredFailed handling) → case handling of
                 -- storage pressure, a gate: the read starts again once the pressure gate that holds every read opens
-                HandleRetryLater _ → chainReadOver svc a (notePressure svc) (Left False)
+                HandleRetryLater _ → result <$ chainReadOver svc a (notePressure svc) (Left False)
                 -- a pause, a gate: the pass starts afresh once it ends
-                HandlePause condition fault → chainReadOver svc a (pauseArena svc a condition fault) (Left False)
-                HandlePausedFor _ → chainReadOver svc a (pure ()) (Left False)
-                HandleDefect _ → pure ()
-                _ → chainReadOver svc a (pure ()) (Left True)
-              (GatherChain a, GatheredNothing) → chainReadOver svc a (pure ()) (Left False)
-              _ → pure ()
+                HandlePause condition fault → result <$ chainReadOver svc a (pauseArena svc a condition fault) (Left False)
+                HandlePausedFor _ → result <$ chainReadOver svc a (pure ()) (Left False)
+                HandleDefect _ → (\current → if current then result else GatheredNothing) <$> chainReadOver svc a (pure ()) (Left False)
+                _ → result <$ chainReadOver svc a (pure ()) (Left True)
+              (GatherChain a, GatheredNothing) → result <$ chainReadOver svc a (pure ()) (Left False)
+              _ → pure result
             markFreed svc
-          deliver result `finally` (forM_ delivering (\(rid, _) → atomically (endDelivery rid)) >> when holdsGrant (atomically (modifySt svc (\s' → s' {stateDeliveryGrants = stateDeliveryGrants s' - 1}) >> modifyTVar' (serviceEditBank svc) (releaseCredit (gatherGrant task)) >> markFreed svc)))
+            pure given
+          deliver given `finally` (forM_ delivering (\(rid, _) → atomically (endDelivery rid)) >> when holdsGrant (atomically (modifySt svc (\s' → s' {stateDeliveryGrants = stateDeliveryGrants s' - 1}) >> modifyTVar' (serviceEditBank svc) (releaseCredit (gatherGrant task)) >> markFreed svc)))
   where
     endDelivery rid = do
       modifySt svc (\s → s {stateDelivering = Map.delete rid (stateDelivering s)})

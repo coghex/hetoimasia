@@ -511,7 +511,7 @@ settleHead svc aid region = do
 -- | What the end of a plan of the chains that did not publish means for the piece in hand, applied only to the piece that started
 -- it, still in hand and not ended, checked in this transaction: a result for a piece that has ended, or whose end is recorded
 -- (an ask dropped while the plan ran), is dropped whole, the cause @recordCause@ would record (a pause, pressure, maintenance)
--- included, and the recorded end stands. The slot starts no other plan of the chains until this one is over, so the piece in hand
+-- and a defect of the store included, and the recorded end stands. The slot starts no other plan of the chains until this one is over, so the piece in hand
 -- of the arena is the one the plan was granted for. 'Left' a defect to end the owner with.
 chainSlotOver ∷ Service → ArenaId → (Word64, Maybe Word64) → STM () → Done → STM (Either Text.Text ())
 chainSlotOver svc aid (_, pin) recordCause done = do
@@ -538,6 +538,9 @@ chainSlotOver svc aid (_, pin) recordCause done = do
             Right () <$ endPiece svc EndDone
         | otherwise → Right () <$ endPiece svc EndRefused
       ReaderBlocks _ _ → Right () <$ endPiece svc (EndReader pin)
+      -- a defect of the store's transaction ends the owner: only for a result that is current, like any other
+      Aborted HandleSerialize → pure (Left "the slot's transaction was refused for another transaction")
+      Aborted (HandleDefect why) → pure (Left why)
       -- a limit of the arena's store (a discovery limit, a full edit file) or any other refusal stops the chain's plans as it
       -- stops discovery (D-19): tried again in the next pass
       Aborted _ → Right () <$ endPiece svc EndRefused
@@ -569,16 +572,19 @@ chainSlotOver svc aid (_, pin) recordCause done = do
 -- current refusal ends the pass's wanted chunks as a refusal by the store does, tried again in the next pass; a current gate (a
 -- pause, pressure, a cancellation) records its cause and marks nothing, and the read starts again once the gate opens. The store
 -- held as many wanted chunks as the read counted at that version, so a read from the first that finds none while it counted
--- some is a defect.
-chainReadOver ∷ Service → ArenaId → STM () → Either Bool D.WantedPage → STM ()
+-- some is a defect. Whether the result was current: a defect of a read that is not is dropped with the rest of it.
+chainReadOver ∷ Service → ArenaId → STM () → Either Bool D.WantedPage → STM Bool
 chainReadOver svc aid recordCause outcome = do
   st ← readSt svc
   let c0 = chainOf st aid
       p0 = chainPass c0
       version = fmap (storeVersion . arenaStore) (Map.lookup aid (stateArenas st))
-  forM_ (chainReadFrom c0) $ \rd → do
+  case chainReadFrom c0 of
+   Nothing → pure False
+   Just rd → do
     modifyChain svc aid (\c → c {chainReadFrom = Nothing})
-    when (version == Just (readVersion rd) && readFrom rd == passLastWant p0) $ do
+    let current = version == Just (readVersion rd) && readFrom rd == passLastWant p0
+    current <$ when current (do
       recordCause
       case outcome of
         Right page → do
@@ -586,7 +592,7 @@ chainReadOver svc aid recordCause outcome = do
           when (isNothing (readFrom rd) && null (D.wantedChunks page) && readCounted rd > 0) $
             recordDefect svc (AccountingDefect (Text.pack ("the store's wanted chunks were read as none while it counted " <> show (readCounted rd))))
         -- refused: the pass's wanted chunks end; stopped by a gate: nothing is marked
-        Left refused → when refused (modifyChain svc aid (\c → c {chainPass = (chainPass c) {passWantsEnd = Just (readVersion rd)}}))
+        Left refused → when refused (modifyChain svc aid (\c → c {chainPass = (chainPass c) {passWantsEnd = Just (readVersion rd)}})))
 
 -- | The wanted chunks one read of them returns: the bound of the page the chain knows at once.
 wantedPageSize ∷ Int

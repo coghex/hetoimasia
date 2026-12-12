@@ -264,7 +264,8 @@ applyEvent svc event = do
             let here = [r | (a, r) ← dropped, a == pieceArena p, r `elem` pieceAsks p]
                 end
                   | or [a == pieceArena p && r `elem` pieceAsks p | (a, r) ← failed] = Just EndFailed
-                  | not (null here) = Just (EndRoom (filter (`notElem` here) (pieceAsks p) <> here))
+                  -- the asks in the order the piece made them, the dropped ones included: the order the line's dry run asks in
+                  | not (null here) = Just (EndRoom (pieceAsks p))
                   | otherwise = Nothing
              in p {pieceEnd = pieceEnd p <|> end, pieceAsks = filter (`notElem` here) (pieceAsks p)}
       unless (null failed && null dropped) $ modifySt svc (\cur → cur {statePiece = fmap record (statePiece cur)})
