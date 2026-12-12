@@ -1615,11 +1615,11 @@ reading must attribute is measured by walking it exactly (every closure reachabl
 | `pageStateEntryBytes` | every state is nullary: one cost | the four states | 64 | 80 | 16 B |
 | `overlayNodeBytes` | a leaf packs to its page payload; an internal page packs each entry one byte larger (the tag of its reference), so the shortest separator (`minKeyBytes`, 8) gives the most entries: 4,232 bytes packed | leaf and internal page of the free, retirement and runs trees | 4,478 (for its own 4,552) | payload + 320; the worst 4,564 | **74 B (2%)** |
 | `writtenPageBytes` | a plan's page list holds a cons cell, a tuple, a page number and a pinned buffer around each 4,096 bytes | tree leaf, tree internal, retirement list at its cap | 4,245 | 4,288 | **43 B (thin)** |
-| a `Facts` value | N packed read facts at the largest kind, N proof facts of the largest constructor (a LIST there, not the window's set), the worst fingerprint | reads 224 B each (own charge 233); proof facts 56 B each (80); one fingerprint of a live build with 16 readers, each on a version of its own, 8,533 B (`fingerprintBytes` 9,216) | a Facts of 3,628 reads and 1,088 proof facts: 905,000 | 941,580 (`factsRetainedBytes`) | 36,580 B |
+| a `Facts` value | N packed read facts at the largest kind, N proof facts of the largest constructor (a LIST there, not the window's set), the worst fingerprint | reads 296 B each (own charge 304, the link after a link with the widest link); proof facts 56 B each (80); one fingerprint of a live build with 16 readers, each on a version of its own, 8,533 B (`fingerprintBytes` 9,216) | a Facts of 3,449 reads and 1,088 proof facts: 1,081,800 | 1,144,752 (`factsRetainedBytes`) | 62,952 B |
 | `typedReadBytes` | a floor answer that found one level of an exact cell naming a source node, as #661's core holds a read: in the floor map and as its record, each in its ascending list, a cell of its own for every entry and the palette's material shared | the pairings of a key and a record and the floor queries | 672 | 704 | 32 B |
 | `headerBytes` | an authority and three counters, all at their largest | one | 113 | 128 | 15 B |
 
-The read facts at their ceiling (3,628, each a link to a source node) retain 837,488 of `maxReadFactBytes` (1,048,576). The terms of the charge
+The read facts at their ceiling (3,449, each the link after a link with the widest link, a function source's child) retain 1,021,480 of `maxReadFactBytes` (1,048,576). The terms of the charge
 with no heap structure behind them are LEDGER terms, named as such and not measured: `ramPagePins` (16 a window page), the
 continuation's base (1,024 + 8 a window page), the 4,096-byte scratch, and the descriptor records of the admission.
 
