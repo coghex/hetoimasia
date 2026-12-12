@@ -117,9 +117,12 @@
 -- An arena incarnation's reveal chain is a third owner of interests ('OwnerChain'),
 -- asking for chunks nobody else asked for. 'AskChunk' is one admission unit, decided at
 -- once, as a view's demand for the region would be whose cells are all resident and
--- which asks for the chunk: it gains its interest (no cell, the chunk) where the chunk
--- is held or camera work loads it, and otherwise a job that loads the chunk and no cell,
--- at that job's existing charges; its interest record is charged 64 bytes of staging.
+-- which asks for the chunk: it gains its interest (no cell, the chunk), and no job is
+-- created, where the chunk is held or a live job loads it. A live loader it shares
+-- becomes camera work if it was not already, charged to the camera's shares from then
+-- until it ends, as a view's demand shares one. Only where the chunk is absent and no
+-- live job loads it does the ask get a job that loads the chunk and no cell, at that
+-- job's existing charges. Its interest record is charged 64 bytes of staging.
 -- Every rule treats the chain's interest as a view's: camera work, the camera's share of
 -- the resident and staging banks, which victims it may take and dispatch order. It stores
 -- nothing pending and no description: an ask that does not fit now is busy and changes

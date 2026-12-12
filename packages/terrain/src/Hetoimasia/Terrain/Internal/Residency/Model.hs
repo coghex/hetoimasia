@@ -146,8 +146,9 @@ data Event
     ClearCameraDemand !ViewId
   | -- | The arena incarnation's reveal chain asks for one region's chunk alone: one admission unit, decided at once, as
     -- a view's demand for the region would be whose cells are all resident and which asks for the chunk. It gains its
-    -- interest where the chunk is held or camera work loads it, and otherwise gets a job that loads the chunk and no
-    -- cell. Nothing is kept pending: an ask that does not fit now is busy, for what a camera region's admission would
+    -- interest, and no job, where the chunk is held or a live job loads it; a loader it shares becomes camera work,
+    -- charged to the camera's shares, as one a view's demand shares does. Only where the chunk is absent and no live
+    -- job loads it does it get a job that loads the chunk and no cell. Nothing is kept pending: an ask that does not fit now is busy, for what a camera region's admission would
     -- be busy for. Asking again while the chain holds that interest changes nothing but the event clock.
     AskChunk !ArenaId !RegionCoord
   | -- | Drop the chain's ask for one region and the jobs that leaves unneeded. Releasing an ask the chain does not hold
