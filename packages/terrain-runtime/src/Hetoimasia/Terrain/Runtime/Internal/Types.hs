@@ -158,6 +158,7 @@ module Hetoimasia.Terrain.Runtime.Internal.Types
   , ChainTarget (..)
   , ChainWork (..)
   , ChainRefusal (..)
+  , cwAskOrder
   , Closure (..)
   , arenaAuthority
   , arenaRevision
@@ -1520,9 +1521,12 @@ data AnalysisResult
 data Chain = Chain
   { -- | The held chunks not staged since they arrived. A chunk that leaves memory before it was staged leaves this set.
     chainUnstaged ∷ !(Set RegionCoord)
-  , -- | Wanted chunks the store records, as read from it: each stays wanted until its staging commits (only a staging removes a
-    -- want), when it leaves this list. Empty: none read, or every one read has been staged.
+  , -- | Wanted chunks the store records, as read from it in pages, ascending: each stays wanted until its staging commits (only a
+    -- staging removes a want), when it leaves this list. Emptied when a commit adds wants, so the scan starts again.
     chainWanted ∷ ![RegionCoord]
+  , -- | Where the scan of the wanted chunks goes on: 'Just' the region after which the next page starts ('Nothing': from the
+    -- first), or 'Nothing' once the pages read reached the last wanted chunk.
+    chainWantedNext ∷ !(Maybe (Maybe RegionCoord))
   , -- | How many wanted records the store holds. A function arena's store is new at its open, with none, and every commit adds
     -- its plan's net change of wanted records ('effWanted'), in the publication's transaction: the figure is the store's.
     chainWantedCount ∷ !Int
@@ -1539,7 +1543,7 @@ data Chain = Chain
 
 -- | A function arena's chain at its open: nothing held, nothing wanted (a new store records no want), nothing in progress.
 newChain ∷ Chain
-newChain = Chain Set.empty [] 0 Nothing Map.empty Nothing False
+newChain = Chain Set.empty [] Nothing 0 Nothing Map.empty Nothing False
 
 -- | What a piece of the chain's work is for.
 data ChainTarget
@@ -1567,17 +1571,32 @@ data ChainWork = ChainWork
   }
   deriving stock (Eq, Show)
 
+-- | The chunks a piece of work asks for, in the order it asks them: its wanted chunk, then the chunks its plan named.
+cwAskOrder ∷ ChainWork → [RegionCoord]
+cwAskOrder w = [r | r ← nubOrd ([r | ChainWant r ← [cwTarget w]] <> cwNamed w), Set.member r (cwAsks w)]
+  where
+    nubOrd = go Set.empty
+    go _ [] = []
+    go seen (x : xs)
+      | Set.member x seen = go seen xs
+      | otherwise = x : go (Set.insert x seen) xs
+
 -- | What refused a piece of the chain's work, as it was in the refusing transaction. Each is checked against the current state
 -- by a pure predicate ('chainAdmitted'): the store that refused it has committed since; the reader's pin that blocked it is gone
--- (or the store committed); its asks, all of them together, would be admitted by the model now; the chunk that failed is held
--- now (or the store committed).
+-- (or the store committed); a batch has retired an obligation since; the next ask the work would make would be admitted by the
+-- model now; the chunk that failed is held now (or the store committed). A pause parks nothing: a paused arena plans nothing, and
+-- its work is tried once the pause clears.
 data ChainRefusal
   = -- | A limit of the arena's store (a discovery limit, a full edit file, any other refusal of its plan), an analysis that
     -- failed, a plan with nothing to do, a read that failed: the store version it was refused at.
     RefusedByStore !Word64
   | -- | A reader blocked the plan: the store version and the oldest pin it was refused at.
     RefusedByReader !Word64 !(Maybe Word64)
-  | -- | An ask did not fit, or the model dropped one: every ask the work held or made then, which must be admitted together.
+  | -- | A staging refused because the obligations the store holds pending are at their limit: how many it held then.
+    RefusedAtObligations !Word64
+  | -- | An ask did not fit, or the model dropped one: the work's asks in the order it makes them ('cwAskOrder'), with the
+    -- refused one last. The work asks a chunk only once the one before it is held, so its next step is its held chunks' asks
+    -- and the first unheld one's.
     RefusedAsks ![RegionCoord]
   | -- | A chunk the plan named failed to load, or was not held when it was to be analysed: the store version, and the chunk.
     RefusedChunk !Word64 !RegionCoord

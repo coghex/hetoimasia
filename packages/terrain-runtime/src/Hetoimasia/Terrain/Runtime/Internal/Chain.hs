@@ -48,6 +48,8 @@ module Hetoimasia.Terrain.Runtime.Internal.Chain
   , chainStepSTM
   , chainSlotOver
   , chainCommitted
+  , chainWantsChanged
+  , wantedPageSize
   , chainWantedRead
   , chainReadFailed
   , chainPlanValid
@@ -79,7 +81,8 @@ import Hetoimasia.Terrain.Runtime.Store.Internal.Protocol (Planner)
 data ChainAction
   = EndWork !(Maybe ChainRefusal)
   | Choose !ChainTarget
-  | ReadWants
+  | -- | Read the next page of the wanted chunks, after this region ('Nothing': from the first).
+    ReadWants !(Maybe RegionCoord)
   | Ask !RegionCoord
   | Analyse !RegionCoord
   | AwaitAnalysisRoom
@@ -87,14 +90,17 @@ data ChainAction
 
 -- | WHETHER WHAT REFUSED A PIECE OF WORK WOULD ADMIT IT NOW: a pure predicate of the refusal and the current state. A limit of
 -- the arena's store, an analysis that failed, a plan with nothing to do or a failed read: the store committed since. A reader's
--- pin: the store committed, or the oldest pin is no longer the one that blocked it. Asks: every one of them, together, would be
--- admitted by the model as it is now (a dry run of 'R.step', whose result is dropped). A failed chunk: it is held now, or the
--- store committed.
+-- pin: the store committed, or the oldest pin is no longer the one that blocked it. The limit of pending obligations: fewer are
+-- pending than when it was refused. Asks: the work's next step would be admitted by the model as it is now, a dry run of
+-- 'R.step' whose result is dropped. The work asks its chunks one after another, each once the one before is held, so its next
+-- step is the asks of the chunks held now, in order, and of the first one not held. A failed chunk: it is held now, or the store
+-- committed.
 chainAdmitted ∷ St → ArenaId → Arena → (RegionCoord → Bool) → ChainRefusal → Bool
 chainAdmitted st aid arena isHeld = \case
   RefusedByStore version → committedSince version
   RefusedByReader version pin → committedSince version || pin /= oldestPin (arenaStore arena)
-  RefusedAsks regions → fitTogether (stateModel st) regions
+  RefusedAtObligations pending → D.pendingObligations (storeHeader (arenaStore arena)) < pending
+  RefusedAsks regions → fitTogether (stateModel st) (filter isHeld regions <> take 1 (filter (not . isHeld) regions))
   RefusedChunk version region → committedSince version || isHeld region
   where
     committedSince version = storeVersion (arenaStore arena) /= version
@@ -229,14 +235,18 @@ chainAction st aid = case Map.lookup aid (stateArenas st) of
               [ChainBatch | chainQueueFirst c, queued]
                 <> map ChainStage (Set.toAscList (chainUnstaged c))
                 <> [ChainBatch | queued]
-                <> [ChainWant region | region : _ ← [chainWanted c]]
-            -- the wanted chunks are read when the store holds some and none read is left, and a reader can pin the store
-            -- (one that failed, once the store has committed since)
-            readable =
-              null (chainWanted c)
-                && chainWantedCount c > 0
-                && maybe True (/= storeVersion (arenaStore arena)) (chainReadParked c)
-                && either (const False) (const True) (acquireReader (arenaStore arena))
+                <> map ChainWant (chainWanted c)
+            -- THE SCAN OF THE WANTED CHUNKS GOES PAST PARKED ONES: when no piece read can be tried, the next page is read, while the
+            -- store holds wants, the pages have not reached its last, fewer than 'wantedScanLimit' are known, and a reader can pin
+            -- the store (a read that failed, once the store has committed since). Bounded, it comes to rest with the rest owed.
+            readFrom = case chainWantedNext c of
+              Just after
+                | chainWantedCount c > 0
+                , length (chainWanted c) < wantedScanLimit
+                , maybe True (/= storeVersion (arenaStore arena)) (chainReadParked c)
+                , Right _ ← acquireReader (arenaStore arena) →
+                    Just after
+              _ → Nothing
         pure $ case chainWork c of
           Just work
             -- a plan the slot runs holds its ground until it ends: its work ends after it, whatever happened meanwhile
@@ -251,7 +261,7 @@ chainAction st aid = case Map.lookup aid (stateArenas st) of
             | paused → Nothing
             | Map.member (GatherChain aid) (stateGathers st) → Nothing
             | target : _ ← filter admitted pieces → Just (Choose target)
-            | readable → Just ReadWants
+            | Just after ← readFrom → Just (ReadWants after)
             | otherwise → Nothing
   _ → pure Nothing
   where
@@ -278,13 +288,13 @@ chainAction st aid = case Map.lookup aid (stateArenas st) of
 
 -- | Take one step of an arena's chain, in one transaction: what 'chainAction' says. Whether it changed anything. The read of
 -- the wanted chunks is started by @startRead@, the owner's pinned read.
-chainStepSTM ∷ (ArenaId → STM Bool) → Service → ArenaId → STM Bool
+chainStepSTM ∷ (ArenaId → Maybe RegionCoord → STM Bool) → Service → ArenaId → STM Bool
 chainStepSTM startRead svc aid = do
   st ← readSt svc
   chainAction st aid >>= \case
     Nothing → pure False
     -- a read that did not start changed nothing (the chooser and the step disagree: the suite's oracle sees it)
-    Just ReadWants → startRead aid
+    Just (ReadWants after) → startRead aid after
     Just action → True <$ perform st action
   where
     perform st = \case
@@ -297,7 +307,7 @@ chainStepSTM startRead svc aid = do
           ChainWant region → askFor region
           _ → pure ()
       -- offered only when the read can start (the owner's chooser checks its credit and the arena's reads)
-      ReadWants → pure ()
+      ReadWants _ → pure ()
       Ask region → askFor region
       Analyse region → do
         let generator = maybe Nothing arenaGenerator (Map.lookup aid (stateArenas st))
@@ -321,8 +331,8 @@ chainStepSTM startRead svc aid = do
         Right _ → modifyChain svc aid (\c → c {chainWork = fmap (\w → w {cwAsks = Set.insert region (cwAsks w)}) (chainWork c)})
         -- every ask of the work, with this one: tried again once they would all be admitted together
         Left (R.Busy _) → do
-          asks ← maybe [] (Set.toList . cwAsks) . chainWork . (`chainOf` aid) <$> readSt svc
-          endWork svc aid (Just (RefusedAsks (asks <> [region])))
+          asks ← maybe [] cwAskOrder . chainWork . (`chainOf` aid) <$> readSt svc
+          endWork svc aid (Just (RefusedAsks (filter (/= region) asks <> [region])))
         Left refusal → do
           recordDefect svc (AccountingDefect (Text.pack ("the model refused a chain's ask for " <> show region <> ": " <> show refusal)))
           version ← maybe 0 (storeVersion . arenaStore) . Map.lookup aid . stateArenas <$> readSt svc
@@ -385,12 +395,21 @@ dropAnalyses svc aid regions = do
       AnalysisClaimed _ → True
       _ → False
 
--- | A plan of a function arena committed, in the publication's own transaction: the store's count of wanted chunks moves by the
--- plan's net change of them ('effWanted'); a staging's chunk is staged and, if it was wanted, no longer is (only a staging
--- removes a want, and it removes only its own); and the work ends. Status read after the publication sees all of it.
-chainCommitted ∷ Service → ArenaId → Int → STM ()
-chainCommitted svc aid wantedChange = do
-  modifyChain svc aid (\c → c {chainWantedCount = chainWantedCount c + wantedChange})
+-- | Any plan of a function arena committed, in the publication's own transaction: the store's count of wanted chunks moves by the
+-- plan's net change of them ('effWanted'). A commit that adds wants starts the scan of them again (a new one may come before any
+-- read); one that removes its staging's own is followed by 'chainCommitted'. Status read after the publication sees it.
+chainWantsChanged ∷ Service → ArenaId → Int → STM ()
+chainWantsChanged svc aid change = modifyChain svc aid $ \c →
+  let count = chainWantedCount c + change
+   in if change > 0
+        then c {chainWantedCount = count, chainWanted = [], chainWantedNext = Just Nothing}
+        else c {chainWantedCount = count}
+
+-- | A plan of the chain committed, in the publication's own transaction (only the chain's own: a reclamation's publication
+-- leaves the chain's work as it is): a staging's chunk is staged and, if it was wanted, no longer is (only a staging removes a
+-- want, and it removes only its own); and the work ends.
+chainCommitted ∷ Service → ArenaId → STM ()
+chainCommitted svc aid = do
   st ← readSt svc
   forM_ (chainWork (chainOf st aid)) $ \work → do
     case cwTarget work of
@@ -428,13 +447,15 @@ chainSlotOver svc aid (version, pin) done = do
       -- a reader's pin: tried again once that pin is released
       ReaderBlocks _ _ → Right () <$ endWork svc aid (Just (RefusedByReader version pin))
       Aborted (HandleRetryLater _) → pure (Right ())
-      -- A STAGING REFUSED AT THE LIMIT OF PENDING OBLIGATIONS stays owed, and the queue drains first; with none queued it waits
-      -- for a change
+      -- a pause parks nothing: a paused arena plans nothing, and the work is tried once the pause clears
+      Aborted (HandlePause _ _) → Right () <$ endWork svc aid Nothing
+      Aborted (HandlePausedFor _) → Right () <$ endWork svc aid Nothing
+      -- A STAGING REFUSED AT THE LIMIT OF PENDING OBLIGATIONS is parked until a batch retires one, and the queue drains first
       Aborted (HandleCapacity D.CapacityObligations)
-        | isStaging (cwTarget work)
-        , maybe False ((> 0) . D.pendingObligations . storeHeader . arenaStore) (Map.lookup aid (stateArenas st)) → do
-            modifyChain svc aid (\c → c {chainQueueFirst = True})
-            Right () <$ endWork svc aid Nothing
+        | isStaging (cwTarget work) → do
+            let pending = maybe 0 (D.pendingObligations . storeHeader . arenaStore) (Map.lookup aid (stateArenas st))
+            when (pending > 0) (modifyChain svc aid (\c → c {chainQueueFirst = True}))
+            Right () <$ endWork svc aid (Just (RefusedAtObligations pending))
       -- a limit of the arena's store (a discovery limit, a full edit file) or any other refusal stops the chain's plans as it
       -- stops discovery (D-19), until the arena's state changes: a commit, a pause's end, a chunk that arrived or left
       Aborted _ → Right () <$ endWork svc aid (Just (RefusedByStore version))
@@ -460,14 +481,25 @@ chainSlotOver svc aid (version, pin) done = do
       ChainBatch → False
       _ → True
 
--- | The chain's read of the wanted chunks delivered them. The store holds as many as its count says, so a read that finds none
--- while the count says some is a defect.
+-- | The chain's read of a page of the wanted chunks delivered it: its chunks join those known, and the scan goes on after its last
+-- unless it reached the store's last. The store holds as many as its count says, so a scan that finds none while the count says
+-- some is a defect.
 chainWantedRead ∷ Service → ArenaId → D.WantedPage → STM ()
 chainWantedRead svc aid page = do
-  modifyChain svc aid (\c → c {chainWanted = D.wantedChunks page, chainReadParked = Nothing})
   st ← readSt svc
-  when (null (D.wantedChunks page) && chainWantedCount (chainOf st aid) > 0) $
-    recordDefect svc (AccountingDefect (Text.pack ("the store's wanted chunks were read as none while it counts " <> show (chainWantedCount (chainOf st aid)))))
+  let c0 = chainOf st aid
+      known = chainWanted c0 <> [r | r ← D.wantedChunks page, r `notElem` chainWanted c0]
+  modifyChain svc aid (\c → c {chainWanted = known, chainWantedNext = Just <$> D.wantedAfter page, chainReadParked = Nothing})
+  when (null known && chainWantedCount c0 > 0) $
+    recordDefect svc (AccountingDefect (Text.pack ("the store's wanted chunks were read as none while it counts " <> show (chainWantedCount c0))))
+
+-- | The wanted chunks one read of them returns.
+wantedPageSize ∷ Int
+wantedPageSize = 16
+
+-- | The most wanted chunks the chain knows at once: past them, while every one is parked, it reads no further and rests.
+wantedScanLimit ∷ Int
+wantedScanLimit = 4 * wantedPageSize
 
 -- | The chain's read of the wanted chunks failed (its cause recorded as any read's): it is parked at this store version, and
 -- started again once the store commits.

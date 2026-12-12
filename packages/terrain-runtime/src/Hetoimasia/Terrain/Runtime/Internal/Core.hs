@@ -260,7 +260,7 @@ applyEvent svc event = do
       -- a failure is recorded first: the asks it drops with it were refused by the failure, not for want of room
       forM_ failed $ \(a, region) → modifyChain svc a (\c → c {chainWork = fmap (broken (RefusedChunk (versionOf a) region)) (chainWork c)})
       forM_ (R.reportChainDropped report) $ \(a, region) → modifyChain svc a $ \c →
-        c {chainWork = fmap (\w → if Set.member region (cwAsks w) then (broken (RefusedAsks (Set.toList (cwAsks w))) w) {cwAsks = Set.delete region (cwAsks w)} else w) (chainWork c)}
+        c {chainWork = fmap (\w → if Set.member region (cwAsks w) then (broken (RefusedAsks (cwAskOrder w)) w) {cwAsks = Set.delete region (cwAsks w)} else w) (chainWork c)}
       pure outcome
 
 -- | The bytes reserved from the staging bank for one analysed chunk (D-23, requirement 12 of #905): at least the most the

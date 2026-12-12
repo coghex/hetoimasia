@@ -116,7 +116,7 @@ import qualified Hetoimasia.Terrain.Runtime.Backed.Txn as Txn
 import qualified Hetoimasia.Terrain.Runtime.Backed.WriteProbe as WriteProbe
 import Hetoimasia.Terrain.Palette (Palette, PaletteError, emptyPalette, internMaterial, internSourceMaterials)
 import Hetoimasia.Terrain.Generated (generatedMaterials)
-import Hetoimasia.Terrain.Runtime.Internal.Chain (chainPlanValid, chainPlanner, chainReady)
+import Hetoimasia.Terrain.Runtime.Internal.Chain (chainPlanValid, chainPlanner, chainReady, wantedPageSize)
 import Hetoimasia.Terrain.Runtime.Internal.Core
 import Hetoimasia.Terrain.Runtime.Receipt (maxReceiptEntries)
 import Hetoimasia.Terrain.Runtime.Internal.Types hiding (OwnerPhase (..))
@@ -688,8 +688,8 @@ data ReadWhat
   | -- | whether each of these regions was edited, read from one pinned version, with whether the request's host prepares its
     -- settlement and how many regions they are, counted at admission
     ReadEdited !Bool !Int ![RegionCoord]
-  | -- | a function arena's chain's read of the first chunk its store records as wanted
-    ReadWanted
+  | -- | a function arena's chain's read of a page of the chunks its store records as wanted, after a region ('Nothing': from the first)
+    ReadWanted !(Maybe RegionCoord)
 
 startGatherFor ∷ Service → GatherFor → ArenaId → ReadWhat → STM Bool
 startGatherFor svc key aid what = do
@@ -728,7 +728,7 @@ startGatherFor svc key aid what = do
       ReadRegions regions → fmap RegionalRead <$> startBuild (arenaStore arena) (arenaEnv arena) regions
       ReadEdited _ _ regions → fmap RegionalRead <$> startEditedBuild gatherPinLimit (arenaStore arena) regions
       -- one wanted chunk is enough: the chain stages one at a time, and status asks only whether there is any
-      ReadWanted → fmap WantedRead <$> startQuery (arenaStore arena) (\provider → D.queryWanted (arenaEnv arena) provider Nothing 1)
+      ReadWanted after → fmap WantedRead <$> startQuery (arenaStore arena) (\provider → D.queryWanted (arenaEnv arena) provider after wantedPageSize)
 
 -- | WHAT A READ KEEPS IS CONTAINED IN ITS PIN CREDIT: a gather that may keep @cap@ runs of @columns@
 -- columns pins at most the reader's pin credit less those runs' bytes (by "Hetoimasia.Terrain.Changes"'s

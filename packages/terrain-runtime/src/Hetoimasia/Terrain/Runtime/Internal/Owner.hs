@@ -312,7 +312,7 @@ nextWork svc token = do
                   else fmap catMaybes . forM (Map.keys (stateChains st)) $ \aid →
                     chainAction st aid <&> \case
                       -- held as every read is, and offered only when a pinned read of the arena can start
-                      Just ReadWants | holdReads || not (canStartGather (gathersPerArena (serviceConfig svc)) st adm aid) → Nothing
+                      Just (ReadWants _) | holdReads || not (canStartGather (gathersPerArena (serviceConfig svc)) st adm aid) → Nothing
                       Just _ → Just (WChain aid)
                       Nothing → Nothing
               let backedNow = catMaybes readyTasks <> chainNow
@@ -732,7 +732,7 @@ perform svc = \case
     pure (Step True present)
   WChain aid → do
     takeTurn svc TurnPrepare
-    stepped <- atomically (chainStepSTM (\a → startGatherFor svc (GatherChain a) a ReadWanted) svc aid)
+    stepped <- atomically (chainStepSTM (\a after → startGatherFor svc (GatherChain a) a (ReadWanted after)) svc aid)
     when stepped (probe svc (PointChainStepped aid))
     pure (Step True stepped)
   WReport → do
@@ -1010,7 +1010,9 @@ delivered svc key gathered = (case key of GatherRequest rid → probe svc (Point
   (GatherChain aid, GatheredFailed handling) → case handling of
     -- storage pressure: the read is started again once the pressure gate that holds every read opens
     HandleRetryLater _ → atomically (notePressure svc)
-    HandlePause condition fault → atomically (pauseArena svc aid condition fault >> chainReadFailed svc aid)
+    -- a pause parks nothing: the read is started again once the pause clears
+    HandlePause condition fault → atomically (pauseArena svc aid condition fault)
+    HandlePausedFor _ → pure ()
     HandleDefect why → failWith svc (OwnerDefect why) []
     _ → atomically (chainReadFailed svc aid)
   (GatherChain _, GatheredNothing) → pure ()
