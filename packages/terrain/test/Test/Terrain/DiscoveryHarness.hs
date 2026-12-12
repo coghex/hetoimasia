@@ -22,9 +22,9 @@
 -- and equals the latter when the obligations are drained.
 --
 -- /The function side/ does the same over a function source. A function scene
--- states its ground as data; 'withStatedSource', the one builder of its
--- generator, shares no code with the oracle's reading of that data
--- ("Test.Terrain.Model"'s 'statedCell'). Its rig holds the packed chunks of
+-- states its ground as data; 'withStatedSource' of "Test.Terrain.StatedSource",
+-- the one builder of its generator, shares no code with the oracle's reading of
+-- that data ("Test.Terrain.Model"'s 'statedCell'). Its rig holds the packed chunks of
 -- the window's regions (and any more an example names) and begins from a
 -- prepared state: every one of those chunks has been processed and the
 -- obligations drained, so that knowledge already passes across the chunk
@@ -131,37 +131,20 @@ module Test.Terrain.DiscoveryHarness
 import qualified Data.Map.Lazy as Lazy
 import qualified Data.Map.Strict as Map
 import Data.IORef (IORef, modifyIORef')
-import Data.List (find, nub)
-import Data.List.NonEmpty (group)
-import qualified Data.List.NonEmpty as NonEmpty
-import Data.Maybe (fromMaybe, isJust)
-import Data.Proxy (Proxy (..))
+import Data.List (nub)
+import Data.Maybe (isJust)
 import Data.Word (Word64)
-import GHC.TypeLits (SomeNat (..), someNatVal)
 import System.IO.Unsafe (unsafePerformIO)
 import Data.Set (Set)
 import qualified Data.Set as Set
 import Hetoimasia.Terrain.Cell (Column (..), mkColumn, zRangeHi, zRangeLo)
 import Hetoimasia.Terrain.Connectivity (ConnectivityLimits, defaultConnectivityLimits)
-import Hetoimasia.Terrain.Coordinate (RegionCoord (..), axisValue)
+import Hetoimasia.Terrain.Coordinate (axisValue)
 import Hetoimasia.Terrain.Discovery
-import Hetoimasia.Terrain.Generated
-  ( GeneratedShape
-  , GeneratedSource
-  , GeneratorSpec (..)
-  , HeldSource
-  , PackedChunk
-  , Stretch (..)
-  , generatedShapeKey
-  , holdChunk
-  , holding
-  , noChunks
-  , packChunk
-  , withGenerated
-  )
+import Hetoimasia.Terrain.Generated (HeldSource)
 import Hetoimasia.Terrain.Geometry (FaceKind (..))
 import Hetoimasia.Terrain.Residency (ArenaId (..))
-import Hetoimasia.Terrain.Shape (Side (..), cornerMaskValue, keyCorner)
+import Hetoimasia.Terrain.Shape (Side (..))
 import Hetoimasia.Terrain.Source (CellSpec (..), LayerSpec (..), PatchSpec (..), SourceSpec (..))
 import Test.Terrain.ConnectivityFixtures (mustCompile)
 import Test.Terrain.ConnectivityOracle
@@ -177,8 +160,8 @@ import Test.Terrain.ConnectivityOracle
   , topOpens
   , windowCells
   )
-import Test.Terrain.GeneratedFixtures (Wide (..))
-import Test.Terrain.Model (StatedGround (..), lowest, modelCell, mustSource, mustTile, statedCell, topEnd)
+import Test.Terrain.Model (StatedGround (..), modelCell, mustSource, mustTile, statedCell, topEnd)
+import Test.Terrain.StatedSource (Region, packedOf, regionCoord, withStatedHeld, withStatedSource)
 
 -- ---------------------------------------------------------------------------
 -- Scenes
@@ -608,9 +591,6 @@ compareDrainedWith f rig =
 -- ---------------------------------------------------------------------------
 -- Scenes over a function
 
--- | A chunk, by region: X and Y in units of 16 columns, Z in units of 32 levels.
-type Region = (Integer, Integer, Integer)
-
 -- | A small world over a function source: its ground stated as data, and the
 -- window the oracle floods.
 data FnScene = FnScene
@@ -653,72 +633,10 @@ windowRegions (Window (x0, x1) (y0, y1) (z0, z1)) =
   , rz ← [z0 `div` 32 .. (z1 - 1) `div` 32]
   ]
 
-regionCoord ∷ Region → RegionCoord
-regionCoord (x, y, z) = RegionCoord (fromInteger x) (fromInteger y) (fromInteger z)
-
--- | What the continuation makes of the function source that stated ground
--- describes: the one builder of a function scene's generator. Its materials are
--- the stated ones in order, its lowest level is at or below every stated cell
--- and the top of the first band (which must be a full block, the material below
--- the lowest level), its highest level and every column's sky level are the
--- stated sky, and its chunk function gives each level the stated cell there or
--- else the band's. It reads the data through a map and never through the
--- oracle's reading.
-withStatedSource ∷ StatedGround → (∀ s. GeneratedSource s → r) → r
-withStatedSource ground k = cells `seq` case someNatVal (toInteger (length materials)) of
-  Just (SomeNat (_ ∷ Proxy n)) → withGenerated (spec ∷ GeneratorSpec (Wide n)) (\e → error ("the stated ground was refused: " <> show e)) k
-  Nothing → error "a stated ground declares no materials"
-  where
-    materials = statedMaterials ground
-    sky = statedSky ground
-    bands = statedBands ground
-    rockName = case bands of
-      (_, name, 15) : _ → name
-      _ → error "the first band of stated ground must be a full block"
-    -- a cell stated twice would have two meanings (the oracle reads the first): refused, forced
-    -- before the source is handed on, whatever chunks are later read
-    cells = Map.fromListWithKey (\c _ _ → error ("a stated cell is given twice: " <> show c)) (statedCells ground)
-    firstTop = case bands of
-      (top, _, _) : _ → top
-      [] → sky
-    lowestLevel = max lowest (minimum ((sky - 1) : firstTop : [z | ((_, _, z), _) ← statedCells ground]))
-    index name = fromMaybe (error ("an undeclared material: " <> name)) (lookup name (zip materials [0 ..]))
-    shapeOf mask = fromMaybe (error ("no shape has the corner mask " <> show mask)) (find (\shape → cornerMaskValue (keyCorner (generatedShapeKey shape)) == mask) [minBound .. maxBound ∷ GeneratedShape])
-    bandAt z = case [(material, mask) | (top, material, mask) ← bands, z < top] of
-      found : _ → Just found
-      [] → Nothing
-    at x y z
-      | z < lowestLevel = Just (rockName, 15)
-      | z >= sky = Nothing
-      | Just value ← Map.lookup (x, y, z) cells = value
-      | otherwise = bandAt z
-    spec ∷ GeneratorSpec (Wide n)
-    spec =
-      GeneratorSpec
-        { genMaterialName = \(Wide i) → materials !! i
-        , genBelowMaterial = Wide (index rockName)
-        , genLowest = lowestLevel
-        , genHighest = sky
-        , genSkyLevel = const sky
-        , genChunk = \(RegionCoord rx ry rz) lx ly →
-            let x = toInteger rx * 16 + toInteger lx
-                y = toInteger ry * 16 + toInteger ly
-                base = toInteger rz * 32
-             in [ case NonEmpty.head run of
-                    Just (material, mask) | mask /= 0 → SolidStretch (fromIntegral (NonEmpty.length run)) (Wide (index material)) (shapeOf mask)
-                    _ → AirStretch (fromIntegral (NonEmpty.length run))
-                | run ← group [at x y z | z ← [base .. base + 31]]
-                ]
-        }
-
--- | One chunk packed, or the failure of the example.
-packedOf ∷ GeneratedSource s → Region → PackedChunk s
-packedOf source region = either (\e → error ("the chunk " <> show region <> " was refused: " <> show e)) id (packChunk source (regionCoord region))
-
 -- | What the continuation makes of a function scene's source held with the
 -- chunks of these regions, for the logical reads of "Hetoimasia.Terrain.Query".
 withFnSceneHeld ∷ FnScene → [Region] → (∀ s. HeldSource s → r) → r
-withFnSceneHeld scene regions k = withStatedSource (fnSceneGround scene) (\source → k (holding source (foldr (holdChunk . packedOf source) noChunks regions)))
+withFnSceneHeld scene = withStatedHeld (fnSceneGround scene)
 
 -- ---------------------------------------------------------------------------
 -- The driver over a function
