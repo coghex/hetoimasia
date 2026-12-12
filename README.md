@@ -1,44 +1,14 @@
 # Hetoimasia
 
 A generic game engine library: modular Haskell packages with Vulkan rendering,
-Lua scripting and separate 2D and 3D rendering modules. Games are separate
+Lua scripting and a 2D rendering pipeline. Games are separate
 projects that consume its packages; the first consumer is Widdershins. The
 engine holds no game-specific rule or content ([vision](docs/vision.md) V-1).
 
-**Current implementation:** logging, scoped CPU resources, failures and bounded
-recovery, monotonic scheduling, application composition, supervised workers,
-bounded messaging, and GLFW with dynamic windows, controls, monitor-aware modes,
-input feeds, native wake, and protected graphics-owner attachment lifetimes.
-The Lua binding and pure task/protocol model are buildable, as is the pure GPU
-retention and frame-ownership model. The native Vulkan backend and its window
-integration are delivered: roots, swapchain generations, managed recording,
-frames, presentation, recovery and terminal failure (#219–#231), composed into
-the scheduled owner loop by #232. The production Lua scheduler, mod-process
-host, fonts, and rendering modules remain planned.
-
-The original GLFW arc and its completion repairs (#115–#118 and #123) are
-merged and reviewed; epic #86 is complete. Native desktop tests require an
-explicit per-command opt-in (#124), given under the owner's standing approval
-(2026-09-26) for runs an issue or pull request needs. The children of the
-[package-owned tests](docs/removed_records.md) (#49),
-[scheduling and native wake](docs/removed_records.md) (#131), and
-[window/graphics retirement](docs/removed_records.md) (#140)
-arcs have merged, including retirement/reporting repairs #166–#169. The
-[review ledger](docs/removed_records.md) records audited PR coverage and
-current findings.
-
-Shared toolchain qualification #157 is complete, and the [Vulkan compatibility
-proof](docs/vulkan_compatibility_record.md) #158 records the selected profiles. The
-[Vulkan design](docs/removed_records.md) (#155) is complete, with all
-nineteen delivery slices completed. The reviewed model/proof repairs #181–#184
-and #189–#190 are merged, as is the reusable supervised graphics owner #218.
-The production native backend has merged through #219–#232, with its contract
-in [docs/gpu_backend.md](docs/gpu_backend.md). The independent
-[two-window triangle consumer](samples/triangle/README.md) (#233) is delivered;
-the [milestone verdict](docs/removed_records.md) links the final
-required native-profile evidence on macOS and Linux. The
-[Lua design](docs/removed_records.md) (#145) has returned to exploring: both platform confinement verdicts are inconclusive, so
-production mod-process work needs the deployment decision required by D-11.
+For implemented services see [component ownership](docs/engine_foundation_design.md#current-capability-owners)
+and the [package layout](#layout). Check the build manifests for membership.
+Desktop tests require per-command consent under the
+[native run rules](docs/workflow.md#desktop-consent).
 
 ## Start here
 
@@ -55,7 +25,7 @@ production mod-process work needs the deployment decision required by D-11.
 - [Validation and evidence reuse](docs/validation.md)
 - [Vulkan backend design — staged qualification](docs/removed_records.md)
 - [Vulkan backend and window integration contract](docs/gpu_backend.md)
-- [Kanban development workflow](docs/workflow.md)
+- [Delivery and validation workflow](docs/workflow.md)
 
 ## Build and run
 
@@ -213,7 +183,8 @@ once. The options, the grammar of the numbers, the signal rule and the examples 
 | `packages/render-2d-oracle/` | The 2D renderer's oracle: expected pixels computed from a validated snapshot, clips included, with probes, verdicts and a readback reader; no GPU | Buildable |
 | `packages/render-2d-vulkan/` | The 2D renderer's Vulkan recorder for the ordered path (passes, views and layers recorded into one batch, with the built-in shaders), texture registration with cutout marks and the swap rule, and the per-window host adapter (publication, holds and releases) | Buildable only through `cabal.project.vulkan`; proven offscreen against the oracle and through the production host's per-window scenes |
 | `packages/render-3d/` | Dedicated 3D rendering path | Planned |
-| `packages/scripting-lua/` | Lua binding, protocol model, and confinement experiments | Binding/model buildable; production runtime planned |
+| `packages/scripting-lua/` | Trusted Lua hosting and protocol model | Buildable |
+| `packages/lua-engine/` | Manifest, role selection and session coordination | Buildable |
 | `samples/triangle/` | Independent two-window triangle consumer | Buildable only through `cabal.project.vulkan`; required native profile recorded on macOS and Linux |
 | `samples/image2d/` | A decoded PNG in a world and a UI layer with a KTX2 image beside it, through the 2D renderer and its host adapter | Buildable only through `cabal.project.vulkan`; evidence and lifecycle proven by the native case `r2d8-image`; windowed mode launched by hand |
 | `integrations/` | Application adapters | Planned |
@@ -230,13 +201,9 @@ dependencies. Lower components cannot import root application modules. Add packa
 
 ## Project status
 
-The bootstrap uses `master` and the owner-selected GitHub repository
-[coghex/hetoimasia](https://github.com/coghex/hetoimasia). Repository, local
-directory, and Haskell package names all use `hetoimasia`.
-Kanban's issue-approval and PR-drainer jobs were installed during bootstrap;
-check their current running state through the board/controllers. Linux CI plans
-required and requested groups, reuses compatible evidence, and runs native GLFW
-checks when affected. macOS native verification remains local.
+Use [the delivery sequence](docs/workflow.md#delivery-sequence) for the
+tracker, publication authority and merge endpoint. Linux CI selects groups
+and reuses compatible evidence. macOS native verification remains local.
 
 ## License
 

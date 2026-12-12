@@ -1,62 +1,32 @@
 # Engine foundation and architectural boundaries
 
-Hetoimasia is being built as a reusable Haskell engine with Vulkan rendering
-and Lua scripting. The current application is a console smoke consumer;
-production rendering and the full scripting runtime remain under development.
-Applications compose narrow services; reusable libraries never depend on
-concrete games or an application-wide environment. The durable owner direction
-is [vision.md](vision.md).
-
-This path remains the architectural reference used by AGENTS.md and existing
-documents. On 2026-09-22 its broad delivery plan was reconciled with the focused
-arcs below. It is an architecture overview, not a document to process into
-another foundation epic. The
-[original plan](removed_records.md)
-preserves its bootstrap evidence, original ledger and proposed sequence.
+Use [the vision](vision.md) for design direction. Application composition
+connects narrow services. Games remain outside the engine. For the original
+bootstrap plan see [removed records](removed_records.md).
 
 ## Current implementation
 
-Checked against code `master@141c1ab8ae5501a40d59294f23b11b97fea15bfe` on
-2026-09-28, using the docs worktree at the same committed baseline. This is
-a source inventory; no builds or native experiments were rerun for this update.
-Unmerged implementation branches are not included as delivered capabilities.
-
-| Area | Implemented at this baseline | Remaining boundary |
-| --- | --- | --- |
-| Foundation | [Logging](logging.md), [CPU resources](resources.md), structured failures, bounded recovery, owned workers, bounded channels, coherent snapshots and monotonic time | Worker drain retains borrowed dependencies until termination; it supplies no forced safe teardown or OS-thread affinity |
-| Runtime | Scoped application composition, supervision, inbox services, reporting/logging lifetimes and the optional [asynchronous log adapter](../packages/runtime/src/Hetoimasia/Runtime/AsyncLog.hs) | No general short-job pool, content-loading service or application-owned game simulation is supplied by these services |
-| Scheduling | [Fixed-step policy](../packages/runtime/src/Hetoimasia/Runtime/UpdatePolicy.hs), scheduled GLFW owner turns, native wake/fallback and per-window render-demand scheduling | These compose timing and demand; they do not implement a game loop or submit graphics work |
-| Windowing and input | [GLFW](glfw.md) sessions, dynamic windows, controls, monitors and keyboard/text/mouse feeds; Cocoa on macOS, X11 by default on Linux and explicit Wayland selection | Wayland rendering evidence (WL-4) remains under epic #202, deferred behind the Vulkan epic; broader cursor/gamepad input remains a separate future arc |
-| Graphics ownership | [Supervised owner](../packages/glfw/runtime-glfw-core/Hetoimasia/Runtime/GLFW/Internal/Owner.hs), composed from its private modules beneath [`Owner/`](../packages/glfw/runtime-glfw-core/Hetoimasia/Runtime/GLFW/Internal/Owner) with the [handoff](../packages/glfw/runtime-glfw-core/Hetoimasia/Runtime/GLFW/Internal/Owner/Handoff.hs), exclusive window attachments and protected retirement | Uses injected backend operations and evidence; it does not create production Vulkan roots or establish native rendering progress |
-| GPU bookkeeping | [Pure GPU model](gpu_model.md): resource/generation holds, frame ownership, admission budgets and recovery accounting | Performs no Vulkan calls and cannot establish native completion; an owning backend must supply that evidence |
-| Vulkan qualification | The [Vulkan native suite](gpu_backend.md#the-native-suite), which carries the retired proof harness's cases, and retained [compatibility results](vulkan_compatibility_record.md) | Qualifies the [production backend](gpu_backend.md) delivered through #219–#232 rather than a separate harness; the multi-window triangle consumer and its final evidence remain in #233 |
-| Lua | [Private bridge behind an opaque public API](../packages/scripting-lua/README.md) for VM construction, chunks, calls and close, plus the pure task/protocol model | Public application capability registration, protected VM ownership and runtime scheduling/IPC are later slices; Linux and macOS confinement verdicts remain inconclusive |
-| Rendering contracts, 2D and 3D | Reserved component directories and ownership notes | No Cabal libraries or renderer implementations yet; see [deferred work](deferred_work.md), FND-3 |
-| Application | [Console entry point](../app/Main.hs) with logging and resource smoke paths | No graphical application or concrete game integration |
-
-The main [Cabal project](../cabal.project) includes the root package, foundation,
-runtime, GLFW, Lua host, GPU model, Vulkan diagnostics and test-support
-package. The native Vulkan backend and its window integration are selected
-separately by [cabal.project.vulkan](../cabal.project.vulkan), through
-`tools/vulkan/run.sh`.
-The reserved [render API](../packages/render-api/README.md),
-[2D](../packages/render-2d/README.md) and
-[3D](../packages/render-3d/README.md) directories are proposals, not buildable
-rendering components.
+Check the package lists for the [default](../cabal.project),
+[CPU](../cabal.project.cpu) and [Vulkan](../cabal.project.vulkan) builds.
+The [entry point](../app/Main.hs) selects console smoke, Lua and, in the
+full product, the application launcher.
 
 ## Current capability owners
 
-A completed processing ledger means tracker drafting is complete, not that
-all implementation has landed. The original foundation concerns now belong
-to these focused contracts and work queues:
-
-| Original concern | Current authority and status |
-| --- | --- |
-| FND-1, CPU resource ownership | [Resource contract](resources.md), delivered through #22; no duplicate slice |
-| FND-2, Vulkan initialization and disposal | [Vulkan backend design](removed_records.md), epic #155; native proof #158 delivered; production instance, device and target ownership delivered by #219 ([contract](gpu_backend.md)) |
-| FND-3, minimal depth-tested 3D consumer | [Deferred work](deferred_work.md), FND-3; needs focused refinement |
-| FND-4, independent textured 2D consumer | Delivered by the 2D renderer, [render-2d](../packages/render-2d/README.md) |
-| FND-5, Lua hosting and application bindings | [Lua runtime design](removed_records.md), epic #145; binding and protocol model delivered, confinement inconclusive and further processing paused |
+- [CPU resource lifetimes](resources.md), [supervision](supervision.md),
+  [messaging](messaging.md) and [scheduling](scheduling.md) define runtime
+  contracts. [GLFW](glfw.md) owns window and input integration.
+- The [GPU model](gpu_model.md) tracks holds and retirement. The
+  [Vulkan backend](gpu_backend.md) supplies native completion evidence.
+  See the [triangle consumer](../samples/triangle/README.md).
+- [Render API](../packages/render-api/README.md) and
+  [2D rendering](../packages/render-2d/README.md) are buildable packages.
+  The [Vulkan recorder](../packages/render-2d-vulkan/README.md) is selected
+  in the Vulkan project. Do not infer 3D support from a 2D result.
+- [Lua hosting](../packages/scripting-lua/README.md) and the
+  [session coordinator](../packages/lua-engine/README.md) run trusted
+  application and mod scripts in process. Filtering does not provide hostile
+  code containment. See [V-9](vision.md#v-9-responsive-trusted-lua-domains-with-filtered-services).
 
 ## Component boundaries
 
@@ -72,9 +42,9 @@ own source directory and declared dependencies.
 | GLFW | main-thread session, windows, monitors, callbacks and input | command ports and coherent observations |
 | Graphics owner | supervised graphics work and window retirement cooperation | explicit target controls and presentation data |
 | Game session (application responsibility) | world, rules, simulation and save schema | presentation snapshots and explicit commands; no game is implemented here |
-| Native Vulkan backend | device, GPU allocations, completion and disposal | opaque resources and managed submission, [delivered](gpu_backend.md) through #219–#232; the triangle consumer remains in #233 |
-| 2D and 3D modules (planned) | independent rendering consumers | shared backend infrastructure, no concrete game dependency |
-| Lua runtime (partly implemented) | bridge/model exist; protected VM owners and confined mod/domain processes are planned | application-owned capabilities and bounded transport remain design contracts |
+| Native Vulkan backend | device, GPU allocations, completion and disposal | opaque resources and managed submission |
+| Rendering consumers | independent frame and scene preparation | shared backend infrastructure without game dependencies |
+| Lua runtime | bounded VM services and session lifetime | application-defined capabilities for trusted scripts |
 
 The application owns simulation and its commit policy. GLFW remains on the
 process main thread; the supervised graphics owner is separate. This does not
@@ -93,6 +63,45 @@ joins, script finalization and GPU waits require their owning protected
 lifetime. An application-wide monad remains an open choice and must not
 reintroduce a universal environment or mutable registry.
 
+## Authoring rules
+
+- Dependency direction is part of correctness. Game code and integrations may
+  depend on engine interfaces; engine libraries never import concrete games.
+- Keep Cabal components in separate source directories. Expose small public
+  interfaces; hide implementation modules. Do not share root `app/` sources
+  with libraries to evade a component boundary.
+- Follow [module conventions](module_conventions.md): `Base` and `Types`
+  are flexible defaults; dedicated type modules are welcome. Preserve acyclic
+  dependencies. The math package, `hetoimasia-math` at `packages/math`, imports
+  no other local or graphics package; see [its contract](../packages/math/README.md).
+- The application entry point assembles services. Pass narrow services or
+  abstract handles to consumers; do not introduce a universal `EngineEnv`,
+  service locator, or global mutable registry.
+- Subsystems own construction, mutation, and teardown. Before adding state,
+  document its owner, readers/writers, thread, lifetime, and reset/disposal
+  behavior in its owning module or design. GPU completion is distinct from
+  CPU scope exit.
+- New subsystems follow the
+  [module authoring guide](logging.md#module-authoring-guide) for logger
+  injection, component naming, scoped context, level meaning, and which output
+  is a diagnostic rather than application output.
+- Publish coherent data across thread boundaries. Add concurrency for a
+  concrete need and establish queue/snapshot ownership and cancellation first.
+- Use explicit `IO` or a small local context initially. The resource design
+  selects a scoped continuation facade; an application-wide monad remains an
+  open choice and must not reintroduce application-wide state.
+- Own CPU resources through `withResource`. The
+  [resource contract](resources.md) fixes the argument order, the failure
+  table, the mask discipline a release must respect, and how a caller inspects
+  or discards the cleanup failures a scope retains. Do not hand-roll an
+  acquire/release pair that drops one of two failures.
+- Keep pure algorithms separate from resource effects. Strict fields and
+  packed/mutable arrays are appropriate where measured costs justify them.
+- Reuse Synarchy's lessons and isolated code deliberately. Do not copy its
+  game managers, environment, giant prelude, or workflow audits wholesale.
+  Inspect its existing logging and resource decisions before replacing them;
+  the scratch bootstrap is not a decision to discard that design work.
+
 ## Accepted decisions
 
 ### D-1. Build a fresh modular Haskell/Vulkan/Lua engine
@@ -105,18 +114,13 @@ managers or EngineEnv.
 
 ### D-2. Support separate 2D and 3D modules over shared infrastructure
 
-Accepted direction. A small 2D consumer arrives early to test reuse before the
-architecture becomes deeply 3D-specific. No game compatibility target exists,
-and no game is rebuilt or migrated in this repository; game-specific glue
-stays outside engine packages. FND-3/FND-4 in the renderer report preserve the
-remaining consumer work.
+Keep game-specific adapters outside engine packages. Rendering consumers
+share lower-level services without depending on each other.
 
-### D-3. Use Kanban's existing interactive issue/PR workflows
+### D-3. Use the installed issue and PR workflows
 
-Accepted by the owner. Keep required docs and evidence with code in each PR.
-Standalone documentation uses the documentation lane. Consult
-[workflow.md](workflow.md) for delivery mechanics; service running state must
-be checked when needed rather than inferred from bootstrap records.
+Follow [workflow.md](workflow.md). Land ordinary contracts and evidence via
+`docs-push` and cite the landed commits before final PR review.
 
 ### D-4. License the project under GNU GPLv3
 
@@ -147,10 +151,7 @@ old entry delegates to #22 rather than creating duplicate work.
 The owner prioritized methodical infrastructure over rushing another triangle.
 Logging, CPU resource ownership, messaging, runtime initialization/lifecycle,
 worker supervision and GLFW now have dedicated contracts and implementations.
-The [backend design](removed_records.md) owns the accepted windowed-triangle
-milestone, GPU completion rules, capability profiles and Linux/macOS qualification.
-Follow its concrete prerequisites; do not revive the old offscreen-first
-Vulkan bootstrap.
+The [backend contract](gpu_backend.md) owns GPU completion and qualification.
 
 ## Verification boundaries
 
