@@ -157,9 +157,7 @@ module Hetoimasia.Terrain.Runtime.Internal.Types
   , newChain
   , ChainTarget (..)
   , ChainWork (..)
-  , ChainMark (..)
-  , ChainBound (..)
-  , ChainWait (..)
+  , ChainRefusal (..)
   , Closure (..)
   , arenaAuthority
   , arenaRevision
@@ -1508,27 +1506,32 @@ data AnalysisResult
   | AnalysisNoChunk
   deriving stock (Eq, Show)
 
--- | A function arena's reveal chain (D-13, D-15): the work it owes, read from the arena's own state, and the one piece of it in
--- progress.
+-- | A function arena's reveal chain (D-13, D-15): the work it owes, read from the arena's own state, the one piece of it in
+-- progress, and the pieces that could not go on, each with what refused it.
 --
 -- It owes three kinds of work: the staging of a held chunk that has not been staged since it arrived ('chainUnstaged'), the
--- staging of a chunk the store records as wanted ('chainWanted', as last read from the store), and the batches of an obligation
--- the store queues (its header's count). One piece is worked at a time, each plan of it one transaction of the session's slot.
+-- staging of a chunk the store records as wanted ('chainWantedCount' of them; 'chainWanted', some of them, as read from the
+-- store), and the batches of an obligation the store queues (its header's count). One piece is worked at a time, each plan of it
+-- one transaction of the session's slot.
 --
 -- State table row (see the package README): owner, the arena; writer, the owner thread only (its step, the slot's end, a chunk's
--- arrival or release, a model report that drops an ask, a commit); readers, the owner thread, status and the invariant check;
--- lifetime, the arena's, ended with its close or retirement.
+-- arrival or release, a model report that drops an ask, a publication); readers, the owner thread, status and the invariant
+-- check; lifetime, the arena's, ended with its close or retirement.
 data Chain = Chain
   { -- | The held chunks not staged since they arrived. A chunk that leaves memory before it was staged leaves this set.
     chainUnstaged ∷ !(Set RegionCoord)
-  , -- | The first wanted chunks the store records, as read at the store's version after the chain's last commit ('Nothing':
-    -- not read since that commit).
-    chainWanted ∷ !(Maybe [RegionCoord])
+  , -- | Wanted chunks the store records, as read from it: each stays wanted until its staging commits (only a staging removes a
+    -- want), when it leaves this list. Empty: none read, or every one read has been staged.
+    chainWanted ∷ ![RegionCoord]
+  , -- | How many wanted records the store holds. A function arena's store is new at its open, with none, and every commit adds
+    -- its plan's net change of wanted records ('effWanted'), in the publication's transaction: the figure is the store's.
+    chainWantedCount ∷ !Int
   , chainWork ∷ !(Maybe ChainWork)
-  , -- | Work that could not go on, and the state it could not go on in: the chain does nothing more until that state changes.
-    chainBlocked ∷ !(Maybe ChainMark)
-  , -- | Moved by every arrival and every release of one of the arena's chunks.
-    chainEpoch ∷ !Word64
+  , -- | The owed pieces that could not go on, each with what refused it, recorded in the transaction that refused it. A parked
+    -- piece is tried again only once a check of its refusal against the current state admits it ('chainAdmitted').
+    chainParked ∷ !(Map ChainTarget ChainRefusal)
+  , -- | The read of the wanted chunks failed at this store version: it is started again once the store commits.
+    chainReadParked ∷ !(Maybe Word64)
   , -- | A staging was refused because the obligations the store holds pending are at their limit: queued batches come before
     -- stagings until a staging commits, so the queue that keeps the staging out drains first.
     chainQueueFirst ∷ !Bool
@@ -1536,7 +1539,7 @@ data Chain = Chain
 
 -- | A function arena's chain at its open: nothing held, nothing wanted (a new store records no want), nothing in progress.
 newChain ∷ Chain
-newChain = Chain Set.empty (Just []) Nothing Nothing 0 False
+newChain = Chain Set.empty [] 0 Nothing Map.empty Nothing False
 
 -- | What a piece of the chain's work is for.
 data ChainTarget
@@ -1546,43 +1549,38 @@ data ChainTarget
     ChainWant !RegionCoord
   | -- | The next batch of the queued obligations.
     ChainBatch
-  deriving stock (Eq, Show)
+  deriving stock (Eq, Ord, Show)
 
 -- | One piece of the chain's work, from its choice to its end: the chunks its plan named, in order (at most two, each with an
 -- analysis), whether its batch is planned as one structural update, the chunks it holds an ask on (at most three: the wanted
--- chunk and the two the plan named), whether one of them was dropped by the model or failed to load, and the attempt it is (a
--- serial from 'stateNextCall', new at its choice and at its replanning as one structural update), which its analyses carry.
+-- chunk and the two the plan named), what refused it once one of its asks was dropped by the model or its chunk failed to load
+-- (recorded in that transaction), whether it waits for its turn at the analyses, and the attempt it is (a serial from
+-- 'stateNextCall', new at its choice and at its replanning as one structural update), which its analyses carry.
 data ChainWork = ChainWork
   { cwTarget ∷ !ChainTarget
   , cwNamed ∷ ![RegionCoord]
   , cwSingle ∷ !Bool
   , cwAsks ∷ !(Set RegionCoord)
-  , cwBroken ∷ !(Maybe ChainBound)
+  , cwBroken ∷ !(Maybe ChainRefusal)
+  , cwAwaitingAnalysis ∷ !Bool
   , cwAttempt ∷ !Word64
   }
   deriving stock (Eq, Show)
 
--- | The resource that refused a piece of work, which it waits on being returned: a reader's pin (a plan a reader blocks),
--- residency room (an ask that was busy or that the model dropped), the edit bank's credits (a read of the wanted chunks that
--- could not reserve its pin), or nothing beyond the arena's own state (a plan refused at a limit of its store, a chunk or an
--- analysis that failed, a plan with nothing to do, a read that failed).
-data ChainBound = BoundByArena | BoundByPin | BoundByRoom | BoundByCredit
-  deriving stock (Eq, Show)
-
--- | What a mark waits on beyond the arena's own state, as it was when recorded: nothing more; the arena's oldest pin (which only
--- a release moves while the blocking pin is held: a new pin is never older); the room epoch, moved only by returns of residency
--- room; or the credit epoch, moved only by returns of edit-bank credits.
-data ChainWait = WaitArena | WaitPin !(Maybe Word64) | WaitRoom !Word64 | WaitCredit !Word64
-  deriving stock (Eq, Show)
-
--- | The state a piece of work could not go on in. 'ChainAt' is the arena's committed store version, its pause conditions and
--- its chunk epoch (the changes of requirement 6: a commit, a pause's end, a chunk that arrived or left); the resource it waits on
--- being returned; and the serial it was recorded at, from 'stateNextCall'. The chain tries again when any part but the serial
--- moves ('markHolds'): a change of the arena, or a return of the resource that refused it, never another's taking of anything.
--- 'ChainNeedsAnalysis' waits only for room for an analysis (its turn at the two, and fewer than two in the service).
-data ChainMark
-  = ChainAt !Word64 ![Condition] !Word64 !ChainWait !Word64
-  | ChainNeedsAnalysis
+-- | What refused a piece of the chain's work, as it was in the refusing transaction. Each is checked against the current state
+-- by a pure predicate ('chainAdmitted'): the store that refused it has committed since; the reader's pin that blocked it is gone
+-- (or the store committed); its asks, all of them together, would be admitted by the model now; the chunk that failed is held
+-- now (or the store committed).
+data ChainRefusal
+  = -- | A limit of the arena's store (a discovery limit, a full edit file, any other refusal of its plan), an analysis that
+    -- failed, a plan with nothing to do, a read that failed: the store version it was refused at.
+    RefusedByStore !Word64
+  | -- | A reader blocked the plan: the store version and the oldest pin it was refused at.
+    RefusedByReader !Word64 !(Maybe Word64)
+  | -- | An ask did not fit, or the model dropped one: every ask the work held or made then, which must be admitted together.
+    RefusedAsks ![RegionCoord]
+  | -- | A chunk the plan named failed to load, or was not held when it was to be analysed: the store version, and the chunk.
+    RefusedChunk !Word64 !RegionCoord
   deriving stock (Eq, Show)
 
 -- | The request a closure is built for, and whether a discovery batch has ended one of its builds: then the arena's
@@ -1966,12 +1964,6 @@ data St = St
     stateAnalysisWaiting ∷ ![ArenaId]
   , -- | Each function arena's reveal chain.
     stateChains ∷ !(Map ArenaId Chain)
-  , -- | Moved by every model event that may have returned room ('freesCapacity'): a chain that could not go on for want of room
-    -- tries again after it moves. Written by the owner only; never reset.
-    stateRoomEpoch ∷ !Word64
-  , -- | Moved by every return of an edit-bank credit ('returnCredit'), in the transaction that returns it: a chain whose read
-    -- could not reserve its pin tries again after it moves. Never reset.
-    stateCreditEpoch ∷ !Word64
   , -- | For each region whose chunk has arrived and is not yet published, the dispatched jobs that have taken it. Written by the
     -- owner (a job takes the chunk, or ends) and by the transaction that lets go of a call after the close; the chunk is discarded
     -- when the last of them ends without publishing it.
@@ -2041,8 +2033,6 @@ initialState config limits =
     , stateAnalysisTurn = Nothing
     , stateAnalysisWaiting = []
     , stateChains = Map.empty
-    , stateRoomEpoch = 0
-    , stateCreditEpoch = 0
     , stateTakers = Map.empty
     , stateNextSource = 1
     , stateNextCall = 0

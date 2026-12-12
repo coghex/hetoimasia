@@ -2013,7 +2013,7 @@ slotOver svc task done = do
         MaintenanceFirst → needsMaintenance
         Aborted handling → aborted aid (slotWork task) handling
         _ → pure ()
-      atomically (chainSlotOver svc aid done) >>= either (\why → failWith svc (OwnerDefect why) [("arena", Text.pack (show aid))]) pure
+      atomically (chainSlotOver svc aid (slotBasis task) done) >>= either (\why → failWith svc (OwnerDefect why) [("arena", Text.pack (show aid))]) pure
     (_, NeedsChunk region) → failWith svc (OwnerDefect (Text.pack ("a plan that reads no chunk needed one: " <> show region))) []
     (_, Drained) → pure ()
     (_, Remake) → pure ()

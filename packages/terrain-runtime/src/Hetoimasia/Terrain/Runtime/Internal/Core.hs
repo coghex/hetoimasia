@@ -28,7 +28,6 @@ module Hetoimasia.Terrain.Runtime.Internal.Core
   , chainChunkArrived
   , endChainOf
   , releaseChunkAsk
-  , roomReturned
   , dropGoneAnalyses
   , recordDefect
   , recordFatalDefect
@@ -45,7 +44,6 @@ module Hetoimasia.Terrain.Runtime.Internal.Core
   , permittedWhilePaused
   , readmitSTM
   , releaseCredit
-  , returnCredit
   , admitting
   , admit
   , admitRead
@@ -239,7 +237,7 @@ applyEvent svc event = do
     Left _ → pure outcome
     Right report → do
       writeTVar (serviceState svc) $
-        (if freesCapacity event then \x → x {stateFreed = True, stateDispatchIdle = False, stateRoomEpoch = stateRoomEpoch x + 1} else id)
+        (if freesCapacity event then \x → x {stateFreed = True, stateDispatchIdle = False} else id)
         st
           { stateModel = model
           , stateVictims = stateVictims st <> Seq.fromList (decisionVictims (R.reportDecision report))
@@ -249,15 +247,20 @@ applyEvent svc event = do
           , stateCompileUse = stateCompileUse st - min (stateCompileUse st) (sum [arenaShared a | aid ← R.reportSettled report, Just a ← [Map.lookup aid (stateRetiring st)]])
           , stateWork = syncWork model (stateWork st)
           }
-      -- A CHAIN'S ASK THE MODEL DROPPED, OR WHOSE JOB FAILED, LEAVES ITS WORK OWED: the work ends at the chain's next step, and is
-      -- chosen again once something it depends on has changed (room, for a dropped ask; the arena's state, for a chunk that
-      -- failed)
-      let failedFor = case R.reportDecision report of
-            R.JobFailedFor _ owners _ _ → [a | R.OwnerChain a ← owners]
+      -- A CHAIN'S ASK THE MODEL DROPPED, OR WHOSE JOB FAILED, LEAVES ITS WORK OWED: what refused it is recorded here, in the
+      -- transaction that refused it; the work ends at the chain's next step, and is tried again once a check of that refusal
+      -- against the state then admits it. A dropped ask: its asks, all together, must be admitted. A failed load: the chunk must
+      -- be held, or the store commit.
+      let failed = case R.reportDecision report of
+            R.JobFailedFor jid owners _ _ →
+              [(a, R.jobRegion j) | R.OwnerChain a ← owners, j ← R.modelJobs (stateModel st), R.jobId j == jid]
             _ → []
+          versionOf a = maybe 0 (storeVersion . arenaStore) (Map.lookup a (stateArenas st))
+          broken refusal w = w {cwBroken = Just (fromMaybe refusal (cwBroken w))}
+      -- a failure is recorded first: the asks it drops with it were refused by the failure, not for want of room
+      forM_ failed $ \(a, region) → modifyChain svc a (\c → c {chainWork = fmap (broken (RefusedChunk (versionOf a) region)) (chainWork c)})
       forM_ (R.reportChainDropped report) $ \(a, region) → modifyChain svc a $ \c →
-        c {chainWork = fmap (\w → if Set.member region (cwAsks w) then w {cwAsks = Set.delete region (cwAsks w), cwBroken = Just BoundByRoom} else w) (chainWork c)}
-      forM_ failedFor $ \a → modifyChain svc a (\c → c {chainWork = fmap (\w → w {cwBroken = Just BoundByArena}) (chainWork c)})
+        c {chainWork = fmap (\w → if Set.member region (cwAsks w) then (broken (RefusedAsks (Set.toList (cwAsks w))) w) {cwAsks = Set.delete region (cwAsks w)} else w) (chainWork c)}
       pure outcome
 
 -- | The bytes reserved from the staging bank for one analysed chunk (D-23, requirement 12 of #905): at least the most the
@@ -292,11 +295,11 @@ modifyChain svc aid f = modifySt svc $ \st → case Map.lookup aid (stateArenas 
 
 -- | A chunk of a function arena arrived and is held: it is owed its staging.
 chainChunkArrived ∷ Service → ArenaId → RegionCoord → STM ()
-chainChunkArrived svc aid region = modifyChain svc aid (\c → c {chainUnstaged = Set.insert region (chainUnstaged c), chainEpoch = chainEpoch c + 1})
+chainChunkArrived svc aid region = modifyChain svc aid (\c → c {chainUnstaged = Set.insert region (chainUnstaged c), chainParked = Map.delete (ChainStage region) (chainParked c)})
 
 -- | A chunk of a function arena left memory: one not staged is owed nothing on that account, and its next arrival is staged.
 chainChunkLeft ∷ Service → ArenaId → RegionCoord → STM ()
-chainChunkLeft svc aid region = modifyChain svc aid (\c → c {chainUnstaged = Set.delete region (chainUnstaged c), chainEpoch = chainEpoch c + 1})
+chainChunkLeft svc aid region = modifyChain svc aid (\c → c {chainUnstaged = Set.delete region (chainUnstaged c), chainParked = Map.delete (ChainStage region) (chainParked c)})
 
 -- | THE END OF AN ARENA'S CHAIN, by its close or its retirement: its asks go with the arena's other demand ('R.RetireArena'), the
 -- analyses its plan holds are dropped, one a worker has claimed ends when the worker reports (as a claimed packing call does),
@@ -352,8 +355,7 @@ freesCapacity = \case
   _ → False
 
 -- | Release a chain's ask: whether that made room, by leaving jobs unneeded or by releasing a held chunk, so an ask or an
--- admission may take it. The room epoch is not moved here: the chain decides whether what it returned is room others wait for
--- ('roomReturned').
+-- admission may take it.
 releaseChunkAsk ∷ Service → ArenaId → RegionCoord → STM Bool
 releaseChunkAsk svc aid region = do
   st ← readSt svc
@@ -364,9 +366,6 @@ releaseChunkAsk svc aid region = do
             || or [isJust (R.regionChunkBytes r) | r ← R.modelRegions (stateModel st), R.regionArena r == aid, R.regionCoord r == region]
     _ → False
 
--- | Room was returned: the chains that wait for room try again, and the owner retries what waits for capacity.
-roomReturned ∷ Service → STM ()
-roomReturned svc = modifySt svc (\x → x {stateFreed = True, stateDispatchIdle = False, stateRoomEpoch = stateRoomEpoch x + 1})
 
 -- | Record a defect that the caller is about to throw itself: it is counted as
 -- reported, so the owner does not report it a second time as cleanup evidence.
@@ -2573,13 +2572,6 @@ readmitSTM svc rid = do
                 R.ContractFailure why → do
                   recordDefect svc (AccountingDefect (Text.pack (show why)))
                   terminate svc rid (Failed (HostFailure (Text.pack ("resubmission: " <> show why))))
-
--- | Return a grant to the edit bank ('releaseCredit') and move the credit epoch, so a chain whose read waits for a credit tries
--- again.
-returnCredit ∷ Service → Grant → STM ()
-returnCredit svc g = do
-  modifyTVar' (serviceEditBank svc) (releaseCredit g)
-  modifySt svc (\st → st {stateCreditEpoch = stateCreditEpoch st + 1})
 
 -- | Give a grant back: its staging and control, and its cache entries (unpinned, then dropped).
 releaseCredit ∷ Grant → Admission → Admission

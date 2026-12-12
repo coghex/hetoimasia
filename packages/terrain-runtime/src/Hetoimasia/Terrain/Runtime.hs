@@ -712,7 +712,7 @@ arenaStatusSTM svc lease = do
                 chain = chainOf st (leaseArena ls)
                 owes n = case arenaGenerator arena of
                   Nothing → n /= 0
-                  Just _ → n /= 0 || not (Set.null (chainUnstaged chain)) || chainWanted chain /= Just []
+                  Just _ → n /= 0 || not (Set.null (chainUnstaged chain)) || chainWantedCount chain /= 0
             pure . Right $
               ArenaStatus
                 { statusStorage = if null paused then StorageReady else StoragePaused paused

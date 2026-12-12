@@ -117,6 +117,8 @@ data Decision = Decision
   , -- | The authority once published.
     decAuthority ∷ !D.Authority
   , decFor ∷ !DecisionFor
+  , -- | The plan's net change of the store's wanted chunks ('effWanted'); none for a growth.
+    decWanted ∷ !Int
   }
 
 -- | What the publication is for, with what it delivers.
@@ -198,6 +200,7 @@ prepareDecision aid store tid plan for = do
       , decNext = next
       , decAuthority = effAuthority (plEffects plan)
       , decFor = for
+      , decWanted = effWanted (plEffects plan)
       }
 
 -- | Build a growth's decision: the store with its larger allowance committed ('commitGrowth',
@@ -214,6 +217,7 @@ prepareGrowthDecision aid store rid prepared = do
       , decNext = next
       , decAuthority = D.hAuthority (storeHeader store)
       , decFor = ForGrowth rid prepared (GrowAnswer aid (cfgAllowanceBytes (storeConfig next)) True)
+      , decWanted = 0
       }
 
 -- | THE decision. One transaction; see the module header for what it checks and writes.
@@ -245,7 +249,8 @@ decide svc credit dec = do
           ForBatch → do
             commitStore Nothing []
             -- a plan of a function arena's reveal chain: its staging and what is known of the wanted chunks change with the store
-            when (fmap slotWork (stateSlot st) == Just SlotDiscovery && isJust (arenaGenerator arena)) (chainCommitted svc aid)
+            -- (a function arena's store counts its wanted chunks by every commit's effects)
+            when (isJust (arenaGenerator arena)) (chainCommitted svc aid (decWanted dec))
             -- a published maintenance transaction is the prerequisite its arena's other work waited for, once there is room for an edit
             when (maybe False ((`elem` [SlotReclaim, SlotAbandon]) . slotWork) (stateSlot st) && not (upkeepOwed (decNext dec))) $
               modifySt svc (\s → s {stateNeedsMaintenance = Set.delete aid (stateNeedsMaintenance s)})
@@ -384,7 +389,7 @@ decide svc credit dec = do
         _ → Nothing
     -- the slot ends with the publication, and its credits return in the same transaction
     slotDone internal = do
-      forM_ credit (returnCredit svc)
+      forM_ credit $ \g → modifyTVar' (serviceEditBank svc) (releaseCredit g)
       modifySt svc $ \s →
         s
           { stateSlot = Nothing
