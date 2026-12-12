@@ -29,7 +29,12 @@ concrete precondition
 - [x] WGS-15. Let hidden space that becomes known ask for the chunks above and below it — [#862]
 - [x] WGS-9. Keep the read, change and resident-detail examples that matter on function ground — [#875]
 - [x] WGS-19. Move the discovery harness and the first discovery examples onto function ground — [#890]
-- [ ] WGS-20. Move the read, change and resident-detail examples and the discovery examples about retained changes onto function ground
+- [x] WGS-27. Remove, narrow and replace a cell over function ground — [#909]
+- [ ] WGS-20. Move the read examples onto function ground
+- [ ] WGS-28. Move the retained-change examples onto function ground
+- [ ] WGS-29. Move the resident-detail examples onto function ground
+- [ ] WGS-30. Move the discovery examples about narrowed cells onto function ground
+- [ ] WGS-31. Move the discovery examples about replaced cells onto function ground
 - [ ] WGS-21. Move the discovery closure examples and delete the last recipe examples of the kernel's suite
 - [x] WGS-16. Pack a generated chunk into a small, stated number of bytes — [#871]
 - [x] WGS-17. Charge held and waiting chunks in the residency model — [#872]
@@ -39,7 +44,8 @@ concrete precondition
 - [x] WGS-18. Surface reads, views and borrowed snapshots over a function arena — [#874]
 - [x] WGS-24. Store the reveal records and plan a chunk's processing — [#895]
 - [x] WGS-25. Let the reveal chain ask for a chunk in the residency model — [#896]
-- [ ] WGS-13. Run the reveal chain when a chunk loads
+- [x] WGS-13. Run the reveal chain when a chunk loads — [#905]
+- [ ] WGS-26. Knowledge reads over a function arena
 - [ ] WGS-5. Edit generated ground
 - [ ] WGS-10. Move the terrain service's suites onto function ground
 - [ ] WGS-6. Copy and draw generated ground
@@ -749,6 +755,34 @@ in an arena of any source.
 - Rejected: the rule with the views' chunks kept in WGS-17 (one larger
   slice); narrowing WGS-17 with no new rule (the gap stays).
 
+### D-23. A chunk's pockets are made for one piece of work; at most two analysed chunks
+
+Owner, 2026-12-12, on a gap the draft of WGS-13 found. The reveal chain reads
+a chunk through its pockets of covered air. They are a heap value far larger
+than the packed chunk: by an estimate from the types, not measured, about 3 MB
+at worst against 18,008 packed bytes. Working them out calls the sky-level
+function, so it belongs on a generation worker (D-10). D-20 charges a held
+chunk at its packed bytes, so pockets cannot be kept with every held chunk.
+The owner chose:
+
+- **Pockets are made for one piece of work at a time**, on a generation
+  worker, and dropped when that work ends.
+- **At most two analysed chunks exist in the service at any time**, whatever
+  the number of arenas. One unit of discovery work needs at most two.
+- **Their memory is reserved from the staging bank at construction:** twice
+  what one takes, about 6 MB by the estimate. WGS-13 measures the figure and
+  states it in its pull request.
+- **No bank, cap or limit moves.** Staging's required minimum rises by the
+  reservation. By D-20's figures about 32 MB of staging is free in the default
+  configuration, after the 16 MiB carved for snapshot backing. If the measured
+  reservation does not fit, the work stops and the figure goes to the owner.
+
+The chains of several arenas and knowledge reads take turns at the two; work
+that waits stays owed (D-19). Rejected: keeping pockets with every held chunk
+(the chunk figure would rise from 18,008 bytes to about 3 MB, and the largest
+read's 257 chunks would fit no bank); a compact form of the pockets in the
+kernel (it reopens WGS-12, WGS-14 and WGS-24).
+
 ## Open questions
 
 ### Q-1. Who makes the untouched ground?
@@ -926,21 +960,25 @@ Arc-level signals; issue acceptance is written during processing.
 
 Order: WGS-1 can land at any time, and WGS-8 as soon as #836 has merged (see
 below). WGS-2, WGS-12, WGS-3, WGS-14, WGS-15, WGS-16, WGS-17, WGS-23, WGS-4,
-WGS-22, WGS-18, WGS-24, WGS-25, WGS-13 and WGS-5 are the critical path, in order; WGS-16,
+WGS-22, WGS-18, WGS-24, WGS-25, WGS-13, WGS-26 and WGS-5 are the critical path, in order; WGS-16,
 WGS-17, WGS-23, WGS-4, WGS-22 and WGS-18 need neither WGS-14 nor WGS-15 and
 can run beside them, WGS-23 can run beside WGS-17, WGS-22 can run beside
 WGS-4, and WGS-25 can run beside WGS-24. Each suite
-migration (WGS-9 and WGS-19 to WGS-21, WGS-10, WGS-11) follows the slices
-that give its package function support; WGS-19 to WGS-21 follow WGS-9 in
-order. WGS-6 and WGS-7 follow WGS-5 and are
+migration (WGS-9, WGS-19 to WGS-21 and WGS-28 to WGS-31, WGS-10, WGS-11)
+follows the slices that give its package function support; WGS-19, WGS-20,
+WGS-28 to WGS-31 and WGS-21 follow WGS-9 in that order. WGS-27 needs WGS-2
+only and can run beside the critical path; WGS-5 and WGS-20 wait for it. WGS-6 and WGS-7 follow WGS-5 and are
 independent of each other. Every intermediate state is coherent: until WGS-13
-no load reveals covered air, which stays unknown, and until WGS-5 an edit of a
+no load reveals covered air, which stays unknown, until WGS-26 a knowledge
+read of a function arena is refused, and until WGS-5 an edit of a
 function arena is refused with a typed error. Slice identifiers are stable;
 WGS-8 to WGS-11 were added by D-8, WGS-12 and WGS-13 by D-13, WGS-14 by the
 split of WGS-3, WGS-15 by the split of WGS-14, WGS-16, WGS-17 and WGS-18
 by the splits of WGS-4, WGS-19, WGS-20 and WGS-21 by the split of WGS-9, and
-WGS-22 by D-22, WGS-23 by the first review of WGS-4, and WGS-24 and WGS-25 by
-the split of WGS-13, and all sit in work order, not numeric order.
+WGS-22 by D-22, WGS-23 by the first review of WGS-4, WGS-24 and WGS-25 by
+the split of WGS-13, and WGS-26 by the first review of WGS-13, and WGS-27 to WGS-31 by the split
+of WGS-20, and all sit in
+work order, not numeric order.
 
 Interaction with the shape retirement in flight (#837, then #838, then #836),
 for the manager's ordering:
@@ -1312,44 +1350,136 @@ for the manager's ordering:
   connectivity modules.
 - **Open questions:** `None`
 
-### WGS-20. Move the read, change and resident-detail examples and the discovery examples about retained changes onto function ground
+### WGS-27. Remove, narrow and replace a cell over function ground
 
-- **Outcome:** the read, retained-change and resident-detail examples of
-  `hetoimasia-terrain`'s suite, and the discovery examples about narrowing
-  and replacement, that guard behaviour nothing else covers stand on a
-  function source.
-- **Scope:** every example WGS-9 leaves in place for it (owner, 2026-12-11:
-  WGS-9 moves nothing), each named in WGS-9's pull request: the examples of
-  queries and removals, tagged replacements, exact replacement cells, the
-  packed overlay, resident detail, residency over the data layer, corner
-  cells and packed storage that build a recipe, and the seven surviving
-  examples of the recipe's definition module, whether or not they call a
-  recipe edit function. It judges each assertion of every example it takes
-  (owner, 2026-12-11: WGS-9 lists such an example once and does not): one
-  about the recipe's own form or edit functions is deleted with its reason,
-  the others move. Each is moved to function ground stated exactly,
-  record for record, so that every case possible on its recipe stays
-  possible, with its retained changes naming materials of the same standing;
-  an example that reads no ground builds its operands with the builders that
-  take none; what asserts retained changes behind the recipe's edit
-  functions (`removeCell`, `narrowCell`, `replaceCells`, frozen with the
-  recipe) is covered through the discovery model's staged edits; and where
-  function ground cannot express the recipe's case without impractically
-  many chunks (air below a floating solid, as in the run-list property), the
-  example is deleted with the recipe and its reason recorded. The recipe's
-  definition module is deleted once its seven examples have moved. Also the
-  discovery narrowing and discovery replacement modules, moved or deleted
-  under the owner's rule (D-8 as amended). All of it stands on WGS-19's
-  harness and its model reading of function ground. It updates the suite's
+> Filed as #909. Added at the processing of WGS-20 (manager sign-off,
+> 2026-12-12): the examples WGS-20 was to move make their retained changes
+> with `removeCell`, `narrowCell` and `replaceCells`, and each took a recipe
+> only. Giving them function ground lets an example move by changing its
+> ground alone. WGS-5 uses the same functions.
+
+- **Outcome:** `removeCell`, `narrowCell` and `replaceCells` answer over the
+  one source interface: over a recipe as before, and over a function source
+  with its held chunks.
+- **Scope:** the three functions of `Hetoimasia.Terrain.Changes` through
+  `Ground`; a missing chunk answers `ChunkNeeded`; the kernel's README.
+- **Phase:** 2
+- **Depends on:** WGS-2
+- **Ordering:** `can land first`
+- **Relevant decisions:** D-8
+- **Acceptance signals:** over held chunks a removal, a narrowing and a
+  replacement read back as the test states and are listed as the runs it
+  states; outside the stated levels they need no chunk; a missing chunk is
+  named; every caller over a recipe compiles and answers unchanged.
+- **Out of scope:** editing a function arena in the service (WGS-5); moving
+  examples (WGS-20 and the slices after it).
+- **Open questions:** `None`
+
+### WGS-20. Move the read examples onto function ground
+
+> Split at processing (manager sign-off, 2026-12-12). It held 186 examples
+> in ten modules, and nine of the modules make their changes with the three
+> edit functions, which took a recipe only. WGS-27 gives those functions
+> function ground. This slice keeps the read modules, and WGS-28 to WGS-31
+> take the rest.
+
+- **Outcome:** the examples of queries and removals, of the recipe's
+  definition module, of the packed overlay and of corner cells that guard
+  behaviour nothing else covers stand on a function source.
+- **Scope:** every example WGS-9's pull request (#881) left in place for
+  this slice in `Test.Terrain.Query` (25), `Test.Terrain.Source` (7),
+  `Test.Terrain.Packed` (4) and `Test.Terrain.CornerAdmission` (5). An
+  example moves by changing its ground only: each recipe fixture is stated
+  once as function ground, exactly, and the example keeps its edits
+  (WGS-27), its assertions and its expected values. The slice judges each
+  assertion of every example it takes (owner, 2026-12-11): one about the
+  recipe's own form is deleted with its reason. An example that another
+  moved example or a function-ground group already covers is deleted and
+  listed with its reason (D-8 as amended). Where function ground cannot
+  state the recipe's case without impractically many chunks (a read that
+  walks down through unbounded air), the example is deleted with its reason
+  recorded. The recipe's definition module is deleted once its seven
+  examples have moved or gone. The slice sets the form WGS-28 to WGS-31
+  share: ground stated as data, and one builder. It updates the suite's
   descriptions as WGS-19 does, for its own examples.
 - **Phase:** 2
-- **Depends on:** WGS-9, WGS-19
+- **Depends on:** WGS-9, WGS-19, WGS-27
 - **Ordering:** `not on the critical path`
 - **Relevant decisions:** D-8
 - **Acceptance signals:** as WGS-19's, for these modules.
+- **Out of scope:** new behaviour; the modules of WGS-28 to WGS-31 and of
+  WGS-21.
+- **Open questions:** `None`
+
+### WGS-28. Move the retained-change examples onto function ground
+
+- **Outcome:** the examples of tagged replacements and of exact replacement
+  cells that guard behaviour nothing else covers stand on a function source.
+- **Scope:** every example #881 left in place in `Test.Terrain.Narrowing`
+  (17) and `Test.Terrain.Replacement` (28), moved or deleted by WGS-20's
+  rule, in WGS-20's form. It updates the suite's descriptions as WGS-19
+  does, for its own examples.
+- **Phase:** 2
+- **Depends on:** WGS-20
+- **Ordering:** `not on the critical path`
+- **Relevant decisions:** D-8
+- **Acceptance signals:** as WGS-19's, for these modules.
+- **Out of scope:** new behaviour; the other modules.
+- **Open questions:** `None`
+
+### WGS-29. Move the resident-detail examples onto function ground
+
+- **Outcome:** the examples of resident detail and of residency over the
+  data layer that guard behaviour nothing else covers stand on a function
+  source.
+- **Scope:** every example #881 left in place in `Test.Terrain.Resident`
+  (19) and `Test.Terrain.ResidencyCycle` (6), moved or deleted by WGS-20's
+  rule, in WGS-20's form. It updates the suite's descriptions as WGS-19
+  does, for its own examples.
+- **Phase:** 2
+- **Depends on:** WGS-20
+- **Ordering:** `not on the critical path`
+- **Relevant decisions:** D-8
+- **Acceptance signals:** as WGS-19's, for these modules.
+- **Out of scope:** new behaviour; the other modules.
+- **Open questions:** `None`
+
+### WGS-30. Move the discovery examples about narrowed cells onto function ground
+
+- **Outcome:** the discovery examples about narrowed cells that guard
+  behaviour nothing else covers stand on a function source.
+- **Scope:** `Test.Terrain.DiscoveryNarrowing` (31 examples), moved or
+  deleted under the owner's rule (D-8 as amended), on WGS-19's function
+  harness and its model reading of function ground. Its oracle goes on
+  building its overlay with the edit functions (WGS-27). The groups
+  "discovery over a function source" and "processing a chunk" count as
+  cover. It updates the suite's descriptions as WGS-19 does, for its own
+  examples.
+- **Phase:** 2
+- **Depends on:** WGS-19, WGS-20
+- **Ordering:** `not on the critical path`
+- **Relevant decisions:** D-8
+- **Acceptance signals:** as WGS-19's, for this module.
+- **Out of scope:** new behaviour; the replacement, closure and connectivity
+  modules.
+- **Open questions:** `None`
+
+### WGS-31. Move the discovery examples about replaced cells onto function ground
+
+- **Outcome:** the discovery examples about replaced cells that guard
+  behaviour nothing else covers stand on a function source.
+- **Scope:** `Test.Terrain.DiscoveryReplacement` (44 examples), moved or
+  deleted under the owner's rule (D-8 as amended), as WGS-30 does for its
+  module. Over a function source a replacement is never `MaySeal`, so what
+  becomes of the examples of the detour test is judged at processing. It
+  updates the suite's descriptions as WGS-19 does, for its own examples.
+- **Phase:** 2
+- **Depends on:** WGS-19, WGS-20
+- **Ordering:** `not on the critical path`
+- **Relevant decisions:** D-8
+- **Acceptance signals:** as WGS-19's, for this module.
 - **Out of scope:** new behaviour; the closure and connectivity modules.
-- **Open questions:** `None`. Its size is judged at processing, and it is
-  split there if it is too large for one reviewable pull request.
+- **Open questions:** `None`
 
 ### WGS-21. Move the discovery closure examples and delete the last recipe examples of the kernel's suite
 
@@ -1366,7 +1496,7 @@ for the manager's ordering:
   and the test model are deleted. It updates the suite's descriptions as
   WGS-19 does, and after it they name no recipe coverage.
 - **Phase:** 2
-- **Depends on:** WGS-20
+- **Depends on:** WGS-20, WGS-28, WGS-29, WGS-30, WGS-31
 - **Ordering:** `not on the critical path`
 - **Relevant decisions:** D-8
 - **Acceptance signals:** as WGS-19's, for these modules; and no file of the
@@ -1619,6 +1749,11 @@ for the manager's ordering:
 > Split on 2026-12-12: the store's records and plans went to WGS-24 and the
 > chain's own asks in the residency model to WGS-25. This slice is the
 > service.
+>
+> Filed as #905. A chunk that leaves memory before the chain staged it is
+> owed nothing, and its next arrival is staged (the manager's call,
+> 2026-12-12, under D-19). Pockets and their memory are D-23. Knowledge reads
+> went to WGS-26 at its first review.
 
 - **Outcome:** in the terrain service, bringing a chunk's ground into memory
   for any reason runs the reveal chain, stores what it learns in the edit file
@@ -1628,11 +1763,11 @@ for the manager's ordering:
   batches run with ground from the chunks the arena holds; loading the chunk
   above or below that revealed air continues into (D-15), and the sideways
   comparison fetch that is not a load (D-14), both asked for through the
-  residency model (WGS-25); knowledge reads and status over a function arena.
+  residency model (WGS-25); status over a function arena.
 - **Phase:** 3
 - **Depends on:** WGS-24, WGS-25, WGS-18
 - **Ordering:** `critical path`
-- **Relevant decisions:** D-10, D-12, D-13, D-14, D-15
+- **Relevant decisions:** D-10, D-12, D-13, D-14, D-15, D-17, D-19, D-23
 - **Acceptance signals:** a view over a cave mouth reveals the cave to its
   full height and depth and sideways through the loaded chunks and no further,
   and loading the next chunk sideways carries it on; an explicit read reveals
@@ -1642,10 +1777,39 @@ for the manager's ordering:
   for sideways neighbours loaded before, and for nothing else; loading a chunk
   with no covered air writes nothing to the edit file; the knowledge revision
   advances exactly when known space grows.
-- **Out of scope:** edits (WGS-5); any fog presentation; the player-facing fog
-  of war.
-- **Open questions:** `None`; D-17 and D-19 carry stop rules on the budgets
-  and on the size of the records.
+- **Out of scope:** knowledge reads (WGS-26); edits (WGS-5); any fog
+  presentation; the player-facing fog of war.
+- **Open questions:** `None`; D-17, D-19 and D-23 carry stop rules on the
+  budgets, on the size of the records and on the reservation for analysed
+  chunks.
+
+### WGS-26. Knowledge reads over a function arena
+
+> Split out of WGS-13 on 2026-12-12, by the first review of #905.
+
+- **Outcome:** `knowledgeAt` answers over a function arena what the kernel's
+  `queryCell` answers over the arena's records at one pinned version.
+- **Scope:** the read's admission and the chunks it loads, the tile's own and
+  those across the faces its answer needs; ground and sky-level answers worked
+  out off the owner thread; its failures; the reveal its loads cause (D-13);
+  the comparison, cell by cell, of an arena's knowledge with the kernel's
+  model, which WGS-13's examples cannot make.
+- **Phase:** 3
+- **Depends on:** WGS-13
+- **Ordering:** `critical path`
+- **Relevant decisions:** D-10, D-13, D-17, D-23
+- **Acceptance signals:** the knowledge of a cave revealed in either load
+  order equals the kernel's model cell by cell; evicting every chunk changes
+  no answer; a solid on a chunk's face and one at its corner answer as the
+  kernel does; a neighbour whose generator throws fails the read with the
+  typed failure.
+- **Out of scope:** edits (WGS-5); regional snapshots and knowledge in a
+  copied region (WGS-6).
+- **Open questions:** a solid at a chunk's corner can be exposed through
+  three neighbouring chunks, and the kernel's query reads them in one
+  evaluation: with the tile's own chunk that is four analysed chunks, where
+  D-23 allows two. The slice's draft brings the call to the owner before it
+  is filed.
 
 ### WGS-5. Edit generated ground
 
@@ -1655,7 +1819,7 @@ for the manager's ordering:
   the one path; receipts; discovery after an edit, the chain included; reload
   of edited chunks.
 - **Phase:** 3
-- **Depends on:** WGS-4, WGS-13
+- **Depends on:** WGS-4, WGS-13, WGS-26, WGS-27
 - **Ordering:** `critical path`
 - **Relevant decisions:** D-1, D-13
 - **Acceptance signals:** over a function arena, a removal, a narrowing and a
