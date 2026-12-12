@@ -1881,11 +1881,11 @@ data ViewRec = ViewRec
 
 data NameClaim = ClaimPending !RequestId | ClaimLive !ArenaId
 
--- | The four kinds of owner work that take turns: staging, commits, retries and
--- load dispatches. When two or more are ready they are served in rotation, so a
--- continuous supply of any one cannot starve another; within commits the
--- per-arena admission order is kept.
-data Turn = TurnPrepare | TurnCommit | TurnRetry | TurnDispatch | TurnBacked
+-- | The six kinds of owner work that take turns: staging, commits, retries, load
+-- dispatches, the backed steps and the reveal chains' own steps. When two or more are
+-- ready they are served in rotation, so a continuous supply of any one cannot starve
+-- another; within commits the per-arena admission order is kept.
+data Turn = TurnPrepare | TurnCommit | TurnRetry | TurnDispatch | TurnBacked | TurnChain
   deriving stock (Eq, Show)
 
 data Phase = Running | Closing

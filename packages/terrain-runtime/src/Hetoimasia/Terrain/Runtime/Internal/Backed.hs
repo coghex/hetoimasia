@@ -116,7 +116,7 @@ import qualified Hetoimasia.Terrain.Runtime.Backed.Txn as Txn
 import qualified Hetoimasia.Terrain.Runtime.Backed.WriteProbe as WriteProbe
 import Hetoimasia.Terrain.Palette (Palette, PaletteError, emptyPalette, internMaterial, internSourceMaterials)
 import Hetoimasia.Terrain.Generated (generatedMaterials)
-import Hetoimasia.Terrain.Runtime.Internal.Chain (chainPlanValid, chainPlanner, chainReadOver, chainReady, wantedPageSize)
+import Hetoimasia.Terrain.Runtime.Internal.Chain (chainPlanValid, chainPlanner, chainReadAlive, chainReadOver, chainReady, wantedPageSize)
 import Hetoimasia.Terrain.Runtime.Internal.Core
 import Hetoimasia.Terrain.Runtime.Receipt (maxReceiptEntries)
 import Hetoimasia.Terrain.Runtime.Internal.Types hiding (OwnerPhase (..))
@@ -336,6 +336,11 @@ pauseArena svc aid condition fault = do
               (stateArenas s)
         , stateFaultEpoch = if added then epoch else stateFaultEpoch s
         }
+    -- A FUNCTION ARENA'S CHAIN SEES ITS PAUSE where the pause is installed, in this transaction: its pass starts afresh when the
+    -- pause ends, whatever ended it and however soon, and a head of the line in the arena leaves it now
+    when (isJust (arenaGenerator arena)) $ do
+      modifyChain svc aid (\c → c {chainPauseSeen = True})
+      when (fmap headArena (stateLineHead st) == Just aid) (leaveLine svc)
     forM_ [rid | (rid, req) ← Map.toList (stateRequests st), reqArena req == Just aid, isPendingRemoval req] $ \rid →
       terminate svc rid (Failed (StorageFailed fault))
   where
@@ -935,7 +940,7 @@ stepGatherTask svc key deliver = do
     ownerAlive st = case key of
       GatherRequest rid → requestReads st rid
       GatherJob jid → any (\j → R.jobId j == jid && R.jobPhase j == R.JobRunningPhase) (R.modelJobs (stateModel st))
-      GatherChain aid → Map.member aid (stateArenas st)
+      GatherChain aid → chainReadAlive st aid
 
 -- ---------------------------------------------------------------------------
 -- The slot

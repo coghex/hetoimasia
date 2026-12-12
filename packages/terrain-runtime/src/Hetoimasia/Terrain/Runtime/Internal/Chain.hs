@@ -70,6 +70,7 @@ module Hetoimasia.Terrain.Runtime.Internal.Chain
   , chainWantsChanged
   , wantedPageSize
   , chainReadOver
+  , chainReadAlive
   , chainPlanValid
   , analysisCurrent
   , singleUpdate
@@ -593,6 +594,20 @@ chainReadOver svc aid recordCause outcome = do
             recordDefect svc (AccountingDefect (Text.pack ("the store's wanted chunks were read as none while it counted " <> show (readCounted rd))))
         -- refused: the pass's wanted chunks end; stopped by a gate: nothing is marked
         Left refused → when refused (modifyChain svc aid (\c → c {chainPass = (chainPass c) {passWantsEnd = Just (readVersion rd)}})))
+
+-- | WHETHER A READ OF THE WANTED CHUNKS IN FLIGHT IS STILL WORTH FINISHING, the one lifetime check the owner's chooser and the
+-- gather's step share: its arena live and not paused, and the read current (the store at the version it pinned, the pass reading
+-- on from the place it read from). One that is not is cancelled, keeping its credits until its ticket drains; its result, if it
+-- comes, is dropped by 'chainReadOver' all the same.
+chainReadAlive ∷ St → ArenaId → Bool
+chainReadAlive st aid = case (Map.lookup aid (stateArenas st), chainReadFrom c) of
+  (Just arena, Just rd) →
+    null (conditions (arenaStore arena))
+      && readVersion rd == storeVersion (arenaStore arena)
+      && readFrom rd == passLastWant (chainPass c)
+  _ → False
+  where
+    c = chainOf st aid
 
 -- | The wanted chunks one read of them returns: the bound of the page the chain knows at once.
 wantedPageSize ∷ Int

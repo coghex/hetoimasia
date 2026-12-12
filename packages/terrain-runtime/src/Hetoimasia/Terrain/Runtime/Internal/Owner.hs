@@ -312,12 +312,16 @@ nextWork svc token = do
               let usable = \case
                     ReadWants aid _ → not holdReads && canStartGather (gathersPerArena (serviceConfig svc)) st adm aid
                     _ → True
-                  chainNow = [WChain | not closing, any usable (chainSteps st)]
-              let backedNow = catMaybes readyTasks <> chainNow
+                  -- the chains' own steps are a kind of their own in the fairness rule (requirement 6 of #905)
+                  chainWork = if not closing && any usable (chainSteps st) then Just WChain else Nothing
+              let backedNow = catMaybes readyTasks
                   backedWaits = [(wait, w) | Right (wait, w) ← tasks]
-                  -- THE FAIRNESS RULE. Staging, commits, retries, load dispatches and the backed
-                  -- steps take turns whenever two or more are ready: each ready kind gets one
-                  -- quantum in every five, whatever the others are being fed. Within commits the
+                  -- THE FAIRNESS RULE. Staging, commits, retries, load dispatches, the backed
+                  -- steps and the reveal chains' own steps (those that take no slot and start no
+                  -- read: a piece taken in hand, an ask, an analysis started, a piece's end, the
+                  -- bookkeeping of the passes and the line) take turns whenever two or more are
+                  -- ready: each ready kind gets one quantum in every six, whatever the others are
+                  -- being fed. Within commits the
                   -- per-arena admission order is unchanged, and the model's own round-robin and
                   -- aging decide among loads.
                   retryWork = if stateFreed st && retryUseful st then Just WRetry else Nothing
@@ -340,11 +344,12 @@ nextWork svc token = do
                   dispatchWork = regatherWork <|> (if dispatchFits then Just WDispatch else Nothing)
                   backedReady = listToMaybe (catMaybes [grantWork] <> backedNow)
                   inTurn = case stateTurn st of
-                    TurnPrepare → [prepareWork, commitWork, retryWork, dispatchWork, backedReady]
-                    TurnCommit → [commitWork, retryWork, dispatchWork, backedReady, prepareWork]
-                    TurnRetry → [retryWork, dispatchWork, backedReady, prepareWork, commitWork]
-                    TurnDispatch → [dispatchWork, backedReady, prepareWork, commitWork, retryWork]
-                    TurnBacked → [backedReady, prepareWork, commitWork, retryWork, dispatchWork]
+                    TurnPrepare → [prepareWork, commitWork, retryWork, dispatchWork, backedReady, chainWork]
+                    TurnCommit → [commitWork, retryWork, dispatchWork, backedReady, chainWork, prepareWork]
+                    TurnRetry → [retryWork, dispatchWork, backedReady, chainWork, prepareWork, commitWork]
+                    TurnDispatch → [dispatchWork, backedReady, chainWork, prepareWork, commitWork, retryWork]
+                    TurnBacked → [backedReady, chainWork, prepareWork, commitWork, retryWork, dispatchWork]
+                    TurnChain → [chainWork, prepareWork, commitWork, retryWork, dispatchWork, backedReady]
               case listToMaybe (catMaybes inTurn) of
                 Just work → pure work
                 -- a stuck grant's defect must commit: report it rather than wait (a retry would undo it)
@@ -424,7 +429,7 @@ backedTasks st = [t | Just t ← tasks]
     ownerAlive = \case
       GatherRequest rid → requestReads st rid
       GatherJob jid → any (\j → R.jobId j == jid && R.jobPhase j == R.JobRunningPhase) (R.modelJobs (stateModel st))
-      GatherChain aid → Map.member aid (stateArenas st)
+      GatherChain aid → chainReadAlive st aid
     slotReady task
       | (not (slotAlive (slotWork task)) || not (slotGoesOn st task)) && not (slotDraining (slotRun task)) = Just (Left WSlot)
       | otherwise = wakeOr (slotWake task) WSlot
@@ -702,7 +707,7 @@ perform svc = \case
   WDispatch → takeTurn svc TurnBacked >> Step True <$> dispatchJob svc
   WRegather jid → takeTurn svc TurnBacked >> regatherJob svc jid >> done
   WOpen rid → do
-    takeTurn svc TurnPrepare
+    takeTurn svc TurnChain
     before <- atomically (readSt svc)
     stepOpen svc (ops svc) rid
     after <- stateCompiling <$> atomically (readSt svc)
@@ -710,19 +715,19 @@ perform svc = \case
     when (stateCompiling before /= Just rid && after == Just rid) (probe svc (PointCompiling rid))
     pure (Step True (Map.member rid (stateOpens before)))
   WGather key → do
-    takeTurn svc TurnPrepare
+    takeTurn svc TurnChain
     present <- atomically $ do
       modifySt svc (\s → s {stateGatherCursor = Just key})
       Map.member key . stateGathers <$> readSt svc
     stepGatherTask svc key (delivered svc key)
     pure (Step True present)
   WSlot → do
-    takeTurn svc TurnPrepare
+    takeTurn svc TurnChain
     present <- isJust . stateSlot <$> atomically (readSt svc)
     slotStep svc
     pure (Step True present)
   WGrant contender → do
-    takeTurn svc TurnPrepare
+    takeTurn svc TurnChain
     -- an internal grant moves the rotation on, in the grant's own transaction
     granted <- atomically $ do
       g <- grantSlot svc contender
@@ -741,7 +746,7 @@ perform svc = \case
       _ → pure ()
     pure (Step True granted)
   WDrain aid → do
-    takeTurn svc TurnPrepare
+    takeTurn svc TurnChain
     present <- Map.member aid . stateClosing <$> atomically (readSt svc)
     closeDrained svc aid
     pure (Step True present)
