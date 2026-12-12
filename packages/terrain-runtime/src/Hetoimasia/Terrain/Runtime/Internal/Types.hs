@@ -1583,7 +1583,7 @@ cwAskOrder w = [r | r ← nubOrd ([r | ChainWant r ← [cwTarget w]] <> cwNamed 
 
 -- | What refused a piece of the chain's work, as it was in the refusing transaction. Each is checked against the current state
 -- by a pure predicate ('chainAdmitted'): the store that refused it has committed since; the reader's pin that blocked it is gone
--- (or the store committed); a batch has retired an obligation since; the next ask the work would make would be admitted by the
+-- (or the store committed); the store has committed or a batch has retired an obligation since; the next ask the work would make would be admitted by the
 -- model now; the chunk that failed is held now (or the store committed). A pause parks nothing: a paused arena plans nothing, and
 -- its work is tried once the pause clears.
 data ChainRefusal
@@ -1592,8 +1592,9 @@ data ChainRefusal
     RefusedByStore !Word64
   | -- | A reader blocked the plan: the store version and the oldest pin it was refused at.
     RefusedByReader !Word64 !(Maybe Word64)
-  | -- | A staging refused because the obligations the store holds pending are at their limit: how many it held then.
-    RefusedAtObligations !Word64
+  | -- | A staging refused because the obligations the store holds pending are at their limit: the store version and how many it
+    -- held then.
+    RefusedAtObligations !Word64 !Word64
   | -- | An ask did not fit, or the model dropped one: the work's asks in the order it makes them ('cwAskOrder'), with the
     -- refused one last. The work asks a chunk only once the one before it is held, so its next step is its held chunks' asks
     -- and the first unheld one's.

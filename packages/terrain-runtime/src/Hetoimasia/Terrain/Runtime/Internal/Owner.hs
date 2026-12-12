@@ -2001,13 +2001,18 @@ slotOver svc task done = do
       setAside work = atomically $ modifySt svc $ \s →
         let onRecord record = record {faultSetAside = work : filter (/= work) (faultSetAside record)}
          in s {stateArenas = Map.adjust (\a → a {arenaFaults = Map.adjust onRecord CondIo (arenaFaults a)}) aid (stateArenas s)}
-  chain <- atomically $ do
+  (chain, retired) <- atomically $ do
     -- the analyses a closed arena's plan held until now go
     when (slotWork task == SlotDiscovery) (dropGoneAnalyses svc)
     s <- readSt svc
-    pure (slotWork task == SlotDiscovery && maybe False (isJust . arenaGenerator) (Map.lookup aid (stateArenas s)))
+    let arena = Map.lookup aid (stateArenas s)
+    pure (slotWork task == SlotDiscovery && maybe False (isJust . arenaGenerator) arena, isNothing arena)
   case (slotWork task, done) of
     (SlotWriteProbe _, _) → failWith svc (OwnerDefect "a write probe reached a store transaction's end") []
+    -- A DISCOVERY OF AN ARENA THAT RETIRED WHILE IT RAN (its last lease released between the plan's step and here): its result
+    -- is the arena's, and goes with it. Its slot and credits are already released, its analyses dropped above, and its chain
+    -- ended with the arena.
+    (SlotDiscovery, _) | retired → pure ()
     -- A PLAN OF A FUNCTION ARENA'S REVEAL CHAIN that did not publish: what it means is the chain's, after the cause of a refusal
     -- has been recorded as any transaction's (a pause, pressure, maintenance first)
     (SlotDiscovery, _) | chain → do

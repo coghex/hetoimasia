@@ -90,8 +90,8 @@ data ChainAction
 
 -- | WHETHER WHAT REFUSED A PIECE OF WORK WOULD ADMIT IT NOW: a pure predicate of the refusal and the current state. A limit of
 -- the arena's store, an analysis that failed, a plan with nothing to do or a failed read: the store committed since. A reader's
--- pin: the store committed, or the oldest pin is no longer the one that blocked it. The limit of pending obligations: fewer are
--- pending than when it was refused. Asks: the work's next step would be admitted by the model as it is now, a dry run of
+-- pin: the store committed, or the oldest pin is no longer the one that blocked it. The limit of pending obligations: the store
+-- committed (a neighbour's record can take away the staging's need for one), or fewer are pending than when it was refused. Asks: the work's next step would be admitted by the model as it is now, a dry run of
 -- 'R.step' whose result is dropped. The work asks its chunks one after another, each once the one before is held, so its next
 -- step is the asks of the chunks held at the head of its order, then of the first one not held; it makes none after that one
 -- until its load has completed. A failed chunk: it is held now, or the store committed.
@@ -99,7 +99,7 @@ chainAdmitted ∷ St → ArenaId → Arena → (RegionCoord → Bool) → ChainR
 chainAdmitted st aid arena isHeld = \case
   RefusedByStore version → committedSince version
   RefusedByReader version pin → committedSince version || pin /= oldestPin (arenaStore arena)
-  RefusedAtObligations pending → D.pendingObligations (storeHeader (arenaStore arena)) < pending
+  RefusedAtObligations version pending → committedSince version || D.pendingObligations (storeHeader (arenaStore arena)) < pending
   RefusedAsks regions → fitTogether (stateModel st) (takeWhile isHeld regions <> take 1 (dropWhile isHeld regions))
   RefusedChunk version region → committedSince version || isHeld region
   where
@@ -453,12 +453,13 @@ chainSlotOver svc aid (version, pin) done = do
       -- a pause parks nothing: a paused arena plans nothing, and the work is tried once the pause clears
       Aborted (HandlePause _ _) → Right () <$ endWork svc aid Nothing
       Aborted (HandlePausedFor _) → Right () <$ endWork svc aid Nothing
-      -- A STAGING REFUSED AT THE LIMIT OF PENDING OBLIGATIONS is parked until a batch retires one, and the queue drains first
+      -- A STAGING REFUSED AT THE LIMIT OF PENDING OBLIGATIONS is parked until the store commits or a batch retires one, and the
+      -- queue drains first
       Aborted (HandleCapacity D.CapacityObligations)
         | isStaging (cwTarget work) → do
             let pending = maybe 0 (D.pendingObligations . storeHeader . arenaStore) (Map.lookup aid (stateArenas st))
             when (pending > 0) (modifyChain svc aid (\c → c {chainQueueFirst = True}))
-            Right () <$ endWork svc aid (Just (RefusedAtObligations pending))
+            Right () <$ endWork svc aid (Just (RefusedAtObligations version pending))
       -- a limit of the arena's store (a discovery limit, a full edit file) or any other refusal stops the chain's plans as it
       -- stops discovery (D-19), until the arena's state changes: a commit, a pause's end, a chunk that arrived or left
       Aborted _ → Right () <$ endWork svc aid (Just (RefusedByStore version))
