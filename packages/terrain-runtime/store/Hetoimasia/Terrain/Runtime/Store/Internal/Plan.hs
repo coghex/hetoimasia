@@ -218,16 +218,13 @@ data PlanIdentity = PlanIdentity
 
 -- | What publishing the plan changes for the later owner: terrain (the content
 -- revision), knowledge (the knowledge revision), or frontier or maintenance only
--- (the store revision), with the authority once published, and the net change of the store's wanted chunks.
+-- (the store revision), with the authority once published.
 data Effects = Effects
   { effTerrain ∷ !Bool
   , effKnowledge ∷ !Bool
   , effFrontier ∷ !Bool
   , effAuthority ∷ !Authority
   , effVersion ∷ !Word64
-  , -- | Wanted records the plan writes less those it deletes. A want is written only where none is ('wantChunk') and deleted only
-    -- where one is (a chunk's staging), so this is the change of how many the store holds. Zero for any plan but discovery's.
-    effWanted ∷ !Int
   }
   deriving stock (Eq, Show)
 
@@ -280,6 +277,10 @@ data Plan = Plan
   , plNext ∷ !Roots
   , plEffects ∷ !Effects
   , plMeasure ∷ !Measure
+  , -- | Wanted records the plan writes less those it deletes. A want is written only where none is ('wantChunk') and deleted only
+    -- where one is (a chunk's staging), so this is the change of how many the store holds. Zero for any plan but discovery's.
+    -- Internal: the public facade keeps 'Plan' opaque and 'Effects' as it was.
+    plWanted ∷ !Int
   }
   deriving stock (Eq, Show)
 
@@ -1200,9 +1201,9 @@ finishPlan ident cls kind base next' cand pages measure expected version' =
           , effFrontier = not (dlTerrain cand) && not (dlKnowledge cand)
           , effAuthority = expected
           , effVersion = version'
-          , effWanted = sum (map wantedChange (dlWrites cand))
           }
     , plMeasure = measure
+    , plWanted = sum (map wantedChange (dlWrites cand))
     }
 
 -- | A write's change of the wanted chunks: one more, one fewer, or none.
@@ -1807,8 +1808,9 @@ reclaimWith bounds cfg ident roots pins oldest win0 = case reclaimM of
           , plKind = KindReclaim
           , plPages = encoded
           , plNext = next'
-          , plEffects = Effects False False True expected version' 0
+          , plEffects = Effects False False True expected version'
           , plMeasure = measure
+          , plWanted = 0
           }
 
 -- ---------------------------------------------------------------------------
@@ -2311,8 +2313,9 @@ planWriteProbe bounds cfg ident roots pins pages win0 = settleAt bounds fp win $
           , plKind = KindWriteProbe
           , plPages = [(pg, writeProbePattern pg) | pg ← free]
           , plNext = roots
-          , plEffects = Effects False False False authority (rVersion roots) 0
+          , plEffects = Effects False False False authority (rVersion roots)
           , plMeasure = measure
+          , plWanted = 0
           }
   where
     fp = fingerprintOf ident roots pins

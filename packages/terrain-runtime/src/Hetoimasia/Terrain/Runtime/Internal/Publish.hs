@@ -102,7 +102,7 @@ import Hetoimasia.Terrain.Runtime.Store.Internal.Model
   , storeVersion
   , upkeepOwed
   )
-import Hetoimasia.Terrain.Runtime.Store.Internal.Plan (Effects (..), Plan, plEffects, plIdentity, pidBaseVersion)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Plan (Effects (..), Plan, plEffects, plIdentity, plWanted, pidBaseVersion)
 import Hetoimasia.Terrain.Runtime.Store.Internal.State (cfgAllowanceBytes)
 
 -- | Everything a publication writes, prepared and forced before the decision.
@@ -117,7 +117,7 @@ data Decision = Decision
   , -- | The authority once published.
     decAuthority ∷ !D.Authority
   , decFor ∷ !DecisionFor
-  , -- | The plan's net change of the store's wanted chunks ('effWanted'); none for a growth.
+  , -- | The plan's net change of the store's wanted chunks ('plWanted'); none for a growth.
     decWanted ∷ !Int
   }
 
@@ -200,7 +200,7 @@ prepareDecision aid store tid plan for = do
       , decNext = next
       , decAuthority = effAuthority (plEffects plan)
       , decFor = for
-      , decWanted = effWanted (plEffects plan)
+      , decWanted = plWanted plan
       }
 
 -- | Build a growth's decision: the store with its larger allowance committed ('commitGrowth',
@@ -243,7 +243,7 @@ decide svc credit dec = do
           -- a reveal chain's plan publishes only while its work holds: an ask dropped, a chunk that failed or a staging's chunk
           -- that left memory loses it, and the holder drains
           ForBatch
-            | fmap slotWork (stateSlot st) == Just SlotDiscovery
+            | maybe False slotChain (stateSlot st)
             , not (chainPlanValid st aid) →
                 pure LostToEnd
           ForBatch → do
@@ -252,7 +252,7 @@ decide svc credit dec = do
             -- a function arena's store counts its wanted chunks by every commit's effects; only the chain's own plan ends its work
             when (isJust (arenaGenerator arena)) $ do
               chainWantsChanged svc aid (decWanted dec)
-              when (fmap slotWork (stateSlot st) == Just SlotDiscovery) (chainCommitted svc aid)
+              when (maybe False slotChain (stateSlot st)) (chainCommitted svc aid)
             -- a published maintenance transaction is the prerequisite its arena's other work waited for, once there is room for an edit
             when (maybe False ((`elem` [SlotReclaim, SlotAbandon]) . slotWork) (stateSlot st) && not (upkeepOwed (decNext dec))) $
               modifySt svc (\s → s {stateNeedsMaintenance = Set.delete aid (stateNeedsMaintenance s)})

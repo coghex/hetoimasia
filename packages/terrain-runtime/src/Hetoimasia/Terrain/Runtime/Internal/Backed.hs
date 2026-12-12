@@ -1160,11 +1160,12 @@ grantSlot ∷ Service → Contender → STM Bool
 grantSlot svc contender = do
   st ← readSt svc
   adm ← readTVar (serviceEditBank svc)
-  let txn aid arena work planner = case A.reserve A.Foreground (A.transactionCredits aid A.worstTransactionCharge) adm of
+  let txn aid arena work planner = txnAs False aid arena work planner
+      txnAs chain aid arena work planner = case A.reserve A.Foreground (A.transactionCredits aid A.worstTransactionCharge) adm of
         Left _ → pure False
         Right (grant, adm') → do
           writeTVar (serviceEditBank svc) adm'
-          writeTVar (serviceState svc) st {stateSlot = Just (SlotTask aid work (SlotTxn (Txn.start (arenaStore arena) planner)) (Just grant) WakeNow False (basisOf arena))}
+          writeTVar (serviceState svc) st {stateSlot = Just (SlotTask aid work (SlotTxn (Txn.start (arenaStore arena) planner)) (Just grant) WakeNow False (basisOf arena) chain)}
           pure True
       -- the store the run is given, as internal work's idle mark records it ('slotBasis')
       basisOf arena = (storeVersion (arenaStore arena), oldestPin (arenaStore arena))
@@ -1174,10 +1175,10 @@ grantSlot svc contender = do
   case contender of
     -- a growth holds no transaction RAM: its extra is the backend's, charged there
     ContendGrowth rid aid proposal → live aid $ \arena → do
-      writeTVar (serviceState svc) st {stateSlot = Just (SlotTask aid (SlotGrowth rid) (SlotGrow (Growth.startGrowth proposal)) Nothing WakeNow False (basisOf arena))}
+      writeTVar (serviceState svc) st {stateSlot = Just (SlotTask aid (SlotGrowth rid) (SlotGrow (Growth.startGrowth proposal)) Nothing WakeNow False (basisOf arena) False)}
       pure True
     ContendRelease rid aid → live aid $ \arena → do
-      writeTVar (serviceState svc) st {stateSlot = Just (SlotTask aid (SlotRelease rid) (SlotGrow Growth.startRelease) Nothing WakeNow False (basisOf arena))}
+      writeTVar (serviceState svc) st {stateSlot = Just (SlotTask aid (SlotRelease rid) (SlotGrow Growth.startRelease) Nothing WakeNow False (basisOf arena) False)}
       pure True
     ContendRemoval rid aid target → live aid $ \arena → do
       -- the port's test answer for a build step ('serviceBuildRefusal'); only a build step reads it
@@ -1193,14 +1194,18 @@ grantSlot svc contender = do
     ContendAbandon aid → live aid $ \arena → txn aid arena SlotAbandon (abandonPlanner (arenaStore arena))
     ContendDiscovery aid → live aid $ \arena → case arenaGenerator arena of
       Nothing → txn aid arena SlotDiscovery (discoveryPlanner (arenaEnv arena) (arenaStore arena))
-      Just _ → chainPlanner svc st aid >>= maybe (pure False) (txn aid arena SlotDiscovery)
+      -- a reveal chain's plan: only while the parent session admits work, checked in the grant's own transaction; one the close
+      -- finds still owed is the close's
+      Just _ → do
+        open ← sessionOpen (serviceAdmission svc)
+        if not open then pure False else chainPlanner svc st aid >>= maybe (pure False) (txnAs True aid arena SlotDiscovery)
     ContendReclaim aid → live aid $ \arena → txn aid arena SlotReclaim (maintenancePlanner (arenaStore arena))
     -- a write probe is a transaction: its worst-case credits are reserved like any other's
     ContendWriteProbe rid aid pages → live aid $ \arena → case A.reserve A.Foreground (A.transactionCredits aid A.worstTransactionCharge) adm of
       Left _ → pure False
       Right (grant, adm') → do
         writeTVar (serviceEditBank svc) adm'
-        writeTVar (serviceState svc) st {stateSlot = Just (SlotTask aid (SlotWriteProbe rid) (SlotProbe (WriteProbe.startWriteProbe (arenaStore arena) pages)) (Just grant) WakeNow False (basisOf arena))}
+        writeTVar (serviceState svc) st {stateSlot = Just (SlotTask aid (SlotWriteProbe rid) (SlotProbe (WriteProbe.startWriteProbe (arenaStore arena) pages)) (Just grant) WakeNow False (basisOf arena) False)}
         pure True
 
 -- | Where a step left the slot's transaction, for the owner.
@@ -1232,7 +1237,7 @@ slotGoesOn st task =
       SlotRelease rid → Map.member rid (stateRequests st)
       SlotWriteProbe rid → Map.member rid (stateRequests st)
       -- a reveal chain's plan whose work broke, or whose staging's chunk left, is cancelled as a removal whose request ended is
-      SlotDiscovery → chainPlanValid st aid
+      SlotDiscovery → not (slotChain task) || chainPlanValid st aid
       SlotReclaim → True
       SlotAbandon → True
 

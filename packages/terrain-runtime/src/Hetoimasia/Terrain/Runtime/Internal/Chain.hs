@@ -132,16 +132,14 @@ data Next
 held ∷ St → ArenaId → RegionCoord → Bool
 held st aid region = or [isJust (R.regionChunkBytes r) | r ← R.modelRegions (stateModel st), R.regionArena r == aid, R.regionCoord r == region]
 
--- | Whether the slot runs a plan of the chains: discovery over a function arena, or over an arena that is gone.
+-- | Whether the slot runs a plan of the chains, as its grant recorded ('slotChain').
 chainPlanRunning ∷ St → Bool
-chainPlanRunning st = case stateSlot st of
-  Just task → slotWork task == SlotDiscovery && maybe True (isJust . arenaGenerator) (Map.lookup (slotArena task) (stateArenas st))
-  Nothing → False
+chainPlanRunning st = maybe False slotChain (stateSlot st)
 
 -- | Whether the slot runs the plan of this arena's piece.
 planning ∷ St → ArenaId → Bool
 planning st aid = case stateSlot st of
-  Just task → slotArena task == aid && slotWork task == SlotDiscovery
+  Just task → slotArena task == aid && slotChain task
   Nothing → False
 
 -- | What the arena's pass offers next, in its fixed order: the batch, the held chunks owed their staging, the wanted chunks read.
@@ -480,7 +478,7 @@ releaseGround p = case pieceGround p of
   PieceGround _ _ analysed → writeTVar analysed Map.empty
 
 -- | Any plan of a function arena committed, in the publication's own transaction: the store's count of wanted chunks moves by the
--- plan's net change of them ('effWanted'). Status read after the publication sees it.
+-- plan's net change of them ('plWanted'). Status read after the publication sees it.
 chainWantsChanged ∷ Service → ArenaId → Int → STM ()
 chainWantsChanged svc aid change = modifyChain svc aid (\c → c {chainWantedCount = chainWantedCount c + change})
 

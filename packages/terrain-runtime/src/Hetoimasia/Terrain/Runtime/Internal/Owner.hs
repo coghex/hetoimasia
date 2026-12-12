@@ -431,7 +431,8 @@ backedTasks st = [t | Just t ← tasks]
       GatherJob jid → any (\j → R.jobId j == jid && R.jobPhase j == R.JobRunningPhase) (R.modelJobs (stateModel st))
       GatherChain aid → chainReadAlive st aid
     slotReady task
-      | (not (slotAlive (slotWork task)) || not (slotGoesOn st task)) && not (slotDraining (slotRun task)) = Just (Left WSlot)
+      -- as on master for every run; a reveal chain's plan whose work no longer holds ('slotGoesOn') is stepped at once too
+      | (slotYield task || not (Map.member (slotArena task) (stateArenas st)) || not (slotAlive (slotWork task)) || (slotChain task && not (slotGoesOn st task))) && not (slotDraining (slotRun task)) = Just (Left WSlot)
       | otherwise = wakeOr (slotWake task) WSlot
     slotDraining = \case
       SlotTxn run → runDraining run
@@ -753,8 +754,10 @@ perform svc = \case
   WChain → do
     takeTurn svc TurnPrepare
     -- the read gate is checked again where a read of the wanted chunks starts: the step taken may not be the one chosen
-    stepped <- atomically (chainStepSTM (\a after → readGate a >>= \open' → if open' then startGatherFor svc (GatherChain a) a (ReadWanted after) else pure False) svc)
-    when stepped (probe svc PointChainStepped)
+    -- and the parent session must still admit work, in the step's own transaction: one the close finds still owed is the close's
+    stepped <- atomically $ do
+      open <- sessionOpen (serviceAdmission svc)
+      if not open then pure False else chainStepSTM (\a after → readGate a >>= \open' → if open' then startGatherFor svc (GatherChain a) a (ReadWanted after) else pure False) svc
     pure (Step True stepped)
     where
       -- as the owner's choice offers a read ('usable'): the read gate open and a gather of the arena free to start
@@ -2023,18 +2026,18 @@ slotOver svc task done = do
       setAside work = atomically $ modifySt svc $ \s →
         let onRecord record = record {faultSetAside = work : filter (/= work) (faultSetAside record)}
          in s {stateArenas = Map.adjust (\a → a {arenaFaults = Map.adjust onRecord CondIo (arenaFaults a)}) aid (stateArenas s)}
-  (chain, retired) <- atomically $ do
-    -- the analyses a plan of an arena that is gone held until now go
-    when (slotWork task == SlotDiscovery) (dropOrphanAnalyses svc)
-    s <- readSt svc
-    let arena = Map.lookup aid (stateArenas s)
-    pure (slotWork task == SlotDiscovery && maybe False (isJust . arenaGenerator) arena, isNothing arena)
+  -- a reveal chain's plan, as its grant recorded: what its result means is the chain's even once the arena is gone
+  let chain = slotChain task
+  retired <- atomically $ do
+    -- the analyses a chain's plan held until now go, if no piece owns them
+    when chain (dropOrphanAnalyses svc)
+    isNothing . Map.lookup aid . stateArenas <$> readSt svc
   case (slotWork task, done) of
     (SlotWriteProbe _, _) → failWith svc (OwnerDefect "a write probe reached a store transaction's end") []
-    -- A DISCOVERY OF AN ARENA THAT RETIRED WHILE IT RAN (its last lease released between the plan's step and here): its result
-    -- is the arena's, and goes with it. Its slot and credits are already released, its analyses dropped above, and its chain and
-    -- piece ended with the arena.
-    (SlotDiscovery, _) | retired → pure ()
+    -- A CHAIN'S PLAN OF AN ARENA THAT RETIRED WHILE IT RAN (its last lease released between the plan's step and here): its
+    -- result is the chain's, and goes with it. Its slot and credits are already released, its analyses dropped above, and its
+    -- chain and piece ended with the arena. A recipe discovery's result is handled as it always was.
+    (SlotDiscovery, _) | chain, retired → pure ()
     -- A PLAN OF A FUNCTION ARENA'S REVEAL CHAIN that did not publish: what it means is the chain's, applied only to the piece that
     -- started it while that piece is in hand and not ended, checked in the transaction that applies it, with the cause of a
     -- refusal recorded as any transaction's (a pause, pressure, maintenance first) in that same transaction. A result for a piece
@@ -2052,7 +2055,9 @@ slotOver svc task done = do
             _ → pure ()
           markMaintenance = modifySt svc (\s → s {stateNeedsMaintenance = Set.insert aid (stateNeedsMaintenance s)})
       atomically (chainSlotOver svc aid (slotBasis task) recordCause done) >>= either (\why → failWith svc (OwnerDefect why) [("arena", Text.pack (show aid))]) pure
-    (_, NeedsChunk region) → failWith svc (OwnerDefect (Text.pack ("a plan that reads no chunk needed one: " <> show region))) []
+    -- a plan that is not a chain's, which reads a recipe's arena, suspended on a chunk: the defect it always was, handled as any
+    -- aborted run's
+    (_, NeedsChunk region) → aborted aid (slotWork task) (Txn.unsuppliedDefect region)
     (_, Drained) → pure ()
     (_, Remake) → pure ()
     (_, MaintenanceFirst) → needsMaintenance

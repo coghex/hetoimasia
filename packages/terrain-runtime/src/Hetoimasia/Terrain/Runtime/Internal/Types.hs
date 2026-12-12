@@ -763,8 +763,6 @@ data Point
   | -- | The running jobs that waited for a region's generation call have taken the chunk it gave, which has not been published
     -- yet: none of their reads has started.
     PointChunkTaken !ArenaId !RegionCoord
-  | -- | A step of the reveal chains changed them, and the owner is about to go on.
-    PointChainStepped
   deriving stock (Eq, Show)
 
 -- | An unexpected defect, kept with bounded context.
@@ -1531,7 +1529,7 @@ data Chain = Chain
   { -- | The held chunks not staged since they arrived. A chunk that leaves memory before it was staged leaves this set.
     chainUnstaged ∷ !(Set RegionCoord)
   , -- | How many wanted records the store holds. A function arena's store is new at its open, with none, and every commit adds
-    -- its plan's net change of wanted records ('effWanted'), in the publication's transaction: the figure is the store's.
+    -- its plan's net change of wanted records ('plWanted'), in the publication's transaction: the figure is the store's.
     chainWantedCount ∷ !Int
   , chainPass ∷ !Pass
   , -- | The arena's pause has been seen: its pass starts afresh when the pause ends, whatever ended it.
@@ -1854,6 +1852,9 @@ data SlotTask = SlotTask
     -- this, never at the store's state when it ends: a pin released while the plan ran is a change
     -- the plan did not see, so the work is offered again ('stateInternalIdle').
     slotBasis ∷ !(Word64, Maybe Word64)
+  , -- | The run is a reveal chain's plan (discovery over a function arena), recorded at the grant: what the run means is the
+    -- chain's even once the arena is gone.
+    slotChain ∷ !Bool
   }
 
 -- | A closed arena's backing, kept until everything of it has drained and its file has

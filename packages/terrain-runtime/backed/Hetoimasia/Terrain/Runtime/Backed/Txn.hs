@@ -55,6 +55,7 @@ module Hetoimasia.Terrain.Runtime.Backed.Txn
   , runTicket
   , detach
   , runHoldsPlanner
+  , unsuppliedDefect
   , Progress (..)
   , Done (..)
   , advance
@@ -256,6 +257,15 @@ done store d = yield store Over (Finished d)
 defect ∷ String → Handling
 defect = HandleDefect . Text.pack
 
+-- | A stalled planner protocol, as the defect a run ends with.
+stalled ∷ Protocol.Stall → Handling
+stalled why = defect ("the planner protocol stalled: " <> show why)
+
+-- | What 'NeedsChunk' is for a run that is not a reveal chain's plan: a planner that reads a recipe's arena suspended on a chunk,
+-- the defect the stalled protocol always was for it ('Protocol.ChunkUnsupplied').
+unsuppliedDefect ∷ RegionCoord → Handling
+unsuppliedDefect = stalled . Protocol.ChunkUnsupplied
+
 -- | Apply an event the run itself caused: the model must answer 'Applied'.
 applied ∷ String → (EventResult, Store) → Either Handling Store
 applied what (result, store) = case result of
@@ -285,7 +295,7 @@ advance io closing store (Run phase) = case phase of
     (_, Protocol.Replan) → done store Remake
     (_, Protocol.Refuse refusal _) → done store (Aborted (classifyPlanRefusal refusal))
     (_, Protocol.Stuck (Protocol.ChunkUnsupplied region)) → done store (NeedsChunk region)
-    (_, Protocol.Stuck why) → done store (Aborted (defect ("the planner protocol stalled: " <> show why)))
+    (_, Protocol.Stuck why) → done store (Aborted (stalled why))
   -- a read in flight with no page left to ask for cannot be built
   Fetching _ _ [] (Just _) → done store (Aborted (defect "a read was in flight with no page left to fetch"))
   -- every page asked for is in the window: plan again

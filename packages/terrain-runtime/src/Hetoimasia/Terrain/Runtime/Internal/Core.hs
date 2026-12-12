@@ -354,7 +354,7 @@ slotHoldsGround ∷ St → ArenaId → Bool
 slotHoldsGround st aid = case stateSlot st of
   Just task
     | slotArena task == aid
-    , slotWork task == SlotDiscovery
+    , slotChain task
     , SlotTxn run ← slotRun task →
         Txn.runHoldsPlanner run
   _ → False
