@@ -1053,9 +1053,26 @@ spec = describe "the private page codec against independent bytes" $ do
           go writes = planDelta cfg identPal roots0 (uncheckedWindow identPal 0) Ordinary (Delta (hAuthority hdr0) hdr0 {hAuthority = next, hReplaced = True} True False 1 writes)
           refused p = p `shouldSatisfy` (\x → case x of Refused (Invalid UnsupportedRecordKind) → True; _ → False)
           planned p = p `shouldSatisfy` (\x → case x of Planned _ → True; _ → False)
-      planned (go [(KeyRun col 5, Just (RecRunWith 6 (RunValue (BodyExact stoneSide) (Just born))))])
-      planned (go [(KeyLink born, Just (RecRoot (Root 1 True)))])
+          -- the delta's header holds content revision c0 + 1: a void born then is one its reads accept, one born after is not
+          Revision c1 = authContent next
+          bornAt n = BornNode (Revision n) (tileAt 1 2 3)
+          rebuilt = RebuiltNode (Revision c1) (tileAt 1 2 3) True
+          h0 = newH smallSpec identPal
+          -- a write its reads would refuse is refused through a commit too, and leaves the store's version and roots as they were
+          unchanged writes = case commitDelta h0 Ordinary (Delta (hAuthority hdr0) hdr0 {hAuthority = next, hReplaced = True} True False 1 writes) of
+            Right (h', Refusal' (Invalid UnsupportedRecordKind)) → (storeVersion (hStore h'), storeRoots (hStore h')) `shouldBe` (storeVersion (hStore h0), storeRoots (hStore h0))
+            other → expectationFailure ("not refused: " <> show (fmap snd other))
+      planned (go [(KeyRun col 5, Just (RecRunWith 6 (RunValue (BodyExact stoneSide) (Just (bornAt c1)))))])
+      planned (go [(KeyLink (bornAt c1), Just (RecRoot (Root 1 True)))])
       refused (go [(KeyRun col 5, Just (RecRunWith 9 (RunValue (BodyExact (CornerSolid (material "ice") (mask 12))) Nothing)))])
+      -- every write is held to the rule its reads hold records to, whatever its kind: a run naming a later-born void, a link key of a
+      -- later-born void, and a run naming a rebuilt node in a history that holds no closure
+      forM_
+        [ [(KeyRun col 5, Just (RecRunWith 6 (RunValue (BodyExact stoneSide) (Just (bornAt (c1 + 1))))))]
+        , [(KeyLink (bornAt (c1 + 1)), Just (RecRoot (Root 1 True)))]
+        , [(KeyRun col 5, Just (RecRunWith 6 (RunValue (BodyExact stoneSide) (Just rebuilt))))]
+        ]
+        $ \writes → refused (go writes) >> unchanged writes
     it "refuses a header that says its history holds a closure, even with no write" $ do
       let cfg = either (error . show) id (mkStoreConfig smallSpec)
           roots0 = storeRoots (hStore (newH smallSpec identPal))
