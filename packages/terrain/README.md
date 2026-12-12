@@ -2355,36 +2355,45 @@ bytes and not RSS).
 
 The discovery examples (TRA-19, `Test.Terrain.Discovery` with the driver and explicit
 oracle `Test.Terrain.DiscoveryHarness`) run ordered traces of removals, discovery
-batches, drains and record replays over small authored worlds and, after every event,
-check the retained state for legitimacy after every event and after every batch of a
-drain as well (it rebuilds from its own records, its removed
-runs are exactly the removals applied, each connection was inspected exactly once, every
-report is within its limit) and compare production knowledge with an independent
-explicit model that shares no code with the overlay. The model reads the source as plain
-data, decides which neighbours connect by exact rational sampling of the shared face
+batches, drains and record replays over small authored worlds of function ground. Each
+world states its ground as data (`Test.Terrain.Model`'s stated ground: materials, a sky
+level, bands of material and the cells that differ from them); the oracle reads that
+data, and one builder that shares no code with the reading turns it into the generator
+whose chunks the rig holds. A rig starts from a prepared state: every chunk it holds has
+been processed and its obligations drained, and the reports of that work are checked
+like any other. After every event and after every batch of a drain the retained state is
+checked for legitimacy (it rebuilds from its own records, its removed runs are exactly
+the removals applied, every report is within its limit), and production knowledge is
+compared with an independent explicit model that shares no code with the overlay. The
+model decides which neighbours connect by exact rational sampling of the shared face
 (reusing `Test.Terrain.ConnectivityOracle`), floods the window cell by cell and derives
 known voids and known solids from first principles. Production knowledge must lie
 between the oracle after the removals whose obligations are finished and the oracle
-after every removal, and equal the latter when the obligations are drained. The cases
-cover both opening orders and every interleaving of two openings with batches of 1, 2,
-3 and 64 updates, raw buried and long coalesced removals, known solid against unknown
-void, edge-only and point-only controls, 48 generated traces (all 15 masks, four
-origins across negative region seams), huge ramp families at `2^20` and `2^60`, a
-bounded working window while retained history grows, a record withheld and restored,
-exact and insufficient allowances, stale and foreign candidates, overflow, and
-negative controls that the oracle must reject. A lockstep example rebuilds one run from its
-records alone after every edit and every batch of a drain and compares it with an
-uninterrupted run record for record. A counting provider, independent of the model's
-accounting, shows no request is made beyond an allowance on any exit, and an allocation
-example shows a class lookup costs the same for a source with 0 and with 200 patches. Generated
-properties cover the rest: a **revision property** over random edit, batch, forget, replay and
-drain sequences (content advances with an applied removal only, knowledge never decreases and
-advances whenever known space appeared, known voids never shrink, a known solid is lost only by
-removing it, and a candidate staged before an action is refused after it); and a **windowed
-replay property** that runs the same sequences through a provider exposing only the 16, 24 or 40
-most recently loaded records, suspends and resumes on every missing record, evicts and reloads,
-rebuilds the retained value from its records after every applied candidate and compares the
-logical result (runs, removals, remaining work, knowledge) with the uninterrupted run. A
+after every removal, and equal the latter when the obligations are drained. A finished
+removal is one whose own queue position the queue has passed; the positions the
+prepared state's work took are never counted as removals. Only the recipe driver, which
+no example of these modules uses any more, also checks that each connection was
+inspected exactly once. The cases cover every interleaving of two openings with batches
+of 1, 2, 3 and 64 updates, raw buried and long coalesced removals, known solid against
+unknown void, edge-only and point-only controls, 48 generated traces (all 15 masks, four
+origins across negative region seams), a ramp family `2^60` levels up, a bounded
+working window and alike allocation while retained history grows, a record withheld and
+restored, exact and insufficient allowances, stale and foreign candidates, overflow,
+the coordinate extremes, and negative controls that the oracle must reject. A lockstep
+example rebuilds one run from its records alone after every edit and every batch of a
+drain and compares it with an uninterrupted run record for record. A counting provider,
+independent of the model's accounting, shows no request is made beyond an allowance on
+any exit. Generated properties cover the rest: a **revision property** over random edit,
+batch, forget, replay and drain sequences (content advances with an applied removal
+only, knowledge never decreases and advances whenever known space appeared, known voids
+never shrink, a known solid is lost only by removing it, and a candidate staged before
+an action is refused after it); and a **windowed replay property** that runs the same
+sequences through a provider exposing only the 16, 24 or 40 most recently loaded
+records, suspends and resumes on every missing record, evicts and reloads, rebuilds the
+retained value from its records after every applied candidate and compares the logical
+result (runs, removals, remaining work, knowledge) with the uninterrupted run. The
+region examples (`Test.Terrain.DiscoveryRegion`) settle six such worlds and require a
+region's compressed knowledge to equal the cell query at every one of its cells. A
 client compiled outside the package shows the discovery state unforgeable through
 `Hetoimasia.Terrain.Discovery`.
 
