@@ -158,6 +158,7 @@ module Hetoimasia.Terrain.Runtime.Internal.Types
   , ChainTarget (..)
   , ChainWork (..)
   , ChainMark (..)
+  , ChainBound (..)
   , Closure (..)
   , arenaAuthority
   , arenaRevision
@@ -1555,17 +1556,24 @@ data ChainWork = ChainWork
   , cwNamed ∷ ![RegionCoord]
   , cwSingle ∷ !Bool
   , cwAsks ∷ !(Set RegionCoord)
-  , cwBroken ∷ !Bool
+  , cwBroken ∷ !(Maybe ChainBound)
   , cwAttempt ∷ !Word64
   }
   deriving stock (Eq, Show)
 
+-- | What a piece of work that could not go on depends on: room (an ask that was busy or dropped, a plan refused at a limit, a
+-- read with no pin to spare), or only the arena's own state (a chunk or an analysis that failed, a plan that had nothing to
+-- do, a read that failed).
+data ChainBound = BoundByRoom | BoundByArena
+  deriving stock (Eq, Show)
+
 -- | The state a piece of work could not go on in. 'ChainAt' is the arena's committed store version and oldest pin, its pause
--- conditions, its chunk epoch, the service's room epoch and the count of what holds the edit bank's credits (pinned reads, their
--- deliveries and the slot): the chain tries again when any of them moves. 'ChainNeedsAnalysis' waits only for room for an
--- analysis: the turn of the two free or its own, and fewer than two in the service.
+-- conditions and its chunk epoch; for work bound by room, also the service's room epoch and the count of what holds the edit
+-- bank's credits (pinned reads, their deliveries and the slot); and the serial it was recorded at, from 'stateNextCall'. The
+-- chain tries again when any part but the serial moves ('markHolds'). 'ChainNeedsAnalysis' waits only for room for an analysis
+-- (its turn at the two, and fewer than two in the service).
 data ChainMark
-  = ChainAt !Word64 !(Maybe Word64) ![Condition] !Word64 !Word64 !Int
+  = ChainAt !Word64 !(Maybe Word64) ![Condition] !Word64 !(Maybe (Word64, Int)) !Word64
   | ChainNeedsAnalysis
   deriving stock (Eq, Show)
 
@@ -1946,6 +1954,8 @@ data St = St
   , -- | The arena whose chain's plan may hold the analyses now: the chains take turns at the two, so the plans of two arenas
     -- never each hold one and wait for a second. Taken by a chain's first analysis, given up when that plan's work ends.
     stateAnalysisTurn ∷ !(Maybe ArenaId)
+  , -- | The arenas whose chains wait for room for an analysis, in the order they began to wait: a free turn goes to the first.
+    stateAnalysisWaiting ∷ ![ArenaId]
   , -- | Each function arena's reveal chain.
     stateChains ∷ !(Map ArenaId Chain)
   , -- | Moved by every model event that may have returned room ('freesCapacity'): a chain that could not go on for want of room
@@ -2018,6 +2028,7 @@ initialState config limits =
     , stateCalls = Map.empty
     , stateAnalyses = Map.empty
     , stateAnalysisTurn = Nothing
+    , stateAnalysisWaiting = []
     , stateChains = Map.empty
     , stateRoomEpoch = 0
     , stateTakers = Map.empty

@@ -59,6 +59,7 @@ import Hetoimasia.Terrain.Residency (ArenaId (..), RequestId (..), Revision (..)
 import Hetoimasia.Terrain.Resident (Resident, emptyResident)
 import Hetoimasia.Terrain.Runtime.Backed.Backend (Handling (..))
 import Hetoimasia.Terrain.Runtime.Backed.Txn (Done (..), runDraining, runTicket)
+import qualified Hetoimasia.Terrain.Runtime.Backed.Txn as Txn
 import Hetoimasia.Terrain.Runtime.Backed.Gather (PackedRuns, gatherDraining, packedRunCount)
 import Hetoimasia.Terrain.Runtime.Backed.Surface (columnRunsGathered, surfaceCursorAt, surfaceHighest, surfaceProbeTop, surfaceStepDown)
 import Hetoimasia.Terrain.Runtime.Backed.Query (queryDraining)
@@ -177,7 +178,7 @@ retireBackedSTM svc = do
   modifySt svc $ \s →
     s
       { stateGathers = Map.empty
-      , stateSlot = if holdsJob then stateSlot s else Nothing
+      , stateSlot = if holdsJob then fmap detached (stateSlot s) else Nothing
       , stateOpens = Map.empty
       , stateCompiling = Nothing
       , stateLoadJobs = Map.empty
@@ -187,6 +188,11 @@ retireBackedSTM svc = do
   -- the builds and deliveries are forgotten: a regional borrow whose request ended while either ran is
   -- released
   releaseAllOrphansSTM svc
+  where
+    -- a run kept for its job keeps only that: its planner, and the ground a reveal chain's plan holds, go
+    detached task = case slotRun task of
+      SlotTxn run → task {slotRun = SlotTxn (Txn.detach run)}
+      _ → task
 
 -- | Whether a slot's run holds a job of the storage service (submitted and not yet taken).
 slotHoldsJob ∷ SlotRun → Bool
@@ -417,7 +423,7 @@ backedTasks st = [t | Just t ← tasks]
       GatherJob jid → any (\j → R.jobId j == jid && R.jobPhase j == R.JobRunningPhase) (R.modelJobs (stateModel st))
       GatherChain aid → Map.member aid (stateArenas st)
     slotReady task
-      | (slotYield task || not (Map.member (slotArena task) (stateArenas st)) || not (slotAlive (slotWork task))) && not (slotDraining (slotRun task)) = Just (Left WSlot)
+      | (not (slotAlive (slotWork task)) || not (slotGoesOn st task)) && not (slotDraining (slotRun task)) = Just (Left WSlot)
       | otherwise = wakeOr (slotWake task) WSlot
     slotDraining = \case
       SlotTxn run → runDraining run

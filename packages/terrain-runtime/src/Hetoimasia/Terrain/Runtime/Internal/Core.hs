@@ -27,6 +27,8 @@ module Hetoimasia.Terrain.Runtime.Internal.Core
   , modifyChain
   , chainChunkArrived
   , endChainOf
+  , releaseChunkAsk
+  , roomReturned
   , dropGoneAnalyses
   , recordDefect
   , recordFatalDefect
@@ -236,7 +238,7 @@ applyEvent svc event = do
     Left _ → pure outcome
     Right report → do
       writeTVar (serviceState svc) $
-        (if freesCapacity event || releasedRoom st event report then \x → x {stateFreed = True, stateDispatchIdle = False, stateRoomEpoch = stateRoomEpoch x + 1} else id)
+        (if freesCapacity event then \x → x {stateFreed = True, stateDispatchIdle = False, stateRoomEpoch = stateRoomEpoch x + 1} else id)
         st
           { stateModel = model
           , stateVictims = stateVictims st <> Seq.fromList (decisionVictims (R.reportDecision report))
@@ -247,13 +249,14 @@ applyEvent svc event = do
           , stateWork = syncWork model (stateWork st)
           }
       -- A CHAIN'S ASK THE MODEL DROPPED, OR WHOSE JOB FAILED, LEAVES ITS WORK OWED: the work ends at the chain's next step, and is
-      -- chosen again once something it depends on has changed
+      -- chosen again once something it depends on has changed (room, for a dropped ask; the arena's state, for a chunk that
+      -- failed)
       let failedFor = case R.reportDecision report of
             R.JobFailedFor _ owners _ _ → [a | R.OwnerChain a ← owners]
             _ → []
       forM_ (R.reportChainDropped report) $ \(a, region) → modifyChain svc a $ \c →
-        c {chainWork = fmap (\w → if Set.member region (cwAsks w) then w {cwAsks = Set.delete region (cwAsks w), cwBroken = True} else w) (chainWork c)}
-      forM_ failedFor $ \a → modifyChain svc a (\c → c {chainWork = fmap (\w → w {cwBroken = True}) (chainWork c)})
+        c {chainWork = fmap (\w → if Set.member region (cwAsks w) then w {cwAsks = Set.delete region (cwAsks w), cwBroken = Just BoundByRoom} else w) (chainWork c)}
+      forM_ failedFor $ \a → modifyChain svc a (\c → c {chainWork = fmap (\w → w {cwBroken = Just BoundByArena}) (chainWork c)})
       pure outcome
 
 -- | The bytes reserved from the staging bank for one analysed chunk (D-23, requirement 12 of #905): at least the most the
@@ -313,6 +316,7 @@ endChainOf svc aid = do
       { stateChains = Map.delete aid (stateChains cur)
       , stateAnalyses = if running then stateAnalyses cur else Map.filterWithKey (\(a, _) rec → a /= aid || analysisClaimed rec) (stateAnalyses cur)
       , stateAnalysisTurn = if stateAnalysisTurn cur == Just aid then Nothing else stateAnalysisTurn cur
+      , stateAnalysisWaiting = filter (/= aid) (stateAnalysisWaiting cur)
       }
 
 -- | The slot's run ended: the analyses of arenas that are gone, which their plan held until then, are dropped (a claimed one is
@@ -346,15 +350,22 @@ freesCapacity = \case
   R.ReplacementCommitted {} → True
   _ → False
 
--- | Whether a chain's release of an ask made room: it left jobs unneeded, or its chunk is held and now kept by one interest
--- fewer, so an ask or an admission may take it. A release that changed nothing of either frees nothing, so two chains that cannot
--- both fit do not wake each other without end.
-releasedRoom ∷ St → R.Event → R.Report → Bool
-releasedRoom st event report = case (event, R.reportDecision report) of
-  (R.ReleaseChunkAsk a region, R.ChunkAskReleased gone cancelling) →
-    not (null gone && null cancelling)
-      || or [isJust (R.regionChunkBytes r) | r ← R.modelRegions (stateModel st), R.regionArena r == a, R.regionCoord r == region]
-  _ → False
+-- | Release a chain's ask: whether that made room, by leaving jobs unneeded or by releasing a held chunk, so an ask or an
+-- admission may take it. The room epoch is not moved here: the chain decides whether what it returned is room others wait for
+-- ('roomReturned').
+releaseChunkAsk ∷ Service → ArenaId → RegionCoord → STM Bool
+releaseChunkAsk svc aid region = do
+  st ← readSt svc
+  applyEvent svc (R.ReleaseChunkAsk aid region) <&> \case
+    Right report
+      | R.ChunkAskReleased gone cancelling ← R.reportDecision report →
+          not (null gone && null cancelling)
+            || or [isJust (R.regionChunkBytes r) | r ← R.modelRegions (stateModel st), R.regionArena r == aid, R.regionCoord r == region]
+    _ → False
+
+-- | Room was returned: the chains that wait for room try again, and the owner retries what waits for capacity.
+roomReturned ∷ Service → STM ()
+roomReturned svc = modifySt svc (\x → x {stateFreed = True, stateDispatchIdle = False, stateRoomEpoch = stateRoomEpoch x + 1})
 
 -- | Record a defect that the caller is about to throw itself: it is counted as
 -- reported, so the owner does not report it a second time as cleanup evidence.

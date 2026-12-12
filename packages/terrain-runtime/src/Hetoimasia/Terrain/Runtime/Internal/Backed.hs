@@ -62,6 +62,7 @@ module Hetoimasia.Terrain.Runtime.Internal.Backed
   , contenders
   , grantSlot
   , stepSlot
+  , slotGoesOn
   , SlotEnd (..)
 
     -- * Pause
@@ -1195,6 +1196,24 @@ data SlotEnd
   | -- | A retry's write probe ended (its transaction abandoned); its slot and credits are already released.
     SlotWriteProbeOver !SlotTask !WriteProbe.WriteResult
 
+-- | Whether the slot's run goes on, or is cancelled at its next step: its arena is open, its request (if any) is live, its holder
+-- has not yielded, its kind of work goes on while the arena is paused, and a reveal chain's plan still holds its work. The
+-- owner's chooser steps a run that does not go on at once, so one waiting on a job withdraws it or begins to drain.
+slotGoesOn ∷ St → SlotTask → Bool
+slotGoesOn st task =
+  Map.member aid (stateArenas st) && requestAlive (slotWork task) && not (slotYield task) && maybe False (permittedWhilePaused (slotWork task)) (Map.lookup aid (stateArenas st))
+  where
+    aid = slotArena task
+    requestAlive = \case
+      SlotRemoval rid → Map.member rid (stateRequests st)
+      SlotGrowth rid → Map.member rid (stateRequests st)
+      SlotRelease rid → Map.member rid (stateRequests st)
+      SlotWriteProbe rid → Map.member rid (stateRequests st)
+      -- a reveal chain's plan whose work broke, or whose staging's chunk left, is cancelled as a removal whose request ended is
+      SlotDiscovery → chainPlanValid st aid
+      SlotReclaim → True
+      SlotAbandon → True
+
 -- | One step of the slot's transaction: a step of its run, or, when its request or arena has
 -- ended, a step of its cancellation (nothing is released until the job in flight has returned).
 -- When it ends without publishing, the slot and its credits are released in the transaction that
@@ -1212,7 +1231,7 @@ stepSlot svc = do
             -- ONCE ITS ARENA PAUSES, ORDINARY WORK IN FLIGHT STOPS: a removal's or discovery's transaction
             -- is cancelled and drains; reclamation goes on unless the pause is for integrity; a growth or
             -- a pending extra's release goes on (it is how a pause is cleared)
-            wanted = Map.member aid (stateArenas st) && requestAlive st aid (slotWork task) && not (slotYield task) && maybe False (permittedWhilePaused (slotWork task)) (Map.lookup aid (stateArenas st))
+            wanted = slotGoesOn st task
             end store' task' result = do
               atomically $ do
                 readSt svc >>= \s0 → sameCommittedSTM aid s0 store'
@@ -1263,15 +1282,6 @@ stepSlot svc = do
               WriteProbe.WBlocked wait → keep (WakeOn wait) >> pure SlotGoesOn
               WriteProbe.WOver result → end store' task' (\t → SlotWriteProbeOver t result)
   where
-    requestAlive st aid = \case
-      SlotRemoval rid → Map.member rid (stateRequests st)
-      SlotGrowth rid → Map.member rid (stateRequests st)
-      SlotRelease rid → Map.member rid (stateRequests st)
-      SlotWriteProbe rid → Map.member rid (stateRequests st)
-      -- a reveal chain's plan whose work broke, or whose staging's chunk left, is cancelled as a removal whose request ended is
-      SlotDiscovery → chainPlanValid st aid
-      SlotReclaim → True
-      SlotAbandon → True
     classOf = \case
       SlotRemoval _ → ExplicitWork
       SlotGrowth _ → ExplicitWork

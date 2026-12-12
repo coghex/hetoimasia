@@ -53,6 +53,7 @@ module Hetoimasia.Terrain.Runtime.Backed.Txn
   , runPhaseName
   , runDraining
   , runTicket
+  , detach
   , Progress (..)
   , Done (..)
   , advance
@@ -171,6 +172,16 @@ runTicket (Run phase) = case phase of
   Planning _ → Nothing
   Written {} → Nothing
   Over → Nothing
+
+-- | The run with only the job it holds: a run fetching a page for its planner keeps the page's ticket, draining, and drops the
+-- planner (and whatever the planner holds). For the owner's terminal step, which keeps a run only for the job the storage service
+-- drains.
+detach ∷ Run → Run
+detach (Run phase) = case phase of
+  Fetching _ _ _ (Just ticket) → Run (Draining Nothing ticket Nothing)
+  Fetching {} → Run Over
+  Planning _ → Run Over
+  _ → Run phase
 
 -- | Whether the run has been cancelled and waits for its job to drain.
 runDraining ∷ Run → Bool
