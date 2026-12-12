@@ -3,7 +3,7 @@
 Each raised corner contributes exactly a quarter of a cell. A consumer can
 trace a ray through the same opening that exposes the floor below.
 
-Design state: `exploring`
+Design state: `ready for issue processing`
 
 Status legend: `[ ]` unprocessed · `[#N]` linked to issue N · `[no-issue]` reviewed and deliberately not tracked separately · `[deferred]` blocked on a concrete precondition
 
