@@ -305,7 +305,8 @@ genScenario = do
 -- and either air or a drawn material with a drawn corner mask of 1 to 15; up to
 -- six drawn runs of stated cells in the columns where x and y are 0 or 1, each
 -- run air or a drawn material with a drawn mask, no cell stated twice; and its
--- sky above its highest solid. Everything it states lies at levels −32 to 31.
+-- sky above its highest solid and above every stated cell, so that no stated
+-- cell is hidden by the sky. Everything it states lies at levels −32 to 31.
 genGround ∷ Gen StatedGround
 genGround = do
   named ← elements materials
@@ -313,13 +314,14 @@ genGround = do
   bandCount ← choose (0, 4)
   bands ← genBands bandCount floorLevel
   cells ← genCells
-  let highestSolid =
+  -- every cell is stated below the sky: it is above the highest solid and above every stated cell, air included
+  let highestStated =
         maximum
           ( (floorLevel - 1)
               : [top - 1 | (top, _, mask) ← bands, mask /= 0]
-              <> [z | ((_, _, z), Just _) ← cells]
+              <> [z | ((_, _, z), _) ← cells]
           )
-  sky ← choose (highestSolid + 1, 31)
+  sky ← choose (highestStated + 1, 31)
   pure
     StatedGround
       { statedMaterials = materials
