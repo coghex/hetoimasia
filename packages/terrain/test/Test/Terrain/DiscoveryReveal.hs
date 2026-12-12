@@ -493,6 +493,7 @@ replaySpec = describe "records and replay" $ do
     let closure = (hdr fresh) {hRebuilt = True, hReplaced = True}
         ringed = RecLink hidden (Ring (Just run41) 0)
     retainedFromRecords closure {hBytes = entryBytes (KeyLink run41) ringed} [(KeyLink run41, ringed)] `shouldBe` malformedLink run41
+    let owedRecords = [(KeyLink run41, RecRoot (Root 1 True)), (KeyTodo 0, RecOwed (OwnEdit (Todo (tile 3 3 41) 1)) run41)] in retainedFromRecords closure {hTail = 1, hBytes = sum [entryBytes k v | (k, v) ← owedRecords]} owedRecords `shouldBe` malformedTodo 0
   it "accepts a history that shows no function source, whose hidden class names no next, and an update and a query over a function source refuse it" $ do
     let column = col 3 3
         records =
