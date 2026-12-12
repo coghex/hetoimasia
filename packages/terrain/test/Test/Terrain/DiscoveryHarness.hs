@@ -847,11 +847,13 @@ editFnRigChecked allow cell rig = case editFnRig allow cell rig of
   (_, kind@(EditSuspendedOn _)) → violation rig ("the removal of " <> show cell <> " ended " <> show kind)
   done → done
 
--- | 'batchFnRig' where a refusal or a stall is a violation too. For a trace under the full provider.
+-- | 'batchFnRig' where a refusal, a stall or a suspension is a violation too: the full provider
+-- withholds no record. For a trace under the full provider.
 batchFnRigChecked ∷ Allowance → FnRig → (FnRig, Batch)
 batchFnRigChecked allow rig = case batchFnRig allow rig of
   (_, batch@(BatchRefused _)) → violation rig ("a batch ended " <> show batch)
   (_, batch@(BatchStalled _)) → violation rig ("a batch ended " <> show batch)
+  (_, batch@(BatchProgress _ (HaltSuspended _))) → violation rig ("a batch under the full provider ended " <> show batch)
   done → done
 
 -- | The same through an explicit provider (a bounded window, a counted one). The check runs before
@@ -915,11 +917,13 @@ batchRaw provider allow rig = case stepDiscovery (fnRigEnv rig) (retainedHeader 
     Right retained' → (rig {fnRigRetained = retained', fnRigReports = candidateReport c : fnRigReports rig}, BatchProgress (candidateReport c) halt)
 
 -- | Run batches until the obligations are drained; every batch checks its own state, and at the end
--- the knowledge must equal the oracle's exactly. A failure of either, or a drain that ends on a
--- refusal or a stall, is a violation.
+-- the knowledge must equal the oracle's exactly. A failure of either, a suspension (a drain runs
+-- under the full provider, which withholds no record), or a drain that ends on a refusal or a
+-- stall, is a violation.
 drainFnRig ∷ Allowance → FnRig → FnRig
 drainFnRig = drainFnWith checked
   where
+    checked batch@(BatchProgress _ (HaltSuspended _)) rig = violation rig ("a batch of a drain ended " <> show batch)
     checked (BatchProgress _ _) rig = rig
     checked BatchIdle rig = case fnCompareDrained rig of
       [] → rig

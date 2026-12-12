@@ -211,6 +211,15 @@ openingSpecs = describe "two opposite openings" $ do
       small = newFnRig (limitsWith 1) twoOpenings
       batchOf n = Batch (allowanceOf (limitsWith n))
   it "agrees across every interleaving of the two openings with partial batches" $ do
+    -- the cavern starts unknown; the first opening, drained, knows the whole cavern and its side
+    -- branch as empty, the wall beyond the branch as solid, and not the stone further away
+    let opened = runTrace rig ([Edit c | c ← openingA] <> [Drain fullAllowance])
+        knowledgeOf r c = observedValue (queryCell (fnRigEnv r) (retainedProvider (fnRigRetained r)) (mustTile3 c))
+    knowledgeOf rig (5, 0, 5) `shouldBe` Right (CellKnowledge NoSolid VoidUnknown)
+    knowledgeOf opened (5, 0, 5) `shouldBe` Right (CellKnowledge NoSolid VoidKnown)
+    knowledgeOf opened (5, 3, 5) `shouldBe` Right (CellKnowledge NoSolid VoidKnown)
+    (cellSolid <$> knowledgeOf opened (5, 4, 5)) `shouldBe` Right SolidKnown
+    (cellSolid <$> knowledgeOf opened (5, 5, 5)) `shouldBe` Right SolidUnknown
     forM_ [1, 2, 3, 64] $ \n →
       forM_ (interleavings openingA openingB) $ \order →
         cleanly (newFnRig (limitsWith n) twoOpenings) (concat [[Edit c, batchOf n] | c ← order] <> [Drain (allowanceOf (limitsWith n))])
@@ -243,10 +252,12 @@ sealedSpecs = describe "raw buried removals" $ do
     kindAir `shouldBe` EditNoOp
     retainedRecords (fnRigRetained again) `shouldBe` retainedRecords (fnRigRetained one)
     retainedHeader (fnRigRetained air) `shouldBe` retainedHeader (fnRigRetained one)
-  it "agrees with the oracle for a long coalesced run built in any order" $ do
+  it "agrees with the oracle for a long coalesced run built in any order, beside pockets bridged while sealed" $ do
+    -- the bridges join the three sealed pockets, and are drained, before any opening reaches them
     let cells = [(0, 3, z) | z ← [1 .. 6]]
+        bridges = [(4, 0, 5), (7, 0, 5)]
     forM_ [cells, reverse cells, [cells !! 0, cells !! 2, cells !! 4, cells !! 1, cells !! 3, cells !! 5]] $ \order →
-      cleanly rig ([Edit c | c ← order] <> [Drain fullAllowance] <> [Edit c | c ← reveal] <> [Drain fullAllowance])
+      cleanly rig ([Edit c | c ← bridges <> order] <> [Drain fullAllowance] <> [Edit c | c ← reveal] <> [Drain fullAllowance])
   it "discover a removal made beside an already expanded known region" $ do
     -- open the first pocket to the sky and drain; then connect another pocket
     -- through a cell beside the already expanded region.
