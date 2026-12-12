@@ -391,7 +391,7 @@ supportedOutput =
   , "Left OutsideCellSquare"
   , "15"
   , "(-1,-2,15,31)"
-  , "7"
+  , "5"
   , "Interior"
   , "9"
   , "Right (Just (5 % 4))"

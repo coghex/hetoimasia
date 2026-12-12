@@ -15,16 +15,18 @@
 -- = The solid of a key
 --
 -- A corner mask (see "Hetoimasia.Terrain.Shape") assigns each corner of the
--- footprint the height 0 or 1. The surface is folded along one diagonal and is
--- planar on each of the two triangles: a lone high or low corner is joined to
--- its two neighbours, two opposite high corners are separated by the line
--- joining the two lows, and every other mask is the same under either
--- diagonal. Its height is 'surfaceHeight', and every key reaches height one
--- (mask 15 is the full block). A solid of a key is the union of its
--- 'convexPieces': one closed convex piece for each triangle with a corner above
--- the base, so a bank leaves half its footprint empty and a valley is two
--- wedges that touch along the crease. No key is derived from a neighbor:
--- removing a tile reshapes nothing.
+-- footprint the height 0 or 1. The footprint is divided into convex patches,
+-- triangles or quadrilaterals, and the surface is planar on each. A mask whose
+-- four corners lie in one plane (the full block, mask 15, and the single-side
+-- slopes 3, 6, 9 and 12) is one patch over the whole square. Every other mask
+-- is folded along one diagonal into two triangles: a lone high or low corner is
+-- joined to its two neighbours, and two opposite high corners are separated by
+-- the line joining the two lows. Its height is 'surfaceHeight', and every key
+-- reaches height one. A solid of a key is the union of its 'convexPieces': one
+-- closed convex piece for each patch with a corner above the base, so the full
+-- block and each slope are one piece, a bank leaves half its footprint empty
+-- and a valley is two wedges that touch along the crease. No key is derived
+-- from a neighbor: removing a tile reshapes nothing.
 --
 -- The cell's empty space, the portion strictly above the surface, and the
 -- openings the solid leaves on each cell face are the business of
@@ -33,7 +35,8 @@
 --
 -- A piece supplies its half-spaces through 'piecePlanes'. A ray meets the union
 -- of its pieces over the union of its per-piece parameter intervals: the
--- intervals of two pieces that share a partition touch there, and entry and exit
+-- intervals of two pieces that share a partition (an internal cut between two
+-- patches) touch there, and entry and exit
 -- belong to the union, not to a piece. The external facets, 'boundaryFaces',
 -- leave out that internal partition and every face of no area, so clipping
 -- cannot meet a phantom floor under the flat half of a bank. The query
@@ -181,26 +184,29 @@ pieceFaces (ConvexPiece tagged vertices) =
     ]
 
 -- | The closed convex pieces whose union is the solid of a key, each of
--- positive volume: one piece for each triangle of its folded surface that rises
--- above the base, so a bank with one high corner has one, a valley has two, and
--- no piece lies under the flat half of a bank. The order carries no identity.
+-- positive volume: one piece for each patch of its surface that rises above the
+-- base. The full block and each single-side slope have one, a bank with one
+-- high corner has one, a valley and a three-high mask have two, and no piece
+-- lies under the flat half of a bank. The order carries no identity.
 convexPieces ∷ ShapeKey → [ConvexPiece]
 convexPieces key = Map.findWithDefault [] key pieceTable
 
 pieceTable ∷ Map.Map ShapeKey [ConvexPiece]
 pieceTable = Map.fromList [(key, build key) | key ← allShapeKeys]
   where
-    build (CornerKey mask) = [piece (wedgePlanes w) | w ← cornerWedges mask, wedgeHasVolume w]
-    wedgePlanes w =
-      [(fmap WallFace side, plane) | (side, plane) ← wedgeWalls w]
-        <> [(Just BottomFace, Plane (V3 0 0 (-1)) 0), (Just TopFace, wedgeTop w)]
+    build (CornerKey mask) = [piece (patchPlanes p) | p ← cornerPatches mask, patchHasVolume p]
+    patchPlanes p =
+      [(fmap WallFace side, plane) | (side, plane) ← patchEdges p]
+        <> [(Just BottomFace, Plane (V3 0 0 (-1)) 0), (Just TopFace, patchTop p)]
     piece tagged = ConvexPiece tagged (polytopeVertices (map snd tagged))
 
 -- | The faces on the external boundary of a key's solid, in canonical order
 -- (top surfaces, the walls North, East, South, West, then the bottom), each with
 -- its supporting plane and its corners counter-clockwise seen from outside. A
 -- partition between two pieces is internal and is not returned, and neither is a
--- face of no area. The top faces of two pieces in one plane stay two faces.
+-- face of no area. A key with one piece has at most one face of each kind: six
+-- for the full block and five for a single-side slope, whose wall under its low
+-- edge has no area.
 boundaryFaces ∷ ShapeKey → [Face]
 boundaryFaces = map fst . externalFacets
 
@@ -232,7 +238,7 @@ pieceOnSurface (ConvexPiece tagged _) point =
 -- | The exact height of a key's surface, normalized so the level is one, at a
 -- footprint point @(x, y)@ of the closed unit square. A point outside the square
 -- is refused for every key, air included; inside it, air (@Nothing@) has no
--- height. A key's height is that of its folded surface; the flat half of a bank
+-- height. A key's height is that of its surface; the flat half of a bank
 -- and the crease of a valley are height zero, which is a height and not the
 -- absence of one.
 surfaceHeight ∷ Maybe ShapeKey → Rational → Rational → Either GeometryError (Maybe Rational)
