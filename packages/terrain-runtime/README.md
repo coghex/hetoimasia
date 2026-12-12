@@ -745,9 +745,11 @@ the stores only after the borrowers finish.
   retirement backlog past its bound) offers only its reclaim, ahead of every fairness choice,
   and its other removals and discovery wait until that reclaim publishes; a reclaim that finds
   nothing to do while so marked is a defect.
-* **The fairness rule.** Staging, commits, retries, load dispatches and the backed steps
-  (opens, pinned reads, the slot's transaction, grants and file closes) take turns
-  whenever two or more are ready: each ready kind gets one quantum in every five,
+* **The fairness rule.** Staging, commits, retries, load dispatches, the backed steps
+  (opens, pinned reads, the slot's transaction, grants and file closes) and the reveal
+  chains' own steps (those that take no slot and start no read: a piece taken in hand, an
+  ask, an analysis started, a piece's end, the bookkeeping of the passes and the line) take
+  turns whenever two or more are ready: each ready kind gets one quantum in every six,
   whatever the others are being fed (`stateTurn` hands the next choice to the kind after
   the one that just ran). A continuous stream of new, cancelled or replaced reads cannot
   starve an eligible commit or a queued load. A retry pass is run only when it can matter
@@ -1128,8 +1130,9 @@ same three writes, and both are proved inside the bounds of a unit of discovery 
 supply, the chunk itself or a processed neighbour whose ground a comparison reads, answers `ChunkNeeded region`
 naming it: nothing is planned, and the store and the window are unchanged. This is one rule, made where a
 suspended lookup becomes a result, for every plan. Planned again with the chunk supplied, the plan gives what it
-gives from the start. The protocol driver treats it as the defect `ChunkUnsupplied`, since the planners it runs
-read a recipe. The queries (`queryChunk`, `queryWanted`, `queryCell`, ...) read the records through the window's
+gives from the start. The protocol driver stops with it (`Stuck (ChunkUnsupplied region)`), since the chunk is not
+the driver's to supply: the slot's transaction ends a reveal chain's plan with `NeedsChunk region`, and the chain
+plans again with the chunk (requirement 4 of #905); for a planner that reads a recipe's arena it is a defect. The queries (`queryChunk`, `queryWanted`, `queryCell`, ...) read the records through the window's
 provider: exact lookup and next-after-key answer as the model does, across the boundaries between kinds.
 
 **The loose list has a caller rule too.** A page a plan replaces in the allocator or retirement trees returns to the
