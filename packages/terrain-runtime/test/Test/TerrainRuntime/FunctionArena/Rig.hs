@@ -21,6 +21,9 @@ module Test.TerrainRuntime.FunctionArena.Rig
   , Call (..)
   , newRig
   , generator
+  , World (..)
+  , uniformWorld
+  , generatorOver
   , skyAt
   , expectedCell
   , expectedRuns
@@ -55,6 +58,7 @@ module Test.TerrainRuntime.FunctionArena.Rig
   , withChunkDroppedAlone
   , withRigService
   , withRigServiceUsing
+  , withRigServicePort
   , RecordingSupervisor (..)
   , recordingSupervisor
   , withSupervisedService
@@ -71,7 +75,7 @@ import Control.DeepSeq (NFData (..))
 import Control.Exception (ErrorCall (..), SomeException, finally, throwIO, try)
 import qualified Data.Map.Strict as Map
 import Data.Map.Strict (Map)
-import Data.Maybe (isJust)
+import Data.Maybe (fromMaybe, isJust)
 import qualified Data.Set as Set
 import Data.Set (Set)
 import Data.Text (Text)
@@ -141,9 +145,24 @@ newRig = Rig <$> newTVarIO [] <*> newTVarIO Set.empty <*> newTVarIO Set.empty <*
 skyAt ∷ Column → Integer
 skyAt c = 40 + toInteger (axisValue (columnX c)) `mod` 3
 
--- | The generator over the rig, with the lowest and highest levels given.
+-- | The generator over the rig, with the lowest and highest levels given: the uniform world.
 generator ∷ Rig → GeneratorSpec Mat
-generator rig =
+generator rig = generatorOver rig uniformWorld
+
+-- | A world the rig's generator answers: each column's sky level, and the stretches of each column of a chunk, from the chunk's
+-- bottom up. The rig records, holds and faults its calls whatever the world.
+data World = World
+  { worldSky ∷ Column → Integer
+  , worldChunk ∷ RegionCoord → Word8 → Word8 → [Stretch Mat]
+  }
+
+-- | The world of the module's description, the same in every column of a chunk.
+uniformWorld ∷ World
+uniformWorld = World skyAt (\region _ _ → stretchesOf region)
+
+-- | The generator over the rig answering a world, between levels 0 and 128.
+generatorOver ∷ Rig → World → GeneratorSpec Mat
+generatorOver rig world =
   GeneratorSpec
     { genMaterialName = \case
         Rock → "rock"
@@ -151,13 +170,13 @@ generator rig =
     , genBelowMaterial = Rock
     , genLowest = 0
     , genHighest = 128
-    , genSkyLevel = skyOf rig
-    , genChunk = chunkOf rig
+    , genSkyLevel = skyOf rig world
+    , genChunk = chunkOf rig world
     }
 
 {-# NOINLINE skyOf #-}
-skyOf ∷ Rig → Column → Integer
-skyOf rig c = unsafePerformIO $ do
+skyOf ∷ Rig → World → Column → Integer
+skyOf rig world c = unsafePerformIO $ do
   tid ← myThreadId
   atomically (modifyTVar' (rigCalls rig) (SkyCall c tid :))
   waitWhileHeld (rigSkyHolds rig) (rigSkyHeld rig) c
@@ -167,16 +186,17 @@ skyOf rig c = unsafePerformIO $ do
     (True, _) → throwIO (ErrorCall "the sky-level function threw")
     (_, Just SkyThrows) → throwIO (ErrorCall "the sky-level function threw for this column")
     (_, Just SkyOutside) → pure 1000
-    _ → pure (skyAt c)
+    _ → pure (worldSky world c)
 
 {-# NOINLINE chunkOf #-}
-chunkOf ∷ Rig → RegionCoord → Word8 → Word8 → [Stretch Mat]
-chunkOf rig region = let stretches = chunkCall rig region in \_ _ → stretches
+chunkOf ∷ Rig → World → RegionCoord → Word8 → Word8 → [Stretch Mat]
+chunkOf rig world region = let answer = chunkCall rig region in \x y → fromMaybe (worldChunk world region x y) answer
 
 -- | One application of the chunk function to a region, recorded, held and faulted as the rig says: the stretches every column of
--- the chunk has. The recording returns the stretches, not a function: the column function closes over them.
+-- the chunk has when a fault answers them, and nothing when the world does. The recording returns a value, not a function: the
+-- column function closes over it.
 {-# NOINLINE chunkCall #-}
-chunkCall ∷ Rig → RegionCoord → [Stretch Mat]
+chunkCall ∷ Rig → RegionCoord → Maybe [Stretch Mat]
 chunkCall rig region = unsafePerformIO $ do
   tid ← myThreadId
   atomically (modifyTVar' (rigCalls rig) (ChunkCall region tid :))
@@ -191,8 +211,8 @@ chunkCall rig region = unsafePerformIO $ do
   case fault of
     Just Throws → throwIO (ErrorCall "the chunk function threw")
     Just ThrowsOnce → throwIO (ErrorCall "the chunk function threw once")
-    Just SolidAbove → pure [SolidStretch 32 Dirt FullBlock]
-    Nothing → pure (stretchesOf region)
+    Just SolidAbove → pure (Just [SolidStretch 32 Dirt FullBlock])
+    Nothing → pure Nothing
 
 -- | A chunk's stretches from its bottom up, the same for each of its columns.
 stretchesOf ∷ RegionCoord → [Stretch Mat]
@@ -377,9 +397,13 @@ withRigService ∷ Rig → Config → (Service → IO a) → IO a
 withRigService rig config = withRigServiceUsing rig config noProbe
 
 withRigServiceUsing ∷ Rig → Config → Probe → (Service → IO a) → IO a
-withRigServiceUsing rig config probe body = do
+withRigServiceUsing rig config probe = withRigServicePort rig config probe id
+
+-- | 'withRigServiceUsing' over a storage port the caller adjusts (its seam, say).
+withRigServicePort ∷ Rig → Config → Probe → (StoragePort → StoragePort) → (Service → IO a) → IO a
+withRigServicePort rig config probe adjust body = do
   supervisor ← recordingSupervisor
-  withSupervisedService supervisor config (rigProbe rig probe) (\svc → body svc `finallyRelease` rig)
+  withSupervisedServiceWith supervisor config (rigProbe rig probe) adjust (const (pure ())) (\svc → body svc `finallyRelease` rig)
 
 -- | Let go of every hold, whatever the body did.
 finallyRelease ∷ IO a → Rig → IO a
@@ -419,12 +443,15 @@ withSupervisedService rec config probe = withSupervisedServiceAt rec config prob
 -- | 'withSupervisedService', giving @atBoundary@ how the service's scope ended where it ends: inside the worker group's scope,
 -- before the group joins anything, so what it sees is what the service's own end did.
 withSupervisedServiceAt ∷ RecordingSupervisor → Config → Probe → (Either SomeException a → IO ()) → (Service → IO a) → IO a
-withSupervisedServiceAt rec config probe atBoundary body =
+withSupervisedServiceAt rec config probe = withSupervisedServiceWith rec config probe id
+
+withSupervisedServiceWith ∷ RecordingSupervisor → Config → Probe → (StoragePort → StoragePort) → (Either SomeException a → IO ()) → (Service → IO a) → IO a
+withSupervisedServiceWith rec config probe adjust atBoundary body =
   withSystemTempDirectory "hetoimasia-terrain-arenas" $ \dir → do
     name ← fsNameOf dir
     storage ← either (fail . show) pure (mkStorageConfig [name] minHeadroomBytes)
     withWorkerGroup $ \group → do
-      outcome ← try (withTerrainService (smallestStore config) (Ports alwaysAdmitting (recSupervisor rec group) quiet probe (storagePort group storage (BC.pack dir))) body)
+      outcome ← try (withTerrainService (smallestStore config) (Ports alwaysAdmitting (recSupervisor rec group) quiet probe (adjust (storagePort group storage (BC.pack dir)))) body)
       atBoundary outcome
       either throwIO pure outcome
 

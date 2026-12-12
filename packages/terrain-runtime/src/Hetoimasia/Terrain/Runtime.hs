@@ -208,6 +208,7 @@ module Hetoimasia.Terrain.Runtime
   , stagedKeptDemands
   , stagedKeptRegionsNamed
   , inspectLimits
+  , analysedChunkBytes
   , inspectConfig
   , LimitRow (..)
   , inspectCensusSTM
@@ -288,6 +289,7 @@ import Hetoimasia.Terrain.Resident (Resident, columnIndexBytes, residentColumns,
 import Hetoimasia.Terrain.Segment (segmentMetadataBytes, segmentPayloadBytes, segmentStart)
 import Hetoimasia.Terrain.Runtime.Internal.Content (Prepared (..))
 import Hetoimasia.Terrain.Changes (changesBytes)
+import Hetoimasia.Terrain.Runtime.Internal.Chain (chainAction)
 import Hetoimasia.Terrain.Runtime.Internal.Core
 import Hetoimasia.Terrain.Shape (CornerMask)
 import Hetoimasia.Terrain.Runtime.Internal.Owner (ownerDefinition)
@@ -707,6 +709,10 @@ arenaStatusSTM svc lease = do
                 paused = conditions store
                 pending = D.pendingObligations (storeHeader store)
                 backend = maybe 0 id (view >>= Storage.bvPendingReservation)
+                chain = chainOf st (leaseArena ls)
+                owes n = case arenaGenerator arena of
+                  Nothing → n /= 0
+                  Just _ → n /= 0 || not (Set.null (chainUnstaged chain)) || chainWanted chain /= Just []
             pure . Right $
               ArenaStatus
                 { statusStorage = if null paused then StorageReady else StoragePaused paused
@@ -717,7 +723,9 @@ arenaStatusSTM svc lease = do
                 -- mirrors it once a run has ended); a growth still executing adds the extra it obtained
                 -- and has not committed, which the backend holds in its growth slot, not as pending
                 , statusPendingReservedBytes = backend + (if gvExecuting growth then gvPendingBytes growth else 0)
-                , statusDiscovery = if pending == 0 then DiscoveryIdle else if null paused then DiscoveryPending else DiscoveryPaused
+                -- over a function arena the chain owes nothing exactly when no obligation is queued, no chunk is recorded as
+                -- wanted and every held chunk is staged
+                , statusDiscovery = if not (owes pending) then DiscoveryIdle else if null paused then DiscoveryPending else DiscoveryPaused
                 , statusPendingItems = pending
                 , statusContentRevision = D.authContent (arenaAuthority arena)
                 , statusKnowledgeRevision = D.authKnowledge (arenaAuthority arena)
@@ -947,8 +955,10 @@ inspectStagedReadSTM svc (Request tag rid)
 --
 -- For each arena over a function, the chunks it holds are exactly those the model charges it for: no held chunk is uncharged
 -- and no charged chunk is missing. A chunk that has arrived is with a job that took it, or with the ended call that made it,
--- whose result the owner has yet to give; and every job a call or an arrival is with is a job the model holds. One read of the
--- state and of every such arena's chunks, in one transaction.
+-- whose result the owner has yet to give; and every job a call or an arrival is with is a job the model holds. Its reveal chain
+-- owes staging only to chunks it holds, holds at most three asks, and keeps an analysed chunk only of a chunk its plan named and
+-- whose analysis was made. The service holds at most two analyses. One read of the state and of every such arena's chunks, in
+-- one transaction.
 inspectInvariants ∷ Service → IO [String]
 inspectInvariants svc = atomically $ do
   st <- readTVar (serviceState svc)
@@ -961,6 +971,7 @@ inspectInvariants svc = atomically $ do
           ended region = case Map.lookup (aid, region) (stateCalls st) of
             Just call | CallEnded _ <- callPhase call → True
             _ → False
+          chain = chainOf st aid
       pure $
         [ "arena " <> show aid <> " holds chunks " <> show (Set.toList held) <> " but is charged for " <> show (Set.toList charged)
         | held /= charged
@@ -970,9 +981,27 @@ inspectInvariants svc = atomically $ do
              , Map.notMember (aid, region) (stateTakers st)
              , not (ended region)
              ]
+          <> [ "arena " <> show aid <> "'s chain owes the staging of chunks " <> show (Set.toList unstaged) <> " it does not hold"
+             | let unstaged = chainUnstaged chain Set.\\ held
+             , not (Set.null unstaged)
+             ]
+          <> [ "arena " <> show aid <> "'s chain holds " <> show (Set.size (cwAsks work)) <> " asks, more than three"
+             | Just work <- [chainWork chain]
+             , Set.size (cwAsks work) > 3
+             ]
+          <> [ "arena " <> show aid <> " keeps an analysed chunk of " <> show region <> " that its chain's plan does not name, or whose analysis was not made"
+             | region <- Map.keys (genAnalysed gen)
+             , not (region `elem` maybe [] cwNamed (chainWork chain))
+                 || fmap analysisPhase (Map.lookup (aid, region) (stateAnalyses st)) /= Just (AnalysisEnded AnalysisMade)
+             ]
   let jobs = Set.fromList (map R.jobId (R.modelJobs (stateModel st)))
       stale = Set.toList (callJobs st `Set.difference` jobs)
-  pure (invariants (serviceConfig svc) st <> concat chunks <> ["jobs " <> show stale <> " wait for a call or hold an arrival but have ended" | not (null stale)])
+  pure
+    ( invariants (serviceConfig svc) st
+        <> concat chunks
+        <> ["jobs " <> show stale <> " wait for a call or hold an arrival but have ended" | not (null stale)]
+        <> ["the service holds " <> show (Map.size (stateAnalyses st)) <> " analysed chunks, more than " <> show analysedChunkLimit | Map.size (stateAnalyses st) > analysedChunkLimit]
+    )
 
 -- | The backed state's physical truth beside what the service counts (the owner's tasks, the
 -- stores' pins and transactions, the compile account, the storage service's backings and the
@@ -1053,7 +1082,8 @@ backedAtRestSTM svc = do
 -- pages, discovery), an eligible explicit removal, a growth or a retry's probe still to be granted the slot, and a
 -- native call of that work reads or writes a page the moment it is granted. This is true only when the owner's own
 -- chooser ('contenders', the one the slot's grants are made from) offers no work, read in the same snapshot as the
--- at-rest predicate, whose meaning is unchanged.
+-- at-rest predicate, whose meaning is unchanged; and when no arena's reveal chain has a step it would take and no analysis is
+-- waiting for a worker or being made.
 --
 -- A SNAPSHOT, NOT A BARRIER. It says nothing about work admitted afterwards: a request, a growth or a retry made by a caller,
 -- or a host whose eligibility changes (the owner reads eligibility dynamically). A caller that arms a fault or counts native
@@ -1070,7 +1100,13 @@ backedQuiescentSTM svc = (reading >>= throwSTM . QuiescenceReading) `catchSTM` \
       rest <- backedAtRestSTM svc
       st <- readSt svc
       offered <- contenders st
-      pure (rest && null offered)
+      -- and no reveal chain has a step to take or an analysis being made
+      stepping <- or <$> mapM (fmap isJust . chainAction st) (Map.keys (stateChains st))
+      let analysing = or [True | rec <- Map.elems (stateAnalyses st), not (ended (analysisPhase rec))]
+          ended = \case
+            AnalysisEnded _ → True
+            _ → False
+      pure (rest && null offered && not stepping && not analysing)
 
 -- | The reading of 'backedQuiescentSTM', thrown to roll the transaction that made it back.
 newtype QuiescenceReading = QuiescenceReading Bool

@@ -115,6 +115,7 @@ import qualified Hetoimasia.Terrain.Runtime.Backed.Txn as Txn
 import qualified Hetoimasia.Terrain.Runtime.Backed.WriteProbe as WriteProbe
 import Hetoimasia.Terrain.Palette (Palette, PaletteError, emptyPalette, internMaterial, internSourceMaterials)
 import Hetoimasia.Terrain.Generated (generatedMaterials)
+import Hetoimasia.Terrain.Runtime.Internal.Chain (chainPlanner, chainReady)
 import Hetoimasia.Terrain.Runtime.Internal.Core
 import Hetoimasia.Terrain.Runtime.Receipt (maxReceiptEntries)
 import Hetoimasia.Terrain.Runtime.Internal.Types hiding (OwnerPhase (..))
@@ -653,6 +654,8 @@ data Gathered
   | -- | Whether each region was edited, read from one committed version, with how many regions that is, as the build counted them,
     -- and that version's content and knowledge revisions.
     GatheredEdited {-# UNPACK #-} !Int ![(RegionCoord, Bool)] !Revision !Revision
+  | -- | The first chunks the store records as wanted, read from one committed version, for an arena's chain.
+    GatheredWanted !D.WantedPage
   | GatheredFailed !Handling
   | -- | Cancelled and drained: nothing to deliver.
     GatheredNothing
@@ -684,6 +687,8 @@ data ReadWhat
   | -- | whether each of these regions was edited, read from one pinned version, with whether the request's host prepares its
     -- settlement and how many regions they are, counted at admission
     ReadEdited !Bool !Int ![RegionCoord]
+  | -- | a function arena's chain's read of the first chunk its store records as wanted
+    ReadWanted
 
 startGatherFor ∷ Service → GatherFor → ArenaId → ReadWhat → STM Bool
 startGatherFor svc key aid what = do
@@ -721,6 +726,8 @@ startGatherFor svc key aid what = do
       -- taken in this one transaction
       ReadRegions regions → fmap RegionalRead <$> startBuild (arenaStore arena) (arenaEnv arena) regions
       ReadEdited _ _ regions → fmap RegionalRead <$> startEditedBuild gatherPinLimit (arenaStore arena) regions
+      -- one wanted chunk is enough: the chain stages one at a time, and status asks only whether there is any
+      ReadWanted → fmap WantedRead <$> startQuery (arenaStore arena) (\provider → D.queryWanted (arenaEnv arena) provider Nothing 1)
 
 -- | WHAT A READ KEEPS IS CONTAINED IN ITS PIN CREDIT: a gather that may keep @cap@ runs of @columns@
 -- columns pins at most the reader's pin credit less those runs' bytes (by "Hetoimasia.Terrain.Changes"'s
@@ -846,6 +853,17 @@ stepGatherTask svc key deliver = do
                 QFailed handling → Right (GatheredFailed handling)
                 QDrained → Right GatheredNothing
             )
+        WantedRead q → do
+          (q', p) ← if wanted then stepQuery io closing store q else cancelQuery io q
+          pure
+            ( WantedRead q'
+            , case p of
+                QMore → Left WakeNow
+                QBlocked wait → Left (WakeOn wait)
+                QDone page → Right (GatheredWanted page)
+                QFailed handling → Right (GatheredFailed handling)
+                QDrained → Right GatheredNothing
+            )
       case progress of
         Left wake → atomically (modifySt svc (\s → s {stateGathers = Map.adjust (\t → t {gatherRun = run, gatherWake = wake}) key (stateGathers s)}))
         Right result → do
@@ -878,6 +896,7 @@ stepGatherTask svc key deliver = do
               (_, Just (rid, regions)) → modifySt svc (\s' → s' {stateDelivering = Map.insert rid regions (stateDelivering s')})
               (GatherRequest rid, Nothing) → releaseOrphanedSTM svc rid
               (GatherJob _, Nothing) → pure ()
+              (GatherChain _, Nothing) → pure ()
             markFreed svc
           deliver result `finally` (forM_ delivering (\(rid, _) → atomically (endDelivery rid)) >> when holdsGrant (atomically (modifySt svc (\s' → s' {stateDeliveryGrants = stateDeliveryGrants s' - 1}) >> modifyTVar' (serviceEditBank svc) (releaseCredit (gatherGrant task)) >> markFreed svc)))
   where
@@ -892,11 +911,13 @@ stepGatherTask svc key deliver = do
     release' current = \case
       RunsRead g → endGather current g
       KnowledgeRead q → endQuery current q
+      WantedRead q → endQuery current q
       RegionalRead b → endBuild current b
       ProbeRead {} → current
     ownerAlive st = case key of
       GatherRequest rid → requestReads st rid
       GatherJob jid → any (\j → R.jobId j == jid && R.jobPhase j == R.JobRunningPhase) (R.modelJobs (stateModel st))
+      GatherChain aid → Map.member aid (stateArenas st)
 
 -- ---------------------------------------------------------------------------
 -- The slot
@@ -1097,8 +1118,10 @@ contenders st = do
     integrityPaused arena = CondIntegrity `elem` conditions (arenaStore arena)
     store = arenaStore
     reclaimWanted aid arena = maintenanceOwed (store arena) && selectable SlotReclaim aid arena
-    discoveryWanted aid arena =
-      discoveryOwed (store arena) && selectable SlotDiscovery aid arena
+    -- OVER A FUNCTION ARENA, DISCOVERY IS ITS REVEAL CHAIN'S: its plan contends when the chain has one ready
+    discoveryWanted aid arena = case arenaGenerator arena of
+      Just _ → chainReady st aid
+      Nothing → discoveryOwed (store arena) && selectable SlotDiscovery aid arena
     idle key arena = Map.lookup key (stateInternalIdle st) == Just (storeVersion (store arena), oldestPin (store arena))
     -- internal slot work is selectable unless it found nothing to do at this version and pin, or its own run met the fault
     -- that pauses the arena for I/O
@@ -1145,7 +1168,9 @@ grantSlot svc contender = do
         TargetClose entries → closurePlanner (arenaEnv arena) (arenaStore arena) entries
         TargetBuild → buildPlanner (maybe id (\why _ → BuildExhausted why NoWork) refusal) (arenaEnv arena) (arenaStore arena)
     ContendAbandon aid → live aid $ \arena → txn aid arena SlotAbandon (abandonPlanner (arenaStore arena))
-    ContendDiscovery aid → live aid $ \arena → txn aid arena SlotDiscovery (discoveryPlanner (arenaEnv arena) (arenaStore arena))
+    ContendDiscovery aid → live aid $ \arena → case arenaGenerator arena of
+      Nothing → txn aid arena SlotDiscovery (discoveryPlanner (arenaEnv arena) (arenaStore arena))
+      Just _ → chainPlanner svc st aid arena >>= maybe (pure False) (txn aid arena SlotDiscovery)
     ContendReclaim aid → live aid $ \arena → txn aid arena SlotReclaim (maintenancePlanner (arenaStore arena))
     -- a write probe is a transaction: its worst-case credits are reserved like any other's
     ContendWriteProbe rid aid pages → live aid $ \arena → case A.reserve A.Foreground (A.transactionCredits aid A.worstTransactionCharge) adm of

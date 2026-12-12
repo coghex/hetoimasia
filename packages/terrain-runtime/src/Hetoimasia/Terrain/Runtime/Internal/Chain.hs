@@ -1,0 +1,346 @@
+-- | A function arena's reveal chain (D-13, D-15, WGS-13): the owner's work that stages the chunks an arena holds and works the
+-- obligations their staging queues, so covered air becomes known when touching air connects it to known air.
+--
+-- == What the chain owes
+--
+-- Three kinds of work, each read from the arena's own state ('Chain'): the staging of a held chunk not staged since it arrived
+-- (the store's 'planChunk'); the staging of a chunk the store records as wanted ('D.queryWanted', read by a pinned query),
+-- asked for when the arena does not hold it and staged from the held chunk whether or not it was staged before, owed until the
+-- store no longer records the want; and the batches of an obligation queued in the store ('planDiscovery'). A chunk that leaves
+-- memory before it was staged is owed nothing on that account; a want is the store's and stays owed.
+--
+-- == One piece at a time, each plan one transaction
+--
+-- The chain works one piece at a time ('ChainWork'). Each plan of it is one transaction of the session's slot, granted as
+-- discovery is ('SlotDiscovery': the same fairness after explicit work and the same credits). A plan starts with no ground. One
+-- that names a chunk it was not given ends with nothing planned ('Txn.NeedsChunk'); the chain asks for that chunk if the arena
+-- does not hold it, has it analysed on a generation worker, and plans again with it. A batch that names a third chunk is planned
+-- again as one structural update (the inspection of one connection, which reads at most two chunks: 'singleUpdate'); one
+-- structural update that names a third is a defect, reported. A staging names only its own chunk.
+--
+-- == Asks and analyses
+--
+-- The chain asks with 'R.AskChunk' and releases with 'R.ReleaseChunkAsk'. It holds an ask on a chunk from when a plan names it,
+-- or it is chosen as the wanted chunk to stage, until that work ends: at most three. An ask that does not fit is busy and
+-- changes nothing; an ask the model dropped, or whose job failed with the chain among the failed owners, ends the work, which
+-- stays owed. The analyses of the service are at most two, one being made counted: the chains take turns at them
+-- ('stateAnalysisTurn'), and the analyses of a plan go when its work ends.
+--
+-- == Trying again
+--
+-- Work that could not go on stays owed, and the chain is marked with the state it could not go on in ('ChainMark'): it tries
+-- again only after a chunk of the arena arrived or left, a transaction of the arena committed, a reader's pin was released, the
+-- arena's pause changed or the model returned room. Against unchanged state it does nothing, so the owner comes to rest with
+-- the work still owed. While the arena is paused it plans nothing (D-19), and nothing known is forgotten.
+--
+-- State, owner, thread, lifetime: the chain is the arena's, written by the owner thread only, in transactions of the service's
+-- state; it ends with the arena ('endChainOf').
+module Hetoimasia.Terrain.Runtime.Internal.Chain
+  ( chainReady
+  , chainPlanner
+  , ChainAction (..)
+  , chainAction
+  , chainStepSTM
+  , chainSlotOver
+  , chainCommitted
+  , chainWantedRead
+  , chainReadFailed
+  , singleUpdate
+  ) where
+
+import Control.Concurrent.STM
+import Control.Monad (forM_, unless, void, when)
+import qualified Data.Map.Strict as Map
+import Data.Maybe (isJust)
+import qualified Data.Set as Set
+import qualified Data.Text as Text
+import Hetoimasia.Terrain.Coordinate (RegionCoord)
+import qualified Hetoimasia.Terrain.Discovery as D
+import Hetoimasia.Terrain.Generated (heldChunk)
+import qualified Hetoimasia.Terrain.Residency as R
+import Hetoimasia.Terrain.Residency (ArenaId)
+import Hetoimasia.Terrain.Runtime.Backed.Backend (Handling (..))
+import Hetoimasia.Terrain.Runtime.Backed.Txn (Done (..))
+import Hetoimasia.Terrain.Runtime.Internal.Core
+import Hetoimasia.Terrain.Runtime.Internal.Types
+import Hetoimasia.Terrain.Runtime.Store.Internal.Model (conditions, oldestPin, planChunk, planDiscovery, storeHeader, storeVersion)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Protocol (Planner)
+
+-- | What a step of a chain does next: end its work (marked, or not, with the state it could not go on in), choose a piece of
+-- work, read the wanted chunks from the store, ask for a chunk, have a held chunk analysed, or wait for room for an analysis.
+data ChainAction
+  = EndWork !Bool
+  | Choose !ChainTarget
+  | ReadWants
+  | Ask !RegionCoord
+  | Analyse !RegionCoord
+  | AwaitAnalysisRoom
+  deriving stock (Eq, Show)
+
+-- | The state a chain that could not go on was in: the arena's committed store version and oldest pin, its pause conditions,
+-- its chunk epoch, the service's room epoch, and the pinned reads, deliveries and slot work that hold the edit bank's credits.
+markOf ∷ St → Arena → Chain → ChainMark
+markOf st arena c =
+  ChainAt
+    (storeVersion (arenaStore arena))
+    (oldestPin (arenaStore arena))
+    (conditions (arenaStore arena))
+    (chainEpoch c)
+    (stateRoomEpoch st)
+    (Map.size (stateGathers st) + stateDeliveryGrants st + maybe 0 (const 1) (stateSlot st))
+
+-- | Whether the slot runs a plan of the arena's chain.
+planning ∷ St → ArenaId → Bool
+planning st aid = case stateSlot st of
+  Just task → slotArena task == aid && slotWork task == SlotDiscovery
+  Nothing → False
+
+-- | Whether there is room for one more analysis for this arena: the turn at the two is free or its own, and the service holds
+-- fewer than two.
+analysisRoom ∷ St → ArenaId → Bool
+analysisRoom st aid = maybe True (== aid) (stateAnalysisTurn st) && Map.size (stateAnalyses st) < analysedChunkLimit
+
+-- | Whether a live, unpaused function arena's chain has a plan ready for the slot: its work is not broken, a wanted chunk it
+-- stages is asked for, and every chunk the plan named has been analysed. Pure, for the slot's contenders.
+chainReady ∷ St → ArenaId → Bool
+chainReady st aid = case (Map.lookup aid (stateArenas st), chainWork (chainOf st aid)) of
+  (Just arena, Just work)
+    | isJust (arenaGenerator arena)
+    , null (conditions (arenaStore arena))
+    , not (cwBroken work)
+    , not (planning st aid)
+    , targetReady work
+    , all made (cwNamed work) →
+        True
+  _ → False
+  where
+    c = chainOf st aid
+    made region = fmap analysisPhase (Map.lookup (aid, region) (stateAnalyses st)) == Just (AnalysisEnded AnalysisMade)
+    -- a wanted chunk is planned once it is held: an ask released before then would cancel the load it made
+    targetReady work = case cwTarget work of
+      ChainStage region → Set.member region (chainUnstaged c)
+      ChainWant region → Set.member region (cwAsks work) && heldInModel region
+      ChainBatch → True
+    heldInModel region = or [isJust (R.regionChunkBytes r) | r ← R.modelRegions (stateModel st), R.regionArena r == aid, R.regionCoord r == region]
+
+-- | The plan of a chain whose work is ready ('chainReady'), over the analysed chunks it named: the staging of its chunk, or a
+-- batch, under limits of one structural update once its batch named a third chunk. 'Nothing' when it is not ready.
+chainPlanner ∷ Service → St → ArenaId → Arena → STM (Maybe Planner)
+chainPlanner svc st aid arena
+  | not (chainReady st aid) = pure Nothing
+  | otherwise = case (arenaGenerator arena, chainWork (chainOf st aid)) of
+      (Just (GenSource source _ chunks), Just work) → do
+        analysed ← genAnalysed <$> readTVar chunks
+        let ground = foldr D.withChunk D.noGround [gc | region ← cwNamed work, Just gc ← [Map.lookup region analysed]]
+            limits = configDiscovery (serviceConfig svc)
+        case (if cwSingle work then singleUpdate limits else Right limits) of
+          Left why → do
+            recordDefect svc (OwnerDefect (Text.pack ("the limits of one structural update were refused: " <> show why)))
+            pure Nothing
+          Right planLimits → do
+            let env = D.mkFunctionEnv planLimits source ground
+                store = arenaStore arena
+            pure . Just $ case cwTarget work of
+              ChainStage region → \window → planChunk env store window region
+              ChainWant region → \window → planChunk env store window region
+              ChainBatch → planDiscovery env store
+      _ → pure Nothing
+
+-- | The configured discovery limits with one structural update a batch (requirement 4 of #905): every other figure as
+-- configured, validated by the one checked constructor. No configured limit changes.
+singleUpdate ∷ D.DiscoveryLimits → Either D.LimitError D.DiscoveryLimits
+singleUpdate l =
+  D.mkDiscoveryLimits
+    D.DiscoverySpec
+      { D.specBatchUpdates = 1
+      , D.specInspectedRecords = toInteger (D.limitInspectedRecords l)
+      , D.specDeltaRecords = toInteger (D.limitDeltaRecords l)
+      , D.specDeltaBytes = toInteger (D.limitDeltaBytes l)
+      , D.specScratchBytes = toInteger (D.limitScratchBytes l)
+      , D.specPendingObligations = toInteger (D.limitPendingObligations l)
+      , D.specRetainedBytes = toInteger (D.limitRetainedBytes l)
+      , D.specBoundaryFaces = toInteger (D.limitBoundaryFaces l)
+      }
+
+-- | What the next step of an arena's chain would do, if anything: the one decision both the owner's chooser and the step read,
+-- so a step is offered only when it changes something. Nothing while the service closes, the arena is not a live function
+-- arena, the slot runs the chain's plan, or the chain waits for a load, an analysis or the state it could not go on in.
+chainAction ∷ St → ArenaId → STM (Maybe ChainAction)
+chainAction st aid = case Map.lookup aid (stateArenas st) of
+  Just arena
+    | statePhase st == Running
+    , Just (GenSource _ _ chunks) ← arenaGenerator arena → do
+        held ← genHeld <$> readTVar chunks
+        let c = chainOf st aid
+            isHeld region = isJust (heldChunk region held)
+            paused = not (null (conditions (arenaStore arena)))
+        pure $ case chainWork c of
+          Just work
+            -- PLANS STOP WHILE THE ARENA IS PAUSED (D-19): the work ends and stays owed, and nothing known is forgotten
+            | paused → Just (EndWork False)
+            | planning st aid → Nothing
+            | cwBroken work → Just (EndWork True)
+            | ChainStage region ← cwTarget work, not (Set.member region (chainUnstaged c)) → Just (EndWork False)
+            | ChainWant region ← cwTarget work, not (Set.member region (cwAsks work)) → Just (Ask region)
+            | otherwise → named work isHeld (cwNamed work)
+          Nothing
+            | paused → Nothing
+            | Just mark@ChainAt {} ← chainBlocked c, mark == markOf st arena c → Nothing
+            | Map.member (GatherChain aid) (stateGathers st) → Nothing
+            | Just region ← Set.lookupMin (chainUnstaged c) → Just (Choose (ChainStage region))
+            | D.pendingObligations (storeHeader (arenaStore arena)) > 0 → Just (Choose ChainBatch)
+            | Nothing ← chainWanted c → Just ReadWants
+            | Just (region : _) ← chainWanted c → Just (Choose (ChainWant region))
+            | otherwise → Nothing
+  _ → pure Nothing
+  where
+    -- the chunks the plan named, in order: each asked for until it is held, then analysed
+    named _ _ [] = Nothing
+    named work isHeld (region : rest)
+      | not (Set.member region (cwAsks work)) = Just (Ask region)
+      | not (isHeld region) = Nothing
+      | otherwise = case analysisPhase <$> Map.lookup (aid, region) (stateAnalyses st) of
+          Nothing
+            | analysisRoom st aid → Just (Analyse region)
+            | chainBlocked (chainOf st aid) == Just ChainNeedsAnalysis → Nothing
+            | otherwise → Just AwaitAnalysisRoom
+          Just (AnalysisEnded AnalysisMade) → named work isHeld rest
+          Just (AnalysisEnded _) → Just (EndWork True)
+          Just _ → Nothing
+
+-- | Take one step of an arena's chain, in one transaction: what 'chainAction' says. Whether it changed anything. The read of
+-- the wanted chunks is started by @startRead@, the owner's pinned read.
+chainStepSTM ∷ (ArenaId → STM Bool) → Service → ArenaId → STM Bool
+chainStepSTM startRead svc aid = do
+  st ← readSt svc
+  chainAction st aid >>= \case
+    Nothing → pure False
+    Just action → True <$ perform st action
+  where
+    perform st = \case
+      EndWork marked → endWork svc aid marked
+      Choose target → do
+        modifyChain svc aid (\c → c {chainWork = Just (ChainWork target [] False Set.empty False), chainBlocked = Nothing})
+        -- a wanted chunk is asked for as it is chosen
+        case target of
+          ChainWant region → askFor region
+          _ → pure ()
+      ReadWants →
+        startRead aid >>= \started →
+          -- no pin to spare now: the chain tries again once the room or the store has changed
+          unless started (block svc aid)
+      Ask region → askFor region
+      Analyse region → do
+        let generator = maybe Nothing arenaGenerator (Map.lookup aid (stateArenas st))
+        forM_ generator $ \g →
+          modifySt svc $ \cur →
+            cur
+              { stateAnalyses = Map.insert (aid, region) (AnalysisRec g AnalysisUnclaimed (stateNextCall cur)) (stateAnalyses cur)
+              , stateNextCall = stateNextCall cur + 1
+              , stateAnalysisTurn = Just aid
+              }
+        modifyChain svc aid (\c → c {chainBlocked = Nothing})
+      AwaitAnalysisRoom → modifyChain svc aid (\c → c {chainBlocked = Just ChainNeedsAnalysis})
+    -- AN ASK THAT DOES NOT FIT IS BUSY AND CHANGES NOTHING (D-17): the work ends, owed, until something it depends on changes
+    askFor region =
+      applyEvent svc (R.AskChunk aid region) >>= \case
+        Right _ → modifyChain svc aid (\c → c {chainWork = fmap (\w → w {cwAsks = Set.insert region (cwAsks w)}) (chainWork c)})
+        Left (R.Busy _) → endWork svc aid True
+        Left refusal → do
+          recordDefect svc (AccountingDefect (Text.pack ("the model refused a chain's ask for " <> show region <> ": " <> show refusal)))
+          endWork svc aid True
+
+-- | Mark an arena's chain with the state it could not go on in.
+block ∷ Service → ArenaId → STM ()
+block svc aid = do
+  st ← readSt svc
+  forM_ (Map.lookup aid (stateArenas st)) $ \arena →
+    modifyChain svc aid (\c → c {chainBlocked = Just (markOf st arena c)})
+
+-- | END A PIECE OF THE CHAIN'S WORK: its asks are released, the analyses of its plan dropped (one a worker has claimed is
+-- dropped by the worker's report), and the turn at the analyses given up. Marked, the chain does nothing more until the state it
+-- could not go on in changes.
+endWork ∷ Service → ArenaId → Bool → STM ()
+endWork svc aid marked = do
+  st ← readSt svc
+  forM_ (chainWork (chainOf st aid)) $ \work → do
+    forM_ (Set.toList (cwAsks work)) $ \region → void (applyEvent svc (R.ReleaseChunkAsk aid region))
+    dropAnalyses svc aid (cwNamed work)
+    modifyChain svc aid (\c → c {chainWork = Nothing})
+    modifySt svc (\cur → cur {stateAnalysisTurn = if stateAnalysisTurn cur == Just aid then Nothing else stateAnalysisTurn cur})
+  when marked (block svc aid)
+
+-- | Drop the analyses of some chunks of an arena: the records no worker has claimed, and the analysed chunks themselves.
+dropAnalyses ∷ Service → ArenaId → [RegionCoord] → STM ()
+dropAnalyses svc aid regions = do
+  st ← readSt svc
+  modifySt svc $ \cur →
+    cur {stateAnalyses = Map.filterWithKey (\(a, r) rec → a /= aid || r `notElem` regions || isClaimed (analysisPhase rec)) (stateAnalyses cur)}
+  forM_ (Map.lookup aid (stateArenas st) >>= arenaGenerator) $ \(GenSource _ _ chunks) →
+    modifyTVar' chunks (\g → g {genAnalysed = foldr Map.delete (genAnalysed g) regions})
+  where
+    isClaimed = \case
+      AnalysisClaimed _ → True
+      _ → False
+
+-- | A plan of the chain committed: a staged chunk is staged, the wanted chunks are to be read again (the commit may have added or
+-- removed a want), and the work ends.
+chainCommitted ∷ Service → ArenaId → STM ()
+chainCommitted svc aid = do
+  st ← readSt svc
+  forM_ (chainWork (chainOf st aid)) $ \work → do
+    staged (cwTarget work)
+    modifyChain svc aid (\c → c {chainWanted = Nothing})
+    endWork svc aid False
+  where
+    staged = \case
+      ChainStage region → modifyChain svc aid (\c → c {chainUnstaged = Set.delete region (chainUnstaged c)})
+      ChainWant region → modifyChain svc aid (\c → c {chainUnstaged = Set.delete region (chainUnstaged c)})
+      ChainBatch → pure ()
+
+-- | What the end of a plan of the chain that did not publish means for its work. 'Left' a defect to end the owner with.
+chainSlotOver ∷ Service → ArenaId → Done → STM (Either Text.Text ())
+chainSlotOver svc aid done = do
+  st ← readSt svc
+  case chainWork (chainOf st aid) of
+    Nothing → pure (Right ())
+    Just work → case done of
+      -- the plan was made against another version, or waits for maintenance first: it is planned again
+      Remake → pure (Right ())
+      MaintenanceFirst → pure (Right ())
+      Drained → Right () <$ endWork svc aid False
+      -- staging a chunk the store records already changes nothing: it is staged
+      NothingToDo → case cwTarget work of
+        ChainStage region → do
+          modifyChain svc aid (\c → c {chainUnstaged = Set.delete region (chainUnstaged c)})
+          Right () <$ endWork svc aid False
+        _ → Right () <$ endWork svc aid True
+      ReaderBlocks _ _ → Right () <$ endWork svc aid True
+      Aborted (HandleRetryLater _) → pure (Right ())
+      -- a discovery limit, a full edit file, or any other refusal stops the chain's plans as it stops discovery (D-19)
+      Aborted _ → Right () <$ endWork svc aid True
+      NeedsChunk region
+        | region `elem` cwNamed work → pure (Left ("a chain's plan named a chunk it was given: " <> Text.pack (show region)))
+        | ChainBatch ← cwTarget work, length (cwNamed work) >= 2, not (cwSingle work) → do
+            -- A BATCH THAT NAMES A THIRD CHUNK IS PLANNED AGAIN AS ONE STRUCTURAL UPDATE: one inspection reads at most the chunk
+            -- its obligation belongs to and the one across the face
+            forM_ (Set.toList (cwAsks work)) $ \r → void (applyEvent svc (R.ReleaseChunkAsk aid r))
+            dropAnalyses svc aid (cwNamed work)
+            modifyChain svc aid (\c → c {chainWork = Just work {cwNamed = [], cwSingle = True, cwAsks = Set.empty}})
+            pure (Right ())
+        | ChainBatch ← cwTarget work, length (cwNamed work) >= 2 →
+            pure (Left ("one structural update needs a third chunk: " <> Text.pack (show (cwNamed work <> [region]))))
+        | ChainBatch ← cwTarget work → named work region
+        | null (cwNamed work) → named work region
+        | otherwise → pure (Left ("a staging named a second chunk: " <> Text.pack (show (cwNamed work <> [region]))))
+  where
+    named work region = Right () <$ modifyChain svc aid (\c → c {chainWork = Just work {cwNamed = cwNamed work <> [region]}})
+
+-- | The chain's read of the wanted chunks delivered them.
+chainWantedRead ∷ Service → ArenaId → D.WantedPage → STM ()
+chainWantedRead svc aid page = modifyChain svc aid (\c → c {chainWanted = Just (D.wantedChunks page)})
+
+-- | The chain's read of the wanted chunks failed (its cause recorded as any read's): the chain tries again once the state
+-- changes.
+chainReadFailed ∷ Service → ArenaId → STM ()
+chainReadFailed = block

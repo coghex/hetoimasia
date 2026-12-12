@@ -55,6 +55,7 @@ module Hetoimasia.Terrain.Internal.Generated
   , noChunks
   , holdChunk
   , dropChunk
+  , heldChunk
   , heldRegions
 
     -- * Reading
@@ -423,6 +424,10 @@ noChunks = Chunks Map.empty
 -- | Hold a packed chunk; a chunk already held for its region is replaced.
 holdChunk ∷ PackedChunk s → Chunks s → Chunks s
 holdChunk chunk (Chunks held) = Chunks (Map.insert (chunkRegion chunk) chunk held)
+
+-- | The chunk held for a region, if one is.
+heldChunk ∷ RegionCoord → Chunks s → Maybe (PackedChunk s)
+heldChunk region (Chunks held) = Map.lookup region held
 
 -- | Stop holding a region's chunk; nothing changes when none is held for it.
 dropChunk ∷ RegionCoord → Chunks s → Chunks s

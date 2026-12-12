@@ -64,6 +64,7 @@ import Control.Exception (evaluate)
 import Data.Text (Text)
 import qualified Data.Text as Text
 import Data.Word (Word64)
+import Hetoimasia.Terrain.Coordinate (RegionCoord)
 import Hetoimasia.Terrain.Runtime.Backed.Backend
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Service
   ( Backing
@@ -217,6 +218,9 @@ data Done
     Aborted !Handling
   | -- | Cancelled by the owner, and drained: no job, claim or buffer remains.
     Drained
+  | -- | The plan needs the ground of this chunk of a function source, which it was not given: nothing was planned or admitted.
+    -- Only a reveal chain's plan over a function arena reads ground; the chain supplies the chunk and plans again.
+    NeedsChunk !RegionCoord
   deriving stock (Eq, Show)
 
 -- | The store, forced, with the run's new state.
@@ -259,6 +263,7 @@ advance io closing store (Run phase) = case phase of
     (_, Protocol.NeedMaintenance) → done store MaintenanceFirst
     (_, Protocol.Replan) → done store Remake
     (_, Protocol.Refuse refusal _) → done store (Aborted (classifyPlanRefusal refusal))
+    (_, Protocol.Stuck (Protocol.ChunkUnsupplied region)) → done store (NeedsChunk region)
     (_, Protocol.Stuck why) → done store (Aborted (defect ("the planner protocol stalled: " <> show why)))
   -- a read in flight with no page left to ask for cannot be built
   Fetching _ _ [] (Just _) → done store (Aborted (defect "a read was in flight with no page left to fetch"))

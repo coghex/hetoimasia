@@ -25,8 +25,9 @@
 -- | @Refused (Capacity LooseExceeded)@      | the same; at the smallest unit 'NeedMaintenance' |
 -- | @Refused (Stale _)@                     | 'Replan': the candidate is the caller's to remake|
 -- | @Refused other@ (each constructor named) | 'Refuse', classified by 'classifyPlan'           |
--- | @ChunkNeeded region@                    | 'Stuck' ('ChunkUnsupplied'): no planner a driver |
--- |                                         | runs reads a function source's ground            |
+-- | @ChunkNeeded region@                    | 'Stuck' ('ChunkUnsupplied'): the chunk is not    |
+-- |                                         | the driver's to supply; a reveal chain's plan    |
+-- |                                         | ends and is planned again with it                |
 -- +-----------------------------------------+--------------------------------------------------+
 --
 -- A driver that follows this protocol never ends in an @Invalid@, @Integrity@ or @Stale@
@@ -231,8 +232,9 @@ data Stall
   | -- | More checkpoints in ONE window than a plan can take: the bound is 'maxCheckpoints'. A
     -- reduction starts a fresh window and a fresh count (the facts are gone with the window).
     TooManyCheckpoints !Int
-  | -- | The plan suspended on a chunk of a function source's ground ('ChunkNeeded'). The planners a driver runs read a
-    -- recipe's arena, whose edits read no chunk, so this is the planner's defect, as a record it cannot encode is.
+  | -- | The plan suspended on a chunk of a function source's ground ('ChunkNeeded'): the chunk it needs and was not given. It
+    -- is not the driver's to supply. A reveal chain's plan ends with it and is planned again with the chunk; for any other
+    -- planner, which reads a recipe's arena, it is the planner's defect, as a record it cannot encode is.
     ChunkUnsupplied !RegionCoord
   deriving stock (Show)
 
