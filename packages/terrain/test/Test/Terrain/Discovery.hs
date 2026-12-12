@@ -49,7 +49,7 @@ showAction (Drain _) = "drain"
 showAction Replay = "replay"
 
 apply ∷ Action → FnRig → FnRig
-apply (Edit c) rig = fst (editFnRig fullAllowance c rig)
+apply (Edit c) rig = fst (editFnRigChecked fullAllowance c rig)
 apply (Batch a) rig = fst (batchFnRig a rig)
 apply (Drain a) rig = drainFnRig a rig
 apply Replay rig = case retainedFromRecords (retainedHeader (fnRigRetained rig)) (retainedRecords (fnRigRetained rig)) of
@@ -835,7 +835,7 @@ revisionProperty rig0 = go rig0
             Right (Progress c _) → Just c
             _ → Nothing
           (rig', removedNow) = case act of
-            WEdit c → let (r, k) = editFnRig fullAllowance c rig in (r, [c | EditApplied _ ← [k]])
+            WEdit c → let (r, k) = editFnRigChecked fullAllowance c rig in (r, [c | EditApplied _ ← [k]])
             WBatch → (fst (batchFnRig (allowanceOf (envLimits (fnRigEnv rig))) rig), [])
             WDrain → (drainFnRig (allowanceOf (envLimits (fnRigEnv rig))) rig, [])
             WForget → (rig, [])
@@ -866,6 +866,7 @@ revisionProperty rig0 = go rig0
                  , either (const False) (const True) (applyCandidate c (fnRigRetained rig'))
                  ]
               <> map (label rig act <>) (fnStateViolations rig')
+              <> map (label rig act <>) (if act == WDrain then fnCompareDrained rig' else [])
        in problems <> go rig' rest
 
 -- ---------------------------------------------------------------------------

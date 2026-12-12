@@ -99,6 +99,7 @@ module Test.Terrain.DiscoveryHarness
   , fnRigProvider
   , editFnRig
   , editFnRigP
+  , editFnRigChecked
   , batchFnRig
   , batchFnRigP
   , drainFnRig
@@ -784,7 +785,9 @@ prepare rig0 = settle (foldl process rig0 (fnRigRegions rig0)) (100000 ∷ Int)
       other → rig {fnRigLog = ("setup: chunk " <> show region <> " " <> show other) : fnRigLog rig}
     settle rig 0 = rig {fnRigLog = "setup: the drain did not finish" : fnRigLog rig}
     settle rig n = case stepDiscovery (fnRigEnv rig) (retainedHeader (fnRigRetained rig)) (fnRigProvider rig) (allowance rig) of
-      Right Idle → rig
+      Right Idle
+        | fnPendingOf rig == 0 → rig
+        | otherwise → rig {fnRigLog = ("setup: idle with " <> show (fnPendingOf rig) <> " obligations left") : fnRigLog rig}
       Right (Progress c _) → case applyCandidate c (fnRigRetained rig) of
         Right retained → settle rig {fnRigRetained = retained, fnRigSetup = candidateReport c : fnRigSetup rig} (n - 1)
         Left e → rig {fnRigLog = ("setup: batch not applied " <> show e) : fnRigLog rig}
@@ -797,6 +800,18 @@ fnRigProvider rig = delayedProvider (fnRigDelay rig) (retainedProvider (fnRigRet
 -- | Stage and apply the removal of a cell.
 editFnRig ∷ Allowance → Cell3 → FnRig → (FnRig, EditKind)
 editFnRig allow cell rig = editFnRigP (fnRigProvider rig) allow cell rig
+
+-- | Remove a cell under the full provider and log, as a violation, any outcome the stated ground does
+-- not lead to expect: the first removal of a solid cell is applied, and a removal of air or of a
+-- cell already removed changes nothing. A refusal or a suspension is always unexpected.
+editFnRigChecked ∷ Allowance → Cell3 → FnRig → (FnRig, EditKind)
+editFnRigChecked allow cell rig = case (solid, kind) of
+  (True, EditApplied _) → (rig', kind)
+  (False, EditNoOp) → (rig', kind)
+  _ → (rig' {fnRigLog = fnRigLog rig' <> ["the removal of " <> show cell <> (if solid then " (solid)" else " (air)") <> " ended " <> show kind]}, kind)
+  where
+    (rig', kind) = editFnRig allow cell rig
+    solid = statedCell (fnSceneGround (fnRigScene rig)) [(x, y, z, z + 1) | (x, y, z) ← fnRigRemovals rig] cell /= Nothing
 
 -- | The same through an explicit provider (a bounded window, a counted one).
 editFnRigP ∷ Provider → Allowance → Cell3 → FnRig → (FnRig, EditKind)
@@ -843,7 +858,7 @@ batchFnRigP provider allow rig = case stepDiscovery (fnRigEnv rig) (retainedHead
 drainFnRig ∷ Allowance → FnRig → FnRig
 drainFnRig = drainFnWith checked
   where
-    checked (BatchProgress _ _) rig = rig {fnRigLog = fnRigLog rig <> map ("during a drain: " <>) (fnStateViolations rig)}
+    checked (BatchProgress _ _) rig = rig {fnRigLog = fnRigLog rig <> map ("during a drain: " <>) (fnStateViolations' rig <> fnCompareKnowledge rig)}
     checked BatchIdle rig | fnPendingOf rig == 0 = rig
     checked other rig = rig {fnRigLog = fnRigLog rig <> ["a drain ended with " <> show (fnPendingOf rig) <> " obligations left: " <> show other]}
 
@@ -903,9 +918,9 @@ fnOracleKnownSolid scene removed = knownSolidOver (fnContentWith scene removed) 
 fnInvariants ∷ FnRig → [String]
 fnInvariants rig = fnRigLog rig <> fnStateViolations' rig
 
--- | The invariants and the oracle bounds of the current state.
+-- | The invariants, every violation the driver logged, and the oracle bounds of the current state.
 fnStateViolations ∷ FnRig → [String]
-fnStateViolations rig = fnStateViolations' rig <> fnCompareKnowledge rig
+fnStateViolations rig = fnInvariants rig <> fnCompareKnowledge rig
 
 fnStateViolations' ∷ FnRig → [String]
 fnStateViolations' rig =

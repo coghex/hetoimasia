@@ -105,8 +105,8 @@ twoOpenings =
     ([(1, 0, z) | z ← [5 .. 7]] <> [(9, 0, z) | z ← [5 .. 7]])
 
 -- | Apply a fixture's removals and drain its obligations, failing on any violation the driver logged
--- (a removal refused or suspended, a drain that did not finish, a state or a report out of bounds); a
--- removal of a cell that is already air changes nothing. The rig holds
+-- (a removal whose outcome the stated ground does not lead to expect, a drain that did not finish, a
+-- state or a report out of bounds). The rig holds
 -- the chunks of the regions the window meets and of the regions across each of their faces, so that
 -- every cell of a checked region can be answered.
 settle ∷ Fixture → FnRig
@@ -119,10 +119,9 @@ settleHolding more (Fixture scene removals) = case fnInvariants end of
   problems → error (fnSceneName scene <> ": " <> unwords problems)
   where
     end = drainFnRig allowance (foldl edit start removals)
-    edit rig cell = case editFnRig allowance cell rig of
+    edit rig cell = case editFnRigChecked allowance cell rig of
       (rig', EditApplied _) → drainFnRig allowance rig'
-      (rig', EditNoOp) → rig'
-      (_, other) → error (fnSceneName scene <> ": the removal of " <> show cell <> " was not applied: " <> show other)
+      (rig', _) → rig'
     allowance = allowanceOf defaultDiscoveryLimits
     inWindow = windowRegions (fnSceneWindow scene) <> more
     beside = nub [(x + dx, y + dy, z + dz) | (x, y, z) ← inWindow, (dx, dy, dz) ← [(0, 0, 0), (1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)]]
