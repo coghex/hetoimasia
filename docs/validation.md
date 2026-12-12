@@ -384,7 +384,7 @@ allows reads, and arena retirement; unsupported region keys at the boundary of
 each axis; checked
 arithmetic and identity boundaries; repeated edit, handoff, evict and reconstruct
 cycles over real resident detail and retained changes, over a recipe's ground
-until WGS-20 of #841; and a randomized event property of the structural
+until WGS-29 of #841; and a randomized event property of the structural
 invariants. A client compiled outside the package shows its checked
 constructors, validated limits, model state and private modules unreachable,
 including through record update. It is mandatory but outside the floor, like `test.math`, and
