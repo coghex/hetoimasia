@@ -810,10 +810,13 @@ violation ∷ FnRig → String → a
 violation rig problem = error (fnSceneName (fnRigScene rig) <> ": " <> problem)
 
 -- | Process every supplied chunk and drain the obligations, recording the
--- reports.
+-- reports. The drain's batches go through the one shared batch path ('batchChecked'); the state it
+-- reaches is checked as a whole by 'checkedSetup'.
 prepare ∷ FnRig → FnRig
-prepare rig0 = settle (foldl process rig0 (fnRigRegions rig0)) (100000 ∷ Int)
+prepare rig0 = asSetup (settle (foldl process rig0 (fnRigRegions rig0)) (100000 ∷ Int))
   where
+    -- the drain's reports are the setup's
+    asSetup rig = rig {fnRigSetup = fnRigReports rig <> fnRigSetup rig, fnRigReports = []}
     allowance rig = allowanceOf (envLimits (fnRigEnv rig))
     process rig region = case stageChunk (fnRigEnv rig) (retainedHeader (fnRigRetained rig)) (fnRigProvider rig) (allowance rig) (regionCoord region) of
       Right ChunkUnchanged → rig
@@ -822,15 +825,11 @@ prepare rig0 = settle (foldl process rig0 (fnRigRegions rig0)) (100000 ∷ Int)
         Left e → violation rig ("setup: chunk " <> show region <> " not applied " <> show e)
       other → violation rig ("setup: chunk " <> show region <> " " <> show other)
     settle rig 0 = violation rig "setup: the drain did not finish"
-    settle rig n = case stepDiscovery (fnRigEnv rig) (retainedHeader (fnRigRetained rig)) (fnRigProvider rig) (allowance rig) of
-      Right Idle
-        | fnPendingOf rig == 0 → rig
-        | otherwise → violation rig ("setup: idle with " <> show (fnPendingOf rig) <> " obligations left")
-      Right (Progress _ halt@(HaltSuspended _)) → violation rig ("setup: a batch over every supplied chunk ended " <> show halt)
-      Right (Progress c _) → case applyCandidate c (fnRigRetained rig) of
-        Right retained → settle rig {fnRigRetained = retained, fnRigSetup = candidateReport c : fnRigSetup rig} (n - 1)
-        Left e → violation rig ("setup: batch not applied " <> show e)
-      other → violation rig ("setup: batch " <> show other)
+    settle rig n = case batchChecked id (fnRigProvider rig) (allowance rig) rig of
+      (rig', BatchIdle) → rig'
+      (_, BatchProgress _ halt@(HaltSuspended _)) → violation rig ("setup: a batch over every supplied chunk ended " <> show halt)
+      (rig', BatchProgress _ _) → settle rig' (n - 1)
+      (_, other) → violation rig ("setup: batch " <> show other)
 
 -- | The provider a step reads through: the retained records minus the delayed.
 fnRigProvider ∷ FnRig → Provider
@@ -917,18 +916,27 @@ batchFnRig allow rig = case batchFnRigP (fnRigProvider rig) allow rig of
 
 -- | The same through an explicit provider. The check runs before the pair is built.
 batchFnRigP ∷ Provider → Allowance → FnRig → (FnRig, Batch)
-batchFnRigP provider allow rig = case batchRaw provider allow rig of
+batchFnRigP = batchChecked (fnCheckedState "a batch")
+
+-- | The one batch path every checked batch takes, the setup's included: the outcome must keep what
+-- its halt promises ('fnBatchContract') and a report must fit its call's allowance; the state a
+-- batch that made progress leaves is then checked by the given check.
+batchChecked ∷ (FnRig → FnRig) → Provider → Allowance → FnRig → (FnRig, Batch)
+batchChecked check provider allow rig = case batchRaw provider allow rig of
   (rig', batch)
     | problems@(_ : _) ← fnBatchContract rig' batch → violation rig' ("a batch: " <> unwords problems)
-  (rig', batch@(BatchProgress r _)) → let checked = withinAllowance allow r (fnCheckedState "a batch" rig') in checked `seq` (checked, batch)
+  (rig', batch@(BatchProgress r _)) → let checked = withinAllowance allow r (check rig') in checked `seq` (checked, batch)
   other → other
 
--- | What a batch's outcome promises about the queue it leaves: a batch that stops full performed
+-- | What a batch's outcome promises about the queue it leaves: a batch that made progress made at
+-- least one structural update (one that cannot make its first is refused), a batch that stops full performed
 -- exactly the batch limit of updates, one that stops drained leaves no unfinished obligation, and one
 -- that stops on a record or a resource, stalls or is refused leaves its work queued. Under every
 -- provider.
 fnBatchContract ∷ FnRig → Batch → [String]
 fnBatchContract rig batch = case batch of
+  BatchProgress r halt
+    | reportUpdates r < 1 → ["a batch made progress (" <> show halt <> ") with no structural update"]
   BatchProgress r HaltBatchFull
     | reportUpdates r /= limitBatchUpdates (envLimits (fnRigEnv rig)) → ["a batch stopped full after " <> show (reportUpdates r) <> " updates"]
   BatchProgress _ HaltDrained
