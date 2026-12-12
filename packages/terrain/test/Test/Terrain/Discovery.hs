@@ -19,6 +19,7 @@ import Data.Word (Word64)
 import GHC.Stats (RTSStats (allocated_bytes), getRTSStats, getRTSStatsEnabled)
 import System.Mem (performMajorGC)
 import Data.Maybe (fromMaybe)
+import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import Hetoimasia.Terrain.Cell (Column (..), mkColumn)
 import Hetoimasia.Terrain.Changes (ChangeLimits (..), changesFromIntervals, removedIntervals)
@@ -619,7 +620,8 @@ controlSpecs = describe "negative controls" $ do
     oracleRejections = filter (\m → "void known" `isInfixOfS` m || "solid known" `isInfixOfS` m)
     isInfixOfS needle hay = any (\i → take (length needle) (drop i hay) == needle) [0 .. length hay - length needle]
 
--- | The mutant: forget every unfinished obligation.
+-- | The mutant: forget every unfinished obligation, and with it every visit an obligation's list
+-- still owes, so each member of a list returns to the plain form without its asks.
 forgetObligations ∷ FnRig → FnRig
 forgetObligations rig =
   rig
@@ -631,7 +633,14 @@ forgetObligations rig =
     }
   where
     header = retainedHeader (fnRigRetained rig)
-    records = [(k, r) | (k, r) ← retainedRecords (fnRigRetained rig), notTodo k]
+    stored = retainedRecords (fnRigRetained rig)
+    byKey = Map.fromList stored
+    owed = Set.fromList (concat [walk (Just first) | (KeyTodo _, RecOwed _ first) ← stored])
+    walk = maybe [] (\node → node : walk (Map.lookup (KeyLink node) byKey >>= linkOf >>= ringNext . snd))
+    records = [(k, plain k r) | (k, r) ← stored, notTodo k]
+    plain (KeyLink node) r
+      | Set.member node owed, Just (link, _) ← linkOf r = linkRecord link noRing
+    plain _ r = r
     notTodo (KeyTodo _) = False
     notTodo _ = True
 
