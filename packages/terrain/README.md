@@ -228,17 +228,19 @@ Tie-breaking is by fixed rules, not tolerance:
 
 ### Corner solids
 
-A corner key's surface is folded along one diagonal of the footprint and is
-planar on each of the two triangles. The height at each corner is 0 or 1
-according to the mask bit, and the height inside a triangle interpolates its
+A corner key's footprint is divided into convex patches, triangles or
+quadrilaterals, and its surface is planar on each, with exact rational planes.
+The height at each corner is 0 or 1 according to the mask bit. A mask whose four
+corners lie in one plane, the full block (15) and the single-side slopes (3, 6, 9
+and 12), is one patch over the whole square. Every other mask is folded along one
+diagonal into two triangles, and the height inside a triangle interpolates its
 three corners. The crease joins the two neighbors of a lone high corner and of a
 lone low corner, and joins the two low corners when two opposite corners are
-high; every other mask is coplanar under either diagonal. The surface is
-continuous across the crease. A single high corner gives `h = max(0, 1 - x - y)`
-for the north-west mask, so the far half of the footprint stays at the base; the
-two opposite-high masks give `|x + y - 1|` and `|x - y|`, two wedges that meet
-along the crease; a lone low corner gives `h = min(1, x + y)` for the
-north-west mask.
+high. The surface is continuous across the crease. A single high corner gives
+`h = max(0, 1 - x - y)` for the north-west mask, so the far half of the footprint
+stays at the base; the two opposite-high masks give `|x + y - 1|` and `|x - y|`,
+two wedges that meet along the crease; a lone low corner gives
+`h = min(1, x + y)` for the north-west mask.
 
 | Function | Result |
 | --- | --- |
@@ -247,12 +249,14 @@ north-west mask.
 | `piecePlanes piece` | The piece's half-spaces `n . p <= d`, normals pointing out |
 | `boundaryFaces key` | The external facets, each with its plane and corners counter-clockwise from outside |
 
-A key has one piece for each triangle with a corner above the base: one for a
-bank, two for a valley or a three-high mask, and the full block is one. No piece lies
-under the flat half of a bank, so a ray cannot meet a phantom floor there, and
-`surfaceHeight` still reports zero. The pieces are never merged, so the
-partition two pieces share is internal: it is in no facet, and neither is a
-face of no area. The top facets of two pieces in one plane stay two facets.
+A key has one piece for each patch with a corner above the base: one for the
+full block, a single-side slope or a bank, and two for a valley or a three-high
+mask. The full block has six facets and each single-side slope five, since the
+wall under its low edge has no area. No piece lies under the flat half of a bank,
+so a ray cannot meet a phantom floor there, and `surfaceHeight` still reports
+zero. A planar cell is one piece, and the two pieces of a folded cell are kept
+separate, so the partition they share along the crease is internal: it is in no
+facet, and neither is a face of no area.
 
 `classifyKeyPoint key point` and `castKeyRay key ray` are the point and ray
 queries of a key. A key answers against the union of its pieces, exactly and
