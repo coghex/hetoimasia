@@ -460,7 +460,8 @@ limitSpecs = describe "limits" $ do
           | n > (40 ∷ Int) = (rig, Nothing)
           | otherwise = case editFnRig fullAllowance (-2 - toInteger n, 0, 4) rig of
               (rig', EditRefused r) → (rig', Just r)
-              (rig', _) → grow rig' (n + 1)
+              (rig', EditApplied _) → grow rig' (n + 1)
+              (_, other) → error ("a removal west of the window ended " <> show other)
         -- the removals run west out of the window: the rig holds their chunks too
         (fullRig, refusal) = grow (newFnRigHolding [(x, y, 0) | x ← [-3, -2], y ← [-1, 0]] tinyBytes twoOpenings) 0
     refusal `shouldSatisfy` (\r → case r of Just (CapacityBlocked CapacityRetainedBytes _ _) → True; _ → False)

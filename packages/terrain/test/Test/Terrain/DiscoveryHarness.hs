@@ -859,8 +859,16 @@ batchFnRigChecked allow rig = case batchFnRig allow rig of
 -- the pair is built, so it fails even an example that reads only the outcome.
 editFnRigP ∷ Provider → Allowance → Cell3 → FnRig → (FnRig, EditKind)
 editFnRigP provider allow cell rig = case editRaw provider allow cell rig of
+  (rig', EditApplied _)
+    | not (namesCell (lookup (KeyTodo (hTail (retainedHeader (fnRigRetained rig)))) (retainedRecords (fnRigRetained rig')))) →
+        violation rig ("the removal of " <> show cell <> " was applied with an obligation that does not name it")
   (rig', kind@(EditApplied r)) → let checked = withinAllowance allow r (fnCheckedState ("the removal of " <> show cell) rig') in checked `seq` (checked, kind)
   other → other
+  where
+    -- the obligation of the removal, plain or heading a list of owed visits, names the removed tile
+    namesCell record = case record >>= obligationOf of
+      Just (OwnEdit todo, _) → todoTile todo == (let (x, y, z) = cell in mustTile x y z)
+      _ → False
 
 -- | 'editFnRig' without the state check, for a measurement of the library's work alone.
 editFnRigUnchecked ∷ Allowance → Cell3 → FnRig → FnRig
@@ -910,8 +918,28 @@ batchFnRig allow rig = case batchFnRigP (fnRigProvider rig) allow rig of
 -- | The same through an explicit provider. The check runs before the pair is built.
 batchFnRigP ∷ Provider → Allowance → FnRig → (FnRig, Batch)
 batchFnRigP provider allow rig = case batchRaw provider allow rig of
+  (rig', batch)
+    | problems@(_ : _) ← fnBatchContract rig' batch → violation rig' ("a batch: " <> unwords problems)
   (rig', batch@(BatchProgress r _)) → let checked = withinAllowance allow r (fnCheckedState "a batch" rig') in checked `seq` (checked, batch)
   other → other
+
+-- | What a batch's outcome promises about the queue it leaves: a batch that stops full performed
+-- exactly the batch limit of updates, one that stops drained leaves no unfinished obligation, and one
+-- that stops on a record or a resource, stalls or is refused leaves its work queued. Under every
+-- provider.
+fnBatchContract ∷ FnRig → Batch → [String]
+fnBatchContract rig batch = case batch of
+  BatchProgress r HaltBatchFull
+    | reportUpdates r /= limitBatchUpdates (envLimits (fnRigEnv rig)) → ["a batch stopped full after " <> show (reportUpdates r) <> " updates"]
+  BatchProgress _ HaltDrained
+    | pending /= 0 → ["a batch stopped drained with " <> show pending <> " obligations left"]
+  BatchProgress _ halt@(HaltSuspended _) | pending == 0 → ["a batch stopped " <> show halt <> " with nothing queued"]
+  BatchProgress _ halt@(HaltCapacity _) | pending == 0 → ["a batch stopped " <> show halt <> " with nothing queued"]
+  BatchStalled k | pending == 0 → ["a batch stalled on " <> show k <> " with nothing queued"]
+  BatchRefused r | pending == 0 → ["a batch was refused " <> show r <> " with nothing queued"]
+  _ → []
+  where
+    pending = fnPendingOf rig
 
 batchRaw ∷ Provider → Allowance → FnRig → (FnRig, Batch)
 batchRaw provider allow rig = case stepDiscovery (fnRigEnv rig) (retainedHeader (fnRigRetained rig)) provider allow of
