@@ -1139,10 +1139,12 @@ record besides its obligation. Each update of a visit reads its obligation, its 
 lookup and at most four chunk records; the first writes at most three records, the last two. Each is held to the retained limit once, against what the
 candidate leaves after it: a step that frees what it adds fits a full limit, and one refused names
 the retained bytes it would leave and the limit, so that figure funds it. Supplied ground is not charged, and an update holds no
-structure built from it: the pairs of a face are found by scanning the two chunks' openings. The store
-(`hetoimasia-terrain-runtime`) does not encode these records yet: it refuses a delta that writes
-or deletes one before encoding, as it refuses any record it cannot store, and refuses by its form a
-link record that names a next or carries an ask and an obligation that holds owed members.
+structure built from it: the pairs of a face are found by scanning the two chunks' openings. The
+page-resident store (`hetoimasia-terrain-runtime`, WGS-24) holds every one of these records, the
+processed and wanted chunks, the chunk obligations, the links that name a next or carry an ask and
+the obligations that hold owed members, in its pages, and plans a chunk's processing
+(`planChunk`) and a function source's discovery (`planDiscovery`) as this model stages them; its
+[page format](../terrain-runtime/README.md#the-page-format) gives their bytes.
 
 ### Records, the forest and runs
 
@@ -2122,9 +2124,11 @@ for, such as the chunk above or below revealed air. It holds at most one interes
 region, covering no cell and asking for the region's chunk. `AskChunk arena region` is one
 admission unit, decided at once, as a view's demand for that region would be whose cells are
 all resident and which asks for the chunk: where that demand would only gain its interest (the
-chunk is held, or camera work loads it), the chain gains its interest and no job is created;
-otherwise it gets a job that loads the chunk and no cell, at that job's charges (the chunk
-figure in the resident bank, 256 and the chunk figure in staging). Its interest record is
+chunk is held, or a live job loads it), the chain gains its interest and no job is created, and
+a loader it shares becomes camera work if it was not already, charged to the camera's shares
+from then until it ends, as a loader a view's demand shares does; only where the chunk is absent
+and no live job loads it does it get a job that loads the chunk and no cell, at that job's
+charges (the chunk figure in the resident bank, 256 and the chunk figure in staging). Its interest record is
 charged 64 bytes of staging, and a held chunk is charged once at the bytes reported, whoever
 asked. In every rule the chain's interest is treated as a view's: it is camera work, held inside
 the camera's share of the resident and staging banks, it waits only on camera work, an ask takes
