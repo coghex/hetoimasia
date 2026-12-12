@@ -37,7 +37,7 @@ concrete precondition
 - [x] WGS-4. Open, read and load an arena over a generator — [#873]
 - [x] WGS-22. Let a camera view ask for its regions' chunks in the residency model — [#877]
 - [x] WGS-18. Surface reads, views and borrowed snapshots over a function arena — [#874]
-- [ ] WGS-24. Store the reveal records and plan a chunk's processing
+- [x] WGS-24. Store the reveal records and plan a chunk's processing — [#895]
 - [ ] WGS-25. Let the reveal chain ask for a chunk in the residency model
 - [ ] WGS-13. Run the reveal chain when a chunk loads
 - [ ] WGS-5. Edit generated ground
@@ -1558,6 +1558,8 @@ for the manager's ordering:
 - **Open questions:** `None`; D-17 carries a stop rule on the budgets.
 
 ### WGS-24. Store the reveal records and plan a chunk's processing
+
+> Filed as #895.
 
 - **Outcome:** the store of `hetoimasia-terrain-runtime` holds every record a
   function source's discovery writes, and plans the processing of a chunk and
