@@ -140,7 +140,15 @@ eventFor m (k, a, b) = case k `mod` 22 of
     Nothing → VictimReleased (ArenaId 99) (reg 0 0 0)
   -- Arenas end rarely, so long-lived arenas see the commits, replacements and
   -- acknowledgements the properties are about.
-  20 → if b `mod` 6 == 0 then maybe (RetireArena (ArenaId 99)) (RetireArena . arenaId) (pick (modelArenas m) a) else Dispatch
+  -- A reveal chain asks for a region's chunk alone (under limits with a chunk figure), or releases an ask it holds, or
+  -- one it does not.
+  20 → case b `mod` 6 of
+    0 → maybe (RetireArena (ArenaId 99)) (RetireArena . arenaId) (pick (modelArenas m) a)
+    1 | figure > 0 → let (x, z) = fromMaybe (0, 0) (pick regions (a + b)) in AskChunk arena (reg x 0 z)
+    2 → case pick [(interestArena i, interestRegion i) | i ← modelInterests m, OwnerChain _ ← [interestOwner i]] a of
+      Just (ar, r) | a `mod` 5 /= 0 → ReleaseChunkAsk ar r
+      _ → let (x, z) = fromMaybe (0, 0) (pick regions a) in ReleaseChunkAsk arena (reg x 0 z)
+    _ → Dispatch
   _ → case pick [r | r ← modelRequests m, requestRemoval r] a of
     Just r → commitOf r
     Nothing → SubmitRemoval fresh arena (revisionOf arena) (tileFor a b)
@@ -273,6 +281,7 @@ ownerActions m =
     <> [ReleaseHold h | (h, _, _, _) ← modelHolds m]
     <> [Withdraw (requestId r) | r ← modelRequests m]
     <> [ClearCameraDemand (viewId v) | v ← modelViews m]
+    <> [ReleaseChunkAsk (interestArena i) (interestRegion i) | i ← modelInterests m, OwnerChain _ ← [interestOwner i]]
 
 -- | Every action the owner might be asked to take is accepted by the model.
 ownerCanSettle ∷ Model → Maybe String
@@ -662,6 +671,7 @@ settleExplicitOnly = go (800 ∷ Int)
     neededByRequest m j = or [True | i ← modelInterests m, requestOwned (interestOwner i), interestArena i == jobArena j, interestRegion i == jobRegion j, coverageIntersects (interestCoverage i) (jobCoverage j)]
     requestOwned (OwnerRequest _) = True
     requestOwned (OwnerView _) = False
+    requestOwned (OwnerChain _) = False
 
 -- | Explicit requests are never blocked by camera activity: with every camera demand,
 -- pin, interest and undispatched camera job left exactly as the sequence left them,

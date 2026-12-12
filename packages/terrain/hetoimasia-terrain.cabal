@@ -142,6 +142,7 @@ test-suite terrain-tests
         Test.Terrain.Replacement
         Test.Terrain.Residency
         Test.Terrain.ResidencyCamera
+        Test.Terrain.ResidencyChain
         Test.Terrain.ResidencyChunks
         Test.Terrain.ResidencyCycle
         Test.Terrain.ResidencyOracle
