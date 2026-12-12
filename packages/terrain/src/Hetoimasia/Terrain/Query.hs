@@ -46,6 +46,11 @@
 -- * 'highestOccupied' starts at the highest level a retained run reaches or at the column's sky level, goes down one run at a
 --   time and one chunk at a time, and stops at the first solid cell, or at the lowest level, where the named material answers.
 --
+-- The edits of retained changes ('Hetoimasia.Terrain.Changes.removeCell', 'Hetoimasia.Terrain.Changes.narrowCell' and
+-- 'Hetoimasia.Terrain.Changes.replaceCells') take any ground of this class too. Each reads the ground through 'readingGround'
+-- (the cell now at a tile it names, and the ground's own cell there, which is 'cellAt' under 'emptyChanges') and through
+-- 'groundMaterials', so an edit asks for a chunk only where 'cellAt' of a tile it names asks for one.
+--
 -- State, ownership and lifetime: none. Every function is pure.
 module Hetoimasia.Terrain.Query
   ( QueryLimits (..)
@@ -57,16 +62,16 @@ module Hetoimasia.Terrain.Query
   , returnedRunBytes
   ) where
 
+import Data.Functor.Identity (Identity (..))
 import Data.Int (Int64)
 import Hetoimasia.Terrain.Cell
-import Hetoimasia.Terrain.Changes (ChangeRun (..), Changes, Replacement (..), emptyChanges)
 import Hetoimasia.Terrain.Coordinate
 import Hetoimasia.Terrain.Internal.Cell (ZRange (..), bottomLevel, topExclusive)
-import Hetoimasia.Terrain.Internal.Changes (canonicalRun)
+import Hetoimasia.Terrain.Internal.Changes (ChangeRun (..), Changes, Replacement (..), canonicalRun, emptyChanges)
 import Hetoimasia.Terrain.Internal.Column
 import Hetoimasia.Terrain.Internal.Coordinate (AxisCoord (..))
 import Hetoimasia.Terrain.Internal.Generated
-import Hetoimasia.Terrain.Internal.Source (Source)
+import Hetoimasia.Terrain.Internal.Source (Source, sourceMaterialList)
 import Hetoimasia.Terrain.Shape (ShapeKey, cornerMaskValue)
 
 -- | The caller's bounds on a range answer.
@@ -136,6 +141,15 @@ class Ground g where
   -- which is 'highestOccupied' of the overlay these runs make.
   highestOccupiedOf ∷ g → Column → Maybe Int64 → [(ZRange, ChangeRun)] → Answer g (Maybe Occupied)
 
+  -- | The materials the ground declares, in the order it declares them: a recipe's, or the function source's.
+  groundMaterials ∷ g → [MaterialId]
+
+  -- | The answer of a computation that reads cells of this ground: it is given 'cellAt' of the ground, in a monad where over a
+  -- recipe every read answers, and over a function source the first read that fails ends the computation with its
+  -- 'GroundFailure'. It reads nothing but what it asks for, so it is how a pure edit of retained changes answers over either
+  -- kind of ground.
+  readingGround ∷ g → (∀ m. Monad m ⇒ (Changes → TileCoord → m Cell) → m a) → Answer g a
+
 -- | A recipe answers every read in full: nothing is ever missing.
 instance Ground Source where
   type Answer Source a = a
@@ -190,6 +204,10 @@ instance Ground Source where
           _ → Just (hi - 1, exact)
       occupied = occupiedOf
 
+  groundMaterials = sourceMaterialList
+
+  readingGround source edit = runIdentity (edit (\changes tile → Identity (cellAt source changes tile)))
+
 
 -- | A function source answers from the chunks its caller holds, and names the chunk it lacks.
 instance Ground (HeldSource s) where
@@ -212,6 +230,10 @@ instance Ground (HeldSource s) where
 
   highestOccupiedOf held column ceilingMay retained =
     occupiedOf <$> groundHighestOf held column ceilingMay [(a, b, run) | (ZRange a b, run) ← retained]
+
+  groundMaterials (HeldSource generated _) = generatedMaterialList generated
+
+  readingGround held edit = edit (cellAt held)
 
 
 -- | The occupant of a found solid cell.
