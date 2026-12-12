@@ -152,8 +152,11 @@ take. Admission first decides the read with no level asked, in one transaction: 
 would take, writes nothing; the level is then asked and the read submitted again, every check made anew (a refusal that only the
 chunks the level asks for decide is made there). A read whose answer can depend on the level is never a request without it; a
 column read that returns no run, starts below the lowest level and reaches into the stated levels settles `TooManyRuns` at
-admission and loads nothing. That call is the caller's: no request exists while it runs, and nothing waits for it. Nothing of the game runs on the owner or inside a
-transaction.
+admission and loads nothing. That call is the caller's: no request exists while it runs, and nothing waits for it. A worker also
+works out a held chunk's pockets for the arena's reveal chain (the kernel's `groundChunk`, which calls the sky-level function and never
+the chunk function), whole before it reports; a worker packs one chunk or analyses one at a time, taking the oldest of either, and an
+analysis whose sky-level function throws ends with the failure a throwing chunk has, its text logged. Nothing of the game runs on the
+owner or inside a transaction.
 
 **Loads.** The service tells the model, for each region a read asks for, whether it asks for that region's chunk, as the kernel's read
 does (`askedChunks`). A dispatched job that loads a chunk gets it from a generation call, and there is at most one call for a chunk at a
@@ -194,8 +197,49 @@ A view's region is failed exactly when the model's `viewFailed` lists it.
 no chunk. A pinned region's chunk may still be taken alone as a victim; the snapshot answers every cell it answered, and the chunk is
 generated again when a read or a load needs it.
 
+**The reveal chain.** Any load reveals (D-13 of the [world generation split](../../docs/designs/world_generation_split_design.md)):
+the owner works each function arena's reveal chain, which owes three kinds of work, each read from the arena's own state: the staging of
+a held chunk not staged since it arrived (the store's `planChunk`); the staging of a chunk the store records as wanted (`queryWanted`,
+read by a pinned query), from the held chunk if the arena holds it, whether or not it was staged before, and otherwise once the chain's
+ask has loaded it, owed until the store no longer records the want; and the batches of an obligation queued in the store
+(`planDiscovery`). A chunk that leaves memory before it was staged is owed nothing on that account; a want is the store's and stays
+owed. Staging a chunk the store records already changes nothing, so a chunk fetched again reveals nothing in it (D-14).
+
+The chain works one piece at a time, and each plan of it is one transaction of the session's slot, granted as discovery over a recipe
+is: internal work of its arena, with the same fairness after explicit work and the same credits. A plan starts with no ground. One that
+needs a chunk's ground it was not given ends with nothing planned; the chain asks for that chunk if the arena does not hold it, has it
+analysed on a generation worker, and plans again with it. A batch that names a third chunk is planned again as one structural update
+(`limitBatchUpdates` 1 in that plan's environment; no configured limit changes), since one inspection reads at most the chunk its
+obligation belongs to and the one across the face. One that needs a third chunk even so is a defect, reported. A staging whose chunk
+has left memory is dropped. Ground is outside a transaction's memory, and no figure or constant of the store changes.
+
+**Analysed chunks.** A chunk's pockets are far larger than its packed bytes, so they are made for one piece of work at a time and held
+only by it (D-23): the service holds at most two analysed chunks, one being made counted, and the chains take turns at them. An
+analysed chunk is dropped when the work its plan belongs to ends. Their memory, 8 MiB each (`analysedChunkBytes`: what the analysis of
+the chunk with the most pockets keeps alive beside its packed chunk, 2,598,728 bytes, with what making it takes beyond that), is
+reserved from the staging bank at construction when the chunk figure is not zero; no bank, cap or limit moves. `inspectLimits` has
+the row "analysed chunks", and `inspectInvariants` holds the count to two.
+
+**Asks and trying again.** The chain asks for a chunk with the model's `AskChunk` and releases it with `ReleaseChunkAsk`: it holds an
+ask from when a plan names a chunk, or it chooses a wanted chunk to stage, until that work ends, at most three in an arena. The model's
+own rules apply (D-17): the ask is camera work, and one that does not fit is busy and changes nothing. An ask the model drops
+(`reportChainDropped`), or whose job fails with the chain among the failed owners, ends the work, which stays owed. Work that could not
+go on (a busy or dropped ask, a chunk that failed, a plan refused at a limit, a paused arena) is tried again only after something it
+depends on changed: a chunk of the arena arrived or left, a transaction of the arena committed, a reader's pin was released, the arena's
+pause changed, or the model returned room. Against unchanged state the chain does nothing, so the owner comes to rest with the work
+still owed. A full edit file, a discovery limit and a paused arena stop its plans as they stop discovery over a recipe (D-19); nothing
+known is forgotten, reads, views and loads go on, and the chain goes on when the condition ends. Closing or retiring the arena ends its
+chain: its asks go with its other demand (`RetireArena`), the analyses of its plan are dropped, and a claimed one ends as a claimed
+packing call does.
+
+**Status.** Over a function arena `statusDiscovery` is `DiscoveryIdle` exactly when the chain owes nothing: no obligation is queued, no
+chunk is recorded as wanted, and every held chunk is staged. With work owed it is `DiscoveryPaused` while the arena is paused and
+`DiscoveryPending` otherwise. The knowledge revision is the store's: it advances exactly when hidden space becomes known. Air that
+touches the sky was never hidden, so revealing it moves nothing; hidden air joined to it does.
+
 **Not yet.** Through a function arena's lease `removeAt`, `narrowAt`, `replaceAt`, `knowledgeAt` and `requestRegionSnapshot` are
-`RefusedInvalid` before admission and create nothing, settlement-seam forms included.
+`RefusedInvalid` before admission and create nothing, settlement-seam forms included: what the chain reveals cannot be read yet
+(WGS-26), and no edit reveals (WGS-5).
 `editedIn`, leases, `arenaStatus`, `growArena`, `retryArena` and close work as for a recipe. A native attach, by name or from a lease,
 reaches either kind. `attachRecipeArenaWith` and `attachRecipeArenaFromWith` restrict an attach to recipe arenas: one that resolves to a
 function arena settles `NotFound` where the lease would be issued and issues none. The Lua adapter attaches only through them, and
@@ -229,6 +273,8 @@ values.
 | Victim queue | The port appends (from admission decisions); the owner drains | The owner | Port, owner | Bounded by the banks | Drained by the owner, which discards the detail and then reports the release |
 | Defect record | Any thread that detects one | Inspection | Any | The latest 16 | Kept for the life of the service |
 | A function arena's chunks (`GenChunks`): those it holds and those a call made that no completion has published | The owner (a completion publishes, a victim drops, a job's end discards); a generation worker writes an arrival; the transaction that lets go of a call after the close | Reads' evaluation on the owner; inspection (`inspectInvariants` checks the held chunks are those the model charges) | Owner, worker | The resident bank's chunk charges; an arrival is paid by the chunk reservations of the jobs that took it | A held chunk until its region or chunk is a victim, or the arena retires; an arrival until it is published or its last taker ends |
+| A function arena's reveal chain (`stateChains`: the chunks owed their staging, the wanted chunks last read, the work in hand with its asks, the state it could not go on in) and the service's room epoch | The owner thread only, in transactions of the service's state; a chunk's arrival and departure and the model's dropped asks mark it | The owner; inspection | Owner | One chain per function arena; at most three asks each | Ends with the arena (`endChainOf`); its asks go with `RetireArena` |
+| Analyses (`stateAnalyses`, the turn at them, and each arena's analysed chunks in `GenChunks`) | The owner's chain creates one; a worker claims it and reports it, or its guard lets it go; the owner drops those of work that ends | The owner, the workers, inspection (`inspectLimits`, `inspectInvariants`) | Any, one transaction at a time | At most two in the service, 8 MiB each reserved from staging | Dropped when the work its plan belongs to ends, the arena closes or the service closes; a claimed one when its worker reports |
 | Generation calls (`stateCalls`), takers (`stateTakers`) and each job's kept sky level (one word of the model's job record) | The owner's dispatch creates a call; a worker claims it and lets go by its report or its guard; the owner gives its result to the jobs that wait; the closing transaction removes every unclaimed call | The owner, the workers, inspection | Any, one transaction at a time | One call per region; claimed calls at most the workers; jobs as the model bounds them | A call ends when its result is taken or the close removes it; a claimed one stays until its worker lets go; a job's sky level ends with the job |
 | Running-work record (`RunningWork`: every accepted load job as granted and as its coverage must hold it; the preparation; each borrow's regions; each view description's regions) | The owner thread (running marks, preparation, a job's end) and the port transactions that admit the work (a job's grant, a borrow, a view's demand), each in the transaction of the model event it mirrors | Inspection only (`inspectCensusSTM`); no production decision reads it | Owner and port | What the model bounds (jobs, holds, views) plus one preparation | Each entry ends with the work it describes (a job's report, the owner's safe point, a borrow's release, a view's clearing); the owner's terminal step empties the owner's |
 
@@ -782,7 +828,8 @@ accepted before can now be refused at that bound: a column of 1,024 one-level pa
 levels apart compiles to 16,777,224 bytes and is `source_complexity`.
 The compile account and the source it compiles are frozen legacy: they gain no feature, are unsupported, and are kept so that existing content runs; their own examples still run until the slices that move fixtures onto a function source replace them.
 The service gives its model the configured chunk figure (`limitChunkBytes`, `maxPackedChunkBytes` by default), so the model's
-minimum budgets include it, and a configuration whose staging after the retained allowance is below that minimum fails construction.
+minimum budgets include it, and a configuration whose staging after the retained allowance and the analysed chunks' reservation (two
+of `analysedChunkBytes`, when the chunk figure is not zero) is below that minimum fails construction.
 A chunk figure of zero starts as before, serves recipe arenas and refuses an open over a generator. The number of generation workers is
 the one figure a function arena adds.
 The service adds the approved caps of four arenas, 64 arena leases and eight views,
