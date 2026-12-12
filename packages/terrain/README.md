@@ -2158,7 +2158,8 @@ the ask. Every step lists the asks it dropped, by arena and region, in `reportCh
 nothing becomes pending. `ReleaseChunkAsk arena region` drops the ask and reports the jobs that
 leaves unneeded, as a withdrawal does, and releasing an ask the chain does not hold changes nothing
 but the clock; `RetireArena` withdraws the arena's asks with its other demand. Neither is listed in
-`reportChainDropped`. The terrain service sends neither event yet.
+`reportChainDropped`. The terrain service's reveal chain sends both: it asks for the chunks a plan names and the wanted chunk it
+stages, and releases them when that work ends (see the [terrain-runtime README](../terrain-runtime/README.md#function-arenas)).
 
 ### Content revisions
 
