@@ -39,7 +39,7 @@ concrete precondition
 - [x] WGS-18. Surface reads, views and borrowed snapshots over a function arena — [#874]
 - [x] WGS-24. Store the reveal records and plan a chunk's processing — [#895]
 - [x] WGS-25. Let the reveal chain ask for a chunk in the residency model — [#896]
-- [ ] WGS-13. Run the reveal chain when a chunk loads
+- [x] WGS-13. Run the reveal chain when a chunk loads — [#905]
 - [ ] WGS-5. Edit generated ground
 - [ ] WGS-10. Move the terrain service's suites onto function ground
 - [ ] WGS-6. Copy and draw generated ground
@@ -748,6 +748,34 @@ in an arena of any source.
   keeps joins that count, and a region's record is reserved once.
 - Rejected: the rule with the views' chunks kept in WGS-17 (one larger
   slice); narrowing WGS-17 with no new rule (the gap stays).
+
+### D-23. A chunk's pockets are made for one piece of work; at most two analysed chunks
+
+Owner, 2026-12-12, on a gap the draft of WGS-13 found. The reveal chain reads
+a chunk through its pockets of covered air. They are a heap value far larger
+than the packed chunk: by an estimate from the types, not measured, about 3 MB
+at worst against 18,008 packed bytes. Working them out calls the sky-level
+function, so it belongs on a generation worker (D-10). D-20 charges a held
+chunk at its packed bytes, so pockets cannot be kept with every held chunk.
+The owner chose:
+
+- **Pockets are made for one piece of work at a time**, on a generation
+  worker, and dropped when that work ends.
+- **At most two analysed chunks exist in the service at any time**, whatever
+  the number of arenas. One unit of discovery work needs at most two.
+- **Their memory is reserved from the staging bank at construction:** twice
+  what one takes, about 6 MB by the estimate. WGS-13 measures the figure and
+  states it in its pull request.
+- **No bank, cap or limit moves.** Staging's required minimum rises by the
+  reservation. By D-20's figures about 32 MB of staging is free in the default
+  configuration, after the 16 MiB carved for snapshot backing. If the measured
+  reservation does not fit, the work stops and the figure goes to the owner.
+
+The chains of several arenas and knowledge reads take turns at the two; work
+that waits stays owed (D-19). Rejected: keeping pockets with every held chunk
+(the chunk figure would rise from 18,008 bytes to about 3 MB, and the largest
+read's 257 chunks would fit no bank); a compact form of the pockets in the
+kernel (it reopens WGS-12, WGS-14 and WGS-24).
 
 ## Open questions
 
@@ -1619,6 +1647,10 @@ for the manager's ordering:
 > Split on 2026-12-12: the store's records and plans went to WGS-24 and the
 > chain's own asks in the residency model to WGS-25. This slice is the
 > service.
+>
+> Filed as #905. A chunk that leaves memory before the chain staged it is
+> owed nothing, and its next arrival is staged (the manager's call,
+> 2026-12-12, under D-19). Pockets and their memory are D-23.
 
 - **Outcome:** in the terrain service, bringing a chunk's ground into memory
   for any reason runs the reveal chain, stores what it learns in the edit file
@@ -1632,7 +1664,7 @@ for the manager's ordering:
 - **Phase:** 3
 - **Depends on:** WGS-24, WGS-25, WGS-18
 - **Ordering:** `critical path`
-- **Relevant decisions:** D-10, D-12, D-13, D-14, D-15
+- **Relevant decisions:** D-10, D-12, D-13, D-14, D-15, D-17, D-19, D-23
 - **Acceptance signals:** a view over a cave mouth reveals the cave to its
   full height and depth and sideways through the loaded chunks and no further,
   and loading the next chunk sideways carries it on; an explicit read reveals
@@ -1644,8 +1676,9 @@ for the manager's ordering:
   advances exactly when known space grows.
 - **Out of scope:** edits (WGS-5); any fog presentation; the player-facing fog
   of war.
-- **Open questions:** `None`; D-17 and D-19 carry stop rules on the budgets
-  and on the size of the records.
+- **Open questions:** `None`; D-17, D-19 and D-23 carry stop rules on the
+  budgets, on the size of the records and on the reservation for analysed
+  chunks.
 
 ### WGS-5. Edit generated ground
 
