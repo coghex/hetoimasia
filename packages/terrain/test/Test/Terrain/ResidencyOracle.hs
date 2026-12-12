@@ -144,6 +144,7 @@ oracle m arena demands removal
     interested r = or [True | i ← modelInterests m, interestArena i == regionArena r, interestRegion i == regionCoord r, requestOwned (interestOwner i)]
     requestOwned (OwnerRequest _) = True
     requestOwned (OwnerView _) = False
+    requestOwned (OwnerChain _) = False
     held r = or [True | (_, a, _, regions) ← modelHolds m, a == regionArena r, regionCoord r `elem` regions]
     busyJob r = or [True | j ← modelJobs m, jobArena j == regionArena r, jobRegion j == regionCoord r]
     liveArena r = or [True | a ← modelArenas m, arenaId a == regionArena r, arenaPhase a == ArenaLive]
