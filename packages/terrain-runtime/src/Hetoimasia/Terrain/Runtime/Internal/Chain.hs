@@ -176,9 +176,10 @@ chainAction st aid = case Map.lookup aid (stateArenas st) of
             paused = not (null (conditions (arenaStore arena)))
         pure $ case chainWork c of
           Just work
+            -- a plan the slot runs holds its ground until it ends: its work ends after it, whatever happened meanwhile
+            | planning st aid → Nothing
             -- PLANS STOP WHILE THE ARENA IS PAUSED (D-19): the work ends and stays owed, and nothing known is forgotten
             | paused → Just (EndWork False)
-            | planning st aid → Nothing
             | cwBroken work → Just (EndWork True)
             | ChainStage region ← cwTarget work, not (Set.member region (chainUnstaged c)) → Just (EndWork False)
             | ChainWant region ← cwTarget work, not (Set.member region (cwAsks work)) → Just (Ask region)
