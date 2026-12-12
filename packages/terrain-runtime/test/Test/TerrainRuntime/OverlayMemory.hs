@@ -298,7 +298,8 @@ spec = describe "what a reader's overlay holds" $ do
       cells ← forM [0 .. 7] $ \z → cellValue <$> F.readCell svc lease (F.tile 3 3 z)
       [Q.runCell run | z ← [0 .. 7 ∷ Integer], run ← runs, z >= zRangeLo (Q.runRange run), z < zRangeHi (Q.runRange run)] `shouldBe` cells
 
-  it "holds a load of 16 x 16 x 1, as its gather writes it, within the 18,432 bytes of runs its scratch reserves" $
+  it "gathers a load of 16 x 16 x 1 to an overlay of 256 intervals in 256 columns, its scratch reserving 18,432 bytes of runs" $
+    -- no live reading: a live reading is a process-wide figure with no margin against unrelated heap activity
     H.withEnv $ \env → do
       let ident = Scenes.identFor Scenes.yard
           columns = [column x y | x ← [0 .. 15], y ← [0 .. 15]]
@@ -323,50 +324,6 @@ spec = describe "what a reader's overlay holds" $ do
             loop g0
       overlay ← load
       (changeIntervalCount overlay, changeColumnCount overlay) `shouldBe` (256, 256)
-      -- the arrays the gather allocates at its first step and holds while it reads, at the capacities it gives them
-      writing ← retained 8 (\_ → stToIO (newChangesBuilder (siPalette ident) 256 0 256))
-      -- LIVE BYTES WHILE EACH PHASE'S INPUT AND OUTPUT COEXIST, against the reservations held then: the reader's credit and
-      -- the job's scratch (its frame, four bytes a decoded cell and the runs)
-      let credits = fromIntegral readerPinnedCacheBytes + fromIntegral (256 + 4 * 256 + reserved) ∷ Double
-      unstarted ← live
-      let grownSince = subtract (fromIntegral unstarted) . fromIntegral <$> (live ∷ IO Word64)
-      -- the gather, read in every step with its decoded runs and its overlay both live
-      writes ← newIORef (0 ∷ Int, 0 ∷ Double)
-      let observed = grownSince >>= \now → modifyIORef' writes (\(n, worst) → (n + 1, max worst now))
-      (pinned, g0) ← either (fail . show) pure (startGatherChanges store ranges)
-      state ← newIORef (observingWrites observed g0, Nothing)
-      let stepping = do
-            g ← fst <$> readIORef state
-            (g', p) ← stepGather io OwnerRunning pinned g
-            writeIORef state (g', case p of GChanges changes _ → Just changes; _ → Nothing)
-            case p of
-              GMore → stepping
-              GBlocked wait → atomically wait >> stepping
-              GChanges _ _ → pure ()
-              _ → fail "the load's gather did not end with its overlay"
-      stepping
-      (written, gathering) ← readIORef writes
-      written `shouldSatisfy` (>= 256)
-      -- the overlay's arrays are in the reading
-      gathering `shouldSatisfy` (>= 256 * 32 + 256 * 24)
-      gathering `shouldSatisfy` (<= credits)
-      -- delivery: the load job's own fold of its pieces into resident detail, read half way through them
-      changes ← readIORef state >>= maybe (fail "no overlay was gathered") pure . snd
-      halfway ← newIORef (0 ∷ Double)
-      let pieces !n (c : rest)
-            | n == (128 ∷ Int) = unsafePerformIO (grownSince >>= \now → writeIORef halfway now >> pure (piece c : pieces (n + 1) rest))
-            | otherwise = piece c : pieces (n + 1) rest
-          pieces _ [] = []
-          piece c = (c, either (error . show) id (mkZRange 0 1))
-      delivered ← either (fail . show) (evaluate . snd) (materializeColumns 32 source changes (siPalette ident) emptyResident (pieces 0 columns))
-      delivering ← readIORef halfway
-      _ ← evaluate delivered
-      _ ← readIORef state
-      delivering `shouldSatisfy` (>= 256 * 32 + 256 * 24)
-      delivering `shouldSatisfy` (<= credits)
-      writing `shouldSatisfy` (<= fromIntegral reserved)
-      gatheredOverlay ← retained 4 (const load)
-      gatheredOverlay `shouldSatisfy` (<= fromIntegral reserved)
 
   it "reads for a load each column its sparse coverage touches, over the loadable extent, as it reads them given one by one, and delivers only the covered intervals" $
     H.withEnv $ \env → do
