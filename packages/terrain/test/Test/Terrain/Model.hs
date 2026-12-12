@@ -2,10 +2,13 @@
 -- builders the source/storage specs share.
 --
 -- The model reads a 'SourceSpec' as plain data and answers by scanning every
--- layer, patch and removal for every level it is asked about. It shares no code
--- with the library: it does not step across intervals, does not use a map and
--- does not mirror the encoding selection. Every comparison in the specs is
--- between the library and this model, or against a literal.
+-- layer, patch and removal for every level it is asked about. It reads ground
+-- stated for a function source ('StatedGround') the same way, by scanning its
+-- bands, cells and removals. It shares no code with the library, nor with the
+-- code that builds a generator from stated ground: it does not step across
+-- intervals, does not use a map and does not mirror the encoding selection.
+-- Every comparison in the specs is between the library and this model, or
+-- against a literal.
 module Test.Terrain.Model
   ( -- * Builders
     lowest
@@ -30,6 +33,10 @@ module Test.Terrain.Model
   , modelCell
   , modelRuns
   , modelHighest
+
+    -- * Ground stated for a function source
+  , StatedGround (..)
+  , statedCell
   ) where
 
 import Data.List (group)
@@ -146,3 +153,35 @@ modelHighest spec removals x y =
         <> concat [[lo, hi] | (rx, ry, lo, hi) ← removals, rx == x, ry == y]
     candidates = [b - 1 | b ← boundaries, b - 1 >= lowest, b - 1 <= highest]
     maximum' = foldr1 (\a b -> if fst a >= fst b then a else b)
+
+-- | Ground stated as plain data, for a function source: the materials it
+-- declares, the level at and above which every column is air, the bands it
+-- holds below that level, and the cells that differ from the bands. Every cell
+-- is stated below the sky level; at and above it every cell is air.
+data StatedGround = StatedGround
+  { statedMaterials ∷ [String]
+  -- ^ The declared materials, in order.
+  , statedSky ∷ Integer
+  -- ^ Every column is air at and above this level.
+  , statedBands ∷ [(Integer, String, Int)]
+  -- ^ From the lowest level up: each band holds a material with a corner mask
+  -- (15 is the full block) up to its exclusive top, starting where the band
+  -- below it ends, the first at the lowest level. Above the last band is air.
+  , statedCells ∷ [((Integer, Integer, Integer), Maybe (String, Int))]
+  -- ^ The cells that differ from the bands: air, or a material with a corner
+  -- mask.
+  }
+  deriving stock (Eq, Show)
+
+-- | The cell at @(x, y, z)@ of stated ground with the removals applied, found
+-- by scanning every removal, cell and band.
+statedCell ∷ StatedGround → [Removal] → (Integer, Integer, Integer) → Maybe (String, Int)
+statedCell ground removals (x, y, z)
+  | or [rx == x && ry == y && lo <= z && z < hi | (rx, ry, lo, hi) ← removals] = Nothing
+  | z >= statedSky ground = Nothing
+  | (value : _) ← [value | (cell, value) ← statedCells ground, cell == (x, y, z)] = value >>= uncurry cornerModel
+  | (found : _) ← [cornerModel material mask | (bottom, (top, material, mask)) ← zip bottoms bands, bottom <= z, z < top] = found
+  | otherwise = Nothing
+  where
+    bands = statedBands ground
+    bottoms = lowest : [top | (top, _, _) ← bands]
