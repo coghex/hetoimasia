@@ -217,7 +217,9 @@ has left memory is dropped. Ground is outside a transaction's memory, and no fig
 chain work in hand and held only by that piece's record (D-23): the generator keeps no table of them, and the piece's end is their
 only release. The service holds at most two analysed chunks, one being made counted; a piece names at most two, so the count needs no
 turn and no queue, and a piece that needs one while two are counted waits in hand for a report. An analysis a worker has claimed when
-its piece ends is the worker's to let go of: it stays counted until the worker reports, and its result is dropped. Their memory, 8 MiB
+its piece ends is the worker's to let go of: it stays counted until the worker reports, and its result is dropped. One place
+removes an analysed chunk's record (`dropOrphanAnalyses`), and only one no worker has claimed and no plan in the slot still holds;
+the piece's end, an arena's end, the service's close and a worker's report or exit all go through it. Their memory, 8 MiB
 each (`analysedChunkBytes`: what the analysis of the chunk with the most pockets keeps alive beside its packed chunk, 2,598,728 bytes,
 with what making it takes beyond that), is reserved from the staging bank at construction when the chunk figure is not zero; no bank,
 cap or limit moves. `inspectLimits` has the row "analysed chunks", and `inspectInvariants` reads the piece's record and holds the count
@@ -234,25 +236,34 @@ after the chain releases an ask.
 **Waiting and trying again (D-24).** At most one piece of chain work, the staging of one chunk or one batch, is in hand in the
 service. It takes its asks, then its analysed chunks, then the slot, and waits in hand only for what is in flight: a load, an
 analysis, the slot's grant, its plan's transaction. A plan the store asks to be made again, or that waits for maintenance, is planned
-again in hand. Anything else ends the piece in one step: its asks and analysed chunks are released, and its plan, if one runs, is
-cancelled at the owner's next step; a result that arrives for it later is dropped. Only its own publication completes it. When a piece
-ends, another arena with work ready goes before the same one again.
+again in hand, in either form the store reports it. Anything else ends the piece in one step: its asks and analysed chunks are
+released, and its plan, if one runs, is cancelled at the owner's next step. Only its own publication completes it, and the store's
+answer that a held chunk's staging has nothing to do (the chunk is staged; the store's version and the knowledge revision stay as
+they were). When a piece ends, another arena with work ready goes before the same one again. Everything in flight (a load's
+report, an analysis, a plan's result, a read of the wanted chunks) is applied in one place for its kind, which first checks it
+against what started it (the piece and its attempt, or the store version and the place a read started from) and records nothing of
+a result that is no longer current: not its page, its refusal, its pause or its pressure.
 
 Each arena's chain tries its owed pieces in passes, in one order: the batch, the held chunks owed their staging, and the store's
 wanted chunks in the store's order, read sixteen at a time. In a pass each piece is tried at most once. No record is kept per refused
 piece: the pass keeps the store version it started at, and the oldest reader pin at its first plan a reader blocked. When the pass has
 nothing left to try, a new one starts if the store's version or the oldest pin has moved; otherwise the chain rests until one does. A
-chunk the piece in hand did not ask for starts the pass afresh when it arrives; one it asked for joins the current pass. So a failed
+chunk the piece in hand did not ask for starts the pass afresh when it arrives; one it asked for joins the current pass. What the
+pass read of the wanted chunks counts only at the store version it was read at: when the version changes, the page in memory and a
+read in flight are dropped, and the pass reads on after the last wanted chunk it tried. A commit that leaves the version as it was,
+as a growth does, drops neither. So a failed
 load or analysis, or a plan refused at a limit of the store, is tried again in a later pass, and not against unchanged state. A pause
 and the storage service's pressure are gates, not refusals: a paused arena's chain does nothing, and its pass starts afresh when the
 pause ends.
 
 Room is waited for in one line. The first piece refused for room, by a busy ask or one dropped with no failure of its load, is the
-head. While there is a head, no other piece makes an ask that would load a chunk, and each arena marks the first piece of its pass that
-waits for room. The line moves when the model, as it is, would admit the head's next ask (the held chunks at the front of its asks,
-then the first not held; a dry run whose result is dropped): the head is tried first, and each chain takes its pass up again from its
-mark. A head that is staged, refused for another reason or owed nothing any more, or whose arena pauses, closes or retires, leaves the
-line, and the marked pieces are tried in turn. Every reading the owner makes to choose its work is a check, not a try: it takes no slot,
+head, and the line keeps nothing else. While there is a head, no other piece makes an ask that would load a chunk; a piece held back
+is tried like any other of its pass. The line moves when the model, as it is, would admit the head's next ask (the held chunks at the
+front of its asks, then the first not held; a dry run whose result is dropped): the head is tried before any other piece, whichever
+arena's turn it is, and its try counts as its arena's turn. When that try ends every arena's pass starts afresh, and the piece is the
+head again only if room refused it again. A head owed nothing any more, or whose arena pauses, closes or retires, leaves the line,
+and every pass starts afresh then too. Starting afresh tries a piece the store refused once more: one more pass for each move of the
+line. Every reading the owner makes to choose its work is a check, not a try: it takes no slot,
 asks nothing and commits nothing, so against unchanged state the chain does nothing and the owner comes to rest with the work still
 owed. A chain keeps the arena's held chunks owed their staging and one page of wanted chunks; nothing per wanted chunk.
 
@@ -302,7 +313,7 @@ values.
 | Victim queue | The port appends (from admission decisions); the owner drains | The owner | Port, owner | Bounded by the banks | Drained by the owner, which discards the detail and then reports the release |
 | Defect record | Any thread that detects one | Inspection | Any | The latest 16 | Kept for the life of the service |
 | A function arena's chunks (`GenChunks`): those it holds and those a call made that no completion has published | The owner (a completion publishes, a victim drops, a job's end discards); a generation worker writes an arrival; the transaction that lets go of a call after the close | Reads' evaluation on the owner; inspection (`inspectInvariants` checks the held chunks are those the model charges) | Owner, worker | The resident bank's chunk charges; an arrival is paid by the chunk reservations of the jobs that took it | A held chunk until its region or chunk is a victim, or the arena retires; an arrival until it is published or its last taker ends |
-| A function arena's reveal chain (`stateChains`: the chunks owed their staging, the count of wanted chunks the store holds, and the pass: its store version and reader pin, the pieces it has tried, one page of wanted chunks and the mark of the first piece waiting for room), the piece in hand (`statePiece`: its target, asks, named chunks and ground) and the line's head (`stateLineHead`) | The owner thread only, in transactions of the service's state; a chunk's arrival and departure and the model's dropped asks and failed loads mark it | The owner; inspection | Owner | One chain per function arena; one piece in the service, at most three asks | Ends with the arena (`endChainOf`); its piece's asks go with `RetireArena` |
+| A function arena's reveal chain (`stateChains`: the chunks owed their staging, the count of wanted chunks the store holds, and the pass: its store version and reader pin, the pieces it has tried, one page of wanted chunks at the version it was read at and the last want tried), the piece in hand (`statePiece`: its target, asks, named chunks and ground) and the line's head (`stateLineHead`) | The owner thread only, in transactions of the service's state; a chunk's arrival and departure and the model's dropped asks and failed loads mark it | The owner; inspection | Owner | One chain per function arena; one piece in the service, at most three asks | Ends with the arena (`endChainOf`); its piece's asks go with `RetireArena` |
 | Analyses (`stateAnalyses`) and the analysed chunks (the piece in hand's ground) | The owner's chain creates one; a worker claims it and reports it into the piece's ground, or its guard lets it go; the piece's end releases them | The owner, the workers, inspection (`inspectLimits`, `inspectInvariants`) | Any, one transaction at a time | At most two in the service, 8 MiB each reserved from staging | Released when the piece ends, the arena closes or the service closes; a claimed one when its worker reports |
 | Generation calls (`stateCalls`), takers (`stateTakers`) and each job's kept sky level (one word of the model's job record) | The owner's dispatch creates a call; a worker claims it and lets go by its report or its guard; the owner gives its result to the jobs that wait; the closing transaction removes every unclaimed call | The owner, the workers, inspection | Any, one transaction at a time | One call per region; claimed calls at most the workers; jobs as the model bounds them | A call ends when its result is taken or the close removes it; a claimed one stays until its worker lets go; a job's sky level ends with the job |
 | Running-work record (`RunningWork`: every accepted load job as granted and as its coverage must hold it; the preparation; each borrow's regions; each view description's regions) | The owner thread (running marks, preparation, a job's end) and the port transactions that admit the work (a job's grant, a borrow, a view's demand), each in the transaction of the model event it mirrors | Inspection only (`inspectCensusSTM`); no production decision reads it | Owner and port | What the model bounds (jobs, holds, views) plus one preparation | Each entry ends with the work it describes (a job's report, the owner's safe point, a borrow's release, a view's clearing); the owner's terminal step empties the owner's |
