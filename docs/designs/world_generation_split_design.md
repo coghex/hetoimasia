@@ -37,6 +37,8 @@ concrete precondition
 - [x] WGS-4. Open, read and load an arena over a generator — [#873]
 - [x] WGS-22. Let a camera view ask for its regions' chunks in the residency model — [#877]
 - [x] WGS-18. Surface reads, views and borrowed snapshots over a function arena — [#874]
+- [ ] WGS-24. Store the reveal records and plan a chunk's processing
+- [ ] WGS-25. Let the reveal chain ask for a chunk in the residency model
 - [ ] WGS-13. Run the reveal chain when a chunk loads
 - [ ] WGS-5. Edit generated ground
 - [ ] WGS-10. Move the terrain service's suites onto function ground
@@ -662,8 +664,18 @@ Owner, 2026-12-06, answering Q-11. The records of revealed space stay inside
 the arena's existing allowance and the discovery model's existing limit; no
 figure rises now. At a limit the arena reports it as it reports a full edit
 file and revealing pauses; nothing known is forgotten. If measurement shows
-ordinary play needs more, more is reserved then, by the owner: WGS-13
+ordinary play needs more, more is reserved then, by the owner: WGS-24
 measures the bytes per revealed chunk and brings the figure.
+
+Amended by the owner, 2026-12-12. One figure of the store's page format
+rises: the longest value a page holds goes from 64 to 72 bytes. The link
+record of WGS-15 can name both a parent and the next of its ring, two names of
+32 bytes each and a tag, which no encoding fits into 64. Values write names
+unpadded; keys are unchanged; the file is session-only, so nothing migrates.
+WGS-24 measures every store figure that follows from the limit and stops for
+the owner if any other stated bound would have to rise. Rejected: a second
+entry for a ring's next, which moves the store's figures for one unit of
+discovery work; changing the records of WGS-15.
 
 A reveal that outruns the memory budget is not designed in this arc. The
 owner expects it only from a world built with huge underground spaces. The owner's
@@ -914,10 +926,10 @@ Arc-level signals; issue acceptance is written during processing.
 
 Order: WGS-1 can land at any time, and WGS-8 as soon as #836 has merged (see
 below). WGS-2, WGS-12, WGS-3, WGS-14, WGS-15, WGS-16, WGS-17, WGS-23, WGS-4,
-WGS-22, WGS-18, WGS-13 and WGS-5 are the critical path, in order; WGS-16,
+WGS-22, WGS-18, WGS-24, WGS-25, WGS-13 and WGS-5 are the critical path, in order; WGS-16,
 WGS-17, WGS-23, WGS-4, WGS-22 and WGS-18 need neither WGS-14 nor WGS-15 and
-can run beside them, WGS-23 can run beside WGS-17, and WGS-22 can run beside
-WGS-4. Each suite
+can run beside them, WGS-23 can run beside WGS-17, WGS-22 can run beside
+WGS-4, and WGS-25 can run beside WGS-24. Each suite
 migration (WGS-9 and WGS-19 to WGS-21, WGS-10, WGS-11) follows the slices
 that give its package function support; WGS-19 to WGS-21 follow WGS-9 in
 order. WGS-6 and WGS-7 follow WGS-5 and are
@@ -927,8 +939,8 @@ function arena is refused with a typed error. Slice identifiers are stable;
 WGS-8 to WGS-11 were added by D-8, WGS-12 and WGS-13 by D-13, WGS-14 by the
 split of WGS-3, WGS-15 by the split of WGS-14, WGS-16, WGS-17 and WGS-18
 by the splits of WGS-4, WGS-19, WGS-20 and WGS-21 by the split of WGS-9, and
-WGS-22 by D-22 and WGS-23 by the first review of WGS-4, and all sit in work
-order, not numeric order.
+WGS-22 by D-22, WGS-23 by the first review of WGS-4, and WGS-24 and WGS-25 by
+the split of WGS-13, and all sit in work order, not numeric order.
 
 Interaction with the shape retirement in flight (#837, then #838, then #836),
 for the manager's ordering:
@@ -1545,17 +1557,74 @@ for the manager's ordering:
   regional snapshots, the render input, Lua; revealing covered air (WGS-13).
 - **Open questions:** `None`; D-17 carries a stop rule on the budgets.
 
+### WGS-24. Store the reveal records and plan a chunk's processing
+
+- **Outcome:** the store of `hetoimasia-terrain-runtime` holds every record a
+  function source's discovery writes, and plans the processing of a chunk and
+  discovery batches over ground its caller supplies.
+- **Scope:** the store component alone, pure. The encoding of the records of
+  a processed and of a wanted chunk, a chunk's obligation, and the link and
+  obligation forms of WGS-15, inside a value of at most 72 bytes (D-19 as
+  amended); a plan that stages one chunk; discovery batches over supplied
+  ground; a typed result naming a chunk whose ground a plan needs and was not
+  given; records read back from the store rebuild the same knowledge and the
+  same unfinished work.
+- **Phase:** 3
+- **Depends on:** WGS-15
+- **Ordering:** `critical path`
+- **Relevant decisions:** D-13, D-14, D-15, D-19
+- **Acceptance signals:** chunks processed through the store, in different
+  orders, end in the knowledge and the wanted chunks the model alone reaches;
+  a plan that needs a chunk not supplied names it and writes nothing; a chunk
+  with no covered air writes nothing; the store read back from its pages
+  answers the same; the pull request reports the stored bytes per revealed
+  chunk, and every store figure that follows from the value limit, measured.
+- **Out of scope:** the service and its loads (WGS-13); the residency model
+  (WGS-25); edits of a function arena (WGS-5).
+- **Open questions:** `None`; D-19 carries the stop rule: if any stated bound
+  of the store other than the value limit would have to rise, the slice stops
+  and brings the measured figure to the owner.
+
+### WGS-25. Let the reveal chain ask for a chunk in the residency model
+
+- **Outcome:** in the residency model of `hetoimasia-terrain`, an arena's
+  reveal chain can ask for one chunk and have it loaded, charged and dropped
+  under the existing budgets.
+- **Scope:** the model alone, pure. A demand for one chunk that belongs to
+  the arena's chain and to no request or view: a wanted chunk above or below
+  revealed air (D-15), or a recorded chunk a comparison needs again (D-14);
+  its admission, its job, its charge at today's figures (D-17, D-20), and
+  what happens to it when the budget is full.
+- **Phase:** 3
+- **Depends on:** WGS-17, WGS-22
+- **Ordering:** `critical path`; can run beside WGS-24
+- **Relevant decisions:** D-14, D-15, D-17, D-19, D-20, D-22
+- **Acceptance signals:** a chain's ask loads its chunk once however many
+  times it is asked; the chunk is charged as any held chunk; a full budget
+  drops chunks as D-17 says and never refuses a request or a view that fits
+  today; an ask for a chunk already held creates nothing.
+- **Out of scope:** the service (WGS-13); the store (WGS-24).
+- **Open questions:** whose share pays for a chunk the chain asks for, and
+  what such a chunk may take as a victim. The slice's draft brings the call
+  to the owner before it is filed.
+
 ### WGS-13. Run the reveal chain when a chunk loads
+
+> Split on 2026-12-12: the store's records and plans went to WGS-24 and the
+> chain's own asks in the residency model to WGS-25. This slice is the
+> service.
 
 - **Outcome:** in the terrain service, bringing a chunk's ground into memory
   for any reason runs the reveal chain, stores what it learns in the edit file
   and advances the knowledge revision.
-- **Scope:** the chain as owner work at each load of a function arena (D-13);
-  loading the chunk above or below that revealed air continues into (D-15);
-  the sideways comparison fetch that is not a load (D-14); the store's records
-  for pockets and their joins; knowledge reads and status over them.
+- **Scope:** the chain as owner work at each load of a function arena (D-13):
+  every chunk that arrives is staged through the store's plan (WGS-24), and
+  batches run with ground from the chunks the arena holds; loading the chunk
+  above or below that revealed air continues into (D-15), and the sideways
+  comparison fetch that is not a load (D-14), both asked for through the
+  residency model (WGS-25); knowledge reads and status over a function arena.
 - **Phase:** 3
-- **Depends on:** WGS-15, WGS-18
+- **Depends on:** WGS-24, WGS-25, WGS-18
 - **Ordering:** `critical path`
 - **Relevant decisions:** D-10, D-12, D-13, D-14, D-15
 - **Acceptance signals:** a view over a cave mouth reveals the cave to its
@@ -1566,8 +1635,7 @@ for the manager's ordering:
   shows the chain asked for the chunks revealed air runs through vertically,
   for sideways neighbours loaded before, and for nothing else; loading a chunk
   with no covered air writes nothing to the edit file; the knowledge revision
-  advances exactly when known space grows; the report states the stored bytes
-  per revealed chunk.
+  advances exactly when known space grows.
 - **Out of scope:** edits (WGS-5); any fog presentation; the player-facing fog
   of war.
 - **Open questions:** `None`; D-17 and D-19 carry stop rules on the budgets
