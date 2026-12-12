@@ -531,7 +531,7 @@ readStepPages = 2 * readLandingPages (maxLevel + 1) - 1
 
 -- | The RAM the read facts of one plan may hold (as a retained continuation of its RAM charge): a read set past it is the typed,
 -- shrinkable 'TxnRamExceeded' of a discovery batch (the work halves). A standalone removal reads at most 'worstEditReads' records
--- and a discovery unit at most 'worstEdgeReads', each 'recordFactBytes' (57 KB and 38 KB): neither can reach it.
+-- and a discovery unit at most 'worstEdgeReads', each 'recordFactBytes' (60 KB and 40 KB): neither can reach it.
 maxReadFactBytes ∷ Int
 maxReadFactBytes = 1024 * 1024
 

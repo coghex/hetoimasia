@@ -11,7 +11,7 @@
 -- == Using it
 --
 -- @
--- plan <- 'planRemoval' env store window tile        -- or 'planNarrowing', 'planDiscovery', 'planMaintenance'
+-- plan <- 'planRemoval' env store window tile        -- or 'planNarrowing', 'planDiscovery', 'planChunk', 'planMaintenance'
 -- case plan of
 --   'Pending' page   -> fetch the page, 'addPage' it to the window, plan again
 --   'PendingProbes' pages -> fetch each page, 'addProbe' it to the window (it may not be a page
@@ -36,6 +36,8 @@
 --   'Planned' p      -> 'admit' p store, write 'planPages', report each outcome with
 --                       'dispatchWrite' and 'completeWrite', then 'publish' (or 'abortTransaction')
 --   'NoWork'         -> nothing to append
+--   'ChunkNeeded' region -> a function source's chunk the environment was not given: supply it and plan
+--                       again; nothing was planned and the store and window are as they were
 --   'Refused' ('Capacity' ('WindowExceeded' _ _ | 'WindowBytesExceeded' _ _ | 'ProbesExceeded' _))
 --                    -> the window outgrew its bounds while the plan read more than one unit of work
 --                       (the pages one maintenance transaction frees, the writes of one batch) needs:
@@ -159,6 +161,7 @@ module Hetoimasia.Terrain.Runtime.Store
   , planRemoval
   , planNarrowing
   , planDiscovery
+  , planChunk
   , planMaintenance
   , WindowRefusal (..)
   , providerAt

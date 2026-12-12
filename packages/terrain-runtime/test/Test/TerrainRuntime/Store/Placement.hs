@@ -258,13 +258,14 @@ boundsSpec = describe "the joint edit's bounds, counted from the one explicit-ed
     minimumRemovalPages `shouldBe` pagesWritten
     (windowNeed, pagesWritten <= maxTxnPages) `shouldBe` (1635136, True)
   it "charges the reads it keeps at no less than the largest mix of them an edit can make" $ do
-    -- an answer's packed bytes: a floor leaves the run's record and the answer itself, and a link, an area and a successor leave one
+    -- an answer's packed bytes: a floor leaves the run's record and the answer itself, and a link, an area and a successor leave one;
+    -- the widest successor is a function source's link (68 bytes: a child naming a born parent and a born next)
     let packed question answer = question + answer + readFactOverheadBytes
         chain = (worstNarrowReads - 3) `div` 3
         floors = packed 24 64 + packed 24 (8 + 64)
         link = packed 52 53
         area = packed 26 (2 + 25 + 57)
-        successor = packed (2 + 52) (2 + 52 + 53)
+        successor = packed (2 + 52) (2 + 52 + 68)
         placement = placeCellReads * floors + 2 * chain * link + 2 * area + 12 * packed 24 64
         narrowing = 3 * floors + 3 * chain * link
     (recordFactBytes, maximum [link, area, successor, packed 24 64]) `shouldBe` (successor, successor)

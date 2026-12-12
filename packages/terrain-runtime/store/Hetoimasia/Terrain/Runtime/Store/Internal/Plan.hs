@@ -89,7 +89,6 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Plan
   , deltaOf
   , planDelta
   , planDeltaWith
-  , storableDeltaWith
   , planDeltaPinned
   , planDeltaMarking
   , planReclaimWith
@@ -124,6 +123,7 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Plan
   , RangeStart (..)
   , rangeRecords
   , rangeFold
+  , recordAllowed
   , refusalToPlan
   ) where
 
@@ -157,6 +157,9 @@ import Hetoimasia.Terrain.Discovery
   , Node (..)
   , headerBytes
   , Integrity
+  , Link (..)
+  , Own (..)
+  , chunkTodoPlausible
   , Provider (..)
   , Record (..)
   , RecordKey (..)
@@ -170,6 +173,7 @@ import Hetoimasia.Terrain.Discovery
   , candidateWrites
   , certificateScratchBytes
   , recordBounds
+  , Ring (..)
   , RunValue (..)
   , Todo (..)
   , maxBatchUpdates
@@ -301,6 +305,10 @@ data Planned
     -- not repeat a proof it carries a fact for. A checkpoint always carries at least one new fact; a window
     -- that cannot hold the plan's edit and one proof is the typed 'WindowExceeded', never a checkpoint.
     Checkpoint !Facts
+  | -- | The plan reached a chunk of a function source's ground the environment was not given: supply that region's chunk
+    -- ('Hetoimasia.Terrain.Discovery.withChunk') and plan again. Nothing was planned or claimed, and the store and the window are
+    -- as they were. Every planner answers so where the model suspends on a chunk, whatever the plan.
+    ChunkNeeded !RegionCoord
   | Refused !PlanRefusal
   deriving stock (Eq, Show)
 
@@ -331,6 +339,8 @@ data InvalidWhy
   | -- | The candidate holds a record this arena's pages cannot encode: an exact cell of a material the arena's palette does not
     -- assign, or air. Nothing was planned.
     UnsupportedRecordKind
+  | -- | A chunk was asked to be planned over a recipe's environment, which has no chunks. Nothing was planned.
+    ChunkOverRecipe
   | -- | #661's operation refused the request (a capacity or an authority overflow).
     DiscoveryRefusal !Refusal
   deriving stock (Eq, Show)
@@ -866,7 +876,7 @@ planRecords bounds cfg ident roots pins staging win0 cls cand = settleAt bounds 
   if authArena base /= siArena ident then refuse (Invalid ForeignArena) else pure ()
   if base /= hAuthority hdr then refuse (Stale (StaleAuthority base (hAuthority hdr))) else pure ()
   -- only a completed closure makes what a closure makes: an edit neither begins nor ends a history that holds one, and passes finished obligations but makes none
-  if hRebuilt next /= hRebuilt hdr || hConsumed next > hConsumed hdr || any (not . storableDelta palette) (dlWrites cand) || any (not . madeHere next) (dlWrites cand) then refuse (Invalid UnsupportedRecordKind) else pure ()
+  if hRebuilt next /= hRebuilt hdr || hConsumed next > hConsumed hdr || any (not . storableDelta palette) (dlWrites cand) || any (not . madeHere next) (dlWrites cand) || any (not . heldBy next) (dlWrites cand) then refuse (Invalid UnsupportedRecordKind) else pure ()
   if dlUpdates cand > maxBatchUpdates then refuse (Invalid (TooManyUpdates (dlUpdates cand))) else pure ()
   expected ← maybe (refuse (Invalid RevisionArithmetic)) pure (nextAuthority base (dlTerrain cand) (dlKnowledge cand))
   if hAuthority next /= expected then refuse (Invalid InconsistentRevisions) else pure ()
@@ -1266,15 +1276,27 @@ nextAuthority (Authority arena (Revision c) (Revision k) (Revision s)) terrain k
   s' ← bumpWord s
   Just (Authority arena (Revision c') (Revision k') (Revision s'))
 
--- | Whether this format can hold one write of a delta: its key, and the record it writes. A deletion under a key this format has
--- no kind for is refused as a write is, and a record of a form it has none for is refused by its form before it is encoded.
+-- | Whether this format can hold one write of a delta: the record it writes has a form with this palette ('storableRecord'). Every
+-- kind of key has one, and so every deletion.
 storableDelta ∷ Palette → (RecordKey, Maybe Record) → Bool
-storableDelta palette = storableDeltaWith (storableRecord palette)
+storableDelta palette (_, mr) = maybe True (storableRecord palette) mr
 
--- | 'storableDelta' with the check that encodes a record given: the check is reached only for a key this format has and a record
--- of a form it has.
-storableDeltaWith ∷ (Record → Bool) → (RecordKey, Maybe Record) → Bool
-storableDeltaWith encodes (key, mr) = storableKey key && maybe True (\r → storableForm r && encodes r) mr
+-- | Whether the version a delta leads to can hold a function source's record one of its writes leaves, by the rule its reads hold every
+-- record to ('recordAllowed'): no plan publishes such a record its own reader would refuse, as one naming a void born after the version
+-- that holds it, or any of them in a history that holds a closure. A deletion leaves nothing to hold. The writes of the other kinds are
+-- held as they were before a function source's records were stored.
+heldBy ∷ Header → (RecordKey, Maybe Record) → Bool
+heldBy next (key, mr) = case mr of
+  Just record | functionSourceRecord record → recordAllowed next key record
+  _ → True
+  where
+    functionSourceRecord = \case
+      RecLink _ _ → True
+      RecOwed _ _ → True
+      RecChunkTodo _ → True
+      RecProcessed _ → True
+      RecWanted → True
+      _ → False
 
 -- | Whether the history a delta leads to can hold what one of its writes names that only a closure makes.
 madeHere ∷ Header → (RecordKey, Maybe Record) → Bool
@@ -1829,7 +1851,14 @@ recordAllowed hdr key record = keyOk && recordOk
       RecArea _ node → nodeOk node && (case node of RebuiltNode {} → True; _ → False)
       -- a closure finishes an obligation and leaves it until the head passes it
       RecTodo (Todo _ 0) → hRebuilt hdr
+      -- a function source's records: never a closure's history's, and every void they name born no later than the version
+      RecLink link ring → functionOnly && all nodeOk (maybe [] pure (ringNext ring) <> case link of LinkChild parent → [parent]; LinkRoot _ → [])
+      RecOwed own first → functionOnly && nodeOk first && (case own of OwnChunk todo → chunkTodoPlausible todo; _ → True)
+      RecChunkTodo todo → functionOnly && chunkTodoPlausible todo
+      RecProcessed _ → functionOnly
+      RecWanted → functionOnly
       _ → True
+    functionOnly = not (hRebuilt hdr)
     generation made = made > Revision 0 && made <= authContent (hAuthority hdr)
 
 -- | Whether a region's mark is present, through a window of the committed or pinned roots: a mark, a confirmed absence (no explicit edit
@@ -1962,7 +1991,7 @@ rangeFold win hdr rootFor tree start limit step initial = do
       pure (False, maybe (encodeKey k) fst (mfilter (isRecord . fst) floorAt))
   -- one entry past the limit is walked to, for the runs tree: it is only checked against the last record handed to the step
   let wanted = if limit <= 0 then 0 else if tree == TreeRuns then limit + 1 else limit
-  -- the links end at the first region's mark: the marks are the store's own and no logical record
+  -- the links, and the chunks' records after them, end at the first region's mark: the marks are the store's own and no logical record
   (Scan _ _ folded, _) ← runM (foldKeys tree (fmap Disk (rootFor tree)) strict from (if tree == TreeOrder then Just (BS.singleton (areaTag + 1)) else if tree == TreeLinks then Just (BS.singleton markTag) else Nothing) wanted entry (Scan 0 Nothing initial)) (newEdit 0 win)
   Right folded
   where
@@ -2017,22 +2046,46 @@ providerFor win hdr rootFor =
   where
     answer asked = either (const (Unavailable asked)) (maybe Absent Found)
 
--- | The record of the least key above a key: the record trees hold the record kinds in the order of their keys.
+-- | The record of the least key above a key. Each kind of record is one span of key bytes of one tree ('kindSpans'); the spans are
+-- read in the order of 'RecordKey', so a scan passes from one kind to the next whichever tree holds it.
 nextAfter ∷ Window → Header → (TreeId → Maybe PageNo) → Maybe RecordKey → Either Stop (Maybe (RecordKey, Record))
-nextAfter win hdr rootFor after = go (maybe [(TreeRuns, False, BS.empty)] (\k → [(treeOfKey k, True, encodeKey k)]) after <> later)
+nextAfter win hdr rootFor after = go (maybe (map (False,) kindSpans) (\k → (True, (treeOfKey k, encodeKey k, spanEnd k)) : map (False,) (drop (spanIndex k + 1) kindSpans)) after)
   where
-    later = [(t, False, if t == TreeOrder then BS.singleton areaTag else BS.empty) | t ← [TreeRuns, TreeLinks, TreeTodo, TreeOrder], maybe (t /= TreeRuns) ((< t) . treeOfKey) after]
     go [] = Right Nothing
-    go ((tree, strict, from) : rest) = do
+    go ((strict, (tree, from, end)) : rest) = do
       (found, _) ← runM (ceilKey tree strict (fmap Disk (rootFor tree)) from) (newEdit 0 win)
       case found of
         Nothing → go rest
-        -- the regions' marks sort after every link: the last link has passed, and they are the store's own
-        Just (k, _) | tree == TreeLinks, isMarkKey k → go rest
+        -- past the span: this kind has no record left
+        Just (k, _) | maybe False (k >=) end → go rest
         Just (k, _) → do
           key ← maybe (Left (Contradiction tree)) Right (decodeKey tree k)
           record ← lookupRecord win hdr rootFor key >>= maybe (Left (Contradiction tree)) Right
           Right (Just (key, record))
+    spanEnd k = let (_, _, end) = kindSpans !! spanIndex k in end
+
+-- | The span of key bytes each kind of logical record takes, in the order of 'RecordKey': the tree, the least key and the key past the
+-- last (none for a tree the kind has alone). The links tree holds the nodes, then the processed chunks, the wanted ones and the regions' marks,
+-- which are the store's own; the boundary order holds its areas past every boundary.
+kindSpans ∷ [(TreeId, ByteString, Maybe ByteString)]
+kindSpans =
+  [ (TreeRuns, BS.empty, Nothing)
+  , (TreeLinks, BS.empty, Just (BS.singleton processedTag))
+  , (TreeTodo, BS.empty, Nothing)
+  , (TreeOrder, BS.singleton areaTag, Just (BS.singleton (areaTag + 1)))
+  , (TreeLinks, BS.singleton processedTag, Just (BS.singleton wantedTag))
+  , (TreeLinks, BS.singleton wantedTag, Just (BS.singleton (wantedTag + 1)))
+  ]
+
+-- | The span of a key's kind in 'kindSpans'.
+spanIndex ∷ RecordKey → Int
+spanIndex = \case
+  KeyRun _ _ → 0
+  KeyLink _ → 1
+  KeyTodo _ → 2
+  KeyArea _ → 3
+  KeyProcessed _ → 4
+  KeyWanted _ → 5
 
 -- | The area that holds a tile. Two that hold it contradict each other.
 areaOf ∷ Window → Header → (TreeId → Maybe PageNo) → TileCoord → Either Stop (Maybe Area)
