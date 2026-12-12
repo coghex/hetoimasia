@@ -554,17 +554,22 @@ familySpecs = describe "huge families" $ do
       (n, map reportCost (fnRigReports end)) `shouldSatisfy` (all (\(reads', writes, bytes) → reads' <= limitInspectedRecords defaultDiscoveryLimits && writes <= limitDeltaRecords defaultDiscoveryLimits && bytes <= limitDeltaBytes defaultDiscoveryLimits) . snd)
   it "allocates alike for short and long histories" $ do
     -- the library's work alone: no check of the driver's runs inside the measurement, but the drain
-    -- must end with the queue empty; the same work is checked in full outside it
+    -- must end with the queue empty; the same work is checked in full outside it. Every repetition
+    -- reads its input through IO and forces its own edits and drain, so none reuses another's result.
     let edits = familyEdits (2 ^ (60 ∷ Int))
-        work rig = evaluate (retainedBytes (fnRigRetained (drainFnRigUnchecked fullAllowance (foldl (\r c → editFnRigUnchecked fullAllowance c r) rig edits))))
+        work ref = do
+          rig ← readIORef ref
+          evaluate (retainedBytes (fnRigRetained (drainFnRigUnchecked fullAllowance (foldl (\r c → editFnRigUnchecked fullAllowance c r) rig edits))))
         checkedWork rig = drainFnRig fullAllowance (foldl (\r c → fst (editFnRigChecked fullAllowance c r)) rig edits)
         base = newFnRig (limitsWith 64) (rampFamily (2 ^ (60 ∷ Int)))
         shortRig = fnWithHistory 100 base
         longRig = fnWithHistory 100000 base
     _ ← evaluate (retainedBytes (fnRigRetained shortRig) + retainedBytes (fnRigRetained longRig))
     forM_ [shortRig, longRig] $ \rig → fnCompareDrained (checkedWork rig) `shouldBe` []
-    short ← allocatedBy (repeatN 20 (work shortRig))
-    long ← allocatedBy (repeatN 20 (work longRig))
+    shortRef ← newIORef shortRig
+    longRef ← newIORef longRig
+    short ← allocatedBy (repeatN 20 (work shortRef))
+    long ← allocatedBy (repeatN 20 (work longRef))
     putStrLn ("allocation, 20 repetitions, history 100 runs: " <> show short <> " B; history 100000 runs: " <> show long <> " B")
     sameCost "history" short long
   where

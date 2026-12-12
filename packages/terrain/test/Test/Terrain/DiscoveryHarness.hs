@@ -877,13 +877,16 @@ editRaw provider allow cell rig =
     Right (EditSuspended k) → (rig, EditSuspendedOn k)
     Right (Staged c) → case applyCandidate c (fnRigRetained rig) of
       Left e → violation rig ("the removal of " <> show cell <> ": apply refused " <> show e)
+      Right retained'
+        | hTail (retainedHeader retained') /= hTail header + 1 →
+            violation rig ("the removal of " <> show cell <> " was applied without exactly one obligation")
       Right retained' →
         let removals' = fnRigRemovals rig <> [cell]
             tail' = hTail (retainedHeader retained')
          in ( rig
             { fnRigRetained = retained'
             , fnRigRemovals = removals'
-            , fnRigQueued = fnRigQueued rig <> [if tail' > hTail header then Just (tail' - 1) else Nothing]
+            , fnRigQueued = fnRigQueued rig <> [Just (tail' - 1)]
             , fnRigOracle = fnRigOracle rig <> [fnOracleKnownVoid (fnRigScene rig) removals' (last (fnRigOracle rig))]
             , fnRigReports = candidateReport c : fnRigReports rig
             }
