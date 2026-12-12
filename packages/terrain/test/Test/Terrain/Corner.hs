@@ -513,6 +513,13 @@ keyQuerySpec = describe "point and ray queries of a key" $ do
       `shouldBe` Just (1 / 4, V3 (1 / 4) (1 / 2) (1 / 4), Enters, Just (TopFace, V3 1 1 1))
     -- The two wedges touch at one point of the base, which a ray touches and does not enter.
     fmap hitContact (castFrom key (V3 (1 / 2) (1 / 2) 1) (V3 0 0 (-1))) `shouldBe` Just Grazes
+  it "see no surface on the internal cut of a three-high mask, whichever diagonal it follows" $
+    -- The centre of the square lies on the crease of 7 and 13 (x = y) and of 11 and 14 (x + y = 1).
+    forM_ [7, 11, 13, 14] $ \value → do
+      let key = occupied value
+          onCut = V3 (1 / 2) (1 / 2) (1 / 4)
+      classifyKeyPoint key onCut `shouldBe` Interior
+      hitSummary (castFrom key onCut (V3 0 0 1)) `shouldBe` Just (0, onCut, StartsInside, Nothing)
   it "meet each corner key exactly where the union of its pieces is met, from the first parameter" $
     take
       5
