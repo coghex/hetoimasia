@@ -2112,9 +2112,45 @@ dropped and those now cancelling). A failure also drops the callers waiting for 
 no live job loads after it, a view's region going into `viewFailed`; a view's interest that
 only explicit work still loads the chunk for is dropped and its region pending, not failed; a commit reports the owners left asking for something neither held
 nor loaded, chunk included, and leaves a held chunk as it is. A held chunk is kept by an
-interest that asked for it (a view's against camera work only) and by a live (waiting, queued
-or running) asking job, and by nothing else: a region may hold its chunk and no detail, listed by `modelRegions` with an empty
+interest that asked for it (a view's or a reveal chain's against camera work only) and by a live
+(waiting, queued or running) asking job, and by nothing else: a region may hold its chunk and no detail, listed by `modelRegions` with an empty
 coverage and charged the chunk alone. Holds, handoffs and edits keep detail, never a chunk.
+
+**The reveal chain's asks.** An arena incarnation's reveal chain is a third owner of
+interests (`OwnerChain`), beside a request and a view: it asks for chunks nobody else asked
+for, such as the chunk above or below revealed air. It holds at most one interest in a
+region, covering no cell and asking for the region's chunk. `AskChunk arena region` is one
+admission unit, decided at once, as a view's demand for that region would be whose cells are
+all resident and which asks for the chunk: where that demand would only gain its interest (the
+chunk is held, or camera work loads it), the chain gains its interest and no job is created;
+otherwise it gets a job that loads the chunk and no cell, at that job's charges (the chunk
+figure in the resident bank, 256 and the chunk figure in staging). Its interest record is
+charged 64 bytes of staging, and a held chunk is charged once at the bytes reported, whoever
+asked. In every rule the chain's interest is treated as a view's: it is camera work, held inside
+the camera's share of the resident and staging banks, it waits only on camera work, an ask takes
+only victims nothing keeps (never a region or a chunk a view or another ask keeps), and it is
+dispatched as camera work. Unlike a view it stores no pending demand and no description: an ask
+that does not fit now is busy, naming what a camera region's admission would name, and changes
+nothing. Asking again while the chain holds the ask is accepted and changes nothing but the event
+clock, whatever came to load the chunk since. An ask under a chunk figure of zero is
+`Invalid (ChunksDisabled ...)`, one for an unsupported region `Invalid (UnsupportedRegion ...)`,
+one for an unknown or retiring arena is stale as a camera demand for it is, and one for a chunk
+on its way out is `Busy (RegionEvicting ...)` while its region is released whole and
+`Busy (ChunkEvicting ...)` while its chunk alone is. Under every `Limits` in which a one-region
+camera description that asks for its chunk is admitted into an otherwise empty model, an ask is
+admitted into one: it needs no more of any bank or share.
+
+The chain holds an ask exactly while the region's chunk is held and not being released, or live
+camera work loads it. A step that leaves an ask with neither drops it: an explicit admission that
+takes the chunk, alone or with its region; a failure of the job that loaded it while the chunk is
+still not held, with no live job left loading it (the chain is among the failed owners,
+`JobFailedFor`) or only explicit work (it is not); and a commit that supersedes the work it waited
+on. A failure while the chunk is already held, or while other camera work still loads it, keeps
+the ask. Every step lists the asks it dropped, by arena and region, in `reportChainDropped`;
+nothing becomes pending. `ReleaseChunkAsk arena region` drops the ask and reports the jobs that
+leaves unneeded, as a withdrawal does, and releasing an ask the chain does not hold changes nothing
+but the clock; `RetireArena` withdraws the arena's asks with its other demand. Neither is listed in
+`reportChainDropped`. The terrain service sends neither event yet.
 
 ### Content revisions
 
@@ -2165,8 +2201,8 @@ transition is held to them:
   work less one region record for each region in which it reserves one (the record is
   charged once); and the held chunks its live asking jobs keep;
 * what the camera side uses of the staging bank within the camera share
-  (`CameraStagingOverShare`): view descriptions, view interests, hold records and
-  camera work's scratch and chunk staging.
+  (`CameraStagingOverShare`): view descriptions, the interests of views and reveal
+  chains, hold records and camera work's scratch and chunk staging.
 
 An admission (`planAdmission`) and a hold (`AcquireHold`) are tested against the state
 they would produce (`chargeCheck`) and are busy if it would break a rule; an owner's
@@ -2200,8 +2236,9 @@ arena retiring until it is released.
 A resident region may be chosen as a victim only when it has no interest, no hold
 (borrower or publication pin; a copied hold protects nothing), no job, no unsettled changes and no handoff in
 flight, and its arena is live. The one exception is for explicit requests: a region
-only a camera view has an interest in may be taken (the interest is dropped and the
-view's demand for it is pending again), because camera work is best effort. A whole
+only camera views or reveal chains have an interest in may be taken (the interest is
+dropped, a view's demand for it is pending again and a chain's ask is reported dropped),
+because camera work is best effort. A whole
 victim gives up its detail and its chunk together. A chunk nothing keeps is a candidate to go
 alone wherever its region is not taken whole: a region an admission names, a region whose
 detail is kept, a region with a chunk and no detail. Candidates, whole and alone, are taken in
@@ -2233,7 +2270,7 @@ demand.
 ### Arena retirement
 
 `RetireArena` takes an incarnation the owner supplies. It withdraws that
-incarnation's requests, interests and camera demand; its resident (held chunks included), staging and
+incarnation's requests, interests, camera demand and its reveal chain's asks; its resident (held chunks included), staging and
 retained-edit charges become releasable only after its in-flight jobs, borrowers,
 pins and handoffs acknowledge, and after the owner has reported the release of every
 region of it that was committed as another admission's victim (that credit funds the
