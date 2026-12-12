@@ -66,7 +66,7 @@ import Control.Concurrent.STM
 import Control.Exception (Exception)
 import Control.Monad (forM_, unless, when)
 import Data.List (sortOn)
-import Data.Maybe (fromMaybe)
+import Data.Maybe (fromMaybe, isJust)
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import Data.Text (Text)
@@ -78,7 +78,7 @@ import Hetoimasia.Terrain.Palette (Palette)
 import qualified Hetoimasia.Terrain.Residency as R
 import Hetoimasia.Terrain.Residency (ArenaId, RequestId, Revision (..))
 import Hetoimasia.Terrain.Resident (Resident)
-import Hetoimasia.Terrain.Runtime.Internal.Chain (chainPlanValid)
+import Hetoimasia.Terrain.Runtime.Internal.Chain (chainCommitted, chainPlanValid)
 import Hetoimasia.Terrain.Runtime.Internal.Core
 import Hetoimasia.Terrain.Runtime.Internal.Receipts (settleSlot)
 import Hetoimasia.Terrain.Runtime.Internal.Types
@@ -244,6 +244,8 @@ decide svc credit dec = do
                 pure LostToEnd
           ForBatch → do
             commitStore Nothing []
+            -- a plan of a function arena's reveal chain: its staging and what is known of the wanted chunks change with the store
+            when (fmap slotWork (stateSlot st) == Just SlotDiscovery && isJust (arenaGenerator arena)) (chainCommitted svc aid)
             -- a published maintenance transaction is the prerequisite its arena's other work waited for, once there is room for an edit
             when (maybe False ((`elem` [SlotReclaim, SlotAbandon]) . slotWork) (stateSlot st) && not (upkeepOwed (decNext dec))) $
               modifySt svc (\s → s {stateNeedsMaintenance = Set.delete aid (stateNeedsMaintenance s)})
@@ -382,7 +384,7 @@ decide svc credit dec = do
         _ → Nothing
     -- the slot ends with the publication, and its credits return in the same transaction
     slotDone internal = do
-      forM_ credit $ \g → modifyTVar' (serviceEditBank svc) (releaseCredit g)
+      forM_ credit (returnCredit svc)
       modifySt svc $ \s →
         s
           { stateSlot = Nothing

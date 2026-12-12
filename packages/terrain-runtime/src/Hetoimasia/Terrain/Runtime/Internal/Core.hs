@@ -45,6 +45,7 @@ module Hetoimasia.Terrain.Runtime.Internal.Core
   , permittedWhilePaused
   , readmitSTM
   , releaseCredit
+  , returnCredit
   , admitting
   , admit
   , admitRead
@@ -2572,6 +2573,13 @@ readmitSTM svc rid = do
                 R.ContractFailure why → do
                   recordDefect svc (AccountingDefect (Text.pack (show why)))
                   terminate svc rid (Failed (HostFailure (Text.pack ("resubmission: " <> show why))))
+
+-- | Return a grant to the edit bank ('releaseCredit') and move the credit epoch, so a chain whose read waits for a credit tries
+-- again.
+returnCredit ∷ Service → Grant → STM ()
+returnCredit svc g = do
+  modifyTVar' (serviceEditBank svc) (releaseCredit g)
+  modifySt svc (\st → st {stateCreditEpoch = stateCreditEpoch st + 1})
 
 -- | Give a grant back: its staging and control, and its cache entries (unpinned, then dropped).
 releaseCredit ∷ Grant → Admission → Admission

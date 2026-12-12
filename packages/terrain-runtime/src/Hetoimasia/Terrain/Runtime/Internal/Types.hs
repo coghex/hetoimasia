@@ -159,6 +159,7 @@ module Hetoimasia.Terrain.Runtime.Internal.Types
   , ChainWork (..)
   , ChainMark (..)
   , ChainBound (..)
+  , ChainWait (..)
   , Closure (..)
   , arenaAuthority
   , arenaRevision
@@ -1561,19 +1562,26 @@ data ChainWork = ChainWork
   }
   deriving stock (Eq, Show)
 
--- | What a piece of work that could not go on depends on: room (an ask that was busy or dropped, a plan refused at a limit, a
--- read with no pin to spare), or only the arena's own state (a chunk or an analysis that failed, a plan that had nothing to
--- do, a read that failed).
-data ChainBound = BoundByRoom | BoundByArena
+-- | The resource that refused a piece of work, which it waits on being returned: a reader's pin (a plan a reader blocks),
+-- residency room (an ask that was busy or that the model dropped), the edit bank's credits (a read of the wanted chunks that
+-- could not reserve its pin), or nothing beyond the arena's own state (a plan refused at a limit of its store, a chunk or an
+-- analysis that failed, a plan with nothing to do, a read that failed).
+data ChainBound = BoundByArena | BoundByPin | BoundByRoom | BoundByCredit
   deriving stock (Eq, Show)
 
--- | The state a piece of work could not go on in. 'ChainAt' is the arena's committed store version and oldest pin, its pause
--- conditions and its chunk epoch; for work bound by room, also the service's room epoch and the count of what holds the edit
--- bank's credits (pinned reads, their deliveries and the slot); and the serial it was recorded at, from 'stateNextCall'. The
--- chain tries again when any part but the serial moves ('markHolds'). 'ChainNeedsAnalysis' waits only for room for an analysis
--- (its turn at the two, and fewer than two in the service).
+-- | What a mark waits on beyond the arena's own state, as it was when recorded: nothing more; the arena's oldest pin (which only
+-- a release moves while the blocking pin is held: a new pin is never older); the room epoch, moved only by returns of residency
+-- room; or the credit epoch, moved only by returns of edit-bank credits.
+data ChainWait = WaitArena | WaitPin !(Maybe Word64) | WaitRoom !Word64 | WaitCredit !Word64
+  deriving stock (Eq, Show)
+
+-- | The state a piece of work could not go on in. 'ChainAt' is the arena's committed store version, its pause conditions and
+-- its chunk epoch (the changes of requirement 6: a commit, a pause's end, a chunk that arrived or left); the resource it waits on
+-- being returned; and the serial it was recorded at, from 'stateNextCall'. The chain tries again when any part but the serial
+-- moves ('markHolds'): a change of the arena, or a return of the resource that refused it, never another's taking of anything.
+-- 'ChainNeedsAnalysis' waits only for room for an analysis (its turn at the two, and fewer than two in the service).
 data ChainMark
-  = ChainAt !Word64 !(Maybe Word64) ![Condition] !Word64 !(Maybe (Word64, Int)) !Word64
+  = ChainAt !Word64 ![Condition] !Word64 !ChainWait !Word64
   | ChainNeedsAnalysis
   deriving stock (Eq, Show)
 
@@ -1961,6 +1969,9 @@ data St = St
   , -- | Moved by every model event that may have returned room ('freesCapacity'): a chain that could not go on for want of room
     -- tries again after it moves. Written by the owner only; never reset.
     stateRoomEpoch ∷ !Word64
+  , -- | Moved by every return of an edit-bank credit ('returnCredit'), in the transaction that returns it: a chain whose read
+    -- could not reserve its pin tries again after it moves. Never reset.
+    stateCreditEpoch ∷ !Word64
   , -- | For each region whose chunk has arrived and is not yet published, the dispatched jobs that have taken it. Written by the
     -- owner (a job takes the chunk, or ends) and by the transaction that lets go of a call after the close; the chunk is discarded
     -- when the last of them ends without publishing it.
@@ -2031,6 +2042,7 @@ initialState config limits =
     , stateAnalysisWaiting = []
     , stateChains = Map.empty
     , stateRoomEpoch = 0
+    , stateCreditEpoch = 0
     , stateTakers = Map.empty
     , stateNextSource = 1
     , stateNextCall = 0

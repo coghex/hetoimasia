@@ -174,11 +174,16 @@ retireBackedSTM svc = do
   st <- readSt svc
   forM_ (Map.elems (stateGathers st)) $ \task → modifyTVar' (serviceEditBank svc) (releaseCredit (gatherGrant task))
   let holdsJob = maybe False (slotHoldsJob . slotRun) (stateSlot st)
+      -- forced here: the slot is kept in a strict field of a lazy 'Just', and no step of the owner follows to force it, so
+      -- a thunk would keep the whole original task (its planner and the ground it holds) alive
+      !kept = case stateSlot st of
+        Just task | holdsJob → let !task' = detached task in Just task'
+        _ → Nothing
   unless holdsJob $ forM_ (stateSlot st >>= slotCredit) $ \g → modifyTVar' (serviceEditBank svc) (releaseCredit g)
   modifySt svc $ \s →
     s
       { stateGathers = Map.empty
-      , stateSlot = if holdsJob then fmap detached (stateSlot s) else Nothing
+      , stateSlot = kept
       , stateOpens = Map.empty
       , stateCompiling = Nothing
       , stateLoadJobs = Map.empty
@@ -1937,8 +1942,6 @@ publishSlot svc task tid plan = do
             case verdict of
               Right (Committed authority) → do
                 forM_ switching $ \rid → probe svc (PointCommitted rid (D.authContent authority))
-                -- a plan of a function arena's reveal chain committed: its work ends
-                when (slotWork task == SlotDiscovery && isJust (arenaGenerator arena)) (atomically (chainCommitted svc aid))
                 when (slotWork task == SlotDiscovery) (probe svc (PointDiscoveryCommitted (slotArena task)))
               Right Checkpointed → forM_ (removalOf (slotWork task)) $ \rid → probe svc (PointCheckpointed rid (slotArena task))
               Right LostToEnd → pure ()
