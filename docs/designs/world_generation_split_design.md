@@ -30,7 +30,7 @@ concrete precondition
 - [x] WGS-9. Keep the read, change and resident-detail examples that matter on function ground — [#875]
 - [x] WGS-19. Move the discovery harness and the first discovery examples onto function ground — [#890]
 - [x] WGS-27. Remove, narrow and replace a cell over function ground — [#909]
-- [ ] WGS-20. Move the read examples onto function ground
+- [x] WGS-20. Move the read examples onto function ground — [#912]
 - [ ] WGS-28. Move the retained-change examples onto function ground
 - [ ] WGS-29. Move the resident-detail examples onto function ground
 - [ ] WGS-30. Move the discovery examples about narrowed cells onto function ground
