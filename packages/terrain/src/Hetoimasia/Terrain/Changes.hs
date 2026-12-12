@@ -144,7 +144,7 @@ import Control.Monad (guard)
 import Control.Monad.ST (ST, runST)
 import Data.Bits (complement, (.&.))
 import Data.Int (Int64)
-import Data.List (find)
+import Data.List (find, sortOn)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe, isNothing)
 import Hetoimasia.Terrain.Cell
@@ -434,13 +434,18 @@ data ReplaceOutcome = ReplaceOutcome
 -- keeps the source's own identifier for its material. Over a function source it
 -- answers the 'GroundFailure' a read of a tile it names meets instead (see the
 -- module header); a malformed request reads no ground, and a request with a
--- stale observation that also lacks a chunk may answer either.
+-- stale observation that also lacks a chunk may answer either. It reads the
+-- tiles it names in ascending tile order, so their order changes neither the
+-- outcome nor the failure it names.
 replaceCells ∷ Ground g ⇒ ChangeLimits → g → [CellReplacement] → Changes → Answer g (Either ReplaceError ReplaceOutcome)
 replaceCells limits ground entries changes = readingGround ground $ \cellOf → case resolveReplacementsOver declared entries of
   Nothing → pure (Left InvalidReplacement)
-  Just resolved → do
-    -- Every observation is read against the value passed in, never against
-    -- a partly applied one, so the entries are a set.
+  Just given → do
+    -- The entries in tile order, so a failure of the ground is the same
+    -- whatever order the request gives them in. Every observation is read
+    -- against the value passed in, never against a partly applied one, so the
+    -- entries are a set.
+    let resolved = sortOn replaceTile given
     currents ← traverse (cellOf changes . replaceTile) resolved
     if or (zipWith (observationStaleOver declared) resolved currents)
       then pure (Left StaleReplacement)

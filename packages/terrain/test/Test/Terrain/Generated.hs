@@ -597,12 +597,15 @@ editsSpec = describe "edits of held ground" $ describe (gName shaped) $ do
     let removal h = fmap (\o → removedIntervals (removeResult o) (col 0 0)) <$> removeCell limitless h (tile 0 0 5) emptyChanges
         narrowing h = fmap (`replacementRuns` col 0 0) <$> narrowCell limitless h (tile 0 0 10) (grass 15) (mask 7) emptyChanges
         replacing entries h = fmap (\o → (exactRuns (replaceResult o) (col 0 0), removedIntervals (replaceResult o) (col 16 0))) <$> replaceCells limitless h entries emptyChanges
+        pairEntries = [CellReplacement (tile 0 0 4) dirt moss, CellReplacement (tile 16 0 4) dirt Air]
         one h = replacing [CellReplacement (tile 0 0 3) dirt moss] h
-        two h = replacing [CellReplacement (tile 0 0 4) dirt moss, CellReplacement (tile 16 0 4) dirt Air] h
+        two h = replacing pairEntries h
     onHeld shaped [] $ \h → do
       removal h `shouldBe` Left (ChunkNeeded near)
       narrowing h `shouldBe` Left (ChunkNeeded near)
       one h `shouldBe` Left (ChunkNeeded near)
+      -- the pair names the same chunk in either order
+      (two h, replacing (reverse pairEntries) h) `shouldBe` (Left (ChunkNeeded near), Left (ChunkNeeded near))
     onHeld shaped [(0, 0, 0)] $ \h → do
       removal h `shouldBe` Right (Right [rng 5 6])
       narrowing h `shouldBe` Right (Right [(rng 10 11, ReplaceMask (mask 7))])
