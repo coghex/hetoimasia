@@ -53,6 +53,7 @@ module Hetoimasia.Terrain.Runtime.Backed.Txn
   , runPhaseName
   , runDraining
   , runTicket
+  , detach
   , Progress (..)
   , Done (..)
   , advance
@@ -64,6 +65,7 @@ import Control.Exception (evaluate)
 import Data.Text (Text)
 import qualified Data.Text as Text
 import Data.Word (Word64)
+import Hetoimasia.Terrain.Coordinate (RegionCoord)
 import Hetoimasia.Terrain.Runtime.Backed.Backend
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Service
   ( Backing
@@ -171,6 +173,16 @@ runTicket (Run phase) = case phase of
   Written {} → Nothing
   Over → Nothing
 
+-- | The run with only the job it holds: a run fetching a page for its planner keeps the page's ticket, draining, and drops the
+-- planner (and whatever the planner holds). For the owner's terminal step, which keeps a run only for the job the storage service
+-- drains.
+detach ∷ Run → Run
+detach (Run phase) = case phase of
+  Fetching _ _ _ (Just ticket) → Run (Draining Nothing ticket Nothing)
+  Fetching {} → Run Over
+  Planning _ → Run Over
+  _ → Run phase
+
 -- | Whether the run has been cancelled and waits for its job to drain.
 runDraining ∷ Run → Bool
 runDraining (Run phase) = case phase of
@@ -217,6 +229,9 @@ data Done
     Aborted !Handling
   | -- | Cancelled by the owner, and drained: no job, claim or buffer remains.
     Drained
+  | -- | The plan needs the ground of this chunk of a function source, which it was not given: nothing was planned or admitted.
+    -- Only a reveal chain's plan over a function arena reads ground; the chain supplies the chunk and plans again.
+    NeedsChunk !RegionCoord
   deriving stock (Eq, Show)
 
 -- | The store, forced, with the run's new state.
@@ -259,6 +274,7 @@ advance io closing store (Run phase) = case phase of
     (_, Protocol.NeedMaintenance) → done store MaintenanceFirst
     (_, Protocol.Replan) → done store Remake
     (_, Protocol.Refuse refusal _) → done store (Aborted (classifyPlanRefusal refusal))
+    (_, Protocol.Stuck (Protocol.ChunkUnsupplied region)) → done store (NeedsChunk region)
     (_, Protocol.Stuck why) → done store (Aborted (defect ("the planner protocol stalled: " <> show why)))
   -- a read in flight with no page left to ask for cannot be built
   Fetching _ _ [] (Just _) → done store (Aborted (defect "a read was in flight with no page left to fetch"))

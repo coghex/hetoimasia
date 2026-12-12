@@ -218,13 +218,16 @@ data PlanIdentity = PlanIdentity
 
 -- | What publishing the plan changes for the later owner: terrain (the content
 -- revision), knowledge (the knowledge revision), or frontier or maintenance only
--- (the store revision), with the authority once published.
+-- (the store revision), with the authority once published, and the net change of the store's wanted chunks.
 data Effects = Effects
   { effTerrain ∷ !Bool
   , effKnowledge ∷ !Bool
   , effFrontier ∷ !Bool
   , effAuthority ∷ !Authority
   , effVersion ∷ !Word64
+  , -- | Wanted records the plan writes less those it deletes. A want is written only where none is ('wantChunk') and deleted only
+    -- where one is (a chunk's staging), so this is the change of how many the store holds. Zero for any plan but discovery's.
+    effWanted ∷ !Int
   }
   deriving stock (Eq, Show)
 
@@ -1196,9 +1199,17 @@ finishPlan ident cls kind base next' cand pages measure expected version' =
           , effFrontier = not (dlTerrain cand) && not (dlKnowledge cand)
           , effAuthority = expected
           , effVersion = version'
+          , effWanted = sum (map wantedChange (dlWrites cand))
           }
     , plMeasure = measure
     }
+
+-- | A write's change of the wanted chunks: one more, one fewer, or none.
+wantedChange ∷ (RecordKey, Maybe Record) → Int
+wantedChange = \case
+  (KeyWanted _, Just _) → 1
+  (KeyWanted _, Nothing) → -1
+  _ → 0
 
 -- | Number and encode a plan's new pages, one at a time.
 assign ∷ StoreIdentity → Edit → [Maybe Ref] → [PageNo] → P ([(PageNo, ByteString)], [Maybe PageNo], [PageNo])
@@ -1805,7 +1816,7 @@ reclaimWith bounds cfg ident roots pins oldest win0 = case reclaimM of
           , plKind = KindReclaim
           , plPages = encoded
           , plNext = next'
-          , plEffects = Effects False False True expected version'
+          , plEffects = Effects False False True expected version' 0
           , plMeasure = measure
           }
 
@@ -2309,7 +2320,7 @@ planWriteProbe bounds cfg ident roots pins pages win0 = settleAt bounds fp win $
           , plKind = KindWriteProbe
           , plPages = [(pg, writeProbePattern pg) | pg ← free]
           , plNext = roots
-          , plEffects = Effects False False False authority (rVersion roots)
+          , plEffects = Effects False False False authority (rVersion roots) 0
           , plMeasure = measure
           }
   where

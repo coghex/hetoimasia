@@ -167,6 +167,7 @@ module Hetoimasia.Terrain.Internal.Discovery.Core
   ) where
 
 import Control.Applicative ((<|>))
+import Control.DeepSeq (NFData (..))
 import Control.Monad (ap, foldM, guard)
 import Control.Monad.ST (ST)
 import Data.Bits (clearBit, complement, countTrailingZeros, shiftL, (.&.), (.>>.), (.|.))
@@ -303,6 +304,11 @@ data GroundChunk s = GroundChunk
   }
 
 type role GroundChunk nominal
+
+-- | A supplied chunk evaluated whole: its packed chunk, its pockets and their sky contact. A caller that works a chunk out away
+-- from where it is used forces it there, so the work, and any exception of the sky-level function, happens there.
+instance NFData (GroundChunk s) where
+  rnf (GroundChunk chunk pockets sky) = chunk `seq` rnf pockets `seq` rnf sky
 
 -- | Analyse a packed chunk of a source ("Hetoimasia.Terrain.Pockets".'Hetoimasia.Terrain.Pockets.chunkPockets'), once, for a
 -- caller to supply. It calls the sky-level function for the chunk's columns and those that border it; it never calls the chunk

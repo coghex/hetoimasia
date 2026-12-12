@@ -66,7 +66,7 @@ import Control.Concurrent.STM
 import Control.Exception (Exception)
 import Control.Monad (forM_, unless, when)
 import Data.List (sortOn)
-import Data.Maybe (fromMaybe)
+import Data.Maybe (fromMaybe, isJust)
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import Data.Text (Text)
@@ -78,6 +78,7 @@ import Hetoimasia.Terrain.Palette (Palette)
 import qualified Hetoimasia.Terrain.Residency as R
 import Hetoimasia.Terrain.Residency (ArenaId, RequestId, Revision (..))
 import Hetoimasia.Terrain.Resident (Resident)
+import Hetoimasia.Terrain.Runtime.Internal.Chain (chainCommitted, chainPlanValid, chainWantsChanged)
 import Hetoimasia.Terrain.Runtime.Internal.Core
 import Hetoimasia.Terrain.Runtime.Internal.Receipts (settleSlot)
 import Hetoimasia.Terrain.Runtime.Internal.Types
@@ -116,6 +117,8 @@ data Decision = Decision
   , -- | The authority once published.
     decAuthority ∷ !D.Authority
   , decFor ∷ !DecisionFor
+  , -- | The plan's net change of the store's wanted chunks ('effWanted'); none for a growth.
+    decWanted ∷ !Int
   }
 
 -- | What the publication is for, with what it delivers.
@@ -197,6 +200,7 @@ prepareDecision aid store tid plan for = do
       , decNext = next
       , decAuthority = effAuthority (plEffects plan)
       , decFor = for
+      , decWanted = effWanted (plEffects plan)
       }
 
 -- | Build a growth's decision: the store with its larger allowance committed ('commitGrowth',
@@ -213,6 +217,7 @@ prepareGrowthDecision aid store rid prepared = do
       , decNext = next
       , decAuthority = D.hAuthority (storeHeader store)
       , decFor = ForGrowth rid prepared (GrowAnswer aid (cfgAllowanceBytes (storeConfig next)) True)
+      , decWanted = 0
       }
 
 -- | THE decision. One transaction; see the module header for what it checks and writes.
@@ -235,8 +240,19 @@ decide svc credit dec = do
       , not (permittedWhilePaused (slotWork task) arena) →
           pure PausedFirst
       | otherwise → case decFor dec of
+          -- a reveal chain's plan publishes only while its work holds: an ask dropped, a chunk that failed or a staging's chunk
+          -- that left memory loses it, and the holder drains
+          ForBatch
+            | fmap slotWork (stateSlot st) == Just SlotDiscovery
+            , not (chainPlanValid st aid) →
+                pure LostToEnd
           ForBatch → do
             commitStore Nothing []
+            -- a plan of a function arena's reveal chain: its staging and what is known of the wanted chunks change with the store
+            -- a function arena's store counts its wanted chunks by every commit's effects; only the chain's own plan ends its work
+            when (isJust (arenaGenerator arena)) $ do
+              chainWantsChanged svc aid (decWanted dec)
+              when (fmap slotWork (stateSlot st) == Just SlotDiscovery) (chainCommitted svc aid)
             -- a published maintenance transaction is the prerequisite its arena's other work waited for, once there is room for an edit
             when (maybe False ((`elem` [SlotReclaim, SlotAbandon]) . slotWork) (stateSlot st) && not (upkeepOwed (decNext dec))) $
               modifySt svc (\s → s {stateNeedsMaintenance = Set.delete aid (stateNeedsMaintenance s)})

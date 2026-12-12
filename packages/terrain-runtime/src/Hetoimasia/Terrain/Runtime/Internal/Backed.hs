@@ -62,6 +62,7 @@ module Hetoimasia.Terrain.Runtime.Internal.Backed
   , contenders
   , grantSlot
   , stepSlot
+  , slotGoesOn
   , SlotEnd (..)
 
     -- * Pause
@@ -115,6 +116,7 @@ import qualified Hetoimasia.Terrain.Runtime.Backed.Txn as Txn
 import qualified Hetoimasia.Terrain.Runtime.Backed.WriteProbe as WriteProbe
 import Hetoimasia.Terrain.Palette (Palette, PaletteError, emptyPalette, internMaterial, internSourceMaterials)
 import Hetoimasia.Terrain.Generated (generatedMaterials)
+import Hetoimasia.Terrain.Runtime.Internal.Chain (chainPlanValid, chainPlanner, chainReady, wantedPageSize)
 import Hetoimasia.Terrain.Runtime.Internal.Core
 import Hetoimasia.Terrain.Runtime.Receipt (maxReceiptEntries)
 import Hetoimasia.Terrain.Runtime.Internal.Types hiding (OwnerPhase (..))
@@ -653,6 +655,8 @@ data Gathered
   | -- | Whether each region was edited, read from one committed version, with how many regions that is, as the build counted them,
     -- and that version's content and knowledge revisions.
     GatheredEdited {-# UNPACK #-} !Int ![(RegionCoord, Bool)] !Revision !Revision
+  | -- | The first chunks the store records as wanted, read from one committed version, for an arena's chain.
+    GatheredWanted !D.WantedPage
   | GatheredFailed !Handling
   | -- | Cancelled and drained: nothing to deliver.
     GatheredNothing
@@ -684,6 +688,8 @@ data ReadWhat
   | -- | whether each of these regions was edited, read from one pinned version, with whether the request's host prepares its
     -- settlement and how many regions they are, counted at admission
     ReadEdited !Bool !Int ![RegionCoord]
+  | -- | a function arena's chain's read of a page of the chunks its store records as wanted, after a region ('Nothing': from the first)
+    ReadWanted !(Maybe RegionCoord)
 
 startGatherFor ∷ Service → GatherFor → ArenaId → ReadWhat → STM Bool
 startGatherFor svc key aid what = do
@@ -721,6 +727,8 @@ startGatherFor svc key aid what = do
       -- taken in this one transaction
       ReadRegions regions → fmap RegionalRead <$> startBuild (arenaStore arena) (arenaEnv arena) regions
       ReadEdited _ _ regions → fmap RegionalRead <$> startEditedBuild gatherPinLimit (arenaStore arena) regions
+      -- one wanted chunk is enough: the chain stages one at a time, and status asks only whether there is any
+      ReadWanted after → fmap WantedRead <$> startQuery (arenaStore arena) (\provider → D.queryWanted (arenaEnv arena) provider after wantedPageSize)
 
 -- | WHAT A READ KEEPS IS CONTAINED IN ITS PIN CREDIT: a gather that may keep @cap@ runs of @columns@
 -- columns pins at most the reader's pin credit less those runs' bytes (by "Hetoimasia.Terrain.Changes"'s
@@ -846,6 +854,17 @@ stepGatherTask svc key deliver = do
                 QFailed handling → Right (GatheredFailed handling)
                 QDrained → Right GatheredNothing
             )
+        WantedRead q → do
+          (q', p) ← if wanted then stepQuery io closing store q else cancelQuery io q
+          pure
+            ( WantedRead q'
+            , case p of
+                QMore → Left WakeNow
+                QBlocked wait → Left (WakeOn wait)
+                QDone page → Right (GatheredWanted page)
+                QFailed handling → Right (GatheredFailed handling)
+                QDrained → Right GatheredNothing
+            )
       case progress of
         Left wake → atomically (modifySt svc (\s → s {stateGathers = Map.adjust (\t → t {gatherRun = run, gatherWake = wake}) key (stateGathers s)}))
         Right result → do
@@ -878,6 +897,7 @@ stepGatherTask svc key deliver = do
               (_, Just (rid, regions)) → modifySt svc (\s' → s' {stateDelivering = Map.insert rid regions (stateDelivering s')})
               (GatherRequest rid, Nothing) → releaseOrphanedSTM svc rid
               (GatherJob _, Nothing) → pure ()
+              (GatherChain _, Nothing) → pure ()
             markFreed svc
           deliver result `finally` (forM_ delivering (\(rid, _) → atomically (endDelivery rid)) >> when holdsGrant (atomically (modifySt svc (\s' → s' {stateDeliveryGrants = stateDeliveryGrants s' - 1}) >> modifyTVar' (serviceEditBank svc) (releaseCredit (gatherGrant task)) >> markFreed svc)))
   where
@@ -892,11 +912,13 @@ stepGatherTask svc key deliver = do
     release' current = \case
       RunsRead g → endGather current g
       KnowledgeRead q → endQuery current q
+      WantedRead q → endQuery current q
       RegionalRead b → endBuild current b
       ProbeRead {} → current
     ownerAlive st = case key of
       GatherRequest rid → requestReads st rid
       GatherJob jid → any (\j → R.jobId j == jid && R.jobPhase j == R.JobRunningPhase) (R.modelJobs (stateModel st))
+      GatherChain aid → Map.member aid (stateArenas st)
 
 -- ---------------------------------------------------------------------------
 -- The slot
@@ -1097,8 +1119,10 @@ contenders st = do
     integrityPaused arena = CondIntegrity `elem` conditions (arenaStore arena)
     store = arenaStore
     reclaimWanted aid arena = maintenanceOwed (store arena) && selectable SlotReclaim aid arena
-    discoveryWanted aid arena =
-      discoveryOwed (store arena) && selectable SlotDiscovery aid arena
+    -- OVER A FUNCTION ARENA, DISCOVERY IS ITS REVEAL CHAIN'S: its plan contends when the chain has one ready
+    discoveryWanted aid arena = case arenaGenerator arena of
+      Just _ → chainReady st aid
+      Nothing → discoveryOwed (store arena) && selectable SlotDiscovery aid arena
     idle key arena = Map.lookup key (stateInternalIdle st) == Just (storeVersion (store arena), oldestPin (store arena))
     -- internal slot work is selectable unless it found nothing to do at this version and pin, or its own run met the fault
     -- that pauses the arena for I/O
@@ -1145,7 +1169,9 @@ grantSlot svc contender = do
         TargetClose entries → closurePlanner (arenaEnv arena) (arenaStore arena) entries
         TargetBuild → buildPlanner (maybe id (\why _ → BuildExhausted why NoWork) refusal) (arenaEnv arena) (arenaStore arena)
     ContendAbandon aid → live aid $ \arena → txn aid arena SlotAbandon (abandonPlanner (arenaStore arena))
-    ContendDiscovery aid → live aid $ \arena → txn aid arena SlotDiscovery (discoveryPlanner (arenaEnv arena) (arenaStore arena))
+    ContendDiscovery aid → live aid $ \arena → case arenaGenerator arena of
+      Nothing → txn aid arena SlotDiscovery (discoveryPlanner (arenaEnv arena) (arenaStore arena))
+      Just _ → chainPlanner svc st aid arena >>= maybe (pure False) (txn aid arena SlotDiscovery)
     ContendReclaim aid → live aid $ \arena → txn aid arena SlotReclaim (maintenancePlanner (arenaStore arena))
     -- a write probe is a transaction: its worst-case credits are reserved like any other's
     ContendWriteProbe rid aid pages → live aid $ \arena → case A.reserve A.Foreground (A.transactionCredits aid A.worstTransactionCharge) adm of
@@ -1170,6 +1196,24 @@ data SlotEnd
   | -- | A retry's write probe ended (its transaction abandoned); its slot and credits are already released.
     SlotWriteProbeOver !SlotTask !WriteProbe.WriteResult
 
+-- | Whether the slot's run goes on, or is cancelled at its next step: its arena is open, its request (if any) is live, its holder
+-- has not yielded, its kind of work goes on while the arena is paused, and a reveal chain's plan still holds its work. The
+-- owner's chooser steps a run that does not go on at once, so one waiting on a job withdraws it or begins to drain.
+slotGoesOn ∷ St → SlotTask → Bool
+slotGoesOn st task =
+  Map.member aid (stateArenas st) && requestAlive (slotWork task) && not (slotYield task) && maybe False (permittedWhilePaused (slotWork task)) (Map.lookup aid (stateArenas st))
+  where
+    aid = slotArena task
+    requestAlive = \case
+      SlotRemoval rid → Map.member rid (stateRequests st)
+      SlotGrowth rid → Map.member rid (stateRequests st)
+      SlotRelease rid → Map.member rid (stateRequests st)
+      SlotWriteProbe rid → Map.member rid (stateRequests st)
+      -- a reveal chain's plan whose work broke, or whose staging's chunk left, is cancelled as a removal whose request ended is
+      SlotDiscovery → chainPlanValid st aid
+      SlotReclaim → True
+      SlotAbandon → True
+
 -- | One step of the slot's transaction: a step of its run, or, when its request or arena has
 -- ended, a step of its cancellation (nothing is released until the job in flight has returned).
 -- When it ends without publishing, the slot and its credits are released in the transaction that
@@ -1187,7 +1231,7 @@ stepSlot svc = do
             -- ONCE ITS ARENA PAUSES, ORDINARY WORK IN FLIGHT STOPS: a removal's or discovery's transaction
             -- is cancelled and drains; reclamation goes on unless the pause is for integrity; a growth or
             -- a pending extra's release goes on (it is how a pause is cleared)
-            wanted = Map.member aid (stateArenas st) && requestAlive st (slotWork task) && not (slotYield task) && maybe False (permittedWhilePaused (slotWork task)) (Map.lookup aid (stateArenas st))
+            wanted = slotGoesOn st task
             end store' task' result = do
               atomically $ do
                 readSt svc >>= \s0 → sameCommittedSTM aid s0 store'
@@ -1238,14 +1282,6 @@ stepSlot svc = do
               WriteProbe.WBlocked wait → keep (WakeOn wait) >> pure SlotGoesOn
               WriteProbe.WOver result → end store' task' (\t → SlotWriteProbeOver t result)
   where
-    requestAlive st = \case
-      SlotRemoval rid → Map.member rid (stateRequests st)
-      SlotGrowth rid → Map.member rid (stateRequests st)
-      SlotRelease rid → Map.member rid (stateRequests st)
-      SlotWriteProbe rid → Map.member rid (stateRequests st)
-      SlotDiscovery → True
-      SlotReclaim → True
-      SlotAbandon → True
     classOf = \case
       SlotRemoval _ → ExplicitWork
       SlotGrowth _ → ExplicitWork

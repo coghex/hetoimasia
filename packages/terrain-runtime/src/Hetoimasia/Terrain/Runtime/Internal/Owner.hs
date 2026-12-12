@@ -32,6 +32,7 @@ import Control.Applicative ((<|>))
 import Control.Concurrent.STM
 import Control.Exception (Exception, SomeAsyncException, SomeException, evaluate, fromException, mask_, onException, rethrowIO, throwIO, try, tryWithContext, uninterruptibleMask_)
 import Control.Monad (foldM, forM, forM_, unless, void, when)
+import Data.Functor ((<&>))
 import Data.Int (Int64)
 import Data.List (sortOn)
 import qualified Data.Map.Strict as Map
@@ -58,6 +59,7 @@ import Hetoimasia.Terrain.Residency (ArenaId (..), RequestId (..), Revision (..)
 import Hetoimasia.Terrain.Resident (Resident, emptyResident)
 import Hetoimasia.Terrain.Runtime.Backed.Backend (Handling (..))
 import Hetoimasia.Terrain.Runtime.Backed.Txn (Done (..), runDraining, runTicket)
+import qualified Hetoimasia.Terrain.Runtime.Backed.Txn as Txn
 import Hetoimasia.Terrain.Runtime.Backed.Gather (PackedRuns, gatherDraining, packedRunCount)
 import Hetoimasia.Terrain.Runtime.Backed.Surface (columnRunsGathered, surfaceCursorAt, surfaceHighest, surfaceProbeTop, surfaceStepDown)
 import Hetoimasia.Terrain.Runtime.Backed.Query (queryDraining)
@@ -66,6 +68,7 @@ import Hetoimasia.Terrain.Runtime.Backed.Growth (growthDraining)
 import Hetoimasia.Terrain.Runtime.Backed.RegionCopy (RegionSnapshot (..), snapshotFootprint)
 import Hetoimasia.Terrain.Runtime.Backed.Regional (buildDraining)
 import Hetoimasia.Terrain.Runtime.Internal.Backed
+import Hetoimasia.Terrain.Runtime.Internal.Chain
 import Hetoimasia.Terrain.Runtime.Internal.Content
 import Hetoimasia.Terrain.Runtime.Internal.Core
 import Hetoimasia.Terrain.Runtime.Internal.Publish
@@ -171,11 +174,16 @@ retireBackedSTM svc = do
   st <- readSt svc
   forM_ (Map.elems (stateGathers st)) $ \task → modifyTVar' (serviceEditBank svc) (releaseCredit (gatherGrant task))
   let holdsJob = maybe False (slotHoldsJob . slotRun) (stateSlot st)
+      -- forced here: the slot is kept in a strict field of a lazy 'Just', and no step of the owner follows to force it, so
+      -- a thunk would keep the whole original task (its planner and the ground it holds) alive
+      !kept = case stateSlot st of
+        Just task | holdsJob → let !task' = detached task in Just task'
+        _ → Nothing
   unless holdsJob $ forM_ (stateSlot st >>= slotCredit) $ \g → modifyTVar' (serviceEditBank svc) (releaseCredit g)
   modifySt svc $ \s →
     s
       { stateGathers = Map.empty
-      , stateSlot = if holdsJob then stateSlot s else Nothing
+      , stateSlot = kept
       , stateOpens = Map.empty
       , stateCompiling = Nothing
       , stateLoadJobs = Map.empty
@@ -185,6 +193,11 @@ retireBackedSTM svc = do
   -- the builds and deliveries are forgotten: a regional borrow whose request ended while either ran is
   -- released
   releaseAllOrphansSTM svc
+  where
+    -- a run kept for its job keeps only that: its planner, and the ground a reveal chain's plan holds, go
+    detached task = case slotRun task of
+      SlotTxn run → task {slotRun = SlotTxn (Txn.detach run)}
+      _ → task
 
 -- | Whether a slot's run holds a job of the storage service (submitted and not yet taken).
 slotHoldsJob ∷ SlotRun → Bool
@@ -216,6 +229,8 @@ data Work
   | WSlot
   | WGrant !Contender
   | WDrain !ArenaId
+  | -- | A step of an arena's reveal chain.
+    WChain !ArenaId
   deriving stock (Eq, Show)
 
 -- | Choose the next quantum, or wait until there is one. A transaction that retries wakes
@@ -289,7 +304,18 @@ nextWork svc token = do
               readyTasks <- forM tasks $ \case
                 Left w → pure (Just w)
                 Right (wait, w) → (Just w <$ wait) `orElse` pure Nothing
-              let backedNow = catMaybes readyTasks
+              -- a reveal chain is stepped when its step would change something ('chainAction'); its pinned read of the wanted
+              -- chunks starts as any read does, so not while reads are held for the grant
+              chainNow <-
+                if closing
+                  then pure []
+                  else fmap catMaybes . forM (Map.keys (stateChains st)) $ \aid →
+                    chainAction st aid <&> \case
+                      -- held as every read is, and offered only when a pinned read of the arena can start
+                      Just (ReadWants _) | holdReads || not (canStartGather (gathersPerArena (serviceConfig svc)) st adm aid) → Nothing
+                      Just _ → Just (WChain aid)
+                      Nothing → Nothing
+              let backedNow = catMaybes readyTasks <> chainNow
                   backedWaits = [(wait, w) | Right (wait, w) ← tasks]
                   -- THE FAIRNESS RULE. Staging, commits, retries, load dispatches and the backed
                   -- steps take turns whenever two or more are ready: each ready kind gets one
@@ -394,13 +420,15 @@ backedTasks st = [t | Just t ← tasks]
     readDraining = \case
       RunsRead g → gatherDraining g
       KnowledgeRead q → queryDraining q
+      WantedRead q → queryDraining q
       ProbeRead pr _ _ → probeDraining pr
       RegionalRead b → buildDraining b
     ownerAlive = \case
       GatherRequest rid → requestReads st rid
       GatherJob jid → any (\j → R.jobId j == jid && R.jobPhase j == R.JobRunningPhase) (R.modelJobs (stateModel st))
+      GatherChain aid → Map.member aid (stateArenas st)
     slotReady task
-      | (slotYield task || not (Map.member (slotArena task) (stateArenas st)) || not (slotAlive (slotWork task))) && not (slotDraining (slotRun task)) = Just (Left WSlot)
+      | (not (slotAlive (slotWork task)) || not (slotGoesOn st task)) && not (slotDraining (slotRun task)) = Just (Left WSlot)
       | otherwise = wakeOr (slotWake task) WSlot
     slotDraining = \case
       SlotTxn run → runDraining run
@@ -702,6 +730,11 @@ perform svc = \case
     present <- Map.member aid . stateClosing <$> atomically (readSt svc)
     closeDrained svc aid
     pure (Step True present)
+  WChain aid → do
+    takeTurn svc TurnPrepare
+    stepped <- atomically (chainStepSTM (\a after → startGatherFor svc (GatherChain a) a (ReadWanted after)) svc aid)
+    when stepped (probe svc (PointChainStepped aid))
+    pure (Step True stepped)
   WReport → do
     -- A defect was recorded where nothing could throw (a host callback that failed
     -- inside a closing transaction). The cleanup is committed; now the owner ends
@@ -957,17 +990,34 @@ publishChunk svc key@(aid, region) = do
   let charged = not (null [() | r <- R.modelRegions (stateModel st), R.regionArena r == aid, R.regionCoord r == region, isJust (R.regionChunkBytes r)])
   when charged $
     forM_ (Map.lookup aid (stateArenas st) >>= arenaGenerator) $ \(GenSource _ _ chunks) → do
+      arrived <- Map.member region . genArrived <$> readTVar chunks
       modifyTVar' chunks $ \c → case Map.lookup region (genArrived c) of
         Just chunk → c {genHeld = holdChunk chunk (genHeld c), genArrived = Map.delete region (genArrived c)}
         Nothing → c
       modifySt svc (\cur → cur {stateTakers = Map.delete key (stateTakers cur)})
+      -- ANY LOAD REVEALS (D-13): a chunk that arrives is owed its staging by the arena's reveal chain
+      when arrived (chainChunkArrived svc aid region)
 
 -- ---------------------------------------------------------------------------
 -- Gathers delivered
 
 -- | What a finished gather gives its owner: a request's staging, or a load job's work.
 delivered ∷ Service → GatherFor → Gathered → IO ()
-delivered svc key gathered = (case key of GatherRequest rid → probe svc (PointGathered rid); GatherJob _ → pure ()) >> case (key, gathered) of
+delivered svc key gathered = (case key of GatherRequest rid → probe svc (PointGathered rid); _ → pure ()) >> case (key, gathered) of
+  -- A CHAIN'S READ OF THE WANTED CHUNKS: what it found is the chain's to choose from; a read that failed is recorded as any
+  -- read's failure is (a pause for its cause), and the chain tries again once the state changes
+  (GatherChain aid, GatheredWanted page) → atomically (chainWantedRead svc aid page)
+  (GatherChain aid, GatheredFailed handling) → case handling of
+    -- storage pressure: the read is started again once the pressure gate that holds every read opens
+    HandleRetryLater _ → atomically (notePressure svc)
+    -- a pause parks nothing: the read is started again once the pause clears
+    HandlePause condition fault → atomically (pauseArena svc aid condition fault)
+    HandlePausedFor _ → pure ()
+    HandleDefect why → failWith svc (OwnerDefect why) []
+    _ → atomically (chainReadFailed svc aid)
+  (GatherChain _, GatheredNothing) → pure ()
+  (GatherChain aid, _) → failWith svc (OwnerDefect (Text.pack ("a chain's read of the wanted chunks answered something else: " <> show aid))) []
+  (_, GatheredWanted _) → failWith svc (OwnerDefect "a read that was not a chain's answered the wanted chunks") []
   (_, GatheredNothing) → case key of
     GatherJob jid → atomically $ do
       -- a cancelled job's gather has drained: only now is its cancellation acknowledged
@@ -1951,8 +2001,22 @@ slotOver svc task done = do
       setAside work = atomically $ modifySt svc $ \s →
         let onRecord record = record {faultSetAside = work : filter (/= work) (faultSetAside record)}
          in s {stateArenas = Map.adjust (\a → a {arenaFaults = Map.adjust onRecord CondIo (arenaFaults a)}) aid (stateArenas s)}
+  chain <- atomically $ do
+    -- the analyses a closed arena's plan held until now go
+    when (slotWork task == SlotDiscovery) (dropGoneAnalyses svc)
+    s <- readSt svc
+    pure (slotWork task == SlotDiscovery && maybe False (isJust . arenaGenerator) (Map.lookup aid (stateArenas s)))
   case (slotWork task, done) of
     (SlotWriteProbe _, _) → failWith svc (OwnerDefect "a write probe reached a store transaction's end") []
+    -- A PLAN OF A FUNCTION ARENA'S REVEAL CHAIN that did not publish: what it means is the chain's, after the cause of a refusal
+    -- has been recorded as any transaction's (a pause, pressure, maintenance first)
+    (SlotDiscovery, _) | chain → do
+      case done of
+        MaintenanceFirst → needsMaintenance
+        Aborted handling → aborted aid (slotWork task) handling
+        _ → pure ()
+      atomically (chainSlotOver svc aid (slotBasis task) done) >>= either (\why → failWith svc (OwnerDefect why) [("arena", Text.pack (show aid))]) pure
+    (_, NeedsChunk region) → failWith svc (OwnerDefect (Text.pack ("a plan that reads no chunk needed one: " <> show region))) []
     (_, Drained) → pure ()
     (_, Remake) → pure ()
     (_, MaintenanceFirst) → needsMaintenance

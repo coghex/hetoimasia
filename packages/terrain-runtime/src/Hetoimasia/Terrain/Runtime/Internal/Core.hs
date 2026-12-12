@@ -20,6 +20,15 @@ module Hetoimasia.Terrain.Runtime.Internal.Core
     readSt
   , modifySt
   , applyEvent
+  , analysedChunkBytes
+  , analysedChunkLimit
+  , analysisReservation
+  , chainOf
+  , modifyChain
+  , chainChunkArrived
+  , endChainOf
+  , releaseChunkAsk
+  , dropGoneAnalyses
   , recordDefect
   , recordFatalDefect
   , takeUnreportedSTM
@@ -210,6 +219,8 @@ decisionVictims ∷ R.Decision → [(R.RegionKey, Bool)]
 decisionVictims (R.Accepted admission) = victimsOf admission
 decisionVictims decision@R.CameraSet {} = concatMap victimsOf (R.cameraAdmitted decision)
 decisionVictims (R.Serviced served) = concatMap (victimsOf . snd) served
+-- a reveal chain's ask takes victims as a view's demand does
+decisionVictims (R.ChunkAsked admission) = victimsOf admission
 decisionVictims _ = []
 
 victimsOf ∷ R.Admission → [(R.RegionKey, Bool)]
@@ -236,7 +247,92 @@ applyEvent svc event = do
           , stateCompileUse = stateCompileUse st - min (stateCompileUse st) (sum [arenaShared a | aid ← R.reportSettled report, Just a ← [Map.lookup aid (stateRetiring st)]])
           , stateWork = syncWork model (stateWork st)
           }
+      -- A CHAIN'S ASK THE MODEL DROPPED, OR WHOSE JOB FAILED, LEAVES ITS WORK OWED: what refused it is recorded here, in the
+      -- transaction that refused it; the work ends at the chain's next step, and is tried again once a check of that refusal
+      -- against the state then admits it. A dropped ask: its asks, all together, must be admitted. A failed load: the chunk must
+      -- be held, or the store commit.
+      let failed = case R.reportDecision report of
+            R.JobFailedFor jid owners _ _ →
+              [(a, R.jobRegion j) | R.OwnerChain a ← owners, j ← R.modelJobs (stateModel st), R.jobId j == jid]
+            _ → []
+          versionOf a = maybe 0 (storeVersion . arenaStore) (Map.lookup a (stateArenas st))
+          broken refusal w = w {cwBroken = Just (fromMaybe refusal (cwBroken w))}
+      -- a failure is recorded first: the asks it drops with it were refused by the failure, not for want of room
+      forM_ failed $ \(a, region) → modifyChain svc a (\c → c {chainWork = fmap (broken (RefusedChunk (versionOf a) region)) (chainWork c)})
+      forM_ (R.reportChainDropped report) $ \(a, region) → modifyChain svc a $ \c →
+        c {chainWork = fmap (\w → if Set.member region (cwAsks w) then (broken (RefusedAsks (cwAskOrder w)) w) {cwAsks = Set.delete region (cwAsks w)} else w) (chainWork c)}
       pure outcome
+
+-- | The bytes reserved from the staging bank for one analysed chunk (D-23, requirement 12 of #905): at least the most the
+-- service holds for one beside its packed chunk, while a worker makes it and while it is held. Measured on the chunk with the
+-- most pockets a generator can return (every covered cell a slope of its own, 8,192 pockets): the finished analysis keeps
+-- 2,598,728 bytes alive beside its packed chunk (a walk of its heap); making it holds beside that at most about 3.42 MB (the
+-- pieces, their lists, the union-find and the maps that group them, worked out from "Hetoimasia.Terrain.Internal.Pockets").
+-- 8 MiB covers both, and a chunk whose pockets have more face openings than that one.
+analysedChunkBytes ∷ Word64
+analysedChunkBytes = 8 * 1024 * 1024
+
+-- | The analysed chunks the service holds at most, one being made counted.
+analysedChunkLimit ∷ Int
+analysedChunkLimit = 2
+
+-- | What the staging bank reserves at construction for the chains' analysed chunks: twice one's reservation when the chunk
+-- figure is not zero, and nothing when the service serves recipes only.
+analysisReservation ∷ R.Limits → Word64
+analysisReservation limits
+  | R.limitChunkBytes limits == 0 = 0
+  | otherwise = fromIntegral analysedChunkLimit * analysedChunkBytes
+
+-- | A function arena's chain, or a new one.
+chainOf ∷ St → ArenaId → Chain
+chainOf st aid = Map.findWithDefault newChain aid (stateChains st)
+
+-- | Change a live function arena's chain; nothing for any other arena.
+modifyChain ∷ Service → ArenaId → (Chain → Chain) → STM ()
+modifyChain svc aid f = modifySt svc $ \st → case Map.lookup aid (stateArenas st) >>= arenaGenerator of
+  Just _ → st {stateChains = Map.insert aid (f (chainOf st aid)) (stateChains st)}
+  Nothing → st
+
+-- | A chunk of a function arena arrived and is held: it is owed its staging.
+chainChunkArrived ∷ Service → ArenaId → RegionCoord → STM ()
+chainChunkArrived svc aid region = modifyChain svc aid (\c → c {chainUnstaged = Set.insert region (chainUnstaged c), chainParked = Map.delete (ChainStage region) (chainParked c)})
+
+-- | A chunk of a function arena left memory: one not staged is owed nothing on that account, and its next arrival is staged.
+chainChunkLeft ∷ Service → ArenaId → RegionCoord → STM ()
+chainChunkLeft svc aid region = modifyChain svc aid (\c → c {chainUnstaged = Set.delete region (chainUnstaged c), chainParked = Map.delete (ChainStage region) (chainParked c)})
+
+-- | THE END OF AN ARENA'S CHAIN, by its close or its retirement: its asks go with the arena's other demand ('R.RetireArena'), the
+-- analyses its plan holds are dropped, one a worker has claimed ends when the worker reports (as a claimed packing call does),
+-- and the turn at the analyses is given up. Nothing stays reserved for the chain of an arena that is gone.
+--
+-- The arena's analysed chunks leave its generator, which a retiring arena keeps. A plan the slot runs for the arena holds its
+-- ground until the slot's run ends: its analyses stay counted until then ('dropGoneAnalyses').
+endChainOf ∷ Service → ArenaId → STM ()
+endChainOf svc aid = do
+  st ← readSt svc
+  let running = case stateSlot st of
+        Just task → slotArena task == aid && slotWork task == SlotDiscovery
+        Nothing → False
+  forM_ ((Map.lookup aid (stateArenas st) <|> Map.lookup aid (stateRetiring st)) >>= arenaGenerator) $ \(GenSource _ _ chunks) →
+    modifyTVar' chunks (\c → c {genAnalysed = Map.empty})
+  modifySt svc $ \cur →
+    cur
+      { stateChains = Map.delete aid (stateChains cur)
+      , stateAnalyses = if running then stateAnalyses cur else Map.filterWithKey (\(a, _) rec → a /= aid || analysisClaimed rec) (stateAnalyses cur)
+      , stateAnalysisTurn = if stateAnalysisTurn cur == Just aid then Nothing else stateAnalysisTurn cur
+      , stateAnalysisWaiting = filter (/= aid) (stateAnalysisWaiting cur)
+      }
+
+-- | The slot's run ended: the analyses of arenas that are gone, which their plan held until then, are dropped (a claimed one is
+-- its worker's to let go of).
+dropGoneAnalyses ∷ Service → STM ()
+dropGoneAnalyses svc = modifySt svc $ \st →
+  st {stateAnalyses = Map.filterWithKey (\(a, _) rec → Map.member a (stateArenas st) || analysisClaimed rec) (stateAnalyses st)}
+
+analysisClaimed ∷ AnalysisRec → Bool
+analysisClaimed rec = case analysisPhase rec of
+  AnalysisClaimed _ → True
+  _ → False
 
 -- | Events whose acceptance may have returned credits, so that what waits for
 -- capacity should be tried again. Every release path goes through 'applyEvent',
@@ -257,6 +353,19 @@ freesCapacity = \case
   R.RemovalCommitted {} → True
   R.ReplacementCommitted {} → True
   _ → False
+
+-- | Release a chain's ask: whether that made room, by leaving jobs unneeded or by releasing a held chunk, so an ask or an
+-- admission may take it.
+releaseChunkAsk ∷ Service → ArenaId → RegionCoord → STM Bool
+releaseChunkAsk svc aid region = do
+  st ← readSt svc
+  applyEvent svc (R.ReleaseChunkAsk aid region) <&> \case
+    Right report
+      | R.ChunkAskReleased gone cancelling ← R.reportDecision report →
+          not (null gone && null cancelling)
+            || or [isJust (R.regionChunkBytes r) | r ← R.modelRegions (stateModel st), R.regionArena r == aid, R.regionCoord r == region]
+    _ → False
+
 
 -- | Record a defect that the caller is about to throw itself: it is counted as
 -- reported, so the owner does not report it a second time as cleanup evidence.
@@ -503,6 +612,9 @@ settleCallsSTM svc = do
         GenSource _ _ chunks → when (Map.notMember key (stateTakers st)) (modifyTVar' chunks (\c → c {genArrived = Map.delete region (genArrived c)}))
       _ ← pure aid
       forM_ (Set.toList (callWaiting call)) (acknowledgeEnded svc)
+  -- an analysis no worker has claimed is the close's to drop; a claimed one is its worker's to let go of
+  modifySt svc $ \cur →
+    cur {stateAnalyses = Map.filter (\rec → case analysisPhase rec of AnalysisClaimed _ → True; _ → False) (stateAnalyses cur)}
 
 -- | End a job that waited for a call the close took, or whose worker let go of it with the service closed: in the model and here,
 -- in one transaction, so its every credit returns now. A cancelling job is acknowledged. One still running (an interest the owner
@@ -908,12 +1020,22 @@ limitRows config st =
   , LimitRow "views" (w (configMaxViews config)) (w (Map.size (stateViews st))) (sum [w (Set.size (clientViews c)) | c ← Map.elems (stateClients st)])
   , LimitRow "clients" (w (configMaxClients config)) (w (Map.size (stateClients st))) (w (length (Map.keys (stateClients st))))
   , LimitRow "command slots" slotLimit (fromIntegral (R.slotInUse model R.CommandSlot) + w (slotsHeldHere st)) (w (length [() | req ← requestsAndGhosts, reqModel req]) + sum (map slotOf requestsAndGhosts))
+  , -- the analysed chunks, counted by their records, and held as the chains' plans name them, with those whose work has ended
+    -- while a worker made them
+    LimitRow
+      "analysed chunks"
+      (if analysisReservation (configLimits config) == 0 then 0 else w analysedChunkLimit)
+      (w (Map.size (stateAnalyses st)))
+      ( w (length [() | (aid, c) ← Map.toList (stateChains st), Just work ← [chainWork c], region ← cwNamed work, Map.member (aid, region) (stateAnalyses st)])
+          + w (length [() | ((aid, region), _) ← Map.toList (stateAnalyses st), not (named aid region)])
+      )
   , LimitRow "retained bank" (configRetainedBytes config) (retainedBankUse config st) (sum [bytes | (_, bytes) ← Map.elems (rwHolds (stateWork st))] + sum [bytes | (_, bytes) ← Map.elems (rwRegional (stateWork st))] + sum (Map.elems (editedRecordsOwed st)) + sum (map recordOf requestsAndGhosts) + receiptHeld)
   ]
   where
     model = stateModel st
     slotLimit = fromIntegral (R.limitSlot (R.modelLimits model) R.CommandSlot) ∷ Word64
     requestsAndGhosts = Map.elems (stateRequests st) <> Map.elems (stateGhosts st)
+    named aid region = maybe False (elem region . cwNamed) (Map.lookup aid (stateChains st) >>= chainWork)
     w ∷ Int → Word64
     w = fromIntegral
     -- The slot a request holds beyond the model's own record of it.
@@ -1921,6 +2043,7 @@ closeArena svc aid = do
             _ → stateNames cur
         , stateLeases = foldr (Map.adjust (\l → l {leaseLive = False})) (stateLeases cur) (Set.toList (arenaLeases arena))
         }
+    endChainOf svc aid
     retireArenaRecord svc aid
 
 -- | Release a lease. Idempotent. It cancels the requests made through it, and
@@ -2322,7 +2445,8 @@ modelLimitsFor config =
       { R.specResidentBytes = bytes R.ResidentBank
       -- every command slot can hold an edit of two cells, a removal's retained figure for each
       , R.specEditBytes = min R.limitCeiling (slot R.CommandSlot * toInteger maxReceiptEntries * toInteger R.removalRetainedBytes)
-      , R.specStagingBytes = bytes R.StagingBank - toInteger (configRetainedBytes config)
+      -- and the chains' analysed chunks, reserved from staging at construction (D-23)
+      , R.specStagingBytes = bytes R.StagingBank - toInteger (configRetainedBytes config) - toInteger (analysisReservation limits)
       , R.specLoadJobs = slot R.LoadJobSlot
       , R.specQueuedCommands = slot R.CommandSlot
       , R.specPinsPerView = slot R.ViewPinSlot
@@ -2384,6 +2508,7 @@ releaseVictimSTM svc ((aid, region), whole) = do
         }
   forM_ ((Map.lookup aid (stateArenas st) <|> Map.lookup aid (stateRetiring st)) >>= arenaGenerator) $ \(GenSource _ _ chunks) →
     modifyTVar' chunks (\c → c {genHeld = dropChunk region (genHeld c)})
+  chainChunkLeft svc aid region
   void (applyEvent svc (R.VictimReleased aid region))
   where
     discardOf a = a {arenaResident = discardRegion region (arenaResident a), arenaShrunk = Map.delete region (arenaShrunk a), arenaGeneration = bumpGeneration (arenaGeneration a)}

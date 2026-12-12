@@ -34,6 +34,7 @@ import qualified Test.TerrainRuntime.Budgets as Budgets
 import qualified Test.TerrainRuntime.ViewChunks as ViewChunks
 import qualified Test.TerrainRuntime.FunctionArena as FunctionArena
 import qualified Test.TerrainRuntime.FunctionGround as FunctionGround
+import qualified Test.TerrainRuntime.RevealChain as RevealChain
 import qualified Test.TerrainRuntime.ClientBatchSpec as ClientBatchSpec
 import qualified Test.TerrainRuntime.Closure as Closure
 import qualified Test.TerrainRuntime.Credits as Credits
@@ -146,6 +147,7 @@ entries =
   , Entry "ViewChunks" (Concurrent "view demands through the owner, gated") ViewChunks.spec
   , Entry "FunctionArena" (Concurrent "an arena over the game's generator: the owner, the generation workers and callers' threads, ordered by held calls and gates") FunctionArena.spec
   , Entry "FunctionGround" (Concurrent "surface reads, views and snapshots over the game's generator: the owner, the generation workers and callers' threads, ordered by held calls") FunctionGround.spec
+  , Entry "RevealChain" (Concurrent "a function arena's reveal chain: the owner, the generation workers' packing and analyses, and callers' threads, observed at rest") RevealChain.spec
   , Entry "Oracle" (Concurrent "the service against an independent model, through the owner") Oracle.spec
   , Entry "Interleaving" (Concurrent "orders of the owner's work, ordered by gates") Interleaving.spec
   , Entry "Closure" (Concurrent "closure against pending work, ordered by gates") Closure.spec
