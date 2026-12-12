@@ -1534,8 +1534,9 @@ data Chain = Chain
   , chainPass ∷ !Pass
   , -- | The arena's pause has been seen: its pass starts afresh when the pause ends, whatever ended it.
     chainPauseSeen ∷ !Bool
-  , -- | The read of a page of wanted chunks in flight: the region it reads after ('Nothing': from the first).
-    chainReadFrom ∷ !(Maybe (Maybe RegionCoord))
+  , -- | The read of a page of wanted chunks in flight: the region it reads after ('Nothing': from the first), and how many wanted
+    -- chunks the store held at the version it pinned.
+    chainReadFrom ∷ !(Maybe (Maybe RegionCoord, Int))
   }
 
 -- | A function arena's chain at its open: nothing held, nothing wanted (a new store records no want), a pass at version 0.
