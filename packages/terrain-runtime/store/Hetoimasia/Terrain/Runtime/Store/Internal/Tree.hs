@@ -206,7 +206,7 @@ import Hetoimasia.Terrain.Residency (ArenaId (..))
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format
 import Hetoimasia.Terrain.Runtime.Store.Internal.Page
 import Hetoimasia.Terrain.Runtime.Store.Internal.Ranges (Encoding (..), Field (AnyNumber, Expected, KeyBytes), heldAt, tagAt, tagOf)
-import Hetoimasia.Terrain.Runtime.Store.Internal.Records (be64, decodeKey, decodeValue, encodeBound, encodeKey, encodeValue, nodeBytesLength, treeOfKey)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Records (be64, decodeKey, decodeValue, encodeBound, encodeKey, encodeValue, nodeBytesLength, treeOfKey, widestLinkValueBytes)
 
 -- ---------------------------------------------------------------------------
 -- Window
@@ -426,11 +426,12 @@ fingerprintBytes = 9216
 factsRetainedBytes ∷ Facts → Int
 factsRetainedBytes (Facts _ fs pr) = fingerprintBytes + sum (map factBytesOf fs) + packedReadsBytes pr
 
--- | The accounted bytes of the largest answer a window keeps: the record after a link that is a link to a link, with the question (a kind, a tree
--- and a node) and the answer (a tree, a length, a node and a child). It is held in the plan's RAM (as a retained continuation), never
--- in the window's page bytes.
+-- | The accounted bytes of the largest answer a window keeps: the record after a link that is the widest link a value holds, a function
+-- source's child that names a born parent and a born next ('widestLinkValueBytes'), with the question (a kind, a tree and a node) and
+-- the answer (a tree, a length, a node and that value). It is held in the plan's RAM (as a retained continuation), never in the
+-- window's page bytes.
 recordFactBytes ∷ Int
-recordFactBytes = (2 + nodeBytesLength) + (2 + nodeBytesLength + 1 + nodeBytesLength) + readFactOverheadBytes
+recordFactBytes = (2 + nodeBytesLength) + (2 + nodeBytesLength + widestLinkValueBytes) + readFactOverheadBytes
 
 -- | What one packed fact costs beyond its key and value bytes: a map node and two byte-array headers with their padding. MEASURED
 -- (forced live heap, the suite's @Memory@ regression): at most 100 bytes; held to 128.

@@ -25,6 +25,8 @@
 -- | @Refused (Capacity LooseExceeded)@      | the same; at the smallest unit 'NeedMaintenance' |
 -- | @Refused (Stale _)@                     | 'Replan': the candidate is the caller's to remake|
 -- | @Refused other@ (each constructor named) | 'Refuse', classified by 'classifyPlan'           |
+-- | @ChunkNeeded region@                    | 'Stuck' ('ChunkUnsupplied'): no planner a driver |
+-- |                                         | runs reads a function source's ground            |
 -- +-----------------------------------------+--------------------------------------------------+
 --
 -- A driver that follows this protocol never ends in an @Invalid@, @Integrity@ or @Stale@
@@ -74,7 +76,7 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Protocol
 
 import Data.ByteString (ByteString)
 import Data.Word (Word64)
-import Hetoimasia.Terrain.Coordinate (TileCoord)
+import Hetoimasia.Terrain.Coordinate (RegionCoord, TileCoord)
 import Hetoimasia.Terrain.Discovery (Authority (..), Env)
 import Hetoimasia.Terrain.Residency (Revision (..))
 import Hetoimasia.Terrain.Shape (CornerMask)
@@ -229,6 +231,9 @@ data Stall
   | -- | More checkpoints in ONE window than a plan can take: the bound is 'maxCheckpoints'. A
     -- reduction starts a fresh window and a fresh count (the facts are gone with the window).
     TooManyCheckpoints !Int
+  | -- | The plan suspended on a chunk of a function source's ground ('ChunkNeeded'). The planners a driver runs read a
+    -- recipe's arena, whose edits read no chunk, so this is the planner's defect, as a record it cannot encode is.
+    ChunkUnsupplied !RegionCoord
   deriving stock (Show)
 
 -- | Why a page could not be given to the driver. The two kinds are never confused: a page that
@@ -297,6 +302,7 @@ advance d
         | otherwise → (d {dvAsked = [page], dvProbing = False}, NeedPages [page])
       PendingProbes pages → (d {dvAsked = pages, dvProbing = True}, NeedProbes pages)
       Checkpoint facts → checkpoint facts d
+      ChunkNeeded region → (d, Stuck (ChunkUnsupplied region))
       Refused refusal → refused refusal d
 
 -- | A fresh window of the same version that keeps what the plan proved and read.

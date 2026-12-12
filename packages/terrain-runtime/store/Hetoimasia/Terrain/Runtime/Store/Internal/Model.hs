@@ -94,6 +94,8 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Model
   , planReplacementWith
   , planDiscovery
   , planDiscoveryWith
+  , planChunk
+  , planChunkWith
   , planMaintenanceWith
   , planMaintenance
   , maintenanceOwed
@@ -197,6 +199,7 @@ import Hetoimasia.Terrain.Discovery
   ( Allowance (..)
   , Authority
   , Candidate
+  , ChunkOutcome (ChunkStaged, ChunkSuspended, ChunkUnchanged)
   , ClosureMissing (..)
   , ClosureOutcome (..)
   , ClosureStep (..)
@@ -222,6 +225,7 @@ import Hetoimasia.Terrain.Discovery
   , closureOpen
   , closureOutput
   , envLimits
+  , stageChunkTraced
   , stageNarrowingTraced
   , stageRemovalTraced
   , stageReplacementTraced
@@ -706,12 +710,11 @@ planBuildStepThrough throughWork throughRecords bounds env s win0 = case rPrivat
             (Right (ClosureSuspended missing ws), rs)
               | windowFull bounds win, not (null ws) → written rs ws
               | otherwise → case missing of
-                  MissingTerrain asked → waitingWith bounds fp win (readsAt s win rs asked) (missingAt' asked)
+                  MissingTerrain asked → suspendedReads bounds s fp win rs asked
                   MissingPrivate key → waiting bounds fp win rs (missingWork (below s win) roots key)
             -- the roots say when the records are complete
             (Right _, _) → contradiction
     completed ws = if Stored.Complete `elem` [Stored.progressPhase p | (_, Just (Stored.WorkState p)) ← ws] then Just Opening else Nothing
-    missingAt' asked = missingPage (below s win) (rHeader roots) (committedRoot s) asked
     -- the candidate's own trees take the next outputs, or fold the boundary changes they hold first
     takes request next taken = case candidateHeld (candidateView s next win) (pinRootOf TreePending next) pendingSoftCap of
       Left stop' → waiting bounds fp win noReads (stopWhy stop')
@@ -851,9 +854,12 @@ readsAt s win rs = \case
   where
     packed = packReads (windowPalette win) rs
 
--- | A read phase that needs a page: the page when the window can take it, else a checkpoint of what was read.
+-- | A read phase the model suspended: the page when the window can take it, else a checkpoint of what was read. A chunk of a function
+-- source's ground is no page: the plan names its region ('ChunkNeeded'), and nothing is planned. The one rule for every plan.
 suspendedReads ∷ Bounds → Store → Fingerprint → Window → ReadSet → Lookup → Planned
-suspendedReads bounds s fp win rs key = either (const (Refused (Stale ForeignWindow))) (waitingWith bounds fp win (readsAt s win rs key)) (missingAt s win key)
+suspendedReads bounds s fp win rs = \case
+  LookupChunk region → ChunkNeeded region
+  key → either (const (Refused (Stale ForeignWindow))) (waitingWith bounds fp win (readsAt s win rs key)) (missingAt s win key)
 
 -- | The end of a read phase: more read pages than the residue a promised bound leaves for the edit hand what was read on as facts,
 -- so the edit starts from an empty window; otherwise the edit goes on.
@@ -890,6 +896,26 @@ planDiscoveryWith bounds env s win0 = withWindow s win0 $ \_ →
                 Checkpoint (Facts fp [FactChunk (max discoveryUnitWrites (reportWrites (candidateReport cand) `div` 2))] noReadFacts)
           other → other
     tooBig = shrinkable
+
+-- | Plan the processing of one chunk of a function source: what 'Discovery.stageChunk' stages, as one candidate in one transaction.
+-- The chunk is recorded as processed, its want removed and its obligation queued; no cell changes, no region is marked and the
+-- content revision stays. A chunk with nothing to record is 'NoWork'; one the environment was not given, or a record it reads that
+-- is, is the chunk's region ('ChunkNeeded') or the page to fetch. Over a recipe's environment the plan is refused as invalid
+-- ('ChunkOverRecipe'). It writes at most a unit of discovery's records ('discoveryUnitWrites') and reads fewer than one, so it
+-- cannot shrink and is held to that unit's bounds; its read phase is the removal's ('planRemovalWith').
+planChunk ∷ Env → Store → Window → RegionCoord → Planned
+planChunk = planChunkWith standardBounds
+
+-- | 'planChunk' under given bounds.
+planChunkWith ∷ Bounds → Env → Store → Window → RegionCoord → Planned
+planChunkWith bounds env s win0 region = withWindow s win0 $ \_ →
+  let (fp, win, prov) = readPhase s win0
+   in case stageChunkTraced env (rHeader (sRoots s)) prov (readCapped bounds (editAllowance env)) region of
+        (Left refusal, _) → Refused (refusalOf refusal)
+        (Right ChunkUnchanged, _) → NoWork
+        (Right Discovery.ChunkOverRecipe, _) → Refused (Invalid ChunkOverRecipe)
+        (Right (ChunkSuspended key), rs) → suspendedReads bounds s fp win rs key
+        (Right (ChunkStaged cand), rs) → settleReads bounds fp win rs (planDeltaPinned bounds (sCfg s) (sIdent s) (sRoots s) (pinnedRoots s) win Ordinary (deltaOf cand))
 
 editAllowance ∷ Env → Allowance
 editAllowance = allowanceOf . envLimits

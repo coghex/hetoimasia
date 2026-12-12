@@ -136,6 +136,7 @@ stallText = \case
   PlanRunBeforeSupply ps → "the plan was run before the pages it named were supplied: " <> show ps
   UnaskedPage p → "a page that was not asked for was supplied: " <> show p
   TooManyCheckpoints n → "more checkpoints than a plan can take: " <> show n
+  ChunkUnsupplied region → "the plan needed a chunk of a function source: " <> show region
 
 -- | The window bounds that are exactly the at-once bound of a unit of discovery (one connection inspection) for the heights of
 -- the store's trees: the tightest window the bounds allow it.

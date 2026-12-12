@@ -370,6 +370,7 @@ module Hetoimasia.Terrain.Discovery
   , Todo (..)
   , edgeCount
   , ChunkTodo (..)
+  , chunkTodoPlausible
   , Authority (..)
   , Header (..)
   , pendingObligations

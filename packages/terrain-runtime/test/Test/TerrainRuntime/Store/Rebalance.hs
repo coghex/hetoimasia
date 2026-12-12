@@ -237,9 +237,10 @@ specChurn depth = describe "minimum fill under every write that can shrink a nod
     (hEnd, _) ← foldM (\(h, ref) k → must (commitAndCheck h ref [(k, Just (rootRec 1 False))])) (h0, ref0) (take 25 keys)
     must (checkH hEnd)
   it "splits a node that outgrew a page into halves far above the minimum, whatever the entry sizes (up to the maximum entry)" $ do
-    -- every size list whose total is one entry past a page, entries of 22 to the 130-byte maximum
-    let sizesOf seed = take 80 (iterate (\x → 22 + (x * 37 + seed) `mod` 109) (22 + seed `mod` 109))
-        cases = [xs' | seed ← [1 .. 400], let xs = sizesOf seed, let (pre, _) = span (<= 4052) (scanl1 (+) xs), let xs' = take (length pre + 1) xs, sum xs' > 4052, sum xs' <= 4052 + 130]
+    -- every size list whose total is one entry past a page, entries of 22 to the maximum entry ('maxEntryBytes')
+    let spread = maxEntryBytes - 21
+        sizesOf seed = take 80 (iterate (\x → 22 + (x * 37 + seed) `mod` spread) (22 + seed `mod` spread))
+        cases = [xs' | seed ← [1 .. 400], let xs = sizesOf seed, let (pre, _) = span (<= 4052) (scanl1 (+) xs), let xs' = take (length pre + 1) xs, sum xs' > 4052, sum xs' <= 4052 + maxEntryBytes]
     cases `shouldSatisfy` (not . null)
     [xs | xs ← cases, Just (l, r) ← [splitEven id xs], any (< minNodeBytes) [sum l, sum r]] `shouldBe` []
     [xs | xs ← cases, Nothing ← [splitEven id xs]] `shouldBe` []

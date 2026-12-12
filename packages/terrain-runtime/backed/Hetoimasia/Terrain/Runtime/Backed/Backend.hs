@@ -216,6 +216,7 @@ classifyPlanRefusal = \case
     Plan.TooManyUpdates n → defect ("the planner refused a valid candidate: TooManyUpdates " <> show n)
     Plan.MalformedWrite key → defect ("the planner refused a valid candidate: MalformedWrite " <> show key)
     Plan.UnsupportedRecordKind → defect "the planner refused a candidate that holds a kind this format cannot encode"
+    Plan.ChunkOverRecipe → defect "the planner was asked to plan a chunk over a recipe"
   Capacity why → case why of
     DiskFull needed available protected → HandlePause CondCapacity (FaultFull (AllowanceExhausted needed available protected))
     TreeTooTall tree → HandlePause CondCapacity (FaultFull (TreeBeyondFormat tree))

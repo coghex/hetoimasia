@@ -18,12 +18,22 @@
 --                  3 revision(8) tile(24) zeros(19)       52   -- BornNode
 --                  4 revision(8) tile(24) known(1) zeros(18) 52   -- RebuiltNode
 --                  5 region(24) level(1) y(1) x(1) zeros(24) 52 -- PocketNode; every link key is 52 bytes, so one length for the tree
---               0xFF x(8) y(8) z(8) zeros(27)            52   -- a region's mark: the store's own, no 'RecordKey'; the last tag, so logical scans end there
+--                  6 region(24) zeros(27)                 52   -- KeyProcessed: a function source's chunk recorded as processed
+--                  7 region(24) zeros(27)                 52   -- KeyWanted: a function source's chunk asked for
+--               0xFF x(8) y(8) z(8) zeros(27)            52   -- a region's mark: the store's own, no 'RecordKey'; the last tag
 --             val  0 size(8) known(1)                    10   -- RecRoot
 --                  1 node-key                            53   -- RecChild
+--                  2 size(8) known(1) ask(1) next?    11..44  -- RecLink of a root: a ring's next, an ask, or both
+--                  3 parent ask(1) next?             27..68  -- RecLink of a child
+--                  opens(1)                               1   -- RecProcessed: the faces a pocket opens on, below 64
+--                  0                                      1   -- RecWanted
 --                  (empty)                                0   -- a mark: a region an explicit edit has changed a cell of
 -- TreeTodo    key  sequence(8)                            8
---             val  tile(24) done(1)                      25   -- done in 0 .. 6; 0 only after a closure
+--             val  tile(24) done(1)                      25   -- RecTodo: done in 0 .. 6; 0 only after a closure
+--                  1 chunk(28)                           29   -- RecChunkTodo
+--                  2 tile(24) done(1) first          51..59  -- RecOwed over an edit's own work, done in 1 .. 6
+--                  3 chunk(28) first                 54..62  -- RecOwed over a chunk's own work
+--                  4 first                           26..34  -- RecOwed whose own work is finished
 -- TreeFree    key  start page(8)                          8
 --             val  length(8)                              8   -- at least 1
 -- TreeRetire  key  0x00 version(8)                         9   -- an entry: the version that replaced the pages
@@ -51,15 +61,23 @@
 -- tag 3  the source's own cell        no payload; the run only names the void
 -- @
 --
--- The widest value is 8 + 1 + 3 + 52 = 64 bytes, an exact cell that names a source component: 'maxValueBytes' exactly, so a
--- run value has no spare byte. A tag 0 or 1 value that names no node is the 'RecRun' or 'RecMaskRun' the first two lines
--- describe, so equal runs have one form.
+-- The widest run value is 8 + 1 + 3 + 52 = 64 bytes, an exact cell that names a source component. A tag 0 or 1 value that names
+-- no node is the 'RecRun' or 'RecMaskRun' the first two lines describe, so equal runs have one form.
+--
+-- A function source's records name their nodes unpadded ('nameBytes'): the node's tag and as many bytes as that kind of node
+-- has, 25 for a run's or a cell's void, 28 for a pocket and 33 for a void born by a replacement, and only those kinds. A link
+-- record's ask is the chunks a pocket settled while hidden would have asked for (1 above, 2 below); a link with no next and no
+-- ask is the plain 'RecRoot' or 'RecChild', in their bytes. The widest is a child that names a born parent and a born next,
+-- 1 + 33 + 1 + 33 = 68 bytes ('widestLinkValueBytes'), within 'maxValueBytes'. A chunk ('chunk' above) is its region(24),
+-- the faces it compares and settles (1, never 0), the faces left (1) and its position (2, little-endian). An obligation's own
+-- work is distinguished from an edit's plain obligation by its length: only that one is 25 bytes.
 --
 -- A value that decodes is also checked: a tile and a column are in the supported
 -- range, an interval has @lo < hi@ inside the level limits, a run's tag is one of the four, a mask is in @1 .. 15@ (a zero or
 -- larger mask is malformed), a packed cell is canonical, is a solid and names an index the arena's palette assigns, a node key
 -- decodes, a class size is at least 1, a flag is 0 or 1, an absent optional coordinate is written as zero
--- bytes, and no byte is left over. Everything is bounded by the format's
+-- bytes, a name in a function source's record is of a kind that record may name and one 'pocketNameValid' accepts when it is a
+-- pocket's, an ask is carried only under a pocket's key, and no byte is left over. Everything is bounded by the format's
 -- 'maxKeyBytes' and 'maxValueBytes'.
 --
 -- State, ownership and lifetime: none. Pure functions.
@@ -68,9 +86,10 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Records
   , encodeKey
   , encodeValue
   , storableRecord
-  , storableForm
-  , storableKey
   , decodeKey
+  , processedTag
+  , wantedTag
+  , widestLinkValueBytes
   , markTag
   , isMarkKey
   , markKey
@@ -125,7 +144,7 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Records
   , packed24
   ) where
 
-import Data.Bits (bit, countLeadingZeros, finiteBitSize, shiftR, (.&.))
+import Data.Bits (bit, complement, countLeadingZeros, finiteBitSize, shiftR, (.&.), (.|.))
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS hiding (head, index, last, uncons, unpack, unsnoc)
 import Data.Int (Int32, Int64)
@@ -134,13 +153,13 @@ import Data.Word (Word16, Word32, Word64, Word8)
 import Hetoimasia.Terrain.Cell (Cell (..), Column (..), mkColumn)
 import Hetoimasia.Terrain.Connectivity (Axis (..), keyOrigin, keyParameters, mkComponentKey)
 import Hetoimasia.Terrain.Coordinate (AxisCoord, RegionCoord (..), TileCoord (..), axisFromInteger, axisValue, decomposeTile, tileCoord)
-import Hetoimasia.Terrain.Discovery (Boundary (..), Node (..), Record (..), RecordKey (..), Root (..), RunBody (..), RunValue (..), Todo (..), pocketNameValid, runRecord, validRun)
+import Hetoimasia.Terrain.Discovery (Boundary (..), ChunkTodo (..), Link (..), chunkTodoPlausible, Node (..), Own (..), Record (..), RecordKey (..), Ring (..), Root (..), RunBody (..), RunValue (..), Todo (..), askDown, askUp, linkRecord, pocketNameValid, runRecord, validRun)
 import Hetoimasia.Terrain.Pockets (PocketId (..))
 import Hetoimasia.Terrain.Palette (Palette, mkPackedBits, packCell, packedBits, unpackCell)
 import Hetoimasia.Terrain.Residency (Revision (..))
 import Hetoimasia.Terrain.Shape (cornerMaskValue, mkCornerMask)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format
-import Hetoimasia.Terrain.Runtime.Store.Internal.Ranges (Encoding (..), Field (..), be64, biased, le16, le32, le64, pageAt, storedAt, tagAt, tagOf, within)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Ranges (Encoding (..), Field (..), Tag, be64, biased, le16, le32, le64, pageAt, storedAt, tagAt, tagOf, within)
 
 -- | The lowest supported level, @-2^62@.
 levelMin ∷ Integer
@@ -162,10 +181,10 @@ treeOfKey (KeyRun _ _) = TreeRuns
 treeOfKey (KeyLink _) = TreeLinks
 treeOfKey (KeyTodo _) = TreeTodo
 treeOfKey (KeyArea _) = TreeOrder
--- this format holds no chunk record: such a key's bytes are none a tree holds ('encodeKey'), so a read finds nothing, and the
--- planner refuses a write of one ('storableKey')
-treeOfKey (KeyProcessed _) = TreeOrder
-treeOfKey (KeyWanted _) = TreeOrder
+-- a chunk's record is in the links tree, with a node's key length: a tree written by edits and discovery keeps one key length,
+-- so a deletion never splits a node
+treeOfKey (KeyProcessed _) = TreeLinks
+treeOfKey (KeyWanted _) = TreeLinks
 
 tileBytes ∷ TileCoord → ByteString
 tileBytes (TileCoord x y z) = BS.concat [biased (axisValue x), biased (axisValue y), biased (axisValue z)]
@@ -253,20 +272,78 @@ getNode bs
       1 → storedAt Level Biased bs (off + 1) >>= either (const Nothing) (\c → Just (Just (axis, c))) . axisFromInteger . toInteger
       _ → Nothing
 
+-- | A function source's name of a node: its bytes without the padding that makes a key one length. Only the kinds a function
+-- source's history holds have one ('nameLength').
+nameBytes ∷ Node → ByteString
+nameBytes node = BS.take (maybe nodeBytesLength id (nameLength (tagAt bytes 0))) bytes
+  where
+    bytes = nodeBytes node
+
+-- | The bytes of a name with this tag: a run's or a cell's void, a void born by a replacement or a pocket. No other kind is
+-- named by a function source's record.
+nameLength ∷ Tag → Maybe Int
+nameLength = \case
+  1 → Just 25
+  2 → Just 25
+  3 → Just 33
+  5 → Just 28
+  _ → Nothing
+
+-- | A name at the front of some bytes and the bytes after it.
+getName ∷ ByteString → Maybe (Node, ByteString)
+getName bs
+  | BS.null bs = Nothing
+  | otherwise = do
+      len ← nameLength (tagAt bs 0)
+      if BS.length bs < len then Nothing else Just ()
+      node ← getNode (BS.take len bs <> BS.replicate (nodeBytesLength - len) 0)
+      Just (node, BS.drop len bs)
+
+-- | Whether a node is of a kind a function source's record may name.
+functionName ∷ Node → Bool
+functionName node = isJust (nameLength (tagAt (nodeBytes node) 0))
+
+-- | The tags of a chunk's records in the links tree: past every node's and before a mark's, in the order of 'RecordKey'.
+processedTag, wantedTag ∷ Word8
+processedTag = 6
+wantedTag = 7
+
+-- | The key of a chunk's record: its tag and region, and zeros to a node key's length.
+chunkKey ∷ Word8 → RegionCoord → ByteString
+chunkKey tag (RegionCoord x y z) = BS.concat [BS.singleton tag, biased x, biased y, biased z, BS.replicate (nodeBytesLength - 25) 0]
+
+-- | The region a chunk record's key names, if its tag is this one and the region is a supported one.
+getChunkKey ∷ Word8 → ByteString → Maybe RegionCoord
+getChunkKey tag k
+  | BS.length k == nodeBytesLength, tagAt k 0 == tagOf tag, BS.all (== 0) (BS.drop 25 k) = getRegion k 1
+  | otherwise = Nothing
+
+-- | A supported region at an offset: every cell of it a supported tile.
+getRegion ∷ ByteString → Int → Maybe RegionCoord
+getRegion bs off = RegionCoord <$> storedAt RegionColumn Biased bs off <*> storedAt RegionColumn Biased bs (off + 8) <*> storedAt RegionLevel Biased bs (off + 16)
+
+regionBytes ∷ RegionCoord → ByteString
+regionBytes (RegionCoord x y z) = BS.concat [biased x, biased y, biased z]
+
 -- | The ordered key bytes of a logical key.
 encodeKey ∷ RecordKey → ByteString
 encodeKey (KeyRun col lo) = BS.append (columnBytes col) (biased lo)
 encodeKey (KeyLink node) = nodeBytes node
 encodeKey (KeyTodo n) = be64 n
 encodeKey (KeyArea tile) = BS.cons areaTag (tileBytes tile)
-encodeKey (KeyProcessed _) = BS.singleton unsupportedTag
-encodeKey (KeyWanted _) = BS.singleton unsupportedTag
+encodeKey (KeyProcessed region) = chunkKey processedTag region
+encodeKey (KeyWanted region) = chunkKey wantedTag region
 
 -- | The logical key a tree's key bytes name, if they are well formed.
 decodeKey ∷ TreeId → ByteString → Maybe RecordKey
 decodeKey TreeRuns bs
   | BS.length bs == 24 = KeyRun <$> getColumn bs 0 <*> storedAt Level Biased bs 16
-decodeKey TreeLinks bs = KeyLink <$> getNode bs
+decodeKey TreeLinks bs
+  | BS.length bs == nodeBytesLength = case tagAt bs 0 of
+      tag
+        | tag == tagOf processedTag → KeyProcessed <$> getChunkKey processedTag bs
+        | tag == tagOf wantedTag → KeyWanted <$> getChunkKey wantedTag bs
+        | otherwise → KeyLink <$> getNode bs
 decodeKey TreeTodo bs
   | BS.length bs == 8 = KeyTodo <$> storedAt AnyNumber Be64 bs 0
 decodeKey TreeOrder bs
@@ -288,14 +365,12 @@ isMarkKey k = BS.length k == nodeBytesLength && tagAt k 0 == tagOf markTag
 -- | The key of a region's mark: the tag, the region's three coordinates and zeros to a node key's length, so the tree keeps one key
 -- length.
 markKey ∷ RegionCoord → ByteString
-markKey (RegionCoord x y z) = BS.concat [BS.singleton markTag, biased x, biased y, biased z, BS.replicate (nodeBytesLength - 25) 0]
+markKey = chunkKey markTag
 
 -- | The region a mark's key names, if it is well formed and a supported one: every cell of it a supported tile, which the rows of its three
 -- coordinates ('RegionColumn', 'RegionLevel') allow exactly.
 decodeMarkKey ∷ ByteString → Maybe RegionCoord
-decodeMarkKey k
-  | isMarkKey k, BS.all (== 0) (BS.drop 25 k) = RegionCoord <$> storedAt RegionColumn Biased k 1 <*> storedAt RegionColumn Biased k 9 <*> storedAt RegionLevel Biased k 17
-  | otherwise = Nothing
+decodeMarkKey = getChunkKey markTag
 
 -- | A mark's value: nothing. Its key says everything.
 markValue ∷ ByteString
@@ -325,13 +400,25 @@ encodeValue _ (RecArea (x, y, z) node) = case node of
   RebuiltNode made tile known → BS.concat [biased x, biased y, biased z, rebuiltBytes made tile known]
   -- an area is named only by a closure
   _ → BS.singleton unsupportedTag
--- the records of a function source's processed chunks are not in this format
-encodeValue _ (RecChunkTodo _) = BS.singleton unsupportedTag
-encodeValue _ (RecProcessed _) = BS.singleton unsupportedTag
-encodeValue _ RecWanted = BS.singleton unsupportedTag
--- nor are a function source's rings, asks and lists: the planner refuses them by their form before it encodes ('storableForm')
-encodeValue _ (RecLink _ _) = BS.singleton unsupportedTag
-encodeValue _ (RecOwed _ _) = BS.singleton unsupportedTag
+encodeValue _ (RecChunkTodo todo) = BS.cons 1 (chunkBytes todo)
+encodeValue _ (RecProcessed opens) = BS.singleton opens
+encodeValue _ RecWanted = BS.singleton 0
+-- a function source's names are written unpadded; one of a kind it never names, open sky among them, has no form
+encodeValue _ (RecLink link (Ring next ask))
+  | all functionName (maybe [] pure next <> parents) = case link of
+      LinkRoot (Root size known) → BS.concat [BS.singleton 2, be64 size, BS.singleton (if known then 1 else 0), BS.singleton ask, maybe BS.empty nameBytes next]
+      LinkChild parent → BS.concat [BS.singleton 3, nameBytes parent, BS.singleton ask, maybe BS.empty nameBytes next]
+  | otherwise = BS.singleton unsupportedTag
+  where
+    parents = case link of
+      LinkChild parent → [parent]
+      LinkRoot _ → []
+encodeValue _ (RecOwed own first)
+  | functionName first = case own of
+      OwnEdit (Todo tile done) → BS.concat [BS.singleton 2, tileBytes tile, BS.singleton done, nameBytes first]
+      OwnChunk todo → BS.concat [BS.singleton 3, chunkBytes todo, nameBytes first]
+      OwnDone → BS.cons 4 (nameBytes first)
+  | otherwise = BS.singleton unsupportedTag
 encodeValue palette (RecRunWith hi (RunValue body origin)) = case bodyBytes of
   Just bytes | origin /= Just SkyNode → BS.concat [biased hi, bytes, maybe BS.empty nodeBytes origin]
   _ → BS.singleton unsupportedTag
@@ -358,22 +445,27 @@ unsupportedTag = 0xFF
 storableRecord ∷ Palette → Record → Bool
 storableRecord palette r = encodeValue palette r /= BS.singleton unsupportedTag
 
--- | Whether this format has a record of this form, decided by its constructor alone, before it is encoded: a link record that
--- names a next or carries an ask, and an obligation that heads a list of members owed a visit, are a function source's and have
--- none. A closure's marker over a finished obligation is an ordinary obligation record.
-storableForm ∷ Record → Bool
-storableForm = \case
-  RecLink _ _ → False
-  RecOwed _ _ → False
-  _ → True
+-- | A chunk obligation's bytes: its region, its faces, the faces left and its position.
+chunkBytes ∷ ChunkTodo → ByteString
+chunkBytes (ChunkTodo region faces left at) = BS.concat [regionBytes region, BS.pack [faces, left], le16 at]
 
--- | Whether this format has a key of this kind: a chunk of a function source's record has none, written or deleted. Only those
--- kinds are named; any other key this format cannot encode is refused where it is today, as a malformed write.
-storableKey ∷ RecordKey → Bool
-storableKey = \case
-  KeyProcessed _ → False
-  KeyWanted _ → False
-  _ → True
+-- | The chunk obligation at an offset, and the bytes after it: one the kernel holds an obligation to ('chunkTodoPlausible': a supported
+-- region with a face to compare or settle, no vertical face both compared and settled, and a position within its face).
+getChunk ∷ ByteString → Int → Maybe (ChunkTodo, ByteString)
+getChunk bs off
+  | BS.length bs < off + 28 = Nothing
+  | otherwise = do
+      region ← getRegion bs off
+      faces ← storedAt AnyNumber Byte bs (off + 24)
+      left ← storedAt AnyNumber Byte bs (off + 25)
+      at ← storedAt AnyNumber Le16 bs (off + 26)
+      let todo = ChunkTodo region faces left at
+      if chunkTodoPlausible todo then Just (todo, BS.drop (off + 28) bs) else Nothing
+
+-- | The widest value a function source's link record takes: a child that names a born parent, carries an ask and names a born
+-- next. The widest answer a lookup is charged for ('Hetoimasia.Terrain.Runtime.Store.Internal.Tree.recordFactBytes') rests on it.
+widestLinkValueBytes ∷ Int
+widestLinkValueBytes = 1 + 33 + 1 + 33
 
 -- | The record a value names under a key, if the value is well formed and of the kind the key requires, and, for a run, if
 -- every cell it names is a solid of a material the palette assigns.
@@ -405,9 +497,43 @@ decodeValue _ (KeyLink node) bs
       1 → do
         parent ← getNode (BS.drop 1 bs)
         if parent /= node then Just (RecChild parent) else Nothing
+      2 | BS.length bs >= 11 → do
+        root ← Root <$> storedAt ClassMembers Be64 bs 1 <*> flagAt bs 9
+        ringed (LinkRoot root) (BS.drop 10 bs)
+      3 → do
+        (parent, rest) ← getName (BS.drop 1 bs)
+        if parent /= node then ringed (LinkChild parent) rest else Nothing
       _ → Nothing
+  where
+    -- the ask and the next that follow the link; a ring is written only under a function source's node and only when it is not
+    -- empty, an ask only under a pocket's
+    ringed link rest = do
+      ask ← if BS.null rest then Nothing else storedAt AnyNumber Byte rest 0
+      next ← if BS.length rest == 1 then Just Nothing else (\(n, left) → if BS.null left then Just (Just n) else Nothing) =<< getName (BS.drop 1 rest)
+      let ring = Ring next ask
+          record = linkRecord link ring
+          pocketKey = case node of PocketNode _ → True; _ → False
+      if functionName node && ask .&. complement (askUp .|. askDown) == 0 && (ask == 0 || pocketKey) && record == RecLink link ring
+        then Just record
+        else Nothing
 decodeValue _ (KeyTodo _) bs
   | BS.length bs == 25 = (\tile done → RecTodo (Todo tile done)) <$> getTile bs 0 <*> storedAt DoneEdges Byte bs 24
+  | BS.null bs = Nothing
+  | otherwise = case tagAt bs 0 of
+      1 → getChunk bs 1 >>= \(todo, rest) → if BS.null rest then Just (RecChunkTodo todo) else Nothing
+      2 | BS.length bs > 26 → do
+        tile ← getTile bs 1
+        done ← storedAt DoneEdges Byte bs 25
+        if done >= 1 then owed (OwnEdit (Todo tile done)) (BS.drop 26 bs) else Nothing
+      3 → getChunk bs 1 >>= \(todo, rest) → owed (OwnChunk todo) rest
+      4 → owed OwnDone (BS.drop 1 bs)
+      _ → Nothing
+  where
+    owed own rest = getName rest >>= \(first, left) → if BS.null left then Just (RecOwed own first) else Nothing
+decodeValue _ (KeyProcessed _) bs
+  | BS.length bs == 1 = storedAt AnyNumber Byte bs 0 >>= \opens → if opens < 64 then Just (RecProcessed opens) else Nothing
+decodeValue _ (KeyWanted _) bs
+  | bs == BS.singleton 0 = Just RecWanted
 decodeValue _ (KeyArea lower) bs
   | BS.length bs == 57 = do
       upper ← getEnds bs 0

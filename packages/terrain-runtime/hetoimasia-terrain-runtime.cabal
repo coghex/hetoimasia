@@ -270,6 +270,7 @@ test-suite terrain-runtime-tests
         Test.TerrainRuntime.Store.Depth
         Test.TerrainRuntime.Store.Evidence
         Test.TerrainRuntime.Store.Faults
+        Test.TerrainRuntime.Store.FunctionRecords
         Test.TerrainRuntime.Store.Fuzz
         Test.TerrainRuntime.Store.FuzzTrees
         Test.TerrainRuntime.Store.Harness
@@ -398,6 +399,7 @@ test-suite terrain-runtime-full-depth-tests
         Test.TerrainRuntime.Store.Cycles
         Test.TerrainRuntime.Store.Depth
         Test.TerrainRuntime.Store.Evidence
+        Test.TerrainRuntime.Store.FunctionRecords
         Test.TerrainRuntime.Store.Fuzz
         Test.TerrainRuntime.Store.FuzzTrees
         Test.TerrainRuntime.Store.Harness

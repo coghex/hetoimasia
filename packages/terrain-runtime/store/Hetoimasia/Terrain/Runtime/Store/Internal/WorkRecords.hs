@@ -1,7 +1,7 @@
 -- | The byte form of a closure's private records, the entries of 'TreeWork'.
 --
 -- A key is the tag of its kind and the ordered bytes of what it names, so the order of the bytes is the order of 'WorkKey'. The
--- control record is longer than a value may be: it is written as 'progressChunks' values of 'maxValueBytes', the last padded with
+-- control record is longer than a value may be: it is written as 'progressChunks' values of 'progressChunkBytes', the last padded with
 -- zeros, under one key each, so a write always replaces all of it.
 --
 -- @
@@ -268,6 +268,11 @@ packRequest palette = toShort . put (entries palette)
 -- ---------------------------------------------------------------------------
 -- Keys and values
 
+-- | The bytes of each value the control record takes: 64, the value limit it was laid out under, kept when the page's value limit
+-- rose to 72 (D-19 as amended), so the record's format does not change with it.
+progressChunkBytes ∷ Int
+progressChunkBytes = 64
+
 -- | How many values the control record takes.
 progressChunks ∷ Int
 progressChunks = fromInteger (snd (fieldRange ProgressChunk)) + 1
@@ -316,8 +321,8 @@ encodeWork palette key record = case key of
   _ → [(encodeWorkKey key, bytes)]
   where
     bytes = value <$> record
-    padded bs = bs <> BS.replicate (progressChunks * maxValueBytes - BS.length bs) 0
-    chunks bs = [BS.take maxValueBytes (BS.drop (i * maxValueBytes) bs) | i ← [0 .. progressChunks - 1]]
+    padded bs = bs <> BS.replicate (progressChunks * progressChunkBytes - BS.length bs) 0
+    chunks bs = [BS.take progressChunkBytes (BS.drop (i * progressChunkBytes) bs) | i ← [0 .. progressChunks - 1]]
     value = \case
       WorkState p → put (progress palette) p
       WorkMark → BS.singleton 0
@@ -332,7 +337,7 @@ decodeWork ∷ Palette → WorkKey → ByteString → Maybe WorkRecord
 decodeWork palette key bs = case key of
   WorkProgress → do
     (p, rest) ← get (progress palette) bs
-    guard (BS.length bs == progressChunks * maxValueBytes && BS.all (== 0) rest)
+    guard (BS.length bs == progressChunks * progressChunkBytes && BS.all (== 0) rest)
     Just (WorkState p)
   WorkBox _ → whole (optional box) bs WorkMember
   WorkColumn {} → mark
@@ -378,6 +383,6 @@ noRecord = BS.replicate 4 0
 validWorkEntry ∷ Palette → Word64 → ByteString → ByteString → Bool
 validWorkEntry palette total k v = case decodeWorkKey k of
   _ | isJust (privatePageOf total k) → v == privatePageMark
-  Just WorkProgress → BS.length v == maxValueBytes
+  Just WorkProgress → BS.length v == progressChunkBytes
   Just key → decodeWork palette key v /= Nothing
   Nothing → False

@@ -558,6 +558,7 @@ classifyPlan r = case r of
     MalformedWrite _ → FailInvalid
     VersionArithmetic → FailInvalid
     UnsupportedRecordKind → FailInvalid
+    ChunkOverRecipe → FailInvalid
     DiscoveryRefusal _ → FailInvalid
   Capacity why → case why of
     DiskFull {} → FailDisk
