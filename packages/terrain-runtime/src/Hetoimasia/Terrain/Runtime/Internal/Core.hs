@@ -28,7 +28,6 @@ module Hetoimasia.Terrain.Runtime.Internal.Core
   , chainChunkArrived
   , endChainOf
   , leaveLine
-  , takeUp
   , slotHoldsGround
   , dropOrphanAnalyses
   , orphanAnalyses
@@ -320,18 +319,15 @@ chainChunkLeft ∷ Service → ArenaId → RegionCoord → STM ()
 chainChunkLeft svc aid region = modifyChain svc aid $ \c →
   c {chainUnstaged = Set.delete region (chainUnstaged c), chainPass = (chainPass c) {passStaged = Set.delete region (passStaged (chainPass c))}}
 
--- | THE HEAD LEAVES THE LINE (staged, refused for another reason, or its arena paused, closed or retired): the marked pieces of
--- every arena are tried again in turn, and the first refused for room is the new head.
+-- | THE LINE IS SETTLED: its head's try ended, or the head is owed nothing any more, or its arena paused, closed or retired. The
+-- line is left empty and every arena's pass starts afresh, at its store's version now; the first piece refused for room after
+-- that is the new head.
 leaveLine ∷ Service → STM ()
-leaveLine svc = modifySt svc $ \st → st {stateLineHead = Nothing, stateChains = Map.map (\c → c {chainPass = takeUp (chainPass c)}) (stateChains st)}
-
--- | A pass taken up again from its marked piece, if it has one: that piece and those after it in the order count as not tried.
-takeUp ∷ Pass → Pass
-takeUp p = case passMark p of
-  Nothing → p
-  Just (ChainBatch, _) → p {passBatchTried = False, passStaged = Set.empty, passPage = [], passNext = Just Nothing, passFloor = Nothing, passMark = Nothing, passRead = Nothing}
-  Just (ChainStage r, _) → p {passStaged = Set.filter (< r) (passStaged p), passPage = [], passNext = Just Nothing, passFloor = Nothing, passMark = Nothing, passRead = Nothing}
-  Just (ChainWant r, from) → p {passPage = [], passNext = Just from, passFloor = Just r, passMark = Nothing, passRead = Nothing}
+leaveLine svc = modifySt svc $ \st →
+  st
+    { stateLineHead = Nothing
+    , stateChains = Map.mapWithKey (\aid c → c {chainPass = newPass (maybe (passVersion (chainPass c)) (storeVersion . arenaStore) (Map.lookup aid (stateArenas st)))}) (stateChains st)
+    }
 
 -- | THE END OF AN ARENA'S CHAIN, by its close or its retirement, and of its piece in hand: its asks go with the arena's other
 -- demand ('R.RetireArena'), its analysed chunks are released (one a worker has claimed ends when the worker reports, as a claimed
@@ -369,7 +365,9 @@ orphanAnalyses st = [key | (key@(a, _), rec) ← Map.toList (stateAnalyses st), 
   where
     owned rec = maybe False ((== analysisAttempt rec) . pieceAttempt) (statePiece st)
 
--- | Drop the analyses no piece owns and nothing holds (a claimed one is its worker's to let go of).
+-- | THE ONE PLACE THAT REMOVES ANALYSED CHUNKS' RECORDS: those no piece in hand owns, that no worker has claimed and whose ground
+-- no plan in the slot still holds. The piece's end, an arena's end, the service's close, a worker's report or exit and the end of
+-- a plan of the slot all go through it.
 dropOrphanAnalyses ∷ Service → STM ()
 dropOrphanAnalyses svc = do
   st ← readSt svc
@@ -647,11 +645,11 @@ settleCallsSTM svc = do
         GenSource _ _ chunks → when (Map.notMember key (stateTakers st)) (modifyTVar' chunks (\c → c {genArrived = Map.delete region (genArrived c)}))
       _ ← pure aid
       forM_ (Set.toList (callWaiting call)) (acknowledgeEnded svc)
-  -- an analysis no worker has claimed is the close's to drop, with the piece in hand and its ground; a claimed one is its
-  -- worker's to let go of
+  -- the piece in hand ends with the close, and its ground with it; its analyses go by the one place that removes them, which
+  -- keeps one a worker has claimed (its worker's to let go of) and one a plan in the slot still holds (until the owner cancels it)
   forM_ (statePiece st) (emptyGround . pieceGround)
-  modifySt svc $ \cur →
-    cur {stateAnalyses = Map.filter analysisClaimed (stateAnalyses cur), statePiece = Nothing, stateLineHead = Nothing}
+  modifySt svc (\cur → cur {statePiece = Nothing, stateLineHead = Nothing})
+  dropOrphanAnalyses svc
 
 -- | End a job that waited for a call the close took, or whose worker let go of it with the service closed: in the model and here,
 -- in one transaction, so its every credit returns now. A cancelling job is acknowledged. One still running (an interest the owner

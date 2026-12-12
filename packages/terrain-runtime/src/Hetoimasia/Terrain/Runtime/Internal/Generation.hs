@@ -126,7 +126,7 @@ analyseCall svc index key@(_, region) (PieceGround source chunks analysedVar) = 
 
 -- | A worker lets go of its analysis with its result. While the service is open and the piece it was made for is in hand and names
 -- the chunk, the result is kept for the owner (the analysed chunk written to the piece's ground by @keep@); otherwise, the service
--- closed, the arena gone or the piece ended, the analysis is removed and nothing is kept. Until then it is counted among the
+-- closed, the arena gone or the piece ended, nothing is kept and the record goes by the one place that removes analyses. Until then it is counted among the
 -- service's two.
 reportAnalysisSTM ∷ Service → Int → RegionKey → STM () → AnalysisResult → STM ()
 reportAnalysisSTM svc index key@(aid, region) keep result = do
@@ -134,12 +134,14 @@ reportAnalysisSTM svc index key@(aid, region) keep result = do
   forM_ (Map.lookup key (stateAnalyses st)) $ \rec → case analysisPhase rec of
     AnalysisClaimed claimer
       | claimer /= index → pure ()
-      | statePhase st == Closing || not named → modifySt svc (\cur → cur {stateAnalyses = Map.delete key (stateAnalyses cur)})
       | otherwise → do
-          when (result == AnalysisMade) keep
+          -- checked first: a report for a piece that is not current keeps nothing of its result
+          when (result == AnalysisMade && current) keep
           modifySt svc (\cur → cur {stateAnalyses = Map.insert key rec {analysisPhase = AnalysisEnded result} (stateAnalyses cur)})
+          -- the worker has let go of it; one no piece in hand owns goes by the one place that removes analyses
+          dropOrphanAnalyses svc
       where
-        named = Map.member aid (stateArenas st) && analysisCurrent st aid region rec
+        current = statePhase st /= Closing && Map.member aid (stateArenas st) && analysisCurrent st aid region rec
     _ → pure ()
 
 -- | A worker lets go of its call with its result. While the service is open the result is kept for the owner (the chunk written
@@ -163,7 +165,9 @@ guardSTM svc index = do
   st ← readSt svc
   forM_ [(key, call) | (key, call) ← Map.toList (stateCalls st), CallClaimed claimer ← [callPhase call], claimer == index] $ \(key, call) →
     letGo svc key call
-  modifySt svc (\cur → cur {stateAnalyses = Map.filter (\rec → analysisPhase rec /= AnalysisClaimed index) (stateAnalyses cur)})
+  -- the analysis it had claimed ends with no result, and goes by the one place that removes analyses
+  modifySt svc (\cur → cur {stateAnalyses = Map.map (\rec → if analysisPhase rec == AnalysisClaimed index then rec {analysisPhase = AnalysisEnded AnalysisNoChunk} else rec) (stateAnalyses cur)})
+  dropOrphanAnalyses svc
 
 -- | A claimed call ends with the service closed: it is removed, and the jobs that waited for it are acknowledged and their
 -- every credit returns, whether the owner still runs or has ended.

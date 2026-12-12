@@ -157,6 +157,8 @@ module Hetoimasia.Terrain.Runtime.Internal.Types
   , newChain
   , Pass (..)
   , newPass
+  , WantPage (..)
+  , WantRead (..)
   , ChainTarget (..)
   , Piece (..)
   , PieceEnd (..)
@@ -1534,9 +1536,8 @@ data Chain = Chain
   , chainPass ∷ !Pass
   , -- | The arena's pause has been seen: its pass starts afresh when the pause ends, whatever ended it.
     chainPauseSeen ∷ !Bool
-  , -- | The read of a page of wanted chunks in flight: its serial, the region it reads after ('Nothing': from the first), and how
-    -- many wanted chunks the store held at the version it pinned. Only the pass that started it ('passRead') takes its result.
-    chainReadFrom ∷ !(Maybe (Word64, Maybe RegionCoord, Int))
+  , -- | The read of a page of wanted chunks in flight.
+    chainReadFrom ∷ !(Maybe WantRead)
   }
 
 -- | A function arena's chain at its open: nothing held, nothing wanted (a new store records no want), a pass at version 0.
@@ -1546,7 +1547,7 @@ newChain = Chain Set.empty 0 (newPass 0) False Nothing
 -- | AN ARENA'S PASS through what its chain owes, in one fixed order: the batch, the held chunks owed their staging, and the
 -- store's wanted chunks in the store's order, read a page at a time. In a pass each piece is tried at most once. What a refusal
 -- leaves is not a record per piece but the pass's witnesses: the store version it started at and the oldest reader pin at its
--- first plan a reader blocked; and the mark of its first piece that waits for room.
+-- first plan a reader blocked.
 data Pass = Pass
   { passVersion ∷ !Word64
   , -- | The oldest reader pin at the pass's first plan that a reader blocked ('Nothing': no reader blocked one).
@@ -1554,30 +1555,36 @@ data Pass = Pass
   , passBatchTried ∷ !Bool
   , -- | The held chunks whose staging the pass has tried.
     passStaged ∷ !(Set RegionCoord)
-  , -- | The page of wanted chunks read, less those tried.
-    passPage ∷ ![RegionCoord]
-  , -- | The region the page was read after ('Nothing': from the first).
-    passPageFrom ∷ !(Maybe RegionCoord)
-  , -- | Where the next page starts: 'Just' the region it is read after ('Nothing': from the first), or 'Nothing' once the pass
-    -- has read to the store's last wanted chunk.
-    passNext ∷ !(Maybe (Maybe RegionCoord))
-  , -- | Wanted chunks before this one were tried already: the pass took up again from a marked want.
-    passFloor ∷ !(Maybe RegionCoord)
-  , -- | The first piece of the pass that waits for room, refused or held back, with the page it was read in for a want.
-    passMark ∷ !(Maybe (ChainTarget, Maybe RegionCoord))
-  , -- | The head of the line, tried when the line moved: tried in this pass, so it is passed over when the pass reaches it, a
-    -- page read again included.
-    passSkip ∷ !(Maybe ChainTarget)
-  , -- | The serial of the read of wanted chunks this pass started and waits for. A new pass, or one taken up again, has none, so
-    -- a read started before it is not its reading of what the store records, and its result is dropped.
-    passRead ∷ !(Maybe Word64)
+  , -- | The page of wanted chunks last read, less those tried. It counts only at the store version it was read at.
+    passPage ∷ !(Maybe WantPage)
+  , -- | The last wanted chunk the pass tried: it reads on after it ('Nothing': from the first).
+    passLastWant ∷ !(Maybe RegionCoord)
+  , -- | The store version at which the pass's wanted chunks ended, its read refused: they are tried again in the next pass.
+    passWantsEnd ∷ !(Maybe Word64)
   }
 
 -- | A pass at a store version, with nothing tried.
 newPass ∷ Word64 → Pass
-newPass version = Pass version Nothing False Set.empty [] Nothing (Just Nothing) Nothing Nothing Nothing Nothing
+newPass version = Pass version Nothing False Set.empty Nothing Nothing Nothing
 
--- | What a piece of the chain's work is for.
+-- | WHAT THE STORE RECORDS OF THE WANTED CHUNKS at one version from one place: a page, less those the pass has tried. It counts
+-- only while the store is at that version.
+data WantPage = WantPage
+  { pageVersion ∷ !Word64
+  , pageChunks ∷ ![RegionCoord]
+  , -- | The read reached the store's last wanted chunk.
+    pageLast ∷ !Bool
+  }
+
+-- | A read of the wanted chunks in flight: the store version it pinned, the region it reads after ('Nothing': from the first),
+-- and how many wanted chunks the store held at that version. Its result is current only while the store is at that version and
+-- the pass reads on from that place.
+data WantRead = WantRead
+  { readVersion ∷ !Word64
+  , readFrom ∷ !(Maybe RegionCoord)
+  , readCounted ∷ !Int
+  }
+
 data ChainTarget
   = -- | A held chunk not staged since it arrived.
     ChainStage !RegionCoord
@@ -1600,8 +1607,6 @@ data ChainTarget
 data Piece = Piece
   { pieceArena ∷ !ArenaId
   , pieceTarget ∷ !ChainTarget
-  , -- | The page a wanted chunk was read in, for the mark if it waits for room.
-    pieceFrom ∷ !(Maybe RegionCoord)
   , pieceNamed ∷ ![RegionCoord]
   , pieceSingle ∷ !Bool
   , pieceAsks ∷ ![RegionCoord]
@@ -1633,7 +1638,7 @@ data PieceEnd
   deriving stock (Eq, Show)
 
 -- | THE HEAD OF THE LINE FOR ROOM: the first piece refused for room, in whichever arena, and its asks in order. While there is a
--- head no chain makes an ask that would have to load a chunk.
+-- head no chain makes an ask that would have to load a chunk. The line keeps nothing but its head.
 data LineHead = LineHead
   { headArena ∷ !ArenaId
   , headTarget ∷ !ChainTarget

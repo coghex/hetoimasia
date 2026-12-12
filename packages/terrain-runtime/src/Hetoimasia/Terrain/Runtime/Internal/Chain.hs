@@ -19,7 +19,16 @@
 -- ('Txn.NeedsChunk'), and the piece asks for the chunk, has it analysed and plans again with it. A batch that names a third chunk
 -- is planned again as one structural update ('singleUpdate'). Anything else ends the piece ('PieceEnd'), in one step that
 -- releases its every ask and analysed chunk; its plan, if one runs, is cancelled at the owner's next step. Only its own
--- publication completes it. When a piece ends, another arena with work ready goes before the same arena goes again.
+-- publication completes it, and the store's answer that a held chunk's staging has nothing to do. When a piece ends, another
+-- arena with work ready goes before the same arena goes again.
+--
+-- == What is current
+--
+-- Everything in flight is applied in one place for its kind, which first checks it against what started it and, if that is no
+-- longer current, records nothing of it: a load's report and an arrival ('Core.applyEvent', 'Core.chainChunkArrived', against
+-- the piece's asks), an analysis ('analysisCurrent', the piece's attempt), a plan's result ('chainSlotOver', the piece in hand
+-- and not ended; its publication, 'chainPlanValid'), a read of the wanted chunks ('chainReadOver', the store version it pinned
+-- and the place it read from).
 --
 -- == Passes and what a refusal leaves
 --
@@ -27,16 +36,20 @@
 -- staging, and the store's wanted chunks in the store's order. In a pass each piece is tried at most once. No record is kept per
 -- refused piece: the pass keeps the store version it started at and the oldest reader pin at its first plan a reader blocked.
 -- When no piece of the pass is left to try, a new pass starts if either has moved; otherwise the chain rests. A chunk that
--- arrives without the piece in hand having asked for it starts its arena's pass afresh. A pause of the arena and storage pressure
--- are gates, not refusals: a try they stop marks nothing, and the pass starts afresh when the pause ends.
+-- arrives without the piece in hand having asked for it starts its arena's pass afresh. What the pass read of the wanted chunks
+-- counts only at the store version it was read at ('WantPage'): once the version moves, the pass reads on after the last wanted
+-- chunk it tried. A pause of the arena and storage pressure are gates, not refusals: a try they stop marks nothing, and the pass
+-- starts afresh when the pause ends.
 --
 -- == One line for room
 --
 -- The first piece refused for room, by a busy ask or an ask the model dropped with no failure of its load, is the head of one
--- line ('LineHead'). While there is a head no chain makes an ask that would have to load a chunk: such a piece is held back, and
--- each arena marks the first piece of its pass that waits for room. The line moves when the model, as it is, would admit the
--- head's next ask (a dry run of the model's step, its result dropped); the head is then tried first, and each pass is taken up
--- again from its mark. A head staged, refused for another reason, or whose arena pauses, closes or retires leaves the line.
+-- line ('LineHead'), which keeps nothing else. While there is a head no chain makes an ask that would have to load a chunk: such
+-- a piece is held back, tried like any other piece of its pass. The line moves when the model, as it is, would admit the head's
+-- next ask (a dry run of the model's step, its result dropped); the head is then tried first, before any other arena's turn, and
+-- its try counts as its arena's turn. When that try ends every arena's pass starts afresh, and the piece is the head again only
+-- if room refused it again. A head owed nothing any more, or whose arena pauses, closes or retires, leaves the line, and every
+-- pass starts afresh then too.
 --
 -- == A check is not a try
 --
@@ -56,8 +69,7 @@ module Hetoimasia.Terrain.Runtime.Internal.Chain
   , chainCommitted
   , chainWantsChanged
   , wantedPageSize
-  , chainWantedRead
-  , chainReadEnded
+  , chainReadOver
   , chainPlanValid
   , analysisCurrent
   , singleUpdate
@@ -132,17 +144,21 @@ planning st aid = case stateSlot st of
   Nothing → False
 
 -- | What the arena's pass offers next, in its fixed order: the batch, the held chunks owed their staging, the wanted chunks read.
+-- A page of wanted chunks counts only at the store version it was read at; past it, the pass reads on after the last it tried.
 nextOf ∷ Arena → Chain → Next
 nextOf arena c
-  | queued, not (passBatchTried p), not (skip ChainBatch) = NextPiece ChainBatch
-  | r : _ ← [r | r ← Set.toAscList (chainUnstaged c), Set.notMember r (passStaged p), not (skip (ChainStage r))] = NextPiece (ChainStage r)
-  | r : _ ← [r | r ← passPage p, not (skip (ChainWant r))] = NextPiece (ChainWant r)
-  | Just after ← passNext p, chainWantedCount c > 0 = NextRead after
+  | queued, not (passBatchTried p) = NextPiece ChainBatch
+  | r : _ ← [r | r ← Set.toAscList (chainUnstaged c), Set.notMember r (passStaged p)] = NextPiece (ChainStage r)
+  | Just page ← current, r : _ ← pageChunks page = NextPiece (ChainWant r)
+  | Just page ← current, pageLast page = Exhausted
+  | passWantsEnd p == Just version = Exhausted
+  | chainWantedCount c > 0 = NextRead (passLastWant p)
   | otherwise = Exhausted
   where
     p = chainPass c
+    version = storeVersion (arenaStore arena)
     queued = D.pendingObligations (storeHeader (arenaStore arena)) > 0
-    skip target = passSkip p == Just target
+    current = passPage p >>= \page → if pageVersion page == version then Just page else Nothing
 
 -- | WHETHER THE LINE MOVES: the model, as it is, would admit the head's next ask. Its asks in order, the chunks at the front that
 -- are held, then the first that is not: a dry run of the model's step whose result is dropped. Never while the head's arena is
@@ -334,9 +350,9 @@ chainStepSTM startRead svc = readSt svc >>= go . chainSteps
       startRead aid after >>= \case
         -- in the transaction that pins its version: the count is the one at that version, and the read is this pass's
         True → do
-          serial ← newAttempt svc
-          modifyChain svc aid (\c → c {chainReadFrom = Just (serial, after, chainWantedCount c), chainPass = (chainPass c) {passRead = Just serial}})
-          pure True
+          st ← readSt svc
+          let version = maybe 0 (storeVersion . arenaStore) (Map.lookup aid (stateArenas st))
+          True <$ modifyChain svc aid (\c → c {chainReadFrom = Just (WantRead version after (chainWantedCount c))})
         False → go rest
     go (step : _) = True <$ perform step
     perform = \case
@@ -363,32 +379,20 @@ chainStepSTM startRead svc = readSt svc >>= go . chainSteps
         st ← readSt svc
         forM_ (stateLineHead st) $ \h → do
           -- each pass is taken up again from its mark; the head is tried first, so its own pass passes over it
-          -- the head's try is its one try of the pass: it is off the page like any piece chosen, and passed over on a page read again
-          modifySt svc (\cur → cur {stateChains = Map.map (\c → c {chainPass = takeUp (chainPass c)}) (stateChains cur)})
-          modifyChain svc (headArena h) (\c → c {chainPass = (tried (headTarget h) (chainPass c)) {passSkip = Just (headTarget h)}})
-          takeInHand svc (headArena h) (headTarget h) Nothing True
+          -- tried before any other piece; every pass starts afresh when its try ends
+          takeInHand svc (headArena h) (headTarget h) True
       Choose aid target → do
-        st ← readSt svc
-        let from = passPageFrom (chainPass (chainOf st aid))
         -- tried in this pass, whatever the try's end
         modifyChain svc aid (\c → c {chainPass = tried target (chainPass c)})
-        takeInHand svc aid target (case target of ChainWant _ → from; _ → Nothing) False
+        takeInHand svc aid target False
       ReadWants _ _ → pure ()
 
--- | A piece counted as tried in its pass: off the page for a want.
+-- | A piece counted as tried in its pass: a want off the page, and the place the pass reads on after.
 tried ∷ ChainTarget → Pass → Pass
 tried target p = case target of
   ChainBatch → p {passBatchTried = True}
   ChainStage region → p {passStaged = Set.insert region (passStaged p)}
-  ChainWant region → p {passPage = filter (/= region) (passPage p)}
-
--- | Where a piece stands in its pass's order: the batch, the held chunks owed their staging, then the wanted chunks, each in the
--- store's order.
-orderOf ∷ ChainTarget → (Int, Maybe RegionCoord)
-orderOf = \case
-  ChainBatch → (0, Nothing)
-  ChainStage region → (1, Just region)
-  ChainWant region → (2, Just region)
+  ChainWant region → p {passPage = fmap (\page → page {pageChunks = filter (/= region) (pageChunks page)}) (passPage p), passLastWant = Just region}
 
 -- | A new pass of the arena at its store's version now, with nothing tried (and its pause, as seen).
 freshPass ∷ Service → ArenaId → Bool → STM ()
@@ -398,8 +402,8 @@ freshPass svc aid seen = do
     modifyChain svc aid (\c → c {chainPass = newPass (storeVersion (arenaStore arena)), chainPauseSeen = seen})
 
 -- | Take a piece of an arena's work in hand: a new attempt, with ground of its own.
-takeInHand ∷ Service → ArenaId → ChainTarget → Maybe RegionCoord → Bool → STM ()
-takeInHand svc aid target from headTry = do
+takeInHand ∷ Service → ArenaId → ChainTarget → Bool → STM ()
+takeInHand svc aid target headTry = do
   st ← readSt svc
   forM_ (Map.lookup aid (stateArenas st) >>= arenaGenerator) $ \(GenSource source _ chunks) → do
     analysed ← newTVar Map.empty
@@ -411,7 +415,6 @@ takeInHand svc aid target from headTry = do
               Piece
                 { pieceArena = aid
                 , pieceTarget = target
-                , pieceFrom = from
                 , pieceNamed = []
                 , pieceSingle = False
                 , pieceAsks = []
@@ -447,40 +450,33 @@ askFor svc region = do
             endPiece svc EndRefused
 
 -- | END THE PIECE IN HAND, in one step: its asks are released (on the model's one list of events that may free room), its
--- analysed chunks released (one a worker has claimed is dropped by the worker's report), and what its end means for its pass and
--- the line recorded. Refused for room, it is the head of the line if there is none, and its arena's mark if the pass has none;
--- held back, its arena's mark; a reader's refusal is the pass's witness; any other end of the head takes it out of the line.
+-- analysed chunks released (one a worker has claimed goes when the worker reports), and what its end means for its pass and the
+-- line recorded. The head's try settles the line: every pass starts afresh, and the piece is the head again only if room refused
+-- it again. Any other piece refused for room is the head if there is none. A reader's refusal is the pass's witness.
 endPiece ∷ Service → PieceEnd → STM ()
 endPiece svc why = do
   st ← readSt svc
   forM_ (statePiece st) $ \p → do
     let aid = pieceArena p
         target = pieceTarget p
-        isHead = fmap (\h → (headArena h, headTarget h)) (stateLineHead st) == Just (aid, target)
-        -- the pass's first piece that waits for room, in the pass's order
-        earlier new old = if orderOf (fst new) < orderOf (fst old) then new else old
-        mark = modifyChain svc aid (\c → c {chainPass = (chainPass c) {passMark = Just (maybe (target, pieceFrom p) (earlier (target, pieceFrom p)) (passMark (chainPass c)))}})
     forM_ (pieceAsks p) $ \region → applyEvent svc (R.ReleaseChunkAsk aid region)
-    releaseGround svc p
+    releaseGround p
     modifySt svc (\cur → cur {statePiece = Nothing, stateChainLast = Just aid})
+    dropOrphanAnalyses svc
+    case why of
+      EndReader pin → modifyChain svc aid (\c → c {chainPass = (chainPass c) {passPin = passPin (chainPass c) <|> Just pin}})
+      _ → pure ()
+    when (pieceHeadTry p) (leaveLine svc)
     case why of
       EndRoom asks → do
-        when (isNothing (stateLineHead st) || isHead) $
-          modifySt svc (\cur → cur {stateLineHead = Just (LineHead aid target asks)})
-        mark
-      EndHeldBack → mark
-      EndReader pin → do
-        modifyChain svc aid (\c → c {chainPass = (chainPass c) {passPin = passPin (chainPass c) <|> Just pin}})
-        when isHead (leaveLine svc)
-      _ → when isHead (leaveLine svc)
+        cur ← readSt svc
+        when (isNothing (stateLineHead cur)) $ modifySt svc (\s' → s' {stateLineHead = Just (LineHead aid target asks)})
+      _ → pure ()
 
--- | Release a piece's analysed chunks: its ground emptied, and its analyses no worker has claimed removed.
-releaseGround ∷ Service → Piece → STM ()
-releaseGround svc p = do
-  case pieceGround p of
-    PieceGround _ _ analysed → writeTVar analysed Map.empty
-  modifySt svc $ \cur →
-    cur {stateAnalyses = Map.filter (\rec → analysisAttempt rec /= pieceAttempt p || analysisClaimed rec) (stateAnalyses cur)}
+-- | Release a piece's analysed chunks: its ground emptied. Its analyses' records go by the one place that removes them.
+releaseGround ∷ Piece → STM ()
+releaseGround p = case pieceGround p of
+  PieceGround _ _ analysed → writeTVar analysed Map.empty
 
 -- | Any plan of a function arena committed, in the publication's own transaction: the store's count of wanted chunks moves by the
 -- plan's net change of them ('effWanted'). Status read after the publication sees it.
@@ -501,8 +497,7 @@ chainCommitted svc aid = do
     endPiece svc EndDone
   where
     staged region = do
-      modifyChain svc aid $ \c →
-        c {chainUnstaged = Set.delete region (chainUnstaged c), chainPass = (chainPass c) {passPage = filter (/= region) (passPage (chainPass c))}}
+      modifyChain svc aid (\c → c {chainUnstaged = Set.delete region (chainUnstaged c)})
       settleHead svc aid region
 
 -- | A chunk of the arena was staged: a head that waited to stage it, as a held chunk or as a wanted one, is owed nothing and leaves
@@ -523,9 +518,11 @@ chainSlotOver svc aid (_, pin) recordCause done = do
   st ← readSt svc
   case statePiece st of
     Just p | pieceArena p == aid, isNothing (pieceEnd p) → recordCause >> case done of
-      -- the plan was made against another version, or waits for maintenance first: it is planned again in hand
+      -- the plan was made against another version, or waits for maintenance first (in either form the store reports it): it is
+      -- planned again in hand
       Remake → pure (Right ())
       MaintenanceFirst → pure (Right ())
+      Aborted (HandleWaitReclaim _ _) → pure (Right ())
       -- cancelled: the piece ends at its next step if it may not go on, and otherwise waits for the slot again
       Drained → pure (Right ())
       -- storage pressure: the gate that holds every grant opens again
@@ -550,9 +547,10 @@ chainSlotOver svc aid (_, pin) recordCause done = do
             -- A BATCH THAT NAMES A THIRD CHUNK IS PLANNED AGAIN AS ONE STRUCTURAL UPDATE: one inspection reads at most the chunk
             -- its obligation belongs to and the one across the face. Its asks and analysed chunks go, and it starts again.
             forM_ (pieceAsks p) $ \r → applyEvent svc (R.ReleaseChunkAsk aid r)
-            releaseGround svc p
+            releaseGround p
             attempt ← newAttempt svc
             setPiece p {pieceNamed = [], pieceAsks = [], pieceSingle = True, pieceAttempt = attempt}
+            dropOrphanAnalyses svc
             pure (Right ())
         | ChainBatch ← pieceTarget p, length (pieceNamed p) >= 2 →
             pure (Left ("one structural update needs a third chunk: " <> Text.pack (show (pieceNamed p <> [region]))))
@@ -563,46 +561,33 @@ chainSlotOver svc aid (_, pin) recordCause done = do
   where
     setPiece p = modifySt svc (\cur → cur {statePiece = Just p})
 
--- | The chain's read of a page of the wanted chunks delivered it, to the pass that started it: the page known now, less the chunks
--- before the pass's floor and the head tried when the line moved, and the pass's next page after its last unless it reached the
--- store's last. Only the pass that started the read takes its page: a read for a pass that has started again, or been taken up
--- again, is dropped. The store held as many as its count said at the version the read pinned, so a read
--- from the first that finds none while that count says some is a defect.
-chainWantedRead ∷ Service → ArenaId → D.WantedPage → STM ()
-chainWantedRead svc aid page = do
+-- | THE ONE PLACE A READ OF THE WANTED CHUNKS IS APPLIED, in the transaction that ends the read, checked first: its result is
+-- current only while the arena's store is at the version the read pinned and the pass reads on from the place it read from (a
+-- page is what the store records at one version from one place). The result is the page, or 'Left' whether the read was refused
+-- (otherwise a gate stopped it). A result that is not current records nothing: not its page, its
+-- refusal, its pause or its pressure (@recordCause@, the cause of a failed read as any read's). A current page is the pass's; a
+-- current refusal ends the pass's wanted chunks as a refusal by the store does, tried again in the next pass; a current gate (a
+-- pause, pressure, a cancellation) records its cause and marks nothing, and the read starts again once the gate opens. The store
+-- held as many wanted chunks as the read counted at that version, so a read from the first that finds none while it counted
+-- some is a defect.
+chainReadOver ∷ Service → ArenaId → STM () → Either Bool D.WantedPage → STM ()
+chainReadOver svc aid recordCause outcome = do
   st ← readSt svc
   let c0 = chainOf st aid
       p0 = chainPass c0
-  forM_ (chainReadFrom c0) $ \(serial, from, counted) → do
+      version = fmap (storeVersion . arenaStore) (Map.lookup aid (stateArenas st))
+  forM_ (chainReadFrom c0) $ \rd → do
     modifyChain svc aid (\c → c {chainReadFrom = Nothing})
-    when (passRead p0 == Just serial && passNext p0 == Just from && null (passPage p0)) $ do
-      modifyChain svc aid $ \c →
-        c
-          { chainPass =
-              p0
-                { passPage = filter (\r → passSkip p0 /= Just (ChainWant r)) (maybe id (\floor' → filter (>= floor')) (passFloor p0) (D.wantedChunks page))
-                , passPageFrom = from
-                , passNext = Just <$> D.wantedAfter page
-                , passFloor = Nothing
-                , passRead = Nothing
-                }
-          }
-      when (isNothing from && null (D.wantedChunks page) && counted > 0) $
-        recordDefect svc (AccountingDefect (Text.pack ("the store's wanted chunks were read as none while it counted " <> show counted)))
+    when (version == Just (readVersion rd) && readFrom rd == passLastWant p0) $ do
+      recordCause
+      case outcome of
+        Right page → do
+          modifyChain svc aid (\c → c {chainPass = (chainPass c) {passPage = Just (WantPage (readVersion rd) (D.wantedChunks page) (isNothing (D.wantedAfter page)))}})
+          when (isNothing (readFrom rd) && null (D.wantedChunks page) && readCounted rd > 0) $
+            recordDefect svc (AccountingDefect (Text.pack ("the store's wanted chunks were read as none while it counted " <> show (readCounted rd))))
+        -- refused: the pass's wanted chunks end; stopped by a gate: nothing is marked
+        Left refused → when refused (modifyChain svc aid (\c → c {chainPass = (chainPass c) {passWantsEnd = Just (readVersion rd)}}))
 
 -- | The wanted chunks one read of them returns: the bound of the page the chain knows at once.
 wantedPageSize ∷ Int
 wantedPageSize = 16
-
--- | The chain's read of the wanted chunks ended with no page. Refused (its cause recorded as any read's), it ends the pass's wanted
--- chunks as a refusal by the store does: they are tried again in the next pass. Stopped by a gate (a pause, storage pressure, a
--- cancellation), it marks nothing, and the read starts again once the gate opens.
-chainReadEnded ∷ Service → ArenaId → Bool → STM ()
-chainReadEnded svc aid refused = do
-  st ← readSt svc
-  let c0 = chainOf st aid
-  forM_ (chainReadFrom c0) $ \(serial, _, _) → do
-    modifyChain svc aid (\c → c {chainReadFrom = Nothing})
-    -- only the pass that started the read: one started afresh or taken up again since reads its own
-    when (passRead (chainPass c0) == Just serial) $
-      modifyChain svc aid (\c → c {chainPass = (if refused then (chainPass c) {passPage = [], passNext = Nothing} else chainPass c) {passRead = Nothing}})
