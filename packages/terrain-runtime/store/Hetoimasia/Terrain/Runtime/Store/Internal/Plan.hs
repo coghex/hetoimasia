@@ -123,6 +123,7 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Plan
   , RangeStart (..)
   , rangeRecords
   , rangeFold
+  , recordAllowed
   , refusalToPlan
   ) where
 
@@ -875,7 +876,7 @@ planRecords bounds cfg ident roots pins staging win0 cls cand = settleAt bounds 
   if authArena base /= siArena ident then refuse (Invalid ForeignArena) else pure ()
   if base /= hAuthority hdr then refuse (Stale (StaleAuthority base (hAuthority hdr))) else pure ()
   -- only a completed closure makes what a closure makes: an edit neither begins nor ends a history that holds one, and passes finished obligations but makes none
-  if hRebuilt next /= hRebuilt hdr || hConsumed next > hConsumed hdr || any (not . storableDelta palette) (dlWrites cand) || any (not . madeHere next) (dlWrites cand) then refuse (Invalid UnsupportedRecordKind) else pure ()
+  if hRebuilt next /= hRebuilt hdr || hConsumed next > hConsumed hdr || any (not . storableDelta palette) (dlWrites cand) || any (not . madeHere next) (dlWrites cand) || any (not . heldBy next) (dlWrites cand) then refuse (Invalid UnsupportedRecordKind) else pure ()
   if dlUpdates cand > maxBatchUpdates then refuse (Invalid (TooManyUpdates (dlUpdates cand))) else pure ()
   expected ← maybe (refuse (Invalid RevisionArithmetic)) pure (nextAuthority base (dlTerrain cand) (dlKnowledge cand))
   if hAuthority next /= expected then refuse (Invalid InconsistentRevisions) else pure ()
@@ -1279,6 +1280,23 @@ nextAuthority (Authority arena (Revision c) (Revision k) (Revision s)) terrain k
 -- kind of key has one, and so every deletion.
 storableDelta ∷ Palette → (RecordKey, Maybe Record) → Bool
 storableDelta palette (_, mr) = maybe True (storableRecord palette) mr
+
+-- | Whether the version a delta leads to can hold a function source's record one of its writes leaves, by the rule its reads hold every
+-- record to ('recordAllowed'): no plan publishes such a record its own reader would refuse, as one naming a void born after the version
+-- that holds it, or any of them in a history that holds a closure. A deletion leaves nothing to hold. The writes of the other kinds are
+-- held as they were before a function source's records were stored.
+heldBy ∷ Header → (RecordKey, Maybe Record) → Bool
+heldBy next (key, mr) = case mr of
+  Just record | functionSourceRecord record → recordAllowed next key record
+  _ → True
+  where
+    functionSourceRecord = \case
+      RecLink _ _ → True
+      RecOwed _ _ → True
+      RecChunkTodo _ → True
+      RecProcessed _ → True
+      RecWanted → True
+      _ → False
 
 -- | Whether the history a delta leads to can hold what one of its writes names that only a closure makes.
 madeHere ∷ Header → (RecordKey, Maybe Record) → Bool

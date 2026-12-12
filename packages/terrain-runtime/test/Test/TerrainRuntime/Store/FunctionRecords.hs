@@ -192,12 +192,28 @@ answerThrough h = go (0 ∷ Int)
           prov ← either (Left . show) Right (providerAt (hStore h) w)
           case observedValue (q prov) of
             Right a → Right (a, w)
-            Left (MissingRecord asked) → case missingAt (hStore h) w asked of
-              Right (Right (Just p)) → case diskRead (hDisk h) p of
-                Nothing → Left ("page not on disk: " <> show p)
-                Just bs → either (Left . show) (\w' → go (n + 1) w' q) (windowInsert (cfgUsablePages (hCfg h)) p bs w)
-              other → Left ("a missing record named no page: " <> show (asked, other))
+            Left (MissingRecord asked) → loadFor h w asked >>= \w' → go (n + 1) w' q
             Left other → Left ("a query through the store: " <> show other)
+
+-- | A provider's own answer through the store, from its committed window, the window filled from the disk as it asks.
+fetchThrough ∷ H → (Provider → Fetch a) → Either String (Fetch a)
+fetchThrough h q = go (0 ∷ Int) (storeWindow (hStore h))
+  where
+    go n w
+      | n > 500 = Left "a lookup did not settle"
+      | otherwise = do
+          prov ← either (Left . show) Right (providerAt (hStore h) w)
+          case q prov of
+            Unavailable asked → loadFor h w asked >>= go (n + 1)
+            answer → Right answer
+
+-- | The window with the page a lookup asked for read from the disk.
+loadFor ∷ H → Window → Lookup → Either String Window
+loadFor h w asked = case missingAt (hStore h) w asked of
+  Right (Right (Just p)) → case diskRead (hDisk h) p of
+    Nothing → Left ("page not on disk: " <> show p)
+    Just bs → either (Left . show) Right (windowInsert (cfgUsablePages (hCfg h)) p bs w)
+  other → Left ("a missing record named no page: " <> show (asked, other))
 
 answersModel ∷ Retained → [Provider → Observed a] → Either String [a]
 answersModel r = traverse (\q → either (Left . ("a query of the model: " <>) . show) Right (observedValue (q (retainedProvider r))))
@@ -317,7 +333,7 @@ spec = describe "a function source's records in the store" $ do
           , ("a chunk key whose padding is not zero", 1, (BS.snoc (BS.init (encodeKey (KeyWanted region))) 1, BS.singleton 0))
           ]
     forM_ cases $ \(what, tree, entry) → (what ∷ String, malformed (decodedLeaf tree entry)) `shouldBe` (what, True)
-    -- the planner refuses none of the new kinds, written or deleted
+    -- in a fresh history the planner refuses none of the new kinds, written or deleted, that names no void a replacement opened
     let cfg = either (error . show) id (mkStoreConfig smallSpec)
         roots0 = storeRoots (hStore (newH smallSpec ident0))
         hdr0 = rHeader roots0
@@ -325,7 +341,16 @@ spec = describe "a function source's records in the store" $ do
         next = Authority a c0 k0 (Revision (let Revision n = st0 in n + 1))
         go writes = planDelta cfg ident0 roots0 (uncheckedWindow ident0 0) Plan.Ordinary (Delta (hAuthority hdr0) hdr0 {hAuthority = next} False False 1 writes)
         planned = \case Planned _ → True; _ → False
-    [(key, planned (go [(key, Just record)])) | (key, record, _) ← records] `shouldBe` [(key, True) | (key, _, _) ← records]
+        bornNamed = \case
+          RecLink (LinkChild (BornNode _ _)) _ → True
+          RecLink _ (Ring (Just (BornNode _ _)) _) → True
+          RecOwed _ (BornNode _ _) → True
+          _ → False
+    [(key, planned (go [(key, Just record)])) | (key, record, _) ← records, not (bornNamed record)] `shouldBe` [(key, True) | (key, record, _) ← records, not (bornNamed record)]
+    -- a write its own reads would refuse is refused before it is written: a void born after the version that names it
+    [(key, go [(key, Just record)]) | (key, record, _) ← records, bornNamed record] `shouldBe` [(key, Refused (Invalid UnsupportedRecordKind)) | (key, record, _) ← records, bornNamed record]
+    -- and a history that holds a closure holds none of a function source's records, by the rule its reads and its plans share
+    [(key, recordAllowed hdr0 {hRebuilt = True} key record) | (key, record, _) ← records] `shouldBe` [(key, False) | (key, _, _) ← records]
     planned (go [(KeyProcessed region, Nothing), (KeyWanted region, Nothing)]) `shouldBe` True
     -- a key of an existing kind that names what no record may keeps its own refusal
     case go [(KeyLink SkyNode, Nothing)] of
@@ -387,24 +412,39 @@ spec = describe "a function source's records in the store" $ do
         without region = envOf 64 (filter (/= region) caveGround)
         sky = (1, 0, 2)
         first = (0, 0, 1)
-        planOnce h f = (\(p, _, _) → p) <$> fillRetry h f
     -- the fully supplied run: the first chunk drained, the second staged, then the rest and a drain
     let runWith h = do
           a ← stageThrough full h first >>= drainThrough full
           b ← stageThrough full a (1, 0, 1)
           foldM (stageThrough full) b (drop 2 caveChunks) >>= drainThrough full
     expected ← must (runWith (newH smallSpec ident0))
-    -- a chunk not supplied: the plan names it, and there is nothing to commit, so the store is the one it was planned against
+    -- planned against a store from a window, the plan committed: what the store then holds
+    let committedFrom h w plan = do
+          (p, _, _) ← fillFrom h w plan
+          case p of
+            Planned pl → commitPlan h pl >>= foldHeld
+            other → Left ("a supplied plan: " <> take 300 (show other))
+        sameAs a b = do
+          ra ← storeRecords a
+          rb ← storeRecords b
+          if ra == rb then Right () else Left "the plan planned again differs from the plan from the start"
+    -- a chunk not supplied: the plan names it, and there is nothing to commit, so the store is the one it was planned against;
+    -- planned again against that store and the window it left, with the chunk supplied, it gives what it gives from the start
     let h0 = newH smallSpec ident0
-    p0 ← must (planOnce h0 (\w → planChunk (without sky) (hStore h0) w (regionAt sky)))
+    (p0, w0, _) ← must (fillRetry h0 (\w → planChunk (without sky) (hStore h0) w (regionAt sky)))
     p0 `shouldBe` ChunkNeeded (regionAt sky)
-    -- a batch that compares a face with a processed neighbour not supplied: the plan names the neighbour
+    resumed0 ← must (committedFrom h0 w0 (\w → planChunk full (hStore h0) w (regionAt sky)))
+    must (committedFrom h0 (storeWindow (hStore h0)) (\w → planChunk full (hStore h0) w (regionAt sky)) >>= sameAs resumed0)
+    -- a batch that compares a face with a processed neighbour not supplied: the plan names the neighbour, and planned again the same way
+    -- it gives what it gives from the start
     hA ← must (stageThrough full h0 first >>= drainThrough full)
     hB ← must (stageThrough full hA (1, 0, 1))
-    p1 ← must (planOnce hB (planDiscovery (without first) (hStore hB)))
+    (p1, w1, _) ← must (fillRetry hB (planDiscovery (without first) (hStore hB)))
     p1 `shouldBe` ChunkNeeded (regionAt first)
-    -- supplied, the plans go on to what they give from the start
-    hC ← must (foldM (stageThrough full) hB (drop 2 caveChunks) >>= drainThrough full)
+    resumed1 ← must (committedFrom hB w1 (planDiscovery full (hStore hB)))
+    must (committedFrom hB (storeWindow (hStore hB)) (planDiscovery full (hStore hB)) >>= sameAs resumed1)
+    -- and from there the drained result is the fully supplied one
+    hC ← must (foldM (stageThrough full) resumed1 (drop 2 caveChunks) >>= drainThrough full)
     expectedRecords ← must (storeRecords expected)
     must (compareRecords expectedRecords hC)
     model ← must (foldM (stageModel full) freshModel [first] >>= drainModel full >>= \r → foldM (stageModel full) r (drop 1 caveChunks) >>= drainModel full)
@@ -438,3 +478,7 @@ spec = describe "a function source's records in the store" $ do
     forM_ midQueue $ \(h, r) → do
       records ← must (storeRecords h)
       retainedFromRecords (storeHeader (hStore h)) records `shouldBe` Right r
+      -- the next record after each key, the last of each kind among them, and after none, through the pages as in the model
+      let keys = Nothing : map (Just . fst) (retainedRecords r)
+      nexts ← must (traverse (\k → fetchThrough h (\p → fetchNext p k)) keys)
+      nexts `shouldBe` map (fetchNext (retainedProvider r)) keys
