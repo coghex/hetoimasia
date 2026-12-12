@@ -502,8 +502,8 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
     -- is in it; the proof facts are a LIST there (not the window's Set); the fingerprint holds the roots and the pinned versions
     mFacts ← lazily "Memory.mFacts" $ sequence
       [ do
-          v ← walkedOver ("Memory.mFacts: " <> "N packed read facts, the largest kind (a source key and a source child)") 400 (ints 400) id (\is → pure (factsOf (Fingerprint memIdent 1 [] []) [] (ReadSet [(KeyLink (SrcNode (compKey 3 i)), Just (RecChild (SrcNode (compKey 3 (i + 7))))) | i ← is] [] [] [] [] []))) (\fx → evaluate (factsRetainedBytes fx))
-          pure (Variant "N packed read facts, the largest kind (a source key and a source child)" v (Just (BS.length (encodeKey (KeyLink (SrcNode (compKey 3 1)))) + BS.length (encodeValue memPalette (RecChild (SrcNode (compKey 3 8)))) + readFactOverheadBytes)))
+          v ← walkedOver ("Memory.mFacts: " <> "N packed read facts, the largest kind (the link after a link, with the widest link)") 400 (ints 400) id (\is → pure (factsOf (Fingerprint memIdent 1 [] []) [] (ReadSet [] [] [] (map widestFact is) [] []))) (\fx → evaluate (factsRetainedBytes fx))
+          pure (Variant "N packed read facts, the largest kind (the link after a link, with the widest link)" v (Just recordFactBytes))
       , do
           v ← walkedOver ("Memory.mFacts: " <> "N proof facts, a list (the largest constructor)") 400 (ints 400) id (\is → pure (factsOf (Fingerprint memIdent 1 [] []) [FactOutOf (PageNo (fromInteger (big i))) ByPath (PageNo (fromInteger (big (i + 1)))) | i ← is] (ReadSet [] [] [] [] [] []))) (\fx → evaluate (factsRetainedBytes fx))
           pure (Variant "N proof facts, a list (the largest constructor)" v (Just factBytes))
@@ -551,7 +551,7 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
       , Row "page-state map entry of the active transaction" "every state is nullary: one cost" Nothing pageStateEntryBytes mState
       , Row "overlay page (packed payload + what holds it)" "a leaf packs to its page payload; an internal page packs each entry one byte larger, so the shortest separator gives the most entries" Nothing overlayPageWorstBytes mOverlay
       , Row "written page (the plan's list entry: cons, tuple, page number, pinned buffer)" "a 4,096-byte pinned buffer whatever the page says; tree leaf, internal and list page measured" Nothing writtenPageBytes mWritten
-      , Row "a Facts value (the caller's continuation: fingerprint, proof facts as a list, packed read facts)" "N packed reads at the largest kind, N proof facts of the largest constructor, the worst fingerprint (16 pinned versions of 3 roots)" Nothing (packedFactBytes (toShort (BS.replicate 52 0)) (toShort (BS.replicate 53 0))) mFacts
+      , Row "a Facts value (the caller's continuation: fingerprint, proof facts as a list, packed read facts)" "N packed reads at the largest kind, N proof facts of the largest constructor, the worst fingerprint (16 pinned versions of 3 roots)" Nothing recordFactBytes mFacts
       , Row "typed read in flight (record + map entry + list cell, #661's read set during a read phase)" "a floor answer that found one level of an exact cell naming a source node with all three optional coordinates populated, in the floor map and as its record, each in its list (a cell of its own for every entry, the palette's material shared)" (Just "floor query that found an exact cell naming a source node (both maps, each with its list)") typedReadBytes mTypedRead
       , Row "discovery header record" "an authority and three counters, all at their largest" Nothing headerBytes [Variant "header" mHeader Nothing]
       ]
@@ -623,7 +623,7 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
         (maxTypedReads * typedReadBytes + fixed <= txnRamLimit, (maxTypedReads + 1) * typedReadBytes + fixed > txnRamLimit) `shouldBe` (True, True)
       other → expectationFailure ("expected one typed-read row, found " <> show (length other))
   it "a Facts value of N read facts and N proof facts retains no more than factsRetainedBytes says (measured on one value, accounted on another)" $ do
-    let mkFacts salt = factsOf (worstFingerprint salt) [FactGone (fromInteger (big (i + salt))) (PageNo (fromInteger (big (i + salt + 1)))) | i ← [1 .. maxProofFacts]] (ReadSet [(KeyLink (SrcNode (compKey 3 (i + salt))), Just (RecChild (SrcNode (compKey 3 (i + salt + 7))))) | i ← ints nFacts] [] [] [] [] [])
+    let mkFacts salt = factsOf (worstFingerprint salt) [FactGone (fromInteger (big (i + salt))) (PageNo (fromInteger (big (i + salt + 1)))) | i ← [1 .. maxProofFacts]] (ReadSet [] [] [] [widestFact (i + salt) | i ← ints nFacts] [] [])
     -- the whole value, counted closure by closure: everything reachable from it, nothing taken off
     -- the fingerprint's lists are lazy: its roots, versions and checksums are forced (as the fingerprint row forces them), so the walk
     -- counts what they are and not the thunks that make them
@@ -641,12 +641,17 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
       Left why → expectationFailure (show why)
   it "the read facts at their ceiling retain no more than the ceiling: N of them, near maxReadFactBytes, in total" $ do
     -- the checkpointed window, counted closure by closure as a whole (its fixed part included)
-    mTotal ← lazily "Memory.mTotal" (walkedWhole "the read facts at their ceiling" (pure (windowCheckpoint (factsOf (Fingerprint memIdent 1 [] []) [] (ReadSet [(KeyLink (SrcNode (compKey 3 i)), Just (RecChild (SrcNode (compKey 3 (i + 7))))) | i ← ints nFacts] [] [] [] [] [])) (emptyWindow memIdent 1))) (\w → evaluate (windowReadFactCount w)))
+    mTotal ← lazily "Memory.mTotal" (walkedWhole "the read facts at their ceiling" (pure (windowCheckpoint (factsOf (Fingerprint memIdent 1 [] []) [] (ReadSet [] [] [] (map widestFact (ints nFacts)) [] [])) (emptyWindow memIdent 1))) (\w → evaluate (windowReadFactCount w)))
     printLine ("MEMORY read facts at the ceiling: " <> show nFacts <> " facts retain " <> show mTotal <> " B of " <> show maxReadFactBytes)
     (mTotal <= maxReadFactBytes) `shouldBe` True
     unless (nFacts > 0) (expectationFailure "no facts")
   where
     ints n = [1 .. n] ∷ [Int]
+    -- the largest read fact of any kind, charged 'recordFactBytes': the link after a link, the answer a function source's child that
+    -- names a born parent and a born next (68 bytes), distinct for each number
+    widestFact i =
+      let bornAt j = BornNode (Revision (fromIntegral j + 2 ^ (40 ∷ Int))) (tileAt (toInteger j) 2 3)
+       in (Just (KeyLink (SrcNode (compKey 3 i))), Just (KeyLink (PocketNode (PocketId (RegionCoord 0 0 (fromIntegral i)) 0 0 0)), RecLink (LinkChild (bornAt i)) (Ring (Just (bornAt (i + 7))) askUp)))
     -- a live build, with every reader on a version of its own
     worstFingerprint salt = fingerprintOf ident0 (rootsOf True salt 0) [pinRecord True (salt + 100 * q) | q ← [1 .. maxReaders]]
     -- what the floor lookups of the core retain when they SUCCEED, one for each number with the given payload: the answer in its floor
