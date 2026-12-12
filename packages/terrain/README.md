@@ -481,7 +481,8 @@ intervals met, never the levels between them, and no cell is allocated for them.
 caller supplies, beside the recipe. Both are read through the one interface
 `Ground` of `Hetoimasia.Terrain.Query` (`cellAt`, `columnRuns`, `columnRunsOf`,
 `highestOccupied`, `highestOccupiedOf`, and `materialize` of the resident
-detail), with the retained changes applied on top the same way. A chunk is the
+detail), with the retained changes applied on top the same way, and the three
+edits of retained changes take either ([Retained replacements](#retained-replacements)). A chunk is the
 region: 16 × 16 columns and 32 levels. The query limits are unchanged and no cap,
 bank or budget figure is added.
 
@@ -619,6 +620,23 @@ chunks:
   back as changed: the stated levels limit untouched ground only.
 - `materialize` makes known exactly the levels it is asked for, from the same reads, and
   returns nothing when one of them needs a chunk that is not held.
+- An edit of retained changes (`removeCell`, `narrowCell`, `replaceCells`) takes a
+  `HeldSource` as it takes a recipe. A refusal decided from the request alone reads no
+  ground: `InvalidNarrowing`, and `InvalidReplacement`, which is decided from the request
+  and the declared materials. Any other edit reads at most the cell now at each tile it
+  names and the ground's own cell there (`cellAt` with `emptyChanges`), and each of those
+  reads asks for a chunk only where `cellAt` asks for one. So an edit asks for no chunk but
+  the chunks of the tiles it names, and for none when the stated levels, or a sky level
+  inside them, settle the ground's own cell at every tile it names. Where a tile's chunk is
+  not held and its ground's own cell is not settled that way, the edit may name the chunk
+  even when a retained run fixes the cell now: a caller holds the chunk of a tile it edits.
+- An edit answers the `GroundFailure` its read of a cell meets, as `cellAt` does:
+  `ChunkNeeded` naming a chunk of a tile it names that is not held (with that chunk held,
+  the same call answers or names another chunk it lacks), or `SkyLevelOutside` naming the
+  column, when it reaches a level between the stated levels in a column whose sky level is
+  outside them; it never reads that level as air. A replacement that holds a stale
+  observation and lacks the chunk of its other tile may answer either `StaleReplacement` or
+  the failure. An edit stays pure and total and builds nothing in part.
 
 State, ownership and lifetime: none. A `GeneratedSource` and a `PackedChunk` are
 immutable; the caller owns the `Chunks` it holds, and a chunk is held only by the source that
@@ -693,6 +711,20 @@ State, ownership and lifetime: none. Every value is immutable and every function
 
 ## Retained replacements
 
+The three edits, `removeCell`, `narrowCell` and `replaceCells`, take any ground of
+`Ground` (`Hetoimasia.Terrain.Query`). Over a recipe `Source` each answers its value as
+it always has. Over a function source with its held chunks (`HeldSource`) each answers
+its value or a `GroundFailure`, as `cellAt` does, and every rule of this section holds
+with *the source cell* of a level read as the ground's own cell there (what `cellAt`
+answers with `emptyChanges`: the named material as a full block below the lowest stated
+level, air at or above the highest, air at or above the column's sky level when that is
+inside the stated levels, and the held chunk's cell otherwise), and the materials *the
+source declares* read as the function source's (`generatedMaterials`; `groundMaterials`
+of either). So a removal below the lowest level changes the cell, and a solid placed
+above the sky level or the highest level is retained as an exact run. What an edit reads
+and what a failure of the ground answers are in
+[What each read asks for](#what-each-read-asks-for).
+
 `Changes` holds, per column, a sorted, disjoint set of half-open level runs. A run
 is tagged `ReplaceAir` or `ReplaceMask` with a nonzero corner mask, or it is an
 *exact* run holding one solid cell (`exactRuns`). Adjacent runs holding equal
@@ -713,9 +745,9 @@ therefore have one form, and a level restored to its source cell has no run. A
 removal or narrowing of any other level writes its air or mask tag as it always
 has. An exact run keeps the source's own identifier for its material.
 
-`replaceCells limits source entries changes` is the conditional exchange. An entry
+`replaceCells limits ground entries changes` is the conditional exchange. An entry
 is a tile, the cell the caller observed there and the exact final cell: air, or a
-solid of a material the source declares (`sourceMaterials`) with a corner mask
+solid of a material the source declares (`sourceMaterials` of a recipe) with a corner mask
 `1..15`. The entries are a set of one or two distinct tiles; their
 order changes neither the outcome nor the result. The outcomes are:
 
@@ -735,7 +767,7 @@ Removing
 air or a cell already removed returns `removeChanged = False` and the very value
 that was passed in.
 
-`narrowCell limits source tile expected target changes` is the conditional edit.
+`narrowCell limits ground tile expected target changes` is the conditional edit.
 The expected cell is a corner solid with a nonzero mask. The target must be a strict subset of the observed corners, and
 the result keeps the observed material: air for target 0, otherwise a corner
 solid (`narrowedCell` names it), including an exact cell in a source-air span or
