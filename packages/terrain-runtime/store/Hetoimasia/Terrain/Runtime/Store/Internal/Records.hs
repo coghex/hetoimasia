@@ -68,6 +68,7 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Records
   , encodeKey
   , encodeValue
   , storableRecord
+  , storableForm
   , storableKey
   , decodeKey
   , markTag
@@ -328,6 +329,9 @@ encodeValue _ (RecArea (x, y, z) node) = case node of
 encodeValue _ (RecChunkTodo _) = BS.singleton unsupportedTag
 encodeValue _ (RecProcessed _) = BS.singleton unsupportedTag
 encodeValue _ RecWanted = BS.singleton unsupportedTag
+-- nor are a function source's rings, asks and lists: the planner refuses them by their form before it encodes ('storableForm')
+encodeValue _ (RecLink _ _) = BS.singleton unsupportedTag
+encodeValue _ (RecOwed _ _) = BS.singleton unsupportedTag
 encodeValue palette (RecRunWith hi (RunValue body origin)) = case bodyBytes of
   Just bytes | origin /= Just SkyNode → BS.concat [biased hi, bytes, maybe BS.empty nodeBytes origin]
   _ → BS.singleton unsupportedTag
@@ -353,6 +357,15 @@ unsupportedTag = 0xFF
 -- | Whether this format, with this palette, can hold a record: an exact cell is a solid of a material the palette assigns.
 storableRecord ∷ Palette → Record → Bool
 storableRecord palette r = encodeValue palette r /= BS.singleton unsupportedTag
+
+-- | Whether this format has a record of this form, decided by its constructor alone, before it is encoded: a link record that
+-- names a next or carries an ask, and an obligation that heads a list of members owed a visit, are a function source's and have
+-- none. A closure's marker over a finished obligation is an ordinary obligation record.
+storableForm ∷ Record → Bool
+storableForm = \case
+  RecLink _ _ → False
+  RecOwed _ _ → False
+  _ → True
 
 -- | Whether this format has a key of this kind: a chunk of a function source's record has none, written or deleted. Only those
 -- kinds are named; any other key this format cannot encode is refused where it is today, as a malformed write.
