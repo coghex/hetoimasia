@@ -2122,9 +2122,11 @@ for, such as the chunk above or below revealed air. It holds at most one interes
 region, covering no cell and asking for the region's chunk. `AskChunk arena region` is one
 admission unit, decided at once, as a view's demand for that region would be whose cells are
 all resident and which asks for the chunk: where that demand would only gain its interest (the
-chunk is held, or camera work loads it), the chain gains its interest and no job is created;
-otherwise it gets a job that loads the chunk and no cell, at that job's charges (the chunk
-figure in the resident bank, 256 and the chunk figure in staging). Its interest record is
+chunk is held, or a live job loads it), the chain gains its interest and no job is created, and
+a loader it shares becomes camera work if it was not already, charged to the camera's shares
+from then until it ends, as a loader a view's demand shares does; only where the chunk is absent
+and no live job loads it does it get a job that loads the chunk and no cell, at that job's
+charges (the chunk figure in the resident bank, 256 and the chunk figure in staging). Its interest record is
 charged 64 bytes of staging, and a held chunk is charged once at the bytes reported, whoever
 asked. In every rule the chain's interest is treated as a view's: it is camera work, held inside
 the camera's share of the resident and staging banks, it waits only on camera work, an ask takes
