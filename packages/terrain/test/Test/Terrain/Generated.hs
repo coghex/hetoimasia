@@ -36,6 +36,7 @@ spec = describe "Function source" $ do
   packingSpec
   demandSpec
   changesSpec
+  editsSpec
   clientSpec
 
 -- | A material type whose 'Enum' ignores its payload, so the position of a material forces none of it.
@@ -532,6 +533,92 @@ changesSpec = describe "changes outside the stated levels" $ do
       cellAt h cleared (tile 3 4 3) `shouldBe` Right Air
       cellAt h narrowed (tile 3 4 3) `shouldBe` Left (ChunkNeeded (RegionCoord 0 0 0))
     onHeld tall [(0, 0, 0)] $ \h → cellAt h narrowed (tile 3 4 3) `shouldBe` Right (solid "stone" 7)
+
+-- | The edits of retained changes over held chunks of 'shaped': every column holds dirt at levels 0 to 9 and grass at level 10,
+-- a full block where x plus y is 0 modulo 3 and a ramp of mask 3 where it is 1, and its sky is at level 12. The columns at x 0
+-- and 1 are in chunk (0, 0, 0) and the column at x 16 is in chunk (1, 0, 0).
+editsSpec ∷ Spec
+editsSpec = describe "edits of held ground" $ describe (gName shaped) $ do
+  let dirt = solid "dirt" 15
+      moss = solid "moss" 15
+      grass = solid "grass"
+      mask = must . mkCornerMask
+      applied ∷ (Show e) ⇒ Either GroundFailure (Either e a) → a
+      applied = must . must
+      near = RegionCoord 0 0 0
+      far = RegionCoord 1 0 0
+
+  it "makes each kind of edit with the chunks held and reads it back" $
+    onHeld shaped [(0, 0, 0), (1, 0, 0)] $ \h → do
+      -- a removal of the dirt at level 5
+      let removed = removeResult (applied (removeCell limitless h (tile 0 0 5) emptyChanges))
+      cellAt h removed (tile 0 0 5) `shouldBe` Right Air
+      removedIntervals removed (col 0 0) `shouldBe` [rng 5 6]
+      cellAt h removed (tile 0 0 4) `shouldBe` Right dirt
+      cellAt h removed (tile 0 0 6) `shouldBe` Right dirt
+      -- a narrowing of the full grass block to three corners
+      let narrowed = applied (narrowCell limitless h (tile 0 0 10) (grass 15) (mask 7) emptyChanges)
+      cellAt h narrowed (tile 0 0 10) `shouldBe` Right (grass 7)
+      replacementRuns narrowed (col 0 0) `shouldBe` [(rng 10 11, ReplaceMask (mask 7))]
+      -- the ramp of mask 3 replaced by mask 7 of its own grass, then narrowed back to its own mask: a mask run both times
+      let widened = replaceResult (applied (replaceCells limitless h [CellReplacement (tile 1 0 10) (grass 3) (grass 7)] emptyChanges))
+      cellAt h widened (tile 1 0 10) `shouldBe` Right (grass 7)
+      replacementRuns widened (col 1 0) `shouldBe` [(rng 10 11, ReplaceMask (mask 7))]
+      let restored = applied (narrowCell limitless h (tile 1 0 10) (grass 7) (mask 3) widened)
+      cellAt h restored (tile 1 0 10) `shouldBe` Right (grass 3)
+      replacementRuns restored (col 1 0) `shouldBe` [(rng 10 11, ReplaceMask (mask 3))]
+      -- the dirt at level 3 replaced by moss, an exact run, then given its own dirt again: no run is left
+      let mossy = replaceResult (applied (replaceCells limitless h [CellReplacement (tile 0 0 3) dirt moss] emptyChanges))
+      cellAt h mossy (tile 0 0 3) `shouldBe` Right moss
+      exactRuns mossy (col 0 0) `shouldBe` [(rng 3 4, moss)]
+      replaceResult (applied (replaceCells limitless h [CellReplacement (tile 0 0 3) moss dirt] mossy)) `shouldBe` emptyChanges
+      -- two cells in two chunks, replaced together
+      let pair = replaceResult (applied (replaceCells limitless h [CellReplacement (tile 0 0 4) dirt moss, CellReplacement (tile 16 0 4) dirt Air] emptyChanges))
+      cellAt h pair (tile 0 0 4) `shouldBe` Right moss
+      cellAt h pair (tile 16 0 4) `shouldBe` Right Air
+      exactRuns pair (col 0 0) `shouldBe` [(rng 4 5, moss)]
+      removedIntervals pair (col 16 0) `shouldBe` [rng 4 5]
+
+  it "edits outside the stated levels and refuses a malformed request with no chunk held" $
+    onHeld (forbidding [] shaped) [] $ \h → do
+      -- above the sky level, at level 20
+      let placed = replaceResult (applied (replaceCells limitless h [CellReplacement (tile 3 4 20) Air (solid "moss" 7)] emptyChanges))
+      cellAt h placed (tile 3 4 20) `shouldBe` Right (solid "moss" 7)
+      exactRuns placed (col 3 4) `shouldBe` [(rng 20 21, solid "moss" 7)]
+      -- below the lowest level, at level -1
+      let dug = removeResult (applied (removeCell limitless h (tile 3 4 (-1)) emptyChanges))
+      cellAt h dug (tile 3 4 (-1)) `shouldBe` Right Air
+      removedIntervals dug (col 3 4) `shouldBe` [rng (-1) 0]
+      -- inside the stated levels, where a read would need the chunk
+      narrowCell limitless h (tile 3 4 5) Air (mask 0) emptyChanges `shouldBe` Right (Left InvalidNarrowing)
+      replaceCells limitless h [CellReplacement (tile 3 4 5) dirt (solid "lava" 15)] emptyChanges `shouldBe` Right (Left InvalidReplacement)
+
+  it "names the chunk of a tile it edits that is not held, and answers once it is held" $ do
+    let removal h = fmap (\o → removedIntervals (removeResult o) (col 0 0)) <$> removeCell limitless h (tile 0 0 5) emptyChanges
+        narrowing h = fmap (`replacementRuns` col 0 0) <$> narrowCell limitless h (tile 0 0 10) (grass 15) (mask 7) emptyChanges
+        replacing entries h = fmap (\o → (exactRuns (replaceResult o) (col 0 0), removedIntervals (replaceResult o) (col 16 0))) <$> replaceCells limitless h entries emptyChanges
+        pairEntries = [CellReplacement (tile 0 0 4) dirt moss, CellReplacement (tile 16 0 4) dirt Air]
+        one h = replacing [CellReplacement (tile 0 0 3) dirt moss] h
+        two h = replacing pairEntries h
+    onHeld shaped [] $ \h → do
+      removal h `shouldBe` Left (ChunkNeeded near)
+      narrowing h `shouldBe` Left (ChunkNeeded near)
+      one h `shouldBe` Left (ChunkNeeded near)
+      -- the pair names the same chunk in either order
+      (two h, replacing (reverse pairEntries) h) `shouldBe` (Left (ChunkNeeded near), Left (ChunkNeeded near))
+      -- exact runs fix the cells now, but each edit still reads the ground's own cell, and names its chunk: the pair, given
+      -- in reverse, names the first tile's
+      let seeded = must (changesFromRuns limitless [(col 0 0, rng 4 6, Exact moss), (col 16 0, rng 4 5, Exact moss)])
+          mossPair = [CellReplacement (tile 16 0 4) moss dirt, CellReplacement (tile 0 0 4) moss dirt]
+      cellAt h seeded (tile 0 0 5) `shouldBe` Right moss
+      removeCell limitless h (tile 0 0 5) seeded `shouldBe` Left (ChunkNeeded near)
+      narrowCell limitless h (tile 0 0 5) moss (mask 7) seeded `shouldBe` Left (ChunkNeeded near)
+      replaceCells limitless h mossPair seeded `shouldBe` Left (ChunkNeeded near)
+    onHeld shaped [(0, 0, 0)] $ \h → do
+      removal h `shouldBe` Right (Right [rng 5 6])
+      narrowing h `shouldBe` Right (Right [(rng 10 11, ReplaceMask (mask 7))])
+      one h `shouldBe` Right (Right ([(rng 3 4, moss)], []))
+      two h `shouldBe` Left (ChunkNeeded far)
 
 clientSpec ∷ Spec
 clientSpec = describe "a client outside the package" $ do
