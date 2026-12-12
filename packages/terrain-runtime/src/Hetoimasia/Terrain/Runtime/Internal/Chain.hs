@@ -93,14 +93,14 @@ data ChainAction
 -- pin: the store committed, or the oldest pin is no longer the one that blocked it. The limit of pending obligations: fewer are
 -- pending than when it was refused. Asks: the work's next step would be admitted by the model as it is now, a dry run of
 -- 'R.step' whose result is dropped. The work asks its chunks one after another, each once the one before is held, so its next
--- step is the asks of the chunks held now, in order, and of the first one not held. A failed chunk: it is held now, or the store
--- committed.
+-- step is the asks of the chunks held at the head of its order, then of the first one not held; it makes none after that one
+-- until its load has completed. A failed chunk: it is held now, or the store committed.
 chainAdmitted ∷ St → ArenaId → Arena → (RegionCoord → Bool) → ChainRefusal → Bool
 chainAdmitted st aid arena isHeld = \case
   RefusedByStore version → committedSince version
   RefusedByReader version pin → committedSince version || pin /= oldestPin (arenaStore arena)
   RefusedAtObligations pending → D.pendingObligations (storeHeader (arenaStore arena)) < pending
-  RefusedAsks regions → fitTogether (stateModel st) (filter isHeld regions <> take 1 (filter (not . isHeld) regions))
+  RefusedAsks regions → fitTogether (stateModel st) (takeWhile isHeld regions <> take 1 (dropWhile isHeld regions))
   RefusedChunk version region → committedSince version || isHeld region
   where
     committedSince version = storeVersion (arenaStore arena) /= version
@@ -236,13 +236,16 @@ chainAction st aid = case Map.lookup aid (stateArenas st) of
                 <> map ChainStage (Set.toAscList (chainUnstaged c))
                 <> [ChainBatch | queued]
                 <> map ChainWant (chainWanted c)
-            -- THE SCAN OF THE WANTED CHUNKS GOES PAST PARKED ONES: when no piece read can be tried, the next page is read, while the
-            -- store holds wants, the pages have not reached its last, fewer than 'wantedScanLimit' are known, and a reader can pin
-            -- the store (a read that failed, once the store has committed since). Bounded, it comes to rest with the rest owed.
+                -- a wanted chunk parked on an earlier page is still wanted (only its staging removes its want, and its record
+                -- with it): it is tried once its refusal is admitted
+                <> [ChainWant region | ChainWant region ← Map.keys (chainParked c), region `notElem` chainWanted c]
+            -- THE SCAN OF THE WANTED CHUNKS GOES PAST PARKED ONES: when no piece can be tried, the next page is read in place of the
+            -- one known, while the store holds wants, the pages have not reached its last, and a reader can pin the store (a read
+            -- that failed, once the store has committed since). Each page is bounded; the scan is not. Past the last page it rests
+            -- with the rest owed, each parked want keeping its refusal.
             readFrom = case chainWantedNext c of
               Just after
                 | chainWantedCount c > 0
-                , length (chainWanted c) < wantedScanLimit
                 , maybe True (/= storeVersion (arenaStore arena)) (chainReadParked c)
                 , Right _ ← acquireReader (arenaStore arena) →
                     Just after
@@ -481,25 +484,20 @@ chainSlotOver svc aid (version, pin) done = do
       ChainBatch → False
       _ → True
 
--- | The chain's read of a page of the wanted chunks delivered it: its chunks join those known, and the scan goes on after its last
--- unless it reached the store's last. The store holds as many as its count says, so a scan that finds none while the count says
--- some is a defect.
+-- | The chain's read of a page of the wanted chunks delivered it: it is the page known now, and the scan goes on after its last
+-- unless it reached the store's last. The store holds as many as its count says, so a read from the first that finds none while
+-- the count says some is a defect.
 chainWantedRead ∷ Service → ArenaId → D.WantedPage → STM ()
 chainWantedRead svc aid page = do
   st ← readSt svc
   let c0 = chainOf st aid
-      known = chainWanted c0 <> [r | r ← D.wantedChunks page, r `notElem` chainWanted c0]
-  modifyChain svc aid (\c → c {chainWanted = known, chainWantedNext = Just <$> D.wantedAfter page, chainReadParked = Nothing})
-  when (null known && chainWantedCount c0 > 0) $
+  modifyChain svc aid (\c → c {chainWanted = D.wantedChunks page, chainWantedNext = Just <$> D.wantedAfter page, chainReadParked = Nothing})
+  when (null (D.wantedChunks page) && chainWantedNext c0 == Just Nothing && chainWantedCount c0 > 0) $
     recordDefect svc (AccountingDefect (Text.pack ("the store's wanted chunks were read as none while it counts " <> show (chainWantedCount c0))))
 
--- | The wanted chunks one read of them returns.
+-- | The wanted chunks one read of them returns: the bound of the page the chain knows at once.
 wantedPageSize ∷ Int
 wantedPageSize = 16
-
--- | The most wanted chunks the chain knows at once: past them, while every one is parked, it reads no further and rests.
-wantedScanLimit ∷ Int
-wantedScanLimit = 4 * wantedPageSize
 
 -- | The chain's read of the wanted chunks failed (its cause recorded as any read's): it is parked at this store version, and
 -- started again once the store commits.

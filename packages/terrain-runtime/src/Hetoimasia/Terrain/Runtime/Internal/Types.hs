@@ -1521,7 +1521,7 @@ data AnalysisResult
 data Chain = Chain
   { -- | The held chunks not staged since they arrived. A chunk that leaves memory before it was staged leaves this set.
     chainUnstaged ∷ !(Set RegionCoord)
-  , -- | Wanted chunks the store records, as read from it in pages, ascending: each stays wanted until its staging commits (only a
+  , -- | The page of wanted chunks the store records last read, ascending: each stays wanted until its staging commits (only a
     -- staging removes a want), when it leaves this list. Emptied when a commit adds wants, so the scan starts again.
     chainWanted ∷ ![RegionCoord]
   , -- | Where the scan of the wanted chunks goes on: 'Just' the region after which the next page starts ('Nothing': from the
