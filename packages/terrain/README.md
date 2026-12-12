@@ -2375,7 +2375,7 @@ prepared state's work took are never counted as removals. Only the recipe driver
 no example of these modules uses any more, also checks that each connection was
 inspected exactly once. The cases cover every interleaving of two openings with batches
 of 1, 2, 3 and 64 updates, raw buried and long coalesced removals, known solid against
-unknown void, edge-only and point-only controls, 48 generated traces (all 15 masks, four
+unknown void, edge-only and point-only controls, 48 generated traces (air and masks 1-5, 8-10, 14 and 15, four
 origins across negative region seams), a ramp family `2^60` levels up, a bounded
 working window and alike allocation while retained history grows, a record withheld and
 restored, exact and insufficient allowances, stale and foreign candidates, overflow,
