@@ -100,6 +100,7 @@ module Test.Terrain.DiscoveryHarness
   , editFnRig
   , editFnRigP
   , editFnRigChecked
+  , batchFnRigChecked
   , batchFnRig
   , batchFnRigP
   , drainFnRig
@@ -723,6 +724,9 @@ data FnRig = FnRig
   , fnRigRetained ∷ Retained
   , fnRigRemovals ∷ [Removed]
   -- ^ The removals whose edit candidates were applied, in order.
+  , fnRigHistory ∷ Set Removed
+  -- ^ Removed cells retained before the scene, far outside its window ('fnWithHistory'): the
+  -- retained runs must hold them, and the oracle, which reads only the window, needs none of them.
   , fnRigQueued ∷ [Maybe Word64]
   -- ^ For each applied removal, in order, the last queue position its edit
   -- allocated, if it allocated any.
@@ -753,6 +757,7 @@ newFnRigHolding extra limits scene =
       , fnRigRegions = regions
       , fnRigRetained = newRetained (ArenaId 1)
       , fnRigRemovals = []
+      , fnRigHistory = Set.empty
       , fnRigQueued = []
       , fnRigDelay = noDelay
       , fnRigSetup = []
@@ -801,24 +806,35 @@ fnRigProvider rig = delayedProvider (fnRigDelay rig) (retainedProvider (fnRigRet
 editFnRig ∷ Allowance → Cell3 → FnRig → (FnRig, EditKind)
 editFnRig allow cell rig = editFnRigP (fnRigProvider rig) allow cell rig
 
--- | Remove a cell under the full provider and log, as a violation, any outcome the stated ground does
--- not lead to expect: the first removal of a solid cell is applied, and a removal of air or of a
--- cell already removed changes nothing. A refusal or a suspension is always unexpected.
+-- | 'editFnRig' where a refusal or a suspension is unexpected too: it is logged as a violation. For
+-- a trace under the full provider.
 editFnRigChecked ∷ Allowance → Cell3 → FnRig → (FnRig, EditKind)
-editFnRigChecked allow cell rig = case (solid, kind) of
-  (True, EditApplied _) → (rig', kind)
-  (False, EditNoOp) → (rig', kind)
-  _ → (rig' {fnRigLog = fnRigLog rig' <> ["the removal of " <> show cell <> (if solid then " (solid)" else " (air)") <> " ended " <> show kind]}, kind)
-  where
-    (rig', kind) = editFnRig allow cell rig
-    solid = statedCell (fnSceneGround (fnRigScene rig)) [(x, y, z, z + 1) | (x, y, z) ← fnRigRemovals rig] cell /= Nothing
+editFnRigChecked allow cell rig = case editFnRig allow cell rig of
+  (rig', kind@(EditRefused _)) → (logged rig' ("the removal of " <> show cell <> " ended " <> show kind), kind)
+  (rig', kind@(EditSuspendedOn _)) → (logged rig' ("the removal of " <> show cell <> " ended " <> show kind), kind)
+  done → done
+
+-- | 'batchFnRig' where a refusal or a stall is unexpected: it is logged as a violation. For a trace
+-- under the full provider.
+batchFnRigChecked ∷ Allowance → FnRig → (FnRig, Batch)
+batchFnRigChecked allow rig = case batchFnRig allow rig of
+  (rig', batch@(BatchRefused _)) → (logged rig' ("a batch ended " <> show batch), batch)
+  (rig', batch@(BatchStalled _)) → (logged rig' ("a batch ended " <> show batch), batch)
+  done → done
+
+-- | Record a violation in the rig's log, which every check of the rig reads.
+logged ∷ FnRig → String → FnRig
+logged rig problem = rig {fnRigLog = fnRigLog rig <> [problem]}
 
 -- | The same through an explicit provider (a bounded window, a counted one).
 editFnRigP ∷ Provider → Allowance → Cell3 → FnRig → (FnRig, EditKind)
 editFnRigP provider allow cell rig =
   case stageRemoval (fnRigEnv rig) header provider allow (mustTile3 cell) of
     Left refusal → (rig, EditRefused refusal)
-    Right NoChange → (rig, EditNoOp)
+    Right NoChange
+      | solid → (logged rig ("the removal of solid " <> show cell <> " changed nothing"), EditNoOp)
+      | otherwise → (rig, EditNoOp)
+    Right (Staged _) | not solid → (logged rig ("the removal of " <> show cell <> ", air or removed, was staged"), EditNoOp)
     Right (EditSuspended k) → (rig, EditSuspendedOn k)
     Right (Staged c) → case applyCandidate c (fnRigRetained rig) of
       Left e → (rig {fnRigLog = ("apply refused " <> show e) : fnRigLog rig}, EditNoOp)
@@ -837,6 +853,7 @@ editFnRigP provider allow cell rig =
   where
     header = retainedHeader (fnRigRetained rig)
     mustTile3 (x, y, z) = mustTile x y z
+    solid = statedCell (fnSceneGround (fnRigScene rig)) [(x, y, z, z + 1) | (x, y, z) ← fnRigRemovals rig] cell /= Nothing
 
 -- | Run one discovery batch and apply its candidate.
 batchFnRig ∷ Allowance → FnRig → (FnRig, Batch)
@@ -858,7 +875,7 @@ batchFnRigP provider allow rig = case stepDiscovery (fnRigEnv rig) (retainedHead
 drainFnRig ∷ Allowance → FnRig → FnRig
 drainFnRig = drainFnWith checked
   where
-    checked (BatchProgress _ _) rig = rig {fnRigLog = fnRigLog rig <> map ("during a drain: " <>) (fnStateViolations' rig <> fnCompareKnowledge rig)}
+    checked (BatchProgress _ _) rig = rig {fnRigLog = fnRigLog rig <> map ("during a drain: " <>) (fnStateViolations' rig <> knowledgeBounds rig)}
     checked BatchIdle rig | fnPendingOf rig == 0 = rig
     checked other rig = rig {fnRigLog = fnRigLog rig <> ["a drain ended with " <> show (fnPendingOf rig) <> " obligations left: " <> show other]}
 
@@ -885,7 +902,11 @@ fnFinished rig = length (takeWhile done (fnRigQueued rig))
 -- | The rig with @n@ unrelated removed runs far from the scene added to its
 -- retained records.
 fnWithHistory ∷ Int → FnRig → FnRig
-fnWithHistory n rig = rig {fnRigRetained = either (error . show) id (retainedFromRecords header {hBytes = hBytes header + sum [entryBytes k r | (k, r) ← extra]} (retainedRecords retained <> extra))}
+fnWithHistory n rig =
+  rig
+    { fnRigRetained = either (error . show) id (retainedFromRecords header {hBytes = hBytes header + sum [entryBytes k r | (k, r) ← extra]} (retainedRecords retained <> extra))
+    , fnRigHistory = Set.union (fnRigHistory rig) (Set.fromList [(1000 + toInteger i, 1000, 1000) | i ← [0 .. n - 1]])
+    }
   where
     retained = fnRigRetained rig
     header = retainedHeader retained
@@ -920,7 +941,7 @@ fnInvariants rig = fnRigLog rig <> fnStateViolations' rig
 
 -- | The invariants, every violation the driver logged, and the oracle bounds of the current state.
 fnStateViolations ∷ FnRig → [String]
-fnStateViolations rig = fnInvariants rig <> fnCompareKnowledge rig
+fnStateViolations rig = fnInvariants rig <> knowledgeBounds rig
 
 fnStateViolations' ∷ FnRig → [String]
 fnStateViolations' rig =
@@ -928,7 +949,7 @@ fnStateViolations' rig =
       Left e → ["retained state is not legitimate: " <> show e]
       Right _ → []
     <> [ "removed runs differ from the applied removals"
-       | expandedRuns /= Set.fromList (fnRigRemovals rig)
+       | expandedRuns /= Set.union (fnRigHistory rig) (Set.fromList (fnRigRemovals rig))
        ]
     <> concatMap reportBounds (fnRigSetup rig <> fnRigReports rig)
   where
@@ -949,11 +970,15 @@ fnStateViolations' rig =
         , z ← [zRangeLo range .. zRangeHi range - 1]
         ]
 
--- | Compare production knowledge with the oracle's sandwich over the window's
--- inner cells: between the knowledge after the removals whose obligations are
--- finished and the knowledge after every removal.
+-- | Every violation the driver logged, and production knowledge against the
+-- oracle's sandwich over the window's inner cells: between the knowledge after
+-- the removals whose obligations are finished and the knowledge after every
+-- removal.
 fnCompareKnowledge ∷ FnRig → [String]
-fnCompareKnowledge rig = concatMap check (fnInnerCells scene)
+fnCompareKnowledge rig = fnRigLog rig <> knowledgeBounds rig
+
+knowledgeBounds ∷ FnRig → [String]
+knowledgeBounds rig = concatMap check (fnInnerCells scene)
   where
     scene = fnRigScene rig
     sequenceK = fnRigOracle rig
@@ -969,15 +994,16 @@ fnCompareKnowledge rig = concatMap check (fnInnerCells scene)
         [show c <> ": void known " <> show v <> " outside oracle bounds" | v /= Set.member c upperVoid && (v || Set.member c lowerVoid)]
           <> [show c <> ": solid known " <> show s <> " outside oracle bounds" | s /= Set.member c upperSolid && (s || Set.member c lowerSolid)]
 
--- | Compare production knowledge with the oracle exactly; use it when the
--- obligations are drained.
+-- | Every violation the driver logged, and production knowledge against the
+-- oracle exactly; use it when the obligations are drained.
 fnCompareDrained ∷ FnRig → [String]
 fnCompareDrained = fnCompareDrainedWith id
 
 -- | The exact comparison through a transformation of the production answers.
 fnCompareDrainedWith ∷ (CellKnowledge → CellKnowledge) → FnRig → [String]
 fnCompareDrainedWith f rig =
-  [ "obligations remain: " <> show (fnPendingOf rig) | fnPendingOf rig /= 0 ]
+  fnRigLog rig
+    <> [ "obligations remain: " <> show (fnPendingOf rig) | fnPendingOf rig /= 0 ]
     <> concatMap check (fnInnerCells scene)
   where
     scene = fnRigScene rig
