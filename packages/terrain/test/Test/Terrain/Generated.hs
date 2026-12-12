@@ -606,6 +606,14 @@ editsSpec = describe "edits of held ground" $ describe (gName shaped) $ do
       one h `shouldBe` Left (ChunkNeeded near)
       -- the pair names the same chunk in either order
       (two h, replacing (reverse pairEntries) h) `shouldBe` (Left (ChunkNeeded near), Left (ChunkNeeded near))
+      -- exact runs fix the cells now, but each edit still reads the ground's own cell, and names its chunk: the pair, given
+      -- in reverse, names the first tile's
+      let seeded = must (changesFromRuns limitless [(col 0 0, rng 4 6, Exact moss), (col 16 0, rng 4 5, Exact moss)])
+          mossPair = [CellReplacement (tile 16 0 4) moss dirt, CellReplacement (tile 0 0 4) moss dirt]
+      cellAt h seeded (tile 0 0 5) `shouldBe` Right moss
+      removeCell limitless h (tile 0 0 5) seeded `shouldBe` Left (ChunkNeeded near)
+      narrowCell limitless h (tile 0 0 5) moss (mask 7) seeded `shouldBe` Left (ChunkNeeded near)
+      replaceCells limitless h mossPair seeded `shouldBe` Left (ChunkNeeded near)
     onHeld shaped [(0, 0, 0)] $ \h → do
       removal h `shouldBe` Right (Right [rng 5 6])
       narrowing h `shouldBe` Right (Right [(rng 10 11, ReplaceMask (mask 7))])
