@@ -27,8 +27,12 @@ module Hetoimasia.Terrain.Runtime.Internal.Core
   , modifyChain
   , chainChunkArrived
   , endChainOf
-  , releaseChunkAsk
-  , dropGoneAnalyses
+  , leaveLine
+  , takeUp
+  , slotHoldsGround
+  , dropOrphanAnalyses
+  , orphanAnalyses
+  , analysisClaimed
   , recordDefect
   , recordFatalDefect
   , takeUnreportedSTM
@@ -191,6 +195,7 @@ import Hetoimasia.Terrain.Runtime.Internal.Snapshot
 import Hetoimasia.Terrain.Resident (ResidentStats (..), columnIndexBytes, discardRegion, residentStats)
 import Hetoimasia.Terrain.Segment (maxSegmentPayloadBytes)
 import Hetoimasia.Terrain.Runtime.Internal.Types
+import qualified Hetoimasia.Terrain.Runtime.Backed.Txn as Txn
 import Hetoimasia.Terrain.Runtime.Backed.Fault (StorageFault)
 import Hetoimasia.Terrain.Runtime.Backed.Surface (surfaceProbe)
 import Hetoimasia.Terrain.Runtime.Backed.RegionCopy (regionReservation)
@@ -247,20 +252,23 @@ applyEvent svc event = do
           , stateCompileUse = stateCompileUse st - min (stateCompileUse st) (sum [arenaShared a | aid ← R.reportSettled report, Just a ← [Map.lookup aid (stateRetiring st)]])
           , stateWork = syncWork model (stateWork st)
           }
-      -- A CHAIN'S ASK THE MODEL DROPPED, OR WHOSE JOB FAILED, LEAVES ITS WORK OWED: what refused it is recorded here, in the
-      -- transaction that refused it; the work ends at the chain's next step, and is tried again once a check of that refusal
-      -- against the state then admits it. A dropped ask: its asks, all together, must be admitted. A failed load: the chunk must
-      -- be held, or the store commit.
+      -- AN ASK OF THE PIECE IN HAND THE MODEL DROPPED, OR WHOSE JOB FAILED, ENDS THE PIECE: recorded here, in the transaction
+      -- that reports it, and the piece ends at the owner's next step; its work stays owed. A report that fails the job with the
+      -- chain among the failed owners is a failed load, whether or not it also lists the ask as dropped; an ask dropped with no
+      -- such failure was refused for room.
       let failed = case R.reportDecision report of
             R.JobFailedFor jid owners _ _ →
               [(a, R.jobRegion j) | R.OwnerChain a ← owners, j ← R.modelJobs (stateModel st), R.jobId j == jid]
             _ → []
-          versionOf a = maybe 0 (storeVersion . arenaStore) (Map.lookup a (stateArenas st))
-          broken refusal w = w {cwBroken = Just (fromMaybe refusal (cwBroken w))}
-      -- a failure is recorded first: the asks it drops with it were refused by the failure, not for want of room
-      forM_ failed $ \(a, region) → modifyChain svc a (\c → c {chainWork = fmap (broken (RefusedChunk (versionOf a) region)) (chainWork c)})
-      forM_ (R.reportChainDropped report) $ \(a, region) → modifyChain svc a $ \c →
-        c {chainWork = fmap (\w → if Set.member region (cwAsks w) then (broken (RefusedAsks (cwAskOrder w)) w) {cwAsks = Set.delete region (cwAsks w)} else w) (chainWork c)}
+          dropped = R.reportChainDropped report
+          record p =
+            let here = [r | (a, r) ← dropped, a == pieceArena p, r `elem` pieceAsks p]
+                end
+                  | or [a == pieceArena p && r `elem` pieceAsks p | (a, r) ← failed] = Just EndFailed
+                  | not (null here) = Just (EndRoom (filter (`notElem` here) (pieceAsks p) <> here))
+                  | otherwise = Nothing
+             in p {pieceEnd = pieceEnd p <|> end, pieceAsks = filter (`notElem` here) (pieceAsks p)}
+      unless (null failed && null dropped) $ modifySt svc (\cur → cur {statePiece = fmap record (statePiece cur)})
       pure outcome
 
 -- | The bytes reserved from the staging bank for one analysed chunk (D-23, requirement 12 of #905): at least the most the
@@ -293,41 +301,79 @@ modifyChain svc aid f = modifySt svc $ \st → case Map.lookup aid (stateArenas 
   Just _ → st {stateChains = Map.insert aid (f (chainOf st aid)) (stateChains st)}
   Nothing → st
 
--- | A chunk of a function arena arrived and is held: it is owed its staging.
+-- | A CHUNK OF A FUNCTION ARENA ARRIVED and is held: it is owed its staging. If the piece in hand asked for it, it joins the
+-- arena's current pass; if not, its arrival starts the arena's pass afresh, every piece counting as not tried, so work that a
+-- failed load of that chunk ended goes on now that it is held.
 chainChunkArrived ∷ Service → ArenaId → RegionCoord → STM ()
-chainChunkArrived svc aid region = modifyChain svc aid (\c → c {chainUnstaged = Set.insert region (chainUnstaged c), chainParked = Map.delete (ChainStage region) (chainParked c)})
+chainChunkArrived svc aid region = do
+  st ← readSt svc
+  let asked = maybe False (\p → pieceArena p == aid && region `elem` pieceAsks p) (statePiece st)
+      version = maybe 0 (storeVersion . arenaStore) (Map.lookup aid (stateArenas st))
+  modifyChain svc aid $ \c →
+    c
+      { chainUnstaged = Set.insert region (chainUnstaged c)
+      , chainPass = if asked then (chainPass c) {passStaged = Set.delete region (passStaged (chainPass c))} else newPass version
+      }
 
 -- | A chunk of a function arena left memory: one not staged is owed nothing on that account, and its next arrival is staged.
 chainChunkLeft ∷ Service → ArenaId → RegionCoord → STM ()
-chainChunkLeft svc aid region = modifyChain svc aid (\c → c {chainUnstaged = Set.delete region (chainUnstaged c), chainParked = Map.delete (ChainStage region) (chainParked c)})
+chainChunkLeft svc aid region = modifyChain svc aid $ \c →
+  c {chainUnstaged = Set.delete region (chainUnstaged c), chainPass = (chainPass c) {passStaged = Set.delete region (passStaged (chainPass c))}}
 
--- | THE END OF AN ARENA'S CHAIN, by its close or its retirement: its asks go with the arena's other demand ('R.RetireArena'), the
--- analyses its plan holds are dropped, one a worker has claimed ends when the worker reports (as a claimed packing call does),
--- and the turn at the analyses is given up. Nothing stays reserved for the chain of an arena that is gone.
---
--- The arena's analysed chunks leave its generator, which a retiring arena keeps. A plan the slot runs for the arena holds its
--- ground until the slot's run ends: its analyses stay counted until then ('dropGoneAnalyses').
+-- | THE HEAD LEAVES THE LINE (staged, refused for another reason, or its arena paused, closed or retired): the marked pieces of
+-- every arena are tried again in turn, and the first refused for room is the new head.
+leaveLine ∷ Service → STM ()
+leaveLine svc = modifySt svc $ \st → st {stateLineHead = Nothing, stateChains = Map.map (\c → c {chainPass = takeUp (chainPass c)}) (stateChains st)}
+
+-- | A pass taken up again from its marked piece, if it has one: that piece and those after it in the order count as not tried.
+takeUp ∷ Pass → Pass
+takeUp p = case passMark p of
+  Nothing → p
+  Just (ChainBatch, _) → p {passBatchTried = False, passStaged = Set.empty, passPage = [], passNext = Just Nothing, passFloor = Nothing, passMark = Nothing}
+  Just (ChainStage r, _) → p {passStaged = Set.filter (< r) (passStaged p), passPage = [], passNext = Just Nothing, passFloor = Nothing, passMark = Nothing}
+  Just (ChainWant r, from) → p {passPage = [], passNext = Just from, passFloor = Just r, passMark = Nothing}
+
+-- | THE END OF AN ARENA'S CHAIN, by its close or its retirement, and of its piece in hand: its asks go with the arena's other
+-- demand ('R.RetireArena'), its analysed chunks are released (one a worker has claimed ends when the worker reports, as a claimed
+-- packing call does), and a head of the line in the arena leaves it. Nothing stays reserved for the chain of an arena that is
+-- gone. A plan the slot runs for the arena is cancelled at the owner's next step; until then its planner holds the ground it
+-- was given, and its analyses stay counted ('dropOrphanAnalyses').
 endChainOf ∷ Service → ArenaId → STM ()
 endChainOf svc aid = do
   st ← readSt svc
-  let running = case stateSlot st of
-        Just task → slotArena task == aid && slotWork task == SlotDiscovery
-        Nothing → False
-  forM_ ((Map.lookup aid (stateArenas st) <|> Map.lookup aid (stateRetiring st)) >>= arenaGenerator) $ \(GenSource _ _ chunks) →
-    modifyTVar' chunks (\c → c {genAnalysed = Map.empty})
-  modifySt svc $ \cur →
-    cur
-      { stateChains = Map.delete aid (stateChains cur)
-      , stateAnalyses = if running then stateAnalyses cur else Map.filterWithKey (\(a, _) rec → a /= aid || analysisClaimed rec) (stateAnalyses cur)
-      , stateAnalysisTurn = if stateAnalysisTurn cur == Just aid then Nothing else stateAnalysisTurn cur
-      , stateAnalysisWaiting = filter (/= aid) (stateAnalysisWaiting cur)
-      }
+  forM_ (statePiece st) $ \p → when (pieceArena p == aid) $ do
+    emptyGround (pieceGround p)
+    modifySt svc (\cur → cur {statePiece = Nothing})
+  modifySt svc (\cur → cur {stateChains = Map.delete aid (stateChains cur)})
+  when (fmap headArena (stateLineHead st) == Just aid) (leaveLine svc)
+  dropOrphanAnalyses svc
 
--- | The slot's run ended: the analyses of arenas that are gone, which their plan held until then, are dropped (a claimed one is
--- its worker's to let go of).
-dropGoneAnalyses ∷ Service → STM ()
-dropGoneAnalyses svc = modifySt svc $ \st →
-  st {stateAnalyses = Map.filterWithKey (\(a, _) rec → Map.member a (stateArenas st) || analysisClaimed rec) (stateAnalyses st)}
+-- | Empty a piece's ground: its analysed chunks are released.
+emptyGround ∷ PieceGround → STM ()
+emptyGround (PieceGround _ _ analysed) = writeTVar analysed Map.empty
+
+-- | Whether the slot runs a plan of this arena's chain that still holds its planner, and with it the ground it was given.
+slotHoldsGround ∷ St → ArenaId → Bool
+slotHoldsGround st aid = case stateSlot st of
+  Just task
+    | slotArena task == aid
+    , slotWork task == SlotDiscovery
+    , SlotTxn run ← slotRun task →
+        Txn.runHoldsPlanner run
+  _ → False
+
+-- | The analyses no piece in hand owns, which no plan the slot runs holds and no worker has claimed: dropped by
+-- 'dropOrphanAnalyses'.
+orphanAnalyses ∷ St → [R.RegionKey]
+orphanAnalyses st = [key | (key@(a, _), rec) ← Map.toList (stateAnalyses st), not (analysisClaimed rec), not (owned rec), not (slotHoldsGround st a)]
+  where
+    owned rec = maybe False ((== analysisAttempt rec) . pieceAttempt) (statePiece st)
+
+-- | Drop the analyses no piece owns and nothing holds (a claimed one is its worker's to let go of).
+dropOrphanAnalyses ∷ Service → STM ()
+dropOrphanAnalyses svc = do
+  st ← readSt svc
+  modifySt svc (\cur → cur {stateAnalyses = foldr Map.delete (stateAnalyses cur) (orphanAnalyses st)})
 
 analysisClaimed ∷ AnalysisRec → Bool
 analysisClaimed rec = case analysisPhase rec of
@@ -352,20 +398,9 @@ freesCapacity = \case
   R.HandoffFailed {} → True
   R.RemovalCommitted {} → True
   R.ReplacementCommitted {} → True
+  -- a chain's ask released: on the one list, whether or not it freed room
+  R.ReleaseChunkAsk {} → True
   _ → False
-
--- | Release a chain's ask: whether that made room, by leaving jobs unneeded or by releasing a held chunk, so an ask or an
--- admission may take it.
-releaseChunkAsk ∷ Service → ArenaId → RegionCoord → STM Bool
-releaseChunkAsk svc aid region = do
-  st ← readSt svc
-  applyEvent svc (R.ReleaseChunkAsk aid region) <&> \case
-    Right report
-      | R.ChunkAskReleased gone cancelling ← R.reportDecision report →
-          not (null gone && null cancelling)
-            || or [isJust (R.regionChunkBytes r) | r ← R.modelRegions (stateModel st), R.regionArena r == aid, R.regionCoord r == region]
-    _ → False
-
 
 -- | Record a defect that the caller is about to throw itself: it is counted as
 -- reported, so the owner does not report it a second time as cleanup evidence.
@@ -612,9 +647,11 @@ settleCallsSTM svc = do
         GenSource _ _ chunks → when (Map.notMember key (stateTakers st)) (modifyTVar' chunks (\c → c {genArrived = Map.delete region (genArrived c)}))
       _ ← pure aid
       forM_ (Set.toList (callWaiting call)) (acknowledgeEnded svc)
-  -- an analysis no worker has claimed is the close's to drop; a claimed one is its worker's to let go of
+  -- an analysis no worker has claimed is the close's to drop, with the piece in hand and its ground; a claimed one is its
+  -- worker's to let go of
+  forM_ (statePiece st) (emptyGround . pieceGround)
   modifySt svc $ \cur →
-    cur {stateAnalyses = Map.filter (\rec → case analysisPhase rec of AnalysisClaimed _ → True; _ → False) (stateAnalyses cur)}
+    cur {stateAnalyses = Map.filter analysisClaimed (stateAnalyses cur), statePiece = Nothing, stateLineHead = Nothing}
 
 -- | End a job that waited for a call the close took, or whose worker let go of it with the service closed: in the model and here,
 -- in one transaction, so its every credit returns now. A cancelling job is acknowledged. One still running (an interest the owner
@@ -1020,14 +1057,14 @@ limitRows config st =
   , LimitRow "views" (w (configMaxViews config)) (w (Map.size (stateViews st))) (sum [w (Set.size (clientViews c)) | c ← Map.elems (stateClients st)])
   , LimitRow "clients" (w (configMaxClients config)) (w (Map.size (stateClients st))) (w (length (Map.keys (stateClients st))))
   , LimitRow "command slots" slotLimit (fromIntegral (R.slotInUse model R.CommandSlot) + w (slotsHeldHere st)) (w (length [() | req ← requestsAndGhosts, reqModel req]) + sum (map slotOf requestsAndGhosts))
-  , -- the analysed chunks, counted by their records, and held as the chains' plans name them, with those whose work has ended
-    -- while a worker made them
+  , -- the analysed chunks, counted by their records, and held as the piece in hand names them, with those whose piece has ended
+    -- while a worker made them or a plan still holds them
     LimitRow
       "analysed chunks"
       (if analysisReservation (configLimits config) == 0 then 0 else w analysedChunkLimit)
       (w (Map.size (stateAnalyses st)))
-      ( w (length [() | (aid, c) ← Map.toList (stateChains st), Just work ← [chainWork c], region ← cwNamed work, Map.member (aid, region) (stateAnalyses st)])
-          + w (length [() | ((aid, region), _) ← Map.toList (stateAnalyses st), not (named aid region)])
+      ( w (length [() | Just p ← [statePiece st], region ← pieceNamed p, Just rec ← [Map.lookup (pieceArena p, region) (stateAnalyses st)], analysisAttempt rec == pieceAttempt p])
+          + w (length [() | rec ← Map.elems (stateAnalyses st), not (owned rec)])
       )
   , LimitRow "retained bank" (configRetainedBytes config) (retainedBankUse config st) (sum [bytes | (_, bytes) ← Map.elems (rwHolds (stateWork st))] + sum [bytes | (_, bytes) ← Map.elems (rwRegional (stateWork st))] + sum (Map.elems (editedRecordsOwed st)) + sum (map recordOf requestsAndGhosts) + receiptHeld)
   ]
@@ -1035,7 +1072,7 @@ limitRows config st =
     model = stateModel st
     slotLimit = fromIntegral (R.limitSlot (R.modelLimits model) R.CommandSlot) ∷ Word64
     requestsAndGhosts = Map.elems (stateRequests st) <> Map.elems (stateGhosts st)
-    named aid region = maybe False (elem region . cwNamed) (Map.lookup aid (stateChains st) >>= chainWork)
+    owned rec = maybe False ((== analysisAttempt rec) . pieceAttempt) (statePiece st)
     w ∷ Int → Word64
     w = fromIntegral
     -- The slot a request holds beyond the model's own record of it.

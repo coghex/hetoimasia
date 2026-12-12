@@ -5,8 +5,8 @@
 -- analysis a chain asked for ('stateAnalyses'), in creation order. A call it packs with 'packChunk', evaluates the whole result,
 -- and reports it in one transaction: the chunk is written to its arena's arrivals, or the typed failure is kept, for the owner to
 -- give the jobs that wait. An analysis it works out from the chunk its arena holds ('D.groundChunk'), evaluates whole, and
--- reports in one transaction: the analysed chunk is written to its arena's 'genAnalysed' while the chain's plan still names it,
--- and dropped otherwise; a sky-level function that throws ends it with the typed failure a throwing chunk has, its text logged.
+-- reports in one transaction: the analysed chunk is written to the ground of the piece of chain work in hand while that piece is
+-- the one it was made for and names it, and dropped otherwise; a sky-level function that throws ends it with the typed failure a throwing chunk has, its text logged.
 -- A call or an analysis is created, and a worker claims one, only in a transaction that finds the service open, so every one is
 -- taken by the close or by a worker, never both and never neither.
 --
@@ -78,7 +78,7 @@ generationDefinition svc index = workerDefinition (Text.pack ("terrain.runtime.g
 -- | Claim the oldest call or analysis no worker has claimed (the least serial of either), in a transaction that finds the service
 -- open, its parent session included (one left unclaimed is the closing transaction's to settle); retry while there is none. A
 -- call is 'Left', an analysis 'Right'.
-claimSTM ∷ Service → Int → STM (Either (RegionKey, Generator) (RegionKey, Generator))
+claimSTM ∷ Service → Int → STM (Either (RegionKey, Generator) (RegionKey, PieceGround))
 claimSTM svc index = do
   st ← admitting svc >>= either (const retry) pure
   let calls = [(callSerial call, Left (key, call)) | (key, call) ← Map.toList (stateCalls st), CallUnclaimed ← [callPhase call]]
@@ -90,7 +90,7 @@ claimSTM svc index = do
       pure (Left (key, callGenerator call))
     (_, Right (key, rec)) : _ → do
       modifySt svc (\cur → cur {stateAnalyses = Map.insert key rec {analysisPhase = AnalysisClaimed index} (stateAnalyses cur)})
-      pure (Right (key, analysisGenerator rec))
+      pure (Right (key, analysisGround rec))
 
 -- | Pack a claimed call's chunk, evaluate the whole result, and report it. The game's function runs here, outside every
 -- transaction. An exception of the 'SomeAsyncException' hierarchy propagates, and the guard runs; any other is the call's typed
@@ -110,8 +110,8 @@ packCall svc index key@(_, region) (GenSource source _ chunks) = do
 -- function runs here, outside every transaction. An exception of the 'SomeAsyncException' hierarchy propagates, and the guard
 -- runs; any other ends the analysis with the failure a throwing chunk has, its text logged. A chunk that has left memory since
 -- the chain asked is no analysis.
-analyseCall ∷ Service → Int → RegionKey → Generator → IO ()
-analyseCall svc index key@(_, region) (GenSource source _ chunks) = do
+analyseCall ∷ Service → Int → RegionKey → PieceGround → IO ()
+analyseCall svc index key@(_, region) (PieceGround source chunks analysedVar) = do
   held ← heldChunk region . genHeld <$> readTVarIO chunks
   case held of
     Nothing → atomically (reportAnalysisSTM svc index key (pure ()) AnalysisNoChunk)
@@ -122,12 +122,12 @@ analyseCall svc index key@(_, region) (GenSource source _ chunks) = do
           logThrown (serviceLogger svc) "a function threw while a chunk was analysed" [("region", Text.pack (show region))] thrown
           atomically (reportAnalysisSTM svc index key (pure ()) (AnalysisFailed (ChunkThrew region)))
         Right analysed →
-          atomically (reportAnalysisSTM svc index key (modifyTVar' chunks (\c → c {genAnalysed = Map.insert region analysed (genAnalysed c)})) AnalysisMade)
+          atomically (reportAnalysisSTM svc index key (modifyTVar' analysedVar (Map.insert region analysed)) AnalysisMade)
 
--- | A worker lets go of its analysis with its result. While the service is open and the arena's chain still names the chunk in
--- the attempt of its work the analysis was made for, the result is kept for the owner (the analysed chunk written by @keep@);
--- otherwise, the service closed, the arena gone or the work ended or chosen again, the analysis is removed and nothing is kept.
--- Until then it is counted among the service's two.
+-- | A worker lets go of its analysis with its result. While the service is open and the piece it was made for is in hand and names
+-- the chunk, the result is kept for the owner (the analysed chunk written to the piece's ground by @keep@); otherwise, the service
+-- closed, the arena gone or the piece ended, the analysis is removed and nothing is kept. Until then it is counted among the
+-- service's two.
 reportAnalysisSTM ∷ Service → Int → RegionKey → STM () → AnalysisResult → STM ()
 reportAnalysisSTM svc index key@(aid, region) keep result = do
   st ← readSt svc

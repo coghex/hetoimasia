@@ -19,7 +19,7 @@ import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord)
 import qualified Hetoimasia.Terrain.Discovery as D
 import Hetoimasia.Terrain.Generated (GeneratedShape (..), GeneratorSpec (..), Stretch (..), packChunk, withGenerated)
 import Hetoimasia.Terrain.Pockets (pocketList)
-import Hetoimasia.Terrain.Residency (Coverage, RegionDemand (..), RegionInfo (..), Revision, coverageBox, modelJobs, modelRegions)
+import Hetoimasia.Terrain.Residency (Coverage, LimitsSpec (..), RegionDemand (..), RegionInfo (..), Revision, coverageBox, mkLimits, modelJobs, modelRegions)
 import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Runtime.Backed.Port (StoragePort (..))
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Native (NativeOp (..))
@@ -125,6 +125,23 @@ spec = describe "A function arena's reveal chain" $ do
       inspectInvariants svc >>= (`shouldBe` [])
       inspectBacked svc >>= (`shouldBe` [])
 
+  it "goes on with a comparison whose chunk failed to load once that chunk is loaded another way" $ do
+    rig ← newRig
+    withCave rig small $ \svc _ lease → do
+      -- two chunks whose hidden pockets meet across their shared face: the first is loaded, and leaves memory
+      readCellIn svc lease (tile 64 0 4)
+      restIdle svc lease
+      void (evict svc lease [meetFirst])
+      setFault rig meetFirst (Just Throws)
+      readCellIn svc lease (tile 80 0 4)
+      waitDrain (atRest svc)
+      statusDiscovery <$> atomically (heldStatusSTM svc lease) `shouldReturn` DiscoveryPending
+      -- staging the first again changes nothing in the store: only its arrival lets the comparison go on
+      setFault rig meetFirst Nothing
+      readCellIn svc lease (tile 64 0 4)
+      restIdle svc lease
+      settleChecks svc
+
   it "stages no chunk while the arena is paused, and goes on to the mouth's rest once the pause ends" $ do
     rig ← newRig
     storage ← H.newProbe
@@ -144,6 +161,23 @@ spec = describe "A function arena's reveal chain" $ do
       restIdle svc lease
       knowledgeOf svc lease >>= (`shouldSatisfy` (> atFirst))
       chunksGenerated rig `shouldReturn` Set.fromList [RegionCoord 4 0 0, mouth, under1, under2]
+      settleChecks svc
+
+  it "waits for room while a second view holds the camera's share full, and goes on to the mouth's rest once it is cleared" $ do
+    rig ← newRig
+    withCave rig roomy $ \svc client lease → do
+      atFirst ← knowledgeOf svc lease
+      -- the second view's demand, the mouth's region first, is more than the camera's share holds: every chunk in it is kept
+      second ← okOf (openView svc client)
+      void $ okOf (setViewDemand svc second lease (mouthDemand : [RegionDemand (RegionCoord (20 + i) 20 0) (box 0 2 0 1) True | i ← [0 .. 11]]))
+      void (mouthView svc client lease)
+      waitDrain (atRest svc)
+      statusDiscovery <$> atomically (heldStatusSTM svc lease) `shouldReturn` DiscoveryPending
+      chunksGenerated rig >>= (`shouldSatisfy` Set.notMember under1)
+      void $ okOf (setViewDemand svc second lease [])
+      restIdle svc lease
+      knowledgeOf svc lease >>= (`shouldSatisfy` (> atFirst))
+      chunksGenerated rig >>= (`shouldSatisfy` (\generated → all (`Set.member` generated) [mouth, under1, under2]))
       settleChecks svc
 
   it "keeps alive, beside its packed chunk, at most the bytes reserved for one analysed chunk, over the chunk with the most pockets" $
@@ -173,6 +207,10 @@ side = RegionCoord 1 0 0
 sideAbove = RegionCoord 1 0 1
 -- | A chunk of rock with no covered air.
 solidRegion = RegionCoord 3 3 0
+
+-- | The first of the two chunks whose hidden pockets meet across their shared face; the second is the next region east.
+meetFirst ∷ RegionCoord
+meetFirst = RegionCoord 4 0 0
 
 cave ∷ [RegionCoord]
 cave = [mouth, under1, under2, side, sideAbove]
@@ -250,6 +288,10 @@ openCave svc rig = do
 -- | A small resident bank: the examples that make chunks leave memory fill it with far chunks.
 small ∷ Config
 small = generatedConfig 2 (smallestResident 2 + 4 * chunkFigure)
+
+-- | The smallest resident bank, with views of up to sixteen regions: one view's demand can hold the camera's share full.
+roomy ∷ Config
+roomy = defaultConfig {configLimits = either (error . show) id (mkLimits ((generatedSpec 2 (smallestResident 2)) {specCameraRegions = 16}))}
 
 -- | A view over the mouth's region alone.
 mouthView ∷ Service → Client → ArenaLease → IO View

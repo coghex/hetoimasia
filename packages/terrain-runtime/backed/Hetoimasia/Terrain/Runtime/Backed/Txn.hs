@@ -54,6 +54,7 @@ module Hetoimasia.Terrain.Runtime.Backed.Txn
   , runDraining
   , runTicket
   , detach
+  , runHoldsPlanner
   , Progress (..)
   , Done (..)
   , advance
@@ -182,6 +183,15 @@ detach (Run phase) = case phase of
   Fetching {} → Run Over
   Planning _ → Run Over
   _ → Run phase
+
+-- | Whether the run still holds its planner, and whatever the planner holds: while it plans or fetches a page for it. Once
+-- admitted it holds only its plan, whose pages were worked out whole at admission ('admitPlan'), and once cancelled only the
+-- job it drains.
+runHoldsPlanner ∷ Run → Bool
+runHoldsPlanner (Run phase) = case phase of
+  Planning _ → True
+  Fetching {} → True
+  _ → False
 
 -- | Whether the run has been cancelled and waits for its job to drain.
 runDraining ∷ Run → Bool
@@ -365,7 +375,18 @@ reportOf closing outcome = case reactTo closing JkWrite outcome of
 
 -- | Admit a complete plan, claim its pages, and hand them to the backend.
 admitPlan ∷ Io → Closing → Store → Plan → IO (Store, Run, Progress)
-admitPlan io closing store plan = case admit plan store of
+admitPlan io closing store plan0 = do
+  -- WHAT A RUN WRITES IS WORKED OUT WHOLE BEFORE ITS FIRST WRITE: every page, so the admitted plan, the only thing a run keeps
+  -- from here, holds nothing its planner had (a reveal chain's plan holds no analysed ground once it writes)
+  plan ← evaluate (forcePages plan0)
+  admitForced io closing store plan
+
+-- | A plan with every page evaluated (each page's bytes are strict); its other fields are strict already.
+forcePages ∷ Plan → Plan
+forcePages plan = foldr (\(page, bytes) rest → page `seq` bytes `seq` rest) () (plPages plan) `seq` plan
+
+admitForced ∷ Io → Closing → Store → Plan → IO (Store, Run, Progress)
+admitForced io closing store plan = case admit plan store of
   Left refusal → done store (Aborted (classifyAdmitRefusal refusal))
   Right (tid, admitted) → case stageWrite admitted tid of
     -- a plan that only names other roots (a closure's switch) has nothing to write, and is ready as it is

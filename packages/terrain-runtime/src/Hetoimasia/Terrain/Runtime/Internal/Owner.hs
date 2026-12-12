@@ -32,7 +32,6 @@ import Control.Applicative ((<|>))
 import Control.Concurrent.STM
 import Control.Exception (Exception, SomeAsyncException, SomeException, evaluate, fromException, mask_, onException, rethrowIO, throwIO, try, tryWithContext, uninterruptibleMask_)
 import Control.Monad (foldM, forM, forM_, unless, void, when)
-import Data.Functor ((<&>))
 import Data.Int (Int64)
 import Data.List (sortOn)
 import qualified Data.Map.Strict as Map
@@ -229,8 +228,8 @@ data Work
   | WSlot
   | WGrant !Contender
   | WDrain !ArenaId
-  | -- | A step of an arena's reveal chain.
-    WChain !ArenaId
+  | -- | A step of the reveal chains.
+    WChain
   deriving stock (Eq, Show)
 
 -- | Choose the next quantum, or wait until there is one. A transaction that retries wakes
@@ -304,17 +303,13 @@ nextWork svc token = do
               readyTasks <- forM tasks $ \case
                 Left w → pure (Just w)
                 Right (wait, w) → (Just w <$ wait) `orElse` pure Nothing
-              -- a reveal chain is stepped when its step would change something ('chainAction'); its pinned read of the wanted
-              -- chunks starts as any read does, so not while reads are held for the grant
-              chainNow <-
-                if closing
-                  then pure []
-                  else fmap catMaybes . forM (Map.keys (stateChains st)) $ \aid →
-                    chainAction st aid <&> \case
-                      -- held as every read is, and offered only when a pinned read of the arena can start
-                      Just (ReadWants _) | holdReads || not (canStartGather (gathersPerArena (serviceConfig svc)) st adm aid) → Nothing
-                      Just _ → Just (WChain aid)
-                      Nothing → Nothing
+              -- the reveal chains are stepped when a step would change something ('chainSteps'); a pinned read of the wanted
+              -- chunks starts as any read does, so not while reads are held for the grant, and only when a read of the arena can
+              -- start
+              let usable = \case
+                    ReadWants aid _ → not holdReads && canStartGather (gathersPerArena (serviceConfig svc)) st adm aid
+                    _ → True
+                  chainNow = [WChain | not closing, any usable (chainSteps st)]
               let backedNow = catMaybes readyTasks <> chainNow
                   backedWaits = [(wait, w) | Right (wait, w) ← tasks]
                   -- THE FAIRNESS RULE. Staging, commits, retries, load dispatches and the backed
@@ -730,10 +725,10 @@ perform svc = \case
     present <- Map.member aid . stateClosing <$> atomically (readSt svc)
     closeDrained svc aid
     pure (Step True present)
-  WChain aid → do
+  WChain → do
     takeTurn svc TurnPrepare
-    stepped <- atomically (chainStepSTM (\a after → startGatherFor svc (GatherChain a) a (ReadWanted after)) svc aid)
-    when stepped (probe svc (PointChainStepped aid))
+    stepped <- atomically (chainStepSTM (\a after → startGatherFor svc (GatherChain a) a (ReadWanted after)) svc)
+    when stepped (probe svc PointChainStepped)
     pure (Step True stepped)
   WReport → do
     -- A defect was recorded where nothing could throw (a host callback that failed
@@ -1008,14 +1003,14 @@ delivered svc key gathered = (case key of GatherRequest rid → probe svc (Point
   -- read's failure is (a pause for its cause), and the chain tries again once the state changes
   (GatherChain aid, GatheredWanted page) → atomically (chainWantedRead svc aid page)
   (GatherChain aid, GatheredFailed handling) → case handling of
-    -- storage pressure: the read is started again once the pressure gate that holds every read opens
-    HandleRetryLater _ → atomically (notePressure svc)
-    -- a pause parks nothing: the read is started again once the pause clears
-    HandlePause condition fault → atomically (pauseArena svc aid condition fault)
-    HandlePausedFor _ → pure ()
+    -- storage pressure, a gate: the read is started again once the pressure gate that holds every read opens
+    HandleRetryLater _ → atomically (notePressure svc >> chainReadEnded svc aid False)
+    -- a pause, a gate: the pass starts afresh once it ends
+    HandlePause condition fault → atomically (pauseArena svc aid condition fault >> chainReadEnded svc aid False)
+    HandlePausedFor _ → atomically (chainReadEnded svc aid False)
     HandleDefect why → failWith svc (OwnerDefect why) []
-    _ → atomically (chainReadFailed svc aid)
-  (GatherChain _, GatheredNothing) → pure ()
+    _ → atomically (chainReadEnded svc aid True)
+  (GatherChain aid, GatheredNothing) → atomically (chainReadEnded svc aid False)
   (GatherChain aid, _) → failWith svc (OwnerDefect (Text.pack ("a chain's read of the wanted chunks answered something else: " <> show aid))) []
   (_, GatheredWanted _) → failWith svc (OwnerDefect "a read that was not a chain's answered the wanted chunks") []
   (_, GatheredNothing) → case key of
@@ -2002,16 +1997,16 @@ slotOver svc task done = do
         let onRecord record = record {faultSetAside = work : filter (/= work) (faultSetAside record)}
          in s {stateArenas = Map.adjust (\a → a {arenaFaults = Map.adjust onRecord CondIo (arenaFaults a)}) aid (stateArenas s)}
   (chain, retired) <- atomically $ do
-    -- the analyses a closed arena's plan held until now go
-    when (slotWork task == SlotDiscovery) (dropGoneAnalyses svc)
+    -- the analyses a plan of an arena that is gone held until now go
+    when (slotWork task == SlotDiscovery) (dropOrphanAnalyses svc)
     s <- readSt svc
     let arena = Map.lookup aid (stateArenas s)
     pure (slotWork task == SlotDiscovery && maybe False (isJust . arenaGenerator) arena, isNothing arena)
   case (slotWork task, done) of
     (SlotWriteProbe _, _) → failWith svc (OwnerDefect "a write probe reached a store transaction's end") []
     -- A DISCOVERY OF AN ARENA THAT RETIRED WHILE IT RAN (its last lease released between the plan's step and here): its result
-    -- is the arena's, and goes with it. Its slot and credits are already released, its analyses dropped above, and its chain
-    -- ended with the arena.
+    -- is the arena's, and goes with it. Its slot and credits are already released, its analyses dropped above, and its chain and
+    -- piece ended with the arena.
     (SlotDiscovery, _) | retired → pure ()
     -- A PLAN OF A FUNCTION ARENA'S REVEAL CHAIN that did not publish: what it means is the chain's, after the cause of a refusal
     -- has been recorded as any transaction's (a pause, pressure, maintenance first)

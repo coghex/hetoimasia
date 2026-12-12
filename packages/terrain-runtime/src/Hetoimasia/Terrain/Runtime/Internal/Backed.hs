@@ -1171,7 +1171,7 @@ grantSlot svc contender = do
     ContendAbandon aid → live aid $ \arena → txn aid arena SlotAbandon (abandonPlanner (arenaStore arena))
     ContendDiscovery aid → live aid $ \arena → case arenaGenerator arena of
       Nothing → txn aid arena SlotDiscovery (discoveryPlanner (arenaEnv arena) (arenaStore arena))
-      Just _ → chainPlanner svc st aid arena >>= maybe (pure False) (txn aid arena SlotDiscovery)
+      Just _ → chainPlanner svc st aid >>= maybe (pure False) (txn aid arena SlotDiscovery)
     ContendReclaim aid → live aid $ \arena → txn aid arena SlotReclaim (maintenancePlanner (arenaStore arena))
     -- a write probe is a transaction: its worst-case credits are reserved like any other's
     ContendWriteProbe rid aid pages → live aid $ \arena → case A.reserve A.Foreground (A.transactionCredits aid A.worstTransactionCharge) adm of

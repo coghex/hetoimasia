@@ -289,7 +289,7 @@ import Hetoimasia.Terrain.Resident (Resident, columnIndexBytes, residentColumns,
 import Hetoimasia.Terrain.Segment (segmentMetadataBytes, segmentPayloadBytes, segmentStart)
 import Hetoimasia.Terrain.Runtime.Internal.Content (Prepared (..))
 import Hetoimasia.Terrain.Changes (changesBytes)
-import Hetoimasia.Terrain.Runtime.Internal.Chain (chainAction)
+import Hetoimasia.Terrain.Runtime.Internal.Chain (chainSteps)
 import Hetoimasia.Terrain.Runtime.Internal.Core
 import Hetoimasia.Terrain.Shape (CornerMask)
 import Hetoimasia.Terrain.Runtime.Internal.Owner (ownerDefinition)
@@ -985,20 +985,27 @@ inspectInvariants svc = atomically $ do
              | let unstaged = chainUnstaged chain Set.\\ held
              , not (Set.null unstaged)
              ]
-          <> [ "arena " <> show aid <> "'s chain holds " <> show (Set.size (cwAsks work)) <> " asks, more than three"
-             | Just work <- [chainWork chain]
-             , Set.size (cwAsks work) > 3
-             ]
-          <> [ "arena " <> show aid <> " keeps an analysed chunk of " <> show region <> " that its chain's plan does not name, or whose analysis was not made"
-             | region <- Map.keys (genAnalysed gen)
-             , not (region `elem` maybe [] cwNamed (chainWork chain))
-                 || fmap analysisPhase (Map.lookup (aid, region) (stateAnalyses st)) /= Just (AnalysisEnded AnalysisMade)
-             ]
+
   let jobs = Set.fromList (map R.jobId (R.modelJobs (stateModel st)))
       stale = Set.toList (callJobs st `Set.difference` jobs)
+  -- the piece in hand holds at most three asks, and its ground only chunks its plan named whose analysis it made
+  piece <- case statePiece st of
+    Nothing → pure []
+    Just p@Piece {pieceGround = PieceGround _ _ analysedVar} → do
+      analysed <- readTVar analysedVar
+      pure $
+        [ "the piece in hand holds " <> show (length (pieceAsks p)) <> " asks, more than three"
+        | length (pieceAsks p) > 3
+        ]
+          <> [ "the piece in hand keeps an analysed chunk of " <> show region <> " that its plan does not name, or whose analysis it did not make"
+             | region <- Map.keys analysed
+             , region `notElem` pieceNamed p
+                 || fmap (\rec → (analysisAttempt rec, analysisPhase rec)) (Map.lookup (pieceArena p, region) (stateAnalyses st)) /= Just (pieceAttempt p, AnalysisEnded AnalysisMade)
+             ]
   pure
     ( invariants (serviceConfig svc) st
         <> concat chunks
+        <> piece
         <> ["jobs " <> show stale <> " wait for a call or hold an arrival but have ended" | not (null stale)]
         <> ["the service holds " <> show (Map.size (stateAnalyses st)) <> " analysed chunks, more than " <> show analysedChunkLimit | Map.size (stateAnalyses st) > analysedChunkLimit]
     )
@@ -1101,7 +1108,7 @@ backedQuiescentSTM svc = (reading >>= throwSTM . QuiescenceReading) `catchSTM` \
       st <- readSt svc
       offered <- contenders st
       -- and no reveal chain has a step to take or an analysis being made
-      stepping <- or <$> mapM (fmap isJust . chainAction st) (Map.keys (stateChains st))
+      let stepping = not (null (chainSteps st))
       let analysing = or [True | rec <- Map.elems (stateAnalyses st), not (ended (analysisPhase rec))]
           ended = \case
             AnalysisEnded _ → True
