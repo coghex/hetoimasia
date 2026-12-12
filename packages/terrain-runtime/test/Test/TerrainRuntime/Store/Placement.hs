@@ -348,6 +348,8 @@ integritySpec = describe "records that break the rules of their history" $ do
         pure (through h' tok (f s tok))
       -- refused as a contradiction of the records, never as a fault of a page the records do not name
       refusedRead r = either (isInfixOf "RecordsContradict") (const False) r
+      -- the planner writes no record its reads would refuse: a test puts one in place by forging the header it holds after a valid commit
+      forgedHeader f h = h {hStore = modifyRoots (\r → r {rHeader = f (rHeader r)}) (hStore h)}
   it "applies the header's rule to touching air runs of one leaf: joined by every ordinary edit, two voids after a replacement" $ do
     let airs = [(KeyRun col 0, Just (RecRun 1)), (KeyRun col 1, Just (RecRun 2))]
     -- before any replacement the two are one run left unjoined, however the read reaches the second
@@ -362,17 +364,20 @@ integritySpec = describe "records that break the rules of their history" $ do
     readTree h2 (\s tok w → readerLookup s tok w (KeyRun col 1)) >>= (`shouldBe` Right (Just (RecRun 2)))
     readTree h2 (\s tok w → readerRange s tok w TreeRuns (Plan.RangeFrom (KeyRun col 1)) 1) >>= (`shouldSatisfy` either (const False) (const True))
   it "reads no replacement-only record before the header records a replacement" $ do
-    h ← commitWith False (newH smallSpec ident) [(KeyRun col 5, Just (stoneRun 6))]
+    -- the run is committed after a replacement, and the header the test holds then says there was none
+    h ← forgedHeader (\hdr → hdr {hReplaced = False}) <$> commitWith True (newH smallSpec ident) [(KeyRun col 5, Just (stoneRun 6))]
     readTree h (\s tok w → readerFloorRun s tok w col 5) >>= (`shouldSatisfy` refusedRead)
     h2 ← commitWith True (newH smallSpec ident) [(KeyRun col 5, Just (stoneRun 6))]
     readTree h2 (\s tok w → readerFloorRun s tok w col 5) >>= (`shouldSatisfy` either (const False) (const True))
   it "reads no void born after the version that holds it: in a run's origin, a link's key or a child's value" $ do
-    -- the first version holds content revision 1: a void born at 2 is born later than it
+    -- the second version holds content revision 2, and the header the test holds then says 1: a void born at 2 is born later than it
     let future = born 2
         past = born 1
         withBorn v = RecRunWith 6 (RunValue (BodyExact stone) (Just v))
+        atFirst hdr = let Authority a _ k st = hAuthority hdr in hdr {hAuthority = Authority a (Revision 1) k st}
     forM_ [(KeyRun col 5, Just (withBorn future)), (KeyLink future, Just (RecRoot (Root 1 True))), (KeyLink (RunNode col 0), Just (RecChild future))] $ \(k, r) → do
-      h ← commitWith True (newH smallSpec ident) [(k, r)]
+      h1 ← commitWith True (newH smallSpec ident) []
+      h ← forgedHeader atFirst <$> commitWith True h1 [(k, r)]
       readTree h (\s tok w → readerRange s tok w (treeOfKeyFor k) (Plan.RangeFrom k) 4) >>= (`shouldSatisfy` refusedRead)
       readTree h (\s tok w → readerLookup s tok w k) >>= (`shouldSatisfy` refusedRead)
     -- a void born in the version's own revision or before it is read

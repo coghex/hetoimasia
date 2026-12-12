@@ -947,11 +947,13 @@ spec = describe "closures through the page-resident store" $ do
     (lower@(TileCoord x y z), (x1, y1, z1), node) ← maybe (fail "no area") pure (listToMaybe areas)
     let inside p = fromRecords (\prov → fetchArea prov lower) p
         under = either (error . show) id (tileCoord (toInteger' x - 1) (toInteger' y) (toInteger' z))
-        unborn = case node of RebuiltNode (Revision _) t known → RebuiltNode (Revision (c + 5)) t known; other → other
+        -- named by the closure of the version the edit makes, valid there; the header the test holds then says the version before it
+        unborn = case node of RebuiltNode (Revision _) t known → RebuiltNode (Revision (c + 1)) t known; other → other
+        asBefore h' = h' {hStore = modifyRoots (\r → r {rHeader = (rHeader r) {hAuthority = Authority a (Revision c) k (Revision (st + 1))}}) (hStore h')}
     -- two areas hold one tile
     storing [(KeyArea under, Just (RecArea (x1, y1, z1) node))] >>= (`shouldSatisfy` refused "RecordsContradict") . inside
     -- an area is named by a closure that has not happened
-    storing [(KeyArea lower, Just (RecArea (x1, y1, z1) unborn))] >>= (`shouldSatisfy` refused "RecordsContradict") . inside
+    storing [(KeyArea lower, Just (RecArea (x1, y1, z1) unborn))] >>= (`shouldSatisfy` refused "RecordsContradict") . inside . asBefore
     -- a class the closure named as known has a root that is not known, itself or through a link
     let known = case node of RebuiltNode revision at _ → RebuiltNode revision at True; other → other
         unknown = RebuiltNode (authContent (hAuthority hdr)) (tile 2 2 2) False

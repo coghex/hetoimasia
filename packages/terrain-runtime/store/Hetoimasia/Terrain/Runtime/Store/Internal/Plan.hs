@@ -1281,22 +1281,12 @@ nextAuthority (Authority arena (Revision c) (Revision k) (Revision s)) terrain k
 storableDelta ∷ Palette → (RecordKey, Maybe Record) → Bool
 storableDelta palette (_, mr) = maybe True (storableRecord palette) mr
 
--- | Whether the version a delta leads to can hold a function source's record one of its writes leaves, by the rule its reads hold every
--- record to ('recordAllowed'): no plan publishes such a record its own reader would refuse, as one naming a void born after the version
--- that holds it, or any of them in a history that holds a closure. A deletion leaves nothing to hold. The writes of the other kinds are
--- held as they were before a function source's records were stored.
+-- | Whether the version a delta leads to can hold the record one of its writes leaves, whatever its kind, by the rule its reads hold every
+-- record to ('recordAllowed'): no plan publishes a record its own reader would refuse, as one naming a void born after the version that
+-- holds it, a replacement-only run before the history records a replacement, or a rebuilt node in a history that holds no closure. A
+-- deletion leaves nothing to hold.
 heldBy ∷ Header → (RecordKey, Maybe Record) → Bool
-heldBy next (key, mr) = case mr of
-  Just record | functionSourceRecord record → recordAllowed next key record
-  _ → True
-  where
-    functionSourceRecord = \case
-      RecLink _ _ → True
-      RecOwed _ _ → True
-      RecChunkTodo _ → True
-      RecProcessed _ → True
-      RecWanted → True
-      _ → False
+heldBy next (key, mr) = maybe True (recordAllowed next key) mr
 
 -- | Whether the history a delta leads to can hold what one of its writes names that only a closure makes.
 madeHere ∷ Header → (RecordKey, Maybe Record) → Bool
