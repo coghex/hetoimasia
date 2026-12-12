@@ -104,9 +104,9 @@ twoOpenings =
     (fnGroundScene "two openings" 8 (-3, 13) (-3, 6) 6 (fnCaveRow 0 5 2 8 <> [((5, y, 5), Nothing) | y ← [1 .. 3]]))
     ([(1, 0, z) | z ← [5 .. 7]] <> [(9, 0, z) | z ← [5 .. 7]])
 
--- | Apply a fixture's removals and drain its obligations, failing on any violation the driver logged
--- (a removal whose outcome the stated ground does not lead to expect, a drain that did not finish, a
--- state or a report out of bounds). The rig holds
+-- | Apply a fixture's removals and drain its obligations; the driver fails on any violation (a removal
+-- whose outcome the stated ground does not lead to expect, a drain that does not end in the oracle's
+-- knowledge, a state or a report out of bounds). The rig holds
 -- the chunks of the regions the window meets and of the regions across each of their faces, so that
 -- every cell of a checked region can be answered.
 settle ∷ Fixture → FnRig
@@ -114,11 +114,8 @@ settle = settleHolding []
 
 -- | 'settle', holding the chunks of the named regions and of the regions beside them as well.
 settleHolding ∷ [(Integer, Integer, Integer)] → Fixture → FnRig
-settleHolding more (Fixture scene removals) = case fnInvariants end of
-  [] → end
-  problems → error (fnSceneName scene <> ": " <> unwords problems)
+settleHolding more (Fixture scene removals) = drainFnRig allowance (foldl edit start removals)
   where
-    end = drainFnRig allowance (foldl edit start removals)
     edit rig cell = case editFnRigChecked allowance cell rig of
       (rig', EditApplied _) → drainFnRig allowance rig'
       (rig', _) → rig'

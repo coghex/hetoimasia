@@ -54,19 +54,17 @@ apply (Batch a) rig = fst (batchFnRigChecked a rig)
 apply (Drain a) rig = drainFnRig a rig
 apply Replay rig = case retainedFromRecords (retainedHeader (fnRigRetained rig)) (retainedRecords (fnRigRetained rig)) of
   Right retained → rig {fnRigRetained = retained}
-  Left e → rig {fnRigLog = ("replay refused " <> show e) : fnRigLog rig}
+  Left e → error (fnSceneName (fnRigScene rig) <> ": replay refused " <> show e)
 
--- | Run a trace, collecting the violations after every action. After a drain
--- the obligations must be gone and the knowledge must equal the oracle's.
+-- | Run a trace, collecting the violations after every action. A drain itself
+-- ends in the oracle's knowledge or fails.
 runTrace ∷ FnRig → [Action] → (FnRig, [String])
 runTrace rig0 = foldl step (rig0, check "start" rig0)
   where
     step (rig, bad) action =
       let rig' = apply action rig
-          drained = case action of Drain _ → fnCompareDrained rig'; _ → []
-       in (rig', bad <> check (showAction action) rig' <> label (showAction action) rig' drained)
-    check name rig = label name rig (fnStateViolations rig)
-    label name rig = map ((fnSceneName (fnRigScene rig) <> ", after " <> name <> ": ") <>)
+       in (rig', bad <> check (showAction action) rig')
+    check name rig = map ((fnSceneName (fnRigScene rig) <> ", after " <> name <> ": ") <>) (fnStateViolations rig)
 
 -- | The violations of a trace, including the exact comparison at its end.
 violations ∷ FnRig → [Action] → [String]
@@ -351,6 +349,9 @@ replaySpecs = describe "replay" $ do
         partial = traceTo rig [Edit c | c ← openingA]
         changesOf rg = either (error . show) id (changesFromIntervals (ChangeLimits 1000) (retainedRemovals (fnRigRetained rg)))
         answers rg = withFnSceneHeld twoOpenings (fnRigRegions rig) (\held → [cellAt held (changesOf rg) (mustTile3 c) | c ← fnCellsOfWindow twoOpenings])
+    -- every read of the held window succeeds, and knowledge changes none of them
+    let isRight' = either (const False) (const True)
+    (all isRight' (answers drained), all isRight' (answers partial)) `shouldBe` (True, True)
     answers drained `shouldBe` answers partial
     removedIntervals (changesOf drained) (fromMaybe (error "column") (Column <$> either (const Nothing) Just (axisFromInteger 1) <*> either (const Nothing) Just (axisFromInteger 0)))
       `shouldSatisfy` (not . null)
@@ -432,7 +433,7 @@ limitSpecs = describe "limits" $ do
         let (shortRig, short) = batchFnRig (with (amount - 1)) queued
         (label, stoppedOn resource short) `shouldBe` (label, True)
         let resumed = drainFnRig fullAllowance shortRig
-        (label, fnInvariants resumed <> fnCompareDrained resumed) `shouldBe` (label, [])
+        (label, fnCompareDrained resumed) `shouldBe` (label, [])
   it "refuses at the retained-byte and obligation limits and resumes once there is room" $ do
     let tinyPending = either (error . show) id (mkDiscoveryLimits baseSpec {specPendingObligations = 2})
         rig0 = newFnRig tinyPending twoOpenings
@@ -541,15 +542,15 @@ familySpecs = describe "huge families" $ do
         drained rig = drainFnRig fullAllowance (foldl (\r c → fst (editFnRigChecked fullAllowance c r)) rig (familyEdits (2 ^ (60 ∷ Int))))
     forM_ [0, 100000] $ \n → do
       let end = drained (with n)
-      (n, fnInvariants end) `shouldBe` (n, [])
       (n, map reportCost (fnRigReports end)) `shouldSatisfy` (all (\(reads', writes, bytes) → reads' <= limitInspectedRecords defaultDiscoveryLimits && writes <= limitDeltaRecords defaultDiscoveryLimits && bytes <= limitDeltaBytes defaultDiscoveryLimits) . snd)
   it "allocates alike for short and long histories" $ do
-    let work rig = evaluate (retainedBytes (fnRigRetained (drainFnRig fullAllowance (foldl (\r c → fst (editFnRig fullAllowance c r)) rig (familyEdits (2 ^ (60 ∷ Int)))))))
+    -- the library's work alone: the drain runs no check of the driver's inside the measurement (the
+    -- example above drains the same histories with every check)
+    let work rig = evaluate (retainedBytes (fnRigRetained (drainFnWith (\_ r → r) fullAllowance (foldl (\r c → fst (editFnRig fullAllowance c r)) rig (familyEdits (2 ^ (60 ∷ Int)))))))
         base = newFnRig (limitsWith 64) (rampFamily (2 ^ (60 ∷ Int)))
         shortRig = fnWithHistory 100 base
         longRig = fnWithHistory 100000 base
     _ ← evaluate (retainedBytes (fnRigRetained shortRig) + retainedBytes (fnRigRetained longRig))
-    forM_ [shortRig, longRig] $ \rig → fnInvariants (drainFnRig fullAllowance (foldl (\r c → fst (editFnRigChecked fullAllowance c r)) rig (familyEdits (2 ^ (60 ∷ Int))))) `shouldBe` []
     short ← allocatedBy (repeatN 20 (work shortRig))
     long ← allocatedBy (repeatN 20 (work longRig))
     putStrLn ("allocation, 20 repetitions, history 100 runs: " <> show short <> " B; history 100000 runs: " <> show long <> " B")
@@ -896,7 +897,6 @@ revisionProperty rig0 = go rig0
                  , either (const False) (const True) (applyCandidate c (fnRigRetained rig'))
                  ]
               <> map (label rig act <>) (fnStateViolations rig')
-              <> map (label rig act <>) (if act == WDrain then fnCompareDrained rig' else [])
        in problems <> go rig' rest
 
 -- ---------------------------------------------------------------------------
@@ -943,7 +943,7 @@ runWindowed w rig0 = go rig0 [] (WStats 0 0) []
                 (window', stats') = case halt of HaltSuspended k → load k window stats; _ → (window, stats)
                 problems' = check replayed problems "batch: "
              in if drain then batchLoop replayed window' stats' problems' (fuel - 1) True rest else go replayed window' stats' problems' rest
-          (rig', BatchIdle) → go rig' window stats problems rest
+          (rig', BatchIdle) → go rig' window stats (if drain then problems <> map ("drain: " <>) (fnCompareDrained rig') else problems) rest
           (rig', BatchRefused r) → (rig', stats, problems <> ["batch refused: " <> show r])
 
 windowSpecs ∷ Spec
@@ -965,7 +965,6 @@ windowSpecs = describe "replay through a bounded window" $ do
             runsOf windowedEnd `shouldBe` runsOf plainEnd
             headerOf windowedEnd `shouldBe` headerOf plainEnd
             fnCompareDrained windowedEnd `shouldBe` []
-            fnInvariants plainEnd `shouldBe` []
             pure stats
         | origin ← [(0, 0, 8), (-3, -3, 32)]
         , seed ← [1 .. 12 ∷ Int]
