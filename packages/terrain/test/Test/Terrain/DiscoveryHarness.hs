@@ -675,7 +675,8 @@ withStatedSource ground k = case someNatVal (toInteger (length materials)) of
     rockName = case bands of
       (_, name, 15) : _ → name
       _ → error "the first band of stated ground must be a full block"
-    cells = Map.fromList (statedCells ground)
+    -- a cell stated twice would have two meanings (the oracle reads the first): refused
+    cells = Map.fromListWithKey (\c _ _ → error ("a stated cell is given twice: " <> show c)) (statedCells ground)
     firstTop = case bands of
       (top, _, _) : _ → top
       [] → sky
@@ -821,7 +822,7 @@ prepare rig0 = asSetup (settle (foldl process rig0 (fnRigRegions rig0)) (100000 
     process rig region = case stageChunk (fnRigEnv rig) (retainedHeader (fnRigRetained rig)) (fnRigProvider rig) (allowance rig) (regionCoord region) of
       Right ChunkUnchanged → rig
       Right (ChunkStaged c) → case applyCandidate c (fnRigRetained rig) of
-        Right retained → rig {fnRigRetained = retained, fnRigSetup = candidateReport c : fnRigSetup rig}
+        Right retained → fnOperationLimits ("setup: chunk " <> show region) (candidateReport c) rig {fnRigRetained = retained, fnRigSetup = candidateReport c : fnRigSetup rig}
         Left e → violation rig ("setup: chunk " <> show region <> " not applied " <> show e)
       other → violation rig ("setup: chunk " <> show region <> " " <> show other)
     settle rig 0 = violation rig "setup: the drain did not finish"
@@ -861,7 +862,7 @@ editFnRigP provider allow cell rig = case editRaw provider allow cell rig of
   (rig', EditApplied _)
     | not (namesCell (lookup (KeyTodo (hTail (retainedHeader (fnRigRetained rig)))) (retainedRecords (fnRigRetained rig')))) →
         violation rig ("the removal of " <> show cell <> " was applied with an obligation that does not name it")
-  (rig', kind@(EditApplied r)) → let checked = withinAllowance allow r (fnCheckedState ("the removal of " <> show cell) rig') in checked `seq` (checked, kind)
+  (rig', kind@(EditApplied r)) → let checked = withinAllowance allow r (fnCheckedState ("the removal of " <> show cell) (fnOperationLimits ("the removal of " <> show cell) r rig')) in checked `seq` (checked, kind)
   other → other
   where
     -- the obligation of the removal, plain or heading a list of owed visits, names the removed tile
@@ -925,7 +926,7 @@ batchChecked ∷ (FnRig → FnRig) → Provider → Allowance → FnRig → (FnR
 batchChecked check provider allow rig = case batchRaw provider allow rig of
   (rig', batch)
     | problems@(_ : _) ← fnBatchContract rig' batch → violation rig' ("a batch: " <> unwords problems)
-  (rig', batch@(BatchProgress r _)) → let checked = withinAllowance allow r (check rig') in checked `seq` (checked, batch)
+  (rig', batch@(BatchProgress r _)) → let checked = withinAllowance allow r (check (fnOperationLimits "a batch" r rig')) in checked `seq` (checked, batch)
   other → other
 
 -- | What a batch's outcome promises about the queue it leaves: a batch that made progress made at
@@ -1044,6 +1045,38 @@ fnStateViolations rig = fnInvariants rig <> fnCompareKnowledge rig
 -- | The structural invariants of the retained state: it rebuilds from its own
 -- records, the removed runs are exactly the removals applied, and every report
 -- of the setup and the trace is within the limits.
+-- | The stated limits, all eight, in one place. A report holds the batch, read (attempted reads
+-- included), record, delta-byte and scratch limits and the pending-obligation limit after it
+-- ('fnReportLimits'); a state holds the pending-obligation and retained-byte limits
+-- ('fnStateLimits'). The eighth, 'limitBoundaryFaces', bounds a boundary query's page, which no
+-- function-ground example makes.
+fnReportLimits ∷ FnRig → Report → [String]
+fnReportLimits rig r =
+  [ "a report exceeds a limit: " <> show r
+  | reportUpdates r > max 1 (limitBatchUpdates limits)
+      || reportWrites r > limitDeltaRecords limits
+      || reportReads r > limitInspectedRecords limits
+      || reportAttemptedReads r > limitInspectedRecords limits
+      || reportDeltaBytes r > limitDeltaBytes limits
+      || reportScratchBytes r > limitScratchBytes limits
+      || toInteger (reportPendingAfter r) > toInteger (limitPendingObligations limits)
+  ]
+  where
+    limits = envLimits (fnRigEnv rig)
+
+fnStateLimits ∷ FnRig → [String]
+fnStateLimits rig =
+  [ "pending obligations " <> show (fnPendingOf rig) <> " over the limit" | fnPendingOf rig > toInteger (limitPendingObligations limits)]
+    <> [ "retained bytes " <> show (retainedBytes (fnRigRetained rig)) <> " over the limit" | retainedBytes (fnRigRetained rig) > limitRetainedBytes limits]
+  where
+    limits = envLimits (fnRigEnv rig)
+
+-- | The limits checked after one operation: its report and the state it left.
+fnOperationLimits ∷ String → Report → FnRig → FnRig
+fnOperationLimits what r rig = case fnReportLimits rig r <> fnStateLimits rig of
+  [] → rig
+  problems → violation rig ("after " <> what <> ": " <> unwords problems)
+
 fnInvariants ∷ FnRig → [String]
 fnInvariants rig =
   case retainedFromRecords (retainedHeader retained) (retainedRecords retained) of
@@ -1052,18 +1085,9 @@ fnInvariants rig =
     <> [ "removed runs differ from the applied removals"
        | expandedRuns /= Set.union (fnRigHistory rig) (Set.fromList (fnRigRemovals rig))
        ]
-    <> concatMap reportBounds (fnRigSetup rig <> fnRigReports rig)
+    <> fnStateLimits rig
+    <> concatMap (fnReportLimits rig) (fnRigSetup rig <> fnRigReports rig)
   where
-    limits = envLimits (fnRigEnv rig)
-    reportBounds r =
-      [ "a report exceeds a limit: " <> show r
-      | reportUpdates r > max 1 (limitBatchUpdates limits)
-          || reportWrites r > limitDeltaRecords limits
-          || reportReads r > limitInspectedRecords limits
-          || reportAttemptedReads r > limitInspectedRecords limits
-          || reportDeltaBytes r > limitDeltaBytes limits
-          || reportScratchBytes r > limitScratchBytes limits
-      ]
     retained = fnRigRetained rig
     expandedRuns =
       Set.fromList
