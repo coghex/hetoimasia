@@ -230,11 +230,12 @@ reader's pin that blocked its plan; for a staging refused at the limit of pendin
 in the order it makes them, for an ask that did not fit or that the model dropped; the chunk whose load failed. Each time the owner
 chooses its work it checks each parked piece against the state then, by a pure predicate of its refusal, and tries only a piece the
 check admits: the store has committed since; the pin is no longer the oldest; fewer obligations are pending; the model, as it is,
-would admit the work's next step, the asks of its chunks held now and of the first one not held, since it asks each only once the one
-before is held (a dry run whose result is dropped); the chunk is held. A pause parks nothing: a paused arena plans nothing, and its
+would admit the work's next step, the asks of the chunks held at the head of its ask order and of the first one not held, since it
+asks each only once the one before is held (a dry run whose result is dropped); the chunk is held. A pause parks nothing: a paused arena plans nothing, and its
 work is tried once the pause clears, whatever cleared it. Only the chain's own plan ends its work at a publication; a reclamation's
-leaves it as it is. The wanted chunks are read sixteen at a time, and the chain reads further pages while every one it knows is
-parked, up to 64, so a wanted chunk that cannot be staged does not hide the others. A check is not a try: it takes no slot, makes
+leaves it as it is. The wanted chunks are read sixteen at a time, and while every one it knows is parked the chain reads the next
+page in place of the last, to the store's last, so a wanted chunk that cannot be staged does not hide the others; a parked want
+stays owed and is tried once its refusal is admitted. A check is not a try: it takes no slot, makes
 no ask, releases nothing and commits nothing, so a failing check changes nothing and wakes no one, and a change made while work
 drained is seen by the next check. No epoch, counter or mark decides a retry. Against unchanged state the chain does nothing, so the
 owner comes to rest with the work still owed. A staging whose chunk left memory is not parked; the arena's other work goes on. The
