@@ -18,6 +18,7 @@ module Test.TerrainRuntime.Parallel
 
 import Control.Monad (forM_)
 import qualified Test.TerrainRuntime.Store.AdmissionSpec as StoreAdmission
+import qualified Test.TerrainRuntime.Store.FunctionRecords as StoreFunctionRecords
 import qualified Test.TerrainRuntime.Store.Allowance as StoreAllowance
 import qualified Test.TerrainRuntime.Store.Bounds as StoreBounds
 import qualified Test.TerrainRuntime.Store.Closure as StoreClosure
@@ -65,6 +66,7 @@ families =
   , Family "Store.Ownership" "pure reads of forged records over in-memory stores; no file, thread, clock or statistic" StoreOwnership.spec
   , Family "Store.Allowance" "the pure allowance and growth arithmetic over in-memory stores; no file, thread, clock or statistic" StoreAllowance.spec
   , Family "Store.Admission" "the pure edit-bank admission ledger; no file, thread, clock or statistic" StoreAdmission.spec
+  , Family "Store.FunctionRecords" "pure plans of a function source's chunks over in-memory stores, against the pure model; no file, thread, clock or statistic" StoreFunctionRecords.spec
   ]
 
 -- | The group: every family's examples, each on its own capability up to the runner's job count, counted by the isolation guard.

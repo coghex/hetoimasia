@@ -323,6 +323,7 @@ runPlanned h p = case p of
   Pending q → Left ("unfilled pending " <> show q)
   PendingProbes q → Left ("unfilled probes " <> show q)
   Checkpoint _ → Left "unfilled checkpoint"
+  ChunkNeeded r → Left ("a chunk was needed " <> show r)
 
 -- | Reclaim until nothing more can be reclaimed, returning the number of
 -- transactions. Stops on a block by a reader or a refusal.
@@ -345,6 +346,7 @@ reclaimAllWithin limit = go 0
             Pending _ → Left "pending after fill"
             PendingProbes _ → Left "pending probes after fill"
             Checkpoint _ → Left "checkpoint after fill"
+            ChunkNeeded r → Left ("reclamation needed a chunk " <> show r)
 
 -- | The independent checks of the committed store against the disk: the partition,
 -- the counters and every tree's structure.

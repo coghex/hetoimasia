@@ -173,7 +173,7 @@ specPureAt depth = describe "TRA-20 evidence" $ do
       where
         go acc [] = Right acc
         go acc (y : ys) = f acc y >>= \acc' → go acc' ys
-    fmap' p = case p of Planned _ → "Planned"; NoWork → "NoWork"; Pending _ → "Pending"; PendingProbes _ → "Pending"; Checkpoint _ → "Checkpoint"; Refused r → "Refused " <> show r; BlockedByReader _ _ → "Blocked"
+    fmap' p = case p of Planned _ → "Planned"; NoWork → "NoWork"; Pending _ → "Pending"; PendingProbes _ → "Pending"; Checkpoint _ → "Checkpoint"; Refused r → "Refused " <> show r; BlockedByReader _ _ → "Blocked"; ChunkNeeded _ → "ChunkNeeded"
 
 -- | The observation of allocated bytes: each figure is the measuring thread's own allocation, the difference of two readings
 -- of its allocation counter around the forced computation ('Test.TerrainRuntime.Store.Bounds.allocationRatios'), so no other

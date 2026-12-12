@@ -123,9 +123,12 @@ minEntryBytes = 2 + 9 + 4
 maxKeyBytes ∷ Int
 maxKeyBytes = 64
 
--- | The longest encoded value a page holds (the longest real value is 53 bytes).
+-- | The longest encoded value a page holds (D-19 as amended, 2026-12-12). The widest real values are a run's, an exact cell that
+-- names a source component (64 bytes), and a function source's link record that names a born parent and a born next and carries an
+-- ask (68: 'Hetoimasia.Terrain.Runtime.Store.Internal.Records.widestLinkValueBytes'). Every figure that follows from the limit is
+-- derived from this constant.
 maxValueBytes ∷ Int
-maxValueBytes = 64
+maxValueBytes = 72
 
 -- | The most bytes one leaf entry takes: a one-byte key length, a one-byte value
 -- length, the key and the value. An internal entry is smaller: a one-byte key length,

@@ -37,8 +37,9 @@ import Data.Int (Int64)
 import Data.Word (Word64)
 import GHC.Stats (RTSStats (..), GCDetails (..), getRTSStats)
 import Hetoimasia.Terrain.Connectivity (Axis (..), ComponentKey, keyParameters, mkComponentKey)
-import Hetoimasia.Terrain.Coordinate (AxisCoord, axisFromInteger)
-import Hetoimasia.Terrain.Discovery (Authority (..), Boundary (..), ClosureTaken, Header (..), WorkFetch (..), WorkKey (..), WorkProvider (..), closureOpen, closureOutput, takenAfter, takenWrites, Node (..), ReadSet (..), Record (..), RecordKey (..), Root (..), RunBody (..), RunValue (..), Todo (..), headerBytes, maxBatchUpdates, runRecord, worstEdgeReads)
+import Hetoimasia.Terrain.Coordinate (AxisCoord, RegionCoord (..), axisFromInteger)
+import Hetoimasia.Terrain.Discovery (Authority (..), Boundary (..), ClosureTaken, Header (..), Link (..), Ring (..), WorkFetch (..), WorkKey (..), WorkProvider (..), askUp, closureOpen, closureOutput, takenAfter, takenWrites, Node (..), ReadSet (..), Record (..), RecordKey (..), Root (..), RunBody (..), RunValue (..), Todo (..), headerBytes, maxBatchUpdates, runRecord, worstEdgeReads)
+import Hetoimasia.Terrain.Pockets (PocketId (..))
 import Hetoimasia.Terrain.Discovery.Stored (ClosureProgress (..), Phase (Complete), WorkRecord (..))
 import Hetoimasia.Terrain.Cell (Cell (..), MaterialId, mkMaterialId)
 import Hetoimasia.Terrain.Palette (Palette, emptyPalette, internMaterial)
@@ -339,7 +340,7 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
             <> [("retirement list", \i → ProbeList (fromIntegral i * 4096)), ("nothing a store could read", const ProbeNone)]
       ]
     -- READ FACT, PACKED: the encoded key and value in one map entry. The values a valid fact holds: a record of every kind, the floor
-    -- answer (17 bytes, of either tag), an absent answer (empty); and the bound itself: a 64-byte key with a 64-byte value, which no valid record reaches
+    -- answer (17 bytes, of either tag), an absent answer (empty); and the bound itself: a 64-byte key with a 72-byte value, which no valid record reaches
     mFact ← lazily "Memory.mFact" $ sequence $
       [ do
           v ← walkedOver ("Memory.mFact: " <> nm) 400 (ints 400) id (\is → pure (windowCheckpoint (factsOf (Fingerprint memIdent 1 [] []) [] (ReadSet [(kf i, Just (rf i)) | i ← is] [] [] [] [] [])) (emptyWindow memIdent 1))) (\w → evaluate (windowReadFactCount w))
@@ -364,14 +365,17 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
                -- charged beside each other: the record fact and the floor fact (a lower end and the same encoded value)
                pure (Variant "an exact floor answer with the widest origin, through both maps (a 72-byte floor value)" v (Just ((keyBytes' + recordBytes' + readFactOverheadBytes) + (keyBytes' + 8 + recordBytes' + readFactOverheadBytes))))
            , do
-               -- the largest answer a window keeps: the link after a link
+               -- the largest answer a window keeps: the link after a link, the widest link value (a function source's child that names a born
+               -- parent and a born next, with an ask)
                let link i = KeyLink (SrcNode (compKey 3 i))
-                   child i = RecChild (SrcNode (compKey 3 (i + 7)))
-               v ← walkedOver ("Memory.mFact: " <> "the link after a link, with its child (the largest answer)") 400 (ints 400) id (\is → pure (windowCheckpoint (factsOf (Fingerprint memIdent 1 [] []) [] (ReadSet [] [] [] [(Just (link i), Just (link (i + 3), child i)) | i ← is] [] [])) (emptyWindow memIdent 1))) (\w → evaluate (windowReadFactCount w))
-               pure (Variant "the link after a link, with its child (the largest answer)" v (Just recordFactBytes))
+                   pocket i = KeyLink (PocketNode (PocketId (RegionCoord 0 0 (fromIntegral i)) 0 0 0))
+                   born i = BornNode (Revision (fromIntegral i + 2 ^ (40 ∷ Int))) (tileAt (toInteger i) 2 3)
+                   widest i = RecLink (LinkChild (born i)) (Ring (Just (born (i + 7))) askUp)
+               v ← walkedOver ("Memory.mFact: " <> "the link after a link, with the widest link (the largest answer)") 400 (ints 400) id (\is → pure (windowCheckpoint (factsOf (Fingerprint memIdent 1 [] []) [] (ReadSet [] [] [] [(Just (link i), Just (pocket i, widest i)) | i ← is] [] [])) (emptyWindow memIdent 1))) (\w → evaluate (windowReadFactCount w))
+               pure (Variant "the link after a link, with the widest link (the largest answer)" v (Just recordFactBytes))
            , do
-               v ← walkedOver ("Memory.mFact: " <> "the bound: a 64-byte key with a 64-byte value (not reachable by a valid record)") 400 (ints 400) id (\is → pure (Map.fromList [(toShort (BS.append (be64 (fromIntegral i)) (BS.pack [fromIntegral (i + j) | j ← [1 .. maxKeyBytes - 8]])), toShort (BS.pack [fromIntegral (i + j + 3) | j ← [1 .. maxValueBytes]])) | i ← is])) (\m → evaluate (Map.size m))
-               pure (Variant "the bound: a 64-byte key with a 64-byte value (not reachable by a valid record)" v (Just (maxKeyBytes + maxValueBytes + readFactOverheadBytes)))
+               v ← walkedOver ("Memory.mFact: " <> "the bound: a 64-byte key with a 72-byte value (not reachable by a valid record)") 400 (ints 400) id (\is → pure (Map.fromList [(toShort (BS.append (be64 (fromIntegral i)) (BS.pack [fromIntegral (i + j) | j ← [1 .. maxKeyBytes - 8]])), toShort (BS.pack [fromIntegral (i + j + 3) | j ← [1 .. maxValueBytes]])) | i ← is])) (\m → evaluate (Map.size m))
+               pure (Variant "the bound: a 64-byte key with a 72-byte value (not reachable by a valid record)" v (Just (maxKeyBytes + maxValueBytes + readFactOverheadBytes)))
            ]
     -- PROOF FACT: a member of the window's set of proofs; every constructor, the largest carries a version and a page
     mProof ← lazily "Memory.mProof" $ sequence $
@@ -535,7 +539,7 @@ spec = describe "the accounted-bytes constants against what is retained (forced 
     pure
       [ Row "window page (buffer + map entry)" "a 4,096-byte validated buffer whatever the page says: every tree, leaf and internal, measured; they differ by no more than their map entry" Nothing windowPageBytes mPage
       , Row "probe (map entry + key)" "the longest key a valid page holds is 52 bytes (the links tree); the bound a page could carry is 64 (maxKeyBytes), measured too" (Just "key of 64 bytes") probeBytes mProbe
-      , Row "read fact, packed (key + value + entry)" "the longest valid key (52) with the longest valid value (53, a child that is a source node); encoded, so the optional coordinates of the typed form do not matter; the bound (64 + 64) is measured too" Nothing recordFactBytes mFact
+      , Row "read fact, packed (key + value + entry)" "the longest valid key (52) with the longest valid value (68, a function source's child that names a born parent and a born next); encoded, so the optional coordinates of the typed form do not matter; the bound (64 + 72) is measured too" Nothing recordFactBytes mFact
       , Row "proof fact in a Set" "the constructor with the most fields: a page, what would own it and its root" (Just "out of (a page, what would own it and its root)") factBytes mProof
       , Row "memo of a neighbouring chain, and the facts of completed proofs" "a memo holds the bounds of a chain by value: the longest key a record tree holds (64 bytes) at both ends; the facts of a completed page's proof are one each" (Just "memo of a chain, bounds of 64 bytes") (factBytesOf (memoOf maxKeyBytes 1)) mMemo
       , Row "page-number list cell (supply, loose pages)" "a cons cell and a boxed number" Nothing pageListCellBytes (take 1 mCell)

@@ -179,7 +179,7 @@ holding palette field = case field of
   RegionColumn → [\n → leaf 1 (markK n 0 0) BS.empty, \n → leaf 1 (markK 0 n 0) BS.empty, \n → parts 1 (markK n 0 0), \n → parts 1 (markK 0 n 0)]
   RegionLevel → [\n → leaf 1 (markK 0 0 n) BS.empty, \n → parts 1 (markK 0 0 n)]
   CountedLinks → [\n → leaf work (BS.concat [BS.pack [5, 1], bias 0, bias 0, bias 0, BS.replicate 27 0]) (be64' (fromInteger n))]
-  ProgressChunk → [\n → leaf work (BS.cons 0 (be64' (fromInteger n))) (BS.replicate 64 0)]
+  ProgressChunk → [\n → leaf work (BS.cons 0 (be64' (fromInteger n))) (BS.replicate maxValueBytes 0)]
   QueuePlace → [\n → leaf work (BS.cons 3 (be64' (fromInteger n))) (BS.concat [bias 0, bias 0, bias 0]), \n → at (Stored.Walk 0 (fromInteger n) 0), \n → at (Stored.Seed 0 0 (fromInteger n))]
   RequestCells → [\n → control id (\p → p {Stored.progressEntries = replicate (fromInteger n) asked})]
   RequestEntry → [\n → at (Stored.Seed (fromInteger n) 0 0)]
@@ -397,7 +397,7 @@ spec = describe "the private page codec against independent bytes" $ do
       -- no key, and no entry, is smaller than what a page's charges are sized from
       dec (leaf 0 [(BS.replicate (minKeyBytes - 1) 1, val)]) `shouldBe` Left (KeyLength (minKeyBytes - 1))
       dec (leaf 0 [(BS.replicate minKeyBytes 1, BS.replicate (minEntryBytes - 3 - minKeyBytes) 1)]) `shouldBe` Left (ValueLength (minEntryBytes - 3 - minKeyBytes))
-      dec (leaf 0 [(key, BS.replicate 65 1)]) `shouldBe` Left (ValueLength 65)
+      dec (leaf 0 [(key, BS.replicate (maxValueBytes + 1) 1)]) `shouldBe` Left (ValueLength (maxValueBytes + 1))
       -- a boundary lies in the world or is its exclusive end, so a search for the next one can step past any
       let bound c = encodeBound Content AxisX c
       forM_ [(treeCode TreeOrder, be64' 1), (treeCode TreePending, le32' 1)] $ \(t, count) → do
@@ -799,8 +799,11 @@ spec = describe "the private page codec against independent bytes" $ do
             , ReadSet [(KeyTodo maxBound, Just (todoRec 1 2 3 255))] [] [] [] [] []
             , ReadSet [] [] [(at, Just (Area at (9, 9, 9) rebuilt))] [] [] []
             , ReadSet [] [] [] [(Just (KeyLink wide), Just (KeyLink rebuilt, RecChild wide))] [] []
+            , ReadSet [] [] [] [(Just (KeyLink wide), Just (KeyLink pocket, D.RecLink (D.LinkChild (born 1)) (D.Ring (Just (born 2)) D.askUp)))] [] []
             , ReadSet [] [] [] [] [((Content, AxisX, True, maxBound), Just maxBound)] []
             ]
+          pocket = PocketNode (PocketId (RegionCoord 0 0 0) 0 0 0)
+          born n = BornNode (Revision maxBound) (TileCoord (axis n) (axis 2) (axis 3))
       maximum (map bytes shapes) `shouldBe` recordFactBytes
     it "keeps one entry for a lookup of an area: the answer replaces how far the lookup had got" $ do
       let at = TileCoord (axis 1) (axis 2) (axis 3)
@@ -912,14 +915,14 @@ spec = describe "the private page codec against independent bytes" $ do
         plain body origin = origin == Nothing && (body == BodyAir || body == BodyMask (mask 12))
         key = runKey 3 (-4) 5
         identPal = StoreIdentity (ArenaId 1) 7 pal
-    it "round-trips every body with every origin, in at most the 64 bytes a value may hold, and the plain runs keep their documented bytes" $ do
+    it "round-trips every body with every origin, in at most the bytes a value may hold, and the plain runs keep their documented bytes" $ do
       forM_ runsOf $ \r → do
         let bytes = encodeValue pal r
         (r, BS.length bytes <= maxValueBytes) `shouldBe` (r, True)
         (r, decodeValue pal key bytes) `shouldBe` (r, Just r)
         (r, storableRecord pal r) `shouldBe` (r, True)
-      -- the widest value has no spare byte: an exact cell that names a source component
-      BS.length (encodeValue pal (RecRunWith 9 (RunValue (BodyExact slabCorner) (Just srcFull)))) `shouldBe` maxValueBytes
+      -- the widest run value: an exact cell that names a source component
+      BS.length (encodeValue pal (RecRunWith 9 (RunValue (BodyExact slabCorner) (Just srcFull)))) `shouldBe` 64
       encodeValue pal (RecRun 7) `shouldBe` airV 7
       encodeValue pal (RecMaskRun 7 (mask 12)) `shouldBe` maskV 7 12
     it "writes an exact cell as the tag 2 and the palette's three bytes, and the void a run names after it" $ do
@@ -940,7 +943,7 @@ spec = describe "the private page codec against independent bytes" $ do
       decodeValue pal (KeyLink pocket) (encodeValue pal (RecChild born)) `shouldBe` Just (RecChild born)
       let origin = RecRunWith 6 (RunValue (BodyExact stoneSide) (Just pocket))
       decodeValue pal key (encodeValue pal origin) `shouldBe` Just origin
-      -- an exact cell naming a pocket fits the 64 bytes a value may hold
+      -- an exact cell naming a pocket fits the bytes a value may hold
       (BS.length (encodeValue pal origin) <= maxValueBytes) `shouldBe` True
     it "refuses a pocket whose first cell is outside its chunk or whose region is outside the supported tiles, in a key, a child and a run's origin" $ do
       let named region level y x = BS.concat [BS.singleton 5, BS.concat (map bias region), BS.pack [level, y, x], BS.replicate 24 0]
@@ -1053,40 +1056,6 @@ spec = describe "the private page codec against independent bytes" $ do
       planned (go [(KeyRun col 5, Just (RecRunWith 6 (RunValue (BodyExact stoneSide) (Just born))))])
       planned (go [(KeyLink born, Just (RecRoot (Root 1 True)))])
       refused (go [(KeyRun col 5, Just (RecRunWith 9 (RunValue (BodyExact (CornerSolid (material "ice") (mask 12))) Nothing)))])
-    it "refuses, before encoding, a delta that writes or deletes a processed chunk's record, its obligation or a want" $ do
-      let cfg = either (error . show) id (mkStoreConfig smallSpec)
-          roots0 = storeRoots (hStore (newH smallSpec identPal))
-          hdr0 = rHeader roots0
-          Authority a c0 k0 st0 = hAuthority hdr0
-          next = Authority a c0 k0 (Revision (let Revision n = st0 in n + 1))
-          go writes = planDelta cfg identPal roots0 (uncheckedWindow identPal 0) Ordinary (Delta (hAuthority hdr0) hdr0 {hAuthority = next} False False 1 writes)
-          refused p = p `shouldSatisfy` (\x → case x of Refused (Invalid UnsupportedRecordKind) → True; _ → False)
-          region = RegionCoord 0 0 0
-      refused (go [(KeyProcessed region, Just (RecProcessed 1))])
-      refused (go [(KeyWanted region, Just RecWanted)])
-      refused (go [(KeyTodo 0, Just (RecChunkTodo (D.ChunkTodo region 1 1 0)))])
-      -- a link record that names a next or carries an ask, and an obligation that holds a list, under keys this format has
-      let pocket = PocketNode (PocketId region 0 5 8)
-      refused (go [(KeyLink pocket, Just (D.RecLink (D.LinkRoot (Root 1 False)) (D.Ring (Just pocket) D.askDown)))])
-      refused (go [(KeyLink pocket, Just (D.RecLink (D.LinkRoot (Root 1 True)) (D.Ring Nothing D.askUp)))])
-      refused (go [(KeyTodo 0, Just (D.RecOwed D.OwnDone pocket))])
-      -- the planner's guard refuses both new forms by their form alone: an encoder that fails when reached is never reached for
-      -- them, and is reached for today's link forms
-      let neverEncoded r = error ("encoded " <> show r)
-      map (\(k, r) → storableDeltaWith neverEncoded (k, Just r))
-        [ (KeyLink pocket, D.RecLink (D.LinkRoot (Root 1 False)) (D.Ring (Just pocket) 0))
-        , (KeyLink pocket, D.RecLink (D.LinkChild pocket) (D.Ring Nothing D.askUp))
-        , (KeyTodo 0, D.RecOwed D.OwnDone pocket)
-        ]
-        `shouldBe` [False, False, False]
-      map (\r → storableDeltaWith (const True) (KeyLink pocket, Just r)) [RecRoot (Root 1 True), RecChild pocket] `shouldBe` [True, True]
-      -- a deletion under a key this format has no kind for is refused as a write is
-      refused (go [(KeyProcessed region, Nothing)])
-      refused (go [(KeyWanted region, Nothing)])
-      -- a key of an existing kind that names what no record may keeps its own refusal
-      case go [(KeyLink SkyNode, Nothing)] of
-        Refused (Invalid (MalformedWrite named)) → named `shouldBe` KeyLink SkyNode
-        other → expectationFailure ("a deletion naming open sky: " <> show other)
     it "refuses a header that says its history holds a closure, even with no write" $ do
       let cfg = either (error . show) id (mkStoreConfig smallSpec)
           roots0 = storeRoots (hStore (newH smallSpec identPal))
