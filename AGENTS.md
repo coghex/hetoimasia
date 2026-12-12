@@ -1,188 +1,57 @@
-# Working agreements
+# Hetoimasia working agreements
 
-Hetoimasia is a generic, modular Haskell game-engine library; games are separate
-projects that consume its packages. Read [MEMORY.md](MEMORY.md)
-for continuity, [the foundation design](docs/engine_foundation_design.md) for
-boundaries, and [workflow.md](docs/workflow.md) for Kanban delivery.
-The durable owner direction is [vision.md](docs/vision.md); `$guide` (`/guide`
-in Claude Code) checks issues and merged work against it, records snapshot-scoped
-coverage in `docs/guide/` and resumes from [its cursor](docs/guide/CURSOR.md)
-while development continues. It does not grant issue/PR approval.
-These instructions are also the authority for Claude sessions through CLAUDE.md.
+This is a generic Haskell engine. Games, including Widdershins, own their rules,
+content and presentation. Work in the assigned checkout and preserve unrelated
+changes. Use [the vision](docs/vision.md) for owner direction. Open only the
+references relevant to this task.
 
-## Architecture
+## Where to start
 
-- Dependency direction is part of correctness. Game code and integrations may
-  depend on engine interfaces; engine libraries never import concrete games.
-- Keep Cabal components in separate source directories. Expose small public
-  interfaces; hide implementation modules. Do not share root `app/` sources
-  with libraries to evade a component boundary.
-- Follow [module conventions](docs/module_conventions.md): `Base` and `Types`
-  are flexible defaults; dedicated type modules are welcome. Preserve acyclic
-  dependencies. The math package, `hetoimasia-math` at `packages/math`, imports
-  no other local or graphics package; see [its contract](packages/math/README.md).
-- The application entry point assembles services. Pass narrow services or
-  abstract handles to consumers; do not introduce a universal `EngineEnv`,
-  service locator, or global mutable registry.
-- Subsystems own construction, mutation, and teardown. Before adding state,
-  document its owner, readers/writers, thread, lifetime, and reset/disposal
-  behavior in its owning module or design. GPU completion is distinct from
-  CPU scope exit.
-- New subsystems follow the
-  [module authoring guide](docs/logging.md#module-authoring-guide) for logger
-  injection, component naming, scoped context, level meaning, and which output
-  is a diagnostic rather than application output.
-- Publish coherent data across thread boundaries. Add concurrency for a
-  concrete need and establish queue/snapshot ownership and cancellation first.
-- Use explicit `IO` or a small local context initially. The resource design
-  selects a scoped continuation facade; an application-wide monad remains an
-  open choice and must not reintroduce application-wide state.
-- Own CPU resources through `withResource`. The
-  [resource contract](docs/resources.md) fixes the argument order, the failure
-  table, the mask discipline a release must respect, and how a caller inspects
-  or discards the cleanup failures a scope retains. Do not hand-roll an
-  acquire/release pair that drops one of two failures.
-- Keep pure algorithms separate from resource effects. Strict fields and
-  packed/mutable arrays are appropriate where measured costs justify them.
-- Reuse Synarchy's lessons and isolated code deliberately. Do not copy its
-  game managers, environment, giant prelude, or workflow audits wholesale.
-  Inspect its existing logging and resource decisions before replacing them;
-  the scratch bootstrap is not a decision to discard that design work.
+- **Continuity or owner decisions** — check the relevant section of
+  [MEMORY.md](MEMORY.md) against the vision and the owning contract.
+- **Design and architectural review** — use the
+  [component boundaries](docs/engine_foundation_design.md#component-boundaries).
+  Engine packages never import games. Use separate component roots, acyclic
+  dependencies, narrow handles and explicit lifetimes. No universal EngineEnv,
+  service locator or mutable global registry. State changes identify owners,
+  access, threads, disposal and reset. CPU scope exit cannot prove GPU completion.
+  Consult the [authoring rules](docs/engine_foundation_design.md#authoring-rules)
+  before changing components, resources, logging or concurrency.
+- **Implementation and validation** — read the applicable
+  [build and testing rules](docs/workflow.md#local-checks) before editing
+  or running checks. Use [toolchain.md](docs/toolchain.md) for qualified versions
+  and put that GHC on PATH. Use GHC2024 and Unicode types (`∷`, `→`, `⇒`).
+  Use standard Prelude and add only used extensions and dependencies.
+  Preserve warning-free builds, dependency bounds, `semaphore: False` and
+  other projects’ locks and builds.
+- **Guide** — resume from [the cursor](docs/guide/CURSOR.md), report coverage
+  against a pinned snapshot and the vision. Guide findings confer no approval.
 
-## Language and build
+## Checks and desktop access
 
-- GHC2024, GHC 9.14.1, Cabal 3.18.1.0, `index-state: 2026-09-18T00:00:00Z`.
-  [toolchain.md](docs/toolchain.md) is the qualification record and the
-  authority for those versions; activate that toolchain on `PATH` before
-  building, because the external-client examples require the `ghc` on `PATH`
-  to be the one they were built with. Use Unicode type syntax (`∷`, `→`, `⇒`).
-  The bootstrap uses standard Prelude; a custom operator vocabulary remains
-  a design choice. Add extensions and dependencies only when used.
-- Routine build: `cabal build all`.
-- Console smoke: `cabal run exe:hetoimasia -- --smoke`.
-- Every test suite, its command, and the components it owns are in
-  [test_suites.md](docs/test_suites.md), with the platform-only confinement
-  probes and the Vulkan suites. A new example belongs in the suite that owns
-  the behaviour it asserts. Ask `tools/validation/plan.py` which validation
-  groups a change requires.
-- Without the GLFW SDK, build and run the foundation, runtime, Lua host, and
-  root suites with `--project-file cabal.project.cpu`, which shares
-  `cabal.project.common` with `cabal.project` and leaves out `hetoimasia-glfw`,
-  the package that needs GLFW.
-- The Lua host's binding settings live in `cabal.project.common`, not in
-  `packages/scripting-lua/`: the bundled interpreter, and whether Lua's
-  collection may run under unsafe calls. Read
-  [its contract](packages/scripting-lua/README.md) before changing them; a
-  second Lua on the machine must never reach the build.
-- Never import a helper from another component's spec module. Neutral
-  utilities shared by more than one suite, currently the external-client
-  compiler harness (`Test.Support.ExternalClient`) and the bounded test wait
-  (`Test.Support.Bounded`), live in the test-only `hetoimasia-test-support`
-  library at `tools/test-support/`; only test suites depend on it. Domain
-  fixtures stay beside their owning suite, built through public APIs; see
-  [its README](tools/test-support/README.md) for what belongs there.
-- Keep routine tests quick and deterministic. Real-deadline display quirks,
-  deliberate nontermination, and platform feasibility experiments are optional
-  local probes; even affected inputs do not select them. Preserve fast critical
-  failure-path coverage. See [test_classification.md](docs/test_classification.md)
-  for all tiers and the `$test` probe inventory. Do not use
-  `cabal test all` as a routine check: Cabal does not honor catalog optionality.
-- Local test and flake work runs through the external
-  [quruntul](https://github.com/coghex/quruntul) lab and its Codex skills
-  (`$flake`, `$deflake`, `$test`, `$assess-tests`, `$profile`, `$performance`),
-  which read this repository's [adapter](.quruntul/adapter.py). The adapter
-  derives every suite from the validation catalog; keep it in step (its
-  `workflow-tests` examples check that). `$test` runs optional probes only;
-  `$flake` measures every test once. Use quruntul's command for selection,
-  claims and results; never rerun until green or hand-edit its ledger. Lab
-  measurements are optional and never CI receipts.
-- Every validation group is declared once in `tools/validation/catalog.json`.
-  Ask `python3 tools/validation/plan.py --base origin/master --head HEAD` which
-  groups a change requires and why; see [validation.md](docs/validation.md) for
-  the schema, the mandatory floor, and the pull-request request block.
-- Keep builds warning-clean. `cabal.project` applies `-Werror` only to local
-  packages and pins the Hackage index. Maintain bounds with dependency changes.
-- Preserve `semaphore: False` for this multi-worktree GHC/Cabal baseline.
-  Do not modify other repositories' build locks or stop their builds.
-- Choose checks by changed behavior. Test failure paths and contracts rather
-  than duplicating implementation details. Once suites grow, run focused
-  checks locally; full sweeps require a request or an applicable project gate.
-- Use Hspec wherever possible, including effectful, exception, integration,
-  and resource-lifecycle tests. Use Python probes only for boundaries that
-  cannot reasonably be exercised through Hspec, and document why. Keep pure
-  ownership/retirement decisions testable without a GPU. No timing sleeps for
-  concurrency correctness: coordinate tests explicitly.
-- Headless success proves no visual result. Once rendering exists, capture
-  offscreen evidence for rendering changes and measure performance claims.
+Use `python3 tools/validation/plan.py --base origin/master --head HEAD` on
+committed changes. Run focused deterministic checks and meaningful failure
+cases. Prefer Hspec. Avoid timing sleeps. No routine `cabal test all` or full
+sweep outside an applicable gate or request. Keep secrets, personal configuration, scratch files and builds untracked. Tests use temporary storage.
+Preserve offscreen evidence for
+rendering changes and measurements for performance claims.
+
+Keep routine runs headless. `cabal run exe:hetoimasia -- --smoke` is a console
+check. Other entry points can open windows. Before native work read the
+[desktop consent rules](docs/workflow.md#desktop-consent). The owner’s standing
+approval for required native tests and specified flake batches applies only
+on the run’s own command. Never persist `HETOIMASIA_NATIVE_SESSION`. Other
+periodic testing or profiling needs an explicit desktop request.
 
 ## Delivery and worktrees
 
-The GitHub-project rules in the owner's global instructions apply. Specific to
-this repository:
+Use the global GitHub rules and [delivery sequence](docs/workflow.md#delivery-sequence)
+for `coghex/hetoimasia`, branch `master`, primary `~/work/hetoimasia`. The
+default endpoint is an approved PR. Leave the drainer off. An explicitly
+assigned solver may open and update only their own PR for that issue.
+Merge authorization is separate. Keep the primary clean.
 
-- Use the installed Kanban plugin skills for issue drafting, readiness review,
-  solving, PR review and the merge workflow.
-- Complete authorized local work before asking for any further decision
-  needed to publish it.
-- Docs, evidence write-ups and verdicts an issue requires land with
-  `docs-push` and are linked from the pull request before its final review.
-  `MEMORY.md` and the Vulkan records are read by tests and tools, so they stay
-  in the pull request. See workflow.md.
-- Preserve unrelated edits and interrupted work.
-
-## Files, launches, and documentation
-
-- The current executable is console-only and safe to run. Routine local
-  checks must stay headless; future windowed launches must be explicit. No debug server or port is defined yet.
-- `glfw-native-tests` shows, focuses, resizes, minimizes, maximizes, and takes
-  fullscreen windows on the desktop it runs on, and refuses to enter a session
-  without per-run consent; `vulkan-native-tests` does the same. The owner gave
-  standing approval on 2026-09-26 for these desktop sessions on the owner's
-  machine: when an issue or pull request needs a native group — the planner
-  requires it, or a request or acceptance command names it — run it without
-  asking, supplying `HETOIMASIA_NATIVE_SESSION=desktop` on that one command, as
-  [docs/glfw.md](docs/glfw.md#the-native-suite) shows. Saying that windows will
-  appear is fine; never wait for a reply. The variable stays an operational
-  guard, so a command that did not ask for a desktop never opens windows: never
-  set it in a profile, a persistent environment, or a script that runs on its
-  own. Owner decision 2026-09-29: a quruntul `$flake` batch of never-measured
-  tests may run these suites under the same approval, one window-opening batch
-  at a time, with the consent on the batch's own commands. Other periodic
-  testing and profiling are not covered and use the desktop only when the owner
-  asks for that run. The owner can withdraw this
-  approval; per-session asking then applies again. On Linux,
-  `bash tools/display/x11.sh -- <command>` runs the suite on an isolated X11
-  display, supplies its own consent for that display alone, and needs no
-  approval. Dry runs and the approval-free selections need none either.
-- Keep build output, captures, profiling output, local configuration, secrets,
-  and scratch data untracked. Retain requested evidence deliberately with its
-  issue; an ignored capture alone is not a delivered artifact.
-- Tests that write files use temporary locations and must not mutate personal
-  configuration. Save schemas remain application-owned.
-- Asset placeholders used for an explicit technical experiment must be labeled
-  as such. Do not present them as approved production art.
-- Implementation pull requests do not edit MEMORY.md; owner-requested changes
-  belong in a standalone Markdown-only change. Status belongs in the PR body
-  and the owning subsystem document. CI refuses a pull request that changes
-  MEMORY.md together with non-Markdown files
-  ([the MEMORY.md rule](docs/validation.md#the-memorymd-rule)). Implementation docs
-  describe current behavior; designs label proposals and unresolved choices.
-  Update the relevant document with the change, without inventing completion.
-- Git history is the archive; there is no `docs/archive/`. Once a design's
-  work has merged, or a record's issue has closed, delete the file and add one
-  line to [removed_records.md](docs/removed_records.md) (path, conclusion,
-  last commit), and land both with `docs-push`. Read a removed file with
-  `git show <commit>:<path>` only when asked or when tracing why something was
-  decided; it is never current behavior. `.ignore` hides from search the
-  records tools read in place (`rg --no-ignore` reaches them).
-- Keep documentation small. A contract states the interface, the ownership
-  and failure tables, and the invariants. It does not list tests, cite issue
-  numbers, narrate history, or restate what the code and its Haddock already
-  say, and a behavior change edits the sentence it changes instead of
-  appending one. Evidence is one short record per issue: the final numbers,
-  the command and the commit. Review-round answers go in the pull request
-  conversation. Never paste raw tool output, traces or logs into Markdown; a
-  pull request that affects the Vulkan groups puts its receipt summary in its
-  body and adds no record under `docs/vulkan/`.
-- Keep instructions short. Add subsystem contracts where the subsystem lives,
-  rather than growing a central inventory of every field and function.
+Publish ordinary docs and evidence via `docs-push` and link them before final
+review. Executable or test-read Markdown stays in the code lane. MEMORY.md
+changes require an owner-requested standalone Markdown PR. Before writing
+documentation or retaining evidence see [file rules](docs/workflow.md#files-and-documentation).
