@@ -1778,8 +1778,9 @@ for the manager's ordering:
 > held while waiting. The chain works in passes: the batch, the held chunks
 > owed their staging and the store's wanted chunks, each tried at most once a
 > pass. It keeps no record per refused piece. A new pass follows a commit of
-> the arena, the release of a reader that blocked a plan, or the end of a
-> pause. Pieces that wait for room wait in one line for the whole service,
+> the arena, the release of a reader that blocked a plan, the end of a
+> pause, or the arrival of a chunk the chain did not ask for. Pieces that
+> wait for room wait in one line for the whole service,
 > which moves when the model would admit its head's next ask. Each pass reads
 > the wanted chunks again from the start; D-19 leaves a reveal that outruns
 > memory undesigned.
