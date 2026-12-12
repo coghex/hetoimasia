@@ -34,9 +34,13 @@
 --   generated chunk at the packed bytes reported for it, beside its region's
 --   detail ('limitChunkBytes' is the most a chunk may be; a job that loads one
 --   reserves that figure here and in staging).
--- * 'EditBank' (64 MiB): retained session edits (16 bytes for each removed
---   interval and 48 for each column index entry, as "Hetoimasia.Terrain.Changes"
---   accounts them), reserved before a removal and kept for the arena's life.
+-- * 'EditBank' (64 MiB): retained session edits, as @changesBytes@ of
+--   "Hetoimasia.Terrain.Changes" accounts them (each column entry at
+--   @changeColumnBytes@, each air run at @changeIntervalBytes@ and each mask or
+--   exact run at @replacementRunBytes@), reserved before a removal and kept for
+--   the arena's life. A backed arena holds no retained edit bytes for cells it
+--   has committed to its file (\"Offload and reload\" in
+--   @packages\/terrain-runtime\/README.md@).
 -- * 'StagingBank' (128 MiB): load scratch, interest and hold records, accepted
 --   command records, the pending latest-value camera description of each view,
 --   removal staging and the temporary duplicate of a handoff.
