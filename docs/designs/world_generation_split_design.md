@@ -40,6 +40,7 @@ concrete precondition
 - [x] WGS-24. Store the reveal records and plan a chunk's processing — [#895]
 - [x] WGS-25. Let the reveal chain ask for a chunk in the residency model — [#896]
 - [x] WGS-13. Run the reveal chain when a chunk loads — [#905]
+- [ ] WGS-26. Knowledge reads over a function arena
 - [ ] WGS-5. Edit generated ground
 - [ ] WGS-10. Move the terrain service's suites onto function ground
 - [ ] WGS-6. Copy and draw generated ground
@@ -954,7 +955,7 @@ Arc-level signals; issue acceptance is written during processing.
 
 Order: WGS-1 can land at any time, and WGS-8 as soon as #836 has merged (see
 below). WGS-2, WGS-12, WGS-3, WGS-14, WGS-15, WGS-16, WGS-17, WGS-23, WGS-4,
-WGS-22, WGS-18, WGS-24, WGS-25, WGS-13 and WGS-5 are the critical path, in order; WGS-16,
+WGS-22, WGS-18, WGS-24, WGS-25, WGS-13, WGS-26 and WGS-5 are the critical path, in order; WGS-16,
 WGS-17, WGS-23, WGS-4, WGS-22 and WGS-18 need neither WGS-14 nor WGS-15 and
 can run beside them, WGS-23 can run beside WGS-17, WGS-22 can run beside
 WGS-4, and WGS-25 can run beside WGS-24. Each suite
@@ -962,13 +963,15 @@ migration (WGS-9 and WGS-19 to WGS-21, WGS-10, WGS-11) follows the slices
 that give its package function support; WGS-19 to WGS-21 follow WGS-9 in
 order. WGS-6 and WGS-7 follow WGS-5 and are
 independent of each other. Every intermediate state is coherent: until WGS-13
-no load reveals covered air, which stays unknown, and until WGS-5 an edit of a
+no load reveals covered air, which stays unknown, until WGS-26 a knowledge
+read of a function arena is refused, and until WGS-5 an edit of a
 function arena is refused with a typed error. Slice identifiers are stable;
 WGS-8 to WGS-11 were added by D-8, WGS-12 and WGS-13 by D-13, WGS-14 by the
 split of WGS-3, WGS-15 by the split of WGS-14, WGS-16, WGS-17 and WGS-18
 by the splits of WGS-4, WGS-19, WGS-20 and WGS-21 by the split of WGS-9, and
-WGS-22 by D-22, WGS-23 by the first review of WGS-4, and WGS-24 and WGS-25 by
-the split of WGS-13, and all sit in work order, not numeric order.
+WGS-22 by D-22, WGS-23 by the first review of WGS-4, WGS-24 and WGS-25 by
+the split of WGS-13, and WGS-26 by the first review of WGS-13, and all sit in
+work order, not numeric order.
 
 Interaction with the shape retirement in flight (#837, then #838, then #836),
 for the manager's ordering:
@@ -1650,7 +1653,8 @@ for the manager's ordering:
 >
 > Filed as #905. A chunk that leaves memory before the chain staged it is
 > owed nothing, and its next arrival is staged (the manager's call,
-> 2026-12-12, under D-19). Pockets and their memory are D-23.
+> 2026-12-12, under D-19). Pockets and their memory are D-23. Knowledge reads
+> went to WGS-26 at its first review.
 
 - **Outcome:** in the terrain service, bringing a chunk's ground into memory
   for any reason runs the reveal chain, stores what it learns in the edit file
@@ -1660,7 +1664,7 @@ for the manager's ordering:
   batches run with ground from the chunks the arena holds; loading the chunk
   above or below that revealed air continues into (D-15), and the sideways
   comparison fetch that is not a load (D-14), both asked for through the
-  residency model (WGS-25); knowledge reads and status over a function arena.
+  residency model (WGS-25); status over a function arena.
 - **Phase:** 3
 - **Depends on:** WGS-24, WGS-25, WGS-18
 - **Ordering:** `critical path`
@@ -1674,11 +1678,39 @@ for the manager's ordering:
   for sideways neighbours loaded before, and for nothing else; loading a chunk
   with no covered air writes nothing to the edit file; the knowledge revision
   advances exactly when known space grows.
-- **Out of scope:** edits (WGS-5); any fog presentation; the player-facing fog
-  of war.
+- **Out of scope:** knowledge reads (WGS-26); edits (WGS-5); any fog
+  presentation; the player-facing fog of war.
 - **Open questions:** `None`; D-17, D-19 and D-23 carry stop rules on the
   budgets, on the size of the records and on the reservation for analysed
   chunks.
+
+### WGS-26. Knowledge reads over a function arena
+
+> Split out of WGS-13 on 2026-12-12, by the first review of #905.
+
+- **Outcome:** `knowledgeAt` answers over a function arena what the kernel's
+  `queryCell` answers over the arena's records at one pinned version.
+- **Scope:** the read's admission and the chunks it loads, the tile's own and
+  those across the faces its answer needs; ground and sky-level answers worked
+  out off the owner thread; its failures; the reveal its loads cause (D-13);
+  the comparison, cell by cell, of an arena's knowledge with the kernel's
+  model, which WGS-13's examples cannot make.
+- **Phase:** 3
+- **Depends on:** WGS-13
+- **Ordering:** `critical path`
+- **Relevant decisions:** D-10, D-13, D-17, D-23
+- **Acceptance signals:** the knowledge of a cave revealed in either load
+  order equals the kernel's model cell by cell; evicting every chunk changes
+  no answer; a solid on a chunk's face and one at its corner answer as the
+  kernel does; a neighbour whose generator throws fails the read with the
+  typed failure.
+- **Out of scope:** edits (WGS-5); regional snapshots and knowledge in a
+  copied region (WGS-6).
+- **Open questions:** a solid at a chunk's corner can be exposed through
+  three neighbouring chunks, and the kernel's query reads them in one
+  evaluation: with the tile's own chunk that is four analysed chunks, where
+  D-23 allows two. The slice's draft brings the call to the owner before it
+  is filed.
 
 ### WGS-5. Edit generated ground
 
@@ -1688,7 +1720,7 @@ for the manager's ordering:
   the one path; receipts; discovery after an edit, the chain included; reload
   of edited chunks.
 - **Phase:** 3
-- **Depends on:** WGS-4, WGS-13
+- **Depends on:** WGS-4, WGS-13, WGS-26
 - **Ordering:** `critical path`
 - **Relevant decisions:** D-1, D-13
 - **Acceptance signals:** over a function arena, a removal, a narrowing and a
