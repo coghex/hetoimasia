@@ -261,7 +261,8 @@ sealedSpecs = describe "raw buried removals" $ do
     -- the bridges join the three sealed pockets, and are drained, before any opening reaches them
     let cells = [(0, 3, z) | z ← [1 .. 6]]
         bridges = [(4, 0, 5), (7, 0, 5)]
-    forM_ [cells, reverse cells, [cells !! 0, cells !! 2, cells !! 4, cells !! 1, cells !! 3, cells !! 5]] $ \order →
+    forM_ [cells, reverse cells, [cells !! 0, cells !! 2, cells !! 4, cells !! 1, cells !! 3, cells !! 5]] $ \order → do
+      cleanly rig ([Edit c | c ← order] <> [Drain fullAllowance] <> [Edit c | c ← reveal] <> [Drain fullAllowance])
       cleanly rig ([Edit c | c ← bridges <> order] <> [Drain fullAllowance] <> [Edit c | c ← reveal] <> [Drain fullAllowance])
   it "discover a removal made beside an already expanded known region" $ do
     -- open the first pocket to the sky and drain; then connect another pocket
@@ -774,7 +775,8 @@ accountingSpecs = describe "accounting before the work" $ do
       Left e → expectationFailure (show e)
   it "stays identical to an uninterrupted run when the records are rebuilt after every batch, a drain included" $ do
     let scenes =
-          [ (newFnRig (limitsWith 2) twoOpenings, concat [[Edit c, Batch (allowanceOf (limitsWith 2))] | c ← openingA <> openingB])
+          [ (newFnRig (limitsWith 2) twoOpenings, [Edit c | c ← openingA <> openingB])
+          , (newFnRig (limitsWith 2) twoOpenings, concat [[Edit c, Batch (allowanceOf (limitsWith 2))] | c ← openingA <> openingB])
           , (newFnRig (limitsWith 1) pockets, [Edit c | c ← [(1, 0, 5), (1, 0, 6), (1, 0, 7), (4, 0, 5), (7, 0, 5)]])
           , (newFnRig (limitsWith 3) (rampFamily (2 ^ (60 ∷ Int))), [Edit c | c ← familyEdits (2 ^ (60 ∷ Int))])
           ]
