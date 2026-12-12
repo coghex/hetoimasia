@@ -364,10 +364,14 @@ limitSpecs = describe "limits" $ do
     fnPendingOf rig1 `shouldSatisfy` (> 0)
     -- the operation continues in later batches: each stops at the batch limit until the last,
     -- which has room below it and reports the queue drained.
-    let continue rig = case batchFnRig fullAllowance rig of
-          (rig', BatchProgress _ halt) → let (last', later) = continue rig' in (last', halt : later)
-          (rig', _) → (rig', [])
-        (end, halts) = continue rig1
+    -- a refusal or a stall is a violation, the batches are bounded as a drain's are, and the last
+    -- batch must find the queue idle.
+    let continue (0 ∷ Int) _ = error "the continued operation did not finish"
+        continue n rig = case batchFnRigChecked fullAllowance rig of
+          (rig', BatchProgress _ halt) → let (last', later) = continue (n - 1) rig' in (last', halt : later)
+          (rig', BatchIdle) → (rig', [])
+          (_, other) → error ("the continued operation ended with " <> show other)
+        (end, halts) = continue 100000 rig1
     (null halts, all (== HaltBatchFull) (drop 1 (reverse halts)), take 1 (reverse halts)) `shouldBe` (False, True, [HaltDrained])
     fnCompareDrained end `shouldBe` []
   it "stops below the batch limit when the allowance is tighter and resumes with more" $ do
