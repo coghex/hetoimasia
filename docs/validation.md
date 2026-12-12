@@ -332,29 +332,33 @@ source, the main and region discovery examples (knowledge judged against an
 independent oracle that reads the stated ground, from a prepared state in which
 every held chunk has been processed), processing a chunk, the size a packed
 chunk is charged, and the opening geometry and discovery agreeing on every
-corner shape beside air. Over a frozen recipe (layers and patches), until
-WGS-20 of #841 moves them onto function ground, it runs complete column-range
-and highest-occupied queries, at the top of the supported levels too, refused
-rather than truncated at 8,192 levels and at the returned-run limit, and
-compared with an independent naive model over fixed and random recipe
-definitions and random removals; retained removals, narrowings and exact
-replacements, their runs, charges and limits, merging and the refusal to merge
-an exact cell, and the packed form of an overlay against its map form; sparse
-resident detail that materializes exactly the requested cells, leaves the gap
-between widely separated demands unmaterialized, patches one resident cell, and
-reconstructs from ground plus all retained removals across discard cycles,
-against the model; and stored corner cells read as the geometry table's keys.
-The group about the recipe's definition keeps seven
-examples: the material identifier's 64-byte UTF-8 bound and its refused
-characters, the checked interval empty, inverted and at its endpoints' exact
-boundary and one past it, a read answering with the declared identifier itself,
-and a read at the extreme columns. Over no ground it runs retained changes
+corner shape beside air. Over function ground stated as data, each example
+holding the chunks its reads and edits need, it also runs complete column-range
+queries at their limits (at the top of the supported levels, refused rather
+than truncated at 8,192 levels and at the returned-run limit, a limit of
+maxBound not wrapping) and the highest occupied cell under removals; retained
+removals, their intervals, charges and merging, and a read at the extreme
+columns; a comparison with an independent naive model's reading of the same
+stated ground over random ground and random removals, whose changes do not
+depend on the order of the removals, and at both ends of the supported levels;
+the packed form of an overlay against its map form; and stored corner cells
+read as the geometry table's keys, in a cell and in the highest occupied cell.
+The material identifier's 64-byte UTF-8 bound and its refused characters have a
+group of their own, which builds no ground, and no group checks a recipe's
+definition. Over a frozen recipe (layers and patches), until the slice of #841
+that moves them onto function ground: retained narrowings and exact
+replacements, their runs, charges and limits, and the refusal to merge an exact
+cell (WGS-28); and sparse resident detail that materializes exactly the
+requested cells, leaves the gap between widely separated demands
+unmaterialized, patches one resident cell, and reconstructs from ground plus
+all retained removals across discard cycles, against the model (WGS-29). Over
+no ground it runs retained changes
 rebuilt from intervals and runs, the 12-bit palette and the 17-bit tagged packed
 cell, and the uniform, runs and dense segment encodings at the payloads of the
 approved table and on both sides of the run/dense threshold. The growth group is
 gone, and none of its allocation comparisons remains. Other recipe coverage
 stays until the slice of #841 that moves or deletes it: discovery over a recipe
-in the narrowing and replacement discovery modules (WGS-20), and in the closure
+in the narrowing and replacement discovery modules (WGS-30 and WGS-31), and in the closure
 module, with source
 connectivity, its bounds and the last recipe checks (WGS-21), among them the
 opacity module's check that a recipe refuses a duplicate material and the two
