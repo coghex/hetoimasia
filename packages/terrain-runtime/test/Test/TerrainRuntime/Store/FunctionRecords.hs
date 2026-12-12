@@ -11,8 +11,8 @@ module Test.TerrainRuntime.Store.FunctionRecords
   , Region
   , regionAt
   , caveEnv
-  , caveChunks
   , stageThrough
+  , drainThrough
   ) where
 
 import Control.Monad (foldM, forM, forM_)
@@ -250,7 +250,9 @@ spec = describe "a function source's records in the store" $ do
         run = RunNode (columnAt 3 (-4)) 40
         cell = CellNode (columnAt 3 (-4)) 41
         born n = BornNode (Revision n) (tileAt 3 (-4) 41)
-        chunkTodo = ChunkTodo region 0x43 0x03 511
+        -- a state its updates reach: it settles the bottom, compares north and east, has cleared north and is at the last of the
+        -- east wall's 512 cells
+        chunkTodo = ChunkTodo region 0x86 0x04 511
         -- each record, the bytes its value takes and its tree's code
         records =
           [ (KeyProcessed region, RecProcessed 63, 1)
@@ -308,6 +310,9 @@ spec = describe "a function source's records in the store" $ do
           , ("an ask on an air run's key", 1, (encodeKey (KeyLink run), BS.concat [BS.singleton 2, BS.pack [0, 0, 0, 0, 0, 0, 0, 1], BS.pack [1, 1]]))
           , ("a processed chunk opening on a face past the six", 1, (encodeKey (KeyProcessed region), BS.singleton 64))
           , ("a chunk obligation with no face", 2, (encodeKey (KeyTodo 5), BS.concat [BS.singleton 1, regionBytes, BS.pack [0, 0, 0, 0]]))
+          , ("a chunk obligation comparing and settling its top", 2, (encodeKey (KeyTodo 5), BS.concat [BS.singleton 1, regionBytes, BS.pack [0x41, 0x01], le16' 0]))
+          , ("a chunk obligation past its face's cells", 2, (encodeKey (KeyTodo 5), BS.concat [BS.singleton 1, regionBytes, BS.pack [0x01, 0x01], le16' 256]))
+          , ("an owed chunk's obligation past its face's cells", 2, (encodeKey (KeyTodo 7), BS.concat [BS.singleton 3, regionBytes, BS.pack [0x01, 0x01], le16' 256, BS.take 28 pocketKey]))
           , ("an owed edit's obligation with no connection finished", 2, (encodeKey (KeyTodo 6), BS.concat [BS.singleton 2, bias 3, bias (-4), bias 41, BS.singleton 0, BS.take 28 pocketKey]))
           , ("a chunk key whose padding is not zero", 1, (BS.snoc (BS.init (encodeKey (KeyWanted region))) 1, BS.singleton 0))
           ]

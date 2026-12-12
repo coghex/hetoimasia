@@ -179,7 +179,7 @@ holding palette field = case field of
   RegionColumn → [\n → leaf 1 (markK n 0 0) BS.empty, \n → leaf 1 (markK 0 n 0) BS.empty, \n → parts 1 (markK n 0 0), \n → parts 1 (markK 0 n 0)]
   RegionLevel → [\n → leaf 1 (markK 0 0 n) BS.empty, \n → parts 1 (markK 0 0 n)]
   CountedLinks → [\n → leaf work (BS.concat [BS.pack [5, 1], bias 0, bias 0, bias 0, BS.replicate 27 0]) (be64' (fromInteger n))]
-  ProgressChunk → [\n → leaf work (BS.cons 0 (be64' (fromInteger n))) (BS.replicate maxValueBytes 0)]
+  ProgressChunk → [\n → leaf work (BS.cons 0 (be64' (fromInteger n))) (BS.replicate 64 0)]
   QueuePlace → [\n → leaf work (BS.cons 3 (be64' (fromInteger n))) (BS.concat [bias 0, bias 0, bias 0]), \n → at (Stored.Walk 0 (fromInteger n) 0), \n → at (Stored.Seed 0 0 (fromInteger n))]
   RequestCells → [\n → control id (\p → p {Stored.progressEntries = replicate (fromInteger n) asked})]
   RequestEntry → [\n → at (Stored.Seed (fromInteger n) 0 0)]

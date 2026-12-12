@@ -20,7 +20,7 @@ import qualified Data.Set as Set
 import Data.Word (Word64)
 import GHC.Conc (getAllocationCounter)
 import GHC.Stats (RTSStats (..), GCDetails (..), getRTSStats, getRTSStatsEnabled)
-import Hetoimasia.Terrain.Discovery (Record, RecordKey (..), maxBatchUpdates)
+import Hetoimasia.Terrain.Discovery (Node (..), Record (..), RecordKey (..), Root (..), Todo (..), maxBatchUpdates)
 import Hetoimasia.Terrain.Palette (emptyPalette)
 import Hetoimasia.Terrain.Runtime.Store.Internal.Format
 import Hetoimasia.Terrain.Runtime.Store.Internal.Model
@@ -35,7 +35,7 @@ import System.Mem (performMajorGC)
 import Test.Hspec
 import Test.TerrainRuntime.Isolation (assertSequential)
 import Test.TerrainRuntime.Store.Depth (Fixture, newFixture, readFixture)
-import Test.TerrainRuntime.Store.FunctionRecords (caveChunks, caveEnv, regionAt, stageThrough)
+import Test.TerrainRuntime.Store.FunctionRecords (caveEnv, drainThrough, regionAt, stageThrough)
 import Test.TerrainRuntime.Store.Harness
 import Test.TerrainRuntime.Store.Reference
 import Test.TerrainRuntime.Store.Scenes
@@ -407,36 +407,49 @@ spec = describe groupLabel $ do
       Planned _ → pure ()
       other → expectationFailure ("the removal did not plan after the readers released, bound " <> show lim0 <> ": " <> take 300 (show other))
   it "plans a function source's chunk and a unit of its discovery within a unit of discovery's at-once bound, pages and RAM, over deep trees and 16 pinned versions" $ do
-    -- two chunks of the caves processed: the second's obligation compares a face with the first
-    hCaves ← must (foldM (stageThrough caveEnv) (newH smallSpec ident0) (take 2 caveChunks))
-    let preloadKeys = [runKey x y 10 | x ← [500 .. 560], y ← [0 .. 99]]
+    -- the chunk that reaches the sky and the one beside it processed and drained: the cave is known, the chunk under the second is
+    -- wanted for the shaft that goes down into it, and its obligation will compare the face it shares with the second
+    hCaves ← must (foldM (stageThrough caveEnv) (newH smallSpec ident0) [(1, 0, 2), (0, 0, 2)] >>= drainThrough caveEnv)
+    recs0 ← must (storeRecords hCaves)
+    (KeyWanted (regionAt (0, 0, 1)) `elem` map fst recs0) `shouldBe` True
+    -- records far from the caves deepen the trees a chunk's plans write, the links and the obligations, and the head of the free
+    -- extent holds old leaves of the links tree; neither the chunk nor its comparison reads them
+    let far i = RunNode (columnAt (500 + toInteger i `div` 100) (toInteger i `mod` 100)) 10
+        padding =
+          [(KeyLink (far i), Just (RecRoot (Root 1 False))) | i ← [0 .. 3999 ∷ Int]]
+            <> [(KeyTodo (2 ^ (40 ∷ Int) + fromIntegral i), Just (RecTodo (Todo (tileAt (500 + toInteger i `div` 100) (toInteger i `mod` 100) 10) 1))) | i ← [0 .. 3999 ∷ Int]]
         chunks [] = []
         chunks xs = let (q, rest) = splitAt 40 xs in q : chunks rest
-        preload h ks = do
-          (h', out) ← commitDelta h Ordinary (deltaFor (hStore h) False False 1 [(k, Just (runRec 20)) | k ← ks])
+        preload h ws = do
+          (h', out) ← commitDelta h Ordinary (deltaFor (hStore h) False False 1 ws)
           case out of
             Committed _ → Right h'
             other → Left ("preload: " <> show other)
-    hLoaded ← must (foldM preload hCaves (chunks preloadKeys))
-    hNoTail ← must (noTailWithOldLeaves TreeRuns 200 hLoaded)
-    (hP, _) ← must (withPins (\i → (runKey (toInteger (500 + 3 * i)) (toInteger (7 * i)) 10, runRec 30)) 16 hNoTail)
-    let hrec = maximum [heightOf hP t | t ← [TreeRuns, TreeLinks, TreeTodo]]
-        hf = heightOf hP TreeFree
-        internals = max 0 (heightOf hP TreeRetire - 1)
-        lim = discoveryUnitWindowPages internals hf hrec 16
-        bounds = standardBounds {bdWindowPages = lim, bdWindowBytes = lim * windowPageBytes}
-        plans =
-          [ ("the chunk", \w → planChunkWith bounds caveEnv (hStore hP) w (regionAt (2, 0, 1)))
-          , ("a unit of its discovery", \w → planDiscoveryWith bounds caveEnv (hStore hP) w)
-          ]
-    forM_ plans $ \(what, plan) → do
-      (p, _, _, cps) ← must (fillCounting hP (limitWork 1 (storeWindow (hStore hP))) plan)
-      case p of
-        Planned pl → do
-          let m = plMeasure pl
-          (what ∷ String, mWindowPages m <= lim, mPagesWritten m <= discoveryUnitPagesWritten, ramTotal (mRam m) <= minimumDiscoveryUnitRam) `shouldBe` (what, True, True, True)
-          printLine ("FUNCTION SOURCE " <> what <> ": heights " <> show (hrec, hf, internals) <> ", 16 pinned, window bound " <> show lim <> ", held " <> show (mWindowPages m) <> ", " <> show cps <> " checkpoints, " <> show (mPagesWritten m) <> " pages written")
-        other → expectationFailure (what <> " did not fit a unit of discovery's at-once bound of " <> show lim <> " pages: " <> take 300 (show other))
+    hLoaded ← must (foldM preload hCaves (chunks padding))
+    hNoTail ← must (noTailWithOldLeaves TreeLinks 200 hLoaded)
+    -- each pinned version holds a links tree of its own
+    (hP, _) ← must (withPins (\i → (KeyLink (far (3 * i)), RecRoot (Root 2 False))) 16 hNoTail)
+    [(t, heightOf hP t >= 2) | t ← [TreeLinks, TreeTodo]] `shouldBe` [(TreeLinks, True), (TreeTodo, True)]
+    let boundsOf h =
+          let hrec = maximum [heightOf h t | t ← [TreeRuns, TreeLinks, TreeTodo]]
+              hf = heightOf h TreeFree
+              internals = max 0 (heightOf h TreeRetire - 1)
+              lim = discoveryUnitWindowPages internals hf hrec 16
+           in ((hrec, hf, internals), lim, standardBounds {bdWindowPages = lim, bdWindowBytes = lim * windowPageBytes})
+        within what h plan = do
+          let (heights, lim, bounds) = boundsOf h
+          (p, _, _, cps) ← must (fillCounting h (limitWork 1 (storeWindow (hStore h))) (plan bounds))
+          case p of
+            Planned pl → do
+              let m = plMeasure pl
+              (what ∷ String, mWindowPages m <= lim, mPagesWritten m <= discoveryUnitPagesWritten, ramTotal (mRam m) <= minimumDiscoveryUnitRam) `shouldBe` (what, True, True, True)
+              printLine ("FUNCTION SOURCE " <> what <> ": heights " <> show heights <> ", 16 pinned, window bound " <> show lim <> ", held " <> show (mWindowPages m) <> ", " <> show cps <> " checkpoints, " <> show (mPagesWritten m) <> " pages written")
+            other → expectationFailure (what <> " did not fit a unit of discovery's at-once bound of " <> show lim <> " pages: " <> take 300 (show other))
+    -- the wanted chunk: its processed record and its obligation written, its want deleted
+    within "the chunk" hP (\bounds w → planChunkWith bounds caveEnv (hStore hP) w (regionAt (0, 0, 1)))
+    -- committed, its first unit compares the face it shares with the chunk above it: two links and its obligation
+    hStaged ← must (stageThrough caveEnv hP (0, 0, 1))
+    within "a unit of its discovery" hStaged (\bounds w → planDiscoveryWith bounds caveEnv (hStore hStaged) w)
   it "with no retirement entry left and the loose list at exactly its cap: a removal plans, and maintenance still drains the list to its soft cap" $ do
     let run0 = newRun smallSpec sealedStack 64
     r1 ← must (removeCell run0 (tileAt 1 1 3))

@@ -153,7 +153,7 @@ import Data.Word (Word16, Word32, Word64, Word8)
 import Hetoimasia.Terrain.Cell (Cell (..), Column (..), mkColumn)
 import Hetoimasia.Terrain.Connectivity (Axis (..), keyOrigin, keyParameters, mkComponentKey)
 import Hetoimasia.Terrain.Coordinate (AxisCoord, RegionCoord (..), TileCoord (..), axisFromInteger, axisValue, decomposeTile, tileCoord)
-import Hetoimasia.Terrain.Discovery (Boundary (..), ChunkTodo (..), Link (..), Node (..), Own (..), Record (..), RecordKey (..), Ring (..), Root (..), RunBody (..), RunValue (..), Todo (..), askDown, askUp, linkRecord, pocketNameValid, runRecord, validRun)
+import Hetoimasia.Terrain.Discovery (Boundary (..), ChunkTodo (..), Link (..), chunkTodoPlausible, Node (..), Own (..), Record (..), RecordKey (..), Ring (..), Root (..), RunBody (..), RunValue (..), Todo (..), askDown, askUp, linkRecord, pocketNameValid, runRecord, validRun)
 import Hetoimasia.Terrain.Pockets (PocketId (..))
 import Hetoimasia.Terrain.Palette (Palette, mkPackedBits, packCell, packedBits, unpackCell)
 import Hetoimasia.Terrain.Residency (Revision (..))
@@ -449,7 +449,8 @@ storableRecord palette r = encodeValue palette r /= BS.singleton unsupportedTag
 chunkBytes ∷ ChunkTodo → ByteString
 chunkBytes (ChunkTodo region faces left at) = BS.concat [regionBytes region, BS.pack [faces, left], le16 at]
 
--- | The chunk obligation at an offset, and the bytes after it: a supported region with a face to compare or settle.
+-- | The chunk obligation at an offset, and the bytes after it: one the kernel holds an obligation to ('chunkTodoPlausible': a supported
+-- region with a face to compare or settle, no vertical face both compared and settled, and a position within its face).
 getChunk ∷ ByteString → Int → Maybe (ChunkTodo, ByteString)
 getChunk bs off
   | BS.length bs < off + 28 = Nothing
@@ -458,7 +459,8 @@ getChunk bs off
       faces ← storedAt AnyNumber Byte bs (off + 24)
       left ← storedAt AnyNumber Byte bs (off + 25)
       at ← storedAt AnyNumber Le16 bs (off + 26)
-      if faces == 0 then Nothing else Just (ChunkTodo region faces left at, BS.drop (off + 28) bs)
+      let todo = ChunkTodo region faces left at
+      if chunkTodoPlausible todo then Just (todo, BS.drop (off + 28) bs) else Nothing
 
 -- | The widest value a function source's link record takes: a child that names a born parent, carries an ask and names a born
 -- next. The widest answer a lookup is charged for ('Hetoimasia.Terrain.Runtime.Store.Internal.Tree.recordFactBytes') rests on it.

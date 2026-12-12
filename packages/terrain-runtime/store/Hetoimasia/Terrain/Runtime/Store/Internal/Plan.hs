@@ -157,6 +157,8 @@ import Hetoimasia.Terrain.Discovery
   , headerBytes
   , Integrity
   , Link (..)
+  , Own (..)
+  , chunkTodoPlausible
   , Provider (..)
   , Record (..)
   , RecordKey (..)
@@ -1833,8 +1835,8 @@ recordAllowed hdr key record = keyOk && recordOk
       RecTodo (Todo _ 0) → hRebuilt hdr
       -- a function source's records: never a closure's history's, and every void they name born no later than the version
       RecLink link ring → functionOnly && all nodeOk (maybe [] pure (ringNext ring) <> case link of LinkChild parent → [parent]; LinkRoot _ → [])
-      RecOwed _ first → functionOnly && nodeOk first
-      RecChunkTodo _ → functionOnly
+      RecOwed own first → functionOnly && nodeOk first && (case own of OwnChunk todo → chunkTodoPlausible todo; _ → True)
+      RecChunkTodo todo → functionOnly && chunkTodoPlausible todo
       RecProcessed _ → functionOnly
       RecWanted → functionOnly
       _ → True
