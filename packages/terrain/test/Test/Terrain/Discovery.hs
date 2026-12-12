@@ -56,14 +56,17 @@ apply Replay rig = case retainedFromRecords (retainedHeader (fnRigRetained rig))
   Right retained → rig {fnRigRetained = retained}
   Left e → rig {fnRigLog = ("replay refused " <> show e) : fnRigLog rig}
 
--- | Run a trace, collecting the violations after every action.
+-- | Run a trace, collecting the violations after every action. After a drain
+-- the obligations must be gone and the knowledge must equal the oracle's.
 runTrace ∷ FnRig → [Action] → (FnRig, [String])
 runTrace rig0 = foldl step (rig0, check "start" rig0)
   where
     step (rig, bad) action =
       let rig' = apply action rig
-       in (rig', bad <> check (showAction action) rig')
-    check label rig = map ((fnSceneName (fnRigScene rig) <> ", after " <> label <> ": ") <>) (fnInvariants rig <> fnCompareKnowledge rig)
+          drained = case action of Drain _ → fnCompareDrained rig'; _ → []
+       in (rig', bad <> check (showAction action) rig' <> label (showAction action) rig' drained)
+    check name rig = label name rig (fnInvariants rig <> fnCompareKnowledge rig)
+    label name rig = map ((fnSceneName (fnRigScene rig) <> ", after " <> name <> ": ") <>)
 
 -- | The violations of a trace, including the exact comparison at its end.
 violations ∷ FnRig → [Action] → [String]
@@ -384,9 +387,10 @@ limitSpecs = describe "limits" $ do
   it "stops exactly at an exact allowance of each resource and below it" $ do
     let rig0 = newFnRig (limitsWith 64) twoOpenings
         (queued, _) = runTrace rig0 [Edit c | c ← openingA <> openingB]
-        (_, full) = batchFnRig fullAllowance queued
+        (fullRig, full) = batchFnRig fullAllowance queued
         report = case full of BatchProgress r _ → r; _ → error "expected progress"
-        outcome allow = snd (batchFnRig allow queued)
+        halt batch = case batch of BatchProgress _ h → Right h; other → Left other
+        stateOf rig = (retainedHeader (fnRigRetained rig), retainedRecords (fnRigRetained rig))
     forM_
       [ ("reads", \n → fullAllowance {allowReads = n}, reportReads report, CapacityReads)
       , ("writes", \n → fullAllowance {allowWrites = n}, reportWrites report, CapacityWrites)
@@ -394,10 +398,15 @@ limitSpecs = describe "limits" $ do
       , ("scratch bytes", \n → fullAllowance {allowScratchBytes = n}, reportScratchBytes report, CapacityScratchBytes)
       ]
       $ \(label, with, amount, resource) → do
-        -- exactly the amount the full batch used completes as the full batch did
-        (label, outcome (with amount)) `shouldBe` (label, full)
-        -- one unit less stops on that resource, or refuses naming it
-        (label, stoppedOn resource (outcome (with (amount - 1)))) `shouldBe` (label, True)
+        -- exactly the amount the full batch used ends as the full batch did, in the same state
+        let (exactRig, exact) = batchFnRig (with amount) queued
+        (label, halt exact, stateOf exactRig) `shouldBe` (label, halt full, stateOf fullRig)
+        -- one unit less stops on that resource, or refuses naming it, and the work resumes
+        -- under the full allowance to the oracle's drained knowledge
+        let (shortRig, short) = batchFnRig (with (amount - 1)) queued
+        (label, stoppedOn resource short) `shouldBe` (label, True)
+        let resumed = drainFnRig fullAllowance shortRig
+        (label, fnInvariants resumed <> fnCompareDrained resumed) `shouldBe` (label, [])
   it "refuses at the retained-byte and obligation limits and resumes once there is room" $ do
     let tinyPending = either (error . show) id (mkDiscoveryLimits baseSpec {specPendingObligations = 2})
         rig0 = newFnRig tinyPending twoOpenings
@@ -671,6 +680,24 @@ accountingSpecs = describe "accounting before the work" $ do
         reportScratchBytes (candidateReport c) `shouldBe` 1384
         reportReads (candidateReport c) `shouldSatisfy` (< 5)
       other → expectationFailure ("expected a scratch halt, got " <> show other)
+  it "advances the knowledge revision when a removal extends a known run" $ do
+    let scene = flatGround "extend a known run"
+        rig0 = newFnRig (limitsWith 64) scene
+        (known, bad) = runTrace rig0 ([Edit c | c ← [(0, 0, -3), (1, 0, -3), (1, 0, -2), (1, 0, -1)]] <> [Drain fullAllowance])
+        header = retainedHeader (fnRigRetained known)
+    bad `shouldBe` []
+    case stageRemoval (fnRigEnv known) header (fnRigProvider known) fullAllowance (mustTile 0 0 (-2)) of
+      Right (Staged c) → do
+        candidateKnowledge c `shouldBe` True
+        authKnowledge (hAuthority (candidateNext c)) `shouldNotBe` authKnowledge (candidateBase c)
+        reportNewlyKnown (candidateReport c) `shouldSatisfy` (not . null)
+      other → expectationFailure ("expected a candidate, got " <> show other)
+    -- the edit exposes a wall that was not known before, so the revision was owed.
+    let (extended, _) = runTrace known [Edit (0, 0, -2), Drain fullAllowance]
+    fnCompareDrained extended `shouldBe` []
+    -- the knowledge revision is checked like the others.
+    let atMax = header {hAuthority = (hAuthority header) {authKnowledge = Revision maxBound}}
+    stageRemoval (fnRigEnv known) atMax (fnRigProvider known) fullAllowance (mustTile 0 0 (-2)) `shouldBe` Left AuthorityOverflow
   it "refuses restored runs outside the supported range and accepts the legal limits" $ do
     let header0 = retainedHeader (newRetained (ArenaId 1))
         column = either (error . show) id (mkColumn 0 0)

@@ -22,6 +22,15 @@ spec = describe "Discovery regions" $ do
   describe "a region's knowledge equals queryCell at every cell" $
     mapM_ fixture fixtures
 
+  it "summarises a pristine buried region and a pristine sky region each as one uniform answer" $ do
+    let above = RegionCoord 5 5 1
+        below = RegionCoord 5 5 (-1)
+        rig = settleHolding [(5, 5, 1), (5, 5, -1)] cavity
+    fmap regionKnowledgeUniform (regionOf rig above) `shouldBe` Right (Just (CellKnowledge NoSolid VoidKnown))
+    fmap regionKnowledgeUniform (regionOf rig below) `shouldBe` Right (Just (CellKnowledge SolidUnknown NoVoidHere))
+    fmap (length . regionKnowledgeClasses) (regionOf rig above) `shouldBe` Right 1
+    fmap regionKnowledgeColumns (regionOf rig below) `shouldBe` Right []
+
   it "refuses answers that do not match the plan's tiles" $ do
     let rig = settle cavity
         plan = planOf rig (RegionCoord 0 0 0)
@@ -95,15 +104,28 @@ twoOpenings =
     (fnGroundScene "two openings" 8 (-3, 13) (-3, 6) 6 (fnCaveRow 0 5 2 8 <> [((5, y, 5), Nothing) | y ← [1 .. 3]]))
     ([(1, 0, z) | z ← [5 .. 7]] <> [(9, 0, z) | z ← [5 .. 7]])
 
--- | Apply a fixture's removals and drain its obligations. The rig holds the chunks of the regions the
--- window meets and of the regions across each of their faces, so that every cell of a checked region
--- can be answered.
+-- | Apply a fixture's removals and drain its obligations, failing on any violation the driver logged
+-- (a removal refused or suspended, a drain that did not finish, a state or a report out of bounds); a
+-- removal of a cell that is already air changes nothing. The rig holds
+-- the chunks of the regions the window meets and of the regions across each of their faces, so that
+-- every cell of a checked region can be answered.
 settle ∷ Fixture → FnRig
-settle (Fixture scene removals) = drainFnRig allowance (foldl (\rig cell → drainFnRig allowance (fst (editFnRig allowance cell rig))) start removals)
+settle = settleHolding []
+
+-- | 'settle', holding the chunks of the named regions and of the regions beside them as well.
+settleHolding ∷ [(Integer, Integer, Integer)] → Fixture → FnRig
+settleHolding more (Fixture scene removals) = case fnInvariants end of
+  [] → end
+  problems → error (fnSceneName scene <> ": " <> unwords problems)
   where
+    end = drainFnRig allowance (foldl edit start removals)
+    edit rig cell = case editFnRig allowance cell rig of
+      (rig', EditApplied _) → drainFnRig allowance rig'
+      (rig', EditNoOp) → rig'
+      (_, other) → error (fnSceneName scene <> ": the removal of " <> show cell <> " was not applied: " <> show other)
     allowance = allowanceOf defaultDiscoveryLimits
-    inWindow = windowRegions (fnSceneWindow scene)
-    beside = nub [(x + dx, y + dy, z + dz) | (x, y, z) ← inWindow, (dx, dy, dz) ← [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)]]
+    inWindow = windowRegions (fnSceneWindow scene) <> more
+    beside = nub [(x + dx, y + dy, z + dz) | (x, y, z) ← inWindow, (dx, dy, dz) ← [(0, 0, 0), (1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)]]
     start = newFnRigHolding beside defaultDiscoveryLimits scene
 
 -- ---------------------------------------------------------------------------

@@ -745,7 +745,7 @@ newFnRig = newFnRigHolding []
 -- | The same, holding the chunks of these regions as well.
 newFnRigHolding ∷ [Region] → DiscoveryLimits → FnScene → FnRig
 newFnRigHolding extra limits scene =
-  prepare
+  checkedSetup . prepare $
     FnRig
       { fnRigScene = scene
       , fnRigEnv = withStatedSource (fnSceneGround scene) (\source → mkFunctionEnv limits source (foldr (withChunk . groundChunk source . packedOf source) noGround regions))
@@ -761,6 +761,14 @@ newFnRigHolding extra limits scene =
       }
   where
     regions = nub (windowRegions (fnSceneWindow scene) <> extra)
+
+-- | A prepared rig whose setup failed, or whose setup reports exceed a limit, is
+-- a broken fixture: any use of it fails with the problems, so no example can
+-- read knowledge from a rig that was not prepared.
+checkedSetup ∷ FnRig → FnRig
+checkedSetup rig = case fnRigLog rig <> fnStateViolations' rig of
+  [] → rig
+  problems → error (fnSceneName (fnRigScene rig) <> ": the prepared state is not legitimate: " <> unwords problems)
 
 -- | Process every supplied chunk and drain the obligations, recording the
 -- reports.
@@ -830,12 +838,14 @@ batchFnRigP provider allow rig = case stepDiscovery (fnRigEnv rig) (retainedHead
     Right retained' → (rig {fnRigRetained = retained', fnRigReports = candidateReport c : fnRigReports rig}, BatchProgress (candidateReport c) halt)
 
 -- | Run batches until the obligations are drained, checking the state and the
--- oracle's bounds after every batch.
+-- oracle's bounds after every batch. A drain that ends with obligations left,
+-- or on a refusal or a stall, is logged as a violation.
 drainFnRig ∷ Allowance → FnRig → FnRig
 drainFnRig = drainFnWith checked
   where
     checked (BatchProgress _ _) rig = rig {fnRigLog = fnRigLog rig <> map ("during a drain: " <>) (fnStateViolations rig)}
-    checked _ rig = rig
+    checked BatchIdle rig | fnPendingOf rig == 0 = rig
+    checked other rig = rig {fnRigLog = fnRigLog rig <> ["a drain ended with " <> show (fnPendingOf rig) <> " obligations left: " <> show other]}
 
 -- | Drain, calling a hook after every batch.
 drainFnWith ∷ (Batch → FnRig → FnRig) → Allowance → FnRig → FnRig
