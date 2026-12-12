@@ -1052,6 +1052,22 @@ fnCompareKnowledge rig = concatMap check (fnInnerCells scene)
       Right (v, s) →
         [show c <> ": void known " <> show v <> " outside oracle bounds" | v /= Set.member c upperVoid && (v || Set.member c lowerVoid)]
           <> [show c <> ": solid known " <> show s <> " outside oracle bounds" | s /= Set.member c upperSolid && (s || Set.member c lowerSolid)]
+          <> fnVoidPresence id rig c
+
+-- | Whether a cell has a void, which the stated ground decides at once, whatever is known: air (a
+-- removed cell, the sky, a stated air cell) and every shaped cell has one, a full block none. An
+-- answer of 'NoVoidHere' for a cell with a void, or of an unknown or known void for a full block, is
+-- a mismatch, so no comparison reads "void not known" for both "no void" and "void unknown".
+fnVoidPresence ∷ (CellKnowledge → CellKnowledge) → FnRig → Cell3 → [String]
+fnVoidPresence f rig c@(x, y, z) = case observedValue (queryCell (fnRigEnv rig) (retainedProvider (fnRigRetained rig)) (mustTile x y z)) of
+  Left _ → []
+  Right ck →
+    let present = cellVoid (f ck) /= NoVoidHere
+     in [show c <> ": void present " <> show present <> ", stated ground " <> show stated | present /= stated]
+  where
+    stated = case statedCell (fnSceneGround (fnRigScene rig)) [(rx, ry, rz, rz + 1) | (rx, ry, rz) ← fnRigRemovals rig] c of
+      Nothing → True
+      Just (_, mask) → mask /= 15
 
 -- | Compare production knowledge with the oracle exactly; use it when the
 -- obligations are drained.
@@ -1073,3 +1089,4 @@ fnCompareDrainedWith f rig =
       Right (v, s) →
         [show c <> ": void known " <> show v <> ", oracle " <> show (Set.member c knownV) | v /= Set.member c knownV]
           <> [show c <> ": solid known " <> show s <> ", oracle " <> show (Set.member c knownS) | s /= Set.member c knownS]
+          <> fnVoidPresence f rig c
