@@ -329,9 +329,9 @@ leaveLine svc = modifySt svc $ \st → st {stateLineHead = Nothing, stateChains 
 takeUp ∷ Pass → Pass
 takeUp p = case passMark p of
   Nothing → p
-  Just (ChainBatch, _) → p {passBatchTried = False, passStaged = Set.empty, passPage = [], passNext = Just Nothing, passFloor = Nothing, passMark = Nothing}
-  Just (ChainStage r, _) → p {passStaged = Set.filter (< r) (passStaged p), passPage = [], passNext = Just Nothing, passFloor = Nothing, passMark = Nothing}
-  Just (ChainWant r, from) → p {passPage = [], passNext = Just from, passFloor = Just r, passMark = Nothing}
+  Just (ChainBatch, _) → p {passBatchTried = False, passStaged = Set.empty, passPage = [], passNext = Just Nothing, passFloor = Nothing, passMark = Nothing, passRead = Nothing}
+  Just (ChainStage r, _) → p {passStaged = Set.filter (< r) (passStaged p), passPage = [], passNext = Just Nothing, passFloor = Nothing, passMark = Nothing, passRead = Nothing}
+  Just (ChainWant r, from) → p {passPage = [], passNext = Just from, passFloor = Just r, passMark = Nothing, passRead = Nothing}
 
 -- | THE END OF AN ARENA'S CHAIN, by its close or its retirement, and of its piece in hand: its asks go with the arena's other
 -- demand ('R.RetireArena'), its analysed chunks are released (one a worker has claimed ends when the worker reports, as a claimed

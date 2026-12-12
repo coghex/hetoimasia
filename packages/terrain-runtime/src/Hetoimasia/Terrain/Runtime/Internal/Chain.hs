@@ -278,10 +278,11 @@ chainPlanValid st aid = case Map.lookup aid (stateArenas st) of
       ChainStage region → Set.member region (chainUnstaged (chainOf st aid))
       _ → True
 
--- | Whether an analysis belongs to the piece in hand: the piece it was made for, in this arena, naming its chunk.
+-- | Whether an analysis's report is the piece in hand's to keep: the piece it was made for, in this arena, naming its chunk, and
+-- not ended. Checked in the transaction that applies the report.
 analysisCurrent ∷ St → ArenaId → RegionCoord → AnalysisRec → Bool
 analysisCurrent st aid region rec = case statePiece st of
-  Just p → pieceArena p == aid && pieceAttempt p == analysisAttempt rec && region `elem` pieceNamed p
+  Just p → pieceArena p == aid && pieceAttempt p == analysisAttempt rec && region `elem` pieceNamed p && isNothing (pieceEnd p)
   Nothing → False
 
 -- | The plan of the piece in hand once it is ready ('chainReady'), over the analysed chunks it named: the staging of its chunk, or
@@ -331,8 +332,11 @@ chainStepSTM startRead svc = readSt svc >>= go . chainSteps
     go [] = pure False
     go (ReadWants aid after : rest) =
       startRead aid after >>= \case
-        -- in the transaction that pins its version: the count is the one at that version
-        True → True <$ modifyChain svc aid (\c → c {chainReadFrom = Just (after, chainWantedCount c)})
+        -- in the transaction that pins its version: the count is the one at that version, and the read is this pass's
+        True → do
+          serial ← newAttempt svc
+          modifyChain svc aid (\c → c {chainReadFrom = Just (serial, after, chainWantedCount c), chainPass = (chainPass c) {passRead = Just serial}})
+          pure True
         False → go rest
     go (step : _) = True <$ perform step
     perform = \case
@@ -359,23 +363,32 @@ chainStepSTM startRead svc = readSt svc >>= go . chainSteps
         st ← readSt svc
         forM_ (stateLineHead st) $ \h → do
           -- each pass is taken up again from its mark; the head is tried first, so its own pass passes over it
+          -- the head's try is its one try of the pass: it is off the page like any piece chosen, and passed over on a page read again
           modifySt svc (\cur → cur {stateChains = Map.map (\c → c {chainPass = takeUp (chainPass c)}) (stateChains cur)})
-          modifyChain svc (headArena h) (\c → c {chainPass = (chainPass c) {passSkip = Just (headTarget h)}})
+          modifyChain svc (headArena h) (\c → c {chainPass = (tried (headTarget h) (chainPass c)) {passSkip = Just (headTarget h)}})
           takeInHand svc (headArena h) (headTarget h) Nothing True
       Choose aid target → do
         st ← readSt svc
         let from = passPageFrom (chainPass (chainOf st aid))
         -- tried in this pass, whatever the try's end
-        modifyChain svc aid $ \c →
-          let p = chainPass c
-           in c
-                { chainPass = case target of
-                    ChainBatch → p {passBatchTried = True}
-                    ChainStage region → p {passStaged = Set.insert region (passStaged p)}
-                    ChainWant region → p {passPage = filter (/= region) (passPage p)}
-                }
+        modifyChain svc aid (\c → c {chainPass = tried target (chainPass c)})
         takeInHand svc aid target (case target of ChainWant _ → from; _ → Nothing) False
       ReadWants _ _ → pure ()
+
+-- | A piece counted as tried in its pass: off the page for a want.
+tried ∷ ChainTarget → Pass → Pass
+tried target p = case target of
+  ChainBatch → p {passBatchTried = True}
+  ChainStage region → p {passStaged = Set.insert region (passStaged p)}
+  ChainWant region → p {passPage = filter (/= region) (passPage p)}
+
+-- | Where a piece stands in its pass's order: the batch, the held chunks owed their staging, then the wanted chunks, each in the
+-- store's order.
+orderOf ∷ ChainTarget → (Int, Maybe RegionCoord)
+orderOf = \case
+  ChainBatch → (0, Nothing)
+  ChainStage region → (1, Just region)
+  ChainWant region → (2, Just region)
 
 -- | A new pass of the arena at its store's version now, with nothing tried (and its pause, as seen).
 freshPass ∷ Service → ArenaId → Bool → STM ()
@@ -444,7 +457,9 @@ endPiece svc why = do
     let aid = pieceArena p
         target = pieceTarget p
         isHead = fmap (\h → (headArena h, headTarget h)) (stateLineHead st) == Just (aid, target)
-        mark = modifyChain svc aid (\c → c {chainPass = (chainPass c) {passMark = passMark (chainPass c) <|> Just (target, pieceFrom p)}})
+        -- the pass's first piece that waits for room, in the pass's order
+        earlier new old = if orderOf (fst new) < orderOf (fst old) then new else old
+        mark = modifyChain svc aid (\c → c {chainPass = (chainPass c) {passMark = Just (maybe (target, pieceFrom p) (earlier (target, pieceFrom p)) (passMark (chainPass c)))}})
     forM_ (pieceAsks p) $ \region → applyEvent svc (R.ReleaseChunkAsk aid region)
     releaseGround svc p
     modifySt svc (\cur → cur {statePiece = Nothing, stateChainLast = Just aid})
@@ -498,13 +513,16 @@ settleHead svc aid region = do
   forM_ (stateLineHead st) $ \h →
     when (headArena h == aid && headTarget h `elem` [ChainStage region, ChainWant region]) (leaveLine svc)
 
--- | What the end of a plan of the chains that did not publish means for the piece in hand. A result that arrives for a piece that
--- has ended is dropped. 'Left' a defect to end the owner with.
-chainSlotOver ∷ Service → ArenaId → (Word64, Maybe Word64) → Done → STM (Either Text.Text ())
-chainSlotOver svc aid (_, pin) done = do
+-- | What the end of a plan of the chains that did not publish means for the piece in hand, applied only to the piece that started
+-- it, still in hand and not ended, checked in this transaction: a result for a piece that has ended, or whose end is recorded
+-- (an ask dropped while the plan ran), is dropped whole, the cause @recordCause@ would record (a pause, pressure, maintenance)
+-- included, and the recorded end stands. The slot starts no other plan of the chains until this one is over, so the piece in hand
+-- of the arena is the one the plan was granted for. 'Left' a defect to end the owner with.
+chainSlotOver ∷ Service → ArenaId → (Word64, Maybe Word64) → STM () → Done → STM (Either Text.Text ())
+chainSlotOver svc aid (_, pin) recordCause done = do
   st ← readSt svc
   case statePiece st of
-    Just p | pieceArena p == aid → case done of
+    Just p | pieceArena p == aid, isNothing (pieceEnd p) → recordCause >> case done of
       -- the plan was made against another version, or waits for maintenance first: it is planned again in hand
       Remake → pure (Right ())
       MaintenanceFirst → pure (Right ())
@@ -546,25 +564,27 @@ chainSlotOver svc aid (_, pin) done = do
     setPiece p = modifySt svc (\cur → cur {statePiece = Just p})
 
 -- | The chain's read of a page of the wanted chunks delivered it, to the pass that started it: the page known now, less the chunks
--- before the pass's floor, and the pass's next page after its last unless it reached the store's last. A read for a pass that has
--- started again from elsewhere is dropped. The store held as many as its count said at the version the read pinned, so a read
+-- before the pass's floor and the head tried when the line moved, and the pass's next page after its last unless it reached the
+-- store's last. Only the pass that started the read takes its page: a read for a pass that has started again, or been taken up
+-- again, is dropped. The store held as many as its count said at the version the read pinned, so a read
 -- from the first that finds none while that count says some is a defect.
 chainWantedRead ∷ Service → ArenaId → D.WantedPage → STM ()
 chainWantedRead svc aid page = do
   st ← readSt svc
   let c0 = chainOf st aid
       p0 = chainPass c0
-  forM_ (chainReadFrom c0) $ \(from, counted) → do
+  forM_ (chainReadFrom c0) $ \(serial, from, counted) → do
     modifyChain svc aid (\c → c {chainReadFrom = Nothing})
-    when (passNext p0 == Just from && null (passPage p0)) $ do
+    when (passRead p0 == Just serial && passNext p0 == Just from && null (passPage p0)) $ do
       modifyChain svc aid $ \c →
         c
           { chainPass =
               p0
-                { passPage = maybe id (\floor' → filter (>= floor')) (passFloor p0) (D.wantedChunks page)
+                { passPage = filter (\r → passSkip p0 /= Just (ChainWant r)) (maybe id (\floor' → filter (>= floor')) (passFloor p0) (D.wantedChunks page))
                 , passPageFrom = from
                 , passNext = Just <$> D.wantedAfter page
                 , passFloor = Nothing
+                , passRead = Nothing
                 }
           }
       when (isNothing from && null (D.wantedChunks page) && counted > 0) $
@@ -581,7 +601,8 @@ chainReadEnded ∷ Service → ArenaId → Bool → STM ()
 chainReadEnded svc aid refused = do
   st ← readSt svc
   let c0 = chainOf st aid
-  forM_ (chainReadFrom c0) $ \(from, _) → do
+  forM_ (chainReadFrom c0) $ \(serial, _, _) → do
     modifyChain svc aid (\c → c {chainReadFrom = Nothing})
-    when (refused && passNext (chainPass c0) == Just from) $
-      modifyChain svc aid (\c → c {chainPass = (chainPass c) {passPage = [], passNext = Nothing}})
+    -- only the pass that started the read: one started afresh or taken up again since reads its own
+    when (passRead (chainPass c0) == Just serial) $
+      modifyChain svc aid (\c → c {chainPass = (if refused then (chainPass c) {passPage = [], passNext = Nothing} else chainPass c) {passRead = Nothing}})

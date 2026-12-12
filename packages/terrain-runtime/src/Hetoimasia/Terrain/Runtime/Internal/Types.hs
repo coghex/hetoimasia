@@ -1534,9 +1534,9 @@ data Chain = Chain
   , chainPass ∷ !Pass
   , -- | The arena's pause has been seen: its pass starts afresh when the pause ends, whatever ended it.
     chainPauseSeen ∷ !Bool
-  , -- | The read of a page of wanted chunks in flight: the region it reads after ('Nothing': from the first), and how many wanted
-    -- chunks the store held at the version it pinned.
-    chainReadFrom ∷ !(Maybe (Maybe RegionCoord, Int))
+  , -- | The read of a page of wanted chunks in flight: its serial, the region it reads after ('Nothing': from the first), and how
+    -- many wanted chunks the store held at the version it pinned. Only the pass that started it ('passRead') takes its result.
+    chainReadFrom ∷ !(Maybe (Word64, Maybe RegionCoord, Int))
   }
 
 -- | A function arena's chain at its open: nothing held, nothing wanted (a new store records no want), a pass at version 0.
@@ -1565,13 +1565,17 @@ data Pass = Pass
     passFloor ∷ !(Maybe RegionCoord)
   , -- | The first piece of the pass that waits for room, refused or held back, with the page it was read in for a want.
     passMark ∷ !(Maybe (ChainTarget, Maybe RegionCoord))
-  , -- | The head of the line, tried when the line moved: tried in this pass, so it is passed over when the pass reaches it.
+  , -- | The head of the line, tried when the line moved: tried in this pass, so it is passed over when the pass reaches it, a
+    -- page read again included.
     passSkip ∷ !(Maybe ChainTarget)
+  , -- | The serial of the read of wanted chunks this pass started and waits for. A new pass, or one taken up again, has none, so
+    -- a read started before it is not its reading of what the store records, and its result is dropped.
+    passRead ∷ !(Maybe Word64)
   }
 
 -- | A pass at a store version, with nothing tried.
 newPass ∷ Word64 → Pass
-newPass version = Pass version Nothing False Set.empty [] Nothing (Just Nothing) Nothing Nothing Nothing
+newPass version = Pass version Nothing False Set.empty [] Nothing (Just Nothing) Nothing Nothing Nothing Nothing
 
 -- | What a piece of the chain's work is for.
 data ChainTarget

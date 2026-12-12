@@ -116,7 +116,7 @@ import qualified Hetoimasia.Terrain.Runtime.Backed.Txn as Txn
 import qualified Hetoimasia.Terrain.Runtime.Backed.WriteProbe as WriteProbe
 import Hetoimasia.Terrain.Palette (Palette, PaletteError, emptyPalette, internMaterial, internSourceMaterials)
 import Hetoimasia.Terrain.Generated (generatedMaterials)
-import Hetoimasia.Terrain.Runtime.Internal.Chain (chainPlanValid, chainPlanner, chainReady, wantedPageSize)
+import Hetoimasia.Terrain.Runtime.Internal.Chain (chainPlanValid, chainPlanner, chainReadEnded, chainReady, chainWantedRead, wantedPageSize)
 import Hetoimasia.Terrain.Runtime.Internal.Core
 import Hetoimasia.Terrain.Runtime.Receipt (maxReceiptEntries)
 import Hetoimasia.Terrain.Runtime.Internal.Types hiding (OwnerPhase (..))
@@ -898,6 +898,21 @@ stepGatherTask svc key deliver = do
               (GatherRequest rid, Nothing) → releaseOrphanedSTM svc rid
               (GatherJob _, Nothing) → pure ()
               (GatherChain _, Nothing) → pure ()
+            -- A CHAIN'S READ OF THE WANTED CHUNKS is applied here, in the transaction that ends the read, to the pass that started
+            -- it: no state between shows the read over and its page not yet the pass's. A failed read's cause is recorded as any
+            -- read's (pressure, a pause); a defect is the owner's to fail on.
+            case (key, result) of
+              (GatherChain a, GatheredWanted page) → chainWantedRead svc a page
+              (GatherChain a, GatheredFailed handling) → case handling of
+                -- storage pressure, a gate: the read starts again once the pressure gate that holds every read opens
+                HandleRetryLater _ → notePressure svc >> chainReadEnded svc a False
+                -- a pause, a gate: the pass starts afresh once it ends
+                HandlePause condition fault → pauseArena svc a condition fault >> chainReadEnded svc a False
+                HandlePausedFor _ → chainReadEnded svc a False
+                HandleDefect _ → pure ()
+                _ → chainReadEnded svc a True
+              (GatherChain a, GatheredNothing) → chainReadEnded svc a False
+              _ → pure ()
             markFreed svc
           deliver result `finally` (forM_ delivering (\(rid, _) → atomically (endDelivery rid)) >> when holdsGrant (atomically (modifySt svc (\s' → s' {stateDeliveryGrants = stateDeliveryGrants s' - 1}) >> modifyTVar' (serviceEditBank svc) (releaseCredit (gatherGrant task)) >> markFreed svc)))
   where

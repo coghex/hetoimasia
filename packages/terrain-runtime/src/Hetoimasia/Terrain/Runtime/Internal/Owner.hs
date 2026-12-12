@@ -999,18 +999,12 @@ publishChunk svc key@(aid, region) = do
 -- | What a finished gather gives its owner: a request's staging, or a load job's work.
 delivered ∷ Service → GatherFor → Gathered → IO ()
 delivered svc key gathered = (case key of GatherRequest rid → probe svc (PointGathered rid); _ → pure ()) >> case (key, gathered) of
-  -- A CHAIN'S READ OF THE WANTED CHUNKS: what it found is the chain's to choose from; a read that failed is recorded as any
-  -- read's failure is (a pause for its cause), and the chain tries again once the state changes
-  (GatherChain aid, GatheredWanted page) → atomically (chainWantedRead svc aid page)
-  (GatherChain aid, GatheredFailed handling) → case handling of
-    -- storage pressure, a gate: the read is started again once the pressure gate that holds every read opens
-    HandleRetryLater _ → atomically (notePressure svc >> chainReadEnded svc aid False)
-    -- a pause, a gate: the pass starts afresh once it ends
-    HandlePause condition fault → atomically (pauseArena svc aid condition fault >> chainReadEnded svc aid False)
-    HandlePausedFor _ → atomically (chainReadEnded svc aid False)
-    HandleDefect why → failWith svc (OwnerDefect why) []
-    _ → atomically (chainReadEnded svc aid True)
-  (GatherChain aid, GatheredNothing) → atomically (chainReadEnded svc aid False)
+  -- A CHAIN'S READ OF THE WANTED CHUNKS: applied to its pass in the transaction that ended the read ('Backed'); a defect is the
+  -- owner's to fail on
+  (GatherChain _, GatheredWanted _) → pure ()
+  (GatherChain _, GatheredFailed (HandleDefect why)) → failWith svc (OwnerDefect why) []
+  (GatherChain _, GatheredFailed _) → pure ()
+  (GatherChain _, GatheredNothing) → pure ()
   (GatherChain aid, _) → failWith svc (OwnerDefect (Text.pack ("a chain's read of the wanted chunks answered something else: " <> show aid))) []
   (_, GatheredWanted _) → failWith svc (OwnerDefect "a read that was not a chain's answered the wanted chunks") []
   (_, GatheredNothing) → case key of
@@ -2008,14 +2002,25 @@ slotOver svc task done = do
     -- is the arena's, and goes with it. Its slot and credits are already released, its analyses dropped above, and its chain and
     -- piece ended with the arena.
     (SlotDiscovery, _) | retired → pure ()
-    -- A PLAN OF A FUNCTION ARENA'S REVEAL CHAIN that did not publish: what it means is the chain's, after the cause of a refusal
-    -- has been recorded as any transaction's (a pause, pressure, maintenance first)
+    -- A PLAN OF A FUNCTION ARENA'S REVEAL CHAIN that did not publish: what it means is the chain's, applied only to the piece that
+    -- started it while that piece is in hand and not ended, checked in the transaction that applies it, with the cause of a
+    -- refusal recorded as any transaction's (a pause, pressure, maintenance first) in that same transaction. A result for a piece
+    -- that has ended is dropped whole. A defect is the service's, whatever became of the piece.
+    (SlotDiscovery, Aborted HandleSerialize) | chain → aborted aid (slotWork task) HandleSerialize
+    (SlotDiscovery, Aborted (HandleDefect why)) | chain → aborted aid (slotWork task) (HandleDefect why)
     (SlotDiscovery, _) | chain → do
-      case done of
-        MaintenanceFirst → needsMaintenance
-        Aborted handling → aborted aid (slotWork task) handling
-        _ → pure ()
-      atomically (chainSlotOver svc aid (slotBasis task) done) >>= either (\why → failWith svc (OwnerDefect why) [("arena", Text.pack (show aid))]) pure
+      let recordCause = case done of
+            MaintenanceFirst → markMaintenance
+            Aborted (HandlePause condition fault) → pauseArena svc aid condition fault
+            Aborted (HandleRetryLater _) → notePressure svc
+            Aborted (HandleWaitReclaim _ _) → markMaintenance
+            Aborted HandleExhausted → modifySt svc $ \s → case Map.lookup aid (stateArenas s) of
+              Just arena → s {stateInternalIdle = foldr (\k → Map.insert (aid, k) (storeVersion (arenaStore arena), oldestPin (arenaStore arena))) (stateInternalIdle s) [SlotDiscovery, SlotReclaim, SlotAbandon]}
+              Nothing → s
+            -- the others record nothing for work that is not a removal
+            _ → pure ()
+          markMaintenance = modifySt svc (\s → s {stateNeedsMaintenance = Set.insert aid (stateNeedsMaintenance s)})
+      atomically (chainSlotOver svc aid (slotBasis task) recordCause done) >>= either (\why → failWith svc (OwnerDefect why) [("arena", Text.pack (show aid))]) pure
     (_, NeedsChunk region) → failWith svc (OwnerDefect (Text.pack ("a plan that reads no chunk needed one: " <> show region))) []
     (_, Drained) → pure ()
     (_, Remake) → pure ()
