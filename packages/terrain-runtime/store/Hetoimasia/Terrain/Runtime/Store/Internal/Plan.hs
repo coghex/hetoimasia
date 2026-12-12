@@ -89,6 +89,7 @@ module Hetoimasia.Terrain.Runtime.Store.Internal.Plan
   , deltaOf
   , planDelta
   , planDeltaWith
+  , storableDeltaWith
   , planDeltaPinned
   , planDeltaMarking
   , planReclaimWith
@@ -1266,9 +1267,14 @@ nextAuthority (Authority arena (Revision c) (Revision k) (Revision s)) terrain k
   Just (Authority arena (Revision c') (Revision k') (Revision s'))
 
 -- | Whether this format can hold one write of a delta: its key, and the record it writes. A deletion under a key this format has
--- no kind for is refused as a write is.
+-- no kind for is refused as a write is, and a record of a form it has none for is refused by its form before it is encoded.
 storableDelta ∷ Palette → (RecordKey, Maybe Record) → Bool
-storableDelta palette (key, mr) = storableKey key && maybe True (storableRecord palette) mr
+storableDelta palette = storableDeltaWith (storableRecord palette)
+
+-- | 'storableDelta' with the check that encodes a record given: the check is reached only for a key this format has and a record
+-- of a form it has.
+storableDeltaWith ∷ (Record → Bool) → (RecordKey, Maybe Record) → Bool
+storableDeltaWith encodes (key, mr) = storableKey key && maybe True (\r → storableForm r && encodes r) mr
 
 -- | Whether the history a delta leads to can hold what one of its writes names that only a closure makes.
 madeHere ∷ Header → (RecordKey, Maybe Record) → Bool

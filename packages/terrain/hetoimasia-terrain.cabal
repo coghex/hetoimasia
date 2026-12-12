@@ -121,6 +121,7 @@ test-suite terrain-tests
         Test.Terrain.Discovery
         Test.Terrain.DiscoveryHarness
         Test.Terrain.DiscoveryChunks
+        Test.Terrain.DiscoveryReveal
         Test.Terrain.DiscoveryNarrowing
         Test.Terrain.DiscoveryClosure
         Test.Terrain.DiscoveryFunction

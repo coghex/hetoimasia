@@ -71,8 +71,13 @@
 -- was wanted; any other chunk stores nothing. Its obligation, in the queue edits use, compares each face it shares with a chunk
 -- processed before it where both open, joining hidden pockets that connect across it and making known a hidden one that meets a
 -- known one (known space is never joined), and then settles each of its pockets that opens onto an unprocessed chunk above or
--- below: a known one makes that chunk wanted ('KeyWanted'). Only the untouched ground's pocket answers decide which pockets
--- connect. 'queryChunk' and 'queryWanted' read those records. The package README states the contract.
+-- below: a known one makes that chunk wanted ('KeyWanted'), and a hidden one remembers the ask in its link record ('Ring').
+-- Only the untouched ground's pocket answers decide which pockets connect. 'queryChunk' and 'queryWanted' read those records.
+--
+-- Over a function source each link record of a hidden class names the next of its class, so a class's records form one ring
+-- ('RecLink'). The obligation whose step makes a class known puts its ring on a list of members owed a visit ('RecOwed'), and
+-- stays queued until the list is empty; a visit writes the wants its member remembered and takes it off the list. The package
+-- README states the contract.
 --
 -- = The forest
 --
@@ -353,6 +358,15 @@ module Hetoimasia.Terrain.Discovery
   , RecordKey (..)
   , Record (..)
   , Root (..)
+  , Link (..)
+  , Ring (..)
+  , noRing
+  , askUp
+  , askDown
+  , linkOf
+  , linkRecord
+  , Own (..)
+  , obligationOf
   , Todo (..)
   , edgeCount
   , ChunkTodo (..)

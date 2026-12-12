@@ -4,7 +4,34 @@
 -- Every expected answer is stated from the ground the example's function describes ("Test.Terrain.GeneratedFixtures") or from
 -- the suite's independent portal oracle ("Test.Terrain.ConnectivityOracle"), never read back from the model. Every function fails
 -- for each chunk its example does not supply. The examples assert outcomes, never an order, a time or a step count.
-module Test.Terrain.DiscoveryChunks (spec) where
+module Test.Terrain.DiscoveryChunks
+  ( spec
+
+    -- * The helpers the examples of hidden space that becomes known share ("Test.Terrain.DiscoveryReveal")
+  , Region
+  , regionAt
+  , limitsWith
+  , batchOf
+  , envsOf
+  , envsWith
+  , pocketsOf
+  , fresh
+  , prov
+  , hdr
+  , allowed
+  , applied
+  , staged
+  , process
+  , stepOnce
+  , drain
+  , processAll
+  , voidAt
+  , classAt
+  , stateOf
+  , wantedOf
+  , caves
+  , padded
+  ) where
 
 import Control.Monad (forM_)
 import Data.Either (isRight)
