@@ -103,6 +103,9 @@ module Test.Terrain.DiscoveryHarness
   , editFnRig
   , editFnRigP
   , editFnRigChecked
+  , editFnRigUnchecked
+  , drainFnRigUnchecked
+  , fnCheckedState
   , batchFnRigChecked
   , batchFnRig
   , batchFnRigP
@@ -768,14 +771,22 @@ newFnRigHolding extra limits scene =
   where
     regions = nub (windowRegions (fnSceneWindow scene) <> extra)
 
--- | A prepared rig whose state is not legitimate, or whose setup reports exceed a limit, is a
--- violation.
+-- | A prepared rig whose state is not legitimate, whose setup reports exceed a limit, or whose
+-- knowledge is not the oracle's, is a violation.
 checkedSetup ∷ FnRig → FnRig
-checkedSetup rig = case fnInvariants rig of
+checkedSetup rig = case fnInvariants rig <> fnCompareDrained rig of
   [] → rig
   problems → violation rig ("the prepared state is not legitimate: " <> unwords problems)
 
--- | An outcome a rig operation must not have: the setup or a drain that does not finish, an edit
+-- | The state an operation left: it must hold the invariants and the stated limits, and lie within
+-- the oracle's bounds, or the operation is a violation.
+fnCheckedState ∷ String → FnRig → FnRig
+fnCheckedState what rig = case fnStateViolations rig of
+  [] → rig
+  problems → violation rig ("after " <> what <> ": " <> unwords problems)
+
+-- | An outcome a rig operation must not have: a state outside the invariants, the stated limits or
+-- the oracle's bounds after an edit or a batch, the setup or a drain that does not finish, an edit
 -- whose outcome the stated ground does not lead to expect, a batch that is idle with work queued, a
 -- drain that does not end in the oracle's knowledge. It fails the example at once, so no example can
 -- go on past one, or need to look for it.
@@ -808,7 +819,7 @@ prepare rig0 = settle (foldl process rig0 (fnRigRegions rig0)) (100000 ∷ Int)
 fnRigProvider ∷ FnRig → Provider
 fnRigProvider rig = delayedProvider (fnRigDelay rig) (retainedProvider (fnRigRetained rig))
 
--- | Stage and apply the removal of a cell.
+-- | Stage and apply the removal of a cell; an applied removal's state is checked ('fnCheckedState').
 editFnRig ∷ Allowance → Cell3 → FnRig → (FnRig, EditKind)
 editFnRig allow cell rig = editFnRigP (fnRigProvider rig) allow cell rig
 
@@ -827,9 +838,19 @@ batchFnRigChecked allow rig = case batchFnRig allow rig of
   (_, batch@(BatchStalled _)) → violation rig ("a batch ended " <> show batch)
   done → done
 
--- | The same through an explicit provider (a bounded window, a counted one).
+-- | The same through an explicit provider (a bounded window, a counted one). The check runs before
+-- the pair is built, so it fails even an example that reads only the outcome.
 editFnRigP ∷ Provider → Allowance → Cell3 → FnRig → (FnRig, EditKind)
-editFnRigP provider allow cell rig =
+editFnRigP provider allow cell rig = case editRaw provider allow cell rig of
+  (rig', kind@(EditApplied _)) → let checked = fnCheckedState ("the removal of " <> show cell) rig' in checked `seq` (checked, kind)
+  other → other
+
+-- | 'editFnRig' without the state check, for a measurement of the library's work alone.
+editFnRigUnchecked ∷ Allowance → Cell3 → FnRig → FnRig
+editFnRigUnchecked allow cell rig = fst (editRaw (fnRigProvider rig) allow cell rig)
+
+editRaw ∷ Provider → Allowance → Cell3 → FnRig → (FnRig, EditKind)
+editRaw provider allow cell rig =
   case stageRemoval (fnRigEnv rig) header provider allow (mustTile3 cell) of
     Left refusal → (rig, EditRefused refusal)
     Right NoChange
@@ -856,13 +877,18 @@ editFnRigP provider allow cell rig =
     mustTile3 (x, y, z) = mustTile x y z
     solid = statedCell (fnSceneGround (fnRigScene rig)) [(x, y, z, z + 1) | (x, y, z) ← fnRigRemovals rig] cell /= Nothing
 
--- | Run one discovery batch and apply its candidate.
+-- | Run one discovery batch and apply its candidate; a batch's state is checked ('fnCheckedState').
 batchFnRig ∷ Allowance → FnRig → (FnRig, Batch)
 batchFnRig allow rig = batchFnRigP (fnRigProvider rig) allow rig
 
--- | The same through an explicit provider.
+-- | The same through an explicit provider. The check runs before the pair is built.
 batchFnRigP ∷ Provider → Allowance → FnRig → (FnRig, Batch)
-batchFnRigP provider allow rig = case stepDiscovery (fnRigEnv rig) (retainedHeader (fnRigRetained rig)) provider allow of
+batchFnRigP provider allow rig = case batchRaw provider allow rig of
+  (rig', batch@(BatchProgress _ _)) → let checked = fnCheckedState "a batch" rig' in checked `seq` (checked, batch)
+  other → other
+
+batchRaw ∷ Provider → Allowance → FnRig → (FnRig, Batch)
+batchRaw provider allow rig = case stepDiscovery (fnRigEnv rig) (retainedHeader (fnRigRetained rig)) provider allow of
   Left refusal → (rig, BatchRefused refusal)
   Right Idle
     | fnPendingOf rig == 0 → (rig, BatchIdle)
@@ -872,19 +898,28 @@ batchFnRigP provider allow rig = case stepDiscovery (fnRigEnv rig) (retainedHead
     Left e → violation rig ("a batch: apply refused " <> show e)
     Right retained' → (rig {fnRigRetained = retained', fnRigReports = candidateReport c : fnRigReports rig}, BatchProgress (candidateReport c) halt)
 
--- | Run batches until the obligations are drained. After every batch the state and the oracle's
--- bounds are checked, and at the end the knowledge must equal the oracle's exactly; a failure of
--- either, or a drain that ends on a refusal or a stall, is a violation.
+-- | Run batches until the obligations are drained; every batch checks its own state, and at the end
+-- the knowledge must equal the oracle's exactly. A failure of either, or a drain that ends on a
+-- refusal or a stall, is a violation.
 drainFnRig ∷ Allowance → FnRig → FnRig
 drainFnRig = drainFnWith checked
   where
-    checked (BatchProgress _ _) rig = case fnStateViolations rig of
-      [] → rig
-      problems → violation rig ("during a drain: " <> unwords problems)
+    checked (BatchProgress _ _) rig = rig
     checked BatchIdle rig = case fnCompareDrained rig of
       [] → rig
       problems → violation rig ("at the end of a drain: " <> unwords problems)
     checked other rig = violation rig ("a drain ended with " <> show (fnPendingOf rig) <> " obligations left: " <> show other)
+
+-- | Drain without any check of the state, for a measurement of the library's work alone: it is
+-- still a violation unless the queue ends empty.
+drainFnRigUnchecked ∷ Allowance → FnRig → FnRig
+drainFnRigUnchecked allow = go (100000 ∷ Int)
+  where
+    go 0 rig = violation rig "a drain did not finish"
+    go n rig = case batchRaw (fnRigProvider rig) allow rig of
+      (rig', BatchProgress _ _) → go (n - 1) rig'
+      (rig', BatchIdle) → rig'
+      (_, other) → violation rig ("a drain ended with " <> show (fnPendingOf rig) <> " obligations left: " <> show other)
 
 -- | Drain, calling a hook after every batch.
 drainFnWith ∷ (Batch → FnRig → FnRig) → Allowance → FnRig → FnRig
@@ -963,6 +998,7 @@ fnInvariants rig =
       | reportUpdates r > max 1 (limitBatchUpdates limits)
           || reportWrites r > limitDeltaRecords limits
           || reportReads r > limitInspectedRecords limits
+          || reportAttemptedReads r > limitInspectedRecords limits
           || reportDeltaBytes r > limitDeltaBytes limits
           || reportScratchBytes r > limitScratchBytes limits
       ]
