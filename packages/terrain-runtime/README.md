@@ -997,9 +997,10 @@ A client, such as the later storage backend, holds a `Store` value, plans throug
 names, and reports outcomes:
 
 ```haskell
-plan <- planRemoval env store window tile      -- or planDiscovery, planMaintenance
+plan <- planRemoval env store window tile      -- or planDiscovery, planMaintenance, planChunk
 case plan of
   Pending page  -> fetch it, addPage it to the window, plan again
+  ChunkNeeded r -> supply chunk r's ground to the env, plan again (a function source)
   Planned p     -> admit p store            -- one active transaction, claims its pages
                    -- write planPages p; report dispatchWrite / completeWrite
                    -- publish tid store      (the owner's decision) or abortTransaction
@@ -1028,6 +1029,21 @@ maintenance its chunk) or waits for a reader's release and maintenance (`DiskFul
 `BlockedByReader` result names the reader), or is the typed refusal of a store beyond its format (`TreeTooTall`).
 `Hetoimasia.Terrain.Runtime.Store` documents the same loop beside `Pending`; the suites drive it as a caller
 does (`fillRetry`).
+
+**A function source's chunks (WGS-24).** `planChunk env store window region` plans what the kernel's `stageChunk`
+stages for the chunk: one candidate in one transaction, the chunk's processed record and what goes with it (its
+want dropped, its obligation), at most three record writes (`discoveryUnitWrites`). It changes no cell, writes no region
+mark and keeps the content revision. A chunk with nothing to record (`ChunkUnchanged`: solid rock nobody asked
+for, or open air) is `NoWork`. A chunk over a recipe environment is `Refused (Invalid ChunkOverRecipe)`: only a
+function source has chunks. `planDiscovery` over a function source plans the kernel's batch, its unit at most the
+same three writes, and both are proved inside the bounds of a unit of discovery (`discoveryUnitWindowPages`,
+`discoveryUnitPagesWritten`, `minimumDiscoveryUnitRam`). A plan that needs a chunk the environment does not
+supply, the chunk itself or a processed neighbour whose ground a comparison reads, answers `ChunkNeeded region`
+naming it: nothing is planned, and the store and the window are unchanged. This is one rule, made where a
+suspended lookup becomes a result, for every plan. Planned again with the chunk supplied, the plan gives what it
+gives from the start. The protocol driver treats it as the defect `ChunkUnsupplied`, since the planners it runs
+read a recipe. The queries (`queryChunk`, `queryWanted`, `queryCell`, ...) read the records through the window's
+provider: exact lookup and next-after-key answer as the model does, across the boundaries between kinds.
 
 **The loose list has a caller rule too.** A page a plan replaces in the allocator or retirement trees returns to the
 root set's loose list, which is capped (`looseCap`, 1,024). Maintenance drains it before it frees any page: a list above its
@@ -1083,7 +1099,7 @@ limit (what the worst explicit edit, `removalWindowPages`, leaves beside its `re
 deepest trees, at the measured page and probe costs below); the probe figures are counted from the pages written
 (`minimumRemovalPages`, 240 for the ten writes of `maxEditWrites`: a removal's 7 and the count of its region, a narrowing's 8 and one, a replacement's 8 and the counts of its two regions; the discovery unit's `discoveryUnitPagesWritten`, 121). The facts are RAM, in the plan's
 charge as a retained continuation (held PACKED, the encoded key and value as two compact byte arrays, and charged from what is held plus 128 bytes an entry: at most
-289 bytes a fact, 57,511 B for an edit's 199 reads and 38,148 B for a unit's 132, under
+304 bytes a fact, 60,496 B for an edit's 199 reads and 40,128 B for a unit's 132, under
 `maxReadFactBytes`; past it the shrinkable `TxnRamExceeded`), and the feasibility proofs count them. They are for the
 retries of ONE plan, and a window of another version drops them. The cost of the rule is one more checkpoint (and one
 replay of staging from the facts) when a read phase held more than the residue. The read-only queries (`queryCell`,
@@ -1114,15 +1130,15 @@ has its sign bit flipped) so that the byte order of a key is its logical order.
 | 4092 | 4 | CRC32C of bytes 0 to 4,091 (Castagnoli, reflected polynomial `0x82F63B78`, initial and final `0xFFFFFFFF`) |
 
 Leaf entries are `keyLen(1) valueLen(1) key value` (key 8 to 64 bytes, value at most
-64, 15 bytes an entry at least); internal entries are `keyLen(1) key childPage(8) childCrc(4)` (at most 77 bytes, so at most 52 children a page; a 24-byte key leaves room for 109); the size of an internal entry is defined once, `innerKeyBytes` in `Page.hs`, and every sizing decision (split, merge, redistribution, the accounting of a node, the page decoder) uses it, the key being the least key
+72, `maxValueBytes`, D-19 as amended; 15 bytes an entry at least); internal entries are `keyLen(1) key childPage(8) childCrc(4)` (at most 77 bytes, so at most 52 children a page; a 24-byte key leaves room for 109); the size of an internal entry is defined once, `innerKeyBytes` in `Page.hs`, and every sizing decision (split, merge, redistribution, the accounting of a node, the page decoder) uses it, the key being the least key
 the child may hold; a list is the eight-byte version of the retirement entry that
 names it, then a strictly increasing run of eight-byte page numbers (at most 505). The records of each tree:
 
 | Tree | Key | Value |
 | --- | --- | --- |
 | runs | column x(8) y(8), lower level(8): 24 | upper level(8), a tag naming what the run does to its levels, the tag's payload and, when the levels keep a void the key does not imply, that void's node key; at most 64 bytes. Tag `0` air (9 bytes), `1` and a mask(1), 1 to 15 (10), `2` and the palette's packed cell(3): one exact solid, `3` nothing, the run only names the void |
-| links | `0` tile(24) and three optional parameters `present(1) coord(8)` (52), `1` column(16) level(8) (25) for an air run's void, `2` column(16) level(8) (25) for a narrowed cell's void, `3` revision(8) tile(24) for a void born by a replacement, or `4` revision(8) tile(24) known(1) for a class a closure made, or `5` region(24) level(1) y(1) x(1) for a pocket of a function source's chunk, named by its region and its first cell; every key padded with zeros to 52 | `0` size(8) known(1), or `1` parent node key |
-| todo | sequence(8) | tile(24) done(1), `done` at most 6; 0 is an obligation a closure finished |
+| links | `0` tile(24) and three optional parameters `present(1) coord(8)` (52), `1` column(16) level(8) (25) for an air run's void, `2` column(16) level(8) (25) for a narrowed cell's void, `3` revision(8) tile(24) for a void born by a replacement, or `4` revision(8) tile(24) known(1) for a class a closure made, or `5` region(24) level(1) y(1) x(1) for a pocket of a function source's chunk, named by its region and its first cell; `6` region(24) for a chunk recorded as processed, `7` region(24) for a chunk wanted; every key padded with zeros to 52 | a node: `0` size(8) known(1), or `1` parent node key; over a function source, a root or child that names a next or carries an ask: `2` size(8) known(1) ask(1) next (11 to 44), or `3` parent ask(1) next (27 to 68); the names in these two forms are unpadded (25 bytes a run or cell node, 28 a pocket, 33 a born node), a next may be absent and an ask (1 up, 2 down) is carried only by a pocket; a link with no next and no ask is the plain `0` or `1` in today's bytes. A processed chunk: the faces its pockets open on(1), below 64; a wanted chunk: `0` |
+| todo | sequence(8) | tile(24) done(1), `done` at most 6; 0 is an obligation a closure finished (25 bytes). A function source's: `1` region(24) faces(1) left(1) at(2), a chunk obligation, faces never 0 (29); an obligation holding owed members, its first unpadded: `2` tile(24) done(1) first, an edit's (51 to 59), `3` and the chunk obligation's 28 bytes then first (54 to 62), or `4` first, finished (26 to 34) |
 | free | start page(8) | length(8), at least 1 |
 | order | a boundary: kind and axis(1) coordinate(8) | the number of records that name it(8), at least 1 |
 | order | `0x08` a group of area shapes(3) and five zeros, or `0x09` an area's place in the order by neighbourhood (61) | a count(8); the area's upper end(24) |
@@ -1132,7 +1148,8 @@ names it, then a strictly increasing run of eight-byte page numbers (at most 505
 | retire | `0x00` and the version that replaced the pages(8), or `0xFF` and a retired page number(8): both 9 bytes | list page(8) count(2) done(2), `done` below `count`; or the version of the entry that owns the page(8) |
 
 **The key table: every tree, every kind of key, its length and first byte** (printed by the suite's `Keys` example from the
-encoders, never typed here). One key length for each of these five trees; the kinds of a tree never share a first byte or a length, and a region's mark is the last key of the links tree.
+encoders, never typed here; the processed and wanted chunks' rows are checked from the encoders by the round trip of
+"a function source's records in the store"). One key length for each of these five trees; the kinds of a tree never share a first byte or a length, and a region's mark is the last key of the links tree.
 
 | Tree | Kind | Length | First byte |
 | --- | --- | --- | --- |
@@ -1142,6 +1159,8 @@ encoders, never typed here). One key length for each of these five trees; the ki
 | links | cell node | 52 (padded with zeros) | `0x02` |
 | links | born node | 52 | `0x03` |
 | links | pocket | 52 (padded with zeros) | `0x05` |
+| links | processed chunk | 52 (padded with zeros) | `0x06` |
+| links | wanted chunk | 52 (padded with zeros) | `0x07` |
 | links | region mark | 52 (padded with zeros) | `0xFF` |
 | todo | sequence | 8 | the number's own first byte |
 | free | extent | 8 | the number's own first byte |
@@ -1194,6 +1213,16 @@ resolved against the source material of the level it is asked at, so a run of on
 of different values are legal and a level can be a run of its own, so a column can hold one run for each level; touching runs with the
 same cell and the same void never exist, and a run may cross the boundaries of regions. A floor lookup answers the run with its value, and the read facts of a plan keep it (the run's lower end and
 its encoded value, at most 72 bytes).
+
+**A function source's records** are held too: a chunk recorded as processed (`RecProcessed`, the faces its pockets open on), a
+chunk wanted (`RecWanted`), a processed chunk's obligation (`RecChunkTodo`), a link that names the next member of its class's ring
+or carries an ask (`RecLink`), and an obligation that holds a list of members owed a visit (`RecOwed`, over an edit's, a chunk's or a
+finished obligation). The processed and wanted chunks are keys of the links tree after every node's and before a region's mark, so
+the next-after-key lookup crosses from one kind to the next as the model's key order does, and an exact lookup or a page of
+`queryWanted` reads them as the model would. The longest value of any kind is a function source's child that names a born parent and
+a born next: 68 bytes, within the 72 of the page. The decoder refuses as malformed an unknown tag, a name of the wrong kind, a pocket
+name the kernel refuses, leftover bytes, a new-form link with no next and no ask, and an ask on a key that is not a pocket. A name of
+open sky is still refused.
 
 **A region's mark** says that an explicit edit has changed a cell of the region (16 × 16 columns × 32 levels, by floor division). It is one
 record of the links tree: the key is the tag `0xFF`, the region's three biased 64-bit coordinates and zeros to 52 bytes, and the value is
@@ -1537,7 +1566,7 @@ that claim is reserved before any work, so a refusal (`DiskFull`) precedes any c
 and leaves the prior contents and every discovery obligation intact. The owner maps it
 to `storage_full` and the pause. `minimumRemovalFeasible` shows the supported minimum
 edit (10 record writes at the tallest height, the upkeep page, a list page and the bookkeeping
-reserve: 240 pages, 4,778,998 bytes of RAM at the measured costs) fits any accepted configuration in an empty
+reserve: 240 pages, 4,782,272 bytes of RAM at the measured costs) fits any accepted configuration in an empty
 workspace; if a configuration could not hold it, the counterexample is returned for a
 design decision and no budget is relaxed.
 
@@ -1574,7 +1603,7 @@ reading must attribute is measured by walking it exactly (every closure reachabl
 | --- | --- | --- | --- | --- | --- |
 | `windowPageBytes` | a 4,096-byte validated buffer whatever the page says | leaf and internal page of every tree | 4,265 | 4,288 | **23 B (thin)** |
 | `probeBytes` | the links tree's 52-byte first key (the longest a valid page holds); the bound a page could carry, 64, is measured too | keys of 8, 24, 25, 52, 64 bytes, a retirement list, nothing | 176 (168 at 52) | 256 | 80 B |
-| `recordFactBytes` | the link after a link, with its child: the question (54) and the answer (107); encoded, so the typed form's optional coordinates do not matter | 32 valid key and record pairings, a floor answer, an absent answer, the link after a link, the 64 + 64 bound; **each against its OWN charge** (its question's length, its answer's length and 128) | 280 | 289 | 9 B |
+| `recordFactBytes` | the link after a link, with the widest link: the question (54) and the answer (122, a function source's child that names a born parent and a born next); encoded, so the typed form's optional coordinates do not matter | 32 valid key and record pairings, a floor answer, an absent answer, the link after a link, the 64 + 72 bound; **each against its OWN charge** (its question's length, its answer's length and 128) | 296 | 304 | 8 B |
 | `factBytes` | the constructor with the most fields | every `Fact` constructor | 72 (`FactOutOf`) | 80 | 8 B |
 | `pageListCellBytes` | a cons cell and a boxed number | list of page numbers | 40 | 48 | 8 B |
 | `pageSetElemBytes` | a set node, the boxed number and the pointers | set of page numbers (the replaced pages of an edit) | 56 | 64 | 8 B |
@@ -1625,7 +1654,7 @@ kin) is an accounting limit of that package, a bound it checks its own work agai
 edit bound is **367** pages. (3) The sum of every component's worst case is an ACCOUNT bound, **6,028,464** bytes with the read facts at
 their ceiling, above the limit of one transaction. The one gate is `chargeFor`, which
 refuses (`TxnRamExceeded`) a plan whose own total is past the limit. The promised extremes are each planned and fit: the minimum
-edit needs **4,778,998** bytes and a discovery unit **3,702,056** of 4,784,128.
+edit needs **4,782,272** bytes and a discovery unit **3,704,036** of 4,784,128.
 
 ### Edit-bank admission
 

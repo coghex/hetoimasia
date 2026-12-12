@@ -1139,10 +1139,12 @@ record besides its obligation. Each update of a visit reads its obligation, its 
 lookup and at most four chunk records; the first writes at most three records, the last two. Each is held to the retained limit once, against what the
 candidate leaves after it: a step that frees what it adds fits a full limit, and one refused names
 the retained bytes it would leave and the limit, so that figure funds it. Supplied ground is not charged, and an update holds no
-structure built from it: the pairs of a face are found by scanning the two chunks' openings. The store
-(`hetoimasia-terrain-runtime`) does not encode these records yet: it refuses a delta that writes
-or deletes one before encoding, as it refuses any record it cannot store, and refuses by its form a
-link record that names a next or carries an ask and an obligation that holds owed members.
+structure built from it: the pairs of a face are found by scanning the two chunks' openings. The
+page-resident store (`hetoimasia-terrain-runtime`, WGS-24) holds every one of these records, the
+processed and wanted chunks, the chunk obligations, the links that name a next or carry an ask and
+the obligations that hold owed members, in its pages, and plans a chunk's processing
+(`planChunk`) and a function source's discovery (`planDiscovery`) as this model stages them; its
+[page format](../terrain-runtime/README.md#the-page-format) gives their bytes.
 
 ### Records, the forest and runs
 
