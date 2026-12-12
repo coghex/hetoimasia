@@ -1196,6 +1196,13 @@ for the manager's ordering:
 > processed is wanted in every order or in none; a chunk processed earlier
 > that stored nothing may be asked for once more; processing the wanted chunks
 > until none is left ends the same in every order.
+>
+> As built (#862): the ring and the asks live in the link record
+> (`RecLink`), and an obligation that holds a list is `RecOwed`, whose own
+> part is today's edit or chunk work or finished. Accounted entries at the
+> largest node kind: a hidden child link 160 before and 208 after, the link a
+> settled hidden pocket gains 152, an owed obligation 152 (an edit's) or 160
+> (a chunk's). The store refuses both forms until WGS-13 encodes them.
 
 - **Outcome:** when hidden space becomes known after its chunks were
   processed, the model asks for every chunk above or below that the space

@@ -1065,8 +1065,43 @@ it is refused (`ChunkOverRecipe`), and nothing over a recipe changes.
   pockets connect: a block placed in an opening does not stop the join, and a stored edit starts none.
 * **Asking for the chunk above or below.** After the comparisons, each pocket with an opening on
   the top or bottom face, where the chunk across is not recorded, is settled once: if its space is
-  known then, that chunk becomes wanted (`KeyWanted`). A hidden pocket asks for nothing, and the
-  sides never ask. A pocket hidden at its settlement and known later does not ask.
+  known then, that chunk becomes wanted (`KeyWanted`). A hidden pocket instead remembers the ask
+  (`askUp`, `askDown` or both) in its link record, gaining a record if it had none, and the chunk
+  is asked for when the class becomes known (below). The sides never ask.
+* **Hidden space that becomes known.** Over a function source every link record of a hidden class
+  names the next record of its class (`Ring`), so the records of a class form one ring; a class of
+  one record names itself, and a root with no record is a ring of itself. Joining two hidden classes
+  exchanges the two roots' nexts. A class becomes known in an edit obligation's inspection, a chunk
+  obligation's comparison, or the staging of a removal or narrowing, each of which writes one
+  obligation record in the same step. That obligation heads a list of members owed a visit: a reveal
+  (a class made known, or joined to a known one) puts the hidden root's ring in front of the list,
+  writing only the hidden root's record and the obligation record. A class with no record owes
+  nothing, and no obligation is allocated for a list.
+* **Visits.** While the obligation at the head of the queue holds an owed member, its next
+  structural update belongs to the visit of the first one. A member that carries an ask takes a
+  first update that writes the wanted record of each chunk it asks for that is neither processed nor
+  wanted, and clears its asks. The last update (the only one for a member with no ask) clears the
+  member's next and moves the obligation to the following member. A member is visited once. A visit
+  reads no ground and never suspends on a chunk; a record the provider has not supplied stops the
+  update with nothing changed, and the retained limit can stop it as it stops any update.
+* **An obligation lives until its list is empty.** An obligation that holds owed members
+  (`RecOwed`) stays queued while it does, its own work (`OwnEdit`, `OwnChunk`, or finished:
+  `OwnDone`) kept to today's rules, and is retired when its list is empty and its own work is
+  finished. It counts towards the limit on unfinished obligations, which stops only staging that
+  must allocate one, and `queryObligation` reads it as `Pending`. A closure's marker
+  (`RecTodo (Todo tile 0)`) is not this form.
+* **Three states of a link record.** Over a function source a link record is exactly one of: in a
+  hidden class, naming the next of its ring and perhaps carrying asks; in a known class and owed, on
+  exactly one obligation's list, naming the next owed record or none at its end, and perhaps
+  carrying asks; or in a known class and not owed, with no next and no ask. A step that rewrites a
+  link record keeps its asks and its next, except a join of two hidden classes, a reveal and a
+  visit. A next, an ask and an owed member belong only to a pocket, an air run, a narrowed cell's
+  void and a born void.
+* **Who checks what.** Over a function source every root lookup, in an update or a query, refuses
+  as corrupt a hidden stored root that names no next, and a record it walked beneath one. A join and
+  a reveal walk no ring, and a visit checks only its member: a link record of a function source's
+  node kind, of a known class, with an ask only on a pocket. Queries never read a list. Replay
+  alone checks rings and lists (below).
 * **Wanted chunks.** A chunk has a wanted record exactly while it was asked for and is not recorded
   as processed. Processing a wanted chunk deletes the want and records the chunk, whatever it
   holds, so solid rock under a shaft's floor is asked for once and then remembered.
@@ -1078,26 +1113,36 @@ it is refused (`ChunkOverRecipe`), and nothing over a recipe changes.
   pockets to settle, both recomputed from ground. Faces are compared in a fixed order, so the faces
   left are those it compares from some face on. A position lies within what its list can hold:
   the cells of the face it compares (512 on a wall, 256 on the top or bottom), or fewer than 256
-  for each face it settles; one with no face left and nothing to settle has no work, and is
-  retired. Replay, an update and `queryObligation` hold an obligation to these, and refuse any
+  for each face it settles; one with no face left and nothing to settle has no work of its own,
+  and is retired unless it holds owed members. Replay, an update and `queryObligation` hold an obligation to these, and refuse any
   other as malformed, as they do one naming an unsupported region or both comparing and settling one
   face. `stepDiscovery` works it as an edit's: one
   structural update per connecting pair and per settled pocket (and one that retires a compared
   face with no pair), each inspected once against the state at that time; a missing chunk stalls
   the batch. `queryObligation` reads its state as an edit's.
 * **Revisions.** Knowledge advances exactly when a class is made known. A candidate that only joins
-  hidden classes, records a chunk or a want, or moves an obligation on advances the store revision alone.
-* **Order.** For one set of processed chunks and one edit history, once every obligation has
-  drained, what is known of every cell is the same whatever order the chunks were staged in and
-  however batches were interleaved. Which chunks are wanted may depend on the order.
+  hidden classes, records a chunk or a want, visits a member or moves an obligation on advances the
+  store revision alone.
+* **Order.** For one set of processed chunks and one edit history in which each edit drains before
+  the next is staged, once the queue has drained with everything supplied, what is known of every
+  cell is the same whatever order the chunks were staged in and however batches were interleaved,
+  and a chunk never staged is wanted in every order or in none. A chunk staged that stored nothing
+  may be wanted in one order and not another. Processing each wanted chunk in turn until none is
+  wanted ends, in every order, with the same knowledge and the same processed chunks. What a dig's
+  staging makes known stays known and owed even if the cell is restored before its obligation
+  runs; what only its inspection would find is found only through the openings the cell still has
+  then.
 
 Staging reads at most 8 records and writes at most 3; an update of a chunk obligation stays within
-`worstEdgeReads` and `worstEdgeWrites`. Each is held to the retained limit once, against what the
+`worstEdgeReads` and `worstEdgeWrites`. A settlement that remembers an ask writes the pocket's link
+record besides its obligation. Each update of a visit reads its obligation, its member, one root
+lookup and at most four chunk records; the first writes at most three records, the last two. Each is held to the retained limit once, against what the
 candidate leaves after it: a step that frees what it adds fits a full limit, and one refused names
 the retained bytes it would leave and the limit, so that figure funds it. Supplied ground is not charged, and an update holds no
 structure built from it: the pairs of a face are found by scanning the two chunks' openings. The store
 (`hetoimasia-terrain-runtime`) does not encode these records yet: it refuses a delta that writes
-or deletes one before encoding, as it refuses any record it cannot store.
+or deletes one before encoding, as it refuses any record it cannot store, and refuses by its form a
+link record that names a next or carries an ask and an obligation that holds owed members.
 
 ### Records, the forest and runs
 
@@ -1116,9 +1161,11 @@ or auxiliary heap index.
 | `KeyRun column lo` | `RecRunWith hi run` | any other run |
 | `KeyLink node` | `RecRoot (Root size known)` | a union-find root: members and whether the class is known |
 | `KeyLink node` | `RecChild parent` | a member pointing toward its root |
+| `KeyLink node` | `RecLink link ring` | a root or child over a function source that names a next or carries asks |
 | `KeyTodo sequence` | `RecTodo (Todo tile done)` | one edit's unfinished connections; `done` 0 is one a closure finished, kept until the head passes it |
 | `KeyArea lower` | `RecArea upper node` | a box of source cells whose voids a closure gave a class; only in a history that holds a closure |
 | `KeyTodo sequence` | `RecChunkTodo (ChunkTodo region faces left at)` | a processed chunk's unfinished comparisons and settlements, by position |
+| `KeyTodo sequence` | `RecOwed own first` | an obligation holding a list of members owed a visit, headed by `first` |
 | `KeyProcessed region` | `RecProcessed faces` | a chunk recorded as processed, with the faces its pockets open on |
 | `KeyWanted region` | `RecWanted` | a chunk asked for and not yet processed |
 
@@ -1166,6 +1213,18 @@ exactly when the compiled source calls it exterior, an air run, a narrowed cell'
 void and a void born by a replacement are unknown. **Absent is confirmed
 unknown**, which is a different fact from a record the provider has not supplied
 (below).
+
+A history is a function source's when it holds a processed or wanted record, a chunk obligation, a
+pocket's name, a next, an ask or an obligation that holds owed members. Replay (which takes no
+environment) then requires every stored hidden class to be exactly one ring, and refuses: a hidden
+root, or a record beneath one, that names no next; a list that names a missing record, a record of a
+hidden class or one already on a list; a known record on no list that names a next or carries an
+ask; an ask on anything but a pocket, on a pocket whose chunk is not processed, towards a face that
+chunk does not open on, or towards an unsupported chunk; a next or owed member that is, or whose
+node or parent is, a source component or a closure's node; an owed obligation whose own part
+today's rules refuse; and any of these forms in a history that holds a closure. An owed obligation
+always holds a member by its form. Any other history may be a recipe's, and its hidden classes with
+no next stay accepted; used over a function source, the root lookup refuses them as corrupt.
 
 A history that holds a closure bounds its forest by one rule: no chain is longer
 than `maxClosureChain` (62) links, and a root counts at least 2^hops members of
