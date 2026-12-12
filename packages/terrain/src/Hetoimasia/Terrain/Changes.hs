@@ -34,6 +34,21 @@
 -- revision counter, admission reservation and cancellation arbitration that
 -- surround a commit are later service concerns, not this module's.
 --
+-- The three edits take any ground of 'Ground': a recipe 'Source', or a
+-- function source held with its packed chunks. Over a recipe each answers its
+-- value, as it always has. Over a function source the /source cell/ of a level
+-- is the ground's own cell there ('cellAt' under 'emptyChanges') and the
+-- materials the source declares are the function source's ('groundMaterials');
+-- each answers its value or the 'GroundFailure' its read of a cell meets, as
+-- 'cellAt' does. A refusal decided from the request alone ('InvalidNarrowing',
+-- 'InvalidReplacement') reads no ground. Any other edit reads at most the cell
+-- now at each tile it names and the ground's own cell there, so it asks for a
+-- chunk only where 'cellAt' of such a tile asks for one: none below the lowest
+-- stated level, at or above the highest or at or above a column's sky level
+-- inside the stated levels. Where the chunk of a tile it names is not held, an
+-- edit may name it even when a retained run fixes the cell now; a caller holds
+-- the chunk of a tile it edits.
+--
 -- An empty 'Changes' ('emptyChanges') is a fresh session.
 --
 -- Accounting has two families of figures. 'changeIntervalBytes',
@@ -136,11 +151,11 @@ import Hetoimasia.Terrain.Cell
 import Hetoimasia.Terrain.Coordinate
 import Hetoimasia.Terrain.Internal.Cell (ZRange (..))
 import Hetoimasia.Terrain.Internal.Changes
-import Hetoimasia.Terrain.Internal.Column
 import Hetoimasia.Terrain.Internal.Overlay (Builder, PackError (..), appendRun, finishBuilder, finishBuilderAtCapacity, newBuilder)
 import Hetoimasia.Terrain.Internal.Shape (CornerMask, cornerMaskValue)
 import Hetoimasia.Terrain.Internal.Source (Source, sourceMaterialList)
 import Hetoimasia.Terrain.Palette (Palette)
+import Hetoimasia.Terrain.Query (Answer, Ground (..))
 
 -- | The columns that hold at least one air run, in column order.
 removedColumns ∷ Changes → [Column]
@@ -282,20 +297,22 @@ data RemoveOutcome = RemoveOutcome
 -- air tag, splitting a run it sits inside and coalescing with a neighbouring
 -- air run; a level that an exact run held over a source cell that is air holds
 -- no run afterwards. A result that would exceed the limit is refused and nothing
--- is recorded.
-removeCell ∷ ChangeLimits → Source → TileCoord → Changes → Either ChangeError RemoveOutcome
-removeCell limits source (TileCoord x y z) changes = case occupiedKey of
-  Nothing → Right (RemoveOutcome False changes)
-  Just _ →
-    let updated = assignRange column level (level + 1) (retainEdit (sourceCellIn view level) Air) changes
-     in if changeRuns updated > limitRemovedIntervals limits
+-- is recorded. Over a function source it answers the 'GroundFailure' a read of
+-- the tile meets instead (see the module header).
+removeCell ∷ Ground g ⇒ ChangeLimits → g → TileCoord → Changes → Answer g (Either ChangeError RemoveOutcome)
+removeCell limits ground tile@(TileCoord x y z) changes = readingGround ground $ \cellOf → do
+  current ← cellOf changes tile
+  case cellShapeKey current of
+    Nothing → pure (Right (RemoveOutcome False changes))
+    Just _ → do
+      own ← cellOf emptyChanges tile
+      let updated = assignRange (Column x y) level (level + 1) (retainEdit own Air) changes
+      pure $
+        if changeRuns updated > limitRemovedIntervals limits
           then Left (TooManyRemovedIntervals (limitRemovedIntervals limits))
           else Right (RemoveOutcome True updated)
   where
-    occupiedKey = cellShapeKey (cellIn view level)
-    column = Column x y
     level = axisValue z
-    view = columnView source changes column
 
 -- | Why a conditional edit changed nothing. The first two depend only on what
 -- the caller supplied and the cell they observed.
@@ -337,25 +354,28 @@ narrowedCell expected target = do
 -- retention rule instead, so it holds an exact run again when the source cell
 -- of the level has another material or none (a cell in a source-air gap), and
 -- no run when the result is the source cell. Splits a run it sits inside and
--- coalesces with equal neighbours.
-narrowCell ∷ ChangeLimits → Source → TileCoord → Cell → CornerMask → Changes → Either NarrowError Changes
-narrowCell limits source (TileCoord x y z) expected target changes = case narrowedCell expected target of
-  Nothing → Left InvalidNarrowing
-  Just _
-    | current /= expected → Left StaleObservation
-    | Just final ← narrowedCell current target →
-        let updated = assignRange column level (level + 1) (retainEdit (sourceCellIn view level) final) changes
-         in if changeRuns updated > limitRemovedIntervals limits
-              then Left (NarrowTooManyRuns (limitRemovedIntervals limits))
-              else Right updated
-    | otherwise → Left InvalidNarrowing
-  where
-    column = Column x y
-    level = axisValue z
-    view = columnView source changes column
+-- coalesces with equal neighbours. Over a function source it answers the
+-- 'GroundFailure' a read of the tile meets instead (see the module header); an
+-- invalid pair reads no ground.
+narrowCell ∷ Ground g ⇒ ChangeLimits → g → TileCoord → Cell → CornerMask → Changes → Answer g (Either NarrowError Changes)
+narrowCell limits ground tile@(TileCoord x y z) expected target changes = readingGround ground $ \cellOf → case narrowedCell expected target of
+  Nothing → pure (Left InvalidNarrowing)
+  Just _ → do
     -- The overlay's own cell, so an exact run keeps the identifier it already
     -- holds instead of the caller's copy.
-    current = cellIn view level
+    current ← cellOf changes tile
+    case narrowedCell current target of
+      _ | current /= expected → pure (Left StaleObservation)
+      Just final → do
+        own ← cellOf emptyChanges tile
+        let updated = assignRange (Column x y) level (level + 1) (retainEdit own final) changes
+        pure $
+          if changeRuns updated > limitRemovedIntervals limits
+            then Left (NarrowTooManyRuns (limitRemovedIntervals limits))
+            else Right updated
+      Nothing → pure (Left InvalidNarrowing)
+  where
+    level = axisValue z
 
 -- | The rewrite of a removal or a narrowing: a level that an exact run holds
 -- follows the retention rule ('retainFinal'); any other level takes the air tag
@@ -411,29 +431,33 @@ data ReplaceOutcome = ReplaceOutcome
 -- one entry alone. A final cell equal to its observed cell changes nothing, and
 -- the value passed in is then the result, which the limit still bounds; a final
 -- cell equal to the source cell of its level leaves no run there. An exact run
--- keeps the source's own identifier for its material.
-replaceCells ∷ ChangeLimits → Source → [CellReplacement] → Changes → Either ReplaceError ReplaceOutcome
-replaceCells limits source entries changes = case resolveReplacements source entries of
-  Nothing → Left InvalidReplacement
-  Just resolved → decide resolved
+-- keeps the source's own identifier for its material. Over a function source it
+-- answers the 'GroundFailure' a read of a tile it names meets instead (see the
+-- module header); a malformed request reads no ground, and a request with a
+-- stale observation that also lacks a chunk may answer either.
+replaceCells ∷ Ground g ⇒ ChangeLimits → g → [CellReplacement] → Changes → Answer g (Either ReplaceError ReplaceOutcome)
+replaceCells limits ground entries changes = readingGround ground $ \cellOf → case resolveReplacementsOver declared entries of
+  Nothing → pure (Left InvalidReplacement)
+  Just resolved → do
+    -- Every observation is read against the value passed in, never against
+    -- a partly applied one, so the entries are a set.
+    currents ← traverse (cellOf changes . replaceTile) resolved
+    if or (zipWith (observationStaleOver declared) resolved currents)
+      then pure (Left StaleReplacement)
+      else do
+        let changing = filter (\e → replaceFinal e /= replaceObserved e) resolved
+        owns ← traverse (cellOf emptyChanges . replaceTile) changing
+        let updated = foldl' apply changes (zip changing owns)
+        pure $
+          if changeRuns updated > limitRemovedIntervals limits
+            then Left (ReplaceTooManyRuns (limitRemovedIntervals limits))
+            else Right (ReplaceOutcome (not (null changing)) updated)
   where
-    decide resolved
-      | any stale resolved = Left StaleReplacement
-      | changeRuns updated > limitRemovedIntervals limits = Left (ReplaceTooManyRuns (limitRemovedIntervals limits))
-      | otherwise = Right (ReplaceOutcome (not (null changing)) updated)
-      where
-        -- Every observation is read against the value passed in, never against
-        -- a partly applied one, so the entries are a set.
-        stale e =
-          let TileCoord _ _ z = replaceTile e
-           in observationStale source e (cellIn (viewOf (replaceTile e)) (axisValue z))
-        changing = filter (\e → replaceFinal e /= replaceObserved e) resolved
-        updated = foldl' apply changes changing
-        apply acc e =
-          let tile@(TileCoord x y z) = replaceTile e
-              level = axisValue z
-           in assignRange (Column x y) level (level + 1) (const (retainFinal (sourceCellIn (viewOf tile) level) (replaceFinal e))) acc
-    viewOf (TileCoord x y _) = columnView source changes (Column x y)
+    declared = groundMaterials ground
+    apply acc (e, own) =
+      let TileCoord x y z = replaceTile e
+          level = axisValue z
+       in assignRange (Column x y) level (level + 1) (const (retainFinal own (replaceFinal e))) acc
 
 -- | The entries of a request, each cell naming the source's own identifier for its material (an observed
 -- cell of a material the source does not declare is left as it is, and is stale),
