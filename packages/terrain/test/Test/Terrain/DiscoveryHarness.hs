@@ -665,7 +665,7 @@ regionCoord (x, y, z) = RegionCoord (fromInteger x) (fromInteger y) (fromInteger
 -- else the band's. It reads the data through a map and never through the
 -- oracle's reading.
 withStatedSource ∷ StatedGround → (∀ s. GeneratedSource s → r) → r
-withStatedSource ground k = case someNatVal (toInteger (length materials)) of
+withStatedSource ground k = cells `seq` case someNatVal (toInteger (length materials)) of
   Just (SomeNat (_ ∷ Proxy n)) → withGenerated (spec ∷ GeneratorSpec (Wide n)) (\e → error ("the stated ground was refused: " <> show e)) k
   Nothing → error "a stated ground declares no materials"
   where
@@ -675,7 +675,8 @@ withStatedSource ground k = case someNatVal (toInteger (length materials)) of
     rockName = case bands of
       (_, name, 15) : _ → name
       _ → error "the first band of stated ground must be a full block"
-    -- a cell stated twice would have two meanings (the oracle reads the first): refused
+    -- a cell stated twice would have two meanings (the oracle reads the first): refused, forced
+    -- before the source is handed on, whatever chunks are later read
     cells = Map.fromListWithKey (\c _ _ → error ("a stated cell is given twice: " <> show c)) (statedCells ground)
     firstTop = case bands of
       (top, _, _) : _ → top
