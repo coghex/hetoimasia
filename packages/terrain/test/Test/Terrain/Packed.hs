@@ -1,4 +1,9 @@
 -- | The packed form of an overlay answers every question as the map form of the same runs does.
+--
+-- The examples that read ground read a function source built from ground stated
+-- as data ("Test.Terrain.StatedSource"), held with the chunk of every column
+-- they read; a read that answers 'Left' fails the example. The rest build no
+-- ground.
 module Test.Terrain.Packed (spec) where
 
 import Control.Monad (forM_)
@@ -6,13 +11,15 @@ import Control.Monad.ST (runST)
 import Hetoimasia.Terrain.Cell
 import Hetoimasia.Terrain.Changes
 import Hetoimasia.Terrain.Coordinate (TileCoord, tileCoord)
+import Hetoimasia.Terrain.Generated (GroundFailure, HeldSource)
 import Hetoimasia.Terrain.Palette (Palette, emptyPalette, internMaterial)
 import Hetoimasia.Terrain.Query
 import Hetoimasia.Terrain.Shape (CornerMask, mkCornerMask)
-import Hetoimasia.Terrain.Source
 import Test.Hspec
 import Test.Hspec.QuickCheck (modifyMaxSuccess, prop)
 import Test.QuickCheck
+import Test.Terrain.Model (StatedGround (..))
+import Test.Terrain.StatedSource (withStatedHeld)
 
 material ∷ String → MaterialId
 material = either (error . show) id . mkMaterialId
@@ -25,10 +32,20 @@ strange = material "strange"
 palette ∷ Palette
 palette = either (error . show) id (internMaterial stone emptyPalette >>= internMaterial soil . snd >>= Right . snd)
 
-source ∷ Source
-source =
-  either (error . show) id $
-    mkSource defaultSourceLimits (SourceSpec ["stone", "soil"] [CornerLayerSpec Nothing (Just 6) "stone" 15, CornerLayerSpec (Just 9) (Just 12) "soil" 3] [])
+-- | The ground the readers read: stone, the named material, a full block below
+-- level 6; air at levels 6 to 8; soil with corner mask 3 at levels 9 to 11; the
+-- sky at level 12.
+packedGround ∷ StatedGround
+packedGround = StatedGround ["stone", "soil"] 12 [(6, "stone", 15), (9, "stone", 0), (12, "soil", 3)] []
+
+-- | That ground held with the chunk of every column of 'places' that its
+-- stated levels meet: levels 0 to 31 of their column regions.
+withSource ∷ (∀ s. HeldSource s → r) → r
+withSource = withStatedHeld packedGround [(x `div` 16, y `div` 16, 0) | (x, y) ← [(-3, 2), (0, 0), (5, -4)]]
+
+-- | The answer of a read over held ground, or the failure of the example.
+held ∷ Either GroundFailure a → a
+held = either (\e → error ("a read over held ground failed: " <> show e)) id
 
 column ∷ Integer → Integer → Column
 column x y = either (error . show) id (mkColumn x y)
@@ -69,11 +86,11 @@ genRuns = do
     go c z ((gap, width, run) : rest) = let lo = z + gap in (c, range lo (lo + width), run) : go c (lo + width) rest
 
 -- | Every answer a reader takes from changes, and the counts they are accounted by.
-answers ∷ Changes → ([Cell], [Either QueryError [Run]], [Maybe Occupied], [(Column, [(ZRange, Replacement)], [(ZRange, Cell)], [ZRange])], [Int], [Column], [Column])
-answers changes =
-  ( [cellAt source changes (tile place z) | place ← places, z ← [-4 .. 40]]
-  , [columnRuns limits source changes c (range (-4) 40) | c ← columns, limits ← [defaultQueryLimits, QueryLimits 2 8192]]
-  , [highestOccupied source changes c | c ← columns]
+answers ∷ HeldSource s → Changes → ([Cell], [Either QueryError [Run]], [Maybe Occupied], [(Column, [(ZRange, Replacement)], [(ZRange, Cell)], [ZRange])], [Int], [Column], [Column])
+answers source changes =
+  ( [held (cellAt source changes (tile place z)) | place ← places, z ← [-4 .. 40]]
+  , [held (columnRuns limits source changes c (range (-4) 40)) | c ← columns, limits ← [defaultQueryLimits, QueryLimits 2 8192]]
+  , [held (highestOccupied source changes c) | c ← columns]
   , [(c, replacementRuns changes c, exactRuns changes c, removedIntervals changes c) | c ← columns]
   , [changeIntervalCount changes, changeColumnCount changes, changesBytes changes, fromEnum (hasExactCells changes)]
   , replacedColumns changes
@@ -90,19 +107,19 @@ spec ∷ Spec
 spec = describe "the packed form of an overlay" $ do
   modifyMaxSuccess (const 100) $
     prop "answers every reader question as the map form of the same runs does, and compares equal to it" $
-      forAll genRuns $ \runs →
+      forAll genRuns $ \runs → withSource $ \source →
         let map' = either (error . show) id (changesFromRuns limit runs)
             packed = either (error . show) id (packChanges palette runs)
-         in answers packed === answers map' .&&. packed === map' .&&. map' === packed .&&. packed === packed
+         in answers source packed === answers source map' .&&. packed === map' .&&. map' === packed .&&. packed === packed
               .&&. show packed === show map' .&&. (null runs .||. packChanges palette (drop 1 runs) =/= Right map')
   modifyMaxSuccess (const 100) $
     prop "answers a column from its runs given as a list as it does from their overlay, refusals included" $
-      forAll genRuns $ \runs →
+      forAll genRuns $ \runs → withSource $ \source →
         let overlay = either (error . show) id (changesFromRuns limit runs)
             asked = [(c, over, limits) | c ← columns, over ← [range (-4) 40, range 3 7], limits ← [defaultQueryLimits, QueryLimits 2 8192, QueryLimits 8 3]]
-         in [columnRunsOf limits source c over [(r, run) | (c', r, run) ← runs, c' == c] | (c, over, limits) ← asked]
-              === [columnRuns limits source overlay c over | (c, over, limits) ← asked]
-  it "limits the joined runs of a column given as a list, across a material boundary and a gathered boundary that reads the same" $ do
+         in [held (columnRunsOf limits source c over [(r, run) | (c', r, run) ← runs, c' == c]) | (c, over, limits) ← asked]
+              === [held (columnRuns limits source overlay c over) | (c, over, limits) ← asked]
+  it "limits the joined runs of a column given as a list, across a material boundary and a gathered boundary that reads the same" $ withSource $ \source → do
     let c = column 0 0
         corner m = either (error . show) id (mkCornerMask m)
         soilCorner = CornerSolid soil (corner 5)
@@ -113,17 +130,17 @@ spec = describe "the packed form of an overlay" $ do
           , (range 4 11, Tagged (ReplaceMask (corner 5)))
           ]
         overlay = either (error . show) id (changesFromRuns limit [(c, r, run) | (r, run) ← runs])
-        asked bound = columnRunsOf (QueryLimits bound 8192) source c (range 1 11) runs
+        asked bound = held (columnRunsOf (QueryLimits bound 8192) source c (range 1 11) runs)
         found = either (error . show) id (asked 3)
     map (\r → (runRange r, runCell r)) found
       `shouldBe` [(range 1 6, CornerSolid stone (corner 5)), (range 6 9, Air), (range 9 11, soilCorner)]
-    asked 3 `shouldBe` columnRuns (QueryLimits 3 8192) source overlay c (range 1 11)
+    asked 3 `shouldBe` held (columnRuns (QueryLimits 3 8192) source overlay c (range 1 11))
     asked 2 `shouldBe` Left (TooManyRuns 2)
-  it "is rewritten by an edit as the map form is" $ do
+  it "is rewritten by an edit as the map form is" $ withSource $ \source → do
     let runs = [(c, range lo (lo + 2), run) | c ← columns, (lo, run) ← zip [0, 2, 4, 10] (cycle values)]
         map' = either (error . show) id (changesFromRuns limit runs)
         packed = either (error . show) id (packChanges palette runs)
-        removed changes = map (\z → removeResult <$> removeCell limit source (tile (0, 0) z) changes) [0, 3, 5, 11]
+        removed changes = map (\z → removeResult <$> held (removeCell limit source (tile (0, 0) z) changes)) [0, 3, 5, 11]
     removed packed `shouldBe` removed map'
   it "refuses runs a store could not hold, more than a builder was sized for, and a material the palette lacks" $ do
     let c = column 0 0
