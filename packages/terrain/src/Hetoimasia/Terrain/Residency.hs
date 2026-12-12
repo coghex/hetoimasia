@@ -114,6 +114,23 @@
 -- 'admissionCancelling'). For its chunk, as for its cells, a view's interest waits
 -- only on camera work.
 --
+-- An arena incarnation's reveal chain is a third owner of interests ('OwnerChain'),
+-- asking for chunks nobody else asked for. 'AskChunk' is one admission unit, decided at
+-- once, as a view's demand for the region would be whose cells are all resident and
+-- which asks for the chunk: it gains its interest (no cell, the chunk) where the chunk
+-- is held or camera work loads it, and otherwise a job that loads the chunk and no cell,
+-- at that job's existing charges; its interest record is charged 64 bytes of staging.
+-- Every rule treats the chain's interest as a view's: camera work, the camera's share of
+-- the resident and staging banks, which victims it may take and dispatch order. It stores
+-- nothing pending and no description: an ask that does not fit now is busy and changes
+-- nothing. Asking again while the chain holds the ask, and releasing one it does not
+-- hold, change nothing but the event clock. The chain holds an ask exactly while the
+-- chunk is held and not being released, or live camera work loads it; every step that
+-- drops one otherwise (an explicit admission taking the chunk, alone or with its region,
+-- a failure, a commit) lists it in 'reportChainDropped'. 'ReleaseChunkAsk' drops it and
+-- reports the jobs that leaves unneeded; 'RetireArena' withdraws the arena's asks with
+-- its other demand. Neither is listed.
+--
 -- == Content revisions
 --
 -- A request names the arena's current content revision or is stale; the model
