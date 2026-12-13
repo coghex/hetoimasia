@@ -99,13 +99,18 @@ claimSTM svc index = do
     [] → retry
     (_, Left (key, call)) : _ → do
       modifySt svc (\cur → cur {stateCalls = Map.insert key call {callPhase = CallClaimed index} (stateCalls cur)})
-      pure (Left (key, callGenerator call))
+      -- built before the claim commits, as every hand-off is: the worker gets the generator, not a selection from the record
+      let generator = callGenerator call
+      generator `seq` pure (Left (key, generator))
     (_, Right (key@(_, region), rec, PieceGround source chunks analysed)) : _ → do
       modifySt svc (\cur → cur {stateAnalyses = Map.insert key rec {analysisPhase = AnalysisClaimed index} (stateAnalyses cur)})
       -- THE WORKER IS HANDED ONLY WHAT IT USES: the one packed chunk, read here, the source, and where the result goes; never the
       -- arena's chunks, which its retirement must be free to let go of while the worker is held in the sky-level function
       held ← heldChunk region . genHeld <$> readTVar chunks
-      pure (Right (key, AnalysisInput source held analysed))
+      -- BUILT BEFORE THE CLAIM COMMITS: the input to weak head normal form, so its strict fields force the lookup here, and the
+      -- worker holds the one packed chunk, never an unevaluated lookup that keeps the arena's table reachable
+      let input = AnalysisInput source held analysed
+      input `seq` pure (Right (key, input))
 
 -- | What a worker is handed at an analysis's claim: the source, the one packed chunk it analyses ('Nothing' when the chunk had
 -- left memory), and where the made analysis is written (the piece's analysed chunks).

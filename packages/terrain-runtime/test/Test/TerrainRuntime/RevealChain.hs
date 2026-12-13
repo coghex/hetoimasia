@@ -153,10 +153,13 @@ spec = describe "A function arena's reveal chain" $ do
       H.addRule storage 1 (\case OpWriteAt _ _ → True; _ → False) (H.FailWith (Errno 5))
       readCellIn svc lease (tile 70 8 8)
       waitDrain (atRest svc >> heldStatusSTM svc lease >>= \st → check (statusStorage st /= StorageReady))
+      -- nothing is staged while paused: the store's pending items do not move
+      pendingAtPause ← statusPendingItems <$> atomically (heldStatusSTM svc lease)
       void (mouthView svc client lease)
       waitDrain (atRest svc)
       knowledgeOf svc lease `shouldReturn` atFirst
       chunksGenerated rig >>= (`shouldSatisfy` Set.notMember under1)
+      statusPendingItems <$> atomically (heldStatusSTM svc lease) `shouldReturn` pendingAtPause
       void $ okOf (retryArena svc lease) >>= await svc >>= expectSuccess
       restIdle svc lease
       knowledgeOf svc lease >>= (`shouldSatisfy` (> atFirst))
