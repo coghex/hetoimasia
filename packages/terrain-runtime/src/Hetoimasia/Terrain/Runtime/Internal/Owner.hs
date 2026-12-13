@@ -248,8 +248,7 @@ nextWork svc token = do
   open <- sessionOpen (serviceAdmission svc)
   stopping <- stopRequested token
   adm <- readTVar (serviceEditBank svc)
-  let model = stateModel st
-      closing = statePhase st == Closing
+  let closing = statePhase st == Closing
   if any (not . defectReported) (stateDefects st)
     then pure WReport
     else if (not open || stopping) && not closing
