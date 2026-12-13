@@ -299,6 +299,7 @@ values.
 | --- | --- | --- | --- | --- | --- |
 | Arena contents: resident detail, palette, the store (committed roots, reader pins, the active transaction, conditions, growth state), its backing, revisions, generation | The owner thread alone | Any thread through STM or a snapshot; the owner's own pure computations | The owner | Resident bank (256 MiB); the store's pages in the arena's allowance | Committed roots and revisions change only in the publication decision (and an open's first root at its adoption); every other write of the store is checked to keep them; resident detail is discarded by the owner when the model commits a victim |
 | The session's one mutating transaction (`stateSlot`) and the pinned reads (`stateGathers`) | The owner | Inspection | The owner | One transaction per session; the configured readers per arena | The slot's edit-bank credits are reserved at its grant and released by its decision, or by its abort once its job has drained; a read's pin and credit go in the transaction that removes it |
+| The line of reads (`stateReadLine`: the place of each pinned read found unable to start, and the next place) | The owner thread only, in a transaction of its own before each choice (`syncReadLine`); a read's start or a dispatch gives up its place | Inspection | Owner | One number for each waiting read: bounded by the requests, loads and arenas the service already limits; nothing reserved or charged for it | A place goes when its read starts or is no longer wanted |
 | Compile account | The owner | Inspection | The owner | Every other arena's per-arena bound plus one compilation's peak | An open's peak is charged before its first quantum; an arena keeps its share until its retirement completes |
 | Accounting model (`Model`) | Port transactions (admission, cancel, release, close, holds, views) and the owner (job events, victims, commit) | The owner and inspection | Any, one transaction at a time | The three banks and three slots of #639 | Every credit is derived from the model's records, so none is freed twice |
 | Receipt table (`arenaReceipts`): eight slots, each an operation identity, its exact request and, once settled, its receipt | The port reserves a slot in the transaction that admits a fresh identity, releases it in the transaction that ends the request without a commit, and frees it at an acknowledgment; the committing transaction (the publication decision, or the arbitration of an unchanged success) settles it | Admission (replay, conflict), acknowledgment, inspection | Any | Eight slots of 256 accounted bytes (the heap words of a slot's map node, key, slot, request and two entries, in fixed layout; the suite measures a full table against it), 2,048 bytes per arena, charged in the retained bank when the arena's open is admitted | A reserved slot ends with its request; a settled one stays through the request's retirement, later edits and eviction until acknowledged or the arena closes, which empties the table (a retiring arena keeps none of it) and returns its charge; the exact request lives only in the slot, its cells held by the arena's stable palette index and never by the material's name |
@@ -408,7 +409,19 @@ prepared, so a granted removal is decided after no further preparation and waits
 for the storage jobs already queued ahead of its own (eight descriptors). While the slot is
 free and its next transaction is granted now, or waits only for credits that pinned reads in
 flight hold, no new pinned read starts; for any other refusal reads go on. No pinned read starts
-while the storage queue is full. Temporary pressure from the storage service never settles a
+while the storage queue is full. **Waiting reads start first come, first served, in every arena**
+(recipe arenas too): a pinned read of any kind (a request's read, a retry's probe and a snapshot's
+build among them; a load's read at its dispatch; a load's read started later, once its chunk was
+generated or again after pressure; a reveal chain's read of its wanted chunks) that the owner finds
+unable to start, for want of a reader pin of its arena, the pin's credit, room in the storage queue,
+or while every read is held, takes a place at the back of one line (`stateReadLine`) and keeps it
+until it starts or is no longer wanted. Of the reads that can start now, the one with the oldest
+place starts first, and a read with no place starts only when no read with a place can; a read that
+cannot start now holds back none that can. So a freed pin goes to the read of its arena that has
+waited longest, and freed credit or queue room to the read that has waited longest in any arena
+with a pin to spare; while every read is held the line keeps its order. The loads not yet dispatched
+share one place, since the model's round-robin and aging say which load is next. No kind of read goes
+before another, so no read waits for ever while others start. Temporary pressure from the storage service never settles a
 request or ends the owner: the refused caller keeps its place (a request stays waiting, a load
 keeps its job, a growth or retry waits again, an open keeps its compiled result), and no new
 storage work starts until what the storage service and the edit bank hold has changed. Internal work (discovery,
@@ -752,11 +765,13 @@ the stores only after the borrowers finish.
   turns whenever two or more are ready: each ready kind gets one quantum in every six,
   whatever the others are being fed (`stateTurn` hands the next choice to the kind after
   the one that just ran). A continuous stream of new, cancelled or replaced reads cannot
-  starve an eligible commit or a queued load. A retry pass is run only when it can matter
+  starve an eligible commit or a queued load: a load's read that cannot start waits in the line of
+  reads (see Ordering), and starts first come, first served. A retry pass is run only when it can matter
   (a registered view has pending demand, or a request waits to be admitted again); a
   freed credit alone does not make one. Within commits, and for the slot, the per-arena
-  admission order holds (see Ordering); ready pinned reads are stepped in turn; the
-  model's round-robin and aging choose among loads.
+  admission order holds (see Ordering); waiting pinned reads start first come, first served
+  (see Ordering), and ready pinned reads are stepped in turn; the model's round-robin and aging
+  choose among loads.
 * **The retained-bank reservation.** Every request reserves one result record
   (`resultRecordBytes`, 160; a cell, surface, knowledge or regional snapshot read's
   `readRecordBytes`, 384, and a column read's `columnRecordBytes`, 384 and 96 for each run its answer can hold, until it settles) in the retained bank when it is admitted, because
