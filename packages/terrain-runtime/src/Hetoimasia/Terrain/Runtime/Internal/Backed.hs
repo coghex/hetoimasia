@@ -57,6 +57,7 @@ module Hetoimasia.Terrain.Runtime.Internal.Backed
   , notePressure
   , pressureChanged
   , startGatherFor
+  , GatherStart (..)
   , stepGatherTask
 
     -- * The slot
@@ -702,6 +703,11 @@ lineArena st = \case
     _ → Nothing
 
 -- | The key a read of this gather has in the line of reads.
+-- | How a pinned read's start went ('startGatherFor'): started; waiting in the line behind an older read that can start now, its
+-- work still to do; or not started (the arena or the request gone, no pin, no credit).
+data GatherStart = GatherStarted | GatherInLine | GatherRefused
+  deriving stock (Eq, Show)
+
 lineKeyOf ∷ GatherFor → ReadKey
 lineKeyOf = \case
   GatherRequest rid → ReadOfRequest rid
@@ -730,23 +736,31 @@ data ReadWhat
   | -- | a function arena's chain's read of a page of the chunks its store records as wanted, after a region ('Nothing': from the first)
     ReadWanted !(Maybe RegionCoord)
 
-startGatherFor ∷ Service → GatherFor → ArenaId → ReadWhat → STM Bool
+startGatherFor ∷ Service → GatherFor → ArenaId → ReadWhat → STM GatherStart
 startGatherFor svc key aid what = do
   st ← readSt svc
   adm ← readTVar (serviceEditBank svc)
+  let cap = gathersPerArena (serviceConfig svc)
   case Map.lookup aid (stateArenas st) of
     Just arena
       | not (Map.member key (stateGathers st))
       , liveRequest st
-      -- the owner's choice asked the line ('canStartGather'); the start takes what the read needs, and gives up its place
-      , readFits (gathersPerArena (serviceConfig svc)) st adm aid
+      , readFits cap st adm aid
+      -- THE LINE IS ASKED AGAIN in the transaction that takes the pin ('canStartGather', with the read's own key): the state may
+      -- have moved since the owner chose the read. An older read that can start now goes first; this one waits, its work still
+      -- to do, and the owner chooses again
+      , not (canStartGather cap st adm (lineKeyOf key) aid) → pure GatherInLine
+      | not (Map.member key (stateGathers st))
+      , liveRequest st
+      , readFits cap st adm aid
       , Right (grant, adm') ← A.reserve A.Foreground (pinCredits aid) adm
       , Right (store', run) ← begin arena → do
           sameCommittedSTM aid st store'
           writeTVar (serviceEditBank svc) adm'
+          -- the start takes what the read needs, and gives up its place
           writeTVar (serviceState svc) (putStore aid store' st) {stateGathers = Map.insert key (GatherTask aid run grant (arenaRevision arena) (D.authKnowledge (arenaAuthority arena)) (arenaGeneration arena) (storeVersion (arenaStore arena)) WakeNow asked prepares) (stateGathers st), stateReadLine = Map.delete (lineKeyOf key) (stateReadLine st)}
-          pure True
-    _ → pure False
+          pure GatherStarted
+    _ → pure GatherRefused
   where
     -- a read of whether regions were edited is installed only for a request the table still holds, decided in this very
     -- transaction: one cancelled since the owner chose it would otherwise start a build holding the regions it names with no

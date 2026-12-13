@@ -464,7 +464,7 @@ backedTasks st = [t | Just t ← tasks]
 -- ('nextWork'): when the line would change, the choice is to record it ('WLine'), so a place is recorded before any read is
 -- chosen and before the owner waits, on every wake. Every pinned read the owner would start now, were a pin, its credit and room
 -- to spare, is listed: a request's read, the next load's dispatch (one place for all), a dispatched load's read started later, a
--- chain's read of the wanted chunks. One found unable to start (no pin of its arena, no credit, or every read held) takes a place
+-- chain's read of the wanted chunks. One found unable to start (no pin of its arena, no credit, every read held, or behind an older read that can start now) takes a place
 -- at the back, and keeps it until it starts ('startGatherFor', or the dispatch) or is no longer listed. 'Nothing' when the line
 -- is as it should be: nothing is recorded, and no one is woken.
 lineUpdate ∷ Service → St → A.Admission → Bool → Maybe (Map.Map ReadKey Word64, Word64)
@@ -494,7 +494,8 @@ lineUpdate svc st adm held
     chains = [(ReadOfChain aid, aid) | (aid, _) ← chainReads st]
     wanted = readsOfRequests svc st adm <> loads <> regathers <> chains
     kept = Map.restrictKeys (stateReadLine st) (Set.fromList (map fst wanted))
-    newcomers = [key | (key, aid) ← wanted, Map.notMember key kept, held || not (readFits cap st adm aid)]
+    -- whatever holds it, the line itself included ('canStartGather'): an older read that cannot start holds back none that can
+    newcomers = [key | (key, aid) ← wanted, Map.notMember key kept, held || not (canStartGather cap st adm key aid)]
     line' = foldl' (\m (key, place) → Map.insert key place m) kept (zip newcomers [stateNextPlace st ..])
 
 -- | Whether new pinned reads wait for the grant. The first contender (the one 'grantable' grants)
@@ -850,15 +851,9 @@ perform svc = \case
     -- chains still offer
     started <- guarded $ do
       open <- sessionOpen (serviceAdmission svc)
-      if not open then pure False else chainReadSTM (\a from → readGate a >>= \open' → if open' then startGatherFor svc (GatherChain a) a (ReadWanted from) else pure False) svc aid after
+      -- as the owner's choice offers a read: the read gate open, and the start asks the line ('startGatherFor')
+      if not open then pure False else chainReadSTM (\a from → readsHeld svc >>= \held → if held then pure False else (== GatherStarted) <$> startGatherFor svc (GatherChain a) a (ReadWanted from)) svc aid after
     pure (Step True started)
-    where
-      -- as the owner's choice offers a read ('usable'): the read gate open and a gather of the arena free to start
-      readGate a = do
-        held <- readsHeld svc
-        st <- readSt svc
-        adm <- readTVar (serviceEditBank svc)
-        pure (not held && canStartGather (gathersPerArena (serviceConfig svc)) st adm (ReadOfChain a) a)
   WReport → do
     -- A defect was recorded where nothing could throw (a host callback that failed
     -- inside a closing transaction). The cleanup is committed; now the owner ends
@@ -969,8 +964,9 @@ dispatchJob svc = do
      case outcome of
        Right report
          | R.Dispatched jid (aid, region) cover loadsChunk <- R.reportDecision report → do
-             -- a dispatch gives up the place the loads not yet dispatched share in the line of reads
-             modifySt svc (\st → st {stateReadLine = Map.delete ReadOfLoads (stateReadLine st)})
+             -- a dispatch gives up the place the loads not yet dispatched share in the line of reads; the dispatched load's read
+             -- keeps it, as the dispatch and the read are one start: the read is asked of the line again when it starts
+             modifySt svc (\st → st {stateReadLine = maybe id (Map.insert (ReadOfJob jid)) (Map.lookup ReadOfLoads (stateReadLine st)) (Map.delete ReadOfLoads (stateReadLine st))})
              startJobWork svc jid cover
              case checkPieces region cover of
                Left why → pure (Just (jid, aid, region, Left why))
@@ -989,9 +985,7 @@ dispatchJob svc = do
       Left why → pure (Left why)
       -- a load that waits for its chunk's call starts its read once the call has given its chunk
       Right Nothing → pure (Right ())
-      Right (Just cover) → do
-        ok <- atomically (startGatherFor svc (GatherJob jid) aid (ReadLoad region cover))
-        pure (if ok then Right () else Left "the arena of a dispatched load closed, or no pin was available")
+      Right (Just cover) → startedLoad <$> atomically (startGatherFor svc (GatherJob jid) aid (ReadLoad region cover))
     forM_ (either Just (const Nothing) started) $ \why → do
       defect <- atomically (forgetLoad svc jid >> finishJob svc jid (Left (SourceFailure (Text.pack why))))
       forM_ defect $ \text → failWith svc (AccountingDefect text) []
@@ -1007,12 +1001,17 @@ regatherJob svc jid = do
   forM_ (Map.lookup jid (stateLoadJobs st)) $ \(aid, region, cover) → do
     started <- case checkPieces region cover of
       Left why → pure (Left why)
-      Right () → do
-        ok <- atomically (startGatherFor svc (GatherJob jid) aid (ReadLoad region cover))
-        pure (if ok then Right () else Left "the arena of a dispatched load closed, or no pin was available")
+      Right () → startedLoad <$> atomically (startGatherFor svc (GatherJob jid) aid (ReadLoad region cover))
     forM_ (either Just (const Nothing) started) $ \why → do
       defect <- atomically (forgetLoad svc jid >> finishJob svc jid (Left (SourceFailure (Text.pack why))))
       forM_ defect $ \text → failWith svc (AccountingDefect text) []
+
+-- | A dispatched load's read: started, or waiting in the line as a read to start again ('WRegather'), or failed.
+startedLoad ∷ GatherStart → Either String ()
+startedLoad = \case
+  GatherStarted → Right ()
+  GatherInLine → Right ()
+  GatherRefused → Left "the arena of a dispatched load closed, or no pin was available"
 
 -- | ONE CALL PER CHUNK. A dispatched load of a function arena that loads its region's chunk waits for the region's call, if there
 -- is one, whatever its phase; or takes the chunk that has arrived for the region and been handed out, if one has (it becomes one of
@@ -1473,7 +1472,8 @@ prepareReq svc rid = do
   probe svc (PointPreparing rid)
   st <- atomically (readSt svc)
   let withArena req k = maybe (pure False) k (reqArena req >>= \aid → (,) aid <$> Map.lookup aid (stateArenas st))
-      started aid what = atomically (startGatherFor svc (GatherRequest rid) aid what)
+      -- a read the line holds back is still to prepare: the owner chooses again
+      started aid what = (== GatherStarted) <$> atomically (startGatherFor svc (GatherRequest rid) aid what)
   case Map.lookup rid (stateRequests st) of
    Nothing → pure False
    Just req → case reqCmd req of
