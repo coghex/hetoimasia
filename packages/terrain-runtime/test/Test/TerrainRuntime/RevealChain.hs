@@ -19,7 +19,7 @@ import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord)
 import qualified Hetoimasia.Terrain.Discovery as D
 import Hetoimasia.Terrain.Generated (GeneratedShape (..), GeneratorSpec (..), Stretch (..), packChunk, withGenerated)
 import Hetoimasia.Terrain.Pockets (pocketList)
-import Hetoimasia.Terrain.Residency (Coverage, LimitsSpec (..), RegionDemand (..), RegionInfo (..), Revision, coverageBox, mkLimits, modelJobs, modelRegions)
+import Hetoimasia.Terrain.Residency (Bank (..), CameraCount (..), Coverage, LimitsSpec (..), RegionDemand (..), RegionInfo (..), Revision, coverageBox, limitBytes, limitChunkBytes, limitExplicitResidentBytes, limitRegionStoredBytes, mkLimits, modelCameraCount, modelJobs, modelLimits, modelRegions)
 import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Runtime.Backed.Port (StoragePort (..))
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Native (NativeOp (..))
@@ -166,14 +166,20 @@ spec = describe "A function arena's reveal chain" $ do
   it "waits for room while a second view holds the camera's share full, and goes on to the mouth's rest once it is cleared" $ do
     rig ← newRig
     withCave rig roomy $ \svc client lease → do
-      atFirst ← knowledgeOf svc lease
-      -- the second view's demand, the mouth's region first, is more than the camera's share holds: every chunk in it is kept
+      -- the second view demands two far regions and comes to rest, nothing of its demand pending
+      let far = [RegionCoord (20 + i) 20 0 | i ← [0, 1]]
       second ← okOf (openView svc client)
-      void $ okOf (setViewDemand svc second lease (mouthDemand : [RegionDemand (RegionCoord (20 + i) 20 0) (box 0 2 0 1) True | i ← [0 .. 11]]))
-      void (mouthView svc client lease)
+      void $ okOf (setViewDemand svc second lease [RegionDemand r (box 0 2 0 1) True | r ← far])
       waitDrain (atRest svc)
-      statusDiscovery <$> atomically (heldStatusSTM svc lease) `shouldReturn` DiscoveryPending
-      chunksGenerated rig >>= (`shouldSatisfy` Set.notMember under1)
+      atFirst ← knowledgeOf svc lease
+      -- the test borrows them: the camera's share then has less room than a chain's ask needs
+      void . okOf $ withSnapshot svc lease far $ \_ → do
+        askFitsShare svc `shouldReturn` False
+        -- the mouth comes in by a cell read, explicit work with its own reserve: the chain starts against the full share
+        readCellIn svc lease (tile 0 0 70)
+        waitDrain (atRest svc)
+        statusDiscovery <$> atomically (heldStatusSTM svc lease) `shouldReturn` DiscoveryPending
+        chunksGenerated rig >>= (`shouldSatisfy` Set.notMember under1)
       void $ okOf (setViewDemand svc second lease [])
       restIdle svc lease
       knowledgeOf svc lease >>= (`shouldSatisfy` (> atFirst))
@@ -356,6 +362,17 @@ atRest svc = do
   quiescent ← backedQuiescentSTM svc
   m ← inspectModelSTM svc
   check (quiescent && null (modelJobs m))
+
+-- | Whether a chain's ask (a region's stored maximum and the chunk figure) fits the camera's resident share as it stands: the
+-- resident bank less the explicit reserve, less what the camera's count holds.
+askFitsShare ∷ Service → IO Bool
+askFitsShare svc = do
+  m ← inspectModel svc
+  let CameraCount regions reserved chunks = modelCameraCount m
+      limits = modelLimits m
+      share = toInteger (limitBytes limits ResidentBank) - toInteger (limitExplicitResidentBytes limits)
+      ask = toInteger (limitRegionStoredBytes limits) + toInteger (limitChunkBytes limits)
+  pure (share - toInteger (regions + reserved + chunks) >= ask)
 
 -- | At rest, with the arena's chain owing nothing.
 restIdle ∷ Service → ArenaLease → IO ()
