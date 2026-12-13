@@ -351,13 +351,28 @@ chainOwnSteps = filter (\case ReadWants _ _ → False; _ → True) . chainSteps
 chainReads ∷ St → [(ArenaId, Maybe RegionCoord)]
 chainReads st = [(aid, after) | ReadWants aid after ← chainSteps st]
 
--- | Take the first of the chains' own steps ('chainOwnSteps'), in one transaction. Whether it changed anything.
+-- | Take the first of the chains' own steps ('chainOwnSteps'), in one transaction, with the passes' bookkeeping that comes before
+-- it: while the first step is bookkeeping (a pause noted, a pass started afresh or anew), it is taken and the steps read again,
+-- until the first is another step, which is taken too. Whether it changed anything.
+--
+-- NO STEP OF THE CHAINS WAITS BEHIND BOOKKEEPING: a steady supply of commits or pauses can make bookkeeping ready at every turn
+-- the chains get, and the bookkeeping is ordered before the choice of the next piece; taken with the step after it, it never uses
+-- the turn up. The order of the steps is the one 'chainSteps' gives. Each bookkeeping step changes what made it ready, and none
+-- makes another in the same transaction (nothing commits in it), so there are at most three for each arena.
 chainStepSTM ∷ Service → STM Bool
-chainStepSTM svc =
-  readSt svc >>= \st → case chainOwnSteps st of
-    [] → pure False
-    step : _ → True <$ perform step
+chainStepSTM svc = go False
   where
+    go did =
+      readSt svc >>= \st → case chainOwnSteps st of
+        [] → pure did
+        step : _
+          | passBookkeeping step → perform step >> go True
+          | otherwise → True <$ perform step
+    passBookkeeping = \case
+      NotePause _ → True
+      Afresh _ → True
+      NextPass _ → True
+      _ → False
     perform = \case
       EndPiece why → endPiece svc why
       Ask region → askFor svc region

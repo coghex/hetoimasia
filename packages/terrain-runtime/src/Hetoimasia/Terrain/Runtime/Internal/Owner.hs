@@ -322,7 +322,10 @@ nextWork svc token = do
                     , (aid, after) ← chainReads st
                     , canStartGather (gathersPerArena (serviceConfig svc)) st adm aid
                     ]
-              let backedNow = catMaybes readyTasks <> wantedReads
+              -- a wanted read's start ranks after the grant and before the other backed steps: it is one step, and each arena
+              -- has at most one wanted read in flight ('chainReadFrom'), so no backed step waits behind more than one start
+              -- for each function arena, and a steady supply of ordinary reads cannot keep a wanted read from starting
+              let backedNow = wantedReads <> catMaybes readyTasks
                   backedWaits = [(wait, w) | Right (wait, w) ← tasks]
                   -- THE FAIRNESS RULE. Staging, commits, retries, load dispatches, the backed
                   -- steps and the reveal chains' own steps (those that take no slot and start no
