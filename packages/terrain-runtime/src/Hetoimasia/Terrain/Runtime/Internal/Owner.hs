@@ -235,8 +235,8 @@ data Work
     WChain
   | -- | The start of a reveal chain's read of its arena's wanted chunks after a place: a pinned read, with the backed steps.
     WWanted !ArenaId !(Maybe RegionCoord)
-  | -- | Record the line of reads as the choice found it should be ('lineUpdate'): the places, and the next place.
-    WLine !(Map.Map ReadKey Word64) !Word64
+  | -- | The line of reads changed and nothing else is ready: the change, written by the choice, commits before the owner waits.
+    WLine
   deriving stock (Eq, Show)
 
 -- | Choose the next quantum, or wait until there is one. A transaction that retries wakes
@@ -250,7 +250,6 @@ nextWork svc token = do
   adm <- readTVar (serviceEditBank svc)
   let model = stateModel st
       closing = statePhase st == Closing
-      gathering = Set.fromList [jid | GatherJob jid ← Map.keys (stateGathers st)]
   if any (not . defectReported) (stateDefects st)
     then pure WReport
     else if (not open || stopping) && not closing
@@ -296,31 +295,35 @@ nextWork svc token = do
                     <> ")"
               yieldToGrant <- readsYield st adm storage
               let holdReads = yieldToGrant || queueFull || pressed
-              (prepareWork, commitWork) <- pickRequestWork svc st adm open holdReads
-              grantWork <- if closing || isJust (stateSlot st) || pressed then pure Nothing else grantable st adm
+              -- THE LINE'S BOOKS ARE KEPT IN THE CHOICE'S OWN TRANSACTION, never as a step: places no longer wanted are dropped and each
+              -- read found waiting is given one ('lineUpdate'), and the choice is made by the line as updated. Only when the owner
+              -- would otherwise wait is a change of the line the result itself ('WLine'), as a transaction that waits keeps no writes.
+              let lineChange = lineUpdate svc st adm holdReads
+                  cur = maybe st (\(line, next) → st {stateReadLine = line, stateNextPlace = next}) lineChange
+              forM_ lineChange $ \_ → writeTVar (serviceState svc) cur
+              (prepareWork, commitWork) <- pickRequestWork svc cur adm open holdReads
+              grantWork <- if closing || isJust (stateSlot cur) || pressed then pure Nothing else grantable cur adm
               -- a load is dispatched when the job the model would pick next can start its pinned read
               -- (only that job's arena needs a pin to spare)
               dispatchFits <-
-                if not holdReads && not (stateDispatchIdle st) && any ((== R.JobQueued) . R.jobPhase) (R.modelJobs model)
-                  then nextDispatchFits svc st adm
+                if not (stateDispatchIdle cur) && any ((== R.JobQueued) . R.jobPhase) (R.modelJobs model)
+                  then (== StartNow) <$> nextDispatchStart svc cur adm holdReads
                   else pure False
               -- A WAIT THAT IS SATISFIED IS READY WORK: each backed task is taken in its turn whether it
               -- was ready at once or its wait has been met (a finished job is never left untaken behind
               -- other work); only when nothing at all is ready does the owner block on the waits
-              let tasks = backedTasks st
+              let tasks = backedTasks cur
               readyTasks <- forM tasks $ \case
                 Left w → pure (Just w)
                 Right (wait, w) → (Just w <$ wait) `orElse` pure Nothing
               -- the chains' own steps (those that take no slot and start no read) are a kind of their own in the fairness rule
               -- (requirement 6 of #905); a read of the wanted chunks is a pinned read, started with the backed steps, under the
               -- gates every read has: not while reads are held, and only when the line of reads lets it start
-              let chainWork = if not closing && not (null (chainOwnSteps st)) then Just WChain else Nothing
+              let chainWork = if not closing && not (null (chainOwnSteps cur)) then Just WChain else Nothing
                   wantedReads =
                     [ WWanted aid after
-                    | not closing
-                    , not holdReads
-                    , (aid, after) ← chainReads st
-                    , canStartGather (gathersPerArena (serviceConfig svc)) st adm (ReadOfChain aid) aid
+                    | (aid, after) ← chainReads cur
+                    , readStart (gathersPerArena (serviceConfig svc)) cur adm holdReads (ReadOfChain aid) aid == StartNow
                     ]
               -- a read's start the line allows is taken within a bounded number of turns: the one read the backed steps
               -- start ranks after the grant and before the steps of work already running, so a steady supply of those cannot
@@ -335,58 +338,56 @@ nextWork svc token = do
                   -- being fed. Within commits the
                   -- per-arena admission order is unchanged, and the model's own round-robin and
                   -- aging decide among loads.
-                  retryWork = if stateFreed st && retryUseful st then Just WRetry else Nothing
+                  retryWork = if stateFreed cur && retryUseful cur then Just WRetry else Nothing
                   -- a dispatched load whose read was refused for temporary pressure keeps its job: its read is
                   -- started again, as a dispatch, when a pinned read of its arena can start. So is the read of a load
                   -- that has taken the chunk a generation call gave it; one still waiting for its call has no read yet.
-                  waitingCall = Set.unions (map callWaiting (Map.elems (stateCalls st)))
+                  waitingCall = Set.unions (map callWaiting (Map.elems (stateCalls cur)))
                   regatherWork =
                     listToMaybe
                       [ WRegather jid
-                      | not holdReads
-                      , j <- R.modelJobs model
+                      | j <- R.modelJobs model
                       , R.jobPhase j == R.JobRunningPhase
                       , let jid = R.jobId j
-                      , not (Set.member jid gathering)
                       , not (Set.member jid waitingCall)
-                      , Just (aid, _, _) <- [Map.lookup jid (stateLoadJobs st)]
-                      , canStartGather (gathersPerArena (serviceConfig svc)) st adm (ReadOfJob jid) aid
+                      , Just (aid, _, _) <- [Map.lookup jid (stateLoadJobs cur)]
+                      , readStart (gathersPerArena (serviceConfig svc)) cur adm holdReads (ReadOfJob jid) aid == StartNow
                       ]
                   dispatchWork = regatherWork <|> (if dispatchFits then Just WDispatch else Nothing)
                   backedReady = listToMaybe (catMaybes [grantWork] <> backedNow)
-                  inTurn = case stateTurn st of
+                  inTurn = case stateTurn cur of
                     TurnPrepare → [prepareWork, commitWork, retryWork, dispatchWork, backedReady, chainWork]
                     TurnCommit → [commitWork, retryWork, dispatchWork, backedReady, chainWork, prepareWork]
                     TurnRetry → [retryWork, dispatchWork, backedReady, chainWork, prepareWork, commitWork]
                     TurnDispatch → [dispatchWork, backedReady, chainWork, prepareWork, commitWork, retryWork]
                     TurnBacked → [backedReady, chainWork, prepareWork, commitWork, retryWork, dispatchWork]
                     TurnChain → [chainWork, prepareWork, commitWork, retryWork, dispatchWork, backedReady]
-                  -- the line of reads is recorded before any choice and before any wait
-                  lineWork = uncurry WLine <$> lineUpdate svc st adm holdReads
-              case lineWork <|> listToMaybe (catMaybes inTurn) of
+              case listToMaybe (catMaybes inTurn) of
                 Just work → pure work
                 -- a stuck grant's defect must commit: report it rather than wait (a retry would undo it)
                 Nothing
                   | stuck → pure WReport
+                  -- a change of the line must commit before the owner waits: a place found while it sleeps is recorded
+                  | isJust lineChange → pure WLine
                   | otherwise → foldr orElse retry [wait >> pure work | (wait, work) ← backedWaits]
 
 -- | Whether the job the model would dispatch next can start its pinned read: the dispatch is
 -- applied, its arena looked at, and everything it wrote rolled back (an exception caught inside
 -- the transaction discards the inner effects).
-nextDispatchFits ∷ Service → St → A.Admission → STM Bool
-nextDispatchFits svc st adm =
+nextDispatchStart ∷ Service → St → A.Admission → Bool → STM ReadStart
+nextDispatchStart svc st adm held =
   catchSTM
     ( do
         outcome <- applyEvent svc R.Dispatch
         throwSTM . DispatchPeek $ case outcome of
           Right report
-            | R.Dispatched _ (aid, _) _ _ <- R.reportDecision report → canStartGather (gathersPerArena (serviceConfig svc)) st adm ReadOfLoads aid
-          _ → False
+            | R.Dispatched _ (aid, _) _ _ <- R.reportDecision report → readStart (gathersPerArena (serviceConfig svc)) st adm held ReadOfLoads aid
+          _ → StartGone
     )
     (\(DispatchPeek fits) → pure fits)
 
--- | The answer of 'nextDispatchFits', carried out of the transaction it rolls back.
-newtype DispatchPeek = DispatchPeek Bool
+-- | The answer of 'nextDispatchStart', carried out of the transaction it rolls back.
+newtype DispatchPeek = DispatchPeek ReadStart
   deriving stock (Show)
 
 instance Exception DispatchPeek
@@ -460,13 +461,13 @@ backedTasks st = [t | Just t ← tasks]
       SlotReclaim → True
       SlotAbandon → True
 
--- | THE LINE OF READS (requirement 6 of #905, "Reads start first come, first served"), kept by the owner's choice itself
--- ('nextWork'): when the line would change, the choice is to record it ('WLine'), so a place is recorded before any read is
--- chosen and before the owner waits, on every wake. Every pinned read the owner would start now, were a pin, its credit and room
--- to spare, is listed: a request's read, the next load's dispatch (one place for all), a dispatched load's read started later, a
--- chain's read of the wanted chunks. One found unable to start (no pin of its arena, no credit, every read held, or behind an older read that can start now) takes a place
--- at the back, and keeps it until it starts ('startGatherFor', or the dispatch) or is no longer listed. 'Nothing' when the line
--- is as it should be: nothing is recorded, and no one is woken.
+-- | THE LINE OF READS (requirement 6 of #905, "Reads start first come, first served"): its books, kept in the transactions that
+-- decide ('nextWork' writes this change with the work it chooses, and chooses by the line as updated; 'startGatherFor' and the
+-- dispatch give a read they find waiting its place), never as a step of their own. Every pinned read the owner would start now,
+-- were it not held, is listed: a request's read, the next load's dispatch (one place for all), a dispatched load's read started
+-- later, a chain's read of the wanted chunks. One the decision finds waiting ('readStart': held, no pin of its arena, no credit,
+-- or behind an older read that can start now) takes a place at the back, and keeps it until it starts ('startGatherFor', or the
+-- dispatch) or is no longer listed. 'Nothing' when the line is as it should be: nothing is written, and no one is woken.
 lineUpdate ∷ Service → St → A.Admission → Bool → Maybe (Map.Map ReadKey Word64, Word64)
 lineUpdate svc st adm held
   | line' == stateReadLine st = Nothing
@@ -494,8 +495,8 @@ lineUpdate svc st adm held
     chains = [(ReadOfChain aid, aid) | (aid, _) ← chainReads st]
     wanted = readsOfRequests svc st adm <> loads <> regathers <> chains
     kept = Map.restrictKeys (stateReadLine st) (Set.fromList (map fst wanted))
-    -- whatever holds it, the line itself included ('canStartGather'): an older read that cannot start holds back none that can
-    newcomers = [key | (key, aid) ← wanted, Map.notMember key kept, held || not (canStartGather cap st adm key aid)]
+    -- whatever holds it, the line itself included ('readStart'): an older read that cannot start holds back none that can
+    newcomers = [key | (key, aid) ← wanted, Map.notMember key kept, readStart cap st adm held key aid == StartWait]
     line' = foldl' (\m (key, place) → Map.insert key place m) kept (zip newcomers [stateNextPlace st ..])
 
 -- | Whether new pinned reads wait for the grant. The first contender (the one 'grantable' grants)
@@ -668,7 +669,7 @@ requestPrepares svc st adm holdReads = requestPreparesWith svc st notStarted
     notStarted rid req = case requestReadNeed svc st adm rid req of
       Nothing → False
       Just Nothing → True
-      Just (Just aid) → not holdReads && canStartGather (gathersPerArena (serviceConfig svc)) st adm (ReadOfRequest rid) aid
+      Just (Just aid) → readStart (gathersPerArena (serviceConfig svc)) st adm holdReads (ReadOfRequest rid) aid == StartNow
 
 -- | What a request's preparation still needs: 'Nothing' once it has started (an open's task or a read in flight, or a read
 -- whose arena is gone), @Just Nothing@ when it starts no pinned read, and @Just (Just aid)@ when it starts one of that arena
@@ -856,10 +857,8 @@ perform svc = \case
       open <- sessionOpen (serviceAdmission svc)
       if not open then pure False else chainStepSTM svc
     pure (Step True stepped)
-  WLine line next → do
-    -- the line as the choice found it should be; only the owner thread writes it, so it is as the choice read it
-    atomically (modifySt svc (\s → s {stateReadLine = line, stateNextPlace = next}))
-    pure (Step True True)
+  -- the choice wrote the line's change; nothing is left to do
+  WLine → done
   WWanted aid after → do
     takeTurn svc TurnChain
     -- the read gate and the session are checked again in the transaction that starts the read, which starts only a read the
@@ -965,16 +964,20 @@ dispatchJob svc = do
   dispatched <- guardedSTM svc $ do
     st0 <- readSt svc
     adm <- readTVar (serviceEditBank svc)
-    fits <- nextDispatchFits svc st0 adm
     -- nothing is dispatched once the service stops admitting, its parent session included: a queued job is the close's to
     -- settle, with its credits, and no call is made for it ('chunkFor' runs only here)
     open <- either (const False) (const True) <$> admitting svc
-    -- the read gate, asked again as the choice asked it
+    -- THE TAKE DECIDES, by the one decision the choice proposed the dispatch by ('readStart' for the loads' shared place)
     held <- readsHeld svc
-    -- the job the model would pick cannot start its read now: nothing is dispatched (the next look
-    -- comes when a pin or a credit is returned)
+    start <- nextDispatchStart svc st0 adm held
     if not open then modifySt svc (\st → st {stateDispatchIdle = True}) >> pure Nothing
-    else if held || not fits then pure Nothing else do
+    else if start /= StartNow then do
+      -- the job the model would pick cannot start its read now: nothing is dispatched (the next look comes when a pin or a
+      -- credit is returned); a wait is recorded where it is found, the loads' shared place given if they have none
+      when (start == StartWait && Map.notMember ReadOfLoads (stateReadLine st0)) $
+        modifySt svc (\st → st {stateReadLine = Map.insert ReadOfLoads (stateNextPlace st) (stateReadLine st), stateNextPlace = stateNextPlace st + 1})
+      pure Nothing
+    else do
      outcome <- applyEvent svc R.Dispatch
      case outcome of
        Right report

@@ -41,8 +41,8 @@ module Hetoimasia.Terrain.Runtime.Internal.Backed
     -- * Gathers
   , Gathered (..)
   , ReadWhat (..)
-  , canStartGather
-  , readFits
+  , readStart
+  , ReadStart (..)
   , lineArena
   , sameCommittedSTM
   , CommittedMovedOutsideDecision (..)
@@ -679,16 +679,30 @@ readFits cap st adm aid =
     && length [() | t ← Map.elems (stateGathers st), gatherArena t == aid] < cap
     && either (const False) (const True) (A.reserve A.Foreground (pinCredits aid) adm)
 
--- | READS START FIRST COME, FIRST SERVED (requirement 6 of #905), for every kind of read and every arena, recipe arenas too: the
--- one place the owner's choice asks whether a pinned read may start. It may when it fits ('readFits') and no read waiting in
--- the line ahead of it fits: of the reads that can start now, the one with the oldest place starts first, and a read with no
--- place starts only when no read with a place can. So a freed pin goes to the read of its arena that has waited longest, and
--- freed credit to the read that has waited longest in any arena with a pin to spare. A read that cannot start now holds back
--- none that can. The holds on every read (the slot's grant, storage pressure, a full storage queue) are the caller's, and hold
--- every read alike, so the line keeps its order while they hold.
-canStartGather ∷ Int → St → Admission → ReadKey → ArenaId → Bool
-canStartGather cap st adm key aid = readFits cap st adm aid && not (any ahead (Map.toList (stateReadLine st)))
+-- | WHETHER A PINNED READ STARTS: the one decision for every kind of read and every arena (recipe arenas too), made by the
+-- owner's choice when it proposes a read and again by the transaction that takes the pin ('startGatherFor'), neither testing a
+-- condition of its own. A read is GONE when its arena is not live or its work has ended (its request no longer held, its load
+-- forgotten, a chain's read once the service stops running, or its read already in flight). It WAITS, its work kept, while
+-- reads are held (@held@: the slot's grant first, a full storage queue, pressure, a parent session that no longer admits work),
+-- while it does not fit ('readFits': a reader pin of its arena, the pin's credit), or while a read waiting in the line ahead of
+-- it fits: READS START FIRST COME, FIRST SERVED (requirement 6 of #905). Of the reads that can start now, the one with the
+-- oldest place starts first, and a read with no place starts only when no read with a place can; a read that cannot start now
+-- holds back none that can. So a freed pin goes to the read of its arena that has waited longest, and freed credit to the read
+-- that has waited longest in any arena with a pin to spare. Otherwise it starts NOW.
+data ReadStart = StartNow | StartWait | StartGone
+  deriving stock (Eq, Show)
+
+readStart ∷ Int → St → Admission → Bool → ReadKey → ArenaId → ReadStart
+readStart cap st adm held key aid
+  | Map.notMember aid (stateArenas st) || ended = StartGone
+  | held || not (readFits cap st adm aid) || any ahead (Map.toList (stateReadLine st)) = StartWait
+  | otherwise = StartNow
   where
+    ended = case key of
+      ReadOfRequest rid → Map.notMember rid (stateRequests st) || Map.member (GatherRequest rid) (stateGathers st)
+      ReadOfJob jid → Map.notMember jid (stateLoadJobs st) || Map.member (GatherJob jid) (stateGathers st)
+      ReadOfChain a → statePhase st /= Running || Map.member (GatherChain a) (stateGathers st)
+      ReadOfLoads → False
     mine = Map.lookup key (stateReadLine st)
     ahead (other, place) = other /= key && maybe True (place <) mine && maybe False (readFits cap st adm) (lineArena st other)
 
@@ -703,8 +717,8 @@ lineArena st = \case
     _ → Nothing
 
 -- | The key a read of this gather has in the line of reads.
--- | How a pinned read's start went ('startGatherFor'): started; waiting, held by the read gate or behind an older read that can
--- start now, its work still to do; or not started (the arena or the request gone, no pin, no credit).
+-- | How a pinned read's start went ('startGatherFor'): started; waiting, its work kept ('StartWait'); or not started, its work
+-- gone ('StartGone') or the store refusing the read.
 data GatherStart = GatherStarted | GatherWaits | GatherRefused
   deriving stock (Eq, Show)
 
@@ -741,36 +755,25 @@ startGatherFor svc gate key aid what = do
   st ← readSt svc
   adm ← readTVar (serviceEditBank svc)
   held ← gate
-  let cap = gathersPerArena (serviceConfig svc)
-  case Map.lookup aid (stateArenas st) of
-    Just arena
-      | not (Map.member key (stateGathers st))
-      , liveRequest st
-      , readFits cap st adm aid
-      -- WHAT THE OWNER'S CHOICE ASKED IS ASKED AGAIN in the transaction that takes the pin, as the state may have moved since:
-      -- the read gate (@gate@, the owner's: the grant first, a full storage queue, pressure, a closed session) and the line
-      -- ('canStartGather', with the read's own key). A read held, or behind an older read that can start now, waits, its work
-      -- still to do, and the owner chooses again
-      , held || not (canStartGather cap st adm (lineKeyOf key) aid) → pure GatherWaits
-      | not (Map.member key (stateGathers st))
-      , liveRequest st
-      , readFits cap st adm aid
-      , Right (grant, adm') ← A.reserve A.Foreground (pinCredits aid) adm
+  -- THE TAKE DECIDES, by the one decision the owner's choice proposed the read by ('readStart', with the read's own key and the
+  -- owner's read gate @gate@), as the state may have moved since the choice
+  case (readStart (gathersPerArena (serviceConfig svc)) st adm held (lineKeyOf key) aid, Map.lookup aid (stateArenas st)) of
+    -- a read that waits keeps its work and is given its place here if it has none: a wait is recorded where it is found
+    (StartWait, _) → do
+      when (Map.notMember (lineKeyOf key) (stateReadLine st)) $
+        writeTVar (serviceState svc) st {stateReadLine = Map.insert (lineKeyOf key) (stateNextPlace st) (stateReadLine st), stateNextPlace = stateNextPlace st + 1}
+      pure GatherWaits
+    (StartNow, Just arena)
+      | Right (grant, adm') ← A.reserve A.Foreground (pinCredits aid) adm
       , Right (store', run) ← begin arena → do
           sameCommittedSTM aid st store'
           writeTVar (serviceEditBank svc) adm'
           -- the start takes what the read needs, and gives up its place
           writeTVar (serviceState svc) (putStore aid store' st) {stateGathers = Map.insert key (GatherTask aid run grant (arenaRevision arena) (D.authKnowledge (arenaAuthority arena)) (arenaGeneration arena) (storeVersion (arenaStore arena)) WakeNow asked prepares) (stateGathers st), stateReadLine = Map.delete (lineKeyOf key) (stateReadLine st)}
           pure GatherStarted
+    -- gone, or the store refused the read
     _ → pure GatherRefused
   where
-    -- a request's read is installed only for a request the table still holds, decided in this very transaction: one cancelled
-    -- since the owner chose it would otherwise take a pin no read waiting needs (and a read of whether regions were edited would
-    -- start a build holding the regions it names with no charge for them: 'editedRequestEnded' charges only what it finds
-    -- installed)
-    liveRequest st = case key of
-      GatherRequest rid → Map.member rid (stateRequests st)
-      _ → True
     (prepares, asked) = case what of
       ReadEdited p n _ → (p, n)
       _ → (False, 0)
