@@ -508,6 +508,14 @@ lineUpdate svc st adm held
 readsYield ∷ St → A.Admission → Storage.Snapshot → STM Bool
 readsYield st adm storage = if statePhase st == Closing || isJust (stateSlot st) then pure False else readsYieldToGrant st adm storage
 
+-- | WHAT HOLDS EVERY NEW PINNED READ, asked again where a read takes its pin ('startGatherFor'): the read gate, or a parent session
+-- that no longer admits work (the owner's next choice is the close's).
+readGate ∷ Service → STM Bool
+readGate svc = do
+  held <- readsHeld svc
+  open <- sessionOpen (serviceAdmission svc)
+  pure (held || not open)
+
 -- | THE READ GATE, as the owner's choice reads it, without its side effects: no new pinned read starts while the grant goes first,
 -- the storage service's queue is full, or the pressure the owner recorded still holds.
 readsHeld ∷ Service → STM Bool
@@ -814,7 +822,14 @@ perform svc = \case
     takeTurn svc TurnChain
     -- an internal grant moves the rotation on, in the grant's own transaction
     granted <- guarded $ do
-      g <- grantSlot svc contender
+      -- WHAT THE CHOICE ASKED IS ASKED AGAIN in the grant's transaction: the session admits work, the service is not closing, the
+      -- slot is free, no pressure holds, and this contender is still the one to grant ('grantable': first, eligible, fitting)
+      st <- readSt svc
+      adm <- readTVar (serviceEditBank svc)
+      open <- sessionOpen (serviceAdmission svc)
+      pressed <- maybe (pure False) (\mark → (== mark) <$> pressureMark svc) (stateStoragePressure st)
+      next <- if not open || statePhase st == Closing || isJust (stateSlot st) || pressed then pure Nothing else grantable st adm
+      g <- if next /= Just (WGrant contender) then pure False else grantSlot svc contender
       forM_ (if g then internalPlace contender else Nothing) $ \place → modifySt svc (\s → s {stateInternalLast = Just place})
       pure g
     when granted . probe svc $ case contender of
@@ -849,10 +864,8 @@ perform svc = \case
     takeTurn svc TurnChain
     -- the read gate and the session are checked again in the transaction that starts the read, which starts only a read the
     -- chains still offer
-    started <- guarded $ do
-      open <- sessionOpen (serviceAdmission svc)
-      -- as the owner's choice offers a read: the read gate open, and the start asks the line ('startGatherFor')
-      if not open then pure False else chainReadSTM (\a from → readsHeld svc >>= \held → if held then pure False else (== GatherStarted) <$> startGatherFor svc (GatherChain a) a (ReadWanted from)) svc aid after
+    -- the start asks the read gate, the session and the line again ('startGatherFor')
+    started <- guarded $ chainReadSTM (\a from → (== GatherStarted) <$> startGatherFor svc (readGate svc) (GatherChain a) a (ReadWanted from)) svc aid after
     pure (Step True started)
   WReport → do
     -- A defect was recorded where nothing could throw (a host callback that failed
@@ -956,10 +969,12 @@ dispatchJob svc = do
     -- nothing is dispatched once the service stops admitting, its parent session included: a queued job is the close's to
     -- settle, with its credits, and no call is made for it ('chunkFor' runs only here)
     open <- either (const False) (const True) <$> admitting svc
+    -- the read gate, asked again as the choice asked it
+    held <- readsHeld svc
     -- the job the model would pick cannot start its read now: nothing is dispatched (the next look
     -- comes when a pin or a credit is returned)
     if not open then modifySt svc (\st → st {stateDispatchIdle = True}) >> pure Nothing
-    else if not fits then pure Nothing else do
+    else if held || not fits then pure Nothing else do
      outcome <- applyEvent svc R.Dispatch
      case outcome of
        Right report
@@ -985,7 +1000,7 @@ dispatchJob svc = do
       Left why → pure (Left why)
       -- a load that waits for its chunk's call starts its read once the call has given its chunk
       Right Nothing → pure (Right ())
-      Right (Just cover) → startedLoad <$> atomically (startGatherFor svc (GatherJob jid) aid (ReadLoad region cover))
+      Right (Just cover) → startedLoad <$> guardedSTM svc (startGatherFor svc (readGate svc) (GatherJob jid) aid (ReadLoad region cover))
     forM_ (either Just (const Nothing) started) $ \why → do
       defect <- atomically (forgetLoad svc jid >> finishJob svc jid (Left (SourceFailure (Text.pack why))))
       forM_ defect $ \text → failWith svc (AccountingDefect text) []
@@ -1001,7 +1016,7 @@ regatherJob svc jid = do
   forM_ (Map.lookup jid (stateLoadJobs st)) $ \(aid, region, cover) → do
     started <- case checkPieces region cover of
       Left why → pure (Left why)
-      Right () → startedLoad <$> atomically (startGatherFor svc (GatherJob jid) aid (ReadLoad region cover))
+      Right () → startedLoad <$> guardedSTM svc (startGatherFor svc (readGate svc) (GatherJob jid) aid (ReadLoad region cover))
     forM_ (either Just (const Nothing) started) $ \why → do
       defect <- atomically (forgetLoad svc jid >> finishJob svc jid (Left (SourceFailure (Text.pack why))))
       forM_ defect $ \text → failWith svc (AccountingDefect text) []
@@ -1010,7 +1025,7 @@ regatherJob svc jid = do
 startedLoad ∷ GatherStart → Either String ()
 startedLoad = \case
   GatherStarted → Right ()
-  GatherInLine → Right ()
+  GatherWaits → Right ()
   GatherRefused → Left "the arena of a dispatched load closed, or no pin was available"
 
 -- | ONE CALL PER CHUNK. A dispatched load of a function arena that loads its region's chunk waits for the region's call, if there
@@ -1473,7 +1488,7 @@ prepareReq svc rid = do
   st <- atomically (readSt svc)
   let withArena req k = maybe (pure False) k (reqArena req >>= \aid → (,) aid <$> Map.lookup aid (stateArenas st))
       -- a read the line holds back is still to prepare: the owner chooses again
-      started aid what = (== GatherStarted) <$> atomically (startGatherFor svc (GatherRequest rid) aid what)
+      started aid what = (== GatherStarted) <$> guardedSTM svc (startGatherFor svc (readGate svc) (GatherRequest rid) aid what)
   case Map.lookup rid (stateRequests st) of
    Nothing → pure False
    Just req → case reqCmd req of

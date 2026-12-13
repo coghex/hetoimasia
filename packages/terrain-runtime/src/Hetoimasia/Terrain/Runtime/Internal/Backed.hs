@@ -703,9 +703,9 @@ lineArena st = \case
     _ → Nothing
 
 -- | The key a read of this gather has in the line of reads.
--- | How a pinned read's start went ('startGatherFor'): started; waiting in the line behind an older read that can start now, its
--- work still to do; or not started (the arena or the request gone, no pin, no credit).
-data GatherStart = GatherStarted | GatherInLine | GatherRefused
+-- | How a pinned read's start went ('startGatherFor'): started; waiting, held by the read gate or behind an older read that can
+-- start now, its work still to do; or not started (the arena or the request gone, no pin, no credit).
+data GatherStart = GatherStarted | GatherWaits | GatherRefused
   deriving stock (Eq, Show)
 
 lineKeyOf ∷ GatherFor → ReadKey
@@ -736,20 +736,22 @@ data ReadWhat
   | -- | a function arena's chain's read of a page of the chunks its store records as wanted, after a region ('Nothing': from the first)
     ReadWanted !(Maybe RegionCoord)
 
-startGatherFor ∷ Service → GatherFor → ArenaId → ReadWhat → STM GatherStart
-startGatherFor svc key aid what = do
+startGatherFor ∷ Service → STM Bool → GatherFor → ArenaId → ReadWhat → STM GatherStart
+startGatherFor svc gate key aid what = do
   st ← readSt svc
   adm ← readTVar (serviceEditBank svc)
+  held ← gate
   let cap = gathersPerArena (serviceConfig svc)
   case Map.lookup aid (stateArenas st) of
     Just arena
       | not (Map.member key (stateGathers st))
       , liveRequest st
       , readFits cap st adm aid
-      -- THE LINE IS ASKED AGAIN in the transaction that takes the pin ('canStartGather', with the read's own key): the state may
-      -- have moved since the owner chose the read. An older read that can start now goes first; this one waits, its work still
-      -- to do, and the owner chooses again
-      , not (canStartGather cap st adm (lineKeyOf key) aid) → pure GatherInLine
+      -- WHAT THE OWNER'S CHOICE ASKED IS ASKED AGAIN in the transaction that takes the pin, as the state may have moved since:
+      -- the read gate (@gate@, the owner's: the grant first, a full storage queue, pressure, a closed session) and the line
+      -- ('canStartGather', with the read's own key). A read held, or behind an older read that can start now, waits, its work
+      -- still to do, and the owner chooses again
+      , held || not (canStartGather cap st adm (lineKeyOf key) aid) → pure GatherWaits
       | not (Map.member key (stateGathers st))
       , liveRequest st
       , readFits cap st adm aid
@@ -762,11 +764,12 @@ startGatherFor svc key aid what = do
           pure GatherStarted
     _ → pure GatherRefused
   where
-    -- a read of whether regions were edited is installed only for a request the table still holds, decided in this very
-    -- transaction: one cancelled since the owner chose it would otherwise start a build holding the regions it names with no
-    -- charge for them ('editedRequestEnded' charges only what it finds installed)
-    liveRequest st = case (key, what) of
-      (GatherRequest rid, ReadEdited {}) → Map.member rid (stateRequests st)
+    -- a request's read is installed only for a request the table still holds, decided in this very transaction: one cancelled
+    -- since the owner chose it would otherwise take a pin no read waiting needs (and a read of whether regions were edited would
+    -- start a build holding the regions it names with no charge for them: 'editedRequestEnded' charges only what it finds
+    -- installed)
+    liveRequest st = case key of
+      GatherRequest rid → Map.member rid (stateRequests st)
       _ → True
     (prepares, asked) = case what of
       ReadEdited p n _ → (p, n)
