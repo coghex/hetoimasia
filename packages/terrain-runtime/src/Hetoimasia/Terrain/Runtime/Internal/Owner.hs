@@ -300,9 +300,9 @@ nextWork svc token = do
               -- would otherwise wait is a change of the line the result itself ('WLine'), as a transaction that waits keeps no writes.
               let lineChange = lineUpdate svc st adm holdReads
                   cur = maybe st (\(line, next) → st {stateReadLine = line, stateNextPlace = next}) lineChange
-              forM_ lineChange $ \_ → writeTVar (serviceState svc) cur
+              forM_ lineChange $ \(line, next) → modifySt svc (\s → s {stateReadLine = line, stateNextPlace = next})
               (prepareWork, commitWork) <- pickRequestWork svc cur adm open holdReads
-              grantWork <- if closing || isJust (stateSlot cur) || pressed then pure Nothing else grantable cur adm
+              grantWork <- grantNext svc cur adm
               -- a load is dispatched when the job the model would pick next can start its pinned read
               -- (only that job's arena needs a pin to spare)
               dispatchFits <-
@@ -319,7 +319,7 @@ nextWork svc token = do
               -- the chains' own steps (those that take no slot and start no read) are a kind of their own in the fairness rule
               -- (requirement 6 of #905); a read of the wanted chunks is a pinned read, started with the backed steps, under the
               -- gates every read has: not while reads are held, and only when the line of reads lets it start
-              let chainWork = if not closing && not (null (chainOwnSteps cur)) then Just WChain else Nothing
+              let chainWork = if not (null (chainOwnSteps cur)) then Just WChain else Nothing
                   wantedReads =
                     [ WWanted aid after
                     | (aid, after) ← chainReads cur
@@ -583,6 +583,15 @@ grantStuck st adm sn
       ContendRelease {} → Nothing
 
 -- | The contender the slot is granted to next, when its credits are available now.
+-- | THE GRANT'S ONE DECISION, made by the owner's choice when it proposes a grant and again by the grant's transaction, which
+-- grants only the contender it gives: the parent session admits work, the service is not closing, the slot is free, no storage
+-- pressure holds, and the first contender is eligible and fits ('grantable').
+grantNext ∷ Service → St → A.Admission → STM (Maybe Work)
+grantNext svc st adm = do
+  open <- sessionOpen (serviceAdmission svc)
+  pressed <- maybe (pure False) (\mark → (== mark) <$> pressureMark svc) (stateStoragePressure st)
+  if not open || statePhase st == Closing || isJust (stateSlot st) || pressed then pure Nothing else grantable st adm
+
 grantable ∷ St → A.Admission → STM (Maybe Work)
 grantable st adm = do
   candidates <- contenders st
@@ -823,13 +832,10 @@ perform svc = \case
     takeTurn svc TurnChain
     -- an internal grant moves the rotation on, in the grant's own transaction
     granted <- guarded $ do
-      -- WHAT THE CHOICE ASKED IS ASKED AGAIN in the grant's transaction: the session admits work, the service is not closing, the
-      -- slot is free, no pressure holds, and this contender is still the one to grant ('grantable': first, eligible, fitting)
+      -- THE TAKE DECIDES, by the one decision the choice proposed the grant by ('grantNext'): it grants only the contender given
       st <- readSt svc
       adm <- readTVar (serviceEditBank svc)
-      open <- sessionOpen (serviceAdmission svc)
-      pressed <- maybe (pure False) (\mark → (== mark) <$> pressureMark svc) (stateStoragePressure st)
-      next <- if not open || statePhase st == Closing || isJust (stateSlot st) || pressed then pure Nothing else grantable st adm
+      next <- grantNext svc st adm
       g <- if next /= Just (WGrant contender) then pure False else grantSlot svc contender
       forM_ (if g then internalPlace contender else Nothing) $ \place → modifySt svc (\s → s {stateInternalLast = Just place})
       pure g
