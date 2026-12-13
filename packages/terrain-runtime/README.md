@@ -414,7 +414,7 @@ while the storage queue is full. **Waiting reads start first come, first served,
 build among them; a load's read at its dispatch; a load's read started later, once its chunk was
 generated or again after pressure; a reveal chain's read of its wanted chunks) that the owner finds
 unable to start, for want of a reader pin of its arena, the pin's credit, room in the storage queue,
-or while every read is held, takes a place at the back of one line (`stateReadLine`) and keeps it
+or while every read is held, or behind an older read that can start now, takes a place at the back of one line (`stateReadLine`) and keeps it
 until it starts or is no longer wanted. Of the reads that can start now, the one with the oldest
 place starts first, and a read with no place starts only when no read with a place can; a read that
 cannot start now holds back none that can. So a freed pin goes to the read of its arena that has
