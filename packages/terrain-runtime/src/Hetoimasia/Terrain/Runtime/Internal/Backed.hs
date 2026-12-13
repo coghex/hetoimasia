@@ -42,6 +42,8 @@ module Hetoimasia.Terrain.Runtime.Internal.Backed
   , Gathered (..)
   , ReadWhat (..)
   , canStartGather
+  , readFits
+  , lineArena
   , sameCommittedSTM
   , CommittedMovedOutsideDecision (..)
   , editBankChecked
@@ -668,11 +670,43 @@ data Gathered
 
 -- | Whether a gather for an arena can start now: the arena is live, it has a pin to spare,
 -- and the edit bank grants the pin's credit.
-canStartGather ∷ Int → St → Admission → ArenaId → Bool
-canStartGather cap st adm aid =
+-- | Whether a pinned read of the arena would start at once if no other read waited: the arena open, one of its reader pins
+-- to spare and the pin's credit in the edit bank.
+readFits ∷ Int → St → Admission → ArenaId → Bool
+readFits cap st adm aid =
   Map.member aid (stateArenas st)
     && length [() | t ← Map.elems (stateGathers st), gatherArena t == aid] < cap
     && either (const False) (const True) (A.reserve A.Foreground (pinCredits aid) adm)
+
+-- | READS START FIRST COME, FIRST SERVED (requirement 6 of #905), for every kind of read and every arena, recipe arenas too: the
+-- one place the owner's choice asks whether a pinned read may start. It may when it fits ('readFits') and no read waiting in
+-- the line ahead of it fits: of the reads that can start now, the one with the oldest place starts first, and a read with no
+-- place starts only when no read with a place can. So a freed pin goes to the read of its arena that has waited longest, and
+-- freed credit to the read that has waited longest in any arena with a pin to spare. A read that cannot start now holds back
+-- none that can. The holds on every read (the slot's grant, storage pressure, a full storage queue) are the caller's, and hold
+-- every read alike, so the line keeps its order while they hold.
+canStartGather ∷ Int → St → Admission → ReadKey → ArenaId → Bool
+canStartGather cap st adm key aid = readFits cap st adm aid && not (any ahead (Map.toList (stateReadLine st)))
+  where
+    mine = Map.lookup key (stateReadLine st)
+    ahead (other, place) = other /= key && maybe True (place <) mine && maybe False (readFits cap st adm) (lineArena st other)
+
+-- | The arena a waiting read reads: for the loads not yet dispatched, the arena of the one the model would dispatch next.
+lineArena ∷ St → ReadKey → Maybe ArenaId
+lineArena st = \case
+  ReadOfRequest rid → Map.lookup rid (stateRequests st) >>= reqArena
+  ReadOfJob jid → (\(aid, _, _) → aid) <$> Map.lookup jid (stateLoadJobs st)
+  ReadOfChain aid → Just aid
+  ReadOfLoads → case snd (R.step (stateModel st) R.Dispatch) of
+    Right report | R.Dispatched _ (aid, _) _ _ ← R.reportDecision report → Just aid
+    _ → Nothing
+
+-- | The key a read of this gather has in the line of reads.
+lineKeyOf ∷ GatherFor → ReadKey
+lineKeyOf = \case
+  GatherRequest rid → ReadOfRequest rid
+  GatherJob jid → ReadOfJob jid
+  GatherChain aid → ReadOfChain aid
 
 -- | Start a gather of some columns: the pin's credit is secured BEFORE the pin is taken; no
 -- credit, no pin. False when nothing was started.
@@ -704,12 +738,13 @@ startGatherFor svc key aid what = do
     Just arena
       | not (Map.member key (stateGathers st))
       , liveRequest st
-      , canStartGather (gathersPerArena (serviceConfig svc)) st adm aid
+      -- the owner's choice asked the line ('canStartGather'); the start takes what the read needs, and gives up its place
+      , readFits (gathersPerArena (serviceConfig svc)) st adm aid
       , Right (grant, adm') ← A.reserve A.Foreground (pinCredits aid) adm
       , Right (store', run) ← begin arena → do
           sameCommittedSTM aid st store'
           writeTVar (serviceEditBank svc) adm'
-          writeTVar (serviceState svc) (putStore aid store' st) {stateGathers = Map.insert key (GatherTask aid run grant (arenaRevision arena) (D.authKnowledge (arenaAuthority arena)) (arenaGeneration arena) (storeVersion (arenaStore arena)) WakeNow asked prepares) (stateGathers st)}
+          writeTVar (serviceState svc) (putStore aid store' st) {stateGathers = Map.insert key (GatherTask aid run grant (arenaRevision arena) (D.authKnowledge (arenaAuthority arena)) (arenaGeneration arena) (storeVersion (arenaStore arena)) WakeNow asked prepares) (stateGathers st), stateReadLine = Map.delete (lineKeyOf key) (stateReadLine st)}
           pure True
     _ → pure False
   where

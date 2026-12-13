@@ -582,13 +582,10 @@ chainSlotOver svc aid (_, pin) recordCause done = do
         | region `elem` pieceNamed p → pure (Left ("a chain's plan named a chunk it was given: " <> Text.pack (show region)))
         | ChainBatch ← pieceTarget p, length (pieceNamed p) >= 2, not (pieceSingle p) → do
             -- A BATCH THAT NAMES A THIRD CHUNK IS PLANNED AGAIN AS ONE STRUCTURAL UPDATE: one inspection reads at most the chunk
-            -- its obligation belongs to and the one across the face. Its asks and analysed chunks go, and it starts again.
-            forM_ (pieceAsks p) $ \r → applyEvent svc (R.ReleaseChunkAsk aid r)
-            releaseGround p
-            attempt ← newAttempt svc
-            setPiece p {pieceNamed = [], pieceAsks = [], pieceSingle = True, pieceAttempt = attempt}
-            dropOrphanAnalyses svc
-            pure (Right ())
+            -- its obligation belongs to and the one across the face, the two the batch named first, which its first update
+            -- reads. The piece keeps its attempt, its asks and its analysed chunks, which go at its end as always (requirements
+            -- 2 and 5); a third chunk named by the one update is requirement 4's defect.
+            Right () <$ setPiece p {pieceSingle = True}
         | ChainBatch ← pieceTarget p, length (pieceNamed p) >= 2 →
             pure (Left ("one structural update needs a third chunk: " <> Text.pack (show (pieceNamed p <> [region]))))
         | ChainBatch ← pieceTarget p → Right () <$ setPiece p {pieceNamed = pieceNamed p <> [region]}

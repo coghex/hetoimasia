@@ -132,6 +132,9 @@ ownerMain svc token = mask_ $ do
   where
     logger = serviceLogger svc
     loop lastIdle = do
+      -- the line of reads is kept before the choice, in a transaction of its own: a place is recorded once, whether or not the
+      -- owner then finds work or waits
+      atomically (syncReadLine svc)
       work <- tryNonAsync (atomically (nextWork svc token)) >>= \case
         Right chosen → pure chosen
         Left failure → do
@@ -263,9 +266,10 @@ nextWork svc token = do
           | otherwise → do
               -- THE GRANT IS NOT STARVED BY READS THAT KEEP STARTING: while the slot is free and the first
               -- contender is a transaction that fits now, or waits for credits that pinned reads in flight
-              -- hold, no new pinned read starts (no request's gather, no load's dispatch): the wait is bounded
-              -- by the reads already in flight, and the grant comes next once it fits. A refusal no read can
-              -- cure (nothing in flight) stalls nothing.
+              -- hold, no new pinned read starts (no request's gather, no load's dispatch, no chain's read):
+              -- the wait is bounded by the reads already in flight, and the grant comes next once it fits. A
+              -- refusal no read can cure (nothing in flight) stalls nothing. The reads held keep their places
+              -- in the line of reads ('syncReadLine') and start first come, first served once the hold ends.
               --
               -- TEMPORARY PRESSURE FROM THE STORAGE SERVICE NEVER SETTLES A REQUEST OR ENDS THE OWNER, AND IS
               -- NEVER RETRIED AT ONCE. No pinned read starts while the storage service's queue is full (its
@@ -308,23 +312,20 @@ nextWork svc token = do
               readyTasks <- forM tasks $ \case
                 Left w → pure (Just w)
                 Right (wait, w) → (Just w <$ wait) `orElse` pure Nothing
-              -- the reveal chains are stepped when a step would change something ('chainSteps'); a pinned read of the wanted
-              -- chunks starts as any read does, so not while reads are held for the grant, and only when a read of the arena can
-              -- start
               -- the chains' own steps (those that take no slot and start no read) are a kind of their own in the fairness rule
               -- (requirement 6 of #905); a read of the wanted chunks is a pinned read, started with the backed steps, under the
-              -- gates every read has: not while reads are held, and only when a read of the arena can start
+              -- gates every read has: not while reads are held, and only when the line of reads lets it start
               let chainWork = if not closing && not (null (chainOwnSteps st)) then Just WChain else Nothing
                   wantedReads =
                     [ WWanted aid after
                     | not closing
                     , not holdReads
                     , (aid, after) ← chainReads st
-                    , canStartGather (gathersPerArena (serviceConfig svc)) st adm aid
+                    , canStartGather (gathersPerArena (serviceConfig svc)) st adm (ReadOfChain aid) aid
                     ]
-              -- a wanted read's start ranks after the grant and before the other backed steps: it is one step, and each arena
-              -- has at most one wanted read in flight ('chainReadFrom'), so no backed step waits behind more than one start
-              -- for each function arena, and a steady supply of ordinary reads cannot keep a wanted read from starting
+              -- a read's start the line allows is taken within a bounded number of turns: the one read the backed steps
+              -- start ranks after the grant and before the steps of work already running, so a steady supply of those cannot
+              -- keep it waiting; it is one step, and each arena has at most one wanted read in flight ('chainReadFrom')
               let backedNow = wantedReads <> catMaybes readyTasks
                   backedWaits = [(wait, w) | Right (wait, w) ← tasks]
                   -- THE FAIRNESS RULE. Staging, commits, retries, load dispatches, the backed
@@ -350,7 +351,7 @@ nextWork svc token = do
                       , not (Set.member jid gathering)
                       , not (Set.member jid waitingCall)
                       , Just (aid, _, _) <- [Map.lookup jid (stateLoadJobs st)]
-                      , canStartGather (gathersPerArena (serviceConfig svc)) st adm aid
+                      , canStartGather (gathersPerArena (serviceConfig svc)) st adm (ReadOfJob jid) aid
                       ]
                   dispatchWork = regatherWork <|> (if dispatchFits then Just WDispatch else Nothing)
                   backedReady = listToMaybe (catMaybes [grantWork] <> backedNow)
@@ -378,7 +379,7 @@ nextDispatchFits svc st adm =
         outcome <- applyEvent svc R.Dispatch
         throwSTM . DispatchPeek $ case outcome of
           Right report
-            | R.Dispatched _ (aid, _) _ _ <- R.reportDecision report → canStartGather (gathersPerArena (serviceConfig svc)) st adm aid
+            | R.Dispatched _ (aid, _) _ _ <- R.reportDecision report → canStartGather (gathersPerArena (serviceConfig svc)) st adm ReadOfLoads aid
           _ → False
     )
     (\(DispatchPeek fits) → pure fits)
@@ -457,6 +458,44 @@ backedTasks st = [t | Just t ← tasks]
       SlotDiscovery → True
       SlotReclaim → True
       SlotAbandon → True
+
+-- | THE LINE OF READS (requirement 6 of #905, "Reads start first come, first served"), kept in one transaction before each of
+-- the owner's choices. Every pinned read the owner would start now, were a pin, its credit and room to spare, is listed: a
+-- request's read, the next load's dispatch (one place for all), a dispatched load's read started later, a chain's read of the
+-- wanted chunks. One found unable to start (no pin of its arena, no credit, or a hold on every read) takes a place at the back,
+-- and keeps it until it starts ('startGatherFor', or the dispatch) or is no longer listed. A check records only a read's place,
+-- once: nothing is written when the line is as it was, so no one is woken.
+syncReadLine ∷ Service → STM ()
+syncReadLine svc = do
+  st <- readSt svc
+  adm <- readTVar (serviceEditBank svc)
+  held <- readsHeld svc
+  let cap = gathersPerArena (serviceConfig svc)
+      model = stateModel st
+      waitingCall = Set.unions (map callWaiting (Map.elems (stateCalls st)))
+      gathering = Set.fromList [jid | GatherJob jid ← Map.keys (stateGathers st)]
+      loads =
+        [ (ReadOfLoads, aid)
+        | not (stateDispatchIdle st)
+        , any ((== R.JobQueued) . R.jobPhase) (R.modelJobs model)
+        , Just aid ← [lineArena st ReadOfLoads]
+        ]
+      regathers =
+        [ (ReadOfJob jid, aid)
+        | j ← R.modelJobs model
+        , R.jobPhase j == R.JobRunningPhase
+        , let jid = R.jobId j
+        , not (Set.member jid gathering)
+        , not (Set.member jid waitingCall)
+        , Just (aid, _, _) ← [Map.lookup jid (stateLoadJobs st)]
+        ]
+      chains = [(ReadOfChain aid, aid) | (aid, _) ← chainReads st]
+      wanted = readsOfRequests svc st adm <> loads <> regathers <> chains
+      kept = Map.restrictKeys (stateReadLine st) (Set.fromList (map fst wanted))
+      newcomers = [key | (key, aid) ← wanted, Map.notMember key kept, held || not (readFits cap st adm aid)]
+      line' = foldl' (\m (key, place) → Map.insert key place m) kept (zip newcomers [stateNextPlace st ..])
+  when (line' /= stateReadLine st) $
+    modifySt svc (\s → s {stateReadLine = line', stateNextPlace = stateNextPlace st + fromIntegral (length newcomers)})
 
 -- | Whether new pinned reads wait for the grant. The first contender (the one 'grantable' grants)
 -- is a store transaction, and either its worst-case credits fit now (the grant is made this turn),
@@ -584,15 +623,74 @@ pickRequestWork svc st adm open holdReads = do
     , case sortOn fst candidates of (_, rid) : _ → Just (WCommit rid); [] → Nothing
     )
   where
-    model = stateModel st
-    regionCov = Map.fromList [((R.regionArena r, R.regionCoord r), (R.regionCoverage r, R.regionEvicting r, isJust (R.regionChunkBytes r) && not (R.regionChunkEvicting r))) | r <- R.modelRegions model]
-    reqInfo = Map.fromList [(R.requestId i, i) | i <- R.modelRequests model]
+    needsPrepare = requestPrepares svc st adm holdReads
     ordered = sortOn (reqSeq . snd) (Map.toList (stateRequests st))
     live = [(rid, req) | (rid, req) <- ordered, not (isDoneReq req)]
     -- per-arena admission order for the commands whose answers depend on the arena's revision; a regional
     -- snapshot is labelled with the version it pinned and orders against nothing: each is its own group
     groups = Map.fromListWith (flip (<>)) [(if isRegionalReq req then Left rid else Right (reqArena req), [(rid, req)]) | (rid, req) <- live]
     isDoneReq req = case reqPhase req of Done → True; _ → False
+    firstEligible [] = pure Nothing
+    firstEligible ((rid, req) : rest) = do
+      eligible <- endpointEligible (reqEndpoint req)
+      if not eligible
+        then firstEligible rest
+        else pure $ case reqPhase req of
+          -- a commit is offered only when its arbitration would decide something
+          phase | Just offer ← offerOf phase, not (commitWaits st open rid req offer) → Just (reqSeq req, rid)
+          Announced | statePhase st == Running, open → Just (reqSeq req, rid)
+          _ → Nothing
+
+-- | The requests whose preparation would start a pinned read now, were a pin, its credit and room to spare: the reads of the
+-- requests that may wait in the line of reads.
+readsOfRequests ∷ Service → St → A.Admission → [(ReadKey, ArenaId)]
+readsOfRequests svc st adm =
+  [ (ReadOfRequest rid, aid)
+  | (rid, req) ← Map.toList (stateRequests st)
+  , Just (Just aid) ← [requestReadNeed svc st adm rid req]
+  , requestPreparesWith svc st (\_ _ → True) (rid, req)
+  ]
+
+-- | Whether a request is prepared now: its preparation is ready and not started, its read (if it starts one) allowed by the line
+-- of reads and not held.
+requestPrepares ∷ Service → St → A.Admission → Bool → (RequestId, Req) → Bool
+requestPrepares svc st adm holdReads = requestPreparesWith svc st notStarted
+  where
+    notStarted rid req = case requestReadNeed svc st adm rid req of
+      Nothing → False
+      Just Nothing → True
+      Just (Just aid) → not holdReads && canStartGather (gathersPerArena (serviceConfig svc)) st adm (ReadOfRequest rid) aid
+
+-- | What a request's preparation still needs: 'Nothing' once it has started (an open's task or a read in flight, or a read
+-- whose arena is gone), @Just Nothing@ when it starts no pinned read, and @Just (Just aid)@ when it starts one of that arena
+-- (a read, a removal's gather, a retry's probe).
+requestReadNeed ∷ Service → St → A.Admission → RequestId → Req → Maybe (Maybe ArenaId)
+requestReadNeed _ st _ rid req = case reqCmd req of
+  -- an outcome already fixed, a surface with no demand's included, needs no pin, gather or storage read
+  cmd | isDecided cmd || demandlessCmd cmd → Just Nothing
+  COpen {} → if Map.member rid (stateOpens st) then Nothing else Just Nothing
+  CAttach {} → Just Nothing
+  CAttachFrom {} → Just Nothing
+  CGrow {} → Just Nothing
+  -- a retry with its probe in flight is started work; one that must probe starts it as any read does
+  CRetry
+    | Map.member (GatherRequest rid) (stateGathers st) → Nothing
+    | otherwise → case reqArena req >>= \aid → (,) aid <$> Map.lookup aid (stateArenas st) of
+        Just (aid, arena)
+          | not (gvReleasing (growthView (arenaStore arena))), (probed, _) ← retryProbe arena, any (\(_, _, ps) → not (null ps)) probed →
+              Just (Just aid)
+        _ → Just Nothing
+  _
+    | Map.member (GatherRequest rid) (stateGathers st) → Nothing
+    | otherwise → Just <$> reqArena req
+
+-- | Whether a request's preparation is ready, @started@ saying whether it has not started yet.
+requestPreparesWith ∷ Service → St → (RequestId → Req → Bool) → (RequestId, Req) → Bool
+requestPreparesWith _ st notStarted = needsPrepare
+  where
+    model = stateModel st
+    regionCov = Map.fromList [((R.regionArena r, R.regionCoord r), (R.regionCoverage r, R.regionEvicting r, isJust (R.regionChunkBytes r) && not (R.regionChunkEvicting r))) | r <- R.modelRegions model]
+    reqInfo = Map.fromList [(R.requestId i, i) | i <- R.modelRequests model]
     needsPrepare (rid, req) = not (behindSlot req) && not (behindGrowth req) && case reqPhase req of
       Waiting → satisfied rid req && notStarted rid req
       StagedPhase sg → stale rid sg && notStarted rid req
@@ -612,22 +710,6 @@ pickRequestWork svc st adm open holdReads = do
     -- pending extra's release of that arena: what it reads (the allowance, the growth state) is still
     -- moving, and its answer must not depend on how far that run has got
     behindGrowth req = isCreatorCommand req && maybe False (growthInSlot st) (reqArena req)
-    -- an open has one preparation task; a read or a removal one gather at a time, started only
-    -- when its arena has a pin to spare and the edit bank its credit
-    notStarted rid req = case reqCmd req of
-      -- an outcome already fixed, a surface with no demand's included, needs no pin, gather or storage read
-      cmd | isDecided cmd || demandlessCmd cmd → True
-      COpen {} → not (Map.member rid (stateOpens st))
-      CAttach {} → True
-      CAttachFrom {} → True
-      CGrow {} → True
-      -- a retry with its probe in flight is started work; one that must probe starts it as any read does
-      CRetry → not (Map.member (GatherRequest rid) (stateGathers st)) && case reqArena req >>= \aid → (,) aid <$> Map.lookup aid (stateArenas st) of
-        Just (aid, arena)
-          | not (gvReleasing (growthView (arenaStore arena))), (probed, _) ← retryProbe arena, any (\(_, _, ps) → not (null ps)) probed →
-              not holdReads && canStartGather (gathersPerArena (serviceConfig svc)) st adm aid
-        _ → True
-      _ → not holdReads && not (Map.member (GatherRequest rid) (stateGathers st)) && maybe False (canStartGather (gathersPerArena (serviceConfig svc)) st adm) (reqArena req)
     satisfied rid req = case reqCmd req of
       cmd | isDecided cmd → True
       COpen {} → True
@@ -667,16 +749,6 @@ pickRequestWork svc st adm open holdReads = do
     readStale req r = case (readRevisions r, reqArena req >>= \aid → Map.lookup aid (stateArenas st)) of
       (Just at, Just arena) → not (readCurrent arena (reqCmd req) at)
       _ → False
-    firstEligible [] = pure Nothing
-    firstEligible ((rid, req) : rest) = do
-      eligible <- endpointEligible (reqEndpoint req)
-      if not eligible
-        then firstEligible rest
-        else pure $ case reqPhase req of
-          -- a commit is offered only when its arbitration would decide something
-          phase | Just offer ← offerOf phase, not (commitWaits st open rid req offer) → Just (reqSeq req, rid)
-          Announced | statePhase st == Running, open → Just (reqSeq req, rid)
-          _ → Nothing
 
 -- ---------------------------------------------------------------------------
 -- Performing work
@@ -783,7 +855,7 @@ perform svc = \case
         held <- readsHeld svc
         st <- readSt svc
         adm <- readTVar (serviceEditBank svc)
-        pure (not held && canStartGather (gathersPerArena (serviceConfig svc)) st adm a)
+        pure (not held && canStartGather (gathersPerArena (serviceConfig svc)) st adm (ReadOfChain a) a)
   WReport → do
     -- A defect was recorded where nothing could throw (a host callback that failed
     -- inside a closing transaction). The cleanup is committed; now the owner ends
@@ -883,6 +955,8 @@ dispatchJob svc = do
      case outcome of
        Right report
          | R.Dispatched jid (aid, region) cover loadsChunk <- R.reportDecision report → do
+             -- a dispatch gives up the place the loads not yet dispatched share in the line of reads
+             modifySt svc (\st → st {stateReadLine = Map.delete ReadOfLoads (stateReadLine st)})
              startJobWork svc jid cover
              case checkPieces region cover of
                Left why → pure (Just (jid, aid, region, Left why))

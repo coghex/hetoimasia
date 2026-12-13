@@ -176,6 +176,7 @@ module Hetoimasia.Terrain.Runtime.Internal.Types
   , OpenTask (..)
   , OpenPhase (..)
   , GatherFor (..)
+  , ReadKey (..)
   , GatherTask (..)
   , ReadRun (..)
   , RegionalRec (..)
@@ -1753,6 +1754,16 @@ data OpenPhase
 
 -- | Whose a gather is: a request's staging (a read's answer or a removal's preparation),
 -- or a load job's detail.
+-- | A pinned read waiting in the line of reads (requirement 6 of #905, "Reads start first come, first served"): a request's read,
+-- the next load's read at its dispatch (one place for every load not yet dispatched, since the model says which is next), a
+-- dispatched load's read started later, or a chain's read of its arena's wanted chunks.
+data ReadKey
+  = ReadOfRequest !RequestId
+  | ReadOfLoads
+  | ReadOfJob !JobId
+  | ReadOfChain !ArenaId
+  deriving stock (Eq, Ord, Show)
+
 data GatherFor
   = GatherRequest !RequestId
   | GatherJob !JobId
@@ -2029,6 +2040,11 @@ data St = St
     stateLineHead ∷ !(Maybe LineHead)
   , -- | The arena whose piece ended last: another arena with work ready goes before it goes again.
     stateChainLast ∷ !(Maybe ArenaId)
+  , -- | THE LINE OF READS: the place of each pinned read the owner found unable to start, kept until it starts or is no longer
+    -- wanted. The owner thread only; one number for each waiting read, so bounded by the requests, loads and arenas.
+    stateReadLine ∷ !(Map ReadKey Word64)
+  , -- | The next place in the line of reads.
+    stateNextPlace ∷ !Word64
   , -- | For each region whose chunk has arrived and is not yet published, the dispatched jobs that have taken it. Written by the
     -- owner (a job takes the chunk, or ends) and by the transaction that lets go of a call after the close; the chunk is discarded
     -- when the last of them ends without publishing it.
@@ -2099,6 +2115,8 @@ initialState config limits =
     , statePiece = Nothing
     , stateLineHead = Nothing
     , stateChainLast = Nothing
+    , stateReadLine = Map.empty
+    , stateNextPlace = 0
     , stateTakers = Map.empty
     , stateNextSource = 1
     , stateNextCall = 0
