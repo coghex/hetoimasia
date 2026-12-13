@@ -310,7 +310,7 @@ nextWork svc token = do
               -- a load is dispatched when the job the model would pick next can start its pinned read
               -- (only that job's arena needs a pin to spare)
               dispatchFits <-
-                if not (stateDispatchIdle cur) && any ((== R.JobQueued) . R.jobPhase) (R.modelJobs model)
+                if not (stateDispatchIdle cur) && any ((== R.JobQueued) . R.jobPhase) (R.modelJobs (stateModel cur))
                   then (== StartNow) <$> nextDispatchStart svc cur admNow holdReads
                   else pure False
               -- A WAIT THAT IS SATISFIED IS READY WORK: each backed task is taken in its turn whether it
@@ -350,7 +350,7 @@ nextWork svc token = do
                   regatherWork =
                     listToMaybe
                       [ WRegather jid
-                      | j <- R.modelJobs model
+                      | j <- R.modelJobs (stateModel cur)
                       , R.jobPhase j == R.JobRunningPhase
                       , let jid = R.jobId j
                       , not (Set.member jid waitingCall)
@@ -837,8 +837,9 @@ perform svc = \case
     -- an internal grant moves the rotation on, in the grant's own transaction
     granted <- guarded $ do
       -- THE TAKE DECIDES, by the one decision the choice proposed the grant by ('grantNext'): it grants only the contender given.
-      -- Its host checks (the session, eligibility) run here, first; 'grantSlot' then reads the state as it stands after them and
-      -- decides and writes on that
+      -- 'grantNext' picks the contender on the copy read here, before its host checks (the session, eligibility); the grant is
+      -- taken only after 'grantSlot' reads the state again after them and checks the slot free, the arena live, the request
+      -- held and the credits, and writes on that
       st <- readSt svc
       adm <- readTVar (serviceEditBank svc)
       next <- grantNext svc st adm
@@ -1032,9 +1033,8 @@ dispatchJob svc = do
   idleAfter <- stateDispatchIdle <$> atomically (readSt svc)
   pure (isJust dispatched || idleAfter /= idleBefore)
 
--- | Start again the pinned read of a dispatched load whose read was refused for temporary pressure
--- (the job kept its load-job slot and its charges); a read that cannot start ends the job as a
--- dispatch that could not start does.
+-- | Start again the pinned read of a dispatched load that waits in the line (the job kept its load-job slot and its charges):
+-- it starts, or waits again; only a read that is gone (its arena closed, its job ended) or bad pieces end the job.
 regatherJob ∷ Service → R.JobId → IO ()
 regatherJob svc jid = do
   st <- atomically (readSt svc)
@@ -1051,7 +1051,7 @@ startedLoad ∷ GatherStart → Either String ()
 startedLoad = \case
   GatherStarted → Right ()
   GatherWaits → Right ()
-  GatherRefused → Left "the arena of a dispatched load closed, or no pin was available"
+  GatherRefused → Left "the arena of a dispatched load closed, or the load ended"
 
 -- | ONE CALL PER CHUNK. A dispatched load of a function arena that loads its region's chunk waits for the region's call, if there
 -- is one, whatever its phase; or takes the chunk that has arrived for the region and been handed out, if one has (it becomes one of

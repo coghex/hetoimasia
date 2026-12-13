@@ -669,8 +669,6 @@ data Gathered
   | -- | Cancelled and drained: nothing to deliver.
     GatheredNothing
 
--- | Whether a gather for an arena can start now: the arena is live, it has a pin to spare,
--- and the edit bank grants the pin's credit.
 -- | Whether a pinned read of the arena would start at once if no other read waited: the arena open, one of its reader pins
 -- to spare and the pin's credit in the edit bank.
 readFits ∷ Int → St → Admission → ArenaId → Bool
@@ -737,8 +735,6 @@ lineKeyOf = \case
   GatherJob jid → ReadOfJob jid
   GatherChain aid → ReadOfChain aid
 
--- | Start a gather of some columns: the pin's credit is secured BEFORE the pin is taken; no
--- credit, no pin. False when nothing was started.
 -- | What a pinned read reads.
 data ReadWhat
   = -- | The columns' runs over their ranges, keeping at most this many.
@@ -759,6 +755,8 @@ data ReadWhat
   | -- | a function arena's chain's read of a page of the chunks its store records as wanted, after a region ('Nothing': from the first)
     ReadWanted !(Maybe RegionCoord)
 
+-- | Start a pinned read, as 'readStart' decides on the state after the read gate's host checks: the pin's credit is secured
+-- BEFORE the pin is taken (no credit, no pin). Started; or waiting, with its place in the line; or refused, as gone.
 startGatherFor ∷ Service → STM Bool → GatherFor → ArenaId → ReadWhat → STM GatherStart
 startGatherFor svc gate key aid what = do
   -- THE HOST'S CHECKS FIRST (the read gate's eligibility callbacks and the session may change the state), then the state as it
