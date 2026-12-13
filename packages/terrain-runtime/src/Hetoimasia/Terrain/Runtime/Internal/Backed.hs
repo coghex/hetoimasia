@@ -694,17 +694,26 @@ data ReadStart = StartNow | StartWait | StartGone
 
 readStart ∷ Int → St → Admission → Bool → ReadKey → ArenaId → ReadStart
 readStart cap st adm held key aid
-  | Map.notMember aid (stateArenas st) || ended = StartGone
+  | not (readLive st key aid) = StartGone
   | held || not (readFits cap st adm aid) || any ahead (Map.toList (stateReadLine st)) = StartWait
   | otherwise = StartNow
   where
-    ended = case key of
-      ReadOfRequest rid → Map.notMember rid (stateRequests st) || Map.member (GatherRequest rid) (stateGathers st)
-      ReadOfJob jid → Map.notMember jid (stateLoadJobs st) || Map.member (GatherJob jid) (stateGathers st)
-      ReadOfChain a → statePhase st /= Running || Map.member (GatherChain a) (stateGathers st)
-      ReadOfLoads → False
     mine = Map.lookup key (stateReadLine st)
-    ahead (other, place) = other /= key && maybe True (place <) mine && maybe False (readFits cap st adm) (lineArena st other)
+    -- an older read that is gone or cannot start holds back none
+    ahead (other, place) = other /= key && maybe True (place <) mine && maybe False (\a → readLive st other a && readFits cap st adm a) (lineArena st other)
+
+-- | Whether a read is still to start, the one liveness 'readStart' asks of a read and of each read ahead of it: its arena live
+-- and its work not ended (its request held; its load dispatched, remembered and running, not being cancelled; a chain's read
+-- while the service runs) nor its read already in flight.
+readLive ∷ St → ReadKey → ArenaId → Bool
+readLive st key aid = Map.member aid (stateArenas st) && case key of
+  ReadOfRequest rid → Map.member rid (stateRequests st) && Map.notMember (GatherRequest rid) (stateGathers st)
+  ReadOfJob jid →
+    Map.member jid (stateLoadJobs st)
+      && any (\j → R.jobId j == jid && R.jobPhase j == R.JobRunningPhase) (R.modelJobs (stateModel st))
+      && Map.notMember (GatherJob jid) (stateGathers st)
+  ReadOfChain a → statePhase st == Running && Map.notMember (GatherChain a) (stateGathers st)
+  ReadOfLoads → True
 
 -- | The arena a waiting read reads: for the loads not yet dispatched, the arena of the one the model would dispatch next.
 lineArena ∷ St → ReadKey → Maybe ArenaId

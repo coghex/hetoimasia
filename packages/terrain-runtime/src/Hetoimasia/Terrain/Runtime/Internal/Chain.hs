@@ -381,7 +381,7 @@ chainStepSTM svc = go False
         forM_ (statePiece st) $ \p →
           modifySt svc $ \cur →
             cur
-              { stateAnalyses = Map.insert (pieceArena p, region) (AnalysisRec (pieceGround p) AnalysisUnclaimed (stateNextCall cur) (pieceAttempt p)) (stateAnalyses cur)
+              { stateAnalyses = Map.insert (pieceArena p, region) (AnalysisRec AnalysisUnclaimed (stateNextCall cur) (pieceAttempt p)) (stateAnalyses cur)
               , stateNextCall = stateNextCall cur + 1
               }
       DropOrphans → dropOrphanAnalyses svc

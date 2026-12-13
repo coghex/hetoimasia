@@ -276,7 +276,9 @@ applyEvent svc event = do
 -- most pockets a generator can return (every covered cell a slope of its own, 8,192 pockets): the finished analysis keeps
 -- 2,598,728 bytes alive beside its packed chunk (a walk of its heap); making it holds beside that at most about 3.42 MB (the
 -- pieces, their lists, the union-find and the maps that group them, worked out from "Hetoimasia.Terrain.Internal.Pockets").
--- 8 MiB covers both, and a chunk whose pockets have more face openings than that one.
+-- The worker also holds the one packed chunk it was handed at its claim until it reports, the chunk figure at most (18,008
+-- bytes, 'maxPackedChunkBytes'), whether or not its arena still charges for it. 8 MiB covers all three (about 6.04 MB), and a
+-- chunk whose pockets have more face openings than that one.
 analysedChunkBytes ∷ Word64
 analysedChunkBytes = 8 * 1024 * 1024
 

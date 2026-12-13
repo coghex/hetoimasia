@@ -1489,10 +1489,13 @@ data PieceGround = ∀ s. PieceGround !(GeneratedSource s) !(TVar (GenChunks s))
 -- generation worker (claimed, reported, let go of by its guard), each in one transaction with the service's state; readers, the
 -- owner thread, the workers and the invariant check; lifetime, from the piece's request to the piece's end, or the worker's
 -- report after that.
+--
+-- The record names no chunk and holds none of the arena's: a worker is handed, at its claim, only the one packed chunk it
+-- analyses, the source and where the result goes, so an arena that retires while a worker is held in the sky-level function
+-- keeps nothing else alive. That one packed input (the chunk figure at most) is held by the worker until it reports, within the
+-- analysis's reservation ('analysedChunkBytes').
 data AnalysisRec = AnalysisRec
-  { -- | The ground of the piece it is made for, where a made analysis is written.
-    analysisGround ∷ !PieceGround
-  , analysisPhase ∷ !AnalysisPhase
+  { analysisPhase ∷ !AnalysisPhase
   , -- | Its creation serial, from the one counter of generation calls ('stateNextCall'): workers take calls and analyses
     -- in creation order.
     analysisSerial ∷ {-# UNPACK #-} !Word64
