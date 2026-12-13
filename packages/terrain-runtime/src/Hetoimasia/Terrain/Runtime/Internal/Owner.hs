@@ -244,135 +244,152 @@ data Work
 -- the parent session's admission, a stop, or a storage job a task waits for.
 nextWork ∷ Service → StopToken → STM Work
 nextWork svc token = do
-  st <- readSt svc
-  open <- sessionOpen (serviceAdmission svc)
   stopping <- stopRequested token
-  adm <- readTVar (serviceEditBank svc)
+  -- THE HOST'S CHECKS FIRST ('hostFirst'): the choice is made on the state read after every eligibility it consults was asked
+  hostFirst svc (choiceChecks svc stopping) (chooseWork svc stopping)
+
+-- | The choices made before any request's eligibility is consulted, in their order.
+earlyWork ∷ Bool → Bool → St → Maybe Work
+earlyWork open stopping st
+  | any (not . defectReported) (stateDefects st) = Just WReport
+  | (not open || stopping) && not closing = Just WCloseSession
+  | key Seq.:< _ ← Seq.viewl (stateVictims st) = Just (WVictim key)
+  | jid : _ ← ackableJobs st = Just (WAck jid)
+  | key : _ ← [key | (key, call) ← Map.toList (stateCalls st), CallEnded _ ← [callPhase call]] = Just (WCallEnded key)
+  | closing && stateBorrowers st == 0 && stopping && backedIdle st = Just WStop
+  | otherwise = Nothing
+  where
+    closing = statePhase st == Closing
+
+-- | The choice's host checks ('hostFirst'): every eligibility the choice consults on this state, asked as the choice consults
+-- them; they decide nothing.
+choiceChecks ∷ Service → Bool → Host → St → A.Admission → STM ()
+choiceChecks svc stopping host st adm = when (isNothing (earlyWork (hostOpen host) stopping st)) $ do
+  storage <- Storage.snapshotOf (serviceStorage svc)
+  pressed <- maybe (pure False) (\mark → (== mark) <$> pressureMark svc) (stateStoragePressure st)
+  unless (statePhase st == Closing || isJust (stateSlot st) || pressed) (void (grantStuck host st adm storage))
+  yieldToGrant <- readsYield host st adm storage
+  void (pickRequestWork svc host st adm (yieldToGrant || Storage.snQueued storage >= maxQueuedJobs || pressed))
+  void (grantNext svc host st adm)
+
+-- | The choice, a decision of 'hostFirst': @st@ and @adm@ are read after its checks, and eligibility is their recorded answer.
+chooseWork ∷ Service → Bool → Host → St → A.Admission → STM Work
+chooseWork svc stopping host st adm = do
   let closing = statePhase st == Closing
-  if any (not . defectReported) (stateDefects st)
-    then pure WReport
-    else if (not open || stopping) && not closing
-    then pure WCloseSession
-    else case Seq.viewl (stateVictims st) of
-      key Seq.:< _ → pure (WVictim key)
-      Seq.EmptyL → case ackableJobs st of
-        jid : _ → pure (WAck jid)
-        []
-          | key : _ ← [key | (key, call) ← Map.toList (stateCalls st), CallEnded _ ← [callPhase call]] → pure (WCallEnded key)
-          | closing && stateBorrowers st == 0 && stopping && backedIdle st → pure WStop
-          | otherwise → do
-              -- THE GRANT IS NOT STARVED BY READS THAT KEEP STARTING: while the slot is free and the first
-              -- contender is a transaction that fits now, or waits for credits that pinned reads in flight
-              -- hold, no new pinned read starts (no request's gather, no load's dispatch, no chain's read):
-              -- the wait is bounded by the reads already in flight, and the grant comes next once it fits. A
-              -- refusal no read can cure (nothing in flight) stalls nothing. The reads held keep their places
-              -- in the line of reads ('lineUpdate') and start first come, first served once the hold ends.
-              --
-              -- TEMPORARY PRESSURE FROM THE STORAGE SERVICE NEVER SETTLES A REQUEST OR ENDS THE OWNER, AND IS
-              -- NEVER RETRIED AT ONCE. No pinned read starts while the storage service's queue is full (its
-              -- first job would be refused). A caller refused for pressure keeps its place and records the
-              -- mark ('notePressure'): while the storage service and the edit bank still hold exactly that,
-              -- no new storage work starts (no read, load or grant; a pressured open waits on its own wake).
-              -- Reading them here wakes the owner when any capacity is taken or returned.
-              storage <- Storage.snapshotOf (serviceStorage svc)
-              -- a mark seen changed is cleared, so it can never match again
-              pressed <- case stateStoragePressure st of
-                Nothing → pure False
-                Just mark → do
-                  now <- pressureMark svc
-                  if now == mark then pure True else False <$ modifySt svc (\s → s {stateStoragePressure = Nothing})
-              let queueFull = Storage.snQueued storage >= maxQueuedJobs
-              -- A GRANT NOTHING CAN EVER FUND IS LOUD, NEVER A WAIT: the first contender's transaction does
-              -- not fit and nothing is in flight that could return what it needs (no pinned read, no slot
-              -- work, no storage job). On a bank the service accepts only records nothing bounds (held
-              -- closes) can take that room.
-              stuck <- if closing || isJust (stateSlot st) || pressed then pure False else grantStuck st adm storage
-              when stuck $
-                recordDefect svc . OwnerDefect . Text.pack $
-                  "the next transaction can never be granted: the edit bank cannot fund it and nothing in flight can (held closes: "
-                    <> show (length (Storage.snHeld storage))
-                    <> ")"
-              yieldToGrant <- readsYield st adm storage
-              let holdReads = yieldToGrant || queueFull || pressed
-              -- THE LINE'S BOOKS ARE KEPT IN THE CHOICE'S OWN TRANSACTION, never as a step: places no longer wanted are dropped and each
-              -- read found waiting is given one ('lineUpdate'), and the choice is made by the line as updated. Only when the owner
-              -- would otherwise wait is a change of the line the result itself ('WLine'), as a transaction that waits keeps no writes.
-              -- the read gate's host checks above may have changed the state: the line and the proposals are made on the state as
-              -- it stands after them (every take decides again on its own)
-              stNow <- readSt svc
-              admNow <- readTVar (serviceEditBank svc)
-              let lineChange = lineUpdate svc stNow admNow holdReads
-                  cur = maybe stNow (\(line, next) → stNow {stateReadLine = line, stateNextPlace = next}) lineChange
-              forM_ lineChange $ \(line, next) → modifySt svc (\s → s {stateReadLine = line, stateNextPlace = next})
-              (prepareWork, commitWork) <- pickRequestWork svc cur admNow open holdReads
-              grantWork <- grantNext svc cur admNow
-              -- a load is dispatched when the job the model would pick next can start its pinned read
-              -- (only that job's arena needs a pin to spare)
-              dispatchFits <-
-                if not (stateDispatchIdle cur) && any ((== R.JobQueued) . R.jobPhase) (R.modelJobs (stateModel cur))
-                  then (== StartNow) <$> nextDispatchStart svc cur admNow holdReads
-                  else pure False
-              -- A WAIT THAT IS SATISFIED IS READY WORK: each backed task is taken in its turn whether it
-              -- was ready at once or its wait has been met (a finished job is never left untaken behind
-              -- other work); only when nothing at all is ready does the owner block on the waits
-              let tasks = backedTasks cur
-              readyTasks <- forM tasks $ \case
-                Left w → pure (Just w)
-                Right (wait, w) → (Just w <$ wait) `orElse` pure Nothing
-              -- the chains' own steps (those that take no slot and start no read) are a kind of their own in the fairness rule
-              -- (requirement 6 of #905); a read of the wanted chunks is a pinned read, started with the backed steps, under the
-              -- gates every read has: not while reads are held, and only when the line of reads lets it start
-              let chainWork = if not (null (chainOwnSteps cur)) then Just WChain else Nothing
-                  wantedReads =
-                    [ WWanted aid after
-                    | (aid, after) ← chainReads cur
-                    , readStart (gathersPerArena (serviceConfig svc)) cur admNow holdReads (ReadOfChain aid) aid == StartNow
-                    ]
-              -- a read's start the line allows is taken within a bounded number of turns: the one read the backed steps
-              -- start ranks after the grant and before the steps of work already running, so a steady supply of those cannot
-              -- keep it waiting; it is one step, and each arena has at most one wanted read in flight ('chainReadFrom')
-              let backedNow = wantedReads <> catMaybes readyTasks
-                  backedWaits = [(wait, w) | Right (wait, w) ← tasks]
-                  -- THE FAIRNESS RULE. Staging, commits, retries, load dispatches, the backed
-                  -- steps and the reveal chains' own steps (those that take no slot and start no
-                  -- read: a piece taken in hand, an ask, an analysis started, a piece's end, the
-                  -- bookkeeping of the passes and the line) take turns whenever two or more are
-                  -- ready: each ready kind gets one quantum in every six, whatever the others are
-                  -- being fed. Within commits the
-                  -- per-arena admission order is unchanged, and the model's own round-robin and
-                  -- aging decide among loads.
-                  retryWork = if stateFreed cur && retryUseful cur then Just WRetry else Nothing
-                  -- a dispatched load whose read was refused for temporary pressure keeps its job: its read is
-                  -- started again, as a dispatch, when a pinned read of its arena can start. So is the read of a load
-                  -- that has taken the chunk a generation call gave it; one still waiting for its call has no read yet.
-                  waitingCall = Set.unions (map callWaiting (Map.elems (stateCalls cur)))
-                  regatherWork =
-                    listToMaybe
-                      [ WRegather jid
-                      | j <- R.modelJobs (stateModel cur)
-                      , R.jobPhase j == R.JobRunningPhase
-                      , let jid = R.jobId j
-                      , not (Set.member jid waitingCall)
-                      , Just (aid, _, _) <- [Map.lookup jid (stateLoadJobs cur)]
-                      , readStart (gathersPerArena (serviceConfig svc)) cur admNow holdReads (ReadOfJob jid) aid == StartNow
-                      ]
-                  dispatchWork = regatherWork <|> (if dispatchFits then Just WDispatch else Nothing)
-                  backedReady = listToMaybe (catMaybes [grantWork] <> backedNow)
-                  inTurn = case stateTurn cur of
-                    TurnPrepare → [prepareWork, commitWork, retryWork, dispatchWork, backedReady, chainWork]
-                    TurnCommit → [commitWork, retryWork, dispatchWork, backedReady, chainWork, prepareWork]
-                    TurnRetry → [retryWork, dispatchWork, backedReady, chainWork, prepareWork, commitWork]
-                    TurnDispatch → [dispatchWork, backedReady, chainWork, prepareWork, commitWork, retryWork]
-                    TurnBacked → [backedReady, chainWork, prepareWork, commitWork, retryWork, dispatchWork]
-                    TurnChain → [chainWork, prepareWork, commitWork, retryWork, dispatchWork, backedReady]
-              case listToMaybe (catMaybes inTurn) of
-                Just work → pure work
-                -- a stuck grant's defect must commit: report it rather than wait (a retry would undo it)
-                Nothing
-                  | stuck → pure WReport
-                  -- a change of the line must commit before the owner waits: a place found while it sleeps is recorded
-                  | isJust lineChange → pure WLine
-                  | otherwise → foldr orElse retry [wait >> pure work | (wait, work) ← backedWaits]
+  case earlyWork (hostOpen host) stopping st of
+    Just work → pure work
+    Nothing → do
+      -- THE GRANT IS NOT STARVED BY READS THAT KEEP STARTING: while the slot is free and the first
+      -- contender is a transaction that fits now, or waits for credits that pinned reads in flight
+      -- hold, no new pinned read starts (no request's gather, no load's dispatch, no chain's read):
+      -- the wait is bounded by the reads already in flight, and the grant comes next once it fits. A
+      -- refusal no read can cure (nothing in flight) stalls nothing. The reads held keep their places
+      -- in the line of reads ('lineUpdate') and start first come, first served once the hold ends.
+      --
+      -- TEMPORARY PRESSURE FROM THE STORAGE SERVICE NEVER SETTLES A REQUEST OR ENDS THE OWNER, AND IS
+      -- NEVER RETRIED AT ONCE. No pinned read starts while the storage service's queue is full (its
+      -- first job would be refused). A caller refused for pressure keeps its place and records the
+      -- mark ('notePressure'): while the storage service and the edit bank still hold exactly that,
+      -- no new storage work starts (no read, load or grant; a pressured open waits on its own wake).
+      -- Reading them here wakes the owner when any capacity is taken or returned.
+      storage <- Storage.snapshotOf (serviceStorage svc)
+      -- a mark seen changed is cleared, so it can never match again
+      pressed <- case stateStoragePressure st of
+        Nothing → pure False
+        Just mark → do
+          now <- pressureMark svc
+          if now == mark then pure True else False <$ modifySt svc (\s → s {stateStoragePressure = Nothing})
+      let queueFull = Storage.snQueued storage >= maxQueuedJobs
+      -- A GRANT NOTHING CAN EVER FUND IS LOUD, NEVER A WAIT: the first contender's transaction does
+      -- not fit and nothing is in flight that could return what it needs (no pinned read, no slot
+      -- work, no storage job). On a bank the service accepts only records nothing bounds (held
+      -- closes) can take that room.
+      stuck <- if closing || isJust (stateSlot st) || pressed then pure False else grantStuck host st adm storage
+      when stuck $
+        recordDefect svc . OwnerDefect . Text.pack $
+          "the next transaction can never be granted: the edit bank cannot fund it and nothing in flight can (held closes: "
+            <> show (length (Storage.snHeld storage))
+            <> ")"
+      yieldToGrant <- readsYield host st adm storage
+      let holdReads = yieldToGrant || queueFull || pressed
+      -- THE LINE'S BOOKS ARE KEPT IN THE CHOICE'S OWN TRANSACTION, never as a step: places no longer wanted are dropped and each
+      -- read found waiting is given one ('lineUpdate'), and the choice is made by the line as updated. Only when the owner
+      -- would otherwise wait is a change of the line the result itself ('WLine'), as a transaction that waits keeps no writes.
+      -- the state with the writes above (a pressure mark cleared, a defect recorded): no host check has run since it was read
+      stNow <- readSt svc
+      let admNow = adm
+      let lineChange = lineUpdate svc stNow admNow holdReads
+          cur = maybe stNow (\(line, next) → stNow {stateReadLine = line, stateNextPlace = next}) lineChange
+      forM_ lineChange $ \(line, next) → modifySt svc (\s → s {stateReadLine = line, stateNextPlace = next})
+      (prepareWork, commitWork) <- pickRequestWork svc host cur admNow holdReads
+      grantWork <- grantNext svc host cur admNow
+      -- a load is dispatched when the job the model would pick next can start its pinned read
+      -- (only that job's arena needs a pin to spare)
+      dispatchFits <-
+        if not (stateDispatchIdle cur) && any ((== R.JobQueued) . R.jobPhase) (R.modelJobs (stateModel cur))
+          then (== StartNow) <$> nextDispatchStart svc cur admNow holdReads
+          else pure False
+      -- A WAIT THAT IS SATISFIED IS READY WORK: each backed task is taken in its turn whether it
+      -- was ready at once or its wait has been met (a finished job is never left untaken behind
+      -- other work); only when nothing at all is ready does the owner block on the waits
+      let tasks = backedTasks cur
+      readyTasks <- forM tasks $ \case
+        Left w → pure (Just w)
+        Right (wait, w) → (Just w <$ wait) `orElse` pure Nothing
+      -- the chains' own steps (those that take no slot and start no read) are a kind of their own in the fairness rule
+      -- (requirement 6 of #905); a read of the wanted chunks is a pinned read, started with the backed steps, under the
+      -- gates every read has: not while reads are held, and only when the line of reads lets it start
+      let chainWork = if not (null (chainOwnSteps cur)) then Just WChain else Nothing
+          wantedReads =
+            [ WWanted aid after
+            | (aid, after) ← chainReads cur
+            , readStart (gathersPerArena (serviceConfig svc)) cur admNow holdReads (ReadOfChain aid) aid == StartNow
+            ]
+      -- a read's start the line allows is taken within a bounded number of turns: the one read the backed steps
+      -- start ranks after the grant and before the steps of work already running, so a steady supply of those cannot
+      -- keep it waiting; it is one step, and each arena has at most one wanted read in flight ('chainReadFrom')
+      let backedNow = wantedReads <> catMaybes readyTasks
+          backedWaits = [(wait, w) | Right (wait, w) ← tasks]
+          -- THE FAIRNESS RULE. Staging, commits, retries, load dispatches, the backed
+          -- steps and the reveal chains' own steps (those that take no slot and start no
+          -- read: a piece taken in hand, an ask, an analysis started, a piece's end, the
+          -- bookkeeping of the passes and the line) take turns whenever two or more are
+          -- ready: each ready kind gets one quantum in every six, whatever the others are
+          -- being fed. Within commits the
+          -- per-arena admission order is unchanged, and the model's own round-robin and
+          -- aging decide among loads.
+          retryWork = if stateFreed cur && retryUseful cur then Just WRetry else Nothing
+          -- a dispatched load whose read was refused for temporary pressure keeps its job: its read is
+          -- started again, as a dispatch, when a pinned read of its arena can start. So is the read of a load
+          -- that has taken the chunk a generation call gave it; one still waiting for its call has no read yet.
+          waitingCall = Set.unions (map callWaiting (Map.elems (stateCalls cur)))
+          regatherWork =
+            listToMaybe
+              [ WRegather jid
+              | j <- R.modelJobs (stateModel cur)
+              , R.jobPhase j == R.JobRunningPhase
+              , let jid = R.jobId j
+              , not (Set.member jid waitingCall)
+              , Just (aid, _, _) <- [Map.lookup jid (stateLoadJobs cur)]
+              , readStart (gathersPerArena (serviceConfig svc)) cur admNow holdReads (ReadOfJob jid) aid == StartNow
+              ]
+          dispatchWork = regatherWork <|> (if dispatchFits then Just WDispatch else Nothing)
+          backedReady = listToMaybe (catMaybes [grantWork] <> backedNow)
+          inTurn = case stateTurn cur of
+            TurnPrepare → [prepareWork, commitWork, retryWork, dispatchWork, backedReady, chainWork]
+            TurnCommit → [commitWork, retryWork, dispatchWork, backedReady, chainWork, prepareWork]
+            TurnRetry → [retryWork, dispatchWork, backedReady, chainWork, prepareWork, commitWork]
+            TurnDispatch → [dispatchWork, backedReady, chainWork, prepareWork, commitWork, retryWork]
+            TurnBacked → [backedReady, chainWork, prepareWork, commitWork, retryWork, dispatchWork]
+            TurnChain → [chainWork, prepareWork, commitWork, retryWork, dispatchWork, backedReady]
+      case listToMaybe (catMaybes inTurn) of
+        Just work → pure work
+        -- a stuck grant's defect must commit: report it rather than wait (a retry would undo it)
+        Nothing
+          | stuck → pure WReport
+          -- a change of the line must commit before the owner waits: a place found while it sleeps is recorded
+          | isJust lineChange → pure WLine
+          | otherwise → foldr orElse retry [wait >> pure work | (wait, work) ← backedWaits]
 
 -- | Whether the job the model would dispatch next can start its pinned read: the dispatch is
 -- applied, its arena looked at, and everything it wrote rolled back (an exception caught inside
@@ -509,33 +526,40 @@ lineUpdate svc st adm held
 -- other reason (credits held by anything but reads, or no contender at all: an earlier request of
 -- its arena still to commit, internal work waiting its turn, a paused arena) holds no read.
 -- | Whether the grant goes before a new read: never while the service closes or the slot is held.
-readsYield ∷ St → A.Admission → Storage.Snapshot → STM Bool
-readsYield st adm storage = if statePhase st == Closing || isJust (stateSlot st) then pure False else readsYieldToGrant st adm storage
+readsYield ∷ Host → St → A.Admission → Storage.Snapshot → STM Bool
+readsYield host st adm storage = if statePhase st == Closing || isJust (stateSlot st) then pure False else readsYieldToGrant host st adm storage
 
 -- | WHAT HOLDS EVERY NEW PINNED READ, asked again where a read takes its pin ('startGatherFor'): the read gate, or a parent session
--- that no longer admits work (the owner's next choice is the close's).
-readGate ∷ Service → STM Bool
-readGate svc = do
-  held <- readsHeld svc
-  open <- sessionOpen (serviceAdmission svc)
-  pure (held || not open)
+-- that no longer admits work (the owner's next choice is the close's). Read in a decision of 'hostFirst', on its host and state.
+readGate ∷ Service → Host → St → A.Admission → STM Bool
+readGate svc host st adm = (|| not (hostOpen host)) <$> readsHeld svc host st adm
+
+-- | The read gate's host checks ('hostFirst'): the eligibility it consults on this state; they decide nothing.
+gateChecks ∷ Service → Host → St → A.Admission → STM ()
+gateChecks svc host st adm = void (readGate svc host st adm)
+
+-- | Start a pinned read in a transaction of its own: the read gate's host checks first, then 'startGatherFor' on the state
+-- read after them ('hostFirst').
+startGather ∷ Service → GatherFor → ArenaId → ReadWhat → STM GatherStart
+startGather svc key aid what =
+  hostFirst svc (gateChecks svc) $ \host st adm → do
+    held <- readGate svc host st adm
+    startGatherFor svc held st adm key aid what
 
 -- | THE READ GATE, as the owner's choice reads it, without its side effects: no new pinned read starts while the grant goes first,
 -- the storage service's queue is full, or the pressure the owner recorded still holds.
-readsHeld ∷ Service → STM Bool
-readsHeld svc = do
-  st <- readSt svc
-  adm <- readTVar (serviceEditBank svc)
+readsHeld ∷ Service → Host → St → A.Admission → STM Bool
+readsHeld svc host st adm = do
   storage <- Storage.snapshotOf (serviceStorage svc)
   pressed <- case stateStoragePressure st of
     Nothing → pure False
     Just mark → (== mark) <$> pressureMark svc
-  yieldToGrant <- readsYield st adm storage
+  yieldToGrant <- readsYield host st adm storage
   pure (yieldToGrant || Storage.snQueued storage >= maxQueuedJobs || pressed)
 
-readsYieldToGrant ∷ St → A.Admission → Storage.Snapshot → STM Bool
-readsYieldToGrant st adm sn = do
-  candidates <- contenders st
+readsYieldToGrant ∷ Host → St → A.Admission → Storage.Snapshot → STM Bool
+readsYieldToGrant host st adm sn = do
+  candidates <- contenders host st
   pure $ case candidates of
     c : _
       | Just aid <- transactionArena c →
@@ -565,11 +589,11 @@ readsYieldToGrant st adm sn = do
 
 -- | Whether the first contender is a transaction that cannot fit and nothing in flight could make
 -- room for it: no pinned read, no job of the storage service (the slot is free when this is asked).
-grantStuck ∷ St → A.Admission → Storage.Snapshot → STM Bool
-grantStuck st adm sn
+grantStuck ∷ Host → St → A.Admission → Storage.Snapshot → STM Bool
+grantStuck host st adm sn
   | not (Map.null (stateGathers st)) || not (null (Storage.snJobs sn)) || not (Map.null (stateClosing st)) = pure False
   | otherwise = do
-      candidates <- contenders st
+      candidates <- contenders host st
       pure $ case candidates of
         c : _
           | Just aid <- transactionArena c →
@@ -588,16 +612,16 @@ grantStuck st adm sn
 -- | The contender the slot is granted to next, when its credits are available now.
 -- | THE GRANT'S ONE DECISION, made by the owner's choice when it proposes a grant and again by the grant's transaction, which
 -- grants only the contender it gives: the parent session admits work, the service is not closing, the slot is free, no storage
--- pressure holds, and the first contender is eligible and fits ('grantable').
-grantNext ∷ Service → St → A.Admission → STM (Maybe Work)
-grantNext svc st adm = do
-  open <- sessionOpen (serviceAdmission svc)
+-- pressure holds, and the first contender is eligible and fits ('grantable'). Read in a decision of 'hostFirst' (and in its
+-- checks, to ask the eligibility it consults).
+grantNext ∷ Service → Host → St → A.Admission → STM (Maybe Work)
+grantNext svc host st adm = do
   pressed <- maybe (pure False) (\mark → (== mark) <$> pressureMark svc) (stateStoragePressure st)
-  if not open || statePhase st == Closing || isJust (stateSlot st) || pressed then pure Nothing else grantable st adm
+  if not (hostOpen host) || statePhase st == Closing || isJust (stateSlot st) || pressed then pure Nothing else grantable host st adm
 
-grantable ∷ St → A.Admission → STM (Maybe Work)
-grantable st adm = do
-  candidates <- contenders st
+grantable ∷ Host → St → A.Admission → STM (Maybe Work)
+grantable host st adm = do
+  candidates <- contenders host st
   pure $ case candidates of
     c : _ | fits c → Just (WGrant c)
     _ → Nothing
@@ -637,8 +661,8 @@ needsResubmit req = isDataCmd (reqCmd req) && waitingReadmission req && not (isO
 -- | Work for the request table: stage whatever has its data (a read or a removal starts its
 -- gather; an open its preparation), then commit the next eligible command of each arena in
 -- admission order. A removal that changes content is not committed here: it takes the slot.
-pickRequestWork ∷ Service → St → A.Admission → Bool → Bool → STM (Maybe Work, Maybe Work)
-pickRequestWork svc st adm open holdReads = do
+pickRequestWork ∷ Service → Host → St → A.Admission → Bool → STM (Maybe Work, Maybe Work)
+pickRequestWork svc host st adm holdReads = do
   candidates <- fmap catMaybes (forM (Map.elems groups) firstEligible)
   pure
     ( case filter needsPrepare ordered of (rid, _) : _ → Just (WPrepare rid); [] → Nothing
@@ -652,9 +676,10 @@ pickRequestWork svc st adm open holdReads = do
     -- snapshot is labelled with the version it pinned and orders against nothing: each is its own group
     groups = Map.fromListWith (flip (<>)) [(if isRegionalReq req then Left rid else Right (reqArena req), [(rid, req)]) | (rid, req) <- live]
     isDoneReq req = case reqPhase req of Done → True; _ → False
+    open = hostOpen host
     firstEligible [] = pure Nothing
     firstEligible ((rid, req) : rest) = do
-      eligible <- endpointEligible (reqEndpoint req)
+      eligible <- hostEligible host rid req
       if not eligible
         then firstEligible rest
         else pure $ case reqPhase req of
@@ -834,15 +859,12 @@ perform svc = \case
   WGrant contender → do
     takeTurn svc TurnChain
     -- an internal grant moves the rotation on, in the grant's own transaction
-    granted <- guarded $ do
-      -- THE TAKE DECIDES, by the one decision the choice proposed the grant by ('grantNext'): it grants only the contender given.
-      -- 'grantNext' picks the contender on the copy read here, before its host checks (the session, eligibility); the grant is
-      -- taken only after 'grantSlot' reads the state again after them and checks the slot free, the arena live, the request
-      -- held and the credits, and writes on that
-      st <- readSt svc
-      adm <- readTVar (serviceEditBank svc)
-      next <- grantNext svc st adm
-      g <- if next /= Just (WGrant contender) then pure False else grantSlot svc contender
+    -- THE HOST'S CHECKS FIRST ('hostFirst'): the eligibility 'grantNext' consults is asked, then the session and the state are
+    -- read, and THE TAKE DECIDES on them, by the one decision the choice proposed the grant by ('grantNext'): it grants only the
+    -- contender given, and 'grantSlot' checks the session, the slot free, the arena live, the request held and the credits
+    granted <- guarded . hostFirst svc (\host st adm → void (grantNext svc host st adm)) $ \host st adm → do
+      next <- grantNext svc host st adm
+      g <- if next /= Just (WGrant contender) then pure False else grantSlot svc host st adm contender
       forM_ (if g then internalPlace contender else Nothing) $ \place → modifySt svc (\s → s {stateInternalLast = Just place})
       pure g
     when granted . probe svc $ case contender of
@@ -865,21 +887,17 @@ perform svc = \case
   WChain → do
     takeTurn svc TurnPrepare
     -- the parent session must still admit work, in the step's own transaction: one the close finds still owed is the close's
-    stepped <- guarded $ do
-      open <- sessionOpen (serviceAdmission svc)
-      if not open then pure False else chainStepSTM svc
+    stepped <- guarded . hostFirst svc noChecks $ \host _ _ → if not (hostOpen host) then pure False else chainStepSTM svc
     pure (Step True stepped)
   -- the choice wrote the line's change; nothing is left to do
   WLine → done
   WWanted aid after → do
     takeTurn svc TurnChain
-    -- the read gate and the session are checked again in the transaction that starts the read, which starts only a read the
-    -- chains still offer
-    -- the host's checks first (the read gate, the session), then the state: whether the chains still offer the read
-    -- ('chainReadSTM') and the start ('startGatherFor', asking the line) are decided on the state as it stands after them
-    started <- guarded $ do
-      held <- readGate svc
-      chainReadSTM (\a from → (== GatherStarted) <$> startGatherFor svc (pure held) (GatherChain a) a (ReadWanted from)) svc aid after
+    -- the host's checks first (the read gate's, 'hostFirst'), then the state: whether the chains still offer the read
+    -- ('chainReadSTM') and the start ('startGatherFor', asking the line) are decided on the state read after them
+    started <- guarded . hostFirst svc (gateChecks svc) $ \host st adm → do
+      held <- readGate svc host st adm
+      chainReadSTM (\a from → (== GatherStarted) <$> startGatherFor svc held st adm (GatherChain a) a (ReadWanted from)) svc st aid after
     pure (Step True started)
   WReport → do
     -- A defect was recorded where nothing could throw (a host callback that failed
@@ -977,13 +995,12 @@ dispatchJob svc = do
   -- dispatch order, as the job is about to run; its pinned read of the store starts after it.
   -- the dispatch reads the parent session's admission, the host's: a callback that throws is a provider defect, as in the choice
   dispatched <- guardedSTM svc $ do
-    -- THE HOST'S CHECKS FIRST, then the state they may have changed: nothing is dispatched once the service stops admitting,
-    -- its parent session included (a queued job is the close's to settle, with its credits, and no call is made for it:
-    -- 'chunkFor' runs only here), and the read gate's eligibility callbacks run before the state is read
-    open <- either (const False) (const True) <$> admitting svc
-    held <- readsHeld svc
-    st0 <- readSt svc
-    adm <- readTVar (serviceEditBank svc)
+   -- THE HOST'S CHECKS FIRST ('hostFirst'): the read gate's eligibility is asked, then the session and the state are read.
+   -- Nothing is dispatched once the service stops admitting, its parent session included (a queued job is the close's to
+   -- settle, with its credits, and no call is made for it: 'chunkFor' runs only here).
+   hostFirst svc (\host st adm → void (readsHeld svc host st adm)) $ \host st0 adm → do
+    let open = hostOpen host && statePhase st0 == Running
+    held <- readsHeld svc host st0 adm
     -- THE TAKE DECIDES, by the one decision the choice proposed the dispatch by ('readStart' for the loads' shared place)
     start <- nextDispatchStart svc st0 adm held
     if not open then modifySt svc (\st → st {stateDispatchIdle = True}) >> pure Nothing
@@ -1025,7 +1042,7 @@ dispatchJob svc = do
       Left why → pure (Left why)
       -- a load that waits for its chunk's call starts its read once the call has given its chunk
       Right Nothing → pure (Right ())
-      Right (Just cover) → startedLoad <$> guardedSTM svc (startGatherFor svc (readGate svc) (GatherJob jid) aid (ReadLoad region cover))
+      Right (Just cover) → startedLoad <$> guardedSTM svc (startGather svc (GatherJob jid) aid (ReadLoad region cover))
     forM_ (either Just (const Nothing) started) $ \why → do
       defect <- atomically (forgetLoad svc jid >> finishJob svc jid (Left (SourceFailure (Text.pack why))))
       forM_ defect $ \text → failWith svc (AccountingDefect text) []
@@ -1040,7 +1057,7 @@ regatherJob svc jid = do
   forM_ (Map.lookup jid (stateLoadJobs st)) $ \(aid, region, cover) → do
     started <- case checkPieces region cover of
       Left why → pure (Left why)
-      Right () → startedLoad <$> guardedSTM svc (startGatherFor svc (readGate svc) (GatherJob jid) aid (ReadLoad region cover))
+      Right () → startedLoad <$> guardedSTM svc (startGather svc (GatherJob jid) aid (ReadLoad region cover))
     forM_ (either Just (const Nothing) started) $ \why → do
       defect <- atomically (forgetLoad svc jid >> finishJob svc jid (Left (SourceFailure (Text.pack why))))
       forM_ defect $ \text → failWith svc (AccountingDefect text) []
@@ -1512,7 +1529,7 @@ prepareReq svc rid = do
   st <- atomically (readSt svc)
   let withArena req k = maybe (pure False) k (reqArena req >>= \aid → (,) aid <$> Map.lookup aid (stateArenas st))
       -- a read the line holds back is still to prepare: the owner chooses again
-      started aid what = (== GatherStarted) <$> guardedSTM svc (startGatherFor svc (readGate svc) (GatherRequest rid) aid what)
+      started aid what = (== GatherStarted) <$> guardedSTM svc (startGather svc (GatherRequest rid) aid what)
   case Map.lookup rid (stateRequests st) of
    Nothing → pure False
    Just req → case reqCmd req of
@@ -1686,37 +1703,24 @@ data CommitResult
 -- and the cancellation, the parent session's admission and the arena's closure that race with
 -- it; a host callback runs last, so a failure anywhere abandons the whole transaction.
 commitTx ∷ Service → RequestId → STM CommitResult
-commitTx svc rid = do
-  open <- sessionOpen (serviceAdmission svc)
-  st <- readSt svc
-  case Map.lookup rid (stateRequests st) of
-    Just req | Just offer <- offerOf (reqPhase req) →
-      if commitWaits st open rid req offer
-        then pure CommitWaiting
-        else do
-          eligible <- endpointEligible (reqEndpoint req)
-          if not eligible
-            then pure CommitWaiting
-            else do
-              -- the host's callback ran in this transaction and may have released a lease, acknowledged a receipt or closed the arena:
-              -- the commit is decided on the state as it stands now, and not at all for a request the callback ended
-              now <- readSt svc
-              open' <- sessionOpen (serviceAdmission svc)
-              case Map.lookup rid (stateRequests now) of
-                Just req' | Just offer' <- offerOf (reqPhase req'), not (commitWaits now open' rid req' offer') → commitStaged svc now rid req' offer'
-                _ → pure CommitWaiting
-    Just req | Announced <- reqPhase req, statePhase st == Running, open → do
-      eligible <- endpointEligible (reqEndpoint req)
-      if not eligible
-        then pure CommitWaiting
-        else do
-          -- the host's callback ran in this transaction: only a request it left in the table, in a session still open, settles here
-          now <- readSt svc
-          open' <- sessionOpen (serviceAdmission svc)
-          case Map.lookup rid (stateRequests now) of
-            Just req' | Announced <- reqPhase req', statePhase now == Running, open' → settleDecided svc rid req'
-            _ → pure CommitWaiting
-    _ → pure CommitWaiting
+commitTx svc rid = hostFirst svc (\host st _ → void (asked host st)) $ \host st _ →
+  -- THE HOST'S CHECKS FIRST ('hostFirst'): the host's callback ran before the state was read, and may have released a lease,
+  -- acknowledged a receipt or closed the arena: the commit is decided on the state read after it, and not at all for a request
+  -- the callback ended
+  asked host st >>= \case
+    Just (req, Just offer) → commitStaged svc st rid req offer
+    Just (req, Nothing) → settleDecided svc rid req
+    Nothing → pure CommitWaiting
+  where
+    -- the request, when the arbitration would decide something for it and its host is eligible: staged and not waiting, or
+    -- announced in a session that admits work
+    asked host st = case Map.lookup rid (stateRequests st) of
+      Just req
+        | Just offer <- offerOf (reqPhase req), not (commitWaits st (hostOpen host) rid req offer) →
+            (\eligible → if eligible then Just (req, Just offer) else Nothing) <$> hostEligible host rid req
+        | Announced <- reqPhase req, statePhase st == Running, hostOpen host →
+            (\eligible → if eligible then Just (req, Nothing) else Nothing) <$> hostEligible host rid req
+      _ → pure Nothing
 
 -- | Settle a request whose command decides its outcome ('isDecided'), in the arbitration, as every request settles: a failure
 -- ends the request, and a replayed receipt is kept as an untaken result until its holder takes it (nothing was changed, so

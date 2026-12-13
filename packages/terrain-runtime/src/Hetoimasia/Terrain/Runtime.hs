@@ -1103,10 +1103,10 @@ backedAtRestSTM svc = do
 backedQuiescentSTM ∷ Service → STM Bool
 backedQuiescentSTM svc = (reading >>= throwSTM . QuiescenceReading) `catchSTM` \(QuiescenceReading quiescent) → pure quiescent
   where
-    reading = do
+    -- the chooser's eligibility is asked first, and the reading made on the state after it ('hostFirst'), as the owner's own
+    reading = hostFirst svc (\host st _ → void (contenders host st)) $ \host st _ → do
       rest <- backedAtRestSTM svc
-      st <- readSt svc
-      offered <- contenders st
+      offered <- contenders host st
       -- and no reveal chain has a step to take or an analysis being made
       let stepping = not (null (chainSteps st))
       let analysing = or [True | rec <- Map.elems (stateAnalyses st), not (ended (analysisPhase rec))]

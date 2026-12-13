@@ -755,17 +755,13 @@ data ReadWhat
   | -- | a function arena's chain's read of a page of the chunks its store records as wanted, after a region ('Nothing': from the first)
     ReadWanted !(Maybe RegionCoord)
 
--- | Start a pinned read, as 'readStart' decides on the state after the read gate's host checks: the pin's credit is secured
--- BEFORE the pin is taken (no credit, no pin). Started; or waiting, with its place in the line; or refused, as gone.
-startGatherFor ∷ Service → STM Bool → GatherFor → ArenaId → ReadWhat → STM GatherStart
-startGatherFor svc gate key aid what = do
-  -- THE HOST'S CHECKS FIRST (the read gate's eligibility callbacks and the session may change the state), then the state as it
-  -- stands after them: everything below is decided on it, and writes only what it read
-  held ← gate
-  st ← readSt svc
-  adm ← readTVar (serviceEditBank svc)
+-- | Start a pinned read, as 'readStart' decides: the pin's credit is secured BEFORE the pin is taken (no credit, no pin).
+-- Started; or waiting, with its place in the line; or refused, as gone. A decision of 'hostFirst': @held@ is the read gate,
+-- answered by the host's recorded checks, and @st@ and @adm@ are the state and the bank read after them.
+startGatherFor ∷ Service → Bool → St → Admission → GatherFor → ArenaId → ReadWhat → STM GatherStart
+startGatherFor svc held st adm key aid what =
   -- THE TAKE DECIDES, by the one decision the owner's choice proposed the read by ('readStart', with the read's own key and the
-  -- owner's read gate @gate@), as the state may have moved since the choice
+  -- owner's read gate), as the state may have moved since the choice
   case (readStart (gathersPerArena (serviceConfig svc)) st adm held (lineKeyOf key) aid, Map.lookup aid (stateArenas st)) of
     -- a read that waits keeps its work and is given its place here if it has none: a wait is recorded where it is found
     (StartWait, _) → do
@@ -1034,7 +1030,7 @@ internalPlace = \case
 -- | The work that may take the slot now, in grant order: the eligible explicit edits (each
 -- staged as changing content, staged at the arena's current content revision) in admission
 -- order across every arena, and the internal work of every unpaused arena. Reads every
--- explicit edit's 'endpointEligible'. The fairness rule decides between the two lists.
+-- explicit edit's eligibility, through the step's 'Host' ('hostFirst'). The fairness rule decides between the two lists.
 --
 -- A SEALING REPLACEMENT is prepared through the store's one build, a grant per step: its next
 -- step while the live build is its own; the end of a live build another request holds; the
@@ -1043,8 +1039,8 @@ internalPlace = \case
 -- request wants is ended before anything else of its arena takes the slot. Once a discovery
 -- batch has ended a request's build, the arena's discovery waits while that request's next
 -- build is live and its host eligible.
-contenders ∷ St → STM [Contender]
-contenders st = do
+contenders ∷ Host → St → STM [Contender]
+contenders host st = do
   -- per-arena admission order: a removal takes the slot only when no earlier data request of its
   -- arena, with an eligible host, is still to commit (a later removal never overtakes an earlier
   -- read or removal, so a stream of later removals cannot keep making an earlier read stale)
@@ -1101,13 +1097,13 @@ contenders st = do
       | otherwise → [e, i]
   where
     needsMaintenance aid = Set.member aid (stateNeedsMaintenance st)
-    waitingRemoval blocked (_, req) = case (isEdit req, reqPhase req, reqArena req >>= \aid → (,) aid <$> Map.lookup aid (stateArenas st)) of
+    waitingRemoval blocked (rid, req) = case (isEdit req, reqPhase req, reqArena req >>= \aid → (,) aid <$> Map.lookup aid (stateArenas st)) of
       (True, phase, Just (aid, arena))
         | notDone phase
         , null (conditions (arenaStore arena))
         , not (needsMaintenance aid)
         , not (Set.member aid blocked) →
-            endpointEligible (reqEndpoint req)
+            hostEligible host rid req
       _ → pure False
     -- a sealing replacement behind a reader of the pages a switch replaced: nothing but that reader's release
     -- moves it, so neither it nor what its arena queued behind it holds other work up meanwhile
@@ -1119,9 +1115,9 @@ contenders st = do
           && idle (aid, SlotReclaim) arena
       _ → False
     heldDiscovery (aid, arena) = case (arenaClosure arena, buildOwnerOf st aid arena) of
-      (Just closure, Just (_, req))
+      (Just closure, Just (owner, req))
         | closureOvertaken closure → do
-            eligible ← endpointEligible (reqEndpoint req)
+            eligible ← hostEligible host owner req
             pure [aid | eligible]
       _ → pure []
     notDone = \case
@@ -1132,7 +1128,7 @@ contenders st = do
         | not (Map.member aid acc)
         , dataCmd (reqCmd req)
         , notDone (reqPhase req) → do
-            eligible ← endpointEligible (reqEndpoint req)
+            eligible ← hostEligible host rid req
             pure (if eligible then Map.insert aid rid acc else acc)
       _ → pure acc
     dataCmd = \case
@@ -1159,7 +1155,7 @@ contenders st = do
         , not (storeMoved rid arena (stagedWork sg))
         , null (conditions (arenaStore arena))
         , not (needsMaintenance aid) → do
-            eligible ← endpointEligible (reqEndpoint req)
+            eligible ← hostEligible host rid req
             let offered
                   | effect /= EditSeals = [ContendRemoval rid aid target]
                   | otherwise = sealing rid aid arena target
@@ -1168,20 +1164,20 @@ contenders st = do
       (CGrow _, StagedPhase sg, Just (aid, arena))
         | StagedGrowth proposal ← stagedWork sg
         , creatorFresh arena sg → do
-            eligible ← endpointEligible (reqEndpoint req)
+            eligible ← hostEligible host rid req
             pure [ContendGrowth rid aid proposal | eligible]
       -- so is a retry's release of a pending extra
       (CRetry, StagedPhase sg, Just (aid, arena))
         | StagedRelease ← stagedWork sg
         , creatorFresh arena sg → do
-            eligible ← endpointEligible (reqEndpoint req)
+            eligible ← hostEligible host rid req
             pure [ContendRelease rid aid | eligible]
       -- and a retry's write probe (a maintenance-class transaction), unless the pause is for integrity
       (CRetry, StagedPhase sg, Just (aid, arena))
         | StagedWriteProbe pages ← stagedWork sg
         , creatorFresh arena sg
         , CondIntegrity `notElem` conditions (arenaStore arena) → do
-            eligible ← endpointEligible (reqEndpoint req)
+            eligible ← hostEligible host rid req
             pure [ContendWriteProbe rid aid pages | eligible]
       _ → pure []
     sealing rid aid arena target
@@ -1219,13 +1215,10 @@ contenders st = do
 -- protected staging is its own; the cache it needs beside every reader pin is what the edit
 -- bank's configuration was validated for), then the run starts planning against the committed
 -- store. False when the credits are not available now: the grant waits for the cache the
--- readers' pins hold, which never wait for the slot.
-grantSlot ∷ Service → Contender → STM Bool
-grantSlot svc contender = do
-  -- the host's check first (a chain plan's session), then the state as it stands after it
-  open ← sessionOpen (serviceAdmission svc)
-  st ← readSt svc
-  adm ← readTVar (serviceEditBank svc)
+-- readers' pins hold, which never wait for the slot. A decision of 'hostFirst': the session is the one read after its checks,
+-- and nothing is granted while it is closed; @st@ and @adm@ are the state and the bank read after them.
+grantSlot ∷ Service → Host → St → Admission → Contender → STM Bool
+grantSlot svc host st adm contender = if not (hostOpen host) then pure False else do
   let txn aid arena work planner = txnAs False aid arena work planner
       txnAs chain aid arena work planner = case A.reserve A.Foreground (A.transactionCredits aid A.worstTransactionCharge) adm of
         Left _ → pure False
@@ -1264,8 +1257,7 @@ grantSlot svc contender = do
       Nothing → txn aid arena SlotDiscovery (discoveryPlanner (arenaEnv arena) (arenaStore arena))
       -- a reveal chain's plan: only while the parent session admits work, checked in the grant's own transaction; one the close
       -- finds still owed is the close's
-      Just _ →
-        if not open then pure False else chainPlanner svc st aid >>= maybe (pure False) (txnAs True aid arena SlotDiscovery)
+      Just _ → chainPlanner svc st aid >>= maybe (pure False) (txnAs True aid arena SlotDiscovery)
     ContendReclaim aid → live aid $ \arena → txn aid arena SlotReclaim (maintenancePlanner (arenaStore arena))
     -- a write probe is a transaction: its worst-case credits are reserved like any other's
     ContendWriteProbe rid aid pages → held rid . live aid $ \arena → case A.reserve A.Foreground (A.transactionCredits aid A.worstTransactionCharge) adm of

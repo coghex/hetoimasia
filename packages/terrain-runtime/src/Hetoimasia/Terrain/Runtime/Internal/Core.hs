@@ -48,6 +48,9 @@ module Hetoimasia.Terrain.Runtime.Internal.Core
   , readmitSTM
   , releaseCredit
   , admitting
+  , Host (..)
+  , hostFirst
+  , noChecks
   , admit
   , admitRead
   , AskedSky (..)
@@ -316,6 +319,8 @@ chainChunkArrived svc aid region = do
       { chainUnstaged = Set.insert region (chainUnstaged c)
       , chainPass = if asked then (chainPass c) {passStaged = Set.delete region (passStaged (chainPass c))} else newPass version
       }
+  -- a pass started afresh: the arena's read waiting in the line is a read from the start, and takes a new place ('leaveLine')
+  unless asked $ modifySt svc (\s → s {stateReadLine = Map.delete (ReadOfChain aid) (stateReadLine s)})
 
 -- | A chunk of a function arena left memory: one not staged is owed nothing on that account, and its next arrival is staged.
 chainChunkLeft ∷ Service → ArenaId → RegionCoord → STM ()
@@ -329,6 +334,9 @@ leaveLine ∷ Service → STM ()
 leaveLine svc = modifySt svc $ \st →
   st
     { stateLineHead = Nothing
+    , -- every pass starts afresh, so a chain's read waiting in the line of reads is a read from the start: it is not the read that
+      -- took the place, and takes a new one when it is found waiting
+      stateReadLine = Map.filterWithKey (\key _ → case key of ReadOfChain _ → False; _ → True) (stateReadLine st)
     , stateChains = Map.mapWithKey (\aid c → c {chainPass = newPass (maybe (passVersion (chainPass c)) (storeVersion . arenaStore) (Map.lookup aid (stateArenas st)))}) (stateChains st)
     }
 
@@ -454,12 +462,56 @@ leaseOf svc (ArenaLease tag lid) st
 allocate ∷ Word64 → Either Refused Word64
 allocate n = if n == maxBound then Left RefusedExhausted else Right n
 
--- | Whether the service accepts new admissions, including its parent session.
+-- | Whether the service accepts new admissions, including its parent session ('hostFirst': the session, then the state).
 admitting ∷ Service → STM (Either Refused St)
-admitting svc = do
-  open <- sessionOpen (serviceAdmission svc)
-  st <- readSt svc
-  pure (if statePhase st /= Running || not open then Left RefusedClosed else Right st)
+admitting svc = hostFirst svc noChecks $ \host st _ →
+  pure (if statePhase st /= Running || not (hostOpen host) then Left RefusedClosed else Right st)
+
+-- | THE HOST'S ANSWERS a deciding step decides by ('hostFirst').
+data Host = Host
+  { -- | Whether the parent session admits work, read after every eligibility callback of the step.
+    hostOpen ∷ !Bool
+  , -- | A request's eligibility. In the step's checks it is the host's own callback, its answer recorded; in the step's
+    -- decision it is only the answer the checks recorded (a request they never asked counts as not eligible).
+    hostEligible ∷ RequestId → Req → STM Bool
+  }
+
+-- | A step with no host check but the session's.
+noChecks ∷ Host → St → Admission → STM ()
+noChecks _ _ _ = pure ()
+
+-- | THE HOST'S CHECKS FIRST, BY CONSTRUCTION. A deciding transaction is run as its checks and then its decision. The checks ask
+-- the host (the session; each request's eligibility, through 'hostEligible') on the state as it stands, and record every answer:
+-- they decide nothing and write nothing but what the host's callbacks write. A callback may change the state (release a lease,
+-- acknowledge a receipt, close an arena or the session), so the checks run again on the state after it, asking only what was
+-- not asked yet, until a run asks nothing new: then no callback has run since the state was read. The session and the state
+-- are read after that, and only then given to the decision, with the recorded answers: the decision cannot call the host, and
+-- it has no state but the one read after every check. Every request the decision consults was asked, because the checks
+-- consult what the decision does on the same state.
+hostFirst ∷ Service → (Host → St → Admission → STM ()) → (Host → St → Admission → STM a) → STM a
+hostFirst svc checks decision = settle Map.empty
+  where
+    settle known = do
+      open ← sessionOpen (serviceAdmission svc)
+      st ← readSt svc
+      adm ← readTVar (serviceEditBank svc)
+      asked ← newTVar known
+      checks (Host open (asking asked)) st adm
+      answers ← readTVar asked
+      if Map.size answers > Map.size known
+        then settle answers
+        else do
+          open' ← sessionOpen (serviceAdmission svc)
+          st' ← readSt svc
+          adm' ← readTVar (serviceEditBank svc)
+          decision (Host open' (\rid _ → pure (Map.findWithDefault False rid answers))) st' adm'
+    asking asked rid req =
+      Map.lookup rid <$> readTVar asked >>= \case
+        Just answer → pure answer
+        Nothing → do
+          answer ← endpointEligible (reqEndpoint req)
+          modifyTVar' asked (Map.insert rid answer)
+          pure answer
 
 registerClientSTM ∷ Service → STM (Either Refused Client)
 registerClientSTM svc =

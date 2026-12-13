@@ -407,9 +407,9 @@ chainStepSTM svc = go False
 
 -- | Start a read of an arena's wanted chunks after a place, by @startRead@ (the owner's pinned read under the read gate), if the
 -- chains still offer it ('chainReads'), in one transaction. Whether it started.
-chainReadSTM ∷ (ArenaId → Maybe RegionCoord → STM Bool) → Service → ArenaId → Maybe RegionCoord → STM Bool
-chainReadSTM startRead svc aid after = do
-  offered ← elem (aid, after) . chainReads <$> readSt svc
+chainReadSTM ∷ (ArenaId → Maybe RegionCoord → STM Bool) → Service → St → ArenaId → Maybe RegionCoord → STM Bool
+chainReadSTM startRead svc st0 aid after = do
+  let offered = elem (aid, after) (chainReads st0)
   if not offered
     then pure False
     else
@@ -434,6 +434,8 @@ freshPass svc aid seen = do
   st ← readSt svc
   forM_ (Map.lookup aid (stateArenas st)) $ \arena →
     modifyChain svc aid (\c → c {chainPass = newPass (storeVersion (arenaStore arena)), chainPauseSeen = seen})
+  -- a pass started afresh: the arena's read waiting in the line is a read from the start, and takes a new place ('leaveLine')
+  modifySt svc (\s → s {stateReadLine = Map.delete (ReadOfChain aid) (stateReadLine s)})
 
 -- | Take a piece of an arena's work in hand: a new attempt, with ground of its own.
 takeInHand ∷ Service → ArenaId → ChainTarget → Bool → STM ()
