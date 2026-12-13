@@ -64,7 +64,10 @@ module Hetoimasia.Terrain.Runtime.Internal.Chain
   , chainPlanner
   , ChainStep (..)
   , chainSteps
+  , chainOwnSteps
+  , chainReads
   , chainStepSTM
+  , chainReadSTM
   , chainSlotOver
   , chainCommitted
   , chainWantsChanged
@@ -339,21 +342,22 @@ singleUpdate l =
       , D.specBoundaryFaces = toInteger (D.limitBoundaryFaces l)
       }
 
--- | Take the first step the chains would take now ('chainSteps'), in one transaction. Whether it changed anything. A read of the
--- wanted chunks is started by @startRead@, the owner's pinned read; one that cannot start is passed over for the next step.
-chainStepSTM ∷ (ArenaId → Maybe RegionCoord → STM Bool) → Service → STM Bool
-chainStepSTM startRead svc = readSt svc >>= go . chainSteps
+-- | The chains' own steps, those that take no slot and start no read: the sixth kind in the owner's fairness rule (requirement 6
+-- of #905, "The owner's turns").
+chainOwnSteps ∷ St → [ChainStep]
+chainOwnSteps = filter (\case ReadWants _ _ → False; _ → True) . chainSteps
+
+-- | The reads of the wanted chunks the chains would start now: pinned reads, started with the reads under the gates every read has.
+chainReads ∷ St → [(ArenaId, Maybe RegionCoord)]
+chainReads st = [(aid, after) | ReadWants aid after ← chainSteps st]
+
+-- | Take the first of the chains' own steps ('chainOwnSteps'), in one transaction. Whether it changed anything.
+chainStepSTM ∷ Service → STM Bool
+chainStepSTM svc =
+  readSt svc >>= \st → case chainOwnSteps st of
+    [] → pure False
+    step : _ → True <$ perform step
   where
-    go [] = pure False
-    go (ReadWants aid after : rest) =
-      startRead aid after >>= \case
-        -- in the transaction that pins its version: the count is the one at that version, and the read is this pass's
-        True → do
-          st ← readSt svc
-          let version = maybe 0 (storeVersion . arenaStore) (Map.lookup aid (stateArenas st))
-          True <$ modifyChain svc aid (\c → c {chainReadFrom = Just (WantRead version after (chainWantedCount c))})
-        False → go rest
-    go (step : _) = True <$ perform step
     perform = \case
       EndPiece why → endPiece svc why
       Ask region → askFor svc region
@@ -385,6 +389,22 @@ chainStepSTM startRead svc = readSt svc >>= go . chainSteps
         modifyChain svc aid (\c → c {chainPass = tried target (chainPass c)})
         takeInHand svc aid target False
       ReadWants _ _ → pure ()
+
+-- | Start a read of an arena's wanted chunks after a place, by @startRead@ (the owner's pinned read under the read gate), if the
+-- chains still offer it ('chainReads'), in one transaction. Whether it started.
+chainReadSTM ∷ (ArenaId → Maybe RegionCoord → STM Bool) → Service → ArenaId → Maybe RegionCoord → STM Bool
+chainReadSTM startRead svc aid after = do
+  offered ← elem (aid, after) . chainReads <$> readSt svc
+  if not offered
+    then pure False
+    else
+      startRead aid after >>= \case
+        -- in the transaction that pins its version: the count is the one at that version, and the read is this pass's
+        True → do
+          st ← readSt svc
+          let version = maybe 0 (storeVersion . arenaStore) (Map.lookup aid (stateArenas st))
+          True <$ modifyChain svc aid (\c → c {chainReadFrom = Just (WantRead version after (chainWantedCount c))})
+        False → pure False
 
 -- | A piece counted as tried in its pass: a want off the page, and the place the pass reads on after.
 tried ∷ ChainTarget → Pass → Pass

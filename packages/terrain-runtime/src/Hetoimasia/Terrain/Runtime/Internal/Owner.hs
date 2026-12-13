@@ -231,8 +231,10 @@ data Work
   | WSlot
   | WGrant !Contender
   | WDrain !ArenaId
-  | -- | A step of the reveal chains.
+  | -- | A step of the reveal chains that takes no slot and starts no read.
     WChain
+  | -- | The start of a reveal chain's read of its arena's wanted chunks after a place: a pinned read, with the backed steps.
+    WWanted !ArenaId !(Maybe RegionCoord)
   deriving stock (Eq, Show)
 
 -- | Choose the next quantum, or wait until there is one. A transaction that retries wakes
@@ -309,12 +311,18 @@ nextWork svc token = do
               -- the reveal chains are stepped when a step would change something ('chainSteps'); a pinned read of the wanted
               -- chunks starts as any read does, so not while reads are held for the grant, and only when a read of the arena can
               -- start
-              let usable = \case
-                    ReadWants aid _ → not holdReads && canStartGather (gathersPerArena (serviceConfig svc)) st adm aid
-                    _ → True
-                  -- the chains' own steps are a kind of their own in the fairness rule (requirement 6 of #905)
-                  chainWork = if not closing && any usable (chainSteps st) then Just WChain else Nothing
-              let backedNow = catMaybes readyTasks
+              -- the chains' own steps (those that take no slot and start no read) are a kind of their own in the fairness rule
+              -- (requirement 6 of #905); a read of the wanted chunks is a pinned read, started with the backed steps, under the
+              -- gates every read has: not while reads are held, and only when a read of the arena can start
+              let chainWork = if not closing && not (null (chainOwnSteps st)) then Just WChain else Nothing
+                  wantedReads =
+                    [ WWanted aid after
+                    | not closing
+                    , not holdReads
+                    , (aid, after) ← chainReads st
+                    , canStartGather (gathersPerArena (serviceConfig svc)) st adm aid
+                    ]
+              let backedNow = catMaybes readyTasks <> wantedReads
                   backedWaits = [(wait, w) | Right (wait, w) ← tasks]
                   -- THE FAIRNESS RULE. Staging, commits, retries, load dispatches, the backed
                   -- steps and the reveal chains' own steps (those that take no slot and start no
@@ -753,12 +761,19 @@ perform svc = \case
     pure (Step True present)
   WChain → do
     takeTurn svc TurnPrepare
-    -- the read gate is checked again where a read of the wanted chunks starts: the step taken may not be the one chosen
-    -- and the parent session must still admit work, in the step's own transaction: one the close finds still owed is the close's
+    -- the parent session must still admit work, in the step's own transaction: one the close finds still owed is the close's
     stepped <- atomically $ do
       open <- sessionOpen (serviceAdmission svc)
-      if not open then pure False else chainStepSTM (\a after → readGate a >>= \open' → if open' then startGatherFor svc (GatherChain a) a (ReadWanted after) else pure False) svc
+      if not open then pure False else chainStepSTM svc
     pure (Step True stepped)
+  WWanted aid after → do
+    takeTurn svc TurnChain
+    -- the read gate and the session are checked again in the transaction that starts the read, which starts only a read the
+    -- chains still offer
+    started <- atomically $ do
+      open <- sessionOpen (serviceAdmission svc)
+      if not open then pure False else chainReadSTM (\a from → readGate a >>= \open' → if open' then startGatherFor svc (GatherChain a) a (ReadWanted from) else pure False) svc aid after
+    pure (Step True started)
     where
       -- as the owner's choice offers a read ('usable'): the read gate open and a gather of the arena free to start
       readGate a = do

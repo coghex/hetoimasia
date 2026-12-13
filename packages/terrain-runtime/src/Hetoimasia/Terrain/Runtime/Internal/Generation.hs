@@ -51,6 +51,7 @@ import qualified Hetoimasia.Terrain.Discovery as D
 import Hetoimasia.Terrain.Generated (heldChunk, packChunk)
 import Hetoimasia.Terrain.Residency (RegionKey)
 import Hetoimasia.Terrain.Runtime.Internal.Chain (analysisCurrent)
+import Hetoimasia.Terrain.Runtime.Store.Internal.Model (conditions)
 import Hetoimasia.Terrain.Runtime.Internal.Core
 import Hetoimasia.Terrain.Runtime.Internal.Types
 
@@ -82,7 +83,16 @@ claimSTM ∷ Service → Int → STM (Either (RegionKey, Generator) (RegionKey, 
 claimSTM svc index = do
   st ← admitting svc >>= either (const retry) pure
   let calls = [(callSerial call, Left (key, call)) | (key, call) ← Map.toList (stateCalls st), CallUnclaimed ← [callPhase call]]
-      analyses = [(analysisSerial rec, Right (key, rec)) | (key, rec) ← Map.toList (stateAnalyses st), AnalysisUnclaimed ← [analysisPhase rec]]
+      -- only an analysis the piece in hand still needs: its piece current ('analysisCurrent': this attempt, naming the chunk, not
+      -- ended) and its arena live and not paused; any other is left unclaimed for the one place that removes records
+      analyses =
+        [ (analysisSerial rec, Right (key, rec))
+        | (key@(aid, region), rec) ← Map.toList (stateAnalyses st)
+        , AnalysisUnclaimed ← [analysisPhase rec]
+        , Just arena ← [Map.lookup aid (stateArenas st)]
+        , null (conditions (arenaStore arena))
+        , analysisCurrent st aid region rec
+        ]
   case sortOn fst (calls <> analyses) of
     [] → retry
     (_, Left (key, call)) : _ → do
