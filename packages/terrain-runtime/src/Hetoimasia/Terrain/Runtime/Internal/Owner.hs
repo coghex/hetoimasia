@@ -298,16 +298,20 @@ nextWork svc token = do
               -- THE LINE'S BOOKS ARE KEPT IN THE CHOICE'S OWN TRANSACTION, never as a step: places no longer wanted are dropped and each
               -- read found waiting is given one ('lineUpdate'), and the choice is made by the line as updated. Only when the owner
               -- would otherwise wait is a change of the line the result itself ('WLine'), as a transaction that waits keeps no writes.
-              let lineChange = lineUpdate svc st adm holdReads
-                  cur = maybe st (\(line, next) → st {stateReadLine = line, stateNextPlace = next}) lineChange
+              -- the read gate's host checks above may have changed the state: the line and the proposals are made on the state as
+              -- it stands after them (every take decides again on its own)
+              stNow <- readSt svc
+              admNow <- readTVar (serviceEditBank svc)
+              let lineChange = lineUpdate svc stNow admNow holdReads
+                  cur = maybe stNow (\(line, next) → stNow {stateReadLine = line, stateNextPlace = next}) lineChange
               forM_ lineChange $ \(line, next) → modifySt svc (\s → s {stateReadLine = line, stateNextPlace = next})
-              (prepareWork, commitWork) <- pickRequestWork svc cur adm open holdReads
-              grantWork <- grantNext svc cur adm
+              (prepareWork, commitWork) <- pickRequestWork svc cur admNow open holdReads
+              grantWork <- grantNext svc cur admNow
               -- a load is dispatched when the job the model would pick next can start its pinned read
               -- (only that job's arena needs a pin to spare)
               dispatchFits <-
                 if not (stateDispatchIdle cur) && any ((== R.JobQueued) . R.jobPhase) (R.modelJobs model)
-                  then (== StartNow) <$> nextDispatchStart svc cur adm holdReads
+                  then (== StartNow) <$> nextDispatchStart svc cur admNow holdReads
                   else pure False
               -- A WAIT THAT IS SATISFIED IS READY WORK: each backed task is taken in its turn whether it
               -- was ready at once or its wait has been met (a finished job is never left untaken behind
@@ -323,7 +327,7 @@ nextWork svc token = do
                   wantedReads =
                     [ WWanted aid after
                     | (aid, after) ← chainReads cur
-                    , readStart (gathersPerArena (serviceConfig svc)) cur adm holdReads (ReadOfChain aid) aid == StartNow
+                    , readStart (gathersPerArena (serviceConfig svc)) cur admNow holdReads (ReadOfChain aid) aid == StartNow
                     ]
               -- a read's start the line allows is taken within a bounded number of turns: the one read the backed steps
               -- start ranks after the grant and before the steps of work already running, so a steady supply of those cannot
@@ -351,7 +355,7 @@ nextWork svc token = do
                       , let jid = R.jobId j
                       , not (Set.member jid waitingCall)
                       , Just (aid, _, _) <- [Map.lookup jid (stateLoadJobs cur)]
-                      , readStart (gathersPerArena (serviceConfig svc)) cur adm holdReads (ReadOfJob jid) aid == StartNow
+                      , readStart (gathersPerArena (serviceConfig svc)) cur admNow holdReads (ReadOfJob jid) aid == StartNow
                       ]
                   dispatchWork = regatherWork <|> (if dispatchFits then Just WDispatch else Nothing)
                   backedReady = listToMaybe (catMaybes [grantWork] <> backedNow)
@@ -832,7 +836,9 @@ perform svc = \case
     takeTurn svc TurnChain
     -- an internal grant moves the rotation on, in the grant's own transaction
     granted <- guarded $ do
-      -- THE TAKE DECIDES, by the one decision the choice proposed the grant by ('grantNext'): it grants only the contender given
+      -- THE TAKE DECIDES, by the one decision the choice proposed the grant by ('grantNext'): it grants only the contender given.
+      -- Its host checks (the session, eligibility) run here, first; 'grantSlot' then reads the state as it stands after them and
+      -- decides and writes on that
       st <- readSt svc
       adm <- readTVar (serviceEditBank svc)
       next <- grantNext svc st adm
@@ -869,8 +875,11 @@ perform svc = \case
     takeTurn svc TurnChain
     -- the read gate and the session are checked again in the transaction that starts the read, which starts only a read the
     -- chains still offer
-    -- the start asks the read gate, the session and the line again ('startGatherFor')
-    started <- guarded $ chainReadSTM (\a from → (== GatherStarted) <$> startGatherFor svc (readGate svc) (GatherChain a) a (ReadWanted from)) svc aid after
+    -- the host's checks first (the read gate, the session), then the state: whether the chains still offer the read
+    -- ('chainReadSTM') and the start ('startGatherFor', asking the line) are decided on the state as it stands after them
+    started <- guarded $ do
+      held <- readGate svc
+      chainReadSTM (\a from → (== GatherStarted) <$> startGatherFor svc (pure held) (GatherChain a) a (ReadWanted from)) svc aid after
     pure (Step True started)
   WReport → do
     -- A defect was recorded where nothing could throw (a host callback that failed
@@ -968,13 +977,14 @@ dispatchJob svc = do
   -- dispatch order, as the job is about to run; its pinned read of the store starts after it.
   -- the dispatch reads the parent session's admission, the host's: a callback that throws is a provider defect, as in the choice
   dispatched <- guardedSTM svc $ do
+    -- THE HOST'S CHECKS FIRST, then the state they may have changed: nothing is dispatched once the service stops admitting,
+    -- its parent session included (a queued job is the close's to settle, with its credits, and no call is made for it:
+    -- 'chunkFor' runs only here), and the read gate's eligibility callbacks run before the state is read
+    open <- either (const False) (const True) <$> admitting svc
+    held <- readsHeld svc
     st0 <- readSt svc
     adm <- readTVar (serviceEditBank svc)
-    -- nothing is dispatched once the service stops admitting, its parent session included: a queued job is the close's to
-    -- settle, with its credits, and no call is made for it ('chunkFor' runs only here)
-    open <- either (const False) (const True) <$> admitting svc
     -- THE TAKE DECIDES, by the one decision the choice proposed the dispatch by ('readStart' for the loads' shared place)
-    held <- readsHeld svc
     start <- nextDispatchStart svc st0 adm held
     if not open then modifySt svc (\st → st {stateDispatchIdle = True}) >> pure Nothing
     else if start /= StartNow then do
@@ -988,9 +998,13 @@ dispatchJob svc = do
      case outcome of
        Right report
          | R.Dispatched jid (aid, region) cover loadsChunk <- R.reportDecision report → do
-             -- a dispatch gives up the place the loads not yet dispatched share in the line of reads; the dispatched load's read
-             -- keeps it, as the dispatch and the read are one start: the read is asked of the line again when it starts
-             modifySt svc (\st → st {stateReadLine = maybe id (Map.insert (ReadOfJob jid)) (Map.lookup ReadOfLoads (stateReadLine st)) (Map.delete ReadOfLoads (stateReadLine st))})
+             -- a dispatch takes the place the loads not yet dispatched share in the line of reads; the dispatched load's read
+             -- keeps it only when the dispatch goes straight to that read (the dispatch and the read are one start, and the read
+             -- is asked of the line again when it starts). A load that waits for its chunk's call gives the place up: its read
+             -- joins the line when the call hands it the chunk.
+             let place = Map.lookup ReadOfLoads (stateReadLine st0)
+                 straight = modifySt svc (\st → st {stateReadLine = maybe id (Map.insert (ReadOfJob jid)) place (stateReadLine st)})
+             modifySt svc (\st → st {stateReadLine = Map.delete ReadOfLoads (stateReadLine st)})
              startJobWork svc jid cover
              case checkPieces region cover of
                Left why → pure (Just (jid, aid, region, Left why))
@@ -1000,8 +1014,10 @@ dispatchJob svc = do
                  case (loadsChunk, Map.lookup aid (stateArenas st1) >>= arenaGenerator) of
                    (True, Just generator) → do
                      path <- chunkFor svc jid (aid, region) generator
+                     -- the chunk had arrived and been handed out: the read starts now
+                     forM_ (path cover) $ \_ → straight
                      pure (Just (jid, aid, region, Right (path cover)))
-                   _ → pure (Just (jid, aid, region, Right (Just cover)))
+                   _ → straight >> pure (Just (jid, aid, region, Right (Just cover)))
        _ → modifySt svc (\st → st {stateDispatchIdle = True}) >> pure Nothing
   forM_ dispatched $ \(jid, aid, region, planned) → do
     probe svc (PointJob aid region)

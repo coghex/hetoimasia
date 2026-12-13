@@ -761,9 +761,11 @@ data ReadWhat
 
 startGatherFor ∷ Service → STM Bool → GatherFor → ArenaId → ReadWhat → STM GatherStart
 startGatherFor svc gate key aid what = do
+  -- THE HOST'S CHECKS FIRST (the read gate's eligibility callbacks and the session may change the state), then the state as it
+  -- stands after them: everything below is decided on it, and writes only what it read
+  held ← gate
   st ← readSt svc
   adm ← readTVar (serviceEditBank svc)
-  held ← gate
   -- THE TAKE DECIDES, by the one decision the owner's choice proposed the read by ('readStart', with the read's own key and the
   -- owner's read gate @gate@), as the state may have moved since the choice
   case (readStart (gathersPerArena (serviceConfig svc)) st adm held (lineKeyOf key) aid, Map.lookup aid (stateArenas st)) of
@@ -1222,6 +1224,8 @@ contenders st = do
 -- readers' pins hold, which never wait for the slot.
 grantSlot ∷ Service → Contender → STM Bool
 grantSlot svc contender = do
+  -- the host's check first (a chain plan's session), then the state as it stands after it
+  open ← sessionOpen (serviceAdmission svc)
   st ← readSt svc
   adm ← readTVar (serviceEditBank svc)
   let txn aid arena work planner = txnAs False aid arena work planner
@@ -1236,15 +1240,17 @@ grantSlot svc contender = do
       live aid k = case (stateSlot st, Map.lookup aid (stateArenas st)) of
         (Nothing, Just arena) → k arena
         _ → pure False
+      -- a request's run is granted only for a request still held, on the state as it stands after the host's checks
+      held rid k = if Map.member rid (stateRequests st) then k else pure False
   case contender of
     -- a growth holds no transaction RAM: its extra is the backend's, charged there
-    ContendGrowth rid aid proposal → live aid $ \arena → do
+    ContendGrowth rid aid proposal → held rid . live aid $ \arena → do
       writeTVar (serviceState svc) st {stateSlot = Just (SlotTask aid (SlotGrowth rid) (SlotGrow (Growth.startGrowth proposal)) Nothing WakeNow False (basisOf arena) False)}
       pure True
-    ContendRelease rid aid → live aid $ \arena → do
+    ContendRelease rid aid → held rid . live aid $ \arena → do
       writeTVar (serviceState svc) st {stateSlot = Just (SlotTask aid (SlotRelease rid) (SlotGrow Growth.startRelease) Nothing WakeNow False (basisOf arena) False)}
       pure True
-    ContendRemoval rid aid target → live aid $ \arena → do
+    ContendRemoval rid aid target → held rid . live aid $ \arena → do
       -- the port's test answer for a build step ('serviceBuildRefusal'); only a build step reads it
       refusal ← case target of
         TargetBuild → serviceBuildRefusal svc
@@ -1260,12 +1266,11 @@ grantSlot svc contender = do
       Nothing → txn aid arena SlotDiscovery (discoveryPlanner (arenaEnv arena) (arenaStore arena))
       -- a reveal chain's plan: only while the parent session admits work, checked in the grant's own transaction; one the close
       -- finds still owed is the close's
-      Just _ → do
-        open ← sessionOpen (serviceAdmission svc)
+      Just _ →
         if not open then pure False else chainPlanner svc st aid >>= maybe (pure False) (txnAs True aid arena SlotDiscovery)
     ContendReclaim aid → live aid $ \arena → txn aid arena SlotReclaim (maintenancePlanner (arenaStore arena))
     -- a write probe is a transaction: its worst-case credits are reserved like any other's
-    ContendWriteProbe rid aid pages → live aid $ \arena → case A.reserve A.Foreground (A.transactionCredits aid A.worstTransactionCharge) adm of
+    ContendWriteProbe rid aid pages → held rid . live aid $ \arena → case A.reserve A.Foreground (A.transactionCredits aid A.worstTransactionCharge) adm of
       Left _ → pure False
       Right (grant, adm') → do
         writeTVar (serviceEditBank svc) adm'
