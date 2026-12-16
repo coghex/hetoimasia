@@ -1,19 +1,33 @@
 # Hetoimasia manager backlog
 
-## Sample a freshly rendered colour target on the GPU
+Updated 16 December 2026 to reflect current priorities, retired items, and upcoming Widdershins engine dependencies. Do not start new design or implementation work from this file without explicit owner authorization.
 
-**Queued for het-manager.** Widdershins 069 draws a pixel-art world to a small colour target with depth, ends that pass, then enlarges the colour image into the window with a nearest-neighbour shader. The shader needs to sample the image produced **in the same frame**. The game-side renderer and its offscreen visual checks are ready. The published player still draws directly to the window.
+## 1. Active critical path · WGS-13 (`#905` / PR `#908`)
 
-### Engine work
+- **Current blocker:** `#905` (`WGS-13`, PR `#908`) is paused after review round 25 (`fd0966738`) awaiting the owner's `905-r26` decision (`IC / ID / IE / IF`).
+- **Why it comes first:** `WGS-19` (`#890`) and `WGS-20` (`#912`) have merged; **`#905` is the sole remaining WGS blocker holding back both `EQ-2` (`#900`) and `WGS-26`**.
+- **After `#905` merges:** Unblock `EQ-2` (`#900` equal-quarter geometry switch, `het-designer-20`) and resume remaining `WGS` slices (`WGS-26`, `WGS-5`, `WGS-10`, `WGS-6`, `WGS-7`, `WGS-11`, `het-designer-19`).
 
-1. Check current master and the issue tracker for an existing public solution. On the Widdershins pin `fb755f0bb451d9f4c75ad4aa9087d6ffd800fb13`, a colour target supports attachment writes and transfer reads. A texture supports transfer writes and sampling. The public recorder exposes readback, but lacks a GPU-only handoff between the two. Start with the [public recorder](packages/gpu-vulkan/glfw/src/Hetoimasia/GPU/Vulkan/GLFW.hs) and [native image usage](packages/gpu-vulkan/native/src/Hetoimasia/GPU/Vulkan/Native/Internal/Recording/Layer.hs).
-2. If the gap remains, take a generic engine change through the usual issue and PR workflow. Either expose a sampleable colour attachment or allow a GPU-local copy from a colour target into a registered sampled texture. Widdershins can use matching single-sample RGBA8 sRGB images. The game should be able to end its first pass, record the handoff, and sample the result in the second pass on the same recorder and graphics queue, without CPU readback, re-upload or a host wait between passes. Support both window and surface-free recording.
-3. Keep image usages, barriers, layouts, descriptor validity and resource retention in the engine. Specify what the caller allocates once, how it reuses resources while frames are in flight, and when it can release or replace them. Widdershins owns the canvas size, camera, nearest-neighbour shader and UI.
+## 2. Equal-quarter terrain (`#900` · `EQ-2`, `EQ-3`)
 
-### Acceptance and handoff
+- Design: [docs/designs/equal_quarter_terrain_design.md](docs/designs/equal_quarter_terrain_design.md) (`153f63d75d`). `EQ-1` (`#901` / PR `#902`) is merged.
+- **Unchanged single-material geometry contract:** Keep `#900` strictly 1 material per cell with the 15-shape single-surface equal-quarter catalog. Do **not** split 3D convex polytopes by material.
+- Once `EQ-2` and `EQ-3` land, hand off the merged SHA to `ws-manager` for Widdershins `087` qualification.
 
-- Run a surface-free Vulkan test with an asymmetric sRGB pattern. Render it, sample it in a second pass, then read back only the **final** output and compare the pixels. Change the pattern on the next frame so a stale image would fail. Exercise reuse across in-flight submissions and run with synchronization validation enabled.
-- Check refused or interrupted recording and resource teardown against the engine’s ownership rules. A failed frame must leave later use and release safe.
-- Give `ws-manager` the tracking issue, public API and call order, lifetime constraints, validation result and merged commit to pin. If current master already supports this sequence, send the working call sequence, tested commit and evidence instead.
+## 3. Queued milestone · The First Expedition (`H1`, `H2`)
 
-The consumer and reproduction command are in `~/work/widdershins/tracker/069-present-the-logical-game-canvas.md` and `~/work/widdershins/.work/issues/069/manager-handoff.md`. Widdershins will qualify the new pin, connect its live recorder and repeat the full-display forest benchmark.
+- **Approved private specifications:** `~/work/Overview/Analysis/first-expedition/H1.md` (terrain requests & readiness) and `~/work/Overview/Analysis/first-expedition/H2.md` (committed edits, eviction & recovery evidence), approved by Gemini 4 Neon on 15 December 2026 (`~/work/Overview/Analysis/expedition-spec-reviews.nYQB8s/record.md`).
+- **No speculative engine changes:** Widdershins will first qualify `H1` and `H2` on a flat constant test source against its adopted pin `0bf76a266`. Request engine work only for demonstrated gaps.
+- **Resolved decision cross-link (`knowledge-d13-v9`):** First Expedition decides that camera panning/cutaway never generates simulation terrain, activates regions, or grants gameplay vision (`~/work/Overview/Analysis/first-expedition.md`). Close `knowledge-d13-v9` in the Decision Inbox once confirmed with the owner.
+
+## 4. Upcoming Widdershins terrain & spoil redesign (after `#900`)
+
+- **Owner direction (16 December 2026):** `~/work/widdershins/docs/terrain/corner-materials-and-piling.md`.
+- **Retired:** Widdershins `086` matching-slope fill and all stacked-strata / placement-order / layer-settling / fixed-cut mixed-material proposals.
+- **Two engine capabilities to expect from `ws-manager` when authorized:**
+  1. **Multi-cell atomic `replaceAt` (`≥ 3` cells):** Aligns with [docs/designs/terrain_falling_groups_design.md](docs/designs/terrain_falling_groups_design.md) (`FALL-1` / `FALL-2`, `≥ 4` cells) so a single granite strike can atomically commit `Source + Destination 1 + Destination 2`.
+  2. **Sparse per-corner `(MaterialId, Amount)` cell attributes:** Preserve the 17-bit packed fast path for all world-generated and homogeneous full-density cells, keep the 15-shape single-surface geometry untouched (zero 3D polytope splitting), and store per-corner `(MaterialId, Amount)` (`1/16..4/16`) only on rare mixed or partial cells across receipts, eviction/reload, storage pages, and Lua reads.
+
+## Completed / retired
+
+- **Sample a freshly rendered colour target on the GPU (Widdershins `069`):** Completed and merged on 9 December 2026 via `#867` / PR `#868` (`copyTargetToTexture`, pin `0bf76a266`); verified and landed in Widdershins `069`.
