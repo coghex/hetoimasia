@@ -73,6 +73,7 @@ import Hetoimasia.Terrain.Runtime.Internal.Core
 import Hetoimasia.Terrain.Runtime.Internal.Publish
 import Hetoimasia.Terrain.Runtime.Internal.Receipts (emptyReceiptTable, packedReplacements, settleSlot)
 import Hetoimasia.Terrain.Runtime.Receipt (EditReceipt (..))
+import Hetoimasia.Terrain.Runtime.Internal.Hand (HandNeed (..), handLine, handNeed, handStepSTM)
 import Hetoimasia.Terrain.Runtime.Internal.Types
 import qualified Hetoimasia.Terrain.Runtime.Store.Internal.Admission as A
 import qualified Hetoimasia.Terrain.Runtime.Backed.Growth as Growth
@@ -318,8 +319,12 @@ chooseWork svc stopping host st adm = do
       -- the state with the writes above (a pressure mark cleared, a defect recorded): no host check has run since it was read
       stNow <- readSt svc
       let admNow = adm
-      let lineChange = lineUpdate svc stNow admNow holdReads
-          cur = maybe stNow (\(line, next) → stNow {stateReadLine = line, stateNextPlace = next}) lineChange
+      -- and so are the places of the knowledge reads that wait for the hand ('handLine')
+      let handChange = handLine stNow (readsForHand svc stNow)
+          handed = maybe stNow (\(line, next) → stNow {stateHandLine = line, stateNextPlace = next}) handChange
+      forM_ handChange $ \(line, next) → modifySt svc (\s → s {stateHandLine = line, stateNextPlace = next})
+      let lineChange = lineUpdate svc handed admNow holdReads
+          cur = maybe handed (\(line, next) → handed {stateReadLine = line, stateNextPlace = next}) lineChange
       forM_ lineChange $ \(line, next) → modifySt svc (\s → s {stateReadLine = line, stateNextPlace = next})
       (prepareWork, commitWork) <- pickRequestWork svc host cur admNow holdReads
       grantWork <- grantNext svc host cur admNow
@@ -388,7 +393,7 @@ chooseWork svc stopping host st adm = do
         Nothing
           | stuck → pure WReport
           -- a change of the line must commit before the owner waits: a place found while it sleeps is recorded
-          | isJust lineChange → pure WLine
+          | isJust lineChange || isJust handChange → pure WLine
           | otherwise → foldr orElse retry [wait >> pure work | (wait, work) ← backedWaits]
 
 -- | Whether the job the model would dispatch next can start its pinned read: the dispatch is
@@ -655,6 +660,7 @@ isDataCmd = \case
   CReplace {} → True
   COvertaken → True
   CKnowledge {} → True
+  CGeneratedKnowledge {} → True
   _ → False
 
 needsResubmit ∷ Req → Bool
@@ -700,6 +706,18 @@ readsOfRequests svc st adm =
   , requestPreparesWith svc st (\_ _ → True) (rid, req)
   ]
 
+-- | The knowledge reads that need the hand and do not have it, in admission order: each asks for a chunk, has its whole demand in
+-- memory and has no pinned read in flight.
+readsForHand ∷ Service → St → [RequestId]
+readsForHand svc st =
+  [ rid
+  | (rid, req) ← sortOn (reqSeq . snd) (Map.toList (stateRequests st))
+  , not (null (knowledgeChunks st req))
+  , fmap handRequest (stateReadHand st) /= Just rid
+  , Map.notMember (GatherRequest rid) (stateGathers st)
+  , requestPreparesWith svc st (\_ _ → True) (rid, req)
+  ]
+
 -- | Whether a request is prepared now: its preparation is ready and not started, its read (if it starts one) allowed by the line
 -- of reads and not held.
 requestPrepares ∷ Service → St → A.Admission → Bool → (RequestId, Req) → Bool
@@ -730,7 +748,11 @@ requestReadNeed _ st _ rid req = case reqCmd req of
         _ → Just Nothing
   _
     | Map.member (GatherRequest rid) (stateGathers st) → Nothing
-    | otherwise → Just <$> reqArena req
+    | otherwise → case handNeed st rid req of
+        -- a knowledge read that waits for the hand, or in hand for an analysis, has nothing to prepare now
+        HandWaits → Nothing
+        HandStep → Just Nothing
+        _ → Just <$> reqArena req
 
 -- | Whether a request's preparation is ready, @started@ saying whether it has not started yet.
 requestPreparesWith ∷ Service → St → (RequestId → Req → Bool) → (RequestId, Req) → Bool
@@ -1231,6 +1253,13 @@ delivered svc key gathered = (case key of GatherRequest rid → probe svc (Point
     st <- atomically (readSt svc)
     forM_ (Map.lookup rid (stateRequests st) >>= reqArena) $ \aid →
       void $ stageWith svc rid (Just aid) content knowledge Nothing (StagedAnswer (AKnowledge (KnowledgeAnswer aid content knowledge known)))
+  -- THE ONE EVALUATION NAMED A CHUNK ITS DEMAND DOES NOT ASK FOR: the demand is fixed at admission, so this is the owner's defect. The
+  -- read settles with it and the defect is recorded.
+  (GatherRequest rid, GatheredNeedsChunk region) → do
+    let why = Text.pack ("a knowledge read needed a chunk its demand does not ask for: " <> show region)
+    atomically (terminate svc rid (Failed (HostFailure why)))
+    failWith svc (OwnerDefect why) [("request", Text.pack (show rid))]
+  (GatherJob jid, GatheredNeedsChunk {}) → failWith svc (OwnerDefect (Text.pack ("a load job's read named a chunk: " <> show jid))) []
   (GatherRequest rid, GatheredChanges {}) → failWith svc (OwnerDefect (Text.pack ("a request's read answered a load's overlay: " <> show rid))) []
   (GatherJob jid, GatheredRuns {}) → failWith svc (OwnerDefect (Text.pack ("a load job's read kept packed runs: " <> show jid))) []
   (GatherJob jid, GatheredKnowledge {}) → failWith svc (OwnerDefect (Text.pack ("a load job's read answered knowledge: " <> show jid))) []
@@ -1565,6 +1594,13 @@ prepareReq svc rid = do
      RetrySettle certifiable basis → True <$ finishRetry svc rid certifiable basis
      RetryReread pages certifiable basis → started aid (ReadPages pages certifiable basis)
     CKnowledge tile → maybe (pure False) (\aid → started aid (ReadKnowledge tile)) (reqArena req)
+    -- over a function: the read's next step in hand, or, with every chunk it asks for analysed or none to ask for, its pinned read
+    CGeneratedKnowledge tile skies _ → withArena req $ \(aid, _) →
+      case handNeed st rid req of
+        HandWaits → pure False
+        -- an analysis is created only in a transaction that finds the service and its parent session open
+        HandStep → guardedSTM svc . hostFirst svc noChecks $ \host now _ → if not (hostOpen host) || statePhase now /= Running then pure False else handStepSTM svc rid
+        _ → started aid (ReadGeneratedKnowledge tile skies)
     CRegions regions _ → maybe (pure False) (\aid → started aid (ReadRegions regions)) (reqArena req)
     CEdited units regions →
       let prepares = isJust (endpointPrepare (reqEndpoint req))
@@ -1669,6 +1705,8 @@ stageWith svc rid aid rev knowledge basis work0 =
                 _ → req {reqPhase = StagedPhase (Staged aid rev basis work settlement)}
           when (fresh && pending) $ do
             modifySt svc (\s → s {stateRequests = Map.insert rid staged (stateRequests s)})
+            -- a knowledge read's answer ends its hand: every analysed chunk it held is released
+            endReadHand svc rid
             -- A failing readiness callback abandons this transaction: the work stays
             -- unstaged and cannot commit. The caller treats it as a provider defect.
             endpointReady (reqEndpoint req)
@@ -1813,6 +1851,7 @@ readCurrent ∷ Arena → Cmd → (Revision, Revision) → Bool
 readCurrent arena cmd (content, knowledge) =
   arenaRevision arena == content && case cmd of
     CKnowledge {} → D.authKnowledge (arenaAuthority arena) == knowledge
+    CGeneratedKnowledge {} → D.authKnowledge (arenaAuthority arena) == knowledge
     _ → True
 
 commitStaged ∷ Service → St → RequestId → Req → Offer → STM CommitResult

@@ -302,6 +302,7 @@ queryFrom pages io store tok version window' q = go False (queryOnPin pages tok 
         QMore → again
         QBlocked wait → atomically wait >> again
         QDone answer → pure (answer, carried, windowSize (queryWindow query'))
+        QNeedsChunk region' → fail ("needs " <> show region')
         QFailed handling → fail ("failed " <> show handling)
         QDrained → fail "drained"
 

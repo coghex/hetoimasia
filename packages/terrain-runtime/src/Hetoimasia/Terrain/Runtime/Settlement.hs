@@ -60,6 +60,7 @@ module Hetoimasia.Terrain.Runtime.Settlement
 
 import Control.Concurrent.STM
 import Control.Monad (void)
+import Data.Int (Int64)
 import Data.Maybe (isJust)
 import Data.Text (Text)
 import Hetoimasia.Terrain.Cell (Cell, Column (..), ZRange)
@@ -196,16 +197,23 @@ readWith ∷ Service → Endpoint → ArenaLease → Column → (AskedSky → Su
 readWith svc ep lease column submission =
   atomically (admitRead svc ep (submission SkyNotAsked)) >>= \case
     Right decided → pure decided
-    Left (GenSource source sky _) →
-      tryNonAsync (evaluate (sky column)) >>= \case
-        Left thrown → do
-          logThrown (serviceLogger svc) "a sky-level function threw while a read was formed" [("column", Text.pack (show column))] thrown
-          failed
-        Right level
-          | level < toInteger (generatedLowest source) || level > toInteger (generatedHighest source) → failed
-          | otherwise → atomically (admit svc ep (submission (SkyAsked (fromInteger level))))
-  where
-    failed = atomically (admit svc ep (SubReadFailed lease (Generator (ColumnSkyFailed column))))
+    Left generator → askSky svc generator column >>= maybe (skyFailed svc ep lease column) (atomically . admit svc ep . submission . SkyAsked)
+
+-- | Ask the sky level of a column, on the caller's thread: 'Nothing' when the call throws, its text logged, or answers a level outside
+-- the stated levels.
+askSky ∷ Service → Generator → Column → IO (Maybe Int64)
+askSky svc (GenSource source sky _) column =
+  tryNonAsync (evaluate (sky column)) >>= \case
+    Left thrown → do
+      logThrown (serviceLogger svc) "a sky-level function threw while a read was formed" [("column", Text.pack (show column))] thrown
+      pure Nothing
+    Right level
+      | level < toInteger (generatedLowest source) || level > toInteger (generatedHighest source) → pure Nothing
+      | otherwise → pure (Just (fromInteger level))
+
+-- | Settle a read whose column's sky level failed.
+skyFailed ∷ Service → Endpoint → ArenaLease → Column → IO (Either Refused Request)
+skyFailed svc ep lease column = atomically (admit svc ep (SubReadFailed lease (Generator (ColumnSkyFailed column))))
 
 -- | A surface read. Over a function arena whose stated levels differ, its column's sky level is asked as a cell read's is
 -- ('readWith'), after the refusals that need no function of the game; its whole demand, the column's levels from the one under
@@ -237,8 +245,21 @@ replaceWith svc ep lease op request = atomically (admit svc ep (SubReplace lease
 
 -- | What is known of a cell (#661's known solid and known void), read from the arena's store at one
 -- committed version and settled like any read: current while its content and knowledge revisions hold.
+--
+-- Over a function arena, a read admission would take and whose answer can depend on the sky has the levels of its tile's column and of
+-- the four beside it asked as a cell read has its one ('readWith'): on the caller's thread, each once, with no request in being. The
+-- first that fails is the read's failure, naming its column. The read is then admitted or refused at once for all it can need: its
+-- cell and at most four chunks.
 knowledgeWith ∷ Service → Endpoint → ArenaLease → TileCoord → IO (Either Refused Request)
-knowledgeWith svc ep lease tile = atomically (admit svc ep (SubKnowledge lease tile))
+knowledgeWith svc ep lease tile =
+  atomically (admitRead svc ep (SubKnowledge lease tile SkiesNotAsked)) >>= \case
+    Right decided → pure decided
+    Left generator → asking generator [] (knowledgeColumns tile)
+  where
+    asking _ levels [] = atomically (admit svc ep (SubKnowledge lease tile (SkiesAsked (knowledgeSkies (reverse levels)))))
+    asking generator levels (Nothing : columns) = asking generator (Nothing : levels) columns
+    asking generator levels (Just column : columns) =
+      askSky svc generator column >>= maybe (skyFailed svc ep lease column) (\level → asking generator (Just level : levels) columns)
 
 -- | A regional terrain-and-knowledge snapshot of some regions (#690), built from one committed version
 -- and settled labelled with its identities. Its borrow is the service's until the host takes it

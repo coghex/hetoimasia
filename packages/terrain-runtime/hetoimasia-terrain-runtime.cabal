@@ -52,6 +52,7 @@ library
         Hetoimasia.Terrain.Runtime.Internal.Content
         Hetoimasia.Terrain.Runtime.Internal.Core
         Hetoimasia.Terrain.Runtime.Internal.Generation
+        Hetoimasia.Terrain.Runtime.Internal.Hand
         Hetoimasia.Terrain.Runtime.Internal.Owner
         Hetoimasia.Terrain.Runtime.Internal.Publish
         Hetoimasia.Terrain.Runtime.Internal.Receipts
@@ -233,6 +234,7 @@ test-suite terrain-runtime-tests
         Test.TerrainRuntime.FunctionArena
         Test.TerrainRuntime.FunctionArena.Rig
         Test.TerrainRuntime.FunctionGround
+        Test.TerrainRuntime.FunctionKnowledge
         Test.TerrainRuntime.RevealChain
         Test.TerrainRuntime.Narrowing
         Test.TerrainRuntime.Offload
