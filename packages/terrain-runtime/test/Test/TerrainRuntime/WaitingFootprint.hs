@@ -248,5 +248,6 @@ measured preparing c = withServiceUsing funded alwaysAdmitting noProbe $ \svc â†
     other â†’ expectationFailure (caseName c <> " settled as " <> show other)
   settleChecks svc
   where
-    -- the default bank cannot reserve a snapshot of the default cap's regions: this one can
-    funded = defaultConfig {configRetainedBytes = configRetainedBytes defaultConfig + regionSnapshotReservation (fromIntegral (limitHoldRegions (configLimits defaultConfig)))}
+    -- the default bank cannot reserve a snapshot of the default cap's regions: this one can. Beside it half the default allowance,
+    -- which leaves the staging bank what the service's own reservations need
+    funded = defaultConfig {configRetainedBytes = configRetainedBytes defaultConfig `div` 2 + regionSnapshotReservation (fromIntegral (limitHoldRegions (configLimits defaultConfig)))}

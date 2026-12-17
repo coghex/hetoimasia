@@ -292,6 +292,8 @@ stepOnce io closing store b = case bUnit b of
         QMore → pure (b {bUnit = continue (Running q')}, BMore)
         QBlocked wait → pure (b {bUnit = continue (Running q')}, BBlocked wait)
         QDone known → pure (b {bUnit = Evaluate env region terrain columns runs plan (drop 1 tiles) (known : answers) (Idle (queryWindow q'))}, BMore)
+        -- a regional build reads a recipe's arena, which asks for no chunk
+        QNeedsChunk missing → pure (b, BFailed (HandleDefect (Text.pack ("a regional build's query named a chunk: " <> show missing))))
         QFailed handling →
           let restart w = continue (maybe (Idle w) (Running . evaluation env w) (take1 tiles))
            in failed handling (queryFetching q) (queryWindow q') (RegionCopy (terrainBytes terrain) Nothing (workOf columns runs plan)) region restart

@@ -78,6 +78,7 @@ module Hetoimasia.Terrain.Runtime.Internal.Chain
   , chainReadAlive
   , chainPlanValid
   , analysisCurrent
+  , newAttempt
   , singleUpdate
   ) where
 
