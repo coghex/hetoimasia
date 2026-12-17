@@ -46,6 +46,8 @@ concrete precondition
 - [x] WGS-25. Let the reveal chain ask for a chunk in the residency model — [#896]
 - [x] WGS-13. Run the reveal chain when a chunk loads — [#905]
 - [x] WGS-26. Knowledge reads over a function arena — [#916]
+- [ ] WGS-32. Let an edit ask for its cells' chunks in the residency model
+- [ ] WGS-33. Answer sky levels from supplied ground in the discovery model
 - [ ] WGS-5. Edit generated ground
 - [ ] WGS-10. Move the terrain service's suites onto function ground
 - [ ] WGS-6. Copy and draw generated ground
@@ -994,10 +996,11 @@ Arc-level signals; issue acceptance is written during processing.
 
 Order: WGS-1 can land at any time, and WGS-8 as soon as #836 has merged (see
 below). WGS-2, WGS-12, WGS-3, WGS-14, WGS-15, WGS-16, WGS-17, WGS-23, WGS-4,
-WGS-22, WGS-18, WGS-24, WGS-25, WGS-13, WGS-26 and WGS-5 are the critical path, in order; WGS-16,
+WGS-22, WGS-18, WGS-24, WGS-25, WGS-13, WGS-26, WGS-33 and WGS-5 are the critical path, in order; WGS-16,
 WGS-17, WGS-23, WGS-4, WGS-22 and WGS-18 need neither WGS-14 nor WGS-15 and
 can run beside them, WGS-23 can run beside WGS-17, WGS-22 can run beside
-WGS-4, and WGS-25 can run beside WGS-24. Each suite
+WGS-4, and WGS-25 can run beside WGS-24. WGS-32 needs WGS-17 and WGS-25 only
+and can run beside WGS-26 and WGS-33; WGS-5 waits for it. Each suite
 migration (WGS-9, WGS-19 to WGS-21 and WGS-28 to WGS-31, WGS-10, WGS-11)
 follows the slices that give its package function support; WGS-19, WGS-20,
 WGS-28 to WGS-31 and WGS-21 follow WGS-9 in that order. WGS-27 needs WGS-2
@@ -1011,7 +1014,7 @@ split of WGS-3, WGS-15 by the split of WGS-14, WGS-16, WGS-17 and WGS-18
 by the splits of WGS-4, WGS-19, WGS-20 and WGS-21 by the split of WGS-9, and
 WGS-22 by D-22, WGS-23 by the first review of WGS-4, WGS-24 and WGS-25 by
 the split of WGS-13, and WGS-26 by the first review of WGS-13, and WGS-27 to WGS-31 by the split
-of WGS-20, and all sit in
+of WGS-20, and WGS-32 and WGS-33 by the split of WGS-5, and all sit in
 work order, not numeric order.
 
 Interaction with the shape retirement in flight (#837, then #838, then #836),
@@ -1857,17 +1860,94 @@ for the manager's ordering:
 - **Open questions:** `None`; D-23 as amended carries the stop rule on the
   reads' reservation.
 
+### WGS-32. Let an edit ask for its cells' chunks in the residency model
+
+> Split out of WGS-5 on 2026-12-17 (manager sign-off). In the residency model
+> an edit asks for no chunk: its demand is built with the chunk flag off, so
+> over generated ground the service cannot stage an edit from the chunk that
+> holds the cell. A commit already leaves a held chunk held; only the asking
+> is missing.
+
+- **Outcome:** a removal's and a replacement's demand may ask for the chunk of
+  each region it names, admitted, kept and charged as a read's chunk demand
+  is.
+- **Scope:** `SubmitRemoval` and `SubmitReplacement` say for each cell whether
+  its chunk is asked; the jobs, interests and charges are those a chunk demand
+  has today; what the two-cell limit counts; a commit leaves a held chunk
+  held, as today; the kernel's README.
+- **Phase:** 3
+- **Depends on:** WGS-17, WGS-25
+- **Ordering:** `can land first`; it touches the residency model only and can
+  run beside WGS-26 and WGS-33.
+- **Relevant decisions:** D-17, D-20
+- **Acceptance signals:** an edit that asks for its chunk is admitted with it
+  or not at all, loads it when it is not held, keeps it until the edit ends,
+  and its commit leaves the chunk held and charged; under limits with no chunk
+  figure the asking is invalid; an edit that asks for none behaves as today.
+- **Out of scope:** the service (WGS-5).
+- **Open questions:** `None`; if a minimum budget of the default limits would
+  rise, the work stops and the figure goes to the owner.
+
+### WGS-33. Answer sky levels from supplied ground in the discovery model
+
+> Split out of WGS-5 on 2026-12-17 (manager sign-off). The kernel's edits and
+> the inspections of their obligations call the game's sky-level function
+> where they are evaluated. In the service that is the owner thread, where no
+> function of the game may run (WGS-13). An edit has a caller's thread to ask
+> on; the chain's batches have none. The analysis of a chunk already asks, on
+> a worker, the levels of its own columns and of the bordering columns its
+> faces need, and every column a connection of that chunk can touch is one of
+> those. Keeping them with the analysed chunk needs no new kind of work in the
+> service: an operation that lacks a level names a chunk, and the chain
+> already loads and analyses a chunk a plan names.
+
+- **Outcome:** the discovery model runs over a function source without calling
+  either of its functions: sky levels come from levels its caller gives and
+  from the analysed chunks supplied.
+- **Scope:** an analysed chunk keeps the sky level of each of its own columns
+  and of each column that borders it, asked on the worker that makes it; an
+  environment that answers a column's level from the given levels and the
+  supplied chunks, and suspends an operation that needs a level it lacks,
+  naming the chunk of the tile it was reading, as a missing chunk suspends it
+  today; the environment that calls the functions stays as it is, for the
+  kernel's own examples; the kernel's README.
+- **Phase:** 3
+- **Depends on:** WGS-14, WGS-26 (it extends the entry WGS-26 adds for given
+  levels)
+- **Ordering:** `critical path`
+- **Relevant decisions:** D-10, D-15, D-23
+- **Acceptance signals:** the three edits, a batch, a chunk's staging and the
+  cell query give, over the new environment with the chunks they name
+  supplied, what they give over the environment that calls the functions, and
+  call neither function of a counting source; an operation that lacks a level
+  names a chunk and stages nothing; what an analysed chunk keeps stays inside
+  its reservation.
+- **Out of scope:** the service (WGS-5); how pockets are found.
+- **Open questions:** `None`
+
 ### WGS-5. Edit generated ground
+
+> Split on 2026-12-17 (manager sign-off): the residency model's part is
+> WGS-32 and the discovery model's is WGS-33. This slice is the service. An
+> edit always loads the chunk of each cell it names, also in open sky. It
+> works out its chunks' pockets once, in hand, before it takes the slot, in
+> the hand and the reservation WGS-26 gives the knowledge read: one knowledge
+> read or edit has ground in hand at a time, and no figure moves.
 
 - **Outcome:** removal, narrowing and replacement commit over generated ground
   as they do over a recipe.
-- **Scope:** edit preparation and the detour test from generated stacks through
-  the one path; receipts; discovery after an edit, the chain included; reload
-  of edited chunks.
+- **Scope:** the three edits admitted over a function arena, each asking for
+  the chunk of every cell it names that lies between the stated levels
+  (WGS-32); staging from the held chunk; the edit in hand: its one or two
+  chunks analysed before it takes the slot, in the hand and the reservation
+  WGS-26 gives the knowledge read (D-23 as amended); its plan, and the
+  chain's batches, over the environment that calls no function (WGS-33);
+  receipts; discovery after an edit, the chain included; reload of edited
+  chunks.
 - **Phase:** 3
-- **Depends on:** WGS-4, WGS-13, WGS-26, WGS-27
+- **Depends on:** WGS-4, WGS-13, WGS-26, WGS-27, WGS-32, WGS-33
 - **Ordering:** `critical path`
-- **Relevant decisions:** D-1, D-13
+- **Relevant decisions:** D-1, D-13, D-23
 - **Acceptance signals:** over a function arena, a removal, a narrowing and a
   replacement give the answers, receipts, revisions and knowledge the test
   states; a flat arena shaped by hand through edits reads as built; an edited
