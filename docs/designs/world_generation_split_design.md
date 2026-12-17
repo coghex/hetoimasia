@@ -46,7 +46,7 @@ concrete precondition
 - [x] WGS-25. Let the reveal chain ask for a chunk in the residency model — [#896]
 - [x] WGS-13. Run the reveal chain when a chunk loads — [#905]
 - [x] WGS-26. Knowledge reads over a function arena — [#916]
-- [ ] WGS-32. Let an edit ask for its cells' chunks in the residency model
+- [x] WGS-32. Let an edit ask for its cells' chunks in the residency model — [#919]
 - [ ] WGS-33. Answer sky levels from supplied ground in the discovery model
 - [ ] WGS-5. Edit generated ground
 - [ ] WGS-10. Move the terrain service's suites onto function ground
@@ -1867,6 +1867,9 @@ for the manager's ordering:
 > over generated ground the service cannot stage an edit from the chunk that
 > holds the cell. A commit already leaves a held chunk held; only the asking
 > is missing.
+>
+> Filed as #919. The limits gain one figure, a second ceiling on the cells of
+> an edit that asks; no minimum, charge or default changes.
 
 - **Outcome:** a removal's and a replacement's demand may ask for the chunk of
   each region it names, admitted, kept and charged as a read's chunk demand
