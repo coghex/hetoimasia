@@ -8,9 +8,9 @@
 -- acknowledges has credited. The windows (a request in flight, a cancellation, the ceiling) are held by gates and seams.
 module Test.LuaEngine.Terrain.Replacement (spec) where
 
-import Control.Concurrent.STM (atomically, newTVarIO, readTVar, retry, writeTVar)
-import Control.Exception (ExceptionWithContext (ExceptionWithContext), SomeException, finally)
-import Control.Monad (forM, forM_, void)
+import Control.Concurrent.STM (atomically, check, newTVarIO, readTVar, retry, writeTVar)
+import Control.Exception (ExceptionWithContext (ExceptionWithContext), SomeException, evaluate, finally)
+import Control.Monad (forM_, unless, void)
 import qualified Data.ByteString.Char8 as BC
 import Data.List (nub)
 import Data.Text (Text)
@@ -18,14 +18,17 @@ import qualified Data.Text as Text
 import Hetoimasia.Content.Identity (rootKey)
 import Hetoimasia.LuaEngine.Profile (CountLimit (LuaIntegerMaximum, RequestsPerInstance, RequestsPerVm), fixedM1Profile)
 import Hetoimasia.LuaEngine.Terrain
-import Hetoimasia.Terrain.Cell (Cell (..), materialIdString, mkMaterialId)
-import Hetoimasia.Terrain.Coordinate (RegionCoord (..), tileCoord)
+import Hetoimasia.Terrain.Cell (Cell (..), cellShapeKey, materialIdString, mkColumn, mkMaterialId)
+import Hetoimasia.Terrain.Coordinate (RegionCoord (..), TileCoord, axisValue, tileCoord)
 import qualified Hetoimasia.Terrain.Discovery as D
+import Hetoimasia.Terrain.Geometry (surfaceHeight)
+import Hetoimasia.Terrain.Query (Occupied (..))
 import Hetoimasia.Terrain.Residency
-  ( ArenaId (..), LimitsSpec (..), RegionInfo (..), Revision (..), limitEditCells, mkLimits, modelLimits, modelRegions )
+  ( ArenaId (..), LimitsSpec (..), RegionDemand (..), RegionInfo (..), Revision (..), coverageBox, limitEditCells, mkLimits, modelLimits
+  , modelRegions )
 import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Runtime.Receipt
-import Hetoimasia.Terrain.Shape (cornerMaskValue, mkCornerMask)
+import Hetoimasia.Terrain.Shape (cornerMaskValue, keyCorner, mkCornerMask)
 import Hetoimasia.Terrain.Source (CellSpec (..), LayerSpec (..), PatchSpec (..), SourceSpec (..))
 import Test.Hspec
 import Test.LuaEngine.Facade.Support
@@ -59,6 +62,7 @@ replacementPrelude =
   [ "local AIR = {air = true}"
   , "local SOIL = {material = 'soil', corner_mask = 15}"
   , "local SLOPE = {material = 'soil', corner_mask = 12}"
+  , "local BANK = {material = 'soil', corner_mask = 1}"
   , "local function entry(x, z, observed, final) return {x = x, y = 0, z = z, observed = observed, final = final} end"
   , "local function asking(op, revision, cells) return {operation = op, incarnation = V.inc.incarnation, revision = revision, cells = cells} end"
   , "local function rtext(v) return v.operation .. ' ' .. v.incarnation .. ' ' .. v.revision .. ' ' .. tostring(v.changed) end"
@@ -166,6 +170,10 @@ soil = CornerSolid (either (error . show) id (mkMaterialId "soil")) (either (err
 slope ∷ Cell
 slope = CornerSolid (either (error . show) id (mkMaterialId "soil")) (either (error . show) id (mkCornerMask 12))
 
+-- | The soil corner solid of mask 1: the bank of one high corner.
+bank ∷ Cell
+bank = CornerSolid (either (error . show) id (mkMaterialId "soil")) (either (error . show) id (mkCornerMask 1))
+
 -- | An entry of a native request: where, what was observed and what is asked.
 type Edit = (Integer, Integer, Cell, Cell)
 
@@ -191,10 +199,26 @@ nativeReplace service lease n request =
 nativeCell ∷ Service → ArenaLease → Integer → Integer → IO Text
 nativeCell service lease x z = do
   asked ← cellAt service lease (either (error . show) id (tileCoord x 0 z)) >>= either (fail . show) pure
-  answer ← await service asked >>= either (fail . show) pure
-  pure $ case cellValue answer of
-    Air → "air"
-    CornerSolid material corners → Text.pack (materialIdString material) <> ":" <> number (toInteger (cornerMaskValue corners))
+  cellText . cellValue <$> (await service asked >>= either (fail . show) pure)
+
+-- | A cell in the words the script's @key@ prints.
+cellText ∷ Cell → Text
+cellText = \case
+  Air → "air"
+  CornerSolid material corners → Text.pack (materialIdString material) <> ":" <> number (toInteger (cornerMaskValue corners))
+
+-- | What is known of a cell, in the words the script's @region@ prints after the cell.
+knownText ∷ D.CellKnowledge → Text
+knownText found = solidWord (D.cellSolid found) <> "/" <> voidWord (D.cellVoid found)
+  where
+    solidWord = \case
+      D.NoSolid → "none"
+      D.SolidKnown → "known"
+      D.SolidUnknown → "unknown"
+    voidWord = \case
+      D.NoVoidHere → "none"
+      D.VoidKnown → "known"
+      D.VoidUnknown → "unknown"
 
 nativeRemove ∷ Service → ArenaLease → Integer → Integer → IO ()
 nativeRemove service lease x z = do
@@ -307,16 +331,7 @@ observeDoorway service lease = do
       cell ← nativeCell service lease x 0
       asked ← knowledgeAt service lease (either (error . show) id (tileCoord x 0 0)) >>= either (fail . show) pure
       answer ← await service asked >>= either (fail . show) pure
-      let found = knowledgeValue answer
-      pure (cell <> "/" <> solidWord (D.cellSolid found) <> "/" <> voidWord (D.cellVoid found))
-    solidWord = \case
-      D.NoSolid → "none"
-      D.SolidKnown → "known"
-      D.SolidUnknown → "unknown"
-    voidWord = \case
-      D.NoVoidHere → "none"
-      D.VoidKnown → "known"
-      D.VoidUnknown → "unknown"
+      pure (cell <> "/" <> knownText (knowledgeValue answer))
 
 -- Staleness, identities and tags ----------------------------------------------------------------------------
 
@@ -486,22 +501,141 @@ ceilingScript =
         ]
     }
 
--- The offload ---------------------------------------------------------------------------------------------------
+-- The bank ----------------------------------------------------------------------------------------------------
 
--- | Cells inside the extent (two by one by two) the tight limits load: a source in region 0 and its destination above the ground
--- of region 1, with enough other regions read afterwards that both are evicted.
-offloadSteps ∷ [Step]
-offloadSteps =
-  [ replacing "moved" offloadPair
+-- | Whole regions, which a regional read needs, over the smallest resident bank that is valid for them, in steps of 4 KiB: a view of
+-- other regions evicts the pair's.
+wholeRegionConfig ∷ Config
+wholeRegionConfig = case [limits | bytes ← [4096, 8192 .. 16 * mib], Right limits ← [mkLimits (spec' bytes)]] of
+  limits : _ → defaultConfig {configLimits = limits}
+  [] → error "no resident bank of up to 16 MiB is valid"
+  where
+    mib = 1024 * 1024
+    spec' bytes =
+      LimitsSpec
+        { specResidentBytes = bytes
+        , specEditBytes = 64 * mib
+        , specStagingBytes = 128 * mib
+        , specLoadJobs = 4
+        , specQueuedCommands = 6
+        , specPinsPerView = 2
+        , specAgingQuanta = 3
+        , specQueryRegions = 1
+        , specExtentX = 16
+        , specExtentY = 16
+        , specExtentZ = 32
+        , specHoldRegions = 1
+        , specCameraRegions = 8
+        , specChunkBytes = 0
+        }
+
+-- | The regions of the pair's source, (1, 0, 0), and of its destination, (16, 0, 1), which stands on (16, 0, 0).
+pairRegions ∷ [RegionCoord]
+pairRegions = [RegionCoord 0 0 0, RegionCoord 1 0 0]
+
+destination ∷ TileCoord
+destination = either (error . show) id (tileCoord 16 0 1)
+
+-- | What a client reads of the destination's column at one version.
+data Stack = Stack
+  { stackContent ∷ Integer
+  , stackKnowledge ∷ Integer
+  , stackCells ∷ Text
+  -- ^ The destination and the block below it, each with what is known of it.
+  , stackSurface ∷ Text
+  }
+  deriving stock (Eq, Show)
+
+-- | The lines a script's 'stackReadings' print when it reads this.
+stackLines ∷ Text → Stack → [Text]
+stackLines at (Stack content knowledge cells top) =
+  [ at <> " region\tsuccess\t" <> number content <> " " <> number knowledge <> " " <> cells
+  , at <> " surface\tsuccess\t" <> number content <> " " <> top
   ]
-    <> [cellStep ("elsewhere " <> number n) (16 * n) 0 | n ← [2 .. 19]]
-    <> [ hold "evicted"
+
+stackReadings ∷ Text → [Step]
+stackReadings at =
+  [ Step (at <> " region") "return api.terrain.region(A, {x = 1, y = 0, z = 0})" "return v.content_revision .. ' ' .. v.knowledge_revision .. ' ' .. region(v, 257) .. ' ' .. region(v, 1)"
+  , Step (at <> " surface") "return api.terrain.surface(A, {x = 16, y = 0})" "return v.revision .. ' ' .. v.z .. ':' .. key(v)"
+  ]
+
+-- | What the native client reads of it once discovery has nothing left to do, which the script reads next at the same version.
+observeStack ∷ Service → ArenaLease → IO Stack
+observeStack service lease = do
+  bounded . atomically $ do
+    status ← arenaStatusSTM service lease >>= either (error . show) pure
+    check (statusDiscovery status == DiscoveryIdle && statusPendingReclaimBytes status == 0)
+    backedAtRestSTM service >>= check
+  (Revision content, Revision knowledge, cells) ←
+    withRegionSnapshot service lease [RegionCoord 1 0 0] (either (fail . show) read') >>= either (fail . show) pure
+  asked ← surfaceAt service lease (either (error . show) id (mkColumn 16 0)) >>= either (fail . show) pure
+  answer ← await service asked >>= either (fail . show) pure
+  surfaceRevision answer `shouldBe` Revision content
+  top ← case surfaceTop answer of
+    Nothing → fail "the column is empty"
+    Just (Occupied level material shape) → pure (number (toInteger (axisValue level)) <> ":" <> cellText (CornerSolid material (keyCorner shape)))
+  pure (Stack (toInteger content) (toInteger knowledge) cells top)
+  where
+    read' snapshot = do
+      cells ← evaluate (Text.unwords [part (regionCell snapshot tile) cellText <> "/" <> part (regionCellKnowledge snapshot tile) knownText | tile ← [destination, either (error . show) id (tileCoord 16 0 0)]])
+      pure (regionSnapshotContentRevision snapshot, regionSnapshotKnowledgeRevision snapshot, cells)
+    part found text = case found of
+      PartReady value → text value
+      _ → "unavailable"
+
+-- | Move a host view over other regions, loading each whole, until neither of the pair's is resident.
+evictPair ∷ Service → IO ()
+evictPair service = do
+  client ← registerClient service >>= either (fail . show) pure
+  (`finally` endClient service client) $ do
+    lease ← attachArena service client "host/native" >>= either (fail . show) pure >>= await service >>= either (fail . show) pure
+    view ← openView service client >>= either (fail . show) pure
+    let look [] = fail "the pair's regions stayed resident"
+        look (next : rest) = do
+          _ ← setViewDemand service view lease [RegionDemand region whole False | region ← next] >>= either (fail . show) pure
+          gone ← bounded . atomically $ do
+            regions ← modelRegions <$> inspectModelSTM service
+            let evicted = all (`notElem` map regionCoord regions) pairRegions
+                loaded = all (`elem` [regionCoord info | info ← regions, regionCoverage info == whole]) next
+            check (evicted || loaded)
+            pure evicted
+          unless gone (look rest)
+    look [[RegionCoord x y 0 | x ← [4 .. 11]] | y ← [0 .. 63]]
+  where
+    whole = either (error . show) id (coverageBox 0 16 0 16 0 32)
+
+-- | A step that ends the script's update: the next step starts in an update that only the example's next step of the world wakes, so
+-- the example works for as long as it needs in between.
+pause ∷ Text → Step
+pause name = now name "'paused'"
+
+-- | Step the world to this name's pause.
+paused ∷ World → Text → IO ()
+paused world name = untilPrinted world (name <> "\tpaused")
+
+-- | The pair moves a block from (1, 0, 0) onto (16, 0, 0), and the script edits it in turn with the native client. At each pause the
+-- native client makes its edit, if it has one, and reads; the script then reads the same version.
+bankSteps ∷ [Step]
+bankSteps =
+  [replacing "moved" offloadPair]
+    <> observed "covered"
+    <> observed "narrowed"
+    <> -- an observation from before the narrowing, for an operation never asked
+    [replacing "stale" "asking(2, 1, {entry(16, 1, SOIL, AIR)})"]
+    <> observed "refused"
+    <> [ pause "evicted"
        , cellStep "source reloaded" 1 0
-       , cellStep "yard reloaded" 16 1
-       , replacing "replayed" offloadPair
+       , cellStep "bank reloaded" 16 1
+       , -- the pair, asked again after the narrowing
+         replacing "replayed" offloadPair
        ]
+    <> observed "reloaded"
+    <> [replacing "sealing" "asking(3, 2, {entry(16, 1, BANK, SOIL)})"]
+    <> observed "sealed"
+    <> observed "removed"
   where
     offloadPair = "asking(1, 0, {entry(1, 0, SOIL, AIR), entry(16, 1, AIR, SOIL)})"
+    observed at = pause at : stackReadings at
 
 spec ∷ Spec
 spec = describe "Terrain replacement" $ do
@@ -802,18 +936,49 @@ spec = describe "Terrain replacement" $ do
         printed `shouldSatisfy` any (\line → "free outside\tfalse\t" `Text.isPrefixOf` line)
         slots service lease `shouldReturn` Just (1, 0)
 
-  it "reads the same final cells natively and in Lua, and replays the retained receipt, after the regions of a replacement are evicted and loaded again" $
-    withRigConfig tightRigConfig $ \rig → do
+  it "reads a bank, the block it uncovers and the column's surface alike natively and in Lua as each edits it, through a stale request, its eviction and reload, a replay, its sealing and its removal" $
+    withRigConfig wholeRegionConfig $ \rig → do
       let service = rgService rig
-      withShared rig yardSpec offloadSteps ["evicted"] $ \lease world → do
-        entered rig world "evicted"
-        -- the reads of other regions have evicted both of the replacement's
-        resident ← map regionCoord . modelRegions <$> inspectModel service
-        filter (`elem` resident) [RegionCoord 0 0 0, RegionCoord 1 0 0] `shouldBe` []
-        signalRig rig "evicted"
+      withShared rig yardSpec bankSteps [] $ \lease world → do
+        let at name act = do
+              paused world name
+              () ← act
+              observeStack service lease
+            resident = withSnapshot service lease [RegionCoord 1 0 0] (\snapshot → pure (snapshotRevision snapshot, snapshotCell snapshot destination))
+        covered ← at "covered" (pure ())
+        narrowed ← at "narrowed" $ do
+          asked ← narrowAt service lease destination soil (either (error . show) id (mkCornerMask 1)) Nothing >>= either (fail . show) pure
+          answer ← await service asked >>= either (fail . show) pure
+          removeRevision answer `shouldBe` Revision 2
+        refused ← at "refused" (slots service lease `shouldReturn` Just (1, 0))
+        paused world "evicted"
+        nativeCell service lease 16 1 `shouldReturn` "soil:1"
+        resident `shouldReturn` Right (Revision 2, Known bank)
+        evictPair service
+        reloaded ← at "reloaded" $ do
+          -- the script's reads have rebuilt it
+          rebuilt ← resident
+          rebuilt `shouldBe` Right (Revision 2, Known bank)
+          -- an equal quarter's bank still rises here, where a fold along the diagonal is at the base
+          [surfaceHeight (cellShapeKey cell) (5 / 8) (5 / 8) | Right (_, Known cell) ← [rebuilt]] `shouldBe` [Right (Just (1 / 8))]
+          nativeCell service lease 1 0 `shouldReturn` "air"
+          nativeReplace service lease 1 (requestAt 0 [(16, 1, Air, soil), (1, 0, soil, Air)]) `shouldReturn` Right (1, ArenaId 0, Revision 1, True)
+          slots service lease `shouldReturn` Just (1, 0)
+        sealed ← at "sealed" (pure ())
+        removed ← at "removed" (nativeRemove service lease 16 1)
         printed ← finished world
-        forM_ ["moved\tsuccess\t1 0 1 true", "source reloaded\tsuccess\tair 1", "yard reloaded\tsuccess\tsoil:15 1", "replayed\tsuccess\t1 0 1 true"] $ \line →
+        let seen = [("covered", covered), ("narrowed", narrowed), ("refused", refused), ("reloaded", reloaded), ("sealed", sealed), ("removed", removed)]
+            banked = (2, "soil:1/known/known soil:15/known/none", "1:soil:1")
+        [(name, (stackContent stack, stackCells stack, stackSurface stack)) | (name, stack) ← seen]
+          `shouldBe` [ ("covered", (1, "soil:15/known/none soil:15/unknown/none", "1:soil:15"))
+                     , ("narrowed", banked)
+                     , ("refused", banked)
+                     , ("reloaded", banked)
+                     , ("sealed", (3, "soil:15/known/none soil:15/unknown/none", "1:soil:15"))
+                     , ("removed", (4, "air/none/known soil:15/known/none", "0:soil:15"))
+                     ]
+        -- the same bank at the same two revisions, whatever was refused, evicted or replayed
+        [refused, reloaded] `shouldBe` [narrowed, narrowed]
+        forM_ seen $ \(name, stack) → forM_ (stackLines name stack) $ \line → printed `shouldContain` [line]
+        forM_ ["moved\tsuccess\t1 0 1 true", "stale\tfailure\tstale_view", "source reloaded\tsuccess\tair 2", "bank reloaded\tsuccess\tsoil:1 2", "replayed\tsuccess\t1 0 1 true", "sealing\tsuccess\t3 0 3 true"] $ \line →
           printed `shouldContain` [line]
-        cells ← forM [(1, 0), (16, 1)] $ \(x, z) → nativeCell service lease x z
-        cells `shouldBe` ["air", "soil:15"]
-        nativeReplace service lease 1 (requestAt 0 [(16, 1, Air, soil), (1, 0, soil, Air)]) `shouldReturn` Right (1, ArenaId 0, Revision 1, True)
