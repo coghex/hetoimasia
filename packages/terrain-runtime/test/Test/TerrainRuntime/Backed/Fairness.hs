@@ -10,7 +10,8 @@
 module Test.TerrainRuntime.Backed.Fairness (spec) where
 
 import Control.Concurrent.STM
-import Control.Monad (forM, forM_)
+import Control.Exception (finally)
+import Control.Monad (forM, forM_, when)
 import Hetoimasia.Terrain.Runtime
 import Hetoimasia.Terrain.Runtime.Settlement
 import Test.Hspec
@@ -71,31 +72,49 @@ spec = describe "The mutation slot's fairness" $ do
   -- arena "stream" (opened first, so first in every fixed order) takes a stream of removals, each of
   -- which retires pages, so it has internal work wanted at every internal turn; arena "cave" has
   -- internal work too (discovery obligations, and the pages its openings retired)
+  --
+  -- THE CAVE'S INTERNAL WORK IS STILL WANTED WHEN THE STREAM'S REMOVALS BECOME ELIGIBLE, BY A HOLD: the
+  -- stream's removals are staged first, then the cave is opened, and the owner is held at the commit of
+  -- the opening's last removal while every stream host is made eligible. Every grant and slot step is
+  -- the owner's, so nothing discharges the work that commit left owed before the owner chooses again.
   it "gives another arena's internal work a turn within one rotation while one arena's removals keep its own internal work wanted" $ do
     internalGrants ← newTVarIO []
     explicitGrants ← newTVarIO (0 ∷ Int)
-    let probe = Probe $ \case
+    -- before the hosts are eligible only the cave's opening removals commit: the owner is held after the last
+    commits ← newTVarIO (0 ∷ Int)
+    opened ← newGate
+    let held = gatedProbe (const True) opened
+        probe = Probe $ \case
           PointGranted (Just _) _ → atomically (modifyTVar' explicitGrants (+ 1))
           PointGranted Nothing aid → atomically (readTVar explicitGrants >>= \n → modifyTVar' internalGrants (<> [(aid, n)]))
+          point@(PointCommitted {}) → do
+            n ← atomically (stateTVar commits (\c → (c + 1, c + 1)))
+            when (n == length openingA) (probePoint held point)
           _ → pure ()
-    withServiceUsing defaultConfig {configDiscovery = limitsWith 1} alwaysAdmitting probe $ \svc → do
+    withServiceUsing defaultConfig {configDiscovery = limitsWith 1} alwaysAdmitting probe $ \svc → flip finally (openGate opened) $ do
       client ← okOf (registerClient svc)
       stream ← okOf (openArena svc client "stream" soilOverStone) >>= await svc >>= expectSuccess
       cave ← okOf (openArena svc client "cave" (sceneSpec twoOpenings)) >>= await svc >>= expectSuccess
       caveId ← maybe (fail "cave vanished") (pure . viewIncarnation) =<< inspectArena svc cave
-      forM_ openingA $ \(x, y, z) → removeCell' svc cave (tile x y z)
       -- twelve removals: four internal turns (one after every three explicit grants) within the stream,
-      -- as many as there are (arena, kind) pairs to rotate over
+      -- as many as there are (arena, kind) pairs to rotate over; staged, none eligible yet
       let cells = [(x, 4, 3) | x ← [0 .. 11]]
       hosts ← forM cells $ \(x, y, z) → do
         host ← newHost False
         _ ← okOf (removeWith svc (hostEndpoint svc Nothing host) stream (tile x y z) Nothing)
         pure host
       forM_ hosts $ \host → waitFor (readTVar (hostReady host) >>= \n → check (n >= 1))
+      -- the cave's opening; the owner stops at the commit of its last removal
+      (fx, fy, fz) : earlier ← pure (reverse openingA)
+      forM_ (reverse earlier) $ \(x, y, z) → removeCell' svc cave (tile x y z)
+      final ← okOf (removeAt svc cave (tile fx fy fz) Nothing)
+      awaitReached opened
       atomically $ do
         writeTVar internalGrants []
         writeTVar explicitGrants 0
         forM_ hosts $ \host → writeTVar (hostEligible host) True
+      openGate opened
+      _ ← await svc final >>= expectSuccess
       forM_ hosts $ \host → waitFor (readTVar (hostSettled host) >>= \s → check (not (null s)))
       -- the cave's internal work had a grant while the stream's removals were still being granted: the
       -- rotation reaches it within one rotation of the internal turns
