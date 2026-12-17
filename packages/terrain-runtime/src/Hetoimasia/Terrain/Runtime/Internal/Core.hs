@@ -312,8 +312,8 @@ readAnalysedChunkLimit = 4
 
 -- | What the staging bank reserves at construction for the knowledge read in hand, beside the chains' reservation: 16 MiB when the
 -- chunk figure is not zero. One analysis is made at a time for a read, so it holds at most four finished ones' bytes and what making
--- one takes beyond them: by 'analysedChunkBytes'' parts 4 x 2,598,728 bytes, about 3.42 MB of working memory, at most about 383 KB of
--- face openings and the one packed input of 18,008 bytes, about 14.2 MB.
+-- one takes beyond them: by 'analysedChunkBytes'' parts 4 x 2,598,728 bytes, face openings of at most about 383 KB in each of the four
+-- (a chunk has 2,560 face cells), about 3.42 MB of working memory and the one packed input of 18,008 bytes, about 15.4 MB.
 readAnalysisReservation ∷ R.Limits → Word64
 readAnalysisReservation limits
   | R.limitChunkBytes limits == 0 = 0
