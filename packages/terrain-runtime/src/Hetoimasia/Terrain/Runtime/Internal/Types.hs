@@ -148,6 +148,8 @@ module Hetoimasia.Terrain.Runtime.Internal.Types
   , GenChunks (..)
   , noGenChunks
   , ReadSky (..)
+  , KnowledgeSkies (..)
+  , ReadHand (..)
   , CallRec (..)
   , CallPhase (..)
   , AnalysisRec (..)
@@ -856,6 +858,9 @@ data Cmd
     CAnswered
   | -- | What is known of a cell.
     CKnowledge !TileCoord
+  | -- | What is known of a cell of a function arena: the tile, the sky levels its caller asked, from which its demand follows, and how
+    -- many regions that demand names. All are unpacked, and the constructor is its own, so a recipe's record keeps its bound.
+    CGeneratedKnowledge {-# UNPACK #-} !TileCoord {-# UNPACK #-} !KnowledgeSkies {-# UNPACK #-} !Int
   | -- | A regional snapshot of these regions, charged to this hold from admission to release. Settled, it names no region: the
     -- record keeps only the hold, to hand over or release.
     CRegions ![RegionCoord] !HoldId
@@ -894,6 +899,7 @@ recordBytesOf limits = \case
   CSurface {} → readRecordBytes
   CGeneratedSurface {} → readRecordBytes
   CKnowledge {} → readRecordBytes
+  CGeneratedKnowledge {} → readRecordBytes
   CRegions {} → readRecordBytes
   CReplace {} → replacementRecordBytes
   CSettledReplace → replacementRecordBytes
@@ -1454,6 +1460,12 @@ noGenChunks = GenChunks noChunks Map.empty
 data ReadSky = SkyNotNeeded | SkyAt {-# UNPACK #-} !Int64
   deriving stock (Eq, Show)
 
+-- | The sky levels a knowledge read over a function arena is evaluated with, each asked once on its caller's thread before its
+-- admission: its tile's column's, then those of the four columns beside it. 'minBound', below every level a source can state, stands
+-- for none: a column outside the supported coordinates, or a read no level of which depends on the sky.
+data KnowledgeSkies = KnowledgeSkies {-# UNPACK #-} !Int64 {-# UNPACK #-} !Int64 {-# UNPACK #-} !Int64 {-# UNPACK #-} !Int64 {-# UNPACK #-} !Int64
+  deriving stock (Eq, Show)
+
 -- | A generation call: one at a time for a region of a function arena, from the dispatch that creates it until its result is
 -- taken. Its generator, its phase, the dispatched jobs that wait for its result, and its creation serial: workers claim unclaimed
 -- calls in creation order, so no call waits behind calls created after it.
@@ -1517,6 +1529,22 @@ data AnalysisResult
   | AnalysisFailed !GeneratorFailure
   | AnalysisNoChunk
   deriving stock (Eq, Show)
+
+-- | THE KNOWLEDGE READ IN HAND (D-23 as amended): the one read over a function arena that may hold analysed chunks, its arena, the
+-- chunks its demand asks for (at most four), its attempt (a serial from 'stateNextCall', which its analyses carry) and its ground,
+-- which is the only holder of its analysed chunks: a pinned read is given them for each of its steps and keeps none.
+--
+-- State table row (see the package README): owner, the service; writers, the owner thread (a read's preparation takes the hand) and
+-- any transaction that ends the read or admits it again ('Hetoimasia.Terrain.Runtime.Internal.Core.endReadHand'); readers, the owner
+-- thread, the generation workers' claims and reports and the invariant check; lifetime, from the read's taking it to its answer's
+-- staging or the read's end, which releases every analysed chunk in one step.
+data ReadHand = ReadHand
+  { handRequest ∷ !RequestId
+  , handArena ∷ !ArenaId
+  , handChunks ∷ ![RegionCoord]
+  , handAttempt ∷ {-# UNPACK #-} !Word64
+  , handGround ∷ !PieceGround
+  }
 
 -- | A function arena's reveal chain (D-13, D-15): the work it owes, read from the arena's own state, and its pass through that
 -- work.
@@ -2040,6 +2068,14 @@ data St = St
   , -- | The analyses of held chunks for the reveal chains, at most 'analysedChunkLimit' (two), by the arena and region of the
     -- chunk. See 'AnalysisRec'.
     stateAnalyses ∷ !(Map RegionKey AnalysisRec)
+  , -- | The analyses of held chunks for the knowledge read in hand, at most 'Hetoimasia.Terrain.Runtime.Internal.Core.readAnalysedChunkLimit'
+    -- (four), one being made counted, apart from the chains'. See 'AnalysisRec'.
+    stateReadAnalyses ∷ !(Map RegionKey AnalysisRec)
+  , -- | The one knowledge read that holds analysed chunks. See 'ReadHand'.
+    stateReadHand ∷ !(Maybe ReadHand)
+  , -- | The place of each knowledge read that is ready and waits for the hand, from the counter of the line of reads
+    -- ('stateNextPlace'). Written by the owner's choice; a read that ends or is admitted again leaves it in that transaction.
+    stateHandLine ∷ !(Map RequestId Word64)
   , -- | Each function arena's reveal chain.
     stateChains ∷ !(Map ArenaId Chain)
   , -- | The one piece of chain work in hand in the service (D-24). See 'Piece'.
@@ -2120,6 +2156,9 @@ initialState config limits =
     , stateLoadJobs = Map.empty
     , stateCalls = Map.empty
     , stateAnalyses = Map.empty
+    , stateReadAnalyses = Map.empty
+    , stateReadHand = Nothing
+    , stateHandLine = Map.empty
     , stateChains = Map.empty
     , statePiece = Nothing
     , stateLineHead = Nothing

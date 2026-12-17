@@ -122,6 +122,7 @@ import Hetoimasia.Terrain.Palette (Palette, PaletteError, emptyPalette, internMa
 import Hetoimasia.Terrain.Generated (generatedMaterials)
 import Hetoimasia.Terrain.Runtime.Internal.Chain (chainPlanValid, chainPlanner, chainReadAlive, chainReadOver, chainReads, chainReady, wantedPageSize)
 import Hetoimasia.Terrain.Runtime.Internal.Core
+import Hetoimasia.Terrain.Runtime.Internal.Hand (groundedRun, knowledgeRun)
 import Hetoimasia.Terrain.Runtime.Receipt (maxReceiptEntries)
 import Hetoimasia.Terrain.Runtime.Internal.Types hiding (OwnerPhase (..))
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Service
@@ -658,6 +659,8 @@ data Gathered
     GatheredChanges !Changes !Int !Revision
   | -- | What is known of the cell, read from one committed version, with its content and knowledge revisions.
     GatheredKnowledge !D.CellKnowledge !Revision !Revision
+  | -- | A knowledge read over a function arena named a chunk it was not given.
+    GatheredNeedsChunk !RegionCoord
   | -- | A retry's probe: the conditions it was for, and whether every recorded page read back as it must.
     GatheredProbe ![Condition] !Bool !CreatorBasis
   | -- | A regional snapshot's copied regions, read from one committed version, with that version's content
@@ -748,6 +751,8 @@ data ReadWhat
   | -- | a surface's window, which also keeps the nearest run below it
     ReadSurface ![(Column, Int64, Int64)] !Int
   | ReadKnowledge !TileCoord
+  | -- | what is known of a cell of a function arena, with the sky levels its read keeps
+    ReadGeneratedKnowledge !TileCoord !KnowledgeSkies
   | -- | a retry's probe, with the allowance and growth state its preparation read
     ReadPages ![(PageNo, ReadMode)] ![Condition] !CreatorBasis
   | -- | a regional snapshot's build of these regions
@@ -790,6 +795,9 @@ startGatherFor svc held st adm key aid what =
       ReadLoad region cover → fmap RunsRead <$> startGatherLoad (extentLevels (serviceConfig svc)) region cover (arenaStore arena)
       ReadSurface columns cap → fmap RunsRead <$> startGatherFloored (keptPinLimit cap (length columns)) cap (arenaStore arena) columns
       ReadKnowledge tile → fmap KnowledgeRead <$> startQuery (arenaStore arena) (\provider → D.queryCell (arenaEnv arena) provider tile)
+      ReadGeneratedKnowledge tile skies → case knowledgeRun arena tile skies of
+        Just run → fmap KnowledgeRead <$> startQuery (arenaStore arena) run
+        Nothing → Left PinRefused
       ReadPages pages conds basis → Right (arenaStore arena, ProbeRead (startProbe pages) conds basis)
       -- ONE ROOT: the build's pin, and the revisions and the generation its snapshot is labelled with, are
       -- taken in this one transaction
@@ -847,7 +855,12 @@ queryKeepChecked config
 -- that removes it, and then its owner is given the result.
 stepGatherTask ∷ Service → GatherFor → (Gathered → IO ()) → IO ()
 stepGatherTask svc key deliver = do
-  st ← atomically (readSt svc)
+  -- the analysed chunks of a knowledge read in hand are read with the state that says it is still wanted, and held for this step only
+  (st, grounded) ← atomically $ do
+    now ← readSt svc
+    (,) now <$> case key of
+      GatherRequest rid → groundedRun now rid
+      _ → pure Nothing
   forM_ (Map.lookup key (stateGathers st)) $ \task →
     forM_ (storeOfArena st (gatherArena task)) $ \(store, backing) → do
       let aid = gatherArena task
@@ -912,13 +925,14 @@ stepGatherTask svc key deliver = do
             BDrained → pure (Right GatheredNothing)
           pure (RegionalRead b', progress)
         KnowledgeRead q → do
-          (q', p) ← if wanted then stepQuery io closing store q else cancelQuery io q
+          (q', p) ← if wanted then maybe (stepQuery io closing store) (stepQueryWith io closing store) grounded q else cancelQuery io q
           pure
             ( KnowledgeRead q'
             , case p of
                 QMore → Left WakeNow
                 QBlocked wait → Left (WakeOn wait)
                 QDone known → Right (GatheredKnowledge known (gatherRevision task) (gatherKnowledge task))
+                QNeedsChunk region → Right (GatheredNeedsChunk region)
                 QFailed handling → Right (GatheredFailed handling)
                 QDrained → Right GatheredNothing
             )
@@ -930,6 +944,8 @@ stepGatherTask svc key deliver = do
                 QMore → Left WakeNow
                 QBlocked wait → Left (WakeOn wait)
                 QDone page → Right (GatheredWanted page)
+                -- a page of the store's own records reads no ground
+                QNeedsChunk region → Right (GatheredFailed (Txn.unsuppliedDefect region))
                 QFailed handling → Right (GatheredFailed handling)
                 QDrained → Right GatheredNothing
             )
@@ -1144,6 +1160,7 @@ contenders host st = do
       CReplace {} → True
       COvertaken → True
       CKnowledge {} → True
+      CGeneratedKnowledge {} → True
       _ → False
     eligibleRemoval firstPending (rid, req) = case (reqCmd req, reqPhase req, reqArena req >>= \aid → (,) aid <$> Map.lookup aid (stateArenas st)) of
       (cmd, StagedPhase sg, Just (aid, arena))

@@ -1,12 +1,12 @@
 -- | The generation workers: the only threads that call a function arena's chunk function, and the only threads that work out a
--- held chunk's pockets for its arena's reveal chain, which calls the sky-level function (D-10, D-23).
+-- held chunk's pockets, for its arena's reveal chain or for the knowledge read in hand, which calls the sky-level function (D-10, D-23).
 --
 -- A worker packs one chunk or analyses one at a time. It claims the oldest call the owner's dispatch created ('stateCalls') or
--- analysis a chain asked for ('stateAnalyses'), in creation order. A call it packs with 'packChunk', evaluates the whole result,
+-- analysis a chain ('stateAnalyses') or the knowledge read in hand ('stateReadAnalyses') asked for, in creation order. A call it packs with 'packChunk', evaluates the whole result,
 -- and reports it in one transaction: the chunk is written to its arena's arrivals, or the typed failure is kept, for the owner to
 -- give the jobs that wait. An analysis it works out from the chunk its arena holds ('D.groundChunk'), evaluates whole, and
 -- reports in one transaction: the analysed chunk is written to the ground of the piece of chain work in hand while that piece is
--- the one it was made for and names it, and dropped otherwise; a sky-level function that throws ends it with the typed failure a throwing chunk has, its text logged.
+-- the one it was made for and names it (or of the knowledge read in hand, by the same rule), and dropped otherwise; a sky-level function that throws ends it with the typed failure a throwing chunk has, its text logged.
 -- A call or an analysis is created, and a worker claims one, only in a transaction that finds the service open, so every one is
 -- taken by the close or by a worker, never both and never neither.
 --
@@ -53,6 +53,7 @@ import Hetoimasia.Terrain.Generated (GeneratedSource, PackedChunk, heldChunk, pa
 import Hetoimasia.Terrain.Residency (RegionKey)
 import Hetoimasia.Terrain.Runtime.Internal.Chain (analysisCurrent)
 import Hetoimasia.Terrain.Runtime.Internal.Core
+import Hetoimasia.Terrain.Runtime.Internal.Hand (readAnalysisCurrent)
 import Hetoimasia.Terrain.Runtime.Internal.Types
 
 -- | The component a generation worker's records are reported under.
@@ -74,24 +75,31 @@ generationDefinition svc index = workerDefinition (Text.pack ("terrain.runtime.g
           atomically ((Nothing <$ (stopRequested token >>= check)) `orElse` (Just <$> claimSTM svc index)) >>= \case
             Nothing → pure ()
             Just (Left (key, generator)) → packCall svc index key generator >> loop
-            Just (Right (key, generator)) → analyseCall svc index key generator >> loop
+            Just (Right (whose, key, input)) → analyseCall svc index whose key input >> loop
 
 -- | Claim the oldest call or analysis no worker has claimed (the least serial of either), in a transaction that finds the service
 -- open, its parent session included (one left unclaimed is the closing transaction's to settle); retry while there is none. A
 -- call is 'Left', an analysis 'Right'.
-claimSTM ∷ Service → Int → STM (Either (RegionKey, Generator) (RegionKey, AnalysisInput))
+claimSTM ∷ Service → Int → STM (Either (RegionKey, Generator) (AnalysisOf, RegionKey, AnalysisInput))
 claimSTM svc index = do
   st ← admitting svc >>= either (const retry) pure
   let calls = [(callSerial call, Left (key, call)) | (key, call) ← Map.toList (stateCalls st), CallUnclaimed ← [callPhase call]]
       -- only an analysis the piece in hand still needs: its piece current ('analysisCurrent': this attempt, naming the chunk, not
       -- ended) and its arena live and not paused; any other is left unclaimed for the one place that removes records
       analyses =
-        [ (analysisSerial rec, Right (key, rec, ground))
+        [ (analysisSerial rec, Right (OfChain, key, rec, ground))
         | (key@(aid, region), rec) ← Map.toList (stateAnalyses st)
         , AnalysisUnclaimed ← [analysisPhase rec]
         , analysisCurrent st aid region rec
         , Just ground ← [pieceGround <$> statePiece st]
         ]
+          -- and only one the knowledge read in hand still needs
+          <> [ (analysisSerial rec, Right (OfRead, key, rec, handGround hand))
+             | (key@(aid, region), rec) ← Map.toList (stateReadAnalyses st)
+             , AnalysisUnclaimed ← [analysisPhase rec]
+             , readAnalysisCurrent st aid region rec
+             , Just hand ← [stateReadHand st]
+             ]
   case sortOn fst (calls <> analyses) of
     [] → retry
     (_, Left (key, call)) : _ → do
@@ -99,15 +107,41 @@ claimSTM svc index = do
       -- built before the claim commits, as every hand-off is: the worker gets the generator, not a selection from the record
       let generator = callGenerator call
       generator `seq` pure (Left (key, generator))
-    (_, Right (key@(_, region), rec, PieceGround source chunks analysed)) : _ → do
-      modifySt svc (\cur → cur {stateAnalyses = Map.insert key rec {analysisPhase = AnalysisClaimed index} (stateAnalyses cur)})
+    (_, Right (whose, key@(_, region), rec, PieceGround source chunks analysed)) : _ → do
+      modifySt svc (modifyAnalyses whose (Map.insert key rec {analysisPhase = AnalysisClaimed index}))
       -- THE WORKER IS HANDED ONLY WHAT IT USES: the one packed chunk, read here, the source, and where the result goes; never the
       -- arena's chunks, which its retirement must be free to let go of while the worker is held in the sky-level function
       held ← heldChunk region . genHeld <$> readTVar chunks
       -- BUILT BEFORE THE CLAIM COMMITS: the input to weak head normal form, so its strict fields force the lookup here, and the
       -- worker holds the one packed chunk, never an unevaluated lookup that keeps the arena's table reachable
       let input = AnalysisInput source held analysed
-      input `seq` pure (Right (key, input))
+      input `seq` pure (Right (whose, key, input))
+
+-- | Whose an analysis is: the piece of chain work in hand's ('stateAnalyses') or the knowledge read in hand's ('stateReadAnalyses').
+-- The two are counted apart and never wait for each other's.
+data AnalysisOf = OfChain | OfRead
+
+analysesOf ∷ AnalysisOf → St → Map.Map RegionKey AnalysisRec
+analysesOf = \case
+  OfChain → stateAnalyses
+  OfRead → stateReadAnalyses
+
+modifyAnalyses ∷ AnalysisOf → (Map.Map RegionKey AnalysisRec → Map.Map RegionKey AnalysisRec) → St → St
+modifyAnalyses whose f st = case whose of
+  OfChain → st {stateAnalyses = f (stateAnalyses st)}
+  OfRead → st {stateReadAnalyses = f (stateReadAnalyses st)}
+
+-- | Whether what an analysis was made for is still in hand and names its chunk.
+currentOf ∷ AnalysisOf → St → RegionKey → AnalysisRec → Bool
+currentOf whose st (aid, region) rec = case whose of
+  OfChain → analysisCurrent st aid region rec
+  OfRead → readAnalysisCurrent st aid region rec
+
+-- | The one place that removes each one's records.
+dropOrphansOf ∷ AnalysisOf → Service → STM ()
+dropOrphansOf = \case
+  OfChain → dropOrphanAnalyses
+  OfRead → dropOrphanReadAnalyses
 
 -- | What a worker is handed at an analysis's claim: the source, the one packed chunk it analyses ('Nothing' when the chunk had
 -- left memory), and where the made analysis is written (the piece's analysed chunks).
@@ -131,37 +165,37 @@ packCall svc index key@(_, region) (GenSource source _ chunks) = do
 -- function runs here, outside every transaction. An exception of the 'SomeAsyncException' hierarchy propagates, and the guard
 -- runs; any other ends the analysis with the failure a throwing chunk has, its text logged. A chunk that has left memory since
 -- the chain asked is no analysis.
-analyseCall ∷ Service → Int → RegionKey → AnalysisInput → IO ()
-analyseCall svc index key@(_, region) (AnalysisInput source held analysedVar) =
+analyseCall ∷ Service → Int → AnalysisOf → RegionKey → AnalysisInput → IO ()
+analyseCall svc index whose key@(_, region) (AnalysisInput source held analysedVar) =
   case held of
-    Nothing → atomically (reportAnalysisSTM svc index key (pure ()) AnalysisNoChunk)
+    Nothing → atomically (reportAnalysisSTM svc index whose key (pure ()) AnalysisNoChunk)
     Just chunk → do
       outcome ← tryNonAsync (evaluate (force (D.groundChunk source chunk)))
       case outcome of
         Left thrown → do
           logThrown (serviceLogger svc) "a function threw while a chunk was analysed" [("region", Text.pack (show region))] thrown
-          atomically (reportAnalysisSTM svc index key (pure ()) (AnalysisFailed (ChunkThrew region)))
+          atomically (reportAnalysisSTM svc index whose key (pure ()) (AnalysisFailed (ChunkThrew region)))
         Right analysed →
-          atomically (reportAnalysisSTM svc index key (modifyTVar' analysedVar (Map.insert region analysed)) AnalysisMade)
+          atomically (reportAnalysisSTM svc index whose key (modifyTVar' analysedVar (Map.insert region analysed)) AnalysisMade)
 
 -- | A worker lets go of its analysis with its result. While the service is open and the piece it was made for is in hand and names
 -- the chunk, the result is kept for the owner (the analysed chunk written to the piece's ground by @keep@); otherwise, the service
 -- closed, the arena gone or the piece ended, nothing is kept and the record goes by the one place that removes analyses. Until then it is counted among the
--- service's two.
-reportAnalysisSTM ∷ Service → Int → RegionKey → STM () → AnalysisResult → STM ()
-reportAnalysisSTM svc index key@(aid, region) keep result = do
+-- service's two, and a read's among the reads' four, by the same rule with the knowledge read in hand in the piece's place.
+reportAnalysisSTM ∷ Service → Int → AnalysisOf → RegionKey → STM () → AnalysisResult → STM ()
+reportAnalysisSTM svc index whose key keep result = do
   st ← readSt svc
-  forM_ (Map.lookup key (stateAnalyses st)) $ \rec → case analysisPhase rec of
+  forM_ (Map.lookup key (analysesOf whose st)) $ \rec → case analysisPhase rec of
     AnalysisClaimed claimer
       | claimer /= index → pure ()
       | otherwise → do
           -- checked first: a report for a piece that is not current keeps nothing of its result
           when (result == AnalysisMade && current) keep
-          modifySt svc (\cur → cur {stateAnalyses = Map.insert key rec {analysisPhase = AnalysisEnded result} (stateAnalyses cur)})
-          -- the worker has let go of it; one no piece in hand owns goes by the one place that removes analyses
-          dropOrphanAnalyses svc
+          modifySt svc (modifyAnalyses whose (Map.insert key rec {analysisPhase = AnalysisEnded result}))
+          -- the worker has let go of it; one no piece or read in hand owns goes by the one place that removes its kind
+          dropOrphansOf whose svc
       where
-        current = statePhase st /= Closing && analysisCurrent st aid region rec
+        current = statePhase st /= Closing && currentOf whose st key rec
     _ → pure ()
 
 -- | A worker lets go of its call with its result. While the service is open the result is kept for the owner (the chunk written
@@ -186,8 +220,9 @@ guardSTM svc index = do
   forM_ [(key, call) | (key, call) ← Map.toList (stateCalls st), CallClaimed claimer ← [callPhase call], claimer == index] $ \(key, call) →
     letGo svc key call
   -- the analysis it had claimed ends with no result, and goes by the one place that removes analyses
-  modifySt svc (\cur → cur {stateAnalyses = Map.map (\rec → if analysisPhase rec == AnalysisClaimed index then rec {analysisPhase = AnalysisEnded AnalysisNoChunk} else rec) (stateAnalyses cur)})
-  dropOrphanAnalyses svc
+  forM_ [OfChain, OfRead] $ \whose → do
+    modifySt svc (modifyAnalyses whose (Map.map (\rec → if analysisPhase rec == AnalysisClaimed index then rec {analysisPhase = AnalysisEnded AnalysisNoChunk} else rec)))
+    dropOrphansOf whose svc
 
 -- | A claimed call ends with the service closed: it is removed, and the jobs that waited for it are acknowledged and their
 -- every credit returns, whether the owner still runs or has ended.

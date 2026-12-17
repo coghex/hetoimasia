@@ -62,6 +62,7 @@ module Hetoimasia.Terrain.Internal.Generated
   , GroundFailure (..)
   , HeldSource (..)
   , withSkyLevel
+  , withColumnSkies
   , chunkGround
   , readsSky
   , askedChunks
@@ -85,6 +86,7 @@ import Data.Bits (clearBit, complement, countLeadingZeros, countTrailingZeros, p
 import Data.Int (Int64)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
+import Data.Maybe (fromMaybe)
 import qualified Data.Set as Set
 import Data.Word (Word16, Word32, Word8)
 import GHC.Exts (ByteArray#, Int (..), Int64#, copyMutableByteArray#, indexWord16Array#, indexWord32Array#, newByteArray#, sizeofByteArray#, unsafeFreezeByteArray#, writeWord16Array#, writeWord32Array#)
@@ -597,6 +599,12 @@ type role HeldSource nominal
 -- once, for the one column it reads.
 withSkyLevel ∷ Integer → HeldSource s → HeldSource s
 withSkyLevel sky (HeldSource g chunks) = HeldSource g {gsSky = const sky} chunks
+
+-- | A source whose sky-level function is replaced by the levels given for these columns: the function is never called. Any other
+-- column answers a level below the lowest stated one, outside the stated levels, so a reader that comes to need it is stopped as at a
+-- column no chunk can be packed for, and never given a level the caller did not ask.
+withColumnSkies ∷ [(Column, Integer)] → GeneratedSource s → GeneratedSource s
+withColumnSkies levels g = g {gsSky = \column → fromMaybe (toInteger (gsLowest g) - 1) (lookup column levels)}
 
 -- | A held source whose reads take every column's ground between the stated levels from its held chunk, and never call the
 -- sky-level function: a level below the lowest is the below material, one at or above the highest is air, and every other level
