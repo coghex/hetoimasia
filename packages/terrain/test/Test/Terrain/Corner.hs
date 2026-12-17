@@ -1,9 +1,9 @@
 -- | Examples for the corner family: checked masks, shape keys, their exact
--- quarter turns, the folded surface height, the convex pieces and the external
+-- quarter turns, the surface height, the convex pieces and the external
 -- facets.
 --
--- The expected surface is "Test.Terrain.CornerOracle", a translation of the
--- approved reference that calls nothing from the engine. Every claim here is
+-- The expected surface is "Test.Terrain.CornerOracle", the approved formula,
+-- which calls nothing from the engine. Every claim here is
 -- about a result: heights and keys at all 4,624 reference inputs, the sign of
 -- plane values at sample points, the area, orientation and closure of facets,
 -- and the union of per-piece ray intervals against the reference's solid.
@@ -33,6 +33,24 @@ occupied value = fromMaybe (error "mask zero is air") (resolveCorner (cornerMask
 -- south-east to south-west, written bit by bit.
 movedOnce ∷ Int → Int
 movedOnce value = sum [bit ((corner + 1) `mod` 4) | corner ← [0 .. 3], testBit value corner]
+
+-- | A mask mirrored east to west: north-west and north-east exchange, and
+-- south-west and south-east.
+mirrored ∷ Int → Int
+mirrored value = sum [bit to | (from, to) ← [(0, 1), (1, 0), (2, 3), (3, 2)], testBit value from]
+
+-- | The eight symmetries of the square, as what each does to a mask and to a
+-- footprint point.
+symmetries ∷ [(Int → Int, (Rational, Rational) → (Rational, Rational))]
+symmetries =
+  [ (movedBy count . flipMask, (!! count) . iterate (\(x, y) → (1 - y, x)) . flipPoint)
+  | count ← [0 .. 3]
+  , (flipMask, flipPoint) ← [(id, id), (mirrored, \(x, y) → (1 - x, y))]
+  ]
+
+-- | The masks that are not planar: one, two opposite or three high corners.
+cutMasks ∷ [Int]
+cutMasks = [1, 2, 4, 8, 5, 10, 7, 11, 13, 14]
 
 movedBy ∷ Int → Int → Int
 movedBy count value = iterate movedOnce value !! count
@@ -66,25 +84,7 @@ areaX (V3 a _ _) = a
 areaY (V3 _ b _) = b
 areaZ (V3 _ _ c) = c
 
--- * Reference integrals, by exact summation on 1,024 small triangles per cell
-
--- | The 1/1024-area triangles of the 16 × 16 grid, each cell cut by both of its
--- diagonals. A crease of the reference runs along a cell diagonal, so the
--- reference is linear on every one of them.
-smallTriangles ∷ [((Rational, Rational), (Rational, Rational), (Rational, Rational))]
-smallTriangles =
-  concat
-    [ [(centre, p00, p10), (centre, p10, p11), (centre, p11, p01), (centre, p01, p00)]
-    | i ← [0 .. 15 ∷ Int]
-    , j ← [0 .. 15 ∷ Int]
-    , let x0 = fromIntegral i / 16
-          y0 = fromIntegral j / 16
-          p00 = (x0, y0)
-          p10 = (x0 + 1 / 16, y0)
-          p11 = (x0 + 1 / 16, y0 + 1 / 16)
-          p01 = (x0, y0 + 1 / 16)
-          centre = (x0 + 1 / 32, y0 + 1 / 32)
-    ]
+-- * Reference integrals, by triangle area times mean vertex height
 
 referenceAt ∷ Int → (Rational, Rational) → Rational
 referenceAt value (x, y) = fromMaybe 0 (surfaceHeightReference value x y)
@@ -92,14 +92,12 @@ referenceAt value (x, y) = fromMaybe 0 (surfaceHeightReference value x y)
 -- | The area of the footprint where the reference height is positive.
 referencePositiveArea ∷ Int → Rational
 referencePositiveArea value =
-  sum [1 / 1024 | (a, b, c) ← smallTriangles, referenceAt value (centroid a b c) > 0]
-  where
-    centroid (ax, ay) (bx, by) (cx, cy) = ((ax + bx + cx) / 3, (ay + by + cy) / 3)
+  sum [1 / 8 | triangle ← referenceTriangles, any ((> 0) . referenceAt value) triangle]
 
 -- | The volume under the reference height.
 referenceVolume ∷ Int → Rational
 referenceVolume value =
-  sum [(referenceAt value a + referenceAt value b + referenceAt value c) / 3 / 1024 | (a, b, c) ← smallTriangles]
+  sum [1 / 8 * sum (map (referenceAt value) triangle) / 3 | triangle ← referenceTriangles]
 
 -- | The area under the reference height along one side of the cell. The height
 -- is linear along a side, which is asserted at the midpoint.
@@ -229,11 +227,13 @@ rotationSpec = describe "quarter turns" $ do
     forM_ allShapeKeys $ \key → do
       rotateKey (turns 4) key `shouldBe` key
       rotateKey (turns 1) (rotateKey (turns 2) key) `shouldBe` rotateKey (turns 3) key
-  it "keep the reference itself consistent with the clockwise turn at every input" $
+  it "keep the reference itself consistent with every turn and reflection of the square at every input" $
     [ (value, x, y)
     | value ← referenceMasks
     , (x, y) ← grid
-    , surfaceHeightReference (movedOnce value) (1 - y) x /= surfaceHeightReference value x y
+    , (moveMask, movePoint) ← symmetries
+    , let (x', y') = movePoint (x, y)
+    , surfaceHeightReference (moveMask value) x' y' /= surfaceHeightReference value x y
     ]
       `shouldBe` []
 
@@ -250,26 +250,23 @@ heightSpec = describe "the surface height" $ do
     , got /= want
     ]
       `shouldBe` []
-  it "equals the reference at the point a clockwise turn moves it to, for the turned key" $
-    [ (value, x, y, got, want)
-    | value ← referenceMasks
-    , (x, y) ← grid
-    , let turned = fmap (rotateKey (turns 1)) (resolveCorner (cornerMask value))
-          got = heightOf turned (1 - y) x
-          want = Right (surfaceHeightReference value x y)
-    , got /= want
-    ]
-      `shouldBe` []
   it "has no height for air at any point of the square" $
     forM_ grid $ \(x, y) → heightOf Nothing x y `shouldBe` Right Nothing
-  it "reports zero on the flat half of a bank and on the crease of a valley" $ do
-    heightOf (Just (occupied 1)) (3 / 4) (3 / 4) `shouldBe` Right (Just 0)
-    heightOf (Just (occupied 5)) (1 / 2) (1 / 2) `shouldBe` Right (Just 0)
-    heightOf (Just (occupied 10)) (1 / 4) (1 / 4) `shouldBe` Right (Just 0)
-  it "reports the top of the full block and of the single-side slopes: 1 for mask 15, a plane for 12 and 3" $ do
-    heightOf (Just (occupied 15)) (1 / 3) (2 / 3) `shouldBe` Right (Just 1)
-    heightOf (Just (occupied 12)) (1 / 3) (2 / 3) `shouldBe` Right (Just (2 / 3))
-    heightOf (Just (occupied 3)) (1 / 3) (2 / 3) `shouldBe` Right (Just (1 / 3))
+  it "is 1 - y throughout mask 3, and level at a half over the diamond of masks 5 and 10" $ do
+    forM_ grid $ \(x, y) → heightOf (Just (occupied 3)) x y `shouldBe` Right (Just (1 - y))
+    forM_ [(x, y) | (x, y) ← grid, abs (x - 1 / 2) + abs (y - 1 / 2) <= 1 / 2] $ \(x, y) →
+      forM_ [5, 10] $ \value → heightOf (Just (occupied value)) x y `shouldBe` Right (Just (1 / 2))
+  it "gives every mask the centre height, volume, open bottom and level top of its row, whatever the turn or reflection" $
+    forM_ rows $ \(row, centre, volume, openBottom, levelTop) →
+      forM_ symmetries $ \(moveMask, _) → do
+        let value = moveMask row
+            key = occupied value
+            facets = boundaryFaces key
+            footprint = sum . map faceFootprintArea
+        (value, heightOf (Just key) (1 / 2) (1 / 2)) `shouldBe` (value, Right (Just centre))
+        (value, referenceVolume value) `shouldBe` (value, volume)
+        (value, 1 - footprint [f | f ← facets, faceKind f == BottomFace]) `shouldBe` (value, openBottom)
+        (value, footprint [f | f ← facets, faceKind f == TopFace, all (\(V3 _ _ z) → z == 1) (faceVertices f)]) `shouldBe` (value, levelTop)
   it "equals the height at which a vertical ray enters the solid of every key, where the solid has thickness" $
     [ (value, x, y, got, want)
     | value ← [1 .. 15]
@@ -280,6 +277,16 @@ heightSpec = describe "the surface height" $ do
     , got /= Just want
     ]
       `shouldBe` []
+  where
+    -- The approved table, one mask of each class: the mask, then the four figures.
+    rows ∷ [(Int, Rational, Rational, Rational, Rational)]
+    rows =
+      [ (1, 1 / 4, 1 / 4, 1 / 8, 0)
+      , (3, 1 / 2, 1 / 2, 0, 0)
+      , (5, 1 / 2, 1 / 2, 0, 0)
+      , (7, 3 / 4, 3 / 4, 0, 1 / 8)
+      , (15, 1, 1, 0, 1)
+      ]
 
 squareSpec ∷ Spec
 squareSpec = describe "a sample outside the closed unit square" $ do
@@ -296,14 +303,14 @@ squareSpec = describe "a sample outside the closed unit square" $ do
 
 pieceSpec ∷ Spec
 pieceSpec = describe "convex pieces" $ do
-  it "give each planar mask one piece over the whole square, a bank one, and a valley or three-high mask two" $ do
+  it "give each planar mask one piece over the whole square, a single high corner four, and every other mask five" $ do
     forM_ [3, 6, 9, 12, 15] $ \value → do
       let key = occupied value
       length (convexPieces key) `shouldBe` 1
       -- The one piece stands on the whole square: a single bottom facet of area one.
       [faceFootprintArea face | face ← boundaryFaces key, faceKind face == BottomFace] `shouldBe` [1]
-    forM_ [1, 2, 4, 8] $ \value → length (convexPieces (occupied value)) `shouldBe` 1
-    forM_ [5, 10, 7, 11, 13, 14] $ \value → length (convexPieces (occupied value)) `shouldBe` 2
+    forM_ [1, 2, 4, 8] $ \value → length (convexPieces (occupied value)) `shouldBe` 4
+    forM_ [5, 10, 7, 11, 13, 14] $ \value → length (convexPieces (occupied value)) `shouldBe` 5
   it "have positive volume: some point lies strictly inside every plane of every piece" $
     forM_ [occupied value | value ← [1 .. 15]] $ \key →
       forM_ (convexPieces key) $ \piece →
@@ -321,7 +328,7 @@ planeSpec = describe "plane signs" $ do
     [ (value, x, y, z)
     | value ← [1 .. 15]
     , (x, y) ← grid
-    , x > 0 && x < 1 && y > 0 && y < 1 && x /= y && x + y /= 1
+    , x > 0 && x < 1 && y > 0 && y < 1 && not (onReferenceCut (x, y))
     , z ← levels
     , z > 0
     , Just h ← [surfaceHeightReference value x y]
@@ -440,32 +447,12 @@ clippingSpec = describe "clipping against the union of the pieces" $ do
     , any (\(lo, hi) → lo <= t && t <= hi) intervals /= insideReference value (along origin direction t)
     ]
       `shouldBe` []
-  it "recovers one entry and one exit across the internal partition of a three-high mask" $
-    forM_ [7, 11, 13, 14] $ \value → do
-      let key = occupied value
-          -- The crease of 11 and 14 is x + y = 1 and of 7 and 13 is x = y.
-          (direction, onCrease) =
-            if value `elem` [11, 14]
-              then (V3 1 1 0, \(V3 x y _) → x + y == 1)
-              else (V3 1 (-1) 0, \(V3 x y _) → x == y)
-          origin = if value `elem` [11, 14] then V3 (-1 / 2) (-1 / 2) (1 / 4) else V3 (-1 / 2) (3 / 2) (1 / 4)
-          pieces = mapMaybe (\piece → pieceInterval piece origin direction) (convexPieces key)
-      length (convexPieces key) `shouldBe` 2
-      -- Each piece gives its own interval; they meet at the crossing, t = 1.
-      case sort pieces of
-        [(_, firstEnd), (secondStart, _)] → (firstEnd, secondStart) `shouldBe` (1, 1)
-        other → expectationFailure ("expected two intervals, got " <> show other)
-      case unionIntervals pieces of
-        [(lo, hi)] → do
-          lo `shouldSatisfy` (< 1)
-          hi `shouldSatisfy` (> 1)
-        other → expectationFailure ("expected one interval, got " <> show other)
-      -- No external facet lies on the partition.
-      forM_ (boundaryFaces key) $ \facet → all onCrease (faceVertices facet) `shouldBe` False
-  it "meets no piece under the flat half of a bank, though the height there is zero" $ do
-    let key = occupied 1
-    pieceIntervals key (V3 (3 / 4) (3 / 4) 2) (V3 0 0 (-1)) `shouldBe` []
-    heightOf (Just key) (3 / 4) (3 / 4) `shouldBe` Right (Just 0)
+  it "recovers one entry and one exit across the internal cuts, along both diagonals of every mask that has them" $
+    forM_ cutMasks $ \value →
+      forM_ [(V3 (-1) (-1) (1 / 8), V3 1 1 0), (V3 (-1) 2 (1 / 8), V3 1 (-1) 0)] $ \(origin, direction) → do
+        let crossed = pieceIntervals (occupied value) origin direction
+        length crossed `shouldSatisfy` (> 1)
+        (value, length (unionIntervals crossed)) `shouldBe` (value, 1)
   it "meets a vertical line in the segment from the base to the height, or in no more than a point" $
     [ (value, x, y, got)
     | value ← [1 .. 15]
@@ -492,34 +479,37 @@ keyQuerySpec = describe "point and ray queries of a key" $ do
       , (got /= Exterior) /= insideReference value point
       ]
       `shouldBe` []
-  it "find the empty half of a bank exterior, and a vertical line through it a miss" $ do
-    let key = occupied 1
-    classifyKeyPoint key (V3 (3 / 4) (3 / 4) 0) `shouldBe` Exterior
-    classifyKeyPoint key (V3 (3 / 4) (3 / 4) (1 / 8)) `shouldBe` Exterior
-    castFrom key (V3 (3 / 4) (3 / 4) 0) (V3 0 0 1) `shouldBe` Nothing
-    castFrom key (V3 (3 / 4) (3 / 4) 2) (V3 0 0 (-1)) `shouldBe` Nothing
-    -- The raised half beside it is a solid with a surface.
-    classifyKeyPoint key (V3 (1 / 8) (1 / 8) (1 / 8)) `shouldBe` Interior
-    classifyKeyPoint key (V3 (1 / 8) (1 / 8) (3 / 4)) `shouldBe` Boundary
-    hitSummary (castFrom key (V3 (1 / 8) (1 / 8) 2) (V3 0 0 (-1)))
-      `shouldBe` Just (5 / 4, V3 (1 / 8) (1 / 8) (3 / 4), Enters, Just (TopFace, V3 1 1 1))
-  it "enter a folded shape through the face the ray reaches first, with that face's normal" $ do
+  it "see past the empty corner of a bank to the floor below, and stop on the bank inside it, in every turn and reflection" $
+    forM_ symmetries $ \(moveMask, movePoint) → do
+      let key = occupied (moveMask 1)
+          (ox, oy) = movePoint (7 / 8, 7 / 8)
+          (bx, by) = movePoint (5 / 8, 5 / 8)
+          -- A descending ray over the bank and then over a full block one level down.
+          contactBelow x y = case castFrom key (V3 x y 2) (V3 0 0 (-1)) of
+            Just hit → ("bank", hitPoint hit)
+            Nothing → ("floor", maybe (V3 x y (-9)) hitPoint (castFrom (occupied 15) (V3 x y 3) (V3 0 0 (-1))))
+      forM_ [0, 1 / 8] $ \z → classifyKeyPoint key (V3 ox oy z) `shouldBe` Exterior
+      castFrom key (V3 ox oy 0) (V3 0 0 1) `shouldBe` Nothing
+      contactBelow ox oy `shouldBe` ("floor", V3 ox oy 1)
+      contactBelow bx by `shouldBe` ("bank", V3 bx by (1 / 8))
+  it "enter a shape through the face the ray reaches first, with that face's normal, and graze along a level one" $ do
+    -- Mask 5 is level at a half over its diamond and rises to its north-west and south-east corners.
     let key = occupied 5
-        gap = V3 (1 / 2) (1 / 2) (1 / 4)
+        gap = V3 (1 / 2) (1 / 2) (3 / 4)
+        level = V3 (1 / 2) (1 / 2) (1 / 2)
     classifyKeyPoint key gap `shouldBe` Exterior
-    hitSummary (castFrom key gap (V3 1 0 0))
-      `shouldBe` Just (1 / 4, V3 (3 / 4) (1 / 2) (1 / 4), Enters, Just (TopFace, V3 (-1) (-1) 1))
-    hitSummary (castFrom key gap (V3 (-1) 0 0))
-      `shouldBe` Just (1 / 4, V3 (1 / 4) (1 / 2) (1 / 4), Enters, Just (TopFace, V3 1 1 1))
-    -- The two wedges touch at one point of the base, which a ray touches and does not enter.
-    fmap hitContact (castFrom key (V3 (1 / 2) (1 / 2) 1) (V3 0 0 (-1))) `shouldBe` Just Grazes
-  it "see no surface on the internal cut of a three-high mask, whichever diagonal it follows" $
-    -- The centre of the square lies on the crease of 7 and 13 (x = y) and of 11 and 14 (x + y = 1).
-    forM_ [7, 11, 13, 14] $ \value → do
-      let key = occupied value
-          onCut = V3 (1 / 2) (1 / 2) (1 / 4)
-      classifyKeyPoint key onCut `shouldBe` Interior
-      hitSummary (castFrom key onCut (V3 0 0 1)) `shouldBe` Just (0, onCut, StartsInside, Nothing)
+    hitSummary (castFrom key gap (V3 1 1 0))
+      `shouldBe` Just (3 / 8, V3 (7 / 8) (7 / 8) (3 / 4), Enters, Just (TopFace, V3 (-1) (-1) 1))
+    hitSummary (castFrom key gap (V3 (-1) (-1) 0))
+      `shouldBe` Just (3 / 8, V3 (1 / 8) (1 / 8) (3 / 4), Enters, Just (TopFace, V3 1 1 1))
+    hitSummary (castFrom key gap (V3 0 0 (-1))) `shouldBe` Just (1 / 4, level, Enters, Just (TopFace, V3 0 0 1))
+    hitSummary (castFrom key level (V3 1 1 0)) `shouldBe` Just (0, level, Grazes, Just (TopFace, V3 0 0 1))
+  it "see no surface on the internal cuts of any mask" $
+    forM_ cutMasks $ \value →
+      forM_ [(x, y) | x ← [1 / 4, 3 / 4], y ← [1 / 4, 3 / 4], referenceAt value (x, y) > 0] $ \(x, y) → do
+        let onCut = V3 x y (referenceAt value (x, y) / 2)
+        classifyKeyPoint (occupied value) onCut `shouldBe` Interior
+        hitSummary (castFrom (occupied value) onCut (V3 0 0 1)) `shouldBe` Just (0, onCut, StartsInside, Nothing)
   it "meet each corner key exactly where the union of its pieces is met, from the first parameter" $
     take
       5

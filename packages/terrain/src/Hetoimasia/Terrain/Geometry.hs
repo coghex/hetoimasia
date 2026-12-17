@@ -19,14 +19,16 @@
 -- triangles or quadrilaterals, and the surface is planar on each. A mask whose
 -- four corners lie in one plane (the full block, mask 15, and the single-side
 -- slopes 3, 6, 9 and 12) is one patch over the whole square. Every other mask
--- is folded along one diagonal into two triangles: a lone high or low corner is
--- joined to its two neighbours, and two opposite high corners are separated by
--- the line joining the two lows. Its height is 'surfaceHeight', and every key
--- reaches height one. A solid of a key is the union of its 'convexPieces': one
--- closed convex piece for each patch with a corner above the base, so the full
--- block and each slope are one piece, a bank leaves half its footprint empty
--- and a valley is two wedges that touch along the crease. No key is derived
--- from a neighbor: removing a tile reshapes nothing.
+-- has five: each side's midpoint is at the mean height of the side's corners,
+-- and joining adjacent midpoints leaves a diamond and a triangle at each
+-- corner. Each high corner therefore contributes a quarter of the cell's volume.
+-- Its height is 'surfaceHeight', and every key reaches height one. A solid of a
+-- key is the union of its 'convexPieces': one closed convex piece for each patch
+-- with a corner above the base. The full block and each slope are one piece, a
+-- single high corner is four, because the triangle opposite it is at the base
+-- and leaves an eighth of the footprint empty, and every other key is five,
+-- which is the most any key has. No key is derived from a neighbor: removing a
+-- tile reshapes nothing.
 --
 -- The cell's empty space, the portion strictly above the surface, and the
 -- openings the solid leaves on each cell face are the business of
@@ -39,7 +41,7 @@
 -- patches) touch there, and entry and exit
 -- belong to the union, not to a piece. The external facets, 'boundaryFaces',
 -- leave out that internal partition and every face of no area, so clipping
--- cannot meet a phantom floor under the flat half of a bank. The query
+-- cannot meet a phantom floor under the flat corner of a bank. The query
 -- 'surfaceHeight' still reports height zero there.
 --
 -- 'classifyKeyPoint' and 'castKeyRay' are the point and ray queries of a key,
@@ -185,9 +187,10 @@ pieceFaces (ConvexPiece tagged vertices) =
 
 -- | The closed convex pieces whose union is the solid of a key, each of
 -- positive volume: one piece for each patch of its surface that rises above the
--- base. The full block and each single-side slope have one, a bank with one
--- high corner has one, a valley and a three-high mask have two, and no piece
--- lies under the flat half of a bank. The order carries no identity.
+-- base, so at most five. The full block and each single-side slope have one, a
+-- bank with one high corner has four, and two opposite high corners and a
+-- three-high mask have five. No piece lies under the flat corner of a bank. The
+-- order carries no identity.
 convexPieces ∷ ShapeKey → [ConvexPiece]
 convexPieces key = Map.findWithDefault [] key pieceTable
 
@@ -204,7 +207,8 @@ pieceTable = Map.fromList [(key, build key) | key ← allShapeKeys]
 -- (top surfaces, the walls North, East, South, West, then the bottom), each with
 -- its supporting plane and its corners counter-clockwise seen from outside. A
 -- partition between two pieces is internal and is not returned, and neither is a
--- face of no area. A key with one piece has at most one face of each kind: six
+-- face of no area. A key with more than one piece can have several faces of one
+-- kind. A key with one piece has at most one face of each kind: six
 -- for the full block and five for a single-side slope, whose wall under its low
 -- edge has no area.
 boundaryFaces ∷ ShapeKey → [Face]
@@ -227,10 +231,10 @@ facetTable =
 pieceContains ∷ ConvexPiece → V3 → Bool
 pieceContains piece point = all (\plane → planeValue plane point <= 0) (piecePlanes piece)
 
--- | Whether a point of the closed piece lies on one of its external planes. A
--- piece has at most one partition, so a point on a face of no area is on a
--- face of positive area as well, and every such point is on the solid's
--- external boundary.
+-- | Whether a point of the closed piece lies on one of its external planes: a
+-- side of the cell, the base or the surface. The solid reaches past none of
+-- them there, so every such point is on the solid's external boundary, a point
+-- on a face of no area included.
 pieceOnSurface ∷ ConvexPiece → V3 → Bool
 pieceOnSurface (ConvexPiece tagged _) point =
   any (\(kind, plane) → isJust kind && planeValue plane point == 0) tagged
@@ -238,9 +242,8 @@ pieceOnSurface (ConvexPiece tagged _) point =
 -- | The exact height of a key's surface, normalized so the level is one, at a
 -- footprint point @(x, y)@ of the closed unit square. A point outside the square
 -- is refused for every key, air included; inside it, air (@Nothing@) has no
--- height. A key's height is that of its surface; the flat half of a bank
--- and the crease of a valley are height zero, which is a height and not the
--- absence of one.
+-- height. A key's height is that of its surface; the flat corner of a bank is
+-- height zero, which is a height and not the absence of one.
 surfaceHeight ∷ Maybe ShapeKey → Rational → Rational → Either GeometryError (Maybe Rational)
 surfaceHeight key x y
   | x < 0 || x > 1 || y < 0 || y > 1 = Left OutsideCellSquare

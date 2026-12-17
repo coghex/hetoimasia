@@ -679,13 +679,12 @@ spec = describe "DiscoveryClosure" $ do
       shouldAgree w truth cut
       shouldAgree w truth (replayed cut)
 
-    it "gains nothing for a reshape that shares no volume with the known void it replaces, at once and after replay" $ do
-      -- the two three-corner shapes leave their void at different corners
+    it "keeps the known space two three-corner shapes share when a reshape swaps their low corners, at once and after replay" $ do
       let w = buriedRooms
           explored = [Dig (2, 5, 3), Dig (2, 5, 2)]
           low = CornerSolid stone (mask 14)
           other = CornerSolid stone (mask 11)
-      share low other `shouldBe` False
+      share low other `shouldBe` True
       let steps = explored <> [Replace [((3, 5, 1), low)], Replace [((3, 5, 1), other), ((4, 2, 1), rock)], Replace [((4, 8, 1), rock)]]
       history w steps `shouldBe` []
 

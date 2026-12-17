@@ -23,8 +23,8 @@
 -- whose RGB is the unit outward normal of the facet it meets, encoded as the
 -- @unit-normal-rgb-v1@ profile: @round (128 + 127 n)@ per component. Hard
 -- creases stay hard: a texel carries one facet's normal and nothing is averaged
--- or antialiased. The half of a bank's footprint that holds no solid stays
--- clear, and a valley shows its two external wedge surfaces.
+-- or antialiased. The corner of a bank's footprint that holds no solid stays
+-- clear, and a mask that is not planar shows a facet for each of its patches.
 --
 -- = The tie rule
 --
@@ -35,8 +35,8 @@
 -- against. A ray that touches without entering takes the first facet
 -- containing the contact, in the same order. No tolerance is involved. By
 -- construction no texel centre lies on any projected facet, ridge, crease, wall
--- or silhouette edge (every vertex of every corner solid is a corner of the
--- unit cube and projects to a whole canvas point, and every edge has slope
+-- or silhouette edge (every vertex of every corner solid has coordinates that
+-- are multiples of a half and projects to a whole canvas point, and every edge has slope
 -- @0@, vertical, @±1/2@, @±1/6@ or @±5/6@ through one, so a centre's offset
 -- never has fractional part @1/2@), so the rule decides no baked texel.
 --
@@ -52,7 +52,7 @@
 -- of the cube facet it shows (the cover's own normal over the void, never the
 -- hidden ramp's). Their coverage is disjoint and their union is the full cell
 -- cover, which is identity 0's ordinary map. Along @(1, 1, 3)@ the quantity
--- @z - h(x, y)@ grows by @3 - (h_x + h_y)@, which is 2, 3 or 4 for every
+-- @z - h(x, y)@ grows by @3 - (h_x + h_y)@, which is from 1 to 5 for every
 -- catalog facet, so a ray cannot pass from void into nearer solid inside the
 -- cell. A part may be empty, and an empty part invents no texel.
 --

@@ -53,7 +53,7 @@ import System.IO.Temp (withSystemTempDirectory)
 -- | The generator recipe: any change to the bake, the encoding or the layout of
 -- the generated files raises it.
 recipeVersion ∷ String
-recipeVersion = "terrain-mapgen/2"
+recipeVersion = "terrain-mapgen/3"
 
 -- | The manifest's file name in the catalog directory.
 manifestName ∷ FilePath

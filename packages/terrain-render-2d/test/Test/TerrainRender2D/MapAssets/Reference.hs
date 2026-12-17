@@ -3,19 +3,17 @@
 -- height function per mask alone.
 --
 -- It shares nothing with the baker or with the terrain's piece and facet tables.
--- A mask's surface is @z = h(x, y)@ over the unit footprint, written as a
--- maximum or minimum of planes (a single high corner is @max 0 (1 - x - y)@ for
--- the north-west corner, two opposite high corners are @|x + y - 1|@ or
--- @|x - y|@, a single low corner is @min 1 (x + y)@ for the north-west corner,
--- and every other mask is one plane). The solid is the closure of the points
--- with @0 < z < h@: a mask with a single high corner leaves the half of its
--- footprint where @h@ is zero without volume, so a line that meets only that
--- half meets nothing. The points that project to one canvas position are the
--- line @(x0 + z/3, y0 + z/3, z)@, and the frontmost is found by trying every
--- height at which the line meets a footprint edge, a crease or a plane and
--- keeping the highest feasible one, rather than by clipping an interval or
--- casting a ray at the production solid. The expected bytes of each facet are
--- hand-stated, not computed.
+-- A mask's surface is @z = h(x, y)@ over the unit footprint, planar on the
+-- diamond that joins the midpoints of the sides and on the triangle it leaves
+-- at each corner; the five planes are stated from the four corner heights. The
+-- solid is the closure of the points with @0 < z < h@: a mask with a single high
+-- corner leaves the triangle opposite it, where @h@ is zero, without volume, so
+-- a line that meets only that triangle meets nothing. The points that project to
+-- one canvas position are the line @(x0 + z/3, y0 + z/3, z)@, and the frontmost
+-- is found by trying every height at which the line meets a footprint edge, a
+-- cut or a plane and keeping the highest feasible one, rather than by clipping
+-- an interval or casting a ray at the production solid. The expected bytes of
+-- each facet are -- hand-stated, not computed.
 module Test.TerrainRender2D.MapAssets.Reference
   ( RefFacet (..)
   , RefHit (..)
@@ -56,7 +54,9 @@ refNormal RefBottom = (0, 0, -1)
 
 -- | The profile bytes of a facet's unit normal, stated by hand:
 -- @round (128 + 127 n)@ with @n@ one of 0, ±1, ±1/sqrt 2 (±0.70711, giving 218
--- and 38) or ±1/sqrt 3 (±0.57735, giving 201 and 55).
+-- and 38), ±1/sqrt 3 (±0.57735, giving 201 and 55) or, for the gradients of a
+-- half each way, ±1/sqrt 6 (±0.40825, giving 180 and 76) and 2/sqrt 6 (0.81650,
+-- giving 232).
 expectedBytes ∷ RefFacet → (Int, Int, Int)
 expectedBytes (RefTop (a, b)) = case (a, b) of
   (0, 0) → (128, 128, 255)
@@ -68,6 +68,10 @@ expectedBytes (RefTop (a, b)) = case (a, b) of
   (1, 1) → (55, 55, 201)
   (1, -1) → (55, 201, 201)
   (-1, 1) → (201, 55, 201)
+  (-0.5, -0.5) → (180, 180, 232)
+  (0.5, 0.5) → (76, 76, 232)
+  (0.5, -0.5) → (76, 180, 232)
+  (-0.5, 0.5) → (180, 76, 232)
   _ → error ("no hand-stated bytes for the gradient " <> show (a, b))
 expectedBytes RefWallEast = (255, 128, 128)
 expectedBytes RefWallSouth = (128, 255, 128)
@@ -75,71 +79,56 @@ expectedBytes RefWallNorth = (128, 1, 128)
 expectedBytes RefWallWest = (1, 128, 128)
 expectedBytes RefBottom = (128, 128, 1)
 
--- | A height function: a plane @z = a x + b y + c@, or the larger or smaller of two.
-data H = P Rational Rational Rational | Hi H H | Lo H H
+-- | A plane @z = a x + b y + c@.
+type P = (Rational, Rational, Rational)
 
--- | The height of a corner mask, @1..15@: bit 1 is the north-west corner
--- @(0, 0)@, 2 the north-east @(1, 0)@, 4 the south-east @(1, 1)@ and 8 the
--- south-west @(0, 1)@, a set bit being height one.
-heightOf ∷ Int → H
-heightOf mask = case mask of
-  1 → Hi zero (P (-1) (-1) 1)
-  2 → Hi zero (P 1 (-1) 0)
-  4 → Hi zero (P 1 1 (-1))
-  8 → Hi zero (P (-1) 1 0)
-  3 → P 0 (-1) 1
-  6 → P 1 0 0
-  12 → P 0 1 0
-  9 → P (-1) 0 1
-  5 → Hi (P (-1) (-1) 1) (P 1 1 (-1))
-  10 → Hi (P 1 (-1) 0) (P (-1) 1 0)
-  14 → Lo one (P 1 1 0)
-  13 → Lo one (P (-1) 1 1)
-  11 → Lo one (P (-1) (-1) 2)
-  7 → Lo one (P 1 (-1) 1)
-  15 → one
-  _ → error ("no corner mask " <> show mask)
+-- | The five parts of the footprint, each as the functions @a x + b y + c@ that
+-- are at least zero on it, with the plane of a corner mask's surface there. Bit
+-- 1 of the mask is the north-west corner @(0, 0)@, 2 the north-east @(1, 0)@, 4
+-- the south-east @(1, 1)@ and 8 the south-west @(0, 1)@, a set bit being height
+-- one. A mask outside @1..15@ is an error.
+partsOf ∷ Int → [([P], P)]
+partsOf mask
+  | mask < 1 || mask > 15 = error ("no corner mask " <> show mask)
+  | otherwise =
+      [ ([outside cut | cut ← cutLines], ((ne + se - nw - sw) / 2, (se + sw - nw - ne) / 2, (3 * nw + ne + sw - se) / 4))
+      ]
+        <> zipWith
+          (\cut plane → ([cut], plane))
+          cutLines
+          [(ne - nw, sw - nw, nw), (ne - nw, se - ne, nw), (se - sw, se - ne, ne + sw - se), (se - sw, sw - nw, nw)]
   where
-    zero = P 0 0 0
-    one = P 0 0 1
+    high bit = if mask `div` bit `mod` 2 == 1 then 1 else 0
+    (nw, ne, se, sw) = (high 1, high 2, high 4, high 8) ∷ (Rational, Rational, Rational, Rational)
+    outside (a, b, c) = (negate a, negate b, negate c)
 
--- | The height at a point and the gradients of every plane that attains it.
-evalH ∷ H → Rational → Rational → (Rational, [(Rational, Rational)])
-evalH (P a b c) x y = (a * x + b * y + c, [(a, b)])
-evalH (Hi f g) x y = pick (>) (evalH f x y) (evalH g x y)
-evalH (Lo f g) x y = pick (<) (evalH f x y) (evalH g x y)
+-- | The four lines that cut the corner triangles off, each positive on its
+-- triangle: @x + y = 1/2@ at the north-west corner, @x - y = 1/2@ at the
+-- north-east, @x + y = 3/2@ at the south-east and @y - x = 1/2@ at the south-west.
+cutLines ∷ [P]
+cutLines = [(-1, -1, 1 / 2), (1, -1, -1 / 2), (1, 1, -3 / 2), (-1, 1, -1 / 2)]
 
-pick ∷ (Rational → Rational → Bool) → (Rational, [(Rational, Rational)]) → (Rational, [(Rational, Rational)]) → (Rational, [(Rational, Rational)])
-pick better (v, vs) (w, ws)
-  | v == w = (v, nub (vs <> ws))
-  | better v w = (v, vs)
-  | otherwise = (w, ws)
+valueAt ∷ P → Rational → Rational → Rational
+valueAt (a, b, c) x y = a * x + b * y + c
+
+-- | The planes of the parts that hold a point of the unit square.
+planesAt ∷ Int → Rational → Rational → [P]
+planesAt mask x y = [plane | (bounds, plane) ← partsOf mask, all (\bound → valueAt bound x y >= 0) bounds]
 
 -- | The height of a mask at a point of the unit square.
 refHeight ∷ Int → Rational → Rational → Rational
-refHeight mask x y = fst (evalH (heightOf mask) x y)
-
--- | The planes of a height function and, for each pair of operands of a maximum
--- or minimum, the plane where they tie (the crease).
-planesOf ∷ H → [(Rational, Rational, Rational)]
-planesOf (P a b c) = [(a, b, c)]
-planesOf (Hi f g) = planesOf f <> planesOf g <> creases f g
-planesOf (Lo f g) = planesOf f <> planesOf g <> creases f g
-
-creases ∷ H → H → [(Rational, Rational, Rational)]
-creases f g = [(a - a', b - b', c - c') | (a, b, c) ← leaves f, (a', b', c') ← leaves g]
-  where
-    leaves (P p q r) = [(p, q, r)]
-    leaves (Hi u v) = leaves u <> leaves v
-    leaves (Lo u v) = leaves u <> leaves v
+refHeight mask x y = case planesAt mask x y of
+  plane : _ → valueAt plane x y
+  [] → error "refHeight: a point outside the footprint's parts"
 
 -- | Whether a point of the footprint is in the closure of the points of positive
--- height. Only a mask with a single high corner has a half of zero height.
+-- height. Only a mask with a single high corner has a part of zero height, the
+-- triangle opposite that corner.
 supported ∷ Int → Rational → Rational → Bool
-supported 1 x y = x + y <= 1
-supported 2 x y = x >= y
-supported 4 x y = x + y >= 1
-supported 8 x y = y >= x
+supported 1 x y = x + y <= 3 / 2
+supported 2 x y = y - x <= 1 / 2
+supported 4 x y = x + y >= 1 / 2
+supported 8 x y = x - y <= 1 / 2
 supported _ _ _ = True
 
 -- | What the reference finds on the line through a canvas position.
@@ -181,30 +170,30 @@ refFrontmost mask position = case feasible of
         }
   where
     (x0, y0) = lineAt position
-    h = heightOf mask
     xAt z = x0 + z / 3
     yAt z = y0 + z / 3
-    -- Footprint edges, the base, and the planes and creases of the height: a x + b y + c = k z along the line.
+    -- Footprint edges, the base, the planes of the height and the cuts: a x + b y + c = k z along the line.
     along (a, b, c) k = (a * x0 + b * y0 + c, (a + b) / 3 - k)
     solve (alpha, beta) = [negate alpha / beta | beta /= 0]
     candidates =
       [0]
         <> [3 * (edge - x0) | edge ← [0, 1]]
         <> [3 * (edge - y0) | edge ← [0, 1]]
-        <> concat [solve (along plane 1) | plane ← planesOf h]
-        <> concat [solve (along plane 0) | plane ← planesOf h]
+        <> concat [solve (along plane 1) | (_, plane) ← partsOf mask]
+        <> concat [solve (along line 0) | line ← cutLines]
     inside z =
       z >= 0
         && xAt z >= 0
         && xAt z <= 1
         && yAt z >= 0
         && yAt z <= 1
-        && z <= fst (evalH h (xAt z) (yAt z))
+        && z <= refHeight mask (xAt z) (yAt z)
         && supported mask (xAt z) (yAt z)
     feasible = [z | z ← nub candidates, inside z]
     top = maximum feasible
     bottom = minimum feasible
-    (value, gradients) = evalH h (xAt top) (yAt top)
+    value = refHeight mask (xAt top) (yAt top)
+    gradients = nub [(a, b) | (a, b, _) ← planesAt mask (xAt top) (yAt top)]
     tight =
       [RefTop gradient | top == value, gradient ← gradients]
         <> [RefWallEast | xAt top == 1]
