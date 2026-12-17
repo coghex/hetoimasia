@@ -33,6 +33,7 @@ module Hetoimasia.Terrain.Internal.Pockets
   , cellClass
   ) where
 
+import Control.DeepSeq (NFData (..))
 import Control.Monad (forM_, when)
 import Control.Monad.ST (ST)
 import Data.Array (Array, listArray, (!))
@@ -134,6 +135,31 @@ data ChunkPockets = ChunkPockets
   , cpPockets ∷ ![Pocket]
   , cpClasses ∷ !(Array Int [(Int, Int, CellClass)])
   }
+
+-- | Every field of these is strict and of a type whose head normal form is its normal form, so evaluating one evaluates it
+-- whole.
+instance NFData PocketId where
+  rnf p = p `seq` ()
+
+instance NFData PocketRun where
+  rnf r = r `seq` ()
+
+instance NFData FaceContent where
+  rnf c = c `seq` ()
+
+instance NFData FaceRun where
+  rnf o = o `seq` ()
+
+instance NFData CellClass where
+  rnf c = c `seq` ()
+
+instance NFData Pocket where
+  rnf (Pocket _ _ runs openings) = rnf runs `seq` rnf openings
+
+-- | The pockets and the class of every cell, evaluated whole: what a caller that keeps an analysis forces before it keeps it, so
+-- nothing of the analysis is computed later, or kept alive as work not yet done.
+instance NFData ChunkPockets where
+  rnf (ChunkPockets _ pockets classes) = rnf pockets `seq` rnf classes
 
 -- | The chunk's region.
 pocketsRegion ∷ ChunkPockets → RegionCoord

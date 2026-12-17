@@ -277,6 +277,10 @@ data Plan = Plan
   , plNext ∷ !Roots
   , plEffects ∷ !Effects
   , plMeasure ∷ !Measure
+  , -- | Wanted records the plan writes less those it deletes. A want is written only where none is ('wantChunk') and deleted only
+    -- where one is (a chunk's staging), so this is the change of how many the store holds. Zero for any plan but discovery's.
+    -- Internal: the public facade keeps 'Plan' opaque and 'Effects' as it was.
+    plWanted ∷ !Int
   }
   deriving stock (Eq, Show)
 
@@ -1199,7 +1203,15 @@ finishPlan ident cls kind base next' cand pages measure expected version' =
           , effVersion = version'
           }
     , plMeasure = measure
+    , plWanted = sum (map wantedChange (dlWrites cand))
     }
+
+-- | A write's change of the wanted chunks: one more, one fewer, or none.
+wantedChange ∷ (RecordKey, Maybe Record) → Int
+wantedChange = \case
+  (KeyWanted _, Just _) → 1
+  (KeyWanted _, Nothing) → -1
+  _ → 0
 
 -- | Number and encode a plan's new pages, one at a time.
 assign ∷ StoreIdentity → Edit → [Maybe Ref] → [PageNo] → P ([(PageNo, ByteString)], [Maybe PageNo], [PageNo])
@@ -1798,6 +1810,7 @@ reclaimWith bounds cfg ident roots pins oldest win0 = case reclaimM of
           , plNext = next'
           , plEffects = Effects False False True expected version'
           , plMeasure = measure
+          , plWanted = 0
           }
 
 -- ---------------------------------------------------------------------------
@@ -2302,6 +2315,7 @@ planWriteProbe bounds cfg ident roots pins pages win0 = settleAt bounds fp win $
           , plNext = roots
           , plEffects = Effects False False False authority (rVersion roots)
           , plMeasure = measure
+          , plWanted = 0
           }
   where
     fp = fingerprintOf ident roots pins

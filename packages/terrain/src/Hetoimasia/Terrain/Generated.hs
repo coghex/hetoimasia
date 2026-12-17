@@ -93,6 +93,7 @@ module Hetoimasia.Terrain.Generated
   , noChunks
   , holdChunk
   , dropChunk
+  , heldChunk
   , heldRegions
   , HeldSource
   , holding

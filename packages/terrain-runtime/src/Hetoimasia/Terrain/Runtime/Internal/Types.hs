@@ -150,6 +150,20 @@ module Hetoimasia.Terrain.Runtime.Internal.Types
   , ReadSky (..)
   , CallRec (..)
   , CallPhase (..)
+  , AnalysisRec (..)
+  , AnalysisPhase (..)
+  , AnalysisResult (..)
+  , Chain (..)
+  , newChain
+  , Pass (..)
+  , newPass
+  , WantPage (..)
+  , WantRead (..)
+  , ChainTarget (..)
+  , Piece (..)
+  , PieceEnd (..)
+  , PieceGround (..)
+  , LineHead (..)
   , Closure (..)
   , arenaAuthority
   , arenaRevision
@@ -162,6 +176,7 @@ module Hetoimasia.Terrain.Runtime.Internal.Types
   , OpenTask (..)
   , OpenPhase (..)
   , GatherFor (..)
+  , ReadKey (..)
   , GatherTask (..)
   , ReadRun (..)
   , RegionalRec (..)
@@ -1457,6 +1472,187 @@ data CallPhase
   | CallEnded !(Maybe GeneratorFailure)
   deriving stock (Eq, Show)
 
+-- | The ground of the piece of chain work in hand (D-23): its arena's source and chunks, and the analysed chunks it holds, each a
+-- held chunk with its pockets, under the source's one brand. The chunks are a variable of their own because the service's state
+-- cannot name the brand: a generation worker that analysed a chunk writes it there under the brand it read the source with. The
+-- piece's record is the only holder of its analysed chunks ('pieceGround'), and the piece's end empties it; the generator keeps
+-- none.
+data PieceGround = ∀ s. PieceGround !(GeneratedSource s) !(TVar (GenChunks s)) !(TVar (Map RegionCoord (D.GroundChunk s)))
+
+-- | An analysis of one held chunk of a function arena for the piece of chain work in hand (D-23): the pockets of the chunk, worked
+-- out on a generation worker whole before it reports, as a chunk is packed. At most two exist in the service at any time, one
+-- being made counted ('analysedChunkLimit'); their memory is reserved from the staging bank at construction. Each belongs to the
+-- piece that named its chunk and goes at that piece's end: the owner removes one that is not claimed, and a worker's report
+-- removes one claimed whose piece has ended, as a claimed packing call ends; no later piece takes it over.
+--
+-- State table row (see the package README): owner, the service; writers, the owner thread (created, ended with its piece) and a
+-- generation worker (claimed, reported, let go of by its guard), each in one transaction with the service's state; readers, the
+-- owner thread, the workers and the invariant check; lifetime, from the piece's request to the piece's end, or the worker's
+-- report after that.
+--
+-- The record names no chunk and holds none of the arena's: a worker is handed, at its claim, only the one packed chunk it
+-- analyses, the source and where the result goes, so an arena that retires while a worker is held in the sky-level function
+-- keeps nothing else alive. That one packed input (the chunk figure at most) is held by the worker until it reports, within the
+-- analysis's reservation ('analysedChunkBytes').
+data AnalysisRec = AnalysisRec
+  { analysisPhase ∷ !AnalysisPhase
+  , -- | Its creation serial, from the one counter of generation calls ('stateNextCall'): workers take calls and analyses
+    -- in creation order.
+    analysisSerial ∷ {-# UNPACK #-} !Word64
+  , -- | The piece it was made for ('pieceAttempt'): its result is kept only while that piece is in hand.
+    analysisAttempt ∷ {-# UNPACK #-} !Word64
+  }
+
+-- | Where an analysis is: waiting for a worker, being made on one (its index), or ended with its result.
+data AnalysisPhase
+  = AnalysisUnclaimed
+  | AnalysisClaimed !Int
+  | AnalysisEnded !AnalysisResult
+  deriving stock (Eq, Show)
+
+-- | How an analysis ended: made (the analysed chunk is in its piece's ground), failed as a packing call fails (the sky-level
+-- function threw, or answered outside the stated levels), or the chunk had left memory before a worker took it.
+data AnalysisResult
+  = AnalysisMade
+  | AnalysisFailed !GeneratorFailure
+  | AnalysisNoChunk
+  deriving stock (Eq, Show)
+
+-- | A function arena's reveal chain (D-13, D-15): the work it owes, read from the arena's own state, and its pass through that
+-- work.
+--
+-- It owes three kinds of work: the staging of a held chunk that has not been staged since it arrived ('chainUnstaged'), the
+-- staging of a chunk the store records as wanted ('chainWantedCount' of them, read a page at a time), and the batches of an
+-- obligation the store queues (its header's count). What it keeps is bounded by the arena's held chunks and one page of wanted
+-- chunks: nothing is kept per wanted chunk.
+--
+-- State table row (see the package README): owner, the arena; writers, the owner thread (its step, the slot's end, a chunk's
+-- arrival or release, a publication, a pause) and the port and closing transactions that end the arena (a lease's release, a
+-- client's end, the service's close, a worker's guard: 'endChainOf', 'leaveLine'); readers, the owner thread, status and the
+-- invariant check; lifetime, the arena's, ended with its close or retirement.
+data Chain = Chain
+  { -- | The held chunks not staged since they arrived. A chunk that leaves memory before it was staged leaves this set.
+    chainUnstaged ∷ !(Set RegionCoord)
+  , -- | How many wanted records the store holds. A function arena's store is new at its open, with none, and every commit adds
+    -- its plan's net change of wanted records ('plWanted'), in the publication's transaction: the figure is the store's.
+    chainWantedCount ∷ !Int
+  , chainPass ∷ !Pass
+  , -- | The arena's pause has been seen: its pass starts afresh when the pause ends, whatever ended it.
+    chainPauseSeen ∷ !Bool
+  , -- | The read of a page of wanted chunks in flight.
+    chainReadFrom ∷ !(Maybe WantRead)
+  }
+
+-- | A function arena's chain at its open: nothing held, nothing wanted (a new store records no want), a pass at version 0.
+newChain ∷ Chain
+newChain = Chain Set.empty 0 (newPass 0) False Nothing
+
+-- | AN ARENA'S PASS through what its chain owes, in one fixed order: the batch, the held chunks owed their staging, and the
+-- store's wanted chunks in the store's order, read a page at a time. In a pass each piece is tried at most once. What a refusal
+-- leaves is not a record per piece but the pass's witnesses: the store version it started at and the oldest reader pin at its
+-- first plan a reader blocked.
+data Pass = Pass
+  { passVersion ∷ !Word64
+  , -- | The oldest reader pin at the pass's first plan that a reader blocked ('Nothing': no reader blocked one).
+    passPin ∷ !(Maybe (Maybe Word64))
+  , passBatchTried ∷ !Bool
+  , -- | The held chunks the pass has tried, as a staging or as a want: ONE MARK PER CHUNK for both, so a held chunk is tried at
+    -- most once in a pass whichever way it is reached. A mark goes when its chunk leaves memory ('chainChunkLeft'), so the marks
+    -- are bounded by the held chunks; a want tried is past the pass's place in the wanted chunks ('passLastWant'), with no mark.
+    passTried ∷ !(Set RegionCoord)
+  , -- | The page of wanted chunks last read, less those tried. It counts only at the store version it was read at.
+    passPage ∷ !(Maybe WantPage)
+  , -- | The last wanted chunk the pass tried: it reads on after it ('Nothing': from the first).
+    passLastWant ∷ !(Maybe RegionCoord)
+  , -- | The store version at which the pass's wanted chunks ended, its read refused: they are tried again in the next pass.
+    passWantsEnd ∷ !(Maybe Word64)
+  }
+
+-- | A pass at a store version, with nothing tried.
+newPass ∷ Word64 → Pass
+newPass version = Pass version Nothing False Set.empty Nothing Nothing Nothing
+
+-- | WHAT THE STORE RECORDS OF THE WANTED CHUNKS at one version from one place: a page, less those the pass has tried. It counts
+-- only while the store is at that version.
+data WantPage = WantPage
+  { pageVersion ∷ !Word64
+  , pageChunks ∷ ![RegionCoord]
+  , -- | The read reached the store's last wanted chunk.
+    pageLast ∷ !Bool
+  }
+
+-- | A read of the wanted chunks in flight: the store version it pinned, the region it reads after ('Nothing': from the first),
+-- and how many wanted chunks the store held at that version. Its result is current only while the store is at that version and
+-- the pass reads on from that place.
+data WantRead = WantRead
+  { readVersion ∷ !Word64
+  , readFrom ∷ !(Maybe RegionCoord)
+  , readCounted ∷ !Int
+  }
+
+data ChainTarget
+  = -- | A held chunk not staged since it arrived.
+    ChainStage !RegionCoord
+  | -- | A chunk the store records as wanted, staged from the held chunk once it is held.
+    ChainWant !RegionCoord
+  | -- | The next batch of the queued obligations.
+    ChainBatch
+  deriving stock (Eq, Ord, Show)
+
+-- | THE ONE PIECE OF CHAIN WORK IN HAND in the service (D-24), from its choice to its end: its arena and target, the chunks its
+-- plan named in order (at most two, each with an analysis), whether its batch is planned as one structural update, its asks in
+-- the order it made them (at most three: the wanted chunk and the two the plan named), what ended it where that was recorded
+-- outside its own step (a dropped ask or a failed load, in the transaction that reported it), its attempt (a serial from
+-- 'stateNextCall', which its analyses carry), whether it is the head of the line tried when the line moved, and its ground.
+--
+-- State table row (see the package README): owner, the service; writers, the owner thread (its step, the slot's end, its
+-- publication, its arena's pause) and any transaction that applies a model event or ends its arena: a port's admission or view
+-- demand whose model report drops its ask or fails its load ('applyEvent'), and the port and closing transactions that end the
+-- arena ('endChainOf'); readers, the owner thread, the generation
+-- workers' reports and the invariant check; lifetime, from its choice to its end, which releases its asks and analysed chunks in
+-- one step.
+data Piece = Piece
+  { pieceArena ∷ !ArenaId
+  , pieceTarget ∷ !ChainTarget
+  , pieceNamed ∷ ![RegionCoord]
+  , pieceSingle ∷ !Bool
+  , pieceAsks ∷ ![RegionCoord]
+  , pieceEnd ∷ !(Maybe PieceEnd)
+  , pieceAttempt ∷ !Word64
+  , pieceHeadTry ∷ !Bool
+  , pieceGround ∷ !PieceGround
+  }
+
+-- | Why a piece ended.
+data PieceEnd
+  = -- | Its own publication committed, or its staging found the chunk staged already.
+    EndDone
+  | -- | Refused for room: an ask was busy, or the model dropped one with no failure of its load. Its asks in the order made, the
+    -- refused one last.
+    EndRoom ![RegionCoord]
+  | -- | It would have had to load a chunk while another piece is the head of the line.
+    EndHeldBack
+  | -- | A load or an analysis of a chunk it named failed.
+    EndFailed
+  | -- | A reader blocked its plan: the oldest pin then.
+    EndReader !(Maybe Word64)
+  | -- | The store refused its plan (a limit, nothing to do, any other refusal).
+    EndRefused
+  | -- | The chunk it stages left memory.
+    EndLeft
+  | -- | Its arena paused, closed or retired: the service's gate, not a refusal.
+    EndGate
+  deriving stock (Eq, Show)
+
+-- | THE HEAD OF THE LINE FOR ROOM: the first piece refused for room, in whichever arena, and its asks in order. While there is a
+-- head no chain makes an ask that would have to load a chunk. The line keeps nothing but its head.
+data LineHead = LineHead
+  { headArena ∷ !ArenaId
+  , headTarget ∷ !ChainTarget
+  , headAsks ∷ ![RegionCoord]
+  }
+  deriving stock (Eq, Show)
+
 -- | The request a closure is built for, and whether a discovery batch has ended one of its builds: then the arena's
 -- discovery waits while the request's next build is live and its host eligible.
 data Closure = Closure
@@ -1566,9 +1762,21 @@ data OpenPhase
 
 -- | Whose a gather is: a request's staging (a read's answer or a removal's preparation),
 -- or a load job's detail.
+-- | A pinned read waiting in the line of reads (requirement 6 of #905, "Reads start first come, first served"): a request's read,
+-- the next load's read at its dispatch (one place for every load not yet dispatched, since the model says which is next), a
+-- dispatched load's read started later, or a chain's read of its arena's wanted chunks.
+data ReadKey
+  = ReadOfRequest !RequestId
+  | ReadOfLoads
+  | ReadOfJob !JobId
+  | ReadOfChain !ArenaId
+  deriving stock (Eq, Ord, Show)
+
 data GatherFor
   = GatherRequest !RequestId
   | GatherJob !JobId
+  | -- | A function arena's chain's read of the chunks its store records as wanted.
+    GatherChain !ArenaId
   deriving stock (Eq, Ord, Show)
 
 -- | A pinned read of removed runs (see "Hetoimasia.Terrain.Runtime.Backed.Gather"): its arena,
@@ -1602,6 +1810,8 @@ data ReadRun
     ProbeRead !Probe.PageProbe ![Condition] !CreatorBasis
   | -- | A regional snapshot's build, on one pin.
     RegionalRead !Build
+  | -- | A chain's read of the first chunks its store records as wanted.
+    WantedRead !(Query.Query D.WantedPage)
 
 -- | What the service holds for a regional snapshot's borrow, from its admission to its release.
 data RegionalRec = RegionalRec
@@ -1661,6 +1871,9 @@ data SlotTask = SlotTask
     -- this, never at the store's state when it ends: a pin released while the plan ran is a change
     -- the plan did not see, so the work is offered again ('stateInternalIdle').
     slotBasis ∷ !(Word64, Maybe Word64)
+  , -- | The run is a reveal chain's plan (discovery over a function arena), recorded at the grant: what the run means is the
+    -- chain's even once the arena is gone.
+    slotChain ∷ !Bool
   }
 
 -- | A closed arena's backing, kept until everything of it has drained and its file has
@@ -1688,11 +1901,11 @@ data ViewRec = ViewRec
 
 data NameClaim = ClaimPending !RequestId | ClaimLive !ArenaId
 
--- | The four kinds of owner work that take turns: staging, commits, retries and
--- load dispatches. When two or more are ready they are served in rotation, so a
--- continuous supply of any one cannot starve another; within commits the
--- per-arena admission order is kept.
-data Turn = TurnPrepare | TurnCommit | TurnRetry | TurnDispatch | TurnBacked
+-- | The six kinds of owner work that take turns: staging, commits, retries, load
+-- dispatches, the backed steps and the reveal chains' own steps. When two or more are
+-- ready they are served in rotation, so a continuous supply of any one cannot starve
+-- another; within commits the per-arena admission order is kept.
+data Turn = TurnPrepare | TurnCommit | TurnRetry | TurnDispatch | TurnBacked | TurnChain
   deriving stock (Eq, Show)
 
 data Phase = Running | Closing
@@ -1824,6 +2037,23 @@ data St = St
     -- by a generation worker, removed by the owner when it gives a result to the jobs that wait, or by the closing transaction
     -- (an unclaimed or ended call). A claimed call stays until its worker lets go of it, by its report or its guard.
     stateCalls ∷ !(Map RegionKey CallRec)
+  , -- | The analyses of held chunks for the reveal chains, at most 'analysedChunkLimit' (two), by the arena and region of the
+    -- chunk. See 'AnalysisRec'.
+    stateAnalyses ∷ !(Map RegionKey AnalysisRec)
+  , -- | Each function arena's reveal chain.
+    stateChains ∷ !(Map ArenaId Chain)
+  , -- | The one piece of chain work in hand in the service (D-24). See 'Piece'.
+    statePiece ∷ !(Maybe Piece)
+  , -- | The head of the chains' one line for room. See 'LineHead'.
+    stateLineHead ∷ !(Maybe LineHead)
+  , -- | The arena whose piece ended last: another arena with work ready goes before it goes again.
+    stateChainLast ∷ !(Maybe ArenaId)
+  , -- | THE LINE OF READS: the place of each pinned read the owner found unable to start, kept until it starts or is no longer
+    -- wanted. Written by the owner thread, and by the port and closing transactions that end an arena's chain ('leaveLine'); one
+    -- number for each waiting read, so bounded by the requests, loads and arenas.
+    stateReadLine ∷ !(Map ReadKey Word64)
+  , -- | The next place in the line of reads.
+    stateNextPlace ∷ !Word64
   , -- | For each region whose chunk has arrived and is not yet published, the dispatched jobs that have taken it. Written by the
     -- owner (a job takes the chunk, or ends) and by the transaction that lets go of a call after the close; the chunk is discarded
     -- when the last of them ends without publishing it.
@@ -1889,6 +2119,13 @@ initialState config limits =
     , stateClosing = Map.empty
     , stateLoadJobs = Map.empty
     , stateCalls = Map.empty
+    , stateAnalyses = Map.empty
+    , stateChains = Map.empty
+    , statePiece = Nothing
+    , stateLineHead = Nothing
+    , stateChainLast = Nothing
+    , stateReadLine = Map.empty
+    , stateNextPlace = 0
     , stateTakers = Map.empty
     , stateNextSource = 1
     , stateNextCall = 0

@@ -103,7 +103,9 @@ reading = do
       -- at its column's sky level (x = 1: 41): air, and no chunk
       materialOf . cellValue <$> readCell svc lease (tile 1 2 41) `shouldReturn` Nothing
       chunkCalls rig `shouldReturn` [region 0 0 0]
-      -- below the lowest level and at the highest, over a sky-level function that throws: no call of either
+      -- below the lowest level and at the highest, over a sky-level function that throws: no call of either (once the reveal
+      -- chain owes nothing, so that no analysis of the chunk read calls the function after the count)
+      waitDrain (heldStatusSTM svc lease >>= check . (== DiscoveryIdle) . statusDiscovery)
       atomically (writeTVar (rigSkyAll rig) True)
       callsBefore ← length <$> readTVarIO (rigCalls rig)
       materialOf . cellValue <$> readCell svc lease (tile 3 3 (-5)) `shouldReturn` Just "rock"

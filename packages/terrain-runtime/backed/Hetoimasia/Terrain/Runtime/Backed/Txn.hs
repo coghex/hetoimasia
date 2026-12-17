@@ -53,6 +53,9 @@ module Hetoimasia.Terrain.Runtime.Backed.Txn
   , runPhaseName
   , runDraining
   , runTicket
+  , detach
+  , runHoldsPlanner
+  , unsuppliedDefect
   , Progress (..)
   , Done (..)
   , advance
@@ -64,6 +67,7 @@ import Control.Exception (evaluate)
 import Data.Text (Text)
 import qualified Data.Text as Text
 import Data.Word (Word64)
+import Hetoimasia.Terrain.Coordinate (RegionCoord)
 import Hetoimasia.Terrain.Runtime.Backed.Backend
 import Hetoimasia.Terrain.Runtime.Storage.Internal.Service
   ( Backing
@@ -171,6 +175,25 @@ runTicket (Run phase) = case phase of
   Written {} → Nothing
   Over → Nothing
 
+-- | The run with only the job it holds: a run fetching a page for its planner keeps the page's ticket, draining, and drops the
+-- planner (and whatever the planner holds). For the owner's terminal step, which keeps a run only for the job the storage service
+-- drains.
+detach ∷ Run → Run
+detach (Run phase) = case phase of
+  Fetching _ _ _ (Just ticket) → Run (Draining Nothing ticket Nothing)
+  Fetching {} → Run Over
+  Planning _ → Run Over
+  _ → Run phase
+
+-- | Whether the run still holds its planner, and whatever the planner holds: while it plans or fetches a page for it. Once
+-- admitted it holds only its plan, whose pages were worked out whole at admission ('admitPlan'), and once cancelled only the
+-- job it drains.
+runHoldsPlanner ∷ Run → Bool
+runHoldsPlanner (Run phase) = case phase of
+  Planning _ → True
+  Fetching {} → True
+  _ → False
+
 -- | Whether the run has been cancelled and waits for its job to drain.
 runDraining ∷ Run → Bool
 runDraining (Run phase) = case phase of
@@ -217,6 +240,9 @@ data Done
     Aborted !Handling
   | -- | Cancelled by the owner, and drained: no job, claim or buffer remains.
     Drained
+  | -- | The plan needs the ground of this chunk of a function source, which it was not given: nothing was planned or admitted.
+    -- Only a reveal chain's plan over a function arena reads ground; the chain supplies the chunk and plans again.
+    NeedsChunk !RegionCoord
   deriving stock (Eq, Show)
 
 -- | The store, forced, with the run's new state.
@@ -230,6 +256,15 @@ done store d = yield store Over (Finished d)
 
 defect ∷ String → Handling
 defect = HandleDefect . Text.pack
+
+-- | A stalled planner protocol, as the defect a run ends with.
+stalled ∷ Protocol.Stall → Handling
+stalled why = defect ("the planner protocol stalled: " <> show why)
+
+-- | What 'NeedsChunk' is for a run that is not a reveal chain's plan: a planner that reads a recipe's arena suspended on a chunk,
+-- the defect the stalled protocol always was for it ('Protocol.ChunkUnsupplied').
+unsuppliedDefect ∷ RegionCoord → Handling
+unsuppliedDefect = stalled . Protocol.ChunkUnsupplied
 
 -- | Apply an event the run itself caused: the model must answer 'Applied'.
 applied ∷ String → (EventResult, Store) → Either Handling Store
@@ -259,7 +294,8 @@ advance io closing store (Run phase) = case phase of
     (_, Protocol.NeedMaintenance) → done store MaintenanceFirst
     (_, Protocol.Replan) → done store Remake
     (_, Protocol.Refuse refusal _) → done store (Aborted (classifyPlanRefusal refusal))
-    (_, Protocol.Stuck why) → done store (Aborted (defect ("the planner protocol stalled: " <> show why)))
+    (_, Protocol.Stuck (Protocol.ChunkUnsupplied region)) → done store (NeedsChunk region)
+    (_, Protocol.Stuck why) → done store (Aborted (stalled why))
   -- a read in flight with no page left to ask for cannot be built
   Fetching _ _ [] (Just _) → done store (Aborted (defect "a read was in flight with no page left to fetch"))
   -- every page asked for is in the window: plan again
@@ -349,7 +385,18 @@ reportOf closing outcome = case reactTo closing JkWrite outcome of
 
 -- | Admit a complete plan, claim its pages, and hand them to the backend.
 admitPlan ∷ Io → Closing → Store → Plan → IO (Store, Run, Progress)
-admitPlan io closing store plan = case admit plan store of
+admitPlan io closing store plan0 = do
+  -- WHAT A RUN WRITES IS WORKED OUT WHOLE BEFORE ITS FIRST WRITE: every page, so the admitted plan, the only thing a run keeps
+  -- from here, holds nothing its planner had (a reveal chain's plan holds no analysed ground once it writes)
+  plan ← evaluate (forcePages plan0)
+  admitForced io closing store plan
+
+-- | A plan with every page evaluated (each page's bytes are strict); its other fields are strict already.
+forcePages ∷ Plan → Plan
+forcePages plan = foldr (\(page, bytes) rest → page `seq` bytes `seq` rest) () (plPages plan) `seq` plan
+
+admitForced ∷ Io → Closing → Store → Plan → IO (Store, Run, Progress)
+admitForced io closing store plan = case admit plan store of
   Left refusal → done store (Aborted (classifyAdmitRefusal refusal))
   Right (tid, admitted) → case stageWrite admitted tid of
     -- a plan that only names other roots (a closure's switch) has nothing to write, and is ready as it is

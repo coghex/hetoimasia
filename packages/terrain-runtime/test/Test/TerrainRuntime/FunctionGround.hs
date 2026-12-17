@@ -19,9 +19,11 @@ import qualified Hetoimasia.Terrain.Query as Q
 import Hetoimasia.Terrain.Residency
   ( Bank (..)
   , Coverage
+  , InterestInfo (..)
   , JobInfo (..)
   , Ledger (..)
   , LimitsSpec (..)
+  , Owner (..)
   , RegionDemand (..)
   , RegionInfo (..)
   , ViewInfo (..)
@@ -65,7 +67,8 @@ surfaces = do
       top `shouldBe` kernelSurface (deep oracle) (column 0 0)
       top `shouldBe` Just (35, "dirt")
       m ← inspectModel svc
-      modelInterests m `shouldBe` []
+      -- the surface's interest has ended; the reveal chain's asks for the chunks that arrived are its own
+      filter (\i → case interestOwner i of OwnerChain _ → False; _ → True) (modelInterests m) `shouldBe` []
       [j | j ← modelJobs m, jobRegion j == region 0 0 0] `shouldSatisfy` (not . null)
       reserved svc >>= (`shouldSatisfy` (not . null))
       releaseChunk rig (region 0 0 0)
