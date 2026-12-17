@@ -330,6 +330,11 @@ silhouette alpha is 0 and RGB is written as 0; inside it alpha is 255 and RGB is
 the unit outward normal of the facet shown, `round (128 + 127 n)` per component
 (flat-up `(128,128,255)`, a west-facing ramp `(38,128,218)` = `(-1,0,1)/sqrt 2`), raw
 linear data with no gamma, no premultiplication and no averaging across creases.
+A mask that is not planar shows one facet for each of its patches
+([corner solids](../terrain/README.md#corner-solids)): the level diamond of masks 5
+and 10 is `(128,128,255)`, and the diamond of mask 1, `(1,1,2)/sqrt 6`, is
+`(180,180,232)`. The triangle opposite a single high corner holds no solid and stays
+clear.
 Consumers load them as `kind="data"`, `coverage="binary"`,
 `normal_encoding="unit-normal-rgb-v1"` (TRA-15). The legacy face-weight masks of
 Synarchy are never this encoding: they are retained only under
@@ -343,8 +348,9 @@ facet order (`boundaryFaces`); the rule is applied to the closed union of a mask
 pieces, not to a piece, so a partition between pieces is no facet. A ray that touches
 without entering takes the first facet containing the contact in the same order. No
 tolerance is involved. By construction no baked texel centre lies on any projected facet,
-ridge, crease, wall or silhouette edge: every vertex of every corner solid projects to a
-whole canvas point and every projected edge is vertical or has slope 0, 1/2, 1/6 or 5/6
+ridge, crease, wall or silhouette edge: every vertex of every corner solid has coordinates
+that are multiples of 1/2 and projects to a whole canvas point, and every projected
+edge is vertical or has slope 0, 1/2, 1/6 or 5/6
 in magnitude through one, so `(k + 1/2) * slope` never has fractional part 1/2. The rule therefore
 decides no baked texel; the suite evaluates it at exact rational boundary points.
 
@@ -354,7 +360,7 @@ top, i.e. the unit cube. The known map holds the texels whose frontmost cube poi
 lies in the closed solid, the fog map the rest, each with the cube facet's normal
 (the cover's own, never the hidden surface's). They are disjoint and their union is
 mask 15's map. Along `(1, 1, 3)` the quantity `z - h(x, y)` grows by
-`3 - (h_x + h_y)`, which is 2, 3 or 4 for every catalog facet, so a ray cannot pass
+`3 - (h_x + h_y)`, which is from 1 to 5 for every catalog facet, so a ray cannot pass
 from void into nearer solid inside the cell. Removing the cover selects the ordinary
 corner map; no cap is generated.
 

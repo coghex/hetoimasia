@@ -45,7 +45,7 @@ concrete precondition
 - [x] WGS-24. Store the reveal records and plan a chunk's processing — [#895]
 - [x] WGS-25. Let the reveal chain ask for a chunk in the residency model — [#896]
 - [x] WGS-13. Run the reveal chain when a chunk loads — [#905]
-- [ ] WGS-26. Knowledge reads over a function arena
+- [x] WGS-26. Knowledge reads over a function arena — [#916]
 - [ ] WGS-5. Edit generated ground
 - [ ] WGS-10. Move the terrain service's suites onto function ground
 - [ ] WGS-6. Copy and draw generated ground
@@ -782,6 +782,22 @@ that waits stays owed (D-19). Rejected: keeping pockets with every held chunk
 (the chunk figure would rise from 18,008 bytes to about 3 MB, and the largest
 read's 257 chunks would fit no bank); a compact form of the pockets in the
 kernel (it reopens WGS-12, WGS-14 and WGS-24).
+
+Amended by the owner, 2026-12-17, on the question WGS-26's draft brought. One
+evaluation of a knowledge read can need four analysed chunks: the tile's own
+and those across three faces of a cell at a chunk's corner. The owner chose:
+the one knowledge read in hand holds at most four analysed chunks of its own,
+made one at a time, beside the chain's two, so knowledge reads and the chain
+never wait for each other's. 16 MiB more is reserved from staging for them at
+construction, 32 MiB in all. No bank, cap or limit moves: the default
+configuration keeps 16,161,824 bytes of staging above the model's minimum. By
+#908's measured parts the reads' worst case is about 14.2 MB; WGS-26 measures
+it and stops for the owner if it does not fit. This replaces "knowledge reads
+take turns at the two" above. Rejected: the same four at 8 MiB each (default
+staging falls 615,392 bytes below the model's minimum, so a bank would rise;
+24 MiB would leave 7,773,216 bytes); sharing the chain's two by turns (the
+kernel's query answered a neighbour at a time, and knowledge reads and the
+chain waiting for each other).
 
 ### D-24. One piece of reveal-chain work in hand in the whole service
 
@@ -1816,6 +1832,9 @@ for the manager's ordering:
 ### WGS-26. Knowledge reads over a function arena
 
 > Split out of WGS-13 on 2026-12-12, by the first review of #905.
+>
+> Filed as #916. The knowledge read in hand holds up to four analysed chunks
+> of its own (D-23 as amended, 2026-12-17).
 
 - **Outcome:** `knowledgeAt` answers over a function arena what the kernel's
   `queryCell` answers over the arena's records at one pinned version.
@@ -1835,11 +1854,8 @@ for the manager's ordering:
   typed failure.
 - **Out of scope:** edits (WGS-5); regional snapshots and knowledge in a
   copied region (WGS-6).
-- **Open questions:** a solid at a chunk's corner can be exposed through
-  three neighbouring chunks, and the kernel's query reads them in one
-  evaluation: with the tile's own chunk that is four analysed chunks, where
-  D-23 allows two. The slice's draft brings the call to the owner before it
-  is filed.
+- **Open questions:** `None`; D-23 as amended carries the stop rule on the
+  reads' reservation.
 
 ### WGS-5. Edit generated ground
 

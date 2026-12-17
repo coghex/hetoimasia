@@ -172,7 +172,7 @@ disagree.
 
 A cell's local frame has X east, Y south (North is toward -Y) and Z up. The cell
 occupies `[0, 1]^3` and its base is its tile's elevation. A key's solid is the
-closed region `0 <= x <= 1`, `0 <= y <= 1`, `0 <= z <= h(x, y)` under the folded
+closed region `0 <= x <= 1`, `0 <= y <= 1`, `0 <= z <= h(x, y)` under the
 surface of [Corner solids](#corner-solids); mask 15 has `h = 1` and is the full
 block. A lowered corner leaves a zero-thickness edge, which is no face, and no key
 is reshaped when a neighboring tile is removed.
@@ -232,15 +232,39 @@ A corner key's footprint is divided into convex patches, triangles or
 quadrilaterals, and its surface is planar on each, with exact rational planes.
 The height at each corner is 0 or 1 according to the mask bit. A mask whose four
 corners lie in one plane, the full block (15) and the single-side slopes (3, 6, 9
-and 12), is one patch over the whole square. Every other mask is folded along one
-diagonal into two triangles, and the height inside a triangle interpolates its
-three corners. The crease joins the two neighbors of a lone high corner and of a
-lone low corner, and joins the two low corners when two opposite corners are
-high. The surface is continuous across the crease. A single high corner gives
-`h = max(0, 1 - x - y)` for the north-west mask, so the far half of the footprint
-stays at the base; the two opposite-high masks give `|x + y - 1|` and `|x - y|`,
-two wedges that meet along the crease; a lone low corner gives
-`h = min(1, x + y)` for the north-west mask.
+and 12), is one patch over the whole square. For every other mask the midpoint of
+each side is at the mean height of the side's two corners, and joining adjacent
+midpoints leaves five planar patches: a diamond, and a triangle at each corner.
+The surface is continuous across the cuts, and one high corner contributes exactly
+a quarter of the cell: a key's volume, like its height at the centre, is a quarter
+for each high corner.
+
+With a, b, c and d the heights of the north-west, north-east, south-east and
+south-west corners, the height on the diamond and on the north-west triangle
+(`x + y <= 1/2`) is as below; the other triangles are the same formula turned.
+
+```text
+(a+b+c+d)/4 + (x-1/2)(b+c-a-d)/2 + (y-1/2)(c+d-a-b)/2
+a + (b-a)x + (d-a)y
+```
+
+| Mask | Height at the centre | Volume | Open bottom | Top at height 1 |
+| --- | --- | --- | --- | --- |
+| 0 (air) | none | 0 | 1 | 0 |
+| 1, one high corner | 1/4 | 1/4 | 1/8 | 0 |
+| 3, a slope | 1/2 | 1/2 | 0 | 0 |
+| 5, two opposite high corners | 1/2 | 1/2 | 0 | 0 |
+| 7, one low corner | 3/4 | 3/4 | 0 | 1/8 |
+| 15, the full block | 1 | 1 | 0 | 1 |
+
+Turns and reflections of a mask have the same figures. Mask 1 is at the base on the
+triangle opposite its high corner, masks 5 and 10 are level at 1/2 on the diamond,
+and mask 7 is level at the top on the triangle at its middle high corner.
+
+Stored cells hold masks, not geometry, so the packed cells and the store format do
+not depend on these shapes. Connections, discovered space and other state derived
+from them do: an arena prepared under an earlier geometry is not converted, and a
+caller that adopts this one prepares its terrain again in a fresh arena.
 
 | Function | Result |
 | --- | --- |
@@ -249,19 +273,21 @@ two wedges that meet along the crease; a lone low corner gives
 | `piecePlanes piece` | The piece's half-spaces `n . p <= d`, normals pointing out |
 | `boundaryFaces key` | The external facets, each with its plane and corners counter-clockwise from outside |
 
-A key has one piece for each patch with a corner above the base: one for the
-full block, a single-side slope or a bank, and two for a valley or a three-high
-mask. The full block has six facets and each single-side slope five, since the
-wall under its low edge has no area. No piece lies under the flat half of a bank,
-so a ray cannot meet a phantom floor there, and `surfaceHeight` still reports
-zero. A planar cell is one piece, and the two pieces of a folded cell are kept
-separate, so the partition they share along the crease is internal: it is in no
-facet, and neither is a face of no area.
+A key has one piece for each patch with a corner above the base, so **at most
+five**: one for the full block or a single-side slope, four for a single high
+corner, and five for every other mask. The full block has six facets and each
+single-side slope five, since the wall under its low edge has no area. No piece
+lies under the flat corner of a bank (a key with a single high corner), so a ray
+cannot meet a phantom floor there, and `surfaceHeight` still reports zero. The
+pieces of a cell that is not planar are kept separate, so the partition two of
+them share is internal: it is in no facet, and neither is a face of no area.
 
 `classifyKeyPoint key point` and `castKeyRay key ray` are the point and ray
 queries of a key. A key answers against the union of its pieces, exactly and
 with no tolerance, and only its external boundary is a surface: a partition between two pieces is neither `Boundary` nor a face, and the
-base under the flat half of a bank is exterior.
+base under the flat corner of a bank is exterior. A vertical ray at (7/8, 7/8)
+through mask 1 therefore reaches whatever lies below the cell, and one at
+(5/8, 5/8) meets the bank at height 1/8.
 
 - A point is `Exterior` when no piece holds it, `Boundary` when it lies on an
   external plane of a piece that holds it, and `Interior` otherwise, which
@@ -286,7 +312,7 @@ line's whole extent inside the union can still read it from `piecePlanes`.
 | --- | --- |
 | A point outside `[0, 1]^2`, for any key or air | `Left OutsideCellSquare`, decided before the air case |
 | Air at a point inside the square | `Right Nothing` |
-| The flat half of a bank, or a valley's crease | `Right (Just 0)` |
+| The flat corner of a bank | `Right (Just 0)` |
 | A mask outside `0..15` | `Left (UnsupportedCornerMask n)` |
 
 ### Exactness and invalid input
@@ -314,7 +340,7 @@ mistaken for air.
 
 - *The empty region.* An occupied key's empty region is the unit-cell space
   outside the union of the closed convex pieces of its solid: the space above the
-  folded surface, except that the flat half of a bank has no piece and is open
+  surface, except that the flat corner of a bank has no piece and is open
   down to the base; mask 15 has none. Every other key has
   exactly one connected component (the region lies above a graph, so every point
   is joined straight up to the top face, whose open part is connected).
@@ -330,9 +356,8 @@ mistaken for air.
   in `[0, 1]`, so a shared face has the same coordinates from either cell. A key's
   horizontal face opening is its portion with `z > h`; its top opening is where
   `h < 1`. Only a single-high bank has a bottom opening of positive area: the
-  half of the footprint under its flat half (for the north-west mask, `x + y > 1`,
-  area 1/2). Both opposite-high valleys have none, because their crease at the base
-  is covered, and neither does any other key. Each face is open exactly where the height
+  triangle opposite its high corner, of area 1/8 (for mask 1, the vertices
+  `(1, 1)`, `(1, 1/2)` and `(1/2, 1)`). Each face is open exactly where the height
   function leaves it above the solid, and mask 15 is sealed on every face. Full air
   (`airOpenings`) is one component open over all six faces; it is not a shape.
 - *How an opening is computed.* The opening of a face is the unit square less the
@@ -341,8 +366,13 @@ mistaken for air.
   can be a polygon, a segment or a point. The polygons are subtracted as convex
   pieces. The result is one representation of a region, not a canonical form:
   compare regions by area and containment. A hull of all the solid's vertices on
-  the plane would cover the segment between a valley's two high top corners; the
-  union leaves the valley top open between them.
+  the plane would cover the segment between two opposite high corners; the
+  union leaves the top open between them.
+- *The open bottom of a key.* The exact polygons, in local `(x, y)`, are
+  `concatMap (openingPieces . portalOpening) (portalsOn BottomFace (keyOpenings key))`,
+  and `openingContains` on each opening decides membership, the solid's own rim
+  excluded. Use `airOpenings` for air. A full block under mask 1 shows that triangle of
+  its top and joins nothing; air under it connects over the same 1/8.
 - *Connections.* `placePortals` puts a cell's portals on a tile, `connectPortals`
   joins two placed portals and `connectCells` all the portals two neighboring
   tiles share, whichever family either key belongs to. Two components connect
@@ -369,7 +399,7 @@ mistaken for air.
   is in an opening exactly when no closed piece of the solid contains the
   corresponding cell point, which is what `classifyKeyPoint` calls
   `Exterior`. The sections of every piece by the face (the ridge,
-  the base edge, the top edge, a valley's crease and the corners, even where a
+  the base edge, the top edge and the corners, even where a
   section has no area) are excluded, while the cell face's own edges, and the artificial seams between an
   opening's convex pieces, are air wherever the solid is not. The pieces
   (`openingPieces`) are closed polygons that serve `openingArea`, and a zero-width
@@ -1359,13 +1389,14 @@ An allowance too small is the typed `CapacityBlocked` with the resource and the
 figure it needs.
 
 **The detour test.** A request adds solid when the final cell of a changed tile
-has positive volume inside the void of the cell it replaces. Volumes are exact:
-every catalog surface is affine on each of the eight triangles that the
-footprint's diagonals and medians cut, so a difference of heights is decided from
-the heights at the triangle's vertices, and two voids share volume when the
-clipped triangle keeps positive area. A request that adds no solid (a source
-removal or narrowing, a change of material) is not tested, since every old path
-still exists. Otherwise the window is the union of the clipped 3 × 3 × 3
+has positive volume inside the void of the cell it replaces. The corner
+bits decide that exactly, because every height is a mean of the corner heights with
+weights that do not depend on the mask: solid is gained somewhere exactly when a bit
+rises, void exactly when a bit falls (air has no bit), and one change can do both.
+Any two cells that are not full share void near their centre, where both surfaces
+are below the top, so only filling a cell completely ends its void. A request that
+adds no solid (a source removal or narrowing, a change of material) is not tested,
+since every old path still exists. Otherwise the window is the union of the clipped 3 × 3 × 3
 neighbourhoods of the entries, one that changes nothing included. The voids of the window before and after the
 request are flooded, two joined across a face only where their portals overlap
 over positive area (edge and point contact joins nothing), and a void reaches the
