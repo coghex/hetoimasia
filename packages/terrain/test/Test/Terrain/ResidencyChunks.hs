@@ -838,7 +838,11 @@ editExamples = describe "edits that ask for their chunks" $ do
     stepRefused m1 (replacementAsking 2 tiles) >>= (`shouldSatisfy` \case
       Busy (NoEligibleEviction 276 0 _) → True
       _ → False)
-    _ ← stepOk m1 (SubmitReplacement (RequestId 2) a1 rev0 (zip tiles [True, False]))
+    -- Asking in r0 alone, it fits, and its commit needs no chunk of r1.
+    (one1, _) ← stepOk m1 (SubmitReplacement (RequestId 2) a1 rev0 (zip tiles [True, False]))
+    one2 ← withdraw one1 1 >>= drain . fst
+    (one3, _) ← stepOk one2 (ReplacementCommitted (RequestId 2) (Revision 1) 144 [(r0, 0), (r1, 0)])
+    (chunkOf one3 r0, chunkOf one3 r1) `shouldBe` (Just 1, Nothing)
     (m2, _) ← withdraw m1 1
     (m3, both2) ← stepOk m2 (replacementAsking 2 tiles)
     map snd (admissionJobs (admission both2)) `shouldBe` [r0, r1]
@@ -861,6 +865,14 @@ editExamples = describe "edits that ask for their chunks" $ do
     stepRefused f1 commit `shouldReturn` ContractFailure (EditBeforeResident (RequestId 3))
     (f2, _) ← withdraw f1 3
     ledgersOf f2 `shouldBe` Ledgers (2 * 338 + 250, 0) (0, 0) (0, 0)
+    -- Another request makes that chunk held, which is enough for the commit. Nothing keeps it now: four fresh regions
+    -- need 3,408 of the 3,114 free, the chunk goes alone, and while it goes the commit is refused again.
+    g1 ← loadedAndWithdrawn f1 4 (ask 4 r1 c0) 300
+    (g2, _) ← stepOk g1 (plain 5 r1 c0)
+    _ ← stepOk g2 commit
+    (g3, short) ← stepOk g2 (query 6 [chunkDemand r2 both, chunkDemand r3 both, chunkDemand r4 both, demand r5 both])
+    (admissionVictims (admission short), admissionChunkVictims (admission short)) `shouldBe` ([], [(a1, r1)])
+    stepRefused g3 commit `shouldReturn` ContractFailure (EditBeforeResident (RequestId 3))
     -- Should it complete, the commit is accepted.
     (m8, _) ← complete m7 j 300
     (m9, committed) ← stepOk m8 commit
@@ -887,9 +899,8 @@ editExamples = describe "edits that ask for their chunks" $ do
     let removing = SubmitRemoval (RequestId 1) a1
         cell0 = tileAt 0 0 0
         -- One-cell regions, a chunk figure of 2,048 and banks at their minimum, with this query cap.
-        sized n =
-          let s = baseSpec {specChunkBytes = 2048, specQueryRegions = n}
-           in s {specResidentBytes = minimumBytes s ResidentBank, specStagingBytes = minimumBytes s StagingBank}
+        sized n = atMinimum baseSpec {specChunkBytes = 2048, specQueryRegions = n}
+        atMinimum s = s {specResidentBytes = minimumBytes s ResidentBank, specStagingBytes = minimumBytes s StagingBank}
         figures l = (limitEditCells l, limitEditChunkCells l)
     limitEditChunkCells tiny `shouldBe` 0
     t0 ← opened tiny
@@ -902,6 +913,11 @@ editExamples = describe "edits that ask for their chunks" $ do
     o0 ← opened one
     stepRefused o0 (removing (Revision 7) cell0 True) `shouldReturn` Invalid (EditTooLarge 1 0)
     _ ← stepOk o0 (removing rev0 cell0 False)
+    -- The reserves of 'tight' hold one cell with its chunk. The revision is stale, so only the asking edit's own check
+    -- can refuse two.
+    figures tight `shouldBe` (1, 1)
+    g0 ← opened tight
+    stepRefused g0 (SubmitReplacement (RequestId 1) a1 (Revision 7) [(cell0, True), (tileAt 16 0 0, True)]) `shouldReturn` Invalid (EditTooLarge 2 1)
     -- Three regions a query: 7,605 and 7,556 hold two cells with their chunks (5,202 and 6,232), while without the
     -- chunk figure the staging reserve is 1,412, short of a two-cell edit's 2,136.
     map (explicitMinimumBytes (sized 3)) [ResidentBank, StagingBank] `shouldBe` [7605, 7556]
@@ -910,6 +926,11 @@ editExamples = describe "edits that ask for their chunks" $ do
     h0 ← opened three
     forM_ [True, False] $ \asks →
       stepRefused h0 (SubmitReplacement (RequestId 1) a1 rev0 [(cell0, asks), (tileAt 16 0 0, asks)]) `shouldReturn` Invalid (EditTooLarge 2 1)
+    -- Whole regions, one a query, and a chunk figure of 150,000: the resident reserve, 871,152, is short of two cells
+    -- with their chunks, 2 x (299,264 + 148 + 66 + 150,000) = 898,956, while the staging reserve holds them.
+    let whole = atMinimum baseSpec {specChunkBytes = 150000, specQueryRegions = 1, specExtentX = 16, specExtentY = 16, specExtentZ = 32}
+    explicitMinimumBytes whole ResidentBank `shouldBe` 871152
+    fmap figures (mk whole) `shouldReturn` (2, 1)
     figures defaultLimits `shouldBe` (2, 2)
 
 -- | Every job of an admission funded: none waits for a victim.
