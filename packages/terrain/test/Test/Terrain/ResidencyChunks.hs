@@ -868,6 +868,21 @@ editExamples = describe "edits that ask for their chunks" $ do
     (chunkOf m9 r0, chunkOf m9 r1) `shouldBe` (Just 250, Just 300)
     residentOf m9 `shouldBe` (2 * 338 + 250 + 300, 0)
 
+  it "asks for a region's chunk once when either of its two cells asks, and refuses a repeated tile whatever its asks" $ do
+    limits ← mk (chunkySpec (\s → s {specQueryRegions = 4}))
+    m0 ← opened limits
+    let replacing x y = SubmitReplacement (RequestId 1) a1 rev0 [(tileAt 0 0 0, x), (y, not x)]
+    forM_ [True, False] $ \first → do
+      (m1, a) ← stepOk m0 (replacing first (tileAt 1 0 0))
+      j ← onlyJob a
+      x ← jobInfo m1 j
+      (jobCoverage x, jobLoadsChunk x, jobActive x) `shouldBe` (both, True, 552 + 400)
+      m2 ← dispatchUntil m1 j
+      (m3, _) ← complete m2 j 250
+      (m4, _) ← stepOk m3 (ReplacementCommitted (RequestId 1) (Revision 1) 144 [(r0, 0)])
+      chunkOf m4 r0 `shouldBe` Just 250
+      stepRefused m0 (replacing first (tileAt 0 0 0)) `shouldReturn` Invalid EmptyDemand
+
   it "refuses an asking edit of more cells than the limits hold with their chunks, whatever the arena's state" $ do
     let removing = SubmitRemoval (RequestId 1) a1
         cell0 = tileAt 0 0 0
